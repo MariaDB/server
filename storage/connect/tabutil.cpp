@@ -2,6 +2,7 @@
 /*  Name: TABUTIL.CPP   Version 1.2                                    */
 /*                                                                     */
 /*  (C) Copyright to the author Olivier BERTRAND          2013 - 2017  */
+/*  Copyright (c) 2013, 2026, MariaDB plc.                             */
 /*                                                                     */
 /*  Utility function used by the PROXY, XCOL, OCCUR, and TBL tables.   */
 /***********************************************************************/
@@ -86,8 +87,8 @@ TABLE_SHARE *GetTableShare(PGLOBAL g, THD *thd, const char *db,
   uint         k;
   TABLE_SHARE *s;
 
-	k = sprintf(key, "%s", db) + 1;
-	k += sprintf(key + k, "%s", name);
+	k = snprintf(key, sizeof(key), "%s", db) + 1;
+	k += snprintf(key + k, sizeof(key) - k, "%s", name);
   key[++k] = 0;
 
 	if (!(s = alloc_table_share(db, name, key, ++k))) {
@@ -205,7 +206,7 @@ PQRYRES TabColumns(PGLOBAL g, THD *thd, const char *db,
       if (v == 'K') {
         // Skip this column
         snprintf(g->Message, sizeof(g->Message), "Column %s skipped (unsupported type)", colname);
-        push_warning(thd, Sql_condition::WARN_LEVEL_WARN, 0, g->Message);
+        push_warning(thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR, g->Message);
         continue;
         } // endif v
 
@@ -218,7 +219,7 @@ PQRYRES TabColumns(PGLOBAL g, THD *thd, const char *db,
         len = zconv;
         snprintf(g->Message, sizeof(g->Message), "Column %s converted to varchar(%d)",
                 colname, len);
-        push_warning(thd, Sql_condition::WARN_LEVEL_WARN, 0, g->Message);
+        push_warning(thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR, g->Message);
         } // endif v
 
     crp = crp->Next;                       // Data_Type
@@ -431,8 +432,8 @@ PTDB TDBPRX::GetSubTable(PGLOBAL g, PTABLE tabp, bool b)
     hc->get_table()->field = NULL;
 
     // Make caller use the source definition
-    sp = hc->get_table()->s->option_struct->srcdef;
-    hc->get_table()->s->option_struct->srcdef = tabp->GetSrc();
+    sp = hc->get_table()->s->option_struct_table->srcdef;
+    hc->get_table()->s->option_struct_table->srcdef = tabp->GetSrc();
   } // endif srcdef
 
   if (mysql) {
@@ -453,7 +454,14 @@ PTDB TDBPRX::GetSubTable(PGLOBAL g, PTABLE tabp, bool b)
       tdbp->SetName(Name);      // For Make_Command
 
   } else {
-    // Sub-table is a CONNECT table
+    // Sub-table is a CONNECT table, accessed with the user's privileges
+    if (hc->check_subtable_privileges(thd, s, Mode)) {
+      snprintf(g->Message, sizeof(g->Message), "Access denied to %s.%s",
+               db, name);
+      hc->tshp = NULL;
+      goto err;
+      } // endif check_subtable_privileges
+
     tabp->Next = To_Table;          // For loop checking
     tdbp = cat->GetTable(g, tabp, Mode);
   } // endif mysql
@@ -466,7 +474,7 @@ PTDB TDBPRX::GetSubTable(PGLOBAL g, PTABLE tabp, bool b)
   } else if (b) {
     // Restore s structure that can be in cache
     hc->get_table()->field = fp;
-    hc->get_table()->s->option_struct->srcdef = sp;
+    hc->get_table()->s->option_struct_table->srcdef = sp;
   } // endif s
 
   if (trace(1) && tdbp)

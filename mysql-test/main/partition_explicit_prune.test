@@ -107,7 +107,7 @@ CREATE TABLE t1
  b varchar (64),
  INDEX (b,a),
  PRIMARY KEY (a))
-ENGINE = InnoDB
+ENGINE = InnoDB CHARSET=latin1
 PARTITION BY RANGE (a)
 SUBPARTITION BY HASH (a) SUBPARTITIONS 2
 (PARTITION pNeg VALUES LESS THAN (0)
@@ -134,7 +134,7 @@ INSERT INTO t1 PARTITION () VALUES (1, "error");
 INSERT INTO t1 PARTITION (pNonExisting) VALUES (1, "error");
 --error ER_UNKNOWN_PARTITION
 INSERT INTO t1 PARTITION (pNeg, pNonExisting) VALUES (1, "error");
---echo # Duplicate partitions and overlapping partitions and subpartitios is OK
+--echo # Duplicate partitions and overlapping partitions and subpartitions is OK
 FLUSH STATUS;
 INSERT INTO t1 PARTITION (pNeg, pNeg) VALUES (-1, "pNeg(-subp1)");
 eval $get_handler_status_counts;
@@ -258,6 +258,7 @@ eval $get_handler_status_counts;
 EXPLAIN PARTITIONS SELECT * FROM t1 PARTITION (pNonexistent);
 EXPLAIN PARTITIONS SELECT * FROM t1 PARTITION (subp2);
 FLUSH STATUS;
+--disable_replay testfile Need to preserve counters
 EXPLAIN PARTITIONS SELECT * FROM t1 PARTITION (subp2,pNeg) AS TableAlias;
 eval $get_handler_status_counts;
 --echo # 8 locks (1 ha_partition + 3 ha_innobase) x 2 (lock/unlock)
@@ -627,7 +628,7 @@ DROP TABLE t1, t2, t3;
 --enable_ps2_protocol
 --enable_view_protocol
 --enable_cursor_protocol
---echo # Test from superseeded WL# 2682
+--echo # Test from superseded WL# 2682
 # Partition select tests.
 #
 --disable_warnings
@@ -942,3 +943,51 @@ drop table t1;
 --echo # End of 10.4 tests
 --echo #
 
+--echo #
+--echo # MDEV-17613 Read sole now-partition for non-historical versioned query
+--echo #
+--echo # INSERT ... SELECT from explicit PARTITION() without WHERE must not
+--echo # read partitions outside of it (read_partitions widened by auto-increment)
+--echo #
+create table t1 (id int auto_increment primary key, x int)
+partition by range (id) (
+  partition p0 values less than (10),
+  partition p1 values less than maxvalue);
+insert into t1 values (1, 1), (2, 2), (11, 11), (12, 12);
+create table t2 (id int, x int);
+--echo # Fresh share: auto-increment is not initialized yet
+flush tables;
+insert into t2 select * from t1 partition (p0);
+--sorted_result
+select * from t2;
+drop tables t1, t2;
+
+--echo #
+--echo # End of 10.11 tests
+--echo #
+
+--echo #
+--echo # MDEV-33988 DELETE (single table) to support table aliases
+--echo #
+
+CREATE TABLE `t1` (
+`id` int(11) default NULL
+)
+PARTITION BY RANGE (id) (
+PARTITION p0 VALUES LESS THAN (6),
+PARTITION p1 VALUES LESS THAN (11),
+PARTITION p2 VALUES LESS THAN (16),
+PARTITION p3 VALUES LESS THAN (21));
+
+INSERT INTO `t1` VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10),
+(11), (12), (13), (14), (15), (16), (17), (18), (19), (20);
+
+DELETE FROM t1 AS a PARTITION(p0) WHERE a.id % 2 = 0;
+
+SELECT * FROM t1 ORDER BY id;
+
+DROP TABLE t1;
+
+--echo #
+--echo # End of 11.6 tests
+--echo #

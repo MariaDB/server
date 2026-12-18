@@ -1,6 +1,11 @@
 #!/bin/sh
+#
 # Copyright Abandoned 1996 TCX DataKonsult AB & Monty Program KB & Detron HB
 # This file is public domain and comes with NO WARRANTY of any kind
+#
+# Note: The interpreter must be kept as 'bin/sh' to stay compatible with BSD
+# systems. Do not switch it to Bash and avoid introducing bashisms in the
+# syntax.
 #
 # Script to start the MySQL daemon and restart it if it dies unexpectedly
 #
@@ -39,6 +44,12 @@ syslog_tag_mysqld=mysqld
 syslog_tag_mysqld_safe=mysqld_safe
 
 trap '' 1 2 3 15			# we shouldn't let anyone kill us
+
+case "$0" in
+  *mysqld_safe)
+    echo "$0: Deprecated program name. It will be removed in a future release, use 'mariadbd-safe' instead" 1>&2
+    ;;
+esac
 
 # MySQL-specific environment variable. First off, it's not really a umask,
 # it's the desired mode. Second, it follows umask(2), not umask(3) in that
@@ -226,7 +237,6 @@ wsrep_pick_url() {
 wsrep_start_position_opt=""
 wsrep_recover_position() {
   local mysqld_cmd="$@"
-  local euid=$(id -u)
   local ret=0
 
   local wr_logfile=$(mktemp /tmp/wsrep_recovery.XXXXXX)
@@ -281,10 +291,9 @@ wsrep_recover_position() {
   else
     local wr_logfile_permanent="$DATADIR/wsrep_recovery.fail"
   fi
-  touch $wr_logfile_permanent
-  [ "$euid" = "0" ] && chown $user $wr_logfile_permanent
-  chmod 600 $wr_logfile_permanent
-  cat "$wr_logfile" >> $wr_logfile_permanent
+  if [ "$helper_exist" -eq "0" ]; then
+    (umask 077; "$helper" "$user" log "$wr_logfile_permanent" < "$wr_logfile")
+  fi
   rm -f "$wr_logfile"
 
   return $ret
@@ -589,7 +598,7 @@ fi
 # If arguments come from [mysqld_safe] section of my.cnf
 # we complain about unrecognized options
 unrecognized_handling=complain
-parse_arguments `$print_defaults $defaults --loose-verbose mysqld_safe safe_mysqld mariadb_safe mariadbd-safe`
+parse_arguments `$print_defaults $defaults --loose-verbose mysqld_safe safe_mysqld mariadb_safe mariadbd_safe mariadbd-safe`
 
 # We only need to pass arguments through to the server if we don't
 # handle them here.  So, we collect unrecognized options (passed on
@@ -749,7 +758,7 @@ then
 does not exist or is not executable. Please cd to the mysql installation
 directory and restart this script from there as follows:
 ./bin/mysqld_safe&
-See https://mariadb.com/kb/en/mysqld_safe for more information"
+See https://mariadb.com/docs/server/clients-and-utilities/legacy-clients-and-utilities/mariadbd_safe for more information"
   exit 1
 fi
 

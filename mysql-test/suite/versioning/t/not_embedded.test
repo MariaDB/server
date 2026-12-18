@@ -1,5 +1,6 @@
 --source include/not_embedded.inc
 --source include/have_innodb.inc
+--source include/have_partition.inc
 
 --echo # 
 --echo # SYSTEM_VERSIONING_ASOF sysvar
@@ -38,9 +39,6 @@ set system_versioning_asof= DEFAULT;
 --echo # DELETE HISTORY and privileges
 --echo #
 
-# Save the initial number of concurrent sessions
---source include/count_sessions.inc
-
 connect (root,localhost,root,,test);
 connection root;
 
@@ -49,7 +47,7 @@ create database mysqltest;
 --enable_warnings
 
 create user mysqltest_1@localhost;
-connect (user1,localhost,mysqltest_1,,test);
+connect (user1,localhost,mysqltest_1,,"*NO-ONE*");
 connection user1;
 
 connection root;
@@ -72,8 +70,55 @@ connection root;
 grant all on *.* to mysqltest_1@localhost;
 show grants for mysqltest_1@localhost;
 
+--disconnect user1
 drop user mysqltest_1@localhost;
 drop database mysqltest;
---disconnect user1
 --disconnect root
 --connection default
+
+--echo #
+--echo # MDEV-25559 Auto-create: infinite loop after interrupted lock wait
+--echo #
+
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+create table t (pk int primary key, a int) engine innodb with system versioning
+partition by system_time interval 1 hour auto;
+insert into t values (1, 0);
+begin;
+update t set a= a + 1;
+--connect (con1,localhost,root,,)
+set max_statement_time= 1;
+set timestamp= unix_timestamp('2000-01-01 01:00:00');
+send update t set a= a + 2;
+--connection default
+set timestamp= unix_timestamp('2000-01-01 01:00:00');
+send update t set a= a + 3;
+--connection con1
+--error ER_STATEMENT_TIMEOUT
+reap;
+--disconnect con1
+--connection default
+reap;
+commit;
+drop table t;
+set timestamp= default;
+
+--echo #
+--echo # MDEV-40821 SIGSEGV in Window_funcs_sort::setup
+--echo #
+--echo # DELETE privilege is not enough for DELETE HISTORY with a subquery
+create database mysqltest;
+create table mysqltest.t (a int) with system versioning;
+create table mysqltest.t2 (d timestamp(6));
+insert into mysqltest.t2 values (now(6));
+create user mysqltest_1@localhost;
+grant select, delete on mysqltest.* to mysqltest_1@localhost;
+connect (user1,localhost,mysqltest_1,,mysqltest);
+--error ER_TABLEACCESS_DENIED_ERROR
+delete history from t before system_time (select d from t2);
+disconnect user1;
+connection default;
+drop user mysqltest_1@localhost;
+drop database mysqltest;
+
+--echo # End of 10.11 tests

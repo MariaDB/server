@@ -10,9 +10,6 @@
 -- source include/not_embedded.inc
 #-- source include/one_thread_per_connection.inc
 
-# Save the initial number of concurrent sessions
---source include/count_sessions.inc
-
 #
 # Bug#8731 wait_timeout does not work on Mac OS X
 #
@@ -61,7 +58,7 @@ connection default;
 # When the connection is closed in this way, the error code should
 # be consistent see Bug#2845 for an explanation
 # depending on platform/client, either errno 2006 or 2013 can occur below
---error 2006,2013,5014
+--error 2006,2013,2026,5014
 SELECT 2;
 --echo --enable_reconnect;
 --enable_reconnect
@@ -113,7 +110,7 @@ connection con1;
 # When the connection is closed in this way, the error code should
 # be consistent see Bug#2845 for an explanation
 # depending on platform/client, either errno 2006 or 2013 can occur below
---error 2006,2013,5014
+--error 2006,2013,2026,5014
 SELECT 2;
 --echo --enable_reconnect;
 --enable_reconnect
@@ -136,8 +133,3 @@ let SEARCH_FILE=$MYSQLTEST_VARDIR/log/mysqld.1.err;
 let SEARCH_PATTERN= Aborted.*Got timeout reading communication packets;
 source include/search_pattern_in_file.inc;
 set global log_warnings=@@log_warnings;
-
-
-# Wait till all disconnects are completed
---source include/wait_until_count_sessions.inc
-

@@ -73,6 +73,7 @@ ib_lock_t::print(std::ostream& out) const
   static_assert(LOCK_IX == 1, "compatibility");
   static_assert(LOCK_S == 2, "compatibility");
   static_assert(LOCK_X == 3, "compatibility");
+  static_assert((LOCK_X_BY_TABLE & LOCK_MODE_MASK) == LOCK_X, "compatibility");
   static_assert(LOCK_AUTO_INC == 4, "compatibility");
   static_assert(LOCK_NONE == 5, "compatibility");
   static_assert(LOCK_NONE_UNSET == 7, "compatibility");
@@ -259,7 +260,7 @@ updated but the lock prevents insert of a user record to the end of
 the page.
 	Next key locks will prevent the phantom problem where new rows
 could appear to SELECT result sets after the select operation has been
-performed. Prevention of phantoms ensures the serilizability of
+performed. Prevention of phantoms ensures the serializability of
 transactions.
 	What should we check if an insert of a new record is wanted?
 Only the lock on the next record on the same page, because also the
@@ -497,14 +498,11 @@ inline byte lock_rec_reset_nth_bit(lock_t* lock, ulint i)
 	return(bit);
 }
 
-/*********************************************************************//**
-Gets the first or next record lock on a page.
+/** Gets the first or next record lock on a page.
+@param lock a record lock
 @return next lock, NULL if none exists */
 UNIV_INLINE
-lock_t*
-lock_rec_get_next_on_page(
-/*======================*/
-	lock_t*		lock);		/*!< in: a record lock */
+lock_t *lock_rec_get_next_on_page(const lock_t *lock);
 
 /*********************************************************************//**
 Gets the next explicit lock request on a record.

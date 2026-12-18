@@ -100,11 +100,13 @@ include/start_slave.inc
 connection master;
 DROP TABLE t1;
 connection slave;
-connection master;
-RESET MASTER;
 connection slave;
 include/stop_slave.inc
-CHANGE MASTER TO master_log_pos=MASTER_POS;
+connection master;
+include/kill_binlog_dump_threads.inc
+RESET MASTER;
+connection slave;
+CHANGE MASTER TO master_log_pos=MASTER_POS, master_use_gtid=no;
 START SLAVE;
 include/wait_for_slave_param.inc [Last_IO_Errno]
 Last_IO_Errno = '1236'
@@ -112,6 +114,7 @@ Last_IO_Error = 'Got fatal error 1236 from master when reading data from binary 
 include/stop_slave_sql.inc
 RESET SLAVE;
 connection master;
+include/kill_binlog_dump_threads.inc
 RESET MASTER;
 connection slave;
 SET @@global.innodb_flush_log_at_trx_commit= @old_innodb_flush_log_at_trx_commit;

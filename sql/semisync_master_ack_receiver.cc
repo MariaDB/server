@@ -33,6 +33,7 @@ pthread_handler_t ack_receive_handler(void *arg)
   Ack_receiver *recv= reinterpret_cast<Ack_receiver *>(arg);
 
   my_thread_init();
+  my_thread_set_name("Ack_receiver");
   recv->run();
   my_thread_end();
 
@@ -75,7 +76,7 @@ bool Ack_receiver::start()
 
     m_status= ST_UP;
 
-    if (DBUG_EVALUATE_IF("rpl_semisync_simulate_create_thread_failure", 1, 0) ||
+    if (DBUG_IF("rpl_semisync_simulate_create_thread_failure") ||
         pthread_attr_init(&attr) != 0 ||
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE) != 0 ||
 #ifndef _WIN32
@@ -114,7 +115,7 @@ void Ack_receiver::stop()
       mysql_cond_wait(&m_cond, &m_mutex);
 
     DBUG_ASSERT(m_status == ST_DOWN);
-
+    pthread_join(m_pid, NULL);
     m_pid= 0;
   }
   mysql_mutex_unlock(&m_mutex);
@@ -189,7 +190,7 @@ void Ack_receiver::remove_slave(THD *thd)
     mysql_cond_broadcast(&m_cond);
     /*
       Wait until Ack_receiver::run() acknowledges remove of slave
-      As this is only sent under the mutex and after listners has
+      As this is only sent under the mutex and after listeners has
       been collected, we know that listener has ignored the found
       slave.
     */
@@ -244,10 +245,11 @@ void Ack_receiver::run()
 
   if (listener.got_error())
   {
-    sql_print_error("Got error %M starting ack receiver thread",
+    sql_print_error("Got error %iE starting ack receiver thread",
                     listener.got_error());
-    return;
+    DBUG_VOID_RETURN;
   }
+  listener.set_global_ack_signal_fd();
 
   sql_print_information("Starting ack receiver thread");
   thd->system_thread= SYSTEM_THREAD_SEMISYNC_MASTER_BACKGROUND;
@@ -307,7 +309,8 @@ void Ack_receiver::run()
 
     if (ret <= 0)
     {
-      ret= DBUG_EVALUATE_IF("rpl_semisync_simulate_select_error", -1, ret);
+
+      ret= DBUG_IF("rpl_semisync_simulate_select_error") ? -1 : ret;
 
       if (ret == -1 && errno != EINTR)
         sql_print_information("Failed to wait on semi-sync sockets, "
@@ -351,8 +354,8 @@ void Ack_receiver::run()
         if (likely(len != packet_error))
         {
           int res;
-          res= repl_semisync_master.report_reply_packet(slave->server_id(),
-                                                        net.read_pos, len);
+          res= repl_semisync_master->report_reply_packet(slave->server_id(),
+                                                         net.read_pos, len);
           if (unlikely(res < 0))
           {
             /*
@@ -383,6 +386,7 @@ end:
   m_status= ST_DOWN;
   mysql_cond_broadcast(&m_cond);
   mysql_cond_broadcast(&m_cond_reply);
+  listener.clear_global_ack_signal_fd();
   mysql_mutex_unlock(&m_mutex);
 
   delete thd;

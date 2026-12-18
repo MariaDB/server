@@ -38,17 +38,19 @@ Created 2011/09/02 Sunny Bains
 #include "que0types.h"
 #include "ft_global.h"
 #include "mysql/plugin_ftparser.h"
+#include "lex_string.h"
+
+/* Forward declarations */
+class FTSQueryExecutor;
 
 /** "NULL" value of a document id. */
 #define FTS_NULL_DOC_ID			0
 
 /** FTS hidden column that is used to map to and from the row */
-#define FTS_DOC_ID_COL_NAME		"FTS_DOC_ID"
+static constexpr Lex_cstring FTS_DOC_ID= "FTS_DOC_ID"_LEX_CSTRING;
 
 /** The name of the index created by FTS */
-#define FTS_DOC_ID_INDEX_NAME		"FTS_DOC_ID_INDEX"
-
-#define FTS_DOC_ID_INDEX_NAME_LEN	16
+static constexpr Lex_cstring FTS_DOC_ID_INDEX= "FTS_DOC_ID_INDEX"_LEX_CSTRING;
 
 /** Doc ID is a 8 byte value */
 #define FTS_DOC_ID_LEN			8
@@ -89,7 +91,7 @@ those defined in mysql file ft_global.h */
 
 #define FTS_INDEX_TABLE_IND_NAME	"FTS_INDEX_TABLE_IND"
 
-/** The number of FTS index partitions for a fulltext idnex */
+/** The number of FTS index partitions for a fulltext index */
 #define FTS_NUM_AUX_INDEX		6
 
 /** Threshold where our optimize thread automatically kicks in */
@@ -125,10 +127,6 @@ extern ulong		fts_sort_pll_degree;
 /** Variable specifying the number of word to optimize for each optimize table
 call */
 extern ulong		fts_num_word_optimize;
-
-/** Variable specifying whether we do additional FTS diagnostic printout
-in the log */
-extern char		fts_enable_diag_print;
 
 /** FTS rank type, which will be between 0 .. 1 inclusive */
 typedef float 		fts_rank_t;
@@ -191,21 +189,11 @@ the FTS system. */
 struct fts_trx_t {
 	trx_t*		trx;		/*!< InnoDB transaction */
 
-	ib_vector_t*	savepoints;	/*!< Active savepoints, must have at
-					least one element, the implied
-					savepoint */
-	ib_vector_t*	last_stmt;	/*!< last_stmt */
+	ib_rbt_t*	tables;		/*!< Modified FTS tables; indexed by
+					dict_table_t*, cells are
+					fts_trx_table_t* */
 
 	mem_heap_t*	heap;		/*!< heap */
-};
-
-/** Information required for transaction savepoint handling. */
-struct fts_savepoint_t {
-	const void*	name;		/*!< First entry is always NULL, the
-					default instance. Otherwise the
-					savepoint */
-
-	ib_rbt_t*	tables;		/*!< Modified FTS tables */
 };
 
 /** Information about changed rows in a transaction for a single table. */
@@ -214,8 +202,15 @@ struct fts_trx_table_t {
 
 	fts_trx_t*	fts_trx;	/*!< link to parent */
 
+	ib_vector_t*	ops;		/*!< operations, in the order of
+					fts_trx_add_op(); elements are
+					fts_trx_row_t. These are trimmed by
+					fts_trx_rollback(). */
+
 	ib_rbt_t*	rows;		/*!< rows changed; indexed by doc-id,
-					cells are fts_trx_row_t* */
+					cells are fts_trx_row_t*. Built from
+					ops when the transaction is
+					committed. */
 
 	fts_doc_ids_t*	added_doc_ids;	/*!< list of added doc ids (NULL until
 					the first addition) */
@@ -230,7 +225,10 @@ struct fts_trx_row_t {
 
 	fts_row_state	state;		/*!< state of the row */
 
-	ib_vector_t*	fts_indexes;	/*!< The indexes that are affected */
+	undo_no_t	undo_no;	/*!< trx_t::undo_no when the operation
+					was recorded; a partial rollback to
+					a savepoint discards the operations
+					that are newer than the savepoint */
 };
 
 /** List of document ids that were added during a transaction. This
@@ -400,7 +398,9 @@ dberr_t
 fts_get_next_doc_id(
 /*================*/
 	const dict_table_t*	table,	/*!< in: table */
-	doc_id_t*		doc_id);/*!< out: new document id */
+	doc_id_t*		doc_id,	/*!< out: new document id */
+	THD*			thd);	/*!< in: caller's THD (may be NULL
+					for background/recovery contexts) */
 
 /******************************************************************//**
 Create a new fts_doc_ids_t.
@@ -418,17 +418,18 @@ inline void fts_doc_ids_free(fts_doc_ids_t* doc_ids)
 /** Sort an array of doc_id */
 void fts_doc_ids_sort(ib_vector_t *doc_ids);
 
-/******************************************************************//**
-Notify the FTS system about an operation on an FTS-indexed table. */
-void
-fts_trx_add_op(
-/*===========*/
-	trx_t*		trx,			/*!< in: InnoDB transaction */
-	dict_table_t*	table,			/*!< in: table */
-	doc_id_t	doc_id,			/*!< in: doc id */
-	fts_row_state	state,			/*!< in: state of the row */
-	ib_vector_t*	fts_indexes);		/*!< in: FTS indexes affected
-						(NULL=all) */
+/** Notify the FTS system about an operation on an FTS-indexed table.
+@param trx    InnoDB transaction
+@param table  table
+@param doc_id document id
+@param state  state of the row */
+void fts_trx_add_op(trx_t *trx, dict_table_t *table,
+                    doc_id_t doc_id, fts_row_state state) noexcept;
+
+/** Discard the FTS operations that were recorded after a savepoint.
+@param trx    transaction with trx->fts_trx
+@param limit  trx_t::undo_no of the savepoint */
+void fts_trx_rollback(trx_t *trx, undo_no_t limit) noexcept;
 
 /******************************************************************//**
 Free an FTS trx. */
@@ -594,12 +595,16 @@ fts_get_doc_id_from_rec(
 				for this argument will be used by the update
 				vector. Ensure that the life time of this
 				memory matches that of the update vector.
+@param[in]	thd		Caller's THD; forwarded to
+				fts_get_next_doc_id() when a new id
+				must be allocated
 @return the fts doc id used in the update vector */
 doc_id_t
 fts_update_doc_id(
 	dict_table_t*	table,
 	upd_field_t*	ufield,
-	doc_id_t*	next_doc_id);
+	doc_id_t*	next_doc_id,
+	THD*		thd);
 
 /******************************************************************//**
 FTS initialize. */
@@ -616,19 +621,15 @@ fts_create(
 	dict_table_t*	table);			/*!< out: table with FTS
 						indexes */
 
-/*********************************************************************//**
-Run OPTIMIZE on the given table.
-@return DB_SUCCESS if all OK */
+/** Run OPTIMIZE on the given table.
+@param table table to be optimized
+@param thd   thread
+@return DB_SUCCESS if all ok */
 dberr_t
-fts_optimize_table(
-/*===============*/
-	dict_table_t*	table);			/*!< in: table to optimiza */
+fts_optimize_table(dict_table_t *table, THD *thd);
 
-/**********************************************************************//**
-Startup the optimize thread and create the work queue. */
-void
-fts_optimize_init(void);
-/*====================*/
+/** Startup the optimize task and create the work queue. */
+void fts_optimize_init();
 
 /****************************************************************//**
 Drops index ancillary tables for a FTS index
@@ -651,37 +652,21 @@ fts_optimize_remove_table(
 	dict_table_t*	table);			/*!< in: table to remove */
 
 /** Shutdown fts optimize thread. */
-void
-fts_optimize_shutdown();
+void fts_optimize_shutdown();
+
+#ifdef WITH_WSREP
+/** Pause the optimize subsystem. */
+void fts_optimize_pause();
+
+/** Resume after fts_optimize_pause() */
+void fts_optimize_resume();
+#endif
 
 /** Send sync fts cache for the table.
 @param[in]	table	table to sync */
 void
 fts_optimize_request_sync_table(
 	dict_table_t*	table);
-
-/**********************************************************************//**
-Take a FTS savepoint. */
-void
-fts_savepoint_take(
-/*===============*/
-	fts_trx_t*	fts_trx,		/*!< in: fts transaction */
-	const void*	name);			/*!< in: savepoint */
-
-/**********************************************************************//**
-Refresh last statement savepoint. */
-void
-fts_savepoint_laststmt_refresh(
-/*===========================*/
-	trx_t*		trx);			/*!< in: transaction */
-
-/**********************************************************************//**
-Release the savepoint data identified by  name. */
-void
-fts_savepoint_release(
-/*==================*/
-	trx_t*		trx,			/*!< in: transaction */
-	const void*	name);			/*!< in: savepoint */
 
 /** Clear cache.
 @param[in,out]	cache	fts cache */
@@ -696,27 +681,13 @@ fts_cache_init(
 /*===========*/
 	fts_cache_t*	cache);			/*!< in: cache */
 
-/*********************************************************************//**
-Rollback to and including savepoint indentified by name. */
-void
-fts_savepoint_rollback(
-/*===================*/
-	trx_t*		trx,			/*!< in: transaction */
-	const void*	name);			/*!< in: savepoint */
-
-/*********************************************************************//**
-Rollback to and including savepoint indentified by name. */
-void
-fts_savepoint_rollback_last_stmt(
-/*=============================*/
-	trx_t*		trx);			/*!< in: transaction */
-
 /** Run SYNC on the table, i.e., write out data from the cache to the
 FTS auxiliary INDEX table and clear the cache at the end.
 @param[in,out]	table		fts table
 @param[in]	wait		whether to wait for existing sync to finish
+@param[in]	thd		caller's thread
 @return DB_SUCCESS on success, error code on failure. */
-dberr_t fts_sync_table(dict_table_t* table, bool wait = true);
+dberr_t fts_sync_table(dict_table_t* table, bool wait, THD* thd);
 
 /****************************************************************//**
 Create an FTS index cache. */
@@ -726,12 +697,20 @@ fts_index_get_charset(
 	dict_index_t*		index);		/*!< in: FTS index */
 
 /*********************************************************************//**
-Get the initial Doc ID by consulting the CONFIG table
-@return initial Doc ID */
-doc_id_t
+Get the initial Doc ID by consulting the CONFIG table.
+On success, the resolved id is stored in *doc_id and the FTS cache's
+first_doc_id is initialized.  On failure (e.g. DB_INTERRUPTED when the
+caller's thread is killed mid CONFIG-table read), *doc_id is set to 0
+and the cache is left uninitialized so a later attempt can retry.
+@return DB_SUCCESS or error code */
+dberr_t
 fts_init_doc_id(
 /*============*/
-	const dict_table_t*		table);	/*!< in: table */
+	const dict_table_t*	table,	/*!< in: table */
+	THD*			thd,	/*!< in: caller's THD; may be NULL
+					if no connection THD is available */
+	doc_id_t*		doc_id);/*!< out: initial Doc ID, or 0 on
+					failure */
 
 /******************************************************************//**
 compare two character string according to their charset. */
@@ -742,21 +721,6 @@ innobase_fts_text_cmp(
 	const void*	cs,			/*!< in: Character set */
 	const void*	p1,			/*!< in: key */
 	const void*	p2);			/*!< in: node */
-
-/******************************************************************//**
-Makes all characters in a string lower case. */
-extern
-size_t
-innobase_fts_casedn_str(
-/*====================*/
-        CHARSET_INFO*	cs,			/*!< in: Character set */
-	char*		src,			/*!< in: string to put in
-						lower case */
-	size_t		src_len,		/*!< in: input string length */
-	char*		dst,			/*!< in: buffer for result
-						string */
-	size_t		dst_len);		/*!< in: buffer size */
-
 
 /******************************************************************//**
 compare two character string according to their charset. */
@@ -800,14 +764,6 @@ fts_tokenize_document_internal(
 	const char*			doc,	/*!< in: document to tokenize */
 	int			len);	/*!< in: document length */
 
-/*********************************************************************//**
-Fetch COUNT(*) from specified table.
-@return the number of rows in the table */
-ulint
-fts_get_rows_count(
-/*===============*/
-	fts_table_t*	fts_table);		/*!< in: fts table to read */
-
 /*************************************************************//**
 Get maximum Doc ID in a table if index "FTS_DOC_ID_INDEX" exists
 @return max Doc ID or 0 if index "FTS_DOC_ID_INDEX" does not exist */
@@ -824,32 +780,22 @@ fts_get_max_doc_id(
 CHARSET_INFO *fts_valid_stopword_table(const char *stopword_table_name,
                                        const char **row_end= NULL);
 
-/****************************************************************//**
-This function loads specified stopword into FTS cache
+/** This function loads specified stopword into FTS cache
+@param executor FTSQueryExecutor instance
+@param table table which has fts index
 @return true if success */
-bool
-fts_load_stopword(
-/*==============*/
-	const dict_table_t*
-			table,			/*!< in: Table with FTS */
-	trx_t*		trx,			/*!< in: Transaction */
-	const char*	session_stopword_table,	/*!< in: Session stopword table
-						name */
-	bool		stopword_is_on,		/*!< in: Whether stopword
-						option is turned on/off */
-	bool		reload);		/*!< in: Whether it is during
-						reload of FTS table */
+bool fts_load_stopword(FTSQueryExecutor *executor,
+                       const dict_table_t *table) noexcept;
 
-/****************************************************************//**
-Read the rows from the FTS index
-@return DB_SUCCESS if OK */
-dberr_t
-fts_table_fetch_doc_ids(
-/*====================*/
-	trx_t*		trx,			/*!< in: transaction */
-	fts_table_t*	fts_table,		/*!< in: aux table */
-	fts_doc_ids_t*	doc_ids);		/*!< in: For collecting
-						doc ids */
+/** Read the rows from the fulltext index
+@param executor FTSQueryExecutor instance
+@param tbl_name table name
+@param doc_ids  collecting doc ids
+@return DB_SUCCESS or error code */
+dberr_t fts_table_fetch_doc_ids(FTSQueryExecutor *executor,
+                                const char *tbl_name,
+                                fts_doc_ids_t *doc_ids) noexcept;
+
 /****************************************************************//**
 This function brings FTS index in sync when FTS index is first
 used. There are documents that have not yet sync-ed to auxiliary
@@ -859,8 +805,10 @@ void
 fts_init_index(
 /*===========*/
 	dict_table_t*	table,			/*!< in: Table with FTS */
-	bool		has_cache_lock);	/*!< in: Whether we already
+	bool		has_cache_lock,		/*!< in: Whether we already
 						have cache lock */
+	THD*		thd);			/*!< in: caller's THD; may be
+						NULL in recovery contexts */
 /*******************************************************************//**
 Add a newly create index in FTS cache */
 void
@@ -938,16 +886,57 @@ bool fts_check_aux_table(const char *name,
 
 /** Update the last document id. This function could create a new
 transaction to update the last document id.
-@param	table	table to be updated
-@param	doc_id	last document id
-@param	trx	update trx or null
+@param  executor	query executor
+@param  table		table to be updated
+@param  doc_id		last document id
 @retval DB_SUCCESS if OK */
 dberr_t
-fts_update_sync_doc_id(const dict_table_t *table,
-		       doc_id_t  doc_id,
-		       trx_t *trx)
-	MY_ATTRIBUTE((nonnull(1)));
+fts_update_sync_doc_id(FTSQueryExecutor *executor,
+		       const dict_table_t *table,
+                       doc_id_t doc_id) noexcept;
 
 /** Sync the table during commit phase
-@param[in]	table	table to be synced */
-void fts_sync_during_ddl(dict_table_t* table);
+@param[in]	table	table to be synced
+@param[in]	thd	caller's thread */
+void fts_sync_during_ddl(dict_table_t* table, THD* thd);
+
+/** Tokenize a document.
+@param[in,out]  doc     document to tokenize
+@param[out]     result  tokenization result
+@param[in]      parser  pluggable parser */
+void fts_tokenize_document(
+        fts_doc_t*              doc,
+        fts_doc_t*              result,
+        st_mysql_ftparser*      parser);
+
+/** Continue to tokenize a document.
+@param[in,out]  doc     document to tokenize
+@param[in]      add_pos add this position to all tokens from this tokenization
+@param[out]     result  tokenization result
+@param[in]      parser  pluggable parser */
+void fts_tokenize_document_next(
+        fts_doc_t*              doc,
+        ulint                   add_pos,
+        fts_doc_t*              result,
+        st_mysql_ftparser*      parser);
+
+/** Get a character set based on precise type.
+@param prtype precise type
+@return the corresponding character set */
+CHARSET_INFO* fts_get_charset(ulint prtype);
+
+/** Load user defined stopword from designated user table
+@param fts              fulltext structure
+@param stopword_table   stopword table
+@param stopword_info    stopword information
+@return whether the operation is successful */
+bool fts_load_user_stopword(FTSQueryExecutor *executor, fts_t *fts,
+                            const char *stopword_table,
+                            fts_stopword_t *stopword_info) noexcept;
+
+/****************************************************************//**
+This function loads the default InnoDB stopword list */
+void
+fts_load_default_stopword(
+/*======================*/
+	fts_stopword_t*		stopword_info);	/*!< in: stopword info */

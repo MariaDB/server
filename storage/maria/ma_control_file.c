@@ -104,7 +104,7 @@ one should increment the control file version number.
    This LSN serves for the two-checkpoint rule, and also to find the
    checkpoint record when doing a recovery.
 */
-LSN    last_checkpoint_lsn= LSN_IMPOSSIBLE;
+volatile LSN  last_checkpoint_lsn= LSN_IMPOSSIBLE;
 uint32 last_logno=          FILENO_IMPOSSIBLE;
 /**
    The maximum transaction id given to a transaction. It is only updated at
@@ -272,7 +272,8 @@ static int lock_control_file(const char *name, my_bool do_retry)
 
 CONTROL_FILE_ERROR ma_control_file_open(my_bool create_if_missing,
                                         my_bool print_error,
-                                        my_bool wait_for_lock)
+                                        my_bool wait_for_lock,
+                                        int open_flags)
 {
   uchar buffer[CF_MAX_SIZE];
   char name[FN_REFLEN], errmsg_buff[512];
@@ -280,7 +281,6 @@ CONTROL_FILE_ERROR ma_control_file_open(my_bool create_if_missing,
     " file is probably in use by another process";
   uint new_cf_create_time_size, new_cf_changeable_size, new_block_size;
   my_off_t file_size;
-  int open_flags= O_BINARY | /*O_DIRECT |*/ O_RDWR | O_CLOEXEC;
   int error= CONTROL_FILE_UNKNOWN_ERROR;
   DBUG_ENTER("ma_control_file_open");
 
@@ -388,8 +388,8 @@ CONTROL_FILE_ERROR ma_control_file_open(my_bool create_if_missing,
   if (buffer[CF_VERSION_OFFSET] > CONTROL_FILE_VERSION)
   {
     error= CONTROL_FILE_BAD_VERSION;
-    sprintf(errmsg_buff, "File is from a future aria system: %d. Current version is: %d",
-            (int) buffer[CF_VERSION_OFFSET], CONTROL_FILE_VERSION);
+    snprintf(errmsg_buff, sizeof(errmsg_buff), "File is from a future aria system: %d. Current version is: %d",
+             (int) buffer[CF_VERSION_OFFSET], CONTROL_FILE_VERSION);
     errmsg= errmsg_buff;
     goto err;
   }
@@ -402,10 +402,10 @@ CONTROL_FILE_ERROR ma_control_file_open(my_bool create_if_missing,
       new_cf_create_time_size + new_cf_changeable_size > file_size)
   {
     error= CONTROL_FILE_INCONSISTENT_INFORMATION;
-    sprintf(errmsg_buff,
-            "Sizes stored in control file are inconsistent. "
-            "create_time_size: %u  changeable_size: %u  file_size: %llu",
-            new_cf_create_time_size, new_cf_changeable_size, (ulonglong) file_size);
+    snprintf(errmsg_buff, sizeof(errmsg_buff),
+             "Sizes stored in control file are inconsistent. "
+             "create_time_size: %u  changeable_size: %u  file_size: %llu",
+             new_cf_create_time_size, new_cf_changeable_size, (ulonglong) file_size);
     errmsg= errmsg_buff;
     goto err;
   }
@@ -414,9 +414,9 @@ CONTROL_FILE_ERROR ma_control_file_open(my_bool create_if_missing,
   if (new_block_size != maria_block_size && maria_block_size)
   {
     error= CONTROL_FILE_WRONG_BLOCKSIZE;
-    sprintf(errmsg_buff,
-            "Block size in control file (%u) is different than given aria_block_size: %u",
-            new_block_size, (uint) maria_block_size);
+    snprintf(errmsg_buff, sizeof(errmsg_buff),
+             "Block size in control file (%u) is different than given aria_block_size: %u",
+             new_block_size, (uint) maria_block_size);
     errmsg= errmsg_buff;
     goto err;
   }
@@ -464,6 +464,15 @@ err:
   DBUG_RETURN(error);
 }
 
+/*
+  The most common way to open the control file when writing tests
+*/
+
+CONTROL_FILE_ERROR ma_control_file_open_or_create()
+{
+  return ma_control_file_open(TRUE, TRUE, TRUE,
+                              control_file_open_flags);
+}
 
 /*
   Write information durably to the control file; stores this information into
@@ -570,6 +579,54 @@ int ma_control_file_write_and_force(LSN last_checkpoint_lsn_arg,
 }
 
 
+/**
+  Build an image of the control file with the given changeable values,
+  without writing the file. The create-time part is read from the file.
+
+  @param buffer                  CF_MAX_SIZE bytes for the image
+  @param last_checkpoint_lsn_arg LSN of the checkpoint to recover from
+  @param last_logno_arg          number of the last log file
+  @param max_trid_arg            maximum transaction longid
+
+  @return size of the image in bytes
+  @retval 0 on error
+*/
+
+uint ma_control_file_image(uchar *buffer, LSN last_checkpoint_lsn_arg,
+                           uint32 last_logno_arg, TrID max_trid_arg)
+{
+  uchar *changeable= buffer + cf_create_time_size;
+  uint changeable_size;
+  DBUG_ENTER("ma_control_file_image");
+
+  if (control_file_fd < 0 ||
+      my_pread(control_file_fd, buffer, cf_create_time_size, 0,
+               MYF(MY_FNABP | MY_WME)))
+    DBUG_RETURN(0);
+
+  if (cf_create_time_size != uint2korr(buffer + CF_CREATE_TIME_SIZE_OFFSET) ||
+      my_checksum(0, buffer, cf_create_time_size - CF_CHECKSUM_SIZE) !=
+      uint4korr(buffer + cf_create_time_size - CF_CHECKSUM_SIZE))
+    DBUG_RETURN(0);
+
+  /* ma_control_file_open() checks the changeable part up to this size */
+  changeable_size= uint2korr(buffer + CF_CHANGEABLE_SIZE_OFFSET);
+  set_if_bigger(changeable_size, CF_CHANGEABLE_TOTAL_SIZE);
+  if (cf_create_time_size + changeable_size > CF_MAX_SIZE)
+    DBUG_RETURN(0);
+
+  bzero(changeable, changeable_size);
+  lsn_store(changeable + CF_LSN_OFFSET, last_checkpoint_lsn_arg);
+  int4store(changeable + CF_FILENO_OFFSET, last_logno_arg);
+  transid_store(changeable + CF_MAX_TRID_OFFSET, max_trid_arg);
+  int4store(changeable,
+            my_checksum(0, changeable + CF_CHECKSUM_SIZE,
+                        uint2korr(buffer + CF_CHANGEABLE_SIZE_OFFSET) -
+                        CF_CHECKSUM_SIZE));
+  DBUG_RETURN(cf_create_time_size + changeable_size);
+}
+
+
 /*
   Free resources taken by control file subsystem
 
@@ -649,7 +706,7 @@ my_bool print_aria_log_control()
   int error= CONTROL_FILE_UNKNOWN_ERROR;
   uint recovery_fails;
   File file;
-  DBUG_ENTER("ma_control_file_open");
+  DBUG_ENTER("print_aria_log_control");
 
   if (fn_format(name, CONTROL_FILE_BASE_NAME,
                 maria_data_root, "", MYF(MY_WME)) == NullS)
@@ -718,17 +775,17 @@ my_bool print_aria_log_control()
       new_cf_create_time_size + new_cf_changeable_size > file_size)
   {
     error= CONTROL_FILE_INCONSISTENT_INFORMATION;
-    sprintf(errmsg_buff,
-            "Sizes stored in control file are inconsistent. "
-            "create_time_size: %u  changeable_size: %u  file_size: %llu",
-            new_cf_create_time_size, new_cf_changeable_size, (ulonglong) file_size);
+    snprintf(errmsg_buff, sizeof(errmsg_buff),
+             "Sizes stored in control file are inconsistent. "
+             "create_time_size: %u  changeable_size: %u  file_size: %llu",
+             new_cf_create_time_size, new_cf_changeable_size, (ulonglong) file_size);
     errmsg= errmsg_buff;
     goto err;
   }
   checkpoint_lsn= lsn_korr(buffer + new_cf_create_time_size +
                            CF_LSN_OFFSET);
   logno= uint4korr(buffer + new_cf_create_time_size + CF_FILENO_OFFSET);
-  my_uuid2str(buffer + CF_UUID_OFFSET, uuid_str);
+  my_uuid2str(buffer + CF_UUID_OFFSET, uuid_str, 1);
   uuid_str[MY_UUID_STRING_LENGTH]= 0;
 
   printf("Block size:          %u\n", uint2korr(buffer + CF_BLOCKSIZE_OFFSET));

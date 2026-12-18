@@ -41,7 +41,8 @@ void history_state_free(void *closed_history_)
 }
 
 
-static int dummy_maria_create_trn_hook(MARIA_HA *info __attribute__((unused)))
+static int dummy_maria_create_trn_hook(MARIA_HA *info __attribute__((unused)),
+                                       my_bool all __attribute__((unused)))
 {
   return 0;
 }
@@ -108,7 +109,7 @@ void maria_end(void)
     if (translog_status == TRANSLOG_OK || translog_status == TRANSLOG_READONLY)
       translog_destroy();
     end_pagecache(maria_log_pagecache, TRUE);
-    end_pagecache(maria_pagecache, TRUE);
+    multi_end_pagecache(&maria_pagecaches);
     ma_control_file_end();
     mysql_mutex_destroy(&THR_LOCK_maria);
     my_hash_free(&maria_stored_state);
@@ -141,7 +142,7 @@ my_bool maria_upgrade()
       We start by renaming all log files, so that if we get a crash
       we will continue from where we left.
     */
-    uint i;
+    size_t i;
     MY_DIR *dir= my_dir(maria_data_root, MYF(MY_WME));
     if (!dir)
       DBUG_RETURN(1);

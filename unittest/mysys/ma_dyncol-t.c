@@ -652,6 +652,8 @@ void test_update_many(uint *column_numbers, uint *column_values,
                                       update_count);
   res= (DYNAMIC_COLUMN_VALUE *)malloc(sizeof(DYNAMIC_COLUMN_VALUE) *
                                       result_count);
+  if (!val || !upd || !res)
+    BAIL_OUT("malloc failed (out of memory)");
 
 
   for (i= 0; i < column_count; i++)
@@ -770,13 +772,101 @@ static void test_overlong_int(DYNAMIC_COLUMN_TYPE type, const char *msg)
   mariadb_dyncol_free(&str);
 }
 
+/*
+  A crafted record can encode a decimal's intg/frac digit count as a
+  var-uint wide enough that narrowing it to int wraps around into a
+  small, in-range value (2^32+1 truncates to 1 on 32-bit int). The
+  decoder must reject the value using its full width, before narrowing.
+  See MDEV-41144.
+*/
+static void test_decimal_precision_overflow()
+{
+  DYNAMIC_COLUMN str;
+  DYNAMIC_COLUMN bad;
+  DYNAMIC_COLUMN_VALUE val, res;
+  uint column_nr= 1;
+  int rc;
+  char num[]= "5";
+  char *end= num + 1;
+  /* var-uint encoding of 2^32+1, which truncates to 1 as a 32-bit int */
+  const uchar wide_intg[]= {0x81, 0x80, 0x80, 0x80, 0x10};
+
+  mariadb_dyncol_prepare_decimal(&val);
+  string2decimal(num, &val.x.decimal.value, &end);
+
+  rc= mariadb_dyncol_create_many_num(&str, 1, &column_nr, &val, 1);
+  ok(rc == ER_DYNCOL_OK, "create decimal");
+
+  /*
+    decimal "5" is stored as the last 3 bytes of the record: a 1-byte
+    intg (1), a 1-byte frac (0) and 1 byte of binary payload. Replace
+    the 1-byte intg with a 5-byte encoding of the same truncated value.
+  */
+  bad.length= str.length - 3 + sizeof(wide_intg) + 2;
+  bad.max_length= bad.length;
+  bad.alloc_increment= 0;
+  bad.str= (char *) malloc(bad.length);
+  memcpy(bad.str, str.str, str.length - 3);
+  memcpy(bad.str + str.length - 3, wide_intg, sizeof(wide_intg));
+  memcpy(bad.str + str.length - 3 + sizeof(wide_intg), str.str + str.length - 2, 2);
+
+  rc= mariadb_dyncol_get_num(&bad, column_nr, &res);
+  ok(rc == ER_DYNCOL_FORMAT, "wide intg varint rejected");
+
+  free(bad.str);
+  mariadb_dyncol_free(&str);
+}
+
+static void test_mdev_41651()
+{
+  DYNAMIC_COLUMN str;
+  DYNAMIC_COLUMN bad;
+  LEX_STRING keys[2]= {{(char *) "a", 1}, {(char *) "bb", 2}};
+  DYNAMIC_COLUMN_VALUE vals[2];
+  LEX_STRING *names= NULL;
+  uint count= 0;
+  int rc;
+
+  vals[0].type= DYN_COL_INT;
+  vals[0].x.long_value= 1;
+  vals[1].type= DYN_COL_INT;
+  vals[1].x.long_value= 2;
+
+  rc= mariadb_dyncol_create_many_named(&str, 2, keys, vals, 1);
+  if (rc != ER_DYNCOL_OK || str.length < 7)
+    BAIL_OUT("could not create the named dynamic column");
+  /* entry 0's name offset is the 2 bytes after the 5-byte header */
+  ok((str.str[0] & 0x04) && str.str[5] == 0 && str.str[6] == 0,
+     "%s", "named record layout");
+
+  bad.length= str.length;
+  bad.max_length= bad.length;
+  bad.alloc_increment= 0;
+  bad.str= (char *) malloc(bad.length);
+  if (!bad.str)
+    BAIL_OUT("malloc failed (out of memory)");
+  memcpy(bad.str, str.str, str.length);
+  bad.str[5]= (char) 0xFF;              /* entry 0: name offset 0xFFFF */
+  bad.str[6]= (char) 0xFF;
+
+  rc= mariadb_dyncol_list_named(&bad, &count, &names);
+  ok(rc == ER_DYNCOL_FORMAT, "%s", "bad name offset rejected");
+  ok(names == NULL && count == 0, "%s", "names reset after an error");
+
+  my_free(names);
+  free(bad.str);
+  mariadb_dyncol_free(&str);
+}
+
+
+#define BIG_STRING_SIZE (1024*1024)
 int main(int argc __attribute__((unused)), char **argv)
 {
   uint i;
-  char *big_string= (char *)malloc(1024*1024);
+  char *big_string= (char *)malloc(BIG_STRING_SIZE);
 
   MY_INIT(argv[0]);
-  plan(72);
+  plan(77);
 
   if (!big_string)
     exit(1);
@@ -815,15 +905,15 @@ int main(int argc __attribute__((unused)), char **argv)
   test_value_single_string("", 1, charset_list[0]);
   test_value_single_string("1234567890", 11, charset_list[0]);
   test_value_single_string("nulls\0\0\0\0\0", 10, charset_list[0]);
-  sprintf(big_string, "%x", 0x7a);
+  snprintf(big_string, BIG_STRING_SIZE, "%x", 0x7a);
   test_value_single_string(big_string, 0x7a, charset_list[0]);
-  sprintf(big_string, "%x", 0x80);
+  snprintf(big_string, BIG_STRING_SIZE, "%x", 0x80);
   test_value_single_string(big_string, 0x80, charset_list[0]);
-  sprintf(big_string, "%x", 0x7ffa);
+  snprintf(big_string, BIG_STRING_SIZE, "%x", 0x7ffa);
   test_value_single_string(big_string, 0x7ffa, charset_list[0]);
-  sprintf(big_string, "%x", 0x8000);
+  snprintf(big_string, BIG_STRING_SIZE, "%x", 0x8000);
   test_value_single_string(big_string, 0x8000, charset_list[0]);
-  sprintf(big_string, "%x", 1024*1024);
+  snprintf(big_string, BIG_STRING_SIZE, "%x", 1024*1024);
   test_value_single_string(big_string, 1024*1024, charset_list[0]);
   test_value_single_date(0, 0, 0, "zero date");
   test_value_single_date(9999, 12, 31, "max date");
@@ -912,6 +1002,8 @@ int main(int argc __attribute__((unused)), char **argv)
   test_mdev_9773();
   test_overlong_int(DYN_COL_UINT, "uint");
   test_overlong_int(DYN_COL_INT, "sint");
+  test_decimal_precision_overflow();
+  test_mdev_41651();
 
   my_end(0);
   return exit_status();

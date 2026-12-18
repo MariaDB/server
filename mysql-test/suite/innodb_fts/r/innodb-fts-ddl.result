@@ -75,10 +75,10 @@ INSERT INTO fts_test (title,body) VALUES
 ('1001 MySQL Tricks','1. Never run mysqld as root. 2. ...'),
 ('MySQL vs. YourSQL','In the following database comparison ...'),
 ('MySQL Security','When configured properly, MySQL ...');
-CREATE FULLTEXT INDEX idx on fts_test (title, body) LOCK=NONE;
+ALTER TABLE fts_test ADD FULLTEXT `idx` (title, body), ALGORITHM=NOCOPY, LOCK=NONE;
 ERROR 0A000: LOCK=NONE is not supported. Reason: Fulltext index creation requires a lock. Try LOCK=SHARED
 ALTER TABLE fts_test ADD FULLTEXT `idx` (title, body), ALGORITHM=NOCOPY;
-ALTER TABLE fts_test ROW_FORMAT=REDUNDANT, LOCK=NONE;
+ALTER TABLE fts_test ROW_FORMAT=REDUNDANT, ALGORITHM=INPLACE, LOCK=NONE;
 ERROR 0A000: LOCK=NONE is not supported. Reason: Fulltext index creation requires a lock. Try LOCK=SHARED
 ALTER TABLE fts_test ROW_FORMAT=REDUNDANT;
 SELECT * FROM fts_test WHERE MATCH (title, body)
@@ -120,7 +120,7 @@ INSERT INTO fts_test (title, text) VALUES
 ANALYZE TABLE fts_test;
 set @@auto_increment_increment=1;
 select *, match(title, text)  AGAINST ('database') as score
-from fts_test order by score desc;
+from fts_test order by score desc, FTS_DOC_ID;
 FTS_DOC_ID	title	text	score
 11	MySQL Tutorial	DBMS stands for DataBase ...	0.22764469683170319
 51	MySQL vs. YourSQL	In the following database comparison ...	0.22764469683170319
@@ -238,14 +238,17 @@ DROP TABLE t1;
 SET NAMES utf8;
 CREATE TABLE t1(f1 INT NOT NULL)ENGINE=InnoDB;
 ALTER TABLE t1 ADD FTS_DOC_ıD BIGINT UNSIGNED NOT NULL, ALGORITHM=COPY;
-ALTER TABLE t1 DROP COLUMN FTS_DOC_ıD;
+ERROR 42000: Incorrect column name 'FTS_DOC_ıD'
 ALTER TABLE t1 ADD FTS_DOC_ıD BIGINT UNSIGNED NOT NULL, ALGORITHM=INPLACE;
+ERROR 42000: Incorrect column name 'FTS_DOC_ıD'
 DROP TABLE t1;
 CREATE TABLE t1 (f1 INT NOT NULL)ENGINE=InnoDB;
 ALTER TABLE t1 ADD FTS_DOC_İD BIGINT UNSIGNED NOT NULL, ALGORITHM=INPLACE;
-ERROR 42000: Incorrect column name 'FTS_DOC_İD'
+DROP TABLE t1;
+CREATE TABLE t1 (f1 INT NOT NULL)ENGINE=InnoDB;
 ALTER TABLE t1 ADD FTS_DOC_İD BIGINT UNSIGNED NOT NULL, ALGORITHM=COPY;
-ERROR 42000: Incorrect column name 'FTS_DOC_İD'
+DROP TABLE t1;
+CREATE TABLE t1 (f1 INT NOT NULL)ENGINE=InnoDB;
 ALTER TABLE t1 ADD fts_doc_id INT, ALGORITHM=COPY;
 ERROR 42000: Incorrect column name 'fts_doc_id'
 ALTER TABLE t1 ADD fts_doc_id INT, ALGORITHM=INPLACE;
@@ -262,7 +265,7 @@ SHOW CREATE TABLE t1;
 Table	Create Table
 t1	CREATE TABLE `t1` (
   `f1` int(11) NOT NULL
-) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 DROP TABLE t1;
 #
 # MDEV-25271 Double free of table when inplace alter
@@ -342,3 +345,31 @@ INSERT INTO db.t VALUES (1,'foo'),(2,'bar');
 ALTER TABLE db.t FORCE, RENAME to test.t;
 DROP DATABASE db;
 DROP TABLE IF EXISTS test.t;
+#
+# MDEV-41751 A FULLTEXT index added later misses rows when the first
+# one was added to an empty table
+#
+CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(200), b VARCHAR(200)) ENGINE=InnoDB;
+ALTER TABLE t ADD FULLTEXT INDEX fa (a);
+INSERT INTO t VALUES (1, 'spoken', 'United Kingdom'),
+(2, 'Anglo-Saxon kingdoms', 'United Kingdom'),
+(3, 'roots from Latin', 'lingua franca'), (4, 'other', 'text');
+ALTER TABLE t ADD FULLTEXT INDEX fab (a, b);
+SELECT id FROM t WHERE MATCH (a, b) AGAINST ('+kingdom' IN BOOLEAN MODE);
+id
+1
+2
+SELECT id FROM t WHERE MATCH (a, b) AGAINST ('kingdom');
+id
+1
+2
+DROP TABLE t;
+CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(200), b VARCHAR(200),
+FULLTEXT INDEX fa (a)) ENGINE=InnoDB;
+ALTER TABLE t FORCE;
+INSERT INTO t VALUES (1, 'spoken', 'United Kingdom'), (2, 'other', 'text');
+ALTER TABLE t ADD FULLTEXT INDEX fb (b);
+SELECT id FROM t WHERE MATCH (b) AGAINST ('+kingdom' IN BOOLEAN MODE);
+id
+1
+DROP TABLE t;

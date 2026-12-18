@@ -16,62 +16,14 @@
 
 #include "vio_priv.h"
 #include <ssl_compat.h>
+#include <stdio.h>
+#include <errno.h>
+#include <string.h>
 
 #ifdef HAVE_OPENSSL
-#include <openssl/dh.h>
-#include <openssl/bn.h>
-
-static my_bool     ssl_algorithms_added    = FALSE;
-static my_bool     ssl_error_strings_loaded= FALSE;
-
-/* the function below was generated with "openssl dhparam -2 -C 2048" */
-#ifndef HAVE_WOLFSSL
-static
-DH *get_dh2048()
-{
-    static unsigned char dhp_2048[] = {
-        0xA1,0xBB,0x7C,0x20,0xC5,0x5B,0xC0,0x7B,0x21,0x8B,0xD6,0xA8,
-        0x15,0xFC,0x3B,0xBA,0xAB,0x9F,0xDF,0x68,0xC4,0x79,0x78,0x0D,
-        0xC1,0x12,0x64,0xE4,0x15,0xC9,0x66,0xDB,0xF6,0xCB,0xB3,0x39,
-        0x02,0x5B,0x78,0x62,0xFB,0x09,0xAE,0x09,0x6B,0xDD,0xD4,0x5D,
-        0x97,0xBC,0xDC,0x7F,0xE6,0xD6,0xF1,0xCB,0xF5,0xEB,0xDA,0xA7,
-        0x2E,0x5A,0x43,0x2B,0xE9,0x40,0xE2,0x85,0x00,0x1C,0xC0,0x0A,
-        0x98,0x77,0xA9,0x31,0xDE,0x0B,0x75,0x4D,0x1E,0x1F,0x16,0x83,
-        0xCA,0xDE,0xBD,0x21,0xFC,0xC1,0x82,0x37,0x36,0x33,0x0B,0x66,
-        0x06,0x3C,0xF3,0xAF,0x21,0x57,0x57,0x80,0xF6,0x94,0x1B,0xA9,
-        0xD4,0xF6,0x8F,0x18,0x62,0x0E,0xC4,0x22,0xF9,0x5B,0x62,0xCC,
-        0x3F,0x19,0x95,0xCF,0x4B,0x00,0xA6,0x6C,0x0B,0xAF,0x9F,0xD5,
-        0xFA,0x3D,0x6D,0xDA,0x30,0x83,0x07,0x91,0xAC,0x15,0xFF,0x8F,
-        0x59,0x54,0xEA,0x25,0xBC,0x4E,0xEB,0x6A,0x54,0xDF,0x75,0x09,
-        0x72,0x0F,0xEF,0x23,0x70,0xE0,0xA8,0x04,0xEA,0xFF,0x90,0x54,
-        0xCD,0x84,0x18,0xC0,0x75,0x91,0x99,0x0F,0xA1,0x78,0x0C,0x07,
-        0xB7,0xC5,0xDE,0x55,0x06,0x7B,0x95,0x68,0x2C,0x33,0x39,0xBC,
-        0x2C,0xD0,0x6D,0xDD,0xFA,0xDC,0xB5,0x8F,0x82,0x39,0xF8,0x67,
-        0x44,0xF1,0xD8,0xF7,0x78,0x11,0x9A,0x77,0x9B,0x53,0x47,0xD6,
-        0x2B,0x5D,0x67,0xB8,0xB7,0xBC,0xC1,0xD7,0x79,0x62,0x15,0xC2,
-        0xC5,0x83,0x97,0xA7,0xF8,0xB4,0x9C,0xF6,0x8F,0x9A,0xC7,0xDA,
-        0x1B,0xBB,0x87,0x07,0xA7,0x71,0xAD,0xB2,0x8A,0x50,0xF8,0x26,
-        0x12,0xB7,0x3E,0x0B,
-    };
-    static unsigned char dhg_2048[] = {
-        0x02
-    };
-    DH *dh = DH_new();
-    BIGNUM *dhp_bn, *dhg_bn;
-
-    if (dh == NULL)
-        return NULL;
-    dhp_bn = BN_bin2bn(dhp_2048, sizeof (dhp_2048), NULL);
-    dhg_bn = BN_bin2bn(dhg_2048, sizeof (dhg_2048), NULL);
-    if (dhp_bn == NULL || dhg_bn == NULL
-            || !DH_set0_pqg(dh, dhp_bn, NULL, dhg_bn)) {
-        DH_free(dh);
-        BN_free(dhp_bn);
-        BN_free(dhg_bn);
-        return NULL;
-    }
-    return dh;
-}
+#include <openssl/x509.h>
+#ifndef X509_VERSION_3
+#define X509_VERSION_3 2
 #endif
 
 static const char*
@@ -95,6 +47,63 @@ sslGetErrString(enum enum_ssl_init_error e)
   return ssl_error_string[e];
 }
 
+static EVP_PKEY *vio_keygen()
+{
+  EVP_PKEY_CTX *ctx;
+  EVP_PKEY *pkey = NULL;
+
+  if (!(ctx= EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL)))
+    return NULL;
+
+  if (EVP_PKEY_keygen_init(ctx) <= 0)
+    goto end;
+
+  if (EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, 4096) <= 0)
+    goto end;
+
+  if (EVP_PKEY_keygen(ctx, &pkey) <= 0)
+    pkey= NULL; /* just in case */
+
+end:
+  EVP_PKEY_CTX_free(ctx);
+  return pkey;
+}
+
+static X509 *vio_gencert(EVP_PKEY *pkey)
+{
+  X509 *x;
+  X509_NAME *name;
+
+  if (!(x= X509_new()))
+    goto err;
+
+  if (!X509_set_version(x, X509_VERSION_3))
+    goto err;
+  if (!ASN1_INTEGER_set(X509_get_serialNumber(x), 1))
+    goto err;
+  if (!(name= X509_get_subject_name(x)))
+    goto err;
+  if (!X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+         (uchar*)STRING_WITH_LEN("MariaDB Server"), -1, 0))
+    goto err;
+  if (!X509_set_issuer_name(x, name))
+    goto err;
+  if (!X509_gmtime_adj(X509_get_notBefore(x), 0))
+    goto err;
+  if (!X509_gmtime_adj(X509_get_notAfter(x), 60*60*24*365*10))
+    goto err;
+  if (!X509_set_pubkey(x, pkey))
+    goto err;
+  if (!X509_sign(x, pkey, EVP_sha256()))
+    goto err;
+
+  return x;
+
+err:
+  X509_free(x);
+  return NULL;
+}
+
 static int
 vio_set_cert_stuff(SSL_CTX *ctx, const char *cert_file, const char *key_file,
                    my_bool is_client, enum enum_ssl_init_error* error)
@@ -103,14 +112,38 @@ vio_set_cert_stuff(SSL_CTX *ctx, const char *cert_file, const char *key_file,
   DBUG_PRINT("enter", ("ctx: %p cert_file: %s  key_file: %s",
 		       ctx, cert_file, key_file));
 
-  if (!cert_file &&  key_file)
+  if (!cert_file && !key_file)
+  {
+    if (!is_client)
+    {
+      EVP_PKEY *pkey;
+      X509 *x509;
+      if (!(pkey= vio_keygen()) || SSL_CTX_use_PrivateKey(ctx, pkey) < 1)
+      {
+        *error= SSL_INITERR_KEY;
+        fprintf(stderr, "SSL error: %s\n", sslGetErrString(*error));
+        DBUG_RETURN(1);
+      }
+
+      if (!(x509= vio_gencert(pkey)) || SSL_CTX_use_certificate(ctx, x509) < 1)
+      {
+        *error= SSL_INITERR_CERT;
+        fprintf(stderr, "SSL error: %s\n", sslGetErrString(*error));
+        DBUG_RETURN(1);
+      }
+      EVP_PKEY_free(pkey);      /* decrement refcnt */
+      X509_free(x509);          /* ditto */
+    }
+    DBUG_RETURN(0);
+  }
+
+  /* cert and key can be combined in one file */
+  if (!cert_file)
     cert_file= key_file;
-  
-  if (!key_file &&  cert_file)
+  else if (!key_file)
     key_file= cert_file;
 
-  if (cert_file &&
-      SSL_CTX_use_certificate_chain_file(ctx, cert_file) <= 0)
+  if (SSL_CTX_use_certificate_chain_file(ctx, cert_file) <= 0)
   {
     *error= SSL_INITERR_CERT;
     DBUG_PRINT("error",("%s from file '%s'", sslGetErrString(*error), cert_file));
@@ -121,8 +154,7 @@ vio_set_cert_stuff(SSL_CTX *ctx, const char *cert_file, const char *key_file,
     DBUG_RETURN(1);
   }
 
-  if (key_file &&
-      SSL_CTX_use_PrivateKey_file(ctx, key_file, SSL_FILETYPE_PEM) <= 0)
+  if (SSL_CTX_use_PrivateKey_file(ctx, key_file, SSL_FILETYPE_PEM) <= 0)
   {
     *error= SSL_INITERR_KEY;
     DBUG_PRINT("error", ("%s from file '%s'", sslGetErrString(*error), key_file));
@@ -137,7 +169,7 @@ vio_set_cert_stuff(SSL_CTX *ctx, const char *cert_file, const char *key_file,
     If certificate is used check if private key matches.
     Note, that server side has to use certificate.
   */
-  if ((cert_file != NULL || !is_client) && !SSL_CTX_check_private_key(ctx))
+  if (!SSL_CTX_check_private_key(ctx))
   {
     *error= SSL_INITERR_NOMATCH;
     DBUG_PRINT("error", ("%s",sslGetErrString(*error)));
@@ -150,19 +182,14 @@ vio_set_cert_stuff(SSL_CTX *ctx, const char *cert_file, const char *key_file,
   DBUG_RETURN(0);
 }
 
-
+/* wolfSSL needs explicit initialization before its crypto is used */
 void vio_check_ssl_init()
 {
-  if (!ssl_algorithms_added)
+  static my_bool ssl_initialized= FALSE;
+  if (!ssl_initialized)
   {
-    ssl_algorithms_added= TRUE;
+    ssl_initialized= TRUE;
     OPENSSL_init_ssl(0, NULL);
-  }
-
-  if (!ssl_error_strings_loaded)
-  {
-    ssl_error_strings_loaded= TRUE;
-    SSL_load_error_strings();
   }
 }
 
@@ -221,54 +248,156 @@ static long vio_tls_protocol_options(ulonglong tls_version)
   return (disabled_tls_protocols | disabled_ssl_protocols);
 }
 
+/* Passphrase handlers */
+
+/**
+  Read a passphrase from a file
+  @param buf      Buffer to store the passphrase
+  @param size     Size of the buffer
+  @param filename Name of the file to read the passphrase from
+  @retval Length of the passphrase
+*/
+static int passwd_from_file(char* buf, int size, const char* filename)
+{
+  char *passwd= NULL;
+  FILE *fp= fopen(filename, "r");
+  if (fp)
+  {
+    passwd= fgets(buf, size, fp);
+    fclose(fp);
+  }
+  else
+  {
+    fprintf(stderr,
+        "SSL passphrase error: failed to open file '%s': %s (errno %d)\n ",
+        filename, strerror(errno), errno);
+  }
+  return passwd?(int)strlen(passwd):0;
+}
+
+/**
+  Read a passphrase from a given string
+  @param buf      Buffer to store the passphrase
+  @param size     Size of the buffer
+  @param pass     clear text passphrase
+  @retval Length of the passphrase
+*/
+static int passwd_from_string(char *buf, int size, const char *pass)
+{
+  int len= (int) (strmake(buf, pass, size) - buf);
+  return MY_MIN(len, size - 1);
+}
+
+/**
+  Read a passphrase from an environment variable
+  @param buf      Buffer to store the passphrase
+  @param size     Size of the buffer
+  @param var      Name of the environment variable
+  @retval Length of the passphrase
+*/
+static int passwd_from_env(char *buf, int size, const char *var)
+{
+  char *val= getenv(var);
+  if (!val)
+  {
+    fprintf(stderr,
+        "SSL passphrase error: environment variable '%s' not found\n", var);
+    return 0;
+  }
+  return passwd_from_string(buf, size, val);
+}
+
+/**
+  Passphrase callback for SSL_CTX_set_default_passwd_cb
+
+  Depending on the prefix in the command string, it will call the appropriate
+  handler to get the passphrase
+
+  Currently supported prefixes are:
+  - pass:  - passphrase is given as a string
+  - file:  - passphrase is read from a file
+  - env:   - passphrase is read from an environment variable
+
+  The meaning is the same as passphrase parameter for openssl command line
+  utility (see https://docs.openssl.org/3.4/man1/openssl-passphrase-options/#synopsis)
+  Some prefixes are not supported, e.g stdin: or fd:
+
+  @param buf      Buffer to store the passphrase
+  @retval length of the passphrase
+*/
+static int ssl_external_passwd_cb(char *buf, int size, int rw, void *userdata)
+{
+  /* Prefixes and their handlers */
+  struct Handler
+  {
+    const char *prefix;
+    size_t prefix_len;
+    int (*handler)(char *, int, const char *);
+  };
+
+  static const struct Handler handlers[]=
+  {
+    {STRING_WITH_LEN("pass:"), passwd_from_string},
+    {STRING_WITH_LEN("file:"), passwd_from_file},
+    {STRING_WITH_LEN("env:"), passwd_from_env}
+  };
+  const char *strdata= (const char *) userdata;
+  (void) rw; /* unused */
+  DBUG_ASSERT(buf);
+  DBUG_ASSERT(size > 0);
+  DBUG_ASSERT(userdata);
+
+  for (size_t i= 0; i < array_elements(handlers); i++)
+  {
+    const struct Handler *h= &handlers[i];
+    if (strncmp(strdata, h->prefix, h->prefix_len) == 0)
+    {
+      int len= h->handler(buf, size, strdata + h->prefix_len);
+      // Trim trailing newlines
+      while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
+      {
+        buf[--len]= 0;
+      }
+      return len;
+    }
+  }
+  fprintf(stderr, "SSL passphrase error: ssl-passphrase value must be "
+         "prefixed with 'file:', 'env:', or 'pass:'\n");
+  return 0; // No matching prefix found
+}
+
+/*
+  If some optional parameters indicate empty strings, then
+  for compatibility with SSL libraries, replace them with NULL,
+  otherwise these libraries will try to open files with an empty
+  name, etc., and they will return an error code instead of performing
+  the necessary operations:
+*/
+#define fix_value(X) if (X && !X[0]) X= NULL
+
 /************************ VioSSLFd **********************************/
 static struct st_VioSSLFd *
-new_VioSSLFd(const char *key_file, const char *cert_file,
-             const char *ca_file, const char *ca_path,
-             const char *cipher, my_bool is_client_method,
-             enum enum_ssl_init_error *error,
-             const char *crl_file, const char *crl_path, ulonglong tls_version)
+new_VioSSLFd(const char *key_file, const char *cert_file, const char *ca_file,
+             const char *ca_path, const char *cipher, my_bool is_client_method,
+             enum enum_ssl_init_error *error, const char *crl_file,
+             const char *crl_path, ulonglong tls_version, const char *passphrase)
 {
   struct st_VioSSLFd *ssl_fd;
   long ssl_ctx_options;
   DBUG_ENTER("new_VioSSLFd");
 
-  /*
-    If some optional parameters indicate empty strings, then
-    for compatibility with SSL libraries, replace them with NULL,
-    otherwise these libraries will try to open files with an empty
-    name, etc., and they will return an error code instead performing
-    the necessary operations:
-  */
-  if (ca_file && !ca_file[0])
-  {
-    ca_file  = NULL;
-  }
-  if (ca_path && !ca_path[0])
-  {
-    ca_path  = NULL;
-  }
-  if (crl_file && !crl_file[0])
-  {
-    crl_file = NULL;
-  }
-  if (crl_path && !crl_path[0])
-  {
-    crl_path = NULL;
-  }
+  fix_value(key_file);
+  fix_value(cert_file);
+  fix_value(ca_file);
+  fix_value(ca_path);
+  fix_value(crl_file);
+  fix_value(crl_path);
+  fix_value(cipher);
 
   DBUG_PRINT("enter",
              ("key_file: '%s'  cert_file: '%s'  ca_file: '%s'  ca_path: '%s'  "
-              "cipher: '%s' crl_file: '%s' crl_path: '%s'",
-              key_file ? key_file : "NULL",
-              cert_file ? cert_file : "NULL",
-              ca_file ? ca_file : "NULL",
-              ca_path ? ca_path : "NULL",
-              cipher ? cipher : "NULL",
-              crl_file ? crl_file : "NULL",
-              crl_path ? crl_path : "NULL"));
-
-  vio_check_ssl_init();
+              "cipher: '%s' crl_file: '%s' crl_path: '%s'", key_file,
+              cert_file, ca_file, ca_path, cipher, crl_file, crl_path));
 
   if (!(ssl_fd= ((struct st_VioSSLFd*)
                  my_malloc(key_memory_vio_ssl_fd,
@@ -281,6 +410,12 @@ new_VioSSLFd(const char *key_file, const char *cert_file,
     *error= SSL_INITERR_MEMFAIL;
     DBUG_PRINT("error", ("%s", sslGetErrString(*error)));
     goto err1;
+  }
+
+  if (passphrase)
+  {
+    SSL_CTX_set_default_passwd_cb_userdata(ssl_fd->ssl_context, (void *)passphrase);
+    SSL_CTX_set_default_passwd_cb(ssl_fd->ssl_context, ssl_external_passwd_cb);
   }
 
   ssl_ctx_options= vio_tls_protocol_options(tls_version);
@@ -339,24 +474,18 @@ new_VioSSLFd(const char *key_file, const char *cert_file,
 
   if (crl_file || crl_path)
   {
-#ifdef HAVE_WOLFSSL
-    /* CRL does not work with WolfSSL. */
-    DBUG_ASSERT(0);
-    goto err2;
-#else
     X509_STORE *store= SSL_CTX_get_cert_store(ssl_fd->ssl_context);
     /* Load crls from the trusted ca */
     if (X509_STORE_load_locations(store, crl_file, crl_path) == 0 ||
         X509_STORE_set_flags(store,
-                             X509_V_FLAG_CRL_CHECK | 
-                             X509_V_FLAG_CRL_CHECK_ALL) == 0)
+                             X509_V_FLAG_CRL_CHECK |
+                             X509_V_FLAG_CRL_CHECK_ALL) != 1)
     {
       DBUG_PRINT("warning", ("X509_STORE_load_locations for CRL failed"));
       *error= SSL_INITERR_BAD_PATHS;
       DBUG_PRINT("error", ("%s", sslGetErrString(*error)));
       goto err2;
     }
-#endif
   }
 
   if (vio_set_cert_stuff(ssl_fd->ssl_context, cert_file, key_file,
@@ -365,22 +494,6 @@ new_VioSSLFd(const char *key_file, const char *cert_file,
     DBUG_PRINT("error", ("vio_set_cert_stuff failed"));
     goto err2;
   }
-
-#ifndef HAVE_WOLFSSL
-  /* DH stuff */
-  if (!is_client_method)
-  {
-    DH *dh= get_dh2048();
-    if (!SSL_CTX_set_tmp_dh(ssl_fd->ssl_context, dh))
-    {
-      *error= SSL_INITERR_DH;
-      DH_free(dh);
-      goto err2;
-    }
-
-    DH_free(dh);
-  }
-#endif
 
 #ifdef HAVE_WOLFSSL
   /* set IO functions used by wolfSSL */
@@ -401,6 +514,10 @@ err0:
   DBUG_RETURN(0);
 }
 
+int always_ok(int preverify, X509_STORE_CTX* store)
+{
+    return 1;
+}
 
 /************************ VioSSLConnectorFd **********************************/
 struct st_VioSSLFd *
@@ -410,55 +527,23 @@ new_VioSSLConnectorFd(const char *key_file, const char *cert_file,
                       const char *crl_file, const char *crl_path)
 {
   struct st_VioSSLFd *ssl_fd;
-  int verify= SSL_VERIFY_PEER;
-
-  if (ca_file  && ! ca_file[0])  ca_file  = NULL;
-  if (ca_path  && ! ca_path[0])  ca_path  = NULL;
-  if (crl_file && ! crl_file[0]) crl_file = NULL;
-  if (crl_path && ! crl_path[0]) crl_path = NULL;
+  int (*cb)(int, X509_STORE_CTX *) = NULL;
 
   /*
-    If some optional parameters indicate empty strings, then
-    for compatibility with SSL libraries, replace them with NULL,
-    otherwise these libraries will try to open files with an empty
-    name, etc., and they will return an error code instead performing
-    the necessary operations:
+    Don't abort when the certificate cannot be verified if neither
+    ca_file nor ca_path were set.
   */
-  if (ca_file && !ca_file[0])
-  {
-    ca_file  = NULL;
-  }
-  if (ca_path && !ca_path[0])
-  {
-    ca_path  = NULL;
-  }
-  if (crl_file && !crl_file[0])
-  {
-    crl_file = NULL;
-  }
-  if (crl_path && !crl_path[0])
-  {
-    crl_path = NULL;
-  }
+  if ((ca_file == 0 || ca_file[0] == 0) && (ca_path == 0 || ca_path[0] == 0))
+    cb= always_ok;
 
-  /*
-    Turn off verification of servers certificate if both
-    ca_file and ca_path is set to NULL
-  */
-  if (ca_file == 0 && ca_path == 0)
-    verify= SSL_VERIFY_NONE;
-
-  if (!(ssl_fd= new_VioSSLFd(key_file, cert_file, ca_file,
-                             ca_path, cipher, TRUE, error,
-                             crl_file, crl_path, 0)))
+  /* Init the VioSSLFd as a "connector" ie. the client side */
+  if (!(ssl_fd= new_VioSSLFd(key_file, cert_file, ca_file, ca_path, cipher,
+                             TRUE, error, crl_file, crl_path, 0, NULL)))
   {
     return 0;
   }
 
-  /* Init the VioSSLFd as a "connector" ie. the client side */
-
-  SSL_CTX_set_verify(ssl_fd->ssl_context, verify, NULL);
-
+  SSL_CTX_set_verify(ssl_fd->ssl_context, SSL_VERIFY_PEER, cb);
   return ssl_fd;
 }
 
@@ -469,43 +554,17 @@ new_VioSSLAcceptorFd(const char *key_file, const char *cert_file,
 		     const char *ca_file, const char *ca_path,
 		     const char *cipher, enum enum_ssl_init_error* error,
                      const char *crl_file, const char *crl_path,
-                     ulonglong tls_version)
+                     ulonglong tls_version, const char *passphrase)
 {
   struct st_VioSSLFd *ssl_fd;
   int verify= SSL_VERIFY_PEER | SSL_VERIFY_CLIENT_ONCE;
 
-  /*
-    If some optional parameters indicate empty strings, then
-    for compatibility with SSL libraries, replace them with NULL,
-    otherwise these libraries will try to open files with an empty
-    name, etc., and they will return an error code instead performing
-    the necessary operations:
-  */
-  if (ca_file && !ca_file[0])
-  {
-    ca_file  = NULL;
-  }
-  if (ca_path && !ca_path[0])
-  {
-    ca_path  = NULL;
-  }
-  if (crl_file && !crl_file[0])
-  {
-    crl_file = NULL;
-  }
-  if (crl_path && !crl_path[0])
-  {
-    crl_path = NULL;
-  }
-
-  if (!(ssl_fd= new_VioSSLFd(key_file, cert_file, ca_file,
-                             ca_path, cipher, FALSE, error,
-                             crl_file, crl_path, tls_version)))
+  /* Init the the VioSSLFd as a "acceptor" ie. the server side */
+  if (!(ssl_fd= new_VioSSLFd(key_file, cert_file, ca_file, ca_path, cipher,
+                             FALSE, error, crl_file, crl_path, tls_version, passphrase)))
   {
     return 0;
   }
-  /* Init the the VioSSLFd as a "acceptor" ie. the server side */
-
   /* Set max number of cached sessions, returns the previous size */
   SSL_CTX_sess_set_cache_size(ssl_fd->ssl_context, 128);
 

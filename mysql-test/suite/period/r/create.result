@@ -9,18 +9,33 @@ t	CREATE TABLE `t` (
   `e` date NOT NULL,
   PERIOD FOR `mytime` (`s`, `e`),
   PRIMARY KEY (`id`)
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+create view v as select * from t;
+select * from information_schema.periods;
+TABLE_CATALOG	TABLE_SCHEMA	TABLE_NAME	PERIOD	START_COLUMN_NAME	END_COLUMN_NAME
+def	test	t	mytime	s	e
+Warnings:
+Warning	1286	Unknown storage engine 'InnoDB'
+Warning	1286	Unknown storage engine 'InnoDB'
+Warning	1286	Unknown storage engine 'InnoDB'
+select * from information_schema.key_period_usage;
+CONSTRAINT_CATALOG	CONSTRAINT_SCHEMA	CONSTRAINT_NAME	TABLE_CATALOG	TABLE_SCHEMA	TABLE_NAME	PERIOD_NAME
+Warnings:
+Warning	1286	Unknown storage engine 'InnoDB'
+Warning	1286	Unknown storage engine 'InnoDB'
+Warning	1286	Unknown storage engine 'InnoDB'
+drop view v;
 create or replace table t (id int primary key, s timestamp(6), e timestamp(6),
 period for mytime(s,e));
 show create table t;
 Table	Create Table
 t	CREATE TABLE `t` (
   `id` int(11) NOT NULL,
-  `s` timestamp(6) NOT NULL DEFAULT '0000-00-00 00:00:00.000000',
-  `e` timestamp(6) NOT NULL DEFAULT '0000-00-00 00:00:00.000000',
+  `s` timestamp(6) NOT NULL,
+  `e` timestamp(6) NOT NULL,
   PERIOD FOR `mytime` (`s`, `e`),
   PRIMARY KEY (`id`)
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 # SQL16, Part 2, 11.3  <table definition>, Syntax Rules, 2)a)
 # 2) If a <table period definition> TPD is specified, then:
 # a) <table scope> shall not be specified.
@@ -93,12 +108,12 @@ t	CREATE TABLE `t` (
   `e` date NOT NULL,
   PERIOD FOR `mytime` (`s`, `e`),
   CONSTRAINT `mytime` CHECK (`x` > 1)
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 insert t values (2, '2001-01-01', '2001-01-01');
 ERROR 23000: CONSTRAINT `mytime_1` failed for `test`.`t`
 show status like "Feature_application_time_periods";
 Variable_name	Value
-Feature_application_time_periods	6
+Feature_application_time_periods	10
 drop table t;
 # MDEV-29387: Period name with more than 32 symbols crashes the server
 #
@@ -111,3 +126,82 @@ create table t2 (s date, e date, period for
 `abcd123456789012345678901234567890123456789012345678901234567890`
                  (s,e));
 drop table t2;
+#
+# MDEV-41186: 64-character multi-byte period name overflows the buffer
+#
+SET NAMES utf8mb4;
+# No name collision: the implicit constraint keeps the full name
+CREATE TABLE t2 (s DATE NOT NULL, e DATE NOT NULL,
+PERIOD FOR 好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好(s, e));
+SELECT CONSTRAINT_NAME, CHAR_LENGTH(CONSTRAINT_NAME), LENGTH(CONSTRAINT_NAME)
+FROM information_schema.CHECK_CONSTRAINTS
+WHERE TABLE_NAME='t2' ORDER BY CONSTRAINT_NAME;
+CONSTRAINT_NAME	CHAR_LENGTH(CONSTRAINT_NAME)	LENGTH(CONSTRAINT_NAME)
+好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好	64	192
+DROP TABLE t2;
+# Name collision: the implicit constraint gets a well-formed suffixed name
+CREATE TABLE t2 (s DATE NOT NULL, e DATE NOT NULL,
+PERIOD FOR 好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好(s, e),
+CONSTRAINT 好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好 CHECK (s < e));
+SELECT CONSTRAINT_NAME, CHAR_LENGTH(CONSTRAINT_NAME), LENGTH(CONSTRAINT_NAME)
+FROM information_schema.CHECK_CONSTRAINTS
+WHERE TABLE_NAME='t2' ORDER BY CONSTRAINT_NAME;
+CONSTRAINT_NAME	CHAR_LENGTH(CONSTRAINT_NAME)	LENGTH(CONSTRAINT_NAME)
+好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好_1	54	158
+好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好好	64	192
+DROP TABLE t2;
+SET NAMES default;
+# 64-character all-ASCII period name, same collision as above:
+# the generated name must still respect NAME_CHAR_LEN (64 characters)
+CREATE TABLE t2 (s DATE NOT NULL, e DATE NOT NULL,
+PERIOD FOR xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx (s, e),
+CONSTRAINT xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx CHECK (s < e));
+SELECT CONSTRAINT_NAME, CHAR_LENGTH(CONSTRAINT_NAME), LENGTH(CONSTRAINT_NAME)
+FROM information_schema.CHECK_CONSTRAINTS
+WHERE TABLE_NAME='t2' ORDER BY CONSTRAINT_NAME;
+CONSTRAINT_NAME	CHAR_LENGTH(CONSTRAINT_NAME)	LENGTH(CONSTRAINT_NAME)
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx	64	64
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx_1	54	54
+ALTER TABLE t2 DROP CONSTRAINT `xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx_1`;
+ERROR HY000: Can't DROP CONSTRAINT `xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx_1`. Use DROP PERIOD `xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx` for this
+DROP TABLE t2;
+# End of 10.11 tests
+#
+# MDEV-32205 Server crashes in get_schema_key_period_usage_record on server without InnoDB
+#
+# Make sure innodb id disabled, but there's at least one innodb table
+select "yes" from information_schema.tables where engine="innodb" limit 1;
+yes
+yes
+select SUPPORT from information_schema.engines where ENGINE='InnoDB';
+SUPPORT
+NO
+select * from information_schema.periods;
+TABLE_CATALOG	TABLE_SCHEMA	TABLE_NAME	PERIOD	START_COLUMN_NAME	END_COLUMN_NAME
+select * from information_schema.key_period_usage;
+CONSTRAINT_CATALOG	CONSTRAINT_SCHEMA	CONSTRAINT_NAME	TABLE_CATALOG	TABLE_SCHEMA	TABLE_NAME	PERIOD_NAME
+# [DUPLICATE] MDEV-32204 Server crashes in
+# get_schema_key_period_usage_record
+create table t (a date) engine=myisam;
+create table  t1 (a int) engine=merge union = (t) ;
+select 1 from information_schema.key_period_usage;
+1
+Warnings:
+Warning	1168	Unable to open underlying table which is differently defined or of non-MyISAM type or doesn't exist
+Warning	1286	Unknown storage engine 'InnoDB'
+Warning	1286	Unknown storage engine 'InnoDB'
+Warning	1286	Unknown storage engine 'InnoDB'
+drop table t1;
+drop table t;
+create view v1 as select 1;
+create view v2 as select * from v1;
+drop view v1;
+select * from information_schema.key_period_usage;
+CONSTRAINT_CATALOG	CONSTRAINT_SCHEMA	CONSTRAINT_NAME	TABLE_CATALOG	TABLE_SCHEMA	TABLE_NAME	PERIOD_NAME
+Warnings:
+Warning	1286	Unknown storage engine 'InnoDB'
+Warning	1286	Unknown storage engine 'InnoDB'
+Warning	1286	Unknown storage engine 'InnoDB'
+Warning	1356	View 'test.v2' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them
+drop view v2;
+# End of 11.4 tests

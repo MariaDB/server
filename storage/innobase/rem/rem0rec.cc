@@ -1,7 +1,7 @@
 /*****************************************************************************
 
 Copyright (c) 1994, 2016, Oracle and/or its affiliates. All Rights Reserved.
-Copyright (c) 2017, 2022, MariaDB Corporation.
+Copyright (c) 2017, 2023, MariaDB Corporation.
 
 This program is free software; you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
@@ -480,7 +480,7 @@ rec_offs_make_valid(
 	const bool is_alter_metadata = leaf
 		&& rec_is_alter_metadata(rec, *index);
 	ut_ad((leaf && rec_is_metadata(rec, *index))
-	      || index->is_dummy || index->is_ibuf()
+	      || index->is_dummy
 	      || (leaf
 		  ? rec_offs_n_fields(offsets)
 		  <= dict_index_get_n_fields(index)
@@ -882,18 +882,15 @@ rec_get_offsets_func(
 		/* The infimum and supremum records carry 1 field. */
 		ut_ad(is_user_rec || n == 1);
 		ut_ad(!is_user_rec || n_core || index->is_dummy
-		      || dict_index_is_ibuf(index)
 		      || n == n_fields /* dict_stats_analyze_index_level() */
 		      || n - 1
 		      == dict_index_get_n_unique_in_tree_nonleaf(index));
 		ut_ad(!is_user_rec || !n_core || index->is_dummy
-		      || dict_index_is_ibuf(index)
 		      || n == n_fields /* btr_pcur_restore_position() */
 		      || (n + (index->id == DICT_INDEXES_ID) >= n_core));
 
 		if (is_user_rec && n_core && n < index->n_fields) {
 			ut_ad(!index->is_dummy);
-			ut_ad(!dict_index_is_ibuf(index));
 			n = index->n_fields;
 		}
 	}
@@ -1972,7 +1969,7 @@ rec_copy_prefix_to_buf(
 						or NULL */
 	ulint*			buf_size)	/*!< in/out: buffer size */
 {
-	ut_ad(n_fields <= index->n_fields || dict_index_is_ibuf(index));
+	ut_ad(n_fields <= index->n_fields);
 	ut_ad(index->n_core_null_bytes <= UT_BITS_IN_BYTES(index->n_nullable));
 	UNIV_PREFETCH_RW(*buf);
 
@@ -2670,6 +2667,63 @@ rec_offs_make_nth_extern(
 }
 #ifdef WITH_WSREP
 # include "ha_prototypes.h"
+# include <mysql/service_wsrep.h>	/* wsrep_protocol_version */
+
+/** Room left in a write set key buffer for one column.
+
+A column that does not fit is cut, the same way wsrep_store_key_val_for_row()
+cuts the matching row key, so that the two keys still agree. Failing here
+instead fails the statement, and the caller turns the error into a fatal one.
+
+A nullable column spends one byte on the null flag. A SQL NULL value writes
+only that flag byte and nothing else, so it needs just the one byte. A
+non-NULL value needs the flag byte, if any, plus at least one more byte for
+the value itself, or, for a column that cannot be cut, all of it.
+
+A fixed-length column (DATA_INT, DATA_FLOAT, DATA_DOUBLE) cannot be cut: the
+caller reads it out of the record as a whole number, float or double and
+copies it as one unit, so a partial value is not a shorter version of it, it
+is a different value, or for FLOAT and DOUBLE not even a valid one, one that
+mach_float_read()/mach_double_read() reads past to build regardless. Such a
+column is only ever written whole; otherwise it is left out of the key the
+same way a value that does not fit at all is, one flag byte or nothing.
+
+@param buf_len    size of the key buffer
+@param key_len    bytes of the key written so far
+@param len        length of the column in the record, UNIV_SQL_NULL if it is
+                  SQL NULL
+@param col_ref    column of the referenced index
+@param fixed_len  the column cannot be cut: only its full length fits it,
+                  anything less does not
+@param[out] space  bytes left for the value of this column, the null flag
+                   already taken off
+@return false if not even the flag byte (SQL NULL), one byte of the value
+        (otherwise), or, for a column that cannot be cut, all of it, fits;
+        true otherwise */
+static
+bool
+wsrep_fk_key_space_left(
+	ulint			buf_len,
+	ulint			key_len,
+	ulint			len,
+	const dict_col_t*	col_ref,
+	bool			fixed_len,
+	ulint*			space)
+{
+	const ulint	flag_len = (len == UNIV_SQL_NULL
+				    || !(col_ref->prtype & DATA_NOT_NULL))
+				   ? 1 : 0;
+	const ulint	left = buf_len - key_len;
+	const ulint	needed = flag_len
+		+ (len == UNIV_SQL_NULL ? 0 : fixed_len ? len : 1);
+
+	if (left < needed) {
+		return false;
+	}
+
+	*space = left - flag_len;
+	return true;
+}
 
 int
 wsrep_rec_get_foreign_key(
@@ -2678,7 +2732,8 @@ wsrep_rec_get_foreign_key(
 	const rec_t*	rec,	  /* in: physical record */
 	dict_index_t*	index_for,  /* in: index in foreign table */
 	dict_index_t*	index_ref,  /* in: index in referenced table */
-	ibool		new_protocol) /* in: protocol > 1 */
+	ibool		new_protocol, /* in: protocol > 1 */
+	bool*		truncated) /* out: key did not fit buf */
 {
 	const byte*	data;
 	ulint		len;
@@ -2702,11 +2757,11 @@ wsrep_rec_get_foreign_key(
 	ut_ad(rec);
 
 	key_parts = dict_index_get_n_unique_in_tree(index_for);
-	for (i = 0; 
-	     i < key_parts && 
-	       (index_for->type & DICT_CLUSTERED || i < key_parts - 1); 
+	for (i = 0;
+	     i < key_parts &&
+	       (index_for->type & DICT_CLUSTERED || i < key_parts - 1);
 	     i++) {
-		dict_field_t*	  field_f = 
+		dict_field_t*	  field_f =
 			dict_index_get_nth_field(index_for, i);
 		const dict_col_t* col_f = dict_field_get_col(field_f);
                 dict_field_t*	  field_r = 
@@ -2715,13 +2770,40 @@ wsrep_rec_get_foreign_key(
 
 		ut_ad(!rec_offs_nth_default(offsets, i));
 		data = rec_get_nth_field(rec, offsets, i, &len);
-		if (key_len + ((len != UNIV_SQL_NULL) ? len + 1 : 1) > 
-		    *buf_len) {
-			fprintf(stderr,
-				"WSREP: FK key len exceeded "
-				ULINTPF " " ULINTPF " " ULINTPF "\n",
-				key_len, len, *buf_len);
-			goto err_out;
+
+		ulint space;
+		/* Only the new protocol reads these three types out of the
+		record as a whole number, float or double (the switch below,
+		under new_protocol); the old protocol normalizes every type
+		as a string, which already cuts to whatever *buf_len allows
+		on its own. */
+		const bool fixed_len = new_protocol
+			&& (col_f->mtype == DATA_INT
+			    || col_f->mtype == DATA_FLOAT
+			    || col_f->mtype == DATA_DOUBLE);
+
+		if (!wsrep_fk_key_space_left(*buf_len, key_len, len, col_r,
+					     fixed_len, &space)) {
+			/* Not even one byte of this column fits, or it
+			cannot be cut and not all of it fits. */
+			if (truncated) {
+				*truncated = true;
+			}
+			break;
+		}
+
+		if (len != UNIV_SQL_NULL && len > space) {
+			/* Only the raw copy branches below need this: the
+			string branches are given the room they have and cut
+			the normalized value themselves. A fixed_len column
+			must not be cut to a length of its own, so it must not
+			reach here: wsrep_fk_key_space_left() already
+			guaranteed the whole of it fits. */
+			ut_ad(!fixed_len);
+			len = space;
+			if (truncated) {
+				*truncated = true;
+			}
 		}
 
 		if (len == UNIV_SQL_NULL) {
@@ -2733,12 +2815,11 @@ wsrep_rec_get_foreign_key(
 				*buf++ = 0;
 				key_len++;
 			}
-			memcpy(buf, data, len);
-			*buf_len = wsrep_innobase_mysql_sort(
+			*buf_len = wsrep_normalize_string(
 				(int)(col_f->prtype & DATA_MYSQL_TYPE_MASK),
 				dtype_get_charset_coll(col_f->prtype),
-				buf, static_cast<uint>(len),
-				static_cast<uint>(*buf_len));
+				data, buf, static_cast<uint>(len),
+				static_cast<uint>(*buf_len), truncated);
 		} else { /* new protocol */
 			if (!(col_r->prtype & DATA_NOT_NULL)) {
 				*buf++ = 0;
@@ -2764,19 +2845,53 @@ wsrep_rec_get_foreign_key(
 			}
 			case DATA_VARCHAR:
 			case DATA_VARMYSQL:
+				len = wsrep_store_string_key_val(
+					(int)(col_f->prtype & DATA_MYSQL_TYPE_MASK),
+					dtype_get_charset_coll(col_f->prtype),
+					0, data, len, buf,
+					space, false, truncated);
+				break;
 			case DATA_CHAR:
 			case DATA_MYSQL:
-				/* Copy the actual data */
-				memcpy(buf, data, len);
-				len = wsrep_innobase_mysql_sort(
-					(int)
-					(col_f->prtype & DATA_MYSQL_TYPE_MASK),
+				/* A CHAR is stored with the space padding
+				InnoDB happened to leave on it, which is not
+				what the MySQL record holds. Pass the number
+				of characters the column has so that both
+				forms end up as the same key. */
+				len = wsrep_store_string_key_val(
+					(int)(col_f->prtype & DATA_MYSQL_TYPE_MASK),
 					dtype_get_charset_coll(col_f->prtype),
-					buf, len, *buf_len);
+					col_f->mbmaxlen
+					  ? col_f->len / col_f->mbmaxlen : 0,
+					data, len, buf,
+					space, false, truncated);
 				break;
+			case DATA_FIXBINARY:
+				if (wsrep_protocol_version < 5
+				    && !(col_f->prtype
+					 & DATA_BINARY_TYPE)) {
+					/* A UUID, INET6 or INET4 column is
+					stored as fixed length binary, but
+					below protocol version 5
+					wsrep_store_key_val_for_row() still
+					collates the row key of the parent
+					with the character set of the field.
+					Collate the reference key the same
+					way, so that the two match in a
+					cluster that has not fully upgraded
+					yet. */
+					len = wsrep_normalize_string(
+						(int)(col_f->prtype
+						      & DATA_MYSQL_TYPE_MASK),
+						dtype_get_charset_coll(
+							col_f->prtype),
+						data, buf, len, space,
+						truncated);
+					break;
+				}
+				/* fall through */
 			case DATA_BLOB:
 			case DATA_BINARY:
-			case DATA_FIXBINARY:
 			case DATA_GEOMETRY:
 				memcpy(buf, data, len);
 				break;
@@ -2784,12 +2899,14 @@ wsrep_rec_get_foreign_key(
 			case DATA_FLOAT:
 			{
 				float f = mach_float_read(data);
+				ut_ad(len == sizeof(float));
 				memcpy(buf, &f, sizeof(float));
 			}
 			break;
 			case DATA_DOUBLE:
 			{
 				double d = mach_double_read(data);
+				ut_ad(len == sizeof(double));
 				memcpy(buf, &d, sizeof(double));
 			}
 			break;
@@ -2810,11 +2927,5 @@ wsrep_rec_get_foreign_key(
 
 	*buf_len = key_len;
 	return DB_SUCCESS;
-
- err_out:
-	if (UNIV_LIKELY_NULL(heap)) {
-		mem_heap_free(heap);
-	}
-	return DB_ERROR;
 }
 #endif // WITH_WSREP

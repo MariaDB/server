@@ -445,7 +445,7 @@ int TABDEF::GetColCatInfo(PGLOBAL g)
       //case RECFM_OCCUR:
       //case RECFM_PRX:
       case RECFM_OEM:
-        poff = 0;      // Offset represents an independant flag
+        poff = 0;      // Offset represents an independent flag
         break;
       default:         // PLG ODBC JDBC MYSQL WMI...
         poff = 0;      // NA
@@ -756,9 +756,9 @@ bool OEMDEF::DefineAM(PGLOBAL g, LPCSTR, int)
   if (!*Module)
     Module = Subtype;
 
-  char *desc = (char*)PlugSubAlloc(g, NULL, strlen(Module)
-                                          + strlen(Subtype) + 3);
-  sprintf(desc, "%s(%s)", Module, Subtype);
+  size_t desc_size = strlen(Module) + strlen(Subtype) + 3;
+  char *desc = (char*)PlugSubAlloc(g, NULL, desc_size);
+  snprintf(desc, desc_size, "%s(%s)", Module, Subtype);
   Desc = desc;
 
 	// If define block not here yet, get it now

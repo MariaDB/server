@@ -69,7 +69,6 @@ row_vers_non_virtual_fields_equal(
 
 /** Determine if an active transaction has inserted or modified a secondary
 index record.
-@param[in,out]	caller_trx	trx of current thread
 @param[in]	clust_rec	clustered index record
 @param[in]	clust_index	clustered index
 @param[in]	rec		secondary index record
@@ -82,7 +81,6 @@ acquiring trx->mutex, and trx->release_reference() must be invoked
 UNIV_INLINE
 trx_t*
 row_vers_impl_x_locked_low(
-	trx_t*		caller_trx,
 	const rec_t*	clust_rec,
 	dict_index_t*	clust_index,
 	const rec_t*	rec,
@@ -124,7 +122,7 @@ row_vers_impl_x_locked_low(
 
 	trx_t* trx = nullptr;
 	trx_id = row_get_rec_trx_id(clust_rec, clust_index, clust_offsets);
-	if (trx_id == 0) {
+	if (trx_id <= mtr->trx->max_inactive_id) {
 		/* The transaction history was already purged. */
 	done:
 		mem_heap_free(heap);
@@ -133,12 +131,12 @@ row_vers_impl_x_locked_low(
 
 	ut_ad(!clust_index->table->is_temporary());
 
-	if (trx_id == caller_trx->id) {
-		trx = caller_trx;
+	if (trx_id == mtr->trx->id) {
+		trx = mtr->trx;
 		trx->reference();
 		goto done;
 	} else {
-		trx = trx_sys.find(caller_trx, trx_id);
+		trx = trx_sys.find(mtr->trx, trx_id);
 		if (trx == 0) {
 			/* The transaction that modified or inserted
 			clust_rec is no longer active, or it is
@@ -255,13 +253,47 @@ not_locked:
 		prev_trx_id = row_get_rec_trx_id(prev_version, clust_index,
 						 clust_offsets);
 
-		/* The stack of versions is locked by mtr.  Thus, it
-		is safe to fetch the prefixes for externally stored
-		columns. */
+		const bool extern_cols = rec_offs_any_extern(clust_offsets);
 
-		row = row_build(ROW_COPY_POINTERS, clust_index, prev_version,
-				clust_offsets,
-				NULL, NULL, NULL, &ext, heap);
+		if (!extern_cols || DBUG_IF("purge_no_blob_freeze")) {
+			/* Nothing to dereference: the stack of versions
+			being locked by mtr is enough.
+			purge_no_blob_freeze sends a version that does
+			have externally stored columns here as well,
+			which is how the dereference below behaved
+			before it was protected. */
+			if (extern_cols) {
+				DEBUG_SYNC_C(
+					"row_vers_impl_x_locked_row_build");
+			}
+			row = row_build(ROW_COPY_POINTERS, clust_index,
+					prev_version, clust_offsets,
+					NULL, NULL, NULL, &ext, heap);
+		} else {
+			/* Freeze purge_sys.view across the dereference and
+			confirm that purge has not seen trx, which wrote
+			every undo log record this walk applies (the loop
+			only continues while prev_trx_id is trx->id). If it
+			has, trx is committed and holds no implicit lock.
+			Only the dereference needs the freeze: the prefixes
+			end up copied into heap. */
+			purge_sys_t::view_guard freeze{
+				purge_sys_t::view_guard::VIEW};
+
+			/* row_vers_impl_x_locked_purgeable forces this
+			branch, which is otherwise reached only when trx
+			commits between the walk starting and the freeze. */
+			if (freeze.view().changes_visible(trx->id)
+			    || DBUG_IF("row_vers_impl_x_locked_purgeable")) {
+				goto not_locked;
+			}
+
+			DEBUG_SYNC_C("row_vers_impl_x_locked_row_build");
+
+			row = row_build(ROW_COPY_POINTERS, clust_index,
+					prev_version, clust_offsets,
+					NULL, NULL, NULL, &ext, heap);
+		}
 
 		if (dict_index_has_virtual(index)) {
 			if (vrow) {
@@ -331,7 +363,7 @@ not_locked:
 
 		/* We check if entry and rec are identified in the alphabetical
 		ordering */
-		if (0 == cmp_dtuple_rec(entry, rec, offsets)) {
+		if (0 == cmp_dtuple_rec(entry, rec, index, offsets)) {
 			/* The delete marks of rec and prev_version should be
 			equal for rec to be in the state required by
 			prev_version */
@@ -349,7 +381,7 @@ not_locked:
 			dtuple_set_types_binary(
 				entry, dtuple_get_n_fields(entry));
 
-			if (0 != cmp_dtuple_rec(entry, rec, offsets)) {
+			if (cmp_dtuple_rec(entry, rec, index, offsets)) {
 
 				break;
 			}
@@ -398,13 +430,13 @@ row_vers_impl_x_locked(
 	dict_index_t*	index,
 	const rec_offs*	offsets)
 {
-	mtr_t		mtr;
+	mtr_t		mtr{caller_trx};
 	trx_t*		trx;
 	const rec_t*	clust_rec;
 	dict_index_t*	clust_index;
 
-	/* The function must not be invoked under lock_sys latch to prevert
-	latching orded violation, i.e. page latch must be acquired before
+	/* The function must not be invoked under lock_sys latch to prevent
+	latching order violation, i.e. page latch must be acquired before
 	lock_sys latch */
 	lock_sys.assert_unlocked();
 	/* The current function can be called from lock_rec_unlock_unmodified()
@@ -438,7 +470,7 @@ row_vers_impl_x_locked(
 		trx = 0;
 	} else {
 		trx = row_vers_impl_x_locked_low(
-				caller_trx, clust_rec, clust_index, rec, index,
+				clust_rec, clust_index, rec, index,
 				offsets, &mtr);
 
 		ut_ad(trx == 0 || trx->is_referenced());
@@ -523,7 +555,7 @@ row_vers_build_cur_vrow_low(
 	const rec_t*	version;
 	rec_t*		prev_version;
 	mem_heap_t*	heap = NULL;
-	ulint		num_v = dict_table_get_n_v_cols(index->table);
+	const auto	num_v = dict_table_get_n_v_cols(index->table);
 	const dfield_t* field;
 	ulint		i;
 	bool		all_filled = false;
@@ -824,7 +856,6 @@ which should be seen by a semi-consistent read. */
 void
 row_vers_build_for_semi_consistent_read(
 /*====================================*/
-	trx_t*		caller_trx,/*!<in/out: trx of current thread */
 	const rec_t*	rec,	/*!< in: record in a clustered index; the
 				caller must have a latch on the page; this
 				latch locks the top of the stack of versions
@@ -869,7 +900,7 @@ row_vers_build_for_semi_consistent_read(
 			rec_trx_id = version_trx_id;
 		}
 
-		if (!trx_sys.is_registered(caller_trx, version_trx_id)) {
+		if (!trx_sys.is_registered(mtr->trx, version_trx_id)) {
 committed_version_trx:
 			/* We found a version that belongs to a
 			committed transaction: return it. */

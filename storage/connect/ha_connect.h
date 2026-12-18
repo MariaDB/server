@@ -1,4 +1,5 @@
-/* Copyright (C) MariaDB Corporation Ab
+/* Copyright (c) 2004, 2020, Olivier Bertrand.
+   Copyright (c) 2013, 2026, MariaDB plc.
 
   This program is free software; you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -22,10 +23,6 @@
    @see
   /sql/handler.h and /storage/connect/ha_connect.cc
 */
-
-#ifdef USE_PRAGMA_INTERFACE
-#pragma interface     /* gcc class implementation */
-#endif
 
 /****************************************************************************/
 /*  mycat.h contains the TOS, PTOS, ha_table_option_struct declarations.    */
@@ -200,6 +197,7 @@ public:
 //void     AddColName(char *cp, Field *fp);
   TABLE   *GetTable(void) {return table;}
   bool     IsSameIndex(PIXDEF xp1, PIXDEF xp2);
+  bool     check_subtable_privileges(THD *thd, TABLE_SHARE *s, MODE mode);
   bool     IsPartitioned(void);
   bool     IsUnique(uint n);
   PCSZ     GetDataPath(void) {return datapath;}
@@ -308,13 +306,18 @@ public:
   /** @brief
     Called in test_quick_select to determine if indexes should be used.
   */
-  double scan_time() override { return (double) (stats.records+stats.deleted) / 20.0+10; }
+  IO_AND_CPU_COST scan_time() override
+  { return { 0, (double) (stats.records+stats.deleted) * DISK_READ_COST }; };
 
   /** @brief
     This method will never be called if you do not implement indexes.
   */
-  double read_time(uint, uint, ha_rows rows) override
-    { return (double) rows /  20.0+1; }
+  IO_AND_CPU_COST keyread_time(uint index, ulong ranges, ha_rows rows,
+                                       ulonglong blocks) override
+  {
+    return { 0, (double) rows * 0.001 };
+  }
+
 
   /*
     Everything below are methods that we implement in ha_connect.cc.
@@ -497,7 +500,8 @@ int index_prev(uchar *buf) override;
   ha_rows multi_range_read_info_const(uint keyno, RANGE_SEQ_IF *seq,
                                       void *seq_init_param,
                                       uint n_ranges, uint *bufsz,
-                                      uint *flags, Cost_estimate *cost) override;
+                                      uint *flags, ha_rows limit,
+                                      Cost_estimate *cost) override;
   ha_rows multi_range_read_info(uint keyno, uint n_ranges, uint keys,
                                 uint key_parts, uint *bufsz,
                                 uint *flags, Cost_estimate *cost) override;
@@ -517,7 +521,7 @@ protected:
 	char *GetDBfromName(const char *name);
 
   // Members
-  static ulong  num;                  // Tracable handler number
+  static ulong  num;                  // Traceable handler number
   PCONNECT      xp;                   // To user_connect associated class
   ulong         hnum;                 // The number of this handler
   query_id_t    valid_query_id;       // The one when tdbp was allocated

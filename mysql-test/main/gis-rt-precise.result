@@ -11,7 +11,7 @@ t1	CREATE TABLE `t1` (
   `g` geometry NOT NULL,
   PRIMARY KEY (`fid`),
   SPATIAL KEY `g` (`g`)
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 SELECT count(*) FROM t1;
 count(*)
 150
@@ -44,7 +44,7 @@ t1	CREATE TABLE `t1` (
   `g` geometry NOT NULL,
   PRIMARY KEY (`fid`),
   SPATIAL KEY `g` (`g`)
-) ENGINE=MyISAM AUTO_INCREMENT=101 DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=MyISAM AUTO_INCREMENT=101 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 SELECT count(*) FROM t1;
 count(*)
 100
@@ -81,4 +81,14 @@ POINT(0 10)
 SHOW COLUMNS FROM t1;
 Field	Type	Null	Key	Default	Extra
 coordinate	point	NO	MUL	NULL	
+DROP TABLE t1;
+#
+# MDEV-41091: Disjoint geometries with overlapping bounding boxes
+#
+CREATE TABLE t1 (id INT PRIMARY KEY,g GEOMETRY NOT NULL,SPATIAL KEY(g)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,ST_GeomFromText('POLYGON((0 0,10 0,0 10,0 0))')),(2,ST_GeomFromText('POLYGON((100 100,101 100,101 101,100 101,100 100))'));
+SELECT id FROM t1 WHERE ST_Disjoint(ST_GeomFromText('POLYGON((8 8,9 8,9 9,8 9,8 8))'),g);
+id
+1
+2
 DROP TABLE t1;

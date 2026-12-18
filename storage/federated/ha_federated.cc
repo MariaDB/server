@@ -164,7 +164,6 @@
 
     ha_federated::index_init
     ha_federated::index_read
-    ha_federated::index_read_idx
     ha_federated::rnd_next
     ha_federated::convert_row_to_internal_format
     ha_federated::update_row
@@ -284,7 +283,7 @@
     -------
 
     There is a test for MySQL Federated Storage Handler in ./mysql-test/t,
-    federatedd.test It starts both a slave and master database using
+    federated.test It starts both a slave and master database using
     the same setup that the replication tests use, with the exception that
     it turns off replication, and sets replication to ignore the test tables.
     After ensuring that you actually do have support for the federated storage
@@ -380,10 +379,6 @@
 #include "sql_analyse.h"         // append_escaped
 #include <mysql/plugin.h>
 
-#ifdef USE_PRAGMA_IMPLEMENTATION
-#pragma implementation                          // gcc: Class implementation
-#endif
-
 #include "ha_federated.h"
 
 #include "m_string.h"
@@ -396,6 +391,8 @@
 #else
 #define MIN_PORT 0
 #endif
+
+static handlerton *federated_hton;
 
 /* Variables for federated share methods */
 static HASH federated_open_tables;              // To track open tables
@@ -415,8 +412,8 @@ static const uint sizeof_trailing_where= sizeof(" WHERE ") - 1;
 static handler *federated_create_handler(handlerton *hton,
                                          TABLE_SHARE *table,
                                          MEM_ROOT *mem_root);
-static int federated_commit(handlerton *hton, THD *thd, bool all);
-static int federated_rollback(handlerton *hton, THD *thd, bool all);
+static int federated_commit(THD *thd, bool all);
+static int federated_rollback(THD *thd, bool all);
 
 /* Federated storage engine handlerton */
 
@@ -460,6 +457,31 @@ static void init_federated_psi_keys(void)
 }
 #endif /* HAVE_PSI_INTERFACE */
 
+struct ha_table_option_struct
+{
+  char *connection;
+};
+
+static ha_create_table_option table_option_list[]=
+{
+  HA_TOPTION_STRING("CONNECTION", connection),
+  HA_TOPTION_END
+};
+
+/*
+  Federated doesn't need costs.disk_read_ratio as everything is one a
+  remote server and nothing is cached locally
+*/
+
+static void federated_update_optimizer_costs(OPTIMIZER_COSTS *costs)
+{
+  /*
+    Setting disk_read_ratios to 1.0, ensures we are using the costs
+    from rnd_pos_time() and scan_time()
+  */
+  costs->disk_read_ratio= 1.0;
+}
+
 /*
   Initialize the federated handler.
 
@@ -480,13 +502,15 @@ int federated_db_init(void *p)
   init_federated_psi_keys();
 #endif /* HAVE_PSI_INTERFACE */
 
-  handlerton *federated_hton= (handlerton *)p;
+  federated_hton= (handlerton *)p;
   federated_hton->db_type= DB_TYPE_FEDERATED_DB;
   federated_hton->commit= federated_commit;
   federated_hton->rollback= federated_rollback;
   federated_hton->create= federated_create_handler;
   federated_hton->drop_table= [](handlerton *, const char*) { return -1; };
+  federated_hton->update_optimizer_costs= federated_update_optimizer_costs;
   federated_hton->flags= HTON_ALTER_NOT_SUPPORTED | HTON_NO_PARTITION;
+  federated_hton->table_options= table_option_list;
 
   /*
     Support for transactions disabled until WL#2952 fixes it.
@@ -579,15 +603,11 @@ err:
 }
 
 
-static int parse_url_error(FEDERATED_SHARE *share, TABLE *table, int error_num)
+static int parse_url_error(const char *connection, int error_num)
 {
   char buf[FEDERATED_QUERY_BUFFER_SIZE];
-  size_t buf_len;
   DBUG_ENTER("ha_federated parse_url_error");
-
-  buf_len= MY_MIN(table->s->connect_string.length,
-               FEDERATED_QUERY_BUFFER_SIZE-1);
-  strmake(buf, table->s->connect_string.str, buf_len);
+  strmake_buf(buf, connection);
   my_error(error_num, MYF(0), buf, 14);
   DBUG_RETURN(error_num);
 }
@@ -653,7 +673,7 @@ error:
 }
 
 /*
-  Parse connection info from table->s->connect_string
+  Parse connection info from share->connection_string
 
   SYNOPSIS
     parse_url()
@@ -708,7 +728,7 @@ error:
 */
 
 static int parse_url(MEM_ROOT *mem_root, FEDERATED_SHARE *share, TABLE *table,
-                     uint table_create_flag)
+                     ha_table_option_struct *opt, uint table_create_flag)
 {
   uint error_num= (table_create_flag ?
                    ER_FOREIGN_DATA_STRING_INVALID_CANT_CREATE :
@@ -718,11 +738,7 @@ static int parse_url(MEM_ROOT *mem_root, FEDERATED_SHARE *share, TABLE *table,
   share->port= 0;
   share->socket= 0;
   DBUG_PRINT("info", ("share at %p", share));
-  DBUG_PRINT("info", ("Length: %u", (uint) table->s->connect_string.length));
-  DBUG_PRINT("info", ("String: '%.*s'", (int) table->s->connect_string.length,
-                      table->s->connect_string.str));
-  share->connection_string= strmake_root(mem_root, table->s->connect_string.str,
-                                       table->s->connect_string.length);
+  share->connection_string= strdup_root(mem_root, safe_str(opt->connection));
 
   DBUG_PRINT("info",("parse_url alloced share->connection_string %p",
                      share->connection_string));
@@ -791,8 +807,6 @@ static int parse_url(MEM_ROOT *mem_root, FEDERATED_SHARE *share, TABLE *table,
   else
   {
     share->parsed= TRUE;
-    // Add a null for later termination of table name
-    share->connection_string[table->s->connect_string.length]= 0;
     share->scheme= share->connection_string;
     DBUG_PRINT("info",("parse_url alloced share->scheme %p",
                        share->scheme));
@@ -894,7 +908,7 @@ static int parse_url(MEM_ROOT *mem_root, FEDERATED_SHARE *share, TABLE *table,
   DBUG_RETURN(0);
 
 error:
-  DBUG_RETURN(parse_url_error(share, table, error_num));
+  DBUG_RETURN(parse_url_error(share->connection_string, error_num));
 }
 
 /*****************************************************************************
@@ -909,7 +923,6 @@ ha_federated::ha_federated(handlerton *hton,
   trx_next= 0;
   bzero(&bulk_insert, sizeof(bulk_insert));
 }
-
 
 /*
   Convert MySQL result set row to handler internal format
@@ -995,7 +1008,7 @@ static bool emit_key_part_element(String *to, KEY_PART_INFO *part,
 
     *buf++= '0';
     *buf++= 'x';
-    buf= octet2hex(buf, (char*) ptr, len);
+    buf= octet2hex(buf, ptr, len);
     if (to->append((char*) buff, (uint)(buf - buff)))
       DBUG_RETURN(1);
   }
@@ -1142,7 +1155,7 @@ read_range_first: start_key 3 end_key 3
 numeric keys:
 
 id = 4
-index_read_idx: start_key 0 end_key NULL 
+index_read_idx_map: start_key 0 end_key NULL
 
 id > 4
 records_in_range: start_key 3 end_key NULL
@@ -1507,7 +1520,8 @@ err:
   have pieces that are used for locking, and they are needed to function.
 */
 
-static FEDERATED_SHARE *get_share(const char *table_name, TABLE *table)
+static FEDERATED_SHARE *get_share(const char *table_name, TABLE *table,
+                                  ha_table_option_struct *option_struct)
 {
   char query_buffer[FEDERATED_QUERY_BUFFER_SIZE];
   Field **field;
@@ -1528,14 +1542,13 @@ static FEDERATED_SHARE *get_share(const char *table_name, TABLE *table)
 
   tmp_share.share_key= table_name;
   tmp_share.share_key_length= (uint) strlen(table_name);
-  if (parse_url(&mem_root, &tmp_share, table, 0))
+  if (parse_url(&mem_root, &tmp_share, table, option_struct, 0))
     goto error;
 
   /* TODO: change tmp_share.scheme to LEX_STRING object */
   if (!(share= (FEDERATED_SHARE *) my_hash_search(&federated_open_tables,
                                                   (uchar*) tmp_share.share_key,
-                                                  tmp_share.
-                                                  share_key_length)))
+                                                  tmp_share. share_key_length)))
   {
     query.set_charset(system_charset_info);
     query.append(STRING_WITH_LEN("SELECT "));
@@ -1641,7 +1654,7 @@ int ha_federated::open(const char *name, int mode, uint test_if_locked)
 {
   DBUG_ENTER("ha_federated::open");
 
-  if (!(share= get_share(name, table)))
+  if (!(share= get_share(name, table, option_struct)))
     DBUG_RETURN(1);
   thr_lock_data_init(&share->lock, &lock, NULL);
 
@@ -2355,51 +2368,50 @@ int ha_federated::delete_row(const uchar *buf)
 /*
   Positions an index cursor to the index specified in the handle. Fetches the
   row if available. If the key value is null, begin at the first key of the
-  index. This method, which is called in the case of an SQL statement having
-  a WHERE clause on a non-primary key index, simply calls index_read_idx.
+  index.
 */
 
 int ha_federated::index_read(uchar *buf, const uchar *key,
                              uint key_len, ha_rkey_function find_flag)
 {
-  int rc;
   DBUG_ENTER("ha_federated::index_read");
-
-  free_result();
-  rc= index_read_idx_with_result_set(buf, active_index, key,
-                                     key_len, find_flag,
-                                     &stored_result);
-  DBUG_RETURN(rc);
+  DBUG_RETURN(index_read_keep_result(buf, active_index, key, key_len,
+                                     find_flag));
 }
 
 
 /*
-  Positions an index cursor to the index specified in key. Fetches the
-  row if any.  This is only used to read whole keys.
-
-  This method is called via index_read in the case of a WHERE clause using
-  a primary key index OR is called DIRECTLY when the WHERE clause
-  uses a PRIMARY KEY index.
-
-  NOTES
-    This uses an internal result set that is deleted before function
-    returns.  We need to be able to be calable from ha_rnd_pos()
+  The default implementation ends the index scan after the read, which
+  frees the result set.  A const table is read this way during
+  optimization, but position() is called for its row during execution, so
+  the result set must stay in stored_result.
 */
 
-int ha_federated::index_read_idx(uchar *buf, uint index, const uchar *key,
-                                 uint key_len, enum ha_rkey_function find_flag)
+int ha_federated::index_read_idx_map(uchar *buf, uint index,
+                                     const uchar *key,
+                                     key_part_map keypart_map,
+                                     enum ha_rkey_function find_flag)
 {
-  int retval;
-  MYSQL_RES *mysql_result;
-  DBUG_ENTER("ha_federated::index_read_idx");
+  uint key_len= calculate_key_len(table, index, key, keypart_map);
+  DBUG_ENTER("ha_federated::index_read_idx_map");
+  DBUG_RETURN(index_read_keep_result(buf, index, key, key_len, find_flag));
+}
 
-  if ((retval= index_read_idx_with_result_set(buf, index, key,
-                                              key_len, find_flag,
-                                              &mysql_result)))
-    DBUG_RETURN(retval);
-  mysql_free_result(mysql_result);
-  results.elements--;
-  DBUG_RETURN(0);
+
+/*
+  Reads the first row matching key and keeps its result set in
+  stored_result, so that position() can record the row.
+*/
+
+int ha_federated::index_read_keep_result(uchar *buf, uint index,
+                                         const uchar *key, uint key_len,
+                                         ha_rkey_function find_flag)
+{
+  DBUG_ENTER("ha_federated::index_read_keep_result");
+
+  free_result();
+  DBUG_RETURN(index_read_idx_with_result_set(buf, index, key, key_len,
+                                             find_flag, &stored_result));
 }
 
 
@@ -2447,8 +2459,8 @@ int ha_federated::index_read_idx_with_result_set(uchar *buf, uint index,
 
   if (real_query(sql_query.ptr(), sql_query.length()))
   {
-    sprintf(error_buffer, "error: %d '%s'",
-            mysql_errno(mysql), mysql_error(mysql));
+    snprintf(error_buffer, sizeof(error_buffer), "error: %d '%s'",
+             mysql_errno(mysql), mysql_error(mysql));
     retval= ER_QUERY_ON_FOREIGN_DATA_SOURCE;
     goto error;
   }
@@ -2584,7 +2596,7 @@ int ha_federated::rnd_init(bool scan)
     using indexed columns.
 
     When the initial query contains a WHERE clause of the query using an
-    indexed column, it's index_read_idx that selects the exact record from
+    indexed column, it's index_read that selects the exact record from
     the foreign database.
 
     When there is NO index in the query, either due to not having a WHERE
@@ -2593,14 +2605,14 @@ int ha_federated::rnd_init(bool scan)
     a 'select * from ...' on the foreign table.
 
     In other words, this 'scan' flag gives us the means to ensure that if
-    there is an index involved in the query, we want index_read_idx to
+    there is an index involved in the query, we want index_read to
     retrieve the exact record (scan flag is 0), and do not  want rnd_init
     to do a 'full table scan' and wipe out that result set.
 
     Prior to using this flag, the problem was most apparent with updates.
 
     An initial query like 'UPDATE tablename SET anything = whatever WHERE
-    indexedcol = someval', index_read_idx would get called, using a query
+    indexedcol = someval', the index lookup would run, using a query
     constructed with a WHERE clause built from the values of index ('indexcol'
     in this case, having a value of 'someval').  mysql_store_result would
     then get called (this would be the result set we want to use).
@@ -2608,7 +2620,7 @@ int ha_federated::rnd_init(bool scan)
     After this rnd_init (from sql_update.cc) would be called, it would then
     unecessarily call "select * from table" on the foreign table, then call
     mysql_store_result, which would wipe out the correct previous result set
-    from the previous call of index_read_idx's that had the result set
+    from the previous index lookup that had the result set
     containing the correct record, hence update the wrong row!
 
   */
@@ -2887,11 +2899,11 @@ int ha_federated::info(uint flag)
                                                       &error);
 
     /*
-      size of IO operations (This is based on a good guess, no high science
-      involved)
+      Size of IO operations. This is used to calculate time to scan a table.
+      See handler.cc::keyread_time
     */
     if (flag & HA_STATUS_CONST)
-      stats.block_size= 4096;
+      stats.block_size= 1500;                   // Typical size of an TCP packet
 
   }
 
@@ -2974,6 +2986,8 @@ int ha_federated::extra(ha_extra_function operation)
 
 int ha_federated::reset(void)
 {
+  table_will_be_deleted= false;
+
   insert_dup_update= FALSE;
   ignore_duplicates= FALSE;
   replace_duplicates= FALSE;
@@ -2986,6 +3000,7 @@ int ha_federated::reset(void)
     mysql_free_result(result);
   }
   reset_dynamic(&results);
+  stored_result= 0;
 
   if (mysql)
     mysql->net.thd= NULL;
@@ -3123,7 +3138,14 @@ int ha_federated::create(const char *name, TABLE *table_arg,
   FEDERATED_SHARE tmp_share; // Only a temporary share, to test the url
   DBUG_ENTER("ha_federated::create");
 
-  retval= parse_url(thd->mem_root, &tmp_share, table_arg, 1);
+  if (table_arg->s->hlindexes())
+  {
+    my_error(ER_ILLEGAL_HA_CREATE_OPTION, MYF(0), "FEDERATED", "VECTOR");
+    DBUG_RETURN(HA_ERR_UNSUPPORTED);
+  }
+
+  tmp_share.connection_string= option_struct->connection;
+  retval= parse_url(thd->mem_root, &tmp_share, table_arg, option_struct, 1);
 
   DBUG_RETURN(retval);
 
@@ -3134,6 +3156,7 @@ int ha_federated::real_connect()
 {
   char buffer[FEDERATED_QUERY_BUFFER_SIZE];
   String sql_query(buffer, sizeof(buffer), &my_charset_bin);
+  my_bool my_false= 0;
   DBUG_ENTER("ha_federated::real_connect");
 
   DBUG_ASSERT(mysql == NULL);
@@ -3150,16 +3173,12 @@ int ha_federated::real_connect()
     of table
   */
   /* this sets the csname like 'set names utf8' */
-  mysql_options(mysql,MYSQL_SET_CHARSET_NAME,
-                this->table->s->table_charset->cs_name.str);
+  mysql_options(mysql,MYSQL_SET_CHARSET_NAME, table->s->table_charset->cs_name.str);
+  mysql_options(mysql, MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &my_false);
 
   sql_query.length(0);
-  if (!mysql_real_connect(mysql,
-                          share->hostname,
-                          share->username,
-                          share->password,
-                          share->database,
-                          share->port,
+  if (!mysql_real_connect(mysql, share->hostname, share->username,
+                          share->password, share->database, share->port,
                           share->socket, 0))
   {
     stash_remote_error();
@@ -3266,7 +3285,7 @@ bool ha_federated::get_error_message(int error, String* buf)
   @details    Call @c mysql_store_result() to save a result set then
               append it to the stored results array.
 
-  @param[in]  mysql_arg  MySLQ connection structure.
+  @param[in]  mysql_arg  MySQL connection structure.
 
   @return     Stored result set (MYSQL_RES object).
 */
@@ -3308,10 +3327,10 @@ int ha_federated::external_lock(THD *thd, int lock_type)
 }
 
 
-static int federated_commit(handlerton *hton, THD *thd, bool all)
+static int federated_commit(THD *thd, bool all)
 {
   int return_val= 0;
-  ha_federated *trx= (ha_federated *) thd_get_ha_data(thd, hton);
+  ha_federated *trx= (ha_federated *) thd_get_ha_data(thd, federated_hton);
   DBUG_ENTER("federated_commit");
 
   if (all)
@@ -3326,7 +3345,7 @@ static int federated_commit(handlerton *hton, THD *thd, bool all)
       if (error && !return_val)
         return_val= error;
     }
-    thd_set_ha_data(thd, hton, NULL);
+    thd_set_ha_data(thd, federated_hton, NULL);
   }
 
   DBUG_PRINT("info", ("error val: %d", return_val));
@@ -3334,10 +3353,10 @@ static int federated_commit(handlerton *hton, THD *thd, bool all)
 }
 
 
-static int federated_rollback(handlerton *hton, THD *thd, bool all)
+static int federated_rollback(THD *thd, bool all)
 {
   int return_val= 0;
-  ha_federated *trx= (ha_federated *)thd_get_ha_data(thd, hton);
+  ha_federated *trx= (ha_federated *)thd_get_ha_data(thd, federated_hton);
   DBUG_ENTER("federated_rollback");
 
   if (all)
@@ -3352,7 +3371,7 @@ static int federated_rollback(handlerton *hton, THD *thd, bool all)
       if (error && !return_val)
         return_val= error;
     }
-    thd_set_ha_data(thd, hton, NULL);
+    thd_set_ha_data(thd, federated_hton, NULL);
   }
 
   DBUG_PRINT("info", ("error val: %d", return_val));

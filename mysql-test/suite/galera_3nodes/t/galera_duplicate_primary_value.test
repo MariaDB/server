@@ -71,6 +71,8 @@ SET DEBUG_SYNC = reset;
 set debug_sync = reset;
 
 --connection node_1
+--let $wait_condition= SELECT COUNT(*) = 3 FROM t1
+--source include/wait_condition.inc
 SELECT * from t1;
 
 --disconnect node_1a

@@ -1,4 +1,5 @@
 --source include/have_innodb.inc
+--source include/innodb_table_lock_on_full_scan.inc
 
 --echo #
 --echo # Bug #40113: Embedded SELECT inside UPDATE or DELETE can timeout 
@@ -108,9 +109,9 @@ drop table t1, t2;
 --echo # handler::unlock_row() in InnoDB does nothing.
 --echo # Thus in order to reproduce the condition that led to the
 --echo # warning, one needs to relax isolation by either
---echo # setting a weaker tx_isolation value, or by turning on
+--echo # setting a weaker transaction_isolation value, or by turning on
 --echo # the unsafe replication switch.
-set @@session.tx_isolation="read-committed";
+set @@session.transaction_isolation="read-committed";
 
 --echo # Prepare data. We need a table with a unique index,
 --echo # for join_read_key to be used. The other column
@@ -182,7 +183,7 @@ select * from t1;
 commit;
 --echo #
 --echo # Have a one more record in t2 to show that 
---echo # if join_read_key cache is purned, the current
+--echo # if join_read_key cache is purged, the current
 --echo # row under the cursor is unlocked (provided, this row didn't 
 --echo # match the partial WHERE clause, of course).
 --echo # Sic: the result of this test dependent on the order of retrieval
@@ -199,7 +200,18 @@ connection con1;
 begin;
 --echo # Since there is another distinct record in the derived table
 --echo # the previous matching record in t1 -- (2,null) -- was unlocked.
-delete from t1;
+set @old_innodb_lock_wait_timeout=@@innodb_lock_wait_timeout;
+set innodb_lock_wait_timeout=1;
+if ($MTR_COMBINATION_ROW_LOCK) {
+  delete from t1;
+}
+if ($MTR_COMBINATION_TABLE_LOCK) {
+  --disable_result_log
+  --error ER_LOCK_WAIT_TIMEOUT
+  delete from t1;
+  --enable_result_log
+}
+set innodb_lock_wait_timeout=@old_innodb_lock_wait_timeout;
 --echo # We will need the contents of the table again.
 rollback;
 select * from t1;
@@ -236,7 +248,7 @@ connection default;
 commit;
 
 disconnect con1;
-set @@session.tx_isolation=default;
+set @@session.transaction_isolation=default;
 drop table t1;
 
 --echo #

@@ -23,10 +23,14 @@
 #include "set_var.h"
 #include "my_json_writer.h"
 #include "sp_head.h"
+#include "item_jsonfunc.h"
 
 #include "rowid_filter.h"
 
-const char I_S_table_name[]= "OPTIMIZER_TRACE";
+const Lex_ident_i_s_table I_S_table_name= "OPTIMIZER_TRACE"_Lex_ident_i_s_table;
+
+const Lex_ident_i_s_table I_S_opt_context_table_name=
+  "OPTIMIZER_CONTEXT"_Lex_ident_i_s_table;
 
 /**
    Whether a list of tables contains information_schema.OPTIMIZER_TRACE.
@@ -37,13 +41,22 @@ const char I_S_table_name[]= "OPTIMIZER_TRACE";
    the OPTIMIZER_TRACE table. So using a stored routine or view to read
    OPTIMIZER_TRACE will overwrite OPTIMIZER_TRACE as it runs and provide
    uninteresting info.
+
+   Also, return true if the query reads from I_S.OPTIMIZER_CONTEXT. This
+   will handle this sequence:
+    Q1: <query>
+    Q2: select * from information_schema.optimizer_context;
+    Q3: select * from information_schema.optimizer_trace;
+
+   Here, Q2 should not overwrite the optimizer trace left by Q1.
 */
 bool list_has_optimizer_trace_table(const TABLE_LIST *tbl)
 {
   for (; tbl; tbl= tbl->next_global)
   {
     if (tbl->schema_table &&
-        0 == strcmp(tbl->schema_table->table_name, I_S_table_name))
+        (I_S_table_name.streq(tbl->schema_table->table_name) ||
+         I_S_opt_context_table_name.streq(tbl->schema_table->table_name)))
       return true;
   }
   return false;
@@ -74,7 +87,8 @@ namespace Show {
 ST_FIELD_INFO optimizer_trace_info[]=
 {
   Column("QUERY",                             Longtext(65535), NOT_NULL),
-  Column("TRACE",                             Longtext(65535), NOT_NULL),
+  Column("TRACE",
+         Longtext(65535, &my_charset_utf8mb4_general_ci), NOT_NULL),
   Column("MISSING_BYTES_BEYOND_MAX_MEM_SIZE", SLong(20),       NOT_NULL),
   Column("INSUFFICIENT_PRIVILEGES",           STiny(1),        NOT_NULL),
   CEnd()
@@ -84,7 +98,7 @@ ST_FIELD_INFO optimizer_trace_info[]=
 
 
 /*
-  TODO: one-line needs to be implemented seperately
+  TODO: one-line needs to be implemented separately
 */
 const char *Opt_trace_context::flag_names[]= {"enabled", "default",
                                                NullS};
@@ -129,11 +143,46 @@ void opt_trace_print_expanded_query(THD *thd, SELECT_LEX *select_lex,
   writer->add("expanded_query", str.c_ptr_safe(), str.length());
 }
 
+/* @return true if the optimizer context recorder or replay is in use */
+static inline bool opt_ctx_in_use(THD *thd)
+{
+  return thd->opt_ctx_recorder || thd->opt_ctx_replay;
+}
+
+/*
+  Report that the invoker lacks privileges: All of the optimizer trace,
+  optimizer context recorder, and optimizer context replay
+  must not expose their output.
+*/
+static void report_missing_privilege(THD *thd)
+{
+  thd->opt_trace.missing_privilege();
+  if (thd->opt_ctx_recorder)
+    thd->opt_ctx_recorder->missing_privilege();
+  if (thd->opt_ctx_replay)
+    thd->opt_ctx_replay->missing_privilege();
+}
+
+/*
+  @return true if there is nothing to protect: none of started optimizer
+  trace, optimizer context recorder, optimizer context replay
+  would expose anything.
+*/
+static bool opt_trace_no_output_to_protect(THD *thd)
+{
+  return thd->system_thread ||
+         (likely(!opt_ctx_in_use(thd)) &&
+          (likely(!(thd->variables.optimizer_trace &
+                    Opt_trace_context::FLAG_ENABLED)) ||
+           likely(!thd->trace_started())));
+}
+
 void opt_trace_disable_if_no_security_context_access(THD *thd)
 {
-  if (likely(!(thd->variables.optimizer_trace &
-               Opt_trace_context::FLAG_ENABLED)) ||  // (1)
-      thd->system_thread)                            // (2)
+  if (thd->system_thread ||                                 // (2)
+      (likely(!opt_ctx_in_use(thd)) &&
+       likely(!(thd->variables.optimizer_trace &
+                Opt_trace_context::FLAG_ENABLED))))         // (1)
   {
     /*
       (1) We know that the routine's execution starts with "enabled=off".
@@ -142,6 +191,8 @@ void opt_trace_disable_if_no_security_context_access(THD *thd)
       If it does not stay so, it means the definer sets it to "on" somewhere
       in the routine's body. Then it is his conscious decision to generate
       traces, thus it is still correct to skip the security check.
+      This does not apply to the optimizer context recorder and replay: they
+      are enabled by the invoker, regardless of the trace.
 
       (2) Threads of the Events Scheduler have an unusual security context
       (thd->m_main_security_ctx.priv_user==NULL, see comment in
@@ -149,8 +200,7 @@ void opt_trace_disable_if_no_security_context_access(THD *thd)
     */
     return;
   }
-  Opt_trace_context *const trace= &thd->opt_trace;
-  if (!thd->trace_started())
+  if (unlikely(!thd->trace_started()) && !opt_ctx_in_use(thd))
   {
     /*
       @@optimizer_trace has "enabled=on" but trace is not started.
@@ -189,34 +239,32 @@ void opt_trace_disable_if_no_security_context_access(THD *thd)
     existing connection, per the manual.
   */
   if (!(thd->main_security_ctx.check_access(GLOBAL_ACLS & ~GRANT_ACL)) &&
-      (0 != strcmp(thd->main_security_ctx.priv_user,
-                   thd->security_context()->priv_user) ||
-       0 != my_strcasecmp(system_charset_info,
-                          thd->main_security_ctx.priv_host,
-                          thd->security_context()->priv_host)))
-    trace->missing_privilege();
+      !thd->main_security_ctx.is_priv_user(
+         Lex_cstring_strlen(thd->security_context()->priv_user),
+         Lex_cstring_strlen(thd->security_context()->priv_host)))
+  {
+    report_missing_privilege(thd);
+  }
 }
 
 void opt_trace_disable_if_no_stored_proc_func_access(THD *thd, sp_head *sp)
 {
-  if (likely(!(thd->variables.optimizer_trace &
-               Opt_trace_context::FLAG_ENABLED)) ||
-      thd->system_thread ||
-      !thd->trace_started())
+  if (opt_trace_no_output_to_protect(thd))
     return;
 
-  Opt_trace_context *const trace= &thd->opt_trace;
   bool full_access;
   Security_context *const backup_thd_sctx= thd->security_context();
   thd->set_security_context(&thd->main_security_ctx);
   const bool rc= check_show_routine_access(thd, sp, &full_access) || !full_access;
   thd->set_security_context(backup_thd_sctx);
   if (rc)
-    trace->missing_privilege();
+  {
+    report_missing_privilege(thd);
+  }
 }
 
 /**
-   If tracing is on, checks additional privileges on a list of tables/views,
+   If tracing, context recording or replay is on, checks additional privileges on a list of tables/views,
    to make sure that the user has the right to do SHOW CREATE TABLE/VIEW and
    "SELECT *". For that:
    - this functions checks table-level SELECT
@@ -233,13 +281,9 @@ void opt_trace_disable_if_no_stored_proc_func_access(THD *thd, sp_head *sp)
 
 void opt_trace_disable_if_no_tables_access(THD *thd, TABLE_LIST *tbl)
 {
-  if (likely(!(thd->variables.optimizer_trace &
-              Opt_trace_context::FLAG_ENABLED)) ||
-      thd->system_thread ||
-      !thd->trace_started())
+  if (opt_trace_no_output_to_protect(thd))
     return;
 
-  Opt_trace_context *const trace= &thd->opt_trace;
   Security_context *const backup_thd_sctx= thd->security_context();
   thd->set_security_context(&thd->main_security_ctx);
   const TABLE_LIST *const first_not_own_table= thd->lex->first_not_own_table();
@@ -257,6 +301,15 @@ void opt_trace_disable_if_no_tables_access(THD *thd, TABLE_LIST *tbl)
       const GRANT_INFO backup_grant_info= t->grant;
       Security_context *const backup_table_sctx= t->security_ctx;
       t->security_ctx= NULL;
+
+      /*
+        check_table_access() skips check_access() for sequences, leaving
+        grant.privilege empty, so fill in the db/global-level privilege here.
+      */
+      if (t->sequence)
+        check_access(thd, SELECT_ACL, t->get_db_name().str,
+                     &t->grant.privilege, &t->grant.m_internal, 0, true);
+
       /*
         (1) check_table_access() fills t->grant.privilege.
         (2) Because SELECT privileges can be column-based,
@@ -281,7 +334,7 @@ void opt_trace_disable_if_no_tables_access(THD *thd, TABLE_LIST *tbl)
       t->grant= backup_grant_info;
       if (rc)
       {
-        trace->missing_privilege();
+        report_missing_privilege(thd);
         break;
       }
     }
@@ -293,14 +346,9 @@ void opt_trace_disable_if_no_tables_access(THD *thd, TABLE_LIST *tbl)
 void opt_trace_disable_if_no_view_access(THD *thd, TABLE_LIST *view,
                                          TABLE_LIST *underlying_tables)
 {
-
-  if (likely(!(thd->variables.optimizer_trace &
-               Opt_trace_context::FLAG_ENABLED)) ||
-      thd->system_thread ||
-      !thd->trace_started())
+  if (opt_trace_no_output_to_protect(thd))
     return;
 
-  Opt_trace_context *const trace= &thd->opt_trace;
   Security_context *const backup_table_sctx= view->security_ctx;
   Security_context *const backup_thd_sctx= thd->security_context();
   const GRANT_INFO backup_grant_info= view->grant;
@@ -316,7 +364,7 @@ void opt_trace_disable_if_no_view_access(THD *thd, TABLE_LIST *view,
 
   if (rc)
   {
-    trace->missing_privilege();
+    report_missing_privilege(thd);
     return;
   }
   /*
@@ -473,22 +521,21 @@ void Opt_trace_context::end()
 }
 
 
-void Opt_trace_start::init(THD *thd,
-                           TABLE_LIST *tbl,
-                           enum enum_sql_command sql_command,
-                           List<set_var_base> *set_vars,
-                           const char *query,
-                           size_t query_length,
-                           const CHARSET_INFO *query_charset)
+/*
+  Slow path of Opt_trace_start::init(): reached only when optimizer trace is
+  enabled (the FLAG_ENABLED test is done inline by the caller in opt_trace.h).
+  It applies the remaining traceability conditions and, if they hold, starts
+  the trace context.
+*/
+void Opt_trace_start::init_traceable(THD *thd,
+                                     TABLE_LIST *tbl,
+                                     enum enum_sql_command sql_command,
+                                     List<set_var_base> *set_vars,
+                                     const char *query,
+                                     size_t query_length,
+                                     const CHARSET_INFO *query_charset)
 {
-  /*
-    if optimizer trace is enabled and the statment we have is traceable,
-    then we start the context.
-  */
-  const ulonglong var= thd->variables.optimizer_trace;
-  traceable= FALSE;
-  if (unlikely(var & Opt_trace_context::FLAG_ENABLED) &&
-      sql_command_can_be_traced(sql_command) &&
+  if (sql_command_can_be_traced(sql_command) &&
       !list_has_optimizer_trace_table(tbl) &&
       !sets_var_optimizer_trace(sql_command, set_vars) &&
       !thd->system_thread &&
@@ -498,7 +545,6 @@ void Opt_trace_start::init(THD *thd,
                thd->variables.optimizer_trace_max_mem_size);
     ctx->set_query(query, query_length, query_charset);
     traceable= TRUE;
-    opt_trace_disable_if_no_tables_access(thd, tbl);
     Json_writer *w= ctx->get_current_json();
     w->start_object();
     w->add_member("steps").start_array();
@@ -563,42 +609,48 @@ void Opt_trace_stmt::set_allowed_mem_size(size_t mem_size)
   current_json->set_size_limit(mem_size);
 }
 
+
+void get_table_name_for_trace(const JOIN_TAB *tab, String *out)
+{
+  char table_name_buffer[64];
+  DBUG_ASSERT(tab != NULL);
+  DBUG_ASSERT(tab->join->thd->trace_started());
+
+  if (tab->table && tab->table->derived_select_number)
+  {
+    /* Derived table name generation */
+    size_t len= my_snprintf(table_name_buffer, sizeof(table_name_buffer)-1,
+                            "<derived%u>",
+                            tab->table->derived_select_number);
+    out->copy(table_name_buffer, len, &my_charset_bin);
+  }
+  else if (tab->bush_children)
+  {
+    JOIN_TAB *ctab= tab->bush_children->start;
+    size_t len= my_snprintf(table_name_buffer,
+                            sizeof(table_name_buffer)-1,
+                            "<subquery%d>",
+                            ctab->emb_sj_nest->sj_subq_pred->get_identifier());
+    out->copy(table_name_buffer, len, &my_charset_bin);
+  }
+  else
+  {
+    TABLE_LIST *real_table= tab->table->pos_in_table_list;
+    out->set(real_table->alias.str, real_table->alias.length, &my_charset_bin);
+  }
+}
+
 /*
   Prefer this when you are iterating over JOIN_TABs
 */
 
 void Json_writer::add_table_name(const JOIN_TAB *tab)
 {
-  DBUG_ASSERT(tab->join->thd->trace_started());
-  if (tab != NULL)
-  {
-    char table_name_buffer[SAFE_NAME_LEN];
-    if (tab->table && tab->table->derived_select_number)
-    {
-      /* Derived table name generation */
-      size_t len= my_snprintf(table_name_buffer, sizeof(table_name_buffer)-1,
-                             "<derived%u>",
-                             tab->table->derived_select_number);
-      add_str(table_name_buffer, len);
-    }
-    else if (tab->bush_children)
-    {
-      JOIN_TAB *ctab= tab->bush_children->start;
-      size_t len= my_snprintf(table_name_buffer,
-                           sizeof(table_name_buffer)-1,
-                           "<subquery%d>",
-                           ctab->emb_sj_nest->sj_subq_pred->get_identifier());
-      add_str(table_name_buffer, len);
-    }
-    else
-    {
-      TABLE_LIST *real_table= tab->table->pos_in_table_list;
-      add_str(real_table->alias.str, real_table->alias.length);
-    }
-  }
-  else
-    DBUG_ASSERT(0);
+  String sbuf;
+  get_table_name_for_trace(tab, &sbuf);
+  add_str(sbuf.ptr(), sbuf.length());
 }
+
 
 void Json_writer::add_table_name(const TABLE *table)
 {
@@ -609,6 +661,7 @@ void Json_writer::add_table_name(const TABLE *table)
 void trace_condition(THD * thd, const char *name, const char *transform_type,
                     Item *item, const char *table_name)
 {
+  DBUG_ASSERT(thd->trace_started());
   Json_writer_object trace_wrapper(thd);
   Json_writer_object trace_cond(thd, transform_type);
   trace_cond.add("condition", name);
@@ -624,8 +677,10 @@ void add_table_scan_values_to_trace(THD *thd, JOIN_TAB *tab)
   Json_writer_object table_records(thd);
   table_records.add_table_name(tab);
   Json_writer_object table_rec(thd, "table_scan");
-  table_rec.add("rows", tab->found_records)
-           .add("cost", tab->read_time);
+  table_rec.
+    add("rows", tab->found_records).
+    add("read_cost", tab->read_time).
+    add("read_and_compare_cost", tab->cached_scan_and_compare_time);
 }
 
 
@@ -643,18 +698,26 @@ void add_table_scan_values_to_trace(THD *thd, JOIN_TAB *tab)
     analysis of the various join orders.
 */
 
-void trace_plan_prefix(JOIN *join, uint idx, table_map join_tables)
+void trace_plan_prefix(Json_writer_object *jsobj, JOIN *join, uint idx,
+                       table_map join_tables)
 {
-  THD *const thd= join->thd;
-  DBUG_ASSERT(thd->trace_started());
+  DBUG_ASSERT(join->thd->trace_started());
 
-  Json_writer_array plan_prefix(thd, "plan_prefix");
-  for (uint i= 0; i < idx; i++)
+  String prefix_str;
+  prefix_str.length(0);
+  for (uint i= join->const_tables; i < idx; i++)
   {
     TABLE_LIST *const tr= join->positions[i].table->tab_list;
     if (!(tr->map & join_tables))
-      plan_prefix.add_table_name(join->positions[i].table);
+    {
+      String str;
+      get_table_name_for_trace(join->positions[i].table, &str);
+      if (prefix_str.length() != 0)
+        prefix_str.append(',');
+      prefix_str.append(str);
+    }
   }
+  jsobj->add("plan_prefix", prefix_str.ptr(), prefix_str.length());
 }
 
 
@@ -681,23 +744,43 @@ void print_final_join_order(JOIN *join)
   for (j= join->join_tab,i=0 ; i < join->top_join_tab_count;
        i++, j++)
     best_order.add_table_name(j);
+  best_order.end();
+
+  /* Write information about the resulting join */
+  join_order.
+    add("rows", join->join_record_count).
+    add("cost", join->best_read);
 }
 
 
-void print_best_access_for_table(THD *thd, POSITION *pos,
-                                 enum join_type type)
+void print_best_access_for_table(THD *thd, POSITION *pos)
 {
   DBUG_ASSERT(thd->trace_started());
 
   Json_writer_object obj(thd, "chosen_access_method");
-  obj.add("type", type == JT_ALL ? "scan" : join_type_str[type]);
-  obj.add("records", pos->records_read);
-  obj.add("cost", pos->read_time);
-  obj.add("uses_join_buffering", pos->use_join_buffer);
+
+  obj.add("type", pos->type == JT_ALL ? "scan" : join_type_str[pos->type]);
+
+  if (pos->type == JT_EQ_REF || pos->type == JT_REF || pos->type == JT_FT)
+  {
+    obj.add("index", pos->key->table->key_info[pos->key->key].name);
+  }
+
+  if (pos->type == JT_RANGE)
+  {
+    obj.add("index",
+            pos->table->table->key_info[pos->table->quick->index].name);
+  }
+
+  obj.add("rows_read", pos->records_read)
+      .add("rows_out", pos->records_out)
+      .add("cost", pos->read_time)
+      .add("uses_join_buffering", pos->use_join_buffer);
+
   if (pos->range_rowid_filter_info)
   {
-    uint key_no= pos->range_rowid_filter_info->key_no;
-    obj.add("rowid_filter_key",
+    uint key_no= pos->range_rowid_filter_info->get_key_no();
+    obj.add("rowid_filter_index",
             pos->table->table->key_info[key_no].name);
   }
 }
@@ -760,7 +843,7 @@ int fill_optimizer_trace_info(THD *thd, TABLE_LIST *tables, Item *)
     table->field[0]->store(info.query_ptr, static_cast<uint>(info.query_length),
                            info.query_charset);
     table->field[1]->store(info.trace_ptr, static_cast<uint>(info.trace_length),
-                           system_charset_info);
+                           &my_charset_utf8mb4_bin);
     table->field[2]->store(info.missing_bytes, true);
     table->field[3]->store(info.missing_priv, true);
     //  Store in IS

@@ -79,7 +79,7 @@ struct fts_index_cache_t {
 	CHARSET_INFO*	charset;	/*!< charset */
 };
 
-/** Stop word control infotmation. */
+/** Stop word control information. */
 struct fts_stopword_t {
 	ulint		status;		/*!< Status of the stopword tree */
 	ib_alloc_t*	heap;		/*!< The memory allocator to use */
@@ -108,8 +108,6 @@ struct fts_sync_t {
 	doc_id_t	max_doc_id;	/*!< The doc id at which the cache was
 					noted as being full, we use this to
 					set the upper_limit field */
-	time_t		start_time;	/*!< SYNC start time; only used if
-					fts_enable_diag_print */
 	bool		in_progress;	/*!< flag whether sync is in progress.*/
 	bool		unlock_cache;	/*!< flag whether unlock cache when
 					write fts node */
@@ -197,7 +195,7 @@ struct fts_node_t {
 					special memory allocator will have
 					to be written */
 
-	ulint		doc_count;	/*!< Number of doc ids in ilist */
+	uint32_t	doc_count;	/*!< Number of doc ids in ilist */
 
 	ulint		ilist_size;	/*!< Used size of ilist in bytes. */
 
@@ -292,6 +290,16 @@ fts_string_dup(
 	mem_heap_t*		heap);		/*!< in: heap to use */
 
 /******************************************************************//**
+Duplicate a string with lower case conversion. */
+UNIV_INLINE
+fts_string_t
+fts_string_dup_casedn(
+/*===========*/
+	CHARSET_INFO *cs,
+	const fts_string_t&	src,		/*!< in: src string */
+	mem_heap_t*		heap);		/*!< in: heap to use */
+
+/******************************************************************//**
 Get the selected FTS aux INDEX suffix. */
 UNIV_INLINE
 const char*
@@ -305,7 +313,7 @@ fts_get_suffix(
 @param[in]	len	string length in bytes
 @return the index to use for the string */
 UNIV_INLINE
-ulint
+uint8_t
 fts_select_index(
 	const CHARSET_INFO*	cs,
 	const byte*		str,

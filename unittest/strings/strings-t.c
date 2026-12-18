@@ -52,7 +52,7 @@ test_like_range_for_charset(CHARSET_INFO *cs, const char *src, size_t src_len)
   char min_str[32], max_str[32];
   size_t min_len, max_len, min_well_formed_len, max_well_formed_len;
   int error= 0;
-  
+
   my_ci_like_range(cs, src, src_len, '\\', '_', '%',
                    sizeof(min_str),  min_str, max_str, &min_len, &max_len);
   diag("min_len=%d\tmax_len=%d\t%s", (int) min_len, (int) max_len,
@@ -144,7 +144,7 @@ typedef struct
                but not followed by a valid T2 byte.
 
   Charset H2               T2                      8BIT
-  ------- ---------------- ---------------         -------- 
+  ------- ---------------- ---------------         --------
   big5    [A1..F9]         [40..7E,A1..FE]
   euckr   [81..FE]         [41..5A,61..7A,81..FE]
   gb2312  [A1..F7]         [A1..FE]
@@ -450,6 +450,122 @@ static STRNNCOLL_PARAM strcoll_utf8mb4_general_ci[]=
 };
 
 
+
+/********** Tests for neutral UCA collations ***/
+
+/* Shared data for any strength */
+static STRNNCOLL_PARAM strcoll_utf8mb4_uca1400_aX_cX[]=
+{
+  {CSTR("aaaa"), CSTR("aaab"),           -1},
+  {CSTR("aaaa"), CSTR("AAAB"),           -1},
+  {CSTR("aaaa"), CSTR("AALA"),           -1},
+  {CSTR("aaaa"), CSTR("AAAL"),           -1},
+  {CSTR("aaaCh"),CSTR("AAAh"),           -1},
+  {CSTR("aaacH"),CSTR("AAAh"),           -1},
+  {NULL, 0, NULL, 0, 0}
+};
+
+
+static STRNNCOLL_PARAM strcoll_utf8mb4_uca1400_ai_ci[]=
+{
+  {CSTR("aaaa"), CSTR("AAA" UTF8_ARING),  0},
+  {CSTR("aaaa"), CSTR("AAAA"),            0},
+  {CSTR("aala"), CSTR("AALA"),            0},
+  {CSTR("aaal"), CSTR("AAAL"),            0},
+  {NULL, 0, NULL, 0, 0}
+};
+
+
+static STRNNCOLL_PARAM strcoll_utf8mb4_uca1400_as_ci[]=
+{
+  {CSTR("aaaa"), CSTR("AAA" UTF8_ARING), -1},
+  {CSTR("aaaa"), CSTR("AAAA"),            0},
+  {CSTR("aala"), CSTR("AALA"),            0},
+  {CSTR("aaal"), CSTR("AAAL"),            0},
+  {NULL, 0, NULL, 0, 0}
+};
+
+
+static STRNNCOLL_PARAM strcoll_utf8mb4_uca1400_as_cs[]=
+{
+  {CSTR("aaaa"), CSTR("AAA" UTF8_ARING), -1},
+  {CSTR("aaaa"), CSTR("AAAA"),           -1},
+  {CSTR("aala"), CSTR("AALA"),           -1},
+  {CSTR("aaal"), CSTR("AAAL"),           -1},
+  {NULL, 0, NULL, 0, 0}
+};
+
+
+
+/********** Tests for Czech UCA collations ****/
+
+/* Shared data for any strength */
+static STRNNCOLL_PARAM strcoll_utf8mb4_uca1400_czech_aX_cX[]=
+{
+  {CSTR("aaaa"), CSTR("aaab"),           -1},
+  {CSTR("aaaa"), CSTR("AAAB"),           -1},
+  {CSTR("aaaa"), CSTR("AALA"),           -1},
+  {CSTR("aaaa"), CSTR("AAAL"),           -1},
+  {CSTR("aaaCh"),CSTR("AAAH"),            1},
+  {CSTR("aaacH"),CSTR("AAAH"),           -1},
+  {NULL, 0, NULL, 0, 0}
+};
+
+
+/********** Tests for Danish UCA collation ***/
+
+/* Shared data for any strength */
+static STRNNCOLL_PARAM strcoll_utf8mb4_uca1400_danish_aX_cX[]=
+{
+  {CSTR("aaaa"), CSTR("aaab"),            1},
+  {CSTR("aaaa"), CSTR(UTF8_ARING "ab"),   1},
+  {CSTR("aaaa"), CSTR("AAAB"),            1},
+  {CSTR("aaaa"), CSTR("AALA"),            1},
+  {CSTR("aaaa"), CSTR("AAAL"),            1},
+  {CSTR("aaaCh"),CSTR("AAAH"),           -1},
+  {CSTR("aaacH"),CSTR("AAAH"),           -1},
+  {NULL, 0, NULL, 0, 0}
+};
+
+
+static STRNNCOLL_PARAM strcoll_utf8mb4_uca1400_danish_ai_ci[]=
+{
+  {CSTR("aaaa"), CSTR("AAAA"),            0},
+  {CSTR("aaAA"), CSTR("AA" UTF8_ARING),   0},
+  {CSTR("aaaa"), CSTR("AA" UTF8_ARING),   0},
+  {CSTR("aaaA"), CSTR("AA" UTF8_ARING),  -1},
+  {CSTR("aaal"), CSTR("AAAL"),            0},
+  {CSTR("aaal"), CSTR(UTF8_ARING "AL"),   0},
+  {CSTR("Aaal"), CSTR(UTF8_ARING "AL"),   0},
+  {CSTR("AAal"), CSTR(UTF8_ARING "AL"),   0},
+  {CSTR("aAal"), CSTR(UTF8_ARING "AL"),  -1},
+  {NULL, 0, NULL, 0, 0}
+};
+
+
+static STRNNCOLL_PARAM strcoll_utf8mb4_uca1400_danish_as_ci[]=
+{
+  {CSTR("aaaa"), CSTR("AA" UTF8_ARING),   1},
+  {CSTR("aaaa"), CSTR("AAA" UTF8_ARING),  1},
+  {CSTR("aaaa"), CSTR("AAAA"),            0},
+  {CSTR("aala"), CSTR("AALA"),            0},
+  {CSTR("aala"), CSTR(UTF8_ARING "LA"),   1},
+  {CSTR("aaal"), CSTR("AAAL"),            0},
+  {NULL, 0, NULL, 0, 0}
+};
+
+
+static STRNNCOLL_PARAM strcoll_utf8mb4_uca1400_danish_as_cs[]=
+{
+  {CSTR("aaaa"), CSTR("AAAA"),           -1},
+  {CSTR("aaaa"), CSTR("aaAa"),           -1},
+  {CSTR("aaAa"), CSTR("aaAA"),           -1},
+  {CSTR("aala"), CSTR("AALA"),           -1},
+  {CSTR("aaal"), CSTR("AAAL"),           -1},
+  {NULL, 0, NULL, 0, 0}
+};
+
+
 static STRNNCOLL_PARAM strcoll_ucs2_common[]=
 {
   {CSTR("\xC0"),     CSTR("\xC1"),        -1},    /* Incomlete MB2 vs incomplete MB2 */
@@ -623,7 +739,7 @@ str2hex(char *dst, size_t dstlen, const char *src, size_t srclen)
   const char *srcend= src + srclen;
   for (*dst= '\0' ; dst + 3 < dstend && src < srcend; )
   {
-    sprintf(dst, "%02X", (unsigned char) src[0]);
+    snprintf(dst, dstend - dst, "%02X", (unsigned char) src[0]);
     dst+=2;
     src++;
   }
@@ -677,6 +793,20 @@ strcollsp(CHARSET_INFO *cs, const STRNNCOLL_PARAM *param)
     }
   }
   return failed;
+}
+
+
+static int
+strcollsp_by_name(const char *collation, const STRNNCOLL_PARAM *param)
+{
+  CHARSET_INFO *cs= get_charset_by_name(collation, MYF(0));
+
+  if (!cs)
+  {
+    diag("get_charset_by_name() failed");
+    return 1;
+  }
+  return strcollsp(cs, param);
 }
 
 
@@ -779,6 +909,34 @@ test_strcollsp()
   failed+= strcollsp(&my_charset_utf8mb4_general_ci,          strcoll_utf8mb4_common);
   failed+= strcollsp(&my_charset_utf8mb4_general_ci,          strcoll_utf8mb4_general_ci);
   failed+= strcollsp(&my_charset_utf8mb4_bin,                 strcoll_utf8mb4_common);
+
+  failed+= strcollsp_by_name("utf8mb4_uca1400_ai_ci",         strcoll_utf8mb4_uca1400_aX_cX);
+  failed+= strcollsp_by_name("utf8mb4_uca1400_ai_ci",         strcoll_utf8mb4_uca1400_ai_ci);
+
+  failed+= strcollsp_by_name("utf8mb4_uca1400_as_ci",         strcoll_utf8mb4_uca1400_aX_cX);
+  failed+= strcollsp_by_name("utf8mb4_uca1400_as_ci",         strcoll_utf8mb4_uca1400_as_ci);
+
+  failed+= strcollsp_by_name("utf8mb4_uca1400_as_cs",         strcoll_utf8mb4_uca1400_aX_cX);
+  failed+= strcollsp_by_name("utf8mb4_uca1400_as_cs",         strcoll_utf8mb4_uca1400_as_cs);
+
+  failed+= strcollsp_by_name("utf8mb4_uca1400_czech_ai_ci",   strcoll_utf8mb4_uca1400_czech_aX_cX);
+  failed+= strcollsp_by_name("utf8mb4_uca1400_czech_ai_ci",   strcoll_utf8mb4_uca1400_ai_ci);
+
+  failed+= strcollsp_by_name("utf8mb4_uca1400_czech_as_ci",   strcoll_utf8mb4_uca1400_czech_aX_cX);
+  failed+= strcollsp_by_name("utf8mb4_uca1400_czech_as_ci",   strcoll_utf8mb4_uca1400_as_ci);
+
+  failed+= strcollsp_by_name("utf8mb4_uca1400_czech_as_cs",   strcoll_utf8mb4_uca1400_czech_aX_cX);
+  failed+= strcollsp_by_name("utf8mb4_uca1400_czech_as_cs",   strcoll_utf8mb4_uca1400_as_cs);
+
+  failed+= strcollsp_by_name("utf8mb4_uca1400_danish_ai_ci",  strcoll_utf8mb4_uca1400_danish_aX_cX);
+  failed+= strcollsp_by_name("utf8mb4_uca1400_danish_ai_ci",  strcoll_utf8mb4_uca1400_danish_ai_ci);
+
+  failed+= strcollsp_by_name("utf8mb4_uca1400_danish_as_ci",  strcoll_utf8mb4_uca1400_danish_aX_cX);
+  failed+= strcollsp_by_name("utf8mb4_uca1400_danish_as_ci",  strcoll_utf8mb4_uca1400_danish_as_ci);
+
+  failed+= strcollsp_by_name("utf8mb4_uca1400_danish_as_cs",  strcoll_utf8mb4_uca1400_danish_aX_cX);
+  failed+= strcollsp_by_name("utf8mb4_uca1400_danish_as_cs",  strcoll_utf8mb4_uca1400_danish_as_cs);
+
 #endif
   return failed;
 }
@@ -1379,7 +1537,7 @@ strnncollsp_char_one(CHARSET_INFO *cs, const STRNNCOLLSP_CHAR_PARAM *p)
   str2hex(ahex, sizeof(ahex), p->a.str, p->a.length);
   str2hex(bhex, sizeof(bhex), p->b.str, p->b.length);
   diag("%-25s %-12s %-12s %3d %7d %7d%s",
-       cs->cs_name.str, ahex, bhex, (int) p->nchars, p->res, res,
+       cs->coll_name.str, ahex, bhex, (int) p->nchars, p->res, res,
        eqres(res, p->res) ? "" : " FAILED");
   if (!eqres(res, p->res))
   {
@@ -1546,15 +1704,147 @@ test_strnncollsp_char()
 }
 
 
+/*
+  my_mb_wc_filename() decodes a 5-byte '@HHHH' escape. Two truncated inputs
+  must not read past the intended byte ('0','0' has no entry in the 3-byte
+  table, so both reach the hex branch):
+   - "@000" with end= buf + 4 hits the s + 5 > e bound and returns
+     MY_CS_TOOSMALL5 without consuming buf[4].
+   - "@00\0" is NUL-terminated at s[3]. 'e' may be fake (see the note above
+     my_mb_wc_filename), so with an over-long end the s[3] guard must keep
+     it from reading s[4] past the terminator and return MY_CS_ILSEQ.
+*/
+static int test_mb_wc_filename_truncated()
+{
+  CHARSET_INFO *cs= &my_charset_filename;
+  my_wc_t wc= 0;
+  int failed= 0;
+  uchar tight[5]= {'@', '0', '0', '0', '1'};
+  uchar *terminated= (uchar*) malloc(4);
+
+  if (my_ci_mb_wc(cs, &wc, tight, tight + 4) != MY_CS_TOOSMALL5)
+    failed++;
+
+  terminated[0]= '@'; terminated[1]= '0'; terminated[2]= '0';
+  terminated[3]= '\0';
+  if (my_ci_mb_wc(cs, &wc, terminated, terminated + 5) != MY_CS_ILSEQ)
+    failed++;
+  free(terminated);
+
+  return failed;
+}
+
+
+/*
+  my_string_repertoire() must not return a repertoire which is a subset
+  of ASCII (e.g. MY_REPERTOIRE_NONE, which is compatible with everything)
+  for a string with a bad byte sequence, an unassigned character, or
+  an incomplete character: the characters of such strings are unknown.
+*/
+typedef struct
+{
+  CHARSET_INFO *cs;
+  const char *str;
+  size_t length;
+  my_repertoire_t expected_at_least; /* Bits that must be set */
+  my_bool ascii_only;                /* Is the result a subset of ASCII? */
+} STRING_REPERTOIRE_PARAM;
+
+
+static int test_string_repertoire()
+{
+#define LOWER MY_REPERTOIRE_ASCII_LETTERS_LOWER
+#define EXT   MY_REPERTOIRE_EXTENDED
+  static const STRING_REPERTOIRE_PARAM param[]=
+  {
+    /* Valid strings */
+    {&my_charset_utf16_general_ci, "\0a\0b",     4, LOWER, TRUE},
+    {&my_charset_utf16_general_ci, "\0\xE9",     2, EXT,   FALSE},
+    {&my_charset_ucs2_general_ci,  "\0a",         2, LOWER, TRUE},
+    {&my_charset_utf32_general_ci, "\0\0\0a",   4, LOWER, TRUE},
+    /* A lone high surrogate */
+    {&my_charset_utf16_general_ci, "\xD8\0",     2, EXT,   FALSE},
+    /* ASCII characters followed by a lone high surrogate */
+    {&my_charset_utf16_general_ci, "\0a\xD8\0", 4, EXT,   FALSE},
+    /* An incomplete character at the end */
+    {&my_charset_utf16_general_ci, "\0a\0",      3, EXT,   FALSE},
+    /* A code point beyond U+10FFFF */
+    {&my_charset_utf32_general_ci, "\0\x11\0\0", 4, EXT, FALSE}
+  };
+#undef LOWER
+#undef EXT
+  size_t i;
+  int failed= 0;
+  for (i= 0; i < array_elements(param); i++)
+  {
+    const STRING_REPERTOIRE_PARAM *p= &param[i];
+    my_repertoire_t rep= my_string_repertoire(p->cs, p->str, p->length);
+    if ((rep & p->expected_at_least) != p->expected_at_least ||
+        my_repertoire_is_subset_of(rep, MY_REPERTOIRE_ASCII) != p->ascii_only)
+    {
+      diag("my_string_repertoire() failed for %s, test #%d: %d",
+           p->cs->coll_name.str, (int) i, (int) rep);
+      failed++;
+    }
+  }
+  return failed;
+}
+
+
+/*
+  MDEV-41556: my_strntoull10rnd() must always set *error, also when a signed
+  value equals LONGLONG_MIN exactly. Pre-set "error" to a non-zero value, so
+  the check does not depend on the caller's uninitialized stack contents.
+*/
+static int test_strntoull10rnd_error_set()
+{
+  static const struct
+  {
+    const char *str;
+    int unsigned_flag;
+    int expected_error;
+  } tests[]=
+  {
+    {"-9223372036854775808", 0, 0},
+    {"-9223372036854775809", 0, ERANGE},
+    {"9223372036854775807", 0, 0},
+    {"9223372036854775808", 0, ERANGE},
+    {"18446744073709551615", 1, 0},
+  };
+  CHARSET_INFO *charsets[]= {&my_charset_latin1, &my_charset_bin};
+  int failed= 0;
+  size_t i, j;
+
+  for (j= 0; j < array_elements(charsets); j++)
+  {
+    for (i= 0; i < array_elements(tests); i++)
+    {
+      char *endptr;
+      int error= 12345;
+      my_ci_strntoull10rnd(charsets[j], tests[i].str, strlen(tests[i].str),
+                           tests[i].unsigned_flag, &endptr, &error);
+      if (error != tests[i].expected_error)
+      {
+        diag("%s: %s unsigned_flag=%d: error=%d, expected %d",
+             charsets[j]->coll_name.str, tests[i].str,
+             tests[i].unsigned_flag, error, tests[i].expected_error);
+        failed++;
+      }
+    }
+  }
+  return failed;
+}
+
+
 int main(int ac, char **av)
 {
   size_t i, failed= 0;
 
   MY_INIT(av[0]);
 
-  plan(4);
+  plan(7);
   diag("Testing my_like_range_xxx() functions");
-  
+
   for (i= 0; i < array_elements(charset_list); i++)
   {
     CHARSET_INFO *cs= charset_list[i];
@@ -1577,6 +1867,18 @@ int main(int ac, char **av)
   diag("Testing cs->coll->strnncollsp_char()");
   failed= test_strnncollsp_char();
   ok(failed == 0, "Testing cs->coll->strnncollsp_char()");
+
+  diag("Testing my_charset_filename mb_wc end-pointer bounds");
+  ok(test_mb_wc_filename_truncated() == 0,
+     "filename decoder does not read past the end pointer");
+
+  diag("Testing my_string_repertoire() for strings with bad characters");
+  ok(test_string_repertoire() == 0,
+     "my_string_repertoire() does not return ASCII for bad strings");
+
+  diag("Testing my_ci_strntoull10rnd() error output");
+  ok(test_strntoull10rnd_error_set() == 0,
+     "my_ci_strntoull10rnd() always sets error");
 
   my_end(0);
 

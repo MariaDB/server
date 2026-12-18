@@ -35,12 +35,24 @@ SET(MYSQLSERVICES_SOURCES
   thd_error_context_service.c
   thd_rnd_service.c
   thd_specifics_service.c
+  thd_service.c
   thd_timezone_service.c
   thd_wait_service.c
   wsrep_service.c
   json_service.c
   sql_service.c
-  )
+  provider_service_bzip2.c
+  provider_service_lz4.c
+  provider_service_lzma.c
+  provider_service_lzo.c
+  provider_service_snappy.c
+)
 
 ADD_CONVENIENCE_LIBRARY(mysqlservices ${MYSQLSERVICES_SOURCES})
-INSTALL(TARGETS mysqlservices DESTINATION ${INSTALL_LIBDIR} COMPONENT Development)
+IF(MSVC)
+  # thin C API, no CRT state crosses it - don't force a CRT match on plugins
+  TARGET_COMPILE_OPTIONS(mysqlservices PRIVATE /Zl)
+ENDIF()
+
+INSTALL(TARGETS mysqlservices EXPORT mariadb-plugin-targets
+        DESTINATION ${INSTALL_LIBDIR} COMPONENT Development)

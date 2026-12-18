@@ -17,7 +17,7 @@
 
 --connection node_2
 --disable_query_log
---eval CHANGE MASTER TO MASTER_HOST='127.0.0.1', MASTER_USER='root', MASTER_PORT=$NODE_MYPORT_3;
+--eval CHANGE MASTER TO MASTER_HOST='127.0.0.1', MASTER_USER='root', MASTER_SSL_VERIFY_SERVER_CERT=0, MASTER_PORT=$NODE_MYPORT_3;
 --enable_query_log
 START SLAVE;
 
@@ -77,18 +77,21 @@ DROP TABLE t1;
 --source include/wait_condition.inc
 
 STOP SLAVE;
+--disable_warnings
 RESET SLAVE ALL;
+--enable_warnings
+SET GLOBAL gtid_slave_pos = "";
 
 --echo #cleanup
 --connection node_1
 set global wsrep_on=OFF;
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 
 --connection node_2
 set global wsrep_on=OFF;
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 
 --connection node_3
-reset master;
+--source include/reset_master.inc

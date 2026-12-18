@@ -39,6 +39,7 @@ static void init_service_thd(THD* thd, void* thread_stack)
   thd->thread_stack= thread_stack;
   thd->real_id= pthread_self();
   thd->prior_thr_create_utime= thd->start_utime= microsecond_interval_timer();
+  thd->security_ctx->skip_grants();
   thd->mark_connection_idle();
   thd->reset_for_next_command(true);
   server_threads.insert(thd); // as wsrep_innobase_kill_one_trx() uses find_thread_by_id()
@@ -79,11 +80,22 @@ void Wsrep_server_service::release_storage_service(
 {
   Wsrep_storage_service* ss=
     static_cast<Wsrep_storage_service*>(storage_service);
-  THD* thd= ss->m_thd;
-  wsrep_reset_threadvars(thd);
-  server_threads.erase(thd);
-  delete ss;
-  delete thd;
+  DBUG_ASSERT(ss && ss->m_thd);
+
+  // Do not crash server on production
+  if (ss)
+  {
+    THD* thd= ss->m_thd;
+    if (thd)
+    {
+      wsrep_reset_threadvars(thd);
+      server_threads.erase(thd);
+      delete ss;
+      delete thd;
+    }
+    else
+      delete ss;
+  }
 }
 
 Wsrep_applier_service*
@@ -106,10 +118,16 @@ wsrep_create_streaming_applier(THD *orig_thd, const char *ctx)
     wsrep_assign_from_threadvars(thd);
     WSREP_DEBUG("Created streaming applier service in %s context with "
                 "thread id %llu", ctx, thd->thread_id);
-    if (!(ret= new (std::nothrow) Wsrep_applier_service(thd)))
+    if (!(ret= new (std::nothrow) Wsrep_applier_service(thd, false)))
     {
+      WSREP_ERROR("Failed to allocate streaming applier service in %s "
+                  "context", ctx);
       delete thd;
     }
+  }
+  else
+  {
+    WSREP_ERROR("Failed to create streaming applier THD in %s context", ctx);
   }
   /* Restore original thread local storage state before returning. */
   wsrep_restore_threadvars(saved_threadvars);
@@ -140,12 +158,23 @@ void Wsrep_server_service::release_high_priority_service(wsrep::high_priority_se
 {
   Wsrep_high_priority_service* hps=
     static_cast<Wsrep_high_priority_service*>(high_priority_service);
-  THD* thd= hps->m_thd;
-  delete hps;
-  wsrep_store_threadvars(thd);
-  server_threads.erase(thd);
-  delete thd;
-  wsrep_delete_threadvars();
+  DBUG_ASSERT(hps && hps->m_thd);
+
+  // Do not crash server on production
+  if (hps)
+  {
+    THD* thd= hps->m_thd;
+    if (thd)
+    {
+      delete hps;
+      wsrep_store_threadvars(thd);
+      server_threads.erase(thd);
+      delete thd;
+      wsrep_delete_threadvars();
+    }
+    else
+      delete hps;
+  }
 }
 
 void Wsrep_server_service::background_rollback(
@@ -205,11 +234,18 @@ void Wsrep_server_service::log_view(
     static_cast<Wsrep_high_priority_service*>(high_priority_service);
   /* Update global system variables */
   mysql_mutex_lock(&LOCK_global_system_variables);
+  /* The negotiated protocol version gates the writeset format, so it must be
+  picked up regardless of wsrep_auto_increment_control. Leaving it at this
+  node's own maximum would make a node in a cluster that settled on an older
+  version keep emitting the newer format. */
+  if (view.own_index() >= 0)
+  {
+    wsrep_protocol_version= view.protocol_version();
+  }
   if (wsrep_auto_increment_control && view.own_index() >= 0)
   {
     global_system_variables.auto_increment_offset= view.own_index() + 1;
     global_system_variables.auto_increment_increment= view.members().size();
-    wsrep_protocol_version= view.protocol_version();
   }
   mysql_mutex_unlock(&LOCK_global_system_variables);
 
@@ -302,6 +338,11 @@ wsrep::view Wsrep_server_service::get_view(wsrep::client_service& c,
 wsrep::gtid Wsrep_server_service::get_position(wsrep::client_service&)
 {
   return wsrep_get_SE_checkpoint<wsrep::gtid>();
+}
+
+void Wsrep_server_service::wait_for_recovery_completion()
+{
+  wsrep_wait_until_innodb_initialized();
 }
 
 void Wsrep_server_service::set_position(wsrep::client_service& c WSREP_UNUSED,

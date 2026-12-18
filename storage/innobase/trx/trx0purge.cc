@@ -24,6 +24,7 @@ Purge old versions
 Created 3/26/1996 Heikki Tuuri
 *******************************************************/
 
+#define MYSQL_SERVER
 #include "trx0purge.h"
 #include "fsp0fsp.h"
 #include "mach0data.h"
@@ -39,20 +40,17 @@ Created 3/26/1996 Heikki Tuuri
 #include "trx0rseg.h"
 #include "trx0trx.h"
 #include "dict0load.h"
+#include "debug_sync.h"
 #include <mysql/service_thd_mdl.h>
 #include <mysql/service_wsrep.h>
 #include "log.h"
-#include "table.h"
+#include "sql_class.h"
 
 TABLE *open_purge_table(THD *thd, const char *db, size_t dblen,
                         const char *tb, size_t tblen,
                         MDL_ticket *mdl_ticket) noexcept;
-int close_thread_tables(THD* thd) noexcept;
+void reset_thd(MYSQL_THD thd);
 MDL_ticket *get_mdl_ticket(TABLE *table) noexcept;
-
-#ifdef UNIV_DEBUG
-unsigned long long thd_get_query_id(const MYSQL_THD thd);
-#endif /* UNIV_DEBUG */
 
 /** Maximum allowable purge history length.  <=0 means 'infinite'. */
 ulong		srv_max_purge_lag = 0;
@@ -146,28 +144,11 @@ void purge_sys_t::close()
 /** Determine if the history of a transaction is purgeable.
 @param trx_id  transaction identifier
 @return whether the history is purgeable */
-TRANSACTIONAL_TARGET bool purge_sys_t::is_purgeable(trx_id_t trx_id) const
+bool purge_sys_t::is_purgeable(trx_id_t trx_id) const noexcept
 {
-  bool purgeable;
-#if !defined SUX_LOCK_GENERIC && !defined NO_ELISION
-  purgeable= false;
-  if (xbegin())
-  {
-    if (!latch.is_write_locked())
-    {
-      purgeable= view.changes_visible(trx_id);
-      xend();
-    }
-    else
-      xabort();
-  }
-  else
-#endif
-  {
-    latch.rd_lock(SRW_LOCK_CALL);
-    purgeable= view.changes_visible(trx_id);
-    latch.rd_unlock();
-  }
+  latch.rd_lock(SRW_LOCK_CALL);
+  bool purgeable= view.changes_visible(trx_id);
+  latch.rd_unlock();
   return purgeable;
 }
 
@@ -177,12 +158,14 @@ TRANSACTIONAL_TARGET bool purge_sys_t::is_purgeable(trx_id_t trx_id) const
 Remove the undo log segment from the rseg slot if it is too big for reuse.
 @param[in]	trx		transaction
 @param[in,out]	undo		undo log
-@param[in,out]	mtr		mini-transaction */
+@param[in,out]	mtr		mini-transaction
+@param[in]	end		transaction serialisation number */
 void
-trx_purge_add_undo_to_history(const trx_t* trx, trx_undo_t*& undo, mtr_t* mtr)
+trx_purge_add_undo_to_history(const trx_t* trx, trx_undo_t*& undo, mtr_t* mtr,
+                              trx_id_t end)
 {
   DBUG_PRINT("trx", ("commit(" TRX_ID_FMT "," TRX_ID_FMT ")",
-                     trx->id, trx_id_t{trx->rw_trx_hash_element->no}));
+                     trx->id, end));
   ut_ad(undo->id < TRX_RSEG_N_SLOTS);
   ut_ad(undo == trx->rsegs.m_redo.undo);
   trx_rseg_t *rseg= trx->rsegs.m_redo.rseg;
@@ -202,7 +185,6 @@ trx_purge_add_undo_to_history(const trx_t* trx, trx_undo_t*& undo, mtr_t* mtr)
   const uint16_t undo_header_offset= undo->hdr_offset;
   trx_ulogf_t *undo_header= undo_page->page.frame + undo_header_offset;
 
-  ut_ad(mach_read_from_2(undo_header + TRX_UNDO_NEEDS_PURGE) <= 1);
   ut_ad(rseg->needs_purge > trx->id);
   ut_ad(rseg->last_page_no != FIL_NULL);
 
@@ -267,8 +249,9 @@ trx_purge_add_undo_to_history(const trx_t* trx, trx_undo_t*& undo, mtr_t* mtr)
 
   if (trx->mysql_log_file_name && *trx->mysql_log_file_name)
     /* Update the latest binlog name and offset if log_bin=ON or this
-    is a replica. */
-    trx_rseg_update_binlog_offset(rseg_header, trx, mtr);
+    is a slave. */
+    trx_rseg_update_binlog_offset(rseg_header, trx->mysql_log_file_name,
+                                  trx->mysql_log_offset, mtr);
 
   /* Add the log as the first in the history list */
 
@@ -283,9 +266,7 @@ trx_purge_add_undo_to_history(const trx_t* trx, trx_undo_t*& undo, mtr_t* mtr)
   mtr->write<2>(*undo_page, TRX_UNDO_SEG_HDR + TRX_UNDO_STATE +
                 undo_page->page.frame, undo_state);
   mtr->write<8,mtr_t::MAYBE_NOP>(*undo_page, undo_header + TRX_UNDO_TRX_NO,
-                                 trx->rw_trx_hash_element->no);
-  mtr->write<2,mtr_t::MAYBE_NOP>(*undo_page, undo_header +
-                                 TRX_UNDO_NEEDS_PURGE, 1U);
+                                 end);
 }
 
 /** Free an undo log segment.
@@ -366,7 +347,7 @@ void purge_sys_t::rseg_enable(trx_rseg_t &rseg)
 inline dberr_t purge_sys_t::iterator::free_history_rseg(trx_rseg_t &rseg) const
 {
   fil_addr_t hdr_addr;
-  mtr_t mtr;
+  mtr_t mtr{nullptr};
   bool freed= false;
   uint32_t rseg_ref= 0;
   const auto last_boffset= srv_page_size - TRX_UNDO_LOG_OLD_HDR_SIZE;
@@ -495,6 +476,7 @@ loop:
     free_segment:
       ut_ad(rseg.curr_size >= seg_size);
       rseg.curr_size-= seg_size;
+      DBUG_EXECUTE_IF("undo_segment_leak", goto skip_purge_free;);
       trx_purge_free_segment(rseg_hdr, b, mtr);
       break;
     case TRX_UNDO_CACHED:
@@ -509,6 +491,7 @@ loop:
       if (UNIV_UNLIKELY(mach_read_from_4(TRX_RSEG + TRX_RSEG_FORMAT +
                                          rseg_hdr->page.frame)))
         trx_rseg_format_upgrade(rseg_hdr, &mtr);
+      DBUG_EXECUTE_IF("skip_cached_undo", goto skip_purge_free;);
       if (UNIV_LIKELY(undo != nullptr))
       {
         UT_LIST_REMOVE(rseg.undo_cached, undo);
@@ -522,7 +505,9 @@ loop:
       goto free_segment;
     }
   }
-
+#ifndef DBUG_OFF
+skip_purge_free:
+#endif /* !DBUG_OFF */
   hdr_addr= prev_hdr_addr;
 
   mtr.commit();
@@ -590,7 +575,7 @@ inline void trx_sys_t::undo_truncate_start(fil_space_t &space)
     }
 }
 
-inline fil_space_t *purge_sys_t::undo_truncate_try(ulint id, ulint size)
+inline fil_space_t *purge_sys_t::undo_truncate_try(uint32_t id, uint32_t size)
 {
   ut_ad(srv_is_undo_tablespace(id));
   fil_space_t *space= fil_space_get(id);
@@ -614,7 +599,7 @@ fil_space_t *purge_sys_t::truncating_tablespace()
   const uint32_t size=
     uint32_t(std::min(ulonglong{std::numeric_limits<uint32_t>::max()},
                       srv_max_undo_log_size >> srv_page_size_shift));
-  for (ulint i= truncate_undo_space.last, j= i;; )
+  for (uint32_t i= truncate_undo_space.last, j= i;; )
   {
     if (fil_space_t *s= undo_truncate_try(srv_undo_space_id_start + i, size))
       return s;
@@ -637,7 +622,7 @@ function is called, the caller
 (purge_coordinator_callback or purge_truncation_callback)
 must not have any latches on undo log pages!
 */
-TRANSACTIONAL_TARGET void trx_purge_truncate_history()
+void trx_purge_truncate_history()
 {
   ut_ad(purge_sys.head <= purge_sys.tail);
   purge_sys_t::iterator &head= purge_sys.head.trx_no
@@ -724,7 +709,7 @@ not_free:
 
     log_free_check();
 
-    mtr_t mtr;
+    mtr_t mtr{nullptr};
     mtr.start();
     mtr.x_lock_space(space);
     /* Associate the undo tablespace with mtr.
@@ -787,7 +772,7 @@ not_free:
   }
 }
 
-buf_block_t *purge_sys_t::get_page(page_id_t id)
+buf_block_t *purge_sys_t::get_page(page_id_t id, trx_t *trx)
 {
   ut_ad(!recv_sys.recovery_on);
 
@@ -796,7 +781,7 @@ buf_block_t *purge_sys_t::get_page(page_id_t id)
 
   if (!undo_page)
   {
-    undo_page= buf_pool.page_fix(id); // batch_cleanup() will unfix()
+    undo_page= buf_pool.page_fix(id, trx); // batch_cleanup() will unfix()
     if (!undo_page)
       pages.erase(id);
     else
@@ -806,7 +791,7 @@ buf_block_t *purge_sys_t::get_page(page_id_t id)
   return undo_page;
 }
 
-bool purge_sys_t::rseg_get_next_history_log()
+bool purge_sys_t::rseg_get_next_history_log(trx_t *trx) noexcept
 {
   fil_addr_t prev_log_addr;
 
@@ -818,7 +803,7 @@ bool purge_sys_t::rseg_get_next_history_log()
   next_stored= false;
 
   if (buf_block_t *undo_page=
-      get_page(page_id_t(rseg->space->id, rseg->last_page_no)))
+      get_page(page_id_t(rseg->space->id, rseg->last_page_no), trx))
   {
     const byte *log_hdr= undo_page->page.frame + rseg->last_offset();
     prev_log_addr= flst_get_prev_addr(log_hdr + TRX_UNDO_HISTORY_NODE);
@@ -839,11 +824,10 @@ bool purge_sys_t::rseg_get_next_history_log()
     /* Read the previous log header. */
     trx_id_t trx_no= 0;
     if (const buf_block_t* undo_page=
-        get_page(page_id_t(rseg->space->id, prev_log_addr.page)))
+        get_page(page_id_t(rseg->space->id, prev_log_addr.page), trx))
     {
       const byte *log_hdr= undo_page->page.frame + prev_log_addr.boffset;
       trx_no= mach_read_from_8(log_hdr + TRX_UNDO_TRX_NO);
-      ut_ad(mach_read_from_2(log_hdr + TRX_UNDO_NEEDS_PURGE) <= 1);
     }
 
     if (UNIV_LIKELY(trx_no != 0))
@@ -863,13 +847,14 @@ bool purge_sys_t::rseg_get_next_history_log()
   }
 
   rseg->latch.wr_unlock();
-  return choose_next_log();
+  return choose_next_log(trx);
 }
 
 /** Position the purge sys "iterator" on the undo record to use for purging.
+@param trx  transaction attached to current_thd
 @retval false when nothing is to be purged
 @retval true  when purge_sys.rseg->latch was locked */
-bool purge_sys_t::choose_next_log()
+bool purge_sys_t::choose_next_log(trx_t *trx) noexcept
 {
   ut_ad(!next_stored);
 
@@ -913,7 +898,7 @@ bool purge_sys_t::choose_next_log()
   else
   {
     page_id_t id{rseg->space->id, hdr_page_no};
-    buf_block_t *b= get_page(id);
+    buf_block_t *b= get_page(id, trx);
     if (!b)
       goto purge_nothing;
     const trx_undo_rec_t *undo_rec=
@@ -928,7 +913,7 @@ bool purge_sys_t::choose_next_log()
       if (next == FIL_NULL)
         goto purge_nothing;
       id.set_page_no(next);
-      b= get_page(id);
+      b= get_page(id, trx);
       if (!b)
         goto purge_nothing;
       undo_rec=
@@ -949,11 +934,14 @@ bool purge_sys_t::choose_next_log()
 
 /**
 Get the next record to purge and update the info in the purge system.
+@param trx                transaction attached to current_thd
 @param roll_ptr           undo log pointer to the record
 @return buffer-fixed reference to undo log record
 @retval {nullptr,1} if the whole undo log can skipped in purge
 @retval {nullptr,0} if nothing is left, or on corruption */
-inline trx_purge_rec_t purge_sys_t::get_next_rec(roll_ptr_t roll_ptr)
+inline
+trx_purge_rec_t purge_sys_t::get_next_rec(trx_t *trx, roll_ptr_t roll_ptr)
+  noexcept
 {
   ut_ad(next_stored);
   ut_ad(tail.trx_no < low_limit_no());
@@ -963,7 +951,7 @@ inline trx_purge_rec_t purge_sys_t::get_next_rec(roll_ptr_t roll_ptr)
   {
     /* It is the dummy undo log record, which means that there is no need to
     purge this undo log. Look for the next undo log and record to purge */
-    if (rseg_get_next_history_log())
+    if (rseg_get_next_history_log(trx))
       rseg->latch.wr_unlock();
     return {nullptr, 1};
   }
@@ -972,7 +960,7 @@ inline trx_purge_rec_t purge_sys_t::get_next_rec(roll_ptr_t roll_ptr)
 
   page_id_t page_id{rseg->space->id, page_no};
   bool locked= true;
-  buf_block_t *b= get_page(page_id);
+  buf_block_t *b= get_page(page_id, trx);
   if (UNIV_UNLIKELY(!b))
   {
     if (locked)
@@ -998,7 +986,7 @@ inline trx_purge_rec_t purge_sys_t::get_next_rec(roll_ptr_t roll_ptr)
     if (next != FIL_NULL)
     {
       page_id.set_page_no(next);
-      if (buf_block_t *next_page= get_page(page_id))
+      if (buf_block_t *next_page= get_page(page_id, trx))
       {
         rec2= trx_undo_page_get_first_rec(next_page, hdr_page_no, hdr_offset);
         if (rec2)
@@ -1015,7 +1003,7 @@ inline trx_purge_rec_t purge_sys_t::get_next_rec(roll_ptr_t roll_ptr)
   {
   got_no_rec:
     /* Look for the next undo log and record to purge */
-    locked= rseg_get_next_history_log();
+    locked= rseg_get_next_history_log(trx);
   }
 
   if (locked)
@@ -1024,13 +1012,13 @@ inline trx_purge_rec_t purge_sys_t::get_next_rec(roll_ptr_t roll_ptr)
   return {b->page.frame + uint16_t(roll_ptr), roll_ptr};
 }
 
-inline trx_purge_rec_t purge_sys_t::fetch_next_rec()
+inline trx_purge_rec_t purge_sys_t::fetch_next_rec(trx_t *trx) noexcept
 {
   roll_ptr_t roll_ptr;
 
   if (!next_stored)
   {
-    bool locked= choose_next_log();
+    bool locked= choose_next_log(trx);
     ut_ad(locked == next_stored);
     if (!locked)
       goto got_nothing;
@@ -1055,7 +1043,7 @@ inline trx_purge_rec_t purge_sys_t::fetch_next_rec()
   }
 
   /* The following will advance the purge iterator. */
-  return get_next_rec(roll_ptr);
+  return get_next_rec(trx, roll_ptr);
 }
 
 inline MDL_ticket *purge_table::get_ticket() const noexcept
@@ -1083,7 +1071,7 @@ static void trx_purge_close_table(purge_table &pt,
   {
     if (TABLE *maria_table= pt.get_maria_table())
       purge_sys.reset_in_use(maria_table);
-    dict_table_close(pt.table);
+    pt.table->release();
     pt.table= nullptr;
   }
 
@@ -1121,7 +1109,12 @@ static void trx_purge_close_tables(THD *thd, purge_table *last_entry,
       node->tables.clear();
   }
 
-  close_thread_tables(thd);
+  /* Close the tables and free thd->mem_root, which holds the TABLE_LIST
+  allocated by every open_purge_table() call. Nothing else in the
+  coordinator's mem_root outlives its open tables, and without this
+  every batch (and every close_and_reopen() retry) would leak one
+  TABLE_LIST per opened table. */
+  reset_thd(thd);
 
   for (auto mdl : mdl_tickets)
   {
@@ -1177,12 +1170,9 @@ static dict_table_t *trx_purge_table_acquire(dict_table_t *table,
     goto got_table;
 
   {
-    MDL_request request;
-    MDL_REQUEST_INIT(&request,MDL_key::TABLE, db_buf, tbl_buf, MDL_SHARED,
-                     MDL_EXPLICIT);
-    if (mdl_context->try_acquire_lock(&request))
-      goto must_wait;
-    *mdl= request.ticket;
+    bool error;
+    *mdl= mdl_context->MDL_TRY_ACQUIRE_LOCK(MDL_key::TABLE, db_buf, tbl_buf,
+                                             MDL_SHARED, MDL_EXPLICIT, error);
     if (!*mdl)
       goto must_wait;
   }
@@ -1237,7 +1227,7 @@ static purge_table trx_purge_table_open(table_id_t table_id,
       {
         if (result.table->vc_templ)
         {
-          ut_ad(thd_get_query_id(thd) == 0);
+          ut_ad(thd->query_id == 0);
           result.table->lock_mutex_lock();
           result.table->vc_templ->mysql_table= maria_table;
           result.table->vc_templ->mysql_table_query_id= 0;
@@ -1258,7 +1248,7 @@ static purge_table trx_purge_table_open(table_id_t table_id,
         needs to be closed before opening the new version
         The purge coordinator should close all open tables and retry
         opening. */
-        dict_table_close(result.table);
+        result.table->release();
         result.table= reinterpret_cast<dict_table_t*>(-1);
       }
     }
@@ -1272,9 +1262,8 @@ purge_table purge_sys_t::close_and_reopen(table_id_t id,
                                           purge_table pt,
                                           THD *thd) noexcept
 {
-  MDL_context *mdl_context= static_cast<MDL_context*>(thd_mdl_context(thd));
-  ut_ad(mdl_context);
-retry:
+  MDL_context *mdl_context= &thd->mdl_context;
+ retry:
   ut_ad(m_active);
   trx_purge_close_tables(thd, &pt);
 
@@ -1284,7 +1273,10 @@ retry:
 
   pt= trx_purge_table_open(id, mdl_context);
   if (pt.must_wait())
+  {
+    VALGRIND_YIELD;
     goto retry;
+  }
 
   /* Reopen all other tables from all nodes */
   for (que_thr_t *thr= UT_LIST_GET_FIRST(query->thrs); thr;
@@ -1295,7 +1287,10 @@ retry:
     {
       t.second= trx_purge_table_open(t.first, mdl_context);
       if (t.second.must_wait())
+      {
+        VALGRIND_YIELD;
         goto retry;
+      }
 #ifndef DBUG_OFF
       if (MDL_ticket *mdl= t.second.get_ticket())
         static_cast<MDL_context*>(thd_mdl_context(thd))->lock_warrant=
@@ -1307,32 +1302,23 @@ retry:
 }
 
 /** Run a purge batch.
-@param n_purge_threads	number of purge threads
-@param thd              purge coordinator thread handle
 @param n_work_items     number of work items (currently tables) to process
 @return new purge_sys.head */
-static purge_sys_t::iterator trx_purge_attach_undo_recs(THD *thd,
-                                                        ulint *n_work_items)
+static purge_sys_t::iterator
+trx_purge_attach_undo_recs(trx_t *trx, ulint *n_work_items) noexcept
 {
-  que_thr_t *thr;
+  que_thr_t *thr= nullptr;
   purge_sys_t::iterator head= purge_sys.tail;
 
   /* Fetch and parse the UNDO records. The UNDO records are added
   to a per purge node vector. */
-  thr= nullptr;
 
   std::unordered_map<table_id_t, purge_node_t *>
     table_id_map(TRX_PURGE_TABLE_BUCKETS);
   purge_sys.m_active= true;
 
-  MDL_context *const mdl_context=
-    static_cast<MDL_context*>(thd_mdl_context(thd));
-  ut_ad(mdl_context);
-
-  const size_t max_pages=
-    std::min(buf_pool.curr_size * 3 / 4, size_t{srv_purge_batch_size});
-
-  while (UNIV_LIKELY(srv_undo_sources) || !srv_fast_shutdown)
+  for (THD *const thd{trx->mysql_thd};
+       UNIV_LIKELY(srv_undo_sources) || !srv_fast_shutdown; )
   {
     /* Track the max {trx_id, undo_no} for truncating the
     UNDO logs once we have purged the records. */
@@ -1341,7 +1327,7 @@ static purge_sys_t::iterator trx_purge_attach_undo_recs(THD *thd,
       head= purge_sys.tail;
 
     /* Fetch the next record, and advance the purge_sys.tail. */
-    trx_purge_rec_t purge_rec= purge_sys.fetch_next_rec();
+    trx_purge_rec_t purge_rec= purge_sys.fetch_next_rec(trx);
 
     if (!purge_rec.undo_rec)
     {
@@ -1365,7 +1351,7 @@ enqueue:
     }
     else
     {
-      purge_table pt= trx_purge_table_open(table_id, mdl_context);
+      purge_table pt= trx_purge_table_open(table_id, &thd->mdl_context);
       if (pt.must_wait())
         pt= purge_sys.close_and_reopen(table_id, pt, thd);
 
@@ -1387,7 +1373,9 @@ enqueue:
       }
     }
 
-    if (purge_sys.n_pages_handled() >= max_pages)
+    const size_t size{purge_sys.n_pages_handled()};
+    if (size >= size_t{srv_purge_batch_size} ||
+        size >= buf_pool.usable_size() * 3 / 4)
       break;
   }
 
@@ -1436,7 +1424,6 @@ static void trx_purge_wait_for_workers_to_complete()
   ut_ad(srv_get_task_queue_length() == 0);
 }
 
-TRANSACTIONAL_INLINE
 void purge_sys_t::batch_cleanup(const purge_sys_t::iterator &head)
 {
   m_active= false;
@@ -1453,38 +1440,35 @@ void purge_sys_t::batch_cleanup(const purge_sys_t::iterator &head)
 
   /* Limit the end_view similar to what trx_purge_truncate_history() does. */
   const trx_id_t trx_no= head.trx_no ? head.trx_no : tail.trx_no;
-#ifdef SUX_LOCK_GENERIC
   end_latch.wr_lock();
-#else
-  transactional_lock_guard<srw_spin_lock_low> g(end_latch);
-#endif
   this->head= head;
   end_view= view;
   end_view.clamp_low_limit_id(trx_no);
-#ifdef SUX_LOCK_GENERIC
   end_latch.wr_unlock();
-#endif
   coordinator_thd= nullptr;
 }
 
 /**
 Run a purge batch.
+@param trx           dummy transaction associated with the purge coordinator
 @param n_tasks       number of purge tasks to submit to the queue
 @param history_size  trx_sys.history_size()
 @return number of undo log pages handled in the batch */
-TRANSACTIONAL_TARGET ulint trx_purge(ulint n_tasks, ulint history_size)
+ulint trx_purge(trx_t *trx, ulint n_tasks, ulint history_size) noexcept
 {
   ut_ad(n_tasks > 0);
 
-  THD *const thd= current_thd;
-
+  THD *const thd{trx->mysql_thd};
   purge_sys.clone_oldest_view(thd);
 
-  ut_d(if (srv_purge_view_update_only_debug) return 0);
+#ifdef UNIV_DEBUG
+  if (srv_purge_view_update_only_debug)
+    return purge_sys.reset_coordinator();
+#endif /* UNIV_DEBUG */
 
   /* Fetch the UNDO recs that need to be purged. */
   ulint n_work= 0;
-  const purge_sys_t::iterator head= trx_purge_attach_undo_recs(thd, &n_work);
+  const purge_sys_t::iterator head= trx_purge_attach_undo_recs(trx, &n_work);
   const size_t n_pages= purge_sys.n_pages_handled();
 
   {
@@ -1546,6 +1530,26 @@ TRANSACTIONAL_TARGET ulint trx_purge(ulint n_tasks, ulint history_size)
 
     trx_purge_close_tables(thd, nullptr, true);
   }
+
+#ifdef ENABLED_DEBUG_SYNC
+  /* Hold the batch open between its last purged record and the advance of
+  purge_sys.head and purge_sys.end_view, which is the window where a reader
+  that goes by end_view can still reach history this batch has removed. That
+  window is not otherwise accessible from a test, because it opens and closes
+  within this function.
+
+  Only a batch that purged something opens it, and parking one that did not
+  would stop the batch a test is waiting for. Whoever sets purge_hold_cleanup
+  must release the batch: until then it keeps this thread, and the undo pages
+  the batch handled. */
+  if (n_work)
+    DBUG_EXECUTE_IF("purge_hold_cleanup",
+                    debug_sync_set_action
+                    (current_thd,
+                     STRING_WITH_LEN("now SIGNAL purge_batch_parked "
+                                     "WAIT_FOR purge_batch_resume"));
+                    );
+#endif
 
   purge_sys.batch_cleanup(head);
 

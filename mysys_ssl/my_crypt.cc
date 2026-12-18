@@ -24,32 +24,29 @@
 #include <openssl/aes.h>
 #include <openssl/err.h>
 #include <openssl/rand.h>
+#ifdef HAVE_WOLFSSL
+#include <wolfssl/wolfcrypt/wc_port.h>
+#endif
 
 #include <my_crypt.h>
 #include <ssl_compat.h>
-#include <cstdint>
 
-#define CTX_ALIGN 16
+#include <random>
+
+#define KEY_LENGTH 32
+#define IV_LENGTH 16
 
 class MyCTX
 {
 public:
-  char ctx_buf[EVP_CIPHER_CTX_SIZE + CTX_ALIGN];
   EVP_CIPHER_CTX* ctx;
   MyCTX()
   {
-#if CTX_ALIGN > 0
-    uintptr_t p= ((uintptr_t)ctx_buf + (CTX_ALIGN - 1)) & ~(CTX_ALIGN - 1);
-    ctx = reinterpret_cast<EVP_CIPHER_CTX*>(p);
-#else
-    ctx = (EVP_CIPHER_CTX*)ctx_buf;
-#endif
-
-    EVP_CIPHER_CTX_init(ctx);
+    ctx= EVP_CIPHER_CTX_new();
   }
   virtual ~MyCTX()
   {
-    EVP_CIPHER_CTX_reset(ctx);
+    EVP_CIPHER_CTX_free(ctx);
     ERR_remove_state(0);
   }
 
@@ -57,6 +54,8 @@ public:
                    uint klen, const uchar *iv, uint ivlen)
   {
     compile_time_assert(MY_AES_CTX_SIZE >= sizeof(MyCTX));
+    if (unlikely(!ctx))
+      return MY_AES_OPENSSL_ERROR;
     if (unlikely(!cipher))
       return MY_AES_BAD_KEYSIZE;
 
@@ -115,9 +114,11 @@ public:
     DBUG_ASSERT(ivlen == 0 || ivlen == sizeof(oiv));
 
     int res= MyCTX::init(cipher, encrypt, key, klen, iv, ivlen);
+    if (res)
+      return res;
 
     EVP_CIPHER_CTX_set_padding(ctx, 0);
-    return res;
+    return MY_AES_OK;
   }
 
   /** Update last partial source block, stored in source_tail array. */
@@ -213,10 +214,12 @@ public:
   {
     compile_time_assert(MY_AES_CTX_SIZE >= sizeof(MyCTX_gcm));
     int res= MyCTX::init(cipher, encrypt, key, klen, iv, ivlen);
+    if (res)
+      return res;
     int real_ivlen= EVP_CIPHER_CTX_iv_length(ctx);
     aad= iv + real_ivlen;
     aadlen= ivlen - real_ivlen;
-    return res;
+    return MY_AES_OK;
   }
 
   int update(const uchar *src, uint slen, uchar *dst, uint *dlen) override
@@ -298,20 +301,30 @@ int my_aes_crypt_init(void *ctx, enum my_aes_mode mode, int flags,
     new (ctx) MyCTX_nopad();
   else
     new (ctx) MyCTX();
-  return ((MyCTX*)ctx)->init(ciphers[mode](klen), flags & 1,
-                             key, klen, iv, ivlen);
+  MyCTX *c= (MyCTX*)ctx;
+  int res= c->init(ciphers[mode](klen), flags & 1, key, klen, iv, ivlen);
+  if (res)
+  {
+    /* release ctx but keep the object: a later update()/finish() from a
+       caller that ignored the error is then a safe no-op, not a double free */
+    EVP_CIPHER_CTX_free(c->ctx);
+    c->ctx= NULL;
+  }
+  return res;
 }
 
 int my_aes_crypt_update(void *ctx, const uchar *src, uint slen,
                         uchar *dst, uint *dlen)
 {
-  return ((MyCTX*)ctx)->update(src, slen, dst, dlen);
+  MyCTX *c= (MyCTX*)ctx;
+  return c->ctx ? c->update(src, slen, dst, dlen) : MY_AES_OPENSSL_ERROR;
 }
 
 int my_aes_crypt_finish(void *ctx, uchar *dst, uint *dlen)
 {
-  int res= ((MyCTX*)ctx)->finish(dst, dlen);
-  ((MyCTX*)ctx)->~MyCTX();
+  MyCTX *c= (MyCTX*)ctx;
+  int res= c->ctx ? c->finish(dst, dlen) : MY_AES_OPENSSL_ERROR;
+  c->~MyCTX();
   return res;
 }
 
@@ -359,11 +372,70 @@ unsigned int my_aes_ctx_size(enum my_aes_mode)
   return MY_AES_CTX_SIZE;
 }
 
+static std::mt19937 rnd;
+
 int my_random_bytes(uchar *buf, int num)
 {
+#ifdef HAVE_WOLFSSL
+  /*
+    Callers like mariadb-backup --prepare use the RNG without ever calling
+    vio_check_ssl_init(). On Windows the wolfSSL DRBG mutex exists only
+    after wolfCrypt_Init().
+  */
+  static const int wolfcrypt_init_ret= wolfCrypt_Init();
+  (void) wolfcrypt_init_ret;
+#endif
   if (RAND_bytes(buf, num) != 1)
+  { /* shouldn't happen */
+    uchar *end= buf + num - 3;
+    uint r= rnd();
+    for (; buf < end; buf+= 4, r= rnd())
+      int4store(buf, r);
+    switch (num % 4)
+    {
+    case 0: break;
+    case 1: *buf= rnd(); break;
+    case 2: r=rnd(); int2store(buf, r); break;
+    case 3: r=rnd(); int3store(buf, r); break;
+    }
     return MY_AES_OPENSSL_ERROR;
+  }
   return MY_AES_OK;
+}
+
+static inline const EVP_MD *get_digest(enum my_digest digest)
+{
+  switch (digest)
+  {
+  case MY_DIGEST_SHA1: return EVP_sha1();
+  case MY_DIGEST_SHA224: return EVP_sha224();
+  case MY_DIGEST_SHA256: return EVP_sha256();
+  case MY_DIGEST_SHA384: return EVP_sha384();
+  case MY_DIGEST_SHA512: return EVP_sha512();
+  default:
+  {
+    assert(0);
+    return NULL;
+  }
+  }
+}
+
+void my_bytes_to_key(const unsigned char *salt, const unsigned char *input,
+                     uint input_len, unsigned char *key, unsigned char *iv,
+                     enum my_digest digest, uint use_pbkdf2)
+{
+  if (use_pbkdf2 == 0)
+    EVP_BytesToKey(EVP_aes_256_cbc(), get_digest(digest), salt,
+                   input, input_len, 1, key, iv);
+  else
+  {
+    uchar keyiv[KEY_LENGTH + IV_LENGTH];
+    PKCS5_PBKDF2_HMAC((const char*) input, input_len, salt, 8,
+                      use_pbkdf2, get_digest(digest),
+                      KEY_LENGTH + IV_LENGTH, keyiv);
+    memcpy(key, keyiv, KEY_LENGTH);
+    memcpy(iv, keyiv + KEY_LENGTH, IV_LENGTH);
+  }
 }
 
 }

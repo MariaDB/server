@@ -15,6 +15,7 @@ RESET MASTER;
 RESET SLAVE;
 
 --connection master
+--source include/kill_binlog_dump_threads.inc
 RESET MASTER;
 CREATE TABLE t1 (a int primary key, b text) ENGINE=InnoDB;
 --let $a0 = 25
@@ -62,7 +63,7 @@ SET GLOBAL slave_parallel_mode='optimistic';
 # Observe the following START SLAVE resumes OK.
 #
 # Auxiliary third trx3 on master is just for triggering the actual stop
-# (whihc is a legacy UNTIL's property).
+# (which is a legacy UNTIL's property).
 # trx0 is to produce a specific value of the last executed binlog file:pos
 # to emulate the bug condition.
 #
@@ -291,7 +292,7 @@ while ($continue)
   }
 }
 
---let $pos_xid=508
+--let $pos_xid=510
 --let $info= query_get_value(SHOW RELAYLOG EVENTS IN '$file_rl' FROM $pos_xid LIMIT 1, Info, 1)
 
 if (`SELECT "$info" NOT LIKE "COMMIT /* xid=% */" OR $pos_xid < $pos_until`)
@@ -368,7 +369,7 @@ START SLAVE IO_THREAD;
 
 # Set position inside the transaction though the value
 # specified is beyond that relay log file.
-# The coordianate may point to in a different event in future changes
+# The coordinate may point to in a different event in future changes
 # but should not move away from inside this big group of events.
 # So we don't test which event in the transaction it points to.
 --let $pos_until= 4500
@@ -426,11 +427,11 @@ START SLAVE IO_THREAD;
 --connection slave
 # The relay-log coordinate is not at an event boundary and
 # also may change across the server version.
-# The test makes its best to check its coherance.
+# The test makes its best to check its coherence.
 --let $pos_until= 3130
 --let $file_rl= slave-relay-bin.000018
 
---let $pos_gtid = 2987
+--let $pos_gtid = 2989
 --let $info= query_get_value(SHOW RELAYLOG EVENTS IN '$file_rl' FROM $pos_gtid LIMIT 1, Info, 1)
 
 if (`SELECT "$info" != "BEGIN GTID 0-1-23"`)
@@ -438,7 +439,7 @@ if (`SELECT "$info" != "BEGIN GTID 0-1-23"`)
   --echo *** Unexpected offset. Refine it to point to the correct GTID!
   --die
 }
---let $pos_event = 3120
+--let $pos_event = 3122
 --let $type= query_get_value(SHOW RELAYLOG EVENTS IN '$file_rl' FROM $pos_event LIMIT 1, Event_type, 1)
 if (`SELECT "$type" != "Delete_rows_v1"`)
 {

@@ -16,10 +16,6 @@
    Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1335 USA */
 
 
-#ifdef USE_PRAGMA_IMPLEMENTATION
-#pragma implementation                          // gcc: Class implementation
-#endif
-
 #define MYSQL_SERVER 1
 #include <my_global.h>
 #include <m_ctype.h>
@@ -38,6 +34,7 @@ C_MODE_START
 #include "ma_recovery.h"
 C_MODE_END
 #include "ma_trnman.h"
+#include "ma_loghandler.h"
 
 //#include "sql_priv.h"
 #include "protocol.h"
@@ -45,8 +42,11 @@ C_MODE_END
 #include "key.h"
 #include "log.h"
 #include "sql_parse.h"
+#include "mysql/plugin.h"
 #include "mysql/service_print_check_msg.h"
 #include "debug.h"
+#include "aligned.h"
+#include <aria_backup.h>
 
 /*
   Note that in future versions, only *transactional* Maria tables can
@@ -60,7 +60,8 @@ C_MODE_END
 
 #define THD_TRN (TRN*) thd_get_ha_data(thd, maria_hton)
 
-ulong pagecache_division_limit, pagecache_age_threshold, pagecache_file_hash_size;
+uint pagecache_segments, pagecache_division_limit, pagecache_file_hash_size;
+ulong pagecache_age_threshold;
 ulonglong pagecache_buffer_size;
 const char *zerofill_error_msg=
   "Table is probably from another system and must be zerofilled or repaired ('REPAIR TABLE table_name') to be usable on this system";
@@ -86,58 +87,38 @@ const char *maria_recover_names[]=
   */
   "NORMAL", "BACKUP", "FORCE", "QUICK", "OFF", NullS
 };
-TYPELIB maria_recover_typelib=
-{
-  array_elements(maria_recover_names) - 1, "",
-  maria_recover_names, NULL
-};
+TYPELIB maria_recover_typelib= CREATE_TYPELIB_FOR(maria_recover_names);
 
 const char *maria_stats_method_names[]=
 {
   "nulls_unequal", "nulls_equal",
   "nulls_ignored", NullS
 };
-TYPELIB maria_stats_method_typelib=
-{
-  array_elements(maria_stats_method_names) - 1, "",
-  maria_stats_method_names, NULL
-};
+TYPELIB maria_stats_method_typelib= CREATE_TYPELIB_FOR(maria_stats_method_names);
 
 /* transactions log purge mode */
 const char *maria_translog_purge_type_names[]=
 {
   "immediate", "external", "at_flush", NullS
 };
-TYPELIB maria_translog_purge_type_typelib=
-{
-  array_elements(maria_translog_purge_type_names) - 1, "",
-  maria_translog_purge_type_names, NULL
-};
+TYPELIB maria_translog_purge_type_typelib= CREATE_TYPELIB_FOR(maria_translog_purge_type_names);
 
 /* transactional log directory sync */
 const char *maria_sync_log_dir_names[]=
 {
   "NEVER", "NEWFILE", "ALWAYS", NullS
 };
-TYPELIB maria_sync_log_dir_typelib=
-{
-  array_elements(maria_sync_log_dir_names) - 1, "",
-  maria_sync_log_dir_names, NULL
-};
+TYPELIB maria_sync_log_dir_typelib= CREATE_TYPELIB_FOR(maria_sync_log_dir_names);
 
 /* transactional log group commit */
 const char *maria_group_commit_names[]=
 {
   "none", "hard", "soft", NullS
 };
-TYPELIB maria_group_commit_typelib=
-{
-  array_elements(maria_group_commit_names) - 1, "",
-  maria_group_commit_names, NULL
-};
+TYPELIB maria_group_commit_typelib= CREATE_TYPELIB_FOR(maria_group_commit_names);
 
 /** Interval between background checkpoints in seconds */
-static ulong checkpoint_interval;
+static uint checkpoint_interval;
 static void update_checkpoint_interval(MYSQL_THD thd,
                                        struct st_mysql_sys_var *var,
                                        void *var_ptr, const void *save);
@@ -148,32 +129,36 @@ static void update_maria_group_commit_interval(MYSQL_THD thd,
                                            struct st_mysql_sys_var *var,
                                            void *var_ptr, const void *save);
 /** After that many consecutive recovery failures, remove logs */
-static ulong force_start_after_recovery_failures;
+static uint force_start_after_recovery_failures;
 static void update_log_file_size(MYSQL_THD thd,
                                  struct st_mysql_sys_var *var,
                                  void *var_ptr, const void *save);
 
 /* The 4096 is there because of MariaDB privilege tables */
-static MYSQL_SYSVAR_ULONG(block_size, maria_block_size,
+static MYSQL_SYSVAR_UINT(block_size, maria_block_size,
        PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
-       "Block size to be used for Aria index pages.", 0, 0,
+       "Block size to be used for Aria index pages", 0, 0,
        MARIA_KEY_BLOCK_LENGTH, 4096,
        MARIA_MAX_KEY_BLOCK_LENGTH, MARIA_MIN_KEY_BLOCK_LENGTH);
 
-static MYSQL_SYSVAR_ULONG(checkpoint_interval, checkpoint_interval,
-       PLUGIN_VAR_RQCMDARG,
-       "Interval between tries to do an automatic checkpoints. In seconds; 0 means"
-       " 'no automatic checkpoints' which makes sense only for testing.",
-       NULL, update_checkpoint_interval, 30, 0, UINT_MAX, 1);
+static MYSQL_SYSVAR_UINT(checkpoint_interval, checkpoint_interval,
+                         PLUGIN_VAR_RQCMDARG,
+                         "Interval between tries to do an automatic "
+                         "checkpoints. In seconds; 0 means "
+                         "'no automatic checkpoints' which makes sense only "
+                         "for testing",
+                         NULL, update_checkpoint_interval, 30, 0, UINT_MAX, 1);
 
-static MYSQL_SYSVAR_ULONG(checkpoint_log_activity, maria_checkpoint_min_log_activity,
-       PLUGIN_VAR_RQCMDARG,
-       "Number of bytes that the transaction log has to grow between checkpoints before a new "
-       "checkpoint is written to the log.",
-       NULL, NULL, 1024*1024, 0, UINT_MAX, 1);
+static MYSQL_SYSVAR_UINT(checkpoint_log_activity,
+                         maria_checkpoint_min_log_activity,
+                         PLUGIN_VAR_RQCMDARG,
+                         "Number of bytes that the transaction log has to grow "
+                         "between checkpoints before a new checkpoint is "
+                         "written to the log",
+                         NULL, NULL, 1024*1024, 0, UINT_MAX, 1);
 
-static MYSQL_SYSVAR_ULONG(force_start_after_recovery_failures,
-       force_start_after_recovery_failures,
+static MYSQL_SYSVAR_UINT(force_start_after_recovery_failures,
+                         force_start_after_recovery_failures,
        /*
          Read-only because setting it on the fly has no useful effect,
          should be set on command-line.
@@ -181,7 +166,7 @@ static MYSQL_SYSVAR_ULONG(force_start_after_recovery_failures,
        PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
        "Number of consecutive log recovery failures after which logs will be"
        " automatically deleted to cure the problem; 0 (the default) disables"
-       " the feature.", NULL, NULL, 0, 0, UINT_MAX8, 1);
+       " the feature", NULL, NULL, 0, 0, UINT_MAX8, 1);
 
 static MYSQL_SYSVAR_BOOL(page_checksum, maria_page_checksums, 0,
        "Maintain page checksums (can be overridden per table "
@@ -226,7 +211,7 @@ static MYSQL_SYSVAR_ENUM(log_purge_type, log_purge_type,
 static MYSQL_SYSVAR_ULONGLONG(max_sort_file_size,
        maria_max_temp_length, PLUGIN_VAR_RQCMDARG,
        "Don't use the fast sort index method to created index if the "
-       "temporary file would get bigger than this.",
+       "temporary file would get bigger than this",
        0, 0, MAX_FILE_SIZE & ~((ulonglong) (1*MB-1)),
        0, MAX_FILE_SIZE, 1*MB);
 
@@ -235,40 +220,40 @@ static MYSQL_SYSVAR_ULONG(pagecache_age_threshold,
        "This characterizes the number of hits a hot block has to be untouched "
        "until it is considered aged enough to be downgraded to a warm block. "
        "This specifies the percentage ratio of that number of hits to the "
-       "total number of blocks in the page cache.", 0, 0,
+       "total number of blocks in the page cache", 0, 0,
        300, 100, ~ (ulong) 0L, 100);
 
 static MYSQL_SYSVAR_ULONGLONG(pagecache_buffer_size, pagecache_buffer_size,
        PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
        "The size of the buffer used for index blocks for Aria tables. "
        "Increase this to get better index handling (for all reads and "
-       "multiple writes) to as much as you can afford.", 0, 0,
+       "multiple writes) to as much as you can afford", 0, 0,
        KEY_CACHE_SIZE, 8192*16L, ~(ulonglong) 0, 1);
 
-static MYSQL_SYSVAR_ULONG(pagecache_division_limit, pagecache_division_limit,
+static MYSQL_SYSVAR_UINT(pagecache_division_limit, pagecache_division_limit,
        PLUGIN_VAR_RQCMDARG,
        "The minimum percentage of warm blocks in key cache", 0, 0,
        100,  1, 100, 1);
 
-static MYSQL_SYSVAR_ULONG(pagecache_file_hash_size, pagecache_file_hash_size,
+static MYSQL_SYSVAR_UINT(pagecache_file_hash_size, pagecache_file_hash_size,
        PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
        "Number of hash buckets for open and changed files.  If you have a lot of Aria "
        "files open you should increase this for faster flush of changes. A good "
-       "value is probably 1/10 of number of possible open Aria files.", 0,0,
+       "value is probably 1/10 of number of possible open Aria files", 0,0,
        512, 128, 16384, 1);
 
 static MYSQL_SYSVAR_SET(recover_options, maria_recover_options, PLUGIN_VAR_OPCMDARG,
        "Specifies how corrupted tables should be automatically repaired",
        NULL, NULL, HA_RECOVER_BACKUP|HA_RECOVER_QUICK, &maria_recover_typelib);
 
-static MYSQL_THDVAR_ULONG(repair_threads, PLUGIN_VAR_RQCMDARG,
+static MYSQL_THDVAR_UINT(repair_threads, PLUGIN_VAR_RQCMDARG,
        "Number of threads to use when repairing Aria tables. The value of 1 "
-       "disables parallel repair.",
+       "disables parallel repair",
        0, 0, 1, 1, 128, 1);
 
 static MYSQL_THDVAR_ULONGLONG(sort_buffer_size, PLUGIN_VAR_RQCMDARG,
        "The buffer that is allocated when sorting the index when doing a "
-       "REPAIR or when creating indexes with CREATE INDEX or ALTER TABLE.",
+       "REPAIR or when creating indexes with CREATE INDEX or ALTER TABLE",
        NULL, NULL,
        SORT_BUFFER_INIT, MARIA_MIN_SORT_MEMORY, SIZE_T_MAX/16, 1);
 
@@ -280,6 +265,14 @@ static MYSQL_SYSVAR_ENUM(sync_log_dir, sync_log_dir, PLUGIN_VAR_RQCMDARG,
        "Controls syncing directory after log file growth and new file "
        "creation", NULL, NULL, TRANSLOG_SYNC_DIR_NEWFILE,
        &maria_sync_log_dir_typelib);
+
+static MYSQL_SYSVAR_UINT(pagecache_segments, pagecache_segments,
+                         PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+                         "The number of segments in the page_cache. "
+                         "Each file is put in their own segments of size "
+                         "pagecache_buffer_size / segments. "
+                         "Having many segments improves parallel performance",
+                         0, 0, 1, 1, 128, 1);
 
 #ifdef USE_ARIA_FOR_TMP_TABLES
 #define USE_ARIA_FOR_TMP_TABLES_VAL 1
@@ -320,7 +313,8 @@ static PSI_mutex_info all_aria_mutexes[]=
   { &key_SHARE_close_lock, "SHARE::close_lock", 0},
   { &key_SERVICE_THREAD_CONTROL_lock, "SERVICE_THREAD_CONTROL::LOCK_control", 0},
   { &key_TRN_state_lock, "TRN::state_lock", 0},
-  { &key_PAGECACHE_cache_lock, "PAGECACHE::cache_lock", 0}
+  { &key_PAGECACHE_cache_lock, "PAGECACHE::cache_lock", 0},
+  { &key_maria_backup_context_mutex, "maria_backup_context::mutex", 0}
 };
 
 static PSI_cond_info all_aria_conds[]=
@@ -345,9 +339,9 @@ static PSI_rwlock_info all_aria_rwlocks[]=
 
 static PSI_thread_info all_aria_threads[]=
 {
-  { &key_thread_checkpoint, "checkpoint_background", PSI_FLAG_GLOBAL},
-  { &key_thread_soft_sync, "soft_sync_background", PSI_FLAG_GLOBAL},
-  { &key_thread_find_all_keys, "thr_find_all_keys", 0}
+  { &key_thread_checkpoint, "checkpoint_bg", PSI_FLAG_GLOBAL},
+  { &key_thread_soft_sync, "soft_sync_bg", PSI_FLAG_GLOBAL},
+  { &key_thread_find_all_keys, "find_all_keys", 0}
 };
 
 static PSI_file_info all_aria_files[]=
@@ -424,7 +418,7 @@ static void _ma_check_print(HA_CHECK *param, const LEX_CSTRING *msg_type,
 
 
 // collect errors printed by maria_check routines
-
+ATTRIBUTE_FORMAT(printf, 3, 0)
 static void _ma_check_print_msg(HA_CHECK *param, const LEX_CSTRING *msg_type,
                                 const char *fmt, va_list args)
 {
@@ -513,8 +507,7 @@ static int table2maria(TABLE *table_arg, data_file_type row_type,
   if (!(my_multi_malloc(PSI_INSTRUMENT_ME, MYF(MY_WME),
           recinfo_out, (share->fields * 2 + 2) * sizeof(MARIA_COLUMNDEF),
           keydef_out, share->keys * sizeof(MARIA_KEYDEF),
-          &keyseg,
-          (share->key_parts + share->keys) * sizeof(HA_KEYSEG),
+          &keyseg, (share->key_parts + share->keys) * sizeof(HA_KEYSEG),
           NullS)))
     DBUG_RETURN(HA_ERR_OUT_OF_MEM); /* purecov: inspected */
   keydef= *keydef_out;
@@ -522,11 +515,10 @@ static int table2maria(TABLE *table_arg, data_file_type row_type,
   pos= table_arg->key_info;
   for (i= 0; i < share->keys; i++, pos++)
   {
-    keydef[i].flag= (uint16) (pos->flags & (HA_NOSAME | HA_FULLTEXT |
-                                            HA_SPATIAL));
-    keydef[i].key_alg= pos->algorithm == HA_KEY_ALG_UNDEF ?
-      (pos->flags & HA_SPATIAL ? HA_KEY_ALG_RTREE : HA_KEY_ALG_BTREE) :
-      pos->algorithm;
+    keydef[i].flag= (uint16) (pos->flags & (HA_NOSAME | HA_FULLTEXT_legacy |
+                                            HA_SPATIAL_legacy));
+    keydef[i].key_alg= pos->algorithm == HA_KEY_ALG_UNDEF ? HA_KEY_ALG_BTREE
+                                                          : pos->algorithm;
     keydef[i].block_length= pos->block_size;
     keydef[i].seg= keyseg;
     keydef[i].keysegs= pos->user_defined_key_parts;
@@ -751,28 +743,11 @@ int maria_check_definition(MARIA_KEYDEF *t1_keyinfo,
   {
     HA_KEYSEG *t1_keysegs= t1_keyinfo[i].seg;
     HA_KEYSEG *t2_keysegs= t2_keyinfo[i].seg;
-    if (t1_keyinfo[i].flag & HA_FULLTEXT && t2_keyinfo[i].flag & HA_FULLTEXT)
+    if ((t1_keyinfo[i].key_alg == HA_KEY_ALG_FULLTEXT &&
+         t2_keyinfo[i].key_alg == HA_KEY_ALG_FULLTEXT) ||
+        (t1_keyinfo[i].key_alg == HA_KEY_ALG_RTREE &&
+         t2_keyinfo[i].key_alg == HA_KEY_ALG_RTREE))
       continue;
-    else if (t1_keyinfo[i].flag & HA_FULLTEXT ||
-             t2_keyinfo[i].flag & HA_FULLTEXT)
-    {
-       DBUG_PRINT("error", ("Key %d has different definition", i));
-       DBUG_PRINT("error", ("t1_fulltext= %d, t2_fulltext=%d",
-                            MY_TEST(t1_keyinfo[i].flag & HA_FULLTEXT),
-                            MY_TEST(t2_keyinfo[i].flag & HA_FULLTEXT)));
-       DBUG_RETURN(1);
-    }
-    if (t1_keyinfo[i].flag & HA_SPATIAL && t2_keyinfo[i].flag & HA_SPATIAL)
-      continue;
-    else if (t1_keyinfo[i].flag & HA_SPATIAL ||
-             t2_keyinfo[i].flag & HA_SPATIAL)
-    {
-       DBUG_PRINT("error", ("Key %d has different definition", i));
-       DBUG_PRINT("error", ("t1_spatial= %d, t2_spatial=%d",
-                            MY_TEST(t1_keyinfo[i].flag & HA_SPATIAL),
-                            MY_TEST(t2_keyinfo[i].flag & HA_SPATIAL)));
-       DBUG_RETURN(1);
-    }
     if (t1_keyinfo[i].keysegs != t2_keyinfo[i].keysegs ||
         t1_keyinfo[i].key_alg != t2_keyinfo[i].key_alg)
     {
@@ -929,18 +904,20 @@ void _ma_check_print_warning(HA_CHECK *param, const char *fmt, ...)
   DBUG_VOID_RETURN;
 }
 
+
 /*
   Create a transaction object
 
   SYNOPSIS
     info	Maria handler
+    all         If we should register a full transaction (1) or stmt(0)
 
   RETURN
     0 		ok
     #		Error number (HA_ERR_OUT_OF_MEM)
 */
 
-static int maria_create_trn_for_mysql(MARIA_HA *info)
+static int maria_create_trn_for_mysql(MARIA_HA *info, my_bool all)
 {
   THD *thd= ((TABLE*) info->external_ref)->in_use;
   TRN *trn= THD_TRN;
@@ -957,10 +934,17 @@ static int maria_create_trn_for_mysql(MARIA_HA *info)
   }
   _ma_set_trn_for_table(info, trn);
   if (!trnman_increment_locked_tables(trn))
-  {
-    trans_register_ha(thd, FALSE, maria_hton, trn->trid);
     trnman_new_statement(trn);
-  }
+
+  /*
+    Ensure that the transaction is registered.
+    We have to do that even if we had previous locked tables as the
+    statement could be 'create or replace locked_table SELECT ..'
+    in which case we do not yet have a transaction registered.
+  */
+  if (!all)
+    trans_register_ha(thd, FALSE, maria_hton, trn->trid);
+
 #ifdef EXTRA_DEBUG
   if (info->lock_type == F_WRLCK &&
       ! (trnman_get_flags(trn) & TRN_STATE_INFO_LOGGED))
@@ -1051,25 +1035,14 @@ static const char *ha_maria_exts[]=
 };
 
 
-const char *ha_maria::index_type(uint key_number)
-{
-  return ((table->key_info[key_number].flags & HA_FULLTEXT) ?
-          "FULLTEXT" :
-          (table->key_info[key_number].flags & HA_SPATIAL) ?
-          "SPATIAL" :
-          (table->key_info[key_number].algorithm == HA_KEY_ALG_RTREE) ?
-          "RTREE" : "BTREE");
-}
-
-
 ulong ha_maria::index_flags(uint inx, uint part, bool all_parts) const
 {
   ulong flags;
-  if (table_share->key_info[inx].algorithm == HA_KEY_ALG_FULLTEXT)
+  if (table_share->key_info[inx].algorithm == HA_KEY_ALG_FULLTEXT ||
+      table_share->key_info[inx].algorithm == HA_KEY_ALG_UNIQUE_HASH)
     flags= 0;
   else
-  if ((table_share->key_info[inx].flags & HA_SPATIAL ||
-      table_share->key_info[inx].algorithm == HA_KEY_ALG_RTREE))
+  if (table_share->key_info[inx].algorithm == HA_KEY_ALG_RTREE)
   {
     /* All GIS scans are non-ROR scans. We also disable IndexConditionPushdown */
     flags= HA_READ_NEXT | HA_READ_PREV | HA_READ_RANGE |
@@ -1077,20 +1050,51 @@ ulong ha_maria::index_flags(uint inx, uint part, bool all_parts) const
   }
   else
   {
-    flags= HA_READ_NEXT | HA_READ_PREV | HA_READ_RANGE |
-          HA_READ_ORDER | HA_KEYREAD_ONLY | HA_DO_INDEX_COND_PUSHDOWN;
+    flags= (HA_READ_NEXT | HA_READ_PREV | HA_READ_RANGE |
+            HA_READ_ORDER | HA_KEYREAD_ONLY | HA_DO_INDEX_COND_PUSHDOWN |
+            HA_DO_RANGE_FILTER_PUSHDOWN);
   }
   return flags;
 }
 
 
-double ha_maria::scan_time()
+/*
+  Update costs that are unique for this TABLE instance
+*/
+
+void ha_maria::update_optimizer_costs(OPTIMIZER_COSTS *costs)
 {
-  if (file->s->data_file_type == BLOCK_RECORD)
-    return (ulonglong2double(stats.data_file_length - file->s->block_size) /
-            file->s->block_size) + 2;
-  return handler::scan_time();
+  /*
+    Default costs for Aria with BLOCK_FORMAT is the same as MariaDB default
+    costs.
+  */
+  if (file->s->data_file_type != BLOCK_RECORD)
+  {
+    /*
+      MyISAM format row lookup costs are slow as the row data is on a not
+      cached file. Costs taken from ha_myisam.cc
+    */
+    costs->row_next_find_cost= 0.000063539;
+    costs->row_lookup_cost=    0.001014818;
+  }
 }
+
+
+IO_AND_CPU_COST ha_maria::rnd_pos_time(ha_rows rows)
+{
+  IO_AND_CPU_COST cost= handler::rnd_pos_time(rows);
+  /* file may be 0 if this is an internal temporary file that is not yet opened */
+  if (file && file->s->data_file_type != BLOCK_RECORD)
+  {
+    /*
+      Row data is not cached. costs.row_lookup_cost includes the cost of
+      the reading the row from system (probably cached by the OS).
+    */
+    cost.io= 0;
+  }
+  return cost;
+}
+
 
 /*
   We need to be able to store at least 2 keys on an index page as the
@@ -1214,6 +1218,7 @@ int ha_maria::open(const char *name, int mode, uint test_if_locked)
       file->s->keyinfo[i].parser=
         (struct st_mysql_ftparser *)plugin_decl(parser)->info;
     table->key_info[i].block_size= file->s->keyinfo[i].block_length;
+    table->s->key_info[i].block_size= table->key_info[i].block_size;
   }
   my_errno= 0;
 
@@ -1233,6 +1238,7 @@ int ha_maria::close(void)
   MARIA_HA *tmp= file;
   if (!tmp)
     return 0;
+  /* Ensure we have no open transactions */
   DBUG_ASSERT(file->trn == 0 || file->trn == &dummy_transaction_object);
   DBUG_ASSERT(file->trn_next == 0 && file->trn_prev == 0);
   file= 0;
@@ -1259,7 +1265,7 @@ int ha_maria::write_row(const uchar * buf)
 int ha_maria::check(THD * thd, HA_CHECK_OPT * check_opt)
 {
   int error, fatal_error;
-  HA_CHECK *param= (HA_CHECK*) thd->alloc(sizeof *param);
+  HA_CHECK *param= thd->alloc<HA_CHECK>(1);
   MARIA_SHARE *share= file->s;
   const char *old_proc_info;
   TRN *old_trn= file->trn;
@@ -1362,6 +1368,7 @@ int ha_maria::check(THD * thd, HA_CHECK_OPT * check_opt)
       DBUG_PRINT("info", ("Resetting crashed state"));
       share->state.changed&= ~(STATE_CHANGED | STATE_CRASHED_FLAGS |
                                STATE_IN_REPAIR);
+      share->crash_error= 0;
       if (!(table->db_stat & HA_READ_ONLY))
       {
         int tmp;
@@ -1412,7 +1419,7 @@ int ha_maria::check(THD * thd, HA_CHECK_OPT * check_opt)
 int ha_maria::analyze(THD *thd, HA_CHECK_OPT * check_opt)
 {
   int error= 0;
-  HA_CHECK *param= (HA_CHECK*) thd->alloc(sizeof *param);
+  HA_CHECK *param= thd->alloc<HA_CHECK>(1);
   MARIA_SHARE *share= file->s;
   const char *old_proc_info;
 
@@ -1451,7 +1458,7 @@ int ha_maria::analyze(THD *thd, HA_CHECK_OPT * check_opt)
 int ha_maria::repair(THD * thd, HA_CHECK_OPT *check_opt)
 {
   int error;
-  HA_CHECK *param= (HA_CHECK*) thd->alloc(sizeof *param);
+  HA_CHECK *param= thd->alloc<HA_CHECK>(1);
   ha_rows start_records;
   const char *old_proc_info;
 
@@ -1538,7 +1545,7 @@ int ha_maria::repair(THD * thd, HA_CHECK_OPT *check_opt)
 int ha_maria::zerofill(THD * thd, HA_CHECK_OPT *check_opt)
 {
   int error;
-  HA_CHECK *param= (HA_CHECK*) thd->alloc(sizeof *param);
+  HA_CHECK *param= thd->alloc<HA_CHECK>(1);
   TRN *old_trn;
   MARIA_SHARE *share= file->s;
 
@@ -1577,7 +1584,7 @@ int ha_maria::zerofill(THD * thd, HA_CHECK_OPT *check_opt)
 int ha_maria::optimize(THD * thd, HA_CHECK_OPT *check_opt)
 {
   int error;
-  HA_CHECK *param= (HA_CHECK*) thd->alloc(sizeof *param);
+  HA_CHECK *param= thd->alloc<HA_CHECK>(1);
 
   if (!file || !param)
     return HA_ADMIN_INTERNAL_ERROR;
@@ -1599,6 +1606,19 @@ int ha_maria::optimize(THD * thd, HA_CHECK_OPT *check_opt)
   thd_progress_end(thd);
   return error;
 }
+
+/*
+  Set current_thd() for parallel worker thread
+*/
+
+C_MODE_START
+void maria_setup_thd_for_repair_thread(void *arg)
+{
+  THD *thd= (THD*) arg;
+  DBUG_ASSERT(thd->shared_thd);
+  set_current_thd(thd);
+}
+C_MODE_END
 
 
 int ha_maria::repair(THD *thd, HA_CHECK *param, bool do_optimize)
@@ -1691,8 +1711,17 @@ int ha_maria::repair(THD *thd, HA_CHECK *param, bool do_optimize)
         my_snprintf(buf, 40, "Repair with %d threads", my_count_bits(key_map));
         thd_proc_info(thd, buf);
         param->testflag|= T_REP_PARALLEL;
+        /*
+          Ensure that all threads are using the same THD. This is needed
+          to get limit of tmp files to work
+        */
+        param->init_repair_thread= maria_setup_thd_for_repair_thread;
+        param->init_repair_thread_arg= table->in_use;
+        /* Mark that multiple threads are using the thd */
+        table->in_use->shared_thd= 1;
         error= maria_repair_parallel(param, file, fixed_name,
                                      MY_TEST(param->testflag & T_QUICK));
+        table->in_use->shared_thd= 0;
         /* to reset proc_info, as it was pointing to local buffer */
         thd_proc_info(thd, "Repair done");
       }
@@ -1707,6 +1736,7 @@ int ha_maria::repair(THD *thd, HA_CHECK *param, bool do_optimize)
           share->state.dupp_key != MAX_KEY)
       {
         my_errno= HA_ERR_FOUND_DUPP_KEY;
+        maria_rrnd(file, table->record[0], file->cur_row.lastpos);
         print_keydup_error(table, &table->key_info[share->state.dupp_key],
                            MYF(0));
       }
@@ -1754,6 +1784,13 @@ int ha_maria::repair(THD *thd, HA_CHECK *param, bool do_optimize)
     /* Set trid (needed if the table was moved from another system) */
     share->state.create_trid= trnman_get_min_safe_trid();
   }
+
+  /*
+    Leaving not-zero value here leads to crash in the following
+    maria_delete() particularly when we execute REPAIR TABLE partitioned_t;.
+  */
+  file->cur_row.trid= 0;
+
   mysql_mutex_lock(&share->intern_lock);
   if (!error)
   {
@@ -1762,6 +1799,7 @@ int ha_maria::repair(THD *thd, HA_CHECK *param, bool do_optimize)
       DBUG_PRINT("info", ("Resetting crashed state"));
       share->state.changed&= ~(STATE_CHANGED | STATE_CRASHED_FLAGS |
                                STATE_IN_REPAIR | STATE_MOVED);
+      share->crash_error= 0;
       file->update |= HA_STATE_CHANGED | HA_STATE_ROW_CHANGED;
     }
     /*
@@ -1917,7 +1955,7 @@ int ha_maria::preload_keys(THD * thd, HA_CHECK_OPT *check_opt)
       errmsg= buf;
     }
 
-    HA_CHECK *param= (HA_CHECK*) thd->alloc(sizeof *param);
+    HA_CHECK *param= thd->alloc<HA_CHECK>(1);
     if (!param)
       return HA_ADMIN_INTERNAL_ERROR;
 
@@ -2028,7 +2066,7 @@ int ha_maria::enable_indexes(key_map map, bool persist)
   else
   {
     THD *thd= table->in_use;
-    HA_CHECK *param= (HA_CHECK*) thd->alloc(sizeof *param);
+    HA_CHECK *param= thd->alloc<HA_CHECK>(1);
     if (!param)
       return HA_ADMIN_INTERNAL_ERROR;
 
@@ -2069,12 +2107,13 @@ int ha_maria::enable_indexes(key_map map, bool persist)
       This can be set when doing an ALTER TABLE and enabling unique keys
     */
     if ((error= (repair(thd, param, 0) != HA_ADMIN_OK)) && param->retry_repair &&
+        !file->s->internal_table &&
         (my_errno != HA_ERR_FOUND_DUPP_KEY ||
          !file->create_unique_index_by_sort))
     {
-      sql_print_warning("Warning: Enabling keys got errno %d on %s.%s, "
+      sql_print_warning("Warning: Enabling keys got errno %d on %s, "
                         "retrying",
-                        my_errno, param->db_name, param->table_name);
+                        my_errno, file->s->open_file_name.str);
       /* Repairing by sort failed. Now try standard repair method. */
       param->testflag &= ~T_REP_BY_SORT;
       file->state->records= start_rows;
@@ -2231,9 +2270,10 @@ void ha_maria::start_bulk_insert(ha_rows rows, uint flags)
                     (!rows || rows >= MARIA_MIN_ROWS_TO_DISABLE_INDEXES));
         for (i=0 ; i < share->base.keys ; i++,key++)
         {
-          if (!(key->flag & (HA_SPATIAL | HA_AUTO_KEY | HA_RTREE_INDEX)) &&
-              ! maria_too_big_key_for_sort(key,rows) && share->base.auto_key != i+1 &&
+          if (!(key->flag & HA_AUTO_KEY) && share->base.auto_key != i+1 &&
+              ! maria_too_big_key_for_sort(key,rows) &&
               (all_keys || !(key->flag & HA_NOSAME)) &&
+              table->key_info[i].algorithm != HA_KEY_ALG_RTREE &&
               table->key_info[i].algorithm != HA_KEY_ALG_LONG_HASH)
           {
             maria_clear_key_active(share->state.key_map, i);
@@ -2367,7 +2407,7 @@ int ha_maria::end_bulk_insert()
   can_enable_indexes= 0;
   if (first_error)
     my_errno= first_errno;
-  DBUG_RETURN(first_error);
+  DBUG_RETURN(first_errno);
 }
 
 
@@ -2487,10 +2527,12 @@ int ha_maria::index_read_idx_map(uchar * buf, uint index, const uchar * key,
   end_range= NULL;
   if (index == pushed_idx_cond_keyno)
     ma_set_index_cond_func(file, handler_index_cond_check, this);
+  if (pushed_rowid_filter && handler_rowid_filter_is_active(this))
+    ma_set_rowid_filter_func(file, handler_rowid_filter_check, this);
 
   error= maria_rkey(file, buf, index, key, keypart_map, find_flag);
 
-  ma_set_index_cond_func(file, NULL, 0);
+  ma_reset_index_filter_functions(file);
   return error;
 }
 
@@ -2564,18 +2606,22 @@ int ha_maria::index_next_same(uchar * buf,
 
 int ha_maria::index_init(uint idx, bool sorted)
 {
-  active_index=idx;
+  active_index= idx;
   if (pushed_idx_cond_keyno == idx)
     ma_set_index_cond_func(file, handler_index_cond_check, this);
+  if (pushed_rowid_filter && handler_rowid_filter_is_active(this))
+    ma_set_rowid_filter_func(file, handler_rowid_filter_check, this);
   return 0;
 }
 
-
 int ha_maria::index_end()
 {
+  /*
+    in_range_check_pushed_down and index_id_cond_keyno are reset in
+    handler::cancel_pushed_idx_cond()
+  */
   active_index=MAX_KEY;
-  ma_set_index_cond_func(file, NULL, 0);
-  in_range_check_pushed_down= FALSE;
+  ma_reset_index_filter_functions(file);
   ds_mrr.dsmrr_close();
   return 0;
 }
@@ -2689,8 +2735,8 @@ int ha_maria::info(uint flag)
       }
     }
     /*
-       Set data_file_name and index_file_name to point at the symlink value
-       if table is symlinked (Ie;  Real name is not same as generated name)
+      Set data_file_name and index_file_name to point at the symlink value
+      if table is symlinked (Ie;  Real name is not same as generated name)
     */
     data_file_name= index_file_name= 0;
     fn_format(name_buff, file->s->open_file_name.str, "", MARIA_NAME_DEXT,
@@ -2773,7 +2819,7 @@ int ha_maria::extra(enum ha_extra_function operation)
 
 int ha_maria::reset(void)
 {
-  ma_set_index_cond_func(file, NULL, 0);
+  ma_reset_index_filter_functions(file);
   ds_mrr.dsmrr_close();
   if (file->trn)
   {
@@ -2807,8 +2853,9 @@ bool ha_maria::auto_repair(int error) const
 int ha_maria::delete_all_rows()
 {
   THD *thd= table->in_use;
-  TRN *trn= file->trn;
+  TRN *trn= file->s->now_transactional ? file->trn : (TRN*) 0;
   CHECK_UNTIL_WE_FULLY_IMPLEMENTED_VERSIONING("TRUNCATE in WRITE CONCURRENT");
+
 #ifdef EXTRA_DEBUG
   if (trn && ! (trnman_get_flags(trn) & TRN_STATE_INFO_LOGGED))
   {
@@ -2822,8 +2869,7 @@ int ha_maria::delete_all_rows()
     If we are under LOCK TABLES, we have to do a commit as
     delete_all_rows() can't be rolled back
   */
-  if (table->in_use->locked_tables_mode && trn &&
-      trnman_has_locked_tables(trn))
+  if (trn && table->in_use->locked_tables_mode && trnman_has_locked_tables(trn))
   {
     int error;
     if ((error= implicit_commit(thd, 1)))
@@ -2848,10 +2894,33 @@ int ha_maria::delete_table(const char *name)
 
 void ha_maria::drop_table(const char *name)
 {
+  my_bool tracked= file && file->s->tracked;
+  struct tmp_file_tracking track_data;
+  struct tmp_file_tracking track_index;
+
   DBUG_ASSERT(!file || file->s->temporary);
+
+  if (tracked)
+  {
+    /* Inform tracking after files are deleted */
+    track_data= file->s->track_data;
+    track_index= file->s->track_index;
+#ifndef DBUG_OFF
+    /* Avoid DBUG_ASSERT in maria_close() */
+    bzero(&file->s->track_data, sizeof(file->s->track_data));
+    bzero(&file->s->track_index, sizeof(file->s->track_index));
+#endif
+  }
+
   file->s->deleting= 1;                         // Do not flush data
   (void) ha_close();
   (void) maria_delete_table_files(name, 1, MY_WME);
+
+  if (tracked)
+  {
+    _ma_update_tmp_file_size(&track_data, 0);
+    _ma_update_tmp_file_size(&track_index, 0);
+  }
 }
 
 
@@ -2904,8 +2973,11 @@ int ha_maria::external_lock(THD *thd, int lock_type)
           tons of archived logs to roll-forward, we could then not disable
           REDOs/UNDOs in this case.
         */
-        DBUG_PRINT("info", ("Disabling logging for table"));
-        _ma_tmp_disable_logging_for_table(file, TRUE);
+        if (likely(file->s->now_transactional))
+        {
+          DBUG_PRINT("info", ("Disabling logging for table"));
+          _ma_tmp_disable_logging_for_table(file, TRUE);
+        }
         file->autocommit= 0;
       }
       else
@@ -2954,11 +3026,9 @@ int ha_maria::external_lock(THD *thd, int lock_type)
             !trnman_decrement_locked_tables(trn))
         {
           /*
-            OK should not have been sent to client yet (ACID).
-            This is a bit excessive, ACID requires this only if there are some
-            changes to commit (rollback shouldn't be tested).
+            OK should not have been sent to client in case of write (ACID).
           */
-          DBUG_ASSERT(!thd->get_stmt_da()->is_sent() ||
+          DBUG_ASSERT(!trn->undo_lsn || !thd->get_stmt_da()->is_sent() ||
                       thd->killed);
           /*
             If autocommit, commit transaction. This can happen when open and
@@ -3088,7 +3158,6 @@ int ha_maria::implicit_commit(THD *thd, bool new_trn)
   TRN *trn;
   int error;
   uint locked_tables;
-  extern my_bool plugins_are_initialized;
   MARIA_HA *used_tables, *trn_next;
   DBUG_ENTER("ha_maria::implicit_commit");
 
@@ -3162,7 +3231,7 @@ int ha_maria::implicit_commit(THD *thd, bool new_trn)
     if (handler->s->lock_key_trees)
     {
       /* _ma_set_trn_for_table() will be called indirectly */
-      if (_ma_setup_live_state(handler))
+      if (_ma_setup_live_state(handler, 1))
         error= HA_ERR_OUT_OF_MEM;
     }
     else
@@ -3190,11 +3259,12 @@ THR_LOCK_DATA **ha_maria::store_lock(THD *thd,
       We have to disable concurrent inserts for INSERT ... SELECT or
       INSERT/UPDATE/DELETE with sub queries if we are using statement based
       logging.  We take the safe route here and disable this for all commands
-      that only does reading that are not SELECT.
+      that only does reading that are not SELECT or ALTER TABLE nolock.
     */
     if (lock_type <= TL_READ_HIGH_PRIORITY &&
         !thd->is_current_stmt_binlog_format_row() &&
         (sql_command != SQLCOM_SELECT &&
+         sql_command != SQLCOM_ALTER_TABLE &&
          sql_command != SQLCOM_LOCK_TABLES) &&
         (thd->variables.option_bits & OPTION_BIN_LOG) &&
         mysql_bin_log.is_open())
@@ -3291,7 +3361,6 @@ int ha_maria::create(const char *name, TABLE *table_arg,
   MARIA_CREATE_INFO create_info;
   TABLE_SHARE *share= table_arg->s;
   uint options= share->db_options_in_use;
-  ha_table_option_struct *table_options= table_arg->s->option_struct;
   enum data_file_type row_type;
   THD *thd= current_thd;
   DBUG_ENTER("ha_maria::create");
@@ -3339,8 +3408,8 @@ int ha_maria::create(const char *name, TABLE *table_arg,
   if (ht != maria_hton)
   {
     /* S3 engine */
-    create_info.s3_block_size= (ulong) table_options->s3_block_size;
-    create_info.compression_algorithm= table_options->compression_algorithm;
+    create_info.s3_block_size= (ulong) option_struct->s3_block_size;
+    create_info.compression_algorithm= option_struct->compression_algorithm;
   }
 
   /*
@@ -3390,6 +3459,7 @@ int ha_maria::create(const char *name, TABLE *table_arg,
                  &create_info, create_flags);
 
   my_free(recinfo);
+  ref_length= create_info.rec_reflength;
   DBUG_RETURN(error);
 }
 
@@ -3411,6 +3481,7 @@ void ha_maria::get_auto_increment(ulonglong offset, ulonglong increment,
   ulonglong nr;
   int error;
   uchar key[MARIA_MAX_KEY_BUFF];
+  enum ha_rkey_function search_flag= HA_READ_PREFIX_LAST;
 
   if (!table->s->next_number_key_offset)
   {                                             // Autoincrement at key-start
@@ -3424,13 +3495,18 @@ void ha_maria::get_auto_increment(ulonglong offset, ulonglong increment,
   /* it's safe to call the following if bulk_insert isn't on */
   maria_flush_bulk_insert(file, table->s->next_number_index);
 
+  if (unlikely(table->key_info[table->s->next_number_index].
+                  key_part[table->s->next_number_keypart].key_part_flag &
+                    HA_REVERSE_SORT))
+    search_flag= HA_READ_KEY_EXACT;
+
   (void) extra(HA_EXTRA_KEYREAD);
   key_copy(key, table->record[0],
            table->key_info + table->s->next_number_index,
            table->s->next_number_key_offset);
   error= maria_rkey(file, table->record[1], (int) table->s->next_number_index,
                     key, make_prev_keypart_map(table->s->next_number_keypart),
-                    HA_READ_PREFIX_LAST);
+                    search_flag);
   if (error)
     nr= 1;
   else
@@ -3559,23 +3635,26 @@ static int maria_hton_panic(handlerton *hton, ha_panic_function flag)
 }
 
 
-static int maria_commit(handlerton *hton __attribute__ ((unused)),
-                        THD *thd, bool all)
+static int maria_commit(THD *thd, bool all)
 {
   TRN *trn= THD_TRN;
   int res= 0;
   MARIA_HA *used_instances;
   DBUG_ENTER("maria_commit");
 
-  /* No commit inside lock_tables() */
-  if ((!trn ||
-       thd->locked_tables_mode == LTM_LOCK_TABLES ||
-       thd->locked_tables_mode == LTM_PRELOCKED_UNDER_LOCK_TABLES))
+  /* No commit inside lock_tables() except for create table */
+  if (thd->locked_tables_mode == LTM_LOCK_TABLES ||
+      thd->locked_tables_mode == LTM_PRELOCKED_UNDER_LOCK_TABLES)
+  {
+    if (trn && thd->lex->sql_command == SQLCOM_CREATE_TABLE)
+      DBUG_RETURN(ha_maria::implicit_commit(thd, 1));
     DBUG_RETURN(0);
+  }
 
   /* statement or transaction ? */
-  if ((thd->variables.option_bits & (OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN)) &&
-      !all)
+  if (!trn ||
+      ((thd->variables.option_bits & (OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN)) &&
+       !all))
     DBUG_RETURN(0); // end of statement
 
   used_instances= (MARIA_HA*) trn->used_instances;
@@ -3589,7 +3668,7 @@ static int maria_commit(handlerton *hton __attribute__ ((unused)),
 }
 
 #ifdef MARIA_CANNOT_ROLLBACK
-static int maria_rollback(handlerton *hton, THD *thd, bool all)
+static int maria_rollback(THD *thd, bool all)
 {
   TRN *trn= THD_TRN;
   DBUG_ENTER("maria_rollback");
@@ -3601,15 +3680,14 @@ static int maria_rollback(handlerton *hton, THD *thd, bool all)
                         ER_THD(thd, ER_DATA_WAS_COMMITED_UNDER_ROLLBACK),
                         "Aria");
   if (all)
-    DBUG_RETURN(maria_commit(hton, thd, all));
+    DBUG_RETURN(maria_commit(thd, all));
   /* Statement rollbacks are ignored. Commit will happen in external_lock */
   DBUG_RETURN(0);
 }
 
 #else
 
-static int maria_rollback(handlerton *hton __attribute__ ((unused)),
-                          THD *thd, bool all)
+static int maria_rollback(THD *thd, bool all)
 {
   TRN *trn= THD_TRN;
   DBUG_ENTER("maria_rollback");
@@ -3645,10 +3723,9 @@ bool maria_flush_logs(handlerton *hton)
 }
 
 
-int maria_checkpoint_state(handlerton *hton, bool disabled)
+void maria_checkpoint_state(bool disabled)
 {
   maria_checkpoint_disabled= (my_bool) disabled;
-  return 0;
 }
 
 
@@ -3666,7 +3743,619 @@ void maria_end_backup()
   translog_enable_purge();
 }
 
+/** BACKUP SERVER context for copying the Aria table files */
+struct maria_backup_context
+{
+  /** protects next, deferred */
+  mysql_mutex_t mutex;
+  /** memory for the elements of tables */
+  MEM_ROOT mem_root;
+  /** table file names without extension, relative to mysql_data_home */
+  Dynamic_array<const char*> tables{PSI_INSTRUMENT_MEM};
+  /** index of the next element of tables or deferred to copy */
+  size_t next{0};
+  /** tables in the mysql schema that are not safe for online backup;
+  they will be copied under BACKUP_LOCK_COMMIT */
+  Dynamic_array<const char*> deferred{PSI_INSTRUMENT_MEM};
+  /** last_checkpoint_lsn at BACKUP_START: recovery of the backup starts
+  from this checkpoint, because the table files may be copied before
+  any later checkpoint */
+  LSN checkpoint_lsn{LSN_IMPOSSIBLE};
+  /** end of the log in the backup, determined after all table files
+  were copied */
+  TRANSLOG_ADDRESS end_lsn{LSN_IMPOSSIBLE};
 
+  maria_backup_context()
+  {
+    mysql_mutex_init(key_maria_backup_context_mutex, &mutex,
+                     MY_MUTEX_INIT_FAST);
+    init_alloc_root(PSI_INSTRUMENT_ME, &mem_root, 4096, 0, MYF(0));
+  }
+
+  ~maria_backup_context()
+  {
+    free_root(&mem_root, MYF(0));
+    mysql_mutex_destroy(&mutex);
+  }
+};
+
+/**
+   Collect the Aria tables to copy.
+   @param target  backup target
+   @param sink    worker context
+   @param ctx     context for maria_backup_step()
+   @return whether the operation failed
+*/
+static bool maria_backup_collect(const backup_target &target,
+                                 const backup_sink &sink,
+                                 maria_backup_context *ctx) noexcept
+{
+  MY_DIR *dir= my_dir(mysql_data_home, MYF(MY_WME | MY_WANT_STAT));
+  if (!dir)
+    return true;
+  bool fail= false;
+
+  for (size_t i= 0; !fail && i < dir->number_of_files; i++)
+  {
+    const fileinfo &d= dir->dir_entry[i];
+    if (!MY_S_ISDIR(d.mystat->st_mode) || is_in_ignore_db_dirs_list(d.name))
+      continue;
+    char path[FN_REFLEN];
+    strxnmov(path, sizeof path - 1, mysql_data_home, "/", d.name, NullS);
+    MY_DIR *subdir= my_dir(path, MYF(MY_WME));
+    if (!subdir)
+    {
+      fail= true;
+      break;
+    }
+    bool mkdir_done= sink.stream != backup_sink::NO_STREAM;
+    for (size_t j= 0; j < subdir->number_of_files; j++)
+    {
+      const char *name= subdir->dir_entry[j].name;
+      const char *ext= fn_ext(name);
+      /* Skip #sql files, like the scan in sql_backup.cc */
+      if (strcmp(ext, MARIA_NAME_IEXT) || is_prefix(name, tmp_file_prefix))
+        continue;
+      if (!mkdir_done && (fail= target.mkdir(d.name)))
+        break;
+      mkdir_done= true;
+      /* "database/table" without the extension */
+      char *table= static_cast<char*>
+        (alloc_root(&ctx->mem_root, strlen(d.name) + size_t(ext - name) + 2));
+      if (table)
+        strmake(strxmov(table, d.name, "/", NullS), name, size_t(ext - name));
+      if (!table || ctx->tables.append_val(table))
+      {
+        my_error(ER_OUT_OF_RESOURCES, MYF(0));
+        fail= true;
+        break;
+      }
+    }
+    my_dirend(subdir);
+  }
+
+  my_dirend(dir);
+  return fail;
+}
+
+/**
+   Create a file in the backup.
+   @param target  backup target
+   @param sink    worker context
+   @param name    file name in the backup
+   @param size    file size, for a stream target
+   @param dst     the file or the stream to write to
+   @return error code
+   @retval 0 on success
+   @retval 1 if the file could not be created (the error was reported)
+   @retval negative if the stream header could not be written
+*/
+static int maria_backup_create(const backup_target &target,
+                               const backup_sink &sink, const char *name,
+                               my_off_t size, my_native_file *dst) noexcept
+{
+  *dst= sink.stream;
+  if (*dst != backup_sink::NO_STREAM)
+    return sink.create_file(name, 0644, size, nullptr, 0);
+  *dst= target.create_file(name);
+  return *dst == backup_sink::NO_STREAM;
+}
+
+/**
+   Copy an Aria index or data file.
+
+   For a table that is safe for online backup, the page checksums are
+   checked. The file is copied up to its size when the copy starts.
+   Pages that are appended later are not needed: as after a crash,
+   recovery takes the file length from the file and applies the log to
+   the pages after it.
+
+   Other tables are copied as whole files, while writes to them are
+   blocked, with backup::copy_or_stream() where it is available.
+
+   @param target   backup target
+   @param sink     worker context
+   @param context  open table files
+   @param name     file name in the backup
+   @param index    true for the index file, false for the data file
+   @param buf      buffer of buf_size bytes, or nullptr if
+                   backup::copy_or_stream() copies the file
+   @param buf_size buffer size, a multiple of the block size
+   @return whether the operation failed
+*/
+static bool maria_backup_copy(const backup_target &target,
+                              const backup_sink &sink,
+                              ARIA_BACKUP_CONTEXT *context,
+                              const char *name, bool index,
+                              uchar *buf, size_t buf_size) noexcept
+{
+  const uint block_size= context->capabilities.block_size;
+  const File src= index ? context->kfile : context->dfile;
+#ifndef _WIN32
+  if (!context->capabilities.online_backup_safe)
+    /* backup::copy_or_stream() closes its copy of the descriptor */
+    return backup::copy_or_stream(target, sink,
+                                  fcntl(src, F_DUPFD_CLOEXEC, 0), name) != 0;
+  constexpr bool online{true};
+#else
+  const bool online= context->capabilities.online_backup_safe;
+#endif
+  my_off_t size= my_seek(src, 0, MY_SEEK_END, MYF(0));
+  if (size == MY_FILEPOS_ERROR)
+  {
+    my_error(ER_ERROR_ON_READ, MYF(0), name, my_errno);
+    return true;
+  }
+  /* A page can be in the middle of being appended; skip it. */
+  if (online)
+    size-= size % block_size;
+  my_native_file dst;
+  int err= maria_backup_create(target, sink, name, size, &dst);
+  if (err > 0)
+    return true;
+  bool read_failed= false;
+
+  for (my_off_t pos= 0; !err && pos < size; )
+  {
+    const size_t len= size_t(MY_MIN(my_off_t{buf_size}, size - pos));
+    longlong n;
+    if (!online)
+    {
+      n= my_pread(src, buf, len, pos, MYF(MY_NABP)) ? -1 : longlong(len);
+      if (n < 0)
+        my_error(ER_ERROR_ON_READ, MYF(0), name, my_errno);
+    }
+    else
+      n= index
+        ? aria_read_index_file(context, buf, len)
+        : aria_read_data_file(context, buf, len);
+    if (n <= 0)
+    {
+      /* The reader reported an error, or the file was truncated */
+      if (!n)
+        my_error(ER_ERROR_ON_READ, MYF(0), name, HA_ERR_FILE_TOO_SHORT);
+      read_failed= true;
+      break;
+    }
+    err= backup_sink::write(dst, buf, size_t(n));
+    pos+= my_off_t(n);
+  }
+
+  if (sink.stream != backup_sink::NO_STREAM)
+    err= err || read_failed || sink.zeropad(size_t(size));
+  else if (target.close(dst))
+  {
+    IF_WIN(my_osmaperr(GetLastError()),);
+    err= -1;
+  }
+
+  if (err && !read_failed)
+    my_error(ER_ERROR_ON_WRITE, MYF(0), name, errno);
+  return err || read_failed;
+}
+
+/**
+   Copy an Aria table, or defer it to BACKUP_LOCK_COMMIT.
+
+   A table that is safe for online backup is copied with page checksum
+   validation. Other tables outside the mysql schema are copied as
+   whole files: from BACKUP_FLUSH on, their writes are blocked
+   (MDL_BACKUP_DML), and backup_block_ddl() flushed them. The other
+   tables in the mysql schema are deferred, because
+   flush_tables(FLUSH_NON_TRANS_TABLES) flushes only
+   TABLE_CATEGORY_USER tables. Writes to the TABLE_CATEGORY_MYSQL
+   tables (MDL_BACKUP_DML) are blocked, but their files can be
+   stale. Writes to the system, statistics and log tables
+   (MDL_BACKUP_SYS_DML) are blocked only from BACKUP_LOCK_COMMIT on.
+   The files are copied from the files that
+   aria_open_files_for_backup() opened, not opened again by name.
+   @param target   backup target
+   @param stage    BACKUP_WAIT_FOR_FLUSH, or BACKUP_LOCK_COMMIT for a
+                   deferred table
+   @param sink     worker context
+   @param ctx      Aria backup context
+   @param table    table file name without extension
+   @return whether the operation failed
+*/
+static bool maria_backup_table(const backup_target &target,
+                               backup_stages stage,
+                               const backup_sink &sink,
+                               maria_backup_context *ctx,
+                               const char *table) noexcept
+{
+  const size_t prefix{strlen(mysql_data_home) + 1};
+  char path[FN_REFLEN];
+  char *ext= strxnmov(path, sizeof path - sizeof MARIA_NAME_IEXT,
+                      mysql_data_home, "/", table, NullS);
+  ARIA_BACKUP_CONTEXT context;
+  if (aria_open_files_for_backup(path, &context))
+    return true;
+
+  bool fail;
+  if (!context.capabilities.online_backup_safe &&
+      stage == BACKUP_WAIT_FOR_FLUSH &&
+      !strncmp(table, MYSQL_SCHEMA_NAME.str, MYSQL_SCHEMA_NAME.length) &&
+      table[MYSQL_SCHEMA_NAME.length] == '/')
+  {
+    aria_close_files_for_backup(&context);
+    mysql_mutex_lock(&ctx->mutex);
+    fail= ctx->deferred.append_val(table);
+    mysql_mutex_unlock(&ctx->mutex);
+    if (fail)
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+    return fail;
+  }
+
+  {
+    /* Read up to 128 pages at a time, like mariadb-backup */
+    const size_t buf_size= size_t{context.capabilities.block_size} * 128;
+    uchar *buf= nullptr;
+#ifndef _WIN32
+    /* The other tables are copied by backup::copy_or_stream() */
+    if (context.capabilities.online_backup_safe)
+#endif
+    {
+      buf= static_cast<uchar*>(my_malloc(PSI_NOT_INSTRUMENTED, buf_size,
+                                         MYF(MY_WME)));
+      if (!buf)
+      {
+        aria_close_files_for_backup(&context);
+        return true;
+      }
+    }
+    strmov(ext, MARIA_NAME_IEXT);
+    fail= maria_backup_copy(target, sink, &context, path + prefix,
+                            true, buf, buf_size);
+    if (!fail)
+    {
+      strmov(ext, MARIA_NAME_DEXT);
+      fail= maria_backup_copy(target, sink, &context, path + prefix,
+                              false, buf, buf_size);
+    }
+    my_free(buf);
+  }
+  aria_close_files_for_backup(&context);
+  return fail;
+}
+
+/**
+   Copy the last Aria log file of the backup up to the end of the log.
+   The log can grow after its end was determined. The pages before the
+   page of the end do not change. The page of the end is copied as
+   translog_flush() wrote it when the end was the horizon.
+   @param target  backup target
+   @param sink    worker context
+   @param path    log file name
+   @param prefix  length of the path prefix to omit from the backup
+   @param end     end of the log in the backup
+   @return whether the operation failed
+*/
+static bool maria_backup_log_tail(const backup_target &target,
+                                  const backup_sink &sink, const char *path,
+                                  size_t prefix, TRANSLOG_ADDRESS end) noexcept
+{
+  const my_off_t end_offset{LSN_OFFSET(end)},
+    size{(end_offset + (TRANSLOG_PAGE_SIZE - 1)) &
+         ~my_off_t{TRANSLOG_PAGE_SIZE - 1}};
+  const char *const name{path + prefix};
+  const File s{my_open(path, O_RDONLY | O_BINARY, MYF(MY_WME))};
+  if (s < 0)
+    return true;
+  uchar *buf= nullptr;
+  if (size_t(end_offset) & (TRANSLOG_PAGE_SIZE - 1))
+  {
+    buf= static_cast<uchar*>(aligned_malloc(TRANSLOG_PAGE_SIZE, 4096));
+    if (unlikely(!buf))
+    {
+      my_error(ER_OUT_OF_RESOURCES, MYF(ME_BELL+ME_ERROR_LOG+ME_FATAL));
+      goto fail;
+    }
+    if (unlikely(my_pread(s, buf,
+                          TRANSLOG_PAGE_SIZE, size - TRANSLOG_PAGE_SIZE,
+                          MYF(MY_WME | MY_NABP))))
+    {
+    fail:
+      my_close(s, MYF(0));
+      aligned_free(buf);
+      return true;
+    }
+    if (unlikely(translog_cut_page(buf, end)))
+    {
+      my_error(ER_ERROR_ON_READ, MYF(0), name, HA_ERR_CRASHED);
+      goto fail;
+    }
+  }
+  int err;
+  my_native_file dst{sink.stream};
+  const auto src= IF_WIN(my_get_osfhandle(s), s);
+  const my_off_t clone_size{end_offset & ~my_off_t{TRANSLOG_PAGE_SIZE - 1}};
+
+  if (dst != sink.NO_STREAM)
+  {
+    err= sink.create_file(name, 0644, size, nullptr, 0);
+    if (!err)
+      err= sink.append(src, 0, clone_size);
+  }
+  else
+  {
+    dst= target.create_file(name);
+    if (dst == sink.NO_STREAM)
+      goto fail;
+    if (1 == (err= my_clone_file_range(src, dst, 0, clone_size))
+        && (0 <= (err= my_allocate_file(dst, 0, clone_size +
+                                        !!buf * TRANSLOG_PAGE_SIZE))))
+      err= my_copy_file_range(src, dst, 0, clone_size);
+    if (!err)
+      err= target.seek(dst, clone_size);
+  }
+  my_close(s, MYF(0));
+  if (buf)
+  {
+    if (!err)
+      err= sink.write(dst, buf, TRANSLOG_PAGE_SIZE);
+    aligned_free(buf);
+  }
+  if (sink.stream == backup_sink::NO_STREAM && target.close(dst))
+  {
+    IF_WIN(my_osmaperr(GetLastError()),);
+    err= -1;
+  }
+  if (!err)
+    return false;
+  my_error(ER_ERROR_ON_WRITE, MYF(0), name, errno);
+  return true;
+}
+
+/**
+   Write aria_log_control to the backup.
+   @param target          backup target
+   @param sink            worker context
+   @param checkpoint_lsn  checkpoint to start the recovery from
+   @param last_logno      number of the last log file in the backup
+   @return whether the operation failed
+*/
+static bool maria_backup_control_file(const backup_target &target,
+                                      const backup_sink &sink,
+                                      LSN checkpoint_lsn, uint32 last_logno)
+  noexcept
+{
+  static constexpr const char *name= CONTROL_FILE_BASE_NAME;
+  uchar buf[512];
+  /*
+    max_trid_in_control_file is constant between startup and shutdown.
+
+    On shutdown, maria_end() updates it as well as the contents of the
+    "aria_log_control" to trnman_get_max_trid().
+
+    On startup, maria_apply_log() may update the file as well as
+    max_trid_in_control_file based on the aria_log.* records.
+  */
+  const uint size= ma_control_file_image(buf, checkpoint_lsn, last_logno,
+                                         max_trid_in_control_file);
+  int err;
+  if (!size)
+  {
+    err= ER_ERROR_ON_READ;
+  fail:
+    my_error(err, MYF(0), name, my_errno);
+    return true;
+  }
+  my_native_file dst;
+  err= maria_backup_create(target, sink, name, size, &dst);
+  if (err > 0)
+    return true;
+  if (sink.stream != backup_sink::NO_STREAM)
+  {
+    /* Write the image followed by zero padding to a 512-byte block */
+    bzero(buf + size, sizeof buf - size);
+    err= err || sink.write(buf, sizeof buf);
+  }
+  else
+  {
+    err= sink.write(dst, buf, size);
+    err|= target.close(dst);
+  }
+  if (!err)
+    return false;
+  err= ER_ERROR_ON_WRITE;
+  goto fail;
+}
+
+/* A C++ function pointer compatible wrapper of a C function */
+static void *
+maria_backup_start(THD *thd, const backup_target *target,
+                   backup_stages stage, const backup_sink *sink) noexcept
+{
+  switch (stage) {
+  case BACKUP_PREPARE:
+    return nullptr;
+  case BACKUP_START:
+  {
+    assert(!sink->ha_data);
+    void *mem= my_malloc(PSI_INSTRUMENT_ME, sizeof(maria_backup_context),
+                         MYF(MY_WME));
+    if (!mem)
+      return reinterpret_cast<void*>(-1);
+    maria_backup_context *ctx= new (mem) maria_backup_context;
+    /*
+      Keep the log files that the sampled checkpoint needs until
+      maria_backup_end(BACKUP_FINISHED). translog_disable_purge() waits
+      for a translog_purge() in progress. A checkpoint writes the control
+      file (under translog_lock()) before it purges the log, so no file
+      that ctx->checkpoint_lsn needs was purged.
+    */
+    translog_disable_purge();
+    translog_lock();
+    ctx->checkpoint_lsn= last_checkpoint_lsn;
+    translog_unlock();
+    return ctx;
+  }
+  case BACKUP_WAIT_FOR_FLUSH:
+    /*
+      DDL is blocked from now on. Copy the tables before the log, so
+      that the log covers every page LSN in the copied files.
+      See maria_backup_table() for the tables that are deferred to
+      BACKUP_LOCK_COMMIT.
+    */
+    if (maria_backup_collect(*target, *sink,
+                             static_cast<maria_backup_context*>
+                             (sink->ha_data)))
+      return reinterpret_cast<void*>(-1);
+    return sink->ha_data;
+  case BACKUP_LOCK_COMMIT:
+    static_cast<maria_backup_context*>(sink->ha_data)->next= 0;
+    return sink->ha_data;
+  case BACKUP_FINISHED:
+    break;
+  default:
+    return sink->ha_data;
+  }
+
+  DEBUG_SYNC(thd, "maria_backup_log_copy");
+  {
+    /*
+      Copy the log up to maria_backup_context::end_lsn. The log files
+      are not purged until maria_backup_end(BACKUP_FINISHED).
+    */
+    const maria_backup_context *ctx=
+      static_cast<const maria_backup_context*>(sink->ha_data);
+    const size_t prefix{strlen(maria_data_root) + 1};
+    const size_t size{prefix + sizeof "aria_log.00000001"};
+    const uint32 last{LSN_FILE_NO(ctx->end_lsn)};
+    bool fail{false};
+
+    /* FIXME: copy one log file per thread */
+    char *filename= static_cast<char*>(malloc(size));
+    if (!filename)
+    {
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      goto fail;
+    }
+    memcpy(filename, maria_data_root, prefix - 1);
+    filename[prefix - 1]= '/';
+
+    for (uint32 i{translog_get_first_file(ctx->end_lsn)}; i < last; i++)
+    {
+      snprintf(filename + prefix, size - prefix, "aria_log.%08" PRIu32, i);
+      if (backup::copy_or_stream(*target, *sink, filename, prefix))
+        goto fail;
+    }
+
+    snprintf(filename + prefix, size - prefix, "aria_log.%08" PRIu32, last);
+    if (maria_backup_log_tail(*target, *sink, filename, prefix,
+                              ctx->end_lsn) ||
+        maria_backup_control_file(*target, *sink, ctx->checkpoint_lsn, last))
+    fail:
+      fail= true;
+    free(filename);
+    if (fail)
+      return reinterpret_cast<void*>(-1);
+  }
+  return sink->ha_data;
+}
+
+/**
+   Copy one Aria table.
+   @param target  backup target
+   @param stage   BACKUP_WAIT_FOR_FLUSH: copy the tables, except
+                  maria_backup_context::deferred;
+                  BACKUP_LOCK_COMMIT: copy maria_backup_context::deferred
+   @param sink    worker context
+   @retval 1 on success if some work remains
+   @retval 0 on completion
+   @retval -1 on error
+*/
+static int maria_backup_step(THD *, const backup_target *target,
+                             backup_stages stage, const backup_sink *sink)
+  noexcept
+{
+  maria_backup_context *ctx= static_cast<maria_backup_context*>(sink->ha_data);
+  if (!ctx || (stage != BACKUP_WAIT_FOR_FLUSH && stage != BACKUP_LOCK_COMMIT))
+    return 0;
+  const Dynamic_array<const char*> &tables=
+    stage == BACKUP_WAIT_FOR_FLUSH ? ctx->tables : ctx->deferred;
+  const char *table= nullptr;
+  mysql_mutex_lock(&ctx->mutex);
+  if (ctx->next < tables.elements())
+    table= tables.at(ctx->next++);
+  mysql_mutex_unlock(&ctx->mutex);
+  if (!table)
+    return 0;
+  if (maria_backup_table(*target, stage, *sink, ctx, table))
+    return -1;
+  return 1;
+}
+
+/**
+   Determine the end of the log at BACKUP_LOCK_COMMIT, and free the
+   Aria backup context at the end of BACKUP SERVER.
+   @param stage   the last stage, or BACKUP_ABORTED or BACKUP_FINISHED
+   @param sink    worker context
+   @return whether the operation failed
+*/
+static int maria_backup_end(THD *thd, const backup_target *,
+                            backup_stages stage, const backup_sink *sink)
+  noexcept
+{
+  if (stage == BACKUP_WAIT_FOR_FLUSH)
+    DEBUG_SYNC(thd, "maria_backup_tables_copied");
+  if (stage == BACKUP_LOCK_COMMIT)
+  {
+    /*
+      All table files were copied. The log in the backup ends here, so
+      that it does not contain the transactions that commit after
+      BACKUP_END released the locks. The log is copied in
+      maria_backup_start(BACKUP_FINISHED).
+    */
+    maria_backup_context *ctx=
+      static_cast<maria_backup_context*>(sink->ha_data);
+    ctx->end_lsn= translog_get_end();
+    if (translog_flush(ctx->end_lsn))
+    {
+      my_error(ER_ERROR_ON_WRITE, MYF(0), "aria_log", my_errno);
+      return 1;
+    }
+    /*
+      After a write error, the log is read-only and translog_flush()
+      returns success, but the log files can end before end_lsn.
+    */
+    if (translog_status != TRANSLOG_OK)
+    {
+      my_error(ER_ERROR_ON_WRITE, MYF(0), "aria_log", 0);
+      return 1;
+    }
+    DEBUG_SYNC(thd, "maria_backup_log_end");
+  }
+  if (stage == BACKUP_FINISHED && sink->ha_data)
+  {
+    translog_enable_purge();
+    maria_backup_context *ctx=
+      static_cast<maria_backup_context*>(sink->ha_data);
+    ctx->~maria_backup_context();
+    my_free(ctx);
+  }
+  return 0;
+}
 
 #define SHOW_MSG_LEN (FN_REFLEN + 20)
 /**
@@ -3843,6 +4532,10 @@ bool ha_maria::is_changed() const
   return file->state->changed;
 }
 
+static void aria_update_optimizer_costs(OPTIMIZER_COSTS *costs)
+{
+}
+
 
 static int ha_maria_init(void *p)
 {
@@ -3870,11 +4563,15 @@ static int ha_maria_init(void *p)
   maria_hton->tablefile_extensions= ha_maria_exts;
   maria_hton->commit= maria_commit;
   maria_hton->rollback= maria_rollback;
-  maria_hton->checkpoint_state= maria_checkpoint_state;
+  maria_hton->disable_internal_writes= maria_checkpoint_state;
   maria_hton->flush_logs= maria_flush_logs;
   maria_hton->show_status= maria_show_status;
   maria_hton->prepare_for_backup= maria_prepare_for_backup;
   maria_hton->end_backup= maria_end_backup;
+  maria_hton->update_optimizer_costs= aria_update_optimizer_costs;
+  maria_hton->backup_start= maria_backup_start;
+  maria_hton->backup_step= maria_backup_step;
+  maria_hton->backup_end= maria_backup_end;
 
   /* TODO: decide if we support Maria being used for log tables */
   maria_hton->flags= (HTON_CAN_RECREATE | HTON_SUPPORT_LOG_TABLES |
@@ -3887,15 +4584,17 @@ static int ha_maria_init(void *p)
   if (!aria_readonly)
     res= maria_upgrade();
   res= res || maria_init();
-  tmp= ma_control_file_open(!aria_readonly, !aria_readonly, !aria_readonly);
+  tmp= ma_control_file_open(!aria_readonly, !aria_readonly, !aria_readonly,
+                            control_file_open_flags);
   res= res || aria_readonly ? tmp == CONTROL_FILE_LOCKED : tmp != 0;
   res= res ||
     ((force_start_after_recovery_failures != 0 && !aria_readonly) &&
      mark_recovery_start(log_dir)) ||
-    !init_pagecache(maria_pagecache,
-                    (size_t) pagecache_buffer_size, pagecache_division_limit,
-                    pagecache_age_threshold, maria_block_size, pagecache_file_hash_size,
-                    0) ||
+    multi_init_pagecache(&maria_pagecaches, pagecache_segments,
+                         (size_t) pagecache_buffer_size,
+                         pagecache_division_limit,
+                         pagecache_age_threshold, maria_block_size,
+                         pagecache_file_hash_size, 0) ||
     !init_pagecache(maria_log_pagecache,
                     TRANSLOG_PAGECACHE_SIZE, 0, 0,
                     TRANSLOG_PAGE_SIZE, 0, 0) ||
@@ -3912,7 +4611,6 @@ static int ha_maria_init(void *p)
     ma_checkpoint_init(checkpoint_interval);
   maria_multi_threaded= maria_in_ha_maria= TRUE;
   maria_create_trn_hook= maria_create_trn_for_mysql;
-  maria_pagecache->extra_debug= 1;
   maria_assert_if_crashed_table= debug_assert_if_crashed_table;
 
   if (res)
@@ -3929,7 +4627,6 @@ static int ha_maria_init(void *p)
 }
 
 
-#ifdef HAVE_QUERY_CACHE
 /**
   @brief Register a named table with a call back function to the query cache.
 
@@ -4002,7 +4699,6 @@ my_bool ha_maria::register_query_cache_table(THD *thd, const char *table_name,
   DBUG_RETURN(!(file->s->non_transactional_concurrent_insert &&
                 current_data_file_length != actual_data_file_length));
 }
-#endif
 
 static struct st_mysql_sys_var *system_variables[]= {
   MYSQL_SYSVAR(block_size),
@@ -4020,6 +4716,7 @@ static struct st_mysql_sys_var *system_variables[]= {
   MYSQL_SYSVAR(pagecache_buffer_size),
   MYSQL_SYSVAR(pagecache_division_limit),
   MYSQL_SYSVAR(pagecache_file_hash_size),
+  MYSQL_SYSVAR(pagecache_segments),
   MYSQL_SYSVAR(recover_options),
   MYSQL_SYSVAR(repair_threads),
   MYSQL_SYSVAR(sort_buffer_size),
@@ -4040,7 +4737,7 @@ static void update_checkpoint_interval(MYSQL_THD thd,
                                         void *var_ptr, const void *save)
 {
   ma_checkpoint_end();
-  ma_checkpoint_init(*(ulong *)var_ptr= (ulong)(*(long *)save));
+  ma_checkpoint_init(*(uint *)var_ptr= *(uint*)save);
 }
 
 
@@ -4145,14 +4842,31 @@ static void update_log_file_size(MYSQL_THD thd,
 
 
 static SHOW_VAR status_variables[]= {
-  {"pagecache_blocks_not_flushed", (char*) &maria_pagecache_var.global_blocks_changed, SHOW_LONG},
-  {"pagecache_blocks_unused",      (char*) &maria_pagecache_var.blocks_unused, SHOW_LONG},
-  {"pagecache_blocks_used",        (char*) &maria_pagecache_var.blocks_used, SHOW_LONG},
-  {"pagecache_read_requests",      (char*) &maria_pagecache_var.global_cache_r_requests, SHOW_LONGLONG},
-  {"pagecache_reads",              (char*) &maria_pagecache_var.global_cache_read, SHOW_LONGLONG},
-  {"pagecache_write_requests",     (char*) &maria_pagecache_var.global_cache_w_requests, SHOW_LONGLONG},
-  {"pagecache_writes",             (char*) &maria_pagecache_var.global_cache_write, SHOW_LONGLONG},
-  {"transaction_log_syncs",        (char*) &translog_syncs, SHOW_LONGLONG},
+  {"blocks_not_flushed", (char*) &pagecache_stats.global_blocks_changed, SHOW_LONG},
+  {"blocks_unused",      (char*) &pagecache_stats.blocks_unused, SHOW_LONG},
+  {"blocks_used",        (char*) &pagecache_stats.blocks_used, SHOW_LONG},
+  {"read_requests",      (char*) &pagecache_stats.global_cache_r_requests, SHOW_LONGLONG},
+  {"reads",              (char*) &pagecache_stats.global_cache_read, SHOW_LONGLONG},
+  {"write_requests",     (char*) &pagecache_stats.global_cache_w_requests, SHOW_LONGLONG},
+  {"writes",             (char*) &pagecache_stats.global_cache_write, SHOW_LONGLONG},
+  {NullS, NullS, SHOW_LONG}
+};
+
+
+static int pagecache_stats_func(THD *thd, SHOW_VAR *var, void *buff,
+                                system_status_var *, enum_var_type scope)
+{
+  multi_update_pagecache_stats();
+  var->type= SHOW_ARRAY;
+  var->value= status_variables;
+  return 0;
+}
+
+static SHOW_VAR dynamic_status_variables[]=
+{
+  /* Accessing pagecache causes multi_update_pagecache_stats() to be called */
+  {"pagecache",             (char*) &pagecache_stats_func, SHOW_FUNC},
+  {"transaction_log_syncs", (char*) &translog_syncs, SHOW_LONGLONG},
   {NullS, NullS, SHOW_LONG}
 };
 
@@ -4175,7 +4889,8 @@ int ha_maria::multi_range_read_next(range_id_t *range_info)
 ha_rows ha_maria::multi_range_read_info_const(uint keyno, RANGE_SEQ_IF *seq,
                                                void *seq_init_param,
                                                uint n_ranges, uint *bufsz,
-                                               uint *flags, Cost_estimate *cost)
+                                              uint *flags, ha_rows limit,
+                                              Cost_estimate *cost)
 {
   /*
     This call is here because there is no location where this->table would
@@ -4184,7 +4899,7 @@ ha_rows ha_maria::multi_range_read_info_const(uint keyno, RANGE_SEQ_IF *seq,
   */
   ds_mrr.init(this, table);
   return ds_mrr.dsmrr_info_const(keyno, seq, seq_init_param, n_ranges, bufsz,
-                                 flags, cost);
+                                 flags, limit, cost);
 }
 
 ha_rows ha_maria::multi_range_read_info(uint keyno, uint n_ranges, uint keys,
@@ -4235,6 +4950,26 @@ Item *ha_maria::idx_cond_push(uint keyno_arg, Item* idx_cond_arg)
   return NULL;
 }
 
+bool ha_maria::rowid_filter_push(Rowid_filter* rowid_filter)
+{
+  /* This will be used in index_init() */
+  pushed_rowid_filter= rowid_filter;
+  return false;
+}
+
+
+/* Enable / disable rowid filter depending if it's active or not */
+
+void ha_maria::rowid_filter_changed()
+{
+  if (pushed_rowid_filter && handler_rowid_filter_is_active(this))
+    ma_set_rowid_filter_func(file, handler_rowid_filter_check, this);
+  else
+    ma_set_rowid_filter_func(file, NULL, this);
+}
+
+
+
 /**
   Find record by unique constrain (used in temporary tables)
 
@@ -4272,7 +5007,7 @@ int ha_maria::find_unique_row(uchar *record, uint constrain_no)
   else
   {
     /*
-     It is case when just unique index used instead unicue constrain
+     It is the case when just unique index is used instead of unique constraint
      (conversion from heap table).
      */
     DBUG_ASSERT(file->s->state.header.keys > constrain_no);
@@ -4307,7 +5042,12 @@ int ha_maria::check_for_upgrade(HA_CHECK_OPT *check)
 }
 
 
-struct st_mysql_storage_engine maria_storage_engine=
+void aria_reset_pagecache_counters()
+{
+  multi_reset_pagecache_counters(&maria_pagecaches);
+}
+
+  struct st_mysql_storage_engine maria_storage_engine=
 { MYSQL_HANDLERTON_INTERFACE_VERSION };
 
 maria_declare_plugin(aria)
@@ -4320,10 +5060,10 @@ maria_declare_plugin(aria)
   PLUGIN_LICENSE_GPL,
   ha_maria_init,                /* Plugin Init      */
   NULL,                         /* Plugin Deinit    */
-  0x0105,                       /* 1.5              */
-  status_variables,             /* status variables */
+  0x0106,                       /* 1.6              */
+  dynamic_status_variables,     /* status variables */
   system_variables,             /* system variables */
-  "1.5",                        /* string version   */
+  "1.6",                        /* string version   */
   MariaDB_PLUGIN_MATURITY_STABLE /* maturity         */
 }
 maria_declare_plugin_end;

@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2000, 2017, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2021, MariaDB Corporation.
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -27,10 +27,6 @@
     (This shouldn't be needed)
 */
 
-#ifdef USE_PRAGMA_IMPLEMENTATION
-#pragma implementation				// gcc: Class implementation
-#endif
-
 #include "mariadb.h"                          // HAVE_*
 
 #include "sql_priv.h"
@@ -43,7 +39,6 @@
 #include "set_var.h"
 #include "sql_base.h"
 #include "sql_time.h"
-#include "des_key_file.h"       // st_des_keyschedule, st_des_keyblock
 #include "password.h"           // my_make_scrambled_password,
                                 // my_make_scrambled_password_323
 #include <m_ctype.h>
@@ -54,6 +49,47 @@ C_MODE_END
 #include "sql_show.h"                           // append_identifier
 #include <sql_repl.h>
 #include "sql_statistics.h"
+#include "strfunc.h"
+
+#ifdef HAVE_hkdf
+#include <openssl/kdf.h>
+#endif
+
+/* fmtlib include (https://fmt.dev/). */
+#define FMT_HEADER_ONLY 1
+#include "fmt/args.h"
+
+/*
+  an allocator that implements std::allocator interface.
+  can be used with std or fmt.
+  but it uses our memory accounting
+  and allows to limit strings to max_allowed_packet
+  to be more generic needs to take MY_THREAD_SPECIFIC and PSI key as arguments,
+  and limit the amount of memory allocated, not just size of one allocation
+*/
+template <typename T> struct my_allocator {
+  using value_type= T;
+  std::size_t max_alloc;
+
+  my_allocator(std::size_t max_alloc) : max_alloc(max_alloc) {};
+  template <typename U> my_allocator(const my_allocator<U>&o)
+    : max_alloc(o.max_alloc) {}
+
+  T* allocate(std::size_t n)
+  {
+    void* p= n > max_alloc / sizeof(T)
+             ? nullptr : my_malloc(PSI_INSTRUMENT_MEM, n * sizeof(T),
+                                   MYF(MY_THREAD_SPECIFIC));
+    if (!p)
+      throw std::bad_alloc();
+    return static_cast<T*>(p);
+  }
+
+  std::size_t max_size() { return max_alloc / sizeof(T); }
+  void deallocate(T* p, std::size_t) noexcept { my_free(p); }
+  bool operator==(const my_allocator&) const noexcept { return true; }
+  bool operator!=(const my_allocator&) const noexcept { return false; }
+};
 
 size_t username_char_length= USERNAME_CHAR_LENGTH;
 
@@ -74,7 +110,7 @@ static uint32 max_length_for_string(Item *item, bool *neg)
   }
   if (length > (ulonglong) INT_MAX32)
   {
-    /* Limit string length to maxium string length in MariaDB (2G) */
+    /* Limit string length to maximum string length in MariaDB (2G) */
     length= (ulonglong) INT_MAX32;
   }
   return (uint32) length;
@@ -107,19 +143,19 @@ String *Item_func::val_str_from_val_str_ascii(String *str, String *ascii_buffer)
       res->set_charset(collation.collation);
     return res;
   }
-  
+
   DBUG_ASSERT(str != ascii_buffer);
-  
+
   uint errors;
   String *res= val_str_ascii(ascii_buffer);
   if (!res)
     return 0;
-  
+
   if ((null_value= str->copy(res->ptr(), res->length(),
                              &my_charset_latin1, collation.collation,
                              &errors)))
     return 0;
-  
+
   return str;
 }
 
@@ -213,7 +249,7 @@ String *Item_func_sha::val_str_ascii(String *str)
   return 0;
 }
 
-bool Item_func_sha::fix_length_and_dec()
+bool Item_func_sha::fix_length_and_dec(THD *thd)
 {
   // size of hex representation of hash
   fix_length_and_charset(MY_SHA1_HASH_SIZE * 2, default_charset());
@@ -276,7 +312,7 @@ String *Item_func_sha2::val_str_ascii(String *str)
   }
   digest_length/= 8; /* bits to bytes */
 
-  /* 
+  /*
     Since we're subverting the usual String methods, we must make sure that
     the destination has space for the bytes we're about to write.
   */
@@ -285,7 +321,7 @@ String *Item_func_sha2::val_str_ascii(String *str)
   /* Convert the large number to a string-hex representation. */
   array_to_hex((char *) str->ptr(), digest_buf, (uint)digest_length);
 
-  /* We poked raw bytes in.  We must inform the the String of its length. */
+  /* We poked raw bytes in.  We must inform the String of its length. */
   str->length((uint) digest_length*2); /* Each byte as two nybbles */
 
   null_value= FALSE;
@@ -293,7 +329,7 @@ String *Item_func_sha2::val_str_ascii(String *str)
 }
 
 
-bool Item_func_sha2::fix_length_and_dec()
+bool Item_func_sha2::fix_length_and_dec(THD *thd)
 {
   set_maybe_null();
   max_length = 0;
@@ -312,24 +348,55 @@ bool Item_func_sha2::fix_length_and_dec()
     break;
   default:
     THD *thd= current_thd;
-    push_warning_printf(thd,
-                        Sql_condition::WARN_LEVEL_WARN,
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
                         ER_WRONG_PARAMETERS_TO_NATIVE_FCT,
-                        ER_THD(thd, ER_WRONG_PARAMETERS_TO_NATIVE_FCT),
-                        "sha2");
+                        ER_THD(thd, ER_WRONG_PARAMETERS_TO_NATIVE_FCT), "sha2");
   }
   return FALSE;
 }
 
+const char *block_encryption_mode_values[]= {
+  "aes-128-ecb", "aes-192-ecb", "aes-256-ecb",
+  "aes-128-cbc", "aes-192-cbc", "aes-256-cbc",
+  "aes-128-ctr", "aes-192-ctr", "aes-256-ctr",
+  NullS };
+TYPELIB block_encryption_mode_typelib=
+        CREATE_TYPELIB_FOR(block_encryption_mode_values);
+static inline uint block_encryption_mode_to_key_length(ulong bem)
+{ return (bem % 3 + 2) * 64; }
+static inline my_aes_mode block_encryption_mode_to_aes_mode(ulong bem)
+{ return (my_aes_mode)(bem / 3); }
+
 /* Implementation of AES encryption routines */
+int Item_aes_crypt::parse_mode()
+{
+  StringBuffer<80> buf;
+  String *ptr= args[3]->val_str_ascii(&buf);
+  ulong bem;
+
+  if (ptr == NULL)
+    goto err;
+
+  bem= find_type(&block_encryption_mode_typelib, ptr->ptr(), ptr->length(), 0);
+  if (!bem)
+    goto err;
+
+  aes_key_length= block_encryption_mode_to_key_length(bem - 1);
+  aes_mode= block_encryption_mode_to_aes_mode(bem - 1);
+  return 0;
+err:
+  return 1;
+}
+
+
 void Item_aes_crypt::create_key(String *user_key, uchar *real_key)
 {
-  uchar *real_key_end= real_key + AES_KEY_LENGTH / 8;
+  uchar *real_key_end= real_key + aes_key_length / 8;
   uchar *ptr;
   const char *sptr= user_key->ptr();
   const char *key_end= sptr + user_key->length();
 
-  bzero(real_key, AES_KEY_LENGTH / 8);
+  bzero(real_key, aes_key_length / 8);
 
   for (ptr= real_key; sptr < key_end; ptr++, sptr++)
   {
@@ -343,28 +410,41 @@ void Item_aes_crypt::create_key(String *user_key, uchar *real_key)
 String *Item_aes_crypt::val_str(String *str2)
 {
   DBUG_ASSERT(fixed());
-  StringBuffer<80> user_key_buf;
+  StringBuffer<80> user_key_buf, iv_buf;
   String *sptr= args[0]->val_str(&tmp_value);
-  String *user_key=  args[1]->val_str(&user_key_buf);
+  String *user_key= args[1]->val_str(&user_key_buf);
+  String *iv= NULL;
   uint32 aes_length;
 
   if (sptr && user_key) // we need both arguments to be not NULL
   {
-    null_value=0;
-    aes_length=my_aes_get_size(MY_AES_ECB, sptr->length());
+    if (arg_count > 3 && (null_value= parse_mode()))
+      return 0;
+
+    if (aes_mode != MY_AES_ECB)
+    {
+      if (arg_count > 2)
+        iv= args[2]->val_str(&iv_buf);
+      if ((null_value= (!iv || iv->length() < MY_AES_BLOCK_SIZE)))
+        return 0;
+    }
+
+    aes_length=my_aes_get_size(aes_mode, sptr->length());
 
     if (!str2->alloc(aes_length))		// Ensure that memory is free
     {
-      uchar rkey[AES_KEY_LENGTH / 8];
+      uchar *rkey= (uchar*)alloca(aes_key_length / 8);
       create_key(user_key, rkey);
 
-      if (!my_aes_crypt(MY_AES_ECB, what, (uchar*)sptr->ptr(), sptr->length(),
+      if (!my_aes_crypt(aes_mode, what, (uchar*)sptr->ptr(), sptr->length(),
                  (uchar*)str2->ptr(), &aes_length,
-                 rkey, AES_KEY_LENGTH / 8, 0, 0))
+                 rkey, aes_key_length / 8,
+                 iv ? (uchar*)iv->ptr() : 0, iv ? iv->length() : 0))
       {
         str2->length((uint) aes_length);
         DBUG_ASSERT(collation.collation == &my_charset_bin);
         str2->set_charset(&my_charset_bin);
+        null_value= 0;
         return str2;
       }
     }
@@ -373,25 +453,150 @@ String *Item_aes_crypt::val_str(String *str2)
   return 0;
 }
 
-bool Item_func_aes_encrypt::fix_length_and_dec()
+bool Item_aes_crypt::fix_fields(THD *thd, Item **ref)
+{
+  aes_key_length= block_encryption_mode_to_key_length(thd->variables.block_encryption_mode);
+  aes_mode= block_encryption_mode_to_aes_mode(thd->variables.block_encryption_mode);
+  return  Item_str_binary_checksum_func::fix_fields(thd, ref);
+}
+
+bool Item_func_aes_encrypt::fix_length_and_dec(THD *thd)
 {
   max_length=my_aes_get_size(MY_AES_ECB, args[0]->max_length);
-  what= ENCRYPTION_FLAG_ENCRYPT;
   return FALSE;
 }
 
-
-
-bool Item_func_aes_decrypt::fix_length_and_dec()
+bool Item_func_aes_decrypt::fix_length_and_dec(THD *thd)
 {
   max_length=args[0]->max_length;
   set_maybe_null();
-  what= ENCRYPTION_FLAG_DECRYPT;
   return FALSE;
 }
 
+bool Item_func_kdf::fix_length_and_dec(THD *thd)
+{
+  if (arg_count > 4 && args[4]->const_item())
+  {
+    longlong width= args[4]->val_int();
+    if (width <= 0 || width > UINT_MAX16 + 1 || width % 8)
+      key_length= 0;
+    else
+      key_length= uint(width);
+  }
+  else if (arg_count <= 4)
+    key_length= block_encryption_mode_to_key_length(thd->variables.block_encryption_mode);
+  else
+    key_length= 0;
+  key_length/= 8;
+  max_length= key_length ? key_length : 256/8;
+  set_maybe_null();
+  return FALSE;
+}
 
-bool Item_func_to_base64::fix_length_and_dec()
+static void invalid_argument_error(const char *func, const char *val)
+{
+  THD *thd= current_thd;
+  push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+    ER_STD_INVALID_ARGUMENT, ER_THD(thd, ER_STD_INVALID_ARGUMENT),
+    val, func);
+}
+
+String *Item_func_kdf::val_str(String *buf)
+{
+  // KDF(key_str, salt [, {info | iterations} [, kdf_name [, width ]]])
+  DBUG_ASSERT(fixed());
+  StringBuffer<80> key_buf, salt_buf;
+  String *key= args[0]->val_str(&key_buf);
+  String *salt= args[1]->val_str(&salt_buf);
+  bool use_hkdf= false;
+  size_t klen= key_length;
+  bool ok= false;
+  longlong iter= 0;
+
+  if (!key || !salt)
+    goto ret_null;
+
+  if (arg_count > 3)
+  {
+    if (String *s= args[3]->val_str(buf))
+    {
+      if (strcasecmp(s->c_ptr_safe(), "hkdf") == 0)
+        use_hkdf= true;
+      else if (strcasecmp(s->c_ptr_safe(), "pbkdf2_hmac") != 0)
+      {
+        invalid_argument_error(func_name(), ErrConvStringQ(s).ptr());
+        goto ret_null;
+      }
+    }
+    else
+      goto ret_null;
+  }
+  if (!klen)
+  {
+    longlong width= args[4]->val_int();
+    if (width <= 0 || width > UINT_MAX16 + 1 || width % 8)
+    {
+      if (!args[4]->null_value)
+        invalid_argument_error(func_name(),
+          ErrConvInteger({width, args[4]->unsigned_flag}).ptr());
+      goto ret_null;
+    }
+    klen= size_t(width) / 8;
+  }
+  if (!use_hkdf)
+  {
+    iter= arg_count > 2 ? args[2]->val_int() : 1000;
+    if (iter <= 0 || iter > INT_MAX32)
+    {
+      if (!args[2]->null_value)
+        invalid_argument_error(func_name(),
+          ErrConvInteger({iter, args[2]->unsigned_flag}).ptr());
+      goto ret_null;
+    }
+  }
+
+  buf->reserve(klen);
+  buf->length(klen);
+
+  if (use_hkdf)
+  {
+#ifdef HAVE_hkdf
+    StringBuffer<80> info_buf;
+    String *info= arg_count > 2 ? args[2]->val_str(&info_buf) : 0;
+
+    EVP_PKEY_CTX *ctx= EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
+    ok= EVP_PKEY_derive_init(ctx) > 0 &&
+        EVP_PKEY_CTX_set_hkdf_md(ctx, EVP_sha512()) > 0 &&
+        EVP_PKEY_CTX_set1_hkdf_key(ctx, (const uchar*)key->ptr(), key->length()) > 0 &&
+        EVP_PKEY_CTX_set1_hkdf_salt(ctx, (const uchar*)salt->ptr(), salt->length()) > 0 &&
+        (!info || EVP_PKEY_CTX_add1_hkdf_info(ctx, (const uchar*)info->ptr(), info->length()) > 0) &&
+        EVP_PKEY_derive(ctx, (uchar*)buf->ptr(), &klen) > 0;
+
+    EVP_PKEY_CTX_free(ctx);
+#else
+    THD *thd= current_thd;
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+      ER_NOT_SUPPORTED_YET, ER_THD(thd, ER_NOT_SUPPORTED_YET),
+      "kdf(..., 'hkdf')");
+#endif
+  }
+  else
+    ok= PKCS5_PBKDF2_HMAC(key->ptr(), key->length(),
+                    (const uchar*)salt->ptr(), salt->length(), (int)iter,
+                    EVP_sha512(), (int)klen, (uchar*)buf->ptr());
+
+  if (ok)
+  {
+    null_value= 0;
+    return buf;
+  }
+
+ret_null:
+  null_value=1;
+  return 0;
+}
+
+bool Item_func_to_base64::fix_length_and_dec(THD *thd)
 {
   base_flags|= args[0]->base_flags & item_base_t::MAYBE_NULL;
   collation.set(default_charset(), DERIVATION_COERCIBLE, MY_REPERTOIRE_ASCII);
@@ -442,7 +647,7 @@ String *Item_func_to_base64::val_str_ascii(String *str)
 }
 
 
-bool Item_func_from_base64::fix_length_and_dec()
+bool Item_func_from_base64::fix_length_and_dec(THD *thd)
 {
   if (args[0]->max_length > (uint) my_base64_decode_max_arg_length())
   {
@@ -506,18 +711,15 @@ err:
 
 
 const char *histogram_types[] =
-           {"SINGLE_PREC_HB", "DOUBLE_PREC_HB", 0};
-static TYPELIB histogram_types_typelib=
-  { array_elements(histogram_types),
-    "histogram_types",
-    histogram_types, NULL};
+    {"SINGLE_PREC_HB", "DOUBLE_PREC_HB", "JSON_HB", 0};
+static TYPELIB histogram_types_typelib= CREATE_TYPELIB_FOR(histogram_types);
 const char *representation_by_type[]= {"%.3f", "%.5f"};
 
 String *Item_func_decode_histogram::val_str(String *str)
 {
   DBUG_ASSERT(fixed());
-  char buff[STRING_BUFFER_USUAL_SIZE];
-  String *res, tmp(buff, sizeof(buff), &my_charset_bin);
+  StringBuffer<STRING_BUFFER_USUAL_SIZE> tmp;
+  String *res;
   int type;
 
   tmp.length(0);
@@ -530,21 +732,30 @@ String *Item_func_decode_histogram::val_str(String *str)
   }
   type--;
 
+  if (type == JSON_HB)
+  {
+    res= args[1]->val_str(str);
+    null_value= res == 0;
+    return res;
+  }
+
   tmp.length(0);
   if (!(res= args[1]->val_str(&tmp)))
   {
     null_value= 1;
     return 0;
   }
-  if (type == DOUBLE_PREC_HB && res->length() % 2 != 0)
-    res->length(res->length() - 1); // one byte is unused
+
+  size_t length= res->length();
+  if (type == DOUBLE_PREC_HB)
+    length&= ~1U;
 
   double prev= 0.0;
   uint i;
   str->length(0);
   char numbuf[32];
   const uchar *p= (uchar*)res->c_ptr_safe();
-  for (i= 0; i < res->length(); i++)
+  for (i= 0; i < length; i++)
   {
     double val;
     switch (type)
@@ -598,10 +809,10 @@ bool Item_func_concat::realloc_result(String *str, uint length) const
   if (str->alloced_length() >= length)
     return false; // Alloced space is big enough, nothing to do.
 
-  if (str->alloced_length() == 0)
-    return str->alloc(length);
-
   /*
+    A string with zero allocated capacity may still reference external data.
+    realloc() preserves that data, while alloc() would empty the string.
+
     Item_func_concat::val_str() makes sure the result length does not grow
     higher than max_allowed_packet. So "length" is limited to 1G here.
     We can't say anything about the current value of str->alloced_length(),
@@ -704,7 +915,7 @@ bool Item_func_concat::append_value(THD *thd, String *res, const String *app)
 }
 
 
-bool Item_func_concat::fix_length_and_dec()
+bool Item_func_concat::fix_length_and_dec(THD *thd)
 {
   ulonglong char_length= 0;
 
@@ -716,201 +927,6 @@ bool Item_func_concat::fix_length_and_dec()
 
   fix_char_length_ulonglong(char_length);
   return FALSE;
-}
-
-/**
-  @details
-  Function des_encrypt() by tonu@spam.ee & monty
-  Works only if compiled with OpenSSL library support.
-  @return
-    A binary string where first character is CHAR(128 | key-number).
-    If one uses a string key key_number is 127.
-    Encryption result is longer than original by formula:
-  @code new_length= org_length + (8-(org_length % 8))+1 @endcode
-*/
-
-String *Item_func_des_encrypt::val_str(String *str)
-{
-  DBUG_ASSERT(fixed());
-#if defined(HAVE_des) && !defined(EMBEDDED_LIBRARY)
-  uint code= ER_WRONG_PARAMETERS_TO_PROCEDURE;
-  DES_cblock ivec;
-  struct st_des_keyblock keyblock;
-  struct st_des_keyschedule keyschedule;
-  const char *append_str="********";
-  uint key_number, res_length, tail;
-  String *res= args[0]->val_str(&tmp_value);
-
-  if ((null_value= args[0]->null_value))
-    return 0;                                   // ENCRYPT(NULL) == NULL
-  if ((res_length=res->length()) == 0)
-    return make_empty_result(str);
-  if (arg_count == 1)
-  {
-    /* Protect against someone doing FLUSH DES_KEY_FILE */
-    mysql_mutex_lock(&LOCK_des_key_file);
-    keyschedule= des_keyschedule[key_number=des_default_key];
-    mysql_mutex_unlock(&LOCK_des_key_file);
-  }
-  else if (args[1]->result_type() == INT_RESULT)
-  {
-    key_number= (uint) args[1]->val_int();
-    if (key_number > 9)
-      goto error;
-    mysql_mutex_lock(&LOCK_des_key_file);
-    keyschedule= des_keyschedule[key_number];
-    mysql_mutex_unlock(&LOCK_des_key_file);
-  }
-  else
-  {
-    String *keystr= args[1]->val_str(str);
-    if (!keystr)
-      goto error;
-    key_number=127;				// User key string
-
-    /* We make good 24-byte (168 bit) key from given plaintext key with MD5 */
-    bzero((char*) &ivec,sizeof(ivec));
-    if (!EVP_BytesToKey(EVP_des_ede3_cbc(),EVP_md5(),NULL,
-		   (uchar*) keystr->ptr(), (int) keystr->length(),
-		   1, (uchar*) &keyblock,ivec))
-      goto error;
-    DES_set_key_unchecked(&keyblock.key1,&keyschedule.ks1);
-    DES_set_key_unchecked(&keyblock.key2,&keyschedule.ks2);
-    DES_set_key_unchecked(&keyblock.key3,&keyschedule.ks3);
-  }
-
-  /*
-     The problem: DES algorithm requires original data to be in 8-bytes
-     chunks. Missing bytes get filled with '*'s and result of encryption
-     can be up to 8 bytes longer than original string. When decrypted,
-     we do not know the size of original string :(
-     We add one byte with value 0x1..0x8 as the last byte of the padded
-     string marking change of string length.
-  */
-
-  tail= 8 - (res_length % 8);                   // 1..8 marking extra length
-  res_length+=tail;
-  if (tmp_arg.alloc(res_length))
-    goto error;
-  tmp_arg.length(0);
-  tmp_arg.append(res->ptr(), res->length());
-  code= ER_OUT_OF_RESOURCES;
-  if (tmp_arg.append(append_str, tail) || str->alloc(res_length+1))
-    goto error;
-  tmp_arg[res_length-1]=tail;                   // save extra length
-  str->length(res_length+1);
-  str->set_charset(&my_charset_bin);
-  (*str)[0]=(char) (128 | key_number);
-  // Real encryption
-  bzero((char*) &ivec,sizeof(ivec));
-  DES_ede3_cbc_encrypt((const uchar*) (tmp_arg.ptr()),
-		       (uchar*) (str->ptr()+1),
-		       res_length,
-		       &keyschedule.ks1,
-		       &keyschedule.ks2,
-		       &keyschedule.ks3,
-		       &ivec, TRUE);
-  return str;
-
-error:
-  THD *thd= current_thd;
-  push_warning_printf(thd,Sql_condition::WARN_LEVEL_WARN,
-                      code, ER_THD(thd, code),
-                      "des_encrypt");
-#else
-  THD *thd= current_thd;
-  push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
-                      ER_FEATURE_DISABLED, ER_THD(thd, ER_FEATURE_DISABLED),
-                      "des_encrypt", "openssl des cipher (HAVE_des)");
-#endif /* defined(HAVE_des) && !defined(EMBEDDED_LIBRARY) */
-  null_value=1;
-  return 0;
-}
-
-
-String *Item_func_des_decrypt::val_str(String *str)
-{
-  DBUG_ASSERT(fixed());
-#if defined(HAVE_des) && !defined(EMBEDDED_LIBRARY)
-  uint code= ER_WRONG_PARAMETERS_TO_PROCEDURE;
-  DES_cblock ivec;
-  struct st_des_keyblock keyblock;
-  struct st_des_keyschedule keyschedule;
-  String *res= args[0]->val_str(&tmp_value);
-  uint length,tail;
-
-  if ((null_value= args[0]->null_value))
-    return 0;
-  length= res->length();
-  if (length < 9 || (length % 8) != 1 || !((*res)[0] & 128))
-    return res;				// Skip decryption if not encrypted
-
-  if (arg_count == 1)			// If automatic uncompression
-  {
-    uint key_number=(uint) (*res)[0] & 127;
-    // Check if automatic key and that we have privilege to uncompress using it
-    if (!(current_thd->security_ctx->master_access & PRIV_DES_DECRYPT_ONE_ARG) ||
-        key_number > 9)
-      goto error;
-
-    mysql_mutex_lock(&LOCK_des_key_file);
-    keyschedule= des_keyschedule[key_number];
-    mysql_mutex_unlock(&LOCK_des_key_file);
-  }
-  else
-  {
-    // We make good 24-byte (168 bit) key from given plaintext key with MD5
-    String *keystr= args[1]->val_str(str);
-    if (!keystr)
-      goto error;
-
-    bzero((char*) &ivec,sizeof(ivec));
-    if (!EVP_BytesToKey(EVP_des_ede3_cbc(),EVP_md5(),NULL,
-		   (uchar*) keystr->ptr(),(int) keystr->length(),
-		   1,(uchar*) &keyblock,ivec))
-      goto error;
-    // Here we set all 64-bit keys (56 effective) one by one
-    DES_set_key_unchecked(&keyblock.key1,&keyschedule.ks1);
-    DES_set_key_unchecked(&keyblock.key2,&keyschedule.ks2);
-    DES_set_key_unchecked(&keyblock.key3,&keyschedule.ks3);
-  }
-  code= ER_OUT_OF_RESOURCES;
-  if (str->alloc(length-1))
-    goto error;
-
-  bzero((char*) &ivec,sizeof(ivec));
-  DES_ede3_cbc_encrypt((const uchar*) res->ptr()+1,
-		       (uchar*) (str->ptr()),
-		       length-1,
-		       &keyschedule.ks1,
-		       &keyschedule.ks2,
-		       &keyschedule.ks3,
-		       &ivec, FALSE);
-  /* Restore old length of key */
-  if ((tail=(uint) (uchar) (*str)[length-2]) > 8)
-    goto wrong_key;				     // Wrong key
-  str->length(length-1-tail);
-  str->set_charset(&my_charset_bin);
-  return str;
-
-error:
-  {
-    THD *thd= current_thd;
-    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
-                        code, ER_THD(thd, code),
-                        "des_decrypt");
-  }
-wrong_key:
-#else
-  {
-    THD *thd= current_thd;
-    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
-                        ER_FEATURE_DISABLED, ER_THD(thd, ER_FEATURE_DISABLED),
-                        "des_decrypt", "openssl des cipher (HAVE_des)");
-  }
-#endif /* defined(HAVE_des) && !defined(EMBEDDED_LIBRARY) */
-  null_value=1;
-  return 0;
 }
 
 
@@ -1066,7 +1082,7 @@ null:
 }
 
 
-bool Item_func_concat_ws::fix_length_and_dec()
+bool Item_func_concat_ws::fix_length_and_dec(THD *thd)
 {
   ulonglong char_length;
 
@@ -1136,7 +1152,7 @@ String *Item_func_reverse::val_str(String *str)
 }
 
 
-bool Item_func_reverse::fix_length_and_dec()
+bool Item_func_reverse::fix_length_and_dec(THD *thd)
 {
   if (agg_arg_charsets_for_string_result(collation, args, 1))
     return TRUE;
@@ -1151,7 +1167,7 @@ bool Item_func_reverse::fix_length_and_dec()
   Don't reallocate val_str() if not needed.
 
   @todo
-    Fix that this works with binary strings when using USE_MB 
+    Fix that this works with binary strings when using USE_MB
 */
 
 String *Item_func_replace::val_str_internal(String *str, bool null_to_empty)
@@ -1285,7 +1301,7 @@ null:
 }
 
 
-bool Item_func_replace::fix_length_and_dec()
+bool Item_func_replace::fix_length_and_dec(THD *thd)
 {
   ulonglong char_length= (ulonglong) args[0]->max_char_length();
   int diff=(int) (args[2]->max_char_length() - 1);
@@ -1301,9 +1317,220 @@ bool Item_func_replace::fix_length_and_dec()
   return FALSE;
 }
 
+/*
+  this is done in the constructor to be in the same memroot as
+  the item itself
+*/
+void Item_func_sformat::alloc(THD *thd)
+{
+  val_arg= new (thd->mem_root) String[arg_count];
+}
+
+
+bool Item_func_sformat::fix_length_and_dec(THD *thd)
+{
+  if (!val_arg)
+    return TRUE;
+
+  uint flags= MY_COLL_ALLOW_SUPERSET_CONV |
+              MY_COLL_ALLOW_COERCIBLE_CONV |
+              MY_COLL_ALLOW_NUMERIC_CONV;
+
+  if (Type_std_attributes::agg_item_collations(collation, func_name_cstring(),
+        args, arg_count, flags, 1))
+    return TRUE;
+
+  DTCollation c= collation;
+  if (c.collation->mbminlen > 1)
+    c.collation= &my_charset_utf8mb4_bin;
+
+  for (uint i=0 ; i < arg_count ; i++)
+  {
+    if (args[i]->result_type() == STRING_RESULT &&
+        Type_std_attributes::agg_item_set_converter(c, func_name_cstring(),
+                                                    args+i, 1, flags, 1))
+      return TRUE;
+  }
+
+  max_length= (uint32)MY_MIN((ulonglong)thd->variables.max_allowed_packet,
+                             thd->variables.max_mem_used);
+  return FALSE;
+}
+
+/*
+  allow fmt to take String arguments directly.
+  Inherit from string_view, so all string formatting works.
+  but {:p} doesn't, because it's not char*, not a pointer.
+*/
+namespace fmt {
+  template <> struct formatter<String>: formatter<string_view> {
+    template <typename FormatContext>
+    auto format(String c, FormatContext& ctx) const -> decltype(ctx.out()) {
+      string_view name = { c.ptr(), c.length() };
+      return formatter<string_view>::format(name, ctx);
+    };
+    /* needed below function for libfmt-7.1.3 compatibility, (not 9.1.0+) */
+    template <typename FormatContext>
+    auto format(String c, FormatContext& ctx) -> decltype(ctx.out()) {
+      string_view name = { c.ptr(), c.length() };
+      return formatter<string_view>::format(name, ctx);
+    };
+  };
+};
+
+struct fmt_locale_comma : std::numpunct<char>
+{
+  char do_thousands_sep() const override { return ','; }
+  std::string do_grouping() const override { return "\3"; }
+};
+static std::locale fmt_locale(std::locale(), new fmt_locale_comma);
+
+using fmt_buffer= fmt::basic_memory_buffer<char, fmt::inline_buffer_size,
+                                           my_allocator<char> >;
+/*
+  SFORMAT(format_string, ...)
+  This function receives a formatting specification string and N parameters
+  (N >= 0), and it returns string formatted using the rules the user passed
+  in the specification. It uses fmtlib (https://fmt.dev/).
+*/
+String *Item_func_sformat::val_str(String *res)
+{
+  DBUG_ASSERT(fixed());
+  using         ArgStore= fmt::dynamic_format_arg_store<fmt::format_context>;
+  String       *fmt_arg=  NULL;
+  String       *parg=     NULL;
+  ArgStore      arg_store;
+
+  null_value= true;
+  if (!(fmt_arg= args[0]->val_str(res)))
+    return NULL;
+
+  /* Creates the array of arguments for vformat */
+  for (uint carg= 1; carg < arg_count; carg++)
+  {
+    switch (args[carg]->result_type())
+    {
+    case INT_RESULT:
+      arg_store.push_back(args[carg]->val_int());
+      break;
+    case DECIMAL_RESULT: // TODO
+    case REAL_RESULT:
+      if (args[carg]->field_type() == MYSQL_TYPE_FLOAT)
+        arg_store.push_back((float)args[carg]->val_real());
+      else
+        arg_store.push_back(args[carg]->val_real());
+      break;
+    case STRING_RESULT:
+      if (!(parg= args[carg]->val_str(&val_arg[carg-1])))
+      {
+        return NULL;
+      }
+      arg_store.push_back(*parg);
+      break;
+    case TIME_RESULT: // TODO
+    case ROW_RESULT: // TODO
+    default:
+      DBUG_ASSERT(0);
+      return NULL;
+    }
+  }
+
+  /* Create the string output  */
+  try
+  {
+    /* have to use *1.5 to match fmt realloc strategy */
+    fmt_buffer text{my_allocator<char>(max_length + max_length/2)};
+    fmt::vformat_to(std::back_inserter(text), fmt_locale,
+                    fmt_arg->c_ptr_safe(), arg_store);
+    if (!((null_value= text.size() > max_length)))
+    {
+      res->length(0);
+      res->set_charset(collation.collation);
+      res->append(text.data(), text.size(), fmt_arg->charset());
+    }
+  }
+  catch (const fmt::format_error &ex)
+  {
+    THD *thd= current_thd;
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                        WARN_SFORMAT_ERROR,
+                        ER_THD(thd, WARN_SFORMAT_ERROR), ex.what());
+    null_value= true;
+  }
+  catch (const std::bad_alloc&)
+  {
+    null_value= true; // OOM
+  }
+  return null_value ? NULL : res;
+}
+
+#include"my_global.h"
+#include <openssl/rand.h>
+#include <openssl/err.h>
+
+bool Item_func_random_bytes::fix_length_and_dec(THD *thd)
+{
+  set_maybe_null();
+  used_tables_cache|= RAND_TABLE_BIT;
+  if (args[0]->can_eval_in_optimize())
+  {
+    int32 v= (int32) args[0]->val_int();
+    max_length= MY_MAX(0, MY_MIN(v, MAX_RANDOM_BYTES));
+    return false;
+  }
+  max_length= MAX_RANDOM_BYTES;
+  return false;
+}
+
+
+void Item_func_random_bytes::update_used_tables()
+{
+  Item_str_func::update_used_tables();
+  used_tables_cache|= RAND_TABLE_BIT;
+}
+
+
+String *Item_func_random_bytes::val_str(String *str)
+{
+  longlong count= args[0]->val_int();
+
+  if (args[0]->null_value)
+    goto err;
+  null_value= 0;
+
+  if (count < 0 || count > MAX_RANDOM_BYTES)
+    goto err;
+
+  if (count == 0)
+    return make_empty_result(str);
+
+  if (str->alloc((uint) count))
+    goto err;
+
+  str->length(count);
+  str->set_charset(&my_charset_bin);
+  if (my_random_bytes((unsigned char *) str->ptr(), (int32) count))
+  {
+    ulong ssl_err;
+    while ((ssl_err= ERR_get_error()))
+    {
+      char buf[256];
+      ERR_error_string_n(ssl_err, buf, sizeof(buf));
+      sql_print_warning("SSL error: %s", buf);
+    }
+    goto err;
+  }
+
+  return str;
+
+err:
+  null_value= 1;
+  return 0;
+}
+
 
 /*********************************************************************/
-bool Item_func_regexp_replace::fix_length_and_dec()
+bool Item_func_regexp_replace::fix_length_and_dec(THD *thd)
 {
   if (agg_arg_charsets_for_string_result_with_comparison(collation, args, 3))
     return TRUE;
@@ -1410,7 +1637,7 @@ String *Item_func_regexp_replace::val_str_internal(String *str,
 
     if (!re.match() || re.subpattern_length(0) == 0)
     {
-      /* 
+      /*
         No match or an empty match.
         Append the rest of the source string
         starting from startoffset until the end of the source.
@@ -1444,7 +1671,7 @@ err:
 }
 
 
-bool Item_func_regexp_substr::fix_length_and_dec()
+bool Item_func_regexp_substr::fix_length_and_dec(THD *thd)
 {
   if (agg_arg_charsets_for_string_result_with_comparison(collation, args, 2))
     return TRUE;
@@ -1497,6 +1724,7 @@ String *Item_func_insert::val_str(String *str)
   DBUG_ASSERT(fixed());
   String *res,*res2;
   longlong start, length;  /* must be longlong to avoid truncation */
+  CHARSET_INFO *cs= collation.collation;
 
   null_value=0;
   res=args[0]->val_str(str);
@@ -1514,23 +1742,9 @@ String *Item_func_insert::val_str(String *str)
     length= res->length();
   start--;
 
-  /*
-    There is one exception not handled (intentionally) by the character set
-    aggregation code. If one string is strong side and is binary, and
-    another one is weak side and is a multi-byte character string,
-    then we need to operate on the second string in terms on bytes when
-    calling ::numchars() and ::charpos(), rather than in terms of characters.
-    Lets substitute its character set to binary.
-  */
-  if (collation.collation == &my_charset_bin)
-  {
-    res->set_charset(&my_charset_bin);
-    res2->set_charset(&my_charset_bin);
-  }
-
   /* start and length are now sufficiently valid to pass to charpos function */
-   start= res->charpos((int) start);
-   length= res->charpos((int) length, (uint32) start);
+  start= cs->charpos(res->ptr(), res->end(), (size_t) start);
+  length= cs->charpos(res->ptr() + start, res->end(), (size_t) length);
 
   /* Re-testing with corrected params */
   if (start + 1 > res->length()) // remember, start = args[1].val_int() - 1
@@ -1552,6 +1766,7 @@ String *Item_func_insert::val_str(String *str)
   }
   res=copy_if_not_alloced(str,res,res->length());
   res->replace((uint32) start,(uint32) length,*res2);
+  res->set_charset(cs);
   return res;
 null:
   null_value=1;
@@ -1559,7 +1774,7 @@ null:
 }
 
 
-bool Item_func_insert::fix_length_and_dec()
+bool Item_func_insert::fix_length_and_dec(THD *thd)
 {
   ulonglong char_length;
 
@@ -1604,23 +1819,25 @@ String *Item_str_conv::val_str(String *str)
 }
 
 
-bool Item_func_lcase::fix_length_and_dec()
+bool Item_func_lcase::fix_length_and_dec(THD *thd)
 {
   if (agg_arg_charsets_for_string_result(collation, args, 1))
     return TRUE;
   DBUG_ASSERT(collation.collation != NULL);
-  multiply= collation.collation->casedn_multiply;
+  multiply= collation.collation->casedn_multiply();
+  collation.fix_repertoire_for_case_conversion();
   converter= collation.collation->cset->casedn;
   fix_char_length_ulonglong((ulonglong) args[0]->max_char_length() * multiply);
   return FALSE;
 }
 
-bool Item_func_ucase::fix_length_and_dec()
+bool Item_func_ucase::fix_length_and_dec(THD *thd)
 {
   if (agg_arg_charsets_for_string_result(collation, args, 1))
     return TRUE;
   DBUG_ASSERT(collation.collation != NULL);
-  multiply= collation.collation->caseup_multiply;
+  multiply= collation.collation->caseup_multiply();
+  collation.fix_repertoire_for_case_conversion();
   converter= collation.collation->cset->caseup;
   fix_char_length_ulonglong((ulonglong) args[0]->max_char_length() * multiply);
   return FALSE;
@@ -1676,7 +1893,7 @@ void Item_str_func::left_right_max_length()
 }
 
 
-bool Item_func_left::fix_length_and_dec()
+bool Item_func_left::fix_length_and_dec(THD *thd)
 {
   if (agg_arg_charsets_for_string_result(collation, args, 1))
     return TRUE;
@@ -1712,7 +1929,7 @@ String *Item_func_right::val_str(String *str)
 }
 
 
-bool Item_func_right::fix_length_and_dec()
+bool Item_func_right::fix_length_and_dec(THD *thd)
 {
   if (agg_arg_charsets_for_string_result(collation, args, 1))
     return TRUE;
@@ -1738,7 +1955,7 @@ String *Item_func_substr::val_str(String *str)
     return 0; /* purecov: inspected */
 
   /* Negative or zero length, will return empty string. */
-  if ((arg_count == 3) && (length <= 0) && 
+  if ((arg_count == 3) && (length <= 0) &&
       (length == 0 || !args[2]->unsigned_flag))
     return make_empty_result(str);
 
@@ -1769,7 +1986,7 @@ String *Item_func_substr::val_str(String *str)
 }
 
 
-bool Item_func_substr::fix_length_and_dec()
+bool Item_func_substr::fix_length_and_dec(THD *thd)
 {
   max_length=args[0]->max_length;
 
@@ -1799,7 +2016,7 @@ bool Item_func_substr::fix_length_and_dec()
 }
 
 
-bool Item_func_substr_index::fix_length_and_dec()
+bool Item_func_substr_index::fix_length_and_dec(THD *thd)
 {
   if (agg_arg_charsets_for_string_result_with_comparison(collation, args, 2))
     return TRUE;
@@ -1917,8 +2134,8 @@ String *Item_func_substr_index::val_str(String *str)
       */
       for (offset=res->length(); offset ;)
       {
-        /* 
-          this call will result in finding the position pointing to one 
+        /*
+          this call will result in finding the position pointing to one
           address space less than where the found substring is located
           in res
         */
@@ -2144,7 +2361,7 @@ String *Item_func_trim::val_str(String *str)
   return trimmed_value(res, (uint32) (ptr - res->ptr()), (uint32) (end - ptr));
 }
 
-bool Item_func_trim::fix_length_and_dec()
+bool Item_func_trim::fix_length_and_dec(THD *thd)
 {
   if (arg_count == 1)
   {
@@ -2250,7 +2467,7 @@ bool Item_func_password::fix_fields(THD *thd, Item **ref)
 String *Item_func_password::val_str_ascii(String *str)
 {
   DBUG_ASSERT(fixed());
-  String *res= args[0]->val_str(str); 
+  String *res= args[0]->val_str(str);
   switch (alg){
   case NEW:
     if (args[0]->null_value || res->length() == 0)
@@ -2275,9 +2492,8 @@ String *Item_func_password::val_str_ascii(String *str)
 char *Item_func_password::alloc(THD *thd, const char *password,
                                 size_t pass_len, enum PW_Alg al)
 {
-  char *buff= (char *) thd->alloc((al==NEW)?
-                                  SCRAMBLED_PASSWORD_CHAR_LENGTH + 1:
-                                  SCRAMBLED_PASSWORD_CHAR_LENGTH_323 + 1);
+  char *buff= thd->alloc(al==NEW ? SCRAMBLED_PASSWORD_CHAR_LENGTH + 1
+                                 : SCRAMBLED_PASSWORD_CHAR_LENGTH_323 + 1);
   if (!buff)
     return NULL;
 
@@ -2358,7 +2574,7 @@ bool Item_func_encode::seed()
   return FALSE;
 }
 
-bool Item_func_encode::fix_length_and_dec()
+bool Item_func_encode::fix_length_and_dec(THD *thd)
 {
   max_length=args[0]->max_length;
   base_flags|= ((args[0]->base_flags | args[1]->base_flags) &
@@ -2417,7 +2633,7 @@ String *Item_func_database::val_str(String *str)
     return 0;
   }
   else
-    str->copy(thd->db.str, thd->db.length, system_charset_info);
+    str->copy(thd->db.str, thd->db.length, collation.collation);
   null_value= 0;
   return str;
 }
@@ -2433,11 +2649,11 @@ String *Item_func_sqlerrm::val_str(String *str)
   if ((err= it++))
   {
     str->copy(err->get_message_text(), err->get_message_octet_length(),
-              system_charset_info);
+              collation.collation);
     return str;
   }
   str->copy(STRING_WITH_LEN("normal, successful completion"),
-            system_charset_info);
+            collation.collation);
   return str;
 }
 
@@ -2512,6 +2728,17 @@ bool Item_func_current_user::fix_fields(THD *thd, Item **ref)
   return init(ctx->priv_user, ctx->priv_host);
 }
 
+bool Item_func_session_user::fix_fields(THD *thd, Item **ref)
+{
+  if (thd->variables.old_behavior & OLD_MODE_SESSION_USER_IS_USER)
+    return Item_func_user::fix_fields(thd, ref);
+
+  if (Item_func_sysconst::fix_fields(thd, ref))
+    return TRUE;
+
+  return init(thd->main_security_ctx.priv_user, thd->main_security_ctx.priv_host);
+}
+
 bool Item_func_current_role::fix_fields(THD *thd, Item **ref)
 {
   if (Item_func_sysconst::fix_fields(thd, ref))
@@ -2522,7 +2749,7 @@ bool Item_func_current_role::fix_fields(THD *thd, Item **ref)
   if (ctx->priv_role[0])
   {
     if (str_value.copy(ctx->priv_role, strlen(ctx->priv_role),
-                       system_charset_info))
+                       collation.collation))
       return 1;
     str_value.mark_as_const();
     null_value= 0;
@@ -2534,7 +2761,7 @@ bool Item_func_current_role::fix_fields(THD *thd, Item **ref)
   return 0;
 }
 
-bool Item_func_soundex::fix_length_and_dec()
+bool Item_func_soundex::fix_length_and_dec(THD *thd)
 {
   uint32 char_length= args[0]->max_char_length();
   if (agg_arg_charsets_for_string_result(collation, args, 1))
@@ -2603,7 +2830,7 @@ String *Item_func_soundex::val_str(String *str)
   char *to= (char *) str->ptr();
   char *to_end= to + str->alloced_length();
   char *from= (char *) res->ptr(), *end= from + res->length();
-  
+
   for ( ; ; ) /* Skip pre-space */
   {
     if ((rc= cs->mb_wc(&wc, (uchar*) from, (uchar*) end)) <= 0)
@@ -2639,7 +2866,7 @@ String *Item_func_soundex::val_str(String *str)
       }
     }
   }
-  
+
   /*
      last_ch is now set to the first 'double-letter' check.
      loop on input letters until end of input
@@ -2660,7 +2887,7 @@ String *Item_func_soundex::val_str(String *str)
       if (!my_uni_isalpha(wc))
         continue;
     }
-    
+
     ch= get_scode(wc);
     if ((ch != '0') && (ch != last_ch)) // if not skipped or double
     {
@@ -2676,9 +2903,9 @@ String *Item_func_soundex::val_str(String *str)
       last_ch= ch;  // save code of last input letter
     }               // for next double-letter check
   }
-  
+
   /* Pad up to 4 characters with DIGIT ZERO, if the string is shorter */
-  if (nchars < 4) 
+  if (nchars < 4)
   {
     uint nbytes= (4 - nchars) * cs->mbminlen;
     cs->fill(to, nbytes, '0');
@@ -2704,7 +2931,7 @@ String *Item_func_soundex::val_str(String *str)
 const int FORMAT_MAX_DECIMALS= 38;
 
 
-bool Item_func_format::fix_length_and_dec()
+bool Item_func_format::fix_length_and_dec(THD *thd)
 {
   uint32 char_length= args[0]->type_handler()->Item_decimal_notation_int_digits(args[0]);
   uint dec= FORMAT_MAX_DECIMALS;
@@ -2766,7 +2993,11 @@ String *Item_func_format::val_str_ascii(String *str)
     return NULL;
   }
 
-  lc= locale ? locale : args[2]->locale_from_val_str();
+  if (!(lc= locale ? locale : args[2]->locale_from_val_str()))
+  {
+    null_value= 1;
+    return 0;
+  }
 
   dec= set_zone(dec, 0, FORMAT_MAX_DECIMALS);
   dec_length= dec ? dec+1 : 0;
@@ -2804,7 +3035,7 @@ String *Item_func_format::val_str_ascii(String *str)
     const char *src= str->ptr() + str_length - dec_length - 1;
     const char *src_begin= str->ptr() + sign_length;
     char *dst= buf + sizeof(buf);
-    
+
     /* Put the fractional part */
     if (dec)
     {
@@ -2812,7 +3043,7 @@ String *Item_func_format::val_str_ascii(String *str)
       *dst= lc->decimal_point;
       memcpy(dst + 1, src + 2, dec);
     }
-    
+
     /* Put the integer part with grouping */
     for (count= *grouping; src >= src_begin; count--)
     {
@@ -2831,10 +3062,10 @@ String *Item_func_format::val_str_ascii(String *str)
       DBUG_ASSERT(dst > buf);
       *--dst= *src--;
     }
-    
+
     if (sign_length) /* Put '-' */
       *--dst= *str->ptr();
-    
+
     /* Put the rest of the integer part without grouping */
     str->copy(dst, buf + sizeof(buf) - dst, &my_charset_latin1);
   }
@@ -2851,7 +3082,7 @@ String *Item_func_format::val_str_ascii(String *str)
 }
 
 
-bool Item_func_elt::fix_length_and_dec()
+bool Item_func_elt::fix_length_and_dec(THD *thd)
 {
   uint32 char_length= 0;
   decimals=0;
@@ -2913,13 +3144,17 @@ String *Item_func_elt::val_str(String *str)
 }
 
 
-bool Item_func_make_set::fix_length_and_dec()
+bool Item_func_make_set::fix_length_and_dec(THD *thd)
 {
   uint32 char_length= arg_count - 2; /* Separators */
 
   if (agg_arg_charsets_for_string_result(collation, args + 1, arg_count - 1))
     return TRUE;
-  
+
+  /* The result also contains the hard-coded ',' separator between items. */
+  if (arg_count > 2)
+    collation.repertoire|= MY_REPERTOIRE_ASCII_NOT_IDENT;
+
   for (uint i=1 ; i < arg_count ; i++)
     char_length+= args[i]->max_char_length();
   fix_char_length(char_length);
@@ -2947,32 +3182,32 @@ String *Item_func_make_set::val_str(String *str)
     if (bits & 1)
     {
       String *res= (*ptr)->val_str(str);
-      if (res)					// Skip nulls
+      if (res)                                  // Skip nulls
       {
-	if (!first_found)
-	{					// First argument
-	  first_found=1;
-	  if (res != str)
-	    result=res;				// Use original string
-	  else
-	  {
-	    if (tmp_str.copy(*res))		// Don't use 'str'
+        if (!first_found)
+        {                                       // First argument
+          first_found=1;
+          if (res->ptr() != str->ptr())
+            result=res;                         // Use original string
+          else
+          {
+            if (tmp_str.copy(*res))             // Don't use 'str'
               return make_empty_result(str);
-	    result= &tmp_str;
-	  }
-	}
-	else
-	{
-	  if (result != &tmp_str)
-	  {					// Copy data to tmp_str
-	    if (tmp_str.alloc(result->length()+res->length()+1) ||
-		tmp_str.copy(*result))
+            result= &tmp_str;
+          }
+        }
+        else
+        {
+          if (result != &tmp_str)
+          {                                     // Copy data to tmp_str
+            if (tmp_str.alloc(result->length()+res->length()+1) ||
+                tmp_str.copy(*result))
               return make_empty_result(str);
-	    result= &tmp_str;
-	  }
-	  if (tmp_str.append(STRING_WITH_LEN(","), &my_charset_bin) || tmp_str.append(*res))
+            result= &tmp_str;
+          }
+          if (tmp_str.append(STRING_WITH_LEN(","), &my_charset_bin) || tmp_str.append(*res))
             return make_empty_result(str);
-	}
+        }
       }
     }
   }
@@ -3076,7 +3311,7 @@ inline String* alloc_buffer(String *res,String *str,String *tmp_value,
 }
 
 
-bool Item_func_repeat::fix_length_and_dec()
+bool Item_func_repeat::fix_length_and_dec(THD *thd)
 {
   if (agg_arg_charsets_for_string_result(collation, args, 1))
     return TRUE;
@@ -3153,7 +3388,7 @@ err:
 }
 
 
-bool Item_func_space::fix_length_and_dec()
+bool Item_func_space::fix_length_and_dec(THD *thd)
 {
   collation.set(default_charset(), DERIVATION_COERCIBLE, MY_REPERTOIRE_ASCII);
   if (args[0]->can_eval_in_optimize())
@@ -3214,9 +3449,9 @@ err:
 }
 
 
-bool Item_func_binlog_gtid_pos::fix_length_and_dec()
+bool Item_func_binlog_gtid_pos::fix_length_and_dec(THD *thd)
 {
-  collation.set(system_charset_info);
+  collation.set(system_charset_info_for_i_s);
   max_length= MAX_BLOB_WIDTH;
   set_maybe_null();
   return FALSE;
@@ -3228,11 +3463,17 @@ String *Item_func_binlog_gtid_pos::val_str(String *str)
   DBUG_ASSERT(fixed());
 #ifndef HAVE_REPLICATION
   null_value= 0;
-  str->copy("", 0, system_charset_info);
+  str->copy("", 0, system_charset_info_for_i_s);
   return str;
 #else
   String name_str, *name;
   longlong pos;
+
+  if (opt_binlog_engine_hton)
+  {
+    my_error(ER_NOT_AVAILABLE_WITH_ENGINE_BINLOG, MYF(0), "BINLOG_GTID_POS()");
+    goto err;
+  }
 
   name= args[0]->val_str(&name_str);
   pos= args[1]->val_int();
@@ -3240,7 +3481,7 @@ String *Item_func_binlog_gtid_pos::val_str(String *str)
   if (args[0]->null_value || args[1]->null_value)
     goto err;
 
-  if (pos < 0 || pos > (longlong) UINT_MAX32)
+  if (pos < 0 || (ulonglong) pos > UINT_MAX32)
     goto err;
 
   if (gtid_state_from_binlog_pos(name->c_ptr_safe(), (uint32)pos, str))
@@ -3263,7 +3504,7 @@ static String *default_pad_str(String *pad_str, CHARSET_INFO *collation)
   return pad_str;
 }
 
-bool Item_func_pad::fix_length_and_dec()
+bool Item_func_pad::fix_length_and_dec(THD *thd)
 {
   if (arg_count == 3)
   {
@@ -3280,6 +3521,8 @@ bool Item_func_pad::fix_length_and_dec()
     if (agg_arg_charsets_for_string_result(collation, &args[0], 1, 1))
       return TRUE;
     default_pad_str(&pad_str, collation.collation);
+    /* The result also contains the default ' ' pad character. */
+    collation.repertoire|= MY_REPERTOIRE_ASCII_NOT_IDENT;
   }
 
   DBUG_ASSERT(collation.collation->mbmaxlen > 0);
@@ -3300,7 +3543,7 @@ bool Item_func_pad::fix_length_and_dec()
 /*
   PAD(expr,length,' ')
   removes argument's soft dependency on PAD_CHAR_TO_FULL_LENGTH if the result
-  is longer than the argument's maximim possible length.
+  is longer than the argument's maximum possible length.
 */
 Sql_mode_dependency Item_func_rpad::value_depends_on_sql_mode() const
 {
@@ -3333,7 +3576,7 @@ Sql_mode_dependency Item_func_rpad::value_depends_on_sql_mode() const
 String *Item_func_rpad::val_str(String *str)
 {
   DBUG_ASSERT(fixed());
-  uint32 res_byte_length,res_char_length,pad_char_length,pad_byte_length;
+  size_t res_byte_length,res_char_length,pad_char_length,pad_byte_length;
   char *to;
   const char *ptr_pad;
   /* must be longlong to avoid truncation */
@@ -3341,8 +3584,9 @@ String *Item_func_rpad::val_str(String *str)
   longlong byte_count;
   String *res= args[0]->val_str(str);
   String *rpad= arg_count == 2 ? &pad_str : args[2]->val_str(&pad_str);
+  CHARSET_INFO *cs= collation.collation;
 
-  if (!res || args[1]->null_value || !rpad || 
+  if (!res || args[1]->null_value || !rpad ||
       ((count < 0) && !args[1]->unsigned_flag))
     goto err;
 
@@ -3355,27 +3599,18 @@ String *Item_func_rpad::val_str(String *str)
   /* Set here so that rest of code sees out-of-bound value as such. */
   if ((ulonglong) count > INT_MAX32)
     count= INT_MAX32;
-  /*
-    There is one exception not handled (intentionally) by the character set
-    aggregation code. If one string is strong side and is binary, and
-    another one is weak side and is a multi-byte character string,
-    then we need to operate on the second string in terms on bytes when
-    calling ::numchars() and ::charpos(), rather than in terms of characters.
-    Lets substitute its character set to binary.
-  */
-  if (collation.collation == &my_charset_bin)
-  {
-    res->set_charset(&my_charset_bin);
-    rpad->set_charset(&my_charset_bin);
+
+  res_char_length= cs->numchars(res->ptr(), res->end());
+  if (count <= static_cast<longlong>(res_char_length))
+  {                                             // String to pad is big enough
+    size_t len= cs->charpos(res->ptr(), res->end(), (size_t) count);
+    res= copy_if_not_alloced(str, res, len);
+    res->length(len);                           // Shorten result if longer
+    res->set_charset(cs);
+    return res;
   }
 
-  if (count <= (res_char_length= res->numchars()))
-  {						// String to pad is big enough
-    res->length(res->charpos((int) count));	// Shorten result if longer
-    return (res);
-  }
-
-  byte_count= count * collation.collation->mbmaxlen;
+  byte_count= count * cs->mbmaxlen;
   {
     THD *thd= current_thd;
     if ((ulonglong) byte_count > thd->variables.max_allowed_packet)
@@ -3390,7 +3625,8 @@ String *Item_func_rpad::val_str(String *str)
 
   if (arg_count == 3)
   {
-    if (args[2]->null_value || !(pad_char_length= rpad->numchars()))
+    if (args[2]->null_value ||
+        !(pad_char_length= cs->numchars(rpad->ptr(), rpad->end())))
       goto err;
   }
   else
@@ -3411,12 +3647,13 @@ String *Item_func_rpad::val_str(String *str)
   }
   if (count)
   {
-    pad_byte_length= rpad->charpos((int) count);
+    pad_byte_length= cs->charpos(rpad->ptr(), rpad->end(), (size_t) count);
     memcpy(to,ptr_pad,(size_t) pad_byte_length);
     to+= pad_byte_length;
   }
   res->length((uint) (to- (char*) res->ptr()));
-  return (res);
+  res->set_charset(cs);
+  return res;
 
  err:
   null_value=1;
@@ -3427,16 +3664,17 @@ String *Item_func_rpad::val_str(String *str)
 String *Item_func_lpad::val_str(String *str)
 {
   DBUG_ASSERT(fixed());
-  uint32 res_char_length,pad_char_length;
+  size_t res_char_length,pad_char_length;
   /* must be longlong to avoid truncation */
   longlong count= args[1]->val_int();
   longlong byte_count;
   String *res= args[0]->val_str(&tmp_value);
   String *pad= arg_count == 2 ? &pad_str : args[2]->val_str(&pad_str);
+  CHARSET_INFO *cs= collation.collation;
 
-  if (!res || args[1]->null_value || !pad ||  
+  if (!res || args[1]->null_value || !pad ||
       ((count < 0) && !args[1]->unsigned_flag))
-    goto err;  
+    goto err;
 
   null_value=0;
 
@@ -3448,30 +3686,17 @@ String *Item_func_lpad::val_str(String *str)
   if ((ulonglong) count > INT_MAX32)
     count= INT_MAX32;
 
-  /*
-    There is one exception not handled (intentionally) by the character set
-    aggregation code. If one string is strong side and is binary, and
-    another one is weak side and is a multi-byte character string,
-    then we need to operate on the second string in terms on bytes when
-    calling ::numchars() and ::charpos(), rather than in terms of characters.
-    Lets substitute its character set to binary.
-  */
-  if (collation.collation == &my_charset_bin)
+  res_char_length= cs->numchars(res->ptr(), res->end());
+  if (count <= static_cast<longlong>(res_char_length))
   {
-    res->set_charset(&my_charset_bin);
-    pad->set_charset(&my_charset_bin);
-  }
-
-  res_char_length= res->numchars();
-
-  if (count <= res_char_length)
-  {
-    res->length(res->charpos((int) count));
+    size_t len= cs->charpos(res->ptr(), res->end(), (size_t) count);
+    res= copy_if_not_alloced(str, res, len);
+    res->length(len);
+    res->set_charset(cs);
     return res;
   }
-  
-  byte_count= count * collation.collation->mbmaxlen;
-  
+
+  byte_count= count * cs->mbmaxlen;
   {
     THD *thd= current_thd;
     if ((ulonglong) byte_count > thd->variables.max_allowed_packet)
@@ -3489,22 +3714,24 @@ String *Item_func_lpad::val_str(String *str)
 
   if (arg_count == 3)
   {
-    if (args[2]->null_value || !(pad_char_length= pad->numchars()))
+    if (args[2]->null_value ||
+        !(pad_char_length= cs->numchars(pad->ptr(), pad->end())))
       goto err;
   }
   else
     pad_char_length= 1; // Implicit space
-  
+
   str->length(0);
-  str->set_charset(collation.collation);
+  str->set_charset(cs);
   count-= res_char_length;
-  while (count >= pad_char_length)
+  while (count >= static_cast<longlong>(pad_char_length))
   {
     str->append(*pad);
     count-= pad_char_length;
   }
   if (count > 0)
-    str->append(pad->ptr(), pad->charpos((int) count), collation.collation);
+    str->append(pad->ptr(), cs->charpos(pad->ptr(), pad->end(), (size_t) count),
+                cs);
 
   str->append(*res);
   null_value= 0;
@@ -3529,8 +3756,8 @@ String *Item_func_conv::val_str(String *str)
   // Note that abs(INT_MIN) is undefined.
   if (args[0]->null_value || args[1]->null_value || args[2]->null_value ||
       from_base == INT_MIN || to_base == INT_MIN ||
-      abs(to_base) > 36 || abs(to_base) < 2 ||
-      abs(from_base) > 36 || abs(from_base) < 2 || !(res->length()))
+      abs(to_base) > 62 || abs(to_base) < 2 ||
+      abs(from_base) > 62 || abs(from_base) < 2 || !(res->length()))
   {
     null_value= 1;
     return NULL;
@@ -3538,12 +3765,12 @@ String *Item_func_conv::val_str(String *str)
   null_value= 0;
   unsigned_flag= !(from_base < 0);
 
-  if (args[0]->field_type() == MYSQL_TYPE_BIT) 
+  if (args[0]->field_type() == MYSQL_TYPE_BIT)
   {
-    /* 
+    /*
      Special case: The string representation of BIT doesn't resemble the
      decimal representation, so we shouldn't change it to string and then to
-     decimal. 
+     decimal.
     */
     dec= args[0]->val_int();
   }
@@ -3606,9 +3833,11 @@ String *Item_func_conv_charset::val_str(String *str)
     0 : str;
 }
 
-bool Item_func_conv_charset::fix_length_and_dec()
+bool Item_func_conv_charset::fix_length_and_dec(THD *thd)
 {
-  DBUG_ASSERT(collation.derivation == DERIVATION_IMPLICIT);
+  DBUG_ASSERT(collation.derivation == DERIVATION_CAST ||
+              (collation.derivation == DERIVATION_IMPLICIT &&
+               collation.collation == &my_charset_bin));
   fix_char_length(args[0]->max_char_length());
   return FALSE;
 }
@@ -3628,33 +3857,54 @@ String *Item_func_set_collation::val_str(String *str)
   str=args[0]->val_str(str);
   if ((null_value=args[0]->null_value))
     return 0;
+  /*
+    Let SCS be the character set of the source - args[0].
+    Let TCS be the character set of the target - i.e. the character set
+    of the collation specified in the COLLATE clause.
+
+    It's OK to return SQL NULL if SCS is not equal to TCS.
+    This is possible on the explicit NULL or expressions derived from
+    the explicit NULL:
+      SELECT NULL COLLATE utf8mb4_general_ci;
+      SELECT COALESCE(NULL) COLLATE utf8mb4_general_ci;
+
+    But for a non-NULL result SCS and TCS must be compatible:
+    1. Either SCS==TCS
+    2. Or SCS can be reinterpreted to TCS.
+       This scenario is possible when args[0] is numeric and TCS->mbmaxlen==1.
+
+    If SCS and TCS are not compatible here, then something went wrong during
+    fix_fields(), e.g. an Item_func_conv_charset was not added two wrap args[0].
+  */
+  DBUG_ASSERT(my_charset_same(args[0]->collation.collation,
+                              collation.collation) ||
+              (args[0]->collation.
+                 repertoire_is_subset_of(MY_REPERTOIRE_ASCII) &&
+               !(collation.collation->state & MY_CS_NONASCII)));
   str->set_charset(collation.collation);
   return str;
 }
 
-bool Item_func_set_collation::fix_length_and_dec()
+bool Item_func_set_collation::fix_length_and_dec(THD *thd)
 {
-  if (agg_arg_charsets_for_string_result(collation, args, 1))
+  if (agg_arg_charsets_for_string_result(collation, args, 1) ||
+      collation.merge_collation(thd, thd->variables.character_set_collations,
+                                m_set_collation,
+                                args[0]->collation.repertoire,
+                                with_param() &&
+                                thd->lex->is_ps_or_view_context_analysis()))
     return true;
-  if (!my_charset_same(collation.collation, m_set_collation))
-  {
-    my_error(ER_COLLATION_CHARSET_MISMATCH, MYF(0),
-             m_set_collation->coll_name.str,
-             collation.collation->cs_name.str);
-    return TRUE;
-  }
-  collation.set(m_set_collation, DERIVATION_EXPLICIT,
-                args[0]->collation.repertoire);
   ulonglong max_char_length= (ulonglong) args[0]->max_char_length();
-  fix_char_length_ulonglong(max_char_length * collation.collation->mbmaxlen);
+  fix_char_length_ulonglong(max_char_length);
 
   return FALSE;
 }
 
 
-bool Item_func_set_collation::eq(const Item *item, bool binary_cmp) const
+bool Item_func_set_collation::eq(const Item *item,
+                                 const Eq_config &config) const
 {
-  return Item_func::eq(item, binary_cmp) &&
+  return Item_func::eq(item, config) &&
          collation.collation == item->collation.collation;
 }
 
@@ -3663,7 +3913,7 @@ void Item_func_set_collation::print(String *str, enum_query_type query_type)
 {
   args[0]->print_parenthesised(str, query_type, precedence());
   str->append(STRING_WITH_LEN(" collate "));
-  str->append(m_set_collation->coll_name);
+  str->append(m_set_collation.collation_name_for_show());
 }
 
 String *Item_func_charset::val_str(String *str)
@@ -3681,7 +3931,7 @@ String *Item_func_collation::val_str(String *str)
 {
   DBUG_ASSERT(fixed());
   uint dummy_errors;
-  CHARSET_INFO *cs= args[0]->charset_for_protocol(); 
+  CHARSET_INFO *cs= args[0]->charset_for_protocol();
 
   null_value= 0;
   str->copy(cs->coll_name.str, cs->coll_name.length, &my_charset_latin1,
@@ -3690,12 +3940,12 @@ String *Item_func_collation::val_str(String *str)
 }
 
 
-bool Item_func_weight_string::fix_length_and_dec()
+bool Item_func_weight_string::fix_length_and_dec(THD *thd)
 {
   CHARSET_INFO *cs= args[0]->collation.collation;
   collation.set(&my_charset_bin, args[0]->collation.derivation);
-  weigth_flags= my_strxfrm_flag_normalize(weigth_flags, cs->levels_for_order);
-  /* 
+  weigth_flags= my_strxfrm_flag_normalize(cs, weigth_flags);
+  /*
     Use result_length if it was given explicitly in constructor,
     otherwise calculate max_length using argument's max_length
     and "nweights".
@@ -3704,7 +3954,8 @@ bool Item_func_weight_string::fix_length_and_dec()
   {
     size_t char_length;
     char_length= ((cs->state & MY_CS_STRNXFRM_BAD_NWEIGHTS) || !nweights) ?
-                 args[0]->max_char_length() : nweights * cs->levels_for_order;
+                 args[0]->max_char_length() : nweights *
+                 my_count_bits_uint32(cs->levels_for_order);
     max_length= (uint32) cs->strnxfrmlen(char_length * cs->mbmaxlen);
   }
   set_maybe_null();
@@ -3723,7 +3974,7 @@ String *Item_func_weight_string::val_str(String *str)
   if (args[0]->result_type() != STRING_RESULT ||
       !(res= args[0]->val_str(&tmp_value)))
     goto nl;
-  
+
   /*
     Use result_length if it was given in constructor
     explicitly, otherwise calculate result length
@@ -3745,7 +3996,7 @@ String *Item_func_weight_string::val_str(String *str)
       /*
         If we don't need to pad the result with spaces, then it should be
         OK to calculate character length of the argument approximately:
-        "res->length() / cs->mbminlen" can return a number that is 
+        "res->length() / cs->mbminlen" can return a number that is
         bigger than the real number of characters in the string, so
         we'll allocate a little bit more memory but avoid calling
         the slow res->numchars().
@@ -3778,7 +4029,7 @@ String *Item_func_weight_string::val_str(String *str)
   frm_length= cs->strnxfrm((char*) str->ptr(), tmp_length,
                            nweights ? nweights : (uint) tmp_length,
                            res->ptr(), res->length(),
-                           weigth_flags);
+                           weigth_flags).m_result_length;
   DBUG_ASSERT(frm_length <= tmp_length);
 
   str->set_charset(&my_charset_bin);
@@ -3961,7 +4212,7 @@ String *Item_load_file::val_str(String *str)
     goto err;
 
   (void) fn_format(path, file_name->c_ptr_safe(), mysql_real_data_home, "",
-		   MY_RELATIVE_PATH | MY_UNPACK_FILENAME);
+                   MY_RETURN_REAL_PATH | MY_UNPACK_FILENAME);
 
   /* Read only allowed from within dir specified by secure_file_priv */
   if (!is_secure_file_path(path))
@@ -3991,7 +4242,7 @@ String *Item_load_file::val_str(String *str)
   if (tmp_value.alloc((ulong)file_size))
     goto err;
   if ((file= mysql_file_open(key_file_loadfile,
-                             file_name->ptr(), O_RDONLY, MYF(0))) < 0)
+                             path, O_RDONLY, MYF(MY_NOSYMLINKS))) < 0)
     goto err;
   if (mysql_file_read(file, (uchar*) tmp_value.ptr(), (size_t)stat_info.st_size,
                       MYF(MY_NABP)))
@@ -4096,7 +4347,7 @@ String* Item_func_export_set::val_str(String* str)
   return str;
 }
 
-bool Item_func_export_set::fix_length_and_dec()
+bool Item_func_export_set::fix_length_and_dec(THD *thd)
 {
   uint32 length= MY_MAX(args[1]->max_char_length(), args[2]->max_char_length());
   uint32 sep_length= (arg_count > 3 ? args[3]->max_char_length() : 1);
@@ -4104,6 +4355,11 @@ bool Item_func_export_set::fix_length_and_dec()
   if (agg_arg_charsets_for_string_result(collation,
                                          args + 1, MY_MIN(4, arg_count) - 1))
     return TRUE;
+
+  /* With no separator argument, the result contains the hard-coded ','. */
+  if (arg_count < 4)
+    collation.repertoire|= MY_REPERTOIRE_ASCII_NOT_IDENT;
+
   fix_char_length(length * 64 + sep_length * 63);
   return FALSE;
 }
@@ -4303,7 +4559,7 @@ longlong Item_func_uncompressed_length::val_int()
     5 bytes long.
     res->c_ptr() is not used because:
       - we do not need \0 terminated string to get first 4 bytes
-      - c_ptr() tests simbol after string end (uninitialized memory) which
+      - c_ptr() tests symbol after string end (uninitialized memory) which
         confuse valgrind
   */
   return uint4korr(res->ptr()) & 0x3FFFFFFF;
@@ -4312,14 +4568,77 @@ longlong Item_func_uncompressed_length::val_int()
 longlong Item_func_crc32::val_int()
 {
   DBUG_ASSERT(fixed());
-  String *res=args[0]->val_str(&value);
+  DBUG_ASSERT(arg_count == 1 || arg_count == 2);
+  String *res;
+  longlong crc;
+  if (arg_count > 1)
+  {
+    crc= args[0]->val_int();
+    null_value= args[0]->null_value;
+    if (null_value)
+      return 0;
+    res= args[1]->val_str(&value);
+  }
+  else
+  {
+    crc= 0;
+    null_value= 0;
+    res= args[0]->val_str(&value);
+  }
+
   if (!res)
   {
     null_value=1;
     return 0; /* purecov: inspected */
   }
-  null_value=0;
-  return (longlong) my_checksum(0L, (uchar*)res->ptr(), res->length());
+
+  return static_cast<longlong>
+    (ulonglong{crc_func(uint32_t(crc), res->ptr(), res->length())});
+}
+
+static bool check_xxh_arg_type(Item *arg, const LEX_CSTRING &func_name)
+{
+  const Type_handler *handler= arg->type_handler();
+  if (handler == &type_handler_null ||
+      dynamic_cast<const Type_handler_longstr *>(handler) != nullptr)
+    return false;
+
+  my_error(ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION, MYF(0),
+           handler->name().ptr(), func_name.str);
+  return true;
+}
+
+
+bool Item_func_xxh32::check_arguments() const
+{
+  return check_xxh_arg_type(args[0], func_name_cstring());
+}
+
+longlong Item_func_xxh32::val_int()
+{
+  DBUG_ASSERT(fixed());
+  DBUG_ASSERT(arg_count == 1);
+
+  Hasher hasher(my_hasher_xxh32());
+  args[0]->hash_val_str(&hasher, &buffer);
+  ulonglong h= hasher.finalize();
+  return (null_value= args[0]->null_value) ? 0 : static_cast<longlong>(h);
+}
+
+bool Item_func_xxh3::check_arguments() const
+{
+  return check_xxh_arg_type(args[0], func_name_cstring());
+}
+
+longlong Item_func_xxh3::val_int()
+{
+  DBUG_ASSERT(fixed());
+  DBUG_ASSERT(arg_count == 1);
+
+  Hasher hasher(my_hasher_xxh3());
+  args[0]->hash_val_str(&hasher, &buffer);
+  ulonglong h= hasher.finalize();
+  return (null_value= args[0]->null_value) ? 0 : static_cast<longlong>(h);
 }
 
 #ifdef HAVE_COMPRESS
@@ -4354,7 +4673,7 @@ String *Item_func_compress::val_str(String *str)
   new_size= res->length() + res->length() / 5 + 12;
 
   // Check new_size overflow: new_size <= res->length()
-  if (((uint32) (new_size+5) <= res->length()) || 
+  if (((uint32) (new_size+5) <= res->length()) ||
       str->alloc((uint32) new_size + 4 + 1))
   {
     null_value= 1;
@@ -4452,26 +4771,6 @@ err:
 #endif
 
 
-String *Item_func_uuid::val_str(String *str)
-{
-  DBUG_ASSERT(fixed());
-  uchar guid[MY_UUID_SIZE];
-  size_t length= (without_separators ?
-                  MY_UUID_ORACLE_STRING_LENGTH :
-                  MY_UUID_STRING_LENGTH);
-
-  str->alloc(length+1);
-  str->length(length);
-  str->set_charset(system_charset_info);
-  my_uuid(guid);
-  if (without_separators)
-    my_uuid2str_oracle(guid, (char *)str->ptr());
-  else
-    my_uuid2str(guid, (char *)str->ptr());
-  return str;
-}
-
-
 Item_func_dyncol_create::Item_func_dyncol_create(THD *thd, List<Item> &args,
                                                  DYNCALL_CREATE_DEF *dfs):
   Item_str_func(thd, args), defs(dfs), vals(0), keys_num(NULL), keys_str(NULL),
@@ -4511,7 +4810,7 @@ bool Item_func_dyncol_create::fix_fields(THD *thd, Item **ref)
 }
 
 
-bool Item_func_dyncol_create::fix_length_and_dec()
+bool Item_func_dyncol_create::fix_length_and_dec(THD *thd)
 {
   max_length= MAX_BLOB_WIDTH;
   set_maybe_null();
@@ -4522,8 +4821,8 @@ bool Item_func_dyncol_create::fix_length_and_dec()
 
 bool Item_func_dyncol_create::prepare_arguments(THD *thd, bool force_names_arg)
 {
-  char buff[STRING_BUFFER_USUAL_SIZE];
-  String *res, tmp(buff, sizeof(buff), &my_charset_bin);
+  StringBuffer<STRING_BUFFER_USUAL_SIZE> tmp;
+  String *res;
   uint column_count= (arg_count / 2);
   uint i;
   my_decimal dtmp, *dres;
@@ -4576,7 +4875,7 @@ bool Item_func_dyncol_create::prepare_arguments(THD *thd, bool force_names_arg)
         {
           uint strlen= res->length() * DYNCOL_UTF->mbmaxlen + 1;
           uint dummy_errors;
-          if (char *str= (char *) thd->alloc(strlen))
+          if (char *str= thd->alloc(strlen))
           {
             keys_str[i].length=
               copy_and_convert(str, strlen, DYNCOL_UTF,
@@ -4915,7 +5214,7 @@ bool Item_dyncol_get::get_dyn_value(THD *thd, DYNAMIC_COLUMN_VALUE *val,
     {
       uint strlen= nm->length() * DYNCOL_UTF->mbmaxlen + 1;
       uint dummy_errors;
-      buf.str= (char *) thd->alloc(strlen);
+      buf.str= thd->alloc(strlen);
       if (buf.str)
       {
         buf.length=
@@ -4962,8 +5261,7 @@ bool Item_dyncol_get::get_dyn_value(THD *thd, DYNAMIC_COLUMN_VALUE *val,
 String *Item_dyncol_get::val_str(String *str_result)
 {
   DYNAMIC_COLUMN_VALUE val;
-  char buff[STRING_BUFFER_USUAL_SIZE];
-  String tmp(buff, sizeof(buff), &my_charset_bin);
+  StringBuffer<STRING_BUFFER_USUAL_SIZE> tmp;
 
   if (get_dyn_value(current_thd, &val, &tmp))
     return NULL;
@@ -5049,8 +5347,7 @@ longlong Item_dyncol_get::val_int()
 {
   THD *thd= current_thd;
   DYNAMIC_COLUMN_VALUE val;
-  char buff[STRING_BUFFER_USUAL_SIZE];
-  String tmp(buff, sizeof(buff), &my_charset_bin);
+  StringBuffer<STRING_BUFFER_USUAL_SIZE> tmp;
 
   if (get_dyn_value(thd, &val, &tmp))
     return 0;
@@ -5115,8 +5412,7 @@ double Item_dyncol_get::val_real()
 {
   THD *thd= current_thd;
   DYNAMIC_COLUMN_VALUE val;
-  char buff[STRING_BUFFER_USUAL_SIZE];
-  String tmp(buff, sizeof(buff), &my_charset_bin);
+  StringBuffer<STRING_BUFFER_USUAL_SIZE> tmp;
 
   if (get_dyn_value(thd, &val, &tmp))
     return 0.0;
@@ -5174,8 +5470,7 @@ my_decimal *Item_dyncol_get::val_decimal(my_decimal *decimal_value)
 {
   THD *thd= current_thd;
   DYNAMIC_COLUMN_VALUE val;
-  char buff[STRING_BUFFER_USUAL_SIZE];
-  String tmp(buff, sizeof(buff), &my_charset_bin);
+  StringBuffer<STRING_BUFFER_USUAL_SIZE> tmp;
 
   if (get_dyn_value(thd, &val, &tmp))
     return NULL;
@@ -5232,8 +5527,7 @@ null:
 bool Item_dyncol_get::get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t fuzzydate)
 {
   DYNAMIC_COLUMN_VALUE val;
-  char buff[STRING_BUFFER_USUAL_SIZE];
-  String tmp(buff, sizeof(buff), &my_charset_bin);
+  StringBuffer<STRING_BUFFER_USUAL_SIZE> tmp;
   bool signed_value= 0;
 
   if (get_dyn_value(current_thd, &val, &tmp))
@@ -5366,7 +5660,7 @@ Item_temptable_rowid::Item_temptable_rowid(TABLE *table_arg)
   max_length= table->file->ref_length;
 }
 
-bool Item_temptable_rowid::fix_length_and_dec()
+bool Item_temptable_rowid::fix_length_and_dec(THD *thd)
 {
   used_tables_cache= table->map;
   const_item_cache= false;
@@ -5379,6 +5673,436 @@ String *Item_temptable_rowid::val_str(String *str)
     table->file->position(table->record[0]);
   str_value.set((char*)(table->file->ref), max_length, &my_charset_bin);
   return &str_value;
+}
+
+/**
+  Helper routine to encode length prefix
+  in natsort_encode_numeric_string().
+
+  The idea is so that bigger input numbers correspond
+  lexicographically bigger output strings.
+
+  Note, that in real use the number would typically
+  small, as it only computes variable *length prefixes*.
+
+  @param[in] n - the number
+  @param[in] s - output string
+
+  @return - length of encoding
+
+  Here is how encoding works
+
+  - n is from 0 to 8
+   Output string calculated as '0'+n (range '0' - '8')
+
+  - n is from 9 to 17
+    Output calculated as concat('9', '0' + n -9)'
+    Output range: '90'-'98'
+
+   -n is from 18 to 26
+    Output calculated as concat('99', '0' + n -18)'
+    Output range '990'-'998'
+
+  - n is from 27 to SIZE_T_MAX
+    Output starts with '999',
+    then log10(n) is encoded as 2-digit decimal number
+    then the number itself is added.
+    Example : for 28 key is concat('999', '01' , '28')
+    i.e '9990128'
+
+    Key length is 5 + ceil(log10(n))
+
+   Output range is
+     (64bit)'9990128' - '9991918446744073709551615'
+     (32bit)'9990128' - '999094294967295'
+*/
+
+/* Largest length of encoded string.*/
+static size_t natsort_encode_length_max(size_t n)
+{
+  return (n < 27) ? n/9+1 : 26;
+}
+
+static void natsort_encode_length(size_t n, String* out)
+{
+  if (n < 27)
+  {
+    if (n >= 9)
+      out->fill(out->length() + n/9,'9');
+    out->append(char(n % 9 + '0'));
+    return;
+  }
+
+  size_t log10n= 0;
+  for (size_t tmp= n / 10; tmp; tmp/= 10)
+    log10n++;
+  out->fill(out->length() + 3, '9');
+  out->append('0' + (char) (log10n / 10));
+  out->append('0' + (char) (log10n % 10));
+  out->append_ulonglong(n);
+}
+
+enum class NATSORT_ERR
+{
+  SUCCESS= 0,
+  KEY_TOO_LARGE= 1,
+  ALLOC_ERROR= 2
+};
+
+/*
+   Encode numeric string for natural sorting.
+
+   @param[in] in - start of the numeric string
+   skipping leading zeros
+
+   @param[in] n_digits - length of the string,
+   in characters, not counting leading zeros.
+
+   @param[out] out - String to write to. The string should
+   have enough preallocated space to fit the encoded key.
+
+   @return
+     NATSORT_ERR::SUCCESS  - success
+     NATSORT_ERR::KEY_TOO_LARGE  - out string does not have enough
+     space left to accomodate the key.
+
+
+   The resulting encoding of the numeric string is then
+
+   CONCAT(natsort_encode_length(n_digits), in)
+*/
+static NATSORT_ERR natsort_encode_numeric_string(const char *in,
+                                                 size_t n_digits,
+                                                 String *out)
+{
+  DBUG_ASSERT(in);
+  DBUG_ASSERT(n_digits);
+
+  if (out->length() + natsort_encode_length_max(n_digits - 1) + n_digits >
+      out->alloced_length())
+    return NATSORT_ERR::KEY_TOO_LARGE;
+
+  natsort_encode_length(n_digits - 1, out);
+  out->append(in, n_digits);
+  return NATSORT_ERR::SUCCESS;
+}
+
+/*
+  Calculate max size of the natsort key.
+
+  A digit in string expands to 2 chars  length_prefix , and  the digit
+
+  With even length L=2N, the largest key corresponds to input string
+  in form REPEAT(<digit><letter>,N) and the length of a key is
+  2N + N = 3N
+
+  With odd input length L=2N+1, largest key is built by appending
+  a digit at the end, with key length 3N+2
+
+*/
+static size_t natsort_max_key_size(size_t input_size)
+{
+  return input_size + (input_size + 1)/2 ;
+}
+
+/**
+  Convert a string to natural sort key.
+  @param[in]   in - input string
+  @param[out]  out - output string
+  @param[in]   max_key_size - the maximum size of the output
+               key, in bytes.
+  @return NATSORT_ERR::SUCCESS - successful completion
+          NATSORT_ERR::ALLOC_ERROR - memory allocation error
+          NATSORT_ERR::KEY_TOO_LARGE - resulting key would exceed max_key_size
+*/
+static NATSORT_ERR to_natsort_key(const String *in, String *out,
+                                  size_t max_key_size)
+{
+  size_t n_digits= 0;
+  size_t n_lead_zeros= 0;
+  size_t num_start= 0;
+  size_t reserve_length= std::min(
+      natsort_max_key_size(in->length()) + MAX_BIGINT_WIDTH + 2, max_key_size);
+
+  out->length(0);
+  out->set_charset(in->charset());
+
+  if (out->alloc((uint32) reserve_length))
+    return NATSORT_ERR::ALLOC_ERROR;
+
+  for (size_t pos= 0;; pos++)
+  {
+    char c= pos < in->length() ? (*in)[pos] : 0;
+    bool is_digit= (c >= '0' && c <= '9');
+    if (!is_digit && (n_digits || n_lead_zeros))
+    {
+      /* Handle end of digits run.*/
+      if (!n_digits)
+      {
+        /*We only have zeros.*/
+        n_lead_zeros--;
+        num_start= pos - 1;
+        n_digits= 1;
+      }
+      NATSORT_ERR err= natsort_encode_numeric_string(
+          in->ptr() + num_start, n_digits, out);
+      if (err != NATSORT_ERR::SUCCESS)
+        return err;
+
+      /* Reset state.*/
+      n_digits= 0;
+      num_start= size_t(-1);
+      n_lead_zeros= 0;
+    }
+
+    if (pos == in->length())
+      break;
+
+    if (!is_digit)
+    {
+      if (out->length() == max_key_size)
+        return NATSORT_ERR::KEY_TOO_LARGE;
+      out->append(c);
+    }
+    else if (c == '0' && !n_digits)
+      n_lead_zeros++;
+    else if (!n_digits++)
+      num_start= pos;
+  }
+  return NATSORT_ERR::SUCCESS;
+}
+
+String *Item_func_natural_sort_key::val_str(String *out)
+{
+  String *in= args[0]->val_str();
+  if (args[0]->null_value || !in)
+  {
+    null_value= true;
+    return nullptr;
+  }
+  NATSORT_ERR err= NATSORT_ERR::SUCCESS;
+  CHARSET_INFO *cs= in->charset();
+  ulong max_allowed_packet= current_thd->variables.max_allowed_packet;
+  uint errs;
+  String tmp;
+  /*
+    to_natsort_key() only support charsets where digits are represented by
+    a single byte in range 0x30-0x39. Almost everything is OK, just utf16/32
+    won't do. Full ASCII compatibility is not required, so that SJIS and SWE7
+    are fine.
+  */
+  if (cs->mbminlen != 1)
+  {
+    if (tmp.copy(in, &my_charset_utf8mb4_bin, &errs))
+      goto error_exit;
+    in= &tmp;
+  }
+
+  err= to_natsort_key(in, out, max_allowed_packet / cs->mbminlen);
+
+  if (err != NATSORT_ERR::SUCCESS)
+  {
+    if (err == NATSORT_ERR::KEY_TOO_LARGE)
+    {
+      push_warning_printf(current_thd, Sql_condition::WARN_LEVEL_WARN,
+                          ER_WARN_ALLOWED_PACKET_OVERFLOWED,
+                          ER(ER_WARN_ALLOWED_PACKET_OVERFLOWED), func_name(),
+                          max_allowed_packet);
+    }
+    goto error_exit;
+  }
+
+  if (cs->mbminlen != 1)
+  {
+    /* output string is now utf8, convert to input charset.*/
+    if (tmp.copy(out, cs, &errs) || out->copy(tmp))
+      goto error_exit;
+  }
+  null_value= false;
+  return out;
+
+error_exit:
+  null_value= true;
+  return nullptr;
+}
+
+bool Item_func_natural_sort_key::fix_length_and_dec(THD *thd)
+{
+  if (agg_arg_charsets_for_string_result(collation, args, 1))
+    return true;
+  DBUG_ASSERT(collation.collation != NULL);
+  uint32 max_char_len=
+      (uint32) natsort_max_key_size(args[0]->max_char_length());
+  fix_char_length(max_char_len);
+
+  set_maybe_null(args[0]->maybe_null() ||
+                 max_char_len * collation.collation->mbmaxlen >
+                     current_thd->variables.max_allowed_packet);
+  return false;
+}
+
+/**
+  Disable use in stored virtual functions. Temporarily(?), until
+  the encoding is stable.
+*/
+bool Item_func_natural_sort_key::check_vcol_func_processor(void *arg)
+{
+  return mark_unsupported_function(func_name(), "()", arg,
+                                   VCOL_NON_DETERMINISTIC);
+}
+
+
+String *Item_func_format_pico_time::val_str_ascii(String *)
+{
+  double time_val= args[0]->val_real();
+
+  null_value= args[0]->null_value;
+  if (null_value)
+    return 0;
+
+  constexpr ulonglong nano{1000};
+  constexpr ulonglong micro{1000 * nano};
+  constexpr ulonglong milli{1000 * micro};
+  constexpr ulonglong sec{1000 * milli};
+  constexpr ulonglong min{60 * sec};
+  constexpr ulonglong hour{60 * min};
+  constexpr ulonglong day{24 * hour};
+
+  double time_abs= fabs(time_val);
+
+  ulonglong divisor;
+  size_t len;
+  const char *unit;
+
+  /* SI-approved time units. */
+  if (time_abs >= day)
+  {
+    divisor= day;
+    unit= "d";
+  }
+  else if (time_abs >= hour)
+  {
+    divisor= hour;
+    unit= "h";
+  }
+  else if (time_abs >= min)
+  {
+    divisor= min;
+    unit= "min";
+  }
+  else if (time_abs >= sec)
+  {
+    divisor= sec;
+    unit= "s";
+  }
+  else if (time_abs >= milli)
+  {
+    divisor= milli;
+    unit= "ms";
+  }
+  else if (time_abs >= micro)
+  {
+    divisor= micro;
+    unit= "us";
+  }
+  else if (time_abs >= nano)
+  {
+    divisor= nano;
+    unit= "ns";
+  }
+  else
+  {
+    divisor= 1;
+    unit= "ps";
+  }
+
+  if (divisor == 1)
+    len= my_snprintf(m_value_buffer, sizeof(m_value_buffer), "%3d %s", (int)time_val, unit);
+  else
+  {
+    double value= time_val / divisor;
+    if (fabs(value) >= 100000.0)
+      len= snprintf(m_value_buffer, sizeof(m_value_buffer), "%4.2e %s", value, unit);
+    else
+      len= my_snprintf(m_value_buffer, sizeof(m_value_buffer), "%4.2f %s", value, unit);
+  }
+  m_value.length(len);
+  return &m_value;
+}
+
+
+String *Item_func_format_bytes::val_str_ascii(String *)
+{
+  double bytes= args[0]->val_real();
+
+  null_value = args[0]->null_value;
+  if (null_value)
+    return 0;
+
+  /*
+    snprintf below uses %4.2f, so 1023.99 MiB should be shown as 1.00 GiB
+  */
+  double bytes_abs= fabs(bytes)/1023.995*1024;
+
+  constexpr uint64_t kib{1024};
+  constexpr uint64_t mib{1024 * kib};
+  constexpr uint64_t gib{1024 * mib};
+  constexpr uint64_t tib{1024 * gib};
+  constexpr uint64_t pib{1024 * tib};
+  constexpr uint64_t eib{1024 * pib};
+
+  uint64_t divisor;
+  size_t len;
+  const char *unit;
+
+  if (bytes_abs >= eib)
+  {
+    divisor= eib;
+    unit= "EiB";
+  }
+  else if (bytes_abs >= pib)
+  {
+    divisor= pib;
+    unit= "PiB";
+  }
+  else if (bytes_abs >= tib)
+  {
+    divisor= tib;
+    unit= "TiB";
+  }
+  else if (bytes_abs >= gib)
+  {
+    divisor= gib;
+    unit= "GiB";
+  }
+  else if (bytes_abs >= mib)
+  {
+    divisor= mib;
+    unit= "MiB";
+  }
+  else if (bytes_abs >= kib)
+  {
+    divisor= kib;
+    unit= "KiB";
+  }
+  else
+  {
+    divisor= 1;
+    unit= "bytes";
+  }
+
+  if (divisor == 1)
+    len= snprintf(m_value_buffer, sizeof(m_value_buffer), "%4d %s", (int)bytes, unit);
+  else
+  {
+    double value= bytes / divisor;
+    if (fabs(value) >= 100000.0)
+      len= snprintf(m_value_buffer, sizeof(m_value_buffer), "%4.2e %s", value, unit);
+    else
+      len= snprintf(m_value_buffer, sizeof(m_value_buffer), "%4.2f %s", value, unit);
+  }
+  m_value.length(len);
+  return &m_value;
 }
 
 #ifdef WITH_WSREP
@@ -5396,7 +6120,7 @@ String *Item_func_wsrep_last_written_gtid::val_str_ascii(String *str)
     return 0;
   }
 
-  ssize_t gtid_len= my_snprintf((char*)gtid_str.ptr(), 
+  ssize_t gtid_len= my_snprintf((char*)gtid_str.ptr(),
                                 WSREP_MAX_WSREP_SERVER_GTID_STR_LEN+1,
                                 "%u-%u-%llu", wsrep_gtid_server.domain_id,
                                 wsrep_gtid_server.server_id,
@@ -5420,7 +6144,7 @@ String *Item_func_wsrep_last_seen_gtid::val_str_ascii(String *str)
     null_value= TRUE;
     return 0;
   }
-  ssize_t gtid_len= my_snprintf((char*)gtid_str.ptr(), 
+  ssize_t gtid_len= my_snprintf((char*)gtid_str.ptr(),
                                 WSREP_MAX_WSREP_SERVER_GTID_STR_LEN+1,
                                 "%u-%u-%llu", wsrep_gtid_server.domain_id,
                                 wsrep_gtid_server.server_id,
@@ -5484,7 +6208,7 @@ longlong Item_func_wsrep_sync_wait_upto::val_int()
     }
   }
   else
-  { 
+  {
     my_error(ER_WRONG_ARGUMENTS, MYF(0), func_name());
     null_value= TRUE;
     ret= 0;
@@ -5494,3 +6218,20 @@ longlong Item_func_wsrep_sync_wait_upto::val_int()
 }
 
 #endif /* WITH_WSREP */
+
+
+String *Item_func_current_path::val_str(String *str)
+{
+  DBUG_ASSERT(fixed());
+  THD *thd= current_thd;
+
+  auto length= thd->variables.path.text_format_nbytes_needed();
+  if (str->realloc(length))
+    return NULL;
+
+  length= thd->variables.path.print(&(*str)[0], str->alloced_length());
+  str->length(length);
+
+  null_value= 0;
+  return str;
+}

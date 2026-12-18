@@ -23,6 +23,15 @@
 
 struct slave_connection_state;
 
+/**
+  Whether to log a warning once about an unfit
+  @ref slave_connections_needed_for_purge upon @ref COM_REGISTER_SLAVE
+  * Starts as `true` (do warn), and becomes `false`
+    (don't warn) when warning for the first time
+  * Also becomes `false` when the user intetionally sets
+    `@@slave_connections_needed_for_purge`
+*/
+extern std::atomic<bool> warn_slaves_not_needed_for_purge;
 extern my_bool opt_show_slave_auth_info;
 extern char *master_host, *master_info_file;
 
@@ -38,7 +47,8 @@ int reset_master(THD* thd, rpl_gtid *init_state, uint32 init_state_len,
                  ulong next_log_number);
 bool purge_master_logs(THD* thd, const char* to_log);
 bool purge_master_logs_before_date(THD* thd, time_t purge_time);
-bool log_in_use(const char* log_name);
+int log_in_use(const char* log_name, uint min_connections);
+std::pair<uint64_t, uint> engine_binlog_in_use();
 void adjust_linfo_offsets(my_off_t purge_offset);
 void show_binlogs_get_fields(THD *thd, List<Item> *field_list);
 bool show_binlogs(THD* thd);

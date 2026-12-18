@@ -1,4 +1,3 @@
-#ifndef MYSQL_PLUGIN_AUTH_INCLUDED
 /* Copyright (C) 2010 Sergei Golubchik and Monty Program Ab
    Copyright (c) 2010, Oracle and/or its affiliates.
 
@@ -15,19 +14,27 @@
    along with this program; if not, write to the Free Software
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
+#ifndef MYSQL_PLUGIN_AUTH_INCLUDED
+#define MYSQL_PLUGIN_AUTH_INCLUDED
+
+
 /**
   @file
 
   Authentication Plugin API.
 
   This file defines the API for server authentication plugins.
+
+  @defgroup authentication_plugin Authentication Plugin
+  @ingroup plugin_types
+  API for Authentication plugin. (@ref MYSQL_AUTHENTICATION_PLUGIN)
+  @{
 */
 
-#define MYSQL_PLUGIN_AUTH_INCLUDED
 
 #include <mysql/plugin.h>
 
-#define MYSQL_AUTHENTICATION_INTERFACE_VERSION 0x0202
+#define MYSQL_AUTHENTICATION_INTERFACE_VERSION 0x0203
 
 #include <mysql/plugin_auth_common.h>
 
@@ -35,12 +42,16 @@
 extern "C" {
 #endif
 
-/* defines for MYSQL_SERVER_AUTH_INFO.password_used */
+/** 
+  @defgroup authentication_plugin_password_used Values for st_mysql_server_auth_info.password_used
+  @{
+*/
 
 #define PASSWORD_USED_NO         0
 #define PASSWORD_USED_YES        1
 #define PASSWORD_USED_NO_MENTION 2
 
+/** @} */
 
 /**
   Provides server plugin access to authentication information
@@ -86,12 +97,15 @@ typedef struct st_mysql_server_auth_info
   char external_user[MYSQL_USERNAME_LENGTH+1];
 
   /**
-    This only affects the "Authentication failed. Password used: %s"
-    error message. has the following values : 
-    0 : %s will be NO.
-    1 : %s will be YES.
-    2 : there will be no %s.
+    This only affects the "Authentication failed. Password used: @%s"
+    error message. has the following values: 
+    - PASSWORD_USED_NO: @%s will be NO.
+    - PASSWORD_USED_YES: @%s will be YES.
+    - PASSWORD_USED_NO_MENTION: there will be no @%s.
+    
     Set it as appropriate or ignore at will.
+
+    @sa authentication_plugin_password_used
   */
   int  password_used;
 
@@ -159,8 +173,9 @@ struct st_mysql_auth
     Password hash is stored in the authentication_string column of the
     mysql.user table in a text form. If a plugin needs to preprocess the
     value somehow before the authentication (e.g. convert from hex or base64
-    to binary), it can do it in this method. This way the conversion
-    will happen only once, not for every authentication attempt.
+    to binary), it can do it in this method. It can also reject invalid
+    (e.g. empty) hashes here. This way the validation and conversion will
+    happen only once, not for every authentication attempt.
 
     The value written to the out buffer will be cached and later made
     available to the authenticate_user() method in the
@@ -178,6 +193,8 @@ struct st_mysql_auth
 #ifdef __cplusplus
 }
 #endif
+
+/** @} */
 
 #endif
 

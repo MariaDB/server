@@ -1,7 +1,7 @@
 /*****************************************************************************
 
 Copyright (c) 2007, 2016, Oracle and/or its affiliates. All Rights Reserved.
-Copyright (c) 2014, 2022, MariaDB Corporation.
+Copyright (c) 2014, 2023, MariaDB Corporation.
 
 This program is free software; you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
@@ -39,7 +39,6 @@ Created July 18, 2007 Vasil Dimov
 #include "dict0load.h"
 #include "buf0buddy.h"
 #include "buf0buf.h"
-#include "ibuf0ibuf.h"
 #include "dict0mem.h"
 #include "dict0types.h"
 #include "srv0start.h"
@@ -50,6 +49,7 @@ Created July 18, 2007 Vasil Dimov
 #include "fts0types.h"
 #include "fts0opt.h"
 #include "fts0priv.h"
+#include "fts0exec.h"
 #include "btr0btr.h"
 #include "page0zip.h"
 #include "fil0fil.h"
@@ -80,10 +80,7 @@ in i_s_page_type[] array */
 /** R-tree index page */
 #define	I_S_PAGE_TYPE_RTREE		(FIL_PAGE_TYPE_LAST + 1)
 
-/** Change buffer B-tree page */
-#define	I_S_PAGE_TYPE_IBUF		(FIL_PAGE_TYPE_LAST + 2)
-
-#define I_S_PAGE_TYPE_LAST		I_S_PAGE_TYPE_IBUF
+#define I_S_PAGE_TYPE_LAST		I_S_PAGE_TYPE_RTREE
 
 #define I_S_PAGE_TYPE_BITS		4
 
@@ -104,9 +101,6 @@ static buf_page_desc_t	i_s_page_type[] = {
 	{"COMPRESSED_BLOB2", FIL_PAGE_TYPE_ZBLOB2},
 	{"UNKNOWN", I_S_PAGE_TYPE_UNKNOWN},
 	{"RTREE_INDEX", I_S_PAGE_TYPE_RTREE},
-	{"IBUF_INDEX", I_S_PAGE_TYPE_IBUF},
-	{"PAGE COMPRESSED", FIL_PAGE_PAGE_COMPRESSED},
-	{"PAGE COMPRESSED AND ENCRYPTED", FIL_PAGE_PAGE_COMPRESSED_ENCRYPTED},
 };
 
 /** This structure defines information we will fetch from pages
@@ -116,7 +110,7 @@ struct buf_page_info_t{
 	ulint		block_id;	/*!< Buffer Pool block ID */
 	/** page identifier */
 	page_id_t	id;
-	uint32_t	access_time;	/*!< Time of first access */
+	uint32_t	access_time;	/*!< buf_page_t::accessed_at() */
 	uint32_t	state;		/*!< buf_page_t::state() */
 #ifdef BTR_CUR_HASH_ADAPT
 	unsigned	hashed:1;	/*!< Whether hash index has been
@@ -124,8 +118,6 @@ struct buf_page_info_t{
 #endif /* BTR_CUR_HASH_ADAPT */
 	unsigned	is_old:1;	/*!< TRUE if the block is in the old
 					blocks in buf_pool.LRU_old */
-	unsigned	freed_page_clock:31; /*!< the value of
-					buf_pool.freed_page_clock */
 	unsigned	zip_ssize:PAGE_ZIP_SSIZE_BITS;
 					/*!< Compressed page size */
 	unsigned	compressed_only:1; /*!< ROW_FORMAT=COMPRESSED only */
@@ -530,6 +522,9 @@ static struct st_mysql_information_schema	i_s_info =
 	MYSQL_INFORMATION_SCHEMA_INTERFACE_VERSION
 };
 
+/** version number reported by SHOW PLUGINS */
+constexpr unsigned i_s_version= MYSQL_VERSION_MAJOR << 8 | MYSQL_VERSION_MINOR;
+
 struct st_maria_plugin	i_s_innodb_trx =
 {
 	/* the plugin type (a MYSQL_XXX_PLUGIN value) */
@@ -564,19 +559,8 @@ struct st_maria_plugin	i_s_innodb_trx =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 static const LEX_CSTRING lock_mode_values[] =
@@ -786,19 +770,8 @@ struct st_maria_plugin	i_s_innodb_locks =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 
@@ -947,19 +920,8 @@ struct st_maria_plugin	i_s_innodb_lock_waits =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 namespace Show {
@@ -1015,7 +977,7 @@ i_s_cmp_fill_low(
 		mutex.  Thus, some operation in page0zip.cc could
 		increment a counter between the time we read it and
 		clear it.  We could introduce mutex protection, but it
-		could cause a measureable performance hit in
+		could cause a measurable performance hit in
 		page0zip.cc. */
 		table->field[1]->store(zip_stat->compressed, true);
 		table->field[2]->store(zip_stat->compressed_ok, true);
@@ -1136,19 +1098,8 @@ struct st_maria_plugin	i_s_innodb_cmp =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 struct st_maria_plugin	i_s_innodb_cmp_reset =
@@ -1186,19 +1137,8 @@ struct st_maria_plugin	i_s_innodb_cmp_reset =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 PRAGMA_DISABLE_CHECK_STACK_FRAME_EXTRA
@@ -1442,19 +1382,8 @@ struct st_maria_plugin	i_s_innodb_cmp_per_index =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 struct st_maria_plugin	i_s_innodb_cmp_per_index_reset =
@@ -1492,19 +1421,8 @@ struct st_maria_plugin	i_s_innodb_cmp_per_index_reset =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 
@@ -1687,19 +1605,8 @@ struct st_maria_plugin	i_s_innodb_cmpmem =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 struct st_maria_plugin	i_s_innodb_cmpmem_reset =
@@ -1737,19 +1644,8 @@ struct st_maria_plugin	i_s_innodb_cmpmem_reset =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 
@@ -2169,19 +2065,8 @@ struct st_maria_plugin	i_s_innodb_metrics =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 namespace Show {
@@ -2278,19 +2163,8 @@ struct st_maria_plugin	i_s_innodb_ft_default_stopword =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 namespace Show {
@@ -2319,7 +2193,6 @@ i_s_fts_deleted_generic_fill(
 	Field**			fields;
 	TABLE*			table = (TABLE*) tables->table;
 	trx_t*			trx;
-	fts_table_t		fts_table;
 	fts_doc_ids_t*		deleted;
 	dict_table_t*		user_table;
 
@@ -2341,7 +2214,7 @@ i_s_fts_deleted_generic_fill(
 		DBUG_RETURN(0);
 	} else if (!dict_table_has_fts_index(user_table)
 		   || !user_table->is_readable()) {
-		dict_table_close(user_table, false, thd, mdl_ticket);
+		dict_table_close(user_table, thd, mdl_ticket);
 		DBUG_RETURN(0);
 	}
 
@@ -2349,14 +2222,16 @@ i_s_fts_deleted_generic_fill(
 
 	trx = trx_create();
 	trx->op_info = "Select for FTS DELETE TABLE";
+	trx->mysql_thd = thd;
+	trx_start_internal(trx);
 
-	FTS_INIT_FTS_TABLE(&fts_table,
-			   (being_deleted) ? "BEING_DELETED" : "DELETED",
-			   FTS_COMMON_TABLE, user_table);
+	FTSQueryExecutor executor(trx, user_table);
+	fts_table_fetch_doc_ids(
+		&executor,
+                being_deleted ? "BEING_DELETED" : "DELETED", deleted);
 
-	fts_table_fetch_doc_ids(trx, &fts_table, deleted);
-
-	dict_table_close(user_table, false, thd, mdl_ticket);
+	trx_commit_for_mysql(trx);
+	dict_table_close(user_table, thd, mdl_ticket);
 
 	trx->free();
 
@@ -2447,19 +2322,8 @@ struct st_maria_plugin	i_s_innodb_ft_deleted =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 /*******************************************************************//**
@@ -2530,19 +2394,8 @@ struct st_maria_plugin	i_s_innodb_ft_being_deleted =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 
@@ -2711,7 +2564,7 @@ i_s_fts_index_cache_fill(
 	}
 
 	if (!user_table->fts || !user_table->fts->cache) {
-		dict_table_close(user_table, false, thd, mdl_ticket);
+		dict_table_close(user_table, thd, mdl_ticket);
 		DBUG_RETURN(0);
 	}
 
@@ -2736,7 +2589,7 @@ i_s_fts_index_cache_fill(
 	}
 
 	mysql_mutex_unlock(&cache->lock);
-	dict_table_close(user_table, false, thd, mdl_ticket);
+	dict_table_close(user_table, thd, mdl_ticket);
 
 	DBUG_RETURN(ret);
 }
@@ -2793,115 +2646,30 @@ struct st_maria_plugin	i_s_innodb_ft_index_cache =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
-/*******************************************************************//**
-Go through a FTS index auxiliary table, fetch its rows and fill
+/** Go through a FTS index auxiliary table, fetch its rows and fill
 FTS word cache structure.
+@param executor  FTS query executor
+@param reader    record reader for processing auxiliary table records
+@param selected  auxiliary index
+@param word      word to select
 @return DB_SUCCESS on success, otherwise error code */
 static
-dberr_t
-i_s_fts_index_table_fill_selected(
-/*==============================*/
-	dict_index_t*		index,		/*!< in: FTS index */
-	ib_vector_t*		words,		/*!< in/out: vector to hold
-						fetched words */
-	ulint			selected,	/*!< in: selected FTS index */
-	fts_string_t*		word)		/*!< in: word to select */
+dberr_t i_s_fts_index_table_fill_selected(
+  FTSQueryExecutor *executor, AuxRecordReader &reader,
+  uint8_t selected, fts_string_t *word) noexcept
 {
-	pars_info_t*		info;
-	fts_table_t		fts_table;
-	trx_t*			trx;
-	que_t*			graph;
-	dberr_t			error;
-	fts_fetch_t		fetch;
-	char			table_name[MAX_FULL_NAME_LEN];
+  DBUG_EXECUTE_IF("fts_instrument_result_cache_limit",
+                  fts_result_cache_limit = 8192;);
 
-	info = pars_info_create();
+  dberr_t error= executor->read_aux(selected, word, reader);
 
-	fetch.read_arg = words;
-	fetch.read_record = fts_optimize_index_fetch_node;
-	fetch.total_memory = 0;
-
-	DBUG_EXECUTE_IF("fts_instrument_result_cache_limit",
-	        fts_result_cache_limit = 8192;
-	);
-
-	trx = trx_create();
-
-	trx->op_info = "fetching FTS index nodes";
-
-	pars_info_bind_function(info, "my_func", fetch.read_record, &fetch);
-	pars_info_bind_varchar_literal(info, "word", word->f_str, word->f_len);
-
-	FTS_INIT_INDEX_TABLE(&fts_table, fts_get_suffix(selected),
-			     FTS_INDEX_TABLE, index);
-	fts_get_table_name(&fts_table, table_name);
-	pars_info_bind_id(info, "table_name", table_name);
-
-	graph = fts_parse_sql(
-		&fts_table, info,
-		"DECLARE FUNCTION my_func;\n"
-		"DECLARE CURSOR c IS"
-		" SELECT word, doc_count, first_doc_id, last_doc_id,"
-		" ilist\n"
-		" FROM $table_name WHERE word >= :word;\n"
-		"BEGIN\n"
-		"\n"
-		"OPEN c;\n"
-		"WHILE 1 = 1 LOOP\n"
-		"  FETCH c INTO my_func();\n"
-		"  IF c % NOTFOUND THEN\n"
-		"    EXIT;\n"
-		"  END IF;\n"
-		"END LOOP;\n"
-		"CLOSE c;");
-
-	for (;;) {
-		error = fts_eval_sql(trx, graph);
-
-		if (UNIV_LIKELY(error == DB_SUCCESS)) {
-			fts_sql_commit(trx);
-
-			break;
-		} else {
-			fts_sql_rollback(trx);
-
-			if (error == DB_LOCK_WAIT_TIMEOUT) {
-				ib::warn() << "Lock wait timeout reading"
-					" FTS index. Retrying!";
-
-				trx->error_state = DB_SUCCESS;
-			} else {
-				ib::error() << "Error occurred while reading"
-					" FTS index: " << error;
-				break;
-			}
-		}
-	}
-
-	que_graph_free(graph);
-
-	trx->free();
-
-	if (fetch.total_memory >= fts_result_cache_limit) {
-		error = DB_FTS_EXCEED_RESULT_CACHE_LIMIT;
-	}
-
-	return(error);
+  if (error == DB_RECORD_NOT_FOUND)
+    error = DB_SUCCESS;
+  return error;
 }
 
 /*******************************************************************//**
@@ -2925,7 +2693,8 @@ i_s_fts_index_table_free_one_fetch(
 			ut_free(node->ilist);
 		}
 
-		fts_word_free(word);
+		/* caller releases every word via
+		mem_heap_empty(words_heap). */
 	}
 
 	ib_vector_reset(words);
@@ -3038,6 +2807,96 @@ i_s_fts_index_table_fill_one_fetch(
 	DBUG_RETURN(ret);
 }
 
+/** Read words from a single auxiliary index with retry logic
+@param executor		FTS query executor
+@param reader		record reader
+@param selected		auxiliary index number
+@param thd		thread
+@param tables		tables to fill
+@param conv_str		conversion buffer
+@param heap		memory heap
+@param words		words vector
+@return 0 on success, 1 on failure */
+static
+int i_s_fts_read_aux_index_words(
+      FTSQueryExecutor *executor, AuxRecordReader &reader,
+      uint8_t selected, THD *thd, TABLE_LIST *tables,
+      fts_string_t *conv_str, mem_heap_t *heap,
+      ib_vector_t *words) noexcept
+{
+  fts_string_t	word;
+  bool		has_more= false;
+  int		ret= 0;
+
+  word.f_str= NULL;
+  word.f_len= 0;
+  word.f_n_char= 0;
+
+  do
+  {
+    /* Fetch from index with retry logic for lock timeouts */
+    for (;;)
+    {
+      trx_t *trx= executor->trx();
+      dberr_t error= i_s_fts_index_table_fill_selected(
+        executor, reader, selected, &word);
+
+      if (UNIV_LIKELY(error == DB_SUCCESS ||
+                      error == DB_FTS_EXCEED_RESULT_CACHE_LIMIT))
+      {
+        has_more= error == DB_FTS_EXCEED_RESULT_CACHE_LIMIT;
+        break;
+      }
+      else
+      {
+        fts_sql_rollback(trx);
+        if (error == DB_LOCK_WAIT_TIMEOUT)
+        {
+          sql_print_warning("InnoDB: Lock wait timeout"
+                            " while reading FTS index. Retrying!");
+          trx->error_state= DB_SUCCESS;
+          /* Restart transaction after rollback to restore will_lock flag */
+          trx_start_internal(trx);
+          /* Clear words and retry */
+          i_s_fts_index_table_free_one_fetch(words);
+          if (reader.words_heap()) mem_heap_empty(reader.words_heap());
+          reader.reset_total_memory();  /* Reset memory counter on retry */
+        }
+        else
+        {
+          sql_print_error("InnoDB: Error occurred while reading"
+                          " FTS index: %s", ut_strerr(error));
+          i_s_fts_index_table_free_one_fetch(words);
+          if (reader.words_heap())
+            mem_heap_empty(reader.words_heap());
+          return 1;
+        }
+      } 
+    }
+    
+    if (has_more)
+    {
+      /* Prepare start point for next fetch */
+      fts_word_t *last_word= static_cast<fts_word_t*>(ib_vector_last(words));
+      ut_ad(last_word != NULL);
+      fts_string_dup(&word, &last_word->text, heap);
+      reader.reset_total_memory();  /* Reset memory counter for next fetch */
+    }
+
+    /* Fill into tables */
+    ret= i_s_fts_index_table_fill_one_fetch(
+           fts_index_get_charset(const_cast<dict_index_t*>(executor->index())),
+           thd, tables, words,conv_str, has_more);
+    i_s_fts_index_table_free_one_fetch(words);
+    if (reader.words_heap())
+      mem_heap_empty(reader.words_heap());
+    if (ret != 0)
+      return ret;
+  } while (has_more);
+
+  return 0;
+}
+
 /*******************************************************************//**
 Go through a FTS index and its auxiliary tables, fetch rows in each table
 and fill INFORMATION_SCHEMA.INNODB_FT_INDEX_TABLE.
@@ -3053,8 +2912,6 @@ i_s_fts_index_table_fill_one_index(
 {
 	ib_vector_t*		words;
 	mem_heap_t*		heap;
-	CHARSET_INFO*		index_charset;
-	dberr_t			error;
 	int			ret = 0;
 
 	DBUG_ENTER("i_s_fts_index_table_fill_one_index");
@@ -3065,59 +2922,45 @@ i_s_fts_index_table_fill_one_index(
 	words = ib_vector_create(ib_heap_allocator_create(heap),
 				 sizeof(fts_word_t), 256);
 
-	index_charset = fts_index_get_charset(index);
+	trx_t* trx= trx_create();
+	trx->mysql_thd = thd;
+	trx->op_info= "fetching FTS index nodes";
+	trx_start_internal(trx);
 
-	/* Iterate through each auxiliary table as described in
-	fts_index_selector */
-	for (ulint selected = 0; selected < FTS_NUM_AUX_INDEX; selected++) {
-		fts_string_t	word;
-		bool		has_more = false;
+	FTSQueryExecutor executor(trx, index->table);
+        dberr_t error= executor.open_all_aux_tables(index);
 
-		word.f_str = NULL;
-		word.f_len = 0;
-		word.f_n_char = 0;
+	if (error) return 1;
+	ulint total_memory= 0;
+	AuxRecordReader reader(words, &total_memory);
 
-		do {
-			/* Fetch from index */
-			error = i_s_fts_index_table_fill_selected(
-				index, words, selected, &word);
+	/* Dedicated words heap for fts_word_t internals
+	(text, nodes vector, heap_alloc). Emptied per batch in
+	i_s_fts_read_aux_index_words so peak memory stays bounded. */
+	mem_heap_t *words_heap= mem_heap_create(4096);
+	reader.set_words_heap(words_heap);
 
-			if (error == DB_SUCCESS) {
-				has_more = false;
-			} else if (error == DB_FTS_EXCEED_RESULT_CACHE_LIMIT) {
-				has_more = true;
-			} else {
-				i_s_fts_index_table_free_one_fetch(words);
-				ret = 1;
-				goto func_exit;
-			}
+	for (uint8_t selected = 0; selected < FTS_NUM_AUX_INDEX; selected++) {
+		reader.reset_total_memory(); 
+		ret = i_s_fts_read_aux_index_words(
+			&executor, reader, selected,
+			thd, tables, conv_str, heap, words);
 
-			if (has_more) {
-				fts_word_t*	last_word;
-
-				/* Prepare start point for next fetch */
-				last_word = static_cast<fts_word_t*>(ib_vector_last(words));
-				ut_ad(last_word != NULL);
-				fts_string_dup(&word, &last_word->text, heap);
-			}
-
-			/* Fill into tables */
-			ret = i_s_fts_index_table_fill_one_fetch(
-				index_charset, thd, tables, words, conv_str,
-				has_more);
-			i_s_fts_index_table_free_one_fetch(words);
-
-			if (ret != 0) {
-				goto func_exit;
-			}
-		} while (has_more);
+		if (ret != 0) {
+			goto func_exit;
+		}
 	}
 
 func_exit:
+	fts_sql_commit(trx);
+	trx->free();
+	mem_heap_free(words_heap);
 	mem_heap_free(heap);
 
 	DBUG_RETURN(ret);
 }
+
+
 /*******************************************************************//**
 Fill the dynamic table INFORMATION_SCHEMA.INNODB_FT_INDEX_TABLE
 @return 0 on success, 1 on failure */
@@ -3164,7 +3007,7 @@ i_s_fts_index_table_fill(
 		}
 	}
 
-	dict_table_close(user_table, false, thd, mdl_ticket);
+	dict_table_close(user_table, thd, mdl_ticket);
 
 	ut_free(conv_str.f_str);
 
@@ -3223,19 +3066,8 @@ struct st_maria_plugin	i_s_innodb_ft_index_table =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 
@@ -3275,7 +3107,6 @@ i_s_fts_config_fill(
 	Field**			fields;
 	TABLE*			table = (TABLE*) tables->table;
 	trx_t*			trx;
-	fts_table_t		fts_table;
 	dict_table_t*		user_table;
 	ulint			i = 0;
 	dict_index_t*		index = NULL;
@@ -3300,7 +3131,7 @@ i_s_fts_config_fill(
 	}
 
 	if (!dict_table_has_fts_index(user_table)) {
-		dict_table_close(user_table, false, thd, mdl_ticket);
+		dict_table_close(user_table, thd, mdl_ticket);
 		DBUG_RETURN(0);
 	}
 
@@ -3308,9 +3139,10 @@ i_s_fts_config_fill(
 
 	trx = trx_create();
 	trx->op_info = "Select for FTS CONFIG TABLE";
+	trx->mysql_thd= thd;
+	trx_start_internal(trx);
 
-	FTS_INIT_FTS_TABLE(&fts_table, "CONFIG", FTS_COMMON_TABLE, user_table);
-
+	FTSQueryExecutor executor(trx, user_table);
 	if (!ib_vector_is_empty(user_table->fts->indexes)) {
 		index = (dict_index_t*) ib_vector_getp_const(
 				user_table->fts->indexes, 0);
@@ -3337,7 +3169,7 @@ i_s_fts_config_fill(
 			key_name = (char*) fts_config_key[i];
 		}
 
-		fts_config_get_value(trx, &fts_table, key_name, &value);
+		fts_config_get_value(&executor, user_table, key_name, &value);
 
 		if (allocated) {
 			ut_free(key_name);
@@ -3357,7 +3189,7 @@ i_s_fts_config_fill(
 
 	fts_sql_commit(trx);
 
-	dict_table_close(user_table, false, thd, mdl_ticket);
+	dict_table_close(user_table, thd, mdl_ticket);
 
 	trx->free();
 
@@ -3416,19 +3248,8 @@ struct st_maria_plugin	i_s_innodb_ft_config =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 namespace Show {
@@ -3554,7 +3375,7 @@ static int i_s_innodb_stats_fill(THD *thd, TABLE_LIST * tables, Item *)
 		DBUG_RETURN(0);
 	}
 
-	buf_stats_get_pool_info(&info);
+	buf_pool.get_info(&info);
 
 	table = tables->table;
 
@@ -3716,19 +3537,8 @@ struct st_maria_plugin	i_s_innodb_buffer_stats =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 /** These must correspond to the first values of buf_page_state */
@@ -3953,17 +3763,17 @@ i_s_innodb_buffer_page_fill(
 		OK(fields[IDX_BUFFER_PAGE_STATE]->store(
 			   std::min<uint32_t>(3, page_info->state) + 1, true));
 
-		static_assert(buf_page_t::UNFIXED == 1U << 29, "comp.");
+		static_assert(buf_page_t::UNFIXED == 2U << 29, "comp.");
 		static_assert(buf_page_t::READ_FIX == 4U << 29, "comp.");
-		static_assert(buf_page_t::WRITE_FIX == 5U << 29, "comp.");
+		static_assert(buf_page_t::WRITE_FIX == 6U << 29, "comp.");
 
 		unsigned io_fix = page_info->state >> 29;
 		if (io_fix < 4) {
 			io_fix = 1;
-		} else if (io_fix > 5) {
-			io_fix = 3;
+		} else if (io_fix == 4) {
+			io_fix = 2;
 		} else {
-			io_fix -= 2;
+			io_fix = 3;
 		}
 
 		OK(fields[IDX_BUFFER_PAGE_IO_FIX]->store(io_fix, true));
@@ -3971,8 +3781,8 @@ i_s_innodb_buffer_page_fill(
 		OK(fields[IDX_BUFFER_PAGE_IS_OLD]->store(
 			   page_info->is_old, true));
 
-		OK(fields[IDX_BUFFER_PAGE_FREE_CLOCK]->store(
-			   page_info->freed_page_clock, true));
+		/* FREE_PAGE_CLOCK has no backing field; report 0 */
+		OK(fields[IDX_BUFFER_PAGE_FREE_CLOCK]->store(0, true));
 
 		OK(schema_table_store_record(thd, table));
 	}
@@ -4001,14 +3811,9 @@ i_s_innodb_set_page_type(
 		their values are defined as 17855 and 17854, so we cannot
 		use them to index into i_s_page_type[] array, its array index
 		in the i_s_page_type[] array is I_S_PAGE_TYPE_INDEX
-		(1) for index pages or I_S_PAGE_TYPE_IBUF for
-		change buffer index pages */
+		(1) for index pages */
 		if (page_type == FIL_PAGE_RTREE) {
 			page_info->page_type = I_S_PAGE_TYPE_RTREE;
-		} else if (page_info->index_id
-			   == static_cast<index_id_t>(DICT_IBUF_ID_MIN
-						      + IBUF_SPACE_ID)) {
-			page_info->page_type = I_S_PAGE_TYPE_IBUF;
 		} else {
 			ut_ad(page_type == FIL_PAGE_INDEX
 			      || page_type == FIL_PAGE_TYPE_INSTANT);
@@ -4053,9 +3858,9 @@ i_s_innodb_buffer_page_get_info(
 	static_assert(buf_page_t::NOT_USED == 0, "compatibility");
 	static_assert(buf_page_t::MEMORY == 1, "compatibility");
 	static_assert(buf_page_t::REMOVE_HASH == 2, "compatibility");
-	static_assert(buf_page_t::UNFIXED == 1U << 29, "compatibility");
+	static_assert(buf_page_t::UNFIXED == 2U << 29, "compatibility");
 	static_assert(buf_page_t::READ_FIX == 4U << 29, "compatibility");
-	static_assert(buf_page_t::WRITE_FIX == 5U << 29, "compatibility");
+	static_assert(buf_page_t::WRITE_FIX == 6U << 29, "compatibility");
 
 	page_info->state = bpage->state();
 
@@ -4069,13 +3874,14 @@ i_s_innodb_buffer_page_get_info(
 
 		page_info->oldest_mod = bpage->oldest_modification();
 
-		page_info->access_time = bpage->access_time;
+		page_info->access_time = bpage->accessed_at();
 
-		page_info->zip_ssize = bpage->zip.ssize;
+		const auto s = bpage->zip.get_state();
 
-		page_info->is_old = bpage->old;
+		page_info->zip_ssize = bpage->zip.ssize(s)
+			& ((1U << PAGE_ZIP_SSIZE_BITS) - 1);
 
-		page_info->freed_page_clock = bpage->freed_page_clock;
+		page_info->is_old = bpage->zip.old(s);
 
 		if (page_info->state >= buf_page_t::READ_FIX
 		    && page_info->state < buf_page_t::WRITE_FIX) {
@@ -4114,87 +3920,37 @@ and fetch information to information schema tables: INNODB_BUFFER_PAGE.
 @return 0 on success, 1 on failure */
 static int i_s_innodb_buffer_page_fill(THD *thd, TABLE_LIST *tables, Item *)
 {
-	int			status	= 0;
-	mem_heap_t*		heap;
+  DBUG_ENTER("i_s_innodb_buffer_page_fill");
+  RETURN_IF_INNODB_NOT_STARTED(tables->schema_table_name.str);
 
-	DBUG_ENTER("i_s_innodb_buffer_page_fill");
+  /* deny access to user without PROCESS privilege */
+  if (check_global_access(thd, PROCESS_ACL))
+    DBUG_RETURN(0);
 
-	RETURN_IF_INNODB_NOT_STARTED(tables->schema_table_name.str);
+  int status;
+  buf_page_info_t *b=
+    static_cast<buf_page_info_t*>(my_malloc(PSI_INSTRUMENT_ME,
+                                            MAX_BUF_INFO_CACHED * sizeof *b,
+                                            MYF(MY_WME)));
+  if (!b)
+    DBUG_RETURN(1);
+  for (size_t j= 0;;)
+  {
+    memset((void*) b, 0, MAX_BUF_INFO_CACHED * sizeof *b);
+    mysql_mutex_lock(&buf_pool.mutex);
+    const size_t N= buf_pool.curr_size();
+    const size_t n= std::min<size_t>(N, MAX_BUF_INFO_CACHED);
+    for (size_t i= 0; i < n && j < N; i++, j++)
+      i_s_innodb_buffer_page_get_info(&buf_pool.get_nth_page(j)->page, j,
+                                      &b[i]);
 
-	/* deny access to user without PROCESS privilege */
-	if (check_global_access(thd, PROCESS_ACL)) {
-		DBUG_RETURN(0);
-	}
-
-	heap = mem_heap_create(10000);
-
-	for (ulint n = 0;
-	     n < ut_min(buf_pool.n_chunks, buf_pool.n_chunks_new); n++) {
-		const buf_block_t*	block;
-		ulint			n_blocks;
-		buf_page_info_t*	info_buffer;
-		ulint			num_page;
-		ulint			mem_size;
-		ulint			chunk_size;
-		ulint			num_to_process = 0;
-		ulint			block_id = 0;
-
-		/* Get buffer block of the nth chunk */
-		block = buf_pool.chunks[n].blocks;
-		chunk_size = buf_pool.chunks[n].size;
-		num_page = 0;
-
-		while (chunk_size > 0) {
-			/* we cache maximum MAX_BUF_INFO_CACHED number of
-			buffer page info */
-			num_to_process = ut_min(chunk_size,
-				(ulint)MAX_BUF_INFO_CACHED);
-
-			mem_size = num_to_process * sizeof(buf_page_info_t);
-
-			/* For each chunk, we'll pre-allocate information
-			structures to cache the page information read from
-			the buffer pool. Doing so before obtain any mutex */
-			info_buffer = (buf_page_info_t*) mem_heap_zalloc(
-				heap, mem_size);
-
-			/* Obtain appropriate mutexes. Since this is diagnostic
-			buffer pool info printout, we are not required to
-			preserve the overall consistency, so we can
-			release mutex periodically */
-			mysql_mutex_lock(&buf_pool.mutex);
-
-			/* GO through each block in the chunk */
-			for (n_blocks = num_to_process; n_blocks--; block++) {
-				i_s_innodb_buffer_page_get_info(
-					&block->page, block_id,
-					info_buffer + num_page);
-				block_id++;
-				num_page++;
-			}
-
-			mysql_mutex_unlock(&buf_pool.mutex);
-
-			/* Fill in information schema table with information
-			just collected from the buffer chunk scan */
-			status = i_s_innodb_buffer_page_fill(
-				thd, tables, info_buffer,
-				num_page);
-
-			/* If something goes wrong, break and return */
-			if (status) {
-				break;
-			}
-
-			mem_heap_empty(heap);
-			chunk_size -= num_to_process;
-			num_page = 0;
-		}
-	}
-
-	mem_heap_free(heap);
-
-	DBUG_RETURN(status);
+    mysql_mutex_unlock(&buf_pool.mutex);
+    status= i_s_innodb_buffer_page_fill(thd, tables, b, n);
+    if (status || j >= N)
+      break;
+  }
+  my_free(b);
+  DBUG_RETURN(status);
 }
 
 /*******************************************************************//**
@@ -4252,19 +4008,8 @@ struct st_maria_plugin	i_s_innodb_buffer_page =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 namespace Show {
@@ -4456,17 +4201,17 @@ i_s_innodb_buf_page_lru_fill(
 		OK(fields[IDX_BUF_LRU_PAGE_STATE]->store(
 			   page_info->compressed_only, true));
 
-		static_assert(buf_page_t::UNFIXED == 1U << 29, "comp.");
+		static_assert(buf_page_t::UNFIXED == 2U << 29, "comp.");
 		static_assert(buf_page_t::READ_FIX == 4U << 29, "comp.");
-		static_assert(buf_page_t::WRITE_FIX == 5U << 29, "comp.");
+		static_assert(buf_page_t::WRITE_FIX == 6U << 29, "comp.");
 
 		unsigned io_fix = page_info->state >> 29;
 		if (io_fix < 4) {
 			io_fix = 1;
-		} else if (io_fix > 5) {
-			io_fix = 3;
+		} else if (io_fix == 4) {
+			io_fix = 2;
 		} else {
-			io_fix -= 2;
+			io_fix = 3;
 		}
 
 		OK(fields[IDX_BUF_LRU_PAGE_IO_FIX]->store(io_fix, true));
@@ -4474,8 +4219,8 @@ i_s_innodb_buf_page_lru_fill(
 		OK(fields[IDX_BUF_LRU_PAGE_IS_OLD]->store(
 			   page_info->is_old, true));
 
-		OK(fields[IDX_BUF_LRU_PAGE_FREE_CLOCK]->store(
-			   page_info->freed_page_clock, true));
+		/* FREE_PAGE_CLOCK has no backing field; report 0 */
+		OK(fields[IDX_BUF_LRU_PAGE_FREE_CLOCK]->store(0, true));
 
 		OK(schema_table_store_record(thd, table));
 	}
@@ -4504,7 +4249,7 @@ static int i_s_innodb_fill_buffer_lru(THD *thd, TABLE_LIST *tables, Item *)
 		DBUG_RETURN(0);
 	}
 
-	/* Aquire the mutex before allocating info_buffer, since
+	/* Acquire the mutex before allocating info_buffer, since
 	UT_LIST_GET_LEN(buf_pool.LRU) could change */
 	mysql_mutex_lock(&buf_pool.mutex);
 
@@ -4605,19 +4350,8 @@ struct st_maria_plugin	i_s_innodb_buffer_page_lru =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 /*******************************************************************//**
@@ -4753,7 +4487,8 @@ static int i_s_sys_error_handling(int err, THD *thd)
 @param rec       record to read from (nullptr=use the dict_sys cache)
 @param table     the converted dict_table_t
 @return error message
-@retval nullptr on success */
+@retval nullptr on success, or if the record is not visible, in
+which case *table will be nullptr*/
 static const char *i_s_sys_tables_rec(const btr_pcur_t &pcur, mtr_t *mtr,
                                       const rec_t *rec, dict_table_t **table)
 {
@@ -4793,10 +4528,6 @@ i_s_sys_tables_fill_table(
 	TABLE_LIST*	tables,	/*!< in/out: tables to fill */
 	Item*		)	/*!< in: condition (not used) */
 {
-	btr_pcur_t	pcur;
-	mtr_t		mtr;
-	int		err = 0;
-
 	DBUG_ENTER("i_s_sys_tables_fill_table");
 	RETURN_IF_INNODB_NOT_STARTED(tables->schema_table_name.str);
 
@@ -4804,6 +4535,10 @@ i_s_sys_tables_fill_table(
 	if (check_global_access(thd, PROCESS_ACL)) {
 		DBUG_RETURN(0);
 	}
+
+	btr_pcur_t	pcur;
+	mtr_t		mtr{thd_to_trx(thd)};
+	int		err = 0;
 
 	mtr.start();
 	dict_sys.lock(SRW_LOCK_CALL);
@@ -4816,7 +4551,7 @@ i_s_sys_tables_fill_table(
 		}
 
 		const char*	err_msg;
-		dict_table_t*	table_rec;
+		dict_table_t*	table_rec = nullptr;
 
 		/* Create and populate a dict_table_t structure with
 		information from SYS_TABLES row */
@@ -4824,20 +4559,18 @@ i_s_sys_tables_fill_table(
 		mtr.commit();
 		dict_sys.unlock();
 
-		if (!err_msg) {
+		if (err_msg) {
+			push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+					    ER_CANT_FIND_SYSTEM_REC, "%s",
+					    err_msg);
+		} else if (table_rec) {
 			err = i_s_dict_fill_sys_tables(
 				thd, table_rec, tables->table);
 			if (err) {
 				err = i_s_sys_error_handling(err, thd);
-				if (table_rec) {
-					dict_mem_table_free(table_rec);
-				}
+				dict_mem_table_free(table_rec);
 				goto func_exit;
 			}
-		} else {
-			push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
-					    ER_CANT_FIND_SYSTEM_REC, "%s",
-					    err_msg);
 		}
 
 		if (table_rec) {
@@ -4854,6 +4587,7 @@ i_s_sys_tables_fill_table(
 func_exit:
 	ut_free(pcur.old_rec_buf);
 
+	fil_crypt_threads_signal();
 	DBUG_RETURN(err);
 }
 
@@ -4912,19 +4646,8 @@ struct st_maria_plugin	i_s_innodb_sys_tables =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 namespace Show {
@@ -4987,9 +4710,9 @@ i_s_dict_fill_sys_tablestats(THD* thd, dict_table_t *table,
 
     OK(field_store_string(fields[SYS_TABLESTATS_NAME],
                           table->name.m_name));
-    OK(fields[SYS_TABLESTATS_INIT]->store(table->stat_initialized, true));
+    OK(fields[SYS_TABLESTATS_INIT]->store(table->stat_initialized(), true));
 
-    if (table->stat_initialized)
+    if (table->stat_initialized())
     {
       OK(fields[SYS_TABLESTATS_NROW]->store(table->stat_n_rows, true));
 
@@ -5033,11 +4756,6 @@ i_s_sys_tables_fill_table_stats(
 	TABLE_LIST*	tables,	/*!< in/out: tables to fill */
 	Item*		)	/*!< in: condition (not used) */
 {
-	btr_pcur_t	pcur;
-	const rec_t*	rec;
-	mtr_t		mtr;
-	int		err = 0;
-
 	DBUG_ENTER("i_s_sys_tables_fill_table_stats");
 	RETURN_IF_INNODB_NOT_STARTED(tables->schema_table_name.str);
 
@@ -5045,6 +4763,11 @@ i_s_sys_tables_fill_table_stats(
 	if (check_global_access(thd, PROCESS_ACL)) {
 		DBUG_RETURN(0);
 	}
+
+	btr_pcur_t	pcur;
+	const rec_t*	rec;
+	mtr_t		mtr{thd_to_trx(thd)};
+	int		err = 0;
 
 	mtr.start();
 	dict_sys.lock(SRW_LOCK_CALL);
@@ -5087,6 +4810,7 @@ i_s_sys_tables_fill_table_stats(
 	dict_sys.unlock();
 func_exit:
 	ut_free(pcur.old_rec_buf);
+	fil_crypt_threads_signal();
 	DBUG_RETURN(err);
 }
 
@@ -5145,19 +4869,8 @@ struct st_maria_plugin	i_s_innodb_sys_tablestats =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 namespace Show {
@@ -5266,12 +4979,6 @@ i_s_sys_indexes_fill_table(
 	TABLE_LIST*	tables,	/*!< in/out: tables to fill */
 	Item*		)	/*!< in: condition (not used) */
 {
-	btr_pcur_t		pcur;
-	const rec_t*		rec;
-	mem_heap_t*		heap;
-	mtr_t			mtr;
-	int			err = 0;
-
 	DBUG_ENTER("i_s_sys_indexes_fill_table");
 	RETURN_IF_INNODB_NOT_STARTED(tables->schema_table_name.str);
 
@@ -5279,6 +4986,12 @@ i_s_sys_indexes_fill_table(
 	if (check_global_access(thd, PROCESS_ACL)) {
 		DBUG_RETURN(0);
 	}
+
+	btr_pcur_t		pcur;
+	const rec_t*		rec;
+	mem_heap_t*		heap;
+	mtr_t			mtr{thd_to_trx(thd)};
+	int			err = 0;
 
 	heap = mem_heap_create(1000);
 	dict_sys.lock(SRW_LOCK_CALL);
@@ -5391,19 +5104,8 @@ struct st_maria_plugin	i_s_innodb_sys_indexes =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 namespace Show {
@@ -5489,13 +5191,6 @@ i_s_sys_columns_fill_table(
 	TABLE_LIST*	tables,	/*!< in/out: tables to fill */
 	Item*		)	/*!< in: condition (not used) */
 {
-	btr_pcur_t	pcur;
-	const rec_t*	rec;
-	const char*	col_name;
-	mem_heap_t*	heap;
-	mtr_t		mtr;
-	int		err = 0;
-
 	DBUG_ENTER("i_s_sys_columns_fill_table");
 	RETURN_IF_INNODB_NOT_STARTED(tables->schema_table_name.str);
 
@@ -5503,6 +5198,13 @@ i_s_sys_columns_fill_table(
 	if (check_global_access(thd, PROCESS_ACL)) {
 		DBUG_RETURN(0);
 	}
+
+	btr_pcur_t	pcur;
+	const rec_t*	rec;
+	const char*	col_name;
+	mem_heap_t*	heap;
+	mtr_t		mtr{thd_to_trx(thd)};
+	int		err = 0;
 
 	heap = mem_heap_create(1000);
 	mtr.start();
@@ -5612,19 +5314,8 @@ struct st_maria_plugin	i_s_innodb_sys_columns =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 namespace Show {
@@ -5692,13 +5383,6 @@ i_s_sys_virtual_fill_table(
 	TABLE_LIST*	tables,
 	Item*		)
 {
-	btr_pcur_t	pcur;
-	const rec_t*	rec;
-	ulint		pos;
-	ulint		base_pos;
-	mtr_t		mtr;
-	int		err = 0;
-
 	DBUG_ENTER("i_s_sys_virtual_fill_table");
 	RETURN_IF_INNODB_NOT_STARTED(tables->schema_table_name.str);
 
@@ -5706,6 +5390,13 @@ i_s_sys_virtual_fill_table(
 	if (check_global_access(thd, PROCESS_ACL) || !dict_sys.sys_virtual) {
 		DBUG_RETURN(0);
 	}
+
+	btr_pcur_t	pcur;
+	const rec_t*	rec;
+	ulint		pos;
+	ulint		base_pos;
+	mtr_t		mtr{thd_to_trx(thd)};
+	int		err = 0;
 
 	mtr.start();
 	dict_sys.lock(SRW_LOCK_CALL);
@@ -5808,19 +5499,8 @@ struct st_maria_plugin	i_s_innodb_sys_virtual =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-	/* Maria extension */
-	INNODB_VERSION_STR,
-	MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 
@@ -5885,13 +5565,6 @@ i_s_sys_fields_fill_table(
 	TABLE_LIST*	tables,	/*!< in/out: tables to fill */
 	Item*		)	/*!< in: condition (not used) */
 {
-	btr_pcur_t	pcur;
-	const rec_t*	rec;
-	mem_heap_t*	heap;
-	index_id_t	last_id;
-	mtr_t		mtr;
-	int		err = 0;
-
 	DBUG_ENTER("i_s_sys_fields_fill_table");
 	RETURN_IF_INNODB_NOT_STARTED(tables->schema_table_name.str);
 
@@ -5900,6 +5573,13 @@ i_s_sys_fields_fill_table(
 
 		DBUG_RETURN(0);
 	}
+
+	btr_pcur_t	pcur;
+	const rec_t*	rec;
+	mem_heap_t*	heap;
+	index_id_t	last_id;
+	mtr_t		mtr{thd_to_trx(thd)};
+	int		err = 0;
 
 	heap = mem_heap_create(1000);
 	mtr.start();
@@ -6011,19 +5691,8 @@ struct st_maria_plugin	i_s_innodb_sys_fields =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 namespace Show {
@@ -6068,7 +5737,7 @@ i_s_dict_fill_sys_foreign(
 
 	fields = table_to_fill->field;
 
-	OK(field_store_string(fields[SYS_FOREIGN_ID], foreign->id));
+	OK(field_store_string(fields[SYS_FOREIGN_ID], foreign->sql_id()));
 
 	OK(field_store_string(fields[SYS_FOREIGN_FOR_NAME],
 			      foreign->foreign_table_name));
@@ -6098,12 +5767,6 @@ i_s_sys_foreign_fill_table(
 	TABLE_LIST*	tables,	/*!< in/out: tables to fill */
 	Item*		)	/*!< in: condition (not used) */
 {
-	btr_pcur_t	pcur;
-	const rec_t*	rec;
-	mem_heap_t*	heap;
-	mtr_t		mtr;
-	int		err = 0;
-
 	DBUG_ENTER("i_s_sys_foreign_fill_table");
 	RETURN_IF_INNODB_NOT_STARTED(tables->schema_table_name.str);
 
@@ -6111,6 +5774,12 @@ i_s_sys_foreign_fill_table(
 	if (check_global_access(thd, PROCESS_ACL) || !dict_sys.sys_foreign) {
 		DBUG_RETURN(0);
 	}
+
+	btr_pcur_t	pcur;
+	const rec_t*	rec;
+	mem_heap_t*	heap;
+	mtr_t		mtr{thd_to_trx(thd)};
+	int		err = 0;
 
 	heap = mem_heap_create(1000);
 	mtr.start();
@@ -6214,19 +5883,8 @@ struct st_maria_plugin	i_s_innodb_sys_foreign =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 namespace Show {
@@ -6271,8 +5929,11 @@ i_s_dict_fill_sys_foreign_cols(
 	DBUG_ENTER("i_s_dict_fill_sys_foreign_cols");
 
 	fields = table_to_fill->field;
+	const char* id = strchr(name, '\377');
+	if (!id) id = strchr(name, '/');
+	id = id ? id + 1 : name;
 
-	OK(field_store_string(fields[SYS_FOREIGN_COL_ID], name));
+	OK(field_store_string(fields[SYS_FOREIGN_COL_ID], id));
 
 	OK(field_store_string(fields[SYS_FOREIGN_COL_FOR_NAME], for_col_name));
 
@@ -6297,12 +5958,6 @@ i_s_sys_foreign_cols_fill_table(
 	TABLE_LIST*	tables,	/*!< in/out: tables to fill */
 	Item*		)	/*!< in: condition (not used) */
 {
-	btr_pcur_t	pcur;
-	const rec_t*	rec;
-	mem_heap_t*	heap;
-	mtr_t		mtr;
-	int		err = 0;
-
 	DBUG_ENTER("i_s_sys_foreign_cols_fill_table");
 	RETURN_IF_INNODB_NOT_STARTED(tables->schema_table_name.str);
 
@@ -6311,6 +5966,12 @@ i_s_sys_foreign_cols_fill_table(
 	    || !dict_sys.sys_foreign_cols) {
 		DBUG_RETURN(0);
 	}
+
+	btr_pcur_t	pcur;
+	const rec_t*	rec;
+	mem_heap_t*	heap;
+	mtr_t		mtr{thd_to_trx(thd)};
+	int		err = 0;
 
 	heap = mem_heap_create(1000);
 	mtr.start();
@@ -6417,19 +6078,8 @@ struct st_maria_plugin	i_s_innodb_sys_foreign_cols =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 namespace Show {
@@ -6503,7 +6153,7 @@ static int i_s_sys_tablespaces_fill(THD *thd, const fil_space_t &s, TABLE *t)
     else if (srv_is_undo_tablespace(s.id))
     {
       char name[15];
-      snprintf(name, sizeof name, "innodb_undo%03zu",
+      snprintf(name, sizeof name, "innodb_undo%03u",
                (s.id - srv_undo_space_id_start + 1));
       OK(f->store(name, strlen(name), system_charset_info));
     } else f->set_notnull();
@@ -6556,9 +6206,9 @@ static int i_s_sys_tablespaces_fill_table(THD *thd, TABLE_LIST *tables, Item*)
   for (fil_space_t &space : fil_system.space_list)
   {
     if (!space.is_temporary() && !space.is_being_imported() &&
-        !space.is_stopping() &&
-        space.chain.start)
+        !space.is_stopping())
     {
+      ut_ad(space.chain.start);
       space.reacquire();
       mysql_mutex_unlock(&fil_system.mutex);
       space.s_lock();
@@ -6635,19 +6285,8 @@ struct st_maria_plugin	i_s_innodb_sys_tablespaces =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-        /* Maria extension */
-	INNODB_VERSION_STR,
-        MariaDB_PLUGIN_MATURITY_STABLE,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
+	MariaDB_PLUGIN_MATURITY_STABLE
 };
 
 namespace Show {
@@ -6727,8 +6366,8 @@ i_s_dict_fill_tablespaces_encryption(
 			fields[TABLESPACES_ENCRYPTION_NAME]->set_notnull();
 		} else if (srv_is_undo_tablespace(space->id)) {
 			char undo_name[sizeof "innodb_undo000"];
-			snprintf(undo_name, sizeof(undo_name),
-			         "innodb_undo%03" PRIu32, space->id);
+			snprintf(undo_name, sizeof undo_name,
+				 "innodb_undo%03" PRIu32, space->id);
 			OK(fields[TABLESPACES_ENCRYPTION_NAME]->store(
 				   undo_name, strlen(undo_name),
 				   system_charset_info));
@@ -6871,17 +6510,6 @@ struct st_maria_plugin	i_s_innodb_tablespaces_encryption =
 	/* int (*)(void*); */
 	i_s_common_deinit,
 
-	/* plugin version (for SHOW PLUGINS) */
-	/* unsigned int */
-	INNODB_VERSION_SHORT,
-
-	/* struct st_mysql_show_var* */
-	NULL,
-
-	/* struct st_mysql_sys_var** */
-	NULL,
-
-	/* Maria extension */
-	INNODB_VERSION_STR,
+	i_s_version, nullptr, nullptr, PACKAGE_VERSION,
 	MariaDB_PLUGIN_MATURITY_STABLE
 };

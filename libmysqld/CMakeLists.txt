@@ -1,5 +1,5 @@
 # Copyright (c) 2006, 2011, Oracle and/or its affiliates.
-# Copyright (c) 2009, 2020, MariaDB Corporation
+# Copyright (c) 2009, 2022, MariaDB Corporation
 # 
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -14,18 +14,13 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1335 USA
 
-ADD_DEFINITIONS(-DMYSQL_SERVER -DEMBEDDED_LIBRARY
- ${SSL_DEFINES})
+ADD_DEFINITIONS(-DMYSQL_SERVER -DEMBEDDED_LIBRARY)
 
 INCLUDE_DIRECTORIES(
-${CMAKE_SOURCE_DIR}/include 
+${CMAKE_SOURCE_DIR}/include
 ${CMAKE_SOURCE_DIR}/libmysqld
 ${CMAKE_SOURCE_DIR}/sql
-${CMAKE_SOURCE_DIR}/tpool
-${CMAKE_BINARY_DIR}/sql 
-${PCRE_INCLUDE_DIRS}
-${ZLIB_INCLUDE_DIRS}
-${SSL_INCLUDE_DIRS}
+${CMAKE_BINARY_DIR}/sql
 ${SSL_INTERNAL_INCLUDE_DIRS}
 )
 
@@ -57,22 +52,31 @@ SET(SQL_EMBEDDED_SOURCES emb_qcache.cc libmysqld.c lib_sql.cc
            ../sql/field.cc ../sql/field_conv.cc ../sql/field_comp.cc
            ../sql/filesort_utils.cc ../sql/sql_digest.cc
            ../sql/filesort.cc ../sql/grant.cc
-           ../sql/gstream.cc ../sql/slave.cc
+           ../sql/gstream.cc
            ../sql/signal_handler.cc
            ../sql/handler.cc ../sql/hash_filo.cc ../sql/hostname.cc 
            ../sql/init.cc ../sql/item_buff.cc ../sql/item_cmpfunc.cc 
            ../sql/item.cc ../sql/item_create.cc ../sql/item_func.cc 
            ../sql/item_geofunc.cc ../sql/item_row.cc ../sql/item_strfunc.cc 
            ../sql/item_subselect.cc ../sql/item_sum.cc ../sql/item_timefunc.cc 
+           ../sql/item_numconvfunc.cc
            ../sql/item_xmlfunc.cc ../sql/item_jsonfunc.cc
-           ../sql/key.cc ../sql/lock.cc ../sql/log.cc 
+           ../sql/json_schema.cc ../sql/json_schema_helper.cc
+           ../sql/key.cc ../sql/lock.cc ../sql/log.cc ../sql/log_cache.cc
            ../sql/log_event.cc ../sql/log_event_server.cc 
            ../sql/mf_iocache.cc ../sql/my_decimal.cc 
-           ../sql/net_serv.cc ../sql/opt_range.cc ../sql/opt_sum.cc 
+           ../sql/net_serv.cc ../sql/opt_range.cc
+           ../sql/opt_group_by_cardinality.cc
+           ../sql/opt_rewrite_date_cmp.cc
+           ../sql/opt_rewrite_remove_casefold.cc
+           ../sql/opt_sargable_left.cc
+           ../sql/opt_sum.cc
+           ../sql/opt_vcol_substitution.cc
            ../sql/parse_file.cc ../sql/procedure.cc ../sql/protocol.cc 
            ../sql/records.cc ../sql/repl_failsafe.cc ../sql/rpl_filter.cc
-           ../sql/rpl_record.cc ../sql/des_key_file.cc
-           ../sql/rpl_injector.cc ../sql/set_var.cc ../sql/spatial.cc 
+           ../sql/rpl_record.cc
+           ../sql/rpl_info_file.cc ../sql/rpl_master_info_file.cc
+           ../sql/rpl_injector.cc ../sql/set_var.cc ../sql/spatial.cc
            ../sql/sp_cache.cc ../sql/sp.cc ../sql/sp_head.cc 
            ../sql/sp_pcontext.cc ../sql/sp_rcontext.cc ../sql/sql_acl.cc 
            ../sql/sql_analyse.cc ../sql/sql_base.cc ../sql/sql_cache.cc 
@@ -85,8 +89,10 @@ SET(SQL_EMBEDDED_SOURCES emb_qcache.cc libmysqld.c lib_sql.cc
            ../sql/sql_lex.cc ../sql/keycaches.cc
            ../sql/sql_list.cc ../sql/sql_load.cc ../sql/sql_locale.cc 
            ../sql/sql_binlog.cc ../sql/sql_manager.cc
+           ../sql/sql_oracle_outer_join.cc
            ../sql/sql_parse.cc ../sql/sql_bootstrap.cc
-           ../sql/sql_partition.cc ../sql/sql_plugin.cc 
+           ../sql/sql_partition.cc ../sql/sql_partition_auto_interval.cc
+           ../sql/sql_plugin.cc
            ../sql/debug_sync.cc ../sql/debug.cc
            ../sql/opt_table_elimination.cc
            ../sql/sql_prepare.cc ../sql/sql_rename.cc ../sql/sql_repl.cc 
@@ -95,8 +101,8 @@ SET(SQL_EMBEDDED_SOURCES emb_qcache.cc libmysqld.c lib_sql.cc
            ../sql/select_handler.cc
            ../sql/sql_show.cc ../sql/sql_state.c 
            ../sql/sql_statistics.cc ../sql/sql_string.cc
-           ../sql/sql_tablespace.cc ../sql/sql_table.cc ../sql/sql_test.cc
-           ../sql/ddl_log.cc
+           ../sql/sql_table.cc ../sql/sql_test.cc
+           ../sql/ddl_log.cc ../sql/item_vectorfunc.cc
            ../sql/sql_trigger.cc ../sql/sql_udf.cc ../sql/sql_union.cc
            ../sql/sql_update.cc ../sql/sql_view.cc ../sql/sql_profile.cc
            ../sql/gcalc_tools.cc ../sql/gcalc_slicescan.cc
@@ -107,7 +113,7 @@ SET(SQL_EMBEDDED_SOURCES emb_qcache.cc libmysqld.c lib_sql.cc
            ../sql/sql_alter.cc ../sql/sql_partition_admin.cc
            ../sql/event_parse_data.cc
            ../sql/sql_signal.cc
-           ../sql/sys_vars.cc
+           ../sql/sys_vars.cc ../sql/vector_mhnsw.cc
            ${CMAKE_BINARY_DIR}/sql/sql_builtin.cc
            ../sql/mdl.cc ../sql/transaction.cc
            ../sql/sql_join_cache.cc
@@ -121,16 +127,19 @@ SET(SQL_EMBEDDED_SOURCES emb_qcache.cc libmysqld.c lib_sql.cc
            ../sql/sql_expression_cache.cc
            ../sql/my_apc.cc ../sql/my_apc.h
            ../sql/my_json_writer.cc ../sql/my_json_writer.h
-	   ../sql/rpl_gtid.cc
+	   ../sql/rpl_gtid.cc ../sql/gtid_index.cc
            ../sql/sql_explain.cc ../sql/sql_explain.h
            ../sql/sql_analyze_stmt.cc ../sql/sql_analyze_stmt.h
            ../sql/compat56.cc
            ../sql/sql_schema.cc
+           ../sql/lex_charset.cc ../sql/charset_collations.cc
            ../sql/sql_type.cc ../sql/sql_type.h
+           ../sql/sql_type_composite.cc ../sql/item_composite.cc
+           ../sql/sql_type_row.cc
            ../sql/sql_mode.cc
            ../sql/sql_type_string.cc
            ../sql/sql_type_json.cc
-           ../sql/sql_type_geom.cc
+           ../sql/sql_type_geom.cc ../sql/sql_type_vector.cc
            ../sql/table_cache.cc ../sql/mf_iocache_encr.cc
            ../sql/wsrep_dummy.cc ../sql/encryption.cc
            ../sql/item_windowfunc.cc ../sql/sql_window.cc
@@ -141,11 +150,22 @@ SET(SQL_EMBEDDED_SOURCES emb_qcache.cc libmysqld.c lib_sql.cc
            ../sql/proxy_protocol.cc ../sql/backup.cc
            ../sql/sql_tvc.cc ../sql/sql_tvc.h
            ../sql/opt_split.cc
+           ../sql/opt_plan_refinement.cc ../sql/opt_plan_refinement.h
            ../sql/rowid_filter.cc ../sql/rowid_filter.h
            ../sql/item_vers.cc
            ../sql/opt_trace.cc
            ../sql/xa.cc
            ../sql/json_table.cc
+           ../sql/opt_histogram_json.cc
+           ../sql/sp_instr.cc
+           ../sql/sp_cursor.cc
+           ../sql/opt_hints_parser.cc ../sql/opt_hints_parser.h
+           ../sql/scan_char.h
+           ../sql/opt_hints.cc ../sql/opt_hints.h
+           ../sql/opt_context_store_replay.cc ../sql/opt_context_store_replay.h
+           ../sql/sql_path.cc
+           ../sql/sql_json_lib.cc ../sql/sql_json_lib.h
+           ../sql/sql_backup.cc
            ${GEN_SOURCES}
            ${MYSYS_LIBWRAP_SOURCE}
 )
@@ -157,7 +177,11 @@ ADD_DEPENDENCIES(sql_embedded GenError GenServerSource)
 IF(TARGET pcre2)
   ADD_DEPENDENCIES(sql_embedded pcre2)
 ENDIF()
-TARGET_LINK_LIBRARIES(sql_embedded LINK_PRIVATE tpool ${CRC32_LIBRARY} pcre2-8)
+IF(TARGET libfmt)
+  ADD_DEPENDENCIES(sql_embedded libfmt)
+ENDIF()
+TARGET_LINK_LIBRARIES(sql_embedded LINK_PRIVATE tpool ${CRC32_LIBRARY}
+  MariaDB::pcre2-8 MariaDB::fmt MariaDB::OpenSSL MariaDB::zlib)
 
 # On Windows, static embedded server library is called mysqlserver.lib
 # On Unix, it is libmysqld.a
@@ -172,9 +196,9 @@ ELSE()
 ENDIF()
 
 
-SET(LIBS 
-  dbug strings mysys mysys_ssl pcre2-8 vio
-  ${ZLIB_LIBRARIES} ${SSL_LIBRARIES}
+SET(LIBS
+  dbug strings mysys mysys_ssl MariaDB::pcre2-8 vio
+  MariaDB::zlib MariaDB::OpenSSL
   ${LIBWRAP} ${LIBCRYPT} ${CMAKE_DL_LIBS}
   ${EMBEDDED_PLUGIN_LIBS}
   sql_embedded

@@ -30,6 +30,7 @@ Full Text Search interface
 #include "dict0stats_bg.h"
 #include "row0sel.h"
 #include "fts0fts.h"
+#include "fts0exec.h"
 #include "fts0priv.h"
 #include "fts0types.h"
 #include "fts0types.inl"
@@ -43,6 +44,37 @@ static const ulint FTS_MAX_ID_LEN = 32;
 
 /** Column name from the FTS config table */
 #define FTS_MAX_CACHE_SIZE_IN_MB	"cache_size_in_mb"
+
+/** Compare function to check if record's doc_id > search tuple's doc_id
+@param[in] search_tuple   Search tuple containing target doc_id
+@param[in] rec            Record to check
+@param[in] index          Index containing the record
+@return true if record's doc_id > search tuple's doc_id */
+static
+RecordCompareAction doc_id_comparator(
+  const dtuple_t* search_tuple,
+  const rec_t* rec,
+  const dict_index_t* index,
+  const rec_offs *offsets)
+{
+  /* Get target doc_id from search tuple */
+  const dfield_t* search_field= dtuple_get_nth_field(search_tuple, 0);
+  const byte* search_data= static_cast<const byte*>(dfield_get_data(search_field));
+  doc_id_t target_doc_id= fts_read_doc_id(search_data);
+  ulint doc_col_pos= dict_col_get_clust_pos(
+    &index->table->cols[index->table->fts->doc_col], index);
+
+  ulint len;
+  const byte* doc_id_data= rec_get_nth_field(rec, offsets, doc_col_pos, &len);
+
+  if (len != sizeof(doc_id_t))
+    return RecordCompareAction::SKIP;
+
+  doc_id_t rec_doc_id= fts_read_doc_id(doc_id_data);
+  return (rec_doc_id > target_doc_id)
+    ? RecordCompareAction::PROCESS
+    : RecordCompareAction::SKIP;
+}
 
 /** Verify if a aux table name is a obsolete table
 by looking up the key word in the obsolete table names */
@@ -72,18 +104,6 @@ ulong	fts_max_token_size;
 /** Variable specifying the minimum FTS max token size */
 ulong	fts_min_token_size;
 
-
-// FIXME: testing
-static time_t elapsed_time;
-static ulint n_nodes;
-
-#ifdef FTS_CACHE_SIZE_DEBUG
-/** The cache size permissible lower limit (1K) */
-static const ulint FTS_CACHE_SIZE_LOWER_LIMIT_IN_MB = 1;
-
-/** The cache size permissible upper limit (1G) */
-static const ulint FTS_CACHE_SIZE_UPPER_LIMIT_IN_MB = 1024;
-#endif
 
 /** Time to sleep after DEADLOCK error before retrying operation. */
 static const std::chrono::milliseconds FTS_DEADLOCK_RETRY_WAIT(100);
@@ -156,28 +176,7 @@ const  fts_index_selector_t fts_index_selector[] = {
 	{  0 , NULL	 }
 };
 
-/** Default config values for FTS indexes on a table. */
-static const char* fts_config_table_insert_values_sql =
-	"PROCEDURE P() IS\n"
-	"BEGIN\n"
-	"\n"
-	"INSERT INTO $config_table VALUES('"
-		FTS_MAX_CACHE_SIZE_IN_MB "', '256');\n"
-	""
-	"INSERT INTO $config_table VALUES('"
-		FTS_OPTIMIZE_LIMIT_IN_SECS  "', '180');\n"
-	""
-	"INSERT INTO $config_table VALUES ('"
-		FTS_SYNCED_DOC_ID "', '0');\n"
-	""
-	"INSERT INTO $config_table VALUES ('"
-		FTS_TOTAL_DELETED_COUNT "', '0');\n"
-	"" /* Note: 0 == FTS_TABLE_STATE_RUNNING */
-	"INSERT INTO $config_table VALUES ('"
-		FTS_TABLE_STATE "', '0');\n"
-	"END;\n";
-
-/** FTS tokenize parmameter for plugin parser */
+/** FTS tokenize parameter for plugin parser */
 struct fts_tokenize_param_t {
 	fts_doc_t*	result_doc;	/*!< Result doc for tokens */
 	ulint		add_pos;	/*!< Added position for tokens */
@@ -194,7 +193,8 @@ dberr_t
 fts_sync(
 	fts_sync_t*	sync,
 	bool		unlock_cache,
-	bool		wait);
+	bool		wait,
+	THD*		thd);
 
 /****************************************************************//**
 Release all resources help by the words rb tree e.g., the node ilist. */
@@ -204,15 +204,6 @@ fts_words_free(
 /*===========*/
 	ib_rbt_t*	words)		/*!< in: rb tree of words */
 	MY_ATTRIBUTE((nonnull));
-#ifdef FTS_CACHE_SIZE_DEBUG
-/****************************************************************//**
-Read the max cache size parameter from the config table. */
-static
-void
-fts_update_max_cache_size(
-/*======================*/
-	fts_sync_t*	sync);		/*!< in: sync state */
-#endif
 
 /*********************************************************************//**
 This function fetches the document just inserted right before
@@ -224,30 +215,6 @@ fts_add_doc_by_id(
 /*==============*/
 	fts_trx_table_t*ftt,		/*!< in: FTS trx table */
 	doc_id_t	doc_id);	/*!< in: doc id */
-
-/** Tokenize a document.
-@param[in,out]	doc	document to tokenize
-@param[out]	result	tokenization result
-@param[in]	parser	pluggable parser */
-static
-void
-fts_tokenize_document(
-	fts_doc_t*		doc,
-	fts_doc_t*		result,
-	st_mysql_ftparser*	parser);
-
-/** Continue to tokenize a document.
-@param[in,out]	doc	document to tokenize
-@param[in]	add_pos	add this position to all tokens from this tokenization
-@param[out]	result	tokenization result
-@param[in]	parser	pluggable parser */
-static
-void
-fts_tokenize_document_next(
-	fts_doc_t*		doc,
-	ulint			add_pos,
-	fts_doc_t*		result,
-	st_mysql_ftparser*	parser);
 
 /** Create the vector of fts_get_doc_t instances.
 @param[in,out]	cache	fts cache
@@ -283,7 +250,6 @@ fts_cache_destroy(fts_cache_t* cache)
 /** Get a character set based on precise type.
 @param prtype precise type
 @return the corresponding character set */
-UNIV_INLINE
 CHARSET_INFO*
 fts_get_charset(ulint prtype)
 {
@@ -315,7 +281,6 @@ fts_get_charset(ulint prtype)
 
 /****************************************************************//**
 This function loads the default InnoDB stopword list */
-static
 void
 fts_load_default_stopword(
 /*======================*/
@@ -360,187 +325,162 @@ fts_load_default_stopword(
 	stopword_info->status = STOPWORD_FROM_DEFAULT;
 }
 
-/****************************************************************//**
-Callback function to read a single stopword value.
-@return Always return TRUE */
-static
-ibool
-fts_read_stopword(
-/*==============*/
-	void*		row,		/*!< in: sel_node_t* */
-	void*		user_arg)	/*!< in: pointer to ib_vector_t */
-{
-	ib_alloc_t*	allocator;
-	fts_stopword_t*	stopword_info;
-	sel_node_t*	sel_node;
-	que_node_t*	exp;
-	ib_rbt_t*	stop_words;
-	dfield_t*	dfield;
-	fts_string_t	str;
-	mem_heap_t*	heap;
-	ib_rbt_bound_t	parent;
-	dict_table_t*	table;
-
-	sel_node = static_cast<sel_node_t*>(row);
-	table = sel_node->table_list->table;
-	stopword_info = static_cast<fts_stopword_t*>(user_arg);
-
-	stop_words = stopword_info->cached_stopword;
-	allocator =  static_cast<ib_alloc_t*>(stopword_info->heap);
-	heap = static_cast<mem_heap_t*>(allocator->arg);
-
-	exp = sel_node->select_list;
-
-	/* We only need to read the first column */
-	dfield = que_node_get_val(exp);
-
-	str.f_n_char = 0;
-	str.f_str = static_cast<byte*>(dfield_get_data(dfield));
-	str.f_len = dfield_get_len(dfield);
-	exp = que_node_get_next(exp);
-	ut_ad(exp);
-
-	if (table->versioned()) {
-		dfield = que_node_get_val(exp);
-		ut_ad(dfield_get_type(dfield)->vers_sys_end());
-		void* data = dfield_get_data(dfield);
-		ulint len = dfield_get_len(dfield);
-		if (table->versioned_by_id()) {
-			ut_ad(len == sizeof trx_id_max_bytes);
-			if (0 != memcmp(data, trx_id_max_bytes, len)) {
-				return true;
-			}
-		} else {
-			ut_ad(len == sizeof timestamp_max_bytes);
-			if (0 != memcmp(data, timestamp_max_bytes, len)) {
-				return true;
-			}
-		}
-	}
-	ut_ad(!que_node_get_next(exp));
-
-	/* Only create new node if it is a value not already existed */
-	if (str.f_len != UNIV_SQL_NULL
-	    && rbt_search(stop_words, &parent, &str) != 0) {
-
-		fts_tokenizer_word_t	new_word;
-
-		new_word.nodes = ib_vector_create(
-			allocator, sizeof(fts_node_t), 4);
-
-		new_word.text.f_str = static_cast<byte*>(
-			 mem_heap_alloc(heap, str.f_len + 1));
-
-		memcpy(new_word.text.f_str, str.f_str, str.f_len);
-
-		new_word.text.f_n_char = 0;
-		new_word.text.f_len = str.f_len;
-		new_word.text.f_str[str.f_len] = 0;
-
-		rbt_insert(stop_words, &new_word, &new_word);
-	}
-
-	return(TRUE);
-}
-
-/******************************************************************//**
-Load user defined stopword from designated user table
+/** Load user defined stopword from designated user table
+@param fts              fulltext structure
+@param stopword_table   stopword table
+@param stopword_info    stopword information
 @return whether the operation is successful */
-static
-bool
-fts_load_user_stopword(
-/*===================*/
-	fts_t*		fts,			/*!< in: FTS struct */
-	const char*	stopword_table_name,	/*!< in: Stopword table
-						name */
-	fts_stopword_t*	stopword_info)		/*!< in: Stopword info */
+bool fts_load_user_stopword(FTSQueryExecutor *executor, fts_t *fts,
+                            const char *stopword_table,
+                            fts_stopword_t *stopword_info) noexcept
 {
-	if (!fts->dict_locked) {
-		dict_sys.lock(SRW_LOCK_CALL);
-	}
-
-	/* Validate the user table existence in the right format */
-	bool ret= false;
-	const char* row_end;
-	stopword_info->charset = fts_valid_stopword_table(stopword_table_name,
-							  &row_end);
-	if (!stopword_info->charset) {
+  trx_t* trx= executor->trx();
+  if (!fts->dict_locked) dict_sys.lock(SRW_LOCK_CALL);
+  /* Validate the user table existence in the right format */
+  bool ret= false;
+  const char *row_end;
+  stopword_info->charset= fts_valid_stopword_table(
+    stopword_table, &row_end);
+  if (!stopword_info->charset)
+  {
 cleanup:
-		if (!fts->dict_locked) {
-			dict_sys.unlock();
-		}
+    if (!fts->dict_locked) dict_sys.unlock();
+    return ret;
+  }
 
-		return ret;
-	}
+  if (!stopword_info->cached_stopword)
+  {
+    /* Create the stopword RB tree with the stopword column
+    charset. All comparison will use this charset */
+    stopword_info->cached_stopword= rbt_create_arg_cmp(
+      sizeof(fts_tokenizer_word_t), innobase_fts_text_cmp,
+             (void*)stopword_info->charset);
+  }
 
-	trx_t* trx = trx_create();
-	trx->op_info = "Load user stopword table into FTS cache";
+  /* Load the stopword table */
+  dict_table_t* table=
+    dict_sys.load_table({stopword_table, strlen(stopword_table)});
+  if (!table)
+    goto cleanup;
 
-	if (!stopword_info->cached_stopword) {
-		/* Create the stopword RB tree with the stopword column
-		charset. All comparison will use this charset */
-		stopword_info->cached_stopword = rbt_create_arg_cmp(
-			sizeof(fts_tokenizer_word_t), innobase_fts_text_cmp,
-			(void*)stopword_info->charset);
+  /* Use the passed executor's transaction */
+  trx->op_info= "Load user stopword table into FTS cache";
+  ib_rbt_t* stop_words= stopword_info->cached_stopword;
+  ib_alloc_t* allocator= static_cast<ib_alloc_t*>(stopword_info->heap);
+  mem_heap_t* heap= static_cast<mem_heap_t*>(allocator->arg);
 
-	}
+  /* Find the field number for 'value' column */
+  dict_index_t* clust_index= dict_table_get_first_index(table);
+  ulint value_field_no= ULINT_UNDEFINED;
+  for (ulint i= 0; i < dict_index_get_n_fields(clust_index); i++)
+  {
+    const dict_field_t* field= dict_index_get_nth_field(clust_index, i);
+    if (strcmp(field->name, "value") == 0)
+    {
+      value_field_no= i;
+      break;
+    }
+  }
+  if (value_field_no == ULINT_UNDEFINED)
+  {
+    sql_print_error("InnoDB: Could not find 'value' column in "
+		    "stopword table %s", stopword_table);
+    goto cleanup;
+  }
 
-	pars_info_t* info = pars_info_create();
+  auto process_stopword= [&](const rec_t* rec, const dict_index_t* index,
+                             const rec_offs* offsets) -> dberr_t
+  {
+    mem_heap_t *offsets_heap= nullptr;
+    if (offsets == nullptr)
+      offsets= rec_get_offsets(rec, index, nullptr, index->n_core_fields,
+                               ULINT_UNDEFINED, &offsets_heap);
 
-	pars_info_bind_id(info, "table_stopword", stopword_table_name);
-	pars_info_bind_id(info, "row_end", row_end);
+    ulint field_len;
+    const byte* field_data= rec_get_nth_field(rec, offsets, value_field_no,
+                                              &field_len);
 
-	pars_info_bind_function(info, "my_func", fts_read_stopword,
-				stopword_info);
+    if (field_len == UNIV_SQL_NULL) return DB_SUCCESS;
 
-	que_t* graph = pars_sql(
-		info,
-		"PROCEDURE P() IS\n"
-		"DECLARE FUNCTION my_func;\n"
-		"DECLARE CURSOR c IS"
-		" SELECT value, $row_end"
-		" FROM $table_stopword;\n"
-		"BEGIN\n"
-		"\n"
-		"OPEN c;\n"
-		"WHILE 1 = 1 LOOP\n"
-		"  FETCH c INTO my_func();\n"
-		"  IF c % NOTFOUND THEN\n"
-		"    EXIT;\n"
-		"  END IF;\n"
-		"END LOOP;\n"
-		"CLOSE c;"
-		"END;\n");
+    ib_rbt_bound_t parent;
+    fts_string_t str;
+    str.f_n_char= 0;
+    str.f_str= const_cast<byte*>(field_data);
+    str.f_len= field_len;
 
-	for (;;) {
-		dberr_t error = fts_eval_sql(trx, graph);
+    /* Handle system versioning - check row_end column if versioned */
+    if (table->versioned())
+    {
+      ulint end_len;
+      const byte* end_data= rec_get_nth_field(
+        rec, offsets, table->vers_end + index->n_uniq + 2, &end_len);
 
-		if (UNIV_LIKELY(error == DB_SUCCESS)) {
-			fts_sql_commit(trx);
-			stopword_info->status = STOPWORD_USER_TABLE;
-			break;
-		} else {
-			fts_sql_rollback(trx);
+      if (table->versioned_by_id())
+      {
+        ut_ad(end_len == sizeof trx_id_max_bytes);
+        if (0 != memcmp(end_data, trx_id_max_bytes, end_len))
+          goto func_exit;
+      }
+      else
+      {
+        ut_ad(end_len == sizeof timestamp_max_bytes);
+        if (!IS_MAX_TIMESTAMP(end_data))
+          goto func_exit;
+      }
+    }
 
-			if (error == DB_LOCK_WAIT_TIMEOUT) {
-				ib::warn() << "Lock wait timeout reading user"
-					" stopword table. Retrying!";
+    if (str.f_len != UNIV_SQL_NULL &&
+        rbt_search(stop_words, &parent, &str) != 0)
+    {
+      fts_tokenizer_word_t new_word;
+      new_word.nodes= ib_vector_create(allocator, sizeof(fts_node_t), 4);
+      new_word.text.f_str= static_cast<byte*>(
+        mem_heap_alloc(heap, str.f_len + 1));
+      memcpy(new_word.text.f_str, str.f_str, str.f_len);
+      new_word.text.f_n_char= 0;
+      new_word.text.f_len= str.f_len;
+      new_word.text.f_str[str.f_len]= 0;
+      rbt_insert(stop_words, &new_word, &new_word);
+    }
+func_exit:
+    if (offsets_heap) mem_heap_free(offsets_heap);
+    return DB_SUCCESS; /* Continue processing */
+  };
 
-				trx->error_state = DB_SUCCESS;
-			} else {
-				ib::error() << "Error '" << error
-					<< "' while reading user stopword"
-					" table.";
-				ret = FALSE;
-				break;
-			}
-		}
-	}
-
-	que_graph_free(graph);
-	trx->free();
-	ret = true;
-	goto cleanup;
+  RecordCallback callback(process_stopword,
+                          [](const dtuple_t*, const rec_t*,
+                             const dict_index_t*, const rec_offs*) {
+                             return RecordCompareAction::PROCESS;
+                          });
+  /* Read all records from the stopword table */
+  for (;;)
+  {
+    dberr_t error= executor->read_by_index(
+      table, clust_index, nullptr, PAGE_CUR_G, callback);
+    if (UNIV_LIKELY(error == DB_SUCCESS))
+    {
+      stopword_info->status= STOPWORD_USER_TABLE;
+      ret= true;
+      break;
+    }
+    else
+    {
+      if (error == DB_LOCK_WAIT_TIMEOUT)
+      {
+        sql_print_warning("InnoDB: Lock wait timeout reading "
+                          "user stopword table. Retrying!");
+        trx->error_state= DB_SUCCESS;
+      }
+      else
+      {
+        sql_print_error("InnoDB: Error '%s' while reading user "
+                        "stopword table.", ut_strerr(error));
+        ret= false;
+        break;
+      }
+    }
+  }
+  goto cleanup;
 }
 
 /******************************************************************//**
@@ -602,6 +542,49 @@ fts_cache_init(
 
 		fts_index_cache_init(cache->sync_heap, index_cache);
 	}
+}
+
+/** Construct the name of an internal FTS table for the given table.
+@param[in]      fts_table       metadata on fulltext-indexed table
+@param[out]     table_name      a name up to MAX_FULL_NAME_LEN
+@param[in]      dict_locked     whether dict_sys.latch is being held */
+void fts_get_table_name(const fts_table_t* fts_table, char* table_name,
+                        bool dict_locked)
+{
+  if (!dict_locked) dict_sys.freeze(SRW_LOCK_CALL);
+  ut_ad(dict_sys.frozen());
+  /* Include the separator as well. */
+  const size_t dbname_len= fts_table->table->name.dblen() + 1;
+  ut_ad(dbname_len > 1);
+  memcpy(table_name, fts_table->table->name.m_name, dbname_len);
+  if (!dict_locked) dict_sys.unfreeze();
+
+  memcpy(table_name += dbname_len, "FTS_", 4);
+  table_name += 4;
+  int len;
+  switch (fts_table->type)
+  {
+    case FTS_COMMON_TABLE:
+      len= fts_write_object_id(fts_table->table_id, table_name,
+                               FTS_AUX_MIN_TABLE_ID_LENGTH);
+      break;
+
+    case FTS_INDEX_TABLE:
+      len= fts_write_object_id(fts_table->table_id, table_name,
+                               FTS_AUX_MIN_TABLE_ID_LENGTH);
+      table_name[len]= '_';
+      ++len;
+      len+= fts_write_object_id(fts_table->index_id, table_name + len,
+                                FTS_AUX_MIN_TABLE_ID_LENGTH - len);
+      break;
+
+    default: ut_error;
+  }
+  ut_a(len >= 16);
+  ut_a(len < FTS_AUX_MIN_TABLE_ID_LENGTH);
+  table_name+= len;
+  *table_name++= '_';
+  strcpy(table_name, fts_table->suffix);
 }
 
 /****************************************************************//**
@@ -896,37 +879,10 @@ fts_index_get_charset(
 /*==================*/
 	dict_index_t*		index)		/*!< in: FTS index */
 {
-	CHARSET_INFO*		charset = NULL;
-	dict_field_t*		field;
-	ulint			prtype;
+	dict_field_t* field = dict_index_get_nth_field(index, 0);
+	ulint prtype = field->col->prtype;
 
-	field = dict_index_get_nth_field(index, 0);
-	prtype = field->col->prtype;
-
-	charset = fts_get_charset(prtype);
-
-#ifdef FTS_DEBUG
-	/* Set up charset info for this index. Please note all
-	field of the FTS index should have the same charset */
-	for (i = 1; i < index->n_fields; i++) {
-		CHARSET_INFO*   fld_charset;
-
-		field = dict_index_get_nth_field(index, i);
-		prtype = field->col->prtype;
-
-		fld_charset = fts_get_charset(prtype);
-
-		/* All FTS columns should have the same charset */
-		if (charset) {
-			ut_a(charset == fld_charset);
-		} else {
-			charset = fld_charset;
-		}
-	}
-#endif
-
-	return(charset);
-
+	return fts_get_charset(prtype);
 }
 /****************************************************************//**
 Create an FTS index cache.
@@ -1093,37 +1049,6 @@ fts_get_index_cache(
 
 	return(NULL);
 }
-
-#ifdef FTS_DEBUG
-/*********************************************************************//**
-Search the index cache for a get_doc structure.
-@return the fts_get_doc_t item else NULL */
-static
-fts_get_doc_t*
-fts_get_index_get_doc(
-/*==================*/
-	fts_cache_t*		cache,		/*!< in: cache to search */
-	const dict_index_t*	index)		/*!< in: index to search for */
-{
-	ulint			i;
-
-	mysql_mutex_assert_owner(&cache->init_lock);
-
-	for (i = 0; i < ib_vector_size(cache->get_docs); ++i) {
-		fts_get_doc_t*	get_doc;
-
-		get_doc = static_cast<fts_get_doc_t*>(
-			ib_vector_get(cache->get_docs, i));
-
-		if (get_doc->index_cache->index == index) {
-
-			return(get_doc);
-		}
-	}
-
-	return(NULL);
-}
-#endif
 
 /**********************************************************************//**
 Find an existing word, or if not found, create one and return it.
@@ -1501,10 +1426,6 @@ fts_rename_aux_tables(
 
 			err = fts_rename_one_aux_table(
 				new_name, old_table_name, trx);
-
-			DBUG_EXECUTE_IF("fts_rename_failure",
-					err = DB_DEADLOCK;
-					fts_sql_rollback(trx););
 
 			if (err != DB_SUCCESS) {
 				return(err);
@@ -1894,86 +1815,81 @@ CREATE TABLE $FTS_PREFIX_CONFIG
 @param[in]	skip_doc_id_index	Skip index on doc id
 @return DB_SUCCESS if succeed */
 dberr_t
-fts_create_common_tables(
-	trx_t*		trx,
-	dict_table_t*	table,
-	bool		skip_doc_id_index)
+fts_create_common_tables(trx_t *trx, dict_table_t *table,
+                         bool skip_doc_id_index)
 {
-	dberr_t		error;
-	que_t*		graph;
-	fts_table_t	fts_table;
-	mem_heap_t*	heap = mem_heap_create(1024);
-	pars_info_t*	info;
-	char		fts_name[MAX_FULL_NAME_LEN];
-	char		full_name[sizeof(fts_common_tables) / sizeof(char*)]
-				[MAX_FULL_NAME_LEN];
+  dberr_t error= DB_SUCCESS;
+  char full_name[sizeof(fts_common_tables) / sizeof(char*)][MAX_FULL_NAME_LEN];
+  dict_index_t *index= nullptr;
+  fts_table_t fts_table;
+  FTS_INIT_FTS_TABLE(&fts_table, NULL, FTS_COMMON_TABLE, table);
+  error = fts_drop_common_tables(trx, &fts_table, true);
+  if (error != DB_SUCCESS) return error;
+  mem_heap_t *heap= mem_heap_create(1024);
 
-	dict_index_t*					index = NULL;
+  FTSQueryExecutor executor(trx, table);
+  /* Create the FTS tables that are common to an FTS index. */
+  for (ulint i= 0; fts_common_tables[i]; ++i)
+  {
+    fts_table.suffix= fts_common_tables[i];
+    fts_get_table_name(&fts_table, full_name[i], true);
+    dict_table_t *common_table= fts_create_one_common_table(
+      trx, table, full_name[i], fts_table.suffix, heap);
+    if (!common_table)
+    {
+      trx->error_state= DB_SUCCESS;
+      error= DB_ERROR;
+      mem_heap_free(heap);
+      return error;
+    }
 
-	FTS_INIT_FTS_TABLE(&fts_table, NULL, FTS_COMMON_TABLE, table);
+    if (i == 2)
+    {
+      ut_ad(!strcmp(fts_common_tables[2], "CONFIG"));
+      executor.set_config_table(common_table);
+    }
 
-	error = fts_drop_common_tables(trx, &fts_table, true);
+    mem_heap_empty(heap);
+  }
 
-	if (error != DB_SUCCESS) {
+  /** Does the following insert operation:
+  INSERT INTO $config_table VALUES('"FTS_MAX_CACHE_SIZE_IN_MB"', '256');"
+  INSERT INTO $config_table VALUES('"FTS_OPTIMIZE_LIMIT_IN_SECS"', '180');"
+  INSERT INTO $config_table VALUES ('"FTS_SYNCED_DOC_ID "', '0');"
+  INSERT INTO $config_table VALUES ('"FTS_TOTAL_DELETED_COUNT "', '0');"
+  INSERT INTO $config_table VALUES ('"FTS_TABLE_STATE "', '0');" */
+  error= executor.insert_config_record(FTS_MAX_CACHE_SIZE_IN_MB, "256");
+  if (error == DB_SUCCESS)
+    error= executor.insert_config_record(FTS_OPTIMIZE_LIMIT_IN_SECS, "180");
 
-		goto func_exit;
-	}
+  if (error == DB_SUCCESS)
+    error= executor.insert_config_record(FTS_SYNCED_DOC_ID, "0");
 
-	/* Create the FTS tables that are common to an FTS index. */
-	for (ulint i = 0; fts_common_tables[i] != NULL; ++i) {
+  if (error == DB_SUCCESS)
+    error= executor.insert_config_record(FTS_TOTAL_DELETED_COUNT, "0");
 
-		fts_table.suffix = fts_common_tables[i];
-		fts_get_table_name(&fts_table, full_name[i], true);
-		dict_table_t*	common_table = fts_create_one_common_table(
-			trx, table, full_name[i], fts_table.suffix, heap);
+  if (error == DB_SUCCESS)
+    error= executor.insert_config_record(FTS_TABLE_STATE, "0");
 
-		if (!common_table) {
-			trx->error_state = DB_SUCCESS;
-			error = DB_ERROR;
-			goto func_exit;
-		}
+  if (error != DB_SUCCESS || skip_doc_id_index) goto func_exit;
 
-		mem_heap_empty(heap);
-	}
+  if (table->versioned())
+  {
+    index= dict_mem_index_create(table, FTS_DOC_ID_INDEX.str, DICT_UNIQUE, 2);
+    dict_mem_index_add_field(index, FTS_DOC_ID.str, 0);
+    dict_mem_index_add_field(index, table->cols[table->vers_end].name(*table).str, 0);
+  }
+  else
+  {
+    index= dict_mem_index_create(table, FTS_DOC_ID_INDEX.str, DICT_UNIQUE, 1);
+    dict_mem_index_add_field(index, FTS_DOC_ID.str, 0);
+  }
 
-	/* Write the default settings to the config table. */
-	info = pars_info_create();
-
-	fts_table.suffix = "CONFIG";
-	fts_get_table_name(&fts_table, fts_name, true);
-	pars_info_bind_id(info, "config_table", fts_name);
-
-	graph = pars_sql(
-		info, fts_config_table_insert_values_sql);
-
-	error = fts_eval_sql(trx, graph);
-
-	que_graph_free(graph);
-
-	if (error != DB_SUCCESS || skip_doc_id_index) {
-
-		goto func_exit;
-	}
-
-	if (table->versioned()) {
-		index = dict_mem_index_create(table, FTS_DOC_ID_INDEX_NAME,
-					      DICT_UNIQUE, 2);
-		dict_mem_index_add_field(index, FTS_DOC_ID_COL_NAME, 0);
-		dict_mem_index_add_field(index, table->cols[table->vers_end].name(*table), 0);
-	} else {
-		index = dict_mem_index_create(table, FTS_DOC_ID_INDEX_NAME,
-					      DICT_UNIQUE, 1);
-		dict_mem_index_add_field(index, FTS_DOC_ID_COL_NAME, 0);
-	}
-
-	error =	row_create_index_for_mysql(index, trx, NULL,
-					   FIL_ENCRYPTION_DEFAULT,
-					   FIL_DEFAULT_ENCRYPTION_KEY);
-
+  error= row_create_index_for_mysql(index, trx, NULL, FIL_ENCRYPTION_DEFAULT,
+                                    FIL_DEFAULT_ENCRYPTION_KEY);
 func_exit:
-	mem_heap_free(heap);
-
-	return(error);
+  mem_heap_free(heap);
+  return error;
 }
 
 /** Create one FTS auxiliary index table for an FTS index.
@@ -2028,7 +1944,7 @@ fts_create_one_index_table(
 			       FTS_INDEX_DOC_COUNT_LEN);
 
 	/* The precise type calculation is as follows:
-	least signficiant byte: MySQL type code (not applicable for sys cols)
+	least significant byte: MySQL type code (not applicable for sys cols)
 	second least : DATA_NOT_NULL | DATA_BINARY_TYPE
 	third least  : the MySQL charset-collation code (DATA_MTYPE_MAX) */
 
@@ -2039,6 +1955,10 @@ fts_create_one_index_table(
 
 	dict_table_add_system_columns(new_table, heap);
 	error = row_create_table_for_mysql(new_table, trx);
+
+	DBUG_EXECUTE_IF("fts_index_table_fail",
+			trx->rollback();
+			error = DB_FAIL;);
 
 	if (error == DB_SUCCESS) {
 		dict_index_t*	index = dict_mem_index_create(
@@ -2206,62 +2126,17 @@ static int fts_ptr1_ptr2_cmp(const void *p1, const void *p2)
   return b > a ? -1 : a > b;
 }
 
-/******************************************************************//**
-Create a savepoint instance.
-@return savepoint instance */
-static
-fts_savepoint_t*
-fts_savepoint_create(
-/*=================*/
-	ib_vector_t*	savepoints,		/*!< out: InnoDB transaction */
-	const void*	name,			/*!< in: savepoint */
-	mem_heap_t*	heap)			/*!< in: heap */
-{
-	fts_savepoint_t*	savepoint;
-
-	savepoint = static_cast<fts_savepoint_t*>(
-		ib_vector_push(savepoints, NULL));
-
-	memset(savepoint, 0x0, sizeof(*savepoint));
-	savepoint->name = name;
-	static_assert(!offsetof(fts_trx_table_t, table), "ABI");
-	savepoint->tables = rbt_create(sizeof(fts_trx_table_t*), fts_ptr2_cmp);
-
-	return(savepoint);
-}
-
-/******************************************************************//**
-Create an FTS trx.
+/** Create an FTS trx.
+@param trx InnoDB transaction
 @return FTS trx */
 fts_trx_t*
-fts_trx_create(
-/*===========*/
-	trx_t*	trx)				/*!< in/out: InnoDB
-						transaction */
+fts_trx_create(trx_t *trx)
 {
-	fts_trx_t*		ftt;
-	ib_alloc_t*		heap_alloc;
-	mem_heap_t*		heap = mem_heap_create(1024);
-
-	ut_a(trx->fts_trx == NULL);
-
-	ftt = static_cast<fts_trx_t*>(mem_heap_alloc(heap, sizeof(fts_trx_t)));
-	ftt->trx = trx;
-	ftt->heap = heap;
-
-	heap_alloc = ib_heap_allocator_create(heap);
-
-	ftt->savepoints = static_cast<ib_vector_t*>(ib_vector_create(
-		heap_alloc, sizeof(fts_savepoint_t), 4));
-
-	ftt->last_stmt = static_cast<ib_vector_t*>(ib_vector_create(
-		heap_alloc, sizeof(fts_savepoint_t), 4));
-
-	/* Default instance has no name and no heap. */
-	fts_savepoint_create(ftt->savepoints, NULL, NULL);
-	fts_savepoint_create(ftt->last_stmt, NULL, NULL);
-
-	return(ftt);
+  ut_a(!trx->fts_trx);
+  mem_heap_t *heap {mem_heap_create(1024)};
+  static_assert(!offsetof(fts_trx_table_t, table), "ABI");
+  return new (mem_heap_alloc(heap, sizeof(fts_trx_t)))
+    fts_trx_t{trx, rbt_create(sizeof(fts_trx_table_t*), fts_ptr2_cmp), heap};
 }
 
 /** Compare two doc_id */
@@ -2277,60 +2152,20 @@ int fts_doc_id_cmp(const void *p1, const void *p2)
                     *static_cast<const doc_id_t*>(p2));
 }
 
-/******************************************************************//**
-Create an FTS trx table.
+/** Create an FTS trx table.
+@param fts_trx fulltext transaction
+@param table fulltext table
 @return FTS trx table */
 static
 fts_trx_table_t*
-fts_trx_table_create(
-/*=================*/
-	fts_trx_t*	fts_trx,		/*!< in: FTS trx */
-	dict_table_t*	table)			/*!< in: table */
+fts_trx_table_create(fts_trx_t *fts_trx, dict_table_t *table)
 {
-	fts_trx_table_t*	ftt;
-
-	ftt = static_cast<fts_trx_table_t*>(
-		mem_heap_zalloc(fts_trx->heap, sizeof *ftt));
-
-	ftt->table = table;
-	ftt->fts_trx = fts_trx;
-
-	static_assert(!offsetof(fts_trx_row_t, doc_id), "ABI");
-	ftt->rows = rbt_create(sizeof(fts_trx_row_t), fts_doc_id_cmp);
-
-	return(ftt);
-}
-
-/******************************************************************//**
-Clone an FTS trx table.
-@return FTS trx table */
-static
-fts_trx_table_t*
-fts_trx_table_clone(
-/*=================*/
-	const fts_trx_table_t*	ftt_src)	/*!< in: FTS trx */
-{
-	fts_trx_table_t*	ftt;
-
-	ftt = static_cast<fts_trx_table_t*>(
-		mem_heap_alloc(ftt_src->fts_trx->heap, sizeof(*ftt)));
-
-	memset(ftt, 0x0, sizeof(*ftt));
-
-	ftt->table = ftt_src->table;
-	ftt->fts_trx = ftt_src->fts_trx;
-
-	static_assert(!offsetof(fts_trx_row_t, doc_id), "ABI");
-	ftt->rows = rbt_create(sizeof(fts_trx_row_t), fts_doc_id_cmp);
-
-	/* Copy the rb tree values to the new savepoint. */
-	rbt_merge_uniq(ftt->rows, ftt_src->rows);
-
-	/* These are only added on commit. At this stage we only have
-	the updated row state. */
-	ut_a(ftt_src->added_doc_ids == NULL);
-
-	return(ftt);
+  return new (mem_heap_alloc(fts_trx->heap, sizeof(fts_trx_table_t)))
+    fts_trx_table_t{table, fts_trx,
+                    static_cast<ib_vector_t*>
+                    (ib_vector_create(ib_heap_allocator_create(fts_trx->heap),
+                                      sizeof(fts_trx_row_t), 16)),
+                    nullptr, nullptr, nullptr};
 }
 
 /******************************************************************//**
@@ -2341,13 +2176,11 @@ fts_trx_table_t*
 fts_trx_init(
 /*=========*/
 	trx_t*			trx,		/*!< in: transaction */
-	dict_table_t*		table,		/*!< in: FTS table instance */
-	ib_vector_t*		savepoints)	/*!< in: Savepoints */
+	dict_table_t*		table)		/*!< in: FTS table */
 {
 	fts_trx_table_t*	ftt;
 	ib_rbt_bound_t		parent;
-	ib_rbt_t* tables = static_cast<fts_savepoint_t*>(
-		ib_vector_last(savepoints))->tables;
+	ib_rbt_t*		tables = trx->fts_trx->tables;
 	rbt_search_cmp(tables, &parent, &table, fts_ptr1_ptr2_cmp, nullptr);
 
 	if (parent.result == 0) {
@@ -2365,181 +2198,79 @@ fts_trx_init(
 	return(ftt);
 }
 
-/******************************************************************//**
-Notify the FTS system about an operation on an FTS-indexed table. */
-static
-void
-fts_trx_table_add_op(
-/*=================*/
-	fts_trx_table_t*ftt,			/*!< in: FTS trx table */
-	doc_id_t	doc_id,			/*!< in: doc id */
-	fts_row_state	state,			/*!< in: state of the row */
-	ib_vector_t*	fts_indexes)		/*!< in: FTS indexes affected */
+/** Apply an operation to the state of a row.
+@param rows    rows changed in the transaction, indexed by doc-id
+@param doc_id  document identifier
+@param state   the operation */
+static void fts_trx_row_apply(ib_rbt_t *rows, doc_id_t doc_id,
+                              fts_row_state state)
 {
-	ib_rbt_t*	rows;
-	ib_rbt_bound_t	parent;
+  ib_rbt_bound_t parent;
+  rbt_search(rows, &parent, &doc_id);
 
-	rows = ftt->rows;
-	rbt_search(rows, &parent, &doc_id);
-
-	/* Row id found, update state, and if new state is FTS_NOTHING,
-	we delete the row from our tree. */
-	if (parent.result == 0) {
-		fts_trx_row_t*	row = rbt_value(fts_trx_row_t, parent.last);
-
-		row->state = fts_trx_row_get_new_state(row->state, state);
-
-		if (row->state == FTS_NOTHING) {
-			if (row->fts_indexes) {
-				ib_vector_free(row->fts_indexes);
-			}
-
-			ut_free(rbt_remove_node(rows, parent.last));
-			row = NULL;
-		} else if (row->fts_indexes != NULL) {
-			ib_vector_free(row->fts_indexes);
-			row->fts_indexes = fts_indexes;
-		}
-
-	} else { /* Row-id not found, create a new one. */
-		fts_trx_row_t	row;
-
-		row.doc_id = doc_id;
-		row.state = state;
-		row.fts_indexes = fts_indexes;
-
-		rbt_add_node(rows, &parent, &row);
-	}
+  /* Row id found, update state, and if new state is FTS_NOTHING,
+  we delete the row from our tree. */
+  if (parent.result == 0)
+  {
+    fts_trx_row_t *row= rbt_value(fts_trx_row_t, parent.last);
+    row->state= fts_trx_row_get_new_state(row->state, state);
+    if (row->state == FTS_NOTHING)
+      ut_free(rbt_remove_node(rows, parent.last));
+  }
+  else
+  {
+    /* dummy undo_no=0; we are in fts_commit_table(), cannot rollback */
+    fts_trx_row_t row{doc_id, state, 0};
+    rbt_add_node(rows, &parent, &row);
+  }
 }
 
-/******************************************************************//**
-Notify the FTS system about an operation on an FTS-indexed table. */
-void
-fts_trx_add_op(
-/*===========*/
-	trx_t*		trx,			/*!< in: InnoDB transaction */
-	dict_table_t*	table,			/*!< in: table */
-	doc_id_t	doc_id,			/*!< in: new doc id */
-	fts_row_state	state,			/*!< in: state of the row */
-	ib_vector_t*	fts_indexes)		/*!< in: FTS indexes affected
-						(NULL=all) */
+/** Merge the operations of a transaction into the state of the rows.
+@param ftt  FTS table of a committing transaction
+@return rows changed, indexed by doc-id */
+static ib_rbt_t *fts_trx_table_fold(const fts_trx_table_t *ftt) noexcept
 {
-	fts_trx_table_t*	tran_ftt;
-	fts_trx_table_t*	stmt_ftt;
-
-	if (!trx->fts_trx) {
-		trx->fts_trx = fts_trx_create(trx);
-	}
-
-	tran_ftt = fts_trx_init(trx, table, trx->fts_trx->savepoints);
-	stmt_ftt = fts_trx_init(trx, table, trx->fts_trx->last_stmt);
-
-	fts_trx_table_add_op(tran_ftt, doc_id, state, fts_indexes);
-	fts_trx_table_add_op(stmt_ftt, doc_id, state, fts_indexes);
+  static_assert(!offsetof(fts_trx_row_t, doc_id), "ABI");
+  ib_rbt_t *rows= rbt_create(sizeof(fts_trx_row_t), fts_doc_id_cmp);
+  for (ulint i= 0; i < ib_vector_size(ftt->ops); i++)
+  {
+    const fts_trx_row_t *op= static_cast<const fts_trx_row_t*>
+      (ib_vector_get_const(ftt->ops, i));
+    fts_trx_row_apply(rows, op->doc_id, op->state);
+  }
+  return rows;
 }
 
-/******************************************************************//**
-Fetch callback that converts a textual document id to a binary value and
-stores it in the given place.
-@return always returns NULL */
-static
-ibool
-fts_fetch_store_doc_id(
-/*===================*/
-	void*		row,			/*!< in: sel_node_t* */
-	void*		user_arg)		/*!< in: doc_id_t* to store
-						doc_id in */
+void fts_trx_add_op(trx_t *trx, dict_table_t *table, doc_id_t doc_id,
+                    fts_row_state state) noexcept
 {
-	int		n_parsed;
-	sel_node_t*	node = static_cast<sel_node_t*>(row);
-	doc_id_t*	doc_id = static_cast<doc_id_t*>(user_arg);
-	dfield_t*	dfield = que_node_get_val(node->select_list);
-	dtype_t*	type = dfield_get_type(dfield);
-	ulint		len = dfield_get_len(dfield);
+  ut_ad(trx->undo_no);
+  if (!trx->fts_trx)
+    trx->fts_trx= fts_trx_create(trx);
 
-	char		buf[32];
-
-	ut_a(dtype_get_mtype(type) == DATA_VARCHAR);
-	ut_a(len > 0 && len < sizeof(buf));
-
-	memcpy(buf, dfield_get_data(dfield), len);
-	buf[len] = '\0';
-
-	n_parsed = sscanf(buf, FTS_DOC_ID_FORMAT, doc_id);
-	ut_a(n_parsed == 1);
-
-	return(FALSE);
+  new (ib_vector_push(fts_trx_init(trx, table)->ops, nullptr))
+    fts_trx_row_t{doc_id, state, trx->undo_no};
 }
 
-#ifdef FTS_CACHE_SIZE_DEBUG
-/******************************************************************//**
-Get the max cache size in bytes. If there is an error reading the
-value we simply print an error message here and return the default
-value to the caller.
-@return max cache size in bytes */
-static
-ulint
-fts_get_max_cache_size(
-/*===================*/
-	trx_t*		trx,			/*!< in: transaction */
-	fts_table_t*	fts_table)		/*!< in: table instance */
+void fts_trx_rollback(trx_t *trx, undo_no_t limit) noexcept
 {
-	dberr_t		error;
-	fts_string_t	value;
-	ulong		cache_size_in_mb;
+  ib_rbt_t *tables= trx->fts_trx->tables;
 
-	/* Set to the default value. */
-	cache_size_in_mb = FTS_CACHE_SIZE_LOWER_LIMIT_IN_MB;
+  for (const ib_rbt_node_t *node= rbt_first(tables); node; )
+  {
+    fts_trx_table_t *ftt= *rbt_value(fts_trx_table_t*, node);
+    const ib_rbt_node_t *next= rbt_next(tables, node);
 
-	/* We set the length of value to the max bytes it can hold. This
-	information is used by the callback that reads the value. */
-	value.f_n_char = 0;
-	value.f_len = FTS_MAX_CONFIG_VALUE_LEN;
-	value.f_str = ut_malloc_nokey(value.f_len + 1);
+    while (!ib_vector_is_empty(ftt->ops) &&
+           static_cast<const fts_trx_row_t*>
+             (ib_vector_last_const(ftt->ops))->undo_no > limit)
+      ib_vector_pop(ftt->ops);
 
-	error = fts_config_get_value(
-		trx, fts_table, FTS_MAX_CACHE_SIZE_IN_MB, &value);
-
-	if (UNIV_LIKELY(error == DB_SUCCESS)) {
-		value.f_str[value.f_len] = 0;
-		cache_size_in_mb = strtoul((char*) value.f_str, NULL, 10);
-
-		if (cache_size_in_mb > FTS_CACHE_SIZE_UPPER_LIMIT_IN_MB) {
-
-			ib::warn() << "FTS max cache size ("
-				<< cache_size_in_mb << ") out of range."
-				" Minimum value is "
-				<< FTS_CACHE_SIZE_LOWER_LIMIT_IN_MB
-				<< "MB and the maximum value is "
-				<< FTS_CACHE_SIZE_UPPER_LIMIT_IN_MB
-				<< "MB, setting cache size to upper limit";
-
-			cache_size_in_mb = FTS_CACHE_SIZE_UPPER_LIMIT_IN_MB;
-
-		} else if  (cache_size_in_mb
-			    < FTS_CACHE_SIZE_LOWER_LIMIT_IN_MB) {
-
-			ib::warn() << "FTS max cache size ("
-				<< cache_size_in_mb << ") out of range."
-				" Minimum value is "
-				<< FTS_CACHE_SIZE_LOWER_LIMIT_IN_MB
-				<< "MB and the maximum value is"
-				<< FTS_CACHE_SIZE_UPPER_LIMIT_IN_MB
-				<< "MB, setting cache size to lower limit";
-
-			cache_size_in_mb = FTS_CACHE_SIZE_LOWER_LIMIT_IN_MB;
-		}
-	} else {
-		ib::error() << "(" << error << ") reading max"
-			" cache config value from config table "
-			<< fts_table->table->name;
-	}
-
-	ut_free(value.f_str);
-
-	return(cache_size_in_mb * 1024 * 1024);
+    if (ib_vector_is_empty(ftt->ops))
+      ut_free(rbt_remove_node(tables, node));
+    node= next;
+  }
 }
-#endif
 
 /*********************************************************************//**
 Get the next available document id.
@@ -2548,7 +2279,8 @@ dberr_t
 fts_get_next_doc_id(
 /*================*/
 	const dict_table_t*	table,		/*!< in: table */
-	doc_id_t*		doc_id)		/*!< out: new document id */
+	doc_id_t*		doc_id,		/*!< out: new document id */
+	THD*			thd)		/*!< in: caller's THD */
 {
 	fts_cache_t*	cache = table->fts->cache;
 
@@ -2556,7 +2288,12 @@ fts_get_next_doc_id(
 	will consult the CONFIG table and user table to re-establish
 	the initial value of the Doc ID */
 	if (cache->first_doc_id == FTS_NULL_DOC_ID) {
-		fts_init_doc_id(table);
+		doc_id_t initial_doc_id = 0;
+		dberr_t err = fts_init_doc_id(table, thd, &initial_doc_id);
+		if (err != DB_SUCCESS) {
+			*doc_id = 0;
+			return err;
+		}
 	}
 
 	if (!DICT_TF2_FLAG_IS_SET(table, DICT_TF2_FTS_HAS_DOC_ID)) {
@@ -2573,85 +2310,59 @@ fts_get_next_doc_id(
 }
 
 /** Read the synced document id from the fts configuration table
-@param table  fts table
-@param doc_id document id to be read
-@param trx    transaction to read from config table
+@param executor		query executor
+@param table		fts table
+@param doc_id		document id to be read
 @return DB_SUCCESS in case of success */
 static
-dberr_t fts_read_synced_doc_id(const dict_table_t *table,
-                               doc_id_t *doc_id,
-                               trx_t *trx)
+dberr_t fts_read_synced_doc_id(FTSQueryExecutor *executor,
+                               const dict_table_t *table,
+                               doc_id_t *doc_id) noexcept
 {
-  dberr_t error;
-  char    table_name[MAX_FULL_NAME_LEN];
-
-  fts_table_t fts_table;
-  fts_table.suffix= "CONFIG";
-  fts_table.table_id= table->id;
-  fts_table.type= FTS_COMMON_TABLE;
-  fts_table.table= table;
   ut_a(table->fts->doc_col != ULINT_UNDEFINED);
-
-  trx->op_info = "update the next FTS document id";
-  pars_info_t *info= pars_info_create();
-  pars_info_bind_function(info, "my_func", fts_fetch_store_doc_id,
-                          doc_id);
-
-  fts_get_table_name(&fts_table, table_name);
-  pars_info_bind_id(info, "config_table", table_name);
-
-  que_t *graph= fts_parse_sql(
-           &fts_table, info,
-           "DECLARE FUNCTION my_func;\n"
-           "DECLARE CURSOR c IS SELECT value FROM $config_table"
-           " WHERE key = 'synced_doc_id' FOR UPDATE;\n"
-           "BEGIN\n"
-           ""
-           "OPEN c;\n"
-           "WHILE 1 = 1 LOOP\n"
-           "  FETCH c INTO my_func();\n"
-           "  IF c % NOTFOUND THEN\n"
-           "    EXIT;\n"
-           "  END IF;\n"
-           "END LOOP;\n"
-           "CLOSE c;");
-
+  executor->trx()->op_info= "reading synced FTS document id";
+  ConfigReader reader;
   *doc_id= 0;
-  error = fts_eval_sql(trx, graph);
-  que_graph_free(graph);
+  dberr_t error= executor->read_config_with_lock("synced_doc_id", reader);
+  if (error == DB_SUCCESS)
+  {
+    char value_buf[FTS_MAX_INT_LEN];
+    size_t copy_len= std::min(reader.value_span.size(), sizeof(value_buf) - 1);
+    memcpy(value_buf, reader.value_span.data(), copy_len);
+    value_buf[copy_len]= '\0';
+    int n_parsed= sscanf(value_buf, FTS_DOC_ID_FORMAT, doc_id);
+    if (n_parsed != 1) error= DB_ERROR;
+    executor->release_lock();
+  }
   return error;
 }
 
 /** This function fetch the Doc ID from CONFIG table, and compare with
 the Doc ID supplied. And store the larger one to the CONFIG table.
-@param table fts  table
-@param cmp_doc_id Doc ID to compare
-@param doc_id     larger document id after comparing "cmp_doc_id" to
-	          the one stored in CONFIG table
-@param trx	  transaction
+@param executor		query executor
+@param table		fts table
+@param cmp_doc_id	Doc ID to compare
+@param doc_id		larger document id after comparing "cmp_doc_id" to
+			the one stored in CONFIG table
 @return DB_SUCCESS if OK */
 static
 dberr_t
 fts_cmp_set_sync_doc_id(
+	FTSQueryExecutor   *executor,
 	const dict_table_t *table,
 	doc_id_t           cmp_doc_id,
-	doc_id_t           *doc_id,
-	trx_t	           *trx=nullptr)
+	doc_id_t           *doc_id) noexcept
 {
-	if (srv_read_only_mode) {
+	ut_ad(!srv_read_only_mode || recv_sys.rpo);
+
+	if (recv_sys.rpo) {
 		return DB_READ_ONLY;
 	}
 
 	fts_cache_t*	cache= table->fts->cache;
 	dberr_t 	error = DB_SUCCESS;
-	const trx_t*	const caller_trx = trx;
-
-	if (trx == nullptr) {
-		trx = trx_create();
-		trx_start_internal_read_only(trx);
-	}
 retry:
-	error = fts_read_synced_doc_id(table, doc_id, trx);
+	error = fts_read_synced_doc_id(executor, table, doc_id);
 
 	if (error != DB_SUCCESS) goto func_exit;
 
@@ -2671,26 +2382,18 @@ retry:
 
 	if (cmp_doc_id && cmp_doc_id >= *doc_id) {
 		error = fts_update_sync_doc_id(
-			table, cache->synced_doc_id, trx);
+			executor, table, cache->synced_doc_id);
 	}
 
 	*doc_id = cache->next_doc_id;
 
 func_exit:
 
-	if (caller_trx) {
-		return error;
-	}
-
-	if (UNIV_LIKELY(error == DB_SUCCESS)) {
-		fts_sql_commit(trx);
-	} else {
+	if (error != DB_SUCCESS) {
 		*doc_id = 0;
 
 		ib::error() << "(" << error << ") while getting next doc id "
 			"for table " << table->name;
-
-		fts_sql_rollback(trx);
 
 		if (error == DB_DEADLOCK || error == DB_LOCK_WAIT_TIMEOUT) {
 			DEBUG_SYNC_C("fts_cmp_set_sync_doc_id_retry");
@@ -2699,86 +2402,24 @@ func_exit:
 		}
 	}
 
-	trx->free();
-
 	return(error);
 }
 
 /** Update the last document id. This function could create a new
 transaction to update the last document id.
-@param  table   table to be updated
-@param  doc_id  last document id
-@param  trx     update trx or null
+@param  executor	query executor
+@param  table		table to be updated
+@param  doc_id		last document id
 @retval DB_SUCCESS if OK */
 dberr_t
-fts_update_sync_doc_id(
-	const dict_table_t*	table,
-	doc_id_t		doc_id,
-	trx_t*			trx)
+fts_update_sync_doc_id(FTSQueryExecutor *executor,
+		       const dict_table_t *table,
+                       doc_id_t doc_id) noexcept
 {
-	byte		id[FTS_MAX_ID_LEN];
-	pars_info_t*	info;
-	fts_table_t	fts_table;
-	ulint		id_len;
-	que_t*		graph = NULL;
-	dberr_t		error;
-	ibool		local_trx = FALSE;
-	fts_cache_t*	cache = table->fts->cache;
-	char		fts_name[MAX_FULL_NAME_LEN];
-
-	if (srv_read_only_mode) {
-		return DB_READ_ONLY;
-	}
-
-	fts_table.suffix = "CONFIG";
-	fts_table.table_id = table->id;
-	fts_table.type = FTS_COMMON_TABLE;
-	fts_table.table = table;
-
-	if (!trx) {
-		trx = trx_create();
-		trx_start_internal(trx);
-
-		trx->op_info = "setting last FTS document id";
-		local_trx = TRUE;
-	}
-
-	info = pars_info_create();
-
-	id_len = (ulint) snprintf(
-		(char*) id, sizeof(id), FTS_DOC_ID_FORMAT, doc_id + 1);
-
-	pars_info_bind_varchar_literal(info, "doc_id", id, id_len);
-
-	fts_get_table_name(&fts_table, fts_name,
-			   table->fts->dict_locked);
-	pars_info_bind_id(info, "table_name", fts_name);
-
-	graph = fts_parse_sql(
-		&fts_table, info,
-		"BEGIN"
-		" UPDATE $table_name SET value = :doc_id"
-		" WHERE key = 'synced_doc_id';");
-
-	error = fts_eval_sql(trx, graph);
-
-	que_graph_free(graph);
-
-	if (local_trx) {
-		if (UNIV_LIKELY(error == DB_SUCCESS)) {
-			fts_sql_commit(trx);
-			cache->synced_doc_id = doc_id;
-		} else {
-			ib::error() << "(" << error << ") while"
-				" updating last doc id for table"
-				<< table->name;
-
-			fts_sql_rollback(trx);
-		}
-		trx->free();
-	}
-
-	return(error);
+  if (srv_read_only_mode) return DB_READ_ONLY;
+  char id[FTS_MAX_ID_LEN];
+  snprintf(id, sizeof(id), FTS_DOC_ID_FORMAT, doc_id + 1);
+  return executor->update_config_record("synced_doc_id", id);
 }
 
 /*********************************************************************//**
@@ -2837,13 +2478,9 @@ fts_delete(
 	fts_trx_table_t*ftt,			/*!< in: FTS trx table */
 	fts_trx_row_t*	row)			/*!< in: row */
 {
-	que_t*		graph;
-	fts_table_t	fts_table;
-	doc_id_t	write_doc_id;
 	dict_table_t*	table = ftt->table;
 	doc_id_t	doc_id = row->doc_id;
 	trx_t*		trx = ftt->fts_trx->trx;
-	pars_info_t*	info = pars_info_create();
 	fts_cache_t*	cache = table->fts->cache;
 
 	/* we do not index Documents whose Doc ID value is 0 */
@@ -2853,12 +2490,6 @@ fts_delete(
 	}
 
 	ut_a(row->state == FTS_DELETE || row->state == FTS_MODIFY);
-
-	FTS_INIT_FTS_TABLE(&fts_table, "DELETED", FTS_COMMON_TABLE, table);
-
-	/* Convert to "storage" byte order. */
-	fts_write_doc_id((byte*) &write_doc_id, doc_id);
-	fts_bind_doc_id(info, "doc_id", &write_doc_id);
 
 	/* It is possible we update a record that has not yet been sync-ed
 	into cache from last crash (delete Doc will not initialize the
@@ -2884,20 +2515,9 @@ fts_delete(
 	}
 
 	/* Note the deleted document for OPTIMIZE to purge. */
-	char	table_name[MAX_FULL_NAME_LEN];
-
 	trx->op_info = "adding doc id to FTS DELETED";
-
-	fts_table.suffix = "DELETED";
-
-	fts_get_table_name(&fts_table, table_name);
-	pars_info_bind_id(info, "deleted", table_name);
-
-	graph = fts_parse_sql(&fts_table, info,
-			      "BEGIN INSERT INTO $deleted VALUES (:doc_id);");
-
-	dberr_t error = fts_eval_sql(trx, graph);
-	que_graph_free(graph);
+	FTSQueryExecutor executor(trx, table);
+	dberr_t error= executor.insert_common_record("DELETED", doc_id);
 
 	/* Increment the total deleted count, this is used to calculate the
 	number of documents indexed. */
@@ -2935,29 +2555,29 @@ fts_modify(
 	return(error);
 }
 
-/*********************************************************************//**
-The given transaction is about to be committed; do whatever is necessary
-from the FTS system's POV.
+/** Apply one FTS table's row changes (inserts/modifies/deletes)
+against the shared internal FTS transaction supplied by the caller.
+The caller owns the trx lifecycle
+@param ftt FTS table to commit
+@param trx shared internal trx
 @return DB_SUCCESS or error code */
 static MY_ATTRIBUTE((nonnull, warn_unused_result))
 dberr_t
 fts_commit_table(
-/*=============*/
-	fts_trx_table_t*	ftt)		/*!< in: FTS table to commit*/
+	fts_trx_table_t*	ftt,
+	trx_t*			trx)
 {
-	if (srv_read_only_mode) {
+	ut_ad(!srv_read_only_mode || recv_sys.rpo);
+
+	if (recv_sys.rpo) {
 		return DB_READ_ONLY;
 	}
 
 	const ib_rbt_node_t*	node;
-	ib_rbt_t*		rows;
 	dberr_t			error = DB_SUCCESS;
 	fts_cache_t*		cache = ftt->table->fts->cache;
-	trx_t*			trx = trx_create();
-
-	trx_start_internal(trx);
-
-	rows = ftt->rows;
+	ut_ad(!ftt->rows);
+	ib_rbt_t*		rows = ftt->rows = fts_trx_table_fold(ftt);
 
 	ftt->fts_trx->trx = trx;
 
@@ -2993,43 +2613,51 @@ fts_commit_table(
 		}
 	}
 
-	fts_sql_commit(trx);
-
-	trx->free();
-
 	return(error);
 }
 
-/*********************************************************************//**
-The given transaction is about to be committed; do whatever is necessary
-from the FTS system's POV.
+/** The given user transaction is about to be committed;
+do whatever is necessary from the FTS system's POV.
+
+A single internal transaction is shared across every FTS table
+touched by the user trx, instead of one per table/
+
+Rationale: each fts_commit_table() used to trx_create()+commit,
+producing N undo segments, N read views and N group-commit batches
+for N FTS tables.  Sharing one trx collapses that into one commit.
+Lock accumulation across aux tables is intentional - a user
+statement that writes to multiple FTS aux tables is logically one
+operation.
 @return DB_SUCCESS or error code */
 dberr_t
 fts_commit(
 /*=======*/
-	trx_t*	trx)				/*!< in: transaction */
+	trx_t*	trx)				/*!< in: user transaction */
 {
-	const ib_rbt_node_t*	node;
-	dberr_t			error;
-	ib_rbt_t*		tables;
-	fts_savepoint_t*	savepoint;
+	ib_rbt_t* tables = trx->fts_trx->tables;
 
-	savepoint = static_cast<fts_savepoint_t*>(
-		ib_vector_last(trx->fts_trx->savepoints));
-	tables = savepoint->tables;
+	if (rbt_empty(tables)) {
+		return DB_SUCCESS;
+	}
 
-	for (node = rbt_first(tables), error = DB_SUCCESS;
+	trx_t* fts_trx = trx_create();
+	fts_trx->mysql_thd = trx->mysql_thd;
+	fts_trx->op_info = "FTS commit";
+	trx_start_internal(fts_trx);
+
+	dberr_t error = DB_SUCCESS;
+	for (const ib_rbt_node_t* node = rbt_first(tables);
 	     node != NULL && error == DB_SUCCESS;
 	     node = rbt_next(tables, node)) {
 
-		fts_trx_table_t**	ftt;
-
-		ftt = rbt_value(fts_trx_table_t*, node);
-
-		error = fts_commit_table(*ftt);
+		fts_trx_table_t** ftt = rbt_value(fts_trx_table_t*, node);
+		error = fts_commit_table(*ftt, fts_trx);
 	}
 
-	return(error);
+	fts_sql_commit(fts_trx);
+	fts_trx->clear_and_free();
+
+	return error;
 }
 
 /*********************************************************************//**
@@ -3062,93 +2690,6 @@ fts_doc_free(
 	ut_d(memset(doc, 0, sizeof(*doc)));
 
 	mem_heap_free(heap);
-}
-
-/*********************************************************************//**
-Callback function for fetch that stores the text of an FTS document,
-converting each column to UTF-16.
-@return always FALSE */
-ibool
-fts_query_expansion_fetch_doc(
-/*==========================*/
-	void*		row,			/*!< in: sel_node_t* */
-	void*		user_arg)		/*!< in: fts_doc_t* */
-{
-	que_node_t*	exp;
-	sel_node_t*	node = static_cast<sel_node_t*>(row);
-	fts_doc_t*	result_doc = static_cast<fts_doc_t*>(user_arg);
-	dfield_t*	dfield;
-	ulint		len;
-	ulint		doc_len;
-	fts_doc_t	doc;
-	CHARSET_INFO*	doc_charset = NULL;
-	ulint		field_no = 0;
-
-	len = 0;
-
-	fts_doc_init(&doc);
-	doc.found = TRUE;
-
-	exp = node->select_list;
-	doc_len = 0;
-
-	doc_charset  = result_doc->charset;
-
-	/* Copy each indexed column content into doc->text.f_str */
-	while (exp) {
-		dfield = que_node_get_val(exp);
-		len = dfield_get_len(dfield);
-
-		/* NULL column */
-		if (len == UNIV_SQL_NULL) {
-			exp = que_node_get_next(exp);
-			continue;
-		}
-
-		if (!doc_charset) {
-			doc_charset = fts_get_charset(dfield->type.prtype);
-		}
-
-		doc.charset = doc_charset;
-
-		if (dfield_is_ext(dfield)) {
-			/* We ignore columns that are stored externally, this
-			could result in too many words to search */
-			exp = que_node_get_next(exp);
-			continue;
-		} else {
-			doc.text.f_n_char = 0;
-
-			doc.text.f_str = static_cast<byte*>(
-				dfield_get_data(dfield));
-
-			doc.text.f_len = len;
-		}
-
-		if (field_no == 0) {
-			fts_tokenize_document(&doc, result_doc,
-					      result_doc->parser);
-		} else {
-			fts_tokenize_document_next(&doc, doc_len, result_doc,
-						   result_doc->parser);
-		}
-
-		exp = que_node_get_next(exp);
-
-		doc_len += (exp) ? len + 1 : len;
-
-		field_no++;
-	}
-
-	ut_ad(doc_charset);
-
-	if (!result_doc->charset) {
-		result_doc->charset = doc_charset;
-	}
-
-	fts_doc_free(&doc);
-
-	return(FALSE);
 }
 
 /*********************************************************************//**
@@ -3303,17 +2844,19 @@ fts_add_doc_from_tuple(
        doc_id_t        doc_id,
        const dtuple_t* tuple)
 {
-       mtr_t           mtr;
+       mtr_t mtr{ftt->fts_trx->trx};
        fts_cache_t*    cache = ftt->table->fts->cache;
 
        ut_ad(cache->get_docs);
 
        if (!ftt->table->fts->added_synced) {
-               fts_init_index(ftt->table, FALSE);
+               fts_init_index(ftt->table, FALSE,
+                              ftt->fts_trx->trx->mysql_thd);
        }
 
        mtr_start(&mtr);
 
+       FTSQueryExecutor executor(ftt->fts_trx->trx, ftt->table);
        ulint   num_idx = ib_vector_size(cache->get_docs);
 
        for (ulint i = 0; i < num_idx; ++i) {
@@ -3335,8 +2878,7 @@ fts_add_doc_from_tuple(
 
                        if (table->fts->cache->stopword_info.status
                            & STOPWORD_NOT_INIT) {
-                               fts_load_stopword(table, NULL, NULL,
-                                                 true, true);
+                               fts_load_stopword(&executor, table);
                        }
 
                        fts_cache_add_doc(
@@ -3348,7 +2890,8 @@ fts_add_doc_from_tuple(
 
                        if (cache->total_size > fts_max_cache_size / 5
                            || fts_need_sync) {
-                               fts_sync(cache->sync, true, false);
+                               fts_sync(cache->sync, true, false,
+                                        ftt->fts_trx->trx->mysql_thd);
                        }
 
                        mtr_start(&mtr);
@@ -3372,7 +2915,7 @@ fts_add_doc_by_id(
 	fts_trx_table_t*ftt,		/*!< in: FTS trx table */
 	doc_id_t	doc_id)		/*!< in: doc id */
 {
-	mtr_t		mtr;
+	mtr_t		mtr{ftt->fts_trx->trx};
 	mem_heap_t*	heap;
 	btr_pcur_t	pcur;
 	dict_table_t*	table;
@@ -3391,7 +2934,8 @@ fts_add_doc_by_id(
 	might not yet be sync-ed */
 
 	if (!ftt->table->fts->added_synced) {
-		fts_init_index(ftt->table, FALSE);
+		fts_init_index(ftt->table, FALSE,
+			       ftt->fts_trx->trx->mysql_thd);
 	}
 
 	/* Get the first FTS index's get_doc */
@@ -3413,7 +2957,7 @@ fts_add_doc_by_id(
 
 	/* Search based on Doc ID. Here, we'll need to consider the case
 	when there is no primary index on Doc ID */
-	const ulint n_uniq = table->fts_n_uniq();
+	const auto n_uniq = table->fts_n_uniq();
 	tuple = dtuple_create(heap, n_uniq);
 	dfield = dtuple_get_nth_field(tuple, 0);
 	dfield->type.mtype = DATA_INT;
@@ -3438,6 +2982,7 @@ fts_add_doc_by_id(
 		}
 	}
 
+	FTSQueryExecutor executor(ftt->fts_trx->trx, table);
 	/* If we have a match, add the data to doc structure */
 	if (btr_pcur_open_with_no_init(tuple, PAGE_CUR_LE,
 				       BTR_SEARCH_LEAF, &pcur, &mtr)
@@ -3464,9 +3009,7 @@ fts_add_doc_by_id(
 			doc_pcur = &pcur;
 		} else {
 			dtuple_t*	clust_ref;
-			ulint		n_fields;
-
-			n_fields = dict_index_get_n_unique(clust_index);
+			auto n_fields = dict_index_get_n_unique(clust_index);
 
 			clust_ref = dtuple_create(heap, n_fields);
 			dict_index_copy_types(clust_ref, clust_index, n_fields);
@@ -3515,8 +3058,7 @@ fts_add_doc_by_id(
 
 				if (table->fts->cache->stopword_info.status
 				    & STOPWORD_NOT_INIT) {
-					fts_load_stopword(table, NULL,
-							  NULL, true, true);
+					fts_load_stopword(&executor, table);
 				}
 
 				fts_cache_add_doc(
@@ -3549,7 +3091,8 @@ fts_add_doc_by_id(
 
 				DBUG_EXECUTE_IF(
 					"fts_instrument_sync_debug",
-					fts_sync(cache->sync, true, true);
+					fts_sync(cache->sync, true, true,
+						 ftt->fts_trx->trx->mysql_thd);
 				);
 
 				DEBUG_SYNC_C("fts_instrument_sync_request");
@@ -3589,28 +3132,6 @@ func_exit:
 	mem_heap_free(heap);
 }
 
-
-/*********************************************************************//**
-Callback function to read a single ulint column.
-return always returns TRUE */
-static
-ibool
-fts_read_ulint(
-/*===========*/
-	void*		row,		/*!< in: sel_node_t* */
-	void*		user_arg)	/*!< in: pointer to ulint */
-{
-	sel_node_t*	sel_node = static_cast<sel_node_t*>(row);
-	ulint*		value = static_cast<ulint*>(user_arg);
-	que_node_t*	exp = sel_node->select_list;
-	dfield_t*	dfield = que_node_get_val(exp);
-	void*		data = dfield_get_data(dfield);
-
-	*value = mach_read_from_4(static_cast<const byte*>(data));
-
-	return(TRUE);
-}
-
 /*********************************************************************//**
 Get maximum Doc ID in a table if index "FTS_DOC_ID_INDEX" exists
 @return max Doc ID or 0 if index "FTS_DOC_ID_INDEX" does not exist */
@@ -3622,7 +3143,7 @@ fts_get_max_doc_id(
 	dict_index_t*	index;
 	dict_field_t*	dfield MY_ATTRIBUTE((unused)) = NULL;
 	doc_id_t	doc_id = 0;
-	mtr_t		mtr;
+	mtr_t		mtr{nullptr};
 	btr_pcur_t	pcur;
 
 	index = table->fts_doc_id_index;
@@ -3634,10 +3155,6 @@ fts_get_max_doc_id(
 	ut_ad(!index->is_instant());
 
 	dfield = dict_index_get_nth_field(index, 0);
-
-#if 0 /* This can fail when renaming a column to FTS_DOC_ID_COL_NAME. */
-	ut_ad(innobase_strcasecmp(FTS_DOC_ID_COL_NAME, dfield->name) == 0);
-#endif
 
 	mtr.start();
 
@@ -3668,8 +3185,7 @@ fts_get_max_doc_id(
 					break;
 				}
 			} else {
-				if (0 == memcmp(data, timestamp_max_bytes,
-						sizeof timestamp_max_bytes)) {
+                                if (IS_MAX_TIMESTAMP(data)) {
 					break;
 				}
 			}
@@ -3687,198 +3203,16 @@ func_exit:
 	return(doc_id);
 }
 
-/*********************************************************************//**
-Fetch document with the given document id.
-@return DB_SUCCESS if OK else error */
-dberr_t
-fts_doc_fetch_by_doc_id(
-/*====================*/
-	fts_get_doc_t*	get_doc,	/*!< in: state */
-	doc_id_t	doc_id,		/*!< in: id of document to
-					fetch */
-	dict_index_t*	index_to_use,	/*!< in: caller supplied FTS index,
-					or NULL */
-	ulint		option,		/*!< in: search option, if it is
-					greater than doc_id or equal */
-	fts_sql_callback
-			callback,	/*!< in: callback to read */
-	void*		arg)		/*!< in: callback arg */
+/** Write out a single word's data as new entry/entries in the INDEX table.
+@param executor FTS Query Executor
+@param selected auxiliary index number
+@param aux_data auxiliary table data
+@return DB_SUCCESS if all OK or error code */
+dberr_t fts_write_node(FTSQueryExecutor *executor, uint8_t selected,
+                       const fts_aux_data_t *aux_data) noexcept
 {
-	pars_info_t*	info;
-	dberr_t		error;
-	const char*	select_str;
-	doc_id_t	write_doc_id;
-	dict_index_t*	index;
-	trx_t*		trx = trx_create();
-	que_t*          graph;
-
-	trx->op_info = "fetching indexed FTS document";
-
-	/* The FTS index can be supplied by caller directly with
-	"index_to_use", otherwise, get it from "get_doc" */
-	index = (index_to_use) ? index_to_use : get_doc->index_cache->index;
-
-	if (get_doc && get_doc->get_document_graph) {
-		info = get_doc->get_document_graph->info;
-	} else {
-		info = pars_info_create();
-	}
-
-	/* Convert to "storage" byte order. */
-	fts_write_doc_id((byte*) &write_doc_id, doc_id);
-	fts_bind_doc_id(info, "doc_id", &write_doc_id);
-	pars_info_bind_function(info, "my_func", callback, arg);
-
-	select_str = fts_get_select_columns_str(index, info, info->heap);
-	pars_info_bind_id(info, "table_name", index->table->name.m_name);
-
-	if (!get_doc || !get_doc->get_document_graph) {
-		if (option == FTS_FETCH_DOC_BY_ID_EQUAL) {
-			graph = fts_parse_sql(
-				NULL,
-				info,
-				mem_heap_printf(info->heap,
-					"DECLARE FUNCTION my_func;\n"
-					"DECLARE CURSOR c IS"
-					" SELECT %s FROM $table_name"
-					" WHERE %s = :doc_id;\n"
-					"BEGIN\n"
-					""
-					"OPEN c;\n"
-					"WHILE 1 = 1 LOOP\n"
-					"  FETCH c INTO my_func();\n"
-					"  IF c %% NOTFOUND THEN\n"
-					"    EXIT;\n"
-					"  END IF;\n"
-					"END LOOP;\n"
-					"CLOSE c;",
-					select_str, FTS_DOC_ID_COL_NAME));
-		} else {
-			ut_ad(option == FTS_FETCH_DOC_BY_ID_LARGE);
-
-			/* This is used for crash recovery of table with
-			hidden DOC ID or FTS indexes. We will scan the table
-			to re-processing user table rows whose DOC ID or
-			FTS indexed documents have not been sync-ed to disc
-			during recent crash.
-			In the case that all fulltext indexes are dropped
-			for a table, we will keep the "hidden" FTS_DOC_ID
-			column, and this scan is to retreive the largest
-			DOC ID being used in the table to determine the
-			appropriate next DOC ID.
-			In the case of there exists fulltext index(es), this
-			operation will re-tokenize any docs that have not
-			been sync-ed to the disk, and re-prime the FTS
-			cached */
-			graph = fts_parse_sql(
-				NULL,
-				info,
-				mem_heap_printf(info->heap,
-					"DECLARE FUNCTION my_func;\n"
-					"DECLARE CURSOR c IS"
-					" SELECT %s, %s FROM $table_name"
-					" WHERE %s > :doc_id;\n"
-					"BEGIN\n"
-					""
-					"OPEN c;\n"
-					"WHILE 1 = 1 LOOP\n"
-					"  FETCH c INTO my_func();\n"
-					"  IF c %% NOTFOUND THEN\n"
-					"    EXIT;\n"
-					"  END IF;\n"
-					"END LOOP;\n"
-					"CLOSE c;",
-					FTS_DOC_ID_COL_NAME,
-					select_str, FTS_DOC_ID_COL_NAME));
-		}
-		if (get_doc) {
-			get_doc->get_document_graph = graph;
-		}
-	} else {
-		graph = get_doc->get_document_graph;
-	}
-
-	error = fts_eval_sql(trx, graph);
-	fts_sql_commit(trx);
-	trx->free();
-
-	if (!get_doc) {
-		que_graph_free(graph);
-	}
-
-	return(error);
-}
-
-/*********************************************************************//**
-Write out a single word's data as new entry/entries in the INDEX table.
-@return DB_SUCCESS if all OK. */
-dberr_t
-fts_write_node(
-/*===========*/
-	trx_t*		trx,			/*!< in: transaction */
-	que_t**		graph,			/*!< in: query graph */
-	fts_table_t*	fts_table,		/*!< in: aux table */
-	fts_string_t*	word,			/*!< in: word in UTF-8 */
-	fts_node_t*	node)			/*!< in: node columns */
-{
-	pars_info_t*	info;
-	dberr_t		error;
-	ib_uint32_t	doc_count;
-	time_t		start_time;
-	doc_id_t	last_doc_id;
-	doc_id_t	first_doc_id;
-	char		table_name[MAX_FULL_NAME_LEN];
-
-	ut_a(node->ilist != NULL);
-
-	if (*graph) {
-		info = (*graph)->info;
-	} else {
-		info = pars_info_create();
-
-		fts_get_table_name(fts_table, table_name);
-		pars_info_bind_id(info, "index_table_name", table_name);
-	}
-
-	pars_info_bind_varchar_literal(info, "token", word->f_str, word->f_len);
-
-	/* Convert to "storage" byte order. */
-	fts_write_doc_id((byte*) &first_doc_id, node->first_doc_id);
-	fts_bind_doc_id(info, "first_doc_id", &first_doc_id);
-
-	/* Convert to "storage" byte order. */
-	fts_write_doc_id((byte*) &last_doc_id, node->last_doc_id);
-	fts_bind_doc_id(info, "last_doc_id", &last_doc_id);
-
-	ut_a(node->last_doc_id >= node->first_doc_id);
-
-	/* Convert to "storage" byte order. */
-	mach_write_to_4((byte*) &doc_count, node->doc_count);
-	pars_info_bind_int4_literal(
-		info, "doc_count", (const ib_uint32_t*) &doc_count);
-
-	/* Set copy_name to FALSE since it's a static. */
-	pars_info_bind_literal(
-		info, "ilist", node->ilist, node->ilist_size,
-		DATA_BLOB, DATA_BINARY_TYPE);
-
-	if (!*graph) {
-
-		*graph = fts_parse_sql(
-			fts_table,
-			info,
-			"BEGIN\n"
-			"INSERT INTO $index_table_name VALUES"
-			" (:token, :first_doc_id,"
-			"  :last_doc_id, :doc_count, :ilist);");
-	}
-
-	start_time = time(NULL);
-	error = fts_eval_sql(trx, *graph);
-	elapsed_time += time(NULL) - start_time;
-	++n_nodes;
-
-	return(error);
+  dberr_t error= executor->insert_aux_record(selected, aux_data);
+  return error;
 }
 
 /** Sort an array of doc_id */
@@ -3888,166 +3222,83 @@ void fts_doc_ids_sort(ib_vector_t *doc_ids)
   std::sort(data, data + doc_ids->used);
 }
 
-/*********************************************************************//**
-Add rows to the DELETED_CACHE table.
+/** Add rows to the DELETED_CACHE table.
 @return DB_SUCCESS if all went well else error code*/
 static MY_ATTRIBUTE((nonnull, warn_unused_result))
 dberr_t
-fts_sync_add_deleted_cache(
-/*=======================*/
-	fts_sync_t*	sync,			/*!< in: sync state */
-	ib_vector_t*	doc_ids)		/*!< in: doc ids to add */
+fts_sync_add_deleted_cache(FTSQueryExecutor *executor, fts_sync_t *sync,
+                           ib_vector_t *doc_ids) noexcept
 {
-	ulint		i;
-	pars_info_t*	info;
-	que_t*		graph;
-	fts_table_t	fts_table;
-	char		table_name[MAX_FULL_NAME_LEN];
-	doc_id_t	dummy = 0;
-	dberr_t		error = DB_SUCCESS;
-	ulint		n_elems = ib_vector_size(doc_ids);
-
-	ut_a(ib_vector_size(doc_ids) > 0);
-
-	fts_doc_ids_sort(doc_ids);
-
-	info = pars_info_create();
-
-	fts_bind_doc_id(info, "doc_id", &dummy);
-
-	FTS_INIT_FTS_TABLE(
-		&fts_table, "DELETED_CACHE", FTS_COMMON_TABLE, sync->table);
-
-	fts_get_table_name(&fts_table, table_name);
-	pars_info_bind_id(info, "table_name", table_name);
-
-	graph = fts_parse_sql(
-		&fts_table,
-		info,
-		"BEGIN INSERT INTO $table_name VALUES (:doc_id);");
-
-	for (i = 0; i < n_elems && error == DB_SUCCESS; ++i) {
-		doc_id_t*	update;
-		doc_id_t	write_doc_id;
-
-		update = static_cast<doc_id_t*>(ib_vector_get(doc_ids, i));
-
-		/* Convert to "storage" byte order. */
-		fts_write_doc_id((byte*) &write_doc_id, *update);
-		fts_bind_doc_id(info, "doc_id", &write_doc_id);
-
-		error = fts_eval_sql(sync->trx, graph);
-	}
-
-	que_graph_free(graph);
-
-	return(error);
+  ulint n_elems= ib_vector_size(doc_ids);
+  ut_a(n_elems > 0);
+  fts_doc_ids_sort(doc_ids);
+  dberr_t error= DB_SUCCESS;
+  for (ulint i= 0; i < n_elems && error == DB_SUCCESS; ++i)
+  {
+    doc_id_t *update=
+      static_cast<doc_id_t*>(ib_vector_get(doc_ids, i));
+    error= executor->insert_common_record("DELETED_CACHE", *update);
+  }
+  return error;
 }
 
-/** Write the words and ilist to disk.
-@param[in,out]	trx		transaction
-@param[in]	index_cache	index cache
-@param[in]	unlock_cache	whether unlock cache when write node
+/** Write the words and ilist to disk
+@param[in,out]  executor  query executor
+@param[in]      index_cache index cache
+@param[in]      unlock_cache whether unlock cache when write node
 @return DB_SUCCESS if all went well else error code */
 static MY_ATTRIBUTE((nonnull, warn_unused_result))
-dberr_t
-fts_sync_write_words(
-	trx_t*			trx,
-	fts_index_cache_t*	index_cache,
-	bool			unlock_cache)
+dberr_t fts_sync_write_words(FTSQueryExecutor *executor,
+                             fts_index_cache_t *index_cache,
+                             bool unlock_cache) noexcept
 {
-	fts_table_t	fts_table;
-	ulint		n_nodes = 0;
-	ulint		n_words = 0;
-	const ib_rbt_node_t* rbt_node;
-	dberr_t		error = DB_SUCCESS;
-	ibool		print_error = FALSE;
-	dict_table_t*	table = index_cache->index->table;
+  dict_table_t *table= index_cache->index->table;
+  bool print_error= false;
+  dberr_t error= DB_SUCCESS;
+  for (const ib_rbt_node_t *rbt_node= rbt_first(index_cache->words);
+       rbt_node; rbt_node= rbt_next(index_cache->words, rbt_node))
+  {
+    fts_tokenizer_word_t *word= rbt_value(fts_tokenizer_word_t, rbt_node);
+    DBUG_EXECUTE_IF("fts_instrument_write_words_before_select_index",
+                    std::this_thread::sleep_for(
+                      std::chrono::milliseconds(300)););
+    uint8_t selected= fts_select_index(
+      index_cache->charset, word->text.f_str, word->text.f_len);
+  
+    for (ulint i = 0; i < ib_vector_size(word->nodes); ++i)
+    {
+      fts_node_t* fts_node=
+        static_cast<fts_node_t*>(ib_vector_get(word->nodes, i));
+      if (fts_node->synced) continue;
+      else fts_node->synced= true;
+      /* FIXME: we need to handle the error properly. */
+      if (error == DB_SUCCESS)
+      {
+        if (unlock_cache) mysql_mutex_unlock(&table->fts->cache->lock);
+        fts_aux_data_t aux_data((const char*)word->text.f_str, word->text.f_len,
+                                fts_node->first_doc_id, fts_node->last_doc_id,
+                                static_cast<uint32_t>(fts_node->doc_count), fts_node->ilist,
+                                fts_node->ilist_size);
+        error= fts_write_node(executor, selected, &aux_data);
+        DEBUG_SYNC_C("fts_write_node");
+        DBUG_EXECUTE_IF("fts_write_node_crash", DBUG_SUICIDE(););
+        DBUG_EXECUTE_IF("fts_instrument_sync_sleep",
+                        std::this_thread::sleep_for(std::chrono::seconds(1)););
 
-	FTS_INIT_INDEX_TABLE(
-		&fts_table, NULL, FTS_INDEX_TABLE, index_cache->index);
+        if (unlock_cache) mysql_mutex_lock(&table->fts->cache->lock);
+      }
 
-	n_words = rbt_size(index_cache->words);
+      if (UNIV_UNLIKELY(error != DB_SUCCESS) && !print_error)
+      {
+        sql_print_error("InnoDB: ( %s ) writing word node to FTS auxiliary "
+                        "index table %s", ut_strerr(error),
+                        table->name.m_name);
+        print_error= true;
+      }
+    }
+  }
 
-	/* We iterate over the entire tree, even if there is an error,
-	since we want to free the memory used during caching. */
-	for (rbt_node = rbt_first(index_cache->words);
-	     rbt_node;
-	     rbt_node = rbt_next(index_cache->words, rbt_node)) {
-
-		ulint			i;
-		ulint			selected;
-		fts_tokenizer_word_t*	word;
-
-		word = rbt_value(fts_tokenizer_word_t, rbt_node);
-
-		DBUG_EXECUTE_IF(
-			"fts_instrument_write_words_before_select_index",
-			std::this_thread::sleep_for(
-				std::chrono::milliseconds(300)););
-
-		selected = fts_select_index(
-			index_cache->charset, word->text.f_str,
-			word->text.f_len);
-
-		fts_table.suffix = fts_get_suffix(selected);
-
-		/* We iterate over all the nodes even if there was an error */
-		for (i = 0; i < ib_vector_size(word->nodes); ++i) {
-
-			fts_node_t* fts_node = static_cast<fts_node_t*>(
-				ib_vector_get(word->nodes, i));
-
-			if (fts_node->synced) {
-				continue;
-			} else {
-				fts_node->synced = true;
-			}
-
-			/*FIXME: we need to handle the error properly. */
-			if (error == DB_SUCCESS) {
-				if (unlock_cache) {
-					mysql_mutex_unlock(
-						&table->fts->cache->lock);
-				}
-
-				error = fts_write_node(
-					trx,
-					&index_cache->ins_graph[selected],
-					&fts_table, &word->text, fts_node);
-
-				DEBUG_SYNC_C("fts_write_node");
-				DBUG_EXECUTE_IF("fts_write_node_crash",
-					DBUG_SUICIDE(););
-
-				DBUG_EXECUTE_IF(
-					"fts_instrument_sync_sleep",
-					std::this_thread::sleep_for(
-						std::chrono::seconds(1)););
-
-				if (unlock_cache) {
-					mysql_mutex_lock(
-						&table->fts->cache->lock);
-				}
-			}
-		}
-
-		n_nodes += ib_vector_size(word->nodes);
-
-		if (UNIV_UNLIKELY(error != DB_SUCCESS) && !print_error) {
-			ib::error() << "(" << error << ") writing"
-				" word node to FTS auxiliary index table "
-				<< table->name;
-			print_error = TRUE;
-		}
-	}
-
-	if (UNIV_UNLIKELY(fts_enable_diag_print)) {
-		printf("Avg number of nodes: %lf\n",
-		       (double) n_nodes / (double) (n_words > 1 ? n_words : 1));
-	}
-
-	return(error);
+  return error;  
 }
 
 /*********************************************************************//**
@@ -4056,48 +3307,31 @@ static
 void
 fts_sync_begin(
 /*===========*/
-	fts_sync_t*	sync)			/*!< in: sync state */
+	fts_sync_t*	sync,			/*!< in: sync state */
+	THD*		thd)			/*!< in: caller's THD; may be
+						NULL (e.g. background sync) */
 {
-	fts_cache_t*	cache = sync->table->fts->cache;
-
-	n_nodes = 0;
-	elapsed_time = 0;
-
-	sync->start_time = time(NULL);
-
 	sync->trx = trx_create();
+	sync->trx->mysql_thd = thd;
 	trx_start_internal(sync->trx);
-
-	if (UNIV_UNLIKELY(fts_enable_diag_print)) {
-		ib::info() << "FTS SYNC for table " << sync->table->name
-			<< ", deleted count: "
-			<< ib_vector_size(cache->deleted_doc_ids)
-			<< " size: " << cache->total_size << " bytes";
-	}
 }
 
-/*********************************************************************//**
-Run SYNC on the table, i.e., write out data from the index specific
-cache to the FTS aux INDEX table and FTS aux doc id stats table.
+/** Run SYNC on the table, i.e., write out data from the index
+specific cache to the FTS aux INDEX table and FTS aux doc id
+stats table.
+@param	executor	query executor
+@param	sync		sync state
+@param	index_cache	index cache
 @return DB_SUCCESS if all OK */
 static MY_ATTRIBUTE((nonnull, warn_unused_result))
 dberr_t
-fts_sync_index(
-/*===========*/
-	fts_sync_t*		sync,		/*!< in: sync state */
-	fts_index_cache_t*	index_cache)	/*!< in: index cache */
+fts_sync_index(FTSQueryExecutor *executor, fts_sync_t *sync,
+	       fts_index_cache_t *index_cache) noexcept
 {
-	trx_t*		trx = sync->trx;
-
-	trx->op_info = "doing SYNC index";
-
-	if (UNIV_UNLIKELY(fts_enable_diag_print)) {
-		ib::info() << "SYNC words: " << rbt_size(index_cache->words);
-	}
-
-	ut_ad(rbt_validate(index_cache->words));
-
-	return(fts_sync_write_words(trx, index_cache, sync->unlock_cache));
+  trx_t *trx= sync->trx;
+  trx->op_info= "doing SYNC index";
+  ut_ad(rbt_validate(index_cache->words));
+  return fts_sync_write_words(executor, index_cache, sync->unlock_cache);
 }
 
 /** Check if index cache has been synced completely
@@ -4152,12 +3386,12 @@ fts_sync_index_reset(
 }
 
 /** Commit the SYNC, change state of processed doc ids etc.
-@param[in,out]	sync	sync state
+@param[in,out]	executor	query executor
+@param[in,out]	sync		sync state
 @return DB_SUCCESS if all OK */
 static  MY_ATTRIBUTE((nonnull, warn_unused_result))
 dberr_t
-fts_sync_commit(
-	fts_sync_t*	sync)
+fts_sync_commit(FTSQueryExecutor *executor, fts_sync_t *sync) noexcept
 {
 	dberr_t		error;
 	trx_t*		trx = sync->trx;
@@ -4168,8 +3402,8 @@ fts_sync_commit(
 
 	/* After each Sync, update the CONFIG table about the max doc id
 	we just sync-ed to index table */
-	error = fts_cmp_set_sync_doc_id(sync->table, sync->max_doc_id,
-					&last_doc_id, trx);
+	error = fts_cmp_set_sync_doc_id(executor, sync->table, sync->max_doc_id,
+					&last_doc_id);
 
 	/* Get the list of deleted documents that are either in the
 	cache or were headed there but were deleted before the add
@@ -4178,7 +3412,7 @@ fts_sync_commit(
 	if (error == DB_SUCCESS && ib_vector_size(cache->deleted_doc_ids) > 0) {
 
 		error = fts_sync_add_deleted_cache(
-			sync, cache->deleted_doc_ids);
+			executor, sync, cache->deleted_doc_ids);
 	}
 
 	/* We need to do this within the deleted lock since fts_delete() can
@@ -4197,19 +3431,9 @@ fts_sync_commit(
 			"table " << sync->table->name;
 	}
 
-	if (UNIV_UNLIKELY(fts_enable_diag_print) && elapsed_time) {
-		ib::info() << "SYNC for table " << sync->table->name
-			<< ": SYNC time: "
-			<< (time(NULL) - sync->start_time)
-			<< " secs: elapsed "
-			<< static_cast<double>(n_nodes)
-			/ static_cast<double>(elapsed_time)
-			<< " ins/sec";
-	}
-
 	/* Avoid assertion in trx_t::free(). */
 	trx->dict_operation_lock_mode = false;
-	trx->free();
+	trx->clear_and_free();
 
 	return(error);
 }
@@ -4259,7 +3483,7 @@ fts_sync_rollback(
 
 	/* Avoid assertion in trx_t::free(). */
 	trx->dict_operation_lock_mode = false;
-	trx->free();
+	trx->clear_and_free();
 }
 
 /** Run SYNC on the table, i.e., write out data from the cache to the
@@ -4273,9 +3497,12 @@ dberr_t
 fts_sync(
 	fts_sync_t*	sync,
 	bool		unlock_cache,
-	bool		wait)
+	bool		wait,
+	THD*		thd)
 {
-	if (srv_read_only_mode) {
+	ut_ad(!srv_read_only_mode || recv_sys.rpo);
+
+	if (recv_sys.rpo) {
 		return DB_READ_ONLY;
 	}
 
@@ -4306,11 +3533,13 @@ fts_sync(
 	sync->unlock_cache = unlock_cache;
 	sync->in_progress = true;
 
-	DEBUG_SYNC_C("fts_sync_begin");
-	fts_sync_begin(sync);
-
-begin_sync:
 	const size_t fts_cache_size= fts_max_cache_size;
+	DEBUG_SYNC_C("fts_sync_begin");
+	fts_sync_begin(sync, thd);
+	FTSQueryExecutor executor(sync->trx, sync->table);
+	error = executor.open_config_table();
+	if (error) goto end_sync;
+begin_sync:
 	if (cache->total_size > fts_cache_size) {
 		/* Avoid the case: sync never finish when
 		insert/update keeps comming. */
@@ -4324,19 +3553,21 @@ begin_sync:
 	}
 
 	for (i = 0; i < ib_vector_size(cache->indexes); ++i) {
-		fts_index_cache_t*	index_cache;
-
-		index_cache = static_cast<fts_index_cache_t*>(
+		fts_index_cache_t *index_cache=
+		  static_cast<fts_index_cache_t*>(
 			ib_vector_get(cache->indexes, i));
 
 		if (index_cache->index->to_be_dropped) {
 			continue;
 		}
 
+		error= executor.open_all_aux_tables(index_cache->index);
+
+		if (error) goto end_sync;
 		DBUG_EXECUTE_IF("fts_instrument_sync_before_syncing",
 				std::this_thread::sleep_for(
 					std::chrono::milliseconds(300)););
-		error = fts_sync_index(sync, index_cache);
+		error = fts_sync_index(&executor, sync, index_cache);
 
 		if (error != DB_SUCCESS) {
 			goto end_sync;
@@ -4373,7 +3604,7 @@ begin_sync:
 
 end_sync:
 	if (error == DB_SUCCESS && !sync->interrupted) {
-		error = fts_sync_commit(sync);
+		error = fts_sync_commit(&executor, sync);
 	} else {
 		fts_sync_rollback(sync);
 	}
@@ -4404,12 +3635,12 @@ FTS auxiliary INDEX table and clear the cache at the end.
 @param[in,out]	table		fts table
 @param[in]	wait		whether wait for existing sync to finish
 @return DB_SUCCESS on success, error code on failure. */
-dberr_t fts_sync_table(dict_table_t* table, bool wait)
+dberr_t fts_sync_table(dict_table_t* table, bool wait, THD* thd)
 {
   ut_ad(table->fts);
 
   return table->space && !table->corrupted && table->fts->cache
-    ? fts_sync(table->fts->cache->sync, !wait, wait)
+    ? fts_sync(table->fts->cache->sync, !wait, wait, thd)
     : DB_SUCCESS;
 }
 
@@ -4419,7 +3650,7 @@ or greater than fts_max_token_size.
 @param[in]	stopwords	stopwords rb tree
 @param[in]	cs		token charset
 @retval	true	if it is not stopword and length in range
-@retval	false	if it is stopword or lenght not in range */
+@retval	false	if it is stopword or length not in range */
 bool
 fts_check_token(
 	const fts_string_t*		token,
@@ -4456,13 +3687,12 @@ fts_add_token(
 		fts_string_t	t_str;
 		fts_token_t*	token;
 		ib_rbt_bound_t	parent;
-		ulint		newlen;
 
 		heap = static_cast<mem_heap_t*>(result_doc->self_heap->arg);
 
 		t_str.f_n_char = str.f_n_char;
 
-		t_str.f_len = str.f_len * result_doc->charset->casedn_multiply + 1;
+		t_str.f_len = str.f_len * result_doc->charset->casedn_multiply() + 1;
 
 		t_str.f_str = static_cast<byte*>(
 			mem_heap_alloc(heap, t_str.f_len));
@@ -4472,24 +3702,19 @@ fts_add_token(
 		if (my_binary_compare(result_doc->charset)) {
 			memcpy(t_str.f_str, str.f_str, str.f_len);
 			t_str.f_str[str.f_len]= 0;
-			newlen= str.f_len;
+			t_str.f_len= str.f_len;
 		} else {
-			newlen = innobase_fts_casedn_str(
-				result_doc->charset, (char*) str.f_str, str.f_len,
-				(char*) t_str.f_str, t_str.f_len);
+			t_str.f_len= result_doc->charset->casedn_z(
+					(const char*) str.f_str, str.f_len,
+					(char *) t_str.f_str, t_str.f_len);
 		}
-
-		t_str.f_len = newlen;
-		t_str.f_str[newlen] = 0;
 
 		/* Add the word to the document statistics. If the word
 		hasn't been seen before we create a new entry for it. */
 		if (rbt_search(result_doc->tokens, &parent, &t_str) != 0) {
 			fts_token_t	new_token;
 
-			new_token.text.f_len = newlen;
-			new_token.text.f_str = t_str.f_str;
-			new_token.text.f_n_char = t_str.f_n_char;
+			new_token.text = t_str;
 
 			new_token.positions = ib_vector_create(
 				result_doc->self_heap, sizeof(ulint), 32);
@@ -4701,7 +3926,6 @@ fts_tokenize_by_parser(
 @param[in,out]	doc	document to tokenize
 @param[out]	result	tokenization result
 @param[in]	parser	pluggable parser */
-static
 void
 fts_tokenize_document(
 	fts_doc_t*		doc,
@@ -4731,12 +3955,6 @@ fts_tokenize_document(
 	}
 }
 
-/** Continue to tokenize a document.
-@param[in,out]	doc	document to tokenize
-@param[in]	add_pos	add this position to all tokens from this tokenization
-@param[out]	result	tokenization result
-@param[in]	parser	pluggable parser */
-static
 void
 fts_tokenize_document_next(
 	fts_doc_t*		doc,
@@ -4830,34 +4048,56 @@ fts_get_docs_clear(
 }
 
 /*********************************************************************//**
-Get the initial Doc ID by consulting the CONFIG table
-@return initial Doc ID */
-doc_id_t
+Get the initial Doc ID by consulting the CONFIG table.
+On success, *doc_id holds the resolved id and the FTS cache's
+first_doc_id is initialized.  On failure (e.g. DB_INTERRUPTED when the
+caller's thread is killed mid CONFIG-table read), *doc_id is 0 and the
+cache is left uninitialized so a later attempt can retry.
+@return DB_SUCCESS or error code */
+dberr_t
 fts_init_doc_id(
 /*============*/
-	const dict_table_t*	table)		/*!< in: table */
+	const dict_table_t*	table,		/*!< in: table */
+	THD*			thd,		/*!< in: caller's THD */
+	doc_id_t*		doc_id)		/*!< out: initial Doc ID */
 {
-	doc_id_t	max_doc_id = 0;
+	*doc_id = 0;
 
 	mysql_mutex_lock(&table->fts->cache->lock);
 
 	/* Return if the table is already initialized for DOC ID */
 	if (table->fts->cache->first_doc_id != FTS_NULL_DOC_ID) {
 		mysql_mutex_unlock(&table->fts->cache->lock);
-		return(0);
+		return DB_SUCCESS;
 	}
 
 	DEBUG_SYNC_C("fts_initialize_doc_id");
 
 	/* Then compare this value with the ID value stored in the CONFIG
 	table. The larger one will be our new initial Doc ID */
-	fts_cmp_set_sync_doc_id(table, 0, &max_doc_id);
+	doc_id_t	max_doc_id = 0;
+	trx_t* trx = trx_create();
+	trx->mysql_thd = thd;
+	trx_start_internal_read_only(trx);
+	FTSQueryExecutor executor(trx, table);
+	dberr_t err = fts_cmp_set_sync_doc_id(&executor, table, 0,
+					      &max_doc_id);
+	fts_sql_commit(trx);
+	trx->free();
+
+	if (err != DB_SUCCESS) {
+		/* Leave the cache uninitialized (first_doc_id ==
+		FTS_NULL_DOC_ID) so a later attempt can retry; do NOT
+		set added_synced. */
+		mysql_mutex_unlock(&table->fts->cache->lock);
+		return err;
+	}
 
 	/* If DICT_TF2_FTS_ADD_DOC_ID is set, we are in the process of
 	creating index (and add doc id column. No need to recovery
 	documents */
 	if (!DICT_TF2_FLAG_IS_SET(table, DICT_TF2_FTS_ADD_DOC_ID)) {
-		fts_init_index((dict_table_t*) table, TRUE);
+		fts_init_index((dict_table_t*) table, TRUE, thd);
 	}
 
 	table->fts->added_synced = true;
@@ -4868,140 +4108,9 @@ fts_init_doc_id(
 
 	ut_ad(max_doc_id > 0);
 
-	return(max_doc_id);
+	*doc_id = max_doc_id;
+	return DB_SUCCESS;
 }
-
-#ifdef FTS_MULT_INDEX
-/*********************************************************************//**
-Check if the index is in the affected set.
-@return TRUE if index is updated */
-static
-ibool
-fts_is_index_updated(
-/*=================*/
-	const ib_vector_t*	fts_indexes,	/*!< in: affected FTS indexes */
-	const fts_get_doc_t*	get_doc)	/*!< in: info for reading
-						document */
-{
-	ulint		i;
-	dict_index_t*	index = get_doc->index_cache->index;
-
-	for (i = 0; i < ib_vector_size(fts_indexes); ++i) {
-		const dict_index_t*	updated_fts_index;
-
-		updated_fts_index = static_cast<const dict_index_t*>(
-			ib_vector_getp_const(fts_indexes, i));
-
-		ut_a(updated_fts_index != NULL);
-
-		if (updated_fts_index == index) {
-			return(TRUE);
-		}
-	}
-
-	return(FALSE);
-}
-#endif
-
-/*********************************************************************//**
-Fetch COUNT(*) from specified table.
-@return the number of rows in the table */
-ulint
-fts_get_rows_count(
-/*===============*/
-	fts_table_t*	fts_table)	/*!< in: fts table to read */
-{
-	trx_t*		trx;
-	pars_info_t*	info;
-	que_t*		graph;
-	dberr_t		error;
-	ulint		count = 0;
-	char		table_name[MAX_FULL_NAME_LEN];
-
-	trx = trx_create();
-	trx->op_info = "fetching FT table rows count";
-
-	info = pars_info_create();
-
-	pars_info_bind_function(info, "my_func", fts_read_ulint, &count);
-
-	fts_get_table_name(fts_table, table_name);
-	pars_info_bind_id(info, "table_name", table_name);
-
-	graph = fts_parse_sql(
-		fts_table,
-		info,
-		"DECLARE FUNCTION my_func;\n"
-		"DECLARE CURSOR c IS"
-		" SELECT COUNT(*)"
-		" FROM $table_name;\n"
-		"BEGIN\n"
-		"\n"
-		"OPEN c;\n"
-		"WHILE 1 = 1 LOOP\n"
-		"  FETCH c INTO my_func();\n"
-		"  IF c % NOTFOUND THEN\n"
-		"    EXIT;\n"
-		"  END IF;\n"
-		"END LOOP;\n"
-		"CLOSE c;");
-
-	for (;;) {
-		error = fts_eval_sql(trx, graph);
-
-		if (UNIV_LIKELY(error == DB_SUCCESS)) {
-			fts_sql_commit(trx);
-
-			break;				/* Exit the loop. */
-		} else {
-			fts_sql_rollback(trx);
-
-			if (error == DB_LOCK_WAIT_TIMEOUT) {
-				ib::warn() << "lock wait timeout reading"
-					" FTS table. Retrying!";
-
-				trx->error_state = DB_SUCCESS;
-			} else {
-				ib::error() << "(" << error
-					<< ") while reading FTS table "
-					<< table_name;
-
-				break;			/* Exit the loop. */
-			}
-		}
-	}
-
-	que_graph_free(graph);
-
-	trx->free();
-
-	return(count);
-}
-
-#ifdef FTS_CACHE_SIZE_DEBUG
-/*********************************************************************//**
-Read the max cache size parameter from the config table. */
-static
-void
-fts_update_max_cache_size(
-/*======================*/
-	fts_sync_t*	sync)			/*!< in: sync state */
-{
-	trx_t*		trx;
-	fts_table_t	fts_table;
-
-	trx = trx_create();
-
-	FTS_INIT_FTS_TABLE(&fts_table, "CONFIG", FTS_COMMON_TABLE, sync->table);
-
-	/* The size returned is in bytes. */
-	sync->max_cache_size = fts_get_max_cache_size(trx, &fts_table);
-
-	fts_sql_commit(trx);
-
-	trx->free();
-}
-#endif /* FTS_CACHE_SIZE_DEBUG */
 
 /*********************************************************************//**
 Free the modified rows of a table. */
@@ -5014,19 +4123,6 @@ fts_trx_table_rows_free(
 	const ib_rbt_node_t*	node;
 
 	for (node = rbt_first(rows); node; node = rbt_first(rows)) {
-		fts_trx_row_t*	row;
-
-		row = rbt_value(fts_trx_row_t, node);
-
-		if (row->fts_indexes != NULL) {
-			/* This vector shouldn't be using the
-			heap allocator.  */
-			ut_a(row->fts_indexes->allocator->arg == NULL);
-
-			ib_vector_free(row->fts_indexes);
-			row->fts_indexes = NULL;
-		}
-
 		ut_free(rbt_remove_node(rows, node));
 	}
 
@@ -5035,41 +4131,28 @@ fts_trx_table_rows_free(
 }
 
 /*********************************************************************//**
-Free an FTS savepoint instance. */
-UNIV_INLINE
+Free an FTS trx. */
 void
-fts_savepoint_free(
-/*===============*/
-	fts_savepoint_t*	savepoint)	/*!< in: savepoint instance */
+fts_trx_free(
+/*=========*/
+	fts_trx_t*	fts_trx)		/* in, own: FTS trx */
 {
-	const ib_rbt_node_t*	node;
-	ib_rbt_t*		tables = savepoint->tables;
+	ib_rbt_t*	tables = fts_trx->tables;
 
-	/* Nothing to free! */
-	if (tables == NULL) {
-		return;
-	}
+	while (const ib_rbt_node_t* node = rbt_first(tables)) {
+		fts_trx_table_t*	ftt
+			= *rbt_value(fts_trx_table_t*, node);
 
-	for (node = rbt_first(tables); node; node = rbt_first(tables)) {
-		fts_trx_table_t*	ftt;
-		fts_trx_table_t**	fttp;
-
-		fttp = rbt_value(fts_trx_table_t*, node);
-		ftt = *fttp;
-
-		/* This can be NULL if a savepoint was released. */
 		if (ftt->rows != NULL) {
 			fts_trx_table_rows_free(ftt->rows);
 			ftt->rows = NULL;
 		}
 
-		/* This can be NULL if a savepoint was released. */
 		if (ftt->added_doc_ids != NULL) {
 			fts_doc_ids_free(ftt->added_doc_ids);
 			ftt->added_doc_ids = NULL;
 		}
 
-		/* The default savepoint name must be NULL. */
 		if (ftt->docs_added_graph) {
 			que_graph_free(ftt->docs_added_graph);
 		}
@@ -5080,45 +4163,6 @@ fts_savepoint_free(
 
 	ut_a(rbt_empty(tables));
 	rbt_free(tables);
-	savepoint->tables = NULL;
-}
-
-/*********************************************************************//**
-Free an FTS trx. */
-void
-fts_trx_free(
-/*=========*/
-	fts_trx_t*	fts_trx)		/* in, own: FTS trx */
-{
-	ulint		i;
-
-	for (i = 0; i < ib_vector_size(fts_trx->savepoints); ++i) {
-		fts_savepoint_t*	savepoint;
-
-		savepoint = static_cast<fts_savepoint_t*>(
-			ib_vector_get(fts_trx->savepoints, i));
-
-		/* The default savepoint name must be NULL. */
-		if (i == 0) {
-			ut_a(savepoint->name == NULL);
-		}
-
-		fts_savepoint_free(savepoint);
-	}
-
-	for (i = 0; i < ib_vector_size(fts_trx->last_stmt); ++i) {
-		fts_savepoint_t*	savepoint;
-
-		savepoint = static_cast<fts_savepoint_t*>(
-			ib_vector_get(fts_trx->last_stmt, i));
-
-		/* The default savepoint name must be NULL. */
-		if (i == 0) {
-			ut_a(savepoint->name == NULL);
-		}
-
-		fts_savepoint_free(savepoint);
-	}
 
 	if (fts_trx->heap) {
 		mem_heap_free(fts_trx->heap);
@@ -5243,7 +4287,7 @@ fts_add_doc_id_column(
 {
 	dict_mem_table_add_col(
 		table, heap,
-		FTS_DOC_ID_COL_NAME,
+		FTS_DOC_ID.str,
 		DATA_INT,
 		dtype_form_prtype(
 			DATA_NOT_NULL | DATA_UNSIGNED
@@ -5268,7 +4312,8 @@ doc_id_t
 fts_update_doc_id(
 	dict_table_t*	table,
 	upd_field_t*	ufield,
-	doc_id_t*	next_doc_id)
+	doc_id_t*	next_doc_id,
+	THD*		thd)
 {
 	doc_id_t	doc_id;
 	dberr_t		error = DB_SUCCESS;
@@ -5277,7 +4322,7 @@ fts_update_doc_id(
 		doc_id = *next_doc_id;
 	} else {
 		/* Get the new document id that will be added. */
-		error = fts_get_next_doc_id(table, &doc_id);
+		error = fts_get_next_doc_id(table, &doc_id, thd);
 	}
 
 	if (error == DB_SUCCESS) {
@@ -5365,308 +4410,6 @@ fts_create(
 	new(fts) fts_t(table, heap);
 
 	return(fts);
-}
-
-/*********************************************************************//**
-Take a FTS savepoint. */
-UNIV_INLINE
-void
-fts_savepoint_copy(
-/*===============*/
-	const fts_savepoint_t*	src,	/*!< in: source savepoint */
-	fts_savepoint_t*	dst)	/*!< out: destination savepoint */
-{
-	const ib_rbt_node_t*	node;
-	const ib_rbt_t*		tables;
-
-	tables = src->tables;
-
-	for (node = rbt_first(tables); node; node = rbt_next(tables, node)) {
-
-		fts_trx_table_t*	ftt_dst;
-		const fts_trx_table_t**	ftt_src;
-
-		ftt_src = rbt_value(const fts_trx_table_t*, node);
-
-		ftt_dst = fts_trx_table_clone(*ftt_src);
-
-		rbt_insert(dst->tables, &ftt_dst, &ftt_dst);
-	}
-}
-
-/*********************************************************************//**
-Take a FTS savepoint. */
-void
-fts_savepoint_take(
-/*===============*/
-	fts_trx_t*	fts_trx,	/*!< in: fts transaction */
-	const void*	name)		/*!< in: savepoint */
-{
-	mem_heap_t*		heap;
-	fts_savepoint_t*	savepoint;
-	fts_savepoint_t*	last_savepoint;
-
-	ut_a(name != NULL);
-
-	heap = fts_trx->heap;
-
-	/* The implied savepoint must exist. */
-	ut_a(ib_vector_size(fts_trx->savepoints) > 0);
-
-	last_savepoint = static_cast<fts_savepoint_t*>(
-		ib_vector_last(fts_trx->savepoints));
-	savepoint = fts_savepoint_create(fts_trx->savepoints, name, heap);
-
-	if (last_savepoint->tables != NULL) {
-		fts_savepoint_copy(last_savepoint, savepoint);
-	}
-}
-
-/*********************************************************************//**
-Lookup a savepoint instance.
-@return 0 if not found */
-static
-ulint
-fts_savepoint_lookup(
-/*==================*/
-	ib_vector_t*	savepoints,	/*!< in: savepoints */
-	const void*	name)		/*!< in: savepoint */
-{
-  ut_a(ib_vector_size(savepoints) > 0);
-  for (ulint i= 1; i < ib_vector_size(savepoints); ++i)
-    if (name == static_cast<const fts_savepoint_t*>
-        (ib_vector_get(savepoints, i))->name)
-      return i;
-  return 0;
-}
-
-/*********************************************************************//**
-Release the savepoint data identified by  name. All savepoints created
-after the named savepoint are kept.
-@return DB_SUCCESS or error code */
-void
-fts_savepoint_release(
-/*==================*/
-	trx_t*		trx,		/*!< in: transaction */
-	const void*	name)		/*!< in: savepoint name */
-{
-	ut_a(name != NULL);
-
-	ib_vector_t*	savepoints = trx->fts_trx->savepoints;
-
-	ut_a(ib_vector_size(savepoints) > 0);
-
-	if (ulint i = fts_savepoint_lookup(savepoints, name)) {
-		fts_savepoint_t*        savepoint;
-		savepoint = static_cast<fts_savepoint_t*>(
-			ib_vector_get(savepoints, i));
-
-		if (i == ib_vector_size(savepoints) - 1) {
-			/* If the savepoint is the last, we save its
-			tables to the  previous savepoint. */
-			fts_savepoint_t*	prev_savepoint;
-			prev_savepoint = static_cast<fts_savepoint_t*>(
-				ib_vector_get(savepoints, i - 1));
-
-			ib_rbt_t*	tables = savepoint->tables;
-			savepoint->tables = prev_savepoint->tables;
-			prev_savepoint->tables = tables;
-		}
-
-		fts_savepoint_free(savepoint);
-		ib_vector_remove(savepoints, *(void**)savepoint);
-
-		/* Make sure we don't delete the implied savepoint. */
-		ut_a(ib_vector_size(savepoints) > 0);
-	}
-}
-
-/**********************************************************************//**
-Refresh last statement savepoint. */
-void
-fts_savepoint_laststmt_refresh(
-/*===========================*/
-	trx_t*			trx)	/*!< in: transaction */
-{
-
-	fts_trx_t*              fts_trx;
-	fts_savepoint_t*        savepoint;
-
-	fts_trx = trx->fts_trx;
-
-	savepoint = static_cast<fts_savepoint_t*>(
-		ib_vector_pop(fts_trx->last_stmt));
-	fts_savepoint_free(savepoint);
-
-	ut_ad(ib_vector_is_empty(fts_trx->last_stmt));
-	savepoint = fts_savepoint_create(fts_trx->last_stmt, NULL, NULL);
-}
-
-/********************************************************************
-Undo the Doc ID add/delete operations in last stmt */
-static
-void
-fts_undo_last_stmt(
-/*===============*/
-	fts_trx_table_t*	s_ftt,	/*!< in: Transaction FTS table */
-	fts_trx_table_t*	l_ftt)	/*!< in: last stmt FTS table */
-{
-	ib_rbt_t*		s_rows;
-	ib_rbt_t*		l_rows;
-	const ib_rbt_node_t*	node;
-
-	l_rows = l_ftt->rows;
-	s_rows = s_ftt->rows;
-
-	for (node = rbt_first(l_rows);
-	     node;
-	     node = rbt_next(l_rows, node)) {
-		fts_trx_row_t*	l_row = rbt_value(fts_trx_row_t, node);
-		ib_rbt_bound_t	parent;
-
-		rbt_search(s_rows, &parent, &(l_row->doc_id));
-
-		if (parent.result == 0) {
-			fts_trx_row_t*	s_row = rbt_value(
-				fts_trx_row_t, parent.last);
-
-			switch (l_row->state) {
-			case FTS_INSERT:
-				ut_free(rbt_remove_node(s_rows, parent.last));
-				break;
-
-			case FTS_DELETE:
-				if (s_row->state == FTS_NOTHING) {
-					s_row->state = FTS_INSERT;
-				} else if (s_row->state == FTS_DELETE) {
-					ut_free(rbt_remove_node(
-						s_rows, parent.last));
-				}
-				break;
-
-			/* FIXME: Check if FTS_MODIFY need to be addressed */
-			case FTS_MODIFY:
-			case FTS_NOTHING:
-				break;
-			default:
-				ut_error;
-			}
-		}
-	}
-}
-
-/**********************************************************************//**
-Rollback to savepoint indentified by name.
-@return DB_SUCCESS or error code */
-void
-fts_savepoint_rollback_last_stmt(
-/*=============================*/
-	trx_t*		trx)		/*!< in: transaction */
-{
-	ib_vector_t*		savepoints;
-	fts_savepoint_t*	savepoint;
-	fts_savepoint_t*	last_stmt;
-	fts_trx_t*		fts_trx;
-	ib_rbt_bound_t		parent;
-	const ib_rbt_node_t*    node;
-	ib_rbt_t*		l_tables;
-	ib_rbt_t*		s_tables;
-
-	fts_trx = trx->fts_trx;
-	savepoints = fts_trx->savepoints;
-
-	savepoint = static_cast<fts_savepoint_t*>(ib_vector_last(savepoints));
-	last_stmt = static_cast<fts_savepoint_t*>(
-		ib_vector_last(fts_trx->last_stmt));
-
-	l_tables = last_stmt->tables;
-	s_tables = savepoint->tables;
-
-	for (node = rbt_first(l_tables);
-	     node;
-	     node = rbt_next(l_tables, node)) {
-
-		fts_trx_table_t**	l_ftt;
-
-		l_ftt = rbt_value(fts_trx_table_t*, node);
-
-		rbt_search_cmp(
-			s_tables, &parent, &(*l_ftt)->table,
-			fts_ptr1_ptr2_cmp, nullptr);
-
-		if (parent.result == 0) {
-			fts_trx_table_t**	s_ftt;
-
-			s_ftt = rbt_value(fts_trx_table_t*, parent.last);
-
-			fts_undo_last_stmt(*s_ftt, *l_ftt);
-		}
-	}
-}
-
-/**********************************************************************//**
-Rollback to savepoint indentified by name.
-@return DB_SUCCESS or error code */
-void
-fts_savepoint_rollback(
-/*===================*/
-	trx_t*		trx,		/*!< in: transaction */
-	const void*	name)		/*!< in: savepoint */
-{
-	ib_vector_t*	savepoints;
-
-	ut_a(name != NULL);
-
-	savepoints = trx->fts_trx->savepoints;
-
-	/* We pop all savepoints from the the top of the stack up to
-	and including the instance that was found. */
-	ulint i = fts_savepoint_lookup(savepoints, name);
-
-	if (i == 0) {
-		/* fts_trx_create() must have been invoked after
-		this savepoint had been created, and we must roll back
-		everything. */
-		i = 1;
-	}
-
-	{
-		fts_savepoint_t*	savepoint;
-
-		while (ib_vector_size(savepoints) > i) {
-			savepoint = static_cast<fts_savepoint_t*>(
-				ib_vector_pop(savepoints));
-
-			if (savepoint->name != NULL) {
-				/* Since name was allocated on the heap, the
-				memory will be released when the transaction
-				completes. */
-				savepoint->name = NULL;
-
-				fts_savepoint_free(savepoint);
-			}
-		}
-
-		/* Pop all a elements from the top of the stack that may
-		have been released. We have to be careful that we don't
-		delete the implied savepoint. */
-
-		for (savepoint = static_cast<fts_savepoint_t*>(
-				ib_vector_last(savepoints));
-		     ib_vector_size(savepoints) > 1
-		     && savepoint->name == NULL;
-		     savepoint = static_cast<fts_savepoint_t*>(
-				ib_vector_last(savepoints))) {
-
-			ib_vector_pop(savepoints);
-		}
-
-		/* Make sure we don't delete the implied savepoint. */
-		ut_a(ib_vector_size(savepoints) > 0);
-
-		/* Restore the savepoint. */
-		fts_savepoint_take(trx->fts_trx, name);
-	}
 }
 
 bool fts_check_aux_table(const char *name,
@@ -5787,7 +4530,7 @@ fts_valid_stopword_table(
 
 		return(NULL);
 	} else {
-		if (strcmp(dict_table_get_col_name(table, 0), "value")) {
+		if (strcmp(dict_table_get_col_name(table, 0).str, "value")) {
 			ib::error() << "Invalid column name for stopword"
 				" table " << stopword_table_name << ". Its"
 				" first column must be named as 'value'.";
@@ -5812,7 +4555,7 @@ fts_valid_stopword_table(
 
 	if (row_end) {
 		*row_end = table->versioned()
-			? dict_table_get_col_name(table, table->vers_end)
+			? dict_table_get_col_name(table, table->vers_end).str
 			: "value"; /* for fts_load_user_stopword() */
 	}
 
@@ -5828,287 +4571,270 @@ FTS.
 bool
 fts_load_stopword(
 /*==============*/
-	const dict_table_t*
-			table,			/*!< in: Table with FTS */
-	trx_t*		trx,			/*!< in: Transactions */
-	const char*	session_stopword_table,	/*!< in: Session stopword table
-						name */
-	bool		stopword_is_on,		/*!< in: Whether stopword
-						option is turned on/off */
-	bool		reload)			/*!< in: Whether it is
-						for reloading FTS table */
+	FTSQueryExecutor* executor,	  /*!< in: FTSQueryExecutor */
+	const dict_table_t* table) noexcept /*!< in: Table with FTS */
 {
-	fts_table_t	fts_table;
+	fts_cache_t*	cache = table->fts->cache;
 	fts_string_t	str;
 	dberr_t		error = DB_SUCCESS;
-	ulint		use_stopword;
-	fts_cache_t*	cache;
 	const char*	stopword_to_use = NULL;
-	ibool		new_trx = FALSE;
 	byte		str_buffer[MAX_FULL_NAME_LEN + 1];
 
-	FTS_INIT_FTS_TABLE(&fts_table, "CONFIG", FTS_COMMON_TABLE, table);
-
-	cache = table->fts->cache;
-
-	if (!reload && !(cache->stopword_info.status & STOPWORD_NOT_INIT)) {
+	/* If stopword is already initialized, return success */
+	if (!(cache->stopword_info.status & STOPWORD_NOT_INIT)) {
 		return true;
 	}
 
-	if (!trx) {
-		trx = trx_create();
-#ifdef UNIV_DEBUG
-		trx->start_line = __LINE__;
-		trx->start_file = __FILE__;
-#endif
-		trx_start_internal_low(trx, !high_level_read_only);
-		trx->op_info = "upload FTS stopword";
-		new_trx = TRUE;
+	/* First check if stopwords are enabled */
+	ulint use_stopword= 0;
+	fts_string_t value;
+	value.f_len= FTS_MAX_CONFIG_VALUE_LEN;
+	value.f_str= static_cast<byte*>(ut_malloc_nokey(value.f_len + 1));
+	error= fts_config_get_value(executor, table, FTS_USE_STOPWORD, &value);
+	if (error == DB_SUCCESS) {
+		use_stopword= strtoul(reinterpret_cast<char*>(value.f_str),
+		                      nullptr, 10);
 	}
 
-	/* First check whether stopword filtering is turned off */
-	if (reload) {
-		error = fts_config_get_ulint(
-			trx, &fts_table, FTS_USE_STOPWORD, &use_stopword);
-	} else {
-		use_stopword = (ulint) stopword_is_on;
-
-		error = fts_config_set_ulint(
-			trx, &fts_table, FTS_USE_STOPWORD, use_stopword);
-	}
-
+	ut_free(value.f_str);
+	
 	if (error != DB_SUCCESS) {
-		goto cleanup;
+		/* Failed to read config */
+		return false;
 	}
-
-	/* If stopword is turned off, no need to continue to load the
-	stopword into cache, but still need to do initialization */
+	
 	if (!use_stopword) {
+		/* Stopwords are disabled, mark as initialized but off */
 		cache->stopword_info.status = STOPWORD_OFF;
-		goto cleanup;
+		return true;
 	}
 
-	if (reload) {
-		/* Fetch the stopword table name from FTS config
-		table */
-		str.f_n_char = 0;
-		str.f_str = str_buffer;
-		str.f_len = sizeof(str_buffer) - 1;
+	/* Read FTS_STOPWORD_TABLE_NAME from CONFIG table */
+	str.f_n_char = 0;
+	str.f_str = str_buffer;
+	str.f_len = sizeof(str_buffer) - 1;
 
-		error = fts_config_get_value(
-			trx, &fts_table, FTS_STOPWORD_TABLE_NAME, &str);
+	error = fts_config_get_value(executor, table, FTS_STOPWORD_TABLE_NAME, &str);
 
-		if (error != DB_SUCCESS) {
-			goto cleanup;
-		}
-
-		if (*str.f_str) {
-			stopword_to_use = (const char*) str.f_str;
-		}
-	} else {
-		stopword_to_use = session_stopword_table;
+	if (error == DB_SUCCESS && *str.f_str) {
+		stopword_to_use = (const char*) str.f_str;
 	}
 
+	/* Load user stopword table if specified, otherwise load default */
 	if (stopword_to_use
-	    && fts_load_user_stopword(table->fts, stopword_to_use,
-				      &cache->stopword_info)) {
-		/* Save the stopword table name to the configure
-		table */
-		if (!reload) {
-			str.f_n_char = 0;
-			str.f_str = (byte*) stopword_to_use;
-			str.f_len = strlen(stopword_to_use);
-
-			error = fts_config_set_value(
-				trx, &fts_table, FTS_STOPWORD_TABLE_NAME, &str);
-		}
+	    && fts_load_user_stopword(executor, table->fts, stopword_to_use,
+		      &cache->stopword_info)) {
+		/* Successfully loaded user stopword table */
 	} else {
 		/* Load system default stopword list */
 		fts_load_default_stopword(&cache->stopword_info);
 	}
 
-cleanup:
-	if (new_trx) {
-		if (error == DB_SUCCESS) {
-			fts_sql_commit(trx);
-		} else {
-			fts_sql_rollback(trx);
-		}
-
-		trx->free();
-	}
-
+	/* Initialize cached_stopword RB-tree if not already created */
 	if (!cache->stopword_info.cached_stopword) {
 		cache->stopword_info.cached_stopword = rbt_create_arg_cmp(
 			sizeof(fts_tokenizer_word_t), innobase_fts_text_cmp,
 			&my_charset_latin1);
 	}
 
-	return error == DB_SUCCESS;
+	return true;
 }
 
-/**********************************************************************//**
-Callback function when we initialize the FTS at the start up
-time. It recovers the maximum Doc IDs presented in the current table.
-Tested by innodb_fts.crash_recovery
-@return: always returns TRUE */
-static
-ibool
-fts_init_get_doc_id(
-/*================*/
-	void*	row,			/*!< in: sel_node_t* */
-	void*	user_arg)		/*!< in: table with fts */
-{
-	doc_id_t	doc_id = FTS_NULL_DOC_ID;
-	sel_node_t*	node = static_cast<sel_node_t*>(row);
-	que_node_t*	exp = node->select_list;
-	dict_table_t*	table = static_cast<dict_table_t *>(user_arg);
-	fts_cache_t*    cache = table->fts->cache;
-
-	ut_ad(ib_vector_is_empty(cache->get_docs));
-
-	/* Copy each indexed column content into doc->text.f_str */
-	if (exp) {
-		dfield_t*	dfield = que_node_get_val(exp);
-		dtype_t*        type = dfield_get_type(dfield);
-		void*           data = dfield_get_data(dfield);
-
-		ut_a(dtype_get_mtype(type) == DATA_INT);
-
-		doc_id = static_cast<doc_id_t>(mach_read_from_8(
-			static_cast<const byte*>(data)));
-
-		exp = que_node_get_next(que_node_get_next(exp));
-		if (exp) {
-			ut_ad(table->versioned());
-			dfield = que_node_get_val(exp);
-			type = dfield_get_type(dfield);
-			ut_ad(type->vers_sys_end());
-			data = dfield_get_data(dfield);
-			ulint len = dfield_get_len(dfield);
-			if (table->versioned_by_id()) {
-				ut_ad(len == sizeof trx_id_max_bytes);
-				if (0 != memcmp(data, trx_id_max_bytes, len)) {
-					return true;
-				}
-			} else {
-				ut_ad(len == sizeof timestamp_max_bytes);
-				if (0 != memcmp(data, timestamp_max_bytes, len)) {
-					return true;
-				}
-			}
-			ut_ad(!(exp = que_node_get_next(exp)));
-		}
-		ut_ad(!exp);
-
-		if (doc_id >= cache->next_doc_id) {
-			cache->next_doc_id = doc_id + 1;
-		}
-	}
-
-	return(TRUE);
-}
-
-/**********************************************************************//**
-Callback function when we initialize the FTS at the start up
+/** Callback function when we initialize the FTS at the start up
 time. It recovers Doc IDs that have not sync-ed to the auxiliary
 table, and require to bring them back into FTS index.
+@param executor query executor
+@param get_doc Document
+@param doc_id  document id to be fetched
 @return: always returns TRUE */
-static
-ibool
-fts_init_recover_doc(
-/*=================*/
-	void*	row,			/*!< in: sel_node_t* */
-	void*	user_arg)		/*!< in: fts cache */
+static void fts_init_recover_all_docs(FTSQueryExecutor *executor,
+                                      fts_get_doc_t *get_doc,
+                                      doc_id_t doc_id) noexcept
 {
+  executor->trx()->op_info= "fetching indexed FTS document";
+  dict_index_t *fts_index= get_doc->index_cache->index;
+  dict_table_t *user_table= fts_index->table;
+  dict_index_t *fts_doc_id_index= user_table->fts_doc_id_index;
+  dict_index_t *clust_index= dict_table_get_first_index(user_table);
+  fts_cache_t *cache= get_doc->cache;
+  ut_a(user_table->fts->doc_col != ULINT_UNDEFINED);
+  ut_a(fts_doc_id_index);
+  /* Map FTS index columns to clustered index field positions */
+  ulint *clust_field_nos= static_cast<ulint*>(
+    mem_heap_alloc(executor->get_heap(),
+                   fts_index->n_user_defined_cols * sizeof(ulint)));
 
-	fts_doc_t       doc;
-	ulint		doc_len = 0;
-	ulint		field_no = 0;
-	fts_get_doc_t*  get_doc = static_cast<fts_get_doc_t*>(user_arg);
-	doc_id_t	doc_id = FTS_NULL_DOC_ID;
-	sel_node_t*	node = static_cast<sel_node_t*>(row);
-	que_node_t*	exp = node->select_list;
-	fts_cache_t*	cache = get_doc->cache;
-	st_mysql_ftparser*	parser = get_doc->index_cache->index->parser;
+  for (unsigned i= 0; i < fts_index->n_user_defined_cols; i++)
+  {
+    dict_field_t* fts_field= dict_index_get_nth_field(fts_index, i);
+    clust_field_nos[i]= dict_col_get_index_pos(fts_field->col, clust_index);
+  }
 
-	fts_doc_init(&doc);
-	doc.found = TRUE;
+  dfield_t fields[1];
+  dtuple_t search_tuple{0, 1, 1, 0, fields, nullptr
+#ifdef UNIV_DEBUG
+                        , DATA_TUPLE_MAGIC_N
+#endif
+                        };
+  dict_index_copy_types(&search_tuple, fts_doc_id_index, 1);
+  dfield_t* dfield= dtuple_get_nth_field(&search_tuple, 0);
+  doc_id_t write_doc_id;
+  fts_write_doc_id((byte*) &write_doc_id, doc_id);
+  dfield_set_data(dfield, &write_doc_id, sizeof(write_doc_id));
 
-	ut_ad(cache);
+   auto process_doc_recovery= [get_doc, cache, user_table, fts_index,
+                              clust_field_nos](const rec_t* rec,
+                                               const dict_index_t* index,
+                                               const rec_offs* offsets) -> dberr_t
+  {
+    fts_doc_t doc;
+    ulint doc_len= 0;
+    doc_id_t doc_id= FTS_NULL_DOC_ID;
+    st_mysql_ftparser* parser= fts_index->parser;
 
-	/* Copy each indexed column content into doc->text.f_str */
-	while (exp) {
-		dfield_t*	dfield = que_node_get_val(exp);
-		ulint		len = dfield_get_len(dfield);
+    fts_doc_init(&doc);
+    doc.found= TRUE;
 
-		if (field_no == 0) {
-			dtype_t*        type = dfield_get_type(dfield);
-			void*           data = dfield_get_data(dfield);
+    /* Extract doc_id from the clustered index record */
+    ulint doc_col_pos= dict_col_get_index_pos(
+      &user_table->cols[user_table->fts->doc_col], index);
 
-			ut_a(dtype_get_mtype(type) == DATA_INT);
+    ulint processed_field= 0;
+    ulint len;
+    const byte* doc_id_data= rec_get_nth_field(rec, offsets, doc_col_pos, &len);
 
-			doc_id = static_cast<doc_id_t>(mach_read_from_8(
-				static_cast<const byte*>(data)));
+    if (len == sizeof(doc_id_t))
+    {
+      doc_id= fts_read_doc_id(doc_id_data);
 
-			field_no++;
-			exp = que_node_get_next(exp);
-			continue;
-		}
+      /* Process each indexed column content */
+      for (ulint i= 0; i < fts_index->n_user_defined_cols; i++)
+      {
+        ulint col_pos= clust_field_nos[i];
+        ulint field_len;
+        const byte* field_data= rec_get_nth_field(rec, offsets, col_pos,
+                                                  &field_len);
+        /* Skip an empty field as a NULL, as
+        fts_fetch_doc_from_rec() does */
+        if (field_len == UNIV_SQL_NULL || field_len == 0)
+          continue;
+        if (!get_doc->index_cache->charset)
+        {
+          dict_field_t* fts_field= dict_index_get_nth_field(fts_index, i);
+          get_doc->index_cache->charset= fts_get_charset(
+            fts_field->col->prtype);
+        }
+        doc.charset= get_doc->index_cache->charset;
 
-		if (len == UNIV_SQL_NULL) {
-			exp = que_node_get_next(exp);
-			continue;
-		}
+        /* Handle externally stored fields */
+        if (rec_offs_nth_extern(offsets, col_pos))
+          doc.text.f_str= btr_copy_externally_stored_field(
+            &doc.text.f_len, const_cast<byte*>(field_data),
+            user_table->space->zip_size(), field_len,
+            static_cast<mem_heap_t*>(doc.self_heap->arg));
+        else
+        {
+          doc.text.f_str= const_cast<byte*>(field_data);
+          doc.text.f_len= field_len;
+        }
 
-		ut_ad(get_doc);
+        if (processed_field == 0)
+          fts_tokenize_document(&doc, NULL, parser);
+        else
+          fts_tokenize_document_next(&doc, doc_len, NULL, parser);
 
-		if (!get_doc->index_cache->charset) {
-			get_doc->index_cache->charset = fts_get_charset(
-				dfield->type.prtype);
-		}
+	processed_field++;
+        /* Use the length of the text, not that of the BLOB pointer */
+        doc_len+=
+          (i < (unsigned) get_doc->index_cache->index->n_user_defined_cols - 1)
+          ? doc.text.f_len + 1
+          : doc.text.f_len;
+      }
 
-		doc.charset = get_doc->index_cache->charset;
+      fts_cache_add_doc(cache, get_doc->index_cache, doc_id, doc.tokens);
+      fts_doc_free(&doc);
+      cache->added++;
 
-		if (dfield_is_ext(dfield)) {
-			dict_table_t*	table = cache->sync->table;
+      if (doc_id >= cache->next_doc_id)
+        cache->next_doc_id= doc_id + 1;
+    }
 
-			doc.text.f_str = btr_copy_externally_stored_field(
-				&doc.text.f_len,
-				static_cast<byte*>(dfield_get_data(dfield)),
-				table->space->zip_size(), len,
-				static_cast<mem_heap_t*>(doc.self_heap->arg));
-		} else {
-			doc.text.f_str = static_cast<byte*>(
-				dfield_get_data(dfield));
+    return DB_SUCCESS;
+  };
+  RecordCallback reader(process_doc_recovery, doc_id_comparator);
+  executor->read_by_index(user_table, fts_doc_id_index, &search_tuple,
+                          PAGE_CUR_G, reader);
+}
 
-			doc.text.f_len = len;
-		}
+/** Get the next large document id and update it in fulltext cache
+@param executor query executor
+@param doc_id document id to be updated
+@param index  fulltext index */
+static void fts_init_get_doc_id(FTSQueryExecutor *executor,
+                                doc_id_t doc_id, dict_index_t *index) noexcept
+{
+  executor->trx()->op_info= "fetching indexed FTS document";
+  dict_table_t* user_table= index->table;
+  fts_cache_t* cache= user_table->fts->cache;
+  ut_a(user_table->fts->doc_col != ULINT_UNDEFINED);
 
-		if (field_no == 1) {
-			fts_tokenize_document(&doc, NULL, parser);
-		} else {
-			fts_tokenize_document_next(&doc, doc_len, NULL, parser);
-		}
+  dfield_t fields[1];
+  dtuple_t search_tuple{0, 1, 1, 0, fields, nullptr
+#ifdef UNIV_DEBUG
+                        , DATA_TUPLE_MAGIC_N
+#endif
+                        };
+  dict_index_copy_types(&search_tuple, index, 1);
+  dfield_t* dfield= dtuple_get_nth_field(&search_tuple, 0);
+  doc_id_t write_doc_id;
+  fts_write_doc_id((byte*) &write_doc_id, doc_id);
+  dfield_set_data(dfield, &write_doc_id, sizeof(write_doc_id));
 
-		exp = que_node_get_next(exp);
+  auto process_doc_id= [cache, user_table](const rec_t* rec,
+                                           const dict_index_t* index,
+                                           const rec_offs* offsets) -> dberr_t
+  {
+    ulint doc_col_pos= dict_col_get_index_pos(
+      &user_table->cols[user_table->fts->doc_col], index);
 
-		doc_len += (exp) ? len + 1 : len;
+    ulint len;
+    const byte* doc_id_data= rec_get_nth_field(rec, offsets, doc_col_pos, &len);
 
-		field_no++;
-	}
+    if (len == sizeof(doc_id_t))
+    {
+      doc_id_t found_doc_id= mach_read_from_8(doc_id_data);
+      if (user_table->versioned())
+      {
+        ulint vers_end_pos= dict_col_get_index_pos(
+          &user_table->cols[user_table->vers_end], index);
+        ulint vers_len;
+        const byte* vers_data= rec_get_nth_field(rec, offsets,
+                                                 vers_end_pos, &vers_len);
 
-	fts_cache_add_doc(cache, get_doc->index_cache, doc_id, doc.tokens);
+        if (user_table->versioned_by_id())
+        {
+          if (vers_len == sizeof(trx_id_max_bytes) &&
+              memcmp(vers_data, trx_id_max_bytes, vers_len) != 0)
+            return DB_SUCCESS;
+        }
+        else
+        {
+          if (vers_len == sizeof(timestamp_max_bytes) &&
+              !IS_MAX_TIMESTAMP(vers_data))
+                        return DB_SUCCESS;
+        }
+      }
 
-	fts_doc_free(&doc);
+      /* Update cache->next_doc_id if this doc_id is larger */
+      if (found_doc_id >= cache->next_doc_id)
+        cache->next_doc_id= found_doc_id + 1;
+    }
+    return DB_SUCCESS;
+  };
 
-	cache->added++;
-
-	if (doc_id >= cache->next_doc_id) {
-		cache->next_doc_id = doc_id + 1;
-	}
-
-	return(TRUE);
+  RecordCallback reader(process_doc_id, doc_id_comparator);
+  executor->read_by_index(user_table, index, &search_tuple, PAGE_CUR_G,
+                          reader);
 }
 
 /**********************************************************************//**
@@ -6120,14 +4846,18 @@ void
 fts_init_index(
 /*===========*/
 	dict_table_t*	table,		/*!< in: Table with FTS */
-	bool		has_cache_lock)	/*!< in: Whether we already have
+	bool		has_cache_lock,	/*!< in: Whether we already have
 					cache lock */
+	THD*		thd)		/*!< in: caller's THD; may be NULL */
 {
 	dict_index_t*   index;
 	doc_id_t        start_doc;
 	fts_get_doc_t*  get_doc = NULL;
 	fts_cache_t*    cache = table->fts->cache;
 	bool		need_init = false;
+	/* Declare variables before any goto to avoid initialization bypass */
+	trx_t *trx = nullptr;
+	FTSQueryExecutor *executor= nullptr;
 
 	/* First check cache->get_docs is initialized */
 	if (!has_cache_lock) {
@@ -6148,13 +4878,20 @@ fts_init_index(
 
 	start_doc = cache->synced_doc_id;
 
+	/* Create single FTSQueryExecutor for all operations */
+	trx = trx_create();
+	trx->mysql_thd = thd;
+	trx_start_internal_read_only(trx);
+	executor= new FTSQueryExecutor(trx, table);
+
 	if (!start_doc) {
-		trx_t *trx = trx_create();
-		trx_start_internal_read_only(trx);
-		dberr_t err= fts_read_synced_doc_id(table, &start_doc, trx);
-		fts_sql_commit(trx);
-		trx->free();
+		dberr_t err= fts_read_synced_doc_id(
+				executor, table, &start_doc);
 		if (err != DB_SUCCESS) {
+			fts_sql_commit(trx);
+			trx->free();
+			delete executor;
+			executor = nullptr;
 			goto func_exit;
 		}
 		if (start_doc) {
@@ -6171,13 +4908,11 @@ fts_init_index(
 
 		ut_a(index);
 
-		fts_doc_fetch_by_doc_id(NULL, start_doc, index,
-					FTS_FETCH_DOC_BY_ID_LARGE,
-					fts_init_get_doc_id, table);
+		fts_init_get_doc_id(executor, start_doc, index);
 	} else {
 		if (table->fts->cache->stopword_info.status
 		    & STOPWORD_NOT_INIT) {
-			fts_load_stopword(table, NULL, NULL, true, true);
+			fts_load_stopword(executor, table);
 		}
 
 		for (ulint i = 0; i < ib_vector_size(cache->get_docs); ++i) {
@@ -6186,15 +4921,22 @@ fts_init_index(
 
 			index = get_doc->index_cache->index;
 
-			fts_doc_fetch_by_doc_id(NULL, start_doc, index,
-						FTS_FETCH_DOC_BY_ID_LARGE,
-						fts_init_recover_doc, get_doc);
+			fts_init_recover_all_docs(executor, get_doc, start_doc);
 		}
 	}
 
 	table->fts->added_synced = true;
 
 	fts_get_docs_clear(cache->get_docs);
+
+	/* Commit transaction and cleanup */
+	if (trx) {
+		fts_sql_commit(trx);
+		trx->free();
+	}
+	if (executor) {
+		delete executor;
+	}
 
 func_exit:
 	if (!has_cache_lock) {

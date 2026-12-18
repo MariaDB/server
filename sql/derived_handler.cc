@@ -20,6 +20,15 @@
 #include "derived_handler.h"
 
 
+derived_handler::derived_handler(THD *thd_arg, handlerton *ht_arg)
+  : thd(thd_arg), ht(ht_arg), derived(0), table(0), tmp_table_param(0),
+    unit(0), select(0)
+{
+  /* Pushdown skips optimization, so don't freeze the mem_root */
+  thd_arg->lex->mark_pushed_down();
+}
+
+
 /**
   The methods of the Pushdown_derived class.
 
@@ -73,7 +82,7 @@ int Pushdown_derived::execute()
       if (create_internal_tmp_table_from_heap(thd, table,
                                               tmp_table_param->start_recinfo,
                                               &tmp_table_param->recinfo,
-                                              err, 1, &is_duplicate))
+                                              err, 1, &is_duplicate, NULL))
         DBUG_RETURN(1);
       if (is_duplicate)
         continue;

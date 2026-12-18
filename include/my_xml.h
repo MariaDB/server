@@ -40,6 +40,13 @@ extern "C" {
 */
 #define MY_XML_FLAG_SKIP_TEXT_NORMALIZATION 2
 
+/*
+  A flag if parsing should fail when XML is not
+  Well Formed as it's described in standards.
+  Like having exactly one root element an <?xml on top.
+*/
+#define MY_XML_FLAG_ASSERT_WELL_FORMED 4
+
 enum my_xml_node_type
 {
   MY_XML_NODE_TAG,   /* can have TAG, ATTR and TEXT children */
@@ -52,6 +59,15 @@ typedef struct xml_stack_st
   int flags;
   enum my_xml_node_type current_node_type;
   char errstr[128];
+  int root_node_counter;
+
+  /*
+    Counts some items to verify that the possible
+    <?xml..?> instruction is first in the document.
+    It counts all the root items and some nested that
+    are easier to count than to detect if they're on the root.
+  */
+  int item_counter;
 
   struct {
     char static_buffer[128];

@@ -20,7 +20,7 @@
   Tool used for executing a .test file
 
   See the "MySQL Test framework manual" for more information
-  https://mariadb.com/kb/en/library/mysqltest/
+  https://mariadb.com/docs/server/clients-and-utilities/testing-tools/mariadb-test
 
   Please keep the test framework tools identical in all versions!
 
@@ -33,7 +33,7 @@
   And many others
 */
 
-#define MTEST_VERSION "3.5"
+#define VER "3.5"
 
 #include "client_priv.h"
 #include <mysql_version.h>
@@ -44,7 +44,6 @@
 #include <my_dir.h>
 #include <hash.h>
 #include <stdarg.h>
-#include <violite.h>
 #define PCRE2_STATIC 1  /* Important on Windows */
 #include "pcre2posix.h" /* pcreposix regex library */
 #ifdef HAVE_SYS_WAIT_H
@@ -55,6 +54,7 @@
 #endif
 #include <signal.h>
 #include <my_stacktrace.h>
+#include <my_attribute.h>
 
 #include <welcome_copyright_notice.h> // ORACLE_WELCOME_COPYRIGHT_NOTICE
 
@@ -78,7 +78,7 @@ static my_bool non_blocking_api_enabled= 0;
 #define MAX_DELIMITER_LENGTH 16
 #define DEFAULT_MAX_CONN        64
 
-#define DIE_BUFF_SIZE           15*1024
+#define DIE_BUFF_SIZE           64*1024
 
 #define RESULT_STRING_INIT_MEM 2048
 #define RESULT_STRING_INCREMENT_MEM 2048
@@ -139,6 +139,7 @@ static my_bool abort_on_error= 1, opt_continue_on_error= 0;
 static my_bool server_initialized= 0;
 static my_bool is_windows= 0;
 static my_bool optimizer_trace_active= 0;
+static my_bool enable_sync_gtid= 0;
 static char **default_argv;
 static const char *load_default_groups[]=
 { "mysqltest", "mariadb-test", "client", "client-server", "client-mariadb",
@@ -168,7 +169,8 @@ static struct property prop_list[] = {
   { &service_connection_enabled, 0, 1, 0, "$ENABLED_SERVICE_CONNECTION"},
   { &disable_query_log, 0, 0, 1, "$ENABLED_QUERY_LOG" },
   { &disable_result_log, 0, 0, 1, "$ENABLED_RESULT_LOG" },
-  { &disable_warnings, 0, 0, 1, "$ENABLED_WARNINGS" }
+  { &disable_warnings, 0, 0, 1, "$ENABLED_WARNINGS" },
+  { &enable_sync_gtid, 0, 0, 0, "$ENABLED_SYNC_GTID" }
 };
 
 static my_bool once_property= FALSE;
@@ -187,6 +189,7 @@ enum enum_prop {
   P_QUERY,
   P_RESULT,
   P_WARN,
+  P_SYNC_GTID,
   P_MAX
 };
 
@@ -293,6 +296,13 @@ DYNAMIC_ARRAY q_lines;
 
 #include "sslopt-vars.h"
 
+#if defined(HAVE_OPENSSL) && !defined(EMBEDDED_LIBRARY)
+static void set_ssl_opts(MYSQL *mysql, my_bool opt_use_ssl, char *opt_ssl_cipher)
+{
+  SET_SSL_OPTS(mysql);
+}
+#endif
+
 struct Parser
 {
   int read_lines,current_line;
@@ -301,7 +311,10 @@ struct Parser
 struct MasterPos
 {
   char file[FN_REFLEN];
+  char gtid[256];
   ulong pos;
+  DYNAMIC_STRING gtid_pos;
+  bool gtid_pos_set;
 } master_pos;
 
 /* if set, all results are concated and compared against this file */
@@ -334,12 +347,14 @@ struct st_connection
   size_t name_len;
   MYSQL_STMT* stmt;
   MYSQL_BIND *ps_params;
+  /* PS_bind_long: send ps_params as long data before each PS_execute */
+  my_bool ps_long_data;
   /* Set after send to disallow other queries before reap */
   my_bool pending;
 
 #ifdef EMBEDDED_LIBRARY
   pthread_t tid;
-  const char *cur_query;
+  char *cur_query;
   int cur_query_len;
   int command, result;
   pthread_mutex_t query_mutex;
@@ -365,7 +380,7 @@ enum enum_commands {
   Q_INC,		    Q_DEC,
   Q_SOURCE,	    Q_DISCONNECT,
   Q_LET,		    Q_ECHO,
-  Q_WHILE,	    Q_END_BLOCK,
+  Q_WHILE,	    Q_END_BLOCK, Q_BREAK,
   Q_SYSTEM,	    Q_RESULT,
   Q_REQUIRE,	    Q_SAVE_MASTER_POS,
   Q_SYNC_WITH_MASTER,
@@ -379,6 +394,7 @@ enum enum_commands {
   Q_ENABLE_QUERY_LOG, Q_DISABLE_QUERY_LOG,
   Q_ENABLE_RESULT_LOG, Q_DISABLE_RESULT_LOG,
   Q_ENABLE_CONNECT_LOG, Q_DISABLE_CONNECT_LOG,
+  Q_ENABLE_SYNC_GTID, Q_DISABLE_SYNC_GTID,
   Q_WAIT_FOR_SLAVE_TO_STOP,
   Q_ENABLE_WARNINGS, Q_DISABLE_WARNINGS,
   Q_ENABLE_INFO, Q_DISABLE_INFO,
@@ -413,8 +429,10 @@ enum enum_commands {
   Q_OPTIMIZER_TRACE,
   Q_PS_PREPARE,
   Q_PS_BIND,
+  Q_PS_BIND_LONG,
   Q_PS_EXECUTE,
   Q_PS_CLOSE,
+  Q_DISABLE_REPLAY,
   Q_UNKNOWN,			       /* Unknown command.   */
   Q_COMMENT,			       /* Comments, ignored. */
   Q_COMMENT_WITH_COMMAND,
@@ -437,6 +455,7 @@ const char *command_names[]=
   "echo",
   "while",
   "end",
+  "break",
   "system",
   "result",
   "require",
@@ -461,6 +480,8 @@ const char *command_names[]=
   "disable_result_log",
   "enable_connect_log",
   "disable_connect_log",
+  "enable_sync_gtid",
+  "disable_sync_gtid",
   "wait_for_slave_to_stop",
   "enable_warnings",
   "disable_warnings",
@@ -537,8 +558,10 @@ const char *command_names[]=
   "optimizer_trace",
   "PS_prepare",
   "PS_bind",
+  "PS_bind_long",
   "PS_execute",
   "PS_close",
+  "disable_replay",
   0
 };
 
@@ -586,8 +609,7 @@ struct st_command
   enum enum_commands type;
 };
 
-TYPELIB command_typelib= {array_elements(command_names),"",
-			  command_names, 0};
+TYPELIB command_typelib= CREATE_TYPELIB_FOR(command_names);
 
 DYNAMIC_STRING ds_res;
 /* Points to ds_warning in run_query, so it can be freed */
@@ -627,8 +649,9 @@ static void cleanup_and_exit(int exit_code, bool called_from_die);
 ATTRIBUTE_NORETURN
 static void really_die(const char *msg);
 void report_or_die(const char *fmt, ...);
-ATTRIBUTE_NORETURN
+ATTRIBUTE_NORETURN ATTRIBUTE_FORMAT(printf, 1, 2)
 static void die(const char *fmt, ...);
+ATTRIBUTE_FORMAT(printf, 3, 0)
 static void make_error_message(char *buf, size_t len, const char *fmt, va_list args);
 ATTRIBUTE_NORETURN ATTRIBUTE_FORMAT(printf, 1, 2)
 void abort_not_supported_test(const char *fmt, ...);
@@ -687,6 +710,7 @@ void enable_optimizer_trace(struct st_connection *con);
 void display_optimizer_trace(struct st_connection *con,
                              DYNAMIC_STRING *ds);
 
+static void append_session_track_info(DYNAMIC_STRING *ds, MYSQL *mysql);
 
 
 /*
@@ -798,6 +822,16 @@ struct Expression_value
 
 
   void set_int(long long value)
+  {
+    type= EXPR_INT;
+    is_numeric= true;
+    is_unsigned= false;
+    int_val= (unsigned long long) value;
+  }
+
+
+  /* Preserve the bit pattern after a defined unsigned operation. */
+  void set_int_from_uint(unsigned long long value)
   {
     type= EXPR_INT;
     is_numeric= true;
@@ -988,6 +1022,17 @@ struct Expression_value
     set_string(token_start, token_len);
   }
 };
+
+
+static void check_mixed_unsigned_arithmetic(const Expression_value &left,
+                                            const Expression_value &right,
+                                            const char *op)
+{
+  if ((left.is_unsigned || right.is_unsigned) &&
+      ((!left.is_unsigned && left.to_int() < 0) ||
+       (!right.is_unsigned && right.to_int() < 0)))
+    die("Evaluation error: Signed integer overflow in operator '%s'", op);
+}
 
 
 /* Core expression parsing functions */
@@ -1272,6 +1317,8 @@ pthread_handler_t connection_thread(void *arg)
       case EMB_SEND_QUERY:
         cn->result= mysql_send_query(cn->mysql,
                                      cn->cur_query, cn->cur_query_len);
+        my_free(cn->cur_query);
+        cn->cur_query= nullptr;
         break;
       case EMB_READ_QUERY_RESULT:
         cn->result= mysql_read_query_result(cn->mysql);
@@ -1345,7 +1392,7 @@ static int do_send_query(struct st_connection *cn, const char *q, int q_len)
 {
   if (!cn->has_thread)
     return mysql_send_query(cn->mysql, q, q_len);
-  cn->cur_query= q;
+  cn->cur_query= my_strndup(PSI_NOT_INSTRUMENTED, q, q_len, MYF(MY_FAE));
   cn->cur_query_len= q_len;
   signal_connection_thd(cn, EMB_SEND_QUERY);
   return 0;
@@ -1366,7 +1413,7 @@ exit_func:
 }
 
 
-static int do_stmt_prepare(struct st_connection *cn, const char *q, int q_len)
+static int do_stmt_prepare(struct st_connection *cn, char *q, int q_len)
 {
   /* The cn->stmt is already set. */
   DBUG_ENTER("do_stmt_prepare");
@@ -1533,12 +1580,12 @@ void do_eval(DYNAMIC_STRING *query_eval, const char *query,
       }
       else
       {
-	if (!(v= var_get(p, &p, 0, 0)))
+        if (!(v= var_get(p, &p, 0, 0)) || !v->str_val)
         {
           report_or_die( "Bad variable in eval");
           DBUG_VOID_RETURN;
         }
-	dynstr_append_mem(query_eval, v->str_val, v->str_val_len);
+        dynstr_append_mem(query_eval, v->str_val, v->str_val_len);
       }
       break;
     case '\\':
@@ -1731,7 +1778,7 @@ void check_command_args(struct st_command *command,
 
     /* Check required arg */
     if (arg->ds->length == 0 && arg->required)
-      die("Missing required argument '%s' to command '%.*b'", arg->argname,
+      die("Missing required argument '%s' to command '%.*sB'", arg->argname,
           command->first_word_len, command->query);
 
   }
@@ -1740,7 +1787,7 @@ void check_command_args(struct st_command *command,
   while(ptr <= command->end && *ptr != '#')
   {
     if (*ptr && *ptr != ' ')
-      die("Extra argument '%s' passed to '%.*b'",
+      die("Extra argument '%s' passed to '%.*sB'",
           ptr, command->first_word_len, command->query);
     ptr++;
   }
@@ -1760,7 +1807,7 @@ void handle_command_error(struct st_command *command, uint error,
 
     if (command->abort_on_error)
     {
-      report_or_die("command \"%.*b\" failed with error: %u  my_errno: %d  "
+      report_or_die("command \"%.*sB\" failed with error: %u  my_errno: %d  "
                     "errno: %d",
           command->first_word_len, command->query, error, my_errno,
           sys_errno);
@@ -1778,7 +1825,7 @@ void handle_command_error(struct st_command *command, uint error,
       DBUG_VOID_RETURN;
     }
     if (command->expected_errors.count > 0)
-      report_or_die("command \"%.*b\" failed with wrong error: %u  "
+      report_or_die("command \"%.*sB\" failed with wrong error: %u  "
                     "my_errno: %d  errno: %d",
                     command->first_word_len, command->query, error, my_errno,
                     sys_errno);
@@ -1787,7 +1834,7 @@ void handle_command_error(struct st_command *command, uint error,
            command->expected_errors.err[0].code.errnum != 0)
   {
     /* Error code we wanted was != 0, i.e. not an expected success */
-    report_or_die("command \"%.*b\" succeeded - should have failed with "
+    report_or_die("command \"%.*sB\" succeeded - should have failed with "
                   "errno %d...",
         command->first_word_len, command->query,
         command->expected_errors.err[0].code.errnum);
@@ -1865,7 +1912,10 @@ void free_used_memory()
   DBUG_ENTER("free_used_memory");
 
   if (connections)
+  {
     close_connections();
+    cur_con= NULL;
+  }
   close_files();
   my_hash_free(&var_hash);
 
@@ -1887,6 +1937,7 @@ void free_used_memory()
   while (embedded_server_arg_count > 1)
     my_free(embedded_server_args[--embedded_server_arg_count]);
   delete_dynamic(&q_lines);
+  dynstr_free(&master_pos.gtid_pos);
   dynstr_free(&ds_res);
   if (ds_warn)
     dynstr_free(ds_warn);
@@ -1987,6 +2038,8 @@ static void make_error_message(char *buf, size_t len, const char *fmt, va_list a
   s+= my_snprintf(s, end -s, "\n");
 }
 
+PRAGMA_DISABLE_CHECK_STACK_FRAME
+
 static void die(const char *fmt, ...)
 {
   char buff[DIE_BUFF_SIZE];
@@ -1997,6 +2050,8 @@ static void die(const char *fmt, ...)
   make_error_message(buff, sizeof(buff), fmt, args);
   really_die(buff);
 }
+
+PRAGMA_REENABLE_CHECK_STACK_FRAME
 
 static void really_die(const char *msg)
 {
@@ -2025,6 +2080,8 @@ static void really_die(const char *msg)
 
   cleanup_and_exit(1, 1);
 }
+
+PRAGMA_DISABLE_CHECK_STACK_FRAME
 
 void report_or_die(const char *fmt, ...)
 {
@@ -2080,6 +2137,7 @@ void abort_not_supported_test(const char *fmt, ...)
   cleanup_and_exit(62, 0);
 }
 
+PRAGMA_REENABLE_CHECK_STACK_FRAME
 
 void abort_not_in_this_version()
 {
@@ -2137,15 +2195,16 @@ void log_msg(const char *fmt, ...)
   SYNOPSIS
   cat_file
   ds - pointer to dynamic string where to add the files content
-  filename - name of the file to read
-
+  filename  - name of the file to read
+  max_lines - number of lines to print. 0 == all
 */
 
-int cat_file(DYNAMIC_STRING* ds, const char* filename)
+int cat_file(DYNAMIC_STRING* ds, const char* filename, uint max_lines)
 {
   int fd;
   size_t len;
   char *buff;
+  uint line= 0;                             // Enough for mtr
 
   if ((fd= my_open(filename, O_RDONLY, MYF(0))) < 0)
     return 1;
@@ -2162,28 +2221,35 @@ int cat_file(DYNAMIC_STRING* ds, const char* filename)
   len= my_read(fd, (uchar*)buff, len, MYF(0));
   my_close(fd, MYF(0));
 
+  if (!max_lines)
+    max_lines= 10000;                           // Enough for mtr
+
+  char *p= buff, *start= buff, *end=buff+len;
+  while (p < end && line < max_lines)
   {
-    char *p= buff, *start= buff,*end=buff+len;
-    while (p < end)
+    /* Convert cr/lf to lf */
+    if (*p == '\r' && p+1 < end && *(p+1)== '\n')
     {
-      /* Convert cr/lf to lf */
-      if (*p == '\r' && p+1 < end && *(p+1)== '\n')
-      {
-        /* Add fake newline instead of cr and output the line */
-        *p= '\n';
-        p++; /* Step past the "fake" newline */
-        *p= 0;
-        replace_dynstr_append_mem(ds, start, p-start);
-        p++; /* Step past the "fake" newline */
-        start= p;
-      }
-      else
-        p++;
+      /* Add fake newline instead of cr and output the line */
+      *p= '\n';
+      p++; /* Step past the "fake" newline */
+      *p= 0;
+      replace_dynstr_append_mem(ds, start, p-start);
+      p++; /* Step past the "fake" newline */
+      start= p;
+      line++;
     }
-    /* Output any chars that migh be left */
-    *p= 0;
-    replace_dynstr_append_mem(ds, start, p-start);
+    else
+    {
+      if (*p == '\n')
+        line++;
+      p++;
+    }
   }
+  /* Output any chars that migh be left */
+  *p= 0;
+  replace_dynstr_append_mem(ds, start, p-start);
+
   my_free(buff);
   return 0;
 }
@@ -2430,11 +2496,11 @@ void show_diff(DYNAMIC_STRING* ds,
     dynstr_append_mem(&ds_tmp, STRING_WITH_LEN(" --- "));
     dynstr_append_mem(&ds_tmp, filename1, strlen(filename1));
     dynstr_append_mem(&ds_tmp, STRING_WITH_LEN(" >>>\n"));
-    cat_file(&ds_tmp, filename1);
+    cat_file(&ds_tmp, filename1, 0);
     dynstr_append_mem(&ds_tmp, STRING_WITH_LEN("<<<\n --- "));
     dynstr_append_mem(&ds_tmp, filename1, strlen(filename1));
     dynstr_append_mem(&ds_tmp, STRING_WITH_LEN(" >>>\n"));
-    cat_file(&ds_tmp, filename2);
+    cat_file(&ds_tmp, filename2, 0);
     dynstr_append_mem(&ds_tmp, STRING_WITH_LEN("<<<<\n"));
   }
 
@@ -2759,7 +2825,7 @@ static int strip_surrounding(char* str, char c1, char c2)
 static void strip_parentheses(struct st_command *command)
 {
   if (strip_surrounding(command->first_argument, '(', ')'))
-    die("%.*b - argument list started with '%c' must be ended with '%c'",
+    die("%.*sB - argument list started with '%c' must be ended with '%c'",
         command->first_word_len, command->query, '(', ')');
 }
 
@@ -2900,7 +2966,7 @@ VAR* var_get(const char *var_name, const char **var_name_end, my_bool raw,
 
   if (!raw && v->int_dirty)
   {
-    sprintf(v->str_val, "%d", v->int_val);
+    snprintf(v->str_val, v->alloced_len, "%d", v->int_val);
     v->int_dirty= false;
     v->str_val_len = strlen(v->str_val);
   }
@@ -2962,7 +3028,7 @@ void var_set(const char *var_name, const char *var_name_end,
   {
     if (v->int_dirty)
     {
-      sprintf(v->str_val, "%d", v->int_val);
+      snprintf(v->str_val, v->alloced_len, "%d", v->int_val);
       v->int_dirty=false;
       v->str_val_len= strlen(v->str_val);
     }
@@ -3197,7 +3263,7 @@ set_result_format_version(ulong new_version)
 static void
 do_result_format_version(struct st_command *command)
 {
-  long version;
+  uint version;
   static DYNAMIC_STRING ds_version;
   const struct command_arg result_format_args[] = {
     {"version", ARG_STRING, TRUE, &ds_version, "Version to use"}
@@ -3211,7 +3277,7 @@ do_result_format_version(struct st_command *command)
                      ',');
 
   /* Convert version  number to int */
-  if (!str2int(ds_version.str, 10, (long) 0, (long) INT_MAX, &version))
+  if (!str2int(ds_version.str, ds_version.length, 10, &version))
     die("Invalid version number: '%s'", ds_version.str);
 
   set_result_format_version(version);
@@ -3248,7 +3314,7 @@ do_result_format_version(struct st_command *command)
 
 void var_set_query_get_value(struct st_command *command, VAR *var)
 {
-  long row_no;
+  uint row_no;
   int col_no= -1;
   MYSQL_RES* UNINIT_VAR(res);
   MYSQL* mysql= cur_con->mysql;
@@ -3280,9 +3346,9 @@ void var_set_query_get_value(struct st_command *command, VAR *var)
   DBUG_PRINT("info", ("col: %s", ds_col.str));
 
   /* Convert row number to int */
-  if (!str2int(ds_row.str, 10, (long) 0, (long) INT_MAX, &row_no))
+  if (!str2int(ds_row.str, ds_row.length, 10, &row_no))
     die("Invalid row number: '%s'", ds_row.str);
-  DBUG_PRINT("info", ("row: %s, row_no: %ld", ds_row.str, row_no));
+  DBUG_PRINT("info", ("row: %s, row_no: %u", ds_row.str, row_no));
   dynstr_free(&ds_row);
 
   /* Remove any surrounding "'s from the query - if there is any */
@@ -3342,7 +3408,7 @@ void var_set_query_get_value(struct st_command *command, VAR *var)
   {
     /* Get the value */
     MYSQL_ROW row;
-    long rows= 0;
+    uint rows= 0;
     const char* value= "No such row";
 
     while ((row= mysql_fetch_row(res)))
@@ -3350,7 +3416,7 @@ void var_set_query_get_value(struct st_command *command, VAR *var)
       if (++rows == row_no)
       {
 
-        DBUG_PRINT("info", ("At row %ld, column %d is '%s'",
+        DBUG_PRINT("info", ("At row %u, column %d is '%s'",
                             row_no, col_no, row[col_no]));
         /* Found the row to get */
         if (row[col_no])
@@ -3418,7 +3484,7 @@ void eval_expr(VAR *v, const char *p, const char **p_end,
     /* Make sure there was just a $variable and nothing else */
     const char* end= *p_end + 1;
     if (end < expected_end && !open_end)
-      die("Found junk '%.*b' after $variable in expression",
+      die("Found junk '%.*sB' after $variable in expression",
           (int)(expected_end - end - 1), end);
 
     DBUG_VOID_RETURN;
@@ -3704,6 +3770,47 @@ static int replace(DYNAMIC_STRING *ds_str,
   return 0;
 }
 
+#ifdef _WIN32
+/**
+  Check if background execution of command was requested.
+  Like in Unix shell, we assume background execution of the last
+  character in command is a ampersand (we do not tokenize though)
+*/
+static bool is_background_command(const DYNAMIC_STRING *ds)
+{
+  for (size_t i= ds->length - 1; i > 1; i--)
+  {
+    char c= ds->str[i];
+    if (!isspace(c))
+      return (c == '&');
+  }
+  return false;
+}
+
+/**
+  Execute OS command in background. We assume that the last character
+  is ampersand, i.e is_background_command() returned
+*/
+#include <string>
+static int execute_in_background(char *cmd)
+{
+  STARTUPINFO s{};
+  PROCESS_INFORMATION pi{};
+  char *end= strrchr(cmd, '&');
+  DBUG_ASSERT(end);
+  *end =0;
+  std::string scmd("cmd /c ");
+  scmd.append(cmd);
+  BOOL ok=
+   CreateProcess(0, (char *)scmd.c_str(), 0, 0, 0, CREATE_NO_WINDOW, 0, 0, &s, &pi);
+  *end= '&';
+  if (!ok)
+    return (int) GetLastError();
+  CloseHandle(pi.hProcess);
+  CloseHandle(pi.hThread);
+  return 0;
+}
+#endif
 
 /*
   Execute given command.
@@ -3778,6 +3885,14 @@ void do_exec(struct st_command *command)
   DBUG_PRINT("info", ("Executing '%s' as '%s'",
                       command->first_argument, ds_cmd.str));
 
+#ifdef _WIN32
+  if (is_background_command(&ds_cmd))
+  {
+    error= execute_in_background(ds_cmd.str);
+    goto end;
+  }
+#endif
+
   if (!(res_file= my_popen(ds_cmd.str, "r")))
   {
     dynstr_free(&ds_cmd);
@@ -3804,7 +3919,9 @@ void do_exec(struct st_command *command)
     dynstr_append_sorted(&ds_res, &ds_sorted);
     dynstr_free(&ds_sorted);
   }
-
+#ifdef _WIN32
+end:
+#endif
   if (error)
   {
     uint status;
@@ -3902,10 +4019,10 @@ int do_modify_var(struct st_command *command,
   const char *p= command->first_argument;
   VAR* v;
   if (!*p)
-    die("Missing argument to %.*b", command->first_word_len,
+    die("Missing argument to %.*sB", command->first_word_len,
         command->query);
   if (*p != '$')
-    die("The argument to %.*b must be a variable (start with $)",
+    die("The argument to %.*sB must be a variable (start with $)",
         command->first_word_len, command->query);
   v= var_get(p, &p, 1, 0);
   if (! v->is_int)
@@ -4116,8 +4233,7 @@ void do_remove_file(struct st_command *command)
 void do_remove_files_wildcard(struct st_command *command)
 {
   int error= 0, sys_errno= 0;
-  uint i;
-  size_t directory_length;
+  size_t i, directory_length;
   MY_DIR *dir_info;
   FILEINFO *file;
   char dir_separator[2];
@@ -4156,7 +4272,7 @@ void do_remove_files_wildcard(struct st_command *command)
   /* Set default wild chars for wild_compare, is changed in embedded mode */
   set_wild_chars(1);
   
-  for (i= 0; i < (uint) dir_info->number_of_files; i++)
+  for (i= 0; i < dir_info->number_of_files; i++)
   {
     file= dir_info->dir_entry + i;
     /* Remove only regular files, i.e. no directories etc. */
@@ -4293,7 +4409,7 @@ void do_move_file(struct st_command *command)
 
 void do_chmod_file(struct st_command *command)
 {
-  long mode= 0;
+  uint mode= 0;
   int err_code;
   static DYNAMIC_STRING ds_mode;
   static DYNAMIC_STRING ds_file;
@@ -4313,10 +4429,10 @@ void do_chmod_file(struct st_command *command)
 
   /* Parse what mode to set */
   if (ds_mode.length != 4 ||
-      str2int(ds_mode.str, 8, 0, INT_MAX, &mode) == NullS)
+      str2int(ds_mode.str, ds_mode.length, 8, &mode) == NullS)
     die("You must write a 4 digit octal number for mode");
 
-  DBUG_PRINT("info", ("chmod %o %s", (uint)mode, ds_file.str));
+  DBUG_PRINT("info", ("chmod %o %s", mode, ds_file.str));
   err_code= chmod(ds_file.str, mode);
   if (err_code < 0)
     err_code= 1;
@@ -4437,21 +4553,26 @@ void do_rmdir(struct st_command *command)
 
   DESCRIPTION
   list all entries in directory (matching ds_wild if given)
+
+  RETURN
+  -1 on error
+   # number of found files
 */
 
 static int get_list_files(DYNAMIC_STRING *ds, const DYNAMIC_STRING *ds_dirname,
                           const DYNAMIC_STRING *ds_wild)
 {
-  uint i;
+  size_t i;
   MY_DIR *dir_info;
   FILEINFO *file;
+  int found= 0;
   DBUG_ENTER("get_list_files");
 
   DBUG_PRINT("info", ("listing directory: %s", ds_dirname->str));
   if (!(dir_info= my_dir(ds_dirname->str, MYF(MY_WANT_SORT))))
-    DBUG_RETURN(1);
+    DBUG_RETURN(-1);
   set_wild_chars(1);
-  for (i= 0; i < (uint) dir_info->number_of_files; i++)
+  for (i= 0; i < dir_info->number_of_files; i++)
   {
     file= dir_info->dir_entry + i;
     if (ds_wild && ds_wild->length &&
@@ -4459,10 +4580,11 @@ static int get_list_files(DYNAMIC_STRING *ds, const DYNAMIC_STRING *ds_dirname,
       continue;
     replace_dynstr_append(ds, file->name);
     dynstr_append_mem(ds, STRING_WITH_LEN("\n"));
+    found++;
   }
   set_wild_chars(0);
   my_dirend(dir_info);
-  DBUG_RETURN(0);
+  DBUG_RETURN(found);
 }
 
 
@@ -4494,7 +4616,8 @@ static void do_list_files(struct st_command *command)
                      sizeof(list_files_args)/sizeof(struct command_arg), ' ');
 
   error= get_list_files(&ds_res, &ds_dirname, &ds_wild);
-  handle_command_error(command, error, my_errno);
+  var_set_int("$sys_files",error);
+  handle_command_error(command, error < 0, my_errno);
   dynstr_free(&ds_dirname);
   dynstr_free(&ds_wild);
   DBUG_VOID_RETURN;
@@ -4539,7 +4662,7 @@ static void do_list_files_write_file_command(struct st_command *command,
     DBUG_VOID_RETURN;
 
   init_dynamic_string(&ds_content, "", 1024, 1024);
-  error= get_list_files(&ds_content, &ds_dirname, &ds_wild);
+  error= get_list_files(&ds_content, &ds_dirname, &ds_wild) < 0;
   handle_command_error(command, error, my_errno);
   str_to_file2(ds_filename.str, ds_content.str, ds_content.length, append);
   dynstr_free(&ds_content);
@@ -4650,7 +4773,7 @@ void do_write_file_command(struct st_command *command, my_bool append)
   if ((eval_content= (ds_eval_flag.length != 0)) &&
       strcasecmp(ds_eval_flag.str, "eval"))
   {
-    report_or_die("Invalid argument '%s' to '%.*b', only 'eval' is allowed",
+    report_or_die("Invalid argument '%s' to '%.*s', only 'eval' is allowed",
                   ds_eval_flag.str, command->first_word_len, command->query);
     DBUG_VOID_RETURN;
   }
@@ -4827,9 +4950,11 @@ void do_append_file(struct st_command *command)
 void do_cat_file(struct st_command *command)
 {
   int error;
-  static DYNAMIC_STRING ds_filename;
+  static DYNAMIC_STRING ds_filename, ds_lines;
+  uint lines= 0;
   const struct command_arg cat_file_args[] = {
-    { "filename", ARG_STRING, TRUE, &ds_filename, "File to read from" }
+    { "filename", ARG_STRING, TRUE, &ds_filename, "File to read from" },
+    { "lines", ARG_STRING, FALSE, &ds_lines, "Number of lines to print"}
   };
   DBUG_ENTER("do_cat_file");
 
@@ -4841,9 +4966,13 @@ void do_cat_file(struct st_command *command)
 
   DBUG_PRINT("info", ("Reading from, file: %s", ds_filename.str));
 
-  error= cat_file(&ds_res, ds_filename.str);
+  if (ds_lines.length)
+    lines= atoi(ds_lines.str);
+
+  error= cat_file(&ds_res, ds_filename.str, lines);
   handle_command_error(command, error, my_errno);
   dynstr_free(&ds_filename);
+  dynstr_free(&ds_lines);
   DBUG_VOID_RETURN;
 }
 
@@ -5008,6 +5137,24 @@ void do_change_user(struct st_command *command)
       dynstr_set(&ds_db, mysql->db);
   }
 
+  /* Connection logging if enabled */
+  if (!disable_query_log)
+  {
+    DYNAMIC_STRING *ds= &ds_res;
+
+    dynstr_append_mem(ds, STRING_WITH_LEN("change_user "));
+    replace_dynstr_append(ds, ds_user.str);
+    dynstr_append_mem(ds, STRING_WITH_LEN(","));
+
+    if (ds_passwd.length)
+      replace_dynstr_append(ds, ds_passwd.str);
+    dynstr_append_mem(ds, STRING_WITH_LEN(","));
+
+    if (ds_db.length)
+      replace_dynstr_append(ds, ds_db.str);
+    dynstr_append_mem(ds, STRING_WITH_LEN(";\n"));
+  }
+
   DBUG_PRINT("info",("connection: '%s' user: '%s' password: '%s' database: '%s'",
                       cur_con->name, ds_user.str, ds_passwd.str, ds_db.str));
 
@@ -5015,7 +5162,11 @@ void do_change_user(struct st_command *command)
     handle_error(command, mysql_errno(mysql), mysql_error(mysql),
 		 mysql_sqlstate(mysql), &ds_res);
   else
+  {
+    if (display_session_track_info)
+      append_session_track_info(&ds_res, mysql);
     handle_no_error(command);
+  }
 
   dynstr_free(&ds_user);
   dynstr_free(&ds_passwd);
@@ -5209,33 +5360,64 @@ void do_wait_for_slave_to_stop(struct st_command *c __attribute__((unused)))
   return;
 }
 
+static const char *get_col_value(MYSQL_RES *res, MYSQL_ROW row, const char *name)
+{
+  uint num_fields= mysql_num_fields(res);
+  MYSQL_FIELD *fields= mysql_fetch_fields(res);
+
+  for (uint i= 0; i < num_fields; i++)
+  {
+    if (strcmp(fields[i].name, name) == 0)
+      return row[i];
+  }
+  return "NULL";
+}
+
 
 void do_sync_with_master2(struct st_command *command, long offset,
                           const char *connection_name)
 {
   MYSQL_RES *res;
   MYSQL_ROW row;
+  DYNAMIC_STRING ds_query;
+  const char *query_ptr;
   MYSQL *mysql= cur_con->mysql;
-  char query_buf[FN_REFLEN+128];
+  char query_buf[FN_REFLEN+128], query_buf2[256];
   int timeout= opt_wait_for_pos_timeout;
 
-  if (!master_pos.file[0])
+  if ((enable_sync_gtid && !master_pos.gtid_pos_set) ||
+      (!enable_sync_gtid && !master_pos.file[0]))
     die("Calling 'sync_with_master' without calling 'save_master_pos'");
 
-  sprintf(query_buf, "select master_pos_wait('%s', %ld, %d, '%s')",
-          master_pos.file, master_pos.pos + offset, timeout,
-          connection_name);
+  if (enable_sync_gtid)
+  {
+    init_dynamic_string(&ds_query, "select master_gtid_wait('",
+                        master_pos.gtid_pos.length+32, 256);
+    dynstr_append_mem(&ds_query, master_pos.gtid_pos.str,
+                      master_pos.gtid_pos.length);
+    sprintf(query_buf, "', %d)", timeout);
+    dynstr_append_mem(&ds_query, query_buf, strlen(query_buf));
+    query_ptr= ds_query.str;
+  }
+  else
+  {
+    snprintf(query_buf, sizeof(query_buf),
+            "select master_pos_wait('%s', %ld, %d, '%s')",
+            master_pos.file, master_pos.pos + offset, timeout,
+            connection_name);
+    query_ptr= query_buf;
+  }
 
-  if (mysql_query(mysql, query_buf))
-    die("failed in '%s': %d: %s", query_buf, mysql_errno(mysql),
+  if (mysql_query(mysql, query_ptr))
+    die("failed in '%s': %d: %s", query_ptr, mysql_errno(mysql),
         mysql_error(mysql));
 
   if (!(res= mysql_store_result(mysql)))
-    die("mysql_store_result() returned NULL for '%s'", query_buf);
+    die("mysql_store_result() returned NULL for '%s'", query_ptr);
   if (!(row= mysql_fetch_row(res)))
   {
     mysql_free_result(res);
-    die("empty result in %s", query_buf);
+    die("empty result in %s", query_ptr);
   }
 
   int result= -99;
@@ -5250,6 +5432,51 @@ void do_sync_with_master2(struct st_command *command, long offset,
     /* master_pos_wait returned NULL or < 0 */
     fprintf(stderr, "analyze: sync_with_master\n");
 
+    snprintf(query_buf2, sizeof(query_buf2)-1,
+             "select Relay_Master_Log_File, Read_Master_Log_Pos, Gtid_IO_Pos, "
+             "Gtid_Slave_Pos from information_schema.slave_status where "
+             "Connection_name='%.64s'", connection_name);
+
+    /* purify begin tested */
+    if (!mysql_query(mysql, query_buf2))
+    {
+      if ((res= mysql_store_result(mysql)))
+      {
+        if ((row= mysql_fetch_row(res)))
+        {
+          fprintf(stderr, "Slave position:  file: %s  position: %s  "
+                  "Gtid_Slave_Pos:  %s  Gtid_IO_Pos: %s\n",
+                  get_col_value(res, row, "Relay_Master_Log_File"),
+                  get_col_value(res, row, "Read_Master_Log_Pos"),
+                  get_col_value(res, row, "Gtid_Slave_Pos"),
+                  get_col_value(res, row, "Gtid_IO_Pos"));
+          fprintf(stderr, "Master position: file: %s  position: %lld  "
+                  "Gtid_Master_Pos: %s\n",
+                  master_pos.file, (longlong) (master_pos.pos + offset),
+                  master_pos.gtid);
+        }
+        mysql_free_result(res);
+      }
+    }
+    /* purify end tested */
+
+
+    if (master_pos.gtid_pos_set &&
+        !mysql_query(mysql, "select @@global.gtid_slave_pos"))
+    {
+      if ((res= mysql_store_result(mysql)))
+      {
+        if ((row= mysql_fetch_row(res)))
+        {
+          fprintf(stderr, "Slave GTID position: %s\n",
+                  get_col_value(res, row, "@@global.gtid_slave_pos"));
+          fprintf(stderr, "Master GTID position: %s\n",
+                  master_pos.gtid_pos.str);
+        }
+        mysql_free_result(res);
+      }
+    }
+
     if (!result_str)
     {
       /*
@@ -5258,20 +5485,22 @@ void do_sync_with_master2(struct st_command *command, long offset,
         information is not initialized, the arguments are
         incorrect, or an error has occurred
       */
-      die("%.*b failed: '%s' returned NULL "          \
+      die("%.*sB failed: '%s' returned NULL "            \
           "indicating slave SQL thread failure",
-          command->first_word_len, command->query, query_buf);
-
+          command->first_word_len, command->query, query_ptr);
     }
 
     if (result == -1)
-      die("%.*b failed: '%s' returned -1 "            \
+      die("%.*sB failed: '%s' returned -1 "            \
           "indicating timeout after %d seconds",
-          command->first_word_len, command->query, query_buf, timeout);
+          command->first_word_len, command->query, query_ptr, timeout);
     else
-      die("%.*b failed: '%s' returned unknown result :%d",
-          command->first_word_len, command->query, query_buf, result);
+      die("%.*sB failed: '%s' returned unknown result :%d",
+          command->first_word_len, command->query, query_ptr, result);
   }
+
+  if (enable_sync_gtid)
+    dynstr_free(&ds_query);
 
   return;
 }
@@ -5281,7 +5510,7 @@ void do_sync_with_master(struct st_command *command)
   long offset= 0;
   char *p= command->first_argument;
   const char *offset_start= p;
-  char *start, *buff= 0;
+  char *start, *buff= 0, *str;
   start= const_cast<char*>("");
 
   if (*offset_start)
@@ -5299,15 +5528,15 @@ void do_sync_with_master(struct st_command *command)
       p++;
       while (*p && my_isspace(charset_info, *p))
         p++;
-      start= buff= (char*)my_malloc(PSI_NOT_INSTRUMENTED, strlen(p)+1,
-                                    MYF(MY_WME|MY_FAE));
-      get_string(&buff, &p, command);
+      str= buff= (char*)my_malloc(PSI_NOT_INSTRUMENTED, strlen(p)+1,
+                                  MYF(MY_WME|MY_FAE));
+      start= get_string(&str, &p, command);
     }
     command->last_argument= p;
   }
   do_sync_with_master2(command, offset, start);
   if (buff)
-    my_free(start);
+    my_free(buff);
   return;
 }
 
@@ -5320,16 +5549,26 @@ int do_save_master_pos()
   const char *query;
   DBUG_ENTER("do_save_master_pos");
 
-  if (mysql_query(mysql, query= "show master status"))
-    die("failed in 'show master status': %d %s",
+  query= enable_sync_gtid ? "select @@gtid_binlog_pos" : "show master status";
+  if (mysql_query(mysql, query))
+    die("failed in '%s': %d %s", query,
 	mysql_errno(mysql), mysql_error(mysql));
 
   if (!(res = mysql_store_result(mysql)))
     die("mysql_store_result() returned NULL for '%s'", query);
   if (!(row = mysql_fetch_row(res)))
-    die("empty result in show master status");
-  strnmov(master_pos.file, row[0], sizeof(master_pos.file)-1);
-  master_pos.pos = strtoul(row[1], (char**) 0, 10);
+    die("empty result in %s", query);
+  if (enable_sync_gtid)
+  {
+    dynstr_set(&master_pos.gtid_pos, row[0]);
+    master_pos.gtid_pos_set= 1;
+  }
+  else
+  {
+    strmake(master_pos.file, row[0], sizeof(master_pos.file)-1);
+    master_pos.pos = strtoul(row[1], (char**) 0, 10);
+    strmake(master_pos.gtid, row[4], sizeof(master_pos.gtid)-1);
+  }
   mysql_free_result(res);
   DBUG_RETURN(0);
 }
@@ -5597,7 +5836,15 @@ static void unary(Expression_value *result, const char **s)
     unary(result, s);
     if (!result->is_numeric)
       die("Type error: unary minus requires an integer operand");
-    result->set_int(-result->to_int());
+    if (result->is_unsigned)
+      result->set_int_from_uint(0ULL - result->to_uint());
+    else
+    {
+      long long value= result->to_int();
+      if (value == LLONG_MIN)
+        die("Evaluation error: Signed integer overflow in unary '-'");
+      result->set_int(-value);
+    }
     return;
   }
   if (match(s, "~"))
@@ -5646,10 +5893,26 @@ static void factor(Expression_value *result, const char **s)
       bitwise_xor(&rhs, s);
       if (!result->is_numeric || !rhs.is_numeric)
         die("Type error: operator '*' requires integer operands");
+      check_mixed_unsigned_arithmetic(*result, rhs, "*");
       if (result->is_unsigned || rhs.is_unsigned)
-        result->set_uint(result->to_uint() * rhs.to_uint());
+      {
+        unsigned long long left= result->to_uint();
+        unsigned long long right= rhs.to_uint();
+        if (right != 0 && left > ULLONG_MAX / right)
+          die("Evaluation error: Unsigned integer overflow in operator '*'");
+        result->set_uint(left * right);
+      }
       else
-        result->set_int(result->to_int() * rhs.to_int());
+      {
+        long long left= result->to_int();
+        long long right= rhs.to_int();
+        if ((left > 0 && right > 0 && left > LLONG_MAX / right) ||
+            (left > 0 && right < 0 && right < LLONG_MIN / left) ||
+            (left < 0 && right > 0 && left < LLONG_MIN / right) ||
+            (left < 0 && right < 0 && left < LLONG_MAX / right))
+          die("Evaluation error: Signed integer overflow in operator '*'");
+        result->set_int(left * right);
+      }
     }
     else if (match(s, "/"))
     {
@@ -5659,17 +5922,17 @@ static void factor(Expression_value *result, const char **s)
         die("Type error: operator '/' requires integer operands");
       if (rhs.to_int() == 0)
         die("Evaluation error: Division by zero");
+      check_mixed_unsigned_arithmetic(*result, rhs, "/");
       if (result->is_unsigned || rhs.is_unsigned)
         result->set_uint(result->to_uint() / rhs.to_uint());
       else
       {
         long long nominator= result->to_int();
         long long denominator= rhs.to_int();
-        // Prevent fatal integer overflow from LLONG_MIN / -1, which causes a crash
+        // Prevent signed overflow from LLONG_MIN / -1.
         if (nominator == LLONG_MIN && denominator == -1)
-          result->set_int(nominator);
-        else
-          result->set_int(nominator / denominator);
+          die("Evaluation error: Signed integer overflow in operator '/'");
+        result->set_int(nominator / denominator);
       }
     }
     else if (match(s, "%"))
@@ -5680,13 +5943,14 @@ static void factor(Expression_value *result, const char **s)
         die("Type error: operator '%%' requires integer operands");
       if (rhs.to_int() == 0)
         die("Evaluation error: Modulo by zero");
+      check_mixed_unsigned_arithmetic(*result, rhs, "%");
       if (result->is_unsigned || rhs.is_unsigned)
         result->set_uint(result->to_uint() % rhs.to_uint());
       else
       {
         long long nominator= result->to_int();
         long long denominator= rhs.to_int();
-        // Prevent fatal integer overflow from LLONG_MIN % -1, which causes a crash
+        // LLONG_MIN % -1 is zero, but the CPU division can still trap.
         if (nominator == LLONG_MIN && denominator == -1)
           result->set_int(0);
         else
@@ -5712,10 +5976,24 @@ static void term(Expression_value *result, const char **s)
       factor(&rhs, s);
       if (!result->is_numeric || !rhs.is_numeric)
         die("Type error: operator '+' requires integer operands");
+      check_mixed_unsigned_arithmetic(*result, rhs, "+");
       if (result->is_unsigned || rhs.is_unsigned)
-        result->set_uint(result->to_uint() + rhs.to_uint());
+      {
+        unsigned long long left= result->to_uint();
+        unsigned long long right= rhs.to_uint();
+        if (left > ULLONG_MAX - right)
+          die("Evaluation error: Unsigned integer overflow in operator '+'");
+        result->set_uint(left + right);
+      }
       else
-        result->set_int(result->to_int() + rhs.to_int());
+      {
+        long long left= result->to_int();
+        long long right= rhs.to_int();
+        if ((right > 0 && left > LLONG_MAX - right) ||
+            (right < 0 && left < LLONG_MIN - right))
+          die("Evaluation error: Signed integer overflow in operator '+'");
+        result->set_int(left + right);
+      }
     }
     else if (match(s, "-"))
     {
@@ -5723,10 +6001,27 @@ static void term(Expression_value *result, const char **s)
       factor(&rhs, s);
       if (!result->is_numeric || !rhs.is_numeric)
         die("Type error: operator '-' requires integer operands");
+      check_mixed_unsigned_arithmetic(*result, rhs, "-");
       if (result->is_unsigned || rhs.is_unsigned)
-        result->set_uint(result->to_uint() - rhs.to_uint());
+      {
+        unsigned long long left= result->to_uint();
+        unsigned long long right= rhs.to_uint();
+        if (left >= right)
+          result->set_uint(left - right);
+        else if (right - left <= (unsigned long long) LLONG_MAX + 1)
+          result->set_int_from_uint(left - right);  /* negative result */
+        else
+          die("Evaluation error: Integer overflow in operator '-'");
+      }
       else
-        result->set_int(result->to_int() - rhs.to_int());
+      {
+        long long left= result->to_int();
+        long long right= rhs.to_int();
+        if ((right > 0 && left < LLONG_MIN + right) ||
+            (right < 0 && left > LLONG_MAX + right))
+          die("Evaluation error: Signed integer overflow in operator '-'");
+        result->set_int(left - right);
+      }
     }
     else
       break;
@@ -6192,7 +6487,19 @@ void func_abs(Expression_value args[], int count, Expression_value *result)
   if (!args[0].is_numeric)
     die("abs() requires numeric argument");
 
-  result->set_int(llabs(args[0].to_int()));
+  if (args[0].is_unsigned)
+  {
+    if (args[0].to_uint() > (unsigned long long) LLONG_MAX)
+      die("Evaluation error: Signed integer overflow in abs()");
+    result->set_int((long long) args[0].to_uint());
+  }
+  else
+  {
+    long long value= args[0].to_int();
+    if (value == LLONG_MIN)
+      die("Evaluation error: Signed integer overflow in abs()");
+    result->set_int(value < 0 ? -value : value);
+  }
 }
 
 
@@ -6597,11 +6904,7 @@ void func_lower(Expression_value args[], int count, Expression_value *result)
     die("lower() expects 1 argument, got %d", count);
 
   My_string result_str;
-  // replace with
-  // result_str.copy_casedn(charset_info, args[0].to_string().to_lex_cstring());
-  // in higher versions
-  result_str.copy(args[0].to_string());
-  my_casedn_str(charset_info, (char*) result_str.ptr());
+  result_str.copy_casedn(charset_info, args[0].to_string().to_lex_cstring());
 
   result->set_string(result_str.ptr(), result_str.length());
 }
@@ -6626,11 +6929,7 @@ void func_upper(Expression_value args[], int count, Expression_value *result)
     die("upper() expects 1 argument, got %d", count);
 
   My_string result_str;
-  // replace with
-  //result_str.copy_caseup(charset_info, args[0].to_string().to_lex_cstring());
-  // in higher versions
-  result_str.copy(args[0].to_string());
-  my_caseup_str(charset_info, (char*) result_str.ptr());
+  result_str.copy_caseup(charset_info, args[0].to_string().to_lex_cstring());
 
   result->set_string(result_str.ptr(), result_str.length());
 }
@@ -7832,17 +8131,17 @@ int do_sleep(struct st_command *command, my_bool real_sleep)
   while (my_isspace(charset_info, *p))
     p++;
   if (!*p)
-    die("Missing argument to %.*b", command->first_word_len,
+    die("Missing argument to %.*sB", command->first_word_len,
         command->query);
   sleep_start= p;
   /* Check that arg starts with a digit, not handled by my_strtod */
   if (!my_isdigit(charset_info, *sleep_start))
-    die("Invalid argument to %.*b \"%s\"", command->first_word_len,
+    die("Invalid argument to %.*sB \"%s\"", command->first_word_len,
         command->query, sleep_start);
   sleep_val= my_strtod(sleep_start, &sleep_end, &error);
   check_eol_junk_line(sleep_end);
   if (error)
-    die("Invalid argument to %.*b \"%s\"", command->first_word_len,
+    die("Invalid argument to %.*sB \"%s\"", command->first_word_len,
         command->query, command->first_argument);
   dynstr_free(&ds_sleep);
 
@@ -8305,7 +8604,7 @@ void do_get_errcodes(struct st_command *command)
     }
     else
     {
-      long val;
+      uint val;
       char *start= p;
       /* Check that the string passed to str2int only contain digits */
       while (*p && p != end)
@@ -8318,10 +8617,10 @@ void do_get_errcodes(struct st_command *command)
       }
 
       /* Convert the string to int */
-      if (!str2int(start, 10, (long) INT_MIN, (long) INT_MAX, &val))
+      if (!str2int(start, p - start, 10, &val))
 	die("Invalid argument to error: '%s'", command->first_argument);
 
-      to->code.errnum= (uint) val;
+      to->code.errnum= val;
       to->type= ERR_ERRNO;
       DBUG_PRINT("info", ("ERR_ERRNO: %d", to->code.errnum));
     }
@@ -8358,7 +8657,7 @@ void do_get_errcodes(struct st_command *command)
 
 
 /*
-  Get a string;  Return ptr to end of string
+  Get a string;  Return ptr to start of string
   Strings may be surrounded by " or '
 
   If string is a '$variable', return the value of the variable.
@@ -8520,8 +8819,12 @@ void do_close_connection(struct st_command *command)
   DBUG_PRINT("info", ("Closing connection %s", con->name));
 #ifndef EMBEDDED_LIBRARY
   if (command->type == Q_DIRTY_CLOSE)
-  {
     mariadb_cancel(con->mysql);
+  else
+  {
+    simple_command(con->mysql,COM_QUIT,0,0,0);
+    if (con->util_mysql)
+      simple_command(con->util_mysql,COM_QUIT,0,0,0);
   }
 #endif /*!EMBEDDED_LIBRARY*/
   if (con->stmt)
@@ -8661,6 +8964,7 @@ void safe_connect(MYSQL* mysql, const char *name, const char *host,
   con               - connection structure to be used
   host, user, pass, - connection parameters
   db, port, sock
+  default_db        - 0 if db was explicitly passed
 
   DESCRIPTION
   This function will try to establish a connection to server and handle
@@ -8678,7 +8982,8 @@ void safe_connect(MYSQL* mysql, const char *name, const char *host,
 int connect_n_handle_errors(struct st_command *command,
                             MYSQL* con, const char* host,
                             const char* user, const char* pass,
-                            const char* db, int port, const char* sock)
+                            const char* db, int port, const char* sock,
+                            my_bool default_db)
 {
   DYNAMIC_STRING *ds;
   int failed_attempts= 0;
@@ -8719,8 +9024,10 @@ int connect_n_handle_errors(struct st_command *command,
 
   mysql_options(con, MYSQL_OPT_CONNECT_ATTR_RESET, 0);
   mysql_options4(con, MYSQL_OPT_CONNECT_ATTR_ADD, "program_name", "mysqltest");
-  while (!mysql_real_connect(con, host, user, pass, db, port, sock ? sock: 0,
-                          CLIENT_MULTI_STATEMENTS))
+  while (!mysql_real_connect(con, host, user, pass,
+                             (default_db ? "" : db),
+                             port, (sock ? sock : 0),
+                             CLIENT_MULTI_STATEMENTS))
   {
     /*
       If we have used up all our connections check whether this
@@ -8765,6 +9072,15 @@ do_handle_error:
                  mysql_sqlstate(con), ds);
     return 0; /* Not connected */
   }
+
+  if (default_db && db && db[0] != '\0')
+  {
+    mysql_select_db(con, db);
+    // Ignore errors intentionally
+  }
+
+  if (display_session_track_info)
+    append_session_track_info(ds, con);
 
   var_set_errno(0);
   handle_no_error(command);
@@ -8817,8 +9133,9 @@ void do_connect(struct st_command *command)
   int read_timeout= 0;
   int write_timeout= 0;
   int connect_timeout= 0;
-  char *csname=0;
+  char *csname=0, *rauth __attribute__((unused))= 0;
   struct st_connection* con_slot;
+  my_bool default_db;
 
   static DYNAMIC_STRING ds_connection_name;
   static DYNAMIC_STRING ds_host;
@@ -8894,61 +9211,61 @@ void do_connect(struct st_command *command)
     while (*end && !my_isspace(charset_info, *end))
       end++;
     length= (size_t) (end - con_options);
-    if (length == 3 && !strncmp(con_options, "SSL", 3))
+    if (length == 3 && !strncmp(con_options, STRING_WITH_LEN("SSL")))
       con_ssl= USE_SSL_REQUIRED;
-    else if (length == 5 && !strncmp(con_options, "NOSSL", 5))
+    else if (length == 5 && !strncmp(con_options, STRING_WITH_LEN("NOSSL")))
       con_ssl= USE_SSL_FORBIDDEN;
     else if (!strncmp(con_options, "SSL-CIPHER=", 11))
     {
       con_ssl= USE_SSL_REQUIRED;
       ssl_cipher=con_options + 11;
     }
-    else if (length == 8 && !strncmp(con_options, "COMPRESS", 8))
+    else if (length == 8 && !strncmp(con_options, STRING_WITH_LEN("COMPRESS")))
       con_compress= 1;
-    else if (length == 3 && !strncmp(con_options, "TCP", 3))
+    else if (length == 3 && !strncmp(con_options, STRING_WITH_LEN("TCP")))
       protocol= MYSQL_PROTOCOL_TCP;
-    else if (length == 7 && !strncmp(con_options, "DEFAULT", 7))
+    else if (length == 7 && !strncmp(con_options, STRING_WITH_LEN("DEFAULT")))
       protocol= MYSQL_PROTOCOL_DEFAULT;
-    else if (length == 4 && !strncmp(con_options, "PIPE", 4))
+    else if (length == 4 && !strncmp(con_options, STRING_WITH_LEN("PIPE")))
     {
 #ifdef _WIN32
       protocol= MYSQL_PROTOCOL_PIPE;
 #endif
     }
-    else if (length == 6 && !strncmp(con_options, "SOCKET", 6))
+    else if (length == 6 && !strncmp(con_options, STRING_WITH_LEN("SOCKET")))
     {
 #ifndef _WIN32
       protocol= MYSQL_PROTOCOL_SOCKET;
 #endif
     }
-    else if (length == 6 && !strncmp(con_options, "MEMORY", 6))
+    else if (length == 6 && !strncmp(con_options, STRING_WITH_LEN("MEMORY")))
     {
 #ifdef _WIN32
       protocol= MYSQL_PROTOCOL_MEMORY;
 #endif
     }
-    else if (strncasecmp(con_options, "read_timeout=",
-                         sizeof("read_timeout=")-1) == 0)
+    else if (strncasecmp(con_options, STRING_WITH_LEN("read_timeout=")) == 0)
     {
       read_timeout= atoi(con_options + sizeof("read_timeout=")-1);
     }
-    else if (strncasecmp(con_options, "write_timeout=",
-                         sizeof("write_timeout=")-1) == 0)
+    else if (strncasecmp(con_options, STRING_WITH_LEN("write_timeout=")) == 0)
     {
       write_timeout= atoi(con_options + sizeof("write_timeout=")-1);
     }
-    else if (strncasecmp(con_options, "connect_timeout=",
-                         sizeof("connect_timeout=")-1) == 0)
+    else if (strncasecmp(con_options, STRING_WITH_LEN("connect_timeout=")) == 0)
     {
       connect_timeout= atoi(con_options + sizeof("connect_timeout=")-1);
     }
-    else if (strncasecmp(con_options, "CHARSET=",
-      sizeof("CHARSET=") - 1) == 0)
+    else if (strncasecmp(con_options, STRING_WITH_LEN("CHARSET=")) == 0)
     {
       csname= strdup(con_options + sizeof("CHARSET=") - 1);
     }
+    else if (strncasecmp(con_options, STRING_WITH_LEN("auth=")) == 0)
+    {
+      rauth= strdup(con_options + sizeof("auth=") - 1);
+    }
     else
-      die("Illegal option to connect: %.*b",
+      die("Illegal option to connect: %.*sB",
           (int) (end - con_options), con_options);
     /* Process next option */
     con_options= end;
@@ -8985,25 +9302,13 @@ void do_connect(struct st_command *command)
   if (opt_charsets_dir)
     mysql_options(con_slot->mysql, MYSQL_SET_CHARSET_DIR,
                   opt_charsets_dir);
+#ifndef EMBEDDED_LIBRARY
+  if (rauth)
+    mysql_options(con_slot->mysql, MARIADB_OPT_RESTRICTED_AUTH, rauth);
 
-#if defined(HAVE_OPENSSL) && !defined(EMBEDDED_LIBRARY)
-  if (con_ssl == USE_SSL_IF_POSSIBLE && opt_use_ssl)
-    con_ssl= USE_SSL_REQUIRED;
-
-  if (con_ssl == USE_SSL_REQUIRED)
-  {
-    mysql_ssl_set(con_slot->mysql, opt_ssl_key, opt_ssl_cert, opt_ssl_ca,
-		  opt_ssl_capath, ssl_cipher ? ssl_cipher : opt_ssl_cipher);
-    mysql_options(con_slot->mysql, MYSQL_OPT_SSL_CRL, opt_ssl_crl);
-    mysql_options(con_slot->mysql, MYSQL_OPT_SSL_CRLPATH, opt_ssl_crlpath);
-    mysql_options(con_slot->mysql, MARIADB_OPT_TLS_VERSION, opt_tls_version);
-#if MYSQL_VERSION_ID >= 50000
-    /* Turn on ssl_verify_server_cert only if host is "localhost" */
-    opt_ssl_verify_server_cert= !strcmp(ds_host.str, "localhost");
-    mysql_options(con_slot->mysql, MYSQL_OPT_SSL_VERIFY_SERVER_CERT,
-                  &opt_ssl_verify_server_cert);
-#endif
-  }
+  set_ssl_opts(con_slot->mysql, con_ssl == USE_SSL_FORBIDDEN ? 0 :
+                                con_ssl == USE_SSL_REQUIRED ? 1 : opt_use_ssl,
+                                ssl_cipher ? ssl_cipher : opt_ssl_cipher);
 #endif
 
   if (protocol)
@@ -9029,7 +9334,12 @@ void do_connect(struct st_command *command)
 
   /* Use default db name */
   if (ds_database.length == 0)
+  {
     dynstr_set(&ds_database, opt_db);
+    default_db= 1;
+  }
+  else
+    default_db= 0;
 
   if (opt_plugin_dir && *opt_plugin_dir)
     mysql_options(con_slot->mysql, MYSQL_PLUGIN_DIR, opt_plugin_dir);
@@ -9044,7 +9354,7 @@ void do_connect(struct st_command *command)
   if (connect_n_handle_errors(command, con_slot->mysql,
                               ds_host.str,ds_user.str,
                               ds_password.str, ds_database.str,
-                              con_port, ds_sock.str))
+                              con_port, ds_sock.str, default_db))
   {
     DBUG_PRINT("info", ("Inserting connection %s in connection pool",
                         ds_connection_name.str));
@@ -9072,6 +9382,7 @@ void do_connect(struct st_command *command)
   dynstr_free(&ds_options);
   dynstr_free(&ds_default_auth);
   free(csname);
+  free(rauth);
   DBUG_VOID_RETURN;
 }
 
@@ -9144,6 +9455,33 @@ enum block_op find_operand(const char *start)
  return ILLEG_OP;
 }
 
+/*
+  do_break
+
+  DESCRIPTION
+  Instruction to stop execution of the current loop
+*/
+void do_break(struct st_command* command)
+{
+  int depth= 0;
+  cur_block->ok= false;
+
+  /* Disable every outer block until while found or block stack ends */
+  while (cur_block->cmd != cmd_while && cur_block > block_stack)
+  {
+    cur_block--;
+    cur_block->ok= false;
+    depth++;
+  }
+
+  /*  Check if the top block is not 'while' */
+  if (cur_block->cmd != cmd_while)
+  {
+    die("Stray break was found");
+  }
+  /* Set current block back */
+  cur_block+= depth;
+}
 
 /*
   Process start of a "if" or "while" statement
@@ -9208,8 +9546,9 @@ void do_block(enum block_cmd cmd, struct st_command* command)
 
   /* Parse and evaluate test expression */
   expr_start= strchr(p, '(');
-  if (!expr_start++)
+  if (!expr_start)
     die("missing '(' in %s", cmd_name);
+  expr_start++;
 
   while (my_isspace(charset_info, *expr_start))
     expr_start++;
@@ -9327,7 +9666,7 @@ void do_block(enum block_cmd cmd, struct st_command* command)
 
     enum block_op operand= find_operand(curr_ptr);
     if (operand == ILLEG_OP)
-      die("Found junk '%.*b' after $variable in condition",
+      die("Found junk '%.*sB' after $variable in condition",
           (int)(expr_end - curr_ptr), curr_ptr);
 
     /* We could silently allow this, but may be confusing */
@@ -9571,7 +9910,7 @@ int read_line()
   my_bool have_slash= FALSE;
   
   enum {R_NORMAL, R_Q, R_SLASH_IN_Q,
-        R_COMMENT, R_LINE_START} state= R_LINE_START;
+        R_COMMENT, R_LINE_START, R_CSTYLE_COMMENT, R_HINT} state= R_LINE_START;
   DBUG_ENTER("read_line");
 
   *p= 0;
@@ -9628,8 +9967,10 @@ int read_line()
         p--;
     }
 
+    bool drop_last_char= false;
     switch(state) {
     case R_NORMAL:
+    case R_HINT:
       if (end_of_query(c))
       {
 	*p= 0;
@@ -9658,7 +9999,34 @@ int read_line()
 	  state= R_Q;
 	}
       }
+      else if (c == '*' && last_char == '/')
+      {
+        state= R_CSTYLE_COMMENT;
+        break;
+      }
+      else if (c == '/' && last_char == '*') // Closing sequence `*/`
+      {
+        state= R_NORMAL;
+        // The hint is finished, and we don't want to interpret the current slash
+        // as an opener for a next hint or a C-style comment like it can happen
+        // for a statement like `SELECT /*+ BNL(t1) */* FROM t1` where there is
+        //no space between `*/` and `*`. So discard the current slash
+        drop_last_char= true;
+      }
       have_slash= is_escape_char(c, last_quote);
+      break;
+
+    case R_CSTYLE_COMMENT:
+      if (c == '!' || c == '+')
+      {
+        // Got hint introducer '/*!' or '/*+'
+        state= R_HINT;
+      }
+      else if (c == '/' && last_char == '*')
+      {
+        state= R_NORMAL;
+        drop_last_char= true; // See comment for `drop_last_char` above
+      }
       break;
 
     case R_COMMENT:
@@ -9738,7 +10106,15 @@ int read_line()
 
     }
 
-    last_char= c;
+    if (!drop_last_char)
+    {
+      last_char= c;
+    }
+    else
+    {
+      last_char= 0;
+      drop_last_char= false;
+    }
 
     if (!skip_char)
     {
@@ -10020,8 +10396,12 @@ static struct my_option my_long_options[] =
 #ifdef DBUG_OFF
   {"debug", '#', "This is a non-debug version. Catch this and exit",
    0,0, 0, GET_DISABLED, OPT_ARG, 0, 0, 0, 0, 0, 0},
+  {"debug-dbug", '#', "This is a non-debug version. Catch this and exit",
+   0,0, 0, GET_DISABLED, OPT_ARG, 0, 0, 0, 0, 0, 0},
 #else
   {"debug", '#', "Output debug log. Often this is 'd:t:o,filename'.",
+   0, 0, 0, GET_STR, OPT_ARG, 0, 0, 0, 0, 0, 0},
+  {"debug-dbug", '#', "Output debug log. Often this is 'd:t:o,filename'.",
    0, 0, 0, GET_STR, OPT_ARG, 0, 0, 0, 0, 0, 0},
 #endif
   {"debug-check", 0, "Check memory and open file usage at exit.",
@@ -10132,12 +10512,6 @@ static struct my_option my_long_options[] =
   { 0, 0, 0, 0, 0, 0, GET_NO_ARG, NO_ARG, 0, 0, 0, 0, 0, 0}
 };
 
-
-void print_version(void)
-{
-  printf("%s  Ver %s Distrib %s, for %s (%s)\n",my_progname,MTEST_VERSION,
-	 MYSQL_SERVER_VERSION,SYSTEM_TYPE,MACHINE_TYPE);
-}
 
 void usage()
 {
@@ -10692,7 +11066,10 @@ void append_stmt_result(DYNAMIC_STRING *ds, MYSQL_STMT *stmt,
   {
     for (i= 0; i < num_fields; i++)
       append_field(rs, i, &fields[i], (char*)my_bind[i].buffer,
-                   *my_bind[i].length, *my_bind[i].is_null);
+                   (*my_bind[i].is_null ?
+                     0 :
+                     *my_bind[i].length),
+                   *my_bind[i].is_null);
     if (!display_result_vertically)
       dynstr_append_mem(rs, "\n", 1);
   }
@@ -10793,7 +11170,7 @@ void append_info(DYNAMIC_STRING *ds, ulonglong affected_rows,
                  const char *info)
 {
   char buf[40], buff2[21];
-  size_t len= sprintf(buf,"affected rows: %s\n", llstr(affected_rows, buff2));
+  size_t len= snprintf(buf, sizeof(buf), "affected rows: %s\n", llstr(affected_rows, buff2));
   dynstr_append_mem(ds, buf, len);
   if (info)
   {
@@ -10849,6 +11226,8 @@ static const char *trking_info_desc[SESSION_TRACK_END + 1]=
 
 static void append_session_track_info(DYNAMIC_STRING *ds, MYSQL *mysql)
 {
+  if (!(mysql->server_status & SERVER_SESSION_STATE_CHANGED))
+    return;
 #ifndef EMBEDDED_LIBRARY
   DYNAMIC_STRING ds_sort, *ds_type= NULL;
   for (unsigned int type= SESSION_TRACK_BEGIN; type <= SESSION_TRACK_END; type++)
@@ -11006,11 +11385,49 @@ static void handle_no_active_connection(struct st_command *command,
 void run_prepare_stmt(struct st_connection *cn, struct st_command *command, const char *query,
                       size_t query_len, DYNAMIC_STRING *ds, DYNAMIC_STRING *ds_warnings);
 void run_bind_stmt(struct st_connection *cn, struct st_command *command, const char *query,
-                   size_t query_len, DYNAMIC_STRING *ds, DYNAMIC_STRING *ds_warnings);
+                   size_t query_len, DYNAMIC_STRING *ds, DYNAMIC_STRING *ds_warnings,
+                   my_bool long_data);
 void run_execute_stmt(struct st_connection *cn, struct st_command *command, const char *query,
                       size_t query_len, DYNAMIC_STRING *ds, DYNAMIC_STRING *ds_warnings);
 void run_close_stmt(struct st_connection *cn, struct st_command *command, const char *query,
                     size_t query_len, DYNAMIC_STRING *ds, DYNAMIC_STRING *ds_warnings);
+
+static void do_disable_replay(struct st_command *command)
+{
+  const char *p= command->first_argument;
+  const char *end= command->end;
+  const char *tok;
+  size_t tok_len;
+  DBUG_ENTER("do_disable_replay");
+
+  /* Skip leading whitespace */
+  while (p < end && my_isspace(charset_info, *p))
+    p++;
+
+  tok= p;
+  while (p < end && !my_isspace(charset_info, *p))
+    p++;
+  tok_len= (size_t)(p - tok);
+
+  if ((tok_len == 10 && strncmp(tok, "next_query", 10) == 0) ||
+      (tok_len == 8 && strncmp(tok, "testfile", 8) == 0))
+  {
+    /* Token is correct. */
+  }
+  else
+    die("Syntax: disable_replay next_query|testfile <reason>");
+
+  /* Skip whitespace between the scope token and the reason */
+  while (p < end && my_isspace(charset_info, *p))
+    p++;
+
+  if (p >= end)
+    die("Syntax: disable_replay next_query|testfile <reason>  (reason missing)");
+
+  command->last_argument= command->end;
+  DBUG_VOID_RETURN;
+}
+
 
 /*
   Run query using MySQL C API
@@ -11050,7 +11467,9 @@ void run_query_normal(struct st_connection *cn, struct st_command *command,
     goto end;
     break;
   case Q_PS_BIND:
-    run_bind_stmt(cn, command, query, query_len, ds, ds_warnings);
+  case Q_PS_BIND_LONG:
+    run_bind_stmt(cn, command, query, query_len, ds, ds_warnings,
+                  command->type == Q_PS_BIND_LONG);
     flags &= ~QUERY_SEND_FLAG;
     goto end;
     break;
@@ -11398,7 +11817,7 @@ void handle_no_error(struct st_command *command)
 
   SYNOPSIS
   read_stmt_results
-  stmt - prepare statemet
+  stmt - prepare statement
   mysql - mysql handle
   command - current command pointer
   ds - output buffer where to store result form query
@@ -11499,7 +11918,7 @@ void run_query_stmt(struct st_connection *cn, struct st_command *command,
   DYNAMIC_STRING ds_res_1st_execution;
   my_bool ds_res_1st_execution_init = FALSE;
   my_bool compare_2nd_execution = TRUE;
-  int query_match_ps2_re;
+  int query_match_ps2_re, query_match_cursor_re;
   MYSQL_RES *res;
   DBUG_ENTER("run_query_stmt");
   DBUG_PRINT("query", ("'%-.60s'", query));
@@ -11558,6 +11977,9 @@ void run_query_stmt(struct st_connection *cn, struct st_command *command,
     parameter markers.
   */
 
+  query_match_cursor_re= cursor_protocol_enabled && cn->stmt->field_count &&
+                         match_re(&cursor_re, query);
+
   if (cursor_protocol_enabled)
   {
     ps2_protocol_enabled = 0;
@@ -11566,7 +11988,7 @@ void run_query_stmt(struct st_connection *cn, struct st_command *command,
       Use cursor for queries matching the filter,
       else reset cursor type
     */
-    if (match_re(&cursor_re, query))
+    if (query_match_cursor_re)
     {
       /*
       Use cursor when retrieving result
@@ -11578,12 +12000,13 @@ void run_query_stmt(struct st_connection *cn, struct st_command *command,
     }
   }
 
-  query_match_ps2_re = match_re(&ps2_re, query);
+  query_match_ps2_re = ps2_protocol_enabled && cn->stmt->field_count &&
+                       match_re(&ps2_re, query);
 
   /*
     Execute the query first time if second execution enable
   */
-  if (ps2_protocol_enabled && query_match_ps2_re)
+  if (query_match_ps2_re)
   {
     if (do_stmt_execute(cn))
     {
@@ -11639,8 +12062,7 @@ void run_query_stmt(struct st_connection *cn, struct st_command *command,
       and keep them in a separate string for later. Cursor_protocol is used
       only for queries matching the filter "cursor_re".
     */
-    if (cursor_protocol_enabled && match_re(&cursor_re, query) &&
-        !disable_warnings)
+    if (query_match_cursor_re && !disable_warnings)
       append_warnings(&ds_execute_warnings, mysql);
 
     if (read_stmt_results(stmt, ds, command))
@@ -11652,7 +12074,7 @@ void run_query_stmt(struct st_connection *cn, struct st_command *command,
         The results of the first and second execution are compared
         only if result logging is enabled
       */
-      if (compare_2nd_execution && ps2_protocol_enabled && query_match_ps2_re)
+      if (compare_2nd_execution && query_match_ps2_re)
       {
         if (ds->length != ds_res_1st_execution.length ||
            !(memcmp(ds_res_1st_execution.str, ds->str, ds->length) == 0))
@@ -11743,7 +12165,7 @@ end:
 
   var_set_errno(mysql_stmt_errno(stmt));
 
-  #if MYSQL_VERSION_ID >= 50000
+  display_optimizer_trace(cn, ds);
     if (cursor_protocol_enabled)
     {
       ulong type= CURSOR_TYPE_NO_CURSOR;
@@ -11751,7 +12173,6 @@ end:
         die("mysql_stmt_attr_set(STMT_ATTR_CURSOR_TYPE) failed': %d %s",
             mysql_stmt_errno(stmt), mysql_stmt_error(stmt));
     }
-  #endif
 
   revert_properties();
 
@@ -11851,15 +12272,15 @@ void run_prepare_stmt(struct st_connection *cn, struct st_command *command,
   query - query string to execute
   query_len - length query string to execute
   ds - output buffer where to store result form query
+  long_data - send the values as long data before each execution
 
   RETURN VALUE
   error - function will not return
 */
 
 void run_bind_stmt(struct st_connection *cn, struct st_command *command,
-                    const char *query, size_t query_len, DYNAMIC_STRING *ds,
-                      DYNAMIC_STRING *ds_warnings
-                      )
+                   const char *query, size_t query_len, DYNAMIC_STRING *ds,
+                   DYNAMIC_STRING *ds_warnings, my_bool long_data)
 {
   MYSQL_STMT *stmt= cn->stmt;
   DBUG_ENTER("run_bind_stmt");
@@ -11882,31 +12303,33 @@ void run_bind_stmt(struct st_connection *cn, struct st_command *command,
                                                      stmt->param_count,
                                                      MYF(MY_WME|MY_FAE));
   bzero((char *) ps_params, sizeof(MYSQL_BIND) * stmt->param_count);
+  /* Long data can only be a string, so every parameter is bound as one */
+  cn->ps_long_data= long_data;
 
   int i=0;
   char *c;
-  long *l;
+  longlong *l;
   double *d;
 
   char *p= strtok((char*)command->first_argument, " ");
   while (p != nullptr)
   {
     (void)strtol(p, &c, 10);
-    if (!*c)
+    if (!long_data && !*c)
     {
-      ps_params[i].buffer_type= MYSQL_TYPE_LONG;
-      l= (long*)my_malloc(PSI_NOT_INSTRUMENTED, sizeof(long),
-                          MYF(MY_WME|MY_FAE));
-      *l= strtol(p, &c, 10);
+      ps_params[i].buffer_type= MYSQL_TYPE_LONGLONG;
+      l= (longlong*)my_malloc(PSI_NOT_INSTRUMENTED, sizeof(longlong),
+                              MYF(MY_WME|MY_FAE));
+      *l= strtoll(p, &c, 10);
       ps_params[i].buffer= (void*)l;
-      ps_params[i].buffer_length= 8;
+      ps_params[i].buffer_length= sizeof(longlong);
     }
     else
     {
       (void)strtod(p, &c);
-      if (!*c)
+      if (!long_data && !*c)
       {
-        ps_params[i].buffer_type= MYSQL_TYPE_DECIMAL;
+        ps_params[i].buffer_type= MYSQL_TYPE_DOUBLE;
         d= (double*)my_malloc(PSI_NOT_INSTRUMENTED, sizeof(double),
                               MYF(MY_WME|MY_FAE));
         *d= strtod(p, &c);
@@ -11968,7 +12391,6 @@ void run_execute_stmt(struct st_connection *cn, struct st_command *command,
     init_dynamic_string(&ds_execute_warnings, NULL, 0, 256);
   }
 
-#if MYSQL_VERSION_ID >= 50000
   if (cursor_protocol_enabled)
   {
     /*
@@ -11979,7 +12401,16 @@ void run_execute_stmt(struct st_connection *cn, struct st_command *command,
       die("mysql_stmt_attr_set(STMT_ATTR_CURSOR_TYPE) failed': %d %s",
           mysql_stmt_errno(stmt), mysql_stmt_error(stmt));
   }
-#endif
+
+  if (cn->ps_params && cn->ps_long_data)
+  {
+    for (ulong i= 0; i < stmt->param_count; i++)
+      if (mysql_stmt_send_long_data(stmt, (uint) i,
+                                    (const char *) cn->ps_params[i].buffer,
+                                    cn->ps_params[i].buffer_length))
+        die("mysql_stmt_send_long_data() failed': %d %s",
+            mysql_stmt_errno(stmt), mysql_stmt_error(stmt));
+  }
 
   /*
     Execute the query
@@ -12214,6 +12645,8 @@ int util_query(MYSQL* org_mysql, const char* query){
       /* enable local infile, in non-binary builds often disabled by default */
       mysql_options(mysql, MYSQL_OPT_LOCAL_INFILE, 0);
       mysql_options(mysql, MYSQL_OPT_NONBLOCK, 0);
+      mysql_options(mysql,MYSQL_OPT_PROTOCOL,(char*)&(org_mysql->options.protocol));
+      SET_SSL_OPTS(mysql);
       safe_connect(mysql, "util", org_mysql->host, org_mysql->user,
           org_mysql->passwd, org_mysql->db, org_mysql->port,
           org_mysql->unix_socket);
@@ -12302,7 +12735,7 @@ void run_query(struct st_connection *cn, struct st_command *command, int flags)
     rs_output= &rs_cmp_result;
   }
   else
-    rs_output= &ds_res; // will be shown to colsole
+    rs_output= &ds_res; // will be shown to console
 
   /*
     Log the query into the output buffer
@@ -12334,7 +12767,7 @@ void run_query(struct st_connection *cn, struct st_command *command, int flags)
   dynstr_set(&ds_res, 0);
 
   if (view_protocol_enabled && mysql &&
-      complete_query &&
+      complete_query && !(mysql->server_status & SERVER_STATUS_IN_TRANS) &&
       match_re(&view_re, query))
   {
     /*
@@ -12586,7 +13019,7 @@ void init_re(void)
   */
   const char *ps2_re_str =
     "^("
-    "[[:space:]]*SELECT[[:space:]])";
+    "[[:space:]]*(\\([[:space:]]*)*SELECT[[:space:]])";
 
   /*
     Filter for queries that can be run as views
@@ -12927,6 +13360,7 @@ int main(int argc, char **argv)
   }
 
   memset(&master_pos, 0, sizeof(master_pos));
+  init_dynamic_string(&master_pos.gtid_pos, "", 1, 256);
 
   parser.current_line= parser.read_lines= 0;
   memset(&var_reg, 0, sizeof(var_reg));
@@ -12969,6 +13403,7 @@ int main(int argc, char **argv)
   var_set_int("$ENABLED_ABORT_ON_ERROR", 1);
   var_set_int("$ENABLED_RESULT_LOG", 1);
   var_set_int("$ENABLED_CONNECT_LOG", 0);
+  var_set_int("$ENABLED_SYNC_GTID", enable_sync_gtid);
   var_set_int("$ENABLED_WARNINGS", 1);
   var_set_int("$ENABLED_INFO", 0);
   var_set_int("$ENABLED_METADATA", 0);
@@ -13024,23 +13459,7 @@ int main(int argc, char **argv)
   if (opt_plugin_dir && *opt_plugin_dir)
     mysql_options(con->mysql, MYSQL_PLUGIN_DIR, opt_plugin_dir);
 
-#if defined(HAVE_OPENSSL) && !defined(EMBEDDED_LIBRARY)
-
-  if (opt_use_ssl)
-  {
-    mysql_ssl_set(con->mysql, opt_ssl_key, opt_ssl_cert, opt_ssl_ca,
-		  opt_ssl_capath, opt_ssl_cipher);
-    mysql_options(con->mysql, MYSQL_OPT_SSL_CRL, opt_ssl_crl);
-    mysql_options(con->mysql, MYSQL_OPT_SSL_CRLPATH, opt_ssl_crlpath);
-    mysql_options(con->mysql, MARIADB_OPT_TLS_VERSION, opt_tls_version);
-#if MYSQL_VERSION_ID >= 50000
-    /* Turn on ssl_verify_server_cert only if host is "localhost" */
-    opt_ssl_verify_server_cert= opt_host && !strcmp(opt_host, "localhost");
-    mysql_options(con->mysql, MYSQL_OPT_SSL_VERIFY_SERVER_CERT,
-                  &opt_ssl_verify_server_cert);
-#endif
-  }
-#endif
+  SET_SSL_OPTS(con->mysql);
 
   if (!(con->name = my_strdup(PSI_NOT_INSTRUMENTED, "default", MYF(MY_WME))))
     die("Out of memory");
@@ -13179,6 +13598,12 @@ int main(int argc, char **argv)
       case Q_DISABLE_METADATA:
         set_property(command, P_META, 0);
         break;
+      case Q_ENABLE_SYNC_GTID:
+        set_property(command, P_SYNC_GTID, 1);
+        break;
+      case Q_DISABLE_SYNC_GTID:
+        set_property(command, P_SYNC_GTID, 0);
+        break;
       case Q_ENABLE_COLUMN_NAMES:
         disable_column_names= 0;
         var_set_int("$ENABLED_COLUMN_NAMES", 0);
@@ -13194,6 +13619,7 @@ int main(int argc, char **argv)
       case Q_INC: do_modify_var(command, DO_INC); break;
       case Q_DEC: do_modify_var(command, DO_DEC); break;
       case Q_ECHO: do_echo(command); command_executed++; break;
+      case Q_BREAK: do_break(command); break;
       case Q_SYSTEM: do_system(command); break;
       case Q_REMOVE_FILE: do_remove_file(command); break;
       case Q_REMOVE_FILES_WILDCARD: do_remove_files_wildcard(command); break;
@@ -13213,7 +13639,7 @@ int main(int argc, char **argv)
       case Q_DIFF_FILES: do_diff_files(command); break;
       case Q_SEND_QUIT: do_send_quit(command); break;
       case Q_CHANGE_USER: do_change_user(command); break;
-      case Q_CAT_FILE: do_cat_file(command); break;
+      case Q_CAT_FILE: do_cat_file(command); command_executed++; break;
       case Q_COPY_FILE: do_copy_file(command); break;
       case Q_MOVE_FILE: do_move_file(command); break;
       case Q_CHMOD_FILE: do_chmod_file(command); break;
@@ -13262,6 +13688,7 @@ int main(int argc, char **argv)
       case Q_REAP:
       case Q_PS_PREPARE:
       case Q_PS_BIND:
+      case Q_PS_BIND_LONG:
       case Q_PS_EXECUTE:
       case Q_PS_CLOSE:
       {
@@ -13398,6 +13825,9 @@ int main(int argc, char **argv)
         break;
       case Q_OPTIMIZER_TRACE:
         enable_optimizer_trace(cur_con);
+        break;
+      case Q_DISABLE_REPLAY:
+        do_disable_replay(command);
         break;
       case Q_SEND_SHUTDOWN:
         handle_command_error(command,

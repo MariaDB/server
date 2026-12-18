@@ -25,7 +25,7 @@
 #  Tool used for executing a suite of .test files
 #
 #  See the "MySQL Test framework manual" for more information
-#  https://mariadb.com/kb/en/library/mysqltest/
+#  https://mariadb.com/docs/server/clients-and-utilities/testing-tools/mariadb-test
 #
 #
 ##############################################################################
@@ -130,6 +130,8 @@ our $path_language;
 our $path_current_testlog;
 our $path_testlog;
 
+our $opt_open_files_limit;
+
 our $default_vardir;
 our $opt_vardir;                # Path to use for var/ dir
 our $plugindir;
@@ -178,14 +180,17 @@ my @DEFAULT_SUITES= qw(
     main-
     archive-
     atomic-
+    backup-
     binlog-
     binlog_encryption-
+    binlog_in_engine-
     client-
     csv-
     compat/oracle-
     compat/mssql-
     compat/maxdb-
     encryption-
+    events-
     federated-
     funcs_1-
     funcs_2-
@@ -200,6 +205,7 @@ my @DEFAULT_SUITES= qw(
     json-
     maria-
     mariabackup-
+    merge-
     multi_source-
     optimizer_unfixed_bugs-
     parts-
@@ -242,7 +248,7 @@ my $opt_tail_lines= 20;
 my $opt_dry_run;
 
 my $opt_compress;
-my $opt_ssl;
+our $opt_ssl;
 my $opt_skip_ssl;
 my @opt_skip_test_list;
 our $opt_ssl_supported;
@@ -268,6 +274,9 @@ our $opt_force= 0;
 our $opt_skip_not_found= 0;
 our $opt_mem= $ENV{'MTR_MEM'};
 our $opt_clean_vardir= $ENV{'MTR_CLEAN_VARDIR'};
+our $opt_catalogs= 0;
+our $opt_catalog_name="";
+our $catalog_name="def";
 
 our $opt_gcov;
 our $opt_gprof;
@@ -304,6 +313,7 @@ our $opt_testcase_timeout= $ENV{MTR_TESTCASE_TIMEOUT} ||  15; # minutes
 our $opt_suite_timeout   = $ENV{MTR_SUITE_TIMEOUT}    || 360; # minutes
 our $opt_shutdown_timeout= $ENV{MTR_SHUTDOWN_TIMEOUT} ||  10; # seconds
 our $opt_start_timeout   = $ENV{MTR_START_TIMEOUT}    || 180; # seconds
+our $opt_dump_core_timeout= $ENV{MTR_DUMP_CORE_TIMEOUT} || 120; # seconds
 
 sub suite_timeout { return $opt_suite_timeout * 60; };
 
@@ -319,7 +329,7 @@ my %mysqld_logs;
 my $opt_debug_sync_timeout= 300; # Default timeout for WAIT_FOR actions.
 my $warn_seconds = 60;
 
-my $rebootstrap_re= '--innodb[-_](?:page[-_]size|checksum[-_]algorithm|undo[-_]tablespaces|log[-_]group[-_]home[-_]dir|data[-_]home[-_]dir)|data[-_]file[-_]path|force_rebootstrap';
+my $rebootstrap_re= '--innodb[-_](?:page[-_]size|checksum[-_]algorithm|undo[-_](?:tablespaces|directory)|log[-_](group[-_]home[-_]dir|archive)|data[-_]home[-_]dir)|data[-_]file[-_]path|force_rebootstrap';
 
 sub testcase_timeout ($) { return $opt_testcase_timeout * 60; }
 sub check_timeout ($) { return testcase_timeout($_[0]); }
@@ -611,6 +621,7 @@ my %running;
 my $result;
 my $exe_mysqld; # Used as hint to CoreDump
 my %names;
+my %bye; # Workers that were told to exit
 
 sub parse_protocol($$) {
   my $sock= shift;
@@ -673,6 +684,7 @@ sub parse_protocol($$) {
         {
           mtr_verbose2("${line}: saying BYE to ". $names{$sock});
           print $sock "BYE\n";
+          $bye{$sock}= 1;
           return 2;
         }
         return ["Failure", 1, $completed, $extra_warnings];
@@ -764,7 +776,9 @@ sub parse_protocol($$) {
       mtr_verbose2("Socket loop exiting 3");
       return ["Warnings in log", 1, $completed, $extra_warnings];
     }
-    return 1;
+    # A worker told to exit does not send anything after this, do not read
+    # from it again. Otherwise it goes on and sends TESTRESULT.
+    return $bye{$sock} ? 2 : 1;
   }
   elsif ($line =~ /^SPENT/) {
     main::add_total_times($line);
@@ -931,6 +945,7 @@ sub run ($$$) {
 	  # No more test, tell child to exit
 	  mtr_verbose2("Saying BYE to ". $names{$sock});
 	  print $sock "BYE\n";
+	  $bye{$sock}= 1;
 	} # else (!$next)
       } # else ($sock != $server)
     } # foreach my $sock (@ready)
@@ -1274,6 +1289,7 @@ sub command_line_setup {
 	     'list-options'             => \$opt_list_options,
              'skip-test-list=s'         => \@opt_skip_test_list,
              'xml-report=s'             => \$opt_xml_report,
+             'open-files-limit=i',      => \$opt_open_files_limit,
 
              My::Debugger::options(),
              My::CoreDump::options(),
@@ -1327,14 +1343,14 @@ sub command_line_setup {
 
   # In the RPM case, binaries and libraries are installed in the
   # default system locations, instead of having our own private base
-  # directory. And we install "/usr/share/mysql-test". Moving up one
-  # more directory relative to "mysql-test" gives us a usable base
+  # directory. And we install "/usr/share/mariadb-test". Moving up one
+  # more directory relative to "mariadb-test" gives us a usable base
   # directory for RPM installs.
   if ( ! $source_dist and ! -d "$basedir/bin" )
   {
     $basedir= dirname($basedir);
   }
-  # For .deb, it's like RPM, but installed in /usr/share/mysql/mysql-test.
+  # For .deb, it's like RPM, but installed in /usr/share/mariadb/mariadb-test.
   # So move up one more directory level yet.
   if ( ! $source_dist and ! -d "$basedir/bin" )
   {
@@ -1639,6 +1655,7 @@ sub command_line_setup {
 
   # Add leak suppressions
   $ENV{LSAN_OPTIONS}= "suppressions=${glob_mysql_test_dir}/lsan.supp:print_suppressions=0"
+     . ($ENV{LSAN_OPTIONS} ? ":$ENV{LSAN_OPTIONS}" : "")
     if -f "$glob_mysql_test_dir/lsan.supp" and not IS_WINDOWS;
 
   mtr_verbose("ASAN_OPTIONS=$ENV{ASAN_OPTIONS}");
@@ -1843,7 +1860,8 @@ sub collect_mysqld_features {
            and $1 ne "innodb-buffer-page"
            and $1 ne "innodb-lock-waits"
            and $1 ne "innodb-locks"
-           and $1 ne "innodb-trx";
+           and $1 ne "innodb-trx"
+           and $1 ne "gssapi";
       next;
     }
 
@@ -1853,7 +1871,7 @@ sub collect_mysqld_features {
     /^([\S]+)[ \t]+(.*?)\r?$/ or die "Could not parse mysqld --help: $_\n";
     $mysqld_variables{$1}= $2;
   }
-  mtr_error("Could not find variabes list") unless %mysqld_variables;
+  mtr_error("Could not find variables list") unless %mysqld_variables;
 }
 
 
@@ -1933,14 +1951,15 @@ sub executable_setup () {
   $exe_mysql_plugin=   mtr_exe_exists("$path_client_bindir/mariadb-plugin");
   $exe_mariadb_conv=   mtr_exe_exists("$path_client_bindir/mariadb-conv");
 
-  $exe_mysql_embedded= mtr_exe_maybe_exists("$bindir/libmysqld/examples/mysql_embedded");
+  $exe_mysql_embedded= mtr_exe_maybe_exists("$bindir/libmysqld/examples/mariadb-embedded",
+                                            "$bindir/libmysqld/examples/mysql_embedded");
 
   # Look for mysqltest executable
   if ( $opt_embedded_server )
   {
     $exe_mysqltest=
-      mtr_exe_exists("$bindir/libmysqld/examples$multiconfig/mysqltest_embedded",
-                     "$path_client_bindir/mysqltest_embedded");
+      mtr_exe_exists("$bindir/libmysqld/examples$multiconfig/mariadb-test-embedded",
+                     "$path_client_bindir/mariadb-test-embedded");
   }
   else
   {
@@ -1968,7 +1987,7 @@ sub client_debug_arg($$) {
 
   if ( $opt_debug ) {
     mtr_add_arg($args,
-		"--loose-debug=d,info,warning,warnings:t:A,%s/log/%s.trace",
+		"--loose-debug-dbug=d,info,warning,warnings:t:A,%s/log/%s.trace",
 		$path_vardir_trace, $client_name)
   }
 }
@@ -2043,11 +2062,15 @@ sub mysql_client_test_arguments(){
   # mysql_client_test executable may _not_ exist
   if ( $opt_embedded_server ) {
     $exe= mtr_exe_maybe_exists(
+            "$bindir/libmysqld/examples$multiconfig/mariadb-client-test-embedded",
+            "$bindir/bin/mariadb-client-test-embedded",
             "$bindir/libmysqld/examples$multiconfig/mysql_client_test_embedded",
-		"$bindir/bin/mysql_client_test_embedded");
+            "$bindir/bin/mysql_client_test_embedded");
   } else {
-    $exe= mtr_exe_maybe_exists("$bindir/tests$multiconfig/mysql_client_test",
-			       "$bindir/bin/mysql_client_test");
+    $exe= mtr_exe_maybe_exists("$bindir/tests$multiconfig/mariadb-client-test",
+                               "$bindir/bin/mariadb-client-test",
+                               "$bindir/tests$multiconfig/mysql_client_test",
+                               "$bindir/bin/mysql_client_test");
   }
 
   my $args;
@@ -2223,6 +2246,9 @@ sub environment_setup {
   {
      $ENV{'MYSQL_INSTALL_DB_EXE'}=  mtr_exe_exists("$bindir/sql$multiconfig/mariadb-install-db",
        "$bindir/bin/mariadb-install-db");
+     $ENV{'MARIADB_UPGRADE_SERVICE_EXE'}= mtr_exe_exists("$bindir/sql$multiconfig/mariadb-upgrade-service",
+      "$bindir/bin/mariadb-upgrade-service");
+     $ENV{'MARIADB_UPGRADE_EXE'}= mtr_exe_exists("$path_client_bindir/mariadb-upgrade");
   }
 
   my $client_config_exe=
@@ -2253,10 +2279,10 @@ sub environment_setup {
   # mysql_fix_privilege_tables.sql
   # ----------------------------------------------------
   my $file_mysql_fix_privilege_tables=
-    mtr_file_exists("$bindir/scripts/mysql_fix_privilege_tables.sql",
-		    "$bindir/share/mysql_fix_privilege_tables.sql",
-		    "$bindir/share/mariadb/mysql_fix_privilege_tables.sql",
-		    "$bindir/share/mysql/mysql_fix_privilege_tables.sql");
+    mtr_file_exists("$bindir/scripts/mariadb_fix_privilege_tables.sql",
+		    "$bindir/share/mariadb_fix_privilege_tables.sql",
+		    "$bindir/share/mariadb/mariadb_fix_privilege_tables.sql",
+		    "$bindir/share/mysql/mariadb_fix_privilege_tables.sql");
   $ENV{'MYSQL_FIX_PRIVILEGE_TABLES'}=  $file_mysql_fix_privilege_tables;
 
   # ----------------------------------------------------
@@ -2266,6 +2292,24 @@ sub environment_setup {
     mtr_exe_exists("$bindir/extra$multiconfig/my_print_defaults",
 		   "$path_client_bindir/my_print_defaults");
   $ENV{'MYSQL_MY_PRINT_DEFAULTS'}= native_path($exe_my_print_defaults);
+
+  # ----------------------------------------------------
+  # mariadb-migrate-config-file
+  # ----------------------------------------------------
+  my $exe_mariadb_migrate_config_file=
+    mtr_exe_maybe_exists("$bindir/extra$multiconfig/mariadb-migrate-config-file",
+		   "$path_client_bindir/mariadb-migrate-config-file");
+  $ENV{'MARIADB_MIGRATE_CONFIG_FILE'}= native_path($exe_mariadb_migrate_config_file) if $exe_mariadb_migrate_config_file;
+
+  # ----------------------------------------------------
+  # resolveip (not built on Windows)
+  # ----------------------------------------------------
+  unless (IS_WINDOWS) {
+    my $exe_resolveip=
+      mtr_exe_exists("$bindir/extra$multiconfig/resolveip",
+		     "$path_client_bindir/resolveip");
+    $ENV{'MYSQL_RESOLVEIP'}= native_path($exe_resolveip);
+  }
 
   # ----------------------------------------------------
   # myisam tools
@@ -2293,6 +2337,19 @@ sub environment_setup {
   if ($mysqlhotcopy)
   {
     $ENV{'MYSQLHOTCOPY'}= $mysqlhotcopy;
+  }
+
+  # ----------------------------------------------------
+  # wsrep_notify (shipped example wsrep_notify_cmd script; tests point
+  # wsrep_notify_cmd at this instead of keeping a private std_data copy)
+  # ----------------------------------------------------
+  my $wsrep_notify=
+    mtr_pl_maybe_exists("$bindir/support-files/wsrep_notify") ||
+    mtr_pl_maybe_exists("$bindir/share/mariadb/wsrep_notify") ||
+    mtr_pl_maybe_exists("$bindir/share/mysql/wsrep_notify");
+  if ($wsrep_notify)
+  {
+    $ENV{'WSREP_NOTIFY_CMD'}= $wsrep_notify;
   }
 
   # ----------------------------------------------------
@@ -2331,6 +2388,8 @@ sub environment_setup {
   # mariabackup
   # ----------------------------------------------------
   my $exe_mariabackup= mtr_exe_maybe_exists(
+      "$bindir/extra/mariabackup$multiconfig/mariadb-backup",
+      "$path_client_bindir/mariadb-backup",
       "$bindir/extra/mariabackup$multiconfig/mariabackup",
       "$path_client_bindir/mariabackup");
 
@@ -2527,6 +2586,7 @@ sub setup_vardir() {
       mkpath($plugindir);
       if (IS_WINDOWS)
       {
+        $ENV{PATH} .= ";".$plugindir; # to load vcpkg dependencies (libcurl.dll etc)
         if (!$opt_embedded_server)
         {
           for (<$bindir/storage/*$multiconfig/*.dll>,
@@ -2787,6 +2847,7 @@ sub mysql_server_start($) {
         # Copy datadir from installed system db
         my $path= ($opt_parallel == 1) ? "$opt_vardir" : "$opt_vardir/..";
         my $install_db= "$path/install.db";
+        mtr_verbose("copying $install_db to $datadir");
         copytree($install_db, $datadir) if -d $install_db;
         mtr_error("Failed to copy system db to '$datadir'") unless -d $datadir;
       }
@@ -2838,7 +2899,7 @@ sub mysql_server_start($) {
 
   # If wsrep is on, we need to wait until the first
   # server starts and bootstraps the cluster before
-  # starting other servers. The bootsrap server in the
+  # starting other servers. The bootstrap server in the
   # configuration should always be the first which has
   # wsrep_on=ON
   if (wsrep_on($mysqld) && wsrep_is_bootstrap_server($mysqld))
@@ -2859,7 +2920,8 @@ sub mysql_server_wait {
                                 $opt_start_timeout, $mysqld->{'proc'},
                                 $warn_seconds))
   {
-    $tinfo->{comment}= "Failed to start ".$mysqld->name() . "\n";
+    $tinfo->{comment}= "Failed to start ".$mysqld->name() . "\n" .
+      get_log_from_proc($mysqld->{'proc'}, $tinfo->{name});
     return 1;
   }
 
@@ -3104,11 +3166,13 @@ sub mysql_install_db {
   # starting from 10.0 bootstrap scripts require InnoDB
   mtr_add_arg($args, "--loose-innodb");
   mtr_add_arg($args, "--loose-innodb-log-file-size=10M");
+  mtr_add_arg($args, "--loose-innodb-fast-shutdown=0");
   mtr_add_arg($args, "--disable-sync-frm");
+  mtr_add_arg($args, "--debug-no-sync");
   mtr_add_arg($args, "--tmpdir=%s", "$opt_vardir/tmp/");
   mtr_add_arg($args, "--core-file");
   mtr_add_arg($args, "--console");
-  mtr_add_arg($args, "--character-set-server=latin1");
+  mtr_add_arg($args, "--character-set-server=utf8mb4");
   mtr_add_arg($args, "--loose-disable-performance-schema");
 
   if ( $opt_debug )
@@ -3124,7 +3188,7 @@ sub mysql_install_db {
   # need to be given to the bootstrap process as well as the
   # server process.
   foreach my $extra_opt ( @opt_extra_mysqld_opt ) {
-    if ($extra_opt =~ /--innodb/) {
+    if ($extra_opt =~ /--((loose|skip)[-_])*innodb/) {
       mtr_add_arg($args, $extra_opt);
     }
   }
@@ -3165,7 +3229,7 @@ sub mysql_install_db {
     my $path_sql= my_find_file($install_basedir,
              ["mysql", "sql/share", "share/mariadb",
               "share/mysql", "share", "scripts"],
-             "mysql_system_tables.sql",
+             "mariadb_system_tables.sql",
              NOT_REQUIRED);
 
     if (-f $path_sql )
@@ -3176,7 +3240,7 @@ sub mysql_install_db {
 
       # Add the offical mysql system tables
       # for a production system
-      mtr_appendfile_to_file("$sql_dir/mysql_system_tables.sql",
+      mtr_appendfile_to_file("$sql_dir/mariadb_system_tables.sql",
            $bootstrap_sql_file);
 
       my $gis_sp_path = $source_dist ? "$bindir/scripts" : $sql_dir;
@@ -3185,18 +3249,18 @@ sub mysql_install_db {
 
       # Add the performance tables
       # for a production system
-      mtr_appendfile_to_file("$sql_dir/mysql_performance_tables.sql",
+      mtr_appendfile_to_file("$sql_dir/mariadb_performance_tables.sql",
                             $bootstrap_sql_file);
 
       # Add the mysql system tables initial data
       # for a production system
-      mtr_appendfile_to_file("$sql_dir/mysql_system_tables_data.sql",
+      mtr_appendfile_to_file("$sql_dir/mariadb_system_tables_data.sql",
            $bootstrap_sql_file);
 
       # Add test data for timezone - this is just a subset, on a real
       # system these tables will be populated either by mysql_tzinfo_to_sql
       # or by downloading the timezone table package from our website
-      mtr_appendfile_to_file("$sql_dir/mysql_test_data_timezone.sql",
+      mtr_appendfile_to_file("$sql_dir/mariadb_test_data_timezone.sql",
            $bootstrap_sql_file);
 
       # Fill help tables, just an empty file when running from bk repo
@@ -3206,11 +3270,10 @@ sub mysql_install_db {
            $bootstrap_sql_file);
 
       # Append sys schema
-      mtr_appendfile_to_file("$gis_sp_path/mysql_sys_schema.sql",
+      mtr_appendfile_to_file("$gis_sp_path/mariadb_sys_schema.sql",
            $bootstrap_sql_file);
-      # Create test database
-      mtr_appendfile_to_file("$sql_dir/mysql_test_db.sql",
-                            $bootstrap_sql_file);
+
+      mtr_tofile($bootstrap_sql_file, "CREATE DATABASE IF NOT EXISTS test CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_ci;\n");
 
       # mysql.gtid_slave_pos was created in InnoDB, but many tests
       # run without InnoDB. Alter it to Aria now
@@ -3235,9 +3298,9 @@ sub mysql_install_db {
 
     # Create mtr database
     mtr_tofile($bootstrap_sql_file,
-         "CREATE DATABASE mtr CHARSET=latin1;\n");
+         "CREATE DATABASE mtr CHARSET=utf8mb4;\n");
 
-    # Add help tables and data for warning detection and supression
+    # Add help tables and data for warning detection and suppression
     mtr_tofile($bootstrap_sql_file,
                sql_to_bootstrap(mtr_grab_file("include/mtr_warnings.sql")));
 
@@ -3404,12 +3467,12 @@ sub do_before_run_mysqltest($)
 
 
 #
-# Check all server for sideffects
+# Check all server for side effects
 #
 # RETURN VALUE
 #  0 ok
 #  1 Check failed
-#  >1 Fatal errro
+#  >1 Fatal error
 
 sub check_testcase($$)
 {
@@ -3946,6 +4009,23 @@ sub run_testcase ($$) {
       }
     }
 
+    # Set up things for catalogs
+    # The values of MARIADB_TOPDIR and MARIADB_DATADIR should
+    # be taken from the values used by the default (first)
+    # connection that is used by mariadb-test.
+    my ($mysqld, @servers);
+    @servers= all_servers();
+    $mysqld= $servers[0];
+    $ENV{'MARIADB_TOPDIR'}= $mysqld->value('datadir');
+    if (!$opt_catalogs)
+    {
+      $ENV{'MARIADB_DATADIR'}= $mysqld->value('datadir');
+    }
+    else
+    {
+      $ENV{'MARIADB_DATADIR'}= $mysqld->value('datadir') . "/" . $catalog_name;
+    }
+
     # Write start of testcase to log
     mark_log($path_current_testlog, $tinfo);
 
@@ -4050,7 +4130,13 @@ sub run_testcase ($$) {
     }
     if (!%keep_waiting_proc && !$proc)
     {
-      if ($test_timeout > $print_timeout)
+      # Wake up when a server restarted by the test is overdue
+      my $wait_timeout= $test_timeout;
+      my $restart_deadline= hung_restarted_servers(1);
+      $wait_timeout= $restart_deadline
+        if $restart_deadline && $restart_deadline < $wait_timeout;
+
+      if ($wait_timeout > $print_timeout)
       {
         $proc= My::SafeProcess->wait_any_timeout($print_timeout);
         if ($proc->{timeout})
@@ -4064,8 +4150,27 @@ sub run_testcase ($$) {
       }
       else
       {
-        $proc= My::SafeProcess->wait_any_timeout($test_timeout);
+        $proc= My::SafeProcess->wait_any_timeout($wait_timeout);
       }
+    }
+
+    if ($proc and $proc->{timeout} and !has_expired($test_timeout))
+    {
+      # Not the test case timeout, a restarted server may be hung
+      my @hung= hung_restarted_servers();
+      next unless @hung;
+
+      $tinfo->{comment}= "";
+      foreach my $mysqld (@hung)
+      {
+        dump_core_for_hung_server($mysqld->{proc});
+        $tinfo->{comment}.= "Failed to restart " . $mysqld->name() .
+          ", no pid file after $opt_start_timeout seconds\n" .
+          get_log_from_proc($mysqld->{proc}, $tinfo->{name});
+      }
+      $test->kill();
+      report_failure_and_restart($tinfo);
+      return 1;
     }
 
     if ($proc and $proc eq $test) # mysqltest itself exited
@@ -4241,7 +4346,7 @@ sub run_testcase ($$) {
       mtr_print("Trying to dump core for $proc");
       if ($proc->dump_core())
       {
-	$proc->wait_one(20);
+	$proc->wait_one($opt_dump_core_timeout);
       }
     }
 
@@ -4391,7 +4496,7 @@ sub extract_warning_lines ($$) {
   my ($error_log, $append) = @_;
 
   # Open the servers .err log file and read all lines
-  # belonging to current tets into @lines
+  # belonging to current test into @lines
   my $Ferr = IO::File->new($error_log)
     or return [];
   my $last_pos= $last_warning_position->{$error_log}{seek_pos};
@@ -4520,10 +4625,8 @@ sub extract_warning_lines ($$) {
      qr|table.*is full|,
      qr/\[ERROR\] (mysqld|mariadbd): \Z/,  # Warning from Aria recovery
      qr|Linux Native AIO|, # warning that aio does not work on /dev/shm
-     qr|InnoDB: io_setup\(\) attempt|,
-     qr|InnoDB: io_setup\(\) failed with EAGAIN|,
      qr|io_uring_queue_init\(\) failed with|,
-     qr|InnoDB: liburing disabled|,
+     qr|InnoDB: io_uring failed: falling back to libaio|,
      qr/InnoDB: Failed to set O_DIRECT on file/,
      qr|setrlimit could not change the size of core files to 'infinity';|,
      qr|failed to retrieve the MAC address|,
@@ -4563,9 +4666,6 @@ sub extract_warning_lines ($$) {
      qr/sql_type\.cc.* runtime error: member call.*object.* 'Type_collection'/,
     );
 
-  push @antipatterns, qr/though there are still open handles to table/
-    if $mysql_version_id < 100600;
-
   my $matched_lines= [];
   LINE: foreach my $line ( @lines )
   {
@@ -4594,7 +4694,7 @@ sub extract_warning_lines ($$) {
 }
 
 
-# Run include/check-warnings.test
+# Run include/check-warnings.inc
 #
 # RETURN VALUE
 #  0 OK
@@ -4616,7 +4716,7 @@ sub start_check_warnings ($$) {
 
   mtr_add_arg($args, "--defaults-file=%s", $path_config_file);
   mtr_add_arg($args, "--defaults-group-suffix=%s", $mysqld->after('mysqld'));
-  mtr_add_arg($args, "--test-file=%s", "include/check-warnings.test");
+  mtr_add_arg($args, "--test-file=%s", "include/check-warnings.inc");
 
   if ( $opt_embedded_server )
   {
@@ -4776,6 +4876,33 @@ sub check_warnings_post_shutdown {
   }
 }
 
+# Servers that were restarted by the test, and did not create
+# their pid file in $opt_start_timeout seconds.
+# If $first is set, return the earliest deadline of the servers
+# that are still starting up instead (0 if there is none).
+sub hung_restarted_servers {
+  my ($first)= @_;
+  my @hung;
+  my $deadline= 0;
+  foreach my $mysqld (mysqlds())
+  {
+    my $d= $mysqld->{'start_deadline'} or next;
+    my $proc= $mysqld->{proc};
+    my $pid_file= $mysqld->if_exist('pid-file');
+    if (!defined $proc || !$proc->wait_one(0, 1) ||
+        (defined $pid_file && -e $pid_file))
+    {
+      # It is up, or it is gone
+      delete $mysqld->{'start_deadline'};
+      next;
+    }
+    push @hung, $mysqld if has_expired($d);
+    $deadline= $d if !$deadline || $d < $deadline;
+  }
+  return $first ? $deadline : @hung;
+}
+
+
 #
 # Check for the file indicating expected crash and restart it.
 #
@@ -4797,36 +4924,58 @@ sub check_expected_crash_and_restart {
       # sleep a little and try again, thus allowing the
       # test script to control when the server should start
       # up again. Keep trying for up to 5s at a time.
-      my $last_line= mtr_lastlinesfromfile($expect_file, 1);
-      if ($last_line =~ /^wait/ )
+      my $last_line= My::SafeProcess::Base::read_last_line($expect_file);
+      next unless defined $last_line;
+      chomp $last_line;
+      # Skip empty lines: partial writes to the expect file can be observed
+      # before the intended command is fully written.
+      next if $last_line =~ /^\s*$/;
+      # "wait" or "wait-<tag>" (tag is a diagnostic marker, usually the
+      # name of the test that wrote the file).
+      if ($last_line =~ /^wait(-\S+)?\s*$/)
       {
         mtr_verbose("Test says wait before restart") if $waits == 0;
         next;
       }
       delete $ENV{MTR_BINDIR_FORCED};
 
-      # Ignore any partial or unknown command
-      next unless $last_line =~ /^restart/;
       # If last line begins "restart:", the rest of the line is read as
       # extra command line options to add to the restarted mysqld.
-      # Anything other than 'wait' or 'restart:' (with a colon) will
-      # result in a restart with original mysqld options.
-      if ($last_line =~ /restart_bindir\s+(\S+)(:.+)?/) {
+      # "restart" or "restart-<tag>" restarts with the original options.
+      # "restart_bindir <path>[:opts]" additionally forces the mysqld
+      # binary to be picked from <path> (used during development to
+      # test upgrades between two build trees).
+      # Anything else is treated as an error to catch typos in expect
+      # file commands (e.g. MDEV-39153).
+      if ($last_line =~ /^restart_bindir\s+(\S+)(:.+)?/) {
         $ENV{MTR_BINDIR_FORCED}= $1;
         if ($2) {
           my @rest_opt= split(' ', $2);
           $mysqld->{'restart_opts'}= \@rest_opt;
         }
-      } elsif ($last_line =~ /restart:(.+)/) {
-        my @rest_opt= split(' ', $1);
-        $mysqld->{'restart_opts'}= \@rest_opt;
-      } else {
+      } elsif ($last_line =~ /^restart:(.*)$/) {
+        # Empty tail (e.g. bare 'restart:') is equivalent to 'restart'.
+        my $rest_opt_str= $1;
+        if ($rest_opt_str =~ /\S/) {
+          my @rest_opt= split(' ', $rest_opt_str);
+          $mysqld->{'restart_opts'}= \@rest_opt;
+        } else {
+          delete $mysqld->{'restart_opts'};
+        }
+      } elsif ($last_line =~ /^restart(-\S+)?\s*$/) {
         delete $mysqld->{'restart_opts'};
+      } else {
+        mtr_error("Unknown command '$last_line' in expect file " .
+                  "'$expect_file'");
       }
       unlink($expect_file);
 
       # Start server with same settings as last time
-      return mysqld_start($mysqld, $mysqld->{'started_opts'});
+      my $rc= mysqld_start($mysqld, $mysqld->{'started_opts'});
+      # mtr does not wait for the pid file here, mysqltest does.
+      # Remember when the server must be up, see hung_restarted_servers()
+      $mysqld->{'start_deadline'}= start_timer($opt_start_timeout) if $rc;
+      return $rc;
     }
     # Loop ran through: we should keep waiting after a re-check
     return 2;
@@ -5032,6 +5181,7 @@ sub mysqld_stop {
   mtr_add_arg($args, "--host=%s", $mysqld->value('#host'));
   mtr_add_arg($args, "--connect_timeout=20");
   mtr_add_arg($args, "--protocol=tcp");
+  mtr_add_arg($args, "--disable-ssl-verify-server-cert");
 
   mtr_add_arg($args, "shutdown");
 
@@ -5417,8 +5567,13 @@ sub stop_servers($$) {
 # Run a query against a server using mysql client. The output of
 # the query will be written into outfile.
 #
+# If $timeout (seconds) is given, the client is not waited for
+# indefinitely: a server stuck in an unstable state can accept the
+# connection but never answer the query, which would otherwise block forever.
+# In that case the client is killed and a non-zero status is returned.
+#
 sub run_query_output {
-  my ($mysqld, $query, $outfile)= @_;
+  my ($mysqld, $query, $outfile, $timeout)= @_;
   my $args;
 
   mtr_init_args(\$args);
@@ -5427,7 +5582,7 @@ sub run_query_output {
   mtr_add_arg($args, "--silent");
   mtr_add_arg($args, "--execute=%s", $query);
 
-  my $res= My::SafeProcess->run
+  my $proc= My::SafeProcess->new
   (
     name          => "run_query_output -> ".$mysqld->name(),
     path          => $exe_mysql,
@@ -5436,7 +5591,15 @@ sub run_query_output {
     error         => $outfile
   );
 
-  return $res
+  # wait_one() returns 1 while the process is still running,
+  # in which case we kill the hung client.
+  if ($proc->wait_one($timeout))
+  {
+    $proc->kill();
+    return 1;
+  }
+
+  return $proc->exit_status();
 }
 
 
@@ -5454,7 +5617,13 @@ sub wait_wsrep_ready($$) {
   my ($tinfo, $mysqld)= @_;
 
   my $sleeptime= 100; # Milliseconds
-  my $loops= ($opt_start_timeout * 1000) / $sleeptime;
+
+  # Bound the whole wait by the server startup timeout. This must be a
+  # wall-clock deadline rather than a simple loop count: a single query
+  # against a wedged server can block indefinitely, which would otherwise
+  # defeat the loop bound and hang MTR until the surrounding suite timeout
+  # fires.
+  my $timeout= start_timer($opt_start_timeout);
 
   my $name= $mysqld->name();
   my $outfile= "$opt_vardir/tmp/$name.wsrep_ready";
@@ -5463,11 +5632,17 @@ sub wait_wsrep_ready($$) {
               FROM INFORMATION_SCHEMA.GLOBAL_STATUS
               WHERE VARIABLE_NAME = 'wsrep_ready'";
 
-  for (my $loop= 1; $loop <= $loops; $loop++)
+  while (1)
   {
+    # Cap each query by the time left so a hung client cannot exceed the
+    # overall startup budget. Integer seconds, and at least 1 (wait_one()
+    # treats 0 as a non-blocking poll).
+    my $remaining= int($timeout - time);
+    last if $remaining <= 0;
+
     # Careful... if MTR runs with option 'verbose' then the
     # file contains also SafeProcess verbose output
-    if (run_query_output($mysqld, $query, $outfile) == 0 &&
+    if (run_query_output($mysqld, $query, $outfile, $remaining) == 0 &&
         mtr_grab_file($outfile) =~ /WSREP_READY\s+ON/)
     {
       unlink($outfile);
@@ -5551,7 +5726,7 @@ sub start_servers($) {
 
 
 #
-# Run include/check-testcase.test
+# Run include/check-testcase.inc
 # Before a testcase, run in record mode and save result file to var/tmp
 # After testcase, run and compare with the recorded file, they should be equal!
 #
@@ -5574,7 +5749,7 @@ sub start_check_testcase ($$$) {
   mtr_add_arg($args, "--defaults-file=%s", $path_config_file);
   mtr_add_arg($args, "--defaults-group-suffix=%s", $mysqld->after('mysqld'));
   mtr_add_arg($args, "--result-file=%s", "$opt_vardir/tmp/$name.result");
-  mtr_add_arg($args, "--test-file=%s", "include/check-testcase.test");
+  mtr_add_arg($args, "--test-file=%s", "include/check-testcase.inc");
   mtr_add_arg($args, "--verbose");
 
   if ( $mode eq "before" )
@@ -5748,6 +5923,7 @@ sub start_mysqltest ($) {
      append        => 1,
      error         => $path_current_testlog,
      verbose       => $opt_verbose,
+     open_files_limit => $opt_open_files_limit,
     );
   mtr_verbose("Started $proc");
   return $proc;
@@ -5937,7 +6113,7 @@ Options that specify ports
                         set and is not "auto", it overrides build-thread.
   mtr-build-thread=#    Specify unique number to calculate port number(s) from.
   build-thread=#        Can be set in environment variable MTR_BUILD_THREAD.
-                        Set  MTR_BUILD_THREAD="auto" to automatically aquire
+                        Set  MTR_BUILD_THREAD="auto" to automatically acquire
                         a build thread id that is unique to current host
   port-group-size=N     Reserve groups of TCP ports of size N for each MTR thread
 
@@ -6046,11 +6222,13 @@ Misc options
   timediff              With --timestamp, also print time passed since
                         *previous* test started
   max-connections=N     Max number of open connection to server in mysqltest
+  open-files-limit=N    Max number of open files allowed for any of the children
+                        of my_safe_process. Default is 1024.
   report-times          Report how much time has been spent on different
                         phases of test execution.
   stress=ARGS           Run stress test, providing options to
                         mysql-stress-test.pl. Options are separated by comma.
-  xml-report=<file>     Output jUnit xml file of the results.
+  xml-report=<file>     Output xml file of the results.
   tail-lines=N          Number of lines of the result to include in a failure
                         report.
 

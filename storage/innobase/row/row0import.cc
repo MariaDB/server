@@ -30,6 +30,7 @@ Created 2012-02-08 by Sunny Bains.
 # include "btr0sea.h"
 #endif
 #include "buf0flu.h"
+#include "buf0lru.h"
 #include "que0que.h"
 #include "dict0boot.h"
 #include "dict0load.h"
@@ -42,12 +43,8 @@ Created 2012-02-08 by Sunny Bains.
 #include "fil0pagecompress.h"
 #include "trx0undo.h"
 #include "lock0lock.h"
-#ifdef HAVE_LZO
 #include "lzo/lzo1x.h"
-#endif
-#ifdef HAVE_SNAPPY
 #include "snappy-c.h"
-#endif
 #include "log.h"
 #include "table.h"
 #include "ha_innodb.h"
@@ -73,7 +70,7 @@ struct row_stats_t {
 						found in the index */
 
 	ulint		m_n_purged;		/*!< Number of records purged
-						optimisatically */
+						optimistically */
 
 	ulint		m_n_rows;		/*!< Number of rows */
 
@@ -87,9 +84,9 @@ struct row_index_t {
 						in the exporting server */
 	byte*		m_name;			/*!< Index name */
 
-	ulint		m_space;		/*!< Space where it is placed */
+	uint32_t	m_space;		/*!< Space where it is placed */
 
-	ulint		m_page_no;		/*!< Root page number */
+	uint32_t	m_page_no;		/*!< Root page number */
 
 	ulint		m_type;			/*!< Index type */
 
@@ -204,7 +201,7 @@ struct row_import {
 	  {
             const char* index_name=
               reinterpret_cast<const char*>(m_indexes[i].m_name);
-	    if (!strcmp(index_name, FTS_DOC_ID_INDEX_NAME))
+	    if (!strcmp(index_name, FTS_DOC_ID_INDEX.str))
               return i;
 	  }
 	  return ULINT_UNDEFINED;
@@ -227,7 +224,7 @@ struct row_import {
 	bool has_hidden_fts() const
 	{
           if (m_missing) return false;
-          ulint col_offset= find_col(FTS_DOC_ID_COL_NAME);
+          ulint col_offset= find_col(FTS_DOC_ID.str);
 	  if (col_offset == ULINT_UNDEFINED) return false;
 
           const dict_col_t *col= &m_cols[col_offset];
@@ -238,7 +235,7 @@ struct row_import {
 	      || col->len != sizeof(doc_id_t))
             return false;
 
-	  return find_index_by_name(FTS_DOC_ID_INDEX_NAME) != nullptr;
+	  return find_index_by_name(FTS_DOC_ID_INDEX.str) != nullptr;
 	}
 
         /** Need to check whether the table need to add system
@@ -273,7 +270,7 @@ struct row_import {
 	dict_col_t*	m_cols;			/*!< Column data */
 
 	byte**		m_col_names;		/*!< Column names, we store the
-						column naems separately becuase
+						column names separately because
 						there is no field to store the
 						value in dict_col_t */
 
@@ -297,13 +294,14 @@ struct fil_iterator_t {
 	byte*		io_buffer;		/*!< Buffer to use for IO */
 	fil_space_crypt_t *crypt_data;		/*!< Crypt data (if encrypted) */
 	byte*           crypt_io_buffer;        /*!< IO buffer when encrypted */
+	byte*           crypt_tmp_buffer;       /*!< Temporary buffer for crypt use */
 };
 
 /** Use the page cursor to iterate over records in a block. */
 class RecIterator {
 public:
 	/** Default constructor */
-	RecIterator() UNIV_NOTHROW
+	RecIterator() noexcept : m_mtr{nullptr}
 	{
 		memset(&m_cur, 0x0, sizeof(m_cur));
 		/* Make page_cur_delete_rec() happy. */
@@ -388,7 +386,7 @@ public:
 
 /** Class that purges delete marked records from indexes, both secondary
 and cluster. It does a pessimistic delete. This should only be done if we
-couldn't purge the delete marked reocrds during Phase I. */
+couldn't purge the delete marked records during Phase I. */
 class IndexPurge {
 public:
 	/** Constructor
@@ -399,7 +397,7 @@ public:
 		trx_t*		trx,
 		dict_index_t*	index) UNIV_NOTHROW
 		:
-		m_trx(trx),
+		m_mtr{trx},
 		m_index(index),
 		m_n_rows(0)
 	{
@@ -447,7 +445,6 @@ protected:
 	IndexPurge &operator=(const IndexPurge&);
 
 private:
-	trx_t*			m_trx;		/*!< User transaction */
 	mtr_t			m_mtr;		/*!< Mini-transaction */
 	btr_pcur_t		m_pcur;		/*!< Persistent cursor */
 	dict_index_t*		m_index;	/*!< Index to be processed */
@@ -461,14 +458,14 @@ class AbstractCallback
 public:
 	/** Constructor
 	@param trx covering transaction */
-	AbstractCallback(trx_t* trx, ulint space_id)
+	AbstractCallback(trx_t* trx, uint32_t space_id)
 		:
-		m_zip_size(0),
+		m_zip_ssize(0),
 		m_trx(trx),
 		m_space(space_id),
 		m_xdes(),
-		m_xdes_page_no(ULINT_UNDEFINED),
-		m_space_flags(ULINT_UNDEFINED) UNIV_NOTHROW { }
+		m_xdes_page_no(UINT32_MAX),
+		m_space_flags(UINT32_MAX) UNIV_NOTHROW { }
 
 	/** Free any extent descriptor instance */
 	virtual ~AbstractCallback()
@@ -487,14 +484,11 @@ public:
 	/** @return true if compressed table. */
 	bool is_compressed_table() const UNIV_NOTHROW
 	{
-		return get_zip_size();
+		return get_zip_ssize();
 	}
 
 	/** @return the tablespace flags */
-	ulint get_space_flags() const
-	{
-		return(m_space_flags);
-	}
+	uint32_t get_space_flags() const { return m_space_flags; }
 
 	/**
 	Set the name of the physical file and the file handle that is used
@@ -507,10 +501,11 @@ public:
 		m_filepath = filename;
 	}
 
-	ulint get_zip_size() const { return m_zip_size; }
+	uint16_t get_zip_ssize() const { return m_zip_ssize; }
 	ulint physical_size() const
 	{
-		return m_zip_size ? m_zip_size : srv_page_size;
+		return m_zip_ssize
+			? page_zip_des_t::zip_size(m_zip_ssize) : srv_page_size;
 	}
 
 	const char* filename() const { return m_filepath; }
@@ -525,7 +520,7 @@ public:
 	virtual dberr_t operator()(buf_block_t* block) UNIV_NOTHROW = 0;
 
 	/** @return the tablespace identifier */
-	ulint get_space_id() const { return m_space; }
+	uint32_t get_space_id() const { return m_space; }
 
 	bool is_interrupted() const { return trx_is_interrupted(m_trx); }
 
@@ -552,11 +547,10 @@ protected:
 		ulint		page_no,
 		const page_t*	page) const UNIV_NOTHROW
 	{
-		ulint	offset;
-
-		offset = xdes_calc_descriptor_index(get_zip_size(), page_no);
-
-		return(page + XDES_ARR_OFFSET + XDES_SIZE * offset);
+		return page + XDES_ARR_OFFSET + XDES_SIZE
+			* (ut_2pow_remainder<ulint>(page_no,
+						    physical_size())
+			   / FSP_EXTENT_SIZE);
 	}
 
 	/** Set the current page directory (xdes). If the extent descriptor is
@@ -568,7 +562,7 @@ protected:
 	@param page page contents
 	@return DB_SUCCESS or error code. */
 	dberr_t	set_current_xdes(
-		ulint		page_no,
+		uint32_t	page_no,
 		const page_t*	page) UNIV_NOTHROW
 	{
 		m_xdes_page_no = page_no;
@@ -578,8 +572,9 @@ protected:
 
 		if (mach_read_from_4(XDES_ARR_OFFSET + XDES_STATE + page)
 		    != XDES_FREE) {
-			const ulint physical_size = m_zip_size
-				? m_zip_size : srv_page_size;
+			const ulint physical_size = m_zip_ssize
+				? page_zip_des_t::zip_size(m_zip_ssize)
+				: srv_page_size;
 
 			m_xdes = UT_NEW_ARRAY_NOKEY(xdes_t, physical_size);
 
@@ -605,7 +600,7 @@ protected:
 	@return true if the page is marked as free */
 	bool is_free(uint32_t page_no) const UNIV_NOTHROW
 	{
-		ut_a(xdes_calc_descriptor_page(get_zip_size(), page_no)
+		ut_a(xdes_calc_descriptor_page(physical_size(), page_no)
 		     == m_xdes_page_no);
 
 		if (m_xdes != 0) {
@@ -620,8 +615,8 @@ protected:
 	}
 
 protected:
-	/** The ROW_FORMAT=COMPRESSED page size, or 0. */
-	ulint			m_zip_size;
+	/** The ROW_FORMAT=COMPRESSED page shift size, or 0. */
+	uint16_t		m_zip_ssize;
 
 	/** File handle to the tablespace */
 	pfs_os_file_t		m_file;
@@ -633,22 +628,19 @@ protected:
 	trx_t*			m_trx;
 
 	/** Space id of the file being iterated over. */
-	ulint			m_space;
-
-	/** Current size of the space in pages */
-	ulint			m_size;
+	uint32_t		m_space;
 
 	/** Current extent descriptor page */
 	xdes_t*			m_xdes;
 
 	/** Physical page offset in the file of the extent descriptor */
-	ulint			m_xdes_page_no;
+	uint32_t		m_xdes_page_no;
 
 	/** Flags value read from the header page */
-	ulint			m_space_flags;
+	uint32_t		m_space_flags;
 };
 
-ATTRIBUTE_COLD static dberr_t invalid_space_flags(ulint flags)
+ATTRIBUTE_COLD static dberr_t invalid_space_flags(uint32_t flags)
 {
   if (fsp_flags_is_incompatible_mysql(flags))
   {
@@ -656,7 +648,7 @@ ATTRIBUTE_COLD static dberr_t invalid_space_flags(ulint flags)
     return DB_UNSUPPORTED;
   }
 
-  sql_print_error("InnoDB: Invalid FSP_SPACE_FLAGS=0x%zx", flags);
+  sql_print_error("InnoDB: Invalid FSP_SPACE_FLAGS=0x%" PRIx32, flags);
   return DB_CORRUPTION;
 }
 
@@ -673,8 +665,8 @@ AbstractCallback::init(
 
 	m_space_flags = fsp_header_get_flags(page);
 	if (!fil_space_t::is_valid_flags(m_space_flags, true)) {
-		ulint cflags = fsp_flags_convert_from_101(m_space_flags);
-		if (cflags == ULINT_UNDEFINED) {
+		uint32_t cflags = fsp_flags_convert_from_101(m_space_flags);
+		if (cflags == UINT32_MAX) {
 			return DB_CORRUPTION;
 		}
 		m_space_flags = cflags;
@@ -682,7 +674,8 @@ AbstractCallback::init(
 
 	/* Clear the DATA_DIR flag, which is basically garbage. */
 	m_space_flags &= ~(1U << FSP_FLAGS_POS_RESERVED);
-	m_zip_size = fil_space_t::zip_size(m_space_flags);
+	m_zip_ssize = fil_space_t::full_crc32(m_space_flags)
+		? 0 : uint16_t(FSP_FLAGS_GET_ZIP_SSIZE(m_space_flags));
 	const ulint logical_size = fil_space_t::logical_size(m_space_flags);
 	const ulint physical_size = fil_space_t::physical_size(m_space_flags);
 
@@ -703,32 +696,13 @@ AbstractCallback::init(
 		return(DB_CORRUPTION);
 	}
 
-	m_size  = mach_read_from_4(page + FSP_SIZE);
-	if (m_space == ULINT_UNDEFINED) {
+	if (m_space == UINT32_MAX) {
 		m_space = mach_read_from_4(FSP_HEADER_OFFSET + FSP_SPACE_ID
 					   + page);
 	}
 
 	return set_current_xdes(0, page);
 }
-
-/**
-TODO: This can be made parallel trivially by chunking up the file
-and creating a callback per thread.. Main benefit will be to use
-multiple CPUs for checksums and compressed tables. We have to do
-compressed tables block by block right now. Secondly we need to
-decompress/compress and copy too much of data. These are
-CPU intensive.
-
-Iterate over all the pages in the tablespace.
-@param iter - Tablespace iterator
-@param block - block to use for IO
-@param callback - Callback to inspect and update page contents
-@retval DB_SUCCESS or error code */
-static dberr_t fil_iterate(
-	const fil_iterator_t&	iter,
-	buf_block_t*		block,
-	AbstractCallback&	callback);
 
 /**
 Try and determine the index root pages by checking if the next/prev
@@ -738,21 +712,22 @@ struct FetchIndexRootPages : public AbstractCallback {
 	/** Index information gathered from the .ibd file. */
 	struct Index {
 
-		Index(index_id_t id, ulint page_no)
+		Index(index_id_t id, uint32_t page_no)
 			:
 			m_id(id),
 			m_page_no(page_no) { }
 
 		index_id_t	m_id;		/*!< Index id */
-		ulint		m_page_no;	/*!< Root page number */
+		uint32_t	m_page_no;	/*!< Root page number */
 	};
 
 	/** Constructor
 	@param trx covering (user) transaction
 	@param table table definition in server .*/
-	FetchIndexRootPages(const dict_table_t* table, trx_t* trx)
+	FetchIndexRootPages(const dict_table_t* table = nullptr,
+			    trx_t* trx = nullptr)
 		:
-		AbstractCallback(trx, ULINT_UNDEFINED),
+		AbstractCallback(trx, UINT32_MAX),
 		m_table(table), m_index(0, 0) UNIV_NOTHROW { }
 
 	/** Destructor */
@@ -765,17 +740,45 @@ struct FetchIndexRootPages : public AbstractCallback {
 	dberr_t run(const fil_iterator_t& iter,
 		    buf_block_t* block) UNIV_NOTHROW override;
 
-	/** Called for each block as it is read from the file.
+	/** Check that fsp flags and row formats match.
 	@param block block to convert, it is not from the buffer pool.
 	@retval DB_SUCCESS or error code. */
 	dberr_t operator()(buf_block_t* block) UNIV_NOTHROW override;
+
+	/** Get row format from the header and the root index page. */
+	enum row_type get_row_format(const buf_block_t &block)
+	{
+		if (!page_is_comp(block.page.frame))
+			return ROW_TYPE_REDUNDANT;
+		/* With full_crc32 we cannot tell between dynamic or
+		compact, and return not_used. We cannot simply return
+		dynamic or compact, as the client of this function
+		will not be able to tell whether it is dynamic because
+		of this or the other branch below. Returning default
+		would also work if it is immediately handled, but is
+		still more ambiguous than not_used, which is not a
+		row_format at all. */
+		if (fil_space_t::full_crc32(m_space_flags))
+			return ROW_TYPE_NOT_USED;
+		if (!(m_space_flags & FSP_FLAGS_MASK_ATOMIC_BLOBS))
+			return ROW_TYPE_COMPACT;
+		if (FSP_FLAGS_GET_ZIP_SSIZE(m_space_flags))
+			return ROW_TYPE_COMPRESSED;
+		return ROW_TYPE_DYNAMIC;
+	}
 
 	/** Update the import configuration that will be used to import
 	the tablespace. */
 	dberr_t build_row_import(row_import* cfg) const UNIV_NOTHROW;
 
-	/** Table definition in server. */
+	/** Table definition in server. When the table is being
+	created, there's no table yet so m_table is nullptr */
 	const dict_table_t*	m_table;
+
+	/** Table row format. Only used when a (stub) table is being
+	created in which case m_table is null, for obtaining row
+	format from the .ibd for the stub table. */
+	enum row_type m_row_format;
 
 	/** Index information */
 	Index			m_index;
@@ -797,7 +800,7 @@ dberr_t FetchIndexRootPages::operator()(buf_block_t* block) UNIV_NOTHROW
 	m_index.m_page_no = block->page.id().page_no();
 
 	/* Check that the tablespace flags match the table flags. */
-	ulint expected = dict_tf_to_fsp_flags(m_table->flags);
+	const uint32_t expected = dict_tf_to_fsp_flags(m_table->flags);
 	if (!fsp_flags_match(expected, m_space_flags)) {
 		ib_errf(m_trx->mysql_thd, IB_LOG_LEVEL_ERROR,
 			ER_TABLE_SCHEMA_MISMATCH,
@@ -826,7 +829,7 @@ dberr_t
 FetchIndexRootPages::build_row_import(row_import* cfg) const UNIV_NOTHROW
 {
 	ut_a(cfg->m_table == m_table);
-	cfg->m_zip_size = m_zip_size;
+	cfg->m_zip_size = page_zip_des_t::zip_size(m_zip_ssize);
 	cfg->m_n_indexes = 1;
 
 	if (cfg->m_n_indexes == 0) {
@@ -914,7 +917,7 @@ public:
 	@param cfg config of table being imported.
 	@param space_id tablespace identifier
 	@param trx transaction covering the import */
-	PageConverter(row_import* cfg, ulint space_id, trx_t* trx)
+	PageConverter(row_import* cfg, uint32_t space_id, trx_t* trx)
 		:
 		AbstractCallback(trx, space_id),
 		m_cfg(cfg),
@@ -934,11 +937,8 @@ public:
 		}
 	}
 
-	dberr_t run(const fil_iterator_t& iter,
-		    buf_block_t* block) UNIV_NOTHROW override
-	{
-		return fil_iterate(iter, block, *this);
-	}
+	dberr_t run(const fil_iterator_t &iter, buf_block_t *block)
+		noexcept override;
 
 	/** Called for each block as it is read from the file.
 	@param block block to convert, it is not from the buffer pool.
@@ -988,7 +988,7 @@ private:
 		rec_t*		rec,
 		const rec_offs*	offsets) UNIV_NOTHROW;
 
-	/** In the clustered index, adjist the BLOB pointers as needed.
+	/** In the clustered index, adjust the BLOB pointers as needed.
 	Also update the BLOB reference, write the new space id.
 	@param rec record to update
 	@param offsets column offsets for the record
@@ -1116,7 +1116,7 @@ row_import::get_n_rows(
 	return(index->m_stats.m_n_rows);
 }
 
-/** Get the number of rows for which purge failed uding the convert phase.
+/** Get the number of rows for which purge failed during the convert phase.
 @param name index name
 @return number of rows for which purge failed. */
 ulint
@@ -1224,6 +1224,16 @@ row_import::match_index_columns(
 
 			err = DB_ERROR;
 		}
+
+		if (cfg_field->descending != field->descending) {
+			ib_errf(thd, IB_LOG_LEVEL_ERROR,
+				ER_TABLE_SCHEMA_MISMATCH,
+				"Index %s field %s is %s which does "
+				"not match with .cfg file",
+				index->name(), field->name(),
+				field->descending ? "DESC" : "ASC");
+			err = DB_ERROR;
+		}
 	}
 
 	return(err);
@@ -1246,7 +1256,7 @@ row_import::match_table_columns(
 		ulint		cfg_col_index;
 
 		col_name = dict_table_get_col_name(
-			m_table, dict_col_get_no(col));
+			m_table, dict_col_get_no(col)).str;
 
 		cfg_col_index = find_col(col_name);
 
@@ -1485,7 +1495,7 @@ row_import::set_root_by_name() UNIV_NOTHROW
 		/* We've already checked that it exists. */
 		ut_a(index != 0);
 
-		index->page = static_cast<uint32_t>(cfg_index->m_page_no);
+		index->page = cfg_index->m_page_no;
 	}
 }
 
@@ -1542,8 +1552,7 @@ row_import::set_root_by_heuristic() UNIV_NOTHROW
 
 			cfg_index[i].m_srv_index = index;
 
-			index->page = static_cast<uint32_t>(
-				cfg_index[i++].m_page_no);
+			index->page = cfg_index[i++].m_page_no;
 		}
 	}
 
@@ -1619,7 +1628,7 @@ dberr_t IndexPurge::next() noexcept
 
 	if (!btr_pcur_is_after_last_on_page(&m_pcur)) {
 		return(DB_SUCCESS);
-	} else if (trx_is_interrupted(m_trx)) {
+	} else if (trx_is_interrupted(m_mtr.trx)) {
 		/* Check after every page because the check
 		is expensive. */
 		return(DB_INTERRUPTED);
@@ -2163,7 +2172,7 @@ dberr_t PageConverter::operator()(buf_block_t* block) UNIV_NOTHROW
   /* If we already had an old page with matching number in the buffer
   pool, evict it now, because we no longer evict the pages on
   DISCARD TABLESPACE. */
-  if (buf_block_t *b= buf_pool.page_fix(block->page.id(), nullptr,
+  if (buf_block_t *b= buf_pool.page_fix(block->page.id(), nullptr, nullptr,
                                         buf_pool_t::FIX_ALSO_FREED))
   {
     ut_ad(!b->page.oldest_modification());
@@ -2224,8 +2233,9 @@ row_import_cleanup(row_prebuilt_t* prebuilt,
                    dberr_t         err,
                    dict_table_t*   fts_table = nullptr)
 {
+	dict_table_t* table = prebuilt->table;
+
 	if (err != DB_SUCCESS) {
-		dict_table_t* table = prebuilt->table;
 		table->file_unreadable = true;
 		if (table->space) {
 			fil_close_tablespace(table->space_id);
@@ -2254,6 +2264,7 @@ row_import_cleanup(row_prebuilt_t* prebuilt,
 
 		if (err == DB_SUCCESS) {
 			reload_fts_table(prebuilt, fts_table);
+			table= prebuilt->table;
 			ib::warn() << "Added system generated FTS_DOC_ID "
 				   "and FTS_DOC_ID_INDEX while importing "
 				   "the tablespace " << prebuilt->table->name;
@@ -2289,7 +2300,25 @@ row_import_cleanup(row_prebuilt_t* prebuilt,
 
 	DBUG_EXECUTE_IF("ib_import_before_checkpoint_crash", DBUG_SUICIDE(););
 
-	return(err);
+	if (err != DB_SUCCESS
+	    || !dict_table_get_first_index(table)->is_gen_clust()) {
+		return err;
+	}
+
+	btr_cur_t cur;
+	mtr_t mtr{prebuilt->trx};
+	mtr.start();
+	err = cur.open_leaf(false, dict_table_get_first_index(table),
+			    BTR_SEARCH_LEAF, &mtr);
+	if (err != DB_SUCCESS) {
+	} else if (const rec_t *rec =
+		   page_rec_get_prev(btr_cur_get_rec(&cur))) {
+		if (page_rec_is_user_rec(rec))
+			table->row_id= mach_read_from_6(rec);
+	}
+	mtr.commit();
+
+	return err;
 }
 
 /** Report error during tablespace import.
@@ -2356,7 +2385,7 @@ row_import_adjust_root_pages_of_secondary_indexes(
 			/* Update the Btree segment headers for index node and
 			leaf nodes in the root page. Set the new space id. */
 
-			err = btr_root_adjust_on_import(index);
+			err = btr_root_adjust_on_import(trx, index);
 		} else {
 			ib::warn() << "Skip adjustment of root pages for"
 				" index " << index->name << ".";
@@ -2425,55 +2454,6 @@ row_import_adjust_root_pages_of_secondary_indexes(
 	}
 
 	return(err);
-}
-
-/*****************************************************************//**
-Ensure that dict_sys.row_id exceeds SELECT MAX(DB_ROW_ID). */
-MY_ATTRIBUTE((nonnull)) static
-void
-row_import_set_sys_max_row_id(
-/*==========================*/
-	row_prebuilt_t*		prebuilt,	/*!< in/out: prebuilt from
-						handler */
-	const dict_table_t*	table)		/*!< in: table to import */
-{
-	const rec_t*		rec;
-	mtr_t			mtr;
-	btr_pcur_t		pcur;
-	row_id_t		row_id	= 0;
-	dict_index_t*		index;
-
-	index = dict_table_get_first_index(table);
-	ut_ad(index->is_primary());
-	ut_ad(dict_index_is_auto_gen_clust(index));
-
-	mtr_start(&mtr);
-
-	mtr_set_log_mode(&mtr, MTR_LOG_NO_REDO);
-
-	if (pcur.open_leaf(false, index, BTR_SEARCH_LEAF, &mtr)
-	    == DB_SUCCESS) {
-		rec = btr_pcur_move_to_prev_on_page(&pcur);
-
-		if (!rec) {
-			/* The table is corrupted. */
-		} else if (page_rec_is_infimum(rec)) {
-			/* The table is empty. */
-		} else if (rec_is_metadata(rec, *index)) {
-			/* The clustered index contains the metadata
-			record only, that is, the table is empty. */
-		} else {
-			row_id = mach_read_from_6(rec);
-		}
-	}
-
-	mtr_commit(&mtr);
-
-	if (row_id) {
-		/* Update the system row id if the imported index row id is
-		greater than the max system row id. */
-		dict_sys.update_row_id(row_id);
-	}
 }
 
 /*****************************************************************//**
@@ -2569,11 +2549,24 @@ row_import_cfg_read_index_fields(
 		field->prefix_len = mach_read_from_4(ptr) & ((1U << 12) - 1);
 		ptr += sizeof(ib_uint32_t);
 
-		field->fixed_len = mach_read_from_4(ptr) & ((1U << 10) - 1);
+		uint32_t fixed_len = mach_read_from_4(ptr);
+
+		field->descending = bool(fixed_len >> 31);
+
+		field->fixed_len = fixed_len & ((1U << 10) - 1);
 		ptr += sizeof(ib_uint32_t);
 
 		/* Include the NUL byte in the length. */
 		ulint	len = mach_read_from_4(ptr);
+
+		if (len == 0 || len > NAME_LEN + 1) {
+			ib_senderrf(
+				thd, IB_LOG_LEVEL_ERROR, ER_IO_READ_ERROR,
+				0UL, strerror(EINVAL),
+				"while reading .cfg field name length.");
+
+			return(DB_CORRUPTION);
+		}
 
 		byte*	name = UT_NEW_ARRAY_NOKEY(byte, len);
 
@@ -2711,7 +2704,7 @@ row_import_read_index_data(
 		/* The NUL byte is included in the name length. */
 		ulint	len = mach_read_from_4(ptr);
 
-		if (len > OS_FILE_MAX_PATH) {
+		if (len == 0 || len > NAME_LEN + 1) {
 			ib_errf(thd, IB_LOG_LEVEL_ERROR,
 				ER_INNODB_INDEX_CORRUPT,
 				"Index name length (" ULINTPF ") is too long, "
@@ -2899,12 +2892,11 @@ row_import_read_columns(
 
 		ulint		len = mach_read_from_4(ptr);
 
-		/* FIXME: What is the maximum column name length? */
-		if (len == 0 || len > 128) {
-			ib_errf(thd, IB_LOG_LEVEL_ERROR,
-				ER_IO_READ_ERROR,
-				"Column name length " ULINTPF ", is invalid",
-				len);
+		if (len == 0 || len > NAME_LEN + 1) {
+			ib_senderrf(
+				thd, IB_LOG_LEVEL_ERROR, ER_IO_READ_ERROR,
+				0UL, strerror(EINVAL),
+				"while reading .cfg column name length.");
 
 			return(DB_CORRUPTION);
 		}
@@ -2970,6 +2962,15 @@ row_import_read_v1(
 
 	ulint	len = mach_read_from_4(value);
 
+	if (len == 0 || len > HOSTNAME_LENGTH + 1) {
+		ib_senderrf(
+			thd, IB_LOG_LEVEL_ERROR, ER_IO_READ_ERROR,
+			0UL, strerror(EINVAL),
+			"while reading .cfg hostname length.");
+
+		return(DB_CORRUPTION);
+	}
+
 	/* NUL byte is part of name length. */
 	cfg->m_hostname = UT_NEW_ARRAY_NOKEY(byte, len);
 
@@ -3011,6 +3012,15 @@ row_import_read_v1(
 	}
 
 	len = mach_read_from_4(value);
+
+	if (len == 0 || len > MAX_FULL_NAME_LEN + 1) {
+		ib_senderrf(
+			thd, IB_LOG_LEVEL_ERROR, ER_IO_READ_ERROR,
+			0UL, strerror(EINVAL),
+			"while reading .cfg table name length.");
+
+		return(DB_CORRUPTION);
+	}
 
 	/* NUL byte is part of name length. */
 	cfg->m_table_name = UT_NEW_ARRAY_NOKEY(byte, len);
@@ -3151,25 +3161,28 @@ row_import_read_meta_data(
 	return(DB_ERROR);
 }
 
-#define BTR_BLOB_HDR_PART_LEN 0 /*!< BLOB part len on this page */
-#define BTR_BLOB_HDR_NEXT_PAGE_NO 4 /*!< next BLOB part page no,
-                                    FIL_NULL if none */
-#define BTR_BLOB_HDR_SIZE 8 /*!< Size of a BLOB part header, in bytes */
-
 /* decrypt and decompress page if needed */
 static dberr_t decrypt_decompress(fil_space_crypt_t *space_crypt,
-                                  size_t space_flags, span<byte> page,
-                                  size_t space_id, byte *page_compress_buf)
+                                  uint32_t space_flags, span<byte> page,
+                                  uint32_t space_id, byte *page_compress_buf,
+                                  byte *tmp_frame)
 {
   auto *data= page.data();
 
   if (space_crypt && space_crypt->should_encrypt())
   {
+    uint page_size= static_cast<uint>(page.size());
+
     if (!buf_page_verify_crypt_checksum(data, space_flags))
       return DB_CORRUPTION;
 
-    if (dberr_t err= fil_space_decrypt(space_id, space_crypt, data,
-                                       page.size(), space_flags, data))
+    dberr_t err=
+      fil_space_decrypt(space_id, space_flags, space_crypt,
+                        tmp_frame, page_size, data);
+
+    memcpy(data, tmp_frame, page_size);
+
+    if (err)
       return err;
   }
 
@@ -3202,13 +3215,11 @@ static dberr_t decrypt_decompress(fil_space_crypt_t *space_crypt,
 
 static size_t get_buf_size()
 {
-  return srv_page_size
-#ifdef HAVE_LZO
-         + LZO1X_1_15_MEM_COMPRESS
-#elif defined HAVE_SNAPPY
-         + snappy_max_compressed_length(srv_page_size)
-#endif
-      ;
+  return srv_page_size + (
+           provider_service_lzo->is_loaded ? LZO1X_1_15_MEM_COMPRESS :
+           provider_service_snappy->is_loaded ? snappy_max_compressed_length(srv_page_size) :
+           0
+         );
 }
 
 /** Add fts index to the table
@@ -3216,7 +3227,7 @@ static size_t get_buf_size()
 static void add_fts_index(dict_table_t *table)
 {
   dict_index_t *fts_index= dict_mem_index_create(
-    table, FTS_DOC_ID_INDEX_NAME, DICT_UNIQUE, 2);
+    table, FTS_DOC_ID_INDEX.str, DICT_UNIQUE, 2);
   fts_index->lock.SRW_LOCK_INIT(index_tree_rw_lock_key);
   fts_index->page= FIL_NULL;
   fts_index->cached= 1;
@@ -3229,10 +3240,6 @@ static void add_fts_index(dict_table_t *table)
   for (ulint i= 0; i < clust_index->n_uniq; i++)
     dict_index_add_col(fts_index, table, clust_index->fields[i].col,
                        clust_index->fields[i].prefix_len);
-#ifdef BTR_CUR_HASH_ADAPT
-  fts_index->search_info= btr_search_info_create(fts_index->heap);
-  fts_index->search_info->ref_count= 0;
-#endif /* BTR_CUR_HASH_ADAPT */
   UT_LIST_ADD_LAST(fts_index->table->indexes, fts_index);
 }
 
@@ -3335,9 +3342,6 @@ static dict_table_t *build_fts_hidden_table(
       new_index->fields[old_index->n_fields].fixed_len= sizeof(doc_id_t);
     }
 
-#ifdef BTR_CUR_HASH_ADAPT
-    new_index->search_info= btr_search_info_create(new_index->heap);
-#endif /* BTR_CUR_HASH_ADAPT */
     UT_LIST_ADD_LAST(new_index->table->indexes, new_index);
     old_index= UT_LIST_GET_NEXT(indexes, old_index);
     if (UT_LIST_GET_LEN(new_table->indexes)
@@ -3394,7 +3398,7 @@ static dberr_t handle_instant_metadata(dict_table_t *table,
   if (!fil_space_t::is_valid_flags(space_flags, true))
   {
     auto cflags= fsp_flags_convert_from_101(space_flags);
-    if (cflags == ULINT_UNDEFINED)
+    if (cflags == UINT32_MAX)
       return invalid_space_flags(space_flags);
     space_flags= static_cast<decltype(space_flags)>(cflags);
   }
@@ -3427,11 +3431,16 @@ static dberr_t handle_instant_metadata(dict_table_t *table,
     return err;
 
   std::unique_ptr<byte[]> page_compress_buf(new byte[get_buf_size()]);
+  std::unique_ptr<byte[], decltype(&aligned_free)> crypt_tmp_frame(
+      static_cast<byte *>(
+          aligned_malloc(physical_size, CPU_LEVEL1_DCACHE_LINESIZE)),
+      &aligned_free);
 
   if (dberr_t err= decrypt_decompress(space_crypt, space_flags,
                                       {page.get(), static_cast<size_t>
                                        (physical_size)},
-                                      space_id, page_compress_buf.get()))
+                                      space_id, page_compress_buf.get(),
+                                      crypt_tmp_frame.get()))
     return err;
 
   if (table->supports_instant())
@@ -3485,7 +3494,8 @@ static dberr_t handle_instant_metadata(dict_table_t *table,
       if (dberr_t err= decrypt_decompress(space_crypt, space_flags,
                                           {page.get(), static_cast<size_t>
                                            (physical_size)}, space_id,
-                                          page_compress_buf.get()))
+                                          page_compress_buf.get(),
+                                          crypt_tmp_frame.get()))
         return err;
     }
 
@@ -3567,7 +3577,8 @@ static dberr_t handle_instant_metadata(dict_table_t *table,
       if (dberr_t err= decrypt_decompress(space_crypt, space_flags,
                                           {second_page.get(),
                                            static_cast<size_t>(physical_size)},
-                                          space_id, page_compress_buf.get()))
+                                          space_id, page_compress_buf.get(),
+                                          crypt_tmp_frame.get()))
         return err;
 
       if (fil_page_get_type(second_page.get()) != FIL_PAGE_TYPE_BLOB ||
@@ -3650,6 +3661,35 @@ static dberr_t handle_instant_metadata(dict_table_t *table,
 }
 
 /**
+Read the contents of a .cfg file.
+@param[in]  filename  Path to the cfg file
+@param[in]  thd       Connection
+@param[out] cfg   Contents of the .cfg file.
+@return DB_SUCCESS or error code. */
+static dberr_t row_import_read_cfg_internal(const char *filename, THD *thd,
+                                            row_import &cfg)
+{
+  FILE *file= fopen(filename, "rb");
+
+  cfg.m_missing= !file;
+
+  if (!file)
+  {
+    char msg[BUFSIZ];
+    snprintf(msg, sizeof(msg),
+             "Error opening '%s', will attempt to import"
+             " without schema verification", filename);
+    ib_senderrf(thd, IB_LOG_LEVEL_WARN, ER_IO_READ_ERROR,
+                (ulong) errno, strerror(errno), msg);
+    return DB_FAIL;
+  }
+
+  dberr_t err= row_import_read_meta_data(file, thd, cfg);
+  fclose(file);
+  return err;
+}
+
+/**
 Read the contents of the <tablename>.cfg file.
 @return DB_SUCCESS or error code. */
 static	MY_ATTRIBUTE((nonnull, warn_unused_result))
@@ -3660,38 +3700,60 @@ row_import_read_cfg(
 	THD*		thd,	/*!< in: session */
 	row_import&	cfg)	/*!< out: contents of the .cfg file */
 {
-	dberr_t		err;
 	char		name[OS_FILE_MAX_PATH];
 
 	cfg.m_table = table;
 
 	srv_get_meta_data_filename(table, name, sizeof(name));
 
-	FILE*	file = fopen(name, "rb");
+	return row_import_read_cfg_internal(name, thd, cfg);
+}
 
-	if (file == NULL) {
-		char	msg[BUFSIZ];
 
-		snprintf(msg, sizeof(msg),
-			 "Error opening '%s', will attempt to import"
-			 " without schema verification", name);
+/** Convert the InnoDB ROW_FORMAT from rec_format_enum to row_type.
+@param[in]  from  ROW_FORMAT as a rec_format_enum
+@return the row_type representation of ROW_FORMAT. */
+static enum row_type from_rec_format(const rec_format_enum from)
+{
+  switch (from) {
+  case REC_FORMAT_COMPACT:
+    return ROW_TYPE_COMPACT;
+  case REC_FORMAT_DYNAMIC:
+    return ROW_TYPE_DYNAMIC;
+  case REC_FORMAT_REDUNDANT:
+    return ROW_TYPE_REDUNDANT;
+  case REC_FORMAT_COMPRESSED:
+    return ROW_TYPE_COMPRESSED;
+  }
 
-		ib_senderrf(
-			thd, IB_LOG_LEVEL_WARN, ER_IO_READ_ERROR,
-			(ulong) errno, strerror(errno), msg);
+  ut_ad("invalid format" == 0);
+  return ROW_TYPE_NOT_USED;
+}
 
-		cfg.m_missing = true;
-
-		err = DB_FAIL;
-	} else {
-
-		cfg.m_missing = false;
-
-		err = row_import_read_meta_data(file, thd, cfg);
-		fclose(file);
-	}
-
-	return(err);
+/**
+Read the row type from a .cfg file.
+@param  dir_path  Path to the data directory containing the .cfg file
+@param  name      Name of the table
+@param  thd       Connection
+@retval ROW_TYPE_COMPACT    for ROW_FORMAT=COMPACT
+@retval ROW_TYPE_DYNAMIC    for ROW_FORMAT=DYNAMIC
+@retval ROW_TYPE_REDUNDANT  for ROW_FORMAT=REDUNDANT
+@retval ROW_TYPE_COMPRESSED for ROW_FORMAT=COMPRESSED
+@retval ROW_TYPE_NOT_USED to signal error */
+static enum row_type get_row_type_from_cfg(const char* dir_path,
+                                           const char* name, THD* thd)
+{
+  char* filename= fil_make_filepath(dir_path,
+                                    table_name_t(const_cast<char*>(name)),
+                                    CFG, dir_path != nullptr);
+  if (!filename)
+    return ROW_TYPE_NOT_USED;
+  row_import cfg;
+  dberr_t err= row_import_read_cfg_internal(filename, thd, cfg);
+  ut_free(filename);
+  if (err == DB_SUCCESS)
+    return from_rec_format(dict_tf_get_rec_format(cfg.m_flags));
+  return ROW_TYPE_NOT_USED;
 }
 
 /** Update the root page numbers and tablespace ID of a table.
@@ -3824,11 +3886,20 @@ row_import_set_discarded(
 	ulint	flags2 = mach_read_from_4(
 		static_cast<byte*>(dfield_get_data(dfield)));
 
+#if defined __GNUC__ && !defined __clang__
+# pragma GCC diagnostic push
+# if __GNUC__ < 12 || defined WITH_UBSAN
+#  pragma GCC diagnostic ignored "-Wconversion"
+# endif
+#endif
 	if (discard->state) {
 		flags2 |= DICT_TF2_DISCARDED;
 	} else {
 		flags2 &= ~DICT_TF2_DISCARDED;
 	}
+#if defined __GNUC__ && !defined __clang__
+# pragma GCC diagnostic pop
+#endif
 
 	mach_write_to_4(reinterpret_cast<byte*>(&discard->flags2), flags2);
 
@@ -3959,6 +4030,7 @@ dberr_t FetchIndexRootPages::run(const fil_iterator_t& iter,
   const bool full_crc32 = fil_space_t::full_crc32(m_space_flags);
   bool skip_checksum_check = false;
   ut_ad(!srv_read_only_mode);
+  ut_ad(!recv_sys.rpo);
 
   if (!page_compress_buf)
     return DB_OUT_OF_MEMORY;
@@ -4009,12 +4081,14 @@ page_corrupted:
     if (!buf_page_verify_crypt_checksum(readptr, m_space_flags))
       goto page_corrupted;
 
-    if (ENCRYPTION_KEY_NOT_ENCRYPTED ==
-        buf_page_get_key_version(readptr, m_space_flags))
-      goto page_corrupted;
+    dberr_t err= fil_space_decrypt(get_space_id(), m_space_flags,
+                                   iter.crypt_data, iter.crypt_tmp_buffer,
+                                   size, readptr);
 
-    if ((err= fil_space_decrypt(get_space_id(), iter.crypt_data, readptr, size,
-                                m_space_flags, readptr)))
+    memcpy_aligned<CPU_LEVEL1_DCACHE_LINESIZE>(readptr, iter.crypt_tmp_buffer,
+                                               size);
+
+    if (err)
       goto func_exit;
   }
 
@@ -4035,31 +4109,47 @@ page_corrupted:
            && buf_page_is_corrupted(false, readptr, m_space_flags))
     goto page_corrupted;
 
-  err= this->operator()(block);
+  /* m_table is null iff we are trying to create a (stub) table, in
+  which case we want to get row format for the table creation. */
+  if (m_table)
+    err= this->operator()(block);
+  else
+    m_row_format= get_row_format(*block);
 func_exit:
   free(page_compress_buf);
   return err;
 }
 
-static dberr_t fil_iterate(
-	const fil_iterator_t&	iter,
-	buf_block_t*		block,
-	AbstractCallback&	callback)
+
+/**
+TODO: This can be made parallel trivially by chunking up the file
+and creating a callback per thread.. Main benefit will be to use
+multiple CPUs for checksums and compressed tables. We have to do
+compressed tables block by block right now. Secondly we need to
+decompress/compress and copy too much of data. These are
+CPU intensive.
+
+Iterate over all the pages in the tablespace.
+@param iter - Tablespace iterator
+@param block - block to use for IO
+@retval DB_SUCCESS or error code */
+dberr_t PageConverter::run(const fil_iterator_t &iter, buf_block_t *block)
+	noexcept
 {
 	os_offset_t		offset;
-	const ulint		size = callback.physical_size();
+	const ulint		size = physical_size();
 	ulint			n_bytes = iter.n_io_buffers * size;
 
 	byte* page_compress_buf= static_cast<byte*>(malloc(get_buf_size()));
 	ut_ad(!srv_read_only_mode);
+	ut_ad(!recv_sys.rpo);
 
 	if (!page_compress_buf) {
 		return DB_OUT_OF_MEMORY;
 	}
 
-	ulint actual_space_id = 0;
-	const bool full_crc32 = fil_space_t::full_crc32(
-		callback.get_space_flags());
+	uint32_t actual_space_id = 0;
+	const bool full_crc32 = fil_space_t::full_crc32(get_space_flags());
 
 	/* TODO: For ROW_FORMAT=COMPRESSED tables we do a lot of useless
 	copying for non-index pages. Unfortunately, it is
@@ -4069,7 +4159,7 @@ static dberr_t fil_iterate(
 	bool		punch_hole = !my_test_if_thinly_provisioned(iter.file);
 
 	for (offset = iter.start; offset < iter.end; offset += n_bytes) {
-		if (callback.is_interrupted()) {
+		if (is_interrupted()) {
 			err = DB_INTERRUPTED;
 			goto func_exit;
 		}
@@ -4129,7 +4219,7 @@ static dberr_t fil_iterate(
 
 			if (page_no != block->page.id().page_no()) {
 page_corrupted:
-				ib::warn() << callback.filename()
+				ib::warn() << filename()
 					   << ": Page " << (offset / size)
 					   << " at offset " << offset
 					   << " looks corrupted.";
@@ -4146,9 +4236,9 @@ page_corrupted:
 			page_compressed =
 				(full_crc32
 				 && fil_space_t::is_compressed(
-					callback.get_space_flags())
+					get_space_flags())
 				 && buf_page_is_compressed(
-					src, callback.get_space_flags()))
+					src, get_space_flags()))
 				|| type == FIL_PAGE_PAGE_COMPRESSED_ENCRYPTED
 				|| type == FIL_PAGE_PAGE_COMPRESSED;
 
@@ -4160,7 +4250,7 @@ page_corrupted:
 			byte* dst = io_buffer + i * size;
 			bool frame_changed = false;
 			uint key_version = buf_page_get_key_version(
-				src, callback.get_space_flags());
+				src, get_space_flags());
 
 			if (!encrypted) {
 			} else if (!key_version) {
@@ -4179,15 +4269,15 @@ page_corrupted:
 				}
 			} else {
 				if (!buf_page_verify_crypt_checksum(
-					src, callback.get_space_flags())) {
+					src, get_space_flags())) {
 					goto page_corrupted;
 				}
 
 				if ((err = fil_space_decrypt(
 					actual_space_id,
+					get_space_flags(),
 					iter.crypt_data, dst,
-					callback.physical_size(),
-					callback.get_space_flags(),
+					physical_size(),
 					src))) {
 					goto func_exit;
 				}
@@ -4205,7 +4295,7 @@ page_corrupted:
 			if (page_compressed) {
 				ulint compress_length = fil_page_decompress(
 					page_compress_buf, dst,
-					callback.get_space_flags());
+					get_space_flags());
 				ut_ad(compress_length != srv_page_size);
 				if (compress_length == 0) {
 					goto page_corrupted;
@@ -4216,11 +4306,11 @@ page_corrupted:
 					   false,
 					   encrypted && !frame_changed
 					   ? dst : src,
-					   callback.get_space_flags())) {
+					   get_space_flags())) {
 				goto page_corrupted;
 			}
 
-			if ((err = callback(block)) != DB_SUCCESS) {
+			if ((err = (*this)(block)) != DB_SUCCESS) {
 				goto func_exit;
 			} else if (!updated) {
 				updated = !!block->page.frame;
@@ -4258,7 +4348,7 @@ page_corrupted:
 			first page (i.e. page 0) is not encrypted or
 			compressed and there is no need to copy frame. */
 			if (encrypted && block->page.id().page_no() != 0) {
-				byte *local_frame = callback.get_frame(block);
+				byte *local_frame = get_frame(block);
 				ut_ad((writeptr + (i * size)) != local_frame);
 				memcpy((writeptr + (i * size)), local_frame, size);
 			}
@@ -4278,7 +4368,7 @@ page_corrupted:
 				if (ulint len = fil_page_compress(
 					    src,
 					    page_compress_buf,
-					    callback.get_space_flags(),
+					    get_space_flags(),
 					    512,/* FIXME: proper block size */
 					    encrypted)) {
 					/* FIXME: remove memcpy() */
@@ -4325,7 +4415,7 @@ page_corrupted:
 				ut_ad(!comp == (size == srv_page_size));
 				ut_ad(!corrupt);
 				mach_write_to_4(dest + (size - 4),
-						ut_crc32(dest, size - 4));
+						my_crc32c(0, dest, size - 4));
 			}
 		}
 
@@ -4358,19 +4448,21 @@ func_exit:
 	return err;
 }
 
-/********************************************************************//**
-Iterate over all the pages in the tablespace.
-@param table - the table definiton in the server
-@param n_io_buffers - number of blocks to read and write together
-@param callback - functor that will do the page updates
+/**
+Iterate over all or some pages in the tablespace.
+@param dir_path      the path to data dir storing the tablespace
+@param name          the table name
+@param n_io_buffers  number of blocks to read and write together
+@param callback      functor that will do the page queries or updates
 @return	DB_SUCCESS or error code */
 static
 dberr_t
 fil_tablespace_iterate(
 /*===================*/
-	dict_table_t*		table,
-	ulint			n_io_buffers,
-	AbstractCallback&	callback)
+	const char *name,
+	ulint n_io_buffers,
+	AbstractCallback &callback,
+	const char *dir_path)
 {
 	dberr_t		err;
 	pfs_os_file_t	file;
@@ -4378,22 +4470,14 @@ fil_tablespace_iterate(
 
 	ut_a(n_io_buffers > 0);
 	ut_ad(!srv_read_only_mode);
+	ut_ad(!recv_sys.rpo);
 
 	DBUG_EXECUTE_IF("ib_import_trigger_corruption_1",
 			return(DB_CORRUPTION););
 
-	/* Make sure the data_dir_path is set. */
-	dict_get_and_save_data_dir_path(table);
-
-	ut_ad(!DICT_TF_HAS_DATA_DIR(table->flags) || table->data_dir_path);
-
-	const char *data_dir_path = DICT_TF_HAS_DATA_DIR(table->flags)
-		? table->data_dir_path : nullptr;
-
-	filepath = fil_make_filepath(data_dir_path,
-				     {table->name.m_name,
-				      strlen(table->name.m_name)},
-				     IBD, data_dir_path != nullptr);
+	table_name_t table_name(const_cast<char*>(name));
+	filepath= fil_make_filepath(dir_path, table_name, IBD,
+				    dir_path != nullptr);
 	if (!filepath) {
 		return(DB_OUT_OF_MEMORY);
 	} else {
@@ -4406,9 +4490,9 @@ fil_tablespace_iterate(
 		if (!success) {
 			/* The following call prints an error message */
 			os_file_get_last_error(true);
-			ib::error() << "Trying to import a tablespace,"
-				" but could not open the tablespace file "
-				    << filepath;
+			sql_print_error("InnoDB: could not open the "
+					"tablespace file %s.\n",
+					filepath);
 			ut_free(filepath);
 			return DB_TABLESPACE_NOT_FOUND;
 		} else {
@@ -4431,7 +4515,14 @@ fil_tablespace_iterate(
 	buf_block_t* block = reinterpret_cast<buf_block_t*>
 		(ut_zalloc_nokey(sizeof *block));
 	block->page.frame = page;
-	block->page.init(buf_page_t::UNFIXED + 1, page_id_t{~0ULL});
+	/* This block is a raw zeroed descriptor built outside the normal
+	buf_pool allocation path, not a real buf_pool slot; it still has to
+	satisfy buf_page_t::invalidate()'s assertion that the caller holds a
+	page latch, which callback.run() below relies on via
+	block->invalidate() (see page_cur_delete_rec()). Initialize and
+	acquire a dummy exclusive latch here, debug-only like the assertion
+	itself, and free it once this block is no longer used as one. */
+	ut_d(block->page.lock.init());
 
 	/* Read the first page and determine the page size. */
 
@@ -4443,9 +4534,12 @@ fil_tablespace_iterate(
 	}
 
 	if (err == DB_SUCCESS) {
-		block->page.id_ = page_id_t(callback.get_space_id(), 0);
-		if (ulint zip_size = callback.get_zip_size()) {
-			page_zip_set_size(&block->page.zip, zip_size);
+		block->page.init(buf_page_t::UNFIXED + 1,
+				 {callback.get_space_id(), 0},
+				 callback.get_zip_ssize());
+		ut_d(block->page.lock.x_lock());
+
+		if (callback.get_zip_ssize()) {
 			/* ROW_FORMAT=COMPRESSED is not optimised for block IO
 			for now. We do the IMPORT page by page. */
 			n_io_buffers = 1;
@@ -4455,7 +4549,8 @@ fil_tablespace_iterate(
 
 		/* read (optional) crypt data */
 		iter.crypt_data = fil_space_read_crypt_data(
-			callback.get_zip_size(), page);
+			page_zip_des_t::zip_size(callback.get_zip_ssize()),
+			page);
 
 		/* If tablespace is encrypted, it needs extra buffers */
 		if (iter.crypt_data && n_io_buffers > 1) {
@@ -4471,19 +4566,23 @@ fil_tablespace_iterate(
 		iter.file_size = file_size;
 		iter.n_io_buffers = n_io_buffers;
 
+		size_t buf_size = (1 + iter.n_io_buffers) * srv_page_size;
+
 		/* Add an extra page for compressed page scratch area. */
 		iter.io_buffer = static_cast<byte*>(
-			aligned_malloc((1 + iter.n_io_buffers)
-				       << srv_page_size_shift, srv_page_size));
+			aligned_malloc(buf_size, srv_page_size));
 
-		iter.crypt_io_buffer = iter.crypt_data
-			? static_cast<byte*>(
-				aligned_malloc((1 + iter.n_io_buffers)
-					       << srv_page_size_shift,
-					       srv_page_size))
-			: NULL;
+		if (iter.crypt_data) {
+			iter.crypt_io_buffer = static_cast<byte *>(
+				aligned_malloc(buf_size, srv_page_size));
+			iter.crypt_tmp_buffer = static_cast<byte *>(
+				aligned_malloc(buf_size, CPU_LEVEL1_DCACHE_LINESIZE));
+		} else {
+			iter.crypt_io_buffer = NULL;
+			iter.crypt_tmp_buffer = NULL;
+		}
 
-		if (block->page.zip.ssize) {
+		if (block->page.zip.ssize()) {
 			ut_ad(iter.n_io_buffers == 1);
 			block->page.frame = iter.io_buffer;
 			block->page.zip.data = block->page.frame
@@ -4496,8 +4595,10 @@ fil_tablespace_iterate(
 			fil_space_destroy_crypt_data(&iter.crypt_data);
 		}
 
+		aligned_free(iter.crypt_tmp_buffer);
 		aligned_free(iter.crypt_io_buffer);
 		aligned_free(iter.io_buffer);
+		ut_d(block->page.lock.x_unlock());
 	}
 
 	if (err == DB_SUCCESS) {
@@ -4513,11 +4614,30 @@ fil_tablespace_iterate(
 
 	os_file_close(file);
 
+	ut_d(block->page.lock.free());
 	aligned_free(page);
 	ut_free(filepath);
 	ut_free(block);
 
 	return(err);
+}
+
+/**
+Iterate over all or some pages in the tablespace.
+@param table         the table definiton in the server
+@param n_io_buffers  number of blocks to read and write together
+@param callback      functor that will do the page queries or updates
+@return DB_SUCCESS or error code */
+static dberr_t fil_tablespace_iterate(dict_table_t *table, ulint n_io_buffers,
+                                      AbstractCallback &callback)
+{
+  /* Make sure the data_dir_path is set. */
+  dict_get_and_save_data_dir_path(table);
+  ut_ad(!DICT_TF_HAS_DATA_DIR(table->flags) || table->data_dir_path);
+  const char *data_dir_path= DICT_TF_HAS_DATA_DIR(table->flags)
+    ? table->data_dir_path : nullptr;
+  return fil_tablespace_iterate(table->name.m_name, n_io_buffers, callback,
+                                data_dir_path);
 }
 
 static void row_import_autoinc(dict_table_t *table, row_prebuilt_t *prebuilt,
@@ -4531,10 +4651,11 @@ static void row_import_autoinc(dict_table_t *table, row_prebuilt_t *prebuilt,
 
   if (autoinc)
   {
-    btr_write_autoinc(dict_table_get_first_index(table), autoinc - 1);
+    btr_write_autoinc(prebuilt->trx,
+                      dict_table_get_first_index(table), autoinc - 1);
   autoinc_set:
     table->autoinc= autoinc;
-    sql_print_information("InnoDB: %`.*s.%`s autoinc value set to " UINT64PF,
+    sql_print_information("InnoDB: %.*sQ.%sQ autoinc value set to " UINT64PF,
                           int(table->name.dblen()), table->name.m_name,
                           table->name.basename(), autoinc);
   }
@@ -4588,7 +4709,7 @@ dberr_t innodb_insert_hidden_fts_col(dict_table_t* table,
                                      trx_t* trx)
 {
   dict_index_t* fts_idx=
-    dict_table_get_index_on_name(table, FTS_DOC_ID_INDEX_NAME);
+    dict_table_get_index_on_name(table, FTS_DOC_ID_INDEX.str);
   if (!fts_idx) return DB_ERROR;
   for (ulint new_i= 0; new_i < table->n_v_cols; new_i++)
   {
@@ -4600,7 +4721,7 @@ dberr_t innodb_insert_hidden_fts_col(dict_table_t* table,
   }
   pars_info_t *info= pars_info_create();
   pars_info_add_ull_literal(info, "id", table->id);
-  dict_hdr_get_new_id(NULL, &fts_idx->id, NULL);
+  dict_hdr_get_new_id(trx, NULL, &fts_idx->id, NULL);
   pars_info_add_ull_literal(info, "idx_id", fts_idx->id);
   pars_info_add_int4_literal(info, "pos", fts_pos);
   pars_info_add_int4_literal(info, "space", fts_idx->table->space_id);
@@ -4621,6 +4742,8 @@ dberr_t innodb_insert_hidden_fts_col(dict_table_t* table,
 		      "END;\n", trx);
 }
 
+PRAGMA_DISABLE_CHECK_STACK_FRAME
+
 /*****************************************************************//**
 Imports a tablespace. The space id in the .ibd file must match the space id
 of the table in the data dictionary.
@@ -4637,8 +4760,9 @@ row_import_for_mysql(
 	trx_t*		trx = prebuilt->trx;
 
 	/* The caller assured that this is not read_only_mode and that no
-	temorary tablespace is being imported. */
+	temporary tablespace is being imported. */
 	ut_ad(!srv_read_only_mode);
+	ut_ad(!recv_sys.rpo);
 	ut_ad(!table->is_temporary());
 
 	ut_ad(table->space_id);
@@ -4648,9 +4772,6 @@ row_import_for_mysql(
 	ut_ad(!table->is_readable());
 	ut_ad(prebuilt->table == table);
 
-	ibuf_delete_for_discarded_space(table->space_id);
-
-#ifdef BTR_CUR_HASH_ADAPT
 	/* On DISCARD TABLESPACE, we did not drop any adaptive hash
 	index entries. If we replaced the discarded tablespace with a
 	smaller one here, there could still be some adaptive hash
@@ -4662,9 +4783,12 @@ row_import_for_mysql(
 	false positives are not tolerated. */
 	for (dict_index_t* index = UT_LIST_GET_FIRST(table->indexes); index;
 	     index = UT_LIST_GET_NEXT(indexes, index)) {
+		/* IMPORT TABLESPACE invalidates old read view snapshots. */
+		index->trx_id = trx->id;
+#ifdef BTR_CUR_HASH_ADAPT
 		index = index->clone_if_needed();
-	}
 #endif /* BTR_CUR_HASH_ADAPT */
+	}
 	UT_LIST_GET_FIRST(table->indexes)->clear_instant_alter();
 
 	/* Assign an undo segment for the transaction, so that the
@@ -4672,9 +4796,9 @@ row_import_for_mysql(
 
 	/* TODO: Do not write any undo log for the IMPORT cleanup. */
 	{
-		mtr_t mtr;
+		mtr_t mtr{trx};
 		mtr.start();
-		trx_undo_assign(trx, &err, &mtr);
+		trx_undo_assign(&mtr, &err);
 		mtr.commit();
 	}
 
@@ -4858,12 +4982,6 @@ import_error:
 
 	ut_free(filepath);
 
-	if (err == DB_SUCCESS) {
-		err = ibuf_check_bitmap_on_import(trx, table->space);
-	}
-
-	DBUG_EXECUTE_IF("ib_import_check_bitmap_failure", err = DB_CORRUPTION;);
-
 	if (err != DB_SUCCESS) {
 		return row_import_cleanup(prebuilt, err);
 	}
@@ -4880,7 +4998,7 @@ import_error:
 	/* Update the Btree segment headers for index node and
 	leaf nodes in the root page. Set the new space id. */
 
-	err = btr_root_adjust_on_import(index);
+	err = btr_root_adjust_on_import(trx, index);
 
 	DBUG_EXECUTE_IF("ib_import_cluster_root_adjust_failure",
 			err = DB_CORRUPTION;);
@@ -4921,13 +5039,6 @@ import_error:
 		goto import_error;
 	}
 
-	/* Ensure that the next available DB_ROW_ID is not smaller than
-	any DB_ROW_ID stored in the table. */
-
-	if (prebuilt->clust_index_was_generated) {
-		row_import_set_sys_max_row_id(prebuilt, table);
-	}
-
 	ib::info() << "Phase III - Flush changes to disk";
 
 	/* Ensure that all pages dirtied during the IMPORT make it to disk.
@@ -4946,6 +5057,9 @@ import_error:
 	}
 
 	ib::info() << "Phase IV - Flush complete";
+	log_sys.latch.wr_lock();
+	table->space->create_lsn = log_sys.get_lsn();
+	log_sys.latch.wr_unlock();
 	table->space->set_imported();
 
 	err = lock_sys_tables(trx);
@@ -4960,7 +5074,7 @@ import_error:
 	if (prebuilt->table != table) {
 		/* Add fts_doc_id and fts_doc_idx in data dictionary */
 		err = innodb_insert_hidden_fts_col(
-			table, cfg.find_col(FTS_DOC_ID_COL_NAME), trx);
+			table, cfg.find_col(FTS_DOC_ID.str), trx);
                 DBUG_EXECUTE_IF("ib_import_fts_error",
 				err= DB_DUPLICATE_KEY;);
 		if (err != DB_SUCCESS) {
@@ -4988,4 +5102,61 @@ import_error:
 	row_import_autoinc(table, prebuilt, autoinc);
 
 	return row_import_cleanup(prebuilt, err, table);
+}
+
+PRAGMA_REENABLE_CHECK_STACK_FRAME
+
+/** Prepare the create info to create a new stub table for import.
+@param thd          Connection
+@param name         Table name, format: "db/table_name".
+@param create_info  The create info for creating a stub.
+@return ER_ error code
+@retval 0 on success */
+int prepare_create_stub_for_import(THD *thd, const char *name,
+                                   HA_CREATE_INFO& create_info)
+{
+  DBUG_ENTER("prepare_create_stub_for_import");
+  FetchIndexRootPages fetchIndexRootPages;
+  if (fil_tablespace_iterate(name, IO_BUFFER_SIZE(srv_page_size),
+                             fetchIndexRootPages, fil_path_to_mysql_datadir)
+      != DB_SUCCESS)
+  {
+    const char *ibd_path= fil_make_filepath(
+      fil_path_to_mysql_datadir, table_name_t(const_cast<char*>(name)), IBD,
+      true);
+    if (!ibd_path)
+      return(ER_ENGINE_OUT_OF_MEMORY);
+    sql_print_error("InnoDB: failed to get row format from %s.\n",
+                    ibd_path);
+    DBUG_RETURN(ER_INNODB_IMPORT_ERROR);
+  }
+  create_info.init();
+  /* get the row format from ibd. */
+  create_info.row_type= fetchIndexRootPages.m_row_format;
+  /* if .cfg exists, get the row format from cfg, and compare with
+  ibd, report error if different, except when cfg reports
+  compact/dynamic and ibd reports not_used (indicating either compact
+  or dynamic but not sure) */
+  const enum row_type row_type_from_cfg=
+    get_row_type_from_cfg(fil_path_to_mysql_datadir, name, thd);
+  if (row_type_from_cfg != ROW_TYPE_NOT_USED)
+  {
+    /* if ibd reports not_used but cfg reports compact or dynamic, go
+    with cfg. */
+    if (create_info.row_type != row_type_from_cfg &&
+        !((row_type_from_cfg == ROW_TYPE_COMPACT ||
+           row_type_from_cfg == ROW_TYPE_DYNAMIC) &&
+          create_info.row_type == ROW_TYPE_NOT_USED))
+    {
+      sql_print_error(
+        "InnoDB: cfg and ibd disagree on row format for table %s.\n",
+        name);
+      DBUG_RETURN(ER_INNODB_IMPORT_ERROR);
+    }
+    else
+      create_info.row_type= row_type_from_cfg;
+  }
+  else if (create_info.row_type == ROW_TYPE_NOT_USED)
+    create_info.row_type= ROW_TYPE_DYNAMIC;
+  DBUG_RETURN(0);
 }

@@ -1,8 +1,20 @@
 #
-# For tests that need a lot of stack - they likely won't work under ASAN
+# For tests that need a lot of stack
 #
-source include/not_asan.inc;
+# Both ASAN and UBSAN have extended stacks sizes
+# making writing tests that depend on reaching
+# the depth hard.
+#
+source include/have_sequence.inc;
 source include/not_embedded.inc;
+# MSAN with debug exceeds the stack early.
+source include/not_msan_with_debug.inc;
+if (`select count(*) from information_schema.system_variables
+     where variable_name='have_sanitizer'
+     and global_value REGEXP '(A|UB)SAN'`)
+{
+--skip Cannot be run in UBSAN/ASAN (stack size predictability)
+}
 
 #
 # Bug#10100 function (and stored procedure?) recursivity problem
@@ -161,3 +173,120 @@ SELECT ExtractValue('<a/>', REPEAT('(', 100000));
 SELECT ExtractValue('<a/>', REPEAT('/n', 100000));
 
 --echo # End of 10.6 tests
+
+--echo #
+--echo # MDEV-41622 INSERT crashes on deeply nested GeometryCollection
+--echo #
+set @g=concat(0x00000000, 0x0107000000, repeat(0x010000000107000000, 400000), 0x00000000);
+create table t1 (g geometry);
+create table t2 (g polygon);
+--disable_result_log
+--error ER_STACK_OVERRUN_NEED_MORE
+insert t1 values (@g);
+--error ER_STACK_OVERRUN_NEED_MORE
+insert t2 values (@g);
+--error ER_STACK_OVERRUN_NEED_MORE
+select st_astext(@g);
+--error ER_STACK_OVERRUN_NEED_MORE
+select st_asgeojson(@g);
+--error ER_STACK_OVERRUN_NEED_MORE
+select st_envelope(@g);
+--error ER_STACK_OVERRUN_NEED_MORE
+select st_area(@g);
+--error ER_STACK_OVERRUN_NEED_MORE
+select st_length(@g);
+--error ER_STACK_OVERRUN_NEED_MORE
+select st_dimension(@g);
+--error ER_STACK_OVERRUN_NEED_MORE
+select st_boundary(@g);
+--enable_result_log
+drop table t1, t2;
+
+--echo #
+--echo # MDEV-41804 deeply nested ROWs crash
+--echo #
+let $n=4000;
+--disable_result_log
+--error ER_STACK_OVERRUN_NEED_MORE
+evalp select $(repeat("row(1,", $n)) 1 $(repeat(")", $n));
+--enable_result_log
+select 1;
+
+--echo #
+--echo # MDEV-40847 Server crash on EXPLAIN EXTENDED or CREATE VIEW of a deeply nested JSON_TABLE
+--echo #
+let $n=5000;
+--disable_result_log
+--error ER_STACK_OVERRUN_NEED_MORE
+evalp explain extended select * from json_table('[{}]', '\$[*]' columns ($(repeat("nested path '\$' columns (", $n)) a int path '\$.a' $(repeat(")", $n)))) jt;
+--enable_result_log
+--replace_regex /overrun:  [0-9]* bytes used of a [0-9]* byte stack, and [0-9]* bytes needed/overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed/
+show warnings;
+create view v1 as select 1;
+--disable_result_log
+--error ER_STACK_OVERRUN_NEED_MORE
+evalp create or replace view v1 as select * from json_table('[{}]', '\$[*]' columns ($(repeat("nested path '\$' columns (", $n)) a int path '\$.a' $(repeat(")", $n)))) jt;
+--enable_result_log
+select * from v1;
+drop view v1;
+
+--echo # End of 10.11 tests
+
+--echo #
+--echo # MDEV-39813 ST_GeomFromGeoJSON does not control recursion depth
+--echo #
+
+set @len = 3000;
+--disable_result_log
+--error ER_STACK_OVERRUN_NEED_MORE
+SELECT ST_GeomFromGeoJSON(
+  concat(
+    repeat('{"type":"GeometryCollection", "geometries":[', @len),
+    '{"type":"Point","coordinates":[0,0]}',
+    repeat(']}', @len)
+  )) as exp;
+--enable_result_log
+
+--echo #
+--echo # MDEV-41630 ST_IsValid crashes on polygons with many rings
+--echo #
+SET SESSION group_concat_max_len = 200000000;
+
+SET @rings = (SELECT GROUP_CONCAT(
+  CONCAT('(', seq, ' 0,', seq+1, ' 0,', seq+1, ' 1,', seq, ' 1,', seq, ' 0)')
+  SEPARATOR ','
+) FROM seq_1_to_100000);
+
+SET @g = ST_GeomFromText(CONCAT('POLYGON(', @rings, ')'));
+
+SELECT ST_IsValid(@g);
+
+--echo #
+--echo # MDEV-40826 Server Crash in JSON_SCHEMA_VALID on a Deeply Nested Schema
+--echo #
+
+# Validating "items" takes more stack per nesting level than parsing
+# the schema. The depth, scaled by thread_stack, is past what validation
+# fits in the stack, but short of where parsing the schema overruns it.
+let $stack= `select @@thread_stack`;
+let $depth= $(($stack / 450));
+--replace_regex /overrun:  [0-9]* bytes used of a [0-9]* byte stack, and [0-9]* bytes needed/overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed/
+--error ER_STACK_OVERRUN_NEED_MORE
+evalp SELECT JSON_SCHEMA_VALID('$(repeat('{"items":', $depth)){}$(repeat('}', $depth))', '$(repeat('[', $depth))$(repeat(']', $depth))');
+
+--echo #
+--echo # MDEV-42048 stack overrun on normalizing deeply nested json
+--echo #
+set @inner = concat(repeat('{"a":', 7500), '1', repeat('}', 7500));
+set @json = concat('{"a":', @inner, ',"a":', @inner, '}');
+--replace_regex /overrun:  [0-9]* bytes used of a [0-9]* byte stack, and [0-9]* bytes needed/overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed/
+--error ER_STACK_OVERRUN_NEED_MORE
+select json_normalize(@json);
+
+set @inner = concat(repeat('[1,', 7500), '2', repeat(']', 7500));
+set @json = concat('{"a":', @inner, ',"a":', @inner, '}');
+--replace_regex /overrun:  [0-9]* bytes used of a [0-9]* byte stack, and [0-9]* bytes needed/overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed/
+--error ER_STACK_OVERRUN_NEED_MORE
+select json_normalize(@json);
+
+--echo # End of 12.3 tests

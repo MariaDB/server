@@ -13,11 +13,9 @@
 -- along with this program; if not, write to the Free Software
 -- Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-DROP PROCEDURE IF EXISTS ps_trace_statement_digest;
-
 DELIMITER $$
 
-CREATE DEFINER='mariadb.sys'@'localhost' PROCEDURE ps_trace_statement_digest (
+CREATE OR REPLACE DEFINER='mariadb.sys'@'localhost' PROCEDURE ps_trace_statement_digest (
         IN in_digest VARCHAR(32),
         IN in_runtime INT, 
         IN in_interval DECIMAL(2,2),
@@ -33,7 +31,7 @@ CREATE DEFINER='mariadb.sys'@'localhost' PROCEDURE ps_trace_statement_digest (
 
              When finding a statement of interest within the 
              performance_schema.events_statements_summary_by_digest table, feed
-             the DIGEST MD5 value in to this procedure, set how long to poll for, 
+             the DIGEST hash value in to this procedure, set how long to poll for, 
              and at what interval to poll, and it will generate a report of all 
              statistics tracked within Performance Schema for that digest for the
              interval.
@@ -155,8 +153,10 @@ BEGIN
     DECLARE v_runtime INT DEFAULT 0;
     DECLARE v_start INT DEFAULT 0;
     DECLARE v_found_stmts INT;
+    -- Not @log_bin: the sys procedures called below overwrite it
+    DECLARE v_log_bin BOOLEAN;
 
-    SET @log_bin := @@sql_log_bin;
+    SET v_log_bin = @@sql_log_bin;
     SET sql_log_bin = 0;
 
     -- Do not track the current thread, it will kill the stack
@@ -240,8 +240,8 @@ BEGIN
     SELECT "SUMMARY STATISTICS";
 
     SELECT COUNT(*) executions,
-           sys.format_time(SUM(timer_wait)) AS exec_time,
-           sys.format_time(SUM(lock_time)) AS lock_time,
+           format_pico_time(SUM(timer_wait)) AS exec_time,
+           format_pico_time(SUM(lock_time)) AS lock_time,
            SUM(rows_sent) AS rows_sent,
            SUM(rows_affected) AS rows_affected,
            SUM(rows_examined) AS rows_examined,
@@ -251,7 +251,7 @@ BEGIN
 
     SELECT event_name,
            COUNT(*) as count,
-           sys.format_time(SUM(timer_wait)) as latency
+           format_pico_time(SUM(timer_wait)) as latency
       FROM stmt_stages
      GROUP BY event_name
      ORDER BY SUM(timer_wait) DESC;
@@ -259,8 +259,8 @@ BEGIN
     SELECT "LONGEST RUNNING STATEMENT";
 
     SELECT thread_id,
-           sys.format_time(timer_wait) AS exec_time,
-           sys.format_time(lock_time) AS lock_time,
+           format_pico_time(timer_wait) AS exec_time,
+           format_pico_time(lock_time) AS lock_time,
            rows_sent,
            rows_affected,
            rows_examined,
@@ -279,7 +279,7 @@ BEGIN
 
     IF (@sql_id IS NOT NULL) THEN
         SELECT event_name,
-               sys.format_time(timer_wait) as latency
+               format_pico_time(timer_wait) as latency
           FROM stmt_stages
          WHERE stmt_id = @sql_id
          ORDER BY event_id;
@@ -318,7 +318,7 @@ BEGIN
         CALL sys.ps_setup_enable_thread(CONNECTION_ID());
     END IF;
 
-    SET sql_log_bin = @log_bin;
+    SET sql_log_bin = v_log_bin;
 END$$
 
 DELIMITER ;

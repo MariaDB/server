@@ -8,6 +8,7 @@
 # [--let $binlog_start= <POSITION> ]
 # [--let $binlog_limit= 1, 3 ]
 # [--let $skip_checkpoint_events= 1]
+# [--let $skip_tablemap_events= 1]
 # --source include/show_binlog_events.inc
 #
 # Parameters:
@@ -20,7 +21,7 @@
 #
 #   $binlog_start
 #     Position for the 'FROM' clause of SHOW BINLOG EVENTS. If none
-#     given, starts right after the  Binlog_checkpoint_log_even.
+#     given, starts right after the  Binlog_checkpoint_log_event.
 #
 #   $binlog_limit
 #     Limit for the 'LIMIT' clause of SHOW BINLOG EVENTS, i.e.:

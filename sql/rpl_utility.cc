@@ -1,5 +1,6 @@
 /* Copyright (c) 2006, 2013, Oracle and/or its affiliates.
    Copyright (c) 2011, 2013, Monty Program Ab
+   Copyright (c) 2026, MariaDB plc
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -28,7 +29,8 @@
   This function returns the field size in raw bytes based on the type
   and the encoded field data from the master's raw data.
 */
-uint32 table_def::calc_field_size(uint col, uchar *master_data) const
+uint32 table_def::calc_field_size(uint col, uchar *master_data,
+                                  size_t available) const
 {
   uint32 length= 0;
 
@@ -61,6 +63,8 @@ uint32 table_def::calc_field_size(uint col, uchar *master_data) const
         because this field has the actual lengh stored in the first
         byte.
       */
+      if (unlikely(available < 1))
+        return (uint32) (available + 1);
       length= (uint) *master_data + 1;
       DBUG_ASSERT(length != 0);
     }
@@ -128,6 +132,8 @@ uint32 table_def::calc_field_size(uint col, uchar *master_data) const
   case MYSQL_TYPE_VARCHAR_COMPRESSED:
   {
     length= m_field_metadata[col] > 255 ? 2 : 1; // c&p of Field_varstring::data_length()
+    if (unlikely(available < length))
+      return (uint32) (available + 1);
     length+= length == 1 ? (uint32) *master_data : uint2korr(master_data);
     break;
   }
@@ -144,6 +150,8 @@ uint32 table_def::calc_field_size(uint col, uchar *master_data) const
       packlength using the internal 'table' pointer) and replication
       is using a fixed format for storing data in the binlog.
     */
+    if (unlikely(available < m_field_metadata[col]))
+      return (uint32) (available + 1);
     switch (m_field_metadata[col]) {
     case 1:
       length= *master_data;
@@ -173,26 +181,71 @@ uint32 table_def::calc_field_size(uint col, uchar *master_data) const
 
 PSI_memory_key key_memory_table_def_memory;
 
+uint table_def::field_metadata_length(uint binlog_type)
+{
+  switch (static_cast<enum_field_types>(binlog_type)) {
+  case MYSQL_TYPE_TINY_BLOB:
+  case MYSQL_TYPE_BLOB:
+  case MYSQL_TYPE_BLOB_COMPRESSED:
+  case MYSQL_TYPE_MEDIUM_BLOB:
+  case MYSQL_TYPE_LONG_BLOB:
+  case MYSQL_TYPE_DOUBLE:
+  case MYSQL_TYPE_FLOAT:
+  case MYSQL_TYPE_GEOMETRY:
+  case MYSQL_TYPE_TIME2:
+  case MYSQL_TYPE_DATETIME2:
+  case MYSQL_TYPE_TIMESTAMP2:
+    return 1;
+  case MYSQL_TYPE_SET:
+  case MYSQL_TYPE_ENUM:
+  case MYSQL_TYPE_STRING:
+  case MYSQL_TYPE_BIT:
+  case MYSQL_TYPE_VARCHAR:
+  case MYSQL_TYPE_VARCHAR_COMPRESSED:
+  case MYSQL_TYPE_NEWDECIMAL:
+    return 2;
+  default:
+    return 0;
+  }
+}
+
 table_def::table_def(unsigned char *types, ulong size,
                      uchar *field_metadata, int metadata_size,
-                     uchar *null_bitmap, uint16 flags)
-  : m_size(size), m_type(0), m_field_metadata_size(metadata_size),
-    m_field_metadata(0), m_null_bits(0), m_flags(flags),
+                     uchar *null_bitmap, uint16 flags,
+                     const uchar *optional_metadata_str,
+                     uint optional_metadata_len)
+  : m_type(0), m_size(size), m_field_metadata_size(metadata_size),
+    m_field_metadata(0), m_flags(flags), m_null_bits(0),
     m_memory(NULL)
 {
-  m_memory= (uchar *)my_multi_malloc(key_memory_table_def_memory, MYF(MY_WME),
-                                     &m_type, size,
-                                     &m_field_metadata,
-                                     size * sizeof(uint16),
-                                     &m_null_bits, (size + 7) / 8,
-                                     NULL);
+  m_memory= (uchar *)
+    my_multi_malloc(key_memory_table_def_memory, MYF(MY_WME),
+                    &m_type, size,
+                    &m_field_metadata,
+                    size * sizeof(uint16),
+                    &m_null_bits, (size + 7) / 8,
+                    &optional_metadata.str,
+                    optional_metadata_len,
+                    &master_to_slave_map,
+                    m_size * sizeof(*master_to_slave_map),
+                    &master_to_slave_error,
+                    m_size * sizeof(*master_to_slave_error),
+                    &master_column_name,
+                    m_size * sizeof(uchar*),
+                    NULL);
 
   bzero(m_field_metadata, size * sizeof(uint16));
+  bzero(master_to_slave_error, m_size * sizeof(*master_to_slave_error));
+  bzero(master_column_name, m_size * sizeof(uchar*));
 
   if (m_type)
     memcpy(m_type, types, size);
   else
     m_size= 0;
+  if ((optional_metadata.length= optional_metadata_len))
+    memcpy((char*) optional_metadata.str, optional_metadata_str,
+           optional_metadata_len);
+
   /*
     Extract the data from the table map into the field metadata array
     iff there is field metadata. The variable metadata_size will be
@@ -291,12 +344,12 @@ table_def::~table_def()
 
    @notes
     event_buf will have same values on return. However during the process of
-    caluclating the checksum, it's temporary changed. Because of this the
+    calculating the checksum, it's temporary changed. Because of this the
     event_buf argument is not a pointer to const.
 
 */
-bool event_checksum_test(uchar *event_buf, ulong event_len,
-                         enum enum_binlog_checksum_alg alg)
+bool event_checksum_test(uchar *event_buf, size_t event_len,
+                         enum_binlog_checksum_alg alg)
 {
   bool res= FALSE;
   uint16 flags= 0; // to store in FD's buffer flags orig value
@@ -338,7 +391,7 @@ bool event_checksum_test(uchar *event_buf, ulong event_len,
       DBUG_ASSERT(event_buf[EVENT_TYPE_OFFSET] == FORMAT_DESCRIPTION_EVENT);
       event_buf[FLAGS_OFFSET]= (uchar) flags;
     }
-    res= DBUG_EVALUATE_IF("simulate_checksum_test_failure", TRUE, computed != incoming);
+    res= (DBUG_IF("simulate_checksum_test_failure") || computed != incoming);
   }
   return res;
 }

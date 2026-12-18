@@ -1,5 +1,8 @@
 --source include/have_innodb.inc
 
+--source include/test_db_charset_latin1.inc
+
+
 #
 # Bug 10838
 # Insert causes warnings for no default values and corrupts tables
@@ -287,7 +290,7 @@ drop table t1;
 
 create table t1 (a int);
 insert into t1 values(-1);
-alter table t1 add b int default 1, add c int default -1, add d int default (1+1), add e timestamp;
+alter table t1 add b int default 1, add c int default -1, add d int default (1+1), add e timestamp not null default now();
 select a,b,c,d,e from t1;
 insert into t1 values(10,10,10,10,0);
 alter table t1 add f int default (1+1+1) null, add g int default (1+1+1+1) not null,add h int default (2+2+2+2);
@@ -313,11 +316,11 @@ drop table t1;
 create table t1 (a int);
 --error ER_EXPRESSION_REFERS_TO_UNINIT_FIELD
 create or replace table t1 (a int default b, b int default a);
---error ER_NO_SUCH_TABLE
 show create table t1;
+drop table t1;
 
 --echo #
---echo # Refering to other columns
+--echo # Referring to other columns
 --echo #
 
 create or replace table t1 (a int default 1, b int default a);
@@ -338,11 +341,11 @@ create or replace table t1 (a int default b, b int default (1+1));
 --error ER_EXPRESSION_REFERS_TO_UNINIT_FIELD
 create or replace table t1 (a int default 1, b int as (c), c int as (a+1));
 --error ER_EXPRESSION_REFERS_TO_UNINIT_FIELD
-CREATE TABLE t1 (a INT DEFAULT (DEFAULT(a)));
+CREATE OR REPLACE TABLE t1 (a INT DEFAULT (DEFAULT(a)));
 --error ER_EXPRESSION_REFERS_TO_UNINIT_FIELD
-CREATE TABLE t1 (a INT DEFAULT(DEFAULT(b)), b INT DEFAULT(DEFAULT(a)));
+CREATE OR REPLACE TABLE t1 (a INT DEFAULT(DEFAULT(b)), b INT DEFAULT(DEFAULT(a)));
 --error ER_EXPRESSION_REFERS_TO_UNINIT_FIELD
-CREATE TABLE t1 (a INT DEFAULT(DEFAULT(b)) NOT NULL, b INT DEFAULT(DEFAULT(a)) NOT NULL);
+CREATE OR REPLACE TABLE t1 (a INT DEFAULT(DEFAULT(b)) NOT NULL, b INT DEFAULT(DEFAULT(a)) NOT NULL);
 
 --echo #
 --echo # Allow defaults to refer to not default fields
@@ -1920,7 +1923,7 @@ INSERT INTO t2 VALUES (1),(2),(3),(2);
 INSERT INTO t1 SELECT a FROM t2 ON DUPLICATE KEY UPDATE a=DEFAULT;
 SELECT * FROM t1 order by a;
 truncate table t1;
-# efectively it is DEFALT
+# effectively it is DEFAULT
 INSERT INTO t1 SELECT a FROM t2 ON DUPLICATE KEY UPDATE a=IGNORE;
 SELECT * FROM t1 order by a;
 DROP TABLE t1,t2;
@@ -1946,7 +1949,7 @@ select * from t1 order by a;
 drop table t1;
 
 --echo #
---echo # DEVAULT & PS adoption
+--echo # DEFAULT & PS adoption
 --echo #
 
 
@@ -2193,3 +2196,5 @@ execute stmt using default;
 drop table t1;
 
 --echo # End of 10.6 test
+
+--source include/test_db_charset_restore.inc

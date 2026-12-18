@@ -13,10 +13,8 @@
 -- along with this program; if not, write to the Free Software
 -- Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA
 
-DROP PROCEDURE IF EXISTS ps_trace_thread;
-
 DELIMITER $$
-CREATE DEFINER='mariadb.sys'@'localhost' PROCEDURE ps_trace_thread (
+CREATE OR REPLACE DEFINER='mariadb.sys'@'localhost' PROCEDURE ps_trace_thread (
         IN in_thread_id BIGINT UNSIGNED,
         IN in_outfile VARCHAR(255),
         IN in_max_runtime DECIMAL(20,2),
@@ -112,11 +110,13 @@ BEGIN
     DECLARE v_min_event_id bigint unsigned DEFAULT 0;
     DECLARE v_this_thread_enabed ENUM('YES', 'NO');
     DECLARE v_event longtext;
+    -- Not @log_bin: the sys procedures called below overwrite it
+    DECLARE v_log_bin bool;
     DECLARE c_stack CURSOR FOR
         SELECT CONCAT(IF(nesting_event_id IS NOT NULL, CONCAT(nesting_event_id, ' -> '), ''), 
                     event_id, '; ', event_id, ' [label="',
                     -- Convert from picoseconds to microseconds
-                    '(', sys.format_time(timer_wait), ') ',
+                    '(', format_pico_time(timer_wait), ') ',
                     IF (event_name NOT LIKE 'wait/io%', 
                         SUBSTRING_INDEX(event_name, '/', -2), 
                         IF (event_name NOT LIKE 'wait/io/file%' OR event_name NOT LIKE 'wait/io/socket%',
@@ -151,7 +151,7 @@ BEGIN
                                        ELSE
                                          -- Use long query time from the server to
                                          -- flag long running statements in red
-                                         IF((timer_wait/1000000000000) > @@long_query_time, 
+                                         IF((timer_wait/1000000000000) > @@log_slow_query_time,
                                             ' style=filled, color=red', 
                                             ' style=filled, color=lightblue')
                                   END
@@ -170,7 +170,7 @@ BEGIN
                      CONCAT(sql_text, '\\n',
                             'errors: ', errors, '\\n',
                             'warnings: ', warnings, '\\n',
-                            'lock time: ', sys.format_time(lock_time),'\\n',
+                            'lock time: ', format_pico_time(lock_time),'\\n',
                             'rows affected: ', rows_affected, '\\n',
                             'rows sent: ', rows_sent, '\\n',
                             'rows examined: ', rows_examined, '\\n',
@@ -219,7 +219,7 @@ BEGIN
        ORDER BY event_id;
     DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_done = TRUE;
 
-    SET @log_bin := @@sql_log_bin;
+    SET v_log_bin = @@sql_log_bin;
     SET sql_log_bin = 0;
 
     -- Do not track the current thread, it will kill the stack
@@ -315,7 +315,7 @@ BEGIN
         CALL sys.ps_setup_enable_thread(CONNECTION_ID());
     END IF;
 
-    SET sql_log_bin = @log_bin;
+    SET sql_log_bin = v_log_bin;
 END$$
 
 DELIMITER ;

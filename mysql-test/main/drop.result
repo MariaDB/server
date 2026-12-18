@@ -93,7 +93,6 @@ unlock tables;
 connection addconroot1;
 connection addconroot2;
 disconnect addconroot2;
-connection addconroot1;
 disconnect addconroot1;
 connection default;
 create table t1 (a int);
@@ -164,7 +163,7 @@ show create table `#mysql50#abc``def`;
 Table	Create Table
 #mysql50#abc`def	CREATE TABLE `#mysql50#abc``def` (
   `id` int(11) DEFAULT NULL
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 use test;
 drop database mysqltestbug26703;
 # End of 5.1 tests

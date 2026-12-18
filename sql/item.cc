@@ -15,10 +15,6 @@
    along with this program; if not, write to the Free Software
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
-
-#ifdef USE_PRAGMA_IMPLEMENTATION
-#pragma implementation				// gcc: Class implementation
-#endif
 #include "mariadb.h"                          /* NO_EMBEDDED_ACCESS_CHECKS */
 #include "sql_priv.h"
 #include <mysql.h>
@@ -43,6 +39,7 @@
                                        // RESOLVED_AGAINST_ALIAS, ...
 #include "sql_expression_cache.h"
 #include "sql_lex.h"                   // empty_clex_str
+#include "my_json_writer.h"            // for dbug_print_opt_trace()
 
 const String my_null_string("NULL", 4, default_charset_info);
 const String my_default_string("DEFAULT", 7, default_charset_info);
@@ -57,8 +54,8 @@ const char *item_empty_name="";
 const char *item_used_name= "\0";
 
 static int save_field_in_field(Field *, bool *, Field *, bool);
-const Item_bool_static Item_false("FALSE", 0);
-const Item_bool_static Item_true("TRUE", 1);
+Item_bool_static *Item_false;
+Item_bool_static *Item_true;
 
 /**
   Compare two Items for List<Item>::add_unique()
@@ -157,7 +154,7 @@ longlong Item::val_time_packed_result(THD *thd)
   For the items which don't have its own fast val_str_ascii()
   implementation we provide a generic slower version,
   which converts from the Item character set to ASCII.
-  For better performance conversion happens only in 
+  For better performance conversion happens only in
   case of a "tricky" Item character set (e.g. UCS2).
   Normally conversion does not happen.
 */
@@ -235,6 +232,22 @@ String *Item::val_string_from_int(String *str)
     return 0;
   str->set_int(nr, unsigned_flag, &my_charset_numeric);
   return str;
+}
+
+
+bool Item::val_bool_from_str()
+{
+  StringBuffer<STRING_BUFFER_USUAL_SIZE> buffer;
+  String *str= val_str(&buffer);
+  DBUG_ASSERT((str == nullptr) == null_value);
+  if (!str)
+    return false;
+  THD *thd= current_thd;
+  double res= Converter_strntod_with_warn(thd, Warn_filter_all(),
+                                          "BOOLEAN",
+                                          str->charset(),
+                                          str->ptr(), str->length()).result();
+  return res != 0e0;
 }
 
 
@@ -416,7 +429,7 @@ int Item::save_str_value_in_field(Field *field, String *result)
 
 
 Item::Item(THD *thd):
-  name(null_clex_str), orig_name(0), is_expensive_cache(-1)
+  name(null_clex_str), orig_name(null_clex_str), is_expensive_cache(-1)
 {
   DBUG_ASSERT(thd);
   base_flags= item_base_t::FIXED;
@@ -437,11 +450,12 @@ Item::Item(THD *thd):
   */
   if (thd->lex->current_select)
   {
-    enum_parsing_place place= 
+    enum_parsing_place place=
       thd->lex->current_select->parsing_place;
     if (place == SELECT_LIST || place == IN_HAVING)
       thd->lex->current_select->select_n_having_items++;
   }
+  is_old_value_reference= false;
 }
 
 /*
@@ -449,14 +463,15 @@ Item::Item(THD *thd):
 */
 
 Item::Item():
-  name(null_clex_str), orig_name(0), is_expensive_cache(-1)
+  name(null_clex_str), orig_name(null_clex_str), is_expensive_cache(-1)
 {
-  DBUG_ASSERT(my_progname == NULL); // before main()
+  DBUG_ASSERT(!mysqld_server_started);          // Created early
   base_flags= item_base_t::FIXED;
   with_flags= item_with_t::NONE;
   null_value= 0;
   marker= MARKER_UNUSED;
   join_tab_idx= MAX_TABLES;
+  is_old_value_reference= false;
 }
 
 
@@ -490,6 +505,7 @@ Item::Item(THD *thd, Item *item):
 {
   next= thd->free_list;				// Put in free list
   thd->free_list= this;
+  is_old_value_reference= false;
 }
 
 
@@ -539,6 +555,16 @@ void Item::print_value(String *str)
   {
     switch (cmp_type()) {
     case STRING_RESULT:
+      if (ptr->charset() == &my_charset_bin && ptr->length())
+      {
+        StringBuffer<64> escaped_val;
+        escaped_val.set_hex(ptr->ptr(), ptr->length());
+        str->append(STRING_WITH_LEN("0x"));
+        str->append(escaped_val);
+      }
+      else
+        append_unescaped(str, ptr->ptr(), ptr->length());
+      break;
     case TIME_RESULT:
       append_unescaped(str, ptr->ptr(), ptr->length());
       break;
@@ -560,11 +586,8 @@ void Item::cleanup()
   DBUG_PRINT("enter", ("this: %p", this));
   marker= MARKER_UNUSED;
   join_tab_idx= MAX_TABLES;
-  if (orig_name)
-  {
-    name.str=    orig_name;
-    name.length= strlen(orig_name);
-  }
+  if (orig_name.str)
+    name= orig_name;
   DBUG_VOID_RETURN;
 }
 
@@ -662,7 +685,7 @@ Item_ident::Item_ident(THD *thd, Name_resolution_context *context_arg,
    cached_field_index(NO_CACHED_FIELD_INDEX),
    can_be_depended(TRUE), alias_name_used(FALSE)
 {
-  name= field_name_arg;
+  name= Lex_ident_column(field_name_arg);
 }
 
 
@@ -679,7 +702,7 @@ Item_ident::Item_ident(THD *thd, TABLE_LIST *view_arg,
    cached_field_index(NO_CACHED_FIELD_INDEX),
    can_be_depended(TRUE), alias_name_used(FALSE)
 {
-  name= field_name_arg;
+  name= Lex_ident_column(field_name_arg);
 }
 
 
@@ -690,7 +713,7 @@ Item_ident::Item_ident(THD *thd, TABLE_LIST *view_arg,
 Item_ident::Item_ident(THD *thd, Item_ident *item)
   :Item_result_field(thd, item),
    orig_db_name(item->orig_db_name),
-   orig_table_name(item->orig_table_name), 
+   orig_table_name(item->orig_table_name),
    orig_field_name(item->orig_field_name),
    context(item->context),
    db_name(item->db_name),
@@ -708,7 +731,7 @@ void Item_ident::cleanup()
   DBUG_ENTER("Item_ident::cleanup");
   bool was_fixed= fixed();
   Item_result_field::cleanup();
-  db_name= orig_db_name; 
+  db_name= orig_db_name;
   table_name= orig_table_name;
   field_name= orig_field_name;
   /* Store if this Item was depended */
@@ -833,39 +856,15 @@ bool Item_field::rename_fields_processor(void *arg)
   {
     if (def->change.str &&
         (!db_name.str || !db_name.str[0] ||
-         !my_strcasecmp(table_alias_charset, db_name.str, rename->db_name.str)) &&
+         db_name.streq(rename->db_name)) &&
         (!table_name.str || !table_name.str[0] ||
-         !my_strcasecmp(table_alias_charset, table_name.str, rename->table_name.str)) &&
-        !my_strcasecmp(system_charset_info, field_name.str, def->change.str))
+         table_name.streq(rename->table_name)) &&
+        field_name.streq(def->change))
     {
       field_name= def->field_name;
       break;
     }
   }
-  return 0;
-}
-
-/**
-   Rename table and clean field for EXCHANGE comparison
-*/
-
-bool Item_field::rename_table_processor(void *arg)
-{
-  Item::func_processor_rename_table *p= (Item::func_processor_rename_table*) arg;
-
-  /* If (db_name, table_name) matches (p->old_db, p->old_table)
-     rename to (p->new_db, p->new_table) */
-  if (((!db_name.str && !p->old_db.str) ||
-       db_name.streq(p->old_db)) &&
-      ((!table_name.str && !p->old_table.str) ||
-       table_name.streq(p->old_table)))
-  {
-    db_name= p->new_db;
-    table_name= p->new_table;
-  }
-
-  /* Item_field equality is done by field pointer if it is set, we need to avoid that */
-  field= NULL;
   return 0;
 }
 
@@ -905,7 +904,7 @@ bool Item_field::find_item_in_field_list_processor(void *arg)
   Mark field in read_map
 
   NOTES
-    This is used by filesort to register used fields in a a temporary
+    This is used by filesort to register used fields in a temporary
     column read set or to register used fields in a view or check constraint
 */
 
@@ -919,7 +918,8 @@ bool Item_field::register_field_in_read_map(void *arg)
   if (field->vcol_info &&
       !bitmap_fast_test_and_set(field->table->read_set, field->field_index))
   {
-    res= field->vcol_info->expr->walk(&Item::register_field_in_read_map,1,arg);
+    res= field->vcol_info->expr->walk(&Item::register_field_in_read_map,
+                                      arg, WALK_SUBQUERY);
   }
   else
     bitmap_set_bit(field->table->read_set, field->field_index);
@@ -1004,12 +1004,38 @@ bool Item_field::check_field_expression_processor(void *arg)
 bool Item_field::update_vcol_processor(void *arg)
 {
   MY_BITMAP *map= (MY_BITMAP *) arg;
-  if (field->vcol_info &&
+  /*
+    Stored vcols are not recomputed: the caller must have their values
+    in the record (the engine fills them as base columns).
+  */
+  if (!field->stored_in_db() &&
       !bitmap_fast_test_and_set(map, field->field_index))
   {
-    field->vcol_info->expr->walk(&Item::update_vcol_processor, 0, arg);
+    field->vcol_info->expr->walk(&Item::update_vcol_processor, arg, 0);
     field->vcol_info->expr->save_in_field(field, 0);
   }
+  return 0;
+}
+
+/*
+   If Item_field itself is a vcol, the underlying field would have
+   already had its part_of_key fixed, so there is no need to recurse
+   further
+*/
+bool Item_field::intersect_field_part_of_key(void *arg)
+{
+  key_map *part_of_key= (key_map *) arg;
+  part_of_key->intersect(field->part_of_key);
+  return 0;
+}
+
+
+bool Item_field::get_context_for_vcol_processor(void *arg)
+{
+  Name_resolution_context **to_context= (Name_resolution_context **) arg;
+  if (!*to_context)
+    *to_context= context;
+  DBUG_ASSERT(*to_context == context);
   return 0;
 }
 
@@ -1054,6 +1080,17 @@ bool Item::check_type_traditional_scalar(const LEX_CSTRING &opname) const
 {
   const Type_handler *handler= type_handler();
   if (handler->is_traditional_scalar_type())
+    return false;
+  my_error(ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION, MYF(0),
+           handler->name().ptr(), opname.str);
+  return true;
+}
+
+
+bool Item::check_type_can_return_bool(const LEX_CSTRING &opname) const
+{
+  const Type_handler *handler= type_handler();
+  if (handler->can_return_bool())
     return false;
   my_error(ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION, MYF(0),
            handler->name().ptr(), opname.str);
@@ -1138,6 +1175,13 @@ bool Item::check_type_can_return_text(const LEX_CSTRING &opname) const
 }
 
 
+void Item::hash_val_str(Hasher *hasher, String *buffer)
+{
+  if (String *res= val_str(buffer))
+    hasher->add(res->charset(), res->ptr(), res->length());
+}
+
+
 bool Item::check_type_scalar(const LEX_CSTRING &opname) const
 {
   /*
@@ -1210,7 +1254,7 @@ my_mb_wc_item_name(CHARSET_INFO *cs, my_wc_t *pwc,
 }
 
 
-static LEX_CSTRING
+static Lex_ident_column
 make_name(THD *thd,
           const char *str, size_t length, CHARSET_INFO *cs,
           size_t max_octet_length)
@@ -1218,9 +1262,9 @@ make_name(THD *thd,
   uint errors;
   size_t dst_nbytes= length * system_charset_info->mbmaxlen;
   set_if_smaller(dst_nbytes, max_octet_length);
-  char *dst= (char*) thd->alloc(dst_nbytes + 1);
+  char *dst= thd->alloc(dst_nbytes + 1);
   if (!dst)
-    return null_clex_str;
+    return Lex_ident_column();
   uint32 cnv_length= my_convert_using_func(dst, dst_nbytes, system_charset_info,
                                            my_wc_mb_item_name,
                                            str, length,
@@ -1228,7 +1272,7 @@ make_name(THD *thd,
                                              system_charset_info : cs,
                                            my_mb_wc_item_name, &errors);
   dst[cnv_length]= '\0';
-  return Lex_cstring(dst, cnv_length);
+  return Lex_ident_column(dst, cnv_length);
 }
 
 
@@ -1300,7 +1344,7 @@ void Item::set_name_no_truncate(THD *thd, const char *str, uint length,
   - When trying to find an ORDER BY/GROUP BY item in the SELECT part
 */
 
-bool Item::eq(const Item *item, bool binary_cmp) const
+bool Item::eq(const Item *item, const Eq_config &config) const
 {
   /*
     Note, that this is never TRUE if item is a Item_param:
@@ -1308,7 +1352,7 @@ bool Item::eq(const Item *item, bool binary_cmp) const
     type() can be only among basic constant types.
   */
   return type() == item->type() && name.str && item->name.str &&
-    !lex_string_cmp(system_charset_info, &name, &item->name);
+         name.streq(item->name);
 }
 
 
@@ -1324,8 +1368,8 @@ Item *Item::multiple_equality_transformer(THD *thd, uchar *arg)
       remove_immutable_flag_processor processor.
     */
     int16 new_flag= MARKER_IMMUTABLE;
-    this->walk(&Item::set_extraction_flag_processor, false,
-               (void*)&new_flag);
+    this->walk(&Item::set_extraction_flag_processor,
+               (void*)&new_flag, 0);
   }
   return this;
 }
@@ -1397,7 +1441,7 @@ Item *Item_num::safe_charset_converter(THD *thd, CHARSET_INFO *tocs)
   */
   if (!(tocs->state & MY_CS_NONASCII))
     return this;
-  
+
   Item *conv;
   if ((conv= const_charset_converter(thd, tocs, true)))
     conv->fix_char_length(max_char_length());
@@ -1409,7 +1453,7 @@ Item *Item_num::safe_charset_converter(THD *thd, CHARSET_INFO *tocs)
   Create character set converter for constant items
   using Item_null, Item_string or Item_static_string_func.
 
-  @param tocs       Character set to to convert the string to.
+  @param tocs       Character set to convert the string to.
   @param lossless   Whether data loss is acceptable.
   @param func_name  Function name, or NULL.
 
@@ -1419,7 +1463,7 @@ Item *Item_num::safe_charset_converter(THD *thd, CHARSET_INFO *tocs)
 */
 Item *Item::const_charset_converter(THD *thd, CHARSET_INFO *tocs,
                                     bool lossless,
-                                    const char *func_name)
+                                    const Lex_ident_routine &func_name)
 {
   DBUG_ASSERT(const_item());
   DBUG_ASSERT(fixed());
@@ -1428,7 +1472,7 @@ Item *Item::const_charset_converter(THD *thd, CHARSET_INFO *tocs,
   MEM_ROOT *mem_root= thd->mem_root;
 
   if (!s)
-    return new (mem_root) Item_null(thd, (char *) func_name, tocs);
+    return new (mem_root) Item_null(thd, (char *) func_name.str, tocs);
 
   if (!needs_charset_converter(s->length(), tocs))
   {
@@ -1439,9 +1483,9 @@ Item *Item::const_charset_converter(THD *thd, CHARSET_INFO *tocs,
   }
 
   uint conv_errors;
-  Item_string *conv= (func_name ?
+  Item_string *conv= (func_name.str ?
                       new (mem_root)
-                      Item_static_string_func(thd, Lex_cstring_strlen(func_name),
+                      Item_static_string_func(thd, func_name,
                                               s, tocs, &conv_errors,
                                               collation.derivation,
                                               collation.repertoire) :
@@ -1470,8 +1514,8 @@ Item *Item::const_charset_converter(THD *thd, CHARSET_INFO *tocs,
 Item *Item_param::safe_charset_converter(THD *thd, CHARSET_INFO *tocs)
 {
   /*
-    Return "this" if in prepare. result_type may change at execition time,
-    to it's possible that the converter will not be needed at all:
+    Return "this" if in prepare. result_type may change at execution time,
+    though it's possible that the converter will not be needed at all:
 
     PREPARE stmt FROM 'SELECT * FROM t1 WHERE field = ?';
     SET @arg= 1;
@@ -1527,8 +1571,12 @@ const MY_LOCALE *Item::locale_from_val_str()
   StringBuffer<MAX_FIELD_WIDTH> tmp;
   String *locale_name= val_str_ascii(&tmp);
   const MY_LOCALE *lc;
+
+  if (null_value)
+    return 0;
+
   if (!locale_name ||
-      !(lc= my_locale_by_name(locale_name->c_ptr_safe())))
+      !(lc= my_locale_by_name(locale_name->to_lex_cstring())))
   {
     THD *thd= current_thd;
     push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
@@ -1603,7 +1651,7 @@ bool mark_unsupported_function(const char *where, void *store, uint result)
 bool mark_unsupported_function(const char *w1, const char *w2,
                                void *store, uint result)
 {
-  char *ptr= (char*)current_thd->alloc(strlen(w1) + strlen(w2) + 1);
+  char *ptr= current_thd->alloc(strlen(w1) + strlen(w2) + 1);
   if (ptr)
     strxmov(ptr, w1, w2, NullS);
   return mark_unsupported_function(ptr, store, result);
@@ -1615,7 +1663,7 @@ bool Item_field::check_vcol_func_processor(void *arg)
   uint r= VCOL_FIELD_REF;
   context= 0;
   vcol_func_processor_result *res= (vcol_func_processor_result *) arg;
-  if (res && res->alter_info)
+  if (res->alter_info)
     r|= res->alter_info->check_vcol_field(this);
   else if (field)
   {
@@ -1698,6 +1746,8 @@ bool Item_sp_variable::fix_fields_from_item(THD *thd, Item **, const Item *it)
   unsigned_flag= it->unsigned_flag;
   base_flags|= item_base_t::FIXED;
   with_flags|= item_with_t::SP_VAR;
+  if (type_handler()->is_complex())
+    with_flags|= item_with_t::COMPLEX_DATA_TYPE;
   if (thd->lex->current_select && thd->lex->current_select->master_unit()->item)
     thd->lex->current_select->master_unit()->item->with_flags|= item_with_t::SP_VAR;
   collation.set(it->collation.collation, it->collation.derivation);
@@ -1723,6 +1773,14 @@ longlong Item_sp_variable::val_int()
   longlong ret= it->val_int();
   null_value= it->null_value;
   return ret;
+}
+
+
+Type_ref_null Item_sp_variable::val_ref(THD *thd)
+{
+  DBUG_ASSERT(fixed());
+  DBUG_ASSERT(!is_cond());
+  return this_item()->val_ref(thd);
 }
 
 
@@ -1872,14 +1930,24 @@ Item_splocal::this_item_addr(THD *thd, Item **)
 }
 
 
-void Item_splocal::print(String *str, enum_query_type)
+void Item_splocal::print(String *str, enum_query_type qt)
 {
   const LEX_CSTRING *prefix= m_rcontext_handler->get_name_prefix();
   str->reserve(m_name.length + 8 + prefix->length);
-  str->append(prefix);
+  if (!(qt & QT_DEFAULT_PARAM_INFO_SCHEMA))
+    str->append(prefix);
+  else
+    str->append('`');
+
   str->append(&m_name);
-  str->append('@');
-  str->qs_append(m_var_idx);
+
+  if (!(qt & QT_DEFAULT_PARAM_INFO_SCHEMA))
+  {
+    str->append('@');
+    str->qs_append(m_var_idx);
+  }
+  else
+    str->append('`');
 }
 
 
@@ -1969,6 +2037,13 @@ bool Item_splocal_row_field::fix_fields(THD *thd, Item **ref)
 {
   DBUG_ASSERT(fixed() == 0);
   Item *item= get_variable(thd->spcont)->element_index(m_field_idx);
+  /*
+    If a row field was declared using an anchored data type,
+    then its creation time type handler was type_handler_null.
+    Let's now copy the real type handler from the item, which
+    now contains the resolved data type.
+  */
+  set_handler(item->type_handler());
   return fix_fields_from_item(thd, ref, item);
 }
 
@@ -2195,27 +2270,27 @@ Item::Type Item_name_const::type() const
 {
   /*
 
-    We are guarenteed that value_item->basic_const_item(), if not
+    We are guaranteed that value_item->basic_const_item(), if not
     an error is thrown that WRONG ARGUMENTS are supplied to
     NAME_CONST function.
     If type is FUNC_ITEM, then we have a fudged item_func_neg()
     on our hands and return the underlying type.
     For Item_func_set_collation()
     e.g. NAME_CONST('name', 'value' COLLATE collation) we return its
-    'value' argument type. 
+    'value' argument type.
   */
   Item::Type value_type= value_item->type();
   if (value_type == FUNC_ITEM)
   {
-    /* 
-      The second argument of NAME_CONST('name', 'value') must be 
+    /*
+      The second argument of NAME_CONST('name', 'value') must be
       a simple constant item or a NEG_FUNC/COLLATE_FUNC.
     */
-    DBUG_ASSERT(((Item_func *) value_item)->functype() == 
+    DBUG_ASSERT(((Item_func *) value_item)->functype() ==
                 Item_func::NEG_FUNC ||
-                ((Item_func *) value_item)->functype() == 
+                ((Item_func *) value_item)->functype() ==
                 Item_func::COLLATE_FUNC);
-    return ((Item_func *) value_item)->key_item()->type();            
+    return ((Item_func *) value_item)->key_item()->type();
   }
   return value_type;
 }
@@ -2285,7 +2360,7 @@ void Item_name_const::print(String *str, enum_query_type query_type)
 
 
 /*
- need a special class to adjust printing : references to aggregate functions 
+ need a special class to adjust printing : references to aggregate functions
  must not be printed as refs because the aggregate functions that are added to
  the front of select list are not printed as well.
 */
@@ -2341,22 +2416,22 @@ protected:
 */
 
 void Item::split_sum_func2(THD *thd, Ref_ptr_array ref_pointer_array,
-                           List<Item> &fields, Item **ref, 
+                           List<Item> &fields, Item **ref,
                            uint split_flags)
 {
   if (unlikely(type() == SUM_FUNC_ITEM))
   {
     /* An item of type Item_sum is registered if ref_by != 0 */
-    if ((split_flags & SPLIT_SUM_SKIP_REGISTERED) && 
+    if ((split_flags & SPLIT_SUM_SKIP_REGISTERED) &&
         ((Item_sum *) this)->ref_by)
       return;
   }
   else if (type() == WINDOW_FUNC_ITEM || with_window_func())
   {
     /*
-      Skip the else part, window functions are very special functions: 
+      Skip the else part, window functions are very special functions:
       they need to have their own fields in the temp. table, but they
-      need to be proceessed differently than regular aggregate functions
+      need to be processed differently than regular aggregate functions
 
       Call split_sum_func here so that each argument gets its fields to
       point to the temporary table.
@@ -2460,23 +2535,128 @@ left_is_superset(const DTCollation *left, const DTCollation *right)
           left->collation->mbminlen == right->collation->mbminlen)))))
     return TRUE;
   /* Allow convert from ASCII */
-  if (right->repertoire == MY_REPERTOIRE_ASCII &&
+  if (right->repertoire_is_subset_of(MY_REPERTOIRE_ASCII) &&
       (left->derivation < right->derivation ||
        (left->derivation == right->derivation &&
-        !(left->repertoire == MY_REPERTOIRE_ASCII))))
+        !left->repertoire_is_subset_of(MY_REPERTOIRE_ASCII))))
     return TRUE;
   /* Disallow conversion otherwise */
   return FALSE;
 }
 
+
+/*
+  Choose an algorithmically simpler collation for use in
+  collation aggregation.
+*/
+static bool
+left_is_algorithmically_simpler(const DTCollation &left,
+                                const DTCollation &right)
+{
+  /*
+    If only left is a character set which cannot store all ASCII characters
+    (e.g. swe7, see CHARSET_INFO::is_ascii_superset()),
+    then choose the other side even if the other side is multi-byte.
+    Rationale:
+    The constructor Item_func_conv_charset sets Item_func_conv_charset::safe
+    to false if conversion is done to such a character set,
+    even on ALNUM and IDENT repertoires.
+    So choosing such a side would raise "Illegal mix of collations".
+  */
+  const bool left_ascii_superset= left.collation->is_ascii_superset();
+  const bool right_ascii_superset= right.collation->is_ascii_superset();
+  if (left_ascii_superset != right_ascii_superset)
+    return left_ascii_superset;
+  /*
+    - Between a single byte character set and a multibyte character set
+      choose the single byte one
+    - Between a simple collation (one-to-one mapping) and
+      a complex collation (with contractions and expansions) choose
+      the simple one
+  */
+  if (left.collation->mbmaxlen != right.collation->mbmaxlen)
+    return left.collation->mbmaxlen < right.collation->mbmaxlen;
+  return left.collation->strxfrm_multiply < right.collation->strxfrm_multiply;
+}
+
+
+/*
+  Handle a special case:
+  if both collations have equal collation rules (tailoring) on
+  the cumulative repertoire of all aggregated arguments
+  (e.g. MY_REPERTOIRE_ASCII_{ALNUM|IDENT|ASCII}),
+  then it does not matter which side collation to use for comparison -
+  the result will be equal.
+  Note, the repertoires of the two sides are not compared with each other:
+  both tailorings are requested on the same cumulative_repertoire.
+  Examples:
+    SELECT _latin1'a' = _latin2'a';
+
+  @param dt                     the collation to aggregate with
+  @param flags                  MY_COLL_XXX flags;
+                                MY_COLL_ALLOW_BY_TAILORING must be set,
+                                otherwise this method does nothing
+  @param cumulative_repertoire  the OR-ed repertoires of all arguments
+                                being aggregated
+
+  @retval false  The collations are compatible on cumulative_repertoire.
+                 Either "this" or "dt" was chosen (see
+                 left_is_algorithmically_simpler()). Only the collation
+                 and the derivation are set, the repertoire is not changed:
+                 the caller merges the repertoires of both sides.
+  @retval true   The special case is not applicable, "this" is not changed.
+                 Note, the return value is inverted: true means failure.
+*/
+bool DTCollation::aggregate_by_tailoring(const DTCollation &dt, uint flags,
+                                         my_repertoire_t cumulative_repertoire)
+{
+  // Collation equality should have been handled earlier in the caller
+  DBUG_ASSERT(collation != dt.collation);
+  if ((flags & MY_COLL_ALLOW_BY_TAILORING) &&
+     /*
+       Explicit COLLATE clause with different collations
+       on both sides is an error in the SQL standard.
+       A side with DERIVATION_NONE is an earlier unresolved conflict
+       which can only be resolved by an explicit COLLATE clause.
+     */
+      derivation != DERIVATION_EXPLICIT &&
+      dt.derivation != DERIVATION_EXPLICIT &&
+      derivation != DERIVATION_NONE &&
+      dt.derivation != DERIVATION_NONE &&
+      my_collations_equal_on_repertoire(collation, dt.collation,
+                                        cumulative_repertoire))
+  {
+    /*
+      Collations are compatible on the given repertoire.
+      It does not matter which side to choose for comparison, both will work
+      and produce the same comparison result. Let's try to choose
+      the algorithmically simplest one, to be more deterministic.
+    */
+    /*
+      Do not use set(dt) here: it would also replace the repertoire.
+      The repertoire is not changed here, the caller
+      merges the repertoires of both sides in the common ending
+      of DTCollation::aggregate().
+      If "this" is chosen (i.e. the left side in case of a comparison
+      operator), then nothing needs to be done.
+    */
+    if (left_is_algorithmically_simpler(dt, *this))
+    {
+      // dt is simpler
+      collation= dt.collation;
+      derivation= dt.derivation;
+    }
+    return false;
+  }
+  return true;
+}
+
+
 /**
   Aggregate two collations together taking
   into account their coercibility (aka derivation):.
 
-  0 == DERIVATION_EXPLICIT  - an explicitly written COLLATE clause @n
-  1 == DERIVATION_NONE      - a mix of two different collations @n
-  2 == DERIVATION_IMPLICIT  - a column @n
-  3 == DERIVATION_COERCIBLE - a string constant.
+  See the definition of enum Derivation for details.
 
   The most important rules are:
   -# If collations are the same:
@@ -2489,6 +2669,11 @@ left_is_superset(const DTCollation *left, const DTCollation *right)
   Currently processed flags are:
   MY_COLL_ALLOW_SUPERSET_CONV  - allow conversion to a superset
   MY_COLL_ALLOW_COERCIBLE_CONV - allow conversion of a coercible value
+  MY_COLL_ALLOW_BY_TAILORING   - if none of the above chose a winner,
+  allow choosing either side's collation without conversion when both
+  collations have equal comparison rules (tailoring) on the
+  cumulative_repertoire, see aggregate_by_tailoring().
+  Only comparison operators pass this flag.
   - two EXPLICIT collations produce an error, e.g. this is wrong:
   CONCAT(expr1 collate latin1_swedish_ci, expr2 collate latin1_german_ci)
   - the side with smaller derivation value wins,
@@ -2503,13 +2688,30 @@ left_is_superset(const DTCollation *left, const DTCollation *right)
               latin1_german1_ci_column,
               expr COLLATE latin1_german2_ci)
   @endcode
+
+  @param dt                     the collation to aggregate with
+  @param flags                  MY_COLL_XXX flags, see above
+  @param cumulative_repertoire  the OR-ed repertoires of all arguments
+                                being aggregated (not only of the two
+                                collations aggregated at this step).
+                                It is used to compare tailorings
+                                if MY_COLL_ALLOW_BY_TAILORING is set.
+
+  @return false on success, true if the collations cannot be aggregated
 */
 
-bool DTCollation::aggregate(const DTCollation &dt, uint flags)
+bool DTCollation::aggregate(const DTCollation &dt, uint flags,
+                            my_repertoire_t cumulative_repertoire)
 {
+  /*
+    set(dt) replaces the repertoire of "this" with the repertoire of dt.
+    The repertoire of the result must include the repertoires of both sides,
+    otherwise it can be too narrow for the following aggregation steps.
+  */
+  const my_repertoire_t merged_repertoire= repertoire | dt.repertoire;
   if (!my_charset_same(collation, dt.collation))
   {
-    /* 
+    /*
        We do allow to use binary strings (like BLOBS)
        together with character strings.
        Binaries have more precedence than a character
@@ -2523,7 +2725,7 @@ bool DTCollation::aggregate(const DTCollation &dt, uint flags)
       }
       else
       {
-	set(dt); 
+	set(dt);
       }
     }
     else if (dt.collation == &my_charset_bin)
@@ -2555,6 +2757,20 @@ bool DTCollation::aggregate(const DTCollation &dt, uint flags)
     {
       set(dt);
     }
+    /*
+     Here we have:
+      - Different character sets
+      - None of the sides is BINARY/VARBINARY/BLOB
+      - Super-set + derivation based aggregation did not find the winner
+      - Coercible-conversion (derivation) aggregation did not find the winner
+    */
+    else if (!aggregate_by_tailoring(dt, flags, cumulative_repertoire))
+    {
+      /*
+        Both sides have equal tailoring on the OR-ed repertoires.
+        The repertoires are merged in the common ending of this function.
+      */
+    }
     else
     {
       // Cannot apply conversion
@@ -2572,12 +2788,12 @@ bool DTCollation::aggregate(const DTCollation &dt, uint flags)
     set(dt);
   }
   else
-  { 
-    if (collation == dt.collation)
+  {
+    if (collation->eq_collation(dt.collation))
     {
       /* Do nothing */
     }
-    else 
+    else
     {
       if (derivation == DERIVATION_EXPLICIT)
       {
@@ -2588,21 +2804,44 @@ bool DTCollation::aggregate(const DTCollation &dt, uint flags)
           dt.collation->state & MY_CS_BINSORT)
         return 1;
       if (collation->state & MY_CS_BINSORT)
+      {
+        repertoire= merged_repertoire;
         return 0;
+      }
       if (dt.collation->state & MY_CS_BINSORT)
       {
         set(dt);
+        repertoire= merged_repertoire;
         return 0;
       }
-      THD *thd = current_thd;
-      myf utf8_flag= thd ? thd->get_utf8_flag()
-        : global_system_variables.old_behavior & OLD_MODE_UTF8_IS_UTF8MB3;
-      CHARSET_INFO *bin= get_charset_by_csname(collation->cs_name.str,
-                                               MY_CS_BINSORT,MYF(utf8_flag));
-      set(bin, DERIVATION_NONE);
+      /*
+        Here we have:
+        - Equal character sets
+        - Equal non-explicit collation derivation
+        - Different collations, both non-binary
+      */
+      /*
+        If both sides have equal tailoring on the OR-ed repertoires,
+        then aggregate_by_tailoring() chooses the collation, and the
+        repertoires are merged in the common ending of this function.
+      */
+      if (aggregate_by_tailoring(dt, flags, cumulative_repertoire))
+      {
+        /*
+          Postpone the decision to the upper level which may have
+          an explicit COLLATE clause. Set the collation to the binary
+          collation of this character set with DERIVATION_NONE.
+        */
+        THD *thd = current_thd;
+        myf utf8_flag= thd ? thd->get_utf8_flag()
+          : global_system_variables.old_behavior & OLD_MODE_UTF8_IS_UTF8MB3;
+        CHARSET_INFO *bin= get_charset_by_csname(collation->cs_name.str,
+                                                 MY_CS_BINSORT,MYF(utf8_flag));
+        set(bin, DERIVATION_NONE);
+      }
     }
   }
-  repertoire|= dt.repertoire;
+  repertoire= merged_repertoire;
   return 0;
 }
 
@@ -2652,11 +2891,14 @@ bool Type_std_attributes::agg_item_collations(DTCollation &c,
   uint i;
   Item **arg;
   bool unknown_cs= 0;
+  my_repertoire_t cumulative_repertoire= av[0]->collation.repertoire;
+  for (i= 1, arg= &av[item_sep]; i < count; i++, arg+= item_sep)
+    cumulative_repertoire|= arg[0]->collation.repertoire;
 
   c.set(av[0]->collation);
   for (i= 1, arg= &av[item_sep]; i < count; i++, arg+= item_sep)
   {
-    if (c.aggregate((*arg)->collation, flags))
+    if (c.aggregate((*arg)->collation, flags, cumulative_repertoire))
     {
       if (c.derivation == DERIVATION_NONE &&
           c.collation == &my_charset_bin)
@@ -2682,7 +2924,7 @@ bool Type_std_attributes::agg_item_collations(DTCollation &c,
     my_coll_agg_error(av, count, fname.str, item_sep);
     return TRUE;
   }
-  
+
   /* If all arguments where numbers, reset to @@collation_connection */
   if (flags & MY_COLL_ALLOW_NUMERIC_CONV &&
       c.derivation == DERIVATION_NUMERIC)
@@ -2711,7 +2953,7 @@ bool Type_std_attributes::agg_item_set_converter(const DTCollation &coll,
 
   /*
     For better error reporting: save the first and the second argument.
-    We need this only if the the number of args is 3 or 2:
+    We need this only if the number of args is 3 or 2:
     - for a longer argument list, "Illegal mix of collations"
       doesn't display each argument's characteristics.
     - if nargs is 1, then this error cannot happen.
@@ -2788,6 +3030,26 @@ bool Type_std_attributes::agg_item_set_converter(const DTCollation &coll,
 }
 
 
+bool
+Item_func_or_sum
+ ::check_fsp_or_error() const
+{
+  if (decimals > TIME_SECOND_PART_DIGITS)
+  {
+    /*
+      Historically MariaDB raises ER_TOO_BIG_PRECISION
+      instead of ER_TOO_BIG_SCALE when checking fractional digits
+      of an SQL function. Perhaps should be fixed eventually.
+    */
+    my_error(ER_TOO_BIG_PRECISION, MYF(0),
+             func_name(), TIME_SECOND_PART_DIGITS);
+    return true;
+  }
+  return false;
+}
+
+
+
 /**
   @brief
     Building clone for Item_func_or_sum
@@ -2797,7 +3059,7 @@ bool Type_std_attributes::agg_item_set_converter(const DTCollation &coll,
 
   @details
     This method first builds clones of the arguments. If it is successful with
-    buiding the clones then it constructs a copy of this Item_func_or_sum object
+    building the clones then it constructs a copy of this Item_func_or_sum object
     and attaches to it the built clones of the arguments.
 
    @return clone of the item
@@ -2898,15 +3160,29 @@ Item_sp::func_name_cstring(THD *thd, bool is_package_function) const
   return { qname.c_ptr_safe(), qname.length() };
 }
 
+/*
+  Free the context of a stored function call.
+
+  note: The items on the call arena are allocated on sp_mem_root, so they
+        have to be destroyed before the memory root they live in is freed.
+*/
+
+void
+Item_sp::free_call_ctx()
+{
+  delete func_ctx;
+  func_ctx= NULL;
+  sp_query_arena->free_items();
+  free_root(&sp_mem_root, MYF(0));
+  memset(&sp_mem_root, 0, sizeof(sp_mem_root));
+}
+
+
 void
 Item_sp::cleanup()
 {
-  delete sp_result_field;
-  sp_result_field= NULL;
   m_sp= NULL;
-  delete func_ctx;
-  func_ctx= NULL;
-  free_root(&sp_mem_root, MYF(0));
+  free_call_ctx();
   dummy_table->alias.free();
 }
 
@@ -3004,11 +3280,75 @@ Item_sp::execute_impl(THD *thd, Item **args, uint arg_count)
   }
 
   /*
+    If the stored function is in a safe PS context, such as in the right
+    hand of an assignment:
+      SET spvar= f1();
+    then pass SUB_STMT_PS_SAFE_CONTEXT into reset_sub_statement_state(),
+    to allow execution of prepared statements inside the function.
+
+    Note, SUB_STMT_PS_SAFE_CONTEXT does more than just allowing PS.
+    It also switches the statements inside the function to the
+    procedure-alike execution mode: they are not pre-locked by the caller,
+    they open and lock their tables themselves and they commit the statement
+    transaction at the end.
+    This is only correct when the current statement really did not pre-lock
+    anything, that is when some routine reachable from the current statement
+    contains dynamic SQL, so LEX::contains_dynamic_sql() is set and
+    Query_tables_list::requires_prelocking() returned false.
+
+    If the current statement is pre-locked (the usual case: no dynamic SQL
+    anywhere in the call stack), then the tables used by the function were
+    opened and locked by the caller, and the caller is in the middle of its
+    own statement. We don't pass SUB_STMT_PS_SAFE_CONTEXT in this case.
+    See the test covering MDEV-40914 in main/ps_in_func*.test.
+  */
+  uint sub_stmt_safe_context=
+      !thd->in_sub_stmt_ps_unsafe() &&
+      thd->lex->contains_dynamic_sql() /*PS reachable: no prelocking*/ &&
+      is_in_ps_safe_context() ?
+      SUB_STMT_PS_SAFE_CONTEXT : 0;
+
+  /*
+    A function with dynamic SQL (directly, or in the callees) is not pre-locked,
+    see Query_tables_list::requires_prelocking(). So the calling statement did
+    not enter prelocked mode and thd->lock belongs to the caller alone.
+
+    Outside of a safe PS context a dynamic statement inside the function is
+    rejected by THD::error_if_in_sub_stmt_ps_unsafe(), but the rejected
+    statement still goes through the usual end-of-statement cleanup:
+    close_thread_tables() does not see thd->locked_tables_mode, takes the top
+    level unlock path and releases the caller's lock while the caller is
+    still reading from its tables:
+      SELECT * FROM t1 WHERE a=f1();  -- f1() contains EXECUTE IMMEDIATE
+    Raise the same error the inner statement would raise, but before the
+    function is entered and any table state is touched.
+
+    Note, the condition tests the statement, not this particular function,
+    so a function called next to a dynamic one is rejected as well:
+      SELECT * FROM t1 WHERE a=f1() AND b=f2(); -- only f1() has a PS, yet
+                                                -- f2() is rejected too
+
+    Callers without tables of their own (SELECT f1(), or an assignment right
+    hand side) have no lock to lose and are not affected. Under LOCK TABLES
+    the caller does hold a lock, but locked_tables_mode is set, so
+    close_thread_tables() leaves it alone. Note, thd->lock is non-NULL even
+    for a statement without tables, hence the table_count check.
+  */
+  if (!sub_stmt_safe_context && !thd->locked_tables_mode &&
+      thd->lock && thd->lock->table_count &&
+      thd->lex->error_if_contains_dynamic_sql())
+  {
+    thd->security_ctx= save_security_ctx;
+    DBUG_RETURN(TRUE);
+  }
+
+  /*
     Disable the binlogging if this is not a SELECT statement. If this is a
     SELECT, leave binlogging on, so execute_function() code writes the
     function call into binlog.
   */
-  thd->reset_sub_statement_state(&statement_state, SUB_STMT_FUNCTION);
+  thd->reset_sub_statement_state(&statement_state, SUB_STMT_FUNCTION |
+                                                   sub_stmt_safe_context);
 
   /*
      If this function is an aggregate function, we want to initialise the
@@ -3036,11 +3376,7 @@ Item_sp::execute_impl(THD *thd, Item **args, uint arg_count)
   if (err_status || func_ctx->quit_func)
   {
     /* Free Items allocated during function execution. */
-    delete func_ctx;
-    func_ctx= NULL;
-    sp_query_arena->free_items();
-    free_root(&sp_mem_root, MYF(0));
-    memset(&sp_mem_root, 0, sizeof(sp_mem_root));
+    free_call_ctx();
   }
   thd->restore_sub_statement_state(&statement_state);
 
@@ -3053,7 +3389,7 @@ Item_sp::execute_impl(THD *thd, Item **args, uint arg_count)
   @brief Initialize the result field by creating a temporary dummy table
     and assign it to a newly created field object. Meta data used to
     create the field is fetched from the sp_head belonging to the stored
-    proceedure found in the stored procedure functon cache.
+    procedure found in the stored procedure functon cache.
 
   @note This function should be called from fix_fields to init the result
     field. It is some what related to Item_field.
@@ -3074,7 +3410,6 @@ Item_sp::init_result_field(THD *thd, uint max_length, uint maybe_null,
   DBUG_ENTER("Item_sp::init_result_field");
 
   DBUG_ASSERT(m_sp != NULL);
-  DBUG_ASSERT(sp_result_field == NULL);
 
   /*
      A Field needs to be attached to a Table.
@@ -3085,12 +3420,58 @@ Item_sp::init_result_field(THD *thd, uint max_length, uint maybe_null,
   dummy_table->in_use= thd;
   dummy_table->copy_blobs= TRUE;
   dummy_table->s->table_cache_key= empty_clex_str;
-  dummy_table->s->table_name= empty_clex_str;
+  dummy_table->s->table_name= Lex_ident_table(empty_clex_str);
   dummy_table->maybe_null= maybe_null;
 
-  if (!(sp_result_field= m_sp->create_result_field(max_length, name,
-                                                   dummy_table)))
-   DBUG_RETURN(TRUE);
+  if (sp_result_field) // Non-first execution
+  {
+    if (Field_row *field_row= dynamic_cast<Field_row*>(sp_result_field))
+    {
+      /*
+        At the end of the previous execution cleanup() was called for
+        all Item_field instances in sp_result_field_items, which set their
+        Item_field::field to nullptr. We need to restore them to pointers
+        to the Fields in the virtual table.
+      */
+      Virtual_tmp_table *tbl= field_row->virtual_tmp_table();
+      DBUG_ASSERT(tbl->s->fields == sp_result_field_items.argument_count());
+      for (uint i= 0; i < tbl->s->fields; i++)
+      {
+        Item *item= sp_result_field_items.arguments()[i];
+        Item_field *item_field= dynamic_cast<Item_field*>(item);
+        DBUG_ASSERT(item_field);
+        item_field->reset_field(tbl->field[i]);
+      }
+    }
+    DBUG_RETURN(FALSE);
+  }
+
+
+  if (m_sp->m_return_field_def.is_column_type_ref())
+  {
+    // RETURNS TYPE OF t1.col1
+    Column_definition def;
+    if (m_sp->m_return_field_def.column_type_ref()->
+        resolve_type_ref(thd, &def) ||
+        !(sp_result_field= m_sp->create_result_field(max_length, name,
+                                                     def, dummy_table)))
+    DBUG_RETURN(TRUE);
+  }
+  else
+  {
+    // An explicit data type
+    if (!(sp_result_field= m_sp->create_result_field(max_length, name,
+                                                     m_sp->m_return_field_def,
+                                                     dummy_table)))
+      DBUG_RETURN(TRUE);
+  }
+
+  /* On error, don't keep a half-built field: the next call would trust it */
+  auto sp_res_cleanup= make_scope_exit([this]() {
+    delete sp_result_field;
+    sp_result_field= NULL;
+    sp_result_field_items= Item_args();
+  });
 
   if (sp_result_field->pack_length() > sizeof(result_buf))
   {
@@ -3104,25 +3485,43 @@ Item_sp::init_result_field(THD *thd, uint max_length, uint maybe_null,
 
   sp_result_field->null_ptr= (uchar *) null_value;
   sp_result_field->null_bit= 1;
+  sp_result_field->set_null(); // SYS_REFCURSOR needs NULL as the initial value
 
+  if (Field_row *field_row= dynamic_cast<Field_row*>(sp_result_field))
+  {
+    /*
+      In case of the ROW return type we need to create Items for ROW members.
+      ROW member Items are later accessed using
+      Item_func_sp::addr(i) and Item_func_sp::element_index(i).
+    */
+    if (field_row->row_create_fields(thd, m_sp->m_return_field_def))
+      DBUG_RETURN(true);
+
+    DBUG_ASSERT(field_row->virtual_tmp_table());
+    if (sp_result_field_items.add_array_of_item_field(thd,
+                                             *field_row->virtual_tmp_table()))
+      DBUG_RETURN(true);
+  }
+
+  sp_res_cleanup.release();
   DBUG_RETURN(FALSE);
 }
 
 /**
   @brief
     Building clone for Item_ref
-    
+
   @param thd        thread handle
-  @param mem_root   part of the memory for the clone   
+  @param mem_root   part of the memory for the clone
 
   @details
-    This method gets copy of the current item and also 
-    builds clone for its reference. 
-      
+    This method gets copy of the current item and also
+    builds clone for its reference.
+
    @retval
      clone of the item
      0 if an error occurred
-*/ 
+*/
 
 Item* Item_ref::deep_copy(THD *thd) const
 {
@@ -3166,8 +3565,7 @@ Item_field::Item_field(THD *thd, Name_resolution_context *context_arg,
                        Field *f)
   :Item_ident(thd, context_arg, f->table->s->db,
               Lex_cstring_strlen(*f->table_name), f->field_name),
-   item_equal(0),
-   have_privileges(NO_ACL), any_privileges(0)
+   item_equal(0), have_privileges(NO_ACL), any_privileges(0)
 {
   /*
     We always need to provide Item_field with a fully qualified field
@@ -3188,11 +3586,11 @@ Item_field::Item_field(THD *thd, Name_resolution_context *context_arg,
   */
   {
     if (db_name.str)
-      orig_db_name= thd->strmake_lex_cstring(db_name);
+      orig_db_name= thd->lex_ident_copy(db_name);
     if (table_name.str)
-      orig_table_name= thd->strmake_lex_cstring(table_name);
+      orig_table_name= thd->lex_ident_copy(table_name);
     if (field_name.str)
-      orig_field_name= thd->strmake_lex_cstring(field_name);
+      orig_field_name= thd->lex_ident_copy(field_name);
     /*
       We don't restore 'name' in cleanup because it's not changed
       during execution. Still we need it to point to persistent
@@ -3249,6 +3647,27 @@ void Item_field::set_field(Field *field_par)
   base_flags|= item_base_t::FIXED;
   if (field->table->s->tmp_table == SYSTEM_TMP_TABLE)
     any_privileges= 0;
+
+  if (field->table->s->tmp_table == SYSTEM_TMP_TABLE ||
+      field->table->s->tmp_table == INTERNAL_TMP_TABLE ||
+      field->table->s->tmp_table == RESULT_TMP_TABLE)
+    set_refers_to_temp_table();
+
+  if (field_par->table->record[1])
+  {
+    field->ptr_old= field_par->table->record[1] +
+                  field_par->offset(field->table->record[0]);
+    if (field_par->null_ptr)
+    {
+      field->null_ptr_old= field_par->table->record[1] +
+                           (field_par->null_ptr -
+                            field_par->table->record[0]);
+    }
+    else
+    {
+      field->null_ptr_old= nullptr;
+    }
+  }
 }
 
 
@@ -3337,9 +3756,8 @@ LEX_CSTRING Item_ident::full_name_cstring() const
   }
   if (db_name.str && db_name.str[0])
   {
-    THD *thd= current_thd;
-    tmp=(char*) thd->alloc((uint) db_name.length+ (uint) table_name.length +
-			   (uint) field_name.length+3);
+    tmp= current_thd->alloc((uint) db_name.length+ (uint) table_name.length +
+                            (uint) field_name.length+3);
     length= (strxmov(tmp,db_name.str,".",table_name.str,".",field_name.str,
                      NullS) - tmp);
   }
@@ -3348,9 +3766,7 @@ LEX_CSTRING Item_ident::full_name_cstring() const
     if (!table_name.str[0])
       return field_name;
 
-    THD *thd= current_thd;
-    tmp= (char*) thd->alloc((uint) table_name.length +
-                            field_name.length + 2);
+    tmp= current_thd->alloc((uint) table_name.length + field_name.length + 2);
     length= (strxmov(tmp, table_name.str, ".", field_name.str, NullS) - tmp);
   }
   return {tmp, length};
@@ -3359,9 +3775,6 @@ LEX_CSTRING Item_ident::full_name_cstring() const
 void Item_ident::print(String *str, enum_query_type query_type)
 {
   THD *thd= current_thd;
-  char d_name_buff[MAX_ALIAS_NAME], t_name_buff[MAX_ALIAS_NAME];
-  LEX_CSTRING d_name= db_name;
-  LEX_CSTRING t_name= table_name;
   bool use_table_name= table_name.str && table_name.str[0];
   bool use_db_name= use_table_name && db_name.str && db_name.str[0] &&
                     !alias_name_used;
@@ -3402,35 +3815,26 @@ void Item_ident::print(String *str, enum_query_type query_type)
     return;
   }
 
-  if (lower_case_table_names== 1 ||
-      (lower_case_table_names == 2 && !alias_name_used))
-  {
-    if (use_table_name)
-    {
-      strmov(t_name_buff, table_name.str);
-      my_casedn_str(files_charset_info, t_name_buff);
-      t_name= Lex_cstring_strlen(t_name_buff);
-    }
-    if (use_db_name)
-    {
-      strmov(d_name_buff, db_name.str);
-      my_casedn_str(files_charset_info, d_name_buff);
-      d_name= Lex_cstring_strlen(d_name_buff);
-    }
-  }
+  bool casedn= lower_case_table_names== 1 ||
+               (lower_case_table_names == 2 && !alias_name_used);
 
   if (use_db_name)
   {
-    append_identifier(thd, str, d_name.str, (uint) d_name.length);
+    append_identifier_opt_casedn(thd, str, db_name, casedn);
     str->append('.');
     DBUG_ASSERT(use_table_name);
   }
   if (use_table_name)
   {
-    append_identifier(thd, str, t_name.str, (uint) t_name.length);
+    append_identifier_opt_casedn(thd, str, table_name, casedn);
     str->append('.');
   }
   append_identifier(thd, str, &field_name);
+
+  if (with_ora_join())
+  {
+    str->append(STRING_WITH_LEN(" (+)"));
+  }
 }
 
 /* ARGSUSED */
@@ -3460,6 +3864,23 @@ longlong Item_field::val_int()
   if ((null_value=field->is_null()))
     return 0;
   return field->val_int();
+}
+
+
+bool Item_field::val_bool()
+{
+  DBUG_ASSERT(fixed());
+  if ((null_value= field->is_null()))
+    return 0;
+  return field->val_bool();
+}
+
+
+Type_ref_null Item_field::val_ref(THD *thd)
+{
+  DBUG_ASSERT(fixed());
+  DBUG_ASSERT(!is_cond());
+  return field->val_ref(thd);
 }
 
 
@@ -3574,14 +3995,14 @@ bool Item_field::is_null_result()
 }
 
 
-bool Item_field::eq(const Item *item, bool binary_cmp) const
+bool Item_field::eq(const Item *item, const Eq_config &config) const
 {
   const Item *real_item2= item->real_item();
   if (real_item2->type() != FIELD_ITEM)
     return 0;
-  
+
   Item_field *item_field= (Item_field*) real_item2;
-  if (item_field->field && field)
+  if (!config.omit_table_names && item_field->field && field)
     return item_field->field == field;
   /*
     We may come here when we are trying to find a function in a GROUP BY
@@ -3593,14 +4014,12 @@ bool Item_field::eq(const Item *item, bool binary_cmp) const
     (In cases where we would choose wrong we would have to generate a
     ER_NON_UNIQ_ERROR).
   */
-  return (!lex_string_cmp(system_charset_info, &item_field->name,
-                          &field_name) &&
-	  (!item_field->table_name.str || !table_name.str ||
-	   (!my_strcasecmp(table_alias_charset, item_field->table_name.str,
-			   table_name.str) &&
-	    (!item_field->db_name.str || !db_name.str ||
-	     (item_field->db_name.str && !strcmp(item_field->db_name.str,
-                                                 db_name.str))))));
+  return (item_field->name.streq(field_name) &&
+          (config.omit_table_names ||
+          (!item_field->table_name.str || !table_name.str ||
+           (item_field->table_name.streq(table_name) &&
+            (!item_field->db_name.str || !db_name.str ||
+             item_field->db_name.streq(db_name))))));
 }
 
 
@@ -3722,9 +4141,12 @@ void Item_field::fix_after_pullout(st_select_lex *new_parent, Item **ref,
 
 Item *Item_field::get_tmp_table_item(THD *thd)
 {
-  Item_field *new_item= new (thd->mem_root) Item_temptable_field(thd, this);
+  Item_field *new_item= new (thd->mem_root) Item_field(thd, this);
   if (new_item)
+  {
     new_item->field= new_item->result_field;
+    new_item->set_refers_to_temp_table();
+  }
   return new_item;
 }
 
@@ -3734,8 +4156,18 @@ longlong Item_field::val_int_endpoint(bool left_endp, bool *incl_endp)
   return null_value? LONGLONG_MIN : res;
 }
 
+void Item_field::set_refers_to_temp_table()
+{
+  /*
+    Derived temp. tables have non-zero derived_select_number.
+    We don't need to distinguish between other kinds of temp.tables currently.
+  */
+  refers_to_temp_table= (field->table->derived_select_number != 0)?
+                        REFERS_TO_DERIVED_TMP : REFERS_TO_OTHER_TMP;
+}
 
-bool Item_basic_value::eq(const Item *item, bool binary_cmp) const
+
+bool Item_basic_value::eq(const Item *item, const Eq_config &config) const
 {
   const Item_const *c0, *c1;
   const Type_handler *h0, *h1;
@@ -3773,14 +4205,14 @@ bool Item_basic_value::eq(const Item *item, bool binary_cmp) const
       res= false;
       break;
     case 0:       // Two non-NULLs
-      res= h0->Item_const_eq(c0, c1, binary_cmp);
+      res= h0->Item_const_eq(c0, c1, config.binary_cmp);
     }
   }
   DBUG_EXECUTE_IF("Item_basic_value",
                   push_warning_printf(current_thd,
                   Sql_condition::WARN_LEVEL_NOTE,
                   ER_UNKNOWN_ERROR, "%seq=%d a=%s b=%s",
-                  binary_cmp ? "bin_" : "", (int) res,
+                  config.binary_cmp ? "bin_" : "", (int) res,
                   DbugStringItemTypeValue(current_thd, this).c_ptr(),
                   DbugStringItemTypeValue(current_thd, item).c_ptr()
                   ););
@@ -3835,7 +4267,7 @@ void Item_int::print(String *str, enum_query_type query_type)
 Item *Item_bool::neg_transformer(THD *thd)
 {
   value= !value;
-  name= null_clex_str;
+  name= Lex_ident_column();
   return this;
 }
 
@@ -4042,7 +4474,7 @@ void Item_string::print(String *str, enum_query_type query_type)
         - utf8mb3 does not work well with non-BMP characters (e.g. emoji).
         - Simply changing utf8mb3 to utf8mb4 will not fully help:
           some character sets have unassigned characters,
-          they get lost during during cs->utf8mb4->cs round trip.
+          they get lost during cs->utf8mb4->cs round trip.
       */
       str_value.print_with_conversion(str, str->charset());
     }
@@ -4171,6 +4603,7 @@ Item_param::Item_param(THD *thd, const LEX_CSTRING *name_arg,
   Type_handler_hybrid_field_type(&type_handler_null),
   state(NO_VALUE),
   m_empty_string_is_null(false),
+  m_changing_value(false),
   indicator(STMT_INDICATOR_NONE),
   m_out_param_info(NULL),
   /*
@@ -4185,7 +4618,7 @@ Item_param::Item_param(THD *thd, const LEX_CSTRING *name_arg,
   m_associated_field(nullptr),
   m_default_field(nullptr)
 {
-  name= *name_arg;
+  name= Lex_ident_column(*name_arg);
   /*
     Since we can't say whenever this item can be NULL or cannot be NULL
     before mysql_stmt_execute(), so we assuming that it can be NULL until
@@ -4193,6 +4626,53 @@ Item_param::Item_param(THD *thd, const LEX_CSTRING *name_arg,
   */
   set_maybe_null();
   with_flags= with_flags | item_with_t::PARAM;
+  collation= DTCollation(&my_charset_bin, DERIVATION_IGNORABLE);
+}
+
+
+/*
+  Binding sets only the statement's parameters and their m_clones, so the copy
+  keeps its value. Its strings point into the original's buffer without owning
+  it, which is safe because copies are dropped before the next EXECUTE.
+*/
+Item_param::Item_param(THD *thd, const Item_param &item):
+  Item_basic_value(item),
+  Settable_routine_parameter(item),
+  Rewritable_query_parameter(item),
+  Type_handler_hybrid_field_type(item),
+  state(item.state),
+  m_empty_string_is_null(item.m_empty_string_is_null),
+  m_changing_value(item.m_changing_value),
+  value(item.value),
+  indicator(item.indicator),
+  m_out_param_info(item.m_out_param_info),
+  m_is_settable_routine_parameter(item.m_is_settable_routine_parameter),
+  m_clones(thd->mem_root),
+  m_associated_field(item.m_associated_field),
+  m_default_field(item.m_default_field)
+{}
+
+
+Item *Item_param::shallow_copy(THD *thd) const
+{
+  switch (state) {
+  case NULL_VALUE:
+  case SHORT_DATA_VALUE:
+  case LONG_DATA_VALUE:
+  {
+    /* We can clone only if the item's lifetime will be single PS execution */
+    DBUG_ASSERT(thd->mem_root != thd->stmt_arena->mem_root);
+    Item *copy= new (thd->mem_root) Item_param(thd, *this);
+    if (likely(copy))
+      copy->register_in(thd);
+    return copy;
+  }
+  case NO_VALUE:
+  case DEFAULT_VALUE:
+  case IGNORE_VALUE:
+    break;
+  }
+  return nullptr;
 }
 
 
@@ -4231,6 +4711,7 @@ void Item_param::sync_clones()
 
     c->state= state;
     c->m_empty_string_is_null= m_empty_string_is_null;
+    c->m_changing_value= m_changing_value;
 
     c->value.PValue_simple::operator=(value);
     c->value.Type_handler_hybrid_field_type::operator=(value);
@@ -4248,7 +4729,7 @@ void Item_param::sync_clones()
 }
 
 
-void Item_param::set_null()
+void Item_param::set_null(const DTCollation &c)
 {
   DBUG_ENTER("Item_param::set_null");
   /*
@@ -4256,13 +4737,14 @@ void Item_param::set_null()
     other value.
   */
   null_value= 1;
-  /* 
+  /*
     Because of NULL and string values we need to set max_length for each new
-    placeholder value: user can submit NULL for any placeholder type, and 
+    placeholder value: user can submit NULL for any placeholder type, and
     string length can be different in each execution.
   */
   max_length= 0;
   decimals= 0;
+  collation= c;
   state= NULL_VALUE;
   value.set_handler(&type_handler_null);
   DBUG_VOID_RETURN;
@@ -4382,7 +4864,7 @@ void Item_param::set_time(const MYSQL_TIME *tm,
 */
 void Item_param::set_time(MYSQL_TIME *tm, timestamp_type time_type,
                           uint32 max_length_arg)
-{ 
+{
   DBUG_ENTER("Item_param::set_time");
   DBUG_ASSERT(value.type_handler()->cmp_type() == TIME_RESULT);
 
@@ -4522,7 +5004,7 @@ bool Item_param::set_from_item(THD *thd, Item *item)
     longlong val= item->val_int();
     if (item->null_value)
     {
-      set_null();
+      set_null(DTCollation_numeric());
       set_handler(&type_handler_null);
       DBUG_RETURN(false);
     }
@@ -4534,15 +5016,30 @@ bool Item_param::set_from_item(THD *thd, Item *item)
     }
   }
   st_value tmp;
-  if (!item->save_in_value(thd, &tmp))
+  item->save_in_value(thd, &tmp);
+  DBUG_RETURN(set_from_value(thd, tmp, item->type_handler(), *item));
+}
+
+
+/*
+  Set value from st_value.
+  @param thd   - the current THD
+  @param value - the value
+  @param item  - the Item who has set the value
+*/
+bool Item_param::set_from_value(THD *thd, const st_value &value,
+                                const Type_handler *h,
+                                const Type_all_attributes &attr)
+{
+  DBUG_ENTER("Item_param::set_from_value");
+  if (!value.is_null())
   {
-    const Type_handler *h= item->type_handler();
     set_handler(h);
-    DBUG_RETURN(set_value(thd, item, &tmp, h));
+    DBUG_RETURN(set_value(thd, &attr, &value, h));
   }
   else
   {
-    set_null();
+    set_null_string(attr.collation);
     set_handler(&type_handler_null);
   }
 
@@ -4639,6 +5136,22 @@ bool Item_param::is_evaluable_expression() const
     return true;
   case NO_VALUE:
     return true; // Not assigned yet, so we don't know
+  case IGNORE_VALUE:
+  case DEFAULT_VALUE:
+    break;
+  }
+  return false;
+}
+
+
+bool Item_param::check_assignability_to(const Field *to, bool ignore) const
+{
+  switch (state) {
+  case SHORT_DATA_VALUE:
+  case LONG_DATA_VALUE:
+  case NULL_VALUE:
+    return to->check_assignability_from(type_handler(), ignore);
+  case NO_VALUE:
   case IGNORE_VALUE:
   case DEFAULT_VALUE:
     break;
@@ -4800,14 +5313,14 @@ String *Item_param::PValue::val_str(String *str,
 
 
 /**
-  Return Param item values in string format, for generating the dynamic 
+  Return Param item values in string format, for generating the dynamic
   query used in update/binary logs.
 
   @todo
     - Change interface and implementation to fill log data in place
     and avoid one more memcpy/alloc between str and log string.
     - In case of error we need to notify replication
-    that binary log contains wrong statement 
+    that binary log contains wrong statement
 */
 
 const String *Item_param::value_query_val_str(THD *thd, String *str) const
@@ -4923,14 +5436,22 @@ bool Item_param::convert_str_value(THD *thd)
 }
 
 
+void Item_param::set_changing_value(bool changing)
+{
+  m_changing_value= changing;
+  for (Item_param **c= m_clones.begin(); c < m_clones.end(); c++)
+    (*c)->m_changing_value= changing;
+}
+
+
 bool Item_param::basic_const_item() const
 {
   switch (state) {
   case LONG_DATA_VALUE:
   case NULL_VALUE:
-    return true;
+    return !m_changing_value;
   case SHORT_DATA_VALUE:
-    return type_handler()->cmp_type() != TIME_RESULT;
+    return !m_changing_value && type_handler()->cmp_type() != TIME_RESULT;
   case DEFAULT_VALUE:
   case IGNORE_VALUE:
     invalid_default_param();
@@ -5121,14 +5642,27 @@ Item_param::set_value(THD *thd, sp_rcontext *ctx, Item **it)
     to make sure the next mysql_stmt_execute()
     correctly fetches the value from the client-server protocol,
     using set_param_func().
+
+    We're here in statements like:
+       EXECUTE IMMEDIATE 'CALL proc(?)' USING ps_param;
+    where proc() is a procedure with an OUT/INOUT parameter.
+    At the end of EXECUTE the formal routine parameter (Item_splocal)
+    is copied back to the actual routine parameter, which is "this" and which
+    is later copied back to the prepared statement parameter ps_param.
   */
-  if (arg->save_in_value(thd, &tmp) ||
+  if (!is_null() && with_complex_data_types())
+  {
+    // Destruct the previous value
+    expr_event_handler(thd, expr_event_t::DESTRUCT_DYNAMIC_PARAM);
+  }
+  arg->save_in_value(thd, &tmp);
+  if (tmp.is_null() ||
       set_value(thd, arg, &tmp, arg->type_handler()))
   {
-    set_null();
+    set_null_string(arg->collation);
     return false;
   }
-  /* It is wrapper => other set_* shoud set null_value */
+  /* It is wrapper => other set_* should set null_value */
   DBUG_ASSERT(null_value == false);
   return false;
 }
@@ -5221,7 +5755,7 @@ static Field *make_default_field(THD *thd, Field *field_arg)
   if (def_field->default_value &&
       (def_field->default_value->flags || (def_field->flags & BLOB_FLAG)))
   {
-    uchar *newptr= (uchar*) thd->alloc(1+def_field->pack_length());
+    uchar *newptr= (uchar*)thd->alloc(1+def_field->pack_length());
     if (!newptr)
       return nullptr;
 
@@ -5234,16 +5768,36 @@ static Field *make_default_field(THD *thd, Field *field_arg)
       def_field->default_value->expr->update_used_tables();
     def_field->move_field(newptr + 1, def_field->maybe_null() ? newptr : 0, 1);
   }
-  else if (field_arg->table && field_arg->table->s->field)
+  else
   {
-    Field *def_val= field_arg->table->s->field[field_arg->field_index];
-    def_field->move_field(def_val->ptr, def_val->null_ptr, def_val->null_bit);
-  }
-  else /* e.g. non-updatable view */
-  {
-    def_field->move_field_offset((my_ptrdiff_t)
-                                 (def_field->table->s->default_values -
-                                  def_field->table->record[0]));
+    if (field_arg->table->s->field != nullptr)
+    {
+      /*
+        Use fields array from TABLE_SHARE for referencing to null byte and
+        field's value on construction of a Field object for default value of
+        table column
+      */
+      Field *target= field_arg->table->s->field[field_arg->field_index];
+
+      /*
+        Set up table field's pointers ptr, null_ptr to point to corresponding
+        s->default_values parts.
+      */
+      def_field->move_field(target->ptr, target->null_ptr, target->null_bit);
+    }
+    else
+    {
+      /*
+        We get to here in case the field references a temporary table.
+        Triggers in not associated with a temporary table. Check these
+        invariants by DBUG_ASSERTs.
+      */
+      DBUG_ASSERT(field_arg->table->s->tmp_table != NO_TMP_TABLE);
+      DBUG_ASSERT(field_arg->table->triggers == nullptr);
+      def_field->move_field_offset((my_ptrdiff_t)
+                                   (def_field->table->s->default_values -
+                                    def_field->table->record[0]));
+    }
   }
   return def_field;
 }
@@ -5316,9 +5870,14 @@ longlong Item_copy_string::val_int()
 {
   DBUG_ASSERT(copied_in);
   int err;
-  return null_value ? 0 : str_value.charset()->strntoll(str_value.ptr(),
-                                                        str_value.length(), 10,
-                                                        (char**) 0, &err);
+  if (null_value)
+    return 0;
+  if (unsigned_flag)
+    return (longlong)
+        str_value.charset()->strntoull(str_value.ptr(), str_value.length(),
+                                       10, 0, &err);
+  return str_value.charset()->strntoll(str_value.ptr(), str_value.length(),
+                                       10, 0, &err);
 }
 
 
@@ -5333,7 +5892,10 @@ void Item_copy_string::copy()
 {
   String *res=item->val_str(&str_value);
   if (res && res != &str_value)
-    str_value.copy(*res);
+  {
+    /* item->val_str() can return a String that reuses the buffer of str_value */
+    str_value.copy_maybe_substring(*res);
+  }
   null_value=item->null_value;
 #ifndef DBUG_OFF
   copied_in= 1;
@@ -5359,6 +5921,75 @@ my_decimal *Item_copy_string::val_decimal(my_decimal *decimal_value)
     return (my_decimal *) 0;
   string2my_decimal(E_DEC_FATAL_ERROR, &str_value, decimal_value);
   return (decimal_value);
+}
+
+
+/****************************************************************************
+  Item_copy_real and its FLOAT and DOUBLE variants
+****************************************************************************/
+
+void Item_copy_real::copy()
+{
+  cached_value= item->val_real();
+  null_value= item->null_value;
+#ifndef DBUG_OFF
+  copied_in= 1;
+#endif
+}
+
+
+double Item_copy_real::val_real()
+{
+  DBUG_ASSERT(copied_in);
+  return null_value ? 0.0 : cached_value;
+}
+
+
+longlong Item_copy_real::val_int()
+{
+  DBUG_ASSERT(copied_in);
+  return null_value ? 0 :
+         Converter_double_to_longlong(cached_value, unsigned_flag).result();
+}
+
+
+my_decimal *Item_copy_real::val_decimal(my_decimal *decimal_value)
+{
+  DBUG_ASSERT(copied_in);
+  if (null_value)
+    return NULL;
+  double2my_decimal(E_DEC_FATAL_ERROR, cached_value, decimal_value);
+  return decimal_value;
+}
+
+
+int Item_copy_real::save_in_field(Field *field, bool no_conversions)
+{
+  DBUG_ASSERT(copied_in);
+  if (null_value)
+    return set_field_to_null(field);
+  field->set_notnull();
+  return field->store(cached_value);
+}
+
+
+String *Item_copy_float::val_str(String *str)
+{
+  DBUG_ASSERT(copied_in);
+  if (null_value)
+    return NULL;
+  Float(cached_value).to_string(str, decimals);
+  return str;
+}
+
+
+String *Item_copy_double::val_str(String *str)
+{
+  DBUG_ASSERT(copied_in);
+  if (null_value)
+    return NULL;
+  str->set_real(cached_value, decimals, &my_charset_numeric);
+  return str;
 }
 
 
@@ -5427,7 +6058,7 @@ bool Item_ref_null_helper::val_native(THD *thd, Native *to)
 
 bool Item_ref_null_helper::get_date(THD *thd, MYSQL_TIME *ltime,
                                     date_mode_t fuzzydate)
-{  
+{
   return (owner->was_null|= null_value= (*ref)->get_date_result(thd, ltime,
                                                                 fuzzydate));
 }
@@ -5568,10 +6199,10 @@ static Item** find_field_in_group_list(Item *find_item, ORDER *group_list)
 {
   LEX_CSTRING db_name;
   LEX_CSTRING table_name;
-  LEX_CSTRING field_name;
+  Lex_ident_column field_name;
   ORDER      *found_group= NULL;
   int         found_match_degree= 0;
-  char        name_buff[SAFE_NAME_LEN+1];
+  IdentBuffer<SAFE_NAME_LEN> db_name_buff;
 
   if (find_item->type() == Item::FIELD_ITEM ||
       find_item->type() == Item::REF_ITEM)
@@ -5586,9 +6217,7 @@ static Item** find_field_in_group_list(Item *find_item, ORDER *group_list)
   if (db_name.str && lower_case_table_names)
   {
     /* Convert database to lower case for comparison */
-    strmake_buf(name_buff, db_name.str);
-    my_casedn_str(files_charset_info, name_buff);
-    db_name= Lex_cstring_strlen(name_buff);
+    db_name= db_name_buff.copy_casedn(db_name).to_lex_cstring();
   }
 
   DBUG_ASSERT(field_name.str != 0);
@@ -5600,8 +6229,7 @@ static Item** find_field_in_group_list(Item *find_item, ORDER *group_list)
     /* SELECT list element with explicit alias */
     if ((*(cur_group->item))->name.str && !table_name.str &&
         (*(cur_group->item))->is_explicit_name() &&
-        !lex_string_cmp(system_charset_info,
-                        &(*(cur_group->item))->name, &field_name))
+        field_name.streq((*(cur_group->item))->name))
     {
       ++cur_match_degree;
     }
@@ -5610,30 +6238,25 @@ static Item** find_field_in_group_list(Item *find_item, ORDER *group_list)
              (*(cur_group->item))->type() == Item::REF_ITEM )
     {
       Item_ident *cur_field= (Item_ident*) *cur_group->item;
-      const char *l_db_name= cur_field->db_name.str;
-      const char *l_table_name= cur_field->table_name.str;
-      LEX_CSTRING *l_field_name= &cur_field->field_name;
+      DBUG_ASSERT(cur_field->field_name.str != 0);
 
-      DBUG_ASSERT(l_field_name->str != 0);
-
-      if (!lex_string_cmp(system_charset_info,
-                          l_field_name, &field_name))
+      if (field_name.streq(cur_field->field_name))
         ++cur_match_degree;
       else
         continue;
 
-      if (l_table_name && table_name.str)
+      if (cur_field->table_name.str && table_name.str)
       {
         /* If field_name is qualified by a table name. */
-        if (my_strcasecmp(table_alias_charset, l_table_name, table_name.str))
+        if (!cur_field->table_name.streq(table_name))
           /* Same field names, different tables. */
           return NULL;
 
         ++cur_match_degree;
-        if (l_db_name && db_name.str)
+        if (cur_field->db_name.str && db_name.str)
         {
           /* If field_name is also qualified by a database name. */
-          if (strcmp(l_db_name, db_name.str))
+          if (strcmp(cur_field->db_name.str, db_name.str))
             /* Same field names, different databases. */
             return NULL;
           ++cur_match_degree;
@@ -5732,7 +6355,7 @@ resolve_ref_in_select_and_group(THD *thd, Item_ident *ref, SELECT_LEX *select)
   if (select->having_fix_field && !ref->with_sum_func() && group_list)
   {
     group_by_ref= find_field_in_group_list(ref, group_list);
-    
+
     /* Check if the fields found in SELECT and GROUP BY are the same field. */
     if (group_by_ref && (select_ref != not_found_item) &&
         !((*group_by_ref)->eq(*select_ref, 0)) &&
@@ -5815,6 +6438,50 @@ bool is_outer_table(TABLE_LIST *table, SELECT_LEX *select)
   return TRUE;
 }
 
+/**
+  @brief  check to see if we need to wrap this in an Item_outer_ref
+
+  @description
+    If an outer field is resolved in a grouping select then it
+    is replaced for an Item_outer_ref object. Otherwise an
+    Item_field object is used.
+    The new Item_outer_ref object is saved in the inner_refs_list of
+    the outer select. Here it is only created. It can be fixed only
+    after the original field has been fixed and this is done in the
+    fix_inner_refs() function.
+    Called only from Item_field::fix_outer_field, where *reference type
+    will be applicable.
+  @returns
+    false  normal execution
+    true   error
+*/
+static inline bool inner_refs_check(THD *thd,
+                             Name_resolution_context *last_checked_context,
+                             Name_resolution_context *context,
+                             SELECT_LEX *select,
+                             enum_parsing_place place,
+                             Item **reference)
+{
+#ifndef DBUG_OFF
+  Item::Type ref_type= (*reference)->type();
+#endif
+  if (!last_checked_context->select_lex->having_fix_field &&
+      select->group_list.elements &&
+      (place == SELECT_LIST || place == IN_HAVING))
+  {
+    DBUG_ASSERT(ref_type == Item::REF_ITEM || ref_type == Item::FIELD_ITEM);
+    Item_outer_ref *rf;
+    if (!(rf= new (thd->mem_root)
+                  Item_outer_ref(thd, context,(Item_ident*) (*reference))))
+      return true;
+    thd->change_item_tree(reference, rf);
+    if (select->inner_refs_list.push_back(rf, thd->mem_root))
+      return true;
+    rf->in_sum_func= thd->lex->in_sum_func;
+  }
+  return false;
+}
+
 
 /**
   Resolve the name of an outer select column reference.
@@ -5860,7 +6527,7 @@ bool is_outer_table(TABLE_LIST *table, SELECT_LEX *select)
   @endcode
 
   @retval
-    1   column succefully resolved and fix_fields() should continue.
+    1   column successfully resolved and fix_fields() should continue.
   @retval
     0   column fully fixed and fix_fields() should return FALSE
   @retval
@@ -5912,10 +6579,19 @@ Item_field::fix_outer_field(THD *thd, Field **from_field, Item **reference)
     select= outer_context->select_lex;
     Item_subselect *prev_subselect_item=
       last_checked_context->select_lex->master_unit()->item;
+    /*
+      We have merged to the top select and this field is no longer outer,
+      or we have reached the outermost select without resolution
+    */
+    bool at_top= !prev_subselect_item;
     last_checked_context= outer_context;
     upward_lookup= TRUE;
 
-    place= prev_subselect_item->parsing_place;
+    if (!at_top)
+      place= prev_subselect_item->parsing_place;
+    else
+      place= NO_MATTER;
+
     /*
       If outer_field is set, field was already found by first call
       to find_field_in_tables(). Only need to find appropriate context.
@@ -5943,6 +6619,7 @@ Item_field::fix_outer_field(THD *thd, Field **from_field, Item **reference)
       if (*from_field)
       {
         if (thd->variables.sql_mode & MODE_ONLY_FULL_GROUP_BY &&
+            !thd->lex->in_sum_func &&
             select->cur_pos_in_select_list != UNDEF_POS)
         {
           /*
@@ -5970,30 +6647,15 @@ Item_field::fix_outer_field(THD *thd, Field **from_field, Item **reference)
         }
         if (*from_field != view_ref_found)
         {
-          prev_subselect_item->used_tables_cache|= (*from_field)->table->map;
-          prev_subselect_item->const_item_cache= 0;
-          set_field(*from_field);
-          if (!last_checked_context->select_lex->having_fix_field &&
-              select->group_list.elements &&
-              (place == SELECT_LIST || place == IN_HAVING))
+          if (!at_top)
           {
-            Item_outer_ref *rf;
-            /*
-              If an outer field is resolved in a grouping select then it
-              is replaced for an Item_outer_ref object. Otherwise an
-              Item_field object is used.
-              The new Item_outer_ref object is saved in the inner_refs_list of
-              the outer select. Here it is only created. It can be fixed only
-              after the original field has been fixed and this is done in the
-              fix_inner_refs() function.
-            */
-            ;
-            if (!(rf= new (thd->mem_root) Item_outer_ref(thd, context, this)))
-              return -1;
-            thd->change_item_tree(reference, rf);
-            select->inner_refs_list.push_back(rf, thd->mem_root);
-            rf->in_sum_func= thd->lex->in_sum_func;
+            prev_subselect_item->used_tables_cache|= (*from_field)->table->map;
+            prev_subselect_item->const_item_cache= 0;
           }
+          set_field(*from_field);
+          if (inner_refs_check(thd, last_checked_context, context, select,
+                               place, reference))
+            return -1;
           /*
             A reference is resolved to a nest level that's outer or the same as
             the nest level of the enclosing set function : adjust the value of
@@ -6020,12 +6682,18 @@ Item_field::fix_outer_field(THD *thd, Field **from_field, Item **reference)
         else
         {
           Item::Type ref_type= (*reference)->type();
-          prev_subselect_item->used_tables_and_const_cache_join(*reference);
+          if (!at_top)
+            prev_subselect_item->used_tables_and_const_cache_join(*reference);
           mark_as_dependent(thd, last_checked_context->select_lex,
                             context->select_lex, this,
                             ((ref_type == REF_ITEM || ref_type == FIELD_ITEM) ?
                              (Item_ident*) (*reference) :
                              0), false);
+
+          if (inner_refs_check(thd, last_checked_context, context, select,
+                               place, reference))
+            return -1;
+
           if (thd->lex->in_sum_func &&
               last_checked_context->select_lex->parent_lex ==
               context->select_lex->parent_lex &&
@@ -6053,8 +6721,24 @@ Item_field::fix_outer_field(THD *thd, Field **from_field, Item **reference)
         return -1; /* Some error occurred (e.g. ambiguous names). */
       if (ref != not_found_item)
       {
-        DBUG_ASSERT(*ref && (*ref)->fixed());
-        prev_subselect_item->used_tables_and_const_cache_join(*ref);
+        DBUG_ASSERT(*ref);
+
+        /*
+          If this item isn't yet fixed, it is an Item_outer_ref, wrapping an
+          item. If that item is fixed, we can fix this wrapper now.  Otherwise
+          it will need to wait until the fix_inner_refs() in JOIN::prepare()
+        */
+        if (!(*ref)->fixed() &&
+             (*ref)->type() == Item::REF_ITEM)
+        {
+          Item_ref *item_ref= static_cast<Item_ref *>(*ref);
+          Item *refref= *(item_ref->ref);
+          if (refref->fixed())
+            (*ref)->fix_fields_if_needed( thd, reference);
+        }
+        if (!at_top && (*ref)->fixed())
+          prev_subselect_item->used_tables_and_const_cache_join(*ref);
+
         break;
       }
     }
@@ -6064,8 +6748,11 @@ Item_field::fix_outer_field(THD *thd, Field **from_field, Item **reference)
       outer select (or we just trying to find wrong identifier, in this
       case it does not matter which used tables bits we set)
     */
-    prev_subselect_item->used_tables_cache|= OUTER_REF_TABLE_BIT;
-    prev_subselect_item->const_item_cache= 0;
+    if (!at_top)
+    {
+      prev_subselect_item->used_tables_cache|= OUTER_REF_TABLE_BIT;
+      prev_subselect_item->const_item_cache= 0;
+    }
   }
 
   DBUG_ASSERT(ref != 0);
@@ -6095,12 +6782,11 @@ Item_field::fix_outer_field(THD *thd, Field **from_field, Item **reference)
     Item *save;
     Item_ref *rf;
 
-    /* Should have been checked in resolve_ref_in_select_and_group(). */
-    DBUG_ASSERT(*ref && (*ref)->fixed());
+    DBUG_ASSERT(*ref);
     /*
       Here, a subset of actions performed by Item_ref::set_properties
       is not enough. So we pass ptr to NULL into Item_[direct]_ref
-      constructor, so no initialization is performed, and call 
+      constructor, so no initialization is performed, and call
       fix_fields() below.
     */
     save= *ref;
@@ -6178,6 +6864,22 @@ Item_field::fix_outer_field(THD *thd, Field **from_field, Item **reference)
     }
   }
   return 1;
+}
+
+bool Item_field::check_ora_join(Item **reference, bool outer_ref_fixed)
+{
+  if(with_ora_join())
+  {
+    if (outer_ref_fixed) // Oracle join operator is local
+    {
+      my_error(ER_INVALID_USE_OF_ORA_JOIN_OUTER_REF, MYF(0), name.str);
+      return TRUE;
+    }
+    // Keep flag about oracle join if view fied was resolved
+    if (reference[0] != this) // resolved to a new field
+      reference[0]->copy_flags(this, item_with_t::ORA_JOIN);
+  }
+  return FALSE;
 }
 
 
@@ -6265,7 +6967,7 @@ bool Item_field::fix_fields(THD *thd, Item **reference)
                                           context->ignored_tables,
                                           reference,
                                           thd->lex->use_only_table_context ?
-                                            REPORT_ALL_ERRORS : 
+                                            REPORT_ALL_ERRORS :
                                             IGNORE_EXCEPT_NON_UNIQUE,
                                           !any_privileges,
                                           TRUE)) ==
@@ -6301,6 +7003,8 @@ bool Item_field::fix_fields(THD *thd, Item **reference)
 
             if (unlikely(new_field == NULL))
             {
+              /* Not known if this can happen. Test coverage is missing */
+              DBUG_ASSERT(new_field);
               /* The column to which we link isn't valid. */
               my_error(ER_BAD_FIELD_ERROR, MYF(0), (*res)->name.str,
                        thd_where(thd));
@@ -6314,7 +7018,7 @@ bool Item_field::fix_fields(THD *thd, Item **reference)
             set_max_sum_func_level(thd, select);
             set_field(new_field);
             depended_from= (*((Item_field**)res))->depended_from;
-            return 0;
+            return check_ora_join(reference, false);
           }
           else
           {
@@ -6330,7 +7034,7 @@ bool Item_field::fix_fields(THD *thd, Item **reference)
             bool err= rf->fix_fields(thd, (Item **) &rf) || rf->check_cols(1);
             if (err)
               return TRUE;
-           
+
             thd->change_item_tree(reference,
                                   select->context_analysis_place ==
                                   IN_GROUP_BY &&
@@ -6341,7 +7045,7 @@ bool Item_field::fix_fields(THD *thd, Item **reference)
               its arguments are not defined.
             */
             set_max_sum_func_level(thd, select);
-            return FALSE;
+            return check_ora_join(reference, false);
           }
         }
       }
@@ -6379,14 +7083,14 @@ bool Item_field::fix_fields(THD *thd, Item **reference)
 
     if (select && !thd->lex->current_select->no_wrap_view_item &&
         thd->lex->in_sum_func &&
-        thd->lex->in_sum_func->nest_level == 
+        thd->lex->in_sum_func->nest_level ==
         select->nest_level)
       set_if_bigger(thd->lex->in_sum_func->max_arg_level,
                     select->nest_level);
     /*
       if it is not expression from merged VIEW we will set this field.
 
-      We can leave expression substituted from view for next PS/SP rexecution
+      We can leave expression substituted from view for next PS/SP reexecution
       (i.e. do not register this substitution for reverting on cleanup()
       (register_item_tree_changing())), because this subtree will be
       fix_field'ed during setup_tables()->setup_underlying() (i.e. before
@@ -6396,7 +7100,7 @@ bool Item_field::fix_fields(THD *thd, Item **reference)
       Also we suppose that view can't be changed during PS/SP life.
     */
     if (from_field == view_ref_found)
-      return FALSE;
+      return check_ora_join(reference, outer_fixed);
 
     set_field(from_field);
   }
@@ -6433,7 +7137,7 @@ bool Item_field::fix_fields(THD *thd, Item **reference)
     db=  field->table->s->db.str;
     tab= field->table->s->table_name.str;
     if (!(have_privileges= (get_column_grant(thd, &field->table->grant,
-                                             db, tab, field_name.str) &
+                                             db, tab, field_name) &
                             VIEW_ANY_ACL)))
     {
       my_error(ER_COLUMNACCESS_DENIED_ERROR, MYF(0),
@@ -6444,6 +7148,8 @@ bool Item_field::fix_fields(THD *thd, Item **reference)
   }
 #endif
   base_flags|= item_base_t::FIXED;
+  if (check_ora_join(reference, outer_fixed))
+    goto error;
   if (thd->variables.sql_mode & MODE_ONLY_FULL_GROUP_BY &&
       !outer_fixed && !thd->lex->in_sum_func &&
       select &&
@@ -6476,7 +7182,7 @@ mark_non_agg_field:
       /*
         This can only happen when there is no real table in the query.
         We are using the field's resolution context. context->select_lex is eee
-        safe for use because it's either the SELECT we want to use 
+        safe for use because it's either the SELECT we want to use
         (the current level) or a stub added by non-SELECT queries.
       */
       select_lex= context->select_lex;
@@ -6492,7 +7198,7 @@ mark_non_agg_field:
         select_lex->set_non_agg_field_used(true);
     }
   }
-  return FALSE;
+  return check_ora_join(reference, outer_fixed);
 
 error:
   context->process_error(thd);
@@ -6516,8 +7222,8 @@ bool Item_field::check_valid_arguments_processor(void *bool_arg)
   Virtual_column_info *vcol= field->vcol_info;
   if (!vcol)
     return FALSE;
-  return vcol->expr->walk(&Item::check_partition_func_processor, 0, NULL)
-      || vcol->expr->walk(&Item::check_valid_arguments_processor, 0, NULL);
+  return vcol->expr->walk(&Item::check_partition_func_processor, 0, 0)
+      || vcol->expr->walk(&Item::check_valid_arguments_processor, 0, 0);
 }
 
 void Item_field::cleanup()
@@ -6533,6 +7239,7 @@ void Item_field::cleanup()
   field= 0;
   item_equal= NULL;
   null_value= FALSE;
+  refers_to_temp_table= NO_TEMP_TABLE;
   DBUG_VOID_RETURN;
 }
 
@@ -6543,8 +7250,8 @@ void Item_field::cleanup()
   of the current level (in the cond_equal->current_level list).
   If it fails, it continues searching in upper levels accessed
   through a pointer cond_equal->upper_levels.
-  The search terminates as soon as a multiple equality containing 
-  the field is found. 
+  The search terminates as soon as a multiple equality containing
+  the field is found.
 
   @param cond_equal   reference to list of multiple equalities where
                       the field (this object) is to be looked for
@@ -6565,7 +7272,7 @@ Item_equal *Item_field::find_item_equal(COND_EQUAL *cond_equal)
       if (item->contains(field))
         return item;
     }
-    /* 
+    /*
       The field is not found in any of the multiple equalities
       of the current level. Look for it in upper levels
     */
@@ -6574,6 +7281,24 @@ Item_equal *Item_field::find_item_equal(COND_EQUAL *cond_equal)
   return 0;
 }
 
+
+/*
+  Check if field is is equal to current field or any of the fields in
+  item_equal
+*/
+
+bool Item_field::contains(Field *field_arg)
+{
+  if (field == field_arg)
+    return 1;
+  /*
+    Check if there is a multiple equality that allows to infer that field
+    (see also: compute_part_of_sort_key_for_equals)
+  */
+  if (item_equal && item_equal->contains(field_arg))
+    return 1;
+  return 0;
+}
 
 /**
   Set a pointer to the multiple equality the field reference belongs to
@@ -6648,12 +7373,12 @@ Item *Item_field::propagate_equal_fields(THD *thd,
   the function returns a pointer to an item that is taken from
   the very beginning of the item_equal list which the Item_field
   object refers to (belongs to) unless item_equal contains  a constant
-  item. In this case the function returns this constant item, 
-  (if the substitution does not require conversion).   
+  item. In this case the function returns this constant item,
+  (if the substitution does not require conversion).
   If the Item_field object does not refer any Item_equal object
   'this' is returned .
 
-  @param arg   NULL or points to so some item of the Item_equal type  
+  @param arg   NULL or points to so some item of the Item_equal type
 
 
   @note
@@ -6711,7 +7436,7 @@ void Item::init_make_send_field(Send_field *tmp_field,
   tmp_field->org_col_name=	empty_clex_str;
   tmp_field->table_name=	empty_clex_str;
   tmp_field->col_name=	        name;
-  tmp_field->flags=             (maybe_null() ? 0 : NOT_NULL_FLAG) | 
+  tmp_field->flags=             (maybe_null() ? 0 : NOT_NULL_FLAG) |
                                 (my_binary_compare(charset_for_protocol()) ?
                                  BINARY_FLAG : 0);
   tmp_field->set_handler(h);
@@ -6760,7 +7485,7 @@ String *Item::check_well_formed_result(String *str, bool send_error)
     char hexbuf[7];
     uint diff= str->length() - wlen;
     set_if_smaller(diff, 3);
-    octet2hex(hexbuf, str->ptr() + wlen, diff);
+    octet2hex(hexbuf, (uchar*)str->ptr() + wlen, diff);
     if (send_error)
     {
       my_error(ER_INVALID_CHARACTER_STRING, MYF(0),
@@ -6812,7 +7537,7 @@ String_copier_for_item::copy_with_warn(CHARSET_INFO *dstcs, String *dst,
     char buf[16];
     int mblen= srccs->charlen(pos, src + src_length);
     DBUG_ASSERT(mblen > 0 && mblen * 2 + 1 <= (int) sizeof(buf));
-    octet2hex(buf, pos, mblen);
+    octet2hex(buf, (uchar*)pos, mblen);
     push_warning_printf(m_thd, Sql_condition::WARN_LEVEL_WARN,
                         ER_CANNOT_CONVERT_CHARACTER,
                         ER_THD(m_thd, ER_CANNOT_CONVERT_CHARACTER),
@@ -6825,7 +7550,7 @@ String_copier_for_item::copy_with_warn(CHARSET_INFO *dstcs, String *dst,
 
 /*
   Compare two items using a given collation
-  
+
   SYNOPSIS
     eq_by_collation()
     item               item to compare with
@@ -6840,7 +7565,7 @@ String_copier_for_item::copy_with_warn(CHARSET_INFO *dstcs, String *dst,
     restored.
 
   RETURN
-    1    compared items has been detected as equal   
+    1    compared items has been detected as equal
     0    otherwise
 */
 
@@ -6864,7 +7589,7 @@ bool Item::eq_by_collation(Item *item, bool binary_cmp, CHARSET_INFO *cs)
   if (save_item_cs)
     item->collation.collation= save_item_cs;
   return res;
-}  
+}
 
 
 /* ARGSUSED */
@@ -6881,6 +7606,14 @@ void Item_field::make_send_field(THD *thd, Send_field *tmp_field)
     tmp_field->table_name= table_name;
   if (db_name.str)
     tmp_field->db_name= db_name;
+}
+
+void Item_old_field::make_send_field(THD *thd, Send_field *tmp_field)
+{
+  if (field)
+    Item_field::make_send_field(thd, tmp_field);
+  else
+    expr->make_send_field(thd, tmp_field);
 }
 
 
@@ -6910,25 +7643,9 @@ void Item_field::make_send_field(THD *thd, Send_field *tmp_field)
 static int save_field_in_field(Field *from, bool *null_value,
                                Field *to, bool no_conversions)
 {
-  int res;
   DBUG_ENTER("save_field_in_field");
-  if (from->is_null())
-  {
-    (*null_value)= 1;
-    DBUG_RETURN(set_field_to_null_with_conversions(to, no_conversions));
-  }
-  to->set_notnull();
-  (*null_value)= 0;
-
-  /*
-    If we're setting the same field as the one we're reading from there's 
-    nothing to do. This can happen in 'SET x = x' type of scenarios.
-  */
-  if (to == from)
-    DBUG_RETURN(0);
-
-  res= field_conv(to, from);
-  DBUG_RETURN(res);
+  *null_value= from->is_null();
+  DBUG_RETURN(to->store_field_maybe_null(from, no_conversions));
 }
 
 
@@ -7048,6 +7765,32 @@ int Item::save_str_in_field(Field *field, bool no_conversions)
 }
 
 
+/*
+  Store a hex/bit hybrid value into a field, like the bare 0xHHHH / b'..'
+  literal does (see Item_hex_hybrid::save_in_field): Field::store_hex_hybrid()
+  stores the integer value into a numeric field and the raw bytes into a string
+  field. Used for COALESCE/IF/CASE/... results that stay a hex hybrid.
+*/
+int Item::save_hex_hybrid_in_field(Field *field, bool no_conversions)
+{
+  String *result;
+  CHARSET_INFO *cs= collation.collation;
+  char buff[MAX_FIELD_WIDTH];		// Alloc buffer for small columns
+  str_value.set_buffer_if_not_allocated(buff, sizeof(buff), cs);
+  result= val_str(&str_value);
+  if (null_value)
+  {
+    str_value.set_buffer_if_not_allocated(0, 0, cs);
+    return set_field_to_null_with_conversions(field, no_conversions);
+  }
+
+  field->set_notnull();
+  int error= field->store_hex_hybrid(result->ptr(), result->length());
+  str_value.set_buffer_if_not_allocated(0, 0, cs);
+  return error;
+}
+
+
 int Item::save_real_in_field(Field *field, bool no_conversions)
 {
   double nr= val_real();
@@ -7122,7 +7865,7 @@ Item_string::make_string_literal_concat(THD *thd, const LEX_CSTRING *str)
 {
   append(str->str, (uint32) str->length);
   set_name(thd, &str_value);
-  if (!(collation.repertoire & MY_REPERTOIRE_EXTENDED))
+  if (collation.repertoire_is_subset_of(MY_REPERTOIRE_ASCII))
   {
     // If the string has been pure ASCII so far, check the new part.
     CHARSET_INFO *cs= thd->variables.collation_connection;
@@ -7144,7 +7887,7 @@ Item *Item_string::make_odbc_literal(THD *thd, const LEX_CSTRING *typestr)
 {
   Item_literal *res;
   const Type_handler *h;
-  if (collation.repertoire == MY_REPERTOIRE_ASCII &&
+  if (collation.repertoire_is_subset_of(MY_REPERTOIRE_ASCII) &&
       str_value.length() < MAX_DATE_STRING_REP_LENGTH * 4 &&
       (h= Type_handler::odbc_literal_type_handler(typestr)) &&
       (res= h->create_literal_item(thd, val_str(NULL), false)))
@@ -7179,7 +7922,8 @@ Item *Item_int::clone_constant(THD *thd) const
 }
 
 
-void Item_datetime::set(longlong packed, enum_mysql_timestamp_type ts_type)
+void Item_datetime::set_from_packed(longlong packed,
+                                    enum_mysql_timestamp_type ts_type)
 {
   unpack_time(packed, &ltime, ts_type);
 }
@@ -7193,6 +7937,16 @@ int Item_datetime::save_in_field(Field *field, bool no_conversions)
 longlong Item_datetime::val_int()
 {
   return TIME_to_ulonglong(&ltime);
+}
+
+void Item_datetime::print(String *str, enum_query_type query_type)
+{
+  Datetime dt(current_thd, this);
+  String dt_str;
+  dt.to_string(&dt_str, decimals);
+  str->append('\'');
+  str->append(dt_str);
+  str->append('\'');
 }
 
 int Item_decimal::save_in_field(Field *field, bool no_conversions)
@@ -7241,7 +7995,7 @@ Item *Item_int::neg(THD *thd)
   else if (value < 0 && max_length)
     max_length--;
   value= -value;
-  name= null_clex_str;
+  name= Lex_ident_column();
   return this;
 }
 
@@ -7249,7 +8003,7 @@ Item *Item_decimal::neg(THD *thd)
 {
   my_decimal_neg(&decimal_value);
   unsigned_flag= 0;
-  name= null_clex_str;
+  name= Lex_ident_column();
   max_length= my_decimal_precision_to_length_no_truncation(
                       decimal_value.intg + decimals, decimals, unsigned_flag);
   return this;
@@ -7272,7 +8026,7 @@ Item *Item_float::neg(THD *thd)
     else
     {
       size_t presentation_length= strlen(presentation);
-      if (char *tmp= (char*) thd->alloc(presentation_length + 2))
+      if (char *tmp= thd->alloc(presentation_length + 2))
       {
         tmp[0]= '-';
         // Copy with the trailing '\0'
@@ -7281,7 +8035,7 @@ Item *Item_float::neg(THD *thd)
       }
     }
   }
-  name= null_clex_str;
+  name= Lex_ident_column();
   return this;
 }
 
@@ -7313,7 +8067,7 @@ static uint nr_of_decimals(const char *str, const char *end)
     if (str == end)
       return 0;
     if (*str == 'e' || *str == 'E')
-      return NOT_FIXED_DEC;    
+      return NOT_FIXED_DEC;
     if (*str++ == '.')
       break;
   }
@@ -7349,7 +8103,7 @@ static uint nr_of_decimals(const char *str, const char *end)
   - when parsing XPath query from item_xmlfunc.cc
   We will signal an error if value is not a true double value (overflow):
   eng: Illegal %s '%-.192s' value found during parsing
-  
+
   Note: the string is NOT null terminated when called from item_xmlfunc.cc,
   so this->name will contain some SQL query tail behind the "length" bytes.
   This is Ok for now, as this Item is never seen in SHOW,
@@ -7411,7 +8165,7 @@ inline uint char_val(char X)
 void Item_hex_constant::hex_string_init(THD *thd, const char *str, size_t str_length)
 {
   max_length=(uint)((str_length+1)/2);
-  char *ptr=(char*) thd->alloc(max_length+1);
+  char *ptr= thd->alloc(max_length+1);
   if (!ptr)
   {
     str_value.set("", 0, &my_charset_bin);
@@ -7439,22 +8193,6 @@ void Item_hex_hybrid::print(String *str, enum_query_type query_type)
 }
 
 
-decimal_digits_t Item_hex_hybrid::decimal_precision() const
-{
-  switch (max_length) {// HEX                                 DEC
-  case 0:              // ----                                ---
-  case 1: return 3;    // 0xFF                                255
-  case 2: return 5;    // 0xFFFF                            65535
-  case 3: return 8;    // 0xFFFFFF                       16777215
-  case 4: return 10;   // 0xFFFFFFFF                   4294967295
-  case 5: return 13;   // 0xFFFFFFFFFF              1099511627775
-  case 6: return 15;   // 0xFFFFFFFFFFFF          281474976710655
-  case 7: return 17;   // 0xFFFFFFFFFFFFFF      72057594037927935
-  }
-  return 20;           // 0xFFFFFFFFFFFFFFFF 18446744073709551615
-}
-
-
 void Item_hex_string::print(String *str, enum_query_type query_type)
 {
   str->append("X'",2);
@@ -7468,7 +8206,7 @@ void Item_hex_string::print(String *str, enum_query_type query_type)
   In string context this is a binary string.
   In number context this is a longlong value.
 */
-  
+
 Item_bin_string::Item_bin_string(THD *thd, const char *str, size_t str_length):
   Item_hex_hybrid(thd)
 {
@@ -7478,7 +8216,7 @@ Item_bin_string::Item_bin_string(THD *thd, const char *str, size_t str_length):
   uint power= 1;
 
   max_length= (uint)((str_length + 7) >> 3);
-  if (!(ptr= (char*) thd->alloc(max_length + 1)))
+  if (!(ptr= thd->alloc(max_length + 1)))
     return;
   str_value.set(ptr, max_length, &my_charset_bin);
 
@@ -7561,6 +8299,17 @@ void Item_datetime_literal::print(String *str, enum_query_type query_type)
 }
 
 
+void Item_timestamp_literal::print(String *str, enum_query_type query_type)
+{
+  str->append(STRING_WITH_LEN("TIMESTAMP/*WITH LOCAL TIME ZONE*/'"));
+  char buf[MAX_DATE_STRING_REP_LENGTH];
+  Datetime dt= m_value.to_datetime(current_thd);
+  int length= my_datetime_to_str(dt.get_mysql_time(), buf, decimals);
+  str->append(buf, length);
+  str->append('\'');
+}
+
+
 Item *Item_datetime_literal::clone_constant(THD *thd) const
 {
   return new (thd->mem_root) Item_datetime_literal(thd, &cached_time, decimals);
@@ -7610,6 +8359,17 @@ bool Item_time_literal::get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t fuzzyd
 bool Item_null::send(Protocol *protocol, st_value *buffer)
 {
   return protocol->store_null();
+}
+
+
+/*
+  Create a List<Item> consisting of one element -
+  a single Item_join_operator_plus instance.
+*/
+List<Item> *Item_join_operator_plus::make_as_item_list(THD *thd)
+{
+  Item *item= new (thd->mem_root) Item_join_operator_plus(thd);
+  return item ? List<Item>::make(thd->mem_root, item) : nullptr;
 }
 
 
@@ -7689,6 +8449,32 @@ bool Item_field::send(Protocol *protocol, st_value *buffer)
   return protocol->store(result_field);
 }
 
+bool Item_old_field::send(Protocol *protocol, st_value *buffer)
+{
+  bool result= false;
+  if (field)
+  {
+    (void) change_field_ptr(0);
+    result= Item_field::send(protocol, buffer);
+    (void) change_field_ptr(0);
+  }
+  else
+  {
+    expr->walk(&Item::change_field_ptr, 0, 0);
+    result= expr->send(protocol, buffer);
+    expr->walk(&Item::change_field_ptr, 0, 0);
+  }
+
+  return result;
+}
+
+bool Item_field::change_field_ptr(void *arg)
+{
+  std::swap(field->ptr_old, field->ptr);
+  std::swap(field->null_ptr, field->null_ptr_old);
+  return false;
+}
+
 
 Item* Item::propagate_equal_fields_and_change_item_tree(THD *thd,
                                                         const Context &ctx,
@@ -7702,10 +8488,10 @@ Item* Item::propagate_equal_fields_and_change_item_tree(THD *thd,
 }
 
 
-void Item_field::update_null_value() 
-{ 
-  /* 
-    need to set no_errors to prevent warnings about type conversion 
+void Item_field::update_null_value()
+{
+  /*
+    need to set no_errors to prevent warnings about type conversion
     popping up.
   */
   THD *thd= field->table->in_use;
@@ -7967,7 +8753,7 @@ Item *get_field_item_for_having(THD *thd, Item *item, st_select_lex *sel)
 {
   DBUG_ASSERT(item->type() == Item::FIELD_ITEM ||
               (item->type() == Item::REF_ITEM &&
-               ((Item_ref *) item)->ref_type() == Item_ref::VIEW_REF)); 
+               ((Item_ref *) item)->ref_type() == Item_ref::VIEW_REF));
   Item_field *field_item= NULL;
   table_map map= sel->master_unit()->derived->table->map;
   Item_equal *item_equal= item->get_item_equal();
@@ -7993,7 +8779,7 @@ Item *get_field_item_for_having(THD *thd, Item *item, st_select_lex *sel)
     return ref;
   }
   DBUG_ASSERT(0);
-  return NULL; 
+  return NULL;
 }
 
 
@@ -8030,14 +8816,28 @@ Item *Item_direct_view_ref::derived_field_transformer_for_having(THD *thd,
 }
 
 
-static 
+/*
+  @brief
+    Given an @p item from this select, check if it originates from
+    derived table made from select @p sel. If yes, return the item
+    expression from select @p sel that produces it.
+
+  @note
+    Also check the multiple equality that @p item is a member of.
+
+  @return
+    The item in sel's select list that is the source for @p item.
+    NULL if the item is not found.
+*/
+
+static
 Item *find_producing_item(Item *item, st_select_lex *sel)
 {
   DBUG_ASSERT(item->type() == Item::FIELD_ITEM ||
               item->type() == Item::TRIGGER_FIELD_ITEM ||
               item->type() == Item::INSERT_VALUE_ITEM ||
               (item->type() == Item::REF_ITEM &&
-               ((Item_ref *) item)->ref_type() == Item_ref::VIEW_REF)); 
+               ((Item_ref *) item)->ref_type() == Item_ref::VIEW_REF));
   Item_field *field_item= NULL;
   Item_equal *item_equal= item->get_item_equal();
   table_map tab_map= sel->master_unit()->derived->table->map;
@@ -8079,6 +8879,16 @@ Item *Item_field::derived_field_transformer_for_where(THD *thd, uchar *arg)
       producing_clone->marker|= MARKER_SUBSTITUTION;
     return producing_clone;
   }
+  /*
+    This item doesn't come from the SELECT that we're pushing condition into.
+    This can be due to:
+     - This item refers to a constant expression. Currently we push those
+       down anyway.
+     - This item is inside Item_direct_view_ref object, call it $REF. $REF
+       participates in multiple equality which includes a pushable item $PI.
+       $REF->derived_field_transformer_for_where() will make sure that $PI
+       is pushed down instead.
+  */
   return this;
 }
 
@@ -8110,6 +8920,17 @@ Item *Item_field::grouping_field_transformer_for_where(THD *thd, uchar *arg)
       producing_clone->marker|= MARKER_SUBSTITUTION;
     return producing_clone;
   }
+  /*
+    We get here in two cases:
+    1. This is DEFAULT(field). TODO: Should this be pushed?
+    2. This item doesn't come from the SELECT that we're pushing condition
+     - This item refers to a constant expression. Currently we push those
+       down anyway.
+     - This item is inside Item_direct_view_ref object, call it $REF. $REF
+       participates in multiple equality which includes a pushable item $PI.
+       $REF->derived_field_transformer_for_where() will make sure that $PI
+       is pushed down instead.
+  */
   return this;
 }
 
@@ -8133,21 +8954,25 @@ Item_direct_view_ref::grouping_field_transformer_for_where(THD *thd,
 
 void Item_field::print(String *str, enum_query_type query_type)
 {
-  if (field && field->table->const_table &&
-      !(query_type & (QT_NO_DATA_EXPANSION | QT_VIEW_INTERNAL)))
+  /*
+    If the field refers to a constant table, print the value.
+    There are two exceptions:
+    1. For temporary (aka "work") tables, we can only access the derived temp.
+       tables. Other kinds of tables might already have been dropped.
+    2. Don't print constants if QT_NO_DATA_EXPANSION or QT_VIEW_INTERNAL is
+       specified.
+  */
+  if ((refers_to_temp_table != REFERS_TO_OTHER_TMP) &&             // (1)
+      !(query_type & (QT_NO_DATA_EXPANSION | QT_VIEW_INTERNAL)) && // (2)
+      field && field->table->const_table)
   {
     print_value(str);
     return;
   }
-  Item_ident::print(str, query_type);
-}
-
-
-void Item_temptable_field::print(String *str, enum_query_type query_type)
-{
   /*
     Item_ident doesn't have references to the underlying Field/TABLE objects,
-    so it's ok to use the following:
+    so it's safe to make the following call even when the table is not
+    available already:
   */
   Item_ident::print(str, query_type);
 }
@@ -8179,7 +9004,7 @@ public:
   st_select_lex *current_select;
   void visit_field(Item_field *item) override
   {
-    // Find which select the field is in. This is achieved by walking up 
+    // Find which select the field is in. This is achieved by walking up
     // the select tree and looking for the table of interest.
     st_select_lex *sel;
     for (sel= current_select;
@@ -8449,7 +9274,7 @@ bool Item_ref::fix_fields(THD *thd, Item **reference)
         if (thd->lex->in_sum_func &&
             last_checked_context->select_lex->parent_lex ==
             context->select_lex->parent_lex &&
-            thd->lex->in_sum_func->nest_level >= 
+            thd->lex->in_sum_func->nest_level >=
             last_checked_context->select_lex->nest_level)
           set_if_bigger(thd->lex->in_sum_func->max_arg_level,
                         last_checked_context->select_lex->nest_level);
@@ -8474,7 +9299,7 @@ bool Item_ref::fix_fields(THD *thd, Item **reference)
       if (thd->lex->in_sum_func &&
           last_checked_context->select_lex->parent_lex ==
           context->select_lex->parent_lex &&
-          thd->lex->in_sum_func->nest_level >= 
+          thd->lex->in_sum_func->nest_level >=
           last_checked_context->select_lex->nest_level)
         set_if_bigger(thd->lex->in_sum_func->max_arg_level,
                       last_checked_context->select_lex->nest_level);
@@ -8488,7 +9313,7 @@ bool Item_ref::fix_fields(THD *thd, Item **reference)
       1. outer reference (will be fixed later by the fix_inner_refs function);
       2. an unnamed reference inside an aggregate function.
   */
-  if (!set_properties_only && 
+  if (!set_properties_only &&
       !((*ref)->type() == REF_ITEM &&
        ((Item_ref *)(*ref))->ref_type() == OUTER_REF) &&
       (((*ref)->with_sum_func() && name.str &&
@@ -8599,7 +9424,7 @@ Item* Item_ref::transform(THD *thd, Item_transformer transformer, uchar *arg)
   item the old item is substituted for a new one. After this the
   transformer is applied to the Item_ref object itself.
   The compile function is not called if the analyzer returns NULL
-  in the parameter arg_p. 
+  in the parameter arg_p.
 
   @param analyzer      the analyzer callback function to be applied to the
                        nodes of the tree of the object
@@ -8811,7 +9636,7 @@ bool Item_ref::get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t fuzzydate)
 
 bool Item_ref::val_native(THD *thd, Native *to)
 {
-  return val_native_from_item(thd, *ref, to);
+  return val_native_result_from_item(thd, *ref, to);
 }
 
 
@@ -9415,7 +10240,12 @@ int Item_cache_wrapper::save_in_field(Field *to, bool no_conversions)
 Item* Item_cache_wrapper::get_tmp_table_item(THD *thd)
 {
   if (!orig_item->with_sum_func() && !orig_item->const_item())
-    return new (thd->mem_root) Item_temptable_field(thd, result_field);
+  {
+    auto item_field= new (thd->mem_root) Item_field(thd, result_field);
+    if (item_field)
+      item_field->set_refers_to_temp_table();
+    return item_field;
+  }
   return copy_or_same(thd);
 }
 
@@ -9471,6 +10301,14 @@ bool Item_direct_view_ref::fix_fields(THD *thd, Item **reference)
   return FALSE;
 }
 
+
+bool Item_direct_view_ref::add_maybe_null_after_ora_join_processor(void *arg)
+{
+  if (!maybe_null() && view->table && view->table->maybe_null)
+    set_maybe_null();
+  return 0;
+}
+
 /*
   Prepare referenced outer field then call usual Item_direct_ref::fix_fields
 
@@ -9522,14 +10360,14 @@ void Item_ref::fix_after_pullout(st_select_lex *new_parent, Item **refptr,
   Mark references from inner selects used in group by clause
 
   The method is used by the walk method when called for the expressions
-  from the group by clause. The callsare  occurred in the function
+  from the group by clause. The calls occur in the function
   fix_inner_refs invoked by JOIN::prepare.
   The parameter passed to Item_outer_ref::check_inner_refs_processor
   is the iterator over the list of inner references from the subselects
   of the select to be prepared. The function marks those references
-  from this list whose occurrences are encountered in the group by 
-  expressions passed to the walk method.  
- 
+  from this list whose occurrences are encountered in the group by
+  expressions passed to the walk method.
+
   @param arg  pointer to the iterator over a list of inner references
 
   @return
@@ -9563,7 +10401,7 @@ bool Item_outer_ref::check_inner_refs_processor(void *arg)
   items are of the same type.
 
   @param item        item to compare with
-  @param binary_cmp  make binary comparison
+  @param config      comparison rules, see Item::Eq_config
 
   @retval
     TRUE    Referenced item is equal to given item
@@ -9571,7 +10409,7 @@ bool Item_outer_ref::check_inner_refs_processor(void *arg)
     FALSE   otherwise
 */
 
-bool Item_direct_view_ref::eq(const Item *item, bool binary_cmp) const
+bool Item_direct_view_ref::eq(const Item *item, const Eq_config &config) const
 {
   if (item->type() == REF_ITEM)
   {
@@ -9591,7 +10429,7 @@ Item_equal *Item_direct_view_ref::find_item_equal(COND_EQUAL *cond_equal)
   Item* field_item= real_item();
   if (field_item->type() != FIELD_ITEM)
     return NULL;
-  return ((Item_field *) field_item)->find_item_equal(cond_equal);  
+  return ((Item_field *) field_item)->find_item_equal(cond_equal);
 }
 
 
@@ -9614,7 +10452,7 @@ Item_equal *Item_direct_view_ref::find_item_equal(COND_EQUAL *cond_equal)
     This function is supposed to be called as a callback parameter in calls
     of the compile method.
 
-  @note 
+  @note
     The function calls Item_field::propagate_equal_fields() for the field item
     this->real_item() to do the job. Then it takes the pointer to equal_item
     from this field item and assigns it to this->item_equal.
@@ -9659,21 +10497,21 @@ Item *Item_ref::propagate_equal_fields(THD *thd, const Context &ctx,
 
   @details
   If this->item_equal points to some item and coincides with arg then
-  the function returns a pointer to a field item that is referred to by the 
+  the function returns a pointer to a field item that is referred to by the
   first element of the item_equal list which the Item_direct_view_ref
   object belongs to unless item_equal contains  a constant item. In this
   case the function returns this constant item (if the substitution does
-   not require conversion).   
+   not require conversion).
   If the Item_direct_view_ref object does not refer any Item_equal object
   'this' is returned .
 
-  @param arg   NULL or points to so some item of the Item_equal type  
+  @param arg   NULL or points to so some item of the Item_equal type
 
   @note
     This function is supposed to be called as a callback parameter in calls
     of the transformer method.
 
-  @note 
+  @note
     The function calls Item_field::replace_equal_field for the field item
     this->real_item() to do the job.
 
@@ -9708,14 +10546,13 @@ Item_field::excl_dep_on_grouping_fields(st_select_lex *sel)
   return find_matching_field_pair(this, sel->grouping_tmp_fields) != NULL;
 }
 
-
 bool Item_direct_view_ref::excl_dep_on_table(table_map tab_map)
 {
   table_map used= used_tables();
   if (used & (OUTER_REF_TABLE_BIT | RAND_TABLE_BIT))
     return false;
   if (!(used & ~tab_map))
-    return true; 
+    return true;
   if (item_equal)
   {
     DBUG_ASSERT(real_item()->type() == Item::FIELD_ITEM);
@@ -9731,7 +10568,7 @@ bool Item_direct_view_ref::excl_dep_on_grouping_fields(st_select_lex *sel)
   {
     DBUG_ASSERT(real_item()->type() == Item::FIELD_ITEM);
     return (find_matching_field_pair(this, sel->grouping_tmp_fields) != NULL);
-  }    
+  }
   return (*ref)->excl_dep_on_grouping_fields(sel);
 }
 
@@ -9743,12 +10580,39 @@ bool Item_args::excl_dep_on_grouping_fields(st_select_lex *sel)
     if (args[i]->type() == Item::FUNC_ITEM &&
         ((Item_func *)args[i])->functype() == Item_func::UDF_FUNC)
       return false;
-    if (args[i]->const_item())
+    /*
+      Constant expression doesn't need to be checked.
+      BUT if it still reports to have references to tables, we must check that
+      only allowed columns are referred.
+    */
+    if (args[i]->const_item() && !args[i]->used_tables())
       continue;
     if (!args[i]->excl_dep_on_grouping_fields(sel))
       return false;
   }
   return true;
+}
+
+
+/*
+  Create an Item_field instance for every Field in the virtual table.
+*/
+bool
+Item_args::add_array_of_item_field(THD *thd, const Virtual_tmp_table &vtable)
+{
+  DBUG_ASSERT(vtable.s->fields);
+  DBUG_ASSERT(!arg_count);
+
+  if (alloc_arguments(thd, vtable.s->fields))
+    return true;
+
+  for (arg_count= 0; arg_count < vtable.s->fields; arg_count++)
+  {
+    if (!(args[arg_count]= new (thd->mem_root)
+                             Item_field(thd, vtable.field[arg_count])))
+      return true;
+  }
+  return false;
 }
 
 
@@ -9792,10 +10656,10 @@ bool Item_direct_view_ref::val_bool_result()
 }
 
 
-bool Item_default_value::eq(const Item *item, bool binary_cmp) const
+bool Item_default_value::eq(const Item *item, const Eq_config &config) const
 {
-  return item->type() == DEFAULT_VALUE_ITEM && 
-    ((Item_default_value *)item)->arg->eq(arg, binary_cmp);
+  return item->type() == DEFAULT_VALUE_ITEM &&
+    ((Item_default_value *)item)->arg->eq(arg, config);
 }
 
 
@@ -9845,6 +10709,12 @@ void Item_default_value::calculate()
   if (field->default_value)
     field->set_default();
   DEBUG_SYNC(field->table->in_use, "after_Item_default_value_calculate");
+}
+
+bool Item_default_value::val_bool()
+{
+  calculate();
+  return Item_field::val_bool();
 }
 
 bool Item_default_value::val_native(THD *thd, Native *to)
@@ -9952,6 +10822,115 @@ bool Item_default_value::val_native_result(THD *thd, Native *to)
 }
 
 
+/*
+  We're processing an expression with a (+) operator somewhere.
+  We encounter reference to 'table.column' (with the(+) or not).
+  Add table to the oracle outer join structure we're building
+*/
+
+bool Item_ident::ora_join_add_table_ref(ora_join_processor_param *arg,
+                                        TABLE_LIST *table)
+{
+  DBUG_ASSERT(fixed());
+  TABLE_LIST *err_table= NULL;
+
+  if (with_ora_join())
+  {
+    // This an item with (+) operator, the referred table is INNER.
+    if (arg->inner == NULL)
+    {
+      arg->inner= table;
+      // Make sure this table is not also in the list of OUTER tables.
+      List_iterator_fast<TABLE_LIST> it(arg->outer);
+      TABLE_LIST *t;
+      while ((t= it++))
+      {
+        if (t == table)
+        {
+          err_table= t;
+          goto err;
+        }
+      }
+    }
+    else
+    {
+      // Cannot have two INNER tables, like t1.col=t2.col(+) + t3.col(+)
+      if (arg->inner != table)
+      {
+        err_table= arg->inner;
+        goto err;
+      }
+    }
+  }
+  else
+  {
+    // No (+) operator, this is an outer table.
+    List_iterator_fast<TABLE_LIST> it(arg->outer);
+    TABLE_LIST *t;
+
+    // Check if this table is already in the list of outer tables
+    while ((t= it++))
+    {
+      if (t == table)
+        break;
+    }
+    if (t == NULL)
+    {
+      // Check that this table is also used as INNER by this condition
+      if (table == arg->inner)
+      {
+        err_table= arg->inner;
+        goto err;
+      }
+      arg->outer.push_back(table);
+    }
+  }
+  return FALSE;
+err:
+  // it is not marked all tables as outer or several inner or outer tables
+  if (table == err_table)
+  {
+    // self reference (simple case of cyclic reference)
+    my_error(ER_INVALID_USE_OF_ORA_JOIN_CYCLE, MYF(0));
+  }
+  else
+  {
+    my_error(ER_INVALID_USE_OF_ORA_JOIN_ONE_TABLE, MYF(0),
+             err_table->alias.str,
+             table->alias.str,
+             (with_ora_join()?"INNER":"OUTER"));
+  }
+  return TRUE;
+}
+
+
+bool Item_field::ora_join_processor(void *arg)
+{
+  DBUG_ASSERT(field->table->pos_in_table_list);
+  return Item_ident::ora_join_add_table_ref((ora_join_processor_param *)arg,
+                                            field->table->pos_in_table_list);
+}
+
+
+bool Item_direct_view_ref::ora_join_processor(void *arg)
+{
+  DBUG_ASSERT(view);
+  return Item_ident::ora_join_add_table_ref((ora_join_processor_param *)arg,
+                                            view);
+}
+
+
+bool Item_ref::ora_join_processor(void *arg)
+{
+  if (with_ora_join())
+  {
+    // It should not happened
+    my_error(ER_INVALID_USE_OF_ORA_JOIN, MYF(0));
+    return TRUE;
+  }
+  return FALSE;
+}
+
 table_map Item_default_value::used_tables() const
 {
   if (!field || !field->default_value)
@@ -9968,7 +10947,8 @@ bool Item_default_value::register_field_in_read_map(void *arg)
   if (!table || (table && table == field->table))
   {
     if (field->default_value && field->default_value->expr)
-      res= field->default_value->expr->walk(&Item::register_field_in_read_map,1,arg);
+      res= field->default_value->expr->walk(&Item::register_field_in_read_map,
+                                            arg, WALK_SUBQUERY);
   }
   else if (result_field && table == result_field->table)
   {
@@ -9981,7 +10961,7 @@ bool Item_default_value::register_field_in_read_map(void *arg)
 /**
   This method like the walk method traverses the item tree, but at the
   same time it can replace some nodes in the tree.
-*/ 
+*/
 
 Item *Item_default_value::transform(THD *thd, Item_transformer transformer,
                                     uchar *args)
@@ -10078,10 +11058,10 @@ error:
 
 }
 
-bool Item_insert_value::eq(const Item *item, bool binary_cmp) const
+bool Item_insert_value::eq(const Item *item, const Eq_config &config) const
 {
   return item->type() == INSERT_VALUE_ITEM &&
-    ((Item_insert_value *)item)->arg->eq(arg, binary_cmp);
+    ((Item_insert_value *)item)->arg->eq(arg, config);
 }
 
 
@@ -10110,7 +11090,8 @@ bool Item_insert_value::fix_fields(THD *thd, Item **items)
 
   Item_field *field_arg= (Item_field *)arg;
 
-  if (field_arg->field->table->insert_values)
+  if (field_arg->field->table->insert_values &&
+      thd->where != THD_WHERE::VALUES_CLAUSE)
   {
     Field *def_field= (Field*) thd->alloc(field_arg->field->size_of());
     if (!def_field)
@@ -10134,6 +11115,7 @@ bool Item_insert_value::fix_fields(THD *thd, Item **items)
       set_field(tmp_field);
       // the index is important when read bits set
       tmp_field->field_index= field_arg->field->field_index;
+      tmp_field->vcol_info= field_arg->field->vcol_info;
     }
   }
   return FALSE;
@@ -10184,20 +11166,18 @@ void Item_trigger_field::setup_field(THD *thd, TABLE *table,
     Try to find field by its name and if it will be found
     set field_idx properly.
   */
-  (void)find_field_in_table(thd, table, field_name.str, field_name.length,
-                            0, &field_idx);
+  (void)find_field_in_table(thd, table, field_name, 0, &field_idx);
   thd->column_usage= saved_column_usage;
   triggers= table->triggers;
   table_grants= table_grant_info;
 }
 
 
-bool Item_trigger_field::eq(const Item *item, bool binary_cmp) const
+bool Item_trigger_field::eq(const Item *item, const Eq_config &config) const
 {
   return item->type() == TRIGGER_FIELD_ITEM &&
          row_version == ((Item_trigger_field *)item)->row_version &&
-         !lex_string_cmp(system_charset_info, &field_name,
-                         &((Item_trigger_field *)item)->field_name);
+         field_name.streq(((Item_trigger_field *)item)->field_name);
 }
 
 
@@ -10213,9 +11193,11 @@ void Item_trigger_field::set_required_privilege(bool rw)
 
 bool Item_trigger_field::set_value(THD *thd, sp_rcontext * /*ctx*/, Item **it)
 {
-  Item *item= thd->sp_prepare_func_item(it);
+  if (fix_fields_if_needed(thd, NULL))
+    return true;
 
-  if (!item || fix_fields_if_needed(thd, NULL))
+  Item *item= thd->sp_fix_func_item_for_assignment(field, it);
+  if (!item)
     return true;
   if (field->vers_sys_field())
     return false;
@@ -10228,10 +11210,35 @@ bool Item_trigger_field::set_value(THD *thd, sp_rcontext * /*ctx*/, Item **it)
 
   int err_code= item->save_in_field(field, 0);
 
+  /*
+    A routine with dynamic SQL is rejected before the trigger is invoked
+    (open_and_process_routine(), Item_sp::execute_impl()), so the evaluation
+    above cannot have closed the caller's tables: field->table is still valid.
+  */
+  DBUG_ASSERT(thd->open_tables != nullptr);
   field->table->copy_blobs= copy_blobs_saved;
   field->set_has_explicit_value();
 
-  return err_code < 0;
+  return err_code < 0 || thd->is_error()/*e.g. PS command failed*/;
+}
+
+
+/**
+  Check whether a value of the clause OLD or NEW can produce meaning value:
+    for INSERT event, evaluation of the OLD clause should return NULL;
+    for DELETE event, evaluation of the NEW clause should return NULL.
+
+  @param thd  current thread context
+*/
+
+void
+Item_trigger_field::check_new_old_qulifiers_comform_with_trg_event(THD *thd)
+{
+  if ((thd->current_trg_event() == TRG_EVENT_INSERT && row_version == OLD_ROW) ||
+      (thd->current_trg_event() == TRG_EVENT_DELETE && row_version == NEW_ROW))
+    null_value= true;
+  else
+    null_value= false;
 }
 
 
@@ -10262,8 +11269,7 @@ bool Item_trigger_field::fix_fields(THD *thd, Item **items)
       if (check_grant_column(thd, table_grants,
                              triggers->trigger_table->s->db.str,
                              triggers->trigger_table->s->table_name.str,
-                             field_name.str, field_name.length,
-                             thd->security_ctx))
+                             field_name, thd->security_ctx))
         return TRUE;
     }
 #endif // NO_EMBEDDED_ACCESS_CHECKS
@@ -10271,6 +11277,7 @@ bool Item_trigger_field::fix_fields(THD *thd, Item **items)
     field= (row_version == OLD_ROW) ? triggers->old_field[field_idx] :
                                       triggers->new_field[field_idx];
     set_field(field);
+    check_new_old_qulifiers_comform_with_trg_event(thd);
     base_flags|= item_base_t::FIXED;
     return FALSE;
   }
@@ -10295,6 +11302,52 @@ bool Item_trigger_field::check_vcol_func_processor(void *arg)
   return mark_unsupported_function(ver, field_name.str, arg, VCOL_IMPOSSIBLE);
 }
 
+
+int Item_trigger_field::save_in_field(Field *to, bool no_conversions)
+{
+  if (null_value)
+    return set_field_to_null_with_conversions(to, no_conversions);
+
+  return Item_field::save_in_field(to, no_conversions);
+}
+
+
+double Item_trigger_field::val_real()
+{
+  if (null_value)
+    return 0.0;
+  return Item_field::val_real();
+}
+
+longlong Item_trigger_field::val_int()
+{
+  if (null_value)
+    return 0;
+  return Item_field::val_int();
+}
+
+bool Item_trigger_field::val_bool()
+{
+  if (null_value)
+    return false;
+  return Item_field::val_bool();
+}
+
+my_decimal *
+Item_trigger_field::val_decimal(my_decimal *decimal_value)
+{
+  if (null_value)
+    return 0;
+  return Item_field::val_decimal(decimal_value);
+}
+
+String *
+Item_trigger_field::val_str(String *str)
+{
+  if (null_value)
+    return nullptr;
+  return Item_field::val_str(str);
+}
 
 void Item_trigger_field::cleanup()
 {
@@ -10345,8 +11398,8 @@ void resolve_const_item(THD *thd, Item **ref, Item *comp_item)
 
   @return Returns an integer greater than, equal to, or less than 0 if
           the value stored in the field is greater than, equal to,
-          or less than the original Item. A 0 may also be returned if 
-          out of memory.          
+          or less than the original Item. A 0 may also be returned if
+          out of memory.
 
   @note We use this in the range optimizer/partition pruning,
         because in some cases we can't store the value in the field
@@ -10373,6 +11426,21 @@ int stored_field_cmp_to_item(THD *thd, Field *field, Item *item)
 }
 
 
+int stored_field_cmp_to_item_no_warnings(THD *thd, Field *field, Item *item)
+{
+  Suppress_warnings_and_notes_error_handler warning_handler;
+  thd->push_internal_handler(&warning_handler);
+  int res= stored_field_cmp_to_item(thd, field, item);
+  thd->pop_internal_handler();
+  return res;
+}
+
+
+bool Item_trigger_type_of_statement::val_bool()
+{
+  return m_trigger_stmt_type == m_thd->current_active_stmt();
+}
+
 void Item_cache::store(Item *item)
 {
   example= item;
@@ -10383,19 +11451,31 @@ void Item_cache::store(Item *item)
 
 void Item_cache::print(String *str, enum_query_type query_type)
 {
-  if (example &&                                 // There is a cached item
-      (query_type & QT_NO_DATA_EXPANSION))       // Caller is show-create-table
-  {
-    // Instead of "cache" or the cached value, print the cached item name
-    example->print(str, query_type);
-    return;
-  }
-
-  if (value_cached)
+  /*
+    A cache that already holds a value prints it as a literal, except for
+    show-create-table, which prints the cached item instead of data.
+  */
+  if (value_cached && (!(query_type & QT_NO_DATA_EXPANSION) || !example))
   {
     print_value(str);
     return;
   }
+
+  if (example &&                                 // There is a cached item
+      (query_type & (QT_NO_DATA_EXPANSION |      // Caller is show-create-table
+                     QT_PARSABLE)))              // or needs parsable output
+  {
+    /*
+      Instead of "cache" or the cached value, print the cached item name.
+      For QT_PARSABLE the receiver evaluates the item itself, so the caller
+      must not push down non-deterministic or session-dependent items.
+    */
+    example->print(str, query_type);
+    return;
+  }
+
+  /* A parsable string must not get here: "<cache>(" is not valid SQL */
+  DBUG_ASSERT(!(query_type & QT_PARSABLE));
   str->append(STRING_WITH_LEN("<cache>("));
   if (example)
     example->print(str, query_type);
@@ -10423,7 +11503,11 @@ bool Item_cache_bool::cache_value()
   if (!example)
     return false;
   value_cached= true;
+  THD *thd= current_thd;
+  const bool err= thd->is_error();
   value= example->val_bool_result();
+  if (!err && thd->is_error())
+    value_cached= false;
   null_value_inside= null_value= example->null_value;
   unsigned_flag= false;
   return true;
@@ -10435,7 +11519,11 @@ bool  Item_cache_int::cache_value()
   if (!example)
     return FALSE;
   value_cached= TRUE;
+  THD *thd= current_thd;
+  const bool err= thd->is_error();
   value= example->val_int_result();
+  if (!err && thd->is_error())
+    value_cached= false;
   null_value_inside= null_value= example->null_value;
   unsigned_flag= example->unsigned_flag;
   return TRUE;
@@ -10496,7 +11584,7 @@ Item *Item_cache_int::convert_to_basic_const_item(THD *thd)
             (Item*) new (thd->mem_root) Item_null(thd) :
 	    (Item*) new (thd->mem_root) Item_int(thd, val_int(), max_length);
   return new_item;
-} 
+}
 
 
 Item_cache_temporal::Item_cache_temporal(THD *thd, const Type_handler *handler)
@@ -10512,7 +11600,11 @@ bool Item_cache_temporal::cache_value()
   if (!example)
     return false;
   value_cached= true;
-  value= example->val_datetime_packed_result(current_thd);
+  THD *thd= current_thd;
+  const bool err= thd->is_error();
+  value= example->val_datetime_packed_result(thd);
+  if (!err && thd->is_error())
+    value_cached= false;
   null_value_inside= null_value= example->null_value;
   return true;
 }
@@ -10523,7 +11615,11 @@ bool Item_cache_time::cache_value()
   if (!example)
     return false;
   value_cached= true;
-  value= example->val_time_packed_result(current_thd);
+  THD *thd= current_thd;
+  const bool err= thd->is_error();
+  value= example->val_time_packed_result(thd);
+  if (!err && thd->is_error())
+    value_cached= false;
   null_value_inside= null_value= example->null_value;
   return true;
 }
@@ -10651,8 +11747,12 @@ bool Item_cache_timestamp::cache_value()
   if (!example)
     return false;
   value_cached= true;
+  THD *thd= current_thd;
+  const bool err= thd->is_error();
   null_value_inside= null_value=
-    example->val_native_with_conversion_result(current_thd, &m_native, type_handler());
+    example->val_native_with_conversion_result(thd, &m_native, type_handler());
+  if (!err && thd->is_error())
+    value_cached= false;
   return true;
 }
 
@@ -10662,7 +11762,11 @@ bool Item_cache_real::cache_value()
   if (!example)
     return FALSE;
   value_cached= TRUE;
+  THD *thd= current_thd;
+  const bool err= thd->is_error();
   value= example->val_result();
+  if (!err && thd->is_error())
+    value_cached= false;
   null_value_inside= null_value= example->null_value;
   return TRUE;
 }
@@ -10721,7 +11825,7 @@ Item *Item_cache_real::convert_to_basic_const_item(THD *thd)
 	    (Item*) new (thd->mem_root) Item_float(thd, val_real(),
                                                    decimals);
   return new_item;
-} 
+}
 
 
 bool Item_cache_decimal::cache_value()
@@ -10729,7 +11833,11 @@ bool Item_cache_decimal::cache_value()
   if (!example)
     return FALSE;
   value_cached= TRUE;
+  THD *thd= current_thd;
+  const bool err= thd->is_error();
   my_decimal *val= example->val_decimal_result(&decimal_value);
+  if (!err && thd->is_error())
+    value_cached= false;
   if (!(null_value_inside= null_value= example->null_value) &&
         val != &decimal_value)
     my_decimal2decimal(val, &decimal_value);
@@ -10774,7 +11882,7 @@ Item *Item_cache_decimal::convert_to_basic_const_item(THD *thd)
      new_item= (Item*) new (thd->mem_root) Item_decimal(thd, tmp.ptr());
   }
   return new_item;
-} 
+}
 
 
 bool Item_cache_str::cache_value()
@@ -10785,8 +11893,12 @@ bool Item_cache_str::cache_value()
     return FALSE;
   }
   value_cached= TRUE;
+  THD *thd= current_thd;
+  const bool err= thd->is_error();
   value_buff.set(buffer, sizeof(buffer), example->collation.collation);
   value= example->str_result(&value_buff);
+  if (!err && thd->is_error())
+    value_cached= false;
   if ((null_value= null_value_inside= example->null_value))
     value= 0;
   else if (value != &value_buff)
@@ -10794,7 +11906,7 @@ bool Item_cache_str::cache_value()
     /*
       We copy string value to avoid changing value if 'item' is table field
       in queries like following (where t1.c is varchar):
-      select a, 
+      select a,
              (select a,b,c from t1 where t1.a=t2.a) = ROW(a,2,'a'),
              (select c from t1 where a=t2.a)
         from t2;
@@ -10804,6 +11916,7 @@ bool Item_cache_str::cache_value()
   }
   else
     value_buff.copy();
+  value_buff.mark_as_const();
   return TRUE;
 }
 
@@ -10852,9 +11965,7 @@ int Item_cache_str::save_in_field(Field *field, bool no_conversions)
 bool Item_cache_row::allocate(THD *thd, uint num)
 {
   item_count= num;
-  return (!values &&
-          !(values=
-	    (Item_cache **) thd->calloc(sizeof(Item_cache *)*item_count)));
+  return (!values && !(values= thd->calloc<Item_cache *>(item_count)));
 }
 
 
@@ -11076,7 +12187,7 @@ st_select_lex *Item_ident::get_depended_from() const
 
 table_map Item_ref::used_tables() const		
 {
-  return get_depended_from() ? OUTER_REF_TABLE_BIT : (*ref)->used_tables(); 
+  return get_depended_from() ? OUTER_REF_TABLE_BIT : (*ref)->used_tables();
 }
 
 
@@ -11124,6 +12235,25 @@ table_map Item_direct_view_ref::not_null_tables() const
    return get_null_ref_table()->map;
 }
 
+void Item_direct_view_ref::print(String *str, enum_query_type query_type)
+{
+  /*
+    If the view/derived table was not merged then this field name must
+    be complemented with the view name/derived table alias.
+    For example, for "SELECT a FROM (SELECT a FROM t1) q" field `a` in the
+    select list must be printed as `q`.`a`.
+    Ancestor class Item_ident contains the correct table_name for that case.
+    But if the view was merged then the initial `q` does not make sense
+    any more so print the Item_ref contents. Field `a` will be printed
+    as `t1`.`a` then
+  */
+  if (!view->merged)
+    Item_ident::print(str, query_type);
+  else
+    Item_ref::print(str, query_type);
+
+}
+
 /*
   we add RAND_TABLE_BIT to prevent moving this item from HAVING to WHERE
 */
@@ -11147,7 +12277,7 @@ const char *dbug_print_item(Item *item)
   str.length(0);
   if (!item)
     return "(Item*)NULL";
-  
+
   THD *thd= current_thd;
   ulonglong save_option_bits= thd->variables.option_bits;
   thd->variables.option_bits &= ~OPTION_QUOTE_SHOW_CREATE;
@@ -11161,6 +12291,29 @@ const char *dbug_print_item(Item *item)
   else
     return "Couldn't fit into buffer";
 }
+
+
+/*
+  Return the optimizer trace collected so far for the current thread.
+*/
+
+const char *dbug_print_opt_trace()
+{
+  if (current_thd)
+  {
+    if (current_thd->opt_trace.is_started())
+    {
+      String *s= const_cast<String *>(current_thd->opt_trace
+                    .get_current_json()->output.get_string());
+      return s->c_ptr();
+    }
+    else
+      return "Trace empty";
+  }
+  else
+    return "No Thread";
+}
+
 
 const char *dbug_print_select(SELECT_LEX *sl)
 {
@@ -11209,6 +12362,443 @@ const char *dbug_print_unit(SELECT_LEX_UNIT *un)
 const char *dbug_print(Item *x)            { return dbug_print_item(x);   }
 const char *dbug_print(SELECT_LEX *x)      { return dbug_print_select(x); }
 const char *dbug_print(SELECT_LEX_UNIT *x) { return dbug_print_unit(x);   }
+
+
+/*
+  Debugger helper functions for visualizing TABLE_LIST join structures.
+
+  All functions return const char* into a static buffer, following the same
+  pattern as dbug_print_item() above.
+
+    (gdb) p dbug_print(join_list)
+    (gdb) p dbug_print(table)
+    (gdb) p dbug_print(table->nested_join)
+
+
+  NOTE: for nice formatting in gdb:
+    (gdb) printf "%s", dbug_print(join_tab)
+
+  NOTE: for nice formatting in lldb:
+    (lldb) p printf("%s", dbug_print(table))
+*/
+
+static char dbug_join_print_buf[16384];
+
+static void dbug_join_indent(String *out, int depth)
+{
+  for (int i= 0; i < depth; i++)
+    out->append("  ", 2);
+}
+
+static const char *dbug_join_type_str(uint outer_join)
+{
+  if (!outer_join)
+    return "INNER";
+  if (outer_join & JOIN_TYPE_RIGHT)
+    return "RIGHT";
+  if (outer_join & JOIN_TYPE_LEFT)
+    return "LEFT";
+  if (outer_join & JOIN_TYPE_OUTER)
+    return "OUTER(marker)";
+  return "???";
+}
+
+static const char *dbug_safe_alias(const TABLE_LIST *tbl)
+{
+  if (tbl->alias.str && tbl->alias.length)
+    return tbl->alias.str;
+  if (tbl->table_name.str && tbl->table_name.length)
+    return tbl->table_name.str;
+  return "<unnamed>";
+}
+
+static void dbug_str_append(String *out, const char *s)
+{
+  out->append(s, strlen(s));
+}
+
+static void dbug_str_append_ptr(String *out, const void *p)
+{
+  char tmp[32];
+  size_t len= (size_t)snprintf(tmp, sizeof(tmp), "%p", p);
+  out->append(tmp, len);
+}
+
+static void dbug_str_append_uint(String *out, uint val)
+{
+  char tmp[16];
+  size_t len= (size_t)snprintf(tmp, sizeof(tmp), "%u", val);
+  out->append(tmp, len);
+}
+
+static void dbug_str_append_hex(String *out, ulonglong val)
+{
+  char tmp[32];
+  size_t len= (size_t)snprintf(tmp, sizeof(tmp), "0x%llx", val);
+  out->append(tmp, len);
+}
+
+static void dbug_str_append_item(String *out, Item *item)
+{
+  if (!item)
+    out->append("NULL", 4);
+  else
+    item->print(out, QT_ORDINARY);
+}
+
+static void dbug_dump_table_to_str(String *out, const TABLE_LIST *tbl,
+                                   int depth)
+{
+  if (!tbl)
+  {
+    dbug_join_indent(out, depth);
+    out->append("(null TABLE_LIST*)\n", 19);
+    return;
+  }
+
+  dbug_join_indent(out, depth);
+
+  out->append('[');
+  dbug_str_append_ptr(out, tbl);
+  out->append("] \"", 3);
+  dbug_str_append(out, dbug_safe_alias(tbl));
+  out->append('"');
+
+  out->append("  join=", 7);
+  dbug_str_append(out, dbug_join_type_str(tbl->outer_join));
+  out->append(" (outer_join=", 13);
+  dbug_str_append_uint(out, tbl->outer_join);
+  out->append(')');
+
+  if (tbl->table)
+  {
+    out->append("  map=", 6);
+    dbug_str_append_hex(out, (ulonglong) tbl->table->map);
+  }
+
+  if (tbl->nested_join)
+  {
+    out->append("  nested_join=", 14);
+    dbug_str_append_ptr(out, tbl->nested_join);
+    out->append(" (elements=", 11);
+    dbug_str_append_uint(out, tbl->nested_join->join_list.elements);
+    out->append(')');
+  }
+
+  if (tbl->sj_on_expr)
+    out->append("  SJ_NEST", 9);
+
+  out->append('\n');
+
+  if (tbl->on_expr)
+  {
+    dbug_join_indent(out, depth + 1);
+    out->append("ON: ", 4);
+    dbug_str_append_item(out, tbl->on_expr);
+    out->append('\n');
+  }
+
+  if (tbl->sj_on_expr)
+  {
+    dbug_join_indent(out, depth + 1);
+    out->append("SJ_ON: ", 7);
+    dbug_str_append_item(out, tbl->sj_on_expr);
+    out->append('\n');
+  }
+
+  if (tbl->prep_on_expr && tbl->prep_on_expr != tbl->on_expr)
+  {
+    dbug_join_indent(out, depth + 1);
+    out->append("PREP_ON: ", 9);
+    dbug_str_append_item(out, tbl->prep_on_expr);
+    out->append('\n');
+  }
+
+  if (tbl->dep_tables)
+  {
+    dbug_join_indent(out, depth + 1);
+    out->append("dep_tables: ", 12);
+    dbug_str_append_hex(out, (ulonglong) tbl->dep_tables);
+    out->append('\n');
+  }
+
+  if (tbl->on_expr_dep_tables)
+  {
+    dbug_join_indent(out, depth + 1);
+    out->append("on_expr_dep_tables: ", 20);
+    dbug_str_append_hex(out, (ulonglong) tbl->on_expr_dep_tables);
+    out->append('\n');
+  }
+}
+
+static void dbug_dump_join_list_to_str(String *out, List<TABLE_LIST> *jl,
+                                       int depth, bool recurse);
+
+static void dbug_dump_nested_join_to_str(String *out, const NESTED_JOIN *nj,
+                                         int depth)
+{
+  if (!nj)
+  {
+    dbug_join_indent(out, depth);
+    out->append("(null NESTED_JOIN*)\n", 20);
+    return;
+  }
+  dbug_join_indent(out, depth);
+  out->append("NESTED_JOIN [", 13);
+  dbug_str_append_ptr(out, nj);
+  out->append("]\n", 2);
+  dbug_join_indent(out, depth + 1);
+  out->append("used_tables:     ", 17);
+  dbug_str_append_hex(out, (ulonglong) nj->used_tables);
+  out->append('\n');
+  dbug_join_indent(out, depth + 1);
+  out->append("not_null_tables: ", 17);
+  dbug_str_append_hex(out, (ulonglong) nj->not_null_tables);
+  out->append('\n');
+  dbug_join_indent(out, depth + 1);
+  out->append("n_tables:        ", 17);
+  dbug_str_append_uint(out, nj->n_tables);
+  out->append('\n');
+  dbug_join_indent(out, depth + 1);
+  out->append("counter:         ", 17);
+  dbug_str_append_uint(out, nj->counter);
+  out->append('\n');
+  dbug_join_indent(out, depth + 1);
+  out->append("nest_type:       ", 17);
+  dbug_str_append_uint(out, nj->nest_type);
+  if (nj->nest_type & JOIN_OP_NEST)
+    out->append(" (JOIN_OP_NEST)", 15);
+  if (nj->nest_type & REBALANCED_NEST)
+    out->append(" (REBALANCED_NEST)", 18);
+  out->append('\n');
+  dbug_join_indent(out, depth + 1);
+  out->append("nj_map:          ", 17);
+  dbug_str_append_hex(out, (ulonglong) nj->nj_map);
+  out->append('\n');
+  dbug_join_indent(out, depth + 1);
+  out->append("join_list:\n", 11);
+  dbug_dump_join_list_to_str(out,
+                             &const_cast<NESTED_JOIN*>(nj)->join_list,
+                             depth + 2, true);
+}
+
+static void dbug_dump_join_list_to_str(String *out, List<TABLE_LIST> *jl,
+                                       int depth, bool recurse)
+{
+  if (!jl)
+  {
+    dbug_join_indent(out, depth);
+    out->append("(null join_list)\n", 17);
+    return;
+  }
+
+  dbug_join_indent(out, depth);
+  out->append("join_list ", 10);
+  dbug_str_append_ptr(out, jl);
+  out->append(" [", 2);
+  dbug_str_append_uint(out, jl->elements);
+  out->append(" element(s)]:\n", 14);
+
+  List_iterator<TABLE_LIST> it(*jl);
+  TABLE_LIST *tbl;
+  uint idx= 0;
+  while ((tbl= it++))
+  {
+    dbug_join_indent(out, depth);
+    out->append("--- #", 5);
+    dbug_str_append_uint(out, idx++);
+    out->append(" ---\n", 5);
+    dbug_dump_table_to_str(out, tbl, depth + 1);
+
+    if (recurse && tbl->nested_join)
+    {
+      dbug_dump_nested_join_to_str(out, tbl->nested_join, depth + 2);
+    }
+  }
+}
+
+static const char *dbug_return_join_buf(String *str, char *buf)
+{
+  if (str->c_ptr_safe() == buf)
+    return buf;
+  else
+    return "Couldn't fit into buffer";
+}
+
+const char *dbug_print_table(const TABLE_LIST *tbl)
+{
+  char *buf= dbug_join_print_buf;
+  String str(buf, sizeof(dbug_join_print_buf), &my_charset_bin);
+  str.length(0);
+  if (!tbl)
+    return "(TABLE_LIST*)NULL";
+  dbug_dump_table_to_str(&str, tbl, 0);
+  return dbug_return_join_buf(&str, buf);
+}
+
+const char *dbug_print_join_list(List<TABLE_LIST> *jl)
+{
+  char *buf= dbug_join_print_buf;
+  String str(buf, sizeof(dbug_join_print_buf), &my_charset_bin);
+  str.length(0);
+  if (!jl)
+    return "(List<TABLE_LIST>*)NULL";
+  dbug_dump_join_list_to_str(&str, jl, 0, false);
+  return dbug_return_join_buf(&str, buf);
+}
+
+const char *dbug_print_join_tree(List<TABLE_LIST> *jl)
+{
+  char *buf= dbug_join_print_buf;
+  String str(buf, sizeof(dbug_join_print_buf), &my_charset_bin);
+  str.length(0);
+  if (!jl)
+    return "(List<TABLE_LIST>*)NULL";
+  dbug_dump_join_list_to_str(&str, jl, 0, true);
+  return dbug_return_join_buf(&str, buf);
+}
+
+const char *dbug_print_embedding(const TABLE_LIST *tbl)
+{
+  char *buf= dbug_join_print_buf;
+  String str(buf, sizeof(dbug_join_print_buf), &my_charset_bin);
+  str.length(0);
+  if (!tbl)
+    return "(TABLE_LIST*)NULL";
+
+  int depth= 0;
+  for (const TABLE_LIST *cur= tbl; cur; cur= cur->embedding)
+  {
+    dbug_join_indent(&str, depth);
+    str.append('[');
+    dbug_str_append_ptr(&str, cur);
+    str.append("] \"", 3);
+    dbug_str_append(&str, dbug_safe_alias(cur));
+    str.append("\"  join=", 8);
+    dbug_str_append(&str, dbug_join_type_str(cur->outer_join));
+    str.append("  nested_join=", 14);
+    dbug_str_append_ptr(&str, cur->nested_join);
+    if (cur->on_expr)
+    {
+      str.append("  ON=<", 6);
+      dbug_str_append_item(&str, cur->on_expr);
+      str.append('>');
+    }
+    str.append('\n');
+    depth++;
+  }
+  return dbug_return_join_buf(&str, buf);
+}
+
+const char *dbug_print_nested_join(const NESTED_JOIN *nj)
+{
+  char *buf= dbug_join_print_buf;
+  String str(buf, sizeof(dbug_join_print_buf), &my_charset_bin);
+  str.length(0);
+  if (!nj)
+    return "(NESTED_JOIN*)NULL";
+  dbug_dump_nested_join_to_str(&str, nj, 0);
+  return dbug_return_join_buf(&str, buf);
+}
+
+const char *dbug_print_join(JOIN *j)
+{
+  char *buf= dbug_join_print_buf;
+  String str(buf, sizeof(dbug_join_print_buf), &my_charset_bin);
+  str.length(0);
+  if (!j)
+    return "(JOIN*)NULL";
+  if (!j->join_list)
+  {
+    str.append("JOIN [", 6);
+    dbug_str_append_ptr(&str, j);
+    str.append("]: join_list is NULL\n", 21);
+    return dbug_return_join_buf(&str, buf);
+  }
+  str.append("JOIN [", 6);
+  dbug_str_append_ptr(&str, j);
+  str.append("]  table_count=", 15);
+  dbug_str_append_uint(&str, j->table_count);
+  str.append("  const_tables=", 15);
+  dbug_str_append_uint(&str, j->const_tables);
+  str.append('\n');
+  if (j->conds)
+  {
+    str.append("  WHERE: ", 9);
+    dbug_str_append_item(&str, j->conds);
+    str.append('\n');
+  }
+  dbug_dump_join_list_to_str(&str, j->join_list, 0, true);
+  return dbug_return_join_buf(&str, buf);
+}
+
+/*
+  Debugger helper function for visualizing a result set row.
+
+  Prints the name and current value of each Item in the row list,
+  as they would be sent to the client by Protocol::send_result_set_row().
+  The output format matches dbug_print_table_row():
+
+    result_set_row(name1, name2, ...)=(val1, val2, ...)
+
+    (gdb)  p dbug_print_result_set_row(&items)
+    (lldb) p dbug_print_result_set_row(&items)
+*/
+
+const char *dbug_print_result_set_row(List<Item> *row_items)
+{
+  char *buf= dbug_join_print_buf;
+  String str(buf, sizeof(dbug_join_print_buf), &my_charset_bin);
+  str.length(0);
+  if (!row_items)
+    return "(List<Item>*)NULL";
+
+  str.append(STRING_WITH_LEN("("));
+
+  List_iterator_fast<Item> name_it(*row_items);
+  bool first= true;
+  for (Item *item= name_it++; item; item= name_it++)
+  {
+    if (first)
+      first= false;
+    else
+      str.append(STRING_WITH_LEN(", "));
+
+    if (item->name.str)
+      str.append(item->name.str, item->name.length);
+    else
+      str.append(STRING_WITH_LEN("(no name)"));
+  }
+
+  str.append(STRING_WITH_LEN(")=("));
+
+  List_iterator_fast<Item> val_it(*row_items);
+  String val_tmp;
+  first= true;
+  for (Item *item= val_it++; item; item= val_it++)
+  {
+    if (first)
+      first= false;
+    else
+      str.append(STRING_WITH_LEN(", "));
+
+    String *val= item->val_str(&val_tmp);
+    if (val)
+      str.append(val->ptr(), val->length());
+    else
+      str.append(&NULL_clex_str);
+  }
+
+  str.append(')');
+
+  return dbug_return_join_buf(&str, buf);
+}
+
+const char *dbug_print(const TABLE_LIST *x)  { return dbug_print_table(x); }
+const char *dbug_print(List<TABLE_LIST> *x)  { return dbug_print_join_tree(x); }
+const char *dbug_print(const NESTED_JOIN *x) { return dbug_print_nested_join(x); }
+const char *dbug_print(JOIN *x)              { return dbug_print_join(x); }
+const char *dbug_print(List<Item> *x)        { return dbug_print_result_set_row(x); }
 
 #endif /*DBUG_OFF*/
 
@@ -11263,10 +12853,16 @@ void Item_direct_ref_to_item::change_item(THD *thd, Item *i)
 
 bool Item::cleanup_excluding_immutables_processor (void *arg)
 {
-  if (!(get_extraction_flag() == MARKER_IMMUTABLE))
-    return cleanup_processor(arg);
-  else
+  /*
+    basic_const_item() is also true for an Item_ref wrapping a constant,
+    e.g. a reference to a constant select list item of a merged derived
+    table. Such a ref is never marked with MARKER_IMMUTABLE, but the
+    function enclosing it is, so it is not cleaned up here, and
+    fix_fields() does not descend into items that are already fixed.
+  */
+  if (basic_const_item() || get_extraction_flag() == MARKER_IMMUTABLE)
     return false;
+  return cleanup_processor(arg);
 }
 
 
@@ -11291,3 +12887,66 @@ bool ignored_list_includes_table(ignored_tables_list_t list, TABLE_LIST *tbl)
   }
   return false;
 }
+
+
+#ifndef DBUG_OFF
+#include <typeindex>
+#include <unordered_set>
+#include <mutex>
+
+/*
+  Check that this item has implemented shallow_copy()
+*/
+void Item::dbug_check_shallow_copy_type(THD *thd) const
+{
+  /*
+    Maintain a set of Item_xxx types that were already checked and don't check
+    them again.
+  */
+  static std::unordered_set<std::type_index> checked_types;
+  static std::mutex checked_mutex;
+  {
+    std::lock_guard<std::mutex> lock(checked_mutex);
+    if (!checked_types.insert(typeid(*this)).second)
+      return;
+  }
+
+  /*
+    Items can be freed outside of statement execution (e.g. a prepared
+    statement is destroyed), but shallow_copy() may be called only during
+    an execution (see Item_param::shallow_copy()), so make the copy as in
+    an execution: on a temporary MEM_ROOT, separate from the statement one.
+  */
+  MEM_ROOT copy_root, *save_mem_root= thd->mem_root;
+  Query_arena *save_stmt_arena= thd->stmt_arena;
+  Query_arena stmt_arena(save_mem_root, Query_arena::STMT_EXECUTED);
+  init_sql_alloc(PSI_NOT_INSTRUMENTED, &copy_root, 1024, 0, MYF(0));
+  thd->stmt_arena= &stmt_arena;
+  thd->mem_root= &copy_root;
+  Item *item_copy= shallow_copy(thd);
+  thd->mem_root= save_mem_root;
+  thd->stmt_arena= save_stmt_arena;
+
+  if (item_copy) /* NULL if this item cannot be cloned */
+  {
+    /*
+      We don't want cleanup() to be called for the item_copy, as it is not
+      fixed.
+      To achieve this, unlink it from thd->free_list and delete ourselves.
+      item_copy is the last item that was created, so it is the first in
+      thd->free_list.
+    */
+    DBUG_ASSERT(thd->free_list == item_copy);
+    if (thd->free_list == item_copy)
+      thd->free_list= item_copy->next;
+    if (typeid(*item_copy) != typeid(*this))
+    {
+      fprintf(stderr, "SHALLOW_COPY_TYPE_MISMATCH: %s copied as %s\n",
+              typeid(*this).name(), typeid(*item_copy).name());
+      DBUG_ASSERT(0);
+    }
+    delete item_copy;
+  }
+  free_root(&copy_root, MYF(0));
+}
+#endif

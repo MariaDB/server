@@ -1,5 +1,5 @@
 /* Copyright (C) 2012-2018 Kentoku Shiba
-   Copyright (c) 2020, MariaDB Corporation.
+   Copyright (c) 2020, 2022, MariaDB Corporation.
 
   This program is free software; you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -137,7 +137,6 @@ static const char *name_quote_str = SPIDER_SQL_NAME_QUOTE_STR;
 #define SPIDER_SQL_BINLOG_GTID_POS_STR "select binlog_gtid_pos"
 #define SPIDER_SQL_BINLOG_GTID_POS_LEN sizeof(SPIDER_SQL_BINLOG_GTID_POS_STR) - 1
 
-#ifdef SPIDER_HAS_DISCOVER_TABLE_STRUCTURE
 #define SPIDER_SQL_SHOW_COLUMNS_STR "show columns from "
 #define SPIDER_SQL_SHOW_COLUMNS_LEN sizeof(SPIDER_SQL_SHOW_COLUMNS_STR) - 1
 #define SPIDER_SQL_SELECT_COLUMNS_STR "select `column_name`,`column_default`,`is_nullable`,`character_set_name`,`collation_name`,`column_type`,`extra` from `information_schema`.`columns` where `table_schema` = "
@@ -153,7 +152,6 @@ static const char *name_quote_str = SPIDER_SQL_NAME_QUOTE_STR;
 #define SPIDER_SQL_SPATIAL_LEN sizeof(SPIDER_SQL_SPATIAL_STR) - 1
 #define SPIDER_SQL_USING_HASH_STR " using hash"
 #define SPIDER_SQL_USING_HASH_LEN sizeof(SPIDER_SQL_USING_HASH_STR) - 1
-#endif
 
 #define SPIDER_SQL_SHOW_RECORDS_RECORDS_POS 0
 #define SPIDER_SQL_EXPLAIN_SELECT_RECORDS_POS 8
@@ -308,6 +306,7 @@ bool spider_mariadb_support_direct_join(
   DBUG_RETURN(TRUE);
 }
 
+/** Available `SPIDER_DBTON`s */
 SPIDER_DBTON spider_dbton_mysql = {
   0,
   SPIDER_DB_WRAPPER_MYSQL,
@@ -804,6 +803,7 @@ SPIDER_DB_ROW *spider_db_mbase_result::fetch_row_from_tmp_table(
   DBUG_RETURN((SPIDER_DB_ROW *) &row);
 }
 
+/* Fetches table status into `stat` */
 int spider_db_mbase_result::fetch_table_status(
   int mode,
   ha_statistics &stat
@@ -1198,7 +1198,8 @@ int spider_db_mbase_result::fetch_table_cardinality(
       if (
         mysql_row[4] &&
         mysql_row[6] &&
-        (field = find_field_in_table_sef(table, mysql_row[4]))
+        (field = find_field_in_table_sef(table,
+                                         Lex_cstring_strlen(mysql_row[4])))
       ) {
         if ((cardinality[field->field_index] =
           (longlong) my_strtoll10(mysql_row[6], (char**) NULL, &error_num))
@@ -1225,7 +1226,8 @@ int spider_db_mbase_result::fetch_table_cardinality(
       if (
         mysql_row[0] &&
         mysql_row[1] &&
-        (field = find_field_in_table_sef(table, mysql_row[0]))
+        (field = find_field_in_table_sef(table,
+                                         Lex_cstring_strlen(mysql_row[0])))
       ) {
         if ((cardinality[field->field_index] =
           (longlong) my_strtoll10(mysql_row[1], (char**) NULL, &error_num))
@@ -1382,7 +1384,6 @@ int spider_db_mbase_result::get_errno()
   DBUG_RETURN(store_error_num);
 }
 
-#ifdef SPIDER_HAS_DISCOVER_TABLE_STRUCTURE
 int spider_db_mbase_result::fetch_columns_for_discover_table_structure(
   spider_string *str,
   CHARSET_INFO *access_charset
@@ -1758,13 +1759,12 @@ int spider_db_mbase_result::fetch_table_for_discover_table_structure(
   }
   DBUG_RETURN(0);
 }
-#endif
 
 spider_db_mbase::spider_db_mbase(
   SPIDER_CONN *conn,
   spider_db_mbase_util *spider_db_mbase_utility
 ) : spider_db_conn(conn), spider_db_mbase_utility(spider_db_mbase_utility),
-  lock_table_hash_inited(FALSE), handler_open_array_inited(FALSE)
+  lock_table_hash_inited(FALSE)
 {
   DBUG_ENTER("spider_db_mbase::spider_db_mbase");
   DBUG_PRINT("info",("spider this=%p", this));
@@ -1794,15 +1794,6 @@ spider_db_mbase::~spider_db_mbase()
 {
   DBUG_ENTER("spider_db_mbase::~spider_db_mbase");
   DBUG_PRINT("info",("spider this=%p", this));
-  if (handler_open_array_inited)
-  {
-    reset_opened_handler();
-    spider_free_mem_calc(spider_current_trx,
-      handler_open_array_id,
-      handler_open_array.max_element *
-      handler_open_array.size_of_element);
-    delete_dynamic(&handler_open_array);
-  }
   if (lock_table_hash_inited)
   {
     spider_free_mem_calc(spider_current_trx,
@@ -1845,18 +1836,6 @@ int spider_db_mbase::init()
     lock_table_hash.array.size_of_element);
   lock_table_hash_inited = TRUE;
 
-  if (
-    SPD_INIT_DYNAMIC_ARRAY2(&handler_open_array,
-      sizeof(SPIDER_LINK_FOR_HASH *), NULL, 16, 16, MYF(MY_WME))
-  ) {
-    DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-  }
-  spider_alloc_calc_mem_init(handler_open_array, SPD_MID_DB_MBASE_INIT_2);
-  spider_alloc_calc_mem(spider_current_trx,
-    handler_open_array,
-    handler_open_array.max_element *
-    handler_open_array.size_of_element);
-  handler_open_array_inited = TRUE;
   DBUG_RETURN(0);
 }
 
@@ -1923,14 +1902,15 @@ int spider_db_mbase::connect(
       conn->tgt_ssl_cert_length |
       conn->tgt_ssl_key_length
     ) {
-      mysql_ssl_set(db_conn, conn->tgt_ssl_key, conn->tgt_ssl_cert,
-        conn->tgt_ssl_ca, conn->tgt_ssl_capath, conn->tgt_ssl_cipher);
-      if (conn->tgt_ssl_vsc)
-      {
-        my_bool verify_flg = TRUE;
-        mysql_options(db_conn, MYSQL_OPT_SSL_VERIFY_SERVER_CERT,
-          &verify_flg);
-      }
+      mysql_options(db_conn, MYSQL_OPT_SSL_KEY, conn->tgt_ssl_key);
+      mysql_options(db_conn, MYSQL_OPT_SSL_CERT, conn->tgt_ssl_cert);
+      mysql_options(db_conn, MYSQL_OPT_SSL_CA, conn->tgt_ssl_ca);
+      mysql_options(db_conn, MYSQL_OPT_SSL_CAPATH, conn->tgt_ssl_capath);
+      mysql_options(db_conn, MYSQL_OPT_SSL_CIPHER, conn->tgt_ssl_cipher);
+    }
+    {
+      my_bool verify_flg = conn->tgt_ssl_vsc != 0;
+      mysql_options(db_conn, MYSQL_OPT_SSL_VERIFY_SERVER_CERT, &verify_flg);
     }
 
     if (conn->tgt_default_file)
@@ -2098,6 +2078,10 @@ int spider_db_mbase::exec_query(
     general_log_write(current_thd, COM_QUERY, tmp_query_str.ptr(),
       tmp_query_str.length());
   }
+  /* There should be a live connection to the data node */
+  DBUG_ASSERT(db_conn);
+  if (!db_conn)
+    DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
   if (!spider_param_dry_access())
   {
     error_num = mysql_real_query(db_conn, query, length);
@@ -2299,7 +2283,7 @@ int spider_db_mbase::fetch_and_print_warnings(struct tm *l_time)
       row = mysql_fetch_row(res);
     }
   }
-    
+
   mysql_free_result(res);
 
   DBUG_RETURN(error_num);
@@ -2769,7 +2753,7 @@ int spider_db_mbase::set_wait_timeout(
   sql_str.init_calc_mem(SPD_MID_DB_MBASE_SET_WAIT_TIMEOUT_1);
   sql_str.length(0);
   timeout_str_length =
-    my_sprintf(timeout_str, (timeout_str, "%d", wait_timeout));
+    snprintf(timeout_str, sizeof(timeout_str), "%d", wait_timeout);
   if (sql_str.reserve(SPIDER_SQL_WAIT_TIMEOUT_LEN + timeout_str_length))
     DBUG_RETURN(HA_ERR_OUT_OF_MEM);
   sql_str.q_append(SPIDER_SQL_WAIT_TIMEOUT_STR, SPIDER_SQL_WAIT_TIMEOUT_LEN);
@@ -3029,7 +3013,6 @@ int spider_db_mbase::select_binlog_gtid_pos(
   DBUG_RETURN(0);
 }
 
-
 size_t spider_db_mbase::escape_string(
   char *to,
   const char *from,
@@ -3159,30 +3142,6 @@ void spider_db_mbase::reset_lock_table_hash()
   DBUG_ENTER("spider_db_mbase::reset_lock_table_hash");
   DBUG_PRINT("info",("spider this=%p", this));
   my_hash_reset(&lock_table_hash);
-  DBUG_VOID_RETURN;
-}
-
-uint spider_db_mbase::get_opened_handler_count()
-{
-  DBUG_ENTER("spider_db_mbase::get_opened_handler_count");
-  DBUG_PRINT("info",("spider this=%p", this));
-  DBUG_RETURN(handler_open_array.elements);
-}
-
-void spider_db_mbase::reset_opened_handler()
-{
-  ha_spider *tmp_spider;
-  int tmp_link_idx;
-  SPIDER_LINK_FOR_HASH **tmp_link_for_hash;
-  DBUG_ENTER("spider_db_mbase::reset_opened_handler");
-  DBUG_PRINT("info",("spider this=%p", this));
-  while ((tmp_link_for_hash =
-    (SPIDER_LINK_FOR_HASH **) pop_dynamic(&handler_open_array)))
-  {
-    tmp_spider = (*tmp_link_for_hash)->spider;
-    tmp_link_idx = (*tmp_link_for_hash)->link_idx;
-    tmp_spider->clear_handler_opened(tmp_link_idx);
-  }
   DBUG_VOID_RETURN;
 }
 
@@ -3793,7 +3752,7 @@ int spider_db_mbase_util::append_wait_timeout(
   DBUG_ENTER("spider_db_mbase_util::append_wait_timeout");
   DBUG_PRINT("info",("spider this=%p", this));
   timeout_str_length =
-    my_sprintf(timeout_str, (timeout_str, "%d", wait_timeout));
+    snprintf(timeout_str, sizeof(timeout_str), "%d", wait_timeout);
   if (str->reserve(SPIDER_SQL_SEMICOLON_LEN + SPIDER_SQL_WAIT_TIMEOUT_LEN +
     timeout_str_length))
   {
@@ -4663,6 +4622,7 @@ int spider_db_mbase_util::append_sql_mode(
   DBUG_RETURN(0);
 }
 
+/** Append `set session time_zone = ...` to a query string */
 int spider_db_mbase_util::append_time_zone(
   spider_string *str,
   Time_zone *time_zone
@@ -4681,7 +4641,15 @@ int spider_db_mbase_util::append_time_zone(
   DBUG_RETURN(0);
 }
 
-/*
+/**
+  Append a query for self-referencing check
+
+  The query is setting a user variable `@spider_lc$target_table_path`
+  to the value of `"$spider_unique_id$spider_table_path-"`, where
+  $target_table_path is the path to the data node table ("to"), and
+  $spider_table_path the path to the spider table ("from")
+
+
   iterate over loop_check_queue and build queries for loop check
 
   The query is in the form of
@@ -5043,6 +5011,8 @@ int spider_db_mbase_util::print_item_func(
       last_str = SPIDER_SQL_IS_NOT_NULL_STR;
       last_str_length = SPIDER_SQL_IS_NOT_NULL_LEN;
       break;
+    case Item_func::LEFT_FUNC:
+    case Item_func::SUBSTR_FUNC:
     case Item_func::UNKNOWN_FUNC:
       org_func_name= item_func->func_name_cstring();
       func_name= org_func_name.str;
@@ -5736,6 +5706,7 @@ int spider_db_mbase_util::print_item_func(
       break;
     case Item_func::NOT_FUNC:
       DBUG_PRINT("info",("spider NOT_FUNC"));
+      /* Why the following check is necessary? */
       if (not_func_should_be_skipped(item_func))
         DBUG_RETURN(ER_SPIDER_COND_SKIP_NUM);
       {
@@ -6131,6 +6102,8 @@ int spider_db_mbase_util::open_item_sum_func(
   int error_num;
   DBUG_ENTER("spider_db_mbase_util::open_item_sum_func");
   DBUG_PRINT("info",("spider Sumfunctype = %d", item_sum->sum_func()));
+  if (item_sum->has_filter())
+    DBUG_RETURN(ER_SPIDER_COND_SKIP_NUM);
   switch (item_sum->sum_func())
   {
     case Item_sum::COUNT_FUNC:
@@ -6280,7 +6253,7 @@ int spider_db_mbase_util::append_table_list(spider_fields *fields,
     /* TODO: These conditions are printed in a different way in
     TABLE_LIST::print(), but they do not seem to occur very often.
     Let's not worry about them now. */
-    if (table->view_name.str || table->derived)
+    if (table->view_name.str || table->derived || table->table_function)
       DBUG_RETURN(ER_SPIDER_COND_SKIP_NUM);
     *upper_usable_tables |= table->table->map;
     DBUG_RETURN(0);
@@ -6304,6 +6277,7 @@ int spider_db_mbase_util::append_table_list(spider_fields *fields,
   DBUG_ASSERT(!table->jtbm_subselect);
   DBUG_ASSERT(!table->view_name.str);
   DBUG_ASSERT(!table->derived);
+  DBUG_ASSERT(!table->table_function);
   /* We have a "normal" table. Print it and append to str. */
   SPIDER_TABLE_HOLDER *table_holder = fields->get_table_holder(table->table);
   ha_spider *spd = table_holder->spider;
@@ -6468,8 +6442,7 @@ int spider_db_mbase_util::append_join(spider_fields *fields,
   }
   ti.rewind();
 
-  if (!(table= static_cast<TABLE_LIST **>(thd->alloc(sizeof(TABLE_LIST*) *
-                                                     tables_to_print))))
+  if (!(table= thd->alloc<TABLE_LIST *>(tables_to_print)))
     DBUG_RETURN(HA_ERR_OUT_OF_MEM);
 
   TABLE_LIST *tmp, **t= table + (tables_to_print - 1);
@@ -7349,7 +7322,6 @@ bool spider_mbase_share::need_change_db_table_name()
   DBUG_RETURN(!same_db_table_name);
 }
 
-#ifdef SPIDER_HAS_DISCOVER_TABLE_STRUCTURE
 int spider_mbase_share::discover_table_structure(
   SPIDER_TRX *trx,
   SPIDER_SHARE *spider_share,
@@ -7485,11 +7457,19 @@ int spider_mbase_share::discover_table_structure(
       DBUG_PRINT("info", ("spider column fetch error"));
       res->free_result();
       delete res;
+      /*
+        Use ErrConvString as db_names_str and table_names_str
+        are not necessarily 0-terminated.
+      */
       my_printf_error(ER_SPIDER_REMOTE_TABLE_NOT_FOUND_NUM,
-                      ER_SPIDER_REMOTE_TABLE_NOT_FOUND_STR, MYF(0),
-                      db_names_str[roop_count].ptr(),
-                      table_names_str[roop_count].ptr());
-      error_num= ER_SPIDER_REMOTE_TABLE_NOT_FOUND_NUM;
+        ER_SPIDER_REMOTE_TABLE_NOT_FOUND_STR, MYF(0),
+        ErrConvString(db_names_str[roop_count].ptr(),
+                      db_names_str[roop_count].length(),
+                      Lex_ident_db::charset_info()).ptr(),
+        ErrConvString(table_names_str[roop_count].ptr(),
+                      table_names_str[roop_count].length(),
+                      Lex_ident_table::charset_info()).ptr());
+      error_num = ER_SPIDER_REMOTE_TABLE_NOT_FOUND_NUM;
       spider_unlock_after_query(conn, 0);
       continue;
     }
@@ -7560,7 +7540,6 @@ int spider_mbase_share::discover_table_structure(
   }
   DBUG_RETURN(error_num);
 }
-#endif
 
 bool spider_mbase_share::checksum_support()
 {
@@ -7742,8 +7721,6 @@ int spider_mbase_handler::append_index_hint(
 
   while(index_hints && (hint = iter++))
   {
-//    hint->print(thd, str);
-    if (sql_type != SPIDER_SQL_TYPE_HANDLER)
     {
       switch(hint->type)
       {
@@ -7788,13 +7765,8 @@ int spider_mbase_handler::append_table_name_with_adjusting(
   int error_num = 0;
   DBUG_ENTER("spider_mbase_handler::append_table_name_with_adjusting");
   DBUG_PRINT("info",("spider this=%p", this));
-  if (sql_type == SPIDER_SQL_TYPE_HANDLER)
-  {
-    str->q_append(spider->m_handler_cid[link_idx], SPIDER_SQL_HANDLER_CID_LEN);
-  } else {
     error_num = mysql_share->append_table_name_with_adjusting(str,
       spider->conn_link_idx[link_idx]);
-  }
   DBUG_RETURN(error_num);
 }
 
@@ -7819,8 +7791,8 @@ int spider_mbase_handler::append_key_column_types(
   start_key_part_map = start_key->keypart_map & full_key_part_map;
   DBUG_PRINT("info", ("spider spider_user_defined_key_parts=%u",
     spider_user_defined_key_parts(key_info)));
-  DBUG_PRINT("info", ("spider full_key_part_map=%lu", full_key_part_map));
-  DBUG_PRINT("info", ("spider start_key_part_map=%lu", start_key_part_map));
+  DBUG_PRINT("info", ("spider full_key_part_map=%u", full_key_part_map));
+  DBUG_PRINT("info", ("spider start_key_part_map=%u", start_key_part_map));
 
   if (!start_key_part_map)
     DBUG_RETURN(0);
@@ -7834,7 +7806,7 @@ int spider_mbase_handler::append_key_column_types(
     key_count++
   ) {
     field = key_part->field;
-    key_name_length = my_sprintf(tmp_buf, (tmp_buf, "c%u", key_count));
+    key_name_length = snprintf(tmp_buf, sizeof(tmp_buf), "c%u", key_count);
     if (str->reserve(key_name_length + SPIDER_SQL_SPACE_LEN))
       DBUG_RETURN(HA_ERR_OUT_OF_MEM);
     str->q_append(tmp_buf, key_name_length);
@@ -7886,8 +7858,8 @@ int spider_mbase_handler::append_key_join_columns_for_bka(
   start_key_part_map = start_key->keypart_map & full_key_part_map;
   DBUG_PRINT("info", ("spider spider_user_defined_key_parts=%u",
     spider_user_defined_key_parts(key_info)));
-  DBUG_PRINT("info", ("spider full_key_part_map=%lu", full_key_part_map));
-  DBUG_PRINT("info", ("spider start_key_part_map=%lu", start_key_part_map));
+  DBUG_PRINT("info", ("spider full_key_part_map=%u", full_key_part_map));
+  DBUG_PRINT("info", ("spider start_key_part_map=%u", start_key_part_map));
 
   if (!start_key_part_map)
     DBUG_RETURN(0);
@@ -7914,7 +7886,7 @@ int spider_mbase_handler::append_key_join_columns_for_bka(
     field = key_part->field;
     key_name_length =
       mysql_share->column_name_str[field->field_index].length();
-    length = my_sprintf(tmp_buf, (tmp_buf, "c%u", key_count));
+    length = snprintf(tmp_buf, sizeof(tmp_buf), "c%u", key_count);
     if (str->reserve(length + table_alias_lengths[0] + key_name_length +
       /* SPIDER_SQL_NAME_QUOTE_LEN */ 2 +
       table_alias_lengths[1] + SPIDER_SQL_PF_EQUAL_LEN + SPIDER_SQL_AND_LEN))
@@ -7946,8 +7918,8 @@ int spider_mbase_handler::append_tmp_table_and_sql_for_bka(
     table_dot_alias_lengths[2];
   tgt_table_name_str.init_calc_mem(SPD_MID_MBASE_HANDLER_APPEND_TMP_TABLE_AND_SQL_FOR_BKA_1);
   tgt_table_name_str.length(0);
-  create_tmp_bka_table_name(tmp_table_name, &tmp_table_name_length,
-    first_link_idx);
+  create_tmp_bka_table_name(tmp_table_name, sizeof(tmp_table_name),
+    &tmp_table_name_length, first_link_idx);
   if ((error_num = append_table_name_with_adjusting(&tgt_table_name_str,
     first_link_idx, SPIDER_SQL_TYPE_SELECT_SQL)))
   {
@@ -8042,6 +8014,7 @@ int spider_mbase_handler::reuse_tmp_table_and_sql_for_bka()
 
 void spider_mbase_handler::create_tmp_bka_table_name(
   char *tmp_table_name,
+  size_t tmp_table_name_size,
   int *tmp_table_name_length,
   int link_idx
 ) {
@@ -8063,9 +8036,9 @@ void spider_mbase_handler::create_tmp_bka_table_name(
     memcpy(tmp_table_name, mysql_share->db_names_str[link_idx].c_ptr(),
       mysql_share->db_names_str[link_idx].length());
     tmp_table_name += mysql_share->db_names_str[link_idx].length();
-    length = my_sprintf(tmp_table_name, (tmp_table_name,
+    length = snprintf(tmp_table_name, tmp_table_name_size,
       "%s%s%p%s", SPIDER_SQL_DOT_STR, SPIDER_SQL_TMP_BKA_STR, spider,
-      SPIDER_SQL_UNDERSCORE_STR));
+      SPIDER_SQL_UNDERSCORE_STR);
     *tmp_table_name_length += length;
     tmp_table_name += length;
     memcpy(tmp_table_name,
@@ -8081,8 +8054,8 @@ void spider_mbase_handler::create_tmp_bka_table_name(
     memcpy(tmp_table_name, mysql_share->db_names_str[link_idx].c_ptr(),
       mysql_share->db_names_str[link_idx].length());
     tmp_table_name += mysql_share->db_names_str[link_idx].length();
-    length = my_sprintf(tmp_table_name, (tmp_table_name,
-      "%s%s%p", SPIDER_SQL_DOT_STR, SPIDER_SQL_TMP_BKA_STR, spider));
+    length = snprintf(tmp_table_name, tmp_table_name_size,
+      "%s%s%p", SPIDER_SQL_DOT_STR, SPIDER_SQL_TMP_BKA_STR, spider);
     *tmp_table_name_length += length;
   }
   DBUG_VOID_RETURN;
@@ -8624,7 +8597,6 @@ int spider_mbase_handler::append_delete(
   DBUG_RETURN(0);
 }
 
-
 int spider_mbase_handler::append_update_set_part()
 {
   int error_num;
@@ -8704,10 +8676,8 @@ int spider_mbase_handler::append_direct_update_set(
   spider_string *str
 ) {
   DBUG_ENTER("spider_mbase_handler::append_direct_update_set");
-  if (
-    spider->direct_update_kinds == SPIDER_SQL_KIND_SQL &&
-    spider->wide_handler->direct_update_fields
-  ) {
+  if (spider->wide_handler->direct_update_fields)
+  {
     if (str->reserve(SPIDER_SQL_SET_LEN))
       DBUG_RETURN(HA_ERR_OUT_OF_MEM);
     str->q_append(SPIDER_SQL_SET_STR, SPIDER_SQL_SET_LEN);
@@ -8715,11 +8685,6 @@ int spider_mbase_handler::append_direct_update_set(
       dbton_id, FALSE, NULL));
   }
 
-  if (
-    (spider->direct_update_kinds & SPIDER_SQL_KIND_SQL)
-  ) {
-    DBUG_ASSERT(0);
-  }
   DBUG_RETURN(0);
 }
 
@@ -8779,9 +8744,6 @@ int spider_mbase_handler::append_select_part(
     case SPIDER_SQL_TYPE_SELECT_SQL:
       str = &sql;
       break;
-    case SPIDER_SQL_TYPE_HANDLER:
-      str = &ha_sql;
-      break;
     default:
       DBUG_RETURN(0);
   }
@@ -8796,12 +8758,7 @@ int spider_mbase_handler::append_select(
   SPIDER_RESULT_LIST *result_list = &spider->result_list;
   SPIDER_WIDE_HANDLER *wide_handler = spider->wide_handler;
   DBUG_ENTER("spider_mbase_handler::append_select");
-  if (sql_type == SPIDER_SQL_TYPE_HANDLER)
   {
-    if (str->reserve(SPIDER_SQL_HANDLER_LEN))
-      DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-    str->q_append(SPIDER_SQL_HANDLER_STR, SPIDER_SQL_HANDLER_LEN);
-  } else {
     if (str->reserve(SPIDER_SQL_SELECT_LEN))
       DBUG_RETURN(HA_ERR_OUT_OF_MEM);
     str->q_append(SPIDER_SQL_SELECT_STR, SPIDER_SQL_SELECT_LEN);
@@ -9301,9 +9258,6 @@ int spider_mbase_handler::append_hint_after_table_part(
     case SPIDER_SQL_TYPE_BULK_UPDATE_SQL:
       str = &update_sql;
       break;
-    case SPIDER_SQL_TYPE_HANDLER:
-      str = &ha_sql;
-      break;
     default:
       DBUG_RETURN(0);
   }
@@ -9342,9 +9296,6 @@ void spider_mbase_handler::set_where_pos(
     case SPIDER_SQL_TYPE_BULK_UPDATE_SQL:
       where_pos = update_sql.length();
       break;
-    case SPIDER_SQL_TYPE_HANDLER:
-      ha_read_pos = ha_sql.length();
-      break;
     default:
       break;
   }
@@ -9366,9 +9317,6 @@ void spider_mbase_handler::set_where_to_pos(
     case SPIDER_SQL_TYPE_DELETE_SQL:
     case SPIDER_SQL_TYPE_BULK_UPDATE_SQL:
       update_sql.length(where_pos);
-      break;
-    case SPIDER_SQL_TYPE_HANDLER:
-      ha_sql.length(ha_read_pos);
       break;
     default:
       break;
@@ -9569,8 +9517,8 @@ int spider_mbase_handler::append_key_column_values(
   start_key_part_map = start_key->keypart_map & full_key_part_map;
   DBUG_PRINT("info", ("spider spider_user_defined_key_parts=%u",
     spider_user_defined_key_parts(key_info)));
-  DBUG_PRINT("info", ("spider full_key_part_map=%lu", full_key_part_map));
-  DBUG_PRINT("info", ("spider start_key_part_map=%lu", start_key_part_map));
+  DBUG_PRINT("info", ("spider full_key_part_map=%u", full_key_part_map));
+  DBUG_PRINT("info", ("spider start_key_part_map=%u", start_key_part_map));
 
   if (!start_key_part_map)
     DBUG_RETURN(0);
@@ -9648,8 +9596,8 @@ int spider_mbase_handler::append_key_column_values_with_name(
   start_key_part_map = start_key->keypart_map & full_key_part_map;
   DBUG_PRINT("info", ("spider spider_user_defined_key_parts=%u",
     spider_user_defined_key_parts(key_info)));
-  DBUG_PRINT("info", ("spider full_key_part_map=%lu", full_key_part_map));
-  DBUG_PRINT("info", ("spider start_key_part_map=%lu", start_key_part_map));
+  DBUG_PRINT("info", ("spider full_key_part_map=%u", full_key_part_map));
+  DBUG_PRINT("info", ("spider start_key_part_map=%u", start_key_part_map));
 
   if (!start_key_part_map)
     DBUG_RETURN(0);
@@ -9677,7 +9625,7 @@ int spider_mbase_handler::append_key_column_values_with_name(
         DBUG_RETURN(HA_ERR_OUT_OF_MEM);
     }
 
-    key_name_length = my_sprintf(tmp_buf, (tmp_buf, "c%u", key_count));
+    key_name_length = snprintf(tmp_buf, sizeof(tmp_buf), "c%u", key_count);
     if (str->reserve(SPIDER_SQL_SPACE_LEN + key_name_length +
       SPIDER_SQL_COMMA_LEN))
       DBUG_RETURN(HA_ERR_OUT_OF_MEM);
@@ -9714,15 +9662,6 @@ int spider_mbase_handler::append_key_where_part(
     case SPIDER_SQL_TYPE_BULK_UPDATE_SQL:
       str = &update_sql;
       set_order = FALSE;
-      break;
-    case SPIDER_SQL_TYPE_HANDLER:
-      str = &ha_sql;
-      ha_read_pos = str->length();
-      str_part = &sql_part;
-      str_part2 = &sql_part2;
-      str_part->length(0);
-      str_part2->length(0);
-      set_order = TRUE;
       break;
     default:
       DBUG_RETURN(0);
@@ -9773,11 +9712,6 @@ int spider_mbase_handler::append_is_null_part(
     case SPIDER_SQL_TYPE_BULK_UPDATE_SQL:
       str = &update_sql;
       break;
-    case SPIDER_SQL_TYPE_HANDLER:
-      str = &ha_sql;
-      str_part = &sql_part;
-      str_part2 = &sql_part2;
-      break;
     default:
       DBUG_RETURN(0);
   }
@@ -9804,73 +9738,6 @@ int spider_mbase_handler::append_is_null(
   {
     if (*(*ptr)++)
     {
-      if (sql_type == SPIDER_SQL_TYPE_HANDLER)
-      {
-        if (
-          key_eq ||
-          key->flag == HA_READ_KEY_EXACT ||
-          key->flag == HA_READ_KEY_OR_NEXT
-        ) {
-#ifdef SPIDER_HANDLER_SUPPORT_MULTIPLE_KEY_PARTS
-          if (tgt_final)
-          {
-            if (str->reserve(SPIDER_SQL_EQUAL_LEN))
-              DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-            str->q_append(SPIDER_SQL_EQUAL_STR, SPIDER_SQL_EQUAL_LEN);
-          }
-          str = str_part;
-          if (str->reserve(SPIDER_SQL_NULL_LEN))
-            DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-          str->q_append(SPIDER_SQL_NULL_STR, SPIDER_SQL_NULL_LEN);
-#else
-          if (str_part->length() == SPIDER_SQL_OPEN_PAREN_LEN)
-          {
-            if (str->reserve(SPIDER_SQL_EQUAL_LEN))
-              DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-            str->q_append(SPIDER_SQL_EQUAL_STR, SPIDER_SQL_EQUAL_LEN);
-            str = str_part;
-            if (str->reserve(SPIDER_SQL_NULL_LEN))
-              DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-            str->q_append(SPIDER_SQL_NULL_STR, SPIDER_SQL_NULL_LEN);
-          }
-#endif
-        } else {
-#ifdef SPIDER_HANDLER_SUPPORT_MULTIPLE_KEY_PARTS
-          if (str_part->length() == SPIDER_SQL_OPEN_PAREN_LEN)
-          {
-            str = str_part;
-            str->length(str->length() - SPIDER_SQL_OPEN_PAREN_LEN);
-            ha_next_pos = str->length();
-            if (str->reserve(SPIDER_SQL_FIRST_LEN))
-              DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-            str->q_append(SPIDER_SQL_FIRST_STR, SPIDER_SQL_FIRST_LEN);
-            spider->result_list.ha_read_kind = 1;
-          } else if (tgt_final)
-          {
-            if (str->reserve(SPIDER_SQL_GT_LEN))
-              DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-            str->q_append(SPIDER_SQL_GT_STR, SPIDER_SQL_GT_LEN);
-            str = str_part;
-            if (str->reserve(SPIDER_SQL_NULL_LEN))
-              DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-            str->q_append(SPIDER_SQL_NULL_STR, SPIDER_SQL_NULL_LEN);
-          }
-#else
-          if (str_part->length() == SPIDER_SQL_OPEN_PAREN_LEN)
-          {
-            str = str_part;
-            /* first index column */
-            str->length(str->length() - SPIDER_SQL_OPEN_PAREN_LEN);
-            ha_next_pos = str->length();
-            if (str->reserve(SPIDER_SQL_FIRST_LEN))
-              DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-            str->q_append(SPIDER_SQL_FIRST_STR, SPIDER_SQL_FIRST_LEN);
-            spider->result_list.ha_read_kind = 1;
-          }
-#endif
-        }
-        str = str_part2;
-      }
       if (
         key_eq ||
         key->flag == HA_READ_KEY_EXACT ||
@@ -9917,11 +9784,6 @@ int spider_mbase_handler::append_where_terminator_part(
     case SPIDER_SQL_TYPE_BULK_UPDATE_SQL:
       str = &update_sql;
       break;
-    case SPIDER_SQL_TYPE_HANDLER:
-      str = &ha_sql;
-      str_part = &sql_part;
-      str_part2 = &sql_part2;
-      break;
     default:
       DBUG_RETURN(0);
   }
@@ -9940,34 +9802,11 @@ int spider_mbase_handler::append_where_terminator(
 ) {
   SPIDER_RESULT_LIST *result_list = &spider->result_list;
   DBUG_ENTER("spider_mbase_handler::append_where_terminator");
-  DBUG_PRINT("info",("spider this=%p", this));
-  if (sql_type != SPIDER_SQL_TYPE_HANDLER)
-  {
-    str->length(str->length() - SPIDER_SQL_AND_LEN);
-    if (!set_order)
-      result_list->key_order = key_count;
-  } else {
-    str_part2->length(str_part2->length() - SPIDER_SQL_AND_LEN);
+  DBUG_PRINT("info", ("spider this=%p", this));
 
-#ifdef SPIDER_HANDLER_SUPPORT_MULTIPLE_KEY_PARTS
-    str_part->length(str_part->length() - SPIDER_SQL_COMMA_LEN);
-#endif
-    if (!result_list->ha_read_kind)
-      str_part->q_append(SPIDER_SQL_CLOSE_PAREN_STR,
-        SPIDER_SQL_CLOSE_PAREN_LEN);
-    if (str->append(*str_part))
-      DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-    uint clause_length = str->length() - ha_next_pos;
-    if (clause_length < SPIDER_SQL_NEXT_LEN)
-    {
-      int roop_count;
-      clause_length = SPIDER_SQL_NEXT_LEN - clause_length;
-      if (str->reserve(clause_length))
-        DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-      for (roop_count = 0; roop_count < (int) clause_length; roop_count++)
-        str->q_append(SPIDER_SQL_SPACE_STR, SPIDER_SQL_SPACE_LEN);
-    }
-  }
+  str->length(str->length() - SPIDER_SQL_AND_LEN);
+  if (!set_order)
+    result_list->key_order= key_count;
   DBUG_RETURN(0);
 }
 
@@ -10172,39 +10011,6 @@ int spider_mbase_handler::append_condition_part(
       } else {
         str = &update_sql;
         start_where = ((int) str->length() == where_pos);
-      }
-      break;
-    case SPIDER_SQL_TYPE_HANDLER:
-      if (test_flg)
-      {
-        str = NULL;
-      } else {
-        str = &ha_sql;
-        start_where = TRUE;
-        if (spider->active_index == MAX_KEY)
-        {
-          set_where_pos(SPIDER_SQL_TYPE_HANDLER);
-          if (str->reserve(SPIDER_SQL_READ_LEN + SPIDER_SQL_FIRST_LEN))
-            DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-          str->q_append(SPIDER_SQL_READ_STR, SPIDER_SQL_READ_LEN);
-          ha_next_pos = str->length();
-          str->q_append(SPIDER_SQL_FIRST_STR, SPIDER_SQL_FIRST_LEN);
-          sql_part2.length(0);
-        }
-        ha_where_pos = str->length();
-
-        if (
-          spider->wide_handler->sql_command == SQLCOM_HA_READ ||
-          !spider->result_list.use_both_key
-        ) {
-          if (sql_part2.length())
-          {
-            str->append(sql_part2);
-            start_where = FALSE;
-          }
-        } else {
-          DBUG_RETURN(0);
-        }
       }
       break;
     default:
@@ -10490,9 +10296,6 @@ void spider_mbase_handler::set_order_pos(
     case SPIDER_SQL_TYPE_BULK_UPDATE_SQL:
       order_pos = update_sql.length();
       break;
-    case SPIDER_SQL_TYPE_HANDLER:
-      ha_next_pos = ha_sql.length();
-      break;
     default:
       DBUG_ASSERT(0);
       break;
@@ -10515,9 +10318,6 @@ void spider_mbase_handler::set_order_to_pos(
     case SPIDER_SQL_TYPE_DELETE_SQL:
     case SPIDER_SQL_TYPE_BULK_UPDATE_SQL:
       update_sql.length(order_pos);
-      break;
-    case SPIDER_SQL_TYPE_HANDLER:
-      ha_sql.length(ha_next_pos);
       break;
     default:
       DBUG_ASSERT(0);
@@ -10546,9 +10346,6 @@ int spider_mbase_handler::append_group_by_part(
     case SPIDER_SQL_TYPE_DELETE_SQL:
     case SPIDER_SQL_TYPE_BULK_UPDATE_SQL:
       str = &update_sql;
-      break;
-    case SPIDER_SQL_TYPE_HANDLER:
-      str = &ha_sql;
       break;
     default:
       DBUG_RETURN(0);
@@ -10609,10 +10406,6 @@ int spider_mbase_handler::append_key_order_for_merge_with_alias_part(
     case SPIDER_SQL_TYPE_DELETE_SQL:
     case SPIDER_SQL_TYPE_BULK_UPDATE_SQL:
       str = &update_sql;
-      break;
-    case SPIDER_SQL_TYPE_HANDLER:
-      str = &ha_sql;
-      ha_limit_pos = ha_sql.length();
       break;
     default:
       DBUG_RETURN(0);
@@ -10724,9 +10517,6 @@ int spider_mbase_handler::append_key_order_for_direct_order_limit_with_alias_par
     case SPIDER_SQL_TYPE_BULK_UPDATE_SQL:
       str = &update_sql;
       break;
-    case SPIDER_SQL_TYPE_HANDLER:
-      str = &ha_sql;
-      break;
     default:
       DBUG_RETURN(0);
   }
@@ -10808,10 +10598,6 @@ int spider_mbase_handler::append_key_order_with_alias_part(
     case SPIDER_SQL_TYPE_BULK_UPDATE_SQL:
       str = &update_sql;
       break;
-    case SPIDER_SQL_TYPE_HANDLER:
-      str = &ha_sql;
-      error_num = append_key_order_for_handler(str, alias, alias_length);
-      DBUG_RETURN(error_num);
     default:
       DBUG_RETURN(0);
   }
@@ -11024,10 +10810,6 @@ int spider_mbase_handler::append_limit_part(
       str = &update_sql;
       limit_pos = str->length();
       break;
-    case SPIDER_SQL_TYPE_HANDLER:
-      str = &ha_sql;
-      ha_limit_pos = str->length();
-      break;
     default:
       DBUG_RETURN(0);
   }
@@ -11060,10 +10842,6 @@ int spider_mbase_handler::reappend_limit_part(
     case SPIDER_SQL_TYPE_BULK_UPDATE_SQL:
       str = &update_sql;
       str->length(limit_pos);
-      break;
-    case SPIDER_SQL_TYPE_HANDLER:
-      str = &ha_sql;
-      str->length(ha_limit_pos);
       break;
     default:
       DBUG_RETURN(0);
@@ -11264,8 +11042,8 @@ int spider_mbase_handler::append_multi_range_cnt(
   char range_cnt_str[SPIDER_SQL_INT_LEN];
   DBUG_ENTER("spider_mbase_handler::append_multi_range_cnt");
   DBUG_PRINT("info",("spider this=%p", this));
-  range_cnt_length = my_sprintf(range_cnt_str, (range_cnt_str, "%u",
-    multi_range_cnt));
+  range_cnt_length = snprintf(range_cnt_str, sizeof(range_cnt_str), "%u",
+    multi_range_cnt);
   if (with_comma)
   {
     if (str->reserve(range_cnt_length + SPIDER_SQL_COMMA_LEN))
@@ -11311,8 +11089,8 @@ int spider_mbase_handler::append_multi_range_cnt_with_name(
   char range_cnt_str[SPIDER_SQL_INT_LEN];
   DBUG_ENTER("spider_mbase_handler::append_multi_range_cnt_with_name");
   DBUG_PRINT("info",("spider this=%p", this));
-  range_cnt_length = my_sprintf(range_cnt_str, (range_cnt_str, "%u",
-    multi_range_cnt));
+  range_cnt_length = snprintf(range_cnt_str, sizeof(range_cnt_str), "%u",
+    multi_range_cnt);
   if (str->reserve(range_cnt_length + SPIDER_SQL_SPACE_LEN +
     SPIDER_SQL_ID_LEN + SPIDER_SQL_COMMA_LEN))
     DBUG_RETURN(HA_ERR_OUT_OF_MEM);
@@ -11320,97 +11098,6 @@ int spider_mbase_handler::append_multi_range_cnt_with_name(
   str->q_append(SPIDER_SQL_SPACE_STR, SPIDER_SQL_SPACE_LEN);
   str->q_append(SPIDER_SQL_ID_STR, SPIDER_SQL_ID_LEN);
   str->q_append(SPIDER_SQL_COMMA_STR, SPIDER_SQL_COMMA_LEN);
-  DBUG_RETURN(0);
-}
-
-int spider_mbase_handler::append_open_handler_part(
-  ulong sql_type,
-  uint handler_id,
-  SPIDER_CONN *conn,
-  int link_idx
-) {
-  int error_num;
-  spider_string *str;
-  DBUG_ENTER("spider_mbase_handler::append_open_handler_part");
-  DBUG_PRINT("info",("spider this=%p", this));
-  switch (sql_type)
-  {
-    case SPIDER_SQL_TYPE_HANDLER:
-      str = &ha_sql;
-      break;
-    default:
-      DBUG_RETURN(0);
-  }
-  error_num = append_open_handler(str, handler_id, conn, link_idx);
-  exec_ha_sql = str;
-  DBUG_RETURN(error_num);
-}
-
-int spider_mbase_handler::append_open_handler(
-  spider_string *str,
-  uint handler_id,
-  SPIDER_CONN *conn,
-  int link_idx
-) {
-  int error_num;
-  DBUG_ENTER("spider_mbase_handler::append_open_handler");
-  DBUG_PRINT("info",("spider this=%p", this));
-  DBUG_PRINT("info",("spider link_idx=%d", link_idx));
-  DBUG_PRINT("info",("spider m_handler_cid=%s",
-    spider->m_handler_cid[link_idx]));
-  if (str->reserve(SPIDER_SQL_HANDLER_LEN))
-  {
-    DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-  }
-  str->q_append(SPIDER_SQL_HANDLER_STR, SPIDER_SQL_HANDLER_LEN);
-  if ((error_num = mysql_share->append_table_name(str,
-      spider->conn_link_idx[link_idx])))
-    DBUG_RETURN(error_num);
-  if (str->reserve(SPIDER_SQL_OPEN_LEN + SPIDER_SQL_AS_LEN +
-    SPIDER_SQL_HANDLER_CID_LEN))
-  {
-    DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-  }
-  str->q_append(SPIDER_SQL_OPEN_STR, SPIDER_SQL_OPEN_LEN);
-  str->q_append(SPIDER_SQL_AS_STR, SPIDER_SQL_AS_LEN);
-  str->q_append(spider->m_handler_cid[link_idx], SPIDER_SQL_HANDLER_CID_LEN);
-  DBUG_RETURN(0);
-}
-
-int spider_mbase_handler::append_close_handler_part(
-  ulong sql_type,
-  int link_idx
-) {
-  int error_num;
-  spider_string *str;
-  DBUG_ENTER("spider_mbase_handler::append_close_handler_part");
-  DBUG_PRINT("info",("spider this=%p", this));
-  switch (sql_type)
-  {
-    case SPIDER_SQL_TYPE_HANDLER:
-      str = &ha_sql;
-      break;
-    default:
-      DBUG_RETURN(0);
-  }
-  error_num = append_close_handler(str, link_idx);
-  exec_ha_sql = str;
-  DBUG_RETURN(error_num);
-}
-
-int spider_mbase_handler::append_close_handler(
-  spider_string *str,
-  int link_idx
-) {
-  DBUG_ENTER("spider_mbase_handler::append_close_handler");
-  DBUG_PRINT("info",("spider this=%p", this));
-  if (str->reserve(SPIDER_SQL_HANDLER_LEN + SPIDER_SQL_CLOSE_LEN +
-    SPIDER_SQL_HANDLER_CID_LEN))
-    DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-  str->q_append(SPIDER_SQL_HANDLER_STR, SPIDER_SQL_HANDLER_LEN);
-  str->q_append(spider->m_handler_cid[link_idx],
-    SPIDER_SQL_HANDLER_CID_LEN);
-  str->q_append(SPIDER_SQL_CLOSE_STR, SPIDER_SQL_CLOSE_LEN);
   DBUG_RETURN(0);
 }
 
@@ -11650,9 +11337,6 @@ int spider_mbase_handler::append_from_part(
   DBUG_PRINT("info",("spider this=%p", this));
   switch (sql_type)
   {
-    case SPIDER_SQL_TYPE_HANDLER:
-      str = &ha_sql;
-      break;
     case SPIDER_SQL_TYPE_UPDATE_SQL:
     case SPIDER_SQL_TYPE_DELETE_SQL:
     case SPIDER_SQL_TYPE_BULK_UPDATE_SQL:
@@ -11674,33 +11358,18 @@ int spider_mbase_handler::append_from(
   DBUG_ENTER("spider_mbase_handler::append_from");
   DBUG_PRINT("info",("spider this=%p", this));
   DBUG_PRINT("info",("spider link_idx=%d", link_idx));
-  int error_num = 0;
-  if (sql_type == SPIDER_SQL_TYPE_HANDLER)
+  int error_num= 0;
+  if (str->reserve(SPIDER_SQL_FROM_LEN + mysql_share->db_nm_max_length +
+                   SPIDER_SQL_DOT_LEN + mysql_share->table_nm_max_length +
+                   /* SPIDER_SQL_NAME_QUOTE_LEN */ 4 +
+                   SPIDER_SQL_OPEN_PAREN_LEN))
+    DBUG_RETURN(HA_ERR_OUT_OF_MEM);
+  str->q_append(SPIDER_SQL_FROM_STR, SPIDER_SQL_FROM_LEN);
+  table_name_pos= str->length();
+  append_table_name_with_adjusting(str, link_idx, sql_type);
+  if (spider_param_index_hint_pushdown(spider->wide_handler->trx->thd))
   {
-    ha_table_name_pos = str->length();
-    DBUG_PRINT("info",("spider ha_table_name_pos=%u", ha_table_name_pos));
-    ha_sql_handler_id = spider->m_handler_id[link_idx];
-    DBUG_PRINT("info",("spider ha_sql_handler_id=%u", ha_sql_handler_id));
-    if (str->reserve(SPIDER_SQL_HANDLER_CID_LEN))
-      DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-    str->q_append(spider->m_handler_cid[link_idx], SPIDER_SQL_HANDLER_CID_LEN);
-    DBUG_PRINT("info",("spider m_handler_cid=%s",
-      spider->m_handler_cid[link_idx]));
-  } else {
-    if (str->reserve(SPIDER_SQL_FROM_LEN + mysql_share->db_nm_max_length +
-      SPIDER_SQL_DOT_LEN + mysql_share->table_nm_max_length +
-      /* SPIDER_SQL_NAME_QUOTE_LEN */ 4 + SPIDER_SQL_OPEN_PAREN_LEN))
-      DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-    str->q_append(SPIDER_SQL_FROM_STR, SPIDER_SQL_FROM_LEN);
-    table_name_pos = str->length();
-    append_table_name_with_adjusting(str, link_idx, sql_type);
-    if(spider_param_index_hint_pushdown(spider->wide_handler->trx->thd))
-    {
-      if((error_num = append_index_hint(str, link_idx, sql_type)))
-      {
-        DBUG_RETURN(error_num);
-      }
-    }
+    DBUG_RETURN(error_num);
   }
   DBUG_RETURN(0);
 }
@@ -12209,9 +11878,6 @@ bool spider_mbase_handler::sql_is_empty(
     case SPIDER_SQL_TYPE_TMP_SQL:
       is_empty = (tmp_sql.length() == 0);
       break;
-    case SPIDER_SQL_TYPE_HANDLER:
-      is_empty = (ha_sql.length() == 0);
-      break;
     default:
       is_empty = TRUE;
       break;
@@ -12331,14 +11997,9 @@ int spider_mbase_handler::mk_bulk_tmp_table_and_bulk_start()
   DBUG_PRINT("info",("spider this=%p", this));
   if (!upd_tmp_tbl)
   {
-#ifdef SPIDER_use_LEX_CSTRING_for_Field_blob_constructor
     LEX_CSTRING field_name = {STRING_WITH_LEN("a")};
     if (!(upd_tmp_tbl = spider_mk_sys_tmp_table(
       thd, table, &upd_tmp_tbl_prm, &field_name, update_sql.charset())))
-#else
-    if (!(upd_tmp_tbl = spider_mk_sys_tmp_table(
-      thd, table, &upd_tmp_tbl_prm, "a", update_sql.charset())))
-#endif
     {
       DBUG_RETURN(HA_ERR_OUT_OF_MEM);
     }
@@ -12541,13 +12202,8 @@ int spider_mbase_handler::reset_sql(
   {
     tmp_sql.length(0);
   }
-  if (sql_type & SPIDER_SQL_TYPE_HANDLER)
-  {
-    ha_sql.length(0);
-  }
   DBUG_RETURN(0);
 }
-
 
 int spider_mbase_handler::set_sql_for_exec(
   ulong sql_type,
@@ -12595,8 +12251,8 @@ int spider_mbase_handler::set_sql_for_exec(
       tgt_table_name_str.length(0);
       if (result_list->tmp_table_join && spider->bka_mode != 2)
       {
-        create_tmp_bka_table_name(tmp_table_name, &tmp_table_name_length,
-          link_idx);
+        create_tmp_bka_table_name(tmp_table_name, sizeof(tmp_table_name),
+          &tmp_table_name_length, link_idx);
         append_table_name_with_adjusting(&tgt_table_name_str, link_idx,
           SPIDER_SQL_TYPE_TMP_SQL);
         table_names[0] = tmp_table_name;
@@ -12725,23 +12381,6 @@ int spider_mbase_handler::set_sql_for_exec(
       exec_update_sql->length(tmp_pos);
     }
   }
-  if (sql_type & SPIDER_SQL_TYPE_HANDLER)
-  {
-    if (spider->m_handler_id[link_idx] == ha_sql_handler_id)
-      exec_ha_sql = &ha_sql;
-    else {
-      exec_ha_sql = &result_list->sqls[link_idx];
-      if (exec_ha_sql->copy(ha_sql))
-        DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-      else {
-        tmp_pos = exec_ha_sql->length();
-        exec_ha_sql->length(ha_table_name_pos);
-        append_table_name_with_adjusting(exec_ha_sql, link_idx,
-          SPIDER_SQL_TYPE_HANDLER);
-        exec_ha_sql->length(tmp_pos);
-      }
-    }
-  }
   DBUG_RETURN(0);
 }
 
@@ -12807,11 +12446,6 @@ int spider_mbase_handler::execute_sql(
       tgt_sql = exec_tmp_sql;
       tgt_length = tmp_sql_pos5;
       break;
-    case SPIDER_SQL_TYPE_HANDLER:
-      DBUG_PRINT("info",("spider SPIDER_SQL_TYPE_HANDLER"));
-      tgt_sql = exec_ha_sql;
-      tgt_length = tgt_sql->length();
-      break;
     default:
       /* nothing to do */
       DBUG_PRINT("info",("spider default"));
@@ -12842,6 +12476,61 @@ int spider_mbase_handler::sts_mode_exchange(
   DBUG_RETURN(sts_mode);
 }
 
+/** Set the session lock wait time out */
+static int spider_set_lock_wait_timeout(uint seconds, SPIDER_CONN *conn,
+                                        int *need_mon)
+{
+  char query[512];
+  int error_num;
+  DBUG_ENTER("spider_db_set_lock_wait_timeout");
+  size_t query_len =
+    my_snprintf(query, sizeof(query),
+              "set @old_lock_wait_timeout=@@session.lock_wait_timeout;"
+              "set session lock_wait_timeout=%d;",
+              seconds);
+  DEBUG_SYNC(conn->thd, "spider_set_lock_wait_timeout_before_query");
+  if (spider_db_query(conn, query, query_len, -1, need_mon))
+    DBUG_RETURN(spider_db_errorno(conn));
+  spider_db_result *result;
+  do {
+    st_spider_db_request_key request_key= {1, 1, NULL, 1, NULL};
+    if ((result = conn->db_conn->store_result(NULL, &request_key,
+                                              &error_num)))
+    {
+      result->free_result();
+      delete result;
+    } else if ((error_num = conn->db_conn->get_errno()))
+      break;
+  } while (!(error_num = conn->db_conn->next_result()));
+  DBUG_RETURN(0);
+}
+
+/** Reset the session lock wait time out */
+int spider_db_mbase::reset_lock_wait_timeout()
+{
+  const LEX_CSTRING query = {STRING_WITH_LEN(
+      "set session lock_wait_timeout=@old_lock_wait_timeout;")};
+  int error_num;
+  DBUG_ENTER("spider_db_set_lock_wait_timeout");
+  if ((error_num = exec_query(query.str, query.length, -1)))
+    DBUG_RETURN(error_num);
+  spider_db_result *result;
+  do {
+    st_spider_db_request_key request_key= {1, 1, NULL, 1, NULL};
+    if ((result = conn->db_conn->store_result(NULL, &request_key,
+                                              &error_num)))
+    {
+      result->free_result();
+      delete result;
+    } else if ((error_num = conn->db_conn->get_errno()))
+      break;
+  } while (!(error_num= conn->db_conn->next_result()));
+  DBUG_RETURN(0);
+}
+
+/**
+  Executes show table status query and stores results in share->stat
+*/
 int spider_mbase_handler::show_table_status(
   int link_idx,
   int sts_mode,
@@ -12851,138 +12540,141 @@ int spider_mbase_handler::show_table_status(
   SPIDER_CONN *conn = spider->conns[link_idx];
   SPIDER_DB_RESULT *res;
   SPIDER_SHARE *share = spider->share;
-  uint pos = 2 * spider->conn_link_idx[link_idx] + (sts_mode == 1 ? 0 : 1);
+  const uint pos = 2 * spider->conn_link_idx[link_idx] +
+    (sts_mode == 1 ? 0 : 1);
   ulonglong auto_increment_value = 0;
   DBUG_ENTER("spider_mbase_handler::show_table_status");
   DBUG_PRINT("info",("spider sts_mode=%d", sts_mode));
 
   spider_lock_before_query(conn, &spider->need_mons[link_idx]);
-    conn->disable_connect_retry = TRUE;
-    spider_conn_set_timeout_from_share(conn, link_idx,
-      spider->wide_handler->trx->thd,
-      share);
-    if (
-      (error_num = spider_db_set_names(spider, conn, link_idx)) ||
-      (
-        spider_db_query(
-          conn,
-          mysql_share->show_table_status[pos].ptr(),
-          mysql_share->show_table_status[pos].length(),
-          -1,
-          &spider->need_mons[link_idx]) &&
-        (error_num = spider_db_errorno(conn))
-      )
-    ) {
-      if (
-        error_num == ER_SPIDER_REMOTE_SERVER_GONE_AWAY_NUM &&
-        !conn->disable_reconnect
+  conn->disable_connect_retry = TRUE;
+  spider_conn_set_timeout_from_share(
+    conn, link_idx, spider->wide_handler->trx->thd, share);
+
+  if ((error_num = spider_db_set_names(spider, conn, link_idx)) ||
+      (error_num = spider_set_lock_wait_timeout(
+        1, conn, &spider->need_mons[link_idx])) ||
+      /* Executes the `show table status` query */
+      (spider_db_query(
+        conn,
+        mysql_share->show_table_status[pos].ptr(),
+        mysql_share->show_table_status[pos].length(),
+        -1,
+        &spider->need_mons[link_idx]) &&
+       (error_num = spider_db_errorno(conn))))
+  {
+    if (error_num == ER_SPIDER_REMOTE_SERVER_GONE_AWAY_NUM &&
+        !conn->disable_reconnect)
+    {
+      /* retry */
+      if ((error_num = spider_db_ping(spider, conn, link_idx)))
+        goto unlock;
+      if ((error_num = spider_db_set_names(spider, conn, link_idx)))
+        goto unlock;
+      spider_conn_set_timeout_from_share(conn, link_idx,
+                                         spider->wide_handler->trx->thd,
+                                         share);
+      if ((error_num =
+           spider_set_lock_wait_timeout(1, conn, &spider->need_mons[link_idx])))
+        goto unlock;
+      if (spider_db_query(
+            conn,
+            mysql_share->show_table_status[pos].ptr(),
+            mysql_share->show_table_status[pos].length(),
+            -1,
+            &spider->need_mons[link_idx])
       ) {
-        /* retry */
-        if ((error_num = spider_db_ping(spider, conn, link_idx)))
-        {
-          goto unlock;
-        }
-        if ((error_num = spider_db_set_names(spider, conn, link_idx)))
-        {
-          goto unlock;
-        }
-        spider_conn_set_timeout_from_share(conn, link_idx,
-          spider->wide_handler->trx->thd,
-          share);
-        if (spider_db_query(
-          conn,
-          mysql_share->show_table_status[pos].ptr(),
-          mysql_share->show_table_status[pos].length(),
-          -1,
-          &spider->need_mons[link_idx])
-        ) {
-          goto unlock;
-        }
-      } else {
         goto unlock;
       }
-    }
-    error_num= 0;
-    st_spider_db_request_key request_key;
-    request_key.spider_thread_id = spider->wide_handler->trx->spider_thread_id;
-    request_key.query_id = spider->wide_handler->trx->thd->query_id;
-    request_key.handler = spider;
-    request_key.request_id = 1;
-    request_key.next = NULL;
-    if (spider_param_dry_access())
+    } else
+      goto unlock;
+  }
+  error_num= 0;
+  st_spider_db_request_key request_key;
+  request_key.spider_thread_id = spider->wide_handler->trx->spider_thread_id;
+  request_key.query_id = spider->wide_handler->trx->thd->query_id;
+  request_key.handler = spider;
+  request_key.request_id = 1;
+  request_key.next = NULL;
+  if (spider_param_dry_access())
+    goto unlock;
+  if (!(res = conn->db_conn->store_result(NULL, &request_key, &error_num)))
+  {
+    if (error_num || (error_num = spider_db_errorno(conn)))
+      goto unlock;
+    else if (sts_mode == 1)
     {
+      my_printf_error(
+        ER_SPIDER_REMOTE_TABLE_NOT_FOUND_NUM,
+        ER_SPIDER_REMOTE_TABLE_NOT_FOUND_STR, MYF(0),
+        mysql_share->db_names_str[spider->conn_link_idx[link_idx]].c_ptr_safe(),
+        mysql_share->table_names_str[spider->conn_link_idx[link_idx]].c_ptr_safe());
+      error_num= ER_SPIDER_REMOTE_TABLE_NOT_FOUND_NUM;
+      goto unlock;
+    } else                      /* get from information schema */
+    {
+      error_num= ER_QUERY_ON_FOREIGN_DATA_SOURCE;
       goto unlock;
     }
-    if (!(res = conn->db_conn->store_result(NULL, &request_key, &error_num)))
+  }
+  /* Fetches query results into share->stat. */
+  error_num = res->fetch_table_status(sts_mode, share->stat);
+  auto_increment_value = share->stat.auto_increment_value;
+  res->free_result();
+  delete res;
+  if (error_num)
+  {
+    switch (error_num)
     {
-      if (error_num || (error_num = spider_db_errorno(conn)))
-        goto unlock;
-      else if (sts_mode == 1) {
-        my_printf_error(ER_SPIDER_REMOTE_TABLE_NOT_FOUND_NUM,
-          ER_SPIDER_REMOTE_TABLE_NOT_FOUND_STR, MYF(0),
-          mysql_share->db_names_str[spider->conn_link_idx[link_idx]].ptr(),
-          mysql_share->table_names_str[spider->conn_link_idx[
-            link_idx]].ptr());
-        error_num= ER_SPIDER_REMOTE_TABLE_NOT_FOUND_NUM;
-        goto unlock;
-      }
-      else                      /* sts_mode != 1 */
-      {
-        error_num= ER_QUERY_ON_FOREIGN_DATA_SOURCE;
-        goto unlock;
-      }
+    case ER_SPIDER_REMOTE_TABLE_NOT_FOUND_NUM:
+      my_printf_error(
+        ER_SPIDER_REMOTE_TABLE_NOT_FOUND_NUM,
+        ER_SPIDER_REMOTE_TABLE_NOT_FOUND_STR, MYF(0),
+        mysql_share->db_names_str[spider->conn_link_idx[link_idx]].c_ptr_safe(),
+        mysql_share->table_names_str[spider->conn_link_idx[link_idx]].c_ptr_safe());
+      break;
+    case ER_SPIDER_INVALID_REMOTE_TABLE_INFO_NUM:
+      my_printf_error(
+        ER_SPIDER_INVALID_REMOTE_TABLE_INFO_NUM,
+        ER_SPIDER_INVALID_REMOTE_TABLE_INFO_STR, MYF(0),
+        mysql_share->db_names_str[spider->conn_link_idx[link_idx]].c_ptr_safe(),
+        mysql_share->table_names_str[spider->conn_link_idx[link_idx]].c_ptr_safe());
+      break;
+    default:
+      break;
     }
-    error_num = res->fetch_table_status(
-      sts_mode,
-      share->stat
-    );
-    auto_increment_value = share->stat.auto_increment_value;
-    res->free_result();
-    delete res;
-    if (error_num)
+    goto unlock;
+  }
+  if ((error_num = ((spider_db_mbase *) conn->db_conn)->fetch_and_print_warnings(NULL)))
+  {
+    ((spider_db_mbase *) conn->db_conn)->reset_lock_wait_timeout();
+    if (error_num == ER_LOCK_WAIT_TIMEOUT)
     {
-      switch (error_num)
-      {
-        case ER_SPIDER_REMOTE_TABLE_NOT_FOUND_NUM:
-          my_printf_error(ER_SPIDER_REMOTE_TABLE_NOT_FOUND_NUM,
-            ER_SPIDER_REMOTE_TABLE_NOT_FOUND_STR, MYF(0),
-            mysql_share->db_names_str[spider->conn_link_idx[link_idx]].ptr(),
-            mysql_share->table_names_str[spider->conn_link_idx[
-              link_idx]].ptr());
-          break;
-        case ER_SPIDER_INVALID_REMOTE_TABLE_INFO_NUM:
-          my_printf_error(ER_SPIDER_INVALID_REMOTE_TABLE_INFO_NUM,
-            ER_SPIDER_INVALID_REMOTE_TABLE_INFO_STR, MYF(0),
-            mysql_share->db_names_str[spider->conn_link_idx[link_idx]].ptr(),
-            mysql_share->table_names_str[spider->conn_link_idx[
-              link_idx]].ptr());
-          break;
-        default:
-          break;
-      }
-      goto unlock;
+      error_num = ER_SPIDER_TABLE_OPEN_LOCK_WAIT_TIMEOUT_NUM;
+      my_printf_error(
+        ER_SPIDER_TABLE_OPEN_LOCK_WAIT_TIMEOUT_NUM,
+        ER_SPIDER_TABLE_OPEN_LOCK_WAIT_TIMEOUT_STR, MYF(0),
+        mysql_share->db_names_str[spider->conn_link_idx[link_idx]].c_ptr_safe(),
+        mysql_share->table_names_str[spider->conn_link_idx[link_idx]].c_ptr_safe());
     }
-    if ((error_num = ((spider_db_mbase *) conn->db_conn)->fetch_and_print_warnings(NULL)))
-    {
-      goto unlock;
-    }
-    if (share->static_records_for_status != -1)
-    {
-      share->stat.records = (ha_rows) share->static_records_for_status;
-    }
-    if (share->static_mean_rec_length != -1)
-    {
-      share->stat.mean_rec_length = (ulong) share->static_mean_rec_length;
-    }
-    if (auto_increment_value > share->lgtm_tblhnd_share->auto_increment_value)
-    {
-      share->lgtm_tblhnd_share->auto_increment_value = auto_increment_value;
-      DBUG_PRINT("info",("spider auto_increment_value=%llu",
-                         share->lgtm_tblhnd_share->auto_increment_value));
-    }
+    goto unlock;
+  }
+  if ((error_num =
+       ((spider_db_mbase *) conn->db_conn)->reset_lock_wait_timeout()))
+    goto unlock;
+  if (share->static_records_for_status != -1)
+    share->stat.records = (ha_rows) share->static_records_for_status;
+  if (share->static_mean_rec_length != -1)
+    share->stat.mean_rec_length = (ulong) share->static_mean_rec_length;
+  if (auto_increment_value > share->lgtm_tblhnd_share->auto_increment_value)
+  {
+    share->lgtm_tblhnd_share->auto_increment_value = auto_increment_value;
+    DBUG_PRINT("info",("spider auto_increment_value=%llu",
+                       share->lgtm_tblhnd_share->auto_increment_value));
+  }
 unlock:
-    conn->disable_connect_retry = FALSE;
-    DBUG_RETURN(spider_unlock_after_query(conn, error_num));
+  conn->disable_connect_retry = FALSE;
+  DBUG_RETURN(spider_unlock_after_query(conn, error_num));
 }
 
 int spider_mbase_handler::crd_mode_exchange(
@@ -13002,117 +12694,113 @@ int spider_mbase_handler::show_index(
   SPIDER_SHARE *share = spider->share;
   TABLE *table = spider->get_table();
   SPIDER_DB_RESULT *res;
-  int roop_count;
-  longlong *tmp_cardinality;
-  uint pos = 2 * spider->conn_link_idx[link_idx] + (crd_mode == 1 ? 0 : 1);
+  int field;
+  longlong *tmp_crd;
+  const uint pos = 2 * spider->conn_link_idx[link_idx] +
+    (crd_mode == 1 ? 0 : 1);
   DBUG_ENTER("spider_mbase_handler::show_index");
   DBUG_PRINT("info",("spider crd_mode=%d", crd_mode));
   spider_lock_before_query(conn, &spider->need_mons[link_idx]);
-    spider_conn_set_timeout_from_share(conn, link_idx,
-      spider->wide_handler->trx->thd,
-      share);
-    if (
-      (error_num = spider_db_set_names(spider, conn, link_idx)) ||
-      (
-        spider_db_query(
-          conn,
-          mysql_share->show_index[pos].ptr(),
-          mysql_share->show_index[pos].length(),
-          -1,
-          &spider->need_mons[link_idx]) &&
-        (error_num = spider_db_errorno(conn))
-      )
-    ) {
-      if (
-        error_num == ER_SPIDER_REMOTE_SERVER_GONE_AWAY_NUM &&
-        !conn->disable_reconnect
-      ) {
-        /* retry */
-        if ((error_num = spider_db_ping(spider, conn, link_idx)))
-          goto unlock;
-        if ((error_num = spider_db_set_names(spider, conn, link_idx)))
-          goto unlock;
-        spider_conn_set_timeout_from_share(conn, link_idx,
-          spider->wide_handler->trx->thd,
-          share);
-        if (spider_db_query(
-          conn,
-          mysql_share->show_index[pos].ptr(),
-          mysql_share->show_index[pos].length(),
-          -1,
-          &spider->need_mons[link_idx])
-        ) {
-          error_num= spider_db_errorno(conn);
-          goto unlock;
-        }
-      } else {
+  spider_conn_set_timeout_from_share(conn, link_idx,
+                                     spider->wide_handler->trx->thd, share);
+  if ((error_num = spider_db_set_names(spider, conn, link_idx)) ||
+      (error_num =
+       spider_set_lock_wait_timeout(1, conn, &spider->need_mons[link_idx])) ||
+      (spider_db_query(
+        conn,
+        mysql_share->show_index[pos].ptr(),
+        mysql_share->show_index[pos].length(),
+        -1,
+        &spider->need_mons[link_idx]) &&
+       (error_num = spider_db_errorno(conn))))
+  {
+    if (error_num == ER_SPIDER_REMOTE_SERVER_GONE_AWAY_NUM &&
+        !conn->disable_reconnect)
+    {
+      /* retry */
+      if ((error_num = spider_db_ping(spider, conn, link_idx)))
+        goto unlock;
+      if ((error_num = spider_db_set_names(spider, conn, link_idx)))
+        goto unlock;
+      spider_conn_set_timeout_from_share(conn, link_idx,
+                                         spider->wide_handler->trx->thd,
+                                         share);
+      if ((error_num =
+           spider_set_lock_wait_timeout(1, conn, &spider->need_mons[link_idx])))
+        goto unlock;
+      if (spider_db_query(
+            conn,
+            mysql_share->show_index[pos].ptr(),
+            mysql_share->show_index[pos].length(),
+            -1,
+            &spider->need_mons[link_idx]))
+      {
+        error_num= spider_db_errorno(conn);
         goto unlock;
       }
-    }
-    error_num= 0;
-    st_spider_db_request_key request_key;
-    request_key.spider_thread_id = spider->wide_handler->trx->spider_thread_id;
-    request_key.query_id = spider->wide_handler->trx->thd->query_id;
-    request_key.handler = spider;
-    request_key.request_id = 1;
-    request_key.next = NULL;
-    if (!(res = conn->db_conn->store_result(NULL, &request_key, &error_num)))
-    {
-      if (error_num || (error_num = spider_db_errorno(conn)))
-      {
-        goto unlock;
-      }
-      /* no record is ok */
-    }
-    if (res)
-    {
-      error_num = res->fetch_table_cardinality(
-        crd_mode,
-        table,
-        share->cardinality,
-        share->cardinality_upd,
-        share->bitmap_size
-      );
-    }
-    for (roop_count = 0, tmp_cardinality = share->cardinality;
-      roop_count < (int) table->s->fields;
-      roop_count++, tmp_cardinality++)
-    {
-      if (!spider_bit_is_set(share->cardinality_upd, roop_count))
-      {
-        DBUG_PRINT("info",
-          ("spider uninitialized column cardinality id=%d", roop_count));
-        *tmp_cardinality = -1;
-      }
-    }
-    if (res)
-    {
-      res->free_result();
-      delete res;
-    }
-    if (error_num)
-    {
-      switch (error_num)
-      {
-        case ER_SPIDER_REMOTE_TABLE_NOT_FOUND_NUM:
-          my_printf_error(ER_SPIDER_REMOTE_TABLE_NOT_FOUND_NUM,
-            ER_SPIDER_REMOTE_TABLE_NOT_FOUND_STR, MYF(0),
-            mysql_share->db_names_str[spider->conn_link_idx[link_idx]].ptr(),
-            mysql_share->table_names_str[spider->conn_link_idx[
-              link_idx]].ptr());
-          break;
-        case ER_SPIDER_INVALID_REMOTE_TABLE_INFO_NUM:
-          my_printf_error(ER_SPIDER_INVALID_REMOTE_TABLE_INFO_NUM,
-            ER_SPIDER_INVALID_REMOTE_TABLE_INFO_STR, MYF(0),
-            mysql_share->db_names_str[spider->conn_link_idx[link_idx]].ptr(),
-            mysql_share->table_names_str[spider->conn_link_idx[
-              link_idx]].ptr());
-          break;
-        default:
-          break;
-      }
+    } else
       goto unlock;
+  }
+  error_num= 0;
+  st_spider_db_request_key request_key;
+  request_key.spider_thread_id = spider->wide_handler->trx->spider_thread_id;
+  request_key.query_id = spider->wide_handler->trx->thd->query_id;
+  request_key.handler = spider;
+  request_key.request_id = 1;
+  request_key.next = NULL;
+  if (!(res = conn->db_conn->store_result(NULL, &request_key, &error_num)))
+  {
+    if (error_num || (error_num = spider_db_errorno(conn)))
+      goto unlock;
+    /* no record is ok */
+  }
+  if (res)
+    error_num = res->fetch_table_cardinality(
+      crd_mode, table, share->cardinality, share->cardinality_upd,
+      share->bitmap_size);
+  for (field = 0, tmp_crd = share->cardinality;
+       field < (int) table->s->fields;
+       field++, tmp_crd++)
+  {
+    if (!spider_bit_is_set(share->cardinality_upd, field))
+    {
+      DBUG_PRINT("info",
+                 ("spider uninitialized column cardinality id=%d", field));
+      *tmp_crd = -1;
     }
+  }
+  if (res)
+  {
+    res->free_result();
+    delete res;
+  }
+  if (error_num)
+  {
+    switch (error_num)
+    {
+    case ER_SPIDER_REMOTE_TABLE_NOT_FOUND_NUM:
+      my_printf_error(
+        ER_SPIDER_REMOTE_TABLE_NOT_FOUND_NUM,
+        ER_SPIDER_REMOTE_TABLE_NOT_FOUND_STR, MYF(0),
+        mysql_share->db_names_str[spider->conn_link_idx[link_idx]].c_ptr_safe(),
+        mysql_share->table_names_str[spider->conn_link_idx[link_idx]].c_ptr_safe());
+      break;
+    case ER_SPIDER_INVALID_REMOTE_TABLE_INFO_NUM:
+      my_printf_error(
+        ER_SPIDER_INVALID_REMOTE_TABLE_INFO_NUM,
+        ER_SPIDER_INVALID_REMOTE_TABLE_INFO_STR, MYF(0),
+        mysql_share->db_names_str[spider->conn_link_idx[link_idx]].c_ptr_safe(),
+        mysql_share->table_names_str[spider->conn_link_idx[link_idx]].c_ptr_safe());
+      break;
+    default:
+      break;
+    }
+    goto unlock;
+  }
+  if (!error_num)
+    error_num = ((spider_db_mbase *) conn->db_conn)->reset_lock_wait_timeout();
+  else
+    ((spider_db_mbase *) conn->db_conn)->reset_lock_wait_timeout();
 unlock:
   DBUG_RETURN(spider_unlock_after_query(conn, error_num));
 }
@@ -13690,69 +13378,12 @@ int spider_mbase_handler::flush_logs(
                 SPIDER_SQL_FLUSH_LOGS_LEN, &spider->need_mons[link_idx]));
 }
 
-int spider_mbase_handler::insert_opened_handler(
-  SPIDER_CONN *conn,
-  int link_idx
-) {
-  spider_db_mbase *db_conn = (spider_db_mbase *) conn->db_conn;
-  SPIDER_LINK_FOR_HASH *tmp_link_for_hash = &link_for_hash[link_idx];
-  DBUG_ASSERT(tmp_link_for_hash->spider == spider);
-  DBUG_ASSERT(tmp_link_for_hash->link_idx == link_idx);
-  uint old_elements = db_conn->handler_open_array.max_element;
-  DBUG_ENTER("spider_mbase_handler::insert_opened_handler");
-  DBUG_PRINT("info",("spider this=%p", this));
-  if (insert_dynamic(&db_conn->handler_open_array,
-    (uchar*) &tmp_link_for_hash))
-  {
-    DBUG_RETURN(HA_ERR_OUT_OF_MEM);
-  }
-  if (db_conn->handler_open_array.max_element > old_elements)
-  {
-    spider_alloc_calc_mem(spider_current_trx,
-      db_conn->handler_open_array,
-      (db_conn->handler_open_array.max_element - old_elements) *
-      db_conn->handler_open_array.size_of_element);
-  }
-  DBUG_RETURN(0);
-}
-
-int spider_mbase_handler::delete_opened_handler(
-  SPIDER_CONN *conn,
-  int link_idx
-) {
-  spider_db_mbase *db_conn = (spider_db_mbase *) conn->db_conn;
-  uint roop_count, elements = db_conn->handler_open_array.elements;
-  SPIDER_LINK_FOR_HASH *tmp_link_for_hash;
-  DBUG_ENTER("spider_mbase_handler::delete_opened_handler");
-  DBUG_PRINT("info",("spider this=%p", this));
-  for (roop_count = 0; roop_count < elements; roop_count++)
-  {
-    get_dynamic(&db_conn->handler_open_array, (uchar *) &tmp_link_for_hash,
-      roop_count);
-    if (tmp_link_for_hash == &link_for_hash[link_idx])
-    {
-      delete_dynamic_element(&db_conn->handler_open_array, roop_count);
-      break;
-    }
-  }
-  DBUG_ASSERT(roop_count < elements);
-  DBUG_RETURN(0);
-}
-
 int spider_mbase_handler::sync_from_clone_source(
   spider_db_handler *dbton_hdl
 ) {
   DBUG_ENTER("spider_mbase_handler::sync_from_clone_source");
   DBUG_PRINT("info",("spider this=%p", this));
   DBUG_RETURN(0);
-}
-
-bool spider_mbase_handler::support_use_handler(
-  int use_handler
-) {
-  DBUG_ENTER("spider_mbase_handler::support_use_handler");
-  DBUG_PRINT("info",("spider this=%p", this));
-  DBUG_RETURN(TRUE);
 }
 
 void spider_mbase_handler::minimum_select_bitmap_create()

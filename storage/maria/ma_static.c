@@ -33,7 +33,7 @@ uchar	maria_pack_file_magic[]=
 /* Unique number for this maria instance */
 uchar   maria_uuid[MY_UUID_SIZE];
 uint	maria_quick_table_bits=9;
-ulong	__attribute__((visibility("default"))) maria_block_size= MARIA_KEY_BLOCK_LENGTH;
+uint	__attribute__((visibility("default"))) maria_block_size= MARIA_KEY_BLOCK_LENGTH;
 my_bool maria_flush= 0, maria_single_user= 0;
 my_bool maria_delay_key_write= 0, maria_page_checksums= 1;
 my_bool maria_inited= FALSE;
@@ -55,16 +55,15 @@ ulong maria_concurrent_insert= 2;
 my_off_t maria_max_temp_length= MAX_FILE_SIZE;
 ulong    maria_bulk_insert_tree_size=8192*1024;
 ulong    maria_data_pointer_size= 6;
+ulong    maria_pagecache_segments;
 
-PAGECACHE maria_pagecache_var;
-PAGECACHE *maria_pagecache= &maria_pagecache_var;
-
+PAGECACHES maria_pagecaches;
 PAGECACHE maria_log_pagecache_var;
 PAGECACHE *maria_log_pagecache= &maria_log_pagecache_var;
 MY_TMPDIR *maria_tmpdir;                        /* Tempdir for redo */
 const char *maria_data_root;
 HASH maria_stored_state;
-int (*maria_create_trn_hook)(MARIA_HA *);
+int (*maria_create_trn_hook)(MARIA_HA *, my_bool);
 
 void dummy_crash(const char *keyword __attribute__((unused))) {}
 void (*ma_debug_crash_here)(const char *keyword)= dummy_crash;
@@ -128,6 +127,7 @@ PSI_mutex_key key_SHARE_BITMAP_lock, key_SORT_INFO_mutex,
               key_SHARE_intern_lock, key_SHARE_key_del_lock,
               key_SHARE_close_lock, key_PAGECACHE_cache_lock,
               key_SERVICE_THREAD_CONTROL_lock,
+              key_maria_backup_context_mutex,
               key_LOCK_trn_list, key_TRN_state_lock;
 
 PSI_cond_key key_SHARE_key_del_cond, key_SERVICE_THREAD_CONTROL_cond,

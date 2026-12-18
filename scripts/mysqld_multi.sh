@@ -50,6 +50,8 @@ $homedir = $ENV{HOME};
 $my_progname = $0;
 $my_progname =~ s/.*[\/]//;
 
+warn "$0: Deprecated program name. It will be removed in a future release, use 'mariadb-multi' instead\n"
+  if $0 =~ m/mysqld_multi$/;
 
 if (defined($ENV{UMASK})) {
   my $UMASK = $ENV{UMASK};
@@ -227,7 +229,7 @@ sub defaults_for_group
 
 ####
 #### Init log file. Check for appropriate place for log file, in the following
-#### order:  my_print_defaults mysqld datadir, @datadir@
+#### order:  my_print_defaults mysqld datadir, @localstatedir@
 ####
 
 sub init_log
@@ -241,7 +243,7 @@ sub init_log
   }
   if (!defined($logdir))
   {
-    $logdir= "@datadir@" if (-d "@datadir@" && -w "@datadir@");
+    $logdir= "@localstatedir@" if (-d "@localstatedir@" && -w "@localstatedir@");
   }
   if (!defined($logdir))
   {
@@ -603,7 +605,7 @@ sub list_defaults_files
   if ('@sysconfdir@') {
     push @dirs, '@sysconfdir@/my.cnf';
   } else {
-    push @dirs, '/etc/my.cnf', '/etc/mysql/my.cnf';
+    push @dirs, '/etc/my.cnf', '/etc/mysql/my.cnf', '/etc/mariadb/my.cnf';
   }
   push @dirs, "$ENV{MYSQL_HOME}/my.cnf" if $ENV{MYSQL_HOME};
   push @dirs, $opt{'extra-file'} if $opt{'extra-file'};
@@ -620,6 +622,7 @@ sub find_groups
   my ($raw_gids) = @_;
 
   my %gids;
+  my %seen_group;
   my @groups;
 
   if (defined($raw_gids))
@@ -659,7 +662,8 @@ sub find_groups
         # Use $2 + 0 to normalize numbers (002 + 0 -> 2)
         if (not defined($raw_gids) or $gids{$2 + 0})
         {
-          push @groups, "$1$2";
+          push @groups, "$1$2" unless $seen_group{"$1$2"};
+          $seen_group{"$1$2"}=1;
         }
       }
       elsif (/^\s*!include\s+(\S.*?)\s*$/)

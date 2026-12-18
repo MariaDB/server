@@ -59,8 +59,8 @@
 #define HMT_high()
 #endif
 
-#if defined __i386__ || defined __x86_64__ || defined _WIN32
-# define HAVE_PAUSE_INSTRUCTION /* added in Intel Pentium 4 */
+#if defined __i386__ || defined __x86_64__ || defined _M_IX86 || defined _M_X64
+# define HAVE_PAUSE_INSTRUCTION /* no-op repurposed in Intel Pentium 4 */
 #endif
 
 #ifdef _WIN32
@@ -106,6 +106,25 @@ static inline void MY_RELAX_CPU(void)
 #elif defined __GNUC__
   /* Mainly, prevent the compiler from optimizing away delay loops */
   __asm__ __volatile__ ("":::"memory");
+#endif
+}
+
+
+/*
+  Hint the CPU to start loading a cache line for reading.
+
+  Like YieldProcessor() above, PreFetchCacheLine() is architecture-independent:
+  winnt.h picks the instruction per target, unlike _mm_prefetch().
+  clang-cl defines __clang__ but not __GNUC__, so it must take the first branch.
+*/
+static inline void my_prefetch(const void *addr)
+{
+#if defined(__GNUC__) || defined(__clang__)
+  __builtin_prefetch(addr, 0, 3);
+#elif defined(_WIN32)
+  PreFetchCacheLine(PF_TEMPORAL_LEVEL_1, addr);
+#else
+  (void) addr;
 #endif
 }
 

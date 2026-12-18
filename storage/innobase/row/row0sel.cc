@@ -24,6 +24,7 @@ Select
 Created 12/19/1997 Heikki Tuuri
 *******************************************************/
 
+#define MYSQL_SERVER
 #include "row0sel.h"
 #include "dict0dict.h"
 #include "dict0boot.h"
@@ -50,6 +51,7 @@ Created 12/19/1997 Heikki Tuuri
 #include "srv0srv.h"
 #include "srv0mon.h"
 #include "sql_error.h"
+#include "sql_class.h" // THD
 #ifdef WITH_WSREP
 #include "mysql/service_wsrep.h" /* For wsrep_thd_skip_locking */
 #endif
@@ -145,7 +147,7 @@ row_sel_sec_rec_is_for_blob(
 		return false;
 	}
 
-	return(!cmp_data_data(mtype, prtype, buf, len, sec_field, sec_len));
+	return !cmp_data(mtype, prtype, false, buf, len, sec_field, sec_len);
 }
 
 /** Function to read the secondary spatial index, calculate
@@ -392,9 +394,8 @@ compare_blobs:
 			}
 		}
 
-		if (0 != cmp_data_data(col->mtype, col->prtype,
-				       clust_field, len,
-				       sec_field, sec_len)) {
+		if (cmp_data(col->mtype, col->prtype, false,
+			     clust_field, len, sec_field, sec_len)) {
 			return DB_SUCCESS;
 		}
 	}
@@ -879,7 +880,7 @@ row_sel_build_committed_vers_for_mysql(
 			rec_offs_size(*offsets));
 	}
 
-	row_vers_build_for_semi_consistent_read(prebuilt->trx,
+	row_vers_build_for_semi_consistent_read(
 		rec, mtr, clust_index, offsets, offset_heap,
 		prebuilt->old_vers_heap, old_vers, vrow);
 }
@@ -1229,7 +1230,7 @@ re_scan:
 			if (!cur_block) {
 				goto func_end;
 			}
-			buf_page_make_young_if_needed(&cur_block->page);
+			cur_block->page.touch();
 		} else {
 			mtr->start();
 			goto func_end;
@@ -1351,6 +1352,8 @@ sel_set_rec_lock(
 		return DB_LOCK_TABLE_FULL;
 	}
 
+	/* Change LOCK_X_BY_TABLE to LOCK_X */
+	mode &= LOCK_MODE_MASK;
 	if (dict_index_is_clust(index)) {
 		err = lock_clust_rec_read_check_and_lock(
 			0, block, rec, index, offsets,
@@ -1668,7 +1671,7 @@ row_sel(
 {
 	dict_index_t*	index;
 	plan_t*		plan;
-	mtr_t		mtr;
+	mtr_t		mtr{thr_get_trx(thr)};
 	ibool		moved;
 	rec_t*		rec;
 	rec_t*		old_vers;
@@ -2613,9 +2616,9 @@ row_sel_convert_mysql_key_to_innobase(
 
 	key_end = key_ptr + key_len;
 
-	/* Permit us to access any field in the tuple (ULINT_MAX): */
+	/* Permit us to access any field in the tuple: */
 
-	dtuple_set_n_fields(tuple, ULINT_MAX);
+	ut_d(dtuple_set_n_fields(tuple, uint16_t(~0)));
 
 	dfield = dtuple_get_nth_field(tuple, 0);
 	field = dict_index_get_nth_field(index, 0);
@@ -2782,7 +2785,7 @@ row_sel_convert_mysql_key_to_innobase(
 	/* We set the length of tuple to n_fields: we assume that the memory
 	area allocated for it is big enough (usually bigger than n_fields). */
 
-	dtuple_set_n_fields(tuple, n_fields);
+	dtuple_set_n_fields(tuple, uint16_t(n_fields));
 }
 
 /**************************************************************//**
@@ -3147,6 +3150,18 @@ static bool row_sel_store_mysql_rec(
 	ut_ad(rec_clust || index == prebuilt->index);
 	ut_ad(!rec_clust || dict_index_is_clust(index));
 
+	/* Secondary index reads populate only templated columns.
+	Seed the NULL bitmap from default_rec so uncovered columns
+	read as SQL NULL in ha_partition::swap_blobs(). */
+	if (!dict_index_is_clust(index) &&
+	    prebuilt->m_mysql_table &&
+	    prebuilt->m_mysql_table->s->blob_fields &&
+	    prebuilt->null_bitmap_len) {
+		ut_ad(prebuilt->default_rec);
+		memcpy(mysql_rec, prebuilt->default_rec,
+		       prebuilt->null_bitmap_len);
+	}
+
 	if (UNIV_LIKELY_NULL(prebuilt->blob_heap)) {
 		row_mysql_prebuilt_free_blob_heap(prebuilt);
 	}
@@ -3324,7 +3339,7 @@ class Row_sel_get_clust_rec_for_mysql
       ulint len1, len2;
       const byte *b1= rec_get_nth_field(cached_clust_rec, offsets, n, &len1);
       const byte *b2= rec_get_nth_field(cached_old_vers, vers_offs, n, &len2);
-      ut_ad(!cmp_data_data(col->mtype, col->prtype, b1, len1, b2, len2));
+      ut_ad(!cmp_data(col->mtype, col->prtype, false, b1, len1, b2, len2));
     }
   }
 #endif
@@ -3340,6 +3355,7 @@ public:
                      dtuple_t **vrow, mtr_t *mtr);
 };
 
+
 /*********************************************************************//**
 Retrieves the clustered index record corresponding to a record in a
 non-clustered index. Does the necessary locking. Used in the MySQL
@@ -3348,7 +3364,7 @@ interface.
 dberr_t
 Row_sel_get_clust_rec_for_mysql::operator()(
 /*============================*/
-	row_prebuilt_t*	prebuilt,/*!< in: prebuilt struct in the handle */
+	row_prebuilt_t*	prebuilt,/*!< in: prebuilt struct */
 	dict_index_t*	sec_index,/*!< in: secondary index where rec resides */
 	const rec_t*	rec,	/*!< in: record in a non-clustered index; if
 				this is a locking read, then rec is not
@@ -3370,39 +3386,40 @@ Row_sel_get_clust_rec_for_mysql::operator()(
 				non-clustered record; the same mtr is used to
 				access the clustered index */
 {
+	/* Extract values from prebuilt */
+	dtuple_t*	clust_ref= prebuilt->clust_ref;
+	btr_pcur_t*	clust_pcur= prebuilt->clust_pcur;
+	lock_mode	select_lock_type= prebuilt->real_lock_mode();
+	trx_t*		trx= prebuilt->trx;
+
 	dict_index_t*	clust_index;
 	rec_t*		old_vers;
-	trx_t*		trx;
 
-	prebuilt->clust_pcur->old_rec = nullptr;
+	clust_pcur->old_rec = nullptr;
 	*out_rec = NULL;
-	trx = thr_get_trx(thr);
 
-	srv_stats.n_sec_rec_cluster_reads.inc(
-		thd_get_thread_id(trx->mysql_thd));
-
-	row_build_row_ref_in_tuple(prebuilt->clust_ref, rec,
+	row_build_row_ref_in_tuple(clust_ref, rec,
 				   sec_index, *offsets);
 
 	clust_index = dict_table_get_first_index(sec_index->table);
-	prebuilt->clust_pcur->btr_cur.page_cur.index = clust_index;
+	clust_pcur->btr_cur.page_cur.index = clust_index;
 
-	dberr_t err = btr_pcur_open_with_no_init(prebuilt->clust_ref,
+	dberr_t err = btr_pcur_open_with_no_init(clust_ref,
 						 PAGE_CUR_LE, BTR_SEARCH_LEAF,
-						 prebuilt->clust_pcur, mtr);
+						 clust_pcur, mtr);
 	if (UNIV_UNLIKELY(err != DB_SUCCESS)) {
 		return err;
 	}
 
-	const rec_t* clust_rec = btr_pcur_get_rec(prebuilt->clust_pcur);
+	const rec_t* clust_rec = btr_pcur_get_rec(clust_pcur);
 
-	prebuilt->clust_pcur->trx_if_known = trx;
+	clust_pcur->trx_if_known = trx;
 
 	/* Note: only if the search ends up on a non-infimum record is the
 	low_match value the real match to the search tuple */
 
 	if (!page_rec_is_user_rec(clust_rec)
-	    || btr_pcur_get_low_match(prebuilt->clust_pcur)
+	    || btr_pcur_get_low_match(clust_pcur)
 	    < dict_index_get_n_unique(clust_index)) {
 		btr_cur_t*	btr_cur = btr_pcur_get_btr_cur(prebuilt->pcur);
 
@@ -3429,7 +3446,7 @@ Row_sel_get_clust_rec_for_mysql::operator()(
 
 			if (rec_get_deleted_flag(rec,
                                           dict_table_is_comp(sec_index->table))
-                                  && prebuilt->select_lock_type == LOCK_NONE) {
+                                  && select_lock_type == LOCK_NONE) {
 
 				clust_rec = NULL;
 				goto func_exit;
@@ -3437,7 +3454,7 @@ Row_sel_get_clust_rec_for_mysql::operator()(
 
 			if (rec != btr_pcur_get_rec(prebuilt->pcur)) {
 				clust_rec = NULL;
-                                goto func_exit;
+				goto func_exit;
 			}
 
 			/* FIXME: Why is this block not the
@@ -3455,7 +3472,7 @@ Row_sel_get_clust_rec_for_mysql::operator()(
 			page_cur_t     page_cursor;
 			page_cursor.block = block;
 			page_cursor.index = sec_index;
-			ulint up_match = 0, low_match = 0;
+			uint16_t up_match = 0, low_match = 0;
 			ut_ad(!page_cur_search_with_match(tuple, PAGE_CUR_LE,
 							  &up_match,
 							  &low_match,
@@ -3467,7 +3484,7 @@ Row_sel_get_clust_rec_for_mysql::operator()(
 #endif /* UNIV_DEBUG */
 		} else if (!rec_get_deleted_flag(rec,
 					  dict_table_is_comp(sec_index->table))
-			   || prebuilt->select_lock_type != LOCK_NONE) {
+			   || select_lock_type != LOCK_NONE) {
 			/* In a rare case it is possible that no clust
 			rec is found for a delete-marked secondary index
 			record: if row_undo_mod_clust() has already removed
@@ -3496,17 +3513,24 @@ Row_sel_get_clust_rec_for_mysql::operator()(
 				   clust_index->n_core_fields,
 				   ULINT_UNDEFINED, offset_heap);
 
-	if (prebuilt->select_lock_type != LOCK_NONE) {
+	if (select_lock_type != LOCK_NONE) {
 		/* Try to place a lock on the index record; we are searching
 		the clust rec with a unique condition, hence
 		we set a LOCK_REC_NOT_GAP type lock */
 
 		err = lock_clust_rec_read_check_and_lock(
-			0, btr_pcur_get_block(prebuilt->clust_pcur),
+			0, btr_pcur_get_block(clust_pcur),
 			clust_rec, clust_index, *offsets,
-			prebuilt->select_lock_type,
+			select_lock_type,
 			LOCK_REC_NOT_GAP,
 			thr);
+
+		if (err == DB_LOCK_WAIT && prebuilt->skip_locked) {
+			/* Cancel the lock wait, unless the lock was granted
+			meanwhile; then continue with a normal locking read
+			of clust_rec. */
+			err = lock_trx_handle_wait(trx);
+		}
 
 		switch (err) {
 		case DB_SUCCESS:
@@ -3538,7 +3562,7 @@ Row_sel_get_clust_rec_for_mysql::operator()(
 			break;
 		case DB_SUCCESS_LOCKED_REC:
 			const buf_page_t& bpage = btr_pcur_get_block(
-				prebuilt->clust_pcur)->page;
+				clust_pcur)->page;
 
 			const lsn_t lsn = mach_read_from_8(
 				bpage.frame + FIL_PAGE_LSN);
@@ -3550,8 +3574,8 @@ Row_sel_get_clust_rec_for_mysql::operator()(
 				'old_vers' */
 				err = row_sel_build_prev_vers_for_mysql(
 					prebuilt, clust_index,
-					clust_rec, offsets, offset_heap, &old_vers,
-					vrow, mtr);
+					clust_rec, offsets, offset_heap,
+					&old_vers, vrow, mtr);
 
 				if (UNIV_UNLIKELY(err != DB_SUCCESS)) {
 					return err;
@@ -3624,11 +3648,11 @@ Row_sel_get_clust_rec_for_mysql::operator()(
 func_exit:
 	*out_rec = clust_rec;
 
-	if (prebuilt->select_lock_type != LOCK_NONE) {
+	if (select_lock_type != LOCK_NONE) {
 		/* We may use the cursor in update or in unlock_row():
 		store its position */
 
-		btr_pcur_store_position(prebuilt->clust_pcur, mtr);
+		btr_pcur_store_position(clust_pcur, mtr);
 	}
 
 	return err;
@@ -4036,7 +4060,7 @@ row_search_idx_cond_check(
 	byte*			mysql_rec,	/*!< out: record
 						in MySQL format (invalid unless
 						prebuilt->idx_cond!=NULL and
-						we return ICP_MATCH) */
+						we return CHECK_POS) */
 	row_prebuilt_t*		prebuilt,	/*!< in/out: prebuilt struct
 						for the table handle */
 	const rec_t*		rec,		/*!< in: InnoDB record */
@@ -4047,7 +4071,8 @@ row_search_idx_cond_check(
 	ut_ad(rec_offs_validate(rec, prebuilt->index, offsets));
 
 	if (!prebuilt->idx_cond) {
-		if (!handler_rowid_filter_is_active(prebuilt->pk_filter)) {
+		if (!prebuilt->pk_filter ||
+                    !handler_rowid_filter_is_active(prebuilt->pk_filter)) {
 			return(CHECK_POS);
 		}
 	} else {
@@ -4089,7 +4114,8 @@ row_search_idx_cond_check(
 
 	switch (result) {
 	case CHECK_POS:
-	        if (handler_rowid_filter_is_active(prebuilt->pk_filter)) {
+	        if (prebuilt->pk_filter &&
+                  handler_rowid_filter_is_active(prebuilt->pk_filter)) {
 		        ut_ad(!prebuilt->index->is_primary());
 		        if (prebuilt->clust_index_was_generated) {
                                ulint len;
@@ -4173,8 +4199,7 @@ row_sel_fill_vrow(
 	offsets = rec_get_offsets(rec, index, offsets, index->n_core_fields,
 				  ULINT_UNDEFINED, &heap);
 
-	*vrow = dtuple_create_with_vcol(
-		heap, 0, dict_table_get_n_v_cols(index->table));
+	*vrow = dtuple_create_with_vcol(heap, 0, index->table->n_v_cols);
 
 	/* Initialize all virtual row's mtype to DATA_MISSING */
 	dtuple_init_v_fld(*vrow);
@@ -4247,11 +4272,12 @@ bool row_search_with_covering_prefix(
 	const dict_index_t*	index = prebuilt->index;
 	ut_ad(!dict_index_is_clust(index));
 
-	if (dict_index_is_spatial(index)) {
-		return false;
-	}
-
-	if (!srv_prefix_index_cluster_optimization) {
+	/* In ha_innobase::build_template() we choose to access the
+	whole row when using exclusive row locks or In case of fts
+	query, we need to read from clustered index. LOCK_X_BY_TABLE (see
+	ha_innobase::extra_opt()) is deliberately not matched here */
+	if (prebuilt->select_lock_type == LOCK_X || prebuilt->in_fts_query
+	    || !index->is_btree()) {
 		return false;
 	}
 
@@ -4318,9 +4344,77 @@ bool row_search_with_covering_prefix(
 		ut_a(templ->rec_field_no != ULINT_UNDEFINED);
 	}
 
-	srv_stats.n_sec_rec_cluster_reads_avoided.inc();
 	return true;
 }
+
+/** Templated policy for row_search_mvcc behavior.
+@tparam NeedsConversion  true if records need MySQL format conversion
+@tparam ManagesMtr       true if row_search_mvcc manages its own mtr */
+template<bool NeedsConversion, bool ManagesMtr>
+struct InnoDBPolicy
+{
+  static constexpr bool needs_conversion= NeedsConversion;
+  static constexpr bool manages_mtr= ManagesMtr;
+
+  /** Convert a record to MySQL format
+  (only when NeedsConversion=true).
+  @param[out] mysql_buf  MySQL row buffer
+  @param[in]  prebuilt   prebuilt structure
+  @param[in]  rec        record to convert
+  @param[in]  vrow       virtual column values (can be NULL)
+  @param[in]  rec_clust  true if rec is from clustered index
+  @param[in]  index      index of the record
+  @param[in]  offsets    record offsets
+  @return DB_SUCCESS on success
+  @retval DB_ERROR if conversion fails */
+  static dberr_t output_record(byte* mysql_buf,
+                               row_prebuilt_t* prebuilt,
+                               const rec_t* rec,
+                               const dtuple_t* vrow,
+                               bool rec_clust,
+                               dict_index_t* index,
+                               rec_offs* offsets) noexcept
+  {
+    static_assert(NeedsConversion, "MySQL format conversion only");
+    if (!row_sel_store_mysql_rec(mysql_buf, prebuilt, rec, vrow,
+                                 rec_clust, index, offsets))
+      return DB_ERROR;
+    return DB_SUCCESS;
+  }
+
+  /** Process a record via RecordCallback interface
+  @param[in]  callback   RecordCallback instance (can be NULL)
+  @param[in]  prebuilt   prebuilt structure with search tuple
+  @param[in]  rec        record to process
+  @param[in]  index      index of the record
+  @param[in]  offsets    record offsets
+  @return DB_SUCCESS on success
+  @retval DB_SUCCESS_LOCKED_REC to stop iteration after this record
+  @retval DB_RECORD_NOT_FOUND to skip this record
+  @retval error code on failure */
+  static dberr_t output_record(RecordCallback* callback,
+                               row_prebuilt_t* prebuilt,
+                               const rec_t* rec,
+                               dict_index_t* index,
+                               rec_offs* offsets) noexcept
+  {
+    static_assert(!NeedsConversion, "InnoDB callback only");
+    if (!callback)
+      return DB_SUCCESS;
+
+    RecordCompareAction action= callback->compare_record(
+      prebuilt->search_tuple, rec, index, offsets);
+
+    if (action == RecordCompareAction::PROCESS)
+      return callback->process_record(rec, index, offsets);
+    else if (action == RecordCompareAction::SKIP)
+      return DB_RECORD_NOT_FOUND;
+    else if (action == RecordCompareAction::STOP)
+      return DB_SUCCESS_LOCKED_REC;
+
+    return DB_SUCCESS;
+  }
+};
 
 /** Searches for rows in the database using cursor.
 Function is mainly used for tables that are shared across connections and
@@ -4341,6 +4435,7 @@ It also has optimization such as pre-caching the rows, using AHI, etc.
 				pcur with stored position! In opening of a
 				cursor 'direction' should be 0.
 @return DB_SUCCESS or error code */
+template<typename Callback>
 dberr_t
 row_search_mvcc(
 	byte*		buf,
@@ -4376,7 +4471,7 @@ row_search_mvcc(
 	byte*		next_buf			= 0;
 	bool		spatial_search			= false;
 
-	ut_ad(index && pcur && search_tuple);
+	ut_ad(index && pcur);
 	ut_a(prebuilt->magic_n == ROW_PREBUILT_ALLOCATED);
 	ut_a(prebuilt->magic_n2 == ROW_PREBUILT_ALLOCATED);
 
@@ -4513,8 +4608,8 @@ early_not_found:
 		}
 	}
 
-	/* We don't support sequencial scan for Rtree index, because it
-	is no meaning to do so. */
+	/* We don't support sequential scan for Rtree index because it
+	is pointless. */
 	if (dict_index_is_spatial(index) && !RTREE_SEARCH_MODE(mode)) {
 		trx->op_info = "";
 		DBUG_RETURN(DB_END_OF_INDEX);
@@ -4523,8 +4618,21 @@ early_not_found:
 	/* if the query is a plain locking SELECT, and the isolation level
 	is <= TRX_ISO_READ_COMMITTED, then this is set to FALSE */
 	bool did_semi_consistent_read = false;
-	mtr_t mtr;
-	mtr.start();
+
+	/* Conditionally manage mtr based on policy */
+	mtr_t local_mtr{trx};
+	mtr_t* mtr;
+
+	if constexpr (Callback::manages_mtr) {
+		/* row_search_mvcc manages its own mtr */
+		mtr = &local_mtr;
+		mtr->start();
+	} else {
+		/* Use external mtr from prebuilt (internal parser) */
+		mtr = prebuilt->mtr;
+		ut_ad(mtr);
+		ut_ad(mtr->is_active());
+	}
 
 	mem_heap_t*	heap				= NULL;
 	rec_offs	offsets_[REC_OFFS_NORMAL_SIZE];
@@ -4543,7 +4651,7 @@ early_not_found:
 
 	if (UNIV_UNLIKELY(direction == 0)
 	    && unique_search
-	    && btr_search_enabled
+	    && btr_search.is_enabled(index)
 	    && dict_index_is_clust(index)
 	    && !index->table->is_temporary()
 	    && !prebuilt->templ_contains_blob
@@ -4564,7 +4672,7 @@ early_not_found:
 			dberr_t err = DB_SUCCESS;
 			switch (row_sel_try_search_shortcut_for_mysql(
 					&rec, prebuilt, &offsets, &heap,
-					&mtr)) {
+					mtr)) {
 			case SEL_FOUND:
 				/* At this point, rec is protected by
 				a page latch that was acquired by
@@ -4618,7 +4726,9 @@ aborted:
 			case SEL_EXHAUSTED:
 				err = DB_RECORD_NOT_FOUND;
 			shortcut_done:
-				mtr.commit();
+				if constexpr (Callback::manages_mtr) {
+					mtr->commit();
+				}
 
 				/* NOTE that we do NOT store the cursor
 				position */
@@ -4636,8 +4746,10 @@ aborted:
 				ut_ad(0);
 			}
 
-			mtr.commit();
-			mtr.start();
+			if constexpr (Callback::manages_mtr) {
+				mtr->commit();
+				mtr->start();
+			}
 		}
 	}
 #endif /* BTR_CUR_HASH_ADAPT */
@@ -4719,8 +4831,7 @@ aborted:
 		} else {
 wait_table_again:
 			err = lock_table(prebuilt->table, nullptr,
-					 prebuilt->select_lock_type == LOCK_S
-					 ? LOCK_IS : LOCK_IX, thr);
+                       prebuilt->table_lock_mode(), thr);
 
 			if (err != DB_SUCCESS) {
 
@@ -4735,17 +4846,19 @@ wait_table_again:
 	if (UNIV_LIKELY(direction != 0)) {
 		if (spatial_search) {
 			/* R-Tree access does not need to do
-			cursor position and resposition */
+			cursor position and reposition */
 			goto next_rec;
 		}
 
 		bool	need_to_process = sel_restore_position_for_mysql(
 			&same_user_rec, BTR_SEARCH_LEAF,
-			pcur, moves_up, &mtr);
+			pcur, moves_up, mtr);
 
 		if (UNIV_UNLIKELY(need_to_process)) {
 			if (UNIV_UNLIKELY(!btr_pcur_get_rec(pcur))) {
-				mtr.commit();
+				if constexpr (Callback::manages_mtr) {
+					mtr->commit();
+				}
 				trx->op_info = "";
 				if (UNIV_LIKELY_NULL(heap)) {
 					mem_heap_free(heap);
@@ -4773,15 +4886,14 @@ wait_table_again:
 			goto next_rec_after_check;
 		}
 
-	} else if (dtuple_get_n_fields(search_tuple) > 0) {
-		pcur->btr_cur.thr = thr;
+	} else if (search_tuple && dtuple_get_n_fields(search_tuple) > 0) {
 		pcur->old_rec = nullptr;
 
 		if (index->is_spatial()) {
 			if (!prebuilt->rtr_info) {
 				prebuilt->rtr_info = rtr_create_rtr_info(
-					set_also_gap_locks, true,
-					btr_pcur_get_btr_cur(pcur), index);
+					set_also_gap_locks, true, thr,
+					btr_pcur_get_btr_cur(pcur));
 				prebuilt->rtr_info->search_tuple = search_tuple;
 				prebuilt->rtr_info->search_mode = mode;
 				rtr_info_update_btr(btr_pcur_get_btr_cur(pcur),
@@ -4794,11 +4906,16 @@ wait_table_again:
 				prebuilt->rtr_info->search_mode = mode;
 			}
 
-			err = rtr_search_leaf(pcur, search_tuple, mode, &mtr);
+			err = rtr_search_leaf(pcur, thr, search_tuple, mode,
+					      mtr);
 		} else {
+			/* For external mtr (DML operations), use BTR_MODIFY_LEAF
+			   to get X-latch on page for subsequent update */
+			btr_latch_mode latch_mode = Callback::manages_mtr
+				? BTR_SEARCH_LEAF : BTR_MODIFY_LEAF;
 			err = btr_pcur_open_with_no_init(search_tuple, mode,
-							 BTR_SEARCH_LEAF,
-							 pcur, &mtr);
+							 latch_mode,
+							 pcur, mtr);
 		}
 
 		if (err != DB_SUCCESS) {
@@ -4831,7 +4948,7 @@ page_corrupted:
 			err = sel_set_rec_lock(pcur,
 					       next_rec, index, offsets,
 					       prebuilt->select_lock_type,
-					       LOCK_GAP, thr, &mtr);
+					       LOCK_GAP, thr, mtr);
 
 			switch (err) {
 			case DB_SUCCESS_LOCKED_REC:
@@ -4844,8 +4961,10 @@ page_corrupted:
 			}
 		}
 	} else if (mode == PAGE_CUR_G || mode == PAGE_CUR_L) {
+		btr_latch_mode latch_mode = Callback::manages_mtr
+			? BTR_SEARCH_LEAF : BTR_MODIFY_LEAF;
 		err = pcur->open_leaf(mode == PAGE_CUR_G, index,
-				      BTR_SEARCH_LEAF, &mtr);
+				      latch_mode, mtr);
 
 		if (err != DB_SUCCESS) {
 			if (err == DB_DECRYPTION_FAILED) {
@@ -4909,7 +5028,7 @@ rec_loop:
 	DEBUG_SYNC_C("row_search_rec_loop");
 	if (trx_is_interrupted(trx)) {
 		if (!spatial_search) {
-			btr_pcur_store_position(pcur, &mtr);
+			btr_pcur_store_position(pcur, mtr);
 		}
 		err = DB_INTERRUPTED;
 		goto normal_return;
@@ -4950,7 +5069,7 @@ rec_loop:
 			err = sel_set_rec_lock(pcur,
 					       rec, index, offsets,
 					       prebuilt->select_lock_type,
-					       LOCK_ORDINARY, thr, &mtr);
+					       LOCK_ORDINARY, thr, mtr);
 
 			switch (err) {
 			case DB_SUCCESS_LOCKED_REC:
@@ -5081,7 +5200,7 @@ wrong_offs:
 
 		/* fputs("Comparing rec and search tuple\n", stderr); */
 
-		if (0 != cmp_dtuple_rec(search_tuple, rec, offsets)) {
+		if (cmp_dtuple_rec(search_tuple, rec, index, offsets)) {
 
 			if (set_also_gap_locks
 			    && !dict_index_is_spatial(index)) {
@@ -5089,7 +5208,7 @@ wrong_offs:
 					pcur,
 					rec, index, offsets,
 					prebuilt->select_lock_type, LOCK_GAP,
-					thr, &mtr);
+					thr, mtr);
 
 				switch (err) {
 				case DB_SUCCESS_LOCKED_REC:
@@ -5100,15 +5219,18 @@ wrong_offs:
 				}
 			}
 
-			btr_pcur_store_position(pcur, &mtr);
+			if constexpr (Callback::manages_mtr) {
+				btr_pcur_store_position(pcur, mtr);
 
-			/* The found record was not a match, but may be used
-			as NEXT record (index_next). Set the relative position
-			to BTR_PCUR_BEFORE, to reflect that the position of
-			the persistent cursor is before the found/stored row
-			(pcur->old_rec). */
-			ut_ad(pcur->rel_pos == BTR_PCUR_ON);
-			pcur->rel_pos = BTR_PCUR_BEFORE;
+				/* The found record was not a match,
+				but may be used as NEXT record (index_next).
+				Set the relative position to BTR_PCUR_BEFORE,
+				to reflect that the position of the persistent
+				cursor is before the found/stored row
+				(pcur->old_rec). */
+				ut_ad(pcur->rel_pos == BTR_PCUR_ON);
+				pcur->rel_pos = BTR_PCUR_BEFORE;
+			}
 
 			err = DB_RECORD_NOT_FOUND;
 			goto normal_return;
@@ -5116,7 +5238,8 @@ wrong_offs:
 
 	} else if (match_mode == ROW_SEL_EXACT_PREFIX) {
 
-		if (!cmp_dtuple_is_prefix_of_rec(search_tuple, rec, offsets)) {
+		if (!cmp_dtuple_is_prefix_of_rec(search_tuple, rec,
+						 index, offsets)) {
 
 			if (set_also_gap_locks
 			    && !dict_index_is_spatial(index)) {
@@ -5124,7 +5247,7 @@ wrong_offs:
 					pcur,
 					rec, index, offsets,
 					prebuilt->select_lock_type, LOCK_GAP,
-					thr, &mtr);
+					thr, mtr);
 
 				switch (err) {
 				case DB_SUCCESS_LOCKED_REC:
@@ -5135,15 +5258,17 @@ wrong_offs:
 				}
 			}
 
-			btr_pcur_store_position(pcur, &mtr);
-
-			/* The found record was not a match, but may be used
-			as NEXT record (index_next). Set the relative position
-			to BTR_PCUR_BEFORE, to reflect that the position of
-			the persistent cursor is before the found/stored row
-			(pcur->old_rec). */
-			ut_ad(pcur->rel_pos == BTR_PCUR_ON);
-			pcur->rel_pos = BTR_PCUR_BEFORE;
+			if constexpr (Callback::manages_mtr) {
+				btr_pcur_store_position(pcur, mtr);
+				/* The found record was not a match,
+				but may be used as NEXT record (index_next).
+				Set the relative position to BTR_PCUR_BEFORE,
+				to reflect that the position of the persistent
+				cursor is before the found/stored row
+				(pcur->old_rec). */
+				ut_ad(pcur->rel_pos == BTR_PCUR_ON);
+				pcur->rel_pos = BTR_PCUR_BEFORE;
+			}
 
 			err = DB_RECORD_NOT_FOUND;
 			goto normal_return;
@@ -5236,17 +5361,24 @@ wrong_offs:
 		    && direction == 0
 		    && dtuple_get_n_fields_cmp(search_tuple)
 		    == dict_index_get_n_unique(index)
-		    && 0 == cmp_dtuple_rec(search_tuple, rec, offsets)) {
+		    && !cmp_dtuple_rec(search_tuple, rec, index, offsets)) {
 no_gap_lock:
 			lock_type = LOCK_REC_NOT_GAP;
 		} else {
 			lock_type = LOCK_ORDINARY;
 		}
 
+		/* Test hook (debug builds only): allows a BF abort to mark this
+		transaction a wsrep victim after the interrupt check at the top of
+		rec_loop but before it enqueues a waiting lock request below — the
+		window in which the orphaned-waiter bug forms. Inert in release
+		builds (DEBUG_SYNC_C compiles to nothing without ENABLED_DEBUG_SYNC). */
+		DEBUG_SYNC_C("row_search_before_rec_lock");
+
 		err = sel_set_rec_lock(pcur,
 				       rec, index, offsets,
 				       prebuilt->select_lock_type,
-				       lock_type, thr, &mtr);
+				       lock_type, thr, mtr);
 
 		switch (err) {
 			const rec_t*	old_vers;
@@ -5293,7 +5425,7 @@ no_gap_lock:
 				row_sel_build_committed_vers_for_mysql(
 					clust_index, prebuilt, rec,
 					&offsets, &heap, &old_vers,
-					need_vrow ? &vrow : NULL, &mtr);
+					need_vrow ? &vrow : NULL, mtr);
 			}
 
 			/* Check whether it was a deadlock or not, if not
@@ -5394,8 +5526,9 @@ no_gap_lock:
 				associated with 'old_vers' */
 				err = row_sel_build_prev_vers_for_mysql(
 					prebuilt, clust_index,
-					rec, &offsets, &heap, &old_vers,
-					need_vrow ? &vrow : nullptr, &mtr);
+					rec, &offsets, &heap,
+					&old_vers,
+					need_vrow ? &vrow : nullptr, mtr);
 
 				if (err != DB_SUCCESS) {
 
@@ -5524,7 +5657,7 @@ requires_clust_rec:
 		/* It was a non-clustered index and we must fetch also the
 		clustered index record */
 
-		mtr_extra_clust_savepoint = mtr.get_savepoint();
+		mtr_extra_clust_savepoint = mtr->get_savepoint();
 
 		ut_ad(!vrow);
 		/* The following call returns 'offsets' associated with
@@ -5535,10 +5668,8 @@ requires_clust_rec:
 						      thr, &clust_rec,
 						      &offsets, &heap,
 						      need_vrow ? &vrow : NULL,
-						      &mtr);
-		if (err == DB_LOCK_WAIT && prebuilt->skip_locked) {
-			err = lock_trx_handle_wait(trx);
-		}
+						      mtr);
+
 		switch (err) {
 		case DB_SUCCESS:
 			if (clust_rec == NULL) {
@@ -5596,23 +5727,30 @@ requires_clust_rec:
 		result_rec = clust_rec;
 		ut_ad(rec_offs_validate(result_rec, clust_index, offsets));
 
-		if (prebuilt->pk_filter || prebuilt->idx_cond) {
-			/* Convert the record to MySQL format. We were
-			unable to do this in row_search_idx_cond_check(),
-			because the condition is on the secondary index
-			and the requested column is in the clustered index.
-			We convert all fields, including those that
-			may have been used in ICP, because the
-			secondary index may contain a column prefix
-			rather than the full column. Also, as noted
-			in Bug #56680, the column in the secondary
-			index may be in the wrong case, and the
-			authoritative case is in result_rec, the
-			appropriate version of the clustered index record. */
-			if (!row_sel_store_mysql_rec(
-				    buf, prebuilt, result_rec, vrow,
-				    true, clust_index, offsets)) {
-				goto next_rec;
+		/* pk_filter and idx_cond are only ever set by the handler
+		layer (ICP / rowid filter), which always drives the search
+		with MySQLRowCallback. InnoDB callback path builds its
+		own prebuilt and leaves both NULL */
+		if constexpr (Callback::needs_conversion) {
+			if (prebuilt->pk_filter || prebuilt->idx_cond) {
+				/* Convert the record to MySQL format. We were
+				unable to do this in row_search_idx_cond_check(),
+				because the condition is on the secondary index
+				and the requested column is in the clustered index.
+				We convert all fields, including those that
+				may have been used in ICP, because the
+				secondary index may contain a column prefix
+				rather than the full column. Also, as noted
+				in Bug #56680, the column in the secondary
+				index may be in the wrong case, and the
+				authoritative case is in result_rec, the
+				appropriate version of the clustered index record. */
+				err= MySQLRowCallback::output_record(
+				  buf, prebuilt, result_rec, vrow,
+				  true, clust_index, offsets);
+
+				if (err != DB_SUCCESS)
+					goto next_rec;
 			}
 		}
 	} else {
@@ -5654,89 +5792,136 @@ use_covering_index:
 		/* We only convert from InnoDB row format to MySQL row
 		format when ICP is disabled. */
 
-		if (!prebuilt->pk_filter && !prebuilt->idx_cond) {
-			/* We use next_buf to track the allocation of buffers
-			where we store and enqueue the buffers for our
-			pre-fetch optimisation.
+		if constexpr (Callback::needs_conversion) {
+			/* MySQL format path with prefetch */
+			if (!prebuilt->pk_filter && !prebuilt->idx_cond) {
+				/* We use next_buf to track the allocation of buffers
+				where we store and enqueue the buffers for our
+				pre-fetch optimisation.
 
-			If next_buf == 0 then we store the converted record
-			directly into the MySQL record buffer (buf). If it is
-			!= 0 then we allocate a pre-fetch buffer and store the
-			converted record there.
+				If next_buf == 0 then we store the converted record
+				directly into the MySQL record buffer (buf). If it is
+				!= 0 then we allocate a pre-fetch buffer and store the
+				converted record there.
 
-			If the conversion fails and the MySQL record buffer
-			was not written to then we reset next_buf so that
-			we can re-use the MySQL record buffer in the next
-			iteration. */
+				If the conversion fails and the MySQL record buffer
+				was not written to then we reset next_buf so that
+				we can re-use the MySQL record buffer in the next
+				iteration. */
 
-			next_buf = next_buf
-				 ? row_sel_fetch_last_buf(prebuilt) : buf;
+				next_buf = next_buf
+					 ? row_sel_fetch_last_buf(prebuilt) : buf;
 
-			if (!row_sel_store_mysql_rec(
-				next_buf, prebuilt, result_rec, vrow,
-				result_rec != rec,
-				result_rec != rec ? clust_index : index,
-				offsets)) {
+				err= MySQLRowCallback::output_record(
+				  next_buf, prebuilt, result_rec, vrow,
+				  result_rec != rec,
+				  result_rec != rec ? clust_index : index,
+				  offsets);
 
-				if (next_buf == buf) {
-					ut_a(prebuilt->n_fetch_cached == 0);
-					next_buf = 0;
+				if (err != DB_SUCCESS) {
+					if (next_buf == buf) {
+						ut_a(prebuilt->n_fetch_cached == 0);
+						next_buf = 0;
+					}
+
+					/* Only fresh inserts may contain incomplete
+					externally stored columns. Pretend that such
+					records do not exist. Such records may only be
+					accessed at the READ UNCOMMITTED isolation
+					level or when rolling back a recovered
+					transaction. Rollback happens at a lower
+					level, not here. */
+					goto next_rec;
 				}
 
-				/* Only fresh inserts may contain incomplete
-				externally stored columns. Pretend that such
-				records do not exist. Such records may only be
-				accessed at the READ UNCOMMITTED isolation
-				level or when rolling back a recovered
-				transaction. Rollback happens at a lower
-				level, not here. */
-				goto next_rec;
-			}
-
-			if (next_buf != buf) {
-				row_sel_enqueue_cache_row_for_mysql(
-					next_buf, prebuilt);
+				if (next_buf != buf) {
+					row_sel_enqueue_cache_row_for_mysql(
+						next_buf, prebuilt);
+				}
+			} else {
+				row_sel_enqueue_cache_row_for_mysql(buf, prebuilt);
 			}
 		} else {
-			row_sel_enqueue_cache_row_for_mysql(buf, prebuilt);
+			/* InnoDB callback path - no prefetch,
+			direct processing */
+			ut_ad(!prebuilt->idx_cond);
+			ut_ad(!prebuilt->pk_filter);
+			ut_ad(!prebuilt->mysql_template);
+			err= InnoDBReadPolicy::output_record(
+			  reinterpret_cast<RecordCallback*>(buf),
+			  prebuilt, result_rec,
+			  result_rec != rec ? clust_index : index,
+			  offsets);
+
+			if (err == DB_FTS_EXCEED_RESULT_CACHE_LIMIT) {
+				goto normal_return;
+			}  else if (err == DB_RECORD_NOT_FOUND) {
+				goto next_rec;
+			} else if (err != DB_SUCCESS &&
+			           err != DB_SUCCESS_LOCKED_REC) {
+				goto lock_wait_or_error;
+			}
 		}
 
 		if (prebuilt->n_fetch_cached < MYSQL_FETCH_CACHE_SIZE) {
 			goto next_rec;
 		}
 	} else {
-		if (!prebuilt->pk_filter && !prebuilt->idx_cond) {
-			/* The record was not yet converted to MySQL format. */
-			if (!row_sel_store_mysql_rec(
-				    buf, prebuilt, result_rec, vrow,
-				    result_rec != rec,
-				    result_rec != rec ? clust_index : index,
-				    offsets)) {
-				/* Only fresh inserts may contain
-				incomplete externally stored
-				columns. Pretend that such records do
-				not exist. Such records may only be
-				accessed at the READ UNCOMMITTED
-				isolation level or when rolling back a
-				recovered transaction. Rollback
-				happens at a lower level, not here. */
-				goto next_rec;
-			}
-		}
+		if constexpr (Callback::needs_conversion) {
+			/* MySQL format path */
+			if (!prebuilt->pk_filter && !prebuilt->idx_cond) {
+				/* The record was not yet converted to MySQL format. */
+				err= MySQLRowCallback::output_record(
+				  buf, prebuilt, result_rec, vrow,
+				  result_rec != rec,
+				  result_rec != rec ? clust_index : index,
+				  offsets);
 
-		if (!prebuilt->clust_index_was_generated) {
-		} else if (result_rec != rec || index->is_primary()) {
-			memcpy(prebuilt->row_id, result_rec, DATA_ROW_ID_LEN);
+				if (err != DB_SUCCESS) {
+					/* Only fresh inserts may contain
+					incomplete externally stored
+					columns. Pretend that such records do
+					not exist. Such records may only be
+					accessed at the READ UNCOMMITTED
+					isolation level or when rolling back a
+					recovered transaction. Rollback
+					happens at a lower level, not here. */
+					goto next_rec;
+				}
+			}
+
+			if (!prebuilt->clust_index_was_generated) {
+			} else if (result_rec != rec || index->is_primary()) {
+				memcpy(prebuilt->row_id, result_rec, DATA_ROW_ID_LEN);
+			} else {
+				ulint len;
+				const byte* data = rec_get_nth_field(
+					result_rec, offsets, index->n_fields - 1,
+					&len);
+				ut_ad(dict_index_get_nth_col(index,
+							     index->n_fields - 1)
+				      ->prtype == (DATA_ROW_ID | DATA_NOT_NULL));
+				ut_ad(len == DATA_ROW_ID_LEN);
+				memcpy(prebuilt->row_id, data, DATA_ROW_ID_LEN);
+			}
 		} else {
-			ulint len;
-			const byte* data = rec_get_nth_field(
-				result_rec, offsets, index->n_fields - 1,
-				&len);
-			ut_ad(dict_index_get_nth_col(index,
-						     index->n_fields - 1)
-			      ->prtype == (DATA_ROW_ID | DATA_NOT_NULL));
-			ut_ad(len == DATA_ROW_ID_LEN);
-			memcpy(prebuilt->row_id, data, DATA_ROW_ID_LEN);
+			/* InnoDB callback path - no MySQL format conversion */
+			err= InnoDBReadPolicy::output_record(
+			  reinterpret_cast<RecordCallback*>(buf),
+			  prebuilt, result_rec,
+			  result_rec != rec ? clust_index : index,
+			  offsets);
+
+			if (err == DB_FTS_EXCEED_RESULT_CACHE_LIMIT) {
+				goto normal_return;
+			} else if (err == DB_SUCCESS_LOCKED_REC) {
+				err= DB_SUCCESS;
+				goto idx_cond_failed;
+			} else if (err == DB_RECORD_NOT_FOUND) {
+				goto next_rec;
+			} else if (err != DB_SUCCESS) {
+				goto lock_wait_or_error;
+			}
 		}
 	}
 
@@ -5758,11 +5943,16 @@ idx_cond_failed:
 	    || prebuilt->select_lock_type != LOCK_NONE
 	    || prebuilt->used_in_HANDLER) {
 
-		/* Inside an update always store the cursor position */
+		/* Inside an update always store the cursor position.
+		   Exception: for external mtr (DML operations), keep the
+		   page latched for the subsequent update operation. */
 
-		if (!spatial_search) {
-			btr_pcur_store_position(pcur, &mtr);
+		if constexpr (Callback::manages_mtr) {
+			if (!spatial_search) {
+				btr_pcur_store_position(pcur, mtr);
+			}
 		}
+		/* else: external mtr, keep page latched */
 	}
 
 	goto normal_return;
@@ -5797,14 +5987,14 @@ next_rec_after_check:
 
 	if (spatial_search) {
 		/* No need to do store restore for R-tree */
-		mtr.rollback_to_savepoint(0);
+		mtr->rollback_to_savepoint(0);
 	} else if (mtr_extra_clust_savepoint) {
 		/* We must release any clustered index latches
 		if we are moving to the next non-clustered
 		index record, because we could break the latching
 		order if we would access a different clustered
 		index page right away without releasing the previous. */
-		mtr.rollback_to_savepoint(mtr_extra_clust_savepoint);
+		mtr->rollback_to_savepoint(mtr_extra_clust_savepoint);
 	}
 
 	mtr_extra_clust_savepoint = 0;
@@ -5812,7 +6002,7 @@ next_rec_after_check:
 	if (moves_up) {
 		if (UNIV_UNLIKELY(spatial_search)) {
 			if (rtr_pcur_move_to_next(
-				    search_tuple, mode, pcur, 0, &mtr)) {
+				    search_tuple, mode, pcur, 0, mtr)) {
 				goto rec_loop;
 			}
 		} else {
@@ -5824,7 +6014,7 @@ next_rec_after_check:
 				if (btr_pcur_is_after_last_in_tree(pcur)) {
 					goto not_moved;
 				}
-				err = btr_pcur_move_to_next_page(pcur, &mtr);
+				err = btr_pcur_move_to_next_page(pcur, mtr);
 				if (err != DB_SUCCESS) {
 					goto lock_wait_or_error;
 				}
@@ -5835,7 +6025,7 @@ next_rec_after_check:
 			goto rec_loop;
 		}
 	} else {
-		if (btr_pcur_move_to_prev(pcur, &mtr)) {
+		if (btr_pcur_move_to_prev(pcur, mtr)) {
 			goto rec_loop;
 		}
 		if (UNIV_UNLIKELY(!btr_pcur_get_rec(pcur))) {
@@ -5847,7 +6037,7 @@ corrupted:
 
 not_moved:
 	if (!spatial_search) {
-		btr_pcur_store_position(pcur, &mtr);
+		btr_pcur_store_position(pcur, mtr);
 	}
 
 	err = match_mode ? DB_RECORD_NOT_FOUND : DB_END_OF_INDEX;
@@ -5855,7 +6045,7 @@ not_moved:
 
 lock_wait_or_error:
 	if (!dict_index_is_spatial(index)) {
-		btr_pcur_store_position(pcur, &mtr);
+		btr_pcur_store_position(pcur, mtr);
 	}
 page_read_error:
 	/* Reset the old and new "did semi-consistent read" flags. */
@@ -5866,7 +6056,9 @@ page_read_error:
 	did_semi_consistent_read = false;
 
 lock_table_wait:
-	mtr.commit();
+	if constexpr (Callback::manages_mtr) {
+		mtr->commit();
+	}
 	mtr_extra_clust_savepoint = 0;
 
 	trx->error_state = err;
@@ -5876,7 +6068,9 @@ lock_table_wait:
 		/* It was a lock wait, and it ended */
 
 		thr->lock_state = QUE_THR_LOCK_NOLOCK;
-		mtr.start();
+		if constexpr (Callback::manages_mtr) {
+			mtr->start();
+		}
 
 		/* Table lock waited, go try to obtain table lock
 		again */
@@ -5889,7 +6083,7 @@ lock_table_wait:
 		if (!dict_index_is_spatial(index)) {
 			sel_restore_position_for_mysql(
 				&same_user_rec, BTR_SEARCH_LEAF, pcur,
-				moves_up, &mtr);
+				moves_up, mtr);
 		}
 
 		if (trx->isolation_level <= TRX_ISO_READ_COMMITTED
@@ -5924,7 +6118,10 @@ lock_table_wait:
 	goto func_exit;
 
 normal_return:
-	mtr.commit();
+	if constexpr (Callback::manages_mtr) {
+		mtr->commit();
+	}
+	/* else: caller manages mtr, don't commit */
 
 	DEBUG_SYNC_C("row_search_for_mysql_before_return");
 
@@ -6001,11 +6198,10 @@ row_count_rtree_recs(
 {
 	dict_index_t*	index		= prebuilt->index;
 	dberr_t		ret		= DB_SUCCESS;
-	mtr_t		mtr;
+	mtr_t		mtr{prebuilt->trx};
 	mem_heap_t*	heap;
 	dtuple_t*	entry;
 	dtuple_t*	search_entry	= prebuilt->search_tuple;
-	ulint		entry_len;
 	ulint		i;
 	byte*		buf;
 
@@ -6016,10 +6212,9 @@ row_count_rtree_recs(
 	heap = mem_heap_create(256);
 
 	/* Build a search tuple. */
-	entry_len = dict_index_get_n_fields(index);
-	entry = dtuple_create(heap, entry_len);
+	entry = dtuple_create(heap, index->n_fields);
 
-	for (i = 0; i < entry_len; i++) {
+	for (i = 0; i < index->n_fields; i++) {
 		const dict_field_t*	ind_field
 			= dict_index_get_nth_field(index, i);
 		const dict_col_t*	col
@@ -6203,8 +6398,8 @@ compare_blobs:
       }
     }
 
-    if (cmp_data_data(ifield.col->mtype, ifield.col->prtype,
-                      field, len, sec_field, sec_len))
+    if (cmp_data(ifield.col->mtype, ifield.col->prtype, false,
+                 field, len, sec_field, sec_len))
       return DB_SUCCESS_LOCKED_REC;
   }
 
@@ -6237,7 +6432,8 @@ dberr_t row_check_index(row_prebuilt_t *prebuilt, ulint *n_rows)
   mem_heap_t *heap= mem_heap_create(100);
 
   dtuple_t *prev_entry= nullptr;
-  mtr_t mtr;
+  trx_t *const trx{prebuilt->trx};
+  mtr_t mtr{trx};
   mtr.start();
 
   dict_index_t *clust_index= dict_table_get_first_index(prebuilt->table);
@@ -6252,17 +6448,17 @@ func_exit:
   }
 
   if (const trx_id_t bulk_trx_id= index->table->bulk_trx_id)
-    if (!prebuilt->trx->read_view.changes_visible(bulk_trx_id))
+    if (!trx->read_view.changes_visible(bulk_trx_id))
       goto func_exit;
 
   ReadView check_table_extended_view;
   ReadView &view=
     prebuilt->need_to_access_clustered &&
     !prebuilt->table->is_temporary() &&
-    prebuilt->trx->isolation_level != TRX_ISO_READ_UNCOMMITTED
-    ? check_table_extended_view : prebuilt->trx->read_view;
+    trx->isolation_level != TRX_ISO_READ_UNCOMMITTED
+    ? check_table_extended_view : trx->read_view;
   if (&view == &check_table_extended_view)
-    check_table_extended_view.set_creator_trx_id(prebuilt->trx->id);
+    check_table_extended_view.set_creator_trx_id(trx->id);
 
 page_loop:
   if (&view == &check_table_extended_view)
@@ -6304,7 +6500,7 @@ rec_loop:
     if (btr_pcur_is_after_last_in_tree(prebuilt->pcur))
       goto func_exit;
     err= btr_pcur_move_to_next_page(prebuilt->pcur, &mtr);
-    if (err == DB_SUCCESS && trx_is_interrupted(prebuilt->trx))
+    if (err == DB_SUCCESS && trx_is_interrupted(trx))
       err= DB_INTERRUPTED;
     if (UNIV_UNLIKELY(err != DB_SUCCESS))
       goto func_exit;
@@ -6322,7 +6518,7 @@ rec_loop:
   {
     if (*n_rows || !index->is_instant())
     {
-      push_warning_printf(prebuilt->trx->mysql_thd,
+      push_warning_printf(trx->mysql_thd,
                           Sql_condition::WARN_LEVEL_WARN, ER_NOT_KEYFILE,
                           "InnoDB: invalid record encountered");
       prebuilt->autoinc_error= DB_INDEX_CORRUPT;
@@ -6338,18 +6534,17 @@ rec_loop:
   }
   else if (index->is_clust())
   {
-    if (prebuilt->trx->isolation_level == TRX_ISO_READ_UNCOMMITTED)
+    if (trx->isolation_level == TRX_ISO_READ_UNCOMMITTED)
       goto count_or_not;
 
     trx_id_t rec_trx_id= row_get_rec_trx_id(rec, index, offsets);
 
-    if (rec_trx_id >= prebuilt->trx->read_view.low_limit_id() &&
+    if (rec_trx_id >= trx->read_view.low_limit_id() &&
         UNIV_UNLIKELY(rec_trx_id >= trx_sys.get_max_trx_id()))
     {
     invalid_trx_id:
       if (prebuilt->autoinc_error == DB_SUCCESS)
-        push_warning_printf(prebuilt->trx->mysql_thd,
-                            Sql_condition::WARN_LEVEL_WARN,
+        push_warning_printf(trx->mysql_thd, Sql_condition::WARN_LEVEL_WARN,
                             ER_NOT_KEYFILE,
                             "InnoDB: DB_TRX_ID=" TRX_ID_FMT
                             " exceeds the system-wide maximum",
@@ -6358,7 +6553,7 @@ rec_loop:
       goto next_rec;
     }
 
-    if (!prebuilt->trx->read_view.changes_visible(rec_trx_id))
+    if (!trx->read_view.changes_visible(rec_trx_id))
     {
       ut_ad(srv_force_recovery < SRV_FORCE_NO_UNDO_LOG_SCAN);
       rec_t *old_vers;
@@ -6374,7 +6569,7 @@ rec_loop:
         rec= old_vers;
         rec_trx_id= row_get_rec_trx_id(rec, index, offsets);
 
-        if (rec_trx_id >= prebuilt->trx->read_view.low_limit_id() &&
+        if (rec_trx_id >= trx->read_view.low_limit_id() &&
             UNIV_UNLIKELY(rec_trx_id >= trx_sys.get_max_trx_id()))
           goto invalid_trx_id;
 
@@ -6386,20 +6581,16 @@ rec_loop:
                                  ULINT_UNDEFINED, &heap);
       goto next_rec;
     }
-    else if (!rec_deleted && !rec_trx_id);
+    else if (!rec_deleted);
     else if (!check_table_extended_view.changes_visible(rec_trx_id));
     else if (prebuilt->autoinc_error == DB_SUCCESS)
     {
-      const char *msg= rec_deleted
-        ? "Unpurged clustered index record"
-        : "Clustered index record with stale history";
-
       ib::warn w;
-      w << msg << " in table " << index->table->name << ": "
+      w << "Unpurged clustered index record in table "
+        << index->table->name << ": "
         << rec_offsets_print(rec, offsets);
       prebuilt->autoinc_error= DB_MISSING_HISTORY;
-      push_warning_printf(prebuilt->trx->mysql_thd,
-                          Sql_condition::WARN_LEVEL_WARN,
+      push_warning_printf(trx->mysql_thd, Sql_condition::WARN_LEVEL_WARN,
                           ER_NOT_KEYFILE, "InnoDB: %s", w.m_oss.str().c_str());
     }
 
@@ -6410,7 +6601,7 @@ rec_loop:
   {
     if (page_trx_id >= trx_sys.get_max_trx_id())
       goto invalid_PAGE_MAX_TRX_ID;
-    if (prebuilt->trx->isolation_level == TRX_ISO_READ_UNCOMMITTED);
+    if (trx->isolation_level == TRX_ISO_READ_UNCOMMITTED);
     else if (&view == &check_table_extended_view || rec_deleted ||
              !view.sees(page_trx_id))
     {
@@ -6455,8 +6646,7 @@ rec_loop:
             w << "Clustered index record not found for index "
               << index->name << " of table " << index->table->name
               << ": " << rec_offsets_print(rec, offsets);
-            push_warning_printf(prebuilt->trx->mysql_thd,
-                                Sql_condition::WARN_LEVEL_WARN,
+            push_warning_printf(trx->mysql_thd, Sql_condition::WARN_LEVEL_WARN,
                                 ER_NOT_KEYFILE, "InnoDB: %s",
                                 w.m_oss.str().c_str());
           }
@@ -6527,24 +6717,63 @@ rec_loop:
       check_latest_version:
         /* In CHECK TABLE...EXTENDED, always check if the secondary
         index record matches the latest clustered index record
-        version, no matter if it is visible in our own read view.
-
-        If the latest clustered index version is delete-marked and
-        purgeable, it is not safe to fetch any BLOBs for column prefix
-        indexes because they may already have been freed. */
-        if (rec_trx_id &&
-            rec_get_deleted_flag(clust_rec,
-                                 prebuilt->table->not_redundant()) &&
-            purge_sys.is_purgeable(rec_trx_id))
-          goto did_not_find;
-
+        version, no matter if it is visible in our own read view. */
         if (!clust_offsets)
           clust_offsets= rec_get_offsets(clust_rec, clust_index, nullptr,
                                          clust_index->n_core_fields,
                                          ULINT_UNDEFINED, &heap);
-        err= row_check_index_match(prebuilt,
-                                   clust_rec, clust_index, clust_offsets,
-                                   rec, index, offsets);
+
+        /* If the latest clustered index version is delete-marked and
+        purgeable, it is not safe to fetch any BLOBs for column prefix
+        indexes because they may already have been freed. Where anything
+        will be dereferenced, freeze purge_sys.view across the test and
+        the fetch, so that purge cannot start freeing in between.
+
+        The freeze deliberately spans the whole comparison, not only the
+        fetch: row_check_index_match() dereferences one field at a time,
+        and for an index over a virtual column it evaluates the column
+        expression as well. Purge stays blocked for as long as that
+        takes.
+
+        A record that is not delete-marked owns all its externally stored
+        columns, and purge frees no reference that a record still owns, so
+        only a delete-marked one needs the freeze. The delete-mark cannot
+        change while this mini-transaction holds the page latch.
+
+        DB_TRX_ID stays out of that choice. It is 0 on a delete-marked
+        record that IMPORT TABLESPACE could not remove, and such a record
+        still needs the freeze, its references having been disowned to a
+        version that purge may free. Where it is 0 there is no transaction
+        to ask about, which is what both tests below need. */
+        {
+          const bool deleted=
+            rec_get_deleted_flag(clust_rec, prebuilt->table->not_redundant());
+
+          if (!deleted || !rec_offs_any_extern(clust_offsets) ||
+              DBUG_IF("purge_no_blob_freeze"))
+          {
+            /* purge_no_blob_freeze sends a record that does have externally
+            stored columns here as well, which is how the fetch below behaved
+            before it was protected. */
+            if (deleted && rec_trx_id && purge_sys.is_purgeable(rec_trx_id))
+              goto did_not_find;
+
+            err= row_check_index_match(prebuilt,
+                                       clust_rec, clust_index, clust_offsets,
+                                       rec, index, offsets);
+          }
+          else
+          {
+            purge_sys_t::view_guard freeze{purge_sys_t::view_guard::VIEW};
+
+            if (rec_trx_id && freeze.view().changes_visible(rec_trx_id))
+              goto did_not_find;
+
+            err= row_check_index_match(prebuilt,
+                                       clust_rec, clust_index, clust_offsets,
+                                       rec, index, offsets);
+          }
+        }
 
         switch (err) {
         default:
@@ -6557,7 +6786,7 @@ rec_loop:
         got_extended_match= err == DB_SUCCESS;
         err= DB_SUCCESS;
 
-        if (!prebuilt->trx->read_view.changes_visible(rec_trx_id))
+        if (!trx->read_view.changes_visible(rec_trx_id))
           /* While CHECK TABLE ... EXTENDED checks for a matching
           clustered index record version for each secondary index
           record, it must count only those records that belong to its
@@ -6595,8 +6824,7 @@ rec_loop:
         {
         invalid_rec_trx_id:
           if (prebuilt->autoinc_error == DB_SUCCESS)
-            push_warning_printf(prebuilt->trx->mysql_thd,
-                                Sql_condition::WARN_LEVEL_WARN,
+            push_warning_printf(trx->mysql_thd, Sql_condition::WARN_LEVEL_WARN,
                                 ER_NOT_KEYFILE,
                                 "InnoDB: DB_TRX_ID=" TRX_ID_FMT
                                 " exceeds the system-wide maximum",
@@ -6617,6 +6845,9 @@ rec_loop:
 
         for (;;)
         {
+          /* The writer of clust_rec, whose undo log record rebuilds the next
+          version. Read before clust_rec is replaced by it below. */
+          const trx_id_t version_trx_id= rec_trx_id;
           mem_heap_t *prev_heap= vers_heap;
           vers_heap= mem_heap_create(1024);
           err= trx_undo_prev_version_build(clust_rec,
@@ -6670,7 +6901,7 @@ rec_loop:
                                          clust_offsets);
 
           if (UNIV_UNLIKELY(rec_trx_id >=
-                            prebuilt->trx->read_view.low_limit_id() &&
+                            trx->read_view.low_limit_id() &&
                             rec_trx_id >= trx_sys.get_max_trx_id()))
           {
             mem_heap_free(vers_heap);
@@ -6678,20 +6909,74 @@ rec_loop:
           }
 
           const bool rec_visible=
-            prebuilt->trx->read_view.changes_visible(rec_trx_id);
+            trx->read_view.changes_visible(rec_trx_id);
           const bool clust_rec_deleted=
             rec_get_deleted_flag(clust_rec, prebuilt->table->not_redundant());
 
-          if (&view != &prebuilt->trx->read_view)
+          if (&view != &trx->read_view)
           {
             /* It is not safe to fetch BLOBs of committed delete-marked
-            records that may have been freed in purge. */
-            err= clust_rec_deleted && rec_trx_id &&
-              purge_sys.is_purgeable(rec_trx_id)
-              ? DB_SUCCESS_LOCKED_REC
-              : row_check_index_match(prebuilt,
-                                      clust_rec, clust_index, clust_offsets,
-                                      rec, index, offsets);
+            records that may have been freed in purge. Where anything will
+            be dereferenced, freeze purge_sys.view across the test and the
+            fetch, so that purge cannot start freeing in between. As at
+            check_latest_version, the freeze deliberately spans the whole
+            comparison, which fetches one field at a time and may evaluate
+            a virtual column expression. */
+            const bool extern_cols= rec_offs_any_extern(clust_offsets);
+
+            if (!extern_cols || DBUG_IF("purge_no_blob_freeze"))
+            {
+              /* purge_no_blob_freeze sends a version that does have
+              externally stored columns here as well, which is how the
+              fetch below behaved before it was protected. */
+              if (extern_cols)
+                DEBUG_SYNC_C("row_check_index_extended_match");
+              err= clust_rec_deleted && rec_trx_id &&
+                purge_sys.is_purgeable(rec_trx_id)
+                ? DB_SUCCESS_LOCKED_REC
+                : row_check_index_match(prebuilt,
+                                        clust_rec, clust_index, clust_offsets,
+                                        rec, index, offsets);
+            }
+            else
+            {
+              purge_sys_t::view_guard freeze{purge_sys_t::view_guard::VIEW};
+
+              /* Confirm that purge cannot see the writer of the version
+              clust_rec was rebuilt from. Unlike every other walk over old
+              versions, this one decides reachability from the lagging
+              purge_sys.end_view, so it does reach history that purge is
+              already free to remove.
+
+              Where it does, stop and report nothing. The orphan reports
+              of the other exits are calibrated on purge_sys.end_view,
+              while this test speaks about purge_sys.view, which is ahead
+              of it. Feeding a decision of the one into a gate of the
+              other could raise an error for a record that is not
+              delete-marked and is nonetheless sound. No report is lost
+              for good: as soon as end_view reaches the same point,
+              trx_undo_prev_version_build() reports missing history, and
+              a record that is truly unmatchable is flagged then.
+
+              row_check_index_purgeable forces this branch, which is
+              otherwise reached only when the view advances between the
+              walk starting and the freeze. */
+              if (freeze.view().changes_visible(version_trx_id) ||
+                  DBUG_IF("row_check_index_purgeable"))
+              {
+                ut_ad(!found_in_view);
+                goto free_vers_heap;
+              }
+
+              DEBUG_SYNC_C("row_check_index_extended_match");
+
+              err= clust_rec_deleted && rec_trx_id &&
+                freeze.view().changes_visible(rec_trx_id)
+                ? DB_SUCCESS_LOCKED_REC
+                : row_check_index_match(prebuilt,
+                                        clust_rec, clust_index, clust_offsets,
+                                        rec, index, offsets);
+            }
 
             switch (err) {
             default:
@@ -6709,6 +6994,7 @@ rec_loop:
                 visible_trx_id= rec_trx_id;
                 found_in_view= !clust_rec_deleted;
               }
+            free_vers_heap:
               mem_heap_free(vers_heap);
               if (!found_in_view)
                 goto did_not_find;
@@ -6758,7 +7044,7 @@ rec_loop:
                                          ULINT_UNDEFINED, &heap);
       check_match:
         /* This clustered index record version exists in
-        prebuilt->trx->read_view and is not delete-marked.
+        trx->read_view and is not delete-marked.
         By design, any BLOBs in it are not allowed to be
         freed in the purge of committed transaction history. */
         err= row_check_index_match(prebuilt, clust_rec, clust_index,
@@ -6782,7 +7068,7 @@ rec_loop:
   invalid_PAGE_MAX_TRX_ID:
     if (UNIV_LIKELY(srv_force_recovery < SRV_FORCE_NO_UNDO_LOG_SCAN))
     {
-      push_warning_printf(prebuilt->trx->mysql_thd,
+      push_warning_printf(trx->mysql_thd,
                           Sql_condition::WARN_LEVEL_WARN, ER_NOT_KEYFILE,
                           "InnoDB: Invalid PAGE_MAX_TRX_ID=%" PRIu64
                           " in index '%-.200s'",
@@ -6797,9 +7083,9 @@ count_row:
 
   if (prev_entry)
   {
-    ulint matched_fields= 0;
-    int cmp= cmp_dtuple_rec_with_match(prev_entry, rec, offsets,
-                                       &matched_fields);
+    uint16_t matched= 0;
+    int cmp= cmp_dtuple_rec_with_match(prev_entry, rec, index, offsets,
+                                       &matched);
     const char* msg;
 
     if (UNIV_LIKELY(cmp < 0));
@@ -6812,7 +7098,7 @@ not_ok:
                   << ": " << *prev_entry << ", "
                   << rec_offsets_print(rec, offsets);
     }
-    else if (index->is_unique() && matched_fields >=
+    else if (index->is_unique() && matched >=
              dict_index_get_n_ordering_defined_by_user(index))
     {
       /* NULL values in unique indexes are considered not to be duplicates */
@@ -6856,3 +7142,13 @@ next_rec:
 
   goto rec_loop;
 }
+
+/* Explicit template instantiations for row_search_mvcc */
+template dberr_t row_search_mvcc<MySQLRowCallback>(
+  byte*, page_cur_mode_t, row_prebuilt_t*, ulint, ulint);
+
+template dberr_t row_search_mvcc<InnoDBReadPolicy>(
+  byte*, page_cur_mode_t, row_prebuilt_t*, ulint, ulint);
+
+template dberr_t row_search_mvcc<InnoDBDMLPolicy>(
+  byte*, page_cur_mode_t, row_prebuilt_t*, ulint, ulint);

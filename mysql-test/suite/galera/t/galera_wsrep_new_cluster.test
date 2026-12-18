@@ -5,6 +5,12 @@
 #
 
 --source include/galera_cluster.inc
+# This is needed because we use wsrep-new-cluster
+--source include/have_perfschema.inc
+
+# Make sure that the test is operating on the right version of galera library.
+--let $galera_version=26.4.28
+source ../wsrep/include/check_galera_version.inc;
 
 # Save original auto_increment_offset values.
 --let $node_1=node_1
@@ -73,15 +79,22 @@ SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME 
 # Force SST
 #
 --echo Cleaning var directory ...
+--disable_query_log
 --remove_file $MYSQLTEST_VARDIR/mysqld.2/data/grastate.dat
 --remove_files_wildcard $MYSQLTEST_VARDIR/mysqld.2/data/mtr
 --remove_files_wildcard $MYSQLTEST_VARDIR/mysqld.2/data/performance_schema
 --remove_files_wildcard $MYSQLTEST_VARDIR/mysqld.2/data/test
 --remove_files_wildcard $MYSQLTEST_VARDIR/mysqld.2/data/mysql
 --remove_files_wildcard $MYSQLTEST_VARDIR/mysqld.2/data
+--enable_query_log
 
 --echo Starting server ...
 --let $start_mysqld_params=
+# Rejoining with an emptied datadir requires a full SST. That is much slower
+# than a plain restart and on a loaded machine it does not finish within the
+# default 60 seconds, which used to abort the test here while the SST was
+# still running.
+--let $galera_wait_ready_timeout=300
 --source include/start_mysqld.inc
 --source include/wait_until_ready.inc
 

@@ -37,7 +37,10 @@ sub get_server
 {
   my ($name,$host,$database,$odbc,$machine,$socket,$connect_options)=@_;
   my ($server);
-  if ($name =~ /mysql/i)
+  if ($name =~ /mariadb/i)
+  { $server=new db_MariaDB($host, $database, $machine, $socket,
+                           $connect_options); }
+  elsif ($name =~ /mysql/i)
   { $server=new db_MySQL($host, $database, $machine, $socket,$connect_options); }
   elsif ($name =~ /pg/i)
   { $server= new db_Pg($host,$database); }
@@ -77,7 +80,7 @@ sub get_server
   { $server= new db_interbase($host,$database); }
   else
   {
-      die "Unknown sql server name used: $name\nUse one of: Access, Adabas, AdabasD, Empress, FrontBase, Oracle, Informix, InterBase, DB2, mSQL, Mimer, MS-SQL, MySQL, Pg, Solid, SAPDB or Sybase.\nIf the connection is done trough ODBC the name must end with _ODBC\n";
+      die "Unknown sql server name used: $name\nUse one of: Access, Adabas, AdabasD, Empress, FrontBase, Oracle, Informix, InterBase, DB2, mSQL, MariaDB, Mimer, MS-SQL, MySQL, Pg, Solid, SAPDB or Sybase.\nIf the connection is done trough ODBC the name must end with _ODBC\n";
   }
   if ($name =~ /_ODBC$/i || defined($odbc) && $odbc)
   {
@@ -98,12 +101,12 @@ sub get_server
 sub all_servers
 {
   return ["Access", "Adabas", "DB2", "Empress", "FrontBase", "Oracle",
-	  "Informix", "InterBase", "Mimer", "mSQL", "MS-SQL", "MySQL", "Pg","SAPDB",
-	  "Solid", "Sybase"];
+	  "Informix", "InterBase", "MariaDB", "Mimer", "mSQL", "MS-SQL", "MySQL",
+          "Pg","SAPDB", "Solid", "Sybase"];
 }
 
 #############################################################################
-#	     First the configuration for MySQL off course :-)
+#	     First the configuration for MariaDB / MySQL off course :-)
 #############################################################################
 
 package db_MySQL;
@@ -113,7 +116,7 @@ sub new
   my ($type,$host,$database,$machine,$socket,$connect_options)= @_;
   my $self= {};
   my %limits;
-  bless $self;
+  bless $self, $type;
 
   $self->{'cmp_name'}		= "mysql";
   $self->{'data_source'}	= "DBI:MariaDB:database=$database;host=$host";
@@ -126,6 +129,15 @@ sub new
   $self->{'vacuum'}		= 1; # When using with --fast
   $self->{'drop_attr'}		= "";
   $self->{'transactions'}	= 0; # Transactions disabled by default
+  # JSON support, used by test-json
+  $self->{'json_type'}          = "json";
+  $self->{'json_cast'}          = "cast(%s as json)";
+  # How to index a JSON value: 'generated' (indexed generated column)
+  # or 'functional' (index on an expression)
+  $self->{'json_index'}         = "generated";
+  # 1 if JSON is stored as text that every JSON function has to parse and
+  # validate (MariaDB). MySQL uses a binary format. Set in version().
+  $self->{'json_read_requires_validation'}= 0;
 
   $limits{'NEG'}		= 1; # Supports -id
   $limits{'alter_add_multi_col'}= 1; #Have ALTER TABLE t add a int,add b int;
@@ -165,6 +177,7 @@ sub new
   $limits{'max_text_size'}	= 1000000; # Good enough for tests
   $limits{'multi_drop'}		= 1; # Drop table can take many tables
   $limits{'order_by_position'}  = 1; # Can use 'ORDER BY 1'
+  $limits{'order_by_null'}      = 1; # Can use 'ORDER BY NULL'
   $limits{'order_by_unused'}	= 1;
   $limits{'query_size'}		= 1000000; # Max size with default buffers.
   $limits{'select_without_from'}= 1; # Can do 'select 1';
@@ -174,6 +187,9 @@ sub new
   $limits{'working_all_fields'} = 1;
   $limits{'working_blobs'}	= 1; # If big varchar/blobs works
   $limits{'multi_distinct'}     = 1; # allows select count(distinct a),count(distinct b).. 
+  $limits{'json_partial_update'}= 0; # JSON_SET() rewrites only changed bytes
+  # JSON functions that not all servers have (see test-json)
+  $limits{'json_func_json_schema_valid'}= 1;
 
   # Some fixes that depends on the environment
   if (defined($main::opt_create_options) &&
@@ -224,9 +240,10 @@ sub version
   if ($sth->execute && (@row = $sth->fetchrow_array))
   {
     $row[0] =~ s/-/ /g;			# To get better tables with long names
-    $version="MySQL $row[0]";
+    $version="$row[0]";
   }
   $sth->finish;
+  $self->{'json_read_requires_validation'}= ($version =~ /MariaDB/i) ? 1 : 0;
 
   $sth = $dbh->prepare("show status like 'ssl_version'") or die $DBI::errstr;
   if ($sth->execute && (@row = $sth->fetchrow_array) && $row[1])
@@ -283,7 +300,6 @@ sub create
   }
   foreach $field (@$fields)
   {
-#    $field =~ s/ decimal/ double(10,2)/i;
     $field =~ s/ big_decimal/ double(10,2)/i;
     $query.= $field . ',';
   }
@@ -376,6 +392,32 @@ sub vacuum
     print "Time for book-keeping (1): " .
       Benchmark::timestr(Benchmark::timediff($end_time, $loop_time),"all") . "\n\n";
   }
+}
+
+#############################################################################
+#	     MariaDB: as MySQL, with the functions that only MariaDB has
+#############################################################################
+
+package db_MariaDB;
+
+@ISA= qw(db_MySQL);
+
+sub new
+{
+  my ($type, @args)= @_;
+  my $self= db_MySQL::new($type, @args);
+
+  $self->{'cmp_name'}= "mariadb";
+  # JSON functions that not all servers have (see test-json)
+  foreach my $name (qw(json_array_intersect json_compact json_detailed
+                       json_equals json_exists json_key_value json_loose
+                       json_normalize json_object_filter_keys
+                       json_object_to_array json_query
+                       json_schema_valid))
+  {
+    $self->{'limits'}->{"json_func_$name"}= 1;
+  }
+  return $self;
 }
 
 #############################################################################
@@ -603,13 +645,21 @@ sub new
   $self->{'drop_attr'}		= "";
   $self->{'transactions'}	= 1; # Transactions enabled
   $self->{"vacuum"}		= 1;
+  # JSON support, used by test-json (not yet tested with PostgreSQL)
+  $self->{'json_type'}          = "jsonb";
+  $self->{'json_cast'}          = "%s::jsonb";
+  $self->{'json_index'}         = "functional";
+  $self->{'json_read_requires_validation'}= 0;
+  $limits{'json_partial_update'}= 0;
   $limits{'join_optimizer'}	= 1;		# Can optimize FROM tables
+  # load_data_infile could use function 'insert_file', but I could not get it to
+  # work because of permissions problems. Disabling for now.
   $limits{'load_data_infile'}	= 0;
-
   $limits{'NEG'}		= 1;
-  $limits{'alter_add_multi_col'}= 0;		# alter_add_multi_col ?
+  $limits{'alter_add_multi_col'}= 1;
   $limits{'alter_table'}	= 1;
-  $limits{'alter_table_dropcol'}= 0;
+  $limits{'alter_table_dropcol'}= 1;
+  $limits{'alter_table_after'}  = 0;   # Have ALTER TABLE .. AFTER other_column
   $limits{'column_alias'}	= 1;
   $limits{'func_extra_%'}	= 1;
   $limits{'func_extra_if'}	= 0;
@@ -649,7 +699,7 @@ sub new
   $limits{'working_all_fields'} = 1;
   $limits{'working_blobs'}	= 1; # If big varchar/blobs works
   $limits{'multi_distinct'}     = 1; # allows select count(distinct a),count(distinct b).. 
-
+  $limits{'insert_multi_value'} = 1; # Have INSERT ... values (1,2),(3,4)
   return $self;
 }
 
@@ -657,21 +707,20 @@ sub new
 
 sub version
 {
-  my ($version,$dir);
-  $version = "PostgreSQL version ???";
-  foreach $dir ($ENV{'PGDATA'},"/usr/local/pgsql/data", "/usr/local/pg/data")
+  my ($self)=@_;
+  my ($dbh,$sth,$version,@row);
+
+  $dbh=$self->connect();
+  $sth = $dbh->prepare("select VERSION()") or die $DBI::errstr;
+  $version="PostgreSQL ?";
+  if ($sth->execute && (@row = $sth->fetchrow_array))
   {
-    if ($dir && -e "$dir/PG_VERSION")
-    {
-      $version= `cat $dir/PG_VERSION`;
-      if ($? == 0)
-      {
-	chomp($version);
-	$version .= "/ODBC" if ($self->{'data_source'} =~ /:ODBC:/);
-	return "PostgreSQL $version";
-      }
-    }
+    $row[0] =~ s/-/ /g;			# To get better tables with long names
+    $version="PostgreSQL $row[0]";
   }
+  $sth->finish;
+
+  $dbh->disconnect;
   $version .= "/ODBC" if ($self->{'data_source'} =~ /:ODBC:/);
   return $version;
 }
@@ -707,9 +756,6 @@ sub create
     $field =~ s/int\(\d*\)/int/;
     $field =~ s/float\(\d*,\d*\)/float/;
     $field =~ s/ double/ float/;
-#    $field =~ s/ decimal/ float/i;
-#    $field =~ s/ big_decimal/ float/i;
-#    $field =~ s/ date/ int/i;
     # Pg doesn't have blob, it has text instead
     $field =~ s/ blob/ text/;
     $query.= $field . ',';
@@ -718,13 +764,14 @@ sub create
   push(@queries,$query);
   foreach $index (@$index)
   {
-    $index =~ s/primary key/unique index primary_key/i;
-    if ($index =~ /^unique.*\(([^\(]*)\)$/i)
+    if ($index =~ /primary key/ || $index =~ /PRIMARY KEY/)
     {
-      # original: $indfield="using btree (" .$1.")";
-      # using btree doesn´t seem to work with Postgres anymore; it creates
-      # the table and adds the index, but it isn´t unique
-      $indfield=" (" .$1.")";	
+      $query= substr($query, 0, length($query)-1) . ", $index )";
+      next;
+    }
+    elsif ($index =~ /^unique.*\(([^\(]*)\)$/i)
+    {
+      $indfield=" (" .$1.")";
       $in="unique index";
       $table="index_$nr"; $nr++;
     }
@@ -752,52 +799,14 @@ sub insert_file {
 # Syntax:
 # copy [binary] <class_name> [with oids]
 #      {to|from} {<filename>|stdin|stdout} [using delimiters <delim>]
-  print "The ascii files aren't correct for postgres ....!!!\n";
-  $command = "copy $dbname from '$file' using delimiters ','";
+  $command = "copy $dbname from '$file' using delimiters ',' QUOTE ''''";
   print "$command\n";
   $sth = $dbh->do($command) or die $DBI::errstr;
   return $sth;
 }
 
-#
-# As postgreSQL wants A % B instead of standard mod(A,B) we have to map
-# This will not handle all cases, but as the benchmarks doesn't use functions
-# inside MOD() the following should work
-#
-# PostgreSQL cant handle count(*) or even count(1), but it can handle
-# count(1+1) sometimes. ==> this is solved in PostgreSQL 6.3
-#
-# PostgreSQL 6.5 is supporting MOD.
-
 sub query {
   my($self,$sql) = @_;
-  my(@select,$change);
-# if you use PostgreSQL 6.x and x is lower as 5 then uncomment the line below.
-#  $sql =~ s/mod\(([^,]*),([^\)]*)\)/\($1 % $2\)/gi;
-#
-# if you use PostgreSQL 6.1.x uncomment the lines below
-#  if ($sql =~ /select\s+count\(\*\)\s+from/i) {
-#  }
-#  elsif ($sql =~ /count\(\*\)/i)
-#  {
-#    if ($sql =~ /select\s+(.*)\s+from/i)
-#    {
-#      @select = split(/,/,$1);
-#      if ($select[0] =~ /(.*)\s+as\s+\w+$/i)
-#      {
-# 	$change = $1;
-#      }
-#      else
-#      {
-#	$change = $select[0];
-#      }
-#    }
-#    if (($change =~ /count/i) || ($change eq "")) {
-#      $change = "1+1";
-#    }
-#    $sql =~ s/count\(\*\)/count($change)/gi;
-#  }
-# till here.
   return $sql;
 }
 
@@ -849,10 +858,8 @@ sub vacuum
   }
   else
   {
-#    $dbh->do("vacuum pg_attributes") || die "Got error: $DBI::errstr when executing 'vacuum'\n";
-#    $dbh->do("vacuum pg_index") || die "Got error: $DBI::errstr when executing 'vacuum'\n";
-    $dbh->do("vacuum analyze") || die "Got error: $DBI::errstr when executing 'vacuum analyze'\n";
-    $dbh->do("vacuum") || die "Got error: $DBI::errstr when executing 'vacuum'\n";
+     $dbh->do("vacuum analyze") || die "Got error: $DBI::errstr when executing 'vacuum analyze'\n";
+     $dbh->do("vacuum") || die "Got error: $DBI::errstr when executing 'vacuum'\n";
   }
   $end_time=new Benchmark;
   print "Time for book-keeping (1): " .
@@ -1024,7 +1031,7 @@ sub insert_file {
 }
 
 # solid can't handle an alias in a having statement so
-# select test as foo from tmp group by foo having foor > 2
+# select test as foo from tmp group by foo having foo > 2
 # becomes
 # select test as foo from tmp group by foo having test > 2
 #
@@ -2423,7 +2430,7 @@ sub vacuum
   $loop_time=new Benchmark;
   my (@tables,$sth,$current_table,$current_base);
   $dbh->do("dump tran $database with truncate_only");
-  $sth=$dbh->prepare("sp_tables" ) or die "prepere";
+  $sth=$dbh->prepare("sp_tables" ) or die "prepare";
   $sth->execute() or die "execute";
   while (@row = $sth->fetchrow_array()) {
     $current_table = $row[2];
@@ -3303,7 +3310,7 @@ sub new
 
   # We don't get an error for duplicate row in 'test-insert'
   $limits{'unique_index'}	= 0; # Unique index works or not
-  # We can't use a blob as a normal string (we got a wierd error)
+  # We can't use a blob as a normal string (we got a weird error)
   $limits{'working_blobs'}	= 0;
   # 'select min(region),max(region) from bench1' kills the server after a while
   $limits{'group_func_sql_min_str'} = 0;

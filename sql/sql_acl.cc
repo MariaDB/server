@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2018, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2023, MariaDB
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -53,6 +53,7 @@
 #include "sql_db.h"
 #include "sql_array.h"
 #include "sql_hset.h"
+#include "sql_audit.h"
 #include "password.h"
 #include "scope.h"
 
@@ -61,7 +62,6 @@
 
 #define MAX_SCRAMBLE_LENGTH 1024
 
-bool mysql_user_table_is_in_short_password_format= false;
 bool using_global_priv_table= true;
 
 // set that from field length in acl_load?
@@ -81,13 +81,13 @@ const char *safe_vio_type_name(Vio *vio)
 
 #include "sql_acl_getsort.inl"
 
-static LEX_CSTRING native_password_plugin_name= {
-  STRING_WITH_LEN("mysql_native_password")
-};
+static Lex_ident_plugin native_password_plugin_name=
+  "mysql_native_password"_Lex_ident_plugin;
 
-static LEX_CSTRING old_password_plugin_name= {
-  STRING_WITH_LEN("mysql_old_password")
-};
+
+static Lex_ident_plugin old_password_plugin_name=
+  "mysql_old_password"_Lex_ident_plugin;
+
 
 /// @todo make it configurable
 LEX_CSTRING *default_auth_plugin_name= &native_password_plugin_name;
@@ -104,8 +104,10 @@ LEX_CSTRING host_not_specified= { STRING_WITH_LEN("%") };
 */
 LEX_CSTRING current_user= { STRING_WITH_LEN("*current_user") };
 LEX_CSTRING current_role= { STRING_WITH_LEN("*current_role") };
-LEX_CSTRING current_user_and_current_role= { STRING_WITH_LEN("*current_user_and_current_role") };
-
+LEX_CSTRING current_user_and_current_role=
+ { STRING_WITH_LEN("*current_user_and_current_role") };
+LEX_CSTRING none= {STRING_WITH_LEN("NONE") };
+LEX_CSTRING public_name= {STRING_WITH_LEN("PUBLIC") };
 
 static plugin_ref old_password_plugin;
 static plugin_ref native_password_plugin;
@@ -130,6 +132,10 @@ struct acl_host_and_ip
 
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
 static bool compare_hostname(const acl_host_and_ip *, const char *, const char *);
+static inline bool is_public(const char *l) { return l == public_name.str; }
+static inline bool is_public(const LEX_CSTRING *l) { return is_public(l->str); }
+static inline bool is_public(const LEX_USER *l) { return is_public(&l->user); }
+
 #else
 #define compare_hostname(X,Y,Z) 0
 #endif
@@ -137,7 +143,7 @@ static bool compare_hostname(const acl_host_and_ip *, const char *, const char *
 class ACL_ACCESS {
 public:
   ulonglong sort;
-  privilege_t access;
+  access_t access;
   ACL_ACCESS()
    :sort(0), access(NO_ACL)
   { }
@@ -165,7 +171,7 @@ public:
   LEX_CSTRING user;
   /* list to hold references to granted roles (ACL_ROLE instances) */
   DYNAMIC_ARRAY role_grants;
-  const char *get_username() { return user.str; }
+  const char *get_username() const { return user.str; }
 };
 
 class ACL_USER_PARAM
@@ -193,18 +199,36 @@ public:
   {
     return !(auth= (AUTH*) alloc_root(root, (nauth= n)*sizeof(AUTH)));
   }
+  Lex_ident_host hostname() const
+  {
+    DBUG_ASSERT(host.hostname[hostname_length] == '\0');
+    return Lex_ident_host(host.hostname, hostname_length);
+  }
+
+  void disable_new_connections()
+  {
+    dont_accept_conn= true;
+  }
+
+  bool dont_accept_new_connections() const
+  {
+    return dont_accept_conn;
+  }
+
+protected:
+  /*
+    Ephemeral state (meaning it is not stored anywhere in the Data Dictionary)
+    to disable establishing sessions in case the user is being dropped.
+  */
+  bool dont_accept_conn= false;
 };
 
 
-class ACL_USER :public ACL_USER_BASE,
-                public ACL_USER_PARAM
+class ACL_USER :public ACL_USER_BASE, public ACL_USER_PARAM
 {
 public:
-
   ACL_USER() = default;
-  ACL_USER(THD *thd, const LEX_USER &combo,
-           const Account_options &options,
-           const privilege_t privileges);
+  ACL_USER(THD *, const LEX_USER &, const Account_options &);
 
   ACL_USER *copy(MEM_ROOT *root)
   {
@@ -237,18 +261,6 @@ public:
     bzero(&dst->role_grants, sizeof(role_grants));
     return dst;
   }
-
-  int cmp(const char *user2, const char *host2)
-  {
-    CHARSET_INFO *cs= system_charset_info;
-    int res;
-    res= strcmp(user.str, user2);
-    if (!res)
-      res= my_strcasecmp(cs, host.hostname, host2);
-    return res;
-  }
-
-  bool eq(const char *user2, const char *host2) { return !cmp(user2, host2); }
 
   bool wild_eq(const char *user2, const char *host2, const char *ip2)
   {
@@ -292,7 +304,7 @@ public:
     the ACL_USER::access field needs to be reset first. The field
     initial_role_access holds initial grants, as granted directly to the role
   */
-  privilege_t initial_role_access;
+  access_t initial_role_access;
   /*
     In subgraph traversal, when we need to traverse only a part of the graph
     (e.g. all direct and indirect grantees of a role X), the counter holds the
@@ -302,8 +314,8 @@ public:
   uint  counter;
   DYNAMIC_ARRAY parent_grantee; // array of backlinks to elements granted
 
-  ACL_ROLE(ACL_USER * user, MEM_ROOT *mem);
-  ACL_ROLE(const char * rolename, privilege_t privileges, MEM_ROOT *mem);
+  ACL_ROLE(ACL_USER *user);
+  ACL_ROLE(const char *rolename, const access_t& privileges, MEM_ROOT *mem);
 
 };
 
@@ -313,7 +325,7 @@ public:
   ACL_DB() :initial_access(NO_ACL) { }
   acl_host_and_ip host;
   const char *user,*db;
-  privilege_t initial_access; /* access bits present in the table */
+  access_t initial_access; /* access bits present in the table, populated with denies */
 
   const char *get_username() { return user; }
 };
@@ -325,20 +337,33 @@ ulong role_global_merges= 0, role_db_merges= 0, role_table_merges= 0,
 #endif
 
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
+static bool ignore_max_password_errors(const ACL_USER *acl_user);
 static void update_hostname(acl_host_and_ip *host, const char *hostname);
+static bool valid_host_mask(const char *hostname);
 static bool show_proxy_grants (THD *, const char *, const char *,
                                char *, size_t);
 static bool show_role_grants(THD *, const char *,
                              ACL_USER_BASE *, char *, size_t);
 static bool show_default_role(THD *, ACL_USER *, char *, size_t);
 static bool show_global_privileges(THD *, ACL_USER_BASE *,
-                                   bool, char *, size_t);
-static bool show_database_privileges(THD *, const char *, const char *,
+                                   bool, bool, char *, size_t);
+static bool show_database_privileges(THD *, const char *, const char *, bool,
                                      char *, size_t);
-static bool show_table_and_column_privileges(THD *, const char *, const char *,
+static bool show_table_and_column_privileges(THD *, const char *, const char *, bool,
                                              char *, size_t);
 static int show_routine_grants(THD *, const char *, const char *,
-                               const Sp_handler *sph, char *, int);
+                               const Sp_handler *sph, bool, char *, size_t);
+
+static int show_all_privileges(THD *thd, ACL_USER_BASE *acl_user,
+                               const char *username, const char *hostname,
+                               bool show_denies, char *buff, size_t buff_size);
+
+static ACL_ROLE *acl_public= NULL;
+
+inline access_t public_access()
+{
+  return (acl_public ? acl_public->access : access_t(NO_ACL));
+}
 
 class Grant_tables;
 class User_table;
@@ -417,6 +442,17 @@ public:
                         proxied_user,
                         safe_str(proxied_host.hostname), user,
                         safe_str(host.hostname));
+      return TRUE;
+    }
+    if (!valid_host_mask(host.hostname) ||
+        !valid_host_mask(proxied_host.hostname))
+    {
+      char entry[2 * (USERNAME_LENGTH + HOSTNAME_LENGTH) + 4];
+      my_snprintf(entry, sizeof(entry), "%s@%s %s@%s", proxied_user,
+                  safe_str(proxied_host.hostname), user,
+                  safe_str(host.hostname));
+      sql_print_warning(ER_DEFAULT(ER_ACL_ENTRY_IGNORED_BAD_HOST_MASK),
+                        "proxies_priv", entry);
       return TRUE;
     }
     return FALSE;
@@ -556,7 +592,7 @@ public:
 class acl_entry :public hash_filo_element
 {
 public:
-  privilege_t access;
+  access_t access{NO_ACL};
   uint16 length;
   char key[1];					// Key will be stored here
 };
@@ -580,14 +616,17 @@ static const uchar *acl_role_get_key(const void *entry_, size_t *length,
 
 struct ROLE_GRANT_PAIR : public Sql_alloc
 {
-  char *u_uname;
-  char *u_hname;
-  char *r_uname;
+  LEX_CSTRING u_uname;
+  LEX_CSTRING u_hname;
+  LEX_CSTRING r_uname;
   LEX_STRING hashkey;
   bool with_admin;
 
-  bool init(MEM_ROOT *mem, const char *username, const char *hostname,
-            const char *rolename, bool with_admin_option);
+  bool init(MEM_ROOT *mem,
+            const LEX_CSTRING &username,
+            const LEX_CSTRING &hostname,
+            const LEX_CSTRING &rolename,
+            bool with_admin_option);
 };
 
 static const uchar *acl_role_map_get_key(const void *entry_, size_t *length,
@@ -598,18 +637,18 @@ static const uchar *acl_role_map_get_key(const void *entry_, size_t *length,
   return reinterpret_cast<const uchar *>(entry->hashkey.str);
 }
 
-bool ROLE_GRANT_PAIR::init(MEM_ROOT *mem, const char *username,
-                           const char *hostname, const char *rolename,
+bool ROLE_GRANT_PAIR::init(MEM_ROOT *mem,
+                           const LEX_CSTRING &username,
+                           const LEX_CSTRING &hostname,
+                           const LEX_CSTRING &rolename,
                            bool with_admin_option)
 {
-  size_t uname_l = safe_strlen(username);
-  size_t hname_l = safe_strlen(hostname);
-  size_t rname_l = safe_strlen(rolename);
   /*
     Create a buffer that holds all 3 NULL terminated strings in succession
     To save memory space, the same buffer is used as the hashkey
+    Add the '\0' as well.
   */
-  size_t bufflen = uname_l + hname_l + rname_l + 3; //add the '\0' aswell
+  size_t bufflen= username.length + hostname.length + rolename.length + 3;
   char *buff= (char *)alloc_root(mem, bufflen);
   if (!buff)
     return true;
@@ -618,23 +657,23 @@ bool ROLE_GRANT_PAIR::init(MEM_ROOT *mem, const char *username,
     Offsets in the buffer for all 3 strings
   */
   char *username_pos= buff;
-  char *hostname_pos= buff + uname_l + 1;
-  char *rolename_pos= buff + uname_l + hname_l + 2;
+  char *hostname_pos= buff + username.length + 1;
+  char *rolename_pos= buff + username.length + hostname.length + 2;
 
-  if (username) //prevent undefined behaviour
-    memcpy(username_pos, username, uname_l);
-  username_pos[uname_l]= '\0';         //#1 string terminator
-  u_uname= username_pos;
+  if (username.str) //prevent undefined behaviour
+    memcpy(username_pos, username.str, username.length);
+  username_pos[username.length]= '\0';         //#1 string terminator
+  u_uname= Lex_cstring(username_pos, username.length);
 
-  if (hostname) //prevent undefined behaviour
-    memcpy(hostname_pos, hostname, hname_l);
-  hostname_pos[hname_l]= '\0';         //#2 string terminator
-  u_hname= hostname_pos;
+  if (hostname.str) //prevent undefined behaviour
+    memcpy(hostname_pos, hostname.str, hostname.length);
+  hostname_pos[hostname.length]= '\0';         //#2 string terminator
+  u_hname= Lex_cstring(hostname_pos, hostname.length);
 
-  if (rolename) //prevent undefined behaviour
-    memcpy(rolename_pos, rolename, rname_l);
-  rolename_pos[rname_l]= '\0';         //#3 string terminator
-  r_uname= rolename_pos;
+  if (rolename.str) //prevent undefined behaviour
+    memcpy(rolename_pos, rolename.str, rolename.length);
+  rolename_pos[rolename.length]= '\0';         //#3 string terminator
+  r_uname= Lex_cstring(rolename_pos, rolename.length);
 
   hashkey.str = buff;
   hashkey.length = bufflen;
@@ -645,8 +684,6 @@ bool ROLE_GRANT_PAIR::init(MEM_ROOT *mem, const char *username,
 }
 
 #define IP_ADDR_STRLEN (3 + 1 + 3 + 1 + 3 + 1 + 3)
-#define ACL_KEY_LENGTH (IP_ADDR_STRLEN + 1 + NAME_LEN + \
-                        1 + USERNAME_LENGTH + 1)
 
 #if defined(HAVE_OPENSSL)
 /*
@@ -709,15 +746,21 @@ static void rebuild_acl_dbs();
 static void init_check_host(void);
 static void rebuild_check_host(void);
 static void rebuild_role_grants(void);
-static ACL_USER *find_user_exact(const char *host, const char *user);
-static ACL_USER *find_user_wild(const char *host, const char *user, const char *ip= 0);
-static ACL_ROLE *find_acl_role(const char *user);
+static ACL_USER *find_user_exact(const LEX_CSTRING &host,
+                                 const LEX_CSTRING &user);
+static ACL_USER *find_user_wild(const LEX_CSTRING &host,
+                                const LEX_CSTRING &user,
+                                const LEX_CSTRING &ip= null_clex_str);
+static ACL_ROLE *find_acl_role(const LEX_CSTRING &user, bool allow_public);
 static ROLE_GRANT_PAIR *find_role_grant_pair(const LEX_CSTRING *u, const LEX_CSTRING *h, const LEX_CSTRING *r);
-static ACL_USER_BASE *find_acl_user_base(const char *user, const char *host);
+static ACL_USER_BASE *find_acl_user_base(const LEX_CSTRING &user,
+                                         const LEX_CSTRING &host);
 static bool update_user_table_password(THD *, const User_table&, const ACL_USER&);
 static bool acl_load(THD *thd, const Grant_tables& grant_tables);
 static inline void get_grantor(THD *thd, char* grantor);
-static bool add_role_user_mapping(const char *uname, const char *hname, const char *rname);
+static bool add_role_user_mapping(const LEX_CSTRING &uname,
+                                  const LEX_CSTRING &hname,
+                                  const LEX_CSTRING &rname);
 static bool get_YN_as_bool(Field *field);
 
 #define ROLE_CYCLE_FOUND 2
@@ -871,16 +914,16 @@ class Grant_table_base
      A privilege column is of type enum('Y', 'N'). Privilege columns are
      expected to be one after another.
   */
-  void set_table(TABLE *table)
+  bool set_table(TABLE *table)
   {
     if (!(m_table= table)) // Table does not exist or not opened.
-      return;
+      return 0;
 
     for (end_priv_columns= 0; end_priv_columns < num_fields(); end_priv_columns++)
     {
       Field *field= m_table->field[end_priv_columns];
       if (field->real_type() == MYSQL_TYPE_ENUM &&
-          static_cast<Field_enum*>(field)->typelib->count == 2)
+          static_cast<Field_enum*>(field)->typelib()->count == 2)
       {
         if (!start_priv_columns)
           start_priv_columns= end_priv_columns;
@@ -888,8 +931,18 @@ class Grant_table_base
       else if (start_priv_columns)
           break;
     }
+
+    if (num_fields() < min_columns || !table->key_info ||
+        table->key_info->user_defined_key_parts != pk_parts)
+    {
+      my_error(ER_CANNOT_LOAD_FROM_TABLE_V2, MYF(ME_ERROR_LOG),
+               table->s->db.str, table->s->table_name.str);
+      return 1;
+    }
+    return 0;
   }
 
+  virtual ~Grant_table_base() = default;
 
   /* the min number of columns a table should have */
   uint min_columns;
@@ -897,9 +950,515 @@ class Grant_table_base
   uint start_priv_columns;
   /* The index after the last privilege column */
   uint end_priv_columns;
+  /* number of key_parts in PK */
+  uint pk_parts;
 
   TABLE *m_table;
 };
+
+
+
+static constexpr const LEX_CSTRING ACL_PRIV_TYPE_STR[]=
+{
+  {STRING_WITH_LEN("global")},
+  {STRING_WITH_LEN("db")},
+  {STRING_WITH_LEN("table")},
+  {STRING_WITH_LEN("column")},
+  {STRING_WITH_LEN("function")},
+  {STRING_WITH_LEN("procedure")},
+  {STRING_WITH_LEN("package")},
+  {STRING_WITH_LEN("package body")}
+};
+
+static inline const LEX_CSTRING &acl_priv_type_to_str(ACL_PRIV_TYPE type)
+{
+  DBUG_ASSERT(type >= 0 && type < PRIV_TYPE_MAX);
+  return ACL_PRIV_TYPE_STR[type];
+}
+
+/* note, here the string not necessarily null terminated */
+static inline ACL_PRIV_TYPE acl_priv_type_from_str(const char *s, size_t len)
+{
+  for (size_t i= 0; i < array_elements(ACL_PRIV_TYPE_STR); i++)
+  {
+    const LEX_CSTRING &type_str= ACL_PRIV_TYPE_STR[i];
+    if (len == type_str.length && !memcmp(s, type_str.str, len))
+      return static_cast<ACL_PRIV_TYPE>(i);
+  }
+  return PRIV_TYPE_MAX; // Invalid type
+}
+
+
+static inline bool is_db_leaf_type(ACL_PRIV_TYPE t)
+{
+  return (t == PRIV_TYPE_FUNCTION) || (t == PRIV_TYPE_PROCEDURE) ||
+         (t == PRIV_TYPE_PACKAGE) || (t == PRIV_TYPE_PACKAGE_BODY);
+}
+
+static inline int cmplen(size_t len1, size_t len2)
+{
+  if (len1 < len2)
+    return -1;
+  if (len1 > len2)
+    return 1;
+  return 0;
+}
+
+static int compare_fs(const LEX_CSTRING &s1, const LEX_CSTRING &s2)
+{
+  DBUG_ASSERT(s1.str != NULL || s1.length == 0);
+  DBUG_ASSERT(s2.str != NULL || s2.length == 0);
+  if (!s1.str || !s2.str)
+    return cmplen(s1.length, s2.length);
+  return Lex_ident_fs::charset_info()->strnncoll(s1.str, s1.length,
+                                                  s2.str, s2.length);
+}
+
+static int compare_ci(const LEX_CSTRING &s1, const LEX_CSTRING &s2)
+{
+  DBUG_ASSERT(s1.str != NULL || s1.length == 0);
+  DBUG_ASSERT(s2.str != NULL || s2.length == 0);
+  if (!s1.str || !s2.str)
+    return cmplen(s1.length, s2.length);
+  return Lex_ident_ci::charset_info()->strnncoll(s1.str, s1.length,
+                                                  s2.str, s2.length);
+}
+
+/**
+  Helper  function for matching DENY entries.
+
+  Lexicographically compares deny privilege entries (represented by the parts)
+  The order is determined by the following fields in this order:
+  (type, db, tbl, col).
+
+  Comparison of type is numeric.
+  Comparison for db, tbl parts is according to the case sensitivity rule
+  (lowercase_table_names)
+  Comparison for col is always case insensitive.
+
+  @param[in] p1 - priv type of entry 1
+  @param[in] d1 - db name of entry 1
+  @param[in] t1 - table name of entry 1
+  @param[in] c1 - column name of entry 1
+
+  @param[in] p2 - type of entry 2
+  @param[in] d2 - db name of entry 2
+  @param[in] t2 - table name of entry 2
+  @param[in] c2 - column name of entry 2
+  @return <0 if entry 1 is smaller, 0 if they are equal, >0 if entry 2 is
+  smaller.
+*/
+static int compare_deny_identity(
+  ACL_PRIV_TYPE p1, const LEX_CSTRING &d1, const LEX_CSTRING &t1, const LEX_CSTRING &c1,
+  ACL_PRIV_TYPE p2, const LEX_CSTRING &d2, const LEX_CSTRING &t2, const LEX_CSTRING &c2)
+{
+  if (p1 != p2)
+    return p1 < p2 ? -1 : 1;
+  if (p1 == PRIV_TYPE_GLOBAL)
+    return 0;
+
+  int cmp= compare_fs(d1, d2);
+  if (cmp)
+    return cmp;
+  if (p1 == PRIV_TYPE_DB)
+    return 0;
+
+  if (is_db_leaf_type(p1))
+    return compare_ci(t1, t2);
+
+  cmp= compare_fs(t1, t2);
+  if (cmp || p1 == PRIV_TYPE_TABLE)
+    return cmp;
+
+  DBUG_ASSERT(p1 == PRIV_TYPE_COLUMN);
+  return compare_ci(c1, c2);
+}
+
+static bool deny_matches(ACL_PRIV_TYPE p1, const char *d1, const char *t1, const char *c1,
+                  ACL_PRIV_TYPE p2, const char *d2, const char *t2, const char *c2)
+{
+  return compare_deny_identity(
+           p1, Lex_cstring_strlen(d1), Lex_cstring_strlen(t1), Lex_cstring_strlen(c1),
+           p2, Lex_cstring_strlen(d2), Lex_cstring_strlen(t2), Lex_cstring_strlen(c2)) == 0;
+}
+
+/**
+  Used to read or modify json "denies" entries in used table
+*/
+/**
+  A single parsed DENY privilege entry.
+
+  String pointers (db, table_or_routine, column) point into buffers
+  owned by the deny_iter_t that produced this entry; they are
+  overwritten on each iterator advance.
+*/
+struct deny_data_t
+{
+  ACL_PRIV_TYPE type;
+  const char *db;
+  const char *table_or_routine;
+  const char *column;
+  privilege_t deny_bits;
+
+  deny_data_t()
+    : type(PRIV_TYPE_DB), db(nullptr), table_or_routine(nullptr),
+      column(nullptr), deny_bits(NO_ACL)
+  {}
+  deny_data_t(ACL_PRIV_TYPE type_arg, const char *db_arg, const char *table_or_routine_arg,
+              const char *column_arg, privilege_t deny_bits_arg)
+    : type(type_arg), db(db_arg), table_or_routine(table_or_routine_arg),
+      column(column_arg), deny_bits(deny_bits_arg)
+  {
+  }
+
+  /**
+    Check if this entry matches another entry (excluding deny_bits).
+    @param other The entry to compare with
+    @retval true  Entries match (same type and fields)
+    @retval false Entries do not match
+
+    Case sensitivity rules:
+    - db and tables names are compared according to the filesystem case sensitivity (compare_fs)
+    - columns, routines and packages, names are compared case-insensitively
+  */
+  bool matches(const deny_data_t &other) const
+  {
+    return deny_matches(type, db, table_or_routine, column,
+                        other.type, other.db, other.table_or_routine, other.column);
+  }
+};
+
+class deny_iter_t;
+
+static  bool append_str_value(String *to, const LEX_CSTRING &str)
+{
+  to->append('"');
+  to->reserve(str.length * 2);
+  int len=
+      json_escape(system_charset_info, (uchar *) str.str,
+                  (uchar *) str.str + str.length, to->charset(),
+                  (uchar *) to->end(), (uchar *) to->end() + str.length * 2);
+  if (len < 0)
+    return 1;
+  to->length(to->length() + len);
+  to->append('"');
+  return 0;
+}
+
+/**
+  Helper for json parsing and generation to get the correct field name for a
+  given ACL_PRIV_TYPE
+*/
+
+static LEX_CSTRING table_or_routine_term_by_priv_type(ACL_PRIV_TYPE type)
+{
+  if (type == PRIV_TYPE_COLUMN)
+    return LEX_CSTRING{STRING_WITH_LEN("table")};
+  /*
+    Use the type name as the leaf key ("table", "column", "function",
+    "procedure", ...). This keeps JSON readable without an extra
+    indirection like a generic "name" field.
+  */
+  return acl_priv_type_to_str(type);
+}
+
+/*
+   Maximum number of bytes needed for a JSON entry.
+
+   Used in StringBuffer reservation when building JSON representation of DENY
+   entries (deliberately chosen so as to avoid dynamic resizing of the buffer,
+   and error handling complexity in edge cases)
+*/
+static constexpr size_t DENY_JSON_ENTRY_BUFSIZE=
+ sizeof("{\"type\":\"\"column\",\"db\":\"\",\"table\":\"\",\"column\":\"\",\"bits\":}")
+    + /* db, table, column, all json escaped */ (3 * NAME_LEN) * 2
+    + 20 /* max digits for bits*/;
+
+/**
+  Helper function to build JSON representation of a DENY_ENTRY
+
+  @param entry       The deny entry to serialize
+  @param json_buf    StringBuffer to append the JSON to.
+  @retval 0  Success
+  @retval 1  Error
+
+  @note json_buf has maximum capacity of DENY_JSON_ENTRY_BUFSIZE, so this
+  function will not fail due to resizing issues.
+*/
+static int deny_entry_to_json(const deny_data_t &entry,
+                              StringBuffer<DENY_JSON_ENTRY_BUFSIZE> &json_buf)
+{
+  json_buf.length(0);
+  json_buf.append(STRING_WITH_LEN("{\"type\":\""));
+
+  const LEX_CSTRING &type_str= acl_priv_type_to_str(entry.type);
+
+  json_buf.append(type_str.str, type_str.length);
+  json_buf.append('"');
+  if (entry.type == PRIV_TYPE_GLOBAL)
+    goto end;
+
+  DBUG_ASSERT(entry.db); // Non-global entries must have a db field
+  json_buf.append(STRING_WITH_LEN(",\"db\":"));
+  append_str_value(&json_buf, Lex_cstring_strlen(entry.db));
+  if (entry.type == PRIV_TYPE_DB)
+    goto end;
+
+  DBUG_ASSERT(entry.table_or_routine); // Table/routine/column level entries must have it
+  json_buf.append(STRING_WITH_LEN(","));
+  append_str_value(&json_buf, table_or_routine_term_by_priv_type(entry.type));
+  json_buf.append(STRING_WITH_LEN(":"));
+  append_str_value(&json_buf, Lex_cstring_strlen(entry.table_or_routine));
+
+  if (entry.type != PRIV_TYPE_COLUMN)
+    goto end;
+
+  DBUG_ASSERT(entry.column); // Column level entries must have column field
+  json_buf.append(STRING_WITH_LEN(",\"column\":"));
+  append_str_value(&json_buf, Lex_cstring_strlen(entry.column));
+
+end:
+  /* Add deny bits (stored under "bits" key inside denies array) */
+  DBUG_ASSERT(entry.deny_bits);
+  json_buf.append(STRING_WITH_LEN(",\"bits\":"));
+  json_buf.append_ulonglong(entry.deny_bits);
+  json_buf.append('}');
+  DBUG_ASSERT(json_buf.length() <= DENY_JSON_ENTRY_BUFSIZE);
+  return 0;
+}
+
+/**
+  Helper function to parse JSON object into a DENY_ENTRY structure
+
+  @param element       Pointer to the start of the JSON object
+  @param element_len   Length of JSON object
+  @param entry         DENY_ENTRY structure to populate
+  @param json_charset  Charset of the JSON field
+  @param db_buf        Buffer to store unescaped db name
+  @param db_buf_len    Length of db_buf
+  @param table_buf     Buffer to store unescaped table/routine name
+  @param table_buf_len Length of table_buf
+  @param column_buf    Buffer to store unescaped column name
+  @param column_buf_len Length of column_buf
+
+  @retval 0  Success
+  @retval 1  Error
+*/
+static int deny_entry_from_json(const char *element, int element_len,
+                                deny_data_t &entry, CHARSET_INFO *json_charset,
+                                char *db_buf, size_t db_buf_len,
+                                char *table_buf, size_t table_buf_len,
+                                char *column_buf, size_t column_buf_len)
+{
+  const char *field_val;
+  int field_len;
+
+  // Initialize entry
+  entry.type= PRIV_TYPE_DB;
+  entry.db= nullptr;
+  entry.table_or_routine= nullptr;
+  entry.column= nullptr;
+  entry.deny_bits= NO_ACL;
+
+  // Parse type
+  if (json_get_object_key(element, element + element_len, "type",
+                         &field_val, &field_len) == JSV_STRING)
+  {
+    entry.type= acl_priv_type_from_str(field_val, field_len);
+    if (entry.type == PRIV_TYPE_MAX)
+      return 1; // Invalid type
+  }
+  else
+    return 1; // Type is mandatory
+
+   // Parse deny bits (stored as "bits")
+   if (json_get_object_key(element, element + element_len, "bits", &field_val,
+                           &field_len) != JSV_NUMBER)
+     return 1;
+
+   int err;
+   const char *end= field_val + field_len;
+     entry.deny_bits= privilege_t((ulonglong) my_strtoll10(field_val,
+                         (char **) &end, &err) &
+                  (ulonglong) ALL_KNOWN_ACL);
+   if (err)
+     return 1;
+
+  if (entry.type == PRIV_TYPE_GLOBAL)
+     return 0; // No more fields expected for global entries
+
+  // Parse db
+   if (json_get_object_key(element, element + element_len, "db",
+                         &field_val, &field_len) == JSV_STRING)
+  {
+    int len= json_unescape(json_charset,
+                          (const uchar*)field_val,
+                          (const uchar*)field_val + field_len,
+                          system_charset_info,
+                          (uchar*)db_buf, (uchar*)db_buf + db_buf_len);
+    if (len >= 0 && (size_t)len < db_buf_len)
+    {
+      db_buf[len]= '\0';
+      entry.db= db_buf;
+    }
+    else
+      return 1; // Error unescaping db name
+  }
+  else
+    return 1; // db field is mandatory for non-global entries
+
+  if (entry.type == PRIV_TYPE_DB)
+    return 0; // No more fields expected for db level entries
+
+  // Parse table/routine
+  const char *table_key= table_or_routine_term_by_priv_type(entry.type).str;
+  if (json_get_object_key(element, element + element_len, table_key,
+                         &field_val, &field_len) == JSV_STRING)
+  {
+    int len= json_unescape(json_charset,
+                          (const uchar*)field_val,
+                          (const uchar*)field_val + field_len,
+                          system_charset_info,
+                          (uchar*)table_buf, (uchar*)table_buf + table_buf_len);
+    if (len >= 0 && (size_t)len < table_buf_len)
+    {
+      table_buf[len]= '\0';
+      entry.table_or_routine= table_buf;
+    }
+    else
+      return 1; // Error unescaping table/routine name
+  }
+  else
+    return 1; // table/routine field is mandatory for non-global, non-db entry
+
+  if (entry.type != PRIV_TYPE_COLUMN)
+    return 0; // No more fields expected for routine/table level entries
+
+  // Parse column name (only for column level entries)
+  if (json_get_object_key(element, element + element_len, "column",
+                         &field_val, &field_len) == JSV_STRING)
+  {
+    uchar *buf= (uchar*)column_buf;
+    int len= json_unescape(json_charset,
+                          (const uchar*)field_val,
+                          (const uchar*)field_val + field_len,
+                          system_charset_info,
+                          buf, buf + column_buf_len);
+    if (len >= 0 && (size_t)len < column_buf_len)
+    {
+      buf[len]= '\0';
+      entry.column= (char *)buf;
+    }
+    else
+      return 1; // Error unescaping column name
+  }
+  else
+    return 1; // Column field is mandatory for column-level entries
+
+  return 0;
+}
+
+enum DENY_ENTRIES_FLAGS { DENY_FLAGS_NONE, DENY_FLAGS_PRINT_PARSE_WARNINGS };
+
+/**
+  Lazy, range-for compatible iterator over deny entries in the
+  JSON "denies" array of mysql.global_priv.
+
+  Parses one entry per operator++ and stores unescaped name strings
+  in internal buffers (db_buf, table_buf, column_buf), so each
+  advance invalidates previously returned references.
+
+  The object acts as both the range and the iterator:
+    for (auto &e : user_table.deny_entries())
+      ...  // e is a const deny_data_t &
+
+  An empty/default-constructed instance is the end sentinel.
+*/
+class deny_iter_t
+{
+  const char *arr, *arr_end;
+  int count, pos;
+  CHARSET_INFO *charset;
+  TABLE *user_tbl;            /* mysql.global_priv; used for diagnostics only */
+  char db_buf[NAME_LEN + 1];
+  char table_buf[NAME_LEN + 1];
+  char column_buf[NAME_LEN + 1];
+  deny_data_t cur;
+  bool valid;
+  bool warn_malformed;
+
+  /** Emit a warning about a malformed entry at JSON array position idx. */
+  void report_warning(int idx)
+  {
+    if (!warn_malformed)
+      return;
+    String host_str, user_str;
+    const char *host= "", *user= "";
+    uint host_len= 0, user_len= 0;
+    String *val;
+    if (user_tbl && (val= user_tbl->field[0]->val_str(&host_str)))
+    {
+      host= val->ptr();
+      host_len= val->length();
+    }
+    if (user_tbl && (val= user_tbl->field[1]->val_str(&user_str)))
+    {
+      user= val->ptr();
+      user_len= val->length();
+    }
+    sql_print_warning("Malformed DENY entry in mysql.global_priv at array "
+                      "position %d for '%.*s'@'%.*s' ignored",
+                      idx, (int) user_len, user, (int) host_len, host);
+  }
+
+  /** Skip to the next valid entry, or set valid=false at end. */
+  void advance()
+  {
+    valid= false;
+    for (; pos < count; pos++)
+    {
+      const char *element;
+      int element_len;
+      if ((json_get_array_item(arr, arr_end, pos,
+                              &element, &element_len) != JSV_OBJECT)||
+          (deny_entry_from_json(element, element_len, cur, charset,
+                               db_buf,     sizeof(db_buf),
+                               table_buf,  sizeof(table_buf),
+                               column_buf, sizeof(column_buf))))
+      {
+        report_warning(pos);
+        continue;
+      }
+      pos++;
+      valid= true;
+      return;
+    }
+  }
+
+public:
+  /* Empty / end-sentinel */
+  deny_iter_t()
+    : arr(nullptr), arr_end(nullptr), count(0), pos(0),
+      charset(nullptr), user_tbl(nullptr), valid(false) {}
+
+  deny_iter_t(const char *arr, size_t arr_len, int cnt,
+               CHARSET_INFO *cs, TABLE *tbl,
+               DENY_ENTRIES_FLAGS flags= DENY_FLAGS_NONE)
+    : arr(arr), arr_end(arr + arr_len), count(cnt), pos(0),
+      charset(cs), user_tbl(tbl), valid(false),
+      warn_malformed(flags == DENY_FLAGS_PRINT_PARSE_WARNINGS)
+  { advance(); }
+
+  const deny_data_t &operator*()  const { return cur; }
+  const deny_data_t *operator->() const { return &cur; }
+  deny_iter_t &operator++() { advance(); return *this; }
+
+  /* range-for: the object is both the range and the iterator */
+  deny_iter_t &begin() { return *this; }
+  deny_iter_t  end()   const { return deny_iter_t(); }
+  bool operator!=(const deny_iter_t &) const { return valid; }
+};
+
 
 class User_table: public Grant_table_base
 {
@@ -912,8 +1471,8 @@ class User_table: public Grant_table_base
   virtual LEX_CSTRING& name() const = 0;
   virtual int get_auth(THD *, MEM_ROOT *, ACL_USER *u) const= 0;
   virtual bool set_auth(const ACL_USER &u) const = 0;
-  virtual privilege_t get_access() const = 0;
-  virtual void set_access(const privilege_t rights, bool revoke) const = 0;
+  virtual access_t get_access() const = 0;
+  virtual void set_access(const privilege_t rights, bool revoke, bool is_deny) const = 0;
 
   char *get_host(MEM_ROOT *root) const
   { return ::get_field(root, m_table->field[0]); }
@@ -954,7 +1513,24 @@ class User_table: public Grant_table_base
   virtual int set_password_last_changed (my_time_t x) const = 0;
   virtual longlong get_password_lifetime () const = 0;
   virtual int set_password_lifetime (longlong x) const = 0;
+  /**
+    Add, modify or revoke a single deny entry in the JSON column.
+    @param[out] out_privs  Resulting deny bits after the operation
+    @retval 0  Success
+    @retval 1  Error
+  */
+  virtual int update_deny_entry(ACL_PRIV_TYPE type,
+                                const char *db, const char *table_or_routine,
+                                const char *column, privilege_t new_privs,
+                                bool revoke, privilege_t &out_privs) const = 0;
 
+  /** Return true if the current row has any deny entries (valid or malformed). */
+  virtual bool has_denies() const = 0;
+  /** Iterate over all deny entries for the current row. */
+  virtual deny_iter_t deny_entries(DENY_ENTRIES_FLAGS flags= DENY_FLAGS_NONE) const = 0;
+
+  /** Remove all deny entries (sets "denies" to []). */
+  virtual int remove_all_deny_entries() const = 0;
   virtual ~User_table() = default;
  private:
   friend class Grant_tables;
@@ -1032,7 +1608,7 @@ class User_table_tabular: public User_table
     return 0;
   }
 
-  privilege_t get_access() const override
+  access_t get_access() const override
   {
     privilege_t access(Grant_table_base::get_access());
     if ((num_fields() <= 13) && (access & CREATE_ACL))
@@ -1072,7 +1648,7 @@ class User_table_tabular: public User_table
       access|= DELETE_HISTORY_ACL;
 
     if (access & SUPER_ACL)
-      access|= GLOBAL_SUPER_ADDED_SINCE_USER_TABLE_ACLS;
+      access|= ALLOWED_BY_SUPER_BEFORE_101100 | ALLOWED_BY_SUPER_BEFORE_110000;
 
     /*
       The SHOW SLAVE HOSTS statement :
@@ -1088,11 +1664,16 @@ class User_table_tabular: public User_table
     if (access & REPL_SLAVE_ACL)
       access|= SLAVE_MONITOR_ACL;
 
-    return access & GLOBAL_ACLS;
+    if ((access & ALL_KNOWN_ACL_100304) == ALL_KNOWN_ACL_100304)
+      access|= SHOW_CREATE_ROUTINE_ACL;
+
+    return access_t(access & GLOBAL_ACLS);
   }
 
-  void set_access(const privilege_t rights, bool revoke) const override
+  void set_access(const privilege_t rights, bool revoke, bool is_deny) const override
   {
+    if (is_deny)
+      return; // not implemented for the old 'user' table
     ulonglong priv(SELECT_ACL);
     for (uint i= start_priv_columns; i < end_priv_columns; i++, priv <<= 1)
     {
@@ -1305,12 +1886,31 @@ class User_table_tabular: public User_table
     return 1;
   }
 
+  int update_deny_entry(ACL_PRIV_TYPE, const char *, const char *,
+                        const char *, privilege_t, bool,
+                        privilege_t &) const override
+  {
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0), "DENY with old mysql.user table");
+    return 1;
+  }
+
+  bool has_denies() const override { return false; }
+  deny_iter_t deny_entries(DENY_ENTRIES_FLAGS f = DENY_FLAGS_NONE) const override
+  {
+    return deny_iter_t();
+  }
+
+  int remove_all_deny_entries() const override
+  {
+    return 0;
+  }
+
   ~User_table_tabular() override = default;
  private:
   friend class Grant_tables;
 
   /* Only Grant_tables can instantiate this class. */
-  User_table_tabular() { min_columns= 13; /* As in 3.20.13 */ }
+  User_table_tabular() { min_columns= 13; /* As in 3.20.13 */ pk_parts= 2; }
 
   /* The user table is a bit different compared to the other Grant tables.
      Usually, we only add columns to the grant tables when adding functionality.
@@ -1340,42 +1940,11 @@ class User_table_tabular: public User_table
     {
       int password_length= password()->field_length /
                            password()->charset()->mbmaxlen;
-      if (password_length < SCRAMBLED_PASSWORD_CHAR_LENGTH_323)
-      {
-        sql_print_error("Fatal error: mysql.user table is damaged or in "
-                        "unsupported 3.20 format.");
-        return 1;
-      }
-
-      mysql_mutex_lock(&LOCK_global_system_variables);
       if (password_length < SCRAMBLED_PASSWORD_CHAR_LENGTH)
       {
-        if (opt_secure_auth)
-        {
-          mysql_mutex_unlock(&LOCK_global_system_variables);
-          sql_print_error("Fatal error: mysql.user table is in old format, "
-                          "but server started with --secure-auth option.");
-          return 1;
-        }
-        mysql_user_table_is_in_short_password_format= true;
-        if (global_system_variables.old_passwords)
-          mysql_mutex_unlock(&LOCK_global_system_variables);
-        else
-        {
-          extern sys_var *Sys_old_passwords_ptr;
-          Sys_old_passwords_ptr->value_origin= sys_var::AUTO;
-          global_system_variables.old_passwords= 1;
-          mysql_mutex_unlock(&LOCK_global_system_variables);
-          sql_print_warning("mysql.user table is not updated to new password format; "
-                            "Disabling new password usage until "
-                            "mysql_fix_privilege_tables is run");
-        }
-        m_table->in_use->variables.old_passwords= 1;
-      }
-      else
-      {
-        mysql_user_table_is_in_short_password_format= false;
-        mysql_mutex_unlock(&LOCK_global_system_variables);
+        sql_print_error("Fatal error: mysql.user table is damaged or in "
+                        "unsupported format.");
+        return 1;
       }
     }
     return 0;
@@ -1472,19 +2041,6 @@ class User_table_json: public User_table
     return 1;
   }
 
-  bool append_str_value(String *to, const LEX_CSTRING &str) const
-  {
-    to->append('"');
-    to->reserve(str.length*2);
-    int len= json_escape(system_charset_info, (uchar*)str.str, (uchar*)str.str + str.length,
-                         to->charset(), (uchar*)to->end(), (uchar*)to->end() + str.length*2);
-    if (len < 0)
-      return 1;
-    to->length(to->length() + len);
-    to->append('"');
-    return 0;
-  }
-
   bool set_auth(const ACL_USER &u) const override
   {
     size_t array_len;
@@ -1549,17 +2105,31 @@ class User_table_json: public User_table
   {
     sql_print_warning("'user' entry '%s@%s' "
                       "has a wrong 'access' value 0x%llx "
-                      "(allowed mask is 0x%llx, version_id=%lld)",
+                      "(allowed mask is 0x%llx, version_id is %llu)",
                       safe_str(get_user(current_thd->mem_root)),
                       safe_str(get_host(current_thd->mem_root)),
-                      access, mask, version_id);
+                      access, (ulonglong) mask, version_id);
   }
 
   privilege_t adjust_access(ulonglong version_id, ulonglong access) const
   {
     privilege_t mask= ALL_KNOWN_ACL_100304;
     ulonglong orig_access= access;
-    if (version_id >= 100509)
+    if (version_id < 110000)
+    {
+      if (access & SUPER_ACL)
+        access|= ALLOWED_BY_SUPER_BEFORE_110000;
+    }
+    if (version_id < 101100)
+    {
+      if (access & SUPER_ACL)
+        access|= ALLOWED_BY_SUPER_BEFORE_101100;
+    }
+    if (version_id >= 110300)
+    {
+      mask= ALL_KNOWN_ACL_110300;
+    }
+    else if (version_id >= 100509)
     {
       mask= ALL_KNOWN_ACL_100509;
     }
@@ -1575,26 +2145,6 @@ class User_table_json: public User_table
     else // 100501 or earlier
     {
       /*
-        Address changes in SUPER and REPLICATION SLAVE made in 10.5.2.
-        This also covers a special case: if the user had ALL PRIVILEGES before
-        the upgrade, it gets ALL PRIVILEGES after the upgrade.
-      */
-      if (access & SUPER_ACL)
-      {
-        if (access & REPL_SLAVE_ACL)
-        {
-          /*
-            The user could do both before the upgrade:
-            - set global variables       (because of SUPER_ACL)
-            - execute "SHOW SLAVE HOSTS" (because of REPL_SLAVE_ACL)
-            Grant all new privileges that were splitted from SUPER (in 10.5.2),
-            and REPLICATION MASTER ADMIN, so it still can do "SHOW SLAVE HOSTS".
-          */
-          access|= REPL_MASTER_ADMIN_ACL;
-        }
-        access|= GLOBAL_SUPER_ADDED_SINCE_USER_TABLE_ACLS;
-      }
-      /*
         REPLICATION_CLIENT(BINLOG_MONITOR_ACL) should allow SHOW SLAVE STATUS
         REPLICATION SLAVE should allow SHOW RELAYLOG EVENTS
       */
@@ -1607,10 +2157,15 @@ class User_table_json: public User_table
       print_warning_bad_access(version_id, mask, orig_access);
       return NO_ACL;
     }
+
+    // ALL PRIVILEGES always means ALL PRIVILEGES
+    if ((orig_access & mask) == mask)
+      access= ALL_KNOWN_ACL;
+
     return access & ALL_KNOWN_ACL;
   }
 
-  privilege_t get_access() const override
+  access_t get_access() const override
   {
     ulonglong version_id= (ulonglong) get_int_value("version_id");
     ulonglong access= (ulonglong) get_int_value("access");
@@ -1622,7 +2177,7 @@ class User_table_json: public User_table
             {"access":18446744073709551615}
     */
     if (access == (ulonglong) ~0)
-      return GLOBAL_ACLS;
+      return access_t(GLOBAL_ACLS);
 
     /*
       Reject obviously bad (negative and too large) version_id values.
@@ -1632,23 +2187,53 @@ class User_table_json: public User_table
         (version_id > 0 && version_id < 100400))
     {
       print_warning_bad_version_id(version_id);
-      return NO_ACL;
+      return access_t(NO_ACL);
     }
-    return adjust_access(version_id, access) & GLOBAL_ACLS;
+    access = adjust_access(version_id, access) & GLOBAL_ACLS;
+
+    privilege_t deny_bits(NO_ACL);
+    privilege_t deny_subtree(NO_ACL);
+    /* Calculate deny field, iterating over all json entres*/
+    for (const deny_data_t &e : deny_entries())
+    {
+      if (e.type == ACL_PRIV_TYPE::PRIV_TYPE_GLOBAL)
+        deny_bits=e.deny_bits;
+      else
+        deny_subtree|=e.deny_bits;
+    }
+    deny_bits= adjust_access(version_id, deny_bits) & GLOBAL_ACLS;
+    deny_subtree=  adjust_access(version_id,deny_subtree) & GLOBAL_ACLS;
+    return access_t((privilege_t)access,deny_bits,deny_subtree);
   }
 
-  void set_access(const privilege_t rights, bool revoke) const override
+  void set_access(const privilege_t rights, bool revoke, bool is_deny) const override
   {
-    privilege_t access= get_access();
-    if (revoke)
-      access&= ~rights;
-    else
-      access|= rights;
-    set_int_value("access", (longlong) (access & GLOBAL_ACLS));
+    if (!is_deny)
+    {
+      access_t acc= get_access();
+      longlong allow= acc.allow_bits();
+      if (revoke)
+        allow&= ~rights;
+      else
+        allow|= rights;
+      set_int_value("access", allow & (longlong) GLOBAL_ACLS);
+    }
+    else if (rights)
+    {
+      privilege_t out_privs;
+      /*
+       BUG: the result of update_deny_entry() is ignored.
+       The probability of the error is extremely low, but it can happen, that
+       tiny memory allocations in json handling fail.But it error is ignored
+       to match surrounding code (set_int_value() errors are ignored too),
+      */
+      update_deny_entry(ACL_PRIV_TYPE::PRIV_TYPE_GLOBAL, NULL,
+            NULL, NULL,  rights & GLOBAL_ACLS,  revoke, out_privs);
+    }
     set_int_value("version_id", (longlong) MYSQL_VERSION_ID);
   }
   const char *unsafe_str(const char *s) const
-  { return s[0] ? s : NULL; }
+  { return s ? (s[0] ? s : NULL) : NULL; }
 
   SSL_type get_ssl_type () const override
   { return (SSL_type)get_int_value("ssl_type"); }
@@ -1716,6 +2301,141 @@ class User_table_json: public User_table
   int set_password_expired (bool x) const override
   { return x ? set_password_last_changed(0) : 0; }
 
+  /**
+    Updates or creates, or removes an entry in the "denies" JSON array
+
+    If revoke is false, the entry will be added or matching entry updated to
+    include the specified privileges. If revoke is true, the v specified privileges
+    will be removed from the entry, and if no privileges
+    remain, the entry will be removed.
+
+    Rewrites existing JSON. New entries are appended to the end of array
+  */
+  int update_deny_entry(ACL_PRIV_TYPE type,
+                        const char *db, const char *table_or_routine,
+                        const char *column, privilege_t new_privs,
+                        bool revoke, privilege_t &out_privs) const override
+  {
+    deny_data_t target(type, db, table_or_routine, column, NO_ACL);
+
+    StringBuffer<JSON_SIZE> json(m_table->field[2]->charset());
+    if(json.append('['))
+      return 1;
+
+    bool found= false;
+    bool first_entry= true;
+    for (deny_data_t e : deny_entries())
+    {
+      if (target.matches(e))
+      {
+        found= true;
+        if (revoke)
+          e.deny_bits &= ~new_privs;
+        else
+          e.deny_bits |= new_privs;
+        out_privs= e.deny_bits;
+        if (out_privs == NO_ACL)
+          continue;  // drop entries that become empty
+      }
+
+      if (json.length() > 1 && json.append(','))
+        return 1;
+      first_entry= false;
+      StringBuffer<DENY_JSON_ENTRY_BUFSIZE> js(system_charset_info);
+      if (deny_entry_to_json(e, js))
+        return 1;
+      if (json.append(js.ptr(), js.length()))
+        return 1;
+    }
+
+    // If not found and not revoking, add new entry
+    if (!found)
+    {
+      if (revoke)
+      {
+        out_privs= NO_ACL;
+        return 0; // Nothing to revoke
+      }
+
+      out_privs= new_privs;
+
+      if (!first_entry && json.append(','))
+        return 1;
+
+      // Create entry with new privileges
+      deny_data_t new_entry= target;
+      new_entry.deny_bits= out_privs;
+      DBUG_ASSERT(new_entry.deny_bits);
+      StringBuffer<DENY_JSON_ENTRY_BUFSIZE> entry_json(system_charset_info);
+      if (deny_entry_to_json(new_entry, entry_json))
+        return 1;
+      if (json.append(entry_json.ptr(), entry_json.length()))
+        return 1;
+    }
+    if (json.append(']'))
+      return 1;
+
+    // Update the JSON field
+    if (set_value("denies", json.ptr(), json.length(), false) == JSV_BAD_JSON)
+      return 1;
+
+    return 0;
+  }
+
+  /**
+    Return an iterator over the "denies" JSON array for the current row.
+    Returns an empty iterator if the key is absent or unparseable.
+  */
+  bool has_denies() const override
+  {
+    size_t array_len;
+    const char *array_start;
+    if (get_value("denies", JSV_ARRAY, &array_start, &array_len))
+      return false;
+    const char *element;
+    int element_len;
+    if (json_get_array_item(array_start, array_start + array_len,
+                            INT_MAX, &element, &element_len) != JSV_NOTHING)
+      return false;
+    return element_len > 0;
+  }
+
+  deny_iter_t deny_entries(DENY_ENTRIES_FLAGS flags=DENY_FLAGS_NONE) const override
+  {
+    size_t array_len;
+    const char *array_start;
+
+    if (get_value("denies", JSV_ARRAY, &array_start, &array_len))
+      return deny_iter_t();
+
+    const char *element;
+    int element_len;
+
+    /* json_get_array_item with idx==INT_MAX returns the element count */
+    if (json_get_array_item(array_start, array_start + array_len,
+                            INT_MAX, &element, &element_len) != JSV_NOTHING)
+      return deny_iter_t();
+
+    return deny_iter_t(array_start, array_len, element_len,
+                        m_table->field[2]->charset(), m_table, flags);
+  }
+
+  int remove_all_deny_entries() const override
+  {
+    size_t array_len;
+    const char *array_start;
+    String str, *res= m_table->field[2]->val_str(&str);
+    if (!res || !res->length())
+      return 0;
+    if (get_value("denies", JSV_ARRAY, &array_start, &array_len))
+      return 0;
+    // I'd rather remove that key with value, but there is no  API for that
+    if (set_value("denies", STRING_WITH_LEN("[]"), false) == JSV_BAD_JSON)
+      return 1;
+    return 0;
+  }
+
+  User_table_json() { pk_parts= 2; }
   ~User_table_json() override = default;
  private:
   friend class Grant_tables;
@@ -1747,6 +2467,8 @@ class User_table_json: public User_table
     if (get_value(key, JSV_STRING, &value_start, &value_len))
       return "";
     char *ptr= (char*)my_safe_alloca(value_len);
+    if (!ptr)
+      return NULL;
     int len= json_unescape(m_table->field[2]->charset(),
                            (const uchar*)value_start,
                            (const uchar*)value_start + value_len,
@@ -1790,13 +2512,28 @@ class User_table_json: public User_table
     int value_len;
     const char *value_start;
     enum json_types value_type;
+    json_engine_t temp_je;
+    MEM_ROOT current_mem_root;
+
+    temp_je.killed_ptr= NULL;
+    init_alloc_root(PSI_INSTRUMENT_MEM, &current_mem_root,
+                    BLOCK_SIZE_JSON_DYN_ARRAY, 0, MYF(0));
+
+    mem_root_dynamic_array_init(&current_mem_root, PSI_INSTRUMENT_MEM,
+                                &temp_je.stack,
+                                sizeof(int), NULL,
+                                JSON_DEPTH_DEFAULT, JSON_DEPTH_INC, MYF(0));
+
     String str, *res= m_table->field[2]->val_str(&str);
     if (!res || !res->length())
       (res= &str)->set(STRING_WITH_LEN("{}"), m_table->field[2]->charset());
     value_type= json_get_object_key(res->ptr(), res->end(), key,
                                     &value_start, &value_len);
     if (value_type == JSV_BAD_JSON)
+    {
+      free_root(&current_mem_root, MYF(0));
       return value_type; // invalid
+    }
     StringBuffer<JSON_SIZE> json(res->charset());
     json.copy(res->ptr(), value_start - res->ptr(), res->charset());
     if (value_type == JSV_NOTHING)
@@ -1815,8 +2552,9 @@ class User_table_json: public User_table
     if (!value_type && string)
       json.append('"');
     json.append(value_start, res->end() - value_start);
-    DBUG_ASSERT(json_valid(json.ptr(), json.length(), json.charset()));
+    DBUG_ASSERT((json_valid(json.ptr(), json.length(), json.charset(), &temp_je)));
     m_table->field[2]->store(json.ptr(), json.length(), json.charset());
+    free_root(&current_mem_root, MYF(0));
     return value_type;
   }
   bool set_str_value(const char *key, const char *val, size_t vlen) const
@@ -1858,7 +2596,7 @@ class Db_table: public Grant_table_base
  private:
   friend class Grant_tables;
 
-  Db_table() { min_columns= 9; /* as in 3.20.13 */ }
+  Db_table() { min_columns= 9; /* as in 3.20.13 */ pk_parts= 3; }
 };
 
 class Tables_priv_table: public Grant_table_base
@@ -1876,7 +2614,7 @@ class Tables_priv_table: public Grant_table_base
  private:
   friend class Grant_tables;
 
-  Tables_priv_table() { min_columns= 8; /* as in 3.22.26a */ }
+  Tables_priv_table() { min_columns= 8; /* as in 3.22.26a */ pk_parts= 4; }
 };
 
 class Columns_priv_table: public Grant_table_base
@@ -1893,7 +2631,7 @@ class Columns_priv_table: public Grant_table_base
  private:
   friend class Grant_tables;
 
-  Columns_priv_table() { min_columns= 7; /* as in 3.22.26a */ }
+  Columns_priv_table() { min_columns= 7; /* as in 3.22.26a */ pk_parts= 5; }
 };
 
 class Host_table: public Grant_table_base
@@ -1905,7 +2643,7 @@ class Host_table: public Grant_table_base
  private:
   friend class Grant_tables;
 
-  Host_table() { min_columns= 8; /* as in 3.20.13 */ }
+  Host_table() { min_columns= 8; /* as in 3.20.13 */  pk_parts= 2;}
 };
 
 class Procs_priv_table: public Grant_table_base
@@ -1923,7 +2661,7 @@ class Procs_priv_table: public Grant_table_base
  private:
   friend class Grant_tables;
 
-  Procs_priv_table() { min_columns=8; }
+  Procs_priv_table() { min_columns=8; pk_parts= 5; }
 };
 
 class Proxies_priv_table: public Grant_table_base
@@ -1940,7 +2678,7 @@ class Proxies_priv_table: public Grant_table_base
  private:
   friend class Grant_tables;
 
-  Proxies_priv_table() { min_columns= 7; }
+  Proxies_priv_table() { min_columns= 7; pk_parts= 4; }
 };
 
 class Roles_mapping_table: public Grant_table_base
@@ -1954,7 +2692,7 @@ class Roles_mapping_table: public Grant_table_base
  private:
   friend class Grant_tables;
 
-  Roles_mapping_table() { min_columns= 4; }
+  Roles_mapping_table() { min_columns= 4; pk_parts= 3; }
 };
 
 /**
@@ -2013,24 +2751,17 @@ class Grant_tables
   {
     DBUG_ENTER("Grant_tables::open_and_lock");
 
-    TABLE_LIST *first= nullptr, *tables=
-      static_cast<TABLE_LIST*>(my_malloc(PSI_NOT_INSTRUMENTED,
-                                         (USER_TABLE + 1) * sizeof *tables,
-                                         MYF(MY_WME)));
+    TABLE_LIST *first= nullptr,
+               *tables= thd->calloc<TABLE_LIST>(USER_TABLE + 1);
     int res= -1;
+    uint counter;
 
     if (!tables)
-    {
-    func_exit:
-      my_free(tables);
       DBUG_RETURN(res);
-    }
-
 
     if (build_table_list(thd, &first, which_tables, lock_type, tables))
       goto func_exit;
 
-    uint counter;
     res= really_open(thd, first, &counter);
 
     /* if User_table_json wasn't found, let's try User_table_tabular */
@@ -2059,23 +2790,29 @@ class Grant_tables
     if (res)
       goto func_exit;
 
-    if (lock_tables(thd, first, counter,
-                    MYSQL_LOCK_IGNORE_TIMEOUT |
+    if (lock_tables(thd, first, counter, MYSQL_LOCK_IGNORE_TIMEOUT |
                     MYSQL_OPEN_IGNORE_LOGGING_FORMAT))
     {
       res= -1;
+      close_mysql_tables(thd);
       goto func_exit;
     }
 
-    p_user_table->set_table(tables[USER_TABLE].table);
-    m_db_table.set_table(tables[DB_TABLE].table);
-    m_tables_priv_table.set_table(tables[TABLES_PRIV_TABLE].table);
-    m_columns_priv_table.set_table(tables[COLUMNS_PRIV_TABLE].table);
-    m_host_table.set_table(tables[HOST_TABLE].table);
-    m_procs_priv_table.set_table(tables[PROCS_PRIV_TABLE].table);
-    m_proxies_priv_table.set_table(tables[PROXIES_PRIV_TABLE].table);
-    m_roles_mapping_table.set_table(tables[ROLES_MAPPING_TABLE].table);
-    goto func_exit;
+    if (p_user_table->set_table(tables[USER_TABLE].table)                ||
+        m_db_table.set_table(tables[DB_TABLE].table)                     ||
+        m_tables_priv_table.set_table(tables[TABLES_PRIV_TABLE].table)   ||
+        m_columns_priv_table.set_table(tables[COLUMNS_PRIV_TABLE].table) ||
+        m_host_table.set_table(tables[HOST_TABLE].table)                 ||
+        m_procs_priv_table.set_table(tables[PROCS_PRIV_TABLE].table)     ||
+        m_proxies_priv_table.set_table(tables[PROXIES_PRIV_TABLE].table) ||
+        m_roles_mapping_table.set_table(tables[ROLES_MAPPING_TABLE].table))
+    {
+      res= -1;
+      close_mysql_tables(thd);
+    }
+
+func_exit:
+    DBUG_RETURN(res);
   }
 
   inline const User_table& user_table() const
@@ -2210,7 +2947,7 @@ enum enum_acl_lists
   ROLES_MAPPINGS_HASH
 };
 
-ACL_ROLE::ACL_ROLE(ACL_USER *user, MEM_ROOT *root)
+ACL_ROLE::ACL_ROLE(ACL_USER *user)
  :
   /* set initial role access the same as the table row privileges */
   initial_role_access(user->access),
@@ -2222,25 +2959,49 @@ ACL_ROLE::ACL_ROLE(ACL_USER *user, MEM_ROOT *root)
   flags= IS_ROLE;
 }
 
-ACL_ROLE::ACL_ROLE(const char * rolename, privilege_t privileges,
-                   MEM_ROOT *root) :
-  initial_role_access(privileges), counter(0)
+ACL_ROLE::ACL_ROLE(const char *rolename, const access_t &privileges, MEM_ROOT *root)
+  : initial_role_access(privileges), counter(0)
 {
   this->access= initial_role_access;
-  this->user.str= safe_strdup_root(root, rolename);
-  this->user.length= strlen(rolename);
+  if (is_public(rolename))
+    this->user= public_name;
+  else
+  {
+    this->user.str= safe_strdup_root(root, rolename);
+    this->user.length= strlen(rolename);
+  }
   bzero(&parent_grantee, sizeof(parent_grantee));
   flags= IS_ROLE;
 }
 
-
-static bool is_invalid_role_name(const char *str)
+enum role_name_check_result
 {
-  if (*str && strcasecmp(str, "PUBLIC") && strcasecmp(str, "NONE"))
-    return false;
+  ROLE_NAME_OK= 0,
+  ROLE_NAME_PUBLIC,
+  ROLE_NAME_INVALID
+};
 
-  my_error(ER_INVALID_ROLE, MYF(0), str);
-  return true;
+static role_name_check_result check_role_name(LEX_CSTRING *str,
+                                              bool public_is_ok)
+{
+  if (str->length)
+  {
+    if (str->length == public_name.length &&
+        strcasecmp(str->str, public_name.str) == 0)
+    {
+      *str= public_name;
+      if (public_is_ok)
+        return ROLE_NAME_PUBLIC;
+      else
+        goto error;
+    }
+    if (str->length != none.length || strcasecmp(str->str, none.str) != 0)
+      return ROLE_NAME_OK;
+  }
+
+error:
+  my_error(ER_INVALID_ROLE, MYF(0), str->str);
+  return ROLE_NAME_INVALID;
 }
 
 
@@ -2268,14 +3029,14 @@ static bool has_validation_plugins()
                         MariaDB_PASSWORD_VALIDATION_PLUGIN, NULL);
 }
 
-struct validation_data { const LEX_CSTRING *user, *password; };
+struct validation_data { const LEX_CSTRING *user, *password, *host; };
 
 static my_bool do_validate(THD *, plugin_ref plugin, void *arg)
 {
   struct validation_data *data= (struct validation_data *)arg;
   struct st_mariadb_password_validation *handler=
     (st_mariadb_password_validation *)plugin_decl(plugin)->info;
-  if (handler->validate_password(data->user, data->password))
+  if (handler->validate_password(data->user, data->password, data->host))
   {
     my_error(ER_NOT_VALID_PASSWORD, MYF(0), plugin_ref_to_int(plugin)->name.str);
     return true;
@@ -2285,12 +3046,14 @@ static my_bool do_validate(THD *, plugin_ref plugin, void *arg)
 
 
 static bool validate_password(THD *thd, const LEX_CSTRING &user,
+                              const LEX_CSTRING &host,
                               const LEX_CSTRING &pwtext, bool has_hash)
 {
   if (pwtext.length || !has_hash)
   {
     struct validation_data data= { &user,
-                                   pwtext.str ? &pwtext : &empty_clex_str };
+                                   pwtext.str ? &pwtext : &empty_clex_str,
+                                   &host };
     if (plugin_foreach(NULL, do_validate,
                        MariaDB_PASSWORD_VALIDATION_PLUGIN, &data))
     {
@@ -2319,8 +3082,7 @@ static int set_user_salt(ACL_USER::AUTH *auth, plugin_ref plugin)
 
   mysql_mutex_assert_owner(&acl_cache->lock);
 
-  if (info->interface_version >= 0x0202 && info->preprocess_hash &&
-      auth->auth_string.length)
+  if (info->interface_version >= 0x0202 && info->preprocess_hash)
   {
     uchar buf[MAX_SCRAMBLE_LENGTH];
     size_t len= sizeof(buf);
@@ -2346,6 +3108,7 @@ static int set_user_salt(ACL_USER::AUTH *auth, plugin_ref plugin)
   not loaded, if the auth_string is invalid, if the password is not applicable
 */
 static int set_user_auth(THD *thd, const LEX_CSTRING &user,
+                         const LEX_CSTRING &host,
                          ACL_USER::AUTH *auth, const LEX_CSTRING &pwtext)
 {
   const char *plugin_name= auth->plugin.str;
@@ -2378,12 +3141,13 @@ static int set_user_auth(THD *thd, const LEX_CSTRING &user,
   }
 
   if (info->hash_password &&
-      validate_password(thd, user, pwtext, auth->auth_string.length))
+      validate_password(thd, user, host, pwtext, auth->auth_string.length))
   {
     res= ER_NOT_VALID_PASSWORD;
     goto end;
   }
-  if (pwtext.length)
+
+  if (!auth->auth_string.length)
   {
     if (info->hash_password)
     {
@@ -2398,7 +3162,7 @@ static int set_user_auth(THD *thd, const LEX_CSTRING &user,
       auth->auth_string.str= (char*)memdup_root(&acl_memroot, buf, len+1);
       auth->auth_string.length= len;
     }
-    else
+    else if (pwtext.length)
     {
       res= ER_SET_PASSWORD_AUTH_PLUGIN;
       goto end;
@@ -2452,7 +3216,7 @@ static bool set_user_salt_if_needed(ACL_USER *user_copy, int curr_auth,
     return 1;
   }
 
-  ACL_USER *user= find_user_exact(user_copy->host.hostname, user_copy->user.str);
+  ACL_USER *user= find_user_exact(user_copy->hostname(), user_copy->user);
   // make sure the user wasn't altered or dropped meanwhile
   if (user)
   {
@@ -2481,10 +3245,10 @@ static bool set_user_salt_if_needed(ACL_USER *user_copy, int curr_auth,
 */
 static bool fix_user_plugin_ptr(ACL_USER::AUTH *auth)
 {
-  if (lex_string_eq(&auth->plugin, &native_password_plugin_name))
+  if (native_password_plugin_name.streq(auth->plugin))
     auth->plugin= native_password_plugin_name;
   else
-  if (lex_string_eq(&auth->plugin, &old_password_plugin_name))
+  if (old_password_plugin_name.streq(auth->plugin))
     auth->plugin= old_password_plugin_name;
   else
     return true;
@@ -2552,6 +3316,8 @@ bool acl_init(bool dont_read_acl_tables)
   if (!(thd=new THD(0)))
     DBUG_RETURN(1); /* purecov: inspected */
   thd->store_globals();
+  thd->set_query_inner((char*) STRING_WITH_LEN("intern:acl_init"),
+                       default_charset_info);
   /*
     It is safe to call acl_reload() since acl_* arrays and hashes which
     will be freed there are global static objects and thus are initialized
@@ -2569,6 +3335,50 @@ static void push_new_user(const ACL_USER &user)
       (user.host.hostname[0] == wild_many && !user.host.hostname[1]))
     allow_all_hosts=1;                  // Anyone can connect
 }
+
+
+/**
+  Make a database name on mem_root from a String,
+  apply lower-case conversion if lower_case_table_names says so.
+  Perform database name length limit validation.
+
+  @param thd      - the THD, to get the warning text from
+  @param mem_root - allocate the result on this memory root
+  @param dbstr    - the String, e.g. with Field::val_str() result
+
+  @return         - {NULL,0} in case of EOM or a bad database name,
+                    or a good database name otherwise.
+*/
+static LEX_STRING make_and_check_db_name(MEM_ROOT *mem_root,
+                                         const String &dbstr)
+{
+  LEX_STRING dbls= lower_case_table_names ?
+                   lex_string_casedn_root(mem_root, files_charset_info,
+                                          dbstr.ptr(), dbstr.length()) :
+                   lex_string_strmake_root(mem_root,
+                                           dbstr.ptr(), dbstr.length());
+  if (!dbls.str)
+    return LEX_STRING{NULL, 0}; // EOM
+  if (dbls.length > SAFE_NAME_LEN)
+  {
+    sql_print_warning(ER_DEFAULT(ER_WRONG_DB_NAME), dbls.str);
+    return LEX_STRING{NULL, 0}; // Bad name
+  }
+  return dbls; // Good name
+}
+
+static ACL_USER_BASE *find_acl_user_base(const LEX_CSTRING &user,
+                                         const LEX_CSTRING &host);
+
+/*
+  Set to true by acl_load() when at least one deny entry is found in
+  mysql.global_priv, and reset to false at the start of every acl_load()
+  user-row scan.  Consumed by grant_load(): when false, the extra
+  user-table scan that applies deny entries to the table/column/routine
+  grant caches is skipped entirely, saving a full table scan on the
+  common case.
+*/
+static bool user_table_has_denies;
 
 
 /*
@@ -2590,12 +3400,9 @@ static void push_new_user(const ACL_USER &user)
 static bool acl_load(THD *thd, const Grant_tables& tables)
 {
   READ_RECORD read_record_info;
-  char tmp_name[SAFE_NAME_LEN+1];
   DBUG_ENTER("acl_load");
 
   SCOPE_CLEAR(thd->variables.sql_mode, MODE_PAD_CHAR_TO_FULL_LENGTH);
-
-  grant_version++; /* Privileges updated */
 
   const Host_table& host_table= tables.host_table();
   init_sql_alloc(key_memory_acl_mem, &acl_memroot, ACL_ALLOC_BLOCK_SIZE, 0, MYF(0));
@@ -2607,31 +3414,28 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
     {
       ACL_HOST host;
       update_hostname(&host.host, get_field(&acl_memroot, host_table.host()));
-      host.db= get_field(&acl_memroot, host_table.db());
-      if (lower_case_table_names && host.db)
+      StringBuffer<SAFE_NAME_LEN> dbstr;
+      host_table.db()->val_str(&dbstr);
+      if (dbstr.length())
       {
+        const LEX_STRING dbls= make_and_check_db_name(&acl_memroot, dbstr);
+        if (!(host.db= dbls.str))
+          continue; // EOM or a bad database name
         /*
-          convert db to lower case and give a warning if the db wasn't
-          already in lower case
+          Issue a warning if lower case conversion happened
+          and it changed the database name.
         */
-        char *end = strnmov(tmp_name, host.db, sizeof(tmp_name));
-        if (end >= tmp_name + sizeof(tmp_name))
-        {
-          sql_print_warning(ER_THD(thd, ER_WRONG_DB_NAME), host.db);
-          continue;
-        }
-        my_casedn_str(files_charset_info, host.db);
-        if (strcmp(host.db, tmp_name) != 0)
+        if (lower_case_table_names && cmp(dbls, dbstr.to_lex_cstring()))
           sql_print_warning("'host' entry '%s|%s' had database in mixed "
                             "case that has been forced to lowercase because "
                             "lower_case_table_names is set. It will not be "
                             "possible to remove this privilege using REVOKE.",
                             host.host.hostname, host.db);
       }
-      else if (!host.db)
+      else
         host.db= const_cast<char*>(host_not_specified.str);
-      host.access= host_table.get_access();
-      host.access= fix_rights_for_db(host.access);
+      /* There are no "deny" possible for the hosts*/
+      host.access= access_t(fix_rights_for_db(host_table.get_access()));
       host.sort= get_magic_sort("hd", host.host.hostname, host.db);
       if (opt_skip_name_resolve &&
           hostname_requires_resolving(host.host.hostname))
@@ -2641,11 +3445,20 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
                          host.host.hostname, host.db);
         continue;
       }
+      if (!valid_host_mask(host.host.hostname))
+      {
+        char entry[HOSTNAME_LENGTH + NAME_LEN + 2];
+        my_snprintf(entry, sizeof(entry), "%s|%s", host.host.hostname,
+                    safe_str(host.db));
+        sql_print_warning(ER_DEFAULT(ER_ACL_ENTRY_IGNORED_BAD_HOST_MASK),
+                          "host", entry);
+        continue;
+      }
 #ifndef TO_BE_REMOVED
       if (host_table.num_fields() == 8)
       {						// Without grant
         if (host.access & CREATE_ACL)
-          host.access|=REFERENCES_ACL | INDEX_ACL | ALTER_ACL | CREATE_TMP_ACL;
+          host.access.force_allow(REFERENCES_ACL | INDEX_ACL | ALTER_ACL | CREATE_TMP_ACL);
       }
 #endif
       (void) push_dynamic(&acl_hosts,(uchar*) &host);
@@ -2661,6 +3474,7 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
     DBUG_RETURN(true);
 
   allow_all_hosts=0;
+  user_table_has_denies= false;
   while (!(read_record_info.read_record()))
   {
     ACL_USER user;
@@ -2673,6 +3487,10 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
     is_role= user_table.get_is_role();
 
     user.access= user_table.get_access();
+
+    /* set user_table_has_denies for later loading in load_grant() */
+    if (!user_table_has_denies && user_table.has_denies())
+      user_table_has_denies= true;
 
     user.sort= get_magic_sort("hu", user.host.hostname, user.user.str);
     user.hostname_length= safe_strlen(user.host.hostname);
@@ -2688,16 +3506,20 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
 
     if (is_role)
     {
-      if (is_invalid_role_name(username))
+      role_name_check_result result= check_role_name(&user.user, true);
+      if (result == ROLE_NAME_INVALID)
       {
         thd->clear_error(); // the warning is still issued
         continue;
       }
 
-      ACL_ROLE *entry= new (&acl_memroot) ACL_ROLE(&user, &acl_memroot);
+      ACL_ROLE *entry= new (&acl_memroot) ACL_ROLE(&user);
       entry->role_grants = user.role_grants;
       my_init_dynamic_array(key_memory_acl_mem, &entry->parent_grantee,
                             sizeof(ACL_USER_BASE *), 0, 8, MYF(0));
+      if (result == ROLE_NAME_PUBLIC)
+        acl_public= entry;
+
       my_hash_insert(&acl_roles, (uchar *)entry);
 
       continue;
@@ -2710,6 +3532,17 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
         sql_print_warning("'user' entry '%s@%s' "
                           "ignored in --skip-name-resolve mode.", user.user.str,
                           safe_str(user.host.hostname));
+        continue;
+      }
+
+      /* Skipped rows stay in the table, so DROP and RENAME USER still work */
+      if (!valid_host_mask(user.host.hostname))
+      {
+        char entry[USERNAME_LENGTH + HOSTNAME_LENGTH + 2];
+        my_snprintf(entry, sizeof(entry), "%s@%s", user.user.str,
+                    safe_str(user.host.hostname));
+        sql_print_warning(ER_DEFAULT(ER_ACL_ENTRY_IGNORED_BAD_HOST_MASK),
+                          "user", entry);
         continue;
       }
 
@@ -2751,18 +3584,35 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
   while (!(read_record_info.read_record()))
   {
     ACL_DB db;
-    char *db_name;
     db.user=safe_str(get_field(&acl_memroot, db_table.user()));
     const char *hostname= get_field(&acl_memroot, db_table.host());
-    if (!hostname && find_acl_role(db.user))
+    if (!hostname && find_acl_role(Lex_cstring_strlen(db.user), true))
       hostname= "";
     update_hostname(&db.host, hostname);
-    db.db= db_name= get_field(&acl_memroot, db_table.db());
-    if (!db.db)
+
+    StringBuffer<SAFE_NAME_LEN> dbstr;
+    db_table.db()->val_str(&dbstr);
+    if (!dbstr.length())
     {
       sql_print_warning("Found an entry in the 'db' table with empty database name; Skipped");
       continue;
     }
+    const LEX_STRING dbls= make_and_check_db_name(&acl_memroot, dbstr);
+    if (!(db.db= dbls.str)) // EOM or a bad database name
+      continue;
+    /*
+      Issue a warning if lower case conversion happened
+      and it changed the database name.
+    */
+    if (lower_case_table_names && cmp(dbls, dbstr.to_lex_cstring()))
+    {
+      sql_print_warning("'db' entry '%s %s@%s' had database in mixed "
+                        "case that has been forced to lowercase because "
+                        "lower_case_table_names is set. It will not be "
+                        "possible to remove this privilege using REVOKE.",
+                        db.db, db.user, safe_str(db.host.hostname));
+    }
+
     if (opt_skip_name_resolve && hostname_requires_resolving(db.host.hostname))
     {
       sql_print_warning("'db' entry '%s %s@%s' "
@@ -2770,39 +3620,28 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
 		        db.db, db.user, safe_str(db.host.hostname));
       continue;
     }
-    db.access= db_table.get_access();
-    db.access=fix_rights_for_db(db.access);
-    db.initial_access= db.access;
-    if (lower_case_table_names)
+    if (!valid_host_mask(db.host.hostname))
     {
-      /*
-        convert db to lower case and give a warning if the db wasn't
-        already in lower case
-      */
-      char *end = strnmov(tmp_name, db.db, sizeof(tmp_name));
-      if (end >= tmp_name + sizeof(tmp_name))
-      {
-        sql_print_warning(ER_THD(thd, ER_WRONG_DB_NAME), db.db);
-        continue;
-      }
-      my_casedn_str(files_charset_info, db_name);
-      if (strcmp(db_name, tmp_name) != 0)
-      {
-        sql_print_warning("'db' entry '%s %s@%s' had database in mixed "
-                          "case that has been forced to lowercase because "
-                          "lower_case_table_names is set. It will not be "
-                          "possible to remove this privilege using REVOKE.",
-		          db.db, db.user, safe_str(db.host.hostname));
-      }
+      char entry[NAME_LEN + USERNAME_LENGTH + HOSTNAME_LENGTH + 3];
+      my_snprintf(entry, sizeof(entry), "%s %s@%s", db.db,
+                  db.user, safe_str(db.host.hostname));
+      sql_print_warning(ER_DEFAULT(ER_ACL_ENTRY_IGNORED_BAD_HOST_MASK),
+                        "db", entry);
+      continue;
     }
+    db.access= access_t(fix_rights_for_db(db_table.get_access()));
+    db.initial_access= db.access;
     db.sort=get_magic_sort("hdu", db.host.hostname, db.db, db.user);
 #ifndef TO_BE_REMOVED
     if (db_table.num_fields() <=  9)
     {						// Without grant
       if (db.access & CREATE_ACL)
-	db.access|=REFERENCES_ACL | INDEX_ACL | ALTER_ACL;
+	db.access.force_allow(REFERENCES_ACL | INDEX_ACL | ALTER_ACL);
     }
 #endif
+    if (db_table.num_fields() <= 23)
+      if ((db.access.allow_bits() | SHOW_CREATE_ROUTINE_ACL | GRANT_ACL) == DB_ACLS)
+        db.access.force_allow(SHOW_CREATE_ROUTINE_ACL);
     acl_dbs.push(db);
   }
   end_read_record(&read_record_info);
@@ -2845,14 +3684,24 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
     init_alloc_root(key_memory_acl_mem, &temp_root, ACL_ALLOC_BLOCK_SIZE, 0, MYF(0));
     while (!(read_record_info.read_record()))
     {
-      char *hostname= safe_str(get_field(&temp_root, roles_mapping_table.host()));
-      char *username= safe_str(get_field(&temp_root, roles_mapping_table.user()));
-      char *rolename= safe_str(get_field(&temp_root, roles_mapping_table.role()));
+      /*
+        acl_find_user_by_name() called later in this code block (through other
+        functions) needs a 0-terminated string. So does sql_print_error().
+        Let's use Field::val_lex_string_strmake() to have 0-terminated copies
+        of field values.
+      */
+      const Lex_cstring hostname(roles_mapping_table.host()->
+                                   val_lex_string_strmake(&temp_root));
+      const Lex_cstring username(roles_mapping_table.user()->
+                                   val_lex_string_strmake(&temp_root));
+      const Lex_cstring rolename(roles_mapping_table.role()->
+                                   val_lex_string_strmake(&temp_root));
+
       bool with_grant_option= get_YN_as_bool(roles_mapping_table.admin_option());
 
       if (add_role_user_mapping(username, hostname, rolename)) {
         sql_print_error("Invalid roles_mapping table entry user:'%s@%s', rolename:'%s'",
-                        username, hostname, rolename);
+                        username.str, hostname.str, rolename.str);
         continue;
       }
 
@@ -2875,6 +3724,10 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
 
   init_check_host();
 
+  if (thd->killed)
+    DBUG_RETURN(TRUE);
+
+  grant_version++;              // Privileges updated
   thd->bootstrap= !initialized; // keep FLUSH PRIVILEGES connection special
   initialized=1;
   DBUG_RETURN(FALSE);
@@ -2884,6 +3737,7 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
 void acl_free(bool end)
 {
   my_hash_free(&acl_roles);
+  acl_public= NULL;
   free_root(&acl_memroot,MYF(0));
   delete_dynamic(&acl_hosts);
   delete_dynamic_with_callback(&acl_users, free_acl_user);
@@ -2928,9 +3782,11 @@ bool acl_reload(THD *thd)
   DYNAMIC_ARRAY old_acl_hosts, old_acl_users, old_acl_proxy_users;
   Dynamic_array<ACL_DB> old_acl_dbs(PSI_INSTRUMENT_MEM, 0, 0);
   HASH old_acl_roles, old_acl_roles_mappings;
+  ACL_ROLE *old_acl_public;
   MEM_ROOT old_mem;
   int result;
   DBUG_ENTER("acl_reload");
+
 
   Grant_tables tables;
   /*
@@ -2959,6 +3815,7 @@ bool acl_reload(THD *thd)
   old_acl_hosts= acl_hosts;
   old_acl_users= acl_users;
   old_acl_roles= acl_roles;
+  old_acl_public= acl_public;
   old_acl_roles_mappings= acl_roles_mappings;
   old_acl_proxy_users= acl_proxy_users;
   old_acl_dbs= acl_dbs;
@@ -2974,6 +3831,7 @@ bool acl_reload(THD *thd)
   old_mem= acl_memroot;
   delete_dynamic(&acl_wild_hosts);
   my_hash_free(&acl_check_hosts);
+  acl_public= NULL;
 
   if ((result= acl_load(thd, tables)))
   {					// Error. Revert to old list
@@ -2982,6 +3840,7 @@ bool acl_reload(THD *thd)
     acl_hosts= old_acl_hosts;
     acl_users= old_acl_users;
     acl_roles= old_acl_roles;
+    acl_public= old_acl_public;
     acl_roles_mappings= old_acl_roles_mappings;
     acl_proxy_users= old_acl_proxy_users;
     acl_dbs= old_acl_dbs;
@@ -3032,7 +3891,7 @@ static privilege_t get_access(TABLE *form, uint fieldnr, uint *next_field)
 
   for (pos=form->field+fieldnr, bit=1;
        *pos && (*pos)->real_type() == MYSQL_TYPE_ENUM &&
-	 ((Field_enum*) (*pos))->typelib->count == 2 ;
+         ((Field_enum*) (*pos))->typelib()->count == 2 ;
        pos++, fieldnr++, bit<<=1)
   {
     if (get_YN_as_bool(*pos))
@@ -3225,20 +4084,21 @@ static ACL_DB *acl_db_find(const char *db, const char *user, const char *host, c
     TRUE   Error
 */
 
-bool acl_getroot(Security_context *sctx, const char *user, const char *host,
-                 const char *ip, const char *db)
+bool acl_getroot(Security_context *sctx,
+                 const LEX_CSTRING &user, const LEX_CSTRING &host,
+                 const LEX_CSTRING &ip, const LEX_CSTRING &db)
 {
   int res= 1;
   ACL_USER *acl_user= 0;
   DBUG_ENTER("acl_getroot");
 
   DBUG_PRINT("enter", ("Host: '%s', Ip: '%s', User: '%s', db: '%s'",
-                       host, ip, user, db));
+                       host.str, ip.str, user.str, db.str));
   sctx->init();
-  sctx->user= *user ? user : NULL;
-  sctx->host= host;
-  sctx->ip= ip;
-  sctx->host_or_ip= host ? host : (safe_str(ip));
+  sctx->user= *user.str ? user.str : NULL;
+  sctx->host= host.str;
+  sctx->ip= ip.str;
+  sctx->host_or_ip= host.str ? host.str : (safe_str(ip.str));
 
   if (!initialized)
   {
@@ -3251,21 +4111,21 @@ bool acl_getroot(Security_context *sctx, const char *user, const char *host,
 
   mysql_mutex_lock(&acl_cache->lock);
 
-  sctx->db_access= NO_ACL;
+  sctx->db_access= access_t(NO_ACL);
 
-  if (host[0]) // User, not Role
+  if (host.str[0]) // User, not Role
   {
     acl_user= find_user_wild(host, user, ip);
 
     if (acl_user)
     {
       res= 0;
-      if (ACL_DB *acl_db= acl_db_find(db, user, host, ip, FALSE))
+      if (ACL_DB *acl_db= acl_db_find(db.str, user.str, host.str, ip.str, FALSE))
         sctx->db_access= acl_db->access;
 
       sctx->master_access= acl_user->access;
 
-      strmake_buf(sctx->priv_user, user);
+      strmake_buf(sctx->priv_user, user.str);
 
       if (acl_user->host.hostname)
         strmake_buf(sctx->priv_host, acl_user->host.hostname);
@@ -3273,17 +4133,25 @@ bool acl_getroot(Security_context *sctx, const char *user, const char *host,
   }
   else // Role, not User
   {
-    ACL_ROLE *acl_role= find_acl_role(user);
+    ACL_ROLE *acl_role= find_acl_role(user, false);
     if (acl_role)
     {
       res= 0;
-      if (ACL_DB *acl_db= acl_db_find(db, user, "", "", FALSE))
+      if (ACL_DB *acl_db= acl_db_find(db.str, user.str, "", "", FALSE))
         sctx->db_access = acl_db->access;
 
       sctx->master_access= acl_role->access;
 
-      strmake_buf(sctx->priv_role, user);
+      strmake_buf(sctx->priv_role, user.str);
     }
+  }
+
+  if (acl_public)
+  {
+    if (ACL_DB *acl_db= acl_db_find(db.str, public_name.str, "", "", FALSE))
+      sctx->db_access.merge_same_level(acl_db->access);
+
+    sctx->master_access.merge_same_level(acl_public->access);
   }
 
   mysql_mutex_unlock(&acl_cache->lock);
@@ -3314,9 +4182,12 @@ static ACL_USER *find_user_or_anon(const char *host, const char *user, const cha
 }
 
 
-static int check_user_can_set_role(THD *thd, const char *user,
-                                   const char *host, const char *ip,
-                                   const char *rolename, privilege_t *access)
+static int check_user_can_set_role(THD *thd,
+                                   const LEX_CSTRING &user,
+                                   const LEX_CSTRING &host,
+                                   const LEX_CSTRING &ip,
+                                   const LEX_CSTRING &rolename,
+                                   access_t *access)
 {
   ACL_ROLE *role;
   ACL_USER_BASE *acl_user_base;
@@ -3327,7 +4198,7 @@ static int check_user_can_set_role(THD *thd, const char *user,
   /* clear role privileges */
   mysql_mutex_lock(&acl_cache->lock);
 
-  if (!strcasecmp(rolename, "NONE"))
+  if (!strcasecmp(rolename.str, none.str))
   {
     /* have to clear the privileges */
     /* get the current user */
@@ -3340,7 +4211,7 @@ static int check_user_can_set_role(THD *thd, const char *user,
     goto end;
   }
 
-  role= find_acl_role(rolename);
+  role= find_acl_role(rolename, false);
 
   /* According to SQL standard, the same error message must be presented */
   if (role == NULL)
@@ -3356,7 +4227,7 @@ static int check_user_can_set_role(THD *thd, const char *user,
       continue;
 
     acl_user= (ACL_USER *)acl_user_base;
-    if (acl_user->wild_eq(user, host, ip))
+    if (acl_user->wild_eq(user.str, host.str, ip.str))
     {
       is_granted= TRUE;
       break;
@@ -3371,11 +4242,12 @@ static int check_user_can_set_role(THD *thd, const char *user,
   }
 
   if (access)
-  {
-    *access = acl_user->access | role->access;
-  }
+    *access = merge_same_level(acl_user->access, role->access);
 
 end:
+  if (acl_public && access)
+    access->merge_same_level(acl_public->access);
+
   mysql_mutex_unlock(&acl_cache->lock);
 
   /* We present different error messages depending if the user has sufficient
@@ -3387,15 +4259,14 @@ end:
       break;
     case ER_INVALID_ROLE:
       /* Role doesn't exist at all */
-      my_error(ER_INVALID_ROLE, MYF(0), rolename);
+      my_error(ER_INVALID_ROLE, MYF(0), rolename.str);
       break;
     case 1:
       LEX_CSTRING role_lex;
       /* First, check if current user can see mysql database. */
       bool read_access= !check_access(thd, SELECT_ACL, "mysql", NULL, NULL, 1, 1);
 
-      role_lex.str= rolename;
-      role_lex.length= strlen(rolename);
+      role_lex= rolename;
       mysql_mutex_lock(&acl_cache->lock);
       ACL_USER *cur_user= find_user_or_anon(thd->security_ctx->priv_host,
                                             thd->security_ctx->priv_user,
@@ -3413,19 +4284,19 @@ end:
            is used. In that situation host can be NULL and current user is always
            target user, so printing `priv_user@priv_host` is not incorrect.
          */
-        if (!host)
-          my_printf_error(ER_INVALID_ROLE, "User %`s@%`s has not been granted role %`s",
+        if (!host.str)
+          my_printf_error(ER_INVALID_ROLE, "User %sQ@%sQ has not been granted role %sQ",
                           MYF(0), thd->security_ctx->priv_user,
-                          thd->security_ctx->priv_host, rolename);
+                          thd->security_ctx->priv_host, rolename.str);
         else
           /* Role is not granted but current user can see the role */
-          my_printf_error(ER_INVALID_ROLE, "User %`s@%`s has not been granted role %`s",
-                          MYF(0), user, host, rolename);
+          my_printf_error(ER_INVALID_ROLE, "User %sQ@%sQ has not been granted role %sQ",
+                          MYF(0), user.str, host.str, rolename.str);
       }
       else
       {
         /* Role is not granted and current user cannot see the role */
-        my_error(ER_INVALID_ROLE, MYF(0), rolename);
+        my_error(ER_INVALID_ROLE, MYF(0), rolename.str);
       }
       mysql_mutex_unlock(&acl_cache->lock);
       break;
@@ -3435,7 +4306,9 @@ end:
 }
 
 
-int acl_check_setrole(THD *thd, const char *rolename, privilege_t *access)
+int acl_check_setrole(THD *thd,
+                      const LEX_CSTRING &rolename,
+                      access_t *access)
 {
   if (!initialized)
   {
@@ -3443,30 +4316,31 @@ int acl_check_setrole(THD *thd, const char *rolename, privilege_t *access)
     return 1;
   }
 
-  return check_user_can_set_role(thd, thd->security_ctx->priv_user,
-           thd->security_ctx->host, thd->security_ctx->ip, rolename, access);
+  return check_user_can_set_role(thd,
+           Lex_cstring_strlen(thd->security_ctx->priv_user),
+           Lex_cstring_strlen(thd->security_ctx->host),
+           Lex_cstring_strlen(thd->security_ctx->ip),
+           rolename, access);
 }
 
 
-int acl_setrole(THD *thd, const char *rolename, privilege_t access)
+int acl_setrole(THD *thd, const LEX_CSTRING &rolename, const access_t& access)
 {
   /* merge the privileges */
   Security_context *sctx= thd->security_ctx;
   sctx->master_access= access;
-  if (thd->db.str)
-    sctx->db_access= acl_get(sctx->host, sctx->ip, sctx->user, thd->db.str, FALSE);
-
-  if (!strcasecmp(rolename, "NONE"))
+  if (!strcasecmp(rolename.str, none.str))
   {
     thd->security_ctx->priv_role[0]= 0;
   }
   else
   {
-    if (thd->db.str)
-      sctx->db_access|= acl_get("", "", rolename, thd->db.str, FALSE);
     /* mark the current role */
-    strmake_buf(thd->security_ctx->priv_role, rolename);
+    strmake_buf(thd->security_ctx->priv_role, rolename.str);
   }
+  if (thd->db.str)
+    sctx->db_access= acl_get_all3(sctx, thd->db.str, FALSE);
+
   return 0;
 }
 
@@ -3478,17 +4352,8 @@ static const uchar *check_get_key(const void *buff_, size_t *length, my_bool)
 }
 
 
-static void acl_update_role(const char *rolename, const privilege_t privileges)
-{
-  ACL_ROLE *role= find_acl_role(rolename);
-  if (role)
-    role->initial_role_access= role->access= privileges;
-}
-
-
 ACL_USER::ACL_USER(THD *thd, const LEX_USER &combo,
-                   const Account_options &options,
-                   const privilege_t privileges)
+                   const Account_options &options)
 {
   mysql_mutex_assert_owner(&acl_cache->lock);
   user= safe_lexcstrdup_root(&acl_memroot, combo.user);
@@ -3504,7 +4369,7 @@ ACL_USER::ACL_USER(THD *thd, const LEX_USER &combo,
 static int acl_user_update(THD *thd, ACL_USER *acl_user, uint nauth,
                            const LEX_USER &combo,
                            const Account_options &options,
-                           const privilege_t privileges)
+                           const access_t privileges)
 {
   ACL_USER_PARAM::AUTH *work_copy= NULL;
   mysql_mutex_assert_owner(&acl_cache->lock);
@@ -3523,7 +4388,9 @@ static int acl_user_update(THD *thd, ACL_USER *acl_user, uint nauth,
                                                      auth->auth_str);
       if (fix_user_plugin_ptr(work_copy + i))
         work_copy[i].plugin= safe_lexcstrdup_root(&acl_memroot, auth->plugin);
-      if (set_user_auth(thd, acl_user->user, work_copy + i, auth->pwtext))
+      if (set_user_auth(thd, acl_user->user,
+                        {acl_user->host.hostname, acl_user->hostname_length},
+                        work_copy + i, auth->pwtext))
         return 1;
     }
   }
@@ -3577,7 +4444,7 @@ static int acl_user_update(THD *thd, ACL_USER *acl_user, uint nauth,
         return 1;
       }
     }
-    DBUG_ASSERT(work_copy); // allocated under the same condinition
+    DBUG_ASSERT(work_copy); // allocated under the same condition
     memcpy(acl_user->auth, work_copy,  nauth * sizeof(ACL_USER_PARAM::AUTH));
   }
 
@@ -3605,23 +4472,31 @@ static int acl_user_update(THD *thd, ACL_USER *acl_user, uint nauth,
 }
 
 
-static void acl_insert_role(const char *rolename, privilege_t privileges)
+static void acl_insert_role(const LEX_CSTRING &rolename, const access_t & privileges)
 {
   ACL_ROLE *entry;
+  DBUG_ENTER("acl_insert_role");
+  DBUG_PRINT("enter", ("Role: '%s'", rolename.str));
 
   mysql_mutex_assert_owner(&acl_cache->lock);
-  entry= new (&acl_memroot) ACL_ROLE(rolename, privileges, &acl_memroot);
+  entry= new (&acl_memroot) ACL_ROLE(rolename.str, privileges, &acl_memroot);
   my_init_dynamic_array(key_memory_acl_mem, &entry->parent_grantee,
                         sizeof(ACL_USER_BASE *), 0, 8, MYF(0));
   my_init_dynamic_array(key_memory_acl_mem, &entry->role_grants,
                         sizeof(ACL_ROLE *), 0, 8, MYF(0));
 
   my_hash_insert(&acl_roles, (uchar *)entry);
+  DBUG_ASSERT(strcasecmp(rolename.str, public_name.str) ||
+              is_public(&rolename));
+  if (is_public(&rolename))
+    acl_public= entry;
+
+  DBUG_VOID_RETURN;
 }
 
 
 static bool acl_update_db(const char *user, const char *host, const char *db,
-                          privilege_t privileges)
+                          const access_t& privileges, bool is_deny)
 {
   mysql_mutex_assert_owner(&acl_cache->lock);
 
@@ -3639,12 +4514,12 @@ static bool acl_update_db(const char *user, const char *host, const char *db,
             (acl_db->db && !strcmp(db,acl_db->db)))
 
         {
-          if (privileges)
-          {
-            acl_db->access= privileges;
-            acl_db->initial_access= acl_db->access;
-          }
+          if (is_deny)
+            acl_db->access.merge_same_level(privileges);
           else
+            acl_db->access.set_allow_bits(privileges.allow_bits());
+          acl_db->initial_access= acl_db->access;
+          if (acl_db->access.is_empty())
             acl_dbs.del(i);
           updated= true;
         }
@@ -3673,7 +4548,7 @@ static bool acl_update_db(const char *user, const char *host, const char *db,
 */
 
 static void acl_insert_db(const char *user, const char *host, const char *db,
-                          const privilege_t privileges)
+                          const access_t privileges)
 {
   ACL_DB acl_db;
   mysql_mutex_assert_owner(&acl_cache->lock);
@@ -3694,35 +4569,48 @@ static void acl_insert_db(const char *user, const char *host, const char *db,
   acl_cache is not used if db_is_pattern is set.
 */
 
-privilege_t acl_get(const char *host, const char *ip,
+access_t acl_get(const char *host, const char *ip,
                     const char *user, const char *db, my_bool db_is_pattern)
 {
-  privilege_t host_access(ALL_KNOWN_ACL), db_access(NO_ACL);
+  access_t host_access(ALL_KNOWN_ACL), db_access(NO_ACL);
   uint i;
-  size_t key_length;
-  char key[ACL_KEY_LENGTH],*tmp_db,*end;
+  const char *tmp_db;
   acl_entry *entry;
+  access_t result(NO_ACL);
   DBUG_ENTER("acl_get");
 
-  tmp_db= strmov(strmov(key, safe_str(ip ? ip : host)) + 1, user) + 1;
-  end= strnmov(tmp_db, db, key + sizeof(key) - tmp_db);
+  // Key length, without the trailing '\0' byte
+  constexpr size_t key_data_size= IP_ADDR_STRLEN + 1/*'\0'*/ +
+                                  USERNAME_LENGTH + 1/*'\0'*/ +
+                                  NAME_LEN/*database*/;
+  /*
+    Let's reserve extra MY_CS_MBMAXLEN bytes in the buffer.
+    This is to catch cases when a too long database name gets truncated:
+      key.length() will return a length in the range:
+      [key_data_size + 1, key_data_size + MY_CS_MBMAXLEN].
+  */
+  CharBuffer<key_data_size + MY_CS_MBMAXLEN> key;
+  /*
+    localhost connections have ip=0, host="localhost", roles have ip="",
+    host="". Fall back to host, otherwise both get the same key.
+  */
+  key.append(Lex_cstring_strlen(safe_str(ip ? ip : host))).append_char('\0')
+     .append(Lex_cstring_strlen(user)).append_char('\0');
+  tmp_db= key.end();
+  key.append_opt_casedn(files_charset_info, Lex_cstring_strlen(db),
+                        lower_case_table_names);
+  db= tmp_db;
 
-  if (end >= key + sizeof(key)) // db name was truncated
-    DBUG_RETURN(NO_ACL);        // no privileges for an invalid db name
-
-  if (lower_case_table_names)
-  {
-    my_casedn_str(files_charset_info, tmp_db);
-    db=tmp_db;
-  }
-  key_length= (size_t) (end-key);
+  if (key.length() > key_data_size) // db name was truncated
+    DBUG_RETURN(access_t(NO_ACL));        // no privileges for an invalid db name
 
   mysql_mutex_lock(&acl_cache->lock);
-  if (!db_is_pattern && (entry=acl_cache->search((uchar*) key, key_length)))
+  if (!db_is_pattern &&
+      (entry= acl_cache->search((uchar*) key.ptr(), key.length())))
   {
     db_access=entry->access;
     mysql_mutex_unlock(&acl_cache->lock);
-    DBUG_PRINT("exit", ("access: 0x%llx",  (longlong) db_access));
+    DBUG_PRINT("exit", ("access: 0x%llx",  (longlong) db_access.allow_bits()));
     DBUG_RETURN(db_access);
   }
 
@@ -3735,17 +4623,18 @@ privilege_t acl_get(const char *host, const char *ip,
     if (acl_db->host.hostname)
       goto exit; // Fully specified. Take it
     /* the host table is not used for roles */
-    if ((!host || !host[0]) && !acl_db->host.hostname && find_acl_role(user))
+    if ((!host || !host[0]) && !acl_db->host.hostname &&
+        find_acl_role(Lex_cstring_strlen(user), false))
       goto exit;
   }
 
-  if (!db_access)
+  if (db_access.is_empty())
     goto exit;					// Can't be better
 
   /*
     No host specified for user. Get hostdata from host table
   */
-  host_access= NO_ACL;                          // Host must be found
+  host_access= access_t(NO_ACL);                          // Host must be found
   for (i=0 ; i < acl_hosts.elements ; i++)
   {
     ACL_HOST *acl_host=dynamic_element(&acl_hosts,i,ACL_HOST*);
@@ -3760,20 +4649,42 @@ privilege_t acl_get(const char *host, const char *ip,
   }
 exit:
   /* Save entry in cache for quick retrieval */
+  result= db_access.intersect(host_access);
   if (!db_is_pattern &&
       (entry= (acl_entry*) my_malloc(key_memory_acl_cache,
-                                     sizeof(acl_entry)+key_length, MYF(MY_WME))))
+                                     sizeof(acl_entry) + key.length(),
+                                     MYF(MY_WME))))
   {
-    entry->access=(db_access & host_access);
-    DBUG_ASSERT(key_length < 0xffff);
-    entry->length=(uint16)key_length;
-    memcpy((uchar*) entry->key,key,key_length);
+    entry->access=result;
+    DBUG_ASSERT(key.length() < 0xffff);
+    entry->length= (uint16) key.length();
+    memcpy((uchar*) entry->key, key.ptr(), key.length());
     acl_cache->add(entry);
   }
   mysql_mutex_unlock(&acl_cache->lock);
-  DBUG_PRINT("exit", ("access: 0x%llx", (longlong) (db_access & host_access)));
-  DBUG_RETURN(db_access & host_access);
+  DBUG_PRINT("exit", ("db_access: 0x%llx", result.allow_bits()));
+  DBUG_RETURN(result);
 }
+
+/*
+  Check if there is access for the host/user, role, public on the database
+*/
+
+access_t acl_get_all3(Security_context *sctx, const char *db,
+                         bool db_is_patern)
+{
+  if (!initialized)
+    return access_t(DB_ACLS);
+
+  access_t access= acl_get(sctx->host, sctx->ip,
+                              sctx->priv_user, db, db_is_patern);
+  if (sctx->priv_role[0])
+    access.merge_same_level(acl_get("", "", sctx->priv_role, db, db_is_patern));
+  if (acl_public)
+    access.merge_same_level(acl_get("", "", public_name.str, db, db_is_patern));
+  return access;
+}
+
 
 /*
   Check if there are any possible matching entries for this host
@@ -3790,24 +4701,24 @@ static void init_check_host(void)
                                sizeof(struct acl_host_and_ip),
                                acl_users.elements, 1, MYF(0));
   (void) my_hash_init(key_memory_acl_mem, &acl_check_hosts,
-                      system_charset_info, acl_users.elements, 0, 0,
-                      check_get_key, 0, 0);
+                      Lex_ident_host::charset_info(),
+                      acl_users.elements, 0, 0, check_get_key, 0, 0);
   if (!allow_all_hosts)
   {
-    for (uint i=0 ; i < acl_users.elements ; i++)
+    for (size_t i=0 ; i < acl_users.elements ; i++)
     {
       ACL_USER *acl_user=dynamic_element(&acl_users,i,ACL_USER*);
+      const Lex_ident_host acl_user_hostname(acl_user->hostname());
       if (strchr(acl_user->host.hostname,wild_many) ||
 	  strchr(acl_user->host.hostname,wild_one) ||
 	  acl_user->host.ip_mask)
       {						// Has wildcard
-	uint j;
+	size_t j;
 	for (j=0 ; j < acl_wild_hosts.elements ; j++)
 	{					// Check if host already exists
 	  acl_host_and_ip *acl=dynamic_element(&acl_wild_hosts,j,
 					       acl_host_and_ip *);
-	  if (!my_strcasecmp(system_charset_info,
-                             acl_user->host.hostname, acl->hostname))
+	  if (acl_user_hostname.streq(Lex_cstring_strlen(acl->hostname)))
 	    break;				// already stored
 	}
 	if (j == acl_wild_hosts.elements)	// If new
@@ -3861,7 +4772,7 @@ static my_bool acl_role_reset_role_arrays(void *ptr,
 }
 
 /*
-   Add a the coresponding pointers present in the mapping to the entries in
+   Add the corresponding pointers present in the mapping to the entries in
    acl_users and acl_roles
 */
 static bool add_role_user_mapping(ACL_USER_BASE *grantee, ACL_ROLE *role)
@@ -3892,11 +4803,12 @@ static void undo_add_role_user_mapping(ACL_USER_BASE *grantee, ACL_ROLE *role)
   this happens either on initial loading of data from tables, in acl_load().
   or in rebuild_role_grants after acl_role_reset_role_arrays().
 */
-static bool add_role_user_mapping(const char *uname, const char *hname,
-                                  const char *rname)
+static bool add_role_user_mapping(const LEX_CSTRING &uname,
+                                  const LEX_CSTRING &hname,
+                                  const LEX_CSTRING &rname)
 {
   ACL_USER_BASE *grantee= find_acl_user_base(uname, hname);
-  ACL_ROLE *role= find_acl_role(rname);
+  ACL_ROLE *role= find_acl_role(rname, false);
 
   if (grantee == NULL || role == NULL)
     return 1;
@@ -3920,7 +4832,7 @@ static bool add_role_user_mapping(const char *uname, const char *hname,
 static void remove_ptr_from_dynarray(DYNAMIC_ARRAY *array, void *ptr)
 {
   bool found __attribute__((unused))= false;
-  for (uint i= 0; i < array->elements; i++)
+  for (size_t i= 0; i < array->elements; i++)
   {
     if (ptr == *dynamic_element(array, i, void**))
     {
@@ -3969,7 +4881,7 @@ static void rebuild_role_grants(void)
   /*
     Reset every user's and role's role_grants array
   */
-  for (uint i=0; i < acl_users.elements; i++) {
+  for (size_t i=0; i < acl_users.elements; i++) {
     ACL_USER *user= dynamic_element(&acl_users, i, ACL_USER *);
     reset_dynamic(&user->role_grants);
   }
@@ -3996,7 +4908,7 @@ bool acl_check_host(const char *host, const char *ip)
     mysql_mutex_unlock(&acl_cache->lock);
     return 0;					// Found host
   }
-  for (uint i=0 ; i < acl_wild_hosts.elements ; i++)
+  for (size_t i=0 ; i < acl_wild_hosts.elements ; i++)
   {
     acl_host_and_ip *acl=dynamic_element(&acl_wild_hosts,i,acl_host_and_ip*);
     if (compare_hostname(acl, host, ip))
@@ -4028,7 +4940,9 @@ bool acl_check_host(const char *host, const char *ip)
    @retval 1 Error
 */
 
-static int check_alter_user(THD *thd, const char *host, const char *user)
+static int check_alter_user(THD *thd,
+                            const LEX_CSTRING &host,
+                            const LEX_CSTRING &user)
 {
   int error = 1;
   if (!initialized)
@@ -4046,7 +4960,7 @@ static int check_alter_user(THD *thd, const char *host, const char *user)
                MYF(0));
     goto end;
   }
-  if (!host) // Role
+  if (!host.str) // Role
   {
     my_error(ER_PASSWORD_NO_MATCH, MYF(0));
     goto end;
@@ -4086,7 +5000,7 @@ bool check_change_password(THD *thd, LEX_USER *user)
   LEX_USER *real_user= get_current_user(thd, user);
   user->user= real_user->user;
   user->host= real_user->host;
-  return check_alter_user(thd, user->host.str, user->user.str);
+  return check_alter_user(thd, user->host, user->user);
 }
 
 
@@ -4135,7 +5049,7 @@ bool change_password(THD *thd, LEX_USER *user)
   acl_cache_is_locked= 1;
   mysql_mutex_lock(&acl_cache->lock);
 
-  if (!(acl_user= find_user_exact(user->host.str, user->user.str)))
+  if (!(acl_user= find_user_exact(user->host, user->user)))
   {
     my_error(ER_PASSWORD_NO_MATCH, MYF(0));
     goto end;
@@ -4153,7 +5067,8 @@ bool change_password(THD *thd, LEX_USER *user)
   {
     auth= acl_user->auth[i];
     auth.auth_string= safe_lexcstrdup_root(&acl_memroot, user->auth->auth_str);
-    int r= set_user_auth(thd, user->user, &auth, user->auth->pwtext);
+    int r= set_user_auth(thd, user->user, user->host,
+                         &auth, user->auth->pwtext);
     if (r == ER_SET_PASSWORD_AUTH_PLUGIN)
       password_plugin= auth.plugin.str;
     else if (r)
@@ -4177,7 +5092,7 @@ bool change_password(THD *thd, LEX_USER *user)
 
   /* If user is the connected user, reset the password expired field on sctx
      and allow the user to exit sandbox mode */
-  if (thd->security_ctx->is_priv_user(user->user.str, user->host.str))
+  if (thd->security_ctx->is_priv_user(user->user, user->host))
     thd->security_ctx->password_expired= false;
 
   if (update_user_table_password(thd, tables.user_table(), *acl_user))
@@ -4188,8 +5103,8 @@ bool change_password(THD *thd, LEX_USER *user)
   result= acl_cache_is_locked= 0;
   if (mysql_bin_log.is_open())
   {
-    query_length= sprintf(buff, "SET PASSWORD FOR '%-.120s'@'%-.120s'='%-.120s'",
-           user->user.str, safe_str(user->host.str), auth.auth_string.str);
+    query_length= snprintf(buff, sizeof(buff), "SET PASSWORD FOR '%-.120s'@'%-.120s'='%-.120s'",
+            user->user.str, safe_str(user->host.str), auth.auth_string.str);
     DBUG_ASSERT(query_length);
     thd->clear_error();
     result= thd->binlog_query(THD::STMT_QUERY_TYPE, buff, query_length,
@@ -4213,8 +5128,10 @@ wsrep_error_label:
   DBUG_RETURN(result);
 }
 
-int acl_check_set_default_role(THD *thd, const char *host, const char *user,
-                               const char *role)
+int acl_check_set_default_role(THD *thd,
+                               const LEX_CSTRING &host,
+                               const LEX_CSTRING &user,
+                               const LEX_CSTRING &role)
 {
   DBUG_ENTER("acl_check_set_default_role");
 #ifdef HAVE_REPLICATION
@@ -4229,11 +5146,14 @@ int acl_check_set_default_role(THD *thd, const char *host, const char *user,
     DBUG_RETURN(0);
 #endif
   DBUG_RETURN(check_alter_user(thd, host, user) ||
-              check_user_can_set_role(thd, user, host, NULL, role, NULL));
+              check_user_can_set_role(thd, user, host,
+                                      null_clex_str, role, NULL));
 }
 
-int acl_set_default_role(THD *thd, const char *host, const char *user,
-                         const char *rolename)
+int acl_set_default_role(THD *thd,
+                         const LEX_CSTRING &host,
+                         const LEX_CSTRING &user,
+                         const LEX_CSTRING &rolename)
 {
   Grant_tables tables;
   char user_key[MAX_KEY_LENGTH];
@@ -4247,17 +5167,18 @@ int acl_set_default_role(THD *thd, const char *host, const char *user,
 
   DBUG_ENTER("acl_set_default_role");
   DBUG_PRINT("enter",("host: '%s'  user: '%s'  rolename: '%s'",
-                      user, safe_str(host), safe_str(rolename)));
+                      user.str, safe_str(host.str), safe_str(rolename.str)));
 
-  if (!strcasecmp(rolename, "NONE"))
+  if (!strcasecmp(rolename.str, none.str))
     clear_role= TRUE;
 
   if (mysql_bin_log.is_open() ||
       (WSREP(thd) && !IF_WSREP(thd->wsrep_applier, 0)))
   {
     query_length=
-      sprintf(buff,"SET DEFAULT ROLE '%-.120s' FOR '%-.120s'@'%-.120s'",
-              safe_str(rolename), user, safe_str(host));
+      snprintf(buff, sizeof(buff),
+               "SET DEFAULT ROLE '%-.120s' FOR '%-.120s'@'%-.120s'",
+               safe_str(rolename.str), user.str, safe_str(host.str));
   }
 
   /*
@@ -4302,8 +5223,9 @@ int acl_set_default_role(THD *thd, const char *host, const char *user,
     if (!clear_role)
     {
       /* set new default_rolename */
-      acl_user->default_rolename.str= safe_strdup_root(&acl_memroot, rolename);
-      acl_user->default_rolename.length= strlen(rolename);
+      acl_user->default_rolename.str= safe_strdup_root(&acl_memroot,
+                                                       rolename.str);
+      acl_user->default_rolename.length= rolename.length;
     }
     else
     {
@@ -4314,8 +5236,8 @@ int acl_set_default_role(THD *thd, const char *host, const char *user,
 
     /* update the mysql.user table with the new default role */
     tables.user_table().table()->use_all_columns();
-    user_table.set_host(host, strlen(host));
-    user_table.set_user(user, strlen(user));
+    user_table.set_host(host.str, host.length);
+    user_table.set_user(user.str, user.length);
     key_copy((uchar *) user_key, table->record[0], table->key_info,
              table->key_info->key_length);
 
@@ -4369,7 +5291,7 @@ wsrep_error_label:
 
 
 /*
-  Find user in ACL
+  Find user in ACL. Uses to check a definer
 
   SYNOPSIS
     is_acl_user()
@@ -4377,11 +5299,11 @@ wsrep_error_label:
     user                 user name
 
   RETURN
-   FALSE  user not fond
-   TRUE   there is such user
+   FALSE  definer not fond
+   TRUE   there is such definer
 */
 
-bool is_acl_user(const char *host, const char *user)
+bool is_acl_user(const LEX_CSTRING &host, const LEX_CSTRING &user)
 {
   bool res;
 
@@ -4391,10 +5313,10 @@ bool is_acl_user(const char *host, const char *user)
 
   mysql_mutex_lock(&acl_cache->lock);
 
-  if (*host) // User
+  if (*host.str) // User
     res= find_user_exact(host, user) != NULL;
   else // Role
-    res= find_acl_role(user) != NULL;
+    res= find_acl_role(user, false) != NULL;
 
   mysql_mutex_unlock(&acl_cache->lock);
   return res;
@@ -4404,18 +5326,19 @@ bool is_acl_user(const char *host, const char *user)
 /*
   Find first entry that matches the specified user@host pair
 */
-static ACL_USER *find_user_exact(const char *host, const char *user)
+static ACL_USER *find_user_exact(const LEX_CSTRING &host,
+                                 const LEX_CSTRING &user)
 {
   mysql_mutex_assert_owner(&acl_cache->lock);
-  size_t start= acl_find_user_by_name(user);
+  size_t start= acl_find_user_by_name(user.str);
 
   for (size_t i= start; i < acl_users.elements; i++)
   {
     ACL_USER *acl_user= dynamic_element(&acl_users, i, ACL_USER*);
-    if (i > start && strcmp(acl_user->user.str, user))
+    if (i > start && strcmp(acl_user->user.str, user.str))
       return 0;
 
-    if (!my_strcasecmp(system_charset_info, acl_user->host.hostname, host))
+    if (Lex_ident_host(host).streq(acl_user->hostname()))
       return acl_user;
   }
   return 0;
@@ -4424,18 +5347,20 @@ static ACL_USER *find_user_exact(const char *host, const char *user)
 /*
   Find first entry that matches the specified user@host pair
 */
-static ACL_USER * find_user_wild(const char *host, const char *user, const char *ip)
+static ACL_USER * find_user_wild(const LEX_CSTRING &host,
+                                 const LEX_CSTRING &user,
+                                 const LEX_CSTRING &ip)
 {
   mysql_mutex_assert_owner(&acl_cache->lock);
 
-  size_t start = acl_find_user_by_name(user);
+  size_t start = acl_find_user_by_name(user.str);
 
   for (size_t i= start; i < acl_users.elements; i++)
   {
     ACL_USER *acl_user=dynamic_element(&acl_users,i,ACL_USER*);
-    if (i > start && strcmp(acl_user->user.str, user))
+    if (i > start && strcmp(acl_user->user.str, user.str))
       break;
-    if (compare_hostname(&acl_user->host, host, ip ? ip : host))
+    if (compare_hostname(&acl_user->host, host.str, ip.str ? ip.str : host.str))
       return acl_user;
   }
   return 0;
@@ -4444,26 +5369,34 @@ static ACL_USER * find_user_wild(const char *host, const char *user, const char 
 /*
   Find a role with the specified name
 */
-static ACL_ROLE *find_acl_role(const char *role)
+static ACL_ROLE *find_acl_role(const LEX_CSTRING &role, bool allow_public)
 {
   DBUG_ENTER("find_acl_role");
-  DBUG_PRINT("enter",("role: '%s'", role));
+  DBUG_PRINT("enter",("role: '%s'", role.str));
   DBUG_PRINT("info", ("Hash elements: %ld", acl_roles.records));
 
   mysql_mutex_assert_owner(&acl_cache->lock);
 
-  ACL_ROLE *r= (ACL_ROLE *)my_hash_search(&acl_roles, (uchar *)role,
-                                          strlen(role));
+  if (!role.length ||
+      (!allow_public &&
+       my_charset_utf8mb3_general1400_as_ci.streq(role, public_name)))
+    DBUG_RETURN(NULL);
+
+  ACL_ROLE *r= (ACL_ROLE *)my_hash_search(&acl_roles, (uchar *)role.str,
+                                          role.length);
   DBUG_RETURN(r);
 }
 
-
-static ACL_USER_BASE *find_acl_user_base(const char *user, const char *host)
+/*
+  Finds a grantee - something that privileges or roles can be granted to.
+*/
+static ACL_USER_BASE *find_acl_user_base(const LEX_CSTRING &user,
+                                         const LEX_CSTRING &host)
 {
-  if (*host)
+  if (*host.str)
     return find_user_exact(host, user);
 
-  return find_acl_role(user);
+  return find_acl_role(user, true);
 }
 
 
@@ -4481,22 +5414,118 @@ static ACL_USER_BASE *find_acl_user_base(const char *user, const char *host)
 
 static const char *calc_ip(const char *ip, long *val, char end)
 {
-  long ip_val,tmp;
-  if (!(ip=str2int(ip,10,0,255,&ip_val)) || *ip != '.')
+  long ip_val;
+  uchar tmp;
+  if (!(ip=str2int(ip,INT16_MAX,10,&tmp)) || *ip != '.')
     return 0;
-  ip_val<<=24;
-  if (!(ip=str2int(ip+1,10,0,255,&tmp)) || *ip != '.')
+  ip_val=tmp;
+  if (!(ip=str2int(ip+1,INT16_MAX,10,&tmp)) || *ip != '.')
     return 0;
-  ip_val+=tmp<<16;
-  if (!(ip=str2int(ip+1,10,0,255,&tmp)) || *ip != '.')
+  ip_val=ip_val*256 + tmp;
+  if (!(ip=str2int(ip+1,INT16_MAX,10,&tmp)) || *ip != '.')
     return 0;
-  ip_val+=tmp<<8;
-  if (!(ip=str2int(ip+1,10,0,255,&tmp)) || *ip != end)
+  ip_val=ip_val*256 + tmp;
+  if (!(ip=str2int(ip+1,INT16_MAX,10,&tmp)) || *ip != end)
     return 0;
-  *val=ip_val+tmp;
+  *val= ip_val*256 + tmp;
   return ip;
 }
 
+/* Convert CIDR prefix length (1-32) to a 32-bit IPv4 subnet mask. */
+static const char *calc_cidr(const char *prefix_str, long *val)
+{
+  uchar prefix;
+
+  if (!(prefix_str=str2int(prefix_str, INT16_MAX, 10, &prefix)) ||
+      *prefix_str != '\0' || !prefix || prefix > 32)
+    return 0;
+
+  *val= (long) (uint32) (0xFFFFFFFFU << (32 - prefix));
+  return prefix_str;
+}
+
+/*
+  compare_hostname() tests (client_ip & ip_mask) == ip, so a zero or
+  non-contiguous mask, or an ip with host bits set, can never match.
+*/
+static bool valid_masked_ip(long ip, long mask)
+{
+  ulong inv, m= (ulong) (uint32) mask;
+
+  if (!m)
+    return false;                         /* a mask of 0.0.0.0 */
+
+  inv= (~m) & 0xFFFFFFFFUL;
+  if (inv & (inv + 1))
+    return false;                         /* not contiguous */
+
+  return !(((ulong) (uint32) ip) & inv);
+}
+
+
+/*
+  Rewrite a masked host into the canonical netmask spelling:
+
+    10.0.0.0/8            -> 10.0.0.0/255.0.0.0
+    010.0.0.0/+8          -> 10.0.0.0/255.0.0.0
+    10.0.0.0/255.0.0.0    -> unchanged, already canonical
+
+  Anything that is not a valid masked host is returned unchanged and no error
+  is raised, so DROP USER and RENAME USER can still name a malformed host
+  stored by a version that did not validate it.
+
+  The exception is a stored literal CIDR host such as 10.0.0.0/24: it is
+  converted here, so it can no longer be named and has to be removed with a
+  direct DELETE from the privilege tables.
+*/
+
+LEX_CSTRING normalize_masked_host(THD *thd, const LEX_CSTRING &host)
+{
+  long ip, mask;
+  const char *p;
+  char buf[32];                 /* 255.255.255.255/255.255.255.255 and NUL */
+  uint32 a, m;
+  size_t len;
+
+  if (!host.str || !memchr(host.str, '/', host.length))
+    return host;
+  if (!(p= calc_ip(host.str, &ip, '/')))
+    return host;
+  if (!calc_ip(p + 1, &mask, '\0') && !calc_cidr(p + 1, &mask))
+    return host;
+  if (!valid_masked_ip(ip, mask))
+    return host;
+
+  a= (uint32) ip;
+  m= (uint32) mask;
+  len= my_snprintf(buf, sizeof(buf), "%u.%u.%u.%u/%u.%u.%u.%u",
+                   a >> 24, (a >> 16) & 0xFF, (a >> 8) & 0xFF, a & 0xFF,
+                   m >> 24, (m >> 16) & 0xFF, (m >> 8) & 0xFF, m & 0xFF);
+
+  return thd->strmake_lex_cstring(buf, len);
+}
+
+
+/*
+  Check that a host given in masked form is well formed:
+    a.b.c.d/255.255.255.0
+
+  A CIDR prefix is rejected here on purpose: normalize_masked_host() has
+  already rewritten every valid one, so a prefix reaching this point means
+  the host never went through the parser.
+*/
+
+static bool valid_host_mask(const char *hostname)
+{
+  long ip, mask;
+  const char *p;
+
+  if (!hostname || !strchr(hostname, '/'))
+    return true;                          /* not a masked host */
+
+  return (p= calc_ip(hostname, &ip, '/')) &&
+         calc_ip(p + 1, &mask, '\0') && valid_masked_ip(ip, mask);
+}
 
 static void update_hostname(acl_host_and_ip *host, const char *hostname)
 {
@@ -4547,7 +5576,7 @@ static bool compare_hostname(const acl_host_and_ip *host, const char *hostname,
 
   @return a flag telling if the argument needs to be resolved or not.
   @retval TRUE the argument is a host name and needs to be resolved.
-  @retval FALSE the argument is either an IP address, or a patter and
+  @retval FALSE the argument is either an IP address, or a pattern and
           should not be resolved.
 */
 
@@ -4558,14 +5587,9 @@ bool hostname_requires_resolving(const char *hostname)
 
   /* Check if hostname is the localhost. */
 
-  size_t hostname_len= strlen(hostname);
-  size_t localhost_len= strlen(my_localhost);
-
   if (hostname == my_localhost ||
-      (hostname_len == localhost_len &&
-       !system_charset_info->strnncoll(
-                     (const uchar *) hostname,  hostname_len,
-                     (const uchar *) my_localhost, strlen(my_localhost))))
+      Lex_ident_host(Lex_cstring_strlen(hostname)).
+        streq(Lex_cstring_strlen(my_localhost)))
   {
     return FALSE;
   }
@@ -4674,15 +5698,13 @@ static bool test_if_create_new_users(THD *thd)
   if (!create_new_users)
   {
     TABLE_LIST tl;
-    privilege_t db_access(NO_ACL);
+    access_t db_access(NO_ACL);
     tl.init_one_table(&MYSQL_SCHEMA_NAME, &MYSQL_TABLE_NAME[USER_TABLE],
                       NULL, TL_WRITE);
     create_new_users= 1;
 
-    db_access=acl_get(sctx->host, sctx->ip,
-		      sctx->priv_user, tl.db.str, 0);
-    if (sctx->priv_role[0])
-      db_access|= acl_get("", "", sctx->priv_role, tl.db.str, 0);
+    db_access= acl_get_all3(sctx, tl.db.str, FALSE);
+    tl.grant.privilege= db_access;
     if (!(db_access & INSERT_ACL))
     {
       if (check_grant(thd, INSERT_ACL, &tl, FALSE, UINT_MAX, TRUE))
@@ -4698,20 +5720,33 @@ static bool test_if_create_new_users(THD *thd)
 ****************************************************************************/
 static USER_AUTH auth_no_password;
 
+static int handle_grant_data(THD *thd, Grant_tables& tables, bool drop,
+                             LEX_USER *user_from, LEX_USER *user_to,
+                             bool skip_user_table= false);
+
+static void unlink_role_and_propagate(ACL_ROLE *role);
+
 static int replace_user_table(THD *thd, const User_table &user_table,
                               LEX_USER * const combo, privilege_t rights,
                               const bool revoke_grant,
                               const bool can_create_user,
-                              const bool no_auto_create)
+                              const bool no_auto_create,
+                              bool is_deny,
+                              /* Non-NULL only for CREATE OR REPLACE of an existing account: 
+                              its old privileges are removed from these tables */
+                              Grant_tables *cleanup_tables= nullptr)
 {
   int error = -1;
   uint nauth= 0;
   bool old_row_exists=0;
+  bool old_row_is_role= false;
   uchar user_key[MAX_KEY_LENGTH];
   bool handle_as_role= combo->is_role();
   LEX *lex= thd->lex;
   TABLE *table= user_table.table();
   ACL_USER new_acl_user, *old_acl_user= 0;
+  access_t access(NO_ACL);
+  ACL_ROLE *role= NULL;
   DBUG_ENTER("replace_user_table");
 
   mysql_mutex_assert_owner(&acl_cache->lock);
@@ -4754,22 +5789,42 @@ static int replace_user_table(THD *thd, const User_table &user_table,
     }
     else if (!can_create_user)
     {
-      my_error(ER_CANT_CREATE_USER_WITH_GRANT, MYF(0));
+      my_error(ER_CANT_CREATE_USER_WITH_GRANT, MYF(0), is_deny? "DENY":"GRANT");
       goto end;
     }
 
-    if (!combo->auth)
-      combo->auth= &auth_no_password;
+    /* Only rows about to be created, so an older bad row stays droppable */
+    if (!valid_host_mask(combo->host.str))
+    {
+      my_error(ER_INVALID_HOST_NETMASK, MYF(0), combo->host.str,
+               combo->user.str);
+      goto end;
+    }
 
     old_row_exists = 0;
-    restore_record(table, s->default_values);
-    user_table.set_host(combo->host.str, combo->host.length);
-    user_table.set_user(combo->user.str, combo->user.length);
   }
   else
   {
     old_row_exists = 1;
     store_record(table,record[1]);			// Save copy for update
+    old_row_is_role= user_table.get_is_role();
+  }
+
+  /*
+    A new account starts from the default row. So does a replaced one:
+    CREATE OR REPLACE is DROP IF EXISTS + CREATE, so everything the statement
+    doesn't mention (password, resource limits, SSL options, lock status, ...)
+    must not survive from the old row. record[1] keeps the old row for the
+    update.
+  */
+  if (!old_row_exists || cleanup_tables)
+  {
+    if (!combo->auth)
+      combo->auth= &auth_no_password;
+
+    restore_record(table, s->default_values);
+    user_table.set_host(combo->host.str, combo->host.length);
+    user_table.set_user(combo->user.str, combo->user.length);
   }
 
   for (USER_AUTH *auth= combo->auth; auth; auth= auth->next)
@@ -4788,13 +5843,19 @@ static int replace_user_table(THD *thd, const User_table &user_table,
   }
 
   /* Update table columns with new privileges */
-  user_table.set_access(rights, revoke_grant);
-  rights= user_table.get_access();
+  user_table.set_access(rights, revoke_grant, is_deny);
+  access = user_table.get_access();
 
   if (handle_as_role)
   {
-    if (old_row_exists && !user_table.get_is_role())
+    if (old_row_exists && !old_row_is_role)
     {
+      goto end;
+    }
+    role= find_acl_role(combo->user, true);
+    if ((role != NULL) != old_row_exists)
+    {
+      my_error(ER_PASSWORD_NO_MATCH, MYF(0));
       goto end;
     }
     if (user_table.set_is_role(true))
@@ -4808,16 +5869,26 @@ static int replace_user_table(THD *thd, const User_table &user_table,
   }
   else
   {
-    old_acl_user= find_user_exact(combo->host.str, combo->user.str);
+    old_acl_user= find_user_exact(combo->host, combo->user);
     if ((old_acl_user != NULL) != old_row_exists)
     {
       my_error(ER_PASSWORD_NO_MATCH, MYF(0));
       goto end;
     }
-    new_acl_user= old_row_exists ? *old_acl_user :
-                  ACL_USER(thd, *combo, lex->account_options, rights);
+    new_acl_user= (old_row_exists && !cleanup_tables) ? *old_acl_user :
+                  ACL_USER(thd, *combo, lex->account_options);
+    if (old_acl_user && cleanup_tables)
+    {
+      /*
+        The fresh ACL_USER replaces *old_acl_user in place, so it must keep
+        the old role_grants array (rebuilt by rebuild_role_grants() later)
+        instead of leaking it.
+      */
+      delete_dynamic(&new_acl_user.role_grants);
+      new_acl_user.role_grants= old_acl_user->role_grants;
+    }
     if (acl_user_update(thd, &new_acl_user, nauth,
-                        *combo, lex->account_options, rights))
+                        *combo, lex->account_options, access))
       goto end;
 
     if (user_table.set_auth(new_acl_user))
@@ -4886,6 +5957,24 @@ static int replace_user_table(THD *thd, const User_table &user_table,
     }
   }
 
+  if (cleanup_tables)
+  {
+    /*
+      Remove the old privileges from all the grant tables except mysql.user.
+      This is deliberately done after all the checks, but before the
+      mysql.user row is written: mysql.user must never have the new
+      authentication while the other tables still have the old privileges.
+      The price is that an engine error here (or in the row write below)
+      leaves the account with its old mysql.user row but without part or all
+      of its privileges, like a crash right after DROP USER would.
+    */
+    if (handle_grant_data(thd, *cleanup_tables, true, combo, NULL, true) < 0)
+    {
+      error= -1;
+      goto end;
+    }
+  }
+
   if (old_row_exists)
   {
     /*
@@ -4925,9 +6014,23 @@ end:
     if (handle_as_role)
     {
       if (old_row_exists)
-        acl_update_role(combo->user.str, rights);
+      {
+        role->initial_role_access= role->access= access;
+        if (cleanup_tables)
+        {
+          /*
+            The delayed drop skipped the ROLE_ACL part of handle_grant_data(),
+            which for DROP ROLE detaches the role from the grant graph and
+            recomputes the privileges of its grantees. Do it here, after the
+            role got its new (empty) privileges, so that roles and users that
+            had this role granted don't keep its old privileges cached.
+          */
+          unlink_role_and_propagate(role);
+          reset_dynamic(&role->parent_grantee);
+        }
+      }
       else
-        acl_insert_role(combo->user.str, rights);
+        acl_insert_role(combo->user, access);
     }
     else
     {
@@ -4952,14 +6055,177 @@ end:
   DBUG_RETURN(error);
 }
 
+static int apply_deny_to_caches(const LEX_USER &user, const access_t &access,
+                                 ACL_PRIV_TYPE type, const char *db,
+                                 const char *table, const char *column);
+static int apply_all_denies_to_caches(const User_table &user_table,
+                                      const LEX_USER &combo);
+static int clear_proc_denies(HASH *hash, const LEX_USER &combo);
+static int clear_all_denies(const LEX_USER &combo);
+
+static void report_nonexisting_deny(const LEX_USER &combo, ACL_PRIV_TYPE type,
+                                    const char *table_or_routine)
+{
+  switch (type)
+  {
+  case ACL_PRIV_TYPE::PRIV_TYPE_TABLE:
+  case ACL_PRIV_TYPE::PRIV_TYPE_COLUMN:
+    my_error(ER_NONEXISTING_TABLE_GRANT, MYF(0), combo.user.str,
+             combo.host.str, table_or_routine);
+    break;
+  case ACL_PRIV_TYPE::PRIV_TYPE_FUNCTION:
+  case ACL_PRIV_TYPE::PRIV_TYPE_PROCEDURE:
+  case ACL_PRIV_TYPE::PRIV_TYPE_PACKAGE:
+  case ACL_PRIV_TYPE::PRIV_TYPE_PACKAGE_BODY:
+    my_error(ER_NONEXISTING_PROC_GRANT, MYF(0), combo.user.str, combo.host.str,
+             table_or_routine);
+    break;
+  default:
+    my_error(ER_NONEXISTING_GRANT, MYF(0), combo.user.str, combo.host.str);
+    break;
+  }
+}
+
+/**
+  Persist a DENY / REVOKE DENY change in mysql.global_priv and update
+  the in-memory privilege caches accordingly.
+
+  For a normal DENY or REVOKE DENY (single entry), the matching JSON
+  deny entry is added/modified/removed via update_deny_entry(), and the
+  affected cache level is updated with apply_deny_to_caches().
+
+  For REVOKE ALL (type == PRIV_TYPE_MAX && revoke_grant), every deny
+  entry is removed from JSON, and the caches are cleared with
+  clear_all_denies().
+
+  On REVOKE paths the caches are fully rebuilt from JSON
+  (clear_all_denies + apply_all_denies_to_caches) because maintaining
+  deny_subtree incrementally is difficult.
+
+  @param user_table          Opened mysql.global_priv table handle
+  @param combo               Target user/host
+  @param rights              Privilege bits to deny or revoke
+  @param revoke_grant        true for REVOKE, false for DENY
+  @param type                Privilege scope (GLOBAL/DB/TABLE/COLUMN/…),
+                             or PRIV_TYPE_MAX for REVOKE ALL
+  @param db                  Database name (NULL for global)
+  @param table_or_routine    Table or routine name (NULL if not applicable)
+  @param column              Column name (NULL if not applicable)
+  @param[out] out_denies     Resulting deny bits after the operation
+
+  @retval  0  Success
+  @retval -1  Error (ER_NONEXISTING_GRANT, storage engine error, etc.)
+*/
+static int update_denies_in_user_table(const User_table &user_table,
+                                    const LEX_USER &combo,
+                                    const privilege_t rights, const bool revoke_grant,
+                                    ACL_PRIV_TYPE type,   const char *db, const char *table_or_routine,
+                                    const char *column, privilege_t& out_denies)
+{
+  int error;
+  uchar user_key[MAX_KEY_LENGTH];
+  bool revoke_all= type == ACL_PRIV_TYPE::PRIV_TYPE_MAX && revoke_grant;
+
+  DBUG_ENTER("update_denies_in_user_table");
+  DBUG_ASSERT(revoke_all || type != ACL_PRIV_TYPE::PRIV_TYPE_MAX);
+
+  if (!rights) // Nothing to do
+    DBUG_RETURN(0);
+
+  user_table.table()->use_all_columns();
+  restore_record(user_table.table(), s->default_values);
+  user_table.set_host(combo.host.str, combo.host.length);
+  user_table.set_user(combo.user.str, combo.user.length);
+  key_copy(user_key, user_table.table()->record[0], user_table.table()->key_info,
+           user_table.table()->key_info->key_length);
+  if (user_table.table()->file->ha_index_read_idx_map(user_table.table()->record[0],
+                                                      0, user_key, HA_WHOLE_KEY,
+                                                      HA_READ_KEY_EXACT))
+  {
+    my_error(ER_NONEXISTING_GRANT, MYF(0), combo.user.str, combo.host.str);
+    DBUG_RETURN(-1);
+  }
+  store_record(user_table.table(), record[1]);
+
+  if (revoke_grant && !revoke_all)
+  {
+    bool found= false;
+    /* Entry needs to exist, corresponding DENY must  be there.*/
+    for (const deny_data_t& e: user_table.deny_entries())
+    {
+      if (deny_matches(type, db, table_or_routine, column,
+                     e.type, e.db, e.table_or_routine, e.column)
+           && (e.deny_bits & rights))
+      {
+        found= true;
+        break;
+      }
+    }
+
+    if(!found)
+    {
+      report_nonexisting_deny(combo, type, table_or_routine);
+      DBUG_RETURN(-1);
+    }
+  }
+
+  /* Change entry now*/
+  if (revoke_all)
+    error= user_table.remove_all_deny_entries();
+  else
+    error= user_table.update_deny_entry(type, db, table_or_routine, column,
+                                        rights, revoke_grant, out_denies);
+  if (error)
+  {
+    my_error(ER_INTERNAL_ERROR, MYF(0),
+             "Failed to update DENY privileges");
+    DBUG_RETURN(-1);
+  }
+
+  /* Store user entry persistently */
+  if ((error= user_table.table()->file->ha_update_row(
+                    user_table.table()->record[1], user_table.table()->record[0])) &&
+      error != HA_ERR_RECORD_IS_THE_SAME)
+  {
+    user_table.table()->file->print_error(error, MYF(0));
+    DBUG_RETURN(-1);
+  }
+
+  if (revoke_grant)
+  {
+    /*
+      Wipe deny entries for the user from different hashes,
+      and re-populate with JSON contents afterwards. This will
+      correctly  calculate access_t::subtree_denies, which
+      otherwise  seems difficult to maintain incrementally
+      for REVOKE.
+    */
+    error= clear_all_denies(combo);
+    if (!error)
+     error= apply_all_denies_to_caches(user_table, combo);
+  }
+  else
+  {
+    error= apply_deny_to_caches(combo, access_t(NO_ACL, out_denies), type, db,
+                        table_or_routine, column);
+  }
+  if (error)
+  {
+    my_error(ER_INTERNAL_ERROR, MYF(0), "Failed to update DENY privileges in cache");
+    DBUG_RETURN(-1);
+  }
+  DBUG_RETURN(0);
+
+}
 
 /*
   change grants in the mysql.db table
 */
 
-static int replace_db_table(TABLE *table, const char *db,
-			    const LEX_USER &combo,
-			    privilege_t rights, const bool revoke_grant)
+static int replace_db_table(const User_table &user_table, TABLE *table,
+                            const char *db, const LEX_USER &combo,
+                            privilege_t rights, const bool revoke_grant,
+                            const bool is_deny)
 {
   uint i;
   ulonglong priv;
@@ -4971,15 +6237,24 @@ static int replace_db_table(TABLE *table, const char *db,
   DBUG_ENTER("replace_db_table");
 
   /* Check if there is such a user in user table in memory? */
-  if (!find_user_wild(combo.host.str,combo.user.str))
+  if (!find_user_wild(combo.host, combo.user))
   {
     /* The user could be a role, check if the user is registered as a role */
-    if (!combo.host.length && !find_acl_role(combo.user.str))
+    if (!combo.host.length && !find_acl_role(combo.user, true))
     {
       my_message(ER_PASSWORD_NO_MATCH, ER_THD(table->in_use,
                                               ER_PASSWORD_NO_MATCH), MYF(0));
       DBUG_RETURN(-1);
     }
+  }
+
+  if (is_deny)
+  {
+    privilege_t out;
+    int ret= update_denies_in_user_table(
+        user_table, combo, rights, revoke_grant, ACL_PRIV_TYPE::PRIV_TYPE_DB,
+        db, NULL, NULL, out);
+    DBUG_RETURN(ret);
   }
 
   table->use_all_columns();
@@ -5022,6 +6297,9 @@ static int replace_db_table(TABLE *table, const char *db,
   }
   rights=get_access(table,3);
   rights=fix_rights_for_db(rights);
+  if (table->s->fields <= 23)
+    if ((rights | SHOW_CREATE_ROUTINE_ACL | GRANT_ACL) == DB_ACLS)
+      rights|= SHOW_CREATE_ROUTINE_ACL;
 
   if (old_row_exists)
   {
@@ -5048,7 +6326,7 @@ static int replace_db_table(TABLE *table, const char *db,
 
   acl_cache->clear(1);				// Clear privilege cache
   if (old_row_exists)
-    acl_update_db(combo.user.str,combo.host.str,db,rights);
+    acl_update_db(combo.user.str, combo.host.str, db, access_t(rights), false /*is_deny*/);
   else if (rights)
   {
     /*
@@ -5059,9 +6337,9 @@ static int replace_db_table(TABLE *table, const char *db,
        existing entry, otherwise insert a new one.
     */
     if (!combo.is_role() ||
-        !acl_update_db(combo.user.str, combo.host.str, db, rights))
+        !acl_update_db(combo.user.str, combo.host.str, db, access_t(rights), false))
     {
-      acl_insert_db(combo.user.str,combo.host.str,db,rights);
+      acl_insert_db(combo.user.str,combo.host.str,db, access_t(rights));
     }
   }
   DBUG_RETURN(0);
@@ -5194,8 +6472,7 @@ update_role_mapping(LEX_CSTRING *user, LEX_CSTRING *host, LEX_CSTRING *role,
   mysql_mutex_assert_owner(&acl_cache->lock);
   /* allocate a new entry that will go in the hash */
   ROLE_GRANT_PAIR *hash_entry= new (&acl_memroot) ROLE_GRANT_PAIR;
-  if (hash_entry->init(&acl_memroot, user->str, host->str,
-                       role->str, with_admin))
+  if (hash_entry->init(&acl_memroot, *user, *host, *role, with_admin))
     return 1;
   return my_hash_insert(&acl_roles_mappings, (uchar*) hash_entry);
 }
@@ -5206,7 +6483,7 @@ acl_update_proxy_user(ACL_PROXY_USER *new_value, bool is_revoke)
   mysql_mutex_assert_owner(&acl_cache->lock);
 
   DBUG_ENTER("acl_update_proxy_user");
-  for (uint i= 0; i < acl_proxy_users.elements; i++)
+  for (size_t i= 0; i < acl_proxy_users.elements; i++)
   {
     ACL_PROXY_USER *acl_user=
       dynamic_element(&acl_proxy_users, i, ACL_PROXY_USER *);
@@ -5265,7 +6542,7 @@ replace_proxies_priv_table(THD *thd, TABLE *table, const LEX_USER *user,
   }
 
   /* Check if there is such a user in user table in memory? */
-  if (!find_user_wild(user->host.str,user->user.str))
+  if (!find_user_wild(user->host, user->user))
   {
     my_message(ER_PASSWORD_NO_MATCH,
                ER_THD(thd, ER_PASSWORD_NO_MATCH), MYF(0));
@@ -5371,15 +6648,15 @@ class GRANT_COLUMN :public Sql_alloc
 {
 public:
   char *column;
-  privilege_t rights;
-  privilege_t init_rights;
+  access_t rights;
+  access_t init_rights;
   uint key_length;
-  GRANT_COLUMN(String &c, privilege_t y) :rights (y), init_rights(y)
+  GRANT_COLUMN(String &c, const access_t & y) :rights (y), init_rights(y)
   {
     column= (char*) memdup_root(&grant_memroot,c.ptr(), key_length=c.length());
   }
 
-  /* this constructor assumes thas source->column is allocated in grant_memroot */
+  /* this constructor assumes that source->column is allocated in grant_memroot */
   GRANT_COLUMN(GRANT_COLUMN *source) : column(source->column),
     rights (source->rights), init_rights(NO_ACL), key_length(source->key_length) { }
 };
@@ -5398,15 +6675,15 @@ class GRANT_NAME :public Sql_alloc
 public:
   acl_host_and_ip host;
   char *db, *user, *tname, *hash_key;
-  privilege_t privs;
-  privilege_t init_privs; /* privileges found in physical table */
+  access_t privs;
+  access_t init_privs; /* privileges found in physical table */
   ulonglong sort;
   size_t key_length;
   GRANT_NAME(const char *h, const char *d,const char *u,
-             const char *t, privilege_t p, bool is_routine);
+             const char *t, const access_t& p, bool is_routine);
   GRANT_NAME (TABLE *form, bool is_routine);
   virtual ~GRANT_NAME() = default;
-  virtual bool ok() { return privs != NO_ACL; }
+  virtual bool ok() { return privs != access_t(NO_ACL); }
   void set_user_details(const char *h, const char *d,
                         const char *u, const char *t,
                         bool is_routine);
@@ -5427,22 +6704,28 @@ public:
   HASH hash_columns;
 
   GRANT_TABLE(const char *h, const char *d,const char *u,
-              const char *t, privilege_t p, privilege_t c);
+              const char *t, const access_t& p, privilege_t c);
   GRANT_TABLE (TABLE *form, TABLE *col_privs);
   ~GRANT_TABLE() override;
-  bool ok() override { return privs != NO_ACL || cols != NO_ACL; }
+  bool has_column_priv_info() const
+  { return cols || privs.deny_subtree(); }
+  bool ok() override { return privs != access_t(NO_ACL) || has_column_priv_info(); }
   void init_hash()
   {
-    my_hash_init2(key_memory_acl_memex, &hash_columns, 4, system_charset_info,
+    my_hash_init2(key_memory_acl_memex, &hash_columns, 4,
+                  Lex_ident_column::charset_info(),
                   0, 0, 0, get_key_column, 0, 0, 0);
   }
 };
 
 
-privilege_t GRANT_INFO::all_privilege()
+access_t GRANT_INFO::all_privilege()
 {
-  return (grant_table_user ? grant_table_user->cols : NO_ACL) |
-         (grant_table_role ? grant_table_role->cols : NO_ACL) | privilege;
+  return merge_with_parent(
+      access_t((grant_table_user ? grant_table_user->cols : NO_ACL) |
+               (grant_table_role ? grant_table_role->cols : NO_ACL) |
+               (grant_public ? grant_public->cols : NO_ACL)),
+      privilege);
 }
 
 
@@ -5454,17 +6737,21 @@ void GRANT_NAME::set_user_details(const char *h, const char *d,
   update_hostname(&host, strdup_root(&grant_memroot, h));
   if (db != d)
   {
-    db= strdup_root(&grant_memroot, d);
-    if (lower_case_table_names)
-      my_casedn_str(files_charset_info, db);
+    DBUG_ASSERT(d);
+    db= lower_case_table_names ?
+        lex_string_casedn_root(&grant_memroot, files_charset_info,
+                               d, strlen(d)).str :
+        strdup_root(&grant_memroot, d);
   }
   user = strdup_root(&grant_memroot,u);
   sort=  get_magic_sort("hdu", host.hostname, db, user);
   if (tname != t)
   {
-    tname= strdup_root(&grant_memroot, t);
-    if (lower_case_table_names || is_routine)
-      my_casedn_str(files_charset_info, tname);
+    DBUG_ASSERT(t);
+    tname= lower_case_table_names || is_routine ?
+           lex_string_casedn_root(&grant_memroot, files_charset_info,
+                                  t, strlen(t)).str :
+           strdup_root(&grant_memroot, t);
   }
   key_length= strlen(d) + strlen(u)+ strlen(t)+3;
   hash_key=   (char*) alloc_root(&grant_memroot,key_length);
@@ -5472,14 +6759,14 @@ void GRANT_NAME::set_user_details(const char *h, const char *d,
 }
 
 GRANT_NAME::GRANT_NAME(const char *h, const char *d,const char *u,
-                       const char *t, privilege_t p, bool is_routine)
+                       const char *t, const access_t& p, bool is_routine)
   :db(0), tname(0), privs(p), init_privs(p)
 {
   set_user_details(h, d, u, t, is_routine);
 }
 
 GRANT_TABLE::GRANT_TABLE(const char *h, const char *d,const char *u,
-                         const char *t, privilege_t p, privilege_t c)
+                         const char *t, const access_t& p, privilege_t c)
   :GRANT_NAME(h,d,u,t,p, FALSE), cols(c), init_cols(c)
 {
   init_hash();
@@ -5496,7 +6783,7 @@ GRANT_NAME::GRANT_NAME(TABLE *form, bool is_routine)
 
   const char *hostname= get_field(&grant_memroot, form->field[0]);
   mysql_mutex_lock(&acl_cache->lock);
-  if (!hostname && find_acl_role(user))
+  if (!hostname && find_acl_role(Lex_cstring_strlen(user), true))
     hostname= "";
   mysql_mutex_unlock(&acl_cache->lock);
   update_hostname(&host, hostname);
@@ -5511,17 +6798,21 @@ GRANT_NAME::GRANT_NAME(TABLE *form, bool is_routine)
   sort=  get_magic_sort("hdu", host.hostname, db, user);
   if (lower_case_table_names)
   {
-    my_casedn_str(files_charset_info, db);
+    DBUG_ASSERT(db);
+    db= lex_string_casedn_root(&grant_memroot, files_charset_info,
+                               db, strlen(db)).str;
   }
   if (lower_case_table_names || is_routine)
   {
-    my_casedn_str(files_charset_info, tname);
+    DBUG_ASSERT(tname);
+    tname= lex_string_casedn_root(&grant_memroot, files_charset_info,
+                                  tname, strlen(tname)).str;
   }
   key_length= (strlen(db) + strlen(user) + strlen(tname) + 3);
   hash_key=   (char*) alloc_root(&grant_memroot, key_length);
   strmov(strmov(strmov(hash_key,user)+1,db)+1,tname);
-  privs = get_access_value_from_val_int(form->field[6]);
-  privs = fix_rights_for_table(privs);
+  privs= access_t(
+      fix_rights_for_table(get_access_value_from_val_int(form->field[6])));
   init_privs= privs;
 }
 
@@ -5591,17 +6882,24 @@ GRANT_TABLE::GRANT_TABLE(TABLE *form, TABLE *col_privs)
       /* As column name is a string, we don't have to supply a buffer */
       res=col_privs->field[4]->val_str(&column_name);
       privilege_t priv= get_access_value_from_val_int(col_privs->field[6]);
-      if (!(mem_check = new GRANT_COLUMN(*res,
-                                         fix_rights_for_column(priv))))
+      priv= fix_rights_for_column(priv);
+      if (priv)
+      {
+        cols|= priv;
+        init_cols|= priv;
+      }
+      if (!(mem_check = new GRANT_COLUMN(*res, access_t(priv))))
       {
         /* Don't use this entry */
-        privs= cols= init_privs= init_cols= NO_ACL;   /* purecov: deadcode */
+        privs= init_privs= access_t(NO_ACL);
+        cols= init_cols= NO_ACL;
         return;				/* purecov: deadcode */
       }
       if (my_hash_insert(&hash_columns, (uchar *) mem_check))
       {
         /* Invalidate this entry */
-        privs= cols= init_privs= init_cols= NO_ACL;
+        privs= init_privs= access_t(NO_ACL);
+        cols= init_cols= NO_ACL;
         return;
       }
     } while (!col_privs->file->ha_index_next(col_privs->record[0]) &&
@@ -5640,35 +6938,32 @@ static GRANT_NAME *name_hash_search(HASH *name_hash,
                                     const char *user, const char *tname,
                                     bool exact, bool name_tolower)
 {
-  char helping[SAFE_NAME_LEN*2+USERNAME_LENGTH+3];
-  char *hend = helping + sizeof(helping);
-  uint len;
+  constexpr size_t key_data_size= SAFE_NAME_LEN * 2 + USERNAME_LENGTH + 1;
+  // See earlier comments on MY_CS_MBMAXLEN above
+  CharBuffer<key_data_size + MY_CS_MBMAXLEN> key;
   GRANT_NAME *grant_name,*found=0;
   HASH_SEARCH_STATE state;
 
-  char *db_ptr= strmov(helping, user) + 1;
-  char *tname_ptr= strnmov(db_ptr, db, hend - db_ptr) + 1;
-  if (tname_ptr > hend)
-    return 0; // invalid name = not found
-  char *end= strnmov(tname_ptr, tname, hend - tname_ptr) + 1;
-  if (end > hend)
+  key.append(Lex_cstring_strlen(user)).append_char('\0')
+     .append(Lex_cstring_strlen(db)).append_char('\0')
+     .append_opt_casedn(files_charset_info, Lex_cstring_strlen(tname),
+                        name_tolower);
+  key.append_char('\0');
+  if (key.length() > key_data_size)
     return 0; // invalid name = not found
 
-  len  = (uint) (end - helping);
-  if (name_tolower)
-    my_casedn_str(files_charset_info, tname_ptr);
-  for (grant_name= (GRANT_NAME*) my_hash_first(name_hash, (uchar*) helping,
-                                               len, &state);
+  for (grant_name= (GRANT_NAME*) my_hash_first(name_hash, (uchar*) key.ptr(),
+                                               key.length(), &state);
        grant_name ;
-       grant_name= (GRANT_NAME*) my_hash_next(name_hash,(uchar*) helping,
-                                              len, &state))
+       grant_name= (GRANT_NAME*) my_hash_next(name_hash, (uchar*) key.ptr(),
+                                              key.length(), &state))
   {
     if (exact)
     {
       if (!grant_name->host.hostname ||
           (host &&
-	   !my_strcasecmp(system_charset_info, host,
-                          grant_name->host.hostname)) ||
+           Lex_ident_host(Lex_cstring_strlen(host)).
+             streq(Lex_cstring_strlen(grant_name->host.hostname))) ||
 	  (ip && !strcmp(ip, grant_name->host.hostname)))
 	return grant_name;
     }
@@ -5708,26 +7003,440 @@ static bool column_priv_insert(GRANT_TABLE *grant)
 }
 
 static GRANT_COLUMN *
-column_hash_search(GRANT_TABLE *t, const char *cname, size_t length)
+column_hash_search(GRANT_TABLE *t, const LEX_CSTRING &cname)
 {
   if (!my_hash_inited(&t->hash_columns))
     return (GRANT_COLUMN*) 0;
-  return (GRANT_COLUMN*)my_hash_search(&t->hash_columns, (uchar*)cname, length);
+  return (GRANT_COLUMN*)my_hash_search(&t->hash_columns,
+                                       (uchar*)cname.str, cname.length);
+}
+
+/* Helper for case-insensitive matching of host name */
+static bool host_matches(const LEX_USER &combo, const char *host)
+{
+  return Lex_ident_host(combo.host).streq(
+          Lex_cstring_strlen(safe_str(host)));
+}
+
+/** Clear deny bits from all routine-level entries in hash for combo. */
+static int clear_proc_denies(HASH *hash, const LEX_USER &combo)
+{
+  for (uint i= 0; i < hash->records;)
+  {
+    GRANT_NAME *grant= (GRANT_NAME *) my_hash_element(hash, i);
+    if (!strcmp(grant->user, combo.user.str) &&
+        host_matches(combo, grant->host.hostname))
+    {
+      grant->privs.set_deny(NO_ACL, NO_ACL);
+      grant->init_privs.set_deny(NO_ACL, NO_ACL);
+      if (grant->privs.is_empty())
+      {
+        my_hash_delete(hash, (uchar *) grant);
+        continue;
+      }
+    }
+    i++;
+  }
+  return 0;
+}
+
+/**
+  Remove all deny bits from every in-memory cache entry
+  (ACL_USER, ACL_ROLE, ACL_DB, GRANT_TABLE, GRANT_COLUMN, routines)
+  belonging to combo.  Empty entries are deleted.
+  Called before re-applying denies from JSON on REVOKE.
+*/
+static int clear_all_denies(const LEX_USER &combo)
+{
+  ACL_USER *acl_user= find_user_exact(combo.host, combo.user);
+  if (acl_user)
+    acl_user->access.set_deny(NO_ACL, NO_ACL);
+
+  if (combo.is_role())
+  {
+    ACL_ROLE *acl_role= find_acl_role(combo.user, true);
+    if (acl_role)
+    {
+      acl_role->access.set_deny(NO_ACL, NO_ACL);
+      acl_role->initial_role_access.set_deny(NO_ACL, NO_ACL);
+    }
+  }
+
+  for (size_t i= acl_find_db_by_username(combo.user.str); i < acl_dbs.elements();)
+  {
+    ACL_DB *acl_db= &acl_dbs.at(i);
+    if (strcmp(acl_db->user, combo.user.str))
+      break;
+    if (host_matches(combo ,acl_db->host.hostname))
+    {
+      acl_db->access.set_deny(NO_ACL, NO_ACL);
+      acl_db->initial_access.set_deny(NO_ACL, NO_ACL);
+      if (acl_db->access.is_empty())
+      {
+        acl_dbs.del(i);
+        continue;
+      }
+    }
+    i++;
+  }
+
+  for (uint i= 0; i < column_priv_hash.records;)
+  {
+    GRANT_TABLE *gt= (GRANT_TABLE *) my_hash_element(&column_priv_hash, i);
+    if (!strcmp(gt->user, combo.user.str) &&
+        host_matches(combo, gt->host.hostname))
+    {
+      gt->privs.set_deny(NO_ACL, NO_ACL);
+      gt->init_privs.set_deny(NO_ACL, NO_ACL);
+
+      for (uint j= 0; j < gt->hash_columns.records;)
+      {
+        GRANT_COLUMN *gc= (GRANT_COLUMN *) my_hash_element(&gt->hash_columns, j);
+        gc->rights.set_deny(NO_ACL, NO_ACL);
+        /* Don't copy rights, for roles they include inherited privileges */
+        gc->init_rights.set_deny(NO_ACL, NO_ACL);
+        if (gc->rights.is_empty())
+        {
+          my_hash_delete(&gt->hash_columns, (uchar *) gc);
+          continue;
+        }
+        j++;
+      }
+
+      if (gt->privs.is_empty() && !gt->hash_columns.records)
+      {
+        my_hash_delete(&column_priv_hash, (uchar *) gt);
+        continue;
+      }
+    }
+    i++;
+  }
+
+  clear_proc_denies(&proc_priv_hash, combo);
+  clear_proc_denies(&func_priv_hash, combo);
+  clear_proc_denies(&package_spec_priv_hash, combo);
+  clear_proc_denies(&package_body_priv_hash, combo);
+
+  return 0;
+}
+
+/**
+  Re-apply every deny entry from the JSON column into in-memory
+  privilege caches for combo.
+  Typically called after clear_all_denies() or on FLUSH PRIVILEGES.
+
+  @param user_table  Source user table row provider
+  @param combo       Target user/host
+  @retval 0          Success
+  @retval 1          Error while applying a deny entry
+*/
+static int apply_all_denies_to_caches(const User_table &user_table, const LEX_USER &combo)
+{
+  for (auto &e : user_table.deny_entries(DENY_FLAGS_PRINT_PARSE_WARNINGS))
+  {
+    if (apply_deny_to_caches(combo,
+                            access_t{NO_ACL, e.deny_bits, NO_ACL},
+                            e.type, e.db, e.table_or_routine,e.column))
+      return 1;
+  }
+  return 0;
+}
+
+/**
+  Update deny privileges of corresponding user
+  in acls_users array
+
+  @param combo  User name and host
+  @param acc    Access struct
+  @retval 0     Success
+*/
+static int apply_deny_user(const LEX_USER &combo, const access_t &acc)
+{
+  ACL_USER *acl_user= find_user_exact(combo.host, combo.user);
+  if (acl_user)
+  {
+    acl_user->access.merge_same_level(acc);
+  }
+  if (combo.is_role())
+  {
+    /* For roles, also update ACL_ROLE entry if it exists */
+    ACL_ROLE *acl_role= find_acl_role(combo.user, true);
+    if (acl_role)
+    {
+      acl_role->access.merge_same_level(acc);
+      acl_role->initial_role_access.merge_same_level(acc);
+    }
+  }
+  return 0;
+}
+
+/** Merge deny bits into the ACL_DB cache entry for db; propagate deny_subtree up to user level. */
+static int apply_deny_db(const LEX_USER &combo, const access_t& acc, const char *db)
+{
+
+  const char *username= combo.user.str;
+  const char *hostname= combo.host.str;
+
+
+  // Update or insert ACL_DB entry
+  if (!acl_update_db(username, hostname, db, acc,
+                    true /*is_deny*/) && !acc.is_empty())
+  {
+     acl_insert_db(username, hostname,db, acc);
+  }
+  /* Update parent's deny_subtree*/
+  access_t parent_acc(NO_ACL, NO_ACL, acc.deny_bits()|acc.deny_subtree());
+  if (apply_deny_user(combo, parent_acc))
+    return 1;
+  return 0;
+}
+
+/** Merge deny bits into the GRANT_TABLE cache entry; propagate deny_subtree up to db level. */
+static int apply_deny_table(const LEX_USER &combo,const access_t& acc, const char *db, const char *table)
+{
+  const char *user= combo.user.str;
+  const char *host= combo.host.str;
+
+  /* Update GRANT_TABLE in column_priv_hash */
+  GRANT_TABLE *gt=
+      table_hash_search(host, NULL, db, user,
+                       table, true /*exact*/);
+  if (!gt)
+  {
+    gt = new (&grant_memroot) GRANT_TABLE(
+        host, db, user,
+        table,
+        acc,
+        NO_ACL);
+    if (!gt)
+      return 1;
+    if (column_priv_insert(gt))
+      return 1;
+  }
+  gt->privs.merge_same_level(acc);
+  gt->init_privs.merge_same_level(acc);
+  /* Delete from hash, if no privileges, and no columns are left */
+  if (gt->privs.is_empty() && !gt->hash_columns.records)
+    my_hash_delete(&column_priv_hash, (uchar *) gt);
+
+  /* Update deny_subtree for the parent*/
+  access_t parent_acc(NO_ACL, NO_ACL, acc.deny_bits()|acc.deny_subtree());
+  if (apply_deny_db(combo, parent_acc, db))
+    return 1;
+  return 0;
+}
+
+/** Merge deny bits into the GRANT_COLUMN cache entry; propagate deny_subtree up to table level. */
+static int apply_deny_column(const LEX_USER &combo, const access_t &access,const char *db, const char *table, const char *column)
+{
+  const char *user= combo.user.str;
+  const char *host= combo.host.str;
+
+  // Update GRANT_COLUMN in the grant table's hash
+  GRANT_TABLE *grant_table=
+    table_hash_search(host, NULL, db, user, table, true);
+
+  if (!grant_table)
+  {
+    /*
+      Column deny can be applied before any table-level cache entry exists.
+      Create the parent table entry on demand.
+    */
+    grant_table= new (&grant_memroot) GRANT_TABLE(
+        host, db, user,
+        table,
+        access_t(NO_ACL),
+        NO_ACL);
+    if (!grant_table)
+      return 1;
+    if (column_priv_insert(grant_table))
+      return 1;
+  }
+
+  GRANT_COLUMN *grant_column= column_hash_search(
+      grant_table, Lex_cstring_strlen(column));
+
+  if (!grant_column)
+  {
+    /* Column doesn't exist - only create if there are denies */
+    String col_name(column, strlen(column),
+                    system_charset_info);
+    grant_column=
+        new (&grant_memroot) GRANT_COLUMN(col_name, access);
+    if (!grant_column)
+      return 1;
+    if (my_hash_insert(&grant_table->hash_columns, (uchar *) grant_column))
+      return 1;
+  }
+
+  grant_column->rights.merge_same_level(access);
+  grant_column->init_rights.merge_same_level(access);
+
+  /*
+    Remove column if no privileges left at all.
+    Also the corresponding table, if it no privileges
+    and no columns are left.
+  */
+  if (grant_column->rights.is_empty())
+  {
+    my_hash_delete(&grant_table->hash_columns, (uchar *) grant_column);
+    if (grant_table->privs.is_empty() && !grant_table->hash_columns.records)
+      my_hash_delete(&column_priv_hash, (uchar *) grant_table);
+  }
+  /* Update parent's subtree_denies*/
+  access_t parent_acc(NO_ACL, NO_ACL, access.deny_bits()|access.deny_subtree());
+  if (apply_deny_table(combo, parent_acc, db, table))
+    return 1;
+  return 0;
+}
+
+/** Merge deny bits into the routine-level (func/proc/package) GRANT_NAME cache entry; propagate deny_subtree up to db level. */
+static int apply_deny_proc(const LEX_USER &combo, const access_t &access, ACL_PRIV_TYPE type, const char *db, const char *proc)
+{
+  const char *username= combo.user.str;
+  const char *hostname= combo.host.str;
+  HASH *hash= NULL;
+  // Determine which hash to use based on routine type
+  switch (type)
+  {
+  case ACL_PRIV_TYPE::PRIV_TYPE_FUNCTION:
+    hash= &func_priv_hash;
+    break;
+  case ACL_PRIV_TYPE::PRIV_TYPE_PROCEDURE:
+    hash= &proc_priv_hash;
+    break;
+  case ACL_PRIV_TYPE::PRIV_TYPE_PACKAGE:
+    hash= &package_spec_priv_hash;
+    break;
+  case ACL_PRIV_TYPE::PRIV_TYPE_PACKAGE_BODY:
+    hash= &package_body_priv_hash;
+    break;
+  default:
+    DBUG_ASSERT(0);
+    break;
+  }
+
+  if (hash)
+  {
+    GRANT_NAME *grant_name= (GRANT_NAME *) name_hash_search(
+        hash, hostname, NULL, db, username,
+        proc, true /*exact*/, true /*name_tolower*/);
+
+    if (grant_name)
+    {
+      // Entry exists - always update (even if clearing deny bits)
+      grant_name->privs.merge_same_level(access);
+      grant_name->init_privs.merge_same_level(access);
+
+      // Remove if no privileges left at all
+      if (grant_name->privs.is_empty())
+        my_hash_delete(hash, (uchar *) grant_name);
+    }
+    else if (!access.is_empty())
+    {
+      GRANT_NAME *new_grant= new (&grant_memroot) GRANT_NAME(
+          hostname, db, username, proc,
+          access, true /*is_routine*/);
+      if (!new_grant)
+        return 1;
+      if (my_hash_insert(hash, (uchar *) new_grant))
+        return 1;
+    }
+  }
+  /* Update parent's deny_subtree*/
+  access_t parent_acc(NO_ACL, NO_ACL, access.deny_bits()|access.deny_subtree());
+  if (apply_deny_db(combo, parent_acc, db))
+    return 1;
+  return 0;
 }
 
 
-static int replace_column_table(GRANT_TABLE *g_t,
+
+/**
+  Update privilege hash structures for a single deny entry.
+
+  It handles the hierarchy of privileges (global, db, table, column, routine)
+  and properly maintains both direct denies and inherited (subtree) denies.
+  subtree denies are propagated up the hierarchy.
+
+  @param user    The user/host combination being modified
+  @param acc     Deny access to merge
+  @param type    Privilege scope to update
+  @param db      Database name (if applicable)
+  @param table   Table/routine name (if applicable)
+  @param column  Column name (if applicable)
+
+  @retval 0  Success
+  @retval 1  Error
+
+  If both denies and subtree_denies are NO_ACL, we still need to update
+  existing cache entries to clear deny bits (not just skip them).
+*/
+static int
+apply_deny_to_caches(const LEX_USER &user, const access_t& acc, ACL_PRIV_TYPE type,
+    const char *db, const char *table, const char *column)
+{
+  mysql_mutex_assert_owner(&acl_cache->lock);
+  switch (type)
+  {
+  case ACL_PRIV_TYPE::PRIV_TYPE_GLOBAL:
+    return apply_deny_user(user, acc);
+  case ACL_PRIV_TYPE::PRIV_TYPE_DB:
+    return apply_deny_db(user, acc, db);
+  case ACL_PRIV_TYPE::PRIV_TYPE_TABLE:
+    return apply_deny_table(user, acc, db ,table);
+  case ACL_PRIV_TYPE::PRIV_TYPE_COLUMN:
+    return apply_deny_column(user, acc, db, table, column);
+  case ACL_PRIV_TYPE::PRIV_TYPE_FUNCTION:
+  case ACL_PRIV_TYPE::PRIV_TYPE_PROCEDURE:
+  case ACL_PRIV_TYPE::PRIV_TYPE_PACKAGE:
+  case ACL_PRIV_TYPE::PRIV_TYPE_PACKAGE_BODY:
+    return apply_deny_proc(user, acc, type, db, table);
+
+  default:
+    DBUG_ASSERT(0); // Unknown privilege type
+    return 1;
+  }
+}
+
+
+static int replace_column_table(GRANT_TABLE *g_t, const User_table &user_table,
 				TABLE *table, const LEX_USER &combo,
 				List <LEX_COLUMN> &columns,
 				const char *db, const char *table_name,
-				privilege_t rights, bool revoke_grant)
+				privilege_t rights, bool revoke_grant, bool is_deny)
 {
   int result=0;
   uchar key[MAX_KEY_LENGTH];
   uint key_prefix_length;
-  KEY_PART_INFO *key_part= table->key_info->key_part;
   DBUG_ENTER("replace_column_table");
 
+  if (is_deny)
+  {
+     if (columns.is_empty() && revoke_grant)
+     {
+      DBUG_PRINT(
+          "info",
+          ("No columns specified for DENY, skipping column-level revoke"));
+      DBUG_RETURN(0);
+     }
+     privilege_t out_deny_bits;
+     List_iterator<LEX_COLUMN> iter(columns);
+     class LEX_COLUMN *column;
+     while ((column= iter++))
+     {
+       DBUG_ASSERT(column->rights != NO_ACL);
+       int res= update_denies_in_user_table(
+           user_table, combo, column->rights, revoke_grant,
+           ACL_PRIV_TYPE::PRIV_TYPE_COLUMN, db, table_name,
+           column->column.c_ptr(), out_deny_bits);
+       if (res)
+         DBUG_RETURN(res);
+     }
+     DBUG_RETURN(0);
+  } /* is_deny */
+
+  KEY_PART_INFO *key_part= table->key_info->key_part;
   table->use_all_columns();
   table->field[0]->store(combo.host.str,combo.host.length,
                          system_charset_info);
@@ -5819,12 +7528,11 @@ static int replace_column_table(GRANT_TABLE *g_t,
       }
       else
         error= 0;
-      grant_column= column_hash_search(g_t, column->column.ptr(),
-                                       column->column.length());
+      grant_column= column_hash_search(g_t, column->column.to_lex_cstring());
       if (grant_column)  // Should always be true
       {
-        grant_column->rights= privileges;	// Update hash
-        grant_column->init_rights= privileges;
+        grant_column->rights.set_allow_bits(privileges);
+        grant_column->init_rights.set_allow_bits(privileges);
       }
     }
     else					// new grant
@@ -5836,7 +7544,7 @@ static int replace_column_table(GRANT_TABLE *g_t,
 	result= -1;				/* purecov: inspected */
 	goto end;				/* purecov: inspected */
       }
-      grant_column= new GRANT_COLUMN(column->column,privileges);
+      grant_column= new GRANT_COLUMN(column->column, access_t(privileges));
       if (my_hash_insert(&g_t->hash_columns,(uchar*) grant_column))
       {
         result= -1;
@@ -5879,9 +7587,7 @@ static int replace_column_table(GRANT_TABLE *g_t,
 	table->field[6]->store((longlong)
 	                       get_rights_for_column(privileges), TRUE);
 	table->field[4]->val_str(&column_name);
-	grant_column = column_hash_search(g_t,
-					  column_name.ptr(),
-					  column_name.length());
+	grant_column = column_hash_search(g_t, column_name.to_lex_cstring());
 	if (privileges)
 	{
 	  int tmp_error;
@@ -5896,8 +7602,8 @@ static int replace_column_table(GRANT_TABLE *g_t,
 	  }
 	  if (grant_column)
           {
-            grant_column->rights  = privileges; // Update hash
-            grant_column->init_rights = privileges;
+            grant_column->rights.set_allow_bits(privileges);
+            grant_column->init_rights.set_allow_bits(privileges);
           }
 	}
 	else
@@ -5947,11 +7653,12 @@ static inline void get_grantor(THD *thd, char *grantor)
    @return -1 grant table was revoked
 */
 
-static int replace_table_table(THD *thd, GRANT_TABLE *grant_table,
+static int replace_table_table(THD *thd, const User_table& user_table,
+                   GRANT_TABLE *grant_table,
 			       TABLE *table, const LEX_USER &combo,
 			       const char *db, const char *table_name,
 			       privilege_t rights, privilege_t col_rights,
-			       bool revoke_grant)
+			       bool revoke_grant, bool is_deny)
 {
   char grantor[USER_HOST_BUFF_SIZE];
   int old_row_exists = 1;
@@ -5959,15 +7666,16 @@ static int replace_table_table(THD *thd, GRANT_TABLE *grant_table,
   privilege_t store_table_rights(NO_ACL), store_col_rights(NO_ACL);
   uchar user_key[MAX_KEY_LENGTH];
   DBUG_ENTER("replace_table_table");
+  DBUG_PRINT("enter", ("User: '%s'  Host: '%s'  Revoke:'%d'",
+                        combo.user.str, combo.host.str, (int) revoke_grant));
 
-  get_grantor(thd, grantor);
   /*
     The following should always succeed as new users are created before
     this function is called!
   */
-  if (!find_user_wild(combo.host.str,combo.user.str))
+  if (!find_user_wild(combo.host, combo.user))
   {
-    if (!combo.host.length && !find_acl_role(combo.user.str))
+    if (!combo.host.length && !find_acl_role(combo.user, true))
     {
       my_message(ER_PASSWORD_NO_MATCH, ER_THD(thd, ER_PASSWORD_NO_MATCH),
                  MYF(0)); /* purecov: deadcode */
@@ -5975,6 +7683,18 @@ static int replace_table_table(THD *thd, GRANT_TABLE *grant_table,
     }
   }
 
+  if (is_deny)
+  {
+    privilege_t out;
+    int res=update_denies_in_user_table(user_table, combo, rights, revoke_grant,
+                                       ACL_PRIV_TYPE::PRIV_TYPE_TABLE, db,
+                                       table_name, NULL, out);
+    if (res)
+      DBUG_RETURN(1);
+    DBUG_RETURN(revoke_grant?-1:0);
+  }
+
+  get_grantor(thd, grantor);
   table->use_all_columns();
   restore_record(table, s->default_values);     // Get empty record
   table->field[0]->store(combo.host.str,combo.host.length,
@@ -6053,15 +7773,13 @@ static int replace_table_table(THD *thd, GRANT_TABLE *grant_table,
       goto table_error;				/* purecov: deadcode */
   }
 
-  if (rights | col_rights)
-  {
-    grant_table->init_privs= rights;
-    grant_table->init_cols=  col_rights;
+  grant_table->init_privs.set_allow_bits(rights);
+  grant_table->privs.set_allow_bits(rights);
 
-    grant_table->privs= rights;
-    grant_table->cols=	col_rights;
-  }
-  else
+  grant_table->init_cols=  col_rights;
+  grant_table->cols=	col_rights;
+
+  if (grant_table->privs.is_empty() && !col_rights)
   {
     my_hash_delete(&column_priv_hash,(uchar*) grant_table);
     DBUG_RETURN(-1);                            // Entry revoked
@@ -6080,17 +7798,16 @@ table_error:
   @retval      -1  error
 */
 static int replace_routine_table(THD *thd, GRANT_NAME *grant_name,
-			      TABLE *table, const LEX_USER &combo,
+			      const User_table& user_table, TABLE *table, const LEX_USER &combo,
 			      const char *db, const char *routine_name,
 			      const Sp_handler *sph,
-			      privilege_t rights, bool revoke_grant)
+			      privilege_t rights, bool revoke_grant, bool is_deny)
 {
   char grantor[USER_HOST_BUFF_SIZE];
   int old_row_exists= 1;
   int error=0;
   HASH *hash= sph->get_priv_hash();
   DBUG_ENTER("replace_routine_table");
-
   if (!table)
   {
     my_error(ER_NO_SUCH_TABLE, MYF(0), MYSQL_SCHEMA_NAME.str,
@@ -6098,7 +7815,33 @@ static int replace_routine_table(THD *thd, GRANT_NAME *grant_name,
     DBUG_RETURN(-1);
   }
 
-  if (revoke_grant && !grant_name->init_privs) // only inherited role privs
+  if (is_deny)
+  {
+    privilege_t out_denies(NO_ACL);
+    ACL_PRIV_TYPE priv_type= ACL_PRIV_TYPE::PRIV_TYPE_MAX;
+    switch (sph->type())
+    {
+    case SP_TYPE_FUNCTION:
+      priv_type= ACL_PRIV_TYPE::PRIV_TYPE_FUNCTION;
+      break;
+    case SP_TYPE_PROCEDURE:
+      priv_type= ACL_PRIV_TYPE::PRIV_TYPE_PROCEDURE;
+      break;
+    case SP_TYPE_PACKAGE:
+      priv_type= ACL_PRIV_TYPE::PRIV_TYPE_PACKAGE;
+      break;
+    case SP_TYPE_PACKAGE_BODY:
+      priv_type= ACL_PRIV_TYPE::PRIV_TYPE_PACKAGE_BODY;
+      break;
+    default:
+      DBUG_ASSERT(0);
+      DBUG_RETURN(-1);
+    }
+    DBUG_RETURN(update_denies_in_user_table(user_table, combo, rights,
+                                            revoke_grant, priv_type, db,
+                                            routine_name, NULL, out_denies));
+  }
+  if (revoke_grant && grant_name->init_privs.is_empty()) // only inherited role privs
   {
     my_hash_delete(hash, (uchar*) grant_name);
     DBUG_RETURN(0);
@@ -6132,7 +7875,7 @@ static int replace_routine_table(THD *thd, GRANT_NAME *grant_name,
       grant tables for the user.  There is however always a small change that
       the user has modified the grant tables directly.
 
-      Also, there is also a second posibility that this routine entry
+      Also, there is also a second possibility that this routine entry
       is created for a role by being inherited from a granted role.
     */
     if (revoke_grant)
@@ -6185,15 +7928,12 @@ static int replace_routine_table(THD *thd, GRANT_NAME *grant_name,
       goto table_error;
   }
 
-  if (rights)
-  {
-    grant_name->init_privs= rights;
-    grant_name->privs= rights;
-  }
-  else
-  {
+
+  grant_name->init_privs.set_allow_bits(rights);
+  grant_name->privs.set_allow_bits(rights);
+  if (grant_name->privs.is_empty())
     my_hash_delete(hash, (uchar*) grant_name);
-  }
+
   DBUG_RETURN(0);
 
   /* This should never happen */
@@ -6239,6 +7979,7 @@ struct PRIVS_TO_MERGE
     ALL, GLOBAL, DB, TABLE_COLUMN, PROC, FUNC, PACKAGE_SPEC, PACKAGE_BODY
   } what;
   const char *db, *name;
+  bool initial_load; // acl_reload(): grants are calculated, not updated
 };
 
 
@@ -6293,7 +8034,7 @@ static void propagate_role_grants(ACL_ROLE *role,
     return;
 
   mysql_mutex_assert_owner(&acl_cache->lock);
-  PRIVS_TO_MERGE data= { what, db, name };
+  PRIVS_TO_MERGE data= { what, db, name, false };
 
   /*
      Before updating grants to roles that inherit from this role, ensure that
@@ -6307,9 +8048,9 @@ static void propagate_role_grants(ACL_ROLE *role,
      We need to rebuild all roles' related access bits.
 
      This cannot be a simple depth-first search, instead we have to merge
-     privieges for all roles granted to a specific grantee, *before*
+     privileges for all roles granted to a specific grantee, *before*
      merging privileges for this grantee. In other words, we must visit all
-     parent nodes of a specific node, before descencing into this node.
+     parent nodes of a specific node, before descending into this node.
 
      For example, if role1 is granted to role2 and role3, and role3 is
      granted to role2, after "GRANT ... role1", we cannot merge privileges
@@ -6336,6 +8077,42 @@ static void propagate_role_grants(ACL_ROLE *role,
   */
   traverse_role_graph_up(role, &data, init_role_for_merging, count_subgraph_nodes);
   traverse_role_graph_up(role, &data, NULL, merge_role_privileges);
+}
+
+
+/**
+  Detach a role from the role grant graph and propagate the loss of its
+  privileges to everything that had it granted.
+
+  The role itself stays in acl_roles, with an empty role_grants array
+  (parent_grantee is kept for the propagation, and cleaned up by the
+  caller: DROP ROLE frees the role, CREATE OR REPLACE ROLE resets it).
+
+  Used by DROP ROLE and by CREATE OR REPLACE ROLE: all the grants of the role
+  have already been revoked when this is called, so what is left to do is to
+  refresh the cached effective privileges of the grantees.
+*/
+static void unlink_role_and_propagate(ACL_ROLE *role)
+{
+  // delete the role from cross-reference arrays
+  for (size_t i=0; i < role->role_grants.elements; i++)
+  {
+    ACL_ROLE *grant= *dynamic_element(&role->role_grants, i, ACL_ROLE**);
+    remove_ptr_from_dynarray(&grant->parent_grantee, role);
+  }
+
+  for (size_t i=0; i < role->parent_grantee.elements; i++)
+  {
+    ACL_USER_BASE *grantee= *dynamic_element(&role->parent_grantee,
+                                             i, ACL_USER_BASE**);
+    remove_ptr_from_dynarray(&grantee->role_grants, role);
+  }
+
+  /* Remove all of the role_grants from this role. */
+  delete_dynamic(&role->role_grants);
+
+  /* all grants must be revoked from this role by now. propagate this */
+  propagate_role_grants(role, PRIVS_TO_MERGE::ALL);
 }
 
 
@@ -6498,7 +8275,7 @@ static int traverse_role_graph_impl(ACL_USER_BASE *user, void *context,
 
 end:
   /* Cleanup */
-  for (uint i= 0; i < to_clear.elements(); i++)
+  for (size_t i= 0; i < to_clear.elements(); i++)
   {
     ACL_USER_BASE *current= to_clear.at(i);
     DBUG_ASSERT(current->flags & (ROLE_EXPLORED | ROLE_ON_STACK | ROLE_OPENED));
@@ -6560,15 +8337,15 @@ typedef Hash_set<ACL_ROLE> role_hash_t;
 
 static bool merge_role_global_privileges(ACL_ROLE *grantee)
 {
-  privilege_t old= grantee->access;
+  access_t old= grantee->access;
   grantee->access= grantee->initial_role_access;
 
   DBUG_EXECUTE_IF("role_merge_stats", role_global_merges++;);
 
-  for (uint i= 0; i < grantee->role_grants.elements; i++)
+  for (size_t i= 0; i < grantee->role_grants.elements; i++)
   {
     ACL_ROLE *r= *dynamic_element(&grantee->role_grants, i, ACL_ROLE**);
-    grantee->access|= r->access;
+    grantee->access.merge_same_level(r->access);
   }
   return old != grantee->access;
 }
@@ -6593,7 +8370,7 @@ static int db_name_sort(const void *db1_, const void *db2_)
           2 - ACL_DB was added
           4 - ACL_DB was deleted
 */
-static int update_role_db(int merged, int first, privilege_t access,
+static int update_role_db(int merged, int first, access_t access,
                           const char *role)
 {
   if (first < 0)
@@ -6611,19 +8388,19 @@ static int update_role_db(int merged, int first, privilege_t access,
       1. it'll sort elements in the acl_dbs, so the pointers will become invalid
       2. we may need many of them, no need to sort every time
     */
-    DBUG_ASSERT(access);
+    DBUG_ASSERT(!access.is_empty());
     ACL_DB acl_db;
     acl_db.user= role;
     acl_db.host.hostname= const_cast<char*>("");
     acl_db.host.ip= acl_db.host.ip_mask= 0;
     acl_db.db= acl_dbs.at(first).db;
     acl_db.access= access;
-    acl_db.initial_access= NO_ACL;
+    acl_db.initial_access= access_t(NO_ACL);
     acl_db.sort= get_magic_sort("hdu", "", acl_db.db, role);
     acl_dbs.push(acl_db);
     return 2;
   }
-  else if (access == NO_ACL)
+  else if (access.is_empty())
   {
     /*
       there is ACL_DB but the role has no db privileges granted
@@ -6685,7 +8462,7 @@ static bool merge_role_db_privileges(ACL_ROLE *grantee, const char *dbname,
     is not necessarily the first and may be not present at all.
   */
   int first= -1, merged= -1;
-  privilege_t access(NO_ACL);
+  access_t access(NO_ACL);
   ulong update_flags= 0;
   for (int *p= dbs.front(); p <= dbs.back(); p++)
   {
@@ -6693,21 +8470,21 @@ static bool merge_role_db_privileges(ACL_ROLE *grantee, const char *dbname,
     { // new db name series
       update_flags|= update_role_db(merged, first, access, grantee->user.str);
       merged= -1;
-      access= NO_ACL;
+      access= access_t(NO_ACL);
       first= *p;
     }
     if (strcmp(acl_dbs.at(*p).user, grantee->user.str) == 0)
-      access|= acl_dbs.at(merged= *p).initial_access;
+      access.merge_same_level(acl_dbs.at(merged= *p).initial_access);
     else
-      access|= acl_dbs.at(*p).access;
+      access.merge_same_level(acl_dbs.at(*p).access);
   }
   update_flags|= update_role_db(merged, first, access, grantee->user.str);
 
   if (update_flags & 4)
   {
     // Remove elements marked for deletion.
-    uint count= 0;
-    for(uint i= 0; i < acl_dbs.elements(); i++)
+    size_t count= 0;
+    for(size_t i= 0; i < acl_dbs.elements(); i++)
     {
       ACL_DB *acl_db= &acl_dbs.at(i);
       if (acl_db->sort)
@@ -6752,9 +8529,9 @@ static int table_name_sort(const void *tbl1_, const void *tbl2_)
 static int update_role_columns(GRANT_TABLE *merged,
                                GRANT_TABLE **cur, GRANT_TABLE **last)
 {
-  privilege_t rights __attribute__((unused)) (NO_ACL);
+  IF_DBUG(access_t rights(NO_ACL);,)
   int changed= 0;
-  if (!merged->cols)
+  if (!merged->has_column_priv_info())
   {
     changed= merged->hash_columns.records > 0;
     my_hash_reset(&merged->hash_columns);
@@ -6781,7 +8558,7 @@ static int update_role_columns(GRANT_TABLE *merged,
       GRANT_COLUMN *mcol = (GRANT_COLUMN *)my_hash_search(mh,
                                   (uchar *)ccol->column, ccol->key_length);
       if (mcol)
-        mcol->rights|= ccol->rights;
+        mcol->rights.merge_same_level(ccol->rights);
       else
       {
         changed= 1;
@@ -6794,15 +8571,15 @@ restart:
   for (uint i=0 ; i < mh->records ; i++)
   {
     GRANT_COLUMN *col = (GRANT_COLUMN *)my_hash_element(mh, i);
-    rights|= col->rights;
-    if (!col->rights)
+    IF_DBUG(rights.merge_same_level(col->rights);,)
+    if (col->rights.is_empty())
     {
       changed= 1;
       my_hash_delete(mh, (uchar*)col);
       goto restart;
     }
   }
-  DBUG_ASSERT(rights == merged->cols);
+  DBUG_ASSERT(rights.allow_bits() == merged->cols);
   return changed;
 }
 
@@ -6824,7 +8601,7 @@ restart:
 */
 static int update_role_table_columns(GRANT_TABLE *merged,
                                      GRANT_TABLE **first, GRANT_TABLE **last,
-                                     privilege_t privs, privilege_t cols,
+                                     const access_t &privs, privilege_t cols,
                                      const char *role)
 {
   if (!first)
@@ -6838,15 +8615,16 @@ static int update_role_table_columns(GRANT_TABLE *merged,
       there's no GRANT_TABLE for this role (all table grants come from granted
       roles) we need to create it
     */
-    DBUG_ASSERT(privs | cols);
+    DBUG_ASSERT(!privs.is_empty()||cols);
     merged= new (&grant_memroot) GRANT_TABLE("", first[0]->db, role, first[0]->tname,
                                      privs, cols);
-    merged->init_privs= merged->init_cols= NO_ACL;
+    merged->init_privs= access_t(NO_ACL); // all privs are inherited
+    merged->init_cols= NO_ACL;
     update_role_columns(merged, first, last);
     column_priv_insert(merged);
     return 2;
   }
-  else if ((privs | cols) == NO_ACL)
+  else if (privs.is_empty() && cols == NO_ACL)
   {
     /*
       there is GRANT_TABLE object but the role has no table or column
@@ -6901,7 +8679,8 @@ static bool merge_role_table_and_column_privileges(ACL_ROLE *grantee,
   grants.sort(table_name_sort);
 
   GRANT_TABLE **first= NULL, *merged= NULL, **cur;
-  privilege_t privs(NO_ACL), cols(NO_ACL);
+  access_t privs(NO_ACL);
+  privilege_t cols(NO_ACL);
   ulong update_flags= 0;
   for (cur= grants.front(); cur <= grants.back(); cur++)
   {
@@ -6912,19 +8691,20 @@ static bool merge_role_table_and_column_privileges(ACL_ROLE *grantee,
       update_flags|= update_role_table_columns(merged, first, cur,
                                                privs, cols, grantee->user.str);
       merged= NULL;
-      privs= cols= NO_ACL;
+      privs= access_t(NO_ACL);
+      cols= NO_ACL;
       first= cur;
     }
     if (strcmp(cur[0]->user, grantee->user.str) == 0)
     {
       merged= cur[0];
       cols|= cur[0]->init_cols;
-      privs|= cur[0]->init_privs;
+      privs.merge_same_level(cur[0]->init_privs);
     }
     else
     {
       cols|= cur[0]->cols;
-      privs|= cur[0]->privs;
+      privs.merge_same_level(cur[0]->privs);
     }
   }
   update_flags|= update_role_table_columns(merged, first, cur,
@@ -6957,7 +8737,7 @@ static int routine_name_sort(const void *r1_,  const void *r2_)
           4 - GRANT_NAME was deleted
 */
 static int update_role_routines(GRANT_NAME *merged, GRANT_NAME **first,
-                                privilege_t privs, const char *role, HASH *hash)
+                                const access_t& privs, const char *role, HASH *hash)
 {
   if (!first)
     return 0;
@@ -6970,14 +8750,14 @@ static int update_role_routines(GRANT_NAME *merged, GRANT_NAME **first,
       there's no GRANT_NAME for this role (all routine grants come from granted
       roles) we need to create it
     */
-    DBUG_ASSERT(privs);
+    DBUG_ASSERT(!privs.is_empty());
     merged= new (&grant_memroot) GRANT_NAME("", first[0]->db, role, first[0]->tname,
                                     privs, true);
-    merged->init_privs= NO_ACL; // all privs are inherited
+    merged->init_privs= access_t(NO_ACL); // all privs are inherited
     my_hash_insert(hash, (uchar *)merged);
     return 2;
   }
-  else if (privs == NO_ACL)
+  else if (privs == access_t(NO_ACL))
   {
     /*
       there is GRANT_NAME but the role has no privileges granted
@@ -7028,7 +8808,7 @@ static bool merge_role_routine_grant_privileges(ACL_ROLE *grantee,
   grants.sort(routine_name_sort);
 
   GRANT_NAME **first= NULL, *merged= NULL;
-  privilege_t privs(NO_ACL);
+  access_t privs(NO_ACL);
   for (GRANT_NAME **cur= grants.front(); cur <= grants.back(); cur++)
   {
     if (!first ||
@@ -7038,17 +8818,17 @@ static bool merge_role_routine_grant_privileges(ACL_ROLE *grantee,
       update_flags|= update_role_routines(merged, first, privs,
                                           grantee->user.str, hash);
       merged= NULL;
-      privs= NO_ACL;
+      privs= access_t(NO_ACL);
       first= cur;
     }
     if (strcmp(cur[0]->user, grantee->user.str) == 0)
     {
       merged= cur[0];
-      privs|= cur[0]->init_privs;
+      privs.merge_same_level(cur[0]->init_privs);
     }
     else
     {
-      privs|= cur[0]->privs;
+      privs.merge_same_level(cur[0]->privs);
     }
   }
   update_flags|= update_role_routines(merged, first, privs,
@@ -7075,7 +8855,7 @@ static int merge_role_privileges(ACL_USER_BASE *,
   if (data->what != PRIVS_TO_MERGE::GLOBAL)
   {
     role_hash.insert(grantee);
-    for (uint i= 0; i < grantee->role_grants.elements; i++)
+    for (size_t i= 0; i < grantee->role_grants.elements; i++)
       role_hash.insert(*dynamic_element(&grantee->role_grants, i, ACL_ROLE**));
   }
 
@@ -7102,7 +8882,7 @@ static int merge_role_privileges(ACL_USER_BASE *,
     changed|= merge_role_routine_grant_privileges(grantee,
                             data->db, data->name, &role_hash,
                             &package_body_priv_hash);
-  return !changed; // don't recurse into the subgraph if privs didn't change
+  return !changed && !data->initial_load;
 }
 
 static
@@ -7132,10 +8912,10 @@ static bool copy_and_check_auth(LEX_USER *to, LEX_USER *from, THD *thd)
   to->auth= from->auth;
 
   // if changing auth for an existing user
-  if (has_auth(to, thd->lex) && find_user_exact(to->host.str, to->user.str))
+  if (has_auth(to, thd->lex) && find_user_exact(to->host, to->user))
   {
     mysql_mutex_unlock(&acl_cache->lock);
-    bool res= check_alter_user(thd, to->host.str, to->user.str);
+    bool res= check_alter_user(thd, to->host, to->user);
     mysql_mutex_lock(&acl_cache->lock);
     return res;
   }
@@ -7164,14 +8944,15 @@ static bool copy_and_check_auth(LEX_USER *to, LEX_USER *from, THD *thd)
 int mysql_table_grant(THD *thd, TABLE_LIST *table_list,
 		      List <LEX_USER> &user_list,
 		      List <LEX_COLUMN> &columns, privilege_t rights,
-		      bool revoke_grant)
+		      bool revoke_grant, bool is_deny)
 {
   privilege_t column_priv(NO_ACL);
   int result, res;
   List_iterator <LEX_USER> str_list (user_list);
   LEX_USER *Str, *tmp_Str;
   bool create_new_users=0;
-  const char *db_name, *table_name;
+  Lex_ident_db db_name;
+  Lex_ident_table table_name;
   DBUG_ENTER("mysql_table_grant");
 
   if (rights & ~TABLE_ACLS)
@@ -7196,8 +8977,8 @@ int mysql_table_grant(THD *thd, TABLE_LIST *table_list,
       {
         field_index_t unused_field_idx= NO_CACHED_FIELD_INDEX;
         TABLE_LIST *dummy;
-        Field *f=find_field_in_table_ref(thd, table_list, column->column.ptr(),
-                                         column->column.length(),
+        Field *f=find_field_in_table_ref(thd, table_list,
+                            Lex_ident_column(column->column.to_lex_cstring()),
                                          column->column.ptr(), NULL, NULL,
                                          ignored_tables_list_t(NULL), NULL,
                                          TRUE, FALSE, &unused_field_idx, FALSE,
@@ -7210,7 +8991,12 @@ int mysql_table_grant(THD *thd, TABLE_LIST *table_list,
         }
         if (unlikely(f == (Field *)-1))
           DBUG_RETURN(TRUE);
-        column_priv|= column->rights;
+        /*
+          Aggregate column allow bits in mysql.tables_priv/
+          GRANT_TABLE::cols
+        */
+        if (!is_deny)
+          column_priv|= column->rights;
       }
       close_mysql_tables(thd);
     }
@@ -7218,7 +9004,8 @@ int mysql_table_grant(THD *thd, TABLE_LIST *table_list,
     {
       if (!(rights & CREATE_ACL))
       {
-        if (!ha_table_exists(thd, &table_list->db, &table_list->table_name))
+        if (!ha_table_exists(thd, &table_list->db, &table_list->table_name,
+                             NULL, NULL, NULL, 0))
         {
           my_error(ER_NO_SUCH_TABLE, MYF(0), table_list->db.str,
                    table_list->alias.str);
@@ -7244,8 +9031,8 @@ int mysql_table_grant(THD *thd, TABLE_LIST *table_list,
     Don't open column table if we don't need it !
   */
   int tables_to_open= Table_user | Table_tables_priv;
-  if (column_priv ||
-      (revoke_grant && ((rights & COL_ACLS) || columns.elements)))
+  if (!is_deny &&
+     (column_priv ||(revoke_grant && ((rights & COL_ACLS) || columns.elements))))
     tables_to_open|= Table_columns_priv;
 
   /*
@@ -7286,23 +9073,24 @@ int mysql_table_grant(THD *thd, TABLE_LIST *table_list,
       continue;
     }
     /* Create user if needed */
-    error= copy_and_check_auth(Str, tmp_Str, thd) ||
+    error= copy_and_check_auth(Str, Str, thd) ||
            replace_user_table(thd, tables.user_table(), Str,
                                NO_ACL, revoke_grant, create_new_users,
-                               MY_TEST(thd->variables.sql_mode &
-                                       MODE_NO_AUTO_CREATE_USER));
+                               MY_TEST(!is_public(Str) &&
+                                       (thd->variables.sql_mode &
+                                        MODE_NO_AUTO_CREATE_USER)), is_deny);
     if (unlikely(error))
     {
       result= TRUE;				// Remember error
       continue;					// Add next user
     }
 
-    db_name= table_list->get_db_name().str;
-    table_name= table_list->get_table_name().str;
+    db_name= table_list->get_db_name();
+    table_name= table_list->get_table_name();
 
     /* Find/create cached table grant */
-    grant_table= table_hash_search(Str->host.str, NullS, db_name,
-                                   Str->user.str, table_name, 1);
+    grant_table= table_hash_search(Str->host.str, NullS, db_name.str,
+                                   Str->user.str, table_name.str, 1);
     if (!grant_table)
     {
       if (revoke_grant)
@@ -7312,9 +9100,12 @@ int mysql_table_grant(THD *thd, TABLE_LIST *table_list,
         result= TRUE;
         continue;
       }
-      grant_table= new (&grant_memroot) GRANT_TABLE(Str->host.str, db_name,
-                                                    Str->user.str, table_name,
-                                                    rights,
+      access_t r= is_deny ? access_t(NO_ACL, rights) : access_t(rights);
+      grant_table= new (&grant_memroot) GRANT_TABLE(Str->host.str,
+                                                    db_name.str,
+                                                    Str->user.str,
+                                                    table_name.str,
+                                                    r,
                                                     column_priv);
       if (!grant_table ||
           column_priv_insert(grant_table))
@@ -7324,8 +9115,14 @@ int mysql_table_grant(THD *thd, TABLE_LIST *table_list,
       }
     }
 
-    /* If revoke_grant, calculate the new column privilege for tables_priv */
-    if (revoke_grant)
+    /*
+      If revoke_grant, calculate the new column privilege for tables_priv
+
+      Note for deny,we skip it, deny calculates its own "closure"
+      that correctly handles all in-memory caches.
+      There is also no "column priv" for deny in the table
+    */
+    if (revoke_grant && !is_deny)
     {
       class LEX_COLUMN *column;
       List_iterator <LEX_COLUMN> column_iter(columns);
@@ -7335,11 +9132,12 @@ int mysql_table_grant(THD *thd, TABLE_LIST *table_list,
       while ((column = column_iter++))
       {
         grant_column = column_hash_search(grant_table,
-                                          column->column.ptr(),
-                                          column->column.length());
+                                          column->column.to_lex_cstring());
         if (grant_column)
         {
-          grant_column->init_rights&= ~(column->rights | rights);
+          privilege_t p= grant_column->init_rights.allow_bits();
+          p&= ~(column->rights | rights);
+          grant_column->init_rights.set_allow_bits(p);
           // If this is a role, rights will need to be reconstructed.
           grant_column->rights= grant_column->init_rights;
         }
@@ -7350,9 +9148,11 @@ int mysql_table_grant(THD *thd, TABLE_LIST *table_list,
       {
         grant_column= (GRANT_COLUMN*)
           my_hash_element(&grant_table->hash_columns, idx);
-        grant_column->init_rights&= ~rights;  // Fix other columns
+        privilege_t p= grant_column->init_rights.allow_bits();
+        p&= ~rights;
+        grant_column->init_rights.set_allow_bits(p);  // Fix other columns
         grant_column->rights= grant_column->init_rights;
-        column_priv|= grant_column->init_rights;
+        column_priv|= p;
       }
     }
     else
@@ -7365,19 +9165,20 @@ int mysql_table_grant(THD *thd, TABLE_LIST *table_list,
 
     /* TODO(cvicentiu) refactor replace_table_table to use Tables_priv_table
        instead of TABLE directly. */
-    if (tables.columns_priv_table().table_exists())
+    if (is_deny || tables.columns_priv_table().table_exists())
     {
       /* TODO(cvicentiu) refactor replace_column_table to use Columns_priv_table
          instead of TABLE directly. */
-      if (replace_column_table(grant_table, tables.columns_priv_table().table(),
-                               *Str, columns, db_name, table_name, rights,
-                               revoke_grant))
+      if (replace_column_table(grant_table, tables.user_table(),tables.columns_priv_table().table(),
+                               *Str, columns,
+                               db_name.str, table_name.str, rights,
+                               revoke_grant,is_deny))
 	result= TRUE;
     }
-    if ((res= replace_table_table(thd, grant_table,
+    if ((res= replace_table_table(thd, tables.user_table(), grant_table,
                                   tables.tables_priv_table().table(),
-                                  *Str, db_name, table_name,
-                                  rights, column_priv, revoke_grant)))
+                                  *Str, db_name.str, table_name.str,
+                                  rights, column_priv, revoke_grant, is_deny)))
     {
       if (res > 0)
       {
@@ -7386,8 +9187,9 @@ int mysql_table_grant(THD *thd, TABLE_LIST *table_list,
       }
     }
     if (Str->is_role())
-      propagate_role_grants(find_acl_role(Str->user.str),
-                            PRIVS_TO_MERGE::TABLE_COLUMN, db_name, table_name);
+      propagate_role_grants(find_acl_role(Str->user, true),
+                            PRIVS_TO_MERGE::TABLE_COLUMN,
+                            db_name.str, table_name.str);
   }
 
   thd->mem_root= old_root;
@@ -7424,7 +9226,7 @@ int mysql_table_grant(THD *thd, TABLE_LIST *table_list,
 bool mysql_routine_grant(THD *thd, TABLE_LIST *table_list,
                          const Sp_handler *sph,
 			 List <LEX_USER> &user_list, privilege_t rights,
-			 bool revoke_grant, bool write_to_binlog)
+			 bool revoke_grant, bool write_to_binlog, bool is_deny)
 {
   List_iterator <LEX_USER> str_list (user_list);
   LEX_USER *Str, *tmp_Str;
@@ -7474,8 +9276,8 @@ bool mysql_routine_grant(THD *thd, TABLE_LIST *table_list,
     if (copy_and_check_auth(Str, tmp_Str, thd) ||
         replace_user_table(thd, tables.user_table(), Str,
 			   NO_ACL, revoke_grant, create_new_users,
-                           MY_TEST(thd->variables.sql_mode &
-                                     MODE_NO_AUTO_CREATE_USER)))
+                           !is_public(Str) && (thd->variables.sql_mode &
+                                     MODE_NO_AUTO_CREATE_USER),is_deny))
     {
       result= TRUE;
       continue;
@@ -7485,7 +9287,7 @@ bool mysql_routine_grant(THD *thd, TABLE_LIST *table_list,
     table_name= table_list->table_name.str;
     grant_name= routine_hash_search(Str->host.str, NullS, db_name,
                                     Str->user.str, table_name, sph, 1);
-    if (revoke_grant && (!grant_name || !grant_name->init_privs))
+    if (revoke_grant && (!grant_name || grant_name->init_privs.is_empty()))
     {
       my_error(ER_NONEXISTING_PROC_GRANT, MYF(0),
                Str->user.str, Str->host.str, table_name);
@@ -7495,9 +9297,10 @@ bool mysql_routine_grant(THD *thd, TABLE_LIST *table_list,
     if (!grant_name)
     {
       DBUG_ASSERT(!revoke_grant);
+      access_t access= is_deny ? access_t(NO_ACL, rights) : access_t(rights);
       grant_name= new GRANT_NAME(Str->host.str, db_name,
                                  Str->user.str, table_name,
-                                 rights, TRUE);
+                                 access, TRUE);
       if (!grant_name ||
           my_hash_insert(sph->get_priv_hash(), (uchar*) grant_name))
       {
@@ -7506,21 +9309,22 @@ bool mysql_routine_grant(THD *thd, TABLE_LIST *table_list,
       }
     }
 
-    if (replace_routine_table(thd, grant_name, tables.procs_priv_table().table(),
-          *Str, db_name, table_name, sph, rights, revoke_grant) != 0)
+    if (replace_routine_table(thd, grant_name,tables.user_table(),
+          tables.procs_priv_table().table(), *Str, db_name, table_name,
+          sph, rights, revoke_grant,is_deny) != 0)
     {
       result= TRUE;
       continue;
     }
     if (Str->is_role())
-      propagate_role_grants(find_acl_role(Str->user.str),
+      propagate_role_grants(find_acl_role(Str->user, true),
                             sp_privs_to_merge(sph->type()),
                             db_name, table_name);
   }
   thd->mem_root= old_root;
   mysql_mutex_unlock(&acl_cache->lock);
 
-  if (write_to_binlog)
+  if (write_to_binlog && !result)
   {
     if (write_bin_log(thd, FALSE, thd->query(), thd->query_length()))
       result= TRUE;
@@ -7607,12 +9411,42 @@ static bool can_grant_role(THD *thd, ACL_ROLE *role)
   if (!sctx->is_user_defined()) // galera
     return true;
 
-  ACL_USER *grantee= find_user_exact(sctx->priv_host, sctx->priv_user);
+  ACL_USER *grantee= find_user_exact(Lex_cstring_strlen(sctx->priv_host),
+                                     Lex_cstring_strlen(sctx->priv_user));
   if (!grantee)
     return false;
 
   return traverse_role_graph_down(grantee, role, NULL,
                                   can_grant_role_callback) == -1;
+}
+
+
+/**
+  Find the role and, if @a check_privilege is set, check that
+  the current user may also grant it.
+
+  The caller must hold acl_cache->lock.
+
+  @return the role, or NULL with the error reported by my_error()
+*/
+static ACL_ROLE *find_grantable_role(THD *thd, LEX_CSTRING &rolename,
+                                     bool check_privilege)
+{
+  mysql_mutex_assert_owner(&acl_cache->lock);
+
+  ACL_ROLE *role= find_acl_role(rolename, false);
+  if (!role)
+  {
+    my_error(ER_INVALID_ROLE, MYF(0), rolename.str);
+    return NULL;
+  }
+  if (check_privilege && !can_grant_role(thd, role))
+  {
+    my_error(ER_ACCESS_DENIED_NO_PASSWORD_ERROR, MYF(0),
+             thd->security_ctx->priv_user, thd->security_ctx->priv_host);
+    return NULL;
+  }
+  return role;
 }
 
 
@@ -7626,6 +9460,7 @@ bool mysql_grant_role(THD *thd, List <LEX_USER> &list, bool revoke)
   DBUG_ASSERT(list.elements >= 2);
   int result;
   bool create_new_user, no_auto_create_user;
+  bool check_privilege; /* no initializer: the TOI goto jumps past it */
   String wrong_users;
   LEX_USER *user, *granted_role;
   LEX_CSTRING rolename;
@@ -7642,29 +9477,58 @@ bool mysql_grant_role(THD *thd, List <LEX_USER> &list, bool revoke)
   rolename= granted_role->user;
 
   create_new_user= test_if_create_new_users(thd);
-  no_auto_create_user= MY_TEST(thd->variables.sql_mode &
-                               MODE_NO_AUTO_CREATE_USER);
+  no_auto_create_user= thd->variables.sql_mode & MODE_NO_AUTO_CREATE_USER;
 
   Grant_tables tables;
+
+#ifdef WITH_WSREP
+  /*
+    With wsrep, check the privilege before TOI replicates the statement:
+    the applier runs with a non-user security context, for which
+    can_grant_role() always succeeds, so a statement refused here would
+    otherwise still be applied by the other nodes.
+
+    Appliers and replayers do not begin TOI (see wsrep_to_isolation_begin()),
+    so for them the check below under the locks is enough.
+  */
+  if (WSREP(thd) && wsrep_thd_is_local(thd))
+  {
+    mysql_mutex_lock(&acl_cache->lock);
+    role= find_grantable_role(thd, rolename, true);
+    mysql_mutex_unlock(&acl_cache->lock);
+    if (!role)
+      DBUG_RETURN(TRUE);
+  }
+#endif /* WITH_WSREP */
+
+  DEBUG_SYNC(thd, "grant_role_before_toi");
+  WSREP_TO_ISOLATION_BEGIN(WSREP_MYSQL_DB, NULL, NULL);
+
+  /*
+    The role or the privileges may change before the locks below are
+    taken, so the role is looked up and the privilege checked again.
+
+    Under TOI, the privilege check done before replication is final: the
+    appliers on the other nodes skip it, so checking again here could
+    refuse the statement on this node only, if an ACL change was ordered
+    between the check and the start of TOI. The role lookup is repeated
+    in any case, it gives the same result on every node.
+  */
+  check_privilege= true;
+#ifdef WITH_WSREP
+  if (WSREP(thd) && wsrep_thd_is_local_toi(thd))
+    check_privilege= false;
+#endif /* WITH_WSREP */
+
   if ((result= tables.open_and_lock(thd, Table_user | Table_roles_mapping, TL_WRITE)))
     DBUG_RETURN(result != 1);
 
   mysql_rwlock_wrlock(&LOCK_grant);
   mysql_mutex_lock(&acl_cache->lock);
-  if (!(role= find_acl_role(rolename.str)))
+  if (!(role= find_grantable_role(thd, rolename, check_privilege)))
   {
     mysql_mutex_unlock(&acl_cache->lock);
     mysql_rwlock_unlock(&LOCK_grant);
-    my_error(ER_INVALID_ROLE, MYF(0), rolename.str);
-    DBUG_RETURN(TRUE);
-  }
-
-  if (!can_grant_role(thd, role))
-  {
-    mysql_mutex_unlock(&acl_cache->lock);
-    mysql_rwlock_unlock(&LOCK_grant);
-    my_error(ER_ACCESS_DENIED_NO_PASSWORD_ERROR, MYF(0),
-             thd->security_ctx->priv_user, thd->security_ctx->priv_host);
     DBUG_RETURN(TRUE);
   }
 
@@ -7677,15 +9541,14 @@ bool mysql_grant_role(THD *thd, List <LEX_USER> &list, bool revoke)
       /* current_role is NONE */
       if (!thd->security_ctx->priv_role[0])
       {
-        my_error(ER_INVALID_ROLE, MYF(0), "NONE");
-        append_str(&wrong_users, STRING_WITH_LEN("NONE"));
+        my_error(ER_INVALID_ROLE, MYF(0), none.str);
+        append_str(&wrong_users, none.str, none.length);
         result= 1;
         continue;
       }
-      if (!(role_as_user= find_acl_role(thd->security_ctx->priv_role)))
+      const Lex_cstring_strlen ls(thd->security_ctx->priv_role);
+      if (!(role_as_user= find_acl_role(ls, true)))
       {
-        LEX_CSTRING ls= { thd->security_ctx->priv_role,
-                          strlen(thd->security_ctx->priv_role) };
         append_user(thd, &wrong_users, &ls, &empty_clex_str);
         result= 1;
         continue;
@@ -7711,22 +9574,26 @@ bool mysql_grant_role(THD *thd, List <LEX_USER> &list, bool revoke)
     }
     else
     {
-      username= user->user;
       if (user->host.str)
         hostname= user->host;
       else
-      if ((role_as_user= find_acl_role(user->user.str)))
-        hostname= empty_clex_str;
-      else
-      {
-        if (is_invalid_role_name(username.str))
-        {
-          append_user(thd, &wrong_users, &username, &empty_clex_str);
-          result= 1;
-          continue;
-        }
-        hostname= host_not_specified;
+      switch (check_role_name(&user->user, true)) {
+      case ROLE_NAME_INVALID:
+        append_user(thd, &wrong_users, &user->user, &empty_clex_str);
+        result= 1;
+        continue;
+      case ROLE_NAME_PUBLIC:
+        user->host= hostname= empty_clex_str;
+        role_as_user= acl_public;
+        break;
+      case ROLE_NAME_OK:
+        if ((role_as_user= find_acl_role(user->user, false)))
+          hostname= empty_clex_str;
+        else
+          hostname= host_not_specified;
+        break;
       }
+      username= user->user;
     }
 
     ROLE_GRANT_PAIR *hash_entry= find_role_grant_pair(&username, &hostname,
@@ -7735,25 +9602,29 @@ bool mysql_grant_role(THD *thd, List <LEX_USER> &list, bool revoke)
 
     if (has_auth(user, thd->lex))
       DBUG_ASSERT(!grantee);
-    else if (!grantee)
-      grantee= find_user_exact(hostname.str, username.str);
+    else if (!grantee && !is_public(user))
+      grantee= find_user_exact(hostname, username);
 
     if (!grantee && !revoke)
     {
       LEX_USER user_combo = *user;
-      user_combo.host = hostname;
       user_combo.user = username;
+      user_combo.host = hostname;
 
       if (copy_and_check_auth(&user_combo, &user_combo, thd) ||
           replace_user_table(thd, tables.user_table(), &user_combo, NO_ACL,
                              false, create_new_user,
-                             no_auto_create_user))
+                             (!is_public(&user_combo) && no_auto_create_user),
+                             false))
       {
         append_user(thd, &wrong_users, &username, &hostname);
         result= 1;
         continue;
       }
-      grantee= find_user_exact(hostname.str, username.str);
+      if (!is_public(&user_combo))
+        grantee= find_user_exact(hostname, username);
+      else
+        grantee= role_as_user= acl_public;
 
       /* either replace_user_table failed, or we've added the user */
       DBUG_ASSERT(grantee);
@@ -7857,50 +9728,54 @@ bool mysql_grant_role(THD *thd, List <LEX_USER> &list, bool revoke)
   mysql_rwlock_unlock(&LOCK_grant);
 
   DBUG_RETURN(result);
+
+#ifdef WITH_WSREP
+wsrep_error_label:
+  DBUG_RETURN(TRUE);
+#endif /* WITH_WSREP */
 }
 
 
-bool mysql_grant(THD *thd, const char *db, List <LEX_USER> &list,
-                 privilege_t rights, bool revoke_grant, bool is_proxy)
+static
+bool mysql_grant(THD *thd, LEX_CSTRING db, List <LEX_USER> &list,
+                 privilege_t rights, bool revoke_grant, bool is_proxy, bool is_deny)
 {
   List_iterator <LEX_USER> str_list (list);
   LEX_USER *Str, *tmp_Str, *proxied_user= NULL;
-  char tmp_db[SAFE_NAME_LEN+1];
+  IdentBuffer<SAFE_NAME_LEN + MY_CS_MBMAXLEN> tmp_db;
   bool create_new_users=0;
   int result;
   DBUG_ENTER("mysql_grant");
 
-  if (lower_case_table_names && db)
+  if (lower_case_table_names && db.str)
   {
-    char *end= strnmov(tmp_db,db, sizeof(tmp_db));
-    if (end >= tmp_db + sizeof(tmp_db))
+    if (tmp_db.copy_casedn(db).length() > SAFE_NAME_LEN)
     {
-      my_error(ER_WRONG_DB_NAME ,MYF(0), db);
+      my_error(ER_WRONG_DB_NAME ,MYF(0), db.str);
       DBUG_RETURN(TRUE);
     }
-    my_casedn_str(files_charset_info, tmp_db);
-    db=tmp_db;
+    db= tmp_db.to_lex_cstring();
   }
 
-  if (db)
+  if (db.str)
   {
     /*
       Reject a db name that would not fit in the mysql.db.Db column instead of
       silently truncating it into a non-functional grant (MDEV-39047). Escaping
       wildcards (\_ \%) can make the stored name longer than the actual db name.
     */
-    Lex_cstring_strlen db_str(db);
+    Lex_cstring_strlen db_str(db.str);
     if (check_string_char_length(&db_str, 0, max_dbname_length,
                                  system_charset_info, 1))
     {
-      my_error(ER_WRONG_DB_NAME, MYF(0), db);
+      my_error(ER_WRONG_DB_NAME, MYF(0), db.str);
       DBUG_RETURN(TRUE);
     }
   }
 
   if (is_proxy)
   {
-    DBUG_ASSERT(!db);
+    DBUG_ASSERT(!db.str);
     proxied_user= str_list++;
   }
 
@@ -7936,19 +9811,20 @@ bool mysql_grant(THD *thd, const char *db, List <LEX_USER> &list,
 
     if (copy_and_check_auth(Str, tmp_Str, thd) ||
         replace_user_table(thd, tables.user_table(), Str,
-                           (!db ? rights : NO_ACL),
+                           (!db.str ? rights : NO_ACL),
                            revoke_grant, create_new_users,
-                           MY_TEST(thd->variables.sql_mode &
-                                   MODE_NO_AUTO_CREATE_USER)))
+                           MY_TEST(!is_public(Str) &&
+                                   (thd->variables.sql_mode &
+                                    MODE_NO_AUTO_CREATE_USER)), is_deny))
       result= true;
-    else if (db)
+    else if (db.str)
     {
       privilege_t db_rights(rights & DB_ACLS);
       if (db_rights  == rights)
       {
-	if (replace_db_table(tables.db_table().table(), db, *Str, db_rights,
-			     revoke_grant))
-	  result= true;
+        if (replace_db_table(tables.user_table(),tables.db_table().table(), db.str,
+                             *Str, db_rights, revoke_grant, is_deny))
+          result= true;
       }
       else
       {
@@ -7963,9 +9839,10 @@ bool mysql_grant(THD *thd, const char *db, List <LEX_USER> &list,
         result= true;
     }
     if (Str->is_role())
-      propagate_role_grants(find_acl_role(Str->user.str),
-                            db ? PRIVS_TO_MERGE::DB : PRIVS_TO_MERGE::GLOBAL,
-                            db);
+      propagate_role_grants(find_acl_role(Str->user, true),
+                            db.str ? PRIVS_TO_MERGE::DB :
+                                     PRIVS_TO_MERGE::GLOBAL,
+                            db.str);
   }
   mysql_mutex_unlock(&acl_cache->lock);
 
@@ -8016,6 +9893,9 @@ bool grant_init()
   if (!(thd= new THD(0)))
     DBUG_RETURN(1);				/* purecov: deadcode */
   thd->store_globals();
+  thd->set_query_inner((char*) STRING_WITH_LEN("intern:grant_init"),
+                       default_charset_info);
+
   return_val=  grant_reload(thd);
   delete thd;
   DBUG_RETURN(return_val);
@@ -8038,6 +9918,7 @@ bool grant_init()
 */
 
 static bool grant_load(THD *thd,
+                       const User_table &user_table,
                        const Tables_priv_table& tables_priv,
                        const Columns_priv_table& columns_priv,
                        const Procs_priv_table& procs_priv)
@@ -8098,6 +9979,17 @@ static bool grant_load(THD *thd,
 	}
       }
 
+      if (!valid_host_mask(mem_check->host.hostname))
+      {
+        char entry[NAME_LEN + USERNAME_LENGTH + HOSTNAME_LENGTH + 3];
+        my_snprintf(entry, sizeof(entry), "%s %s@%s", safe_str(mem_check->tname),
+                    mem_check->user, safe_str(mem_check->host.hostname));
+        sql_print_warning(ER_DEFAULT(ER_ACL_ENTRY_IGNORED_BAD_HOST_MASK),
+                          "tables_priv", entry);
+        delete mem_check;
+        continue;
+      }
+
       if (! mem_check->ok())
 	delete mem_check;
       else if (column_priv_insert(mem_check))
@@ -8141,6 +10033,18 @@ static bool grant_load(THD *thd,
             continue;
           }
         }
+
+        if (!valid_host_mask(mem_check->host.hostname))
+        {
+          char entry[NAME_LEN + USERNAME_LENGTH + HOSTNAME_LENGTH + 3];
+          my_snprintf(entry, sizeof(entry), "%s %s@%s",
+                      safe_str(mem_check->tname), mem_check->user,
+                      safe_str(mem_check->host.hostname));
+          sql_print_warning(ER_DEFAULT(ER_ACL_ENTRY_IGNORED_BAD_HOST_MASK),
+                            "procs_priv", entry);
+          delete mem_check;
+          continue;
+        }
         enum_sp_type type= (enum_sp_type)procs_priv.routine_type()->val_int();
         const Sp_handler *sph= Sp_handler::handler(type);
         if (!sph || !(hash= sph->get_priv_hash()))
@@ -8151,7 +10055,7 @@ static bool grant_load(THD *thd,
           continue;
         }
 
-        mem_check->privs= fix_rights_for_procedure(mem_check->privs);
+        mem_check->privs.set_allow_bits(fix_rights_for_procedure(mem_check->privs.allow_bits()));
         mem_check->init_privs= mem_check->privs;
         if (! mem_check->ok())
           delete mem_check;
@@ -8165,6 +10069,51 @@ static bool grant_load(THD *thd,
     }
   }
 
+  /* Read and apply denies, if there are any. */
+  if (user_table_has_denies)
+  {
+    READ_RECORD read_record_info;
+    if (user_table.init_read_record(&read_record_info))
+    {
+      sql_print_error("Failed to read mysql.global_priv for DENY privileges");
+      return_val= 1;
+      goto end_unlock_p;
+    }
+    TABLE *user_tbl= user_table.table();
+    Field *host_field= user_tbl->field[0];
+    Field *user_field= user_tbl->field[1];
+    StringBuffer<HOSTNAME_LENGTH + 1> host_buf;
+    StringBuffer<USERNAME_LENGTH + 1> user_buf;
+    while (!(read_record_info.read_record()))
+    {
+      LEX_USER combo;
+      combo.init();
+      combo.user.str= combo.host.str= "";
+      if (!host_field->is_null())
+      {
+        combo.host.str= host_field->val_str(&host_buf)->c_ptr();
+        combo.host.length= host_buf.length();
+      }
+      if (!user_field->is_null())
+      {
+        combo.user.str= user_field->val_str(&user_buf)->c_ptr();
+        combo.user.length= user_buf.length();
+      }
+
+      mysql_mutex_lock(&acl_cache->lock);
+      int ret= apply_all_denies_to_caches(user_table, combo);
+      mysql_mutex_unlock(&acl_cache->lock);
+      if (ret)
+      {
+        sql_print_error("Failed to apply DENY privileges during grant load "
+                        "for '%s'@'%s'",
+                        safe_str(combo.user.str), safe_str(combo.host.str));
+        return_val= 1;
+        break;
+      }
+    }
+    end_read_record(&read_record_info);
+  }
 end_unlock_p:
   if (p_table)
     p_table->file->ha_index_end();
@@ -8183,7 +10132,7 @@ static my_bool propagate_role_grants_action(void *role_ptr,
     return 0;
 
   mysql_mutex_assert_owner(&acl_cache->lock);
-  PRIVS_TO_MERGE data= { PRIVS_TO_MERGE::ALL, 0, 0 };
+  PRIVS_TO_MERGE data= { PRIVS_TO_MERGE::ALL, 0, 0, true };
   traverse_role_graph_up(role, &data, NULL, merge_role_privileges);
   return 0;
 }
@@ -8218,7 +10167,7 @@ bool grant_reload(THD *thd)
   */
 
   Grant_tables tables;
-  const uint tables_to_open= Table_tables_priv | Table_columns_priv| Table_procs_priv;
+  const uint tables_to_open= Table_user | Table_tables_priv | Table_columns_priv| Table_procs_priv;
   if ((result= tables.open_and_lock(thd, tables_to_open, TL_READ)))
     DBUG_RETURN(result != 1);
 
@@ -8237,6 +10186,7 @@ bool grant_reload(THD *thd)
   old_mem= grant_memroot;
 
   if ((result= grant_load(thd,
+                          tables.user_table(),
                           tables.tables_priv_table(),
                           tables.columns_priv_table(),
                           tables.procs_priv_table())))
@@ -8271,6 +10221,7 @@ bool grant_reload(THD *thd)
   DBUG_RETURN(result);
 }
 
+static bool has_any_table_or_column_priv_for_show(GRANT_INFO *grant);
 
 /**
   @brief Check table level grants
@@ -8322,10 +10273,9 @@ bool check_grant(THD *thd, privilege_t want_access, TABLE_LIST *tables,
   TABLE_LIST *first_not_own_table= thd->lex->first_not_own_table();
   Security_context *sctx= thd->security_ctx;
   uint i;
-  privilege_t original_want_access(want_access);
+  const privilege_t original_want_access(want_access);
+  privilege_t denied;
   bool locked= 0;
-  GRANT_TABLE *grant_table;
-  GRANT_TABLE *grant_table_role= NULL;
   DBUG_ENTER("check_grant");
   DBUG_ASSERT(number > 0);
 
@@ -8383,11 +10333,14 @@ bool check_grant(THD *thd, privilege_t want_access, TABLE_LIST *tables,
 
     if (access)
     {
-      switch(access->check(orig_want_access, &t_ref->grant.privilege,
-                           any_combination_will_do))
+      privilege_t p(t_ref->grant.privilege.allow_bits());
+      auto acc_check= access->check(orig_want_access, &p,
+                           any_combination_will_do);
+      t_ref->grant.privilege.set_allow_bits(p);
+      switch(acc_check)
       {
       case ACL_INTERNAL_ACCESS_GRANTED:
-        t_ref->grant.privilege|= orig_want_access;
+        t_ref->grant.privilege.force_allow(orig_want_access);
         t_ref->grant.want_privilege= NO_ACL;
         continue;
       case ACL_INTERNAL_ACCESS_DENIED:
@@ -8434,46 +10387,68 @@ bool check_grant(THD *thd, privilege_t want_access, TABLE_LIST *tables,
         Note that during creation of temporary table we still need to check
         if user has CREATE_TMP_ACL.
       */
-      t_ref->grant.privilege|= TMP_TABLE_ACLS;
+      t_ref->grant.privilege.force_allow(TMP_TABLE_ACLS);
       t_ref->grant.want_privilege= NO_ACL;
       continue;
     }
+    /* Check if some required privs were denied */
+    denied= t_ref->grant.privilege.denied_privs(original_want_access);
+    if (denied)
+    {
+      want_access= denied;
+      goto err;
+    }
 
+    if (any_combination_will_do && (t_ref->grant.privilege & want_access))
+    {
+      t_ref->grant.want_privilege= NO_ACL;
+      continue;
+    }
     if (!locked)
     {
       locked= 1;
       mysql_rwlock_rdlock(&LOCK_grant);
     }
 
-    grant_table= table_hash_search(sctx->host, sctx->ip,
-                                   t_ref->get_db_name().str,
-                                   sctx->priv_user,
-                                   t_ref->get_table_name().str,
-                                   FALSE);
-    if (sctx->priv_role[0])
-      grant_table_role= table_hash_search("", NULL, t_ref->get_db_name().str,
-                                          sctx->priv_role,
-                                          t_ref->get_table_name().str,
-                                          TRUE);
+    t_ref->grant.read(sctx, t_ref->get_db_name().str,
+                      t_ref->get_table_name().str);
 
-    if (!grant_table && !grant_table_role)
+    const access_t agg_privs= t_ref->grant.aggregate_privs();
+    privilege_t agg_cols= t_ref->grant.aggregate_cols();
+    t_ref->grant.privilege= merge_with_parent(agg_privs,
+                                              t_ref->grant.privilege);
+
+    want_access&= ~t_ref->grant.privilege;
+    if (!want_access || (any_combination_will_do &&
+                        (t_ref->grant.privilege & original_want_access)))
     {
-      want_access&= ~t_ref->grant.privilege;
-      goto err;					// No grants
+      t_ref->grant.want_privilege= NO_ACL;
+      continue;
     }
 
-    /*
-      For SHOW COLUMNS, SHOW INDEX it is enough to have some
-      privileges on any column combination on the table.
-    */
-    if (any_combination_will_do)
-      continue;
+    if (agg_privs.is_empty() && agg_cols == NO_ACL)
+    {
+      /* No table_* entries (user/role/public). */
+      goto err; // No grants
+    }
 
-    t_ref->grant.grant_table_user= grant_table; // Remember for column test
-    t_ref->grant.grant_table_role= grant_table_role;
-    t_ref->grant.version= grant_version;
-    t_ref->grant.privilege|= grant_table ? grant_table->privs : NO_ACL;
-    t_ref->grant.privilege|= grant_table_role ? grant_table_role->privs : NO_ACL;
+    if (any_combination_will_do)
+    {
+      /*
+        SHOW COLUMNS/INDEX accepts any *explicit* table/column privilege.
+        Inherited grants don't count; inherited denies must be respected.
+      */
+      if (has_any_table_or_column_priv_for_show(&t_ref->grant))
+      {
+        t_ref->grant.want_privilege= NO_ACL;
+        continue;
+      }
+      else
+      {
+        goto err;
+      }
+    }
+
     t_ref->grant.want_privilege= ((want_access & COL_ACLS) & ~t_ref->grant.privilege);
 
     if (!(~t_ref->grant.privilege & want_access))
@@ -8507,19 +10482,61 @@ err:
 }
 
 
-static void check_grant_column_int(GRANT_TABLE *grant_table, const char *name,
-                                   uint length, privilege_t *want_access)
+static access_t check_grant_column_int(GRANT_TABLE *grant_table,
+                                   const Lex_ident_column &name)
 {
   if (grant_table)
   {
-    *want_access&= ~grant_table->privs;
-    if (*want_access & grant_table->cols)
-    {
-      GRANT_COLUMN *grant_column= column_hash_search(grant_table, name, length);
-      if (grant_column)
-        *want_access&= ~grant_column->rights;
-    }
+    access_t acc_col= access_t(NO_ACL);
+    GRANT_COLUMN *grant_column= column_hash_search(grant_table, name);
+    if (grant_column)
+      acc_col= grant_column->rights;
+    acc_col.merge_with_parent(grant_table->privs);
+    return acc_col;
   }
+  return access_t(NO_ACL);
+}
+
+inline access_t GRANT_INFO::aggregate_privs()
+{
+  return merge_same_level(
+      grant_table_user ? grant_table_user->privs : access_t(NO_ACL),
+      grant_table_role ? grant_table_role->privs : access_t(NO_ACL),
+      grant_public ? grant_public->privs : access_t(NO_ACL));
+}
+
+inline privilege_t GRANT_INFO::aggregate_cols()
+{
+  return (grant_table_user ? grant_table_user->cols : NO_ACL) |
+         (grant_table_role ?  grant_table_role->cols : NO_ACL) |
+         (grant_public ?  grant_public->cols : NO_ACL);
+}
+
+
+void GRANT_INFO::refresh(const Security_context *sctx,
+                         const char *db, const char *table)
+{
+  if (version != grant_version)
+    read(sctx, db, table);
+}
+
+void GRANT_INFO::read(const Security_context *sctx,
+                         const char *db, const char *table)
+{
+#ifdef EMBEDDED_LIBRARY
+  grant_table_user= grant_table_role= grant_public= NULL;
+#else
+  grant_table_user=
+    table_hash_search(sctx->host, sctx->ip, db, sctx->priv_user,
+                      table, FALSE);         /* purecov: inspected */
+  grant_table_role=
+    sctx->priv_role[0] ? table_hash_search("", NULL, db, sctx->priv_role,
+                                           table, TRUE) : NULL;
+  grant_public=
+    acl_public ? table_hash_search("", NULL, db, public_name.str,
+                                   table, TRUE) : NULL;
+#endif
+  version= grant_version;		/* purecov: inspected */
 }
 
 /*
@@ -8532,7 +10549,6 @@ static void check_grant_column_int(GRANT_TABLE *grant_table, const char *name,
     db_name              db name
     table_name           table  name
     name                 column name
-    length               column name length
     sctx                 security context
 
   RETURN
@@ -8541,48 +10557,51 @@ static void check_grant_column_int(GRANT_TABLE *grant_table, const char *name,
 */
 
 bool check_grant_column(THD *thd, GRANT_INFO *grant,
-			const char *db_name, const char *table_name,
-			const char *name, size_t length,  Security_context *sctx)
+                        const char *db_name, const char *table_name,
+                        const Lex_ident_column &column_name,
+                        Security_context *sctx)
 {
-  privilege_t want_access(grant->want_privilege & ~grant->privilege);
+  privilege_t want_access;
+  access_t acc(NO_ACL);
   DBUG_ENTER("check_grant_column");
-  DBUG_PRINT("enter", ("table: %s  want_access: %llx",
-                       table_name, (longlong) want_access));
+  DBUG_PRINT("info", ("table: %s  want_access: %llx", table_name,
+                      (longlong) grant->want_privilege));
 
+  want_access= grant->privilege.denied_privs(grant->want_privilege);
+  if (want_access)
+    goto err;
+
+  want_access= grant->want_privilege & ~grant->privilege;
   if (!want_access)
     DBUG_RETURN(0);				// Already checked
 
   mysql_rwlock_rdlock(&LOCK_grant);
 
   /* reload table if someone has modified any grants */
+  grant->refresh(sctx, db_name, table_name);
 
-  if (grant->version != grant_version)
-  {
-    grant->grant_table_user=
-      table_hash_search(sctx->host, sctx->ip, db_name,
-			sctx->priv_user,
-			table_name, 0);         /* purecov: inspected */
-    grant->grant_table_role=
-      sctx->priv_role[0] ? table_hash_search("", NULL, db_name,
-                                             sctx->priv_role,
-                                             table_name, TRUE) : NULL;
-    grant->version= grant_version;		/* purecov: inspected */
-  }
+  acc= merge_same_level(
+      check_grant_column_int(grant->grant_table_user, column_name),
+      check_grant_column_int(grant->grant_table_role, column_name),
+      check_grant_column_int(grant->grant_public, column_name));
 
-  check_grant_column_int(grant->grant_table_user, name, (uint)length,
-                         &want_access);
-  check_grant_column_int(grant->grant_table_role, name, (uint)length,
-                         &want_access);
-
+  acc.merge_with_parent(grant->privilege);
   mysql_rwlock_unlock(&LOCK_grant);
+
+
+  // column level denies are on "leaf" hierachy level, no subtree
+  DBUG_ASSERT(!acc.deny_subtree());
+
+  want_access= grant->want_privilege & ~acc;
   if (!want_access)
     DBUG_RETURN(0);
 
+err:
   char command[128];
   get_privilege_desc(command, sizeof(command), want_access);
-  /* TODO perhaps error should print current rolename aswell */
+  /* TODO perhaps error should print current rolename as well */
   my_error(ER_COLUMNACCESS_DENIED_ERROR, MYF(0), command, sctx->priv_user,
-           sctx->host_or_ip, name, table_name);
+           sctx->host_or_ip, column_name.str, table_name);
   DBUG_RETURN(1);
 }
 
@@ -8604,7 +10623,7 @@ bool check_grant_column(THD *thd, GRANT_INFO *grant,
     reference where the column is checked. The function provides a
     generic interface to check column access rights that hides the
     heterogeneity of the column representation - whether it is a view
-    or a stored table colum.
+    or a stored table column.
 
   RETURN
     FALSE OK
@@ -8612,7 +10631,7 @@ bool check_grant_column(THD *thd, GRANT_INFO *grant,
 */
 
 bool check_column_grant_in_table_ref(THD *thd, TABLE_LIST * table_ref,
-                                     const char *name, size_t length,
+                                     const Lex_ident_column &name,
                                      Field *fld)
 {
   GRANT_INFO *grant;
@@ -8627,7 +10646,7 @@ bool check_column_grant_in_table_ref(THD *thd, TABLE_LIST * table_ref,
   if (table_ref->view || table_ref->field_translation)
   {
     /* View or derived information schema table. */
-    privilege_t view_privs(NO_ACL);
+    access_t view_privs(NO_ACL);
     grant= &(table_ref->grant);
     db_name= table_ref->view_db.str;
     table_name= table_ref->view_name.str;
@@ -8655,8 +10674,7 @@ bool check_column_grant_in_table_ref(THD *thd, TABLE_LIST * table_ref,
   }
 
   if (grant->want_privilege)
-    return check_grant_column(thd, grant, db_name, table_name, name,
-                              length, sctx);
+    return check_grant_column(thd, grant, db_name, table_name, name, sctx);
   else
     return FALSE;
 
@@ -8671,7 +10689,7 @@ bool check_column_grant_in_table_ref(THD *thd, TABLE_LIST * table_ref,
   @param  fields an iterator over the fields of a table reference.
   @return Operation status
     @retval 0 Success
-    @retval 1 Falure
+    @retval 1 Failure
   @details This function walks over the columns of a table reference
    The columns may originate from different tables, depending on the kind of
    table reference, e.g. join, view.
@@ -8688,11 +10706,14 @@ bool check_grant_all_columns(THD *thd, privilege_t want_access_arg,
   GRANT_INFO *grant;
   GRANT_TABLE *UNINIT_VAR(grant_table);
   GRANT_TABLE *UNINIT_VAR(grant_table_role);
+  GRANT_TABLE *UNINIT_VAR(grant_public);
+  privilege_t denied;
   /*
      Flag that gets set if privilege checking has to be performed on column
      level.
   */
   bool using_column_privileges= FALSE;
+  bool has_col_deny= false;
 
   mysql_rwlock_rdlock(&LOCK_grant);
 
@@ -8701,61 +10722,70 @@ bool check_grant_all_columns(THD *thd, privilege_t want_access_arg,
     if (fields->field() &&
         fields->field()->invisible >= INVISIBLE_SYSTEM)
       continue;
-    LEX_CSTRING *field_name= fields->name();
 
-    if (table_name != fields->get_table_name())
+    if (table_name != fields->get_table_name().str)
     {
-      table_name= fields->get_table_name();
-      db_name= fields->get_db_name();
+      table_name= fields->get_table_name().str;
+      db_name= fields->get_db_name().str;
       grant= fields->grant();
       /* get a fresh one for each table */
-      want_access= want_access_arg & ~grant->privilege;
-      if (want_access)
+      denied= grant->privilege.denied_privs(want_access_arg);
+      if (denied)
+      {
+        want_access= denied;
+        goto err;
+      }
+      /*
+       Use maybe_allowed (ignores deny_subtree) so that a column-level DENY
+       does not incorrectly mark a table-level grant as unsatisfied.
+       Column-level denies are checked per-column in the loop below.
+      */
+      want_access= want_access_arg &
+                   ~grant->privilege.maybe_allowed(want_access_arg);
+      has_col_deny= grant->privilege.deny_subtree() & want_access_arg;
+      if (want_access || has_col_deny)
       {
         /* reload table if someone has modified any grants */
-        if (grant->version != grant_version)
-        {
-          grant->grant_table_user=
-            table_hash_search(sctx->host, sctx->ip, db_name,
-                              sctx->priv_user,
-                              table_name, 0);	/* purecov: inspected */
-          grant->grant_table_role=
-            sctx->priv_role[0] ? table_hash_search("", NULL, db_name,
-                                                   sctx->priv_role,
-                                                   table_name, TRUE) : NULL;
-          grant->version= grant_version;	/* purecov: inspected */
-        }
+        grant->refresh(sctx, db_name, table_name);
 
         grant_table= grant->grant_table_user;
         grant_table_role= grant->grant_table_role;
-        if (!grant_table && !grant_table_role)
-          goto err;
+        grant_public= grant->grant_public;
+        if (!grant_table && !grant_table_role && !grant_public)
+        {
+          if (want_access)
+            goto err;
+          has_col_deny= false; /* no column entries */
+        }
       }
     }
 
-    if (want_access)
+    if (want_access || has_col_deny)
     {
-      privilege_t have_access(NO_ACL);
-      if (grant_table)
+      access_t have_access(NO_ACL);
+      for (GRANT_TABLE *t : {grant_table, grant_table_role, grant_public})
       {
-        GRANT_COLUMN *grant_column=
-          column_hash_search(grant_table, field_name->str, field_name->length);
-        if (grant_column)
-          have_access= grant_column->rights;
+        if (t)
+        {
+          GRANT_COLUMN *grant_column= column_hash_search(t, fields->name());
+          if (grant_column)
+            have_access.merge_same_level(grant_column->rights);
+        }
       }
-      if (grant_table_role)
+      /* Check column-level deny before checking grants */
+      privilege_t col_denied= have_access.denied_privs(want_access_arg);
+      if (col_denied)
       {
-        GRANT_COLUMN *grant_column=
-          column_hash_search(grant_table_role, field_name->str,
-                             field_name->length);
-        if (grant_column)
-          have_access|= grant_column->rights;
-      }
-
-      if (have_access)
-        using_column_privileges= TRUE;
-      if (want_access & ~have_access)
+        want_access= col_denied;
         goto err;
+      }
+      if (want_access)
+      {
+        if (have_access & ALL_KNOWN_ACL)
+          using_column_privileges= TRUE;
+        if (want_access & ~have_access)
+          goto err;
+      }
     }
   }
   mysql_rwlock_unlock(&LOCK_grant);
@@ -8779,7 +10809,7 @@ err:
              command,
              sctx->priv_user,
              sctx->host_or_ip,
-             fields->name()->str,
+             fields->name().str,
              table_name);
   return 1;
 }
@@ -8797,17 +10827,124 @@ static bool check_grant_db_routine(THD *thd, const char *db, HASH *hash)
         strcmp(item->db, db) == 0 &&
         compare_hostname(&item->host, sctx->host, sctx->ip))
     {
-      return FALSE;
+      if (item->privs.certainly_allowed(ALL_KNOWN_ACL & ~GRANT_ACL))
+        return FALSE;
+      continue;
     }
     if (sctx->priv_role[0] && strcmp(item->user, sctx->priv_role) == 0 &&
         strcmp(item->db, db) == 0 &&
         (!item->host.hostname || !item->host.hostname[0]))
     {
-      return FALSE; /* Found current role match */
+      if (item->privs.certainly_allowed(ALL_KNOWN_ACL & ~GRANT_ACL))
+        return FALSE; /* Found current role match */
     }
   }
 
   return TRUE;
+}
+
+/*
+  Helper function for check_grant_db()
+
+  Check if the grant table contains some "positive"(not DENY)
+  grants for the user, for the table or any of its columns.
+  If column privileges exist in the cols bits, return true on
+  uncertainty, as long as they aren't all denied by the parent table.
+
+  Return true if some privileges are found, false otherwise.
+*/
+static bool has_some_table_privs(GRANT_TABLE *grant_table,
+                                 const access_t &parent_access)
+{
+  access_t table_access= grant_table->privs;
+  table_access.merge_with_parent(parent_access);
+  /*
+    The below ignored "in-doubt" bits, deny_subtree, as we do
+    not have full info i.e about all columns.
+    Optimistically decide we'll be not affected by denies in columns.
+  */
+  if (table_access.maybe_allowed(TABLE_ACLS & ~GRANT_ACL))
+    return true;
+
+  privilege_t cols= grant_table->cols;
+  if (cols != NO_ACL && table_access.denied_privs(cols) != cols)
+    return true;
+
+  /* Neither table level nor column level grants.*/
+  return false;
+}
+
+
+/*
+  A more elaborate and accurate version of checking for some table privs
+  for SHOW command
+*/
+static bool has_some_table_privs_for_show(GRANT_TABLE *grant_table,
+                                          privilege_t denies)
+{
+  access_t table_access= merge_same_level(grant_table->privs,
+                                          access_t(NO_ACL, denies));
+  if (table_access.maybe_allowed(TABLE_ACLS & ~GRANT_ACL))
+    return true;
+  /*
+    The below ignored "in-doubt" bits, deny_subtree, as we do
+    not have full info i.e about all columns.
+    Optimistically decide we'll be not affected by denies in columns.
+  */
+  privilege_t cols= grant_table->cols;
+  /*
+    If any column privilege type is not denied, we may allow.
+    deny_subtree is a mask of all privileges that are denied
+    on the subtree below the table level, i.e all column level
+    explicit denies.
+  */
+  privilege_t col_denies= table_access.deny_subtree();
+  if ((cols & ~col_denies) != NO_ACL)
+    return true;
+  if (table_access.certainly_allowed(cols))
+    return true;
+  if (!cols)
+    return false; // no column grants, no table grants
+  /*
+    At this stage, we have some columns with explicit grants, and
+    some explicit denies, and the grant and deny privileges overlap,
+    and GRANT privs union is smaller or equal to the DENY privs.
+    We need to actually lookup in hash_columns  and see if we can find
+    a column with explicit grant that is not explicitly denied.
+
+    Here, we are catching the corner case where all explicitly granted
+    privs on column level are also explicitly denied on column  level,
+    which would mean "no privs".
+  */
+  HASH *h= &grant_table->hash_columns;
+  for (uint i= 0; i < h->records; ++i)
+  {
+    GRANT_COLUMN *col= (GRANT_COLUMN *) my_hash_element(h, i);
+    access_t col_access= col->rights;
+    col_access.merge_with_parent(table_access);
+    if (col_access & COL_ACLS)
+      return true;
+  }
+  return false;
+}
+
+/*
+  For SHOW COLUMNS/INDEX: allow if any effective table/column privilege
+  remains after applying denies. This treats deny-only same as no grants.
+*/
+static bool has_any_table_or_column_priv_for_show(GRANT_INFO *grant)
+{
+  privilege_t denies= grant->privilege.deny_bits();
+  GRANT_TABLE *tables[]= {grant->grant_table_user, grant->grant_table_role,
+                          grant->grant_public};
+  for (GRANT_TABLE *t : tables)
+  {
+    if (!t)
+      continue;
+    if (has_some_table_privs_for_show(t, denies))
+      return true;
+  }
+  return false;
 }
 
 
@@ -8817,36 +10954,37 @@ static bool check_grant_db_routine(THD *thd, const char *db, HASH *hash)
   Return 1 if access is denied
 */
 
-bool check_grant_db(THD *thd, const char *db)
+bool check_grant_db(THD *thd, const access_t &access, const char *db)
 {
   Security_context *sctx= thd->security_ctx;
-  char helping [SAFE_NAME_LEN + USERNAME_LENGTH+2], *end;
-  char helping2 [SAFE_NAME_LEN + USERNAME_LENGTH+2], *tmp_db;
-  uint len, UNINIT_VAR(len2);
+  constexpr size_t key_data_size= SAFE_NAME_LEN + USERNAME_LENGTH + 1;
+  // See earlier comments on MY_CS_MBMAXLEN above
+  CharBuffer<key_data_size + MY_CS_MBMAXLEN> key, key2;
   bool error= TRUE;
 
-  tmp_db= strmov(helping, sctx->priv_user) + 1;
-  end= strnmov(tmp_db, db, helping + sizeof(helping) - tmp_db);
+  if (access.denied_privs(TABLE_ACLS | PROC_ACLS) == (TABLE_ACLS | PROC_ACLS))
+    return 1; // all table and routine privileges are denied
 
-  if (end >= helping + sizeof(helping)) // db name was truncated
-    return 1;                           // no privileges for an invalid db name
+  if (access.maybe_allowed((TABLE_ACLS | PROC_ACLS) & ~GRANT_ACL))
+    return 0; // some table or routine privileges are allowed
 
-  if (lower_case_table_names)
-  {
-    end = tmp_db + my_casedn_str(files_charset_info, tmp_db);
-    db=tmp_db;
-  }
+  key.append(Lex_cstring_strlen(sctx->priv_user)).append_char('\0')
+     .append_opt_casedn(files_charset_info, Lex_cstring_strlen(db),
+                        lower_case_table_names)
+     .append_char('\0');
 
-  len= (uint) (end - helping) + 1;
+  if (key.length() > key_data_size) // db name was truncated
+    return 1;                        // no privileges for an invalid db name
 
   /*
      If a role is set, we need to check for privileges here as well.
   */
   if (sctx->priv_role[0])
   {
-    end= strmov(helping2, sctx->priv_role) + 1;
-    end= strnmov(end, db, helping2 + sizeof(helping2) - end);
-    len2= (uint) (end - helping2) + 1;
+    key2.append(Lex_cstring_strlen(sctx->priv_role)).append_char('\0')
+        .append_opt_casedn(files_charset_info, Lex_cstring_strlen(db),
+                           lower_case_table_names)
+        .append_char('\0');
   }
 
 
@@ -8856,20 +10994,27 @@ bool check_grant_db(THD *thd, const char *db)
   {
     GRANT_TABLE *grant_table= (GRANT_TABLE*) my_hash_element(&column_priv_hash,
                                                              idx);
-    if (len < grant_table->key_length &&
-        !memcmp(grant_table->hash_key, helping, len) &&
+    if (key.length() < grant_table->key_length &&
+        !memcmp(grant_table->hash_key, key.ptr(), key.length()) &&
         compare_hostname(&grant_table->host, sctx->host, sctx->ip))
     {
-      error= FALSE; /* Found match. */
-      break;
+      if (has_some_table_privs(grant_table, access))
+      {
+        error= FALSE; /* Found match. */
+        break;
+      }
     }
+
     if (sctx->priv_role[0] &&
-        len2 < grant_table->key_length &&
-        !memcmp(grant_table->hash_key, helping2, len2) &&
+        key2.length() < grant_table->key_length &&
+        !memcmp(grant_table->hash_key, key2.ptr(), key2.length()) &&
         (!grant_table->host.hostname || !grant_table->host.hostname[0]))
     {
-      error= FALSE; /* Found role match */
-      break;
+      if (has_some_table_privs(grant_table, access))
+      {
+        error= FALSE; /* Found role match */
+        break;
+      }
     }
   }
 
@@ -8899,14 +11044,14 @@ bool check_grant_db(THD *thd, const char *db)
 
    RETURN
      0  ok
-     1  Error: User did not have the requested privielges
+     1  Error: User did not have the requested privileges
 ****************************************************************************/
 
 bool check_grant_routine(THD *thd, privilege_t want_access,
 			 TABLE_LIST *procs, const Sp_handler *sph,
 			 bool no_errors)
 {
-  TABLE_LIST *table;
+  TABLE_LIST *table= NULL;
   Security_context *sctx= thd->security_ctx;
   char *user= sctx->priv_user;
   char *host= sctx->priv_host;
@@ -8920,17 +11065,27 @@ bool check_grant_routine(THD *thd, privilege_t want_access,
   mysql_rwlock_rdlock(&LOCK_grant);
   for (table= procs; table; table= table->next_global)
   {
+    /*
+      table->grant contains database level priv, and will
+      we populated with finer level routine level privs.
+    */
     GRANT_NAME *grant_proc;
-    if ((grant_proc= routine_hash_search(host, sctx->ip, table->db.str, user,
-                                         table->table_name.str, sph, 0)))
-      table->grant.privilege|= grant_proc->privs;
-    if (role[0]) /* current role set check */
-    {
-      if ((grant_proc= routine_hash_search("", NULL, table->db.str, role,
-                                           table->table_name.str, sph, 0)))
-      table->grant.privilege|= grant_proc->privs;
-    }
+    access_t routine_priv= access_t(NO_ACL);
+    const char *names[]= {user, role[0] ? role : NULL,
+                          acl_public ? public_name.str : NULL};
+    const char *hosts[]= {host, "", ""};
 
+    for (size_t i = 0; i < array_elements(names); i++)
+    {
+      if (!names[i])
+        continue;
+      if ((grant_proc=
+             routine_hash_search(hosts[i], sctx->ip, table->db.str, names[i],
+                                 table->table_name.str, sph, 0)))
+        routine_priv.merge_same_level(grant_proc->privs);
+    }
+    routine_priv.merge_with_parent(table->grant.privilege);
+    table->grant.privilege= routine_priv;
     if (want_access & ~table->grant.privilege)
     {
       want_access &= ~table->grant.privilege;
@@ -8964,40 +11119,46 @@ err:
   Check if routine has any of the
   routine level grants
 
-  SYNPOSIS
+  SYNOPSIS
    bool    check_routine_level_acl()
    thd	        Thread handler
    db           Database name
    name         Routine name
-
+   db_access    db level grants/denies
   RETURN
    0            Ok
-   1            error
+   1            No access / explicitly denied
 */
 
-bool check_routine_level_acl(THD *thd, const char *db, const char *name,
-                             const Sp_handler *sph)
+bool check_routine_level_acl(THD *thd, privilege_t acl,
+                             const char *db, const char *name,
+                             const Sp_handler *sph,
+                             const access_t &db_access)
 {
-  bool no_routine_acl= 1;
+  if (db_access.certainly_allowed(acl))
+    return 0;
+  if (db_access.denied_privs(acl) == acl)
+    return 1;
+
+  access_t proc_privs(NO_ACL);
   GRANT_NAME *grant_proc;
   Security_context *sctx= thd->security_ctx;
   mysql_rwlock_rdlock(&LOCK_grant);
-  if ((grant_proc= routine_hash_search(sctx->priv_host,
-                                       sctx->ip, db,
-                                       sctx->priv_user,
-                                       name, sph, 0)))
-    no_routine_acl= !(grant_proc->privs & SHOW_PROC_ACLS);
-
-  if (no_routine_acl && sctx->priv_role[0]) /* current set role check */
+  if ((grant_proc= routine_hash_search(sctx->priv_host, sctx->ip, db,
+                                       sctx->priv_user, name, sph, 0)))
+  {
+    proc_privs= grant_proc->privs;
+  }
+  else if (sctx->priv_role[0]) /* current set role check */
   {
     if ((grant_proc= routine_hash_search("",
                                          NULL, db,
                                          sctx->priv_role,
                                          name, sph, 0)))
-      no_routine_acl= !(grant_proc->privs & SHOW_PROC_ACLS);
+      proc_privs= grant_proc->privs;
   }
   mysql_rwlock_unlock(&LOCK_grant);
-  return no_routine_acl;
+  return !(proc_privs.merge_with_parent(db_access) & acl);
 }
 
 
@@ -9005,32 +11166,17 @@ bool check_routine_level_acl(THD *thd, const char *db, const char *name,
   Functions to retrieve the grant for a table/column  (for SHOW functions)
 *****************************************************************************/
 
-privilege_t get_table_grant(THD *thd, TABLE_LIST *table)
+access_t get_table_grant(THD *thd, TABLE_LIST *table)
 {
   Security_context *sctx= thd->security_ctx;
   const char *db = table->db.str ? table->db.str : thd->db.str;
-  GRANT_TABLE *grant_table;
-  GRANT_TABLE *grant_table_role= NULL;
 
   mysql_rwlock_rdlock(&LOCK_grant);
-#ifdef EMBEDDED_LIBRARY
-  grant_table= NULL;
-  grant_table_role= NULL;
-#else
-  grant_table= table_hash_search(sctx->host, sctx->ip, db, sctx->priv_user,
-				 table->table_name.str, 0);
-  if (sctx->priv_role[0])
-    grant_table_role= table_hash_search("", "", db, sctx->priv_role,
-                                        table->table_name.str, 0);
-#endif
-  table->grant.grant_table_user= grant_table; // Remember for column test
-  table->grant.grant_table_role= grant_table_role;
-  table->grant.version=grant_version;
-  if (grant_table)
-    table->grant.privilege|= grant_table->privs;
-  if (grant_table_role)
-    table->grant.privilege|= grant_table_role->privs;
-  privilege_t privilege(table->grant.privilege);
+  table->grant.read(sctx, db, table->table_name.str);
+  table->grant.privilege=
+      merge_with_parent(table->grant.aggregate_privs(),
+                        table->grant.privilege);
+  access_t privilege(table->grant.privilege);
   mysql_rwlock_unlock(&LOCK_grant);
   return privilege;
 }
@@ -9054,61 +11200,29 @@ privilege_t get_table_grant(THD *thd, TABLE_LIST *table)
     The access priviliges for the field db_name.table_name.field_name
 */
 
-privilege_t get_column_grant(THD *thd, GRANT_INFO *grant,
+access_t get_column_grant(THD *thd, GRANT_INFO *grant,
                         const char *db_name, const char *table_name,
-                        const char *field_name)
+                        const Lex_ident_column &field_name)
 {
-  GRANT_TABLE *grant_table;
-  GRANT_TABLE *grant_table_role;
-  GRANT_COLUMN *grant_column;
-  privilege_t priv(NO_ACL);
+  access_t tbl_priv(NO_ACL);
+  access_t col_priv(NO_ACL);
 
   mysql_rwlock_rdlock(&LOCK_grant);
   /* reload table if someone has modified any grants */
-  if (grant->version != grant_version)
+  grant->refresh(thd->security_ctx, db_name, table_name);
+
+  for (GRANT_TABLE *t :
+       {grant->grant_table_user, grant->grant_table_role, grant->grant_public})
   {
-    Security_context *sctx= thd->security_ctx;
-    grant->grant_table_user=
-      table_hash_search(sctx->host, sctx->ip,
-                        db_name, sctx->priv_user,
-                        table_name, 0);         /* purecov: inspected */
-    grant->grant_table_role=
-      sctx->priv_role[0] ? table_hash_search("", "", db_name,
-                                             sctx->priv_role,
-                                             table_name, TRUE) : NULL;
-    grant->version= grant_version;              /* purecov: inspected */
-  }
-
-  grant_table= grant->grant_table_user;
-  grant_table_role= grant->grant_table_role;
-
-  if (!grant_table && !grant_table_role)
-    priv= grant->privilege;
-  else
-  {
-    if (grant_table)
-    {
-      grant_column= column_hash_search(grant_table, field_name,
-                                       (uint) strlen(field_name));
-      if (!grant_column)
-        priv= (grant->privilege | grant_table->privs);
-      else
-        priv= (grant->privilege | grant_table->privs | grant_column->rights);
-    }
-
-    if (grant_table_role)
-    {
-      grant_column= column_hash_search(grant_table_role, field_name,
-                                       (uint) strlen(field_name));
-      if (!grant_column)
-        priv|= (grant->privilege | grant_table_role->privs);
-      else
-        priv|= (grant->privilege | grant_table_role->privs |
-                grant_column->rights);
-    }
+    if (!t)
+      continue;
+    tbl_priv.merge_same_level(t->privs);
+    GRANT_COLUMN* c= column_hash_search(t, field_name);
+    if (c)
+      col_priv.merge_same_level(c->rights);
   }
   mysql_rwlock_unlock(&LOCK_grant);
-  return priv;
+  return merge_with_parent(col_priv,merge_same_level(tbl_priv, grant->privilege));
 }
 
 
@@ -9241,7 +11355,7 @@ static const char *command_array[]=
   "CREATE USER", "EVENT", "TRIGGER", "CREATE TABLESPACE", "DELETE HISTORY",
   "SET USER", "FEDERATED ADMIN", "CONNECTION ADMIN", "READ_ONLY ADMIN",
   "REPLICATION SLAVE ADMIN", "REPLICATION MASTER ADMIN", "BINLOG ADMIN",
-  "BINLOG REPLAY", "SLAVE MONITOR"
+  "BINLOG REPLAY", "SLAVE MONITOR", "SHOW CREATE ROUTINE"
 };
 
 static uint command_lengths[]=
@@ -9254,7 +11368,7 @@ static uint command_lengths[]=
   11, 5, 7, 17, 14,
   8, 15, 16, 15,
   23, 24, 12,
-  13, 13
+  13, 13, 19
 };
 
 
@@ -9264,35 +11378,14 @@ static_assert(array_elements(command_lengths) == PRIVILEGE_T_MAX_BIT + 1,
               "The definition of command_lengths does not match privilege_t");
 
 
-static bool print_grants_for_role(THD *thd, ACL_ROLE * role)
+static bool print_grants_for_role(THD *thd, ACL_ROLE *role, bool show_denies)
 {
   char buff[1024];
 
   if (show_role_grants(thd, "", role, buff, sizeof(buff)))
     return TRUE;
 
-  if (show_global_privileges(thd, role, TRUE, buff, sizeof(buff)))
-    return TRUE;
-
-  if (show_database_privileges(thd, role->user.str, "", buff, sizeof(buff)))
-    return TRUE;
-
-  if (show_table_and_column_privileges(thd, role->user.str, "", buff, sizeof(buff)))
-    return TRUE;
-
-  if (show_routine_grants(thd, role->user.str, "", &sp_handler_procedure,
-                          buff, sizeof(buff)))
-    return TRUE;
-
-  if (show_routine_grants(thd, role->user.str, "", &sp_handler_function,
-                          buff, sizeof(buff)))
-    return TRUE;
-
-  if (show_routine_grants(thd, role->user.str, "", &sp_handler_package_spec,
-                          buff, sizeof(buff)))
-    return TRUE;
-
-  if (show_routine_grants(thd, role->user.str, "", &sp_handler_package_body,
+  if (show_all_privileges(thd, role, role->get_username(), "", show_denies,
                           buff, sizeof(buff)))
     return TRUE;
 
@@ -9319,6 +11412,7 @@ bool mysql_show_create_user(THD *thd, LEX_USER *lex_user)
   bool error= false;
   ACL_USER *acl_user;
   uint head_length;
+  bool show_denies= false;
   DBUG_ENTER("mysql_show_create_user");
 
   if (!initialized)
@@ -9326,7 +11420,7 @@ bool mysql_show_create_user(THD *thd, LEX_USER *lex_user)
     my_error(ER_OPTION_PREVENTS_STATEMENT, MYF(0), "--skip-grant-tables");
     DBUG_RETURN(TRUE);
   }
-  if (get_show_user(thd, lex_user, &username, &hostname, NULL))
+  if (get_show_user(thd, lex_user, &username, &hostname, NULL, &show_denies))
     DBUG_RETURN(TRUE);
 
   List<Item> field_list;
@@ -9350,7 +11444,8 @@ bool mysql_show_create_user(THD *thd, LEX_USER *lex_user)
   mysql_rwlock_rdlock(&LOCK_grant);
   mysql_mutex_lock(&acl_cache->lock);
 
-  acl_user= find_user_exact(hostname, username);
+  acl_user= find_user_exact(Lex_cstring_strlen(hostname),
+                            Lex_cstring_strlen(username));
 
   // User not found in the internal data structures.
   if (!acl_user)
@@ -9411,11 +11506,17 @@ end:
 }
 
 
+struct show_grants_callback_data
+{
+  THD *thd;
+  bool show_denies;
+};
+
 static int show_grants_callback(ACL_USER_BASE *role, void *data)
 {
-  THD *thd= (THD *)data;
+  show_grants_callback_data *ctx= (show_grants_callback_data *)data;
   DBUG_ASSERT(role->flags & IS_ROLE);
-  if (print_grants_for_role(thd, (ACL_ROLE *)role))
+  if (print_grants_for_role(ctx->thd, (ACL_ROLE *)role, ctx->show_denies))
     return -1;
   return 0;
 }
@@ -9431,6 +11532,13 @@ void mysql_show_grants_get_fields(THD *thd, List<Item> *fields,
   fields->push_back(field, thd->mem_root);
 }
 
+/* Check if user has any denies at all */
+static bool has_any_denies(Security_context *sctx)
+{
+  const access_t &access= sctx->master_access;
+  return access.deny_bits() || access.deny_subtree();
+}
+
 /** checks privileges for SHOW GRANTS and SHOW CREATE USER
 
   @note that in case of SHOW CREATE USER the parser guarantees
@@ -9438,29 +11546,31 @@ void mysql_show_grants_get_fields(THD *thd, List<Item> *fields,
   be assigned to
 */
 bool get_show_user(THD *thd, LEX_USER *lex_user, const char **username,
-                   const char **hostname, const char **rolename)
+                   const char **hostname, const char **rolename, bool* show_denies)
 {
+  Security_context *sctx= thd->security_ctx;
+  bool do_check_access;
+  if (show_denies)
+    *show_denies= false;
+
   if (lex_user->user.str == current_user.str)
   {
     *username= thd->security_ctx->priv_user;
     *hostname= thd->security_ctx->priv_host;
-    return 0;
+    goto check_show_own_denies;
   }
   if (lex_user->user.str == current_role.str)
   {
     *rolename= thd->security_ctx->priv_role;
-    return 0;
+    goto check_show_own_denies;
   }
   if (lex_user->user.str == current_user_and_current_role.str)
   {
     *username= thd->security_ctx->priv_user;
     *hostname= thd->security_ctx->priv_host;
     *rolename= thd->security_ctx->priv_role;
-    return 0;
+    goto check_show_own_denies;
   }
-
-  Security_context *sctx= thd->security_ctx;
-  bool do_check_access;
 
   if (!(lex_user= get_current_user(thd, lex_user)))
     return 1;
@@ -9468,18 +11578,105 @@ bool get_show_user(THD *thd, LEX_USER *lex_user, const char **username,
   if (lex_user->is_role())
   {
     *rolename= lex_user->user.str;
-    do_check_access= strcmp(*rolename, sctx->priv_role);
+    if (is_public(lex_user))
+      do_check_access= false;
+    else
+    {
+      do_check_access= strcmp(*rolename, sctx->priv_role);
+      if (!do_check_access)
+        goto check_show_own_denies;
+    }
   }
   else
   {
     *username= lex_user->user.str;
     *hostname= lex_user->host.str;
-    do_check_access= strcmp(*username, sctx->priv_user) ||
-                     strcmp(*hostname, sctx->priv_host);
+    do_check_access= !sctx->is_priv_user(lex_user->user, lex_user->host);
+    if (!do_check_access)
+      goto check_show_own_denies;
   }
 
-  if (do_check_access && check_access(thd, SELECT_ACL, "mysql", 0, 0, 1, 0))
-    return 1;
+  if (do_check_access)
+  {
+    if (check_access(thd, SELECT_ACL, "mysql", 0, 0, 1, 0))
+      return 1;
+    if (show_denies)
+      *show_denies= true;
+    return 0;
+  }
+  if (show_denies)
+    *show_denies= !check_access(thd, SELECT_ACL, "mysql", 0, 0, 1, 1);
+  return 0;
+
+check_show_own_denies:
+  if (show_denies)
+    *show_denies = has_any_denies(thd->security_ctx) &&
+                   !check_access(thd, SELECT_ACL, "mysql", 0, 0, 1, 1);
+  return 0;
+}
+
+static int show_all_privileges(THD *thd, ACL_USER_BASE *acl_user, const char *username,
+                         const char *hostname, bool show_denies, char *buff, size_t buff_size)
+{
+
+  static constexpr ACL_PRIV_TYPE acl_priv_types[]= {
+      ACL_PRIV_TYPE::PRIV_TYPE_GLOBAL, ACL_PRIV_TYPE::PRIV_TYPE_DB,
+      ACL_PRIV_TYPE::PRIV_TYPE_TABLE,
+      // ACL_PRIV_TYPE::PRIV_TYPE_COLUMN, (handled in
+      // show_table_and_column_privileges)
+      ACL_PRIV_TYPE::PRIV_TYPE_PROCEDURE, ACL_PRIV_TYPE::PRIV_TYPE_FUNCTION,
+      ACL_PRIV_TYPE::PRIV_TYPE_PACKAGE, ACL_PRIV_TYPE::PRIV_TYPE_PACKAGE_BODY};
+
+  for (ACL_PRIV_TYPE priv_type : acl_priv_types)
+  {
+    for (bool is_deny : {false, true})
+    {
+      if (is_deny && !show_denies)
+        continue;
+      switch (priv_type)
+      {
+      case ACL_PRIV_TYPE::PRIV_TYPE_GLOBAL:
+        if (show_global_privileges(thd, acl_user, !hostname[0], is_deny, buff,
+                                   buff_size))
+          return 1;
+        break;
+      case ACL_PRIV_TYPE::PRIV_TYPE_DB:
+        if (show_database_privileges(thd, username, hostname, is_deny, buff,
+                                     buff_size))
+          return 1;
+        break;
+      case ACL_PRIV_TYPE::PRIV_TYPE_TABLE:
+        if (show_table_and_column_privileges(thd, username, hostname, is_deny,
+                                             buff, buff_size))
+          return 1;
+        break;
+      case ACL_PRIV_TYPE::PRIV_TYPE_PROCEDURE:
+        if (show_routine_grants(thd, username, hostname, &sp_handler_procedure,
+                                is_deny, buff, buff_size))
+          return 1;
+        break;
+      case ACL_PRIV_TYPE::PRIV_TYPE_FUNCTION:
+        if (show_routine_grants(thd, username, hostname, &sp_handler_function,
+                                is_deny, buff, buff_size))
+          return 1;
+        break;
+      case ACL_PRIV_TYPE::PRIV_TYPE_PACKAGE:
+        if (show_routine_grants(thd, username, hostname,
+                                &sp_handler_package_spec, is_deny, buff,
+                                buff_size))
+          return 1;
+        break;
+      case ACL_PRIV_TYPE::PRIV_TYPE_PACKAGE_BODY:
+        if (show_routine_grants(thd, username, hostname,
+                                &sp_handler_package_body, is_deny, buff,
+                                buff_size))
+          return 1;
+        break;
+      default:
+        DBUG_ASSERT(false);
+      }//switch
+    } // GRANT/DENY loop
+  } // for each ACL_PRIV_TYPE
   return 0;
 }
 
@@ -9498,6 +11695,7 @@ bool mysql_show_grants(THD *thd, LEX_USER *lex_user)
   char buff[1024];
   Protocol *protocol= thd->protocol;
   const char *username= NULL, *hostname= NULL, *rolename= NULL, *end;
+  bool show_denies= false;
   DBUG_ENTER("mysql_show_grants");
 
   if (!initialized)
@@ -9506,7 +11704,7 @@ bool mysql_show_grants(THD *thd, LEX_USER *lex_user)
     DBUG_RETURN(TRUE);
   }
 
-  if (get_show_user(thd, lex_user, &username, &hostname, &rolename))
+  if (get_show_user(thd, lex_user, &username, &hostname, &rolename,&show_denies))
     DBUG_RETURN(TRUE);
 
   DBUG_ASSERT(rolename || username);
@@ -9528,7 +11726,8 @@ bool mysql_show_grants(THD *thd, LEX_USER *lex_user)
 
   if (username)
   {
-    acl_user= find_user_exact(hostname, username);
+    acl_user= find_user_exact(Lex_cstring_strlen(hostname),
+                              Lex_cstring_strlen(username));
     if (!acl_user)
     {
       mysql_mutex_unlock(&acl_cache->lock);
@@ -9539,49 +11738,24 @@ bool mysql_show_grants(THD *thd, LEX_USER *lex_user)
       DBUG_RETURN(TRUE);
     }
 
-    /* Show granted roles to acl_user */
+     /* Show granted roles to acl_user */
     if (show_role_grants(thd, hostname, acl_user, buff, sizeof(buff)))
       goto end;
-
-    /* Add first global access grants */
-    if (show_global_privileges(thd, acl_user, FALSE, buff, sizeof(buff)))
+    if (show_all_privileges(thd, acl_user, username,
+                            hostname, show_denies, buff, sizeof(buff)))
       goto end;
-
-    /* Add database access */
-    if (show_database_privileges(thd, username, hostname, buff, sizeof(buff)))
-      goto end;
-
-    /* Add table & column access */
-    if (show_table_and_column_privileges(thd, username, hostname, buff, sizeof(buff)))
-      goto end;
-
-    if (show_routine_grants(thd, username, hostname, &sp_handler_procedure,
-                            buff, sizeof(buff)))
-      goto end;
-
-    if (show_routine_grants(thd, username, hostname, &sp_handler_function,
-                            buff, sizeof(buff)))
-      goto end;
-
-    if (show_routine_grants(thd, username, hostname, &sp_handler_package_spec,
-                            buff, sizeof(buff)))
-      goto end;
-
-    if (show_routine_grants(thd, username, hostname, &sp_handler_package_body,
-                            buff, sizeof(buff)))
-      goto end;
-
     if (show_proxy_grants(thd, username, hostname, buff, sizeof(buff)))
       goto end;
   }
 
   if (rolename)
   {
-    acl_role= find_acl_role(rolename);
+    acl_role= find_acl_role(Lex_cstring_strlen(rolename), true);
     if (acl_role)
     {
+      show_grants_callback_data ctx= {thd, show_denies};
       /* get a list of all inherited roles */
-      traverse_role_graph_down(acl_role, thd, show_grants_callback, NULL);
+      traverse_role_graph_down(acl_role, &ctx, show_grants_callback, NULL);
     }
     else
     {
@@ -9594,6 +11768,15 @@ bool mysql_show_grants(THD *thd, LEX_USER *lex_user)
                  thd->security_ctx->priv_host);
         DBUG_RETURN(TRUE);
       }
+    }
+  }
+
+  if (username && rolename) // show everything, incl. PUBLIC
+  {
+    if (acl_public)
+    {
+      show_grants_callback_data ctx= {thd, show_denies};
+      traverse_role_graph_down(acl_public, &ctx, show_grants_callback, NULL);
     }
   }
 
@@ -9663,7 +11846,7 @@ static bool show_role_grants(THD *thd, const char *hostname,
                              ACL_USER_BASE *acl_entry,
                              char *buff, size_t buffsize)
 {
-  uint counter;
+  size_t counter;
   Protocol *protocol= thd->protocol;
   LEX_CSTRING host= {const_cast<char*>(hostname), strlen(hostname)};
 
@@ -9676,7 +11859,10 @@ static bool show_role_grants(THD *thd, const char *hostname,
                                           ACL_ROLE**));
     append_identifier(thd, &grant, acl_role->user.str, acl_role->user.length);
     grant.append(STRING_WITH_LEN(" TO "));
-    append_identifier(thd, &grant, acl_entry->user.str, acl_entry->user.length);
+    if (acl_entry == acl_public)
+      grant.append(public_name);
+    else
+      append_identifier(thd, &grant, acl_entry->user.str, acl_entry->user.length);
     if (!(acl_entry->flags & IS_ROLE))
     {
       grant.append('@');
@@ -9700,22 +11886,64 @@ static bool show_role_grants(THD *thd, const char *hostname,
   return FALSE;
 }
 
+static inline const LEX_CSTRING grant_or_deny_str(bool is_deny)
+{
+  return is_deny ? LEX_CSTRING{STRING_WITH_LEN("DENY ")} : LEX_CSTRING{STRING_WITH_LEN("GRANT ")};
+}
+
+static inline privilege_t priv_bits(access_t acc, bool is_deny)
+{
+  return is_deny ? acc.deny_bits() : acc.allow_bits();
+}
+
+static inline privilege_t table_priv_bits(GRANT_TABLE *grant_table, bool is_role, bool is_deny)
+{
+  const access_t& acc= is_role ? grant_table->init_privs : grant_table->privs;
+  return priv_bits(acc, is_deny);
+}
+
+static inline privilege_t column_priv_bits(GRANT_TABLE *grant_table, bool is_role, bool is_deny)
+{
+  if (is_deny)
+    return is_role ? grant_table->init_privs.deny_subtree()
+                   : grant_table->privs.deny_subtree();
+  else
+    return is_role ? grant_table->init_cols : grant_table->cols;
+}
+
+static inline privilege_t column_priv_bits(GRANT_COLUMN *grant_column, bool is_role, bool is_deny)
+{
+  const access_t& acc= is_role ? grant_column->init_rights : grant_column->rights;
+  return priv_bits(acc, is_deny);
+}
+
 static bool show_global_privileges(THD *thd, ACL_USER_BASE *acl_entry,
-                                   bool handle_as_role,
+                                   bool handle_as_role, bool is_deny,
                                    char *buff, size_t buffsize)
 {
   uint counter;
   privilege_t want_access(NO_ACL);
   Protocol *protocol= thd->protocol;
+  access_t acc(NO_ACL);
+
 
   String global(buff, buffsize, system_charset_info);
   global.length(0);
-  global.append(STRING_WITH_LEN("GRANT "));
+  global.append(grant_or_deny_str(is_deny));
 
   if (handle_as_role)
-    want_access= ((ACL_ROLE *)acl_entry)->initial_role_access;
+    acc= ((ACL_ROLE *)acl_entry)->initial_role_access;
   else
-    want_access= acl_entry->access;
+    acc= acl_entry->access;
+  want_access= priv_bits(acc, is_deny);
+
+  // suppress "GRANT USAGE ON *.* TO `PUBLIC`"
+  if (!(want_access & ~GRANT_ACL) && acl_entry == acl_public && !is_deny)
+    return FALSE;
+
+  if (is_deny && !want_access)
+    return FALSE;
+
   if (test_all_bits(want_access, (GLOBAL_ACLS & ~ GRANT_ACL)))
     global.append(STRING_WITH_LEN("ALL PRIVILEGES"));
   else if (!(want_access & ~GRANT_ACL))
@@ -9724,7 +11952,7 @@ static bool show_global_privileges(THD *thd, ACL_USER_BASE *acl_entry,
   {
     bool found=0;
     ulonglong j;
-    privilege_t test_access(want_access & ~GRANT_ACL);
+    privilege_t test_access(privilege_t(want_access & ~GRANT_ACL));
     for (counter=0, j = SELECT_ACL;j <= GLOBAL_ACLS;counter++,j <<= 1)
     {
       if (test_access & j)
@@ -9737,7 +11965,10 @@ static bool show_global_privileges(THD *thd, ACL_USER_BASE *acl_entry,
     }
   }
   global.append (STRING_WITH_LEN(" ON *.* TO "));
-  append_identifier(thd, &global, acl_entry->user.str, acl_entry->user.length);
+  if (acl_entry == acl_public)
+    global.append(public_name);
+  else
+    append_identifier(thd, &global, acl_entry->user.str, acl_entry->user.length);
 
   if (!handle_as_role)
     add_user_parameters(thd, &global, (ACL_USER *)acl_entry,
@@ -9759,7 +11990,10 @@ static void add_to_user(THD *thd, String *result, const char *user,
                         bool is_user, const char *host)
 {
   result->append(STRING_WITH_LEN(" TO "));
-  append_identifier(thd, result, user, strlen(user));
+  if (is_public(user))
+    result->append(public_name);
+  else
+    append_identifier(thd, result, user, strlen(user));
   if (is_user)
   {
     result->append('@');
@@ -9770,13 +12004,13 @@ static void add_to_user(THD *thd, String *result, const char *user,
 
 
 static bool show_database_privileges(THD *thd, const char *username,
-                                     const char *hostname,
+                                     const char *hostname, bool is_deny,
                                      char *buff, size_t buffsize)
 {
   privilege_t want_access(NO_ACL);
   Protocol *protocol= thd->protocol;
 
-  for (uint i=0 ; i < acl_dbs.elements() ; i++)
+  for (size_t i=0 ; i < acl_dbs.elements() ; i++)
   {
     const char *user, *host;
 
@@ -9792,21 +12026,21 @@ static bool show_database_privileges(THD *thd, const char *username,
     */
 
     if (!strcmp(username, user) &&
-        !my_strcasecmp(system_charset_info, hostname, host))
+        Lex_ident_host(Lex_cstring_strlen(hostname)).
+          streq(Lex_cstring_strlen(host)))
     {
       /*
         do not print inherited access bits for roles,
         the role bits present in the table are what matters
       */
-      if (*hostname) // User
-        want_access=acl_db->access;
-      else // Role
-        want_access=acl_db->initial_access;
+      access_t acc= hostname[0] ? acl_db->access : acl_db->initial_access;
+      want_access= priv_bits(acc, is_deny);
+
       if (want_access)
       {
         String db(buff, buffsize, system_charset_info);
         db.length(0);
-        db.append(STRING_WITH_LEN("GRANT "));
+        db.append(grant_or_deny_str(is_deny));
 
         if (test_all_bits(want_access,(DB_ACLS & ~GRANT_ACL)))
           db.append(STRING_WITH_LEN("ALL PRIVILEGES"));
@@ -9832,7 +12066,7 @@ static bool show_database_privileges(THD *thd, const char *username,
         append_identifier(thd, &db, acl_db->db, strlen(acl_db->db));
         db.append (STRING_WITH_LEN(".*"));
         add_to_user(thd, &db, username, (*hostname), host);
-        if (want_access & GRANT_ACL)
+        if ((want_access & GRANT_ACL) && !is_deny)
           db.append(STRING_WITH_LEN(" WITH GRANT OPTION"));
         protocol->prepare_for_resend();
         protocol->store(db.ptr(),db.length(),db.charset());
@@ -9849,11 +12083,12 @@ static bool show_database_privileges(THD *thd, const char *username,
 
 static bool show_table_and_column_privileges(THD *thd, const char *username,
                                              const char *hostname,
+                                             bool is_deny,
                                              char *buff, size_t buffsize)
 {
   uint counter, index;
   Protocol *protocol= thd->protocol;
-
+  bool is_role= !hostname[0];
   for (index=0 ; index < column_priv_hash.records ; index++)
   {
     const char *user, *host;
@@ -9871,28 +12106,21 @@ static bool show_table_and_column_privileges(THD *thd, const char *username,
     */
 
     if (!strcmp(username,user) &&
-        !my_strcasecmp(system_charset_info, hostname, host))
+        Lex_ident_host(Lex_cstring_strlen(hostname)).
+          streq(Lex_cstring_strlen(host)))
     {
       privilege_t table_access(NO_ACL);
       privilege_t cols_access(NO_ACL);
-      if (*hostname) // User
-      {
-        table_access= grant_table->privs;
-        cols_access= grant_table->cols;
-      }
-      else // Role
-      {
-        table_access= grant_table->init_privs;
-        cols_access= grant_table->init_cols;
-      }
 
+      table_access= table_priv_bits(grant_table, is_role, is_deny);
+      cols_access= column_priv_bits(grant_table, is_role, is_deny);
       if ((table_access | cols_access) != NO_ACL)
       {
         String global(buff, sizeof(buff), system_charset_info);
         privilege_t test_access= (table_access | cols_access) & ~GRANT_ACL;
 
         global.length(0);
-        global.append(STRING_WITH_LEN("GRANT "));
+        global.append(grant_or_deny_str(is_deny));
 
         if (test_all_bits(table_access, (TABLE_ACLS & ~GRANT_ACL)))
           global.append(STRING_WITH_LEN("ALL PRIVILEGES"));
@@ -9913,7 +12141,7 @@ static bool show_table_and_column_privileges(THD *thd, const char *username,
               found= 1;
               global.append(command_array[counter],command_lengths[counter]);
 
-              if (grant_table->cols)
+              if (column_priv_bits(grant_table, is_role, is_deny))
               {
                 uint found_col= 0;
                 HASH *hash_columns;
@@ -9925,8 +12153,9 @@ static bool show_table_and_column_privileges(THD *thd, const char *username,
                 {
                   GRANT_COLUMN *grant_column = (GRANT_COLUMN*)
                     my_hash_element(hash_columns,col_index);
-                  if (j & (*hostname ? grant_column->rights         // User
-                                     : grant_column->init_rights))  // Role
+                  privilege_t bits= column_priv_bits(grant_column, is_role, is_deny);
+
+                  if (bits & j)
                   {
                     if (!found_col)
                     {
@@ -9977,10 +12206,9 @@ static bool show_table_and_column_privileges(THD *thd, const char *username,
 
 }
 
-static int show_routine_grants(THD* thd,
-                               const char *username, const char *hostname,
-                               const Sp_handler *sph,
-                               char *buff, int buffsize)
+static int show_routine_grants(THD* thd, const char *username,
+                               const char *hostname, const Sp_handler *sph,
+                               bool is_deny, char *buff, size_t buffsize)
 {
   uint counter, index;
   int error= 0;
@@ -10003,13 +12231,14 @@ static int show_routine_grants(THD* thd,
     */
 
     if (!strcmp(username, user) &&
-        !my_strcasecmp(system_charset_info, hostname, host))
+        Lex_ident_host(Lex_cstring_strlen(hostname)).
+          streq(Lex_cstring_strlen(host)))
     {
       privilege_t proc_access(NO_ACL);
       if (*hostname) // User
-        proc_access= grant_proc->privs;
+        proc_access= priv_bits(grant_proc->privs, is_deny);
       else // Role
-        proc_access= grant_proc->init_privs;
+        proc_access= priv_bits(grant_proc->init_privs, is_deny);
 
       if (proc_access != NO_ACL)
       {
@@ -10017,7 +12246,7 @@ static int show_routine_grants(THD* thd,
 	privilege_t test_access(proc_access & ~GRANT_ACL);
 
 	global.length(0);
-	global.append(STRING_WITH_LEN("GRANT "));
+	global.append(grant_or_deny_str(is_deny));
 
 	if (!test_access)
  	  global.append(STRING_WITH_LEN("USAGE"));
@@ -10100,7 +12329,8 @@ void get_mqh(const char *user, const char *host, USER_CONN *uc)
 
   mysql_mutex_lock(&acl_cache->lock);
 
-  if (initialized && (acl_user= find_user_wild(host,user)))
+  if (initialized && (acl_user= find_user_wild(Lex_cstring_strlen(host),
+                                               Lex_cstring_strlen(user))))
     uc->user_resources= acl_user->user_resource;
   else
     bzero((char*) &uc->user_resources, sizeof(uc->user_resources));
@@ -10175,8 +12405,6 @@ static int handle_roles_mappings_table(TABLE *table, bool drop,
 
   int error;
   int result= 0;
-  THD *thd= table->in_use;
-  const char *host, *user, *role;
   Field *host_field= table->field[0];
   Field *user_field= table->field[1];
   Field *role_field= table->field[2];
@@ -10198,19 +12426,20 @@ static int handle_roles_mappings_table(TABLE *table, bool drop,
         continue;
       }
 
-      host= safe_str(get_field(thd->mem_root, host_field));
-      user= safe_str(get_field(thd->mem_root, user_field));
+      StringBuffer<MAX_FIELD_WIDTH> host_buff;
+      StringBuffer<MAX_FIELD_WIDTH> user_buff;
 
-      if (!(strcmp(user_from->user.str, user) ||
-            my_strcasecmp(system_charset_info, user_from->host.str, host)))
+      if (user_field->val_lex_cstring(&user_buff).bin_eq(user_from->user) &&
+          Lex_ident_host::streq(host_field->val_lex_cstring(&host_buff),
+                                user_from->host))
         result= ((drop || user_to) &&
                  modify_grant_table(table, host_field, user_field, user_to)) ?
           -1 : result ? result : 1; /* Error or keep result or found. */
       else
       {
-        role= safe_str(get_field(thd->mem_root, role_field));
-
-        if (!user_from->is_role() || strcmp(user_from->user.str, role))
+        StringBuffer<MAX_FIELD_WIDTH> role_buff;
+        if (!user_from->is_role() ||
+            !role_field->val_lex_cstring(&role_buff).bin_eq(user_from->user))
           continue;
 
         error= 0;
@@ -10283,10 +12512,6 @@ static int handle_grant_table(THD *thd, const Grant_table_base& grant_table,
   Field *host_field= table->field[0];
   Field *user_field= table->field[which_table == USER_TABLE ||
                                   which_table == PROXIES_PRIV_TABLE ? 1 : 2];
-  const char *host_str= user_from->host.str;
-  const char *user_str= user_from->user.str;
-  const char *host;
-  const char *user;
   uchar user_key[MAX_KEY_LENGTH];
   uint key_prefix_length;
 
@@ -10309,9 +12534,10 @@ static int handle_grant_table(THD *thd, const Grant_table_base& grant_table,
       by the searched record, if it exists.
     */
     DBUG_PRINT("info",("read table: '%s'  search: '%s'@'%s'",
-                       table->s->table_name.str, user_str, host_str));
-    host_field->store(host_str, user_from->host.length, system_charset_info);
-    user_field->store(user_str, user_from->user.length, system_charset_info);
+                       table->s->table_name.str,
+                       user_from->user.str, user_from->host.str));
+    host_field->store(user_from->host, system_charset_info);
+    user_field->store(user_from->user, system_charset_info);
 
     key_prefix_length= (table->key_info->key_part[0].store_length +
                         table->key_info->key_part[1].store_length);
@@ -10320,7 +12546,7 @@ static int handle_grant_table(THD *thd, const Grant_table_base& grant_table,
     error= table->file->ha_index_read_idx_map(table->record[0], 0,
                                               user_key, (key_part_map)3,
                                               HA_READ_KEY_EXACT);
-    if (!unlikely(error) && !*host_str)
+    if (!unlikely(error) && !*user_from->host.str)
     {
       // verify that we got a role or a user, as needed
       if (static_cast<const User_table&>(grant_table).get_is_role() !=
@@ -10357,7 +12583,9 @@ static int handle_grant_table(THD *thd, const Grant_table_base& grant_table,
     {
 #ifdef EXTRA_DEBUG
       DBUG_PRINT("info",("scan table: '%s'  search: '%s'@'%s'",
-                         table->s->table_name.str, user_str, host_str));
+                         table->s->table_name.str,
+                         user_from->user.str,
+                         user_from->host.str));
 #endif
       while ((error= table->file->ha_rnd_next(table->record[0])) !=
              HA_ERR_END_OF_FILE)
@@ -10368,22 +12596,22 @@ static int handle_grant_table(THD *thd, const Grant_table_base& grant_table,
           DBUG_PRINT("info",("scan error: %d", error));
           continue;
         }
-        host= safe_str(get_field(thd->mem_root, host_field));
-        user= safe_str(get_field(thd->mem_root, user_field));
 
 #ifdef EXTRA_DEBUG
         if (which_table != PROXIES_PRIV_TABLE)
         {
           DBUG_PRINT("loop",("scan fields: '%s'@'%s' '%s' '%s' '%s'",
-                             user, host,
+                             user_from->user.str, user_from->host.str,
                              get_field(thd->mem_root, table->field[1]) /*db*/,
                              get_field(thd->mem_root, table->field[3]) /*table*/,
                              get_field(thd->mem_root,
                                        table->field[4]) /*column*/));
         }
 #endif
-        if (strcmp(user_str, user) ||
-            my_strcasecmp(system_charset_info, host_str, host))
+        StringBuffer<MAX_FIELD_WIDTH> user_buff, host_buff;
+        if (!user_field->val_lex_cstring(&user_buff).bin_eq(user_from->user) ||
+            !Lex_ident_host::streq(host_field->val_lex_cstring(&host_buff),
+                                   user_from->host))
           continue;
 
         /* If requested, delete or update the record. */
@@ -10454,7 +12682,7 @@ static int handle_grant_struct(enum enum_acl_lists struct_no, bool drop,
 
   if (struct_no == ROLE_ACL) //no need to scan the structures in this case
   {
-    acl_role= find_acl_role(user_from->user.str);
+    acl_role= find_acl_role(user_from->user, true);
     if (!acl_role)
       DBUG_RETURN(0);
 
@@ -10466,26 +12694,7 @@ static int handle_grant_struct(enum enum_acl_lists struct_no, bool drop,
     size_t old_key_length= acl_role->user.length;
     if (drop)
     {
-      // delete the role from cross-reference arrays
-      for (uint i=0; i < acl_role->role_grants.elements; i++)
-      {
-        ACL_ROLE *grant= *dynamic_element(&acl_role->role_grants,
-                                          i, ACL_ROLE**);
-        remove_ptr_from_dynarray(&grant->parent_grantee, acl_role);
-      }
-
-      for (uint i=0; i < acl_role->parent_grantee.elements; i++)
-      {
-        ACL_USER_BASE *grantee= *dynamic_element(&acl_role->parent_grantee,
-                                                 i, ACL_USER_BASE**);
-        remove_ptr_from_dynarray(&grantee->role_grants, acl_role);
-      }
-
-      /* Remove all of the role_grants from this role. */
-      delete_dynamic(&acl_role->role_grants);
-
-      /* all grants must be revoked from this role by now. propagate this */
-      propagate_role_grants(acl_role, PRIVS_TO_MERGE::ALL);
+      unlink_role_and_propagate(acl_role);
 
       my_hash_delete(&acl_roles, (uchar*) acl_role);
       DBUG_RETURN(1);
@@ -10501,7 +12710,7 @@ static int handle_grant_struct(enum enum_acl_lists struct_no, bool drop,
   /* Get the number of elements in the in-memory structure. */
   switch (struct_no) {
   case USER_ACL:
-    elements= acl_users.elements;
+    elements= int(acl_users.elements);
     break;
   case DB_ACL:
     elements= int(acl_dbs.elements());
@@ -10527,7 +12736,7 @@ static int handle_grant_struct(enum enum_acl_lists struct_no, bool drop,
     elements= grant_name_hash->records;
     break;
   case PROXY_USERS_ACL:
-    elements= acl_proxy_users.elements;
+    elements= int(acl_proxy_users.elements);
     break;
   case ROLES_MAPPINGS_HASH:
     roles_mappings_hash= &acl_roles_mappings;
@@ -10588,8 +12797,8 @@ static int handle_grant_struct(enum enum_acl_lists struct_no, bool drop,
 
       case ROLES_MAPPINGS_HASH:
         role_grant_pair= (ROLE_GRANT_PAIR *) my_hash_element(roles_mappings_hash, idx);
-        user= role_grant_pair->u_uname;
-        host= role_grant_pair->u_hname;
+        user= role_grant_pair->u_uname.str;
+        host= role_grant_pair->u_hname.str;
         break;
 
       default:
@@ -10605,7 +12814,7 @@ static int handle_grant_struct(enum enum_acl_lists struct_no, bool drop,
 
       if (struct_no == ROLES_MAPPINGS_HASH)
       {
-        const char* role= role_grant_pair->r_uname? role_grant_pair->r_uname: "";
+        const char* role= safe_str(role_grant_pair->r_uname.str);
         if (user_from->is_role())
         {
           /* When searching for roles within the ROLES_MAPPINGS_HASH, we have
@@ -10627,14 +12836,14 @@ static int handle_grant_struct(enum enum_acl_lists struct_no, bool drop,
         else
         {
           if (strcmp(user_from->user.str, user) ||
-              my_strcasecmp(system_charset_info, user_from->host.str, host))
+              !Lex_ident_host(user_from->host).streq(Lex_cstring_strlen(host)))
             continue;
         }
       }
       else
       {
         if (strcmp(user_from->user.str, user) ||
-            my_strcasecmp(system_charset_info, user_from->host.str, host))
+            !Lex_ident_host(user_from->host).streq(Lex_cstring_strlen(host)))
           continue;
       }
 
@@ -10736,12 +12945,13 @@ static int handle_grant_struct(enum enum_acl_lists struct_no, bool drop,
             bool oom;
 
             if (user_to->is_role())
-              oom= role_grant_pair->init(&acl_memroot, role_grant_pair->u_uname,
+              oom= role_grant_pair->init(&acl_memroot,
+                                         role_grant_pair->u_uname,
                                          role_grant_pair->u_hname,
-                                         user_to->user.str, false);
+                                         user_to->user, false);
             else
-              oom= role_grant_pair->init(&acl_memroot, user_to->user.str,
-                                         user_to->host.str,
+              oom= role_grant_pair->init(&acl_memroot, user_to->user,
+                                         user_to->host,
                                          role_grant_pair->r_uname, false);
             if (oom)
               DBUG_RETURN(-1);
@@ -10783,6 +12993,9 @@ static int handle_grant_struct(enum enum_acl_lists struct_no, bool drop,
     user_from                   The the user to be searched/dropped/renamed.
     user_to                     The new name for the user if to be renamed,
                                 NULL otherwise.
+    skip_user_table             Skip the mysql.user row and its in-memory
+                                entry. Used by CREATE OR REPLACE USER, where
+                                replace_user_table() rewrites that row.
 
   DESCRIPTION
     Go through all grant tables and in-memory grant structures and apply
@@ -10798,7 +13011,8 @@ static int handle_grant_struct(enum enum_acl_lists struct_no, bool drop,
 */
 
 static int handle_grant_data(THD *thd, Grant_tables& tables, bool drop,
-                             LEX_USER *user_from, LEX_USER *user_to)
+                             LEX_USER *user_from, LEX_USER *user_to,
+                             bool skip_user_table)
 {
   int result= 0;
   int found;
@@ -10812,10 +13026,10 @@ static int handle_grant_data(THD *thd, Grant_tables& tables, bool drop,
   if (search_only)
   {
     /* quickly search in-memory structures first */
-    if (handle_as_role && find_acl_role(user_from->user.str))
+    if (handle_as_role && find_acl_role(user_from->user, true))
       DBUG_RETURN(1); // found
 
-    if (!handle_as_role && find_user_exact(user_from->host.str, user_from->user.str))
+    if (!handle_as_role && find_user_exact(user_from->host, user_from->user))
       DBUG_RETURN(1); // found
   }
 
@@ -10967,20 +13181,23 @@ static int handle_grant_data(THD *thd, Grant_tables& tables, bool drop,
       goto end;
   }
 
-  /* Handle user table. */
-  if ((found= handle_grant_table(thd, tables.user_table(), USER_TABLE,
-                                 drop, user_from, user_to)) < 0)
+  if (!skip_user_table)
   {
-    /* Handle of table failed, don't touch the in-memory array. */
-    result= -1;
-  }
-  else
-  {
-    enum enum_acl_lists what= handle_as_role ? ROLE_ACL : USER_ACL;
-    if (((handle_grant_struct(what, drop, user_from, user_to)) || found) && !result)
+    /* Handle user table. */
+    if ((found= handle_grant_table(thd, tables.user_table(), USER_TABLE,
+                                   drop, user_from, user_to)) < 0)
     {
-      result= 1; /* At least one record/element found. */
-      DBUG_ASSERT(! search_only);
+      /* Handle of table failed, don't touch the in-memory array. */
+      result= -1;
+    }
+    else
+    {
+      enum enum_acl_lists what= handle_as_role ? ROLE_ACL : USER_ACL;
+      if (((handle_grant_struct(what, drop, user_from, user_to)) || found) && !result)
+      {
+        result= 1; /* At least one record/element found. */
+        DBUG_ASSERT(! search_only);
+      }
     }
   }
 
@@ -11043,7 +13260,8 @@ bool mysql_create_user(THD *thd, List <LEX_USER> &list, bool handle_as_role)
       continue;
     }
 
-    if (handle_as_role && is_invalid_role_name(user_name->user.str))
+    if (handle_as_role &&
+        (check_role_name(&user_name->user, false) == ROLE_NAME_INVALID))
     {
       append_user(thd, &wrong_users, user_name);
       result= TRUE;
@@ -11057,21 +13275,19 @@ bool mysql_create_user(THD *thd, List <LEX_USER> &list, bool handle_as_role)
       Search all in-memory structures and grant tables
       for a mention of the new user/role name.
     */
-    if (handle_grant_data(thd, tables, 0, user_name, NULL))
+    int found= handle_grant_data(thd, tables, 0, user_name, NULL);
+    if (found < 0)
+    {
+      // a grant table could not be read, the error is already reported
+      append_user(thd, &wrong_users, user_name);
+      result= TRUE;
+      continue;
+    }
+    if (found)
     {
       if (thd->lex->create_info.or_replace())
       {
-        // Drop the existing user
-        if (handle_grant_data(thd, tables, 1, user_name, NULL) <= 0)
-        {
-          // DROP failed
-          append_user(thd, &wrong_users, user_name);
-          result= true;
-          continue;
-        }
-        else
-          some_users_dropped= true;
-        // Proceed with the creation
+        some_users_dropped= true;
       }
       else if (thd->lex->create_info.if_not_exists())
       {
@@ -11097,8 +13313,15 @@ bool mysql_create_user(THD *thd, List <LEX_USER> &list, bool handle_as_role)
       }
     }
 
+    /*
+      Pass the tables (which makes it a replace) only if the search above
+      found an account or orphan grants; for a new name skip scanning all
+      grant tables a second time.
+    */
     if (replace_user_table(thd, tables.user_table(), user_name,
-                           NO_ACL, 0, 1, 0))
+                           NO_ACL, 0, 1, 0, false,
+                           (thd->lex->create_info.or_replace() && found) ?
+                           &tables : nullptr))
     {
       append_user(thd, &wrong_users, user_name);
       result= TRUE;
@@ -11109,9 +13332,9 @@ bool mysql_create_user(THD *thd, List <LEX_USER> &list, bool handle_as_role)
     // every created role is automatically granted to its creator-admin
     if (handle_as_role)
     {
-      ACL_USER_BASE *grantee= find_acl_user_base(thd->lex->definer->user.str,
-                                                 thd->lex->definer->host.str);
-      ACL_ROLE *role= find_acl_role(user_name->user.str);
+      ACL_USER_BASE *grantee= find_acl_user_base(thd->lex->definer->user,
+                                                 thd->lex->definer->host);
+      ACL_ROLE *role= find_acl_role(user_name->user, false);
 
       /*
         just like with routines, views, triggers, and events we allow
@@ -11122,11 +13345,11 @@ bool mysql_create_user(THD *thd, List <LEX_USER> &list, bool handle_as_role)
 
       /* TODO(cvicentiu) refactor replace_roles_mapping_table to use
          Roles_mapping_table instead of TABLE directly. */
-      if (replace_roles_mapping_table(tables.roles_mapping_table().table(),
+      if (tables.roles_mapping_table().table_exists() &&
+          replace_roles_mapping_table(tables.roles_mapping_table().table(),
                                       &thd->lex->definer->user,
                                       &thd->lex->definer->host,
-                                      &user_name->user, true,
-                                      NULL, false))
+                                      &user_name->user, true, NULL, false))
       {
         append_user(thd, &wrong_users, user_name);
         if (grantee)
@@ -11140,10 +13363,16 @@ bool mysql_create_user(THD *thd, List <LEX_USER> &list, bool handle_as_role)
     }
   }
 
-  if (result && some_users_dropped && !handle_as_role)
+  if (some_users_dropped)
   {
-    /* Rebuild in-memory structs, since 'acl_users' has been modified */
-    rebuild_check_host();
+    /*
+      The delayed drop in replace_user_table() only removes the old mapping
+      entries from roles_mappings_hash, not from the ACL_ROLE/ACL_USER_BASE
+      cross-reference arrays. Rebuild those arrays so no stale/duplicate
+      entries survive to crash a later DROP ROLE / DROP USER.
+    */
+    if (!handle_as_role)
+      rebuild_check_host();   // 'acl_users' has been modified
     rebuild_role_grants();
   }
 
@@ -11157,11 +13386,72 @@ bool mysql_create_user(THD *thd, List <LEX_USER> &list, bool handle_as_role)
   }
 
   if (binlog)
-    result |= write_bin_log(thd, FALSE, thd->query(), thd->query_length());
+    result |= MY_TEST(write_bin_log(thd, FALSE, thd->query(),
+                                    thd->query_length()));
 
   mysql_rwlock_unlock(&LOCK_grant);
   DBUG_RETURN(result);
 }
+
+
+/**
+  Callback function invoked for every active THD to find a first session
+  established by specified user
+
+  @param[in] thd   Thread context
+  @param arg       Account info for that checks presence of an active
+                   connection
+
+  @return true on matching, else false
+*/
+
+static my_bool count_threads_callback(THD *thd,
+                                      LEX_USER *arg)
+{
+  if (thd->security_ctx->user)
+  {
+    /*
+      Check that hostname (if given) and user name matches.
+    */
+    if (!strcmp(arg->host.str, thd->main_security_ctx.priv_host) &&
+        !strcmp(arg->user.str, thd->main_security_ctx.priv_user) &&
+        (thd->killed & ~KILL_HARD_BIT) != KILL_CONNECTION)
+      return true;
+  }
+  return false;
+}
+
+
+/**
+  Check presence of an active connection established on behalf the user
+
+  @param[in] user  User credential for that checks presence of an active
+                   connection
+
+  @return true on presence connection, else false
+*/
+
+static bool exist_active_sessions_for_user(LEX_USER *user)
+{
+  return server_threads.iterate(count_threads_callback, user);
+}
+
+
+/**
+  Find the specified user and mark it as not accepting incoming sessions
+
+  @param user_name  the user for that accept of incoming connections
+                    should be disabled
+*/
+
+static void disable_connections_for_user(LEX_USER *user)
+{
+  ACL_USER *found_user= find_user_exact(user->host, user->user);
+
+  if (found_user != nullptr)
+    found_user->disable_new_connections();
+}
+
 
 /*
   Drop a list of users and all their privileges.
@@ -11199,14 +13489,22 @@ bool mysql_drop_user(THD *thd, List <LEX_USER> &list, bool handle_as_role)
   mysql_rwlock_wrlock(&LOCK_grant);
   mysql_mutex_lock(&acl_cache->lock);
 
+  /*
+    String for storing a comma separated list of users that specified
+    at the DROP USER statement being processed and have active connections
+  */
+  String connected_users;
   while ((tmp_user_name= user_list++))
   {
     int rc;
     user_name= get_current_user(thd, tmp_user_name, false);
-    if (!user_name)
+    if (!user_name || (handle_as_role && is_public(user_name)))
     {
       thd->clear_error();
-      append_str(&wrong_users, STRING_WITH_LEN("CURRENT_ROLE"));
+      if (!user_name)
+        append_str(&wrong_users, STRING_WITH_LEN("CURRENT_ROLE"));
+      else
+        append_str(&wrong_users, public_name.str, public_name.length);
       result= TRUE;
       continue;
     }
@@ -11216,6 +13514,28 @@ bool mysql_drop_user(THD *thd, List <LEX_USER> &list, bool handle_as_role)
       append_user(thd, &wrong_users, user_name);
       result= TRUE;
       continue;
+    }
+
+    if (!handle_as_role)
+    {
+      if (exist_active_sessions_for_user(user_name))
+      {
+
+        if ((thd->variables.sql_mode & MODE_ORACLE))
+        {
+          append_user(thd, &wrong_users, user_name);
+          result= TRUE;
+          continue;
+        }
+        else
+          append_user(thd, &connected_users, user_name);
+      }
+
+      /*
+        Prevent new connections to be established on behalf the user
+        being dropped.
+      */
+      disable_connections_for_user(user_name);
     }
 
     if ((rc= handle_grant_data(thd, tables, 1, user_name, NULL)) > 0)
@@ -11246,6 +13566,12 @@ bool mysql_drop_user(THD *thd, List <LEX_USER> &list, bool handle_as_role)
     result= TRUE;
   }
 
+  if (!connected_users.is_empty())
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_NOTE,
+                        ER_ACTIVE_CONNECTIONS_FOR_USER_TO_DROP,
+                        ER_THD(thd, ER_ACTIVE_CONNECTIONS_FOR_USER_TO_DROP),
+                        connected_users.c_ptr_safe());
+
   if (!handle_as_role)
   {
     /* Rebuild 'acl_check_hosts' since 'acl_users' has been modified */
@@ -11266,7 +13592,8 @@ bool mysql_drop_user(THD *thd, List <LEX_USER> &list, bool handle_as_role)
              wrong_users.c_ptr_safe());
 
   if (binlog)
-    result |= write_bin_log(thd, FALSE, thd->query(), thd->query_length());
+    result |= MY_TEST(write_bin_log(thd, FALSE, thd->query(),
+                                    thd->query_length()));
 
   mysql_rwlock_unlock(&LOCK_grant);
   DBUG_RETURN(result);
@@ -11326,6 +13653,18 @@ bool mysql_rename_user(THD *thd, List <LEX_USER> &list)
     DBUG_ASSERT(!user_from->is_role());
     DBUG_ASSERT(!user_to->is_role());
 
+    /* Target only, so a bad host can be repaired by renaming it */
+    if (!valid_host_mask(user_to->host.str))
+    {
+      push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                          ER_INVALID_HOST_NETMASK,
+                          ER_THD(thd, ER_INVALID_HOST_NETMASK),
+                          user_to->host.str, user_to->user.str);
+      append_user(thd, &wrong_users, user_to);
+      result= TRUE;
+      continue;
+    }
+
     /*
       Search all in-memory structures and grant tables
       for a mention of the new user name.
@@ -11360,7 +13699,8 @@ bool mysql_rename_user(THD *thd, List <LEX_USER> &list)
     my_error(ER_CANNOT_USER, MYF(0), "RENAME USER", wrong_users.c_ptr_safe());
 
   if (some_users_renamed && mysql_bin_log.is_open())
-    result |= write_bin_log(thd, FALSE, thd->query(), thd->query_length());
+    result |= MY_TEST(write_bin_log(thd, FALSE, thd->query(),
+                                    thd->query_length()));
 
   mysql_rwlock_unlock(&LOCK_grant);
   DBUG_RETURN(result);
@@ -11402,7 +13742,7 @@ int mysql_alter_user(THD* thd, List<LEX_USER> &users_list)
     LEX_USER* lex_user= get_current_user(thd, tmp_lex_user, false);
     if (!lex_user ||
         replace_user_table(thd, tables.user_table(), lex_user, NO_ACL,
-                           false, false, true))
+                           false, false, true, false))
     {
       thd->clear_error();
       append_user(thd, &wrong_users, tmp_lex_user);
@@ -11436,15 +13776,15 @@ int mysql_alter_user(THD* thd, List<LEX_USER> &users_list)
   }
 
   if (some_users_altered)
-    result|= write_bin_log(thd, FALSE, thd->query(),
-                                     thd->query_length());
+    result|= MY_TEST(write_bin_log(thd, FALSE, thd->query(),
+                                   thd->query_length()));
   DBUG_RETURN(result);
 }
 
 
 static bool
 mysql_revoke_sp_privs(THD *thd, Grant_tables *tables, const Sp_handler *sph,
-                      const LEX_USER *lex_user)
+                      const LEX_USER *lex_user, bool is_deny)
 {
   bool rc= false;
   uint counter, revoked;
@@ -11460,11 +13800,11 @@ mysql_revoke_sp_privs(THD *thd, Grant_tables *tables, const Sp_handler *sph,
       if (!strcmp(lex_user->user.str, user) &&
           !strcmp(lex_user->host.str, host))
       {
-        if (replace_routine_table(thd, grant_proc,
+        if (replace_routine_table(thd, grant_proc, tables->user_table(),
                                   tables->procs_priv_table().table(),
                                   *lex_user,
                                   grant_proc->db, grant_proc->tname,
-                                  sph, ALL_KNOWN_ACL, 1) == 0)
+                                  sph, ALL_KNOWN_ACL, true, is_deny) == 0)
         {
           revoked= 1;
           continue;
@@ -11523,19 +13863,28 @@ bool mysql_revoke_all(THD *thd,  List <LEX_USER> &list)
 
     /* This is not a role and the user could not be found */
     if (!lex_user->is_role() &&
-        !find_user_exact(lex_user->host.str, lex_user->user.str))
+        !find_user_exact(lex_user->host, lex_user->user))
+    {
+      result= -1;
+      continue;
+    }
+
+    privilege_t p(NO_ACL);
+    if (update_denies_in_user_table(tables.user_table(),
+          *lex_user, ALL_KNOWN_ACL, true /* revoke */,
+          ACL_PRIV_TYPE::PRIV_TYPE_MAX /* indicator for revoke all*/,
+          NULL,NULL,NULL,p))
     {
       result= -1;
       continue;
     }
 
     if (replace_user_table(thd, tables.user_table(), lex_user,
-                           ALL_KNOWN_ACL, 1, 0, 0))
+                           ALL_KNOWN_ACL, 1, 0, 0, false))
     {
       result= -1;
       continue;
     }
-
     /* Remove db access privileges */
     /*
       Because acl_dbs and column_priv_hash shrink and may re-order
@@ -11558,8 +13907,8 @@ bool mysql_revoke_all(THD *thd,  List <LEX_USER> &list)
 	{
       /* TODO(cvicentiu) refactor replace_db_table to use
          Db_table instead of TABLE directly. */
-	  if (!replace_db_table(tables.db_table().table(), acl_db->db, *lex_user,
-                                ALL_KNOWN_ACL, 1))
+	  if (!replace_db_table(tables.user_table(),tables.db_table().table(), acl_db->db, *lex_user,
+                                ALL_KNOWN_ACL, 1, false))
 	  {
 	    /*
 	      Don't increment counter as replace_db_table deleted the
@@ -11592,19 +13941,20 @@ bool mysql_revoke_all(THD *thd,  List <LEX_USER> &list)
 	    List<LEX_COLUMN> columns;
             /* TODO(cvicentiu) refactor replace_db_table to use
                Db_table instead of TABLE directly. */
-	    if (replace_column_table(grant_table,
+            if (replace_column_table(
+                                     grant_table, tables.user_table(),
                                      tables.columns_priv_table().table(),
                                      *lex_user, columns, grant_table->db,
-                                     grant_table->tname, ALL_KNOWN_ACL, 1))
+                                     grant_table->tname, ALL_KNOWN_ACL, 1, false))
               result= -1;
 
           /* TODO(cvicentiu) refactor replace_db_table to use
              Db_table instead of TABLE directly. */
-	  if ((res= replace_table_table(thd, grant_table,
+	  if ((res= replace_table_table(thd, tables.user_table(),grant_table,
                                         tables.tables_priv_table().table(),
                                         *lex_user, grant_table->db,
                                         grant_table->tname, ALL_KNOWN_ACL,
-                                        NO_ACL, 1)))
+                                        NO_ACL, true, false)))
 	  {
             if (res > 0)
               result= -1;
@@ -11624,10 +13974,10 @@ bool mysql_revoke_all(THD *thd,  List <LEX_USER> &list)
     } while (revoked);
 
     /* Remove procedure access */
-    if (mysql_revoke_sp_privs(thd, &tables, &sp_handler_function, lex_user) ||
-        mysql_revoke_sp_privs(thd, &tables, &sp_handler_procedure, lex_user) ||
-        mysql_revoke_sp_privs(thd, &tables, &sp_handler_package_spec, lex_user) ||
-        mysql_revoke_sp_privs(thd, &tables, &sp_handler_package_body, lex_user))
+    if (mysql_revoke_sp_privs(thd, &tables, &sp_handler_function, lex_user, false) ||
+        mysql_revoke_sp_privs(thd, &tables, &sp_handler_procedure, lex_user, false) ||
+        mysql_revoke_sp_privs(thd, &tables, &sp_handler_package_spec, lex_user, false) ||
+        mysql_revoke_sp_privs(thd, &tables, &sp_handler_package_body, lex_user, false))
       result= -1;
 
     ACL_USER_BASE *user_or_role;
@@ -11635,11 +13985,11 @@ bool mysql_revoke_all(THD *thd,  List <LEX_USER> &list)
     if (lex_user->is_role())
     {
       /* this can not fail due to get_current_user already having searched for it */
-      user_or_role= find_acl_role(lex_user->user.str);
+      user_or_role= find_acl_role(lex_user->user, true);
     }
     else
     {
-      user_or_role= find_user_exact(lex_user->host.str, lex_user->user.str);
+      user_or_role= find_user_exact(lex_user->host, lex_user->user);
     }
     /*
       Find every role grant pair matching the role_grants array and remove it,
@@ -11692,8 +14042,8 @@ bool mysql_revoke_all(THD *thd,  List <LEX_USER> &list)
   if (result)
     my_message(ER_REVOKE_GRANTS, ER_THD(thd, ER_REVOKE_GRANTS), MYF(0));
   
-  result= result |
-    write_bin_log(thd, FALSE, thd->query(), thd->query_length());
+  result|= MY_TEST(write_bin_log(thd, FALSE, thd->query(),
+                                 thd->query_length()));
 
   mysql_rwlock_unlock(&LOCK_grant);
 
@@ -11761,23 +14111,44 @@ Silence_routine_definer_errors::handle_condition(
 }
 
 
+static int revoke_routine_priv_for_user(THD *thd, GRANT_NAME *grant_proc,
+                                  const User_table &user_table, TABLE *procs_priv_table,
+                                  const LEX_USER &lex_user,
+                                  const char *db, const char *routine_name,
+                                  const Sp_handler *sph)
+{
+  List<LEX_COLUMN> columns;
+  int failed= 0;
+
+  /* For both GRANT and DENY, remove their entries from system tables. */
+  for (bool is_deny : {false, true})
+  {
+    privilege_t p= is_deny?grant_proc->privs.deny_bits():grant_proc->privs.allow_bits();
+    if (!p)
+      continue;
+    if (replace_routine_table(thd, grant_proc, user_table, procs_priv_table,
+                               lex_user, db, routine_name, sph, ALL_KNOWN_ACL,
+                               true /* revoke */, is_deny))
+      failed= 1;
+  }
+  return failed;
+}
+
+
 /*
   The low level function to revoke routine privileges for the given sp handler
   @param thd         the thd
-  @param proc_privs  the table mysql.proc_privs
+  @param user_table  the table mysql.user
+  @param proc_privs  the table mysql.procs_priv
   @param sp_db       the routine database
   @param sp_name     the routine name
   @param sph         the sp handler
 */
-static void sp_revoke_privileges_for_handler(THD *thd, TABLE *proc_privs,
-#if MYSQL_VERSION_ID < 110501
-                                             const char *sp_db,
-                                             const char *sp_name,
-#else
-#error Remove the above conditional code
+static void sp_revoke_privileges_for_handler(THD *thd,
+                                             const User_table &user_table,
+                                             TABLE *proc_privs,
                                              const Lex_ident_db &sp_db,
                                              const Lex_ident_routine &sp_name,
-#endif
                                              const Sp_handler *sph)
 {
   uint counter, revoked;
@@ -11787,24 +14158,18 @@ static void sp_revoke_privileges_for_handler(THD *thd, TABLE *proc_privs,
     for (counter= 0, revoked= 0 ; counter < hash->records ; )
     {
       GRANT_NAME *grant_proc= (GRANT_NAME*) my_hash_element(hash, counter);
-#if MYSQL_VERSION_ID < 110501
-      if (!my_strcasecmp(&my_charset_utf8mb3_bin, grant_proc->db, sp_db) &&
-	  !my_strcasecmp(system_charset_info, grant_proc->tname, sp_name))
-#else
-#error Remove the above conditional code
       if (sp_db.streq(Lex_cstring_strlen(grant_proc->db)) &&
           sp_name.streq(Lex_cstring_strlen(grant_proc->tname)))
-#endif
       {
         LEX_USER lex_user;
 	lex_user.user.str= grant_proc->user;
 	lex_user.user.length= strlen(grant_proc->user);
         lex_user.host.str= safe_str(grant_proc->host.hostname);
         lex_user.host.length= strlen(lex_user.host.str);
-        if (replace_routine_table(thd, grant_proc,
-                                  proc_privs, lex_user,
-                                  grant_proc->db, grant_proc->tname,
-                                  sph, ALL_KNOWN_ACL, 1) == 0)
+        if (revoke_routine_priv_for_user(thd, grant_proc, user_table,
+                                         proc_privs, lex_user,
+                                         grant_proc->db, grant_proc->tname,
+                                         sph) == 0)
 	{
 	  revoked= 1;
 	  continue;
@@ -11833,13 +14198,14 @@ static void sp_revoke_privileges_for_handler(THD *thd, TABLE *proc_privs,
     < 0         Error. Error message not yet sent.
 */
 
-bool sp_revoke_privileges(THD *thd, const char *sp_db, const char *sp_name,
+bool sp_revoke_privileges(THD *thd,
+                          const Lex_ident_db &sp_db,
+                          const Lex_ident_routine &sp_name,
                           const Sp_handler *sph)
 {
   int result;
   Silence_routine_definer_errors error_handler;
   DBUG_ENTER("sp_revoke_privileges");
-
   Grant_tables tables;
   const uint tables_to_open= Table_user | Table_db | Table_tables_priv |
                              Table_columns_priv | Table_procs_priv |
@@ -11857,10 +14223,12 @@ bool sp_revoke_privileges(THD *thd, const char *sp_db, const char *sp_name,
 
   /* Remove procedure access */
   if (sph == &sp_handler_package_spec)
-    sp_revoke_privileges_for_handler(thd, tables.procs_priv_table().table(),
+    sp_revoke_privileges_for_handler(thd, tables.user_table(),
+                                     tables.procs_priv_table().table(),
                                      sp_db, sp_name, &sp_handler_package_body);
 
-  sp_revoke_privileges_for_handler(thd, tables.procs_priv_table().table(),
+  sp_revoke_privileges_for_handler(thd, tables.user_table(),
+                                   tables.procs_priv_table().table(),
                                    sp_db, sp_name, sph);
 
   mysql_mutex_unlock(&acl_cache->lock);
@@ -11885,7 +14253,9 @@ bool sp_revoke_privileges(THD *thd, const char *sp_db, const char *sp_name,
     @retval TRUE An error occurred. Error message not yet sent.
 */
 
-bool sp_grant_privileges(THD *thd, const char *sp_db, const char *sp_name,
+bool sp_grant_privileges(THD *thd,
+                         const Lex_ident_db &sp_db,
+                         const Lex_ident_routine &sp_name,
                          const Sp_handler *sph)
 {
   Security_context *sctx= thd->security_ctx;
@@ -11897,14 +14267,15 @@ bool sp_grant_privileges(THD *thd, const char *sp_db, const char *sp_name,
   Dummy_error_handler error_handler;
   DBUG_ENTER("sp_grant_privileges");
 
-  if (!(combo=(LEX_USER*) thd->alloc(sizeof(LEX_USER))))
+  Lex_cstring_strlen sctx_user(sctx->priv_user);
+  Lex_cstring_strlen sctx_host(sctx->priv_host);
+
+  if (!(combo= thd->alloc<LEX_USER>(1)))
     DBUG_RETURN(TRUE);
 
-  combo->user.str= (char *) sctx->priv_user;
-
   mysql_mutex_lock(&acl_cache->lock);
-  if ((au= find_user_exact(combo->host.str= (char *) sctx->priv_host,
-                           combo->user.str)))
+
+  if ((au= find_user_exact(sctx_host, sctx_user)))
     goto found_acl;
 
   mysql_mutex_unlock(&acl_cache->lock);
@@ -11916,13 +14287,11 @@ bool sp_grant_privileges(THD *thd, const char *sp_db, const char *sp_name,
   bzero((char*)tables, sizeof(TABLE_LIST));
   user_list.empty();
 
-  tables->db.str= sp_db;
-  tables->db.length= sp_db ? strlen(sp_db) : 0;
-  tables->table_name.str= tables->alias.str= sp_name;
-  tables->table_name.length= tables->alias.length= sp_name ? strlen(sp_name) : 0;
+  tables->db= sp_db;
+  tables->table_name= tables->alias= Lex_ident_table(sp_name);
 
-  thd->make_lex_string(&combo->user, combo->user.str, strlen(combo->user.str));
-  thd->make_lex_string(&combo->host, combo->host.str, strlen(combo->host.str));
+  thd->make_lex_string(&combo->user, sctx_user.str, sctx_user.length);
+  thd->make_lex_string(&combo->host, sctx_host.str, sctx_host.length);
 
   combo->auth= NULL;
 
@@ -11937,7 +14306,7 @@ bool sp_grant_privileges(THD *thd, const char *sp_db, const char *sp_name,
   */
   thd->push_internal_handler(&error_handler);
   result= mysql_routine_grant(thd, tables, sph, user_list,
-                              DEFAULT_CREATE_PROC_ACLS, FALSE, FALSE);
+                              DEFAULT_CREATE_PROC_ACLS, FALSE, FALSE, false);
   thd->pop_internal_handler();
   DBUG_RETURN(result);
 }
@@ -11985,11 +14354,13 @@ acl_find_proxy_user(const char *user, const char *host, const char *ip,
 
 
 bool
-acl_check_proxy_grant_access(THD *thd, const char *host, const char *user,
+acl_check_proxy_grant_access(THD *thd,
+                             const LEX_CSTRING &host,
+                             const LEX_CSTRING &user,
                              bool with_grant)
 {
   DBUG_ENTER("acl_check_proxy_grant_access");
-  DBUG_PRINT("info", ("user=%s host=%s with_grant=%d", user, host,
+  DBUG_PRINT("info", ("user=%s host=%s with_grant=%d", user.str, host.str,
                       (int) with_grant));
   if (!initialized)
   {
@@ -12019,8 +14390,8 @@ acl_check_proxy_grant_access(THD *thd, const char *host, const char *user,
   if (thd->security_ctx->is_priv_user(user, host))
   {
     DBUG_PRINT("info", ("strcmp (%s, %s) my_casestrcmp (%s, %s) equal",
-                        thd->security_ctx->priv_user, user,
-                        host, thd->security_ctx->priv_host));
+                        thd->security_ctx->priv_user, user.str,
+                        host.str, thd->security_ctx->priv_host));
     DBUG_RETURN(FALSE);
   }
 
@@ -12034,7 +14405,7 @@ acl_check_proxy_grant_access(THD *thd, const char *host, const char *user,
     if (proxy->matches(thd->security_ctx->host,
                        thd->security_ctx->user,
                        thd->security_ctx->ip,
-                       user) &&
+                       user.str) &&
         proxy->get_with_grant())
     {
       DBUG_PRINT("info", ("found"));
@@ -12189,7 +14560,67 @@ static bool set_user_salt_if_needed(ACL_USER *, int, plugin_ref)
 { return 0; }
 bool check_grant(THD *, privilege_t, TABLE_LIST *, bool, uint, bool)
 { return 0; }
+inline access_t public_access()
+{ return access_t(NO_ACL); }
+access_t get_column_grant(THD *, GRANT_INFO *, const char *, const char *,
+                             const Lex_ident_column &)
+{ return access_t(ALL_KNOWN_ACL); }
+int acl_check_setrole(THD *, const LEX_CSTRING &, access_t *) { return 0; }
+int acl_setrole(THD *, const LEX_CSTRING &, const access_t&) { return 0; }
+LEX_CSTRING normalize_masked_host(THD *, const LEX_CSTRING &host)
+{ return host; }
 #endif /*NO_EMBEDDED_ACCESS_CHECKS */
+
+static int set_privs_on_login(THD *thd, const ACL_USER *acl_user)
+{
+  Security_context *sctx= thd->security_ctx;
+  strmake_buf(sctx->priv_user, acl_user->user.str);
+
+  if (acl_user->host.hostname)
+    strmake_buf(sctx->priv_host, acl_user->host.hostname);
+
+  sctx->master_access= merge_same_level(acl_user->access,public_access());
+
+  if (acl_user->default_rolename.length)
+  {
+    access_t access(NO_ACL);
+    int result= acl_check_setrole(thd, acl_user->default_rolename, &access);
+    if (!result)
+      result= acl_setrole(thd, acl_user->default_rolename, access);
+    thd->clear_error();
+  }
+
+  /*
+    Don't allow the user to connect if he has done too many queries.
+    As we are testing max_user_connections == 0 here, it means that we
+    can't let the user change max_user_connections from 0 in the server
+    without a restart as it would lead to wrong connect counting.
+  */
+  if ((acl_user->user_resource.questions ||
+       acl_user->user_resource.updates ||
+       acl_user->user_resource.conn_per_hour ||
+       acl_user->user_resource.user_conn ||
+       acl_user->user_resource.max_statement_time != 0.0 ||
+       max_user_connections_checking) &&
+       get_or_create_user_conn(thd,
+         (opt_old_style_user_limits ? sctx->user : sctx->priv_user),
+         (opt_old_style_user_limits ? sctx->host_or_ip : sctx->priv_host),
+         &acl_user->user_resource))
+    return 1; // The error is set by get_or_create_user_conn()
+
+  if (acl_user->user_resource.max_statement_time != 0.0)
+  {
+    thd->variables.max_statement_time_double=
+      acl_user->user_resource.max_statement_time;
+    thd->variables.max_statement_time=
+      (ulonglong) (thd->variables.max_statement_time_double * 1e6 + 0.1);
+  }
+
+  thd->session_tracker.sysvars.mark_all_as_changed(thd);
+  thd->session_tracker.current_schema.mark_as_changed(thd);
+  thd->session_tracker.state_change.mark_as_changed(thd);
+  return 0;
+}
 
 
 #ifdef NO_EMBEDDED_ACCESS_CHECKS
@@ -12262,7 +14693,7 @@ bool Sql_cmd_grant_proxy::check_access_proxy(THD *thd, List<LEX_USER> &users)
     // GRANT/REVOKE PROXY has the target user as a first entry in the list
     if (!(user= get_current_user(thd, user)) || !user->host.str)
       return true;
-    if (acl_check_proxy_grant_access(thd, user->host.str, user->user.str,
+    if (acl_check_proxy_grant_access(thd, user->host, user->user,
                                      m_grant_option & GRANT_ACL))
       return true;
   }
@@ -12285,8 +14716,8 @@ bool Sql_cmd_grant_proxy::execute(THD *thd)
 
   WSREP_TO_ISOLATION_BEGIN(WSREP_MYSQL_DB, NULL, NULL);
   /* Conditionally writes to binlog */
-  if (mysql_grant(thd, NULL/*db*/, lex->users_list, m_grant_option,
-                  is_revoke(), true/*proxy*/))
+  if (mysql_grant(thd, null_clex_str/*db*/, lex->users_list, m_grant_option,
+                  is_revoke(), true/*proxy*/,m_deny))
     return true;
 
   return !is_revoke() && user_list_reset_mqh(thd, lex->users_list);
@@ -12298,11 +14729,54 @@ wsrep_error_label:
 }
 
 
+/**
+  Allow REVOKE DENY ... FROM PUBLIC to bypass the privilege check when the
+  revoker holds table-level UPDATE on mysql.global_priv (where DENYs are
+  stored), with no column-level DENY.
+
+  DENY ... TO PUBLIC locks out everyone including root. But the revoker who
+  can modify the underlying table via UPDATE has sufficient power to undo it
+  directly, so the denied privilege itself is not required.
+
+  @retval true   revoker runs in REVOKE DENY FROM PUBLIC,
+                 has table-level UPDATE on mysql.global_priv and shall skip
+                 other checks
+  @retval false  normal check applies
+*/
+
+bool Sql_cmd_grant::should_bypass_revoke_deny(THD *thd)
+{
+  /* Is current command a REVOKE DENY ? */
+  if (!is_revoke() || !m_deny)
+    return false;
+
+  /* Is it for PUBLIC ? */
+  List_iterator_fast<LEX_USER> it(thd->lex->users_list);
+  LEX_USER *user;
+  while ((user= it++))
+  {
+    if (user->host.length ||
+        !my_charset_utf8mb3_general1400_as_ci.streq(user->user, public_name))
+      return false;
+  }
+
+  /* Does current user have UPDATE grant for mysql.global_priv ? */
+  TABLE_LIST tl;
+  tl.init_one_table(&MYSQL_SCHEMA_NAME, &MYSQL_TABLE_NAME[USER_TABLE],
+                    NULL, TL_WRITE);
+  return !check_access(thd, UPDATE_ACL, tl.db.str, &tl.grant.privilege,
+                       &tl.grant.m_internal, 0, 1) &&
+         !check_grant(thd, UPDATE_ACL, &tl, FALSE, 1, TRUE) &&
+         tl.grant.want_privilege == NO_ACL;
+}
+
+
 bool Sql_cmd_grant_object::grant_stage0_exact_object(THD *thd,
                                                      TABLE_LIST *table)
 {
   privilege_t priv= m_object_privilege | m_column_privilege_total | GRANT_ACL;
-  if (check_access(thd, priv, table->db.str,
+  if (!should_bypass_revoke_deny(thd) &&
+      check_access(thd, priv, table->db.str,
                    &table->grant.privilege, &table->grant.m_internal,
                    0, 0))
     return true;
@@ -12315,14 +14789,15 @@ bool Sql_cmd_grant_table::execute_exact_table(THD *thd, TABLE_LIST *table)
 {
   LEX  *lex= thd->lex;
   if (grant_stage0_exact_object(thd, table) ||
-      check_grant(thd, m_object_privilege | m_column_privilege_total | GRANT_ACL,
-                  lex->query_tables, FALSE, UINT_MAX, FALSE))
+      (!should_bypass_revoke_deny(thd) &&
+       check_grant(thd, m_object_privilege | m_column_privilege_total | GRANT_ACL,
+                   lex->query_tables, FALSE, UINT_MAX, FALSE)))
     return true;
   /* Conditionally writes to binlog */
   WSREP_TO_ISOLATION_BEGIN(WSREP_MYSQL_DB, NULL, NULL);
   return mysql_table_grant(thd, lex->query_tables, lex->users_list,
                            m_columns, m_object_privilege,
-                           is_revoke());
+                           is_revoke(), m_deny);
 #ifdef WITH_WSREP
 wsrep_error_label:
   return true;
@@ -12348,14 +14823,15 @@ bool Sql_cmd_grant_sp::execute(THD *thd)
   }
 
   if (grant_stage0_exact_object(thd, table) ||
-      check_grant_routine(thd, grants|GRANT_ACL, lex->query_tables, &m_sph, 0))
+      (!should_bypass_revoke_deny(thd) &&
+       check_grant_routine(thd, grants|GRANT_ACL, lex->query_tables, &m_sph, 0)))
     return true;
 
   /* Conditionally writes to binlog */
   WSREP_TO_ISOLATION_BEGIN(WSREP_MYSQL_DB, NULL, NULL);
   if (mysql_routine_grant(thd, lex->query_tables, &m_sph,
                           lex->users_list, grants,
-                          is_revoke(), true))
+                          is_revoke(), true,m_deny))
     return true;
   my_ok(thd);
   return false;
@@ -12371,7 +14847,8 @@ bool Sql_cmd_grant_table::execute_table_mask(THD *thd)
   LEX  *lex= thd->lex;
   DBUG_ASSERT(lex->first_select_lex()->table_list.first == NULL);
 
-  if (check_access(thd, m_object_privilege | m_column_privilege_total | GRANT_ACL,
+  if (!should_bypass_revoke_deny(thd) &&
+      check_access(thd, m_object_privilege | m_column_privilege_total | GRANT_ACL,
                    m_db.str, NULL, NULL, 1, 0))
     return true;
 
@@ -12386,8 +14863,8 @@ bool Sql_cmd_grant_table::execute_table_mask(THD *thd)
 
   WSREP_TO_ISOLATION_BEGIN(WSREP_MYSQL_DB, NULL, NULL);
   /* Conditionally writes to binlog */
-  if (mysql_grant(thd, m_db.str, lex->users_list, m_object_privilege,
-                  is_revoke(), false/*not proxy*/))
+  if (mysql_grant(thd, m_db, lex->users_list, m_object_privilege,
+                  is_revoke(), false/*not proxy*/,m_deny))
     return true;
 
   return !is_revoke() && user_list_reset_mqh(thd, lex->users_list);
@@ -12407,6 +14884,87 @@ bool Sql_cmd_grant_table::execute(THD *thd)
 }
 
 
+int acl_setauthorization(THD *thd, const LEX_USER *user)
+{
+  if (!initialized)
+  {
+    my_error(ER_OPTION_PREVENTS_STATEMENT, MYF(0), "--skip-grant-tables");
+    return 1;
+  }
+
+  Security_context *sctx= thd->security_ctx, save_security_ctx= *sctx;
+
+  DBUG_ASSERT(*user->host.str); // guaranteed by the parser
+
+  if (user->host.str == host_not_specified.str)
+  {
+    my_error(ER_NO_SUCH_USER, MYF(0), user->user.str, "");
+    return 1;
+  }
+
+  if (!user->user.length)
+  {
+    my_error(ER_NO_SUCH_USER, MYF(0), "", user->host.str);
+    return 1;
+  }
+
+  mysql_mutex_lock(&acl_cache->lock);
+  ACL_USER *acl_user= find_user_or_anon(user->host.str, user->user.str, user->host.str);
+  if (acl_user)
+    acl_user= acl_user->copy(thd->mem_root);
+  mysql_mutex_unlock(&acl_cache->lock);
+
+  if (!acl_user)
+  {
+    if (!(sctx->master_access & PRIV_SUDO_CHANGE_USER))
+      goto access_denied;
+    my_error(ER_NO_SUCH_USER, MYF(0), user->user.str, user->host.str);
+    return 1;
+  }
+
+  if (!(sctx->master_access & PRIV_SUDO_CHANGE_USER) &&
+      (strcmp(user->user.str, sctx->user) ||
+       strcmp(user->host.str, sctx->host_or_ip) ||
+       strcmp(acl_user->user.str, sctx->priv_user) ||
+       strcmp(acl_user->host.hostname, sctx->priv_host)))
+    goto access_denied;
+
+  thd->change_user();
+  thd->clear_error();                         // if errors from rollback
+  my_free(const_cast<char*>(thd->db.str));
+  thd->reset_db(&null_clex_str);
+
+  sctx->init();
+  sctx->user= *user->user.str
+              ? my_strndup(key_memory_MPVIO_EXT_auth_info, user->user.str,
+                           user->user.length, MYF(MY_WME))
+              : NULL;
+  if (strcmp(user->host.str, my_localhost) == 0)
+    sctx->host= my_localhost;
+  else
+    sctx->host= my_strndup(PSI_INSTRUMENT_ME, user->host.str,
+                           user->host.length, MYF(MY_WME));
+  sctx->host_or_ip= sctx->host;
+  sctx->ip= 0;
+
+  if (set_privs_on_login(thd, acl_user))
+  {
+    sctx->destroy();
+    *sctx= save_security_ctx;
+    return 1;
+  }
+
+  mysql_audit_notify_connection_change_user(thd, &save_security_ctx);
+  save_security_ctx.destroy();
+  return 0;
+
+access_denied:
+  my_error(ER_ACCESS_DENIED_CHANGE_USER_ERROR, MYF(0),
+           user->user.str, user->host.str);
+  status_var_increment(thd->status_var.access_denied_errors);
+  return 1;
+}
+
 #endif // NO_EMBEDDED_ACCESS_CHECKS
 
 
@@ -12419,11 +14977,11 @@ SHOW_VAR acl_statistics[] = {
   {"procedure_grants", (char*)&proc_priv_hash.records,     SHOW_ULONG},
   {"package_spec_grants", (char*)&package_spec_priv_hash.records, SHOW_ULONG},
   {"package_body_grants", (char*)&package_body_priv_hash.records, SHOW_ULONG},
-  {"proxy_users",      (char*)&acl_proxy_users.elements,   SHOW_UINT},
+  {"proxy_users",      (char*)&acl_proxy_users.elements,   SHOW_SIZE_T},
   {"role_grants",      (char*)&acl_roles_mappings.records, SHOW_ULONG},
   {"roles",            (char*)&acl_roles.records,          SHOW_ULONG},
   {"table_grants",     (char*)&column_priv_hash.records,   SHOW_ULONG},
-  {"users",            (char*)&acl_users.elements,         SHOW_UINT},
+  {"users",            (char*)&acl_users.elements,         SHOW_SIZE_T},
 #endif
   {NullS, NullS, SHOW_LONG},
 };
@@ -12434,8 +14992,7 @@ SHOW_VAR acl_statistics[] = {
    hostname == NULL means we are looking for a role as a starting point,
    otherwise a user.
 */
-bool check_role_is_granted(const char *username,
-                           const char *hostname,
+bool check_role_is_granted(const char *username, const char *hostname,
                            const char *rolename)
 {
   DBUG_ENTER("check_role_is_granted");
@@ -12444,9 +15001,10 @@ bool check_role_is_granted(const char *username,
   ACL_USER_BASE *root;
   mysql_mutex_lock(&acl_cache->lock);
   if (hostname)
-    root= find_user_exact(hostname, username);
+    root= find_user_exact(Lex_cstring_strlen(hostname),
+                          Lex_cstring_strlen(username));
   else
-    root= find_acl_role(username);
+    root= find_acl_role(Lex_cstring_strlen(username), false);
 
   LEX_CSTRING role_lex;
   role_lex.str= rolename;
@@ -12474,7 +15032,9 @@ int fill_schema_enabled_roles(THD *thd, TABLE_LIST *tables, COND *cond)
   {
     mysql_rwlock_rdlock(&LOCK_grant);
     mysql_mutex_lock(&acl_cache->lock);
-    ACL_ROLE *acl_role= find_acl_role(thd->security_ctx->priv_role);
+    ACL_ROLE *acl_role= find_acl_role(Lex_cstring_strlen(
+                                        thd->security_ctx->priv_role),
+                                      false);
     if (acl_role)
       traverse_role_graph_down(acl_role, table, enabled_roles_insert, NULL);
     mysql_mutex_unlock(&acl_cache->lock);
@@ -12504,7 +15064,8 @@ int fill_schema_applicable_roles(THD *thd, TABLE_LIST *tables, COND *cond)
     Security_context *sctx= thd->security_ctx;
     mysql_rwlock_rdlock(&LOCK_grant);
     mysql_mutex_lock(&acl_cache->lock);
-    ACL_USER *user= find_user_exact(sctx->priv_host, sctx->priv_user);
+    ACL_USER *user= find_user_exact(Lex_cstring_strlen(sctx->priv_host),
+                                    Lex_cstring_strlen(sctx->priv_user));
     if (user)
     {
       char buff[USER_HOST_BUFF_SIZE+10];
@@ -12601,10 +15162,12 @@ class Grantee_str
 {
   char m_buff[USER_HOST_BUFF_SIZE + 6 /* 4 quotes, @, '\0' */];
 public:
-  Grantee_str(const char *user, const char *host)
+  Grantee_str(const LEX_CSTRING &user, const LEX_CSTRING &host)
   {
-    DBUG_ASSERT(strlen(user) + strlen(host) + 6 < sizeof(m_buff));
-    strxmov(m_buff, "'", user, "'@'", host, "'", NullS);
+    DBUG_ASSERT(user.length + host.length + 6 < sizeof(m_buff));
+    my_snprintf(m_buff, sizeof(m_buff), "'%.*s'@'%.*s'",
+                (int) user.length, user.str,
+                (int) host.length, host.str);
   }
   operator const char *() const { return m_buff; }
 };
@@ -12616,7 +15179,6 @@ int fill_schema_user_privileges(THD *thd, TABLE_LIST *tables, COND *cond)
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
   int error= 0;
   uint counter;
-  ACL_USER *acl_user;
   TABLE *table= tables->table;
   bool no_global_access= check_access(thd, SELECT_ACL, "mysql",
                                       NULL, NULL, 1, 1);
@@ -12628,16 +15190,16 @@ int fill_schema_user_privileges(THD *thd, TABLE_LIST *tables, COND *cond)
 
   for (counter=0 ; counter < acl_users.elements ; counter++)
   {
-    const char *user,*host, *is_grantable="YES";
-    acl_user=dynamic_element(&acl_users,counter,ACL_USER*);
-    user= acl_user->user.str;
-    host= safe_str(acl_user->host.hostname);
+    const char *is_grantable="YES";
+    const ACL_USER *acl_user= dynamic_element(&acl_users,counter,ACL_USER*);
+    const LEX_CSTRING user= acl_user->user;
+    const LEX_CSTRING host= acl_user->hostname();
 
     if (no_global_access &&
         !thd->security_ctx->is_priv_user(user, host))
       continue;
 
-    privilege_t want_access(acl_user->access);
+    privilege_t want_access= acl_user->access.allow_bits();
     if (!(want_access & GRANT_ACL))
       is_grantable= "NO";
 
@@ -12698,17 +15260,18 @@ int fill_schema_schema_privileges(THD *thd, TABLE_LIST *tables, COND *cond)
 
   for (counter=0 ; counter < acl_dbs.elements() ; counter++)
   {
-    const char *user, *host, *is_grantable="YES";
+    const char *is_grantable="YES";
 
     acl_db=&acl_dbs.at(counter);
-    user= acl_db->user;
-    host= safe_str(acl_db->host.hostname);
+    const LEX_CSTRING user= Lex_cstring_strlen(acl_db->user);
+    const LEX_CSTRING host= Lex_cstring_strlen(
+                              safe_str(acl_db->host.hostname));
 
     if (no_global_access &&
         !thd->security_ctx->is_priv_user(user, host))
       continue;
 
-    privilege_t want_access(acl_db->access);
+    privilege_t want_access(acl_db->access.allow_bits());
     if (want_access)
     {
       if (!(want_access & GRANT_ACL))
@@ -12769,17 +15332,18 @@ int fill_schema_table_privileges(THD *thd, TABLE_LIST *tables, COND *cond)
 
   for (index=0 ; index < column_priv_hash.records ; index++)
   {
-    const char *user, *host, *is_grantable= "YES";
+    const char *is_grantable= "YES";
     GRANT_TABLE *grant_table= (GRANT_TABLE*) my_hash_element(&column_priv_hash,
                                                              index);
-    user= grant_table->user;
-    host= safe_str(grant_table->host.hostname);
+    const LEX_CSTRING user= Lex_cstring_strlen(grant_table->user);
+    const LEX_CSTRING host= Lex_cstring_strlen(
+                              safe_str(grant_table->host.hostname));
 
     if (no_global_access &&
         !thd->security_ctx->is_priv_user(user, host))
       continue;
 
-    privilege_t table_access(grant_table->privs);
+    privilege_t table_access(grant_table->privs.allow_bits());
     if (table_access)
     {
       privilege_t test_access(table_access & ~GRANT_ACL);
@@ -12787,7 +15351,7 @@ int fill_schema_table_privileges(THD *thd, TABLE_LIST *tables, COND *cond)
         We should skip 'usage' privilege on table if
         we have any privileges on column(s) of this table
       */
-      if (!test_access && grant_table->cols)
+      if (!test_access && grant_table->has_column_priv_info())
         continue;
       if (!(table_access & GRANT_ACL))
         is_grantable= "NO";
@@ -12850,11 +15414,12 @@ int fill_schema_column_privileges(THD *thd, TABLE_LIST *tables, COND *cond)
 
   for (index=0 ; index < column_priv_hash.records ; index++)
   {
-    const char *user, *host, *is_grantable= "YES";
+    const char *is_grantable= "YES";
     GRANT_TABLE *grant_table= (GRANT_TABLE*) my_hash_element(&column_priv_hash,
                                                           index);
-    user= grant_table->user;
-    host= safe_str(grant_table->host.hostname);
+    const LEX_CSTRING user= Lex_cstring_strlen(grant_table->user);
+    const LEX_CSTRING host= Lex_cstring_strlen(
+                              safe_str(grant_table->host.hostname));
 
     if (no_global_access &&
         !thd->security_ctx->is_priv_user(user, host))
@@ -12884,7 +15449,8 @@ int fill_schema_column_privileges(THD *thd, TABLE_LIST *tables, COND *cond)
             {
               GRANT_COLUMN *grant_column = (GRANT_COLUMN*)
                 my_hash_element(&grant_table->hash_columns,col_index);
-              if ((grant_column->rights & j) && (table_access & j))
+              if ((grant_column->rights.allow_bits() & j) &&
+                  (table_access & j))
               {
                 if (update_schema_privilege(thd, table,
                                             grantee,
@@ -12914,6 +15480,99 @@ err:
 #endif
 }
 
+namespace Show
+{
+  ST_FIELD_INFO users_fields_info[] =
+  {
+    Column("USER", Userhost(), NOT_NULL),
+    Column("PASSWORD_ERRORS", SLonglong(), NULLABLE),
+    Column("PASSWORD_EXPIRATION_TIME", Datetime(0), NULLABLE),
+    CEnd()
+  };
+};
+
+#ifndef NO_EMBEDDED_ACCESS_CHECKS
+static int fill_users_schema_record(THD *thd, TABLE * table, ACL_USER *user)
+{
+  ulonglong lifetime= user->password_lifetime < 0
+                      ? default_password_lifetime
+                      : user->password_lifetime;
+
+  bool ignore_password_errors= ignore_max_password_errors(user);
+  bool ignore_expiration_date= lifetime == 0 && !user->password_expired;
+
+  Grantee_str grantee(user->user,
+                      Lex_cstring_strlen(safe_str(user->host.hostname)));
+  table->field[0]->store(grantee, strlen(grantee), system_charset_info);
+  if (ignore_password_errors)
+  {
+    table->field[1]->set_null();
+  }
+  else
+  {
+    table->field[1]->set_notnull();
+    table->field[1]->store(user->password_errors);
+  }
+  if (ignore_expiration_date)
+  {
+    table->field[2]->set_null();
+  }
+  else
+  {
+    table->field[2]->set_notnull();
+    if (user->password_expired)
+      table->field[2]->store(0, true);
+    else
+      table->field[2]->store_timestamp(user->password_last_changed +
+                                       lifetime * 3600 * 24, 0);
+  }
+
+  return schema_table_store_record(thd, table);
+}
+#endif
+
+int fill_users_schema_table(THD *thd, TABLE_LIST *tables, COND *cond)
+{
+  int res= 0;
+
+#ifndef NO_EMBEDDED_ACCESS_CHECKS
+  /* --skip-grants */
+  if (!initialized)
+    return res;
+
+  bool see_whole_table= check_access(thd, SELECT_ACL, "mysql", NULL, NULL,
+                                     true, true) == 0;
+  TABLE *table= tables->table;
+
+  if (!see_whole_table)
+  {
+    Security_context *sctx= thd->security_ctx;
+    mysql_mutex_lock(&acl_cache->lock);
+    ACL_USER *cur_user= find_user_exact(Lex_cstring_strlen(sctx->priv_host),
+                                        Lex_cstring_strlen(sctx->priv_user));
+    if (!cur_user)
+    {
+      mysql_mutex_unlock(&acl_cache->lock);
+      my_error(ER_INVALID_CURRENT_USER, MYF(0));
+      return 1;
+    }
+
+    res= fill_users_schema_record(thd, table, cur_user);
+    mysql_mutex_unlock(&acl_cache->lock);
+    return res;
+  }
+
+  mysql_mutex_lock(&acl_cache->lock);
+  for (size_t i= 0; res == 0 && i < acl_users.elements; i++)
+  {
+    ACL_USER *user= dynamic_element(&acl_users, i, ACL_USER*);
+    res= fill_users_schema_record(thd, table, user);
+  }
+  mysql_mutex_unlock(&acl_cache->lock);
+#endif
+  return res;
+}
+
 
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
 /*
@@ -12938,52 +15597,36 @@ void fill_effective_table_privileges(THD *thd, GRANT_INFO *grant,
   if (!initialized)
   {
     DBUG_PRINT("info", ("skip grants"));
-    grant->privilege= ALL_KNOWN_ACL;             // everything is allowed
-    DBUG_PRINT("info", ("privilege 0x%llx", (longlong) grant->privilege));
+    grant->privilege= access_t(ALL_KNOWN_ACL);             // everything is allowed
+    DBUG_PRINT("info", ("privilege 0x%llx", (longlong) grant->privilege.allow_bits()));
     DBUG_VOID_RETURN;
   }
 
-  /* global privileges */
-  grant->privilege= sctx->master_access;
+  /* JSON_TABLE and other db detached table */
+  if (db == any_db.str)
+  {
+    grant->privilege= access_t(SELECT_ACL);
+    DBUG_VOID_RETURN;
+  }
 
+  /* db privileges */
+  access_t db_privs(NO_ACL);
   if (!thd->db.str || strcmp(db, thd->db.str))
   {
-    /* db privileges */
-    grant->privilege|= acl_get(sctx->host, sctx->ip, sctx->priv_user, db, 0);
-    /* db privileges for role */
-    if (sctx->priv_role[0])
-      grant->privilege|= acl_get("", "", sctx->priv_role, db, 0);
+    db_privs= acl_get_all3(sctx, db, FALSE);
   }
   else
   {
-    grant->privilege|= sctx->db_access;
+    db_privs= sctx->db_access;
   }
-
+  db_privs.merge_with_parent(sctx->master_access);
   /* table privileges */
   mysql_rwlock_rdlock(&LOCK_grant);
-  if (grant->version != grant_version)
-  {
-    grant->grant_table_user=
-      table_hash_search(sctx->host, sctx->ip, db,
-                        sctx->priv_user,
-                        table, 0);              /* purecov: inspected */
-    grant->grant_table_role=
-      sctx->priv_role[0] ? table_hash_search("", "", db,
-                                             sctx->priv_role,
-                                             table, TRUE) : NULL;
-    grant->version= grant_version;              /* purecov: inspected */
-  }
-  if (grant->grant_table_user != 0)
-  {
-    grant->privilege|= grant->grant_table_user->privs;
-  }
-  if (grant->grant_table_role != 0)
-  {
-    grant->privilege|= grant->grant_table_role->privs;
-  }
+  grant->refresh(sctx, db, table);
+  grant->privilege= merge_with_parent(grant->aggregate_privs(), db_privs);
   mysql_rwlock_unlock(&LOCK_grant);
 
-  DBUG_PRINT("info", ("privilege 0x%llx", (longlong) grant->privilege));
+  DBUG_PRINT("info", ("privilege 0x%llx", (longlong) grant->privilege.allow_bits()));
   DBUG_VOID_RETURN;
 }
 
@@ -12993,8 +15636,10 @@ void fill_effective_table_privileges(THD *thd, GRANT_INFO *grant,
  Dummy wrappers when we don't have any access checks
 ****************************************************************************/
 
-bool check_routine_level_acl(THD *thd, const char *db, const char *name,
-                             const Sp_handler *sph)
+bool check_routine_level_acl(THD *thd, privilege_t acl,
+                             const char *db, const char *name,
+                             const Sp_handler *sph,
+                             const access_t &)
 {
   return FALSE;
 }
@@ -13036,15 +15681,21 @@ LEX_USER *get_current_user(THD *thd, LEX_USER *user, bool lock)
       return dup;
     }
 
-    if (is_invalid_role_name(user->user.str))
+    role_name_check_result result= check_role_name(&dup->user, true);
+    if (result == ROLE_NAME_INVALID)
       return 0;
+    if (result == ROLE_NAME_PUBLIC)
+    {
+      dup->host= empty_clex_str;
+      return dup;
+    }
 
     if (!initialized)
       return dup;
 
     if (lock)
       mysql_mutex_lock(&acl_cache->lock);
-    if (find_acl_role(dup->user.str))
+    if (find_acl_role(dup->user, false))
       dup->host= empty_clex_str;
     else
       dup->host= host_not_specified;
@@ -13060,7 +15711,7 @@ LEX_USER *get_current_user(THD *thd, LEX_USER *user, bool lock)
 
 struct ACL_internal_schema_registry_entry
 {
-  const LEX_CSTRING *m_name;
+  Lex_ident_i_s_table m_name;
   const ACL_internal_schema_access *m_access;
 };
 
@@ -13086,7 +15737,7 @@ void ACL_internal_schema_registry::register_schema
   DBUG_ASSERT(m_registry_array_size < array_elements(registry_array));
 
   /* Not thread safe, and does not need to be. */
-  registry_array[m_registry_array_size].m_name= name;
+  registry_array[m_registry_array_size].m_name= Lex_ident_i_s_table(*name);
   registry_array[m_registry_array_size].m_access= access;
   m_registry_array_size++;
 }
@@ -13103,10 +15754,10 @@ ACL_internal_schema_registry::lookup(const char *name)
 
   uint i;
 
+  const Lex_cstring_strlen name_ls(name);
   for (i= 0; i<m_registry_array_size; i++)
   {
-    if (my_strcasecmp(system_charset_info, registry_array[i].m_name->str,
-                      name) == 0)
+    if (registry_array[i].m_name.streq(name_ls))
       return registry_array[i].m_access;
   }
   return NULL;
@@ -13191,7 +15842,7 @@ struct MPVIO_EXT :public MYSQL_PLUGIN_VIO
   LEX_CSTRING db;           ///< db name from the handshake packet
   /** when restarting a plugin this caches the last client reply */
   struct {
-    const char *plugin;
+    LEX_CSTRING plugin;
     char *pkt;              ///< pointer into NET::buff
     uint pkt_len;
   } cached_client_reply;
@@ -13229,7 +15880,7 @@ static void login_failed_error(THD *thd)
   */
   if (global_system_variables.log_warnings > 1)
   {
-    sql_print_warning(ER_THD(thd, access_denied_error_code(thd->password)),
+    sql_print_warning(ER_DEFAULT(access_denied_error_code(thd->password)),
                       thd->main_security_ctx.user,
                       thd->main_security_ctx.host_or_ip,
                       thd->password ? ER_THD(thd, ER_YES) : ER_THD(thd, ER_NO));
@@ -13322,12 +15973,7 @@ static bool send_server_handshake_packet(MPVIO_EXT *mpvio,
     data_len= SCRAMBLE_LENGTH;
   }
 
-  /* When server version is specified in config file, don't include
-     the replication hack prefix. */
-  if (using_custom_server_version)
-    end= strnmov(end, server_version, SERVER_VERSION_LENGTH) + 1;
-  else
-    end= strxnmov(end, SERVER_VERSION_LENGTH, RPL_VERSION_HACK, server_version, NullS) + 1;
+  end= strnmov(end, server_version, SERVER_VERSION_LENGTH) + 1;
 
   int4store((uchar*) end, mpvio->auth_info.thd->thread_id);
   end+= 4;
@@ -13375,8 +16021,8 @@ static bool send_server_handshake_packet(MPVIO_EXT *mpvio,
   end= (char*) memcpy(end, data + SCRAMBLE_LENGTH_323,
                       data_len - SCRAMBLE_LENGTH_323);
   end+= data_len - SCRAMBLE_LENGTH_323;
-  end= strmake(end, plugin_name(mpvio->plugin)->str,
-                    plugin_name(mpvio->plugin)->length);
+  st_mysql_auth *info= (st_mysql_auth*)plugin_decl(mpvio->plugin)->info;
+  end= strmake(end, info->client_auth_plugin, strlen(info->client_auth_plugin));
 
   int res= my_net_write(&mpvio->auth_info.thd->net, (uchar*) buff,
                         (size_t) (end - buff + 1)) ||
@@ -13387,9 +16033,6 @@ static bool send_server_handshake_packet(MPVIO_EXT *mpvio,
 
 static bool secure_auth(THD *thd)
 {
-  if (!opt_secure_auth)
-    return 0;
-
   /*
     If the server is running in secure auth mode, short scrambles are
     forbidden. Extra juggling to report the same error as the old code.
@@ -13459,8 +16102,8 @@ static bool send_plugin_request_packet(MPVIO_EXT *mpvio,
   */
   bool switch_from_long_to_short_scramble=
     client_auth_plugin == old_password_plugin_name.str &&
-    my_strcasecmp(system_charset_info, mpvio->cached_client_reply.plugin,
-                  native_password_plugin_name.str) == 0;
+    Lex_ident_plugin(mpvio->cached_client_reply.plugin).
+      streq(native_password_plugin_name);
 
   if (switch_from_long_to_short_scramble)
     DBUG_RETURN (secure_auth(mpvio->auth_info.thd) ||
@@ -13474,8 +16117,8 @@ static bool send_plugin_request_packet(MPVIO_EXT *mpvio,
   */
   bool switch_from_short_to_long_scramble=
     client_auth_plugin == native_password_plugin_name.str &&
-    my_strcasecmp(system_charset_info, mpvio->cached_client_reply.plugin,
-                  old_password_plugin_name.str) == 0;
+    Lex_ident_plugin(mpvio->cached_client_reply.plugin).
+      streq(old_password_plugin_name);
 
   if (switch_from_short_to_long_scramble)
   {
@@ -13530,7 +16173,7 @@ static bool find_mpvio_user(MPVIO_EXT *mpvio)
 
   ACL_USER *user= find_user_or_anon(sctx->host, sctx->user, sctx->ip);
 
-  if (user)
+  if (user && !user->dont_accept_new_connections())
     mpvio->acl_user= user->copy(mpvio->auth_info.thd->mem_root);
 
   mysql_mutex_unlock(&acl_cache->lock);
@@ -13547,9 +16190,9 @@ static bool find_mpvio_user(MPVIO_EXT *mpvio)
       Note, that we cannot pick any user at random, it must always be
       the same user account for the incoming sctx->user name.
     */
-    ulong nr1=1, nr2=4;
+    my_hasher_st hasher= my_hasher_mysql5x();
     CHARSET_INFO *cs= &my_charset_latin1;
-    cs->hash_sort((uchar*) sctx->user, strlen(sctx->user), &nr1, &nr2);
+    cs->hash_sort(&hasher, (uchar*) sctx->user, strlen(sctx->user));
 
     mysql_mutex_lock(&acl_cache->lock);
     if (!acl_users.elements)
@@ -13558,7 +16201,7 @@ static bool find_mpvio_user(MPVIO_EXT *mpvio)
       login_failed_error(mpvio->auth_info.thd);
       DBUG_RETURN(1);
     }
-    uint i= nr1 % acl_users.elements;
+    uint i= hasher.m_nr1 % acl_users.elements;
     ACL_USER *acl_user_tmp= dynamic_element(&acl_users, i, ACL_USER*);
     mpvio->acl_user= acl_user_tmp->copy(mpvio->auth_info.thd->mem_root);
     mysql_mutex_unlock(&acl_cache->lock);
@@ -13580,10 +16223,10 @@ static bool find_mpvio_user(MPVIO_EXT *mpvio)
       mpvio->acl_user->auth->plugin.str != old_password_plugin_name.str &&
       !(mpvio->auth_info.thd->client_capabilities & CLIENT_PLUGIN_AUTH))
   {
-    DBUG_ASSERT(my_strcasecmp(system_charset_info,
-      mpvio->acl_user->auth->plugin.str, native_password_plugin_name.str));
-    DBUG_ASSERT(my_strcasecmp(system_charset_info,
-      mpvio->acl_user->auth->plugin.str, old_password_plugin_name.str));
+    DBUG_ASSERT(!Lex_ident_plugin(mpvio->acl_user->auth->plugin).
+                  streq(native_password_plugin_name));
+    DBUG_ASSERT(!Lex_ident_plugin(mpvio->acl_user->auth->plugin).
+                  streq(old_password_plugin_name));
     my_error(ER_NOT_SUPPORTED_AUTH_MODE, MYF(0));
     general_log_print(mpvio->auth_info.thd, COM_CONNECT, "%s",
                       ER_THD(mpvio->auth_info.thd, ER_NOT_SUPPORTED_AUTH_MODE));
@@ -13592,8 +16235,37 @@ static bool find_mpvio_user(MPVIO_EXT *mpvio)
   DBUG_RETURN(0);
 }
 
+
+/**
+  Determine if the client is MySQL Connector/NET.
+
+  Checks whether the given connection attributes blob corresponds to
+  MySQL Connector/NET by examining the "_client_name" attribute, which is
+  expected to be the first attribute in the blob.
+
+  @param connection_attrs - The connection attributes blob.
+  @param length - The length of the blob.
+
+  @return true if the client is MySQL Connector/NET, false otherwise.
+*/
+static inline bool is_connector_net_client(const char *connection_attrs,
+                                           size_t length)
+{
+  constexpr LEX_CSTRING prefix=
+    {STRING_WITH_LEN("\x0c_client_name\x13mysql-connector-net")};
+
+  if (length < prefix.length)
+    return false;
+
+  /* Optimization to avoid following memcmp in common cases.*/
+  if (connection_attrs[prefix.length - 1] != prefix.str[prefix.length - 1])
+    return false;
+
+  return !memcmp(connection_attrs, prefix.str, prefix.length);
+}
+
 static bool
-read_client_connect_attrs(char **ptr, char *end, CHARSET_INFO *from_cs)
+read_client_connect_attrs(char **ptr, char *end, THD* thd)
 {
   ulonglong length;
   char *ptr_save= *ptr;
@@ -13616,10 +16288,14 @@ read_client_connect_attrs(char **ptr, char *end, CHARSET_INFO *from_cs)
   if (length > 65535)
     return true;
 
-  if (PSI_CALL_set_thread_connect_attrs(*ptr, (uint)length, from_cs) &&
+  if (PSI_CALL_set_thread_connect_attrs(*ptr, (uint)length, thd->charset()) &&
       current_thd->variables.log_warnings)
     sql_print_warning("Connection attributes of length %llu were truncated",
                       length);
+
+  /* Connector/Net crashes, when "show collations" returns NULL IDs*/
+  if (is_connector_net_client(*ptr, length))
+    thd->variables.old_behavior |= OLD_MODE_NO_NULL_COLLATION_IDS;
   return false;
 }
 
@@ -13660,10 +16336,36 @@ static bool parse_com_change_user_packet(MPVIO_EXT *mpvio, uint packet_length)
     Cast *passwd to an unsigned char, so that it doesn't extend the sign for
     *passwd > 127 and become 2**32-127+ after casting to uint.
   */
-  uint passwd_len= (thd->client_capabilities & CLIENT_SECURE_CONNECTION ?
-                    (uchar) (*passwd++) : (uint)strlen(passwd));
-
-  db+= passwd_len + 1;
+  size_t passwd_len;
+  if (!(thd->client_capabilities & CLIENT_SECURE_CONNECTION))
+  {
+    passwd_len= strlen(passwd);
+    db= passwd + passwd_len + 1;  /* +1 to skip null terminator */
+  }
+  else
+  {
+    if (thd->client_capabilities & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA)
+    {
+      ulonglong len= safe_net_field_length_ll((uchar**)&passwd,
+                                              end - passwd);
+      if (!passwd || len > (ulonglong)(end - passwd))
+      {
+        my_message(ER_UNKNOWN_COM_ERROR, ER_THD(thd, ER_UNKNOWN_COM_ERROR),
+                   MYF(0));
+        DBUG_RETURN(1);
+      }
+      passwd_len= (size_t)len;
+    }
+    else
+      passwd_len= (uchar)(*passwd++);
+    if (passwd_len > (size_t)(end - passwd))
+    {
+      my_message(ER_UNKNOWN_COM_ERROR, ER_THD(thd, ER_UNKNOWN_COM_ERROR),
+                 MYF(0));
+      DBUG_RETURN(1);
+    }
+    db= passwd + passwd_len;
+  }
   /*
     Database name is always NUL-terminated, so in case of empty database
     the packet must contain at least the trailing '\0'.
@@ -13724,7 +16426,7 @@ static bool parse_com_change_user_packet(MPVIO_EXT *mpvio, uint packet_length)
   if (find_mpvio_user(mpvio))
     DBUG_RETURN(1);
 
-  const char *client_plugin;
+  LEX_CSTRING client_plugin;
   if (thd->client_capabilities & CLIENT_PLUGIN_AUTH)
   {
     if (next_field >= end)
@@ -13733,13 +16435,13 @@ static bool parse_com_change_user_packet(MPVIO_EXT *mpvio, uint packet_length)
                  MYF(0));
       DBUG_RETURN(1);
     }
-    client_plugin= next_field;
-    next_field+= strlen(next_field) + 1;
+    client_plugin= Lex_cstring_strlen(next_field);
+    next_field+= client_plugin.length + 1;
   }
   else
   {
     if (thd->client_capabilities & CLIENT_SECURE_CONNECTION)
-      client_plugin= native_password_plugin_name.str;
+      client_plugin= native_password_plugin_name;
     else
     {
       /*
@@ -13747,32 +16449,60 @@ static bool parse_com_change_user_packet(MPVIO_EXT *mpvio, uint packet_length)
         a passwordless accounts we use native_password_plugin.
         See guess_auth_plugin().
       */
-      client_plugin= passwd_len ? old_password_plugin_name.str
-                                : native_password_plugin_name.str;
+      client_plugin= passwd_len ? old_password_plugin_name
+                                : native_password_plugin_name;
     }
   }
 
   if ((thd->client_capabilities & CLIENT_CONNECT_ATTRS) &&
-      read_client_connect_attrs(&next_field, end, thd->charset()))
+      read_client_connect_attrs(&next_field, end, thd))
   {
     my_message(ER_UNKNOWN_COM_ERROR, ER_THD(thd, ER_UNKNOWN_COM_ERROR),
                MYF(0));
     DBUG_RETURN(1);
   }
 
-  DBUG_PRINT("info", ("client_plugin=%s, restart", client_plugin));
+  DBUG_PRINT("info", ("client_plugin=%s, restart", client_plugin.str));
   /*
     Remember the data part of the packet, to present it to plugin in
     read_packet()
   */
   mpvio->cached_client_reply.pkt= passwd;
-  mpvio->cached_client_reply.pkt_len= passwd_len;
+  mpvio->cached_client_reply.pkt_len= (uint)passwd_len;
   mpvio->cached_client_reply.plugin= client_plugin;
   mpvio->status= MPVIO_EXT::RESTART;
 #endif
 
   DBUG_RETURN (0);
 }
+
+
+#ifndef EMBEDDED_LIBRARY
+/**
+  Check that a client uses secure connection type in case the option
+  require_secure_transport is on.
+
+  @param thd                     thread handle
+
+  @return true in case the option require_secure_transport is on and the client
+          uses either named pipe or unix socket or ssl, else return false
+*/
+
+static bool check_require_secured_transport(THD *thd)
+{
+  Vio *vio= thd->net.vio;
+  if (opt_require_secure_transport)
+  {
+    enum enum_vio_type type= vio_type(vio);
+
+    return
+      (type != VIO_TYPE_SSL) &&
+      (type != VIO_TYPE_NAMEDPIPE) &&
+      (type != VIO_TYPE_SOCKET);
+  }
+  return 0;
+}
+#endif
 
 
 /* the packet format is described in send_client_reply_packet() */
@@ -13844,6 +16574,34 @@ static ulong parse_client_handshake_packet(MPVIO_EXT *mpvio,
       return packet_error;
     }
   }
+  /*
+    Check whether the option require_secure_transport is on and in case
+    it is true that the secured connection type is used, that is either
+    unix socket or named pipe or ssl is in use.
+  */
+  else if (check_require_secured_transport(thd))
+  {
+    Host_errors errors;
+
+    errors.m_ssl= 1;
+    inc_host_errors(mpvio->auth_info.thd->security_ctx->ip, &errors);
+    status_var_increment(thd->status_var.access_denied_errors);
+    my_error(ER_SECURE_TRANSPORT_REQUIRED, MYF(0));
+
+    return packet_error;
+  }
+
+  /* Deferred host check from thd_set_peer_addr(), raised here instead,
+     now that SSL (if requested) has already been negotiated. */
+  if (net->using_proxy_protocol &
+     (NET_PROXY_PROTOCOL_HOST_NOT_PRIVILEGED | NET_PROXY_PROTOCOL_HOST_BLOCKED))
+  {
+    myf flag= MYF(global_system_variables.log_warnings > 1 ? ME_ERROR_LOG : 0);
+    uint err= (net->using_proxy_protocol & NET_PROXY_PROTOCOL_HOST_BLOCKED) ?
+      ER_HOST_IS_BLOCKED : ER_HOST_NOT_PRIVILEGED;
+    my_error(err, flag, thd->main_security_ctx.host_or_ip);
+    return packet_error;
+  }
 
   if (client_capabilities & CLIENT_PROTOCOL_41)
   {
@@ -13903,6 +16661,8 @@ static ulong parse_client_handshake_packet(MPVIO_EXT *mpvio,
   }
   else if (!(thd->client_capabilities & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA))
   {
+    /* Packet buffer is null-terminated by the network layer, so strend(user)
+       stays within bounds and passwd remains within the packet. */
     passwd_len= (uchar)(*passwd++);
     db= thd->client_capabilities & CLIENT_CONNECT_WITH_DB ?
       passwd + passwd_len : 0;
@@ -13925,8 +16685,17 @@ static ulong parse_client_handshake_packet(MPVIO_EXT *mpvio,
   /* strlen() can't be easily deleted without changing protocol */
   db_len= safe_strlen(db);
 
-  char *next_field;
-  const char *client_plugin= next_field= passwd + passwd_len + (db ? db_len + 1 : 0);
+  char *next_field= passwd + passwd_len + (db ? db_len + 1 : 0);
+  Lex_ident_plugin client_plugin= Lex_cstring_strlen(next_field);
+
+  /*
+    A valid name has at most SAFE_NAME_LEN characters. A longer one
+    stays invalid when cut to SAFE_NAME_LEN+1 characters, and
+    mysql_change_db() rejects it.
+  */
+  if (db)
+    db_len= MY_MIN(db_len, thd->charset()->charpos(db, db + db_len,
+                                                   SAFE_NAME_LEN + 1));
 
   /*
     Since 4.1 all database names are stored in utf8
@@ -13986,7 +16755,7 @@ static ulong parse_client_handshake_packet(MPVIO_EXT *mpvio,
     return packet_error;
 
   if ((thd->client_capabilities & CLIENT_PLUGIN_AUTH) &&
-      (client_plugin < (char *)net->read_pos + pkt_len))
+      (client_plugin.str < (char *)net->read_pos + pkt_len))
   {
     next_field+= strlen(next_field) + 1;
   }
@@ -13996,7 +16765,7 @@ static ulong parse_client_handshake_packet(MPVIO_EXT *mpvio,
     thd->client_capabilities &= ~CLIENT_PLUGIN_AUTH;
 
     if (thd->client_capabilities & CLIENT_SECURE_CONNECTION)
-      client_plugin= native_password_plugin_name.str;
+      client_plugin= native_password_plugin_name;
     else
     {
       /*
@@ -14004,14 +16773,14 @@ static ulong parse_client_handshake_packet(MPVIO_EXT *mpvio,
         a passwordless accounts we use native_password_plugin.
         See guess_auth_plugin().
       */
-      client_plugin= passwd_len ? old_password_plugin_name.str
-                                : native_password_plugin_name.str;
+      client_plugin= passwd_len ? old_password_plugin_name
+                                : native_password_plugin_name;
     }
   }
 
   if ((thd->client_capabilities & CLIENT_CONNECT_ATTRS) &&
       read_client_connect_attrs(&next_field, ((char *)net->read_pos) + pkt_len,
-                                mpvio->auth_info.thd->charset()))
+                                mpvio->auth_info.thd))
     return packet_error;
 
   /*
@@ -14042,7 +16811,7 @@ static ulong parse_client_handshake_packet(MPVIO_EXT *mpvio,
     ((st_mysql_auth *) (plugin_decl(mpvio->plugin)->info))->client_auth_plugin;
 
   if (client_auth_plugin &&
-      my_strcasecmp(system_charset_info, client_plugin, client_auth_plugin))
+      !client_plugin.streq(Lex_cstring_strlen(client_auth_plugin)))
   {
     mpvio->cached_client_reply.plugin= client_plugin;
     if (send_plugin_request_packet(mpvio,
@@ -14087,22 +16856,10 @@ static int server_mpvio_write_packet(MYSQL_PLUGIN_VIO *param,
     res= send_server_handshake_packet(mpvio, (char*) packet, packet_len);
   else if (mpvio->status == MPVIO_EXT::RESTART)
     res= send_plugin_request_packet(mpvio, packet, packet_len);
-  else if (packet_len > 0 && (*packet == 1 || *packet == 255 || *packet == 254))
-  {
-    /*
-      we cannot allow plugin data packet to start from 255 or 254 -
-      as the client will treat it as an error or "change plugin" packet.
-      We'll escape these bytes with \1. Consequently, we
-      have to escape \1 byte too.
-    */
+  else /* plugin data, prefixed with 1 */
     res= net_write_command(&mpvio->auth_info.thd->net, 1, (uchar*)"", 0,
                            packet, packet_len);
-  }
-  else
-  {
-    res= my_net_write(&mpvio->auth_info.thd->net, packet, packet_len) ||
-         net_flush(&mpvio->auth_info.thd->net);
-  }
+  mpvio->cached_client_reply.plugin= ""_LEX_CSTRING;
   mpvio->status= MPVIO_EXT::FAILURE; // the status is no longer RESTART
   mpvio->packets_written++;
   DBUG_RETURN(res);
@@ -14145,8 +16902,8 @@ static int server_mpvio_read_packet(MYSQL_PLUGIN_VIO *param, uchar **buf)
         and a client has used the correct plugin, then we can return the
         cached data straight away and avoid one round trip.
       */
-      if (my_strcasecmp(system_charset_info, mpvio->cached_client_reply.plugin,
-                        client_auth_plugin) == 0)
+      if (Lex_ident_plugin(Lex_cstring_strlen(client_auth_plugin)).
+            streq(mpvio->cached_client_reply.plugin))
       {
         mpvio->status= MPVIO_EXT::FAILURE;
         pkt_len= mpvio->cached_client_reply.pkt_len;
@@ -14223,10 +16980,80 @@ static void server_mpvio_info(MYSQL_PLUGIN_VIO *vio,
   mpvio_info(mpvio->auth_info.thd->net.vio, info);
 }
 
+#ifdef HAVE_OPENSSL
+/*
+  Whether the linked library's X509_NAME_oneline() backslash-escapes a
+  literal '/' or '+' inside an RDN value. True for OpenSSL >= 3.0.0.
+  False for OpenSSL < 3.0 and WolfSSL, which never escapes (reported
+  upstream: wolfSSL/wolfssl#11392).
+*/
+#if !defined(HAVE_WOLFSSL) && OPENSSL_VERSION_NUMBER >= 0x30000000L
+#define X509_LIB_ESCAPES_SEPARATORS 1
+#else
+#define X509_LIB_ESCAPES_SEPARATORS 0
+#endif
+
+/**
+  Compare two X509_NAME_oneline() strings where only one side may carry
+  a backslash-escape before a literal '/' or '+'.
+
+  @param escaped  name that may contain a backslash before '/' or '+'
+  @param raw      name that never does
+
+  @return same sign convention as strcmp()
+*/
+static int x509_cmp_escaped_raw(const char *escaped, const char *raw)
+{
+  for (;;)
+  {
+    if (*escaped == '\\' && (escaped[1] == '/' || escaped[1] == '+'))
+      escaped++;
+    if (*escaped != *raw)
+      return (unsigned char) *escaped - (unsigned char) *raw;
+    if (*escaped == '\0')
+      return 0;
+    escaped++;
+    raw++;
+  }
+}
+
+/**
+  Compare a REQUIRE ISSUER/SUBJECT value against a certificate's
+  X509_NAME_oneline() rendering.
+
+  strcmp(), unless that fails and lenient is set: then fall back to
+  x509_cmp_escaped_raw(), applied to whichever side the currently-linked
+  library's own escaping puts the backslash on. lenient is opt-in
+  (old_mode=X509_LENIENT_COMPARE), since it reintroduces ambiguity
+  between an escaped literal '/' or '+' and a real separator.
+
+  @param stored   the REQUIRE ISSUER/SUBJECT value from ACL_USER
+  @param cert     X509_NAME_oneline() of the connecting certificate
+  @param lenient  @@old_mode & OLD_MODE_X509_LENIENT_COMPARE
+
+  @return 0 if they match, non-zero otherwise
+*/
+static int my_x509_oneline_cmp(const char *stored, const char *cert,
+                                bool lenient)
+{
+  int c;
+  if (!stored || !cert)
+    return stored != cert;
+  c= strcmp(stored, cert);
+  if (!c || !lenient)
+    return c;
+#if X509_LIB_ESCAPES_SEPARATORS
+  return x509_cmp_escaped_raw(cert, stored);   /* cert is canonically escaped */
+#else
+  return x509_cmp_escaped_raw(stored, cert);   /* cert never escapes */
+#endif
+}
+#endif /* HAVE_OPENSSL */
+
 static bool acl_check_ssl(THD *thd, const ACL_USER *acl_user)
 {
-  Vio *vio= thd->net.vio;
 #ifdef HAVE_OPENSSL
+  Vio *vio= thd->net.vio;
   SSL *ssl= (SSL *) vio->ssl_arg;
   X509 *cert;
 #endif
@@ -14238,26 +17065,8 @@ static bool acl_check_ssl(THD *thd, const ACL_USER *acl_user)
     if X509 certificate attributes are OK
   */
   switch (acl_user->ssl_type) {
-  case SSL_TYPE_NOT_SPECIFIED:                  // Impossible
-  case SSL_TYPE_NONE:                           // SSL is not required
-    if (opt_require_secure_transport)
-    {
-      enum enum_vio_type type= vio_type(vio);
-#ifdef HAVE_OPENSSL
-      return type != VIO_TYPE_SSL &&
-#ifndef _WIN32
-             type != VIO_TYPE_SOCKET;
-#else
-             type != VIO_TYPE_NAMEDPIPE;
-#endif
-#else
-#ifndef _WIN32
-      return type != VIO_TYPE_SOCKET;
-#else
-      return type != VIO_TYPE_NAMEDPIPE;
-#endif
-#endif
-    }
+  case SSL_TYPE_NOT_SPECIFIED:  // Impossible
+  case SSL_TYPE_NONE:           // SSL is not required FOR THIS SPECIFIC USER
     return 0;
 #ifdef HAVE_OPENSSL
   case SSL_TYPE_ANY:                            // Any kind of SSL is ok
@@ -14302,13 +17111,15 @@ static bool acl_check_ssl(THD *thd, const ACL_USER *acl_user)
     /* Prepare certificate (if exists) */
     if (!(cert= SSL_get_peer_certificate(ssl)))
       return 1;
+    bool x509_lenient_compare=
+      (thd->variables.old_behavior & OLD_MODE_X509_LENIENT_COMPARE) != 0;
     /* If X509 issuer is specified, we check it... */
     if (acl_user->x509_issuer[0])
     {
       char *ptr= X509_NAME_oneline(X509_get_issuer_name(cert), 0, 0);
       DBUG_PRINT("info", ("comparing issuers: '%s' and '%s'",
                          acl_user->x509_issuer, ptr));
-      if (strcmp(acl_user->x509_issuer, ptr))
+      if (my_x509_oneline_cmp(acl_user->x509_issuer, ptr, x509_lenient_compare))
       {
         if (global_system_variables.log_warnings)
           sql_print_information("X509 issuer mismatch: should be '%s' "
@@ -14325,7 +17136,7 @@ static bool acl_check_ssl(THD *thd, const ACL_USER *acl_user)
       char *ptr= X509_NAME_oneline(X509_get_subject_name(cert), 0, 0);
       DBUG_PRINT("info", ("comparing subjects: '%s' and '%s'",
                          acl_user->x509_subject, ptr));
-      if (strcmp(acl_user->x509_subject, ptr))
+      if (my_x509_oneline_cmp(acl_user->x509_subject, ptr, x509_lenient_compare))
       {
         if (global_system_variables.log_warnings)
           sql_print_information("X509 subject mismatch: should be '%s' but is '%s'",
@@ -14350,6 +17161,29 @@ static bool acl_check_ssl(THD *thd, const ACL_USER *acl_user)
   return 1;
 }
 
+static void make_ssl_info(THD *thd, LEX_CSTRING salt, char *info)
+{
+#ifdef HAVE_OPENSSL
+  uchar digest[256/8];
+  if (!salt.length)
+    return;
+
+  /*
+    mark that it's after-auth mysql->info version 1.
+    meaning, it contains sha2(salt, scramble, sha2_cert_fingerprint)
+    encoded in 64 lowercase letters 'a'..'p', one letter per 4 bits (0..15)
+  */
+  *info++= 1; // Version 1
+
+  DBUG_ASSERT(thd->scramble[SCRAMBLE_LENGTH] == 0);
+
+  LEX_CUSTRING fp= ssl_acceptor_fingerprint();
+  my_sha256_multi(digest, salt.str, salt.length, thd->scramble,
+                  (size_t)SCRAMBLE_LENGTH, fp.str, fp.length, NULL);
+  octet2hex(info, digest, sizeof(digest));
+
+#endif
+}
 
 static int do_auth_once(THD *thd, const LEX_CSTRING *auth_plugin_name,
                         MPVIO_EXT *mpvio)
@@ -14397,7 +17231,8 @@ static int do_auth_once(THD *thd, const LEX_CSTRING *auth_plugin_name,
 
 
 /* Increment, or clear password errors for a user. */
-static void handle_password_errors(const char *user, const char *hostname,
+static void handle_password_errors(const LEX_CSTRING &user,
+                                   const LEX_CSTRING &hostname,
                                    ACL_USER::PASSWD_ERROR_ACTION action)
 {
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
@@ -14428,7 +17263,8 @@ static bool check_password_lifetime(THD *thd, const ACL_USER &acl_user)
 
   thd->set_time();
 
-  if ((thd->query_start() - acl_user.password_last_changed)/3600/24 >= interval)
+  if ((((longlong) thd->query_start() - (longlong) acl_user.password_last_changed))/3600/24 >=
+      interval)
     return true;
 
   return false;
@@ -14450,6 +17286,7 @@ bool acl_authenticate(THD *thd, uint com_change_user_pkt_len)
 {
   int res= CR_OK;
   MPVIO_EXT mpvio;
+  char ssl_info[256/4 + 2]= {0}; // '\1', SHA256 (1 char per 4 bits), '\0'
   enum  enum_server_command command= com_change_user_pkt_len ? COM_CHANGE_USER
                                                              : COM_CONNECT;
   DBUG_ENTER("acl_authenticate");
@@ -14457,7 +17294,7 @@ bool acl_authenticate(THD *thd, uint com_change_user_pkt_len)
   bzero(&mpvio, sizeof(mpvio));
   mpvio.read_packet= server_mpvio_read_packet;
   mpvio.write_packet= server_mpvio_write_packet;
-  mpvio.cached_client_reply.plugin= "";
+  mpvio.cached_client_reply.plugin= ""_LEX_CSTRING;
   mpvio.info= server_mpvio_info;
   mpvio.status= MPVIO_EXT::RESTART;
   mpvio.auth_info.thd= thd;
@@ -14548,12 +17385,23 @@ bool acl_authenticate(THD *thd, uint com_change_user_pkt_len)
       errors.m_auth_plugin= 1;
       break;
     case CR_AUTH_HANDSHAKE:
-      errors.m_handshake= 1;
+      /*
+        A deferred PROXY host-check rejection lands here as a generic
+        handshake failure; attribute it like the check itself would
+        have, not as m_handshake - that feeds max_connect_errors, which
+        host-privilege/host-blocked failures never did.
+      */
+      if (thd->net.using_proxy_protocol & NET_PROXY_PROTOCOL_HOST_BLOCKED)
+        errors.m_host_blocked= 1;
+      else if (thd->net.using_proxy_protocol & NET_PROXY_PROTOCOL_HOST_NOT_PRIVILEGED)
+        errors.m_host_acl= 1;
+      else
+        errors.m_handshake= 1;
       break;
     case CR_AUTH_USER_CREDENTIALS:
       errors.m_authentication= 1;
       if (thd->password && !mpvio.make_it_fail)
-        handle_password_errors(acl_user->user.str, acl_user->host.hostname,
+        handle_password_errors(acl_user->user, acl_user->hostname(),
                                ACL_USER::PASSWD_ERROR_INCREMENT);
       break;
     case CR_ERROR:
@@ -14572,7 +17420,7 @@ bool acl_authenticate(THD *thd, uint com_change_user_pkt_len)
   if (thd->password && acl_user->password_errors)
   {
     /* Login succeeded, clear password errors.*/
-    handle_password_errors(acl_user->user.str, acl_user->host.hostname,
+    handle_password_errors(acl_user->user, acl_user->hostname(),
                            ACL_USER::PASSWD_ERROR_CLEAR);
   }
 
@@ -14646,8 +17494,11 @@ bool acl_authenticate(THD *thd, uint com_change_user_pkt_len)
 
         /* we're proxying : find the proxy user definition */
         mysql_mutex_lock(&acl_cache->lock);
-        acl_proxy_user= find_user_exact(safe_str(proxy_user->get_proxied_host()),
-                                       mpvio.auth_info.authenticated_as);
+        acl_proxy_user=
+          find_user_exact(
+            Lex_cstring_strlen(safe_str(proxy_user->get_proxied_host())),
+            Lex_cstring_strlen(mpvio.auth_info.authenticated_as));
+
         if (!acl_proxy_user)
         {
           mysql_mutex_unlock(&acl_cache->lock);
@@ -14665,40 +17516,8 @@ bool acl_authenticate(THD *thd, uint com_change_user_pkt_len)
     }
 #endif
 
-    sctx->master_access= acl_user->access;
-    strmake_buf(sctx->priv_user, acl_user->user.str);
-
-    if (acl_user->host.hostname)
-      strmake_buf(sctx->priv_host, acl_user->host.hostname);
-    else
-      *sctx->priv_host= 0;
-
-
-    /*
-      Don't allow the user to connect if he has done too many queries.
-      As we are testing max_user_connections == 0 here, it means that we
-      can't let the user change max_user_connections from 0 in the server
-      without a restart as it would lead to wrong connect counting.
-    */
-    if ((acl_user->user_resource.questions ||
-         acl_user->user_resource.updates ||
-         acl_user->user_resource.conn_per_hour ||
-         acl_user->user_resource.user_conn ||
-         acl_user->user_resource.max_statement_time != 0.0 ||
-         max_user_connections_checking) &&
-         get_or_create_user_conn(thd,
-           (opt_old_style_user_limits ? sctx->user : sctx->priv_user),
-           (opt_old_style_user_limits ? sctx->host_or_ip : sctx->priv_host),
-           &acl_user->user_resource))
-      DBUG_RETURN(1); // The error is set by get_or_create_user_conn()
-
-    if (acl_user->user_resource.max_statement_time != 0.0)
-    {
-      thd->variables.max_statement_time_double=
-        acl_user->user_resource.max_statement_time;
-      thd->variables.max_statement_time=
-        (ulonglong) (thd->variables.max_statement_time_double * 1e6 + 0.1);
-    }
+    if (set_privs_on_login(thd, acl_user))
+      DBUG_RETURN(1);
   }
   else
     sctx->skip_grants();
@@ -14722,7 +17541,7 @@ bool acl_authenticate(THD *thd, uint com_change_user_pkt_len)
               thd->client_capabilities, thd->max_client_packet_length,
               sctx->host_or_ip, sctx->user, sctx->priv_user,
               thd->password ? "yes": "no",
-              (longlong) sctx->master_access, mpvio.db.str));
+              (longlong) sctx->master_access.allow_bits(), mpvio.db.str));
 
   if (command == COM_CONNECT &&
       !(thd->main_security_ctx.master_access & PRIV_IGNORE_MAX_CONNECTIONS))
@@ -14734,33 +17553,10 @@ bool acl_authenticate(THD *thd, uint com_change_user_pkt_len)
     }
   }
 
-  /*
-    This is the default access rights for the current database.  It's
-    set to 0 here because we don't have an active database yet (and we
-    may not have an active database to set.
-  */
-  sctx->db_access= NO_ACL;
-
-#ifndef NO_EMBEDDED_ACCESS_CHECKS
-  /*
-    In case the user has a default role set, attempt to set that role
-  */
-  if (initialized && acl_user->default_rolename.length) {
-    privilege_t access(NO_ACL);
-    int result;
-    result= acl_check_setrole(thd, acl_user->default_rolename.str, &access);
-    if (!result)
-      result= acl_setrole(thd, acl_user->default_rolename.str, access);
-    if (result)
-      thd->clear_error(); // even if the default role was not granted, do not
-                          // close the connection
-  }
-#endif
-
   /* Change a database if necessary */
   if (mpvio.db.length)
   {
-    uint err = mysql_change_db(thd, &mpvio.db, FALSE);
+    uint err= mysql_change_db(thd, mpvio.db, FALSE);
     if(err)
     {
       if (err == ER_DBACCESS_DENIED_ERROR)
@@ -14776,7 +17572,7 @@ bool acl_authenticate(THD *thd, uint com_change_user_pkt_len)
         if (global_system_variables.log_warnings > 1)
         {
           Security_context* sctx = thd->security_ctx;
-          sql_print_warning(ER_THD(thd, err),
+          sql_print_warning(ER_DEFAULT(err),
             sctx->priv_user, sctx->priv_host, mpvio.db.str);
         }
       }
@@ -14790,10 +17586,10 @@ bool acl_authenticate(THD *thd, uint com_change_user_pkt_len)
     sctx->external_user= my_strdup(key_memory_MPVIO_EXT_auth_info,
                                    mpvio.auth_info.external_user, MYF(0));
 
-  if (res == CR_OK_HANDSHAKE_COMPLETE)
-    thd->get_stmt_da()->disable_status();
-  else
-    my_ok(thd);
+  if (initialized && !com_change_user_pkt_len)
+    make_ssl_info(thd, acl_user->auth[mpvio.curr_auth-1].salt, ssl_info);
+
+  my_ok(thd, 0, 0, ssl_info[0] == '\1' ? ssl_info : NULL);
 
   PSI_CALL_set_thread_account
     (thd->main_security_ctx.user, static_cast<uint>(strlen(thd->main_security_ctx.user)),
@@ -15027,6 +17823,11 @@ static int old_password_get_salt(const char *hash, size_t hash_length,
 {
   DBUG_ASSERT(*out_length >= SALT_LENGTH_323);
 
+  if (hash_length == 0)
+  {
+    *out_length= 0;
+    return 0;
+  }
   if (hash_length != SCRAMBLED_PASSWORD_CHAR_LENGTH_323)
   {
     my_error(ER_PASSWD_LENGTH, MYF(0), SCRAMBLED_PASSWORD_CHAR_LENGTH_323);

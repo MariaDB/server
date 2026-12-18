@@ -1,0 +1,388 @@
+--source include/have_sequence.inc
+--source include/have_innodb.inc
+--source include/no_view_protocol.inc
+--source include/innodb_table_lock_on_full_scan.inc
+--echo #
+--echo # MDEV-24813 Locking full table scan fails to use table-level locking
+--echo #
+
+CREATE TABLE t (a INT PRIMARY KEY) ENGINE=InnoDB;
+insert into t values (42);
+
+--echo # SELECT
+# The .opt file sets innodb_monitor_enable=lock_rec_lock_created.
+# $rec_lock_created reads the counter; capture it into $start_val before each
+# measured statement and into $end_val after, then print ($end_val - $start_val)
+# as the per-statement number of record locks created.
+let $rec_lock_created= SELECT COUNT FROM INFORMATION_SCHEMA.INNODB_METRICS WHERE NAME = 'lock_rec_lock_created';
+
+let $start_val= `$rec_lock_created`;
+BEGIN;
+SELECT * FROM t LOCK IN SHARE MODE;
+COMMIT;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+let $start_val= `$rec_lock_created`;
+BEGIN;
+SELECT * FROM t for update;
+COMMIT;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+--echo ## SELECT without explicit transaction
+let $start_val= `$rec_lock_created`;
+SELECT * FROM t;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+--echo # SELECT with a condition
+let $start_val= `$rec_lock_created`;
+BEGIN;
+select * from t where a > 10 lock in share mode;
+COMMIT;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+let $start_val= `$rec_lock_created`;
+BEGIN;
+SELECT * FROM t where a > 10 for update;
+COMMIT;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+--echo ## SELECT with a condition without explicit transaction
+let $start_val= `$rec_lock_created`;
+SELECT * FROM t where a > 10;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+DROP TABLE t;
+
+--echo # INSERT INTO ... SELECT with UNION
+create table t1 (a int primary key, b int) engine=innodb;
+insert into t1 select seq, seq from seq_1_to_100;
+create table t2 (a int, b int) engine=innodb;
+let $start_val= `$rec_lock_created`;
+insert into t2
+  select * from t1 where t1.a = 10
+  UNION
+  select * from t1;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+let $start_val= `$rec_lock_created`;
+insert into t2
+  select * from t1
+  UNION
+  select * from t1 where t1.a = 10;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+let $start_val= `$rec_lock_created`;
+insert into t2
+  select * from t1 where t1.a > 10
+  UNION
+  select * from t1;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+let $start_val= `$rec_lock_created`;
+insert into t2
+  select * from t1
+  UNION
+  select * from t1 where t1.a > 10;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+drop table t1, t2;
+
+--echo # CREATE ... SELECT with UNION
+create table t1 (a int primary key, b int) engine=innodb;
+insert into t1 select seq, seq from seq_1_to_100;
+let $start_val= `$rec_lock_created`;
+create table t2 (a int, b int) engine=innodb
+  select * from t1 where t1.a = 10
+  UNION
+  select * from t1;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+let $start_val= `$rec_lock_created`;
+create or replace table t2 (a int, b int) engine=innodb
+  select * from t1
+  UNION
+  select * from t1 where t1.a = 10;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+let $start_val= `$rec_lock_created`;
+create or replace table t2 (a int, b int) engine=innodb
+  select * from t1 where t1.a > 10
+  UNION
+  select * from t1;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+let $start_val= `$rec_lock_created`;
+create or replace table t2 (a int, b int) engine=innodb
+  select * from t1
+  UNION
+  select * from t1 where t1.a > 10;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+drop table t1, t2;
+
+--echo # UPDATE
+create table t1 (a int primary key, b int) engine=innodb;
+insert into t1 select seq, seq from seq_1_to_100;
+
+let $start_val= `$rec_lock_created`;
+UPDATE t1 SET b = b + 3;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+let $start_val= `$rec_lock_created`;
+UPDATE t1 SET b = b + 3 WHERE a = 10;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+let $start_val= `$rec_lock_created`;
+UPDATE t1 SET b = b + 3 WHERE a > 10;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+--echo # DELETE
+let $start_val= `$rec_lock_created`;
+DELETE FROM t1;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+let $start_val= `$rec_lock_created`;
+DELETE FROM t1 WHERE a = 10;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+let $start_val= `$rec_lock_created`;
+DELETE FROM t1 WHERE a > 10;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+drop table t1;
+
+--echo # JOIN
+create table t1 (a int primary key, b int) engine=innodb;
+insert into t1 select seq, seq from seq_1_to_100;
+create table t2 (a int primary key, b int) engine=innodb;
+insert into t2 select seq, seq from seq_1_to_100;
+
+let $start_val= `$rec_lock_created`;
+--disable_result_log
+begin;
+select * from t1 join t2 on t1.a = t2.a LOCK IN SHARE MODE;
+commit;
+--enable_result_log
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+let $start_val= `$rec_lock_created`;
+--disable_result_log
+begin;
+select * from t1 join t2 on t1.a = t2.b LOCK IN SHARE MODE;
+commit;
+--enable_result_log
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+let $start_val= `$rec_lock_created`;
+--disable_result_log
+begin;
+select * from t1 join t2 on t1.b = t2.b LOCK IN SHARE MODE;
+commit;
+--enable_result_log
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+
+drop table t1, t2;
+
+--echo # Full index scan
+create table t10 (a int, b varchar(100), index(a)) engine=innodb;
+insert into t10 select seq, uuid() from seq_1_to_10000;
+create table t11(a int) engine=innodb;
+let $start_val= `$rec_lock_created`;
+insert into t11 select a from t10;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+drop table t10, t11;
+
+create table t10 (a int, b varchar(100), index(a)) engine=innodb;
+insert into t10 select seq, uuid() from seq_1_to_10000;
+create table t11(a int) engine=innodb;
+let $start_val= `$rec_lock_created`;
+insert into t11 select a from t10 order by a desc;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+drop table t10, t11;
+
+--echo # Range access
+create table t10 (a int, b varchar(100), index(a)) engine=innodb;
+insert into t10 select seq, uuid() from seq_1_to_10000;
+create table t11(a int) engine=innodb;
+--replace_column 9 #
+explain
+insert into t11 select a from t10 where a > 30;
+let $start_val= `$rec_lock_created`;
+insert into t11 select a from t10 where a > 30;
+let $end_val= `$rec_lock_created`;
+let $result= `SELECT $end_val - $start_val`;
+echo # lock_rec_created;
+echo $result;
+drop table t10, t11;
+
+--echo #
+--echo # MDEV-41351 Redundant clustered lookups in covering scans when holding a table X-lock
+--echo #
+
+--echo # Covering full scan
+CREATE TABLE t1 (id INT PRIMARY KEY, sec INT, pad CHAR(100), KEY i1(sec))
+ENGINE=InnoDB;
+INSERT INTO t1 SELECT seq, seq, seq FROM seq_1_to_10000;
+
+let $bp= SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS
+         WHERE VARIABLE_NAME='INNODB_BUFFER_POOL_READ_REQUESTS';
+let $s= `$bp`;
+--disable_result_log
+SELECT sec,id FROM t1 FOR UPDATE;
+--enable_result_log
+let $e= `$bp`;
+--echo # 10000 rows; clustered path costs ~2/row
+evalp SELECT ($e - $s) < 10000 AS covering;
+
+--connect (con1,localhost,root,,)
+SET innodb_lock_wait_timeout=1;
+
+--echo # Case 1: covering point lookup (never a full scan, no table lock)
+--connection default
+--replace_column 9 #
+EXPLAIN SELECT sec,id FROM t1 WHERE sec=5 FOR UPDATE;
+BEGIN;
+SELECT sec,id FROM t1 WHERE sec=5 FOR UPDATE;
+--connection con1
+--echo # PK path, non-indexed column: must wait for A's clustered X lock
+--error ER_LOCK_WAIT_TIMEOUT
+UPDATE t1 SET pad='y' WHERE id=5;
+--connection default
+COMMIT;
+
+--echo # Case 2: covering full scan
+--connection default
+BEGIN;
+--disable_result_log
+SELECT sec,id FROM t1 FOR UPDATE;
+--enable_result_log
+--connection con1
+--error ER_LOCK_WAIT_TIMEOUT
+UPDATE t1 SET pad='y' WHERE id=5;
+--connection default
+COMMIT;
+
+--echo # locks released: the UPDATE now succeeds
+--connection con1
+UPDATE t1 SET pad='y' WHERE id=5;
+SELECT pad FROM t1 WHERE id=5;
+--disconnect con1
+--connection default
+DROP TABLE t1;
+
+--echo # Prefix case, row_search_with_covering_prefix coverage
+CREATE TABLE t2 (id INT PRIMARY KEY, a INT NOT NULL, v VARCHAR(50),
+  KEY k(a, v(5))) ENGINE=InnoDB;
+INSERT INTO t2 SELECT seq, seq, 'x' FROM seq_1_to_10000;
+
+--echo # LOCK_X, no read view
+let $s= `$bp`;
+BEGIN;
+--disable_result_log
+SELECT id, a, v FROM t2 FORCE INDEX(k) ORDER BY a FOR UPDATE;
+--enable_result_log
+COMMIT;
+let $e= `$bp`;
+evalp SELECT ($e - $s) < 10000 AS covering;
+DROP TABLE t2;
+
+--echo #
+--echo # A covering locking full scan must still visit the clustered index
+--echo # when a snapshot isolation read view is open, so that a row changed
+--echo # after the snapshot is reported as ER_CHECKREAD.
+--echo #
+SET innodb_snapshot_isolation= ON;
+
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT, KEY(b)) ENGINE=InnoDB STATS_PERSISTENT=0;
+
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+
+--connect (con1,localhost,root,,)
+INSERT INTO t1 VALUES (1, 1);
+--disconnect con1
+
+--connection default
+--replace_column 9 #
+EXPLAIN SELECT a, b FROM t1 FORCE INDEX (b) FOR UPDATE;
+--disable_ps2_protocol
+--error ER_CHECKREAD
+SELECT a, b FROM t1 FORCE INDEX (b) FOR UPDATE;
+--enable_ps2_protocol
+COMMIT;
+
+DROP TABLE t1;

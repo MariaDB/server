@@ -55,7 +55,7 @@ table_status_by_host::m_share=
   { C_STRING_WITH_LEN("CREATE TABLE status_by_host("
   "HOST CHAR(60) collate utf8_bin default null comment 'Host for which the status variable is reported.',"
   "VARIABLE_NAME VARCHAR(64) not null comment 'Status variable name.',"
-  "VARIABLE_VALUE VARCHAR(1024) comment 'Aggregated status variable value.' )") },
+  "VARIABLE_VALUE VARCHAR(4096) comment 'Aggregated status variable value.' )") },
   false, /* m_perpetual */
   false, /* m_optional */
   &m_share_state
@@ -116,8 +116,8 @@ int table_status_by_host::rnd_init(bool scan)
     allocate a new context from mem_root and store in TLS. If scan == false,
     then restore from TLS.
   */
-  m_context= (table_status_by_host_context *)current_thd->alloc(sizeof(table_status_by_host_context));
-  new(m_context) table_status_by_host_context(status_version, !scan);
+  m_context= current_thd->alloc<table_status_by_host_context>(1);
+  new (m_context) table_status_by_host_context(status_version, !scan);
   return 0;
 }
 

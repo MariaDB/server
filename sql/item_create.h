@@ -61,6 +61,12 @@ public:
   virtual Item *create_func(THD *thd, const LEX_CSTRING *name,
                             List<Item> *item_list) = 0;
 
+  /**
+    Whether the builder creates an aggregate (set) function.
+    Aggregate builders must create an Item_sum descendant.
+  */
+  virtual bool is_aggregate() const { return false; }
+
 protected:
   /** Constructor */
   Create_func() = default;
@@ -239,8 +245,8 @@ public:
     @return An item representing the parsed function call
   */
   virtual Item *create_with_db(THD *thd,
-                               const LEX_CSTRING *db,
-                               const LEX_CSTRING *name,
+                               const Lex_ident_db_normalized &db,
+                               const Lex_ident_routine &name,
                                bool use_explicit_name,
                                List<Item> *item_list) = 0;
 
@@ -355,7 +361,7 @@ Item *create_func_dyncol_add(THD *thd, Item *str,
 Item *create_func_dyncol_delete(THD *thd, Item *str, List<Item> &nums);
 Item *create_func_dyncol_get(THD *thd, Item *num, Item *str,
                              const Type_handler *handler,
-                             const char *c_len, const char *c_dec,
+                             const Lex_length_and_dec_st &length_and_dec,
                              CHARSET_INFO *cs);
 Item *create_func_dyncol_json(THD *thd, Item *str);
 

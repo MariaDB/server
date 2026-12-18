@@ -23,9 +23,7 @@
 INCLUDE_DIRECTORIES(${CMAKE_SOURCE_DIR}/include
                     ${CMAKE_SOURCE_DIR}/sql
                     ${CMAKE_BINARY_DIR}/sql
-                    ${CMAKE_CURRENT_BINARY_DIR}
-                    ${PCRE_INCLUDE_DIRS}
-                    ${SSL_INCLUDE_DIRS})
+                    ${CMAKE_CURRENT_BINARY_DIR})
 
 ADD_DEFINITIONS(-DMYSQL_SERVER)
 IF (SSL_DEFINES)
@@ -131,7 +129,6 @@ table_setup_actors.h
 table_setup_consumers.h
 table_setup_instruments.h
 table_setup_objects.h
-table_setup_timers.h
 table_sync_instances.h
 table_status_by_account.h
 table_status_by_host.h
@@ -248,7 +245,6 @@ table_setup_actors.cc
 table_setup_consumers.cc
 table_setup_instruments.cc
 table_setup_objects.cc
-table_setup_timers.cc
 table_sync_instances.cc
 table_status_by_account.cc
 table_status_by_host.cc

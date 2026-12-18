@@ -18,13 +18,11 @@
 #ifndef _SP_PCONTEXT_H_
 #define _SP_PCONTEXT_H_
 
-#ifdef USE_PRAGMA_INTERFACE
-#pragma interface			/* gcc class implementation */
-#endif
-
 #include "sql_string.h"                         // LEX_STRING
 #include "field.h"                              // Create_field
 #include "sql_array.h"                          // Dynamic_array
+#include "sp_type_def.h"
+#include "sp_rcontext_handler.h"
 
 
 /// This class represents a stored program variable or a parameter
@@ -41,7 +39,7 @@ public:
   };
 
   /// Name of the SP-variable.
-  LEX_CSTRING name;
+  Lex_ident_column name;
 
   /// Mode of the SP-variable.
   enum_mode mode;
@@ -87,6 +85,27 @@ public:
                                          uint *row_field_offset);
 };
 
+
+/*
+  This class stores FETCH statement target variables:
+    FETCH cur INTO t1, t2, t2;
+  Targets can be:
+  - Local SP variables
+  - PACKAGE BODY variables
+*/
+class sp_fetch_target: public Sql_alloc,
+                       public sp_rcontext_addr
+{
+public:
+  LEX_CSTRING name;
+
+  sp_fetch_target(const LEX_CSTRING &name_arg, const sp_rcontext_addr &addr)
+   :sp_rcontext_addr(addr),
+    name(name_arg)
+  { }
+};
+
+
 ///////////////////////////////////////////////////////////////////////////
 
 /// This class represents an SQL/PSM label. Can refer to the identifier
@@ -116,7 +135,7 @@ public:
   };
 
   /// Name of the label.
-  LEX_CSTRING name;
+  Lex_ident_column name;
 
   /// Instruction pointer of the label.
   uint ip;
@@ -242,28 +261,20 @@ class sp_condition : public Sql_alloc
 {
 public:
   /// Name of the condition.
-  LEX_CSTRING name;
+  Lex_ident_column name;
 
   /// Value of the condition.
   sp_condition_value *value;
 
 public:
-  sp_condition(const LEX_CSTRING *name_arg, sp_condition_value *value_arg)
+  sp_condition(const Lex_ident_column &name_arg, sp_condition_value *value_arg)
    :Sql_alloc(),
-    name(*name_arg),
+    name(name_arg),
     value(value_arg)
   { }
-  sp_condition(const char *name_arg, size_t name_length_arg,
-               sp_condition_value *value_arg)
-   :value(value_arg)
-  {
-    name.str=    name_arg;
-    name.length= name_length_arg;
-  }
   bool eq_name(const LEX_CSTRING *str) const
   {
-    return system_charset_info->strnncoll(name.str, name.length,
-                                          str->str, str->length) == 0;
+    return name.streq(*str);
   }
 };
 
@@ -286,14 +297,14 @@ public:
     Note, m_param_context can be not NULL, but have no variables.
     This is also means a cursor with no parameters (similar to NULL).
 */
-class sp_pcursor: public LEX_CSTRING
+class sp_pcursor: public Lex_ident_column
 {
   class sp_pcontext *m_param_context; // Formal parameters
   class sp_lex_cursor *m_lex;         // The cursor statement LEX
 public:
   sp_pcursor(const LEX_CSTRING *name, class sp_pcontext *param_ctx,
              class sp_lex_cursor *lex)
-   :LEX_CSTRING(*name), m_param_context(param_ctx), m_lex(lex)
+   :Lex_ident_column(*name), m_param_context(param_ctx), m_lex(lex)
   { }
   class sp_pcontext *param_context() const { return m_param_context; }
   class sp_lex_cursor *lex() const { return m_lex; }
@@ -332,6 +343,7 @@ public:
   { }
 };
 
+
 ///////////////////////////////////////////////////////////////////////////
 
 /// The class represents parse-time context, which keeps track of declared
@@ -339,7 +351,7 @@ public:
 ///
 /// sp_pcontext objects are organized in a tree according to the following
 /// rules:
-///   - one sp_pcontext object corresponds for for each BEGIN..END block;
+///   - one sp_pcontext object corresponds for each BEGIN..END block;
 ///   - one sp_pcontext object corresponds for each exception handler;
 ///   - one additional sp_pcontext object is created to contain
 ///     Stored Program parameters.
@@ -357,8 +369,13 @@ public:
 ///   - for error checking (e.g. to check correct number of parameters);
 ///   - to resolve SQL-handlers.
 
-class sp_pcontext : public Sql_alloc
+class sp_head;
+
+class sp_pcontext : public Sql_alloc,
+                    public sp_type_def_list
 {
+  friend class sp_head;
+
 public:
   enum enum_scope
   {
@@ -366,19 +383,22 @@ public:
     REGULAR_SCOPE,
 
     /// HANDLER_SCOPE designates SQL-handler blocks.
-    HANDLER_SCOPE
+    HANDLER_SCOPE,
+
+    /// Declarations between CREATE PACKAGE and BEGIN
+    PACKAGE_BODY_SCOPE
   };
 
   class Lex_for_loop: public Lex_for_loop_st
   {
   public:
     /*
-      The label poiting to the body start,
+      The label pointing to the body start,
       either explicit or automatically generated.
       Used during generation of "ITERATE loop_label"
       to check if "loop_label" is a FOR loop label.
       - In case of a FOR loop, some additional code
-        (cursor fetch or iteger increment) is generated before
+        (cursor fetch or integer increment) is generated before
         the backward jump to the beginning of the loop body.
       - In case of other loop types (WHILE, REPEAT)
         only the jump is generated.
@@ -398,15 +418,19 @@ public:
 
 public:
   sp_pcontext();
-  ~sp_pcontext();
 
+  /*
+    No destructor: sp_head owns the tree and frees it. Freeing the children
+    here recursed and overran the thread stack on deeply nested BEGIN blocks
+  */
 
   /// Create and push a new context in the tree.
 
-  /// @param thd   thread context.
-  /// @param scope scope of the new parsing context.
+  /// @param thd    thread context.
+  /// @param sphead the routine owning the tree, which remembers the new node.
+  /// @param scope  scope of the new parsing context.
   /// @return the node created.
-  sp_pcontext *push_context(THD *thd, enum_scope scope);
+  sp_pcontext *push_context(THD *thd, sp_head *sphead, enum_scope scope);
 
   /// Pop a node from the parsing context tree.
   /// @return the parent node.
@@ -452,6 +476,20 @@ public:
   uint max_var_index() const
   { return m_max_var_index; }
 
+  /// @return the offset of the first variable on this context
+  uint first_variable_offset() const
+  { return m_var_offset; }
+
+  /// @return the offset of the variable which will be
+  /// declared immediately after this context.
+  /// Such a declaration is possible after a cursor with parameters
+  ///   CURSOR cur(c0 INT,c1 INT);
+  ///   x1 INT;
+  /// In the above example, the context containing c0 and c1 will return
+  /// the offset of x1.
+  uint after_last_variable_offset() const
+  { return m_var_offset + m_max_var_index; }
+
   /// @return the current number of variables used in the parent contexts
   /// (from the root), including this context.
   uint current_var_count() const
@@ -468,6 +506,9 @@ public:
     return m_vars.at(i);
   }
 
+  /// @return the number of variables with default values in this context.
+  uint default_context_var_count() const;
+
   /*
     Return the i-th last context variable.
     If i is 0, then return the very last variable in m_vars.
@@ -478,6 +519,21 @@ public:
     return m_vars.at(m_vars.elements() - i - 1);
   }
 
+  /*
+    Set data type for the last nvars context variables to "def".
+  */
+  void set_type_for_last_context_variables(const Column_definition &def,
+                                           uint nvars)
+  {
+    DBUG_ASSERT(nvars <= m_vars.elements());
+    for (uint i= 0 ; i < nvars; i++)
+    {
+      uint offset= (uint) nvars - 1 - i;
+      sp_variable *spvar= get_last_context_variable(offset);
+      spvar->field_def.set_type(def);
+      spvar->field_def.field_name= spvar->name;
+    }
+  }
   /// Add SP-variable to the parsing context.
   ///
   /// @param thd  Thread context.
@@ -489,8 +545,11 @@ public:
   /// Retrieve full type information about SP-variables in this parsing
   /// context and its children.
   ///
+  /// @param thd                thread context.
   /// @param field_def_lst[out] Container to store type information.
-  void retrieve_field_definitions(List<Spvar_definition> *field_def_lst) const;
+  /// @return true on error, in which case field_def_lst is incomplete.
+  bool retrieve_field_definitions(THD *thd,
+                                  List<Spvar_definition> *field_def_lst) const;
 
   /// Find SP-variable by name.
   ///
@@ -504,6 +563,17 @@ public:
   ///
   /// @return instance of found SP-variable, or NULL if not found.
   sp_variable *find_variable(const LEX_CSTRING *name, bool current_scope_only) const;
+
+  /// Find an SP-variable by name, raise an error if not found
+  sp_variable *find_variable_or_error(const LEX_CSTRING &name,
+                                      bool current_scope_only) const
+  {
+    DBUG_ASSERT(name.str[name.length] == '\0');
+    sp_variable *res= find_variable(&name, current_scope_only);
+    if (!res)
+      my_error(ER_SP_UNDECLARED_VAR, MYF(0), name.str);
+    return res;
+  }
 
   /// Find SP-variable by the offset in the root parsing context.
   ///
@@ -522,6 +592,11 @@ public:
   /// @param n The number of variables to skip.
   void declare_var_boundary(uint n)
   { m_pboundary= n; }
+
+  const sp_variable *get_pvariable(const sp_rcontext_addr &addr) const
+  {
+    return addr.rcontext_handler()->get_pvariable(this, addr.offset());
+  }
 
   /////////////////////////////////////////////////////////////////////////
   // CASE expressions.
@@ -605,7 +680,7 @@ public:
   // Conditions.
   /////////////////////////////////////////////////////////////////////////
 
-  bool add_condition(THD *thd, const LEX_CSTRING *name,
+  bool add_condition(THD *thd, const Lex_ident_column &name,
                                sp_condition_value *value);
 
   /// See comment for find_variable() above.
@@ -615,12 +690,12 @@ public:
   sp_condition_value *
   find_declared_or_predefined_condition(THD *thd, const LEX_CSTRING *name) const;
 
-  bool declare_condition(THD *thd, const LEX_CSTRING *name,
+  bool declare_condition(THD *thd, const Lex_ident_column &name,
                                    sp_condition_value *val)
   {
-    if (find_condition(name, true))
+    if (find_condition(&name, true))
     {
-      my_error(ER_SP_DUP_COND, MYF(0), name->str);
+      my_error(ER_SP_DUP_COND, MYF(0), name.str);
       return true;
     }
     return add_condition(thd, name, val);
@@ -707,6 +782,42 @@ public:
   {
     return m_for_loop;
   }
+  enum_scope scope() const
+  {
+    return m_scope;
+  }
+
+  sp_type_def *find_type_def(const LEX_CSTRING &name,
+                             bool current_scope_only) const;
+
+  bool type_defs_add(THD *thd, sp_type_def *def)
+  {
+    if (unlikely(find_type_def(def->get_name(), true)))
+    {
+      my_error(ER_SP_DUP_DECL, MYF(0), def->get_name().str);
+      return true;
+    }
+    return sp_type_def_list::type_defs_add(def);
+  }
+
+  /*
+    Add a new TYPE for REF CURSOR, e.g.:
+      TYPE type1 IS REF CURSOR;
+      TYPE type1 IS REF CURSOR RETURN t1%ROWTYPE;
+      TYPE type1 IS REF CURSOR RETURN pkg1.rec1;
+    @param THD         - The THD
+    @param name        - The name of the new data type
+    @param th          - The type handler of the new TYPE
+                         (usually &type_handler_sys_refcursor)
+    @param return_def  - The definition of the RETURN type
+    @param is_prepared - If sp_prepare_create_field() has already
+                         been called for return_def.
+                         See details in class sp_type_def_ref.
+  */
+  bool type_defs_add_ref_cursor(THD *thd, const Lex_ident_column &name,
+                                const Type_handler *th,
+                                const Spvar_definition &return_def,
+                                bool is_prepared);
 
 private:
   /// Constructor for a tree node.
@@ -737,6 +848,9 @@ private:
 
   /// Parent context.
   sp_pcontext *m_parent;
+
+  /// Next context in the sp_head's single linked list of all contexts.
+  sp_pcontext *m_next_pcont;
 
   /// An index of the first SP-variable in this parsing context. The index
   /// belongs to a runtime table of SP-variables.

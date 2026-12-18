@@ -31,6 +31,9 @@ Created 11/26/1995 Heikki Tuuri
 #include "buf0buf.h"
 #include "small_vector.h"
 
+struct fsp_binlog_page_entry;
+
+
 /** Start a mini-transaction. */
 #define mtr_start(m)		(m)->start()
 
@@ -51,6 +54,11 @@ Created 11/26/1995 Heikki Tuuri
 # define mtr_sx_lock_index(i,m)	(m)->u_lock(&(i)->lock)
 #endif
 
+/** Initiate a page flush to advance the log checkpoint.
+@param flush_lsn target checkpoint LSN, the LSB set for "furious flush" */
+ATTRIBUTE_NOINLINE ATTRIBUTE_COLD
+void mtr_flush_ahead(lsn_t flush_lsn) noexcept;
+
 /** Mini-transaction memo stack slot. */
 struct mtr_memo_slot_t
 {
@@ -67,7 +75,7 @@ class buf_dblwr_t;
 
 /** Mini-transaction handle and buffer */
 struct mtr_t {
-  mtr_t();
+  mtr_t(trx_t *trx/*= nullptr*/);
   ~mtr_t();
   friend buf_dblwr_t;
 
@@ -105,10 +113,11 @@ struct mtr_t {
   /** Commit a mini-transaction that did not modify any pages,
   but generated some redo log on a higher level, such as
   FILE_MODIFY records and an optional FILE_CHECKPOINT marker.
-  The caller must hold log_sys.mutex.
+  The caller must hold exclusive log_sys.latch.
   This is to be used at log_checkpoint().
-  @param checkpoint_lsn   the log sequence number of a checkpoint, or 0 */
-  void commit_files(lsn_t checkpoint_lsn= 0);
+  @param checkpoint_lsn   the log sequence number of a checkpoint, or 0
+  @return current LSN */
+  ATTRIBUTE_COLD lsn_t commit_files(lsn_t checkpoint_lsn= 0);
 
   /** @return mini-transaction savepoint (current size of m_memo) */
   ulint get_savepoint() const
@@ -208,10 +217,10 @@ struct mtr_t {
 	(needed for generating a FILE_MODIFY record)
 	@param[in]	space_id	user or system tablespace ID
 	@return	the tablespace */
-	fil_space_t* set_named_space_id(ulint space_id)
+	fil_space_t* set_named_space_id(uint32_t space_id)
 	{
 		ut_ad(!m_user_space_id);
-		ut_d(m_user_space_id = static_cast<uint32_t>(space_id));
+		ut_d(m_user_space_id = space_id);
 		if (!space_id) {
 			return fil_system.sys_space;
 		} else {
@@ -229,7 +238,7 @@ struct mtr_t {
 	void set_named_space(fil_space_t* space)
 	{
 		ut_ad(!m_user_space_id);
-		ut_d(m_user_space_id = static_cast<uint32_t>(space->id));
+		ut_d(m_user_space_id = space->id);
 		if (space->id) {
 			m_user_space = space;
 		}
@@ -240,7 +249,7 @@ struct mtr_t {
 	(needed for generating a FILE_MODIFY record)
 	@param[in]	space	tablespace
 	@return whether the mini-transaction is associated with the space */
-	bool is_named_space(ulint space) const;
+	bool is_named_space(uint32_t space) const;
 	/** Check the tablespace associated with the mini-transaction
 	(needed for generating a FILE_MODIFY record)
 	@param[in]	space	tablespace
@@ -248,10 +257,10 @@ struct mtr_t {
 	bool is_named_space(const fil_space_t* space) const;
 #endif /* UNIV_DEBUG */
 
-	/** Acquire a tablespace X-latch.
-	@param[in]	space_id	tablespace ID
-	@return the tablespace object (never NULL) */
-	fil_space_t* x_lock_space(ulint space_id);
+  /** Acquire a tablespace X-latch.
+  @param space_id   tablespace ID
+  @return the tablespace object (never NULL) */
+  fil_space_t *x_lock_space(uint32_t space_id);
 
   /** Acquire a shared rw-latch. */
   void s_lock(
@@ -264,6 +273,11 @@ struct mtr_t {
     memo_push(lock, MTR_MEMO_S_LOCK);
   }
 
+#ifdef UNIV_DEBUG
+  /** Number of index latches acquired in exclusive mode by x_lock() */
+  static Atomic_counter<uint64_t> n_index_x_lock_calls;
+#endif
+
   /** Acquire an exclusive rw-latch. */
   void x_lock(
 #ifdef UNIV_PFS_RWLOCK
@@ -273,6 +287,7 @@ struct mtr_t {
   {
     lock->x_lock(SRW_LOCK_ARGS(file, line));
     memo_push(lock, MTR_MEMO_X_LOCK);
+    ut_d(++n_index_x_lock_calls);
   }
 
   /** Acquire an update latch. */
@@ -311,30 +326,19 @@ public:
   @retval 0 if the transaction only modified temporary tablespaces */
   lsn_t commit_lsn() const { ut_ad(has_committed()); return m_commit_lsn; }
 
-  /** Note that we are inside the change buffer code. */
-  void enter_ibuf() { m_inside_ibuf= true; }
-
-  /** Note that we have exited from the change buffer code. */
-  void exit_ibuf() { m_inside_ibuf= false; }
-
-  /** @return true if we are inside the change buffer code */
-  bool is_inside_ibuf() const { return m_inside_ibuf; }
-
-  /** Note that pages has been trimed */
+  /** Note that some pages have been freed */
   void set_trim_pages() { m_trim_pages= true; }
-
-  /** @return true if pages has been trimed */
-  bool is_trim_pages() { return m_trim_pages; }
 
   /** Latch a buffer pool block.
   @param block    block to be latched
-  @param rw_latch RW_S_LATCH, RW_SX_LATCH, RW_X_LATCH, RW_NO_LATCH */
-  void page_lock(buf_block_t *block, ulint rw_latch);
+  @param rw_latch RW_S_LATCH, RW_SX_LATCH, RW_X_LATCH, RW_NO_LATCH
+  @return block */
+  buf_block_t *page_lock(buf_block_t *block, ulint rw_latch) noexcept;
 
   /** Acquire a latch on a buffer-fixed buffer pool block.
   @param savepoint   savepoint location of the buffer-fixed block
   @param rw_latch    latch to acquire */
-  void upgrade_buffer_fix(ulint savepoint, rw_lock_type_t rw_latch);
+  void upgrade_buffer_fix(ulint savepoint, rw_lock_type_t rw_latch) noexcept;
 
   /** Register a change to the page latch state. */
   void lock_register(ulint savepoint, mtr_memo_type_t type)
@@ -345,8 +349,10 @@ public:
     slot.type= type;
   }
 
-  /** Upgrade U locks on a block to X */
-  void page_lock_upgrade(const buf_block_t &block);
+  /** Upgrade U locks on a block to X
+  @param block   block on which to upgrade
+  @return &block */
+  buf_block_t *page_lock_upgrade(const buf_block_t &block) noexcept;
 
   /** Upgrade index U lock to X */
   ATTRIBUTE_COLD void index_lock_upgrade();
@@ -440,10 +446,20 @@ public:
     m_memo.emplace_back(mtr_memo_slot_t{object, type});
   }
 
-  /** @return the size of the log is empty */
-  size_t get_log_size() const { return m_log.size(); }
+  /** @return the size of the log */
+  size_t get_log_size() const noexcept
+  {
+    size_t len= 0;
+    for (const mtr_buf_t::block_t &b : m_log)
+      len+= b.used();
+    return len;
+  }
   /** @return whether the log and memo are empty */
-  bool is_empty() const { return !get_savepoint() && !get_log_size(); }
+  bool is_empty() const { return !get_savepoint() && m_log.empty(); }
+
+  /** @return whether no redo log has been written in this
+  mini-transaction */
+  bool has_no_log() const { return m_log.empty(); }
 
   /** Write an OPT_PAGE_CHECKSUM record. */
   inline void page_checksum(const buf_page_t &bpage);
@@ -623,10 +639,11 @@ public:
   @param type           file operation
   @param space_id       tablespace identifier
   @param path           file path
-  @param new_path       new file path for type=FILE_RENAME */
-  inline void log_file_op(mfile_type_t type, ulint space_id,
-                          const char *path,
-                          const char *new_path= nullptr);
+  @param new_path       new file path for type=FILE_RENAME
+  @return number of bytes written */
+  inline size_t log_file_op(mfile_type_t type, uint32_t space_id,
+                            const char *path,
+                            const char *new_path= nullptr) noexcept;
 
   /** Add freed page numbers to freed_pages */
   void add_freed_offset(fil_space_t *space, uint32_t page)
@@ -648,18 +665,19 @@ public:
   @return number of buffer count added by this mtr */
   uint32_t get_fix_count(const buf_block_t *block) const;
 
-  /** type of page flushing is needed during commit() */
-  enum page_flush_ahead
-  {
-    /** no need to trigger page cleaner */
-    PAGE_FLUSH_NO= 0,
-    /** asynchronous flushing is needed */
-    PAGE_FLUSH_ASYNC,
-    /** furious flushing is needed */
-    PAGE_FLUSH_SYNC
-  };
+  /** Note that log_sys.latch is no longer being held exclusively. */
+  void flag_wr_unlock() noexcept { ut_ad(m_latch_ex); m_latch_ex= false; }
+
+  /* Binlog page release at mtr commit. */
+  fsp_binlog_page_entry *get_binlog_page() { return m_binlog_page; }
+  void set_binlog_page(fsp_binlog_page_entry *page) { m_binlog_page= page; }
 
 private:
+  /** Handle any pages that were freed during the mini-transaction. */
+  void process_freed_pages();
+  /** Release modified pages when no log was written. */
+  void release_unlogged();
+
   /** Log a write of a byte string to a page.
   @param block   buffer page
   @param offset  byte offset within page
@@ -685,14 +703,73 @@ private:
   @param type   extended record subtype; @see mrec_ext_t */
   inline void log_write_extended(const buf_block_t &block, byte type);
 
-  /** Append the redo log records to the redo log buffer.
-  @return {start_lsn,flush_ahead} */
-  std::pair<lsn_t,page_flush_ahead> do_write();
+  /** Write a FILE_MODIFY record when a non-predefined persistent
+  tablespace was modified for the first time since fil_names_clear(). */
+  ATTRIBUTE_NOINLINE ATTRIBUTE_COLD void name_write() noexcept;
+
+  /** Encrypt the log
+  @return the total size in bytes, excluding the 8-byte nonce */
+  ATTRIBUTE_NOINLINE size_t encrypt() noexcept;
+
+  /** Calculate m_crc of m_log.
+  @return the total size in bytes, including the 5-byte trailer and CRC-32C */
+  ATTRIBUTE_NOINLINE size_t crc32c() noexcept;
+
+  /** Commit the mini-transaction log.
+  @tparam mmap log_sys.is_mmap()
+  @param mtr   mini-transaction
+  @param lsns  {start_lsn,flush_ahead_lsn} */
+  template<bool mmap>
+  static void commit_log(mtr_t *mtr, std::pair<lsn_t,lsn_t> lsns) noexcept;
+
+  /** Release log_sys.latch.
+  @tparam mmap log_sys.is_mmap() */
+  template<bool mmap>
+  void commit_log_release() noexcept;
 
   /** Append the redo log records to the redo log buffer.
+  @return {start_lsn,flush_ahead_lsn} */
+  std::pair<lsn_t,lsn_t> do_write() noexcept;
+
+  /** Append the redo log records to the redo log buffer.
+  @tparam how  how to write
+  @param mtr   mini-transaction
   @param len   number of bytes to write
-  @return {start_lsn,flush_ahead} */
-  inline std::pair<lsn_t,page_flush_ahead> finish_write(ulint len);
+  @return {start_lsn,flush_ahead_lsn} */
+  template<log_t::write how> static
+  std::pair<lsn_t,lsn_t> finish_writer(mtr_t *mtr, size_t len);
+
+  /** The applicable variant of commit_log() */
+  static void (*commit_logger)(mtr_t *, std::pair<lsn_t,lsn_t>);
+  /** The applicable variant of finish_writer() */
+  static std::pair<lsn_t,lsn_t> (*finisher)(mtr_t *, size_t);
+
+  std::pair<lsn_t,lsn_t> finish_write(size_t len)
+  { return finisher(this, len); }
+public:
+  /** Update finisher when spin_wait_delay is changing to or from 0. */
+  static void finisher_update() noexcept;
+#ifdef UNIV_DEBUG
+  /** @return whether a finisher_update() call is unnecessary */
+  static bool finisher_validate() noexcept;
+#endif
+
+  /** Decode the length of a record.
+  @param l     log record
+  @param size  total size of the record
+  @return the log record payload after the encoded length */
+  static const byte *parse_length(const byte *l, uint32_t *size) noexcept;
+
+  /** Write binlog data
+  @param page_id   binlog file id and page number
+  @param offset    offset within the page
+  @param buf       data
+  @param size      size of data
+  @return */
+  void write_binlog(page_id_t page_id, uint16_t offset,
+                    const void *buf, size_t size) noexcept;
+
+private:
 
   /** Release all latches. */
   void release();
@@ -718,7 +795,7 @@ private:
   /** whether freeing_tree() has been called */
   bool m_freeing_tree= false;
 #endif
-
+private:
   /** The page of the most recent m_log record written, or NULL */
   const buf_page_t* m_last;
   /** The current byte offset in m_last, or 0 */
@@ -733,12 +810,20 @@ private:
   /** whether at least one previously clean buffer pool page was written to */
   uint16_t m_made_dirty:1;
 
-  /** whether change buffer is latched; only needed in non-debug builds
-  to suppress some read-ahead operations, @see ibuf_inside() */
-  uint16_t m_inside_ibuf:1;
+  /** whether log_sys.latch is locked exclusively */
+  uint16_t m_latch_ex:1;
 
   /** whether the pages has been trimmed */
   uint16_t m_trim_pages:1;
+
+  /** CRC-32C of m_log */
+  uint32_t m_crc;
+public:
+  /** dummy or real transaction associated with the mini-transaction */
+  trx_t *const trx;
+private:
+  /** user tablespace that is being modified by the mini-transaction */
+  fil_space_t *m_user_space;
 
 #ifdef UNIV_DEBUG
   /** Persistent user tablespace associated with the
@@ -752,9 +837,6 @@ private:
   /** mini-transaction log */
   mtr_buf_t m_log;
 
-  /** user tablespace that is being modified by the mini-transaction */
-  fil_space_t* m_user_space;
-
   /** LSN at commit time */
   lsn_t m_commit_lsn;
 
@@ -762,4 +844,6 @@ private:
   fil_space_t *m_freed_space= nullptr;
   /** set of freed page ids */
   range_set *m_freed_pages= nullptr;
+  /** Latched binlog page to release at mtr commit*/
+  fsp_binlog_page_entry *m_binlog_page;
 };

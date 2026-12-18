@@ -1,7 +1,7 @@
 /*****************************************************************************
 
 Copyright (c) 1995, 2017, Oracle and/or its affiliates. All Rights Reserved.
-Copyright (c) 2013, 2022, MariaDB Corporation.
+Copyright (c) 2013, 2023, MariaDB Corporation.
 Copyright (c) 2013, 2014, Fusion-io
 
 This program is free software; you can redistribute it and/or modify it under
@@ -29,23 +29,23 @@ Created 11/11/1995 Heikki Tuuri
 #include <my_service_manager.h>
 #include <mysql/service_thd_wait.h>
 #include <sql_class.h>
+#include <debug_sync.h>
 
 #include "buf0flu.h"
 #include "buf0lru.h"
 #include "buf0buf.h"
 #include "buf0checksum.h"
 #include "buf0dblwr.h"
+#include "backup_innodb.h"
 #include "srv0start.h"
 #include "page0zip.h"
 #include "fil0fil.h"
 #include "log0crypt.h"
 #include "srv0mon.h"
 #include "fil0pagecompress.h"
-#ifdef HAVE_LZO
-# include "lzo/lzo1x.h"
-#elif defined HAVE_SNAPPY
-# include "snappy-c.h"
-#endif
+#include "fsp_binlog.h"
+#include "lzo/lzo1x.h"
+#include "snappy-c.h"
 
 /** Number of pages flushed via LRU. Protected by buf_pool.mutex.
 Also included in buf_pool.stat.n_pages_written. */
@@ -64,9 +64,56 @@ static constexpr ulint buf_flush_lsn_scan_factor = 3;
 /** Average redo generation rate */
 static lsn_t lsn_avg_rate = 0;
 
-/** Target oldest_modification for the page cleaner background flushing;
-writes are protected by buf_pool.flush_list_mutex */
-static Atomic_relaxed<lsn_t> buf_flush_async_lsn;
+namespace {
+/** Wrapper around Atomic_relaxed<lsn_t> that blocks direct operator=
+so every write goes through its controlled CAS-based methods. */
+class async_flush_lsn
+{
+  Atomic_relaxed<lsn_t> m_lsn;
+public:
+  operator lsn_t() const noexcept { return m_lsn; }
+  lsn_t load() const noexcept { return m_lsn; }
+
+  /** Initialize at startup (single-threaded). */
+  void init() noexcept { m_lsn= 0; }
+
+  /** Monotonic-max lock-free bump.
+  @param lsn  new target
+  @return whether the target was bumped */
+  bool bump(lsn_t lsn) noexcept
+  {
+    lsn_t snapshot= m_lsn.load();
+    while (snapshot < lsn)
+      if (m_lsn.compare_exchange_weak(snapshot, lsn))
+        return true;
+    return false;
+  }
+
+  /** Clear via snapshot+CAS iff the freshly snapshotted target is at
+  most threshold; a concurrent bump() between the snapshot and the CAS
+  is preserved across the clear.
+  @param threshold  clear iff the fresh snapshot is at most this value */
+  void try_clear_if_at_most(lsn_t threshold) noexcept
+  {
+    lsn_t snapshot= m_lsn.load();
+    if (!snapshot)
+      return; /* already cleared: avoid a redundant atomic CAS */
+    if (threshold >= snapshot)
+      m_lsn.compare_exchange_strong(snapshot, 0);
+  }
+
+  /** Clear via CAS using the caller's expected value; a concurrent
+  bump() that moved the target away from expected is preserved across
+  the clear. */
+  void try_clear(lsn_t expected) noexcept
+  { m_lsn.compare_exchange_strong(expected, 0); }
+};
+}
+/** Target oldest_modification for the page cleaner background flushing.
+Bumped lock-free via monotonic-max CAS-loop from buf_flush_ahead();
+cleared with CAS under buf_pool.flush_list_mutex from
+buf_flush_page_cleaner() and buf_flush_sync_for_checkpoint(). */
+static async_flush_lsn buf_flush_async_lsn;
 /** Target oldest_modification for the page cleaner furious flushing;
 writes are protected by buf_pool.flush_list_mutex */
 static Atomic_relaxed<lsn_t> buf_flush_sync_lsn;
@@ -115,6 +162,8 @@ static void buf_flush_validate_skip() noexcept
 
 void buf_pool_t::page_cleaner_wakeup(bool for_LRU) noexcept
 {
+  mysql_mutex_assert_owner(&flush_list_mutex);
+  ut_d(buf_flush_validate_skip());
   if (!page_cleaner_idle())
   {
     if (for_LRU)
@@ -128,7 +177,7 @@ void buf_pool_t::page_cleaner_wakeup(bool for_LRU) noexcept
 
   /* if pct_lwm != 0.0, adaptive flushing is enabled.
   signal buf page cleaner thread
-  - if pct_lwm <= dirty_pct then it will invoke apdative flushing flow
+  - if pct_lwm <= dirty_pct then it will invoke adaptive flushing flow
   - if pct_lwm > dirty_pct then it will invoke idle flushing flow.
 
   idle_flushing:
@@ -156,54 +205,19 @@ void buf_pool_t::page_cleaner_wakeup(bool for_LRU) noexcept
                           last_activity_count == srv_get_activity_count())) ||
       srv_max_buf_pool_modified_pct <= dirty_pct)
   {
-    page_cleaner_status-= PAGE_CLEANER_IDLE;
+    page_cleaner_idle_flag= false;
     pthread_cond_signal(&do_flush_list);
   }
-}
-
-inline void buf_pool_t::delete_from_flush_list_low(buf_page_t *bpage) noexcept
-{
-  ut_ad(!fsp_is_system_temporary(bpage->id().space()));
-  mysql_mutex_assert_owner(&flush_list_mutex);
-  flush_hp.adjust(bpage);
-  UT_LIST_REMOVE(flush_list, bpage);
-}
-
-/** Insert a modified block into the flush list.
-@param block    modified block
-@param lsn      start LSN of the mini-transaction that modified the block */
-void buf_pool_t::insert_into_flush_list(buf_block_t *block, lsn_t lsn) noexcept
-{
-  mysql_mutex_assert_not_owner(&mutex);
-  mysql_mutex_assert_owner(&log_sys.flush_order_mutex);
-  ut_ad(lsn > 2);
-  ut_ad(!fsp_is_system_temporary(block->page.id().space()));
-
-  mysql_mutex_lock(&flush_list_mutex);
-  if (ut_d(const lsn_t old=) block->page.oldest_modification())
-  {
-    ut_ad(old == 1);
-    delete_from_flush_list_low(&block->page);
-  }
-  else
-    flush_list_bytes+= block->physical_size();
-  ut_ad(flush_list_bytes <= curr_pool_size);
-
-  block->page.set_oldest_modification(lsn);
-  MEM_CHECK_DEFINED(block->page.zip.data
-                    ? block->page.zip.data : block->page.frame,
-                    block->physical_size());
-  UT_LIST_ADD_FIRST(flush_list, &block->page);
-  ut_d(buf_flush_validate_skip());
-  page_cleaner_wakeup();
-  mysql_mutex_unlock(&flush_list_mutex);
 }
 
 /** Remove a block from flush_list.
 @param bpage   buffer pool page */
 void buf_pool_t::delete_from_flush_list(buf_page_t *bpage) noexcept
 {
-  delete_from_flush_list_low(bpage);
+  ut_ad(!fsp_is_system_temporary(bpage->id().space()));
+  mysql_mutex_assert_owner(&flush_list_mutex);
+  flush_hp.adjust(bpage);
+  UT_LIST_REMOVE(flush_list, bpage);
   flush_list_bytes-= bpage->physical_size();
   bpage->clear_oldest_modification();
 #ifdef UNIV_DEBUG
@@ -216,7 +230,7 @@ deleting the data file of that tablespace.
 The pages still remain a part of LRU and are evicted from
 the list as they age towards the tail of the LRU.
 @param id    tablespace identifier */
-void buf_flush_remove_pages(ulint id) noexcept
+void buf_flush_remove_pages(uint32_t id) noexcept
 {
   const page_id_t first(id, 0), end(id + 1, 0);
   ut_ad(id);
@@ -232,7 +246,7 @@ void buf_flush_remove_pages(ulint id) noexcept
     {
       const auto s= bpage->state();
       ut_ad(s >= buf_page_t::REMOVE_HASH);
-      ut_ad(s < buf_page_t::READ_FIX || s >= buf_page_t::WRITE_FIX);
+      ut_ad(!buf_page_t::is_read_fixed(s));
       buf_page_t *prev= UT_LIST_GET_PREV(list, bpage);
 
       const page_id_t bpage_id(bpage->id());
@@ -318,6 +332,8 @@ void buf_page_t::write_complete(bool persistent, bool error, uint32_t state)
 {
   ut_ad(!persistent == fsp_is_system_temporary(id().space()));
   ut_ad(state >= WRITE_FIX);
+  ut_ad(!frame ||
+        frame == reinterpret_cast<buf_block_t*>(this)->frame_address());
 
   if (UNIV_LIKELY(!error))
   {
@@ -390,9 +406,9 @@ void buf_page_write_complete(const IORequest &request, bool error) noexcept
   else
   {
     bpage->write_complete(persistent, error, state);
-    if (state < buf_page_t::WRITE_FIX_REINIT &&
-        request.node->space->use_doublewrite())
+    if (request.is_doublewritten())
     {
+      ut_ad(state < buf_page_t::WRITE_FIX_REINIT);
       ut_ad(persistent);
       buf_dblwr.write_completed();
     }
@@ -421,7 +437,7 @@ void buf_flush_assign_full_crc32_checksum(byte* page) noexcept
 	ut_ad(!corrupted);
 	ut_ad(size == uint(srv_page_size));
 	const ulint payload = srv_page_size - FIL_PAGE_FCRC32_CHECKSUM;
-	mach_write_to_4(page + payload, ut_crc32(page, payload));
+	mach_write_to_4(page + payload, my_crc32c(0, page, payload));
 }
 
 /** Initialize a page for writing to the tablespace.
@@ -575,11 +591,10 @@ static void buf_tmp_reserve_compression_buf(buf_tmp_buffer_t* slot) noexcept
   /* Both Snappy and LZO compression methods require that the output
   buffer be bigger than input buffer. Adjust the allocated size. */
   ulint size= srv_page_size;
-#ifdef HAVE_LZO
-  size= size + LZO1X_1_15_MEM_COMPRESS;
-#elif defined HAVE_SNAPPY
-  size= snappy_max_compressed_length(size);
-#endif
+  if (provider_service_lzo->is_loaded)
+    size= LZO1X_1_15_MEM_COMPRESS;
+  else if (provider_service_snappy->is_loaded)
+    size= snappy_max_compressed_length(size);
   slot->comp_buf= static_cast<byte*>(aligned_malloc(size, srv_page_size));
 }
 
@@ -604,7 +619,7 @@ static byte *buf_tmp_page_encrypt(ulint offset, const byte *s, byte *d)
     return NULL;
 
   const ulint payload= srv_page_size - FIL_PAGE_FCRC32_CHECKSUM;
-  mach_write_to_4(d + payload, ut_crc32(d, payload));
+  mach_write_to_4(d + payload, my_crc32c(0, d, payload));
 
   srv_stats.pages_encrypted.inc();
   srv_stats.n_temp_blocks_encrypted.inc();
@@ -658,9 +673,9 @@ static byte *buf_page_encrypt(fil_space_t *space, buf_page_t *bpage, byte *s,
 
   const bool full_crc32= space->full_crc32();
 
-  if (!encrypted && !page_compressed)
+  if (!encrypted)
   {
-    /* No need to encrypt or compress. Clear key-version & crypt-checksum. */
+    /* No need to encrypt. Clear key-version & crypt-checksum. */
     static_assert(FIL_PAGE_FCRC32_KEY_VERSION % 4 == 0, "alignment");
     static_assert(FIL_PAGE_FILE_FLUSH_LSN_OR_KEY_VERSION % 4 == 2,
                   "not perfect alignment");
@@ -668,7 +683,8 @@ static byte *buf_page_encrypt(fil_space_t *space, buf_page_t *bpage, byte *s,
       memset_aligned<4>(s + FIL_PAGE_FCRC32_KEY_VERSION, 0, 4);
     else
       memset_aligned<2>(s + FIL_PAGE_FILE_FLUSH_LSN_OR_KEY_VERSION, 0, 8);
-    return s;
+    if (!page_compressed)
+      return s;
   }
 
   static_assert(FIL_PAGE_FCRC32_END_LSN % 4 == 0, "alignment");
@@ -729,8 +745,7 @@ not_compressed:
     if (full_crc32)
     {
       static_assert(FIL_PAGE_FCRC32_CHECKSUM == 4, "alignment");
-      mach_write_to_4(tmp + len - 4, ut_crc32(tmp, len - 4));
-      ut_ad(!buf_page_is_corrupted(true, tmp, space->flags));
+      mach_write_to_4(tmp + len - 4, my_crc32c(0, tmp, len - 4));
     }
 
     d= tmp;
@@ -774,7 +789,7 @@ bool buf_page_t::flush(fil_space_t *space) noexcept
   ut_ad((space->is_temporary()) == (space == fil_system.temp_space));
   ut_ad(space->referenced());
 
-  const auto s= state();
+  uint32_t s{state()};
 
   const lsn_t lsn=
     mach_read_from_8(my_assume_aligned<8>
@@ -800,16 +815,40 @@ bool buf_page_t::flush(fil_space_t *space) noexcept
     return false;
   }
 
-  if (UNIV_UNLIKELY(lsn < space->get_create_lsn()))
+  if (UNIV_UNLIKELY(lsn < space->create_lsn))
   {
     ut_ad(!space->is_temporary());
     ut_ad(!space->is_being_imported());
     goto freed;
   }
 
-  ut_d(const auto f=) zip.fix.fetch_add(WRITE_FIX - UNFIXED);
-  ut_ad(f >= UNFIXED);
-  ut_ad(f < READ_FIX);
+  do
+  {
+    ut_ad(s >= UNFIXED);
+    if (UNIV_UNLIKELY(s >= READ_FIX))
+    {
+      /*
+        A thread must have successfully executed write_fix_try() after
+        fix(), executing between InnoDB_backup::backup_batch_start()
+        and InnoDB_backup::backup_batch_stop().
+      */
+      ut_ad(s > WRITE_FIX);
+      /* Backup skips the temporary tablespace */
+      ut_ad(oldest_modification() > 2);
+      lock.u_unlock(true);
+      return false;
+    }
+  }
+  /*
+    compare_exchange_strong() ensures that the write-fix was set by us
+    and not a concurrent write_fix_try().
+  */
+  while (!zip.fix.compare_exchange_strong(s, s + (WRITE_FIX - UNFIXED),
+                                          std::memory_order_acquire,
+                                          std::memory_order_relaxed));
+
+  ut_ad(s >= UNFIXED);
+  ut_ad(s < READ_FIX);
   ut_ad((space == fil_system.temp_space)
         ? oldest_modification() == 2
         : oldest_modification() > 2);
@@ -833,6 +872,7 @@ bool buf_page_t::flush(fil_space_t *space) noexcept
   size_t orig_size;
 #endif
   buf_tmp_buffer_t *slot= nullptr;
+  byte *page= frame;
 
   if (UNIV_UNLIKELY(!frame)) /* ROW_FORMAT=COMPRESSED */
   {
@@ -848,7 +888,6 @@ bool buf_page_t::flush(fil_space_t *space) noexcept
   }
   else
   {
-    byte *page= frame;
     size= block->physical_size();
 #if defined HAVE_FALLOC_PUNCH_HOLE_AND_KEEP_SIZE || defined _WIN32
     orig_size= size;
@@ -890,6 +929,8 @@ bool buf_page_t::flush(fil_space_t *space) noexcept
     if (!space->is_temporary() && !space->is_being_imported() &&
         lsn > log_sys.get_flushed_lsn())
       log_write_up_to(lsn, true);
+    ut_ad(space->is_temporary() || !space->full_crc32() ||
+          !buf_page_is_corrupted(true, write_frame, space->flags));
     space->io(IORequest{type, this, slot}, physical_offset(), size,
               write_frame, this);
   }
@@ -929,7 +970,7 @@ static page_id_t buf_flush_check_neighbors(const fil_space_t &space,
          : space.physical_size() == 1024 ? 3 : 0));
   /* When flushed, dirty blocks are searched in neighborhoods of this
   size, and flushed along with the original page. */
-  const ulint s= buf_pool.curr_size / 16;
+  const ulint s= buf_pool.curr_size() / 16;
   const uint32_t read_ahead= buf_pool.read_ahead_area;
   const uint32_t buf_flush_area= read_ahead > s
     ? static_cast<uint32_t>(s) : read_ahead;
@@ -987,6 +1028,14 @@ uint32_t fil_space_t::flush_freed(bool writable) noexcept
 {
   mysql_mutex_assert_not_owner(&buf_pool.flush_list_mutex);
   mysql_mutex_assert_not_owner(&buf_pool.mutex);
+
+  /* Note: There is no need to check if another thread is executing
+  between InnoDB_backup::backup_batch_start() and
+  InnoDB_backup::backup_batch_end(), because we are only overwriting
+  freed (garbage) pages. If backup reads a torn page, it will also
+  have copied a corresponding FREE_PAGE record, which would be applied
+  on recovery.  Besides, the freed page should never be reachable from
+  other pages that are part of the snapshot. */
 
   const bool punch_hole= chain.start->punch_hole == 1;
   if (!punch_hole && !srv_immediate_scrub_data_uncompressed)
@@ -1070,7 +1119,7 @@ static ulint buf_flush_try_neighbors(fil_space_t *space,
                        (FIL_PAGE_LSN +
                         (bpage->zip.data ? bpage->zip.data : bpage->frame)));
     ut_ad(lsn >= bpage->oldest_modification());
-    if (UNIV_UNLIKELY(lsn < space->get_create_lsn()))
+    if (UNIV_UNLIKELY(lsn < space->create_lsn))
     {
       ut_a(!bpage->flush(space));
       mysql_mutex_unlock(&buf_pool.mutex);
@@ -1089,7 +1138,8 @@ static ulint buf_flush_try_neighbors(fil_space_t *space,
 
   for (ulint id_fold= id.fold(); id < high; ++id, ++id_fold)
   {
-    if (UNIV_UNLIKELY(space->is_stopping_writes()))
+    if (UNIV_UNLIKELY(space->is_stopping_writes() ||
+                      space->backup_page_end()))
     {
       if (bpage)
         bpage->lock.u_unlock(true);
@@ -1116,7 +1166,6 @@ static ulint buf_flush_try_neighbors(fil_space_t *space,
       {
         ut_ad(bpage == b);
         bpage= nullptr;
-        ut_ad(!buf_pool.watch_is_sentinel(*b));
         ut_ad(b->oldest_modification() > 1);
       flush:
         if (b->flush(space))
@@ -1130,7 +1179,6 @@ static ulint buf_flush_try_neighbors(fil_space_t *space,
       else if (b->oldest_modification() > 1 && b->lock.u_lock_try(true))
       {
         /* For the buf_pool.watch[] sentinels, oldest_modification() == 0 */
-        ut_ad(!buf_pool.watch_is_sentinel(*b));
         if (b->oldest_modification() < 2)
           b->lock.u_unlock(true);
         else
@@ -1199,14 +1247,24 @@ static ulint buf_free_from_unzip_LRU_list_batch() noexcept
 @param id      tablespace identifier
 @return tablespace
 @retval nullptr if the tablespace is missing or inaccessible */
-fil_space_t *fil_space_t::get_for_write(ulint id) noexcept
+fil_space_t *fil_space_t::get_for_write(uint32_t id) noexcept
 {
   mysql_mutex_lock(&fil_system.mutex);
   fil_space_t *space= fil_space_get_by_id(id);
-  const uint32_t n= space ? space->acquire_low(STOPPING_WRITES) : 0;
+  const uint32_t n= space ? space->acquire_low(0) : 0;
 
   if (n & STOPPING_WRITES)
-    space= nullptr;
+  {
+    mysql_mutex_unlock(&fil_system.mutex);
+    /*
+      Wait for a BACKUP SERVER batch to end, so that we can safely
+      invoke buf_flush_discard_page().
+    */
+    while (space->backup_page_end())
+      std::this_thread::yield();
+    space->release();
+    return nullptr;
+  }
   else if ((n & CLOSING) && !space->prepare_acquired())
     space= nullptr;
 
@@ -1214,16 +1272,27 @@ fil_space_t *fil_space_t::get_for_write(ulint id) noexcept
   return space;
 }
 
-/** Start writing out pages for a tablespace.
-@param id   tablespace identifier
-@return tablespace and number of pages written */
-static std::pair<fil_space_t*, uint32_t> buf_flush_space(const uint32_t id)
-  noexcept
+/**
+   Start writing out pages for a tablespace.
+   @param id   tablespace identifier
+   @return tablespace and number of pages written at this point
+*/
+static std::pair<fil_space_t*, uint32_t>
+buf_flush_space(const uint32_t id) noexcept
 {
-  if (fil_space_t *space= fil_space_t::get_for_write(id))
-    return {space, space->flush_freed(true)};
-  return {nullptr, 0};
+  fil_space_t *space= fil_space_t::get_for_write(id);
+  if (!space)
+    return {nullptr, 0};
+  return {space, space->flush_freed(true)};
 }
+
+#ifdef UNIV_DEBUG
+/** The tablespace that is being discarded by DISCARD TABLESPACE (or 0) */
+Atomic_relaxed<uint32_t> buf_flush_discarded_space_id;
+/** Whether the page cleaner holds the latch of a page whose tablespace
+was discarded (look for DBUG_EXECUTE_IF "ib_flush_discarded_space_wait") */
+Atomic_relaxed<bool> buf_flush_discarded_space_held;
+#endif
 
 struct flush_counters_t
 {
@@ -1234,34 +1303,56 @@ struct flush_counters_t
 };
 
 /** Discard a dirty page, and release buf_pool.flush_list_mutex.
-@param bpage      dirty page whose tablespace is not accessible */
-static void buf_flush_discard_page(buf_page_t *bpage) noexcept
+@param bpage      dirty page whose tablespace is not accessible
+@return whether the page was freed */
+static bool buf_flush_discard_page(buf_page_t *bpage) noexcept
 {
   ut_ad(bpage->in_file());
-  ut_ad(bpage->oldest_modification());
+  mysql_mutex_assert_owner(&buf_pool.flush_list_mutex);
 
-  buf_pool.delete_from_flush_list(bpage);
+  /* buf_flush_remove_pages() may have removed the page
+  from buf_pool.flush_list without acquiring the page latch.
+  In that case, page is already clean and must not be removed
+  from the flush list again */
+  if (bpage->oldest_modification())
+    buf_pool.delete_from_flush_list(bpage);
   mysql_mutex_unlock(&buf_pool.flush_list_mutex);
 
   ut_d(const auto state= bpage->state());
   ut_ad(state == buf_page_t::FREED || state == buf_page_t::UNFIXED ||
-        state == buf_page_t::IBUF_EXIST || state == buf_page_t::REINIT);
+        state == buf_page_t::REINIT);
   bpage->lock.u_unlock(true);
-  buf_LRU_free_page(bpage, true);
+  return buf_LRU_free_page(bpage, true);
+}
+
+/** Adjust to_withdraw during buf_pool_t::shrink() */
+ATTRIBUTE_COLD static size_t buf_flush_LRU_to_withdraw(size_t to_withdraw,
+                                                       const buf_page_t &bpage)
+  noexcept
+{
+  mysql_mutex_assert_owner(&buf_pool.mutex);
+  if (!buf_pool.is_shrinking())
+    return 0;
+  const size_t size{buf_pool.size_in_bytes_requested};
+  if (buf_pool.will_be_withdrawn(bpage.frame, size) ||
+      buf_pool.will_be_withdrawn(bpage.zip.data, size))
+    to_withdraw--;
+  return to_withdraw;
 }
 
 /** Flush dirty blocks from the end buf_pool.LRU,
 and move clean blocks to buf_pool.free.
-@param max    maximum number of blocks to flush
-@param n      counts of flushed and evicted pages */
-static void buf_flush_LRU_list_batch(ulint max, flush_counters_t *n) noexcept
+@param max         maximum number of blocks to flush
+@param n           counts of flushed and evicted pages
+@param to_withdraw buf_pool.to_withdraw() */
+static void buf_flush_LRU_list_batch(ulint max, flush_counters_t *n,
+                                     size_t to_withdraw) noexcept
 {
-  ulint scanned= 0;
+  size_t scanned= 0;
   mysql_mutex_assert_owner(&buf_pool.mutex);
-  ulint free_limit{buf_pool.LRU_scan_depth};
-  if (buf_pool.withdraw_target && buf_pool.is_shrinking())
-    free_limit+= buf_pool.withdraw_target - UT_LIST_GET_LEN(buf_pool.withdraw);
-
+  size_t free_limit{buf_pool.LRU_scan_depth};
+  if (UNIV_UNLIKELY(to_withdraw > free_limit))
+    to_withdraw= free_limit;
   const auto neighbors= UT_LIST_GET_LEN(buf_pool.LRU) < BUF_LRU_OLD_MIN_LEN
     ? 0 : buf_pool.flush_neighbors;
   fil_space_t *space= nullptr;
@@ -1271,25 +1362,38 @@ static void buf_flush_LRU_list_batch(ulint max, flush_counters_t *n) noexcept
 
   /* BUF_LRU_MIN_LEN (256) is too high value for low buffer pool(BP) size. For
   example, for BP size lower than 80M and 16 K page size, the limit is more than
-  5% of total BP and for lowest BP 5M, it is 80% of the BP. Non-data objects
+  5% of total BP and for lowest BP 6M, it is 80% of the BP. Non-data objects
   like explicit locks could occupy part of the BP pool reducing the pages
   available for LRU. If LRU reaches minimum limit and if no free pages are
   available, server would hang with page cleaner not able to free any more
   pages. To avoid such hang, we adjust the LRU limit lower than the limit for
   data objects as checked in buf_LRU_check_size_of_non_data_objects() i.e. one
   page less than 5% of BP. */
-  size_t pool_limit= buf_pool.curr_size / 20 - 1;
-  auto buf_lru_min_len= std::min<size_t>(pool_limit, BUF_LRU_MIN_LEN);
+  const size_t buf_lru_min_len=
+    std::min((buf_pool.usable_size()) / 20 - 1, size_t{BUF_LRU_MIN_LEN});
+  const uint32_t BACKUP_BATCH_SIZE{fil_space_t::backup_batch_size()};
 
   for (buf_page_t *bpage= UT_LIST_GET_LAST(buf_pool.LRU);
        bpage &&
        ((UT_LIST_GET_LEN(buf_pool.LRU) > buf_lru_min_len &&
          UT_LIST_GET_LEN(buf_pool.free) < free_limit) ||
+        to_withdraw ||
         recv_recovery_is_on());
        ++scanned, bpage= buf_pool.lru_hp.get())
   {
     buf_page_t *prev= UT_LIST_GET_PREV(LRU, bpage);
     buf_pool.lru_hp.set(prev);
+
+    if (bpage->make_young_if_needed<true>())
+    {
+      if (UNIV_UNLIKELY(scanned && !(scanned & 511)))
+      {
+        mysql_mutex_unlock(&buf_pool.mutex);
+        mysql_mutex_lock(&buf_pool.mutex);
+      }
+      continue;
+    }
+
     auto state= bpage->state();
     ut_ad(state >= buf_page_t::FREED);
     ut_ad(bpage->in_LRU_list);
@@ -1300,6 +1404,8 @@ static void buf_flush_LRU_list_batch(ulint max, flush_counters_t *n) noexcept
       if (state != buf_page_t::FREED &&
           (state >= buf_page_t::READ_FIX || (~buf_page_t::LRU_MASK & state)))
         continue;
+      if (UNIV_UNLIKELY(to_withdraw != 0))
+        to_withdraw= buf_flush_LRU_to_withdraw(to_withdraw, *bpage);
       buf_LRU_free_page(bpage, true);
       ++n->evicted;
       if (UNIV_LIKELY(scanned & 31))
@@ -1312,11 +1418,12 @@ static void buf_flush_LRU_list_batch(ulint max, flush_counters_t *n) noexcept
 
     if (state < buf_page_t::READ_FIX && bpage->lock.u_lock_try(true))
     {
-      ut_ad(!bpage->is_io_fixed());
+      ut_ad(!bpage->is_read_fixed()); /* tolerate write_fix_try() */
       switch (bpage->oldest_modification()) {
       case 2:
         /* LRU flushing will always evict pages of the temporary tablespace,
         in buf_page_write_complete(). */
+        ut_ad(!bpage->is_io_fixed());
         ++n->evicted;
         break;
       case 1:
@@ -1330,6 +1437,8 @@ static void buf_flush_LRU_list_batch(ulint max, flush_counters_t *n) noexcept
         /* fall through */
       case 0:
         bpage->lock.u_unlock(true);
+        /* Reload in case write_fix_try() had been undone meanwhile. */
+        state= bpage->state();
         goto evict;
       }
       /* Block is ready for flush. Dispatch an IO request. */
@@ -1343,9 +1452,9 @@ static void buf_flush_LRU_list_batch(ulint max, flush_counters_t *n) noexcept
           mysql_mutex_unlock(&buf_pool.mutex);
           if (space)
             space->release();
+          last_space_id= space_id;
           auto p= buf_flush_space(space_id);
           space= p.first;
-          last_space_id= space_id;
           if (!space)
           {
             mysql_mutex_lock(&buf_pool.mutex);
@@ -1366,10 +1475,12 @@ static void buf_flush_LRU_list_batch(ulint max, flush_counters_t *n) noexcept
         space= nullptr;
       no_space:
         mysql_mutex_lock(&buf_pool.flush_list_mutex);
-        buf_flush_discard_page(bpage);
-        ++n->evicted;
+        n->evicted+= buf_flush_discard_page(bpage);
         continue;
       }
+
+      if (state < buf_page_t::UNFIXED)
+        goto flush;
 
       if (n->flushed >= max && !recv_recovery_is_on())
       {
@@ -1377,17 +1488,36 @@ static void buf_flush_LRU_list_batch(ulint max, flush_counters_t *n) noexcept
         break;
       }
 
-      if (neighbors && space->is_rotational() &&
+      if (neighbors && space->is_rotational() && UNIV_LIKELY(!to_withdraw) &&
           /* Skip neighbourhood flush from LRU list if we haven't yet reached
           half of the free page target. */
           UT_LIST_GET_LEN(buf_pool.free) * 2 >= free_limit)
         n->flushed+= buf_flush_try_neighbors(space, page_id, bpage,
                                              neighbors == 1,
                                              n->flushed, max);
-      else if (bpage->flush(space))
-        ++n->flushed;
       else
+      {
+      flush:
+        if (UNIV_UNLIKELY(to_withdraw != 0))
+          to_withdraw= buf_flush_LRU_to_withdraw(to_withdraw, *bpage);
+        const uint32_t page{bpage->id().page_no()};
+        const uint32_t backup_page_end{space->backup_page_end()};
+        if (page < backup_page_end &&
+            page >= backup_page_end - BACKUP_BATCH_SIZE)
+          bpage->lock.u_unlock(true);
+        else if (bpage->flush(space))
+        {
+          /*
+            In case our load of backup_page_end just missed a store in
+            backup_batch_start(), innodb_backup_batch_wait() will wait
+            for bpage->lock.u_unlock() in buf_page_t::write_complete().
+          */
+          ++n->flushed;
+          goto reacquire_mutex;
+        }
+
         continue;
+      }
 
       goto reacquire_mutex;
     }
@@ -1416,11 +1546,12 @@ Whether LRU or unzip_LRU is used depends on the state of the system.
 @param n      counts of flushed and evicted pages */
 static void buf_do_LRU_batch(ulint max, flush_counters_t *n) noexcept
 {
-  if (buf_LRU_evict_from_unzip_LRU())
+  const size_t to_withdraw= buf_pool.to_withdraw();
+  if (!to_withdraw && buf_LRU_evict_from_unzip_LRU())
     buf_free_from_unzip_LRU_list_batch();
   n->evicted= 0;
   n->flushed= 0;
-  buf_flush_LRU_list_batch(max, n);
+  buf_flush_LRU_list_batch(max, n, to_withdraw);
 
   mysql_mutex_assert_owner(&buf_pool.mutex);
   buf_lru_freed_page_count+= n->evicted;
@@ -1447,6 +1578,7 @@ static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
   uint32_t last_space_id= FIL_NULL;
   static_assert(FIL_NULL > SRV_TMP_SPACE_ID, "consistency");
   static_assert(FIL_NULL > SRV_SPACE_ID_UPPER_BOUND, "consistency");
+  const uint32_t BACKUP_BATCH_SIZE{fil_space_t::backup_batch_size()};
 
   /* Start from the end of the list looking for a suitable block to be
   flushed. */
@@ -1460,6 +1592,11 @@ static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
       break;
     ut_ad(bpage->in_file());
 
+    /* Unlike the LRU sweeps, this visits blocks in the order of
+    oldest_modification. Moving a hot block that is not old would not
+    save it from eviction. */
+    bpage->make_young_if_needed<false, true>();
+
     {
       buf_page_t *prev= UT_LIST_GET_PREV(list, bpage);
 
@@ -1469,7 +1606,16 @@ static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
         buf_pool.delete_from_flush_list(bpage);
       skip:
         bpage= prev;
-        continue;
+        if (scanned & 31)
+          continue;
+        /* Release the buf_pool.flush_list_mutex every now and then
+        in order to reduce the wait time in buf_flush_ahead().
+        We attempt to preserve the pointer position while yielding.
+        Any thread that would remove 'prev' from buf_pool.flush_list
+        must adjust the hazard pointer. */
+        buf_pool.flush_hp.set(prev);
+        mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+        goto next;
       }
 
       ut_ad(oldest_modification > 2);
@@ -1477,7 +1623,9 @@ static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
       if (!bpage->lock.u_lock_try(true))
         goto skip;
 
-      ut_ad(!bpage->is_io_fixed());
+      /* A fake "write fix" of InnoDB_backup may exist;
+      we will check it in buf_page_t::flush() */
+      ut_ad(!bpage->is_read_fixed());
 
       if (bpage->oldest_modification() == 1)
       {
@@ -1497,51 +1645,79 @@ static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
       buf_pool.flush_hp.set(prev);
     }
 
-    const page_id_t page_id(bpage->id());
-    const uint32_t space_id= page_id.space();
-    if (!space || space->id != space_id)
     {
-      if (last_space_id != space_id)
+      const page_id_t page_id(bpage->id());
+      const uint32_t space_id= page_id.space();
+      if (!space || space->id != space_id)
+      {
+        if (last_space_id != space_id)
+        {
+          mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+          mysql_mutex_unlock(&buf_pool.mutex);
+          if (space)
+            space->release();
+          last_space_id= space_id;
+          auto p= buf_flush_space(space_id);
+          space= p.first;
+          DBUG_EXECUTE_IF("ib_flush_discarded_space_wait",
+            if (!space && space_id == buf_flush_discarded_space_id)
+            {
+              /* bpage is U-latched and no buf_pool mutex is held. Let
+              buf_flush_remove_pages() run before we resume. */
+              buf_flush_discarded_space_held= true;
+              for (unsigned i= 6000; i-- && bpage->oldest_modification(); )
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+              buf_flush_discarded_space_held= false;
+            });
+          mysql_mutex_lock(&buf_pool.mutex);
+          buf_pool.stat.n_pages_written+= p.second;
+          mysql_mutex_lock(&buf_pool.flush_list_mutex);
+        }
+        else
+          ut_ad(!space);
+      }
+      else if (space->is_stopping_writes())
+      {
+        space->release();
+        space= nullptr;
+      }
+
+      if (!space)
+        buf_flush_discard_page(bpage);
+      else
       {
         mysql_mutex_unlock(&buf_pool.flush_list_mutex);
-        mysql_mutex_unlock(&buf_pool.mutex);
-        if (space)
-          space->release();
-        auto p= buf_flush_space(space_id);
-        space= p.first;
-        last_space_id= space_id;
-        mysql_mutex_lock(&buf_pool.mutex);
-        buf_pool.stat.n_pages_written+= p.second;
-        mysql_mutex_lock(&buf_pool.flush_list_mutex);
+        do
+        {
+          if (neighbors && space->is_rotational())
+            count+= buf_flush_try_neighbors(space, page_id, bpage,
+                                            neighbors == 1, count, max_n);
+          else
+          {
+            const uint32_t backup_page_end{space->backup_page_end()};
+            if (page_id.page_no() < backup_page_end &&
+                page_id.page_no() >= backup_page_end - BACKUP_BATCH_SIZE)
+            {
+              bpage->lock.u_unlock(true);
+              continue;
+            }
+            else if (bpage->flush(space))
+              /*
+                In case our load of backup_page_end just missed a store in
+                backup_batch_start(), innodb_backup_batch_wait() will wait
+                for bpage->lock.u_unlock() in buf_page_t::write_complete().
+              */
+              ++count;
+            else
+              continue;
+          }
+          mysql_mutex_lock(&buf_pool.mutex);
+        }
+        while (0);
       }
-      else
-        ut_ad(!space);
-    }
-    else if (space->is_stopping_writes())
-    {
-      space->release();
-      space= nullptr;
     }
 
-    if (!space)
-      buf_flush_discard_page(bpage);
-    else
-    {
-      mysql_mutex_unlock(&buf_pool.flush_list_mutex);
-      do
-      {
-        if (neighbors && space->is_rotational())
-          count+= buf_flush_try_neighbors(space, page_id, bpage,
-                                          neighbors == 1, count, max_n);
-        else if (bpage->flush(space))
-          ++count;
-        else
-          continue;
-        mysql_mutex_lock(&buf_pool.mutex);
-      }
-      while (0);
-    }
-
+  next:
     mysql_mutex_lock(&buf_pool.flush_list_mutex);
     bpage= buf_pool.flush_hp.get();
   }
@@ -1560,25 +1736,6 @@ static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
   }
 
   return count;
-}
-
-/** Wait until a LRU flush batch ends. */
-void buf_flush_wait_LRU_batch_end() noexcept
-{
-  mysql_mutex_assert_owner(&buf_pool.flush_list_mutex);
-  mysql_mutex_assert_not_owner(&buf_pool.mutex);
-
-  if (buf_pool.n_flush())
-  {
-    tpool::tpool_wait_begin();
-    thd_wait_begin(nullptr, THD_WAIT_DISKIO);
-    do
-      my_cond_wait(&buf_pool.done_flush_LRU,
-                   &buf_pool.flush_list_mutex.m_mutex);
-    while (buf_pool.n_flush());
-    tpool::tpool_wait_end();
-    thd_wait_end(nullptr);
-  }
 }
 
 /** Write out dirty blocks from buf_pool.flush_list.
@@ -1645,8 +1802,9 @@ static ulint buf_flush_list(ulint max_n= ULINT_UNDEFINED,
 @return whether the flush for some pages might not have been initiated */
 bool buf_flush_list_space(fil_space_t *space, ulint *n_flushed) noexcept
 {
+  const uint32_t BACKUP_BATCH_SIZE{fil_space_t::backup_batch_size()};
   const auto space_id= space->id;
-  ut_ad(space_id <= SRV_SPACE_ID_UPPER_BOUND);
+  ut_ad(space_id < SRV_SPACE_ID_UPPER_BOUND);
 
   bool may_have_skipped= false;
   ulint max_n_flush= srv_io_capacity;
@@ -1702,8 +1860,22 @@ bool buf_flush_list_space(fil_space_t *space, ulint *n_flushed) noexcept
           goto was_freed;
         }
         mysql_mutex_unlock(&buf_pool.flush_list_mutex);
-        if (bpage->flush(space))
+        const uint32_t page{bpage->id().page_no()};
+        const uint32_t backup_page_end{space->backup_page_end()};
+        if (UNIV_UNLIKELY(page < backup_page_end) &&
+            page >= backup_page_end - BACKUP_BATCH_SIZE)
         {
+          bpage->lock.u_unlock(true);
+          may_have_skipped= true;
+        }
+        else if (bpage->flush(space))
+        {
+          /*
+            In case our load of backup_page_end just missed a store in
+            backup_batch_start(), innodb_backup_batch_wait() will wait
+            until our bpage->lock.u_unlock() will be released in
+            buf_page_t::write_complete().
+          */
           ++n_flush;
           if (!--max_n_flush)
           {
@@ -1735,10 +1907,10 @@ done:
   buf_pool.flush_hp.set(nullptr);
   mysql_mutex_unlock(&buf_pool.flush_list_mutex);
 
+  buf_pool.stat.n_pages_written+= n_flush;
+
   buf_pool.try_LRU_scan= true;
   pthread_cond_broadcast(&buf_pool.done_free);
-
-  buf_pool.stat.n_pages_written+= n_flush;
   mysql_mutex_unlock(&buf_pool.mutex);
 
   if (n_flushed)
@@ -1784,7 +1956,7 @@ static ulint buf_flush_LRU(ulint max_n) noexcept
     pthread_cond_broadcast(&buf_pool.done_free);
   }
   else if (!pages && !buf_pool.try_LRU_scan)
-    /* For example, with the minimum innodb_buffer_pool_size=5M and
+    /* For example, with the minimum innodb_buffer_pool_size=6M and
     the default innodb_page_size=16k there are only a little over 316
     pages in the buffer pool. The buffer pool can easily be exhausted
     by a workload of some dozen concurrent connections. The system could
@@ -1802,41 +1974,395 @@ static ulint buf_flush_LRU(ulint max_n) noexcept
   return pages;
 }
 
+#ifdef HAVE_PMEM
+# include "cache.h"
+#endif
+
+inline lsn_t log_t::write_checkpoint(lsn_t checkpoint, lsn_t end_lsn) noexcept
+{
+  ut_ad(!srv_read_only_mode);
+  ut_ad(!recv_sys.rpo);
+  ut_ad(archive || checkpoint >= first_lsn);
+  ut_ad(end_lsn >= checkpoint);
+  const lsn_t current_lsn{get_lsn()};
+  ut_ad(write_lsn <= current_lsn);
+  ut_ad(end_lsn <= current_lsn);
+  ut_ad(end_lsn + SIZE_OF_FILE_CHECKPOINT +
+        8 * is_encrypted() <= current_lsn ||
+        srv_shutdown_state > SRV_SHUTDOWN_INITIATED);
+  ut_ad(this->end_lsn <= end_lsn);
+  ut_ad(checkpoint_buf != buf);
+  ut_ad(!checkpoint_buf || checkpoint_buf != resize_buf);
+  ut_ad(buf != resize_buf);
+  ut_ad(latch_have_wr());
+
+  size_t offset;
+  static_assert(CPU_LEVEL1_DCACHE_LINESIZE >= 64, "efficiency");
+  static_assert(CPU_LEVEL1_DCACHE_LINESIZE <= 4096, "compatibility");
+  lsn_t resizing{resize_lsn.load(std::memory_order_relaxed)};
+  byte *c= checkpoint_buf;
+  lsn_t archive_header_was_reset{0}, old_first_lsn{first_lsn};
+
+  if (archive)
+  {
+    ut_ad(!resizing);
+    ut_ad(is_opened());
+#ifdef HAVE_PMEM
+    ut_ad(!resize_buf || !checkpoint_buf);
+    ut_ad(!resize_buf || resize_log.is_opened());
+    if (c && is_mmap())
+      /*
+        archived_mmap_switch_complete() had been invoked;
+        subtract the capacity() as of the start of that invocation
+      */
+      old_first_lsn-= lseek(resize_log.m_file, 0, SEEK_END) - START_OFFSET;
+#else
+    ut_ad(!resize_buf);
+#endif
+    if (end_lsn >= first_lsn + (
+#ifdef HAVE_PMEM
+                                c && is_mmap() ? 0 :
+#endif
+                                capacity()))
+    {
+#ifdef HAVE_PMEM
+      if (resize_buf)
+      {
+        ut_ad(is_mmap());
+        /* @see archived_mmap_switch_complete() */
+        ut_ad(!c);
+        ut_ad(current_lsn == get_lsn());
+        persist(current_lsn);
+        checkpoint_buf= buf;
+        buf= resize_buf;
+        resize_buf= nullptr;
+        first_lsn+= capacity();
+        goto unmap_old_checkpoint;
+      }
+      else if (c && is_mmap())
+      {
+      unmap_old_checkpoint:
+        innodb_backup_checkpoint_pmem();
+        goto first_checkpoint_in_new_archive;
+      }
+      else
+#endif
+      if (resize_log.is_opened())
+      {
+        first_lsn+= capacity();
+
+#ifdef HAVE_PMEM
+        ut_ad(!c == is_mmap());
+        if (!c)
+        {
+        first_checkpoint_in_new_archive:
+          c= buf;
+          ut_ad(!memcmp_aligned<512>(c, field_ref_zero, START_OFFSET));
+        }
+        else
+#endif
+        {
+          ut_ad(resize_target == os_file_get_size(log.m_file));
+          ut_ad(write_lsn <= first_lsn + resize_target);
+
+          memset_aligned<512>(c, 0, write_size);
+
+          const lsn_t offset{current_lsn - first_lsn + START_OFFSET};
+          if (UNIV_UNLIKELY(offset > resize_target))
+          {
+            /* Allow the new log file to grow, because we did not complete a
+            checkpoint quickly enough. Automatically adjust
+            innodb_log_file_size to a larger size. */
+            resize_target= (offset + 4095) & ~off_t{4095};
+            innodb_backup_archive_extend(first_lsn);
+            ut_a(os_file_set_size(get_archive_path().c_str(), log.m_file,
+                                  resize_target, false));
+          }
+        }
+        srv_log_file_size= file_size= resize_target;
+        set_capacity();
+        archive_header_was_reset= first_lsn + capacity();
+        ut_ad(current_lsn >= first_lsn);
+        ut_ad(current_lsn <= archive_header_was_reset);
+        next_checkpoint_no= uint16_t(4 * is_encrypted());
+
+        if (is_encrypted())
+          log_crypt_write_header(c, true);
+
+#ifdef HAVE_PMEM
+        c= checkpoint_buf;
+#endif
+
+        goto all_sequence_bit_1;
+      }
+    }
+    else
+    all_sequence_bit_1:
+      /*
+        All log records starting with this checkpoint in the
+        innodb_log_archive=ON format will have been
+        written with the sequence bit 1.
+      */
+      circular_recovery_from_sequence_bit_0= false;
+
+    ut_ad(end_lsn >= first_lsn);
+    offset= next_checkpoint_no * 8;
+    ut_ad(offset >= 4 * is_encrypted());
+    if (UNIV_UNLIKELY(offset >= START_OFFSET))
+      /* In case all slots are filled up, overwrite the last slot. */
+      offset= START_OFFSET - 8, next_checkpoint_no= START_OFFSET / 8 - 1;
+    const lsn_t d{end_lsn - first_lsn + START_OFFSET};
+    ut_ad(c == checkpoint_buf);
+
+#ifdef HAVE_PMEM
+    if (!c)
+    {
+      ut_ad(is_mmap());
+      c= buf;
+      goto archived_mmap;
+    }
+    else if (is_mmap())
+    {
+    archived_mmap:
+      c+= offset;
+      uint64_t* C= reinterpret_cast<uint64_t*>(c);
+      c= reinterpret_cast<byte*>(uintptr_t(c) & ~63);
+      ut_ad(next_checkpoint_no == uint16_t(4 * is_encrypted()) ||
+            (C[-1] && my_betoh64(C[-1]) < d));
+      ut_ad(!*C || offset == START_OFFSET - 8);
+      *C= my_htobe64(d);
+      goto persist_checkpoint;
+    }
+    else
+#endif
+    {
+      const size_t o{offset & (write_size - 1)};
+      uint64_t *C= reinterpret_cast<uint64_t*>(c + o);
+      offset&= ~size_t(write_size - 1);
+      if (!o)
+        memset_aligned<512>(c, 0, write_size);
+      else
+        ut_ad(next_checkpoint_no == uint16_t(4 * is_encrypted()) ||
+              (C[-1] && my_betoh64(C[-1]) < d));
+      ut_ad(!*C || offset + o == START_OFFSET - 8);
+      *C= my_htobe64(d);
+      goto write_checkpoint;
+    }
+
+    goto wrote_checkpoint;
+  }
+
+  static_assert(CHECKPOINT_1 << 1 == CHECKPOINT_2, "");
+  offset= CHECKPOINT_1 << (next_checkpoint_no & 1);
+  c= is_mmap() ? buf + offset : checkpoint_buf;
+  circular_recovery_from_sequence_bit_0= !get_sequence_bit(checkpoint);
+  memset_aligned<CPU_LEVEL1_DCACHE_LINESIZE>(c, 0,
+                                             CPU_LEVEL1_DCACHE_LINESIZE);
+  mach_write_to_8(my_assume_aligned<8>(c), checkpoint);
+  mach_write_to_8(my_assume_aligned<8>(c + 8), end_lsn);
+  mach_write_to_4(my_assume_aligned<4>(c + 60), my_crc32c(0, c, 60));
+
+#ifdef HAVE_PMEM
+  if (is_mmap())
+  {
+    ut_ad(!is_opened());
+    if (resizing > 1 && resizing <= checkpoint)
+    {
+      memcpy_aligned<64>(resize_buf + CHECKPOINT_1, c, 64);
+      header_write(resize_buf, resizing, is_encrypted());
+      pmem_persist(resize_buf, resize_target);
+    }
+  persist_checkpoint:
+    pmem_persist(c, 64);
+  }
+  else
+#endif
+  {
+  write_checkpoint:
+    ut_ad(!is_mmap());
+    if (resize_log.m_file == OS_FILE_CLOSED)
+      resize_log= log; /* Block concurrent set_archive() */
+    latch.wr_unlock();
+    log_write_and_flush_prepare();
+    resizing= resize_lsn.load(std::memory_order_relaxed);
+    ut_ad(!resizing || !archive);
+    ut_ad(ut_is_2pow(write_size));
+    ut_ad(write_size >= 512);
+    ut_ad(write_size <= 4096);
+    log.write(offset, {c, write_size});
+    if (resizing > 1 && resizing <= checkpoint)
+    {
+      resize_log.write(CHECKPOINT_1, {c, write_size});
+      byte *buf= static_cast<byte*>(aligned_malloc(4096, 4096));
+      memset_aligned<4096>(buf, 0, 4096);
+      header_write(buf, resizing, is_encrypted());
+      resize_log.write(0, {buf, 4096});
+      aligned_free(buf);
+    }
+
+    if (!log_write_through)
+      ut_a(log.flush());
+    latch.wr_lock();
+    resizing= resize_lsn.load(std::memory_order_relaxed);
+  }
+
+ wrote_checkpoint:
+  ut_ad(!resizing || !archive);
+  next_checkpoint_no++;
+  last_checkpoint_lsn= checkpoint;
+  this->end_lsn= end_lsn;
+  if (!archive)
+  {
+    archived_checkpoint= checkpoint;
+    archived_lsn= end_lsn;
+  checkpoint_completed:
+    if (resize_log.m_file == log.m_file)
+    {
+      /* We may have assigned resize_log= log to keep set_archived() out. */
+#ifdef HAVE_PMEM
+      ut_ad(!is_mmap() || (!resize_log.is_opened() && is_mmap_writeable()));
+#endif
+      resize_log.m_file= OS_FILE_CLOSED;
+    }
+  }
+  else if (archive_header_was_reset)
+  {
+    ut_ad(resize_log.m_file != log.m_file);
+    innodb_backup_checkpoint(old_first_lsn);
+  }
+  else
+    goto checkpoint_completed;
+
+  DBUG_PRINT("ib_log", ("checkpoint ended at " LSN_PF ", flushed to " LSN_PF,
+                        checkpoint, get_flushed_lsn()));
+  if (overwrite_warned)
+  {
+    sql_print_information("InnoDB: Crash recovery was broken "
+                          "between LSN=" LSN_PF
+                          " and checkpoint LSN=" LSN_PF ".",
+                          overwrite_warned, checkpoint);
+    overwrite_warned= 0;
+  }
+
+  lsn_t resizing_completed= 0;
+
+  if (resizing > 1 && resizing <= checkpoint)
+  {
+    ut_ad(!archive);
+    ut_ad(is_mmap() == !resize_flush_buf);
+    ut_ad(is_mmap() == !resize_log.is_opened());
+
+    if (!is_mmap())
+    {
+      if (!log_write_through)
+        ut_a(resize_log.flush());
+      IF_WIN(log.close(),);
+    }
+
+    if (resize_rename())
+    {
+      /* Resizing failed. Discard the ib_logfile101. */
+#ifdef HAVE_PMEM
+      if (is_mmap())
+      {
+        ut_ad(!is_opened());
+        my_munmap(resize_buf, resize_target);
+      }
+      else
+#endif
+      {
+        ut_ad(!is_mmap());
+        ut_free_dodump(resize_buf, buf_size);
+        ut_free_dodump(resize_flush_buf, buf_size);
+#ifdef _WIN32
+        ut_ad(!log.is_opened());
+        bool success;
+        log.m_file=
+          os_file_create_func(get_circular_path().c_str(), OS_FILE_OPEN,
+                              OS_LOG_FILE, false, &success);
+        ut_a(success);
+        ut_a(log.is_opened());
+#endif
+      }
+    }
+    else
+    {
+      /* Adopt the resized log. */
+#ifdef HAVE_PMEM
+      if (is_mmap())
+      {
+        ut_ad(!is_opened());
+        my_munmap(buf, file_size);
+        buf= resize_buf;
+        buf_size= unsigned(resize_target - START_OFFSET);
+      }
+      else
+#endif
+      {
+        ut_ad(!is_mmap());
+        IF_WIN(,log.close());
+        std::swap(log, resize_log);
+        ut_free_dodump(buf, buf_size);
+        ut_free_dodump(flush_buf, buf_size);
+        buf= resize_buf;
+        flush_buf= resize_flush_buf;
+      }
+      srv_log_file_size= resizing_completed= file_size= resize_target;
+      first_lsn= resizing;
+      set_capacity();
+    }
+    ut_ad(!resize_log.is_opened());
+    resize_buf= nullptr;
+    resize_flush_buf= nullptr;
+    resize_target= 0;
+    resize_lsn.store(0, std::memory_order_relaxed);
+    resize_initiator= nullptr;
+    writer_update(false);
+  }
+
+  log_resize_release();
+
+  if (UNIV_LIKELY(resizing <= 1));
+  else if (resizing > checkpoint)
+    buf_flush_ahead(resizing, false);
+  else if (resizing_completed)
+    ib::info() << "Resized log to " << ib::bytes_iec{resizing_completed}
+      << "; start LSN=" << resizing;
+  else
+    buf_flush_ahead(end_lsn + 1, false);
+
+  return archive_header_was_reset;
+}
+
 /** Initiate a log checkpoint, discarding the start of the log.
 @param oldest_lsn   the checkpoint LSN
 @param end_lsn      log_sys.get_lsn()
-@return true if success, false if a checkpoint write was already running */
-static bool log_checkpoint_low(lsn_t oldest_lsn, lsn_t end_lsn) noexcept
+@return the lsn to invoke log_sys.archive_create(lsn, false) on
+@retval 0 if log_sys.archive_create() should not be called */
+static lsn_t log_checkpoint_low(lsn_t oldest_lsn, lsn_t end_lsn) noexcept
 {
   ut_ad(!srv_read_only_mode);
-  mysql_mutex_assert_owner(&log_sys.mutex);
+  ut_ad(!recv_no_log_write);
+  ut_ad(log_sys.latch_have_wr());
   ut_ad(oldest_lsn <= end_lsn);
   ut_ad(end_lsn == log_sys.get_lsn());
 
-  ut_ad(oldest_lsn >= log_sys.last_checkpoint_lsn);
-  const lsn_t age= oldest_lsn - log_sys.last_checkpoint_lsn;
+  if (oldest_lsn == log_sys.last_checkpoint_lsn ||
+      (oldest_lsn == end_lsn &&
+       !log_sys.resize_in_progress() &&
+       (!log_sys.archive || !log_sys.circular_recovery_from_0()) &&
+       oldest_lsn == log_sys.last_checkpoint_lsn +
+       log_sys.is_encrypted() * 8 + SIZE_OF_FILE_CHECKPOINT))
+    if (oldest_lsn != log_sys.get_first_lsn())
+    {
+      /* Do nothing, because nothing was logged (other than a
+      FILE_CHECKPOINT record) since the previous checkpoint. */
+      log_sys.latch.wr_unlock();
+      return 0;
+    }
 
-  if (age > SIZE_OF_FILE_CHECKPOINT + log_sys.framing_size())
-    /* Some log has been written since the previous checkpoint. */;
-  else if (age > SIZE_OF_FILE_CHECKPOINT &&
-           !((log_sys.log.calc_lsn_offset(oldest_lsn) ^
-              log_sys.log.calc_lsn_offset(log_sys.last_checkpoint_lsn)) &
-             ~lsn_t{OS_FILE_LOG_BLOCK_SIZE - 1}))
-    /* Some log has been written to the same log block. */;
-  else if (srv_shutdown_state > SRV_SHUTDOWN_INITIATED)
-    /* MariaDB startup expects the redo log file to be logically empty
-    (not even containing a FILE_CHECKPOINT record) after a clean shutdown.
-    Perform an extra checkpoint at shutdown. */;
-  else
-  {
-    /* Do nothing, because nothing was logged (other than a
-    FILE_CHECKPOINT record) since the previous checkpoint. */
-    mysql_mutex_unlock(&log_sys.mutex);
-    return true;
-  }
-
-  ut_ad(!recv_no_log_write);
-
+  ut_ad(oldest_lsn > log_sys.last_checkpoint_lsn ||
+        oldest_lsn == log_sys.get_first_lsn());
   /* Repeat the FILE_MODIFY records after the checkpoint, in case some
   log records between the checkpoint and log_sys.lsn need them.
   Finally, write a FILE_CHECKPOINT record. Redo log apply expects to
@@ -1845,53 +2371,63 @@ static bool log_checkpoint_low(lsn_t oldest_lsn, lsn_t end_lsn) noexcept
 
   It is important that we write out the redo log before any further
   dirty pages are flushed to the tablespace files.  At this point,
-  because we hold log_sys.mutex, mtr_t::commit() in other threads will
-  be blocked, and no pages can be added to the flush lists. */
-  lsn_t flush_lsn= oldest_lsn;
+  because we hold exclusive log_sys.latch,
+  mtr_t::commit() in other threads will be blocked,
+  and no pages can be added to buf_pool.flush_list. */
+  const lsn_t flush_lsn{fil_names_clear(oldest_lsn)};
+  ut_ad(flush_lsn >= end_lsn +
+        SIZE_OF_FILE_CHECKPOINT + 8 * log_sys.is_encrypted());
+  ut_ad(flush_lsn > log_sys.get_flushed_lsn());
 
-  if (fil_names_clear(flush_lsn, oldest_lsn != end_lsn ||
-                      srv_shutdown_state <= SRV_SHUTDOWN_INITIATED))
-  {
-    flush_lsn= log_sys.get_lsn();
-    ut_ad(flush_lsn >= end_lsn + SIZE_OF_FILE_CHECKPOINT);
-    mysql_mutex_unlock(&log_sys.mutex);
-    log_write_up_to(flush_lsn, true, true);
-    mysql_mutex_lock(&log_sys.mutex);
-    if (log_sys.last_checkpoint_lsn >= oldest_lsn)
-    {
-      mysql_mutex_unlock(&log_sys.mutex);
-      return true;
-    }
-  }
+  if (false);
+#ifdef HAVE_PMEM
+  else if (log_sys.is_mmap())
+    log_sys.persist(flush_lsn);
+#endif
   else
-    ut_ad(oldest_lsn >= log_sys.last_checkpoint_lsn);
+  {
+    log_sys.latch.wr_unlock();
+    log_write_up_to(flush_lsn, true);
+    log_sys.latch.wr_lock();
+  }
 
+  ut_ad(oldest_lsn > log_sys.last_checkpoint_lsn ||
+        oldest_lsn == log_sys.get_first_lsn());
   ut_ad(log_sys.get_flushed_lsn() >= flush_lsn);
 
-  if (log_sys.checkpoint_pending)
+  return log_sys.write_checkpoint(oldest_lsn, end_lsn);
+}
+
+void mtr_t::write_binlog(page_id_t page_id, uint16_t offset,
+                         const void *buf, size_t size) noexcept
+{
+  ut_ad(!srv_read_only_mode);
+  ut_ad(m_log_mode == MTR_LOG_ALL);
+
+  bool alloc{size < mtr_buf_t::MAX_DATA_SIZE - (1 + 3 + 3 + 5 + 5)};
+  byte *end= log_write<WRITE>(page_id, nullptr, size, alloc, offset);
+  if (alloc)
   {
-    /* A checkpoint write is running */
-    mysql_mutex_unlock(&log_sys.mutex);
-    return false;
+    ::memcpy(end, buf, size);
+    m_log.close(end + size);
   }
-
-  log_sys.next_checkpoint_lsn= oldest_lsn;
-  log_write_checkpoint_info(end_lsn);
-  mysql_mutex_assert_not_owner(&log_sys.mutex);
-
-  return true;
+  else
+  {
+    m_log.close(end);
+    m_log.push(static_cast<const byte*>(buf), uint32_t(size));
+  }
+  m_modifications= true;
 }
 
 /** Make a checkpoint. Note that this function does not flush dirty
 blocks from the buffer pool: it only checks what is lsn of the oldest
 modification in the pool, and writes information about the lsn in
 log file. Use log_make_checkpoint() to flush also the pool.
-@retval true if the checkpoint was or had been made
-@retval false if a checkpoint write was already running */
-static bool log_checkpoint() noexcept
+@return the lsn to invoke log_sys.archive_create(lsn, false) on
+@retval 0 if log_sys.archive_create() should not be called */
+static lsn_t log_checkpoint() noexcept
 {
-  if (recv_recovery_is_on())
-    recv_sys.apply(true);
+  ut_ad(!recv_recovery_is_on());
 
 #if defined HAVE_valgrind && !__has_feature(memory_sanitizer)
   /* The built-in scheduler in Valgrind may neglect some threads for a
@@ -1901,55 +2437,84 @@ static bool log_checkpoint() noexcept
   os_aio_wait_until_no_pending_writes(false);
 #endif
 
-  switch (srv_file_flush_method) {
-  case SRV_NOSYNC:
-  case SRV_O_DIRECT_NO_FSYNC:
-    break;
-  default:
-    fil_flush_file_spaces();
-  }
+  fil_flush_file_spaces();
+  binlog_write_up_to_now();
 
-  mysql_mutex_lock(&log_sys.mutex);
+  if (UNIV_UNLIKELY(recv_sys.rpo != 0))
+    return 0;
+
+  log_sys.latch.wr_lock();
   const lsn_t end_lsn= log_sys.get_lsn();
-  mysql_mutex_lock(&log_sys.flush_order_mutex);
   mysql_mutex_lock(&buf_pool.flush_list_mutex);
   const lsn_t oldest_lsn= buf_pool.get_oldest_modification(end_lsn);
+  // FIXME: limit oldest_lsn below binlog split write LSN
   mysql_mutex_unlock(&buf_pool.flush_list_mutex);
-  mysql_mutex_unlock(&log_sys.flush_order_mutex);
   return log_checkpoint_low(oldest_lsn, end_lsn);
 }
 
-/** Make a checkpoint. */
-ATTRIBUTE_COLD void log_make_checkpoint()
-{
-  buf_flush_wait_flushed(log_sys.get_lsn(std::memory_order_acquire));
-  while (!log_checkpoint());
-}
-
 /** Wait for all dirty pages up to an LSN to be written out.
-NOTE: The calling thread is not allowed to hold any buffer page latches! */
-static void buf_flush_wait(lsn_t lsn) noexcept
+NOTE: The calling thread is not allowed to hold any buffer page latches!
+@param lsn       the checkpoint to wait for
+@param checkpoint whether an empty checkpoint needs to be written */
+ATTRIBUTE_COLD void buf_flush_wait(lsn_t lsn, bool checkpoint) noexcept
 {
-  ut_ad(lsn <= log_sys.get_lsn());
+  mysql_mutex_assert_owner(&buf_pool.flush_list_mutex);
+  ut_ad(log_sys.latch_have_wr());
+  ut_ad(!checkpoint || !recv_sys.rpo);
 
   lsn_t oldest_lsn;
+  if (!checkpoint);
+  else if (lsn == log_sys.get_lsn() &&
+           (!log_sys.archive || !log_sys.circular_recovery_from_0()) &&
+           lsn == log_sys.last_checkpoint_lsn +
+           SIZE_OF_FILE_CHECKPOINT + 8 * log_sys.is_encrypted());
+  else if (buf_flush_sync_lsn < lsn)
+    goto set_target;
+  else
+    goto wake;
 
   while ((oldest_lsn= buf_pool.get_oldest_modification(lsn)) < lsn)
   {
     if (buf_flush_sync_lsn < lsn)
     {
+    set_target:
       buf_flush_sync_lsn= lsn;
+    wake:
+      log_sys.latch.wr_unlock();
+      ut_ad(buf_page_cleaner_is_active);
       buf_pool.page_cleaner_set_idle(false);
       pthread_cond_signal(&buf_pool.do_flush_list);
+      MONITOR_INC(MONITOR_FLUSH_SYNC_WAITS);
       my_cond_wait(&buf_pool.done_flush_list,
                    &buf_pool.flush_list_mutex.m_mutex);
-      oldest_lsn= buf_pool.get_oldest_modification(lsn);
-      if (oldest_lsn >= lsn)
-        break;
     }
+    else
+      log_sys.latch.wr_unlock();
     mysql_mutex_unlock(&buf_pool.flush_list_mutex);
     os_aio_wait_until_no_pending_writes(false);
+
+    /* If checkpoint==true, the page cleaner has written a checkpoint. A
+    checkpoint that wrote FILE_MODIFY records will be followed by another
+    checkpoint that consists of FILE_CHECKPOINT only, which is requested
+    below. Neither log_sys.latch nor buf_pool.flush_list_mutex is being held
+    here, which allows tests to stop in between (MDEV-42741). */
+    DEBUG_SYNC_C("buf_flush_wait_after_checkpoint");
+
+    log_sys.latch.wr_lock();
     mysql_mutex_lock(&buf_pool.flush_list_mutex);
+
+    if (checkpoint)
+    {
+      lsn= log_sys.get_lsn();
+      if (lsn != log_sys.last_checkpoint_lsn +
+          SIZE_OF_FILE_CHECKPOINT + 8 * log_sys.is_encrypted() ||
+          (log_sys.archive && log_sys.circular_recovery_from_0()))
+      {
+        buf_flush_sync_lsn= lsn;
+        log_sys.set_check_for_checkpoint(true);
+        goto wake;
+      }
+    }
   }
 
   if (oldest_lsn >= buf_flush_sync_lsn)
@@ -1959,90 +2524,59 @@ static void buf_flush_wait(lsn_t lsn) noexcept
   }
 }
 
-/** Wait until all persistent pages are flushed up to a limit.
-@param sync_lsn   buf_pool.get_oldest_modification(LSN_MAX) to wait for */
-ATTRIBUTE_COLD void buf_flush_wait_flushed(lsn_t sync_lsn) noexcept
-{
-  ut_ad(sync_lsn);
-  ut_ad(sync_lsn < LSN_MAX);
-  mysql_mutex_assert_not_owner(&log_sys.mutex);
-  ut_ad(!srv_read_only_mode);
-
-  if (recv_recovery_is_on())
-    recv_sys.apply(true);
-
-  mysql_mutex_lock(&buf_pool.flush_list_mutex);
-
-  if (buf_pool.get_oldest_modification(sync_lsn) < sync_lsn)
-  {
-    MONITOR_INC(MONITOR_FLUSH_SYNC_WAITS);
-
-#if 1 /* FIXME: remove this, and guarantee that the page cleaner serves us */
-    if (UNIV_UNLIKELY(!buf_page_cleaner_is_active))
-    {
-      do
-      {
-        mysql_mutex_unlock(&buf_pool.flush_list_mutex);
-        ulint n_pages= buf_flush_list(srv_max_io_capacity, sync_lsn);
-        if (n_pages)
-        {
-          MONITOR_INC_VALUE_CUMULATIVE(MONITOR_FLUSH_SYNC_TOTAL_PAGE,
-                                       MONITOR_FLUSH_SYNC_COUNT,
-                                       MONITOR_FLUSH_SYNC_PAGES, n_pages);
-        }
-        os_aio_wait_until_no_pending_writes(false);
-        mysql_mutex_lock(&buf_pool.flush_list_mutex);
-      }
-      while (buf_pool.get_oldest_modification(sync_lsn) < sync_lsn);
-    }
-    else
-#endif
-    {
-      thd_wait_begin(nullptr, THD_WAIT_DISKIO);
-      tpool::tpool_wait_begin();
-      buf_flush_wait(sync_lsn);
-      tpool::tpool_wait_end();
-      thd_wait_end(nullptr);
-    }
-  }
-
-  mysql_mutex_unlock(&buf_pool.flush_list_mutex);
-
-  if (UNIV_UNLIKELY(log_sys.last_checkpoint_lsn < sync_lsn))
-  {
-    /* If the buffer pool was clean, no log write was guaranteed
-    to happen until now. There could be an outstanding FILE_CHECKPOINT
-    record from a previous fil_names_clear() call, which we must
-    write out before we can advance the checkpoint. */
-    if (sync_lsn > log_sys.get_flushed_lsn())
-      log_write_up_to(sync_lsn, true);
-    DBUG_EXECUTE_IF("ib_log_checkpoint_avoid_hard", return;);
-    log_checkpoint();
-  }
-}
-
 /** Initiate more eager page flushing if the log checkpoint age is too old.
 @param lsn      buf_pool.get_oldest_modification(LSN_MAX) target
 @param furious  true=furious flushing, false=limit to innodb_io_capacity */
 ATTRIBUTE_COLD void buf_flush_ahead(lsn_t lsn, bool furious) noexcept
 {
-  mysql_mutex_assert_not_owner(&log_sys.mutex);
   ut_ad(!srv_read_only_mode);
+  ut_ad(!recv_sys.rpo);
 
-  if (recv_recovery_is_on())
-    recv_sys.apply(true);
+  DBUG_EXECUTE_IF("ib_log_checkpoint_avoid_hard",
+                  if (!log_sys.archive) return;);
 
-  DBUG_EXECUTE_IF("ib_log_checkpoint_avoid_hard", return;);
+  if (!furious)
+  {
+    if (!buf_flush_async_lsn.bump(lsn))
+      return;
 
-  Atomic_relaxed<lsn_t> &limit= furious
-    ? buf_flush_sync_lsn : buf_flush_async_lsn;
+    /* In non-furious mode, concurrent writes to the log will remain
+    possible, and we are gently requesting buf_flush_page_cleaner()
+    to do more work to avoid a later call with furious=true.
+    We will only wake the buf_flush_page_cleaner() from an indefinite
+    my_cond_wait(), but we will not disturb the regular 1-second sleep.
 
-  if (limit < lsn)
+    To reduce contention for a gentle request case, the idle flag of
+    buf_pool is read outside of a buf_pool.flush_list_mutex critical
+    section, allowing early return.
+
+    If the decision to return early was (unlikely) wrong, subsequent
+    wake-side paths (including further buf_flush_ahead() calls under
+    redo-log pressure) are expected to perform the wake eventually. */
+    if (!buf_pool.page_cleaner_idle())
+      return;
+
+    /* Signal under buf_pool.flush_list_mutex. */
+    mysql_mutex_lock(&buf_pool.flush_list_mutex);
+    goto wake;
+  }
+
+  /* The furious path forces a log checkpoint via
+  log_sys.set_check_for_checkpoint(true), so the buf_flush_sync_lsn
+  bump, the checkpoint flag, and the cleaner wake must all be observed
+  together by any thread synchronising on buf_pool.flush_list_mutex. */
+  if (buf_flush_sync_lsn < lsn)
   {
     mysql_mutex_lock(&buf_pool.flush_list_mutex);
-    if (limit < lsn)
+    if (buf_flush_sync_lsn < lsn)
     {
-      limit= lsn;
+      buf_flush_sync_lsn= lsn;
+      /* Request any concurrent threads to wait for this batch to complete,
+      in log_free_check(). */
+      log_sys.set_check_for_checkpoint(true);
+      /* Immediately wake up buf_flush_page_cleaner(), even when it
+      is in the middle of a 1-second my_cond_timedwait(). */
+    wake:
       buf_pool.page_cleaner_set_idle(false);
       pthread_cond_signal(&buf_pool.do_flush_list);
     }
@@ -2052,9 +2586,11 @@ ATTRIBUTE_COLD void buf_flush_ahead(lsn_t lsn, bool furious) noexcept
 
 /** Conduct checkpoint-related flushing for innodb_flush_sync=ON,
 and try to initiate checkpoints until the target is met.
-@param lsn   minimum value of buf_pool.get_oldest_modification(LSN_MAX) */
+@param lsn   target checkpoint
+@return the lsn to invoke log_sys.archive_create(lsn, false) on
+@retval 0 if log_sys.archive_create() should not be called */
 ATTRIBUTE_COLD ATTRIBUTE_NOINLINE
-static void buf_flush_sync_for_checkpoint(lsn_t lsn) noexcept
+static lsn_t buf_flush_sync_for_checkpoint(lsn_t lsn) noexcept
 {
   ut_ad(!srv_read_only_mode);
   mysql_mutex_assert_not_owner(&buf_pool.flush_list_mutex);
@@ -2090,6 +2626,12 @@ static void buf_flush_sync_for_checkpoint(lsn_t lsn) noexcept
     mysql_mutex_unlock(&buf_pool.flush_list_mutex);
   }
 
+  if (srv_shutdown_state > SRV_SHUTDOWN_INITIATED)
+  {
+    service_manager_extend_timeout(INNODB_EXTEND_TIMEOUT_INTERVAL,
+                                   "Waiting to flush the buffer pool");
+  }
+
   if (ulint n_flushed= buf_flush_list(srv_max_io_capacity, lsn))
   {
     MONITOR_INC_VALUE_CUMULATIVE(MONITOR_FLUSH_SYNC_TOTAL_PAGE,
@@ -2097,59 +2639,65 @@ static void buf_flush_sync_for_checkpoint(lsn_t lsn) noexcept
                                  MONITOR_FLUSH_SYNC_PAGES, n_flushed);
   }
 
-  switch (srv_file_flush_method) {
-  case SRV_NOSYNC:
-  case SRV_O_DIRECT_NO_FSYNC:
-    break;
-  default:
-    fil_flush_file_spaces();
-  }
+  os_aio_wait_until_no_pending_writes(false);
 
-  mysql_mutex_lock(&log_sys.mutex);
+  if (UNIV_UNLIKELY(recv_recovery_is_on() || recv_sys.rpo))
+    return false;
+
+  fil_flush_file_spaces();
+  binlog_write_up_to_now();
+  log_sys.latch.wr_lock();
   const lsn_t newest_lsn= log_sys.get_lsn();
-  mysql_mutex_lock(&log_sys.flush_order_mutex);
   mysql_mutex_lock(&buf_pool.flush_list_mutex);
   lsn_t measure= buf_pool.get_oldest_modification(0);
-  mysql_mutex_unlock(&log_sys.flush_order_mutex);
   const lsn_t checkpoint_lsn= measure ? measure : newest_lsn;
+  lsn_t create_spare_archive{0};
+  // FIXME: limit checkpoint_lsn below binlog split write LSN
 
-  if (!recv_recovery_is_on() &&
-      checkpoint_lsn > log_sys.last_checkpoint_lsn + SIZE_OF_FILE_CHECKPOINT)
+  if (checkpoint_lsn > log_sys.last_checkpoint_lsn +
+      SIZE_OF_FILE_CHECKPOINT + 8 * log_sys.is_encrypted())
   {
     mysql_mutex_unlock(&buf_pool.flush_list_mutex);
-    log_checkpoint_low(checkpoint_lsn, newest_lsn);
+    create_spare_archive= log_checkpoint_low(checkpoint_lsn, newest_lsn);
+    log_sys.latch.wr_lock();
     mysql_mutex_lock(&buf_pool.flush_list_mutex);
-    measure= buf_pool.get_oldest_modification(LSN_MAX);
-  }
-  else
-  {
-    mysql_mutex_unlock(&log_sys.mutex);
-    if (!measure)
-      measure= LSN_MAX;
+    measure= buf_pool.get_oldest_modification(0);
   }
 
-  mysql_mutex_assert_not_owner(&log_sys.mutex);
+  if (measure);
+  else if (srv_shutdown_state < SRV_SHUTDOWN_CLEANUP ||
+           log_sys.get_lsn() == log_sys.last_checkpoint_lsn +
+           SIZE_OF_FILE_CHECKPOINT + 8 * log_sys.is_encrypted())
+    measure= LSN_MAX;
+  else
+    buf_flush_sync_lsn= newest_lsn;
 
   /* After attempting log checkpoint, check if we have reached our target. */
-  const lsn_t target= buf_flush_sync_lsn;
-
-  if (measure >= target)
+  if (measure >= buf_flush_sync_lsn)
     buf_flush_sync_lsn= 0;
-  else if (measure >= buf_flush_async_lsn)
-    buf_flush_async_lsn= 0;
+  else
+    buf_flush_async_lsn.try_clear_if_at_most(measure);
 
+  log_sys.latch.wr_unlock();
   /* wake up buf_flush_wait() */
   pthread_cond_broadcast(&buf_pool.done_flush_list);
   mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+  return create_spare_archive;
 }
 
-/** Check if the adpative flushing threshold is recommended based on
+/** Check if the adaptive flushing threshold is recommended based on
 redo log capacity filled threshold.
 @param oldest_lsn     buf_pool.get_oldest_modification()
 @return true if adaptive flushing is recommended. */
 static bool af_needed_for_redo(lsn_t oldest_lsn) noexcept
 {
-  lsn_t age= (log_sys.get_lsn() - oldest_lsn);
+  /* We may have oldest_lsn > log_sys.get_lsn_approx() if
+  log_t::write_buf() or log_t::persist() are executing concurrently
+  with this. In that case, age > af_lwm should hold, and
+  buf_flush_page_cleaner() would execute one more timed wait. (Not a
+  big problem.) */
+
+  lsn_t age= log_sys.get_lsn_approx() - oldest_lsn;
   lsn_t af_lwm= static_cast<lsn_t>(srv_adaptive_flushing_lwm *
     static_cast<double>(log_sys.log_capacity) / 100);
 
@@ -2209,22 +2757,34 @@ static ulint page_cleaner_flush_pages_recommendation(ulint last_pages_in,
 	lsn_t			lsn_rate;
 	ulint			n_pages = 0;
 
-	const lsn_t cur_lsn = log_sys.get_lsn();
-	ut_ad(oldest_lsn <= cur_lsn);
-	ulint pct_for_lsn = af_get_pct_for_lsn(cur_lsn - oldest_lsn);
+	const lsn_t cur_lsn = log_sys.get_lsn_approx();
+	/* We may have cur_lsn < oldest_lsn if
+	log_t::write_buf() or log_t::persist() were executing concurrently. */
+	ulint pct_for_lsn = cur_lsn < oldest_lsn
+                ? 0 : af_get_pct_for_lsn(cur_lsn - oldest_lsn);
 	time_t curr_time = time(nullptr);
 	const double max_pct = srv_max_buf_pool_modified_pct;
 
 	if (!prev_lsn || !pct_for_lsn) {
 		prev_time = curr_time;
 		prev_lsn = cur_lsn;
-		if (max_pct > 0.0) {
-			dirty_pct /= max_pct;
-		}
 
-		n_pages = ulint(dirty_pct * double(srv_io_capacity));
-		if (n_pages < dirty_blocks) {
-			n_pages= std::min<ulint>(srv_io_capacity, dirty_blocks);
+		if (srv_io_capacity >= dirty_blocks) {
+			n_pages = dirty_blocks;
+		} else {
+			if (max_pct > 1.0) {
+				dirty_pct/= max_pct;
+			}
+			n_pages= ulint(dirty_pct * double(srv_io_capacity));
+
+			if (n_pages < dirty_blocks) {
+				n_pages= srv_io_capacity;
+
+			} else {
+				/* Set maximum IO capacity upper bound. */
+				n_pages= std::min<ulint>(srv_max_io_capacity,
+							 dirty_blocks);
+			}
 		}
 
 func_exit:
@@ -2321,6 +2881,13 @@ func_exit:
 }
 
 TPOOL_SUPPRESS_TSAN
+bool buf_pool_t::running_out() const noexcept
+{
+  return !recv_recovery_is_on() &&
+    UT_LIST_GET_LEN(free) + UT_LIST_GET_LEN(LRU) < n_blocks / 4;
+}
+
+TPOOL_SUPPRESS_TSAN
 bool buf_pool_t::need_LRU_eviction() const noexcept
 {
   /* try_LRU_scan==false means that buf_LRU_get_free_block() is waiting
@@ -2330,6 +2897,26 @@ bool buf_pool_t::need_LRU_eviction() const noexcept
                         UT_LIST_GET_LEN(free) < LRU_scan_depth / 2));
 }
 
+/** Invoke log_t::archive_create() when needed.
+@param lsn  argument to log_t::archive_create(), or 0 if no call
+@return 0 (always) */
+static lsn_t buf_flush_archive_create(lsn_t lsn) noexcept
+{
+  mysql_mutex_assert_not_owner(&buf_pool.flush_list_mutex);
+  if (UNIV_UNLIKELY(lsn != 0))
+  {
+    log_sys.latch.rd_lock();
+    if (log_sys.archive)
+      log_sys.archive_create(lsn, false);
+    log_sys.latch.rd_unlock();
+  }
+  return false;
+}
+
+#if defined __aarch64__&&defined __GNUC__&&__GNUC__==4&&!defined __clang__
+/* Avoid GCC 4.8.5 internal compiler error "could not split insn". */
+__attribute__((optimize(0)))
+#endif
 /** page_cleaner thread tasked with flushing dirty pages from the buffer
 pools. As of now we'll have only one coordinator. */
 static void buf_flush_page_cleaner() noexcept
@@ -2338,6 +2925,7 @@ static void buf_flush_page_cleaner() noexcept
 #ifdef UNIV_PFS_THREAD
   pfs_register_thread(page_cleaner_thread_key);
 #endif /* UNIV_PFS_THREAD */
+  my_thread_set_name("page_cleaner");
   ut_ad(!srv_read_only_mode);
   ut_ad(buf_page_cleaner_is_active);
 
@@ -2347,6 +2935,7 @@ static void buf_flush_page_cleaner() noexcept
 
   lsn_t lsn_limit;
   ulint last_activity_count= srv_get_activity_count();
+  lsn_t create_spare_archive{0};
 
   for (;;)
   {
@@ -2364,7 +2953,8 @@ static void buf_flush_page_cleaner() noexcept
     if (UNIV_UNLIKELY(lsn_limit != 0) && UNIV_LIKELY(srv_flush_sync))
     {
     furious_flush:
-      buf_flush_sync_for_checkpoint(lsn_limit);
+      buf_flush_archive_create(create_spare_archive);
+      create_spare_archive= buf_flush_sync_for_checkpoint(lsn_limit);
       last_pages= 0;
       set_timespec(abstime, 1);
       continue;
@@ -2373,22 +2963,26 @@ static void buf_flush_page_cleaner() noexcept
     mysql_mutex_lock(&buf_pool.flush_list_mutex);
     if (!buf_pool.need_LRU_eviction())
     {
-      if (srv_shutdown_state > SRV_SHUTDOWN_INITIATED)
+      if (UNIV_UNLIKELY(srv_shutdown_state >= SRV_SHUTDOWN_LAST_PHASE))
         break;
 
       if (buf_pool.page_cleaner_idle() &&
           (!UT_LIST_GET_LEN(buf_pool.flush_list) ||
            srv_max_dirty_pages_pct_lwm == 0.0))
       {
-        buf_pool.LRU_warned.clear(std::memory_order_release);
+        buf_pool.LRU_warned_clear();
+        if (UNIV_UNLIKELY(create_spare_archive != 0))
+          goto timed_wait;
         /* We are idle; wait for buf_pool.page_cleaner_wakeup() */
         my_cond_wait(&buf_pool.do_flush_list,
                      &buf_pool.flush_list_mutex.m_mutex);
       }
       else
+      timed_wait:
         my_cond_timedwait(&buf_pool.do_flush_list,
                           &buf_pool.flush_list_mutex.m_mutex, &abstime);
     }
+
     set_timespec(abstime, 1);
 
     lsn_limit= buf_flush_sync_lsn;
@@ -2397,28 +2991,43 @@ static void buf_flush_page_cleaner() noexcept
     if (!oldest_lsn)
     {
     fully_unemployed:
-      buf_flush_sync_lsn= 0;
+      if (srv_shutdown_state < SRV_SHUTDOWN_CLEANUP)
+        buf_flush_sync_lsn= 0;
     set_idle:
       buf_pool.page_cleaner_set_idle(true);
     set_almost_idle:
       pthread_cond_broadcast(&buf_pool.done_flush_LRU);
       pthread_cond_broadcast(&buf_pool.done_flush_list);
-      if (UNIV_UNLIKELY(srv_shutdown_state > SRV_SHUTDOWN_INITIATED))
-        break;
       mysql_mutex_unlock(&buf_pool.flush_list_mutex);
       buf_dblwr.flush_buffered_writes();
 
       do
       {
-        IF_DBUG(if (_db_keyword_(nullptr, "ib_log_checkpoint_avoid", 1) ||
-                    _db_keyword_(nullptr, "ib_log_checkpoint_avoid_hard", 1))
+        if (recv_recovery_is_on())
+          continue;
+        create_spare_archive= buf_flush_archive_create(create_spare_archive);
+#ifdef WITH_WSREP
+        extern Atomic_relaxed<bool> wsrep_sst_disable_writes;
+        if (UNIV_UNLIKELY(wsrep_sst_disable_writes))
+          continue; /* See sst_disable_innodb_writes() */
+#endif
+        IF_DBUG(if (log_sys.last_checkpoint_lsn > log_sys.get_first_lsn() &&
+                    srv_shutdown_state < SRV_SHUTDOWN_CLEANUP &&
+                    (_db_keyword_(nullptr, "ib_log_checkpoint_avoid", 1) ||
+                     _db_keyword_(nullptr, "ib_log_checkpoint_avoid_hard", 1)))
                   continue,);
-        if (!recv_recovery_is_on() &&
-            !srv_startup_is_before_trx_rollback_phase &&
-            srv_operation <= SRV_OPERATION_EXPORT_RESTORED)
-          log_checkpoint();
+        if (log_sys.check_for_checkpoint() ||
+            (!srv_startup_is_before_trx_rollback_phase &&
+             srv_operation <= SRV_OPERATION_EXPORT_RESTORED))
+          create_spare_archive= log_checkpoint();
       }
       while (false);
+
+      if (UNIV_UNLIKELY(srv_shutdown_state >= SRV_SHUTDOWN_LAST_PHASE))
+      {
+        mysql_mutex_lock(&buf_pool.flush_list_mutex);
+        break;
+      }
 
       if (!buf_pool.need_LRU_eviction())
         continue;
@@ -2434,7 +3043,8 @@ static void buf_flush_page_cleaner() noexcept
         goto do_furious_flush;
       if (oldest_lsn >= lsn_limit)
       {
-        buf_flush_sync_lsn= 0;
+        if (srv_shutdown_state < SRV_SHUTDOWN_CLEANUP)
+          buf_flush_sync_lsn= 0;
         pthread_cond_broadcast(&buf_pool.done_flush_list);
       }
       else if (lsn_limit > soft_lsn_limit)
@@ -2447,7 +3057,10 @@ static void buf_flush_page_cleaner() noexcept
     if (UNIV_UNLIKELY(soft_lsn_limit != 0))
     {
       if (oldest_lsn >= soft_lsn_limit)
-        buf_flush_async_lsn= soft_lsn_limit= 0;
+      {
+        buf_flush_async_lsn.try_clear(soft_lsn_limit);
+        soft_lsn_limit= 0;
+      }
     }
     else if (buf_pool.need_LRU_eviction())
     {
@@ -2455,6 +3068,10 @@ static void buf_flush_page_cleaner() noexcept
       buf_pool.n_flush_inc();
       mysql_mutex_unlock(&buf_pool.flush_list_mutex);
       n= srv_max_io_capacity;
+      /* We must urgently perform some LRU eviction. Page writes are
+      only triggered by this thread, whether it is for checkpoint or
+      LRU eviction. First, wait for any pending writes to complete. */
+      os_aio_wait_until_no_pending_writes(false);
       mysql_mutex_lock(&buf_pool.mutex);
     LRU_flush:
       n= buf_flush_LRU(n);
@@ -2466,12 +3083,11 @@ static void buf_flush_page_cleaner() noexcept
       oldest_lsn= buf_pool.get_oldest_modification(0);
       if (!oldest_lsn)
         goto fully_unemployed;
-      if (oldest_lsn >= buf_flush_async_lsn)
-        buf_flush_async_lsn= 0;
+      buf_flush_async_lsn.try_clear_if_at_most(oldest_lsn);
       buf_pool.page_cleaner_set_idle(false);
       goto set_almost_idle;
     }
-    else if (UNIV_UNLIKELY(srv_shutdown_state > SRV_SHUTDOWN_INITIATED))
+    else if (UNIV_UNLIKELY(srv_shutdown_state >= SRV_SHUTDOWN_LAST_PHASE))
       break;
 
     const ulint dirty_blocks= UT_LIST_GET_LEN(buf_pool.flush_list);
@@ -2513,6 +3129,14 @@ static void buf_flush_page_cleaner() noexcept
     }
     else if (dirty_pct < srv_max_buf_pool_modified_pct)
     possibly_unemployed:
+      /* Snapshot-based; no coordination with concurrent lock-free
+      buf_flush_ahead() bumpers. A bumper that observed
+      page_cleaner_idle()==false earlier in this iteration took its
+      early return; flipping idle=true here leaves its target
+      unacknowledged until another wake path fires. Same premise as the
+      bumper's early return: under sustained redo-log pressure,
+      subsequent buf_flush_ahead() calls observe
+      page_cleaner_idle()==true and take the wake path. */
       if (!soft_lsn_limit && !af_needed_for_redo(oldest_lsn))
         goto set_idle;
 
@@ -2558,7 +3182,14 @@ static void buf_flush_page_cleaner() noexcept
              !buf_pool.need_LRU_eviction())
       goto check_oldest_and_set_idle;
     else
+    {
+      /* Page writes are only triggered by this thread, whether it is
+      for checkpoint or LRU eviction flushing. Wait for any pending
+      writes of an earlier batch to complete before starting an LRU
+      scan to improve the chances that some blocks are clean. */
+      os_aio_wait_until_no_pending_writes(false);
       mysql_mutex_lock(&buf_pool.mutex);
+    }
 
     n= srv_max_io_capacity;
     n= n >= n_flushed ? n - n_flushed : 0;
@@ -2569,18 +3200,7 @@ static void buf_flush_page_cleaner() noexcept
     goto LRU_flush;
   }
 
-  mysql_mutex_unlock(&buf_pool.flush_list_mutex);
-
-  if (srv_fast_shutdown != 2)
-  {
-    buf_dblwr.flush_buffered_writes();
-    mysql_mutex_lock(&buf_pool.flush_list_mutex);
-    buf_flush_wait_LRU_batch_end();
-    mysql_mutex_unlock(&buf_pool.flush_list_mutex);
-    os_aio_wait_until_no_pending_writes(false);
-  }
-
-  mysql_mutex_lock(&buf_pool.flush_list_mutex);
+  ut_ad(!buf_pool.n_flush());
   lsn_limit= buf_flush_sync_lsn;
   if (UNIV_UNLIKELY(lsn_limit != 0))
   {
@@ -2588,6 +3208,9 @@ static void buf_flush_page_cleaner() noexcept
     mysql_mutex_unlock(&buf_pool.flush_list_mutex);
     goto furious_flush;
   }
+  ut_ad(log_sys.get_lsn_approx() == log_sys.last_checkpoint_lsn +
+        SIZE_OF_FILE_CHECKPOINT + 8 * log_sys.is_encrypted() ||
+        srv_fast_shutdown == 2 || recv_sys.rpo || !srv_was_started);
   buf_page_cleaner_is_active= false;
   pthread_cond_broadcast(&buf_pool.done_flush_list);
   mysql_mutex_unlock(&buf_pool.flush_list_mutex);
@@ -2603,11 +3226,12 @@ ATTRIBUTE_COLD void buf_pool_t::LRU_warn() noexcept
 {
   mysql_mutex_assert_owner(&mutex);
   try_LRU_scan= false;
-  if (!LRU_warned.test_and_set(std::memory_order_acquire))
+  if (!LRU_warned)
   {
+    LRU_warned= true;
     sql_print_warning("InnoDB: Could not free any blocks in the buffer pool!"
                       " Consider increasing innodb_buffer_pool_size.");
-    buf_pool.print_flush_info();
+    print_flush_info();
   }
 }
 
@@ -2618,71 +3242,31 @@ ATTRIBUTE_COLD void buf_flush_page_cleaner_init() noexcept
   ut_ad(srv_operation <= SRV_OPERATION_EXPORT_RESTORED ||
         srv_operation == SRV_OPERATION_RESTORE ||
         srv_operation == SRV_OPERATION_RESTORE_EXPORT);
-  buf_flush_async_lsn= 0;
+  buf_flush_async_lsn.init();
   buf_flush_sync_lsn= 0;
   buf_page_cleaner_is_active= true;
   std::thread(buf_flush_page_cleaner).detach();
 }
 
-/** Flush the buffer pool on shutdown. */
-ATTRIBUTE_COLD void buf_flush_buffer_pool() noexcept
+/** Make a checkpoint. */
+ATTRIBUTE_COLD void log_make_checkpoint() noexcept
 {
-  ut_ad(!buf_page_cleaner_is_active);
-  ut_ad(!buf_flush_sync_lsn);
-
-  service_manager_extend_timeout(INNODB_EXTEND_TIMEOUT_INTERVAL,
-                                 "Waiting to flush the buffer pool");
-  os_aio_wait_until_no_pending_reads(false);
-
-  mysql_mutex_lock(&buf_pool.flush_list_mutex);
-
-  while (buf_pool.get_oldest_modification(0))
-  {
-    mysql_mutex_unlock(&buf_pool.flush_list_mutex);
-    buf_flush_list(srv_max_io_capacity);
-    os_aio_wait_until_no_pending_writes(false);
-    mysql_mutex_lock(&buf_pool.flush_list_mutex);
-    service_manager_extend_timeout(INNODB_EXTEND_TIMEOUT_INTERVAL,
-                                   "Waiting to flush " ULINTPF " pages",
-                                   UT_LIST_GET_LEN(buf_pool.flush_list));
-  }
-
-  mysql_mutex_unlock(&buf_pool.flush_list_mutex);
-  ut_ad(!os_aio_pending_reads());
+  buf_flush_sync_batch(0, true);
 }
 
-/** Synchronously flush dirty blocks during recv_sys_t::apply().
-NOTE: The calling thread is not allowed to hold any buffer page latches! */
-void buf_flush_sync_batch(lsn_t lsn) noexcept
+/** Wait for the persistent data to be written out.
+NOTE: The calling thread is not allowed to hold any buffer page latches!
+@param lsn        minimum checkpoint to wait for
+@param checkpoint whether an empty checkpoint needs to be written */
+ATTRIBUTE_COLD void buf_flush_sync_batch(lsn_t lsn, bool checkpoint) noexcept
 {
-  lsn= std::max(lsn, log_sys.get_lsn());
-  mysql_mutex_lock(&buf_pool.flush_list_mutex);
-  buf_flush_wait(lsn);
-  mysql_mutex_unlock(&buf_pool.flush_list_mutex);
-}
-
-/** Synchronously flush dirty blocks.
-NOTE: The calling thread is not allowed to hold any buffer page latches! */
-void buf_flush_sync() noexcept
-{
-  if (recv_recovery_is_on())
-    recv_sys.apply(true);
-
   thd_wait_begin(nullptr, THD_WAIT_DISKIO);
   tpool::tpool_wait_begin();
+  log_sys.latch.wr_lock();
+  lsn= std::max(lsn, log_sys.get_lsn());
   mysql_mutex_lock(&buf_pool.flush_list_mutex);
-  for (;;)
-  {
-    const lsn_t lsn= log_sys.get_lsn();
-    buf_flush_wait(lsn);
-    /* Wait for the page cleaner to be idle (for log resizing at startup) */
-    while (buf_flush_sync_lsn)
-      my_cond_wait(&buf_pool.done_flush_list,
-                   &buf_pool.flush_list_mutex.m_mutex);
-    if (lsn == log_sys.get_lsn())
-      break;
-  }
-
+  buf_flush_wait(lsn, checkpoint);
+  log_sys.latch.wr_unlock();
   mysql_mutex_unlock(&buf_pool.flush_list_mutex);
   tpool::tpool_wait_end();
   thd_wait_end(nullptr);
@@ -2703,7 +3287,7 @@ ATTRIBUTE_COLD void buf_pool_t::print_flush_info() const noexcept
     "-------------------",
     lru_size, free_size, dirty_size, dirty_pct);
 
-  lsn_t lsn= log_sys.get_lsn();
+  lsn_t lsn= log_get_lsn();
   lsn_t clsn= log_sys.last_checkpoint_lsn;
   sql_print_information("InnoDB: LSN flush parameters\n"
     "-------------------\n"

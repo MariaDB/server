@@ -491,11 +491,6 @@ select encrypt();
 select encrypt(1, 2, 3);
 
 -- error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
-select des_encrypt("p1", "p2", "not expected");
--- error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
-select des_decrypt("p1", "p2", "not expected");
-
--- error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
 select elt();
 -- error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
 select elt(1);
@@ -1105,7 +1100,7 @@ SELECT 1 AS a UNION SELECT a FROM t1 GROUP BY a ORDER BY GROUP_CONCAT(a);
 SELECT 1 AS a UNION SELECT a FROM t1 GROUP BY a ORDER BY GROUP_CONCAT(a ORDER BY a);
 DROP TABLE t1;
 
---echo # UNION with a parenthesed term
+--echo # UNION with a parenthesized term
 CREATE TABLE t1 (a INT);
 INSERT INTO t1 VALUES (10),(20),(30);
 
@@ -1135,7 +1130,7 @@ SELECT 1 AS a UNION (SELECT a FROM t1 GROUP BY a WITH ROLLUP ORDER BY GROUP_CONC
 SELECT 1 AS a UNION (SELECT a FROM t1 GROUP BY a WITH ROLLUP ORDER BY GROUP_CONCAT(a ORDER BY a));
 DROP TABLE t1;
 
---echo # UNION with a non-parethesized term with ROLLUP
+--echo # UNION with a non-parenthesized term with ROLLUP
 
 --echo # This will change after: MDEV-10120 Wrong result of UNION .. ORDER BY GROUP_CONCAT()
 --echo # Currently we're testing the parser only
@@ -2064,6 +2059,136 @@ DELIMITER ;$$
 
 --disable_prepare_warnings
 
---echo #
 --echo # End of 10.6 tests
+
 --echo #
+--echo # MDEV-39654 schema-qualified unquoted table name starting with digit fails to parse
+--echo #
+
+create table 1a (1b int);
+create table `select` (1c int);
+
+select 1b from test.1a;
+select select.1c from test.select;
+
+drop table 1a, `select`;
+
+--echo #
+--echo # MDEV-37167 Nested BEGINs (4600+) cause a segmentation fault
+--echo #
+
+# Each nested BEGIN adds one sp_pcontext. Freeing them used to recurse once
+# per nesting level and overran the thread stack. Building the run-time frame
+# still recurses, but checks the stack now, and the depth where it gives up
+# follows thread_stack, so the invoking statements accept either outcome.
+
+--echo #
+--echo # Unclosed BEGINs
+--echo #
+--disable_query_log
+--error ER_PARSE_ERROR
+--eval CREATE PROCEDURE p1() $(repeat("BEGIN ", 6000))
+--enable_query_log
+
+--echo #
+--echo # Well-formed deep routine
+--echo #
+--disable_query_log
+--eval CREATE PROCEDURE p2() $(repeat("BEGIN ", 6000)) $(repeat("END; ", 5999)) END
+--enable_query_log
+DROP PROCEDURE p2;
+
+--echo #
+--echo # Same, with variables, so the contexts are not empty
+--echo #
+--disable_query_log
+--eval CREATE PROCEDURE p3() $(repeat("BEGIN DECLARE v INT DEFAULT 1; ", 2000)) $(repeat("END; ", 1999)) END
+--enable_query_log
+DROP PROCEDURE p3;
+
+--echo #
+--echo # A deep FUNCTION tears down the same way
+--echo #
+--disable_query_log
+--eval CREATE FUNCTION f1() RETURNS INT $(repeat("BEGIN ", 6000)) RETURN 1; $(repeat("END; ", 5999)) END
+--enable_query_log
+DROP FUNCTION f1;
+
+--echo #
+--echo # Invoking a deep routine must not crash. It is rejected with
+--echo # ER_STACK_OVERRUN_NEED_MORE when the frame does not fit the thread
+--echo # stack, which depends on the build, so both outcomes are accepted.
+--echo #
+--disable_query_log
+--eval CREATE PROCEDURE p4() $(repeat("BEGIN ", 6000)) $(repeat("END; ", 5999)) END
+--enable_query_log
+--error 0,ER_STACK_OVERRUN_NEED_MORE
+CALL p4();
+DROP PROCEDURE p4;
+
+--echo #
+--echo # Nested scopes must still resolve correctly
+--echo #
+DELIMITER $$;
+CREATE PROCEDURE p5()
+BEGIN
+  DECLARE a INT DEFAULT 1;
+  BEGIN
+    DECLARE b INT DEFAULT 2;
+    BEGIN
+      DECLARE c INT DEFAULT 3;
+      SELECT a + b + c AS total;
+    END;
+  END;
+END$$
+DELIMITER ;$$
+CALL p5();
+DROP PROCEDURE p5;
+
+SELECT 'Server is alive' AS state;
+
+--echo # End of 10.11 tests
+
+--echo #
+--echo # Start of 11.7 tests
+--echo #
+
+--echo #
+--echo # MDEV-35229 NOCOPY has become reserved word bringing wide incompatibility
+--echo #
+
+--let $keyword=nocopy
+--source include/keyword_non_reserved.inc
+
+# Statements like "CREATE FUNCTION nocopy" and "SELECT nocopy()" below
+# erroneously prints a warning:
+#   This function 'nocopy' has the same name as a native function
+# Though it's not really a function, it's just a keyword.
+
+--enable_prepare_warnings
+CREATE FUNCTION nocopy (nocopy INT) RETURNS INT RETURN nocopy;
+--disable_view_protocol
+SELECT nocopy(1);
+--enable_view_protocol
+DROP FUNCTION nocopy;
+--disable_prepare_warnings
+
+CREATE PROCEDURE nocopy (nocopy INT) SELECT nocopy;
+CALL nocopy(1);
+DROP PROCEDURE nocopy;
+
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE nocopy INT DEFAULT 1;
+nocopy:
+  WHILE 1 DO
+    BEGIN
+      SELECT nocopy;
+      LEAVE nocopy;
+    END;
+  END WHILE;
+END;
+$$
+DELIMITER ;$$
+
+--echo # End of 11.7 tests

@@ -24,15 +24,13 @@
   classes to use when handling where clause
 */
 
-#ifdef USE_PRAGMA_INTERFACE
-#pragma interface			/* gcc class implementation */
-#endif
-
 #include "procedure.h"
 #include "sql_array.h"                        /* Array */
 #include "records.h"                          /* READ_RECORD */
 #include "opt_range.h"                /* SQL_SELECT, QUICK_SELECT_I */
 #include "filesort.h"
+#include "sql_delete.h"
+#include "sql_update.h"
 
 #include "cset_narrowing.h"
 
@@ -62,7 +60,7 @@ typedef struct keyuse_t {
     !NULL - This KEYUSE was created from an equality that was wrapped into
             an Item_func_trig_cond. This means the equality (and validity of 
             this KEYUSE element) can be turned on and off. The on/off state 
-            is indicted by the pointed value:
+            is indicated by the pointed value:
               *cond_guard == TRUE <=> equality condition is on
               *cond_guard == FALSE <=> equality condition is off
 
@@ -193,12 +191,251 @@ typedef struct st_table_ref
 
 
 /*
-  The structs which holds the join connections and join states
+  The order of the values below is significant; it is used as the index
+  into join_type_str[] in sql_select.cc to produce the EXPLAIN "type"
+  column.  Keep additions at the end and update join_type_str[] in
+  parallel.
 */
-enum join_type { JT_UNKNOWN,JT_SYSTEM,JT_CONST,JT_EQ_REF,JT_REF,JT_MAYBE_REF,
-		 JT_ALL, JT_RANGE, JT_NEXT, JT_FT, JT_REF_OR_NULL,
-		 JT_UNIQUE_SUBQUERY, JT_INDEX_SUBQUERY, JT_INDEX_MERGE,
-                 JT_HASH, JT_HASH_RANGE, JT_HASH_NEXT, JT_HASH_INDEX_MERGE};
+enum join_type
+{
+  /*
+    Placeholder for an access method that has not been chosen yet.
+    Its value is 0 and it is the initial state of every JOIN_TAB and
+    POSITION.  Optimization must replace it with a real access
+    method; the server aborts if a JOIN_TAB still has this type when
+    the plan is finalized.
+  */
+  JT_UNKNOWN,
+
+  /*
+    The table is known to contain at most one row, for example an
+    empty table or a one row table whose storage engine reports exact
+    row count statistics.  The row is read once and kept in the record
+    buffer for the rest of the query, the remaining conditions treat
+    its columns as constants, and the table becomes part of the
+    constant prefix of the join order, so the join order search only
+    covers the remaining tables.
+
+    Shown as "system" in EXPLAIN.
+  */
+  JT_SYSTEM,
+
+  /*
+    The table yields at most one row, read through a unique index
+    whose key parts are all bound by equalities to constants or to
+    columns of other const tables.  The unique constraint guarantees
+    at most one match, so the optimizer promotes the table to a
+    const table and fetches the row once during optimization with a
+    single exact key lookup.  As with JT_SYSTEM the table becomes
+    part of the constant prefix of the join order.  Outer joins and
+    table elimination also use this type for inner tables known to
+    contribute at most one row, possibly NULL complemented.
+
+    Shown as "const" in EXPLAIN.
+  */
+  JT_CONST,
+
+  /*
+    Unique index lookup returning at most one row per row combination
+    of the earlier tables in the join order.  The lookup key is built
+    from constants and from columns of earlier tables in the order.
+    Every key part of the unique index must be matched, and the lookup
+    must never search for NULL, since the unique constraint does not
+    apply to NULL entries; that holds when no key part is nullable, or
+    when each equality either has a right hand side that cannot be
+    NULL or rejects NULL (as = does and <=> does not).  Execution
+    caches the most recently read row and skips the lookup when
+    consecutive key values are identical.  The lookup into a
+    materialized semijoin temp table also uses this type.
+
+    Shown as "eq_ref" in EXPLAIN.
+  */
+  JT_EQ_REF,
+
+  /*
+    Index lookup that may match more than one row, used when the
+    bound key parts do not guarantee a unique match; that is, the
+    index is not unique, only a prefix of its key parts is bound, or
+    the index is unique but the lookup may search for NULL in a
+    nullable key part.  The first key part must always be bound.
+
+    Shown as "ref" in EXPLAIN.
+  */
+  JT_REF,
+
+  /*
+    Legacy value that the current code never assigns.  It stays in
+    the enum so that the values after it keep their indices into
+    join_type_str[].  The server aborts on a JOIN_TAB with this
+    type, as for JT_UNKNOWN.
+  */
+  JT_MAYBE_REF,
+
+  /*
+    Sequential full table scan, chosen when no usable index access
+    exists or when scanning costs less than the indexed
+    alternatives.  At execution this type is also used for range and
+    index merge access; the JOIN_TAB keeps JT_ALL, the attached
+    quick select supplies the actual access method, and the EXPLAIN
+    type is derived from the quick select.  A "Range checked for
+    each record" plan also runs under this type, deciding for each
+    row combination of the earlier tables whether to use a quick
+    select or a full scan.
+
+    Shown as "ALL" in EXPLAIN.
+  */
+  JT_ALL,
+
+  /*
+    Reads a set of ranges from one index through a quick select.
+    During join order search, the chosen POSITION records this type
+    when a range quick select wins the cost comparison, but the
+    executed JOIN_TAB normally keeps JT_ALL with the quick select
+    attached, and the EXPLAIN type is derived from the quick select
+    (group min max plans also display as "range").  A JOIN_TAB gets
+    this type directly when a ref access bound to constants is
+    replaced by a quick select using more key parts of the same
+    index, or when a quick select is chosen to return rows in ORDER
+    BY order.
+
+    Shown as "range" in EXPLAIN.
+  */
+  JT_RANGE,
+
+  /*
+    Full index scan, reading every index entry in order.  Replaces a
+    full table scan when a covering index can supply all columns the
+    query needs, so only the index is read.  Also chosen under old
+    style FORCE INDEX hint when no index lookup is usable and a
+    covering index exists, and for reading rows in index order to
+    satisfy ORDER BY, forward or in reverse.  The new style INDEX
+    and JOIN_INDEX hints have the same effect here as FORCE INDEX.
+
+    Shown as "index" in EXPLAIN.
+  */
+  JT_NEXT,
+
+  /*
+    Full text MATCH ... AGAINST access through a FULLTEXT index.
+    Fulltext predicates produce KEYUSE entries marked with the
+    special key part number FT_KEYPART.  The fulltext engine runs
+    the search once before the join starts and returns an FT_INFO
+    handle over the matching rows; execution then fetches those rows
+    from the handle one at a time.
+
+    Shown as "fulltext" in EXPLAIN.
+  */
+  JT_FT,
+
+  /*
+    A variant of JT_REF that also fetches the rows where the key
+    column is NULL.  Chosen for predicates of the form
+      t.key = expr OR t.key IS NULL
+    on a nullable column.  Such predicates appear not only in user
+    queries, but also in the IN to EXISTS subquery rewrite when on the
+    "IS NULL" branch when a NULL subquery result must be distinguished
+    from FALSE.  Execution first reads the rows matching the key
+    value, then repeats the lookup with the NULL key.
+
+    Shown as "ref_or_null" in EXPLAIN.
+  */
+  JT_REF_OR_NULL,
+
+  /*
+    Replacement of the whole join of an IN subquery by a direct
+    unique index lookup.  Applies when the subquery still runs
+    through the IN to EXISTS rewrite (neither converted to a
+    semijoin nor materialized); consists of a single table with no
+    GROUP BY, ORDER BY, HAVING, or UNION; and the unique lookup key
+    is the IN predicate's left expression.  Each evaluation of the
+    IN predicate then performs one exact index lookup instead of
+    executing the subquery as a join.
+
+    Shown as "unique_subquery" in EXPLAIN.
+  */
+  JT_UNIQUE_SUBQUERY,
+
+  /*
+    Like JT_UNIQUE_SUBQUERY but for a lookup that can match several
+    rows, replacing a JT_REF access, or a JT_REF_OR_NULL access when
+    the rewrite added a HAVING condition for NULL handling.  Each
+    evaluation of the IN predicate reads the matching rows in turn
+    and stops at the first one that satisfies the remaining
+    conditions, since IN only needs to know whether a match exists;
+    the JT_REF_OR_NULL form then repeats the lookup with the NULL
+    key.
+
+    Shown as "index_subquery" in EXPLAIN.
+  */
+  JT_INDEX_SUBQUERY,
+
+  /*
+    Index merge, combining the results of several index scans.
+    QUICK_INDEX_MERGE_SELECT computes a union of range scans and
+    QUICK_INDEX_INTERSECT_SELECT an intersection, both sorting the
+    collected rowids to remove duplicates; QUICK_ROR_UNION_SELECT
+    and QUICK_ROR_INTERSECT_SELECT combine scans that return rowids
+    in rowid order and need no sorting step.  As with JT_RANGE the
+    execution JOIN_TAB keeps JT_ALL with the quick select attached,
+    and the EXPLAIN type is derived from the quick select.
+
+    Shown as "index_merge" in EXPLAIN.
+  */
+  JT_INDEX_MERGE,
+
+  /*
+    Block Nested Loop Hash (BNLH) join.  Row combinations of the
+    earlier tables accumulate in the join buffer, a hash table over
+    the join key is built inside the buffer, and the joined table is
+    scanned once per buffer refill with every scanned row looked up
+    in the hash.  Chosen when no index lookup on the table is usable
+    but an equality connects it to earlier tables; requires the
+    join_cache_hashed optimizer switch and join_cache_level 3 or
+    higher (the default level is 2, which leaves hash join off).  A
+    ref or eq_ref access executed through a hashed join buffer also
+    runs under this type.
+
+    Shown as "hash_ALL" in EXPLAIN.
+  */
+  JT_HASH,
+
+  /*
+    JT_HASH where the scan of the joined table runs through a range
+    quick select instead of a full scan, so only rows inside the
+    ranges are fetched and looked up in the hash of buffered rows.
+    Appears only in EXPLAIN output, derived from a JT_HASH table
+    whose attached quick select is a range scan; never the type of a
+    JOIN_TAB.
+
+    Shown as "hash_range" in EXPLAIN.
+  */
+  JT_HASH_RANGE,
+
+  /*
+    JT_HASH where the joined table is read through a covering index
+    instead of a full table scan, with every row from the index
+    looked up in the hash of buffered rows.  The promotion from
+    JT_HASH follows the same rule as the one from JT_ALL to JT_NEXT;
+    a covering index supplies all columns the query needs from the
+    table.
+
+    Shown as "hash_index" in EXPLAIN.
+  */
+  JT_HASH_NEXT,
+
+  /*
+    JT_HASH where the scan of the joined table runs through an index
+    merge quick select.  Appears only in EXPLAIN output, derived
+    from a JT_HASH table whose attached quick select is an index
+    merge; never the type of a JOIN_TAB.  The combination arises
+    when OR conditions narrow the scan of the joined table while the
+    equality joining it to the buffered rows goes through the hash,
+    as in the LEFT JOIN examples in join_cache.test.
+
+    Shown as "hash_index_merge" in EXPLAIN.
+  */
+  JT_HASH_INDEX_MERGE
+};
 
 class JOIN;
 
@@ -286,7 +523,7 @@ typedef struct st_join_table {
   st_join_table *first_inner;   /**< first inner table for including outerjoin */
   bool           found;         /**< true after all matches or null complement */
   bool           not_null_compl;/**< true before null complement is added      */
-  st_join_table *last_inner;    /**< last table table for embedding outer join */
+  st_join_table *last_inner;    /**< last table for embedding outer join */
   st_join_table *first_upper;  /**< first inner table for embedding outer join */
   st_join_table *first_unmatched; /**< used for optimization purposes only     */
 
@@ -313,11 +550,6 @@ typedef struct st_join_table {
   Table_access_tracker *jbuf_tracker;
   Time_and_counter_tracker *jbuf_unpack_tracker;
   Counter_tracker  *jbuf_loops_tracker;
-  /* 
-    Bitmap of TAB_INFO_* bits that encodes special line for EXPLAIN 'Extra'
-    column, or 0 if there is no info.
-  */
-  uint          packed_info;
 
   //  READ_RECORD::Setup_func materialize_table;
   READ_RECORD::Setup_func read_first_record;
@@ -330,7 +562,6 @@ typedef struct st_join_table {
   */  
   READ_RECORD::Setup_func save_read_first_record;/* to save read_first_record */
   READ_RECORD::Read_func save_read_record;/* to save read_record.read_record */
-  double	worst_seeks;
   key_map	const_keys;			/**< Keys with constant part */
   key_map	checked_keys;			/**< Keys checked in find_best */
   key_map	needed_reg;
@@ -350,9 +581,22 @@ typedef struct st_join_table {
   */
   double        read_time;
   
+  /* Copy of POSITION::records_init, set by get_best_combination() */
+  double        records_init;
+
   /* Copy of POSITION::records_read, set by get_best_combination() */
   double        records_read;
-  
+
+  /* Copy of POSITION::records_out, set by get_best_combination() */
+  double        records_out;
+
+  /*
+    Copy of POSITION::read_time, set by get_best_combination(). The cost of
+    accessing the table in course of the join execution.
+  */
+  double        join_read_time;
+  double        join_loops;
+
   /* The selectivity of the conditions that can be pushed to the table */ 
   double        cond_selectivity;  
   
@@ -361,7 +605,37 @@ typedef struct st_join_table {
     
   double        partial_join_cardinality;
 
-  table_map	dependent,key_dependent;
+  /* set by estimate_scan_time() */
+  double        cached_scan_and_compare_time;
+  ALL_READ_COST cached_scan_and_compare_cost;
+
+  /* Used with force_index_join */
+  ALL_READ_COST cached_forced_index_cost;
+  /*
+    dependent is the table that must be read before the current one
+    Used for example with STRAIGHT_JOIN or outer joins
+  */
+  table_map	dependent;
+  /*
+    Normally `key_dependent` is the same as `dependent` but may also include
+    tables that are used to compare with a key field in a simple expression
+    (see add_key_field()).
+    It is only used to prune searches in best_extension_by_limited_search()
+  */
+  table_map     key_dependent;
+
+  /*
+    Bitmap of TAB_INFO_* bits that encodes special line for EXPLAIN 'Extra'
+    column, or 0 if there is no info.
+  */
+  uint          packed_info;
+  /*
+    This is set for embedded sub queries.  It contains the table map of
+    the outer expression, like 'A' in the following expression:
+    WHERE A in (SELECT ....)
+  */
+  table_map     embedded_dependent;
+
   /*
      1 - use quick select
      2 - use "Range checked for each record"
@@ -374,17 +648,21 @@ typedef struct st_join_table {
   uint          index;
   uint		status;				///< Save status for cache
   uint		used_fields;
+  uint          cached_covering_key;            // Set by estimate_scan_time()
   ulong         used_fieldlength;
   ulong         max_used_fieldlength;
   uint          used_blobs;
   uint          used_null_fields;
   uint          used_uneven_bit_fields;
-  enum join_type type;
+  uint          cached_forced_index;
+  enum join_type type, cached_forced_index_type;
   /* If first key part is used for any key in 'key_dependent' */
   bool          key_start_dependent;
   bool          cached_eq_ref_table,eq_ref_table;
   bool          shortcut_for_distinct;
   bool          sorted;
+  bool          cached_pfs_batch_update;
+
   /* 
     If it's not 0 the number stored this field indicates that the index
     scan has been chosen to access the table data and we expect to scan 
@@ -499,8 +777,6 @@ typedef struct st_join_table {
     @see JOIN::make_aggr_tables_info()
   */
   List<Item> *fields;
-  /** List of all expressions in the select list */
-  List<Item> *all_fields;
   /*
     Pointer to the ref array slice which to switch to before sending
     records. Valid only for tmp tables.
@@ -512,6 +788,13 @@ typedef struct st_join_table {
 
   /** HAVING condition for checking prior saving a record into tmp table*/
   Item *having;
+
+  /**
+    Ordering to be produced when doing full index scan.
+    Important for vector indexes, set by test_if_skip_sort_order() when it
+    decides to use full index to produce rows in order.
+  */
+  ORDER *full_index_scan_order;
 
   /** TRUE <=> remove duplicates on this table. */
   bool distinct;
@@ -544,10 +827,11 @@ typedef struct st_join_table {
   Range_rowid_filter_cost_info *range_rowid_filter_info;
   /* Rowid filter to be used when joining this join table */
   Rowid_filter *rowid_filter;
-  /* Becomes true just after the used range filter has been built / filled */
-  bool is_rowid_filter_built;
+  /* True if the plan requires a rowid filter and it's not built yet */
+  bool need_to_build_rowid_filter;
 
-  bool build_range_rowid_filter_if_needed();
+  bool build_range_rowid_filter();
+  void clear_range_rowid_filter();
 
   void cleanup();
   inline bool is_using_loose_index_scan()
@@ -659,11 +943,11 @@ typedef struct st_join_table {
   {
     return (is_hash_join_key_no(key) ? hj_key : table->key_info+key);
   }
-  double scan_time();
-  ha_rows get_examined_rows();
+  void estimate_scan_time();
+  double get_examined_rows();
   bool preread_init();
 
-  bool pfs_batch_update(JOIN *join);
+  bool pfs_batch_update();
 
   bool is_sjm_nest() { return MY_TEST(bush_children); }
   
@@ -754,6 +1038,12 @@ public:
 
   virtual void mark_used() = 0;
 
+  /*
+     Returns TRUE if the strategy is disabled by either optimizer switch
+     setting or an optimizer hint
+  */
+  virtual bool is_disabled() const { return false; }
+
   virtual ~Semi_join_strategy_picker() = default;
 };
 
@@ -774,12 +1064,15 @@ class Duplicate_weedout_picker : public Semi_join_strategy_picker
   table_map dupsweedout_tables;
   
   bool is_used;
+
+  bool disabled; // See comment for Semi_join_strategy_picker::is_disabled()
 public:
   void set_empty() override
   {
     dupsweedout_tables= 0;
     first_dupsweedout_table= MAX_TABLES;
     is_used= FALSE;
+    disabled= FALSE;
   }
   void set_from_prev(POSITION *prev) override;
   
@@ -790,10 +1083,13 @@ public:
                  double *record_count,
                  double *read_time,
                  table_map *handled_fanout,
-                 sj_strategy_enum *stratey,
+                 sj_strategy_enum *strategy,
                  POSITION *loose_scan_pos) override;
 
   void mark_used() override { is_used= TRUE; }
+
+  bool is_disabled() const override { return disabled; }
+
   friend void fix_semijoin_strategies_for_picked_join_order(JOIN *join);
 };
 
@@ -948,12 +1244,40 @@ public:
   /* The table that's put into join order */
   JOIN_TAB *table;
 
+  /* number of rows that will be read from the table */
+  double records_init;
+
   /*
-    The "fanout": number of output rows that will be produced (after
-    pushed down selection condition is applied) per each row combination of
-    previous tables.
+    Number of expected rows before applying the full WHERE clause. This
+    includes rowid filter and table->cond_selectivity if
+    use_cond_selectivity > 1. See matching_candidates_in_table().
+    Should normally not be used.
   */
   double records_read;
+
+  /*
+    The number of rows after applying the WHERE clause.
+
+    Same as the "fanout": number of output rows that will be produced (after
+    pushed down selection condition is applied) per each row combination of
+    previous tables.
+
+    In best_access_path() it is set to the minimum number of accepted rows
+    for any possible access method or filter:
+
+    records_out takes into account table->cond_selectivity, the WHERE clause
+    related to this table calculated in calculate_cond_selectivity_for_table(),
+    and the used rowid filter.
+
+    After best_access_path() records_out it does not yet take into
+    account the part of the WHERE clause involving preceding tables.
+    records_out is updated in best_extension_by_limited_search() to take these
+    tables into account by calling table_after_join_selectivity().
+  */
+  double records_out;
+
+  /* Values from prev_record_reads call for EQ_REF table*/
+  double identical_keys;
 
   /* The selectivity of the pushed down conditions */
   double cond_selectivity;
@@ -961,11 +1285,17 @@ public:
   /* 
     Cost accessing the table in course of the entire complete join execution,
     i.e. cost of one access method use (e.g. 'range' or 'ref' scan ) times 
-    number the access method will be invoked.
+    number the access method will be invoked and checking the WHERE clause.
   */
   double read_time;
 
+  /* record combinations before this table */
+  double loops;
+
   double    prefix_record_count;
+
+  /* Cost for the join prefix */
+  double prefix_cost;
 
   /*
     NULL  -  'index' or 'range' or 'index_merge' or 'ALL' access is used.
@@ -1010,9 +1340,7 @@ public:
   LooseScan_picker          loosescan_picker;
   Sj_materialization_picker sjmat_picker;
 
-  /* Cumulative cost and record count for the join prefix */
-  Cost_estimate prefix_cost;
-
+  ulonglong refills;
   /*
     Current optimization state: Semi-join strategy to be used for this
     and preceding join tables.
@@ -1029,18 +1357,21 @@ public:
 
   /* Type of join (EQ_REF, REF etc) */
   enum join_type type;
+
   /*
     Valid only after fix_semijoin_strategies_for_picked_join_order() call:
     if sj_strategy!=SJ_OPT_NONE, this is the number of subsequent tables that
     are covered by the specified semi-join strategy
   */
   uint n_sj_tables;
-
+  uint forced_index;                    // If force_index() is used
   /*
     TRUE <=> join buffering will be used. At the moment this is based on
     *very* imprecise guesses made in best_access_path().
   */
   bool use_join_buffer;
+  /* True if we can use join_buffer together with firstmatch */
+  bool firstmatch_with_join_buf;
   POSITION();
 };
 
@@ -1059,8 +1390,30 @@ typedef struct st_rollup
 class JOIN_TAB_RANGE: public Sql_alloc
 {
 public:
-  JOIN_TAB *start;
-  JOIN_TAB *end;
+  // Points to the first JOIN_TAB in this range.
+  JOIN_TAB *start{nullptr};
+
+  /*
+    end should point one after the last.  For example, if we have
+    two JOIN_TABs in this range, then start and end will look like
+    this:
+
+      +---------------+---------------+
+      | JOIN_TAB jt_1 | JOIN_TAB jt_2 |
+      +---------------+---------------+
+       ^               ^               ^
+       |               |               |
+       start           start+1         end
+                       end-1
+
+  */
+  JOIN_TAB *end{nullptr};
+
+  /*
+    Create a new JOIN_TAB_RANGE containing `count` JOIN_TABs
+    laid out linearly in memory.
+  */
+  static JOIN_TAB_RANGE *create(THD *thd, uint count);
 };
 
 class Pushdown_query;
@@ -1071,7 +1424,7 @@ class Pushdown_query;
 
   @details
     The result records are obtained on the put_record() call.
-    The aggrgation process is determined by the write_func, it could be:
+    The aggregation process is determined by the write_func, it could be:
       end_write          Simply store all records in tmp table.
       end_write_group    Perform grouping using join->group_fields,
                          records are expected to be sorted.
@@ -1200,7 +1553,7 @@ public:
   */
   TABLE    **table;
   /**
-    The table which has an index that allows to produce the requried ordering.
+    The table which has an index that allows to produce the required ordering.
     A special value of 0x1 means that the ordering will be produced by
     passing 1st non-const table to filesort(). NULL means no such table exists.
   */
@@ -1254,7 +1607,6 @@ public:
      group_list)
   */
   bool	   group;
-  bool     need_distinct;
 
   /**
     Indicates that grouping will be performed on the result set during
@@ -1273,10 +1625,17 @@ public:
          setup_end_select_func
   */
   bool     sort_and_group; 
-  bool     first_record,full_join, no_field_update;
+  bool     first_record,full_join;
   bool     hash_join;
   bool	   do_send_rows;
   table_map const_table_map;
+
+  /*
+    Tables one is allowed to use in choose_plan(). Either all or
+    set to a map of the tables in the materialized semi-join nest
+  */
+  table_map allowed_tables;
+
   /** 
     Bitmap of semijoin tables that the current partial plan decided
     to materialize and access by lookups
@@ -1300,14 +1659,16 @@ public:
      make_join_statistics)
   */
   table_map outer_join;
-  /* Bitmap of tables used in the select list items */
-  table_map select_list_used_tables;
   /* Tables that has HA_NON_COMPARABLE_ROWID (does not support rowid) set */
   table_map not_usable_rowid_map;
-  ha_rows  send_records,found_records,join_examined_rows, accepted_rows;
+  /* Tables that have a possiblity to use EQ_ref */
+  table_map eq_ref_tables;
+
+  table_map allowed_top_level_tables;
+  ha_rows  send_records,found_records, accepted_rows;
 
   /*
-    LIMIT for the JOIN operation. When not using aggregation or DISITNCT, this 
+    LIMIT for the JOIN operation. When not using aggregation or DISTINCT, this
     is the same as select's LIMIT clause specifies.
     Note that this doesn't take sql_calc_found_rows into account.
   */
@@ -1336,10 +1697,11 @@ public:
 
   /* Finally picked QEP. This is result of join optimization */
   POSITION *best_positions;
+  POSITION *sort_positions;    /* Temporary space used by greedy_search */
+  POSITION *next_sort_position; /* Next free space in sort_positions */
 
   Pushdown_query *pushdown_query;
-  JOIN_TAB *original_join_tab;
-  uint	   original_table_count;
+  uint	   sort_space;
 
 /******* Join optimization state members start *******/
   /*
@@ -1366,12 +1728,21 @@ public:
   */
   table_map cur_sj_inner_tables;
 
+  /* A copy of thd->variables.optimizer_prune_level */
+  uint prune_level;
+  /*
+    If true, do extra heuristic pruning (enabled based on
+    optimizer_extra_pruning_depth)
+  */
+  bool extra_heuristic_pruning;
 #ifndef DBUG_OFF
   void dbug_verify_sj_inner_tables(uint n_positions) const;
   int dbug_join_tab_array_size;
 #endif
 
-  /* We also maintain a stack of join optimization states in * join->positions[] */
+  /*
+    We also maintain a stack of join optimization states in join->positions[]
+  */
 /******* Join optimization state members end *******/
 
   /*
@@ -1389,7 +1760,7 @@ public:
   double   best_read;
   /*
     Estimated result rows (fanout) of the join operation. If this is a subquery
-    that is reexecuted multiple times, this value includes the estiamted # of
+    that is reexecuted multiple times, this value includes the estimated # of
     reexecutions. This value is equal to the multiplication of all
     join->positions[i].records_read of a JOIN.
   */
@@ -1402,8 +1773,6 @@ public:
   List<Cached_item> group_fields, group_fields_cache;
   THD	   *thd;
   Item_sum  **sum_funcs, ***sum_funcs_end;
-  /** second copy of sumfuncs (for queries with 2 temporary tables */
-  Item_sum  **sum_funcs2, ***sum_funcs_end2;
   Procedure *procedure;
   Item	    *having;
   Item      *tmp_having; ///< To store having when processed temporary table
@@ -1441,12 +1810,6 @@ public:
     restore_no_rows_in_result() in ::reinit()
   */
   bool no_rows_in_result_called;
-
-  /**
-    This is set if SQL_CALC_ROWS was calculated by filesort()
-    and should be taken from the appropriate JOIN_TAB
-  */
-  bool filesort_found_rows;
 
   bool subq_exit_fl;
   
@@ -1494,7 +1857,7 @@ public:
 
   bool need_tmp; 
   bool hidden_group_fields;
-  /* TRUE if there was full cleunap of the JOIN */
+  /* TRUE if there was full cleanup of the JOIN */
   bool cleaned;
   DYNAMIC_ARRAY keyuse;
   Item::cond_result cond_value, having_value;
@@ -1503,6 +1866,8 @@ public:
     (set in make_join_statistics())
   */
   bool impossible_where; 
+
+  bool prepared;
 
   /*
     All fields used in the query processing.
@@ -1533,14 +1898,21 @@ public:
   ORDER *order, *group_list, *proc_param; //hold parameters of mysql_select
   COND *conds;                            // ---"---
   Item *conds_history;                    // store WHERE for explain
-  COND *outer_ref_cond;       ///<part of conds containing only outer references
-  COND *pseudo_bits_cond;     // part of conds containing special bita
+  /*
+    Condition to be checked once for every join execution, before reading any
+    non-const tables. (Do not confuse this with exec_const_cond which is
+    constant across all executions).  Normally, this is condition that refers
+    to outer tables only.
+    For degenerate joins that only have constant tables and semi-join nests,
+    this includes conditions with RAND_TABLE_BIT.
+  */
+  Item *outer_ref_cond;
   TABLE_LIST *tables_list;           ///<hold 'tables' parameter of mysql_select
   List<TABLE_LIST> *join_list;       ///< list of joined tables in reverse order
   COND_EQUAL *cond_equal;
   COND_EQUAL *having_equal;
   /*
-    Constant codition computed during optimization, but evaluated during
+    Constant condition computed during optimization, but evaluated during
     join execution. Typically expensive conditions that should not be
     evaluated at optimization time.
   */
@@ -1569,7 +1941,6 @@ public:
 
   const char *zero_result_cause; ///< not 0 if exec must return zero result
   
-  bool union_part; ///< this subselect is part of union 
 
   enum join_optimization_state { NOT_OPTIMIZED=0,
                                  OPTIMIZATION_IN_PROGRESS=1,
@@ -1598,8 +1969,6 @@ public:
   /* SJM nests that are executed with SJ-Materialization strategy */
   List<SJ_MATERIALIZATION_INFO> sjm_info_list;
 
-  /** TRUE <=> ref_pointer_array is set to items3. */
-  bool set_group_rpa;
   /** Exec time only: TRUE <=> current group has been sent */
   bool group_sent;
   /**
@@ -1623,6 +1992,13 @@ public:
     the optimize_cond() call in JOIN::optimize_inner() method.
   */
   bool is_orig_degenerated;
+
+  /*
+    DELETE and UPDATE may have an imitation JOIN, which is not NULL,
+    but has NULL join_tab. In such cases we may want to access
+    sql_cmd_dml::scanned_rows to choose optimization strategies.
+  */
+  Sql_cmd_dml *sql_cmd_dml;
 
   JOIN(THD *thd_arg, List<Item> &fields_arg, ulonglong select_options_arg,
        select_result *result_arg)
@@ -1655,25 +2031,24 @@ public:
   int optimize();
   int optimize_inner();
   int optimize_stage2();
+  int optimize_stage2_and_finish();
   bool build_explain();
   int reinit();
   int init_execution();
-  void exec();
-
-  void exec_inner();
+  int exec() __attribute__((warn_unused_result));
+  int exec_inner();
   bool prepare_result(List<Item> **columns_list);
   int destroy();
   void restore_tmp();
   bool alloc_func_list();
   bool flatten_subqueries();
   bool optimize_unflattened_subqueries();
-  bool optimize_constant_subqueries();
   bool make_range_rowid_filters();
   bool init_range_rowid_filters();
   bool make_sum_func_list(List<Item> &all_fields, List<Item> &send_fields,
 			  bool before_group_by);
 
-  /// Initialzes a slice, see comments for ref_ptrs above.
+  /// Initializes a slice, see comments for ref_ptrs above.
   Ref_ptr_array ref_ptr_array_slice(size_t slice_num)
   {
     size_t slice_sz= select_lex->ref_pointer_array.size() / 5U;
@@ -1699,7 +2074,7 @@ public:
     memcpy(dest, src, src_arr.size() * src_arr.element_size());
   }
 
-  /// Overwrites 'ref_ptrs' and remembers the the source as 'current'.
+  /// Overwrites 'ref_ptrs' and remembers the source as 'current'.
   void set_items_ref_array(Ref_ptr_array src_arr)
   {
     copy_ref_ptr_array(ref_ptrs, src_arr);
@@ -1725,12 +2100,27 @@ public:
   void cleanup(bool full);
   void clear(table_map *cleared_tables);
   void inline clear_sum_funcs();
+  bool need_empty_set_row(bool end_of_records,
+                          bool *empty_set_send_rollup_total) const
+  {
+    *empty_set_send_rollup_total=
+        end_of_records && !first_record && rollup.state != ROLLUP::STATE_NONE;
+    return (end_of_records && !first_record && !group &&
+            !group_optimized_away) ||
+           *empty_set_send_rollup_total;
+  }
   bool send_row_on_empty_set()
   {
-    return (do_send_rows && implicit_grouping && !group_optimized_away &&
+    return (do_send_rows &&
+            (select_lex->olap == ROLLUP_TYPE ||
+             (implicit_grouping && !group_optimized_away)) &&
             having_value != Item::COND_FALSE);
   }
-  bool empty_result() { return (zero_result_cause && !implicit_grouping); }
+  bool empty_result()
+  {
+    return (zero_result_cause && !implicit_grouping &&
+            select_lex->olap != ROLLUP_TYPE);
+  }
   bool change_result(select_result *new_result, select_result *old_result);
   bool is_top_level_join() const
   {
@@ -1745,7 +2135,6 @@ public:
   void drop_unused_derived_keys();
   bool get_best_combination();
   bool add_sorting_to_table(JOIN_TAB *tab, ORDER *order);
-  inline void eval_select_list_used_tables();
   /* 
     Return the table for which an index scan can be used to satisfy 
     the sort order needed by the ORDER BY/(implicit) GROUP BY clause 
@@ -1761,11 +2150,7 @@ public:
                            ulonglong curr_space,
                            ulonglong needed_space);
   void set_allowed_join_cache_types();
-  bool is_allowed_hash_join_access()
-  { 
-    return MY_TEST(allowed_join_cache_types & JOIN_CACHE_HASHED_BIT) &&
-           max_allowed_join_cache_level > JOIN_CACHE_HASHED_BIT;
-  }
+  bool is_allowed_hash_join_access(const TABLE *table);
   /*
     Check if we need to create a temporary table.
     This has to be done if all tables are not already read (const tables)
@@ -1821,6 +2206,12 @@ public:
   bool transform_in_predicates_into_in_subq(THD *thd);
 
   bool optimize_upper_rownum_func();
+  void calc_allowed_top_level_tables(SELECT_LEX *lex);
+  table_map get_allowed_nj_tables(uint idx);
+  bool propagate_dependencies(JOIN_TAB *stat);
+  void update_key_dependencies();
+  table_map *export_table_dependencies() const;
+  void restore_table_dependencies(table_map *orig_dep_array);
 
 private:
   /**
@@ -1856,11 +2247,11 @@ private:
   bool add_having_as_table_cond(JOIN_TAB *tab);
   bool make_aggr_tables_info();
   bool add_fields_for_current_rowid(JOIN_TAB *cur, List<Item> *fields);
-  void free_pushdown_handlers(List<TABLE_LIST>& join_list);
   void init_join_cache_and_keyread();
   bool prepare_sum_aggregators(THD *thd,Item_sum **func_ptr,
                                bool need_distinct);
   bool transform_in_predicates_into_equalities(THD *thd);
+  bool transform_date_conds_into_sargable();
   bool transform_all_conds_and_on_exprs(THD *thd,
                                         Item_transformer transformer);
   bool transform_all_conds_and_on_exprs_in_join_list(THD *thd,
@@ -1879,10 +2270,6 @@ JOIN_TAB *next_linear_tab(JOIN* join, JOIN_TAB* tab,
 
 JOIN_TAB *first_top_level_tab(JOIN *join, enum enum_with_const_tables with_const);
 JOIN_TAB *next_top_level_tab(JOIN *join, JOIN_TAB *tab);
-
-typedef struct st_select_check {
-  uint const_ref,reg_ref;
-} SELECT_CHECK;
 
 extern const char *join_type_str[];
 
@@ -2160,7 +2547,7 @@ int join_read_key2(THD *thd, struct st_join_table *tab, TABLE *table,
                    struct st_table_ref *table_ref);
 
 bool handle_select(THD *thd, LEX *lex, select_result *result,
-                   ulong setup_tables_done_option);
+                   ulonglong setup_tables_done_option);
 bool mysql_select(THD *thd, TABLE_LIST *tables, List<Item> &list,
                   COND *conds, uint og_num, ORDER *order, ORDER *group,
                   Item *having, ORDER *proc_param, ulonglong select_type, 
@@ -2169,6 +2556,20 @@ bool mysql_select(THD *thd, TABLE_LIST *tables, List<Item> &list,
 void free_underlaid_joins(THD *thd, SELECT_LEX *select);
 bool mysql_explain_union(THD *thd, SELECT_LEX_UNIT *unit,
                          select_result *result);
+
+COND *make_cond_for_table(THD *thd, Item *cond, table_map tables,
+                          table_map used_table,
+                          int join_tab_idx_arg,
+                          bool exclude_expensive_cond,
+                          bool retain_ref_cond);
+COND *make_cond_for_table_from_pred(THD *thd, Item *root_cond,
+                                    Item *cond,
+                                    table_map tables,
+                                    table_map used_table,
+                                    int join_tab_idx_arg,
+                                    bool exclude_expensive_cond,
+                                    bool retain_ref_cond,
+                                    bool is_top_and_level);
 
 /*
   General routine to change field->ptr of a NULL-terminated array of Field
@@ -2295,11 +2696,40 @@ public:
   */
   bool open();
 
+  /*
+    Set pre-allocated field count to real field count
+    This can be used when the real number of fields used fields
+    are less than what was estimated at init
+  */
+  void fix_field_count()
+  {
+    m_alloced_field_count= s->fields;
+  }
+
   void set_all_fields_to_null()
   {
     for (uint i= 0; i < s->fields; i++)
       field[i]->set_null();
   }
+
+  /*
+    Run the event handler for all fields in the table
+    in the range [start, end-1].
+  */
+  void expr_event_handler(THD *thd, expr_event_t event, uint start, uint end)
+  {
+    DBUG_ASSERT(start <= end);
+    DBUG_ASSERT(end <= s->fields);
+    for (uint i= start; i < end; i++)
+      field[i]->expr_event_handler(thd, event);
+  }
+
+  // Run the event handler for all fields in the table
+  void expr_event_handler(THD *thd, expr_event_t event)
+  {
+    expr_event_handler(thd, event, 0, s->fields);
+  }
+
   /**
     Set all fields from a compatible item list.
     The number of fields in "this" must be equal to the number
@@ -2336,6 +2766,27 @@ public:
   bool sp_find_field_by_name_or_error(uint *idx,
                                       const LEX_CSTRING &var_name,
                                       const LEX_CSTRING &field_name) const;
+
+  /**
+    Check if the Item list has a compatible structure with "this"
+    in terms of assignability.
+  */
+  bool check_assignability_from(const List<Item> &items,
+                                const char *spvar_name,
+                                const char *op) const;
+
+  /**
+    Check if the table has a compatible structure with "this"
+    in terms of assignability.
+  */
+  bool check_assignability_from(const TABLE &table,
+                                const char *spvar_name,
+                                const char *op) const;
+
+  bool sp_set_from_select_list(THD *thd, const List<Item> &items);
+
+  bool sp_save_in_vtable(THD *thd, Virtual_tmp_table *to) const;
+  bool sp_save_in_target_list(THD *thd, const List<sp_fetch_target> &to) const;
 };
 
 
@@ -2371,7 +2822,7 @@ create_virtual_tmp_table(THD *thd, List<Spvar_definition> &field_list)
     is enabled, we now enable "simulate_out_of_memory". This effectively
     makes table->init() fail on OOM inside multi_alloc_root().
     This is done to test that ~Virtual_tmp_table() called from the "delete"
-    below correcly handles OOM.
+    below correctly handles OOM.
   */
   DBUG_EXECUTE_IF("simulate_create_virtual_tmp_table_out_of_memory",
                   DBUG_SET("+d,simulate_out_of_memory"););
@@ -2425,7 +2876,7 @@ inline Item * or_items(THD *thd, Item* cond, Item *item)
 {
   return (cond ? (new (thd->mem_root) Item_cond_or(thd, cond, item)) : item);
 }
-bool choose_plan(JOIN *join, table_map join_tables);
+bool choose_plan(JOIN *join, table_map join_tables, TABLE_LIST *emb_sjm_nest);
 void optimize_wo_join_buffering(JOIN *join, uint first_tab, uint last_tab, 
                                 table_map last_remaining_tables, 
                                 bool first_alt, uint no_jbuf_before,
@@ -2497,11 +2948,135 @@ TABLE *create_tmp_table_for_schema(THD *thd, TMP_TABLE_PARAM *param,
                                    bool do_not_open, bool keep_row_order);
 
 void free_tmp_table(THD *thd, TABLE *entry);
+void free_derived_pushdown_handlers(List<TABLE_LIST>& join_list);
+
+/*
+  The row copying step of create_internal_tmp_table_from_heap(): copies
+  the data from a HEAP table to the Aria or MyISAM table that replaces it.
+
+  Callers that hold row positions of the in-memory table pass their own
+  copier that translates them into positions in the converted table, which
+  is only possible while both tables are open.
+*/
+class Tmp_table_row_copier
+{
+public:
+  virtual ~Tmp_table_row_copier() = default;
+  /*
+    Copy the rows stored in 'from' into 'to'. Runs inside the bulk insert
+    of 'to', which the on-disk tmp engine may serve with its indexes
+    disabled (@see ha_maria::start_bulk_insert()): the rows of 'from'
+    already satisfy every unique constraint of the table, so they need no
+    checking against each other.
+
+    @retval 0   all rows copied
+    @retval -1  failed, the error has been reported
+    @retval >0  failed with this handler error, which the caller reports
+  */
+  virtual int copy_rows(TABLE *from, TABLE *to)= 0;
+  /*
+    Write the pending record[0], which overflowed 'from' and is therefore
+    stored nowhere yet, into 'to'. Called after the bulk insert has ended,
+    so that the write is checked against the indexes of 'to' and a
+    duplicate of an already copied row is detected. Does nothing for a
+    copier that has to write the pending row within copy_rows().
+
+    @retval 0   written, or an ignored duplicate
+    @retval >0  failed with this handler error, which the caller reports
+  */
+  virtual int write_pending_row(TABLE *from, TABLE *to) { return 0; }
+  /* Set when the pending record[0] was an ignored duplicate */
+  bool duplicate_row_error= false;
+};
+
+
+/*
+  Copy the rows of a window function tmp table that is converted from HEAP to
+  the disk-based tmp engine, translating the row positions that the running
+  computation is built on.
+
+  The filesort result of a window sort is a sequence of row positions that
+  covers every row of the table exactly once (the sort is set up without a
+  limit, @see Window_funcs_sort::setup()) and it is the only place where the
+  positions are kept: the row scan and all frame cursors read rows through it.
+
+  When the sort was set up with a deferred filter (a HAVING clause deferred
+  to the final ORDER BY sort, @see Window_funcs_computation::setup()), the
+  sequence omits the rows the filter rejected and the conversion drops them:
+  every later reader of the table applies the same filter, either directly
+  or by reading the table through a sort that does, so such rows can never
+  reach the result anyway.
+
+  The rows are copied in the order in which they appear in the sequence. The
+  new position of a row is then known as soon as the row has been written,
+  and is stored back into the slot the old position was read from: a window
+  sort stores the positions in slots that fit the position of any engine an
+  internal tmp table can use (@see Filesort::min_ref_length), so an
+  in-memory sequence is rewritten in place, keeping its layout. A sequence
+  kept in a temporary file is written and read through an IO_CACHE, which
+  encrypts the file when tmp file encryption is enabled, so it can not be
+  rewritten in place: the translated sequence is streamed into a new cached
+  temporary file that then replaces the old one under the cache.
+
+  The row whose update did not fit into the HEAP table is written from
+  record[0], which holds its new image, instead of being read from the
+  table. Blob values of record[0] that were read from the HEAP table can
+  point into the handler's shared blob reassembly buffer
+  (@see hp_read_blobs()), which reading the other rows overwrites, so they
+  are first given memory of their own.
+
+  That row is written in its own place in the sequence, and not from
+  write_pending_row() after the bulk insert as the default copier writes
+  its pending row, because its new position is only known once the rows
+  before it have been written. Nothing is lost by writing it with the
+  indexes of the new table still disabled: it replaces a row that is
+  already in the table rather than adding one, and an update of a window
+  function value can not collide with another row, as the columns a
+  deduplicating key of the table is built on are not the ones it changes.
+*/
+
+class Window_rowid_remapper : public Tmp_table_row_copier
+{
+public:
+  Window_rowid_remapper(SORT_INFO *sort_arg, const uchar *pending_ref_arg,
+                        uint ref_length_arg)
+    : sort(sort_arg), pending_ref(pending_ref_arg),
+      ref_length(ref_length_arg), new_ref_length(0), rows(0),
+      pending_blob_buf(NULL)
+  {
+    bzero(new_pending_ref_buf, sizeof(new_pending_ref_buf));
+  }
+
+  ~Window_rowid_remapper()
+  {
+    my_free(pending_blob_buf);
+  }
+
+  int copy_rows(TABLE *from, TABLE *to) override;
+
+  /* Position of the row that did not fit, in the converted table */
+  const uchar *new_pending_ref() const { return new_pending_ref_buf; }
+
+private:
+  int materialize_pending_blobs(TABLE *from);
+
+  SORT_INFO *sort;
+  const uchar *pending_ref;
+  uint ref_length;                              // Ref_length from heap table
+  uint new_ref_length;                          // Ref_length for Aria table
+  ha_rows rows;
+  /* Owned copies of the pending row's blob values */
+  uchar *pending_blob_buf;
+  uchar new_pending_ref_buf[TMP_TABLE_MAX_REF_LENGTH];
+};
+
 bool create_internal_tmp_table_from_heap(THD *thd, TABLE *table,
                                          TMP_ENGINE_COLUMNDEF *start_recinfo,
-                                         TMP_ENGINE_COLUMNDEF **recinfo, 
-                                         int error, bool ignore_last_dupp_key_error,
-                                         bool *is_duplicate);
+                                         TMP_ENGINE_COLUMNDEF **end_recinfo,
+                                         int error,
+                                         bool ignore_last_dupp_key_error,
+                                         bool *is_duplicate,
+                                         Tmp_table_row_copier *copier);
 bool create_internal_tmp_table(TABLE *table, KEY *keyinfo, 
                                TMP_ENGINE_COLUMNDEF *start_recinfo,
                                TMP_ENGINE_COLUMNDEF **recinfo, 
@@ -2511,13 +3086,24 @@ bool instantiate_tmp_table(TABLE *table, KEY *keyinfo,
                            TMP_ENGINE_COLUMNDEF **recinfo,
                            ulonglong options);
 bool open_tmp_table(TABLE *table);
-double prev_record_reads(const POSITION *positions, uint idx, table_map found_ref);
 void fix_list_after_tbl_changes(SELECT_LEX *new_parent, List<TABLE_LIST> *tlist);
-double get_tmp_table_lookup_cost(THD *thd, double row_count, uint row_size);
-double get_tmp_table_write_cost(THD *thd, double row_count, uint row_size);
 void optimize_keyuse(JOIN *join, DYNAMIC_ARRAY *keyuse_array);
-bool sort_and_filter_keyuse(THD *thd, DYNAMIC_ARRAY *keyuse,
-                            bool skip_unprefixed_keyparts);
+bool sort_and_filter_keyuse(JOIN *join, DYNAMIC_ARRAY *keyuse,
+                            bool skip_unprefixed_keyparts,
+                            bool is_splitting= false);
+
+struct TMPTABLE_COSTS
+{
+  double create;
+  double lookup;
+  double write;
+  double avg_io_cost;
+  double cache_hit_ratio;
+  double block_size;
+};
+
+TMPTABLE_COSTS get_tmp_table_costs(THD *thd, double row_count, uint row_size,
+                                   bool blobs_used, bool add_row_copy_cost);
 
 struct st_cond_statistic
 {
@@ -2587,5 +3173,8 @@ void propagate_new_equalities(THD *thd, Item *cond,
 
 #define PREV_BITS(type, N_BITS) ((type)my_set_bits(N_BITS))
 
+bool dbug_user_var_equals_str(THD *thd, const char *name, const char *value);
+
+#include "opt_vcol_substitution.h"
 
 #endif /* SQL_SELECT_INCLUDED */

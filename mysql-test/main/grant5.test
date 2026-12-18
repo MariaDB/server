@@ -20,6 +20,7 @@ show grants for foo;  # role
 --error ER_DBACCESS_DENIED_ERROR
 show grants for foo@'%'; # user
 --connection default
+--disconnect conn_1
 drop user test, foo;
 drop role foo;
 
@@ -226,6 +227,7 @@ grant create temporary tables on db.* to bar@localhost;
 create temporary table tmp (a int, key(a));
 show tables;
 show full tables;
+--replace_column 7 X 8 X 9 X 10 X 11 X 12 X 13 X 14 X 19 X
 show table status;
 show index in tmp;
 show columns in tmp;
@@ -306,7 +308,9 @@ eval create user u6@h identified with 'mysql_old_password' using '$p';
 create user u7@h identified with 'mysql_old_password';
 error ER_PASSWD_LENGTH;
 set password for u7@h = 'pwd';
+--enable_prepare_warnings
 set password for u7@h = old_password('pwd');
+--disable_prepare_warnings
 create user u8@h identified with 'mysql_old_password';
 eval set password for u8@h = '$p';
 sorted_result;
@@ -402,10 +406,10 @@ drop user foo;
 #
 # MDEV-23009 SIGSEGV in get_field from acl_load (on optimized builds)
 #
-call mtr.add_suppression('mysql.host table is damaged');
+call mtr.add_suppression('mysql\\.host');
 create table mysql.host (c1 int);
 insert mysql.host values (1);
---error ER_UNKNOWN_ERROR
+--error ER_CANNOT_LOAD_FROM_TABLE_V2
 flush privileges;
 drop table mysql.host;
 
@@ -437,7 +441,6 @@ CREATE USER foo@localhost IDENTIFIED VIA not_installed_plugin;
 
 --echo # End of 10.5 tests
 
---echo #
 --echo # MDEV-40470 GRANT PROXY with empty password incorrectly checks grantor's privileges
 --echo #
 create user u1@localhost;
@@ -481,8 +484,77 @@ show grants;
 select a from db.t1;
 
 connection default;
+disconnect r1;
+disconnect u1;
 drop database db;
 drop role r1;
 drop user r1@localhost, u1@'127.0.0.1';
 
 --echo # End of 10.6 tests
+
+--echo #
+--echo # MDEV-37256: The permission check of LOAD INDEX INTO CACHE and CACHE INDEX is broken
+--echo #
+create table t1 (c int primary key);
+insert t1 values (1),(2);
+create user foo@localhost;
+--connect foo,localhost,foo
+--error ER_DBACCESS_DENIED_ERROR
+use test;
+--error ER_TABLEACCESS_DENIED_ERROR
+cache index test.t1 in default;
+--error ER_TABLEACCESS_DENIED_ERROR
+load index into cache test.t1 key (primary);
+--error ER_TABLEACCESS_DENIED_ERROR
+# Check that the error for non-existing and existing tables are the same
+cache index test.t2 in default;
+--error ER_TABLEACCESS_DENIED_ERROR
+load index into cache test.t2 key (i2);
+--disconnect foo
+--connection default
+# Cleanup
+drop table t1;
+drop user foo@localhost;
+
+--echo #
+--echo # MDEV-23086 Error codes/messages reveal information about table structure
+--echo #
+
+create database db;
+create table db.t1 (a int, b int, c int);
+create user foo@localhost;
+grant select (a,b) on db.t1 to foo@localhost;
+alter table db.t1 drop column b;
+
+create table db.t2 (x int, y int);
+grant select on db.t2 to foo@localhost;
+
+create table t1 (k int, l int, m int);
+grant select on test.t1 to foo@localhost;
+
+connect con1,localhost,foo,,db;
+
+disable_abort_on_error;
+select a from t1;               # can access, column exist
+select b from t1;               # can access, column doesn't exist
+select c from t1;               # no access, column exists
+select d from t1;               # no access, column doesn't exists
+select a from t0;               # no access, table doesn't exists
+use db2;                        # no access, db doesn't exists
+select a from t2;               # table level grant, column doesn't exists
+select c from t2, t1;           # mix tbl/col grant, no access, column exist
+select c from t1, t2;           # mix tbl/col grant, no access, column exist
+select d from t2, t1;           # mix tbl/col grant, no access, column doesn't exists
+select d from t1, t2;           # mix tbl/col grant, no access, column doesn't exist
+select t2.c from t2,t1;         # mix tbl/col grant, explicit tbl, column doesn't exist
+select * from test.t1;          # this should work
+select test.t1.c from t1,test.t1; # mix, explicit db name, column doesn't exist
+enable_abort_on_error;
+
+connection default;
+disconnect con1;
+drop user foo@localhost;
+drop database db;
+drop table t1;
+
+--echo # End of 10.11 tests

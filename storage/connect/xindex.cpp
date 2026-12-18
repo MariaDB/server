@@ -126,7 +126,7 @@ INDEXDEF::INDEXDEF(char *name, bool uniq, int n)
   } // end of INDEXDEF constructor
 
 /***********************************************************************/
-/*  Set the max same values for each colum after making the index.     */
+/*  Set the max same values for each column after making the index.    */
 /***********************************************************************/
 void INDEXDEF::SetMxsame(PXINDEX x)
   {
@@ -434,7 +434,7 @@ bool XINDEX::Make(PGLOBAL g, PIXDEF sxp)
   /*  Get the starting information for progress.                       */
   /*********************************************************************/
   dup->Step = (char*)PlugSubAlloc(g, NULL, 128);
-  sprintf((char*)dup->Step, MSG(BUILD_INDEX), Xdp->GetName(), Tdbp->Name);
+  snprintf((char*)dup->Step, 128, MSG(BUILD_INDEX), Xdp->GetName(), Tdbp->Name);
   dup->ProgMax = Tdbp->GetProgMax(g);
   dup->ProgCur = 0;
 #endif // 0

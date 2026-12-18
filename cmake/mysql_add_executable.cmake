@@ -42,15 +42,13 @@ FUNCTION (MYSQL_ADD_EXECUTABLE)
 
   IF(MSVC)
     # Add compatibility manifest, to fix GetVersionEx on Windows 8.1 and later
-    IF (CMAKE_VERSION VERSION_GREATER 3.3)
-      SET(sources ${sources} ${PROJECT_SOURCE_DIR}/cmake/win_compatibility.manifest)
-    ENDIF()
+    SET(sources ${sources} ${PROJECT_SOURCE_DIR}/cmake/win_compatibility.manifest)
   ENDIF()
 
   IF (ARG_WIN32)
-    SET(WIN32 WIN32)
+    SET(ARG_WIN32 WIN32)
   ELSE()
-    UNSET(WIN32)
+    UNSET(ARG_WIN32)
   ENDIF()
   IF (ARG_MACOSX_BUNDLE)
     SET(MACOSX_BUNDLE MACOSX_BUNDLE)
@@ -63,7 +61,7 @@ FUNCTION (MYSQL_ADD_EXECUTABLE)
     UNSET(EXCLUDE_FROM_ALL)
   ENDIF()
 
-  ADD_EXECUTABLE(${target} ${WIN32} ${MACOSX_BUNDLE} ${EXCLUDE_FROM_ALL} ${sources})
+  ADD_EXECUTABLE(${target} ${ARG_WIN32} ${MACOSX_BUNDLE} ${EXCLUDE_FROM_ALL} ${sources})
 
   # tell CPack where to install
   IF(NOT ARG_EXCLUDE_FROM_ALL)
@@ -98,15 +96,12 @@ FUNCTION (MYSQL_ADD_EXECUTABLE)
   IF(link)
     IF(UNIX)
       ADD_CUSTOM_COMMAND(TARGET ${target} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E create_symlink
-         ${target} ${link}
+        COMMAND ${CMAKE_COMMAND} -E create_symlink ${target} ${link}
         COMMENT "Creating ${link} link"
-        WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_CFG_INTDIR})
-      INSTALL(PROGRAMS
-         ${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_CFG_INTDIR}/${link}
-         DESTINATION
-         ${ARG_DESTINATION}
-         COMPONENT ${COMP})
+        WORKING_DIRECTORY $<TARGET_FILE_DIR:${target}>/)
+      INSTALL(PROGRAMS $<TARGET_FILE_DIR:${target}>/${link}
+         DESTINATION ${ARG_DESTINATION}
+         COMPONENT ${COMP}Symlinks)
     ELSE()
       # Windows note:
       # Here, hardlinks are used, because cmake can't install symlinks.

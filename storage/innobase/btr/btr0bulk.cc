@@ -1,7 +1,7 @@
 /*****************************************************************************
 
 Copyright (c) 2014, 2019, Oracle and/or its affiliates. All Rights Reserved.
-Copyright (c) 2017, 2022, MariaDB Corporation.
+Copyright (c) 2017, 2023, MariaDB Corporation.
 
 This program is free software; you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
@@ -28,7 +28,6 @@ Created 03/11/2014 Shaohua Wang
 #include "btr0btr.h"
 #include "btr0cur.h"
 #include "btr0pcur.h"
-#include "ibuf0ibuf.h"
 #include "page0page.h"
 #include "trx0trx.h"
 
@@ -37,9 +36,9 @@ uint	innobase_fill_factor;
 
 /** Initialize members, allocate page if needed and start mtr.
 Note: we commit all mtrs on failure.
+@param hint_page_no  page allocation hint, or 0
 @return error code. */
-dberr_t
-PageBulk::init()
+dberr_t PageBulk::init(uint32_t hint_page_no)
 {
 	buf_block_t*	new_block;
 	page_t*		new_page;
@@ -51,7 +50,7 @@ PageBulk::init()
 	m_index->set_modified(m_mtr);
 
 	if (m_page_no == FIL_NULL) {
-		mtr_t	alloc_mtr;
+		mtr_t	alloc_mtr{m_mtr.trx};
 		dberr_t err= DB_SUCCESS;
 
 		/* We commit redo log for allocation by a separate mtr,
@@ -62,8 +61,8 @@ PageBulk::init()
 		m_index->set_modified(alloc_mtr);
 
 		/* Allocate a new page. */
-		new_block = btr_page_alloc(m_index, 0, FSP_UP, m_level,
-					   &alloc_mtr, &m_mtr, &err);
+		new_block = btr_page_alloc(m_index, hint_page_no, FSP_UP,
+					   m_level, &alloc_mtr, &m_mtr, &err);
 		alloc_mtr.commit();
 		if (!new_block) {
 			m_mtr.commit();
@@ -95,7 +94,7 @@ PageBulk::init()
 		}
 	} else {
 		new_block = btr_block_get(*m_index, m_page_no, RW_X_LATCH,
-					  false, &m_mtr);
+					  &m_mtr);
 		if (!new_block) {
 			m_mtr.commit();
 			return(DB_CORRUPTION);
@@ -110,8 +109,8 @@ PageBulk::init()
 
 	m_page_zip = buf_block_get_page_zip(new_block);
 
-	if (!m_level && dict_index_is_sec_or_ibuf(m_index)) {
-		page_update_max_trx_id(new_block, m_page_zip, m_trx_id,
+	if (!m_level && !m_index->is_primary()) {
+		page_update_max_trx_id(new_block, m_page_zip, m_mtr.trx->id,
 				       &m_mtr);
 	}
 
@@ -553,21 +552,19 @@ inline void PageBulk::finish()
 void PageBulk::commit(bool success)
 {
   finish();
-  if (success && !m_index->is_clust() && page_is_leaf(m_page))
-    ibuf_set_bitmap_for_bulk_load(m_block, &m_mtr,
-                                  innobase_fill_factor == 100);
   m_mtr.commit();
 }
 
 /** Compress a page of compressed table
+@param level  compression level
 @return	true	compress successfully or no need to compress
 @return	false	compress failed. */
 bool
-PageBulk::compress()
+PageBulk::compress(uint level)
 {
 	ut_ad(m_page_zip != NULL);
 
-	return page_zip_compress(m_block, m_index, page_zip_level, &m_mtr);
+	return page_zip_compress(m_block, m_index, level, &m_mtr);
 }
 
 /** Get node pointer
@@ -838,9 +835,6 @@ PageBulk::release()
 	/* We fix the block because we will re-pin it soon. */
 	m_block->page.fix();
 
-	/* No other threads can modify this block. */
-	m_modify_clock = m_block->modify_clock;
-
 	m_mtr.commit();
 }
 
@@ -876,9 +870,9 @@ BtrBulk::pageSplit(
 	}
 
 	/* Initialize a new page */
-	PageBulk new_page_bulk(m_index, m_trx->id, FIL_NULL,
+	PageBulk new_page_bulk(m_index, m_trx, FIL_NULL,
 			       page_bulk->getLevel());
-	dberr_t	err = new_page_bulk.init();
+	dberr_t	err = new_page_bulk.init(page_bulk->getPageNo());
 	if (err != DB_SUCCESS) {
 		return(err);
 	}
@@ -936,7 +930,8 @@ BtrBulk::pageCommit(
 	ut_ad(!m_index->lock.have_any());
 
 	/* Compress page if it's a compressed table. */
-	if (page_bulk->getPageZip() != NULL && !page_bulk->compress()) {
+	if (page_bulk->getPageZip() != NULL
+	    && !page_bulk->compress(m_compression_level)) {
 		return(pageSplit(page_bulk, next_page_bulk));
 	}
 
@@ -959,10 +954,10 @@ BtrBulk::pageCommit(
 /** Log free check */
 inline void BtrBulk::logFreeCheck()
 {
-	if (log_sys.check_flush_or_checkpoint()) {
+	if (log_sys.check_for_checkpoint()) {
 		release();
 
-		log_check_margins();
+		log_free_check();
 
 		latch();
 	}
@@ -1008,9 +1003,9 @@ BtrBulk::insert(
 	/* Check if we need to create a PageBulk for the level. */
 	if (level + 1 > m_page_bulks.size()) {
 		PageBulk*	new_page_bulk
-			= UT_NEW_NOKEY(PageBulk(m_index, m_trx->id, FIL_NULL,
+			= UT_NEW_NOKEY(PageBulk(m_index, m_trx, FIL_NULL,
 						level));
-		err = new_page_bulk->init();
+		err = new_page_bulk->init(0);
 		if (err != DB_SUCCESS) {
 			UT_DELETE(new_page_bulk);
 			return(err);
@@ -1062,9 +1057,9 @@ BtrBulk::insert(
 	if (!page_bulk->isSpaceAvailable(rec_size)) {
 		/* Create a sibling page_bulk. */
 		PageBulk*	sibling_page_bulk;
-		sibling_page_bulk = UT_NEW_NOKEY(PageBulk(m_index, m_trx->id,
+		sibling_page_bulk = UT_NEW_NOKEY(PageBulk(m_index, m_trx,
 							  FIL_NULL, level));
-		err = sibling_page_bulk->init();
+		err = sibling_page_bulk->init(page_bulk->getPageNo());
 		if (err != DB_SUCCESS) {
 			UT_DELETE(sibling_page_bulk);
 			goto func_exit;
@@ -1171,11 +1166,16 @@ BtrBulk::finish(dberr_t	err)
 		UT_DELETE(page_bulk);
 	}
 
+	/* Every level has been committed and no page latch is held.
+	The top-level page has been compressed (for ROW_FORMAT=COMPRESSED)
+	but has not yet been copied to the root page. */
+	DEBUG_SYNC_C("btr_bulk_finish_before_root");
+
 	if (err == DB_SUCCESS) {
 		rec_t*		first_rec;
-		mtr_t		mtr;
+		mtr_t		mtr{m_trx};
 		buf_block_t*	last_block;
-		PageBulk	root_page_bulk(m_index, m_trx->id,
+		PageBulk	root_page_bulk(m_index, m_trx,
 					       m_index->page, m_root_level);
 
 		mtr.start();
@@ -1184,7 +1184,7 @@ BtrBulk::finish(dberr_t	err)
 
 		ut_ad(last_page_no != FIL_NULL);
 		last_block = btr_block_get(*m_index, last_page_no, RW_X_LATCH,
-					   false, &mtr);
+					   &mtr);
 		if (!last_block) {
 			err = DB_CORRUPTION;
 err_exit:
@@ -1200,7 +1200,7 @@ err_exit:
 		ut_ad(page_rec_is_user_rec(first_rec));
 
 		/* Copy last page to root page. */
-		err = root_page_bulk.init();
+		err = root_page_bulk.init(0);
 		if (err != DB_SUCCESS) {
 			goto err_exit;
 		}
@@ -1218,6 +1218,6 @@ err_exit:
 	}
 
 	ut_ad(err != DB_SUCCESS
-	      || btr_validate_index(m_index, NULL) == DB_SUCCESS);
+	      || btr_validate_index(m_index, m_trx) == DB_SUCCESS);
 	return(err);
 }

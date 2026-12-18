@@ -1,7 +1,7 @@
 --source include/have_innodb.inc
---source include/count_sessions.inc
 --source include/have_debug.inc
 --source include/have_debug_sync.inc
+--source include/innodb_table_lock_on_full_scan.inc
 
 --disable_query_log
 call mtr.add_suppression("InnoDB: Transaction was aborted due to ");
@@ -21,6 +21,7 @@ CREATE TABLE t(a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
 INSERT INTO t VALUES (1,1),(2,2);
 BEGIN; SELECT * FROM t LOCK IN SHARE MODE;
 --connect con_weird,localhost,root
+SET innodb_snapshot_isolation=OFF;
 BEGIN;
 SELECT * FROM t;
 --connect consistent,localhost,root
@@ -335,5 +336,4 @@ SET DEBUG_SYNC="now SIGNAL cleanup";
 SET DEBUG_SYNC="RESET";
 DROP TABLE t1;
 
---source include/wait_until_count_sessions.inc
 --echo # End of 10.6 tests

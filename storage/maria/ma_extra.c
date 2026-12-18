@@ -42,6 +42,7 @@ int maria_extra(MARIA_HA *info, enum ha_extra_function function,
   ulong cache_size;
   MARIA_SHARE *share= info->s;
   my_bool block_records= share->data_file_type == BLOCK_RECORD;
+  uint save_update;
   DBUG_ENTER("maria_extra");
   DBUG_PRINT("enter",("function: %d",(int) function));
 
@@ -209,7 +210,25 @@ int maria_extra(MARIA_HA *info, enum ha_extra_function function,
       bmove(info->last_key.data,
 	    info->last_key.data + share->base.max_key_length*2,
 	    info->save_lastkey_data_length + info->save_lastkey_ref_length);
-      info->update=	info->save_update | HA_STATE_WRITTEN;
+      /*
+        Preserve current HA_STATE_RNEXT_SAME state: a wrapped ha_update_row may
+        have reused lastkey_buff2 and cleared the bit. Restoring the saved value
+        would resurrect it, so maria_rnext_same would compare against a stale
+        reference key and end the scan early, leading to Halloween-like skip.
+        Only for RESTORE_POS: NO_KEYREAD ends a key-read scan and must restore
+        save_update as is, otherwise the temporary scan's bit/reference leaks in.
+        This targets only the known REMEMBER_POS/RESTORE_POS pair around a
+        wrapped ha_update_row (TABLE::delete_row); it does not make the
+        lastkey_buff2 reuse itself reentrant for other callers.
+
+        See also: hp_update.c HA_STATE_NEXT_FOUND, mi_extra.c (MDEV-41050).
+      */
+      if (function == HA_EXTRA_RESTORE_POS)
+        save_update= (info->save_update & ~HA_STATE_RNEXT_SAME) |
+                     (info->update & HA_STATE_RNEXT_SAME);
+      else
+        save_update= info->save_update;
+      info->update=	save_update | HA_STATE_WRITTEN;
       if (info->lastinx != info->save_lastinx)             /* Index changed */
       {
         info->lastinx = info->save_lastinx;
@@ -225,7 +244,7 @@ int maria_extra(MARIA_HA *info, enum ha_extra_function function,
     info->read_record=	share->read_record;
     info->opt_flag&= ~(KEY_READ_USED | REMEMBER_OLD_POS);
     break;
-  case HA_EXTRA_NO_USER_CHANGE: /* Database is somehow locked agains changes */
+  case HA_EXTRA_NO_USER_CHANGE: /* Database is locked preventing changes */
     info->lock_type= F_EXTRA_LCK; /* Simulate as locked */
     break;
   case HA_EXTRA_WAIT_LOCK:
@@ -416,9 +435,25 @@ int maria_extra(MARIA_HA *info, enum ha_extra_function function,
     break;
   case HA_EXTRA_FLUSH:
     if (!share->temporary)
-      error= _ma_flush_table_files(info, MARIA_FLUSH_DATA | MARIA_FLUSH_INDEX,
-                                   FLUSH_KEEP, FLUSH_KEEP);
-
+    {
+      if (_ma_flush_table_files(info, MARIA_FLUSH_DATA | MARIA_FLUSH_INDEX,
+                                FLUSH_KEEP, FLUSH_KEEP))
+        error= my_errno;
+      if (!error && share->changed)
+      {
+        mysql_mutex_lock(&share->intern_lock);
+        if (_ma_state_info_write(share,
+                                 MA_STATE_INFO_WRITE_DONT_MOVE_OFFSET |
+                                 MA_STATE_INFO_WRITE_FULL_INFO))
+          error= my_errno;
+        mysql_mutex_unlock(&share->intern_lock);
+      }
+      if (info->opt_flag & WRITE_CACHE_USED)
+      {
+        if ((my_b_flush_io_cache(&info->rec_cache, 0)))
+          error= my_errno;
+      }
+    }
     mysql_mutex_lock(&share->intern_lock);
     /* Tell maria_lock_database() that we locked the intern_lock mutex */
     info->intern_lock_locked= 1;
@@ -429,12 +464,12 @@ int maria_extra(MARIA_HA *info, enum ha_extra_function function,
       share->not_flushed= 0;
       if (_ma_sync_table_files(info))
 	error= my_errno;
-      if (error)
-      {
-	/* Fatal error found */
-	share->changed= 1;
-        _ma_set_fatal_error(info, HA_ERR_CRASHED);
-      }
+    }
+    if (error)
+    {
+      /* Fatal error found */
+      share->changed= 1;
+      _ma_set_fatal_error(info, HA_ERR_CRASHED);
     }
     mysql_mutex_unlock(&share->intern_lock);
     break;
@@ -502,8 +537,17 @@ void ma_set_index_cond_func(MARIA_HA *info, index_cond_func_t func,
 {
   info->index_cond_func= func;
   info->index_cond_func_arg= func_arg;
+  info->has_cond_pushdown= (info->index_cond_func || info->rowid_filter_func);
 }
 
+void ma_set_rowid_filter_func(MARIA_HA *info,
+                              rowid_filter_func_t check_func,
+                              void *func_arg)
+{
+  info->rowid_filter_func= check_func;
+  info->rowid_filter_func_arg= func_arg;
+  info->has_cond_pushdown= (info->index_cond_func || info->rowid_filter_func);
+}
 
 /*
   Start/Stop Inserting Duplicates Into a Table, WL#1648.

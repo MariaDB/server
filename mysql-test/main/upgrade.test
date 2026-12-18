@@ -5,6 +5,14 @@ call mtr.add_suppression("Invalid .old.. table or database name");
 #remove this include after fix MDEV-27872
 --source include/no_view_protocol.inc
 
+--source include/test_db_charset_latin1.inc
+
+--disable_warnings
+drop database if exists `mysqltest1`;
+drop database if exists `mysqltest-1`;
+drop database if exists `#mysql50#mysqltest-1`;
+--enable_warnings
+
 let $MYSQLD_DATADIR= `SELECT @@datadir`;
 
 create database `mysqltest1`;
@@ -61,6 +69,10 @@ copy_file std_data/bug37631.MYI $MYSQLD_DATADIR/test/t1.MYI;
 CHECK TABLE t1;
 --echo # query the table created using mysql 4.0
 SELECT * FROM t1;
+ALTER TABLE t1 algorithm=NOCOPY;
+CHECK TABLE t1;
+ALTER TABLE t1 FORCE;
+CHECK TABLE t1;
 DROP TABLE t1;
 
 #
@@ -227,7 +239,7 @@ create table t1 (a int) partition by list (a) (
   partition p0 values in (3),
   partition p1 values in (5)
 );
---error ER_PARSE_ERROR # must be ER_WRONG_TABLE_NAME in 10.11
+--error ER_WRONG_TABLE_NAME 
 alter table t1 convert partition p0 to table `#mysql50#t-1`;
 drop table t1;
 
@@ -247,6 +259,27 @@ create table t1 (a integer) partition by list(a) subpartition by key(a) (
   partition p1 values in (0) (subpartition sp1, subpartition `#mysql50#sp-2`),
   partition p2 values in (1) (subpartition sp3, subpartition `sp-4`)
 );
+
+create table t1 (a int) partition by list (a) (
+  partition p0 values in (3),
+  partition p1 values in (5)
+);
+insert t1 values (3),(5);
+--error ER_WRONG_PARTITION_NAME
+alter table t1 add partition (partition `#mysql50#p-2` values in (7));
+select * from t1;
+--list_files $MYSQLD_DATADIR/test t1*
+drop table t1;
+
+create table t1 (a int) partition by list (a) subpartition by key(a) (
+  partition p0 values in (3) (subpartition sp0, subpartition sp1),
+  partition p1 values in (5) (subpartition sp2, subpartition sp3)
+);
+insert t1 values (3),(5);
+--error ER_WRONG_PARTITION_NAME
+alter table t1 add partition (partition p2 values in (7) (subpartition sp4, subpartition `#mysql50#sp-5`));
+select * from t1;
+drop table t1;
 
 # two ways to fix bad partition name:
 --copy_file $MYSQLTEST_VARDIR/std_data/parts/mysql50#P#p0.MYD $MYSQLD_DATADIR/test/t1#P#p-2.MYD
@@ -273,11 +306,8 @@ drop table t1;
 --copy_file $MYSQLTEST_VARDIR/std_data/parts/mysql50.par $MYSQLD_DATADIR/test/t1.par
 select * from t1;
 show create table t1;
---error ER_PARSE_ERROR # no error in 10.11
-alter table t1 convert parition `#mysql50#p-2` table t2;
---error ER_PARSE_ERROR # no error in 10.11
+alter table t1 convert partition `#mysql50#p-2` to table t2;
 alter table t1 convert table t2 to partition p2 values in (7);
-alter table t1 reorganize partition `#mysql50#p-2` into (partition t2 values in (7));
 show create table t1;
 drop table t1;
 
@@ -342,3 +372,5 @@ show create trigger `#mysql50#a/b`;
 select * from information_schema.schemata where schema_name='#mysql50#/';
 
 --echo # End of 10.6 tests
+
+--source include/test_db_charset_restore.inc

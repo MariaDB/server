@@ -51,14 +51,32 @@ EOF
 SET SESSION wsrep_sync_wait = 0;
 --source include/wait_until_ready.inc
 INSERT INTO t1 VALUES (1);
+# node_1 alone has no quorum, so its primary view includes node_2.
+let $conf_id = `SELECT VARIABLE_VALUE
+  FROM INFORMATION_SCHEMA.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'wsrep_cluster_conf_id'`;
 
 --let $galera_connection_name = node_2a
 --let $galera_server_number = 2
 --source include/galera_connect.inc
 --connection node_2a
 
+# After the resume node_2 keeps its old view and wsrep_ready=ON
+# until it sees that it was dropped. wsrep_cluster_conf_id is set for
+# every view, including a non-Primary one, where it reads -1 and
+# SHOW_ULONGLONG prints it as a huge unsigned value that would satisfy
+# a bare ">= $conf_id" at once; require Primary too, so this only
+# passes once node_2 has reached the new primary view.
 SET SESSION wsrep_sync_wait = 0;
+let $wait_condition =
+  SELECT (SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS
+          WHERE VARIABLE_NAME = 'wsrep_cluster_status') = 'Primary'
+     AND (SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS
+          WHERE VARIABLE_NAME = 'wsrep_cluster_conf_id') >= $conf_id;
+--source include/wait_condition.inc
 --source include/wait_until_ready.inc
+--let $wait_condition = SELECT COUNT(*) = 1 FROM t1;
+--source include/wait_condition.inc
 SELECT COUNT(*) = 1 FROM t1;
 
 SET SESSION wsrep_sync_wait = 15;

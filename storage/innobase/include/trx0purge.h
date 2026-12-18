@@ -40,9 +40,11 @@ struct TABLE;
 Remove the undo log segment from the rseg slot if it is too big for reuse.
 @param[in]	trx		transaction
 @param[in,out]	undo		undo log
-@param[in,out]	mtr		mini-transaction */
+@param[in,out]	mtr		mini-transaction
+@param[in]	end		transaction serialisation number */
 void
-trx_purge_add_undo_to_history(const trx_t* trx, trx_undo_t*& undo, mtr_t* mtr);
+trx_purge_add_undo_to_history(const trx_t* trx, trx_undo_t*& undo, mtr_t* mtr,
+                              trx_id_t end);
 
 /**
 Remove unnecessary history data from rollback segments. NOTE that when this
@@ -53,10 +55,11 @@ void trx_purge_truncate_history();
 
 /**
 Run a purge batch.
+@param trx           dummy transaction associated with the purge coordinator
 @param n_tasks       number of purge tasks to submit to the queue
 @param history_size  trx_sys.history_size()
 @return number of undo log pages handled in the batch */
-ulint trx_purge(ulint n_tasks, ulint history_size);
+ulint trx_purge(trx_t *trx, ulint n_tasks, ulint history_size) noexcept;
 
 /** The control structure used in the purge operation */
 class purge_sys_t
@@ -68,7 +71,7 @@ class purge_sys_t
   {
   public:
     typedef std::vector<uint64_t, ut_allocator<uint64_t>> container_type;
-    /** Number of bits reseved to shift trx_no in purge queue element */
+    /** Number of bits reserved to shift trx_no in purge queue element */
     static constexpr unsigned TRX_NO_SHIFT= 8;
 
     bool empty() const { return m_array.empty(); }
@@ -188,9 +191,10 @@ public:
 
   /** Look up an undo log page.
   @param id    undo page identifier
+  @param trx   transaction attached to current_thd
   @return undo page
   @retval nullptr in case the page is corrupted */
-  buf_block_t *get_page(page_id_t id);
+  buf_block_t *get_page(page_id_t id, trx_t *trx);
 
 	que_t*		query;		/*!< The query graph which will do the
 					parallelized purge operation */
@@ -280,7 +284,7 @@ public:
     return purge_queue.clone_container();
   }
 
-  /** Acquare purge_queue_mutex */
+  /** Acquire purge_queue_mutex */
   void queue_lock() { mysql_mutex_lock(&pq_mutex); }
 
   /** Release purge queue mutex */
@@ -293,7 +297,7 @@ public:
     Atomic_relaxed<fil_space_t*> current;
     /** The number of the undo tablespace that was last truncated,
     relative from srv_undo_space_id_start */
-    ulint last;
+    uint32_t last;
   } truncate_undo_space;
 
   /** Create the instance */
@@ -365,34 +369,39 @@ public:
 private:
   /**
   Get the next record to purge and update the info in the purge system.
+  @param trx                transaction attached to current_thd
   @param roll_ptr           undo log pointer to the record
   @return buffer-fixed reference to undo log record
   @retval {nullptr,1} if the whole undo log can skipped in purge
   @retval {nullptr,0} if nothing is left, or on corruption */
-  inline trx_purge_rec_t get_next_rec(roll_ptr_t roll_ptr);
+  inline trx_purge_rec_t get_next_rec(trx_t *trx, roll_ptr_t roll_ptr)
+    noexcept;
 
   /** Choose the next undo log to purge.
+  @param trx transaction attached to current_thd
   @return whether anything is to be purged */
-  bool choose_next_log();
+  bool choose_next_log(trx_t *trx) noexcept;
 
   /** Update the last not yet purged history log info in rseg when
   we have purged a whole undo log. Advances also purge_trx_no
   past the purged log.
+  @param trx transaction attached to current_thd
   @return whether anything is to be purged */
-  bool rseg_get_next_history_log();
+  bool rseg_get_next_history_log(trx_t *trx) noexcept;
 
 public:
   /**
   Fetch the next undo log record from the history list to purge.
+  @param trx transaction attached to current_thd
   @return buffer-fixed reference to undo log record
   @retval {nullptr,1} if the whole undo log can skipped in purge
   @retval {nullptr,0} if nothing is left, or on corruption */
-  inline trx_purge_rec_t fetch_next_rec();
+  inline trx_purge_rec_t fetch_next_rec(trx_t *trx) noexcept;
 
   /** Determine if the history of a transaction is purgeable.
   @param trx_id  transaction identifier
   @return whether the history is purgeable */
-  TRANSACTIONAL_TARGET bool is_purgeable(trx_id_t trx_id) const;
+  bool is_purgeable(trx_id_t trx_id) const noexcept;
 
   /** A wrapper around ReadView::low_limit_no(). */
   trx_id_t low_limit_no() const
@@ -430,7 +439,7 @@ private:
   @param size      the maximum desired undo tablespace size, in pages
   @return undo tablespace whose truncation was started
   @retval nullptr  if truncation is not currently possible */
-  inline fil_space_t *undo_truncate_try(ulint id, ulint size);
+  inline fil_space_t *undo_truncate_try(uint32_t id, uint32_t size);
 public:
   /** Check if innodb_undo_log_truncate=ON needs to be handled.
   This is only to be called by purge_coordinator_callback().
@@ -451,8 +460,17 @@ public:
     latch.wr_lock(SRW_LOCK_CALL);
     trx_sys.clone_oldest_view(&view);
     if (also_end_view)
-      (end_view= view).
-        clamp_low_limit_id(head.trx_no ? head.trx_no : tail.trx_no);
+    {
+      end_view= view;
+      /* At startup, purge has not run yet. Assigning to 0
+      would make end_view claim that no history has been
+      purged. Although, any undo log records that were
+      history has been purged and any undo log records that
+      were purged before restart may have been reused.
+      Keep the oldest view as it is */
+      if (const trx_id_t trx_no= head.trx_no ? head.trx_no : tail.trx_no)
+        end_view.clamp_low_limit_id(trx_no);
+    }
     latch.wr_unlock();
   }
 
@@ -472,15 +490,13 @@ public:
     inline ~view_guard();
     /** Fetch an undo log page.
     @param id   page identifier
+    @param trx  transaction attached to current_thd
     @param mtr  mini-transaction
     @return reference to buffer page, possibly buffer-fixed in mtr */
-    inline const buf_block_t *get(const page_id_t id, mtr_t *mtr);
+    inline const buf_block_t *get(const page_id_t id, trx_t *trx, mtr_t *mtr);
 
     /** @return purge_sys.view or purge_sys.end_view */
     inline const ReadViewBase &view() const;
-
-    /** @return whether this is part of CHECK TABLE ... EXTENDED */
-    bool is_extended() const noexcept { return latch < END_VIEW; }
   };
 
   struct end_view_guard
@@ -506,6 +522,14 @@ public:
 
   /** Reset the state of a purge_worker_task at the end of a batch */
   inline void reset_worker_thd(THD *thd) const noexcept;
+
+#ifdef UNIV_DEBUG
+  int reset_coordinator() noexcept
+  {
+    coordinator_thd= nullptr;
+    return 0;
+  }
+#endif /* UNIV_DEBUG */
 };
 
 /** The global data structure coordinating a purge */

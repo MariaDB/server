@@ -19,12 +19,10 @@
 
 /* classes for sum functions */
 
-#ifdef USE_PRAGMA_INTERFACE
-#pragma interface			/* gcc class implementation */
-#endif
-
 #include <my_tree.h>
 #include "sql_udf.h"                            /* udf_handler */
+#include "item.h"
+#include "spatial.h"                            // Geometry_buffer, Geometry
 
 class Item_sum;
 class Aggregator_distinct;
@@ -73,7 +71,7 @@ public:
 
   /**
     Called when we need to wipe out all the data from the aggregator :
-    all the values acumulated and all the state.
+    all the values accumulated and all the state.
     Cleans up the internal structures and resets them to their initial state.
   */
   virtual void clear() = 0;
@@ -105,6 +103,14 @@ public:
     (updated by arg_val*()).
   */
   virtual bool arg_is_null(bool use_null_value) = 0;
+
+  /**
+    Check if we're currently in the endup() phase processing distinct values.
+    This is used to skip filter checks for DISTINCT aggregates since the filter
+    was already applied during the collection phase.
+  */
+  virtual bool is_in_endup_phase() const { return false; }
+  virtual Item *arg_item(uint i) = 0;
 };
 
 
@@ -139,7 +145,7 @@ class Window_spec;
   The general rule to detect whether a set function is legal in a query with
   nested subqueries is much more complicated.
 
-  Consider the the following query:
+  Consider the following query:
     SELECT t1.a FROM t1 GROUP BY t1.a
       HAVING t1.a > ALL (SELECT t2.c FROM t2 WHERE SUM(t1.b) < t2.c).
   The set function SUM(b) is used here in the WHERE clause of the subquery.
@@ -308,7 +314,7 @@ class Window_spec;
   The implementation takes into account the used strategy:
   - Items resolved at optimization phase return 0 from Item_sum::used_tables().
   - Items that depend on the number of join output records, but not columns of
-  any particular table (like COUNT(*)), returm 0 from Item_sum::used_tables(),
+  any particular table (like COUNT(*)), return 0 from Item_sum::used_tables(),
   but still return false from Item_sum::const_item().
 */
 
@@ -343,20 +349,48 @@ private:
   /* TRUE if this is aggregate function of a window function */
   bool window_func_sum_expr_flag;
 
+  /* Optional filter clause for the aggregate function */
+  Item *filter_expr;
+  /* filter_expr before the optimizer may rewrite it in place, for print() */
+  Item *orig_filter;
+
 public:
 
   bool has_force_copy_fields() const { return force_copy_fields; }
   bool has_with_distinct()     const { return with_distinct; }
 
+  /* Filter expression helpers */
+  void set_filter(Item *filter_expr) { this->filter_expr= filter_expr; }
+  void set_filter(THD *thd, Item *new_filter_expr);
+  bool has_filter() const { return filter_expr != NULL; }
+  Item **get_filter() { return &filter_expr; }
+  Item *get_orig_filter() const { return orig_filter; }
+  bool filter_passed();
+  bool fix_filter(THD *thd);
+
+  bool walk(Item_processor processor, void *arg,
+            item_walk_flags flags) override
+  {
+    if (walk_args(processor, arg, flags))
+      return true;
+    if (has_filter())
+    {
+      if (filter_expr->walk(processor, arg, flags))
+        return true;
+    }
+    return (this->*processor)(arg);
+  }
+
   enum Sumfunctype
   { COUNT_FUNC, COUNT_DISTINCT_FUNC, SUM_FUNC, SUM_DISTINCT_FUNC, AVG_FUNC,
-    AVG_DISTINCT_FUNC, MIN_FUNC, MAX_FUNC, STD_FUNC,
-    VARIANCE_FUNC, SUM_BIT_FUNC, UDF_SUM_FUNC, GROUP_CONCAT_FUNC,
+    AVG_DISTINCT_FUNC, ANY_VALUE_FUNC, MIN_FUNC, MAX_FUNC, STD_FUNC,
+    VARIANCE_FUNC, SUM_BIT_FUNC, UDF_SUM_FUNC, PLUGIN_SUM_FUNC,
+    GROUP_CONCAT_FUNC,
     ROW_NUMBER_FUNC, RANK_FUNC, DENSE_RANK_FUNC, PERCENT_RANK_FUNC,
     CUME_DIST_FUNC, NTILE_FUNC, FIRST_VALUE_FUNC, LAST_VALUE_FUNC,
     NTH_VALUE_FUNC, LEAD_FUNC, LAG_FUNC, PERCENTILE_CONT_FUNC,
     PERCENTILE_DISC_FUNC, SP_AGGREGATE_FUNC, JSON_ARRAYAGG_FUNC,
-    JSON_OBJECTAGG_FUNC
+    JSON_OBJECTAGG_FUNC, GEOMETRY_COLLECT_FUNC
   };
 
   Item **ref_by; /* pointer to a ref to the object used to register it */
@@ -391,7 +425,6 @@ protected:
   */
   Item **orig_args, *tmp_orig_args[2];
   
-  static size_t ram_limitation(THD *thd);
 public:
   // Methods used by ColumnStore
   Item **get_orig_args() const { return orig_args; }
@@ -423,6 +456,7 @@ public:
   bool is_aggr_sum_func()
   {
     switch (sum_func()) {
+    case ANY_VALUE_FUNC:
     case COUNT_FUNC:
     case COUNT_DISTINCT_FUNC:
     case SUM_FUNC:
@@ -435,8 +469,10 @@ public:
     case VARIANCE_FUNC:
     case SUM_BIT_FUNC:
     case UDF_SUM_FUNC:
+    case PLUGIN_SUM_FUNC:
     case GROUP_CONCAT_FUNC:
     case JSON_ARRAYAGG_FUNC:
+    case GEOMETRY_COLLECT_FUNC:
       return true;
     default:
       return false;
@@ -468,7 +504,7 @@ public:
     Updated value is then saved in the field.
   */
   virtual void update_field()=0;
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     set_maybe_null();
     null_value=1;
@@ -525,11 +561,12 @@ public:
     aggregator_clear();
   }
   virtual void make_unique() { force_copy_fields= TRUE; }
-  virtual Field *create_tmp_field(MEM_ROOT *root, bool group, TABLE *table);
+  virtual Field *create_tmp_field(MEM_ROOT *root, bool group, TABLE *table,
+                                  const Tmp_field_param *param);
   Field *create_tmp_field_ex(MEM_ROOT *root, TABLE *table, Tmp_field_src *src,
                              const Tmp_field_param *param) override
   {
-    return create_tmp_field(root, param->group(), table);
+    return create_tmp_field(root, param->group(), table, param);
   }
   bool collect_outer_ref_processor(void *param) override;
   bool init_sum_func_check(THD *thd);
@@ -549,6 +586,8 @@ public:
     aggr= NULL;
     with_distinct= FALSE;
     force_copy_fields= FALSE;
+    filter_expr= NULL;
+    orig_filter= NULL;
   }
 
   /**
@@ -609,6 +648,45 @@ public:
   */
   virtual bool uses_non_standard_aggregator_for_distinct() const
   { return false; }
+};
+
+
+/**
+  Base class for native aggregate function plugins.
+
+  Derived classes implement clear(), add_row(), result accessors and copy
+  methods. aggregation_arg() must be used instead of args[] while consuming
+  rows, so DISTINCT replay can substitute values from its internal temporary
+  storage. DISTINCT replay order is unspecified; order-sensitive
+  implementations must override supports_distinct(). Implement
+  supports_removal() and remove_row() when the state is invertible.
+  FILTER (WHERE ...) is applied by add() and remove(): add_row() and
+  remove_row() are called only for rows that passed the filter.
+*/
+class Item_sum_plugin : public Item_sum
+{
+public:
+  Item_sum_plugin(THD *thd, Item *item): Item_sum(thd, item)
+  { quick_group= false; }
+  Item_sum_plugin(THD *thd, Item_sum_plugin *item): Item_sum(thd, item)
+  { quick_group= false; }
+  enum Sumfunctype sum_func() const override { return PLUGIN_SUM_FUNC; }
+  Field *create_field_for_create_select(MEM_ROOT *root, TABLE *table) override
+  { return create_table_field_from_handler(root, table); }
+  bool fix_fields(THD *thd, Item **ref) override;
+  Item *aggregation_arg(uint i) { return aggr->arg_item(i); }
+  virtual bool supports_distinct() const { return true; }
+  bool add() override final { return filter_passed() ? add_row() : false; }
+  void remove() override final
+  {
+    if (filter_passed())
+      remove_row();
+  }
+  void reset_field() override { DBUG_ASSERT(0); }
+  void update_field() override { DBUG_ASSERT(0); }
+protected:
+  virtual bool add_row()= 0;
+  virtual void remove_row() { DBUG_ASSERT(0); }
 };
 
 
@@ -697,21 +775,24 @@ class Aggregator_distinct : public Aggregator
     instead of calling the relevant val_..() method.
   */
   bool use_distinct_values;
+  Item **distinct_args;
 
 public:
   Aggregator_distinct (Item_sum *sum) :
     Aggregator(sum), table(NULL), tmp_table_param(NULL), tree(NULL),
-    always_null(false), use_distinct_values(false) {}
+    always_null(false), use_distinct_values(false), distinct_args(NULL) {}
   virtual ~Aggregator_distinct ();
   Aggregator_type Aggrtype() override { return DISTINCT_AGGREGATOR; }
 
   bool setup(THD *) override;
-  void clear() override; 
+  void clear() override;
   bool add() override;
   void endup() override;
   my_decimal *arg_val_decimal(my_decimal * value) override;
   double arg_val_real() override;
   bool arg_is_null(bool use_null_value) override;
+  bool is_in_endup_phase() const override { return use_distinct_values; }
+  Item *arg_item(uint i) override;
 
   bool unique_walk_function(void *element);
   bool unique_walk_function_for_count(void *element);
@@ -739,6 +820,7 @@ public:
   my_decimal *arg_val_decimal(my_decimal * value) override;
   double arg_val_real() override;
   bool arg_is_null(bool use_null_value) override;
+  Item *arg_item(uint i) override { return item_sum->get_arg(i); }
 };
 
 
@@ -800,7 +882,7 @@ public:
   {
     return get_date_from_int(thd, ltime, fuzzydate);
   }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     decimals=0;
     max_length=21;
@@ -808,6 +890,9 @@ public:
     null_value=0;
     return false;
   }
+  // block standard processor for never null
+  bool add_maybe_null_after_ora_join_processor(void *arg) override
+  { return 0; }
 };
 
 
@@ -823,7 +908,8 @@ protected:
   my_decimal direct_sum_decimal;
   my_decimal dec_buffs[2];
   uint curr_dec_buff;
-  bool fix_length_and_dec() override;
+  bool m_row_included;
+  bool fix_length_and_dec(THD *thd) override;
 
 public:
   Item_sum_sum(THD *thd, Item *item_par, bool distinct):
@@ -970,7 +1056,7 @@ public:
 
   void fix_length_and_dec_double();
   void fix_length_and_dec_decimal();
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   enum Sumfunctype sum_func () const override
   {
     return has_with_distinct() ? AVG_DISTINCT_FUNC : AVG_FUNC;
@@ -994,7 +1080,8 @@ public:
     return has_with_distinct() ? name_distinct : name_normal;
   }
   Item *copy_or_same(THD* thd) override;
-  Field *create_tmp_field(MEM_ROOT *root, bool group, TABLE *table) override;
+  Field *create_tmp_field(MEM_ROOT *root, bool group, TABLE *table,
+                          const Tmp_field_param *param) override;
   void cleanup() override
   {
     count= 0;
@@ -1055,7 +1142,7 @@ public:
 class Item_sum_variance :public Item_sum_double
 {
   Stddev m_stddev;
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
 
 public:
   uint sample;
@@ -1083,7 +1170,8 @@ public:
     return sample ? name_sample : name_normal;
   }
   Item *copy_or_same(THD* thd) override;
-  Field *create_tmp_field(MEM_ROOT *root, bool group, TABLE *table) override
+  Field *create_tmp_field(MEM_ROOT *root, bool group, TABLE *table,
+                          const Tmp_field_param *param) override
     final;
   void cleanup() override final
   {
@@ -1176,7 +1264,7 @@ public:
     cmp_sign(item->cmp_sign), was_values(item->was_values)
   { }
   bool fix_fields(THD *, Item **) override;
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   void setup_hybrid(THD *thd, Item *item, Item *value_arg);
   void clear() override;
   void direct_add(Item *item);
@@ -1191,8 +1279,10 @@ public:
   {
     return get_arg(0)->real_type_handler();
   }
-  const TYPELIB *get_typelib() const override
-  { return args[0]->get_typelib(); }
+  const Type_extra_attributes type_extra_attributes() const override
+  {
+    return args[0]->type_extra_attributes();
+  }
   void update_field() override;
   void min_max_update_str_field();
   void min_max_update_real_field();
@@ -1203,7 +1293,8 @@ public:
   bool any_value() { return was_values; }
   void no_rows_in_result() override;
   void restore_to_before_no_rows_in_result() override;
-  Field *create_tmp_field(MEM_ROOT *root, bool group, TABLE *table) override;
+  Field *create_tmp_field(MEM_ROOT *root, bool group, TABLE *table,
+                          const Tmp_field_param *param) override;
   void setup_caches(THD *thd) override
   { setup_hybrid(thd, arguments()[0], NULL); }
 };
@@ -1251,6 +1342,42 @@ protected:
 };
 
 
+class Item_sum_any_value final : public Item_sum_min_max
+{
+public:
+  Item_sum_any_value(THD *thd, Item *item_par)
+      : Item_sum_min_max(thd, item_par, 1), has_value(FALSE)
+  {
+  }
+  Item_sum_any_value(THD *thd, Item_sum_any_value *item)
+      : Item_sum_min_max(thd, item), has_value(item->has_value)
+  {
+  }
+
+  bool add() override;
+  void clear() override;
+  void reset_field() override;
+  void update_field() override;
+
+  enum Sumfunctype sum_func() const override { return ANY_VALUE_FUNC; }
+  LEX_CSTRING func_name_cstring() const override
+  {
+    static LEX_CSTRING sum_name= {STRING_WITH_LEN("any_value(")};
+    return sum_name;
+  }
+  Item *copy_or_same(THD* thd) override;
+
+protected:
+  Item *shallow_copy(THD *thd) const override
+  {
+    return get_item_copy<Item_sum_any_value>(thd, this);
+  }
+
+private:
+  bool has_value;
+};
+
+
 class Item_sum_bit :public Item_sum_int
 {
 public:
@@ -1272,7 +1399,7 @@ public:
   void update_field() override;
   const Type_handler *type_handler() const override
   { return &type_handler_ulonglong; }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     if (args[0]->check_type_can_return_int(func_name_cstring()))
       return true;
@@ -1281,6 +1408,9 @@ public:
     null_value= 0;
     return FALSE;
   }
+  // block standard processor for never null
+  bool add_maybe_null_after_ora_join_processor(void *arg) override
+  { return 0; }
   void cleanup() override
   {
     bits= reset_bits;
@@ -1297,7 +1427,9 @@ public:
   {
     if (as_window_function)
     {
-      remove_as_window(args[0]->val_int());
+      ulonglong value= (ulonglong) args[0]->val_int();
+      if (!args[0]->null_value)
+        remove_as_window(value);
       return;
     }
     // Unless we're counting bits, we can not remove anything.
@@ -1449,6 +1581,9 @@ class Item_sum_sp :public Item_sum,
 {
  private:
   bool execute();
+  /* Lets execute() tell "group had zero passing rows" apart from "routine
+     already finished", so it returns NULL only for the former. */
+  bool m_started;
 
 public:
   Item_sum_sp(THD *thd, Name_resolution_context *context_arg, sp_name *name,
@@ -1466,7 +1601,7 @@ public:
   {
     return create_table_field_from_handler(root, table);
   }
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   bool fix_fields(THD *thd, Item **ref) override;
   LEX_CSTRING func_name_cstring() const override;
   const Type_handler *type_handler() const override;
@@ -1533,7 +1668,7 @@ public:
 
 protected:
   Item *shallow_copy(THD *thd) const override
-  { return get_item_copy<Item_sum_sp>(thd, this); }
+  { return NULL; /* not supported */ }
 };
 
 /* Items to get the value of a stored sum function */
@@ -1738,6 +1873,8 @@ public:
         "false" here.
     */
     const_item_cache= false;
+    if (fix_filter(thd))
+      return TRUE;
     memcpy (orig_args, args, sizeof (Item *) * arg_count);
     return check_sum_func(thd, ref);
   }
@@ -1774,7 +1911,7 @@ class Item_sum_udf_float :public Item_udf_sum
   my_decimal *val_decimal(my_decimal *) override;
   const Type_handler *type_handler() const override
   { return &type_handler_double; }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   { fix_num_length_and_dec(); return FALSE; }
   Item *copy_or_same(THD* thd) override;
 
@@ -1804,7 +1941,7 @@ public:
       return &type_handler_ulonglong;
     return &type_handler_slonglong;
   }
-  bool fix_length_and_dec() override { decimals=0; max_length=21; return FALSE; }
+  bool fix_length_and_dec(THD *thd) override { decimals=0; max_length=21; return FALSE; }
   Item *copy_or_same(THD* thd) override;
 
 protected:
@@ -1848,7 +1985,7 @@ public:
   my_decimal *val_decimal(my_decimal *dec) override;
   const Type_handler *type_handler() const override
   { return string_type_handler(); }
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   Item *copy_or_same(THD* thd) override;
 
 protected:
@@ -1881,7 +2018,7 @@ public:
   my_decimal *val_decimal(my_decimal *) override;
   const Type_handler *type_handler() const override
   { return &type_handler_newdecimal; }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   { fix_num_length_and_dec(); return FALSE; }
   Item *copy_or_same(THD* thd) override;
 
@@ -1961,7 +2098,7 @@ public:
     { DBUG_ASSERT(fixed()); null_value=1; return 0; }
   double val_real() { DBUG_ASSERT(fixed()); null_value=1; return 0.0; }
   longlong val_int() { DBUG_ASSERT(fixed()); null_value=1; return 0; }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   { base_flags|= item_base_t::MAYBE_NULL; max_length=0; return FALSE; }
   enum Sumfunctype sum_func () const { return UDF_SUM_FUNC; }
   void clear() {}
@@ -1986,15 +2123,77 @@ int dump_leaf_key(void* key_arg,
                   void* item_arg);
 C_MODE_END
 
-class Item_func_group_concat : public Item_sum
+class Item_sum_str : public Item_sum
 {
+public:
+  Item_sum_str(THD *thd)
+    : Item_sum(thd)
+  {}
+
+  Item_sum_str(THD *thd, Item_sum_str *item)
+    : Item_sum(thd, item)
+  {}
+
+  Item_sum_str(THD *thd, Item *item_par)
+    : Item_sum(thd, item_par)
+  {}
+
+  bool fix_fields(THD *, Item **) override;
+
+  longlong val_int() override
+  {
+    String *res;
+    char *end_ptr;
+    int error;
+    if (!(res= val_str(&str_value)))
+      return (longlong) 0;
+    end_ptr= (char*) res->ptr()+ res->length();
+    return my_strtoll10(res->ptr(), &end_ptr, &error);
+  }
+
+  double val_real() override
+  {
+    int error;
+    const char *end;
+    String *res;
+    if (!(res= val_str(&str_value)))
+      return 0.0;
+    end= res->ptr() + res->length();
+    return (my_strtod(res->ptr(), (char**) &end, &error));
+  }
+
+  my_decimal *val_decimal(my_decimal *decimal_value) override
+  {
+    return val_decimal_from_string(decimal_value);
+  }
+
+  bool get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t fuzzydate) override
+  {
+    return get_date_from_string(thd, ltime, fuzzydate);
+  }
+
+  void no_rows_in_result() override {}
+  void reset_field() override { DBUG_ASSERT(0); }        // not used
+  void update_field() override { DBUG_ASSERT(0); }       // not used
+
 protected:
+  virtual bool fix_fields_impl(THD *, Item **) = 0;
+};
+
+class Item_func_group_concat : public Item_sum_str
+{
   TMP_TABLE_PARAM *tmp_table_param;
   String result;
   String *separator;
   TREE tree_base;
   TREE *tree;
-  size_t tree_len;
+  /*
+    Max total memory we may use for 'tree', including the second tree
+    that repack_tree() needs while it is running.
+    Note that this does not cover BLOB values, as those are stored in
+    table->blob_storage, which is not freed when the tree is repacked.
+  */
+  size_t max_tree_size;
   Item **ref_pointer_array;
 
   /**
@@ -2015,6 +2214,36 @@ protected:
   uint row_count;
   bool distinct;
   bool warning_for_row;
+  /*
+    Set if the result is not what the user would have got with unlimited
+    memory and an unlimited group_concat_max_len. val_str() gives one
+    cut value warning for it.
+  */
+  bool result_cut;
+  /*
+    Set once the note about values cut on their way into blob_storage has
+    been given for this aggregate. One note per statement is enough,
+    however many groups had a value cut. cleanup() clears it, so a
+    statement that is run again gets its own note.
+  */
+  bool cut_note_given;
+  /*
+    Set by dump_leaf_key() when a row it appends carries a value that was
+    cut on its way into blob_storage. The answer is then short by what
+    was cut, which is a warning rather than the note a cut value that
+    never reached the answer gets.
+  */
+  bool value_cut_in_result;
+  /*
+    Set by dump_leaf_key() when it is the one that stops a walk, so that
+    val_str() can tell that apart from the walk itself having failed.
+  */
+  bool walk_stopped;
+  /*
+    Set when the walk of the duplicate filter failed and said nothing
+    about it. val_str() reports the group it never delivered.
+  */
+  bool walk_failed;
   bool always_null;
   bool force_copy_fields;
   /** True if entire result of GROUP_CONCAT has been written to output buffer. */
@@ -2068,27 +2297,8 @@ protected:
   virtual String *get_str_from_field(Item *i, Field *f, String *tmp,
                                      const uchar *key, size_t offset)
     { return f->val_str(tmp, key + offset); }
-  virtual void cut_max_length(String *result,
-                              uint old_length, uint max_length) const;
   bool uses_non_standard_aggregator_for_distinct() const override
     { return distinct; }
-
-public:
-  // Methods used by ColumnStore
-  bool get_distinct() const { return distinct; }
-  uint get_count_field() const { return arg_count_field; }
-  uint get_order_field() const { return arg_count_order; }
-  const String* get_separator() const { return separator; }
-  ORDER** get_order() const { return order; }
-
-public:
-  Item_func_group_concat(THD *thd, Name_resolution_context *context_arg,
-                         bool is_distinct, List<Item> *is_select,
-                         const SQL_I_List<ORDER> &is_order, String *is_separator,
-                         bool limit_clause, Item *row_limit, Item *offset_limit);
-
-  Item_func_group_concat(THD *thd, Item_func_group_concat *item);
-  ~Item_func_group_concat();
   void cleanup() override;
 
   enum Sumfunctype sum_func () const override {return GROUP_CONCAT_FUNC;}
@@ -2108,53 +2318,90 @@ public:
   {
     return add(skip_nulls());
   }
-  void reset_field() override { DBUG_ASSERT(0); }        // not used
-  void update_field() override { DBUG_ASSERT(0); }       // not used
-  bool fix_fields(THD *,Item **) override;
+  bool fix_fields_impl(THD *,Item **) override;
   bool setup(THD *thd) override;
   void make_unique() override;
-  double val_real() override
-  {
-    int error;
-    const char *end;
-    String *res;
-    if (!(res= val_str(&str_value)))
-      return 0.0;
-    end= res->ptr() + res->length();
-    return (my_strtod(res->ptr(), (char**) &end, &error));
-  }
-  longlong val_int() override
-  {
-    String *res;
-    char *end_ptr;
-    int error;
-    if (!(res= val_str(&str_value)))
-      return (longlong) 0;
-    end_ptr= (char*) res->ptr()+ res->length();
-    return my_strtoll10(res->ptr(), &end_ptr, &error);
-  }
-  my_decimal *val_decimal(my_decimal *decimal_value) override
-  {
-    return val_decimal_from_string(decimal_value);
-  }
-  bool get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t fuzzydate) override
-  {
-    return get_date_from_string(thd, ltime, fuzzydate);
-  }
-  String *val_str(String *str) override;
   Item *copy_or_same(THD* thd) override;
-  void no_rows_in_result() override {}
   void print(String *str, enum_query_type query_type) override;
   bool change_context_processor(void *cntx) override
     { context= (Name_resolution_context *)cntx; return FALSE; }
+
+protected:
+  virtual void cut_max_length(String *result,
+                              uint old_length, uint max_length) const;
+  String *val_str(String *str) override;
+
+public:
+  // Methods used by ColumnStore
+  bool get_distinct() const { return distinct; }
+  uint get_count_field() const { return arg_count_field; }
+  uint get_order_field() const { return arg_count_order; }
+  const String* get_separator() const { return separator; }
+  ORDER** get_order() const { return order; }
+
+  Item_func_group_concat(THD *thd, Name_resolution_context *context_arg,
+                         bool is_distinct, List<Item> *is_select,
+                         const SQL_I_List<ORDER> &is_order, String *is_separator,
+                         bool limit_clause, Item *row_limit, Item *offset_limit);
+
+  Item_func_group_concat(THD *thd, Item_func_group_concat *item);
+  ~Item_func_group_concat();
   qsort_cmp2 get_comparator_function_for_distinct();
   qsort_cmp2 get_comparator_function_for_order_by();
   uchar* get_record_pointer();
   uint get_null_bytes();
+  bool insert_to_order_tree(uchar *key);
+  static int dump_leaf_key_to_tree(void *key_arg, element_count count,
+                                   void *item_arg);
 
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_group_concat>(thd, this); }
 };
 
+
+class Item_func_collect : public Item_sum_str
+{
+  uint32 srid;
+  bool has_cached_result;
+  String cached_result;
+  MEM_ROOT *mem_root;
+  bool is_distinct;
+  List<String> geometries;
+  String value;
+  const uint group_collect_max_len;
+
+  void clear() override;
+  bool add() override;
+  void cleanup() override;
+  void remove() override;
+  bool list_contains_element(String* wkb);
+
+  enum Sumfunctype sum_func () const override
+  {
+    return GEOMETRY_COLLECT_FUNC;
+  }
+  const Type_handler *type_handler() const override;
+  String *val_str(String*str) override;
+  LEX_CSTRING func_name_cstring() const override
+  {
+    return { STRING_WITH_LEN("st_collect(") };
+  }
+  Item *copy_or_same(THD* thd) override;
+  bool supports_removal() const override
+  {
+    return true;
+  }
+  bool is_null() override { update_null_value(); return null_value; }
+
+  bool fix_fields_impl(THD *thd,Item **) override;
+
+public:
+  Item_func_collect(THD *thd, bool is_distinct, Item *item_par);
+  Item_func_collect(THD *thd, bool is_distinct, Item_func_collect *item);
+
+protected:
+  Item *shallow_copy(THD *thd) const override
+  { return get_item_copy<Item_func_collect>(thd, this); }
+};
 #endif /* ITEM_SUM_INCLUDED */

@@ -36,6 +36,16 @@ stat_value	1
 sample_size	NULL
 stat_description	Number of leaf pages in the index
 index_name	PRIMARY
+stat_name	n_nonnull_fld01
+stat_value	0
+sample_size	1
+stat_description	a
+index_name	PRIMARY
+stat_name	n_nonnull_fld02
+stat_value	0
+sample_size	1
+stat_description	b
+index_name	PRIMARY
 stat_name	size
 stat_value	1
 sample_size	NULL
@@ -65,6 +75,26 @@ stat_name	n_leaf_pages
 stat_value	1
 sample_size	NULL
 stat_description	Number of leaf pages in the index
+index_name	idx
+stat_name	n_nonnull_fld01
+stat_value	0
+sample_size	1
+stat_description	c
+index_name	idx
+stat_name	n_nonnull_fld02
+stat_value	0
+sample_size	1
+stat_description	d
+index_name	idx
+stat_name	n_nonnull_fld03
+stat_value	0
+sample_size	1
+stat_description	a
+index_name	idx
+stat_name	n_nonnull_fld04
+stat_value	0
+sample_size	1
+stat_description	b
 index_name	idx
 stat_name	size
 stat_value	1
@@ -125,22 +155,22 @@ WHERE
 table_name = 'test_ps_fetch' AND
 index_name = 'idx' AND
 stat_name = 'n_diff_pfx02';
-FLUSH TABLE test_ps_fetch;
+RENAME TABLE test_ps_fetch TO tmp, tmp TO test_ps_fetch;
 SELECT seq_in_index, column_name, cardinality
 FROM information_schema.statistics WHERE table_name = 'test_ps_fetch'
 ORDER BY index_name, seq_in_index;
 seq_in_index	1
 column_name	c
-cardinality	6
+cardinality	3
 seq_in_index	2
 column_name	d
-cardinality	22
+cardinality	11
 seq_in_index	1
 column_name	a
-cardinality	40
+cardinality	20
 seq_in_index	2
 column_name	b
-cardinality	200
+cardinality	90
 SELECT
 table_rows, avg_row_length, max_data_length, index_length
 FROM information_schema.tables WHERE table_name = 'test_ps_fetch';
@@ -177,9 +207,9 @@ DROP TABLE t1;
 #
 # MDEV-33462 Disallow LOCK=NONE operation on statistics table
 #
-ALTER TABLE mysql.innodb_table_stats FORCE, LOCK=NONE;
+ALTER TABLE mysql.innodb_table_stats FORCE, LOCK=NONE, ALGORITHM=INPLACE;
 ERROR 0A000: LOCK=NONE is not supported. Reason: innodb_table_stats. Try LOCK=SHARED
-ALTER TABLE mysql.innodb_index_stats FORCE, LOCK=NONE;
+ALTER TABLE mysql.innodb_index_stats FORCE, LOCK=NONE, ALGORITHM=INPLACE;
 ERROR 0A000: LOCK=NONE is not supported. Reason: innodb_index_stats. Try LOCK=SHARED
 #
 #  MDEV-34474 InnoDB: Failing assertion: stat_n_leaf_pages > 0

@@ -33,7 +33,7 @@ explain
 select * from t2, (select * from t1 where b >= 'c') as t
    where t2.c=t.a;
 
---echo # rename fields returned by the specication when defining t
+--echo # rename fields returned by the specification when defining t
 with t(f1,f2) as (select * from t1 where b >= 'c') 
   select * from t2,t where t2.c=t.f1;
 explain
@@ -52,7 +52,7 @@ explain
 select * from t2, (select a, count(*) from t1 where b >= 'c' group by a) as t 
   where t2.c=t.a;
 
---echo # specivication of t contains having
+--echo # specification of t contains having
 with t as (select a, count(*) from t1 where b >= 'c'
              group by a having count(*)=1 ) 
  select * from t2,t where t2.c=t.a; 
@@ -2026,3 +2026,18 @@ drop table t,s;
 eval $q1;
 
 --echo # End of 10.4 tests
+
+--echo #
+--echo # MDEV-41808 repeated CTE references keep reparsing exponentially on time and memory
+--echo #
+let $q= with cte0 as (select 1 as a);
+let $i= 1;
+while ($i <= 20)
+{
+  let $q= $q, cte$i as (select * from cte$(($i-1)) union all select * from cte$(($i-1)));
+  inc $i;
+}
+--error ER_TOO_MANY_DEFINITIONS_IN_WITH_CLAUSE
+eval $q select * from cte$(($i-1));
+
+--echo # End of 10.11 tests

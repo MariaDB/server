@@ -114,6 +114,8 @@ FULLTEXT(title,body)) ENGINE=InnoDB;
 INSERT INTO mdev19073 (title, body) VALUES
 ('MySQL Tutorial', 'DBMS stands for Database...');
 CREATE FULLTEXT INDEX idx ON mdev19073(title, body);
+Warnings:
+Note	1831	Duplicate index `idx`. This is deprecated and will be disallowed in a future release
 CREATE TABLE mdev19073_2 LIKE mdev19073;
 INSERT INTO mdev19073_2 (title, body) VALUES
 ('MySQL Tutorial', 'DBMS stands for Database...');
@@ -158,6 +160,8 @@ DROP TABLE mdev19073, mdev19073_2;
 # MDEV-28706  Redundant InnoDB table fails during alter
 #
 SET @@global.innodb_file_per_table = 0;
+Warnings:
+Warning	1287	'@@innodb_file_per_table' is deprecated and will be removed in a future release
 CREATE TABLE t1 (
 col_int INTEGER, col_text TEXT,
 col_text_1 TEXT
@@ -166,6 +170,23 @@ ALTER TABLE t1 ADD FULLTEXT KEY `ftidx` ( col_text ) ;
 INSERT INTO t1 VALUES ( 1255, "mariadb", "InnoDB");
 # restart
 ALTER TABLE t1 ADD FULLTEXT(col_text_1);
+DROP TABLE t1;
+#
+# MDEV-41757 Phrase search misses rows of a FULLTEXT index built over
+# rows with an empty string in an earlier indexed column
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a TEXT, c TEXT, FULLTEXT(a, c))
+ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, '', 'hello world'), (2, NULL, 'hello world'),
+(3, 'x', 'hello world'), (4, REPEAT('long ', 4000), 'hello world');
+# restart
+SELECT id FROM t1 WHERE MATCH(a, c) AGAINST('"hello world"' IN BOOLEAN MODE)
+ORDER BY id;
+id
+1
+2
+3
+4
 DROP TABLE t1;
 SELECT * FROM information_schema.innodb_sys_tables WHERE name LIKE 'test/%';
 TABLE_ID	NAME	FLAG	N_COLS	SPACE	ROW_FORMAT	ZIP_PAGE_SIZE	SPACE_TYPE

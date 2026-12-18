@@ -25,7 +25,7 @@ CREATE TABLE t1
   TRANSLATOR CHAR(40),
   PUBLISHER CHAR(40),
   DATEPUB INT(4)
-) ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='xsample.xml'
+) ENGINE=CONNECT CHARSET=latin1 TABLE_TYPE=XML FILE_NAME='xsample.xml'
   OPTION_LIST='xmlsup=libxml2';
 SELECT * FROM t1;
 DROP TABLE t1;
@@ -41,7 +41,7 @@ CREATE TABLE t1
   TRANSLATOR CHAR(40),
   PUBLISHER CHAR(40),
   DATEPUB INT(4)
-) ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='xsample.xml'
+) ENGINE=CONNECT CHARSET=latin1 TABLE_TYPE=XML FILE_NAME='xsample.xml'
   OPTION_LIST='xmlsup=libxml2';
 SELECT * FROM t1;
 DROP TABLE t1;
@@ -54,7 +54,7 @@ CREATE TABLE t1 (
   ISBN CHAR(15),
   LANG CHAR(2),
   SUBJECT CHAR(32)
-) ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='xsample.xml'
+) ENGINE=CONNECT CHARSET=latin1 TABLE_TYPE=XML FILE_NAME='xsample.xml'
   OPTION_LIST='Coltype=@,xmlsup=libxml2';
 SELECT * FROM t1;
 DROP TABLE t1;
@@ -67,7 +67,7 @@ CREATE TABLE t1 (
   isbn CHAR(15),
   LANG CHAR(2),
   SUBJECT CHAR(32)
-) ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='xsample.xml'
+) ENGINE=CONNECT CHARSET=latin1 TABLE_TYPE=XML FILE_NAME='xsample.xml'
   OPTION_LIST='Coltype=@,xmlsup=libxml2';
 SELECT * FROM t1;
 DROP TABLE t1;
@@ -85,7 +85,7 @@ CREATE TABLE t1 (
   TRANSLATOR CHAR(40),
   PUBLISHER CHAR(40),
   DATEPUB INT(4)
-) ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='xsample.xml'
+) ENGINE=CONNECT CHARSET=latin1 TABLE_TYPE=XML FILE_NAME='xsample.xml'
   TABNAME='BIBLIO' OPTION_LIST='rownode=BOOK'
   OPTION_LIST='xmlsup=libxml2';
 SELECT * FROM t1;
@@ -106,7 +106,7 @@ CREATE TABLE t1 (
   TRANSLATOR CHAR(40),
   PUBLISHER CHAR(40),
   DATEPUB INT(4)
-) ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='xsample2.xml'
+) ENGINE=CONNECT CHARSET=latin1 TABLE_TYPE=XML FILE_NAME='xsample2.xml'
   TABNAME='BIBLIO'
   OPTION_LIST='rownode=BOOK,xmlsup=libxml2';
 INSERT INTO t1 (ISBN, LANG, SUBJECT, AUTHOR, TITLE, PUBLISHEr, DATEPUB)
@@ -135,7 +135,7 @@ CREATE TABLE t1 (
   publisher  CHAR(20) XPATH='PUBLISHER/NAME',
   location   CHAR(20) XPATH='PUBLISHER/PLACE',
   year       INT(4)   XPATH='DATEPUB'
-) ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='xsample.xml'
+) ENGINE=CONNECT CHARSET=latin1 TABLE_TYPE=XML FILE_NAME='xsample.xml'
   TABNAME='BIBLIO' OPTION_LIST='rownode=BOOK,skipnull=1,xmlsup=libxml2';
 SELECT * FROM t1;
 SELECT isbn, title, translated, tranfn, tranln, location FROM t1
@@ -179,7 +179,7 @@ DROP TABLE t1;
 CREATE TABLE t1
 (
   isbn       CHAR(15) XPATH='@isbn'
-) ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='xsample.xml'
+) ENGINE=CONNECT CHARSET=latin1 TABLE_TYPE=XML FILE_NAME='xsample.xml'
   TABNAME='BIBLIO' OPTION_LIST='rownode=BOOK,skipnull=1,xmlsup=libxml2';
 SELECT * FROM t1;
 DROP TABLE t1;
@@ -193,16 +193,16 @@ DROP TABLE t1;
 CREATE TABLE t1
 (
   c CHAR(16)
-) ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='latin1.xml'
+) ENGINE=CONNECT CHARSET=latin1 TABLE_TYPE=XML FILE_NAME='latin1.xml'
   OPTION_LIST='xmlsup=libxml2'
   DATA_CHARSET=latin1;
 
 CREATE TABLE t1
 (
   c CHAR(16)
-) ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='latin1.xml'
+) ENGINE=CONNECT CHARSET=latin1 TABLE_TYPE=XML FILE_NAME='latin1.xml'
   OPTION_LIST='xmlsup=libxml2'
-  DATA_CHARSET=utf8;
+  DATA_CHARSET=utf8mb3;
 SHOW CREATE TABLE t1;
 SELECT c, HEX(c) FROM t1;
 DROP TABLE t1;
@@ -210,7 +210,7 @@ DROP TABLE t1;
 CREATE TABLE t1
 (
   c CHAR(16)
-) ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='latin1.xml'
+) ENGINE=CONNECT CHARSET=latin1 TABLE_TYPE=XML FILE_NAME='latin1.xml'
   OPTION_LIST='xmlsup=libxml2';
 SELECT c, HEX(c) FROM t1;
 DROP TABLE t1;
@@ -218,7 +218,7 @@ DROP TABLE t1;
 CREATE TABLE t1
 (
   c CHAR(16) CHARACTER SET utf8
-) ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='latin1.xml'
+) ENGINE=CONNECT CHARSET=latin1 TABLE_TYPE=XML FILE_NAME='latin1.xml'
   OPTION_LIST='xmlsup=libxml2';
 SELECT c, HEX(c) FROM t1;
 DROP TABLE t1;
@@ -231,7 +231,7 @@ DROP TABLE t1;
 CREATE TABLE t1
 (
   c CHAR(16) CHARACTER SET cp1251
-) ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='latin1.xml'
+) ENGINE=CONNECT CHARSET=latin1 TABLE_TYPE=XML FILE_NAME='latin1.xml'
   OPTION_LIST='xmlsup=libxml2';
 SELECT c, HEX(c) FROM t1;
 DROP TABLE t1;
@@ -318,3 +318,52 @@ SELECT CAST(@a AS CHAR CHARACTER SET latin1);
 --remove_file $MYSQLD_DATADIR/test/xsample.xml
 --remove_file $MYSQLD_DATADIR/test/latin1.xml
 --remove_file $MYSQLD_DATADIR/test/cp1251.xml
+
+--echo #
+--echo # MDEV-41405 ASAN stack-buffer-overflow TDBXML::Initialize/TDBXML::OpenDB
+--echo # after insert into CONNECT table
+--echo #
+# Create x.xml so that the inserts below go into an existing file
+CREATE TABLE t1 (id INT)
+  ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='x.xml'
+  OPTION_LIST='XmlDB=root89,xmlsup=libxml2';
+INSERT INTO t1 VALUES (1);
+DROP TABLE t1;
+
+let $xmldb= `SELECT REPEAT('A', 240)`;
+--replace_result $xmldb XMLDB
+eval CREATE TABLE t2 (id INT)
+  ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='x.xml'
+  OPTION_LIST='XmlDB=$xmldb,xmlsup=libxml2';
+--replace_regex /A{60,}/XMLDB/
+--error ER_GET_ERRMSG
+INSERT INTO t2 VALUES (2);
+DROP TABLE t2;
+--remove_file $MYSQLD_DATADIR/test/x.xml
+
+# Long XmlDB node created by t3 must be found by t4 and t5
+--replace_result $xmldb XMLDB
+eval CREATE TABLE t3 (id INT)
+  ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='y.xml'
+  OPTION_LIST='XmlDB=$xmldb,xmlsup=libxml2';
+--replace_result $xmldb XMLDB
+eval CREATE TABLE t4 (id INT)
+  ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='y.xml'
+  OPTION_LIST='XmlDB=$xmldb,xmlsup=libxml2';
+--replace_result $xmldb XMLDB
+eval CREATE TABLE t5 (id INT)
+  ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='y.xml'
+  OPTION_LIST='XmlDB=/$xmldb,xmlsup=libxml2';
+INSERT INTO t3 VALUES (3);
+INSERT INTO t4 VALUES (4);
+INSERT INTO t5 VALUES (5);
+DROP TABLE t3, t4, t5;
+--chmod 0777 $MYSQLD_DATADIR/test/y.xml
+--replace_result $MYSQLD_DATADIR MYSQLD_DATADIR
+--eval SET @a=LOAD_FILE('$MYSQLD_DATADIR/test/y.xml')
+SELECT REPLACE(@a, REPEAT('A', 240), 'XMLDB') AS y;
+--remove_file $MYSQLD_DATADIR/test/y.xml
+
+--echo #
+--echo # End of 10.11 tests
+--echo #

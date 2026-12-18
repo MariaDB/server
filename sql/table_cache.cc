@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2012, Oracle and/or its affiliates.
-   Copyright (c) 2010, 2022, MariaDB Corporation.
+   Copyright (c) 2010, 2026, MariaDB plc.
    Copyright (C) 2013 Sergey Vojtovich and MariaDB Foundation
 
    This program is free software; you can redistribute it and/or modify
@@ -56,7 +56,7 @@
 /** Configuration. */
 ulong tdc_size; /**< Table definition cache threshold for LRU eviction. */
 ulong tc_size; /**< Table cache threshold for LRU eviction. */
-uint32 tc_instances;
+READ_ONLY_SYSVAR uint32 tc_instances;
 static size_t tc_allocated_size;
 static std::atomic<uint32_t> tc_active_instances(1);
 static std::atomic<bool> tc_contention_warning_reported;
@@ -159,7 +159,7 @@ struct Table_cache_instance
   /**
     Lock table cache mutex and check contention.
 
-    Instance is considered contested if more than 20% of mutex acquisiotions
+    Instance is considered contested if more than 20% of mutex acquisitions
     can't be served immediately. Up to 100 000 probes may be performed to avoid
     instance activation on short sporadic peaks. 100 000 is estimated maximum
     number of queries one instance can serve in one second.
@@ -168,8 +168,8 @@ struct Table_cache_instance
     system, that is expected number of instances is activated within reasonable
     warmup time. It may have to be adjusted for other systems.
 
-    Only TABLE object acquistion is instrumented. We intentionally avoid this
-    overhead on TABLE object release. All other table cache mutex acquistions
+    Only TABLE object acquisition is instrumented. We intentionally avoid this
+    overhead on TABLE object release. All other table cache mutex acquisitions
     are considered out of hot path and are not instrumented either.
   */
   void lock_and_check_contention(uint32_t n_instances, uint32_t instance)
@@ -300,7 +300,7 @@ static void tc_remove_all_unused_tables(TDC_element *element,
   - free resources related to unused objects
 
   @note This is called by 'handle_manager' when one wants to
-        periodicly flush all not used tables.
+        periodically flush all not used tables.
 */
 
 static my_bool tc_purge_callback(void *_element, void *_purge_tables)
@@ -539,7 +539,7 @@ static void tdc_delete_share_from_hash(TDC_element *element)
 
 
 /**
-  Prepeare table share for use with table definition cache.
+  Prepare table share for use with table definition cache.
 */
 
 static void lf_alloc_constructor(uchar *arg)
@@ -632,7 +632,7 @@ bool tdc_init(void)
   minimal in order to reduce number of references to pluggable engines.
 */
 
-void tdc_start_shutdown(void)
+void tdc_start_shutdown(bool use_dummy_thd)
 {
   DBUG_ENTER("tdc_start_shutdown");
   if (tdc_inited)
@@ -645,8 +645,50 @@ void tdc_start_shutdown(void)
     */
     tdc_size= 0;
     tc_size= 0;
+
+    THD *thd= nullptr;
+    bool reset_back_current_thd= false;
+
+    if (use_dummy_thd && _current_thd() == nullptr)
+    {
+      /*
+        There is no active THD, use the surrogate one to handle memory
+        allocations in Sql_alloc::operator new() that uses current_thd()
+        for getting THD to get access to memory allocation API
+      */
+      thd= new THD(0);
+      DBUG_ASSERT(thd != nullptr);
+
+      thd->store_globals();
+      thd->init();
+      thd->set_query_inner((char*) STRING_WITH_LEN("intern:tdc_start_shutdown"),
+                           default_charset_info);
+
+      reset_back_current_thd= true;
+    }
     /* Free all cached but unused TABLEs and TABLE_SHAREs. */
+    /*
+      purge_tables() iterates along opened tables close every one of them.
+      In case tables use triggers it results in destroying sp_head objects
+      for every associated trigger. Destroying an object of the sp_head class
+      leads to deleting sp_instr objects. In case some of SP instruction
+      were previously re-parsed by the reason of changes in tables metadata,
+      the method
+         sp_head::register_instr_mem_root_for_deallocation()
+      is called to add a memory root used for re-parsing to the list of
+      mem_roots to be freed on sp_head destruction. Mem_roots for later
+      destruction are placed on the List that use current_thd() for memory
+      allocation. That is the reason why the dummy THD is created before
+      in case there is no active THD at the moment the function
+      tdc_start_shutdown is invoked.
+    */
     purge_tables();
+
+    if (reset_back_current_thd)
+    {
+      thd->reset_globals();
+      delete thd;
+    }
   }
   DBUG_VOID_RETURN;
 }
@@ -845,11 +887,14 @@ retry:
     lf_hash_search_unpin(thd->tdc_hash_pins);
     DBUG_ASSERT(element);
 
-    if (!(share= alloc_table_share(tl->db.str, tl->table_name.str, key, key_length)))
+    if (!(share= alloc_table_share(tl->db.str, tl->table_name.str, key,
+                                   key_length)))
     {
       lf_hash_delete(&tdc_hash, thd->tdc_hash_pins, key, key_length);
       DBUG_RETURN(0);
     }
+    if (tl->sequence)
+      share->table_type= TABLE_TYPE_SEQUENCE;   // Marker if error
 
     /* note that tdc_acquire_share() *always* uses discovery */
     open_table_def(thd, share, flags | GTS_USE_DISCOVERY);

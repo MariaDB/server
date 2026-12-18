@@ -30,6 +30,7 @@
 #define NUMBER_OF_FIELDS_TO_IDENTIFY_WORKER 2
 #include "slave.h"
 #include "rpl_mi.h"
+#include "rpl_constants.h"
 
 namespace
 {
@@ -67,10 +68,10 @@ static rpl_group_info* wsrep_relay_group_init(THD* thd, const char* log_fname)
 {
   Relay_log_info* rli= new Relay_log_info(false);
 
-  if (!rli->relay_log.description_event_for_exec)
+  if (!rli->relay_log.description_event_for_sql_thread)
   {
-    rli->relay_log.description_event_for_exec=
-      new Format_description_log_event(4);
+    rli->relay_log.description_event_for_sql_thread=
+      new Format_description_log_event(4, 0, BINLOG_CHECKSUM_ALG_OFF);
   }
 
   static LEX_CSTRING connection_name= { STRING_WITH_LEN("wsrep") };
@@ -114,26 +115,13 @@ static void wsrep_setup_uk_and_fk_checks(THD* thd)
   else
     thd->variables.option_bits&= ~OPTION_RELAXED_UNIQUE_CHECKS;
 
-  thd->variables.option_bits&= ~OPTION_NO_FOREIGN_KEY_CHECKS;
+  if (wsrep_check_mode(WSREP_MODE_APPLIER_SKIP_FK_CHECKS_IN_IST) &&
+      !wsrep_ready_get())
+    thd->variables.option_bits|= OPTION_NO_FOREIGN_KEY_CHECKS;
+  else
+    thd->variables.option_bits&= ~OPTION_NO_FOREIGN_KEY_CHECKS;
 }
 
-static int apply_events(THD*                       thd,
-                        Relay_log_info*            rli,
-                        const wsrep::const_buffer& data,
-                        wsrep::mutable_buffer&     err,
-                        bool const                 include_msg)
-{
-  int const ret= wsrep_apply_events(thd, rli, data.data(), data.size());
-  if (ret || wsrep_thd_has_ignored_error(thd))
-  {
-    if (ret)
-    {
-      wsrep_store_error(thd, err, include_msg);
-    }
-    wsrep_dump_rbr_buf_with_header(thd, data.data(), data.size());
-  }
-  return ret;
-}
 
 /****************************************************************************
                          High priority service
@@ -164,6 +152,10 @@ Wsrep_high_priority_service::Wsrep_high_priority_service(THD* thd)
      same commit ordering algorithm in group commit control
    */
   thd->variables.option_bits|= OPTION_BIN_LOG;
+
+  /* Allow applying in a transaction read-only context */
+  thd->tx_read_only= false;
+  thd->variables.tx_read_only= false;
 
   thd->net.vio= 0;
   thd->reset_db(&db_str);
@@ -442,7 +434,7 @@ int Wsrep_high_priority_service::apply_toi(const wsrep::ws_meta& ws_meta,
 #endif
 
   thd->set_time();
-  int ret= apply_events(thd, m_rli, data, err, false);
+  int ret= wsrep_apply_events(thd, m_rli, data, err, false);
   wsrep_thd_set_ignored_error(thd, false);
   trans_commit(thd);
 
@@ -555,8 +547,10 @@ void Wsrep_high_priority_service::debug_crash(const char* crash_point)
                            Applier service
 *****************************************************************************/
 
-Wsrep_applier_service::Wsrep_applier_service(THD* thd)
+Wsrep_applier_service::Wsrep_applier_service(THD* thd,
+                                             bool is_slave_applier_thread)
   : Wsrep_high_priority_service(thd)
+  , m_is_slave_applier_thread(is_slave_applier_thread)
 {
   thd->wsrep_applier_service= this;
   thd->wsrep_cs().open(wsrep::client_id(thd->thread_id));
@@ -610,7 +604,7 @@ int Wsrep_applier_service::apply_write_set(const wsrep::ws_meta& ws_meta,
 #endif /* ENABLED_DEBUG_SYNC */
 
   wsrep_setup_uk_and_fk_checks(thd);
-  int ret= apply_events(thd, m_rli, data, err, true);
+  int ret= wsrep_apply_events(thd, m_rli, data, err, true);
 
   thd->close_temporary_tables();
   if (!ret && !wsrep::commits_transaction(ws_meta.flags()))
@@ -640,14 +634,57 @@ void Wsrep_applier_service::after_apply()
 
 bool Wsrep_applier_service::check_exit_status() const
 {
+  /* This object is not one of the threads wsrep_running_applier_threads
+     counts (see m_is_slave_applier_thread), so it must never decide to
+     exit on the pool's behalf: it has no corresponding OS thread whose
+     actual exit would make such a decrement correct. */
+  if (!m_is_slave_applier_thread)
+  {
+    mysql_mutex_lock(&LOCK_wsrep_slave_threads);
+    if (wsrep_slave_count_change < 0)
+      WSREP_DEBUG("check_exit_status(): streaming-applier bookkeeping "
+                  "thread %llu leaves a pending wsrep_slave_threads "
+                  "reduction unconsumed; a real applier thread still "
+                  "has to exit for it", m_thd->thread_id);
+    mysql_mutex_unlock(&LOCK_wsrep_slave_threads);
+    return false;
+  }
+
   bool ret= false;
   mysql_mutex_lock(&LOCK_wsrep_slave_threads);
   if (wsrep_slave_count_change < 0)
   {
     ++wsrep_slave_count_change;
+    /* This thread will not reach the end of the applier thread exit
+       path in wsrep_mysqld.cc, where wsrep_running_applier_threads is
+       normally decremented, until well after this point. Decrement it
+       here instead, in the same critical section, so a
+       wsrep_slave_threads increase that lands before this thread has
+       actually finished exiting still sees the post-exit count and
+       creates the right number of new appliers. wsrep_applier_is_exiting
+       tells that later code this thread's share of the count is
+       already accounted for, so it must not decrement it again. */
+    DBUG_ASSERT(wsrep_running_applier_threads > 0);
+    --wsrep_running_applier_threads;
+    m_thd->wsrep_applier_is_exiting= true;
     ret= true;
   }
   mysql_mutex_unlock(&LOCK_wsrep_slave_threads);
+#ifdef ENABLED_DEBUG_SYNC
+  /* An applier thread is not a client connection: a test cannot arm a
+     sync point on it via its own SET DEBUG_SYNC. Set the action here,
+     on the thread's own behalf, gated by a global debug keyword a test
+     can set from any session. Must run here, right after committing to
+     exit: by the time this thread unwinds back through its generic
+     wsrep_mysqld.cc wrapper, thd->killed is already set, and
+     DEBUG_SYNC's wait loop will not block an already-killed thread. */
+  if (ret)
+    DBUG_EXECUTE_IF("wsrep_applier_thread_exiting_notify_and_wait",
+       debug_sync_set_action(m_thd,
+       STRING_WITH_LEN("now SIGNAL wsrep_applier_thread_exiting"
+                       " WAIT_FOR wsrep_applier_thread_exiting_continue"));
+    );
+#endif /* ENABLED_DEBUG_SYNC */
   return ret;
 }
 
@@ -779,7 +816,7 @@ int Wsrep_replayer_service::apply_write_set(const wsrep::ws_meta& ws_meta,
                                           ws_meta,
                                           thd->wsrep_sr().fragments());
   }
-  ret= ret || apply_events(thd, m_rli, data, err, true);
+  ret= ret || wsrep_apply_events(thd, m_rli, data, err, true);
   thd->close_temporary_tables();
   if (!ret && !wsrep::commits_transaction(ws_meta.flags()))
   {

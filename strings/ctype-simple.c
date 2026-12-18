@@ -21,6 +21,7 @@
 #include <errno.h>
 
 #include "stdarg.h"
+#include "my_bit.h"
 
 /*
   Returns the number of bytes required for strnxfrm().
@@ -72,74 +73,109 @@ size_t my_strnxfrmlen_simple(CHARSET_INFO *cs, size_t len)
 */
 
 
-size_t my_strnxfrm_simple_internal(CHARSET_INFO * cs,
-                                   uchar *dst, size_t dstlen, uint *nweights,
-                                   const uchar *src, size_t srclen)
+my_strnxfrm_ret_t
+my_strnxfrm_simple_internal(CHARSET_INFO * cs,
+                            uchar *dst, size_t dstlen, uint *nweights,
+                            const uchar *src, size_t srclen)
 {
   const uchar *map= cs->sort_order;
+  const uchar *src0= src;
   uchar *d0= dst;
   uint frmlen;
+  uint warnings= 0;
   if ((frmlen= (uint)MY_MIN(dstlen, *nweights)) > srclen)
     frmlen= (uint)srclen;
+  if (frmlen < srclen)
+    warnings= MY_STRNXFRM_TRUNCATED_WEIGHT_REAL_CHAR;
+  *nweights-= frmlen;
   if (dst != src)
   {
     const uchar *end;
     for (end= src + frmlen; src < end;)
       *dst++= map[*src++];
+    return my_strnxfrm_ret_construct(dst - d0, src - src0, warnings);
   }
   else
   {
     const uchar *end;
     for (end= dst + frmlen; dst < end; dst++)
       *dst= map[(uchar) *dst];
+    return my_strnxfrm_ret_construct(dst - d0, dst - d0, warnings);
   }
-  *nweights-= frmlen;
-  return dst - d0;
+  return my_strnxfrm_ret_construct(0,0,0); /*Make compiler happy */
 }
 
 
-size_t my_strnxfrm_simple(CHARSET_INFO * cs,
-                          uchar *dst, size_t dstlen, uint nweights,
-                          const uchar *src, size_t srclen, uint flags)
+my_strnxfrm_ret_t my_strnxfrm_simple(CHARSET_INFO * cs,
+                                     uchar *dst, size_t dstlen, uint nweights,
+                                     const uchar *src, size_t srclen,
+                                     uint flags)
 {
-  uchar *d0= dst;
-  dst= d0 + my_strnxfrm_simple_internal(cs, dst, dstlen, &nweights,
-                                        src, srclen);
-  return my_strxfrm_pad_desc_and_reverse(cs, d0, dst, d0 + dstlen,
-                                         nweights, flags, 0);
+  my_strnxfrm_ret_t rc= my_strnxfrm_simple_internal(cs, dst, dstlen, &nweights,
+                                                    src, srclen);
+  my_strnxfrm_ret_t rcpad= my_strxfrm_pad_desc_and_reverse(cs, dst,
+                                                    dst + rc.m_result_length,
+                                                    dst + dstlen,
+                                                    nweights, flags, 0);
+  return my_strnxfrm_ret_construct(rcpad.m_result_length,
+                                   rc.m_source_length_used,
+                                   rc.m_warnings | rcpad.m_warnings);
 }
 
 
-size_t my_strnxfrm_simple_nopad(CHARSET_INFO * cs,
-                                uchar *dst, size_t dstlen, uint nweights,
-                                const uchar *src, size_t srclen, uint flags)
+my_strnxfrm_ret_t
+my_strnxfrm_simple_nopad(CHARSET_INFO * cs,
+                         uchar *dst, size_t dstlen, uint nweights,
+                         const uchar *src, size_t srclen, uint flags)
 {
-  uchar *d0= dst;
-  dst= d0 + my_strnxfrm_simple_internal(cs, dst, dstlen, &nweights,
-                                        src, srclen);
-  return my_strxfrm_pad_desc_and_reverse_nopad(cs, d0, dst, d0 + dstlen,
-                                               nweights, flags, 0);
+  my_strnxfrm_ret_t rc= my_strnxfrm_simple_internal(cs, dst, dstlen, &nweights,
+                                                    src, srclen);
+  my_strnxfrm_ret_t rcpad= my_strxfrm_pad_desc_and_reverse_nopad(cs, dst,
+                                                    dst + rc.m_result_length,
+                                                    dst + dstlen,
+                                                    nweights, flags, 0);
+  return my_strnxfrm_ret_construct(rcpad.m_result_length,
+                                   rc.m_source_length_used,
+                                   rc.m_warnings | rcpad.m_warnings);
 }
 
 
 int my_strnncoll_simple(CHARSET_INFO * cs, const uchar *s, size_t slen, 
                         const uchar *t, size_t tlen,
-                        my_bool t_is_prefix)
+                        my_bool *t_is_prefix)
 {
   size_t len = ( slen > tlen ) ? tlen : slen;
   const uchar *map= cs->sort_order;
-  if (t_is_prefix && slen > tlen)
-    slen=tlen;
+  my_bool dummy;
+
+  if (t_is_prefix)
+  {
+    *t_is_prefix= 0;
+    if (slen > tlen)
+    {
+      *t_is_prefix= 1;
+      slen= tlen;
+    }
+  }
+  else
+    t_is_prefix= &dummy;
+
   while (len--)
   {
     if (map[*s++] != map[*t++])
+    {
+      *t_is_prefix= 0;
       return ((int) map[s[-1]] - (int) map[t[-1]]);
+    }
   }
   /*
     We can't use (slen - tlen) here as the result may be outside of the
     precision of a signed int
   */
-  return slen > tlen ? 1 : slen < tlen ? -1 : 0 ;
+  if (tlen == slen)
+    return 0;
+  *t_is_prefix= 0;
+  return slen > tlen ? 1 : -1;
 }
 
 
@@ -175,7 +211,6 @@ int my_strnncollsp_simple(CHARSET_INFO * cs, const uchar *a, size_t a_length,
 {
   const uchar *map= cs->sort_order, *end;
   size_t length;
-  int res;
 
   end= a + (length= MY_MIN(a_length, b_length));
   while (a < end)
@@ -183,7 +218,6 @@ int my_strnncollsp_simple(CHARSET_INFO * cs, const uchar *a, size_t a_length,
     if (map[*a++] != map[*b++])
       return ((int) map[a[-1]] - (int) map[b[-1]]);
   }
-  res= 0;
   if (a_length != b_length)
   {
     int swap= 1;
@@ -197,15 +231,14 @@ int my_strnncollsp_simple(CHARSET_INFO * cs, const uchar *a, size_t a_length,
       a_length= b_length;
       a= b;
       swap= -1;                                 /* swap sign of result */
-      res= -res;
     }
     for (end= a + a_length-length; a < end ; a++)
     {
       if (map[*a] != map[' '])
-	return (map[*a] < map[' ']) ? -swap : swap;
+        return (map[*a] < map[' ']) ? -swap : swap;
     }
   }
-  return res;
+  return 0;
 }
 
 
@@ -255,6 +288,7 @@ size_t my_caseup_8bit(CHARSET_INFO * cs, const char *src, size_t srclen,
 {
   const char *end= src + srclen;
   register const uchar *map= cs->to_upper;
+  DBUG_ASSERT(src != NULL); /* Avoid UBSAN nullptr-with-offset */
   DBUG_ASSERT(srclen <= dstlen);
   for ( ; src != end ; src++)
     *dst++= (char) map[(uchar) *src];
@@ -267,6 +301,7 @@ size_t my_casedn_8bit(CHARSET_INFO * cs, const char *src, size_t srclen,
 {
   const char *end= src + srclen;
   register const uchar *map=cs->to_lower;
+  DBUG_ASSERT(src != NULL); /* Avoid UBSAN nullptr-with-offset */
   DBUG_ASSERT(srclen <= dstlen);
   for ( ; src != end ; src++)
     *dst++= (char) map[(uchar) *src];
@@ -341,26 +376,21 @@ size_t my_snprintf_8bit(CHARSET_INFO *cs  __attribute__((unused)),
 }
 
 
-void my_hash_sort_simple_nopad(CHARSET_INFO *cs,
-			       const uchar *key, size_t len,
-			       ulong *nr1, ulong *nr2)
+void my_hash_sort_simple_nopad(my_hasher_st *hasher, CHARSET_INFO *cs,
+			       const uchar *key, size_t len)
 {
   register const uchar *sort_order=cs->sort_order;
   const uchar *end= key + len;
-  register ulong m1= *nr1, m2= *nr2;
   DBUG_ASSERT(key); /* Avoid UBSAN nullptr-with-offset */
   for (; key < (uchar*) end ; key++)
   {
-    MY_HASH_ADD(m1, m2, (uint) sort_order[(uint) *key]);
+    MY_HASH_ADD(hasher, (uint) sort_order[(uint) *key]);
   }
-  *nr1= m1;
-  *nr2= m2;
 }
 
 
-void my_hash_sort_simple(CHARSET_INFO *cs,
-                         const uchar *key, size_t len,
-                         ulong *nr1, ulong *nr2)
+void my_hash_sort_simple(my_hasher_st *hasher, CHARSET_INFO *cs,
+                         const uchar *key, size_t len)
 {
   register const uchar *sort_order=cs->sort_order;
   const uchar *end;
@@ -399,7 +429,7 @@ void my_hash_sort_simple(CHARSET_INFO *cs,
       break;
     }
   }
-  my_hash_sort_simple_nopad(cs, key, end - key, nr1, nr2);
+  my_hash_sort_simple_nopad(hasher, cs, key, end - key);
 }
 
 
@@ -455,7 +485,11 @@ long my_strntol_8bit(CHARSET_INFO *cs,
     else if (c>='A' && c<='Z')
       c = c - 'A' + 10;
     else if (c>='a' && c<='z')
+    {
       c = c - 'a' + 10;
+      if (base > 36)
+        c += 26;
+    }
     else
       break;
     if (c >= base)
@@ -550,7 +584,11 @@ ulong my_strntoul_8bit(CHARSET_INFO *cs,
     else if (c>='A' && c<='Z')
       c = c - 'A' + 10;
     else if (c>='a' && c<='z')
+    {
       c = c - 'a' + 10;
+      if (base > 36)
+        c += 26;
+    }
     else
       break;
     if (c >= base)
@@ -638,7 +676,11 @@ longlong my_strntoll_8bit(CHARSET_INFO *cs __attribute__((unused)),
     else if (c>='A' && c<='Z')
       c = c - 'A' + 10;
     else if (c>='a' && c<='z')
+    {
       c = c - 'a' + 10;
+      if (base > 36)
+        c += 26;
+    }
     else
       break;
     if (c >= base)
@@ -660,8 +702,12 @@ longlong my_strntoll_8bit(CHARSET_INFO *cs __attribute__((unused)),
 
   if (negative)
   {
-    if (i  > (ulonglong) LONGLONG_MIN)
+    if (i >= (ulonglong) LONGLONG_MIN)
+    {
+      if (i == (ulonglong) LONGLONG_MIN)
+        return LONGLONG_MIN;
       overflow = 1;
+    }
   }
   else if (i > (ulonglong) LONGLONG_MAX)
     overflow = 1;
@@ -735,7 +781,11 @@ ulonglong my_strntoull_8bit(CHARSET_INFO *cs,
     else if (c>='A' && c<='Z')
       c = c - 'A' + 10;
     else if (c>='a' && c<='z')
+    {
       c = c - 'a' + 10;
+      if (base > 36)
+        c += 26;
+    }
     else
       break;
     if (c >= base)
@@ -761,7 +811,7 @@ ulonglong my_strntoull_8bit(CHARSET_INFO *cs,
     return (~(ulonglong) 0);
   }
 
-  /* Avoid undefinite behavior - negation of LONGLONG_MIN */
+  /* Avoid undefined behavior - negation of LONGLONG_MIN */
   return negative && (longlong) i != LONGLONG_MIN ?
         -((longlong) i) :
          (longlong) i;
@@ -1471,11 +1521,132 @@ uint my_8bit_charset_flags_from_data(CHARSET_INFO *cs)
 }
 
 
+static inline uint my_ascii_toupper(uint ch)
+{
+  return (ch >= 'a' && ch <= 'z') ? (ch - 'a' + 'A') : ch;
+}
+
+
+typedef struct
+{
+  uchar first;
+  uchar last;
+} uchar_range_t;
+
+static const uchar_range_t range0_control_punct= {0x00,0x2F}; /* NULL.. '/' */
+static const uchar_range_t range1_digits=        {0x30,0x39}; /* '0' .. '9' */
+static const uchar_range_t range2_punct=         {0x3A,0x40}; /* ':' .. '@' */
+static const uchar_range_t range3_upper=         {0x41,0x5A}; /* 'A' .. 'Z' */
+static const uchar_range_t range4_punct=         {0x5B,0x60}; /* '[' .. '`' */
+static const uchar_range_t range6_punct=         {0x7B,0x7F}; /* '{' .. DEL */
+
+
+static my_bool my_check_binary_order(CHARSET_INFO *cs, uint ch1, uint ch2)
+{
+  uint ch;
+  for (ch= ch1 + 1; ch <= ch2; ch++)
+  {
+    uint weight_prev= cs->sort_order[ch - 1];
+    uint weight_curr= cs->sort_order[ch];
+    if (weight_prev >= weight_curr)
+    {
+      return TRUE;
+    }
+  }
+  return FALSE;
+}
+
+
+static my_bool my_check_range_binary_order(CHARSET_INFO *cs,
+                                           const uchar_range_t range)
+{
+  return my_check_binary_order(cs, range.first, range.last);
+}
+
+
+static my_bool my_check_range2_order(CHARSET_INFO *cs,
+                                     const uchar_range_t range1,
+                                     const uchar_range_t range2)
+{
+  if (cs->sort_order[range1.last] < cs->sort_order[range2.first])
+    return FALSE;
+  return TRUE;
+}
+
+
+static my_bool my_check_case_insensitive(CHARSET_INFO *cs)
+{
+  uint ch;
+  for (ch= 'a'; ch <= 'z'; ch++)
+  {
+    uint ch_upper= my_ascii_toupper(ch);
+    if (cs->sort_order[ch_upper] != cs->sort_order[ch])
+      return TRUE;
+  }
+  return FALSE;
+}
+
+
+
+
+/*
+  Detect MY_CS_DIGITS_STD and MY_CS_ASCII_MINUS_DOT_DIGITS from sort_order:
+  - The digits are sorted in the code point order, and for PAD collations
+    the space sorts before the digits.
+  - The minus (0x2D) < the dot (0x2E) < the digits.
+    For PAD collations, the space sorts before the minus.
+  This does not depend on the order of the letters and on the case
+  sensitivity. It can be used for any collation having sort_order,
+  including multi-byte collations.
+*/
+static uint my_8bit_collation_digit_flags_from_data(CHARSET_INFO *cs)
+{
+  uint flags= 0;
+  if (cs->sort_order &&
+      ((cs->state & MY_CS_NOPAD) ||
+       cs->sort_order[' '] < cs->sort_order[range1_digits.first]) &&
+      !my_check_range_binary_order(cs, range1_digits))
+  {
+    flags|= MY_CS_DIGITS_STD;
+    if (((cs->state & MY_CS_NOPAD) ||
+         cs->sort_order[' '] < cs->sort_order['-']) &&
+        cs->sort_order['-'] < cs->sort_order['.'] &&
+        cs->sort_order['.'] < cs->sort_order[range1_digits.first])
+      flags|= MY_CS_ASCII_MINUS_DOT_DIGITS;
+  }
+  return flags;
+}
+
+
 /*
   Check if case sensitive sort order: A < a < B.
   We need MY_CS_FLAG for regex library, and for
   case sensitivity flag for 5.0 client protocol,
-  to support isCaseSensitive() method in JDBC driver
+  to support isCaseSensitive() method in JDBC driver.
+
+  Also detect the MY_CS_ASCII_CASEUP_CI and MY_CS_IDENT_CASEUP_CI flags.
+  It's needed to return a collation tailoring
+  from cs->coll->tailoring(), for collation aggregation.
+  The flags are detected from the weights of the 7bit ASCII characters:
+  - The collation is case insensitive: weights of a-z are equal to
+    weights of A-Z. This alone does not tell the direction of the case
+    conversion, so it is not enough.
+  - The letters are sorted at the positions of the UPPER case letters, i.e.
+    digits < letters < underscore. This means that a-z are converted
+    to A-Z (a collation converting A-Z to a-z would sort letters after
+    the underscore, and would not pass this check).
+    This is checked by:
+      sort_order['9'] < sort_order['A'] and sort_order['Z'] < sort_order['_']
+    together with the strictly increasing order of the digits and of A-Z.
+  - For PAD collations the space sorts before the digits, as the shorter
+    string is padded with spaces for comparison.
+  - For MY_CS_ASCII_CASEUP_CI, additionally all other ASCII characters
+    (control characters and punctuation) are sorted in the code point order
+    inside their own ranges, and the ranges are sorted in the code point
+    order relative to the digits and the letters.
+  If the first three conditions are satisfied, but the fourth one is not,
+  then only MY_CS_IDENT_CASEUP_CI is set (the order of the digits, letters
+  and the underscore is regular, punctuation can have irregularities).
 */
 uint my_8bit_collation_flags_from_data(CHARSET_INFO *cs)
 {
@@ -1483,6 +1654,57 @@ uint my_8bit_collation_flags_from_data(CHARSET_INFO *cs)
   if (cs->sort_order && cs->sort_order['A'] < cs->sort_order['a'] &&
                         cs->sort_order['a'] < cs->sort_order['B'])
     flags|= MY_CS_CSSORT;
+
+  /*
+    If any of the flags describing the repertoires (CASEUP, DIGITS,
+    MINUS_DOT_DIGITS) is already set in cs->state, then it's a built-in
+    collation from ctype-extra.c, which has all the flags detected
+    by conf_to_src. No need to detect the flags again.
+  */
+  if (cs->state & MY_CS_REPERTOIRE_FLAGS)
+    return flags;
+
+  flags|= my_8bit_collation_digit_flags_from_data(cs);
+
+  /*
+    If MY_CS_CSSORT is in "flags", then it can not be MY_CS_ASCII_CASEUP_CI
+    or MY_CS_IDENT_CASEUP_CI.
+  */
+  if (cs->sort_order &&
+      !(flags & MY_CS_CSSORT))
+  {
+    if (cs->sort_order[range3_upper.last] < cs->sort_order[0x5F] &&
+        /*
+          PAD collations pad a shorter string with spaces for comparison,
+          e.g. "ab" is compared to "abc" as "ab " to "abc".
+          So the space must sort before the digits and the letters,
+          even if the compared strings do not contain spaces.
+        */
+        ((cs->state & MY_CS_NOPAD) ||
+         cs->sort_order[' '] < cs->sort_order[range1_digits.first]) &&
+        !my_check_range2_order(cs, range1_digits, range3_upper) &&
+        !my_check_range_binary_order(cs, range1_digits) &&
+        !my_check_range_binary_order(cs, range3_upper) &&
+        !my_check_case_insensitive(cs))
+    {
+      if (!my_check_range2_order(cs, range0_control_punct, range1_digits) &&
+          !my_check_range2_order(cs, range1_digits, range2_punct) &&
+          !my_check_range2_order(cs, range2_punct, range3_upper) &&
+          !my_check_range2_order(cs, range3_upper, range4_punct) &&
+          !my_check_range2_order(cs, range4_punct, range6_punct) &&
+          !my_check_range_binary_order(cs, range0_control_punct) &&
+          !my_check_range_binary_order(cs, range2_punct) &&
+          !my_check_range_binary_order(cs, range4_punct) &&
+          !my_check_range_binary_order(cs, range6_punct))
+      {
+        flags|= MY_CS_ASCII_CASEUP_CI;
+      }
+      else
+      {
+        flags|= MY_CS_IDENT_CASEUP_CI;
+      }
+    }
+  }
   return flags;
 }
 
@@ -1491,8 +1713,6 @@ static my_bool
 my_cset_init_8bit(struct charset_info_st *cs, MY_CHARSET_LOADER *loader)
 {
   cs->state|= my_8bit_charset_flags_from_data(cs);
-  cs->caseup_multiply= 1;
-  cs->casedn_multiply= 1;
   cs->pad_char= ' ';
   if (!cs->to_lower || !cs->to_upper || !cs->m_ctype || !cs->tab_to_uni)
     return TRUE;
@@ -1645,6 +1865,8 @@ my_strntoull10rnd_8bit(CHARSET_INFO *cs __attribute__((unused)),
   uchar ch;
   int shift= 0, digits= 0, negative, addon;
 
+  *error= 0;
+
   /* Skip leading spaces and tabs */
   for ( ; str < end && my_isspace(&my_charset_latin1, *str) ; )
     str++;
@@ -1666,7 +1888,7 @@ my_strntoull10rnd_8bit(CHARSET_INFO *cs __attribute__((unused)),
     ul= ul * 10 + ch;
   }
   
-  if (str >= end) /* Small number without dots and expanents */
+  if (str >= end) /* Small number without dots and exponents */
   {
     *endptr= (char*) str;
     if (negative)
@@ -1946,13 +2168,27 @@ my_bool my_propagate_complex(CHARSET_INFO *cs __attribute__((unused)),
 }
 
 
+void my_ci_set_strength(struct charset_info_st *cs, uint strength)
+{
+  DBUG_ASSERT(strength > 0);
+  DBUG_ASSERT(strength <= MY_STRXFRM_NLEVELS);
+  cs->levels_for_order= ((1 << strength) - 1);
+}
+
+
+void my_ci_set_level_flags(struct charset_info_st *cs, uint flags)
+{
+  DBUG_ASSERT(flags < (1<<MY_STRXFRM_NLEVELS));
+  cs->levels_for_order= flags;
+}
+
 /*
   Normalize strxfrm flags
 
   SYNOPSIS:
     my_strxfrm_flag_normalize()
+    cs       - the CHARSET_INFO pointer
     flags    - non-normalized flags
-    nlevels  - number of levels
     
   NOTES:
     If levels are omitted, then 1-maximum is assumed.
@@ -1963,8 +2199,9 @@ my_bool my_propagate_complex(CHARSET_INFO *cs __attribute__((unused)),
     normalized flags
 */
 
-uint my_strxfrm_flag_normalize(uint flags, uint maximum)
+uint my_strxfrm_flag_normalize(CHARSET_INFO *cs, uint flags)
 {
+  uint maximum= my_bit_log2_uint32(cs->levels_for_order) + 1;
   DBUG_ASSERT(maximum >= 1 && maximum <= MY_STRXFRM_NLEVELS);
   
   /* If levels are omitted, then 1-maximum is assumed*/
@@ -2026,7 +2263,7 @@ uint my_strxfrm_flag_normalize(uint flags, uint maximum)
     reverse order for that level, that is, starting with
     the last character and ending with the first character.
     
-    If nether DESC nor REVERSE flags are give,
+    If neither DESC nor REVERSE flags are give,
     the string is not changed.
     
 */
@@ -2063,16 +2300,23 @@ my_strxfrm_desc_and_reverse(uchar *str, uchar *strend,
 }
 
 
-size_t
+my_strnxfrm_ret_t
 my_strxfrm_pad_desc_and_reverse(CHARSET_INFO *cs,
                                 uchar *str, uchar *frmend, uchar *strend,
                                 uint nweights, uint flags, uint level)
 {
-  if (nweights && frmend < strend && (flags & MY_STRXFRM_PAD_WITH_SPACE))
+  uint warnings= 0;
+  if (nweights && (flags & MY_STRXFRM_PAD_WITH_SPACE))
   {
-    uint fill_length= MY_MIN((uint) (strend - frmend), nweights * cs->mbminlen);
-    my_ci_fill(cs, (char*) frmend, fill_length, cs->pad_char);
-    frmend+= fill_length;
+    uint fill_length_expected= nweights * cs->mbminlen; 
+    uint fill_length= MY_MIN((uint) (strend - frmend), fill_length_expected);
+    if (fill_length)
+    {
+      my_ci_fill(cs, (char*) frmend, fill_length, cs->pad_char);
+      frmend+= fill_length;
+    }
+    if (fill_length < fill_length_expected)
+      warnings= MY_STRNXFRM_TRUNCATED_WEIGHT_TRAILING_SPACE;
   }
   my_strxfrm_desc_and_reverse(str, frmend, flags, level);
   if ((flags & MY_STRXFRM_PAD_TO_MAXLEN) && frmend < strend)
@@ -2081,20 +2325,27 @@ my_strxfrm_pad_desc_and_reverse(CHARSET_INFO *cs,
     my_ci_fill(cs, (char*) frmend, fill_length, cs->pad_char);
     frmend= strend;
   }
-  return frmend - str;
+  return my_strnxfrm_ret_construct(frmend - str, 0, warnings);
 }
 
 
-size_t
+my_strnxfrm_ret_t
 my_strxfrm_pad_desc_and_reverse_nopad(CHARSET_INFO *cs,
                                       uchar *str, uchar *frmend, uchar *strend,
                                       uint nweights, uint flags, uint level)
 {
-  if (nweights && frmend < strend && (flags & MY_STRXFRM_PAD_WITH_SPACE))
+  uint warnings= 0;
+  if (nweights && (flags & MY_STRXFRM_PAD_WITH_SPACE))
   {
-    uint fill_length= MY_MIN((uint) (strend - frmend), nweights * cs->mbminlen);
-    memset(frmend, 0x00, fill_length);
-    frmend+= fill_length;
+    uint fill_length_expected= nweights * cs->mbminlen;
+    uint fill_length= MY_MIN((uint) (strend - frmend), fill_length_expected);
+    if (fill_length)
+    {
+      memset(frmend, 0x00, fill_length);
+      frmend+= fill_length;
+    }
+    if (fill_length < fill_length_expected)
+      warnings= MY_STRNXFRM_TRUNCATED_WEIGHT_TRAILING_SPACE;
   }
   my_strxfrm_desc_and_reverse(str, frmend, flags, level);
   if ((flags & MY_STRXFRM_PAD_TO_MAXLEN) && frmend < strend)
@@ -2103,7 +2354,14 @@ my_strxfrm_pad_desc_and_reverse_nopad(CHARSET_INFO *cs,
     memset(frmend, 0x00, fill_length);
     frmend= strend;
   }
-  return frmend - str;
+  return my_strnxfrm_ret_construct(frmend - str, 0, warnings);
+}
+
+
+static LEX_CSTRING my_tailoring_8bit(CHARSET_INFO *self,
+                                     my_repertoire_t repertoire)
+{
+  return my_tailoring_simple_ci_by_flags(repertoire, self->state);
 }
 
 
@@ -2117,8 +2375,6 @@ MY_CHARSET_HANDLER my_charset_8bit_handler=
     my_mb_wc_8bit,
     my_wc_mb_8bit,
     my_mb_ctype_8bit,
-    my_caseup_str_8bit,
-    my_casedn_str_8bit,
     my_caseup_8bit,
     my_casedn_8bit,
     my_snprintf_8bit,
@@ -2137,7 +2393,9 @@ MY_CHARSET_HANDLER my_charset_8bit_handler=
     my_well_formed_char_length_8bit,
     my_copy_8bit,
     my_wc_mb_bin, /* native_to_mb */
-    my_wc_to_printable_8bit
+    my_wc_to_printable_8bit,
+    my_casefold_multiply_1,
+    my_casefold_multiply_1
 };
 
 MY_COLLATION_HANDLER my_collation_8bit_simple_ci_handler =
@@ -2150,12 +2408,15 @@ MY_COLLATION_HANDLER my_collation_8bit_simple_ci_handler =
     my_strnxfrmlen_simple,
     my_like_range_simple,
     my_wildcmp_8bit,
-    my_strcasecmp_8bit,
     my_instr_simple,
     my_hash_sort_simple,
     my_propagate_simple,
     my_min_str_8bit_simple,
-    my_max_str_8bit_simple
+    my_max_str_8bit_simple,
+    my_ci_get_id_generic,
+    my_ci_get_collation_name_generic,
+    my_ci_eq_collation_generic,
+    my_tailoring_8bit
 };
 
 
@@ -2169,10 +2430,13 @@ MY_COLLATION_HANDLER my_collation_8bit_simple_nopad_ci_handler =
     my_strnxfrmlen_simple,
     my_like_range_simple,
     my_wildcmp_8bit,
-    my_strcasecmp_8bit,
     my_instr_simple,
     my_hash_sort_simple_nopad,
     my_propagate_simple,
     my_min_str_8bit_simple_nopad,
-    my_max_str_8bit_simple
+    my_max_str_8bit_simple,
+    my_ci_get_id_generic,
+    my_ci_get_collation_name_generic,
+    my_ci_eq_collation_generic,
+    my_tailoring_8bit
 };

@@ -1,4 +1,4 @@
-/* Copyright (c) 2016, 2020, MariaDB Corporation.
+/* Copyright (c) 2016, 2022, MariaDB Corporation.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -136,63 +136,92 @@ static int syntax_error(json_engine_t *j)
 }
 
 
+/*
+  Return TRUE if idx cannot be stored in a fixed-size (MY_BUFFER_NO_RESIZE)
+  array or exceeds the JSON depth limit. Growable arrays are never refused here.
+*/
+static my_bool json_fixed_array_overflow(MEM_ROOT_DYNAMIC_ARRAY *arr, int idx)
+{
+  return mem_root_dynamic_array_resize_not_allowed(arr) &&
+         (idx >= JSON_DEPTH_LIMIT || (size_t) idx >= arr->max_element);
+}
+
+
 /* Value of object. */
 static int mark_object(json_engine_t *j)
 {
+  int val= JST_OBJ_CONT;
+
   j->state= JST_OBJ_START;
-  if (++j->stack_p < JSON_DEPTH_LIMIT)
+  ++j->stack_p;
+  if (json_fixed_array_overflow(&j->stack, j->stack_p))
   {
-    j->stack[j->stack_p]= JST_OBJ_CONT;
-    return 0;
+    j->s.error= JE_DEPTH;
+    return 1;
   }
-  j->s.error= JE_DEPTH;
-  return 1;
+
+  set_json_array_value_ptr(j->stack_p, j->stack.max_element, &j->stack, val);
+
+  return 0;
 }
 
 
 /* Read value of object. */
 static int read_obj(json_engine_t *j)
 {
+  int val= JST_OBJ_CONT;
   j->state= JST_OBJ_START;
   j->value_type= JSON_VALUE_OBJECT;
   j->value= j->value_begin;
-  if (++j->stack_p < JSON_DEPTH_LIMIT)
+  ++j->stack_p;
+  if (json_fixed_array_overflow(&j->stack, j->stack_p))
   {
-    j->stack[j->stack_p]= JST_OBJ_CONT;
-    return 0;
+    j->s.error= JE_DEPTH;
+    return 1;
   }
-  j->s.error= JE_DEPTH;
-  return 1;
+
+  set_json_array_value_ptr(j->stack_p, j->stack.max_element, &j->stack, val);
+
+  return 0;
 }
 
 
 /* Value of array. */
 static int mark_array(json_engine_t *j)
 {
+  int val= JST_ARRAY_CONT;
   j->state= JST_ARRAY_START;
-  if (++j->stack_p < JSON_DEPTH_LIMIT)
+  ++j->stack_p;
+
+  if (json_fixed_array_overflow(&j->stack, j->stack_p))
   {
-    j->stack[j->stack_p]= JST_ARRAY_CONT;
-    j->value= j->value_begin;
-    return 0;
+    j->s.error= JE_DEPTH;
+    return 1;
   }
-  j->s.error= JE_DEPTH;
-  return 1;
+
+  set_json_array_value_ptr(j->stack_p, j->stack.max_element, &j->stack, val);
+
+  j->value= j->value_begin;
+  return 0;
 }
 
 /* Read value of object. */
 static int read_array(json_engine_t *j)
 {
+  int val= JST_ARRAY_CONT;
   j->state= JST_ARRAY_START;
   j->value_type= JSON_VALUE_ARRAY;
   j->value= j->value_begin;
-  if (++j->stack_p < JSON_DEPTH_LIMIT)
+  ++j->stack_p;
+  if (json_fixed_array_overflow(&j->stack, j->stack_p))
   {
-    j->stack[j->stack_p]= JST_ARRAY_CONT;
-    return 0;
+    j->s.error= JE_DEPTH;
+    return 1;
   }
-  j->s.error= JE_DEPTH;
-  return 1;
+
+  set_json_array_value_ptr(j->stack_p, j->stack.max_element, &j->stack, val);
+
+  return 0;
 }
 
 
@@ -368,7 +397,7 @@ int json_read_string_const_chr(json_string_t *js)
 
 static int skip_str_constant(json_engine_t *j)
 {
-  int t, c_len;
+  int t, c_len, *value_ptr= NULL;
   for (;;)
   {
     if ((c_len= json_next_char(&j->s)) > 0)
@@ -393,7 +422,9 @@ static int skip_str_constant(json_engine_t *j)
       return j->s.error= json_eos(&j->s) ? JE_EOS : JE_BAD_CHR; 
   }
 
-  j->state= j->stack[j->stack_p];
+  value_ptr= ((int*)(j->stack.buffer) + (j->stack_p));
+  j->state= value_ptr ? *value_ptr : 0;
+
   return 0;
 }
 
@@ -408,6 +439,7 @@ static int v_string(json_engine_t *j)
 /* Read scalar string. */
 static int read_strn(json_engine_t *j)
 {
+  int *value_ptr= NULL;
   j->value= j->s.c_str;
   j->value_type= JSON_VALUE_STRING;
   j->value_escaped= 0;
@@ -415,7 +447,8 @@ static int read_strn(json_engine_t *j)
   if (skip_str_constant(j))
     return 1;
 
-  j->state= j->stack[j->stack_p];
+  value_ptr= ((int*)(j->stack.buffer) + (j->stack_p));
+  j->state= value_ptr ? *value_ptr : 0;
   j->value_len= (int)(j->s.c_str - j->value) - j->s.c_next_len;
   return 0;
 }
@@ -512,7 +545,7 @@ static uint json_num_state_flags[NS_NUM_STATES]=
 static int skip_num_constant(json_engine_t *j)
 {
   int state= json_num_states[NS_GO][json_num_chr_map[j->s.c_next]];
-  int c_len;
+  int c_len, *value_ptr= NULL;
 
   j->num_flags= 0;
   for (;;)
@@ -535,7 +568,9 @@ static int skip_num_constant(json_engine_t *j)
       break;
   }
 
-  j->state= j->stack[j->stack_p];
+  value_ptr= ((int*)(j->stack.buffer) + (j->stack_p));
+  j->state= value_ptr ? *value_ptr : 0;
+
   return 0;
 }
 
@@ -586,9 +621,14 @@ static int skip_string_verbatim(json_string_t *s, const char *str)
 /* Scalar false. */
 static int v_false(json_engine_t *j)
 {
+  int *value_ptr= NULL;
+
   if (skip_string_verbatim(&j->s, "alse"))
    return 1;
-  j->state= j->stack[j->stack_p];
+
+  value_ptr= ((int*)(j->stack.buffer) + (j->stack_p));
+  j->state= value_ptr ? *value_ptr : 0;
+
   return json_scan_next(j);
 }
 
@@ -596,9 +636,14 @@ static int v_false(json_engine_t *j)
 /* Scalar null. */
 static int v_null(json_engine_t *j)
 {
+  int *value_ptr= NULL;
+
   if (skip_string_verbatim(&j->s, "ull"))
    return 1;
-  j->state= j->stack[j->stack_p];
+
+  value_ptr= ((int*)(j->stack.buffer) + (j->stack_p));
+  j->state= value_ptr ? *value_ptr : 0;
+
   return json_scan_next(j);
 }
 
@@ -606,9 +651,14 @@ static int v_null(json_engine_t *j)
 /* Scalar true. */
 static int v_true(json_engine_t *j)
 {
+  int *value_ptr= NULL;
+
   if (skip_string_verbatim(&j->s, "rue"))
    return 1;
-  j->state= j->stack[j->stack_p];
+
+  value_ptr= ((int*)(j->stack.buffer) + (j->stack_p));
+  j->state= value_ptr ? *value_ptr : 0;
+
   return json_scan_next(j);
 }
 
@@ -616,9 +666,12 @@ static int v_true(json_engine_t *j)
 /* Read false. */
 static int read_false(json_engine_t *j)
 {
+  int *value_ptr= NULL;
+
   j->value_type= JSON_VALUE_FALSE;
   j->value= j->value_begin;
-  j->state= j->stack[j->stack_p];
+  value_ptr= ((int*)(j->stack.buffer) + (j->stack_p));
+  j->state= value_ptr ? *value_ptr : 0;
   j->value_len= 5;
   return skip_string_verbatim(&j->s, "alse");
 }
@@ -627,9 +680,12 @@ static int read_false(json_engine_t *j)
 /* Read null. */
 static int read_null(json_engine_t *j)
 {
+  int *value_ptr= NULL;
+
   j->value_type= JSON_VALUE_NULL;
   j->value= j->value_begin;
-  j->state= j->stack[j->stack_p];
+  value_ptr= ((int*)(j->stack.buffer) + (j->stack_p));
+  j->state= value_ptr ? *value_ptr : 0;
   j->value_len= 4;
   return skip_string_verbatim(&j->s, "ull");
 }
@@ -638,9 +694,12 @@ static int read_null(json_engine_t *j)
 /* Read true. */
 static int read_true(json_engine_t *j)
 {
+  int *value_ptr= NULL;
+
   j->value_type= JSON_VALUE_TRUE;
   j->value= j->value_begin;
-  j->state= j->stack[j->stack_p];
+  value_ptr= ((int*)(j->stack.buffer) + (j->stack_p));
+  j->state= value_ptr ? *value_ptr : 0;
   j->value_len= 4;
   return skip_string_verbatim(&j->s, "rue");
 }
@@ -808,9 +867,10 @@ int json_scan_start(json_engine_t *je,
                     CHARSET_INFO *i_cs, const uchar *str, const uchar *end)
 {
   static const uint32_t no_time_to_die= 0;
+  int val= JST_DONE;
 
   json_string_setup(&je->s, i_cs, str, end);
-  je->stack[0]= JST_DONE;
+  *((int*)(je->stack.buffer))= val;
   je->stack_p= 0;
   je->state= JST_VALUE;
   je->killed_ptr=  (uint32_t *) &no_time_to_die;
@@ -865,7 +925,10 @@ static int skip_key(json_engine_t *j)
   run our 'state machine' accordingly.
 */
 static int struct_end_eos(json_engine_t *j)
-{ return json_actions[j->stack[j->stack_p]][C_EOS](j); }
+{
+  int *idx= ((int*)(j->stack.buffer) + (j->stack_p));
+  return json_actions[idx ? *idx: 0][C_EOS](j);
+}
 
 
 /*
@@ -875,7 +938,10 @@ static int struct_end_eos(json_engine_t *j)
   run our 'state machine' accordingly.
 */
 static int struct_end_cb(json_engine_t *j)
-{ return json_actions[j->stack[j->stack_p]][C_RCURB](j); }
+{
+  int *idx= ((int*)(j->stack.buffer) + (j->stack_p));
+  return json_actions[idx ? *idx : 0][C_RCURB](j);
+}
 
 
 /*
@@ -885,7 +951,10 @@ static int struct_end_cb(json_engine_t *j)
   run our 'state machine' accordingly.
 */
 static int struct_end_qb(json_engine_t *j)
-{ return json_actions[j->stack[j->stack_p]][C_RSQRB](j); }
+{
+  int *idx= ((int*)(j->stack.buffer) + (j->stack_p));
+  return json_actions[idx ? *idx : 0][C_RSQRB](j);
+}
 
 
 /*
@@ -895,7 +964,10 @@ static int struct_end_qb(json_engine_t *j)
   run our 'state machine' accordingly.
 */
 static int struct_end_cm(json_engine_t *j)
-{ return json_actions[j->stack[j->stack_p]][C_COMMA](j); }
+{
+  int *idx= ((int*)(j->stack.buffer) + (j->stack_p));
+  return json_actions[idx ? *idx : 0][C_COMMA](j);
+}
 
 
 int json_read_keyname_chr(json_engine_t *j)
@@ -951,7 +1023,7 @@ int json_read_value(json_engine_t *j)
 {
   int t_next, c_len, res;
 
-  j->value_type= JSON_VALUE_UNINITALIZED;
+  j->value_type= JSON_VALUE_UNINITIALIZED;
   if (j->state == JST_KEY)
   {
     while (json_read_keyname_chr(j) == 0) {}
@@ -988,8 +1060,10 @@ enum json_path_chr_classes {
   P_USD,    /* $ */
   P_ASTER,  /* * */
   P_LSQRB,  /* [ */
+  P_T,      /* t (for to) */
   P_RSQRB,  /* ] */
   P_POINT,  /* . */
+  P_NEG,    /* hyphen (for negative index in path) */
   P_ZERO,   /* 0 */
   P_DIGIT,  /* 123456789 */
   P_L,      /* l (for "lax") */
@@ -1011,18 +1085,18 @@ static enum json_path_chr_classes json_path_chr_map[128] = {
   P_ERR,   P_ERR,   P_ERR,   P_ERR,   P_ERR,   P_ERR,   P_ERR,   P_ERR,
 
   P_SPACE, P_ETC,   P_QUOTE, P_ETC,   P_USD,   P_ETC,   P_ETC,   P_ETC,
-  P_ETC,   P_ETC,   P_ASTER, P_ETC,   P_ETC,   P_ETC,   P_POINT, P_ETC,
+  P_ETC,   P_ETC,   P_ASTER, P_ETC,   P_ETC,   P_NEG,   P_POINT, P_ETC,
   P_ZERO,  P_DIGIT, P_DIGIT, P_DIGIT, P_DIGIT, P_DIGIT, P_DIGIT, P_DIGIT,
   P_DIGIT, P_DIGIT, P_ETC,   P_ETC,   P_ETC,   P_ETC,   P_ETC,   P_ETC,
 
   P_ETC,   P_ETC,   P_ETC,   P_ETC,   P_ETC,   P_ETC,   P_ETC,   P_ETC,
   P_ETC,   P_ETC,   P_ETC,   P_ETC,   P_L,     P_ETC,   P_ETC,   P_ETC,
-  P_ETC,   P_ETC,   P_S,     P_ETC,   P_ETC,   P_ETC,   P_ETC,   P_ETC,
+  P_ETC,   P_ETC,   P_S,     P_ETC,   P_T,   P_ETC,   P_ETC,   P_ETC,
   P_ETC,   P_ETC,   P_ETC,   P_LSQRB, P_BKSL, P_RSQRB, P_ETC,   P_ETC,
 
   P_ETC,   P_ETC,   P_ETC,   P_ETC,   P_ETC,   P_ETC,   P_ETC,   P_ETC,
   P_ETC,   P_ETC,   P_ETC,   P_ETC,   P_L,     P_ETC,   P_ETC,   P_ETC,
-  P_ETC,   P_ETC,   P_S,     P_ETC,   P_ETC,   P_ETC,   P_ETC,   P_ETC,
+  P_ETC,   P_ETC,   P_S,     P_ETC,   P_T,   P_ETC,   P_ETC,   P_ETC,
   P_ETC,   P_ETC,   P_ETC,   P_ETC,   P_ETC,   P_ETC,   P_ETC,   P_ETC
 };
 
@@ -1034,6 +1108,7 @@ enum json_path_states {
   PS_AR,  /* Parse array step. */
   PS_SAR, /* space after the '['. */
   PS_AWD, /* Array wildcard. */
+  PS_NEG,  /*  Parse '-' (hyphen) */
   PS_Z,   /* '0' (as an array item number). */
   PS_INT, /* Parse integer (as an array item number). */
   PS_AS,  /* Space. */
@@ -1044,6 +1119,8 @@ enum json_path_states {
   PS_DWD, /* Double wildcard. */
   PS_KEYX, /* Key started with quote ("). */
   PS_KNMX, /* Parse quoted key name. */
+  PS_LAST, /* Parse 'last' keyword */
+  PS_T,    /* Parse 'to' keyword. */
   N_PATH_STATES, /* Below are states that aren't in the transitions table. */
   PS_SCT,  /* Parse the 'strict' keyword. */
   PS_EKY,  /* '.' after the keyname so next step is the key. */
@@ -1059,76 +1136,93 @@ enum json_path_states {
 static int json_path_transitions[N_PATH_STATES][N_PATH_CLASSES]=
 {
 /*
-            EOS       $,      *       [       ]       .       0
-            1..9    L       S       SPACE   \       "       ETC
+            EOS       $,      *       [       to       ]       .       -
+            0       1..9    L       S       SPACE   \       "       ETC
             ERR              BAD
 */
-/* GO  */ { JE_EOS, PS_PT,  JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN,
-            JE_SYN, PS_LAX, PS_SCT, PS_GO,  JE_SYN, JE_SYN, JE_SYN,
+/* GO  */ { JE_EOS, PS_PT, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN,
+            JE_SYN, JE_SYN, PS_LAX, PS_SCT, PS_GO, JE_SYN, JE_SYN, JE_SYN,
             JE_NOT_JSON_CHR, JE_BAD_CHR},
-/* LAX */ { JE_EOS, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN,
-            JE_SYN, PS_LAX, JE_SYN, PS_GO,  JE_SYN, JE_SYN, JE_SYN,
+/* LAX */ { JE_EOS, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN,
+            JE_SYN, JE_SYN, PS_LAX, JE_SYN, PS_GO, JE_SYN, JE_SYN, JE_SYN,
             JE_NOT_JSON_CHR, JE_BAD_CHR},
-/* PT */  { PS_OK,  JE_SYN, PS_AST, PS_AR,  JE_SYN, PS_KEY, JE_SYN, JE_SYN,
-            JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN,
+/* PT */  { PS_OK, JE_SYN, PS_AST, PS_AR, JE_SYN, JE_SYN, PS_KEY, JE_SYN,
+            JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN,
             JE_NOT_JSON_CHR, JE_BAD_CHR},
-/* AR */  { JE_EOS, JE_SYN, PS_AWD, JE_SYN, JE_SYN, JE_SYN, PS_Z,
-            PS_INT, JE_SYN, JE_SYN, PS_SAR, JE_SYN, JE_SYN, JE_SYN,
+/* AR */  { JE_EOS, JE_SYN, PS_AWD, JE_SYN, JE_SYN, JE_SYN, JE_SYN, PS_NEG,
+            PS_Z, PS_INT, PS_LAST, JE_SYN, PS_SAR, JE_SYN, JE_SYN, JE_SYN,
             JE_NOT_JSON_CHR, JE_BAD_CHR},
-/* SAR */ { JE_EOS, JE_SYN, PS_AWD, JE_SYN, PS_PT,  JE_SYN, PS_Z,
-            PS_INT, JE_SYN, JE_SYN, PS_SAR, JE_SYN, JE_SYN, JE_SYN,
+/* SAR */ { JE_EOS, JE_SYN, PS_AWD, JE_SYN, JE_SYN, PS_PT, JE_SYN, JE_SYN,
+            PS_Z, PS_INT, PS_LAST, JE_SYN, PS_SAR, JE_SYN, JE_SYN, JE_SYN,
             JE_NOT_JSON_CHR, JE_BAD_CHR},
-/* AWD */ { JE_EOS, JE_SYN, JE_SYN, JE_SYN, PS_PT,  JE_SYN, JE_SYN,
-            JE_SYN, JE_SYN, JE_SYN, PS_AS,  JE_SYN, JE_SYN, JE_SYN,
+/* AWD */ { JE_EOS, JE_SYN, JE_SYN, JE_SYN, JE_SYN, PS_PT, JE_SYN, JE_SYN,
+            JE_SYN, JE_SYN, JE_SYN, JE_SYN, PS_AS, JE_SYN, JE_SYN, JE_SYN,
             JE_NOT_JSON_CHR, JE_BAD_CHR},
-/* Z */   { JE_EOS, JE_SYN, JE_SYN, JE_SYN, PS_PT,  JE_SYN, JE_SYN,
-            JE_SYN, JE_SYN, JE_SYN, PS_AS,  JE_SYN, JE_SYN, JE_SYN,
+/* NEG */ { JE_EOS, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN,
+            PS_INT, PS_INT, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN,
             JE_NOT_JSON_CHR, JE_BAD_CHR},
-/* INT */ { JE_EOS, JE_SYN, JE_SYN, JE_SYN, PS_PT,  JE_SYN, PS_INT,
-            PS_INT, JE_SYN, JE_SYN, PS_AS,  JE_SYN, JE_SYN, JE_SYN,
+/* Z */   { JE_EOS, JE_SYN, JE_SYN, JE_SYN, JE_SYN, PS_PT, JE_SYN, JE_SYN,
+            JE_SYN, JE_SYN, JE_SYN, JE_SYN, PS_AS, JE_SYN, JE_SYN, JE_SYN,
             JE_NOT_JSON_CHR, JE_BAD_CHR},
-/* AS */  { JE_EOS, JE_SYN, JE_SYN, JE_SYN, PS_PT,  JE_SYN, JE_SYN, JE_SYN,
-            JE_SYN, JE_SYN, PS_AS,  JE_SYN, JE_SYN, JE_SYN,
+/* INT */ { JE_EOS, JE_SYN, JE_SYN, JE_SYN, JE_SYN, PS_PT, JE_SYN, JE_SYN,
+            PS_INT, PS_INT, JE_SYN, JE_SYN, PS_AS, JE_SYN, JE_SYN, JE_SYN,
             JE_NOT_JSON_CHR, JE_BAD_CHR},
-/* KEY */ { JE_EOS, PS_KNM, PS_KWD, JE_SYN, PS_KNM, JE_SYN, PS_KNM,
-            PS_KNM, PS_KNM, PS_KNM, PS_KNM, JE_SYN, PS_KEYX, PS_KNM,
+/* AS */  { JE_EOS, JE_SYN, JE_SYN, JE_SYN, PS_T, PS_PT, JE_SYN, PS_NEG,
+            PS_Z, PS_INT, PS_LAST, PS_AS, JE_SYN, JE_SYN, JE_SYN,
             JE_NOT_JSON_CHR, JE_BAD_CHR},
-/* KNM */ { PS_KOK, PS_KNM, PS_AST, PS_EAR, PS_KNM, PS_EKY, PS_KNM,
-            PS_KNM, PS_KNM, PS_KNM, PS_KNM, PS_ESC, PS_KNM, PS_KNM,
+/* KEY */ { JE_EOS, PS_KNM, PS_KWD, JE_SYN, PS_KNM, PS_KNM, JE_SYN, PS_KNM,
+            PS_KNM, PS_KNM, PS_KNM, PS_KNM, PS_KNM, JE_SYN, PS_KEYX, PS_KNM,
             JE_NOT_JSON_CHR, JE_BAD_CHR},
-/* KWD */ { PS_OK,  JE_SYN, JE_SYN, PS_AR,  JE_SYN, PS_EKY, JE_SYN,
-            JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN,
+/* KNM */ { PS_KOK, PS_KNM, PS_AST, PS_EAR, PS_KNM, PS_KNM, PS_EKY, PS_KNM,
+            PS_KNM, PS_KNM, PS_KNM, PS_KNM, PS_KNM, PS_ESC, PS_KNM, PS_KNM,
             JE_NOT_JSON_CHR, JE_BAD_CHR},
-/* AST */ { JE_SYN, JE_SYN, PS_DWD, JE_SYN, JE_SYN, JE_SYN, JE_SYN,
-            JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN,
+/* KWD */ { PS_OK, JE_SYN, JE_SYN, PS_AR, JE_SYN, JE_SYN, PS_EKY, JE_SYN,
+            JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN,
             JE_NOT_JSON_CHR, JE_BAD_CHR},
-/* DWD */ { JE_SYN, JE_SYN, PS_AST, PS_AR,  JE_SYN, PS_KEY, JE_SYN, JE_SYN,
-            JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN,
+/* AST */ { JE_SYN, JE_SYN, PS_DWD, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN,
+            JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN,
             JE_NOT_JSON_CHR, JE_BAD_CHR},
-/* KEYX*/ { JE_EOS, PS_KNMX, PS_KNMX, PS_KNMX, PS_KNMX, PS_KNMX, PS_KNMX,
-            PS_KNMX,PS_KNMX, PS_KNMX, PS_KNMX, PS_ESCX, PS_EKYX, PS_KNMX,
+/* DWD */ { JE_SYN, JE_SYN, PS_AST, PS_AR, JE_SYN, JE_SYN, PS_KEY, JE_SYN,
+            JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN,
             JE_NOT_JSON_CHR, JE_BAD_CHR},
-/* KNMX */{ JE_EOS, PS_KNMX, PS_KNMX, PS_KNMX, PS_KNMX, PS_KNMX, PS_KNMX,
-            PS_KNMX, PS_KNMX, PS_KNMX, PS_KNMX,PS_ESCX, PS_EKYX, PS_KNMX,
+/* KEYX*/ { JE_EOS, PS_KNMX, PS_KNMX, PS_KNMX, PS_KNMX, PS_KNMX, PS_KNMX, JE_SYN,
+            PS_KNMX, PS_KNMX, PS_KNMX, PS_KNMX, PS_KNMX, PS_ESCX, PS_EKYX, PS_KNMX,
             JE_NOT_JSON_CHR, JE_BAD_CHR},
+/* KNMX */{ JE_EOS, PS_KNMX, PS_KNMX, PS_KNMX, PS_KNMX, PS_KNMX, PS_KNMX, PS_KNMX,
+            PS_KNMX, PS_KNMX, PS_KNMX, PS_KNMX, PS_KNMX, PS_ESCX, PS_EKYX, PS_KNMX,
+            JE_NOT_JSON_CHR, JE_BAD_CHR},
+/* LAST */{ JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, PS_PT, JE_SYN, PS_NEG,
+            JE_SYN, JE_SYN, JE_SYN, JE_SYN, PS_AS, JE_SYN, JE_SYN, JE_SYN,
+            JE_SYN, JE_BAD_CHR},
+/* T */   { JE_SYN, JE_SYN, JE_SYN, JE_SYN, JE_SYN, PS_PT, JE_SYN, PS_NEG,
+            JE_SYN, JE_SYN, JE_SYN, JE_SYN, PS_AS, JE_SYN, JE_SYN, JE_SYN,
+            JE_SYN, JE_BAD_CHR},
 };
 
 
 int json_path_setup(json_path_t *p,
                     CHARSET_INFO *i_cs, const uchar *str, const uchar *end)
 {
-  int c_len, t_next, state= PS_GO;
-  enum json_path_step_types double_wildcard= JSON_PATH_KEY_NULL;
+  int c_len, t_next, state= PS_GO, is_negative_index= 0, is_last= 0,
+  prev_value=0, is_to= 0, *cur_val;
+  json_path_step_t *curr_step= NULL, *last_step= NULL;
 
+  enum json_path_step_types double_wildcard= JSON_PATH_KEY_NULL;
   json_string_setup(&p->s, i_cs, str, end);
 
-  p->steps[0].type= JSON_PATH_ARRAY_WILD;
-  p->last_step= p->steps;
+  curr_step= (json_path_step_t*)(p->steps.buffer);
+
+  last_step= curr_step;
+  curr_step->type= JSON_PATH_ARRAY_WILD;
+  p->last_step_idx= 0;
+  last_step->key= (const uchar*)"";
   p->mode_strict= FALSE;
   p->types_used= JSON_PATH_KEY_NULL;
 
   do
   {
+    json_path_step_t *last_step=
+     (json_path_step_t*)(p->steps.buffer) + p->last_step_idx;
     if ((c_len= json_next_char(&p->s)) <= 0)
       t_next= json_eos(&p->s) ? P_EOS : P_BAD;
     else
@@ -1154,42 +1248,87 @@ int json_path_setup(json_path_t *p,
       continue;
     case PS_KWD:
     case PS_AWD:
-      p->last_step->type|= JSON_PATH_WILD;
+      last_step->type|= JSON_PATH_WILD;
       p->types_used|= JSON_PATH_WILD;
       continue;
     case PS_INT:
-      p->last_step->n_item*= 10;
-      p->last_step->n_item+= p->s.c_next - '0';
+    {
+      int digit= p->s.c_next - '0';
+      longlong value;
+      cur_val= is_to ? &(last_step->n_item_end) :
+                       &(last_step->n_item);
+      if (is_last)
+      {
+        value= ((longlong) prev_value) * 10 - digit;
+        if (value <= INT_MIN32)
+          goto index_overflow_error;
+
+        prev_value= (int) value;
+        *cur_val= prev_value - 1;
+      }
+      else
+      {
+        value= ((longlong) *cur_val) * 10;
+        if (is_negative_index)
+        {
+          value-= digit;
+          if (value < INT_MIN32)
+            goto index_overflow_error;
+        }
+        else
+        {
+          value+= digit;
+          if (value > INT_MAX32)
+            goto index_overflow_error;
+        }
+        *cur_val= (int) value;
+      }
       continue;
+    }
     case PS_EKYX:
-      p->last_step->key_end= p->s.c_str - c_len;
+      last_step->key_end= p->s.c_str - c_len;
       state= PS_PT;
       continue;
     case PS_EKY:
-      p->last_step->key_end= p->s.c_str - c_len;
+      last_step->key_end= p->s.c_str - c_len;
       state= PS_KEY;
       /* fall through */
     case PS_KEY:
-      p->last_step++;
-      if (p->last_step - p->steps >= JSON_DEPTH_LIMIT)
+      p->last_step_idx++;
+      if (json_fixed_array_overflow(&p->steps, p->last_step_idx))
         return p->s.error= JE_DEPTH;
-      p->types_used|= p->last_step->type= JSON_PATH_KEY | double_wildcard;
+
+      get_json_step(p, last_step);
+
+      is_to= 0;
+      prev_value= 0;
+      is_negative_index= 0;
+      is_last= 0;
+      p->types_used|= last_step->type= JSON_PATH_KEY | double_wildcard;
       double_wildcard= JSON_PATH_KEY_NULL;
       /* fall through */
     case PS_KEYX:
-      p->last_step->key= p->s.c_str;
+      last_step->key= p->s.c_str;
       continue;
     case PS_EAR:
-      p->last_step->key_end= p->s.c_str - c_len;
+      last_step->key_end= p->s.c_str - c_len;
       state= PS_AR;
       /* fall through */
     case PS_AR:
-      p->last_step++;
-      if (p->last_step - p->steps >= JSON_DEPTH_LIMIT)
+      p->last_step_idx++;
+      if (json_fixed_array_overflow(&p->steps, p->last_step_idx))
         return p->s.error= JE_DEPTH;
-      p->types_used|= p->last_step->type= JSON_PATH_ARRAY | double_wildcard;
+
+      get_json_step(p, last_step);
+
+      last_step->key= (const uchar*)"";
+      is_last= 0;
+      is_to= 0;
+      prev_value= 0;
+      is_negative_index= 0;
+      p->types_used|= last_step->type= JSON_PATH_ARRAY | double_wildcard;
       double_wildcard= JSON_PATH_KEY_NULL;
-      p->last_step->n_item= 0;
+      last_step->n_item= 0;
       continue;
     case PS_ESC:
       if (json_handle_esc(&p->s))
@@ -1202,16 +1341,46 @@ int json_path_setup(json_path_t *p,
       state= PS_KNMX;
       continue;
     case PS_KOK:
-      p->last_step->key_end= p->s.c_str - c_len;
+      last_step->key_end= p->s.c_str - c_len;
       state= PS_OK;
       break; /* 'break' as the loop supposed to end after that. */
     case PS_DWD:
       double_wildcard= JSON_PATH_DOUBLE_WILD;
       continue;
+    case PS_NEG:
+       p->types_used|= JSON_PATH_NEGATIVE_INDEX;
+       is_negative_index= 1;
+       continue;
+    case PS_LAST:
+      if ((p->s.error= skip_string_verbatim(&p->s, "ast")))
+       return 1;
+      p->types_used|= JSON_PATH_NEGATIVE_INDEX;
+      is_last= 1;
+      if (is_to)
+        last_step->n_item_end= -1;
+      else
+        last_step->n_item= -1;
+      continue;
+    case PS_T:
+      if ((p->s.error= skip_string_verbatim(&p->s, "o")))
+        return 1;
+      is_to= 1;
+      is_negative_index= 0;
+      is_last= 0;
+      prev_value= 0;
+      last_step->n_item_end= 0;
+      last_step->type|= JSON_PATH_ARRAY_RANGE;
+      p->types_used|= JSON_PATH_ARRAY_RANGE;
+      continue;
     };
   } while (state != PS_OK);
 
   return double_wildcard ? (p->s.error= JE_SYN) : 0;
+
+index_overflow_error:
+  /* An array index doesn't fit in an int. Point to the overflowing digit */
+  p->s.c_str-= c_len;
+  return p->s.error= JE_SYN;
 }
 
 
@@ -1247,6 +1416,19 @@ int json_skip_level_and_count(json_engine_t *j, int *n_items_skipped)
 }
 
 
+int json_skip_array_and_count(json_engine_t *je, int *n_items)
+{
+  json_engine_t j= *je;
+  int res;
+  *n_items= 0;
+
+  res= json_skip_level_and_count(&j, n_items);
+  if (res)
+    je->s.error= j.s.error;
+  return res;
+}
+
+
 int json_skip_key(json_engine_t *j)
 {
   if (json_read_value(j))
@@ -1259,7 +1441,7 @@ int json_skip_key(json_engine_t *j)
 }
 
 
-#define SKIPPED_STEP_MARK ((uint) ~0)
+#define SKIPPED_STEP_MARK INT_MAX32
 
 /*
   Current step of the patch matches the JSON construction.
@@ -1267,11 +1449,22 @@ int json_skip_key(json_engine_t *j)
   step of the path.
 */
 static int handle_match(json_engine_t *je, json_path_t *p,
-                        json_path_step_t **p_cur_step, uint *array_counters)
+                        json_path_step_t **p_cur_step,
+                        MEM_ROOT_DYNAMIC_ARRAY *array_counters)
 {
-  json_path_step_t *next_step= *p_cur_step + 1;
+  json_path_step_t *initial_step=
+                      (json_path_step_t*)(p->steps.buffer),
+                   *next_step= NULL,
+                   *last_step=
+                       (json_path_step_t*)(p->steps.buffer) + p->last_step_idx;
+  int value= 0;
+  size_t idx= 0;
 
-  DBUG_ASSERT(*p_cur_step < p->last_step);
+  idx= *p_cur_step - initial_step;
+  next_step=
+         (json_path_step_t*)(p->steps.buffer)+(idx+1);
+
+  DBUG_ASSERT(*p_cur_step < last_step);
 
   if (json_read_value(je))
     return 1;
@@ -1280,7 +1473,8 @@ static int handle_match(json_engine_t *je, json_path_t *p,
   {
     while (next_step->type == JSON_PATH_ARRAY && next_step->n_item == 0)
     {
-      if (++next_step > p->last_step)
+      next_step++;
+      if (next_step > last_step)
       {
         je->s.c_str= je->value_begin;
         return 1;
@@ -1294,8 +1488,13 @@ static int handle_match(json_engine_t *je, json_path_t *p,
   {
     do
     {
-      array_counters[next_step - p->steps]= SKIPPED_STEP_MARK;
-      if (++next_step > p->last_step)
+      int val= SKIPPED_STEP_MARK;
+      int idx= (int)(next_step-initial_step);
+
+      set_json_array_value_ptr(idx, array_counters->max_element, array_counters, val);
+
+      next_step++;
+      if (next_step > last_step)
       {
         je->s.c_str= je->value_begin;
         je->stack_p--;
@@ -1304,12 +1503,29 @@ static int handle_match(json_engine_t *je, json_path_t *p,
     } while (next_step->type == JSON_PATH_ARRAY && next_step->n_item == 0);
   }
 
-
-  array_counters[next_step - p->steps]= 0;
-
   if ((int) je->value_type !=
       (int) (next_step->type & JSON_PATH_KEY_OR_ARRAY))
     return json_skip_level(je);
+
+  set_json_array_value_ptr((next_step-initial_step), array_counters->max_element, array_counters, value);
+
+  if (next_step->type & JSON_PATH_ARRAY)
+  {
+    int array_size;
+    if (next_step->n_item >= 0)
+      array_size= 0;
+    else
+    {
+      json_engine_t j2= *je;
+      if (json_skip_array_and_count(&j2, &array_size))
+      {
+        *je= j2;
+        return 1;
+      }
+      array_size= -array_size;
+    }
+    set_json_array_value_ptr((next_step-initial_step), array_counters->max_element, array_counters, array_size);
+  }
 
   *p_cur_step= next_step;
   return 0;
@@ -1335,15 +1551,27 @@ int json_key_matches(json_engine_t *je, json_string_t *k)
 
 int json_find_path(json_engine_t *je,
                    json_path_t *p, json_path_step_t **p_cur_step,
-                   uint *array_counters)
+                   MEM_ROOT_DYNAMIC_ARRAY *array_counters)
 {
   json_string_t key_name;
+  int res= 0, value= 0, *value_ptr= NULL;
 
   json_string_set_cs(&key_name, p->s.cs);
 
+  /* array_counters is indexed by step number: 0..last_step_idx. */
+  if (json_fixed_array_overflow(array_counters, p->last_step_idx))
+  {
+    je->s.error= JE_DEPTH;
+    return 1;
+  }
+
   do
   {
-    json_path_step_t *cur_step= *p_cur_step;
+    json_path_step_t *cur_step= *p_cur_step,
+                     *initial_step=
+                         (json_path_step_t*)(p->steps.buffer),
+                     *last_step=
+                         (json_path_step_t*)(p->steps.buffer) + p->last_step_idx;
     switch (je->state)
     {
     case JST_KEY:
@@ -1358,43 +1586,63 @@ int json_find_path(json_engine_t *je,
           continue;
         }
       }
-      if (cur_step == p->last_step ||
+      if (cur_step == last_step ||
           handle_match(je, p, p_cur_step, array_counters))
         goto exit;
       break;
     case JST_VALUE:
       DBUG_ASSERT(cur_step->type & JSON_PATH_ARRAY);
-      if (cur_step->type & JSON_PATH_WILD ||
-          cur_step->n_item == array_counters[cur_step - p->steps]++)
+      if (cur_step->type & JSON_PATH_ARRAY_RANGE)
+      {
+        value_ptr= ((int*)(array_counters->buffer) + (cur_step - initial_step));
+        res= (cur_step->n_item <= (value_ptr ? *value_ptr : 0) &&
+              cur_step->n_item_end >= (value_ptr ? *value_ptr : 0));
+        value= (value_ptr ? *value_ptr : 0) + 1;
+
+        *((int*)(array_counters->buffer)+(cur_step-initial_step))= value;
+      }
+      else
+      {
+        value= *((int*)(array_counters->buffer) + (cur_step - initial_step));
+        res= cur_step->n_item == (value++);
+        *((int*)(array_counters->buffer)+(cur_step-initial_step))= value;
+      }
+      if (res || (cur_step->type & JSON_PATH_WILD))
       {
         /* Array item matches. */
-        if (cur_step == p->last_step ||
+        if (cur_step == last_step ||
             handle_match(je, p, p_cur_step, array_counters))
           goto exit;
       }
-      else
-        json_skip_array_item(je);
+      else if (json_skip_array_item(je))
+        goto exit;
       break;
     case JST_OBJ_END:
-        /*
-          MSAN-safe block
-        */
-        while (*p_cur_step > p->steps)
-        {
-          json_path_step_t *prev = *p_cur_step;
-          prev--;
+      do
+      {
+        json_path_step_t *cur;
+        const int *value_ptr;
+        int value;
+        (*p_cur_step)--;
 
-          if (prev < p->steps)
-            break;
+        if (*p_cur_step <= initial_step)
+          break;
 
-         *p_cur_step = prev;
+        cur= *p_cur_step;
 
-         if (array_counters[prev - p->steps] != SKIPPED_STEP_MARK)
-           break;
-        }
+        value_ptr=
+          (const int*)array_counters->buffer + (cur - initial_step);
+
+        value= *value_ptr;
+
+        if (value != SKIPPED_STEP_MARK)
+          break;
+
+      } while (*p_cur_step > initial_step);
       break;
+
     case JST_ARRAY_END:
-      if (*p_cur_step > p->steps)
+      if (*p_cur_step > initial_step)
         (*p_cur_step)--;
       break;
     default:
@@ -1425,7 +1673,8 @@ int json_find_paths_first(json_engine_t *je, json_find_paths_t *state,
 int json_find_paths_next(json_engine_t *je, json_find_paths_t *state)
 {
   uint p_c;
-  int path_found, no_match_found;
+  int path_found, no_match_found, val, *value_ptr= NULL;
+
   do
   {
     switch (je->state)
@@ -1437,8 +1686,10 @@ int json_find_paths_next(json_engine_t *je, json_find_paths_t *state)
       {
         json_path_step_t *cur_step;
         if (state->path_depths[p_c] <
-              state->cur_depth /* Path already failed. */ ||
-            !((cur_step= state->paths[p_c].steps + state->cur_depth)->type &
+              state->cur_depth  /* this Path already failed. */ ||
+            !((cur_step=
+                         ((json_path_step_t*)
+                             (state->paths[p_c].steps.buffer) + (state->cur_depth)))->type &
               JSON_PATH_KEY))
           continue;
 
@@ -1450,7 +1701,9 @@ int json_find_paths_next(json_engine_t *je, json_find_paths_t *state)
           if (!json_key_matches(je, &key_name))
             continue;
         }
-        if (cur_step == state->paths[p_c].last_step + state->cur_depth)
+        if (cur_step ==
+              ((json_path_step_t*)
+                     (state->paths[p_c].steps.buffer) + (state->cur_depth)))
           path_found= TRUE;
         else
         {
@@ -1474,16 +1727,22 @@ int json_find_paths_next(json_engine_t *je, json_find_paths_t *state)
       no_match_found= TRUE;
       for (p_c=0; p_c < state->n_paths; p_c++)
       {
-        json_path_step_t *cur_step;
+        json_path_step_t *cur_step, *last_step;
         if (state->path_depths[p_c]< state->cur_depth /* Path already failed. */ ||
-            !((cur_step= state->paths[p_c].steps + state->cur_depth)->type &
+           !((cur_step=
+                     ((json_path_step_t*)
+                                    (state->paths[p_c].steps.buffer) +
+                                                              (state->cur_depth)))->type &
               JSON_PATH_ARRAY))
           continue;
+        value_ptr= (int*)(state->array_counters.buffer) + (state->cur_depth);
         if (cur_step->type & JSON_PATH_WILD ||
-            cur_step->n_item == state->array_counters[state->cur_depth])
+            cur_step->n_item == (value_ptr ? *value_ptr : 0))
         {
           /* Array item matches. */
-          if (cur_step == state->paths[p_c].last_step + state->cur_depth)
+          last_step= (json_path_step_t*)
+                           (state->paths[p_c].steps.buffer) + (state->paths[p_c].last_step_idx);
+          if (cur_step == last_step + state->cur_depth)
             path_found= TRUE;
           else
           {
@@ -1499,7 +1758,9 @@ int json_find_paths_next(json_engine_t *je, json_find_paths_t *state)
       if (no_match_found)
         json_skip_array_item(je);
 
-      state->array_counters[state->cur_depth]++;
+      value_ptr= (int*)(state->array_counters.buffer) + (state->cur_depth);
+      val= (value_ptr ? *value_ptr : 0)+1;
+      *(((int*)(state->array_counters.buffer))+state->cur_depth)= val;
       break;
     case JST_OBJ_START:
     case JST_ARRAY_START:
@@ -1508,9 +1769,11 @@ int json_find_paths_next(json_engine_t *je, json_find_paths_t *state)
         if (state->path_depths[p_c] < state->cur_depth)
           /* Path already failed. */
           continue;
-        if (state->paths[p_c].steps[state->cur_depth].type &
-            ((je->state == JST_OBJ_START) ? JSON_PATH_KEY : JSON_PATH_ARRAY))
+        if (((json_path_step_t*)(state->paths[p_c].steps.buffer) + (state->cur_depth))->type &
+             ((je->state == JST_OBJ_START) ? JSON_PATH_KEY : JSON_PATH_ARRAY))
+        {
           state->path_depths[p_c]++;
+        }
       }
       state->cur_depth++;
       break;
@@ -1530,7 +1793,6 @@ int json_find_paths_next(json_engine_t *je, json_find_paths_t *state)
     };
   } while (json_scan_next(je) == 0);
 
-  /* No luck. */
   return 1;
 
 exit:
@@ -1579,21 +1841,50 @@ int json_unescape(CHARSET_INFO *json_cs,
     }
     if (c_len == MY_CS_ILUNI)
     {
-      /*
-        Result charset doesn't support the json's character.
-        Let's replace it with the '?' symbol.
-      */
-      if ((c_len= my_ci_wc_mb(res_cs, '?', res, res_end)) > 0)
-      {
-        res+= c_len;
-        continue;
-      }
+      return JSON_ERROR_ILLEGAL_SYMBOL;
     }
     /* Result buffer is too small. */
-    return -1;
+    return JSON_ERROR_OUT_OF_SPACE;
   }
 
-  return s.error==JE_EOS ? (int)(res - res_b) : -1;
+  return s.error==JE_EOS ? (int)(res - res_b) : JSON_ERROR_OUT_OF_SPACE;
+}
+
+
+/*
+  Compare two JSON string values semantically, resolving escape sequences.
+  If neither string has escapes, falls back to memcmp for speed.
+  Returns 0 if strings are equal, non-zero otherwise.
+*/
+int json_string_compare(CHARSET_INFO *cs,
+                        const uchar *str1, int len1, int escaped1,
+                        const uchar *str2, int len2, int escaped2)
+{
+  json_string_t s1, s2;
+  int r1;
+
+  if (!escaped1 && !escaped2)
+  {
+    if (len1 != len2)
+      return 1;
+    return memcmp(str1, str2, len1);
+  }
+
+  json_string_setup(&s1, cs, str1, str1 + len1);
+  json_string_setup(&s2, cs, str2, str2 + len2);
+
+  for (r1= json_read_string_const_chr(&s1); r1 == 0;
+       r1= json_read_string_const_chr(&s1))
+  {
+    int r2= json_read_string_const_chr(&s2);
+    if (r2)
+      return 1;
+    if (s1.c_next != s2.c_next)
+      return 1;
+  }
+
+  return (json_read_string_const_chr(&s2) != 0 &&
+          s1.error == JE_EOS && s2.error == JE_EOS) ? 0 : 1;
 }
 
 
@@ -1657,7 +1948,7 @@ int json_escape(CHARSET_INFO *str_cs,
         if (c_len < 0)
         {
           /* JSON buffer is depleted. */
-          return -1;
+          return JSON_ERROR_OUT_OF_SPACE;
         }
 
         /* JSON charset cannot convert this character. */
@@ -1669,7 +1960,7 @@ int json_escape(CHARSET_INFO *str_cs,
                                        json+= c_len, json_end)) <= 0)
       {
         /* JSON buffer is depleted. */
-        return -1;
+        return JSON_ERROR_OUT_OF_SPACE;
       }
       json+= c_len;
 
@@ -1702,11 +1993,11 @@ int json_escape(CHARSET_INFO *str_cs,
           continue;
         }
         /* JSON buffer is depleted. */
-        return -1;
+        return JSON_ERROR_OUT_OF_SPACE;
       }
     }
     else /* c_len == 0, an illegal symbol. */
-      return -1;
+      return JSON_ERROR_ILLEGAL_SYMBOL;
   }
 
   return (int)(json - json_start);
@@ -1718,35 +2009,49 @@ int json_get_path_start(json_engine_t *je, CHARSET_INFO *i_cs,
                         json_path_t *p)
 {
   json_scan_start(je, i_cs, str, end);
-  p->last_step= NULL;
+  p->last_step_idx= -1;
   return 0;
 }
 
 
 int json_get_path_next(json_engine_t *je, json_path_t *p)
 {
-  if (p->last_step == NULL)
+  json_path_step_t *last_step=
+                       (p->last_step_idx < 0) ?
+                       ((json_path_step_t*)
+                           (p->steps.buffer)-1):
+                       ((json_path_step_t*)
+                           (p->steps.buffer) + (p->last_step_idx)),
+                   *initial_step= (json_path_step_t*) (p->steps.buffer);
+  if (last_step < initial_step)
   {
     if (json_read_value(je))
       return 1;
 
-    p->last_step= p->steps;
-    p->steps[0].type= JSON_PATH_ARRAY_WILD;
-    p->steps[0].n_item= 0;
+    p->last_step_idx= 0;
+    initial_step->type= JSON_PATH_ARRAY_WILD;
+    initial_step->n_item= 0;
     return 0;
   }
   else
   {
+    last_step= (json_path_step_t*)(p->steps.buffer) + p->last_step_idx;
     if (json_value_scalar(je))
     {
-      if (p->last_step->type & JSON_PATH_ARRAY)
-        p->last_step->n_item++;
+      if (last_step->type & JSON_PATH_ARRAY)
+        last_step->n_item++;
     }
     else
     {
-      p->last_step++;
-      p->last_step->type= (enum json_path_step_types) je->value_type;
-      p->last_step->n_item= 0;
+      p->last_step_idx++;
+      if (json_fixed_array_overflow(&p->steps, p->last_step_idx))
+      {
+        je->s.error= JE_DEPTH;
+        return 1;
+      }
+      get_json_step(p, last_step);
+      last_step->type= (enum json_path_step_types) je->value_type;
+      last_step->n_item= 0;
     }
 
     if (json_scan_next(je))
@@ -1758,10 +2063,10 @@ int json_get_path_next(json_engine_t *je, json_path_t *p)
     switch (je->state)
     {
     case JST_KEY:
-      p->last_step->key= je->s.c_str;
+      last_step->key= je->s.c_str;
       do
       {
-        p->last_step->key_end= je->s.c_str;
+        last_step->key_end= je->s.c_str;
       } while (json_read_keyname_chr(je) == 0);
       if (je->s.error)
         return 1;
@@ -1774,9 +2079,10 @@ int json_get_path_next(json_engine_t *je, json_path_t *p)
       return 0;
     case JST_OBJ_END:
     case JST_ARRAY_END:
-      p->last_step--;
-      if (p->last_step->type & JSON_PATH_ARRAY)
-        p->last_step->n_item++;
+      p->last_step_idx--;
+      last_step= (json_path_step_t*)(p->steps.buffer) + p->last_step_idx;
+      if (last_step->type & JSON_PATH_ARRAY)
+        last_step->n_item++;
       break;
     default:
       break;
@@ -1820,48 +2126,68 @@ err_return:
 }
 
 
+enum json_types json_type_int(json_engine_t  *tmp,
+                              const char *js, const char *js_end,
+                              const char **value, int *value_len)
+{
+  enum json_types return_value;
+
+  json_scan_start(tmp, &my_charset_utf8mb4_bin,(const uchar *) js,
+                  (const uchar *) js_end);
+  return_value= smart_read_value(tmp, value, value_len);
+
+  return return_value;
+}
+
 enum json_types json_type(const char *js, const char *js_end,
                           const char **value, int *value_len)
 {
   json_engine_t je;
+  enum json_types return_value;
+  MEM_ROOT current_mem_root;
 
-  json_scan_start(&je, &my_charset_utf8mb4_bin,(const uchar *) js,
-                  (const uchar *) js_end);
+  init_alloc_root(PSI_INSTRUMENT_MEM, &current_mem_root,
+                  BLOCK_SIZE_JSON_DYN_ARRAY, 0, MYF(0));
 
-  return smart_read_value(&je, value, value_len);
+  mem_root_dynamic_array_init(&current_mem_root, PSI_INSTRUMENT_MEM,
+                              &je.stack, sizeof(int), NULL,
+                              JSON_DEPTH_DEFAULT, JSON_DEPTH_INC, MYF(0));
+  return_value= json_type_int(&je, js, js_end, value, value_len);
+
+  free_root(&current_mem_root, MYF(0));
+
+  return return_value;
 }
 
-
-enum json_types json_get_array_item(const char *js, const char *js_end,
-                                    int n_item,
-                                    const char **value, int *value_len)
+enum json_types json_get_array_item_int(json_engine_t *je, const char *js,
+                                        const char *js_end, int n_item,
+                                        const char **value, int *value_len)
 {
-  json_engine_t je;
   int c_item= 0;
 
-  json_scan_start(&je, &my_charset_utf8mb4_bin,(const uchar *) js,
+  json_scan_start(je, &my_charset_utf8mb4_bin,(const uchar *) js,
                   (const uchar *) js_end);
 
-  if (json_read_value(&je) ||
-      je.value_type != JSON_VALUE_ARRAY)
+  if (json_read_value(je) ||
+      je->value_type != JSON_VALUE_ARRAY)
     goto err_return;
 
-  while (!json_scan_next(&je))
+  while (!json_scan_next(je))
   {
-    switch (je.state)
+    switch (je->state)
     {
     case JST_VALUE:
       if (c_item == n_item)
-        return smart_read_value(&je, value, value_len);
+        return smart_read_value(je, value, value_len);
 
-      if (json_skip_key(&je))
+      if (json_skip_key(je))
         goto err_return;
 
       c_item++;
       break;
 
     case JST_ARRAY_END:
-      *value= (const char *) (je.s.c_str - je.sav_c_len);
+      *value= (const char *) (je->s.c_str - je->sav_c_len);
       *value_len= c_item;
       return JSV_NOTHING;
     }
@@ -1869,6 +2195,26 @@ enum json_types json_get_array_item(const char *js, const char *js_end,
 
 err_return:
   return JSV_BAD_JSON;
+}
+
+enum json_types json_get_array_item(const char *js, const char *js_end, int n_item,
+                                    const char **value, int *value_len)
+{
+  json_engine_t je;
+  enum json_types return_value;
+  MEM_ROOT current_mem_root;
+
+  init_alloc_root(PSI_INSTRUMENT_MEM, &current_mem_root,
+                  BLOCK_SIZE_JSON_DYN_ARRAY, 0, MYF(0));
+
+  mem_root_dynamic_array_init(&current_mem_root, PSI_INSTRUMENT_MEM,
+                              &je.stack, sizeof(int), NULL,
+                              JSON_DEPTH_DEFAULT, JSON_DEPTH_INC, MYF(0));
+  return_value= json_get_array_item_int(&je, js, js_end, n_item, value, value_len);
+
+  free_root(&current_mem_root, MYF(0));
+
+  return return_value;
 }
 
 
@@ -1890,16 +2236,92 @@ err_return:
                          or not JSON object.
   @retval JSV_NOTHING - no such key found.
 */
-enum json_types json_get_object_key(const char *js, const char *js_end,
-                                    const char *key,
-                                    const char **value, int *value_len)
+enum json_types json_get_object_key_int(json_engine_t *je, const char *js,
+                                        const char *js_end, const char *key,
+                                        const char **value, int *value_len)
 {
-  const char *key_end= key + strlen(key);
-  json_engine_t je;
+ const char *key_end= key + strlen(key);
   json_string_t key_name;
   int n_keys= 0;
 
   json_string_set_cs(&key_name, &my_charset_utf8mb4_bin);
+
+  json_scan_start(je, &my_charset_utf8mb4_bin,(const uchar *) js,
+                  (const uchar *) js_end);
+
+  if (json_read_value(je) ||
+      je->value_type != JSON_VALUE_OBJECT)
+    goto err_return;
+
+  while (!json_scan_next(je))
+  {
+    switch (je->state)
+    {
+    case JST_KEY:
+      n_keys++;
+      json_string_set_str(&key_name, (const uchar *) key,
+                          (const uchar *) key_end);
+      if (json_key_matches(je, &key_name))
+        return smart_read_value(je, value, value_len);
+
+      if (json_skip_key(je))
+        goto err_return;
+
+      break;
+
+    case JST_OBJ_END:
+      *value= (const char *) (je->s.c_str - je->sav_c_len);
+      *value_len= n_keys;
+      return JSV_NOTHING;
+    }
+  }
+
+err_return:
+  return JSV_BAD_JSON;
+}
+
+enum json_types json_get_object_key(const char *js, const char *js_end,
+                                    const char *key, const char **value,
+                                    int *value_len)
+{
+  json_engine_t je;
+  enum json_types return_value;
+  MEM_ROOT current_mem_root;
+
+  init_alloc_root(PSI_INSTRUMENT_MEM, &current_mem_root,
+                  BLOCK_SIZE_JSON_DYN_ARRAY, 0, MYF(0));
+
+  mem_root_dynamic_array_init(&current_mem_root, PSI_INSTRUMENT_MEM,
+                              &je.stack, sizeof(int), NULL,
+                              JSON_DEPTH_DEFAULT, JSON_DEPTH_INC, MYF(0));
+  return_value= json_get_object_key_int(&je, js, js_end, key, value, value_len);
+
+  free_root(&current_mem_root, MYF(0));
+
+  return return_value;
+
+}
+
+
+enum json_types json_get_object_nkey(const char *js __attribute__((unused)),
+                                     const char *js_end __attribute__((unused)),
+                                     int nkey __attribute__((unused)),
+                                     const char **keyname __attribute__((unused)),
+                                     const char **keyname_end __attribute__((unused)),
+                                     const char **value __attribute__((unused)),
+                                     int *value_len __attribute__((unused)))
+{
+  json_engine_t je;
+  int keys_found= 0;
+  MEM_ROOT current_mem_root;
+  enum json_types return_value;
+
+  init_alloc_root(PSI_INSTRUMENT_MEM, &current_mem_root,
+                  BLOCK_SIZE_JSON_DYN_ARRAY, 0, MYF(0));
+
+  mem_root_dynamic_array_init(&current_mem_root, PSI_INSTRUMENT_MEM,
+                              &je.stack, sizeof(int), NULL,
+                              JSON_DEPTH_DEFAULT, JSON_DEPTH_INC, MYF(0));
 
   json_scan_start(&je, &my_charset_utf8mb4_bin,(const uchar *) js,
                   (const uchar *) js_end);
@@ -1913,54 +2335,49 @@ enum json_types json_get_object_key(const char *js, const char *js_end,
     switch (je.state)
     {
     case JST_KEY:
-      n_keys++;
-      json_string_set_str(&key_name, (const uchar *) key,
-                          (const uchar *) key_end);
-      if (json_key_matches(&je, &key_name))
-        return smart_read_value(&je, value, value_len);
+      if (nkey == keys_found)
+      {
+        *keyname= (char *) je.s.c_str;
+        while (json_read_keyname_chr(&je) == 0)
+          *keyname_end= (char *) je.s.c_str;
 
+        return_value= smart_read_value(&je, value, value_len);
+        free_root(&current_mem_root, MYF(0));
+        return return_value;
+      }
+
+      keys_found++;
       if (json_skip_key(&je))
         goto err_return;
 
       break;
 
     case JST_OBJ_END:
-      *value= (const char *) (je.s.c_str - je.sav_c_len);
-      *value_len= n_keys;
+      free_root(&current_mem_root, MYF(0));
       return JSV_NOTHING;
     }
   }
 
 err_return:
+  free_root(&current_mem_root, MYF(0));
   return JSV_BAD_JSON;
-}
-
-
-enum json_types json_get_object_nkey(const char *js __attribute__((unused)),
-                                     const char *js_end __attribute__((unused)),
-                                     int nkey __attribute__((unused)),
-                                     const char **keyname __attribute__((unused)),
-                                     const char **keyname_end __attribute__((unused)),
-                                     const char **value __attribute__((unused)),
-                                     int *value_len __attribute__((unused)))
-{
-  return JSV_NOTHING;
 }
 
 
 /** Check if json is valid (well-formed)
 
-  @retval 0 - success, json is well-formed
-  @retval 1 - error, json is invalid
+  @retval 1 - success, json is well-formed
+  @retval 0 - error, json is invalid
 */
-int json_valid(const char *js, size_t js_len, CHARSET_INFO *cs)
+int json_valid(const char *js, size_t js_len, CHARSET_INFO *cs, json_engine_t *je)
 {
-  json_engine_t je;
-  json_scan_start(&je, cs, (const uchar *) js, (const uchar *) js + js_len);
-  while (json_scan_next(&je) == 0) /* no-op */ ;
-  return je.s.error == 0;
-}
+  volatile const uint32_t *killed_ptr= je->killed_ptr;
+  json_scan_start(je, cs, (const uchar *) js, (const uchar *) js + js_len);
+  je->killed_ptr= killed_ptr;
+  while (json_scan_next(je) == 0) /* no-op */ ;
 
+  return je->s.error == 0;
+}
 
 /*
   Expects the JSON object as an js argument, and the key name.
@@ -1976,47 +2393,48 @@ int json_valid(const char *js, size_t js_len, CHARSET_INFO *cs)
  
   if no such key found *key_start is set to NULL.
 */
-int json_locate_key(const char *js, const char *js_end,
+int json_locate_key(json_engine_t *je, const char *js, const char *js_end,
                     const char *kname,
                     const char **key_start, const char **key_end,
                     int *comma_pos)
 {
   const char *kname_end= kname + strlen(kname);
-  json_engine_t je;
   json_string_t key_name;
   int t_next, c_len, match_result;
 
   json_string_set_cs(&key_name, &my_charset_utf8mb4_bin);
 
-  json_scan_start(&je, &my_charset_utf8mb4_bin,(const uchar *) js,
+  json_scan_start(je, &my_charset_utf8mb4_bin,(const uchar *) js,
                   (const uchar *) js_end);
 
-  if (json_read_value(&je) ||
-      je.value_type != JSON_VALUE_OBJECT)
+  if (json_read_value(je) ||
+      je->value_type != JSON_VALUE_OBJECT)
     goto err_return;
 
-  *key_start= (const char *) je.s.c_str;
+  *key_start= (const char *) je->s.c_str;
   *comma_pos= 0;
 
-  while (!json_scan_next(&je))
+  while (!json_scan_next(je))
   {
-    switch (je.state)
+    switch (je->state)
     {
     case JST_KEY:
       json_string_set_str(&key_name, (const uchar *) kname,
                           (const uchar *) kname_end);
-      match_result= json_key_matches(&je, &key_name);
-      if (json_skip_key(&je))
+      match_result= json_key_matches(je, &key_name);
+      if (json_skip_key(je))
         goto err_return;
-      get_first_nonspace(&je.s, &t_next, &c_len);
-      je.s.c_str-= c_len;
+      get_first_nonspace(&je->s, &t_next, &c_len);
+      je->s.c_str-= c_len;
 
       if (match_result)
       {
-        *key_end= (const char *) je.s.c_str;
+        *key_end= (const char *) je->s.c_str;
 
         if (*comma_pos == 1)
+        {
           return 0;
+        }
 
         DBUG_ASSERT(*comma_pos == 0);
 
@@ -2032,17 +2450,25 @@ int json_locate_key(const char *js, const char *js_end,
         return 0;
       }
 
-      *key_start= (const char *) je.s.c_str;
+      *key_start= (const char *) je->s.c_str;
       *comma_pos= 1;
       break;
 
     case JST_OBJ_END:
       *key_start= NULL;
-      return 0;
+       return 0;
     }
   }
 
 err_return:
   return 1;
 
+}
+
+void initJsonArray(MEM_ROOT *mem_root, MEM_ROOT_DYNAMIC_ARRAY *mem_root_array, size_t size, void *buffer, myf myflag)
+{
+  mem_root_dynamic_array_init(mem_root, PSI_INSTRUMENT_MEM,
+                              mem_root_array, size, buffer,
+                              JSON_DEPTH_LIMIT, 0, MYF(myflag));
+  return;
 }

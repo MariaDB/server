@@ -1,7 +1,7 @@
 /*****************************************************************************
 
 Copyright (c) 1996, 2016, Oracle and/or its affiliates. All Rights Reserved.
-Copyright (c) 2015, 2022, MariaDB Corporation.
+Copyright (c) 2015, 2023, MariaDB Corporation.
 
 This program is free software; you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
@@ -24,7 +24,9 @@ The transaction
 Created 3/26/1996 Heikki Tuuri
 *******************************************************/
 
+#define MYSQL_SERVER
 #include "trx0trx.h"
+#include "sql_class.h" // THD
 
 #ifdef WITH_WSREP
 #include <mysql/service_wsrep.h>
@@ -47,21 +49,208 @@ Created 3/26/1996 Heikki Tuuri
 #include "trx0xa.h"
 #include "ut0pool.h"
 #include "ut0vec.h"
+#include "innodb_binlog.h"
 #include "log.h"
 
 #include <set>
 #include <new>
+#include <unordered_map>
 
 /** The bit pattern corresponding to TRX_ID_MAX */
 const byte trx_id_max_bytes[8] = {
 	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
 };
 
-/** The bit pattern corresponding to max timestamp */
+#if SIZEOF_VOIDP == 4
+/* Max timestamp before 11.3 */
 const byte timestamp_max_bytes[7] = {
 	0x7f, 0xff, 0xff, 0xff, 0x0f, 0x42, 0x3f
 };
+#else
+/** The bit pattern corresponding to max timestamp */
+const byte timestamp_max_bytes[7] = {
+	0xff, 0xff, 0xff, 0xff, 0x0f, 0x42, 0x3f
+};
+#endif /* SIZEOF_VOIDP */
 
+/** Metadata locks that trx_resurrect_table_locks() acquired for
+recovered transactions, together with the background
+connection that owns them.
+
+One metadata lock is acquired per table and shared by all recovered
+transactions that modified the table; it is released once the last of
+them has been completed, by rollback or, for a transaction that was
+recovered in the XA PREPARED state, by XA COMMIT or XA ROLLBACK.
+
+The locks are kept here and not in trx_t, because only a recovered
+transaction can ever hold any. The object is created by
+trx_lists_init_at_db_start() and published in trx_sys.recovery,
+and it is deleted as soon as the last recovered transaction
+has been freed, so that neither the locks nor the connection
+will outlive the recovered transactions. */
+class recovery_mdl
+{
+  /** A metadata lock on one table */
+  struct table_mdl
+  {
+    /** The metadata lock */
+    MDL_ticket *mdl;
+    /** Number of references by recovered transactions that have not
+    been freed yet */
+    uint32_t n_ref;
+  };
+
+  /** Background connection that owns the metadata locks */
+  THD *const m_thd;
+  /** Metadata locks, by table identifier. Only one lock is acquired
+  per table, no matter how many recovered transactions
+  modified the table. Protected by trx_sys.recovery_mutex */
+  std::unordered_map<table_id_t, table_mdl> m_mdl;
+
+public:
+  recovery_mdl(THD *thd) noexcept : m_thd(thd) { ut_ad(m_thd); }
+
+  ~recovery_mdl() noexcept
+  {
+    for (const auto &i : m_mdl)
+      mdl_release(m_thd, i.second.mdl);
+    destroy_background_thd(m_thd);
+  }
+
+  /** @return the connection that owns the metadata locks */
+  THD *thd() const noexcept { return m_thd; }
+
+  /** @return whether no recovered transaction holds metadata locks */
+  bool empty() const noexcept { return m_mdl.empty(); }
+
+  /** Position of the metadata lock of a table */
+  typedef std::unordered_map<table_id_t, table_mdl>::iterator iterator;
+
+  /** @return the position of the metadata lock of a table
+  @retval end()  if no metadata lock was acquired on the table */
+  iterator find(table_id_t table_id) noexcept { return m_mdl.find(table_id); }
+
+  /** @return the end of the metadata locks */
+  iterator end() noexcept { return m_mdl.end(); }
+
+  /** Reference a metadata lock for one more recovered transaction.
+  @param i  position returned by find() */
+  void reference(iterator i) noexcept
+  {
+    ut_ad(i != m_mdl.end());
+    i->second.n_ref++;
+  }
+
+  /** Record a metadata lock that was acquired for one recovered
+  transaction. The transaction is recorded in trx_t::mod_tables, which
+  trx_t::commit_in_memory() passes to release().
+  @param table_id  table identifier, for which find() returned end()
+  @param mdl       the metadata lock, or nullptr if none was acquired.
+                   No metadata lock is acquired on an intermediate table
+                   whose name starts with #sql. */
+  void add(table_id_t table_id, MDL_ticket *mdl)
+  {
+    ut_ad(m_mdl.find(table_id) == m_mdl.end());
+    if (mdl)
+      m_mdl.emplace(table_id, table_mdl{mdl, 1});
+  }
+
+  /** Drop one reference on the metadata lock of a table, releasing
+  the lock if this was the last reference.
+  @param table_id  table identifier */
+  void release(table_id_t table_id) noexcept
+  {
+    auto i= m_mdl.find(table_id);
+    if (i != m_mdl.end() && !--i->second.n_ref)
+    {
+      mdl_release(m_thd, i->second.mdl);
+      m_mdl.erase(i);
+    }
+  }
+
+  /** Drop the references of a recovered transaction, releasing each
+  metadata lock whose last reference is being dropped.
+  @param trx  recovered transaction that is being completed */
+  void release(const trx_t &trx) noexcept
+  {
+    for (const auto &p : trx.mod_tables)
+      release(p.first->id);
+  }
+};
+
+ATTRIBUTE_COLD recovery_mdl *trx_sys_t::recovery_prune_low() noexcept
+{
+  recovery_mdl *r= recovery.load(std::memory_order_relaxed);
+  /* Hand the object over for deletion once the last recovered
+  transaction has released its metadata locks, so that neither the locks
+  nor the connection will outlive the recovered transactions.
+
+  Only a thread that has no connection of its own may delete it, because
+  the destructor invokes destroy_background_thd(). Whether the caller has
+  one is a property of the thread, not of the transaction: this is
+  reached both from the rollback of a recovered transaction, on a
+  background thread, and from a user connection that is completing a
+  transaction which was recovered in the XA PREPARED state. Hence
+  current_thd and not trx_t::mysql_thd, which is empty in both cases. */
+  if (!r || !r->empty() || srv_shutdown_state != SRV_SHUTDOWN_NONE ||
+      current_thd)
+    return nullptr;
+  recovery.store(nullptr, std::memory_order_relaxed);
+  return r;
+}
+
+ATTRIBUTE_COLD void trx_sys_t::recovery_prune() noexcept
+{
+  recovery_mutex.wr_lock();
+  recovery_mdl *r{recovery_prune_low()};
+  recovery_mutex.wr_unlock();
+  delete r;
+}
+
+ATTRIBUTE_COLD void trx_sys_t::recovery_release_low(const trx_t &trx)
+  noexcept
+{
+  /* A recovered transaction never has a connection of its own:
+  trx_t::disconnect_prepared() and trx_resurrect() are the only places
+  that set trx_t::is_recovered, and both leave mysql_thd empty. */
+  ut_ad(!trx.mysql_thd);
+  recovery_mutex.wr_lock();
+  if (recovery_mdl *r= recovery.load(std::memory_order_relaxed))
+    r->release(trx);
+  recovery_mdl *r{recovery_prune_low()};
+  recovery_mutex.wr_unlock();
+  delete r;
+}
+
+ATTRIBUTE_COLD
+void trx_sys_t::recovery_release_table_low(table_id_t table_id) noexcept
+{
+  recovery_mutex.wr_lock();
+  if (recovery_mdl *r= recovery.load(std::memory_order_relaxed))
+    r->release(table_id);
+  recovery_mdl *r{recovery_prune_low()};
+  recovery_mutex.wr_unlock();
+  delete r;
+}
+
+ATTRIBUTE_COLD void trx_sys_t::recovery_shutdown() noexcept
+{
+  /* This is invoked at the end of trx_sys_t::close() only, after
+  every transaction has been freed. No other thread can be accessing
+  recovery, and therefore recovery_mutex need not be acquired. */
+  ut_ad(srv_shutdown_state == SRV_SHUTDOWN_EXIT_THREADS);
+  recovery_mdl *r= recovery.load(std::memory_order_relaxed);
+  recovery.store(nullptr, std::memory_order_relaxed);
+  delete r;
+}
+
+#ifndef DBUG_OFF
+ATTRIBUTE_COLD THD *trx_sys_t::recovery_thd() noexcept
+{
+  recovery_mdl *r= recovery.load(std::memory_order_relaxed);
+  return r ? r->thd() : nullptr;
+}
+#endif /* !DBUG_OFF */
 
 static const ulint MAX_DETAILED_ERROR_LEN = 512;
 
@@ -104,8 +293,6 @@ trx_init(
 
 	trx->op_info = "";
 
-	trx->active_commit_ordered = false;
-
 	trx->isolation_level = TRX_ISO_REPEATABLE_READ;
 
 	trx->check_foreigns = true;
@@ -133,8 +320,6 @@ trx_init(
 	trx->auto_commit = false;
 
 	trx->will_lock = false;
-
-	trx->bulk_insert = false;
 
 	trx->apply_online_log = false;
 
@@ -179,6 +364,7 @@ struct TrxFactory {
 		new(&trx->read_view) ReadView();
 
 		trx->rw_trx_hash_pins = 0;
+		ut_d(trx->rw_trx_ids_slot = std::numeric_limits<uint32_t>::max());
 		trx_init(trx);
 
 		trx->dict_operation_lock_mode = false;
@@ -350,6 +536,7 @@ trx_t *trx_create()
 	ut_ad(trx->lock.table_cached == 0);
 	ut_ad(trx->lock.rec_cached == 0);
 	ut_ad(UT_LIST_GET_LEN(trx->lock.evicted_tables) == 0);
+	ut_ad(!trx->need_wait_report);
 
 	trx_sys.register_trx(trx);
 
@@ -357,7 +544,7 @@ trx_t *trx_create()
 }
 
 /** Free the memory to trx_pools */
-void trx_t::free()
+void trx_t::free() noexcept
 {
   autoinc_locks.fake_defined();
 #ifdef HAVE_MEM_CHECK
@@ -369,6 +556,25 @@ void trx_t::free()
 #endif
   MEM_CHECK_DEFINED(this, sizeof *this);
   autoinc_locks.make_undefined();
+  ut_ad(!active_handler_stats);
+
+  if (pages_accessed)
+    buf_pool.stat.n_page_gets+= pages_accessed;
+#ifdef BTR_CUR_HASH_ADAPT
+  if (n_sea)
+    btr_search.hit_count+= n_sea;
+  if (n_non_sea)
+    btr_search.miss_count+= n_non_sea;
+  if (n_ahi_rows_added)
+    btr_search.rows_added+= n_ahi_rows_added;
+  if (n_ahi_pages_added)
+    btr_search.pages_added+= n_ahi_pages_added;
+  n_sea= 0;
+  n_non_sea= 0;
+  n_ahi_rows_added= 0;
+  n_ahi_pages_added= 0;
+#endif
+  pages_accessed= 0;
 
   ut_ad(!n_mysql_tables_in_use);
   ut_ad(!mysql_log_file_name);
@@ -378,13 +584,16 @@ void trx_t::free()
   ut_ad(magic_n == TRX_MAGIC_N);
   ut_ad(!read_only);
   ut_ad(!lock.wait_lock);
+  ut_ad(!commit_lsn);
 
   dict_operation= false;
+  commit_lsn= 0;
   trx_sys.deregister_trx(this);
   check_unique_secondary= true;
   check_foreigns= true;
   assert_freed();
   trx_sys.rw_trx_hash.put_pins(this);
+  need_wait_report= false;
   mysql_thd= nullptr;
 
   autoinc_locks.deep_clear();
@@ -392,6 +601,7 @@ void trx_t::free()
   MEM_NOACCESS(&skip_lock_inheritance_and_n_ref,
                sizeof skip_lock_inheritance_and_n_ref);
   /* do not poison mutex */
+  MEM_NOACCESS(&rw_trx_ids_slot, sizeof rw_trx_ids_slot);
   MEM_NOACCESS(&id, sizeof id);
   MEM_NOACCESS(&max_inactive_id, sizeof id);
   MEM_NOACCESS(&state, sizeof state);
@@ -407,6 +617,7 @@ void trx_t::free()
                                    bulk_insert */);
   MEM_NOACCESS(&is_registered, sizeof is_registered);
   MEM_NOACCESS(&active_commit_ordered, sizeof active_commit_ordered);
+  MEM_NOACCESS(&active_prepare, sizeof active_prepare);
   MEM_NOACCESS(&flush_log_later, sizeof flush_log_later);
   MEM_NOACCESS(&duplicates, sizeof duplicates);
   MEM_NOACCESS(&dict_operation, sizeof dict_operation);
@@ -504,19 +715,22 @@ inline void trx_t::release_locks()
 TRANSACTIONAL_TARGET void trx_free_at_shutdown(trx_t *trx)
 {
 	ut_ad(trx->is_recovered);
+	ut_ad(!srv_read_only_mode || recv_sys.rpo);
+
 	ut_a(trx_state_eq(trx, TRX_STATE_PREPARED)
 	     || trx_state_eq(trx, TRX_STATE_PREPARED_RECOVERED)
 	     || (trx_state_eq(trx, TRX_STATE_ACTIVE)
 		 && (!srv_was_started
 		     || srv_operation == SRV_OPERATION_RESTORE
 		     || srv_operation == SRV_OPERATION_RESTORE_EXPORT
-		     || srv_read_only_mode
+		     || recv_sys.rpo
 		     || srv_force_recovery >= SRV_FORCE_NO_TRX_UNDO
 		     || (!srv_is_being_started
 		         && !srv_undo_sources && srv_fast_shutdown))));
 	ut_a(trx->magic_n == TRX_MAGIC_N);
 
 	ut_d(trx->apply_online_log = false);
+	trx->bulk_insert = 0;
 	trx->commit_state();
 	trx->release_locks();
 	trx->mod_tables.clear();
@@ -540,11 +754,48 @@ void trx_t::disconnect_prepared() noexcept
   read_view.close();
   mutex_lock();
   is_recovered= true;
+  need_wait_report= false;
   mysql_thd= nullptr;
   mutex_unlock();
   /* todo/fixme: suggest to do it at innodb prepare */
   will_lock= false;
   trx_sys.rw_trx_hash.put_pins(this);
+}
+
+/** Resurrect a table lock of a recovered transaction, and remember the
+table in trx_t::mod_tables, so that trx_t::commit_in_memory() will drop
+the reference on the metadata lock of the table.
+@param trx    recovered transaction
+@param table  table that the transaction had modified; its reference
+              will be released
+@param empty  whether the transaction had emptied the table
+@retval true   if the table was recorded in trx->mod_tables now. The
+               same table may be reached through more than one undo log;
+               only the first occurrence is recorded.
+@retval false  if it had been recorded already, or if the table is not
+               readable, in which case it was removed from the cache */
+static bool trx_resurrect_table_lock(trx_t *trx, dict_table_t *table,
+                                     bool empty) noexcept
+{
+  if (!table->is_readable())
+  {
+    dict_sys.lock(SRW_LOCK_CALL);
+    table->release();
+    dict_sys.remove(table);
+    dict_sys.unlock();
+    return false;
+  }
+
+  const bool first= trx->mod_tables.emplace(table, 0).second;
+
+  lock_table_resurrect(table, trx, empty ? LOCK_X : LOCK_IX);
+
+  DBUG_LOG("ib_trx",
+           "resurrect " << ib::hex(trx->id) << " lock on " << table->name);
+  /* Release the table reference, but retain the metadata lock until the
+  recovered transaction has been completed. */
+  table->release();
+  return first;
 }
 
 MY_ATTRIBUTE((nonnull, warn_unused_result))
@@ -558,7 +809,7 @@ static dberr_t trx_resurrect_table_locks(trx_t *trx, const trx_undo_t &undo)
   if (undo.empty())
     return DB_SUCCESS;
 
-  mtr_t mtr;
+  mtr_t mtr{trx};
   std::map<table_id_t, bool> tables;
   mtr.start();
 
@@ -568,7 +819,7 @@ static dberr_t trx_resurrect_table_locks(trx_t *trx, const trx_undo_t &undo)
                                  undo.top_page_no), 0, RW_S_LATCH, nullptr,
                        BUF_GET, &mtr, &err))
   {
-    buf_page_make_young_if_needed(&block->page);
+    block->page.touch();
     buf_block_t *undo_block= block;
     uint16_t undo_rec_offset= undo.top_offset;
     for (const trx_undo_rec_t *undo_rec= block->page.frame + undo_rec_offset;;)
@@ -602,28 +853,56 @@ static dberr_t trx_resurrect_table_locks(trx_t *trx, const trx_undo_t &undo)
   if (err != DB_SUCCESS)
     return err;
 
-  for (auto p : tables)
-  {
-    if (dict_table_t *table=
-        dict_table_open_on_id(p.first, FALSE, DICT_TABLE_OP_LOAD_TABLESPACE))
+  /* Resurrect the metadata locks as well, so that DDL cannot execute
+  concurrently with a recovered transaction that holds locks on the
+  table. The locks are owned by trx_sys.recovery and released in
+  trx_t::free(), once the recovered transaction has been completed.
+
+  This includes transactions that were recovered in the XA PREPARED
+  state. They are completed by a user connection, which may issue
+  XA COMMIT or XA ROLLBACK at any time, or not at all before the next
+  shutdown. Until then, DDL must be blocked on the tables that they
+  had modified.
+
+  trx_lists_init_at_db_start() created trx_sys.recovery before
+  resurrecting anything, but only for the server. Mariabackup --export
+  has no metadata locks to acquire. */
+  recovery_mdl *const recovery=
+    trx_sys.recovery.load(std::memory_order_relaxed);
+  ut_ad(!recovery == (srv_operation != SRV_OPERATION_NORMAL));
+
+  if (!recovery)
+    for (const auto &p : tables)
     {
-      if (!table->is_readable())
+      if (dict_table_t *table=
+          dict_table_open_on_id(p.first, false, DICT_TABLE_OP_LOAD_TABLESPACE))
+        trx_resurrect_table_lock(trx, table, p.second);
+    }
+  else
+  {
+    THD *const thd= recovery->thd();
+
+    for (const auto &p : tables)
+    {
+      /* Acquire a metadata lock only if no other recovered transaction
+      holds one on this table already. */
+      const recovery_mdl::iterator i= recovery->find(p.first);
+      const bool acquired= i != recovery->end();
+      MDL_ticket *mdl= nullptr;
+      dict_table_t *table= acquired
+        ? dict_table_open_on_id(p.first, false, DICT_TABLE_OP_LOAD_TABLESPACE)
+        : dict_table_open_on_id(p.first, false, DICT_TABLE_OP_LOAD_TABLESPACE,
+                                thd, &mdl);
+
+      if (table && trx_resurrect_table_lock(trx, table, p.second))
       {
-        dict_sys.lock(SRW_LOCK_CALL);
-        table->release();
-        dict_sys.remove(table);
-        dict_sys.unlock();
-        continue;
+        if (acquired)
+          recovery->reference(i);
+        else
+          recovery->add(p.first, mdl);
       }
-
-      if (trx->state == TRX_STATE_PREPARED)
-        trx->mod_tables.emplace(table, 0);
-
-      lock_table_resurrect(table, trx, p.second ? LOCK_X : LOCK_IX);
-
-      DBUG_LOG("ib_trx",
-               "resurrect " << ib::hex(trx->id) << " lock on " << table->name);
-      table->release();
+      else
+        mdl_release(thd, mdl);
     }
   }
 
@@ -680,8 +959,7 @@ static dberr_t trx_resurrect(trx_undo_t *undo, trx_rseg_t *rseg,
   trx->start_time_micro= start_time_micro;
   trx->dict_operation= undo->dict_operation;
 
-  trx_sys.rw_trx_hash.insert(trx);
-  trx_sys.rw_trx_hash.put_pins(trx);
+  trx_sys.resurrect_rw(trx);
   if (trx_state_eq(trx, TRX_STATE_ACTIVE))
     *rows_to_undo+= trx->undo_no;
   return trx_resurrect_table_locks(trx, *undo);
@@ -712,6 +990,24 @@ dberr_t trx_lists_init_at_db_start()
 corrupted:
 		ib::info() << "Retry with innodb_force_recovery=5";
 		return err;
+	}
+
+	if (trx_sys.is_undo_empty()) {
+func_exit:
+		trx_sys.recovery_prune();
+		purge_sys.clone_oldest_view<true>(nullptr);
+		return DB_SUCCESS;
+	}
+
+	/* One background connection owns the metadata locks of all
+	recovered transactions. */
+	ut_ad(!trx_sys.recovery.load(std::memory_order_relaxed));
+	if (srv_operation == SRV_OPERATION_NORMAL) {
+		trx_sys.recovery.store(
+			new recovery_mdl(
+				innobase_create_background_thd(
+					"InnoDB recovery")),
+			std::memory_order_relaxed);
 	}
 
 	/* Look from the rollback segments if there exist undo logs for
@@ -775,8 +1071,7 @@ corrupted:
 		ib::info() << "Trx id counter is " << trx_sys.get_max_trx_id();
 	}
 
-	purge_sys.clone_oldest_view<true>(nullptr);
-	return DB_SUCCESS;
+	goto func_exit;
 }
 
 /** Assign a persistent rollback segment in a round-robin fashion,
@@ -798,6 +1093,7 @@ static void trx_assign_rseg_low(trx_t *trx)
 	undo tablespaces that are scheduled for truncation. */
 	static Atomic_counter<unsigned>	rseg_slot;
 	unsigned slot = rseg_slot++ % TRX_SYS_N_RSEGS;
+	DBUG_EXECUTE_IF("assign_same_rseg", slot= 0;);
 	ut_d(const auto start_scan_slot = slot);
 	ut_d(bool look_for_rollover = false);
 	trx_rseg_t*	rseg;
@@ -810,6 +1106,8 @@ static void trx_assign_rseg_low(trx_t *trx)
 			ut_ad(!look_for_rollover || start_scan_slot != slot);
 			ut_d(look_for_rollover = true);
 			slot = (slot + 1) % TRX_SYS_N_RSEGS;
+			DBUG_EXECUTE_IF("assign_same_rseg",
+				slot= (slot - 1) % TRX_SYS_N_RSEGS;);
 
 			if (!rseg->space) {
 				continue;
@@ -818,8 +1116,7 @@ static void trx_assign_rseg_low(trx_t *trx)
 			ut_ad(rseg->is_persistent());
 
 			if (rseg->space != fil_system.sys_space) {
-				if (rseg->skip_allocation()
-				    || !srv_undo_tablespaces) {
+				if (rseg->skip_allocation()) {
 					continue;
 				}
 			} else if (const fil_space_t *space =
@@ -890,16 +1187,21 @@ trx_start_low(
 	ut_ad(UT_LIST_GET_LEN(trx->lock.trx_locks) == 0);
 
 	/* Check whether it is an AUTOCOMMIT SELECT */
-	trx->auto_commit = thd_trx_is_auto_commit(trx->mysql_thd);
-
-	trx->read_only = srv_read_only_mode
-		|| (!trx->dict_operation
-		    && thd_trx_is_read_only(trx->mysql_thd));
-
-	if (!trx->auto_commit) {
+        if (const THD* thd = trx->mysql_thd) {
+		trx->auto_commit = !(thd->variables.option_bits
+                                     & (OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN))
+			&& thd->lex->sql_command == SQLCOM_SELECT;
+		trx->read_only = (!trx->dict_operation && thd->tx_read_only)
+			|| srv_read_only_mode;
+		if (!trx->auto_commit) {
+			trx->will_lock = true;
+		} else if (!trx->will_lock) {
+			trx->read_only = true;
+		}
+	} else {
+		trx->auto_commit = false;
+		trx->read_only = false;
 		trx->will_lock = true;
-	} else if (!trx->will_lock) {
-		trx->read_only = true;
 	}
 
 #ifdef WITH_WSREP
@@ -929,7 +1231,7 @@ trx_start_low(
 	    && (!trx->mysql_thd || read_write || trx->dict_operation)) {
 		/* Temporary rseg is assigned only if the transaction
 		updates a temporary table */
-		if (!high_level_read_only) {
+		if (!high_level_read_only && !recv_sys.rpo) {
 			trx_assign_rseg_low(trx);
 		}
 	} else {
@@ -940,7 +1242,7 @@ trx_start_low(
 			to write to the temporary table. */
 
 			if (read_write) {
-				ut_ad(!srv_read_only_mode);
+				ut_ad(!recv_sys.rpo);
 				trx_sys.register_rw(trx);
 			}
 		} else {
@@ -1106,8 +1408,10 @@ inline void trx_t::write_serialisation_history(mtr_t *mtr)
   ut_ad(!read_only);
   trx_rseg_t *rseg= rsegs.m_redo.rseg;
   trx_undo_t *&undo= rsegs.m_redo.undo;
+  binlog_oob_context *binlog_ctx= nullptr;
   if (UNIV_LIKELY(undo != nullptr))
   {
+    trx_id_t end;
     MONITOR_INC(MONITOR_TRX_COMMIT_UNDO);
 
     /* We have to hold exclusive rseg->latch because undo log headers have
@@ -1134,8 +1438,7 @@ inline void trx_t::write_serialisation_history(mtr_t *mtr)
       thread can also fetch redo log records from rseg with greater last commit
       number before rseg with lesser one. */
       purge_sys.queue_lock();
-      trx_sys.assign_new_trx_no(this);
-      const trx_id_t end{rw_trx_hash_element->no};
+      end= trx_sys.assign_new_trx_no(this);
       rseg->last_page_no= undo->hdr_page_no;
       /* end cannot be less than anything in rseg. User threads only
       produce events when a rollback segment is empty. */
@@ -1144,12 +1447,17 @@ inline void trx_t::write_serialisation_history(mtr_t *mtr)
       purge_sys.queue_unlock();
     }
     else
-      trx_sys.assign_new_trx_no(this);
+      end= trx_sys.assign_new_trx_no(this);
+
+    /* Include binlog data in the commit record, if any. */
+    if (active_commit_ordered)
+      binlog_ctx= innodb_binlog_trx(this, mtr);
+
     UT_LIST_REMOVE(rseg->undo_list, undo);
     /* Change the undo log segment state from TRX_UNDO_ACTIVE, to
     define the transaction as committed in the file based domain,
     at mtr->commit_lsn() obtained in mtr->commit() below. */
-    trx_purge_add_undo_to_history(this, undo, mtr);
+    trx_purge_add_undo_to_history(this, undo, mtr, end);
   done:
     rseg->release();
     rseg->latch.wr_unlock();
@@ -1157,6 +1465,8 @@ inline void trx_t::write_serialisation_history(mtr_t *mtr)
   else
     rseg->release();
   mtr->commit();
+  commit_lsn= undo_no || !xid.is_null() ? mtr->commit_lsn() : 0;
+  innodb_binlog_post_commit(mtr, binlog_ctx);
 }
 
 /********************************************************************
@@ -1191,16 +1501,8 @@ trx_finalize_for_fts(
 				committed, false if it was rolled back. */
 {
 	if (is_commit) {
-		const ib_rbt_node_t*	node;
-		ib_rbt_t*		tables;
-		fts_savepoint_t*	savepoint;
-
-		savepoint = static_cast<fts_savepoint_t*>(
-			ib_vector_last(trx->fts_trx->savepoints));
-
-		tables = savepoint->tables;
-
-		for (node = rbt_first(tables);
+		ib_rbt_t*		tables = trx->fts_trx->tables;
+		for (const ib_rbt_node_t *node = rbt_first(tables);
 		     node;
 		     node = rbt_next(tables, node)) {
 			fts_trx_table_t**	ftt;
@@ -1235,25 +1537,26 @@ static void trx_flush_log_if_needed(lsn_t lsn, trx_t *trx)
   ut_ad(srv_flush_log_at_trx_commit);
   ut_ad(trx->state != TRX_STATE_PREPARED);
 
-  if (log_sys.get_flushed_lsn() > lsn)
+  if (log_sys.get_flushed_lsn(std::memory_order_relaxed) >= lsn)
     return;
 
-  const bool flush=
-    (srv_file_flush_method != SRV_NOSYNC &&
-     (srv_flush_log_at_trx_commit & 1));
+  ut_ad(!trx->read_only);
 
-  completion_callback cb;
-  if ((cb.m_param= thd_increment_pending_ops(trx->mysql_thd)))
+  const bool flush= srv_flush_log_at_trx_commit & 1;
+  if (!log_sys.is_mmap())
   {
-    cb.m_callback = thd_decrement_pending_ops;
-    log_write_up_to(lsn, flush, false, &cb);
+    completion_callback cb;
+
+    if ((cb.m_param= thd_increment_pending_ops(trx->mysql_thd)))
+    {
+      cb.m_callback= thd_decrement_pending_ops;
+      log_write_up_to(lsn, flush, &cb);
+      return;
+    }
   }
-  else
-  {
-    trx->op_info= "flushing log";
-    log_write_up_to(lsn, flush);
-    trx->op_info= "";
-  }
+  trx->op_info= "flushing log";
+  log_write_up_to(lsn, flush);
+  trx->op_info= "";
 }
 
 /** Process tables that were modified by the committing transaction. */
@@ -1311,8 +1614,10 @@ void trx_t::evict_table(table_id_t table_id, bool reset_only)
 }
 
 /** Free temporary undo log after commit or rollback.
+@param mtr   mini-transaction
 @param undo  temporary undo log */
-ATTRIBUTE_NOINLINE static void trx_commit_cleanup(trx_undo_t *&undo)
+ATTRIBUTE_NOINLINE static void trx_commit_cleanup(mtr_t *mtr,
+                                                  trx_undo_t *&undo)
 {
   trx_rseg_t *const rseg= undo->rseg;
   ut_ad(rseg->space == fil_system.temp_space);
@@ -1322,23 +1627,22 @@ ATTRIBUTE_NOINLINE static void trx_commit_cleanup(trx_undo_t *&undo)
   ut_ad(undo->id < TRX_RSEG_N_SLOTS);
   /* Delete first the undo log segment in the file */
   bool finished;
-  mtr_t mtr;
   do
   {
-    mtr.start();
-    mtr.set_log_mode(MTR_LOG_NO_REDO);
+    mtr->start();
+    mtr->set_log_mode(MTR_LOG_NO_REDO);
 
     finished= true;
 
     if (buf_block_t *block=
         buf_page_get(page_id_t(SRV_TMP_SPACE_ID, undo->hdr_page_no), 0,
-                     RW_X_LATCH, &mtr))
+                     RW_X_LATCH, mtr))
     {
       finished= fseg_free_step(block, TRX_UNDO_SEG_HDR + TRX_UNDO_FSEG_HEADER,
-                               &mtr);
+                               mtr);
 
       if (!finished);
-      else if (buf_block_t *rseg_header= rseg->get(&mtr, nullptr))
+      else if (buf_block_t *rseg_header= rseg->get(mtr, nullptr))
       {
         static_assert(FIL_NULL == 0xffffffff, "compatibility");
         memset(rseg_header->page.frame + TRX_RSEG + TRX_RSEG_UNDO_SLOTS +
@@ -1346,7 +1650,7 @@ ATTRIBUTE_NOINLINE static void trx_commit_cleanup(trx_undo_t *&undo)
       }
     }
 
-    mtr.commit();
+    mtr->commit();
   }
   while (!finished);
 
@@ -1357,7 +1661,7 @@ ATTRIBUTE_NOINLINE static void trx_commit_cleanup(trx_undo_t *&undo)
   undo= nullptr;
 }
 
-TRANSACTIONAL_INLINE inline void trx_t::commit_in_memory(const mtr_t *mtr)
+TRANSACTIONAL_INLINE inline void trx_t::commit_in_memory(mtr_t *mtr)
 {
   /* We already detached from rseg in write_serialisation_history() */
   ut_ad(!rsegs.m_redo.undo);
@@ -1421,27 +1725,22 @@ TRANSACTIONAL_INLINE inline void trx_t::commit_in_memory(const mtr_t *mtr)
     {
       commit_tables();
       MONITOR_INC(MONITOR_TRX_RW_COMMIT);
-      is_recovered= false;
+      /* Release the metadata locks of a recovered transaction. This
+      must be done while mod_tables and is_recovered are still valid:
+      commit_cleanup() will clear mod_tables. */
+      if (UNIV_UNLIKELY(is_recovered))
+      {
+        is_recovered= false;
+        trx_sys.recovery_release(*this);
+      }
     }
 
     if (UNIV_LIKELY(!dict_operation))
       release_locks();
   }
 
-  if (trx_undo_t *&undo= rsegs.m_noredo.undo)
+  if (commit_lsn)
   {
-    ut_ad(undo->rseg == rsegs.m_noredo.rseg);
-    trx_commit_cleanup(undo);
-  }
-
-  if (mtr)
-  {
-    /* NOTE that we could possibly make a group commit more efficient
-    here: call std::this_thread::yield() here to allow also other trxs to come
-    to commit! */
-
-    /*-------------------------------------*/
-
     /* Depending on the my.cnf options, we may now write the log
     buffer to the log files, making the transaction durable if the OS
     does not crash. We may also flush the log files to disk, making
@@ -1463,19 +1762,28 @@ TRANSACTIONAL_INLINE inline void trx_t::commit_in_memory(const mtr_t *mtr)
     serialize all commits and prevent a group of transactions from
     gathering. */
 
-    commit_lsn= undo_no || !xid.is_null() ? mtr->commit_lsn() : 0;
-    if (commit_lsn && !flush_log_later && srv_flush_log_at_trx_commit)
+    if (!flush_log_later && srv_flush_log_at_trx_commit)
     {
       trx_flush_log_if_needed(commit_lsn, this);
       commit_lsn= 0;
     }
   }
 
+  if (trx_undo_t *&undo= rsegs.m_noredo.undo)
+  {
+    ut_ad(undo->rseg == rsegs.m_noredo.rseg);
+    trx_commit_cleanup(mtr, undo);
+  }
+
   if (fts_trx)
     trx_finalize_for_fts(this, undo_no != 0);
 
 #ifdef WITH_WSREP
-  ut_ad(is_wsrep() == wsrep_on(mysql_thd));
+  /* Assert that any transaction which is started as a wsrep
+     transaction, also commits or rolls back as a wsrep
+     transaction. Wsrep applier may turn wsrep off temporarily for
+     rollback when the applying of wsrep transactions is retried. */
+  ut_ad(is_wsrep() == wsrep_on(mysql_thd) || wsrep_thd_in_rollback(mysql_thd));
 
   /* Serialization history has been written and the transaction is
   committed in memory, which makes this commit ordered. Release commit
@@ -1494,11 +1802,34 @@ bool trx_t::commit_cleanup() noexcept
   ut_ad(!dict_operation);
   ut_ad(!was_dict_operation);
 
+  if (is_bulk_insert())
+    for (auto &t : mod_tables)
+      delete t.second.bulk_store;
+
+  if (pages_accessed)
+    buf_pool.stat.n_page_gets+= pages_accessed;
+#ifdef BTR_CUR_HASH_ADAPT
+  if (n_sea)
+    btr_search.hit_count+= n_sea;
+  if (n_non_sea)
+    btr_search.miss_count+= n_non_sea;
+  if (n_ahi_rows_added)
+    btr_search.rows_added+= n_ahi_rows_added;
+  if (n_ahi_pages_added)
+    btr_search.pages_added+= n_ahi_pages_added;
+  n_sea= 0;
+  n_non_sea= 0;
+  n_ahi_rows_added= 0;
+  n_ahi_pages_added= 0;
+#endif
+  pages_accessed= 0;
+
   mutex.wr_lock();
   state= TRX_STATE_NOT_STARTED;
   *detailed_error= '\0';
   mod_tables.clear();
 
+  bulk_insert= TRX_NO_BULK;
   check_foreigns= true;
   check_unique_secondary= true;
   assert_freed();
@@ -1509,14 +1840,11 @@ bool trx_t::commit_cleanup() noexcept
   return false;
 }
 
-/** Commit the transaction in a mini-transaction.
-@param mtr  mini-transaction (if there are any persistent modifications) */
-TRANSACTIONAL_TARGET void trx_t::commit_low(mtr_t *mtr)
+/** Commit the transaction in the file system. */
+TRANSACTIONAL_TARGET void trx_t::commit_persist() noexcept
 {
-  ut_ad(!mtr || mtr->is_active());
-  ut_d(bool aborted= in_rollback && error_state == DB_DEADLOCK);
-  ut_ad(!mtr == (aborted || !has_logged_persistent()));
-  ut_ad(!mtr || !aborted);
+  mtr_t mtr{this};
+  mtr.start();
 
   if (fts_trx && undo_no)
   {
@@ -1536,8 +1864,9 @@ TRANSACTIONAL_TARGET void trx_t::commit_low(mtr_t *mtr)
 #ifdef ENABLED_DEBUG_SYNC
   const bool debug_sync= mysql_thd && has_logged_persistent();
 #endif
+  commit_lsn =0;
 
-  if (mtr)
+  if (has_logged_persistent())
   {
     if (UNIV_UNLIKELY(apply_online_log))
       apply_log();
@@ -1553,7 +1882,7 @@ TRANSACTIONAL_TARGET void trx_t::commit_low(mtr_t *mtr)
     different rollback segments. However, if a transaction T2 is
     able to see modifications made by a transaction T1, T2 will always
     get a bigger transaction number and a bigger commit lsn than T1. */
-    write_serialisation_history(mtr);
+    write_serialisation_history(&mtr);
   }
   else if (trx_rseg_t *rseg= rsegs.m_redo.rseg)
   {
@@ -1567,33 +1896,22 @@ TRANSACTIONAL_TARGET void trx_t::commit_low(mtr_t *mtr)
     DEBUG_SYNC_C("before_trx_state_committed_in_memory");
 #endif
 
-  commit_in_memory(mtr);
+  commit_in_memory(&mtr);
 }
 
 
-void trx_t::commit_persist() noexcept
-{
-  mtr_t *mtr= nullptr;
-  mtr_t local_mtr;
-
-  if (has_logged_persistent())
-  {
-    mtr= &local_mtr;
-    local_mtr.start();
-  }
-  commit_low(mtr);
-}
-
-
-void trx_t::commit() noexcept
+bool trx_t::commit() noexcept
 {
   ut_ad(!was_dict_operation);
   ut_d(was_dict_operation= dict_operation);
   dict_operation= false;
   commit_persist();
+#ifdef UNIV_DEBUG
+  if (!was_dict_operation)
+    for (const auto &p : mod_tables) ut_ad(!p.second.is_dropped());
+#endif /* UNIV_DEBUG */
   ut_d(was_dict_operation= false);
-  ut_d(for (const auto &p : mod_tables) ut_ad(!p.second.is_dropped()));
-  commit_cleanup();
+  return commit_cleanup();
 }
 
 
@@ -1720,12 +2038,14 @@ void trx_commit_complete_for_mysql(trx_t *trx)
     return;
   switch (srv_flush_log_at_trx_commit) {
   case 0:
-    return;
+    goto func_exit;
   case 1:
-    if (trx->active_commit_ordered)
+    if (trx->active_commit_ordered && trx->active_prepare)
       return;
   }
   trx_flush_log_if_needed(lsn, trx);
+ func_exit:
+  trx->commit_lsn= 0;
 }
 
 /**********************************************************************//**
@@ -1747,7 +2067,7 @@ trx_print_low(
 	if (const trx_id_t id = trx->id) {
 		fprintf(f, "TRANSACTION " TRX_ID_FMT, id);
 	} else {
-		fprintf(f, "TRANSACTION (%p)", trx);
+		my_fprintf(f, "TRANSACTION (%p)", trx);
 	}
 
 	THD* thd = trx->mysql_thd;
@@ -1854,14 +2174,14 @@ static lsn_t trx_prepare_low(trx_t *trx)
 {
 	ut_ad(!trx->is_recovered);
 
-	mtr_t	mtr;
+	mtr_t mtr{trx};
 
 	if (trx_undo_t* undo = trx->rsegs.m_noredo.undo) {
 		ut_ad(undo->rseg == trx->rsegs.m_noredo.rseg);
 
 		mtr.start();
 		mtr.set_log_mode(MTR_LOG_NO_REDO);
-		trx_undo_set_state_at_prepare(trx, undo, false, &mtr);
+		trx_undo_set_state_at_prepare(undo, false, &mtr);
 		mtr.commit();
 	}
 
@@ -1880,7 +2200,7 @@ static lsn_t trx_prepare_low(trx_t *trx)
 	TRX_UNDO_PREPARED: these modifications to the file data
 	structure define the transaction as prepared in the file-based
 	world, at the serialization point of lsn. */
-	trx_undo_set_state_at_prepare(trx, undo, false, &mtr);
+	trx_undo_set_state_at_prepare(undo, false, &mtr);
 
 	/* Make the XA PREPARE durable. */
 	mtr.commit();
@@ -1902,8 +2222,6 @@ trx_prepare(
 	ut_a(!trx->is_recovered);
 
 	lsn_t	lsn = trx_prepare_low(trx);
-
-	DBUG_EXECUTE_IF("ib_trx_crash_during_xa_prepare_step", DBUG_SUICIDE(););
 
 	ut_a(trx->state == TRX_STATE_ACTIVE);
 	{
@@ -1928,8 +2246,7 @@ trx_prepare(
 
 		We must not be holding any mutexes or latches here. */
 		if (auto f = srv_flush_log_at_trx_commit) {
-			log_write_up_to(lsn, (f & 1) && srv_file_flush_method
-					!= SRV_NOSYNC);
+			log_write_up_to(lsn, f & 1);
 		}
 
 		if (!UT_LIST_GET_LEN(trx->lock.trx_locks)
@@ -1937,7 +2254,7 @@ trx_prepare(
 			/* Do not release any locks at the
 			SERIALIZABLE isolation level. */
 		} else if (!trx->mysql_thd
-			   || thd_sql_command(trx->mysql_thd)
+			   || trx->mysql_thd->lex->sql_command
 			   != SQLCOM_XA_PREPARE) {
 			/* Do not release locks for XA COMMIT ONE PHASE
 			or for internal distributed transactions
@@ -2207,7 +2524,7 @@ trx_set_rw_mode(
 	ut_ad(!trx->read_only);
 	ut_ad(trx->id == 0);
 
-	if (high_level_read_only) {
+	if (high_level_read_only || recv_sys.rpo) {
 		return;
 	}
 

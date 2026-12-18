@@ -9,13 +9,13 @@
 echo $mysql_errno before test;
 echo $mysql_errname before test;
 
--- source include/have_log_bin.inc
+--source include/have_log_bin.inc
 
 # This test should work in embedded server after mysqltest is fixed
--- source include/not_embedded.inc
+--source include/not_embedded.inc
 
 # This test uses chmod, can't be run with root permissions
--- source include/not_as_root.inc
+--source include/not_as_root.inc
 
 # Save the initial number of concurrent sessions
 --source include/count_sessions.inc
@@ -789,9 +789,6 @@ echo $1;
 let $1=1;
 let $2=$1;
 echo $2;
-let $5=$6;
-echo $5;
-echo $6;
 
 let $where=a long variable content;
 echo $where;
@@ -2148,7 +2145,7 @@ reap;
 select * from t1;
 --reap
 
-# 4. Non-query stmt betwen send and reap allowed
+# 4. Non-query stmt between send and reap is allowed
 
 --send select * from t1;
 --sleep 0.05
@@ -2274,6 +2271,9 @@ EOF
 }
 
 cat_file $MYSQLTEST_VARDIR/tmp/app_while.tmp;
+echo ===;
+cat_file $MYSQLTEST_VARDIR/tmp/app_while.tmp 2; # feature sneaked inside MDEV-32745
+echo ===;
 remove_file $MYSQLTEST_VARDIR/tmp/app_while.tmp;
 
 # ----------------------------------------------------------------------------
@@ -3063,6 +3063,70 @@ EOF
 select hex("1 2");
 
 --echo # End of 10.6 tests
+
+--echo #
+--echo # MDEV-29344: engines/iuds.insert_time cannot run with PS protocol (syntax error)
+--echo #
+SELECT 1 /* doesn't throw error */;
+SELECT 1 /* doesn't throw error */;
+
+--echo #
+--echo # MDEV-38696: infinite loop in my_copy() function
+--echo #
+
+--let $srcdir= $MYSQLTEST_VARDIR/tmp/mdev_38696_srcdir
+--let $dstfile= $MYSQLTEST_VARDIR/tmp/mdev_38696_dstfile
+
+--mkdir $srcdir
+
+--error 1
+--copy_file $srcdir $dstfile
+--echo # caught error and exited my_copy()
+
+--rmdir $srcdir
+
+--echo # End of 10.11 tests
+
+--echo #
+--echo # PS_bind_long binds like PS_bind, but sends every value as a string
+--echo # with mysql_stmt_send_long_data() before each PS_execute
+--echo #
+
+# The PS_ commands are sent as SQL when these protocols are on
+--disable_cursor_protocol
+--disable_ps_protocol
+--PS_prepare select concat('[', ?, ']') as a, concat('[', ?, ']') as b
+--echo # PS_bind: 010 is bound as an integer, no long data is sent
+--let $c0= query_get_value(show session status like 'Com_stmt_send_long_data', Value, 1)
+--PS_bind 010 abc
+--PS_execute
+--let $c1= query_get_value(show session status like 'Com_stmt_send_long_data', Value, 1)
+--let $d= $($c1 - $c0)
+--echo # long data packets: $d
+--PS_close
+
+# Prepare again: the server cannot take long data for a parameter that the
+# previous execution bound as an integer
+--PS_prepare select concat('[', ?, ']') as a, concat('[', ?, ']') as b
+--echo # PS_bind_long: 010 stays a string, both values are sent as long data
+--echo # for each of the two executions
+--PS_bind_long 010 abc
+--PS_execute
+--PS_execute
+--let $c2= query_get_value(show session status like 'Com_stmt_send_long_data', Value, 1)
+--let $d= $($c2 - $c1)
+--echo # long data packets: $d
+--echo # A later PS_bind sends no long data
+--PS_bind 7 xyz
+--PS_execute
+--let $c3= query_get_value(show session status like 'Com_stmt_send_long_data', Value, 1)
+--let $d= $($c3 - $c2)
+--echo # long data packets: $d
+--PS_close
+--enable_ps_protocol
+--enable_cursor_protocol
+
+--echo # End of 11.4 tests
 
 # Wait till we reached the initial number of concurrent sessions
 --source include/wait_until_count_sessions.inc

@@ -2,7 +2,7 @@
 
 Copyright (c) 1994, 2016, Oracle and/or its affiliates. All Rights Reserved.
 Copyright (c) 2012, Facebook Inc.
-Copyright (c) 2017, 2022, MariaDB Corporation.
+Copyright (c) 2017, 2023, MariaDB Corporation.
 
 This program is free software; you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
@@ -310,7 +310,7 @@ void page_create_low(const buf_block_t* block, bool comp)
 void page_create(buf_block_t *block, mtr_t *mtr, bool comp)
 {
   mtr->page_create(*block, comp);
-  buf_block_modify_clock_inc(block);
+  block->invalidate();
   page_create_low(block, comp);
 }
 
@@ -336,20 +336,16 @@ page_create_zip(
 	/* PAGE_MAX_TRX_ID or PAGE_ROOT_AUTO_INC are always 0 for
 	temporary tables. */
 	ut_ad(max_trx_id == 0 || !index->table->is_temporary());
-	/* In secondary indexes and the change buffer, PAGE_MAX_TRX_ID
+	/* In secondary indexes, PAGE_MAX_TRX_ID
 	must be zero on non-leaf pages. max_trx_id can be 0 when the
-	index consists of an empty root (leaf) page. */
-	ut_ad(max_trx_id == 0
-	      || level == 0
-	      || !dict_index_is_sec_or_ibuf(index)
-	      || index->table->is_temporary());
-	/* In the clustered index, PAGE_ROOT_AUTOINC or
+	index consists of an empty root (leaf) page.
+
+	the clustered index, PAGE_ROOT_AUTOINC or
 	PAGE_MAX_TRX_ID must be 0 on other pages than the root. */
-	ut_ad(level == 0 || max_trx_id == 0
-	      || !dict_index_is_sec_or_ibuf(index)
+	ut_ad(max_trx_id == 0 || level == 0 || index->is_primary()
 	      || index->table->is_temporary());
 
-	buf_block_modify_clock_inc(block);
+	block->invalidate();
 	page_create_low(block, true);
 
 	if (index->is_spatial()) {
@@ -390,8 +386,7 @@ page_create_empty(
 	same temp-table in parallel.
 	max_trx_id is ignored for temp tables because it not required
 	for MVCC. */
-	if (dict_index_is_sec_or_ibuf(index)
-	    && !index->table->is_temporary()
+	if (!index->is_primary() && !index->table->is_temporary()
 	    && page_is_leaf(block->page.frame)) {
 		max_trx_id = page_get_max_trx_id(block->page.frame);
 		ut_ad(max_trx_id);
@@ -435,45 +430,38 @@ page_create_empty(
 Differs from page_copy_rec_list_end, because this function does not
 touch the lock table and max trx id on page or compress the page.
 
-IMPORTANT: The caller will have to update IBUF_BITMAP_FREE
-if new_block is a compressed leaf page in a secondary index.
-This has to be done either within the same mini-transaction,
-or by invoking ibuf_reset_free_bits() before mtr_commit().
-
 @return error code */
 dberr_t
 page_copy_rec_list_end_no_locks(
 /*============================*/
 	buf_block_t*	new_block,	/*!< in: index page to copy to */
-	buf_block_t*	block,		/*!< in: index page of rec */
-	rec_t*		rec,		/*!< in: record on page */
+	const rec_t*	rec,		/*!< in: record to copy from onward */
 	dict_index_t*	index,		/*!< in: record descriptor */
 	mtr_t*		mtr)		/*!< in: mtr */
 {
 	page_t*		new_page	= buf_block_get_frame(new_block);
-	page_cur_t	cur1;
+	const page_t*	page		= page_align(rec);
 	page_cur_t	cur2;
 	mem_heap_t*	heap		= NULL;
 	rec_offs	offsets_[REC_OFFS_NORMAL_SIZE];
 	rec_offs*	offsets		= offsets_;
 	rec_offs_init(offsets_);
 
-	cur1.index = cur2.index = index;
-	page_cur_position(rec, block, &cur1);
+	cur2.index = index;
 
-	if (page_cur_is_before_first(&cur1) && !page_cur_move_to_next(&cur1)) {
+	if (page_rec_is_infimum(rec) && !(rec = page_rec_get_next_const(rec))) {
 		return DB_CORRUPTION;
 	}
 
 	if (UNIV_UNLIKELY(page_is_comp(new_page)
-			  != page_is_comp(block->page.frame)
+			  != page_is_comp(page)
 			  || mach_read_from_2(new_page + srv_page_size - 10)
 			  != ulint(page_is_comp(new_page)
 				   ? PAGE_NEW_INFIMUM : PAGE_OLD_INFIMUM))) {
 		return DB_CORRUPTION;
 	}
 
-	const ulint n_core = page_is_leaf(block->page.frame)
+	const ulint n_core = page_is_leaf(page)
 		? index->n_core_fields : 0;
 
 	dberr_t err = DB_SUCCESS;
@@ -481,17 +469,17 @@ page_copy_rec_list_end_no_locks(
 
 	/* Copy records from the original page to the new page */
 
-	while (!page_cur_is_after_last(&cur1)) {
+	while (!page_rec_is_supremum(rec)) {
 		rec_t*	ins_rec;
-		offsets = rec_get_offsets(cur1.rec, index, offsets, n_core,
+		offsets = rec_get_offsets(rec, index, offsets, n_core,
 					  ULINT_UNDEFINED, &heap);
-		ins_rec = page_cur_insert_rec_low(&cur2, cur1.rec, offsets,
+		ins_rec = page_cur_insert_rec_low(&cur2, rec, offsets,
 						  mtr);
-		if (UNIV_UNLIKELY(!ins_rec || !page_cur_move_to_next(&cur1))) {
+		if (UNIV_UNLIKELY(!ins_rec || !(rec = page_rec_get_next_const(rec)))) {
 			err = DB_CORRUPTION;
 			break;
 		}
-		ut_ad(!(rec_get_info_bits(cur1.rec, page_is_comp(new_page))
+		ut_ad(!(rec_get_info_bits(rec, page_is_comp(new_page))
 			& REC_INFO_MIN_REC_FLAG));
 		cur2.rec = ins_rec;
 	}
@@ -507,11 +495,6 @@ page_copy_rec_list_end_no_locks(
 Copies records from page to new_page, from a given record onward,
 including that record. Infimum and supremum records are not copied.
 The records are copied to the start of the record list on new_page.
-
-IMPORTANT: The caller will have to update IBUF_BITMAP_FREE
-if new_block is a compressed leaf page in a secondary index.
-This has to be done either within the same mini-transaction,
-or by invoking ibuf_reset_free_bits() before mtr_t::commit().
 
 @return pointer to the original successor of the infimum record on new_block
 @retval nullptr on ROW_FORMAT=COMPRESSED page overflow */
@@ -581,7 +564,7 @@ page_copy_rec_list_end(
 							   &num_moved,
 							   mtr);
 	} else {
-		*err = page_copy_rec_list_end_no_locks(new_block, block, rec,
+		*err = page_copy_rec_list_end_no_locks(new_block, rec,
 						       index, mtr);
 		if (UNIV_UNLIKELY(*err != DB_SUCCESS)) {
 err_exit:
@@ -604,8 +587,7 @@ err_exit:
 	same temp-table in parallel.
 	max_trx_id is ignored for temp tables because it not required
 	for MVCC. */
-	if (dict_index_is_sec_or_ibuf(index)
-	    && page_is_leaf(page)
+	if (!index->is_primary() && page_is_leaf(page)
 	    && !index->table->is_temporary()) {
 		ut_ad(!was_empty || page_dir_get_n_heap(new_page)
 		      == PAGE_HEAP_NO_USER_LOW
@@ -668,7 +650,7 @@ err_exit:
 		mem_heap_free(heap);
 	}
 
-	btr_search_move_or_delete_hash_entries(new_block, block);
+	btr_search_move_or_delete_hash_entries(new_block, block, *mtr);
 
 	return(ret);
 }
@@ -677,11 +659,6 @@ err_exit:
 Copies records from page to new_page, up to the given record,
 NOT including that record. Infimum and supremum records are not copied.
 The records are copied to the end of the record list on new_page.
-
-IMPORTANT: The caller will have to update IBUF_BITMAP_FREE
-if new_block is a compressed leaf page in a secondary index.
-This has to be done either within the same mini-transaction,
-or by invoking ibuf_reset_free_bits() before mtr_commit().
 
 @return pointer to the original predecessor of the supremum record on new_block
 @retval nullptr on ROW_FORMAT=COMPRESSED page overflow */
@@ -855,7 +832,7 @@ zip_reorganize:
 		mem_heap_free(heap);
 	}
 
-	btr_search_move_or_delete_hash_entries(new_block, block);
+	btr_search_move_or_delete_hash_entries(new_block, block, *mtr);
 
 	*err = DB_SUCCESS;
 	return(ret);
@@ -916,7 +893,7 @@ page_delete_rec_list_end(
 #endif
 
   /* The page becomes invalid for optimistic searches */
-  buf_block_modify_clock_inc(block);
+  block->invalidate();
 
   const ulint n_core= page_is_leaf(page) ? index->n_core_fields : 0;
   mem_heap_t *heap= nullptr;
@@ -2000,6 +1977,8 @@ func_exit:
 	return(ret);
 }
 
+PRAGMA_DISABLE_CHECK_STACK_FRAME
+
 /** Check the consistency of an index page.
 @param[in]	page	index page
 @param[in]	index	B-tree or R-tree index
@@ -2055,7 +2034,7 @@ func_exit2:
 	max_trx_id is ignored for temp tables because it not required
 	for MVCC. */
 	if (!page_is_leaf(page) || page_is_empty(page)
-	    || !dict_index_is_sec_or_ibuf(index)
+	    || index->is_primary()
 	    || index->table->is_temporary()) {
 	} else if (trx_id_t sys_max_trx_id = trx_sys.get_max_trx_id()) {
 		trx_id_t	max_trx_id	= page_get_max_trx_id(page);
@@ -2227,7 +2206,7 @@ wrong_page_type:
 			int	ret = cmp_rec_rec(
 				rec, old_rec, offsets, old_offsets, index);
 
-			/* For spatial index, on nonleaf leavel, we
+			/* For spatial index, on nonleaf level, we
 			allow recs to be equal. */
 			if (ret <= 0 && !(ret == 0 && index->is_spatial()
 					  && !page_is_leaf(page))) {
@@ -2436,6 +2415,8 @@ next_free:
 	return(ret);
 }
 
+PRAGMA_REENABLE_CHECK_STACK_FRAME
+
 /***************************************************************//**
 Looks in the page record list for a record with the given heap number.
 @return record, NULL if not found */
@@ -2486,7 +2467,7 @@ page_find_rec_with_heap_no(
 @param[in]	page	index tree leaf page
 @return the last record, not delete-marked
 @retval infimum record if all records are delete-marked */
-const rec_t *page_find_rec_max_not_deleted(const page_t *page)
+const rec_t *page_find_rec_last_not_deleted(const page_t *page)
 {
   ut_ad(page_is_leaf(page));
 

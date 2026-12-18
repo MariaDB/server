@@ -31,12 +31,12 @@ ENDIF()
 INCLUDE_DIRECTORIES(
   ${CMAKE_SOURCE_DIR}/include
   ${CMAKE_SOURCE_DIR}/sql
+  ${CMAKE_SOURCE_DIR}/storage/maria
   ${CMAKE_CURRENT_SOURCE_DIR}/quicklz
   ${CMAKE_CURRENT_SOURCE_DIR}
   )
 
 IF(NOT HAVE_SYSTEM_REGEX)
-  INCLUDE_DIRECTORIES(${PCRE_INCLUDE_DIRS})
   ADD_DEFINITIONS(${PCRE2_DEBIAN_HACK})
 ENDIF()
 
@@ -48,6 +48,7 @@ ADD_DEFINITIONS(-UMYSQL_SERVER)
 
 ADD_DEFINITIONS(-DPCRE_STATIC=1)
 ADD_DEFINITIONS(${SSL_DEFINES})
+
 MYSQL_ADD_EXECUTABLE(mariadb-backup
   xtrabackup.cc
   innobackupex.cc
@@ -68,17 +69,22 @@ MYSQL_ADD_EXECUTABLE(mariadb-backup
   backup_copy.cc
   encryption_plugin.cc
   ${PROJECT_BINARY_DIR}/sql/sql_builtin.cc
+  aria_backup_client.cc
+  thread_pool.cc
+  ddl_log.cc
+  common_engine.cc
   ${PROJECT_SOURCE_DIR}/sql/net_serv.cc
   ${PROJECT_SOURCE_DIR}/libmysqld/libmysql.c
-  COMPONENT backup
+  COMPONENT Backup
   )
 
 # Export all symbols on Unix, for better crash callstacks
 SET_TARGET_PROPERTIES(mariadb-backup PROPERTIES ENABLE_EXPORTS TRUE)
 
-TARGET_LINK_LIBRARIES(mariadb-backup sql sql_builtins)
+TARGET_LINK_LIBRARIES(mariadb-backup  sql sql_builtins aria)
+
 IF(NOT HAVE_SYSTEM_REGEX)
-  TARGET_LINK_LIBRARIES(mariadb-backup pcre2-posix)
+  TARGET_LINK_LIBRARIES(mariadb-backup MariaDB::pcre2-posix)
 ENDIF()
 
 
@@ -93,15 +99,55 @@ MYSQL_ADD_EXECUTABLE(mbstream
   xbstream.cc
   xbstream_read.cc
   xbstream_write.cc
-  COMPONENT backup
+  COMPONENT Backup
   )
 
 
 TARGET_LINK_LIBRARIES(mbstream
   mysys
 )
+
+TARGET_INCLUDE_DIRECTORIES(mbstream PRIVATE ${PROJECT_SOURCE_DIR}/tpool)
 ADD_DEPENDENCIES(mbstream GenError)
 
 IF(MSVC)
   SET_TARGET_PROPERTIES(mbstream PROPERTIES LINK_FLAGS setargv.obj)
+ENDIF()
+
+
+########################################################################
+# mariadb-backup-server: BACKUP SERVER-compatible shell wrapper
+########################################################################
+# A drop-in mariadb-backup-compatible POSIX-sh wrapper that translates the
+# CLI into server-side BACKUP SERVER SQL. Experimental; OFF by default
+# Installed as a mariadb-backup-server; clients opt in via symlink/alias
+# (see extra/mariabackup/scripts/README.md).
+OPTION(WITH_MARIABACKUP_WRAPPER
+  "Install the BACKUP SERVER shell wrapper (mariadb-backup-server)" OFF)
+ADD_FEATURE_INFO(MARIABACKUP_WRAPPER WITH_MARIABACKUP_WRAPPER
+  "BACKUP SERVER-compatible mariadb-backup shell wrapper")
+
+CONFIGURE_FILE(${CMAKE_CURRENT_SOURCE_DIR}/scripts/mariadb-backup-pipe.sh
+  ${CMAKE_CURRENT_BINARY_DIR}/mariadb-backup-pipe COPYONLY)
+
+IF(WITH_MARIABACKUP_WRAPPER AND NOT WIN32)
+  # --prepare runs an offline mariadbd bootstrap, so the wrapper
+  # has to be able to find the server binary without a running
+  # server to ask.
+  SET(bindir ${INSTALL_BINDIRABS})
+  SET(sbindir ${INSTALL_SBINDIRABS})
+  CONFIGURE_FILE(${CMAKE_CURRENT_SOURCE_DIR}/scripts/mariadb-backup-server.sh
+    ${CMAKE_CURRENT_BINARY_DIR}/mariadb-backup-server ESCAPE_QUOTES @ONLY)
+  INSTALL_SCRIPT(${CMAKE_CURRENT_BINARY_DIR}/mariadb-backup-server
+    DESTINATION ${INSTALL_BINDIR} COMPONENT Backup)
+
+  CONFIGURE_FILE(${CMAKE_CURRENT_SOURCE_DIR}/scripts/mbstream-server.sh
+    ${CMAKE_CURRENT_BINARY_DIR}/mbstream-server COPYONLY)
+  INSTALL_SCRIPT(${CMAKE_CURRENT_BINARY_DIR}/mbstream-server
+    DESTINATION ${INSTALL_BINDIR} COMPONENT Backup)
+
+  # Must land where the mariadbd process can find it, not merely
+  # where the wrapper can. Generated above, unconditionally.
+  INSTALL_SCRIPT(${CMAKE_CURRENT_BINARY_DIR}/mariadb-backup-pipe
+    DESTINATION ${INSTALL_BINDIR} COMPONENT Backup)
 ENDIF()

@@ -111,7 +111,7 @@ STOP SLAVE;
 RESET SLAVE ALL;
 connection node_1;
 SET SESSION WSREP_ON=OFF;
-RESET MASTER;
+include/reset_master.inc
 SET SESSION WSREP_ON=ON;
 disconnect node_2;
 disconnect node_1;

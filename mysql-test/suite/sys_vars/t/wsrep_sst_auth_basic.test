@@ -4,9 +4,6 @@
 --echo # wsrep_sst_auth
 --echo #
 
---echo # save the initial value
-SET @wsrep_sst_auth_global_saved = @@global.wsrep_sst_auth;
-
 --echo # default
 SELECT @@global.wsrep_sst_auth;
 

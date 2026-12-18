@@ -42,8 +42,10 @@ pk1	count(*)
 # The following should use range(ux_pk1_fd5), two key parts (key_len=5+8=13)
 EXPLAIN SELECT * FROM t2 USE INDEX(ux_pk1_fd5) WHERE pk1=9 AND fd5 < 500 ORDER BY fd5 DESC LIMIT 10;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	t2	range	ux_pk1_fd5	ux_pk1_fd5	13	NULL	138	Using where
+1	SIMPLE	t2	range	ux_pk1_fd5	ux_pk1_fd5	13	NULL	138	Using index condition
 # This also must use range, not ref. key_len must be 13
+#   Note: this uses "Using where" instead of "Using index condition"
+#         due to effect described in MDEV-38231
 EXPLAIN SELECT * FROM t2                       WHERE pk1=9 AND fd5 < 500 ORDER BY fd5 DESC LIMIT 10;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 1	SIMPLE	t2	range	PRIMARY,ux_pk1_fd5	ux_pk1_fd5	13	NULL	138	Using where
@@ -89,13 +91,13 @@ WHERE pk1 = 123
 AND col1 = 'video'
 ORDER BY pk2 DESC LIMIT 21;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	t1	ref	key1	key1	55	const,const	1	Using where; Using index
+1	SIMPLE	t1	ref	key1	key1	71	const,const	1	Using where; Using index
 # this must not use filesort, either:
 explain SELECT pk2
 FROM t2 USE INDEX(key1)
 WHERE pk1 = 123 AND col1 = 'video'
 ORDER BY pk2 DESC LIMIT 21;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	t2	ref	key1	key1	55	const,const	1	Using where; Using index
+1	SIMPLE	t2	ref	key1	key1	71	const,const	1	Using where; Using index
 drop table t1, t2;
 SET GLOBAL innodb_stats_persistent=@save_stats_persistent;

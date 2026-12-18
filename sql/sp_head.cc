@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2002, 2016, Oracle and/or its affiliates.
-   Copyright (c) 2011, 2020, MariaDB
+   Copyright (c) 2011, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -30,10 +30,7 @@
 #include "sql_select.h"        // Virtual_tmp_table
 #include "opt_trace.h"
 #include "my_json_writer.h"
-
-#ifdef USE_PRAGMA_IMPLEMENTATION
-#pragma implementation
-#endif
+#include "sp_instr.h"
 #include "sp_head.h"
 #include "sp.h"
 #include "sp_pcontext.h"
@@ -49,12 +46,6 @@
 #include "wsrep.h"
 #include "wsrep_trans_observer.h"
 #endif /* WITH_WSREP */
-
-/*
-  Sufficient max length of printed destinations and frame offsets (all uints).
-*/
-#define SP_INSTR_UINT_MAXLEN  8
-#define SP_STMT_PRINT_MAXLEN 40
 
 #include <my_user.h>
 #include "mysql/psi/mysql_statement.h"
@@ -85,6 +76,10 @@ void init_sp_psi_keys()
   PSI_server->register_statement(category, & sp_instr_cursor_copy_struct::psi_info, 1);
   PSI_server->register_statement(category, & sp_instr_error::psi_info, 1);
   PSI_server->register_statement(category, & sp_instr_set_case_expr::psi_info, 1);
+  PSI_server->register_statement(category, & sp_instr_copen_by_ref::psi_info, 1);
+  PSI_server->register_statement(category, & sp_instr_cclose_by_ref::psi_info, 1);
+  PSI_server->register_statement(category, & sp_instr_cfetch_by_ref::psi_info, 1);
+  PSI_server->register_statement(category, & sp_instr_destruct_variable::psi_info, 1);
 
   DBUG_ASSERT(SP_PSI_STATEMENT_INFO_COUNT == __LINE__ - num);
 }
@@ -180,7 +175,10 @@ bool Item_splocal_row_field::append_for_log(THD *thd, String *str)
    - sp_head::MULTI_RESULTS: added if the 'cmd' is a command that might
      result in multiple result sets being sent back.
    - sp_head::CONTAINS_DYNAMIC_SQL: added if 'cmd' is one of PREPARE,
-     EXECUTE, DEALLOCATE.
+     EXECUTE, DEALLOCATE, EXECUTE IMMEDIATE.
+   - sp_head::MULTI_RESULTS_DYNAMIC: added if 'cmd' is EXECUTE or
+     EXECUTE IMMEDIATE, i.e. a command that might result in a result set
+     being sent back, depending on the prepared statement being executed.
 */
 
 uint
@@ -190,7 +188,13 @@ sp_get_flags_for_command(LEX *lex)
 
   switch (lex->sql_command) {
   case SQLCOM_SELECT:
-    if (lex->result && !lex->analyze_stmt)
+    /*
+      Note, during prepared statement execution lex->result
+      is already set even for a simple SELECT query (without INTO).
+    */
+    if (lex->result &&
+        !dynamic_cast<const select_send*>(lex->result) &&
+        !lex->analyze_stmt)
     {
       flags= 0;                      /* This is a SELECT with INTO clause */
       break;
@@ -222,6 +226,7 @@ sp_get_flags_for_command(LEX *lex)
   case SQLCOM_SHOW_DATABASES:
   case SQLCOM_SHOW_ERRORS:
   case SQLCOM_SHOW_EXPLAIN:
+  case SQLCOM_SHOW_ANALYZE:
   case SQLCOM_SHOW_FIELDS:
   case SQLCOM_SHOW_FUNC_CODE:
   case SQLCOM_SHOW_GENERIC:
@@ -254,13 +259,17 @@ sp_get_flags_for_command(LEX *lex)
     break;
   /*
     EXECUTE statement may return a result set, but doesn't have to.
-    We can't, however, know it in advance, and therefore must add
-    this statement here. This is ok, as is equivalent to a result-set
-    statement within an IF condition.
+    We can't, however, know it in advance. So let's mark it with
+    MULTI_RESULTS_DYNAMIC, so a CALL of a routine using EXECUTE
+    requires the client to support CLIENT_MULTI_RESULTS.
+    Note, MULTI_RESULTS is not used here on purpose: it would make
+    dynamic SQL not allowed in stored *FUNCTIONs* at all. Returning
+    a result set from a function is instead caught at run time,
+    in Prepared_statement::execute_loop().
   */
   case SQLCOM_EXECUTE:
   case SQLCOM_EXECUTE_IMMEDIATE:
-    flags= sp_head::MULTI_RESULTS | sp_head::CONTAINS_DYNAMIC_SQL;
+    flags= sp_head::MULTI_RESULTS_DYNAMIC | sp_head::CONTAINS_DYNAMIC_SQL;
     break;
   case SQLCOM_PREPARE:
   case SQLCOM_DEALLOCATE_PREPARE:
@@ -353,7 +362,7 @@ sp_get_flags_for_command(LEX *lex)
   case SQLCOM_UPDATE:
   case SQLCOM_UPDATE_MULTI:
   {
-    if (!lex->describe && !lex->analyze_stmt)
+    if (!lex->has_returning() && !lex->describe && !lex->analyze_stmt)
       flags= 0;
     else
       flags= sp_head::MULTI_RESULTS; 
@@ -412,6 +421,26 @@ Item *THD::sp_fix_func_item(Item **it_addr)
 
 
 /**
+  Prepare an Item for evaluation as an assignment source,
+  for assignment to the given target.
+
+  @param to        - the assignment target
+  @param it_addr   - a pointer on item refernce
+
+  @retval          -  NULL on error
+  @retval          -  a prepared item pointer on success
+*/
+Item *THD::sp_fix_func_item_for_assignment(const Field *to, Item **it_addr)
+{
+  DBUG_ENTER("THD::sp_fix_func_item_for_assignment");
+  Item *res= sp_fix_func_item(it_addr);
+  if (res && (!res->check_assignability_to(to, false)))
+    DBUG_RETURN(res);
+  DBUG_RETURN(NULL);
+}
+
+
+/**
   Evaluate an expression and store the result in the field.
 
   @param result_field           the field to store the result
@@ -446,8 +475,8 @@ bool THD::sp_eval_expr(Field *result_field, Item **expr_item_ptr)
 */
 
 sp_name::sp_name(const MDL_key *key, char *qname_buff)
- :Database_qualified_name(key->db_name(), key->db_name_length(),
-                          key->name(),  key->name_length()),
+ :Database_qualified_name(Lex_ident_db(key->db_name(), key->db_name_length()),
+                          Lex_cstring(key->name(),  key->name_length())),
   m_explicit_name(false)
 {
   if (m_db.length)
@@ -471,17 +500,16 @@ sp_name::sp_name(const MDL_key *key, char *qname_buff)
 */
 
 bool
-check_routine_name(const LEX_CSTRING *ident)
+Lex_ident_routine::check_name_with_error(const LEX_CSTRING &ident)
 {
-  DBUG_ASSERT(ident);
-  DBUG_ASSERT(ident->str);
+  DBUG_ASSERT(ident.str);
 
-  if (!ident->str[0] || ident->str[ident->length-1] == ' ')
+  if (!ident.str[0] || ident.str[ident.length-1] == ' ')
   {
-    my_error(ER_SP_WRONG_NAME, MYF(0), ident->str);
+    my_error(ER_SP_WRONG_NAME, MYF(0), ident.str);
     return TRUE;
   }
-  if (check_ident_length(ident))
+  if (check_ident_length(&ident))
     return TRUE;
 
   return FALSE;
@@ -495,16 +523,18 @@ check_routine_name(const LEX_CSTRING *ident)
  */
  
 sp_head *sp_head::create(sp_package *parent, const Sp_handler *handler,
-                         enum_sp_aggregate_type agg_type)
+                         enum_sp_aggregate_type agg_type, sql_mode_t sql_mode,
+                         const Sql_path &sql_path, MEM_ROOT *sp_mem_root)
 {
   MEM_ROOT own_root;
-  init_sql_alloc(key_memory_sp_head_main_root, &own_root, MEM_ROOT_BLOCK_SIZE,
-                 MEM_ROOT_PREALLOC, MYF(0));
-  sp_head *sp;
-  if (!(sp= new (&own_root) sp_head(&own_root, parent, handler, agg_type)))
-    free_root(&own_root, MYF(0));
-
-  return sp;
+  if (!sp_mem_root)
+  {
+    init_sql_alloc(key_memory_sp_head_main_root, &own_root, MEM_ROOT_BLOCK_SIZE,
+                   MEM_ROOT_PREALLOC, MYF(0));
+    sp_mem_root= &own_root;
+  }
+  return new (sp_mem_root) sp_head(sp_mem_root, parent, handler,
+                                   agg_type, sql_mode, sql_path);
 }
 
 
@@ -516,9 +546,9 @@ void sp_head::destroy(sp_head *sp)
     MEM_ROOT own_root= sp->main_mem_root;
     DBUG_PRINT("info", ("mem_root %p moved to %p",
                         &sp->mem_root, &own_root));
+    sp->m_thd= nullptr;
     delete sp;
 
- 
     free_root(&own_root, MYF(0));
   }
 }
@@ -530,9 +560,9 @@ void sp_head::destroy(sp_head *sp)
  */
 
 sp_head::sp_head(MEM_ROOT *mem_root_arg, sp_package *parent,
-                 const Sp_handler *sph, enum_sp_aggregate_type agg_type)
+                 const Sp_handler *sph, enum_sp_aggregate_type agg_type,
+                 sql_mode_t sql_mode, const Sql_path &sql_path)
   :Query_arena(NULL, STMT_INITIALIZED_FOR_SP),
-   Database_qualified_name(&null_clex_str, &null_clex_str),
    main_mem_root(*mem_root_arg),
 #ifdef PROTECT_STATEMENT_MEMROOT
    executed_counter(0),
@@ -541,6 +571,7 @@ sp_head::sp_head(MEM_ROOT *mem_root_arg, sp_package *parent,
    m_handler(sph),
    m_flags(0),
    m_tmp_query(NULL),
+   m_sql_mode(sql_mode),
    m_explicit_name(false),
    /*
      FIXME: the only use case when name is NULL is events, and it should
@@ -552,19 +583,25 @@ sp_head::sp_head(MEM_ROOT *mem_root_arg, sp_package *parent,
    m_body(null_clex_str),
    m_body_utf8(null_clex_str),
    m_defstr(null_clex_str),
+   m_definer{null_clex_str,null_clex_str},
    m_sp_cache_version(0),
    m_creation_ctx(0),
    unsafe_flags(0),
+   new_query_arena_is_set(false),
    m_created(0),
    m_modified(0),
    m_recursion_level(0),
    m_next_cached_sp(0),
+   /* Keys are compared byte for byte, the database name is case sensitive. */
+   m_sroutines(key_memory_sp_head_main_root,  &my_charset_bin,
+               0, 0, 0, sp_sroutine_key, 0, 0),
    m_param_begin(NULL),
    m_param_end(NULL),
    m_cpp_body_begin(NULL),
    m_thd_root(NULL),
    m_thd(NULL),
    m_pcont(new (&main_mem_root) sp_pcontext()),
+   m_pcont_list(NULL),
    m_cont_level(0)
 {
   mem_root= &main_mem_root;
@@ -585,24 +622,30 @@ sp_head::sp_head(MEM_ROOT *mem_root_arg, sp_package *parent,
   m_lex.empty();
   my_init_dynamic_array(key_memory_sp_head_main_root, &m_instr,
                         sizeof(sp_instr *), 16, 8, MYF(0));
-  my_hash_init(key_memory_sp_head_main_root, &m_sptabs, system_charset_info, 0,
-               0, 0, sp_table_key, 0, 0);
-  my_hash_init(key_memory_sp_head_main_root, &m_sroutines, system_charset_info,
-               0, 0, 0, sp_sroutine_key, 0, 0);
+  my_hash_init(key_memory_sp_head_main_root, &m_sptabs,
+               table_alias_charset, 0, 0, 0, sp_table_key, 0, 0);
+
+  m_sql_path= sql_path;
 
   DBUG_VOID_RETURN;
 }
 
 
 sp_package *sp_package::create(LEX *top_level_lex, const sp_name *name,
-                               const Sp_handler *sph)
+                               const Sp_handler *sph, sql_mode_t sql_mode,
+                               const Sql_path &sql_path, MEM_ROOT *sp_mem_root)
 {
   MEM_ROOT own_root;
-  init_sql_alloc(key_memory_sp_head_main_root, &own_root, MEM_ROOT_BLOCK_SIZE,
-                 MEM_ROOT_PREALLOC, MYF(0));
+  if (!sp_mem_root)
+  {
+    init_sql_alloc(key_memory_sp_head_main_root, &own_root, MEM_ROOT_BLOCK_SIZE,
+                   MEM_ROOT_PREALLOC, MYF(0));
+    sp_mem_root= &own_root;
+  }
   sp_package *sp;
-  if (!(sp= new (&own_root) sp_package(&own_root, top_level_lex, name, sph)))
-    free_root(&own_root, MYF(0));
+  if (!(sp= new (sp_mem_root) sp_package(sp_mem_root, top_level_lex,
+                                         name, sph, sql_mode, sql_path)))
+    free_root(sp_mem_root, MYF(0));
 
   return sp;
 }
@@ -611,8 +654,10 @@ sp_package *sp_package::create(LEX *top_level_lex, const sp_name *name,
 sp_package::sp_package(MEM_ROOT *mem_root_arg,
                        LEX *top_level_lex,
                        const sp_name *name,
-                       const Sp_handler *sph)
- :sp_head(mem_root_arg, NULL, sph, DEFAULT_AGGREGATE),
+                       const Sp_handler *sph,
+                       sql_mode_t sql_mode,
+                       const Sql_path &sql_path)
+ :sp_head(mem_root_arg, NULL, sph, DEFAULT_AGGREGATE, sql_mode, sql_path),
   m_current_routine(NULL),
   m_top_level_lex(top_level_lex),
   m_rcontext(NULL),
@@ -676,8 +721,7 @@ bool sp_package::validate_public_routines(THD *thd, sp_package *spec)
     for (LEX *lex2; (lex2= it2++); )
     {
       DBUG_ASSERT(lex2->sphead);
-      if (Sp_handler::eq_routine_name(lex2->sphead->m_name,
-                                      lex->sphead->m_name) &&
+      if (Lex_ident_routine(lex2->sphead->m_name).streq(lex->sphead->m_name) &&
           lex2->sphead->eq_routine_spec(lex->sphead))
       {
         found= true;
@@ -687,6 +731,7 @@ bool sp_package::validate_public_routines(THD *thd, sp_package *spec)
     if (!found)
     {
       my_error(ER_PACKAGE_ROUTINE_IN_SPEC_NOT_DEFINED_IN_BODY, MYF(0),
+               lex->sphead->m_handler->type_str(),
                ErrConvDQName(lex->sphead).ptr());
       return true;
     }
@@ -698,7 +743,7 @@ bool sp_package::validate_public_routines(THD *thd, sp_package *spec)
 bool sp_package::validate_private_routines(THD *thd)
 {
   /*
-    Check that all forwad declarations in
+    Check that all forward declarations in
     CREATE PACKAGE BODY have implementations.
   */
   List_iterator<LEX> it(m_routine_declarations);
@@ -710,8 +755,7 @@ bool sp_package::validate_private_routines(THD *thd)
     for (LEX *lex2; (lex2= it2++); )
     {
       DBUG_ASSERT(lex2->sphead);
-      if (Sp_handler::eq_routine_name(lex2->sphead->m_name,
-                                      lex->sphead->m_name) &&
+      if (Lex_ident_routine(lex2->sphead->m_name).streq(lex->sphead->m_name) &&
           lex2->sphead->eq_routine_spec(lex->sphead))
       {
         found= true;
@@ -721,6 +765,7 @@ bool sp_package::validate_private_routines(THD *thd)
     if (!found)
     {
       my_error(ER_PACKAGE_ROUTINE_FORWARD_DECLARATION_NOT_DEFINED, MYF(0),
+               lex->sphead->m_handler->type_str(),
                ErrConvDQName(lex->sphead).ptr());
       return true;
     }
@@ -741,10 +786,10 @@ LEX *sp_package::LexList::find(const LEX_CSTRING &name,
         (dot= strrchr(lex->sphead->m_name.str, '.')))
     {
       size_t ofs= dot + 1 - lex->sphead->m_name.str;
-      LEX_CSTRING non_qualified_sphead_name= lex->sphead->m_name;
+      Lex_ident_routine non_qualified_sphead_name(lex->sphead->m_name);
       non_qualified_sphead_name.str+= ofs;
       non_qualified_sphead_name.length-= ofs;
-      if (Sp_handler::eq_routine_name(non_qualified_sphead_name, name))
+      if (non_qualified_sphead_name.streq(name))
         return lex;
     }
   }
@@ -760,7 +805,7 @@ LEX *sp_package::LexList::find_qualified(const LEX_CSTRING &name,
   {
     DBUG_ASSERT(lex->sphead);
     if (lex->sphead->m_handler->type() == type &&
-        Sp_handler::eq_routine_name(lex->sphead->m_name, name))
+        Lex_ident_routine(lex->sphead->m_name).streq(name))
       return lex;
   }
   return NULL;
@@ -788,12 +833,6 @@ sp_head::init(LEX *lex)
   if (!lex->spcont)
     DBUG_VOID_RETURN;
 
-  /*
-    Altough trg_table_fields list is used only in triggers we init for all
-    types of stored procedures to simplify reset_lex()/restore_lex() code.
-  */
-  lex->trg_table_fields.empty();
-
 #ifdef PROTECT_STATEMENT_MEMROOT
   executed_counter= 0;
 #endif
@@ -802,19 +841,21 @@ sp_head::init(LEX *lex)
 }
 
 
-void
+bool
 sp_head::init_sp_name(const sp_name *spname)
 {
   DBUG_ENTER("sp_head::init_sp_name");
 
   /* Must be initialized in the parser. */
 
-  DBUG_ASSERT(spname && spname->m_db.str && spname->m_db.length);
+  DBUG_ASSERT(spname);
+  DBUG_ASSERT(spname->m_db.str);
+  DBUG_ASSERT(spname->m_db.length);
 
-  /* We have to copy strings to get them into the right memroot. */
-  Database_qualified_name::copy(&main_mem_root, spname->m_db, spname->m_name);
   m_explicit_name= spname->m_explicit_name;
-  DBUG_VOID_RETURN;
+  /* We have to copy strings to get them into the right memroot. */
+  DBUG_RETURN(copy_sp_name_internal(&main_mem_root,
+                                    spname->m_db, spname->m_name));
 }
 
 void
@@ -875,7 +916,6 @@ sp_head::set_stmt_end(THD *thd, const char *cpp_body_end)
 
 sp_head::~sp_head()
 {
-  LEX *lex;
   sp_instr *i;
   DBUG_ENTER("sp_head::~sp_head");
 
@@ -885,8 +925,21 @@ sp_head::~sp_head()
   for (uint ip = 0 ; (i = get_instr(ip)) ; ip++)
     delete i;
   delete_dynamic(&m_instr);
+
+  /*
+    Free the parse contexts iteratively, freeing them recursively overran
+    the thread stack on deeply nested BEGIN blocks.
+  */
+  for (sp_pcontext *ctx= m_pcont_list; ctx; )
+  {
+    sp_pcontext *next= ctx->m_next_pcont;
+    delete ctx;
+    ctx= next;
+  }
   delete m_pcont;
   free_items();
+
+  deallocate_sp_instrs_mem_roots();
 
   /*
     If we have non-empty LEX stack then we just came out of parser with
@@ -894,21 +947,51 @@ sp_head::~sp_head()
     THD::lex. It is safe to not update LEX::ptr because further query
     string parsing and execution will be stopped anyway.
   */
-  while ((lex= (LEX *)m_lex.pop()))
-  {
-    THD *thd= lex->thd;
-    thd->lex->sphead= NULL;
-    lex_end(thd->lex);
-    delete thd->lex;
-    thd->lex= lex;
-  }
+  unwind_aux_lexes_and_restore_original_lex();
 
   my_hash_free(&m_sptabs);
-  my_hash_free(&m_sroutines);
 
   sp_head::destroy(m_next_cached_sp);
 
   DBUG_VOID_RETURN;
+}
+
+
+/**
+  Iterate along a list of mem_roots created for reparsing of failed
+  SP instructions. There are as many mem_roots in this list as a number of
+  failed sp instructions.
+*/
+
+void sp_head::deallocate_sp_instrs_mem_roots()
+{
+  List_iterator_fast<MEM_ROOT> it(m_mem_roots_to_release);
+  MEM_ROOT *sp_instr_mem_root;
+
+  while ((sp_instr_mem_root= it++))
+  {
+    free_root(sp_instr_mem_root, MYF(0));
+  }
+  m_mem_roots_to_release.empty();
+}
+
+
+/**
+  Register the memory root for later deallocation
+
+  @param mem_root  the pointer to an instance of MEM_ROOT
+
+  @return false on success, true on error
+*/
+
+bool sp_head::register_instr_mem_root_for_deallocation(MEM_ROOT *mem_root)
+{
+  DBUG_ASSERT(mem_root != nullptr);
+
+  if (unlikely(mem_root == nullptr))
+    return false;
+
+  return m_mem_roots_to_release.push_back(mem_root);
 }
 
 
@@ -929,7 +1012,9 @@ void sp_package::LexList::cleanup()
 */
 
 Field *
-sp_head::create_result_field(uint field_max_length, const LEX_CSTRING *field_name,
+sp_head::create_result_field(uint field_max_length,
+                             const LEX_CSTRING *field_name,
+                             const Column_definition &def,
                              TABLE *table) const
 {
   Field *field;
@@ -938,7 +1023,7 @@ sp_head::create_result_field(uint field_max_length, const LEX_CSTRING *field_nam
   DBUG_ENTER("sp_head::create_result_field");
 
   /*
-    m_return_field_def.length is always set to the field length calculated
+    def.length is always set to the field length calculated
     by the parser, according to the RETURNS clause. See prepare_create_field()
     in sql_table.cc. Value examples, depending on data type:
     - 11 for INT                          (character representation length)
@@ -974,192 +1059,28 @@ sp_head::create_result_field(uint field_max_length, const LEX_CSTRING *field_nam
     than the user specified length, e.g. a field of the INT(1) data type
     is translated to the item with max_length=11.
   */
-  DBUG_ASSERT(field_max_length <= m_return_field_def.length ||
-              m_return_field_def.type_handler()->cmp_type() == INT_RESULT ||
-              (current_thd->stmt_arena->is_stmt_execute() &&
-               m_return_field_def.length == 8 &&
-               (m_return_field_def.pack_flag &
-                (FIELDFLAG_BLOB|FIELDFLAG_GEOM))));
+  DBUG_ASSERT(field_max_length <= def.length ||
+              def.type_handler()->cmp_type() == INT_RESULT ||
+              ((current_thd->stmt_arena->is_stmt_execute() ||
+                current_thd->stmt_arena->state == STMT_INITIALIZED_FOR_SP)
+                && def.length == 8 &&
+               (def.pack_flag & (FIELDFLAG_BLOB|FIELDFLAG_GEOM))));
 
-  if (field_name)
+  if (field_name && field_name->length)
     name= *field_name;
-  else
+  else if (m_name.length)
     name= m_name;
-  field= m_return_field_def.make_field(table->s, /* TABLE_SHARE ptr */
-                                       table->in_use->mem_root,
-                                       &name);
+  else
+    name= m_qname;
+  field= def.make_field(table->s, /* TABLE_SHARE ptr */
+                        table->in_use->mem_root,
+                        &name);
 
-  field->vcol_info= m_return_field_def.vcol_info;
+  field->vcol_info= def.vcol_info;
   if (field)
     field->init(table);
 
   DBUG_RETURN(field);
-}
-
-
-int cmp_rqp_locations(const void *a_, const void *b_)
-{
-  auto a= static_cast<const Rewritable_query_parameter *const *>(a_);
-  auto b= static_cast<const Rewritable_query_parameter *const *>(b_);
-  return (int)((*a)->pos_in_query - (*b)->pos_in_query);
-}
-
-
-/*
-  StoredRoutinesBinlogging
-  This paragraph applies only to statement-based binlogging. Row-based
-  binlogging does not need anything special like this.
-
-  Top-down overview:
-
-  1. Statements
-
-  Statements that have is_update_query(stmt) == TRUE are written into the
-  binary log verbatim.
-  Examples:
-    UPDATE tbl SET tbl.x = spfunc_w_side_effects()
-    UPDATE tbl SET tbl.x=1 WHERE spfunc_w_side_effect_that_returns_false(tbl.y)
-
-  Statements that have is_update_query(stmt) == FALSE (e.g. SELECTs) are not
-  written into binary log. Instead we catch function calls the statement
-  makes and write it into binary log separately (see #3).
-
-  2. PROCEDURE calls
-
-  CALL statements are not written into binary log. Instead
-  * Any FUNCTION invocation (in SET, IF, WHILE, OPEN CURSOR and other SP
-    instructions) is written into binlog separately.
-
-  * Each statement executed in SP is binlogged separately, according to rules
-    in #1, with the exception that we modify query string: we replace uses
-    of SP local variables with NAME_CONST('spvar_name', <spvar-value>) calls.
-    This substitution is done in subst_spvars().
-
-  3. FUNCTION calls
-
-  In sp_head::execute_function(), we check
-   * If this function invocation is done from a statement that is written
-     into the binary log.
-   * If there were any attempts to write events to the binary log during
-     function execution (grep for start_union_events and stop_union_events)
-
-   If the answers are No and Yes, we write the function call into the binary
-   log as "SELECT spfunc(<param1value>, <param2value>, ...)"
-
-
-  4. Miscellaneous issues.
-
-  4.1 User variables.
-
-  When we call mysql_bin_log.write() for an SP statement, thd->user_var_events
-  must hold set<{var_name, value}> pairs for all user variables used during
-  the statement execution.
-  This set is produced by tracking user variable reads during statement
-  execution.
-
-  For SPs, this has the following implications:
-  1) thd->user_var_events may contain events from several SP statements and
-     needs to be valid after exection of these statements was finished. In
-     order to achieve that, we
-     * Allocate user_var_events array elements on appropriate mem_root (grep
-       for user_var_events_alloc).
-     * Use is_query_in_union() to determine if user_var_event is created.
-
-  2) We need to empty thd->user_var_events after we have wrote a function
-     call. This is currently done by making
-     reset_dynamic(&thd->user_var_events);
-     calls in several different places. (TODO cosider moving this into
-     mysql_bin_log.write() function)
-
-  4.2 Auto_increment storage in binlog
-
-  As we may write two statements to binlog from one single logical statement
-  (case of "SELECT func1(),func2()": it is binlogged as "SELECT func1()" and
-  then "SELECT func2()"), we need to reset auto_increment binlog variables
-  after each binlogged SELECT. Otherwise, the auto_increment value of the
-  first SELECT would be used for the second too.
-*/
-
-
-/**
-  Replace thd->query{_length} with a string that one can write to
-  the binlog.
-
-  The binlog-suitable string is produced by replacing references to SP local
-  variables with NAME_CONST('sp_var_name', value) calls.
-
-  @param thd        Current thread.
-  @param instr      Instruction (we look for Item_splocal instances in
-                    instr->free_list)
-  @param query_str  Original query string
-
-  @return
-    - FALSE  on success.
-    thd->query{_length} either has been appropriately replaced or there
-    is no need for replacements.
-    - TRUE   out of memory error.
-*/
-
-static bool
-subst_spvars(THD *thd, sp_instr *instr, LEX_STRING *query_str)
-{
-  DBUG_ENTER("subst_spvars");
-
-  Dynamic_array<Rewritable_query_parameter*> rewritables(PSI_INSTRUMENT_MEM);
-  char *pbuf;
-  StringBuffer<512> qbuf;
-  Copy_query_with_rewrite acc(thd, query_str->str, query_str->length, &qbuf);
-
-  /* Find rewritable Items used in this statement */
-  for (Item *item= instr->free_list; item; item= item->next)
-  {
-    Rewritable_query_parameter *rqp= item->get_rewritable_query_parameter();
-    if (rqp && rqp->pos_in_query)
-      rewritables.append(rqp);
-  }
-  if (!rewritables.elements())
-    DBUG_RETURN(FALSE);
-
-  rewritables.sort(cmp_rqp_locations);
-
-  thd->query_name_consts= (uint)rewritables.elements();
-
-  for (Rewritable_query_parameter **rqp= rewritables.front();
-       rqp <= rewritables.back(); rqp++)
-  {
-    if (acc.append(*rqp))
-      DBUG_RETURN(TRUE);
-  }
-  if (acc.finalize())
-    DBUG_RETURN(TRUE);
-
-  /*
-    Allocate additional space at the end of the new query string for the
-    query_cache_send_result_to_client function.
-
-    The query buffer layout is:
-       buffer :==
-            <statement>   The input statement(s)
-            '\0'          Terminating null char
-            <length>      Length of following current database name 2
-            <db_name>     Name of current database
-            <flags>       Flags struct
-  */
-  size_t buf_len= (qbuf.length() + 1 + QUERY_CACHE_DB_LENGTH_SIZE +
-                thd->db.length + QUERY_CACHE_FLAGS_SIZE + 1);
-  if ((pbuf= (char *) alloc_root(thd->mem_root, buf_len)))
-  {
-    char *ptr= pbuf + qbuf.length();
-    memcpy(pbuf, qbuf.ptr(), qbuf.length());
-    *ptr= 0;
-    int2store(ptr+1, thd->db.length);
-  }
-  else
-    DBUG_RETURN(TRUE);
-
-  thd->set_query(pbuf, qbuf.length());
-
-  DBUG_RETURN(FALSE);
 }
 
 
@@ -1266,14 +1187,9 @@ sp_head::execute(THD *thd, bool merge_da_on_success)
                m_first_instance->m_last_cached_sp == this) ||
               (m_recursion_level + 1 == m_next_cached_sp->m_recursion_level));
 
-  /*
-    NOTE: The SQL Standard does not specify the context that should be
-    preserved for stored routines. However, at SAP/Walldorf meeting it was
-    decided that current database should be preserved.
-  */
-
+  /* m_db is empty for sp-less compound statements. */
   if (m_db.length &&
-      (err_status= mysql_opt_change_db(thd, &m_db, &saved_cur_db_name, FALSE,
+      (err_status= mysql_opt_change_db(thd, m_db, &saved_cur_db_name, FALSE,
                                        &cur_db_changed)))
   {
     goto done;
@@ -1340,7 +1256,7 @@ sp_head::execute(THD *thd, bool merge_da_on_success)
   /*
     Cursors will use thd->packet, so they may corrupt data which was prepared
     for sending by upper level. OTOH cursors in the same routine can share this
-    buffer safely so let use use routine-local packet instead of having own
+    buffer safely so let use routine-local packet instead of having own
     packet buffer for each cursor.
 
     It is probably safe to use same thd->convert_buff everywhere.
@@ -1510,7 +1426,7 @@ sp_head::execute(THD *thd, bool merge_da_on_success)
           thd->wsrep_cs().reset_error();
           /* Reset also thd->killed if it has been set during BF abort. */
           if (killed_mask_hard(thd->killed) == KILL_QUERY)
-            thd->killed= NOT_KILLED;
+            thd->reset_killed();
           /* if failed transaction was not replayed, must return with error from here */
           if (!must_replay) err_status = 1;
         }
@@ -1591,6 +1507,9 @@ sp_head::execute(THD *thd, bool merge_da_on_success)
   DBUG_ASSERT(thd->Item_change_list::is_empty());
   old_change_list.move_elements_to(thd);
   thd->lex= old_lex;
+  DBUG_PRINT("info", ("sp_head::execute: query_id restore: old_query_id=%lld, query_id=%lld, query=%.*s",
+                         old_query_id,
+                         thd->query_id, thd->query_length(), thd->query()));
   thd->set_query_id(old_query_id);
   thd->set_query_inner(old_query);
   DBUG_ASSERT(!thd->derived_tables);
@@ -1670,20 +1589,21 @@ sp_head::execute(THD *thd, bool merge_da_on_success)
       NULL. In this case, mysql_change_db() would generate an error.
     */
 
-    err_status|= mysql_change_db(thd, (LEX_CSTRING*)&saved_cur_db_name, TRUE) != 0;
+    err_status|= mysql_change_db(thd, saved_cur_db_name, TRUE) != 0;
   }
 
 #ifdef PROTECT_STATEMENT_MEMROOT
   if (!err_status)
   {
     if (!(main_mem_root.flags & ROOT_FLAG_READ_ONLY) &&
-        has_all_instrs_executed())
+        !dont_freeze_mem_root && has_all_instrs_executed())
     {
       main_mem_root.flags |= ROOT_FLAG_READ_ONLY;
     }
     ++executed_counter;
     DBUG_PRINT("info", ("execute counter: %lu", executed_counter));
   }
+  dont_freeze_mem_root= false;
 #endif
 
   m_flags&= ~IS_INVOKED;
@@ -1793,7 +1713,7 @@ bool sp_head::check_execute_access(THD *thd) const
 
   @param thd
   @param ret_value
-  @retval           NULL - error (access denided or EOM)
+  @retval           NULL - error (access denied or EOM)
   @retval          !NULL - success (the invoker has rights to all %TYPE tables)
 */
 
@@ -1825,7 +1745,8 @@ sp_rcontext *sp_head::rcontext_create(THD *thd, Field *ret_value,
 {
   DBUG_ASSERT(args);
   Row_definition_list defs;
-  m_pcont->retrieve_field_definitions(&defs);
+  if (m_pcont->retrieve_field_definitions(thd, &defs))
+    return NULL;
   if (defs.adjust_formal_params_to_actual_params(thd, args))
     return NULL;
   return rcontext_create(thd, ret_value, &defs, true);
@@ -1836,7 +1757,8 @@ sp_rcontext *sp_head::rcontext_create(THD *thd, Field *ret_value,
                                       Item **args, uint arg_count)
 {
   Row_definition_list defs;
-  m_pcont->retrieve_field_definitions(&defs);
+  if (m_pcont->retrieve_field_definitions(thd, &defs))
+    return NULL;
   if (defs.adjust_formal_params_to_actual_params(thd, args, arg_count))
     return NULL;
   return rcontext_create(thd, ret_value, &defs, true);
@@ -1924,6 +1846,9 @@ sp_head::execute_trigger(THD *thd,
   }
 #endif // NO_EMBEDDED_ACCESS_CHECKS
 
+  if (thd->lex->error_if_contains_dynamic_sql())
+    DBUG_RETURN(true);
+
   /*
     Prepare arena and memroot for objects which lifetime is whole
     duration of trigger call (sp_rcontext, it's tables and items,
@@ -1941,8 +1866,8 @@ sp_head::execute_trigger(THD *thd,
   thd->set_n_backup_active_arena(&call_arena, &backup_arena);
 
   Row_definition_list defs;
-  m_pcont->retrieve_field_definitions(&defs);
-  if (!(nctx= rcontext_create(thd, NULL, &defs, false)))
+  if (m_pcont->retrieve_field_definitions(thd, &defs) ||
+      !(nctx= rcontext_create(thd, NULL, &defs, false)))
   {
     err_status= TRUE;
     goto err_with_cleanup;
@@ -1992,6 +1917,17 @@ bool sp_package::instantiate_if_needed(THD *thd)
   */
   if (thd->in_sub_stmt)
   {
+    /*
+      Unlike a CALL of a procedure with dynamic SQL, which is allowed from
+      a stored function (see Sql_cmd_call::execute()), the package
+      initialization section is not executed in a PS safe context:
+      it is implicitly invoked on the first reference to any package routine.
+      So dynamic SQL in the initialization section is rejected in a stored
+      function context as well.
+    */
+    if (error_if_contains_dynamic_sql())
+      goto err;
+
     const char *where= (thd->in_sub_stmt & SUB_STMT_TRIGGER ?
                         "trigger" : "function");
     if (is_not_allowed_in_function(where))
@@ -2048,6 +1984,8 @@ sp_head::execute_function(THD *thd, Item **argp, uint argcount,
 {
   ulonglong UNINIT_VAR(binlog_save_options);
   bool need_binlog_call= FALSE;
+  uint params= m_pcont->context_var_count();
+  uint default_params= m_pcont->default_context_var_count();
   uint arg_no;
   sp_rcontext *octx = thd->spcont;
   char buf[STRING_BUFFER_USUAL_SIZE];
@@ -2066,7 +2004,8 @@ sp_head::execute_function(THD *thd, Item **argp, uint argcount,
     If it is not, use my_error() to report an error, or it will not terminate
     the invoking query properly.
   */
-  if (argcount != m_pcont->context_var_count())
+  if (argcount < (params - default_params) ||
+      argcount > params)
   {
     /*
       Need to use my_error here, or it will not terminate the
@@ -2114,37 +2053,43 @@ sp_head::execute_function(THD *thd, Item **argp, uint argcount,
     /* Arguments must be fixed in Item_func_sp::fix_fields */
     DBUG_ASSERT(argp[arg_no]->fixed());
 
-    sp_variable *spvar= m_pcont->find_variable(arg_no);
-
-    if (!spvar)
-      continue;
-
-    /*
-      When you get a merge conflict, please move this code
-      into bind_input_param(). This also applies to the similar
-      code in execute_procedure().
-    */
-    if (!spvar->field_def.type_handler()->is_scalar_type() &&
-        dynamic_cast<Item_param*>(argp[arg_no]))
-    {
-      // Item_param cannot store values of non-scalar data types yet
-      my_error(ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION, MYF(0),
-               spvar->field_def.type_handler()->name().ptr(),
-               "EXECUTE ... USING ?");
-      err_status= true;
+    err_status= bind_input_param(thd, argp[arg_no], arg_no,
+                                 octx, *func_ctx, TRUE);
+    if (err_status)
       goto err_with_cleanup;
-    }
+  }
+  (*func_ctx)->set_inited_param_count(arg_no);
 
-    if ((err_status= (*func_ctx)->set_parameter(thd, arg_no, &(argp[arg_no]))))
-      goto err_with_cleanup;
+  /*
+    Item_sp::execute_impl() earlier decided on the PS safe context, before the
+    arguments were evaluated. Now evaluating an argument can leave the caller
+    in the middle of its own statement:
+      SET spvar= f1((SELECT a FROM t1)); -- t1 is open and locked
+      SET spvar= f1(g1());               -- g1() was PS unsafe, so it left
+                                         -- its statement transaction open
+    Reject dynamic SQL here, before the function is entered, like
+    Item_sp::execute_impl() does outside of an assignment right hand:
+    rejecting it from inside the function would run the cleanup of the
+    rejected statement on the state of the caller.
+  */
+  if ((thd->in_sub_stmt & SUB_STMT_PS_SAFE_CONTEXT) &&
+      thd->stmt_state_conflicts_with_ps() &&
+      thd->lex->error_if_contains_dynamic_sql())
+  {
+    err_status= TRUE;
+    goto err_with_cleanup;
   }
 
   /*
     If row-based binlogging, we don't need to binlog the function's call, let
     each substatement be binlogged its way.
+    If we're in an SP call stack containing a function with dynamic SQL,
+    do per-statement logging.
   */
   need_binlog_call= mysql_bin_log.is_open() &&
                     (thd->variables.option_bits & OPTION_BIN_LOG) &&
+                    !(thd->variables.option_bits &
+                      OPTION_BIN_LOG_IN_FUNC) &&
                     !thd->is_current_stmt_binlog_format_row();
 
   /*
@@ -2197,7 +2142,7 @@ sp_head::execute_function(THD *thd, Item **argp, uint argcount,
       we have separate union for each such event and hence can't use
       query_id of real calling statement as the start of all these
       unions (this will break logic of replication of user-defined
-      variables). So we use artifical value which is guaranteed to
+      variables). So we use artificial value which is guaranteed to
       be greater than all query_id's of all statements belonging
       to previous events/unions.
       Possible alternative to this is logging of all function invocations
@@ -2221,7 +2166,19 @@ sp_head::execute_function(THD *thd, Item **argp, uint argcount,
   */
   thd->set_n_backup_active_arena(call_arena, &backup_arena);
 
-  MYSQL_RUN_SP(this, err_status= execute(thd, TRUE));
+  {
+    /*
+      DML statements of the function must not consume the next values of
+      a bound array of the bulk operation which calls the function
+    */
+    void *save_bulk_param= thd->bulk_param;
+    thd->bulk_param= nullptr;
+    MYSQL_RUN_SP(this, err_status= execute(thd, TRUE));
+    thd->bulk_param= save_bulk_param;
+  }
+
+  if (err_status || (*func_ctx)->quit_func)
+    status_var_increment(thd->status_var.executed_functions);
 
   thd->restore_active_arena(call_arena, &backup_arena);
 
@@ -2258,6 +2215,19 @@ sp_head::execute_function(THD *thd, Item **argp, uint argcount,
       my_error(ER_SP_NORETURNEND, MYF(0), m_name.str);
       err_status= TRUE;
     }
+    else
+    {
+      /*
+        Copy back all OUT or INOUT values to the previous frame, or
+        set global user variables
+      */
+      for (arg_no= 0; arg_no < argcount; arg_no++)
+      {
+        err_status= bind_output_param(thd, argp[arg_no], arg_no, octx, *func_ctx);
+        if (err_status)
+          break;
+      }
+    }
   }
 
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
@@ -2265,6 +2235,16 @@ sp_head::execute_function(THD *thd, Item **argp, uint argcount,
 #endif
 
 err_with_cleanup:
+
+  /*
+    Call SP variable destructors both on success and error, to exit with a
+    clean state, as the caller can catch the error using a condition handler
+    and continue the execution.
+    E.g. SYS_REFCURSOR variables will decrement their cursor ref counters.
+  */
+  if (thd->spcont && m_chistics.agg_type != GROUP_AGGREGATE)
+    thd->spcont->expr_event_handler_not_persistent(thd,
+                                         expr_event_t::DESTRUCT_OUT_OF_SCOPE);
   thd->spcont= octx;
 
   /*
@@ -2303,6 +2283,7 @@ sp_head::execute_procedure(THD *thd, List<Item> *args)
 {
   bool err_status= FALSE;
   uint params = m_pcont->context_var_count();
+  uint default_params= m_pcont->default_context_var_count();
   /* Query start time may be reset in a multi-stmt SP; keep this for later. */
   ulonglong utime_before_sp_exec= thd->utime_after_lock;
   sp_rcontext *save_spcont, *octx;
@@ -2316,7 +2297,8 @@ sp_head::execute_procedure(THD *thd, List<Item> *args)
   if (m_parent && m_parent->instantiate_if_needed(thd))
     DBUG_RETURN(true);
 
-  if (args->elements != params)
+  if (args->elements < (params - default_params) ||
+      args->elements > params)
   {
     my_error(ER_SP_WRONG_NO_OF_ARGS, MYF(0), "PROCEDURE",
              ErrConvDQName(this).ptr(), params, args->elements);
@@ -2380,67 +2362,11 @@ sp_head::execute_procedure(THD *thd, List<Item> *args)
       if (!arg_item)
         break;
 
-      /*
-        When you get a merge conflict, please move this code
-        into bind_input_param(). This also applies to the similar
-        code in execute_function().
-      */
-      sp_variable *spvar= m_pcont->find_variable(i);
-
-      if (!spvar)
-        continue;
-
-      if (!spvar->field_def.type_handler()->is_scalar_type() &&
-          dynamic_cast<Item_param*>(arg_item))
-      {
-        // Item_param cannot store values of non-scalar data types yet
-        my_error(ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION, MYF(0),
-                 spvar->field_def.type_handler()->name().ptr(),
-                 "EXECUTE ... USING ?");
-        err_status= true;
+      err_status= bind_input_param(thd, arg_item, i, octx, nctx, FALSE);
+      if (err_status)
         break;
-      }
-
-      if (spvar->mode != sp_variable::MODE_IN)
-      {
-        Settable_routine_parameter *srp=
-          arg_item->get_settable_routine_parameter();
-
-        if (!srp)
-        {
-          my_error(ER_SP_NOT_VAR_ARG, MYF(0), i+1, ErrConvDQName(this).ptr());
-          err_status= TRUE;
-          break;
-        }
-
-        srp->set_required_privilege(spvar->mode == sp_variable::MODE_INOUT);
-      }
-
-      if (spvar->mode == sp_variable::MODE_OUT)
-      {
-        Item_null *null_item= new (thd->mem_root) Item_null(thd);
-        Item *tmp_item= null_item;
-
-        if (!null_item ||
-            nctx->set_parameter(thd, i, &tmp_item))
-        {
-          DBUG_PRINT("error", ("set variable failed"));
-          err_status= TRUE;
-          break;
-        }
-      }
-      else
-      {
-        if (nctx->set_parameter(thd, i, it_args.ref()))
-        {
-          DBUG_PRINT("error", ("set variable 2 failed"));
-          err_status= TRUE;
-          break;
-        }
-      }
-
-      TRANSACT_TRACKER(add_trx_state_from_thd(thd));
     }
+    nctx->set_inited_param_count(args->elements);
 
     /*
       Okay, got values for all arguments. Close tables that might be used by
@@ -2528,7 +2454,7 @@ sp_head::execute_procedure(THD *thd, List<Item> *args)
 
   /*
     In the case when we weren't able to employ reuse mechanism for
-    OUT/INOUT paranmeters, we should reallocate memory. This
+    OUT/INOUT parameters, we should reallocate memory. This
     allocation should be done on the arena which will live through
     all execution of calling routine.
   */
@@ -2549,34 +2475,15 @@ sp_head::execute_procedure(THD *thd, List<Item> *args)
       if (!arg_item)
         break;
 
-      sp_variable *spvar= m_pcont->find_variable(i);
-
-      if (spvar->mode == sp_variable::MODE_IN)
-        continue;
-
-      Settable_routine_parameter *srp=
-        arg_item->get_settable_routine_parameter();
-
-      DBUG_ASSERT(srp);
-
-      if (srp->set_value(thd, octx, nctx->get_variable_addr(i)))
-      {
-        DBUG_PRINT("error", ("set value failed"));
-        err_status= TRUE;
+      err_status= bind_output_param(thd, arg_item, i, octx, nctx);
+      if (err_status)
         break;
-      }
-
-      Send_field *out_param_info= new (thd->mem_root) Send_field(thd, nctx->get_parameter(i));
-      out_param_info->db_name= m_db;
-      out_param_info->table_name= m_name;
-      out_param_info->org_table_name= m_name;
-      out_param_info->col_name= spvar->name;
-      out_param_info->org_col_name= spvar->name;
-
-      srp->set_out_param_info(out_param_info);
     }
   }
 
+  if (thd->spcont)
+    thd->spcont->expr_event_handler_not_persistent(thd,
+                                         expr_event_t::DESTRUCT_OUT_OF_SCOPE);
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
   if (save_security_ctx)
     m_security_ctx.restore_security_context(thd, save_security_ctx);
@@ -2604,6 +2511,179 @@ sp_head::execute_procedure(THD *thd, List<Item> *args)
   DBUG_RETURN(err_status);
 }
 
+bool
+sp_head::bind_input_param(THD *thd,
+                          Item *arg_item,
+                          uint arg_no,
+                          sp_rcontext *octx,
+                          sp_rcontext *nctx,
+                          bool is_function)
+{
+  DBUG_ENTER("sp_head::bind_input_param");
+
+  sp_variable *spvar= m_pcont->find_variable(arg_no);
+  if (!spvar)
+    DBUG_RETURN(FALSE);
+
+  if (!spvar->field_def.type_handler()->is_scalar_type() &&
+      dynamic_cast<Item_param*>(arg_item))
+  {
+    // Item_param cannot store values of non-scalar data types yet
+    my_error(ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION, MYF(0),
+             spvar->field_def.type_handler()->name().ptr(),
+             "EXECUTE ... USING ?");
+    DBUG_RETURN(true);
+  }
+
+  if (spvar->mode != sp_variable::MODE_IN)
+  {
+    Settable_routine_parameter *srp=
+      arg_item->get_settable_routine_parameter();
+
+    if (!srp)
+    {
+      my_error(ER_SP_NOT_VAR_ARG, MYF(0), arg_no+1, ErrConvDQName(this).ptr());
+      DBUG_RETURN(TRUE);
+    }
+
+    if (is_function)
+    {
+      /*
+        Check if the function is called from SELECT/INSERT/UPDATE/DELETE query
+        and parameter is OUT or INOUT.
+        If yes, it is an invalid call - throw error.
+      */
+      if (thd->lex->sql_command == SQLCOM_SELECT || 
+          thd->lex->sql_command == SQLCOM_INSERT ||
+          thd->lex->sql_command == SQLCOM_INSERT_SELECT ||
+          thd->lex->sql_command == SQLCOM_UPDATE ||
+          thd->lex->sql_command == SQLCOM_DELETE)
+      {
+        my_error(ER_SF_OUT_INOUT_ARG_NOT_ALLOWED, MYF(0), arg_no+1, m_name.str);
+        DBUG_RETURN(TRUE);
+      }
+    }
+
+    srp->set_required_privilege(spvar->mode == sp_variable::MODE_INOUT);
+  }
+
+  if (spvar->mode == sp_variable::MODE_OUT)
+  {
+    // Initialize formal parameters to NULL
+    Item_null *null_item= new (thd->mem_root) Item_null(thd);
+    Item *tmp_item= null_item;
+
+    if (!null_item ||
+        nctx->set_parameter(thd, arg_no, &tmp_item))
+    {
+      DBUG_PRINT("error", ("set variable failed"));
+      DBUG_RETURN(TRUE);
+    }
+
+    /*
+      The old value of the actual OUT parameter will be overridden
+      in the end of the routine execution when copying its new value
+      from the formal parameter in bind_output_param().
+    */
+    Item_splocal *spv= arg_item->get_item_splocal();
+    /*
+      A ROW field or an assoc array element (including a field of
+      an assoc array element) is a part of its variable, so the variable
+      itself must not be destructed.
+      The part itself is not destructed either. If it holds a resource,
+      e.g. a SYS_REFCURSOR field of a ROW, the cursor stays open during
+      the routine call (unlike a SYS_REFCURSOR variable passed as OUT),
+      and it is released when the new value is copied back.
+    */
+    if (spv && !spv->is_part_of_variable())
+    {
+      /*
+        In case of a SYS_REFCURSOR variable the call for expr_event_handler()
+        will decrement the ref counter in the referenced cursor in
+        sp_cursor_array. See Field_sys_refcursor::expr_event_handler()
+        for details.
+      */
+      sp_rcontext *octx1= spv->rcontext_handler()->get_rcontext(octx);
+      /*
+        An item which is not a part of its variable must have the data type
+        of the variable. This catches a class derived from Item_splocal,
+        which stands for a part of a variable, but does not override
+        is_part_of_variable().
+        Items of ENUM and SET variables have the VARCHAR data type,
+        so compare using type_handler_for_item_field().
+      */
+      DBUG_ASSERT(spv->type_handler() ==
+                  octx1->get_variable(spv->get_var_idx())->
+                    field->type_handler()->type_handler_for_item_field());
+      octx1->get_variable(spv->get_var_idx())->
+        field->expr_event_handler(thd, expr_event_t::DESTRUCT_OUT_OF_SCOPE);
+    }
+  }
+  else
+  {
+    if (nctx->set_parameter(thd, arg_no, &arg_item))
+    {
+      DBUG_PRINT("error", ("set variable 2 failed"));
+      DBUG_RETURN(TRUE);
+    }
+  }
+
+  TRANSACT_TRACKER(add_trx_state_from_thd(thd));
+
+  DBUG_RETURN(FALSE);
+}
+
+bool
+sp_head::bind_output_param(THD *thd,
+                           Item *arg_item,
+                           uint arg_no,
+                           sp_rcontext *octx,
+                           sp_rcontext *nctx)
+{
+  DBUG_ENTER("sp_head::bind_output_param");
+
+  sp_variable *spvar= m_pcont->find_variable(arg_no);
+  if (spvar->mode == sp_variable::MODE_IN)
+    DBUG_RETURN(FALSE);
+
+  Settable_routine_parameter *srp=
+    arg_item->get_settable_routine_parameter();
+
+  DBUG_ASSERT(srp);
+
+  /*
+    The actual parameter belongs to the caller, so it must be evaluated
+    in the caller's context. E.g. an assoc array element OUT parameter
+    "a0(i)" resolves the variables "a0" and "i" using thd->spcont,
+    which is the callee's context at this point.
+
+    The argument is evaluated here, when the value is copied back to
+    the caller, not when the routine is called. So if an earlier OUT
+    argument of the same call changes the variable "i", for example
+    CALL p(i, a0(i)), the new value of "i" is used as the key.
+  */
+  sp_rcontext *callee_spcont= thd->spcont;
+  thd->spcont= octx;
+  const bool set_value_failed= srp->set_value(thd, octx,
+                                              nctx->get_variable_addr(arg_no));
+  thd->spcont= callee_spcont;
+  if (set_value_failed)
+  {
+    DBUG_PRINT("error", ("set value failed"));
+    DBUG_RETURN(TRUE);
+  }
+
+  Send_field *out_param_info= new (thd->mem_root) Send_field(thd, nctx->get_parameter(arg_no));
+  out_param_info->db_name= m_db;
+  out_param_info->table_name= m_name;
+  out_param_info->org_table_name= m_name;
+  out_param_info->col_name= spvar->name;
+  out_param_info->org_col_name= spvar->name;
+
+  srp->set_out_param_info(out_param_info);
+
+  DBUG_RETURN(FALSE);
+}
 
 /**
   Reset lex during parsing, before we parse a sub statement.
@@ -2655,8 +2735,6 @@ sp_head::merge_lex(THD *thd, LEX *oldlex, LEX *sublex)
 
   sublex->set_trg_event_type_for_tables();
 
-  oldlex->trg_table_fields.push_back(&sublex->trg_table_fields);
-
   /* If this substatement is unsafe, the entire routine is too. */
   DBUG_PRINT("info", ("sublex->get_stmt_unsafe_flags: 0x%x",
                       sublex->get_stmt_unsafe_flags()));
@@ -2684,6 +2762,22 @@ sp_head::merge_lex(THD *thd, LEX *oldlex, LEX *sublex)
   DBUG_RETURN(FALSE);
 }
 
+
+void sp_head::unwind_aux_lexes_and_restore_original_lex()
+{
+  LEX *lex;
+
+  while ((lex= (LEX *)m_lex.pop()))
+  {
+    THD *thd= lex->thd;
+    thd->lex->sphead= NULL;
+    lex_end(thd->lex);
+    delete thd->lex;
+    thd->lex= lex;
+  }
+}
+
+
 /**
   Put the instruction on the backpatch list, associated with the label.
 */
@@ -2692,7 +2786,7 @@ int
 sp_head::push_backpatch(THD *thd, sp_instr *i, sp_label *lab,
                         List<bp_t> *list, backpatch_instr_type itype)
 {
-  bp_t *bp= (bp_t *) thd->alloc(sizeof(bp_t));
+  bp_t *bp= thd->alloc<bp_t>(1);
 
   if (!bp)
     return 1;
@@ -2782,7 +2876,7 @@ sp_head::backpatch_goto(THD *thd, sp_label *lab,sp_label *lab_begin_block)
       */
       continue;
     }
-    if (lex_string_cmp(system_charset_info, &bp->lab->name, &lab->name) == 0)
+    if (bp->lab->name.streq(lab->name))
     {
       if (bp->instr_type == GOTO)
       {
@@ -2950,6 +3044,7 @@ sp_head::reset_thd_mem_root(THD *thd)
   free_list= thd->free_list; // Keep the old list
   thd->free_list= NULL; // Start a new one
   m_thd= thd;
+  new_query_arena_is_set= true;
   DBUG_VOID_RETURN;
 }
 
@@ -2969,7 +3064,7 @@ sp_head::restore_thd_mem_root(THD *thd)
    skip restoration of old arena/mem_root if this method has been
    already called for this routine.
   */
-  if (!m_thd)
+  if (!new_query_arena_is_set)
     DBUG_VOID_RETURN;
 
   Item *flist= free_list;	// The old list
@@ -2980,10 +3075,38 @@ sp_head::restore_thd_mem_root(THD *thd)
                       &mem_root, &thd->mem_root));
   thd->free_list= flist;        // Restore the old one
   thd->mem_root= m_thd_root;
-  m_thd= NULL;
+  new_query_arena_is_set= false;
+
   DBUG_VOID_RETURN;
 }
 
+/**
+  Check Global-DB-procedure access
+
+  @param thd                    Thread handler
+  @param privilege              requested privilege
+  @param sp                     SP to check
+  @param no_errors              FALSE/TRUE - report/don't report error to
+                                the client (using my_error() call).
+
+  @retval
+    0   OK
+  @retval
+    1   access denied, error is sent to client
+*/
+
+bool check_db_routine_access(THD *thd, privilege_t privilege,
+                             const char *db, const char *name,
+                             const Sp_handler *sph,
+                             bool no_errors)
+{
+  access_t db_priv(NO_ACL);
+  if (check_access(thd, privilege, db,
+                   &db_priv, NULL, 0, no_errors))
+    return 1;
+  return check_routine_level_acl(thd, privilege,
+                                 db, name, sph, db_priv);
+}
 
 /**
   Check if a user has access right to a routine.
@@ -3006,14 +3129,15 @@ bool check_show_routine_access(THD *thd, sp_head *sp, bool *full_access)
   tables.table_name= MYSQL_PROC_NAME;
   tables.alias= MYSQL_PROC_NAME;
 
-  *full_access= ((!check_table_access(thd, SELECT_ACL, &tables, FALSE,
+  *full_access= (!check_db_routine_access(thd, SHOW_CREATE_ROUTINE_ACL,
+                                          sp->m_db.str, sp->m_name.str,
+                                          sp->m_handler, TRUE) ||
+                  (!check_table_access(thd, SELECT_ACL, &tables, FALSE,
                                      1, TRUE) &&
                   (tables.grant.privilege & SELECT_ACL) != NO_ACL) ||
                  /* Check if user owns the routine. */
-                 (!strcmp(sp->m_definer.user.str,
-                          thd->security_ctx->priv_user) &&
-                  !strcmp(sp->m_definer.host.str,
-                          thd->security_ctx->priv_host)) ||
+                 thd->security_ctx->is_priv_user(sp->m_definer.user,
+                                                 sp->m_definer.host) ||
                  /* Check if current role or any of the sub-granted roles
                     own the routine. */
                  (sp->m_definer.host.length == 0 &&
@@ -3073,17 +3197,17 @@ sp_head::show_create_routine_get_fields(THD *thd, const Sp_handler *sph,
 
   fields->push_back(new (mem_root)
                    Item_empty_string(thd, "character_set_client",
-                                     MY_CS_NAME_SIZE),
+                                     MY_CS_CHARACTER_SET_NAME_SIZE),
                    mem_root);
 
   fields->push_back(new (mem_root)
                    Item_empty_string(thd, "collation_connection",
-                                     MY_CS_NAME_SIZE),
+                                     MY_CS_COLLATION_NAME_SIZE),
                    mem_root);
 
   fields->push_back(new (mem_root)
                    Item_empty_string(thd, "Database Collation",
-                                     MY_CS_NAME_SIZE),
+                                     MY_CS_COLLATION_NAME_SIZE),
                    mem_root);
 }
 
@@ -3149,17 +3273,17 @@ sp_head::show_create_routine(THD *thd, const Sp_handler *sph)
 
   fields.push_back(new (mem_root)
                    Item_empty_string(thd, "character_set_client",
-                                     MY_CS_NAME_SIZE),
+                                     MY_CS_CHARACTER_SET_NAME_SIZE),
                    thd->mem_root);
 
   fields.push_back(new (mem_root)
                    Item_empty_string(thd, "collation_connection",
-                                     MY_CS_NAME_SIZE),
+                                     MY_CS_COLLATION_NAME_SIZE),
                    thd->mem_root);
 
   fields.push_back(new (mem_root)
                    Item_empty_string(thd, "Database Collation",
-                                     MY_CS_NAME_SIZE),
+                                     MY_CS_CHARACTER_SET_NAME_SIZE),
                    thd->mem_root);
 
   if (protocol->send_result_set_metadata(&fields,
@@ -3199,7 +3323,7 @@ sp_head::show_create_routine(THD *thd, const Sp_handler *sph)
 
 
 /**
-  Add instruction to SP.
+  Add any instruction to SP except declaration of row type.
 
   @param instr   Instruction
 */
@@ -3208,6 +3332,105 @@ int sp_head::add_instr(sp_instr *instr)
 {
   instr->free_list= m_thd->free_list;
   m_thd->free_list= 0;
+
+  return add_instr_core(instr);
+}
+
+
+/**
+   Add instruction for %ROWTYPE declaration. Handle this SP instruction
+   specially to exclude an item created for the DEFAULT clause to be freed
+   on re-parsing of SP instruction
+
+   @param instr   SP instruction for %ROWTYPE declaration
+
+   @return false on success, true on error
+*/
+
+int sp_head::add_instr(sp_instr_cursor_copy_struct *instr)
+{
+  instr->free_list= 0;
+  m_thd->free_list= 0;
+
+  return add_instr_core(instr);
+}
+
+
+/**
+  In a trigger, add_instr() also takes the NEW and OLD fields in
+  m_cur_instr_trig_field_items. Rebuild this list from THD::free_list
+  after a split, so the fields go with their items.
+*/
+
+static void set_trig_field_items(THD *thd, sp_head *sp)
+{
+  if (sp->m_handler->type() != SP_TYPE_TRIGGER)
+    return;
+  sp->m_cur_instr_trig_field_items.empty();
+  for (Item *item= thd->free_list; item; item= item->next)
+  {
+    if (item->type() == Item::TRIGGER_FIELD_ITEM)
+    {
+      Item_trigger_field *field= static_cast<Item_trigger_field*>(item);
+      sp->m_cur_instr_trig_field_items.insert(field, &field->next_trg_field);
+    }
+  }
+}
+
+
+/**
+  Move the items of an expression from an item list to THD::free_list.
+
+  The list starts with the newest item, and the parser creates the parts
+  of an item before the item itself. So the first item in the list that
+  walk() finds in expr, and all items after it, belong to expr, even
+  those walk() does not visit, like the LIMIT of a subquery.
+
+  @param thd    Thread handle
+  @param list   Item list to take the items from
+  @param expr   Root of the oldest expression that has items in list
+*/
+
+void sp_head::move_expr_items_to_free_list(THD *thd, Item **list, Item *expr)
+{
+  DBUG_ASSERT(!thd->free_list || thd->free_list == *list);
+  Item **pos= list;
+  while (*pos && !expr->walk(&Item::find_item_processor, *pos, WALK_SUBQUERY))
+    pos= &(*pos)->next;
+  DBUG_ASSERT(*pos);  // expr itself is always found
+  thd->free_list= *pos;
+  *pos= NULL;
+  set_trig_field_items(thd, this);
+}
+
+
+/**
+  Put an item list back on THD::free_list, so that the next added
+  instruction owns the items, or on an error the routine frees them.
+*/
+
+void sp_head::add_to_free_list(THD *thd, Item *items)
+{
+  if (items)
+  {
+    Item *last= items;
+    while (last->next)
+      last= last->next;
+    last->next= thd->free_list;
+    thd->free_list= items;
+  }
+  set_trig_field_items(thd, this);
+}
+
+
+/**
+  Add instruction to SP.
+
+  @param instr   Instruction
+*/
+
+int sp_head::add_instr_core(sp_instr *instr)
+{
   /*
     Memory root of every instruction is designated for permanent
     transformations (optimizations) made on the parsed tree during
@@ -3216,6 +3439,39 @@ int sp_head::add_instr(sp_instr *instr)
   */
   instr->mem_root= &main_mem_root;
   instr->m_lineno= m_thd->m_parser_state->m_lip.yylineno;
+
+  /*
+    Check if SP is a trigger and there are Item_trigger_field objects
+    created on parsing the current SP instruction.
+  */
+  if (m_handler->type() == SP_TYPE_TRIGGER &&
+      m_cur_instr_trig_field_items.elements)
+  {
+    /*
+      Get a pointer to a list of Item_trigger_field objects owned by
+      the current SP instruction. This list is used for storing
+      Item_trigger_field objects that can be created on parsing
+      the SP instruction's statement. If the current SP instruction is not
+      an instance of the class sp_lex_instr or derived class then
+      the value nullptr is returned by the virtual method
+      get_instr_trig_field_list().
+    */
+    SQL_I_List<Item_trigger_field> *instr_trig_fld_list=
+      instr->get_instr_trig_field_list();
+
+    /*
+      If the current SP instruction can store a list of Item_trigger_field
+      objects created on its parsing then move these Item_trigger_field
+      objects to the SP instruction's list.
+    */
+    if (instr_trig_fld_list)
+    {
+      m_cur_instr_trig_field_items.save_and_clear(instr_trig_fld_list);
+      m_trg_table_fields.insert(
+        instr_trig_fld_list,
+        &instr_trig_fld_list->first->next_trig_field_list);
+    }
+  }
   return insert_dynamic(&m_instr, (uchar*)&instr);
 }
 
@@ -3248,11 +3504,11 @@ bool sp_head::add_instr_jump_forward_with_backpatch(THD *thd,
 
 
 bool sp_head::add_instr_freturn(THD *thd, sp_pcontext *spcont,
-                                Item *item, LEX *lex)
+                                Item *item, sp_expr_lex *lex)
 {
   sp_instr_freturn *i= new (thd->mem_root)
                        sp_instr_freturn(instructions(), spcont, item,
-                       m_return_field_def.type_handler(), lex);
+                                        m_return_field_def.type_handler(), lex);
   if (i == NULL || add_instr(i))
     return true;
   m_flags|= sp_head::HAS_RETURN;
@@ -3317,7 +3573,7 @@ bool sp_head::replace_instr_to_nop(THD *thd, uint ip)
 
 void sp_head::optimize()
 {
-  List<sp_instr> bp;
+  List<sp_instr_opt_meta> bp;
   sp_instr *i;
   uint src, dst;
 
@@ -3339,14 +3595,13 @@ void sp_head::optimize()
       if (src != dst)
       {
         /* Move the instruction and update prev. jumps */
-        sp_instr *ibp;
-        List_iterator_fast<sp_instr> li(bp);
+        sp_instr_opt_meta *ibp;
+        List_iterator_fast<sp_instr_opt_meta> li(bp);
 
         set_dynamic(&m_instr, (uchar*)&i, dst);
         while ((ibp= li++))
         {
-          sp_instr_opt_meta *im= static_cast<sp_instr_opt_meta *>(ibp);
-          im->set_destination(src, dst);
+          ibp->set_destination(src, dst);
         }
       }
       i->opt_move(dst, &bp);
@@ -3507,1500 +3762,6 @@ sp_head::show_routine_code(THD *thd)
 #endif // ifndef DBUG_OFF
 
 
-/**
-  Prepare LEX and thread for execution of instruction, if requested open
-  and lock LEX's tables, execute instruction's core function, perform
-  cleanup afterwards.
-
-  @param thd           thread context
-  @param nextp         out - next instruction
-  @param open_tables   if TRUE then check read access to tables in LEX's table
-                       list and open and lock them (used in instructions which
-                       need to calculate some expression and don't execute
-                       complete statement).
-  @param sp_instr      instruction for which we prepare context, and which core
-                       function execute by calling its exec_core() method.
-
-  @note
-    We are not saving/restoring some parts of THD which may need this because
-    we do this once for whole routine execution in sp_head::execute().
-
-  @return
-    0/non-0 - Success/Failure
-*/
-
-int
-sp_lex_keeper::reset_lex_and_exec_core(THD *thd, uint *nextp,
-                                       bool open_tables, sp_instr* instr)
-{
-  int res= 0;
-  DBUG_ENTER("reset_lex_and_exec_core");
-
-  /*
-    The flag is saved at the entry to the following substatement.
-    It's reset further in the common code part.
-    It's merged with the saved parent's value at the exit of this func.
-  */
-  bool parent_modified_non_trans_table=
-    thd->transaction->stmt.modified_non_trans_table;
-  unsigned int parent_unsafe_rollback_flags=
-    thd->transaction->stmt.m_unsafe_rollback_flags;
-  thd->transaction->stmt.modified_non_trans_table= FALSE;
-  thd->transaction->stmt.m_unsafe_rollback_flags= 0;
-
-  DBUG_ASSERT(!thd->derived_tables);
-  DBUG_ASSERT(thd->Item_change_list::is_empty());
-  /*
-    Use our own lex.
-    We should not save old value since it is saved/restored in
-    sp_head::execute() when we are entering/leaving routine.
-  */
-  thd->lex= m_lex;
-
-  thd->set_query_id(next_query_id());
-
-  if (thd->locked_tables_mode <= LTM_LOCK_TABLES)
-  {
-    /*
-      This statement will enter/leave prelocked mode on its own.
-      Entering prelocked mode changes table list and related members
-      of LEX, so we'll need to restore them.
-    */
-    if (lex_query_tables_own_last)
-    {
-      /*
-        We've already entered/left prelocked mode with this statement.
-        Attach the list of tables that need to be prelocked and mark m_lex
-        as having such list attached.
-      */
-      *lex_query_tables_own_last= prelocking_tables;
-      m_lex->mark_as_requiring_prelocking(lex_query_tables_own_last);
-    }
-  }
-
-  reinit_stmt_before_use(thd, m_lex);
-
-#ifndef EMBEDDED_LIBRARY
-  /*
-    If there was instruction which changed tracking state,
-    the result of changed tracking state send to client in OK packed.
-    So it changes result sent to client and probably can be different
-    independent on query text. So we can't cache such results.
-  */
-  if ((thd->client_capabilities & CLIENT_SESSION_TRACK) &&
-      (thd->server_status & SERVER_SESSION_STATE_CHANGED))
-    thd->lex->safe_to_cache_query= 0;
-#endif
-
-  Opt_trace_start ots(thd);
-  ots.init(thd, m_lex->query_tables, SQLCOM_SELECT, &m_lex->var_list,
-           NULL, 0, thd->variables.character_set_client);
-
-  Json_writer_object trace_command(thd);
-  Json_writer_array trace_command_steps(thd, "steps");
-  if (open_tables)
-    res= instr->exec_open_and_lock_tables(thd, m_lex->query_tables);
-
-  if (likely(!res))
-  {
-    res= instr->exec_core(thd, nextp);
-    DBUG_PRINT("info",("exec_core returned: %d", res));
-  }
-
-  /*
-    Call after unit->cleanup() to close open table
-    key read.
-  */
-  if (open_tables)
-  {
-    m_lex->unit.cleanup();
-    /* Here we also commit or rollback the current statement. */
-    if (! thd->in_sub_stmt)
-    {
-      thd->get_stmt_da()->set_overwrite_status(true);
-      thd->is_error() ? trans_rollback_stmt(thd) : trans_commit_stmt(thd);
-      thd->get_stmt_da()->set_overwrite_status(false);
-    }
-    close_thread_tables(thd);
-    thd_proc_info(thd, 0);
-
-    if (! thd->in_sub_stmt)
-    {
-      if (thd->transaction_rollback_request)
-      {
-        trans_rollback_implicit(thd);
-        thd->release_transactional_locks();
-      }
-      else if (! thd->in_multi_stmt_transaction_mode())
-        thd->release_transactional_locks();
-      else
-        thd->mdl_context.release_statement_locks();
-    }
-  }
-  //TODO: why is this here if log_slow_query is in sp_instr_stmt::execute?
-  delete_explain_query(m_lex);
-
-  if (m_lex->query_tables_own_last)
-  {
-    /*
-      We've entered and left prelocking mode when executing statement
-      stored in m_lex. 
-      m_lex->query_tables(->next_global)* list now has a 'tail' - a list
-      of tables that are added for prelocking. (If this is the first
-      execution, the 'tail' was added by open_tables(), otherwise we've
-      attached it above in this function).
-      Now we'll save the 'tail', and detach it.
-    */
-    lex_query_tables_own_last= m_lex->query_tables_own_last;
-    prelocking_tables= *lex_query_tables_own_last;
-    *lex_query_tables_own_last= NULL;
-    m_lex->query_tables_last= m_lex->query_tables_own_last;
-    m_lex->mark_as_requiring_prelocking(NULL);
-  }
-  thd->rollback_item_tree_changes();
-  /*
-    Update the state of the active arena if no errors on
-    open_tables stage.
-  */
-  if (likely(!res) || likely(!thd->is_error()))
-    thd->stmt_arena->state= Query_arena::STMT_EXECUTED;
-
-  /*
-    Merge here with the saved parent's values
-    what is needed from the substatement gained
-  */
-  thd->transaction->stmt.modified_non_trans_table |= parent_modified_non_trans_table;
-  thd->transaction->stmt.m_unsafe_rollback_flags |= parent_unsafe_rollback_flags;
-
-  TRANSACT_TRACKER(add_trx_state_from_thd(thd));
-
-  /*
-    Unlike for PS we should not call Item's destructors for newly created
-    items after execution of each instruction in stored routine. This is
-    because SP often create Item (like Item_int, Item_string etc...) when
-    they want to store some value in local variable, pass return value and
-    etc... So their life time should be longer than one instruction.
-
-    cleanup_items() is called in sp_head::execute()
-  */
-  thd->lex->restore_set_statement_var();
-  DBUG_RETURN(res || thd->is_error());
-}
-
-
-int sp_lex_keeper::cursor_reset_lex_and_exec_core(THD *thd, uint *nextp,
-                                                  bool open_tables,
-                                                  sp_instr *instr)
-{
-  Query_arena *old_arena= thd->stmt_arena;
-  /*
-    Get the Query_arena from the cursor statement LEX, which contains
-    the free_list of the query, so new items (if any) are stored in
-    the right free_list, and we can cleanup after each cursor operation,
-    e.g. open or cursor_copy_struct (for cursor%ROWTYPE variables).
-  */
-  thd->stmt_arena= m_lex->query_arena();
-  int res= reset_lex_and_exec_core(thd, nextp, open_tables, instr);
-  cleanup_items(thd->stmt_arena->free_list);
-  thd->stmt_arena= old_arena;
-  return res;
-}
-
-sp_lex_keeper::~sp_lex_keeper()
-{
-  if (m_lex_resp)
-  {
-    /* Prevent endless recursion. */
-    m_lex->sphead= NULL;
-    delete m_lex->result;
-    lex_end(m_lex);
-    delete m_lex;
-  }
-}
-
-/*
-  sp_instr class functions
-*/
-
-int sp_instr::exec_open_and_lock_tables(THD *thd, TABLE_LIST *tables)
-{
-  int result;
-
-  /*
-    Check whenever we have access to tables for this statement
-    and open and lock them before executing instructions core function.
-  */
-  if (thd->open_temporary_tables(tables) ||
-      check_table_access(thd, SELECT_ACL, tables, FALSE, UINT_MAX, FALSE)
-      || open_and_lock_tables(thd, tables, TRUE, 0))
-    result= -1;
-  else
-    result= 0;
-  /* Prepare all derived tables/views to catch possible errors. */
-  if (!result)
-    result= mysql_handle_derived(thd->lex, DT_PREPARE) ? -1 : 0;
-
-  return result;
-}
-
-uint sp_instr::get_cont_dest() const
-{
-  return (m_ip+1);
-}
-
-
-int sp_instr::exec_core(THD *thd, uint *nextp)
-{
-  DBUG_ASSERT(0);
-  return 0;
-}
-
-/*
-  sp_instr_stmt class functions
-*/
-
-PSI_statement_info sp_instr_stmt::psi_info=
-{ 0, "stmt", 0};
-
-int
-sp_instr_stmt::execute(THD *thd, uint *nextp)
-{
-  int res;
-  bool save_enable_slow_log;
-  const CSET_STRING query_backup= thd->query_string;
-  Sub_statement_state backup_state;
-  DBUG_ENTER("sp_instr_stmt::execute");
-  DBUG_PRINT("info", ("command: %d", m_lex_keeper.sql_command()));
-
-  MYSQL_SET_STATEMENT_TEXT(thd->m_statement_psi, m_query.str, static_cast<uint>(m_query.length));
-
-#if defined(ENABLED_PROFILING)
-  /* This s-p instr is profilable and will be captured. */
-  thd->profiling.set_query_source(m_query.str, m_query.length);
-#endif
-
-  save_enable_slow_log= thd->enable_slow_log;
-  thd->store_slow_query_state(&backup_state);
-
-  if (!(res= alloc_query(thd, m_query.str, m_query.length)) &&
-      !(res=subst_spvars(thd, this, &m_query)))
-  {
-    /*
-      (the order of query cache and subst_spvars calls is irrelevant because
-      queries with SP vars can't be cached)
-    */
-    general_log_write(thd, COM_QUERY, thd->query(), thd->query_length());
-
-    if (query_cache_send_result_to_client(thd, thd->query(),
-                                          thd->query_length()) <= 0)
-    {
-      thd->reset_slow_query_state();
-      res= m_lex_keeper.reset_lex_and_exec_core(thd, nextp, FALSE, this);
-      bool log_slow= !res && thd->enable_slow_log;
-
-      /* Finalize server status flags after executing a statement. */
-      if (log_slow || thd->get_stmt_da()->is_eof() || mysql_audit_general_enabled())
-        thd->update_server_status();
-
-      if (thd->get_stmt_da()->is_eof())
-        thd->protocol->end_statement();
-
-      query_cache_end_of_result(thd);
-
-      mysql_audit_general(thd, MYSQL_AUDIT_GENERAL_STATUS,
-                          thd->get_stmt_da()->is_error() ?
-                                 thd->get_stmt_da()->sql_errno() : 0,
-                          command_name[COM_QUERY].str);
-
-      if (log_slow)
-        log_slow_statement(thd);
-
-      /*
-        Restore enable_slow_log, that can be changed by a admin or call
-        command
-      */
-      thd->enable_slow_log= save_enable_slow_log;
-
-      /* Add the number of rows to thd for the 'call' statistics */
-      thd->add_slow_query_state(&backup_state);
-    }
-    else
-    {
-      /* change statistics */
-      enum_sql_command save_sql_command= thd->lex->sql_command;
-      thd->lex->sql_command= SQLCOM_SELECT;
-      status_var_increment(thd->status_var.com_stat[SQLCOM_SELECT]);
-      thd->update_stats();
-      thd->lex->sql_command= save_sql_command;
-      *nextp= m_ip+1;
-#ifdef PROTECT_STATEMENT_MEMROOT
-      mark_as_qc_used();
-#endif
-    }
-    thd->set_query(query_backup);
-    thd->query_name_consts= 0;
-
-    if (likely(!thd->is_error()))
-    {
-      res= 0;
-      thd->get_stmt_da()->reset_diagnostics_area();
-    }
-  }
-
-  DBUG_RETURN(res || thd->is_error());
-}
-
-
-void
-sp_instr_stmt::print(String *str)
-{
-  size_t i, len;
-
-  /* stmt CMD "..." */
-  if (str->reserve(SP_STMT_PRINT_MAXLEN+SP_INSTR_UINT_MAXLEN+8))
-    return;
-  str->qs_append(STRING_WITH_LEN("stmt "));
-  str->qs_append((uint)m_lex_keeper.sql_command());
-  str->qs_append(STRING_WITH_LEN(" \""));
-  len= m_query.length;
-  /*
-    Print the query string (but not too much of it), just to indicate which
-    statement it is.
-  */
-  if (len > SP_STMT_PRINT_MAXLEN)
-    len= SP_STMT_PRINT_MAXLEN-3;
-  /* Copy the query string and replace '\n' with ' ' in the process */
-  for (i= 0 ; i < len ; i++)
-  {
-    char c= m_query.str[i];
-    if (c == '\n')
-      c= ' ';
-    str->qs_append(c);
-  }
-  if (m_query.length > SP_STMT_PRINT_MAXLEN)
-    str->qs_append(STRING_WITH_LEN("...")); /* Indicate truncated string */
-  str->qs_append('"');
-}
-
-
-int
-sp_instr_stmt::exec_core(THD *thd, uint *nextp)
-{
-  MYSQL_QUERY_EXEC_START(thd->query(),
-                         thd->thread_id,
-                         thd->get_db(),
-                         &thd->security_ctx->priv_user[0],
-                         (char *)thd->security_ctx->host_or_ip,
-                         3);
-  int res= mysql_execute_command(thd);
-  MYSQL_QUERY_EXEC_DONE(res);
-  *nextp= m_ip+1;
-  return res;
-}
-
-
-/*
-  sp_instr_set class functions
-*/
-
-PSI_statement_info sp_instr_set::psi_info=
-{ 0, "set", 0};
-
-int
-sp_instr_set::execute(THD *thd, uint *nextp)
-{
-  DBUG_ENTER("sp_instr_set::execute");
-  DBUG_PRINT("info", ("offset: %u", m_offset));
-
-  DBUG_RETURN(m_lex_keeper.reset_lex_and_exec_core(thd, nextp, TRUE, this));
-}
-
-
-sp_rcontext *sp_instr_set::get_rcontext(THD *thd) const
-{
-  return m_rcontext_handler->get_rcontext(thd->spcont);
-}
-
-
-int
-sp_instr_set::exec_core(THD *thd, uint *nextp)
-{
-  int res= get_rcontext(thd)->set_variable(thd, m_offset, &m_value);
-  *nextp = m_ip+1;
-  return res;
-}
-
-void
-sp_instr_set::print(String *str)
-{
-  /* set name@offset ... */
-  size_t rsrv = SP_INSTR_UINT_MAXLEN+6;
-  sp_variable *var = m_ctx->find_variable(m_offset);
-  const LEX_CSTRING *prefix= m_rcontext_handler->get_name_prefix();
-
-  /* 'var' should always be non-null, but just in case... */
-  if (var)
-    rsrv+= var->name.length + prefix->length;
-  if (str->reserve(rsrv))
-    return;
-  str->qs_append(STRING_WITH_LEN("set "));
-  str->qs_append(prefix->str, prefix->length);
-  if (var)
-  {
-    str->qs_append(&var->name);
-    str->qs_append('@');
-  }
-  str->qs_append(m_offset);
-  str->qs_append(' ');
-  m_value->print(str, enum_query_type(QT_ORDINARY |
-                                      QT_ITEM_ORIGINAL_FUNC_NULLIF));
-}
-
-
-/*
-  sp_instr_set_field class functions
-*/
-
-int
-sp_instr_set_row_field::exec_core(THD *thd, uint *nextp)
-{
-  int res= get_rcontext(thd)->set_variable_row_field(thd, m_offset,
-                                                     m_field_offset,
-                                                     &m_value);
-  *nextp= m_ip + 1;
-  return res;
-}
-
-
-void
-sp_instr_set_row_field::print(String *str)
-{
-  /* set name@offset[field_offset] ... */
-  size_t rsrv= SP_INSTR_UINT_MAXLEN + 6 + 6 + 3;
-  sp_variable *var= m_ctx->find_variable(m_offset);
-  const LEX_CSTRING *prefix= m_rcontext_handler->get_name_prefix();
-  DBUG_ASSERT(var);
-  DBUG_ASSERT(var->field_def.is_row());
-  const Column_definition *def=
-    var->field_def.row_field_definitions()->elem(m_field_offset);
-  DBUG_ASSERT(def);
-
-  rsrv+= var->name.length + def->field_name.length + prefix->length;
-  if (str->reserve(rsrv))
-    return;
-  str->qs_append(STRING_WITH_LEN("set "));
-  str->qs_append(prefix);
-  str->qs_append(&var->name);
-  str->qs_append('.');
-  str->qs_append(&def->field_name);
-  str->qs_append('@');
-  str->qs_append(m_offset);
-  str->qs_append('[');
-  str->qs_append(m_field_offset);
-  str->qs_append(']');
-  str->qs_append(' ');
-  m_value->print(str, enum_query_type(QT_ORDINARY |
-                                      QT_ITEM_ORIGINAL_FUNC_NULLIF));
-}
-
-
-/*
-  sp_instr_set_field_by_name class functions
-*/
-
-int
-sp_instr_set_row_field_by_name::exec_core(THD *thd, uint *nextp)
-{
-  int res= get_rcontext(thd)->set_variable_row_field_by_name(thd, m_offset,
-                                                             m_field_name,
-                                                             &m_value);
-  *nextp= m_ip + 1;
-  return res;
-}
-
-
-void
-sp_instr_set_row_field_by_name::print(String *str)
-{
-  /* set name.field@offset["field"] ... */
-  size_t rsrv= SP_INSTR_UINT_MAXLEN + 6 + 6 + 3 + 2;
-  sp_variable *var= m_ctx->find_variable(m_offset);
-  const LEX_CSTRING *prefix= m_rcontext_handler->get_name_prefix();
-  DBUG_ASSERT(var);
-  DBUG_ASSERT(var->field_def.is_table_rowtype_ref() ||
-              var->field_def.is_cursor_rowtype_ref());
-
-  rsrv+= var->name.length + 2 * m_field_name.length + prefix->length;
-  if (str->reserve(rsrv))
-    return;
-  str->qs_append(STRING_WITH_LEN("set "));
-  str->qs_append(prefix);
-  str->qs_append(&var->name);
-  str->qs_append('.');
-  str->qs_append(&m_field_name);
-  str->qs_append('@');
-  str->qs_append(m_offset);
-  str->qs_append("[\"",2);
-  str->qs_append(&m_field_name);
-  str->qs_append("\"]",2);
-  str->qs_append(' ');
-  m_value->print(str, enum_query_type(QT_ORDINARY |
-                                      QT_ITEM_ORIGINAL_FUNC_NULLIF));
-}
-
-
-/*
-  sp_instr_set_trigger_field class functions
-*/
-
-PSI_statement_info sp_instr_set_trigger_field::psi_info=
-{ 0, "set_trigger_field", 0};
-
-int
-sp_instr_set_trigger_field::execute(THD *thd, uint *nextp)
-{
-  DBUG_ENTER("sp_instr_set_trigger_field::execute");
-  thd->count_cuted_fields= CHECK_FIELD_ERROR_FOR_NULL;
-  DBUG_RETURN(m_lex_keeper.reset_lex_and_exec_core(thd, nextp, TRUE, this));
-}
-
-
-int
-sp_instr_set_trigger_field::exec_core(THD *thd, uint *nextp)
-{
-  Abort_on_warning_instant_set aws(thd, thd->is_strict_mode() && !thd->lex->ignore);
-  const int res= (trigger_field->set_value(thd, &value) ? -1 : 0);
-  *nextp = m_ip+1;
-  return res;
-}
-
-void
-sp_instr_set_trigger_field::print(String *str)
-{
-  str->append(STRING_WITH_LEN("set_trigger_field "));
-  trigger_field->print(str, enum_query_type(QT_ORDINARY |
-                                            QT_ITEM_ORIGINAL_FUNC_NULLIF));
-  str->append(STRING_WITH_LEN(":="));
-  value->print(str, enum_query_type(QT_ORDINARY |
-                                    QT_ITEM_ORIGINAL_FUNC_NULLIF));
-}
-
-/*
-  sp_instr_opt_meta
-*/
-
-uint sp_instr_opt_meta::get_cont_dest() const
-{
-  return m_cont_dest;
-}
-
-
-/*
- sp_instr_jump class functions
-*/
-
-PSI_statement_info sp_instr_jump::psi_info=
-{ 0, "jump", 0};
-
-int
-sp_instr_jump::execute(THD *thd, uint *nextp)
-{
-  DBUG_ENTER("sp_instr_jump::execute");
-  DBUG_PRINT("info", ("destination: %u", m_dest));
-
-  *nextp= m_dest;
-  DBUG_RETURN(0);
-}
-
-void
-sp_instr_jump::print(String *str)
-{
-  /* jump dest */
-  if (str->reserve(SP_INSTR_UINT_MAXLEN+5))
-    return;
-  str->qs_append(STRING_WITH_LEN("jump "));
-  str->qs_append(m_dest);
-}
-
-uint
-sp_instr_jump::opt_mark(sp_head *sp, List<sp_instr> *leads)
-{
-  m_dest= opt_shortcut_jump(sp, this);
-  if (m_dest != m_ip+1)   /* Jumping to following instruction? */
-    marked= 1;
-  m_optdest= sp->get_instr(m_dest);
-  return m_dest;
-}
-
-uint
-sp_instr_jump::opt_shortcut_jump(sp_head *sp, sp_instr *start)
-{
-  uint dest= m_dest;
-  sp_instr *i;
-
-  while ((i= sp->get_instr(dest)))
-  {
-    uint ndest;
-
-    if (start == i || this == i)
-      break;
-    ndest= i->opt_shortcut_jump(sp, start);
-    if (ndest == dest)
-      break;
-    dest= ndest;
-  }
-  return dest;
-}
-
-void
-sp_instr_jump::opt_move(uint dst, List<sp_instr> *bp)
-{
-  if (m_dest > m_ip)
-    bp->push_back(this);      // Forward
-  else if (m_optdest)
-    m_dest= m_optdest->m_ip;  // Backward
-  m_ip= dst;
-}
-
-
-/*
-  sp_instr_jump_if_not class functions
-*/
-
-PSI_statement_info sp_instr_jump_if_not::psi_info=
-{ 0, "jump_if_not", 0};
-
-int
-sp_instr_jump_if_not::execute(THD *thd, uint *nextp)
-{
-  DBUG_ENTER("sp_instr_jump_if_not::execute");
-  DBUG_PRINT("info", ("destination: %u", m_dest));
-  DBUG_RETURN(m_lex_keeper.reset_lex_and_exec_core(thd, nextp, TRUE, this));
-}
-
-
-int
-sp_instr_jump_if_not::exec_core(THD *thd, uint *nextp)
-{
-  Item *it;
-  int res;
-
-  it= thd->sp_prepare_func_item(&m_expr);
-  if (! it)
-  {
-    res= -1;
-  }
-  else
-  {
-    res= 0;
-    if (! it->val_bool())
-      *nextp = m_dest;
-    else
-      *nextp = m_ip+1;
-  }
-
-  return res;
-}
-
-
-void
-sp_instr_jump_if_not::print(String *str)
-{
-  /* jump_if_not dest(cont) ... */
-  if (str->reserve(2*SP_INSTR_UINT_MAXLEN+14+32)) // Add some for the expr. too
-    return;
-  str->qs_append(STRING_WITH_LEN("jump_if_not "));
-  str->qs_append(m_dest);
-  str->qs_append('(');
-  str->qs_append(m_cont_dest);
-  str->qs_append(STRING_WITH_LEN(") "));
-  m_expr->print(str, enum_query_type(QT_ORDINARY |
-                                     QT_ITEM_ORIGINAL_FUNC_NULLIF));
-}
-
-
-uint
-sp_instr_jump_if_not::opt_mark(sp_head *sp, List<sp_instr> *leads)
-{
-  sp_instr *i;
-
-  marked= 1;
-  if ((i= sp->get_instr(m_dest)))
-  {
-    m_dest= i->opt_shortcut_jump(sp, this);
-    m_optdest= sp->get_instr(m_dest);
-  }
-  sp->add_mark_lead(m_dest, leads);
-  if ((i= sp->get_instr(m_cont_dest)))
-  {
-    m_cont_dest= i->opt_shortcut_jump(sp, this);
-    m_cont_optdest= sp->get_instr(m_cont_dest);
-  }
-  sp->add_mark_lead(m_cont_dest, leads);
-  return m_ip+1;
-}
-
-void
-sp_instr_jump_if_not::opt_move(uint dst, List<sp_instr> *bp)
-{
-  /*
-    cont. destinations may point backwards after shortcutting jumps
-    during the mark phase. If it's still pointing forwards, only
-    push this for backpatching if sp_instr_jump::opt_move() will not
-    do it (i.e. if the m_dest points backwards).
-   */
-  if (m_cont_dest > m_ip)
-  {                             // Forward
-    if (m_dest < m_ip)
-      bp->push_back(this);
-  }
-  else if (m_cont_optdest)
-    m_cont_dest= m_cont_optdest->m_ip; // Backward
-  /* This will take care of m_dest and m_ip */
-  sp_instr_jump::opt_move(dst, bp);
-}
-
-
-/*
-  sp_instr_freturn class functions
-*/
-
-PSI_statement_info sp_instr_freturn::psi_info=
-{ 0, "freturn", 0};
-
-int
-sp_instr_freturn::execute(THD *thd, uint *nextp)
-{
-  DBUG_ENTER("sp_instr_freturn::execute");
-  DBUG_RETURN(m_lex_keeper.reset_lex_and_exec_core(thd, nextp, TRUE, this));
-}
-
-
-int
-sp_instr_freturn::exec_core(THD *thd, uint *nextp)
-{
-  /*
-    RETURN is a "procedure statement" (in terms of the SQL standard).
-    That means, Diagnostics Area should be clean before its execution.
-  */
-
-  if (!(thd->variables.sql_mode & MODE_ORACLE))
-  {
-    /*
-      Don't clean warnings in ORACLE mode,
-      as they are needed for SQLCODE and SQLERRM:
-        BEGIN
-          SELECT a INTO a FROM t1;
-          RETURN 'No exception ' || SQLCODE || ' ' || SQLERRM;
-        EXCEPTION WHEN NO_DATA_FOUND THEN
-          RETURN 'Exception ' || SQLCODE || ' ' || SQLERRM;
-        END;
-    */
-    Diagnostics_area *da= thd->get_stmt_da();
-    da->clear_warning_info(da->warning_info_id());
-  }
-
-  /*
-    Change <next instruction pointer>, so that this will be the last
-    instruction in the stored function.
-  */
-
-  *nextp= UINT_MAX;
-
-  /*
-    Evaluate the value of return expression and store it in current runtime
-    context.
-
-    NOTE: It's necessary to evaluate result item right here, because we must
-    do it in scope of execution the current context/block.
-  */
-
-  return thd->spcont->set_return_value(thd, &m_value);
-}
-
-void
-sp_instr_freturn::print(String *str)
-{
-  /* freturn type expr... */
-  if (str->reserve(1024+8+32)) // Add some for the expr. too
-    return;
-  str->qs_append(STRING_WITH_LEN("freturn "));
-  LEX_CSTRING name= m_type_handler->name().lex_cstring();
-  str->qs_append(&name);
-  str->qs_append(' ');
-  m_value->print(str, enum_query_type(QT_ORDINARY |
-                                      QT_ITEM_ORIGINAL_FUNC_NULLIF));
-}
-
-/*
-  sp_instr_preturn class functions
-*/
-
-PSI_statement_info sp_instr_preturn::psi_info=
-{ 0, "preturn", 0};
-
-int
-sp_instr_preturn::execute(THD *thd, uint *nextp)
-{
-  DBUG_ENTER("sp_instr_preturn::execute");
-  *nextp= UINT_MAX;
-  DBUG_RETURN(0);
-}
-
-void
-sp_instr_preturn::print(String *str)
-{
-  str->append(STRING_WITH_LEN("preturn"));
-}
-
-/*
-  sp_instr_hpush_jump class functions
-*/
-
-PSI_statement_info sp_instr_hpush_jump::psi_info=
-{ 0, "hpush_jump", 0};
-
-int
-sp_instr_hpush_jump::execute(THD *thd, uint *nextp)
-{
-  DBUG_ENTER("sp_instr_hpush_jump::execute");
-
-  int ret= thd->spcont->push_handler(this);
-
-  *nextp= m_dest;
-
-  DBUG_RETURN(ret);
-}
-
-
-void
-sp_instr_hpush_jump::print(String *str)
-{
-  /* hpush_jump dest fsize type */
-  if (str->reserve(SP_INSTR_UINT_MAXLEN*2 + 21))
-    return;
-
-  str->qs_append(STRING_WITH_LEN("hpush_jump "));
-  str->qs_append(m_dest);
-  str->qs_append(' ');
-  str->qs_append(m_frame);
-
-  switch (m_handler->type) {
-  case sp_handler::EXIT:
-    str->qs_append(STRING_WITH_LEN(" EXIT"));
-    break;
-  case sp_handler::CONTINUE:
-    str->qs_append(STRING_WITH_LEN(" CONTINUE"));
-    break;
-  default:
-    // The handler type must be either CONTINUE or EXIT.
-    DBUG_ASSERT(0);
-  }
-}
-
-
-uint
-sp_instr_hpush_jump::opt_mark(sp_head *sp, List<sp_instr> *leads)
-{
-  sp_instr *i;
-
-  marked= 1;
-  if ((i= sp->get_instr(m_dest)))
-  {
-    m_dest= i->opt_shortcut_jump(sp, this);
-    m_optdest= sp->get_instr(m_dest);
-  }
-  sp->add_mark_lead(m_dest, leads);
-
-  /*
-    For continue handlers, all instructions in the scope of the handler
-    are possible leads. For example, the instruction after freturn might
-    be executed if the freturn triggers the condition handled by the
-    continue handler.
-
-    m_dest marks the start of the handler scope. It's added as a lead
-    above, so we start on m_dest+1 here.
-    m_opt_hpop is the hpop marking the end of the handler scope.
-  */
-  if (m_handler->type == sp_handler::CONTINUE)
-  {
-    for (uint scope_ip= m_dest+1; scope_ip <= m_opt_hpop; scope_ip++)
-      sp->add_mark_lead(scope_ip, leads);
-  }
-
-  return m_ip+1;
-}
-
-
-/*
-  sp_instr_hpop class functions
-*/
-
-PSI_statement_info sp_instr_hpop::psi_info=
-{ 0, "hpop", 0};
-
-int
-sp_instr_hpop::execute(THD *thd, uint *nextp)
-{
-  DBUG_ENTER("sp_instr_hpop::execute");
-  thd->spcont->pop_handlers(m_count);
-  *nextp= m_ip+1;
-  DBUG_RETURN(0);
-}
-
-void
-sp_instr_hpop::print(String *str)
-{
-  /* hpop count */
-  if (str->reserve(SP_INSTR_UINT_MAXLEN+5))
-    return;
-  str->qs_append(STRING_WITH_LEN("hpop "));
-  str->qs_append(m_count);
-}
-
-
-/*
-  sp_instr_hreturn class functions
-*/
-
-PSI_statement_info sp_instr_hreturn::psi_info=
-{ 0, "hreturn", 0};
-
-int
-sp_instr_hreturn::execute(THD *thd, uint *nextp)
-{
-  DBUG_ENTER("sp_instr_hreturn::execute");
-
-  uint continue_ip= thd->spcont->exit_handler(thd->get_stmt_da());
-
-  *nextp= m_dest ? m_dest : continue_ip;
-
-  DBUG_RETURN(0);
-}
-
-
-void
-sp_instr_hreturn::print(String *str)
-{
-  /* hreturn framesize dest */
-  if (str->reserve(SP_INSTR_UINT_MAXLEN*2 + 9))
-    return;
-  str->qs_append(STRING_WITH_LEN("hreturn "));
-  if (m_dest)
-  {
-    // NOTE: this is legacy: hreturn instruction for EXIT handler
-    // should print out 0 as frame index.
-    str->qs_append(STRING_WITH_LEN("0 "));
-    str->qs_append(m_dest);
-  }
-  else
-  {
-    str->qs_append(m_frame);
-  }
-}
-
-
-uint
-sp_instr_hreturn::opt_mark(sp_head *sp, List<sp_instr> *leads)
-{
-  marked= 1;
-
-  if (m_dest)
-  {
-    /*
-      This is an EXIT handler; next instruction step is in m_dest.
-     */
-    return m_dest;
-  }
-
-  /*
-    This is a CONTINUE handler; next instruction step will come from
-    the handler stack and not from opt_mark.
-   */
-  return UINT_MAX;
-}
-
-
-/*
-  sp_instr_cpush class functions
-*/
-
-PSI_statement_info sp_instr_cpush::psi_info=
-{ 0, "cpush", 0};
-
-int
-sp_instr_cpush::execute(THD *thd, uint *nextp)
-{
-  DBUG_ENTER("sp_instr_cpush::execute");
-
-  sp_cursor::reset(thd, &m_lex_keeper);
-  m_lex_keeper.disable_query_cache();
-  thd->spcont->push_cursor(this);
-
-  *nextp= m_ip+1;
-
-  DBUG_RETURN(false);
-}
-
-
-void
-sp_instr_cpush::print(String *str)
-{
-  const LEX_CSTRING *cursor_name= m_ctx->find_cursor(m_cursor);
-
-  /* cpush name@offset */
-  size_t rsrv= SP_INSTR_UINT_MAXLEN+7;
-
-  if (cursor_name)
-    rsrv+= cursor_name->length;
-  if (str->reserve(rsrv))
-    return;
-  str->qs_append(STRING_WITH_LEN("cpush "));
-  if (cursor_name)
-  {
-    str->qs_append(cursor_name->str, cursor_name->length);
-    str->qs_append('@');
-  }
-  str->qs_append(m_cursor);
-}
-
-
-/*
-  sp_instr_cpop class functions
-*/
-
-PSI_statement_info sp_instr_cpop::psi_info=
-{ 0, "cpop", 0};
-
-int
-sp_instr_cpop::execute(THD *thd, uint *nextp)
-{
-  DBUG_ENTER("sp_instr_cpop::execute");
-  thd->spcont->pop_cursors(thd, m_count);
-  *nextp= m_ip+1;
-  DBUG_RETURN(0);
-}
-
-
-void
-sp_instr_cpop::print(String *str)
-{
-  /* cpop count */
-  if (str->reserve(SP_INSTR_UINT_MAXLEN+5))
-    return;
-  str->qs_append(STRING_WITH_LEN("cpop "));
-  str->qs_append(m_count);
-}
-
-
-/*
-  sp_instr_copen class functions
-*/
-
-/**
-  @todo
-    Assert that we either have an error or a cursor
-*/
-
-PSI_statement_info sp_instr_copen::psi_info=
-{ 0, "copen", 0};
-
-int
-sp_instr_copen::execute(THD *thd, uint *nextp)
-{
-  /*
-    We don't store a pointer to the cursor in the instruction to be
-    able to reuse the same instruction among different threads in future.
-  */
-  sp_cursor *c= thd->spcont->get_cursor(m_cursor);
-  int res;
-  DBUG_ENTER("sp_instr_copen::execute");
-
-  if (! c)
-    res= -1;
-  else
-  {
-    sp_lex_keeper *lex_keeper= c->get_lex_keeper();
-    res= lex_keeper->cursor_reset_lex_and_exec_core(thd, nextp, FALSE, this);
-    /* TODO: Assert here that we either have an error or a cursor */
-  }
-  DBUG_RETURN(res);
-}
-
-
-int
-sp_instr_copen::exec_core(THD *thd, uint *nextp)
-{
-  sp_cursor *c= thd->spcont->get_cursor(m_cursor);
-  int res= c->open(thd);
-  *nextp= m_ip+1;
-  return res;
-}
-
-void
-sp_instr_copen::print(String *str)
-{
-  const LEX_CSTRING *cursor_name= m_ctx->find_cursor(m_cursor);
-
-  /* copen name@offset */
-  size_t rsrv= SP_INSTR_UINT_MAXLEN+7;
-
-  if (cursor_name)
-    rsrv+= cursor_name->length;
-  if (str->reserve(rsrv))
-    return;
-  str->qs_append(STRING_WITH_LEN("copen "));
-  if (cursor_name)
-  {
-    str->qs_append(cursor_name->str, cursor_name->length);
-    str->qs_append('@');
-  }
-  str->qs_append(m_cursor);
-}
-
-
-/*
-  sp_instr_cclose class functions
-*/
-
-PSI_statement_info sp_instr_cclose::psi_info=
-{ 0, "cclose", 0};
-
-int
-sp_instr_cclose::execute(THD *thd, uint *nextp)
-{
-  sp_cursor *c= thd->spcont->get_cursor(m_cursor);
-  int res;
-  DBUG_ENTER("sp_instr_cclose::execute");
-
-  if (! c)
-    res= -1;
-  else
-    res= c->close(thd);
-  *nextp= m_ip+1;
-  DBUG_RETURN(res);
-}
-
-
-void
-sp_instr_cclose::print(String *str)
-{
-  const LEX_CSTRING *cursor_name= m_ctx->find_cursor(m_cursor);
-
-  /* cclose name@offset */
-  size_t rsrv= SP_INSTR_UINT_MAXLEN+8;
-
-  if (cursor_name)
-    rsrv+= cursor_name->length;
-  if (str->reserve(rsrv))
-    return;
-  str->qs_append(STRING_WITH_LEN("cclose "));
-  if (cursor_name)
-  {
-    str->qs_append(cursor_name->str, cursor_name->length);
-    str->qs_append('@');
-  }
-  str->qs_append(m_cursor);
-}
-
-
-/*
-  sp_instr_cfetch class functions
-*/
-
-PSI_statement_info sp_instr_cfetch::psi_info=
-{ 0, "cfetch", 0};
-
-int
-sp_instr_cfetch::execute(THD *thd, uint *nextp)
-{
-  sp_cursor *c= thd->spcont->get_cursor(m_cursor);
-  int res;
-  Query_arena backup_arena;
-  DBUG_ENTER("sp_instr_cfetch::execute");
-
-  res= c ? c->fetch(thd, &m_varlist, m_error_on_no_data) : -1;
-
-  *nextp= m_ip+1;
-  DBUG_RETURN(res);
-}
-
-
-void
-sp_instr_cfetch::print(String *str)
-{
-  List_iterator_fast<sp_variable> li(m_varlist);
-  sp_variable *pv;
-  const LEX_CSTRING *cursor_name= m_ctx->find_cursor(m_cursor);
-
-  /* cfetch name@offset vars... */
-  size_t rsrv= SP_INSTR_UINT_MAXLEN+8;
-
-  if (cursor_name)
-    rsrv+= cursor_name->length;
-  if (str->reserve(rsrv))
-    return;
-  str->qs_append(STRING_WITH_LEN("cfetch "));
-  if (cursor_name)
-  {
-    str->qs_append(cursor_name->str, cursor_name->length);
-    str->qs_append('@');
-  }
-  str->qs_append(m_cursor);
-  while ((pv= li++))
-  {
-    if (str->reserve(pv->name.length+SP_INSTR_UINT_MAXLEN+2))
-      return;
-    str->qs_append(' ');
-    str->qs_append(&pv->name);
-    str->qs_append('@');
-    str->qs_append(pv->offset);
-  }
-}
-
-/*
-  sp_instr_agg_cfetch class functions
-*/
-
-PSI_statement_info sp_instr_agg_cfetch::psi_info=
-{ 0, "agg_cfetch", 0};
-
-int
-sp_instr_agg_cfetch::execute(THD *thd, uint *nextp)
-{
-  DBUG_ENTER("sp_instr_agg_cfetch::execute");
-  int res= 0;
-  if (!thd->spcont->instr_ptr)
-  {
-    *nextp= m_ip+1;
-    thd->spcont->instr_ptr= m_ip + 1;
-  }
-  else if (!thd->spcont->pause_state)
-    thd->spcont->pause_state= TRUE;
-  else
-  {
-    thd->spcont->pause_state= FALSE;
-    if (thd->server_status & SERVER_STATUS_LAST_ROW_SENT)
-    {
-      my_message(ER_SP_FETCH_NO_DATA,
-                 ER_THD(thd, ER_SP_FETCH_NO_DATA), MYF(0));
-      res= -1;
-      thd->spcont->quit_func= TRUE;
-    }
-    else
-      *nextp= m_ip + 1;
-  }
-  DBUG_RETURN(res);
-}
-
-void
-sp_instr_agg_cfetch::print(String *str)
-{
-
-  uint rsrv= SP_INSTR_UINT_MAXLEN+11;
-
-  if (str->reserve(rsrv))
-    return;
-  str->qs_append(STRING_WITH_LEN("agg_cfetch"));
-}
-
-/*
-  sp_instr_cursor_copy_struct class functions
-*/
-
-/**
-  This methods processes cursor %ROWTYPE declarations, e.g.:
-    CURSOR cur IS SELECT * FROM t1;
-    rec cur%ROWTYPE;
-  and does the following:
-  - opens the cursor without copying data (materialization).
-  - copies the cursor structure to the associated %ROWTYPE variable.
-*/
-
-PSI_statement_info sp_instr_cursor_copy_struct::psi_info=
-{ 0, "cursor_copy_struct", 0};
-
-int
-sp_instr_cursor_copy_struct::exec_core(THD *thd, uint *nextp)
-{
-  DBUG_ENTER("sp_instr_cursor_copy_struct::exec_core");
-  int ret= 0;
-  Item_field_row *row= (Item_field_row*) thd->spcont->get_variable(m_var);
-  DBUG_ASSERT(row->type_handler() == &type_handler_row);
-
-  /*
-    Copy structure only once. If the cursor%ROWTYPE variable is declared
-    inside a LOOP block, it gets its structure on the first loop interation
-    and remembers the structure for all consequent loop iterations.
-    It we recreated the structure on every iteration, we would get
-    potential memory leaks, and it would be less efficient.
-  */
-  if (!row->arguments())
-  {
-    sp_cursor tmp(thd, &m_lex_keeper, true);
-    // Open the cursor without copying data
-    if (!(ret= tmp.open(thd)))
-    {
-      Row_definition_list defs;
-      /*
-        Create row elements on the caller arena.
-        It's the same arena that was used during sp_rcontext::create().
-        This puts cursor%ROWTYPE elements on the same mem_root
-        where explicit ROW elements and table%ROWTYPE reside:
-        - tmp.export_structure() allocates new Spvar_definition instances
-          and their components (such as TYPELIBs).
-        - row->row_create_items() creates new Item_field instances.
-        They all are created on the same mem_root.
-      */
-      Query_arena current_arena;
-      thd->set_n_backup_active_arena(thd->spcont->callers_arena, &current_arena);
-      if (!(ret= tmp.export_structure(thd, &defs)))
-        row->row_create_items(thd, &defs);
-      thd->restore_active_arena(thd->spcont->callers_arena, &current_arena);
-      tmp.close(thd);
-    }
-  }
-  *nextp= m_ip + 1;
-  DBUG_RETURN(ret);
-}
-
-
-int
-sp_instr_cursor_copy_struct::execute(THD *thd, uint *nextp)
-{
-  DBUG_ENTER("sp_instr_cursor_copy_struct::execute");
-  int ret= m_lex_keeper.cursor_reset_lex_and_exec_core(thd, nextp, FALSE, this);
-  DBUG_RETURN(ret);
-}
-
-
-void
-sp_instr_cursor_copy_struct::print(String *str)
-{
-  sp_variable *var= m_ctx->find_variable(m_var);
-  const LEX_CSTRING *name= m_ctx->find_cursor(m_cursor);
-  str->append(STRING_WITH_LEN("cursor_copy_struct "));
-  str->append(name);
-  str->append(' ');
-  str->append(&var->name);
-  str->append('@');
-  str->append_ulonglong(m_var);
-}
-
-
-/*
-  sp_instr_error class functions
-*/
-
-PSI_statement_info sp_instr_error::psi_info=
-{ 0, "error", 0};
-
-int
-sp_instr_error::execute(THD *thd, uint *nextp)
-{
-  DBUG_ENTER("sp_instr_error::execute");
-  my_message(m_errcode, ER_THD(thd, m_errcode), MYF(0));
-  WSREP_DEBUG("sp_instr_error: %s %d", ER_THD(thd, m_errcode), thd->is_error());
-  *nextp= m_ip+1;
-  DBUG_RETURN(-1);
-}
-
-
-void
-sp_instr_error::print(String *str)
-{
-  /* error code */
-  if (str->reserve(SP_INSTR_UINT_MAXLEN+6))
-    return;
-  str->qs_append(STRING_WITH_LEN("error "));
-  str->qs_append(m_errcode);
-}
-
-
-/**************************************************************************
-  sp_instr_set_case_expr class implementation
-**************************************************************************/
-
-PSI_statement_info sp_instr_set_case_expr::psi_info=
-{ 0, "set_case_expr", 0};
-
-int
-sp_instr_set_case_expr::execute(THD *thd, uint *nextp)
-{
-  DBUG_ENTER("sp_instr_set_case_expr::execute");
-
-  DBUG_RETURN(m_lex_keeper.reset_lex_and_exec_core(thd, nextp, TRUE, this));
-}
-
-
-int
-sp_instr_set_case_expr::exec_core(THD *thd, uint *nextp)
-{
-  int res= thd->spcont->set_case_expr(thd, m_case_expr_id, &m_case_expr);
-
-  if (res && !thd->spcont->get_case_expr(m_case_expr_id))
-  {
-    /*
-      Failed to evaluate the value, the case expression is still not
-      initialized. Set to NULL so we can continue.
-    */
-
-    Item *null_item= new (thd->mem_root) Item_null(thd);
-
-    if (!null_item ||
-        thd->spcont->set_case_expr(thd, m_case_expr_id, &null_item))
-    {
-      /* If this also failed, we have to abort. */
-      my_error(ER_OUT_OF_RESOURCES, MYF(ME_FATAL));
-    }
-  }
-  else
-    *nextp= m_ip+1;
-
-  return res;
-}
-
-
-void
-sp_instr_set_case_expr::print(String *str)
-{
-  /* set_case_expr (cont) id ... */
-  str->reserve(2*SP_INSTR_UINT_MAXLEN+18+32); // Add some extra for expr too
-  str->qs_append(STRING_WITH_LEN("set_case_expr ("));
-  str->qs_append(m_cont_dest);
-  str->qs_append(STRING_WITH_LEN(") "));
-  str->qs_append(m_case_expr_id);
-  str->qs_append(' ');
-  m_case_expr->print(str, enum_query_type(QT_ORDINARY |
-                                          QT_ITEM_ORIGINAL_FUNC_NULLIF));
-}
-
-uint
-sp_instr_set_case_expr::opt_mark(sp_head *sp, List<sp_instr> *leads)
-{
-  sp_instr *i;
-
-  marked= 1;
-  if ((i= sp->get_instr(m_cont_dest)))
-  {
-    m_cont_dest= i->opt_shortcut_jump(sp, this);
-    m_cont_optdest= sp->get_instr(m_cont_dest);
-  }
-  sp->add_mark_lead(m_cont_dest, leads);
-  return m_ip+1;
-}
-
-void
-sp_instr_set_case_expr::opt_move(uint dst, List<sp_instr> *bp)
-{
-  if (m_cont_dest > m_ip)
-    bp->push_back(this);        // Forward
-  else if (m_cont_optdest)
-    m_cont_dest= m_cont_optdest->m_ip; // Backward
-  m_ip= dst;
-}
-
-
 /* ------------------------------------------------------------------ */
 
 
@@ -5071,7 +3832,8 @@ sp_head::merge_table_list(THD *thd, TABLE_LIST *table, LEX *lex_for_tmp_check)
   }
 
   for (; table ; table= table->next_global)
-    if (!table->derived && !table->schema_table && !table->table_function)
+    if (!table->derived && !table->schema_table && !table->table_function &&
+        table->lock_type != TL_IGNORE)
     {
       /*
         Structure of key for the multi-set is "db\0table\0alias\0".
@@ -5123,7 +3885,7 @@ sp_head::merge_table_list(THD *thd, TABLE_LIST *table, LEX *lex_for_tmp_check)
       }
       else
       {
-        if (!(tab= (SP_TABLE *)thd->calloc(sizeof(SP_TABLE))))
+        if (!(tab= thd->calloc<SP_TABLE>(1)))
           return FALSE;
         if ((lex_for_tmp_check->sql_command == SQLCOM_CREATE_TABLE ||
              lex_for_tmp_check->sql_command == SQLCOM_CREATE_SEQUENCE) &&
@@ -5202,7 +3964,7 @@ sp_head::add_used_tables_to_table_list(THD *thd,
     if (stab->temp)
       continue;
 
-    if (!(tab_buff= (char *)thd->alloc(ALIGN_SIZE(sizeof(TABLE_LIST)) *
+    if (!(tab_buff= thd->alloc(ALIGN_SIZE(sizeof(TABLE_LIST)) *
                                         stab->lock_count)) ||
         !(key_buff= (char*)thd->memdup(stab->qname.str,
                                        stab->qname.length)))
@@ -5254,7 +4016,7 @@ sp_add_to_query_tables(THD *thd, LEX *lex,
 {
   TABLE_LIST *table;
 
-  if (!(table= (TABLE_LIST *)thd->calloc(sizeof(TABLE_LIST))))
+  if (!(table= thd->calloc<TABLE_LIST>(1)))
     return NULL;
   if (!thd->make_lex_string(&table->db, db->str, db->length) ||
       !thd->make_lex_string(&table->table_name, name->str, name->length) ||
@@ -5291,18 +4053,20 @@ bool
 sp_head::set_local_variable(THD *thd, sp_pcontext *spcont,
                             const Sp_rcontext_handler *rh,
                             sp_variable *spv, Item *val, LEX *lex,
-                            bool responsible_to_free_lex)
+                            bool responsible_to_free_lex,
+                            const LEX_CSTRING &value_query)
 {
   if (!(val= adjust_assignment_source(thd, val, spv->default_value)))
     return true;
 
-  if (val->walk(&Item::unknown_splocal_processor, false, NULL))
+  if (val->walk(&Item::unknown_splocal_processor, 0, 0))
     return true;
 
   sp_instr_set *sp_set= new (thd->mem_root)
                         sp_instr_set(instructions(), spcont, rh,
                                      spv->offset, val, lex,
-                                     responsible_to_free_lex);
+                                     responsible_to_free_lex,
+                                     value_query);
 
   return sp_set == NULL || add_instr(sp_set);
 }
@@ -5316,7 +4080,8 @@ bool
 sp_head::set_local_variable_row_field(THD *thd, sp_pcontext *spcont,
                                       const Sp_rcontext_handler *rh,
                                       sp_variable *spv, uint field_idx,
-                                      Item *val, LEX *lex)
+                                      Item *val, LEX *lex,
+                                      const LEX_CSTRING &value_query)
 {
   if (!(val= adjust_assignment_source(thd, val, NULL)))
     return true;
@@ -5326,7 +4091,8 @@ sp_head::set_local_variable_row_field(THD *thd, sp_pcontext *spcont,
                                                          spcont, rh,
                                                          spv->offset,
                                                          field_idx, val,
-                                                         lex, true);
+                                                         lex, true,
+                                                         value_query);
   return sp_set == NULL || add_instr(sp_set);
 }
 
@@ -5336,25 +4102,28 @@ sp_head::set_local_variable_row_field_by_name(THD *thd, sp_pcontext *spcont,
                                               const Sp_rcontext_handler *rh,
                                               sp_variable *spv,
                                               const LEX_CSTRING *field_name,
-                                              Item *val, LEX *lex)
+                                              Item *val, LEX *lex,
+                                              const LEX_CSTRING &value_query)
 {
   if (!(val= adjust_assignment_source(thd, val, NULL)))
     return true;
 
-  sp_instr_set_row_field_by_name *sp_set=
-    new (thd->mem_root) sp_instr_set_row_field_by_name(instructions(),
-                                                       spcont, rh,
-                                                       spv->offset,
-                                                       *field_name,
-                                                       val,
-                                                       lex, true);
+  sp_instr_set_composite_field_by_name *sp_set=
+    new (thd->mem_root) sp_instr_set_composite_field_by_name(instructions(),
+                                                             spcont, rh,
+                                                             spv->offset,
+                                                             *field_name,
+                                                             val,
+                                                             lex, true,
+                                                             value_query);
   return sp_set == NULL || add_instr(sp_set);
 }
 
 
 bool sp_head::add_open_cursor(THD *thd, sp_pcontext *spcont, uint offset,
                               sp_pcontext *param_spcont,
-                              List<sp_assignment_lex> *parameters)
+                              List<sp_assignment_lex> *parameters,
+                              List<sp_assignment_lex> *using_clause)
 {
   /*
     The caller must make sure that the number of formal parameters matches
@@ -5363,12 +4132,71 @@ bool sp_head::add_open_cursor(THD *thd, sp_pcontext *spcont, uint offset,
   DBUG_ASSERT((param_spcont ? param_spcont->context_var_count() :  0) ==
               (parameters ? parameters->elements : 0));
 
+  // Add instructions to set parameters: OPEN c(1);
   if (parameters &&
       add_set_cursor_param_variables(thd, param_spcont, parameters))
     return true;
 
+  // Add instructions to set placeholders: OPEN c USING 1;
+  const sp_rcontext_ref cursor_ref(sp_rcontext_addr(&sp_rcontext_handler_local,
+                                                    offset),
+                                   nullptr);
+  if (using_clause &&
+      add_set_cursor_placeholders(thd, spcont, cursor_ref, using_clause))
+    return true;
+
   sp_instr_copen *i= new (thd->mem_root)
                      sp_instr_copen(instructions(), spcont, offset);
+  return i == NULL || add_instr(i);
+}
+
+
+bool sp_head::add_open_cursor_for_stmt(THD *thd, sp_pcontext *spcont,
+                                      const Lex_ident_column &cursor_name,
+                                      const sp_rcontext_ref &cursor_ref,
+                                      sp_lex_cursor *stmt,
+                                      List<sp_assignment_lex> *using_clause)
+{
+  // Add instructions to set placeholders: OPEN c USING 1;
+  if (using_clause &&
+      add_set_cursor_placeholders(thd, spcont, cursor_ref, using_clause))
+    return true;
+
+  uint set_ps_placeholder_count= using_clause ? using_clause->elements : 0;
+  DBUG_ASSERT(instructions() >= set_ps_placeholder_count);
+
+  auto *i= new (thd->mem_root) sp_instr_copen_by_ref(instructions(),
+                                                     spcont, cursor_name,
+                                                     cursor_ref, stmt,
+                                                     set_ps_placeholder_count);
+  return !i || add_instr(i);
+}
+
+
+/*
+  Generate an instruction to set one placeholder
+  from an actual parameter from the USING clause:
+    OPEN c USING 1,2,3;
+*/
+bool sp_head::add_set_cursor_placeholder(THD *thd,
+                                         sp_pcontext *spcont,
+                                         const sp_rcontext_ref &cur,
+                                         uint using_offset,
+                                         sp_assignment_lex *value)
+{
+  /*
+    Create the instruction in the way so it owns value->get_item()
+    and its free list, and is responsible for freeing it and clean it up.
+    See also add_set_cursor_typed_param_variable().
+  */
+  DBUG_ASSERT(m_thd->free_list == NULL);
+  m_thd->free_list= value->get_free_list();
+  sp_instr *i= new (thd->mem_root) sp_instr_set_ps_placeholder(instructions(),
+                                                               spcont, cur,
+                                                               using_offset,
+                                                               value);
+
+  value->set_item_and_free_list(NULL, NULL); // Avoid pointer aliasing
   return i == NULL || add_instr(i);
 }
 
@@ -5397,13 +4225,16 @@ bool sp_head::add_for_loop_open_cursor(THD *thd, sp_pcontext *spcont,
   if (instr_copen == NULL || add_instr(instr_copen))
     return true;
 
+  const sp_rcontext_addr raddr(&sp_rcontext_handler_local, index->offset);
+  const List<sp_fetch_target> target_list(sp_fetch_target(index->name, raddr),
+                                          thd->mem_root);
+  if (!target_list.elements)
+    return true; // EOM
+
   sp_instr_cfetch *instr_cfetch=
     new (thd->mem_root) sp_instr_cfetch(instructions(),
-                                        spcont, coffset, false);
-  if (instr_cfetch == NULL || add_instr(instr_cfetch))
-    return true;
-  instr_cfetch->add_to_varlist(index);
-  return false;
+                                        spcont, coffset, target_list, false);
+  return instr_cfetch == NULL || add_instr(instr_cfetch);
 }
 
 
@@ -5414,6 +4245,15 @@ sp_head::add_set_for_loop_cursor_param_variables(THD *thd,
                                                  Item_args *parameters)
 {
   DBUG_ASSERT(param_spcont->context_var_count() == parameters->argument_count());
+  /*
+    All parameters were parsed as one expression, so THD::free_list holds:
+
+      [items of no parameter] [items of arg N-1] ... [items of arg 0]
+
+    Give each sp_instr_set the items of the argument it evaluates.
+  */
+  Item *rest= thd->free_list;
+  thd->free_list= NULL;
   for (uint idx= 0; idx < parameters->argument_count(); idx ++)
   {
     /*
@@ -5423,11 +4263,54 @@ sp_head::add_set_for_loop_cursor_param_variables(THD *thd,
     */
     bool last= idx + 1 == parameters->argument_count();
     sp_variable *spvar= param_spcont->get_context_variable(idx);
+    /*
+      The last instruction also takes the Item_func_sp of the cursor call
+      and anything that belongs to no argument.
+    */
+    if (last)
+    {
+      add_to_free_list(thd, rest);
+      rest= NULL;
+    }
+    else
+      move_expr_items_to_free_list(thd, &rest, parameters->arguments()[idx]);
     if (set_local_variable(thd, param_spcont,
                            &sp_rcontext_handler_local,
                            spvar, parameters->arguments()[idx],
-                           param_lex, last))
+                           param_lex, last,
+                           param_lex->get_expr_str()))
+    {
+      add_to_free_list(thd, rest);
       return true;
+    }
+  }
+  /* With no parameters, nothing took the items */
+  add_to_free_list(thd, rest);
+  return false;
+}
+
+
+/*
+  When the parser reaches the end of a BEGIN..END inner block
+  let's add sp_instr_destruct_variable instructions for the block variables
+  with complex data types (with side effects) such as SYS_REFCURSOR.
+*/
+bool sp_head::add_sp_block_destruct_variables(THD *thd, sp_pcontext *pctx)
+{
+  uint var_count= pctx->context_var_count();
+  for (uint i= 0; i < var_count; i++)
+  {
+    uint offset= var_count - i - 1;
+    sp_variable *spv= pctx->get_context_variable(offset);
+    if (spv->type_handler()->
+               Spvar_definition_with_complex_data_types(&spv->field_def))
+    {
+      sp_instr *instr= new (thd->mem_root) sp_instr_destruct_variable(
+                                                       instructions(),
+                                                       pctx, spv->offset);
+      if (!instr || add_instr(instr))
+        return true;
+    }
   }
   return false;
 }
@@ -5437,7 +4320,7 @@ bool sp_head::spvar_fill_row(THD *thd,
                              sp_variable *spvar,
                              Row_definition_list *defs)
 {
-  spvar->field_def.set_row_field_definitions(defs);
+  spvar->field_def.set_row_field_definitions(&type_handler_row, defs);
   spvar->field_def.field_name= spvar->name;
   if (fill_spvar_definition(thd, &spvar->field_def))
     return true;
@@ -5469,6 +4352,67 @@ bool sp_head::spvar_fill_type_reference(THD *thd,
   if (!(ref= new (thd->mem_root) Qualified_column_ident(thd, &db, &table, &col)))
     return true;
   fill_spvar_using_type_reference(spvar, ref);
+  return false;
+}
+
+
+bool sp_head::spvar_def_fill_type_reference(THD *thd, Spvar_definition *def,
+                                 const LEX_CSTRING &table,
+                                 const LEX_CSTRING &column)
+{
+  Qualified_column_ident *ref;
+  if (!(ref= new (thd->mem_root) Qualified_column_ident(&table, &column)))
+    return true;
+  
+  def->set_column_type_ref(ref);
+  m_flags|= sp_head::HAS_COLUMN_TYPE_REFS;
+
+  return false;
+}
+
+
+bool sp_head::spvar_def_fill_type_reference(THD *thd, Spvar_definition *def,
+                                const LEX_CSTRING &db,
+                                const LEX_CSTRING &table,
+                                const LEX_CSTRING &column)
+{
+  Qualified_column_ident *ref;
+  if (!(ref= new (thd->mem_root) Qualified_column_ident(thd, &db, &table,
+                                                        &column)))
+    return true;
+
+  def->set_column_type_ref(ref);
+  m_flags|= sp_head::HAS_COLUMN_TYPE_REFS;
+
+  return false;
+}
+
+
+bool sp_head::spvar_def_fill_rowtype_reference(THD *thd, Spvar_definition *def,
+                                               const LEX_CSTRING &table)
+{
+  Table_ident *ref;
+  if (!(ref= new (thd->mem_root) Table_ident(&table)))
+    return true;
+
+  def->set_table_rowtype_ref(ref);
+  m_flags|= sp_head::HAS_COLUMN_TYPE_REFS;
+
+  return false;
+}
+
+
+bool sp_head::spvar_def_fill_rowtype_reference(THD *thd, Spvar_definition *def,
+                                               const LEX_CSTRING &db,
+                                               const LEX_CSTRING &table)
+{
+  Table_ident *ref;
+  if (!(ref= new (thd->mem_root) Table_ident(thd, &db, &table, false)))
+    return true;
+
+  def->set_table_rowtype_ref(ref);
+  m_flags|= sp_head::HAS_COLUMN_TYPE_REFS;
+
   return false;
 }
 
@@ -5540,7 +4484,7 @@ bool sp_head::check_group_aggregate_instructions_function() const
 
 bool sp_head::check_package_routine_end_name(const LEX_CSTRING &end_name) const
 {
-  LEX_CSTRING non_qualified_name= m_name;
+  Lex_ident_routine non_qualified_name(m_name);
   const char *errpos;
   size_t ofs;
   if (!end_name.length)
@@ -5554,7 +4498,7 @@ bool sp_head::check_package_routine_end_name(const LEX_CSTRING &end_name) const
   ofs= errpos - m_name.str;
   non_qualified_name.str+= ofs;
   non_qualified_name.length-= ofs;
-  if (Sp_handler::eq_routine_name(end_name, non_qualified_name))
+  if (non_qualified_name.streq(end_name))
     return false;
 err:
   my_error(ER_END_IDENTIFIER_DOES_NOT_MATCH, MYF(0), end_name.str, errpos);
@@ -5565,7 +4509,7 @@ err:
 bool
 sp_head::check_standalone_routine_end_name(const sp_name *end_name) const
 {
-  if (end_name && !end_name->eq(this))
+  if (end_name && !end_name->eq_routine_name(this))
   {
     my_error(ER_END_IDENTIFIER_DOES_NOT_MATCH, MYF(0),
              ErrConvDQName(end_name).ptr(), ErrConvDQName(this).ptr());
@@ -5578,4 +4522,352 @@ sp_head::check_standalone_routine_end_name(const sp_name *end_name) const
 ulong sp_head::sp_cache_version() const
 {
   return m_parent ? m_parent->sp_cache_version() : m_sp_cache_version;
+}
+
+
+/*
+  Package data types are not allowed in triggers and events yet
+  because of the dump/restore problems (MDEV-40436, MDEV-40686).
+  Disallow qualified types.
+  @param db      - The database.  Can be {nullptr,0}
+  @param package - The package.   Can be {nullptr,0}
+  @param type    - The type name. Cannot be {nullptr,0}
+*/
+bool sp_head::check_maybe_qualified_type_context(const Lex_ident_sys_st &db,
+                                             const Lex_ident_sys_st &package,
+                                             const Lex_ident_sys_st &type) const
+{
+  DBUG_ASSERT(type.str);
+  if ((m_handler == &sp_handler_trigger ||
+       m_handler == &sp_handler_event) && package.str)
+  {
+    my_error(ER_WRONG_USAGE, MYF(0), m_handler->type_lex_cstring().str,
+             db.str ? QTypeErrBuffer(db, package, type).ptr() :
+                      QTypeErrBuffer(package, type).ptr());
+    return true;
+  }
+  return false;
+}
+
+
+/*
+  Check if the column definition "def" with type "type" can be used in "this".
+
+  These kind of declarations are not allowed in schema routines:
+    PROCEDURE p1(a pkg1.type1)       - a schema routine parameter type
+    FUNCTION f1() RETURN pkg1.type1; - a schema function RETURN types
+  because they show up in INFORMATION_SCHEMA.PARAMETERS.
+  The code is not ready to handle this correctly.
+
+  Note, using them for package routines are OK, because package routines
+  are not displayed in INFORMATION_SCHEMA.
+*/
+bool sp_head::check_maybe_foreign_type_context(THD *thd,
+                                               const Lex_field_type_st &def,
+                                               column_definition_type_t type)
+{
+  if (def.foreign_module_type())
+  {
+    if ((m_handler == &sp_handler_procedure ||
+         m_handler == &sp_handler_function)/*i.e. not a package routine*/ &&
+        (type == COLUMN_DEFINITION_ROUTINE_PARAM ||
+         type == COLUMN_DEFINITION_FUNCTION_RETURN))
+    {
+      my_error(ER_WRONG_USAGE, MYF(0),
+               type == COLUMN_DEFINITION_ROUTINE_PARAM ?
+               "parameter_declaration" : "RETURN",
+               "package_name.type_name");
+      return true;
+    }
+  }
+  return false;
+}
+
+
+void sp_head::raise_unknown_data_type(const Lex_ident_db_normalized &db,
+                                      const Lex_ident_sys_st &package,
+                                      const Lex_ident_sys_st &type)
+{
+  my_error(ER_UNKNOWN_DATA_TYPE, MYF(0),
+           QTypeErrBuffer(Lex_ident_sys(db.str, db.length),
+                          package, type).ptr());
+}
+
+
+void sp_head::raise_unknown_data_type(const Lex_ident_sys_st &package,
+                                      const Lex_ident_sys_st &type)
+{
+  my_error(ER_UNKNOWN_DATA_TYPE, MYF(0), QTypeErrBuffer(package, type).ptr());
+}
+
+
+/*
+  Get the definition of the TYPE  `dbn`.`package`.`type`.
+  If the definition is not found, then an error message is raises.
+
+  @param thd      - The thd
+  @param OUT tdef - The pointer to the found TYPE definition
+  @param spec     - The package specification
+  @param dbn      - The nornamized database name (used for error messages)
+  @param package  - The package name (used for error messages)
+  @param type     - The data type name
+
+  @retval false   - If the TYPE definition was found and written to "tdef"
+  @retval true    - If the data type was found found or some error happened.
+*/
+
+bool sp_head::get_typedef_package_spec_or_error(THD *thd,
+                                          const sp_type_def **tdef,
+                                          sp_package *spec,
+                                          const Lex_ident_db_normalized &dbn,
+                                          const Lex_ident_sys_st &package,
+                                          const Lex_ident_sys_st &type)
+{
+#ifndef NO_EMBEDDED_ACCESS_CHECKS
+  Security_context *save_security_ctx= nullptr;
+  if ((m_parent ? m_parent->suid() : suid()) != SP_IS_NOT_SUID &&
+      m_definer.user.length/*Explicit DEFINER was given in CREATE*/)
+    m_security_ctx.change_security_context(thd, &m_definer.user,
+                                           &m_definer.host,
+                                           &m_db,
+                                           &save_security_ctx);
+#endif
+  bool rc= check_routine_access(thd, EXECUTE_ACL,
+                                &spec->m_db, &spec->m_name,
+                                &sp_handler_package_spec, false);
+#ifndef NO_EMBEDDED_ACCESS_CHECKS
+  if (save_security_ctx)
+    m_security_ctx.restore_security_context(thd, save_security_ctx);
+#endif
+  if (rc)
+    return true;
+  if (!(tdef[0]= spec->find_type_def(type)))
+  {
+    if (dbn.str)
+      raise_unknown_data_type(dbn, package, type);
+    else
+      raise_unknown_data_type(package, type);
+    return true;
+  }
+  m_flags|= spec->m_flags & HAS_COLUMN_TYPE_REFS;
+  return false;
+}
+
+
+/*
+  Find a package-wide TYPE definition.
+  No errors are raised on failure.
+*/
+sp_type_def *sp_package::find_type_def(const Lex_ident_sys_st &type)
+{
+  if (!get_parse_context() || !get_parse_context()->child_context(0))
+    return nullptr;
+  return get_parse_context()->child_context(0)->find_type_def(type, false);
+}
+
+
+/*
+  Get a 2-step qualified TYPE defined in a PACKAGE
+  consisting by the package name and type name.
+  Handles the following cases:
+  - A PACKAGE refers to its own type using a qualified name
+  - A routine refers to the PACKAGE in the database of the routine
+    using a qualified type
+  - Otherwise, the database which contains a package "package" with the type
+    "type" is resolved using the @@PATH variable.
+
+  @param OUT tdef - The pointer to the TYPE definition
+  @param package  - The package name
+  @param type     - The data type name
+
+  @retval false  - The package "package" with the data type "type" was found,
+                   and tdef[0] was set to the pointer of the found type.
+  @retval true   - The data type was not found, or some error happened
+                   during type resolution.
+*/
+bool sp_head::get_typedef_package_spec_or_error(THD *thd,
+                                            const sp_type_def **tdef,
+                                            const Lex_ident_sys_st &package,
+                                            const Lex_ident_sys_st &type)
+{
+  DBUG_ASSERT(!package.is_null());
+  DBUG_ASSERT(!type.is_null());
+  /*
+    Catch a special case first: a reference to the current package spec.
+    Note, cast to Lex_ident_routine is safe below because m_name gets
+    to sp_head after Lex_ident_routine::check_name_with_error().
+  */
+  if (m_handler == &sp_handler_package_spec &&
+      Lex_ident_routine(m_name).streq(package))
+  {
+    /*
+      The data type pkg1.type1 refers the current package specifications
+      for the packge pkg1:
+        CREATE PACKAGE pkg1 AS
+          TYPE rec0_t IS RECORD (a INT, b VARCHAR(32));
+          TYPE assoc0_t IS TABLE OF pkg1.rec0_t INDEX BY INTEGER;
+        END;
+      Avoid a recursive find_package_spec_type().
+    */
+    sp_package *spec= get_package();
+    DBUG_ASSERT(spec);
+    if (!(tdef[0]= spec->find_type_def(type)))
+    {
+      raise_unknown_data_type(package, type);
+      return true;
+    }
+    return false;
+  }
+  /*
+    Another special case: a reference to the current package specification
+    from a package routine parameter or a package function RETURN:
+      CREATE PACKAGE p2 AS
+        TYPE r IS RECORD(x INT);
+        PROCEDURE q(v p2.r);  -- here
+        FUNCTION f RETURN p2.r; -- here
+      END;
+  */
+  if ((m_handler == &sp_handler_package_function ||
+       m_handler == &sp_handler_package_procedure))
+  {
+    DBUG_ASSERT(m_parent);
+    if (m_parent->m_handler == &sp_handler_package_spec &&
+        Lex_ident_routine(m_parent->m_name).streq(package))
+    {
+      if (!(tdef[0]= m_parent->find_type_def(type)))
+      {
+        raise_unknown_data_type(package, type);
+        return true;
+      }
+      return false;
+    }
+  }
+
+  /*
+    Another special case - a two step reference to a type
+    in the package of the db of the current routine (test1 in this example):
+      CREATE OR REPLACE PROCEDURE test1.p1 AS
+        r0 pkg1.rec0_t;  -- A reference to test1.pkg1.rec0_t
+      BEGIN ...
+  */
+  if (m_db.str)
+  {
+    Lex_ident_db_normalized ndb;
+    if (!(ndb= thd->to_ident_db_normalized_with_error(m_db)).str)
+      return true;
+    sp_package *spec;
+    if ((spec= Sp_handler::find_package_spec(thd, ndb, package)))
+      return get_typedef_package_spec_or_error(thd, tdef, spec,
+                                               ndb, package, type);
+    if (thd->is_fatal_error)
+      return true; // E.g. ER_STACK_OVERRUN_NEED_MORE raised
+  }
+
+  // Now go with the general case
+  Lex_ident_db_normalized resolved_db;
+  if (thd->variables.path.find_package_spec_type(thd, &resolved_db,
+                                                 package, type))
+    return true; // An internal error
+  if (!resolved_db.str)
+  {
+    raise_unknown_data_type(package, type);
+    return true; // 2-step package spec was not found
+  }
+  return get_typedef_package_spec_or_error(thd, tdef,
+                                           Lex_ident_sys(resolved_db.str,
+                                                         resolved_db.length),
+                                           package, type);
+}
+
+
+/*
+  Get a 3-step qualified TYPE defines in a PACKAGE
+
+  @param OUT tdef - The pointer to the TYPE definition
+  @param db       - The database name
+  @param package  - The package name
+  @param type     - The data type name
+
+  @retval false   - The database "db" with the package "package"
+                    with the data type "type" was found,
+                    and tdef was set to the pointer of the found type.
+  @retval true    - The data type was not found, or some error happened
+                    during type resolution.
+*/
+bool sp_head::get_typedef_package_spec_or_error(THD *thd,
+                                            const sp_type_def **tdef,
+                                            const Lex_ident_sys_st &db,
+                                            const Lex_ident_sys_st &package,
+                                            const Lex_ident_sys_st &type)
+{
+  DBUG_ASSERT(!db.is_null());
+  DBUG_ASSERT(!package.is_null());
+  DBUG_ASSERT(!type.is_null());
+
+  Lex_ident_db_normalized dbn= thd->to_ident_db_normalized_with_error(db);
+  if (!dbn.str)
+    return true;
+
+  /*
+    Catch a special case first: a reference to the current package spec.
+    Note, cast to Lex_ident_routine is safe below because m_name gets
+    to sp_head after Lex_ident_routine::check_name_with_error().
+  */
+  if (m_handler == &sp_handler_package_spec &&
+      dbn.streq(m_db) &&
+      Lex_ident_routine(m_name).streq(package))
+  {
+    /*
+      The data type db1.pkg1.type1 refers the current package specifications
+      for the packge pkg1:
+        USE db1;
+        CREATE PACKAGE pkg1 AS
+          TYPE rec0_t IS RECORD (a INT, b VARCHAR(32));
+          TYPE assoc0_t IS TABLE OF db1.pkg1.rec0_t INDEX BY INTEGER;
+        END;
+      Avoid a recursive find_package_spec_type().
+    */
+    sp_package *spec= get_package();
+    DBUG_ASSERT(spec);
+    if (!(tdef[0]= spec->find_type_def(type)))
+    {
+      raise_unknown_data_type(dbn, package, type);
+      return true;
+    }
+    return false;
+  }
+
+  /*
+    Another special case: a reference to the current package specification
+    from a package routine parameter or a package function RETURN:
+      CREATE PACKAGE p2 AS
+        TYPE r IS RECORD(x INT);
+        PROCEDURE q(v test.p2.r);  -- here
+        FUNCTION f RETURN test.p2.r; -- here
+      END;
+  */
+  if ((m_handler == &sp_handler_package_function ||
+       m_handler == &sp_handler_package_procedure))
+  {
+    DBUG_ASSERT(m_parent);
+    if (m_parent->m_handler == &sp_handler_package_spec &&
+        dbn.streq(m_parent->m_db) &&
+        Lex_ident_routine(m_parent->m_name).streq(package))
+    {
+      if (!(tdef[0]= m_parent->find_type_def(type)))
+      {
+        raise_unknown_data_type(package, type);
+        return true;
+      }
+      return false;
+    }
+  }
+
+  sp_package *spec= Sp_handler::find_package_spec(thd, dbn, package);
+  if (!spec)
+  {
+    raise_unknown_data_type(dbn, package, type);
+    return true; // 3-step package spec was not found
+  }
+  return get_typedef_package_spec_or_error(thd, tdef, spec, dbn, package, type);
 }

@@ -1,7 +1,7 @@
 /*****************************************************************************
 
 Copyright (c) 1995, 2017, Oracle and/or its affiliates. All Rights Reserved.
-Copyright (c) 2014, 2022, MariaDB Corporation.
+Copyright (c) 2014, 2023, MariaDB Corporation.
 
 This program is free software; you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
@@ -36,7 +36,6 @@ Created 12/9/1995 Heikki Tuuri
 #include "log0recv.h"
 #include "fil0fil.h"
 #include "dict0stats_bg.h"
-#include "btr0defragment.h"
 #include "srv0srv.h"
 #include "srv0start.h"
 #include "trx0sys.h"
@@ -46,6 +45,11 @@ Created 12/9/1995 Heikki Tuuri
 #include "buf0dump.h"
 #include "log0sync.h"
 #include "log.h"
+#include "tpool.h"
+#include "backup_innodb.h"
+#ifdef __linux__
+# include <fcntl.h> /* fallocate(2) */
+#endif
 
 /*
 General philosophy of InnoDB redo-logs:
@@ -54,974 +58,2268 @@ Every change to a contents of a data page must be done
 through mtr_t, and mtr_t::commit() will write log records
 to the InnoDB redo log. */
 
+alignas(CPU_LEVEL1_DCACHE_LINESIZE)
+static group_commit_lock flush_lock;
+alignas(CPU_LEVEL1_DCACHE_LINESIZE)
+static group_commit_lock write_lock;
+
 /** Redo log system */
 log_t	log_sys;
 
-/* A margin for free space in the log buffer before a log entry is catenated */
-#define LOG_BUF_WRITE_MARGIN	(4 * OS_FILE_LOG_BLOCK_SIZE)
-
 /* Margins for free space in the log buffer after a log entry is catenated */
 #define LOG_BUF_FLUSH_RATIO	2
-#define LOG_BUF_FLUSH_MARGIN	(LOG_BUF_WRITE_MARGIN		\
+#define LOG_BUF_FLUSH_MARGIN	((4 * 4096) /* cf. log_t::append_prepare() */ \
 				 + (4U << srv_page_size_shift))
 
-/** Extends the log buffer.
-@param[in]	len	requested minimum size in bytes */
-void log_buffer_extend(ulong len)
+void log_t::set_capacity() noexcept
 {
-	const size_t new_buf_size = ut_calc_align(len, srv_page_size);
-	byte* new_buf = static_cast<byte*>
-		(ut_malloc_dontdump(new_buf_size, PSI_INSTRUMENT_ME));
-	byte* new_flush_buf = static_cast<byte*>
-		(ut_malloc_dontdump(new_buf_size, PSI_INSTRUMENT_ME));
-
-	mysql_mutex_lock(&log_sys.mutex);
-
-	if (len <= srv_log_buffer_size) {
-		/* Already extended enough by the others */
-		mysql_mutex_unlock(&log_sys.mutex);
-		ut_free_dodump(new_buf, new_buf_size);
-		ut_free_dodump(new_flush_buf, new_buf_size);
-		return;
-	}
-
-	ib::warn() << "The redo log transaction size " << len <<
-		" exceeds innodb_log_buffer_size="
-		<< srv_log_buffer_size << " / 2). Trying to extend it.";
-
-	byte* old_buf = log_sys.buf;
-	byte* old_flush_buf = log_sys.flush_buf;
-	const ulong old_buf_size = srv_log_buffer_size;
-	srv_log_buffer_size = static_cast<ulong>(new_buf_size);
-	log_sys.buf = new_buf;
-	log_sys.flush_buf = new_flush_buf;
-	memcpy_aligned<OS_FILE_LOG_BLOCK_SIZE>(new_buf, old_buf,
-					       log_sys.buf_free);
-
-	log_sys.max_buf_free = new_buf_size / LOG_BUF_FLUSH_RATIO
-		- LOG_BUF_FLUSH_MARGIN;
-
-	mysql_mutex_unlock(&log_sys.mutex);
-
-	ut_free_dodump(old_buf, old_buf_size);
-	ut_free_dodump(old_flush_buf, old_buf_size);
-
-	ib::info() << "innodb_log_buffer_size was extended to "
-		<< new_buf_size << ".";
-}
-
-/** Calculate the recommended highest values for lsn - last_checkpoint_lsn
-and lsn - buf_pool.get_oldest_modification().
-@param[in]	file_size	requested innodb_log_file_size
-@retval true on success
-@retval false if the smallest log group is too small to
-accommodate the number of OS threads in the database server */
-bool
-log_set_capacity(ulonglong file_size)
-{
+	ut_ad(log_sys.latch_have_wr());
 	/* Margin for the free space in the smallest log, before a new query
 	step which modifies the database, is started */
-	const size_t LOG_CHECKPOINT_FREE_PER_THREAD = 4U
-						      << srv_page_size_shift;
-	const size_t LOG_CHECKPOINT_EXTRA_FREE = 8U << srv_page_size_shift;
 
-	lsn_t		margin;
-	ulint		free;
-
-	lsn_t smallest_capacity = file_size - LOG_FILE_HDR_SIZE;
+	lsn_t smallest_capacity = srv_log_file_size - log_t::START_OFFSET;
 	/* Add extra safety */
 	smallest_capacity -= smallest_capacity / 10;
 
-	/* For each OS thread we must reserve so much free space in the
-	smallest log group that it can accommodate the log entries produced
-	by single query steps: running out of free log space is a serious
-	system error which requires rebooting the database. */
-
-	free = LOG_CHECKPOINT_FREE_PER_THREAD * 10
-		+ LOG_CHECKPOINT_EXTRA_FREE;
-	if (free >= smallest_capacity / 2) {
-		ib::error() << "innodb_log_file_size is too small. "
-			    << INNODB_PARAMETERS_MSG;
-		return false;
-	}
-
-	margin = smallest_capacity - free;
-	margin = margin - margin / 10;	/* Add still some extra safety */
-
-	mysql_mutex_lock(&log_sys.mutex);
+	lsn_t margin = smallest_capacity - (48 << srv_page_size_shift);
+	margin -= margin / 10;	/* Add still some extra safety */
 
 	log_sys.log_capacity = smallest_capacity;
 
 	log_sys.max_modified_age_async = margin - margin / 8;
 	log_sys.max_checkpoint_age = margin;
-
-	mysql_mutex_unlock(&log_sys.mutex);
-
-	return(true);
 }
 
-/** Initialize the redo log subsystem. */
-bool log_t::create()
+void log_t::create() noexcept
 {
   ut_ad(this == &log_sys);
   ut_ad(!is_initialised());
 
-#if defined(__aarch64__)
-  mysql_mutex_init(log_sys_mutex_key, &mutex, MY_MUTEX_INIT_FAST);
-  mysql_mutex_init(
-    log_flush_order_mutex_key, &flush_order_mutex, MY_MUTEX_INIT_FAST);
-#else
-  mysql_mutex_init(log_sys_mutex_key, &mutex, nullptr);
-  mysql_mutex_init(log_flush_order_mutex_key, &flush_order_mutex, nullptr);
+  latch.init();
+  write_lsn_offset= 0;
+  /* LSN 0 and 1 are reserved; @see buf_page_t::oldest_modification_ */
+  base_lsn.store(FIRST_LSN, std::memory_order_relaxed);
+  flushed_to_disk_lsn.store(FIRST_LSN, std::memory_order_relaxed);
+  need_checkpoint.store(false, std::memory_order_relaxed);
+  write_lsn= FIRST_LSN;
+
+  ut_ad(!checkpoint_buf);
+  ut_ad(!buf);
+  ut_ad(!flush_buf);
+  ut_ad(!writer);
+
+#ifdef HAVE_PMEM
+  resize_wrap_mutex.init();
 #endif
 
-  /* Start the lsn from one log block from zero: this way every
-  log record has a non-zero start lsn, a fact which we will use */
-
-  set_lsn(LOG_START_LSN + LOG_BLOCK_HDR_SIZE);
-  set_flushed_lsn(LOG_START_LSN + LOG_BLOCK_HDR_SIZE);
-
-  ut_ad(srv_log_buffer_size >= 16 * OS_FILE_LOG_BLOCK_SIZE);
-  ut_ad(srv_log_buffer_size >= 4U << srv_page_size_shift);
-
-  buf= static_cast<byte*>(ut_malloc_dontdump(srv_log_buffer_size,
-                                             PSI_INSTRUMENT_ME));
-  if (!buf)
-    return false;
-  flush_buf= static_cast<byte*>(ut_malloc_dontdump(srv_log_buffer_size,
-                                                   PSI_INSTRUMENT_ME));
-  if (!flush_buf)
-  {
-    ut_free_dodump(buf, srv_log_buffer_size);
-    buf= nullptr;
-    return false;
-  }
-
-  TRASH_ALLOC(buf, srv_log_buffer_size);
-  TRASH_ALLOC(flush_buf, srv_log_buffer_size);
-
-  max_buf_free= srv_log_buffer_size / LOG_BUF_FLUSH_RATIO -
-    LOG_BUF_FLUSH_MARGIN;
-  set_check_flush_or_checkpoint();
-
-  n_log_ios_old= n_log_ios;
-  last_printout_time= time(NULL);
-
-  buf_next_to_write= 0;
-  last_checkpoint_lsn= write_lsn= LOG_START_LSN;
-  n_log_ios= 0;
-  n_log_ios_old= 0;
+  last_checkpoint_lsn= 0;
+  first_lsn= FIRST_LSN;
+  end_lsn= FIRST_LSN;
   log_capacity= 0;
   max_modified_age_async= 0;
   max_checkpoint_age= 0;
-  next_checkpoint_no= 0;
-  next_checkpoint_lsn= 0;
-  checkpoint_pending= false;
 
-  log_block_init(buf, LOG_START_LSN);
-  log_block_set_first_rec_group(buf, LOG_BLOCK_HDR_SIZE);
-
-  buf_free= LOG_BLOCK_HDR_SIZE;
-  checkpoint_buf= static_cast<byte*>
-    (aligned_malloc(OS_FILE_LOG_BLOCK_SIZE, OS_FILE_LOG_BLOCK_SIZE));
-  m_initialised= true;
-  return true;
-}
-
-file_os_io::file_os_io(file_os_io &&rhs) : m_fd(rhs.m_fd)
-{
-  rhs.m_fd= OS_FILE_CLOSED;
-}
-
-file_os_io &file_os_io::operator=(file_os_io &&rhs)
-{
-  std::swap(m_fd, rhs.m_fd);
-  return *this;
-}
-
-file_os_io::~file_os_io() noexcept
-{
-  if (is_opened())
-    close();
-}
-
-dberr_t file_os_io::open(const char *path, bool read_only) noexcept
-{
-  ut_ad(!is_opened());
-
-  bool success;
-  auto tmp_fd= os_file_create(
-      innodb_log_file_key, path, OS_FILE_OPEN | OS_FILE_ON_ERROR_NO_EXIT,
-      OS_LOG_FILE, read_only, &success);
-  if (!success)
-    return DB_ERROR;
-
-  m_durable_writes= srv_file_flush_method == SRV_O_DSYNC;
-  m_fd= tmp_fd;
-  return success ? DB_SUCCESS : DB_ERROR;
-}
-
-dberr_t file_os_io::rename(const char *old_path, const char *new_path) noexcept
-{
-  return os_file_rename(innodb_log_file_key, old_path, new_path) ? DB_SUCCESS
-                                                                 : DB_ERROR;
-}
-
-dberr_t file_os_io::close() noexcept
-{
-  if (!os_file_close(m_fd))
-    return DB_ERROR;
-
-  m_fd= OS_FILE_CLOSED;
-  return DB_SUCCESS;
-}
-
-__attribute__((warn_unused_result))
-dberr_t file_os_io::read(os_offset_t offset, span<byte> buf) noexcept
-{
-  return os_file_read(IORequestRead, m_fd, buf.data(), offset, buf.size(),
-                      nullptr);
-}
-
-dberr_t file_os_io::write(const char *path, os_offset_t offset,
-                          span<const byte> buf) noexcept
-{
-  return os_file_write(IORequestWrite, path, m_fd, buf.data(), offset,
-                       buf.size());
-}
-
-dberr_t file_os_io::flush() noexcept
-{
-  return os_file_flush(m_fd) ? DB_SUCCESS : DB_ERROR;
-}
-
-dberr_t log_file_t::open(bool read_only) noexcept
-{
-  ut_a(!is_opened());
-
-  auto ptr= std::unique_ptr<file_io>(new file_os_io);
-
-  if (dberr_t err= ptr->open(m_path.c_str(), read_only))
-    return err;
-
-  m_file= std::move(ptr);
-  return DB_SUCCESS;
-}
-
-bool log_file_t::is_opened() const noexcept
-{
-  return static_cast<bool>(m_file);
-}
-
-dberr_t log_file_t::rename(std::string new_path) noexcept
-{
-  if (dberr_t err= m_file->rename(m_path.c_str(), new_path.c_str()))
-    return err;
-
-  m_path = std::move(new_path);
-  return DB_SUCCESS;
+  ut_ad(is_initialised());
 }
 
 dberr_t log_file_t::close() noexcept
 {
   ut_a(is_opened());
 
-  if (dberr_t err= m_file->close())
-    return err;
+  if (!os_file_close_func(m_file))
+    return DB_ERROR;
 
-  m_file.reset();
+  m_file= OS_FILE_CLOSED;
   return DB_SUCCESS;
 }
-
 
 __attribute__((warn_unused_result))
 dberr_t log_file_t::read(os_offset_t offset, span<byte> buf) noexcept
 {
   ut_ad(is_opened());
-  return m_file->read(offset, buf);
-}
+  byte *data= buf.data();
+  size_t size= buf.size();
+  ut_ad(size);
+  ssize_t s;
 
-bool log_file_t::writes_are_durable() const noexcept
-{
-  return m_file->writes_are_durable();
-}
-
-dberr_t log_file_t::write(os_offset_t offset, span<const byte> buf) noexcept
-{
-  ut_ad(is_opened());
-  return m_file->write(m_path.c_str(), offset, buf);
-}
-
-dberr_t log_file_t::flush() noexcept
-{
-  ut_ad(is_opened());
-  return m_file->flush();
-}
-
-void log_t::file::open_file(std::string path)
-{
-  fd= log_file_t(std::move(path));
-  if (const dberr_t err= fd.open(srv_read_only_mode))
-    ib::fatal() << "open(" << fd.get_path() << ") returned " << err;
-}
-
-/** Update the log block checksum. */
-static void log_block_store_checksum(byte* block)
-{
-  log_block_set_checksum(block, log_block_calc_checksum_crc32(block));
-}
-
-void log_t::file::write_header_durable(lsn_t lsn)
-{
-  ut_ad(lsn % OS_FILE_LOG_BLOCK_SIZE == 0);
-  ut_ad(!recv_no_log_write);
-  ut_ad(log_sys.log.format == log_t::FORMAT_10_5 ||
-        log_sys.log.format == log_t::FORMAT_ENC_10_5);
-
-  byte *buf= log_sys.checkpoint_buf;
-  memset_aligned<OS_FILE_LOG_BLOCK_SIZE>(buf, 0, OS_FILE_LOG_BLOCK_SIZE);
-
-  mach_write_to_4(buf + LOG_HEADER_FORMAT, log_sys.log.format);
-  mach_write_to_4(buf + LOG_HEADER_SUBFORMAT, log_sys.log.subformat);
-  mach_write_to_8(buf + LOG_HEADER_START_LSN, lsn);
-  strcpy(reinterpret_cast<char*>(buf) + LOG_HEADER_CREATOR,
-         LOG_HEADER_CREATOR_CURRENT);
-  ut_ad(LOG_HEADER_CREATOR_END - LOG_HEADER_CREATOR >=
-        sizeof LOG_HEADER_CREATOR_CURRENT);
-  log_block_store_checksum(buf);
-
-  DBUG_PRINT("ib_log", ("write " LSN_PF, lsn));
-
-  log_sys.log.write(0, {buf, OS_FILE_LOG_BLOCK_SIZE});
-  if (!log_sys.log.writes_are_durable())
-    log_sys.log.flush();
-}
-
-void log_t::file::write(os_offset_t offset, span<byte> buf)
-{
-  srv_stats.os_log_pending_writes.inc();
-  if (const dberr_t err= fd.write(offset, buf))
-    ib::fatal() << "write(" << fd.get_path() << ") returned " << err
-                << ". Operating system error number "
-                << IF_WIN(GetLastError(), errno) << ".";
-  srv_stats.os_log_pending_writes.dec();
-  srv_stats.os_log_written.add(buf.size());
-  srv_stats.log_writes.inc();
-  log_sys.n_log_ios++;
-}
-
-void log_t::file::flush()
-{
-  log_sys.pending_flushes.fetch_add(1, std::memory_order_acquire);
-  if (const dberr_t err= fd.flush())
-    ib::fatal() << "flush(" << fd.get_path() << ") returned " << err;
-  log_sys.pending_flushes.fetch_sub(1, std::memory_order_release);
-  log_sys.flushes.fetch_add(1, std::memory_order_release);
-}
-
-void log_t::file::close_file()
-{
-  if (fd.is_opened())
+  for (;;)
   {
-    if (const dberr_t err= fd.close())
-      ib::fatal() << "close(" << fd.get_path() << ") returned " << err;
+    s= IF_WIN(tpool::pread(m_file, data, size, offset),
+              pread(m_file, data, size, offset));
+    if (UNIV_UNLIKELY(s <= 0))
+      break;
+    size-= size_t(s);
+    if (!size)
+      return DB_SUCCESS;
+    offset+= s;
+    data+= s;
+    ut_a(size < buf.size());
   }
-  fd.free();                                    // Free path
+
+  sql_print_error("InnoDB: pread(log) returned %zd,"
+                  " operating system error %u",
+                  s, unsigned(IF_WIN(GetLastError(), errno)));
+  return DB_IO_ERROR;
 }
 
-/** Initialize the redo log. */
-void log_t::file::create()
+void log_file_t::write(os_offset_t offset, span<const byte> buf) noexcept
 {
-  ut_ad(this == &log_sys.log);
-  ut_ad(log_sys.is_initialised());
+  ut_ad(is_opened());
+  const byte *data= buf.data();
+  size_t size= buf.size();
+  ut_ad(size);
+  ssize_t s;
 
-  format= srv_encrypt_log ? log_t::FORMAT_ENC_10_5 : log_t::FORMAT_10_5;
-  subformat= 2;
-  file_size= srv_log_file_size;
-  lsn= LOG_START_LSN;
-  lsn_offset= LOG_FILE_HDR_SIZE;
+  for (;;)
+  {
+    s= IF_WIN(tpool::pwrite(m_file, data, size, offset),
+              pwrite(m_file, data, size, offset));
+    if (UNIV_UNLIKELY(s <= 0))
+      break;
+    ut_ad(size >= size_t(s));
+    size-= size_t(s);
+    if (!size)
+      return;
+    offset+= s;
+    data+= s;
+    /* Out-of-bounds buffer access should make pwrite(2) report EFAULT */
+    ut_ad(offset + size < buf.size());
+  }
+
+  sql_print_error("[FATAL] InnoDB: pwrite(log) returned %zd,"
+                  " operating system error %u",
+                  s, unsigned(IF_WIN(GetLastError(), errno)));
+  abort();
 }
 
-/******************************************************//**
-Writes a buffer to a log file. */
-static
-void
-log_write_buf(
-	byte*		buf,		/*!< in: buffer */
-	ulint		len,		/*!< in: buffer len; must be divisible
-					by OS_FILE_LOG_BLOCK_SIZE */
-#ifdef UNIV_DEBUG
-	ulint		pad_len,	/*!< in: pad len in the buffer len */
-#endif /* UNIV_DEBUG */
-	lsn_t		start_lsn,	/*!< in: start lsn of the buffer; must
-					be divisible by
-					OS_FILE_LOG_BLOCK_SIZE */
-	ulint		new_data_offset)/*!< in: start offset of new data in
-					buf: this parameter is used to decide
-					if we have to write a new log file
-					header */
+# ifdef HAVE_PMEM
+#  include "cache.h"
+# endif
+
+/** Attempt to memory map a file.
+@param file        log file handle
+@param size        file size
+@param access      how to access the file
+@return pointer to memory mapping
+@retval MAP_FAILED  if the memory cannot be mapped */
+static void *log_mmap(os_file_t file,
+# ifdef HAVE_PMEM
+                      bool &is_pmem, /*!< whether the file is on pmem */
+# endif
+                      os_offset_t size, log_t::log_access access) noexcept
 {
-	ulint		write_len;
-	lsn_t		next_offset;
-	ulint		i;
-
-	ut_ad(log_write_lock_own());
-	ut_ad(!recv_no_log_write);
-	ut_a(len % OS_FILE_LOG_BLOCK_SIZE == 0);
-	ut_a(start_lsn % OS_FILE_LOG_BLOCK_SIZE == 0);
-
-loop:
-	if (len == 0) {
-
-		return;
-	}
-
-	next_offset = log_sys.log.calc_lsn_offset(start_lsn);
-
-	if ((next_offset % log_sys.log.file_size) + len
-	    > log_sys.log.file_size) {
-		/* if the above condition holds, then the below expression
-		is < len which is ulint, so the typecast is ok */
-		write_len = ulint(log_sys.log.file_size
-				  - (next_offset % log_sys.log.file_size));
-	} else {
-		write_len = len;
-	}
-
-	DBUG_PRINT("ib_log",
-		   ("write " LSN_PF " to " LSN_PF
-		    ": len " ULINTPF
-		    " blocks " ULINTPF ".." ULINTPF,
-		    start_lsn, next_offset,
-		    write_len,
-		    log_block_get_hdr_no(buf),
-		    log_block_get_hdr_no(
-			    buf + write_len
-			    - OS_FILE_LOG_BLOCK_SIZE)));
-
-	ut_ad(pad_len >= len
-	      || log_block_get_hdr_no(buf)
-		 == log_block_convert_lsn_to_no(start_lsn));
-
-	/* Calculate the checksums for each log block and write them to
-	the trailer fields of the log blocks */
-
-	for (i = 0; i < write_len / OS_FILE_LOG_BLOCK_SIZE; i++) {
-#ifdef UNIV_DEBUG
-		ulint hdr_no_2 = log_block_get_hdr_no(buf) + i;
-		DBUG_EXECUTE_IF("innodb_small_log_block_no_limit",
-				hdr_no_2 = ((hdr_no_2 - 1) & 0xFUL) + 1;);
+#if SIZEOF_SIZE_T < 8
+  if (size != os_offset_t(size_t(size)))
+    return MAP_FAILED;
 #endif
-		ut_ad(pad_len >= len
-			|| i * OS_FILE_LOG_BLOCK_SIZE >= len - pad_len
-			|| log_block_get_hdr_no(buf + i * OS_FILE_LOG_BLOCK_SIZE) == hdr_no_2);
-		log_block_store_checksum(buf + i * OS_FILE_LOG_BLOCK_SIZE);
-	}
+#ifndef HAVE_PMEM
+  if (!log_sys.log_mmap)
+    /* If support for persistent memory (Linux: mount -o dax) is enabled,
+    we always attempt to open a MAP_SYNC memory mapping to the log.
+    This mapping will be read-only during crash recovery, and read-write
+    during normal operation.
 
-	log_sys.log.write(next_offset, {buf, write_len});
+    A regular read-only memory mapping may be attempted if
+    innodb_log_file_mmap=ON. This may benefit mariadb-backup
+    and crash recovery. */
+    return MAP_FAILED;
+#endif
 
-	if (write_len < len) {
-		start_lsn += write_len;
-		len -= write_len;
-		buf += write_len;
-		goto loop;
-	}
+  /* For now, InnoDB does not support memory-mapped writes to
+  a regular log file.
+
+  If PMEM is supported, the initially attempted memory mapping may
+  be read-write, but the fallback will be read-only.
+
+  The mapping will always be read-only if innodb_read_only=ON or
+  if mariadb-backup is running in any other mode than --prepare --export. */
+  ut_ad(access == log_t::READ_ONLY ||
+        (!srv_read_only_mode && srv_operation < SRV_OPERATION_BACKUP));
+
+#ifdef _WIN32
+  if (access < log_t::READ_ONLY);
+  else if (HANDLE h=
+           CreateFileMappingA(file, nullptr, PAGE_READONLY,
+                              DWORD(size >> 32), DWORD(size), nullptr))
+  {
+    if (h != INVALID_HANDLE_VALUE)
+    {
+      void *ptr= MapViewOfFileEx(h, FILE_MAP_READ, 0, 0, size, nullptr);
+      CloseHandle(h);
+      if (ptr)
+        return ptr;
+    }
+  }
+  return MAP_FAILED;
+#else
+  int flags=
+# ifdef HAVE_PMEM
+    MAP_SHARED_VALIDATE | MAP_SYNC,
+# else
+    MAP_SHARED,
+# endif
+    prot= PROT_READ;
+
+# ifdef HAVE_PMEM
+  if (access < log_t::READ_ONLY)
+    prot= PROT_READ | PROT_WRITE;
+
+#  ifdef __linux__ /* On Linux, we pretend that /dev/shm is PMEM */
+remap:
+#  endif
+# else
+  if (access < log_t::READ_ONLY)
+    return MAP_FAILED;
+# endif
+
+  void *ptr= my_mmap(0, size_t(size), prot, flags, file, 0);
+
+#  ifdef HAVE_PMEM
+  is_pmem= ptr != MAP_FAILED;
+#  endif
+
+  if (ptr != MAP_FAILED)
+    return ptr;
+
+#  ifdef HAVE_PMEM
+#   ifdef __linux__ /* On Linux, we pretend that /dev/shm is PMEM */
+  if (flags != MAP_SHARED && srv_operation < SRV_OPERATION_BACKUP)
+  {
+    flags= MAP_SHARED;
+    struct stat st;
+    if (!fstat(file, &st))
+    {
+      const auto st_dev= st.st_dev;
+      if (!stat("/dev/shm", &st))
+      {
+        is_pmem= st.st_dev == st_dev;
+        if (is_pmem)
+          goto remap;
+      }
+    }
+  }
+#   endif /* __linux__ */
+  if (access == log_t::READ_ONLY && log_sys.log_mmap)
+    ptr= my_mmap(0, size_t(size), PROT_READ, MAP_SHARED, file, 0);
+#  endif /* HAVE_PMEM */
+  return ptr;
+# endif
 }
 
-/** Flush the recently written changes to the log file.*/
-static void log_write_flush_to_disk_low(lsn_t lsn)
+#if defined __linux__ || defined _WIN32
+/** Display a message about opening the log */
+ATTRIBUTE_COLD static void log_file_message() noexcept
 {
-  if (!log_sys.log.writes_are_durable())
-    log_sys.log.flush();
-  ut_a(lsn >= log_sys.get_flushed_lsn());
-  log_sys.set_flushed_lsn(lsn);
+  sql_print_information("InnoDB: %s (block size=%u bytes)",
+                        log_sys.log_mmap
+                        ? (log_sys.log_buffered
+                           ? "Memory-mapped log"
+                           : "Memory-mapped unbuffered log")
+                        :
+                        log_sys.log_buffered
+                        ? "Buffered log writes"
+                        : "File system buffers for log disabled",
+                        log_sys.write_size);
+}
+#else
+static inline void log_file_message() noexcept {}
+#endif
+
+bool log_t::attach(log_file_t file, os_offset_t size,
+                   log_t::log_access access) noexcept
+{
+  ut_ad(file.is_opened());
+  ut_ad(!log.is_opened() ||
+        (log.m_file == file.m_file && (archive || recv_sys.was_archive)));
+  ut_ad(archive || !resize_log.is_opened());
+  ut_ad(archive || !buf);
+  ut_ad(archive || !resize_buf);
+  ut_ad(archive || !flush_buf);
+  ut_ad(archive || !resize_flush_buf);
+  ut_ad(!size || size >= START_OFFSET + SIZE_OF_FILE_CHECKPOINT);
+  ut_ad(!writer);
+
+  file_size= size; /* for HAVE_PMEM, clear_mmap() will assign buf_size later */
+
+  if (size)
+  {
+# ifdef HAVE_PMEM
+    bool is_pmem;
+    void *ptr= ::log_mmap(file.m_file, is_pmem, size, access);
+# else
+    void *ptr= ::log_mmap(file.m_file, size, access);
+# endif
+    if (ptr != MAP_FAILED)
+    {
+      if (archive)
+        log= file;
+      else
+        file.close();
+# ifdef HAVE_PMEM
+      this->is_pmem= is_pmem;
+      if (is_pmem)
+      {
+        log_buffered= false;
+        log_maybe_unbuffered= true;
+      }
+# endif
+      IF_WIN(,mprotect(ptr, size_t(size), PROT_READ));
+      buf= static_cast<byte*>(ptr);
+      writer_update(false);
+# ifdef HAVE_PMEM
+      if (is_pmem)
+        goto func_exit_no_message;
+# endif
+      goto func_exit;
+    }
+
+    if (buf)
+    {
+      ut_ad(archive);
+      log= file;
+      log_mmap= false;
+      goto func_exit_no_message;
+    }
+  }
+  else
+    ut_ad(!archive);
+
+  log= file;
+  log_mmap= false;
+  buf= static_cast<byte*>(ut_malloc_dontdump(buf_size, PSI_INSTRUMENT_ME));
+  if (!buf)
+  {
+  alloc_fail:
+    base_lsn.store(0, std::memory_order_relaxed);
+    sql_print_error("InnoDB: Cannot allocate memory;"
+                    " too large innodb_log_buffer_size?");
+    return false;
+  }
+  flush_buf= static_cast<byte*>(ut_malloc_dontdump(buf_size,
+                                                   PSI_INSTRUMENT_ME));
+  if (!flush_buf)
+  {
+  alloc_fail2:
+    ut_free_dodump(buf, buf_size);
+    buf= nullptr;
+    goto alloc_fail;
+  }
+
+  ut_ad(ut_is_2pow(write_size));
+  ut_ad(write_size >= 512);
+  ut_ad(write_size <= 4096);
+  checkpoint_buf= static_cast<byte*>(aligned_malloc(write_size, write_size));
+  if (!checkpoint_buf)
+  {
+  alloc_fail3:
+    ut_free_dodump(flush_buf, buf_size);
+    flush_buf= nullptr;
+    goto alloc_fail2;
+  }
+
+  TRASH_ALLOC(buf, buf_size);
+  TRASH_ALLOC(flush_buf, buf_size);
+  memset_aligned<512>(checkpoint_buf, 0, write_size);
+  if (archive)
+  {
+    const size_t offset=
+      std::min(size_t(START_OFFSET - 8), size_t(next_checkpoint_no * 8));
+    const size_t bs{write_size}, bs_1{bs - 1}, tail{offset & bs_1};
+    if (!tail);
+    else if (file.read(offset & ~bs_1, {checkpoint_buf, bs}) != DB_SUCCESS)
+    {
+      aligned_free(checkpoint_buf);
+      checkpoint_buf= nullptr;
+      goto alloc_fail3;
+    }
+    else
+      /* Clear any garbage that may have been left behind by a crash
+      during write_checkpoint() or set_archive(). See also clear_mmap(). */
+      memset(checkpoint_buf + tail, 0, bs - tail);
+  }
+
+ func_exit:
+  log_file_message();
+ func_exit_no_message:
+  writer_update(false);
+  return true;
 }
 
-/** Swap log buffers, and copy the content of last block
-from old buf to the head of the new buf. Thus, buf_free and
-buf_next_to_write would be changed accordingly */
-static inline
-void
-log_buffer_switch()
+/** Write a log file header.
+@param buf        log header buffer
+@param lsn        log sequence number corresponding to log_sys.START_OFFSET
+@param encrypted  whether the log is encrypted */
+void log_t::header_write(byte *buf, lsn_t lsn, bool encrypted) noexcept
 {
-	mysql_mutex_assert_owner(&log_sys.mutex);
-	ut_ad(log_write_lock_own());
+  mach_write_to_4(my_assume_aligned<4>(buf) + LOG_HEADER_FORMAT,
+                  log_sys.format);
+  mach_write_to_8(my_assume_aligned<8>(buf + LOG_HEADER_START_LSN), lsn);
 
-	size_t		area_end = ut_calc_align<size_t>(
-		log_sys.buf_free, OS_FILE_LOG_BLOCK_SIZE);
+#if defined __GNUC__ && __GNUC__ > 7
+# pragma GCC diagnostic push
+# pragma GCC diagnostic ignored "-Wstringop-truncation"
+#endif
+  strncpy(reinterpret_cast<char*>(buf) + LOG_HEADER_CREATOR,
+          "MariaDB " PACKAGE_VERSION,
+          LOG_HEADER_CREATOR_END - LOG_HEADER_CREATOR);
+#if defined __GNUC__ && __GNUC__ > 7
+# pragma GCC diagnostic pop
+#endif
 
-	/* Copy the last block to new buf */
-	memcpy_aligned<OS_FILE_LOG_BLOCK_SIZE>(
-		log_sys.flush_buf,
-		log_sys.buf + area_end - OS_FILE_LOG_BLOCK_SIZE,
-		OS_FILE_LOG_BLOCK_SIZE);
+  if (encrypted)
+    log_crypt_write_header(buf + LOG_HEADER_CREATOR_END, false);
+  mach_write_to_4(my_assume_aligned<4>(508 + buf), my_crc32c(0, buf, 508));
+}
 
-	std::swap(log_sys.buf, log_sys.flush_buf);
+void log_t::create(lsn_t lsn) noexcept
+{
+  ut_ad(latch_have_wr());
+  ut_ad(!recv_no_log_write);
+  ut_ad(is_latest());
+  ut_ad(this == &log_sys);
 
-	log_sys.buf_free %= OS_FILE_LOG_BLOCK_SIZE;
-	log_sys.buf_next_to_write = log_sys.buf_free;
+  next_checkpoint_no= uint16_t(4 * is_encrypted());
+  write_lsn_offset= 0;
+  base_lsn.store(lsn, std::memory_order_relaxed);
+  flushed_to_disk_lsn.store(lsn, std::memory_order_relaxed);
+  first_lsn= lsn;
+  end_lsn= lsn;
+  write_lsn= lsn;
+  if (!archived_lsn)
+    archived_lsn= lsn;
+
+  last_checkpoint_lsn= lsn;
+
+  DBUG_PRINT("ib_log", ("write header " LSN_PF, lsn));
+
+#ifdef HAVE_PMEM
+  if (is_mmap())
+  {
+    ut_ad(is_mmap_writeable());
+    ut_ad(is_opened() == archive);
+    mprotect(buf, size_t(file_size), PROT_READ | PROT_WRITE);
+    if (archive)
+      goto create_archive_header;
+    memset_aligned<4096>(buf, 0, 4096);
+    header_write(buf, lsn, is_encrypted());
+    pmem_persist(buf, 512);
+  }
+  else
+#endif
+  {
+    ut_ad(!is_mmap());
+    memset_aligned<4096>(flush_buf, 0, buf_size);
+    memset_aligned<4096>(buf, 0, buf_size);
+    if (!archive)
+    {
+      header_write(buf, lsn, is_encrypted());
+      log.write(0, {buf, 4096});
+      memset_aligned<512>(buf, 0, 512);
+    }
+    else
+#ifdef HAVE_PMEM
+    create_archive_header:
+#endif
+      if (is_encrypted())
+        log_crypt_write_header(buf, true);
+  }
+}
+
+ATTRIBUTE_COLD ATTRIBUTE_NORETURN
+static void log_close_failed(dberr_t err) noexcept
+{
+  ib::fatal() << "closing log failed: " << err;
+}
+
+void log_t::close_file(bool really_close) noexcept
+{
+  if (is_mmap())
+  {
+    ut_ad(!checkpoint_buf);
+    ut_ad(!flush_buf);
+    if (buf)
+    {
+      my_munmap(buf, size_t(file_size));
+      buf= nullptr;
+    }
+  }
+  else
+  {
+    ut_ad(!buf == !flush_buf);
+    ut_ad(!buf == !checkpoint_buf);
+    if (buf)
+    {
+      ut_free_dodump(buf, buf_size);
+      buf= nullptr;
+      ut_free_dodump(flush_buf, buf_size);
+      flush_buf= nullptr;
+    }
+    aligned_free(checkpoint_buf);
+    checkpoint_buf= nullptr;
+  }
+
+  writer= nullptr;
+
+  if (really_close)
+    if (is_opened())
+      if (const dberr_t err= log.close())
+        log_close_failed(err);
+}
+
+/** @return the current log sequence number (may be stale) */
+lsn_t log_get_lsn() noexcept
+{
+  log_sys.latch.wr_lock();
+  lsn_t lsn= log_sys.get_lsn();
+  log_sys.latch.wr_unlock();
+  return lsn;
+}
+
+/** Acquire all latches that protect the log. */
+static void log_resize_acquire() noexcept
+{
+#ifdef HAVE_PMEM
+  if (!log_sys.is_mmap())
+#endif
+  {
+    while (flush_lock.acquire(log_get_lsn() + 1, nullptr) !=
+           group_commit_lock::ACQUIRED);
+    while (write_lock.acquire(log_get_lsn() + 1, nullptr) !=
+           group_commit_lock::ACQUIRED);
+  }
+
+  log_sys.latch.wr_lock();
+}
+
+/** Release the latches that protect the log. */
+void log_resize_release() noexcept
+{
+  log_sys.latch.wr_unlock();
+#ifdef HAVE_PMEM
+  if (!log_sys.is_mmap())
+#endif
+  {
+    lsn_t lsn1= write_lock.release(write_lock.value());
+    lsn_t lsn2= flush_lock.release(flush_lock.value());
+    if (lsn1 || lsn2)
+      log_write_up_to(std::max(lsn1, lsn2), true, nullptr);
+  }
+}
+
+#if defined __linux__ || defined _WIN32
+/** Try to enable or disable file system caching (update log_buffered) */
+void log_t::set_buffered(bool buffered) noexcept
+{
+  if (!log_maybe_unbuffered ||
+#ifdef HAVE_PMEM
+      is_mmap() ||
+#endif
+      recv_sys.rpo ||
+      high_level_read_only)
+    return;
+  log_resize_acquire();
+  if (bool(log_buffered) != buffered &&
+      !resize_in_progress() && is_opened() && !resize_log.is_opened() &&
+      !innodb_backup_log_tracking())
+  {
+    if (const dberr_t err= log.close())
+      log_close_failed(err);
+    log_buffered= buffered;
+    bool success;
+    log.m_file= os_file_create_func(get_path().c_str(),
+                                    OS_FILE_OPEN, OS_LOG_FILE,
+                                    false, &success);
+    ut_a(log.m_file != OS_FILE_CLOSED);
+    log_file_message();
+  }
+  log_resize_release();
+}
+#endif
+
+/** Try to enable or disable durable writes (update log_write_through) */
+void log_t::set_write_through(bool write_through)
+{
+  if (is_mmap() || high_level_read_only || recv_sys.rpo)
+    return;
+  log_resize_acquire();
+  if (bool(log_write_through) != write_through &&
+      !resize_in_progress() && is_opened() && !resize_log.is_opened() &&
+      !innodb_backup_log_tracking())
+  {
+    os_file_close_func(log.m_file);
+    log= OS_FILE_CLOSED;
+    log_write_through= write_through;
+    bool success;
+    log.m_file= os_file_create_func(get_path().c_str(),
+                                    OS_FILE_OPEN, OS_LOG_FILE,
+                                    false, &success);
+    ut_a(log.is_opened());
+    sql_print_information(log_write_through
+                          ? "InnoDB: Log writes write through"
+                          : "InnoDB: Log writes may be cached");
+  }
+  log_resize_release();
+}
+
+/** Rewrite the log file header in set_archive()
+@param old_first_lsn  the old first_lsn if setting archive=true, else 0 */
+void log_t::header_rewrite(lsn_t old_first_lsn) noexcept
+{
+  ut_ad(!resize_buf);
+  ut_ad(this->archive == !old_first_lsn);
+
+  /* We will rewrite the log file header while the file
+  name is not ib_logfile0. That is, the archived log file
+  recovery will accept both the circular and the archived
+  format for the last file. */
+  sql_print_information("InnoDB: setting innodb_log_archive=%u"
+                        " at innodb_log_recovery_start=" LSN_PF,
+                        !!old_first_lsn, end_lsn);
+
+  byte* c= checkpoint_buf;
+  ut_ad(end_lsn >= first_lsn);
+  ut_ad(get_lsn() >= write_lsn);
+  ut_ad(is_mmap_writeable() || write_lsn >= end_lsn);
+  ut_ad(!old_first_lsn || end_lsn <= first_lsn + ~0U);
+  ut_ad(format == (is_encrypted() ? FORMAT_ENC_11 : FORMAT_10_8));
+#ifdef HAVE_PMEM
+  if (!c)
+  {
+    ut_ad(is_mmap());
+    ut_ad(is_mmap_writeable());
+    if (!old_first_lsn)
+    {
+      memset_aligned<512>(buf + 512, 0, START_OFFSET - 512);
+      c= buf + CHECKPOINT_1;
+      mach_write_to_8(my_assume_aligned<8>(c), last_checkpoint_lsn);
+      mach_write_to_8(my_assume_aligned<8>(c + 8), end_lsn);
+      mach_write_to_4(my_assume_aligned<4>(c + 60), my_crc32c(0, c, 60));
+      pmem_persist(buf + 512, START_OFFSET - 512);
+      memset_aligned<512>(buf, 0, 512);
+      header_write(buf, first_lsn, is_encrypted());
+      memset_aligned<512>(buf + 512, 0, CHECKPOINT_1 - 512);
+      pmem_persist(buf, CHECKPOINT_1);
+    }
+    else
+    {
+      if (old_first_lsn != first_lsn)
+      {
+        /*
+          Ensure that recovery will correctly detect the end of log
+          and not mistake some old innodb_log_archive=OFF garbage
+          between the current position and the end for valid records.
+        */
+        const size_t offset{get_lsn() - first_lsn + START_OFFSET};
+        ut_ad(offset <= file_size);
+        if (const size_t size{file_size - offset})
+        {
+          byte *const b{buf + offset};
+          memset(b, 0, size);
+          /*
+            This must be made durable before writing the header.
+            See the log.flush() calls on the non-PMEM code path below.
+          */
+          pmem_persist(b, size);
+        }
+      }
+      next_checkpoint_no= uint16_t(4 * is_encrypted() + 1);
+      uint64_t *C= reinterpret_cast<uint64_t*>(buf);
+      const uint64_t d{my_htobe64(end_lsn - first_lsn + START_OFFSET)};
+      if (!is_encrypted())
+      {
+        *C= d;
+        memset_aligned<8>(buf + 8, 0, 64 - 8);
+      }
+      else
+      {
+        log_crypt_write_header(buf, true);
+        C[4]= d;
+        memset_aligned<8>(buf + 40, 0, 64 - 40);
+      }
+      pmem_persist(buf, 64);
+      memset_aligned<64>(buf + 64, 0, START_OFFSET - 64);
+      pmem_persist(buf, START_OFFSET);
+    }
+    return;
+  }
+#endif
+  memset_aligned<512>(c, 0, write_size);
+
+  if (!old_first_lsn)
+  {
+    uint64_t *C= reinterpret_cast<uint64_t*>(c);
+    C[0]= my_htobe64(last_checkpoint_lsn);
+    C[1]= my_htobe64(end_lsn);
+    *reinterpret_cast<uint32_t*>(c + 60)= my_htobe32(my_crc32c(0, c, 60));
+    log.write(CHECKPOINT_1, {c, write_size});
+    os_file_flush(log.m_file);
+    memset_aligned<512>(c, 0, write_size);
+    for (size_t offset= CHECKPOINT_1; (offset+= write_size) < START_OFFSET;)
+      log.write(offset, {c, write_size});
+    header_write(c, first_lsn, is_encrypted());
+    if (write_size > 512)
+      memset_aligned<512>(c + 512, 0, write_size - 512);
+    log.write(0, {c, write_size});
+    os_file_flush(log.m_file);
+    memset_aligned<512>(c, 0, write_size);
+    for (size_t offset= 0; (offset+= write_size) < CHECKPOINT_1;)
+      log.write(offset, {c, write_size});
+  }
+  else
+  {
+    if (old_first_lsn != first_lsn)
+    {
+      /*
+        The buf[length]=0 assignments in write_buf() miss the case where
+        log_sys.write_lsn is exactly at the end of the block, and a previous
+        mini-transaction at log_sys.write_lsn - log_sys.capacity()
+        ended at the same file offset in the ib_logfile0.
+
+        To be safe, we must zero out all the following blocks that have
+        not been written to since the previous wrap-around.
+      */
+      const size_t bs_1{write_size - 1};
+      lsn_t offset{(write_lsn - first_lsn + bs_1 + START_OFFSET) &
+                   ~lsn_t{bs_1}};
+      ut_ad(offset <= file_size);
+      if (uint64_t size{file_size - offset})
+      {
+        for (;;)
+        {
+#ifdef _WIN32
+          if (os_file_punch_hole(log_sys.log.m_file, offset, size) ==
+              DB_SUCCESS)
+            break;
+# elif defined __linux__
+          if (int err= my_allocate_file(log.m_file, offset, size))
+          {
+            if (err != 1)
+            {
+              sql_print_warning("InnoDB: fallocate(FALLOC_FL_ZERO_RANGE)"
+                                " failed with %iE", errno);
+              break;
+            }
+          }
+          else
+            break;
+#endif
+          size_t fill{size_t(std::min(size, uint64_t{1 << 20}))};
+          void *const zeroes{aligned_malloc(fill, 4096)};
+          const void *zerobuf{zeroes};
+          if (UNIV_UNLIKELY(!zerobuf))
+          {
+            my_error(ER_OUT_OF_RESOURCES, MYF(ME_ERROR_LOG));
+            fill= std::min(fill, size_t{UNIV_PAGE_SIZE_MAX});
+            zerobuf= field_ref_zero;
+          }
+          else
+            memset_aligned<4096>(zeroes, 0, fill);
+          do
+          {
+            log.write(offset, {static_cast<const byte*>(zerobuf), fill});
+            offset+= fill;
+            size-= fill;
+            if (fill > size)
+              fill= size_t(size);
+          }
+          while (fill);
+          aligned_free(zeroes);
+          break;
+        }
+        /*
+          Make the zeroing durable. Otherwise, it could happen that if
+          the server is killed during the subsequent log.flush(), only
+          the log_crypt_write_header() takes effect but some zeroing of
+          the garbage tail was missed. After a successful recovery,
+          resuming a write workload, and another kill, a subsequent
+          crash recovery could wrongly read the garbage data.
+        */
+        log.flush();
+      }
+    }
+
+    next_checkpoint_no= uint16_t(4 * is_encrypted() + 1);
+    const uint64_t d{my_htobe64(end_lsn - first_lsn + START_OFFSET)};
+    uint64_t *C= reinterpret_cast<uint64_t*>(c);
+    if (!is_encrypted())
+      *C= d;
+    else
+    {
+      log_crypt_write_header(c, true);
+      C[4]= d;
+    }
+    log.write(0, {c, write_size});
+    log.flush();
+    for (size_t offset= 0; (offset+= write_size) < START_OFFSET;)
+      log.write(offset, {field_ref_zero, write_size});
+  }
+
+  os_file_flush(log.m_file);
+}
+
+/** SET GLOBAL innodb_log_archive
+@param archive  the new value of innodb_log_archive
+@param thd      SQL connection
+@param backup   whether the caller is backup_start() or backup_stop()
+@return whether the operation failed */
+bool log_t::set_archive(my_bool archive, THD *thd, bool backup) noexcept
+{
+  if (UNIV_UNLIKELY(recv_sys.rpo != 0))
+  {
+    my_error(ER_INNODB_READ_ONLY, MYF(0));
+    return true;
+  }
+
+  bool fail= false;
+  thd_wait_begin(thd, THD_WAIT_DISKIO);
+  tpool::tpool_wait_begin();
+  lsn_t wait_lsn;
+
+  for (;;)
+  {
+    wait_lsn= 0;
+    /* For header_rewrite(old_first_lsn) we must block log writes. */
+    log_resize_acquire();
+    if (resize_in_progress())
+    {
+      my_printf_error(ER_WRONG_USAGE,
+                      "SET GLOBAL innodb_log_file_size is in progress",
+                      MYF(0));
+    fail:
+      fail= true;
+      wait_lsn= 0;
+      break;
+    }
+    if (!backup && this->backup)
+    {
+      my_printf_error(ER_WRONG_USAGE, "BACKUP SERVER is in progress", MYF(0));
+      goto fail;
+    }
+    if (archive == this->archive)
+      break;
+    if ((!backup || archive) && thd_kill_level(thd))
+      goto fail;
+
+    if (resize_log.is_opened())
+    {
+      /* Prevent a race condition with write_checkpoint() */
+#ifdef HAVE_PMEM
+    retry:
+#endif
+      wait_lsn= 0;
+    retry_after_checkpoint:
+      log_resize_release();
+      if (wait_lsn)
+      {
+        latch.wr_lock();
+        mysql_mutex_lock(&buf_pool.flush_list_mutex);
+        buf_flush_wait(wait_lsn, circular_recovery_from_sequence_bit_0 ||
+                       !buf_pool.flush_list.count);
+        mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+        latch.wr_unlock();
+      }
+      continue;
+    }
+
+    wait_lsn= get_lsn();
+    const lsn_t checkpoint{last_checkpoint_lsn};
+
+    if (archive)
+    {
+      const lsn_t limit{wait_lsn - (wait_lsn - first_lsn) % capacity()};
+      ut_ad(get_sequence_bit(limit) == get_sequence_bit(wait_lsn));
+      if (checkpoint < limit)
+        /*
+          The circular ib_logfile0 is currently wrapped around between
+          the checkpoint and the current position. Wait for a checkpoint,
+          because innodb_log_archive=ON does not allow any wrap-around.
+        */
+        goto retry_after_checkpoint;
+      ut_ad(get_sequence_bit(checkpoint) == get_sequence_bit(wait_lsn));
+      wait_lsn= limit;
+      /*
+        The innodb_log_archive=ON recovery ignores the sequence bit,
+        so this transition is clear.
+
+        However, a future set_archive(false) must ensure that recovery
+        will not observe any get_sequence_bit() == 0 residue from the
+        previous time this log file was in innodb_log_archive=OFF
+        format.
+
+        The following assignment controls the condition in the "else if"
+        below, in a subsequent invocation of set_archive(false).
+      */
+      circular_recovery_from_sequence_bit_0= !get_sequence_bit(wait_lsn);
+    }
+    else if (circular_recovery_from_sequence_bit_0 ||
+             checkpoint < first_lsn ||
+             get_sequence_bit(checkpoint) != get_sequence_bit(wait_lsn))
+    {
+      /*
+        Some records after the latest checkpoint may have been written
+        with get_sequence_bit() == 0 in innodb_log_archive=OFF
+        mode. Since then we may have switched to innodb_log_archive=ON
+        without advancing the checkpoint (see the above "if" body),
+        and now back to innodb_log_archive=OFF again.
+
+        Wait for write_checkpoint() to ensure that recovery will only
+        find get_sequence_bit() == 1, consistent with our first_lsn.
+
+        Alternatively, before we can switch to innodb_log_archive=OFF,
+        we must ensure that the checkpoint resides within the last file.
+
+        Progress is guaranteed by setting a checkpoint target right
+        after the latest written FILE_CHECKPOINT record.
+      */
+      wait_lsn= end_lsn;
+      goto retry_after_checkpoint;
+    }
+    else if (wait_lsn - checkpoint >= max_checkpoint_age)
+    {
+      /*
+        log_close() allows the checkpoint age to grow up to
+        checkpoint_age_max(). Ensure that we will be below the
+        stricter innodb_log_archive=OFF limit before the switch.
+      */
+      wait_lsn-= max_modified_age_async;
+      goto retry_after_checkpoint;
+    }
+
+#ifdef HAVE_PMEM
+    if (is_mmap())
+    {
+      ut_ad(is_mmap_writeable());
+      ut_ad(this->archive == log.is_opened());
+      if (is_backoff())
+        /* Prevent a race condition with append_prepare() */
+        goto retry;
+      if (archive);
+      else if (resize_buf)
+        /* Wait for a call to archived_mmap_switch_complete() */
+        goto retry;
+      else if (checkpoint_buf)
+        /* Wait for write_checkpoint() */
+        goto retry;
+      else
+        log.close();
+    }
+#endif
+
+    ut_ad(!resize_buf);
+    ut_ad(!resize_log.is_opened());
+
+    const lsn_t old_first_lsn{first_lsn};
+    if (archive)
+    {
+      first_lsn= wait_lsn;
+      resize_target= file_size;
+    }
+    std::string normal_name{get_circular_path()};
+    std::string arch_name{get_archive_path()};
+
+    const char *old_name= normal_name.c_str();
+    const char *new_name= arch_name.c_str();
+    if (!archive)
+    {
+      std::swap(old_name, new_name);
+      std::string spare{get_archive_path(first_lsn + capacity())};
+      if (!get_sequence_bit(checkpoint))
+        /*
+          In the innodb_log_archive=ON format, mtr_t::finish_writer()
+          always writes the sequence bit as 1. Ensure that the
+          innodb_log_archive=OFF recovery will expect this value.
+        */
+        first_lsn-= capacity();
+      ut_ad(get_sequence_bit(checkpoint));
+      ut_ad(get_sequence_bit(get_lsn()));
+      header_rewrite(0);
+      IF_WIN(DeleteFile(spare.c_str()), unlink(spare.c_str()));
+    }
+#if defined HAVE_PMEM && !defined _WIN32
+    else if (is_mmap())
+    {
+      /* Open the file so that write_checkpoint()
+      will be able to flag it read-only */
+      bool success;
+      log.m_file=
+        os_file_create_func(old_name, OS_FILE_OPEN, OS_LOG_FILE,
+                            false, &success);
+      if (!log.is_opened())
+      {
+        my_error(ER_ERROR_ON_READ, MYF(0), old_name, errno);
+        goto fail;
+      }
+    }
+#endif
+
+#ifdef _WIN32
+    /* On Microsoft Windows, there must be no open file handles to a
+    file that is being renamed. */
+    if (const dberr_t err= log.close())
+      log_close_failed(err);
+#endif
+    int fail= my_rename(old_name, new_name, MY_SYNC_DIR);
+#ifdef _WIN32
+    {
+      bool success;
+      log.m_file= os_file_create_func(fail ? old_name : new_name,
+                                      OS_FILE_OPEN, OS_LOG_FILE,
+                                      false, &success);
+      ut_a(log.m_file != OS_FILE_CLOSED);
+    }
+#endif
+    if (fail)
+    {
+      my_error(ER_ERROR_ON_RENAME, MYF(0), old_name, new_name, my_errno);
+      first_lsn= old_first_lsn;
+      goto fail;
+    }
+
+    if (archive)
+    {
+      header_rewrite(old_first_lsn);
+      archive_set_size();
+      wait_lsn= 0;
+    }
+    else
+    {
+      ut_ad(wait_lsn == get_lsn());
+      /* apply similar logic as log_close() */
+      const lsn_t checkpoint_age{wait_lsn - checkpoint};
+      ut_ad(checkpoint_age < max_checkpoint_age);
+      if (checkpoint_age < max_modified_age_async)
+        wait_lsn= 0;
+      else
+        wait_lsn= (wait_lsn - max_modified_age_async) & ~lsn_t{1};
+    }
+
+    archived_lsn= end_lsn;
+    this->archive= archive;
+    mtr_t::finisher_update();
+    break;
+  }
+
+  log_resize_release();
+  tpool::tpool_wait_end();
+  thd_wait_end(thd);
+  if (wait_lsn)
+    mtr_flush_ahead(wait_lsn);
+  return fail;
+}
+
+/** Start resizing the log.
+@param size   requested new file_size
+@param thd    the current thread identifier
+@param backup whether the caller is backup_start() or backup_stop()
+@return whether the resizing was started successfully */
+log_t::resize_start_status log_t::resize_start(uint64_t size, void *thd,
+                                               bool backup) noexcept
+{
+  ut_ad(size >= 4U << 20);
+  ut_ad(!(size & 4095));
+  ut_ad(!srv_read_only_mode);
+  ut_ad(!recv_sys.rpo);
+  ut_ad(thd);
+  log_resize_acquire();
+
+  resize_start_status status;
+
+  if (size == file_size)
+    status= RESIZE_NO_CHANGE;
+  else if (resize_in_progress())
+    status= RESIZE_IN_PROGRESS;
+  else if (archive)
+  {
+    if (resize_log.is_opened())
+      /* The resize_target must not be changed after
+      archive_new_write() or archived_mmap_switch_prepare() and before
+      write_checkpoint() has been invoked. */
+      status= RESIZE_IN_PROGRESS;
+    else
+    {
+      status= RESIZE_NO_CHANGE;
+      /* When the current log becomes full and a new archivable log file
+      is being created, it will be of this size. At that point we will assign
+      file_size= resize_target for HAVE_PMEM). */
+      resize_target= size;
+    }
+  }
+  else if (!backup && this->backup)
+    /* backup_start() or backup_stop() is running */
+    status= RESIZE_FAILED;
+  else
+  {
+    lsn_t start_lsn;
+    ut_ad(!resize_in_progress());
+    ut_ad(!resize_log.is_opened() || resize_log.m_file == log.m_file);
+    ut_ad(!resize_buf);
+    ut_ad(!resize_flush_buf);
+    ut_ad(!resize_initiator);
+    const std::string path{get_circular_path(101)};
+    bool success;
+    resize_initiator= thd;
+    resize_lsn.store(1, std::memory_order_relaxed);
+    resize_target= 0;
+    resize_log.m_file=
+      os_file_create_func(path.c_str(), OS_FILE_CREATE,
+                          OS_LOG_FILE, false, &success);
+    if (success)
+    {
+      ut_ad(!(size_t(file_size) & (write_size - 1)));
+      ut_ad(!(size_t(size) & (write_size - 1)));
+      log_resize_release();
+
+      void *ptr= nullptr, *ptr2= nullptr;
+      success= os_file_set_size(path.c_str(), resize_log.m_file, size);
+      if (!success);
+#ifdef HAVE_PMEM
+      else if (is_mmap())
+      {
+        ut_ad(is_mmap_writeable());
+        bool is_pmem{false};
+        ptr= ::log_mmap(resize_log.m_file, is_pmem, size, READ_WRITE);
+
+        if (ptr == MAP_FAILED)
+          goto alloc_fail;
+        ut_ad(is_pmem == this->is_pmem);
+      }
+#endif
+      else
+      {
+        ut_ad(!is_mmap());
+        ptr= ut_malloc_dontdump(buf_size, PSI_INSTRUMENT_ME);
+        if (ptr)
+        {
+          TRASH_ALLOC(ptr, buf_size);
+          ptr2= ut_malloc_dontdump(buf_size, PSI_INSTRUMENT_ME);
+          if (ptr2)
+            TRASH_ALLOC(ptr2, buf_size);
+          else
+          {
+            ut_free_dodump(ptr, buf_size);
+            ptr= nullptr;
+            goto alloc_fail;
+          }
+        }
+        else
+        alloc_fail:
+          success= false;
+      }
+
+      log_resize_acquire();
+
+      if (!success)
+      {
+        resize_log.close();
+        IF_WIN(DeleteFile(path.c_str()), unlink(path.c_str()));
+      }
+      else
+      {
+        resize_target= size;
+        resize_buf= static_cast<byte*>(ptr);
+        resize_flush_buf= static_cast<byte*>(ptr2);
+        start_lsn= get_lsn();
+
+        if (!is_mmap())
+          start_lsn= first_lsn +
+            (~lsn_t{write_size - 1} &
+             (lsn_t{write_size - 1} + start_lsn - first_lsn));
+        else if (!is_opened())
+          resize_log.close();
+
+        resize_lsn.store(start_lsn, std::memory_order_relaxed);
+        writer_update(true);
+        log_resize_release();
+
+        mysql_mutex_lock(&buf_pool.flush_list_mutex);
+        lsn_t target_lsn= buf_pool.get_oldest_modification(0);
+        mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+        buf_flush_ahead(start_lsn < target_lsn ? target_lsn + 1 : start_lsn,
+                        false);
+        return RESIZE_STARTED;
+      }
+    }
+    resize_initiator= nullptr;
+    resize_lsn.store(0, std::memory_order_relaxed);
+    status= RESIZE_FAILED;
+  }
+
+  log_resize_release();
+  return status;
+}
+
+/** Wait for the completion of resize_start() == RESIZE_STARTED */
+void log_t::resize_finish(THD *thd) noexcept
+{
+  for (timespec abstime;;)
+  {
+    if (thd_kill_level(thd))
+    {
+      resize_abort(thd);
+      break;
+    }
+
+    set_timespec(abstime, 5);
+    mysql_mutex_lock(&buf_pool.flush_list_mutex);
+    lsn_t resizing= resize_in_progress();
+    if (resizing > buf_pool.get_oldest_modification(0))
+    {
+      buf_pool.page_cleaner_wakeup(true);
+      my_cond_timedwait(&buf_pool.done_flush_list,
+                        &buf_pool.flush_list_mutex.m_mutex, &abstime);
+      resizing= resize_in_progress();
+    }
+    mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+    if (!resizing || !resize_running(thd))
+      break;
+    latch.wr_lock();
+    while (resizing > get_lsn())
+    {
+      ut_ad(!is_mmap());
+      /* The server is almost idle. Write dummy FILE_CHECKPOINT records
+      to ensure that the log resizing will complete. */
+      mtr_t mtr{nullptr};
+      mtr.start();
+      mtr.commit_files(last_checkpoint_lsn);
+    }
+    latch.wr_unlock();
+  }
+}
+
+/** Abort a resize_start() that we started. */
+void log_t::resize_abort(void *thd) noexcept
+{
+  log_resize_acquire();
+
+  if (resize_running(thd))
+  {
+#ifdef HAVE_PMEM
+    const bool is_mmap{this->is_mmap()};
+#else
+    constexpr bool is_mmap{false};
+#endif
+    if (!is_mmap)
+    {
+      ut_free_dodump(resize_buf, buf_size);
+      ut_free_dodump(resize_flush_buf, buf_size);
+      resize_flush_buf= nullptr;
+    }
+    else
+    {
+      ut_ad(!resize_log.is_opened());
+      ut_ad(!resize_flush_buf);
+#ifdef HAVE_PMEM
+      if (resize_buf)
+        my_munmap(resize_buf, resize_target);
+#endif /* HAVE_PMEM */
+    }
+    if (resize_log.is_opened())
+      resize_log.close();
+    resize_buf= nullptr;
+    resize_target= 0;
+    resize_lsn.store(0, std::memory_order_relaxed);
+    resize_initiator= nullptr;
+    IF_WIN(DeleteFile(get_circular_path(101).c_str()),
+           unlink(get_circular_path(101).c_str()));
+    writer_update(false);
+  }
+
+  log_resize_release();
+}
+
+/** Write an aligned buffer to ib_logfile0.
+@param max_length the maximum length that can be written to the file
+@param buf        buffer to be written
+@param length     length of data to be written
+@param offset     log file offset */
+static void log_write_buf(lsn_t max_length,
+                          const byte *buf, size_t length, lsn_t offset)
+  noexcept
+{
+  ut_ad(write_lock.is_owner());
+  ut_ad(!recv_no_log_write);
+  ut_d(const size_t block_size_1= log_sys.write_size - 1);
+  ut_ad(!(offset & block_size_1));
+  ut_ad(!(length & block_size_1));
+  ut_ad(!(size_t(buf) & block_size_1));
+  ut_ad(length);
+  ut_ad(max_length == log_sys.file_size - offset);
+
+  if (UNIV_UNLIKELY(length > max_length))
+  {
+    ut_ad(!log_sys.archive);
+    log_sys.log.write(offset, {buf, size_t(max_length)});
+    length-= size_t(max_length);
+    buf+= size_t(max_length);
+    ut_ad(log_sys.START_OFFSET + length < offset);
+    offset= log_sys.START_OFFSET;
+  }
+  log_sys.log.write(offset, {buf, length});
+}
+
+ATTRIBUTE_COLD
+std::string &log_t::append_archive_name(std::string &path, lsn_t lsn)
+{
+  path.append("ib_");
+  for (int i= 16; i--; lsn<<= 4)
+    path.push_back("0123456789abcdef"[lsn >> 60]);
+  path.append(".log");
+  return path;
+}
+
+ATTRIBUTE_COLD std::string log_t::get_archive_path(lsn_t lsn) const
+{
+  size_t size= strlen(srv_log_group_home_dir);
+ retry:
+  switch (srv_log_group_home_dir[size - !!size]) {
+#ifdef _WIN32
+  case '\\':
+#endif
+  case '/':
+    size--;
+    goto retry;
+  }
+  if (size == 1 && *srv_log_group_home_dir == '.')
+    size= 0;
+  std::string path;
+  path.reserve(size + sizeof "/ib_0000000000000000.log");
+  path.assign(srv_log_group_home_dir, size);
+  if (size)
+    path.push_back('/');
+  return append_archive_name(path, lsn);
+}
+
+ATTRIBUTE_COLD void log_t::archive_new_write(const byte *buf, size_t length,
+                                             lsn_t offset) noexcept
+{
+  ut_ad(latch_have_wr());
+  ut_ad(write_lock.is_owner());
+  ut_ad(archive);
+  ut_ad(!resize_buf);
+  ut_ad(!resize_in_progress());
+  ut_ad(resize_target >= FILE_SIZE_MIN);
+  ut_ad(length);
+  ut_ad(!is_mmap());
+  ut_ad(is_latest());
+
+  if (!resize_log.is_opened());
+  else if (UNIV_UNLIKELY(resize_log.m_file == log.m_file))
+    /* write_checkpoint() is waiting in log_write_and_flush_prepare()
+    for us to finish. Let us create a new file normally. */
+    resize_log.m_file= OS_FILE_CLOSED;
+  else
+  {
+    /* We had already created a new log file in a previous invocation
+    of this function. The old log file (now pointed by resize_log)
+    will be closed in write_checkpoint() once the first checkpoint in
+    this new log file has been written. */
+    ut_ad(offset >= file_size);
+    offset-= file_size - START_OFFSET;
+    log.write(offset, {buf, length});
+    offset+= length;
+    if (UNIV_UNLIKELY(offset > resize_target))
+    {
+      set_check_for_checkpoint(true);
+      /* Allow the new log file to grow, because we did not complete a
+      checkpoint quickly enough. Automatically adjust
+      innodb_log_file_size to a larger size. */
+      resize_target= (offset + 4095) & ~off_t{4095};
+      innodb_backup_archive_extend(first_lsn + capacity());
+      length= size_t(offset) & 4095;
+      if (length)
+        log.write(offset, {field_ref_zero, 4096 - length});
+    }
+    return;
+  }
+
+  if (const size_t first{size_t(file_size - offset)})
+  {
+    log.write(offset, {buf, first});
+    length-= first;
+    buf+= first;
+  }
+
+  ut_a(offset + length + START_OFFSET <= file_size + resize_target);
+
+  archive_create(first_lsn + capacity(), true);
+  if (length)
+    log.write(START_OFFSET, {buf, length});
+}
+
+ATTRIBUTE_COLD void log_t::archive_create(lsn_t lsn, bool ex) noexcept
+{
+  ut_ad(ex ? latch_have_wr() : latch_have_rd());
+  ut_ad(archive);
+
+  if (UNIV_UNLIKELY(resize_log.is_opened()))
+  {
+    ut_a(!ex);
+    return;
+  }
+
+  ut_ad(lsn == first_lsn + os_file_get_size(log.m_file) - START_OFFSET);
+  std::string path{get_archive_path(lsn)};
+  bool success;
+  os_file_t file=
+    os_file_create_func(path.c_str(), OS_FILE_CREATE, OS_LOG_FILE,
+                        false, &success);
+  ut_ad(success == (file != OS_FILE_CLOSED));
+
+  if (file == OS_FILE_CLOSED)
+  {
+    if (!ex)
+      /* The file already exists, and we were only attempting to
+      create and allocate it in advance. Assume that our work is
+      already done. */
+      return;
+
+    file= os_file_create_func(path.c_str(), OS_FILE_OPEN, OS_LOG_FILE,
+                              false, &success);
+    ut_ad(success == (file != OS_FILE_CLOSED));
+  }
+
+  if (file != OS_FILE_CLOSED)
+  {
+    /* On Windows, os_file_set_size() sets the exact size;
+    on POSIX, it sets the minimum. write_checkpoint() needs the exact size. */
+    success= os_file_set_size(path.c_str(), file, resize_target);
+    if (success && ex && IF_WIN(true, !ftruncate(file, resize_target)))
+    {
+      ut_ad(os_file_get_size(file) == resize_target);
+#ifdef HAVE_PMEM
+      if (is_mmap())
+      {
+        ut_ad(is_mmap_writeable());
+        ut_ad(!resize_buf);
+        bool is_pmem;
+        resize_buf=
+          static_cast<byte*>(::log_mmap(file, is_pmem,
+                                        resize_target, READ_WRITE));
+        if (resize_buf == MAP_FAILED);
+        else if (!is_pmem)
+          my_munmap(resize_buf, resize_target);
+        else
+          goto success;
+        resize_buf= nullptr;
+      }
+      else
+      {
+      success:
+#endif
+        /* Will be closed in write_checkpoint() */
+        resize_log= log;
+        log= file;
+        innodb_backup_archive_create(lsn, resize_target);
+        return;
+#ifdef HAVE_PMEM
+      }
+#endif
+    }
+    os_file_close(file);
+    if (!ex)
+      return;
+  }
+  else if (!ex)
+    return;
+
+  sql_print_error("[FATAL] InnoDB: Failed to create %s of %" PRIu64
+                  " bytes", path.c_str(), resize_target);
+  abort();
 }
 
 /** Invoke commit_checkpoint_notify_ha() to notify that outstanding
 log writes have been completed. */
 void log_flush_notify(lsn_t flush_lsn);
 
-/**
-Writes log buffer to disk
-which is the "write" part of log_write_up_to().
+#if 0 // Currently we overwrite the last log block until it is complete.
+/** CRC-32C of pad messages using between 1 and 15 bytes of NUL bytes
+in the payload */
+static const unsigned char pad_crc[15][4]= {
+  {0xA6,0x59,0xC1,0xDB}, {0xF2,0xAF,0x80,0x73}, {0xED,0x02,0xF1,0x90},
+  {0x68,0x4E,0xA3,0xF3}, {0x5D,0x1B,0xEA,0x6A}, {0xE0,0x01,0x86,0xB9},
+  {0xD1,0x06,0x86,0xF5}, {0xEB,0x20,0x12,0x33}, {0xBA,0x73,0xB2,0xA3},
+  {0x5F,0xA2,0x08,0x03}, {0x70,0x03,0xD6,0x9D}, {0xED,0xB3,0x49,0x78},
+  {0xFD,0xD6,0xB9,0x9C}, {0x25,0xF8,0xB1,0x2C}, {0xCD,0xAA,0xE7,0x10}
+};
 
-This function does not flush anything.
-
-Note : the caller must have log_sys.mutex locked, and this
-mutex is released in the function.
-
-*/
-static void log_write(bool rotate_key)
+/** Pad the log with some dummy bytes
+@param lsn    desired log sequence number
+@param pad    number of bytes to append to the log
+@param begin  buffer to write 'pad' bytes to
+@param extra  buffer for additional pad bytes (up to 15 bytes)
+@return additional bytes used in extra[] */
+ATTRIBUTE_NOINLINE
+static size_t log_pad(lsn_t lsn, size_t pad, byte *begin, byte *extra)
 {
-	mysql_mutex_assert_owner(&log_sys.mutex);
-	lsn_t write_lsn;
-	if (log_sys.buf_free == log_sys.buf_next_to_write) {
-		/* Nothing to write */
-		mysql_mutex_unlock(&log_sys.mutex);
-		return;
-	}
+  ut_ad(!(size_t(begin + pad) & (log_sys.get_block_size() - 1)));
+  byte *b= begin;
+  const byte seq{log_sys.get_sequence_bit(lsn)};
+  /* The caller should never request padding such that the
+  file would wrap around to the beginning. That is, the sequence
+  bit must be the same for all records. */
+  ut_ad(seq == log_sys.get_sequence_bit(lsn + pad));
 
-	ut_ad(!recv_no_log_write);
+  if (log_sys.is_encrypted())
+  {
+    /* The lengths of our pad messages vary between 15 and 29 bytes
+    (FILE_CHECKPOINT byte, 1 to 15 NUL bytes, sequence byte,
+    4 bytes checksum, 8 NUL bytes nonce). */
+    if (pad < 15)
+    {
+      extra[0]= FILE_CHECKPOINT | 1;
+      extra[1]= 0;
+      extra[2]= seq;
+      memcpy(extra + 3, pad_crc[0], 4);
+      memset(extra + 7, 0, 8);
+      memcpy(b, extra, pad);
+      memmove(extra, extra + pad, 15 - pad);
+      return 15 - pad;
+    }
 
-	ulint		start_offset;
-	ulint		end_offset;
-	ulint		area_start;
-	ulint		area_end;
-	ulong		write_ahead_size = srv_log_write_ahead_size;
-	ulint		pad_size;
+    /* Pad first with 29-byte messages until the remaining size is
+    less than 29+15 bytes, and then write 1 or 2 shorter messages. */
+    const byte *const end= begin + pad;
+    for (; b + (29 + 15) < end; b+= 29)
+    {
+      b[0]= FILE_CHECKPOINT | 15;
+      memset(b + 1, 0, 15);
+      b[16]= seq;
+      memcpy(b + 17, pad_crc[14], 4);
+      memset(b + 21, 0, 8);
+    }
+    if (b + 29 < end)
+    {
+      b[0]= FILE_CHECKPOINT | 1;
+      b[1]= 0;
+      b[2]= seq;
+      memcpy(b + 3, pad_crc[0], 4);
+      memset(b + 7, 0, 8);
+      b+= 15;
+    }
+    const size_t last_pad(end - b);
+    ut_ad(last_pad >= 15);
+    ut_ad(last_pad <= 29);
+    b[0]= FILE_CHECKPOINT | byte(last_pad - 14);
+    memset(b + 1, 0, last_pad - 14);
+    b[last_pad - 13]= seq;
+    memcpy(b + last_pad - 12, pad_crc[last_pad - 15], 4);
+    memset(b + last_pad - 8, 0, 8);
+  }
+  else
+  {
+    /* The lengths of our pad messages vary between 7 and 21 bytes
+    (FILE_CHECKPOINT byte, 1 to 15 NUL bytes, sequence byte,
+    4 bytes checksum). */
+    if (pad < 7)
+    {
+      extra[0]= FILE_CHECKPOINT | 1;
+      extra[1]= 0;
+      extra[2]= seq;
+      memcpy(extra + 3, pad_crc[0], 4);
+      memcpy(b, extra, pad);
+      memmove(extra, extra + pad, 7 - pad);
+      return 7 - pad;
+    }
 
-	DBUG_PRINT("ib_log", ("write " LSN_PF " to " LSN_PF,
-			      log_sys.write_lsn,
-			      log_sys.get_lsn()));
+    /* Pad first with 21-byte messages until the remaining size is
+    less than 21+7 bytes, and then write 1 or 2 shorter messages. */
+    const byte *const end= begin + pad;
+    for (; b + (21 + 7) < end; b+= 21)
+    {
+      b[0]= FILE_CHECKPOINT | 15;
+      memset(b + 1, 0, 15);
+      b[16]= seq;
+      memcpy(b + 17, pad_crc[14], 4);
+    }
+    if (b + 21 < end)
+    {
+      b[0]= FILE_CHECKPOINT | 1;
+      b[1]= 0;
+      b[2]= seq;
+      memcpy(b + 3, pad_crc[0], 4);
+      b+= 7;
+    }
+    const size_t last_pad(end - b);
+    ut_ad(last_pad >= 7);
+    ut_ad(last_pad <= 21);
+    b[0]= FILE_CHECKPOINT | byte(last_pad - 6);
+    memset(b + 1, 0, last_pad - 6);
+    b[last_pad - 5]= seq;
+    memcpy(b + last_pad - 4, pad_crc[last_pad - 7], 4);
+  }
 
-
-	start_offset = log_sys.buf_next_to_write;
-	end_offset = log_sys.buf_free;
-
-	area_start = ut_2pow_round(start_offset,
-				   ulint(OS_FILE_LOG_BLOCK_SIZE));
-	area_end = ut_calc_align(end_offset, ulint(OS_FILE_LOG_BLOCK_SIZE));
-
-	ut_ad(area_end - area_start > 0);
-
-	log_block_set_flush_bit(log_sys.buf + area_start, TRUE);
-	log_block_set_checkpoint_no(
-		log_sys.buf + area_end - OS_FILE_LOG_BLOCK_SIZE,
-		log_sys.next_checkpoint_no);
-
-	write_lsn = log_sys.get_lsn();
-	byte *write_buf = log_sys.buf;
-
-	log_buffer_switch();
-
-	log_sys.log.set_fields(log_sys.write_lsn);
-
-	mysql_mutex_unlock(&log_sys.mutex);
-	/* Erase the end of the last log block. */
-	memset(write_buf + end_offset, 0,
-	       ~end_offset & (OS_FILE_LOG_BLOCK_SIZE - 1));
-
-	/* Calculate pad_size if needed. */
-	pad_size = 0;
-	if (write_ahead_size > OS_FILE_LOG_BLOCK_SIZE) {
-		ulint	end_offset_in_unit;
-		lsn_t	end_offset = log_sys.log.calc_lsn_offset(
-			ut_uint64_align_up(write_lsn, OS_FILE_LOG_BLOCK_SIZE));
-		end_offset_in_unit = (ulint) (end_offset % write_ahead_size);
-
-		if (end_offset_in_unit > 0
-		    && (area_end - area_start) > end_offset_in_unit) {
-			/* The first block in the unit was initialized
-			after the last writing.
-			Needs to be written padded data once. */
-			pad_size = std::min<ulint>(
-				ulint(write_ahead_size) - end_offset_in_unit,
-				srv_log_buffer_size - area_end);
-			::memset(write_buf + area_end, 0, pad_size);
-		}
-	}
-
-	if (UNIV_UNLIKELY(srv_shutdown_state > SRV_SHUTDOWN_INITIATED)) {
-		service_manager_extend_timeout(INNODB_EXTEND_TIMEOUT_INTERVAL,
-					       "InnoDB log write: "
-					       LSN_PF, log_sys.write_lsn);
-	}
-
-	if (log_sys.is_encrypted()) {
-		log_crypt(write_buf + area_start, log_sys.write_lsn,
-			  area_end - area_start,
-			  rotate_key ? LOG_ENCRYPT_ROTATE_KEY : LOG_ENCRYPT);
-	}
-
-	/* Do the write to the log file */
-	log_write_buf(
-		write_buf + area_start, area_end - area_start + pad_size,
-#ifdef UNIV_DEBUG
-		pad_size,
-#endif /* UNIV_DEBUG */
-		ut_uint64_align_down(log_sys.write_lsn,
-				     OS_FILE_LOG_BLOCK_SIZE),
-		start_offset - area_start);
-	srv_stats.log_padded.add(pad_size);
-	log_sys.write_lsn = write_lsn;
-	return;
-}
-
-static group_commit_lock write_lock;
-static group_commit_lock flush_lock;
-
-#ifdef UNIV_DEBUG
-bool log_write_lock_own()
-{
-  return write_lock.is_owner();
+  return 0;
 }
 #endif
 
+#ifdef HAVE_PMEM
+ATTRIBUTE_COLD
+void log_t::archived_mmap_switch_prepare(bool late, bool ex) noexcept
+{
+  ut_ad(archive);
+  ut_ad(is_mmap());
+  ut_ad(is_mmap_writeable());
+  ut_ad(log.is_opened());
+  ut_ad(!resize_log.is_opened());
+  ut_ad(!resize_buf);
+  ut_ad(!checkpoint_buf);
+  ut_ad(!resize_in_progress());
+  ut_ad(resize_target >= 4U << 20);
+  ut_ad(is_latest());
+
+  if (UNIV_LIKELY(!ex))
+  {
+    latch.rd_unlock();
+    if (!late)
+    {
+      /* Wait for all threads to back off. */
+      latch.wr_lock();
+      goto got_ex;
+    }
+
+    const auto delay= my_cpu_relax_multiplier / 4 * srv_spin_wait_delay;
+    const auto rounds= srv_n_spin_wait_rounds;
+
+    for (;;)
+    {
+      HMT_low();
+      for (auto r= rounds + 1; r--; )
+      {
+        if (write_lsn_offset.load(std::memory_order_relaxed) & WRITE_BACKOFF)
+        {
+          for (auto d= delay; d--; )
+            MY_RELAX_CPU();
+        }
+        else
+        {
+          HMT_medium();
+          goto done;
+        }
+      }
+      HMT_medium();
+      std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+  }
+  else
+  {
+  got_ex:
+    const uint64_t l= write_lsn_offset.load(std::memory_order_relaxed);
+    const lsn_t lsn= base_lsn.load(std::memory_order_relaxed) +
+      (l & (WRITE_BACKOFF - 1));
+    waits++;
+    ut_ad(archive);
+    ut_ad(!resize_in_progress());
+    ut_ad(resize_target >= 4U << 20);
+    ut_ad(is_latest());
+    ut_ad(log.is_opened());
+    ut_ad((checkpoint_buf || resize_buf) == resize_log.is_opened());
+
+    if (resize_buf)
+      /* archive_create(..., false) had recently succeeded in another thread */
+      ut_ad(!checkpoint_buf);
+    else if (UNIV_LIKELY_NULL(checkpoint_buf))
+      /* Both archived_mmap_switch_prepare() and
+      archived_mmap_switch_complete() were invoked by another thread,
+      but write_checkpoint() did not clean up yet. */
+      ut_ad(last_checkpoint_lsn < first_lsn);
+    else
+      archive_create(first_lsn + capacity(), true);
+
+    ut_ad(lsn - get_flushed_lsn(std::memory_order_relaxed) < capacity());
+    persist(lsn);
+    /* Above we cleared the WRITE_BACKOFF flag,
+    which our caller will recheck. */
+    if (ex)
+      return;
+    latch.wr_unlock();
+  }
+
+done:
+  latch.rd_lock();
+}
+
+void log_t::persist(lsn_t lsn) noexcept
+{
+  ut_ad(!write_lock.is_owner());
+  ut_ad(!flush_lock.is_owner());
+  ut_ad(latch_have_wr());
+
+  lsn_t old= flushed_to_disk_lsn.load(std::memory_order_relaxed);
+
+  if (old > lsn)
+    return;
+
+  ut_ad(is_mmap_writeable());
+  ut_ad(is_opened() == archive);
+  const size_t start(calc_lsn_offset(old));
+  const size_t end(calc_lsn_offset(lsn));
+
+  if (UNIV_UNLIKELY(end < start))
+  {
+    pmem_persist(buf + start, file_size - start);
+    byte *b= archive ? resize_buf : buf;
+    ut_ad(b || end == START_OFFSET);
+    /* pmem_persist(nullptr, 0) is a no-op */
+    pmem_persist(b + START_OFFSET, end - START_OFFSET);
+  }
+  else
+    pmem_persist(buf + start, end - start);
+
+  uint64_t offset{write_lsn_offset};
+  const lsn_t new_base_lsn= base_lsn.load(std::memory_order_relaxed) +
+    (offset & (WRITE_BACKOFF - 1));
+  ut_ad(new_base_lsn >= lsn);
+  write_to_buf+= size_t(offset >> WRITE_TO_BUF_SHIFT);
+  /* This synchronizes with get_lsn_approx();
+  we must store write_lsn_offset before base_lsn. */
+  write_lsn_offset.store(0, std::memory_order_relaxed);
+  base_lsn.store(new_base_lsn, std::memory_order_release);
+  flushed_to_disk_lsn.store(lsn, std::memory_order_relaxed);
+  log_flush_notify(lsn);
+  DBUG_EXECUTE_IF("crash_after_log_write_upto", DBUG_SUICIDE(););
+}
+
+ATTRIBUTE_NOINLINE
+static void log_write_persist(lsn_t lsn) noexcept
+{
+  log_sys.latch.wr_lock();
+  log_sys.persist(lsn);
+  log_sys.latch.wr_unlock();
+}
+#endif
+
+void log_t::resize_write_buf(const byte *b, size_t length) noexcept
+{
+  const size_t block_size_1= write_size - 1;
+  ut_ad(b == resize_buf || b == resize_flush_buf);
+  ut_ad(!(resize_target & block_size_1));
+  ut_ad(!(length & block_size_1));
+  ut_ad(length > block_size_1);
+  ut_ad(length <= resize_target);
+
+  int64_t d= int64_t(write_lsn - resize_in_progress());
+  if (UNIV_UNLIKELY(d < 0))
+  {
+    d&= ~int64_t(block_size_1);
+    if (int64_t(d + length) <= 0)
+      return;
+    length+= ssize_t(d);
+    b-= ssize_t(d);
+    d= 0;
+  }
+  lsn_t offset= START_OFFSET + (lsn_t(d) & ~lsn_t{block_size_1}) %
+    (resize_target - START_OFFSET);
+
+  if (UNIV_UNLIKELY(offset + length > resize_target))
+  {
+    offset= START_OFFSET;
+    resize_lsn.store(first_lsn +
+                     (~lsn_t{block_size_1} & (write_lsn - first_lsn)),
+                     std::memory_order_relaxed);
+  }
+
+  ut_a(os_file_write_func(IORequestWrite, "ib_logfile101", resize_log.m_file,
+                          b, offset, length) == DB_SUCCESS);
+}
+
+/** Write buf to ib_logfile0 and possibly ib_logfile101.
+@tparam resizing whether to release latch and whether resize_in_progress()>1
+@return the current log sequence number */
+template<log_t::resizing_and_latch resizing>
+inline __attribute__((always_inline))
+lsn_t log_t::write_buf() noexcept
+{
+  ut_ad(latch_have_wr());
+  ut_ad(!is_mmap());
+  ut_ad(!srv_read_only_mode);
+  ut_ad(resizing == RETAIN_LATCH ||
+        (resizing == RESIZING) == (resize_in_progress() > 1));
+  ut_ad(write_lsn >= first_lsn);
+
+  const lsn_t lsn{get_lsn()};
+
+  if (write_lsn >= lsn)
+  {
+    if (resizing != RETAIN_LATCH)
+      latch.wr_unlock();
+    ut_ad(write_lsn == lsn);
+  }
+  else
+  {
+    ut_ad(!recv_sys.rpo);
+    ut_ad(write_lock.is_owner());
+    ut_ad(!recv_no_log_write);
+    write_lock.set_pending(lsn);
+    ut_ad(write_lsn >= get_flushed_lsn());
+    const size_t write_size_1{write_size - 1};
+    ut_ad(ut_is_2pow(write_size));
+    lsn_t base= base_lsn.load(std::memory_order_relaxed);
+    size_t length{size_t(lsn - base)};
+    lsn_t offset{write_lsn - first_lsn};
+    if (resizing == RESIZING || !archive)
+      offset%= capacity();
+    offset+= START_OFFSET;
+    ut_ad(length >= (offset & write_size_1));
+    ut_ad(write_size_1 >= 511);
+
+    const byte *const write_buf{buf};
+    byte *const re_write_buf{resizing == NOT_RESIZING ? nullptr : resize_buf};
+    ut_ad(resizing == RETAIN_LATCH ||
+          (resizing == NOT_RESIZING) == !re_write_buf);
+    ut_ad(!re_write_buf == !resize_flush_buf);
+    if (resizing == RESIZING)
+#ifdef _MSC_VER
+      __assume(re_write_buf != nullptr);
+#else
+      if (!re_write_buf) __builtin_unreachable();
+#endif
+    offset&= ~lsn_t{write_size_1};
+
+    if (length <= write_size_1)
+    {
+      ut_ad(!((length ^ (size_t(lsn) - size_t(first_lsn))) & write_size_1));
+      /* Keep filling the same buffer until we have more than one block. */
+      MEM_MAKE_DEFINED(buf + length, (write_size_1 + 1) - length);
+      buf[length]= 0; /* ensure that recovery catches EOF */
+      if (UNIV_LIKELY_NULL(re_write_buf))
+      {
+        MEM_MAKE_DEFINED(re_write_buf + length, (write_size_1 + 1) - length);
+        re_write_buf[length]= 0;
+      }
+      length= write_size_1 + 1;
+    }
+    else
+    {
+      const size_t new_buf_free{length & write_size_1};
+      base+= length & ~write_size_1;
+      ut_ad(new_buf_free == ((lsn - first_lsn) & write_size_1));
+      write_to_buf+= size_t(write_lsn_offset >> WRITE_TO_BUF_SHIFT);
+      /* This synchronizes with get_lsn_approx();
+      we must store write_lsn_offset before base_lsn. */
+      write_lsn_offset.store(new_buf_free, std::memory_order_relaxed);
+      base_lsn.store(base, std::memory_order_release);
+
+      if (new_buf_free)
+      {
+        /* The rest of the block will be written as garbage.
+        (We want to avoid memset() while holding exclusive log_sys.latch)
+        This block will be overwritten later, once records beyond
+        the current LSN are generated. */
+        MEM_MAKE_DEFINED(buf + length, (write_size_1 + 1) - new_buf_free);
+        buf[length]= 0; /* allow recovery to catch EOF faster */
+        if (UNIV_LIKELY_NULL(re_write_buf))
+          MEM_MAKE_DEFINED(re_write_buf + length, (write_size_1 + 1) -
+                           new_buf_free);
+        length&= ~write_size_1;
+        memcpy_aligned<16>(flush_buf, buf + length, (new_buf_free + 15) & ~15);
+        if (UNIV_LIKELY_NULL(re_write_buf))
+        {
+          memcpy_aligned<16>(resize_flush_buf, re_write_buf + length,
+                             (new_buf_free + 15) & ~15);
+          re_write_buf[length + new_buf_free]= 0;
+        }
+        length+= write_size_1 + 1;
+      }
+
+      std::swap(buf, flush_buf);
+      if (UNIV_LIKELY_NULL(re_write_buf))
+        std::swap(resize_buf, resize_flush_buf);
+    }
+
+    ut_ad(base + (write_lsn_offset & (WRITE_TO_BUF - 1)) == lsn);
+    write_to_log++;
+    DBUG_PRINT("ib_log", ("write " LSN_PF " to " LSN_PF " at " LSN_PF,
+                          write_lsn, lsn, offset));
+
+    if (resizing != RESIZING && archive && offset + length > file_size)
+    {
+      archive_new_write(write_buf, length, offset);
+      if (resizing != RETAIN_LATCH)
+        latch.wr_unlock();
+      goto written;
+    }
+
+    if (resizing != RETAIN_LATCH)
+      latch.wr_unlock();
+
+    /* Do the write to the log file */
+    ut_ad(file_size - offset <= capacity());
+    log_write_buf(file_size - offset, write_buf, length, offset);
+
+    if (UNIV_LIKELY_NULL(re_write_buf))
+      resize_write_buf(re_write_buf, length);
+  written:
+    write_lsn= lsn;
+
+    if (UNIV_UNLIKELY(srv_shutdown_state > SRV_SHUTDOWN_INITIATED))
+    {
+      service_manager_extend_timeout(INNODB_EXTEND_TIMEOUT_INTERVAL,
+                                     "InnoDB log write: " LSN_PF, write_lsn);
+    }
+  }
+
+  return lsn;
+}
+
+bool log_t::flush(lsn_t lsn) noexcept
+{
+  ut_ad(lsn >= get_flushed_lsn());
+  flush_lock.set_pending(lsn);
+  const bool success{log_write_through || log.flush()};
+  if (UNIV_LIKELY(success))
+  {
+    flushed_to_disk_lsn.store(lsn, std::memory_order_release);
+    log_flush_notify(lsn);
+  }
+  return success;
+}
+
+/** Ensure that previous log writes are durable.
+@param lsn  previously written LSN
+@return new durable lsn target
+@retval 0  if there are no pending callbacks on flush_lock
+           or there is another group commit lead.
+*/
+static lsn_t log_flush(lsn_t lsn) noexcept
+{
+  ut_ad(!log_sys.is_mmap());
+  ut_a(log_sys.flush(lsn));
+  DBUG_EXECUTE_IF("crash_after_log_write_upto", DBUG_SUICIDE(););
+  return flush_lock.release(lsn);
+}
+
+static const completion_callback dummy_callback{[](void *) {},nullptr};
 
 /** Ensure that the log has been written to the log file up to a given
 log entry (such as that of a transaction commit). Start a new write, or
 wait and check if an already running write is covering the request.
-@param[in]	lsn		log sequence number that should be
-included in the redo log file write
-@param[in]	flush_to_disk	whether the written log should also
-be flushed to the file system
-@param[in]	rotate_key	whether to rotate the encryption key */
-void log_write_up_to(lsn_t lsn, bool flush_to_disk, bool rotate_key,
-                     const completion_callback *callback)
+@param lsn      log sequence number that should be included in the file write
+@param durable  whether the write needs to be durable
+@param callback log write completion callback */
+void log_write_up_to(lsn_t lsn, bool durable,
+                     const completion_callback *callback) noexcept
 {
   ut_ad(!srv_read_only_mode);
-  ut_ad(!rotate_key || flush_to_disk);
   ut_ad(lsn != LSN_MAX);
-
-  if (recv_no_ibuf_operations)
+  ut_ad(lsn != 0);
+#ifdef HAVE_PMEM
+  if (log_sys.is_mmap())
   {
-    /* Recovery is running and no operations on the log files are
-    allowed yet (the variable name .._no_ibuf_.. is misleading) */
-    ut_a(!callback);
+    if (durable)
+      log_write_persist(lsn);
+    else
+      ut_ad(!callback);
     return;
   }
+#endif
 
 repeat:
-  lsn_t ret_lsn1= 0, ret_lsn2= 0;
-
-  if (flush_to_disk)
+  if (durable)
   {
     if (flush_lock.acquire(lsn, callback) != group_commit_lock::ACQUIRED)
       return;
-    flush_lock.set_pending(log_sys.get_lsn());
+    /* Promise to other concurrent flush_lock.acquire() that we
+    will be durable at least up to the current LSN. The LSN may still
+    advance when we acquire log_sys.latch below. */
+    if (lsn > log_sys.get_flushed_lsn())
+      flush_lock.set_pending(lsn);
   }
 
-  if (write_lock.acquire(lsn, flush_to_disk ? nullptr : callback) ==
+  lsn_t pending_write_lsn= 0, pending_flush_lsn= 0, flush_ahead= 0;
+
+  if (write_lock.acquire(lsn, durable ? nullptr : callback) ==
       group_commit_lock::ACQUIRED)
   {
-    mysql_mutex_lock(&log_sys.mutex);
-    lsn_t write_lsn= log_sys.get_lsn();
-    write_lock.set_pending(write_lsn);
-    if (flush_to_disk)
-      flush_lock.set_pending(write_lsn);
-    log_write(rotate_key);
+    ut_ad(!recv_no_log_write || srv_operation != SRV_OPERATION_NORMAL);
+    log_sys.latch.wr_lock();
+    ut_ad(!log_sys.is_mmap());
+    if (log_sys.archive)
+    {
+      flush_ahead= log_sys.get_lsn();
+      if (flush_ahead <= log_sys.get_first_lsn() + log_sys.capacity())
+        flush_ahead= 0;
+    }
 
-    ut_a(log_sys.write_lsn == write_lsn);
-    ret_lsn1= write_lock.release(write_lsn);
+    pending_write_lsn= write_lock.release(log_sys.writer());
   }
 
-  if (flush_to_disk)
-  {
-    /* Flush the highest written lsn.*/
-    auto flush_lsn = write_lock.value();
-    flush_lock.set_pending(flush_lsn);
-    log_write_flush_to_disk_low(flush_lsn);
-    ret_lsn2= flush_lock.release(flush_lsn);
+  if (durable)
+    pending_flush_lsn= log_flush(write_lock.value());
 
-    log_flush_notify(flush_lsn);
-    DBUG_EXECUTE_IF("crash_after_log_write_upto", DBUG_SUICIDE(););
-  }
+  if (UNIV_UNLIKELY(flush_ahead != 0))
+    /* Ensure that a call to log_t::archive_new_write() will be
+    completed by log_t::write_checkpoint(). */
+    buf_flush_ahead(lsn, false);
 
-  if (ret_lsn1 || ret_lsn2)
+  if (pending_write_lsn || pending_flush_lsn)
   {
-    /*
-     There is no new group commit lead, some async waiters could stall.
-     Rerun log_write_up_to(), to prevent that.
-    */
-    lsn= std::max(ret_lsn1, ret_lsn2);
-    static const completion_callback dummy{[](void *) {},nullptr};
-    callback= &dummy;
+    /* There is no new group commit lead; some async waiters could stall. */
+    callback= &dummy_callback;
+    lsn= std::max(pending_write_lsn, pending_flush_lsn);
     goto repeat;
   }
 }
 
+void log_t::set_recovered_lsn(lsn_t lsn) noexcept
+{
+  ut_ad(latch_have_wr());
+  if (archive)
+    unstash_archive_file();
+  uint64_t lsn_offset= ((write_size - 1) & (lsn - first_lsn));
+  write_lsn_offset= lsn_offset;
+  base_lsn.store(lsn - lsn_offset, std::memory_order_relaxed);
+  flushed_to_disk_lsn.store(lsn, std::memory_order_relaxed);
+  write_lsn= lsn;
+  latch.wr_unlock();
+  /* Ensure that log_write_up_to(lsn) will be a no-op. */
+  if (flush_lock.acquire(lsn, nullptr) == group_commit_lock::ACQUIRED)
+    flush_lock.release(lsn);
+  if (write_lock.acquire(lsn, nullptr) == group_commit_lock::ACQUIRED)
+    write_lock.release(lsn);
+  latch.wr_lock();
+}
+
+static lsn_t log_writer() noexcept
+{
+  return log_sys.write_buf<log_t::NOT_RESIZING>();
+}
+
+ATTRIBUTE_COLD static lsn_t log_writer_resizing() noexcept
+{
+  return log_sys.write_buf<log_t::RESIZING>();
+}
+
+void log_t::writer_update(bool resizing) noexcept
+{
+  ut_ad(latch_have_wr());
+  ut_ad(resizing == (resize_in_progress() > 1));
+  writer= resizing ? log_writer_resizing : log_writer;
+  mtr_t::finisher_update();
+}
+
 /** Write to the log file up to the last log entry.
-@param sync  whether to wait for a durable write to complete */
-void log_buffer_flush_to_disk(bool sync)
+@param durable  whether to wait for a durable write to complete */
+void log_buffer_flush_to_disk(bool durable) noexcept
 {
-  log_write_up_to(log_sys.get_lsn(std::memory_order_acquire), sync);
+  log_write_up_to(log_get_lsn(), durable);
 }
 
-/** Prepare to invoke log_write_and_flush(), before acquiring log_sys.mutex. */
-ATTRIBUTE_COLD void log_write_and_flush_prepare()
+/** Prepare to invoke log_write_and_flush(), before acquiring log_sys.latch. */
+ATTRIBUTE_COLD void log_write_and_flush_prepare() noexcept
 {
-  mysql_mutex_assert_not_owner(&log_sys.mutex);
+#ifdef HAVE_PMEM
+  if (log_sys.is_mmap())
+    return;
+#endif
 
-  while (flush_lock.acquire(log_sys.get_lsn() + 1, nullptr) !=
+  while (flush_lock.acquire(log_get_lsn() + 1, nullptr) !=
          group_commit_lock::ACQUIRED);
-  while (write_lock.acquire(log_sys.get_lsn() + 1, nullptr) !=
+  while (write_lock.acquire(log_get_lsn() + 1, nullptr) !=
          group_commit_lock::ACQUIRED);
 }
 
-/** Durably write the log and release log_sys.mutex */
-ATTRIBUTE_COLD void log_write_and_flush()
+void log_t::clear_mmap() noexcept
+{
+  ut_ad(latch_have_wr());
+  ut_ad(is_mmap());
+  ut_ad(!srv_read_only_mode || recv_sys.rpo);
+
+  if (recv_sys.rpo && recv_sys.rpo < get_flushed_lsn())
+    return;
+
+  latch.wr_unlock();
+  log_resize_acquire();
+  ut_ad(!resize_in_progress());
+  ut_d(extern bool ibuf_upgrade_was_needed;)
+  ut_ad(get_lsn() == get_flushed_lsn(std::memory_order_relaxed) ||
+        ibuf_upgrade_was_needed);
+#ifdef HAVE_PMEM
+  if (is_mmap_writeable())
+  {
+    ut_ad(next_checkpoint_no <= START_OFFSET / 8);
+    if (!recv_sys.rpo)
+    {
+      mprotect(buf, size_t(file_size), PROT_READ | PROT_WRITE);
+      if (archive)
+        /* Clear any garbage that may have been left behind by a
+        crash during write_checkpoint() or set_archive(). */
+        memset_aligned<4>(buf + next_checkpoint_no * 8, 0,
+                          START_OFFSET - (next_checkpoint_no * 8));
+    }
+  }
+  else if (is_opened())
+#endif
+  {
+    ut_ad(write_lsn == get_lsn());
+
+    if (buf) /* this may be invoked while creating a new database */
+    {
+      alignas(16) byte log_block[log_t::WRITE_SIZE_MAX];
+      const size_t bs{write_size};
+      {
+        ut_ad(write_lsn >= first_lsn);
+        uint64_t bf{write_lsn - first_lsn};
+        if (!archive && bf > capacity())
+          bf%= capacity();
+        bf+= START_OFFSET;
+        const size_t bs_1{bs - 1};
+        write_lsn_offset= bf & bs_1;
+        base_lsn.store(write_lsn - write_lsn_offset,
+                       std::memory_order_relaxed);
+        memcpy_aligned<16>(log_block, buf + (bf & ~uint64_t{bs_1}), bs);
+      }
+
+      close_file(false);
+      log_mmap= false;
+      buf_size= unsigned(std::min(uint64_t{buf_size}, capacity()));
+      ut_a(attach(log, file_size, READ_WRITE));
+      ut_ad(!is_mmap());
+
+      memcpy_aligned<16>(buf, log_block, bs);
+    }
+  }
+
+  write_lock.release(write_lock.value());
+  flush_lock.release(flush_lock.value());
+}
+
+/** Durably write the log up to log_sys.get_lsn(). */
+ATTRIBUTE_COLD void log_write_and_flush() noexcept
 {
   ut_ad(!srv_read_only_mode);
-  auto lsn= log_sys.get_lsn();
-  write_lock.set_pending(lsn);
-  log_write(false);
-  ut_a(log_sys.write_lsn == lsn);
-  write_lock.release(lsn);
-
-  lsn= write_lock.value();
-  flush_lock.set_pending(lsn);
-  log_write_flush_to_disk_low(lsn);
-  flush_lock.release(lsn);
-}
-
-/********************************************************************
-
-Tries to establish a big enough margin of free space in the log buffer, such
-that a new log entry can be catenated without an immediate need for a flush. */
-ATTRIBUTE_COLD static void log_flush_margin()
-{
-	lsn_t	lsn	= 0;
-
-	mysql_mutex_lock(&log_sys.mutex);
-
-	if (log_sys.buf_free > log_sys.max_buf_free) {
-		/* We can write during flush */
-		lsn = log_sys.get_lsn();
-	}
-
-	mysql_mutex_unlock(&log_sys.mutex);
-
-	if (lsn) {
-		log_write_up_to(lsn, false);
-	}
-}
-
-/** Write checkpoint info to the log header and release log_sys.mutex.
-@param[in]	end_lsn	start LSN of the FILE_CHECKPOINT mini-transaction */
-ATTRIBUTE_COLD void log_write_checkpoint_info(lsn_t end_lsn)
-{
-	ut_ad(!srv_read_only_mode);
-	ut_ad(end_lsn == 0 || end_lsn >= log_sys.next_checkpoint_lsn);
-	ut_ad(end_lsn <= log_sys.get_lsn());
-	ut_ad(end_lsn + SIZE_OF_FILE_CHECKPOINT <= log_sys.get_lsn()
-	      || srv_shutdown_state > SRV_SHUTDOWN_INITIATED);
-
-	DBUG_PRINT("ib_log", ("checkpoint " UINT64PF " at " LSN_PF
-			      " written",
-			      log_sys.next_checkpoint_no,
-			      log_sys.next_checkpoint_lsn));
-
-	byte* buf = log_sys.checkpoint_buf;
-	memset_aligned<OS_FILE_LOG_BLOCK_SIZE>(buf, 0, OS_FILE_LOG_BLOCK_SIZE);
-
-	mach_write_to_8(buf + LOG_CHECKPOINT_NO, log_sys.next_checkpoint_no);
-	mach_write_to_8(buf + LOG_CHECKPOINT_LSN, log_sys.next_checkpoint_lsn);
-
-	if (log_sys.is_encrypted()) {
-		log_crypt_write_checkpoint_buf(buf);
-	}
-
-	lsn_t lsn_offset
-		= log_sys.log.calc_lsn_offset(log_sys.next_checkpoint_lsn);
-	mach_write_to_8(buf + LOG_CHECKPOINT_OFFSET, lsn_offset);
-	mach_write_to_8(buf + LOG_CHECKPOINT_LOG_BUF_SIZE,
-			srv_log_buffer_size);
-	mach_write_to_8(buf + LOG_CHECKPOINT_END_LSN, end_lsn);
-
-	log_block_store_checksum(buf);
-
-	ut_ad(LOG_CHECKPOINT_1 < srv_page_size);
-	ut_ad(LOG_CHECKPOINT_2 < srv_page_size);
-
-	ut_ad(!log_sys.checkpoint_pending);
-	log_sys.checkpoint_pending = true;
-
-	mysql_mutex_unlock(&log_sys.mutex);
-
-	/* Note: We alternate the physical place of the checkpoint info.
-	See the (next_checkpoint_no & 1) below. */
-
-	log_sys.log.write((log_sys.next_checkpoint_no & 1) ? LOG_CHECKPOINT_2
-							   : LOG_CHECKPOINT_1,
-			  {buf, OS_FILE_LOG_BLOCK_SIZE});
-
-	log_sys.log.flush();
-
-	mysql_mutex_lock(&log_sys.mutex);
-
-	ut_ad(log_sys.checkpoint_pending);
-	log_sys.checkpoint_pending = false;
-
-	log_sys.next_checkpoint_no++;
-
-	log_sys.last_checkpoint_lsn = log_sys.next_checkpoint_lsn;
-
-	DBUG_PRINT("ib_log", ("checkpoint ended at " LSN_PF
-			      ", flushed to " LSN_PF,
-			      log_sys.next_checkpoint_lsn,
-			      log_sys.get_flushed_lsn()));
-
-	MONITOR_INC(MONITOR_NUM_CHECKPOINT);
-
-	if (log_sys.overwrite_warned) {
-		sql_print_information("InnoDB: Crash recovery was broken "
-				      "between LSN=" LSN_PF
-				      " and checkpoint LSN=" LSN_PF ".",
-				      log_sys.overwrite_warned,
-				      log_sys.next_checkpoint_lsn);
-		log_sys.overwrite_warned = 0;
-        }
-
-	mysql_mutex_unlock(&log_sys.mutex);
-}
-
-/****************************************************************//**
-Tries to establish a big enough margin of free space in the log, such
-that a new log entry can be catenated without an immediate need for a
-checkpoint. NOTE: this function may only be called if the calling thread
-owns no synchronization objects! */
-ATTRIBUTE_COLD static void log_checkpoint_margin()
-{
-  while (log_sys.check_flush_or_checkpoint())
+  ut_ad(!recv_sys.rpo);
+#ifdef HAVE_PMEM
+  if (log_sys.is_mmap())
+    log_sys.persist(log_sys.get_lsn());
+  else
+#endif
   {
-    mysql_mutex_lock(&log_sys.mutex);
+    const lsn_t lsn{log_sys.write_buf<log_t::RETAIN_LATCH>()};
+    write_lock.release(lsn);
+    log_flush(lsn);
+  }
+}
+
+ATTRIBUTE_COLD void log_t::checkpoint_margin() noexcept
+{
+  ut_ad(this == &log_sys);
+  ut_ad(!recv_no_log_write);
+  ut_ad(!recv_sys.rpo);
+
+  thd_wait_begin(nullptr, THD_WAIT_DISKIO);
+  tpool::tpool_wait_begin();
+
+  while (check_for_checkpoint())
+  {
+    latch.wr_lock();
     ut_ad(!recv_no_log_write);
 
-    if (!log_sys.check_flush_or_checkpoint())
+    if (!check_for_checkpoint())
     {
-func_exit:
-      mysql_mutex_unlock(&log_sys.mutex);
-      return;
+    func_exit:
+      latch.wr_unlock();
+      break;
     }
 
-    const lsn_t lsn= log_sys.get_lsn();
-    const lsn_t checkpoint= log_sys.last_checkpoint_lsn;
-    const lsn_t sync_lsn= checkpoint + log_sys.max_checkpoint_age;
-    if (lsn <= sync_lsn)
+    const lsn_t last{last_checkpoint_lsn};
+    const lsn_t max_age{checkpoint_age_max()};
+    lsn_t lsn{first_lsn};
+
+    if (last < lsn);
+    else if (!archive)
     {
-#ifndef DBUG_OFF
-    skip_checkpoint:
-#endif
-      log_sys.set_check_flush_or_checkpoint(false);
-      goto func_exit;
+      lsn= get_lsn();
+      if (lsn - last <= max_age || DBUG_IF("ib_log_checkpoint_avoid_hard"))
+      {
+      done:
+        set_check_for_checkpoint(false);
+        goto func_exit;
+      }
+      lsn-= max_age;
     }
+    else if (resize_log.is_opened() && resize_log.m_file != log.m_file)
+      lsn+= capacity();
+    else
+      goto done;
 
-    DBUG_EXECUTE_IF("ib_log_checkpoint_avoid_hard", goto skip_checkpoint;);
-
-    mysql_mutex_unlock(&log_sys.mutex);
+    ut_ad(lsn <= get_lsn());
+    mysql_mutex_lock(&buf_pool.flush_list_mutex);
 
     /* We must wait to prevent the tail of the log overwriting the head. */
-    buf_flush_wait_flushed(std::min(sync_lsn, checkpoint + (1U << 20)));
-    /* Sleep to avoid a thundering herd */
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    buf_flush_wait(lsn, false);
+    latch.wr_unlock();
+    mysql_mutex_unlock(&buf_pool.flush_list_mutex);
   }
-}
 
-/**
-Checks that there is enough free space in the log to start a new query step.
-Flushes the log buffer or makes a new checkpoint if necessary. NOTE: this
-function may only be called if the calling thread owns no synchronization
-objects! */
-ATTRIBUTE_COLD void log_check_margins()
-{
-  do
-  {
-    log_flush_margin();
-    log_checkpoint_margin();
-    ut_ad(!recv_no_log_write);
-  }
-  while (log_sys.check_flush_or_checkpoint());
+  tpool::tpool_wait_end();
+  thd_wait_end(nullptr);
 }
 
 /** Wait for a log checkpoint if needed.
 NOTE that this function may only be called while not holding
 any synchronization objects except dict_sys.latch. */
-void log_free_check()
+void log_free_check() noexcept
 {
   ut_ad(!lock_sys.is_holder());
-  if (log_sys.check_flush_or_checkpoint())
-    log_check_margins();
+  if (log_sys.check_for_checkpoint())
+    log_sys.checkpoint_margin();
 }
 
-extern void buf_resize_shutdown();
-
-/** Make a checkpoint at the latest lsn on shutdown. */
-ATTRIBUTE_COLD void logs_empty_and_mark_files_at_shutdown()
+/** Make a checkpoint at the latest lsn on shutdown.
+@return the shutdown LSN */
+ATTRIBUTE_COLD lsn_t logs_empty_and_mark_files_at_shutdown() noexcept
 {
-	lsn_t			lsn;
 	ulint			count = 0;
 
-	ib::info() << "Starting shutdown...";
+	sql_print_information("InnoDB: Starting shutdown...");
+	ut_ad(buf_pool.is_initialised() || !srv_was_started);
+	ut_ad(!srv_read_only_mode || recv_sys.rpo);
 
-	/* Wait until the master thread and all other operations are idle: our
+	/* Wait until the master task and all other operations are idle: our
 	algorithm only works if the server is idle at shutdown */
-	bool do_srv_shutdown = false;
 	if (srv_master_timer) {
-		do_srv_shutdown = srv_fast_shutdown < 2;
 		srv_master_timer.reset();
 	}
 
-	/* Wait for the end of the buffer resize task.*/
-	buf_resize_shutdown();
+	buf_mem_pressure_shutdown();
 	dict_stats_shutdown();
-	btr_defragment_shutdown();
 
 	srv_shutdown_state = SRV_SHUTDOWN_CLEANUP;
 
 	if (srv_buffer_pool_dump_at_shutdown &&
-		!srv_read_only_mode && srv_fast_shutdown < 2) {
+		!recv_sys.rpo && srv_fast_shutdown < 2) {
 		buf_dump_start();
 	}
 	srv_monitor_timer.reset();
 
-	if (do_srv_shutdown) {
-		srv_shutdown(srv_fast_shutdown == 0);
+	constexpr ulint COUNT_INTERVAL{600};
+	if (false) {
+	loop:
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		count++;
 	}
 
-
-loop:
 	ut_ad(lock_sys.is_initialised() || !srv_was_started);
 	ut_ad(log_sys.is_initialised() || !srv_was_started);
 	ut_ad(fil_system.is_initialised() || !srv_was_started);
-
-#define COUNT_INTERVAL 600U
-#define CHECK_INTERVAL 100000U
-	std::this_thread::sleep_for(std::chrono::microseconds(CHECK_INTERVAL));
-
-	count++;
 
 	/* Check that there are no longer transactions, except for
 	PREPARED ones. We need this wait even for the 'very fast'
 	shutdown, because the InnoDB layer may have committed or
 	prepared transactions and we don't want to lose them. */
 
-	if (ulint total_trx = srv_was_started && !srv_read_only_mode
+	if (ulint total_trx = srv_was_started && !recv_sys.rpo
 	    && srv_force_recovery < SRV_FORCE_NO_TRX_UNDO
 	    ? trx_sys.any_active_transactions() : 0) {
 
 		if (srv_print_verbose_log && count > COUNT_INTERVAL) {
 			service_manager_extend_timeout(
-				COUNT_INTERVAL * CHECK_INTERVAL/1000000 * 2,
-				"Waiting for %lu active transactions to finish",
-				(ulong) total_trx);
-			ib::info() << "Waiting for " << total_trx << " active"
-				<< " transactions to finish";
-
+				unsigned(COUNT_INTERVAL / 5),
+				"Waiting for %zu active transactions to finish",
+				total_trx);
+			sql_print_information("InnoDB: Waiting for %zu active"
+					      " transactions to finish",
+					      total_trx);
 			count = 0;
 		}
 
@@ -1029,19 +2327,17 @@ loop:
 	}
 
 	/* We need these threads to stop early in shutdown. */
-	const char* thread_name = srv_fast_shutdown != 2
-		&& trx_rollback_is_active
-		? "rollback of recovered transactions" : nullptr;
+	const char* thread_name= nullptr;
 
 	if (thread_name) {
-		ut_ad(!srv_read_only_mode);
+		ut_ad(!recv_sys.rpo);
 wait_suspend_loop:
 		service_manager_extend_timeout(
-			COUNT_INTERVAL * CHECK_INTERVAL/1000000 * 2,
+			unsigned(COUNT_INTERVAL / 5),
 			"Waiting for %s to exit", thread_name);
 		if (srv_print_verbose_log && count > COUNT_INTERVAL) {
-			ib::info() << "Waiting for " << thread_name
-				   << " to exit";
+			sql_print_information("InnoDB: Waiting for %s to exit",
+					      thread_name);
 			count = 0;
 		}
 		goto loop;
@@ -1056,83 +2352,36 @@ wait_suspend_loop:
 		goto wait_suspend_loop;
 	}
 
-	if (buf_page_cleaner_is_active) {
-		thread_name = "page cleaner thread";
-		pthread_cond_signal(&buf_pool.do_flush_list);
-		goto wait_suspend_loop;
-	}
-
-	buf_load_dump_end();
-
-	if (!buf_pool.is_initialised()) {
-		ut_ad(!srv_was_started);
-	} else {
-		buf_flush_buffer_pool();
-	}
-
-	if (log_sys.is_initialised()) {
-		mysql_mutex_lock(&log_sys.mutex);
-		const size_t n_write{log_sys.checkpoint_pending};
-		const size_t n_flush{log_sys.get_pending_flushes()};
-		mysql_mutex_unlock(&log_sys.mutex);
-
-		if (n_write || n_flush) {
-			if (srv_print_verbose_log && count > 600) {
-				ib::info() << "Pending checkpoint_writes: "
-					<< n_write
-					<< ". Pending log flush writes: "
-					<< n_flush;
-				count = 0;
-			}
-			goto loop;
+	if (buf_pool.is_initialised()) {
+		if (srv_fast_shutdown != 2 && !srv_read_only_mode
+		    && srv_was_started) {
+			buf_flush_sync_batch(0, !recv_sys.rpo);
 		}
-	}
 
-	if (srv_fast_shutdown == 2 || !srv_was_started) {
-		if (!srv_read_only_mode && srv_was_started) {
+		buf_load_dump_end();
+		rollback_all_recovered_task.wait();
+
+		mysql_mutex_lock(&buf_pool.flush_list_mutex);
+		srv_shutdown_state = SRV_SHUTDOWN_LAST_PHASE;
+		while (buf_page_cleaner_is_active) {
+			pthread_cond_signal(&buf_pool.do_flush_list);
+			my_cond_wait(&buf_pool.done_flush_list,
+				     &buf_pool.flush_list_mutex.m_mutex);
+		}
+		mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+
+		if (srv_fast_shutdown == 2 && !recv_sys.rpo) {
 			sql_print_information(
 				"InnoDB: Executing innodb_fast_shutdown=2."
 				" Next startup will execute crash recovery!");
-
-			/* In this fastest shutdown we do not flush the
-			buffer pool:
-
-			it is essentially a 'crash' of the InnoDB server.
-			Make sure that the log is all flushed to disk, so
-			that we can recover all committed transactions in
-			a crash recovery. */
 			log_buffer_flush_to_disk();
 		}
-
-		srv_shutdown_state = SRV_SHUTDOWN_LAST_PHASE;
-		return;
 	}
 
-	if (!srv_read_only_mode) {
-		service_manager_extend_timeout(INNODB_EXTEND_TIMEOUT_INTERVAL,
-			"ensuring dirty buffer pool are written to log");
-		log_make_checkpoint();
-
-		mysql_mutex_lock(&log_sys.mutex);
-
-		lsn = log_sys.get_lsn();
-
-		const bool lsn_changed = lsn != log_sys.last_checkpoint_lsn
-			&& lsn != log_sys.last_checkpoint_lsn
-			+ SIZE_OF_FILE_CHECKPOINT;
-		ut_ad(lsn >= log_sys.last_checkpoint_lsn);
-
-		mysql_mutex_unlock(&log_sys.mutex);
-
-		if (lsn_changed) {
-			goto loop;
-		}
-
-		log_sys.log.flush();
-	} else {
-		lsn = recv_sys.recovered_lsn;
+	const lsn_t lsn{log_get_lsn()};
+	if (srv_fast_shutdown == 2 || !srv_was_started) {
+		return lsn;
 	}
-
 	srv_shutdown_state = SRV_SHUTDOWN_LAST_PHASE;
 
 	/* Make some checks that the server really is quiet */
@@ -1140,33 +2389,19 @@ wait_suspend_loop:
 
 	service_manager_extend_timeout(INNODB_EXTEND_TIMEOUT_INTERVAL,
 				       "Free innodb buffer pool");
+	/* There could be pending writes to the temporary tablespace. */
+	os_aio_wait_until_no_pending_writes(false);
+	/* Some recently triggered read-ahead may be pending. */
+	os_aio_wait_until_no_pending_reads(false);
+	ut_d(mysql_mutex_lock(&buf_pool.mutex));
 	ut_d(buf_pool.assert_all_freed());
-
-	ut_a(lsn == log_sys.get_lsn()
+	ut_d(mysql_mutex_unlock(&buf_pool.mutex));
+	ut_a(lsn == log_sys.last_checkpoint_lsn + SIZE_OF_FILE_CHECKPOINT
+	     + 8 * log_sys.is_encrypted()
+	     || recv_sys.rpo
 	     || srv_force_recovery == SRV_FORCE_NO_LOG_REDO);
-
-	if (UNIV_UNLIKELY(lsn < recv_sys.recovered_lsn)) {
-		ib::error() << "Shutdown LSN=" << lsn
-			    << " is less than start LSN="
-			    << recv_sys.recovered_lsn;
-	}
-
-	srv_shutdown_lsn = lsn;
-
-	if (!srv_read_only_mode) {
-		dberr_t err = fil_write_flushed_lsn(lsn);
-
-		if (err != DB_SUCCESS) {
-			ib::error() << "Writing flushed lsn " << lsn
-				<< " failed; error=" << err;
-		}
-	}
-
-	/* Make some checks that the server really is quiet */
-	ut_ad(!srv_any_background_activity());
-
-	ut_a(lsn == log_sys.get_lsn()
-	     || srv_force_recovery == SRV_FORCE_NO_LOG_REDO);
+	ut_a(lsn >= recv_sys.lsn);
+	return lsn;
 }
 
 /******************************************************//**
@@ -1176,60 +2411,22 @@ log_print(
 /*======*/
 	FILE*	file)	/*!< in: file where to print */
 {
-	double	time_elapsed;
-	time_t	current_time;
-
-	mysql_mutex_lock(&log_sys.mutex);
+	log_sys.latch.wr_lock();
 
 	const lsn_t lsn= log_sys.get_lsn();
 	mysql_mutex_lock(&buf_pool.flush_list_mutex);
 	const lsn_t pages_flushed = buf_pool.get_oldest_modification(lsn);
 	mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+	const lsn_t flushed_lsn{log_sys.get_flushed_lsn()};
+	const lsn_t checkpoint_lsn{log_sys.last_checkpoint_lsn};
+	log_sys.latch.wr_unlock();
 
 	fprintf(file,
 		"Log sequence number " LSN_PF "\n"
 		"Log flushed up to   " LSN_PF "\n"
 		"Pages flushed up to " LSN_PF "\n"
 		"Last checkpoint at  " LSN_PF "\n",
-		lsn,
-		log_sys.get_flushed_lsn(),
-		pages_flushed,
-		lsn_t{log_sys.last_checkpoint_lsn});
-
-	current_time = time(NULL);
-
-	time_elapsed = difftime(current_time,
-				log_sys.last_printout_time);
-
-	if (time_elapsed <= 0) {
-		time_elapsed = 1;
-	}
-
-	fprintf(file,
-		ULINTPF " pending log flushes, "
-		ULINTPF " pending chkp writes\n"
-		ULINTPF " log i/o's done, %.2f log i/o's/second\n",
-		log_sys.pending_flushes.load(),
-		ulint{log_sys.checkpoint_pending},
-		log_sys.n_log_ios,
-		static_cast<double>(
-			log_sys.n_log_ios - log_sys.n_log_ios_old)
-		/ time_elapsed);
-
-	log_sys.n_log_ios_old = log_sys.n_log_ios;
-	log_sys.last_printout_time = current_time;
-
-	mysql_mutex_unlock(&log_sys.mutex);
-}
-
-/**********************************************************************//**
-Refreshes the statistics used to print per-second averages. */
-void
-log_refresh_stats(void)
-/*===================*/
-{
-	log_sys.n_log_ios_old = log_sys.n_log_ios;
-	log_sys.last_printout_time = time(NULL);
+		lsn, flushed_lsn, pages_flushed, checkpoint_lsn);
 }
 
 /** Shut down the redo log subsystem. */
@@ -1237,27 +2434,25 @@ void log_t::close()
 {
   ut_ad(this == &log_sys);
   if (!is_initialised()) return;
-  m_initialised= false;
-  log.close();
+  close_file();
 
-  ut_free_dodump(buf, srv_log_buffer_size);
-  buf= nullptr;
-  ut_free_dodump(flush_buf, srv_log_buffer_size);
-  flush_buf= nullptr;
+  ut_ad(!checkpoint_buf);
+  ut_ad(!buf);
+  ut_ad(!flush_buf);
+  base_lsn.store(0, std::memory_order_relaxed);
 
-  mysql_mutex_destroy(&mutex);
-  mysql_mutex_destroy(&flush_order_mutex);
+  latch.destroy();
+#ifdef HAVE_PMEM
+  resize_wrap_mutex.destroy();
+#endif
 
   recv_sys.close();
-
-  aligned_free(checkpoint_buf);
-  checkpoint_buf= nullptr;
 }
 
-std::string get_log_file_path(const char *filename)
+ATTRIBUTE_COLD std::string log_t::get_circular_path(size_t i)
 {
-  const size_t size= strlen(srv_log_group_home_dir) + /* path separator */ 1 +
-                     strlen(filename) + /* longest suffix */ 3;
+  ut_ad(i <= 101);
+  const size_t size= strlen(srv_log_group_home_dir) + sizeof "/ib_logfile101";
   std::string path;
   path.reserve(size);
   path.assign(srv_log_group_home_dir);
@@ -1271,27 +2466,10 @@ std::string get_log_file_path(const char *filename)
   default:
     path.push_back('/');
   }
-  path.append(filename);
-
-  return path;
+  return path.append("ib_logfile").append(std::to_string(i));
 }
 
-std::vector<std::string> get_existing_log_files_paths() {
-  std::vector<std::string> result;
-
-  for (int i= 0; i < 101; i++) {
-    auto path= get_log_file_path(LOG_FILE_NAME_PREFIX)
-                                 .append(std::to_string(i));
-    os_file_stat_t stat;
-    dberr_t err= os_file_get_status(path.c_str(), &stat, false, true);
-    if (err)
-      break;
-
-    if (stat.type != OS_FILE_TYPE_FILE)
-      break;
-
-    result.push_back(std::move(path));
-  }
-
-  return result;
+ATTRIBUTE_COLD std::string log_t::get_path() const
+{
+  return archive ? get_archive_path() : get_circular_path();
 }

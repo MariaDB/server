@@ -1,6 +1,7 @@
 /*
    Copyright (c) 2000, 2011, Oracle and/or its affiliates.
    Copyright (c) 2010, 2011, Monty Program Ab
+   Copyright (c) 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -56,7 +57,7 @@ pthread_mutexattr_t my_errorcheck_mutexattr;
 static pthread_mutex_t THR_LOCK_mutex;
 static ulong safe_mutex_count= 0;		/* Number of mutexes created */
 static ulong safe_mutex_id= 0;
-my_bool safe_mutex_deadlock_detector= 1;        /* On by default */
+READ_ONLY_SYSVAR my_bool safe_mutex_deadlock_detector= 1;   /* On by default */
 
 #ifdef SAFE_MUTEX_DETECT_DESTROY
 static struct st_safe_mutex_create_info_t *safe_mutex_create_root= NULL;
@@ -179,7 +180,7 @@ int safe_mutex_init(safe_mutex_t *mp,
                     const char *name, const char *file, uint line)
 {
   DBUG_ENTER("safe_mutex_init");
-  DBUG_PRINT("enter",("mutex: 0x%lx  name: %s", (ulong) mp, name));
+  DBUG_PRINT("enter",("mutex: %p  name: %s", mp, name));
   bzero((char*) mp,sizeof(*mp));
   pthread_mutex_init(&mp->global,MY_MUTEX_INIT_ERRCHK);
   pthread_mutex_init(&mp->mutex,attr);
@@ -227,8 +228,8 @@ int safe_mutex_lock(safe_mutex_t *mp, myf my_flags, const char *file,
                     uint line)
 {
   int error;
-  DBUG_PRINT("mutex", ("%s (0x%lx) locking", mp->name ? mp->name : "Null",
-                       (ulong) mp));
+  DBUG_PRINT("mutex", ("%s (%p) locking", mp->name, mp));
+  DBUG_ASSERT(mp->name);
   DBUG_PUSH_EMPTY;
 
   pthread_mutex_lock(&mp->global);
@@ -328,7 +329,8 @@ int safe_mutex_lock(safe_mutex_t *mp, myf my_flags, const char *file,
         */
         pthread_mutex_lock(&THR_LOCK_mutex);
 
-        if (!my_hash_search(mutex_root->locked_mutex, (uchar*) &mp->id, 0))
+        if (!my_hash_search(mutex_root->locked_mutex, (uchar*) &mp->id,
+                            sizeof(mp->id)))
         {
           safe_mutex_deadlock_t *deadlock;
           safe_mutex_t *mutex;
@@ -348,7 +350,8 @@ int safe_mutex_lock(safe_mutex_t *mp, myf my_flags, const char *file,
           mutex= mutex_root;
           do
           {
-            if (my_hash_search(mp->locked_mutex, (uchar*) &mutex->id, 0))
+            if (my_hash_search(mp->locked_mutex, (uchar*) &mutex->id,
+                               sizeof(mutex->id)))
             {
               print_deadlock_warning(mp, mutex);
               /* Mark wrong usage to avoid future warnings for same error */
@@ -392,7 +395,7 @@ int safe_mutex_lock(safe_mutex_t *mp, myf my_flags, const char *file,
 end:
   DBUG_POP_EMPTY;
   if (!error)
-    DBUG_PRINT("mutex", ("%s (0x%lx) locked", mp->name, (ulong) mp));
+    DBUG_PRINT("mutex", ("%s (%p) locked", mp->name, mp));
   return error;
 }
 
@@ -400,7 +403,7 @@ end:
 int safe_mutex_unlock(safe_mutex_t *mp,const char *file, uint line)
 {
   int error;
-  DBUG_PRINT("mutex", ("%s (0x%lx) unlocking", mp->name, (ulong) mp));
+  DBUG_PRINT("mutex", ("%s (%p) unlocking", mp->name, mp));
   pthread_mutex_lock(&mp->global);
   if (mp->count == 0)
   {
@@ -576,7 +579,7 @@ int safe_mutex_destroy(safe_mutex_t *mp, const char *file, uint line)
 {
   int error=0;
   DBUG_ENTER("safe_mutex_destroy");
-  DBUG_PRINT("enter", ("mutex: 0x%lx  name: %s", (ulong) mp, mp->name));
+  DBUG_PRINT("enter", ("mutex: %p  name: %s", mp, mp->name));
   if (!mp->file)
   {
     fprintf(stderr,
@@ -766,7 +769,8 @@ static my_bool remove_from_locked_mutex(void *m, void *remove)
                        delete_mutex->id, mp->id));
 
   found= (safe_mutex_deadlock_t *) my_hash_search(mp->locked_mutex,
-                                               (uchar*) &delete_mutex->id, 0);
+                                                 (uchar*) &delete_mutex->id,
+                                                 sizeof(delete_mutex->id));
   DBUG_ASSERT(found);
   if (found)
   {

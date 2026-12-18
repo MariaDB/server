@@ -14,6 +14,8 @@
 drop table if exists t1, t2;
 --enable_warnings
 
+--source include/test_db_charset_latin1.inc
+
 --echo #
 --echo # Bug#11765667: bug#58655: ASSERTION FAILED,
 --echo #                          SERVER CRASHES WITH MYSQLD GOT SIGNAL 6
@@ -2046,7 +2048,7 @@ select c1 from t1 group by (select c0 from t1 limit 1);
 drop table t1;
 
 # Bug #30495: optimize table t1,t2,t3 extended errors
-# (added more maintenace commands for Bug#20129
+# (added more maintenance commands for Bug#20129
 CREATE TABLE t1(a int)
 PARTITION BY RANGE (a) (
   PARTITION p1 VALUES LESS THAN (10),
@@ -3144,3 +3146,5 @@ DROP TABLE mdev20498;
 --echo #
 --echo # End of 10.6 tests
 --echo #
+
+--source include/test_db_charset_restore.inc

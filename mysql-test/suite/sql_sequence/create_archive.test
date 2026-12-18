@@ -1,0 +1,9 @@
+--source include/have_archive.inc
+create or replace sequence t1 engine=maria;
+show create sequence t1;
+show create table t1;
+select * from t1;
+--error ER_ILLEGAL_HA_CREATE_OPTION
+create or replace sequence t1 engine=archive;
+show create table t1;
+drop table t1;

@@ -23,6 +23,8 @@
 
 #include <my_attribute.h>
 #include <m_string.h>
+/* Provides portable uint64 type uint64_t */
+#include <stdint.h>
 
 enum loglevel {
    ERROR_LEVEL=       0,
@@ -34,7 +36,9 @@ enum loglevel {
 extern "C" {
 #endif
 
-#define MY_CS_NAME_SIZE			32
+#define MY_CS_CHARACTER_SET_NAME_SIZE   32
+#define MY_CS_COLLATION_NAME_SIZE       64
+
 #define MY_CS_CTYPE_TABLE_SIZE		257
 #define MY_CS_TO_LOWER_TABLE_SIZE	256
 #define MY_CS_TO_UPPER_TABLE_SIZE	256
@@ -51,7 +55,7 @@ extern "C" {
   Maximum character length of a string produced by wc_to_printable().
   Note, wc_to_printable() is currently limited to BMP.
   One non-printable or non-convertable character can produce a string
-  with at most 5 characters: \hhhh.
+  with at most 5 characters: \\hhhh.
   If we ever modify wc_to_printable() to support supplementary characters,
   e.g. \+hhhhhh, this constant should be changed to 8.
   Note, maximum octet length of a wc_to_printable() result can be calculated
@@ -77,30 +81,32 @@ extern "C" {
 typedef const struct my_charset_handler_st MY_CHARSET_HANDLER;
 typedef const struct my_collation_handler_st MY_COLLATION_HANDLER;
 
-typedef const struct unicase_info_st MY_UNICASE_INFO;
+typedef const struct casefold_info_st MY_CASEFOLD_INFO;
 typedef const struct uni_ctype_st MY_UNI_CTYPE;
 typedef const struct my_uni_idx_st MY_UNI_IDX;
 typedef uint16 decimal_digits_t;
 
-typedef struct unicase_info_char_st
+
+typedef struct casefold_info_char_t
 {
   uint32 toupper;
   uint32 tolower;
-  uint32 sort;
-} MY_UNICASE_CHARACTER;
+} MY_CASEFOLD_CHARACTER;
 
 
-struct unicase_info_st
+struct casefold_info_st
 {
   my_wc_t maxchar;
-  MY_UNICASE_CHARACTER **page;
+  const MY_CASEFOLD_CHARACTER * const *page;
+  const uint16 * const *simple_weight; /* For general_ci-alike collations */
+  /*
+    TRUE if an ASCII character can be converted to a non-ASCII character
+    by LOWER() or UPPER(), e.g. in Turkish: LOWER('I') -> U+0131,
+    UPPER('i') -> U+0130.
+  */
+  my_bool can_convert_to_non_ascii_on_casefolding;
 };
 
-
-extern MY_UNICASE_INFO my_unicase_default;
-extern MY_UNICASE_INFO my_unicase_turkish;
-extern MY_UNICASE_INFO my_unicase_mysql500;
-extern MY_UNICASE_INFO my_unicase_unicode520;
 
 #define MY_UCA_MAX_CONTRACTION 6
 /*
@@ -116,7 +122,7 @@ extern MY_UNICASE_INFO my_unicase_unicode520;
 */
 #define MY_UCA_MAX_WEIGHT_SIZE (8+1)               /* Including 0 terminator */
 #define MY_UCA_CONTRACTION_MAX_WEIGHT_SIZE (2*8+1) /* Including 0 terminator */
-#define MY_UCA_WEIGHT_LEVELS   2
+#define MY_UCA_WEIGHT_LEVELS   3
 
 typedef struct my_contraction_t
 {
@@ -135,8 +141,76 @@ typedef struct my_contraction_list_t
 
 my_bool my_uca_can_be_contraction_head(const MY_CONTRACTIONS *c, my_wc_t wc);
 my_bool my_uca_can_be_contraction_tail(const MY_CONTRACTIONS *c, my_wc_t wc);
-uint16 *my_uca_contraction2_weight(const MY_CONTRACTIONS *c,
-                                   my_wc_t wc1, my_wc_t wc2);
+const uint16 *my_uca_contraction2_weight(const MY_CONTRACTIONS *c,
+                                         my_wc_t wc1, my_wc_t wc2);
+
+
+typedef struct my_uca_weight2_t
+{
+  uint16 weight[2];
+} MY_UCA_WEIGHT2;
+
+
+/*
+  In DUCET as of Unicode-14.0.0:
+  - All characters in the range U+0000..U+007F (i.e. using one byte in utf8)
+    have not more than two weights on all weight levels.
+  - All characters in the range U+0080..U+07FF (i.e. using two bytes in utf8)
+    have not more than four weights on all weight levels.
+  Therefore the limit of 4 weights should cover all byte pairs
+  (i.e. two ASCII characters or one 2-byte character)
+  that are a subject for the "process 2 bytes at a time" optimization.
+  If some collation reorders any character from the mentioned ranges
+  in the way that it produces more weights, such character will not
+  be optimized, but will be correctly processed the slower mb_wc-based
+  method (1 character at a time).
+*/
+#define MY_UCA_2BYTES_MAX_WEIGHT_SIZE (4+1) /* Including 0 terminator */
+
+typedef struct my_uca_2bytes_item_t
+{
+  uint16 weight[MY_UCA_2BYTES_MAX_WEIGHT_SIZE];
+} MY_UCA_2BYTES_ITEM;
+
+
+typedef struct my_uca_level_booster_t
+{
+  /*
+    A helper array to process 2 bytes at a time during string comparison.
+    It maps all 2-bytes sequences that make:
+    - two ASCII characters or
+    - one 2-byte character
+    to their weights. The weight length is limited to
+    MY_UCA_2BYTES_MAX_WEIGHT_SIZE-1 weights.
+    This array is used in the main loop optimization.
+  */
+  MY_UCA_2BYTES_ITEM weight_strings_2bytes[0x10000];
+  /*
+    A helper array to process 2bytes at a time during string comparison,
+    with an even more efficient way than the above one.
+    The weight size is limited to 2 weights, so it's used for the cases
+    when 2 input bytes produce 1 or 2 weights.
+    This limit makes the code using this array even simpler and faster.
+    This array is used for prefix optimization.
+  */
+  MY_UCA_WEIGHT2 weight_strings_2bytes_to_1_or_2_weights[0x10000];
+
+  /*
+    A helper array to process one-character ASCII strings.
+    Suitable only for stand-alone characters,
+    which are known not to be contraction parts,
+    e.g. the very last character of a string.
+  */
+  uint16 weight_1byte_to_1weight_standalone[0x100];
+
+} MY_UCA_LEVEL_BOOSTER;
+
+
+typedef struct my_uca_contraction_hash_t
+{
+  size_t nitems_alloced;
+  MY_CONTRACTION *item;
+} MY_UCA_CONTRACTION_HASH;
 
 
 /* Collation weights on a single level (e.g. primary, secondary, tertiary) */
@@ -147,6 +221,8 @@ typedef struct my_uca_level_info_st
   uint16  **weights;
   MY_CONTRACTIONS contractions;
   uint    levelno;
+  MY_UCA_CONTRACTION_HASH contraction_hash;
+  MY_UCA_LEVEL_BOOSTER *booster;
 } MY_UCA_WEIGHT_LEVEL;
 
 
@@ -167,6 +243,9 @@ typedef struct uca_info_st
   my_wc_t last_trailing;
   my_wc_t first_variable;
   my_wc_t last_variable;
+
+  /* Unicode version */
+  uint version;
 
 } MY_UCA_INFO;
 
@@ -225,16 +304,155 @@ extern MY_UNI_CTYPE my_uni_ctype[256];
 #define MY_CS_NON1TO1 0x40000  /* Has a complex mapping from characters
                                   to weights, e.g. contractions, expansions,
                                   ignorable characters */
+#define MY_CS_UPPER_EQUAL_AS_EQUAL 0x80000 /* (UPPER(x)=UPPER(y)) <=> (x=y)*/
+/*
+  MY_CS_ASCII_CASEUP_CI means that the collation maps lower case ASCII
+  letters a-z to their upper case counter parts A-Z, and sorts the ASCII
+  range according to the code point otherwise. Therefore the underscore
+  (0x5F) sorts after the letters. A collation which converts upper case
+  letters to lower case would sort the underscore before the letters.
+  Sorting on the non-ASCII range can be any, not necessarily
+  according to the code point.
+*/
+#define MY_CS_ASCII_CASEUP_CI     0x100000 /* ASCII CASEUP CI sorting */
+/*
+  MY_CS_IDENT_CASEUP_CI means that the collation maps lower case ASCII
+  letters a-z to their upper case counter parts A-Z, and sorts "identifier"
+  ranges (0-9,A-Z,_) according to the code point. As a-z are folded
+  to A-Z, the order is: digits < letters (case insensitive) < underscore,
+  i.e. the underscore (0x5F) sorts after all letters.
+  Sorting on the other ASCII characters is not important, sorting on
+  non-ASCII characters is not important.
+*/
+#define MY_CS_IDENT_CASEUP_CI     0x200000 /* CASEUP CI sorting, IDENT range */
+/*
+  MY_CS_ASCII_STD_UCA means that the collation sorts all characters in the
+  range U+0000..U+007F like the default (not-tailored) UCA collations do:
+  utf8mb3_unicode_ci, utf8mb3_uca1400_ai_ci.
+*/
+#define MY_CS_ASCII_STD_UCA       0x400000 /* Standard UCA sorting on ASCII */
+/*
+  MY_CS_DIGITS_STD means that the collation sorts the ASCII digits 0..9
+  in the code point order, and does not tailor them (no contractions,
+  expansions or ignorable digits). For a PAD collation it also means that
+  the space sorts before the digits, as a shorter string is padded with
+  spaces for comparison. Therefore strings consisting of ASCII digits
+  are compared in the same way in all collations having this flag
+  (with the same MY_CS_NOPAD), regardless of case sensitivity
+  and the order of letters.
+*/
+#define MY_CS_DIGITS_STD          0x800000 /* Standard sorting of 0..9 */
+/*
+  MY_CS_ASCII_MINUS_DOT_DIGITS means MY_CS_DIGITS_STD, and additionally,
+  the ASCII minus (-) sorts before the ASCII dot (.), which sorts before
+  the digits, and, for PAD collations, the space sorts before the minus.
+  Therefore strings consisting of minuses, dots and digits
+  (e.g. decimal numbers like '-10.5') are compared in the same way
+  in all collations having this flag (with the same MY_CS_NOPAD).
+*/
+#define MY_CS_ASCII_MINUS_DOT_DIGITS 0x1000000 /* Standard order of -.0..9 */
 #define MY_CHARSET_UNDEFINED 0
 
 /* Character repertoire flags */
 typedef enum enum_repertoire_t
 {
-  MY_REPERTOIRE_NONE=        0,
-  MY_REPERTOIRE_ASCII=       1, /* Pure ASCII            U+0000..U+007F */
-  MY_REPERTOIRE_EXTENDED=    2, /* Extended characters:  U+0080..U+FFFF */
-  MY_REPERTOIRE_UNICODE30=   3  /* ASCII | EXTENDED:     U+0000..U+FFFF */
+  MY_REPERTOIRE_NONE= 0,
+  /* ASCII digits 0..9 */
+  MY_REPERTOIRE_ASCII_DIGITS= 1,
+  /* ASCII letters A..Z */
+  MY_REPERTOIRE_ASCII_LETTERS_UPPER= 2,
+  /* ASCII letters a..z */
+  MY_REPERTOIRE_ASCII_LETTERS_LOWER= 4,
+  /* ASCII letters A..Z, a..z */
+  MY_REPERTOIRE_ASCII_LETTERS= MY_REPERTOIRE_ASCII_LETTERS_UPPER |
+                               MY_REPERTOIRE_ASCII_LETTERS_LOWER,
+  /* ASCII letters and digits */
+  MY_REPERTOIRE_ASCII_ALNUM= MY_REPERTOIRE_ASCII_DIGITS |
+                             MY_REPERTOIRE_ASCII_LETTERS,
+  /* ASCII underscore character */
+  MY_REPERTOIRE_ASCII_UNDERSCORE= 8,
+  /* A combination of alnum and underscore */
+  MY_REPERTOIRE_ASCII_IDENT= MY_REPERTOIRE_ASCII_ALNUM |
+                             MY_REPERTOIRE_ASCII_UNDERSCORE,
+  /*
+    Other ASCII characters, not covered by MY_REPERTOIRE_ASCII_IDENT,
+    MY_REPERTOIRE_ASCII_DOT and MY_REPERTOIRE_ASCII_MINUS:
+  */
+  MY_REPERTOIRE_ASCII_NOT_IDENT= 16,
+  /* Extended characters:  U+0080..U+10FFFF */
+  MY_REPERTOIRE_EXTENDED= 32,
+  /* ASCII dot (full stop) character: . */
+  MY_REPERTOIRE_ASCII_DOT= 64,
+  /* ASCII minus (hyphen-minus) character: - */
+  MY_REPERTOIRE_ASCII_MINUS= 128,
+  /* Decimal numbers, e.g. '-10.5': digits, dot and minus */
+  MY_REPERTOIRE_ASCII_MINUS_DOT_DIGITS= MY_REPERTOIRE_ASCII_DIGITS |
+                               MY_REPERTOIRE_ASCII_DOT |
+                               MY_REPERTOIRE_ASCII_MINUS,
+  /* Entire pure ASCII: U+0000..U+007F */
+  MY_REPERTOIRE_ASCII= MY_REPERTOIRE_ASCII_IDENT |
+                       MY_REPERTOIRE_ASCII_NOT_IDENT |
+                       MY_REPERTOIRE_ASCII_DOT |
+                       MY_REPERTOIRE_ASCII_MINUS,
+  /* All characters: U+0000..U+10FFFF */
+  MY_REPERTOIRE_UNICODE30= MY_REPERTOIRE_ASCII |
+                           MY_REPERTOIRE_EXTENDED
 } my_repertoire_t;
+
+
+/*
+  Check if all characters of "repertoire" belong to "of",
+  e.g. my_repertoire_is_subset_of(rep, MY_REPERTOIRE_ASCII) means
+  "rep contains only ASCII".
+  Note, do not use "repertoire == MY_REPERTOIRE_ASCII" for this purpose,
+  as repertoire values are sets of bits.
+*/
+static inline
+my_bool my_repertoire_is_subset_of(my_repertoire_t repertoire,
+                                   my_repertoire_t of)
+{
+  return (repertoire & ~of) == 0;
+}
+
+
+/* ID compatibility */
+typedef enum enum_collation_id_type
+{
+  MY_COLLATION_ID_TYPE_PRECISE=          0,
+  MY_COLLATION_ID_TYPE_COMPAT_100800=    1
+} my_collation_id_type_t;
+
+
+/* Collation name display modes */
+typedef enum enum_collation_name_mode
+{
+  MY_COLLATION_NAME_MODE_FULL=                                 0,
+  MY_COLLATION_NAME_MODE_CONTEXT=                              1
+} my_collation_name_mode_t;
+
+
+/* Level flags */
+#define MY_CS_LEVEL_BIT_PRIMARY    0x00
+#define MY_CS_LEVEL_BIT_SECONDARY  0x01
+#define MY_CS_LEVEL_BIT_TERTIARY   0x02
+#define MY_CS_LEVEL_BIT_QUATERNARY 0x03
+
+#define MY_CS_COLL_LEVELS_S1       (1<<MY_CS_LEVEL_BIT_PRIMARY)
+
+#define MY_CS_COLL_LEVELS_AI_CS    (1<<MY_CS_LEVEL_BIT_PRIMARY)| \
+                                   (1<<MY_CS_LEVEL_BIT_TERTIARY)
+
+#define MY_CS_COLL_LEVELS_S2       (1<<MY_CS_LEVEL_BIT_PRIMARY)| \
+                                   (1<<MY_CS_LEVEL_BIT_SECONDARY)
+
+#define MY_CS_COLL_LEVELS_S3       (1<<MY_CS_LEVEL_BIT_PRIMARY)| \
+                                   (1<<MY_CS_LEVEL_BIT_SECONDARY) | \
+                                   (1<<MY_CS_LEVEL_BIT_TERTIARY)
+
+#define MY_CS_COLL_LEVELS_S4       (1<<MY_CS_LEVEL_BIT_PRIMARY)| \
+                                   (1<<MY_CS_LEVEL_BIT_SECONDARY) | \
+                                   (1<<MY_CS_LEVEL_BIT_TERTIARY)  | \
+                                   (1<<MY_CS_LEVEL_BIT_QUATERNARY)
 
 
 /* Flags for strxfrm */
@@ -331,6 +549,33 @@ typedef struct
   uint mb_len;
 } my_match_t;
 
+
+#define MY_STRNXFRM_TRUNCATED_WEIGHT_TRAILING_SPACE  1
+#define MY_STRNXFRM_TRUNCATED_WEIGHT_REAL_CHAR       2
+
+typedef struct my_strnxfrm_ret_t
+{
+  size_t m_result_length;
+  size_t m_source_length_used;
+  uint   m_warnings;
+
+#ifdef __cplusplus
+  /*
+    Allow casting this type to size_t for backward compatibility
+    with external code, e.g. ColumnStore SE.
+  */
+  operator size_t() const { return m_result_length; }
+#endif
+} my_strnxfrm_ret_t;
+
+
+typedef struct
+{
+  size_t m_result_length;
+  uint m_warnings;
+} my_strnxfrm_pad_ret_t;
+
+
 enum my_lex_states
 {
   MY_LEX_START, MY_LEX_CHAR, MY_LEX_IDENT, 
@@ -355,9 +600,9 @@ typedef struct my_charset_loader_st
 {
   char error[128];
   void *(*once_alloc)(size_t);
-  void *(*malloc)(size_t);
-  void *(*realloc)(void *, size_t);
-  void (*free)(void *);
+  void *(*malloc)(size_t);                      /* Not used */
+  void *(*realloc)(void *, size_t);             /* Not used */
+  void (*free)(void *);                         /* Not used */
   void (*reporter)(enum loglevel, const char *format, ...);
   int  (*add_collation)(struct charset_info_st *cs);
 } MY_CHARSET_LOADER;
@@ -365,13 +610,58 @@ typedef struct my_charset_loader_st
 
 extern int (*my_string_stack_guard)(int);
 
+typedef struct my_hasher_st
+{
+  union {
+    struct {
+      ulong m_nr1;                  /* mysql5x hash value */
+      ulong m_nr2;                  /* mysql5x aux value */
+    };
+    uint64_t m_nr;                  /* The hash value */
+  };
+  /* Whether a streaming algorithm has been in use */
+  my_bool m_streaming;
+  /* One-shot string hash function */
+  void (*m_hash_str)(struct my_hasher_st *hasher, const uchar* str,
+                     size_t len);
+  /*
+     Byte-streaming hash function, fallback to m_hash_str on one byte
+     if NULL
+  */
+  void (*m_hash_byte)(struct my_hasher_st *hasher, uchar value);
+  /*
+    One-shot number hash function. This is for backward compatibility:
+    mysql5x algorithms hashes numerical fields as if they are strings
+    (by using my_charset_latin1's hash_sort function), but new
+    algorithms should use the default my_hasher_hash_num which uses
+    my_charset_bin's hash_sort function
+  */
+  void (*m_hash_num)(struct my_hasher_st *hasher, const uchar* num,
+                     size_t binary_size);
+  /* Function to clean up and return the hash value */
+  uint64_t (*m_finalize)(struct my_hasher_st *hasher);
+  /* Custom pointer e.g. to a state */
+  void *m_specific;
+} my_hasher_st;
+
+/* Defined in hasher-xxx.c files */
+extern my_hasher_st my_hasher_mysql5x(void);
+extern my_hasher_st my_hasher_mysql5x_for_unique(void);
+extern my_hasher_st my_hasher_base31(void);
+extern my_hasher_st my_hasher_crc32c(void);
+extern my_hasher_st my_hasher_xxh32(void);
+extern my_hasher_st my_hasher_xxh3(void);
+
+#define MY_HASH_ADD_MARIADB(A, B, value) \
+  do { A^= (((A & 63)+B)*((value)))+ (A << 8); B+=3; } while(0)
+
 /* See strings/CHARSET_INFO.txt for information about this structure  */
 struct my_collation_handler_st
 {
   my_bool (*init)(struct charset_info_st *, MY_CHARSET_LOADER *);
   /* Collation routines */
   int     (*strnncoll)(CHARSET_INFO *,
-		       const uchar *, size_t, const uchar *, size_t, my_bool);
+		       const uchar *, size_t, const uchar *, size_t, my_bool*);
   int     (*strnncollsp)(CHARSET_INFO *,
                          const uchar *, size_t, const uchar *, size_t);
   /*
@@ -429,9 +719,9 @@ struct my_collation_handler_st
                                 const uchar *str2, size_t len2,
                                 size_t nchars,
                                 uint flags);
-  size_t     (*strnxfrm)(CHARSET_INFO *,
-                         uchar *dst, size_t dstlen, uint nweights,
-                         const uchar *src, size_t srclen, uint flags);
+  my_strnxfrm_ret_t (*strnxfrm)(CHARSET_INFO *,
+                                uchar *dst, size_t dstlen, uint nweights,
+                                const uchar *src, size_t srclen, uint flags);
   size_t    (*strnxfrmlen)(CHARSET_INFO *, size_t); 
   my_bool (*like_range)(CHARSET_INFO *,
 			const char *s, size_t s_length,
@@ -444,16 +734,14 @@ struct my_collation_handler_st
                      const char *wildstr,const char *wildend,
                      int escape,int w_one, int w_many);
 
-  int  (*strcasecmp)(CHARSET_INFO *, const char *, const char *);
-  
   uint (*instr)(CHARSET_INFO *,
                 const char *b, size_t b_length,
                 const char *s, size_t s_length,
                 my_match_t *match, uint nmatch);
   
   /* Hash calculation */
-  void (*hash_sort)(CHARSET_INFO *cs, const uchar *key, size_t len,
-		    ulong *nr1, ulong *nr2); 
+  void (*hash_sort)(my_hasher_st *hasher, CHARSET_INFO *cs, const uchar *key,
+                    size_t len);
   my_bool (*propagate)(CHARSET_INFO *cs, const uchar *str, size_t len);
   /*
     Make minimum and maximum strings for the collation.
@@ -461,7 +749,76 @@ struct my_collation_handler_st
   */
   size_t (*min_str)(CHARSET_INFO *cs, uchar *dst, size_t dstlen, size_t nchars);
   size_t (*max_str)(CHARSET_INFO *cs, uchar *dst, size_t dstlen, size_t nchars);
+
+  uint (*get_id)(CHARSET_INFO *cs, my_collation_id_type_t type);
+  LEX_CSTRING (*get_collation_name)(CHARSET_INFO *cs,
+                                    my_collation_name_mode_t mode);
+  /*
+    Check if two collations are equally defined, so DTCollation aggregation
+    code considers them as equal. This is useful for collation aliases,
+    e.g. for MySQL 0900 collation aliases for 1400 MariaDB collations.
+    For example, these queries work without raising "Illegal mix of collations":
+
+      SELECT _utf8mb4'a' COLLATE utf8mb4_uca1400_nopad_ai_ci =
+             _utf8mb4'a' COLLATE utf8mb4_0900_ai_ci;
+
+      SELECT ... WHERE column_with_collation_utf8mb4_uca1400_nopad_ai_ci =
+                       column_with_collation_tf8mb4_0900_ai_ci;
+
+    @return 0  Different
+    @return 1  Identical
+  */
+  my_bool (*eq_collation)(CHARSET_INFO *self, CHARSET_INFO *other);
+
+  /*
+    Get collation rules on the given repertoire.
+    This virtual function is used for tailoring-based optimization.
+    If two different collations have equal rules (tailoring) on the
+    given repertoire, then they can be mutually substituted in a comparison
+    operator instead of raising an "Illegal mix of collations" error,
+    if the additional conditions listed below are met.
+    For example:
+      SET NAMES latin1 COLLATE latin1_swedish_ci;
+      CREATE VIEW v1 AS SELECT IF(cond,'Y','N') AS c1 FROM t1;
+      SET NAMES big5 COLLATE big5_chinese_ci;
+      SELECT * FROM v1 WHERE c1='Y';
+    Although latin1_swedish_ci and big5_chinese_ci are different collations,
+    their rules on the given range (i.e. MY_REPERTOIRE_ASCII_ALNUM) are
+    exactly the same, so it does not matter which collation to use for
+    comparison purposes - the result will be the same. There is no need
+    to raise the "Illegal mix of collations".
+    If "tailoring()" returns a null LEX_CSTRING {0,0}, it means this
+    collation can not use tailoring-based optimization in the passed
+    repertoire.
+
+    The tailoring() results must not be compared directly by the callers.
+    Use my_collations_equal_on_repertoire(), which knows how tailorings
+    are compared and which additional properties of the collations
+    (PAD/NOPAD, UCA version) must be checked.
+
+    Currently two tailorings are considered equal when the str pointers
+    of the returned LEX_CSTRING values are equal (not when their texts
+    are equal). So an implementation must return shared constant strings,
+    and never its own literals, even if the text of such a literal is the
+    same. The shared constants (my_tailoring_str_*) are defined in
+    strings/ctype.c and declared in strings/strings_def.h, which is not
+    a public header. So only the implementations inside strings/ can
+    return them. An implementation defined elsewhere should return {0,0}
+    on all repertoires, which disables the optimization for its collations.
+
+    Equal tailorings are necessary, but not sufficient for the collations
+    to be interchangeable. The returned string does not describe the PAD/
+    NOPAD attribute and the UCA version of the collation, which are
+    additionally checked by my_collations_equal_on_repertoire().
+
+    For MY_REPERTOIRE_NONE (the empty repertoire) the implementations
+    inside strings/ return the shared constant my_tailoring_str_empty:
+    any two collations are trivially compatible on the empty repertoire
+    (the additional checks above still apply).
+  */
+  LEX_CSTRING (*tailoring)(CHARSET_INFO *self, my_repertoire_t repertoire);
 };
+
 
 extern MY_COLLATION_HANDLER my_collation_8bit_bin_handler;
 extern MY_COLLATION_HANDLER my_collation_8bit_simple_ci_handler;
@@ -511,6 +868,7 @@ struct my_charset_handler_st
   size_t  (*numchars)(CHARSET_INFO *, const char *b, const char *e);
   size_t  (*charpos)(CHARSET_INFO *, const char *b, const char *e,
                      size_t pos);
+  /* Length without trailing space */
   size_t  (*lengthsp)(CHARSET_INFO *, const char *ptr, size_t length);
   size_t  (*numcells)(CHARSET_INFO *, const char *b, const char *e);
   
@@ -522,10 +880,6 @@ struct my_charset_handler_st
   int (*ctype)(CHARSET_INFO *cs, int *ctype,
                const uchar *s, const uchar *e);
   
-  /* Functions for case and sort conversion */
-  size_t  (*caseup_str)(CHARSET_INFO *, char *);
-  size_t  (*casedn_str)(CHARSET_INFO *, char *);
-
   my_charset_conv_case caseup;
   my_charset_conv_case casedn;
 
@@ -633,6 +987,9 @@ struct my_charset_handler_st
   */
   my_charset_conv_wc_mb native_to_mb;
   my_charset_conv_wc_mb wc_to_printable;
+
+  uint (*caseup_multiply)(CHARSET_INFO *cs);
+  uint (*casedn_multiply)(CHARSET_INFO *cs);
 };
 
 extern MY_CHARSET_HANDLER my_charset_8bit_handler;
@@ -665,12 +1022,10 @@ struct charset_info_st
   MY_UCA_INFO *uca;
   const uint16 *tab_to_uni;
   MY_UNI_IDX  *tab_from_uni;
-  MY_UNICASE_INFO *caseinfo;
+  MY_CASEFOLD_INFO *casefold;
   const uchar  *state_map;
   const uchar  *ident_map;
   uint      strxfrm_multiply;
-  uchar     caseup_multiply;
-  uchar     casedn_multiply;
   uint      mbminlen;
   uint      mbmaxlen;
   /*
@@ -699,6 +1054,17 @@ struct charset_info_st
 
 #ifdef __cplusplus
   /* Character set routines */
+
+  /* Make sure the comparison operand is valid. */
+  static bool is_valid_string(const LEX_CSTRING &str)
+  {
+    /*
+      LEX_CSTRING::str can be NULL, but only if LEX_CSTRING::length is 0.
+      Does not have to be a 0-terminated string.
+    */
+    return str.str != NULL || str.length == 0;
+  }
+
   bool use_mb() const
   {
     return mbmaxlen > 1;
@@ -738,6 +1104,49 @@ struct charset_info_st
                 char *dst, size_t dstlen) const
   {
     return (cset->casedn)(this, src, srclen, dst, dstlen);
+  }
+
+  size_t opt_casedn(const char *src, size_t srclen,
+                    char *dst, size_t dstlen, my_bool opt_casedn) const
+  {
+    if (opt_casedn)
+      return casedn(src, srclen, dst, dstlen);
+    if (srclen > dstlen)
+      srclen= dstlen;
+    memcpy(dst, src, srclen);
+    return srclen;
+  }
+
+  /* Convert to a lower-cased 0-terminated string */
+  size_t casedn_z(const char *src, size_t srclen,
+                  char *dst, size_t dstlen) const
+  {
+    DBUG_ASSERT(dstlen);
+    DBUG_ASSERT(src != dst);
+    size_t len= casedn(src, srclen, dst, dstlen - 1);
+    dst[len]= '\0';
+    return len;
+  }
+
+  /* Convert to a upper-cased 0-terminated string */
+  size_t caseup_z(const char *src, size_t srclen,
+                  char *dst, size_t dstlen) const
+  {
+    DBUG_ASSERT(dstlen);
+    DBUG_ASSERT(src != dst);
+    size_t len= caseup(src, srclen, dst, dstlen - 1);
+    dst[len]= '\0';
+    return len;
+  }
+
+  uint caseup_multiply() const
+  {
+    return (cset->caseup_multiply)(this);
+  }
+
+  uint casedn_multiply() const
+  {
+    return (cset->casedn_multiply)(this);
   }
 
   size_t long10_to_str(char *dst, size_t dstlen,
@@ -864,13 +1273,49 @@ struct charset_info_st
   }
 
   /* Collation routines */
+  uint default_flag() const
+  {
+    return state & MY_CS_PRIMARY;
+  }
+
+  uint binsort_flag() const
+  {
+    return state & MY_CS_BINSORT;
+  }
+
+  uint compiled_flag() const
+  {
+    return state & MY_CS_COMPILED;
+  }
+
+  /*
+    Compare two strings for equality.
+    There may be a separate more optimized virtual function streq() in
+    MY_COLLATION_HANDLER eventually. For now it's a wrapper for strnncoll().
+  */
+  my_bool streq(const LEX_CSTRING a, const LEX_CSTRING b) const
+  {
+    return 0 == strnncoll(a, b, FALSE);
+  }
+
+  int strnncoll(const LEX_CSTRING a, const LEX_CSTRING b,
+                my_bool *b_is_prefix= 0) const
+  {
+    DBUG_ASSERT(is_valid_string(a));
+    DBUG_ASSERT(is_valid_string(b));
+    return (coll->strnncoll)(this,
+                             (const uchar *) a.str, a.length,
+                             (const uchar *) b.str, b.length,
+                             b_is_prefix);
+  }
+
   int strnncoll(const uchar *a, size_t alen,
-                const uchar *b, size_t blen, my_bool b_is_prefix= FALSE) const
+                const uchar *b, size_t blen, my_bool *b_is_prefix= 0) const
   {
     return (coll->strnncoll)(this, a, alen, b, blen, b_is_prefix);
   }
   int strnncoll(const char *a, size_t alen,
-                const char *b, size_t blen, my_bool b_is_prefix= FALSE) const
+                const char *b, size_t blen, my_bool *b_is_prefix= 0) const
   {
     return (coll->strnncoll)(this,
                              (const uchar *) a, alen,
@@ -894,22 +1339,22 @@ struct charset_info_st
                                      (uchar *) b.str, b.length);
   }
 
-  size_t strnxfrm(char *dst, size_t dstlen, uint nweights,
-                  const char *src, size_t srclen, uint flags) const
+  my_strnxfrm_ret_t strnxfrm(char *dst, size_t dstlen, uint nweights,
+                             const char *src, size_t srclen, uint flags) const
   {
     return (coll->strnxfrm)(this,
                             (uchar *) dst, dstlen, nweights,
                             (const uchar *) src, srclen, flags);
   }
-  size_t strnxfrm(uchar *dst, size_t dstlen, uint nweights,
-                  const uchar *src, size_t srclen, uint flags) const
+  my_strnxfrm_ret_t strnxfrm(uchar *dst, size_t dstlen, uint nweights,
+                             const uchar *src, size_t srclen, uint flags) const
   {
     return (coll->strnxfrm)(this,
                             dst, dstlen, nweights,
                             src, srclen, flags);
   }
-  size_t strnxfrm(uchar *dst, size_t dstlen,
-                  const uchar *src, size_t srclen) const
+  my_strnxfrm_ret_t strnxfrm(uchar *dst, size_t dstlen,
+                             const uchar *src, size_t srclen) const
   {
     return (coll->strnxfrm)(this,
                             dst, dstlen, (uint) dstlen,
@@ -947,9 +1392,9 @@ struct charset_info_st
     return (coll->instr)(this, b, b_length, s, s_length, match, nmatch);
   }
 
-  void hash_sort(const uchar *key, size_t len, ulong *nr1, ulong *nr2) const
+  void hash_sort(my_hasher_st *hasher, const uchar *key, size_t len) const
   {
-    (coll->hash_sort)(this, key, len, nr1, nr2);
+    (coll->hash_sort)(hasher, this, key, len);
   }
 
   my_bool propagate(const uchar *str, size_t len) const
@@ -965,6 +1410,43 @@ struct charset_info_st
   size_t max_str(uchar *dst, size_t dstlen, size_t nchars) const
   {
     return (coll->max_str)(this, dst, dstlen, nchars);
+  }
+
+  uint get_id(my_collation_id_type_t type) const
+  {
+    return (coll->get_id)(this, type);
+  }
+
+  LEX_CSTRING get_collation_name(my_collation_name_mode_t mode) const
+  {
+    return (coll->get_collation_name)(this, mode);
+  }
+
+  /*
+    Check if two collations are equally defined. For details
+    see the definition of eq_collation() in my_collation_handler_st.
+
+    @return 0  Different
+    @return 1  Identical
+  */
+  my_bool eq_collation(CHARSET_INFO *rhs) const
+  {
+    return this == rhs || (coll->eq_collation)(this, rhs);
+  }
+
+  /*
+    Check if the character set can store all ASCII characters
+    U+0000..U+007F. An expression with the ASCII repertoire can be safely
+    converted to such a character set.
+    - All supported multibyte character sets can store U+0000..U+007F
+    - All supported 7bit character sets can store U+0000..U+007F
+      except those marked with MY_CS_NONASCII (e.g. swe7).
+    Note, this is not the same as the byte level ASCII compatibility,
+    see my_charset_is_ascii_based().
+  */
+  bool is_ascii_superset() const
+  {
+    return mbmaxlen > 1 || !(state & MY_CS_NONASCII);
   }
 
 #endif /* __cplusplus */
@@ -1119,7 +1601,7 @@ my_ci_scan(CHARSET_INFO *cs, const char *b, const char *e, int seq)
   @return    1 on a single byte character
   @return   >1 on a multi-byte character
 
-  Note, inlike my_ismbchar(), 1 is returned for a single byte character.
+  Note, unlike my_ismbchar(), 1 is returned for a single byte character.
 */
 
 static inline int
@@ -1165,7 +1647,7 @@ static inline int
 my_ci_strnncoll(CHARSET_INFO *ci,
                 const uchar *a, size_t alen,
                 const uchar *b, size_t blen,
-                my_bool b_is_prefix)
+                my_bool *b_is_prefix)
 {
   return (ci->coll->strnncoll)(ci, a, alen, b, blen, b_is_prefix);
 }
@@ -1176,6 +1658,16 @@ my_ci_strnncollsp(CHARSET_INFO *ci,
                   const uchar *b, size_t blen)
 {
   return (ci->coll->strnncollsp)(ci, a, alen, b, blen);
+}
+
+static inline int
+my_ci_strnncollsp_nchars(CHARSET_INFO *ci,
+                         const uchar *a, size_t alen,
+                         const uchar *b, size_t blen,
+                         size_t nchars,
+                         uint flags)
+{
+  return (ci->coll->strnncollsp_nchars)(ci, a, alen, b, blen, nchars, flags);
 }
 
 
@@ -1205,11 +1697,10 @@ my_ci_instr(CHARSET_INFO *ci,
 
 
 static inline void
-my_ci_hash_sort(CHARSET_INFO *ci,
-                const uchar *key, size_t len,
-                ulong *nr1, ulong *nr2)
+my_ci_hash_sort(my_hasher_st *hasher, CHARSET_INFO *ci,
+                const uchar *key, size_t len)
 {
-  (ci->coll->hash_sort)(ci, key, len, nr1, nr2);
+  (ci->coll->hash_sort)(hasher, ci, key, len);
 }
 
 
@@ -1220,6 +1711,10 @@ extern MYSQL_PLUGIN_IMPORT struct charset_info_st my_charset_latin1;
 extern MYSQL_PLUGIN_IMPORT struct charset_info_st my_charset_latin1_nopad;
 extern MYSQL_PLUGIN_IMPORT struct charset_info_st my_charset_filename;
 extern MYSQL_PLUGIN_IMPORT struct charset_info_st my_charset_utf8mb3_general_ci;
+extern MYSQL_PLUGIN_IMPORT struct charset_info_st
+                                          my_charset_utf8mb3_general1400_as_ci;
+extern MYSQL_PLUGIN_IMPORT struct charset_info_st
+                                          my_charset_utf8mb4_general1400_as_ci;
 
 extern struct charset_info_st my_charset_big5_bin;
 extern struct charset_info_st my_charset_big5_chinese_ci;
@@ -1299,6 +1794,15 @@ extern struct charset_info_st my_charset_utf8mb4_general_nopad_ci;
 extern struct charset_info_st my_charset_utf8mb4_unicode_ci;
 extern struct charset_info_st my_charset_utf8mb4_unicode_nopad_ci;
 
+/*
+  Contextually typed collations, e.g.:
+    CHAR(10) COLLATE DEFAULT
+    CHAR(10) BINARY
+*/
+extern struct charset_info_st my_collation_contextually_typed_default;
+extern struct charset_info_st my_collation_contextually_typed_binary;
+
+
 #define MY_UTF8MB3                 "utf8mb3"
 #define MY_UTF8MB4                 "utf8mb4"
 
@@ -1309,33 +1813,31 @@ const uint16 *my_cs_contraction2_weight(CHARSET_INFO *cs, my_wc_t wc1,
                                          my_wc_t wc2);
 
 /* declarations for simple charsets */
-extern size_t my_strnxfrm_simple(CHARSET_INFO *,
-                                 uchar *dst, size_t dstlen, uint nweights,
-                                 const uchar *src, size_t srclen, uint flags); 
-size_t  my_strnxfrmlen_simple(CHARSET_INFO *, size_t); 
 extern int  my_strnncoll_simple(CHARSET_INFO *, const uchar *, size_t,
-				const uchar *, size_t, my_bool);
+				const uchar *, size_t, my_bool*);
 
 extern int  my_strnncollsp_simple(CHARSET_INFO *, const uchar *, size_t,
                                   const uchar *, size_t);
 
-extern void my_hash_sort_simple(CHARSET_INFO *cs,
-				const uchar *key, size_t len,
-				ulong *nr1, ulong *nr2); 
+extern void my_hash_sort_simple(my_hasher_st *hasher,
+                                CHARSET_INFO *cs,
+                                const uchar *key, size_t len);
 
-extern void my_hash_sort_simple_nopad(CHARSET_INFO *cs,
-				      const uchar *key, size_t len,
-				      ulong *nr1, ulong *nr2);
+extern void my_hash_sort_simple_nopad(my_hasher_st *hasher,
+                                      CHARSET_INFO *cs,
+                                      const uchar *key, size_t len);
 
-extern void my_hash_sort_bin(CHARSET_INFO *cs,
-                             const uchar *key, size_t len, ulong *nr1,
-                             ulong *nr2);
+extern void my_hash_sort_bin(my_hasher_st *hasher, CHARSET_INFO *cs,
+                             const uchar *key, size_t len);
+
+extern void my_hasher_hash_num(struct my_hasher_st *hasher,
+                               const uchar* num, size_t binary_size);
 
 /**
   Compare a string to an array of spaces, for PAD SPACE comparison.
   The function iterates through the string and compares every byte to 0x20.
-  @param       - the string
-  @param       - its length
+  @param str      - the string
+  @param length   - its length
   @return <0   - if a byte less than 0x20 was found in the string.
   @return  0   - if all bytes in the string were 0x20, or if length was 0.
   @return >0   - if a byte greater than 0x20 was found in the string.
@@ -1361,6 +1863,14 @@ size_t my_copy_fix_mb(CHARSET_INFO *cs,
 /* Functions for 8bit */
 extern size_t my_caseup_str_8bit(CHARSET_INFO *, char *);
 extern size_t my_casedn_str_8bit(CHARSET_INFO *, char *);
+static inline size_t my_caseup_str_latin1(char *str)
+{
+  return my_caseup_str_8bit(&my_charset_latin1, str);
+}
+static inline size_t my_casedn_str_latin1(char *str)
+{
+  return my_casedn_str_8bit(&my_charset_latin1, str);
+}
 extern size_t my_caseup_8bit(CHARSET_INFO *,
                              const char *src, size_t srclen,
                              char *dst, size_t dstlen);
@@ -1457,8 +1967,6 @@ int my_charlen_8bit(CHARSET_INFO *, const uchar *str, const uchar *end);
 
 
 /* Functions for multibyte charsets */
-extern size_t my_caseup_str_mb(CHARSET_INFO *, char *);
-extern size_t my_casedn_str_mb(CHARSET_INFO *, char *);
 extern size_t my_caseup_mb(CHARSET_INFO *,
                            const char *src, size_t srclen,
                            char *dst, size_t dstlen);
@@ -1471,7 +1979,6 @@ extern size_t my_caseup_ujis(CHARSET_INFO *,
 extern size_t my_casedn_ujis(CHARSET_INFO *,
                              const char *src, size_t srclen,
                              char *dst, size_t dstlen);
-extern int my_strcasecmp_mb(CHARSET_INFO * cs,const char *, const char *);
 
 int my_wildcmp_mb(CHARSET_INFO *,
 		  const char *str,const char *str_end,
@@ -1490,43 +1997,14 @@ int my_wildcmp_mb_bin(CHARSET_INFO *cs,
                       const char *wildstr,const char *wildend,
                       int escape, int w_one, int w_many);
 
-int my_strcasecmp_mb_bin(CHARSET_INFO * cs __attribute__((unused)),
-                         const char *s, const char *t);
+void my_hash_sort_mb_bin(my_hasher_st *hasher,
+                         CHARSET_INFO *cs __attribute__((unused)),
+                         const uchar *key, size_t len);
 
-void my_hash_sort_mb_bin(CHARSET_INFO *cs __attribute__((unused)),
-                         const uchar *key, size_t len,ulong *nr1, ulong *nr2);
+void my_hash_sort_mb_nopad_bin(my_hasher_st *hasher,
+                               CHARSET_INFO *cs __attribute__((unused)),
+                               const uchar *key, size_t len);
 
-void my_hash_sort_mb_nopad_bin(CHARSET_INFO *cs __attribute__((unused)),
-                               const uchar *key, size_t len,
-                               ulong *nr1, ulong *nr2);
-
-size_t my_strnxfrm_mb(CHARSET_INFO *,
-                      uchar *dst, size_t dstlen, uint nweights,
-                      const uchar *src, size_t srclen, uint flags);
-
-size_t my_strnxfrm_mb_nopad(CHARSET_INFO *,
-			    uchar *dst, size_t dstlen, uint nweights,
-			    const uchar *src, size_t srclen, uint flags);
-
-size_t  my_strnxfrmlen_unicode(CHARSET_INFO *, size_t); 
-
-size_t my_strnxfrm_unicode_full_bin(CHARSET_INFO *,
-                                    uchar *dst, size_t dstlen,
-                                    uint nweights, const uchar *src,
-                                    size_t srclen, uint flags);
-
-size_t my_strnxfrm_unicode_full_nopad_bin(CHARSET_INFO *,
-					  uchar *dst, size_t dstlen,
-					  uint nweights, const uchar *src,
-					  size_t srclen, uint flags);
-
-size_t  my_strnxfrmlen_unicode_full_bin(CHARSET_INFO *, size_t); 
-
-int my_wildcmp_unicode(CHARSET_INFO *cs,
-                       const char *str, const char *str_end,
-                       const char *wildstr, const char *wildend,
-                       int escape, int w_one, int w_many,
-                       MY_UNICASE_INFO *weights);
 
 extern my_bool my_parse_charset_xml(MY_CHARSET_LOADER *loader,
                                     const char *buf, size_t buflen);
@@ -1538,6 +2016,9 @@ extern size_t my_strcspn(CHARSET_INFO *cs, const char *str, const char *end,
 my_bool my_propagate_simple(CHARSET_INFO *cs, const uchar *str, size_t len);
 my_bool my_propagate_complex(CHARSET_INFO *cs, const uchar *str, size_t len);
 
+uint my_ci_get_id_generic(CHARSET_INFO *cs, my_collation_id_type_t type);
+LEX_CSTRING my_ci_get_collation_name_generic(CHARSET_INFO *cs,
+                                             my_collation_name_mode_t mode);
 
 typedef struct 
 {
@@ -1550,24 +2031,20 @@ void my_string_metadata_get(MY_STRING_METADATA *metadata,
 my_repertoire_t my_string_repertoire(CHARSET_INFO *cs,
                                      const char *str, size_t len);
 my_bool my_charset_is_ascii_based(CHARSET_INFO *cs);
+my_bool my_collations_equal_on_repertoire(CHARSET_INFO *cs1, CHARSET_INFO *cs2,
+                                          my_repertoire_t repertoire);
 my_repertoire_t my_charset_repertoire(CHARSET_INFO *cs);
 
-uint my_strxfrm_flag_normalize(uint flags, uint nlevels);
+uint my_strxfrm_flag_normalize(CHARSET_INFO *cs, uint flags);
 void my_strxfrm_desc_and_reverse(uchar *str, uchar *strend,
                                  uint flags, uint level);
-size_t my_strxfrm_pad_desc_and_reverse(CHARSET_INFO *cs,
-                                       uchar *str, uchar *frmend, uchar *strend,
-                                       uint nweights, uint flags, uint level);
-size_t my_strxfrm_pad_desc_and_reverse_nopad(CHARSET_INFO *cs,
-					     uchar *str, uchar *frmend,
-					     uchar *strend, uint nweights,
-					     uint flags, uint level);
 
 const MY_CONTRACTIONS *my_charset_get_contractions(CHARSET_INFO *cs,
                                                    int level);
 
 extern size_t my_vsnprintf_ex(CHARSET_INFO *cs, char *to, size_t n,
-                              const char* fmt, va_list ap);
+                              const char* fmt, va_list ap)
+                              ATTRIBUTE_FORMAT(printf, 4, 0);
 
 /*
   Convert a string between two character sets.
@@ -1654,7 +2131,6 @@ size_t my_convert_fix(CHARSET_INFO *dstcs, char *dst, size_t dst_length,
 #define my_binary_compare(s)	      ((s)->state  & MY_CS_BINSORT)
 #define use_strnxfrm(s)               ((s)->state  & MY_CS_STRNXFRM)
 #define my_strnncoll(s, a, b, c, d) ((s)->coll->strnncoll((s), (a), (b), (c), (d), 0))
-#define my_strcasecmp(s, a, b)        ((s)->coll->strcasecmp((s), (a), (b)))
 
 /**
   Detect if the leftmost character in a string is a valid multi-byte character
@@ -1702,8 +2178,13 @@ my_well_formed_length(CHARSET_INFO *cs, const char *b, const char *e,
 }
 
 
-#define my_caseup_str(s, a)           ((s)->cset->caseup_str((s), (a)))
-#define my_casedn_str(s, a)           ((s)->cset->casedn_str((s), (a)))
+static inline int
+my_strcasecmp_latin1(const char *a, const char *b)
+{
+  return my_strcasecmp_8bit(&my_charset_latin1, a, b);
+}
+
+
 
 /* XXX: still need to take care of this one */
 #ifdef MY_CHARSET_TIS620
@@ -1715,7 +2196,78 @@ my_well_formed_length(CHARSET_INFO *cs, const char *b, const char *e,
 int my_wc_mb_utf8mb4_bmp_only(CHARSET_INFO *cs, my_wc_t wc, uchar *r,
                               uchar *e);
 
+#ifdef __cplusplus
+
+class String_copy_status: protected MY_STRCOPY_STATUS
+{
+public:
+  const char *source_end_pos() const
+  { return m_source_end_pos; }
+  const char *well_formed_error_pos() const
+  { return m_well_formed_error_pos; }
+};
+
+
+class Well_formed_prefix_status: public String_copy_status
+{
+public:
+  Well_formed_prefix_status(CHARSET_INFO *cs,
+                            const char *str, const char *end, size_t nchars)
+  { cs->well_formed_char_length(str, end, nchars, this); }
+};
+
+
+class Well_formed_prefix: public Well_formed_prefix_status
+{
+  const char *m_str; // The beginning of the string
+public:
+  Well_formed_prefix(CHARSET_INFO *cs, const char *str, const char *end,
+                     size_t nchars)
+   :Well_formed_prefix_status(cs, str, end, nchars), m_str(str)
+  { }
+  Well_formed_prefix(CHARSET_INFO *cs, const char *str, size_t length,
+                     size_t nchars)
+   :Well_formed_prefix_status(cs, str, str + length, nchars), m_str(str)
+  { }
+  Well_formed_prefix(CHARSET_INFO *cs, const char *str, size_t length)
+   :Well_formed_prefix_status(cs, str, str + length, length), m_str(str)
+  { }
+  Well_formed_prefix(CHARSET_INFO *cs, LEX_CSTRING str, size_t nchars)
+   :Well_formed_prefix_status(cs, str.str, str.str + str.length, nchars),
+    m_str(str.str)
+  { }
+  Well_formed_prefix(CHARSET_INFO *cs, LEX_CSTRING str)
+   :Well_formed_prefix_status(cs, str.str, str.str + str.length, str.length),
+    m_str(str.str)
+  { }
+  size_t length() const { return m_source_end_pos - m_str; }
+};
+
+#endif /* __cplusplus */
+
 #ifdef	__cplusplus
+}
+#endif
+
+#ifdef  __cplusplus
+extern "C++" {
+template<typename T> inline char *str2int(const char *s, size_t l, int base, T *val)
+{
+  char *end= const_cast<char*>(s) + l;
+  int err;
+  longlong v= my_strntoll_8bit(&my_charset_latin1, s, l, base, &end, &err);
+  if (!err && static_cast<longlong>(*val= static_cast<T>(v)) != v)
+    err= EDOM;
+  return (errno= err) ? NULL : end;
+}
+
+template<> inline char *str2int<ulonglong>(const char *s, size_t l, int base, ulonglong *val)
+{
+  char *end= const_cast<char*>(s) + l;
+  int err;
+  *val= my_strntoull_8bit(&my_charset_latin1, s, l, base, &end, &err);
+  return (errno= err) ? NULL : end;
+}
 }
 #endif
 

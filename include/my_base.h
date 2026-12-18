@@ -31,11 +31,18 @@
 
 #include <my_list.h>
 
+/*
+  Use this lock type for temporary tables; it indicates that only this
+  session can reach the table, so it can be regarded as always locked.
+  Used together with the F_UNLCK / F_RDLCK / F_WRLCK values from <fcntl.h>.
+*/
+#define F_EXTRA_LCK	-1
+
 /* The following is bits in the flag parameter to ha_open() */
 
 #define HA_OPEN_ABORT_IF_LOCKED		0U	/* default */
 #define HA_OPEN_WAIT_IF_LOCKED		1U
-#define HA_OPEN_IGNORE_IF_LOCKED	2U
+#define HA_OPEN_IGNORE_IF_LOCKED	2U      /* Ignore lock error */
 #define HA_OPEN_TMP_TABLE		4U	/* Table is a temp table */
 #define HA_OPEN_DELAY_KEY_WRITE		8U	/* Don't update index  */
 #define HA_OPEN_ABORT_IF_CRASHED	16U
@@ -50,6 +57,14 @@
 #define HA_OPEN_FOR_CREATE              4096U
 #define HA_OPEN_FOR_DROP                (1U << 13) /* Open part of drop */
 #define HA_OPEN_GLOBAL_TMP_TABLE	(1U << 14) /* TMP table used by repliction */
+#define HA_OPEN_SIZE_TRACKING           (1U << 15)
+/*
+  This is to signal that the table will not be cached by the caller
+  and the table should be open in read-only mode if the tool requests
+  that
+*/
+#define HA_OPEN_FORCE_MODE              (1U << 16) /* Force open mode */
+#define HA_OPEN_DATA_READONLY           (1U << 17) /* Use readonly for data */
 
 /*
   Allow opening even if table is incompatible as this is for ALTER TABLE which
@@ -98,15 +113,18 @@ enum ha_rkey_function {
   HA_READ_MBR_EQUAL
 };
 
-	/* Key algorithm types */
+/* Key algorithm types (stored in .frm) */
 
 enum ha_key_alg {
-  HA_KEY_ALG_UNDEF=	0,		/* Not specified (old file) */
-  HA_KEY_ALG_BTREE=	1,		/* B-tree, default one          */
-  HA_KEY_ALG_RTREE=	2,		/* R-tree, for spatial searches */
-  HA_KEY_ALG_HASH=	3,		/* HASH keys (HEAP tables) */
-  HA_KEY_ALG_FULLTEXT=	4,		/* FULLTEXT (MyISAM tables) */
-  HA_KEY_ALG_LONG_HASH= 5		/* long BLOB keys */
+  HA_KEY_ALG_UNDEF=       0,            /* Not specified. Practically the
+                                           key will be B-tree or hash   */
+  HA_KEY_ALG_BTREE=       1,            /* B-tree, default one          */
+  HA_KEY_ALG_RTREE=       2,            /* R-tree, for spatial searches */
+  HA_KEY_ALG_HASH=        3,            /* HASH keys (HEAP tables)      */
+  HA_KEY_ALG_FULLTEXT=    4,            /* FULLTEXT                     */
+  HA_KEY_ALG_LONG_HASH=   5,            /* long BLOB keys               */
+  HA_KEY_ALG_UNIQUE_HASH= 6,            /* Internal UNIQUE hash (Aria)  */
+  HA_KEY_ALG_VECTOR=      7             /* Vector search index          */
 };
 
         /* Storage media types */ 
@@ -216,10 +234,19 @@ enum ha_extra_function {
     that we are starting an ordered index scan. Needed by Spider
   */
   HA_EXTRA_STARTING_ORDERED_INDEX_SCAN,
-  /** Start writing rows during ALTER TABLE...ALGORITHM=COPY. */
-  HA_EXTRA_BEGIN_ALTER_COPY,
-  /** Finish writing rows during ALTER TABLE...ALGORITHM=COPY. */
-  HA_EXTRA_END_ALTER_COPY
+  /** Start copying in ALTER TABLE...ALGORITHM=COPY or CREATE TABLE..SELECT */
+  HA_EXTRA_BEGIN_COPY,
+  /** Start writing rows during ALTER IGNORE TABLE..ALGORITHM=COPY */
+  HA_EXTRA_BEGIN_ALTER_IGNORE_COPY,
+  /** Finish HA_EXTRA_BEGIN_COPY or HA_EXTRA_BEGIN_ALTER_IGNORE_COPY */
+  HA_EXTRA_END_COPY,
+  /** Abort HA_EXTRA_BEGIN_COPY or HA_EXTRA_BEGIN_ALTER_IGNORE_COPY */
+  HA_EXTRA_ABORT_COPY,
+  /*
+    Advise the engine that the next operation will be a full table or
+    full index scan
+  */
+  HA_EXTRA_FULL_SCAN
 };
 
 /* Compatible option, to be deleted in 6.0 */
@@ -257,7 +284,10 @@ enum ha_base_keytype {
   /* Varchar (0-65535 bytes) with length packed with 2 bytes */
   HA_KEYTYPE_VARTEXT2=17,		/* Key is sorted as letters */
   HA_KEYTYPE_VARBINARY2=18,		/* Key is sorted as unsigned chars */
-  HA_KEYTYPE_BIT=19
+  HA_KEYTYPE_BIT=19,
+  /* blob (length 4 bytes, pointer 8 bytes) used for internal tmp tables */
+  HA_KEYTYPE_VARTEXT4=20,		/* Key is sorted as letters */
+  HA_KEYTYPE_VARBINARY4=21,		/* Key is sorted as unsigned chars */
 };
 
 #define HA_MAX_KEYTYPE	31		/* Must be log2-1 */
@@ -267,46 +297,53 @@ enum ha_base_keytype {
   Note that these can only be up to 16 bits!
 */
 
-#define HA_NOSAME		 1U	/* Set if not dupplicated records */
-#define HA_PACK_KEY		 2U	/* Pack string key to previous key */
-#define HA_AUTO_KEY		 16U    /* MEMORY/MyISAM/Aria internal */
-#define HA_BINARY_PACK_KEY	 32U	/* Packing of all keys to prev key */
-#define HA_FULLTEXT		128U    /* For full-text search */
-#define HA_SPATIAL		1024U   /* For spatial search */
-#define HA_NULL_ARE_EQUAL	2048U	/* NULL in key are cmp as equal */
-#define HA_GENERATED_KEY	8192U	/* Automatically generated key */
-
-        /* The combination of the above can be used for key type comparison. */
-#define HA_KEYFLAG_MASK (HA_NOSAME | HA_AUTO_KEY | HA_FULLTEXT | \
-                         HA_SPATIAL | HA_NULL_ARE_EQUAL | HA_GENERATED_KEY)
+#define HA_NOSAME                  1U   /* Set if not duplicated records */
+#define HA_PACK_KEY                2U   /* Pack string key to previous key */
+#define HA_SPACE_PACK_USED         4U   /* Test for if SPACE_PACK used */
+#define HA_VAR_LENGTH_KEY          8U   /* automatic bit */
+#define HA_AUTO_KEY               16U   /* MEMORY/MyISAM/Aria internal */
+#define HA_BINARY_PACK_KEY        32U   /* Packing of all keys to prev key */
+#define HA_NULL_PART_KEY          64U   /* automatic bit */
+#define HA_FULLTEXT_legacy       128U   /* For full-text search */
+#define HA_SORT_ALLOWS_SAME      512U   /* Intern bit when sorting records */
+#define HA_SPATIAL_legacy       1024U   /* For spatial search */
+#define HA_NULL_ARE_EQUAL       2048U   /* NULL in key are cmp as equal */
+#define HA_USES_COMMENT         4096U   /* automatic bit */
+#define HA_GENERATED_KEY        8192U   /* Automatically generated key */
+#define HA_USES_PARSER         16384U   /* Fulltext index uses [pre]parser */
+#define HA_USES_BLOCK_SIZE     32768U   /* automatic bit */
 
 /*
   Key contains partial segments.
 
   This flag is internal to the MySQL server by design. It is not supposed
   neither to be saved in FRM-files, nor to be passed to storage engines.
-  It is intended to pass information into internal static sort_keys(KEY *,
-  KEY *) function.
+  It is intended to pass information into internal sort_keys(KEY *, KEY *)
+  function.
 
   This flag can be calculated -- it's based on key lengths comparison.
 */
-#define HA_KEY_HAS_PART_KEY_SEG 65536
-/* Internal Flag Can be calculated */
-#define HA_INVISIBLE_KEY 2<<18
-	/* Automatic bits in key-flag */
-
-#define HA_SPACE_PACK_USED	 4	/* Test for if SPACE_PACK used */
-#define HA_VAR_LENGTH_KEY	 8
-#define HA_NULL_PART_KEY	 64
-#define HA_USES_COMMENT          4096
-#define HA_USES_PARSER           16384  /* Fulltext index uses [pre]parser */
-#define HA_USES_BLOCK_SIZE	 ((uint) 32768)
-#define HA_SORT_ALLOWS_SAME      512    /* Intern bit when sorting records */
+#define HA_KEY_HAS_PART_KEY_SEG 65536U
 
 /* This flag can be used only in KEY::ext_key_flags */
-#define HA_EXT_NOSAME            131072
+#define HA_EXT_NOSAME         131072U
 
-	/* These flags can be added to key-seg-flag */
+/*
+  Part of unique hash key. Used only for temporary (work) tables so is not
+  written to .frm files.
+*/
+#define HA_UNIQUE_HASH        262144U
+
+/* Internal Flag Can be calculated */
+#define HA_INVISIBLE_KEY     (1LL<<19)
+#define HA_NO_KEY_READ       (1LL<<20)          /* Internal debugging */
+#define HA_BLOB_PART_KEY     (1LL<<21)          /* Key has blob segments */
+
+/* The combination of the above can be used for key type comparison. */
+#define HA_KEYFLAG_MASK (HA_NOSAME | HA_AUTO_KEY | HA_NULL_ARE_EQUAL | \
+                         HA_GENERATED_KEY | HA_UNIQUE_HASH)
+
+/* These flags can be added to key-seg-flag */
 
 #define HA_SPACE_PACK		 1	/* Pack space in key-seg */
 #define HA_PART_KEY_SEG		 4	/* Used by MySQL for part-key-cols */
@@ -454,7 +491,7 @@ enum ha_base_keytype {
 #define HA_ERR_RETRY_INIT 129 /* Initialization failed and should be retried */
 #define HA_ERR_NOT_A_TABLE      130     /* not a MYI file - no signature */
 #define HA_ERR_WRONG_COMMAND	131	/* Command not supported */
-#define HA_ERR_OLD_FILE		132	/* old databasfile */
+#define HA_ERR_OLD_FILE		132	/* old database file */
 #define HA_ERR_NO_ACTIVE_RECORD 133	/* No record read in update() */
 #define HA_ERR_RECORD_DELETED	134	/* A record is not there */
 #define HA_ERR_RECORD_FILE_FULL 135	/* No more room in file */
@@ -536,7 +573,9 @@ enum ha_base_keytype {
 #define HA_ERR_PARTITION_LIST     198
 #define HA_ERR_NO_ENCRYPTION      199
 #define HA_ERR_ROLLBACK           200  /* Automatic rollback done */
-#define HA_ERR_LAST               200  /* Copy of last error nr * */
+#define HA_ERR_LOCAL_TMP_SPACE_FULL   201
+#define HA_ERR_GLOBAL_TMP_SPACE_FULL  202
+#define HA_ERR_LAST               202  /* Copy of last error nr * */
 
 /* Number of different errors */
 #define HA_ERR_ERRORS            (HA_ERR_LAST - HA_ERR_FIRST + 1)
@@ -551,7 +590,8 @@ enum ha_base_keytype {
 #define HA_NAMELEN 64			/* Max length of saved filename */
 #define NO_SUCH_KEY (~(uint)0)          /* used as a key no. */
 
-typedef ulong key_part_map;
+typedef uint32 key_part_map;
+#define MAX_REF_PARTS sizeof(key_part_map)*8	/* Max parts used as ref */
 #define HA_WHOLE_KEY  (~(key_part_map)0)
 
 	/* Intern constants in databases */
@@ -666,13 +706,8 @@ typedef struct st_page_range
 #define unused_page_range { UNUSED_PAGE_NO, UNUSED_PAGE_NO }
 
 /* For number of records */
-#ifdef BIG_TABLES
 #define rows2double(A)	ulonglong2double(A)
 typedef my_off_t	ha_rows;
-#else
-#define rows2double(A)	(double) (A)
-typedef ulong		ha_rows;
-#endif
 
 #define HA_POS_ERROR	(~ (ha_rows) 0)
 #define HA_OFFSET_ERROR	(~ (my_off_t) 0)
@@ -690,5 +725,17 @@ typedef ulong		ha_rows;
 C_MODE_START
 typedef void (* invalidator_by_filename)(const char * filename);
 C_MODE_END
+
+static inline longlong read_lowendian(const uchar *from, uint bytes)
+{
+  switch(bytes) {
+  case 1: return from[0];
+  case 2: return uint2korr(from);
+  case 3: return uint3korr(from);
+  case 4: return uint4korr(from);
+  case 8: return sint8korr(from);
+  default: DBUG_ASSERT(0); return 0;
+  }
+}
 
 #endif /* _my_base_h */

@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2016, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2022, MariaDB Corporation.
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -25,10 +25,6 @@
   @{
 */
 
-#ifdef USE_PRAGMA_IMPLEMENTATION
-#pragma implementation				// gcc: Class implementation
-#endif
-
 #include "mariadb.h"
 #include "sql_priv.h"
 #include "unireg.h"
@@ -47,14 +43,17 @@
                                  // print_sjm, print_plan, TEST_join
 #include "records.h"             // init_read_record, end_read_record
 #include "filesort.h"            // filesort_free_buffers
+#include "filesort_utils.h"      // get_qsort_sort_cost
 #include "sql_union.h"           // mysql_union
 #include "opt_subselect.h"
+#include "opt_context_store_replay.h"
 #include "sql_derived.h"
 #include "sql_statistics.h"
 #include "sql_cte.h"
 #include "sql_window.h"
 #include "tztime.h"
 
+#include "debug.h"               // debug_crash_here
 #include "debug_sync.h"          // DEBUG_SYNC
 #include <m_ctype.h>
 #include <my_bit.h>
@@ -69,6 +68,11 @@
 #include "opt_trace.h"
 #include "derived_handler.h"
 #include "create_tmp_table.h"
+#include "optimizer_defaults.h"
+#include "derived_handler.h"
+#include "opt_hints.h"
+#include "opt_group_by_cardinality.h"
+#include "opt_plan_refinement.h"
 
 /*
   A key part number that means we're using a fulltext scan.
@@ -83,14 +87,47 @@
 */
 #define FT_KEYPART   (MAX_FIELDS+10)
 
+/*
+  We assume that when we do hash join, only 10 % rows in the hash will
+  match the current found row.
+*/
+#define HASH_FANOUT 0.1
+
+/*
+  The following is used to check that A <= B, but with some margin as the
+  calculation is done slightly differently (mathematically correct, but
+  double calculations are not exact).
+  This is only used when comparing read rows and output rows, which
+  means that we can assume that both values are >= 0 and B cannot be notable
+  smaller than A.
+*/
+
+#define crash_if_first_double_is_bigger(A,B) DBUG_ASSERT(((A) == 0.0 && (B) == 0.0) || (A)/(B) <  1.0000001)
+
+#define double_to_rows(A) ((A) >= ((double)HA_ROWS_MAX) ? HA_ROWS_MAX : (ha_rows) (A))
+
+#define double_to_ulonglong(A) ((A) >= ((double)ULONGLONG_MAX) ? ULONGLONG_MAX : (ulonglong) (A))
+
+/* Used to ensure that costs are calculate the same way */
+inline bool compare_cost(double a, double b)
+{
+  DBUG_ASSERT(a >= 0.0 && b >= 0.0);
+  return (a >= b - b/10000000.0 && a <= b+b/10000000.0);
+}
+
+inline double safe_filtered(double a, double b)
+{
+  return b != 0 ? a/b*100.0 : 0.0;
+}
+
 const char *join_type_str[]={ "UNKNOWN","system","const","eq_ref","ref",
 			      "MAYBE_REF","ALL","range","index","fulltext",
 			      "ref_or_null","unique_subquery","index_subquery",
                               "index_merge", "hash_ALL", "hash_range",
                               "hash_index", "hash_index_merge" };
 
-LEX_CSTRING group_key= {STRING_WITH_LEN("group_key")};
-LEX_CSTRING distinct_key= {STRING_WITH_LEN("distinct_key")};
+static const Lex_ident_column group_key= "group_key"_Lex_ident_column;
+static const Lex_ident_column distinct_key= "distinct_key"_Lex_ident_column;
 
 struct st_sargable_param;
 
@@ -111,21 +148,22 @@ static bool get_quick_record_count(THD *thd, SQL_SELECT *select,
                                       ha_rows *quick_count);
 static void optimize_straight_join(JOIN *join, table_map join_tables);
 static bool greedy_search(JOIN *join, table_map remaining_tables,
-                          uint depth, uint prune_level,
-                          uint use_cond_selectivity);
+                          uint depth, uint use_cond_selectivity);
+
 enum enum_best_search {
   SEARCH_ABORT= -2,
   SEARCH_ERROR= -1,
   SEARCH_OK= 0,
   SEARCH_FOUND_EDGE=1
 };
+
 static enum_best_search
 best_extension_by_limited_search(JOIN *join,
                                  table_map remaining_tables,
                                  uint idx, double record_count,
                                  double read_time, uint depth,
-                                 uint prune_level,
-                                 uint use_cond_selectivity);
+                                 uint use_cond_selectivity,
+                                 table_map *processed_eq_ref_tables);
 static uint determine_search_depth(JOIN* join);
 C_MODE_START
 static int join_tab_cmp(void *dummy, const void* ptr1, const void* ptr2);
@@ -204,11 +242,11 @@ static int join_read_always_key(JOIN_TAB *tab);
 static int join_read_last_key(JOIN_TAB *tab);
 static int join_no_more_records(READ_RECORD *info);
 static int join_read_next(READ_RECORD *info);
+static int join_hlindex_read_next(READ_RECORD *info);
 static int join_init_quick_read_record(JOIN_TAB *tab);
 static quick_select_return test_if_quick_select(JOIN_TAB *tab);
 static int test_if_use_dynamic_range_scan(JOIN_TAB *join_tab);
 static int join_read_first(JOIN_TAB *tab);
-static int join_read_next(READ_RECORD *info);
 static int join_read_next_same(READ_RECORD *info);
 static int join_read_last(JOIN_TAB *tab);
 static int join_read_prev_same(READ_RECORD *info);
@@ -217,22 +255,21 @@ static int join_ft_read_first(JOIN_TAB *tab);
 static int join_ft_read_next(READ_RECORD *info);
 int join_read_always_key_or_null(JOIN_TAB *tab);
 int join_read_next_same_or_null(READ_RECORD *info);
-static COND *make_cond_for_table(THD *thd, Item *cond,table_map table,
-                                 table_map used_table,
-                                 int join_tab_idx_arg,
-                                 bool exclude_expensive_cond,
-                                 bool retain_ref_cond);
-static COND *make_cond_for_table_from_pred(THD *thd, Item *root_cond,
-                                           Item *cond,
-                                           table_map tables,
-                                           table_map used_table,
-                                           int join_tab_idx_arg,
-                                           bool exclude_expensive_cond,
-                                           bool retain_ref_cond,
-                                           bool is_top_and_level);
+COND *make_cond_for_table(THD *thd, Item *cond,table_map table,
+                         table_map used_table,
+                         int join_tab_idx_arg,
+                         bool exclude_expensive_cond,
+                         bool retain_ref_cond);
+COND *make_cond_for_table_from_pred(THD *thd, Item *root_cond,
+                                    Item *cond,
+                                    table_map tables,
+                                    table_map used_table,
+                                    int join_tab_idx_arg,
+                                    bool exclude_expensive_cond,
+                                    bool retain_ref_cond,
+                                    bool is_top_and_level);
 
 static Item* part_of_refkey(TABLE *form,Field *field);
-uint find_shortest_key(TABLE *table, const key_map *usable_keys);
 static bool test_if_cheaper_ordering(bool in_join_optimizer,
                                      const JOIN_TAB *tab,
                                      ORDER *order, TABLE *table,
@@ -243,9 +280,7 @@ static bool test_if_cheaper_ordering(bool in_join_optimizer,
                                      double *new_read_time,
                                      uint *new_used_key_parts= NULL,
                                      uint *saved_best_key_parts= NULL);
-static int test_if_order_by_key(JOIN *join,
-                                ORDER *order, TABLE *table, uint idx,
-				uint *used_key_parts);
+static int test_if_order_by_key(JOIN *, ORDER *, TABLE *, uint, uint *);
 static bool test_if_skip_sort_order(JOIN_TAB *tab,ORDER *order,
 				    ha_rows select_limit, bool no_changes,
                                     const key_map *map,
@@ -310,8 +345,9 @@ static JOIN_TAB *next_breadth_first_tab(JOIN_TAB *first_top_tab,
 static bool find_order_in_list(THD *, Ref_ptr_array, TABLE_LIST *, ORDER *,
                                List<Item> &, List<Item> &, bool, bool, bool);
 
-static double table_cond_selectivity(JOIN *join, uint idx, JOIN_TAB *s,
-                                     table_map rem_tables);
+static double table_after_join_selectivity(JOIN *join, uint idx, JOIN_TAB *s,
+                                           table_map rem_tables,
+                                           double *records_out);
 void set_postjoin_aggr_write_func(JOIN_TAB *tab);
 
 static Item **get_sargable_cond(JOIN *join, TABLE *table);
@@ -331,18 +367,16 @@ static void fix_items_after_optimize(THD *thd, SELECT_LEX *select_lex);
 static void optimize_rownum(THD *thd, SELECT_LEX_UNIT *unit, Item *cond);
 static bool process_direct_rownum_comparison(THD *thd, SELECT_LEX_UNIT *unit,
                                              Item *cond);
+static double prev_record_reads(const POSITION *positions, uint idx,
+                                table_map found_ref, double record_count,
+                                double *same_keys);
 
 static
 bool join_limit_shortcut_is_applicable(const JOIN *join);
 POSITION *join_limit_shortcut_finalize_plan(JOIN *join, double *cost);
 
-static
-bool find_indexes_matching_order(JOIN *join, TABLE *table, ORDER *order,
-                                 key_map *usable_keys);
-static
-void compute_part_of_sort_key_for_equals(JOIN *join, TABLE *table,
-                                         Item_field *item_field,
-                                         key_map *col_keys);
+static bool find_indexes_matching_order(JOIN *, TABLE *, ORDER *, key_map *);
+static void init_join_plan_search_state(JOIN *join);
 
 #ifndef DBUG_OFF
 
@@ -373,8 +407,8 @@ void dbug_serve_apcs(THD *thd, int n_calls)
   Intended usage:
   
   DBUG_EXECUTE_IF("show_explain_probe_2", 
-                     if (dbug_user_var_equals_int(thd, "select_id", select_id)) 
-                        dbug_serve_apcs(thd, 1);
+                  if (dbug_user_var_equals_int(thd, "select_id", select_id))
+                    dbug_serve_apcs(thd, 1);
                  );
 
 */
@@ -392,7 +426,48 @@ bool dbug_user_var_equals_int(THD *thd, const char *name, int value)
   }
   return FALSE;
 }
+
+/*
+  Debugging : check if @name= value, comparing as string
+
+  Intended usage :
+
+  DBUG_EXECUTE_IF("log_slow_statement_end",
+                  if (dbug_user_var_equals_str(thd, "show_explain_probe_query",
+                                               thd->query()))
+                      dbug_serve_apcs(thd, 1);
+                  );
+*/
+
+bool dbug_user_var_equals_str(THD *thd, const char *name, const char* value)
+{
+  user_var_entry *var;
+  LEX_CSTRING varname= {name, strlen(name)};
+  if ((var= get_variable(&thd->user_vars, &varname, FALSE)))
+  {
+    bool null_value;
+    String str;
+    auto var_value= var->val_str(&null_value, &str, 10)->ptr();
+    if (!null_value && !strncmp(var_value, value, strlen(value)))
+      return TRUE;
+  }
+  return FALSE;
+}
 #endif /* DBUG_OFF */
+
+
+JOIN_TAB_RANGE *JOIN_TAB_RANGE::create(THD *thd, uint count)
+{
+  JOIN_TAB *jt;
+  JOIN_TAB_RANGE *jt_range;
+  if (!(jt= thd->alloc<JOIN_TAB>(count)) ||
+      !(jt_range= new JOIN_TAB_RANGE))
+    return nullptr;
+  jt_range->start= jt;
+  jt_range->end= jt + count;
+  return jt_range;
+}
+
 
 /*
   Intialize POSITION structure.
@@ -401,10 +476,12 @@ bool dbug_user_var_equals_int(THD *thd, const char *name, int value)
 POSITION::POSITION()
 {
   table= 0;
-  records_read= cond_selectivity= read_time= 0.0;
+  records_read= cond_selectivity= read_time= records_out= records_init= 0.0;
   prefix_record_count= 0.0;
   key= 0;
+  forced_index= 0;
   use_join_buffer= 0;
+  firstmatch_with_join_buf= false;
   sj_strategy= SJ_OPT_NONE;
   n_sj_tables= 0;
   spl_plan= 0;
@@ -440,7 +517,7 @@ void JOIN::init(THD *thd_arg, List<Item> &fields_arg,
   found_records= accepted_rows= 0;
   fetch_limit= HA_POS_ERROR;
   thd= thd_arg;
-  sum_funcs= sum_funcs2= 0;
+  sum_funcs= 0;
   procedure= 0;
   having= tmp_having= having_history= 0;
   having_is_correlated= false;
@@ -454,7 +531,6 @@ void JOIN::init(THD *thd_arg, List<Item> &fields_arg,
   simple_order= 0;
   simple_group= 0;
   ordered_index_usage= ordered_index_void;
-  need_distinct= 0;
   skip_sort_order= 0;
   with_two_phase_optimization= 0;
   save_qep= 0;
@@ -483,9 +559,9 @@ void JOIN::init(THD *thd_arg, List<Item> &fields_arg,
   no_rows_in_result_called= 0;
   positions= best_positions= 0;
   pushdown_query= 0;
-  original_join_tab= 0;
   explain= NULL;
   tmp_table_keep_current_rowid= 0;
+  allowed_top_level_tables= 0;
 
   all_fields= fields_arg;
   if (&fields_list != &fields_arg)      /* Avoid valgrind-warning */
@@ -499,10 +575,9 @@ void JOIN::init(THD *thd_arg, List<Item> &fields_arg,
 
   no_const_tables= FALSE;
   first_select= sub_select;
-  set_group_rpa= false;
   group_sent= 0;
 
-  outer_ref_cond= pseudo_bits_cond= NULL;
+  outer_ref_cond= NULL;
   in_to_exists_where= NULL;
   in_to_exists_having= NULL;
   emb_sjm_nest= NULL;
@@ -510,6 +585,8 @@ void JOIN::init(THD *thd_arg, List<Item> &fields_arg,
   sjm_scan_tables= 0;
   is_orig_degenerated= false;
   with_ties_order_count= 0;
+  prepared= false;
+  sql_cmd_dml= NULL;
 };
 
 
@@ -524,9 +601,10 @@ static void trace_table_dependencies(THD *thd,
   {
     TABLE_LIST *table_ref= join_tabs[i].tab_list;
     Json_writer_object trace_one_table(thd);
-    trace_one_table.add_table_name(&join_tabs[i]);
-    trace_one_table.add("row_may_be_null",
-                       (bool)table_ref->table->maybe_null);
+    trace_one_table.
+      add_table_name(&join_tabs[i]).
+      add("row_may_be_null",
+          (bool)table_ref->table->maybe_null);
     const table_map map= table_ref->get_map();
     DBUG_ASSERT(map < (1ULL << table_count));
     for (uint j= 0; j < table_count; j++)
@@ -551,7 +629,7 @@ static void trace_table_dependencies(THD *thd,
 */
 
 bool handle_select(THD *thd, LEX *lex, select_result *result,
-                   ulong setup_tables_done_option)
+                   ulonglong setup_tables_done_option)
 {
   bool res;
   SELECT_LEX *select_lex= lex->first_select_lex();
@@ -568,7 +646,7 @@ bool handle_select(THD *thd, LEX *lex, select_result *result,
     /*
       'options' of mysql_select will be set in JOIN, as far as JOIN for
       every PS/SP execution new, we will not need reset this flag if 
-      setup_tables_done_option changed for next rexecution
+      setup_tables_done_option changed for next reexecution
     */
     res= mysql_select(thd,
 		      select_lex->table_list.first,
@@ -592,21 +670,16 @@ bool handle_select(THD *thd, LEX *lex, select_result *result,
   if (unlikely(thd->killed == ABORT_QUERY && !thd->no_errors))
   {
     /*
-      If LIMIT ROWS EXAMINED interrupted query execution, issue a warning,
-      continue with normal processing and produce an incomplete query result.
+      If LIMIT ROWS EXAMINED interrupted query execution
+      continue with normal processing and produce an incomplete query
+      result.
+      A warning was generated by killed_for_exceeding_limit_rows().
     */
-    bool saved_abort_on_warning= thd->abort_on_warning;
-    thd->abort_on_warning= false;
-    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
-                        ER_QUERY_RESULT_INCOMPLETE,
-                        ER_THD(thd, ER_QUERY_RESULT_INCOMPLETE),
-                        "LIMIT ROWS EXAMINED",
-                        thd->lex->limit_rows_examined->val_uint());
-    thd->abort_on_warning= saved_abort_on_warning;
     thd->reset_killed();
   }
-  /* Disable LIMIT ROWS EXAMINED after query execution. */
-  thd->lex->limit_rows_examined_cnt= ULONGLONG_MAX;
+  /* Deactivate LIMIT ROWS EXAMINED after query execution. */
+  thd->lex->deactivate_limit_rows_examined();
+  thd->killed_for_exceeding_limit_rows_warning_given= 0;
 
   MYSQL_SELECT_DONE((int) res, (ulong) thd->limit_found_rows);
   DBUG_RETURN(res);
@@ -677,9 +750,10 @@ fix_inner_refs(THD *thd, List<Item> &all_fields, SELECT_LEX *select,
   List_iterator_fast <Item_outer_ref> ref_it(select->inner_refs_list);
   for (ORDER *group= select->join->group_list; group;  group= group->next)
   {
-    (*group->item)->walk(&Item::check_inner_refs_processor, TRUE, &ref_it);
-  } 
-    
+    (*group->item)->walk(&Item::check_inner_refs_processor,
+                         &ref_it, WALK_SUBQUERY);
+  }
+
   while ((ref= ref_it++))
   {
     bool direct_ref= false;
@@ -713,7 +787,7 @@ fix_inner_refs(THD *thd, List<Item> &all_fields, SELECT_LEX *select,
       else
       {
         for (sum_func= ref->in_sum_func; sum_func &&
-             sum_func->aggr_level >= select->nest_level;
+               sum_func->aggr_level >= select->nest_level;
              sum_func= sum_func->in_sum_func)
         {
           if (sum_func->aggr_level == select->nest_level)
@@ -849,7 +923,7 @@ void remove_redundant_subquery_clauses(st_select_lex *subq_select_lex)
   }
 
   /*
-    TODO: This would prevent processing quries with ORDER BY ... LIMIT
+    TODO: This would prevent processing queries with ORDER BY ... LIMIT
     therefore we disable this optimization for now.
     Remove GROUP BY if there are no aggregate functions and no HAVING
     clause
@@ -892,7 +966,7 @@ setup_without_group(THD *thd, Ref_ptr_array ref_pointer_array,
   DBUG_ENTER("setup_without_group");
 
   thd->lex->allow_sum_func.clear_bit(select->nest_level);
-  res= setup_conds(thd, tables, leaves, conds);
+  res= setup_conds(thd, tables, leaves, conds, &all_fields);
 
   /* it's not wrong to have non-aggregated columns in a WHERE */
   select->set_non_agg_field_used(saved_non_agg_field_used);
@@ -919,6 +993,7 @@ bool vers_select_conds_t::init_from_sysvar(THD *thd)
 {
   vers_asof_timestamp_t &in= thd->variables.vers_asof_timestamp;
   type= (vers_system_time_t) in.type;
+  from_sysvar= (type != SYSTEM_TIME_UNSPECIFIED);
   delete_history= false;
   start.unit= VERS_TIMESTAMP;
   if (type != SYSTEM_TIME_UNSPECIFIED && type != SYSTEM_TIME_ALL)
@@ -1113,7 +1188,7 @@ int SELECT_LEX::period_setup_conds(THD *thd, TABLE_LIST *tables)
     if (!table->table)
       continue;
     vers_select_conds_t &conds= table->period_conditions;
-    if (!table->table->s->period.name.streq(conds.name))
+    if (!table->table->s->period.name.streq_safe(conds.name))
     {
       my_error(ER_PERIOD_NOT_FOUND, MYF(0), conds.name.str);
       if (arena)
@@ -1241,6 +1316,21 @@ int SELECT_LEX::vers_setup_conds(THD *thd, TABLE_LIST *tables)
         DBUG_RETURN(-1);
     }
 
+#ifdef WITH_PARTITION_STORAGE_ENGINE
+    partition_info *part_info= table->table->part_info;
+    if (part_info && part_info->vers_info &&
+        !table->partition_names &&
+        !vers_conditions.was_set() &&
+        !vers_conditions.from_sysvar)
+    {
+      /*
+        No row_end condition: prune_partitions() restricts read_partitions
+        to now_part on each execution, with the same conditions.
+      */
+      vers_conditions.set_all();
+    }
+#endif
+
     if (vers_conditions.is_set())
     {
       if (vers_conditions.was_set() &&
@@ -1256,6 +1346,7 @@ int SELECT_LEX::vers_setup_conds(THD *thd, TABLE_LIST *tables)
     }
 
     bool timestamps_only= table->table->versioned(VERS_TIMESTAMP);
+    bool update_this= update_conds;
 
     if (vers_conditions.is_set() && vers_conditions.type != SYSTEM_TIME_HISTORY)
     {
@@ -1272,9 +1363,22 @@ int SELECT_LEX::vers_setup_conds(THD *thd, TABLE_LIST *tables)
         my_error(ER_VERS_ENGINE_UNSUPPORTED, MYF(0), table->table_name.str);
         DBUG_RETURN(-1);
       }
+      if (vers_conditions.has_param)
+      {
+        /*
+          PS parameter in history expression requires processing at execution
+          stage when parameters has values substituted. So at prepare continue
+          the loop, but at execution enter update_this. The second execution
+          is skipped on vers_conditions.type == SYSTEM_TIME_ALL condition.
+        */
+        if (thd->stmt_arena->is_stmt_prepare())
+          continue;
+        DBUG_ASSERT(thd->stmt_arena->is_stmt_execute());
+        update_this= true;
+      }
     }
 
-    if (update_conds)
+    if (update_this)
     {
       vers_conditions.period = &table->table->s->vers;
       Item *cond= period_get_condition(thd, table, this, &vers_conditions,
@@ -1291,6 +1395,8 @@ int SELECT_LEX::vers_setup_conds(THD *thd, TABLE_LIST *tables)
         else
           where= and_items(thd, where, cond);
         table->where= and_items(thd, table->where, cond);
+        if (where && vers_conditions.has_param && vers_conditions.delete_history)
+          prep_where= where->copy_andor_structure(thd);
       }
 
       table->vers_conditions.set_all();
@@ -1371,7 +1477,6 @@ JOIN::prepare(TABLE_LIST *tables_init, COND *conds_init, uint og_num,
                       select_lex, select_lex->select_number, this));
   select_lex->join= this;
   join_list= &select_lex->top_join_list;
-  union_part= unit_arg->is_unit_op();
 
   Json_writer_object trace_wrapper(thd);
   Json_writer_object trace_prepare(thd, "join_preparation");
@@ -1407,8 +1512,19 @@ JOIN::prepare(TABLE_LIST *tables_init, COND *conds_init, uint og_num,
   if (!(select_options & OPTION_SETUP_TABLES_DONE) &&
       setup_tables_and_check_access(thd, &select_lex->context, join_list,
                                     tables_list, select_lex->leaf_tables,
-                                    FALSE, SELECT_ACL, SELECT_ACL, FALSE))
+                                    false, SELECT_ACL, SELECT_ACL, false))
       DBUG_RETURN(-1);
+
+  if (thd->lex->opt_hints_global && select_lex->select_number == 1)
+  {
+    thd->lex->opt_hints_global->fix_hint(thd);
+    /*
+      There's no need to call opt_hints_global->check_unresolved(),
+      this is done for each query block individually
+    */
+  }
+  if (select_lex->opt_hints_qb)
+    select_lex->opt_hints_qb->check_unfixed(thd);
 
   /* System Versioning: handle FOR SYSTEM_TIME clause. */
   if (select_lex->vers_setup_conds(thd, tables_list) < 0)
@@ -1509,7 +1625,7 @@ JOIN::prepare(TABLE_LIST *tables_init, COND *conds_init, uint og_num,
     }
   }
 
-  if (setup_fields(thd, ref_ptrs, fields_list, MARK_COLUMNS_READ,
+  if (setup_fields(thd, ref_ptrs, fields_list, select_lex->item_list_usage,
                    &all_fields, &select_lex->pre_fix, 1))
     DBUG_RETURN(-1);
   thd->lex->current_select->context_analysis_place= save_place;
@@ -1600,10 +1716,6 @@ JOIN::prepare(TABLE_LIST *tables_init, COND *conds_init, uint og_num,
         item->update_used_tables();
     }
   }
-
-  With_clause *with_clause=select_lex->get_with_clause();
-  if (with_clause && with_clause->prepare_unreferenced_elements(thd))
-    DBUG_RETURN(1);
 
   With_element *with_elem= select_lex->get_with_element();
   if (with_elem &&
@@ -1788,7 +1900,7 @@ JOIN::prepare(TABLE_LIST *tables_init, COND *conds_init, uint og_num,
     }
   }
 
-  if (thd->trace_started())
+  if (unlikely(thd->trace_started()))
   {
     Json_writer_object trace_wrapper(thd);
     opt_trace_print_expanded_query(thd, select_lex, &trace_wrapper);
@@ -1797,9 +1909,12 @@ JOIN::prepare(TABLE_LIST *tables_init, COND *conds_init, uint og_num,
   if (!procedure && result && result->prepare(fields_list, unit_arg))
     goto err;					/* purecov: inspected */
 
+  select_lex->where_cond_after_prepare= conds;
+
   unit= unit_arg;
   if (prepare_stage2())
     goto err;
+  prepared= true;
 
   DBUG_RETURN(0); // All OK
 
@@ -1903,9 +2018,12 @@ bool JOIN::build_explain()
 int JOIN::optimize()
 {
   int res= 0;
-  join_optimization_state init_state= optimization_state;
   if (select_lex->pushdown_select)
   {
+    if (optimization_state == JOIN::OPTIMIZATION_DONE)
+      return 0;
+    DBUG_ASSERT(optimization_state == JOIN::NOT_OPTIMIZED);
+
     // Do same as JOIN::optimize_inner does:
     fields= &select_lex->item_list;
 
@@ -1916,20 +2034,56 @@ int JOIN::optimize()
     }
     with_two_phase_optimization= false;
   }
-  else if (optimization_state == JOIN::OPTIMIZATION_PHASE_1_DONE)
-    res= optimize_stage2();
   else
   {
-    // to prevent double initialization on EXPLAIN
+    /*
+      This function may be invoked multiple times. Do nothing if the
+      optimization (either full or stage1) are already done.
+    */
     if (optimization_state != JOIN::NOT_OPTIMIZED)
       return FALSE;
     optimization_state= JOIN::OPTIMIZATION_IN_PROGRESS;
+    bool first_optimization= select_lex->first_cond_optimization;
     res= optimize_inner();
+    if (unlikely(res) && first_optimization)
+    {
+      /* A failed first optimization may leave the statement half-done */
+      thd->lex->needs_reprepare= true;
+    }
   }
-  if (!with_two_phase_optimization ||
-      init_state == JOIN::OPTIMIZATION_PHASE_1_DONE)
+  if (!with_two_phase_optimization)
   {
     if (!res && have_query_plan != QEP_DELETED)
+      res= build_explain();
+    optimization_state= JOIN::OPTIMIZATION_DONE;
+  }
+
+  /*
+    Store the cost of this query into a user variable
+    TODO: calculate a correct cost for a query with subqueries and UNIONs.
+  */
+  if (select_lex->select_number == 1)
+    thd->status_var.last_query_cost= best_read;
+  return res;
+}
+
+
+/*
+  @brief
+    Call optimize_stage2() and save the query plan.
+*/
+
+int JOIN::optimize_stage2_and_finish()
+{
+  int res= 0;
+  DBUG_ASSERT(with_two_phase_optimization);
+  DBUG_ASSERT(optimization_state == OPTIMIZATION_PHASE_1_DONE);
+
+  if (optimize_stage2())
+    res= 1;
+  else
+  {
+    if (have_query_plan != JOIN::QEP_DELETED)
       res= build_explain();
     optimization_state= JOIN::OPTIMIZATION_DONE;
   }
@@ -1975,9 +2129,9 @@ bool JOIN::make_range_rowid_filters()
       continue;
 
     DBUG_ASSERT(!(tab->ref.key >= 0 &&
-                  tab->ref.key == (int) tab->range_rowid_filter_info->key_no));
+                  tab->ref.key == (int) tab->range_rowid_filter_info->get_key_no()));
     DBUG_ASSERT(!(tab->ref.key == -1 && tab->quick &&
-                  tab->quick->index == tab->range_rowid_filter_info->key_no));
+                  tab->quick->index == tab->range_rowid_filter_info->get_key_no()));
 
     int err;
     SQL_SELECT *sel= NULL;
@@ -1990,10 +2144,8 @@ bool JOIN::make_range_rowid_filters()
 
     key_map filter_map;
     filter_map.clear_all();
-    filter_map.set_bit(tab->range_rowid_filter_info->key_no);
+    filter_map.set_bit(tab->range_rowid_filter_info->get_key_no());
     filter_map.merge(tab->table->with_impossible_ranges);
-    bool force_index_save= tab->table->force_index;
-    tab->table->force_index= true;
     quick_select_return rc;
     /*
       EQ_FUNC and EQUAL_FUNC already sent unusable key notes (if any)
@@ -2003,14 +2155,13 @@ bool JOIN::make_range_rowid_filters()
     rc= sel->test_quick_select(thd, filter_map, (table_map) 0,
                                (ha_rows) HA_POS_ERROR, true, false, true,
                                true, Item_func::BITMAP_EXCEPT_ANY_EQUALITY);
-    tab->table->force_index= force_index_save;
     if (rc == SQL_SELECT::ERROR || thd->is_error() || thd->check_killed())
     {
       delete sel;
       DBUG_RETURN(true); /* Fatal error */
     }
     /*
-      If SUBS_IN_TO_EXISTS strtrategy is chosen for the subquery then
+      If SUBS_IN_TO_EXISTS strategy is chosen for the subquery then
       additional conditions are injected into WHERE/ON/HAVING and it may
       happen that the call of test_quick_select() discovers impossible range.
     */
@@ -2019,7 +2170,9 @@ bool JOIN::make_range_rowid_filters()
       const_table_map|= tab->table->map;
       goto no_filter;
     }
-    DBUG_ASSERT(sel->quick);
+    // Hints may cause test_quick_select not to find the best table read plan.
+    if (!sel->quick)
+      goto no_filter;
     filter_container=
       tab->range_rowid_filter_info->create_container();
     if (filter_container)
@@ -2029,7 +2182,10 @@ bool JOIN::make_range_rowid_filters()
                                                tab->range_rowid_filter_info,
                                                filter_container, sel);
       if (tab->rowid_filter)
+      {
+        tab->need_to_build_rowid_filter= true;
         continue;
+      }
     }
   no_filter:
     delete sel;
@@ -2057,24 +2213,23 @@ bool JOIN::make_range_rowid_filters()
 bool
 JOIN::init_range_rowid_filters()
 {
-  DBUG_ENTER("init_range_rowid_filters");
-
   JOIN_TAB *tab;
+  DBUG_ENTER("init_range_rowid_filters");
 
   for (tab= first_linear_tab(this, WITH_BUSH_ROOTS, WITHOUT_CONST_TABLES);
        tab;
        tab= next_linear_tab(this, tab, WITH_BUSH_ROOTS))
   {
+    tab->need_to_build_rowid_filter= false;     // Safety
     if (!tab->rowid_filter)
       continue;
     if (tab->rowid_filter->get_container()->alloc())
     {
-      delete tab->rowid_filter;
-      tab->rowid_filter= 0;
+      tab->clear_range_rowid_filter();
       continue;
     }
     tab->table->file->rowid_filter_push(tab->rowid_filter);
-    tab->is_rowid_filter_built= false;
+    tab->need_to_build_rowid_filter= true;
   }
   DBUG_RETURN(0);
 }
@@ -2096,6 +2251,7 @@ JOIN::optimize_inner()
 {
   DBUG_ENTER("JOIN::optimize_inner");
   subq_exit_fl= false;
+  best_read= 0.0;
 
   DEBUG_SYNC(thd, "before_join_optimize");
   THD_STAGE_INFO(thd, stage_optimizing);
@@ -2112,12 +2268,14 @@ JOIN::optimize_inner()
   do_send_rows = (unit->lim.get_select_limit()) ? 1 : 0;
 
   set_allowed_join_cache_types();
-  need_distinct= TRUE;
 
   Json_writer_object trace_wrapper(thd);
   Json_writer_object trace_prepare(thd, "join_optimization");
   trace_prepare.add_select_number(select_lex->select_number);
   Json_writer_array trace_steps(thd, "steps");
+
+  if (select_lex->opt_hints_qb)
+    select_lex->opt_hints_qb->trace_hints(thd);
 
   /*
     Needed in case optimizer short-cuts,
@@ -2152,7 +2310,7 @@ JOIN::optimize_inner()
     conversion happened (which done in the same way.
   */
   if (select_lex->first_cond_optimization &&
-      conds && conds->walk(&Item::exists2in_processor, 0, thd))
+      conds && conds->walk(&Item::exists2in_processor, thd, 0))
     DBUG_RETURN(1);
   /*
     TODO
@@ -2177,8 +2335,6 @@ JOIN::optimize_inner()
     select_lex->update_used_tables();
   }
   
-  eval_select_list_used_tables();
-
   table_count= select_lex->leaf_tables.elements;
 
   if (select_lex->options & OPTION_SCHEMA_TABLE &&
@@ -2220,6 +2376,7 @@ JOIN::optimize_inner()
   SELECT_LEX *sel= select_lex;
   if (sel->first_cond_optimization)
   {
+    bool error= false;
     /*
       The following code will allocate the new items in a permanent
       MEMROOT for prepared statements and stored procedures.
@@ -2237,11 +2394,17 @@ JOIN::optimize_inner()
     /* Convert all outer joins to inner joins if possible */
     conds= simplify_joins(this, join_list, conds, TRUE, FALSE);
 
-    add_table_function_dependencies(join_list, table_map(-1));
+    add_table_function_dependencies(join_list, table_map(-1), &error);
 
     if (thd->is_error() ||
         (!select_lex->leaf_tables_saved && select_lex->save_leaf_tables(thd)))
     {
+      /*
+        If there was an error above, the data structures may have been left in
+        some undefined state. If this is a PS/SP statement, it might not be
+        safe to run it again. Note that it needs to be re-prepared.
+      */
+      thd->lex->needs_reprepare= true;
       if (arena)
         thd->restore_active_arena(arena, &backup);
       DBUG_RETURN(1);
@@ -2259,15 +2422,18 @@ JOIN::optimize_inner()
       thd->restore_active_arena(arena, &backup);
   }
 
-  if (optimize_constant_subqueries())
+  if (!allowed_top_level_tables)
+    calc_allowed_top_level_tables(select_lex);
+
+  if (select_lex->optimize_constant_subqueries())
     DBUG_RETURN(1);
 
   if (conds && conds->with_subquery())
     (void) conds->walk(&Item::cleanup_is_expensive_cache_processor,
-                       0, (void *) 0);
+                       0, 0);
   if (having && having->with_subquery())
     (void) having->walk(&Item::cleanup_is_expensive_cache_processor,
-			0, (void *) 0);
+                        0, 0);
 
   List<Item> eq_list;
 
@@ -2317,7 +2483,8 @@ JOIN::optimize_inner()
     (see build_equal_items() below) because it can be not rebuilt
     at second invocation.
   */
-  if (!thd->stmt_arena->is_conventional() && thd->mem_root != thd->stmt_arena->mem_root)
+  if (!thd->stmt_arena->is_conventional() &&
+      thd->mem_root != thd->stmt_arena->mem_root)
     for (TABLE_LIST *tbl= tables_list; tbl; tbl= tbl->next_local)
       if (tbl->table && tbl->on_expr && tbl->table->versioned())
       {
@@ -2326,6 +2493,20 @@ JOIN::optimize_inner()
       }
 
   transform_in_predicates_into_equalities(thd);
+  if (thd->lex->are_date_funcs_used())
+    transform_date_conds_into_sargable();
+
+  if (optimizer_flag(thd, OPTIMIZER_SWITCH_SARGABLE_CASEFOLD))
+  {
+    transform_all_conds_and_on_exprs(
+          thd, &Item::varchar_upper_cmp_transformer);
+  }
+
+  if (substitute_indexed_vcols_for_join(this))
+  {
+    error= 1;
+    DBUG_RETURN(1);
+  }
 
   conds= optimize_cond(this, conds, join_list, ignore_on_expr,
                        &cond_value, &cond_equal, OPT_LINK_EQUAL_FIELDS);
@@ -2360,8 +2541,11 @@ JOIN::optimize_inner()
       optimizer_flag(thd, OPTIMIZER_SWITCH_COND_PUSHDOWN_FROM_HAVING) &&
       cond_value != Item::COND_FALSE)
   {
-    having=
-      select_lex->pushdown_from_having_into_where(thd, having);
+    if (select_lex->pushdown_from_having_into_where(thd, &having))
+    {
+      error= 1;
+      DBUG_RETURN(1);
+    }
     if (select_lex->attach_to_conds.elements != 0)
     {
       conds= and_new_conditions_to_optimized_cond(thd, conds, &cond_equal,
@@ -2400,42 +2584,44 @@ JOIN::optimize_inner()
       DBUG_RETURN(TRUE);
   }
 
-  if (optimizer_flag(thd, OPTIMIZER_SWITCH_COND_PUSHDOWN_FOR_DERIVED))
+  TABLE_LIST *tbl;
+  List_iterator_fast<TABLE_LIST> li(select_lex->leaf_tables);
+  while ((tbl= li++))
   {
-    TABLE_LIST *tbl;
-    List_iterator_fast<TABLE_LIST> li(select_lex->leaf_tables);
-    while ((tbl= li++))
+    const bool is_derived_pushdown_allowed= hint_table_state(
+      thd, tbl->table, DERIVED_CONDITION_PUSHDOWN_HINT_ENUM,
+      optimizer_flag(thd, OPTIMIZER_SWITCH_COND_PUSHDOWN_FOR_DERIVED));
+    if (!is_derived_pushdown_allowed)
     {
-      /* 
+      /* Run optimize phase on this derived table/view. */
+      if (tbl->is_view_or_derived() &&
+          tbl->handle_derived(thd->lex, DT_OPTIMIZE))
+        DBUG_RETURN(1);
+      continue;
+    }
+
+    if (tbl->is_materialized_derived())
+    {
+      JOIN *join= tbl->get_unit()->first_select()->join;
+      if (join &&
+          join->optimization_state == JOIN::OPTIMIZATION_PHASE_1_DONE &&
+          join->with_two_phase_optimization)
+        continue;
+      /*
         Do not push conditions from where into materialized inner tables
         of outer joins: this is not valid.
       */
-      if (tbl->is_materialized_derived())
+      if (!tbl->is_inner_table_of_outer_join())
       {
-        JOIN *join= tbl->get_unit()->first_select()->join;
-        if (join &&
-            join->optimization_state == JOIN::OPTIMIZATION_PHASE_1_DONE &&
-            join->with_two_phase_optimization)
-          continue;
-        /*
-          Do not push conditions from where into materialized inner tables
-          of outer joins: this is not valid.
-        */
-        if (!tbl->is_inner_table_of_outer_join())
-	{
-          if (pushdown_cond_for_derived(thd, conds, tbl))
-	    DBUG_RETURN(1);
-        }
-	if (mysql_handle_single_derived(thd->lex, tbl, DT_OPTIMIZE))
-	  DBUG_RETURN(1);
+        if (pushdown_cond_for_derived(thd, conds, tbl))
+          DBUG_RETURN(1);
+      }
+      if (mysql_handle_single_derived(thd->lex, tbl, DT_OPTIMIZE))
+      {
+        error= 1;
+        DBUG_RETURN(1);
       }
     }
-  }
-  else
-  {
-    /* Run optimize phase for all derived tables/views used in this SELECT. */
-    if (select_lex->handle_derived(thd->lex, DT_OPTIMIZE))
-      DBUG_RETURN(1);
   }
   {
     if (select_lex->where)
@@ -2643,6 +2829,19 @@ setup_subq_exit:
 }
 
 
+/*
+  @brief
+    In the Stage 1 we've picked the join order.
+    Now, refine the query plan and sort out all the details.
+    The choice how to handle GROUP/ORDER BY is also made here.
+
+  @detail
+    The main reason this is a separate function is Split-Materialized
+    optimization. There, we first consider doing non-split Materialization for
+    a SELECT. After that, the parent SELECT will attempt doing Splitting in
+    multiple ways and make the final choice.
+*/
+
 int JOIN::optimize_stage2()
 {
   ulonglong select_opts_for_readinfo;
@@ -2663,11 +2862,15 @@ int JOIN::optimize_stage2()
   if (make_range_rowid_filters())
     DBUG_RETURN(1);
 
-  if (select_lex->handle_derived(thd->lex, DT_OPTIMIZE))
+  if (select_lex->handle_derived(thd->lex, DT_OPTIMIZE_STAGE2))
     DBUG_RETURN(1);
 
-  if (optimizer_flag(thd, OPTIMIZER_SWITCH_DERIVED_WITH_KEYS))
-    drop_unused_derived_keys();
+  /*
+    We have to call drop_unused_derived_keys() even if we don't have any
+    generated keys (enabled with OPTIMIZER_SWITCH_DERIVED_WITH_KEYS)
+    as we may still have unique constraints we have to get rid of.
+  */
+  drop_unused_derived_keys();
 
   if (rollup.state != ROLLUP::STATE_NONE)
   {
@@ -2700,7 +2903,7 @@ int JOIN::optimize_stage2()
     goto setup_subq_exit;
   }
   if (!(thd->variables.option_bits & OPTION_BIG_SELECTS) &&
-      best_read > (double) thd->variables.max_join_size &&
+      join_record_count > (double) thd->variables.max_join_size &&
       !(select_options & SELECT_DESCRIBE))
   {						/* purecov: inspected */
     my_message(ER_TOO_BIG_SELECT, ER_THD(thd, ER_TOO_BIG_SELECT), MYF(0));
@@ -2714,14 +2917,20 @@ int JOIN::optimize_stage2()
       Unlock all tables, except sequences, as accessing these may still
       require table updates. It's safe to ignore result code as all
       tables where opened for read only.
+
+      A const table's row stays in record[0] and is read from there for the
+      rest of the statement, so a table that answered the read with pointers
+      into memory it shares with other connections has to stay locked too --
+      see HA2_CANNOT_ACCESS_ROWDATA_AFTER_UNLOCK.
     */
     (void) mysql_unlock_some_tables(thd, table, const_tables,
-                                    GET_LOCK_SKIP_SEQUENCES);
+                                    GET_LOCK_SKIP_SEQUENCES |
+                                    GET_LOCK_SKIP_ZERO_COPY_ROWS);
   }
   if (!conds && outer_join)
   {
     /* Handle the case where we have an OUTER JOIN without a WHERE */
-    conds= (Item*) &Item_true;
+    conds= (Item*) Item_true;
   }
 
   if (impossible_where)
@@ -2826,7 +3035,7 @@ int JOIN::optimize_stage2()
   }
 
   /*
-    Perform the optimization on fields evaliation mentioned above
+    Perform the optimization on fields evaluation mentioned above
     for all used ref items.
   */
   for (tab= first_linear_tab(this, WITH_BUSH_ROOTS, WITHOUT_CONST_TABLES); tab;
@@ -2891,9 +3100,7 @@ int JOIN::optimize_stage2()
 
   if (conds && const_table_map != found_const_table_map &&
       (select_options & SELECT_DESCRIBE))
-  {
-    conds= (Item*) &Item_false;
-  }
+    conds= (Item*) Item_false;
 
   /* Cache constant expressions in WHERE, HAVING, ON clauses. */
   cache_const_exprs();
@@ -3136,9 +3343,14 @@ int JOIN::optimize_stage2()
     (as MariaDB is by default sorting on GROUP BY) or
     if there is no GROUP BY and aggregate functions are used
     (as the result will only contain one row).
+
+    (1) - Do not remove ORDER BY if we have WITH TIES and are using
+          QUICK_GROUP_MIN_MAX_SELECT to handle GROUP BY. See the comment
+          for using_with_ties_and_group_min_max() for details.
   */
   if (order && (test_if_subpart(group_list, order) ||
-                (!group_list && tmp_table_param.sum_func_count)))
+                (!group_list && tmp_table_param.sum_func_count)) &&
+      !using_with_ties_and_group_min_max(this)) // (1)
     order=0;
 
   // Can't use sort on head table if using join buffering
@@ -3217,13 +3429,13 @@ int JOIN::optimize_stage2()
     {
       if (!having->val_bool())
       {
-        having= const_cast<Item_bool_static*>(&Item_false);
+        having= Item_false;
         zero_result_cause= "Impossible HAVING noticed after reading const tables";
         error= 0;
         select_lex->mark_const_derived(zero_result_cause);
         goto setup_subq_exit;
       }
-      having= const_cast<Item_bool_static*>(&Item_true);
+      having= Item_true;
     }
   }
 
@@ -3283,6 +3495,8 @@ int JOIN::optimize_stage2()
     */
     if ((order || group_list) &&
         tab->type != JT_ALL &&
+        tab->type != JT_RANGE &&
+        tab->type != JT_NEXT &&
         tab->type != JT_FT &&
         tab->type != JT_REF_OR_NULL &&
         ((order && simple_order) || (group_list && simple_group)))
@@ -3396,7 +3610,6 @@ int JOIN::optimize_stage2()
     tmp_table_param.precomputed_group_by= TRUE;
     if (join_tab->is_using_agg_loose_index_scan())
     {
-      need_distinct= FALSE;
       tmp_table_param.precomputed_group_by= FALSE;
     }
   }
@@ -3435,7 +3648,7 @@ setup_subq_exit:
 
     if (select_lex->have_window_funcs())
     {
-      if (!(join_tab= (JOIN_TAB*) thd->alloc(sizeof(JOIN_TAB))))
+      if (!(join_tab= thd->alloc<JOIN_TAB>(1)))
         DBUG_RETURN(1);
 #ifndef DBUG_OFF
       dbug_join_tab_array_size= 1;
@@ -3450,7 +3663,7 @@ setup_subq_exit:
       some of the derived tables, and never did stage 2.
       Do it now, otherwise Explain data structure will not be complete.
     */
-    if (select_lex->handle_derived(thd->lex, DT_OPTIMIZE))
+    if (select_lex->handle_derived(thd->lex, DT_OPTIMIZE_STAGE2))
       DBUG_RETURN(1);
   }
   /*
@@ -3553,7 +3766,14 @@ bool JOIN::add_fields_for_current_rowid(JOIN_TAB *cur, List<Item> *table_fields)
       continue;
     Item *item= new (thd->mem_root) Item_temptable_rowid(tab->table);
     item->fix_fields(thd, 0);
-    table_fields->push_back(item, thd->mem_root);
+    /*
+      table_fields points to JOIN::all_fields or JOIN::tmp_all_fields_*.
+      These lists start with "added" fields and then their suffix is shared
+      with JOIN::fields_list or JOIN::tmp_fields_list*.
+      Because of that, new elements can only be added to the front of the list,
+      not to the back.
+    */
+    table_fields->push_front(item, thd->mem_root);
     cur->tmp_table_param->func_count++;
   }
   return 0;
@@ -3593,7 +3813,8 @@ bool JOIN::make_aggr_tables_info()
   bool is_having_added_as_table_cond= false;
   DBUG_ENTER("JOIN::make_aggr_tables_info");
 
-  
+  DBUG_ASSERT(current_ref_ptrs == items0);
+
   sort_and_group_aggr_tab= NULL;
 
   if (group_optimized_away)
@@ -3611,7 +3832,6 @@ bool JOIN::make_aggr_tables_info()
   if (join_tab && top_join_tab_count && tables_list)
   {
     join_tab[top_join_tab_count - 1].fields= &fields_list;
-    join_tab[top_join_tab_count - 1].all_fields= &all_fields;
   }
 
   /*
@@ -3681,7 +3901,7 @@ bool JOIN::make_aggr_tables_info()
         TABLE* table= create_tmp_table(thd, curr_tab->tmp_table_param,
                                        all_fields,
                                        NULL, distinct,
-                                       TRUE, select_options, HA_POS_ERROR,
+                                       TRUE, select_options, HA_ROWS_MAX,
                                        &empty_clex_str, !need_tmp,
                                        keep_row_order);
         if (!table)
@@ -3700,7 +3920,6 @@ bool JOIN::make_aggr_tables_info()
         */
         init_items_ref_array();
         items1= ref_ptr_array_slice(2);
-        //items1= items0 + all_fields.elements;
         if (change_to_use_tmp_fields(thd, items1,
                                      tmp_fields_list1, tmp_all_fields1,
                                      fields_list.elements, all_fields))
@@ -3731,7 +3950,6 @@ bool JOIN::make_aggr_tables_info()
 
         //todo: new:
         curr_tab->ref_array= &items1;
-        curr_tab->all_fields= &tmp_all_fields1;
         curr_tab->fields= &tmp_fields_list1;
 
         DBUG_RETURN(thd->is_error());
@@ -3819,7 +4037,6 @@ bool JOIN::make_aggr_tables_info()
     // Need to set them now for correct group_fields setup, reset at the end.
     set_items_ref_array(items1);
     curr_tab->ref_array= &items1;
-    curr_tab->all_fields= &tmp_all_fields1;
     curr_tab->fields= &tmp_fields_list1;
     set_postjoin_aggr_write_func(curr_tab);
 
@@ -3961,7 +4178,6 @@ bool JOIN::make_aggr_tables_info()
       curr_all_fields= &tmp_all_fields2;
       set_items_ref_array(items2);
       curr_tab->ref_array= &items2;
-      curr_tab->all_fields= &tmp_all_fields2;
       curr_tab->fields= &tmp_fields_list2;
       set_postjoin_aggr_write_func(curr_tab);
 
@@ -4046,7 +4262,6 @@ bool JOIN::make_aggr_tables_info()
       JOIN_TAB *last_tab= join_tab + top_join_tab_count + aggr_tables - 1;
       // Set grouped fields on the last table
       last_tab->ref_array= &items3;
-      last_tab->all_fields= &tmp_all_fields3;
       last_tab->fields= &tmp_fields_list3;
     }
     if (make_sum_func_list(*curr_all_fields, *curr_fields_list, true))
@@ -4170,7 +4385,14 @@ bool JOIN::make_aggr_tables_info()
   */
   if (unit->lim.is_with_ties())
   {
-    if (alloc_order_fields(this, order, with_ties_order_count))
+    /*
+      When ORDER BY is eliminated, we make use of the GROUP BY list.
+      We've already counted how many elements from ORDER BY
+      must be evaluated as part of WITH TIES so we use that.
+    */
+    ORDER *order_src = order ? order : group_list;
+    if (alloc_order_fields(this, order_src,
+                           with_ties_order_count))
       DBUG_RETURN(true);
   }
 
@@ -4310,7 +4532,8 @@ JOIN::optimize_distinct()
   }
 
   /* Optimize "select distinct b from t1 order by key_part_1 limit #" */
-  if (order && skip_sort_order && !unit->lim.is_with_ties())
+  if (order && skip_sort_order && !unit->lim.is_with_ties()
+      && (*order->item)->type() == Item::FIELD_ITEM)
   {
     /* Should already have been optimized away */
     DBUG_ASSERT(ordered_index_usage == ordered_index_order_by);
@@ -4337,14 +4560,13 @@ bool
 JOIN::add_sorting_to_table(JOIN_TAB *tab, ORDER *order)
 {
   tab->filesort= 
-    new (thd->mem_root) Filesort(order, HA_POS_ERROR, tab->keep_current_rowid,
+    new (thd->mem_root) Filesort(order, HA_ROWS_MAX, tab->keep_current_rowid,
                                  tab->select);
   if (!tab->filesort)
     return true;
 
   TABLE *table= tab->table;
   if ((tab == join_tab + const_tables) &&
-       table->pos_in_table_list &&
        table->pos_in_table_list->is_sjm_scan_table())
   {
     tab->filesort->set_all_read_bits= TRUE;
@@ -4519,6 +4741,15 @@ bool JOIN::shrink_join_buffers(JOIN_TAB *jt,
       }
       buff_size= cache->get_join_buffer_size();
       curr_space-= buff_size;
+      if (needed_space < buff_size)
+      {
+        /*
+          Safety: fail if we've exhausted available buffer space with
+          reduced join buffers.
+        */
+        DBUG_ASSERT(0);
+        return TRUE;
+      }
       needed_space-= buff_size;
     }
   }
@@ -4560,7 +4791,6 @@ JOIN::reinit()
   if (current_ref_ptrs != items0)
   {
     set_items_ref_array(items0);
-    set_group_rpa= false;
   }
 
   /* need to reset ref access state (see join_read_key) */
@@ -4705,8 +4935,10 @@ bool JOIN::save_explain_data(Explain_query *output, bool can_overwrite,
 }
 
 
-void JOIN::exec()
+int JOIN::exec()
 {
+  int res;
+  DBUG_ASSERT(optimization_state == OPTIMIZATION_DONE);
   DBUG_EXECUTE_IF("show_explain_probe_join_exec_start", 
                   if (dbug_user_var_equals_int(thd, 
                                                "show_explain_probe_select_id", 
@@ -4714,7 +4946,7 @@ void JOIN::exec()
                         dbug_serve_apcs(thd, 1);
                  );
   ANALYZE_START_TRACKING(thd, &explain->time_tracker);
-  exec_inner();
+  res= exec_inner();
   ANALYZE_STOP_TRACKING(thd, &explain->time_tracker);
 
   DBUG_EXECUTE_IF("show_explain_probe_join_exec_end", 
@@ -4723,10 +4955,11 @@ void JOIN::exec()
                                                select_lex->select_number))
                         dbug_serve_apcs(thd, 1);
                  );
+  return res;
 }
 
 
-void JOIN::exec_inner()
+int JOIN::exec_inner()
 {
   List<Item> *columns_list= &fields_list;
   DBUG_ENTER("JOIN::exec_inner");
@@ -4735,7 +4968,7 @@ void JOIN::exec_inner()
   THD_STAGE_INFO(thd, stage_executing);
 
   /*
-    Enable LIMIT ROWS EXAMINED during query execution if:
+    Activate enforcement of LIMIT ROWS EXAMINED during query execution if:
     (1) This JOIN is the outermost query (not a subquery or derived table)
         This ensures that the limit is enabled when actual execution begins,
         and not if a subquery is evaluated during optimization of the outer
@@ -4744,11 +4977,6 @@ void JOIN::exec_inner()
         limit in order to produce the partial query result stored in the
         UNION temp table.
   */
-
-  Json_writer_object trace_wrapper(thd);
-  Json_writer_object trace_exec(thd, "join_execution");
-  trace_exec.add_select_number(select_lex->select_number);
-  Json_writer_array trace_steps(thd, "steps");
 
   if (!select_lex->outer_select() &&                            // (1)
       select_lex != select_lex->master_unit()->fake_select_lex) // (2)
@@ -4760,14 +4988,13 @@ void JOIN::exec_inner()
     if (procedure->change_columns(thd, procedure_fields_list) ||
 	result->prepare(procedure_fields_list, unit))
     {
-      thd->set_examined_row_count(0);
       thd->limit_found_rows= 0;
-      DBUG_VOID_RETURN;
+      DBUG_RETURN(0);
     }
     columns_list= &procedure_fields_list;
   }
   if (result->prepare2(this))
-    DBUG_VOID_RETURN;
+    DBUG_RETURN(error);
 
   if (!tables_list && (table_count || !select_lex->with_sum_func) &&
       !select_lex->have_window_funcs())
@@ -4781,7 +5008,7 @@ void JOIN::exec_inner()
                                            Protocol::SEND_NUM_ROWS |
                                            Protocol::SEND_EOF))
       {
-        DBUG_VOID_RETURN;
+        DBUG_RETURN(error);
       }
 
       /*
@@ -4818,14 +5045,13 @@ void JOIN::exec_inner()
     }
     /* Single select (without union) always returns 0 or 1 row */
     thd->limit_found_rows= send_records;
-    thd->set_examined_row_count(0);
-    DBUG_VOID_RETURN;
+    DBUG_RETURN(error);
   }
 
   /*
     Evaluate expensive constant conditions that were not evaluated during
     optimization. Do not evaluate them for EXPLAIN statements as these
-    condtions may be arbitrarily costly, and because the optimize phase
+    conditions may be arbitrarily costly, and because the optimize phase
     might not have produced a complete executable plan for EXPLAINs.
   */
   if (!zero_result_cause &&
@@ -4839,7 +5065,7 @@ void JOIN::exec_inner()
   if (unlikely(thd->is_error()))
   {
     error= thd->is_error();
-    DBUG_VOID_RETURN;
+    DBUG_RETURN(error);
   }
 
   if (zero_result_cause)
@@ -4863,7 +5089,7 @@ void JOIN::exec_inner()
 			      select_options,
 			      zero_result_cause,
 			      having ? having : tmp_having, &all_fields);
-      DBUG_VOID_RETURN;
+      DBUG_RETURN(0);
     }
   }
   
@@ -4887,14 +5113,17 @@ void JOIN::exec_inner()
       if (unlikely(thd->is_error()))
       {
         error= thd->is_error();
-        DBUG_VOID_RETURN;
+        DBUG_RETURN(error);
       }
     }
   }
 
   if ((this->select_lex->options & OPTION_SCHEMA_TABLE) &&
       get_schema_tables_result(this, PROCESSED_BY_JOIN_EXEC))
-    DBUG_VOID_RETURN;
+  {
+    error= thd->is_error();
+    DBUG_RETURN(error);
+  }
 
   if (select_options & SELECT_DESCRIBE)
   {
@@ -4902,13 +5131,13 @@ void JOIN::exec_inner()
 		    order != 0 && !skip_sort_order,
 		    select_distinct,
                     !table_count ? "No tables used" : NullS);
-    DBUG_VOID_RETURN;
+    DBUG_RETURN(0);
   }
   else if (select_lex->pushdown_select)
   {
     /* Execute the query pushed into a foreign engine */
     error= select_lex->pushdown_select->execute();
-    DBUG_VOID_RETURN;
+    DBUG_RETURN(error);
   }
   else
   {
@@ -4916,18 +5145,11 @@ void JOIN::exec_inner()
     select_lex->mark_const_derived(zero_result_cause);
   }
 
-  /*
-    Initialize examined rows here because the values from all join parts
-    must be accumulated in examined_row_count. Hence every join
-    iteration must count from zero.
-  */
-  join_examined_rows= 0;
-
   /* XXX: When can we have here thd->is_error() not zero? */
   if (unlikely(thd->is_error()))
   {
     error= thd->is_error();
-    DBUG_VOID_RETURN;
+    DBUG_RETURN(error);
   }
 
   THD_STAGE_INFO(thd, stage_sending_data);
@@ -4938,11 +5160,12 @@ void JOIN::exec_inner()
 
   error= result->view_structure_only() ? false : do_select(this, procedure);
   /* Accumulate the counts from all join iterations of all join parts. */
-  thd->inc_examined_row_count(join_examined_rows);
+  thd->ps_report_examined_row_count();
+
   DBUG_PRINT("counts", ("thd->examined_row_count: %lu",
                         (ulong) thd->get_examined_row_count()));
 
-  DBUG_VOID_RETURN;
+  DBUG_RETURN(error);
 }
 
 
@@ -5013,63 +5236,6 @@ void JOIN::cleanup_item_list(List<Item> &items) const
 
 
 /**
-  @brief
-    Look for provision of the select_handler interface by a foreign engine
-
-  @param thd   The thread handler
-
-  @details
-    The function checks that this is an upper level select and if so looks
-    through its tables searching for one whose handlerton owns a
-    create_select call-back function. If the call of this function returns
-    a select_handler interface object then the server will push the select
-    query into this engine.
-    This is a responsibility of the create_select call-back function to
-    check whether the engine can execute the query.
-
-  @retval the found select_handler if the search is successful
-          0  otherwise
-*/
-
-select_handler *find_select_handler(THD *thd,
-                                    SELECT_LEX* select_lex)
-{
-  if (select_lex->next_select())
-    return 0;
-  if (select_lex->master_unit()->outer_select())
-    return 0;
-
-  TABLE_LIST *tbl= nullptr;
-  // For SQLCOM_INSERT_SELECT the server takes TABLE_LIST
-  // from thd->lex->query_tables and skips its first table
-  // b/c it is the target table for the INSERT..SELECT.
-  if (thd->lex->sql_command != SQLCOM_INSERT_SELECT)
-  {
-    tbl= select_lex->join->tables_list;
-  }
-  else if (thd->lex->query_tables &&
-           thd->lex->query_tables->next_global)
-  {
-    tbl= thd->lex->query_tables->next_global;
-  }
-  else
-    return 0;
-
-  for (;tbl; tbl= tbl->next_global)
-  {
-    if (!tbl->table)
-      continue;
-    handlerton *ht= tbl->table->file->partition_ht();
-    if (!ht->create_select)
-      continue;
-    select_handler *sh= ht->create_select(thd, select_lex);
-    return sh;
-  }
-  return 0;
-}
-
-
-/**
   An entry point to single-unit select (a select without UNION).
 
   @param thd                  thread handler
@@ -5085,7 +5251,7 @@ select_handler *find_select_handler(THD *thd,
                               WHERE clause of the top level select
   @param og_num               total number of ORDER BY and GROUP BY clauses
                               arguments
-  @param order                linked list of ORDER BY agruments
+  @param order                linked list of ORDER BY arguments
   @param group                linked list of GROUP BY arguments
   @param having               top level item of HAVING expression
   @param proc_param           list of PROCEDUREs
@@ -5115,7 +5281,7 @@ mysql_select(THD *thd, TABLE_LIST *tables, List<Item> &fields, COND *conds,
              SELECT_LEX_UNIT *unit, SELECT_LEX *select_lex)
 {
   int err= 0;
-  bool free_join= 1;
+  bool free_join= 1, exec_error= 0;
   DBUG_ENTER("mysql_select");
 
   if (!fields.is_empty())
@@ -5143,7 +5309,8 @@ mysql_select(THD *thd, TABLE_LIST *tables, List<Item> &fields, COND *conds,
       }
       else
       {
-        if ((err= join->prepare(tables, conds, og_num, order, false, group,
+        if (!join->prepared &&
+            (err= join->prepare(tables, conds, og_num, order, false, group,
                                 having, proc_param, select_lex, unit)))
 	{
 	  goto err;
@@ -5169,15 +5336,21 @@ mysql_select(THD *thd, TABLE_LIST *tables, List<Item> &fields, COND *conds,
 	DBUG_RETURN(TRUE);
     THD_STAGE_INFO(thd, stage_init);
     thd->lex->used_tables=0;
-    if ((err= join->prepare(tables, conds, og_num, order, false, group, having,
+    if (!join->prepared &&
+        (err= join->prepare(tables, conds, og_num, order, false, group, having,
                             proc_param, select_lex, unit)))
     {
       goto err;
     }
   }
 
+  thd->get_stmt_da()->reset_current_row_for_warning(1);
+
+  if (thd->lex->prepare_unreferenced_in_with_clauses())
+    goto err;
+
   /* Look for a table owned by an engine with the select_handler interface */
-  select_lex->pushdown_select= find_select_handler(thd, select_lex);
+  select_lex->pushdown_select= find_single_select_handler(thd, select_lex);
 
   if ((err= join->optimize()))
   {
@@ -5193,7 +5366,7 @@ mysql_select(THD *thd, TABLE_LIST *tables, List<Item> &fields, COND *conds,
   if (unlikely(thd->is_error()))
     goto err;
 
-  join->exec();
+  exec_error= join->exec();
 
   if (thd->lex->describe & DESCRIBE_EXTENDED)
   {
@@ -5202,7 +5375,7 @@ mysql_select(THD *thd, TABLE_LIST *tables, List<Item> &fields, COND *conds,
   }
 
 err:
-
+  thd->push_final_warnings();
   if (select_lex->pushdown_select)
   {
     delete select_lex->pushdown_select;
@@ -5213,9 +5386,9 @@ err:
   {
     THD_STAGE_INFO(thd, stage_end);
     err|= (int)(select_lex->cleanup());
-    DBUG_RETURN(err || thd->is_error());
+    DBUG_RETURN(exec_error || err || thd->is_error());
   }
-  DBUG_RETURN(join->error ? join->error: err);
+  DBUG_RETURN(exec_error || err);
 }
 
 
@@ -5235,7 +5408,6 @@ err:
     @retval true   Error
 
 */
-
 static bool get_quick_record_count(THD *thd, SQL_SELECT *select,
 				      TABLE *table,
 				      const key_map *keys,ha_rows limit,
@@ -5246,6 +5418,9 @@ static bool get_quick_record_count(THD *thd, SQL_SELECT *select,
   uchar buff[STACK_BUFF_ALLOC];
   if (unlikely(check_stack_overrun(thd, STACK_MIN_SIZE, buff)))
     DBUG_RETURN(false);                           // Fatal error flag is set
+
+  DEBUG_SYNC(thd, "before_get_quick_record_count");
+
   if (select)
   {
     select->head=table;
@@ -5261,9 +5436,20 @@ static bool get_quick_record_count(THD *thd, SQL_SELECT *select,
                                      FALSE,
                                      Item_func::BITMAP_EXCEPT_ANY_EQUALITY);
 
-    if (error == SQL_SELECT::OK && select->quick)
+    if (error == SQL_SELECT::OK)
     {
-      *quick_count= select->quick->records;
+      if (select->quick)
+      {
+        /*
+          opt_range_condition_rows was updated in test_quick_select to be
+          the smallest number of rows in any range.
+          select->quick->records is the number of rows in range with
+          smallest cost.
+        */
+        DBUG_ASSERT(select->quick->records >=
+                    table->opt_range_condition_rows);
+        *quick_count= select->quick->records;
+      }
       DBUG_RETURN(false);
     }
     if (error == SQL_SELECT::IMPOSSIBLE_RANGE)
@@ -5394,8 +5580,8 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
                      DYNAMIC_ARRAY *keyuse_array)
 {
   int error= 0;
-  TABLE *UNINIT_VAR(table); /* inited in all loops */
   uint i,table_count,const_count,key;
+  uint sort_space;
   table_map found_const_table_map, all_table_map;
   key_map const_ref, eq_part;
   bool has_expensive_keyparts;
@@ -5411,6 +5597,14 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
   DBUG_ENTER("make_join_statistics");
 
   table_count=join->table_count;
+  const uint sj_nests= join->select_lex->sj_nests.elements; // Changed by pull-out
+
+  /*
+    best_extension_by_limited_search need sort space for 2POSITIION
+    objects per remaining table, which gives us
+    2*(T +  T-1 + T-2 + T-3...1 POSITIONS) = 2*(T+1)/2*T = (T*T+T)
+  */
+  join->sort_space= sort_space= (table_count*table_count + table_count);
 
   /*
     best_positions is ok to allocate with alloc() as we copy things to it with
@@ -5423,6 +5617,7 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
                         &stat_vector, sizeof(JOIN_TAB*)* (table_count +1),
                         &table_vector, sizeof(TABLE*)*(table_count*2),
                         &join->positions, sizeof(POSITION)*(table_count + 1),
+                        &join->sort_positions, sizeof(POSITION)*(sort_space),
                         &join->best_positions,
                         sizeof(POSITION)*(table_count + 1),
                         NullS))
@@ -5435,6 +5630,8 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
   /* Initialize POSITION objects */
   for (i=0 ; i <= table_count ; i++)
     (void) new ((char*) (join->positions + i)) POSITION;
+  for (i=0 ; i < sort_space ; i++)
+    (void) new ((char*) (join->sort_positions + i)) POSITION;
 
   join->best_ref= stat_vector;
 
@@ -5445,11 +5642,13 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
   for (s= stat, i= 0; (tables= ti++); s++, i++)
   {
     TABLE_LIST *embedding= tables->embedding;
+    TABLE *table= tables->table;
     stat_vector[i]=s;
-    table_vector[i]=s->table=table=tables->table;
+    table_vector[i]= s->table= table;
     s->tab_list= tables;
     table->pos_in_table_list= tables;
     error= tables->fetch_number_of_rows();
+    /* Calculate table->use_stat_records */
     set_statistics_for_table(join->thd, table);
     bitmap_clear_all(&table->cond_set);
 
@@ -5470,14 +5669,21 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
     table->intersect_keys.clear_all();
     table->reginfo.join_tab=s;
     table->reginfo.not_exists_optimize=0;
-    bzero((char*) table->const_key_parts, sizeof(key_part_map)*table->s->keys);
+    bzero(table->const_key_parts, sizeof(key_part_map)*table->s->total_keys);
     all_table_map|= table->map;
     s->preread_init_done= FALSE;
     s->join=join;
 
     s->dependent= tables->dep_tables;
     if (tables->schema_table)
-      table->file->stats.records= table->used_stat_records= 2;
+    {
+      /*
+        Information schema is slow and we don't know how many rows we will
+        find. Be setting a moderate amount of rows we are more likely
+        to have it materialized if needed.
+      */
+      table->file->stats.records= table->used_stat_records= 100;
+    }
     table->opt_range_condition_rows= table->stat_records();
 
     s->on_expr_ref= &tables->on_expr;
@@ -5545,64 +5751,31 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
     {
       set_position(join,const_count++,s,(KEYUSE*) 0);
       no_rows_const_tables |= table->map;
+      table->file->stats.records= 0;
     }
   }
 
   stat_vector[i]=0;
   join->outer_join=outer_join;
 
-  if (join->outer_join)
+  if (join->propagate_dependencies(stat))
   {
-    /* 
-       Build transitive closure for relation 'to be dependent on'.
-       This will speed up the plan search for many cases with outer joins,
-       as well as allow us to catch illegal cross references/
-       Warshall's algorithm is used to build the transitive closure.
-       As we use bitmaps to represent the relation the complexity
-       of the algorithm is O((number of tables)^2).
-
-       The classic form of the Warshall's algorithm would look like: 
-       for (i= 0; i < table_count; i++)
-       {
-         for (j= 0; j < table_count; j++)
-         {
-           for (k= 0; k < table_count; k++)
-           {
-             if (bitmap_is_set(stat[j].dependent, i) &&
-                 bitmap_is_set(stat[i].dependent, k))
-               bitmap_set_bit(stat[j].dependent, k);
-           }
-         }
-       }  
-    */
-    
-    for (s= stat ; s < stat_end ; s++)
-    {
-      table= s->table;
-      for (JOIN_TAB *t= stat ; t < stat_end ; t++)
-      {
-        if (t->dependent & table->map)
-          t->dependent |= table->reginfo.join_tab->dependent;
-      }
-      if (outer_join & s->table->map)
-        s->table->maybe_null= 1;
-    }
-    /* Catch illegal cross references for outer joins */
-    for (i= 0, s= stat ; i < table_count ; i++, s++)
-    {
-      if (s->dependent & s->table->map)
-      {
-        join->table_count=0;			// Don't use join->table
-        my_message(ER_WRONG_OUTER_JOIN,
-                   ER_THD(join->thd, ER_WRONG_OUTER_JOIN), MYF(0));
-        goto error;
-      }
-      s->key_dependent= s->dependent;
-    }
+    // Illegal cross-references found
+    table_count= 0;
+    my_message(ER_WRONG_OUTER_JOIN, ER_THD(thd, ER_WRONG_OUTER_JOIN), MYF(0));
+    goto error;
   }
 
-  if (thd->trace_started())
-    trace_table_dependencies(thd, stat, join->table_count);
+  {
+    for (JOIN_TAB *s= stat ; s < stat_end ; s++)
+    {
+      TABLE_LIST *tl= s->table->pos_in_table_list;
+      if (tl->embedding && tl->embedding->sj_subq_pred)
+      {
+        s->embedded_dependent= tl->embedding->original_subq_pred_used_tables;
+      }
+    }
+  }
 
   if (join->conds || outer_join)
   {
@@ -5618,11 +5791,11 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
         join->unit->item->get_IN_subquery()->test_strategy(SUBS_IN_TO_EXISTS));
 
     if (keyuse_array->elements &&
-        sort_and_filter_keyuse(thd, keyuse_array,
+        sort_and_filter_keyuse(join, keyuse_array,
                                skip_unprefixed_keyparts))
       goto error;
     DBUG_EXECUTE("opt", print_keyuse_array(keyuse_array););
-    if (thd->trace_started())
+    if (unlikely(thd->trace_started()))
       print_keyuse_array_for_trace(thd, keyuse_array);
   }
 
@@ -5671,7 +5844,7 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
 
     for (JOIN_TAB **pos=stat_vector+const_count ; (s= *pos) ; pos++)
     {
-      table=s->table;
+      TABLE *table= s->table;
 
       if (table->is_filled_at_execution())
         continue;
@@ -5724,10 +5897,11 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
 		(*s->on_expr_ref)->is_expensive()))
 	{					// system table
 	  int tmp= 0;
-	  s->type=JT_SYSTEM;
+	  s->type= JT_SYSTEM;
 	  join->const_table_map|=table->map;
 	  set_position(join,const_count++,s,(KEYUSE*) 0);
-	  if ((tmp= join_read_const_table(join->thd, s, join->positions+const_count-1)))
+	  if ((tmp= join_read_const_table(join->thd, s,
+                                          join->positions+const_count-1)))
 	  {
 	    if (tmp > 0)
 	      goto error;			// Fatal error
@@ -5791,7 +5965,14 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
             base_const_ref.intersect(base_part);
             base_eq_part= eq_part;
             base_eq_part.intersect(base_part);
-            if (table->actual_key_flags(keyinfo) & HA_NOSAME)
+
+            /*
+              We can read the const record if we are using a full unique key and
+              if the table is not an unopened to be materialized table/view.
+            */
+            if ((table->actual_key_flags(keyinfo) & HA_NOSAME) &&
+                (!s->table->pos_in_table_list->is_materialized_derived() ||
+                 s->table->pos_in_table_list->fill_me))
             {
               
 	      if (base_const_ref == base_eq_part &&
@@ -5866,7 +6047,7 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
     if (join->cond_value == Item::COND_FALSE)
     {
       join->impossible_where= true;
-      conds= (Item*) &Item_false;
+      conds= (Item*) Item_false;
     }
 
     join->cond_equal= NULL;
@@ -5920,70 +6101,62 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
       s->startup_cost= 0;
       if (s->type == JT_SYSTEM || s->type == JT_CONST)
       {
-
         Json_writer_object table_records(thd);
-        /* Only one matching row */
-        s->found_records= s->records= 1;
+        ha_rows records= 1;
+        if (s->type == JT_SYSTEM || s->table->file->stats.records == 0)
+          records= s->table->file->stats.records;
+        /* zero or one matching row */
+        s->records= s->found_records= records;
+        s->records_init= s->records_out= rows2double(records);
         s->read_time=1.0;
-        s->worst_seeks=1.0;
-        table_records.add_table_name(s)
-                     .add("rows", s->found_records)
-                     .add("cost", s->read_time)
-                     .add("table_type", s->type == JT_CONST ?
-                                        "const" :
-                                        "system");
+        table_records.add_table_name(s).
+          add("rows", s->found_records).
+          add("cost", s->read_time).
+          add("table_type", s->type == JT_CONST ?
+              "const" : "system");
         continue;
       }
-      /* Approximate found rows and time to read them */
-      if (s->table->is_filled_at_execution())
-      {
-        get_delayed_table_estimates(s->table, &s->records, &s->read_time,
-                                    &s->startup_cost);
-        s->found_records= s->records;
-        s->table->opt_range_condition_rows=s->records;
-      }
-      else
-        s->scan_time();
+      /*
+        Approximate found rows and time to read them
+        Update found_records, records, read_time and other scan related
+        variables
+      */
+      s->estimate_scan_time();
 
       if (s->table->is_splittable())
         s->add_keyuses_for_splitting();
 
-      /*
-        Set a max range of how many seeks we can expect when using keys
-        This is can't be to high as otherwise we are likely to use
-        table scan.
-      */
-      /* Largest integer that can be stored in double (no compiler warning) */
-      s->worst_seeks= (double) (1ULL << 53);
-      if ((thd->variables.optimizer_adjust_secondary_key_costs &
-           OPTIMIZER_ADJ_DISABLE_MAX_SEEKS) == 0)
-      {
-        s->worst_seeks= MY_MIN((double) s->found_records / 10,
-                               (double) s->read_time*3);
-        if (s->worst_seeks < 2.0)			// Fix for small tables
-          s->worst_seeks=2.0;
-      }
       /*
         Add to stat->const_keys those indexes for which all group fields or
         all select distinct fields participate in one index.
       */
       add_group_and_distinct_keys(join, s);
 
-      s->table->cond_selectivity= 1.0;
-
+      /* This will be updated in calculate_cond_selectivity_for_table() */
+      s->table->set_cond_selectivity(1.0);
+      DBUG_ASSERT(s->table->used_stat_records == 0 ||
+                  s->table->cond_selectivity <=
+                  s->table->opt_range_condition_rows /
+                  s->table->used_stat_records);
       /*
-        Perform range analysis if there are keys it could use (1).
-        Don't do range analysis for materialized subqueries (2).
-        Don't do range analysis for materialized derived tables/views (3)
+        Perform range analysis if we could infer something from it.
+        (1) There are indexes for which we have range conditions,
+        (2) Or there are sargable conditions on the table's columns that we
+            could use for selectivity estimation,
+        (3) Or selectivity estimation via sampling is enabled.
+
+        (4) Don't do range analysis for materialized subqueries.
+        (5) Don't do range analysis for materialized derived tables/views.
       */
-      if ((!s->const_keys.is_clear_all() ||
-           !bitmap_is_clear_all(&s->table->cond_set)) &&              // (1)
-          !s->table->is_filled_at_execution() &&                      // (2)
-          !(s->table->pos_in_table_list->derived &&                   // (3)
-            s->table->pos_in_table_list->is_materialized_derived()))  // (3)
+      if ((!s->const_keys.is_clear_all() ||                            // (1)
+           !bitmap_is_clear_all(&s->table->cond_set) ||                // (2)
+           thd->variables.optimizer_use_condition_selectivity >= 5) && // (3)
+          !s->table->is_filled_at_execution() &&                       // (4)
+          !(s->table->pos_in_table_list->derived &&                    // (5)
+            s->table->pos_in_table_list->is_materialized_derived()))   // (5)
       {
         bool impossible_range= FALSE;
-        ha_rows records= HA_POS_ERROR;
+        ha_rows records= HA_ROWS_MAX;
         SQL_SELECT *select= 0;
         Item **sargable_cond= NULL;
         if (!s->const_keys.is_clear_all())
@@ -6020,9 +6193,7 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
           select->quick=0;
           s->needed_reg=select->needed_reg;
           impossible_range= records == 0 && s->table->reginfo.impossible_range;
-          if (join->thd->lex->sql_command == SQLCOM_SELECT &&
-              optimizer_flag(join->thd, OPTIMIZER_SWITCH_USE_ROWID_FILTER))
-            s->table->init_cost_info_for_usable_range_rowid_filters(join->thd);
+          s->table->init_cost_info_for_usable_range_rowid_filters(join->thd);
         }
         if (!impossible_range)
         {
@@ -6054,6 +6225,7 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
           }
           else
           {
+            double records= 1;
             join->const_table_map|= s->table->map;
             set_position(join,const_count++,s,(KEYUSE*) 0);
             s->type= JT_CONST;
@@ -6064,7 +6236,10 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
               s->info= ET_IMPOSSIBLE_ON_CONDITION;
               found_const_table_map|= s->table->map;
               mark_as_null_row(s->table);		// All fields are NULL
+              records= 0;
             }
+            s->records_init= s->records_out= records;
+            s->found_records= s->records= (ha_rows)records;
           }
         }
         if (records != HA_POS_ERROR)
@@ -6076,13 +6251,13 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
           delete select;
         else
         {
-          if (thd->trace_started())
+          if (unlikely(thd->trace_started()))
             add_table_scan_values_to_trace(thd, s);
         }
       }
       else
       {
-        if (thd->trace_started())
+        if (unlikely(thd->trace_started()))
           add_table_scan_values_to_trace(thd, s);
       }
     }
@@ -6097,6 +6272,16 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
   join->table= table_vector;
   join->const_tables=const_count;
   join->found_const_table_map=found_const_table_map;
+
+  if (join->select_lex->opt_hints_qb)
+    join->select_lex->opt_hints_qb->apply_join_order_hints(join);
+  join->update_key_dependencies();
+
+  if (unlikely(thd->trace_started()))
+    trace_table_dependencies(thd, join->join_tab, join->table_count);
+
+  if (sj_nests)
+    join->select_lex->update_available_semijoin_strategies(thd);
 
   if (join->const_tables != join->table_count)
     optimize_keyuse(join, keyuse_array);
@@ -6118,13 +6303,12 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
     DBUG_RETURN(TRUE); /* purecov: inspected */
 
   {
-    double records= 1;
     SELECT_LEX_UNIT *unit= join->select_lex->master_unit();
 
     /* Find an optimal join order of the non-constant tables. */
     if (join->const_tables != join->table_count)
     {
-      if (choose_plan(join, all_table_map & ~join->const_table_map))
+      if (choose_plan(join, all_table_map & ~join->const_table_map, 0))
         goto error;
 
 #ifdef HAVE_valgrind
@@ -6139,7 +6323,8 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
       memcpy((uchar*) join->best_positions,(uchar*) join->positions,
 	     sizeof(POSITION)*join->const_tables);
       join->join_record_count= 1.0;
-      join->best_read=1.0;
+      /* Const tables are part of optimizer setup and not counted in cost */
+      join->best_read=0.0;
     }
   
     if (!(join->select_options & SELECT_DESCRIBE) &&
@@ -6149,10 +6334,16 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
         Calculate estimated number of rows for materialized derived
         table/view.
       */
+      double records= 1.0;
+      ha_rows rows;
       for (i= 0; i < join->table_count ; i++)
         if (double rr= join->best_positions[i].records_read)
           records= COST_MULT(records, rr);
-      ha_rows rows= records > (double) HA_ROWS_MAX ? HA_ROWS_MAX : (ha_rows) records;
+
+      if (join->group_list)
+        records= estimate_post_group_cardinality(join, records);
+
+      rows= double_to_rows(records);
       set_if_smaller(rows, unit->lim.get_select_limit());
       join->select_lex->increase_derived_records(rows);
     }
@@ -6179,6 +6370,102 @@ error:
       tmp_table->table->reginfo.join_tab= NULL;
   }
   DBUG_RETURN (1);
+}
+
+
+/*
+  Propagate dependencies between tables.
+
+  @returns false if success, true if error
+
+   Build transitive closure for relation 'to be dependent on'.
+   This will speed up the plan search for many cases with outer joins,
+   as well as allow us to catch illegal cross references/
+   Warshall's algorithm is used to build the transitive closure.
+   As we use bitmaps to represent the relation the complexity
+   of the algorithm is O((number of tables)^2).
+
+   The classic form of the Warshall's algorithm would look like:
+   for (i= 0; i < table_count; i++)
+   {
+     for (j= 0; j < table_count; j++)
+     {
+       for (k= 0; k < table_count; k++)
+       {
+         if (bitmap_is_set(stat[j].dependent, i) &&
+             bitmap_is_set(stat[i].dependent, k))
+           bitmap_set_bit(stat[j].dependent, k);
+       }
+     }
+   }
+*/
+
+bool JOIN::propagate_dependencies(JOIN_TAB *stat)
+{
+  for (JOIN_TAB *s= stat; s < stat + table_count; s++)
+  {
+    TABLE *table= s->table;
+    if (outer_join & s->table->map)
+      s->table->maybe_null= 1;
+
+    if (!table->reginfo.join_tab->dependent)
+      continue;
+    // Add my dependencies to other tables depending on me
+    for (JOIN_TAB *t= stat; t < stat + table_count; t++)
+    {
+      if (t->dependent & table->map)
+        t->dependent |= table->reginfo.join_tab->dependent;
+    }
+  }
+  // Catch illegal cross references
+  for (JOIN_TAB *s= stat; s < stat + table_count; s++)
+  {
+    if (s->dependent & s->table->map)
+      return true;
+  }
+  return false;
+}
+
+
+void JOIN::update_key_dependencies()
+{
+  for (JOIN_TAB *tab= join_tab; tab < join_tab + table_count; tab++)
+    tab->key_dependent |= tab->dependent;
+}
+
+
+/*
+  Export dependencies of the JOIN tables to a newly allocated array of bitmaps
+  (table_map's).
+  This array may be used to restore the original dependencies
+  (see restore_table_dependencies())
+*/
+
+table_map *JOIN::export_table_dependencies() const
+{
+  table_map *orig_dep_array=
+      (table_map *)thd->alloc(sizeof(table_map) * table_count);
+
+  if (orig_dep_array == nullptr)
+    return nullptr;
+
+  for (uint i= 0; i < table_count; i++)
+    orig_dep_array[i]= join_tab[i].dependent;
+
+  return orig_dep_array;
+}
+
+
+/*
+  Restore dependencies of the JOIN tables from a previously exported array
+  of bitmaps (table_map's) (see export_table_dependencies()).
+  This function overwrites the existing dependencies with those from the array.
+*/
+
+void JOIN::restore_table_dependencies(table_map *orig_dep_array)
+{
+  for (uint i = 0; i < table_count; i++)
+    join_tab[i].dependent= orig_dep_array[i];
 }
 
 
@@ -6438,7 +6725,7 @@ add_key_field(JOIN *join,
 {
   uint optimize= 0;  
   if (eq_func &&
-      ((join->is_allowed_hash_join_access() &&
+      ((join->is_allowed_hash_join_access(field->table) &&
         field->hash_join_is_possible() && 
         !(field->table->pos_in_table_list->is_materialized_derived() &&
           field->table->is_created())) ||
@@ -6500,8 +6787,8 @@ add_key_field(JOIN *join,
 	Field op formula
 	Field IS NULL
 	Field IS NOT NULL
-         Field BETWEEN ...
-         Field IN ...
+        Field BETWEEN ...
+        Field IN ...
       */
       if (field->flags & PART_KEY_FLAG)
       {
@@ -6589,15 +6876,15 @@ add_key_field(JOIN *join,
     @param  field_item     Field item used for comparison
     @param  eq_func        True if we used =, <=> or IS NULL
     @param  value          Value used for comparison with field_item
-    @param   num_values    Number of values[] that we are comparing against 
+    @param  num_values     Number of values[] that we are comparing against
     @param  usable_tables  Tables which can be used for key optimization
     @param  sargables      IN/OUT Array of found sargable candidates
-    @param row_col_no      if = n that > 0 then field is compared only
+    @param  row_col_no     if = n that > 0 then field is compared only
                            against the n-th component of row values    
 
   @note
     If field items f1 and f2 belong to the same multiple equality and
-    a key is added for f1, the the same key is added for f2.
+    a key is added for f1, the same key is added for f2.
 
   @returns
     *key_fields is incremented if we stored a key in the array
@@ -6892,11 +7179,42 @@ Item_bool_func2::add_key_fields_optimize_op(JOIN *join, KEY_FIELD **key_fields,
                          (Item_field*) args[0]->real_item(), equal_func,
                          args + 1, 1, usable_tables, sargables);
   }
+  else
+  {
+    Item_field *field= NULL;
+    int value_idx= -1;
+    /* Handle SUBSTR(key,1,N)='const', 'const'=SUBSTR(key,1,N),  etc */
+    if (with_sargable_substr(&field, &value_idx))
+    {
+      add_key_equal_fields(join, key_fields, *and_level, this, field,
+                           false, args + value_idx, 1, usable_tables, sargables);
+    }
+  }
   if (is_local_field(args[1]))
   {
     add_key_equal_fields(join, key_fields, *and_level, this, 
                          (Item_field*) args[1]->real_item(), equal_func,
                          args, 1, usable_tables, sargables);
+  }
+}
+
+
+void
+Item_func_truth::add_key_fields(JOIN *join,
+                                KEY_FIELD **key_fields,
+                                uint *and_level,
+                                table_map usable_tables,
+                                SARGABLE_PARAM **sargables)
+{
+  if (is_local_field(args[0]))
+  {
+    Item *tmp= args[0]->type_handler()->create_boolean_false_item(join->thd);
+    if (unlikely(!tmp))
+      return;
+    add_key_equal_fields(join, key_fields, *and_level, this,
+                         (Item_field*) args[0]->real_item(),
+                         false/*equal_func*/,
+                         &tmp, 1, usable_tables, sargables);
   }
 }
 
@@ -7042,8 +7360,7 @@ add_keyuse(DYNAMIC_ARRAY *keyuse_array, KEY_FIELD *key_field,
 
 static LEX_CSTRING equal_str= { STRING_WITH_LEN("=") };
 
-static bool
-add_key_part(DYNAMIC_ARRAY *keyuse_array, KEY_FIELD *key_field)
+static bool add_key_part(DYNAMIC_ARRAY *keyuse_array, KEY_FIELD *key_field)
 {
   Field *field=key_field->field;
   TABLE *form= field->table;
@@ -7055,8 +7372,11 @@ add_key_part(DYNAMIC_ARRAY *keyuse_array, KEY_FIELD *key_field)
     {
       if (!(form->keys_in_use_for_query.is_set(key)))
 	continue;
-      if (form->key_info[key].flags & (HA_FULLTEXT | HA_SPATIAL))
-	continue;    // ToDo: ft-keys in non-ft queries.   SerG
+      if (form->key_info[key].algorithm == HA_KEY_ALG_FULLTEXT ||
+          form->key_info[key].algorithm == HA_KEY_ALG_RTREE ||
+          form->key_info[key].algorithm == HA_KEY_ALG_VECTOR ||
+          form->key_info[key].flags & HA_UNIQUE_HASH)
+	continue;
 
       KEY *keyinfo= form->key_info+key;
       uint key_parts= form->actual_n_key_parts(keyinfo);
@@ -7095,12 +7415,31 @@ add_key_part(DYNAMIC_ARRAY *keyuse_array, KEY_FIELD *key_field)
       if (field->can_optimize_hash_join(key_field->cond, key_field->val) !=
           Data_type_compatibility::OK)
         return false;
+      /*
+        MDEV-24931: For materialized derived tables, don't add hash-join
+        KEYUSE entries beyond max_key_parts(). Excess entries would cause
+        generate_derived_keys_for_table() to build a key with more parts
+        than key_part_map can represent.
+      */
+      if (form->pos_in_table_list &&
+          form->pos_in_table_list->is_materialized_derived())
+      {
+        uint existing= 0;
+        for (uint k= 0; k < keyuse_array->elements; k++)
+        {
+          KEYUSE *ku= dynamic_element(keyuse_array, k, KEYUSE*);
+          if (ku->table == form && is_hash_join_key_no(ku->key))
+            existing++;
+        }
+        if (existing >= form->file->max_key_parts())
+          return FALSE;
+      }
       if (form->is_splittable())
         form->add_splitting_info_for_key_field(key_field);
       /* 
         If a key use is extracted from an equi-join predicate then it is
         added not only as a key use for every index whose component can
-        be evalusted utilizing this key use, but also as a key use for
+        be evaluated utilizing this key use, but also as a key use for
         hash join. Such key uses are marked with a special key number. 
       */    
       if (add_keyuse(keyuse_array, key_field, get_hash_join_key_no(), 0))
@@ -7296,7 +7635,7 @@ void count_cond_for_nj(SELECT_LEX *sel, TABLE_LIST *nested_join_table)
       count_cond_for_nj(sel, table); 
   }
   if (nested_join_table->on_expr)
-    nested_join_table->on_expr->walk(&Item::count_sargable_conds, 0, sel);
+    nested_join_table->on_expr->walk(&Item::count_sargable_conds, sel, 0);
     
 }
 
@@ -7337,11 +7676,11 @@ update_ref_and_keys(THD *thd, DYNAMIC_ARRAY *keyuse,JOIN_TAB *join_tab,
   sel->cond_count= 0;
   sel->between_count= 0; 
   if (cond)
-    cond->walk(&Item::count_sargable_conds, 0, sel);
+    cond->walk(&Item::count_sargable_conds, sel, 0);
   for (i=0 ; i < tables ; i++)
   {
     if (*join_tab[i].on_expr_ref)
-      (*join_tab[i].on_expr_ref)->walk(&Item::count_sargable_conds, 0, sel);
+      (*join_tab[i].on_expr_ref)->walk(&Item::count_sargable_conds, sel, 0);
   }
   {
     List_iterator<TABLE_LIST> li(*join_tab->join->join_list);
@@ -7366,7 +7705,7 @@ update_ref_and_keys(THD *thd, DYNAMIC_ARRAY *keyuse,JOIN_TAB *join_tab,
     directly to fill at most 2 array elements, either of KEY_FIELD
     or SARGABLE_PARAM type. For a BETWEEN predicate 3 elements
     can be filled as this predicate is considered as
-    saragable with respect to each of its argument.
+    sargable with respect to each of its argument.
     An IN predicate can require at most 1 element as currently
     it is considered as sargable only for its first argument.
     Multiple equality can add  elements that are filled after
@@ -7385,8 +7724,8 @@ update_ref_and_keys(THD *thd, DYNAMIC_ARRAY *keyuse,JOIN_TAB *join_tab,
   /* set a barrier for the array of SARGABLE_PARAM */
   (*sargables)[0].field= 0; 
 
-  if (my_init_dynamic_array2(thd->mem_root->m_psi_key, keyuse, sizeof(KEYUSE),
-                             thd->alloc(sizeof(KEYUSE) * 20), 20, 64,
+  if (my_init_dynamic_array2(thd->mem_root->psi_key, keyuse, sizeof(KEYUSE),
+                             thd->alloc<KEYUSE>(20), 20, 64,
                              MYF(MY_THREAD_SPECIFIC)))
     DBUG_RETURN(TRUE);
 
@@ -7451,6 +7790,32 @@ update_ref_and_keys(THD *thd, DYNAMIC_ARRAY *keyuse,JOIN_TAB *join_tab,
   DBUG_RETURN(FALSE);
 }
 
+/*
+  check if key could be used with eq_ref
+
+  The assumption is that all previous key parts where used
+*/
+
+static void remember_if_eq_ref_key(JOIN *join, KEYUSE *use)
+{
+  DBUG_ASSERT(use->keypart != FT_KEYPART && use->key != MAX_KEY);
+  TABLE *table= use->table;
+  KEY *key= table->key_info+use->key;
+  ulong key_flags= table->actual_key_flags(key);
+
+  /*
+    Check if possible eq_ref key
+    This may include keys that does not have HA_NULL_PART_KEY
+    set, but this is ok as best_access_path will resolve this.
+  */
+  if ((key_flags & (HA_NOSAME | HA_EXT_NOSAME)))
+  {
+    uint key_parts= table->actual_n_key_parts(key);
+    if (use->keypart+1 == key_parts)
+      join->eq_ref_tables|= table->map;
+  }
+}
+
 
 /**
   Sort the array of possible keys and remove the following key parts:
@@ -7461,14 +7826,24 @@ update_ref_and_keys(THD *thd, DYNAMIC_ARRAY *keyuse,JOIN_TAB *join_tab,
     (e.g. if there is a key(a,b,c) but only b < 5 (or a=2 and c < 3) is
     used in the query, we drop the partial key parts from consideration).
   Special treatment for ft-keys.
+  Update join->eq_ref_tables with a bitmap of all tables that can possible
+  have a EQ_REF key.
+
+  Note that the keys are generated to be used by best_access_path() during
+  the optimization stage. Unused keys will later be deleted by
+  JOIN::drop_unused_derived_keys().
 */
 
-bool sort_and_filter_keyuse(THD *thd, DYNAMIC_ARRAY *keyuse,
-                            bool skip_unprefixed_keyparts)
+bool sort_and_filter_keyuse(JOIN *join, DYNAMIC_ARRAY *keyuse,
+                            bool skip_unprefixed_keyparts,
+                            bool is_splitting)
 {
+  THD *thd= join->thd;
   KEYUSE key_end, *prev, *save_pos, *use;
   uint found_eq_constant, i;
+  bool found_unprefixed_key_part= 0;
 
+  join->eq_ref_tables= 0;
   DBUG_ASSERT(keyuse->elements);
 
   my_qsort(keyuse->buffer, keyuse->elements, sizeof(KEYUSE),
@@ -7489,24 +7864,54 @@ bool sort_and_filter_keyuse(THD *thd, DYNAMIC_ARRAY *keyuse,
   {
     if (!use->is_for_hash_join())
     {
-      if (!(use->used_tables & ~OUTER_REF_TABLE_BIT) && 
+      if (!is_splitting &&
+          !(use->used_tables & ~OUTER_REF_TABLE_BIT) &&
           use->optimize != KEY_OPTIMIZE_REF_OR_NULL)
         use->table->const_key_parts[use->key]|= use->keypart_map;
       if (use->keypart != FT_KEYPART)
       {
         if (use->key == prev->key && use->table == prev->table)
         {
-          if ((prev->keypart+1 < use->keypart && skip_unprefixed_keyparts) ||
-              (prev->keypart == use->keypart && found_eq_constant))
-            continue;				/* remove */
+          if (prev->keypart == use->keypart && found_eq_constant)
+            continue;
+          if (prev->keypart+1 < use->keypart)
+          {
+            found_unprefixed_key_part= 1;
+            if (skip_unprefixed_keyparts)
+              continue;				/* remove */
+          }
         }
-        else if (use->keypart != 0 && skip_unprefixed_keyparts)
-          continue; /* remove - first found must be 0 */
+        else
+        {
+          /*
+            Key changed, check if previous key was a primary/unique key lookup
+          */
+          if (prev != &key_end && !found_unprefixed_key_part)
+            remember_if_eq_ref_key(join, prev);
+          found_unprefixed_key_part= 0;
+          if (use->keypart != 0)
+          {
+            found_unprefixed_key_part= 1;
+            if (skip_unprefixed_keyparts)
+              continue; /* remove - first found key part must be 0 */
+          }
+        }
       }
-
+      else /* FT_KEY_PART */
+      {
+        if (prev != &key_end && !found_unprefixed_key_part)
+          remember_if_eq_ref_key(join, prev);
+        found_unprefixed_key_part= 1;           // This key cannot be EQ_REF
+      }
       prev= use;
       found_eq_constant= !use->used_tables;
       use->table->reginfo.join_tab->checked_keys.set_bit(use->key);
+    }
+    else
+    {
+      if (prev != &key_end && !found_unprefixed_key_part)
+        remember_if_eq_ref_key(join, prev);
+      prev= &key_end;
     }
     /*
       Old gcc used a memcpy(), which is undefined if save_pos==use:
@@ -7521,6 +7926,8 @@ bool sort_and_filter_keyuse(THD *thd, DYNAMIC_ARRAY *keyuse,
       use->table->reginfo.join_tab->keyuse= save_pos;
     save_pos++;
   }
+  if (prev != &key_end && !found_unprefixed_key_part)
+    remember_if_eq_ref_key(join, prev);
   i= (uint) (save_pos-(KEYUSE*) keyuse->buffer);
   (void) set_dynamic(keyuse,(uchar*) &key_end,i);
   keyuse->elements= i;
@@ -7706,8 +8113,8 @@ add_group_and_distinct_keys(JOIN *join, JOIN_TAB *join_tab)
   if (join->group_list)
   { /* Collect all query fields referenced in the GROUP clause. */
     for (cur_group= join->group_list; cur_group; cur_group= cur_group->next)
-      (*cur_group->item)->walk(&Item::collect_item_field_processor, 0,
-                               &indexed_fields);
+      (*cur_group->item)->walk(&Item::collect_item_field_processor,
+                               &indexed_fields, 0);
   }
   else if (join->select_distinct)
   { /* Collect all query fields referenced in the SELECT clause. */
@@ -7715,7 +8122,7 @@ add_group_and_distinct_keys(JOIN *join, JOIN_TAB *join_tab)
     List_iterator<Item> select_items_it(select_items);
     Item *item;
     while ((item= select_items_it++))
-      item->walk(&Item::collect_item_field_processor, 0, &indexed_fields);
+      item->walk(&Item::collect_item_field_processor, &indexed_fields, 0);
   }
   else if (!join->tmp_table_param.sum_func_count ||
            !is_indexed_agg_distinct(join, &indexed_fields))
@@ -7759,7 +8166,9 @@ void set_position(JOIN *join,uint idx,JOIN_TAB *table,KEYUSE *key)
 {
   join->positions[idx].table= table;
   join->positions[idx].key=key;
-  join->positions[idx].records_read=1.0;	/* This is a const table */
+  join->positions[idx].records_read=1.0;        /* This is a const table */
+  join->positions[idx].records_out=1.0;         /* This is a const table */
+  join->positions[idx].records_init=1.0;        /* This is a const table */
   join->positions[idx].cond_selectivity= 1.0;
   join->positions[idx].ref_depend_map= 0;
   join->positions[idx].partial_join_cardinality= 1;
@@ -7786,32 +8195,29 @@ void set_position(JOIN *join,uint idx,JOIN_TAB *table,KEYUSE *key)
 
 /*
   Estimate how many records we will get if we read just this table and apply
-  a part of WHERE that can be checked for it.
+  a part of WHERE that can be checked using only the current table and
+  const tables.
 
   @param s                      Current JOIN_TAB
   @param use_cond_selectivity   Value of optimizer_use_condition_selectivity.
                                 If > 1 then use table->cond_selecitivity.
-  @param force_estiamte         Set to 1 if we should not call
-                                use_found_constraint. To be deleted in 11.0
   @return 0.0                   No matching rows
   @return >= 1.0                Number of expected matching rows
 
-  @detail
   Estimate how many records we will get if we
    - read the given table with its "independent" access method (either quick 
      select or full table/index scan),
-   - apply the part of WHERE that refers only to this table.
+   - apply the part of WHERE that refers only to this table and const tables.
+   - The result cannot be bigger than table records
 
   @see also
-    table_cond_selectivity() produces selectivity of condition that is checked
-    after joining rows from this table to rows from preceding tables.
+    table_after_join_selectivity() produces selectivity of condition that is
+    checked after joining rows from this table to rows from preceding tables.
 */
 
 static double apply_selectivity_for_table(JOIN_TAB *s,
-                                          uint use_cond_selectivity,
-                                          bool *force_estimate)
+                                          uint use_cond_selectivity)
 {
-  ha_rows records;
   double dbl_records;
 
   if (use_cond_selectivity > 1)
@@ -7819,26 +8225,46 @@ static double apply_selectivity_for_table(JOIN_TAB *s,
     TABLE *table= s->table;
     double sel= table->cond_selectivity;
     double table_records= rows2double(s->records);
+    DBUG_ASSERT(sel >= 0 && sel <= 1.0);
+    /*
+      table->cond_selectivity will include data from opt_range.
+      Here we check that this is indeed the case.
+      Note that if table_records == 0, then 'sel' is probably 1
+    */
+    DBUG_ASSERT(table_records == 0 ||
+                sel <= s->table->opt_range_condition_rows /
+                table_records);
     dbl_records= table_records * sel;
-    *force_estimate= 1;           // Don't call use_found_constraint()
-    return dbl_records;
   }
-
-  records = s->found_records;
-
-  /*
-    If applicable, get a more accurate estimate.
-  */
-  DBUG_ASSERT(s->table->opt_range_condition_rows <= s->found_records);
-  if (s->table->opt_range_condition_rows != s->found_records)
+  else
   {
-    *force_estimate= 1;           // Don't call use_found_constraint()
-    records= s->table->opt_range_condition_rows;
+    /*
+      This is only taking into considering constant key parts used with
+      this table!
+      If no such conditions existed the following should normally hold:
+      s->table->opt_range_condition_rows == s->found_rows ==
+      s->records.
+      The case when this does not hold is when using 'best splitting'
+      in which case s->records may be less than s->found_rows;
+    */
+    DBUG_ASSERT(s->table->opt_range_condition_rows <= s->found_records);
+    dbl_records= rows2double(MY_MIN(s->table->opt_range_condition_rows,
+                                    s->records));
   }
 
-  dbl_records= (double)records;
-  return dbl_records;
+  DBUG_ASSERT(dbl_records <= s->records);
+  /*
+    Ensure we return at least one row if there is any possibility to have
+    a matching row.  Having rows >= 1.0 helps ensure that when we calculate
+    total rows of joins, the number of resulting rows will not be less
+    after the join. In other words, we assume there is at least one matching
+    row when joining a row with the next table.
+    0.0 is returned only if it is guaranteed there are no matching rows
+    (for example if the table is empty).
+  */
+  return dbl_records ? MY_MAX(dbl_records, MIN_ROWS_AFTER_FILTERING) : 0.0;
 }
+
 
 /*
   Take into account that the table's WHERE clause has conditions on earlier
@@ -7854,16 +8280,17 @@ static double apply_selectivity_for_table(JOIN_TAB *s,
   This heuristic is supposed to force tables used in exprZ to be before
   this table in join order.
 */
-
 inline double use_found_constraint(double records)
 {
   records-= records/4;
-  return records;
+  return records ? MY_MAX(records, MIN_ROWS_AFTER_FILTERING) : 0.0;
 }
 
 
 /*
   Calculate the cost of reading a set of rows trough an index
+
+  @param eq_ref   True if there is only one matching key (EQ_REF)
 
   Logically this is identical to the code in multi_range_read_info_const()
   excepts the function also takes into account io_blocks and multiple
@@ -7871,78 +8298,205 @@ inline double use_found_constraint(double records)
 
   One main difference between the functions is that
   multi_range_read_info_const() adds a very small cost per range
-  (IDX_LOOKUP_COST) and also MULTI_RANGE_READ_SETUP_COST, to ensure that
-  'ref' is preferred slightly over ranges.
+  MULTI_RANGE_READ_SETUP_COST, to ensure that 'ref' is preferred
+  over ranges.
+
+  Note that this function assumes that index_only_cost is only to be
+  used with filtering (as cost.read_cost takes into account both
+  clustering and covered keys). index_only_cost does not include
+  KEY_COPY_COST as for filtering there is no copying of not accepted
+  keys.
+
+  If eq_ref is not set, it means that we have to do one extra 'read_next'
+  on the index to verify that there is not more keys with the same value.
+
+  WHERE_COST cost is not added to any result.
 */
 
-double cost_for_index_read(const THD *thd, const TABLE *table, uint key,
-                           ha_rows records, ha_rows worst_seeks)
+static ALL_READ_COST cost_for_index_read(THD *thd, const TABLE *table,
+                                         uint key, ha_rows records,
+                                         bool eq_ref)
 {
-  DBUG_ENTER("cost_for_index_read");
-  double cost;
+  ALL_READ_COST cost;
   handler *file= table->file;
+  ha_rows max_seeks;
+  ha_rows extra_reads= eq_ref ? 0 : 1;
+  DBUG_ENTER("cost_for_index_read");
 
-  set_if_smaller(records, (ha_rows) thd->variables.max_seeks_for_key);
-  if (file->is_clustering_key(key))
-    cost= file->read_time(key, 1, records);
-  else
-    if (table->covering_keys.is_set(key))
-    cost= file->keyread_time(key, 1, records);
+  max_seeks= (ha_rows) thd->variables.max_seeks_for_key;
+  set_if_bigger(records, 1);
+
+  if (thd->opt_ctx_replay && 
+      !thd->opt_ctx_replay->infuse_cost_for_index_read(table, key, records,
+                                                       eq_ref, &cost))
+  {
+    /* Ok, Optimizer_context_replay has provided the cost numbers */
+  }
+  else if (file->is_clustering_key(key))
+  {
+    cost.index_cost=
+      file->ha_keyread_clustered_time(key, 1, records+extra_reads, 0);
+    cost.copy_cost= rows2double(records) * file->ROW_COPY_COST;
+    /* There is no 'index_only_read' with a clustered index */
+    cost.row_cost= {0,0};
+    /* Caping of index_blocks will happen in handler::cost() */
+    cost.max_index_blocks= MY_MIN(file->row_blocks(), max_seeks);
+    cost.max_row_blocks= 0;
+  }
+  else if (table->covering_keys.is_set(key) && !table->no_keyread)
+  {
+    cost.index_cost= file->ha_keyread_time(key, 1, records + extra_reads, 0);
+    cost.row_cost= {0,0};
+    cost.copy_cost= rows2double(records) * file->KEY_COPY_COST;
+    cost.max_index_blocks= MY_MIN(file->index_blocks(key), max_seeks);
+    cost.max_row_blocks= 0;
+  }
   else
   {
-    cost= ((file->keyread_time(key, 0, records) +
-            file->read_time(key, 1, MY_MIN(records, worst_seeks))));
-    if ((thd->variables.optimizer_adjust_secondary_key_costs &
-         OPTIMIZER_ADJ_SEC_KEY_COST) &&
-        file->is_clustering_key(0))
-    {
-      /*
-        According to benchmarks done in 11.0 to calculate the new cost
-        model secondary key ranges are about 7x slower than primary
-        key ranges for big tables. Here we are a bit conservative and
-        only calculate with 5x. The reason for having it only 5x and
-        not for example 7x is is that choosing plans with more rows
-        that are read (ignored by the WHERE clause) causes the 10.x
-        optimizer to believe that there are more rows in the result
-        set, which can cause problems in finding the best join order.
-        Note: A clustering primary key is always key 0.
-      */
-      double clustering_key_cost= file->read_time(0, 1, records);
-      cost= MY_MAX(cost, clustering_key_cost * 5);
-    }
+    cost.index_cost= file->ha_keyread_time(key, 1, records + extra_reads, 0);
+    /* ha_rnd_pos_time() includes time for copying the row */
+    cost.row_cost= file->ha_rnd_pos_time(records);
+    cost.max_index_blocks= MY_MIN(file->index_blocks(key), max_seeks);
+    cost.max_row_blocks=   MY_MIN(file->row_blocks(), max_seeks);
+    cost.copy_cost= 0;
   }
 
-  DBUG_PRINT("statistics", ("cost: %.3f", cost));
+  if (Optimizer_context_recorder *recorder= thd->opt_ctx_recorder)
+  {
+    recorder->record_cost_for_index_read(table, key, records, eq_ref, &cost);
+  }
+  DBUG_PRINT("statistics", ("index_cost: %.3f  row_cost: %.3f",
+                            file->cost(cost.index_cost),
+                            file->cost(cost.row_cost)));
   DBUG_RETURN(cost);
 }
 
 
-/*
-  Adjust cost from table->quick_costs calculated by
-  multi_range_read_info_const() to be comparable with cost_for_index_read()
+/**
+   Apply filter if the filter is better than the current cost or
+   if it forced by ROWID_FILTER hint
 
-  This functions is needed because best_access_path() doesn't add
-  TIME_FOR_COMPARE to it's costs until very late.
-  Preferably we should fix so that all costs are comparably.
-  (All compared costs should include TIME_FOR_COMPARE for all found
-  rows).
+   @param thd             Thread handler
+   @param table           Table
+   @param cost            Pointer to cost for current cost, which does not
+                          include WHERE_COST cost. Will be updated to
+                          new cost if filter is chosen.
+                          Will be updated to new cost if filter is used.
+   @param records_arg     Pointer to number of records for the current key.
+                          Will be updated to records after filter, if filter is
+                          used.
+   @param startup_cost    Startup cost. Will be updated if filter is used.
+   @param fetch_cost      Cost of finding the row, without where compare cost
+   @param index_only_cost Cost if fetching '*records_arg' key values
+   @param prev_records    Number of record combinations in previous tables
+
+   @return 'this'         Filter is used (and variables are updated)
+   @return 0              Filter is worse than old plan
 */
 
-double adjust_quick_cost(double quick_cost, ha_rows records)
+Range_rowid_filter_cost_info* Range_rowid_filter_cost_info::
+apply_filter(THD *thd, TABLE *table, ALL_READ_COST *cost,
+             double *records_arg,
+             double *startup_cost,
+             uint ranges, double prev_records)
 {
-  double cost= (quick_cost - MULTI_RANGE_READ_SETUP_COST -
-                rows2double(records)/TIME_FOR_COMPARE);
-  DBUG_ASSERT(cost > 0.0);
-  return cost;
+  handler *file= table->file;
+  bool use_filter;
+  double new_cost, org_cost, records= *records_arg, new_records;
+  double filter_startup_cost= get_setup_cost();
+  double filter_lookup_cost= records * lookup_cost();
+  double tmp;
+  ALL_READ_COST adjusted_cost;
+
+  /*
+    Calculate number of resulting rows after filtering
+    Here we trust selectivity and do not adjust rows up even if
+    the end result is low. This means that new_records is allowed to be
+    be < 1.0
+  */
+  new_records= records * selectivity;
+
+  /*
+    Calculate the cost of the filter based on that we had originally
+    'records' rows and after the filter only 'new_records' accepted
+    rows.
+    Note that the rejected rows, we have only done a key read. We only
+    fetch the row and compare the where if the filter accepts the
+    row id.
+    In case of index only read, fetch_cost == index_only_cost. Even in this
+    the filter can give a better plan as we have to do less comparisons
+    with the WHERE clause.
+
+    The io_cost is used to take into account that we have to do 1 key
+    lookup to find the first matching key in each range.
+  */
+
+  adjusted_cost= *cost;
+  /* We are going to read 'selectivity' fewer rows */
+  adjusted_cost.row_cost.io*= selectivity;
+  adjusted_cost.row_cost.cpu*= selectivity;
+  adjusted_cost.copy_cost*= selectivity;        // Cost of copying row or key
+  adjusted_cost.index_cost.cpu+= filter_lookup_cost;
+
+  tmp= prev_records * WHERE_COST_THD(thd);
+  org_cost= (file->cost_for_reading_multiple_times(prev_records,
+                                                   cost) +
+             records * tmp);
+
+  new_cost= (file->cost_for_reading_multiple_times(prev_records,
+                                                   &adjusted_cost) +
+             new_records * tmp + filter_startup_cost);
+
+  DBUG_ASSERT(new_cost >= 0 && new_records >= 0);
+  use_filter= new_cost < org_cost || is_forced_by_hint;
+
+  if (unlikely(thd->trace_started()))
+  {
+    Json_writer_object trace_filter(thd, "filter");
+    trace_filter.add("rowid_filter_index",
+                     table->key_info[get_key_no()].name).
+      add("index_only_cost", file->cost(cost->index_cost)).
+      add("filter_startup_cost", filter_startup_cost).
+      add("find_key_and_filter_lookup_cost", filter_lookup_cost).
+      add("filter_selectivity", selectivity).
+      add("original_rows", records).
+      add("new_rows",     new_records).
+      add("original_access_cost", file->cost(cost)).
+      add("with_filter_access_cost",  file->cost(&adjusted_cost)).
+      add("original_found_rows_cost", file->cost(cost->row_cost)).
+      add("with_filter_found_rows_cost", file->cost(adjusted_cost.row_cost)).
+      add("org_cost", org_cost).
+      add("filter_cost", new_cost).
+      add("filter_used", use_filter);
+  }
+  if (use_filter)
+  {
+    cost->row_cost=   adjusted_cost.row_cost;
+    cost->index_cost= adjusted_cost.index_cost;
+    cost->copy_cost=  adjusted_cost.copy_cost;
+    *records_arg= new_records;
+    (*startup_cost)+= filter_startup_cost;
+    return this;
+  }
+  return 0;
 }
 
 
 /*
   @brief
     Compute the fanout of hash join operation using EITS data
+
+  @param join             JOIN structure
+  @param tab              JOIN_TAB for the current table
+  @param remaining_tables Map of tables not yet accessable
+  @param rnd_records      Number of accepted rows in the table, after taking
+                          selectivity into account.
+  @param hj_start_key     Pointer to hash key
+  @param stats_found      Is set to 1 if we found any usable hash key part
+                          with statistics from analyze.
 */
 
-double hash_join_fanout(JOIN *join, JOIN_TAB *s, table_map remaining_tables,
+double hash_join_fanout(JOIN *join, JOIN_TAB *tab, table_map remaining_tables,
                         double rnd_records, KEYUSE *hj_start_key,
                         bool *stats_found)
 {
@@ -7970,9 +8524,14 @@ double hash_join_fanout(JOIN *join, JOIN_TAB *s, table_map remaining_tables,
     assume we'll get rnd_records rows with the same value, and return
     rnd_records as the fanout estimate.
   */
-  double min_freq= rnd_records;
+  double min_freq= (double) tab->table->stat_records();
+  bool found_not_usable_field= 0;
+  bool found_usable_field __attribute__((unused))= 0;
+  DBUG_ENTER("hash_join_cardinality");
+  DBUG_ASSERT(rnd_records > 0 && min_freq > 0);
 
   Json_writer_object trace_obj(thd, "hash_join_cardinality");
+
   /*
     There can be multiple KEYUSE referring to same or different columns
 
@@ -7995,15 +8554,16 @@ double hash_join_fanout(JOIN *join, JOIN_TAB *s, table_map remaining_tables,
   */
   Json_writer_array trace_arr(thd, "hash_join_columns");
   for (KEYUSE *keyuse= hj_start_key;
-       keyuse->table == s->table && is_hash_join_key_no(keyuse->key);
+       keyuse->table == tab->table && is_hash_join_key_no(keyuse->key);
        keyuse++)
   {
     if (!(remaining_tables & keyuse->used_tables) &&
         (!keyuse->validity_ref || *keyuse->validity_ref) &&
-        s->access_from_tables_is_allowed(keyuse->used_tables,
+        tab->access_from_tables_is_allowed(keyuse->used_tables,
                                          join->sjm_lookup_tables))
     {
-      Field *field= s->table->field[keyuse->keypart];
+      Field *field= tab->table->field[keyuse->keypart];
+      found_usable_field= 1;
       if (is_eits_usable(field))
       {
         double freq= field->read_stats->get_avg_frequency();
@@ -8014,12 +8574,61 @@ double hash_join_fanout(JOIN *join, JOIN_TAB *s, table_map remaining_tables,
         if (freq < min_freq)
           min_freq= freq;
         *stats_found= 1;
+        continue;
       }
     }
+    if (!keyuse->validity_ref || *keyuse->validity_ref)
+      found_not_usable_field= 1;
   }
+  /* Ensure that some part of hash_key is usable */
+  DBUG_ASSERT(found_usable_field);
+
   trace_arr.end();
+  if (found_not_usable_field)
+  {
+    /*
+      We did not't have data for all key fields. Assume that the hash
+      will at least limit the number of matched rows to HASH_FANOUT.
+      This makes the cost same as when 'hash_join_cardinality=off'
+      in the case when no analyze of the tables have been made.
+
+      However, it may cause problems when min_freq is higher than
+      HASH_FANOUT as the optimizer will then assume it is better to
+      put the table earlier in the plan when all key parts are not
+      usable.
+      Note that min_freq can become less than 1.0. This is intentional
+      as it matches what happens if OPTIMIZER_SWITCH_HASH_JOIN_CARDINALITY
+      is not used.
+    */
+    double max_expected_records= rnd_records * HASH_FANOUT;
+    set_if_smaller(min_freq, max_expected_records);
+    trace_obj.add("using_default_hash_fanout", HASH_FANOUT);
+  }
+  else
+  {
+    /*
+      Before joining the table with the contents of join buffer, we will
+      use the quick select and/or apply the table condition.
+
+      This will reduce the number of rows joined to rnd_records.
+      How will this affect n_distinct?
+      Depending on which rows are removed, this can either leave n_distinct as
+      is (for some value X, some rows are removed but some are left, leaving the
+      number of distinct values the same), or reduce n_distinct in proportion
+      with the fraction of rows removed (for some values of X, either all or
+      none of the rows with that value are removed).
+
+      We assume the latter: n_distinct is reduced in proportion the condition
+      and quick select's selectivity.
+      This is in effect same as applying apply_selectivity_for_table() on
+      min_freq as we have already done on rnd_records
+    */
+    min_freq*= rnd_records / tab->table->stat_records();
+    set_if_bigger(min_freq, HASH_FANOUT);
+  }
+
   trace_obj.add("rows", min_freq);
-  return min_freq;
+  DBUG_RETURN(min_freq);
 }
 
 
@@ -8045,6 +8654,221 @@ const char* dbug_print_join_prefix(const POSITION *join_positions,
   else
     return "Couldn't fit into buffer";
 }
+
+/*
+  Debugger helper function for visualizing a JOIN_TAB and its context.
+
+  Shows the tab's identity, neighbors in the join_tab array, the
+  JOIN::return_tab pointer, the writing_null_complements flag, and
+  the logical execution call chain from do_select() down to this tab.
+
+    (gdb)  p dbug_print(join_tab)
+
+
+  NOTE: for nice formatting in gdb:
+    (gdb) printf "%s", dbug_print(join_tab-1)
+
+  NOTE: for nice formatting in lldb:
+    (lldb) p printf("%s", dbug_print(join_tab))
+*/
+
+static const char *dbug_next_select_func_name(Next_select_func func)
+{
+  if (!func)                              return "(null)";
+  if (func == sub_select)                 return "sub_select";
+  if (func == sub_select_cache)           return "sub_select_cache";
+  if (func == sub_select_postjoin_aggr)   return "sub_select_postjoin_aggr";
+  if (func == end_send)                   return "end_send";
+  if (func == end_send_group)             return "end_send_group";
+  if (func == end_write)                  return "end_write";
+  if (func == end_write_group)            return "end_write_group";
+  if (func == end_update)                 return "end_update";
+  if (func == end_unique_update)          return "end_unique_update";
+  return "(unknown)";
+}
+
+static void dbug_str_append_tab_brief(String *out, const JOIN_TAB *t)
+{
+  char tmp[64];
+  size_t len= (size_t)snprintf(tmp, sizeof(tmp), "[%p]", t);
+  out->append(tmp, len);
+  if (t && t->table)
+  {
+    out->append(" \"", 2);
+    out->append(t->table->alias);
+    out->append('"');
+  }
+}
+
+static char dbug_join_tab_print_buf[16384];
+
+const char *dbug_print_join_tab(const JOIN_TAB *tab)
+{
+  char *buf= dbug_join_tab_print_buf;
+  String str(buf, sizeof(dbug_join_tab_print_buf), &my_charset_bin);
+  str.length(0);
+  char tmp[64];
+  size_t len;
+
+  if (!tab)
+    return "(JOIN_TAB*)NULL";
+
+  JOIN *join= tab->join;
+
+  /* Compute position in the join_tab array */
+  int tab_idx= -1;
+  int total_tabs= 0;
+  if (join && join->join_tab)
+  {
+    tab_idx= (int)(tab - join->join_tab);
+    total_tabs= join->top_join_tab_count + join->aggr_tables;
+  }
+
+  /* Header */
+  str.append("JOIN_TAB ", 9);
+  dbug_str_append_tab_brief(&str, tab);
+  str.append('\n');
+
+  /* Position in array */
+  if (tab_idx >= 0)
+  {
+    str.append("  position: #", 13);
+    len= (size_t)snprintf(tmp, sizeof(tmp), "%d of %u", tab_idx+1, total_tabs);
+    str.append(tmp, len);
+    str.append(" (join_tab array ", 17);
+    len= (size_t)snprintf(tmp, sizeof(tmp), "[%p]", join->join_tab);
+    str.append(tmp, len);
+    str.append(")\n", 2);
+  }
+
+  /* Access type */
+  str.append("  type: ", 8);
+  str.append(join_type_str[tab->type], strlen(join_type_str[tab->type]));
+  str.append('\n');
+
+  /* Neighbors */
+  if (tab_idx > 0)
+  {
+    str.append("  prev: ", 8);
+    dbug_str_append_tab_brief(&str, tab - 1);
+    str.append(" (", 2);
+    str.append(join_type_str[(tab - 1)->type], strlen(join_type_str[(tab - 1)->type]));
+    str.append(")\n", 2);
+  }
+  else
+    str.append("  prev: (none)\n", 15);
+
+  if (tab_idx >= 0 && (tab_idx + 1) < total_tabs)
+  {
+    str.append("  next: ", 8);
+    dbug_str_append_tab_brief(&str, tab + 1);
+    str.append(" (", 2);
+    str.append(join_type_str[(tab + 1)->type], strlen(join_type_str[(tab + 1)->type]));
+    str.append(")\n", 2);
+  }
+  else
+    str.append("  next: (none)\n", 15);
+
+  /* return_tab */
+  str.append("  return_tab: ", 14);
+  if (join && join->return_tab)
+  {
+    dbug_str_append_tab_brief(&str, join->return_tab);
+    if (join->join_tab)
+    {
+      int ret_idx= (int)(join->return_tab - join->join_tab);
+      len= (size_t)snprintf(tmp, sizeof(tmp), " (#%d)", ret_idx+1);
+      str.append(tmp, len);
+    }
+    str.append('\n');
+  }
+  else
+    str.append("(null)\n", 7);
+
+  /* next_select function pointer */
+  str.append("  next_select: ", 15);
+  str.append(dbug_next_select_func_name(tab->next_select), strlen(dbug_next_select_func_name(tab->next_select)));
+  str.append('\n');
+
+  /* Outer join pointers */
+  if (tab->first_inner)
+  {
+    str.append("  first_inner: ", 15);
+    dbug_str_append_tab_brief(&str, tab->first_inner);
+    str.append('\n');
+  }
+  if (tab->last_inner)
+  {
+    str.append("  last_inner: ", 14);
+    dbug_str_append_tab_brief(&str, tab->last_inner);
+    str.append('\n');
+  }
+  if (tab->first_upper)
+  {
+    str.append("  first_upper: ", 15);
+    dbug_str_append_tab_brief(&str, tab->first_upper);
+    str.append('\n');
+  }
+
+  /* select_cond */
+  str.append("  select_cond: ", 15);
+  if (tab->select_cond)
+  {
+    len= (size_t)snprintf(tmp, sizeof(tmp), "[%p]", tab->select_cond);
+    str.append(tmp, len);
+    str.append("  ", 2);
+    const char* item_buf= nullptr;
+    item_buf= dbug_print_item(tab->select_cond);
+    str.append(item_buf, strlen(item_buf));
+    str.append('\n');
+  }
+  else
+  {
+    str.append("(none)", 6);
+    str.append('\n');
+  }
+
+  /*
+    Logical call chain from do_select() to this tab.
+
+    do_select() calls join->first_select(join, join_tab[const_tables], ...),
+    which is typically sub_select.  Each tab's next_select is then used to
+    advance to the next tab in the nested loop.
+  */
+  if (join && join->join_tab && tab_idx >= 0)
+  {
+    int start= (int)join->const_tables;
+
+    for (int i= start; i < total_tabs; i++)
+    {
+      const JOIN_TAB *t= &join->join_tab[i];
+      str.append("    #", 5);
+      len= (size_t)snprintf(tmp, sizeof(tmp), "%d ", i+1);
+      str.append(tmp, len);
+      dbug_str_append_tab_brief(&str, t);
+      str.append(" (", 2);
+      str.append(join_type_str[t->type], strlen(join_type_str[t->type]));
+      str.append(')');
+
+      str.append("  next_select=", 14);
+      str.append(dbug_next_select_func_name(t->next_select), strlen(dbug_next_select_func_name(t->next_select)));
+
+      if (i == tab_idx)
+        str.append("  <-- current", 13);
+
+      str.append('\n');
+    }
+  }
+
+  if (str.c_ptr_safe() == buf)
+    return buf;
+  else
+    return "Couldn't fit into buffer";
+}
+
+
+const char *dbug_print(const JOIN_TAB *x)    { return dbug_print_join_tab(x); }
+
 #endif
 
 /**
@@ -8083,6 +8907,26 @@ const char* dbug_print_join_prefix(const POSITION *join_positions,
     None
 */
 
+struct best_plan
+{
+  double cost;                           // Smallest cost found
+  double records;                        // Old 'Records'
+  double records_read;                   // Records accessed
+  double records_out;                    // Smallest record count seen
+  double identical_keys;                 // Save value from prev_record_reads
+  Range_rowid_filter_cost_info *filter;  // Best filter
+  KEYUSE *key;                           // Best key
+  SplM_plan_info *spl_plan;
+  table_map ref_depends_map;
+  ulonglong refills;                     // Join cache refills
+  enum join_type type;
+  uint forced_index;
+  uint max_key_part;
+  table_map found_ref;
+  bool use_join_buffer;
+};
+
+
 void
 best_access_path(JOIN      *join,
                  JOIN_TAB  *s,
@@ -8095,15 +8939,11 @@ best_access_path(JOIN      *join,
                  POSITION *loose_scan_pos)
 {
   THD *thd= join->thd;
-  uint use_cond_selectivity= thd->variables.optimizer_use_condition_selectivity;
-  KEYUSE *best_key=         0;
-  uint best_max_key_part=   0;
+  uint use_cond_selectivity=
+    thd->variables.optimizer_use_condition_selectivity;
+  TABLE *table= s->table;
+  handler *file= table->file;
   my_bool found_constraint= 0;
-  double best=              DBL_MAX;
-  double best_time=         DBL_MAX;
-  double records=           DBL_MAX;
-  ha_rows records_for_key=   0;
-  table_map best_ref_depends_map= 0;
   /*
     key_dependent is 0 if all key parts could be used or if there was an
     EQ_REF table found (which uses all key parts). In other words, we cannot
@@ -8111,53 +8951,72 @@ best_access_path(JOIN      *join,
     Otherwise it's a bitmap of tables that could improve key usage.
   */
   table_map key_dependent= 0;
-  Range_rowid_filter_cost_info *best_filter= 0;
-  double tmp;
-  double keyread_tmp= 0;
+  ALL_READ_COST tmp;
   ha_rows rec;
-  bool best_uses_jbuf= FALSE;
-  /*
-    if optimizer_use_condition_selectivity adjust filter cost to be slightly
-    higher to ensure that ref|filter is not less than range over same
-    number of rows
-  */
-  double filter_setup_cost= ((thd->variables.
-                              optimizer_adjust_secondary_key_costs &
-                              OPTIMIZER_ADJ_DISABLE_MAX_SEEKS) ?
-                             1.0 : 0.0);
   MY_BITMAP *eq_join_set= &s->table->eq_join_set;
   KEYUSE *hj_start_key= 0;
-  SplM_plan_info *spl_plan= 0;
   table_map spl_pd_boundary= 0;
-  Range_rowid_filter_cost_info *filter= 0;
-  enum join_type best_type= JT_UNKNOWN, type= JT_UNKNOWN;
-
-  disable_jbuf= disable_jbuf || idx == join->const_tables;  
-
   Loose_scan_opt loose_scan_opt;
+  struct best_plan best;
+  Json_writer_object trace_wrapper(thd, "best_access_path");
   DBUG_ENTER("best_access_path");
 
-  Json_writer_object trace_wrapper(thd, "best_access_path");
+  /*
+    Assume that there is at least one accepted row from previous table
+    combinations.
+    This fixes a problem when the selectivity for the preceding table
+    combinations becomes so high that record_count becomes << 1.0,
+    which makes the cost for the current table so low that it does not
+    matter when calculating the best plans.
+  */
+  set_if_bigger(record_count, 1.0);
+
+  best.cost= DBL_MAX;
+  best.records= DBL_MAX;
+  best.records_read= DBL_MAX;
+  best.records_out= MY_MIN(table->stat_records() * table->cond_selectivity,
+                           table->opt_range_condition_rows);
+  best.identical_keys= 0;
+  best.filter= 0;
+  best.key= 0;
+  best.max_key_part= 0;
+  best.type= JT_UNKNOWN;
+  best.forced_index= MAX_KEY;
+  best.found_ref= 0;
+  best.ref_depends_map= 0;
+  best.refills= 0;
+  best.use_join_buffer= FALSE;
+  best.spl_plan= 0;
+
+  disable_jbuf= disable_jbuf || idx == join->const_tables;
+
+  trace_wrapper.add_table_name(s);
 
   bitmap_clear_all(eq_join_set);
 
   loose_scan_opt.init(join, s, remaining_tables);
 
-  if (s->table->is_splittable())
-    spl_plan= s->choose_best_splitting(idx,
-                                       remaining_tables,
-                                       join_positions,
-                                       &spl_pd_boundary);
+  if (table->is_splittable())
+    best.spl_plan= s->choose_best_splitting(idx,
+                                            remaining_tables,
+                                            join_positions,
+                                            &spl_pd_boundary);
+
+  if (unlikely(thd->trace_started()))
+  {
+    Json_writer_object info(thd, "plan_details");
+    info.add("record_count", record_count);
+  }
 
   Json_writer_array trace_paths(thd, "considered_access_paths");
   if (s->keyuse)
   {                                            /* Use key if possible */
-    KEYUSE *keyuse;
-    KEYUSE *start_key=0;
-    TABLE *table= s->table;
-    double best_records= DBL_MAX;
-    uint max_key_part=0;
+    KEYUSE *keyuse, *start_key= 0;
     const char *cause= NULL;
+    uint max_key_part=0;
+    enum join_type type= JT_UNKNOWN;
+    double cur_cost, copy_cost, cached_prev_record_reads= 0.0;
+    table_map cached_prev_ref= ~(table_map) 0;
 
     /* Test how we can use keys */
     rec= s->records/MATCHING_ROWS_IN_OTHER_TABLE;  // Assumed records/key
@@ -8167,17 +9026,41 @@ best_access_path(JOIN      *join,
       ulong key_flags;
       uint key_parts;
       key_part_map found_part= 0;
-      key_part_map notnull_part=0; // key parts which won't have NULL in lookup tuple.
+
+      /*
+        Bitmap indicating which key parts are used with NULL-rejecting
+        conditions.
+
+        A bit is set to 1 for a key part if it's used with a
+        NULL-rejecting condition (i.e., the condition will never be
+        satisfied when the indexed column contains NULL). A bit is 0 if
+        the key part is used with a non-NULL-rejecting condition (i.e.,
+        the condition can be satisfied even when the indexed column
+        contains NULL, e.g., is NULL or <=>).
+
+        Example: for condition
+          t1.keypart1 = t2.col1 AND t1.keypart2 <=> t2.col2 AND
+          t1.keypart3 = t2.col3
+        the notnull_part bitmap will be 101 (binary), because:
+        - keypart1: '=' is NULL-rejecting (bit 1)
+        - keypart2: '<=>' is NOT NULL-rejecting (bit 0)
+        - keypart3: '=' is NULL-rejecting (bit 1)
+      */
+      key_part_map notnull_part=0;
       table_map found_ref= 0;
       uint key= keyuse->key;
       uint max_const_parts;
-      filter= 0;
       bool ft_key=  (keyuse->keypart == FT_KEYPART);
       /* Bitmap of keyparts where the ref access is over 'keypart=const': */
       key_part_map const_part= 0;
       /* The or-null keypart in ref-or-null access: */
       key_part_map ref_or_null_part= 0;
       key_part_map all_parts= 0;
+      double startup_cost= s->startup_cost;
+      double records_after_filter, records_best_filter, records;
+      Range_rowid_filter_cost_info *filter= 0;
+      double prev_record_count= record_count;
+      double identical_keys= 0;
 
       if (is_hash_join_key_no(key))
       {
@@ -8216,9 +9099,10 @@ best_access_path(JOIN      *join,
         do /* For each way to access the keypart */
         {
           /*
-            if 1. expression doesn't refer to forward tables
+            If 1. expression does not refer to forward tables
                2. we won't get two ref-or-null's
           */
+          double ignore;
           all_parts|= keyuse->keypart_map;
           if (!(remaining_tables & keyuse->used_tables) &&
               (!keyuse->validity_ref || *keyuse->validity_ref) &&
@@ -8235,12 +9119,19 @@ best_access_path(JOIN      *join,
             if (!keyuse->val->maybe_null() || keyuse->null_rejecting)
               notnull_part|=keyuse->keypart_map;
 
-            double tmp2= prev_record_reads(join_positions, idx,
-                                           (found_ref | keyuse->used_tables));
-            if (tmp2 < best_prev_record_reads)
+            if ((found_ref | keyuse->used_tables) != cached_prev_ref)
             {
-              best_part_found_ref= keyuse->used_tables & ~join->const_table_map;
-              best_prev_record_reads= tmp2;
+              cached_prev_ref= (found_ref | keyuse->used_tables);
+              cached_prev_record_reads=
+                prev_record_reads(join_positions, idx,
+                                  cached_prev_ref, record_count,
+                                  &ignore);
+            }
+            if (cached_prev_record_reads < best_prev_record_reads)
+            {
+              best_prev_record_reads= cached_prev_record_reads;
+              best_part_found_ref= (keyuse->used_tables &
+                                    ~join->const_table_map);
             }
             if (rec > keyuse->ref_table_rows)
               rec= keyuse->ref_table_rows;
@@ -8250,6 +9141,16 @@ best_access_path(JOIN      *join,
 	    */
             if (keyuse->optimize & KEY_OPTIMIZE_REF_OR_NULL)
               ref_or_null_part |= keyuse->keypart_map;
+
+            /*
+              Remember if there is a WHERE condition that contains
+              'key_part=expression_with_only_accessible_tables'
+              We ignore const tables as these are handled by selectivity
+              code (const table fields are treated as constants).
+            */
+            found_constraint|= (keyuse->used_tables &
+                                ~(remaining_tables |
+                                  join->const_table_map));
           }
           else if (!(found_part & keyuse->keypart_map))
             key_parts_dependent|= keyuse->used_tables;
@@ -8262,10 +9163,11 @@ best_access_path(JOIN      *join,
         if (all_parts & 1)
           key_dependent|= key_parts_dependent;
 	found_ref|= best_part_found_ref;
+        /* Remember if the key expression used previous non const tables */
       } while (keyuse->table == table && keyuse->key == key);
 
       /*
-        Assume that that each key matches a proportional part of table.
+        Assume that each key matches a proportional part of table.
       */
       if (!found_part && !ft_key && !loose_scan_opt.have_a_case())
         continue;                               // Nothing usable found
@@ -8282,18 +9184,36 @@ best_access_path(JOIN      *join,
       if (ft_key)
       {
         /*
-          Really, there should be records=0.0 (yes!)
-          but 1.0 would be probably safer
+          Fulltext indexes are preformed the following way:
+          - In the prepare step it performs the search, collects all positions
+            in an array, sorts it.
+          - If optimizer decides to use the ft index access method it simply'
+            returns positions from the array one by one
+          - If optimizer decides to use something else (another index, table
+            scan), then it'll use binary search in the array to find the
+            position.
+
+         The following code puts the cost down to very small as the prep
+         step will always be done and the cost to fetch the row from memory
+         is very small.
+         Alternatively we could use the cost of an EQ_REF here.
         */
-        tmp= prev_record_reads(join_positions, idx, found_ref);
+        tmp.reset();
+        tmp.row_cost.cpu= file->ROW_COPY_COST;
+        /*
+          We don't know how many records will match. However, we want to have
+          the fulltext search done early, so we put the number of records
+          to be very low.
+        */
         records= 1.0;
         type= JT_FT;
-        trace_access_idx.add("access_type", join_type_str[type])
-                        .add("full-text index", keyinfo->name);
+        if (unlikely(trace_access_idx.trace_started()))
+          trace_access_idx.
+            add("access_type", join_type_str[type]).
+            add("full-text index", keyinfo->name);
       }
       else
       {
-        found_constraint= MY_TEST(found_part);
         loose_scan_opt.check_ref_access_part1(s, key, start_key, found_part);
 
         /* Check if we found full key */
@@ -8307,29 +9227,42 @@ best_access_path(JOIN      *join,
             - equalities we are using reject NULLs (3)
             then the estimate is rows=1.
           */
-          if ((key_flags & (HA_NOSAME | HA_EXT_NOSAME)) &&   // (1)
+          if ((key_flags & (HA_NOSAME | HA_EXT_NOSAME)) &&   //  (1)
               (!(key_flags & HA_NULL_PART_KEY) ||            //  (2)
                all_key_parts == notnull_part))               //  (3)
           {
-
-            /* TODO: Adjust cost for covering and clustering key */
+            /* Check that eq_ref_tables are correctly updated */
+            DBUG_ASSERT(join->eq_ref_tables & table->map);
             type= JT_EQ_REF;
-            trace_access_idx.add("access_type", join_type_str[type])
-                            .add("index", keyinfo->name);
-
+            if (unlikely(trace_access_idx.trace_started()))
+              trace_access_idx.
+                add("access_type", join_type_str[type]).
+                add("index", keyinfo->name);
             if (!found_ref && table->opt_range_keys.is_set(key))
-              tmp= adjust_quick_cost(table->opt_range[key].cost, 1);
+            {
+              /* Ensure that the cost is identical to the range cost */
+              table->opt_range[key].get_costs(&tmp);
+            }
             else
-              tmp= table->file->avg_io_cost();
-            tmp*= prev_record_reads(join_positions, idx,
-                                           found_ref);
-            records=1.0;
+            {
+              tmp= cost_for_index_read(thd, table, key, 1, 1);
+            }
+            /*
+              Calculate how many record read calls will be made taking
+              into account that we will cache the last read row.
+            */
+            prev_record_count= prev_record_reads(join_positions, idx,
+                                                 found_ref, record_count,
+                                                 &identical_keys);
+            records= 1.0;
           }
           else
           {
             type= JT_REF;
-            trace_access_idx.add("access_type", join_type_str[type])
-                            .add("index", keyinfo->name);
+            if (unlikely(trace_access_idx.trace_started()))
+              trace_access_idx.
+                add("access_type", join_type_str[type]).
+                add("index", keyinfo->name);
             if (!found_ref)
             {                                     /* We found a const key */
               /*
@@ -8339,11 +9272,11 @@ best_access_path(JOIN      *join,
                 
                 If range optimizer was able to construct a "range" 
                 access on this index, then its condition "quick_cond" was
-                eqivalent to ref_const_cond (*), and we can re-use E(#rows)
+                equivalent to ref_const_cond (*), and we can re-use E(#rows)
                 from the range optimizer.
                 
                 Proof of (*): By properties of range and ref optimizers 
-                quick_cond will be equal or tighther than ref_const_cond. 
+                quick_cond will be equal or tighter than ref_const_cond.
                 ref_const_cond already covers "smallest" possible interval - 
                 a singlepoint interval over all keyparts. Therefore, 
                 quick_cond is equivalent to ref_const_cond (if it was an 
@@ -8351,26 +9284,24 @@ best_access_path(JOIN      *join,
               */
               if (table->opt_range_keys.is_set(key))
               {
+                /* Ensure that the cost is identical to the range cost */
                 records= (double) table->opt_range[key].rows;
                 trace_access_idx.add("used_range_estimates", true);
-                tmp= adjust_quick_cost(table->opt_range[key].cost,
-                                       table->opt_range[key].rows);
-                keyread_tmp= table->file->keyread_time(key, 1,
-                                                       table->opt_range[key].
-                                                       rows);
-                goto got_cost;
+
+                table->opt_range[key].get_costs(&tmp);
+                goto got_cost2;
               }
-              else
-              {
-                /* quick_range couldn't use key! */
-                records= (double) s->records/rec;
-                trace_access_idx.add("used_range_estimates", false)
-                                .add("cause", "not available");
-              }
+              /* quick_range couldn't use key! */
+              records= (double) s->records/rec;
+              if (unlikely(trace_access_idx.trace_started()))
+                trace_access_idx.
+                  add("used_range_estimates", false).
+                  add("reason", "not available");
             }
             else
             {
-              if (!(records= keyinfo->actual_rec_per_key(key_parts-1)))
+              if (!(records=
+                    keyinfo->rec_per_key_null_aware(key_parts-1, notnull_part)))
               {                                   /* Prefer longer keys */
                 trace_access_idx.add("rec_per_key_stats_missing", true);
                 records=
@@ -8378,9 +9309,11 @@ best_access_path(JOIN      *join,
                    (1.0 +
                     ((double) (table->s->max_key_length-keyinfo->key_length) /
                      (double) table->s->max_key_length)));
-                if (records < 2.0)
-                  records=2.0;               /* Can't be as good as a unique */
+                set_if_smaller(records, (double)s->records);
+                if (records < 1.0)
+                  records= 1.0;     /* Can't be as good as a unique */
               }
+
               /*
                 ReuseRangeEstimateForRef-2:  We get here if we could not reuse
                 E(#rows) from range optimizer. Make another try:
@@ -8399,59 +9332,50 @@ best_access_path(JOIN      *join,
                 records= (double) table->opt_range[key].rows;
                 trace_access_idx.add("used_range_estimates", "clipped down");
               }
-              else
+              else if (unlikely(trace_access_idx.trace_started()))
               {
                 if (table->opt_range_keys.is_set(key))
                 {
-                  trace_access_idx.add("used_range_estimates",false)
-                                  .add("cause",
-                                       "not better than ref estimates");
+                  trace_access_idx.
+                    add("used_range_estimates",false).
+                    add("reason", "not better than ref estimates");
                 }
                 else
                 {
-                  trace_access_idx.add("used_range_estimates", false)
-                                  .add("cause", "not available");
+                  trace_access_idx.
+                    add("used_range_estimates", false).
+                    add("reason", "not available");
                 }
               }
             }
-            /* Limit the number of matched rows */
-            tmp= cost_for_index_read(thd, table, key, (ha_rows) records,
-                                     (ha_rows) s->worst_seeks);
-            records_for_key= (ha_rows) records;
-            set_if_smaller(records_for_key, thd->variables.max_seeks_for_key);
-            keyread_tmp= table->file->keyread_time(key, 1, records_for_key);
-        got_cost:
-            tmp= COST_MULT(tmp, record_count);
-            keyread_tmp= COST_MULT(keyread_tmp, record_count);
+            /* Calculate the cost of the index access */
+            tmp= cost_for_index_read(thd, table, key,
+                                     (ha_rows) records, 0);
           }
         }
         else
         {
           type = ref_or_null_part ? JT_REF_OR_NULL : JT_REF;
-          trace_access_idx.add("access_type", join_type_str[type])
-                          .add("index", keyinfo->name);
+          if (unlikely(trace_access_idx.trace_started()))
+            trace_access_idx.
+              add("access_type", join_type_str[type]).
+              add("index", keyinfo->name);
           /*
             Use as much key-parts as possible and a uniq key is better
             than a not unique key
-            Set tmp to (previous record count) * (records / combination)
+            Set tmp to the cost of the accessing the expected number of
+            records.
           */
           if ((found_part & 1) &&
-              (!(table->file->index_flags(key, 0, 0) & HA_ONLY_WHOLE_INDEX) ||
+              (!(table->key_info[key].index_flags & HA_ONLY_WHOLE_INDEX) ||
                found_part == PREV_BITS(key_part_map,
                                        keyinfo->user_defined_key_parts)))
           {
+            double extra_cost= 0;
+
             max_key_part= max_part_bit(found_part);
-            bool all_used_equalities_are_const;
-            if ((thd->variables.optimizer_adjust_secondary_key_costs &
-                OPTIMIZER_ADJ_FIX_REUSE_RANGE_FOR_REF))
-            {
-              all_used_equalities_are_const= (max_key_part == max_const_parts);
-            }
-            else
-            {
-              // Old, incorrect check:
-              all_used_equalities_are_const= !found_ref;
-            }
+            bool all_used_equalities_are_const= (max_key_part ==
+                                                 max_const_parts);
             /*
               ReuseRangeEstimateForRef-3:
               We're now considering a ref[or_null] access via
@@ -8494,18 +9418,24 @@ best_access_path(JOIN      *join,
             if (table->opt_range_keys.is_set(key) &&
                 all_used_equalities_are_const && // (C1)
                 table->opt_range[key].key_parts == max_key_part &&      //(C2)
-                table->opt_range[key].ranges == 1 + MY_TEST(ref_or_null_part)) //(C3)
+                (table->opt_range[key].ranges ==
+                 1 + MY_TEST(ref_or_null_part))) //(C3)
             {
               records= (double) table->opt_range[key].rows;
-              tmp= adjust_quick_cost(table->opt_range[key].cost,
-                                     table->opt_range[key].rows);
+              table->opt_range[key].get_costs(&tmp);
+              /*
+                TODO: Disable opt_range testing below for this range as we can
+                always use this ref instead.
+              */
               trace_access_idx.add("used_range_estimates", true);
               goto got_cost2;
             }
             else
             {
               /* Check if we have statistic about the distribution */
-              if ((records= keyinfo->actual_rec_per_key(max_key_part-1)))
+              if ((records=
+                   keyinfo->rec_per_key_null_aware(max_key_part-1,
+                                                   notnull_part)))
               {
                 /* 
                   Fix for the case where the index statistics is too
@@ -8525,15 +9455,33 @@ best_access_path(JOIN      *join,
                 */
                 if (table->opt_range_keys.is_set(key))
                 {
-                  double rows= (double) table->opt_range[key].rows;
+                  double rows;
                   if (table->opt_range[key].key_parts >= max_key_part) // (2)
                   {
-                    if (all_used_equalities_are_const &&               // (1)
-                        records < rows)                                // (3)
+                    /*
+                      Choose range over REF in the case range will always be
+                      as good or better than REF.
+                      This is the case when we have only one const range
+                      and it consist of more parts than what we used for REF.
+                    */
+                    if (all_used_equalities_are_const &&
+                        table->opt_range[key].key_parts > max_key_part &&
+                        table->opt_range[key].ranges <=
+                        (uint) (1 + MY_TEST(ref_or_null_part)))
                     {
-                      trace_access_idx.add("used_range_estimates", "clipped up");
-                      records= rows;
+                      trace_access_idx.
+                        add("chosen", false).
+                        add("cause", "range is simple and more selective");
+                      continue;                 // continue with next key
                     }
+                  }
+                  rows= (double) table->opt_range[key].rows;
+                  if (all_used_equalities_are_const &&               // (1)
+                      records < rows)                                // (3)
+                  {
+                    trace_access_idx.add("used_range_estimates",
+                                         "clipped up");
+                    records= rows;
                   }
                 }
               }
@@ -8571,8 +9519,8 @@ best_access_path(JOIN      *join,
                           a*keyinfo->user_defined_key_parts - rec_per_key)/
                          (keyinfo->user_defined_key_parts-1);
                   else
-                    records= a;
-                  set_if_bigger(records, 1.0);
+                    records= rows2double(s->records);
+                  set_if_bigger(records, MIN_ROWS_AFTER_FILTERING);
                 }
               }
 
@@ -8580,6 +9528,7 @@ best_access_path(JOIN      *join,
               {
                 /* We need to do two key searches to find row */
                 records *= 2.0;
+                extra_cost= s->table->file->KEY_LOOKUP_COST;
               }
 
               /*
@@ -8595,23 +9544,13 @@ best_access_path(JOIN      *join,
                 applied to first table->quick_key_parts[key] key parts.
               */
               if (table->opt_range_keys.is_set(key) &&
-                  table->opt_range[key].key_parts <= max_key_part &&
+                  table->opt_range[key].key_parts <= max_const_parts &&
                   table->opt_range[key].ranges == (1 +
                                                    MY_TEST(ref_or_null_part &
                                                            const_part)) &&
                   records > (double) table->opt_range[key].rows)
               {
-                bool all_parts_used;
-                if ((thd->variables.optimizer_adjust_secondary_key_costs &
-                     OPTIMIZER_ADJ_FIX_REUSE_RANGE_FOR_REF))
-                {
-                  all_parts_used= table->opt_range[key].key_parts <= max_const_parts;
-                }
-                else
-                  all_parts_used= (bool) (const_part &
-                                          ((key_part_map)1
-                                           << table->opt_range[key].key_parts));
-                if (all_parts_used)
+                // psergey-merge-sept: remove: if (table->opt_range[key].key_parts <= max_const_parts)
                 {
                   trace_access_idx.add("used_range_estimates", true);
                   records= (double) table->opt_range[key].rows;
@@ -8619,37 +9558,41 @@ best_access_path(JOIN      *join,
               }
             }
 
-            /* Limit the number of matched rows */
-            tmp= cost_for_index_read(thd, table, key, (ha_rows) records,
-                                     (ha_rows) s->worst_seeks);
-            records_for_key= (ha_rows) records;
-            set_if_smaller(records_for_key, thd->variables.max_seeks_for_key);
-            keyread_tmp= table->file->keyread_time(key, 1, records_for_key);
-        got_cost2:
-            tmp= COST_MULT(tmp, record_count);
-            keyread_tmp= COST_MULT(keyread_tmp, record_count);
+            set_if_smaller(records, (double) s->records);
+            tmp= cost_for_index_read(thd, table, key, (ha_rows)records, 0);
+            tmp.copy_cost+= extra_cost;
           }
           else
           {
             if (!(found_part & 1))
               cause= "no predicate for first keypart";
-            tmp= best_time;                    // Do nothing
+            else
+              cause= "No full key found";
+            trace_access_idx.add("chosen", false).add("cause", cause);
+            continue;
           }
         }
 
-        tmp= COST_ADD(tmp, s->startup_cost);
-        loose_scan_opt.check_ref_access_part2(key, start_key, records, tmp,
+    got_cost2:
+        loose_scan_opt.check_ref_access_part2(key, start_key, records,
+                                              file->cost(&tmp) + startup_cost,
                                               found_ref);
       } /* not ft_key */
 
-      if (records < DBL_MAX &&
-	  (found_part & 1) &&   // start_key->key can be used for index access
-          (table->file->index_flags(start_key->key,0,1) &
-           HA_DO_RANGE_FILTER_PUSHDOWN))
+      if (records == DBL_MAX)                   // Key not usable
+        continue;
+        
+      records_best_filter= records_after_filter= records;
+      
+      /*
+        Check if we can use a filter.
+        Records can be 0 in case of empty tables.
+      */
+      if ((found_part & 1) && records &&
+          table->rowid_filter_can_be_applied_to_key(start_key->key))
       {
-        double rows= record_count * records;
         /*
-          If we use filter F with selectivity s the the cost of fetching data
+          If we use filter F with selectivity s the cost of fetching data
           by key using this filter will be
              cost_of_fetching_1_row * rows * s +
              cost_of_fetching_1_key_tuple * rows * (1 - s) +
@@ -8668,7 +9611,6 @@ best_access_path(JOIN      *join,
           Here we have:
              cost_of_fetching_1_row = tmp/rows
              cost_of_fetching_1_key_tuple = keyread_tmp/rows
-
           Here's a more detailed explanation that uses the formulas behind
           the function the call filter->get_adjusted_gain(). The function
           takes as a parameter the number of probes/look-ups into the filter
@@ -8677,7 +9619,7 @@ best_access_path(JOIN      *join,
           index condition pushdown is employed for the used key access).
           Let this number be N. Then the total gain from using the filter is
           N*a_adj - b where b is the cost of building the filter and
-          a_adj is calcilated as follows:
+          a_adj is calculated as follows:
           a - (1-access_cost_factor)*(1-s) =
           (1+1_cond_eval_cost)*(1-s)-1_probe_cost - (1-access_cost_factor)*(1-s)
           =  (1-s)*(1_cond_eval_cost+access_cost_factor) - 1_probe_cost.
@@ -8697,66 +9639,80 @@ best_access_path(JOIN      *join,
 
           For safety we clip cost_of_fetching_N_key_entries by the value
           of cost_of_fetching_N_row though formally it's not necessary.
-	*/
-        /*
-          For eq_ref access we assume that the cost of fetching N key entries
-          is equal to the half of fetching N rows
-	*/
-        double key_access_cost=
-	       type == JT_EQ_REF ? 0.5 * tmp : MY_MIN(tmp, keyread_tmp);
-        double access_cost_factor= MY_MIN((tmp - key_access_cost) / rows, 1.0);
 
+          We cannot use filter with JT_EQ_REF as in this case 'tmp' is
+          number of rows from prev_record_read() and keyread_tmp is 0. These
+          numbers are not usable with rowid filter code.
+        */
+        filter= table->best_range_rowid_filter(start_key->key,
+                                               records,
+                                               file->cost(&tmp),
+                                               file->cost(tmp.index_cost),
+                                               prev_record_count,
+                                               &records_best_filter);
+        set_if_smaller(best.records_out, records_best_filter);
 
-        if (!(records < s->worst_seeks &&
-              records <= thd->variables.max_seeks_for_key))
-        {
-          if (table->range_rowid_filter_cost_info_elems)
-          {
-            // Don't use rowid filter
-            trace_access_idx.add("rowid_filter_skipped", "worst/max seeks clipping");
-          }
-          filter= NULL;
-        }
-        else
-        {
-          filter=
-            table->best_range_rowid_filter_for_partial_join(start_key->key,
-                                                            rows,
-                                                            access_cost_factor);
-        }
         if (filter)
-        {
-          tmp-= (filter->get_adjusted_gain(rows) -
-                 filter->get_cmp_gain(rows) -
-                 filter_setup_cost);
-          DBUG_ASSERT(tmp >= 0);
-          trace_access_idx.add("rowid_filter_key",
-                               table->key_info[filter->key_no].name);
-        }
+          filter= filter->apply_filter(thd, table, &tmp,
+                                       &records_after_filter,
+                                       &startup_cost,
+                                       1, prev_record_count);
       }
 
-      if (!cause)
-        trace_access_idx.add("rows", records).add("cost", tmp);
+      /*
+        Take into account WHERE and setup cost.
+        We have to check the WHERE for all previous row combinations
+        (record_count).
+        'prev_record_count' is either 'record_count', or in case of
+        EQ_REF the estimated number of index_read() calls to the
+        engine when taking the one row read cache into account.
+      */
+      copy_cost= (record_count * records_after_filter * WHERE_COST_THD(thd) +
+                  startup_cost);
 
-      if (tmp + 0.0001 < best_time - records/TIME_FOR_COMPARE)
+      cur_cost= (file->cost_for_reading_multiple_times(prev_record_count,
+                                                       &tmp) +
+                 copy_cost);
+
+      if (unlikely(trace_access_idx.trace_started()))
+      {
+        if (prev_record_count != record_count)
+          trace_access_idx.add("prev_record_count", prev_record_count);
+        trace_access_idx.
+          add("rows", records_after_filter).
+          add("cost", cur_cost);
+      }
+
+      /*
+        The COST_EPS is here to ensure we use the first key if there are
+        two 'identical keys' that could be used.
+      */
+      if (cur_cost + COST_EPS < best.cost)
       {
         trace_access_idx.add("chosen", true);
-        best_time= COST_ADD(tmp, records/TIME_FOR_COMPARE);
-        best= tmp;
-        best_records= records;
-        best_key= start_key;
-        best_max_key_part= max_key_part;
-        best_ref_depends_map= found_ref;
-        best_filter= filter;
-        best_type= type;
+        best.cost= cur_cost;
+        /*
+          We use 'records' instead of 'records_after_filter' here as we want
+          to have EXPLAIN print the number of rows found by the key access.
+        */
+        best.records=      records;          // Records before filter!
+        best.records_read= records;
+        best.identical_keys= identical_keys;
+        best.key= start_key;
+        best.found_ref= found_ref;
+        best.max_key_part= max_key_part;
+        best.ref_depends_map= found_ref;
+        best.filter= filter;
+        best.type= type;
       }
-      else
+      else if (unlikely(thd->trace_started()))
       {
-        trace_access_idx.add("chosen", false)
-                        .add("cause", cause ? cause : "cost");
+        trace_access_idx.
+          add("chosen", false).
+          add("cause", cause ? cause : "cost");
       }
+      set_if_smaller(best.records_out, records);
     } /* for each key */
-    records= best_records;
   }
   else
   {
@@ -8775,40 +9731,50 @@ best_access_path(JOIN      *join,
     */
     if (s->key_start_dependent)
       key_dependent= s->key_dependent;
-  }
+      
+    /* Add dependency for sub queries */
+    key_dependent|= s->embedded_dependent;
+
+  } /* if (s->keyuse) */
+
+
   /* Check that s->key_dependent contains all used_tables found in s->keyuse */
   key_dependent&= ~PSEUDO_TABLE_BITS;
-  DBUG_ASSERT((key_dependent & s->key_dependent) == key_dependent);
+  DBUG_ASSERT((key_dependent & (s->key_dependent | s->embedded_dependent)) ==
+               key_dependent);
 
-  /* 
+  /*
     If there is no key to access the table, but there is an equi-join
-    predicate connecting the table with the privious tables then we
+    predicate connecting the table with the previous tables then we
     consider the possibility of using hash join.
     We need also to check that:
     (1) s is inner table of semi-join -> join cache is allowed for semijoins
     (2) s is inner table of outer join -> join cache is allowed for outer joins
   */  
-  if (idx > join->const_tables && best_key == 0 &&
-      (join->allowed_join_cache_types & JOIN_CACHE_HASHED_BIT) &&
-      join->max_allowed_join_cache_level > 2 &&
+  if (idx > join->const_tables && best.key == 0 &&
+      join->is_allowed_hash_join_access(table) &&
      !bitmap_is_clear_all(eq_join_set) &&  !disable_jbuf &&
       (!s->emb_sj_nest ||                     
        join->allowed_semijoin_with_cache) &&    // (1)
-      (!(s->table->map & join->outer_join) ||
+      (!(table->map & join->outer_join) ||
        join->allowed_outer_join_with_cache))    // (2)
   {
-    double fanout;
     Json_writer_object trace_access_hash(thd);
+    double refills, row_copy_cost, copy_cost, cur_cost, where_cost;
+    double matching_combinations, fanout= 0.0, join_sel;
     trace_access_hash.add("type", "hash");
     trace_access_hash.add("index", "hj-key");
-    double join_sel;
-    bool stats_found= 0, force_estimate= 0;
-    /* Estimate the cost of  the hash join access to the table */
-    double rnd_records= apply_selectivity_for_table(s, use_cond_selectivity,
-                                                    &force_estimate);
+    /* Estimate the cost of the hash join access to the table */
+    double rnd_records;
+    bool stats_found= 0;
 
+    rnd_records= apply_selectivity_for_table(s, use_cond_selectivity);
+    DBUG_ASSERT(rnd_records <= rows2double(s->found_records) + 0.5);
     DBUG_ASSERT(hj_start_key);
-    if (optimizer_flag(thd, OPTIMIZER_SWITCH_HASH_JOIN_CARDINALITY))
+
+    fanout= rnd_records;
+    if (optimizer_flag(thd, OPTIMIZER_SWITCH_HASH_JOIN_CARDINALITY) &&
+        rnd_records > 0)
     {
       /*
         Starting from this point, rnd_records should not be used anymore.
@@ -8816,69 +9782,82 @@ best_access_path(JOIN      *join,
       */
       fanout= hash_join_fanout(join, s, remaining_tables, rnd_records,
                                hj_start_key, &stats_found);
-      join_sel= 1.0; // Don't do the "10% heuristic"
-      if (stats_found)
-        goto fanout_computed;
+      set_if_smaller(best.records_out, fanout);
+      join_sel= 1.0;
+    }
+    if (!stats_found)
+    {
+      /*
+        No OPTIMIZER_SWITCH_HASH_JOIN_CARDINALITY or no field statistics
+        found.
+
+        Take into account if there is non constant constraints used with
+        earlier tables in the where expression.
+        If yes, this will set fanout to rnd_records/4.
+        We estimate that there will be HASH_FANOUT (10%)
+        hash matches / row.
+      */
+      fanout= ((found_constraint) ?
+               use_found_constraint(rnd_records) :
+               rnd_records);
+      set_if_smaller(best.records_out, fanout * HASH_FANOUT);
+      join_sel= HASH_FANOUT;
     }
 
     /*
-      No OPTIMIZER_SWITCH_HASH_JOIN_CARDINALITY or no field statistics
-      found.
-
-      Take into account if there is non constant constraints used with
-      earlier tables in the where expression.
-      If yes, this will set fanout to rnd_records/4.
-      We estimate that there will be HASH_FANOUT (10%)
-      hash matches / row.
+      The following cost calculation is identical to the cost calculation for
+      the join cache later on, except for the HASH_FANOUT
     */
-    if (found_constraint && !force_estimate)
-      rnd_records= use_found_constraint(rnd_records);
-    fanout= rnd_records;
-    join_sel= 0.1;
-
-  fanout_computed:
-    tmp= s->quick ? s->quick->read_time : s->scan_time();
-    double cmp_time= (s->records - rnd_records)/TIME_FOR_COMPARE;
-    tmp= COST_ADD(tmp, cmp_time);
+    if (s->quick)
+    {
+      /*
+        Cost of reading rows through opt_range including comparing the rows
+        with the attached WHERE clause.
+      */
+      cur_cost= s->quick->read_time;
+    }
+    else
+      cur_cost= s->cached_scan_and_compare_time;
 
     /* We read the table as many times as join buffer becomes full. */
+    refills= (1.0 + floor((double) cache_record_length(join,idx) *
+                          record_count /
+                          (double) thd->variables.join_buff_size));
+    cur_cost= COST_MULT(cur_cost, refills);
 
-    double refills= (1.0 + floor((double) cache_record_length(join,idx) *
-                           record_count /
-			   (double) thd->variables.join_buff_size));
-    tmp= COST_MULT(tmp, refills);
+    /*
+      Cost of doing the hash lookup and check all matching rows with the
+      WHERE clause.
+      We assume here that, thanks to the hash, we don't have to compare all
+      row combinations, only a fanout or HASH_FANOUT (10%) rows in the cache.
+    */
+    row_copy_cost= (ROW_COPY_COST_THD(thd) *
+                    JOIN_CACHE_ROW_COPY_COST_FACTOR(thd));
+    matching_combinations= fanout * join_sel * record_count;
+    copy_cost= (record_count * row_copy_cost +
+                matching_combinations *
+                ((idx - join->const_tables) * row_copy_cost));
+    where_cost= matching_combinations * WHERE_COST_THD(thd);
+    cur_cost= COST_ADD(cur_cost, copy_cost + where_cost);
 
-    // Add cost of reading/writing the join buffer
-    if (optimizer_flag(thd, OPTIMIZER_SWITCH_HASH_JOIN_CARDINALITY))
-    {
-      /* Set it to be 1/10th of TIME_FOR_COMPARE */
-      double row_copy_cost= 1.0 / (10*TIME_FOR_COMPARE);
-      double join_buffer_operations=
-        COST_ADD(
-          COST_MULT(record_count, row_copy_cost),
-          COST_MULT(record_count, fanout * (idx - join->const_tables))
-          );
-      double jbuf_use_cost= row_copy_cost * join_buffer_operations;
-      trace_access_hash.add("jbuf_use_cost", jbuf_use_cost);
-      tmp= COST_ADD(tmp, jbuf_use_cost);
-    }
-
-    double where_cost= COST_MULT((fanout*join_sel) / TIME_FOR_COMPARE,
-                                  record_count);
-    trace_access_hash.add("extra_cond_check_cost", where_cost);
-
-    best_time= COST_ADD(tmp, where_cost);
-
-    best= tmp;
-    records= fanout;
-    best_key= hj_start_key;
-    best_ref_depends_map= 0;
-    best_uses_jbuf= TRUE;
-    best_filter= 0;
-    best_type= JT_HASH;
-    trace_access_hash.add("records", records);
-    trace_access_hash.add("cost", best);
-    trace_access_hash.add("chosen", true);
+    best.cost= cur_cost;
+    best.records_read= rows2double(s->records);
+    best.records= rnd_records;        // Records after where (Legacy value)
+    best.key= hj_start_key;
+    best.ref_depends_map= 0;
+    best.use_join_buffer= TRUE;
+    best.filter= 0;
+    best.type= JT_HASH;
+    best.refills= double_to_ulonglong(ceil(refills));
+    if (unlikely(trace_access_hash.trace_started()))
+      trace_access_hash.
+        add("rows", rnd_records).
+        add("rows_after_hash", fanout * join_sel).
+        add("refills", refills).
+        add("jbuf_use_cost", copy_cost).
+        add("extra_cond_check_cost", where_cost).
+        add("total_cost", best.cost).
+        add("chosen", true);
   }
 
   /*
@@ -8895,7 +9874,7 @@ best_access_path(JOIN      *join,
     (1) The found 'ref' access produces more records than a table scan
         (or index scan, or quick select), or 'ref' is more expensive than
         any of them.
-    (2) This doesn't hold: the best way to perform table scan is to to perform
+    (2) This doesn't hold: the best way to perform table scan is to perform
         'range' access using index IDX, and the best way to perform 'ref' 
         access is to use the same index IDX, with the same or more key parts.
         (note: it is not clear how this rule is/should be extended to 
@@ -8915,196 +9894,390 @@ best_access_path(JOIN      *join,
         lookups are cheaper than full scans, but when the table is small, they
         can be [considered to be] more expensive, which causes lookups not to 
         be used for cases with small datasets, which is annoying.
+    OR
+    (10) The quick select is an index_merge quick select prescribed by the
+         INDEX_MERGE hint. In this case we try to follow the hint and ignore
+         all other considerations.
   */
   Json_writer_object trace_access_scan(thd);
-  if ((records >= s->found_records || best > s->read_time) &&            // (1)
-      !(best_key && best_key->key == MAX_KEY) &&                         // (2)
-      !(s->quick &&
-        s->quick->get_type() != QUICK_SELECT_I::QS_TYPE_GROUP_MIN_MAX && // (2)
-        best_key && s->quick->index == best_key->key &&                  // (2)
-        s->table->opt_range_keys.is_set(best_key->key) &&                // (2)
-        best_max_key_part >= s->table->opt_range[best_key->key].key_parts) &&// (2)
-      !((s->table->file->ha_table_flags() & HA_TABLE_SCAN_ON_INDEX) &&   // (3)
-        ! s->table->covering_keys.is_clear_all() && best_key && !s->quick) &&// (3)
-      !(s->table->force_index && best_key && !s->quick) &&               // (4)
-      !(best_key && s->table->pos_in_table_list->jtbm_subselect))        // (5)
+  if (((best.records_read >= s->found_records ||
+        best.cost > s->read_time) &&                                      // (1)
+       !(best.key && best.key->key == MAX_KEY) &&                         // (2)
+       !(s->quick &&
+         s->quick->get_type() != QUICK_SELECT_I::QS_TYPE_GROUP_MIN_MAX && // (2)
+         best.key && s->quick->index == best.key->key &&                  // (2)
+         table->opt_range_keys.is_set(best.key->key) &&                  // (2)
+         best.max_key_part >= table->opt_range[best.key->key].key_parts) &&// (2)
+       !((file->ha_table_flags() & HA_TABLE_SCAN_ON_INDEX) &&      // (3)
+         !table->covering_keys.is_clear_all() && best.key && !s->quick) &&// (3)
+       !(table->force_index_join && best.key && !s->quick) &&             // (4)
+       !(best.key && table->pos_in_table_list->jtbm_subselect))           // (5)
+      ||
+      (s->quick && s->quick->force_index_merge))                        // (10)
   {                                             // Check full join
-    bool force_estimate= 0;
-    double rnd_records= apply_selectivity_for_table(s,
-                                                    use_cond_selectivity,
-                                                    &force_estimate);
-    rnd_records= ((found_constraint && !force_estimate) ?
-                  use_found_constraint(rnd_records) :
-                  rnd_records);
+    double records_after_filter, org_records;
+    double records_best_filter, cur_cost;
+    Range_rowid_filter_cost_info *filter= 0;
+    double startup_cost= s->startup_cost;
+    const char *scan_type= "";
+    enum join_type type;
+    uint forced_index= MAX_KEY;
+    bool force_plan= 0, use_join_buffer= 0;
+    ulonglong refills= 1;
+    ALL_READ_COST cost;
+
     /*
       Range optimizer never proposes a RANGE if it isn't better
       than FULL: so if RANGE is present, it's always preferred to FULL.
       Here we estimate its cost.
     */
 
-    filter= 0;
     if (s->quick)
     {
       /*
         For each record we:
         - read record range through 'quick'
         - skip rows which does not satisfy WHERE constraints
-        TODO: 
-        We take into account possible use of join cache for ALL/index
-        access (see first else-branch below), but we don't take it into 
-        account here for range/index_merge access. Find out why this is so.
       */
-      double cmp_time= (s->found_records - rnd_records) / TIME_FOR_COMPARE;
-      tmp= COST_MULT(record_count,
-                     COST_ADD(s->quick->read_time, cmp_time));
 
-      if ( s->quick->get_type() == QUICK_SELECT_I::QS_TYPE_RANGE)
+      /*
+        Use record count from range optimizer.
+        This is done to make records found comparable to what we get with
+        'ref' access.
+      */
+      org_records= records_after_filter= rows2double(s->found_records);
+      records_best_filter= org_records;
+      set_if_smaller(best.records_out, records_best_filter);
+
+      if (s->quick->get_type() == QUICK_SELECT_I::QS_TYPE_RANGE)
       {
-        double rows= record_count * s->found_records;
         uint key_no= s->quick->index;
+        TABLE::OPT_RANGE *range= &table->opt_range[key_no];
 
-        /* See the comment concerning using rowid filter for with ref access */
-        double row_access_cost= s->quick->read_time * record_count;
-        double key_access_cost=
-	  MY_MIN(row_access_cost,
-                 s->table->opt_range[key_no].index_only_cost * record_count);
-        double access_cost_factor= MY_MIN((row_access_cost - key_access_cost) /
-                                          rows, 1.0);
-        filter=
-         s->table->best_range_rowid_filter_for_partial_join(key_no, rows,
-                                                            access_cost_factor);
-        if (filter)
+        /*
+          Ensure that 'range' and 's' are coming from the same source
+          The complex 'double' comparison is there because floating point
+          registers complications when costs are calculated.
+        */
+        DBUG_ASSERT(range->rows >= s->found_records);
+        DBUG_ASSERT((range->cost.total_cost() == 0.0 &&
+                     s->quick->read_time == 0.0) ||
+                    compare_cost(range->cost.total_cost(),
+                                 s->quick->read_time));
+        DBUG_ASSERT(compare_cost(range->cost.comp_cost,
+                                 range->rows * file->WHERE_COST));
+
+        /* Get range cost. This does not include cost of the WHERE */
+        range->get_costs(&cost);
+        /* Ensure that cost from opt_range are correct */
+        DBUG_ASSERT(compare_cost(file->cost_no_capping(&cost) +
+                                 range->cost.comp_cost +
+                                 range->cost.setup_cost,
+                                 s->quick->read_time));
+
+        if (table->rowid_filter_can_be_applied_to_key(key_no))
         {
-          tmp-= filter->get_adjusted_gain(rows) - filter_setup_cost;
-          DBUG_ASSERT(tmp >= 0);
+          filter= table->best_range_rowid_filter(key_no,
+                                                 rows2double(range->rows),
+                                                 file->cost(&cost),
+                                                 file->cost(cost.index_cost),
+                                                 record_count,
+                                                 &records_best_filter);
+          set_if_smaller(best.records_out, records_best_filter);
+          if (filter)
+          {
+            filter= filter->apply_filter(thd, table, &cost,
+                                         &records_after_filter,
+                                         &startup_cost,
+                                         range->ranges,
+                                         record_count);
+            if (filter)
+            {
+              set_if_smaller(best.records_out, records_after_filter);
+              table->opt_range[key_no].selectivity= filter->selectivity;
+            }
+          }
         }
-
+        if (best.key && key_no == best.key->key &&
+            !best.found_ref &&
+            best.max_key_part < table->opt_range[best.key->key].key_parts &&
+            table->opt_range[best.key->key].ranges == 1)
+        {
+          /*
+            Force to use range as it is using the 'best key' and using more
+            key parts (and thus will read less rows)
+          */
+          force_plan= 1;
+        }
         type= JT_RANGE;
+        /*
+          We cannot use range->cost.cmp_cost here as records_after_filter
+          is be different if filter is used.
+        */
+        cost.copy_cost+= (records_after_filter * file->WHERE_COST +
+                          range->cost.setup_cost);
       }
       else
       {
         type= JT_INDEX_MERGE;
-        best_filter= 0;
+        /*
+          We don't know exactly from where the costs comes from.
+          Let's store it in copy_cost.
+          Note that s->quick->read_time includes the cost of comparing
+          the row with the where clause (WHERE_COST)
+        */
+        cost.reset();
+        cost.copy_cost= s->quick->read_time;
+        force_plan= s->quick->force_index_merge;
       }
       loose_scan_opt.check_range_access(join, idx, s->quick);
     }
     else
     {
-      /* Estimate cost of reading table. */
-      if (s->table->force_index && !best_key) // index scan
-      {
-        type= JT_NEXT;
-        tmp= s->table->file->read_time(s->ref.key, 1, s->records);
-      }
-      else // table scan
-      {
-        tmp= s->scan_time();
-        type= JT_ALL;
-      }
+      double records_table_filter;
 
-      if ((s->table->map & join->outer_join) || disable_jbuf)     // Can't use join cache
+      /* We will now calculate cost of scan, with or without join buffer */
+      records_best_filter= records_after_filter=
+        apply_selectivity_for_table(s, use_cond_selectivity);
+      records_table_filter= ((found_constraint) ?
+                             use_found_constraint(records_after_filter) :
+                             records_after_filter);
+
+      DBUG_ASSERT(records_after_filter <= s->records);
+      DBUG_ASSERT(records_after_filter <= s->found_records);
+
+      set_if_smaller(best.records_out, records_table_filter);
+
+      org_records= rows2double(s->records);
+
+      /* Estimate cost of reading table. */
+      if (s->cached_forced_index_type)
       {
-        /*
-          For each record we have to:
-          - read the whole table record 
-          - skip rows which does not satisfy join condition
-        */
-        double cmp_time= (s->records - rnd_records)/TIME_FOR_COMPARE;
-        tmp= COST_MULT(record_count, COST_ADD(tmp,cmp_time));
+        type=         s->cached_forced_index_type;
+        cost=         s->cached_forced_index_cost;
+        forced_index= s->cached_forced_index;
       }
       else
       {
-        double refills= (1.0 + floor((double) cache_record_length(join,idx) *
-                        (record_count /
-                         (double) thd->variables.join_buff_size)));
-        tmp= COST_MULT(tmp, refills);
-        /* 
-            We don't make full cartesian product between rows in the scanned
-           table and existing records because we skip all rows from the
-           scanned table, which does not satisfy join condition when 
-           we read the table (see flush_cached_records for details). Here we
-           take into account cost to read and skip these records.
-        */
-        double cmp_time= (s->records - rnd_records)/TIME_FOR_COMPARE;
-        tmp= COST_ADD(tmp, cmp_time);
+        if (table->force_index_join && !best.key)
+        {
+          /*
+            The query is using 'forced_index' and we did not find a usable key.
+            Calculate cost of a table scan with the forced index.
+          */
+          type= JT_NEXT;
+          if (s->cached_covering_key != MAX_KEY)
+          {
+            /* Use value from estimate_scan_time */
+            forced_index= s->cached_covering_key;
+            cost= s->cached_scan_and_compare_cost;
+          }
+          else
+          {
+#ifdef FORCE_INDEX_SHOULD_FORCE_INDEX_SCAN
+            /* No cached key, use shortest allowed key */
+            key_map keys= *file->keys_to_use_for_scanning();
+            keys.intersect(table->keys_in_use_for_query);
+            if ((forced_index= find_shortest_key(table, &keys)) < MAX_KEY)
+            {
+              cost= cost_for_index_read(thd, table,
+                                        forced_index,
+                                        s->records, 0);
+              /* Calculate cost of checking the attached WHERE */
+              cost.copy_cost+= s->records * file->WHERE_COST;
+            }
+            else
+#endif
+            {
+              /* No usable key, use table scan */
+              cost= s->cached_scan_and_compare_cost;
+              type= JT_ALL;
+            }
+          }
+        }
+        else // table scan
+        {
+          cost= s->cached_scan_and_compare_cost;
+          type= JT_ALL;
+        }
+        /* Cache result for other calls */
+        s->cached_forced_index_type= type;
+        s->cached_forced_index_cost= cost;
+        s->cached_forced_index= forced_index;
       }
     }
 
-    trace_access_scan.add("access_type", type == JT_ALL ?
-                                         "scan" :
-                                         join_type_str[type]);
-    /* Splitting technique cannot be used with join cache */
-    if (s->table->is_splittable())
-      tmp+= s->table->get_materialization_cost();
+     /*
+       Note: the condition checked here is very out of date and incorrect.
+       Below, we use a more accurate check when assigning the value of
+       best.use_join_buffer.
+     */
+    if ((s->table->map & join->outer_join) || disable_jbuf)
+    {
+      /*
+        Simple scan
+        We estimate we have to read org_records rows.
+        records_after_filter rows will survive the where check of constants.
+        'best.records_out' rows will survive after the check against columns
+        from previous tables.
+      */
+      scan_type= "scan";
+
+      /*
+        We have to compare each row set against all previous row combinations
+      */
+      cur_cost= file->cost_for_reading_multiple_times(record_count,
+                                                      &cost);
+    }
     else
-      tmp+= s->startup_cost;
+    {
+      /* Scan trough join cache */
+      double cmp_time, row_copy_cost, tmp_refills;
 
-    /*
-      We estimate the cost of evaluating WHERE clause for found records
-      as record_count * rnd_records / TIME_FOR_COMPARE. This cost plus
-      tmp give us total cost of using TABLE SCAN
-    */
+      /*
+        Note that the cost of checking all rows against the table specific
+        WHERE is already included in cur_cost.
+      */
+      scan_type= "scan_with_join_cache";
 
-    const double best_filter_cmp_gain= best_filter
-      ? best_filter->get_cmp_gain(record_count * records)
-      : 0;
-    trace_access_scan.add("resulting_rows", rnd_records);
-    trace_access_scan.add("cost", tmp);
+      /* Calculate cost of refills */
+      tmp_refills= (1.0 + floor((double) cache_record_length(join,idx) *
+                                (record_count /
+                                 (double) thd->variables.join_buff_size)));
+      cur_cost= file->cost_for_reading_multiple_times(tmp_refills,
+                                                      &cost);
+      refills= double_to_ulonglong(ceil(tmp_refills));
 
-    if (best == DBL_MAX ||
-        COST_ADD(tmp, record_count/TIME_FOR_COMPARE*rnd_records) <
-         (best_key->is_for_hash_join() ? best_time :
-          COST_ADD(best - best_filter_cmp_gain,
-                   record_count/TIME_FOR_COMPARE*records)))
+      /* We come here only if there are already rows in the join cache */
+      DBUG_ASSERT(idx != join->const_tables);
+      /*
+        records_after_filter is the number of rows that have survived
+        the table specific WHERE check that only involves constants.
+
+        Calculate cost of:
+        - Copying all previous record combinations to the join cache
+        - Copying the tables from the join cache to table records
+        - Checking the WHERE against the final row combination
+      */
+      row_copy_cost= (ROW_COPY_COST_THD(thd) *
+                      JOIN_CACHE_ROW_COPY_COST_FACTOR(thd));
+      cmp_time= (record_count * row_copy_cost +
+                 records_after_filter * record_count *
+                 ((idx - join->const_tables) * row_copy_cost +
+                  WHERE_COST_THD(thd)));
+      cur_cost= COST_ADD(cur_cost, cmp_time);
+      use_join_buffer= 1;
+    }
+
+    /* Splitting technique cannot be used with join cache */
+    if (table->is_splittable())
+      startup_cost+= table->get_materialization_cost();
+    cur_cost+= startup_cost;
+
+    if (unlikely(trace_access_scan.trace_started()))
+    {
+      trace_access_scan.
+        add("access_type",
+            type == JT_ALL ? scan_type : join_type_str[type]);
+      if (type == JT_RANGE)
+        trace_access_scan.
+          add("range_index", table->key_info[s->quick->index].name);
+      trace_access_scan.
+        add("rows",               org_records).
+        add("rows_after_filter",  records_after_filter).
+        add("rows_out",           best.records_out).
+        add("cost",               cur_cost);
+      if (use_join_buffer)
+        trace_access_scan.
+          add("cost_without_join_buffer",
+              file->cost_for_reading_multiple_times(record_count, &cost));
+      if (type == JT_ALL)
+      {
+        trace_access_scan.add("index_only",
+                              (s->cached_covering_key != MAX_KEY));
+      }
+    }
+
+    if (cur_cost + COST_EPS < best.cost || force_plan)
     {
       /*
         If the table has a range (s->quick is set) make_join_select()
         will ensure that this will be used
       */
-      best= tmp;
-      records= rnd_records;
-      best_key= 0;
-      best_filter= 0;
-      if (s->quick && s->quick->get_type() == QUICK_SELECT_I::QS_TYPE_RANGE)
-        best_filter= filter;
+      best.cost= cur_cost;
+      best.records_read= org_records;       // Records accessed
+      best.records= records_after_filter;   // Records to be checked against
+                                            // previous row combinations
+
+      /*
+        If we are using 'use_cond_selectivity > 1' then
+        table_after_join_selectivity may take into account other
+        filters that what is currently used so we have to use
+        records_after_filter.  If 'use_cond_selectivity <= 1 then we
+        can use information from the best filter.
+      */
+      best.key= 0;
+      best.forced_index= forced_index;
+      /*
+        filter is only set if
+        s->quick->get_type() == QUICK_SELECT_I::QS_TYPE_RANGE
+      */
+      best.filter= filter;
       /* range/index_merge/ALL/index access method are "independent", so: */
-      best_ref_depends_map= 0;
-      best_uses_jbuf= MY_TEST(!disable_jbuf && 
-                              (join->allowed_outer_join_with_cache ||
-                               !(s->table->map & join->outer_join)));
-      spl_plan= 0;
-      best_type= type;
+      best.ref_depends_map= 0;
+      best.use_join_buffer= use_join_buffer ||
+                            MY_TEST(!disable_jbuf &&
+                                (join->allowed_outer_join_with_cache ||
+                                 !(s->table->map & join->outer_join)));
+      best.refills= refills;
+      best.spl_plan= 0;
+      best.type= type;
+      trace_access_scan.add("chosen", true);
     }
-    trace_access_scan.add("chosen", best_key == NULL);
+    else
+      trace_access_scan.add("chosen", false);
   }
   else
   {
-    trace_access_scan.add("type", "scan");
-    trace_access_scan.add("chosen", false);
-    trace_access_scan.add("cause", "cost");
+    if (unlikely(trace_access_scan.trace_started()))
+      trace_access_scan.
+        add("type", "scan").
+        add("chosen", false).
+        add("cause", "cost");
   }
 
+  crash_if_first_double_is_bigger(best.records_out, best.records);
+  crash_if_first_double_is_bigger(best.records_out, best.records_read);
+
   /* Update the cost information for the current partial plan */
-  pos->records_read= records;
-  pos->read_time=    best;
-  pos->key=          best_key;
-  pos->type=         best_type;
+  pos->loops=        record_count;
+  pos->records_init= best.records_read;
+  pos->records_read= best.records;
+  pos->records_out=  best.records_out;
+  pos->identical_keys= best.identical_keys;
+  pos->read_time=    best.cost;
+  pos->key=          best.key;
+  pos->forced_index= best.forced_index;
+  pos->type=         best.type;
   pos->table=        s;
-  pos->ref_depend_map= best_ref_depends_map;
+  pos->ref_depend_map= best.ref_depends_map;
   pos->loosescan_picker.loosescan_key= MAX_KEY;
-  pos->use_join_buffer= best_uses_jbuf;
-  pos->spl_plan= spl_plan;
-  pos->spl_pd_boundary= !spl_plan ? 0 : spl_pd_boundary;
-  pos->range_rowid_filter_info= best_filter;
-  pos->key_dependent= (best_type == JT_EQ_REF ? (table_map) 0 :
+  pos->use_join_buffer= best.use_join_buffer;
+  pos->firstmatch_with_join_buf= 0;
+  pos->spl_plan= best.spl_plan;
+  pos->spl_pd_boundary= best.spl_plan ? spl_pd_boundary: 0;
+  pos->range_rowid_filter_info= best.filter;
+  pos->key_dependent= (best.type == JT_EQ_REF ? (table_map) 0 :
                        key_dependent & remaining_tables);
+  pos->refills=  best.refills;
 
-  loose_scan_opt.save_to_position(s, loose_scan_pos);
+  loose_scan_opt.save_to_position(s, record_count, pos->records_out,
+                                  loose_scan_pos);
 
-  if (!best_key &&
-      idx == join->const_tables &&
-      s->table == join->sort_by_table &&
-      join->unit->lim.get_select_limit() >= records)
+  if (!best.key &&
+      idx == join->const_tables &&              // First table
+      table == join->sort_by_table &&
+      join->unit->lim.get_select_limit() >= best.records) // QQQ Why?
   {
     trace_access_scan.add("use_tmp_table", true);
     join->sort_by_table= (TABLE*) 1;  // Must use temporary table
@@ -9113,7 +10286,7 @@ best_access_path(JOIN      *join,
   trace_paths.end();
 
   if (unlikely(thd->trace_started()))
-    print_best_access_for_table(thd, pos, best_type);
+    print_best_access_for_table(thd, pos);
 
   DBUG_VOID_RETURN;
 }
@@ -9161,6 +10334,7 @@ static void choose_initial_table_order(JOIN *join)
   JOIN_TAB **tab= join->best_ref + join->const_tables;
   JOIN_TAB **tabs_end= tab + join->table_count - join->const_tables;
   DBUG_ENTER("choose_initial_table_order");
+
   /* Find where the top-level JOIN_TABs end and subquery JOIN_TABs start */
   for (; tab != tabs_end; tab++)
   {
@@ -9241,6 +10415,7 @@ static void choose_initial_table_order(JOIN *join)
   @param join         pointer to the structure providing all context info for
                       the query
   @param join_tables  set of the tables in the query
+  @param emb_sjm_nest List of tables in case of materialized semi-join nest
 
   @retval
     FALSE       ok
@@ -9249,39 +10424,46 @@ static void choose_initial_table_order(JOIN *join)
 */
 
 bool
-choose_plan(JOIN *join, table_map join_tables)
+choose_plan(JOIN *join, table_map join_tables, TABLE_LIST *emb_sjm_nest)
 {
   uint search_depth= join->thd->variables.optimizer_search_depth;
-  uint prune_level=  join->thd->variables.optimizer_prune_level;
   uint use_cond_selectivity= 
          join->thd->variables.optimizer_use_condition_selectivity;
   bool straight_join= MY_TEST(join->select_options & SELECT_STRAIGHT_JOIN);
   THD *thd= join->thd;
+  qsort_cmp2 jtab_sort_func;
   DBUG_ENTER("choose_plan");
 
   join->limit_optimization_mode= false;
-  join->cur_embedding_map= 0;
-  reset_nj_counters(join, join->join_list);
-  qsort_cmp2 jtab_sort_func;
+  join->extra_heuristic_pruning= false;
+  join->prune_level= join->thd->variables.optimizer_prune_level;
 
-  if (join->emb_sjm_nest)
+  if ((join->emb_sjm_nest= emb_sjm_nest))
   {
     /* We're optimizing semi-join materialization nest, so put the 
        tables from this semi-join as first
     */
     jtab_sort_func= join_tab_cmp_embedded_first;
+    /*
+      If we are searching for the execution plan of a materialized semi-join
+      nest then allowed_tables contains bits only for the tables from this
+      nest.
+    */
+    join->allowed_tables= (emb_sjm_nest->sj_inner_tables &
+                           ~join->const_table_map);
   }
   else
   {
     /*
       if (SELECT_STRAIGHT_JOIN option is set)
         reorder tables so dependent tables come after tables they depend 
-        on, otherwise keep tables in the order they were specified in the query 
+        on, otherwise keep tables in the order they were specified in the query
       else
-        Apply heuristic: pre-sort all access plans with respect to the number of
-        records accessed.
+        Apply heuristic: pre-sort all access plans with respect to the number
+        of records accessed.
     */
     jtab_sort_func= straight_join ? join_tab_cmp_straight : join_tab_cmp;
+    join->allowed_tables= ~join->const_table_map;
   }
 
   /*
@@ -9292,20 +10474,13 @@ choose_plan(JOIN *join, table_map join_tables)
   */
   my_qsort2(join->best_ref + join->const_tables,
             join->table_count - join->const_tables, sizeof(JOIN_TAB*),
-            jtab_sort_func, (void*)join->emb_sjm_nest);
+            jtab_sort_func, (void*) emb_sjm_nest);
 
   Json_writer_object wrapper(thd);
   Json_writer_array trace_plan(thd,"considered_execution_plans");
 
-  if (!join->emb_sjm_nest)
-  {
+  if (!emb_sjm_nest)
     choose_initial_table_order(join);
-  }
-  /*
-    Note: constant tables are already in the join prefix. We don't
-    put them into the cur_sj_inner_tables, though.
-  */
-  join->cur_sj_inner_tables= 0;
 
   if (straight_join)
   {
@@ -9318,7 +10493,14 @@ choose_plan(JOIN *join, table_map join_tables)
       /* Automatically determine a reasonable value for 'search_depth' */
       search_depth= determine_search_depth(join);
 
+    if (join->prune_level >= 1 &&
+        search_depth >= thd->variables.optimizer_extra_pruning_depth)
+    {
+      join->extra_heuristic_pruning= true;
+    }
+
     double limit_cost= DBL_MAX;
+    double limit_record_count;
     POSITION *limit_plan= NULL;
 
     /*
@@ -9338,7 +10520,7 @@ choose_plan(JOIN *join, table_map join_tables)
       Json_writer_object wrapper(join->thd);
       Json_writer_array trace(join->thd, "join_limit_shortcut_plan_search");
       join->limit_optimization_mode= true;
-      res= greedy_search(join, join_tables, search_depth, prune_level,
+      res= greedy_search(join, join_tables, search_depth,
                          use_cond_selectivity);
       join->limit_optimization_mode= false;
 
@@ -9351,11 +10533,11 @@ choose_plan(JOIN *join, table_map join_tables)
         short-cutting.
       */
       limit_plan= join_limit_shortcut_finalize_plan(join, &limit_cost);
+      limit_record_count= join->join_record_count;
     }
 
     /* The main call to search for the query plan: */
-    if (greedy_search(join, join_tables, search_depth, prune_level,
-                      use_cond_selectivity))
+    if (greedy_search(join, join_tables, search_depth, use_cond_selectivity))
       DBUG_RETURN(TRUE);
 
     DBUG_ASSERT(join->best_read != DBL_MAX);
@@ -9365,17 +10547,11 @@ choose_plan(JOIN *join, table_map join_tables)
       memcpy((uchar*)join->best_positions, (uchar*)limit_plan,
              sizeof(POSITION)*join->table_count);
       join->best_read= limit_cost;
+      join->join_record_count= limit_record_count;
     }
   }
 
-  /* 
-    Store the cost of this query into a user variable
-    Don't update last_query_cost for statements that are not "flat joins" :
-    i.e. they have subqueries, unions or call stored procedures.
-    TODO: calculate a correct cost for a query with subqueries and UNIONs.
-  */
-  if (join->thd->lex->is_single_level_stmt())
-    join->thd->status_var.last_query_cost= join->best_read;
+  join->emb_sjm_nest= 0;
   DBUG_RETURN(FALSE);
 }
 
@@ -9476,14 +10652,9 @@ join_tab_cmp(void *, const void* ptr1, const void* ptr2)
   if ((cmp= compare_embedding_subqueries(jt1, jt2)) != 0)
     return cmp;
   /*
-    After that,
-    take care about ordering imposed by LEFT JOIN constraints,
-    possible [eq]ref accesses, and numbers of matching records in the table.
+    After that do ordering according to numbers of
+    records in the table.
   */
-  if (jt1->dependent & jt2->table->map)
-    return 1;
-  if (jt2->dependent & jt1->table->map)
-    return -1;  
   if (jt1->found_records > jt2->found_records)
     return 1;
   if (jt1->found_records < jt2->found_records)
@@ -9514,10 +10685,15 @@ join_tab_cmp_straight(void *, const void* ptr1, const void* ptr2)
   if ((cmp= compare_embedding_subqueries(jt1, jt2)) != 0)
     return cmp;
 
+  /*
+    We have to check dependency with straight_join as we don't reorder
+    later as we do for other plans in best_extension_by_limited_search().
+  */
   if (jt1->dependent & jt2->table->map)
     return 1;
   if (jt2->dependent & jt1->table->map)
     return -1;
+
   return jt1 > jt2 ? 1 : (jt1 < jt2 ? -1 : 0);
 }
 
@@ -9538,11 +10714,6 @@ join_tab_cmp_embedded_first(void *emb,  const void* ptr1, const void* ptr2)
     return -1;
   if (jt1->emb_sj_nest != emb_nest && jt2->emb_sj_nest == emb_nest)
     return 1;
-
-  if (jt1->dependent & jt2->table->map)
-    return 1;
-  if (jt2->dependent & jt1->table->map)
-    return -1;
 
   if (jt1->found_records > jt2->found_records)
     return 1;
@@ -9616,9 +10787,9 @@ determine_search_depth(JOIN *join)
     access method. The final optimal plan is stored in the array
     'join->best_positions', and the corresponding cost in 'join->best_read'.
 
-  @param join          pointer to the structure providing all context info for
-                       the query
-  @param join_tables   set of the tables in the query
+  @param join              pointer to the structure providing all context info
+                           for the query
+  @param remaining_tables  set of the tables in the query
 
   @note
     This function can be applied to:
@@ -9642,52 +10813,104 @@ optimize_straight_join(JOIN *join, table_map remaining_tables)
   POSITION  loose_scan_pos;
   THD *thd= join->thd;
 
+  init_join_plan_search_state(join);
+
   for (JOIN_TAB **pos= join->best_ref + idx ; (s= *pos) ; pos++)
   {
     POSITION *position= join->positions + idx;
     Json_writer_object trace_one_table(thd);
+    double original_record_count, current_record_count;
+
     if (unlikely(thd->trace_started()))
-    {
-      trace_plan_prefix(join, idx, remaining_tables);
-      trace_one_table.add_table_name(s);
-    }
+      trace_plan_prefix(&trace_one_table, join, idx, remaining_tables);
     /* Find the best access method from 's' to the current partial plan */
     best_access_path(join, s, remaining_tables, join->positions, idx,
                      disable_jbuf, record_count,
                      position, &loose_scan_pos);
 
     /* Compute the cost of the new plan extended with 's' */
-    record_count= COST_MULT(record_count, position->records_read);
-    const double filter_cmp_gain= position->range_rowid_filter_info
-      ? position->range_rowid_filter_info->get_cmp_gain(record_count)
-      : 0;
-    read_time= COST_ADD(read_time,
-                        COST_ADD(position->read_time -
-                                 filter_cmp_gain,
-                                 record_count /
-                                 TIME_FOR_COMPARE));
-    optimize_semi_joins(join, remaining_tables, idx, &record_count, &read_time,
-                        &loose_scan_pos);
+    current_record_count= COST_MULT(record_count, position->records_out);
+    read_time= COST_ADD(read_time, position->read_time);
+    original_record_count= current_record_count;
+    optimize_semi_joins(join, remaining_tables, idx, &current_record_count,
+                        &read_time, &loose_scan_pos);
+    if (position->sj_strategy != SJ_OPT_NONE && original_record_count)
+    {
+      /* Adjust records_out to contain the final number of rows */
+      double ratio= current_record_count / original_record_count;
+      if (ratio < 1)
+      {
+        position->records_out*= ratio;
+      }
+      if (unlikely(trace_one_table.trace_started()))
+      {
+        trace_one_table.
+          add("sj_rows_out", position->records_out).
+          add("sj_rows_for_plan", current_record_count).
+          add("sj_filtered", safe_filtered(position->records_out,
+                                           position->records_init));
+      }
+    }
 
     remaining_tables&= ~(s->table->map);
-    double pushdown_cond_selectivity= 1.0;
-    if (use_cond_selectivity > 1)
-      pushdown_cond_selectivity= table_cond_selectivity(join, idx, s,
-                                                        remaining_tables);
-    position->cond_selectivity= pushdown_cond_selectivity;
-    double partial_join_cardinality= record_count *
-                                     pushdown_cond_selectivity;
-    join->positions[idx].partial_join_cardinality= partial_join_cardinality;
+    if (use_cond_selectivity > 1 && position->sj_strategy == SJ_OPT_NONE)
+    {
+      double pushdown_cond_selectivity, records_out;
+      pushdown_cond_selectivity= table_after_join_selectivity(join, idx, s,
+                                                              remaining_tables,
+                                                              &records_out);
+      if (unlikely(thd->trace_started()) &&
+          pushdown_cond_selectivity != 1.0)
+      {
+        trace_one_table.
+          add("rows_out", records_out).
+          add("pushdown_cond_selectivity", pushdown_cond_selectivity).
+          add("filtered", safe_filtered(position->records_out,
+                                        position->records_init));
+      }
+      position->cond_selectivity= pushdown_cond_selectivity;
+      position->records_out= records_out;
+      current_record_count= COST_MULT(record_count, records_out);
+    }
+    else
+      position->cond_selectivity= 1.0;
+
+    position->partial_join_cardinality= current_record_count;
     ++idx;
+    record_count= current_record_count;
   }
 
   if (join->sort_by_table &&
       join->sort_by_table != join->positions[join->const_tables].table->table)
-    read_time+= record_count;  // We have to make a temp table
+  {
+    /*
+      We may have to make a temp table, note that this is only a
+      heuristic since we cannot know for sure at this point if we
+      we are going to use addon fields or to have flush sorting to
+      disk. We also don't know the temporary table will be in memory
+      or disk.
+      The following calculation takes a middle ground where assume
+      we can sort the keys in memory but have to use a disk based
+      temporary table to retrieve the rows.
+      This cost is probably much bigger than it has to be...
+    */
+    double sort_cost;
+    sort_cost= (get_qsort_sort_cost((ha_rows)record_count, 0) +
+                record_count *
+                DISK_TEMPTABLE_LOOKUP_COST(thd));
+    {
+      if (unlikely(thd->trace_started()))
+      {
+        Json_writer_object trace_one_table(thd);
+        trace_one_table.add("estimated_cost_for_sorting", sort_cost);
+      }
+    }
+    read_time= COST_ADD(read_time, sort_cost);
+  }
   memcpy((uchar*) join->best_positions, (uchar*) join->positions,
          sizeof(POSITION)*idx);
   join->join_record_count= record_count;
-  join->best_read= read_time - COST_EPS;
+  join->best_read= read_time;
 }
 
 
@@ -9706,7 +10929,7 @@ optimize_straight_join(JOIN *join, table_map remaining_tables)
     best complete continuation of the partial QEP. This continuation can be
     used directly as a result of the search.
     -# When (search_depth == 1) the 'best_extension_by_limited_search'
-    consideres the extension of the current QEP with each of the remaining
+    considers the extension of the current QEP with each of the remaining
     unoptimized tables.
 
     All other cases are in-between these two extremes. Thus the parameter
@@ -9763,8 +10986,6 @@ optimize_straight_join(JOIN *join, table_map remaining_tables)
                           for the query
   @param remaining_tables set of tables not included into the partial plan yet
   @param search_depth     controlls the exhaustiveness of the search
-  @param prune_level      the pruning heuristics that should be applied during
-                          search
   @param use_cond_selectivity  specifies how the selectivity of the conditions
                           pushed to a table should be taken into account
 
@@ -9778,7 +10999,6 @@ static bool
 greedy_search(JOIN      *join,
               table_map remaining_tables,
               uint      search_depth,
-              uint      prune_level,
               uint      use_cond_selectivity)
 {
   double    record_count= 1.0;
@@ -9786,28 +11006,37 @@ greedy_search(JOIN      *join,
   uint      idx= join->const_tables; // index into 'join->best_ref'
   uint      best_idx;
   uint      size_remain;    // cardinality of remaining_tables
+  table_map usable_tables, eq_ref_tables;
   POSITION  best_pos;
   JOIN_TAB  *best_table; // the next plan node to be added to the curr QEP
   // ==join->tables or # tables in the sj-mat nest we're optimizing
   uint      n_tables __attribute__((unused));
   DBUG_ENTER("greedy_search");
+  DBUG_ASSERT(!(remaining_tables & join->const_table_map));
+
+  init_join_plan_search_state(join);
 
   /* number of tables that remain to be optimized */
-  n_tables= size_remain= my_count_bits(remaining_tables &
-                                       (join->emb_sjm_nest? 
-                                         (join->emb_sjm_nest->sj_inner_tables &
-                                          ~join->const_table_map)
-                                         :
-                                         ~(table_map)0));
+  usable_tables= (join->emb_sjm_nest ?
+                  (join->emb_sjm_nest->sj_inner_tables &
+                   ~join->const_table_map & remaining_tables):
+                  remaining_tables);
+  n_tables= size_remain= my_count_bits(usable_tables);
 
+  join->next_sort_position= join->sort_positions;
   do {
-    /* Find the extension of the current QEP with the lowest cost */
+    /*
+      Find the extension of the current QEP with the lowest cost
+      We are using remaining_table instead of usable tables here as
+      in case of an emb_sjm_nest, we want to be able to check if
+      an embedded table is depending on an outer table.
+    */
     join->best_read= DBL_MAX;
     if ((int) best_extension_by_limited_search(join, remaining_tables, idx,
                                                record_count,
                                                read_time, search_depth,
-                                               prune_level,
-                                               use_cond_selectivity) <
+                                               use_cond_selectivity,
+                                               &eq_ref_tables) <
         (int) SEARCH_OK)
       DBUG_RETURN(TRUE);
     /*
@@ -9864,19 +11093,17 @@ greedy_search(JOIN      *join,
     while (pos && best_table != pos)
       pos= join->best_ref[++best_idx];
     DBUG_ASSERT((pos != NULL)); // should always find 'best_table'
+
     /*
-      move 'best_table' at the first free position in the array of joins,
-      keeping the sorted table order intact
+      Move 'best_table' at the first free position in the array of joins
+      We don't need to keep the array sorted as
+      best_extension_by_limited_search() will sort them.
     */
-    memmove(join->best_ref + idx + 1, join->best_ref + idx,
-            sizeof(JOIN_TAB*) * (best_idx - idx));
-    join->best_ref[idx]= best_table;
+    swap_variables(JOIN_TAB*, join->best_ref[idx], join->best_ref[best_idx]);
 
     /* compute the cost of the new plan extended with 'best_table' */
     record_count= COST_MULT(record_count, join->positions[idx].records_read);
-    read_time= COST_ADD(read_time,
-                         COST_ADD(join->positions[idx].read_time,
-                                  record_count / TIME_FOR_COMPARE));
+    read_time= COST_ADD(read_time, join->positions[idx].read_time);
 
     remaining_tables&= ~(best_table->table->map);
     --size_remain;
@@ -9984,9 +11211,7 @@ void JOIN::get_partial_cost_and_fanout(int end_tab_idx,
     if (tab->records_read && (cur_table_map & filter_map))
     {
       record_count= COST_MULT(record_count, tab->records_read);
-      read_time= COST_ADD(read_time,
-                          COST_ADD(tab->read_time,
-                                   record_count / TIME_FOR_COMPARE));
+      read_time= COST_ADD(read_time, tab->read_time);
       if (tab->emb_sj_nest)
         sj_inner_fanout= COST_MULT(sj_inner_fanout, tab->records_read);
 				     }
@@ -10001,7 +11226,7 @@ void JOIN::get_partial_cost_and_fanout(int end_tab_idx,
     if (tab == end_tab)
       break;
   }
-  *read_time_arg= read_time;// + record_count / TIME_FOR_COMPARE;
+  *read_time_arg= read_time;
   *record_count_arg= record_count;
 }
 
@@ -10012,7 +11237,7 @@ void JOIN::get_partial_cost_and_fanout(int end_tab_idx,
    - it operates on a JOIN that haven't yet finished its optimization phase (in
      particular, fix_semijoin_strategies_for_picked_join_order() and
      get_best_combination() haven't been called)
-   - it assumes the the join prefix doesn't have any semi-join plans
+   - it assumes the join prefix doesn't have any semi-join plans
 
   These assumptions are met by the caller of the function.
 */
@@ -10030,9 +11255,8 @@ void JOIN::get_prefix_cost_and_fanout(uint n_tables,
       record_count= COST_MULT(record_count, best_positions[i].records_read);
       read_time= COST_ADD(read_time, best_positions[i].read_time);
     }
-    /* TODO: Take into account condition selectivities here */
   }
-  *read_time_arg= read_time;// + record_count / TIME_FOR_COMPARE;
+  *read_time_arg= read_time;
   *record_count_arg= record_count;
 }
 
@@ -10063,8 +11287,7 @@ double JOIN::get_examined_rows()
                COST_MULT((double) (tab->get_examined_rows()), prev_fanout));
     prev_tab= tab;
   }
-  examined_rows= (double)
-    (records > (double) HA_ROWS_MAX ? HA_ROWS_MAX : (ha_rows) records);
+  examined_rows= records;
   return examined_rows;
 }
 
@@ -10195,9 +11418,10 @@ double table_multi_eq_cond_selectivity(JOIN *join, uint idx, JOIN_TAB *s,
   @brief
     Get the selectivity of conditions when joining a table
 
-  @param join       The optimized join
-  @param s          The table to be joined for evaluation
-  @param rem_tables The bitmap of tables to be joined later
+  @param join                The optimized join
+  @param s                   The table to be joined for evaluation
+  @param rem_tables          The bitmap of tables to be joined later
+  @param new_records_out OUT Set to number of rows accepted
 
   @detail
     Get selectivity of conditions that can be applied when joining this table
@@ -10211,12 +11435,14 @@ double table_multi_eq_cond_selectivity(JOIN *join, uint idx, JOIN_TAB *s,
     condition, "COND(this_table) AND COND(this_table, previous_tables)".
 
   @retval
-    selectivity of the conditions imposed on the rows of s
+    selectivity of the conditions imposed on the rows of s related to
+    the rows that we are expected to read (position->records_init).
 */
 
 static
-double table_cond_selectivity(JOIN *join, uint idx, JOIN_TAB *s,
-                              table_map rem_tables)
+double table_after_join_selectivity(JOIN *join, uint idx, JOIN_TAB *s,
+                                    table_map rem_tables,
+                                    double *new_records_out)
 {
   uint16 ref_keyuse_steps_buf[MAX_REF_PARTS];
   uint   ref_keyuse_size= MAX_REF_PARTS;
@@ -10224,20 +11450,21 @@ double table_cond_selectivity(JOIN *join, uint idx, JOIN_TAB *s,
   Field *field;
   TABLE *table= s->table;
   MY_BITMAP *read_set= table->read_set;
-  double sel= s->table->cond_selectivity;
   POSITION *pos= &join->positions[idx];
+  double sel, records_out= pos->records_out;
   uint keyparts= 0;
   uint found_part_ref_or_null= 0;
 
   if (pos->key != 0)
   {
+    sel= table->cond_selectivity;
     /* 
       A ref access or hash join is used for this table. ref access is created
       from
 
         tbl.keypart1=expr1 AND tbl.keypart2=expr2 AND ...
       
-      and it will only return rows for which this condition is satisified.
+      and it will only return rows for which this condition is satisfied.
       Suppose, certain expr{i} is a constant. Since ref access only returns
       rows that satisfy
         
@@ -10251,7 +11478,7 @@ double table_cond_selectivity(JOIN *join, uint idx, JOIN_TAB *s,
       as a starting point. This value includes selectivity of equality (*). We
       should somehow discount it. 
       
-      Looking at calculate_cond_selectivity_for_table(), one can see that that
+      Looking at calculate_cond_selectivity_for_table(), one can see that
       the value is not necessarily a direct multiplicand in 
       table->cond_selectivity
 
@@ -10277,15 +11504,17 @@ double table_cond_selectivity(JOIN *join, uint idx, JOIN_TAB *s,
     */
     if (!is_hash_join_key_no(key) && table->opt_range_keys.is_set(key))
     {
-      key_part_map quick_key_map= (key_part_map(1) <<
-                                   table->opt_range[key].key_parts) - 1;
-      if (table->opt_range[key].rows &&
-          !(quick_key_map & ~table->const_key_parts[key]))
+      key_part_map quick_key_map=
+                       make_prev_keypart_map(table->opt_range[key].key_parts);
+      if (s->type == JT_RANGE ||
+          (table->opt_range[key].rows && (table->const_key_parts[key] & 1)))
       {
-        /* 
-          Ok, there is an equality for each of the key parts used by the
-          quick select. This means, quick select's estimate can be reused to
-          discount the selectivity of a prefix of a ref access.
+        /*
+          We are either using a range or we are using a REF which the
+          same key as an active range and the first key part is a constant.
+
+          In both cases we have to discount the selectivity for the range
+          as otherwise we are using the selectivity twice.
         */
         for (; quick_key_map & 1 ; quick_key_map>>= 1)
         {
@@ -10306,7 +11535,11 @@ double table_cond_selectivity(JOIN *join, uint idx, JOIN_TAB *s,
           However if sel becomes greater than 2 then with high probability
           something went wrong.
 	*/
-        sel /= (double)table->opt_range[key].rows / (double) table->stat_records();
+        DBUG_ASSERT(sel <= 1.0);
+        DBUG_ASSERT(table->opt_range[key].rows <=
+                    (double) table->stat_records());
+        sel /= ((double) table->opt_range[key].rows /
+                (double) table->stat_records());
         set_if_smaller(sel, 1.0);
         used_range_selectivity= true;
       }
@@ -10400,38 +11633,26 @@ double table_cond_selectivity(JOIN *join, uint idx, JOIN_TAB *s,
       }
       keyuse++;
     }
-  }
-  else
-  {
     /*
-      The table is accessed with full table scan, or quick select.
-      Selectivity of COND(table) is already accounted for in 
-      apply_selectivity_for_table().
+       If the field f from the table is equal to a field from one the
+       earlier joined tables then the selectivity of the range conditions
+       over the field f must be discounted.
+
+       We need to discount selectivity only if we're using ref-based
+       access method (and have sel!=1).
+       If we use ALL/range/index_merge, then sel==1, and no need to discount.
     */
-    sel= 1;
-  }
-
-  /* 
-    If the field f from the table is equal to a field from one the
-    earlier joined tables then the selectivity of the range conditions
-    over the field f must be discounted.
-
-    We need to discount selectivity only if we're using ref-based 
-    access method (and have sel!=1).
-    If we use ALL/range/index_merge, then sel==1, and no need to discount.
-  */
-  if (pos->key != NULL)
-  {
     for (Field **f_ptr=table->field ; (field= *f_ptr) ; f_ptr++)
     {
       if (!bitmap_is_set(read_set, field->field_index) ||
           !field->next_equal_field)
-        continue; 
-      for (Field *next_field= field->next_equal_field; 
-           next_field != field; 
+        continue;
+      for (Field *next_field= field->next_equal_field;
+           next_field != field;
            next_field= next_field->next_equal_field)
       {
-        if (!(next_field->table->map & rem_tables) && next_field->table != table)
+        if (!(next_field->table->map & rem_tables) &&
+            next_field->table != table)
         {
           if (field->cond_selectivity > 0)
           {
@@ -10442,11 +11663,37 @@ double table_cond_selectivity(JOIN *join, uint idx, JOIN_TAB *s,
         }
       }
     }
+    /*
+      We have now calculated a more exact 'records_out' taking more index
+      costs into account.
+      pos->records_out previously contained the smallest record count for
+      all range or ref access, which should not be smaller than what we
+      calculated above.
+    */
+    records_out= pos->records_init * sel;
+    set_if_smaller(records_out, pos->records_out);
   }
 
-  sel*= table_multi_eq_cond_selectivity(join, idx, s, rem_tables,
+  sel= table_multi_eq_cond_selectivity(join, idx, s, rem_tables,
                                         keyparts, ref_keyuse_steps);
+  records_out*= sel;
+
+  /*
+    Update sel to be relative pos->records_read as that is what some old
+    code expects. Newer code should just use 'position->records_out' instead.
+  */
+  if (pos->records_read == 0)
+    sel= 1.0;
+  else
+  {
+    sel= records_out / pos->records_read;
+    DBUG_ASSERT(sel >= 0.0 && sel <= 1.00001);
+    if (sel > 1.0)
+      sel= 1.0;
+  }
+
 exit:
+  *new_records_out= records_out;
   if (ref_keyuse_steps != ref_keyuse_steps_buf)
     my_free(ref_keyuse_steps);
   return sel;
@@ -10455,7 +11702,7 @@ exit:
 
 /*
   Check if the table is an EQ_REF or similar table and there is no cost
-  to gain by moveing it to a later stage.
+  to gain by moving it to a later stage.
   We call such a table a edge table (or hanging leaf) as it will read at
   most one row and will not add to the number of row combinations in the join.
 */
@@ -10467,7 +11714,7 @@ check_if_edge_table(POSITION *pos,
 
   if ((pos->type == JT_EQ_REF ||
        (pos->type == JT_REF &&
-        pos->records_read == 1 &&
+        pos->records_init == 1 &&
         !pos->range_rowid_filter_info)) &&
       pushdown_cond_selectivity >= 0.999)
     return SEARCH_FOUND_EDGE;
@@ -10475,9 +11722,144 @@ check_if_edge_table(POSITION *pos,
 }
 
 
+struct SORT_POSITION
+{
+  JOIN_TAB **join_tab;
+  POSITION *position;
+};
+
+
+/*
+  Sort SORT_POSITIONS according to expected number of rows found
+  If number of combinations are the same sort according to join_tab order
+  (same table order as used in the original SQL query)
+*/
+
+static int sort_positions(const void *a_, const void *b_)
+{
+  const SORT_POSITION *a= static_cast<const SORT_POSITION*>(a_);
+  const SORT_POSITION *b= static_cast<const SORT_POSITION*>(b_);
+
+  int cmp;
+  if ((cmp= compare_embedding_subqueries(*a->join_tab, *b->join_tab)) != 0)
+    return cmp;
+
+  if (a->position->records_read > b->position->records_read)
+    return 1;
+  if (a->position->records_read < b->position->records_read)
+    return -1;
+  return CMP_NUM(*a->join_tab, *b->join_tab);
+}
+
+
+/*
+  Call best_access_path() for a set of tables and collect results
+
+  @param join             JOIN object
+  @param trace_one_table  Current optimizer_trace
+  @param pos              Pointer to remaining tables
+  @param allowed_tables   bitmap of allowed tables. On return set to
+                          the collected tables.
+  @param store_poisition  Points to where to store next found SORT_POSITION.
+                          Will be updated to next free position.
+  @param stop_on_eq_ref   Stop searching for more tables if we found an EQ_REF
+                          table.
+
+  @return
+    0                     Normal
+    1                     Eq_ref table found (only if stop_on_eq_ref is used)
+
+    join->next_sort_position will be update to next free position.
+*/
+
+static bool
+get_costs_for_tables(JOIN *join, table_map remaining_tables, uint idx,
+                     double record_count,
+                     Json_writer_object *trace_one_table,
+                     JOIN_TAB **pos, SORT_POSITION **store_position,
+                     table_map *allowed_tables,
+                     bool stop_on_eq_ref)
+{
+  THD *thd= join->thd;
+  POSITION *sort_position= join->next_sort_position;
+  SORT_POSITION *sort_end= *store_position;
+  JOIN_TAB *s;
+  table_map found_tables= 0;
+  bool found_eq_ref= 0;
+  DBUG_ENTER("get_plans_for_tables");
+
+  table_map remaining_allowed_tables=
+       (join->emb_sjm_nest ?
+                    (join->emb_sjm_nest->sj_inner_tables &
+                     ~join->const_table_map & remaining_tables):
+                    remaining_tables);
+  s= *pos;
+  do
+  {
+    table_map real_table_bit= s->table->map;
+    if ((*allowed_tables & real_table_bit) &&
+        !(remaining_allowed_tables & s->dependent))
+    {
+#ifdef DBUG_ASSERT_EXISTS
+      DBUG_ASSERT(!check_interleaving_with_nj(s));
+      restore_prev_nj_state(s);       // Revert effect of check_... call
+#endif
+      sort_end->join_tab= pos;
+      sort_end->position= sort_position;
+
+      bool hint_forces_jbuf=
+        hint_table_state(join->thd, s->table, BNL_HINT_ENUM, false);
+
+      bool disable_jbuf=
+        (join->thd->variables.join_cache_level == 0) && !hint_forces_jbuf;
+
+      Json_writer_object wrapper(thd);
+      /* Find the best access method from 's' to the current partial plan */
+      best_access_path(join, s, remaining_tables, join->positions, idx,
+                       disable_jbuf, record_count,
+                       sort_position, sort_position + 1);
+      found_tables|= s->table->map;
+      sort_end++;
+      sort_position+= 2;
+      if (unlikely(stop_on_eq_ref) && sort_position[-2].type == JT_EQ_REF)
+      {
+        /* Found an eq_ref tables. Use this, ignoring the other tables */
+        found_eq_ref= 1;
+        if (found_tables == s->table->map)
+          break;                                // First table
+
+        /* Store the found eq_ref table first in store_position */
+        sort_position-= 2;
+        *allowed_tables= s->table->map;
+        (*store_position)->join_tab= pos;
+        (*store_position)->position= sort_position;
+        (*store_position)++;
+        join->next_sort_position[0]= sort_position[0];
+        join->next_sort_position[1]= sort_position[1];
+        join->next_sort_position+= 2;
+        DBUG_RETURN(1);
+      }
+    }
+    else
+    {
+      /* Verify that 'allowed_current_tables' was calculated correctly */
+      DBUG_ASSERT((remaining_tables & s->dependent) ||
+                  !(remaining_tables & real_table_bit) ||
+                  !(*allowed_tables & real_table_bit) ||
+                  check_interleaving_with_nj(s));
+    }
+  } while ((s= *++pos));
+
+  *allowed_tables= found_tables;
+  *store_position= sort_end;
+  join->next_sort_position= sort_position;
+  DBUG_RETURN(found_eq_ref);
+}
+
+
 /*
   @brief
-    Check if it is potentally possible to short-cut the JOIN execution due to
+    Check if it is potentially possible to short-cut the JOIN execution due to
     ORDER BY ... LIMIT clause
 
   @detail
@@ -10568,9 +11950,7 @@ bool test_if_skip_sort_order_early(JOIN *join,
 
   // Step #1: Find indexes that produce the required ordering.
   if (find_indexes_matching_order(join, table, join->order, &usable_keys))
-  {
     return false; // Cannot skip sorting
-  }
 
   // Step #2: Check if the index we're using produces the needed ordering
   uint ref_key;
@@ -10597,7 +11977,7 @@ bool test_if_skip_sort_order_early(JOIN *join,
 
   if (ref_key != MAX_KEY && usable_keys.is_set(ref_key))
   {
-    return true;  // we're using an index that produces the reqired ordering.
+    return true;  // we're using an index that produces the required ordering.
   }
 
   /*
@@ -10644,8 +12024,11 @@ double recompute_join_cost_with_limit(const JOIN *join, bool skip_sorting,
 
     best_extension_by_limited_search() subtracts COST_EPS from
     join->best_read, add it back.
+
+    (Note: before 11.0, we subtracted COST_EPS here. In 11.0+, there's no need
+     to do this)
   */
-  double partial_join_cost= (join->best_read + COST_EPS) * fraction;
+  double partial_join_cost= join->best_read * fraction;
 
   if (skip_sorting)
   {
@@ -10663,19 +12046,22 @@ double recompute_join_cost_with_limit(const JOIN *join, bool skip_sorting,
     if (first_table_cost)
     {
       /*
-        Compute the cost of accessing the first table in the same way as
-        it was done in greedy_search():
-      */
-      double prev_first_table_cost;
-      prev_first_table_cost= pos->read_time +
-                             (double)pos->records_read / TIME_FOR_COMPARE;
-      prev_first_table_cost *= fraction;
-      /*
         Subtract the remainder of the first table's cost we had in
-        join->best_read:
+        join->best_read.
+        (Before 11.0, we also subtracted pos->records_read/TIME_FOR_COMPARE.
+         In 11.0+, that time is already included in pos->read_time)
       */
-      partial_join_cost -= prev_first_table_cost;
-      DBUG_ASSERT(partial_join_cost >= 0.0);
+      partial_join_cost -= pos->read_time*fraction;
+      /*
+        Handle possible rounding errors when
+        partial_join_cost==pos->read_time*fraction:
+        The rounding error grows with the cost, so the tolerance is taken
+        in proportion to it.
+        Catch larger negatives, proceed with non-negative cost.
+      */
+      DBUG_ASSERT(partial_join_cost >= -DBL_EPSILON*pos->read_time*fraction);
+      if (partial_join_cost < 0.0)
+        partial_join_cost= 0.0;
 
       /* Add the cost of the new access method we've got: */
       partial_join_cost= COST_ADD(partial_join_cost, *first_table_cost);
@@ -10692,12 +12078,7 @@ double recompute_join_cost_with_limit(const JOIN *join, bool skip_sorting,
       table.  Do the same for costs of checking the WHERE.
     */
     double extra_first_table_cost= pos->read_time * (1.0 - fraction);
-    double extra_first_table_where= pos->records_read * (1.0 - fraction) /
-                                      TIME_FOR_COMPARE;
-
-    partial_join_cost= COST_ADD(partial_join_cost,
-                            COST_ADD(extra_first_table_cost,
-                                     extra_first_table_where));
+    partial_join_cost= COST_ADD(partial_join_cost, extra_first_table_cost);
   }
   return partial_join_cost;
 }
@@ -10705,7 +12086,7 @@ double recompute_join_cost_with_limit(const JOIN *join, bool skip_sorting,
 
 /*
   @brief
-    Finalize building the join order which allows to short-cut the join
+    Finalize building the join order which allows it to short-cut the join
     execution.
 
   @detail
@@ -10783,11 +12164,14 @@ POSITION *join_limit_shortcut_finalize_plan(JOIN *join, double *cost)
 */
 
 static
-bool join_limit_shortcut_allows_table(const JOIN *join, uint idx, JOIN_TAB *s)
+bool join_limit_shortcut_limits_tables(const JOIN *join, uint idx, table_map *map)
 {
   if (join->limit_optimization_mode && idx == join->const_tables)
-    return (join->sort_by_table == s->table);
-  return true;
+  {
+    *map= join->sort_by_table->map;
+    return true;
+  }
+  return false;
 }
 
 
@@ -10815,7 +12199,7 @@ bool join_limit_shortcut_allows_table(const JOIN *join, uint idx, JOIN_TAB *s)
     plan with the access plan that results in lowest cost of the expanded
     partial plan, and removes the corresponding relation from
     'remaining_tables'. The algorithm continues until it either constructs a
-    complete optimal plan, or constructs an optimal plartial plan with size =
+    complete optimal plan, or constructs an optimal partial plan with size =
     search_depth.
 
     The final optimal plan is stored in 'join->best_positions'. The
@@ -10853,7 +12237,7 @@ bool join_limit_shortcut_allows_table(const JOIN *join, uint idx, JOIN_TAB *s)
           // pplan_cost already too great, stop search
           continue;
 
-        pplan= expand pplan by best_access_method;
+        pplan= expand plan by best_access_method;
         remaining_tables= remaining_tables - table T;
         if (remaining_tables is not an empty set
             and
@@ -10878,8 +12262,7 @@ bool join_limit_shortcut_allows_table(const JOIN *join, uint idx, JOIN_TAB *s)
     When 'best_extension_by_limited_search' is called for the first time,
     'join->best_read' must be set to the largest possible value (e.g. DBL_MAX).
     The actual implementation provides a way to optionally use pruning
-    heuristic (controlled by the parameter 'prune_level') to reduce the search
-    space by skipping some partial plans.
+    heuristic to reduce the search space by skipping some partial plans.
 
   @note
     The parameter 'search_depth' provides control over the recursion
@@ -10898,8 +12281,6 @@ bool join_limit_shortcut_allows_table(const JOIN *join, uint idx, JOIN_TAB *s)
   @param search_depth     maximum depth of the recursion and thus size of the
                           found optimal plan
                           (0 < search_depth <= join->tables+1).
-  @param prune_level      pruning heuristics that should be applied during
-                          optimization
                           (values: 0 = EXHAUSTIVE, 1 = PRUNE_BY_TIME_OR_ROWS)
   @param use_cond_selectivity  specifies how the selectivity of the conditions
                           pushed to a table should be taken into account
@@ -10907,7 +12288,7 @@ bool join_limit_shortcut_allows_table(const JOIN *join, uint idx, JOIN_TAB *s)
   @retval
     enum_best_search::SEARCH_OK          All fine
   @retval
-    enum_best_search::SEARCH_FOUND_EDGE  All remaning tables are edge tables
+    enum_best_search::SEARCH_FOUND_EDGE  All remaining tables are edge tables
   @retval
     enum_best_search::SEARCH_ABORT       Killed by user
   @retval
@@ -10922,98 +12303,184 @@ best_extension_by_limited_search(JOIN      *join,
                                  double    record_count,
                                  double    read_time,
                                  uint      search_depth,
-                                 uint      prune_level,
-                                 uint      use_cond_selectivity)
+                                 uint      use_cond_selectivity,
+                                 table_map *processed_eq_ref_tables)
 {
   THD *thd= join->thd;
   /*
-     'join' is a partial plan with lower cost than the best plan so far,
-     so continue expanding it further with the tables in 'remaining_tables'.
+    'join' is a partial plan with lower cost than the best plan so far,
+    so continue expanding it further with the tables in 'remaining_tables'.
   */
-  JOIN_TAB *s, **pos;
+  JOIN_TAB *s;
   double best_record_count= DBL_MAX;
   double best_read_time=    DBL_MAX;
-  bool disable_jbuf= join->thd->variables.join_cache_level == 0;
   enum_best_search best_res;
+  uint tables_left= join->table_count - idx, found_tables;
+  uint accepted_tables __attribute__((unused));
+  table_map found_eq_ref_tables= 0, used_eq_ref_table= 0;
+  table_map allowed_tables, allowed_current_tables;
+  SORT_POSITION *sort= (SORT_POSITION*) alloca(sizeof(SORT_POSITION)*tables_left);
+  SORT_POSITION *sort_end;
   DBUG_ENTER("best_extension_by_limited_search");
-
-  DBUG_EXECUTE_IF("show_explain_probe_best_ext_lim_search", 
-                  if (dbug_user_var_equals_int(thd, 
+  DBUG_EXECUTE_IF("show_explain_probe_best_ext_lim_search",
+                  if (dbug_user_var_equals_int(thd,
                                                "show_explain_probe_select_id", 
                                                join->select_lex->select_number))
-                        dbug_serve_apcs(thd, 1);
-                 );
+                    dbug_serve_apcs(thd, 1);
+                  );
 
   if (unlikely(thd->check_killed()))  // Abort
     DBUG_RETURN(SEARCH_ABORT);
 
   DBUG_EXECUTE("opt", print_plan(join, idx, record_count, read_time, read_time,
-                                "part_plan"););
+                                 "part_plan"););
+  status_var_increment(thd->status_var.optimizer_join_prefixes_check_calls);
 
-  /*
-    If we are searching for the execution plan of a materialized semi-join nest
-    then allowed_tables contains bits only for the tables from this nest.
-  */
-  table_map allowed_tables= ~(table_map)0;
   if (join->emb_sjm_nest)
-    allowed_tables= join->emb_sjm_nest->sj_inner_tables & ~join->const_table_map;
-
-  for (pos= join->best_ref + idx ; (s= *pos) ; pos++)
   {
-    table_map real_table_bit= s->table->map;
-    DBUG_ASSERT(remaining_tables & real_table_bit);
+    /*
+      If we are searching for the execution plan of a materialized semi-join nest
+      then allowed_tables contains bits only for the tables from this nest.
+    */
+    allowed_tables= (join->emb_sjm_nest->sj_inner_tables & remaining_tables);
+    allowed_current_tables= join->get_allowed_nj_tables(idx) & remaining_tables;
+  }
+  else
+  {
+    /*
+      allowed_tables is used to check if there are tables left that can improve
+      a key search and to see if there are more tables to add in next iteration.
+      allowed_current_tables tells us which tables we can add to the current
+      plan at this stage.
+    */
+    allowed_tables= remaining_tables;
+    allowed_current_tables= join->get_allowed_nj_tables(idx) & remaining_tables;
+    table_map sort_table;
+    if (join_limit_shortcut_limits_tables(join, idx, &sort_table))
+      allowed_current_tables= sort_table;
+  }
+  DBUG_ASSERT(allowed_tables & remaining_tables);
 
-    swap_variables(JOIN_TAB*, join->best_ref[idx], *pos);
+  sort_end= sort;
+  {
+    Json_writer_object trace_one_table(thd);
+    JOIN_TAB **best_ref= join->best_ref + idx;
+    if (unlikely(thd->trace_started()))
+      trace_plan_prefix(&trace_one_table, join, idx, remaining_tables);
 
-    if ((allowed_tables & real_table_bit) &&
-        !(remaining_tables & s->dependent) &&
-        !check_interleaving_with_nj(s) &&
-        join_limit_shortcut_allows_table(join, idx, s))
+    Json_writer_array arr(thd, "get_costs_for_tables");
+
+    if (idx > join->const_tables && join->prune_level >= 2 &&
+        join->positions[idx-1].type == JT_EQ_REF &&
+        (join->eq_ref_tables & allowed_current_tables))
     {
-      double current_record_count, current_read_time;
+      /* Previous table was an EQ REF table, only add other possible EQ_REF
+         tables to the chain, stop after first one is found.
+      */
+      table_map table_map= join->eq_ref_tables & allowed_current_tables;
+      if (get_costs_for_tables(join, remaining_tables, idx, record_count,
+                               &trace_one_table, best_ref, &sort_end,
+                               &table_map, 1))
+        used_eq_ref_table= (*sort->join_tab)->table->map;
+      else
+      {
+        /* We didn't find another EQ_REF table, add remaining tables */
+        if ((table_map= allowed_current_tables & ~table_map))
+          get_costs_for_tables(join, remaining_tables, idx, record_count,
+                               &trace_one_table, best_ref, &sort_end, &table_map,
+                               0);
+      }
+    }
+    else
+    {
+      table_map table_map= allowed_current_tables;
+      get_costs_for_tables(join, remaining_tables, idx, record_count,
+                           &trace_one_table, best_ref, &sort_end, &table_map,
+                           0);
+    }
+    found_tables= (uint) (sort_end - sort);
+    DBUG_ASSERT(found_tables > 0);
+
+    /*
+      Sort tables in ascending order of generated row combinations
+    */
+    if (found_tables > 1)
+      my_qsort(sort, found_tables, sizeof(SORT_POSITION), sort_positions);
+  }
+  DBUG_ASSERT(join->next_sort_position <=
+              join->sort_positions + join->sort_space);
+
+  accepted_tables= 0;
+  double min_rec_count= DBL_MAX;
+  double min_rec_count_read_time= DBL_MAX;
+
+  double min_cost= DBL_MAX;
+  double min_cost_record_count= DBL_MAX;
+
+  for (SORT_POSITION *pos= sort ; pos < sort_end ; pos++)
+  {
+    s= *pos->join_tab;
+    if (!(found_eq_ref_tables & s->table->map) &&
+        !check_interleaving_with_nj(s))
+    {
+      table_map real_table_bit= s->table->map;
+      double current_record_count, current_read_time, original_record_count;
       double partial_join_cardinality;
-      POSITION *position= join->positions + idx;
-      POSITION loose_scan_pos;
+      POSITION *position= join->positions + idx, *loose_scan_pos;
+      double pushdown_cond_selectivity;
       Json_writer_object trace_one_table(thd);
 
       if (unlikely(thd->trace_started()))
       {
-        trace_plan_prefix(join, idx, remaining_tables);
+        trace_plan_prefix(&trace_one_table, join, idx, remaining_tables);
         trace_one_table.add_table_name(s);
       }
 
-      /* Find the best access method from 's' to the current partial plan */
-      best_access_path(join, s, remaining_tables, join->positions, idx,
-                       disable_jbuf, record_count, position, &loose_scan_pos);
+      accepted_tables++;
+      *position= *pos->position;                // Get stored result
+      loose_scan_pos= pos->position+1;
 
       /* Compute the cost of the new plan extended with 's' */
-      current_record_count= COST_MULT(record_count, position->records_read);
-      const double filter_cmp_gain= position->range_rowid_filter_info
-        ? position->range_rowid_filter_info->get_cmp_gain(current_record_count)
-        : 0;
-      current_read_time= COST_ADD(read_time,
-                                  COST_ADD(position->read_time -
-                                           filter_cmp_gain,
-                                           current_record_count /
-                                           TIME_FOR_COMPARE));
+      current_record_count= COST_MULT(record_count, position->records_out);
+      current_read_time= COST_ADD(read_time, position->read_time);
 
-      if (unlikely(thd->trace_started()))
+      if (unlikely(trace_one_table.trace_started()))
       {
-        trace_one_table.add("rows_for_plan", current_record_count);
-        trace_one_table.add("cost_for_plan", current_read_time);
+        trace_one_table.
+          add("rows_for_plan", current_record_count).
+          add("cost_for_plan", current_read_time);
       }
+      original_record_count= current_record_count;
       optimize_semi_joins(join, remaining_tables, idx, &current_record_count,
-                          &current_read_time, &loose_scan_pos);
-
+                          &current_read_time, loose_scan_pos);
+      if (position->sj_strategy != SJ_OPT_NONE)
+      {
+        /* Adjust records_out and current_record_count after semi join */
+        double ratio= current_record_count / original_record_count;
+        if (ratio < 1.0)
+          position->records_out*= ratio;
+        if (unlikely(trace_one_table.trace_started()))
+        {
+          trace_one_table.
+            add("sj_rows_out", position->records_out).
+            add("sj_rows_for_plan", current_record_count).
+            add("sj_filtered", safe_filtered(position->records_out,
+                                             position->records_init));
+        }
+      }
       /* Expand only partial plans with lower cost than the best QEP so far */
-      if (current_read_time >= join->best_read)
+      if (current_read_time + COST_EPS >= join->best_read)
       {
         DBUG_EXECUTE("opt", print_plan(join, idx+1,
                                        current_record_count,
                                        read_time,
                                        current_read_time,
                                        "prune_by_cost"););
-        trace_one_table.add("pruned_by_cost", true);
+        trace_one_table
+          .add("pruned_by_cost", true)
+          .add("current_cost", current_read_time)
+          .add("best_cost",    join->best_read);
+
         restore_prev_nj_state(s);
         restore_prev_sj_state(remaining_tables, s, idx);
         continue;
@@ -11023,24 +12490,47 @@ best_extension_by_limited_search(JOIN      *join,
         Prune some less promising partial plans. This heuristic may miss
         the optimal QEPs, thus it results in a non-exhaustive search.
       */
-      if (prune_level == 1)
+      if (join->prune_level >= 1)
       {
+        // Collect the members with min_cost and min_read_time.
+        bool min_rec_hit= false;
+        bool min_cost_hit= false;
+
+        if (join->extra_heuristic_pruning &&
+            (!(position->key_dependent & allowed_tables) ||
+             position->records_read < 2.0))
+        {
+          if (current_record_count < min_rec_count)
+          {
+            min_rec_count= current_record_count;
+            min_rec_count_read_time= current_read_time;
+            min_rec_hit= true;
+          }
+
+          if (current_read_time < min_cost)
+          {
+            min_cost_record_count= current_record_count;
+            min_cost= current_read_time;
+            min_cost_hit= true;
+          }
+        }
+
         if (best_record_count > current_record_count ||
             best_read_time > current_read_time ||
             (idx == join->const_tables &&  // 's' is the first table in the QEP
-            s->table == join->sort_by_table))
+             s->table == join->sort_by_table))
         {
           /*
             Store the current record count and cost as the best
             possible cost at this level if the following holds:
             - It's the lowest record number and cost so far
-              - There is no remaing table that could improve index usage
-                or we found an EQ_REF or REF key with less than 2
-                matching records (good enough).
+            - There is no remaining table that could improve index usage
+            or we found an EQ_REF or REF key with less than 2
+            matching records (good enough).
           */
           if (best_record_count >= current_record_count &&
               best_read_time >= current_read_time &&
-              (!(position->key_dependent & allowed_tables) ||
+              (!(position->key_dependent & join->allowed_tables) ||
                position->records_read < 2.0))
           {
             best_record_count= current_record_count;
@@ -11049,6 +12539,13 @@ best_extension_by_limited_search(JOIN      *join,
         }
         else
         {
+          /*
+             Typically, we get here if:
+               best_record_count < current_record_count &&
+               best_read_time < current_read_time
+             That is, both record_count and read_time are worse than the best_
+             ones. This plan doesn't look promising, prune it away.
+          */
           DBUG_EXECUTE("opt", print_plan(join, idx+1,
                                          current_record_count,
                                          read_time,
@@ -11059,35 +12556,68 @@ best_extension_by_limited_search(JOIN      *join,
           restore_prev_sj_state(remaining_tables, s, idx);
           continue;
         }
-      }
 
-      double pushdown_cond_selectivity= 1.0;
-      if (use_cond_selectivity > 1)
-        pushdown_cond_selectivity= table_cond_selectivity(join, idx, s,
-                                                          remaining_tables &
-                                                          ~real_table_bit);
-      join->positions[idx].cond_selectivity= pushdown_cond_selectivity;
+        const char* prune_reason= NULL;
+        if (!min_rec_hit &&
+            current_record_count >= min_rec_count &&
+            current_read_time >= min_rec_count_read_time)
+          prune_reason= "min_record_count";
 
-      partial_join_cardinality= (current_record_count *
-                                 pushdown_cond_selectivity);
+        if (!min_cost_hit &&
+            current_record_count >= min_cost_record_count &&
+            current_read_time >= min_cost)
+          prune_reason= "min_read_time";
 
-      if (unlikely(thd->trace_started()))
-      {
-        if (pushdown_cond_selectivity < 1.0)
+        if (prune_reason)
         {
-          trace_one_table.add("selectivity", pushdown_cond_selectivity);
-          trace_one_table.add("estimated_join_cardinality",
-                              partial_join_cardinality);
+          trace_one_table.add("pruned_by_heuristic", prune_reason);
+          restore_prev_nj_state(s);
+          restore_prev_sj_state(remaining_tables, s, idx);
+          continue;
         }
       }
 
+      pushdown_cond_selectivity= 1.0;
+      /*
+        TODO: When a semi-join strategy is applied (sj_strategy!=SJ_OPT_NONE),
+        we should account for selectivity from table_after_join_selectivity().
+        (Condition filtering is performed before the semi-join removes some
+        fanout so this might require moving the code around)
+      */
+      if (use_cond_selectivity > 1 && position->sj_strategy == SJ_OPT_NONE)
+      {
+        pushdown_cond_selectivity=
+          table_after_join_selectivity(join, idx, s,
+                                       remaining_tables & ~real_table_bit,
+                                       &position->records_out);
+
+        if (unlikely(trace_one_table.trace_started()) &&
+            pushdown_cond_selectivity != 1.0)
+          trace_one_table.
+            add("pushdown_cond_selectivity", pushdown_cond_selectivity).
+            add("filtered", safe_filtered(position->records_out,
+                                          position->records_init)).
+            add("rows_out", position->records_out);
+      }
+      join->positions[idx].cond_selectivity= pushdown_cond_selectivity;
+
+      partial_join_cardinality= record_count * position->records_out;
       join->positions[idx].partial_join_cardinality= partial_join_cardinality;
+
+      if (unlikely(thd->trace_started()) && pushdown_cond_selectivity < 1.0 &&
+          partial_join_cardinality < current_record_count)
+        trace_one_table
+          .add("selectivity", pushdown_cond_selectivity)
+          .add("estimated_join_cardinality", partial_join_cardinality);
+
 
       if ((search_depth > 1) && (remaining_tables & ~real_table_bit) &
           allowed_tables)
       {
         /* Recursively expand the current partial plan */
         Json_writer_array trace_rest(thd, "rest_of_plan");
+
+        swap_variables(JOIN_TAB*, join->best_ref[idx], *pos->join_tab);
         best_res=
           best_extension_by_limited_search(join,
                                            remaining_tables &
@@ -11096,8 +12626,10 @@ best_extension_by_limited_search(JOIN      *join,
                                            partial_join_cardinality,
                                            current_read_time,
                                            search_depth - 1,
-                                           prune_level,
-                                           use_cond_selectivity);
+                                           use_cond_selectivity,
+                                           &found_eq_ref_tables);
+        swap_variables(JOIN_TAB*, join->best_ref[idx], *pos->join_tab);
+
         if ((int) best_res < (int) SEARCH_OK)
           goto end;                             // Return best_res
         if (best_res == SEARCH_FOUND_EDGE &&
@@ -11118,22 +12650,28 @@ best_extension_by_limited_search(JOIN      *join,
         {
           /*
             We may have to make a temp table, note that this is only a
-            heuristic since we cannot know for sure at this point.
-            Hence it may be wrong.
+            heuristic since we cannot know for sure at this point if we
+            we are going to use addon fields or to have flush sorting to
+            disk. We also don't know the temporary table will be in memory
+            or disk.
+            The following calculation takes a middle ground where assume
+            we can sort the keys in memory but have to use a disk based
+            temporary table to retrieve the rows.
+            This cost is probably much bigger than it has to be...
           */
-          trace_one_table.add("cost_for_sorting", current_record_count);
-          current_read_time= COST_ADD(current_read_time, current_record_count);
+          double sort_cost;
+          sort_cost= (get_qsort_sort_cost((ha_rows)current_record_count,0) +
+                      current_record_count *
+                      DISK_TEMPTABLE_LOOKUP_COST(thd));
+          trace_one_table.add("cost_for_sorting", sort_cost);
+          current_read_time= COST_ADD(current_read_time, sort_cost);
         }
         if (current_read_time < join->best_read)
         {
           memcpy((uchar*) join->best_positions, (uchar*) join->positions,
                  sizeof(POSITION) * (idx + 1));
           join->join_record_count= partial_join_cardinality;
-          /*
-            note: recompute_join_cost_with_limit() relies on this COST_EPS
-            subtraction:
-          */
-          join->best_read= current_read_time - COST_EPS;
+          join->best_read= current_read_time;
         }
         DBUG_EXECUTE("opt", print_plan(join, idx+1,
                                        current_record_count,
@@ -11147,33 +12685,27 @@ best_extension_by_limited_search(JOIN      *join,
       restore_prev_sj_state(remaining_tables, s, idx);
       if (best_res == SEARCH_FOUND_EDGE)
       {
-        trace_one_table.add("pruned_by_hanging_leaf", true);
+        if (pos+1 < sort_end)                   // If not last table
+          trace_one_table.add("pruned_by_hanging_leaf", true);
         goto end;
       }
     }
   }
+  DBUG_ASSERT(accepted_tables > 0);
   best_res= SEARCH_OK;
 
 end:
-  /* Restore original table order */
-  if (!*pos)
-    pos--;                                      // Revert last pos++ in for loop
-  if (pos != join->best_ref + idx)
-  {
-    JOIN_TAB *tmp= join->best_ref[idx];
-    uint elements= (uint) (pos - (join->best_ref + idx));
-
-    memmove((void*) (join->best_ref + idx),
-            (void*) (join->best_ref + idx + 1),
-            elements * sizeof(JOIN_TAB*));
-    *pos= tmp;
-  }
+  join->next_sort_position-= found_tables*2;
+  if (used_eq_ref_table)
+    *processed_eq_ref_tables|= used_eq_ref_table | found_eq_ref_tables;
+  else
+    *processed_eq_ref_tables= 0;
   DBUG_RETURN(best_res);
 }
 
 
 /**
-  Find how much space the prevous read not const tables takes in cache.
+  Find how much space the previous read not const tables takes in cache.
 */
 
 void JOIN_TAB::calc_used_field_length(bool max_fl)
@@ -11270,6 +12802,9 @@ int JOIN_TAB::make_scan_filter()
                                   join->const_table_map | table->map,
                                   table->map, -1, FALSE, TRUE)))
     {
+      move_expensive_args_last(join->thd, tmp);
+      if (join->thd->is_error())
+        DBUG_RETURN(1);
       DBUG_EXECUTE("where",print_where(tmp,"cache", QT_ORDINARY););
       if (!(cache_select=
             (SQL_SELECT*) join->thd->memdup((uchar*) select,
@@ -11292,7 +12827,7 @@ int JOIN_TAB::make_scan_filter()
   @details
   This function finds out whether the ref items that have been chosen
   by the planner to access this table can be used for hash join algorithms.
-  The answer depends on a certain property of the the fields of the
+  The answer depends on a certain property of the fields of the
   joined tables on which the hash join key is built.
   
   @note
@@ -11394,92 +12929,241 @@ cache_record_length(JOIN *join,uint idx)
   return length;
 }
 
-
 /*
-  Get the number of different row combinations for subset of partial join
+  Estimate the number of engine ha_index_read_calls for EQ_REF tables
+  when taking into account the one-row-cache in join_read_always_key()
 
   SYNOPSIS
-    prev_record_reads()
-      join       The join structure
-      idx        Number of tables in the partial join order (i.e. the
-                 partial join order is in join->positions[0..idx-1])
-      found_ref  Bitmap of tables for which we need to find # of distinct
-                 row combinations.
+    @param position      All previous tables best_access_path() information.
+    @param idx           Number of (previous) tables in positions.
+    @param record_count  Number of incoming record combinations
+    @param found_ref     Bitmap of tables that is used to construct the key
+                         used with the index read.
+
+    @return # The number of estimated calls that cannot be cached by the
+              the one-row-cache. In other words, number of expected
+              calls to engine ha_read_read_map().
+              Between 1 and record_count or 0 if record_count == 0
 
   DESCRIPTION
-    Given a partial join order (in join->positions[0..idx-1]) and a subset of
-    tables within that join order (specified in found_ref), find out how many
-    distinct row combinations of subset tables will be in the result of the
-    partial join order.
-     
-    This is used as follows: Suppose we have a table accessed with a ref-based
-    method. The ref access depends on current rows of tables in found_ref.
-    We want to count # of different ref accesses. We assume two ref accesses
-    will be different if at least one of access parameters is different.
-    Example: consider a query
+    The one-row-cache gives a great benefit when there are multiple consecutive
+    calls to ha_index_read() with the same key. In this case we can skip
+    calling the engine (and in the future also skip to check the key
+    condition), which can notably increase the performance.
 
-    SELECT * FROM t1, t2, t3 WHERE t1.key=c1 AND t2.key=c2 AND t3.key=t1.field
+    Assuming most of the rows are cached, there is no notable saving to be
+    made trying to calculate the total number of distinct key values that will
+    be used. The performance of a ha_index_read_call() is about the same even
+    if we repeatedly read the same set of rows.
 
-    and a join order:
-      t1,  ref access on t1.key=c1
-      t2,  ref access on t2.key=c2       
-      t3,  ref access on t3.key=t1.field 
-    
-    For t1: n_ref_scans = 1, n_distinct_ref_scans = 1
-    For t2: n_ref_scans = records_read(t1), n_distinct_ref_scans=1
-    For t3: n_ref_scans = records_read(t1)*records_read(t2)
-            n_distinct_ref_scans = #records_read(t1)
-    
-    The reason for having this function (at least the latest version of it)
-    is that we need to account for buffering in join execution. 
-    
-    An edge-case example: if we have a non-first table in join accessed via
-    ref(const) or ref(param) where there is a small number of different
-    values of param, then the access will likely hit the disk cache and will
-    not require any disk seeks.
-    
-    The proper solution would be to assume an LRU disk cache of some size,
-    calculate probability of cache hits, etc. For now we just count
-    identical ref accesses as one.
+    This code works by calculating the number of identical key sequences
+    found in the record stream.
+    The number of expected distinct calls can then be calculated as
+    records_count / sequences.
 
-  RETURN 
-    Expected number of row combinations
+    Some things to note:
+     - record_count == PRODUCT(records_out) over all tables[0...idx-1]
+     - position->prev_record_reads contains the number of identical
+       sequences found for previous EQ_REF tables.
+
+    Assume a join prefix of t1,t2,t3,t4 and t4 is an EQ_REF table.
+    We have the following combinations that we have to consider:
+
+======
+1) No JOIN_CACHE usage, tables depend only on one previous table
+
+   Row combinations are generated as:
+   - for all rows in t1
+     - for all rows in t2
+       - for all rows in t3
+   or
+   t1.1,t2.1,t3.1, t1.1,t2.1,t3.2, t1.1,t2.1,t3.3...  # Only t3 row changes
+   (until no more rows in t3., ie t3.records_out times)
+   t1.1,t2.2,t3.1, t1.1,t2.2,t3.2, t1.1,t2.2,t3.3...  # t2.2 read
+   (above repeated until no more rows in t2 and t3)
+   t1.2,t2.1,t3.1, t1.2,t2.1,t3.2, t1.2,t2.1,t3.3...  # t1.2 read
+
+   If t4 is an EQ_REF table that is depending of one of the
+   previous tables, the number of identical keys can be calculated
+   as the multiplication of records_out of the tables in between
+   the t4 and its first dependency.
+
+   Let's consider cases where t4 depends on different previous tables:
+   WHERE t4.a=t3.a
+     no caching as t3 can change for each row
+     engine_calls: record_count
+
+   WHERE t4.a=t2.a
+     t4 is not depending on t3. The number of repeated rows are:
+     t1.1,t2.1,t3.1       to t1.1,t2.1,t3.last   # t3.records_out rows
+     t1.1,t2.2,t3.1       to t1.1,t2.2,t3.last   # t3.records_out rows
+     ...
+     t1.2,t2.1,t3.1       to t1.2,t2.1,t3.last
+     ...
+     t1.last,t2.last.t3.1 to t1.last,t2.last.1,t3.last
+
+     For each combination of t1 and t2 there are t3.records_out repeated
+     rows with equal key value
+     engine_calls: record_count / t3.records_out calls =
+                    t1.records_out * t2.records_out
+
+   WHERE t4.a=t1.a
+     The repeated sequences:
+     t1.1,t2.1,t3.1 to t1.1,t2.last,t3.last
+     t1.2,t2.1,t3.1 to t2.1,t2.last,t3.last
+     repeated rows: t2.records_out * t3.records_out
+     engine_calls: record_count/repeated_rows = t1.records_out
+
+   If t4 depends on a table that uses EQ_REF access, we can multiply that
+   table's repeated_rows with current table's repeated_rows to take that
+   into account.
+
+=====
+2) Keys depending on multiple tables
+
+   In this case we have to stop searching after we find the first
+   table we depend upon.
+   We have to also disregard the number of repeated rows for the
+   found table. This can be seen from (assuming tables t1...t6):
+
+   WHERE t6.a=t4.a and t6.a=t3.a and t4.a= t2.a
+   - Here t4 is not depending on t3 (and thus there is a
+     t3.records_out identical keys for t4). However t6 key will
+     change for each t3 row and t6 cannot thus use
+     t3.identical_keys
+
+   WHERE t4.key_part1=t1.a and t4.key_part2= t3.a
+     As t4.key_part2 will change for every row, one-row-cache will not
+     be hit
+
+   WHERE t4.key_part1=t1.a and t4.key_part2= t2.a
+     t4.key will change when t1 or t2 changes
+     This is the same case as above for WHERE t4.a = t2.a
+      engine_calls: record_count / t3.records_out calls
+
+=====
+3) JOIN_CACHE is used
+
+   If any table is using join_cache as this changes the row
+   combinations seen by following tables.  Using join cache for a
+   table T# will have T# rows repeated for the next table as many
+   times there are combinations in the cache. The the cache will
+   re-read and the operations repeats 'refill-1' number of times.
+
+   Table rows from table just before T# will come in 'random order',
+   from the point of the next tables.
+
+   Assuming t3 is using a cache, t4 will see the rows coming in the
+   following order:
+   t1.1,t2.1,t3.1, t1.1,t2.2,t3.1, t1.1,t2.3,t3.1...
+   (t3.1 repeated 't2.records_out' times)
+   t1.2,t2.1,t3.1, t1.2,t2.2,t3.1, t1.2,t2.3,t3.1...
+   (Next row in t1 used)
+   t1.1,t2.1,t3.2, t1.1,t2.2,t3.2, t1.1,t2.3,t3.2...
+   (Restarting all t1 & t2 combinations for t3.2)
+
+   WHERE t4.a=t3.a
+   - There is a repeated sequence of t3.records_out rows for
+     each t1,t2 row combination.
+     engine_calls= record_count / t3.records_out
+
+   WHERE t4.a=t2.a
+     t2 changes for each row
+     engine_calls= record_count
+
+   WHERE t4.a=t1.a
+     repeated rows= t2.records_out
+     engine_calls= record_count / t2.records_out
+
+   A refill of the join cache will restart the row sequences
+   (we have 'refill' more sequences), so we will have to do 'refill' times
+   more engine read calls.
+
+=====
+   Expectations of the accuracy of the return value
+
+   - The value is always between 1 and record_count
+   - The returned value should almost always larger than the true number of
+     engine calls.
+
+   - Assuming that every row has different values for all other columns for
+     echo unique key value and record_count is accurate:
+     - If a table is depending on multiple tables, the return value may be
+       notable larger than real value.
+     - If there is no join cache the value should be exact.
+     - If there is a join cache, but no refills calculated or done then
+       the value should be exact.
+     - If there was more join_cache refills than was calculated, the value
+       may be slightly to low.
+     - If the number of refills is equal or less than was calculated the value
+       should be larger than the expected engine read calls. The more refills,
+       the less exact the number will be.
 */
 
-double
-prev_record_reads(const POSITION *positions, uint idx, table_map found_ref)
+static double
+prev_record_reads(const POSITION *position, uint idx, table_map found_ref,
+                  double record_count, double *identical_keys)
 {
-  double found=1.0;
-  const POSITION *pos_end= positions - 1;
-  for (const POSITION *pos= positions + idx - 1; pos != pos_end; pos--)
+  double found= 1.0;
+  const POSITION *pos_end= position - 1;
+  const POSITION *cur_pos= position + idx;
+
+  /* Safety against const tables */
+  if (unlikely(!found_ref))
+    goto end;
+
+  for (const POSITION *pos= cur_pos-1; pos != pos_end; pos--)
   {
-    if (pos->table->table->map & found_ref)
+    if (found_ref & pos->table->table->map)
     {
-      found_ref|= pos->ref_depend_map;
-      /* 
-        For the case of "t1 LEFT JOIN t2 ON ..." where t2 is a const table 
-        with no matching row we will get position[t2].records_read==0. 
-        Actually the size of output is one null-complemented row, therefore 
-        we will use value of 1 whenever we get records_read==0.
-
-        Note
-        - the above case can't occur if inner part of outer join has more 
-          than one table: table with no matches will not be marked as const.
-
-        - Ideally we should add 1 to records_read for every possible null-
-          complemented row. We're not doing it because: 1. it will require
-          non-trivial code and add overhead. 2. The value of records_read
-          is an inprecise estimate and adding 1 (or, in the worst case,
-          #max_nested_outer_joins=64-1) will not make it any more precise.
-      */
-      if (pos->records_read)
+      /* Found a table we depend on */
+      found_ref= ~pos->table->table->map;
+      if (!found_ref)
       {
-        found= COST_MULT(found, pos->records_read);
-        found*= pos->cond_selectivity;
+        /*
+          No more dependencies. We can use the cached values to improve things
+          a bit
+        */
+        if (pos->type == JT_EQ_REF)
+          found= COST_MULT(found, pos->identical_keys);
+        else if (pos->use_join_buffer)
+          found= COST_MULT(found, pos->loops / pos->refills);
       }
-     }
+      break;
+    }
+    if (unlikely(pos->use_join_buffer))
+    {
+      /* Each refill can change the cached key */
+      found/= pos->refills;
+    }
+    else
+    {
+      /*
+        We are not depending on the current table.
+        There are 'records_out' rows with identical rows
+        value for our depending tables.
+      */
+      found= COST_MULT(found, pos->records_out);
+    }
   }
-  return found;
+
+  /*
+    In most case found should <= record_count.
+
+    However if there was a reduction of rows (records_out < 1) before
+    the referencing table then found could be >= record_count.
+    To get resonable numbers, we limit prev_record_read to be between
+    1.0 and record_count as we have to always do at least one read
+    anyway.
+  */
+
+end:
+  if (unlikely(found > record_count))
+    found= record_count;
+  if (unlikely(found <= 1.0))
+    found= 1.0;
+  *identical_keys= found;
+  return record_count / found;
 }
 
 
@@ -11490,7 +13174,14 @@ prev_record_reads(const POSITION *positions, uint idx, table_map found_ref)
 static JOIN_TAB *next_breadth_first_tab(JOIN_TAB *first_top_tab,
                                         uint n_top_tabs_count, JOIN_TAB *tab)
 {
-  n_top_tabs_count += tab->join->aggr_tables;
+  /*
+    tab->join == NULL means that we're performing JOIN::cleanup()
+    after a raised error: on EOM, or on an attempt to create a temporary table
+    with a column of a non allowed data type, such as SYS_REFCURSOR.
+  */
+  DBUG_ASSERT(tab->join || current_thd->is_error());
+  if (tab->join)
+    n_top_tabs_count += tab->join->aggr_tables;
   if (!tab->bush_root_tab)
   {
     /* We're at top level. Get the next top-level tab */
@@ -11544,7 +13235,7 @@ JOIN_TAB *first_explain_order_tab(JOIN* join)
   JOIN_TAB* tab;
   tab= join->join_tab;
   if (!tab)
-    return NULL; /* Can happen when when the tables were optimized away */
+    return NULL; /* Can happen when the tables were optimized away */
   return (tab->bush_children) ? tab->bush_children->start : tab;
 }
 
@@ -11861,8 +13552,7 @@ bool JOIN::get_best_combination()
   */
   aggr_tables= 2;
   DBUG_ASSERT(!tmp_table_param.using_outer_summary_function);
-  if (!(join_tab= (JOIN_TAB*) thd->alloc(sizeof(JOIN_TAB)*
-                                        (top_join_tab_count + aggr_tables))))
+  if (!(join_tab= thd->alloc<JOIN_TAB>(top_join_tab_count + aggr_tables)))
     DBUG_RETURN(TRUE);
 
   if (inject_splitting_cond_for_all_tables_with_split_opt())
@@ -11896,32 +13586,31 @@ bool JOIN::get_best_combination()
       j->table= NULL; //temporary way to tell SJM tables from others.
       j->ref.key = -1;
       j->on_expr_ref= (Item**) &null_ptr;
-      j->keys= key_map(1); /* The unique index is always in 'possible keys' in EXPLAIN */
+      /* The unique index is always in 'possible keys' in EXPLAIN */
+      j->keys= key_map(1);
 
       /*
         2. Proceed with processing SJM nest's join tabs, putting them into the
            sub-order
       */
       SJ_MATERIALIZATION_INFO *sjm= cur_pos->table->emb_sj_nest->sj_mat_info;
-      j->records_read= (sjm->is_sj_scan? sjm->rows : 1);
+      j->records_read= (sjm->is_sj_scan? sjm->rows : 1.0);
+      j->records_init= j->records_out= j->records_read;
       j->records= (ha_rows) j->records_read;
       j->cond_selectivity= 1.0;
-      JOIN_TAB *jt;
-      JOIN_TAB_RANGE *jt_range;
-      if (!(jt= (JOIN_TAB*) thd->alloc(sizeof(JOIN_TAB)*sjm->tables)) ||
-          !(jt_range= new JOIN_TAB_RANGE))
+      j->join_read_time= 0.0; /* Not saved currently */
+      j->join_loops= 0.0;
+      j->bush_children= JOIN_TAB_RANGE::create(thd, sjm->tables);
+      if (!j->bush_children)
         goto error;
-      jt_range->start= jt;
-      jt_range->end= jt + sjm->tables;
-      join_tab_ranges.push_back(jt_range, thd->mem_root);
-      j->bush_children= jt_range;
-      sjm_nest_end= jt + sjm->tables;
+      join_tab_ranges.push_back(j->bush_children, thd->mem_root);
+      sjm_nest_end= j->bush_children->end;
       sjm_nest_root= j;
 
-      j= jt;
+      j= j->bush_children->start;
     }
-    
-    *j= *best_positions[tablenr].table;
+
+    *j= *cur_pos->table;
 
     j->bush_root_tab= sjm_nest_root;
 
@@ -11929,43 +13618,55 @@ bool JOIN::get_best_combination()
     form->reginfo.join_tab=j;
     DBUG_PRINT("info",("type: %d", j->type));
     if (j->type == JT_CONST)
-      goto loop_end;				// Handled in make_join_stat..
+      goto loop_end;                    // Handled in make_join_stat..
 
-    j->loosescan_match_tab= NULL;  //non-nulls will be set later
+    j->loosescan_match_tab= NULL;       //non-nulls will be set later
     j->inside_loosescan_range= FALSE;
     j->ref.key = -1;
     j->ref.key_parts=0;
 
     if (j->type == JT_SYSTEM)
       goto loop_end;
-    if ( !(keyuse= best_positions[tablenr].key))
+
+    if (!(keyuse= cur_pos->key))
     {
-      j->type=JT_ALL;
-      if (best_positions[tablenr].use_join_buffer &&
+      if (cur_pos->type == JT_NEXT)             // Forced index
+      {
+        j->type= JT_NEXT;
+        j->index= cur_pos->forced_index;
+      }
+      else
+        j->type= JT_ALL;
+      if (cur_pos->use_join_buffer &&
           tablenr != const_tables)
 	full_join= 1;
     }
-
-    /*if (best_positions[tablenr].sj_strategy == SJ_OPT_LOOSE_SCAN)
-    {
-      DBUG_ASSERT(!keyuse || keyuse->key ==
-                             best_positions[tablenr].loosescan_picker.loosescan_key);
-      j->index= best_positions[tablenr].loosescan_picker.loosescan_key;
-    }*/
-
     if ((j->type == JT_REF || j->type == JT_EQ_REF) &&
         is_hash_join_key_no(j->ref.key))
       hash_join= TRUE; 
 
-    j->range_rowid_filter_info= best_positions[tablenr].range_rowid_filter_info;
+    j->range_rowid_filter_info=
+      cur_pos->range_rowid_filter_info;
 
-  loop_end:
-    /* 
+    /*
       Save records_read in JOIN_TAB so that select_describe()/etc don't have
       to access join->best_positions[]. 
     */
-    j->records_read= best_positions[tablenr].records_read;
-    j->cond_selectivity= best_positions[tablenr].cond_selectivity;
+    j->records_init= cur_pos->records_init;
+    j->records_read= cur_pos->records_read;
+    j->records_out=  cur_pos->records_out;
+    j->join_read_time= cur_pos->read_time;
+    j->join_loops=     cur_pos->loops;
+
+  loop_end:
+    j->cond_selectivity= cur_pos->cond_selectivity;
+    DBUG_ASSERT(j->cond_selectivity <= 1.0);
+    crash_if_first_double_is_bigger(j->records_out,
+                                    j->records_init *
+                                    (j->range_rowid_filter_info ?
+                                     j->range_rowid_filter_info->selectivity :
+                                     1.0));
+
     map2table[j->table->tablenr]= j;
 
     /* If we've reached the end of sjm nest, switch back to main sequence */
@@ -12066,8 +13767,9 @@ static bool create_hj_key_for_table(JOIN *join, JOIN_TAB *join_tab,
               are_tables_local(join_tab, curr->used_tables))
             break;
         }
-        if (curr == keyuse)
-           key_parts++;
+        if (curr == keyuse &&
+            ++key_parts >= MAX_REF_PARTS)
+          break;
       }
     }
     first_keyuse= FALSE;
@@ -12076,9 +13778,8 @@ static bool create_hj_key_for_table(JOIN *join, JOIN_TAB *join_tab,
   if (!key_parts)
     DBUG_RETURN(TRUE);
   /* This memory is allocated only once for the joined table join_tab */
-  if (!(keyinfo= (KEY *) thd->alloc(sizeof(KEY))) ||
-      !(key_part_info = (KEY_PART_INFO *) thd->alloc(sizeof(KEY_PART_INFO)*
-                                                     key_parts)))
+  if (!(keyinfo= thd->alloc<KEY>(1)) ||
+      !(key_part_info = thd->alloc<KEY_PART_INFO>(key_parts)))
     DBUG_RETURN(TRUE);
   keyinfo->usable_key_parts= keyinfo->user_defined_key_parts = key_parts;
   keyinfo->ext_key_parts= keyinfo->user_defined_key_parts;
@@ -12087,9 +13788,11 @@ static bool create_hj_key_for_table(JOIN *join, JOIN_TAB *join_tab,
   keyinfo->algorithm= HA_KEY_ALG_UNDEF;
   keyinfo->flags= HA_GENERATED_KEY;
   keyinfo->is_statistics_from_stat_tables= FALSE;
+  keyinfo->all_nulls_key_parts= 0;
+  keyinfo->stat_storage_length= 0;
   keyinfo->name.str= "$hj";
   keyinfo->name.length= 3;
-  keyinfo->rec_per_key= (ulong*) thd->calloc(sizeof(ulong)*key_parts);
+  keyinfo->rec_per_key= thd->calloc<ulong>(key_parts);
   if (!keyinfo->rec_per_key)
     DBUG_RETURN(TRUE);
   keyinfo->key_part= key_part_info;
@@ -12118,6 +13821,13 @@ static bool create_hj_key_for_table(JOIN *join, JOIN_TAB *join_tab,
             break;
           }
         }
+      }
+      if (add_key_part &&
+          (uint) (key_part_info - keyinfo->key_part) >= key_parts)
+      {
+        /* Key is full (capped at MAX_REF_PARTS above); not used by ref */
+        keyuse->keypart= NO_KEYPART;
+        add_key_part= FALSE;
       }
       if (add_key_part)
       {
@@ -12230,11 +13940,12 @@ static bool create_ref_for_key(JOIN *join, JOIN_TAB *j,
       }
       keyuse++;
     } while (keyuse->table == table && keyuse->key == key);
+    DBUG_ASSERT(keyparts <= MAX_REF_PARTS);
 
     if (!keyparts && allow_full_scan)
     {
       /* It's a LooseIndexScan strategy scanning whole index */
-      j->type= JT_ALL;
+      j->type= JT_ALL;                // TODO: Check if this should be JT_NEXT
       j->index= key;
       DBUG_RETURN(FALSE);
     }
@@ -12247,11 +13958,10 @@ static bool create_ref_for_key(JOIN *join, JOIN_TAB *j,
   j->ref.key_parts= keyparts;
   j->ref.key_length= length;
   j->ref.key= (int) key;
-  if (!(j->ref.key_buff= (uchar*) thd->calloc(ALIGN_SIZE(length)*2)) ||
-      !(j->ref.key_copy= (store_key**) thd->alloc((sizeof(store_key*) *
-						          (keyparts+1)))) ||
-      !(j->ref.items=(Item**) thd->alloc(sizeof(Item*)*keyparts)) ||
-      !(j->ref.cond_guards= (bool**) thd->alloc(sizeof(uint*)*keyparts)))
+  if (!(j->ref.key_buff= thd->calloc<uchar>(ALIGN_SIZE(length)*2)) ||
+      !(j->ref.key_copy= thd->alloc<store_key*>(keyparts+1)) ||
+      !(j->ref.items= thd->alloc<Item*>(keyparts)) ||
+      !(j->ref.cond_guards= thd->alloc<bool*>(keyparts)))
   {
     DBUG_RETURN(TRUE);
   }
@@ -12308,7 +14018,10 @@ static bool create_ref_for_key(JOIN *join, JOIN_TAB *j,
       Item *real= (keyuse->val)->real_item();
       if (keyuse->null_rejecting && (real->type() == Item::FIELD_ITEM) &&
           ((Item_field*)real)->field->maybe_null())
+      {
+        DBUG_ASSERT(i < MAX_REF_PARTS);
         j->ref.null_rejecting|= (key_part_map)1 << i;
+      }
 
       keyuse_uses_no_tables= keyuse_uses_no_tables && !keyuse->used_tables;
       j->ref.uses_splitting |= (keyuse->validity_ref != NULL);
@@ -12363,16 +14076,14 @@ static bool create_ref_for_key(JOIN *join, JOIN_TAB *j,
     j->table->const_table= 1;
   else if (!((keyparts == keyinfo->user_defined_key_parts &&
               (
-                (key_flags & (HA_NOSAME | HA_NULL_PART_KEY)) == HA_NOSAME ||
-                /* Unique key and all keyparts are NULL rejecting */
-                ((key_flags & HA_NOSAME) && keyparts == not_null_keyparts)
-              )) ||
-              /* true only for extended keys */
-              (keyparts > keyinfo->user_defined_key_parts &&
-               MY_TEST(key_flags & HA_EXT_NOSAME) &&
-               keyparts == keyinfo->ext_key_parts)
-            ) ||
-            null_ref_key)
+               (key_flags & (HA_NOSAME | HA_NULL_PART_KEY)) == HA_NOSAME ||
+               /* Unique key and all keyparts are NULL rejecting */
+               ((key_flags & HA_NOSAME) && keyparts == not_null_keyparts)
+               )) ||
+             /* true only for extended keys */
+             (MY_TEST(key_flags & HA_EXT_NOSAME) &&
+              keyparts == keyinfo->ext_key_parts) ) ||
+           null_ref_key)
   {
     /* Must read with repeat */
     j->type= null_ref_key ? JT_REF_OR_NULL : JT_REF;
@@ -12477,7 +14188,7 @@ inline void add_cond_and_fix(THD *thd, Item **e1, Item *e2)
       We look through equalities chosen to perform ref/eq_ref access,
       pick equalities that have form "tbl.part_of_key = othertbl.field"
       (where othertbl is a non-const table and othertbl.field may be NULL)
-      and add them to conditions on correspoding tables (othertbl in this
+      and add them to conditions on corresponding tables (othertbl in this
       example).
 
       Exception from that is the case when referred_tab->join != join.
@@ -12504,11 +14215,11 @@ inline void add_cond_and_fix(THD *thd, Item **e1, Item *e2)
       
     Implementation overview
       1. update_ref_and_keys() accumulates info about null-rejecting
-         predicates in in KEY_FIELD::null_rejecting
+         predicates in KEY_FIELD::null_rejecting
       1.1 add_key_part saves these to KEYUSE.
       2. create_ref_for_key copies them to TABLE_REF.
       3. add_not_null_conds adds "x IS NOT NULL" to join_tab->select_cond of
-         appropiate JOIN_TAB members.
+         appropriate JOIN_TAB members.
 */
 
 static void add_not_null_conds(JOIN *join)
@@ -12525,6 +14236,7 @@ static void add_not_null_conds(JOIN *join)
     {
       for (uint keypart= 0; keypart < tab->ref.key_parts; keypart++)
       {
+        DBUG_ASSERT(keypart < MAX_REF_PARTS);
         if (tab->ref.null_rejecting & ((key_part_map)1 << keypart))
         {
           Item *item= tab->ref.items[keypart];
@@ -12729,7 +14441,10 @@ make_outerjoin_info(JOIN *join)
     {
       if (embedding->is_active_sjm())
       {
-        /* We're trying to walk out of an SJ-Materialization nest. Don't do this.  */
+        /*
+          We're trying to walk out of an SJ-Materialization nest.
+          Don't do this.
+        */
         break;
       }
       /* Ignore sj-nests: */
@@ -12831,6 +14546,26 @@ bool build_tmp_join_prefix_cond(JOIN *join, JOIN_TAB *last_tab, Item **ret)
 }
 
 
+/*
+  Find the last top level table in the join order that is neither
+  const nor a materialized semijoin nest.  Return its index in
+  join->join_tab, or a value below join->const_tables when no such
+  table exists.
+*/
+
+static uint
+get_last_top_base_tab_idx(const JOIN *join)
+{
+  uint i;
+  for (i= join->top_join_tab_count - 1; i >= join->const_tables; i--)
+  {
+    if (!join->join_tab[i].bush_children)
+      break;
+  }
+  return i;
+}
+
+
 static bool
 make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
 {
@@ -12838,8 +14573,16 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
   DBUG_ENTER("make_join_select");
   if (select)
   {
+    Json_writer_object trace_wrapper(thd);
+    Json_writer_object trace_conditions(thd, "attaching_conditions_to_tables");
+    Json_writer_array trace_attached_comp(thd,
+                                          "attached_conditions_computation");
     add_not_null_conds(join);
     table_map used_tables;
+
+    /* Step #1 and Step #2 both decide from this index. */
+    const uint last_top_base_tab_idx= get_last_top_base_tab_idx(join);
+
     /*
       Step #1: Extract constant condition
        - Extract and check the constant part of the WHERE 
@@ -12878,13 +14621,9 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
         {
           Json_writer_object trace_const_cond(thd);
           trace_const_cond.add("condition_on_constant_tables", const_cond);
-          if (const_cond->is_expensive())
+          if (const_cond->can_eval_in_optimize())
           {
-            trace_const_cond.add("evaluated", "false")
-                            .add("cause", "expensive cond");
-          }
-          else
-          {
+
             bool const_cond_result;
             {
               Json_writer_array a(thd, "computing_condition");
@@ -12893,45 +14632,55 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
             if (!const_cond_result)
             {
               DBUG_PRINT("info",("Found impossible WHERE condition"));
-              trace_const_cond.add("evaluated", "true")
-                              .add("found", "impossible where");
+              if (unlikely(trace_const_cond.trace_started()))
+                trace_const_cond.
+                  add("evalualted", "true").
+                  add("found", "impossible where");
               join->exec_const_cond= NULL;
               DBUG_RETURN(1);
             }
           }
+          else
+          {
+            trace_const_cond.add("evaluated", "false")
+                            .add("cause", "expensive cond");
+          }
           join->exec_const_cond= const_cond;
         }
 
-        if (join->table_count != join->const_tables)
         {
-          COND *outer_ref_cond= make_cond_for_table(thd, cond,
-                                                    join->const_table_map |
-                                                    OUTER_REF_TABLE_BIT,
-                                                    OUTER_REF_TABLE_BIT,
-                                                    -1, FALSE, FALSE);
-          if (outer_ref_cond)
+          /*
+            Collect the conjuncts that are checked once for each execution
+            of the query, before the join reads a table that is not const.
+            Each refers to at least one pseudo table in pseudo_bits and to
+            no table that is not const.
+
+            A conjunct that refers to a column of an outer query is always
+            collected, because that column has one value for each
+            execution.  rand() takes a new value on each call, and a
+            conjunct that calls it is checked for each row of the last top
+            level table that is neither const nor a materialized semijoin
+            nest.  When no such table exists, the join returns at most one
+            row, and its rand() conjuncts are collected here.
+          */
+          table_map pseudo_bits= OUTER_REF_TABLE_BIT;
+          if (last_top_base_tab_idx < join->const_tables)
+            pseudo_bits= PSEUDO_TABLE_BITS;
+          COND *pseudo_cond= make_cond_for_table(thd, cond,
+                                                 join->const_table_map |
+                                                 pseudo_bits,
+                                                 pseudo_bits,
+                                                 -1, FALSE, FALSE);
+          if (pseudo_cond)
           {
-            add_cond_and_fix(thd, &outer_ref_cond, join->outer_ref_cond);
-            join->outer_ref_cond= outer_ref_cond;
+            add_cond_and_fix(thd, &pseudo_cond, join->outer_ref_cond);
+            move_expensive_args_last(thd, pseudo_cond);
+            join->outer_ref_cond= pseudo_cond;
+
+            Json_writer_object trace(thd);
+            trace.add("outer_ref_cond", pseudo_cond);
           }
-          else if (thd->is_error())
-            DBUG_RETURN(1);
-        }
-        else
-        {
-          COND *pseudo_bits_cond=
-            make_cond_for_table(thd, cond,
-                                join->const_table_map |
-                                PSEUDO_TABLE_BITS,
-                                PSEUDO_TABLE_BITS,
-                                -1, FALSE, FALSE);
-          if (pseudo_bits_cond)
-          {
-            add_cond_and_fix(thd, &pseudo_bits_cond,
-                             join->pseudo_bits_cond);
-            join->pseudo_bits_cond= pseudo_bits_cond;
-          }
-          else if (thd->is_error())
+          if (thd->is_error())
             DBUG_RETURN(1);
         }
       }
@@ -12940,18 +14689,8 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
     /*
       Step #2: Extract WHERE/ON parts
     */
-    Json_writer_object trace_wrapper(thd);
-    Json_writer_object trace_conditions(thd, "attaching_conditions_to_tables");
-    Json_writer_array trace_attached_comp(thd,
-                                        "attached_conditions_computation");
-    uint i;
-    for (i= join->top_join_tab_count - 1; i >= join->const_tables; i--)
-    {
-      if (!join->join_tab[i].bush_children)
-        break;
-    }
-    uint last_top_base_tab_idx= i;
 
+    uint i;
     table_map save_used_tables= 0;
     used_tables=((select->const_tables=join->const_table_map) |
 		 OUTER_REF_TABLE_BIT | RAND_TABLE_BIT);
@@ -12968,14 +14707,12 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
         SELECT * FROM t1 LEFT OUTER JOIN (t2 JOIN t3) ON X
       */
       JOIN_TAB *first_inner_tab= tab->first_inner;
+      COND *tmp;
 
       if (!tab->bush_children)
         current_map= tab->table->map;
       else
         current_map= tab->bush_children->start->emb_sj_nest->sj_inner_tables;
-
-      bool use_quick_range=0;
-      COND *tmp;
 
       /* 
         Tables that are within SJ-Materialization nests cannot have their
@@ -13031,16 +14768,22 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
               make_prev_keypart_map(tab->ref.key_parts))       // (ref-is-const)
       {
         /* Range uses longer key;  Use this instead of ref on key */
-        Json_writer_object ref_to_range(thd);
-        ref_to_range.add("ref_to_range", true);
-        ref_to_range.add("cause", "range uses longer key");
-        tab->type=JT_ALL;
-        use_quick_range=1;
+        if (unlikely(thd->trace_started()))
+        {
+          Json_writer_object ref_to_range(thd);
+          ref_to_range.
+            add("ref_to_range", true).
+            add("cause", "range uses longer key");
+        }
+        tab->type= JT_RANGE;
         tab->use_quick=1;
+        if (is_index_merge(tab->quick->get_type()))
+          tab->clear_range_rowid_filter();
         tab->ref.key= -1;
 	tab->ref.key_parts=0;		// Don't use ref key.
 	join->best_positions[i].records_read= rows2double(tab->quick->records);
-        /* 
+
+        /*
           We will use join cache here : prevent sorting of the first
           table only and sort at the end.
         */
@@ -13092,11 +14835,17 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
           add_cond_and_fix(thd, &tmp, tab->select_cond);
       }
 
+      uint max_jcl= join->max_allowed_join_cache_level;
+      bool is_hash_allowed= join->allowed_join_cache_types &
+                            JOIN_CACHE_HASHED_BIT;
+      bool is_bnlh_enabled= ((max_jcl == 3 || max_jcl == 4) &&
+                              is_hash_allowed) ||
+          hint_table_state(thd, tab->table, BNL_HINT_ENUM, false);
+      bool is_bkah_enabled= (max_jcl > 4 && is_hash_allowed) ||
+          hint_table_state(thd, tab->table, BKA_HINT_ENUM, false);
       is_hj= (tab->type == JT_REF || tab->type == JT_EQ_REF) &&
-             (join->allowed_join_cache_types & JOIN_CACHE_HASHED_BIT) &&
-	     ((join->max_allowed_join_cache_level+1)/2 == 2 ||
-              ((join->max_allowed_join_cache_level+1)/2 > 2 &&
-	       is_hash_join_key_no(tab->ref.key))) &&
+             (is_bnlh_enabled ||
+               (is_bkah_enabled && is_hash_join_key_no(tab->ref.key))) &&
               (!tab->emb_sj_nest ||                     
                join->allowed_semijoin_with_cache) && 
               (!(tab->table->map & join->outer_join) ||
@@ -13104,7 +14853,7 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
 
       if (cond && !tmp && tab->quick)
       {						// Outer join
-        if (tab->type != JT_ALL && !is_hj)
+        if ((tab->type != JT_ALL && tab->type != JT_RANGE) && !is_hj)
         {
           /*
             Don't use the quick method
@@ -13122,7 +14871,7 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
             below to check if we should use 'quick' instead.
           */
           DBUG_PRINT("info", ("Item_int"));
-          tmp= (Item*) &Item_true;
+          tmp= (Item*) Item_true;
         }
 
       }
@@ -13130,7 +14879,8 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
           tab->type == JT_EQ_REF || first_inner_tab)
       {
         DBUG_EXECUTE("where",print_where(tmp, 
-                                         tab->table? tab->table->alias.c_ptr() :"sjm-nest",
+                                         tab->table ?
+                                         tab->table->alias.c_ptr() :"sjm-nest",
                                          QT_ORDINARY););
 	SQL_SELECT *sel= tab->select= ((SQL_SELECT*)
                                        thd->memdup((uchar*) select,
@@ -13209,10 +14959,7 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
 	    sel->quick_keys.clear_all();
 	    sel->needed_reg.clear_all();
             if (is_hj && tab->rowid_filter)
-	    {
-              delete tab->rowid_filter;
-              tab->rowid_filter= 0;
-	    }
+              tab->clear_range_rowid_filter();
 	  }
 	  else
 	  {
@@ -13220,20 +14967,22 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
 	  }
 	  tab->quick=0;
 	}
-	uint ref_key= sel->head? (uint) sel->head->reginfo.join_tab->ref.key+1 : 0;
+	uint ref_key= (sel->head ?
+                       (uint) sel->head->reginfo.join_tab->ref.key+1 :
+                       0);
 	if (i == join->const_tables && ref_key)
 	{
 	  if (!tab->const_keys.is_clear_all() &&
               tab->table->reginfo.impossible_range)
 	    DBUG_RETURN(1);
 	}
-	else if (tab->type == JT_ALL && ! use_quick_range)
+	else if ((tab->type == JT_ALL || tab->type == JT_NEXT))
 	{
 	  if (!tab->const_keys.is_clear_all() &&
 	      tab->table->reginfo.impossible_range)
 	    DBUG_RETURN(1);				// Impossible range
 	  /*
-	    We plan to scan all rows.
+	    We plan to scan all rows either with table or index scan
 	    Check again if we should use an index.
 
             There are two cases:
@@ -13253,7 +15002,8 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
 
 	  if (!tab->table->is_filled_at_execution() &&
               !tab->loosescan_match_tab &&              // (1)
-              ((cond && (!tab->keys.is_subset(tab->const_keys) && i > 0)) ||
+              ((cond && (!tab->keys.is_subset(tab->const_keys) &&
+                         i > join->const_tables)) ||
                (!tab->const_keys.is_clear_all() && i == join->const_tables &&
                 join->unit->lim.get_select_limit() <
                 join->best_positions[i].records_read &&
@@ -13265,7 +15015,20 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
             if (build_tmp_join_prefix_cond(join, tab, &sel->cond))
               return true;
 
-	    /*
+            /*
+              To be removed in 11.0+:
+              Caution: we can reach this point with quick=NULL. Below, we'll
+              use tab->keys and not tab->const_keys like
+              get_quick_record_count() did. If we have constructed a
+              group-min-max quick select, make sure we're able to construct it
+              again
+            */
+            if (sel->quick && sel->quick->get_type() ==
+                QUICK_SELECT_I::QS_TYPE_GROUP_MIN_MAX)
+            {
+              tab->keys.set_bit(sel->quick->index);
+            }
+      /*
               We can't call sel->cond->fix_fields,
               as it will break tab->on_expr if it's AND condition
               (fix_fields currently removes extra AND/OR levels).
@@ -13313,7 +15076,24 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
 
 	    /* Fix for EXPLAIN */
 	    if (sel->quick)
-	      join->best_positions[i].records_read= (double)sel->quick->records;
+            {
+	      join->best_positions[i].records_read=
+                (double) sel->quick->records;
+              set_if_smaller(join->best_positions[i].records_out,
+                             rows2double(sel->head->opt_range_condition_rows));
+            }
+            else
+            {
+              /*
+                sel->head->opt_range_condition_rows may have been
+                updated to a smaller number than before by a call to
+                test_quick_select. This can happen even if the range
+                optimizer decided to not use the range (sel->quick was
+                not set).
+              */
+              set_if_smaller(join->best_positions[i].records_out,
+                             rows2double(sel->head->opt_range_condition_rows));
+            }
 	  }
 	  else
 	  {
@@ -13323,6 +15103,7 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
 	  if (!sel->quick_keys.is_subset(tab->checked_keys) ||
               !sel->needed_reg.is_subset(tab->checked_keys))
 	  {
+            handler *file= tab->table->file;
             /*
               "Range checked for each record" is a "last resort" access method
               that should only be used when the other option is a cross-product
@@ -13338,9 +15119,7 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
 			     (sel->quick_keys.is_clear_all() ||
                               (sel->quick && 
                                sel->quick->read_time > 
-                               tab->table->file->scan_time() + 
-                               tab->table->file->stats.records/TIME_FOR_COMPARE
-                               ))) ?
+                               file->cost(file->ha_scan_and_compare_time(tab->table->file-> stats.records))))) ?
 	      2 : 1;
 	    sel->read_tables= used_tables & ~current_map;
             sel->quick_keys.clear_all();
@@ -13557,6 +15336,20 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
         i++;
     }
 
+    for (tab= first_depth_first_tab(join); tab;
+         tab= next_depth_first_tab(join, tab))
+    {
+      if (tab->select_cond)
+        move_expensive_args_last(thd, tab->select_cond);
+      if (tab->select && tab->select->cond &&
+          tab->select->cond != tab->select_cond)
+        move_expensive_args_last(thd, tab->select->cond);
+      if (tab->on_precond)
+        move_expensive_args_last(thd, tab->on_precond);
+    }
+    if (thd->is_error())
+      DBUG_RETURN(1);
+
     if (unlikely(thd->trace_started()))
     {
       trace_attached_comp.end();
@@ -13570,7 +15363,7 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
         Item *const cond = tab->select_cond;
         Json_writer_object trace_one_table(thd);
         trace_one_table.add_table_name(tab);
-        trace_one_table.add("attached", cond);
+        trace_one_table.add("attached_condition", cond);
       }
     }
   }
@@ -13636,7 +15429,7 @@ bool generate_derived_keys_for_table(KEYUSE *keyuse, uint count, uint keys)
     do
     {
       keyuse->key= table->s->keys;
-      keyuse->keypart_map= (key_part_map) (1 << parts);     
+      keyuse->keypart_map= (key_part_map)1 << parts;
       keyuse++;
       i++;
     } 
@@ -13662,7 +15455,7 @@ bool generate_derived_keys_for_table(KEYUSE *keyuse, uint count, uint keys)
                                (uchar *) &first_keyuse,
                                FALSE))
           return TRUE;
-        table->reginfo.join_tab->keys.set_bit(table->s->keys);
+        table->reginfo.join_tab->keys.set_bit(table->s->keys - 1);
         tab= table->reginfo.join_tab;
         for (uint i=0; i < parts; i++)
           tab->key_dependent|= save_first_keyuse[i].used_tables;
@@ -13686,39 +15479,78 @@ bool generate_derived_keys_for_table(KEYUSE *keyuse, uint count, uint keys)
 }
    
 
+/*
+  Procedure of keys generation for result tables of materialized derived
+  tables/views.
+
+  A key is generated for each equi-join pair {derived_table, some_other_table}.
+  Each generated key consists of fields of derived table used in equi-join.
+  Example:
+
+    SELECT * FROM (SELECT * FROM t1 GROUP BY 1) tt JOIN
+                  t1 ON tt.f1=t1.f3 and tt.f2.=t1.f4;
+  In this case for the derived table tt one key will be generated. It will
+  consist of two parts f1 and f2.
+  Example:
+
+    SELECT * FROM (SELECT * FROM t1 GROUP BY 1) tt JOIN
+                  t1 ON tt.f1=t1.f3 JOIN
+                  t2 ON tt.f2=t2.f4;
+  In this case for the derived table tt two keys will be generated.
+  One key over f1 field, and another key over f2 field.
+  Currently optimizer may choose to use only one such key, thus the second
+  one will be dropped after range optimizer is finished.
+  See also JOIN::drop_unused_derived_keys function.
+  Example:
+
+    SELECT * FROM (SELECT * FROM t1 GROUP BY 1) tt JOIN
+                  t1 ON tt.f1=a_function(t1.f3);
+  In this case for the derived table tt one key will be generated. It will
+  consist of one field - f1.
+*/
+
 static
 bool generate_derived_keys(DYNAMIC_ARRAY *keyuse_array)
 {
-  KEYUSE *keyuse= dynamic_element(keyuse_array, 0, KEYUSE*);
-  uint elements= keyuse_array->elements;
+  KEYUSE *keyuse, *end_keyuse;
+  size_t elements= keyuse_array->elements;
   TABLE *prev_table= 0;
-  for (uint i= 0; i < elements; i++, keyuse++)
+
+  DBUG_ASSERT(elements > 0);
+  /* The last element is an end marker */
+  DBUG_ASSERT(dynamic_element(keyuse_array, elements-1,
+                              KEYUSE*)[0].table == 0);
+
+  for (keyuse= dynamic_element(keyuse_array, 0, KEYUSE*),
+         end_keyuse= keyuse + elements - 1;
+       keyuse < end_keyuse;
+       keyuse++)
   {
-    if (!keyuse->table)
-      break;
+    DBUG_ASSERT(keyuse->table);
+
     KEYUSE *first_table_keyuse= NULL;
     table_map last_used_tables= 0;
     uint count= 0;
     uint keys= 0;
     TABLE_LIST *derived= NULL;
+
     if (keyuse->table != prev_table)
       derived= keyuse->table->pos_in_table_list;
-    while (derived && derived->is_materialized_derived())
+
+    if (!derived->is_materialized_derived())
+      continue;
+
+    for (;;)
     {
       if (keyuse->table != prev_table)
       {
         prev_table= keyuse->table;
         while (keyuse->table == prev_table && keyuse->key != MAX_KEY)
-	{
           keyuse++;
-          i++;
-        }
         if (keyuse->table != prev_table)
 	{
           keyuse--;
-          i--;
-          derived= NULL;
-          continue;
+          break;
         }
         first_table_keyuse= keyuse;
         last_used_tables= keyuse->used_tables;
@@ -13732,14 +15564,12 @@ bool generate_derived_keys(DYNAMIC_ARRAY *keyuse_array)
       }
       count++;
       keyuse++;
-      i++;
       if (keyuse->table != prev_table)
       {
         if (generate_derived_keys_for_table(first_table_keyuse, count, ++keys))
           return TRUE;
         keyuse--;
-        i--;
-	derived= NULL;
+        break;
       }
     }
   }
@@ -13767,43 +15597,42 @@ void JOIN::drop_unused_derived_keys()
   {
     
     TABLE *tmp_tbl= tab->table;
-    if (!tmp_tbl)
+    /*
+      Skip placeholders and already created tables (we cannot change keys
+      for created tables)
+    */
+    if (!tmp_tbl || tmp_tbl->is_created())
       continue;
     if (!tmp_tbl->pos_in_table_list->is_materialized_derived())
       continue;
-    if (tmp_tbl->max_keys > 1 && !tab->is_ref_for_hash_join())
-      tmp_tbl->use_index(tab->ref.key);
-    if (tmp_tbl->s->keys)
+
+    /*
+      tmp_tbl->max_keys is the number of keys pre-allocated in
+      TABLE::alloc_keys().  Can be 0 if alloc_keys() was not called.
+
+      tmp_tbl->s->keys is number of keys defined for the table.
+      Normally 0 or 1 (= unique key)
+    */
+
+    if (likely(tmp_tbl->s->keys) && tab->ref.key >= 0 &&
+        !tab->is_ref_for_hash_join())
     {
-      if (tab->ref.key >= 0 && tab->ref.key < MAX_KEY)
-        tab->ref.key= 0;
-      else
-        tmp_tbl->s->keys= 0;
+      if (tmp_tbl->s->keys > 1)
+      {
+        /* remove all keys except the chosen one and unique keys */
+        tmp_tbl->use_index(tab->ref.key, &tab->keys);
+      }
+      /*
+        We dropped all keys except the chosen one and unique keys.
+        The chosen one is stored as the first key (number 0).
+      */
+      tab->ref.key= 0;
     }
-    tab->keys= (key_map) (tmp_tbl->s->keys ? 1 : 0);
-  }
-}
-
-
-/*
-  Evaluate the bitmap of used tables for items from the select list
-*/
-
-inline void JOIN::eval_select_list_used_tables()
-{
-  select_list_used_tables= 0;
-  Item *item;
-  List_iterator_fast<Item> it(fields_list);
-  while ((item= it++))
-  {
-    select_list_used_tables|= item->used_tables();
-  }
-  Item_outer_ref *ref;
-  List_iterator_fast<Item_outer_ref> ref_it(select_lex->inner_refs_list);
-  while ((ref= ref_it++))
-  {
-    item= ref->outer_ref;
-    select_list_used_tables|= item->used_tables();
+    else if (tmp_tbl->s->keys)
+    {
+      /* The query cannot use keys, remove all non unique keys */
+      tmp_tbl->use_index(-1, &tab->keys);
+    }
   }
 }
 
@@ -13890,6 +15719,7 @@ void set_join_cache_denial(JOIN_TAB *join_tab)
       don't do join buffering for the first table in sjm nest. 
     */
     join_tab[-1].next_select= sub_select;
+    join_tab[-1].cached_pfs_batch_update= join_tab[-1].pfs_batch_update();
     if (join_tab->type == JT_REF && join_tab->is_ref_for_hash_join())
     {
       join_tab->type= JT_ALL;
@@ -14020,7 +15850,7 @@ void revise_cache_usage(JOIN_TAB *join_tab)
                       TRUE  <=> EOF (no action)
 
   DESCRIPTION
-    This function is used by semi-join materialization to capture suquery's
+    This function is used by semi-join materialization to capture subquery's
     resultset and write it into the temptable (that is, materialize it).
 
   NOTE
@@ -14056,11 +15886,13 @@ end_sj_materialize(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
       DBUG_RETURN(NESTED_LOOP_ERROR); /* purecov: inspected */
     if (unlikely((error= table->file->ha_write_tmp_row(table->record[0]))))
     {
+      bool is_duplicate;
       /* create_myisam_from_heap will generate error if needed */
       if (table->file->is_fatal_error(error, HA_CHECK_DUP) &&
           create_internal_tmp_table_from_heap(thd, table,
-                                              sjm->sjm_table_param.start_recinfo, 
-                                              &sjm->sjm_table_param.recinfo, error, 1, NULL))
+                                              sjm->sjm_table_param.start_recinfo,
+                                              &sjm->sjm_table_param.recinfo,
+                                              error, 1, &is_duplicate, NULL))
         DBUG_RETURN(NESTED_LOOP_ERROR); /* purecov: inspected */
     }
   }
@@ -14084,7 +15916,7 @@ end_sj_materialize(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
     has been chosen. If the function decides that a join buffer can be employed
     then it selects the most appropriate join cache object that contains this
     join buffer.
-    The result of the check and the type of the the join buffer to be used
+    The result of the check and the type of the join buffer to be used
     depend on:
       - the access method to access rows of the joined table
       - whether the join table is an inner table of an outer join or semi-join
@@ -14093,11 +15925,13 @@ end_sj_materialize(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
           join_cache_hashed, join_cache_bka,
         are set on or off
       - the join cache level set for the query
-      - the join 'options'.
+      - the join 'options'
+      - combination of optimizer hints (see section "Optimizer hints" below).
 
     In any case join buffer is not used if the number of the joined table is
-    greater than 'no_jbuf_after'. It's also never used if the value of
-    join_cache_level is equal to 0.
+    greater than 'no_jbuf_after'. It's also not used if the value of
+    join_cache_level is equal to 0 and BNL() hint is not specified for
+    the table (see section below).
     If the optimizer switch outer_join_with_cache is off no join buffer is
     used for outer join operations.
     If the optimizer switch semijoin_with_cache is off no join buffer is used
@@ -14107,10 +15941,12 @@ end_sj_materialize(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
     If the optimizer switch join_cache_hashed is off then the optimizer uses
     neither BNLH algorithm, nor BKAH algorithm to perform join operations.
 
-    If the optimizer switch join_cache_bka is off then the optimizer uses
-    neither BKA algorithm, nor BKAH algorithm to perform join operation.
+    If the optimizer switch join_cache_bka is off and BKA() hint is
+    not specified then, the optimizer uses neither BKA algorithm,
+    nor BKAH algorithm to perform join operation.
     The valid settings for join_cache_level lay in the interval 0..8.
-    If it set to 0 no join buffers are used to perform join operations.
+    If it set to 0 and BNL() hint is not specified, no join buffers are used
+    to perform join operations.
     Currently we differentiate between join caches of 8 levels:
       1 : non-incremental join cache used for BNL join algorithm
       2 : incremental join cache used for BNL join algorithm
@@ -14128,14 +15964,18 @@ end_sj_materialize(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
     the following rules are applied.
     If join_cache_level==1|2 then join buffer is used for inner joins, outer
     joins and semi-joins with 'JT_ALL' access method. In this case a
-    JOIN_CACHE_BNL object is employed.
+    JOIN_CACHE_BNL object is employed (unless NO_BNL() hint is specified
+    for the table).
     If join_cache_level==3|4 and then join buffer is used for a join operation
     (inner join, outer join, semi-join) with 'JT_REF'/'JT_EQREF' access method
-    then a JOIN_CACHE_BNLH object is employed. 
+    then a JOIN_CACHE_BNLH object is employed (unless NO_BNL() hint
+    is specified).
     If an index is used to access rows of the joined table and the value of
-    join_cache_level==5|6 then a JOIN_CACHE_BKA object is employed. 
+    join_cache_level==5|6 then a JOIN_CACHE_BKA object is employed (unless
+    NO_BKA() hint is specified).
     If an index is used to access rows of the joined table and the value of
-    join_cache_level==7|8 then a JOIN_CACHE_BKAH object is employed. 
+    join_cache_level==7|8 then a JOIN_CACHE_BKAH object is employed (unless
+    NO_BKA() hint is specified).
     If the value of join_cache_level is odd then creation of a non-linked 
     join cache is forced.
 
@@ -14163,6 +16003,27 @@ end_sj_materialize(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
     The functions changes the value the fields tab->icp_other_tables_ok and
     tab->idx_cond_fact_out to FALSE if the chosen join cache algorithm 
     requires it.
+
+  OPTIMIZER_HINTS
+    The following hints may influence the choice of join buffering:
+    BNL(t1,t2,..):    enables BNL and BNLH buffers for the specified tables
+                      when join_cache_level < 4. It effectively increases
+                      join_cache_level to 4 for given tables.
+    NO_BNL(t1,t2,..): disables BNL/BNLH join buffers, which could have been
+                      chosen for the specified tables otherwise. Does not
+                      prevent employing of BKA/BKAH buffers
+    BKA(t1,t2,..):    enables BKA and BKAH buffers for the specified tables
+                      when join_cache_level < 5 and/or
+                      optimizer switch join_cache_bka=off.
+    NO_BKA(t1,t2,..): disables BKA/BKAH join buffers, which could have been
+                      chosen for the specified tables otherwise. However,
+                      does not prevent employing of BNL/BNLH buffers.
+
+    Optimizer hints do not break the rules of join buffer application, such as
+    a chain of linked buffers or applying buffers to an outer join tables like
+    in the case described in Notes below.
+    If a hint cannot be applied it is either ignored or other tables' join
+    buffering choices are revised to ensure the consistency of buffers chains.
  
   NOTES
     An inner table of a nested outer join or a nested semi-join can be currently
@@ -14211,7 +16072,6 @@ uint check_join_cache_usage(JOIN_TAB *tab,
                             uint table_index,
                             JOIN_TAB *prev_tab)
 {
-  Cost_estimate cost;
   uint flags= 0;
   ha_rows rows= 0;
   uint bufsz= 4096;
@@ -14223,20 +16083,51 @@ uint check_join_cache_usage(JOIN_TAB *tab,
          !(join->allowed_join_cache_types & JOIN_CACHE_INCREMENTAL_BIT);
   bool no_hashed_cache=
          !(join->allowed_join_cache_types & JOIN_CACHE_HASHED_BIT);
-  bool no_bka_cache= 
-         !(join->allowed_join_cache_types & JOIN_CACHE_BKA_BIT);
-
+  bool hint_disables_bnl= !hint_table_state(join->thd, tab->tab_list->table,
+                                            BNL_HINT_ENUM, true);
+  bool no_bka_cache= !hint_table_state(join->thd, tab->tab_list->table,
+          BKA_HINT_ENUM, join->allowed_join_cache_types & JOIN_CACHE_BKA_BIT);
+  bool hint_forces_bnl= hint_table_state(join->thd, tab->tab_list->table,
+                                         BNL_HINT_ENUM, false);
+  bool hint_forces_bka= hint_table_state(join->thd, tab->tab_list->table,
+                                         BKA_HINT_ENUM, false);
   join->return_tab= 0;
 
-  if (tab->no_forced_join_cache)
+  if (tab->no_forced_join_cache || (hint_disables_bnl && no_bka_cache))
     goto no_join_cache;
+
+  // Hints BNL() and BKA() cannot be both specified for a single table
+  DBUG_ASSERT(!(hint_forces_bnl && hint_forces_bka));
+
+  if (cache_level < 4 && hint_forces_bnl)
+  {
+    // BNL() hint present, raise join_cache_level to BNLH-incremental
+    cache_level= 4;
+  }
+  else if (hint_forces_bka && !(cache_level >= 5 && cache_level <= 8))
+  {
+    /*
+      BKA() hint present. If join_cache_level is already set to BKA or BKAH,
+      just ignore the hint. For other join_cache_levels raise the level to
+      maximum possible (BKAH incremental) as there is no such granularity
+      in hints as there is in join cache levels
+    */
+    cache_level= 8;
+  }
 
   /*
     Don't use join cache if @@join_cache_level==0 or this table is the first
     one join suborder (either at top level or inside a bush)
   */
   if (cache_level == 0 || !prev_tab)
-    return 0;
+  {
+    /*
+      We could have cache_level==0 but join cache was forced for some previous
+      table (PT) with a hint. Proceed to cancel join cache for PT if it is not
+      allowed to use join cache for PT without using it for this table.
+    */
+    goto no_join_cache;
+  }
 
   if (force_unlinked_cache && (cache_level%2 == 0))
     cache_level--;
@@ -14288,7 +16179,7 @@ uint check_join_cache_usage(JOIN_TAB *tab,
     The problem is, the temp.table is not filled (actually not even opened
     properly) yet, and this doesn't let us call
     handler->multi_range_read_info(). It is possible to come up with
-    estimates, etc. without acessing the table, but it seems not to worth the
+    estimates, etc. without accessing the table, but it seems not to worth the
     effort now.
   */
   if (tab->table->pos_in_table_list->is_materialized_derived())
@@ -14315,6 +16206,12 @@ uint check_join_cache_usage(JOIN_TAB *tab,
   if (tab->loosescan_match_tab || tab->bush_children)
     goto no_join_cache;
 
+  /*
+    An inner table of an outer join nest must not use join buffering if
+    the first inner table of that outer join nest does not use join buffering
+    or if the tables in the embedding outer join nest do not use join buffering.
+    Also see revise_cache_usage()
+  */
   for (JOIN_TAB *first_inner= tab->first_inner; first_inner;
        first_inner= first_inner->first_upper)
   {
@@ -14349,7 +16246,11 @@ uint check_join_cache_usage(JOIN_TAB *tab,
   prev_cache= prev_tab->cache;
 
   switch (tab->type) {
+  case JT_NEXT:
   case JT_ALL:
+  case JT_RANGE:
+    if (hint_disables_bnl)
+      goto no_join_cache;
     if (cache_level == 1)
       prev_cache= 0;
     if ((tab->cache= new (root) JOIN_CACHE_BNL(join, tab, prev_cache)))
@@ -14367,11 +16268,14 @@ uint check_join_cache_usage(JOIN_TAB *tab,
   case JT_EQ_REF:
     if (cache_level <=2 || (no_hashed_cache && no_bka_cache))
       goto no_join_cache;
+
     if (tab->ref.is_access_triggered())
       goto no_join_cache;
 
     if (!tab->is_ref_for_hash_join() && !no_bka_cache)
     {
+      Cost_estimate cost;
+      cost.reset();
       flags= HA_MRR_NO_NULL_ENDPOINTS | HA_MRR_SINGLE_POINT;
       if (tab->table->covering_keys.is_set(tab->ref.key))
         flags|= HA_MRR_INDEX_ONLY;
@@ -14382,8 +16286,12 @@ uint check_join_cache_usage(JOIN_TAB *tab,
 
     if ((cache_level <=4 && !no_hashed_cache) || no_bka_cache ||
         tab->is_ref_for_hash_join() ||
-	((flags & HA_MRR_NO_ASSOCIATION) && cache_level <=6))
+        ((flags & HA_MRR_NO_ASSOCIATION) && cache_level <=6) ||
+        (hint_forces_bnl && !no_hashed_cache))
     {
+      // Only BNLH cache is applicable for the conditions given
+      if (hint_disables_bnl)
+        goto no_join_cache;
       if (!tab->hash_join_is_possible() ||
           tab->make_scan_filter())
         goto no_join_cache;
@@ -14396,11 +16304,13 @@ uint check_join_cache_usage(JOIN_TAB *tab,
       }
       goto no_join_cache;
     }
-    if (cache_level > 4 && no_bka_cache)
+
+    // Check and apply BKA/BKAH cache if possible
+    if (cache_level < 5 || no_bka_cache)
       goto no_join_cache;
-    
+
     if ((flags & HA_MRR_NO_ASSOCIATION) &&
-	(cache_level <= 6 || no_hashed_cache))
+       (cache_level <= 6 || no_hashed_cache))
       goto no_join_cache;
 
     if ((rows != HA_POS_ERROR) && !(flags & HA_MRR_USE_DEFAULT_IMPL))
@@ -14430,7 +16340,7 @@ uint check_join_cache_usage(JOIN_TAB *tab,
   }
 
 no_join_cache:
-  if (tab->type != JT_ALL && tab->is_ref_for_hash_join())
+  if (tab->type != JT_ALL && tab->type != JT_RANGE && tab->is_ref_for_hash_join())
   {
     tab->type= JT_ALL;
     tab->ref.key_parts= 0;
@@ -14510,7 +16420,9 @@ restart:
     case JT_EQ_REF:
     case JT_REF:
     case JT_REF_OR_NULL:
+    case JT_NEXT:
     case JT_ALL:
+    case JT_RANGE:
       tab->used_join_cache_level= check_join_cache_usage(tab, options,
                                                          no_jbuf_after,
                                                          idx,
@@ -14545,7 +16457,7 @@ restart:
   to re-check the same single-table condition for each joined record.
 
   This method removes from JOIN_TAB::select_cond and JOIN_TAB::select::cond
-  all top-level conjuncts that also appear in in JOIN_TAB::cache_select::cond.
+  all top-level conjuncts that also appear in JOIN_TAB::cache_select::cond.
 */
 
 void JOIN_TAB::remove_redundant_bnl_scan_conds()
@@ -14646,6 +16558,9 @@ make_join_readinfo(JOIN *join, ulonglong options, uint no_jbuf_after)
   uint i;
   DBUG_ENTER("make_join_readinfo");
 
+  Json_writer_object  trace_wrapper(join->thd);
+  Json_writer_array   trace_arr(join->thd, "make_join_readinfo");
+
   bool statistics= MY_TEST(!(join->select_options & SELECT_DESCRIBE));
   bool sorted= 1;
 
@@ -14675,18 +16590,21 @@ make_join_readinfo(JOIN *join, ulonglong options, uint no_jbuf_after)
 
     if (tab->bush_root_tab && tab->bush_root_tab->bush_children->start == tab)
       prev_tab= NULL;
-    DBUG_ASSERT(tab->bush_children || tab->table == join->best_positions[i].table->table);
+    DBUG_ASSERT(tab->bush_children ||
+                tab->table == join->best_positions[i].table->table);
 
     tab->partial_join_cardinality= join->best_positions[i].records_read *
-                                   (prev_tab? prev_tab->partial_join_cardinality : 1);
+                                   (prev_tab ?
+                                    prev_tab->partial_join_cardinality : 1);
     if (!tab->bush_children)
       i++;
   }
  
   check_join_cache_usage_for_tables(join, options, no_jbuf_after);
-  
+
   JOIN_TAB *first_tab;
-  for (tab= first_tab= first_linear_tab(join, WITH_BUSH_ROOTS, WITHOUT_CONST_TABLES);
+  for (tab= first_tab= first_linear_tab(join,
+                                        WITH_BUSH_ROOTS, WITHOUT_CONST_TABLES);
        tab; 
        tab= next_linear_tab(join, tab, WITH_BUSH_ROOTS))
   {
@@ -14712,15 +16630,11 @@ make_join_readinfo(JOIN *join, ulonglong options, uint no_jbuf_after)
     */
     if (!(tab->bush_root_tab && 
           tab->bush_root_tab->bush_children->end == tab + 1))
-    {
-      tab->next_select=sub_select;		/* normal select */
-    }
-
+      tab->next_select= sub_select;		/* normal select */
 
     if (tab->loosescan_match_tab)
     {
-      if (!(tab->loosescan_buf= (uchar*)join->thd->alloc(tab->
-                                                         loosescan_key_len)))
+      if (!(tab->loosescan_buf= join->thd->alloc<uchar>(tab->loosescan_key_len)))
         return TRUE; /* purecov: inspected */
       tab->sorted= TRUE;
     }
@@ -14764,13 +16678,44 @@ make_join_readinfo(JOIN *join, ulonglong options, uint no_jbuf_after)
           (!jcl || jcl > 4) && !tab->ref.is_access_triggered())
         push_index_cond(tab, tab->ref.key);
       break;
+    case JT_NEXT:                               // Index scan
+      DBUG_ASSERT(!tab->quick);
+      if (tab->select)
+      {
+        /*
+          select->quick may be set if there was a possible range and
+          it had a higher cost than a table scan.
+        */
+	delete tab->select->quick;
+	tab->select->quick=0;
+      }
+      if (tab->use_quick == 2)
+      {
+        join->thd->set_status_no_good_index_used();
+	tab->read_first_record= join_init_quick_read_record;
+	if (statistics)
+	  join->thd->inc_status_select_range_check();
+      }
+      else
+      {
+        tab->read_first_record= join_read_first;
+        if (statistics)
+        {
+          join->thd->inc_status_select_scan();
+          join->thd->query_plan_flags|= QPLAN_FULL_SCAN;
+        }
+      }
+      break;
     case JT_ALL:
+    case JT_RANGE:
     case JT_HASH:
+    {
+      bool have_quick_select= tab->select && tab->select->quick;
       /*
 	If previous table use cache
         If the incoming data set is already sorted don't use cache.
         Also don't use cache if this is the first table in semi-join
-          materialization nest.
+        materialization nest.
       */
       /* These init changes read_record */
       if (tab->use_quick == 2)
@@ -14803,7 +16748,7 @@ make_join_readinfo(JOIN *join, ulonglong options, uint no_jbuf_after)
 	}
 	else
 	{
-	  if (tab->select && tab->select->quick)
+	  if (have_quick_select)
 	  {
 	    if (statistics)
               join->thd->inc_status_select_full_range_join();
@@ -14820,41 +16765,27 @@ make_join_readinfo(JOIN *join, ulonglong options, uint no_jbuf_after)
 	}
 	if (!table->no_keyread)
 	{
-	  if (!(tab->select && tab->select->quick &&
-          tab->select->quick->index != MAX_KEY && //not index_merge
-          table->covering_keys.is_set(tab->select->quick->index)) &&
-          (!table->covering_keys.is_clear_all() &&
-           !(tab->select && tab->select->quick)))
+	  if (!(have_quick_select &&
+                tab->select->quick->index != MAX_KEY && //not index_merge
+                table->covering_keys.is_set(tab->select->quick->index)) &&
+              (!table->covering_keys.is_clear_all() && ! have_quick_select))
 	  {					// Only read index tree
             if (tab->loosescan_match_tab)
               tab->index= tab->loosescan_key;
             else 
-            {
-#ifdef BAD_OPTIMIZATION
-              /*
-                It has turned out that the below change, while speeding things
-                up for disk-bound loads, slows them down for cases when the data
-                is in disk cache (see BUG#35850):
-                See bug #26447: "Using the clustered index for a table scan
-                is always faster than using a secondary index".
-              */
-              if (table->file->pk_is_clustering_key(table->s->primary_key))
-                tab->index= table->s->primary_key;
-              else
-#endif
-                tab->index=find_shortest_key(table, & table->covering_keys);
-            }
+              tab->index= tab->cached_covering_key;
 	    tab->read_first_record= join_read_first;
             /* Read with index_first / index_next */
-	    tab->type= tab->type == JT_ALL ? JT_NEXT : JT_HASH_NEXT;		
+	    tab->type= tab->type == JT_ALL ? JT_NEXT : JT_HASH_NEXT;
 	  }
 	}
-        if (tab->select && tab->select->quick &&
+        if (have_quick_select &&
             tab->select->quick->index != MAX_KEY &&
             !tab->table->covering_keys.is_set(tab->select->quick->index))
           push_index_cond(tab, tab->select->quick->index);
       }
       break;
+    }
     case JT_FT:
       break;
       /* purecov: begin deadcode */
@@ -14866,6 +16797,7 @@ make_join_readinfo(JOIN *join, ulonglong options, uint no_jbuf_after)
       abort();
       /* purecov: end */
     }
+    tab->cached_pfs_batch_update= tab->pfs_batch_update();
 
     DBUG_EXECUTE("where",
                  char buff[256];
@@ -14956,7 +16888,7 @@ bool error_if_full_join(JOIN *join)
   for (JOIN_TAB *tab=first_top_level_tab(join, WITH_CONST_TABLES); tab;
        tab= next_top_level_tab(join, tab))
   {
-    if (tab->type == JT_ALL && (!tab->select || !tab->select->quick))
+    if ((tab->type == JT_ALL || tab->type == JT_NEXT))
     {
       my_message(ER_UPDATE_WITHOUT_KEY_IN_SAFE_MODE,
                  ER_THD(join->thd,
@@ -14969,46 +16901,63 @@ bool error_if_full_join(JOIN *join)
 
 
 /**
-  Build rowid filter.
+   build_range_rowid_filter()
+
+   Build range rowid filter.  This function should only be called if
+   need_to_build_rowid_filter is true
 
   @retval
     0	ok
   @retval
-    1	Error, transaction should be rolled back
+    1	Error, transaction should be rolled back   
 */
 
-bool JOIN_TAB::build_range_rowid_filter_if_needed()
+bool JOIN_TAB::build_range_rowid_filter()
 {
-  bool result= false;
-  if (rowid_filter && !is_rowid_filter_built)
-  {
-    /**
-      The same handler object (table->file) is used to build a filter
-      and to perfom a primary table access (by the main query).
 
-      To estimate the time for filter building tracker should be changed
-      and after building of the filter has been finished it should be
-      switched back to the previos tracker.
-    */
-    Exec_time_tracker *table_tracker= table->file->get_time_tracker();
-    Rowid_filter_tracker *rowid_tracker= rowid_filter->get_tracker();
-    table->file->set_time_tracker(rowid_tracker->get_time_tracker());
-    rowid_tracker->start_tracking(join->thd);
-    Rowid_filter::build_return_code build_rc= rowid_filter->build();
-    if (build_rc == Rowid_filter::SUCCESS)
-      is_rowid_filter_built= true;
-    else
-    {
-      delete rowid_filter;
-      rowid_filter= 0;
-    }
-    rowid_tracker->stop_tracking(join->thd);
-    table->file->set_time_tracker(table_tracker);
-    result= (build_rc == Rowid_filter::FATAL_ERROR);
+  DBUG_ASSERT(need_to_build_rowid_filter && rowid_filter);
+
+  /**
+     The same handler object (table->file) is used to build a filter
+     and to perform a primary table access (by the main query).
+
+     To estimate the time for filter building tracker should be changed
+     and after building of the filter has been finished it should be
+     switched back to the previos tracker.
+  */
+
+  Exec_time_tracker *table_tracker= table->file->get_time_tracker();
+  Rowid_filter_tracker *rowid_tracker= rowid_filter->get_tracker();
+  table->file->set_time_tracker(rowid_tracker->get_time_tracker());
+  rowid_tracker->start_tracking(join->thd);
+  Rowid_filter::build_return_code build_rc= rowid_filter->build();
+  if (build_rc != Rowid_filter::SUCCESS)
+  {
+    /* Failed building rowid filter */
+    clear_range_rowid_filter();
   }
-  return result;
+  need_to_build_rowid_filter= false;
+  rowid_tracker->stop_tracking(join->thd);
+  table->file->set_time_tracker(table_tracker);
+  return (build_rc == Rowid_filter::FATAL_ERROR);
 }
 
+
+
+/*
+  Clear used rowid filter
+
+  Note that rowid_filter is allocated on mem_root and not really freed!
+  Only the rowid data is freed.
+*/
+
+void JOIN_TAB::clear_range_rowid_filter()
+{
+  delete rowid_filter;
+  rowid_filter= 0;
+  need_to_build_rowid_filter= false;
+  range_rowid_filter_info= 0;
+}
 
 /**
   cleanup JOIN_TAB.
@@ -15030,10 +16979,7 @@ void JOIN_TAB::cleanup()
   delete quick;
   quick= 0;
   if (rowid_filter)
-  {
-    delete rowid_filter;
-    rowid_filter= 0;
-  }
+    clear_range_rowid_filter();
   if (cache)
   {
     cache->free();
@@ -15050,6 +16996,8 @@ void JOIN_TAB::cleanup()
     table->file->ha_end_keyread();
     if (type == JT_FT)
       table->file->ha_ft_end();
+    else if (table->hlindex && table->hlindex->context)
+      table->hlindex_read_end();
     else
       table->file->ha_index_or_rnd_end();
     preread_init_done= FALSE;
@@ -15070,7 +17018,7 @@ void JOIN_TAB::cleanup()
         end_read_record(&read_record);
         tmp->jtbm_subselect->cleanup();
         /* 
-          The above call freed the materializedd temptable. Set it to NULL so
+          The above call freed the materialized temptable. Set it to NULL so
           that we don't attempt to touch it if JOIN_TAB::cleanup() is invoked
           multiple times (it may be)
         */
@@ -15079,6 +17027,11 @@ void JOIN_TAB::cleanup()
       table= NULL;
       DBUG_VOID_RETURN;
     }
+    /*if (table->pos_in_table_list && table->pos_in_table_list->derived)
+    {
+      delete table->pos_in_table_list->derived->derived->dt_handler;
+    }*/
+
     /*
       We need to reset this for next select
       (Tested in part_of_refkey)
@@ -15093,56 +17046,149 @@ void JOIN_TAB::cleanup()
 
 /**
   Estimate the time to get rows of the joined table
+
+  Updates found_records, records, cached_covering_key, read_time and
+  cache_scan_and_compare_time
 */
 
-double JOIN_TAB::scan_time()
+void JOIN_TAB::estimate_scan_time()
 {
-  double res;
+  THD *thd= join->thd;
+  handler *file= table->file;
+  double row_copy_cost, copy_cost;
+  ALL_READ_COST * const cost= &cached_scan_and_compare_cost;
+  cost->reset();
+
+  cached_covering_key= MAX_KEY;
   if (table->is_created())
   {
     if (table->is_filled_at_execution())
     {
       get_delayed_table_estimates(table, &records, &read_time,
-                                    &startup_cost);
-      found_records= records;
+                                  &startup_cost);
       table->opt_range_condition_rows= records;
+      table->used_stat_records= records;
+      cost->row_cost.cpu= read_time;
+      row_copy_cost= file->ROW_COPY_COST;
     }
     else
     {
-      found_records= records= table->stat_records();
-      read_time= table->file->scan_time();
+      records= table->stat_records();
       /*
         table->opt_range_condition_rows has already been set to
         table->file->stats.records
       */
+      DBUG_ASSERT(table->opt_range_condition_rows == records);
+
+      if (!table->covering_keys.is_clear_all() && ! table->no_keyread)
+      {
+        cached_covering_key= find_shortest_key(table, &table->covering_keys);
+        cost->index_cost= file->ha_key_scan_time(cached_covering_key, records);
+        read_time= file->cost(cost->index_cost);
+        row_copy_cost= 0;              // Included in ha_key_scan_time
+      }
+      else
+      {
+        cost->row_cost= file->ha_scan_time(records);
+        read_time= file->cost(cost->row_cost);
+        row_copy_cost= 0;              // Included in ha_scan_time
+      }
     }
-    res= read_time;
   }
   else
   {
-    found_records= records=table->stat_records();
-    read_time= found_records ? (double)found_records: 10.0;// TODO:fix this stub
-    res= read_time;
+    bool using_heap= 0;
+    TABLE_SHARE *share= table->s;
+    handler *tmp_file= file;
+    records= table->stat_records();
+
+    if (share->db_type() == heap_hton)
+    {
+      /* Check that the rows will fit into the heap table */
+      ha_rows max_rows;
+      max_rows= (ha_rows) (MY_MIN(thd->variables.tmp_memory_table_size,
+                                  thd->variables.max_heap_table_size) /
+                           MY_ALIGN(share->reclength, sizeof(char*)));
+      if (records <= max_rows)
+      {
+        /* The rows will fit into the heap table */
+        using_heap= 1;
+      }
+      else if (likely((tmp_file= get_new_handler(share, &table->mem_root,
+                                                 TMP_ENGINE_HTON))))
+      {
+        tmp_file->costs= &tmp_table_optimizer_costs;
+      }
+      else
+        tmp_file= file;                         // Fallback for OOM
+    }
+
+    /*
+      The following is same as calling
+      TABLE_SHARE::update_optimizer_costs, but without locks
+    */
+    if (using_heap)
+      memcpy(&share->optimizer_costs, &heap_optimizer_costs,
+             sizeof(heap_optimizer_costs));
+    else
+    {
+      memcpy(&share->optimizer_costs, &tmp_table_optimizer_costs,
+             sizeof(tmp_table_optimizer_costs));
+      /* Set data_file_length in case of Aria tmp table */
+      tmp_file->stats.data_file_length= share->reclength * records;
+    }
+
+    table->s->optimizer_costs_inited=1;
+    /* Add current WHERE and SCAN SETUP cost to tmp file */
+    tmp_file->set_optimizer_costs(thd);
+
+    DBUG_ASSERT(table->opt_range_condition_rows == records);
+    cost->row_cost= tmp_file->ha_scan_time(records);
+    tmp_file->stats.data_file_length= 0;
+    read_time= tmp_file->cost(cost->row_cost);
+    row_copy_cost= table->s->optimizer_costs.row_copy_cost;
+
+    if (file != tmp_file)
+    {
+      delete tmp_file;
+      file->set_optimizer_costs(thd);
+    }
   }
-  return res;
+
+  found_records= records;
+  copy_cost= (records * (row_copy_cost + WHERE_COST_THD(thd)));
+  cached_scan_and_compare_time= read_time + copy_cost;
+  cost->copy_cost+= copy_cost;
+
+  /*
+    Assume we only need to do physical IO once even if we scan the file
+    multiple times.
+  */
+  cost->max_index_blocks= (longlong) ceil(cost->index_cost.io);
+  cost->max_row_blocks=   (longlong) ceil(cost->row_cost.io);
+  DBUG_ASSERT(compare_cost(cached_scan_and_compare_time,
+                           file->cost(cost)));
 }
 
 
 /**
-  Estimate the number of rows that a an access method will read from a table.
+  Estimate the number of rows that an access method will read from a table.
 
-  @todo: why not use JOIN_TAB::found_records
+  @todo: why not use JOIN_TAB::found_records or JOIN_TAB::records_read
 */
 
-ha_rows JOIN_TAB::get_examined_rows()
+double JOIN_TAB::get_examined_rows()
 {
   double examined_rows;
   const SQL_SELECT *sel= get_sql_select();
 
   if (sel && sel->quick && use_quick != 2)
-    examined_rows= (double)sel->quick->records;
-  else if (type == JT_NEXT || type == JT_ALL ||
-           type == JT_HASH || type ==JT_HASH_NEXT)
+  {
+    examined_rows= (double) sel->quick->records;
+    DBUG_ASSERT(examined_rows == sel->quick->records);
+  }
+  else if (type == JT_NEXT || type == JT_ALL || type == JT_RANGE ||
+           type == JT_HASH || type == JT_HASH_NEXT)
   {
     if (limit)
     {
@@ -15167,11 +17213,11 @@ ha_rows JOIN_TAB::get_examined_rows()
     }
   }
   else
-    examined_rows= records_read;
+    examined_rows= records_init;
 
   if (examined_rows >= (double) HA_ROWS_MAX)
-    return HA_ROWS_MAX;
-  return (ha_rows) examined_rows;
+    return (double) HA_ROWS_MAX;
+  return examined_rows;
 }
 
 
@@ -15181,6 +17227,7 @@ ha_rows JOIN_TAB::get_examined_rows()
 
   TODO: consider moving this together with join_tab_execution_startup
 */
+
 bool JOIN_TAB::preread_init()
 {
   TABLE_LIST *derived= table->pos_in_table_list;
@@ -15223,7 +17270,31 @@ bool JOIN_TAB::preread_init()
 }
 
 
-bool JOIN_TAB::pfs_batch_update(JOIN *join)
+/**
+  pfs_batch_update()
+
+  Check if the used table will do a lot of read calls in a row without
+  any intervening read calls to any other tables.
+
+  @return 0  No
+  @return 1  Yes
+
+  If yes, then the handler will be informed about this with the
+  start_psi_batch_mode() / end_psi_batch_mode() calls
+
+  This is currently used only to speed up performance schema code for
+  multiple reads.
+
+  In the future we may also inform the engine about this.  The engine
+  could use this information to cache the used pages, keep blocks
+  locked in the page cache and similar things to speed up repeated
+  reads.
+
+  The return value of this function is cached in
+  JOIN_TAB::cached_pfs_batch_update
+*/
+
+bool JOIN_TAB::pfs_batch_update()
 {
   /*
     Use PFS batch mode if
@@ -15266,13 +17337,9 @@ bool TABLE_REF::tmp_table_index_lookup_init(THD *thd,
 
   key= 0; /* The only temp table index. */
   key_length= tmp_key->key_length;
-  if (!(key_buff=
-        (uchar*) thd->calloc(ALIGN_SIZE(tmp_key->key_length) * 2)) ||
-      !(key_copy=
-        (store_key**) thd->alloc((sizeof(store_key*) *
-                                  (tmp_key_parts + 1)))) ||
-      !(items=
-        (Item**) thd->alloc(sizeof(Item*) * tmp_key_parts)))
+  if (!(key_buff= thd->calloc<uchar>(ALIGN_SIZE(tmp_key->key_length) * 2)) ||
+      !(key_copy= thd->alloc<store_key*>(tmp_key_parts + 1)) ||
+      !(items= thd->alloc<Item*>(tmp_key_parts)))
     DBUG_RETURN(TRUE);
 
   key_buff2= key_buff + ALIGN_SIZE(tmp_key->key_length);
@@ -15333,7 +17400,7 @@ bool TABLE_REF::is_access_triggered()
 
     For a join that is resolved using a temporary table, the first sweep is
     performed against actual tables and an intermediate result is inserted
-    into the temprorary table.
+    into the temporary table.
     The last sweep is performed against the temporary table. Therefore,
     the base tables and associated buffers used to fill the temporary table
     are no longer needed, and this function is called to free them.
@@ -15450,14 +17517,6 @@ void JOIN::cleanup(bool full)
   if (full)
     have_query_plan= QEP_DELETED;
 
-  if (original_join_tab)
-  {
-    /* Free the original optimized join created for the group_by_handler */
-    join_tab= original_join_tab;
-    original_join_tab= 0;
-    table_count= original_table_count;
-  }
-
   if (join_tab)
   {
     JOIN_TAB *tab;
@@ -15553,34 +17612,34 @@ void JOIN::cleanup(bool full)
         }
       }
     }
-    free_pushdown_handlers(*join_list);
+    free_derived_pushdown_handlers(*join_list);
   }
   /* Restore ref array to original state */
   if (current_ref_ptrs != items0)
   {
     set_items_ref_array(items0);
-    set_group_rpa= false;
   }
   DBUG_VOID_RETURN;
 }
 
 /**
-  Clean up all derived pushdown handlers in this join.
+  Clean up all derived pushdown handlers in this join list.
 
   @detail
     Note that dt_handler is picked at the prepare stage (as opposed
     to optimization stage where one could expect this).
     Because of that, we have to do cleanups in this function that is called
-    from JOIN::cleanup() and not in JOIN_TAB::cleanup.
+    from JOIN::cleanup() and SELECT_LEX::cleanup() (for statements that fail
+    before a JOIN is created) and not in JOIN_TAB::cleanup.
  */
-void JOIN::free_pushdown_handlers(List<TABLE_LIST>& join_list)
+void free_derived_pushdown_handlers(List<TABLE_LIST>& join_list)
 {
   List_iterator<TABLE_LIST> li(join_list);
   TABLE_LIST *table_ref;
   while ((table_ref= li++))
   {
     if (table_ref->nested_join)
-      free_pushdown_handlers(table_ref->nested_join->join_list);
+      free_derived_pushdown_handlers(table_ref->nested_join->join_list);
     if (table_ref->pushdown_derived)
     {
       delete table_ref->pushdown_derived;
@@ -15595,7 +17654,7 @@ void JOIN::free_pushdown_handlers(List<TABLE_LIST>& join_list)
   Remove the following expressions from ORDER BY and GROUP BY:
   Constant expressions @n
   Expression that only uses tables that are of type EQ_REF and the reference
-  is in the ORDER list or if all refereed tables are of the above type.
+  is in the ORDER list or if all referred tables are of the above type.
 
   In the following, the X field can be removed:
   @code
@@ -16072,8 +18131,11 @@ return_zero_rows(JOIN *join, select_result *result, List<TABLE_LIST> *tables,
   /* Update results for FOUND_ROWS */
   if (!join->send_row_on_empty_set())
   {
-    join->thd->set_examined_row_count(0);
     join->thd->limit_found_rows= 0;
+  }
+  else
+  {
+    join->thd->limit_found_rows= send_row ? 1 : 0;
   }
 
   if (!(result->send_result_set_metadata(*fields,
@@ -16088,7 +18150,7 @@ return_zero_rows(JOIN *join, select_result *result, List<TABLE_LIST> *tables,
   /*
     JOIN::join_free() must be called after the virtual method
     select::send_result_set_metadata() returned control since
-    implementation of this method could use data strutcures
+    implementation of this method could use data structures
     that are released by the method JOIN::join_free().
   */
   join->join_free();
@@ -16261,7 +18323,7 @@ finish:
     the Field::eq_def method) are placed to the same multiple equalities.
     Because of this some equality predicates are not eliminated and
     can be used in the constant propagation procedure.
-    We could weeken the equlity test as soon as at least one of the 
+    We could weaken the equality test as soon as at least one of the
     equal fields is to be equal to a constant. It would require a 
     more complicated implementation: we would have to store, in
     general case, its own constant for each fields from the multiple
@@ -16273,8 +18335,8 @@ finish:
     The implementation does not follow exactly the above rules to
     build a new multiple equality for the equality predicate.
     If it processes the equality of the form field1=field2, it
-    looks for multiple equalities me1 containig field1 and me2 containing
-    field2. If only one of them is found the fuction expands it with
+    looks for multiple equalities me1 containing field1 and me2 containing
+    field2. If only one of them is found the function expands it with
     the lacking field. If multiple equalities for both fields are
     found they are merged. If both searches fail a new multiple equality
     containing just field1 and field2 is added to the existing
@@ -16714,7 +18776,7 @@ bool Item_func_eq::check_equality(THD *thd, COND_EQUAL *cond_equal,
     will be replaced by (=(t1.a,t2.b,t3.c,t4.d) AND t2.b>5)
 
     The function performs the substitution in a recursive descent by
-    the condtion tree, passing to the next AND level a chain of multiple
+    the condition tree, passing to the next AND level a chain of multiple
     equality predicates which have been built at the upper levels.
     The Item_equal items built at the level are attached to other
     non-equality conjucts as a sublist. The pointer to the inherited
@@ -16782,7 +18844,7 @@ COND *Item_cond_and::build_equal_items(THD *thd,
   if (!cond_args->elements && 
       !cond_equal.current_level.elements && 
       !eq_list.elements)
-    return (Item*) &Item_true;
+    return (Item*) Item_true;
 
   List_iterator_fast<Item_equal> it(cond_equal.current_level);
   while ((item_equal= it++))
@@ -16880,7 +18942,7 @@ COND *Item_func_eq::build_equal_items(THD *thd,
     E.g. in the following where condition
     WHERE a=5 AND (b=5 or a=c)
     (b=5) and (a=c) are standalone equalities.
-    In general we can't leave alone standalone eqalities:
+    In general we can't leave alone standalone equalities:
     for WHERE a=b AND c=d AND (b=c OR d=5)
     b=c is replaced by =(a,b,c,d).  
    */
@@ -16889,7 +18951,7 @@ COND *Item_func_eq::build_equal_items(THD *thd,
     Item_equal *item_equal;
     int n= cond_equal.current_level.elements + eq_list.elements;
     if (n == 0)
-      return (Item*) &Item_true;
+      return (Item*) Item_true;
     else if (n == 1)
     {
       if ((item_equal= cond_equal.current_level.pop()))
@@ -16921,7 +18983,7 @@ COND *Item_func_eq::build_equal_items(THD *thd,
       List_iterator_fast<Item_equal> it(cond_equal.current_level);
       while ((item_equal= it++))
       {
-        if (item_equal->fix_length_and_dec())
+        if (item_equal->fix_length_and_dec(thd))
           return NULL;
         item_equal->update_used_tables();
         set_if_bigger(thd->lex->current_select->max_equal_elems,
@@ -17080,7 +19142,7 @@ static COND *build_equal_items(JOIN *join, COND *cond,
         table->on_expr= build_equal_items(join, table->on_expr, inherited,
                                           nested_join_list, ignore_on_conds,
                                           &table->cond_equal);
-        if (unlikely(join->thd->trace_started()))
+        if (unlikely(thd->trace_started()))
         {
           const char *table_name;
           if (table->nested_join)
@@ -17262,7 +19324,7 @@ static TABLE_LIST* embedding_sjm(Item *item)
     If cond is equal to 0, then not more then one equality is generated
     and a pointer to it is returned as the result of the function.
     
-    Equality substutution and semi-join materialization nests:
+    Equality substitution and semi-join materialization nests:
 
        In case join order looks like this:
 
@@ -17277,7 +19339,7 @@ static TABLE_LIST* embedding_sjm(Item *item)
         outer_tbl1.col.
 
         Item_equal::get_first() also takes similar measures for dealing with
-        equality substitution in presense of SJM nests.
+        equality substitution in presence of SJM nests.
 
     Grep for EqualityPropagationAndSjmNests for a more verbose description.
 
@@ -17293,7 +19355,7 @@ Item *eliminate_item_equal(THD *thd, COND *cond, COND_EQUAL *upper_levels,
   List<Item> eq_list;
   Item_func_eq *eq_item= 0;
   if (((Item *) item_equal)->const_item() && !item_equal->val_bool())
-    return (Item*) &Item_false;
+    return (Item*) Item_false;
   Item *item_const= item_equal->get_const();
   Item_equal_fields_iterator it(*item_equal);
   Item *head;
@@ -17438,7 +19500,7 @@ Item *eliminate_item_equal(THD *thd, COND *cond, COND_EQUAL *upper_levels,
   switch (eq_list.elements)
   {
   case 0:
-    res= cond ? cond : (Item*) &Item_true;
+    res= cond ? cond : (Item*) Item_true;
     break;
   case 1:
     if (!cond || cond->is_bool_literal())
@@ -17508,7 +19570,7 @@ Item *eliminate_item_equal(THD *thd, COND *cond, COND_EQUAL *upper_levels,
        We're doing substitution for an Item which will be evaluated in the 
        context of a particular item. For example, if the optimizer does a 
        ref access on "tbl1.key= expr" then
-        = equality substitution will be perfomed on 'expr'
+        = equality substitution will be performed on 'expr'
         = it is known in advance that 'expr' will be evaluated when 
           table t1 is accessed.
        Note that in this kind of substution we never have to replace Item_equal
@@ -17522,7 +19584,7 @@ Item *eliminate_item_equal(THD *thd, COND *cond, COND_EQUAL *upper_levels,
     2. context_tab == NO_PARTICULAR_TAB
        We're doing substitution in WHERE/ON condition, which is not yet 
        attached to any particular join_tab. We will use information about the
-       chosen join order to make "optimal" substitions, i.e. those that allow
+       chosen join order to make "optimal" substitutions, i.e. those that allow
        to apply filtering as soon as possible. See eliminate_item_equal() and 
        Item_equal::get_first() for details.
 
@@ -17692,9 +19754,9 @@ static void update_const_equal_items(THD *thd, COND *cond, JOIN_TAB *tab,
     Item *item;
     while ((item= li++))
       update_const_equal_items(thd, item, tab,
-                               (((Item_cond*) cond)->top_level() &&
-                                ((Item_cond*) cond)->functype() ==
-                                Item_func::COND_AND_FUNC));
+                               cond->is_top_level_item() &&
+                               ((Item_cond*) cond)->functype() ==
+                               Item_func::COND_AND_FUNC);
   }
   else if (cond->type() == Item::FUNC_ITEM && 
            ((Item_func*) cond)->functype() == Item_func::MULT_EQUAL_FUNC)
@@ -17939,7 +20001,7 @@ propagate_cond_constants(THD *thd, I_List<COND_CMP> *save_list,
     to check whether the query contains  invalid cross-references.
     The forth attribute is an auxiliary one and is used to calculate
     dep_tables.
-    As the attribute dep_tables qualifies possibles orders of tables in the
+    As the attribute dep_tables qualifies possible orders of tables in the
     execution plan, the dependencies required by the straight join
     modifiers are reflected in this attribute as well.
     The function also removes all braces that can be removed from the join
@@ -18181,7 +20243,31 @@ simplify_joins(JOIN *join, List<TABLE_LIST> *join_list, COND *conds, bool top,
         prev_table->dep_tables|= used_tables;
       if (prev_table->on_expr)
       {
-        prev_table->dep_tables|= table->on_expr_dep_tables;
+        /* If the ON expression is still there, it's an outer join */
+        DBUG_ASSERT(prev_table->outer_join);
+
+        /*
+          Ok, we have "... table LEFT JOIN prev_table ON ... ". The old
+          optimizer would make prev_table dependent on all tables needed by
+          "table". For example, in the query:
+
+            SELECT *
+            FROM
+              t1
+              LEFT JOIN t2 ON t2.col1=t1.col1
+              LEFT JOIN t3 ON t3.col2=t1.col2
+
+          table t3 would be made also dependent on {t1, t2}.
+
+          Now, we removed the dependency. table t3 is already marked to depend
+          on the tables it has LEFT JOIN operation with and on tables that it
+          uses in the ON expression.
+        */
+        if (!optimizer_flag(join->thd, OPTIMIZER_SWITCH_REORDER_OUTER_JOINS))
+        {
+          /* Old behavior: mark the table as dependent on all previous */
+          prev_table->dep_tables|= table->on_expr_dep_tables;
+        }
         table_map prev_used_tables= prev_table->nested_join ?
 	                            prev_table->nested_join->used_tables :
 	                            prev_table->get_map();
@@ -18195,11 +20281,59 @@ simplify_joins(JOIN *join, List<TABLE_LIST> *join_list, COND *conds, bool top,
           prevents update of inner table dependences.
           For example it might happen if RAND() function
           is used in JOIN ON clause.
-	*/  
-        if (!((prev_table->on_expr->used_tables() &
-               ~(OUTER_REF_TABLE_BIT | RAND_TABLE_BIT)) &
-              ~prev_used_tables))
+	*/
+        table_map prev_on_expr_deps= prev_table->on_expr->used_tables() &
+                                     ~(OUTER_REF_TABLE_BIT | RAND_TABLE_BIT);
+        prev_on_expr_deps&= ~prev_used_tables;
+
+        if (!prev_on_expr_deps)
           prev_table->dep_tables|= used_tables;
+        else
+        {
+          /*
+            Another possible case is when prev_on_expr_deps!=0 but it depends
+            on a table outside this join nest. SQL name resolution don't allow
+            this but it is possible when LEFT JOIN is inside a subquery which
+            is converted into a semi-join nest, Example:
+
+              t1 SEMI JOIN (
+                t2
+                LEFT JOIN (t3 LEFT JOIN t4 ON t4.col=t1.col) ON expr
+              ) ON ...
+
+            here, we would have prev_table=t4, table=t3.  The condition
+            "ON t4.col=t1.col" depends on tables {t1, t4}. To make sure the
+            optimizer puts t3 before t4 we need to make sure t4.dep_tables
+            includes t3.
+          */
+
+          DBUG_ASSERT(table->embedding == prev_table->embedding);
+          if (table->embedding)
+          {
+            /*
+              Find what are the "peers" of "table" in the join nest. Normally,
+              it is table->embedding->nested_join->used_tables, but here we are
+              in the process of recomputing that value.
+              So, we walk the join list and collect the bitmap of peers:
+            */
+            table_map peers= 0;
+            List_iterator_fast<TABLE_LIST> li(*join_list);
+            TABLE_LIST *peer;
+            while ((peer= li++))
+            {
+              table_map curmap= peer->nested_join
+                                    ? peer->nested_join->used_tables
+                                    : peer->get_map();
+              peers|= curmap;
+            }
+            /*
+              If prev_table doesn't depend on any of its peers, add a
+              dependency on nearest peer, that is, on 'table'.
+            */
+            if (!(prev_on_expr_deps & peers))
+              prev_table->dep_tables|= used_tables;
+          }
+        }
       }
     }
     prev_table= table;
@@ -18474,25 +20608,29 @@ static bool check_interleaving_with_nj(JOIN_TAB *next_tab)
     Do update counters for "pairs of brackets" that we've left (marked as
     X,Y,Z in the above picture)
   */
-  for (;next_emb && next_emb != join->emb_sjm_nest; next_emb= next_emb->embedding)
+  for (;next_emb && next_emb != join->emb_sjm_nest;
+       next_emb= next_emb->embedding)
   {
     if (!next_emb->sj_on_expr)
     {
       next_emb->nested_join->counter++;
+      DBUG_ASSERT(next_emb->nested_join->counter <= next_emb->nested_join->n_tables);
       if (next_emb->nested_join->counter == 1)
       {
-        /* 
+        /*
           next_emb is the first table inside a nested join we've "entered". In
-          the picture above, we're looking at the 'X' bracket. Don't exit yet as
-          X bracket might have Y pair bracket.
+          the picture above, we're looking at the 'X' bracket. Don't exit yet
+          as X bracket might have Y pair bracket.
         */
         join->cur_embedding_map |= next_emb->nested_join->nj_map;
       }
       
+      DBUG_ASSERT(next_emb->nested_join->n_tables >=
+                  next_emb->nested_join->counter);
+
       if (next_emb->nested_join->n_tables !=
           next_emb->nested_join->counter)
         break;
-
       /*
         We're currently at Y or Z-bracket as depicted in the above picture.
         Mark that we've left it and continue walking up the brackets hierarchy.
@@ -18582,6 +20720,116 @@ static void restore_prev_nj_state(JOIN_TAB *last)
 }
 
 
+/*
+  Compute allowed_top_level_tables - a bitmap of tables one can put into the
+  join order if the last table in the join prefix is not inside any outer
+  join nest.
+
+  NESTED_JOIN::direct_children_map - a bitmap of tables ... if the last
+  table in the join prefix is inside the join nest.
+
+  Note: it looks like a sensible way to do this is a top-down descent on
+  JOIN::join_list, but apparently that list is missing I_S tables.
+  e.g. for SHOW TABLES WHERE col IN (SELECT ...) it will just have a
+  semi-join nest.
+*/
+
+void JOIN::calc_allowed_top_level_tables(SELECT_LEX *lex)
+{
+  TABLE_LIST *tl;
+  List_iterator<TABLE_LIST> ti(lex->leaf_tables);
+  DBUG_ENTER("JOIN::calc_allowed_top_level_tables");
+  DBUG_ASSERT(allowed_top_level_tables == 0);   // Should only be called once
+
+  while ((tl= ti++))
+  {
+    table_map map;
+    TABLE_LIST *embedding= tl->embedding;
+
+    if (tl->table)
+      map= tl->table->map;
+    else
+    {
+      DBUG_ASSERT(tl->jtbm_subselect);
+      map= table_map(1) << tl->jtbm_table_no;
+    }
+
+    if (!(embedding= tl->embedding))
+    {
+      allowed_top_level_tables |= map;
+      continue;
+    }
+
+    // Walk out of any semi-join nests
+    while (embedding && !embedding->on_expr)
+    {
+      // semi-join nest or an INSERT-INTO view...
+      embedding->nested_join->direct_children_map |= map;
+      embedding= embedding->embedding;
+    }
+
+    // Ok we are in the parent nested outer join nest.
+    if (!embedding)
+    {
+      allowed_top_level_tables |= map;
+      continue;
+    }
+    embedding->nested_join->direct_children_map |= map;
+
+    // Walk to grand-parent join nest.
+    embedding= embedding->embedding;
+
+    // Walk out of any semi-join nests
+    while (embedding && !embedding->on_expr)
+    {
+      DBUG_ASSERT(embedding->sj_on_expr);
+      embedding->nested_join->direct_children_map |= map;
+      embedding= embedding->embedding;
+    }
+
+    if (embedding)
+    {
+      DBUG_ASSERT(embedding->on_expr);          // Impossible, see above
+      embedding->nested_join->direct_children_map |= map;
+    }
+    else
+      allowed_top_level_tables |= map;
+  }
+  DBUG_VOID_RETURN;
+}
+
+
+/*
+  Get the tables that one is allowed to have as the next table in the
+  current plan
+*/
+
+table_map JOIN::get_allowed_nj_tables(uint idx)
+{
+  TABLE_LIST *last_emb;
+  if (idx > const_tables &&
+      (last_emb= positions[idx-1].table->table->pos_in_table_list->embedding))
+  {
+    for (;last_emb && last_emb != emb_sjm_nest;
+         last_emb= last_emb->embedding)
+    {
+      if (!last_emb->sj_on_expr)
+      {
+        NESTED_JOIN *nest= last_emb->nested_join;
+        if (!nest->is_fully_covered())
+        {
+          // Return tables that are direct members of this join nest
+          return nest->direct_children_map;
+        }
+      }
+    }
+  }
+  // Return bitmap of tables not in any join nest
+  if (emb_sjm_nest)
+    return emb_sjm_nest->nested_join->direct_children_map;
+  return allowed_top_level_tables;
+}
+
 
 /*
   Change access methods not to use join buffering and adjust costs accordingly
@@ -18596,7 +20844,7 @@ static void restore_prev_nj_state(JOIN_TAB *last)
       first_alt               TRUE <=> Use the LooseScan plan for the first_tab
       no_jbuf_before          Don't allow to use join buffering before this
                               table
-      reopt_rec_count     OUT New output record count
+      outer_rec_count     OUT New output record count
       reopt_cost          OUT New join prefix cost
 
   DESCRIPTION
@@ -18624,7 +20872,7 @@ void optimize_wo_join_buffering(JOIN *join, uint first_tab, uint last_tab,
 
   if (first_tab > join->const_tables)
   {
-    cost=      join->positions[first_tab - 1].prefix_cost.total_cost();
+    cost=      join->positions[first_tab - 1].prefix_cost;
     rec_count= join->positions[first_tab - 1].prefix_record_count;
   }
   else
@@ -18651,6 +20899,8 @@ void optimize_wo_join_buffering(JOIN *join, uint first_tab, uint last_tab,
   table_map save_cur_sj_inner_tables= join->cur_sj_inner_tables;
   join->cur_sj_inner_tables= 0;
 
+  double inner_fanout= 1.0;
+
   for (i= first_tab; i <= last_tab; i++)
   {
     JOIN_TAB *rs= join->positions[i].table;
@@ -18663,37 +20913,58 @@ void optimize_wo_join_buffering(JOIN *join, uint first_tab, uint last_tab,
                        join->positions, i,
                        TRUE, rec_count,
                        &pos, &loose_scan_pos);
+      if ((i == first_tab && first_alt))
+        pos= loose_scan_pos;
     }
     else 
       pos= join->positions[i];
 
-    if ((i == first_tab && first_alt))
-      pos= loose_scan_pos;
-
     reopt_remaining_tables &= ~rs->table->map;
-    rec_count= COST_MULT(rec_count, pos.records_read);
     cost= COST_ADD(cost, pos.read_time);
-    cost= COST_ADD(cost, rec_count / TIME_FOR_COMPARE);
-    //TODO: take into account join condition selectivity here
-    double pushdown_cond_selectivity= 1.0;
-    table_map real_table_bit= rs->table->map;
-    if (join->thd->variables.optimizer_use_condition_selectivity > 1)
-    {
-      pushdown_cond_selectivity= table_cond_selectivity(join, i, rs,
-                                                        reopt_remaining_tables &
-                                                        ~real_table_bit);
-    }
-    double partial_join_cardinality= rec_count *
-                                     pushdown_cond_selectivity;
-    join->positions[i].partial_join_cardinality= partial_join_cardinality;
-    (*outer_rec_count) *= pushdown_cond_selectivity;
-    if (!rs->emb_sj_nest)
-      *outer_rec_count= COST_MULT(*outer_rec_count, pos.records_read);
 
+    double records_out= pos.records_out;
+    /*
+      The (i != last_tab) is here to mimic what
+      best_extension_by_limited_search() does: do not call
+      table_after_join_selectivity() for the join_tab where the semi-join
+      strategy is applied
+    */
+    if (i != last_tab &&
+        join->thd->variables.optimizer_use_condition_selectivity > 1)
+    {
+      table_map real_table_bit= rs->table->map;
+      double __attribute__((unused)) pushdown_cond_selectivity;
+      pushdown_cond_selectivity=
+        table_after_join_selectivity(join, i, rs,
+                                     reopt_remaining_tables &
+                                     ~real_table_bit, &records_out);
+      join->positions[i].partial_join_cardinality= rec_count * pushdown_cond_selectivity;
+    }
+    else
+      join->positions[i].partial_join_cardinality= COST_MULT(rec_count, records_out);
+
+    rec_count= COST_MULT(rec_count, records_out);
+    *outer_rec_count= COST_MULT(*outer_rec_count, records_out);
+
+    if (rs->emb_sj_nest)
+      inner_fanout= COST_MULT(inner_fanout, records_out);
   }
+
+  /* Discount the fanout produced by the subquery */
+  if (inner_fanout > 1.0)
+    *outer_rec_count /= inner_fanout;
+
   join->cur_sj_inner_tables= save_cur_sj_inner_tables;
 
   *reopt_cost= cost;
+  if (rec_count < *outer_rec_count)
+  {
+    /*
+      The tables inside the subquery produce smaller fanout than outer tables.
+      This can happen in edge cases.
+    */
+    *outer_rec_count= rec_count;
+  }
 }
 
 
@@ -18726,8 +20997,11 @@ optimize_cond(JOIN *join, COND *conds,
 
     Json_writer_object trace_wrapper(thd);
     Json_writer_object trace_cond(thd, "condition_processing");
-    trace_cond.add("condition", join->conds == conds ? "WHERE" : "HAVING")
-              .add("original_condition", conds);
+
+    if (unlikely(trace_cond.trace_started()))
+      trace_cond.
+        add("condition", join->conds == conds ? "WHERE" : "HAVING").
+        add("original_condition", conds);
 
     Json_writer_array trace_steps(thd, "steps");
     DBUG_EXECUTE("where", print_where(conds, "original", QT_ORDINARY););
@@ -18735,10 +21009,13 @@ optimize_cond(JOIN *join, COND *conds,
                              ignore_on_conds, cond_equal,
                              MY_TEST(flags & OPT_LINK_EQUAL_FIELDS));
     DBUG_EXECUTE("where",print_where(conds,"after equal_items", QT_ORDINARY););
+
+    if (unlikely(thd->trace_started()))
     {
       Json_writer_object equal_prop_wrapper(thd);
-      equal_prop_wrapper.add("transformation", "equality_propagation")
-                        .add("resulting_condition", conds);
+      equal_prop_wrapper.
+        add("transformation", "equality_propagation").
+        add("resulting_condition", conds);
     }
 
     /* change field = field to field = const for each found field = const */
@@ -18748,20 +21025,24 @@ optimize_cond(JOIN *join, COND *conds,
       Remove all and-levels where CONST item != CONST item
     */
     DBUG_EXECUTE("where",print_where(conds,"after const change", QT_ORDINARY););
+    if (unlikely(thd->trace_started()))
     {
       Json_writer_object const_prop_wrapper(thd);
-      const_prop_wrapper.add("transformation", "constant_propagation")
-                        .add("resulting_condition", conds);
+      const_prop_wrapper.
+        add("transformation", "constant_propagation").
+        add("resulting_condition", conds);
     }
     conds= conds->remove_eq_conds(thd, cond_value, true);
     if (conds && conds->type() == Item::COND_ITEM &&
         ((Item_cond*) conds)->functype() == Item_func::COND_AND_FUNC)
       *cond_equal= &((Item_cond_and*) conds)->m_cond_equal;
 
+    if (unlikely(thd->trace_started()))
     {
       Json_writer_object cond_removal_wrapper(thd);
-      cond_removal_wrapper.add("transformation", "trivial_condition_removal")
-                          .add("resulting_condition", conds);
+      cond_removal_wrapper.
+        add("transformation", "trivial_condition_removal").
+        add("resulting_condition", conds);
     }
     DBUG_EXECUTE("info",print_where(conds,"after remove", QT_ORDINARY););
   }
@@ -18882,11 +21163,11 @@ bool cond_has_datetime_is_null(Item *cond)
 }
 
 /*
-  Check if passed condtition has for of
+  Check if passed condition has for of
 
     not_null_date_col IS NULL
 
-  where not_null_date_col has a datte or datetime type
+  where not_null_date_col has a date or datetime type
 */
 
 bool cond_is_datetime_is_null(Item *cond)
@@ -18978,7 +21259,7 @@ bool cond_is_datetime_is_null(Item *cond)
   => SELECT * FROM t1 WHERE ((FALSE AND (a = 5)) OR
                              ((b = 5) AND (a = 5))) AND
                              (b = 5) AND (a = 5)
-  After this an additional call of  remove_eq_conds() converts it to
+  After this an additional call of remove_eq_conds() converts it to
  =>  SELECT * FROM t1 WHERE (b = 5) AND (a = 5)                            
 */
 
@@ -19097,7 +21378,7 @@ Item_cond::remove_eq_conds(THD *thd, Item::cond_result *cond_value,
       else
       {
         if (new_item->type() == Item::COND_ITEM &&
-            ((Item_cond*) new_item)->functype() ==  functype())
+            ((Item_cond*) new_item)->functype() == functype())
         {
           List<Item> *new_item_arg_list=
             ((Item_cond *) new_item)->argument_list();
@@ -19254,7 +21535,7 @@ Item_bool_func2::remove_eq_conds(THD *thd, Item::cond_result *cond_value,
     cond_value                  the resulting value of the condition
 
   NOTES
-    calls the inner_remove_eq_conds to check all the tree reqursively
+    calls the inner_remove_eq_conds to check all the tree recursively
 
   RETURN
     *COND with the simplified condition
@@ -19286,7 +21567,7 @@ Item_func_isnull::remove_eq_conds(THD *thd, Item::cond_result *cond_value,
 
       */
 
-      Item *item0= (Item*) &Item_false;
+      Item *item0= (Item*) Item_false;
       Item *eq_cond= new(thd->mem_root) Item_func_eq(thd, args[0], item0);
       if (!eq_cond)
         return this;
@@ -19343,9 +21624,7 @@ Item_func_isnull::remove_eq_conds(THD *thd, Item::cond_result *cond_value,
           (thd->first_successful_insert_id_in_prev_stmt > 0 &&
            thd->substitute_null_with_insert_id))
       {
-  #ifdef HAVE_QUERY_CACHE
         query_cache_abort(thd, &thd->query_cache_tls);
-  #endif
         COND *new_cond, *cond= this;
         /* If this fails, we will catch it later before executing query */
         if ((new_cond= new (thd->mem_root) Item_func_eq(thd, args[0],
@@ -19541,7 +21820,7 @@ Field *Item::tmp_table_field_from_field_type_maybe_null(MEM_ROOT *root,
   DBUG_ASSERT(!param->make_copy_field() || type() == CONST_ITEM);
   DBUG_ASSERT(!is_result_field());
   Field *result;
-  if ((result= tmp_table_field_from_field_type(root, table)))
+  if ((result= tmp_table_field_from_field_type(root, table, param)))
   {
     if (result && is_explicit_null)
       result->is_created_from_null_item= true;
@@ -19550,7 +21829,8 @@ Field *Item::tmp_table_field_from_field_type_maybe_null(MEM_ROOT *root,
 }
 
 
-Field *Item_sum::create_tmp_field(MEM_ROOT *root, bool group, TABLE *table)
+Field *Item_sum::create_tmp_field(MEM_ROOT *root, bool group, TABLE *table,
+                                  const Tmp_field_param *param)
 {
   Field *UNINIT_VAR(new_field);
 
@@ -19565,7 +21845,7 @@ Field *Item_sum::create_tmp_field(MEM_ROOT *root, bool group, TABLE *table)
   case TIME_RESULT:
   case DECIMAL_RESULT:
   case STRING_RESULT:
-    new_field= tmp_table_field_from_field_type(root, table);
+    new_field= tmp_table_field_from_field_type(root, table, param);
     break;
   case ROW_RESULT:
     // This case should never be chosen
@@ -19597,17 +21877,17 @@ Item_field::create_tmp_field_from_item_field(MEM_ROOT *root, TABLE *new_table,
 {
   DBUG_ASSERT(!is_result_field());
   Field *result;
-  LEX_CSTRING *new_name= (orig_item ? &orig_item->name :
-                          !param->modify_item() ? &name :
-                          &field->field_name);
+  const Lex_ident_column *new_name= (orig_item ? &orig_item->name :
+                                    !param->modify_item() ? &name :
+                                    &field->field_name);
 
   /*
     If item have to be able to store NULLs but underlaid field can't do it,
     create_tmp_field_from_field() can't be used for tmp field creation.
   */
   if (((maybe_null() && in_rollup()) ||
-      (new_table->in_use->create_tmp_table_for_derived && /* for mat. view/dt */
-       orig_item && orig_item->maybe_null())) &&
+       (new_table->in_use->create_tmp_table_for_derived && /* for mat. view/dt */
+        orig_item && orig_item->maybe_null())) &&
       !field->maybe_null())
   {
     /*
@@ -19618,7 +21898,7 @@ Item_field::create_tmp_field_from_item_field(MEM_ROOT *root, TABLE *new_table,
     */
     Record_addr rec(orig_item ? orig_item->maybe_null() : maybe_null());
     const Type_handler *handler= type_handler()->
-                                   type_handler_for_tmp_table(this);
+      type_handler_for_tmp_table(this, param);
     result= handler->make_and_init_table_field(root, new_name,
                                                rec, *this, new_table);
   }
@@ -19635,7 +21915,7 @@ Item_field::create_tmp_field_from_item_field(MEM_ROOT *root, TABLE *new_table,
   {
     bool tmp_maybe_null= param->modify_item() ? maybe_null() :
                                                 field->maybe_null();
-    result= field->create_tmp_field(root, new_table, tmp_maybe_null);
+    result= field->create_tmp_field(root, new_table, tmp_maybe_null, param);
     if (result && ! param->modify_item())
       result->field_name= *new_name;
   }
@@ -19654,9 +21934,13 @@ Field *Item_field::create_tmp_field_ex(MEM_ROOT *root, TABLE *table,
   src->set_field(field);
   if (!(result= create_tmp_field_from_item_field(root, table, NULL, param)))
     return NULL;
+  /*
+    field can be a nullable trigger field, its null_ptr is not in record[0],
+    so the default value is taken from the table field
+  */
   if (!(field->flags & NO_DEFAULT_VALUE_FLAG) &&
       field->eq_def(result))
-    src->set_default_field(field);
+    src->set_default_field(field->table->field[field->field_index]);
   return result;
 }
 
@@ -19672,7 +21956,7 @@ Field *Item_default_value::create_tmp_field_ex(MEM_ROOT *root, TABLE *table,
       as the we have to calculate the default value before we can use it.
     */
      get_tmp_field_src(src, param);
-     Field *result= tmp_table_field_from_field_type(root, table);
+     Field *result= tmp_table_field_from_field_type(root, table, param);
      if (result && param->modify_item())
        result_field= result;
      return result;
@@ -19710,6 +21994,49 @@ Field *Item_ref::create_tmp_field_ex(MEM_ROOT *root, TABLE *table,
 }
 
 
+
+Field *Item_type_holder::create_tmp_field_ex(MEM_ROOT *root, TABLE *table,
+                                             Tmp_field_src *src,
+                                             const Tmp_field_param *param)
+{
+  const Type_handler *type_handler= Item_type_holder::real_type_handler();
+  const Type_handler *tmp_handler=
+    type_handler->type_handler_for_tmp_table(this, param);
+  /*
+    Only enter the blob_key path when BOTH conditions hold:
+    1. type_handler_for_tmp_table() returned blob_key_type_handler()
+       (implies part_of_unique_key is true)
+    2. The original type IS a blob (dynamic_cast succeeds)
+
+    Condition 1 excludes xmltype (its override returns itself, never
+    blob_key).  Condition 2 excludes VARCHAR types that were promoted
+    to blob_key via varstring_type_handler() -> too_big_for_varchar()
+    -> blob_type_handler(). Without condition 2, wide VARCHAR columns
+    would get promoted to blob in the main table (which has
+    part_of_unique_key=true for UNION DISTINCT) but stay as VARCHAR in
+    the incremental table of a recursive CTE (which has
+    part_of_unique_key=false), causing a reclength mismatch assertion.
+  */
+  if (tmp_handler == Type_handler::blob_key_type_handler() &&
+      dynamic_cast<const Type_handler_blob_common*>(type_handler))
+  {
+    Field *field= tmp_handler->
+      make_and_init_table_field(root, &name, Record_addr(maybe_null()),
+                                *this, table);
+    if (field)
+    {
+      ((Field_blob*) field)->set_pack_length(
+        static_cast<const Type_handler_blob_common*>(
+          Type_handler::blob_type_handler(max_length, NULL))->length_bytes());
+    }
+    return field;
+  }
+  return type_handler->
+    make_and_init_table_field(root, &name, Record_addr(maybe_null()),
+                              *this, table);
+}
+
+
 void Item_result_field::get_tmp_field_src(Tmp_field_src *src,
                                           const Tmp_field_param *param)
 {
@@ -19731,7 +22058,7 @@ Item_result_field::create_tmp_field_ex_from_handler(
                                           TABLE *table,
                                           Tmp_field_src *src,
                                           const Tmp_field_param *param,
-                                          const Type_handler *h)
+                                          const Type_handler *type_handler)
 {
   /*
     Possible Item types:
@@ -19744,10 +22071,12 @@ Item_result_field::create_tmp_field_ex_from_handler(
   DBUG_ASSERT(type() != NULL_ITEM);
   get_tmp_field_src(src, param);
   Field *result;
-  if ((result= h->make_and_init_table_field(root, &name,
-                                            Record_addr(maybe_null()),
-                                            *this, table)) &&
-      param->modify_item())
+
+  result= type_handler->make_and_init_table_field_ex(root, &name,
+                                                     Record_addr(maybe_null()),
+                                                     *this, param, table);
+
+  if (result && param->modify_item())
     result_field= result;
   return result;
 }
@@ -19759,7 +22088,7 @@ Field *Item_func_sp::create_tmp_field_ex(MEM_ROOT *root, TABLE *table,
 {
   Field *result;
   get_tmp_field_src(src, param);
-  if ((result= sp_result_field->create_tmp_field(root, table)))
+  if ((result= sp_result_field->create_tmp_field(root, table, param)))
   {
     result->field_name= name;
     if (param->modify_item())
@@ -19800,7 +22129,7 @@ static bool make_json_valid_expr(TABLE *table, Field *field)
   @param default_field If field has a default value field, store it here
   @param group         1 if we are going to do a relative group by on result
   @param modify_item   1 if item->result_field should point to new item.
-                       This is relevent for how fill_record() is going to
+                       This is relevant for how fill_record() is going to
                        work:
                        If modify_item is 1 then fill_record() will update
                        the record in the original table.
@@ -19813,6 +22142,8 @@ static bool make_json_valid_expr(TABLE *table, Field *field)
   @param make_copy_field
                        Set when using with rollup when we want to have
                        an exact copy of the field.
+  @param part_of_unique_key
+                       Field is part of unique key
   @retval
     0                  on error
   @retval
@@ -19825,11 +22156,13 @@ Field *create_tmp_field(TABLE *table, Item *item,
                         Field **default_field,
                         bool group, bool modify_item,
                         bool table_cant_handle_bit_fields,
-                        bool make_copy_field)
+                        bool make_copy_field,
+                        bool part_of_unique_key)
 {
   Tmp_field_src src;
   Tmp_field_param prm(group, modify_item, table_cant_handle_bit_fields,
-                      make_copy_field);
+                      make_copy_field, part_of_unique_key || group,
+                      table->group_concat);
   Field *result= item->create_tmp_field_ex(table->in_use->mem_root,
                                            table, &src, &prm);
   if (is_json_type(item) && make_json_valid_expr(table, result))
@@ -19839,6 +22172,13 @@ Field *create_tmp_field(TABLE *table, Item *item,
   *default_field= src.default_field();
   if (src.item_result_field())
     *((*copy_func)++)= src.item_result_field();
+  if (result)
+  {
+    if (part_of_unique_key)
+      result->flags|= FIELD_PART_OF_TMP_UNIQUE | UNIQUE_KEY_FLAG;
+    if (group)
+      result->flags|= UNIQUE_KEY_FLAG;
+  }
   return result;
 }
 
@@ -19857,20 +22197,19 @@ setup_tmp_table_column_bitmaps(TABLE *table, uchar *bitmaps, uint field_count)
 
   DBUG_ASSERT(table->s->virtual_fields == 0);
 
-  my_bitmap_init(&table->def_read_set, (my_bitmap_map*) bitmaps, field_count,
-              FALSE);
+  my_bitmap_init(&table->def_read_set, (my_bitmap_map*) bitmaps, field_count);
   bitmaps+= bitmap_size;
   my_bitmap_init(&table->tmp_set,
-                 (my_bitmap_map*) bitmaps, field_count, FALSE);
+                 (my_bitmap_map*) bitmaps, field_count);
   bitmaps+= bitmap_size;
   my_bitmap_init(&table->eq_join_set,
-                 (my_bitmap_map*) bitmaps, field_count, FALSE);
+                 (my_bitmap_map*) bitmaps, field_count);
   bitmaps+= bitmap_size;
   my_bitmap_init(&table->cond_set,
-                 (my_bitmap_map*) bitmaps, field_count, FALSE);
+                 (my_bitmap_map*) bitmaps, field_count);
   bitmaps+= bitmap_size;
   my_bitmap_init(&table->has_value_set,
-                 (my_bitmap_map*) bitmaps, field_count, FALSE);
+                 (my_bitmap_map*) bitmaps, field_count);
   /* write_set and all_set are copies of read_set */
   table->def_write_set= table->def_read_set;
   table->s->all_set= table->def_read_set;
@@ -19885,6 +22224,7 @@ Create_tmp_table::Create_tmp_table(ORDER *group, bool distinct,
                                    ha_rows rows_limit)
    :m_alloced_field_count(0),
     m_using_unique_constraint(false),
+    m_heap_expected(false),
     m_temp_pool_slot(MY_BIT_NONE),
     m_group(group),
     m_distinct(distinct),
@@ -19955,11 +22295,11 @@ void Create_tmp_table::add_field(TABLE *table, Field *field, uint fieldnr,
   @param fields               list of items that will be used to define
                               column types of the table (also see NOTES)
   @param group                Create an unique key over all group by fields.
-                              This is used to retrive the row during
+                              This is used to retrieve the row during
                               end_write_group() and update them.
   @param distinct             should table rows be distinct
   @param save_sum_fields      see NOTES
-  @param select_options       Optiions for how the select is run.
+  @param select_options       Options for how the select is run.
                               See sql_priv.h for a list of options.
   @param rows_limit           Maximum number of rows to insert into the
                               temporary table
@@ -19993,16 +22333,16 @@ TABLE *Create_tmp_table::start(THD *thd,
               (ulong) m_rows_limit, MY_TEST(m_group)));
 
   if (use_temp_pool && !(test_flags & TEST_KEEP_TMP_TABLES))
-    m_temp_pool_slot = bitmap_lock_set_next(&temp_pool);
+    m_temp_pool_slot = temp_pool_set_next();
 
   if (m_temp_pool_slot != MY_BIT_NONE) // we got a slot
-    sprintf(path, "%s-%s-%lx-%i", tmp_file_prefix, param->tmp_name,
-            current_pid, m_temp_pool_slot);
+    snprintf(path, sizeof(path), "%s-%s-%lx-%i", tmp_file_prefix, param->tmp_name,
+             current_pid, m_temp_pool_slot);
   else
   {
     /* if we run out of slots or we are not using tempool */
-    sprintf(path, "%s-%s-%lx-%llx-%x", tmp_file_prefix, param->tmp_name,
-            current_pid, thd->thread_id, thd->tmp_table++);
+    LEX_STRING tmp= {path, sizeof(path) };
+    make_tmp_table_name(thd, &tmp, param->tmp_name);
   }
 
   /*
@@ -20010,6 +22350,19 @@ TABLE *Create_tmp_table::start(THD *thd,
     MyISAM, Aria or HEAP tables here
   */
   fn_format(path, path, mysql_tmpdir, "", MY_REPLACE_EXT|MY_UNPACK_FILENAME);
+
+  /*
+    Early engine prediction.  Returns heap_hton unless session-level
+    overrides (tmp_memory_table_size=0, etc.) force a disk-based engine.
+    We use this to avoid the too_big_for_varchar() / group_length >=
+    MAX_BLOB_WIDTH bail-outs that would force m_using_unique_constraint
+    for HEAP tables that natively support blob keys.
+
+    Note: pick_engine() also reads m_using_unique_constraint, which is
+    false at this point.  The guards below that set it to true are gated
+    by !m_heap_expected, so there is no circular dependency in practice.
+  */
+  m_heap_expected= (pick_engine(thd) == heap_hton);
 
   if (m_group)
   {
@@ -20025,19 +22378,18 @@ TABLE *Create_tmp_table::start(THD *thd,
         param->group_parts--;
         continue;
       }
-      else
-        prev= &(tmp->next);
+      prev= &(tmp->next);
       /*
-        marker == 4 means two things:
+        marker == MARKER_NULL_KEY means two things:
         - store NULLs in the key, and
         - convert BIT fields to 64-bit long, needed because MEMORY tables
           can't index BIT fields.
       */
       (*tmp->item)->marker= MARKER_NULL_KEY; // Store null in key
-      if ((*tmp->item)->too_big_for_varchar())
+      if (!m_heap_expected && (*tmp->item)->too_big_for_varchar())
         m_using_unique_constraint= true;
     }
-    if (param->group_length >= MAX_BLOB_WIDTH)
+    if (!m_heap_expected && param->group_length >= MAX_BLOB_WIDTH)
       m_using_unique_constraint= true;
     if (m_group)
       m_distinct= 0;                           // Can't use distinct
@@ -20074,11 +22426,12 @@ TABLE *Create_tmp_table::start(THD *thd,
                         &m_key_part_info,
                         sizeof(*m_key_part_info)*(param->group_parts+1),
                         &param->start_recinfo,
-                        sizeof(*param->recinfo)*(field_count*2+4),
+                        sizeof(*param->start_recinfo)*(field_count*2+4),
+                        &param->rec_per_key, sizeof(ulong)*param->group_parts,
                         &tmpname, (uint) strlen(path)+1,
                         &m_group_buff, (m_group && ! m_using_unique_constraint ?
                                       param->group_length : 0),
-                        &m_bitmaps, bitmap_buffer_size(field_count)*6,
+                        &m_bitmaps, bitmap_buffer_size(field_count)*5,
                         &const_key_parts, sizeof(*const_key_parts),
                         NullS))
   {
@@ -20118,12 +22471,13 @@ TABLE *Create_tmp_table::start(THD *thd,
   table->expr_arena= thd;
 
   table->s= share;
-  init_tmp_table_share(thd, share, "", 0, "(temporary)", tmpname);
+  init_tmp_table_share(thd, share, "", 0, "(temporary)", tmpname, true);
+  share->tmp_table= RESULT_TMP_TABLE;
   share->blob_field= blob_field;
   share->table_charset= param->table_charset;
   share->primary_key= MAX_KEY;               // Indicate no primary key
   if (param->schema_table)
-    share->db= INFORMATION_SCHEMA_NAME;
+    share->db= Lex_ident_db(INFORMATION_SCHEMA_NAME);
 
   param->using_outer_summary_function= 0;
   thd->mem_root= mem_root_save;
@@ -20209,6 +22563,8 @@ bool Create_tmp_table::add_fields(THD *thd,
     if (type == Item::SUM_FUNC_ITEM && !m_group && !m_save_sum_fields)
     {						/* Can't calc group yet */
       Item_sum *sum_item= (Item_sum *) item;
+      /* There is actually no need to clear result_field */
+      DBUG_ASSERT(!sum_item->result_field);
       sum_item->result_field=0;
       for (uint i= 0 ; i < sum_item->get_arg_count() ; i++)
       {
@@ -20220,15 +22576,18 @@ bool Create_tmp_table::add_fields(THD *thd,
             create_tmp_field(table, arg, &copy_func,
                              tmp_from_field, &m_default_field[fieldnr],
                              m_group != 0, not_all_columns,
-                             distinct_record_structure , false);
+                             distinct_record_structure, false,
+                             (current_counter == distinct));
           if (!new_field)
             goto err;					// Should be OOM
+
           tmp_from_field++;
 
           thd->mem_root= mem_root_save;
           if (!(tmp_item= new (thd->mem_root)
-                Item_temptable_field(thd, new_field)))
+                Item_field(thd, new_field)))
             goto err;
+          ((Item_field*) tmp_item)->set_refers_to_temp_table();
           arg= sum_item->set_arg(i, thd, tmp_item);
           thd->mem_root= &table->mem_root;
 
@@ -20245,8 +22604,43 @@ bool Create_tmp_table::add_fields(THD *thd,
             */
             arg->set_maybe_null();
           }
-          if (current_counter == distinct)
-            new_field->flags|= FIELD_PART_OF_TMP_UNIQUE;
+        }
+      }
+
+      /*
+        If the aggregate has FILTER, materialize the predicate into the tmp
+        table and rewrite it to read from the tmp row (we compute aggregates
+        later).
+      */
+      if (sum_item->has_filter())
+      {
+        Item *fexpr= *sum_item->get_filter();
+        if (!fexpr->const_item())
+        {
+          Item *tmp_item;
+          Field *new_field=
+            create_tmp_field(table, fexpr, &copy_func,
+                             tmp_from_field, &m_default_field[fieldnr],
+                             m_group != 0, not_all_columns,
+                             distinct_record_structure, false, false);
+          if (!new_field)
+            goto err;
+          tmp_from_field++;
+
+          thd->mem_root= mem_root_save;
+          if (!(tmp_item= new (thd->mem_root) Item_field(thd, new_field)))
+            goto err;
+          static_cast<Item_field*>(tmp_item)->set_refers_to_temp_table();
+          sum_item->set_filter(thd, tmp_item);
+          thd->mem_root= &table->mem_root;
+
+          uneven_delta= m_uneven_bit_length;
+          add_field(table, new_field, fieldnr++, param->force_not_null_cols);
+          m_field_count[current_counter]++;
+          m_uneven_bit[current_counter]+= (m_uneven_bit_length - uneven_delta);
+
+          if (!(new_field->flags & NOT_NULL_FLAG))
+            tmp_item->set_maybe_null();
         }
       }
     }
@@ -20283,37 +22677,38 @@ bool Create_tmp_table::add_fields(THD *thd,
                          */
                          item->marker == MARKER_NULL_KEY ||
                          param->bit_fields_as_long,
-                         param->force_copy_fields);
+                         param->force_copy_fields,
+                         (current_counter == distinct));
       if (unlikely(!new_field))
       {
-        if (unlikely(thd->is_fatal_error))
+        if (unlikely(thd->is_fatal_error || item->cols() == 1))
           goto err;                             // Got OOM
         continue;                               // Some kind of const item
       }
+
       if (type == Item::SUM_FUNC_ITEM)
       {
         Item_sum *agg_item= (Item_sum *) item;
         /*
-          Update the result field only if it has never been set, or if the
-          created temporary table is not to be used for subquery
-          materialization.
+          Set agg_item->result_field to point to its image in the temporary
+          table. Do this only when this temporary table is created without
+          TMP_TABLE_ALL_COLUMNS flag (and so not_all_columns=true).
 
-          The reason is that for subqueries that require
-          materialization as part of their plan, we create the
-          'external' temporary table needed for IN execution, after
-          the 'internal' temporary table needed for grouping.  Since
-          both the external and the internal temporary tables are
-          created for the same list of SELECT fields of the subquery,
-          setting 'result_field' for each invocation of
-          create_tmp_table overrides the previous value of
-          'result_field'.
+          In this case, the temporary table will be read by going through the
+          select list and its item->result_field pointers. The most common
+          examples of this are GROUP BY operation and buffering for
+          SQL_BUFFER_RESULT).
 
-          The condition below prevents the creation of the external
-          temp table to override the 'result_field' that was set for
-          the internal temp table.
+          Note that SELECT has one "select list" but may be processed with
+          multiple temporary tables. It is therefore important to only set
+          result_field to point to the right temporary table.
+          That's why we assert here that we don't set it twice.
         */
-        if (!agg_item->result_field || !param->materialized_subquery)
+        if (not_all_columns)
+        {
+          DBUG_ASSERT(!agg_item->result_field);
           agg_item->result_field= new_field;
+        }
       }
       tmp_from_field++;
 
@@ -20327,8 +22722,6 @@ bool Create_tmp_table::add_fields(THD *thd,
         m_group_null_items++;
         new_field->flags|= GROUP_FLAG;
       }
-      if (current_counter == distinct)
-        new_field->flags|= FIELD_PART_OF_TMP_UNIQUE;
     }
   }
 
@@ -20353,36 +22746,44 @@ err:
 }
 
 
+/*
+  Predict which engine a temporary table will use, based on session
+  variables and the current m_using_unique_constraint / m_select_options
+  state.  Called early (before fields are added) to set m_heap_expected,
+  and again from choose_engine().
+*/
+
+handlerton *Create_tmp_table::pick_engine(THD *thd)
+{
+  if (m_using_unique_constraint ||
+      (m_select_options & TMP_TABLE_FORCE_MYISAM) ||
+      thd->variables.tmp_memory_table_size == 0)
+    return TMP_ENGINE_HTON;
+  return heap_hton;
+}
+
+
 bool Create_tmp_table::choose_engine(THD *thd, TABLE *table,
                                      TMP_TABLE_PARAM *param)
 {
   TABLE_SHARE *share= table->s;
   DBUG_ENTER("Create_tmp_table::choose_engine");
-  /*
-    If result table is small; use a heap, otherwise TMP_TABLE_HTON (Aria)
-    In the future we should try making storage engine selection more dynamic
-  */
 
-  if (share->blob_fields || m_using_unique_constraint ||
-      (thd->variables.big_tables &&
-       !(m_select_options & SELECT_SMALL_RESULT)) ||
-      (m_select_options & TMP_TABLE_FORCE_MYISAM) ||
-      thd->variables.tmp_memory_table_size == 0)
-  {
-    share->db_plugin= ha_lock_engine(0, TMP_ENGINE_HTON);
-    table->file= get_new_handler(share, &table->mem_root,
-                                 share->db_type());
-    if (m_group &&
-	(param->group_parts > table->file->max_key_parts() ||
-	 param->group_length > table->file->max_key_length()))
-      m_using_unique_constraint= true;
-  }
-  else
-  {
-    share->db_plugin= ha_lock_engine(0, heap_hton);
-    table->file= get_new_handler(share, &table->mem_root,
-                                 share->db_type());
-  }
+  handlerton *engine= pick_engine(thd);
+  share->db_plugin= ha_lock_engine(0, engine);
+  table->file= get_new_handler(share, &table->mem_root, share->db_type());
+
+  /*
+    When a disk engine was chosen for reasons other than key limits
+    (e.g. TMP_TABLE_FORCE_MYISAM, tmp_memory_table_size=0),
+    the GROUP BY key may still exceed the disk engine's max_key_parts()
+    or max_key_length().  Fall back to unique constraint hash dedup.
+  */
+  if (engine == TMP_ENGINE_HTON && m_group &&
+      (param->group_parts > table->file->max_key_parts() ||
+       param->group_length > table->file->max_key_length()))
+    m_using_unique_constraint= true;
+
   DBUG_RETURN(!table->file);
 }
 
@@ -20403,7 +22804,7 @@ bool Create_tmp_table::finalize(THD *thd,
   bool  save_abort_on_warning;
   uchar *pos;
   uchar *null_flags;
-  KEY *keyinfo;
+  KEY *keyinfo= param->keyinfo;
   TMP_ENGINE_COLUMNDEF *recinfo;
   TABLE_SHARE  *share= table->s;
   Copy_field *copy= param->copy_field;
@@ -20427,9 +22828,14 @@ bool Create_tmp_table::finalize(THD *thd,
   if (!m_using_unique_constraint)
     share->reclength+= m_group_null_items; // null flag is stored separately
 
-  if (share->blob_fields == 0)
+  if (share->blob_fields == 0 || share->db_type() == heap_hton)
   {
-    /* We need to ensure that first byte is not 0 for the delete link */
+    /*
+      We need to ensure that first byte is not 0 for the delete link.
+      HEAP uses fixed-width rows even with blobs (blob data lives in
+      separate continuation records within the same HP_BLOCK, not
+      inline in the primary record), so it still needs this guard.
+    */
     if (m_field_count[other])
       m_null_count[other]++;
     else
@@ -20448,11 +22854,14 @@ bool Create_tmp_table::finalize(THD *thd,
   if (!share->reclength)
     share->reclength= 1;                // Dummy select
   share->stored_rec_length= share->reclength;
-  /* Use packed rows if there is blobs or a lot of space to gain */
-  if (share->blob_fields ||
-      (string_total_length() >= STRING_TOTAL_LENGTH_TO_PACK_ROWS &&
-       (share->reclength / string_total_length() <= RATIO_TO_PACK_ROWS ||
-        string_total_length() / string_count() >= AVG_STRING_LENGTH_TO_PACK_ROWS)))
+  /*
+    HEAP does not use recinfo->type, so packed format is harmless for HEAP.
+    It is needed for correct packing when converting to Aria.
+  */
+  if ((share->blob_fields ||
+       (string_total_length() >= STRING_TOTAL_LENGTH_TO_PACK_ROWS &&
+        (share->reclength / string_total_length() <= RATIO_TO_PACK_ROWS ||
+         string_total_length() / string_count() >= AVG_STRING_LENGTH_TO_PACK_ROWS))))
     use_packed_rows= 1;
 
   {
@@ -20483,8 +22892,13 @@ bool Create_tmp_table::finalize(THD *thd,
     share->null_bytes= share->null_bytes_for_compare= whole_null_pack_length;
   }
 
-  if (share->blob_fields == 0)
+  if (share->blob_fields == 0 || share->db_type() == heap_hton)
   {
+    /*
+      Same first-byte guard as above: HEAP with blobs still uses
+      fixed-width rows and needs a non-zero first byte for the
+      delete-link mechanism.
+    */
     null_counter[(m_field_count[other] ? other : distinct)]++;
   }
 
@@ -20584,7 +22998,7 @@ bool Create_tmp_table::finalize(THD *thd,
   else
     share->max_rows= (ha_rows) (((share->db_type() == heap_hton) ?
                                  MY_MIN(thd->variables.tmp_memory_table_size,
-                                     thd->variables.max_heap_table_size) :
+                                        thd->variables.max_heap_table_size) :
                                  thd->variables.tmp_disk_table_size) /
                                 MY_ALIGN(share->reclength, sizeof(char*)));
   set_if_bigger(share->max_rows,1);		// For dummy start options
@@ -20595,30 +23009,34 @@ bool Create_tmp_table::finalize(THD *thd,
   set_if_smaller(share->max_rows, m_rows_limit);
   param->end_write_records= m_rows_limit;
 
-  keyinfo= param->keyinfo;
-
   if (m_group)
   {
     DBUG_PRINT("info",("Creating group key in temporary table"));
-    table->group= m_group;				/* Table is grouped by key */
+    table->group= m_group;			/* Table is grouped by key */
     param->group_buff= m_group_buff;
-    share->keys=1;
-    share->uniques= MY_TEST(m_using_unique_constraint);
+    share->total_keys= share->keys= 1;
     table->key_info= table->s->key_info= keyinfo;
     table->keys_in_use_for_query.set_bit(0);
     share->keys_in_use.set_bit(0);
     keyinfo->key_part= m_key_part_info;
     keyinfo->flags=HA_NOSAME | HA_BINARY_PACK_KEY | HA_PACK_KEY;
+    if (m_using_unique_constraint)
+      keyinfo->flags|= HA_UNIQUE_HASH;
     keyinfo->ext_key_flags= keyinfo->flags;
-    keyinfo->usable_key_parts=keyinfo->user_defined_key_parts= param->group_parts;
+    keyinfo->usable_key_parts=keyinfo->user_defined_key_parts=
+      param->group_parts;
     keyinfo->ext_key_parts= keyinfo->user_defined_key_parts;
+    share->ext_key_parts= share->key_parts= keyinfo->ext_key_parts;
     keyinfo->key_length=0;
-    keyinfo->rec_per_key=NULL;
+    keyinfo->rec_per_key= param->rec_per_key;
     keyinfo->read_stats= NULL;
     keyinfo->collected_stats= NULL;
     keyinfo->algorithm= HA_KEY_ALG_UNDEF;
     keyinfo->is_statistics_from_stat_tables= FALSE;
+    keyinfo->all_nulls_key_parts= 0;
+    keyinfo->stat_storage_length= 0;
     keyinfo->name= group_key;
+    keyinfo->comment.str= 0;
     ORDER *cur_group= m_group;
     for (; cur_group ; cur_group= cur_group->next, m_key_part_info++)
     {
@@ -20633,12 +23051,8 @@ bool Create_tmp_table::finalize(THD *thd,
       m_key_part_info->offset= field->offset(table->record[0]);
       m_key_part_info->length= (uint16) field->key_length();
       m_key_part_info->type=   (uint8) field->key_type();
-      m_key_part_info->key_type =
-	((ha_base_keytype) m_key_part_info->type == HA_KEYTYPE_TEXT ||
-	 (ha_base_keytype) m_key_part_info->type == HA_KEYTYPE_VARTEXT1 ||
-	 (ha_base_keytype) m_key_part_info->type == HA_KEYTYPE_VARTEXT2) ?
-	0 : FIELDFLAG_BINARY;
-      m_key_part_info->key_part_flag= 0;
+      m_key_part_info->key_type= field->binary() ? FIELDFLAG_BINARY : 0;
+      m_key_part_info->key_part_flag= field->key_part_flag();
       if (!m_using_unique_constraint)
       {
         cur_group->buff=(char*) m_group_buff;
@@ -20656,13 +23070,95 @@ bool Create_tmp_table::finalize(THD *thd,
           (*cur_group->item)->base_flags&= ~item_base_t::MAYBE_NULL;
         }
 
+        /*
+          For blob/geometry GROUP BY keys,
+          m_key_part_info->length, set from field->key_length(),
+          contains 0 (blobs) or packlength (geometry), both too
+          small to hold actual data. Use the item's max_length
+          capped to MAX_BLOB_WIDTH so new_key_field gets a
+          usable size.
+        */
+        uint32 key_field_length= m_key_part_info->length;
+        if ((field->flags & BLOB_FLAG) &&
+            key_field_length <= ((Field_blob*) field)->length_size())
+        {
+          key_field_length= MY_MIN((*cur_group->item)->max_length,
+                                   (MAX_BLOB_WIDTH - 4 - 1));
+          /*
+            Verify that the group buffer has room for this blob key
+            field.  For native blob columns calc_group_buffer() sees
+            the blob type from the start and always allocates enough
+            space.  This can only overflow when a varchar is promoted
+            to blob after calc_group_buffer() has already sized the
+            buffer (varchar-to-blob promotion path).
+          */
+          uint32 need= key_field_length + 4 /* length_bytes */ +
+                        MY_TEST(maybe_null);
+          if (m_group_buff + need >
+              param->group_buff + param->group_length)
+          {
+            m_using_unique_constraint= true;
+            DBUG_ASSERT(0);                    // Should be impossible
+            break;
+          }
+        }
+        /*
+          Set key_part_flag from the actual field type AFTER the overflow
+          check.  This ensures that if we break out due to a promoted
+          blob overflowing the group buffer, key_part_flag retains the
+          original SQL-layer value (HA_VAR_LENGTH_PART for varchar),
+          not HA_BLOB_PART.  This prevents rebuild_key_from_group_buff()
+          from being called on a key buffer that has varchar format.
+        */
+        m_key_part_info->key_part_flag= field->key_part_flag();
+
+        /* Create a new field which value is stored in the group buffer */
 	if (!(cur_group->field= field->new_key_field(thd->mem_root,table,
                                                      m_group_buff +
                                                      MY_TEST(maybe_null),
-                                                     m_key_part_info->length,
+                                                     key_field_length,
                                                      field->null_ptr,
                                                      field->null_bit)))
 	  goto err; /* purecov: inspected */
+
+        /*
+          Mark that a key segment is a blob. Needed for
+          create_internal_tmp_table_from_heap to convert keys with blobs
+          to unique.
+        */
+        if (cur_group->field->flags & BLOB_FLAG)
+        {
+          /* We only come here for Field_blob_key's */
+          DBUG_ASSERT(cur_group->field[0].key_length() ==
+                      4 + portable_sizeof_char_ptr);
+          /* Tell engine to that this key includes a blob */
+          keyinfo->flags|= HA_BLOB_PART_KEY;
+        }
+
+        /*
+          Verify key_part_info consistency with the GROUP BY key field.
+          A blob key field must have VARTEXT4/VARBINARY4 type and the
+          matching key_length so heap_prepare_hp_create_info() takes the
+          direct blob path (with its own DBUG_ASSERTs) rather than the
+          VARTEXT2 promotion path that silently patches stale values.
+        */
+        DBUG_ASSERT(!(cur_group->field->flags & BLOB_FLAG) ||
+                    (m_key_part_info->length ==
+                     4 + portable_sizeof_char_ptr));
+        DBUG_ASSERT(!(cur_group->field->flags & BLOB_FLAG) ||
+                    ((ha_base_keytype) m_key_part_info->type ==
+                     HA_KEYTYPE_VARBINARY4 ||
+                     (ha_base_keytype) m_key_part_info->type ==
+                     HA_KEYTYPE_VARTEXT4));
+        DBUG_ASSERT(!(m_key_part_info->key_part_flag & HA_BLOB_PART) ||
+                    (cur_group->field->flags & BLOB_FLAG));
+        /*
+          Set store_length for all GROUP BY key parts so
+          rebuild_key_from_group_buff() can advance through the key buffer.
+          store_length = key field pack_length + null flag byte.
+        */
+        m_key_part_info->store_length=
+            cur_group->field->key_pack_length() + MY_TEST(maybe_null);
 
 	if (maybe_null)
 	{
@@ -20677,9 +23173,9 @@ bool Create_tmp_table::finalize(THD *thd,
 	  m_key_part_info->null_offset= (uint) (field->null_ptr -
 					      (uchar*) table->record[0]);
           cur_group->buff++;                        // Pointer to field data
-	  m_group_buff++;                         // Skipp null flag
+	  m_group_buff++;                         // Skip null flag
 	}
-        m_group_buff+= cur_group->field->pack_length();
+        m_group_buff+= cur_group->field->key_pack_length();
       }
       keyinfo->key_length+=  m_key_part_info->length;
     }
@@ -20704,6 +23200,7 @@ bool Create_tmp_table::finalize(THD *thd,
     */
     DBUG_PRINT("info",("hidden_field_count: %d", param->hidden_field_count));
 
+    keyinfo->flags= 0;
     if (m_blobs_count[distinct])
     {
       /*
@@ -20711,14 +23208,24 @@ bool Create_tmp_table::finalize(THD *thd,
         indexes on blobs with arbitrary length. Such indexes cannot be
         used for lookups.
       */
-      share->uniques= 1;
+      keyinfo->flags|= HA_UNIQUE_HASH;
     }
+    /*
+      HEAP-specific: skip null-bits helper key part.
+      HEAP handles NULLs per-segment in its hash index, so it does not
+      need the extra null-key-part that MyISAM/Aria use for unique blob
+      constraints.
+    */
+    bool need_null_key_part= share->have_unique_constraint() &&
+                             share->db_type() != heap_hton &&
+                             null_pack_length[distinct];
     keyinfo->user_defined_key_parts= m_field_count[distinct] +
-       (share->uniques ? MY_TEST(null_pack_length[distinct]) : 0);
+       MY_TEST(need_null_key_part);
     keyinfo->ext_key_parts= keyinfo->user_defined_key_parts;
     keyinfo->usable_key_parts= keyinfo->user_defined_key_parts;
     table->distinct= 1;
-    share->keys= 1;
+    share->total_keys= share->keys= 1;
+    share->ext_key_parts= share->key_parts= keyinfo->ext_key_parts;
     if (!(m_key_part_info= (KEY_PART_INFO*)
           alloc_root(&table->mem_root,
                      keyinfo->user_defined_key_parts * sizeof(KEY_PART_INFO))))
@@ -20728,12 +23235,15 @@ bool Create_tmp_table::finalize(THD *thd,
     share->keys_in_use.set_bit(0);
     table->key_info= table->s->key_info= keyinfo;
     keyinfo->key_part= m_key_part_info;
-    keyinfo->flags=HA_NOSAME | HA_NULL_ARE_EQUAL | HA_BINARY_PACK_KEY | HA_PACK_KEY;
+    keyinfo->flags|= (HA_NOSAME | HA_NULL_ARE_EQUAL | HA_BINARY_PACK_KEY |
+                      HA_PACK_KEY);
     keyinfo->ext_key_flags= keyinfo->flags;
     keyinfo->key_length= 0;  // Will compute the sum of the parts below.
     keyinfo->name= distinct_key;
     keyinfo->algorithm= HA_KEY_ALG_UNDEF;
     keyinfo->is_statistics_from_stat_tables= FALSE;
+    keyinfo->all_nulls_key_parts= 0;
+    keyinfo->stat_storage_length= 0;
     keyinfo->read_stats= NULL;
     keyinfo->collected_stats= NULL;
 
@@ -20757,23 +23267,31 @@ bool Create_tmp_table::finalize(THD *thd,
       blobs can distinguish NULL from 0. This extra field is not needed
       when we do not use UNIQUE indexes for blobs.
     */
-    if (null_pack_length[distinct] && share->uniques)
+    if (need_null_key_part)
     {
       m_key_part_info->null_bit=0;
       m_key_part_info->offset= null_pack_base[distinct];
       m_key_part_info->length= null_pack_length[distinct];
+      /*
+        Use empty_clex_str (not null_clex_str) for the field name:
+        HEAP keeps share->keys visible to EXPLAIN, which iterates
+        key parts and calls strlen() on the name.  A NULL name from
+        null_clex_str causes SIGSEGV in Explain_index_use::set().
+        Empty string keeps the implicit field invisible in output.
+      */
       m_key_part_info->field= new Field_string(table->record[0],
                                              (uint32) m_key_part_info->length,
                                              (uchar*) 0,
                                              (uint) 0,
                                              Field::NONE,
-                                             &null_clex_str, &my_charset_bin);
+                                             &empty_clex_str, &my_charset_bin);
       if (!m_key_part_info->field)
         goto err;
       m_key_part_info->field->init(table);
       m_key_part_info->key_type=FIELDFLAG_BINARY;
       m_key_part_info->type=    HA_KEYTYPE_BINARY;
       m_key_part_info->fieldnr= m_key_part_info->field->field_index + 1;
+      m_key_part_info->key_part_flag= m_key_part_info->field->key_part_flag();
       m_key_part_info++;
     }
     /* Create a distinct key over the columns we are going to return */
@@ -20781,19 +23299,21 @@ bool Create_tmp_table::finalize(THD *thd,
          i < share->fields;
          i++, reg_field++)
     {
-      if (!((*reg_field)->flags & FIELD_PART_OF_TMP_UNIQUE))
+      Field *field= *reg_field;
+      if (!(field->flags & FIELD_PART_OF_TMP_UNIQUE))
         continue;
-      m_key_part_info->field= *reg_field;
-      (*reg_field)->flags |= PART_KEY_FLAG;
+      m_key_part_info->field= field;
+      field->flags |= PART_KEY_FLAG;
       if (m_key_part_info == keyinfo->key_part)
-        (*reg_field)->key_start.set_bit(0);
-      m_key_part_info->null_bit= (*reg_field)->null_bit;
-      m_key_part_info->null_offset= (uint) ((*reg_field)->null_ptr -
+        field->key_start.set_bit(0);
+      m_key_part_info->null_bit= field->null_bit;
+      m_key_part_info->null_offset= (uint) (field->null_ptr -
                                           (uchar*) table->record[0]);
 
-      m_key_part_info->offset=   (*reg_field)->offset(table->record[0]);
-      m_key_part_info->length=   (uint16) (*reg_field)->pack_length();
-      m_key_part_info->fieldnr= (*reg_field)->field_index + 1;
+      m_key_part_info->offset=   field->offset(table->record[0]);
+      m_key_part_info->length=   (uint16) field->key_pack_length();
+      m_key_part_info->fieldnr= field->field_index + 1;
+      m_key_part_info->key_part_flag= field->key_part_flag();
       /* TODO:
         The below method of computing the key format length of the
         key part is a copy/paste from opt_range.cc, and table.cc.
@@ -20804,23 +23324,61 @@ bool Create_tmp_table::finalize(THD *thd,
       */
       m_key_part_info->store_length= m_key_part_info->length;
 
-      if ((*reg_field)->real_maybe_null())
+      if (field->real_maybe_null())
       {
         m_key_part_info->store_length+= HA_KEY_NULL_LENGTH;
         m_key_part_info->key_part_flag |= HA_NULL_PART;
       }
-      m_key_part_info->key_part_flag|= (*reg_field)->key_part_flag();
-      m_key_part_info->store_length+= (*reg_field)->key_part_length_bytes();
+
+      m_key_part_info->store_length+= field->key_part_length_bytes();
       keyinfo->key_length+= m_key_part_info->store_length;
 
-      m_key_part_info->type=     (uint8) (*reg_field)->key_type();
-      m_key_part_info->key_type =
-	((ha_base_keytype) m_key_part_info->type == HA_KEYTYPE_TEXT ||
-	 (ha_base_keytype) m_key_part_info->type == HA_KEYTYPE_VARTEXT1 ||
-	 (ha_base_keytype) m_key_part_info->type == HA_KEYTYPE_VARTEXT2) ?
-	0 : FIELDFLAG_BINARY;
+      m_key_part_info->type=     (uint8) field->key_type();
+      m_key_part_info->key_type= field->binary() ? FIELDFLAG_BINARY : 0;
+
+      if (field->flags & BLOB_FLAG)
+      {
+        /*
+          Tell engine to that this key includes a blob
+          Heap engine will store blob key as length + pointer
+          This is safe as for unique detection we will never
+          try to read the data through a key.
+        */
+        keyinfo->flags|= HA_BLOB_PART_KEY;
+        m_key_part_info->length= 4 + portable_sizeof_char_ptr;
+        m_key_part_info->store_length= m_key_part_info->length;
+        m_key_part_info->type= (field->binary() ?
+                                HA_KEYTYPE_VARBINARY4 :
+                                HA_KEYTYPE_VARTEXT4);
+      }
+
+      DBUG_ASSERT(!(m_key_part_info->key_part_flag & HA_BLOB_PART) ||
+                  m_key_part_info->length == 4 + portable_sizeof_char_ptr);
+      DBUG_ASSERT(!(m_key_part_info->key_part_flag & HA_BLOB_PART) ||
+                  ((ha_base_keytype) m_key_part_info->type ==
+                   HA_KEYTYPE_VARBINARY4 ||
+                   (ha_base_keytype) m_key_part_info->type ==
+                   HA_KEYTYPE_VARTEXT4));
 
       m_key_part_info++;
+    }
+  }
+  if (share->keys)
+  {
+    keyinfo->index_flags= table->file->index_flags(0, 0, 1);
+
+    /*
+      We can end up with a zero-length index for
+      "SELECT * FROM (SELECT '' as col FROM t1) as DT".
+      Such indexes are not allowed for regular tables.
+      Query optimizer has at least one assertion that will fail for it.
+      Make sure the optimizer doesn't use zero-length index
+      by marking it as ignored.
+    */
+    if (!keyinfo->key_length)
+    {
+      table->keys_in_use_for_query.clear_bit(0);
+      share->ignored_indexes.set_bit(0);
     }
   }
 
@@ -20905,7 +23463,7 @@ void Create_tmp_table::cleanup_on_failure(THD *thd, TABLE *table)
   if (table)
     free_tmp_table(thd, table);
   if (m_temp_pool_slot != MY_BIT_NONE)
-    bitmap_lock_clear_bit(&temp_pool, m_temp_pool_slot);
+    temp_pool_clear_bit(m_temp_pool_slot);
 }
 
 
@@ -20937,7 +23495,7 @@ TABLE *create_tmp_table_for_schema(THD *thd, TMP_TABLE_PARAM *param,
 {
   TABLE *table;
   Create_tmp_table maker((ORDER *) NULL, false, false,
-                         select_options, HA_POS_ERROR);
+                         select_options, HA_ROWS_MAX);
   if (!(table= maker.start(thd, param, &table_alias)) ||
       maker.add_schema_fields(thd, table, param, schema_table) ||
       maker.finalize(thd, table, param, do_not_open, keep_row_order))
@@ -20966,7 +23524,7 @@ bool Virtual_tmp_table::init(uint field_count)
                         &s, sizeof(*s),
                         &field, (field_count + 1) * sizeof(Field*),
                         &blob_field, (field_count + 1) * sizeof(uint),
-                        &bitmaps, bitmap_buffer_size(field_count) * 6,
+                        &bitmaps, bitmap_buffer_size(field_count) * 5,
                         NullS))
     DBUG_RETURN(true);
   s->reset();
@@ -21016,10 +23574,10 @@ void Virtual_tmp_table::setup_field_pointers()
         null_bit= 1;
       }
     }
-    if (cur_field->type() == MYSQL_TYPE_BIT &&
-        cur_field->key_type() == HA_KEYTYPE_BIT)
+    if (cur_field->key_type() == HA_KEYTYPE_BIT)
     {
       /* This is a Field_bit since key_type is HA_KEYTYPE_BIT */
+      DBUG_ASSERT(cur_field->type() == MYSQL_TYPE_BIT);
       static_cast<Field_bit*>(cur_field)->set_bit_ptr(null_pos, null_bit);
       null_bit+= cur_field->field_length & 7;
       if (null_bit > 7)
@@ -21029,6 +23587,11 @@ void Virtual_tmp_table::setup_field_pointers()
       }
     }
     cur_field->reset();
+    /*
+      SYS_REFCURSOR SP variables need NULL as the initial Field value
+      to watch sp_cursor_array_element::m_ref_count properly.
+    */
+    cur_field->set_null();
     field_pos+= cur_field->pack_length();
   }
 }
@@ -21044,7 +23607,7 @@ bool Virtual_tmp_table::open()
   uint null_pack_length= (s->null_fields + 7) / 8; // NULL-bit array length
   s->reclength+= null_pack_length;
   s->rec_buff_length= ALIGN_SIZE(s->reclength + 1);
-  if (!(record[0]= (uchar*) in_use->alloc(s->rec_buff_length)))
+  if (!(record[0]= in_use->alloc<uchar>(s->rec_buff_length)))
     return true;
   if (null_pack_length)
   {
@@ -21063,8 +23626,7 @@ bool Virtual_tmp_table::sp_find_field_by_name(uint *idx,
   for (uint i= 0; (f= field[i]); i++)
   {
     // Use the same comparison style with sp_context::find_variable()
-    if (!system_charset_info->strnncoll(f->field_name.str, f->field_name.length,
-                                        name.str, name.length))
+    if (f->field_name.streq(name))
     {
       *idx= i;
       return false;
@@ -21118,12 +23680,93 @@ bool Virtual_tmp_table::sp_set_all_fields_from_item(THD *thd, Item *value)
 }
 
 
+bool Virtual_tmp_table::check_assignability_from(const List<Item> &items,
+                                                 const char *spvar_name,
+                                                 const char *op) const
+{
+  DBUG_ASSERT(spvar_name);
+  if (s->fields != items.elements)
+  {
+    if (spvar_name)
+      my_error(ER_CANNOT_CAST_ON_IDENT1_ASSIGNMENT_FOR_OPERATION, MYF(0),
+               RowTypeBuffer(items.elements).ptr(),
+               RowTypeBuffer(s->fields).ptr(), spvar_name, op);
+    else
+      my_error(ER_ILLEGAL_PARAMETER_DATA_TYPES2_FOR_OPERATION, MYF(0),
+               RowTypeBuffer(items.elements).ptr(),
+               RowTypeBuffer(s->fields).ptr(), op);
+    return true;
+  }
+  List<Item> items2= items;
+  List_iterator<Item> it(items2);
+  Item *item;
+  for (uint i= 0; (item= it++); i++)
+  {
+    // Check assignability of the i'th field
+    Type_handler_hybrid_field_type th(item->type_handler());
+    if (th.aggregate_for_result(field[i]->type_handler()))
+    {
+      if (spvar_name)
+        my_error(ER_CANNOT_CAST_ON_IDENT2_ASSIGNMENT_FOR_OPERATION, MYF(0),
+                 item->type_handler()->name().ptr(),
+                 field[i]->type_handler()->name().ptr(),
+                 spvar_name, field[i]->field_name.str, op);
+      else
+        my_error(ER_ILLEGAL_PARAMETER_DATA_TYPES2_FOR_OPERATION, MYF(0),
+                 item->type_handler()->name().ptr(),
+                 field[i]->type_handler()->name().ptr(), op);
+      return true;
+    }
+  }
+  return false;
+}
+
+
+bool Virtual_tmp_table::check_assignability_from(const TABLE &table,
+                                                 const char *spvar_name,
+                                                 const char *op) const
+{
+  if (s->fields != table.s->fields)
+  {
+    if (spvar_name)
+      my_error(ER_CANNOT_CAST_ON_IDENT1_ASSIGNMENT_FOR_OPERATION, MYF(0),
+               RowTypeBuffer(table.s->fields).ptr(),
+               RowTypeBuffer(s->fields).ptr(), spvar_name, op);
+    else
+      my_error(ER_ILLEGAL_PARAMETER_DATA_TYPES2_FOR_OPERATION, MYF(0),
+               RowTypeBuffer(table.s->fields).ptr(),
+               RowTypeBuffer(s->fields).ptr(), op);
+    return true;
+  }
+  for (uint i= 0; i < s->fields; i++)
+  {
+    // Check assignability of the i'th field
+    Type_handler_hybrid_field_type th(field[i]->type_handler());
+    if (th.aggregate_for_result(table.field[i]->type_handler()))
+    {
+      if (spvar_name)
+        my_error(ER_CANNOT_CAST_ON_IDENT2_ASSIGNMENT_FOR_OPERATION, MYF(0),
+                 table.field[i]->type_handler()->name().ptr(),
+                 field[i]->type_handler()->name().ptr(),
+                 spvar_name, field[i]->field_name.str, op);
+      else
+        my_error(ER_ILLEGAL_PARAMETER_DATA_TYPES2_FOR_OPERATION, MYF(0),
+                 table.field[i]->type_handler()->name().ptr(),
+                 field[i]->type_handler()->name().ptr(), op);
+      return true;
+    }
+  }
+  return false;
+}
+
+
 bool open_tmp_table(TABLE *table)
 {
   int error;
   if (unlikely((error= table->file->ha_open(table, table->s->path.str, O_RDWR,
                                             HA_OPEN_TMP_TABLE |
-                                            HA_OPEN_INTERNAL_TABLE))))
+                                            HA_OPEN_INTERNAL_TABLE |
+                                            HA_OPEN_SIZE_TRACKING))))
   {
     table->file->print_error(error, MYF(0)); /* purecov: inspected */
     table->db_stat= 0;
@@ -21131,6 +23774,7 @@ bool open_tmp_table(TABLE *table)
   }
   table->db_stat= HA_OPEN_KEYFILE;
   (void) table->file->extra(HA_EXTRA_QUICK); /* Faster */
+  table->file->set_optimizer_costs(table->in_use);
   if (!table->is_created())
   {
     table->set_created();
@@ -21140,6 +23784,68 @@ bool open_tmp_table(TABLE *table)
   return 0;
 }
 
+
+bool Virtual_tmp_table::sp_set_from_select_list(THD *thd,
+                                                const List<Item> &items)
+{
+  DBUG_ASSERT(items.elements == s->fields);
+  List<Item> item_list(items);
+  List_iterator_fast<Item> item_iter(item_list);
+  Item *item;
+  uint pos;
+  for (pos= 0, item= item_iter++; item; pos++, (item= item_iter++))
+  {
+    if (thd->sp_eval_expr(field[pos], &item))
+      return true;
+  }
+  return false;
+}
+
+
+bool Virtual_tmp_table::sp_save_in_vtable(THD *thd, Virtual_tmp_table *to) const
+{
+  DBUG_ASSERT(to);
+  DBUG_ASSERT(to->s->fields == s->fields);
+  for (uint pos= 0; pos < s->fields; pos++)
+  {
+    Sp_eval_expr_state state(thd);
+    Field *src_field= field[pos];
+    Field *trg_field= to->field[pos];
+    trg_field->store_field_maybe_null(src_field, false);
+    if (thd->is_error())
+      return true;
+  }
+  return false;
+}
+
+
+bool Virtual_tmp_table::sp_save_in_target_list(THD *thd,
+                                               const List<sp_fetch_target> &to)
+                                                                          const
+{
+  DBUG_ASSERT(s->fields == to.elements);
+  List<sp_fetch_target> targets(to);
+  List_iterator_fast<sp_fetch_target> target_iter(targets);
+  sp_fetch_target *trg;
+  uint pos;
+  for (pos= 0, trg= target_iter++; trg; pos++, (trg= target_iter++))
+  {
+    Sp_eval_expr_state state(thd);
+    Field *src_field= field[pos];
+    Field *trg_field= thd->get_variable(*trg)->field;
+    DBUG_ASSERT(trg_field);
+    if (!trg_field->type_handler()->is_scalar_type())
+    {
+      my_error(ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION, MYF(0),
+               trg_field->type_handler()->name().ptr(), "FETCH");
+      return true;
+    }
+    trg_field->store_field_maybe_null(src_field, false);
+    if (thd->is_error())
+      return true;
+  }
+  return false;
+}
 
 #ifdef USE_ARIA_FOR_TMP_TABLES
 /*
@@ -21169,113 +23875,128 @@ bool open_tmp_table(TABLE *table)
 
    RETURN
      FALSE - OK
-     TRUE  - Error
+     TRUE  - Error.  my_error() have been called
 */
 
 
-bool create_internal_tmp_table(TABLE *table, KEY *keyinfo, 
+bool create_internal_tmp_table(TABLE *table, KEY *org_keyinfo,
                                TMP_ENGINE_COLUMNDEF *start_recinfo,
                                TMP_ENGINE_COLUMNDEF **recinfo, 
                                ulonglong options)
 {
   int error;
-  MARIA_KEYDEF keydef;
+  MARIA_KEYDEF *keydefs= 0, *keydef;
   MARIA_UNIQUEDEF uniquedef;
   TABLE_SHARE *share= table->s;
   MARIA_CREATE_INFO create_info;
+  bool use_unique= false;
   DBUG_ENTER("create_internal_tmp_table");
 
   if (share->keys)
   {						// Get keys for ni_create
-    bool using_unique_constraint=0;
-    HA_KEYSEG *seg= (HA_KEYSEG*) alloc_root(&table->mem_root,
-                                            sizeof(*seg) * keyinfo->user_defined_key_parts);
-    if (!seg)
+    HA_KEYSEG *seg;
+    DBUG_ASSERT(share->key_parts);
+
+    if (!(multi_alloc_root(&table->mem_root,
+                           &seg, sizeof(*seg) * share->key_parts,
+                           &keydefs, sizeof(*keydefs) * share->keys,
+                           NullS)))
       goto err;
+    keydef= keydefs;
 
-    bzero(seg, sizeof(*seg) * keyinfo->user_defined_key_parts);
-    /*
-       Note that a similar check is performed during
-       subquery_types_allow_materialization. See MDEV-7122 for more details as
-       to why. Whenever this changes, it must be updated there as well, for
-       all tmp_table engines.
-    */
-    if (keyinfo->key_length > table->file->max_key_length() ||
-	keyinfo->user_defined_key_parts > table->file->max_key_parts() ||
-	share->uniques)
+    bzero(seg, sizeof(*seg) * share->key_parts);
+
+    /* Note that share->keys may change in the loop ! */
+    for (KEY *keyinfo= org_keyinfo, *end_keyinfo= keyinfo + share->keys;
+         keyinfo < end_keyinfo ;
+         keyinfo++)
     {
-      if (!share->uniques && !(keyinfo->flags & HA_NOSAME))
+      /*
+        Note that a similar check is performed during
+        subquery_types_allow_materialization. See MDEV-7122 for more details as
+        to why. Whenever this changes, it must be updated there as well, for
+        all tmp_table engines.
+      */
+      if (keyinfo->key_length > table->file->max_key_length() ||
+          keyinfo->user_defined_key_parts > table->file->max_key_parts() ||
+          (keyinfo->flags & (HA_UNIQUE_HASH | HA_BLOB_PART_KEY)))
       {
-        my_error(ER_INTERNAL_ERROR, MYF(0),
-                 "Using too big key for internal temp tables");
-        DBUG_RETURN(1);
-      }
+        if (!(keyinfo->flags & (HA_NOSAME | HA_UNIQUE_HASH)))
+        {
+          my_error(ER_INTERNAL_ERROR, MYF(0),
+                   "Using too big key for internal temp tables");
+          DBUG_RETURN(1);
+        }
+        /* Can't create a key; Make a unique constraint instead of a key */
+        share->total_keys= --share->keys;
+        share->key_parts-=     keyinfo->user_defined_key_parts;
+        share->ext_key_parts-= keyinfo->ext_key_parts;
+        use_unique= true;
+        bzero((char*) &uniquedef,sizeof(uniquedef));
+        uniquedef.keysegs= keyinfo->user_defined_key_parts;
+        uniquedef.seg=seg;
+        uniquedef.null_are_equal=1;
+        keyinfo->flags|= HA_UNIQUE_HASH;
+        keyinfo->algorithm= HA_KEY_ALG_UNIQUE_HASH;
 
-      /* Can't create a key; Make a unique constraint instead of a key */
-      share->keys=    0;
-      share->uniques= 1;
-      using_unique_constraint=1;
-      bzero((char*) &uniquedef,sizeof(uniquedef));
-      uniquedef.keysegs=keyinfo->user_defined_key_parts;
-      uniquedef.seg=seg;
-      uniquedef.null_are_equal=1;
+        /* Create extra column for hash value */
+        bzero((uchar*) *recinfo,sizeof(**recinfo));
+        (*recinfo)->type=   FIELD_CHECK;
+        (*recinfo)->length= MARIA_UNIQUE_HASH_LENGTH;
+        (*recinfo)++;
 
-      /* Create extra column for hash value */
-      bzero((uchar*) *recinfo,sizeof(**recinfo));
-      (*recinfo)->type=   FIELD_CHECK;
-      (*recinfo)->length= MARIA_UNIQUE_HASH_LENGTH;
-      (*recinfo)++;
-
-      /* Avoid warnings from valgrind */
-      bzero(table->record[0]+ share->reclength, MARIA_UNIQUE_HASH_LENGTH);
-      bzero(share->default_values+ share->reclength, MARIA_UNIQUE_HASH_LENGTH);
-      share->reclength+= MARIA_UNIQUE_HASH_LENGTH;
-    }
-    else
-    {
-      /* Create a key */
-      bzero((char*) &keydef,sizeof(keydef));
-      keydef.flag= keyinfo->flags & HA_NOSAME;
-      keydef.keysegs=  keyinfo->user_defined_key_parts;
-      keydef.seg= seg;
-    }
-    for (uint i=0; i < keyinfo->user_defined_key_parts ; i++,seg++)
-    {
-      Field *field=keyinfo->key_part[i].field;
-      seg->flag=     0;
-      seg->language= field->charset()->number;
-      seg->length=   keyinfo->key_part[i].length;
-      seg->start=    keyinfo->key_part[i].offset;
-      if (field->flags & BLOB_FLAG)
-      {
-	seg->type=
-	((keyinfo->key_part[i].key_type & FIELDFLAG_BINARY) ?
-	 HA_KEYTYPE_VARBINARY2 : HA_KEYTYPE_VARTEXT2);
-	seg->bit_start= (uint8)(field->pack_length() -
-                                portable_sizeof_char_ptr);
-	seg->flag= HA_BLOB_PART;
-	seg->length=0;			// Whole blob in unique constraint
+        /* Avoid warnings from valgrind */
+        bzero(table->record[0]+ share->reclength, MARIA_UNIQUE_HASH_LENGTH);
+        bzero(share->default_values+ share->reclength,
+              MARIA_UNIQUE_HASH_LENGTH);
+        share->stored_rec_length= share->reclength+= MARIA_UNIQUE_HASH_LENGTH;
       }
       else
       {
-	seg->type= keyinfo->key_part[i].type;
-        /* Tell handler if it can do suffic space compression */
-	if (field->real_type() == MYSQL_TYPE_STRING &&
-	    keyinfo->key_part[i].length > 32)
-	  seg->flag|= HA_SPACE_PACK;
+        /* Create a key */
+        bzero((char*) keydef,sizeof(*keydef));
+        /*
+          We are using a GROUP BY on something that contains NULL
+          In this case we have to tell Aria that two NULL should
+          on INSERT be regarded at the same value.
+        */
+        keydef->flag= (keyinfo->flags & HA_NOSAME) | HA_NULL_ARE_EQUAL;
+        keydef->keysegs=  keyinfo->user_defined_key_parts;
+        keydef->seg= seg;
+        keydef++;
       }
-      if (!(field->flags & NOT_NULL_FLAG))
+      for (uint i=0; i < keyinfo->user_defined_key_parts ; i++,seg++)
       {
-	seg->null_bit= field->null_bit;
-	seg->null_pos= (uint) (field->null_ptr - (uchar*) table->record[0]);
-	/*
-	  We are using a GROUP BY on something that contains NULL
-	  In this case we have to tell Aria that two NULL should
-	  on INSERT be regarded at the same value
-	*/
-	if (!using_unique_constraint)
-	  keydef.flag|= HA_NULL_ARE_EQUAL;
+        Field *field=keyinfo->key_part[i].field;
+        seg->flag=     0;
+        seg->language= field->charset()->number;
+        seg->length=   keyinfo->key_part[i].length;
+        seg->start=    keyinfo->key_part[i].offset;
+        if (field->flags & BLOB_FLAG)
+        {
+          seg->type=
+            ((keyinfo->key_part[i].key_type & FIELDFLAG_BINARY) ?
+             HA_KEYTYPE_VARBINARY2 : HA_KEYTYPE_VARTEXT2);
+          seg->bit_start= (uint8)(field->pack_length() -
+                                  portable_sizeof_char_ptr);
+          seg->flag= HA_BLOB_PART;
+          seg->length=0;		// Whole blob in unique constraint
+        }
+        else
+        {
+          seg->type= keyinfo->key_part[i].type;
+          /* Tell handler if it can do suffic space compression */
+          if (field->real_type() == MYSQL_TYPE_STRING &&
+              keyinfo->key_part[i].length > 32)
+            seg->flag|= HA_SPACE_PACK;
+        }
+        if (!(field->flags & NOT_NULL_FLAG))
+        {
+          seg->null_bit= field->null_bit;
+          seg->null_pos= (uint) (field->null_ptr - (uchar*) table->record[0]);
+        }
       }
+      keyinfo->index_flags= table->file->index_flags(0, 0, 1);
     }
   }
   bzero((char*) &create_info,sizeof(create_info));
@@ -21322,8 +24043,8 @@ bool create_internal_tmp_table(TABLE *table, KEY *keyinfo,
     }
 
     if (unlikely((error= maria_create(share->path.str, file_type, share->keys,
-                                      &keydef, (uint) (*recinfo-start_recinfo),
-                                      start_recinfo, share->uniques, &uniquedef,
+                                      keydefs, (uint) (*recinfo-start_recinfo),
+                                      start_recinfo, use_unique, &uniquedef,
                                       &create_info, create_flags))))
     {
       table->file->print_error(error,MYF(0));	/* purecov: inspected */
@@ -21370,12 +24091,12 @@ bool create_internal_tmp_table(TABLE *table, KEY *keyinfo,
 
    RETURN
      FALSE - OK
-     TRUE  - Error
+     TRUE  - Error ; my_error() has been called.
 */
 
 /* Create internal MyISAM temporary table */
 
-bool create_internal_tmp_table(TABLE *table, KEY *keyinfo, 
+bool create_internal_tmp_table(TABLE *table, KEY *org_keyinfo,
                                TMP_ENGINE_COLUMNDEF *start_recinfo,
                                TMP_ENGINE_COLUMNDEF **recinfo,
                                ulonglong options)
@@ -21390,11 +24111,12 @@ bool create_internal_tmp_table(TABLE *table, KEY *keyinfo,
   {						// Get keys for ni_create
     bool using_unique_constraint=0;
     HA_KEYSEG *seg= (HA_KEYSEG*) alloc_root(&table->mem_root,
-                                            sizeof(*seg) * keyinfo->user_defined_key_parts);
+                                            sizeof(*seg) *
+                                            share->user_defined_key_parts);
     if (!seg)
       goto err;
 
-    bzero(seg, sizeof(*seg) * keyinfo->user_defined_key_parts);
+    bzero(seg, sizeof(*seg) * share->user_defined_key_parts);
     /*
        Note that a similar check is performed during
        subquery_types_allow_materialization. See MDEV-7122 for more details as
@@ -21407,6 +24129,7 @@ bool create_internal_tmp_table(TABLE *table, KEY *keyinfo,
     {
       /* Can't create a key; Make a unique constraint instead of a key */
       share->keys=    0;
+      share->key_parts= share->ext_key_parts= 0;
       share->uniques= 1;
       using_unique_constraint=1;
       bzero((char*) &uniquedef,sizeof(uniquedef));
@@ -21445,7 +24168,7 @@ bool create_internal_tmp_table(TABLE *table, KEY *keyinfo,
 	seg->type=
 	((keyinfo->key_part[i].key_type & FIELDFLAG_BINARY) ?
 	 HA_KEYTYPE_VARBINARY2 : HA_KEYTYPE_VARTEXT2);
-	seg->bit_start= (uint8)(field->pack_length() - portable_sizeof_char_ptr);
+        seg->bit_start= (uint8) ((Field_blob*) field)->pack_length_no_ptr();
 	seg->flag= HA_BLOB_PART;
 	seg->length=0;			// Whole blob in unique constraint
       }
@@ -21470,6 +24193,8 @@ bool create_internal_tmp_table(TABLE *table, KEY *keyinfo,
 	  keydef.flag|= HA_NULL_ARE_EQUAL;
       }
     }
+    if (share->keys)
+      keyinfo->index_flags= table->file->index_flags(0, 0, 1);
   }
   MI_CREATE_INFO create_info;
   bzero((char*) &create_info,sizeof(create_info));
@@ -21504,26 +24229,360 @@ bool create_internal_tmp_table(TABLE *table, KEY *keyinfo,
 
 
 /*
-  If a HEAP table gets full, create a internal table in MyISAM or Maria
-  and copy all rows to this
+  Default row copier of create_internal_tmp_table_from_heap(): copy the
+  rows in table scan order, then append the pending record[0], whose write
+  filled the in-memory table, as a new row.
+
+  The pending row is appended from write_pending_row(), after the bulk
+  insert of the copy has ended, because the on-disk tmp engine serves a
+  bulk insert into an internal table with the indexes of that table
+  disabled (@see ha_maria::start_bulk_insert()). The pending row is the
+  only row of the conversion that can be a duplicate, so it is also the
+  only one whose write must be checked.
+*/
+
+class Tmp_table_default_copier: public Tmp_table_row_copier
+{
+public:
+  Tmp_table_default_copier(bool ignore_last_dupp_key_error_arg)
+    : ignore_last_dupp_key_error(ignore_last_dupp_key_error_arg) {}
+
+  int copy_rows(TABLE *from, TABLE *to) override;
+  int write_pending_row(TABLE *from, TABLE *to) override;
+
+private:
+  bool ignore_last_dupp_key_error;
+};
+
+
+int Tmp_table_default_copier::copy_rows(TABLE *from, TABLE *to)
+{
+  THD *thd= from->in_use;
+  int write_err;
+  DBUG_ENTER("Tmp_table_default_copier::copy_rows");
+
+  /*
+    copy all old rows from heap table to MyISAM table
+    This is the only code that uses record[1] to read/write but this
+    is safe as this is a temporary MyISAM table without timestamp/autoincrement
+    or partitioning.
+  */
+  while (!from->file->ha_rnd_next(to->record[1]))
+  {
+    write_err= to->file->ha_write_tmp_row(to->record[1]);
+    DBUG_EXECUTE_IF("raise_error", write_err= HA_ERR_FOUND_DUPP_KEY ;);
+    if (write_err)
+      DBUG_RETURN(write_err);
+    if (unlikely(thd->check_killed()))
+      DBUG_RETURN(-1);                          // The error is already reported
+  }
+
+  DBUG_RETURN(0);
+}
+
+
+int Tmp_table_default_copier::write_pending_row(TABLE *from, TABLE *to)
+{
+  int write_err;
+  DBUG_ENTER("Tmp_table_default_copier::write_pending_row");
+
+  /* copy row that filled HEAP table */
+  write_err= to->file->ha_write_tmp_row(from->record[0]);
+  DBUG_EXECUTE_IF("dup_pending_tmp_table_row",
+                  write_err= HA_ERR_FOUND_DUPP_UNIQUE ;);
+  if (unlikely(write_err))
+  {
+    if (to->file->is_fatal_error(write_err, HA_CHECK_DUP) ||
+        !ignore_last_dupp_key_error)
+      DBUG_RETURN(write_err);
+    duplicate_row_error= true;
+  }
+  DBUG_RETURN(0);
+}
+
+
+/*
+  The pending row is written from record[0], whose blob values can point
+  into the HEAP handler's shared reassembly buffer. Reading the other rows
+  of the table overwrites that buffer, so copy the values into memory that
+  stays valid until the pending row has been written.
+*/
+
+int Window_rowid_remapper::materialize_pending_blobs(TABLE *from)
+{
+  size_t total= 0;
+  uchar *pos;
+  uint *bf_end= from->s->blob_field + from->s->blob_fields;
+  DBUG_ENTER("Window_rowid_remapper::materialize_pending_blobs");
+
+  for (uint *bf= from->s->blob_field; bf < bf_end; bf++)
+  {
+    Field_blob *fb= (Field_blob*) from->field[*bf];
+    if (!fb->is_null())
+      total+= fb->get_length();
+  }
+  if (!total)
+    DBUG_RETURN(0);
+
+  if (!(pending_blob_buf= (uchar*) my_malloc(PSI_INSTRUMENT_ME, total,
+                                             MYF(MY_WME))))
+    DBUG_RETURN(-1);                            // The error is reported
+
+  pos= pending_blob_buf;
+  for (uint *bf= from->s->blob_field; bf < bf_end; bf++)
+  {
+    Field_blob *fb= (Field_blob*) from->field[*bf];
+    uint32 length;
+    if (fb->is_null() || !(length= fb->get_length()))
+      continue;
+    memcpy(pos, fb->get_ptr(), length);
+    fb->set_ptr(length, pos);
+    pos+= length;
+  }
+  DBUG_RETURN(0);
+}
+
+
+int Window_rowid_remapper::copy_rows(TABLE *from, TABLE *to)
+{
+  THD *thd= from->in_use;
+  /* The rowid sequence is either an array in memory or a temporary file */
+  const bool in_file= !sort->has_filesort_result_in_memory();
+  /* A position occupies the first bytes of its possibly wider slot */
+  const uint pos_length= from->file->ref_length;
+  uchar ref_buf[TMP_TABLE_MAX_REF_LENGTH];
+  uchar new_slot[TMP_TABLE_MAX_REF_LENGTH];
+  uchar *read_slot, *next_read_slot;
+  IO_CACHE new_seq;
+  int error;
+  my_bool found_pending __attribute__((unused))= FALSE;
+  DBUG_ENTER("Window_rowid_remapper::copy_rows");
+
+  new_ref_length= to->file->ref_length;
+  rows= (in_file ?
+         (ha_rows) (sort->io_cache.end_of_file / ref_length) :
+         sort->return_rows);
+
+  DBUG_ASSERT(ref_length <= TMP_TABLE_MAX_REF_LENGTH);
+  /*
+    The sequence slots fit the position of any engine an internal tmp table
+    can use (@see Filesort::min_ref_length). Should that ever break, the
+    sequence can not be rewritten in place: give up on the conversion and
+    let the caller report that the table is full.
+  */
+  if (new_ref_length > ref_length)
+  {
+    DBUG_ASSERT(0);
+    DBUG_RETURN(HA_ERR_RECORD_FILE_FULL);
+  }
+
+  if (materialize_pending_blobs(from))
+    DBUG_RETURN(-1);                            // The error is reported
+
+  if (in_file)
+  {
+    if (open_cached_file(&new_seq, mysql_tmpdir, TEMP_PREFIX,
+                         DISK_CHUNK_SIZE, MYF(MY_WME)))
+      DBUG_RETURN(-1);                          // The error is reported
+    if (reinit_io_cache(&sort->io_cache, READ_CACHE, 0, 0, 0))
+    {
+      error= -1;                                // The error is reported
+      goto err;
+    }
+  }
+
+  /*
+    The slots keep their width: a new position, which the check above
+    guarantees to fit, replaces the old one in the very slot it was read
+    from, zero-padded to the slot by new_slot.
+  */
+  bzero(new_slot, sizeof(new_slot));
+  read_slot= ref_buf;
+  next_read_slot= sort->record_pointers;
+
+  for (ha_rows n= rows; n != 0; n--)
+  {
+    uchar *record;
+    my_bool is_pending;
+
+    if (in_file)
+    {
+      if (my_b_read(&sort->io_cache, read_slot, ref_length))
+      {
+        error= -1;                              // The error is reported
+        goto err;
+      }
+    }
+    else
+    {
+      read_slot= next_read_slot;
+      next_read_slot+= ref_length;
+    }
+
+    if ((is_pending= !memcmp(read_slot, pending_ref, pos_length)))
+      record= from->record[0];                  // Its new image, not stored yet
+    else
+    {
+      if ((error= from->file->ha_rnd_pos(from->record[1], read_slot)))
+        goto err;
+      record= from->record[1];
+    }
+
+    if ((error= to->file->ha_write_tmp_row(record)))
+      goto err;
+    to->file->position(record);
+
+    /*
+      To keep the data at the same size as before, we store all row
+      pointers at the original ref length. Because of that we need to
+      use 'new_slot' as a temporary space, as new_ref_length may be less
+      than ref_length.
+    */
+    memcpy(new_slot, to->file->ref, new_ref_length);
+    if (in_file)
+    {
+      if (my_b_write(&new_seq, new_slot, ref_length))
+      {
+        error= -1;                              // The error is reported
+        goto err;
+      }
+    }
+    else
+      memcpy(read_slot, new_slot, ref_length);
+
+    if (is_pending)
+    {
+      memcpy(new_pending_ref_buf, to->file->ref, new_ref_length);
+      found_pending= TRUE;
+    }
+  }
+  /* The row that did not fit is one of the rows of the sequence */
+  DBUG_ASSERT(found_pending);
+
+  if (unlikely(thd->check_killed()))
+  {
+    error= -1;                                  // The error is reported
+    goto err;
+  }
+
+  if (in_file)
+  {
+    /*
+      Frame cursors read the sequence through slave caches of the master
+      cache, linked to it through next_file_user. The link survives the
+      replacement of the master, on the same address, so that the slaves
+      can still be ended when the cursors are told that the rowids were
+      rewritten, which re-creates them from the new master.
+    */
+    IO_CACHE *file_users= sort->io_cache.next_file_user;
+    /*
+      Make sure the file exists behind the cache: the readers of the
+      sequence seek in it, also when everything fits in the cache buffer.
+    */
+    if (my_b_flush_io_cache(&new_seq, 1) ||
+        reinit_io_cache(&new_seq, READ_CACHE, 0, 0, 0))
+    {
+      error= -1;                                // The error is reported
+      goto err;
+    }
+    close_cached_file(&sort->io_cache);
+    sort->io_cache= new_seq;
+    /*
+      The new master lives at the same address as the old one, so the
+      circular next_file_user list of the slaves does not need adjusting.
+    */
+    sort->io_cache.next_file_user= file_users;
+  }
+  DBUG_RETURN(0);
+
+err:
+  if (in_file)
+    close_cached_file(&new_seq);
+  DBUG_RETURN(error);
+}
+
+
+/*
+  Convert a HEAP tmp table that got full to a table in the on-disk tmp engine
+
+  SYNOPSIS
+    create_internal_tmp_table_from_heap()
+
+    thd                         Thread handle
+    table                       The HEAP table that ran out of memory.
+                                On success it is converted in place to use
+                                the on-disk engine (its handler and share
+                                are swapped for the new table's).
+    start_recinfo               Pointer to the first column definition of
+                                the table (used to create the new table).
+    end_recinfo                 Pointer to the end of the column
+                                definitions; may be updated by
+                                create_internal_tmp_table().
+    error                       The handler error that triggered the call.
+                                Only HA_ERR_RECORD_FILE_FULL on a HEAP
+                                table is handled; any other error/engine
+                                is reported and treated as fatal.
+    ignore_last_dupp_key_error  If TRUE, a duplicate-key error while
+                                writing the pending row (see below) is not
+                                treated as fatal; *is_duplicate is set
+                                instead.  Used e.g. for GROUP BY / DISTINCT.
+    is_duplicate                Set to TRUE when the pending row was a
+                                duplicate and the error was ignored, to
+                                FALSE otherwise.  Must be non-NULL.
+    copier                      Copies the rows; NULL for the default
+                                copier, which appends the pending row:
+                                table->record[0] holds a new row that
+                                overflowed the HEAP table and still needs
+                                to be written to the new table.  A caller
+                                for which the overflow happened while
+                                updating an existing row passes its own
+                                copier: table->record[0] then holds the
+                                failed update's new image of a row that is
+                                already in the table and must not be
+                                appended as an extra row.
+
+  DESCRIPTION OF THE COPY
+    The rows already stored in the HEAP table are copied by
+    Tmp_table_row_copier::copy_rows() within a bulk insert into the new
+    table, which the on-disk tmp engine may serve with the indexes of
+    that table disabled.  Those rows already satisfy every unique
+    constraint of the table, so they need no checking.  The pending row
+    does not, so it is written afterwards, by
+    Tmp_table_row_copier::write_pending_row(), once the bulk insert has
+    ended and the indexes are back in place.
+
+  DESCRIPTION
+    Creates a new internal temporary table using the on-disk tmp engine
+    (MyISAM or Aria) and copies all rows of the full HEAP table into it
+    with 'copier'.  On success the HEAP table is dropped and 'table' is
+    updated in place to refer to the new on-disk table, so callers can
+    keep using the same TABLE pointer.
+
+  RETURN
+    0   Success; 'table' now uses the on-disk engine
+    1   Error.  my_error() or handler::print_error() has been called.
+        Note that in this case table->file->ha_rnd_end() may already have
+        been called.
 */
 
 
 bool
 create_internal_tmp_table_from_heap(THD *thd, TABLE *table,
                                     TMP_ENGINE_COLUMNDEF *start_recinfo,
-                                    TMP_ENGINE_COLUMNDEF **recinfo, 
+                                    TMP_ENGINE_COLUMNDEF **end_recinfo,
                                     int error,
                                     bool ignore_last_dupp_key_error,
-                                    bool *is_duplicate)
+                                    bool *is_duplicate,
+                                    Tmp_table_row_copier *copier)
 {
   TABLE new_table;
   TABLE_SHARE share;
   const char *save_proc_info;
   int write_err= 0;
+  String tmp_alias;
+  Tmp_table_default_copier default_copier(ignore_last_dupp_key_error);
   DBUG_ENTER("create_internal_tmp_table_from_heap");
-  if (is_duplicate)
-    *is_duplicate= FALSE;
+  *is_duplicate= FALSE;
 
   if (table->s->db_type() != heap_hton || error != HA_ERR_RECORD_FILE_FULL)
   {
@@ -21553,12 +24612,15 @@ create_internal_tmp_table_from_heap(THD *thd, TABLE *table,
 
   new_table.no_rows= table->no_rows;
   if (create_internal_tmp_table(&new_table, table->key_info, start_recinfo,
-                                recinfo,
+                                end_recinfo,
                                 thd->lex->first_select_lex()->options |
 			        thd->variables.option_bits))
     goto err2;
   if (open_tmp_table(&new_table))
-    goto err1;
+  {
+    TMP_ENGINE_HTON->drop_table(TMP_ENGINE_HTON, new_table.s->path.str);
+    goto err2;
+  }
   if (table->file->indexes_are_disabled())
     new_table.file->ha_disable_indexes(key_map(0), false);
   table->file->ha_index_or_rnd_end();
@@ -21573,37 +24635,31 @@ create_internal_tmp_table_from_heap(THD *thd, TABLE *table,
     new_table.file->ha_start_bulk_insert(table->file->stats.records);
   }
 
+  if (!copier)
+    copier= &default_copier;
+  write_err= copier->copy_rows(table, &new_table);
+
+  if (!new_table.no_rows)
+  {
+    /* Also in case of errors, to end the bulk insert mode of the handler */
+    int end_err= new_table.file->ha_end_bulk_insert();
+    if (end_err && !write_err)
+      write_err= end_err;
+  }
   /*
-    copy all old rows from heap table to MyISAM table
-    This is the only code that uses record[1] to read/write but this
-    is safe as this is a temporary MyISAM table without timestamp/autoincrement
-    or partitioning.
+    Only now, with the indexes of the new table in place, can a write be
+    checked against them, so this is where the pending row goes.
   */
-  while (!table->file->ha_rnd_next(new_table.record[1]))
+  if (!write_err)
+    write_err= copier->write_pending_row(table, &new_table);
+
+  if (write_err)
   {
-    write_err= new_table.file->ha_write_tmp_row(new_table.record[1]);
-    DBUG_EXECUTE_IF("raise_error", write_err= HA_ERR_FOUND_DUPP_KEY ;);
-    if (write_err)
-      goto err;
-    if (unlikely(thd->check_killed()))
-      goto err_killed;
-  }
-  if (!new_table.no_rows && new_table.file->ha_end_bulk_insert())
+    if (write_err < 0)
+      goto err_killed;                          // The error is already reported
     goto err;
-  /* copy row that filled HEAP table */
-  if (unlikely((write_err=new_table.file->ha_write_tmp_row(table->record[0]))))
-  {
-    if (new_table.file->is_fatal_error(write_err, HA_CHECK_DUP) ||
-	!ignore_last_dupp_key_error)
-      goto err;
-    if (is_duplicate)
-      *is_duplicate= TRUE;
   }
-  else
-  {
-    if (is_duplicate)
-      *is_duplicate= FALSE;
-  }
+  *is_duplicate= copier->duplicate_row_error;
 
   /* remove heap table and change to use myisam table */
   (void) table->file->ha_rnd_end();
@@ -21613,9 +24669,18 @@ create_internal_tmp_table_from_heap(THD *thd, TABLE *table,
   plugin_unlock(0, table->s->db_plugin);
   share.db_plugin= my_plugin_lock(0, share.db_plugin);
   new_table.s= table->s;                       // Keep old share
+
+  /*
+    The following work with alias has to be done as new_table.alias() may have
+    been reallocated and we want to keep the original one.
+  */
+  tmp_alias.move(table->alias);
   *table= new_table;
+  table->alias.move(tmp_alias);
+  new_table.alias.free();
+  /* Get the new share */
   *table->s= share;
-  
+
   table->file->change_table_ptr(table, table->s);
   table->use_all_columns();
   if (save_proc_info)
@@ -21628,9 +24693,7 @@ create_internal_tmp_table_from_heap(THD *thd, TABLE *table,
   table->file->print_error(write_err, MYF(0));
 err_killed:
   (void) table->file->ha_rnd_end();
-  (void) new_table.file->ha_close();
- err1:
-  TMP_ENGINE_HTON->drop_table(TMP_ENGINE_HTON, new_table.s->path.str);
+  (void) new_table.file->drop_table(new_table.s->path.str);
  err2:
   delete new_table.file;
   thd_proc_info(thd, save_proc_info);
@@ -21661,6 +24724,13 @@ free_tmp_table(THD *thd, TABLE *entry)
       thd->tmp_tables_size+= (entry->file->stats.data_file_length +
                               entry->file->stats.index_file_length);
     }
+    /*
+      This is an internal temporary table, we should not call ha_drop_table()
+      as it will mark the transaction read/write
+    */
+    DBUG_ASSERT(entry->s->tmp_table == SYSTEM_TMP_TABLE ||
+                entry->s->tmp_table == INTERNAL_TMP_TABLE ||
+                entry->s->tmp_table == RESULT_TMP_TABLE);
     entry->file->drop_table(entry->s->path.str);
     delete entry->file;
     entry->file= NULL;
@@ -21670,16 +24740,30 @@ free_tmp_table(THD *thd, TABLE *entry)
   /* free blobs */
   for (Field **ptr=entry->field ; *ptr ; ptr++)
     (*ptr)->free();
+  /*
+    Free GROUP BY key fields. group->field is created by new_key_field()
+    and points into the group buffer, not into entry->field[], so the
+    loop above doesn't cover them.
+    TABLE::group is a union with TABLE::context (for hlindexes) but is
+    NULL-initialized by bzero in create_tmp_table and only set non-NULL
+    by finalize() for GROUP BY tables.  Callers that pass a non-NULL
+    group to create_tmp_table must heap-allocate the ORDER (e.g. via
+    alloc_root) so table->group remains valid until free_tmp_table.
+  */
+  for (ORDER *group= entry->group ; group ; group= group->next)
+    if (group->field)
+      group->field->free();
 
   if (entry->temp_pool_slot != MY_BIT_NONE)
-    bitmap_lock_clear_bit(&temp_pool, entry->temp_pool_slot);
+    temp_pool_clear_bit(entry->temp_pool_slot);
 
   plugin_unlock(0, entry->s->db_plugin);
   entry->alias.free();
 
   if (entry->pos_in_table_list && entry->pos_in_table_list->table)
   {
-    DBUG_ASSERT(entry->pos_in_table_list->table == entry);
+    DBUG_ASSERT(entry->pos_in_table_list->table == entry ||
+                entry->pos_in_table_list->merged_for_insert);
     entry->pos_in_table_list->table= NULL;
   }
 
@@ -21717,7 +24801,7 @@ void set_postjoin_aggr_write_func(JOIN_TAB *tab)
       Note for MyISAM tmp tables: if uniques is true keys won't be
       created.
     */
-    if (table->s->keys && !table->s->uniques)
+    if (table->s->keys && !table->s->have_unique_constraint())
     {
       DBUG_PRINT("info",("Using end_update"));
       aggr->set_write_func(end_update);
@@ -21806,6 +24890,7 @@ do_select(JOIN *join, Procedure *procedure)
 {
   int rc= 0;
   enum_nested_loop_state error= NESTED_LOOP_OK;
+  uint top_level_tables= join->exec_join_tab_cnt();
   DBUG_ENTER("do_select");
 
   if (join->pushdown_query)
@@ -21822,8 +24907,9 @@ do_select(JOIN *join, Procedure *procedure)
 
     if (join->pushdown_query->store_data_in_temp_table)
     {
-      JOIN_TAB *last_tab= join->join_tab + join->exec_join_tab_cnt();
+      JOIN_TAB *last_tab= join->join_tab + top_level_tables;
       last_tab->next_select= end_send;
+      last_tab->cached_pfs_batch_update= last_tab->pfs_batch_update();
 
       enum_nested_loop_state state= last_tab->aggr->end_send();
       if (state >= NESTED_LOOP_OK)
@@ -21840,6 +24926,7 @@ do_select(JOIN *join, Procedure *procedure)
   
   join->procedure= procedure;
   join->duplicate_rows= join->send_records=0;
+
   if (join->only_const_tables() && !join->need_tmp)
   {
     Next_select_func end_select= setup_end_select_func(join);
@@ -21848,12 +24935,11 @@ do_select(JOIN *join, Procedure *procedure)
       HAVING will be checked after processing aggregate functions,
       But WHERE should checked here (we alredy have read tables).
       Notice that make_join_select() splits all conditions in this case
-      into two groups exec_const_cond and outer_ref_cond.
-      If join->table_count == join->const_tables then it is
-      sufficient to check only the condition pseudo_bits_cond.
+      into two groups exec_const_cond and outer_ref_cond.  exec_const_cond
+      is checked before the join starts, and it is sufficient to check
+      only the condition outer_ref_cond.
     */
-    DBUG_ASSERT(join->outer_ref_cond == NULL);
-    if (!join->pseudo_bits_cond || join->pseudo_bits_cond->val_bool())
+    if (!join->outer_ref_cond || join->outer_ref_cond->val_bool())
     {
       // HAVING will be checked by end_select
       error= (*end_select)(join, 0, 0);
@@ -21865,8 +24951,7 @@ do_select(JOIN *join, Procedure *procedure)
         here.  join->send_records is increased on success in end_send(),
         so we don't touch it here.
       */
-      join->join_examined_rows++;
-      DBUG_ASSERT(join->join_examined_rows <= 1);
+      join->thd->inc_examined_row_count_fast();
     }
     else if (join->send_row_on_empty_set())
     {
@@ -21913,6 +24998,17 @@ do_select(JOIN *join, Procedure *procedure)
                                                  join->select_lex->select_number))
                           dbug_serve_apcs(join->thd, 1);
                    );
+
+  /*
+    We have to update the cached_pfs_batch_update as
+    join_tab->select_cond may have changed.
+
+    This can happen in case of group by where some sub queries are not
+    needed anymore.  This is checked by main.ps
+  */
+    if (top_level_tables)
+      join->join_tab[top_level_tables-1].cached_pfs_batch_update=
+        join->join_tab[top_level_tables-1].pfs_batch_update();
 
     JOIN_TAB *join_tab= join->join_tab +
                         (join->tables_list ? join->const_tables : 0);
@@ -22015,6 +25111,8 @@ bool instantiate_tmp_table(TABLE *table, KEY *keyinfo,
                            TMP_ENGINE_COLUMNDEF **recinfo,
                            ulonglong options)
 {
+  DBUG_ASSERT(table->s->keys == 0 || table->key_info == keyinfo);
+  DBUG_ASSERT(table->s->keys <= 1);
   if (table->s->db_type() == TMP_ENGINE_HTON)
   {
     /*
@@ -22045,7 +25143,7 @@ bool instantiate_tmp_table(TABLE *table, KEY *keyinfo,
   @param end_records  TRUE <=> all records were accumulated, send them further
 
   @details
-  This function accumulates records of the aggreagation operation for 
+  This function accumulates records of the aggregation operation for
   the node join_tab from the execution plan in a tmp table. To add a new
   record the function calls join_tab->aggr->put_records.
   When there is no more records to save, in this
@@ -22121,7 +25219,7 @@ sub_select_postjoin_aggr(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
   NOTES
     The function implements the algorithmic schema for both Blocked Nested
     Loop Join and Batched Key Access Join. The difference can be seen only at
-    the level of of the implementation of the put_record and join_records
+    the level of the implementation of the put_record and join_records
     virtual methods for the cache object associated with the join_tab.
     The put_record method accumulates records in the cache, while the 
     join_records method builds all matching join records and send them into
@@ -22289,7 +25387,7 @@ sub_select_cache(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
     the predicate (t2.b=5 OR t2.b IS NULL) can not be checked until
     t4.a=t2.a becomes true. 
     In order not to re-evaluate the predicates that were already evaluated
-    as attached pushed down predicates, a pointer to the the first
+    as attached pushed down predicates, a pointer to the first
     most inner unmatched table is maintained in join_tab->first_unmatched.
     Thus, when the first row from t5 with t5.a=t3.a is found
     this pointer for t5 is changed from t4 to t2.             
@@ -22303,7 +25401,7 @@ sub_select_cache(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
   @param join      pointer to the structure providing all context info for
                    the query
   @param join_tab  the first next table of the execution plan to be retrieved
-  @param end_records  true when we need to perform final steps of retrival   
+  @param end_records  true when we need to perform final steps of retrieval
 
   @return
     return one of enum_nested_loop_state, except NESTED_LOOP_NO_MORE_ROWS.
@@ -22312,6 +25410,8 @@ sub_select_cache(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
 enum_nested_loop_state
 sub_select(JOIN *join,JOIN_TAB *join_tab,bool end_of_records)
 {
+  int error;
+  enum_nested_loop_state rc;
   DBUG_ENTER("sub_select");
 
   if (join_tab->split_derived_to_update && !end_of_records)
@@ -22342,10 +25442,7 @@ sub_select(JOIN *join,JOIN_TAB *join_tab,bool end_of_records)
   }
   join_tab->tracker->r_scans++;
 
-  int error;
-  enum_nested_loop_state rc= NESTED_LOOP_OK;
-  READ_RECORD *info= &join_tab->read_record;
-
+  rc= NESTED_LOOP_OK;
 
   for (SJ_TMP_TABLE *flush_dups_table= join_tab->flush_weedout_table;
        flush_dups_table;
@@ -22357,11 +25454,22 @@ sub_select(JOIN *join,JOIN_TAB *join_tab,bool end_of_records)
   if (!join_tab->preread_init_done && join_tab->preread_init())
     DBUG_RETURN(NESTED_LOOP_ERROR);
 
-  if (join_tab->build_range_rowid_filter_if_needed())
-    DBUG_RETURN(NESTED_LOOP_ERROR);
-
-  if (join_tab->rowid_filter && join_tab->rowid_filter->is_empty())
-    rc= NESTED_LOOP_NO_MORE_ROWS;
+  if (unlikely(join_tab->rowid_filter))
+  {
+    if (unlikely(join_tab->need_to_build_rowid_filter))
+    {
+      if (join_tab->build_range_rowid_filter())
+        DBUG_RETURN(NESTED_LOOP_ERROR);
+      /*
+        We have to check join_tab->rowid_filter again as the above
+        function may have cleared it in case of errors.
+      */
+      if (join_tab->rowid_filter && join_tab->rowid_filter->is_empty())
+        rc= NESTED_LOOP_NO_MORE_ROWS;
+    }
+    else if (join_tab->rowid_filter->is_empty())
+      rc= NESTED_LOOP_NO_MORE_ROWS;
+  }
 
   join->return_tab= join_tab;
 
@@ -22378,7 +25486,7 @@ sub_select(JOIN *join,JOIN_TAB *join_tab,bool end_of_records)
     if (join_tab->on_precond && !join_tab->on_precond->val_bool())
       rc= NESTED_LOOP_NO_MORE_ROWS;
   }
-  join->thd->get_stmt_da()->reset_current_row_for_warning();
+  join->thd->get_stmt_da()->reset_current_row_for_warning(1);
 
   if (rc != NESTED_LOOP_NO_MORE_ROWS &&
       (rc= join_tab_execution_startup(join_tab)) < 0)
@@ -22387,8 +25495,8 @@ sub_select(JOIN *join,JOIN_TAB *join_tab,bool end_of_records)
   if (join_tab->loosescan_match_tab)
     join_tab->loosescan_match_tab->found_match= FALSE;
 
-  const bool pfs_batch_update= join_tab->pfs_batch_update(join);
-  if (pfs_batch_update)
+  DBUG_ASSERT(join_tab->cached_pfs_batch_update == join_tab->pfs_batch_update());
+  if (join_tab->cached_pfs_batch_update)
     join_tab->table->file->start_psi_batch_mode();
 
   if (rc != NESTED_LOOP_NO_MORE_ROWS)
@@ -22399,11 +25507,9 @@ sub_select(JOIN *join,JOIN_TAB *join_tab,bool end_of_records)
     rc= evaluate_join_record(join, join_tab, error);
   }
 
-  /* 
-    Note: psergey has added the 2nd part of the following condition; the 
-    change should probably be made in 5.1, too.
-  */
   bool skip_over= FALSE;
+  READ_RECORD *info= &join_tab->read_record;
+
   while (rc == NESTED_LOOP_OK && join->return_tab >= join_tab)
   {
     if (join_tab->loosescan_match_tab && 
@@ -22438,15 +25544,21 @@ sub_select(JOIN *join,JOIN_TAB *join_tab,bool end_of_records)
     rc= evaluate_join_record(join, join_tab, error);
   }
 
-  if (rc == NESTED_LOOP_NO_MORE_ROWS &&
-      join_tab->last_inner && !join_tab->found)
-    rc= evaluate_null_complemented_join_record(join, join_tab);
+  if (rc == NESTED_LOOP_NO_MORE_ROWS)
+  {
+    if (join_tab->last_inner && !join_tab->found)
+    {
+      rc= evaluate_null_complemented_join_record(join, join_tab);
+      if (rc == NESTED_LOOP_NO_MORE_ROWS)
+        rc= NESTED_LOOP_OK;
+    }
+    else
+      rc= NESTED_LOOP_OK;
+  }
 
-  if (pfs_batch_update)
+  if (join_tab->cached_pfs_batch_update)
     join_tab->table->file->end_psi_batch_mode();
 
-  if (rc == NESTED_LOOP_NO_MORE_ROWS)
-    rc= NESTED_LOOP_OK;
   DBUG_RETURN(rc);
 }
 
@@ -22473,7 +25585,6 @@ evaluate_join_record(JOIN *join, JOIN_TAB *join_tab,
   ha_rows found_records=join->found_records;
   COND *select_cond= join_tab->select_cond;
   bool select_cond_result= TRUE;
-
   DBUG_ENTER("evaluate_join_record");
   DBUG_PRINT("enter",
              ("evaluate_join_record join: %p  join_tab: %p  "
@@ -22501,7 +25612,7 @@ evaluate_join_record(JOIN *join, JOIN_TAB *join_tab,
       DBUG_RETURN(NESTED_LOOP_ERROR);
   }
 
-  if (!select_cond || select_cond_result)
+  if (select_cond_result)
   {
     /*
       There is no select condition or the attached pushed down
@@ -22618,9 +25729,9 @@ evaluate_join_record(JOIN *join, JOIN_TAB *join_tab,
       of the newly activated predicates is evaluated as false
       (See above join->return_tab= tab).
     */
-    join->join_examined_rows++;
-    DBUG_PRINT("counts", ("join->examined_rows++: %lu  found: %d",
-                          (ulong) join->join_examined_rows, (int) found));
+    join->thd->inc_examined_row_count_fast();
+    DBUG_PRINT("counts", ("examined_rows: %llu  found: %d",
+                          (ulonglong) join->thd->m_examined_row_count, (int) found));
 
     if (found)
     {
@@ -22656,7 +25767,7 @@ evaluate_join_record(JOIN *join, JOIN_TAB *join_tab,
       The condition pushed down to the table join_tab rejects all rows
       with the beginning coinciding with the current partial join.
     */
-    join->join_examined_rows++;
+    join->thd->inc_examined_row_count_fast();
   }
 
   join->thd->get_stmt_da()->inc_current_row_for_warning();
@@ -22685,7 +25796,7 @@ evaluate_null_complemented_join_record(JOIN *join, JOIN_TAB *join_tab)
   COND *select_cond;
   for ( ; join_tab <= last_inner_tab ; join_tab++)
   {
-    /* Change the the values of guard predicate variables. */
+    /* Change the values of guard predicate variables. */
     join_tab->found= 1;
     join_tab->not_null_compl= 0;
     /* The outer row is complemented by nulls for each inner tables */
@@ -22817,12 +25928,16 @@ join_read_const_table(THD *thd, JOIN_TAB *tab, POSITION *pos)
   if (tab->table->pos_in_table_list->is_materialized_derived() &&
       !tab->table->pos_in_table_list->fill_me)
   {
+    DBUG_ASSERT(0);
     //TODO: don't get here at all
-    /* Skip materialized derived tables/views. */
+    /*
+      Skip materialized derived tables/views as they temporary table is not
+      opened yet.
+    */
     DBUG_RETURN(0);
   }
-  else if (tab->table->pos_in_table_list->jtbm_subselect && 
-          tab->table->pos_in_table_list->jtbm_subselect->is_jtbm_const_tab)
+  else if (tab->table->pos_in_table_list->jtbm_subselect &&
+           tab->table->pos_in_table_list->jtbm_subselect->is_jtbm_const_tab)
   {
     /* Row will not be found */
     int res;
@@ -22838,7 +25953,7 @@ join_read_const_table(THD *thd, JOIN_TAB *tab, POSITION *pos)
     {						// Info for DESCRIBE
       tab->info= ET_CONST_ROW_NOT_FOUND;
       /* Mark for EXPLAIN that the row was not found */
-      pos->records_read=0.0;
+      pos->records_read= pos->records_out= 0.0;
       pos->ref_depend_map= 0;
       if (!table->pos_in_table_list->outer_join || error > 0)
 	DBUG_RETURN(error);
@@ -22851,20 +25966,12 @@ join_read_const_table(THD *thd, JOIN_TAB *tab, POSITION *pos)
   }
   else
   {
-    if (/*!table->file->key_read && */
-        table->covering_keys.is_set(tab->ref.key) && !table->no_keyread &&
-        (int) table->reginfo.lock_type <= (int) TL_READ_HIGH_PRIORITY)
-    {
-      table->file->ha_start_keyread(tab->ref.key);
-      tab->index= tab->ref.key;
-    }
     error=join_read_const(tab);
-    table->file->ha_end_keyread();
     if (unlikely(error))
     {
       tab->info= ET_UNIQUE_ROW_NOT_FOUND;
       /* Mark for EXPLAIN that the row was not found */
-      pos->records_read=0.0;
+      pos->records_read= pos->records_out= 0.0;
       pos->ref_depend_map= 0;
       if (!table->pos_in_table_list->outer_join || error > 0)
 	DBUG_RETURN(error);
@@ -22920,7 +26027,6 @@ join_read_const_table(THD *thd, JOIN_TAB *tab, POSITION *pos)
   DBUG_RETURN(0);
 }
 
-
 /**
   Read a constant table when there is at most one matching row, using a table
   scan.
@@ -22938,9 +26044,23 @@ join_read_system(JOIN_TAB *tab)
   int error;
   if (table->status & STATUS_GARBAGE)		// If first read
   {
-    if (unlikely((error=
-                  table->file->ha_read_first_row(table->record[0],
-                                                 table->s->primary_key))))
+    /* Prepare to capture the constant row for the Optimizer Context */
+    Opt_ctx_recorder_state state;
+    if (Optimizer_context_recorder *rec= tab->join->thd->opt_ctx_recorder)
+      rec->prepare_captured_row_read(table, &state);
+
+    error= table->file->ha_read_first_row(table->record[0],
+                                          table->s->primary_key);
+
+    /* Capture the constant row for the Optimizer Context. */
+    if (Optimizer_context_recorder *rec= tab->join->thd->opt_ctx_recorder)
+    {
+      if (!error)
+        rec->record_current_table_row(table);
+      rec->finish_captured_row_read(&state);
+    }
+
+    if (unlikely(error))
     {
       if (error != HA_ERR_END_OF_FILE)
 	return report_error(table, error);
@@ -22949,7 +26069,8 @@ join_read_system(JOIN_TAB *tab)
       empty_record(table);			// Make empty record
       return -1;
     }
-    store_record(table,record[1]);
+
+    store_record(table, record[1]);     // cache the row the optimizer used
   }
   else if (!table->status)			// Only happens with left join
     restore_record(table,record[1]);			// restore old record
@@ -22980,10 +26101,34 @@ join_read_const(JOIN_TAB *tab)
       error=HA_ERR_KEY_NOT_FOUND;
     else
     {
-      error= table->file->ha_index_read_idx_map(table->record[0],tab->ref.key,
-                                                (uchar*) tab->ref.key_buff,
-                                                make_prev_keypart_map(tab->ref.key_parts),
-                                                HA_READ_KEY_EXACT);
+      handler *file= table->file;
+      if (table->covering_keys.is_set(tab->ref.key) && !table->no_keyread &&
+          (int) table->reginfo.lock_type <= (int) TL_READ_HIGH_PRIORITY)
+      {
+        file->ha_start_keyread(tab->ref.key);
+        /* This is probably needed for analyze table */
+        tab->index= tab->ref.key;
+      }
+
+      /* Prepare to capture the constant row for the Optimizer Context */
+      Opt_ctx_recorder_state state;
+      if (Optimizer_context_recorder *rec= tab->join->thd->opt_ctx_recorder)
+        rec->prepare_captured_row_read(table, &state);
+
+      error= file->
+        ha_index_read_idx_map(table->record[0],tab->ref.key,
+                              (uchar*) tab->ref.key_buff,
+                              make_prev_keypart_map(tab->ref.key_parts),
+                              HA_READ_KEY_EXACT);
+
+      /* Capture the constant row for the Optimizer Context */
+      if (Optimizer_context_recorder *rec= tab->join->thd->opt_ctx_recorder)
+      {
+        if (!error)
+          rec->record_current_table_row(table);
+        rec->finish_captured_row_read(&state);
+      }
+      file->ha_end_keyread();
     }
     if (unlikely(error))
     {
@@ -22994,7 +26139,7 @@ join_read_const(JOIN_TAB *tab)
 	return report_error(table, error);
       return -1;
     }
-    store_record(table,record[1]);
+    store_record(table, record[1]);      // cache the row the optimizer used
   }
   else if (!(table->status & ~STATUS_NULL_ROW))	// Only happens with left join
   {
@@ -23216,6 +26361,20 @@ join_read_last_key(JOIN_TAB *tab)
     report_error(table,error);
     return -1;
   }
+
+  /*
+    Tell the storage engine what the range endpoint is so that it can stop
+    scanning once it has hit that point.
+   */
+  key_range range_endpoint
+  {
+    tab->ref.key_buff,
+    tab->ref.key_length,
+    make_prev_keypart_map(tab->ref.key_parts),
+    HA_READ_PREFIX_LAST
+  };
+  table->file->set_end_range(&range_endpoint, handler::RANGE_SCAN_DESC);
+
   if (unlikely((error=
                 table->file->ha_index_read_map(table->record[0],
                                                tab->ref.key_buff,
@@ -23327,6 +26486,13 @@ test_if_quick_select(JOIN_TAB *tab)
     tab->table->file->ha_index_or_rnd_end();
 
   quick_select_return res;
+  Json_writer_object wrapper(tab->join->thd);
+  Json_writer_object range_fer(tab->join->thd,
+                               "range-checked-for-each-record");
+  range_fer.add_select_number(tab->join->select_lex->select_number);
+  range_fer.add("loop", tab->join->explain->time_tracker.get_loops());
+
+  Json_writer_array rows_est(tab->join->thd, "rows_estimation");
   res= tab->select->test_quick_select(tab->join->thd, tab->keys,
                                       (table_map) 0, HA_POS_ERROR, 0,
                                       FALSE, /*remove where parts*/FALSE,
@@ -23365,9 +26531,11 @@ int test_if_use_dynamic_range_scan(JOIN_TAB *join_tab)
     return 0;
 }
 
+
 int join_init_read_record(JOIN_TAB *tab)
 {
   bool need_unpacking= FALSE;
+  /* TODO: s/tab->join/join/g in this function */
   JOIN *join= tab->join;
   /* 
     Note: the query plan tree for the below operations is constructed in
@@ -23382,8 +26550,11 @@ int join_init_read_record(JOIN_TAB *tab)
     need_unpacking= tbl ? tbl->is_sjm_scan_table() : FALSE;
   }
 
-  if (tab->build_range_rowid_filter_if_needed())
-    return 1;
+  if (tab->need_to_build_rowid_filter)
+  {
+    if (tab->build_range_rowid_filter())
+      return 1;  /* Fatal error */
+  }
 
   if (tab->filesort && tab->sort_table())     // Sort table.
     return 1;
@@ -23414,11 +26585,34 @@ int join_init_read_record(JOIN_TAB *tab)
   */
   save_copy=     tab->read_record.copy_field;
   save_copy_end= tab->read_record.copy_field_end;
-  
-  if (init_read_record(&tab->read_record, tab->join->thd, tab->table,
-                       tab->select, tab->filesort_result, 1, 1, FALSE))
-    return 1;
 
+  init_table_full_scan_if_needed(tab->table,
+                                 tab->select ? tab->select->cond : NULL,
+                                 join->unit->lim.get_select_limit());
+
+  /*
+    JT_NEXT means that we should use an index scan on index 'tab->index'
+    However if filesort is set, the table was already sorted above
+    and now have to retrieve the rows from the tmp file or by rnd_pos()
+    If !(tab->select && tab->select->quick)) it means that we are
+    in "Range checked for each record" and we better let the normal
+    init_read_record() handle this case
+  */
+
+  if (tab->type == JT_NEXT && ! tab->filesort &&
+      !(tab->select && tab->select->quick))
+  {
+    /* Used with covered_index scan or force index */
+    if (init_read_record_idx(&tab->read_record, tab->join->thd, tab->table,
+                             1, tab->index, 0))
+      return 1;
+  }
+  else
+  {
+    if (init_read_record(&tab->read_record, tab->join->thd, tab->table,
+                         tab->select, tab->filesort_result, 1, 1, FALSE))
+      return 1;
+  }
   tab->read_record.copy_field=     save_copy;
   tab->read_record.copy_field_end= save_copy_end;
 
@@ -23447,7 +26641,7 @@ JOIN_TAB::sort_table()
                                             JOIN::ordered_index_order_by :
                                             JOIN::ordered_index_group_by));
   rc= create_sort_index(join->thd, join, this, NULL);
-  /* Disactivate rowid filter if it was used when creating sort index */
+  /* Deactivate rowid filter if it was used when creating sort index */
   if (rowid_filter)
     table->file->rowid_filter_is_active= false;
   return (rc != 0);
@@ -23465,14 +26659,34 @@ join_read_first(JOIN_TAB *tab)
               !table->covering_keys.is_set(tab->index) ||
               table->file->keyread == tab->index);
   tab->table->status=0;
-  tab->read_record.read_record_func= join_read_next;
   tab->read_record.table=table;
-  if (!table->file->inited)
-    error= table->file->ha_index_init(tab->index, tab->sorted);
-  if (likely(!error))
-    error= table->file->prepare_index_scan();
-  if (unlikely(error) ||
-      unlikely(error= tab->table->file->ha_index_first(tab->table->record[0])))
+  init_table_full_scan_if_needed(tab->table,
+                                 tab->select ? tab->select->cond : NULL,
+                                 tab->join->unit->lim.get_select_limit());
+  if (tab->index >= table->s->keys)
+  {
+    ORDER *order= tab->full_index_scan_order;
+    DBUG_ASSERT(tab->index < table->s->total_keys);
+    DBUG_ASSERT(tab->index == table->s->keys);
+    DBUG_ASSERT(tab->sorted);
+    DBUG_ASSERT(order);
+    DBUG_ASSERT(order->next == NULL);
+    DBUG_ASSERT(order->item[0]->real_item()->type() == Item::FUNC_ITEM);
+    tab->read_record.read_record_func= join_hlindex_read_next;
+    error= tab->table->hlindex_read_first(tab->index, *order->item,
+                                          tab->join->select_limit);
+  }
+  else
+  {
+    tab->read_record.read_record_func= join_read_next;
+    if (!table->file->inited)
+      error= table->file->ha_index_init(tab->index, tab->sorted);
+    if (!error)
+      error= table->file->prepare_index_scan();
+    if (!error)
+      error= tab->table->file->ha_index_first(tab->table->record[0]);
+  }
+  if (error)
   {
     if (error != HA_ERR_KEY_NOT_FOUND && error != HA_ERR_END_OF_FILE)
       report_error(table, error);
@@ -23493,6 +26707,14 @@ join_read_next(READ_RECORD *info)
 }
 
 
+static int join_hlindex_read_next(READ_RECORD *info)
+{
+  if (int error= info->table->hlindex_read_next())
+    return report_error(info->table, error);
+  return 0;
+}
+
+
 static int
 join_read_last(JOIN_TAB *tab)
 {
@@ -23506,6 +26728,9 @@ join_read_last(JOIN_TAB *tab)
   tab->table->status=0;
   tab->read_record.read_record_func= join_read_prev;
   tab->read_record.table=table;
+  init_table_full_scan_if_needed(tab->table,
+                                 tab->select ? tab->select->cond : NULL,
+                                 tab->join->unit->lim.get_select_limit());
   if (!table->file->inited)
     error= table->file->ha_index_init(tab->index, 1);
   if (likely(!error))
@@ -23637,6 +26862,7 @@ end_send(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
   {
     if (join->procedure && join->procedure->end_of_records())
       DBUG_RETURN(NESTED_LOOP_ERROR);
+    debug_crash_here("ddl_log_create_after_send_data");
     DBUG_RETURN(NESTED_LOOP_OK);
   }
 
@@ -23647,7 +26873,14 @@ end_send(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
     copy_fields(&join->tmp_table_param);
   }
   if (join->having && join->having->val_bool() == 0)
+  {
+    /*
+      If we have HAVING clause and it is not satisfied, we don't send
+      the row to the client, but rownum should be incremented.
+    */
+    join->accepted_rows++;
     DBUG_RETURN(NESTED_LOOP_OK);               // Didn't match having
+  }
   if (join->procedure)
   {
     if (join->procedure->send_row(join->procedure_fields_list))
@@ -23785,14 +27018,11 @@ end_send_group(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
     join->fields.
   */
   List<Item> *fields= join_tab ? (join_tab-1)->fields : join->fields;
+  bool empty_set_send_rollup_total= false;
   DBUG_ENTER("end_send_group");
 
-  if (!join->items3.is_null() && !join->set_group_rpa)
-  {
-    /* Move ref_pointer_array to points to items3 */
-    join->set_group_rpa= true;
+  if (!join->items3.is_null() && join->current_ref_ptrs != join->items3)
     join->set_items_ref_array(join->items3);
-  }
 
   if (!join->first_record || end_of_records ||
       (idx=test_if_group_changed(join->group_fields)) >= 0)
@@ -23800,7 +27030,8 @@ end_send_group(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
 
     if (!join->group_sent &&
         (join->first_record ||
-         (end_of_records && !join->group && !join->group_optimized_away)))
+         join->need_empty_set_row(end_of_records,
+                                  &empty_set_send_rollup_total)))
     {
       table_map cleared_tables= (table_map) 0;
       if (join->procedure)
@@ -23856,7 +27087,8 @@ end_send_group(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
 	    join->send_records++;
             join->group_sent= true;
 	  }
-	  if (unlikely(join->rollup.state != ROLLUP::STATE_NONE && error <= 0))
+	  if (unlikely(join->rollup.state != ROLLUP::STATE_NONE &&
+                 !empty_set_send_rollup_total && error <= 0))
 	  {
 	    if (join->rollup_send_data((uint) (idx+1)))
 	      error= 1;
@@ -23957,14 +27189,13 @@ end_write(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
         if (likely(!table->file->is_fatal_error(error, HA_CHECK_DUP)))
 	  goto end;                             // Ignore duplicate keys
         bool is_duplicate;
-	if (create_internal_tmp_table_from_heap(join->thd, table, 
+	if (create_internal_tmp_table_from_heap(join->thd, table,
                                                 join_tab->tmp_table_param->start_recinfo,
                                                 &join_tab->tmp_table_param->recinfo,
-                                                error, 1, &is_duplicate))
+                                                error, 1, &is_duplicate, NULL))
 	  DBUG_RETURN(NESTED_LOOP_ERROR);        // Not a table_is_full error
         if (is_duplicate)
           goto end;
-	table->s->uniques=0;			// To ensure rows are the same
       }
       if (++join_tab->send_records >=
             join_tab->tmp_table_param->end_write_records &&
@@ -24010,6 +27241,60 @@ end:
   @seealso end_unique_update()
 */
 
+/*
+  Convert a HEAP temp table to Aria after ha_update_tmp_row() fails with
+  HA_ERR_RECORD_FILE_FULL, then re-locate the duplicate row and retry the
+  update.
+
+  After conversion the HEAP blocks are freed, so any blob pointers in
+  record[0] that referenced HEAP memory become dangling.  We re-derive
+  record[0] by reading the pre-update row from Aria (ha_rnd_pos into
+  record[1], restore_record, update_tmptable_sum_func) before retrying.
+  update_field() is stateless (reads result_field + args[0], writes
+  result_field) so re-running it on the pre-update values is safe and
+  produces the correct post-update result.
+
+  @return 0  success (table converted, update applied, index re-opened)
+  @return -1 error (already printed)
+*/
+
+static int
+convert_heap_to_aria_update(JOIN *join, JOIN_TAB *join_tab,
+                            TABLE *table, int error)
+{
+  bool is_duplicate;
+  if (create_internal_tmp_table_from_heap(join->thd, table,
+                                     join_tab->tmp_table_param->start_recinfo,
+                                          &join_tab->tmp_table_param->recinfo,
+                                          error, 1, &is_duplicate, NULL))
+    return -1;
+  DBUG_ASSERT(is_duplicate);
+  table->file->get_dup_key(HA_ERR_FOUND_DUPP_KEY);
+  if (unlikely((error= table->file->ha_rnd_init(0))))
+  {
+    table->file->print_error(error, MYF(0));
+    return -1;
+  }
+  error= table->file->ha_rnd_pos(table->record[1],
+                                   table->file->dup_ref);
+  if (likely(!error))
+  {
+    restore_record(table, record[1]);
+    update_tmptable_sum_func(join->sum_funcs, table);
+    error= table->file->ha_update_tmp_row(table->record[1],
+                                           table->record[0]);
+  }
+  if (unlikely(error) ||
+      unlikely((error= table->file->ha_rnd_end())) ||
+      unlikely((error= table->file->ha_index_init(0, 0))))
+  {
+    table->file->print_error(error, MYF(0));
+    return -1;
+  }
+  return 0;
+}
+
+
 static enum_nested_loop_state
 end_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
 	   bool end_of_records)
@@ -24052,8 +27337,9 @@ end_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
     if (unlikely((error= table->file->ha_update_tmp_row(table->record[1],
                                                         table->record[0]))))
     {
-      table->file->print_error(error,MYF(0));	/* purecov: inspected */
-      DBUG_RETURN(NESTED_LOOP_ERROR);            /* purecov: inspected */
+      if (convert_heap_to_aria_update(join, join_tab, table, error))
+        DBUG_RETURN(NESTED_LOOP_ERROR);
+      join_tab->aggr->set_write_func(end_unique_update);
     }
     goto end;
   }
@@ -24064,10 +27350,11 @@ end_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
     DBUG_RETURN(NESTED_LOOP_ERROR);           /* purecov: inspected */
   if (unlikely((error= table->file->ha_write_tmp_row(table->record[0]))))
   {
+    bool is_duplicate;
     if (create_internal_tmp_table_from_heap(join->thd, table,
                                        join_tab->tmp_table_param->start_recinfo,
                                             &join_tab->tmp_table_param->recinfo,
-                                            error, 0, NULL))
+                                            error, 0, &is_duplicate, NULL))
       DBUG_RETURN(NESTED_LOOP_ERROR);            // Not a table_is_full error
     /* Change method to update rows */
     if (unlikely((error= table->file->ha_index_init(0, 0))))
@@ -24105,7 +27392,7 @@ end_unique_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
     DBUG_RETURN(NESTED_LOOP_OK);
 
   init_tmptable_sum_functions(join->sum_funcs);
-  copy_fields(join_tab->tmp_table_param);		// Groups are copied twice.
+  copy_fields(join_tab->tmp_table_param);     // Groups are copied twice.
   if (copy_funcs(join_tab->tmp_table_param->items_to_copy, join->thd))
     DBUG_RETURN(NESTED_LOOP_ERROR);           /* purecov: inspected */
 
@@ -24138,8 +27425,9 @@ end_unique_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
     if (unlikely((error= table->file->ha_update_tmp_row(table->record[1],
                                                         table->record[0]))))
     {
-      table->file->print_error(error,MYF(0));	/* purecov: inspected */
-      DBUG_RETURN(NESTED_LOOP_ERROR);            /* purecov: inspected */
+      if (convert_heap_to_aria_update(join, join_tab, table, error))
+        DBUG_RETURN(NESTED_LOOP_ERROR);
+      rnd_inited= true;
     }
     if (!rnd_inited &&
         ((error= table->file->ha_rnd_end()) ||
@@ -24177,13 +27465,15 @@ end_write_group(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
 {
   TABLE *table= join_tab->table;
   int	  idx= -1;
+  bool empty_set_send_rollup_total= false;
   DBUG_ENTER("end_write_group");
 
   join->accepted_rows++;
   if (!join->first_record || end_of_records ||
       (idx=test_if_group_changed(join->group_fields)) >= 0)
   {
-    if (join->first_record || (end_of_records && !join->group))
+    if (join->first_record ||
+        join->need_empty_set_row(end_of_records, &empty_set_send_rollup_total))
     {
       table_map cleared_tables= (table_map) 0;
       if (join->procedure)
@@ -24201,14 +27491,16 @@ end_write_group(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
 	if (!join_tab->having || join_tab->having->val_bool())
 	{
           int error= table->file->ha_write_tmp_row(table->record[0]);
+          bool is_duplicate;
           if (unlikely(error) &&
               create_internal_tmp_table_from_heap(join->thd, table,
                                           join_tab->tmp_table_param->start_recinfo,
                                           &join_tab->tmp_table_param->recinfo,
-                                                   error, 0, NULL))
+                                          error, 0, &is_duplicate, NULL))
 	    DBUG_RETURN(NESTED_LOOP_ERROR);
         }
-        if (unlikely(join->rollup.state != ROLLUP::STATE_NONE))
+        if (unlikely(join->rollup.state != ROLLUP::STATE_NONE &&
+                     !empty_set_send_rollup_total))
 	{
           if (unlikely(join->rollup_write_data((uint) (idx+1),
                                                join_tab->tmp_table_param,
@@ -24308,32 +27600,47 @@ bool test_if_ref(Item *root_cond, Item_field *left_item,Item *right_item)
 
     Item *ref_item=part_of_refkey(field->table,field);
     if (ref_item && (ref_item->eq(right_item,1) || 
-		     ref_item->real_item()->eq(right_item,1)))
+                     ref_item->real_item()->eq(right_item,1)))
     {
       right_item= right_item->real_item();
       if (right_item->type() == Item::FIELD_ITEM)
-	return (field->eq_def(((Item_field *) right_item)->field));
+        return (field->eq_def(((Item_field *) right_item)->field));
       /* remove equalities injected by IN->EXISTS transformation */
       else if (right_item->type() == Item::CACHE_ITEM)
         return ((Item_cache *)right_item)->eq_def (field);
       if (right_item->const_item() && !(right_item->is_null()))
       {
-	/*
-	  We can remove binary fields and numerical fields except float,
-	  as float comparison isn't 100 % safe
-	  We have to keep normal strings to be able to check for end spaces
-	*/
-	if (field->binary() &&
-	    field->real_type() != MYSQL_TYPE_STRING &&
-	    field->real_type() != MYSQL_TYPE_VARCHAR &&
-	    (field->type() != MYSQL_TYPE_FLOAT || field->decimals() == 0))
-	{
-	  return !right_item->save_in_field_no_warnings(field, 1);
-	}
+        /*
+          We can remove binary fields and numerical fields except float,
+          as float comparison isn't 100 % safe
+          We have to keep normal strings to be able to check for end spaces
+        */
+        if (field->binary() &&
+            field->real_type() != MYSQL_TYPE_STRING &&
+            field->real_type() != MYSQL_TYPE_VARCHAR &&
+            (field->type() != MYSQL_TYPE_FLOAT || field->decimals() == 0))
+        {
+          if (right_item->save_in_field_no_warnings(field, 1))
+            return 0;                           // keep test
+          /*
+            Some Field::store() methods round or truncate the value without
+            reporting it, e.g. 46.5 stored into an INT column becomes 47.
+            The ref access then finds rows that do not match the original
+            condition, so remove the test only if the stored value is equal
+            to the constant. An integer constant stored into an integer
+            field without an error is always exact.
+          */
+          if (field->cmp_type() == INT_RESULT &&
+              right_item->cmp_type() == INT_RESULT)
+            return 1;
+          THD *thd= field->table->in_use;
+          int cmp= stored_field_cmp_to_item_no_warnings(thd, field, right_item);
+          return !cmp;
+        }
       }
     }
   }
-  return 0;					// keep test
+  return 0;                                     // keep test
 }
 
 
@@ -24343,10 +27650,10 @@ bool test_if_ref(Item *root_cond, Item_field *left_item,Item *right_item)
 
    @param cond       Condition to analyze
    @param tables     Tables for which "current field values" are available
+                     Tables for which "current field values" are available (this
+                     includes used_table)
+                     (may  also include PSEUDO_TABLE_BITS, and may be zero)
    @param used_table Table that we're extracting the condition for
-      tables       Tables for which "current field values" are available (this
-                   includes used_table)
-                   (may  also include PSEUDO_TABLE_BITS, and may be zero)
    @param join_tab_idx_arg
 		     The index of the JOIN_TAB this Item is being extracted
                      for. MAX_TABLES if there is no corresponding JOIN_TAB.
@@ -24383,7 +27690,7 @@ bool test_if_ref(Item *root_cond, Item_field *left_item,Item *right_item)
      make_cond_for_info_schema() uses similar algorithm as well.
 */ 
 
-static Item *
+Item *
 make_cond_for_table(THD *thd, Item *cond, table_map tables,
                     table_map used_table,
                     int join_tab_idx_arg,
@@ -24397,7 +27704,7 @@ make_cond_for_table(THD *thd, Item *cond, table_map tables,
 }
 
 
-static Item *
+Item *
 make_cond_for_table_from_pred(THD *thd, Item *root_cond, Item *cond,
                               table_map tables, table_map used_table,
                               int join_tab_idx_arg,
@@ -24751,7 +28058,6 @@ part_of_refkey(TABLE *table,Field *field)
   @param used_key_parts [out]  NULL by default, otherwise return value for
                                used key parts.
 
-
   @note
     used_key_parts is set to correct key parts used if return value != 0
     (On other cases, used_key_part may be changed)
@@ -24767,9 +28073,8 @@ part_of_refkey(TABLE *table,Field *field)
     -1   Reverse key can be used
 */
 
-static int test_if_order_by_key(JOIN *join,
-                                ORDER *order, TABLE *table, uint idx,
-				uint *used_key_parts)
+static int test_if_order_by_key(JOIN *join, ORDER *order, TABLE *table,
+                                uint idx, uint *used_key_parts)
 {
   KEY_PART_INFO *key_part,*key_part_end;
   key_part=table->key_info[idx].key_part;
@@ -24780,28 +28085,44 @@ static int test_if_order_by_key(JOIN *join,
   uint key_parts;
   bool have_pk_suffix= false;
   uint pk= table->s->primary_key;
+  ORDER::enum_order keypart_order;
   DBUG_ENTER("test_if_order_by_key");
  
   if ((table->file->ha_table_flags() & HA_PRIMARY_KEY_IN_READ_INDEX) && 
-      table->key_info[idx].ext_key_part_map &&
-      pk != MAX_KEY && pk != idx)
+      idx < table->s->keys &&
+      table->key_info[idx].ext_key_part_map && pk != MAX_KEY && pk != idx)
   {
     have_pk_suffix= true;
+  }
+
+  if ((*order->item)->real_item()->type() != Item::FIELD_ITEM)
+  {
+    if (order->next || order->direction != ORDER::ORDER_ASC)
+      DBUG_RETURN(0);
+
+    DBUG_RETURN((*order->item)->part_of_sortkey().is_set(idx));
   }
 
   for (; order ; order=order->next, const_key_parts>>=1)
   {
     Item_field *item_field= ((Item_field*) (*order->item)->real_item());
-    Field *field= item_field->field;
     int flag;
 
     /*
       Skip key parts that are constants in the WHERE clause.
       These are already skipped in the ORDER BY by const_expression_in_where()
+      for top level queries.
     */
     for (; const_key_parts & 1 ; const_key_parts>>= 1)
-      key_part++; 
-    
+    {
+      if (item_field->contains(key_part->field))
+      {
+        /* Subquery with ORDER BY, continue with next field */
+        goto next_order_field;
+      }
+      key_part++;
+    }
+
     /*
       This check was in this function historically (although I think it's
       better to check it outside of this function):
@@ -24826,36 +28147,27 @@ static int test_if_order_by_key(JOIN *join,
       goto ok;
     }
 
-    if (key_part == key_part_end)
+    if (key_part == key_part_end ||
+        !key_part->field->part_of_sortkey.is_set(idx))
     {
       /*
-        There are some items left in ORDER BY that we don't
+        There are some items left in ORDER BY that we don't have in the key
       */
       DBUG_RETURN(0);
     }
 
-    if (key_part->field != field)
-    {
-      /*
-        Check if there is a multiple equality that allows to infer that field
-        and key_part->field are equal 
-        (see also: compute_part_of_sort_key_for_equals)
-      */
-      if (item_field->item_equal && 
-          item_field->item_equal->contains(key_part->field))
-        field= key_part->field;
-    }
-    if (key_part->field != field || !field->part_of_sortkey.is_set(idx))
+    if (!item_field->contains(key_part->field))
       DBUG_RETURN(0);
 
-    const ORDER::enum_order keypart_order= 
-      (key_part->key_part_flag & HA_REVERSE_SORT) ? 
-      ORDER::ORDER_DESC : ORDER::ORDER_ASC;
+    keypart_order= ((key_part->key_part_flag & HA_REVERSE_SORT) ?
+                    ORDER::ORDER_DESC : ORDER::ORDER_ASC);
     /* set flag to 1 if we can use read-next on key, else to -1 */
     flag= (order->direction == keypart_order) ? 1 : -1;
     if (reverse && flag != reverse)
       DBUG_RETURN(0);
     reverse=flag;				// Remember if reverse
+
+next_order_field:
     if (key_part < key_part_end)
       key_part++;
   }
@@ -24888,30 +28200,40 @@ ok:
   @return
     MAX_KEY     no suitable key found
     key index   otherwise
+
+  @notes
+    We should not use keyread_time() as in the case of disk_read_cost= 0
+    all keys would be regarded equal.
 */
 
 uint find_shortest_key(TABLE *table, const key_map *usable_keys)
 {
-  double min_cost= DBL_MAX;
+  size_t min_length= INT_MAX32;
   uint best= MAX_KEY;
-  if (!usable_keys->is_clear_all())
+  uint possible_keys= usable_keys->bits_set();
+
+  if (!possible_keys)
+    return best;
+
+  if (possible_keys == 1)
+    return usable_keys->find_first_bit();
+
+  for (uint nr=0; nr < table->s->keys ; nr++)
   {
-    for (uint nr=0; nr < table->s->keys ; nr++)
+    if (!usable_keys->is_set(nr))
+      continue;
+
+    const size_t length= table->key_storage_length(nr);
+    if (length < min_length)
     {
-      if (usable_keys->is_set(nr))
-      {
-        double cost= table->file->keyread_time(nr, 1, table->file->records());
-        if (cost < min_cost)
-        {
-          min_cost= cost;
-          best=nr;
-        }
-        DBUG_ASSERT(best < MAX_KEY);
-      }
+      min_length= length;
+      best= nr;
     }
   }
+
   return best;
 }
+
 
 /**
   Test if a second key is the subkey of the first one.
@@ -25120,15 +28442,13 @@ find_field_in_item_list (Field *field, void *data)
 
 static
 void compute_part_of_sort_key_for_equals(JOIN *join, TABLE *table,
-                                         Item_field *item_field,
-                                         key_map *col_keys)
+                                         key_map *col_keys, Item *item)
 {
-  col_keys->clear_all();
-  col_keys->merge(item_field->field->part_of_sortkey);
-  
-  if (!optimizer_flag(join->thd, OPTIMIZER_SWITCH_ORDERBY_EQ_PROP))
+  if (item->type() != Item::FIELD_ITEM ||
+      !optimizer_flag(join->thd, OPTIMIZER_SWITCH_ORDERBY_EQ_PROP))
     return;
 
+  Item_field *item_field= (Item_field*)item;
   Item_equal *item_eq= NULL;
 
   if (item_field->item_equal)
@@ -25142,7 +28462,7 @@ void compute_part_of_sort_key_for_equals(JOIN *join, TABLE *table,
   else
   {
     /* 
-      Walk through join's muliple equalities and find the one that contains
+      Walk through join's multiple equalities and find the one that contains
       item_field.
     */
     if (!join->cond_equal)
@@ -25187,47 +28507,6 @@ void compute_part_of_sort_key_for_equals(JOIN *join, TABLE *table,
   @detail
     - Disable "Range checked for each record" (Is this strictly necessary
       here?)
-    - Disable Index Condition Pushdown and Rowid Filtering.
-
-  IndexConditionPushdownAndReverseScans, RowidFilteringAndReverseScans:
-  Suppose we're computing
-
-    select * from t1
-    where
-      key1 between 10 and 20 and extra_condition
-    order by key1 desc
-
-  here the range access uses a reverse-ordered scan on (1 <= key1 <= 10) and
-  extra_condition is checked by either ICP or Rowid Filtering.
-
-  Also suppose that extra_condition happens to be false for rows of t1 that
-  do not satisfy the "10 <= key1 <= 20" condition.
-
-  For forward ordered range scan, the SQL layer will make these calls:
-
-    h->read_range_first(RANGE(10 <= key1 <= 20));
-    while (h->read_range_next()) { ... }
-
-  The storage engine sees the end endpoint of "key1<=20" and can stop scanning
-  as soon as it encounters a row with key1>20.
-
-  For backward-ordered range scan, the SQL layer will make these calls:
-
-    h->index_read_map(key1=20, HA_READ_PREFIX_LAST_OR_PREV);
-    while (h->index_prev()) {
-      if (cmp_key(h->record, "key1=10" )<0)
-        break; // end of range
-      ...
-    }
-
-  Note that the check whether we've walked beyond the key=10 endpoint is
-  made at the SQL layer. The storage engine has no information about the left
-  endpoint of the interval we're scanning.  If all rows before that endpoint
-  do not satisfy ICP condition or do not pass the Rowid Filter, the storage
-  engine will enumerate the records until the table start.
-
-  In MySQL, the API is extended with set_end_range() call so that the storage
-  engine "knows" when to stop scanning.
 */
 
 static void prepare_for_reverse_ordered_access(JOIN_TAB *tab)
@@ -25237,28 +28516,6 @@ static void prepare_for_reverse_ordered_access(JOIN_TAB *tab)
   {
     tab->use_quick= 1;
     tab->read_first_record= join_init_read_record;
-  }
-  /*
-    Cancel Pushed Index Condition, as it doesn't work for reverse scans.
-  */
-  if (tab->select && tab->select->pre_idx_push_select_cond)
-  {
-    tab->set_cond(tab->select->pre_idx_push_select_cond);
-     tab->table->file->cancel_pushed_idx_cond();
-  }
-  /*
-    The same with Rowid Filter: it doesn't work with reverse scans so cancel
-    it, too.
-  */
-  {
-    /*
-      Rowid Filter is initialized at a later stage. It is not pushed to
-      the storage engine yet:
-    */
-    DBUG_ASSERT(!tab->table->file->pushed_rowid_filter);
-    tab->range_rowid_filter_info= NULL;
-    delete tab->rowid_filter;
-    tab->rowid_filter= NULL;
   }
 }
 
@@ -25282,12 +28539,7 @@ bool find_indexes_matching_order(JOIN *join, TABLE *table, ORDER *order,
   /* Find indexes that cover all ORDER/GROUP BY fields */
   for (ORDER *tmp_order=order; tmp_order ; tmp_order=tmp_order->next)
   {
-    Item *item= (*tmp_order->item)->real_item();
-    if (item->type() != Item::FIELD_ITEM)
-    {
-      usable_keys->clear_all();
-      return true;  /* No suitable keys */
-    }
+    key_map col_keys= (*tmp_order->item)->part_of_sortkey();
 
     /*
       Take multiple-equalities into account. Suppose we have
@@ -25305,9 +28557,8 @@ bool find_indexes_matching_order(JOIN *join, TABLE *table, ORDER *order,
       And we compute an intersection of these sets to find set of indexes that
       cover all ORDER BY components.
     */
-    key_map col_keys;
-    compute_part_of_sort_key_for_equals(join, table, (Item_field*)item,
-                                        &col_keys);
+    compute_part_of_sort_key_for_equals(join, table, &col_keys,
+                                        (*tmp_order->item)->real_item());
     usable_keys->intersect(col_keys);
     if (usable_keys->is_clear_all())
       return true; // No usable keys
@@ -25354,6 +28605,7 @@ test_if_skip_sort_order(JOIN_TAB *tab,ORDER *order,ha_rows select_limit,
   int best_key= -1;
   bool changed_key= false;
   THD *thd= tab->join->thd;
+  ORDER *best_key_order= 0;
   Json_writer_object trace_wrapper(thd);
   Json_writer_array  trace_arr(thd, "test_if_skip_sort_order");
   DBUG_ENTER("test_if_skip_sort_order");
@@ -25380,9 +28632,7 @@ test_if_skip_sort_order(JOIN_TAB *tab,ORDER *order,ha_rows select_limit,
 
   // Step #1: Find indexes that produce the required ordering.
   if (find_indexes_matching_order(tab->join, table, order, &usable_keys))
-  {
     DBUG_RETURN(false); // Cannot skip sorting
-  }
 
   /*
     Step #2: Analyze the current access method. Note the used index as ref_key
@@ -25404,20 +28654,16 @@ test_if_skip_sort_order(JOIN_TAB *tab,ORDER *order,ha_rows select_limit,
   }
   else if (select && select->quick)		// Range found by opt_range
   {
-    int quick_type= select->quick->get_type();
-    /* 
-      assume results are not ordered when index merge is used 
-      TODO: sergeyp: Results of all index merge selects actually are ordered 
+    /*
+      assume results are not ordered when index merge is used
+      TODO: sergeyp: Results of all index merge selects actually are ordered
       by clustered PK values.
     */
-  
-    if (quick_type == QUICK_SELECT_I::QS_TYPE_INDEX_MERGE ||
-        quick_type == QUICK_SELECT_I::QS_TYPE_INDEX_INTERSECT ||
-        quick_type == QUICK_SELECT_I::QS_TYPE_ROR_UNION || 
-        quick_type == QUICK_SELECT_I::QS_TYPE_ROR_INTERSECT)
+
+    if (is_index_merge(select->quick->get_type()))
     {
       /*
-        we set ref_key=MAX_KEY instead of -1, because test_if_cheaper ordering
+        we set ref_key=MAX_KEY instead of -1, because test_if_cheaper_ordering()
         assumes that "ref_key==-1" means doing full index scan. 
         (This is not very straightforward and we got into this situation for 
          historical reasons. Should be fixed at some point).
@@ -25513,7 +28759,7 @@ test_if_skip_sort_order(JOIN_TAB *tab,ORDER *order,ha_rows select_limit,
             select->cond= save_cond;
             goto use_filesort;
           }
-          tab->type= JT_ALL;
+          tab->type= JT_RANGE;
           tab->ref.key= -1;
           tab->ref.key_parts= 0;
           tab->use_quick= 1;
@@ -25583,13 +28829,13 @@ test_if_skip_sort_order(JOIN_TAB *tab,ORDER *order,ha_rows select_limit,
     */
     if (best_key < 0 ||
         ((select_limit >= table_records) &&
-         (tab->type == JT_ALL &&
+         ((tab->type == JT_ALL || tab->type == JT_RANGE) &&
          tab->join->table_count > tab->join->const_tables + 1) &&
-         !(table->file->index_flags(best_key, 0, 1) & HA_CLUSTERED_INDEX)))
+         !table->is_clustering_key(best_key)))
       goto use_filesort;
 
-    if (select && // psergey:  why doesn't this use a quick?
-        table->opt_range_keys.is_set(best_key) && best_key != ref_key)
+    best_key_order= order;
+    if (select && table->opt_range_keys.is_set(best_key) && best_key != ref_key)
     {
       key_map tmp_map;
       tmp_map.clear_all();       // Force the creation of quick select
@@ -25629,10 +28875,10 @@ test_if_skip_sort_order(JOIN_TAB *tab,ORDER *order,ha_rows select_limit,
     }
     order_direction= best_key_direction;
     /*
-      saved_best_key_parts is actual number of used keyparts found by the
-      test_if_order_by_key function. It could differ from keyinfo->user_defined_key_parts,
-      thus we have to restore it in case of desc order as it affects
-      QUICK_SELECT_DESC behaviour.
+      saved_best_key_parts is actual number of used keyparts found by
+      the test_if_order_by_key function. It could differ from
+      keyinfo->user_defined_key_parts, thus we have to restore it in
+      case of desc order as it affects QUICK_SELECT_DESC behaviour.
     */
     used_key_parts= (order_direction == -1) ?
       saved_best_key_parts :  best_key_parts;
@@ -25655,10 +28901,7 @@ check_reverse_order:
         goto skipped_filesort;
 
       quick_type= select->quick->get_type();
-      if (quick_type == QUICK_SELECT_I::QS_TYPE_INDEX_MERGE ||
-          quick_type == QUICK_SELECT_I::QS_TYPE_INDEX_INTERSECT ||
-          quick_type == QUICK_SELECT_I::QS_TYPE_ROR_INTERSECT ||
-          quick_type == QUICK_SELECT_I::QS_TYPE_ROR_UNION ||
+      if (is_index_merge(quick_type) ||
           quick_type == QUICK_SELECT_I::QS_TYPE_GROUP_MIN_MAX)
       {
         tab->limit= 0;
@@ -25684,21 +28927,20 @@ check_reverse_order:
           select->quick= 0;          // Cleanup either reset to save_quick,
                                      // or 'delete save_quick'
         tab->index= best_key;
-        tab->read_first_record= order_direction > 0 ?
-                                join_read_first:join_read_last;
+        tab->read_first_record= (order_direction > 0 ?
+                                 join_read_first:
+                                 join_read_last);
         tab->type=JT_NEXT;           // Read with index_first(), index_next()
+        tab->full_index_scan_order= best_key_order;
 
         /*
           Currently usage of rowid filters is not supported in InnoDB
           if the table is accessed by the primary key
         */
         if (tab->rowid_filter &&
-            table->file->is_clustering_key(tab->index))
-	{
-          tab->range_rowid_filter_info= 0;
-          delete tab->rowid_filter;
-          tab->rowid_filter= 0;
-        }
+            (table->file->is_clustering_key(tab->index) ||
+             table->covering_keys.is_set(best_key)))
+          tab->clear_range_rowid_filter();
 
         if (tab->pre_idx_push_select_cond)
         {
@@ -25728,16 +28970,12 @@ check_reverse_order:
           method is actually used.
         */
         DBUG_ASSERT(tab->select->quick);
-        tab->type=JT_ALL;
+        tab->type= JT_RANGE;
         tab->use_quick=1;
         tab->ref.key= -1;
         tab->ref.key_parts=0;		// Don't use ref key.
-        tab->range_rowid_filter_info= 0;
         if (tab->rowid_filter)
-	{
-          delete tab->rowid_filter;
-          tab->rowid_filter= 0;
-        }
+          tab->clear_range_rowid_filter();
         tab->read_first_record= join_init_read_record;
         if (tab->is_using_loose_index_scan())
           tab->join->tmp_table_param.precomputed_group_by= TRUE;
@@ -25811,7 +29049,7 @@ check_reverse_order:
   /*
     Cleanup:
     We may have both a 'select->quick' and 'save_quick' (original)
-    at this point. Delete the one that we wan't use.
+    at this point. Delete the one that we won't use.
   */
 
 skipped_filesort:
@@ -25920,6 +29158,7 @@ create_sort_index(THD *thd, JOIN *join, JOIN_TAB *tab, Filesort *fsort)
     }
     else
     {
+      fsort->own_select= false;
       DBUG_ASSERT(tab->type == JT_REF || tab->type == JT_EQ_REF);
       // Update ref value
       if (unlikely(cp_buffer_from_ref(thd, table, &tab->ref) &&
@@ -25945,7 +29184,6 @@ create_sort_index(THD *thd, JOIN *join, JOIN_TAB *tab, Filesort *fsort)
   {
     tab->records= join->select_options & OPTION_FOUND_ROWS ?
       file_sort->found_rows : file_sort->return_rows;
-    tab->join->join_examined_rows+= file_sort->examined_rows;
   }
 
   if (quick_created)
@@ -26060,7 +29298,7 @@ JOIN_TAB::remove_duplicates()
     {
       if (item->get_tmp_table_field())
       {
-        /* Field is stored in temporary table, skipp */
+        /* Field is stored in temporary table, skip */
         field_count++;
       }
       else
@@ -26102,18 +29340,25 @@ JOIN_TAB::remove_duplicates()
     sort_field_keylength+= ptr->length + (ptr->item->maybe_null() ? 1 : 0);
 
   /*
-    Disable LIMIT ROWS EXAMINED in order to avoid interrupting prematurely
+    Deactivate LIMIT ROWS EXAMINED in order to avoid interrupting prematurely
     duplicate removal, and produce a possibly incomplete query result.
   */
-  thd->lex->limit_rows_examined_cnt= ULONGLONG_MAX;
+  thd->lex->deactivate_limit_rows_examined();
   if (thd->killed == ABORT_QUERY)
     thd->reset_killed();
 
   table->file->info(HA_STATUS_VARIABLE);
   table->reginfo.lock_type=TL_WRITE;
 
-  if (table->s->db_type() == heap_hton ||
-      (!table->s->blob_fields &&
+  /*
+    remove_dup_with_hash_index() copies field data into a flat key buffer
+    via make_sort_key_part() and compares with memcmp.  For LONGBLOB
+    fields, sort_length() returns UINT_MAX32, making the key buffer
+    impractically large.  Fall back to the row-by-row compare path
+    for tables with blobs.
+  */
+  if (!table->s->blob_fields &&
+      (table->s->db_type() == heap_hton ||
        ((ALIGN_SIZE(keylength) + HASH_OVERHEAD) * table->file->stats.records <
 	thd->variables.sortbuff_size)))
     error= remove_dup_with_hash_index(join->thd, table, field_count,
@@ -26440,11 +29685,15 @@ cp_buffer_from_ref(THD *thd, TABLE *table, TABLE_REF *ref)
   enum_check_fields org_count_cuted_fields= thd->count_cuted_fields;
   MY_BITMAP *old_map= dbug_tmp_use_all_columns(table, &table->write_set);
   bool result= 0;
+  key_part_map map= 1;
 
   thd->count_cuted_fields= CHECK_FIELD_IGNORE;
-  for (store_key **copy=ref->key_copy ; *copy ; copy++)
+  for (store_key **copy=ref->key_copy ; *copy ; copy++, map <<= 1)
   {
-    if ((*copy)->copy(thd) & 1)
+    while (map & ref->const_ref_part_map) // skip const ref parts
+      map <<= 1;                          // no store_key objects for them
+    if ((*copy)->copy(thd) & 1 ||
+        ((ref->null_rejecting & map) && (*copy)->null_key))
     {
       result= 1;
       break;
@@ -26504,7 +29753,7 @@ find_order_in_list(THD *thd, Ref_ptr_array ref_pointer_array,
                    bool is_group_field, bool add_to_all_fields,
                    bool from_window_spec)
 {
-  Item *order_item= *order->item; /* The item from the GROUP/ORDER caluse. */
+  Item *order_item= *order->item; /* The item from the GROUP/ORDER clause. */
   Item::Type order_item_type;
   Item **select_item; /* The corresponding item from the SELECT clause. */
   Field *from_field;  /* The corresponding field from the FROM clause. */
@@ -26513,15 +29762,15 @@ find_order_in_list(THD *thd, Ref_ptr_array ref_pointer_array,
 
   if (order_item->is_order_clause_position() && !from_window_spec)
   {						/* Order by position */
-    uint count;
+    int count;
     if (order->counter_used)
       count= order->counter; // counter was once resolved
     else
       count= (uint) order_item->val_int();
-    if (!count || count > fields.elements)
+    if (count <= 0 || count > (int)fields.elements)
     {
-      my_error(ER_BAD_FIELD_ERROR, MYF(0),
-               order_item->full_name(), thd_where(thd));
+      char buf[64];
+      my_error(ER_BAD_FIELD_ERROR, MYF(0), llstr(count, buf), thd_where(thd));
       return TRUE;
     }
     thd->change_item_tree((Item **)&order->item, (Item *)&ref_pointer_array[count - 1]);
@@ -26546,9 +29795,13 @@ find_order_in_list(THD *thd, Ref_ptr_array ref_pointer_array,
       original field name, we should additionally check if we have conflict
       for this name (in case if we would perform lookup in all tables).
     */
-    if (resolution == RESOLVED_BEHIND_ALIAS &&
-        order_item->fix_fields_if_needed_for_order_by(thd, order->item))
-      return TRUE;
+    if (resolution == RESOLVED_BEHIND_ALIAS)
+    {
+      if (order_item->fix_fields_if_needed_for_order_by(thd, order->item))
+        return TRUE;
+      // fix_fields may have replaced order->item, reset local variable.
+      order_item= *order->item;
+    }
 
     /* Lookup the current GROUP field in the FROM clause. */
     order_item_type= order_item->type();
@@ -26707,6 +29960,21 @@ int setup_order(THD *thd, Ref_ptr_array ref_pointer_array, TABLE_LIST *tables,
 }
 
 
+/*
+  Is item one of the expressions of the GROUP BY list?  find_order_in_list()
+  has already pointed every ORDER entry at its select list expression; direct
+  comparison is sufficient.
+*/
+
+static bool item_in_group_list(ORDER *order, Item *item)
+{
+  for (ORDER *ord= order; ord; ord= ord->next)
+    if (*ord->item == item)
+      return true;
+  return false;
+}
+
+
 /**
   Intitialize the GROUP BY list.
 
@@ -26755,7 +30023,6 @@ setup_group(THD *thd, Ref_ptr_array ref_pointer_array, TABLE_LIST *tables,
     if (find_order_in_list(thd, ref_pointer_array, tables, ord, fields,
                            all_fields, true, true, from_window_spec))
       return 1;
-    (*ord->item)->marker= MARKER_UNDEF_POS;		/* Mark found */
     if ((*ord->item)->with_sum_func() && context_analysis_place == IN_GROUP_BY)
     {
       my_error(ER_WRONG_GROUP_FIELD, MYF(0), (*ord->item)->full_name());
@@ -26805,7 +30072,7 @@ setup_group(THD *thd, Ref_ptr_array ref_pointer_array, TABLE_LIST *tables,
     while (field && (item=li++))
     {
       if (item->type() != Item::SUM_FUNC_ITEM &&
-          item->marker != MARKER_UNDEF_POS &&
+          !item_in_group_list(order, item) &&
           !item->const_item() &&
           !(item->real_item()->type() == Item::FIELD_ITEM &&
             item->used_tables() & OUTER_REF_TABLE_BIT))
@@ -26935,7 +30202,7 @@ create_distinct_group(THD *thd, Ref_ptr_array ref_pointer_array,
         if ((*ord_iter->item)->eq(item, 1))
           goto next_item;
       
-      ORDER *ord=(ORDER*) thd->calloc(sizeof(ORDER));
+      ORDER *ord= thd->calloc<ORDER>(1);
       if (!ord)
 	return 0;
 
@@ -27014,6 +30281,19 @@ count_field_types(SELECT_LEX *select_lex, TMP_TABLE_PARAM *param,
               param->field_count++;
             else
               param->func_count++;
+          }
+
+          // Count FILTER so it can be stored in the GROUP BY temp table and read later
+          if (sum_item->has_filter())
+          {
+            Item *fexpr= *sum_item->get_filter();
+            if (!fexpr->const_item())
+            {
+              if (fexpr->real_item()->type() == Item::FIELD_ITEM)
+                param->field_count++;
+              else
+                param->func_count++;
+            }
           }
         }
         param->func_count++;
@@ -27124,7 +30404,9 @@ void calc_group_buffer(TMP_TABLE_PARAM *param, ORDER *group)
     if (field)
     {
       enum_field_types type;
-      if ((type= field->type()) == MYSQL_TYPE_BLOB)
+      DBUG_ASSERT((bool) (field->flags & BLOB_FLAG) ==
+                  is_any_blob_field_type(field->type()));
+      if (is_any_blob_field_type(type= field->type()))
 	key_length+=MAX_BLOB_WIDTH;		// Can't be used as a key
       else if (type == MYSQL_TYPE_VARCHAR || type == MYSQL_TYPE_VAR_STRING)
         key_length+= field->field_length + HA_KEY_BLOB_LENGTH;
@@ -27134,7 +30416,7 @@ void calc_group_buffer(TMP_TABLE_PARAM *param, ORDER *group)
         key_length+= 8;                         // Big enough
       }
       else
-	key_length+= field->pack_length();
+	key_length+= field->key_pack_length();
     }
     else
     { 
@@ -27163,12 +30445,12 @@ void calc_group_buffer(TMP_TABLE_PARAM *param, ORDER *group)
       case STRING_RESULT:
       {
         enum enum_field_types type= group_item->field_type();
-        if (type == MYSQL_TYPE_BLOB)
+        if (is_any_blob_field_type(type))
           key_length+= MAX_BLOB_WIDTH;		// Can't be used as a key
         else
         {
           /*
-            Group strings are taken as varstrings and require an length field.
+            Group strings are taken as varstrings and require a length field.
             A field is not yet created by create_tmp_field_ex()
             and the sizes should match up.
           */
@@ -27390,7 +30672,7 @@ setup_copy_fields(THD *thd, TMP_TABLE_PARAM *param,
 	goto err;
       if (pos->type() == Item::REF_ITEM)
       {
-        /* preserve the names of the ref when dereferncing */
+        /* preserve the names of the ref when dereferencing */
         Item_ref *ref= (Item_ref *) pos;
         item->db_name= ref->db_name;
         item->table_name= ref->table_name;
@@ -27421,13 +30703,13 @@ setup_copy_fields(THD *thd, TMP_TABLE_PARAM *param,
 	*/
 	field= item->field;
 	item->result_field=field->make_new_field(thd->mem_root,
-                                                 field->table, 1);
+                                                 field->table, 1, 0);
         /*
           We need to allocate one extra byte for null handling and
           another extra byte to not get warnings from purify in
           Field_string::val_int
         */
-	if (!(tmp= (uchar*) thd->alloc(field->pack_length()+2)))
+	if (!(tmp= thd->alloc<uchar>(field->pack_length()+2)))
 	  goto err;
         if (copy)
         {
@@ -27447,7 +30729,7 @@ setup_copy_fields(THD *thd, TMP_TABLE_PARAM *param,
 	      real_pos->type() == Item::COND_ITEM) &&
 	     !real_pos->with_sum_func())
     {						// Save for send fields
-      LEX_CSTRING real_name= pos->name;
+      const Lex_ident_column real_name= pos->name;
       pos= real_pos;
       pos->name= real_name;
       /* TODO:
@@ -27543,7 +30825,7 @@ bool JOIN::alloc_func_list()
   group_parts= send_group_parts;
   /*
     If distinct, reserve memory for possible
-    disctinct->group_by optimization
+    distinct->group_by optimization
   */
   if (select_distinct)
   {
@@ -27650,6 +30932,17 @@ change_to_use_tmp_fields(THD *thd, Ref_ptr_array ref_pointer_array,
   for (uint i= 0; (item= it++); i++)
   {
     Field *field;
+    /*
+      SUM_FUNC_ITEM will be replaced by the calculated value which is
+      stored in the temporary table.
+      The first part of the following test is for items that are expressions
+      with SUM_FUNC_ITEMS, like 'sum(a)+1'. In this case we keep the original
+      item, which contain an Item_ref that points to the SUM_FUNC_ITEM that
+      will be replaced with a pointer to the calculated value.
+      The second test is for window functions. Window functions contains
+      only pointers to Item_refs, which will be adjusted to point to the
+      temporary table.
+    */
     enum Item::Type item_type= item->type();
     if ((item->with_sum_func() && item_type != Item::SUM_FUNC_ITEM) ||
        item->with_window_func())
@@ -27674,9 +30967,10 @@ change_to_use_tmp_fields(THD *thd, Ref_ptr_array ref_pointer_array,
          */
         Item_func_set_user_var* suv=
           new (thd->mem_root) Item_func_set_user_var(thd, (Item_func_set_user_var*) item);
-        Item_field *new_field= new (thd->mem_root) Item_temptable_field(thd, field);
+        Item_field *new_field= new (thd->mem_root) Item_field(thd, field);
         if (!suv || !new_field)
           DBUG_RETURN(true);                  // Fatal error
+        new_field->set_refers_to_temp_table();
         List<Item> list;
         list.push_back(new_field, thd->mem_root);
         suv->set_arguments(thd, list);
@@ -27688,9 +30982,15 @@ change_to_use_tmp_fields(THD *thd, Ref_ptr_array ref_pointer_array,
     else if ((field= item->get_tmp_table_field()))
     {
       if (item->type() == Item::SUM_FUNC_ITEM && field->table->group)
+      {
         item_field= ((Item_sum*) item)->result_item(thd, field);
+      }
       else
-        item_field= (Item *) new (thd->mem_root) Item_temptable_field(thd, field);
+      {
+        item_field= (Item*) new (thd->mem_root) Item_field(thd, field);
+        if (item_field)
+          ((Item_field*) item_field)->set_refers_to_temp_table();
+      }
       if (!item_field)
         DBUG_RETURN(true);                    // Fatal error
 
@@ -28007,7 +31307,7 @@ copy_funcs(Item **func_ptr, const THD *thd)
 
 /**
   Create a condition for a const reference and add this to the
-  currenct select for the table.
+  current select for the table.
 */
 
 static bool add_ref_to_table_cond(THD *thd, JOIN_TAB *join_tab)
@@ -28092,7 +31392,7 @@ void free_underlaid_joins(THD *thd, SELECT_LEX *select)
   The function replaces occurrences of group by fields in expr
   by ref objects for these fields unless they are under aggregate
   functions.
-  The function also corrects value of the the maybe_null attribute
+  The function also corrects value of the maybe_null attribute
   for the items of all subexpressions containing group by fields.
 
   @b EXAMPLES
@@ -28194,16 +31494,14 @@ bool JOIN::rollup_init()
   */
   tmp_table_param.group_parts= send_group_parts;
 
-  Item_null_result **null_items=
-    static_cast<Item_null_result**>(thd->alloc(sizeof(Item*)*send_group_parts));
+  Item_null_result **null_items= thd->alloc<Item_null_result*>(send_group_parts);
 
   rollup.null_items= Item_null_array(null_items, send_group_parts);
   rollup.ref_pointer_arrays=
-    static_cast<Ref_ptr_array*>
+    reinterpret_cast<Ref_ptr_array*>
     (thd->alloc((sizeof(Ref_ptr_array) +
                  all_fields.elements * sizeof(Item*)) * send_group_parts));
-  rollup.fields=
-    static_cast<List<Item>*>(thd->alloc(sizeof(List<Item>) * send_group_parts));
+  rollup.fields= thd->alloc<List<Item> >(send_group_parts);
 
   if (!null_items || !rollup.ref_pointer_arrays || !rollup.fields)
     return true;
@@ -28532,11 +31830,13 @@ int JOIN::rollup_write_data(uint idx, TMP_TABLE_PARAM *tmp_table_param_arg,
       if (unlikely((write_error=
                     table_arg->file->ha_write_tmp_row(table_arg->record[0]))))
       {
-	if (create_internal_tmp_table_from_heap(thd, table_arg, 
+        bool is_duplicate;
+	if (create_internal_tmp_table_from_heap(thd, table_arg,
                                                 tmp_table_param_arg->start_recinfo,
                                                 &tmp_table_param_arg->recinfo,
-                                                write_error, 0, NULL))
-	  return 1;		     
+                                                write_error, 0, &is_duplicate,
+                                                NULL))
+	  return 1;
       }
     }
   }
@@ -28565,7 +31865,7 @@ void inline JOIN::clear_sum_funcs()
   Prepare for returning 'empty row' when there is no matching row.
 
   - Mark all tables with mark_as_null_row()
-  - Make a copy of of all simple SELECT items
+  - Make a copy of all simple SELECT items
   - Reset all sum functions to NULL or 0.
 */
 
@@ -28592,6 +31892,7 @@ int print_explain_message_line(select_result_sink *result,
                                ha_rows *rows,
                                const char *message)
 {
+  /* Note: for SHOW EXPLAIN, this is caller thread's THD */
   THD *thd= result->thd;
   MEM_ROOT *mem_root= thd->mem_root;
   Item *item_null= new (mem_root) Item_null(thd);
@@ -28688,7 +31989,7 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
                                  table_map prefix_tables, 
                                  bool distinct_arg, JOIN_TAB *first_top_tab)
 {
-  int quick_type;
+  int quick_type= -1;
   CHARSET_INFO *cs= system_charset_info;
   THD *thd=      join->thd;
   TABLE_LIST *table_list= table->pos_in_table_list;
@@ -28696,12 +31997,22 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
   my_bool key_read;
   char table_name_buffer[SAFE_NAME_LEN];
   KEY *key_info= 0;
-  uint key_len= 0;
-  quick_type= -1;
+  uint key_len= 0, used_index= MAX_KEY;
+
+#ifdef NOT_YET
+  /*
+    Would be good to keep this condition up to date.
+    Another alternative is to remove JOIN_TAB::cond_selectivity and use
+    TABLE::cond_selectivity everywhere
+  */
+  DBUG_ASSERT(cond_selectivity == table->cond_selectivity);
+#endif
 
   explain_plan= eta;
   eta->key.clear();
   eta->quick_info= NULL;
+  eta->cost= join_read_time;
+  eta->loops= join_loops;
 
   /* 
     We assume that if this table does pre-sorting, then it doesn't do filtering
@@ -28737,7 +32048,7 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
       be able to print the engine statistics.
     */
     if (table->file->handler_stats &&
-        table->s->tmp_table != INTERNAL_TMP_TABLE)
+        table->s->tmp_table != RESULT_TMP_TABLE)
       eta->handler_for_stats= table->file;
 
     if (likely(thd->lex->analyze_stmt))
@@ -28815,18 +32126,15 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
 
   /* "type" column */
   enum join_type tab_type= type;
-  if ((type == JT_ALL || type == JT_HASH) &&
+  if ((type == JT_ALL || type == JT_RANGE || type == JT_HASH) &&
        tab_select && tab_select->quick && use_quick != 2)
   {
     cur_quick= tab_select->quick;
     quick_type= cur_quick->get_type();
-    if ((quick_type == QUICK_SELECT_I::QS_TYPE_INDEX_MERGE) ||
-        (quick_type == QUICK_SELECT_I::QS_TYPE_INDEX_INTERSECT) ||
-        (quick_type == QUICK_SELECT_I::QS_TYPE_ROR_INTERSECT) ||
-        (quick_type == QUICK_SELECT_I::QS_TYPE_ROR_UNION))
-      tab_type= type == JT_ALL ? JT_INDEX_MERGE : JT_HASH_INDEX_MERGE;
+    if (is_index_merge(quick_type))
+      tab_type= type == JT_HASH ? JT_HASH_INDEX_MERGE : JT_INDEX_MERGE;
     else
-      tab_type= type == JT_ALL ? JT_RANGE : JT_HASH_RANGE;
+      tab_type= type == JT_HASH ? JT_HASH_RANGE : JT_RANGE;
   }
   eta->type= tab_type;
 
@@ -28857,11 +32165,13 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
 
   if (tab_type == JT_NEXT)
   {
+    used_index= index;
     key_info= table->key_info+index;
     key_len= key_info->key_length;
   }
   else if (ref.key_parts)
   {
+    used_index= ref.key;
     key_info= get_keyinfo_by_key_no(ref.key);
     key_len= ref.key_length;
   }
@@ -28885,6 +32195,7 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
       store_key **key_ref= ref.key_copy;
       for (uint kp= 0; kp < ref.key_parts; kp++)
       {
+        DBUG_ASSERT(kp < MAX_REF_PARTS);
         if ((key_part_map(1) << kp) & ref.const_ref_part_map)
         {
           if (!(eta->ref_list.append_str(thd->mem_root, "const")))
@@ -28911,6 +32222,7 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
 
   if (tab_type == JT_HASH_NEXT) /* full index scan + hash join */
   {
+    used_index= index;
     eta->hash_next_key.set(thd->mem_root, 
                            & table->key_info[index], 
                            table->key_info[index].key_length);
@@ -28947,7 +32259,10 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
       }
 
       if (key_name_buf.length())
-        eta->key.set_pseudo_key(thd->mem_root, key_name_buf.c_ptr_safe());
+      {
+        Lex_ident_column tmp(key_name_buf.ptr(), key_name_buf.length());
+        eta->key.set_pseudo_key(thd->mem_root, &tmp);
+      }
     }
   }
   
@@ -28961,30 +32276,26 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
   }
   else
   {
-    ha_rows examined_rows= get_examined_rows();
+    double examined_rows= get_examined_rows();
 
     eta->rows_set= true;
-    eta->rows= examined_rows;
+    eta->rows= double_to_rows(examined_rows);
 
     /* "filtered"  */
     float f= 0.0; 
     if (examined_rows)
     {
-      double pushdown_cond_selectivity= cond_selectivity;
-      if (pushdown_cond_selectivity == 1.0)
-        f= (float) (100.0 * records_read / examined_rows);
-      else
-        f= (float) (100.0 * pushdown_cond_selectivity);
+      f= (float) (100.0 * records_out / examined_rows);
+      set_if_smaller(f, 100.0);
     }
-    set_if_smaller(f, 100.0);
     eta->filtered_set= true;
     eta->filtered= f;
   }
 
   /* Build "Extra" field and save it */
   key_read= table->file->keyread_enabled();
-  if ((tab_type == JT_NEXT || tab_type == JT_CONST) &&
-      table->covering_keys.is_set(index))
+  if ((tab_type == JT_NEXT || tab_type == JT_CONST) && used_index != MAX_KEY &&
+      table->covering_keys.is_set(used_index))
     key_read=1;
   if (quick_type == QUICK_SELECT_I::QS_TYPE_ROR_INTERSECT &&
       !((QUICK_ROR_INTERSECT_SELECT*)cur_quick)->need_to_fetch_row)
@@ -29026,10 +32337,7 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
       eta->pushed_index_cond= cache_idx_cond;
     }
 
-    if (quick_type == QUICK_SELECT_I::QS_TYPE_ROR_UNION || 
-        quick_type == QUICK_SELECT_I::QS_TYPE_ROR_INTERSECT ||
-        quick_type == QUICK_SELECT_I::QS_TYPE_INDEX_INTERSECT ||
-        quick_type == QUICK_SELECT_I::QS_TYPE_INDEX_MERGE)
+    if (is_index_merge(quick_type))
     {
       eta->push_extra(ET_USING);
     }
@@ -29082,17 +32390,24 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
         eta->push_extra(ET_SCANNED_1_DATABASE);
       else
         eta->push_extra(ET_SCANNED_ALL_DATABASES);
+      if (table_list->is_table_read_plan->is_optimized_query)
+        eta->push_extra(ET_IS_FAST_PATH);
     }
-    if (key_read)
+
+    if (quick_type == QUICK_SELECT_I::QS_TYPE_GROUP_MIN_MAX)
     {
-      if (quick_type == QUICK_SELECT_I::QS_TYPE_GROUP_MIN_MAX)
-      {
-        QUICK_GROUP_MIN_MAX_SELECT *qgs= 
-          (QUICK_GROUP_MIN_MAX_SELECT *) tab_select->quick;
-        eta->push_extra(ET_USING_INDEX_FOR_GROUP_BY);
-        eta->loose_scan_is_scanning= qgs->loose_scan_is_scanning();
-      }
-      else
+      QUICK_GROUP_MIN_MAX_SELECT *qgs=
+        (QUICK_GROUP_MIN_MAX_SELECT *) tab_select->quick;
+      eta->push_extra(ET_USING_INDEX_FOR_GROUP_BY);
+      eta->loose_scan_is_scanning= qgs->loose_scan_is_scanning();
+    }
+    else
+    {
+      /*
+        Print "Using index" if we haven't already printed "Using index for
+        group by".
+      */
+      if (key_read)
         eta->push_extra(ET_USING_INDEX);
     }
     if (table->reginfo.not_exists_optimize)
@@ -29332,6 +32647,7 @@ int JOIN::save_explain_data_intern(Explain_query *output,
     table_map used_tables=0;
 
     join->select_lex->set_explain_type(true);
+    xpl_sel->cost= best_read;
     xpl_sel->select_id= join->select_lex->select_number;
     xpl_sel->select_type= join->select_lex->type;
     xpl_sel->linkage= select_lex->get_linkage();
@@ -29345,7 +32661,6 @@ int JOIN::save_explain_data_intern(Explain_query *output,
 
     xpl_sel->exec_const_cond= exec_const_cond;
     xpl_sel->outer_ref_cond= outer_ref_cond;
-    xpl_sel->pseudo_bits_cond= pseudo_bits_cond;
     if (tmp_having)
       xpl_sel->having= tmp_having;
     else
@@ -29369,7 +32684,6 @@ int JOIN::save_explain_data_intern(Explain_query *output,
         used_tables|= cur_table->map;
         continue;
       }
-
 
       Explain_table_access *eta= (new (output->mem_root)
                                   Explain_table_access(output->mem_root,
@@ -29505,7 +32819,6 @@ bool mysql_explain_union(THD *thd, SELECT_LEX_UNIT *unit, select_result *result)
   DBUG_ENTER("mysql_explain_union");
   bool res= 0;
   SELECT_LEX *first= unit->first_select();
-  bool is_pushed_union= unit->derived && unit->derived->pushdown_derived;
 
   for (SELECT_LEX *sl= first; sl; sl= sl->next_select())
   {
@@ -29527,6 +32840,17 @@ bool mysql_explain_union(THD *thd, SELECT_LEX_UNIT *unit, select_result *result)
     if (!(res= unit->prepare(unit->derived, result,
                              SELECT_NO_UNLOCK | SELECT_DESCRIBE)))
     {
+      bool is_pushed_union=
+          (unit->derived && unit->derived->pushdown_derived) ||
+          unit->pushdown_unit;
+      if (unit->pushdown_unit)
+      {
+        create_explain_query_if_not_exists(thd->lex, thd->mem_root);
+        if (!unit->executed)
+          unit->save_union_explain(thd->lex->explain);
+        List<Item> items;
+        result->prepare(items, unit);
+      }
       if (!is_pushed_union)
         res= unit->exec();
     }
@@ -29564,7 +32888,7 @@ static void print_table_array(THD *thd,
     TABLE_LIST *curr= *tbl;
     
     /*
-      The "eliminated_tables &&" check guards againist the case of 
+      The "eliminated_tables &&" check guards against the case of
       printing the query for CREATE VIEW. We do that without having run 
       JOIN::optimize() and so will have nested_join->used_tables==0.
     */
@@ -29672,8 +32996,7 @@ static void print_join(THD *thd,
   }
   ti.rewind();
 
-  if (!(table= static_cast<TABLE_LIST **>(thd->alloc(sizeof(TABLE_LIST*) *
-                                                     tables_to_print))))
+  if (!(table= thd->alloc<TABLE_LIST*>(tables_to_print)))
     DBUG_VOID_RETURN;                   // out of memory
 
   TABLE_LIST *tmp, **t= table + (tables_to_print - 1);
@@ -29743,10 +33066,7 @@ Index_hint::print(THD *thd, String *str)
   str->append(STRING_WITH_LEN(" ("));
   if (key_name.length)
   {
-    if (thd && !system_charset_info->strnncoll(
-                             (const uchar *)key_name.str, key_name.length, 
-                             (const uchar *)primary_key_name.str,
-                             primary_key_name.length))
+    if (thd && key_name.streq(primary_key_name))
       str->append(primary_key_name);
     else
       append_identifier(thd, str, &key_name);
@@ -29798,7 +33118,7 @@ void TABLE_LIST::print(THD *thd, table_map eliminated_tables, String *str,
   }
   else
   {
-    const char *cmp_name;                         // Name to compare with alias
+    Lex_ident_table cmp_name(empty_clex_str); // Name to compare with alias
     if (view_name.str)
     {
       // A view
@@ -29811,7 +33131,7 @@ void TABLE_LIST::print(THD *thd, table_map eliminated_tables, String *str,
         str->append('.');
       }
       append_identifier(thd, str, &view_name);
-      cmp_name= view_name.str;
+      cmp_name= view_name;
     }
     else if (derived)
     {
@@ -29821,12 +33141,12 @@ void TABLE_LIST::print(THD *thd, table_map eliminated_tables, String *str,
         str->append('(');
         derived->print(str, query_type);
         str->append(')');
-        cmp_name= "";                               // Force printing of alias
+        cmp_name= Lex_ident_table(empty_clex_str); // Force printing of alias
       }
       else
       {
         append_identifier(thd, str, &table_name);
-        cmp_name= table_name.str;
+        cmp_name= table_name;
       }
     }
     else if (table_function)
@@ -29835,7 +33155,7 @@ void TABLE_LIST::print(THD *thd, table_map eliminated_tables, String *str,
       (void) table_function->print(thd, this, str, query_type);
       str->append(' ');
       append_identifier(thd, str, &alias);
-      cmp_name= alias.str;
+      cmp_name= alias;
     }
     else
     {
@@ -29851,12 +33171,12 @@ void TABLE_LIST::print(THD *thd, table_map eliminated_tables, String *str,
       if (schema_table)
       {
         append_identifier(thd, str, &schema_table_name);
-        cmp_name= schema_table_name.str;
+        cmp_name= Lex_ident_table(schema_table_name);
       }
       else
       {
         append_identifier(thd, str, &table_name);
-        cmp_name= table_name.str;
+        cmp_name= table_name;
       }
 #ifdef WITH_PARTITION_STORAGE_ENGINE
       if (partition_names && partition_names->elements)
@@ -29878,23 +33198,14 @@ void TABLE_LIST::print(THD *thd, table_map eliminated_tables, String *str,
     if (table && table->versioned())
       vers_conditions.print(str, query_type);
 
-    if (my_strcasecmp(table_alias_charset, cmp_name, alias.str))
+    if (!cmp_name.streq(alias))
     {
-      char t_alias_buff[MAX_ALIAS_NAME];
-      LEX_CSTRING t_alias= alias;
-
       str->append(' ');
-      if (lower_case_table_names == 1)
-      {
-        if (alias.str && alias.str[0])
-        {
-          strmov(t_alias_buff, alias.str);
-          t_alias.length= my_casedn_str(files_charset_info, t_alias_buff);
-          t_alias.str= t_alias_buff;
-        }
-      }
+      append_identifier_opt_casedn(thd, str, alias,
+                                   lower_case_table_names == 1);
 
-      append_identifier(thd, str, &t_alias);
+      if (column_names && (column_names->elements > 0))
+        list_strlex_print(thd, str, column_names, true);
     }
 
     if (index_hints)
@@ -29956,6 +33267,16 @@ enum explainable_cmd_type get_explainable_cmd_type(THD *thd)
 }
 
 
+/*
+  Print a table of the target list of a multi-table DELETE, i.e. of the list
+  of the tables the rows are deleted from.
+
+  The grammar accepts only a (possibly qualified) table name or an alias
+  there, and not a table reference with an alias like the USING clause does.
+  So a table that is given an alias in the USING clause has to be referred to
+  by this alias alone, otherwise the printed statement cannot be parsed back.
+*/
+
 void TABLE_LIST::print_leaf_tables(THD *thd, String *str,
                               enum_query_type query_type)
 {
@@ -29963,9 +33284,17 @@ void TABLE_LIST::print_leaf_tables(THD *thd, String *str,
   {
     for (TABLE_LIST *tbl= merge_underlying_list; tbl; tbl= tbl->next_local)
       tbl->print_leaf_tables(thd, str, query_type);
+    return;
   }
-  else
-    print(thd, 0, str, query_type);
+
+  const Lex_ident_table name= view_name.str ? Lex_ident_table(view_name)
+                                            : table_name;
+  if (!name.streq(alias))
+  {
+    append_identifier_opt_casedn(thd, str, alias, lower_case_table_names == 1);
+    return;
+  }
+  print(thd, 0, str, query_type);
 }
 
 
@@ -30006,7 +33335,7 @@ void st_select_lex::print_item_list(THD *thd, String *str,
       */
       if (top_level ||
           item->is_explicit_name() ||
-          !check_column_name(item->name.str))
+          !check_column_name(item->name))
         item->print_item_w_name(str, query_type);
       else
         item->print(str, query_type);
@@ -30098,7 +33427,7 @@ void st_select_lex::print(THD *thd, String *str, enum_query_type query_type)
 
   bool top_level= is_query_topmost(thd);
   enum explainable_cmd_type sel_type= SELECT_CMD;
-  if (top_level)
+  if (top_level && !(query_type & QT_SELECT_ONLY))
     sel_type= get_explainable_cmd_type(thd);
 
   if (sel_type == INSERT_CMD || sel_type == REPLACE_CMD)
@@ -30171,6 +33500,8 @@ void st_select_lex::print(THD *thd, String *str, enum_query_type query_type)
       }
     }
     str->append(STRING_WITH_LEN(" */ "));
+    if (join && join->cleaned) // if this join has been cleaned
+      return;                  // the select_number printed above is all we have
   }
 
   if (sel_type == SELECT_CMD ||
@@ -30185,9 +33516,14 @@ void st_select_lex::print(THD *thd, String *str, enum_query_type query_type)
       because temporary tables they pointed on could be freed.
     */
     str->append('#');
-    str->append(select_number);
+    str->append_ulonglong(select_number);
     return;
   }
+
+  if (sel_type == SELECT_CMD ||
+      sel_type == INSERT_CMD ||
+      sel_type == REPLACE_CMD)
+    print_hints(thd, str);
 
   /* First add options */
   if (options & SELECT_STRAIGHT_JOIN)
@@ -30242,9 +33578,16 @@ void st_select_lex::print(THD *thd, String *str, enum_query_type query_type)
                  query_type);
     }
     if (sel_type == UPDATE_CMD || sel_type == DELETE_CMD)
-      str->append(get_explainable_cmd_name(sel_type));
-    if (sel_type == DELETE_CMD)
     {
+      str->append(get_explainable_cmd_name(sel_type));
+      print_hints(thd, str);
+    }
+    if (sel_type == DELETE_CMD && top_join_list.elements)
+    {
+      /*
+        This is a DELETE statement that has not originally been a single-table
+        DELETE. Print it as "DELETE FROM tbl1, tbl2 USING ..."
+      */
       str->append(STRING_WITH_LEN(" from "));
       bool first= true;
       for (TABLE_LIST *target_tbl= thd->lex->auxiliary_table_list.first;
@@ -30264,11 +33607,14 @@ void st_select_lex::print(THD *thd, String *str, enum_query_type query_type)
     }
     if (sel_type == UPDATE_CMD || sel_type == DELETE_CMD)
     {
-      if (join)
+      if (join && top_join_list.elements)
         print_join(thd, 0, str, &top_join_list, query_type);
       else
       {
+        /* This was originally a single-table UPDATE/DELETE. */
         bool first= true;
+        if (sel_type == DELETE_CMD)
+          str->append(STRING_WITH_LEN("from "));
         List_iterator_fast<TABLE_LIST> li(leaf_tables);
         TABLE_LIST *tbl;
         while ((tbl= li++))
@@ -30367,6 +33713,44 @@ void st_select_lex::print(THD *thd, String *str, enum_query_type query_type)
   // PROCEDURE unsupported here
 }
 
+void st_select_lex::print_hints(THD *thd, String *str)
+{
+  if (!parent_lex->opt_hints_global)
+    return;
+
+  const bool is_view= parent_lex->sql_command == SQLCOM_CREATE_VIEW ||
+                      parent_lex->sql_command == SQLCOM_SHOW_CREATE;
+  constexpr LEX_CSTRING header={STRING_WITH_LEN("/*+ ")};
+  str->append(header);
+  const uint32 len_before_hints= str->length();
+
+  if (opt_hints_qb)
+    opt_hints_qb->append_qb_hint(thd, str);
+  if (this == parent_lex->unit.first_select() && !is_view)
+  {
+    /*
+      For normal queries (not views creation/show) opt_hints_global will
+      print itself and all children recursively into the first select.
+      Global hints are not supported inside views, so it is safe to skip them
+    */
+    parent_lex->opt_hints_global->print(thd, str);
+  }
+  if (is_view && opt_hints_qb)
+  {
+    // For views print hints related to a QB right into the QB they target
+    opt_hints_qb->print(thd, str);
+  }
+
+  // If no hints were added, then rollback the previouly added header.
+  if (str->length() <= len_before_hints)
+  {
+    str->length(len_before_hints - header.length);
+    return;
+  }
+
+  // Some hints were printed, close the hint string
+  str->append(STRING_WITH_LEN("*/ "));
+}
 
 /**
   Change the select_result object of the JOIN.
@@ -30431,6 +33815,22 @@ void JOIN::set_allowed_join_cache_types()
   max_allowed_join_cache_level= thd->variables.join_cache_level;
 }
 
+bool JOIN::is_allowed_hash_join_access(const TABLE *table)
+{
+  /*
+    If both NO_BNL() and NO_BKA() hints are specified then
+    hash join is not allowed
+  */
+  if (!hint_table_state(thd, table, BNL_HINT_ENUM, true) &&
+      !hint_table_state(thd, table, BKA_HINT_ENUM, true))
+  {
+    return false;
+  }
+  return allowed_join_cache_types & JOIN_CACHE_HASHED_BIT &&
+         (max_allowed_join_cache_level > JOIN_CACHE_HASHED_BIT ||
+           hint_table_state(thd, table, BNL_HINT_ENUM, false) ||
+           hint_table_state(thd, table, BKA_HINT_ENUM, false));
+}
 
 /**
   Save a query execution plan so that the caller can revert to it if needed,
@@ -30520,8 +33920,8 @@ void JOIN::restore_query_plan(Join_plan_state *restore_from)
 
   @param added_where  An extra conjunct to the WHERE clause to reoptimize with
   @param join_tables  The set of tables to reoptimize
-  @param save_to      If != NULL, save here the state of the current query plan,
-                      otherwise reuse the existing query plan structures.
+  @param save_to      If != NULL, save here the state of the current query
+                      plan, otherwise reuse the existing query plan structures.
 
   @notes
   Given a query plan that was already optimized taking into account some WHERE
@@ -30538,7 +33938,8 @@ void JOIN::restore_query_plan(Join_plan_state *restore_from)
  
   @retval REOPT_NEW_PLAN  there is a new plan.
   @retval REOPT_OLD_PLAN  no new improved plan was produced, use the old one.
-  @retval REOPT_ERROR     an irrecovarable error occurred during reoptimization.
+  @retval REOPT_ERROR     an irrecovarable error occurred during
+                          reoptimization.
 */
 
 JOIN::enum_reopt_result
@@ -30547,11 +33948,11 @@ JOIN::reoptimize(Item *added_where, table_map join_tables,
 {
   DYNAMIC_ARRAY added_keyuse;
   SARGABLE_PARAM *sargables= 0; /* Used only as a dummy parameter. */
-  uint org_keyuse_elements;
+  size_t org_keyuse_elements;
 
   /* Re-run the REF optimizer to take into account the new conditions. */
-  if (update_ref_and_keys(thd, &added_keyuse, join_tab, table_count, added_where,
-                          ~outer_join, select_lex, &sargables))
+  if (update_ref_and_keys(thd, &added_keyuse, join_tab, table_count,
+                          added_where, ~outer_join, select_lex, &sargables))
   {
     delete_dynamic(&added_keyuse);
     return REOPT_ERROR;
@@ -30569,7 +33970,7 @@ JOIN::reoptimize(Item *added_where, table_map join_tables,
     reset_query_plan();
 
   if (!keyuse.buffer &&
-      my_init_dynamic_array(thd->mem_root->m_psi_key, &keyuse, sizeof(KEYUSE),
+      my_init_dynamic_array(thd->mem_root->psi_key, &keyuse, sizeof(KEYUSE),
                             20, 64, MYF(MY_THREAD_SPECIFIC)))
   {
     delete_dynamic(&added_keyuse);
@@ -30597,7 +33998,7 @@ JOIN::reoptimize(Item *added_where, table_map join_tables,
   /* added_keyuse contents is copied, and it is no longer needed. */
   delete_dynamic(&added_keyuse);
 
-  if (sort_and_filter_keyuse(thd, &keyuse, true))
+  if (sort_and_filter_keyuse(this, &keyuse, true))
     return REOPT_ERROR;
   optimize_keyuse(this, &keyuse);
 
@@ -30605,7 +34006,7 @@ JOIN::reoptimize(Item *added_where, table_map join_tables,
     return REOPT_ERROR;
 
   /* Re-run the join optimizer to compute a new query plan. */
-  if (choose_plan(this, join_tables))
+  if (choose_plan(this, join_tables, 0))
     return REOPT_ERROR;
 
   return REOPT_NEW_PLAN;
@@ -30647,139 +34048,132 @@ void JOIN::cache_const_exprs()
 
  
 /*
-  Get the cost of using index keynr to read #LIMIT matching rows
+  Get the cost of using index keynr to read #LIMIT matching rows by calling
+  ha_index_next() repeatedly (either with index scan, quick or 'ref')
 
   @detail
    - If there is a quick select, we try to use it.
-   - if there is a ref(const) access, we try to use it, too.
-   - quick and ref(const) use different cost formulas, so if both are possible
-      we should make a cost-based choice.
+   - If there is no quick select return the full cost from
+     cost_for_index_read() (Doing a full scan with up to 'limit' records)
 
-  rows_limit is the number of rows we would need to read when using a full
-  index scan. This is generally higher than the N from "LIMIT N" clause,
-  because there's a WHERE condition (a part of which is used to construct a
-  range access we are considering using here)
+  @param  pos              Result from best_access_path(). Is NULL for
+                           single-table UPDATE/DELETE
+  @param  table            Table to be sorted
+  @param  keynr            Which index to use
+  @param  rows_limit       How many rows we want to read.
+                           This may be different than what was in the original
+                           LIMIT the caller has included fanouts and extra
+                           rows needed for handling GROUP BY.
+  @param rows_to_scan      Number of rows to scan if there is no range.
+  @param read_cost         Full cost, including cost of WHERE.
+  @param read_rows         Number of rows that needs to be read
 
-  @param  tab              JOIN_TAB with table access (is NULL for single-table
-                           UPDATE/DELETE)
-  @param  rows_limit       See explanation above
-  @param  read_time OUT    Cost of reading using quick or ref(const) access.
+  @return
+    0 No possible range scan, cost is for index scan
+    1 Range scan should be used
 
+    For the moment we don't take selectivity of the WHERE clause into
+    account when calculating the number of rows we have to read
+    (except what we get from quick select).
 
-  @return 
-    true   There was a possible quick or ref access, its cost is in the OUT
-           parameters.
-    false  No quick or ref(const) possible (and so, the caller will attempt 
-           to use a full index scan on this index).
+    The cost is calculated the following way:
+    (The selectivity is there to take into account the increased number of
+     rows that we have to read to find LIMIT matching rows)
 */
 
-static bool get_range_limit_read_cost(const JOIN_TAB *tab, 
-                                      const TABLE *table, 
-                                      ha_rows table_records,
+static bool get_range_limit_read_cost(const POSITION *pos,
+                                      const TABLE *table,
                                       uint keynr,
-                                      ha_rows rows_limit,
-                                      double *read_time)
+                                      ha_rows rows_limit_arg,
+                                      ha_rows rows_to_scan,
+                                      double *read_cost,
+                                      double *read_rows)
 {
-  bool res= false;
-  /* 
-    We need to adjust the estimates if we had a quick select (or ref(const)) on
-    index keynr.
-  */
+  double rows_limit= rows2double(rows_limit_arg);
   if (table->opt_range_keys.is_set(keynr))
   {
     /*
       Start from quick select's rows and cost. These are always cheaper than
       full index scan/cost.
     */
-    double best_rows= (double) table->opt_range[keynr].rows;
-    double best_cost= (double) table->opt_range[keynr].cost;
-    
-    /*
-      Check if ref(const) access was possible on this index. 
-    */
-    if (tab)
-    {
-      key_part_map map= 1;
-      uint kp;
-      /* Find how many key parts would be used by ref(const) */
-      for (kp=0; kp < MAX_REF_PARTS; map=map << 1, kp++)
-      {
-        if (!(table->const_key_parts[keynr] & map))
-          break;
-      }
-      
-      if (kp > 0)
-      {
-        ha_rows ref_rows;
-        /*
-          Two possible cases:
-          1. ref(const) uses the same #key parts as range access. 
-          2. ref(const) uses fewer key parts, becasue there is a
-            range_cond(key_part+1).
-        */
-        if (kp == table->opt_range[keynr].key_parts)
-          ref_rows= table->opt_range[keynr].rows;
-        else
-          ref_rows= (ha_rows) table->key_info[keynr].actual_rec_per_key(kp-1);
+    double best_rows, range_rows;
+    double range_cost= (double) table->opt_range[keynr].cost.fetch_cost();
+    best_rows= range_rows=  (double) table->opt_range[keynr].rows;
 
-        if (ref_rows > 0)
-        {
-          double tmp= cost_for_index_read(tab->join->thd, table, keynr,
-                                          ref_rows,
-                                          (ha_rows) tab->worst_seeks);
-          if (tmp < best_cost)
-          {
-            best_cost= tmp;
-            best_rows= (double)ref_rows;
-          }
-        }
-      }
+    if (pos)
+    {
+      double cond_selectivity;
+      /*
+        Take into count table selectivity as the number of accepted
+        rows for this table will be 'records_out'.
+
+        For example:
+        key1 BETWEEN 10 AND 1000 AND key2 BETWEEN 10 AND 20
+
+        If we are trying to do an ORDER BY on key1, we have to take into
+        account that using key2 we have to examine much fewer rows.
+      */
+      best_rows= pos->records_out;      // Best rows with any key/keys
+      /*
+        We assign "double range_rows" from integer #rows a few lines above
+        so comparison with 0.0 makes sense
+      */
+      if (range_rows > 0.0)
+        cond_selectivity= best_rows / range_rows;
+      else
+        cond_selectivity= 1.0;
+
+      DBUG_ASSERT(cond_selectivity <= 1.000000001);
+      set_if_smaller(cond_selectivity, 1.0);
+
+      /*
+        We have to examine more rows in the proportion to the selectivity of the
+        the table
+      */
+      rows_limit= rows_limit / cond_selectivity;
     }
 
-    /*
-      Consider an example:
-
-        SELECT *
-        FROM t1
-        WHERE key1 BETWEEN 10 AND 20 AND col2='foo'
-        ORDER BY key1 LIMIT 10
-
-      If we were using a full index scan on key1, we would need to read this
-      many rows to get 10 matches:
-
-        10 / selectivity(key1 BETWEEN 10 AND 20 AND col2='foo')
-
-      This is the number we get in rows_limit.
-      But we intend to use range access on key1. The rows returned by quick
-      select will satisfy the range part of the condition,
-      "key1 BETWEEN 10 and 20". We will still need to filter them with
-      the remainder condition, (col2='foo').
-
-      The selectivity of the range access is (best_rows/table_records). We need
-      to discount it from the rows_limit:
-    */
-    double rows_limit_for_quick= rows_limit * (best_rows / table_records);
-
-    if (best_rows > rows_limit_for_quick)
+    if (best_rows > rows_limit)
     {
       /*
         LIMIT clause specifies that we will need to read fewer records than
         quick select will return. Assume that quick select's cost is
-        proportional to the number of records we need to return (e.g. if we 
+        proportional to the number of records we need to return (e.g. if we
         only need 1/3rd of records, it will cost us 1/3rd of quick select's
         read time)
       */
-      best_cost *= rows_limit_for_quick / best_rows;
+      range_cost*= rows_limit / best_rows;
+      range_rows=  rows_limit;
     }
-    *read_time= best_cost;
-    res= true;
+    *read_cost= range_cost + range_rows * WHERE_COST_THD(table->in_use);
+    *read_rows= range_rows;
+    return 1;
   }
-  return res;
+
+  /*
+    Calculate the number of rows we have to check if we are
+    doing a full index scan (as a suitable range scan was not available).
+
+    We assume that each of the tested indexes is not correlated
+    with ref_key. Thus, to select first N records we have to scan
+    N/selectivity(ref_key) index entries.
+    selectivity(ref_key) = #scanned_records/#table_records =
+    refkey_rows_estimate/table_records.
+    In any case we can't select more than #table_records.
+    N/(refkey_rows_estimate/table_records) > table_records
+    <=> N > refkey_rows_estimate.
+  */
+  ALL_READ_COST cost= cost_for_index_read(table->in_use, table, keynr,
+                                          rows_to_scan, 0);
+  *read_cost= (table->file->cost(&cost) +
+               rows_to_scan * WHERE_COST_THD(table->in_use));
+  *read_rows= rows2double(rows_to_scan);
+  return 0;
 }
 
 
 /**
-  Find a cheaper access key than a given @a key
+  Find a cheaper access key than a given key
 
   @param          tab                 NULL or JOIN_TAB of the accessed table
   @param          order               Linked list of ORDER BY arguments
@@ -30796,7 +34190,8 @@ static bool get_range_limit_read_cost(const JOIN_TAB *tab,
   @param [out]    new_key             Key number if success, otherwise undefined
   @param [out]    new_key_direction   Return -1 (reverse) or +1 if success,
                                       otherwise undefined
-  @param [out]    new_select_limit    Return adjusted LIMIT
+  @param [out]    new_select_limit    Estimate of the number of rows we have
+                                      to read find 'select_limit' rows.
   @param [out]    new_used_key_parts  NULL by default, otherwise return number
                                       of new_key prefix columns if success
                                       or undefined if the function fails
@@ -30806,7 +34201,8 @@ static bool get_range_limit_read_cost(const JOIN_TAB *tab,
   @note
     This function takes into account table->opt_range_condition_rows statistic
     (that is calculated by the make_join_statistics function).
-    However, single table procedures such as mysql_update() and mysql_delete()
+    However, single table procedures such as Sql_cmd_update:update_single_table()
+    and Sql_cmd_delete::delete_single_table()
     never call make_join_statistics, so they have to update it manually
     (@see get_index_for_order()).
 */
@@ -30829,26 +34225,45 @@ test_if_cheaper_ordering(bool in_join_optimizer,
     It may be the case if ORDER/GROUP BY is used with LIMIT.
   */
   ha_rows best_select_limit= HA_POS_ERROR;
-  JOIN *join= tab ? tab->join : NULL;
+  JOIN *join;
   uint nr;
   key_map keys;
-  uint best_key_parts= 0;
   int best_key_direction= 0;
-  ha_rows best_records= 0;
-  double read_time, records;
+  double read_time, filesort_cost;
+  enum sort_type filesort_type;
   int best_key= -1;
-  bool is_best_covering= FALSE;
-  double fanout= 1;
+  double fanout;
   ha_rows table_records= table->stat_records();
-  bool group= join && join->group && order == join->group_list;
-  bool group_forces_index_usage= group;
-  ha_rows refkey_rows_estimate= table->opt_range_condition_rows;
+  bool group= false, force_index_merge= false;
   const bool has_limit= (select_limit_arg != HA_POS_ERROR);
-  THD* thd= join ? join->thd : table->in_use;
-
+  THD *thd= table->in_use;
+  POSITION *position;
+  ha_rows rows_estimate, refkey_rows_estimate;
   Json_writer_object trace_wrapper(thd);
   Json_writer_object trace_cheaper_ordering(
       thd, "reconsidering_access_paths_for_index_ordering");
+
+  if (tab)
+  {
+    join= tab->join;
+    position= &join->best_positions[tab- join->join_tab];
+    group=join->group && order == join->group_list;
+    /* Take into account that records_out can be < 1.0 in case of GROUP BY */
+    rows_estimate= double_to_rows(position->records_out+0.5);
+    set_if_bigger(rows_estimate, 1);
+    refkey_rows_estimate= rows_estimate;
+
+    force_index_merge= tab->select &&
+                       tab->select->quick &&
+                       tab->select->quick->force_index_merge;
+  }
+  else
+  {
+    join= NULL;
+    position= 0;
+    refkey_rows_estimate= rows_estimate= table_records;
+    group= 0;
+  }
   trace_cheaper_ordering.add("clause", group ? "GROUP BY" : "ORDER BY");
 
   /*
@@ -30874,42 +34289,32 @@ test_if_cheaper_ordering(bool in_join_optimizer,
   else
     keys= usable_keys;
 
-  if (join)
+
+  if (join)                                     // True if SELECT
   {
-    uint tablenr= join->const_tables;
-    read_time= join->best_positions[tablenr].read_time;
-    records= join->best_positions[tablenr].records_read;
-    for (uint i= tablenr+1; i < join->table_count; i++)
+    uint nr= join->const_tables;
+    fanout= 1.0;
+    if (nr != join->table_count - 1)            // If not last table
+      fanout= (join->join_record_count / position->records_out);
+    else
     {
-      fanout*= join->best_positions[i].records_read; // fanout is always >= 1
-      // But selectivity is =< 1 :
-      fanout*= join->best_positions[i].cond_selectivity;
+      /* Only one table. Limit cannot be bigger than table_records */
+      set_if_smaller(select_limit_arg, table_records);
     }
+    read_time= position->read_time;
   }
   else
   {
-    read_time= table->file->scan_time();
-    records= rows2double(table_records);
-  }
-  
-  if ((thd->variables.optimizer_adjust_secondary_key_costs &
-       OPTIMIZER_ADJ_DISABLE_FORCE_INDEX_GROUP_BY) && group)
-  {
-    /*
-      read_time does not include TIME_FOR_COMPARE while opt_range.cost, which
-      is used by index_scan_time contains it.
-      Ensure that read_time and index_scan_time always include it to make
-      costs comparable.
-    */
-    read_time+= records/TIME_FOR_COMPARE;
+    /* Probably an update or delete. Assume we will do a full table scan */
+    fanout= 1.0;
+    read_time= table->file->cost(table->file->ha_scan_and_compare_time(rows_estimate));
+    set_if_smaller(select_limit_arg, table_records);
   }
 
-  trace_cheaper_ordering.add("fanout", fanout);
-  /*
-    TODO: add cost of sorting here.
-  */
-  read_time += COST_EPS;
-  trace_cheaper_ordering.add("read_time", read_time);
+  filesort_cost= cost_of_filesort(table, order, rows_estimate,
+                                  select_limit_arg, &filesort_type);
+  read_time+= filesort_cost;
+
   /*
     Calculate the selectivity of the ref_key for REF_ACCESS. For
     RANGE_ACCESS we use table->opt_range_condition_rows.
@@ -30950,18 +34355,35 @@ test_if_cheaper_ordering(bool in_join_optimizer,
     set_if_bigger(refkey_rows_estimate, 1);
   }
 
-  if (tab)
-    trace_cheaper_ordering.add_table_name(tab);
-  else
-    trace_cheaper_ordering.add_table_name(table);
-  trace_cheaper_ordering.add("rows_estimation", refkey_rows_estimate);
+  if (unlikely(thd->trace_started()))
+  {
+    if (tab)
+      trace_cheaper_ordering.add_table_name(tab);
+    else
+      trace_cheaper_ordering.add_table_name(table);
+    trace_cheaper_ordering.
+      add("rows_estimation", rows_estimate).
+      add("filesort_cost", filesort_cost).
+      add("read_cost", read_time).
+      add("filesort_type", filesort_names[filesort_type].str).
+      add("fanout", fanout);
+  }
+
+  /*
+    Force using an index for sorting if there was no ref key
+    and FORCE INDEX was used.
+  */
+  if (table->force_index && ref_key < 0)
+    read_time= DBL_MAX;
 
   Json_writer_array possible_keys(thd,"possible_keys");
-  for (nr=0; nr < table->s->keys ; nr++)
+  for (nr=0; nr < table->s->total_keys ; nr++)
   {
     int direction;
     ha_rows select_limit= select_limit_arg;
+    ha_rows estimated_rows_to_scan;
     uint used_key_parts= 0;
+    double range_cost, range_rows;
     Json_writer_object possible_key(thd);
     possible_key.add("index", table->key_info[nr].name);
 
@@ -30977,35 +34399,31 @@ test_if_cheaper_ordering(bool in_join_optimizer,
       DBUG_ASSERT (ref_key != (int) nr);
 
       possible_key.add("can_resolve_order", true);
+      possible_key.add("direction", direction);
       bool is_covering= (table->covering_keys.is_set(nr) ||
-                         (table->file->index_flags(nr, 0, 1) &
-                          HA_CLUSTERED_INDEX));
-      /* 
+                         table->is_clustering_key(nr));
+      /*
         Don't use an index scan with ORDER BY without limit.
         For GROUP BY without limit always use index scan
-        if there is a suitable index. 
+        if there is a suitable index.
         Why we hold to this asymmetry hardly can be explained
         rationally. It's easy to demonstrate that using
         temporary table + filesort could be cheaper for grouping
         queries too.
-      */ 
-      if (is_covering ||
-          select_limit != HA_POS_ERROR || 
+      */
+      if (is_covering || has_limit || force_index_merge ||
           (ref_key < 0 && (group || table->force_index)))
-      { 
+      {
         double rec_per_key;
-        double index_scan_time;
-        KEY *keyinfo= table->key_info+nr;
-        if (select_limit == HA_POS_ERROR)
-          select_limit= table_records;
         if (group)
         {
-          /* 
+          /*
             Used_key_parts can be larger than keyinfo->user_defined_key_parts
-            when using a secondary index clustered with a primary 
-            key (e.g. as in Innodb). 
+            when using a secondary index clustered with a primary
+            key (e.g. as in Innodb).
             See Bug #28591 for details.
-          */  
+          */
+          KEY *keyinfo= table->key_info+nr;
           uint used_index_parts= keyinfo->user_defined_key_parts;
           uint used_pk_parts= 0;
           if (used_key_parts > used_index_parts)
@@ -31015,9 +34433,16 @@ test_if_cheaper_ordering(bool in_join_optimizer,
           /* Take into account the selectivity of the used pk prefix */
           if (used_pk_parts)
 	  {
+            /*
+              TODO: This code need to be tested with debugger
+              - Why set rec_per_key to 1 if we don't have primary key data
+                or the full key is used ?
+              - If used_pk_parts == 1, we don't take into account that
+                the first primary key part could part of the current key.
+             */
             KEY *pkinfo=tab->table->key_info+table->s->primary_key;
             /*
-              If the values of of records per key for the prefixes
+              If the values of records per key for the prefixes
               of the primary key are considered unknown we assume
               they are equal to 1.
 	    */
@@ -31046,7 +34471,7 @@ test_if_cheaper_ordering(bool in_join_optimizer,
                   rec_per_key/= pkinfo->actual_rec_per_key(i);
                 }
 	      }
-            }    
+            }
           }
           set_if_bigger(rec_per_key, 1);
           /*
@@ -31070,186 +34495,80 @@ test_if_cheaper_ordering(bool in_join_optimizer,
           and as result we'll choose an index scan when using ref/range
           access + filesort will be cheaper.
         */
-        select_limit= (ha_rows) (select_limit < fanout ?
-                                 1 : select_limit/fanout);
-
-        /*
-          refkey_rows_estimate is E(#rows) produced by the table access
-          strategy that was picked without regard to ORDER BY ... LIMIT.
-
-          It will be used as the source of selectivity data.
-          Use table->cond_selectivity as a better estimate which includes
-          condition selectivity too.
-        */
-        {
-          // we use MIN(...), because "Using LooseScan" queries have
-          // cond_selectivity=1 while refkey_rows_estimate has a better
-          // estimate.
-          refkey_rows_estimate= MY_MIN(refkey_rows_estimate,
-                                       ha_rows(table_records *
-                                               table->cond_selectivity));
-        }
-
-        /*
-          We assume that each of the tested indexes is not correlated
-          with ref_key. Thus, to select first N records we have to scan
-          N/selectivity(ref_key) index entries. 
-          selectivity(ref_key) = #scanned_records/#table_records =
-          refkey_rows_estimate/table_records.
-          In any case we can't select more than #table_records.
-          N/(refkey_rows_estimate/table_records) > table_records
-          <=> N > refkey_rows_estimate.
-         */
+        select_limit= double_to_rows(select_limit/fanout);
+        set_if_bigger(select_limit, 1);
 
         if (select_limit > refkey_rows_estimate)
-          select_limit= table_records;
+          estimated_rows_to_scan= table_records;
         else
-          select_limit= (ha_rows) (select_limit *
-                                   (double) table_records /
-                                    refkey_rows_estimate);
-        possible_key.add("updated_limit", select_limit);
-        rec_per_key= keyinfo->actual_rec_per_key(keyinfo->user_defined_key_parts-1);
-        set_if_bigger(rec_per_key, 1);
+          estimated_rows_to_scan= (ha_rows) (select_limit *
+                                             (double) table_records /
+                                             (double) refkey_rows_estimate);
 
-        if ((thd->variables.optimizer_adjust_secondary_key_costs &
-             OPTIMIZER_ADJ_DISABLE_FORCE_INDEX_GROUP_BY) && group)
+        bool range_scan= get_range_limit_read_cost(tab ? position : 0,
+                                                   table,
+                                                   nr,
+                                                   select_limit,
+                                                   estimated_rows_to_scan,
+                                                   &range_cost,
+                                                   &range_rows);
+        if (unlikely(possible_key.trace_started()))
         {
-          /* Special optimization to avoid forcing an index when group by is used */
-          group_forces_index_usage= 0;
-
-          if (table->opt_range_keys.is_set(nr))
-          {
-            /* opt_range includes TIME_FOR_COMPARE */
-            index_scan_time= (double) table->opt_range[nr].cost;
-          }
-          else
-          {
-            /* Enable secondary_key_cost and disable max_seek option */
-            ulonglong save= thd->variables.optimizer_adjust_secondary_key_costs;
-            thd->variables.optimizer_adjust_secondary_key_costs|=
-                OPTIMIZER_ADJ_SEC_KEY_COST | OPTIMIZER_ADJ_DISABLE_MAX_SEEKS;
-
-            index_scan_time= cost_for_index_read(thd, table, nr,
-                                                 table_records, HA_ROWS_MAX);
-            index_scan_time+= rows2double(table_records) / TIME_FOR_COMPARE;
-            thd->variables.optimizer_adjust_secondary_key_costs= save;
-          }
-          /* Assume data is proportionalyl distributed */
-          index_scan_time*= MY_MIN(select_limit, rec_per_key) / rec_per_key;
+          possible_key
+            .add("rows_to_examine", range_rows)
+            .add("range_scan", range_scan)
+            .add("scan_cost",  range_cost);
         }
-        else
-        {
-          /*
-            Here we take into account the fact that rows are
-            accessed in sequences rec_per_key records in each.
-            Rows in such a sequence are supposed to be ordered
-            by rowid/primary key. When reading the data
-            in a sequence we'll touch not more pages than the
-            table file contains.
-            TODO. Use the formula for a disk sweep sequential access
-            to calculate the cost of accessing data rows for one
-            index entry.
-          */
-          index_scan_time= select_limit/rec_per_key *
-            MY_MIN(rec_per_key, table->file->scan_time());
 
-          double range_scan_time;
-          if (get_range_limit_read_cost(tab, table, table_records, nr,
-                                        select_limit, &range_scan_time))
-          {
-            possible_key.add("range_scan_time", range_scan_time);
-            if (range_scan_time < index_scan_time)
-              index_scan_time= range_scan_time;
-          }
+        /*
+          We will try use the key if:
+          - If there is no ref key and no usable keys has yet been found and
+            there is either a group by or a FORCE_INDEX
+          - If the new cost is better than read_time
+
+          However, we will not try the new key if the user specified the
+          INDEX_MERGE hint, preferring instead whatever merged index strategy
+          was computed during test_quick_select.
+        */
+        if (range_cost < read_time && !force_index_merge)
+        {
+          read_time= range_cost;
+          possible_key.add("chosen", true);
+          best_key= nr;
+          if (saved_best_key_parts)
+            *saved_best_key_parts= used_key_parts;
+          if (new_used_key_parts)
+            *new_used_key_parts= table->s->key_info[nr].user_defined_key_parts;
+          best_key_direction= direction;
+          best_select_limit= estimated_rows_to_scan;
         }
-        possible_key.add("index_scan_time", index_scan_time);
-
-        if ((ref_key < 0 &&
-             (group_forces_index_usage || table->force_index || is_covering)) ||
-            index_scan_time < read_time)
+        else if (unlikely(possible_key.trace_started()))
         {
-          ha_rows quick_records= table_records;
-          ha_rows refkey_select_limit= (ref_key >= 0 &&
-                                        !is_hash_join_key_no(ref_key) &&
-                                        table->covering_keys.is_set(ref_key)) ?
-                                        refkey_rows_estimate :
-                                        HA_POS_ERROR;
-          if (is_best_covering && !is_covering)
-          {
-            possible_key.add("chosen", false);
-            possible_key.add("cause", "covering index already found");
-            continue;
-          }
-
-          if (is_covering && refkey_select_limit < select_limit)
-          {
-            possible_key.add("chosen", false);
-            possible_key.add("cause", "ref estimates better");
-            continue;
-          }
-
-          if (table->opt_range_keys.is_set(nr))
-            quick_records= table->opt_range[nr].rows;
-          possible_key.add("records", quick_records);
-          if (best_key < 0 ||
-              (select_limit <= MY_MIN(quick_records,best_records) ?
-               keyinfo->user_defined_key_parts < best_key_parts :
-               quick_records < best_records) ||
-              (!is_best_covering && is_covering))
-          {
-            possible_key.add("chosen", true);
-            best_key= nr;
-            best_key_parts= keyinfo->user_defined_key_parts;
-            if (saved_best_key_parts)
-              *saved_best_key_parts= used_key_parts;
-            best_records= quick_records;
-            is_best_covering= is_covering;
-            best_key_direction= direction; 
-            best_select_limit= select_limit;
-            if ((thd->variables.optimizer_adjust_secondary_key_costs &
-                 OPTIMIZER_ADJ_DISABLE_FORCE_INDEX_GROUP_BY) && group)
-              set_if_smaller(read_time, index_scan_time);
-          }
-          else
-          {
-            char const *cause;
-            possible_key.add("chosen", false);
-            if (is_covering)
-              cause= "covering index already found";
-            else
-            {
-              if (select_limit <= MY_MIN(quick_records,best_records))
-                cause= "keyparts greater than the current best keyparts";
-              else
-                cause= "rows estimation greater";
-            }
-            possible_key.add("cause", cause);
-          }
-        }
-        else
-        {
-          possible_key.add("usable", false);
-          possible_key.add("cause", "cost");
+          possible_key
+            .add("usable", false)
+            .add("cause", "cost");
         }
       }
-      else
+      else if (unlikely(possible_key.trace_started()))
       {
         possible_key.add("usable", false);
         if (!group && select_limit == HA_POS_ERROR)
           possible_key.add("cause", "order by without limit");
       }
     }
-    else
+    else if (unlikely(possible_key.trace_started()))
     {
       if (keys.is_set(nr))
       {
-        possible_key.add("can_resolve_order", false);
-        possible_key.add("cause", "order can not be resolved by key");
+        possible_key.
+          add("can_resolve_order", false).
+          add("cause", "order can not be resolved by key");
       }
       else
       {
-        possible_key.add("can_resolve_order", false);
-        possible_key.add("cause", "not usable index for the query");
+        possible_key.
+          add("can_resolve_order", false).
+          add("cause", "not usable index for the query");
       }
     }
   }
@@ -31261,8 +34580,6 @@ test_if_cheaper_ordering(bool in_join_optimizer,
   *new_key_direction= best_key_direction;
   *new_select_limit= has_limit ? best_select_limit : table_records;
   *new_read_time= read_time;
-  if (new_used_key_parts != NULL)
-    *new_used_key_parts= best_key_parts;
   DBUG_RETURN(TRUE);
 }
 
@@ -31302,7 +34619,7 @@ uint get_index_for_order(ORDER *order, TABLE *table, SQL_SELECT *select,
     if (select && select->quick)
       return select->quick->index; // index or MAX_KEY, use quick select as is
     else
-      return table->file->key_used_on_scan; // MAX_KEY or index for some engines
+      return table->file->key_used_on_scan; // MAX_KEY or index for some engine
   }
 
   if (!is_simple_order(order)) // just to cut further expensive checks
@@ -31350,7 +34667,8 @@ uint get_index_for_order(ORDER *order, TABLE *table, SQL_SELECT *select,
     DBUG_ASSERT(0);
   }
   else if (limit != HA_POS_ERROR)
-  { // check if some index scan & LIMIT is more efficient than filesort
+  {
+    // check if some index scan & LIMIT is more efficient than filesort
     
     /*
       Update opt_range_condition_rows since single table UPDATE/DELETE
@@ -31362,10 +34680,8 @@ uint get_index_for_order(ORDER *order, TABLE *table, SQL_SELECT *select,
     int key, direction;
     double new_cost;
     if (test_if_cheaper_ordering(FALSE, NULL, order, table,
-                                 table->keys_in_use_for_order_by, -1,
-                                 limit,
-                                 &key, &direction, &limit, &new_cost) &&
-        !is_key_used(table, key, table->write_set))
+                                 table->keys_in_use_for_order_by, -1, limit,
+                                 &key, &direction, &limit, &new_cost))
     {
       *need_sort= FALSE;
       *scanned_limit= limit;
@@ -31572,7 +34888,7 @@ AGGR_OP::end_send()
      Reset the counter before copying rows from internal temporary table to
      INSERT table.
   */
-  join_tab->join->thd->get_stmt_da()->reset_current_row_for_warning();
+  join_tab->join->thd->get_stmt_da()->reset_current_row_for_warning(1);
   while (rc == NESTED_LOOP_OK)
   {
     int error;
@@ -31789,7 +35105,7 @@ void JOIN::make_notnull_conds_for_range_scans()
       Found a IS NULL conjunctive predicate for a null-rejected field
       in the WHERE clause
     */
-    conds= (Item*) &Item_false;
+    conds= (Item*) Item_false;
     cond_equal= 0;
     impossible_where= true;
     DBUG_VOID_RETURN;
@@ -31812,7 +35128,7 @@ void JOIN::make_notnull_conds_for_range_scans()
           Found a IS NULL conjunctive predicate for a null-rejected field
           of the inner table of an outer join with ON expression tbl->on_expr
         */
-        tbl->on_expr= (Item*) &Item_false;
+        tbl->on_expr= (Item*) Item_false;
       }
     }
   }
@@ -31932,20 +35248,22 @@ bool build_notnull_conds_for_range_scans(JOIN *join, Item *cond,
   @brief
   Build not null conditions for inner nest tables of an outer join
 
-  @param join  the join for whose table nest not null conditions are to be built
+  @param join  the join for whose table nest not null conditions are to be
+         built
   @param nest_tbl the nest of the inner tables of an outer join
 
   @details
-    The function assumes that nest_tbl is the nest of the inner tables of an
-    outer join and so an ON expression for this outer join is attached to
-    nest_tbl.
-    The function selects the tables of the nest_tbl that are not inner tables of
-    embedded outer joins and then it calls build_notnull_conds_for_range_scans()
-    for nest_tbl->on_expr and the bitmap for the selected tables. This call
-    finds all fields belonging to the selected tables whose null-rejectedness
-    can be inferred from the null-rejectedness of nest_tbl->on_expr. After this
-    the function recursively finds all null_rejected fields for the remaining
-    tables from the nest of nest_tbl.
+    The function assumes that nest_tbl is the nest of the inner tables
+    of an outer join and so an ON expression for this outer join is
+    attached to nest_tbl.
+    The function selects the tables of the nest_tbl that are not inner
+    tables of embedded outer joins and then it calls
+    build_notnull_conds_for_range_scans() for nest_tbl->on_expr and
+    the bitmap for the selected tables. This call finds all fields
+    belonging to the selected tables whose null-rejectedness can be
+    inferred from the null-rejectedness of nest_tbl->on_expr. After
+    this the function recursively finds all null_rejected fields for
+    the remaining tables from the nest of nest_tbl.
 */
 
 static
@@ -31964,7 +35282,7 @@ void build_notnull_conds_for_inner_nest_of_outer_join(JOIN *join,
   if (used_tables &&
       build_notnull_conds_for_range_scans(join, nest_tbl->on_expr, used_tables))
   {
-    nest_tbl->on_expr= (Item*) &Item_false;
+    nest_tbl->on_expr= (Item*) Item_false;
   }
 
   li.rewind();
@@ -31978,7 +35296,7 @@ void build_notnull_conds_for_inner_nest_of_outer_join(JOIN *join,
       }
       else if (build_notnull_conds_for_range_scans(join, tbl->on_expr,
                                                    tbl->table->map))
-        tbl->on_expr= (Item*) &Item_false;
+        tbl->on_expr= (Item*) Item_false;
     }
   }
 }
@@ -32011,6 +35329,7 @@ void JOIN::init_join_cache_and_keyread()
       break;
     case JT_HASH:
     case JT_ALL:
+    case JT_RANGE:
       SQL_SELECT *select;
       select= tab->select ? tab->select :
               (tab->filesort ? tab->filesort->select : NULL);
@@ -32035,7 +35354,8 @@ void JOIN::init_join_cache_and_keyread()
       /* purecov: end */
     }
 
-    if (table->file->keyread_enabled())
+    if (table->file->keyread_enabled() &&
+        !table->is_clustering_key(table->file->keyread))
     {
       /*
         Here we set the read_set bitmap for all covering keys
@@ -32057,9 +35377,9 @@ void JOIN::init_join_cache_and_keyread()
           depends on are automatically added to the read_set - because they're
           needed to calculate the vcol.
           But if we're doing keyread, vcol is taken
-          from the index, not calculated, and base columns do not need to  be
-          in the read set. To ensure this we try to set the read_set to only
-          the key-parts of the indexes.
+          from the index, not calculated. The below call adds the key-parts
+          to the read_set, and for virtual columns also adds any base columns
+          they depend on.
 
           Another side effect of this is
             Lets say you have a query
@@ -32070,8 +35390,23 @@ void JOIN::init_join_cache_and_keyread()
           c, which is not a problem as we read all the columns from the index
           tuple.
       */
-      if (!(table->file->index_flags(table->file->keyread, 0, 1) & HA_CLUSTERED_INDEX))
-        table->mark_index_columns(table->file->keyread, table->read_set);
+      bitmap_clear_all(table->read_set);
+      table->mark_index_columns_for_read(table->file->keyread);
+      /*
+        Also mark in the read_set vcol fields whose "extra" index
+        coverings contain the keyread key, so that they are included
+        in filesort and satisfy an assertion later.
+      */
+      if (table->vfield)
+      {
+        for (Field **vfield_ptr= table->vfield; *vfield_ptr; vfield_ptr++)
+        {
+          Field *vf= *vfield_ptr;
+          if (!vf->vcol_direct_part_of_key.is_set(table->file->keyread) &&
+              vf->part_of_key.is_set(table->file->keyread))
+            bitmap_set_bit(table->read_set, vf->field_index);
+        }
+      }
     }
     bool init_for_explain= false;
 
@@ -32213,7 +35548,7 @@ bool JOIN::optimize_upper_rownum_func()
   @return 1  No or invalid rownum() compare
   @return 0  rownum() is compared with a constant.
              In this case *args contains the constant and
-             *inv_order constains 1 if the rownum() was the right
+             *inv_order contains 1 if the rownum() was the right
              argument, like in 'WHERE 2 >= rownum()'.
 */
 
@@ -32365,6 +35700,20 @@ bool JOIN::transform_in_predicates_into_equalities(THD *thd)
 
 /**
   @brief
+    Rewrite datetime comparison conditions into sargable.
+    See details in the description for class Date_cmp_func_rewriter
+*/
+
+bool JOIN::transform_date_conds_into_sargable()
+{
+  DBUG_ENTER("JOIN::transform_date_conds_into_sargable");
+  DBUG_RETURN(transform_all_conds_and_on_exprs(
+      thd, &Item::date_conds_transformer));
+}
+
+
+/**
+  @brief
     Transform all items in WHERE and ON expressions using a given transformer
 
   @param thd         The context of the statement
@@ -32420,6 +35769,307 @@ bool JOIN::transform_all_conds_and_on_exprs_in_join_list(
     }
   }
   return false;
+}
+
+static void init_join_plan_search_state(JOIN *join)
+{
+  join->cur_sj_inner_tables= 0;
+  join->cur_embedding_map= 0;
+  reset_nj_counters(join, join->join_list);
+}
+
+static void MYSQL_DML_START(THD *thd)
+{
+  switch (thd->lex->sql_command) {
+
+  case SQLCOM_UPDATE:
+    MYSQL_UPDATE_START(thd->query());
+    break;
+  case SQLCOM_UPDATE_MULTI:
+    MYSQL_MULTI_UPDATE_START(thd->query());
+    break;
+  case SQLCOM_DELETE:
+    MYSQL_DELETE_START(thd->query());
+    break;
+  case SQLCOM_DELETE_MULTI:
+    MYSQL_MULTI_DELETE_START(thd->query());
+    break;
+  default:
+    DBUG_ASSERT(0);
+  }
+}
+
+
+static void MYSQL_DML_GET_STAT(THD * thd, ha_rows &found, ha_rows &changed)
+{
+  switch (thd->lex->sql_command) {
+  case SQLCOM_UPDATE:
+  case SQLCOM_UPDATE_MULTI:
+  case SQLCOM_DELETE_MULTI:
+    thd->lex->m_sql_cmd->get_dml_stat(found, changed);
+    break;
+  case SQLCOM_DELETE:
+    found= 0;
+    changed= (thd->get_row_count_func());
+    break;
+  default:
+    DBUG_ASSERT(0);
+  }
+}
+
+
+static void MYSQL_DML_DONE(THD *thd, int rc, ha_rows found, ha_rows changed)
+{
+  switch (thd->lex->sql_command) {
+  case SQLCOM_UPDATE:
+    MYSQL_UPDATE_DONE(rc, found, changed);
+    break;
+  case SQLCOM_UPDATE_MULTI:
+    MYSQL_MULTI_UPDATE_DONE(rc, found, changed);
+    break;
+  case SQLCOM_DELETE:
+    MYSQL_DELETE_DONE(rc, changed);
+    break;
+  case SQLCOM_DELETE_MULTI:
+    MYSQL_MULTI_DELETE_DONE(rc, changed);
+    break;
+  default:
+    DBUG_ASSERT(0);
+  }
+}
+
+
+/*
+  @brief Perform actions needed before locking tables for a DML statement
+
+  @param thd  global context the processed statement
+  @returns false if success, true if error
+
+  @details
+  This function calls the precheck() procedure fo the processed statement,
+  then is opens tables used in the statement and finally it calls the function
+  prepare_inner() that is specific for the type of the statement.
+
+  @note
+  The function are used when processing:
+  - a DML statement
+  - PREPARE stmt FROM <DML "statement>"
+  - EXECUTE stmt when stmt is prepared from a DML statement.
+*/
+
+bool Sql_cmd_dml::prepare(THD *thd)
+{
+  lex= thd->lex;
+  SELECT_LEX_UNIT *unit= &lex->unit;
+
+  DBUG_ASSERT(!is_prepared());
+
+  // Perform a coarse statement-specific privilege check.
+  if (precheck(thd))
+     goto err;
+
+  MYSQL_DML_START(thd);
+
+  lex->context_analysis_only|= CONTEXT_ANALYSIS_ONLY_DERIVED;
+  lex->resolve_optimizer_hints();
+  if (open_tables_for_query(thd, lex->query_tables, &table_count, 0,
+                            get_dml_prelocking_strategy()))
+  {
+    if (thd->is_error())
+      goto err;
+    (void)unit->cleanup();
+    return true;
+  }
+
+  if (prepare_inner(thd))
+    goto err;
+
+  lex->context_analysis_only&= ~CONTEXT_ANALYSIS_ONLY_DERIVED;
+
+  set_prepared();
+  unit->set_prepared();
+
+  return false;
+
+err:
+  DBUG_ASSERT(thd->is_error());
+  DBUG_PRINT("info", ("report_error: %d", thd->is_error()));
+
+  free_underlaid_joins(thd, unit->first_select());
+  (void)unit->cleanup();
+
+  return true;
+}
+
+
+/**
+  @brief Execute a DML statement
+
+  @param thd  global context the processed statement
+  @returns false if success, true if error
+
+  @details
+  The function assumes that each type of a DML statement has its own
+  implementation of the virtual functions precheck(). It is also
+  assumed that that the virtual function execute execute_inner() is to be
+  overridden by the implementations for specific commands.
+
+  @note
+  Currently only UPDATE and DELETE statement are executed using this function.
+*/
+
+bool Sql_cmd_dml::execute(THD *thd)
+{
+  lex = thd->lex;
+  ha_rows found= 0, changed= 0;
+  bool res;
+
+  SELECT_LEX_UNIT *unit = &lex->unit;
+  SELECT_LEX *select_lex= lex->first_select_lex();
+
+
+  if (!is_prepared())
+  {
+    /*
+      This is called when processing
+      - a DML statement
+      - PREPARE stmt FROM <DML "statement>"
+      - EXECUTE stmt when stmt is prepared from a DML statement.
+      The call will invoke  open_tables_for_query()
+    */
+    if (prepare(thd))
+       goto err;
+  }
+  else // This branch currently is never used for DML commands
+  {
+    if (precheck(thd))
+      goto err;
+
+    MYSQL_DML_START(thd);
+
+    if (open_tables_for_query(thd, lex->query_tables, &table_count, 0,
+                              get_dml_prelocking_strategy()))
+      goto err;
+  }
+
+  THD_STAGE_INFO(thd, stage_init);
+
+  /*
+    Locking of tables is done after preparation but before optimization.
+    This allows to do better partition pruning and avoid locking unused
+    partitions. As a consequence, in such a case, prepare stage can rely only
+    on metadata about tables used and not data from them.
+  */
+  if (!is_empty_query())
+  {
+    if (lock_tables(thd, lex->query_tables, table_count, 0))
+      goto err;
+  }
+
+  unit->set_limit(select_lex);
+  /*
+    set_limit() evaluates the LIMIT expression and can raise an error, e.g.
+    ER_INVALID_DEFAULT_PARAM when DEFAULT is bound to a LIMIT placeholder.
+    Do not go on executing with an error already in the diagnostics area.
+  */
+  if (thd->is_error())
+    goto err;
+
+  /* Perform statement-specific execution */
+  res = execute_inner(thd);
+
+  if (res)
+    goto err;
+  else
+    MYSQL_DML_GET_STAT(thd, found, changed);
+
+  thd->push_final_warnings();
+  res= unit->cleanup();
+
+  /* "Unprepare" this object since unit->cleanup actually unprepares */
+  unprepare(thd);
+
+  THD_STAGE_INFO(thd, stage_end);
+
+  MYSQL_DML_DONE(thd, 0, found, changed);
+
+  return res;
+
+err:
+  DBUG_ASSERT(thd->is_error() || thd->killed);
+  MYSQL_DML_DONE(thd, 1, 0, 0);
+  THD_STAGE_INFO(thd, stage_end);
+  free_underlaid_joins(thd, select_lex);      // tmp tables allocated in prepare
+  (void)unit->cleanup();
+  if (is_prepared())
+    unprepare(thd);
+
+  return thd->is_error();
+}
+
+
+/**
+  @brief Generic implemention of optimization and execution phases
+  @param thd  global context the processed statement
+  @returns false if success, true if error
+
+  @note
+  This implementation assumes that the processed DML statement is represented
+  as a SELECT_LEX or SELECT_LEX_UNIT tree with attached corresponding
+  JOIN structures. Any JOIN structure is constructed at the prepare phase.
+  When created at the top level join it is provided with an object of a class
+  derived from select_result_sink. The pointer to the object is saved in
+  the this->result field. For different types of DML statements different
+  derived classes are used for this object. The class of this object determines
+  additional specific actions performed at the phases of context analysis,
+  optimization and execution.
+*/
+
+bool Sql_cmd_dml::execute_inner(THD *thd)
+{
+  SELECT_LEX_UNIT *unit = &lex->unit;
+  SELECT_LEX *select_lex= unit->first_select();
+  JOIN *join= select_lex->join;
+
+  /*
+    Look for a handler provided by engines. This is the execution path of a
+    multi-table UPDATE/DELETE, for which an engine may take over the whole
+    statement through the multi_upddel_handler interface.
+  */
+  switch (thd->lex->sql_command) {
+  case SQLCOM_UPDATE:
+  case SQLCOM_UPDATE_MULTI:
+  case SQLCOM_DELETE:
+  case SQLCOM_DELETE_MULTI:
+    select_lex->pushdown_select= find_multi_upddel_handler(thd, lex);
+    break;
+  default:
+    select_lex->pushdown_select= find_single_select_handler(thd, select_lex);
+  }
+
+  if (join->optimize())
+    goto err;
+
+  if (thd->lex->describe & DESCRIBE_EXTENDED)
+  {
+    join->conds_history= join->conds;
+    join->having_history= (join->having?join->having:join->tmp_having);
+  }
+
+  if (unlikely(thd->is_error()))
+    goto err;
+
+  if (join->exec())
+    goto err;
+
+  if (thd->lex->describe & DESCRIBE_EXTENDED)
+  {
+    select_lex->where= join->conds_history;
+    select_lex->having= join->having_history;
+  }
+
+err:
+  return join->error;
 }
 
 

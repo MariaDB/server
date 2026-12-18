@@ -519,7 +519,7 @@ Event_queue_element::load_from_row(THD *thd, TABLE *table)
   else
     expression= 0;
   /*
-    If neigher STARTS and ENDS is set, then both fields are empty.
+    If neither STARTS and ENDS is set, then both fields are empty.
     Hence, if ET_FIELD_EXECUTE_AT is empty there is an error.
   */
   execute_at_null= table->field[ET_FIELD_EXECUTE_AT]->is_null();
@@ -713,7 +713,7 @@ add_interval(MYSQL_TIME *ltime, const Time_zone *time_zone,
 static
 bool get_next_time(const Time_zone *time_zone, my_time_t *next,
                    my_time_t start, my_time_t time_now,
-                   int i_value, interval_type i_type)
+                   longlong i_value, interval_type i_type)
 {
   DBUG_ENTER("get_next_time");
   DBUG_PRINT("enter", ("start: %lu  now: %lu", (long) start, (long) time_now));
@@ -868,6 +868,10 @@ bool get_next_time(const Time_zone *time_zone, my_time_t *next,
   }
   else
   {
+    /* INTERVAL::month is ulong, which is 32-bit on Windows */
+    if (months > (longlong) UINT_MAX32)
+      goto done;
+
     long diff_months= ((long) local_now.year - (long) local_start.year)*12 +
                       ((long) local_now.month - (long) local_start.month);
 
@@ -1024,7 +1028,7 @@ Event_queue_element::compute_next_execution_time()
       my_time_t next_exec;
 
       if (get_next_time(time_zone, &next_exec, starts, time_now,
-                        (int) expression, interval))
+                        expression, interval))
         goto err;
 
       /* There was previous execution */
@@ -1060,7 +1064,7 @@ Event_queue_element::compute_next_execution_time()
     {
       my_time_t next_exec;
       if (get_next_time(time_zone, &next_exec, starts, time_now,
-                        (int) expression, interval))
+                        expression, interval))
         goto err;
       execute_at= next_exec;
       DBUG_PRINT("info",("Next[%lu]", (ulong) next_exec));
@@ -1093,7 +1097,7 @@ Event_queue_element::compute_next_execution_time()
       {
         my_time_t next_exec;
         if (get_next_time(time_zone, &next_exec, starts, time_now,
-                          (int) expression, interval))
+                          expression, interval))
           goto err;
         execute_at= next_exec;
         DBUG_PRINT("info",("Next[%lu]", (ulong) next_exec));
@@ -1118,7 +1122,7 @@ Event_queue_element::compute_next_execution_time()
         my_time_t next_exec;
 
         if (get_next_time(time_zone, &next_exec, starts, time_now,
-                          (int) expression, interval))
+                          expression, interval))
           goto err;
 
         if (ends < next_exec)
@@ -1283,7 +1287,7 @@ Event_job_data::construct_sp_sql(THD *thd, String *sp_sql)
     root to avoid multiple [re]allocations on system heap
   */
   buffer.length= STATIC_SQL_LENGTH + name.length + body.length;
-  if (! (buffer.str= (char*) thd->alloc(buffer.length)))
+  if (! (buffer.str= thd->alloc(buffer.length)))
     DBUG_RETURN(TRUE);
 
   sp_sql->set(buffer.str, buffer.length, system_charset_info);
@@ -1332,7 +1336,7 @@ Event_job_data::construct_drop_event_sql(THD *thd, String *sp_sql)
   DBUG_ENTER("Event_job_data::construct_drop_event_sql");
 
   buffer.length= STATIC_SQL_LENGTH + name.length*2 + dbname.length*2;
-  if (! (buffer.str= (char*) thd->alloc(buffer.length)))
+  if (! (buffer.str= thd->alloc(buffer.length)))
     DBUG_RETURN(TRUE);
 
   sp_sql->set(buffer.str, buffer.length, system_charset_info);
@@ -1358,7 +1362,7 @@ Event_job_data::execute(THD *thd, bool drop)
 {
   String sp_sql;
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
-  Security_context event_sctx, *save_sctx= NULL;
+  Security_context *save_sctx= NULL;
 #endif
   List<Item> empty_item_list;
   bool ret= TRUE;
@@ -1371,33 +1375,15 @@ Event_job_data::execute(THD *thd, bool drop)
   wsrep_open(thd);
   wsrep_before_command(thd);
 #endif /* WITH_WSREP */
-  /*
-    MySQL parser currently assumes that current database is either
-    present in THD or all names in all statements are fully specified.
-    And yet not fully specified names inside stored programs must be 
-    be supported, even if the current database is not set:
-    CREATE PROCEDURE db1.p1() BEGIN CREATE TABLE t1; END//
-    -- in this example t1 should be always created in db1 and the statement
-    must parse even if there is no current database.
-
-    To support this feature and still address the parser limitation,
-    we need to set the current database here.
-    We don't have to call mysql_change_db, since the checks performed
-    in it are unnecessary for the purpose of parsing, and
-    mysql_change_db will be invoked anyway later, to activate the
-    procedure database before it's executed.
-  */
-  thd->set_db(&dbname);
 
   lex_start(thd);
 
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
-  if (event_sctx.change_security_context(thd,
-                                         &definer_user, &definer_host,
-                                         &dbname, &save_sctx))
+  if (event_sctx.change_security_context(thd, &definer_user, &definer_host,
+                                         &dbname, &save_sctx) ||
+      mysql_change_db(thd, dbname, FALSE))
   {
-    sql_print_error("Event Scheduler: "
-                    "[%s].[%s.%s] execution failed, "
+    sql_print_error("Event Scheduler: [%s].[%s.%s] execution failed, "
                     "failed to authenticate the user.",
                     definer.str, dbname.str, name.str);
     goto end;
@@ -1412,8 +1398,7 @@ Event_job_data::execute(THD *thd, bool drop)
       privilege is revoked from trigger definer,
       triggers are not executed.
     */
-    sql_print_error("Event Scheduler: "
-                    "[%s].[%s.%s] execution failed, "
+    sql_print_error("Event Scheduler: [%s].[%s.%s] execution failed, "
                     "user no longer has EVENT privilege.",
                     definer.str, dbname.str, name.str);
     goto end;
@@ -1446,14 +1431,18 @@ Event_job_data::execute(THD *thd, bool drop)
 
     thd->m_digest= NULL;
     thd->m_statement_psi= NULL;
+    DBUG_EXECUTE_IF("kill_before_event_parse", thd->set_killed(KILL_QUERY););
     res= parse_sql(thd, & parser_state, creation_ctx);
     thd->m_digest= parent_digest;
     thd->m_statement_psi= parent_locker;
 
     if (res)
     {
-      sql_print_error("Event Scheduler: %serror during compilation of %s.%s",
-                      thd->is_fatal_error ? "fatal " : "", dbname.str, name.str);
+      /* print_warnings() logs the kill error, the event is not broken. */
+      if (!parser_state.m_lip.stopped_on_kill)
+        sql_print_error("Event Scheduler: %serror during compilation of %s.%s",
+                        thd->is_fatal_error ? "fatal " : "",
+                        dbname.str, name.str);
       goto end;
     }
   }
@@ -1493,8 +1482,9 @@ end:
       We must do it here since here we're under the right authentication
       ID of the event definer.
     */
-    sql_print_information("Event Scheduler: Dropping %s.%s",
-                          (const char *) dbname.str, (const char *) name.str);
+    if (global_system_variables.log_warnings > 2)
+      sql_print_information("Event Scheduler: Dropping %s.%s",
+                            dbname.str, name.str);
     /*
       Construct a query for the binary log, to ensure the event is dropped
       on the slave
@@ -1514,8 +1504,8 @@ end:
         Temporarily reset it to read-write.
       */
 
-      privilege_t saved_master_access(thd->security_ctx->master_access);
-      thd->security_ctx->master_access |= PRIV_IGNORE_READ_ONLY;
+      access_t saved_master_access(thd->security_ctx->master_access);
+      thd->security_ctx->master_access.force_allow(PRIV_IGNORE_READ_ONLY, true);
       bool save_tx_read_only= thd->tx_read_only;
       thd->tx_read_only= false;
 

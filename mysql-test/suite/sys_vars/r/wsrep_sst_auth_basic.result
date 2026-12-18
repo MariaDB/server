@@ -1,8 +1,6 @@
 #
 # wsrep_sst_auth
 #
-# save the initial value
-SET @wsrep_sst_auth_global_saved = @@global.wsrep_sst_auth;
 # default
 SELECT @@global.wsrep_sst_auth;
 @@global.wsrep_sst_auth

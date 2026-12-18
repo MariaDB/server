@@ -3,6 +3,7 @@
 --echo #
 
 --source include/have_sequence.inc
+--source include/have_innodb.inc
 
 # We need optimizer trace
 --source include/not_embedded.inc
@@ -40,7 +41,7 @@ create table t11 (
  b_value char(10),
  key(b)
 );
-insert into t11 select seq, seq from seq_1_to_100;
+insert into t11 select seq, seq from seq_1_to_150;
 
 set @tmp_os=@@optimizer_trace;
 set optimizer_trace=1;
@@ -229,6 +230,7 @@ order by
   t1.col1
 limit 10;
 drop table t1, t10, t11;
+set optimizer_join_limit_pref_ratio=default;
 
 --echo #
 --echo # MDEV-35072: Assertion failure with optimizer_join_limit_pref_ratio and 1-table select
@@ -249,5 +251,134 @@ INSERT INTO t1 VALUES (2,NULL);
 INSERT INTO t1 VALUES (5,NULL);
 SELECT * FROM t1 NATURAL JOIN t1 AS t2 WHERE t1.b=NULL ORDER BY t1.a LIMIT 1;
 DROP TABLE t1;
+
+set optimizer_join_limit_pref_ratio=default;
+
+--echo #
+--echo # MDEV-38072 Optimizer choosing the wrong plan
+--echo #
+
+CREATE TABLE t0 (
+  actor_id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  actor_name varbinary(255) NOT NULL,
+  PRIMARY KEY (actor_id),
+  UNIQUE KEY actor_name (actor_name)
+) ENGINE=InnoDB DEFAULT CHARSET=binary;
+
+CREATE TABLE t1 (
+  log_id int(10) unsigned NOT NULL AUTO_INCREMENT,
+  log_type varbinary(32) NOT NULL DEFAULT '',
+  log_timestamp binary(14) NOT NULL DEFAULT '19700101000000',
+  log_params blob NOT NULL,
+  log_actor bigint(20) unsigned NOT NULL,
+
+  index log_actor_type_time (log_actor,log_type,log_timestamp),
+  index log_type_time (log_type,log_timestamp),
+  index log_actor_time (log_actor,log_timestamp),
+  index log_times (log_timestamp),
+  PRIMARY KEY (log_id)
+) ENGINE=InnoDB  DEFAULT CHARSET=binary;
+
+
+insert into t0 select seq, seq from seq_1_to_10;
+update t0 set actor_name = 'DGG' where actor_id = 4;
+
+insert into t1
+  (log_timestamp, log_actor, log_params, log_type)
+select
+  19700101+seq,
+  floor(seq / 400), /* log_actor, 50x */
+  'log-params-value=log-params-value',
+  concat('val-', 100 + mod(seq, 100))  /* log_type */
+from
+  seq_1_to_20000;
+
+analyze table t0, t1;
+
+set optimizer_trace=1;
+
+let $q=
+explain format=json
+SELECT log_id, log_type, log_params, log_timestamp
+FROM t0, t1
+WHERE
+  t0.actor_name = 'DGG' and
+  t0.actor_id = t1.log_actor and
+  t1.log_type NOT IN ('val-110', 'val-120', 'val-130', 'val-133', 'val-144',
+                      'val-155', 'val-160', 'val-170', 'val-180')
+ORDER BY
+  log_timestamp DESC, log_id DESC
+LIMIT 2;
+
+--echo #
+--echo # Bad query plan:  t1 has access_type:index, key=log_times
+--echo #
+--replace_regex /("rows": )[0-9]+/\1"REPLACED"/
+--source include/explain-no-costs.inc
+eval $q;
+
+# uncomment after fixing MDEV-39508
+#set @tmp=@@optimizer_adjust_secondary_key_costs,
+#    optimizer_adjust_secondary_key_costs="fix_order_by_index_choice";
+--echo #
+--echo # Better query plan: t1 has access_type:range, key=log_actor_time, used_key_parts: log_actor
+--echo #
+--replace_regex /("rows": )[0-9]+/\1"REPLACED"/
+--source include/explain-no-costs.inc
+eval $q;
+
+# uncomment after fixing MDEV-39508
+#set optimizer_adjust_secondary_key_costs=@tmp;
+drop table t0, t1;
+
+
+SET GLOBAL innodb_stats_persistent=default;
+--echo # End of 10.11 tests
+
+--echo #
+--echo # MDEV-35072: Assertion failure with optimizer_join_limit_pref_ratio and 1-table select
+--echo #
+SET optimizer_join_limit_pref_ratio=1;
+CREATE TABLE t1 (c1 INT, INDEX(c1));
+INSERT INTO t1  VALUES (1),(2);
+SELECT * FROM t1  ORDER BY c1 LIMIT 1;
+DROP TABLE t1;
+
+--echo #
+--echo # MDEV-41252: Assertion partial_join_cost >= -2.2204460492503131e-16
+--echo # when optimizer_scan_setup_cost=100000000, and
+--echo # optimizer_join_limit_pref_ratio=1
+--echo #
+CREATE TABLE t (c INT NOT NULL UNIQUE) ENGINE=InnoDB;
+INSERT INTO t VALUES (0),(1),(2),(3),(4),(5);
+ANALYZE TABLE t;
+
+SET optimizer_scan_setup_cost=100000000;
+SET optimizer_join_limit_pref_ratio=1;
+
+EXPLAIN SELECT c FROM t ORDER BY c LIMIT 1;
+
+SET optimizer_join_limit_pref_ratio= DEFAULT;
+SET optimizer_scan_setup_cost= DEFAULT;
+
+DROP TABLE t;
+
+--echo # another variant, with only optimizer_join_limit_pref_ratio=1
+
+CREATE TABLE t (c INT NOT NULL UNIQUE) ENGINE=InnoDB;
+INSERT INTO t SELECT seq FROM seq_1_to_30000;
+ANALYZE TABLE t;
+
+SET optimizer_join_limit_pref_ratio=1;
+
+EXPLAIN SELECT c FROM t ORDER BY c LIMIT 28000;
+
+SET optimizer_join_limit_pref_ratio= DEFAULT;
+
+DROP TABLE t;
+
+--echo #
+--echo # End of 11.4 tests
+--echo #
 
 set optimizer_join_limit_pref_ratio=default;

@@ -50,13 +50,14 @@ struct Slave_info
 };
 
 
+std::atomic<bool> warn_slaves_not_needed_for_purge= {true};
 Atomic_counter<uint32_t> binlog_dump_thread_count;
 ulong rpl_status=RPL_NULL;
+READ_ONLY_SYSVAR ulong init_rpl_role_val= 0;
 mysql_mutex_t LOCK_rpl_status;
 
 const char *rpl_role_type[] = {"MASTER","SLAVE",NullS};
-TYPELIB rpl_role_typelib = {array_elements(rpl_role_type)-1,"",
-			    rpl_role_type, NULL};
+TYPELIB rpl_role_typelib = CREATE_TYPELIB_FOR(rpl_role_type);
 
 const char* rpl_status_type[]=
 {
@@ -121,6 +122,14 @@ int THD::register_slave(uchar *packet, size_t packet_length)
   Slave_info *si;
   uchar *p= packet, *p_end= packet + packet_length;
   const char *errmsg= "Wrong parameters to function register_slave";
+  if (variables.log_warnings >= 1 && // Verbosity Level "Binlog/Replication"
+      warn_slaves_not_needed_for_purge.exchange(false,
+        // no need to sync with `@@slave_connections_needed_for_purge` itself
+        std::memory_order_relaxed))
+    sql_print_warning(
+      "`@@slave_connections_needed_for_purge` defaults to 0, "
+      "which means this master does not retain older logs from "
+      "automatic binary log purge even if slaves need them.");
 
   if (check_access(this, PRIV_COM_REGISTER_SLAVE, any_db.str, NULL,NULL,0,0))
     return 1;

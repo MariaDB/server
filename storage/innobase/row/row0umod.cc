@@ -33,7 +33,6 @@ Created 2/27/1997 Heikki Tuuri
 #include "trx0purge.h"
 #include "btr0btr.h"
 #include "mach0data.h"
-#include "ibuf0ibuf.h"
 #include "row0undo.h"
 #include "row0vers.h"
 #include "trx0trx.h"
@@ -42,6 +41,12 @@ Created 2/27/1997 Heikki Tuuri
 #include "row0upd.h"
 #include "que0que.h"
 #include "log0log.h"
+#include "debug_sync.h"
+
+#ifdef ENABLED_DEBUG_SYNC
+extern void *thd_attach_thd(THD*);
+extern void thd_detach_thd(void*);
+#endif
 
 /* Considerations on undoing a modify operation.
 (1) Undoing a delete marking: all index records should be found. Some of
@@ -246,7 +251,7 @@ row_undo_mod_clust(
 	que_thr_t*	thr)	/*!< in: query thread */
 {
 	btr_pcur_t*	pcur;
-	mtr_t		mtr;
+	mtr_t		mtr{node->trx};
 	dberr_t		err;
 	dict_index_t*	index;
 
@@ -471,12 +476,15 @@ func_exit:
 	return(err);
 }
 
+bool dtuple_coll_eq(const dtuple_t &tuple1, const dtuple_t &tuple2);
+
 /** Find out if an accessible version of a clustered index record
 corresponds to a secondary index entry.
 @param rec    record in a latched clustered index page
 @param index  secondary index
 @param ientry secondary index entry
 @param mtr    mini-transaction
+@param trx    transaction connected to current_thd
 @return whether an accessible non-dete-marked version of rec
 corresponds to ientry */
 static bool row_undo_mod_sec_is_unsafe(const rec_t *rec, dict_index_t *index,
@@ -518,14 +526,19 @@ static bool row_undo_mod_sec_is_unsafe(const rec_t *rec, dict_index_t *index,
 	version = rec;
 
 	for (;;) {
+		/* The writer of version, whose undo log record rebuilds the
+		next one. Read before the heap holding version is freed. */
+		const trx_id_t version_trx_id = row_get_rec_trx_id(
+			version, clust_index, clust_offsets);
+
 		heap2 = heap;
 		heap = mem_heap_create(1024);
 		vrow = NULL;
 
 		trx_undo_prev_version_build(version,
 					    clust_index, clust_offsets,
-					    heap, &prev_version,
-					    mtr, TRX_UNDO_CHECK_PURGEABILITY,
+					    heap, &prev_version, mtr,
+					    TRX_UNDO_CHECK_PURGEABILITY,
 					    nullptr,
 					    dict_index_has_virtual(index)
 					    ? &vrow : nullptr);
@@ -564,12 +577,66 @@ nochange_index:
 		if (!rec_get_deleted_flag(prev_version, comp)) {
 			row_ext_t*	ext;
 
-			/* The stack of versions is locked by mtr.
-			Thus, it is safe to fetch the prefixes for
-			externally stored columns. */
-			row = row_build(ROW_COPY_POINTERS, clust_index,
-					prev_version, clust_offsets,
-					NULL, NULL, NULL, &ext, heap);
+			const bool extern_cols =
+				rec_offs_any_extern(clust_offsets);
+
+			if (!extern_cols
+			    || DBUG_IF("purge_no_blob_freeze")) {
+				/* Nothing to dereference: the stack of
+				versions being locked by mtr is enough.
+				purge_no_blob_freeze sends a version that does
+				have externally stored columns here as well,
+				which is how the dereference below behaved
+				before it was protected. */
+				if (extern_cols) {
+					DEBUG_SYNC_C(
+					"row_undo_mod_sec_is_unsafe_row_build");
+				}
+				row = row_build(ROW_COPY_POINTERS, clust_index,
+						prev_version, clust_offsets,
+						NULL, NULL, NULL, &ext, heap);
+			} else {
+				/* Freeze purge_sys.view across the
+				dereference and confirm that purge cannot see
+				the writer of version, the oldest one this
+				walk has applied. If it can, no read view
+				needs prev_version, the walk found no match
+				among the newer versions, and it ends as
+				trx_undo_prev_version_build() would have ended
+				it: the secondary index entry is not needed.
+				Reporting it as needed would leave it
+				delete-marked with no undo log record that
+				lets purge remove it. Only the dereference
+				needs the freeze: the prefixes end up copied
+				into heap. */
+				purge_sys_t::view_guard freeze{
+					purge_sys_t::view_guard::VIEW};
+
+				/* row_undo_mod_sec_is_unsafe_purgeable forces
+				this branch, which is otherwise reached only
+				when the view advances between the walk
+				starting and the freeze.
+				row_undo_mod_sec_is_unsafe_keep reports the
+				entry as needed, which is how this branch
+				behaved before. */
+				if (freeze.view().changes_visible(
+					    version_trx_id)
+				    || DBUG_IF(
+				    "row_undo_mod_sec_is_unsafe_purgeable")) {
+					if (!DBUG_IF(
+					    "row_undo_mod_sec_is_unsafe_keep")) {
+						prev_version = nullptr;
+					}
+					break;
+				}
+
+				DEBUG_SYNC_C(
+					"row_undo_mod_sec_is_unsafe_row_build");
+
+				row = row_build(ROW_COPY_POINTERS, clust_index,
+						prev_version, clust_offsets,
+						NULL, NULL, NULL, &ext, heap);
+			}
 
 			if (dict_index_has_virtual(index)) {
 				ut_ad(cur_vrow);
@@ -591,7 +658,7 @@ nochange_index:
 			a char field, but the collation identifies the old
 			and new value anyway! */
 
-			if (entry && !dtuple_coll_cmp(ientry, entry)) {
+			if (entry && dtuple_coll_eq(*ientry, *entry)) {
 				break;
 			}
 		}
@@ -625,10 +692,10 @@ row_undo_mod_del_mark_or_remove_sec_low(
 	btr_pcur_t		pcur;
 	btr_cur_t*		btr_cur;
 	dberr_t			err	= DB_SUCCESS;
-	mtr_t			mtr;
+	mtr_t			mtr{thr->graph->trx};
 	const bool		modify_leaf = mode == BTR_MODIFY_LEAF;
 
-	row_mtr_start(&mtr, index, !modify_leaf);
+	row_mtr_start(&mtr, index);
 
 	pcur.btr_cur.page_cur.index = index;
 	btr_cur = btr_pcur_get_btr_cur(&pcur);
@@ -639,8 +706,7 @@ row_undo_mod_del_mark_or_remove_sec_low(
 					 | BTR_RTREE_DELETE_MARK
 					 | BTR_RTREE_UNDO_INS)
 			: btr_latch_mode(BTR_PURGE_TREE | BTR_RTREE_UNDO_INS);
-		btr_cur->thr = thr;
-		if (UNIV_LIKELY(!rtr_search(entry, mode, &pcur, &mtr))) {
+		if (UNIV_LIKELY(!rtr_search(entry, mode, &pcur, thr, &mtr))) {
 			goto found;
 		} else {
 			goto func_exit;
@@ -664,9 +730,7 @@ row_undo_mod_del_mark_or_remove_sec_low(
 		ut_ad(!dict_index_is_online_ddl(index));
 	}
 
-	switch (UNIV_EXPECT(row_search_index_entry(entry, mode, &pcur, &mtr),
-			    ROW_FOUND)) {
-	case ROW_NOT_FOUND:
+	if (!row_search_index_entry(entry, mode, &pcur, &mtr)) {
 		/* In crash recovery, the secondary index record may
 		be missing if the UPDATE did not have time to insert
 		the secondary index records before the crash.  When we
@@ -677,14 +741,6 @@ row_undo_mod_del_mark_or_remove_sec_low(
 		before it has inserted all updated secondary index
 		records, then the undo will not find those records. */
 		goto func_exit;
-	case ROW_FOUND:
-		break;
-	case ROW_BUFFERED:
-	case ROW_NOT_DELETED_REF:
-		/* These are invalid outcomes, because the mode passed
-		to row_search_index_entry() did not include any of the
-		flags BTR_INSERT, BTR_DELETE, or BTR_DELETE_MARK. */
-		ut_error;
 	}
 
 found:
@@ -801,8 +857,8 @@ row_undo_mod_del_unmark_sec_and_undo_update(
 	upd_t*			update;
 	dberr_t			err		= DB_SUCCESS;
 	big_rec_t*		dummy_big_rec;
-	mtr_t			mtr;
 	trx_t*			trx		= thr_get_trx(thr);
+	mtr_t			mtr{trx};
 	const ulint		flags
 		= BTR_KEEP_SYS_FLAG | BTR_NO_LOCKING_FLAG;
 	const auto		orig_mode = mode;
@@ -821,12 +877,13 @@ row_undo_mod_del_unmark_sec_and_undo_update(
 	}
 
 try_again:
-	row_mtr_start(&mtr, index, mode & 8);
+	row_mtr_start(&mtr, index);
 
-	btr_cur->thr = thr;
+	mem_heap_t* offsets_heap = nullptr;
+	rec_offs* offsets = nullptr;
 
 	if (index->is_spatial()) {
-		if (!rtr_search(entry, mode, &pcur, &mtr)) {
+		if (!rtr_search(entry, mode, &pcur, thr, &mtr)) {
 			goto found;
 		}
 
@@ -840,17 +897,7 @@ try_again:
 		goto not_found;
 	}
 
-	switch (row_search_index_entry(entry, mode, &pcur, &mtr)) {
-		mem_heap_t*	heap;
-		mem_heap_t*	offsets_heap;
-		rec_offs*	offsets;
-	case ROW_BUFFERED:
-	case ROW_NOT_DELETED_REF:
-		/* These are invalid outcomes, because the mode passed
-		to row_search_index_entry() did not include any of the
-		flags BTR_INSERT, BTR_DELETE, or BTR_DELETE_MARK. */
-		ut_error;
-	case ROW_NOT_FOUND:
+	if (!row_search_index_entry(entry, mode, &pcur, &mtr)) {
 not_found:
 		if (btr_cur->up_match >= dict_index_get_n_unique(index)
 		    || btr_cur->low_match >= dict_index_get_n_unique(index)) {
@@ -862,7 +909,7 @@ not_found:
 				<< " at: " << rec_index_print(
 					btr_cur_get_rec(btr_cur), index);
 			err = DB_DUPLICATE_KEY;
-			break;
+			goto func_exit;
 		}
 
 		ib::warn() << "Record in index " << index->name
@@ -876,8 +923,6 @@ not_found:
 		delete-unmark. */
 		big_rec_t*	big_rec;
 		rec_t*		insert_rec;
-		offsets = NULL;
-		offsets_heap = NULL;
 
 		err = btr_cur_optimistic_insert(
 			flags, btr_cur, &offsets, &offsets_heap,
@@ -906,16 +951,13 @@ not_found:
 		if (offsets_heap) {
 			mem_heap_free(offsets_heap);
 		}
-
-		break;
-	case ROW_FOUND:
+	} else {
 found:
 		btr_rec_set_deleted<false>(btr_cur_get_block(btr_cur),
 					   btr_cur_get_rec(btr_cur), &mtr);
-		heap = mem_heap_create(
+		mem_heap_t* heap = mem_heap_create(
 			sizeof(upd_t)
 			+ dtuple_get_n_fields(entry) * sizeof(upd_field_t));
-		offsets_heap = NULL;
 		offsets = rec_get_offsets(
 			btr_cur_get_rec(btr_cur),
 			index, nullptr, index->n_core_fields, ULINT_UNDEFINED,
@@ -954,6 +996,7 @@ found:
 		mem_heap_free(offsets_heap);
 	}
 
+func_exit:
 	btr_pcur_close(&pcur);
 	mtr_commit(&mtr);
 
@@ -1243,7 +1286,7 @@ close_table:
 		would probably be better to just drop all temporary
 		tables (and temporary undo log records) of the current
 		connection, instead of doing this rollback. */
-		dict_table_close(node->table, dict_locked);
+		node->table->release();
 		node->table = NULL;
 		return false;
 	}
@@ -1372,7 +1415,7 @@ rollback_clust:
 		bool update_statistics
 			= !(node->cmpl_info & UPD_NODE_NO_ORD_CHANGE);
 
-		if (err == DB_SUCCESS && node->table->stat_initialized) {
+		if (err == DB_SUCCESS && node->table->stat_initialized()) {
 			switch (node->rec_type) {
 			case TRX_UNDO_UPD_EXIST_REC:
 				break;
@@ -1402,8 +1445,22 @@ rollback_clust:
 		}
 	}
 
-	dict_table_close(node->table, dict_locked);
+#ifdef ENABLED_DEBUG_SYNC
+	DBUG_EXECUTE_IF("rollback_wait",
+			if (node->trx->mysql_thd || current_thd);
+			else if (THD *recovery_thd= trx_sys.recovery_thd())
+			{
+			  DBUG_SET("-d,rollback_wait");
+			  void *thd_ctx= thd_attach_thd(recovery_thd);
+			  debug_sync_set_action
+			    (recovery_thd,
+			     STRING_WITH_LEN("now SIGNAL rollback_parked "
+					     "WAIT_FOR rollback_resume"));
+			  thd_detach_thd(thd_ctx);
+			});
+#endif
 
+	node->table->release();
 	node->table = NULL;
 
 	return(err);

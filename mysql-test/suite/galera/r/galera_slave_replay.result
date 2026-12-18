@@ -5,7 +5,7 @@ connection node_2a;
 ALTER TABLE mysql.gtid_slave_pos ENGINE=InnoDB;
 connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3;
 connection node_3;
-RESET MASTER;
+include/reset_master.inc
 connection node_2a;
 START SLAVE;
 connection node_3;
@@ -25,6 +25,7 @@ SET SESSION wsrep_sync_wait = 0;
 connection node_1;
 SET SESSION wsrep_sync_wait = 0;
 connection node_2a;
+SET GLOBAL wsrep_slave_threads = 2;
 SET GLOBAL wsrep_provider_options = 'dbug=d,commit_monitor_master_enter_sync';
 SET GLOBAL debug_dbug = "d,sync.wsrep_apply_cb";
 connection node_1;
@@ -89,11 +90,14 @@ COUNT(*) = 1
 set session wsrep_sync_wait=0;
 STOP SLAVE;
 RESET SLAVE;
+SET GLOBAL gtid_slave_pos = "";
 SET DEBUG_SYNC = "RESET";
+connection node_2a;
+connection node_1;
 DROP TABLE t1;
 connection node_3;
 DROP TABLE t1;
-RESET MASTER;
+include/reset_master.inc
 connection node_1;
 disconnect node_2a;
 disconnect node_3;

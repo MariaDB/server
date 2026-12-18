@@ -31,6 +31,7 @@
 #include "semisync_master.h"
 #include "semisync_slave.h"
 #include "mysys_err.h"
+#include "gtid_index.h"
 
 
 enum enum_gtid_until_state {
@@ -52,7 +53,7 @@ extern TYPELIB binlog_checksum_typelib;
 static int
 fake_event_header(String* packet, Log_event_type event_type, ulong extra_len,
                   my_bool *do_checksum, ha_checksum *crc, const char** errmsg,
-                  enum enum_binlog_checksum_alg checksum_alg_arg, uint32 end_pos)
+                  enum_binlog_checksum_alg checksum_alg_arg, uint32 end_pos)
 {
   char header[LOG_EVENT_HEADER_LEN];
   ulong event_len;
@@ -129,19 +130,28 @@ struct binlog_send_info {
   slave_connection_state *until_gtid_state;
   slave_connection_state until_gtid_state_obj;
   Format_description_log_event *fdev;
+  handler_binlog_reader *engine_binlog_reader;
+  /*
+    Last file_no reported as the current point to slave (using a fake rotate
+    event prior to a GTID event, mainly for debugging purposes).
+  */
+  uint64_t prev_reported_file_no;
   int mariadb_slave_capability;
-  enum_gtid_skip_type gtid_skip_group;
   enum_gtid_until_state gtid_until_group;
   ushort flags;
-  enum enum_binlog_checksum_alg current_checksum_alg;
+  enum_binlog_checksum_alg current_checksum_alg;
   bool slave_gtid_strict_mode;
   bool send_fake_gtid_list;
   bool slave_gtid_ignore_duplicates;
   bool using_gtid_state;
+  bool in_event_group;
+  bool standalone;
+  bool gtid_skip_group;
 
   int error;
   const char *errmsg;
   char error_text[MAX_SLAVE_ERRMSG];
+  rpl_gtid cur_gtid;
   rpl_gtid error_gtid;
 
   ulonglong heartbeat_period;
@@ -162,17 +172,20 @@ struct binlog_send_info {
   bool clear_initial_log_pos;
   bool should_stop;
   size_t dirlen;
+  bool is_until_before_gtids;
 
   binlog_send_info(THD *thd_arg, String *packet_arg, ushort flags_arg,
                    char *lfn)
     : thd(thd_arg), net(&thd_arg->net), packet(packet_arg),
       log_file_name(lfn), until_gtid_state(NULL), fdev(NULL),
-      gtid_skip_group(GTID_SKIP_NOT), gtid_until_group(GTID_UNTIL_NOT_DONE),
+      engine_binlog_reader(NULL), prev_reported_file_no(~(uint64_t)0),
+      gtid_until_group(GTID_UNTIL_NOT_DONE),
       flags(flags_arg), current_checksum_alg(BINLOG_CHECKSUM_ALG_UNDEF),
       slave_gtid_strict_mode(false), send_fake_gtid_list(false),
-      slave_gtid_ignore_duplicates(false),
-      error(0),
+      slave_gtid_ignore_duplicates(false), in_event_group(false),
+      standalone(false), gtid_skip_group(false), error(0),
       errmsg("Unknown error"),
+      cur_gtid{0, 0, 0},
       heartbeat_period(0),
 #ifndef DBUG_OFF
       left_events(max_binlog_dump_events),
@@ -180,12 +193,13 @@ struct binlog_send_info {
       hb_info_counter(0),
 #endif
       clear_initial_log_pos(false),
-      should_stop(false)
+      should_stop(false), is_until_before_gtids(false)
   {
     error_text[0] = 0;
     bzero(&error_gtid, sizeof(error_gtid));
     until_binlog_state.init();
   }
+  ~binlog_send_info() { delete engine_binlog_reader; }
 };
 
 // prototype
@@ -211,17 +225,35 @@ static int reset_transmit_packet(struct binlog_send_info *info, ushort flags,
 */
 
 static int fake_rotate_event(binlog_send_info *info, ulonglong position,
-                             const char** errmsg, enum enum_binlog_checksum_alg checksum_alg_arg)
+                             const char** errmsg, enum_binlog_checksum_alg checksum_alg_arg)
 {
   DBUG_ENTER("fake_rotate_event");
   ulong ev_offset;
-  char buf[ROTATE_HEADER_LEN+100];
+  char buf[ROTATE_HEADER_LEN];
   my_bool do_checksum;
   int err;
   char* p = info->log_file_name+dirname_length(info->log_file_name);
   uint ident_len = (uint) strlen(p);
   String *packet= info->packet;
   ha_checksum crc= 0;
+
+#ifndef DBUG_OFF
+  /*
+    Name a binary log file longer than any file name a replica can hold, to
+    test that a replica bounds the event before copying it into a buffer of
+    its own. The length is a large multiple of FN_REFLEN rather than one byte
+    over it, so that the copy of a replica missing the bound runs past its
+    whole stack frame. An overrun of a few hundred bytes only reaches the
+    buffers next to the target, which that replica never reads on this path.
+    The name is replaced here, ahead of the header, so that both the event
+    length the header carries and the checksum below cover it.
+  */
+  static char oversized_ident[32 * FN_REFLEN];
+  DBUG_EXECUTE_IF("binlog_sender_oversized_fake_rotate",
+                  memset(oversized_ident, 'a', sizeof(oversized_ident));
+                  p= oversized_ident;
+                  ident_len= (uint) sizeof(oversized_ident););
+#endif
 
   /* reset transmit packet for the fake rotate event below */
   if (reset_transmit_packet(info, info->flags, &ev_offset, &info->errmsg))
@@ -299,6 +331,52 @@ static int fake_gtid_list_event(binlog_send_info *info,
 }
 
 
+static int fake_format_description_event(binlog_send_info *info,
+                                         Format_description_log_event *fdev,
+                                         const char **errmsg,
+                                         uint32 current_pos)
+{
+  my_bool do_checksum;
+  int err;
+  ha_checksum crc;
+  char buf[320];
+  String str(buf, sizeof(buf), system_charset_info);
+  String* packet= info->packet;
+
+  str.length(0);
+  fdev->dont_set_created= true;
+  if (fdev->to_packet(&str))
+  {
+    info->error= ER_UNKNOWN_ERROR;
+    *errmsg= "Failed due to out-of-memory writing Format_description event";
+    return -1;
+  }
+  if ((err= fake_event_header(packet, FORMAT_DESCRIPTION_EVENT,
+                              str.length(), &do_checksum, &crc,
+                              errmsg, BINLOG_CHECKSUM_ALG_CRC32,
+                              current_pos)))
+  {
+    info->error= ER_UNKNOWN_ERROR;
+    return err;
+  }
+
+  packet->append(str);
+  if (do_checksum)
+  {
+    crc= my_checksum(crc, (uchar*)str.ptr(), str.length());
+  }
+
+  if ((err= fake_event_footer(packet, do_checksum, crc, errmsg)) ||
+      (err= fake_event_write(info->net, packet, errmsg)))
+  {
+    info->error= ER_UNKNOWN_ERROR;
+    return err;
+  }
+
+  return 0;
+}
+
+
 /*
   Reset thread transmit packet buffer for event sending
 
@@ -317,7 +395,7 @@ static int reset_transmit_packet(binlog_send_info *info, ushort flags,
 
   if (info->thd->semi_sync_slave)
   {
-    if (repl_semisync_master.reserve_sync_header(packet))
+    if (repl_semisync_master->reserve_sync_header(packet))
     {
       info->error= ER_UNKNOWN_ERROR;
       *errmsg= "Failed to run hook 'reserve_header'";
@@ -487,12 +565,12 @@ static bool is_slave_checksum_aware(THD * thd)
   @param[in]    thd  THD to access a user variable
 
   @return       value of @@binlog_checksum alg according to
-                @c enum enum_binlog_checksum_alg
+                @c enum_binlog_checksum_alg
 */
 
-static enum enum_binlog_checksum_alg get_binlog_checksum_value_at_connect(THD * thd)
+static enum_binlog_checksum_alg get_binlog_checksum_value_at_connect(THD * thd)
 {
-  enum enum_binlog_checksum_alg ret;
+  enum_binlog_checksum_alg ret;
 
   DBUG_ENTER("get_binlog_checksum_value_at_connect");
   user_var_entry *entry= get_binlog_checksum_uservar(thd);
@@ -561,9 +639,7 @@ static my_bool adjust_callback(THD *thd, my_off_t *purge_offset)
       we just started reading the index file. In that case
       we have nothing to adjust
     */
-    if (linfo->index_file_offset < *purge_offset)
-      linfo->fatal= (linfo->index_file_offset != 0);
-    else
+    if (linfo->index_file_offset >= *purge_offset)
       linfo->index_file_offset-= *purge_offset;
   }
   mysql_mutex_unlock(&thd->LOCK_thd_data);
@@ -577,21 +653,141 @@ void adjust_linfo_offsets(my_off_t purge_offset)
 }
 
 
-static my_bool log_in_use_callback(THD *thd, const char *log_name)
+struct st_log_in_use
+{
+  const char *log_name;
+  uint connected_slaves;
+};
+
+static my_bool log_in_use_callback(THD *thd, st_log_in_use *arg)
 {
   my_bool result= 0;
-  mysql_mutex_lock(&thd->LOCK_thd_data);
-  if (auto linfo= thd->current_linfo)
-    result= !strcmp(log_name, linfo->log_file_name);
-  mysql_mutex_unlock(&thd->LOCK_thd_data);
+  const char *log_name= arg->log_name;
+  if (thd->current_linfo)
+  {
+    mysql_mutex_lock(&thd->LOCK_thd_data);
+    if (LOG_INFO *linfo= thd->current_linfo)
+    {
+      result= !strcmp(log_name, linfo->log_file_name);
+      if (linfo->log_file_name[0])              // If slave is active
+        arg->connected_slaves++;
+    }
+    mysql_mutex_unlock(&thd->LOCK_thd_data);
+  }
   return result;
 }
 
 
-bool log_in_use(const char* log_name)
+/*
+  Check if a log is in use (legacy binlog).
+
+  @return 0  Not used
+  @return 1  A slave is reading from the log
+  @return 2  There are less than 'min_connected' slaves that
+             has recived the log.
+*/
+
+int log_in_use(const char* log_name, uint min_connected)
 {
-  return server_threads.iterate(log_in_use_callback, log_name);
+  st_log_in_use arg;
+  arg.log_name= log_name;
+  arg.connected_slaves= 0;
+
+  if (server_threads.iterate(log_in_use_callback, &arg))
+    return 1;
+  if (arg.connected_slaves < min_connected)
+    return 2;
+  return 0;
 }
+
+
+struct st_engine_binlog_in_use {
+  uint64_t min_file_no;
+  uint count;
+};
+
+
+my_bool
+engine_binlog_in_use_callback(THD *thd, st_engine_binlog_in_use *arg)
+{
+  if (thd->current_linfo)
+  {
+    mysql_mutex_lock(&thd->LOCK_thd_data);
+    if (LOG_INFO *linfo= thd->current_linfo)
+    {
+      uint64_t file_no= linfo->file_no.load(std::memory_order_relaxed);
+      if (file_no < arg->min_file_no)
+        arg->min_file_no= file_no;
+      if (file_no != ~(uint64_t)0)
+        ++arg->count;
+    }
+    mysql_mutex_unlock(&thd->LOCK_thd_data);
+  }
+  return FALSE;
+}
+
+
+/*
+  Find earliest binlog file in use (--binlog-storage-engine).
+
+  Returns a pair of the earliest file_no binlog in use by a dump thread,
+  and the number of actively running dump threads.
+*/
+std::pair<uint64_t, uint>
+engine_binlog_in_use()
+{
+  DBUG_ASSERT(opt_binlog_engine_hton);
+  st_engine_binlog_in_use arg{~(uint64_t)0, 0};
+  server_threads.iterate(engine_binlog_in_use_callback, &arg);
+  return {arg.min_file_no, arg.count};
+}
+
+
+/*
+  Inform engine about server state relevant for automatic binlog purge.
+  Used by engines that implement --binlog-storage-engine.
+
+  Returns true if automatic purge should proceed with supplied information,
+  false if automatic purge is disabled due to
+  --slave-connections-needed-for-purge.
+*/
+bool
+ha_binlog_purge_info(handler_binlog_purge_info *out_info)
+{
+  auto p= engine_binlog_in_use();
+  out_info->limit_file_no= p.first;
+  uint num_dump_threads= p.second;
+  out_info->purge_by_name= false;
+  out_info->limit_name= nullptr;
+  if (binlog_expire_logs_seconds)
+  {
+    out_info->purge_by_date= true;
+    out_info->limit_date= my_time(0) - binlog_expire_logs_seconds;
+  }
+  else
+    out_info->purge_by_date= false;
+  if (binlog_space_limit)
+  {
+    out_info->purge_by_size= true;
+    out_info->limit_size= binlog_space_limit;
+  }
+  else
+    out_info->purge_by_size= false;
+
+  out_info->nonpurge_filename[0]= '\0';
+  if (num_dump_threads >= slave_connections_needed_for_purge)
+  {
+    out_info->nonpurge_reason= nullptr;
+    return true;
+  }
+  else
+  {
+    out_info->nonpurge_reason= "less than 'slave_connections_needed_for_purge' "
+      "slaves have processed it";
+    return false;
+  }
+}
+
 
 bool purge_error_message(THD* thd, int res)
 {
@@ -620,17 +816,49 @@ bool purge_error_message(THD* thd, int res)
 */
 bool purge_master_logs(THD* thd, const char* to_log)
 {
-  char search_file_name[FN_REFLEN];
   if (!mysql_bin_log.is_open())
   {
     my_ok(thd);
     return FALSE;
   }
 
-  mysql_bin_log.make_log_name(search_file_name, to_log);
-  return purge_error_message(thd,
-			     mysql_bin_log.purge_logs(search_file_name, 0, 1,
-						      1, NULL));
+  MDL_ticket *ticket;
+  if (!(ticket= thd->mdl_context.MDL_ACQUIRE_LOCK(
+          MDL_key::BACKUP, "", "", MDL_BACKUP_START,
+          MDL_EXPLICIT, thd->variables.lock_wait_timeout)))
+    return TRUE;
+
+  int res;
+  if (!opt_binlog_engine_hton)
+  {
+    char search_file_name[FN_REFLEN];
+    mysql_bin_log.make_log_name(search_file_name, to_log);
+    res= mysql_bin_log.purge_logs(thd, search_file_name, 0, 1, 1, 1, NULL);
+  }
+  else
+  {
+    handler_binlog_purge_info purge_info;
+    auto p= engine_binlog_in_use();
+    purge_info.limit_file_no= p.first;
+    uint num_dump_threads __attribute__((unused))= p.second;
+    /* Interactive purge ignores slave_connections_needed_for_purge */
+    purge_info.nonpurge_reason= nullptr;
+    purge_info.nonpurge_filename[0]= '\0';
+    purge_info.purge_by_date= false;
+    purge_info.limit_date= (time_t)0;
+    purge_info.purge_by_size= false;
+    purge_info.limit_size= 0;
+    purge_info.purge_by_name= true;
+    purge_info.limit_name= to_log;
+    res= (*opt_binlog_engine_hton->binlog_purge)(&purge_info);
+    if (res && purge_info.nonpurge_reason)
+      give_purge_note(purge_info.nonpurge_reason,
+                      purge_info.nonpurge_filename, true);
+  }
+
+  thd->mdl_context.release_lock(ticket);
+
+  return purge_error_message(thd, res);
 }
 
 
@@ -652,8 +880,30 @@ bool purge_master_logs_before_date(THD* thd, time_t purge_time)
     my_ok(thd);
     return 0;
   }
-  return purge_error_message(thd,
-                             mysql_bin_log.purge_logs_before_date(purge_time));
+  int res;
+  if (!opt_binlog_engine_hton)
+    res= mysql_bin_log.purge_logs_before_date(thd, purge_time, 1);
+  else
+  {
+    handler_binlog_purge_info purge_info;
+    auto p= engine_binlog_in_use();
+    purge_info.limit_file_no= p.first;
+    uint num_dump_threads __attribute__((unused))= p.second;
+    /* Interactive purge ignores slave_connections_needed_for_purge */
+    purge_info.nonpurge_reason= nullptr;
+    purge_info.nonpurge_filename[0]= '\0';
+    purge_info.purge_by_date= true;
+    purge_info.limit_date= purge_time;
+    purge_info.purge_by_size= false;
+    purge_info.limit_size= 0;
+    purge_info.purge_by_name= false;
+    purge_info.limit_name= nullptr;
+    res= (*opt_binlog_engine_hton->binlog_purge)(&purge_info);
+    if (res && purge_info.nonpurge_reason)
+      give_purge_note(purge_info.nonpurge_reason,
+                      purge_info.nonpurge_filename, true);
+  }
+  return purge_error_message(thd, res);
 }
 
 void set_read_error(binlog_send_info *info, int error)
@@ -800,6 +1050,18 @@ get_slave_until_gtid(THD *thd, String *out_str)
   return entry && entry->val_str(&null_value, out_str, 0) && !null_value;
 }
 
+static bool
+get_slave_gtid_until_before_gtids(THD *thd)
+{
+  bool null_value;
+
+  const LEX_CSTRING name= { STRING_WITH_LEN("slave_gtid_until_before_gtids") };
+  user_var_entry *entry=
+    (user_var_entry*) my_hash_search(&thd->user_vars, (uchar*) name.str,
+                                     name.length);
+  return entry && entry->val_int(&null_value) && !null_value;
+}
+
 
 /*
   Function prepares and sends repliation heartbeat event.
@@ -818,7 +1080,7 @@ get_slave_until_gtid(THD *thd, String *out_str)
 static int send_heartbeat_event(binlog_send_info *info,
                                 NET* net, String* packet,
                                 const struct event_coordinates *coord,
-                                enum enum_binlog_checksum_alg checksum_alg_arg)
+                                enum_binlog_checksum_alg checksum_alg_arg)
 {
   DBUG_ENTER("send_heartbeat_event");
 
@@ -863,10 +1125,28 @@ static int send_heartbeat_event(binlog_send_info *info,
     event_len+= HB_SUB_HEADER_LEN;
   }
 
+  size_t hb_header_len= sizeof(header);
+#ifndef DBUG_OFF
+  /*
+    Corrupt the heartbeat event to test that a replica can correctly identify
+    malformed events. 17 bytes keeps LOG_POS_OFFSET on the wire and clears
+    queue_event()'s minimum length, so the heartbeat parser rejects it.
+    13 bytes falls under that minimum, so queue_event() rejects it first.
+  */
+  DBUG_EXECUTE_IF("binlog_sender_truncated_heartbeat", hb_header_len= 17;);
+  DBUG_EXECUTE_IF("binlog_sender_undersized_heartbeat", hb_header_len= 13;);
+  if (hb_header_len != sizeof(header))
+  {
+    ident_len= 0;
+    event_len= hb_header_len + (sub_header_in_use ? HB_SUB_HEADER_LEN : 0) +
+      (do_checksum ? BINLOG_CHECKSUM_LEN : 0);
+  }
+#endif
+
   int4store(header + EVENT_LEN_OFFSET, event_len);
   int2store(header + FLAGS_OFFSET, 0);
 
-  packet->append(header, sizeof(header));
+  packet->append(header, hb_header_len);
   if (sub_header_in_use)
     packet->append(sub_header_buf, sizeof(sub_header_buf));
   packet->append(p, ident_len);                    // log_file_name
@@ -874,7 +1154,7 @@ static int send_heartbeat_event(binlog_send_info *info,
   if (do_checksum)
   {
     char b[BINLOG_CHECKSUM_LEN];
-    ha_checksum crc= my_checksum(0, (uchar*) header, sizeof(header));
+    ha_checksum crc= my_checksum(0, (uchar*) header, hb_header_len);
     if (sub_header_in_use)
       crc= my_checksum(crc, (uchar*) sub_header_buf, sizeof(sub_header_buf));
     crc= my_checksum(crc, (uchar*) p, ident_len);
@@ -892,13 +1172,6 @@ static int send_heartbeat_event(binlog_send_info *info,
   DBUG_RETURN(0);
 }
 
-
-struct binlog_file_entry
-{
-  binlog_file_entry *next;
-  LEX_CSTRING name;
-  my_off_t size;
-};
 
 /**
    Read all binary logs and return as a list
@@ -923,6 +1196,13 @@ get_binlog_list(MEM_ROOT *memroot, bool reverse= true,
   char *fname, *buff, *end_pos;
   binlog_file_entry *current_list= NULL, *current_link= NULL, *e;
   DBUG_ENTER("get_binlog_list");
+
+  if (opt_binlog_engine_hton)
+  {
+    if (already_locked)
+      mysql_bin_log.unlock_index();
+    DBUG_RETURN((*opt_binlog_engine_hton->get_binlog_file_list)(memroot));
+  }
 
   if (!mysql_bin_log.is_open())
   {
@@ -1265,6 +1545,151 @@ end:
   return err;
 }
 
+
+static const char *gtid_too_old_errmsg=
+  "Could not find GTID state requested by slave in any binlog "
+  "files. Probably the slave state is too old and required binlog files "
+  "have been purged.";
+
+/*
+  Helper function for gtid_find_binlog_pos() below.
+  Check a binlog file against a slave position. Use a GTID index if present.
+  Returns:
+     0  This is the binlog file that contains the position. If *out_start_seek
+        is non-zero, it is the offset found in the GTID index at which to start
+        scanning the binlog file for events to send to the slave.
+     1  This binlog file is too new to contain the given slave position.
+    -1  Error, *out_errormsg contains error string.
+
+  The *out_glev event must be deleted by the caller if set non-null.
+ */
+static int
+gtid_check_binlog_file(slave_connection_state *state,
+                       Gtid_index_reader_hot *reader,
+                       const binlog_file_entry *list,
+                       bool *found_in_index, uint32 *out_start_seek,
+                       uint32 *found_count,
+                       char *out_name, Gtid_list_log_event **out_glev,
+                       const char **out_errormsg)
+{
+  Gtid_list_log_event *glev= nullptr;
+  char buf[FN_REFLEN];
+  File file;
+  IO_CACHE cache;
+  int res= -1;
+
+  *found_in_index= false;
+  *out_glev= nullptr;
+  *out_errormsg= nullptr;
+  /*
+    Try to lookup the GTID position in the gtid index.
+    If that doesn't work, read the Gtid_list_log_event at the start of the
+    binlog file to get the binlog state.
+  */
+  if (normalize_binlog_name(buf, list->name.str, false))
+  {
+    *out_errormsg= "Failed to determine binlog file name while looking for "
+      "GTID position in binlog";
+    goto end;
+  }
+
+  if (likely(reader && !reader->open_index_file(buf)))
+  {
+    int lookup= reader->search_gtid_pos(state, out_start_seek, found_count);
+    reader->close_index_file();
+    if (lookup >= 0)
+    {
+      statistic_increment(binlog_gtid_index_hit, &LOCK_status);
+      if (lookup == 0)
+        res= 1;
+      else
+      {
+        strmake(out_name, buf, FN_REFLEN);
+        *found_in_index= true;
+        res= 0;
+      }
+      goto end;
+    }
+    /*
+      Error in the index lookup; fall back to reading the GTID_LIST event from
+      the binlog file and scan it from the beginning.
+    */
+  }
+  statistic_increment(binlog_gtid_index_miss, &LOCK_status);
+
+  bzero((char*) &cache, sizeof(cache));
+  if (unlikely((file= open_binlog(&cache, buf, out_errormsg)) == (File)-1))
+    goto end;
+  *out_errormsg= get_gtid_list_event(&cache, &glev);
+  end_io_cache(&cache);
+  mysql_file_close(file, MYF(MY_WME));
+  if (unlikely(*out_errormsg))
+    goto end;
+
+  if (!glev || contains_all_slave_gtid(state, glev))
+  {
+    strmake(out_name, buf, FN_REFLEN);
+    *out_glev= glev;
+    *out_errormsg= nullptr;
+    res= 0;
+  }
+  else
+  {
+    delete glev;
+    res= 1;
+  }
+
+end:
+  return res;
+}
+
+
+/*
+  Do some checks on each GTID in the starting GTID state found when searching
+  for the starting GTID position in the binlog.
+*/
+static void
+found_pos_check_gtid(const rpl_gtid *found_gtid, slave_connection_state *state,
+                     slave_connection_state *until_gtid_state)
+{
+  const rpl_gtid *gtid= state->find(found_gtid->domain_id);
+  if (!gtid)
+  {
+    /*
+      Contains_all_slave_gtid() returns false if there is any domain in
+      Gtid_list_event which is not in the requested slave position.
+
+      We may delete a domain from the slave state inside this loop, but
+      we only do this when it is the very last GTID logged for that
+      domain in earlier binlogs, and then we can not encounter it in any
+      further GTIDs in the Gtid_list.
+    */
+    DBUG_ASSERT(0);
+  } else if (gtid->server_id == found_gtid->server_id &&
+             gtid->seq_no == found_gtid->seq_no)
+  {
+    /*
+      The slave requested to start from the very beginning of this
+      domain in this binlog file. So delete the entry from the state,
+      we do not need to skip anything.
+    */
+    state->remove(gtid);
+  }
+
+  if (until_gtid_state &&
+      (gtid= until_gtid_state->find(found_gtid->domain_id)) &&
+      gtid->server_id == found_gtid->server_id &&
+      gtid->seq_no <= found_gtid->seq_no)
+  {
+    /*
+      We've already reached the stop position in UNTIL for this domain,
+      since it is before the start position.
+    */
+    until_gtid_state->remove(gtid);
+  }
+}
+
+
 /*
   Find the name of the binlog file to start reading for a slave that connects
   using GTID state.
@@ -1293,14 +1718,17 @@ end:
   the requested GTID that was already purged.
 */
 static const char *
-gtid_find_binlog_file(slave_connection_state *state, char *out_name,
-                      slave_connection_state *until_gtid_state)
+gtid_find_binlog_pos(slave_connection_state *state, char *out_name,
+                     slave_connection_state *until_gtid_state,
+                     rpl_binlog_state *until_binlog_state,
+                     bool *found_in_index, uint32 *out_start_seek)
 {
   MEM_ROOT memroot;
   binlog_file_entry *list;
   Gtid_list_log_event *glev= NULL;
   const char *errormsg= NULL;
-  char buf[FN_REFLEN];
+  Gtid_index_reader_hot *reader= NULL;
+  *found_in_index= false;
 
   init_alloc_root(PSI_INSTRUMENT_ME, &memroot,
                   10*(FN_REFLEN+sizeof(binlog_file_entry)), 0,
@@ -1311,48 +1739,41 @@ gtid_find_binlog_file(slave_connection_state *state, char *out_name,
     goto end;
   }
 
+  if (opt_binlog_gtid_index)
+    reader= new Gtid_index_reader_hot();
+
   while (list)
   {
-    File file;
-    IO_CACHE cache;
-
-    if (!list->next)
-    {
-      /*
-        It should be safe to read the currently used binlog, as we will only
-        read the header part that is already written.
-
-        But if that does not work on windows, then we will need to cache the
-        event somewhere in memory I suppose - that could work too.
-      */
-    }
-    /*
-      Read the Gtid_list_log_event at the start of the binlog file to
-      get the binlog state.
-    */
-    if (normalize_binlog_name(buf, list->name.str, false))
-    {
-      errormsg= "Failed to determine binlog file name while looking for "
-        "GTID position in binlog";
+    uint32 found_count;
+    int res= gtid_check_binlog_file(state, reader, list, found_in_index,
+                                    out_start_seek, &found_count,
+                                    out_name, &glev, &errormsg);
+    if (res < 0)
       goto end;
-    }
-    bzero((char*) &cache, sizeof(cache));
-    if (unlikely((file= open_binlog(&cache, buf, &errormsg)) == (File)-1))
-      goto end;
-    errormsg= get_gtid_list_event(&cache, &glev);
-    end_io_cache(&cache);
-    mysql_file_close(file, MYF(MY_WME));
-    if (unlikely(errormsg))
-      goto end;
-
-    if (!glev || contains_all_slave_gtid(state, glev))
+    if (res == 0)
     {
-      strmake(out_name, buf, FN_REFLEN);
-
-      if (glev)
+      if (*found_in_index || glev)
       {
         uint32 i;
+        uint32 count;
+        rpl_gtid *gtids;
 
+        if (*found_in_index)
+        {
+          count= found_count;
+          gtids= reader->search_gtid_list();
+          /*
+            Load the initial GTID state corresponding to the position found in
+            the GTID index, as we will not have a GTID_LIST event to load it
+            from.
+          */
+          until_binlog_state->load(gtids, count);
+        }
+        else
+        {
+          count= glev->count;
+          gtids= glev->list;
+        }
         /*
           As a special case, we allow to start from binlog file N if the
           requested GTID is the last event (in the corresponding domain) in
@@ -1364,64 +1785,91 @@ gtid_find_binlog_file(slave_connection_state *state, char *out_name,
           from the UNTIL hash, to mark that such domains have already reached
           their UNTIL condition.
         */
-        for (i= 0; i < glev->count; ++i)
-        {
-          const rpl_gtid *gtid= state->find(glev->list[i].domain_id);
-          if (!gtid)
-          {
-            /*
-              Contains_all_slave_gtid() returns false if there is any domain in
-              Gtid_list_event which is not in the requested slave position.
-
-              We may delete a domain from the slave state inside this loop, but
-              we only do this when it is the very last GTID logged for that
-              domain in earlier binlogs, and then we can not encounter it in any
-              further GTIDs in the Gtid_list.
-            */
-            DBUG_ASSERT(0);
-          } else if (gtid->server_id == glev->list[i].server_id &&
-                     gtid->seq_no == glev->list[i].seq_no)
-          {
-            /*
-              The slave requested to start from the very beginning of this
-              domain in this binlog file. So delete the entry from the state,
-              we do not need to skip anything.
-            */
-            state->remove(gtid);
-          }
-
-          if (until_gtid_state &&
-              (gtid= until_gtid_state->find(glev->list[i].domain_id)) &&
-              gtid->server_id == glev->list[i].server_id &&
-              gtid->seq_no <= glev->list[i].seq_no)
-          {
-            /*
-              We've already reached the stop position in UNTIL for this domain,
-              since it is before the start position.
-            */
-            until_gtid_state->remove(gtid);
-          }
-        }
+        for (i= 0; i < count; ++i)
+          found_pos_check_gtid(&(gtids[i]), state, until_gtid_state);
       }
 
       goto end;
     }
-    delete glev;
-    glev= NULL;
     list= list->next;
   }
 
   /* We reached the end without finding anything. */
-  errormsg= "Could not find GTID state requested by slave in any binlog "
-    "files. Probably the slave state is too old and required binlog files "
-    "have been purged.";
+  errormsg= gtid_too_old_errmsg;
 
 end:
   if (glev)
     delete glev;
 
+  if (reader)
+    delete reader;
+
   free_root(&memroot, MYF(0));
   return errormsg;
+}
+
+
+static const char *
+gtid_find_engine_pos(binlog_send_info *info)
+{
+  handler_binlog_reader *binlog_reader= info->engine_binlog_reader;
+  slave_connection_state *pos= &info->gtid_state;
+  slave_connection_state *until_gtid_pos= info->until_gtid_state;
+  rpl_binlog_state *until_binlog_state= &info->until_binlog_state;
+
+  int res= binlog_reader->init_gtid_pos(info->thd, pos, until_binlog_state);
+  if (res < 0)
+    return "Error while looking up GTID position in engine binlog";
+  if (res == 0)
+    return gtid_too_old_errmsg;
+  until_binlog_state->iterate(
+    [pos, until_gtid_pos] (const rpl_gtid *gtid) -> bool {
+      found_pos_check_gtid(gtid, pos, until_gtid_pos);
+      return false;
+    });
+  return nullptr;
+}
+
+
+static bool
+gtid_index_lookup_pos(const char *name, uint32 offset, uint32 *out_start_seek,
+                      slave_connection_state *out_gtid_state)
+{
+  Gtid_index_reader_hot *reader= nullptr;
+  bool opened= false;
+  bool found= false;
+  uint32 found_offset, found_gtid_count;
+  rpl_gtid *found_gtids;
+  int res;
+
+  if (!(reader= new Gtid_index_reader_hot()) ||
+      reader->open_index_file(name))
+  {
+    statistic_increment(binlog_gtid_index_miss, &LOCK_status);
+    goto err;
+  }
+  opened= true;
+  res= reader->search_offset(offset, &found_offset, &found_gtid_count);
+  if (res <= 0)
+  {
+    statistic_increment(binlog_gtid_index_miss, &LOCK_status);
+    goto err;
+  }
+  statistic_increment(binlog_gtid_index_hit, &LOCK_status);
+
+  /* We found the position, initialize the state from the index. */
+  found_gtids= reader->search_gtid_list();
+  if (out_gtid_state->load(found_gtids, found_gtid_count))
+    goto err;
+  *out_start_seek= found_offset;
+  found= true;
+
+err:
+  if (opened)
+    reader->close_index_file();
+  if (reader)
+    delete reader;
+  return found;
 }
 
 
@@ -1444,12 +1892,26 @@ gtid_state_from_pos(const char *name, uint32 offset,
   bool found_gtid_list_event= false;
   bool found_format_description_event= false;
   bool valid_pos= false;
-  enum enum_binlog_checksum_alg current_checksum_alg= BINLOG_CHECKSUM_ALG_UNDEF;
+  enum_binlog_checksum_alg current_checksum_alg= BINLOG_CHECKSUM_ALG_UNDEF;
   int err;
   String packet;
   Format_description_log_event *fdev= NULL;
+  bool found_in_index;
+  uint32 UNINIT_VAR(start_seek);
+  bool seek_done= false;
 
-  if (unlikely(gtid_state->load((const rpl_gtid *)NULL, 0)))
+  /*
+    Try to lookup the position in the binlog gtid index. If found (as it will
+    usually be unless the index is corrupted somehow), we can seek directly to
+    a point at or just before the desired location, saving an expensive scan
+    of the binlog file from the start.
+  */
+  found_in_index= opt_binlog_gtid_index ?
+    gtid_index_lookup_pos(name, offset, &start_seek, gtid_state) :
+    false;
+  if (found_in_index)
+    found_gtid_list_event= true;
+  else if (unlikely(gtid_state->load((const rpl_gtid *)NULL, 0)))
   {
     errormsg= "Internal error (out of memory?) initializing slave state "
       "while scanning binlog to find start position";
@@ -1459,7 +1921,7 @@ gtid_state_from_pos(const char *name, uint32 offset,
   if (unlikely((file= open_binlog(&cache, name, &errormsg)) == (File)-1))
     return errormsg;
 
-  if (!(fdev= new Format_description_log_event(3)))
+  if (!(fdev= new Format_description_log_event(4)))
   {
     errormsg= "Out of memory initializing format_description event "
       "while scanning binlog to find start position";
@@ -1511,12 +1973,11 @@ gtid_state_from_pos(const char *name, uint32 offset,
         goto end;
       }
 
-      current_checksum_alg= get_checksum_alg((uchar*) packet.ptr(),
-                                             packet.length());
       found_format_description_event= true;
-      if (unlikely(!(tmp= new Format_description_log_event((uchar*) packet.ptr(),
-                                                           packet.length(),
-                                                           fdev))))
+      if (unlikely(get_checksum_alg((uchar*) packet.ptr(), packet.length(),
+                                    &current_checksum_alg) ||
+                   !(tmp= new Format_description_log_event((uchar*)packet.ptr(),
+                                                           packet.length()))))
       {
         errormsg= "Corrupt Format_description event found or out-of-memory "
           "while searching for old-style position in binlog";
@@ -1532,12 +1993,31 @@ gtid_state_from_pos(const char *name, uint32 offset,
       {
         sele_len -= BINLOG_CHECKSUM_LEN;
       }
-      Start_encryption_log_event sele((uchar*) packet.ptr(), sele_len, fdev);
+      Start_encryption_log_event sele((uchar*) packet.ptr(), sele_len);
       if (fdev->start_decryption(&sele))
       {
         errormsg= "Could not start decryption of binlog.";
         goto end;
       }
+      if (found_in_index && !seek_done)
+      {
+        /*
+          Just to avoid a redundant event read before hitting the next branch.
+          ToDo: share this code with the below somehow.
+        */
+        my_b_seek(&cache, start_seek);
+        seek_done= true;
+      }
+    }
+    else if (found_in_index && !seek_done)
+    {
+      /*
+        After reading the format_description event and possibly
+        start_encryption, we can seek forward to avoid most or all of the scan
+        (depending on the sparseness of the index).
+      */
+      my_b_seek(&cache, start_seek);
+      seek_done= true;
     }
     else if (unlikely(typ != FORMAT_DESCRIPTION_EVENT &&
                       !found_format_description_event))
@@ -1549,7 +2029,7 @@ gtid_state_from_pos(const char *name, uint32 offset,
     else if (typ == ROTATE_EVENT || typ == STOP_EVENT ||
              typ == BINLOG_CHECKPOINT_EVENT)
       continue;                                 /* Continue looking */
-    else if (typ == GTID_LIST_EVENT)
+    else if (typ == GTID_LIST_EVENT && !found_in_index)
     {
       rpl_gtid *gtid_list;
       bool status;
@@ -1563,7 +2043,7 @@ gtid_state_from_pos(const char *name, uint32 offset,
       }
       status= Gtid_list_log_event::peek(packet.ptr(), packet.length(),
                                         current_checksum_alg,
-                                        &gtid_list, &list_len, fdev);
+                                        &gtid_list, &list_len);
       if (unlikely(status))
       {
         errormsg= "Error reading Gtid_list_log_event while searching "
@@ -1591,8 +2071,7 @@ gtid_state_from_pos(const char *name, uint32 offset,
       uchar flags2;
       if (unlikely(Gtid_log_event::peek((uchar*) packet.ptr(), packet.length(),
                                         current_checksum_alg, &gtid.domain_id,
-                                        &gtid.server_id, &gtid.seq_no, &flags2,
-                                        fdev)))
+                                        &gtid.server_id, &gtid.seq_no, &flags2)))
       {
         errormsg= "Corrupt gtid_log_event found while scanning binlog to find "
           "initial slave position";
@@ -1659,28 +2138,37 @@ gtid_state_from_binlog_pos(const char *in_name, uint32 pos, String *out_str)
 
 
 static bool
+is_end_of_group_event(bool standalone, Log_event_type event_type,
+                      String *packet, my_off_t ev_offset, size_t len,
+                      enum_binlog_checksum_alg current_checksum_alg)
+{
+  if (standalone)
+    return !Log_event::is_part_of_group(event_type);
+  return
+    (event_type == XID_EVENT || event_type == XA_PREPARE_LOG_EVENT ||
+     ( /* QUERY_COMPRESSED_EVENT would never be commmit or rollback */
+       event_type == QUERY_EVENT &&
+       Query_log_event::peek_is_commit_rollback((uchar*) packet->ptr()
+                                                  + ev_offset,
+                                                len - ev_offset,
+                                                current_checksum_alg)));
+}
+
+
+static bool
 is_until_reached(binlog_send_info *info, ulong *ev_offset,
                  Log_event_type event_type, const char **errmsg,
                  uint32 current_pos)
 {
-  switch (info->gtid_until_group)
-  {
-  case GTID_UNTIL_NOT_DONE:
+  DBUG_ASSERT(info->gtid_until_group == GTID_UNTIL_NOT_DONE ||
+              info->gtid_until_group == GTID_UNTIL_STOP_AFTER_STANDALONE ||
+              info->gtid_until_group == GTID_UNTIL_STOP_AFTER_TRANSACTION);
+  bool standalone= info->gtid_until_group == GTID_UNTIL_STOP_AFTER_STANDALONE;
+  if (info->gtid_until_group == GTID_UNTIL_NOT_DONE ||
+      !is_end_of_group_event(standalone, event_type, info->packet,
+                             *ev_offset, info->packet->length(),
+                             info->current_checksum_alg))
     return false;
-  case GTID_UNTIL_STOP_AFTER_STANDALONE:
-    if (Log_event::is_part_of_group(event_type))
-      return false;
-    break;
-  case GTID_UNTIL_STOP_AFTER_TRANSACTION:
-    if (event_type != XID_EVENT && event_type != XA_PREPARE_LOG_EVENT &&
-        (event_type != QUERY_EVENT ||    /* QUERY_COMPRESSED_EVENT would never be commmit or rollback */
-         !Query_log_event::peek_is_commit_rollback
-         ((uchar*) info->packet->ptr() + *ev_offset,
-          info->packet->length() - *ev_offset,
-          info->current_checksum_alg)))
-      return false;
-    break;
-  }
 
   /*
     The last event group has been sent, now the START SLAVE UNTIL condition
@@ -1714,10 +2202,11 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
   String* const packet= info->packet;
   size_t len= packet->length();
   int mariadb_slave_capability= info->mariadb_slave_capability;
-  enum enum_binlog_checksum_alg current_checksum_alg= info->current_checksum_alg;
+  enum_binlog_checksum_alg current_checksum_alg= info->current_checksum_alg;
   slave_connection_state *gtid_state= &info->gtid_state;
   slave_connection_state *until_gtid_state= info->until_gtid_state;
   bool need_sync= false;
+  bool end_of_group_event= false;
 
   if (event_type == GTID_LIST_EVENT &&
       info->using_gtid_state && until_gtid_state)
@@ -1729,7 +2218,7 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
     if (ev_offset > len ||
         Gtid_list_log_event::peek(packet->ptr()+ev_offset, len - ev_offset,
                                   current_checksum_alg,
-                                  &gtid_list, &list_len, info->fdev))
+                                  &gtid_list, &list_len))
     {
       info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
       return "Failed to read Gtid_list_log_event: corrupt binlog";
@@ -1743,26 +2232,33 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
     }
   }
 
+  /* Keep track of event group GTID and type (transaction / standalone). */
+  if (event_type == GTID_EVENT)
+  {
+    uchar flags2= 0;
+    if (ev_offset > len ||
+        Gtid_log_event::peek((uchar*) packet->ptr()+ev_offset, len - ev_offset,
+                             current_checksum_alg,
+                             &info->cur_gtid.domain_id, &info->cur_gtid.server_id,
+                             &info->cur_gtid.seq_no, &flags2))
+    {
+      info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
+      return "Failed to read Gtid_log_event: corrupt binlog";
+    }
+    info->in_event_group= true;
+    info->standalone= (flags2 & Gtid_log_event::FL_STANDALONE) != 0;
+  }
+
   /* Skip GTID event groups until we reach slave position within a domain_id. */
   if (event_type == GTID_EVENT && info->using_gtid_state)
   {
-    uchar flags2;
     slave_connection_state::entry *gtid_entry;
     rpl_gtid *gtid;
+    DBUG_ASSERT(info->in_event_group);
 
     if (gtid_state->count() > 0 || until_gtid_state)
     {
-      rpl_gtid event_gtid;
-
-      if (ev_offset > len ||
-          Gtid_log_event::peek((uchar*) packet->ptr()+ev_offset, len - ev_offset,
-                               current_checksum_alg,
-                               &event_gtid.domain_id, &event_gtid.server_id,
-                               &event_gtid.seq_no, &flags2, info->fdev))
-      {
-        info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
-        return "Failed to read Gtid_log_event: corrupt binlog";
-      }
+      const rpl_gtid *event_gtid= &info->cur_gtid;
 
       DBUG_EXECUTE_IF("gtid_force_reconnect_at_10_1_100",
         {
@@ -1777,7 +2273,7 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
           }
         });
 
-      if (info->until_binlog_state.update_nolock(&event_gtid, false))
+      if (info->until_binlog_state.update_nolock(event_gtid))
       {
         info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
         return "Failed in internal GTID book-keeping: Out of memory";
@@ -1785,7 +2281,7 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
 
       if (gtid_state->count() > 0)
       {
-        gtid_entry= gtid_state->find_entry(event_gtid.domain_id);
+        gtid_entry= gtid_state->find_entry(event_gtid->domain_id);
         if (gtid_entry != NULL)
         {
           gtid= &gtid_entry->gtid;
@@ -1808,15 +2304,14 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
           }
 
           /* Skip this event group if we have not yet reached slave start pos. */
-          if (event_gtid.server_id != gtid->server_id ||
-              event_gtid.seq_no <= gtid->seq_no)
-            info->gtid_skip_group= (flags2 & Gtid_log_event::FL_STANDALONE ?
-                                GTID_SKIP_STANDALONE : GTID_SKIP_TRANSACTION);
-          if (event_gtid.server_id == gtid->server_id &&
-              event_gtid.seq_no >= gtid->seq_no)
+          if (event_gtid->server_id != gtid->server_id ||
+              event_gtid->seq_no <= gtid->seq_no)
+            info->gtid_skip_group= true;
+          if (event_gtid->server_id == gtid->server_id &&
+              event_gtid->seq_no >= gtid->seq_no)
           {
             if (info->slave_gtid_strict_mode &&
-                event_gtid.seq_no > gtid->seq_no &&
+                event_gtid->seq_no > gtid->seq_no &&
                 !(gtid_entry->flags & slave_connection_state::START_OWN_SLAVE_POS))
             {
               /*
@@ -1852,18 +2347,17 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
 
       if (until_gtid_state)
       {
-        gtid= until_gtid_state->find(event_gtid.domain_id);
+        gtid= until_gtid_state->find(event_gtid->domain_id);
         if (gtid == NULL)
         {
           /*
             This domain already reached the START SLAVE UNTIL stop condition,
             so skip this event group.
           */
-          info->gtid_skip_group = (flags2 & Gtid_log_event::FL_STANDALONE ?
-                              GTID_SKIP_STANDALONE : GTID_SKIP_TRANSACTION);
+          info->gtid_skip_group= true;
         }
-        else if (event_gtid.server_id == gtid->server_id &&
-                 event_gtid.seq_no >= gtid->seq_no)
+        else if (event_gtid->server_id == gtid->server_id &&
+                 event_gtid->seq_no >= gtid->seq_no)
         {
           /*
             We have reached the stop condition.
@@ -1874,49 +2368,50 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
           uint64 until_seq_no= gtid->seq_no;
           until_gtid_state->remove(gtid);
           if (until_gtid_state->count() == 0)
-            info->gtid_until_group= (flags2 & Gtid_log_event::FL_STANDALONE ?
+            info->gtid_until_group= (info->standalone ?
                                      GTID_UNTIL_STOP_AFTER_STANDALONE :
                                      GTID_UNTIL_STOP_AFTER_TRANSACTION);
-          if (event_gtid.seq_no > until_seq_no)
+          if (event_gtid->seq_no > until_seq_no ||
+              info->is_until_before_gtids)
           {
             /*
+              Stop processing events now and skip the current event group
+              because either:
+
               The GTID in START SLAVE UNTIL condition is missing in our binlog.
               This should normally not happen (user error), but since we can be
               sure that we are now beyond the position that the UNTIL condition
-              should be in, we can just stop now. And we also need to skip this
-              event group (as it is beyond the UNTIL condition).
+              should be in, we can just stop now.
+
+              Or the until condition is specified as SQL_BEFORE_GTIDS
             */
-            info->gtid_skip_group = (flags2 & Gtid_log_event::FL_STANDALONE ?
-                                GTID_SKIP_STANDALONE : GTID_SKIP_TRANSACTION);
+            info->gtid_skip_group = true;
           }
         }
       }
     }
   }
 
-  /*
-    Skip event group if we have not yet reached the correct slave GTID position.
-
-    Note that slave that understands GTID can also tolerate holes, so there is
-    no need to supply dummy event.
-  */
-  switch (info->gtid_skip_group)
+  if (info->in_event_group)
   {
-  case GTID_SKIP_STANDALONE:
-    if (!Log_event::is_part_of_group(event_type))
-      info->gtid_skip_group= GTID_SKIP_NOT;
-    return NULL;
-  case GTID_SKIP_TRANSACTION:
-    if (event_type == XID_EVENT || event_type == XA_PREPARE_LOG_EVENT ||
-        (event_type == QUERY_EVENT && /* QUERY_COMPRESSED_EVENT would never be commmit or rollback */
-         Query_log_event::peek_is_commit_rollback((uchar*) packet->ptr() +
-                                                  ev_offset,
-                                                  len - ev_offset,
-                                                  current_checksum_alg)))
-      info->gtid_skip_group= GTID_SKIP_NOT;
-    return NULL;
-  case GTID_SKIP_NOT:
-    break;
+    if (is_end_of_group_event(info->standalone, event_type, packet,
+                              ev_offset, len, current_checksum_alg))
+    {
+      info->in_event_group= false;
+      end_of_group_event= true;
+    }
+
+    /*
+      Skip event group if we have not yet reached the correct slave GTID position.
+
+      Note that slave that understands GTID can also tolerate holes, so there is
+      no need to supply dummy event.
+    */
+    if (info->gtid_skip_group)
+    {
+      info->gtid_skip_group= info->in_event_group;
+      return NULL;
+    }
   }
 
   /* Do not send annotate_rows events unless slave requested it. */
@@ -2025,15 +2520,178 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
 
   THD_STAGE_INFO(info->thd, stage_sending_binlog_event_to_slave);
 
-  pos= my_b_tell(log);
-  if (repl_semisync_master.update_sync_header(info->thd,
-                                              (uchar*) packet->c_ptr_safe(),
-                                              info->log_file_name + info->dirlen,
-                                              pos, &need_sync))
+  if (opt_binlog_engine_hton)
+    /*
+      In --binlog-storage-engine mode semisync identity is GTID-based, so
+      file/offset is not used for matching acknowledgements.
+    */
+    pos= 4;
+  else
+    pos= my_b_tell(log);
+  if (end_of_group_event &&
+      repl_semisync_master->update_sync_header(info->thd,
+                                               (uchar*) packet->c_ptr_safe(),
+                                               info->log_file_name + info->dirlen,
+                                               pos, &info->cur_gtid, &need_sync))
   {
     info->error= ER_UNKNOWN_ERROR;
     return "run 'before_send_event' hook failed";
   }
+
+#ifndef DBUG_OFF
+  /*
+    Declare a length in the event's header that differs from the number of
+    bytes the packet carries, to test that a replica reconciles the two
+    lengths before relay logging the event. Real Rotate events carry this
+    injection, which keeps the injection on one event of a known length
+    instead of on every event of the connection. Eight bytes moves the
+    declared end of the event off the packet's own end in either
+    direction: short of that end, into the file name the event closes
+    with, or past that end entirely.
+
+    fix_checksum() cannot serve here. That helper checksums the range
+    EVENT_LEN_OFFSET declares, the field this injection falsifies, and a
+    replica checksums the event over the length of the packet the event
+    arrived in. Recomputing over the packet is what carries the
+    event past the replica's checksum test and on to the length
+    comparison.
+  */
+  if (event_type == ROTATE_EVENT)
+  {
+    long len_delta= 0;
+    DBUG_EXECUTE_IF("binlog_sender_short_event_len", len_delta= -8;);
+    DBUG_EXECUTE_IF("binlog_sender_long_event_len", len_delta= 8;);
+    if (len_delta)
+    {
+      uchar *ev= (uchar*) packet->ptr() + ev_offset;
+      ulong ev_len= (ulong) (len - ev_offset);
+
+      int4store(ev + EVENT_LEN_OFFSET, (ulong) ((long) ev_len + len_delta));
+      if (current_checksum_alg != BINLOG_CHECKSUM_ALG_OFF &&
+          current_checksum_alg != BINLOG_CHECKSUM_ALG_UNDEF)
+        int4store(ev + ev_len - BINLOG_CHECKSUM_LEN,
+                  my_checksum(0, ev, ev_len - BINLOG_CHECKSUM_LEN));
+    }
+  }
+
+  /*
+    For a Table_map event, rewrite the copy sent to the replica so its table
+    name is 255 bytes, the largest a one-byte length can express, with no
+    terminating null. Growing the name shifts the column count and metadata
+    after it to the right and lengthens the event, so the event's declared
+    length is rewritten to match. Note that, for simplicity, the test that
+    invokes this is configured without checksumming.
+  */
+  DBUG_EXECUTE_IF("binlog_sender_oversized_table_name",
+  {
+    if (event_type == TABLE_MAP_EVENT)
+    {
+      uchar *base= (uchar*) packet->ptr();
+      uchar *ev= base + ev_offset;
+      uchar *dbnam_len_ptr= ev + LOG_EVENT_HEADER_LEN + TABLE_MAP_HEADER_LEN;
+      uint dblen= *dbnam_len_ptr;
+      uchar *tblnam_len_ptr= dbnam_len_ptr + dblen + 2;
+      uint tbllen= *tblnam_len_ptr;
+      size_t tblnam_len_off= (size_t) (tblnam_len_ptr - base);
+      size_t tblnam_off= tblnam_len_off + 1;
+      size_t tail_off= tblnam_off + tbllen + 1;
+      size_t tail_len= len - tail_off;
+      long delta= 256 - (long) (tbllen + 1);
+
+      if (!packet->realloc((size_t) ((long) len + delta)))
+      {
+        base= (uchar*) packet->ptr();
+        memmove(base + tail_off + delta, base + tail_off, tail_len);
+        base[tblnam_len_off]= 255;
+        memset(base + tblnam_off, 'a', 256);
+        len= (size_t) ((long) len + delta);
+        packet->length(len);
+        int4store(base + ev_offset + EVENT_LEN_OFFSET,
+                  (uint32) (len - ev_offset));
+      }
+    }
+  });
+
+  /*
+    Put a second copy of the event in the packet behind the first, the
+    other shape the same disagreement takes on the wire. This injection
+    leaves the header alone and grows the packet, so the bytes behind the
+    length the header declares form a complete event of their own, and a
+    replica that frames its relay log by those headers goes on to apply
+    that second event.
+
+    Query events carry this injection, because a statement that runs a
+    second time inserts a row the master never sent, which the replica's
+    own data then shows. A row event cannot carry the injection. The
+    trailing copy reaches the applier after the leading copy's STMT_END_F
+    has closed the statement's tables and cleared the table map, so
+    Rows_log_event::do_apply_event() finds no table for the copy's table
+    id and returns without applying or reporting anything.
+
+    The master must be logging no checksum for the trailing copy to
+    survive: the packet ends in the checksum bytes the trailing copy
+    carries, and those bytes cover that copy alone, not the packet.
+  */
+  DBUG_EXECUTE_IF("binlog_sender_append_extra_event",
+  {
+    if (event_type == QUERY_EVENT)
+    {
+      String extra;
+      if (!extra.copy(packet->ptr() + ev_offset, len - ev_offset,
+                      &my_charset_bin) &&
+          !packet->append(extra))
+        len= packet->length();
+    }
+  });
+  /*
+    Rewrite the body of a Table_map event so it declares columns whose types
+    need more field metadata than the event carries, to test that a replica
+    bounds the metadata before decoding it. Every column becomes
+    MYSQL_TYPE_STRING, which reads two metadata bytes, and the event is left
+    with a single metadata byte, so a replica missing the bound reads past the
+    metadata while decoding the columns. The rewrite keeps the column count the
+    master already wrote, which the test fixes at 24 columns, enough to carry
+    the metadata reads well past the end of the replica's allocation.
+
+    The event is rewritten here, on the wire, rather than in the master's own
+    binary log, so the injection lands on the copy the dump thread sends and
+    the master's binary log stays well formed.
+  */
+  DBUG_EXECUTE_IF("binlog_sender_undersized_table_map_metadata",
+  {
+    if (event_type == TABLE_MAP_EVENT)
+    {
+      /* The rewritten event can be one byte longer than the original.  */
+      packet->realloc(len + 1);
+      uchar *ev= (uchar*) packet->ptr() + ev_offset;
+      uchar *p= ev + LOG_EVENT_HEADER_LEN + TABLE_MAP_HEADER_LEN;
+      uint db_len= *p;
+      p+= 1 + db_len + 1;                     // db name length byte, name, null
+      uint tbl_len= *p;
+      p+= 1 + tbl_len + 1;                    // table name length byte, name, null
+      uint colcnt= *p++;                      // column count (one packed byte)
+      uchar *coltype= p;
+
+      memset(coltype, MYSQL_TYPE_STRING, colcnt);
+      uchar *w= coltype + colcnt;
+      *w++= 1;                                // field metadata size (one byte)
+      *w++= 0;                                // the single metadata byte
+      uint null_bytes= (colcnt + 7) / 8;
+      memset(w, 0, null_bytes);
+      w+= null_bytes;
+
+      ulong new_ev_len= (ulong) (w - ev);
+      if (current_checksum_alg == BINLOG_CHECKSUM_ALG_CRC32)
+        new_ev_len+= BINLOG_CHECKSUM_LEN;
+      int4store(ev + EVENT_LEN_OFFSET, new_ev_len);
+      if (current_checksum_alg == BINLOG_CHECKSUM_ALG_CRC32)
+        int4store(ev + new_ev_len - BINLOG_CHECKSUM_LEN,
+                  my_checksum(0, ev, new_ev_len - BINLOG_CHECKSUM_LEN));
+      len= ev_offset + new_ev_len;
+      packet->length(len);
+    }
+  });
+#endif
 
   if (my_net_write(info->net, (uchar*) packet->ptr(), len))
   {
@@ -2041,7 +2699,9 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
     return "Failed on my_net_write()";
   }
 
-  DBUG_PRINT("info", ("log event code %d", (*packet)[LOG_EVENT_OFFSET+1] ));
+  DBUG_PRINT("info", ("log event code %d",
+    (*packet)[/* Replication protocol status byte */ 1 + EVENT_TYPE_OFFSET]
+  ));
   if (event_type == LOAD_EVENT)
   {
     if (send_file(info->thd))
@@ -2051,8 +2711,8 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
     }
   }
 
-  if (need_sync && repl_semisync_master.flush_net(info->thd,
-                                                  packet->c_ptr()))
+  if (need_sync && repl_semisync_master->flush_net(info->thd,
+                                                   packet->c_ptr()))
   {
     info->error= ER_UNKNOWN_ERROR;
     return "Failed to run hook 'after_send_event'";
@@ -2112,6 +2772,17 @@ static int init_binlog_sender(binlog_send_info *info,
   String slave_until_gtid_str(str_buf2, sizeof(str_buf2), system_charset_info);
   connect_gtid_state.length(0);
 
+  if (opt_binlog_engine_hton &&
+      !(info->engine_binlog_reader=
+        (*opt_binlog_engine_hton->get_binlog_reader)(true)))
+  {
+    LEX_CSTRING *engine_name= hton_name(opt_binlog_engine_hton);
+    my_error(ER_CANNOT_INIT_ENGINE_BINLOG_READER, MYF(0), engine_name->str);
+    info->errmsg= "Error while initializing engine binlog reader";
+    info->error= ER_CANNOT_INIT_ENGINE_BINLOG_READER;
+    return 1;
+  }
+
   /** save start file/pos that was requested by slave */
   strmake(info->start_log_file_name, log_ident,
           sizeof(info->start_log_file_name));
@@ -2126,12 +2797,32 @@ static int init_binlog_sender(binlog_send_info *info,
   DBUG_EXECUTE_IF("simulate_non_gtid_aware_master",
                   info->using_gtid_state= false;);
 
+  if (opt_binlog_engine_hton &&
+      thd->semi_sync_slave &&
+      info->mariadb_slave_capability < MARIA_SLAVE_CAPABILITY_SEMISYNC_GTID)
+  {
+    info->errmsg= "MariaDB >= 13.2.1 is required on semi-sync slave when "
+      "master uses --binlog-storage-engine";
+    info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
+    return 1;
+  }
+
   if (info->using_gtid_state)
   {
     info->slave_gtid_strict_mode= get_slave_gtid_strict_mode(thd);
     info->slave_gtid_ignore_duplicates= get_slave_gtid_ignore_duplicates(thd);
     if (get_slave_until_gtid(thd, &slave_until_gtid_str))
+    {
       info->until_gtid_state= &info->until_gtid_state_obj;
+      info->is_until_before_gtids= get_slave_gtid_until_before_gtids(thd);
+    }
+  }
+  else if (opt_binlog_engine_hton)
+  {
+    info->errmsg=
+      "Slave must enable GTID mode when master uses --binlog-storage-engine";
+    info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
+    return 1;
   }
 
   DBUG_EXECUTE_IF("binlog_force_reconnect_after_22_events",
@@ -2168,6 +2859,8 @@ static int init_binlog_sender(binlog_send_info *info,
 
   char search_file_name[FN_REFLEN];
   const char *name=search_file_name;
+  bool found_in_index= false;
+  uint32 start_seek= 0;
   if (info->using_gtid_state)
   {
     if (info->gtid_state.load(connect_gtid_state.ptr(),
@@ -2193,16 +2886,40 @@ static int init_binlog_sender(binlog_send_info *info,
       info->error= error;
       return 1;
     }
-    if ((info->errmsg= gtid_find_binlog_file(&info->gtid_state,
-                                             search_file_name,
-                                             info->until_gtid_state)))
+
+    if (opt_binlog_engine_hton)
     {
-      info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
-      return 1;
+      if ((info->errmsg= gtid_find_engine_pos(info)))
+      {
+        info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
+        return 1;
+      }
+      found_in_index= true;
+      start_seek= 0;  /* Not used when binlog implemented in engine. */
+    }
+    else
+    {
+      if ((info->errmsg= gtid_find_binlog_pos(&info->gtid_state,
+                                              search_file_name,
+                                              info->until_gtid_state,
+                                              &info->until_binlog_state,
+                                              &found_in_index, &start_seek)))
+      {
+        info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
+        return 1;
+      }
     }
 
-    /* start from beginning of binlog file */
-    *pos = 4;
+    if (found_in_index)
+    {
+      /* Start from a position looked up in the binlog gtid index. */
+      *pos = start_seek;
+    }
+    else
+    {
+      /* start from beginning of binlog file */
+      *pos = 4;
+    }
   }
   else
   {
@@ -2213,7 +2930,8 @@ static int init_binlog_sender(binlog_send_info *info,
   }
   linfo->index_file_offset= 0;
 
-  if (mysql_bin_log.find_log_pos(linfo, name, 1))
+  if (!opt_binlog_engine_hton &&
+      mysql_bin_log.find_log_pos(linfo, name, 1))
   {
     info->errmsg= "Could not find first log file name in binary "
         "log index file";
@@ -2226,7 +2944,8 @@ static int init_binlog_sender(binlog_send_info *info,
   // note: publish that we use file, before we open it
   thd->set_current_linfo(linfo);
 
-  if (check_start_offset(info, linfo->log_file_name, *pos))
+  if (!opt_binlog_engine_hton &&
+      check_start_offset(info, linfo->log_file_name, *pos))
     return 1;
 
   if (*pos > BIN_LOG_HEADER_SIZE)
@@ -2248,6 +2967,8 @@ static int init_binlog_sender(binlog_send_info *info,
 static int send_format_descriptor_event(binlog_send_info *info, IO_CACHE *log,
                                         LOG_INFO *linfo, my_off_t start_pos)
 {
+  static constexpr const char* CORRUPT_FDE=
+    "Corrupt Format_description event found or out-of-memory";
   int error;
   ulong ev_offset;
   THD *thd= info->thd;
@@ -2265,7 +2986,7 @@ static int send_format_descriptor_event(binlog_send_info *info, IO_CACHE *log,
   if (info->fdev != NULL)
     delete info->fdev;
 
-  if (!(info->fdev= new Format_description_log_event(3)))
+  if (!(info->fdev= new Format_description_log_event(4)))
   {
     info->errmsg= "Out of memory initializing format_description event";
     info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
@@ -2293,7 +3014,9 @@ static int send_format_descriptor_event(binlog_send_info *info, IO_CACHE *log,
     DBUG_RETURN(1);
   }
 
-  event_type= (Log_event_type)((uchar)(*packet)[LOG_EVENT_OFFSET+ev_offset]);
+  event_type= static_cast<Log_event_type>(
+    static_cast<unsigned char>((*packet)[ev_offset + EVENT_TYPE_OFFSET])
+  );
 
   /*
     The packet has offsets equal to the normal offsets in a
@@ -2314,9 +3037,14 @@ static int send_format_descriptor_event(binlog_send_info *info, IO_CACHE *log,
     DBUG_RETURN(1);
   }
 
-  info->current_checksum_alg= get_checksum_alg((uchar*) packet->ptr() +
-                                               ev_offset,
-                                               packet->length() - ev_offset);
+  if (unlikely(get_checksum_alg((uchar*) packet->ptr() + ev_offset,
+                                packet->length() - ev_offset,
+                                &(info->current_checksum_alg))))
+  {
+    info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
+    info->errmsg= CORRUPT_FDE;
+    DBUG_RETURN(1);
+  }
 
   DBUG_ASSERT(info->current_checksum_alg == BINLOG_CHECKSUM_ALG_OFF ||
               info->current_checksum_alg == BINLOG_CHECKSUM_ALG_UNDEF ||
@@ -2341,11 +3069,10 @@ static int send_format_descriptor_event(binlog_send_info *info, IO_CACHE *log,
 
   Format_description_log_event *tmp;
   if (!(tmp= new Format_description_log_event((uchar*) packet->ptr() + ev_offset,
-                                              ev_len, info->fdev)))
+                                              ev_len)))
   {
     info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
-    info->errmsg= "Corrupt Format_description event found "
-        "or out-of-memory";
+    info->errmsg= CORRUPT_FDE;
     DBUG_RETURN(1);
   }
   delete info->fdev;
@@ -2428,7 +3155,9 @@ static int send_format_descriptor_event(binlog_send_info *info, IO_CACHE *log,
     DBUG_RETURN(1);
   }
 
-  event_type= (Log_event_type)((uchar)(*packet)[LOG_EVENT_OFFSET + ev_offset]);
+  event_type= static_cast<Log_event_type>(
+    static_cast<unsigned char>((*packet)[ev_offset + EVENT_TYPE_OFFSET])
+  );
   if (event_type == START_ENCRYPTION_EVENT)
   {
     Start_encryption_log_event *sele= (Start_encryption_log_event *)
@@ -2656,6 +3385,46 @@ static my_off_t get_binlog_end_pos(binlog_send_info *info,
   return 0;
 }
 
+
+/*
+  Helper function for send_events() and send_engine_events().
+  After an event has been sent to the client, it handles sending a fake
+  GTID_LIST event if needed; and it handles checking the GTID until stop
+  condition, if any.
+*/
+static bool
+send_event_gtid_list_and_until(binlog_send_info *info, ulong *ev_offset,
+                               Log_event_type event_type, my_off_t log_pos)
+{
+  if (unlikely(info->send_fake_gtid_list) && !info->gtid_skip_group)
+  {
+    Gtid_list_log_event glev(&info->until_binlog_state, 0);
+
+    if (reset_transmit_packet(info, info->flags, ev_offset, &info->errmsg) ||
+        fake_gtid_list_event(info, &glev, &info->errmsg, (uint32)log_pos))
+    {
+      info->error= ER_UNKNOWN_ERROR;
+      return true;
+    }
+    info->send_fake_gtid_list= false;
+  }
+
+  if (info->until_gtid_state &&
+      is_until_reached(info, ev_offset, event_type, &info->errmsg,
+                       (uint32)log_pos))
+  {
+    if (info->errmsg)
+    {
+      info->error= ER_UNKNOWN_ERROR;
+      return true;
+    }
+    info->should_stop= true;
+  }
+
+  return false;
+}
+
+
 /**
  * This function sends events from one binlog file
  * but only up until end_pos
@@ -2670,6 +3439,7 @@ static int send_events(binlog_send_info *info, IO_CACHE* log, LOG_INFO* linfo,
   ulong ev_offset;
 
   String *packet= info->packet;
+  DBUG_ASSERT(!info->engine_binlog_reader);
   linfo->pos= my_b_tell(log);
   info->last_pos= my_b_tell(log);
 
@@ -2696,8 +3466,10 @@ static int send_events(binlog_send_info *info, IO_CACHE* log, LOG_INFO* linfo,
       return 1;
     }
 
-    Log_event_type event_type=
-        (Log_event_type)((uchar)(*packet)[LOG_EVENT_OFFSET+ev_offset]);
+  Log_event_type event_type= static_cast<Log_event_type>(
+    static_cast<unsigned char>((*packet)[ev_offset + EVENT_TYPE_OFFSET])
+  );
+
 
 #ifndef DBUG_OFF
     if (info->dbug_reconnect_counter > 0)
@@ -2741,32 +3513,9 @@ static int send_events(binlog_send_info *info, IO_CACHE* log, LOG_INFO* linfo,
                                            ev_offset, &info->error_gtid))))
       return 1;
 
-    if (unlikely(info->send_fake_gtid_list) &&
-        info->gtid_skip_group == GTID_SKIP_NOT)
-    {
-      Gtid_list_log_event glev(&info->until_binlog_state, 0);
-
-      if (reset_transmit_packet(info, info->flags, &ev_offset, &info->errmsg) ||
-          fake_gtid_list_event(info, &glev, &info->errmsg, (uint32)my_b_tell(log)))
-      {
-        info->error= ER_UNKNOWN_ERROR;
-        return 1;
-      }
-      info->send_fake_gtid_list= false;
-    }
-
-    if (info->until_gtid_state &&
-        is_until_reached(info, &ev_offset, event_type, &info->errmsg,
-                         (uint32)my_b_tell(log)))
-    {
-      if (info->errmsg)
-      {
-        info->error= ER_UNKNOWN_ERROR;
-        return 1;
-      }
-      info->should_stop= true;
-      return 0;
-    }
+    if (send_event_gtid_list_and_until(info, &ev_offset, event_type,
+                                       my_b_tell(log)))
+      return 1;
 
     /* Abort server before it sends the XID_EVENT */
     DBUG_EXECUTE_IF("crash_before_send_xid",
@@ -2782,12 +3531,173 @@ static int send_events(binlog_send_info *info, IO_CACHE* log, LOG_INFO* linfo,
   return 0;
 }
 
+
+/**
+ * Send events from binlog implemented in storage engine. Will wait for more
+ * data to become available as needed.
+ *
+ * return 0 - OK
+ *        else NOK
+ */
+static int send_engine_events(binlog_send_info *info, LOG_INFO* linfo)
+{
+  int error;
+  ulong ev_offset;
+
+  String *packet= info->packet;
+  handler_binlog_reader *reader= info->engine_binlog_reader;
+  DBUG_ASSERT(reader);
+  while (!should_stop(info))
+  {
+    /* reset the transmit packet for the event read from binary log
+       file */
+    if (reset_transmit_packet(info, info->flags, &ev_offset, &info->errmsg))
+      return 1;
+
+    error= reader->read_log_event(packet, packet->length(),
+                                  info->thd->variables.max_allowed_packet);
+    if (unlikely(error) && error != LOG_READ_EOF)
+    {
+      set_read_error(info, error);
+      return 1;
+    }
+
+    uint64_t prev_file_no= linfo->file_no.load(std::memory_order_relaxed);
+    if (unlikely(prev_file_no == ~(uint64_t)0) ||
+                 unlikely(reader->cur_file_no > prev_file_no))
+    {
+      linfo->file_no.store(reader->cur_file_no, std::memory_order_relaxed);
+      (*opt_binlog_engine_hton->get_filename)(info->log_file_name,
+                                              reader->cur_file_no);
+    }
+    linfo->pos= (my_off_t) reader->cur_file_pos;
+
+    if (error == LOG_READ_EOF)
+    {
+      /**
+       * check if we should wait for more data
+       */
+      if ((info->flags & BINLOG_DUMP_NON_BLOCK) ||
+          (info->thd->variables.server_id == 0))
+      {
+        info->should_stop= true;
+        return 0;
+      }
+
+      /**
+       * flush data before waiting
+       */
+      if (net_flush(info->net))
+      {
+        info->errmsg= "failed on net_flush()";
+        info->error= ER_UNKNOWN_ERROR;
+        return 1;
+      }
+
+      bool stop;
+      while (!(stop= should_stop(info, true)) && !reader->data_available())
+      {
+        struct timespec ts;
+        struct timespec *ts_ptr= nullptr;
+        if (info->heartbeat_period)
+        {
+          set_timespec_nsec(ts, info->heartbeat_period);
+          ts_ptr= &ts;
+        }
+        bool ret= reader->wait_available(info->thd, ts_ptr);
+        if (info->heartbeat_period && ret)
+        {
+          struct event_coordinates coord=
+            { info->log_file_name, reader->cur_file_pos };
+          int err= send_heartbeat_event(info, info->net, info->packet, &coord,
+                                        BINLOG_CHECKSUM_ALG_OFF);
+          if (err)
+            return 1;
+          info->heartbeat_period= get_heartbeat_period(info->thd);
+        }
+      }
+      /*
+        Stop the dump thread during SHUTDOWN WAIT FOR ALL SLAVES (as indicated
+        by stop= should_stop(info, true)) only when we're at EOF and have no
+        more data available in the binlog.
+      */
+      if (unlikely(stop) && !reader->data_available())
+        return 1;
+
+      continue;
+    }
+
+    Log_event_type event_type=
+        (Log_event_type)((uchar)(*packet)[EVENT_TYPE_OFFSET+ev_offset]);
+
+    DBUG_ASSERT(event_type != START_ENCRYPTION_EVENT);
+#ifdef ENABLED_DEBUG_SYNC
+    DBUG_EXECUTE_IF("dump_thread_wait_before_send_xid",
+                    {
+                      if (event_type == XID_EVENT)
+                      {
+                        net_flush(info->net);
+                        const char act[]=
+                            "now "
+                            "wait_for signal.continue";
+                        DBUG_ASSERT(debug_sync_service);
+                        DBUG_ASSERT(!debug_sync_set_action(
+                            info->thd,
+                            STRING_WITH_LEN(act)));
+
+                        const char act2[]=
+                            "now "
+                            "signal signal.continued";
+                        DBUG_ASSERT(!debug_sync_set_action(
+                            info->thd,
+                            STRING_WITH_LEN(act2)));
+                      }
+                    });
+#endif
+
+    if (event_type == GTID_EVENT && prev_file_no != info->prev_reported_file_no)
+    {
+      String saved_gtid_packet;
+      saved_gtid_packet.swap(*info->packet);
+      int err=
+        fake_rotate_event(info, 0, &info->errmsg, BINLOG_CHECKSUM_ALG_OFF);
+      info->prev_reported_file_no= prev_file_no;
+      saved_gtid_packet.swap(*info->packet);
+      if (err)
+        return 1;
+    }
+    else if (unlikely(event_type == FORMAT_DESCRIPTION_EVENT) &&
+             info->gtid_state.count() > 0)
+    {
+      /*
+        In the engine-implemented binlog, format description event is (only)
+        written to mark a master server restart; this is used by the slave to
+        know that the master discarded temporary tabls at this point. So don't
+        send such event until we have reached our GTID starting position, so
+        that the slave will not mistakenly discard such temporary tables too
+        early.
+      */
+      continue;
+    }
+    if (((info->errmsg= send_event_to_slave(info, event_type, nullptr,
+                                            ev_offset, &info->error_gtid))))
+      return 1;
+
+    if (send_event_gtid_list_and_until(info, &ev_offset, event_type, 0))
+      return 1;
+  }
+
+  return 0;
+}
+
+
 /**
  * This function sends one binlog file to slave
  *
  * return 0 - OK
  *        1 - NOK
  */
+
 static int send_one_binlog_file(binlog_send_info *info,
                                 IO_CACHE* log,
                                 LOG_INFO* linfo,
@@ -2796,30 +3706,42 @@ static int send_one_binlog_file(binlog_send_info *info,
   mysql_mutex_assert_not_owner(mysql_bin_log.get_log_lock());
 
   /* seek to the requested position, to start the requested dump */
-  if (start_pos != BIN_LOG_HEADER_SIZE)
+  if (!opt_binlog_engine_hton &&
+      start_pos != BIN_LOG_HEADER_SIZE)
   {
     my_b_seek(log, start_pos);
     linfo->pos= start_pos;
   }
 
+  /* Counter used by can_purge_log() */
+  sending_new_binlog_file++;
   while (!should_stop(info))
   {
-    /**
-     * get end pos of current log file, this function
-     * will wait if there is nothing available
-     */
-    my_off_t end_pos= get_binlog_end_pos(info, log, linfo);
-    if (end_pos <= 1)
+    if (opt_binlog_engine_hton)
     {
-      /** end of file or error */
-      return (int)end_pos;
+      info->dirlen= 0;
+      if (send_engine_events(info, linfo))
+        return 1;
     }
-    info->dirlen= dirname_length(info->log_file_name);
-    /**
-     * send events from current position up to end_pos
-     */
-    if (send_events(info, log, linfo, end_pos))
-      return 1;
+    else
+    {
+      /**
+       * get end pos of current log file, this function
+       * will wait if there is nothing available
+       */
+      my_off_t end_pos= get_binlog_end_pos(info, log, linfo);
+      if (end_pos <= 1)
+      {
+        /** end of file or error */
+        return (int)end_pos;
+      }
+      info->dirlen= dirname_length(info->log_file_name);
+      /**
+       * send events from current position up to end_pos
+       */
+      if (send_events(info, log, linfo, end_pos))
+        return 1;
+    }
   }
 
   return 1;
@@ -2829,6 +3751,7 @@ void mysql_binlog_send(THD* thd, char* log_ident, my_off_t pos,
                        ushort flags)
 {
   LOG_INFO linfo;
+  ulong ev_offset;
 
   IO_CACHE log;
   File file = -1;
@@ -2837,6 +3760,7 @@ void mysql_binlog_send(THD* thd, char* log_ident, my_off_t pos,
   binlog_send_info infoobj(thd, packet, flags, linfo.log_file_name);
   binlog_send_info *info= &infoobj;
   bool has_transmit_started= false;
+  bool start_use_binlog= false;
 
   int old_max_allowed_packet= thd->variables.max_allowed_packet;
   thd->variables.max_allowed_packet= MAX_MAX_ALLOWED_PACKET;
@@ -2846,17 +3770,26 @@ void mysql_binlog_send(THD* thd, char* log_ident, my_off_t pos,
 
   bzero((char*) &log,sizeof(log));
 
+  if (mysql_bin_log.start_use_binlog(thd))
+  {
+    info->errmsg= "Binlog dump terminated by user kill";
+    info->error= ER_CONNECTION_KILLED;
+    goto err;
+  }
+  start_use_binlog= true;
+
+  /* Check if the dump thread is created by a slave with semisync enabled. */
+  thd->semi_sync_slave = is_semi_sync_slave();
+
   if (init_binlog_sender(info, &linfo, log_ident, &pos))
     goto err;
 
   has_transmit_started= true;
 
-  /* Check if the dump thread is created by a slave with semisync enabled. */
-  thd->semi_sync_slave = is_semi_sync_slave();
-
   DBUG_ASSERT(pos == linfo.pos);
 
-  if (repl_semisync_master.dump_start(thd, linfo.log_file_name, linfo.pos))
+  if (repl_semisync_master->dump_start(thd, linfo.log_file_name, linfo.pos,
+                                       &info->gtid_state))
   {
     info->errmsg= "Failed to run hook 'transmit_start'";
     info->error= ER_UNKNOWN_ERROR;
@@ -2882,56 +3815,77 @@ void mysql_binlog_send(THD* thd, char* log_ident, my_off_t pos,
 
   while (!should_stop(info))
   {
-    /*
-      Tell the client about the log name with a fake Rotate event;
-      this is needed even if we also send a Format_description_log_event
-      just after, because that event does not contain the binlog's name.
-      Note that as this Rotate event is sent before
-      Format_description_log_event, the slave cannot have any info to
-      understand this event's format, so the header len of
-      Rotate_log_event is FROZEN (so in 5.0 it will have a header shorter
-      than other events except FORMAT_DESCRIPTION_EVENT).
-      Before 4.0.14 we called fake_rotate_event below only if (pos ==
-      BIN_LOG_HEADER_SIZE), because if this is false then the slave
-      already knows the binlog's name.
-      Since, we always call fake_rotate_event; if the slave already knew
-      the log's name (ex: CHANGE MASTER TO MASTER_LOG_FILE=...) this is
-      useless but does not harm much. It is nice for 3.23 (>=.58) slaves
-      which test Rotate events to see if the master is 4.0 (then they
-      choose to stop because they can't replicate 4.0); by always calling
-      fake_rotate_event we are sure that 3.23.58 and newer will detect the
-      problem as soon as replication starts (BUG#198).
-      Always calling fake_rotate_event makes sending of normal
-      (=from-binlog) Rotate events a priori unneeded, but it is not so
-      simple: the 2 Rotate events are not equivalent, the normal one is
-      before the Stop event, the fake one is after. If we don't send the
-      normal one, then the Stop event will be interpreted (by existing 4.0
-      slaves) as "the master stopped", which is wrong. So for safety,
-      given that we want minimum modification of 4.0, we send the normal
-      and fake Rotates.
-    */
-    if (fake_rotate_event(info, pos, &info->errmsg, info->current_checksum_alg))
+    if (opt_binlog_engine_hton) {
+      /* Build a legacy Format_description event for slave. */
+      if (!(info->fdev= new Format_description_log_event
+            (4, 0, BINLOG_CHECKSUM_ALG_OFF)))
+      {
+        info->errmsg= "Out of memory initializing format_description event";
+        info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
+        goto err;
+      }
+      if (reset_transmit_packet(info, info->flags, &ev_offset, &info->errmsg) ||
+          fake_format_description_event(info, info->fdev, &info->errmsg,
+                                        (uint32_t)pos))
+      {
+        info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
+        goto err;
+      }
+    }
+    else /* !opt_binlog_engine_hton */
     {
       /*
-        This error code is not perfect, as fake_rotate_event() does not
-        read anything from the binlog; if it fails it's because of an
-        error in my_net_write(), fortunately it will say so in errmsg.
+        Tell the client about the log name with a fake Rotate event;
+        this is needed even if we also send a Format_description_log_event
+        just after, because that event does not contain the binlog's name.
+        Note that as this Rotate event is sent before
+        Format_description_log_event, the slave cannot have any info to
+        understand this event's format, so the header len of
+        Rotate_log_event is FROZEN (so in 5.0 it will have a header shorter
+        than other events except FORMAT_DESCRIPTION_EVENT).
+        Before 4.0.14 we called fake_rotate_event below only if (pos ==
+        BIN_LOG_HEADER_SIZE), because if this is false then the slave
+        already knows the binlog's name.
+        Since, we always call fake_rotate_event; if the slave already knew
+        the log's name (ex: CHANGE MASTER TO MASTER_LOG_FILE=...) this is
+        useless but does not harm much. It is nice for 3.23 (>=.58) slaves
+        which test Rotate events to see if the master is 4.0 (then they
+        choose to stop because they can't replicate 4.0); by always calling
+        fake_rotate_event we are sure that 3.23.58 and newer will detect the
+        problem as soon as replication starts (BUG#198).
+        Always calling fake_rotate_event makes sending of normal
+        (=from-binlog) Rotate events a priori unneeded, but it is not so
+        simple: the 2 Rotate events are not equivalent, the normal one is
+        before the Stop event, the fake one is after. If we don't send the
+        normal one, then the Stop event will be interpreted (by existing 4.0
+        slaves) as "the master stopped", which is wrong. So for safety,
+        given that we want minimum modification of 4.0, we send the normal
+        and fake Rotates.
       */
-      info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
-      goto err;
-    }
+      if (fake_rotate_event(info, pos, &info->errmsg, info->current_checksum_alg))
+      {
+        /*
+          This error code is not perfect, as fake_rotate_event() does not
+          read anything from the binlog; if it fails it's because of an
+          error in my_net_write(), fortunately it will say so in errmsg.
+        */
+        info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
+        goto err;
+      }
 
-    if ((file=open_binlog(&log, linfo.log_file_name, &info->errmsg)) < 0)
-    {
-      info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
-      goto err;
-    }
+      if ((file=open_binlog(&log, linfo.log_file_name, &info->errmsg)) < 0)
+      {
+        info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
+        goto err;
+      }
 
-    if (send_format_descriptor_event(info, &log, &linfo, pos))
-    {
-      info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
-      goto err;
-    }
+      if (send_format_descriptor_event(info, &log, &linfo, pos))
+      {
+        info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
+        goto err;
+      }
+
+    }  /* !opt_binlog_engine_hton */
 
     /*
       We want to corrupt the first event that will be sent to the slave.
@@ -2953,6 +3907,34 @@ void mysql_binlog_send(THD* thd, char* log_ident, my_off_t pos,
     */
     if (info->until_gtid_state && info->until_gtid_state->count() == 0)
       info->gtid_until_group= GTID_UNTIL_STOP_AFTER_STANDALONE;
+
+    if (info->using_gtid_state && pos > BIN_LOG_HEADER_SIZE &&
+        ( info->gtid_state.is_pos_reached() ||
+          info->gtid_until_group == GTID_UNTIL_STOP_AFTER_STANDALONE ) )
+    {
+      /*
+        We are starting a GTID connect from a point not at the start of the
+        binlog file (from a GTID index lookup). Send a fake GTID_LIST event
+        in place of the real GTID_LIST that would normally be sent from the
+        start of the binlog file.
+
+        If we already reached the gtid UNTIL position, then set the
+        FLAG_UNTIL_REACHED in the GTID_LIST event and stop immediately.
+      */
+      uint32 flag= 0;
+      if (info->gtid_until_group == GTID_UNTIL_STOP_AFTER_STANDALONE)
+      {
+        flag= Gtid_list_log_event::FLAG_UNTIL_REACHED;
+        info->should_stop= true;
+      }
+      Gtid_list_log_event glev(&info->until_binlog_state, flag);
+      if (reset_transmit_packet(info, info->flags, &ev_offset, &info->errmsg) ||
+          fake_gtid_list_event(info, &glev, &info->errmsg, (int32)pos))
+      {
+        info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
+        goto err;
+      }
+    }
 
     THD_STAGE_INFO(thd, stage_sending_binlog_event_to_slave);
     if (send_one_binlog_file(info, &log, &linfo, pos))
@@ -2992,7 +3974,7 @@ err:
   THD_STAGE_INFO(thd, stage_waiting_to_finalize_termination);
   if (has_transmit_started)
   {
-    repl_semisync_master.dump_end(thd);
+    repl_semisync_master->dump_end(thd);
   }
 
   if (info->thd->killed == KILL_SLAVE_SAME_ID)
@@ -3002,8 +3984,7 @@ err:
       ER_ABORTING_CONNECTION.
     */
     info->errmsg=
-      "A slave with the same server_uuid/server_id is already "
-      "connected";
+      "A slave with the same server_id is already connected";
     info->error= ER_SLAVE_SAME_ID;
   }
 
@@ -3017,6 +3998,9 @@ err:
   thd->reset_current_linfo();
   thd->variables.max_allowed_packet= old_max_allowed_packet;
   delete info->fdev;
+
+  if (start_use_binlog)
+    mysql_bin_log.end_use_binlog(thd);
 
   if (likely(info->error == 0))
   {
@@ -3156,7 +4140,7 @@ int start_slave(THD* thd , Master_info* mi,  bool net_report)
       slave_errno= ER_BAD_SLAVE_UNTIL_COND;
       goto err;
     }
-    if (mi->using_gtid == Master_info::USE_GTID_NO)
+    if (!mi->is_gtid_supported())
     {
       slave_errno= ER_UNTIL_REQUIRES_USING_GTID;
       goto err;
@@ -3166,7 +4150,7 @@ int start_slave(THD* thd , Master_info* mi,  bool net_report)
   /*
     Below we will start all stopped threads.  But if the user wants to
     start only one thread, do as if the other thread was running (as we
-    don't wan't to touch the other thread), so set the bit to 0 for the
+    don't want to touch the other thread), so set the bit to 0 for the
     other thread
   */
   if (thd->lex->slave_thd_opt)
@@ -3221,6 +4205,7 @@ int start_slave(THD* thd , Master_info* mi,  bool net_report)
             goto err;
           }
           mi->rli.until_condition= Relay_log_info::UNTIL_GTID;
+          mi->rli.is_until_before_gtids= thd->lex->mi.is_until_before_gtids;
         }
         else
           mi->rli.clear_until_condition();
@@ -3336,7 +4321,7 @@ int stop_slave(THD* thd, Master_info* mi, bool net_report )
   /*
     Below we will stop all running threads.
     But if the user wants to stop only one thread, do as if the other thread
-    was stopped (as we don't wan't to touch the other thread), so set the
+    was stopped (as we don't want to touch the other thread), so set the
     bit to 0 for the other thread
   */
   if (thd->lex->slave_thd_opt)
@@ -3430,6 +4415,10 @@ int reset_slave(THD *thd, Master_info* mi)
   mi->rli.clear_until_condition();
   mi->rli.clear_sql_delay();
   mi->rli.slave_skip_counter= 0;
+  mi->connects_tried= 0;
+  mi->rli.newest_master_timestamp= 0;
+  mi->rli.slave_timestamp= 0;
+  mi->master_use_gtid.reset_to_user_value();
 
   // close master_info_file, relay_log_info_file, set mi->inited=rli->inited=0
   end_master_info(mi);
@@ -3629,7 +4618,7 @@ bool change_master(THD* thd, Master_info* mi, bool *master_info_added)
   char saved_host[HOSTNAME_LENGTH + 1];
   uint saved_port;
   char saved_log_name[FN_REFLEN];
-  Master_info::enum_using_gtid saved_using_gtid;
+  enum_master_use_gtid saved_using_gtid;
   char master_info_file_tmp[FN_REFLEN];
   char relay_log_info_file_tmp[FN_REFLEN];
   my_off_t saved_log_pos;
@@ -3734,7 +4723,7 @@ bool change_master(THD* thd, Master_info* mi, bool *master_info_added)
   saved_port= mi->port;
   strmake_buf(saved_log_name, mi->master_log_name);
   saved_log_pos= mi->master_log_pos;
-  saved_using_gtid= mi->using_gtid;
+  saved_using_gtid= mi->using_gtid();
 
   /*
     If the user specified host or port without binlog or position,
@@ -3769,14 +4758,30 @@ bool change_master(THD* thd, Master_info* mi, bool *master_info_added)
 
   if (lex_mi->port)
     mi->port = lex_mi->port;
-  if (lex_mi->connect_retry)
-    mi->connect_retry = lex_mi->connect_retry;
-  if (lex_mi->heartbeat_opt != LEX_MASTER_INFO::LEX_MI_UNCHANGED)
-    mi->heartbeat_period = lex_mi->heartbeat_period;
-  else
-    mi->heartbeat_period= (float) MY_MIN(SLAVE_MAX_HEARTBEAT_PERIOD,
-                                      (slave_net_timeout/2.0));
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_CONNECT_RETRY)
+    mi->master_connect_retry= lex_mi->connect_retry;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_CONNECT_RETRY)
+    mi->master_connect_retry.set_default();
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_RETRY_COUNT)
+  {
+    mi->master_retry_count= lex_mi->retry_count;
+    /* Reset the counter in case `connects_tried > master_retry_count`. */
+    mi->connects_tried= 0;
+  }
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_RETRY_COUNT)
+  {
+    mi->master_retry_count.set_default();
+    mi->connects_tried= 0;
+  }
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_HEARTBEAT_PERIOD)
+    mi->master_heartbeat_period= lex_mi->heartbeat_period;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_HEARTBEAT_PERIOD)
+    mi->master_heartbeat_period.set_default();
   mi->received_heartbeats= 0; // counter lives until master is CHANGEd
+  mi->reset_master_server_id();
 
   /*
     Reset the last time server_id list if the current CHANGE MASTER
@@ -3802,35 +4807,57 @@ bool change_master(THD* thd, Master_info* mi, bool *master_info_added)
                              &mi->ignore_server_ids);
   }
 
-  if (lex_mi->ssl != LEX_MASTER_INFO::LEX_MI_UNCHANGED)
-    mi->ssl= (lex_mi->ssl == LEX_MASTER_INFO::LEX_MI_ENABLE);
+  if (lex_mi->mi_used_options & MI_USED_OPTION_SSL)
+    mi->master_ssl= lex_mi->ssl;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_SSL)
+    mi->master_ssl.set_default();
 
   if (lex_mi->sql_delay != -1)
     mi->rli.set_sql_delay(lex_mi->sql_delay);
 
-  if (lex_mi->ssl_verify_server_cert != LEX_MASTER_INFO::LEX_MI_UNCHANGED)
-    mi->ssl_verify_server_cert=
-      (lex_mi->ssl_verify_server_cert == LEX_MASTER_INFO::LEX_MI_ENABLE);
+  if (lex_mi->mi_used_options & MI_USED_OPTION_SSL_VERIFY_SERVER_CERT)
+    mi->master_ssl_verify_server_cert= lex_mi->ssl_verify_server_cert;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_SSL_VERIFY_SERVER_CERT)
+    mi->master_ssl_verify_server_cert.set_default();
 
-  if (lex_mi->ssl_ca)
-    strmake_buf(mi->ssl_ca, lex_mi->ssl_ca);
-  if (lex_mi->ssl_capath)
-    strmake_buf(mi->ssl_capath, lex_mi->ssl_capath);
-  if (lex_mi->ssl_cert)
-    strmake_buf(mi->ssl_cert, lex_mi->ssl_cert);
-  if (lex_mi->ssl_cipher)
-    strmake_buf(mi->ssl_cipher, lex_mi->ssl_cipher);
-  if (lex_mi->ssl_key)
-    strmake_buf(mi->ssl_key, lex_mi->ssl_key);
-  if (lex_mi->ssl_crl)
-    strmake_buf(mi->ssl_crl, lex_mi->ssl_crl);
-  if (lex_mi->ssl_crlpath)
-    strmake_buf(mi->ssl_crlpath, lex_mi->ssl_crlpath);
+  if (lex_mi->mi_used_options & MI_USED_OPTION_SSL_CA)
+    mi->master_ssl_ca= lex_mi->ssl_ca;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_SSL_CA)
+    mi->master_ssl_ca.set_default();
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_SSL_CAPATH)
+    mi->master_ssl_capath= lex_mi->ssl_capath;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_SSL_CAPATH)
+    mi->master_ssl_capath.set_default();
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_SSL_CERT)
+    mi->master_ssl_cert= lex_mi->ssl_cert;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_SSL_CERT)
+    mi->master_ssl_cert.set_default();
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_SSL_CIPHER)
+    mi->master_ssl_cipher= lex_mi->ssl_cipher;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_SSL_CIPHER)
+    mi->master_ssl_cipher.set_default();
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_SSL_KEY)
+    mi->master_ssl_key= lex_mi->ssl_key;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_SSL_KEY)
+    mi->master_ssl_key.set_default();
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_SSL_CRL)
+    mi->master_ssl_crl= lex_mi->ssl_crl;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_SSL_CRL)
+    mi->master_ssl_crl.set_default();
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_SSL_CRLPATH)
+    mi->master_ssl_crlpath= lex_mi->ssl_crlpath;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_SSL_CRLPATH)
+    mi->master_ssl_crlpath.set_default();
 
 #ifndef HAVE_OPENSSL
-  if (lex_mi->ssl || lex_mi->ssl_ca || lex_mi->ssl_capath ||
-      lex_mi->ssl_cert || lex_mi->ssl_cipher || lex_mi->ssl_key ||
-      lex_mi->ssl_verify_server_cert || lex_mi->ssl_crl || lex_mi->ssl_crlpath)
+  if ((lex_mi->mi_used_options | lex_mi->mi_used_default) &
+      MI_USED_OPTION_ANY_SSL)
     push_warning(thd, Sql_condition::WARN_LEVEL_NOTE,
                  ER_SLAVE_IGNORED_SSL_PARAMS,
                  ER_THD(thd, ER_SLAVE_IGNORED_SSL_PARAMS));
@@ -3851,14 +4878,53 @@ bool change_master(THD* thd, Master_info* mi, bool *master_info_added)
     mi->rli.group_relay_log_pos= mi->rli.event_relay_log_pos= lex_mi->relay_log_pos;
   }
 
-  if (lex_mi->use_gtid_opt == LEX_MASTER_INFO::LEX_GTID_SLAVE_POS)
-    mi->using_gtid= Master_info::USE_GTID_SLAVE_POS;
-  else if (lex_mi->use_gtid_opt == LEX_MASTER_INFO::LEX_GTID_CURRENT_POS)
-    mi->using_gtid= Master_info::USE_GTID_CURRENT_POS;
-  else if (lex_mi->use_gtid_opt == LEX_MASTER_INFO::LEX_GTID_NO ||
-           lex_mi->log_file_name || lex_mi->pos ||
+  if (lex_mi->mi_used_options & MI_USED_OPTION_USE_GTID)
+    mi->master_use_gtid.set_user_value(lex_mi->use_gtid);
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_USE_GTID)
+    mi->master_use_gtid.set_default();
+  else if (lex_mi->log_file_name || lex_mi->pos ||
            lex_mi->relay_log_name || lex_mi->relay_log_pos)
-    mi->using_gtid= Master_info::USE_GTID_NO;
+  {
+    if (mi->is_gtid_supported())
+    {
+      push_warning_printf(
+          thd, Sql_condition::WARN_LEVEL_NOTE, WARN_OPTION_CHANGING,
+          ER_THD(thd, WARN_OPTION_CHANGING), "CHANGE MASTER TO", "Using_Gtid",
+          mi->using_gtid_astext(mi->using_gtid()),
+          mi->using_gtid_astext(Master_info::USE_GTID_NO));
+      /*
+        As the user has not told us to use_gtid, but is using log
+        positions, let us threat this as if the user would have
+        specified USE_GTID_NO.  This is needed to ensure that RESET
+        SLAVE or automatic reconnect will not convert to using GTID.
+      */
+      mi->master_use_gtid.set_user_value(Master_info::USE_GTID_NO);
+    }
+  }
+
+  /*
+    Warn about ignored options if there are GTID/log coordinate option
+    conflicts
+  */
+  if (mi->is_gtid_supported())
+  {
+    if (lex_mi->log_file_name)
+      push_warning_printf(thd, Sql_condition::WARN_LEVEL_NOTE,
+                          WARN_OPTION_IGNORED,
+                          ER_THD(thd, WARN_OPTION_IGNORED), "MASTER_LOG_FILE");
+    if (lex_mi->pos)
+      push_warning_printf(thd, Sql_condition::WARN_LEVEL_NOTE,
+                          WARN_OPTION_IGNORED,
+                          ER_THD(thd, WARN_OPTION_IGNORED), "MASTER_LOG_POS");
+    if (lex_mi->relay_log_name)
+      push_warning_printf(thd, Sql_condition::WARN_LEVEL_NOTE,
+                          WARN_OPTION_IGNORED,
+                          ER_THD(thd, WARN_OPTION_IGNORED), "RELAY_LOG_FILE");
+    if (lex_mi->relay_log_pos)
+      push_warning_printf(thd, Sql_condition::WARN_LEVEL_NOTE,
+                          WARN_OPTION_IGNORED,
+                          ER_THD(thd, WARN_OPTION_IGNORED), "RELAY_LOG_POS");
+  }
 
   do_ids= ((lex_mi->repl_do_domain_ids_opt ==
             LEX_MASTER_INFO::LEX_MI_ENABLE) ?
@@ -3867,12 +4933,12 @@ bool change_master(THD* thd, Master_info* mi, bool *master_info_added)
   ignore_ids= ((lex_mi->repl_ignore_domain_ids_opt ==
                 LEX_MASTER_INFO::LEX_MI_ENABLE) ?
                &lex_mi->repl_ignore_domain_ids : NULL);
-
   /*
-    Note: mi->using_gtid stores the previous state in case no MASTER_USE_GTID
-    is specified.
+    Note: mi->master_use_gtid stores the previous state in case no
+    MASTER_USE_GTID is specified.
   */
-  if (mi->domain_id_filter.update_ids(do_ids, ignore_ids, mi->using_gtid))
+  if (mi->domain_id_filter.update_ids(do_ids, ignore_ids,
+                                      mi->is_gtid_supported()))
   {
     my_error(ER_MASTER_INFO, MYF(0),
              (int) lex_mi->connection_name.length,
@@ -3909,6 +4975,40 @@ bool change_master(THD* thd, Master_info* mi, bool *master_info_added)
      mi->master_log_pos = MY_MAX(BIN_LOG_HEADER_SIZE,
 			      mi->rli.group_master_log_pos);
      strmake_buf(mi->master_log_name, mi->rli.group_master_log_name);
+  }
+
+  /*
+    MASTER_DEMOTE_TO_SLAVE is set. Merge gtid_binlog_pos into gtid_slave_pos.
+  */
+  if (lex_mi->is_demotion_opt)
+  {
+    String new_gtid_state;
+
+    if (mi->using_gtid() != Master_info::USE_GTID_SLAVE_POS)
+    {
+      my_error(ER_CM_OPTION_MISSING_REQUIREMENT, MYF(0),
+               "MASTER_DEMOTE_TO_SLAVE", "TRUE", "Using_Gtid=Slave_Pos");
+      ret= TRUE;
+      goto err;
+    }
+
+    if (!mysql_bin_log.is_open())
+    {
+      my_error(ER_NO_BINARY_LOGGING, MYF(0));
+      ret= TRUE;
+      goto err;
+    }
+
+    if ((ret= rpl_append_gtid_state(&new_gtid_state, true)))
+      goto err;
+
+    if (rpl_global_gtid_slave_state->load(
+            thd, new_gtid_state.ptr(), new_gtid_state.length(), true, true))
+    {
+      my_error(ER_FAILED_GTID_STATE_INIT, MYF(0));
+      ret= TRUE;
+      goto err;
+    }
   }
 
   /*
@@ -3949,7 +5049,7 @@ bool change_master(THD* thd, Master_info* mi, bool *master_info_added)
     }
   }
   /*
-    Coordinates in rli were spoilt by the 'if (need_relay_log_purge)' block,
+    Coordinates in rli were spoiled by the 'if (need_relay_log_purge)' block,
     so restore them to good values. If we left them to ''/0, that would work;
     but that would fail in the case of 2 successive CHANGE MASTER (without a
     START SLAVE in between): because first one would set the coords in mi to
@@ -3979,11 +5079,10 @@ bool change_master(THD* thd, Master_info* mi, bool *master_info_added)
     "master_log_pos='%ld'.", saved_host, saved_port, saved_log_name,
     (ulong) saved_log_pos, mi->host, mi->port, mi->master_log_name,
     (ulong) mi->master_log_pos);
-  if (saved_using_gtid != Master_info::USE_GTID_NO ||
-      mi->using_gtid != Master_info::USE_GTID_NO)
+  if (saved_using_gtid != Master_info::USE_GTID_NO || mi->is_gtid_supported())
     sql_print_information("Previous Using_Gtid=%s. New Using_Gtid=%s",
                           mi->using_gtid_astext(saved_using_gtid),
-                          mi->using_gtid_astext(mi->using_gtid));
+                          mi->using_gtid_astext(mi->using_gtid()));
 
   /*
     If we don't write new coordinates to disk now, then old will remain in
@@ -4046,14 +5145,122 @@ int reset_master(THD* thd, rpl_gtid *init_state, uint32 init_state_len,
   }
 #endif /* WITH_WSREP */
   bool ret= 0;
+
+  MDL_ticket *ticket;
+  if (!(ticket= thd->mdl_context.MDL_ACQUIRE_LOCK(
+          MDL_key::BACKUP, "", "", MDL_BACKUP_START,
+          MDL_EXPLICIT, thd->variables.lock_wait_timeout)))
+    return 1;
+
   /* Temporarily disable master semisync before resetting master. */
-  repl_semisync_master.before_reset_master();
+  repl_semisync_master->before_reset_master();
   ret= mysql_bin_log.reset_logs(thd, 1, init_state, init_state_len,
                                 next_log_number);
-  repl_semisync_master.after_reset_master();
+  repl_semisync_master->after_reset_master();
+
+  thd->mdl_context.release_lock(ticket);
+
   DBUG_EXECUTE_IF("crash_after_reset_master", DBUG_SUICIDE(););
 
   return ret;
+}
+
+
+/* Version of mysql_show_binlog_events() for --binlog-storage-engine. */
+static bool
+show_engine_binlog_events(THD* thd, Protocol *protocol, LEX_MASTER_INFO *lex_mi)
+{
+  bool err= false;
+
+  DBUG_ASSERT(opt_binlog_engine_hton);
+  DBUG_ASSERT(thd->lex->sql_command == SQLCOM_SHOW_BINLOG_EVENTS);
+  handler_binlog_reader *reader=
+    (*opt_binlog_engine_hton->get_binlog_reader)(false);
+  if (!reader)
+  {
+    my_error(ER_OUT_OF_RESOURCES, MYF(0));
+    return true;
+  }
+
+  ulonglong pos= lex_mi->pos;
+  /*
+    The positions "0" and "4" are unfortunately traditionally used
+    interchangeably to mean "the start of the binlog". Thus, we might here
+    easily see a starting position of "4", which is probably not valid in
+    the engine, but which really means "start of the file".
+
+    So here we have this ugly hack where "4" means the same as "0". Well,
+    use of offsets is discourated anyway in the new binlog (in favour of
+    GTID), and "4" is not going to be a valid position most likely, or if
+    it is, "0" will be equivalent (at least it is so for the InnoDB binlog
+    implementation.
+  */
+  if (pos == 4)
+    pos= 0;
+  if (reader->init_legacy_pos(thd, lex_mi->log_file_name, pos))
+  {
+    err= true;
+    goto end;
+  }
+  /* The engine reader will stop at the end of the requested file. */
+  reader->enable_single_file();
+
+  {
+    SELECT_LEX_UNIT *unit= &thd->lex->unit;
+    unit->set_limit(thd->lex->current_select);
+    uint64_t file_no= reader->cur_file_no;
+    ha_rows limit= unit->lim.get_select_limit();
+    String packet;
+    Format_description_log_event fd(4);
+    char name_buf[FN_REFLEN];
+    opt_binlog_engine_hton->get_filename(name_buf, file_no);
+
+    for (ha_rows event_count= 0; event_count < limit; ++event_count)
+    {
+      packet.length(0);
+      int reader_error= reader->read_log_event(&packet, 0,
+            thd->variables.max_allowed_packet + MAX_LOG_EVENT_HEADER);
+      if (reader_error)
+      {
+        if (reader_error != LOG_READ_EOF)
+        {
+          my_error(ER_ERROR_WHEN_EXECUTING_COMMAND, MYF(0),
+                   "SHOW BINLOG EVENTS", "error reading event data");
+          err= true;
+        }
+        break;
+      }
+
+      if (unit->lim.check_offset(event_count))
+        continue;
+      const char *errmsg;
+      Log_event *ev= Log_event::read_log_event((const uchar *)packet.ptr(),
+                                               (uint)packet.length(),
+                                               &errmsg, &fd, false, false);
+      if (!ev)
+      {
+        my_error(ER_ERROR_WHEN_EXECUTING_COMMAND, MYF(0),
+                 "SHOW BINLOG EVENTS", errmsg);
+        err= true;
+        break;
+      }
+      int send_err= ev->net_send(protocol, name_buf, 0);
+      delete ev;
+      if (send_err)
+      {
+        my_error(ER_ERROR_WHEN_EXECUTING_COMMAND, MYF(0),
+                 "SHOW BINLOG EVENTS", "Net error");
+        err= true;
+        break;
+      }
+    }
+  }
+
+end:
+  if (!err)
+    my_eof(thd);
+  delete reader;
+  return err;
 }
 
 
@@ -4085,7 +5292,7 @@ bool mysql_show_binlog_events(THD* thd)
   Master_info *mi= 0;
   LOG_INFO linfo;
   LEX_MASTER_INFO *lex_mi= &thd->lex->mi;
-  enum enum_binlog_checksum_alg checksum_alg;
+  enum_binlog_checksum_alg checksum_alg;
   my_off_t binlog_size;
   MY_STAT s;
 
@@ -4095,6 +5302,10 @@ bool mysql_show_binlog_events(THD* thd)
   if (protocol->send_result_set_metadata(&field_list,
                             Protocol::SEND_NUM_ROWS | Protocol::SEND_EOF))
     DBUG_RETURN(TRUE);
+
+  if (opt_binlog_engine_hton &&
+      thd->lex->sql_command == SQLCOM_SHOW_BINLOG_EVENTS)
+    DBUG_RETURN(show_engine_binlog_events(thd, protocol, lex_mi));
 
   DBUG_ASSERT(thd->lex->sql_command == SQLCOM_SHOW_BINLOG_EVENTS ||
               thd->lex->sql_command == SQLCOM_SHOW_RELAYLOG_EVENTS);
@@ -4117,7 +5328,7 @@ bool mysql_show_binlog_events(THD* thd)
   }
 
   Format_description_log_event *description_event= new
-    Format_description_log_event(3); /* MySQL 4.0 by default */
+    Format_description_log_event(4);
 
   if (binary_log->is_open())
   {
@@ -4222,7 +5433,7 @@ bool mysql_show_binlog_events(THD* thd)
 
     if (lex_mi->pos > BIN_LOG_HEADER_SIZE)
     {
-      checksum_alg= description_event->checksum_alg;
+      checksum_alg= description_event->used_checksum_alg;
       /* Validate user given position using checksum */
       if (checksum_alg != BINLOG_CHECKSUM_ALG_OFF &&
           checksum_alg != BINLOG_CHECKSUM_ALG_UNDEF)
@@ -4363,6 +5574,9 @@ void show_binlog_info_get_fields(THD *thd, List<Item> *field_list)
   field_list->push_back(new (mem_root)
                         Item_empty_string(thd, "Binlog_Ignore_DB", 255),
                         mem_root);
+  field_list->push_back(new (mem_root)
+                        Item_empty_string(thd, "Gtid_Binlog_Pos", 255),
+                        mem_root);
 }
 
 
@@ -4391,14 +5605,34 @@ bool show_binlog_info(THD* thd)
   if (mysql_bin_log.is_open())
   {
     LOG_INFO li;
-    mysql_bin_log.get_current_log(&li);
-    size_t dir_len = dirname_length(li.log_file_name);
-    const char *base= li.log_file_name + dir_len;
+    char buf[FN_REFLEN];
+    const char *base;
+    uint64_t pos;
+    if (opt_binlog_engine_hton)
+    {
+      uint64_t file_no;
+      mysql_mutex_lock(mysql_bin_log.get_log_lock());
+      (*opt_binlog_engine_hton->binlog_status)(&file_no, &pos);
+      (*opt_binlog_engine_hton->get_filename)(buf, file_no);
+      mysql_mutex_unlock(mysql_bin_log.get_log_lock());
+      base= buf;
+    }
+    else
+    {
+      mysql_bin_log.get_current_log(&li);
+      pos= (uint64_t) li.pos;
+      size_t dir_len = dirname_length(li.log_file_name);
+      base= li.log_file_name + dir_len;
+    }
+    StringBuffer<128> str(system_charset_info);
+    (void) mysql_bin_log.append_state_pos(&str);
 
     protocol->store(base, strlen(base), &my_charset_bin);
-    protocol->store((ulonglong) li.pos);
+    protocol->store((ulonglong)pos);
     protocol->store(binlog_filter->get_do_db());
     protocol->store(binlog_filter->get_ignore_db());
+    protocol->store(&str);
+
     if (protocol->write())
       DBUG_RETURN(TRUE);
   }
@@ -4493,7 +5727,8 @@ retry:
     cur_link->name.str+=    dir_len;
     cur_link->name.length-= dir_len;
 
-    if (mysql_bin_log.get_reset_master_count() > expected_reset_masters)
+    if (!opt_binlog_engine_hton &&
+        mysql_bin_log.get_reset_master_count() > expected_reset_masters)
     {
       /*
         Reset master was called after we cached filenames.
@@ -4503,7 +5738,8 @@ retry:
       goto retry;
     }
 
-    if (!(strncmp(fname+dir_len, cur.log_file_name+cur_dir_len, length)))
+    if (!opt_binlog_engine_hton &&
+        !(strncmp(fname+dir_len, cur.log_file_name+cur_dir_len, length)))
       cur_link->size= cur.pos;  /* The active log, use the active position */
     else
     {
@@ -4542,7 +5778,7 @@ err:
 /**
    Load data's io cache specific hook to be executed
    before a chunk of data is being read into the cache's buffer
-   The fuction instantianates and writes into the binlog
+   The function instantiates and writes into the binlog
    replication events along LOAD DATA processing.
    
    @param file  pointer to io-cache
@@ -4749,7 +5985,7 @@ rpl_gtid_pos_check(THD *thd, char *str, size_t len)
     if (mysql_bin_log.get_most_recent_gtid_list(&binlog_gtid_list,
                                                 &num_binlog_gtids))
     {
-      my_error(ER_OUT_OF_RESOURCES, MYF(MY_WME));
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
       return true;
     }
     for (i= 0; i < num_binlog_gtids; ++i)
@@ -4824,6 +6060,8 @@ int compare_log_name(const char *log_1, const char *log_2) {
   int res= 1;
   const char *ext1_str= strrchr(log_1, '.');
   const char *ext2_str= strrchr(log_2, '.');
+  if (!ext1_str || !ext2_str)
+    return strcmp(log_1, log_2);
   char file_name_1[255], file_name_2[255];
   strmake(file_name_1, log_1, (ext1_str - log_1));
   strmake(file_name_2, log_2, (ext2_str - log_2));

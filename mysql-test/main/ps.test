@@ -2,6 +2,9 @@
 -- source include/have_log_bin.inc
 
 call mtr.add_suppression('Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT.'); 
+
+--source include/test_db_charset_latin1.inc
+
 #
 # SQL Syntax for Prepared Statements test
 #
@@ -238,7 +241,7 @@ drop table t1;
 #
 # Bug#5034 "prepared "select 1 into @arg15", second execute crashes
 # server".
-# Check that descendands of select_result can be reused in prepared 
+# Check that descendants of select_result can be reused in prepared
 # statements or are correctly created and deleted on each execute
 #
 
@@ -766,13 +769,13 @@ prepare stmt from "select @@time_zone";
 execute stmt;
 set @@time_zone:='Japan';
 execute stmt;
-prepare stmt from "select @@tx_isolation";
+prepare stmt from "select @@transaction_isolation";
 execute stmt;
 set transaction isolation level read committed;
 execute stmt;
 set transaction isolation level serializable;
 execute stmt;
-set @@tx_isolation=default;
+set @@transaction_isolation=default;
 execute stmt;
 deallocate prepare stmt;
 
@@ -2371,26 +2374,6 @@ select func_1(), func_1(), func_1() from dual;
 drop function func_1;
 drop procedure proc_1;
 prepare abc from "flush master";
-deallocate prepare abc;
-
-
-create procedure proc_1() flush des_key_file;
-call proc_1();
-call proc_1();
-call proc_1();
-delimiter |;
---error ER_STMT_NOT_ALLOWED_IN_SF_OR_TRG
-create function func_1() returns int begin flush des_key_file; return 1; end|
-create function func_1() returns int begin call proc_1(); return 1; end|
-delimiter ;|
---error ER_STMT_NOT_ALLOWED_IN_SF_OR_TRG
-select func_1(), func_1(), func_1() from dual;
-drop function func_1;
-drop procedure proc_1;
-prepare abc from "flush des_key_file";
-execute abc;
-execute abc;
-execute abc;
 deallocate prepare abc;
 
 
@@ -4055,6 +4038,10 @@ PREPARE stmt FROM 'SELECT CONCAT(?,?) FROM DUAL';
 EXECUTE stmt USING 'xxx', CONCAT('yyy','zzz');
 DEALLOCATE PREPARE stmt;
 
+PREPARE stmt FROM 'SELECT ?';
+EXECUTE stmt USING _latin1'a'=_latin2'a';
+DEALLOCATE PREPARE stmt;
+
 --echo #
 --echo # Testing disallowed expressions in USING
 --echo #
@@ -4077,7 +4064,11 @@ DROP FUNCTION f1;
 
 PREPARE stmt FROM 'SELECT ?';
 --error ER_CANT_AGGREGATE_2COLLATIONS
-EXECUTE stmt USING _latin1'a'=_latin2'a';
+EXECUTE stmt USING CONCAT(_latin1'a',_latin2'a');
+# latin7_general_ci has anomalies on the ASCII range
+--error ER_CANT_AGGREGATE_2COLLATIONS
+EXECUTE stmt USING _latin1'a'=_latin7'a';
+
 DEALLOCATE PREPARE stmt;
 
 PREPARE stmt FROM 'SELECT ?';
@@ -4203,6 +4194,8 @@ SET @a=10;
 EXECUTE IMMEDIATE 'SELECT ? AS a' USING @a;
 EXECUTE IMMEDIATE 'SELECT ? AS a' USING 20;
 
+EXECUTE IMMEDIATE 'SELECT ?' USING _latin1'a'=_latin2'a';
+
 
 --echo #
 --echo # Erroneous queries
@@ -4230,7 +4223,11 @@ EXECUTE IMMEDIATE 'EXECUTE stmt';
 EXECUTE IMMEDIATE 'DEALLOCATE PREPARE stmt';
 
 --error ER_CANT_AGGREGATE_2COLLATIONS
-EXECUTE IMMEDIATE 'SELECT ?' USING _latin1'a'=_latin2'a';
+EXECUTE IMMEDIATE 'SELECT ?' USING CONCAT(_latin1'a',_latin2'a');
+
+# latin7_general_ci has anomalies on the ASCII range
+--error ER_CANT_AGGREGATE_2COLLATIONS
+EXECUTE IMMEDIATE 'SELECT ?' USING _latin1'a'=_latin7'a';
 
 --error ER_OPERAND_COLUMNS
 EXECUTE IMMEDIATE 'SELECT ?' USING ROW(1,2);
@@ -4354,10 +4351,11 @@ SET @@max_sort_length=DEFAULT;
 
 
 --echo #
---echo # Similar to prepared EXECUTE, IMMEDIATE is not allowed in stored functions
+--echo # A function with EXECUTE IMMEDIATE can be used with restrictions:
+--echo # Usually it's not allowed (e.g. in SELECT list)
+--echo # But it's allowed as an assignment right hand
 --echo #
 DELIMITER $$;
---error ER_STMT_NOT_ALLOWED_IN_SF_OR_TRG
 CREATE FUNCTION f1() RETURNS INT
 BEGIN
   EXECUTE IMMEDIATE 'DO 1';
@@ -4365,6 +4363,19 @@ BEGIN
 END;
 $$
 DELIMITER ;$$
+--error ER_STMT_NOT_ALLOWED_IN_SF_OR_TRG
+SELECT f1();
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE a INT;
+  SET a=f1();
+END;
+$$
+DELIMITER ;$$
+CALL p1;
+DROP PROCEDURE p1;
+DROP FUNCTION f1;
 
 
 --echo #
@@ -4986,6 +4997,7 @@ CREATE TABLE t1 (c int);
 CREATE TABLE t2 (d int);
 
 --echo # EXPLAIN EXTENDED in regular way (not PS mode)
+--disable_replay testfile Need to preserve warnings
 EXPLAIN EXTENDED SELECT (SELECT 1 FROM t2 WHERE d = c) FROM t1;
 SHOW WARNINGS;
 
@@ -5444,9 +5456,7 @@ EXECUTE stmt;
 DEALLOCATE PREPARE stmt;
 DROP VIEW t1;
 
---echo #
 --echo # End of 10.4 tests
---echo #
 
 --echo #
 --echo # MDEV-35330: Assertion `marked_for_read()` failed in VSec9::VSec9 | Item_func_from_unixtime::get_date
@@ -5498,3 +5508,187 @@ SELECT * FROM t;
 
 DROP TABLE t;
 --echo # End of 10.6 tests
+
+--echo # Beginning of 10.11 test
+
+--echo #
+--echo # MDEV-30277: Assertion failure in Diagnostics_area::set_error_status
+--echo # / Reprepare_observer::report_error
+--echo #
+
+CREATE TABLE t (a INT);
+PREPARE stmt FROM " DELETE FROM t LIMIT ?";
+ALTER TABLE t FORCE;
+--error ER_INVALID_DEFAULT_PARAM
+EXECUTE stmt USING DEFAULT;
+
+DROP TABLE t;
+
+--echo # End of 10.11 test
+
+--echo #
+--echo # MDEV-34322: ASAN heap-buffer-overflow in Field::is_null / Item_param::assign_default or bogus ER_BAD_NULL_ERROR
+--echo #
+CREATE TABLE t1 (a INT NOT NULL DEFAULT '0', b INT);
+INSERT INTO t1 VALUES (1,11);
+CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SET @x = NULL;
+EXECUTE IMMEDIATE "UPDATE t1 SET a = ?" USING DEFAULT;
+# Cleanup
+DROP TABLE t1;
+
+CREATE TABLE t1 (a INT NOT NULL DEFAULT (30 + 100), b INT);
+INSERT INTO t1 VALUES (1,11);
+CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SET @x = NULL;
+EXECUTE IMMEDIATE "UPDATE t1 SET a = ?" USING DEFAULT;
+# Cleanup
+DROP TABLE t1;
+
+CREATE TABLE t1 (a INT NOT NULL DEFAULT (b + 100), b INT);
+INSERT INTO t1 VALUES (1,11);
+CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SET @x = NULL;
+EXECUTE IMMEDIATE "UPDATE t1 SET a = ?" USING DEFAULT;
+# Cleanup
+DROP TABLE t1;
+
+CREATE TABLE t1 (a INT NOT NULL DEFAULT (FLOOR(RAND()*100)), b INT);
+INSERT INTO t1 VALUES (1,11);
+CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SET @x = NULL;
+EXECUTE IMMEDIATE "UPDATE t1 SET a = ?" USING DEFAULT;
+# Cleanup
+DROP TABLE t1;
+
+--echo #
+--echo # MDEV-32694: ASAN errors in Binary_string::alloced_length / reset_stmt_params
+--echo #
+
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1), (2), (3), (4), (5), (6), (7);
+
+PREPARE stmt FROM 'BEGIN NOT ATOMIC SELECT * FROM t1 LIMIT ?; SELECT * FROM t1 LIMIT ?; END';
+--echo # Expected output is row (1) produced by the first query
+--echo # the rows (1), (2), (3) produced by the second one
+EXECUTE stmt USING 1, 3;
+ALTER TABLE t1 ADD COLUMN f INT;
+
+--echo # Because metadata of the table t1 has been changed,
+--echo # the second execution of the same prepared statement should result in
+--echo # re-compilation of the first statement enclosed in the BEGIN / END block
+--echo # and since different actual values are provided to positional parameters
+--echo # on the second execution, the exepected output is the row (1), (2), (3)
+--echo # produced by the first query and the rows (1), (2), (3), (4), (5)
+--echo # produced by the second one
+EXECUTE stmt USING 3, 5;
+
+# Cleanup
+DEALLOCATE PREPARE stmt;
+DROP TABLE t1;
+
+--echo # Check that the order of parameters preserved after re-compilation of a
+--echo # failed statement inside anonymous BEGIN / END block.
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1);
+PREPARE stmt FROM 'BEGIN NOT ATOMIC SELECT a, ?, ? FROM t1; END';
+--echo # Expected output is the row (1, 10, 20)
+EXECUTE stmt USING 10, 20;
+ALTER TABLE t1 ADD COLUMN b INT;
+--echo # Expected output is the row (1, 300, 400)
+EXECUTE stmt USING 300, 400;
+ALTER TABLE t1 DROP COLUMN b;
+--echo # Expected output is the row (1, 500, 700)
+EXECUTE stmt USING 500, 700;
+ALTER TABLE t1 ADD COLUMN b INT;
+--echo # Expected output is the row (1, 700, 900)
+EXECUTE stmt USING 700, 900;
+
+# Cleanup
+DEALLOCATE PREPARE stmt;
+DROP TABLE t1;
+
+--echo #
+--echo # MDEV-38620: Server crashes in setup_returning_fields upon 2nd
+--echo # execution of multi-table-styled DELETE from a view
+--echo #
+
+CREATE TABLE t (a INT);
+CREATE VIEW v AS SELECT * FROM t;
+PREPARE stmt FROM "DELETE v FROM v";
+EXECUTE stmt;
+EXECUTE stmt;
+ 
+DROP VIEW v;
+DROP TABLE t;
+
+--echo # End of 11.4 tests
+
+--echo #
+--echo # MDEV-25008 Delete query gets stuck on mariadb , same query works on MySQL 8.0.21
+--echo #
+
+create table t1 (a int, b int, primary key (a), key (b));
+insert into t1 values (1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(7,7),(8,8);
+CREATE TABLE t2 ( id INT(10) );
+insert into t2 values (1),(2);
+
+# calls select_lex->optimize_unflattened_subqueries(false) in the err label
+set @@optimizer_switch="index_merge=off";
+set sql_safe_updates=1;
+set @var1=1;
+set @var2=2;
+prepare stmt from 'update t1 set b=(SELECT 1 FROM t2 WHERE id = t1.a) where 1=? or b=2';
+--error ER_UPDATE_WITHOUT_KEY_IN_SAFE_MODE
+execute stmt using @var1;
+execute stmt using @var2;
+--error ER_UPDATE_WITHOUT_KEY_IN_SAFE_MODE
+delete from t1 where a=1 or b=2;
+drop table t1, t2;
+
+--echo # End of 11.7 tests
+
+--echo # Start of 11.8 tests
+
+--echo #
+--echo # MDEV-41246 "Illegal mix of collations" on the mysql.user view
+--echo # Parameters of prepared statements
+--echo #
+
+SET NAMES latin2 COLLATE latin2_general_ci;
+PREPARE stmt FROM 'SELECT _latin1''Y'' = ? AS r';
+SET @y='y', @n='N', @y_plus='Y+';
+EXECUTE stmt USING @y;
+EXECUTE stmt USING @n;
+EXECUTE stmt USING @y_plus;
+EXECUTE stmt USING 'y';
+EXECUTE stmt USING 'Y+';
+DEALLOCATE PREPARE stmt;
+
+PREPARE stmt FROM 'SELECT _latin1''Y+'' = ? AS r';
+EXECUTE stmt USING 'y';
+EXECUTE stmt USING 'Y+';
+DEALLOCATE PREPARE stmt;
+
+EXECUTE IMMEDIATE 'SELECT _latin1''Y'' = ? AS r' USING 'y';
+EXECUTE IMMEDIATE 'SELECT _latin1''Y'' = ? AS r' USING 'Y+';
+
+--echo # Parameters compared to a view column created under another charset
+SET NAMES latin1 COLLATE latin1_swedish_ci;
+CREATE VIEW v1 AS SELECT 'Y' AS c1 UNION SELECT 'N';
+SET NAMES latin2 COLLATE latin2_general_ci;
+PREPARE stmt FROM 'SELECT c1 FROM v1 WHERE c1=? ORDER BY c1';
+EXECUTE stmt USING @y;
+EXECUTE stmt USING @n;
+EXECUTE stmt USING @y_plus;
+EXECUTE stmt USING 'y';
+EXECUTE stmt USING 'x';
+DEALLOCATE PREPARE stmt;
+PREPARE stmt FROM 'SELECT c1 FROM v1 WHERE c1 IN (?,?) ORDER BY c1';
+EXECUTE stmt USING 'y', 'n';
+EXECUTE stmt USING 'y', 'Y+';
+DEALLOCATE PREPARE stmt;
+EXECUTE IMMEDIATE 'SELECT c1 FROM v1 WHERE c1=?' USING 'y';
+EXECUTE IMMEDIATE 'SELECT c1 FROM v1 WHERE c1=?' USING 'Y+';
+DROP VIEW v1;
+SET NAMES DEFAULT;
+
+--echo # End of 11.8 tests
+
+--source include/test_db_charset_restore.inc

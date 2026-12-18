@@ -1,26 +1,26 @@
 --- mysqldump-system.result
 +++ mysqldump-system,win.result
-@@ -463,9 +463,9 @@
+@@ -1875,9 +1875,9 @@
  Table	Checksum
  mysql.roles_mapping	2510045525
- mysql.time_zone_transition	3895294076
+ mysql.time_zone_transition	3719776009
 -mysql.plugin	1587119305
 +mysql.plugin	2184891911
- mysql.servers	4086772068
+ mysql.servers	3351805004
 -mysql.func	2140302938
 +mysql.func	2154697260
- mysql.innodb_table_stats	347867921
- mysql.table_stats	664320059
+ mysql.innodb_table_stats	1972297402
+ mysql.table_stats	1911089388
  # Opps....
-@@ -500,9 +500,9 @@
+@@ -1912,9 +1912,9 @@
  Table	Checksum
  mysql.roles_mapping	2510045525
- mysql.time_zone_transition	3895294076
+ mysql.time_zone_transition	3719776009
 -mysql.plugin	1587119305
 +mysql.plugin	2184891911
- mysql.servers	4086772068
+ mysql.servers	3351805004
 -mysql.func	2140302938
 +mysql.func	2154697260
- mysql.innodb_table_stats	347867921
- mysql.table_stats	664320059
+ mysql.innodb_table_stats	1972297402
+ mysql.table_stats	1911089388
  DROP FUNCTION IF EXISTS metaphon;

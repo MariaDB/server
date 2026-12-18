@@ -34,7 +34,7 @@ extern handlerton *sql_sequence_hton;
   The sequence data (SEQUENCE class) is stored in TABLE_SHARE->sequence
 
   TABLE RULES:
-      1. When table is created, one row is automaticlly inserted into
+      1. When table is created, one row is automatically inserted into
          the table. The table will always have one and only one row.
       2. Any inserts or updates to the table will be validated.
       3. Inserts will overwrite the original row.
@@ -151,14 +151,14 @@ public:
   int discard_or_import_tablespace(my_bool discard) override;
   bool auto_repair(int error) const override
   { return file->auto_repair(error); }
-  int repair(THD* thd, HA_CHECK_OPT* check_opt) override
-  { return file->repair(thd, check_opt); }
+  int repair(THD* thd, HA_CHECK_OPT* check_opt) override;
   bool check_and_repair(THD *thd) override
   { return file->check_and_repair(thd); }
   bool is_crashed() const override
   { return file->is_crashed(); }
-  void column_bitmaps_signal() override
-  { return file->column_bitmaps_signal(); }
+  void column_bitmaps_signal(bool mark_for_update) override
+  { return file->column_bitmaps_signal(mark_for_update); }
+  int check(THD* thd, HA_CHECK_OPT* check_opt) override;
 
   /* New methods */
   void register_original_handler(handler *file_arg)

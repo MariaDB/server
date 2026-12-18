@@ -46,7 +46,12 @@ enum lock_mode {
 			in an exclusive mode */
 	LOCK_NONE,	/* this is used elsewhere to note consistent read */
 	LOCK_NUM = LOCK_NONE, /* number of lock modes */
-	LOCK_NONE_UNSET = 7
+	LOCK_NONE_UNSET = 7,
+	/* Only in row_prebuilt_t::select_lock_type: a LOCK_X read whose
+	record locks are made redundant by a table-level LOCK_X
+	(innodb_table_lock_on_full_scan), so a covering index may be used.
+	Masking with LOCK_MODE_MASK yields LOCK_X. */
+	LOCK_X_BY_TABLE = LOCK_X | 8
 };
 
 /** A table lock */
@@ -225,6 +230,11 @@ struct ib_lock_t
 		return(type_mode & LOCK_INSERT_INTENTION);
 	}
 
+	bool is_predicate() const
+	{
+		return(type_mode & (LOCK_PREDICATE | LOCK_PRDT_PAGE));
+	}
+
 	bool is_table() const { return type_mode & LOCK_TABLE; }
 
 	enum lock_mode mode() const
@@ -232,9 +242,43 @@ struct ib_lock_t
 		return(static_cast<enum lock_mode>(type_mode & LOCK_MODE_MASK));
 	}
 
-        bool is_rec_granted_exclusive_not_gap() const
+        static bool is_rec_exclusive_not_gap(unsigned type_mode)
         {
+          ut_ad(!(type_mode & LOCK_TABLE));
           return (type_mode & (LOCK_MODE_MASK | LOCK_GAP)) == LOCK_X;
+        }
+
+        bool is_rec_exclusive_not_gap() const
+        {
+          return is_rec_exclusive_not_gap(type_mode);
+        }
+
+        bool is_waiting_not_gap() const
+        {
+          return (type_mode & (LOCK_WAIT | LOCK_GAP)) == LOCK_WAIT;
+        }
+
+        /** Checks if a lock can be bypassed.
+        @param has_s_lock_or_stronger if caller's transaction already holds
+                                      not gap and not insert intention S-lock
+                                      or stronger for the same heap_no as the
+                                      current lock
+        @return true if the lock can be bypassed, false otherwise */
+        bool can_be_bypassed(bool has_s_lock_or_stronger) const noexcept
+        {
+          ut_ad(!is_table());
+          /* We don't need to check supremum bit in the lock's bitmap here,
+          because the function is always called after checking for
+          bypass_mode, which already contains check for supremum. */
+          ut_ad(!is_insert_intention() || is_gap());
+          /* We don't need to check
+                  trx->lock.wait_trx == blocking_trx && mode() == LOCK_X
+          condition here because there can be the following case:
+                       S1 X2(waits for S1) S3(waits for X2),
+          bypassing X1 must not conflict with S3. */
+          /* Predicate locks do not participate in bypass mechanism. */
+          return has_s_lock_or_stronger && is_waiting_not_gap()
+                 && !is_predicate();
         }
 
 	/** Print the lock object into the given output stream.

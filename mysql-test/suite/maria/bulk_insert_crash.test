@@ -20,12 +20,12 @@ insert into t1 select seq,seq+100, seq+200 from seq_1_to_10;
 
 select sum(a),sum(b),sum(c) from t1;
 
-# Insert into t1 with batch insert where we get a rows replaced after
+# Insert into t1 with batch insert where we get rows replaced after
 # a few sucessful inserts
 
 SET GLOBAL debug_dbug="+d,crash_end_bulk_insert";
 
---error 2013
+--error 2013,2026
 REPLACE into t1 select seq+20,seq+95, seq + 300 from seq_1_to_10;
 
 # Wait until restarted

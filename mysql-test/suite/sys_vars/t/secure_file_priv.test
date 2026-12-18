@@ -6,7 +6,7 @@ CREATE TABLE t1 (c1 VARCHAR(50));
 INSERT INTO t1 VALUES ("one"),("two"),("three"),("four"),("five");
 SHOW VARIABLES LIKE 'secure_file_priv';
 
-# Atempt to create a file where we normally aren't allowed to create one.
+# Attempt to create a file where we normally aren't allowed to create one.
 #
 # Doing this in a portable manner is difficult but we should be able to
 # count on the directory hierarchy used. A step up from MYSQLTEST_VARDIR
@@ -18,11 +18,7 @@ SHOW VARIABLES LIKE 'secure_file_priv';
 # If we run tests with --parallel, it will be mysql-test/var
 # (because MYSQLTEST_VARDIR in this case is mysql-test/var/N).
 
---disable_cursor_protocol
---disable_ps2_protocol
 evalp SELECT * INTO OUTFILE '$MYSQLTEST_VARDIR/../bug50373.txt' FROM t1;
---enable_ps2_protocol
---enable_cursor_protocol
 DELETE FROM t1;
 evalp LOAD DATA INFILE '$MYSQLTEST_VARDIR/../bug50373.txt' INTO TABLE t1;
 SELECT * FROM t1;

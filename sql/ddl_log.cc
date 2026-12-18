@@ -28,6 +28,7 @@
 #include "strfunc.h"                            // strconvert
 #include "sql_show.h"                           // append_identifier()
 #include "sql_db.h"                             // drop_database_objects()
+#include "table_cache.h"                        // tdc_share_is_cached()
 #include <mysys_err.h>                          // EE_LINK
 
 
@@ -77,6 +78,8 @@
 #define DDL_LOG_MAGIC_LENGTH 4
 /* How many times to try to execute a ddl log entry that causes crashes */
 #define DDL_LOG_MAX_RETRY 3
+#define DDL_LOG_RETRY_MASK 0xFF
+#define DDL_LOG_RETRY_BITS 8
 
 uchar ddl_log_file_magic[]=
 { (uchar) 254, (uchar) 254, (uchar) 11, (uchar) 2 };
@@ -133,6 +136,13 @@ public:
   char   current_db[NAME_LEN];
   uint   execute_entry_pos;
   ulonglong xid;
+  void free()
+  {
+    drop_table.free();
+    drop_view.free();
+    query.free();
+    db.free();
+  }
 };
 
 static st_global_ddl_log global_ddl_log;
@@ -337,7 +347,7 @@ static bool write_ddl_log_file_entry(uint entry_pos)
 static bool update_phase(uint entry_pos, uchar phase)
 {
   DBUG_ENTER("update_phase");
-  DBUG_PRINT("enter", ("phase: %d", (int) phase));
+  DBUG_PRINT("ddl_log", ("pos: %u  phase: %u", entry_pos, (uint) phase));
 
   DBUG_RETURN(mysql_file_pwrite(global_ddl_log.file_id, &phase, 1,
                                 global_ddl_log.io_size * entry_pos +
@@ -370,6 +380,8 @@ static bool update_next_entry_pos(uint entry_pos, uint next_entry)
 {
   uchar buff[4];
   DBUG_ENTER("update_next_entry_pos");
+
+  DBUG_PRINT("ddl_log", ("pos: %u->%u", entry_pos, next_entry));
 
   int4store(buff, next_entry);
   DBUG_RETURN(mysql_file_pwrite(global_ddl_log.file_id, buff, sizeof(buff),
@@ -422,6 +434,7 @@ static bool disable_execute_entry(uint entry_pos)
 {
   uchar buff[1];
   DBUG_ENTER("disable_execute_entry");
+  DBUG_PRINT("ddl_log", ("pos: %u", entry_pos));
 
   buff[0]= DDL_LOG_IGNORE_ENTRY_CODE;
   DBUG_RETURN(mysql_file_pwrite(global_ddl_log.file_id, buff, sizeof(buff),
@@ -445,20 +458,20 @@ bool ddl_log_disable_execute_entry(DDL_LOG_MEMORY_ENTRY **active_entry)
 /*
   Check if an executive entry is active
 
-  @return 0  Entry is active
-  @return 1  Entry is not active
+  @return 1  Entry is active
+  @return 0  Entry is not active
 */
 
 static bool is_execute_entry_active(uint entry_pos)
 {
   uchar buff[1];
-  DBUG_ENTER("disable_execute_entry");
+  DBUG_ENTER("is_execute_entry_active");
 
   if (mysql_file_pread(global_ddl_log.file_id, buff, sizeof(buff),
                        global_ddl_log.io_size * entry_pos +
                        DDL_LOG_ENTRY_TYPE_POS,
                        MYF(MY_WME | MY_NABP)))
-    DBUG_RETURN(1);
+    DBUG_RETURN(0);
   DBUG_RETURN(buff[0] == (uchar) DDL_LOG_EXECUTE_CODE);
 }
 
@@ -871,7 +884,7 @@ static bool ddl_log_increment_phase_no_lock(uint entry_pos)
     else
     {
       /*
-        Trying to deativate an execute entry or already deactive entry.
+        Trying to deactivate an execute entry or already inactive entry.
         This should not happen
       */
       DBUG_ASSERT(0);
@@ -879,6 +892,7 @@ static bool ddl_log_increment_phase_no_lock(uint entry_pos)
   }
   else
   {
+    /* Failed read/write already raised. Write an entry to error log */
     sql_print_error("DDL_LOG: Failed in reading entry before updating it");
     DBUG_RETURN(TRUE);
   }
@@ -905,6 +919,7 @@ static bool increment_phase(uint entry_pos)
   - Error about tables files that already exists.
   - Error from delete table (from Drop_table_error_handler)
   - Wrong trigger definer   (from Drop_table_error_handler)
+  - Timeout from MDL locks in debug builds.
 */
 
 class ddl_log_error_handler : public Internal_error_handler
@@ -930,6 +945,22 @@ public:
     if (non_existing_table_error(sql_errno) ||
         (!only_ignore_non_existing_errors &&
          (sql_errno == EE_LINK ||
+#ifndef DBUG_OFF
+          /*
+            Show errors about lock timeout in debug builds so that the
+            failure can be catched by mysql-test-run. This is to catch
+            timeout errors we could have got with old code.
+            Lock timeouts are ignored in release builds as they should
+            never happen, but if they would happen there is nothing
+            that can be done about them when executing the ddl log. The
+            rename/drop protected by the lock will always be excuted.
+            If this unlikely/impossible thing happens and there is conflict,
+            then and engine like InnoDB may produce it's own error.
+            If there is no error from the storage engine, then things should
+            be fine.
+          */
+          sql_errno == ER_LOCK_WAIT_TIMEOUT ||
+#endif /* !DBUG_OFF */
           sql_errno == EE_DELETE || sql_errno == ER_TRG_NO_DEFINER)))
     {
       handled_errors++;
@@ -961,11 +992,12 @@ static bool build_filename_and_delete_tmp_file(char *path, size_t path_length,
                                                const LEX_CSTRING *db,
                                                const LEX_CSTRING *name,
                                                const char *ext,
-                                               PSI_file_key psi_key)
+                                               PSI_file_key psi_key,
+                                               uint flags)
 {
   bool deleted= 1;
   uint length= build_table_filename(path, path_length-1,
-                                    db->str, name->str, ext, 0);
+                                    db->str, name->str, ext, flags);
   if (length)
   {
     path[length]= '~';
@@ -994,11 +1026,10 @@ static void ddl_log_to_binary_log(THD *thd, String *query)
   lex_string_set(&thd->db, recovery_state.current_db);
   query->length(query->length()-1);             // Removed end ','
   query->append(&end_comment);
-  mysql_mutex_unlock(&LOCK_gdl);
+  thd->transaction->stmt.mark_trans_did_ddl();
   (void) thd->binlog_query(THD::STMT_QUERY_TYPE,
                            query->ptr(), query->length(),
                            TRUE, FALSE, FALSE, 0);
-  mysql_mutex_lock(&LOCK_gdl);
   thd->db= thd_db;
 }
 
@@ -1015,7 +1046,7 @@ static void ddl_log_to_binary_log(THD *thd, String *query)
      table name to the query
 
    When we log, we always log all found tables and views at the same time. This
-   is done to simply the exceute code as otherwise we would have to keep
+   is done to simplify the execute code as otherwise we would have to keep
    information of what was logged.
 */
 
@@ -1067,10 +1098,13 @@ static handler *create_handler(THD *thd, MEM_ROOT *mem_root,
   if (!ha_storage_engine_is_enabled(hton))
   {
     my_error(ER_STORAGE_ENGINE_DISABLED, MYF(ME_ERROR_LOG), name->str);
+    plugin_unlock(thd, plugin);
     return 0;
   }
   if ((file= hton->create(hton, (TABLE_SHARE*) 0, mem_root)))
     file->init();
+  else
+    plugin_unlock(thd, plugin);
   return file;
 }
 
@@ -1082,17 +1116,22 @@ static handler *create_handler(THD *thd, MEM_ROOT *mem_root,
   like connect, needs the .frm file to exists to be able to do an rename.
 */
 
-static void execute_rename_table(DDL_LOG_ENTRY *ddl_log_entry, handler *file,
-                                 const LEX_CSTRING *from_db,
-                                 const LEX_CSTRING *from_table,
-                                 const LEX_CSTRING *to_db,
-                                 const LEX_CSTRING *to_table,
-                                 uint flags,
-                                 char *from_path, char *to_path)
+static int execute_rename_table(THD *thd, DDL_LOG_ENTRY *ddl_log_entry,
+                                handler *file,
+                                const LEX_CSTRING *from_db,
+                                const LEX_CSTRING *from_table,
+                                const LEX_CSTRING *to_db,
+                                const LEX_CSTRING *to_table,
+                                uint flags,
+                                char *from_path, char *to_path)
 {
   uint to_length=0, fr_length=0;
+  uint keys, total_keys;
+  int error= 0, err2;
+  MDL_request mdl_request_from, mdl_request_to;
   DBUG_ENTER("execute_rename_table");
 
+  thd->lex->part_info= 0;
   if (file->needs_lower_case_filenames())
   {
     build_lower_case_table_filename(from_path, FN_REFLEN,
@@ -1110,7 +1149,43 @@ static void execute_rename_table(DDL_LOG_ENTRY *ddl_log_entry, handler *file,
                                     to_db->str, to_table->str, "",
                                     flags & FN_TO_IS_TMP);
   }
-  file->ha_rename_table(from_path, to_path);
+
+  /*
+    Both of the above tables should normally be locked on the SQL
+    level, except during crash recovery. As crash recovery is
+    run before any engine recovery, there should not be any need
+    for any locks.
+    As a precaution we still take mdl locks on both tables with a
+    timeout of 10 seconds. The locks should succeed at once as
+    described above.
+  */
+  MDL_REQUEST_INIT(&mdl_request_from, MDL_key::TABLE,
+                   from_db->str, from_table->str,
+                   MDL_EXCLUSIVE, MDL_EXPLICIT);
+  MDL_REQUEST_INIT(&mdl_request_to, MDL_key::TABLE,
+                   to_db->str, to_table->str,
+                   MDL_EXCLUSIVE, MDL_EXPLICIT);
+  thd->mdl_context.acquire_lock(&mdl_request_from, 10);
+  thd->mdl_context.acquire_lock(&mdl_request_to, 10);
+
+  if (!get_hlindex_keys_by_open(thd, from_db, from_table, from_path, &keys,
+                                &total_keys))
+  {
+    char idx_from[FN_REFLEN + 1], idx_to[FN_REFLEN + 1];
+    char *idx_from_end= strmov(idx_from, from_path);
+    char *idx_to_end= strmov(idx_to, to_path);
+
+    for (uint i= keys; i < total_keys; i++)
+    {
+      my_snprintf(idx_from_end, HLINDEX_BUF_LEN, HLINDEX_TEMPLATE, i);
+      my_snprintf(idx_to_end, HLINDEX_BUF_LEN, HLINDEX_TEMPLATE, i);
+      if ((err2= file->ha_rename_table(idx_from, idx_to)) && ! error)
+        error= err2;
+    }
+  }
+
+  if ((err2= file->ha_rename_table(from_path, to_path)) && ! error)
+    error= err2;
   if (file->needs_lower_case_filenames())
   {
     /*
@@ -1130,8 +1205,59 @@ static void execute_rename_table(DDL_LOG_ENTRY *ddl_log_entry, handler *file,
     strmov(to_path+to_length,   reg_ext);
   }
   if (!access(from_path, F_OK))
-    (void) mysql_file_rename(key_file_frm, from_path, to_path, MYF(MY_WME));
-  DBUG_VOID_RETURN;
+    if ((err2= mysql_file_rename(key_file_frm, from_path, to_path,
+                                 MYF(MY_WME))) && !error)
+      error= err2;
+
+  if (mdl_request_from.ticket)
+    thd->mdl_context.release_lock(mdl_request_from.ticket);
+  if (mdl_request_to.ticket)
+    thd->mdl_context.release_lock(mdl_request_to.ticket);
+  DBUG_RETURN(error);
+}
+
+
+static int execute_drop_table(THD *thd, handlerton *hton, const LEX_CSTRING *db,
+                              const LEX_CSTRING *table, const char *path)
+{
+  uint keys, total_keys;
+  int error, first_error= 0;
+  MDL_request mdl_request;
+  DBUG_ENTER("execute_drop_table");
+
+  /*
+    Under an unexpected error conditions, like server shutdown, there may
+    still be an open table definition for the table when we come here.
+    To make things safe, remove the table definition if it exists.
+  */
+  MDL_REQUEST_INIT(&mdl_request, MDL_key::TABLE, db->str, table->str,
+                   MDL_EXCLUSIVE, MDL_EXPLICIT);
+  if (!(thd->mdl_context.acquire_lock(&mdl_request, 10)))
+    tdc_remove_table(thd, db->str, table->str);
+
+  if (get_hlindex_keys_by_open(thd, db, table, path, &keys, &total_keys) == 0)
+  {
+    char idx_path[FN_REFLEN + 1];
+    char *idx_path_end= strmov(idx_path, path);
+
+    for (uint i= keys; i < total_keys; i++)
+    {
+      my_snprintf(idx_path_end, HLINDEX_BUF_LEN, HLINDEX_TEMPLATE, i);
+      error= hton->drop_table(hton, idx_path);
+      if (!non_existing_table_error(error) && !first_error)
+        first_error= error;
+    }
+  }
+  if (!first_error)
+  {
+    error= hton->drop_table(hton, path);
+    if (!non_existing_table_error(error))
+      first_error= error;
+  }
+  if (mdl_request.ticket)
+    thd->mdl_context.release_lock(mdl_request.ticket);
+  DBUG_ASSERT(!tdc_share_is_cached(thd, db->str, table->str));
+  DBUG_RETURN(first_error);
 }
 
 
@@ -1145,32 +1271,49 @@ static void execute_rename_table(DDL_LOG_ENTRY *ddl_log_entry, handler *file,
 */
 
 static void rename_triggers(THD *thd, DDL_LOG_ENTRY *ddl_log_entry,
-                            bool swap_tables)
+                            bool swap_tables, uint flags)
 {
-  LEX_CSTRING to_table, from_table, to_db, from_db, from_converted_name;
+  Lex_ident_table to_table, from_table, from_converted_name;
+  Lex_ident_db to_db, from_db;
   char to_path[FN_REFLEN+1], from_path[FN_REFLEN+1], conv_path[FN_REFLEN+1];
+  DBUG_ENTER("rename_triggers");
+  DBUG_PRINT("enter", ("swap: %d flags: %u", (int) swap_tables, flags));
 
   if (!swap_tables)
   {
-    from_db=    ddl_log_entry->db;
-    from_table= ddl_log_entry->name;
-    to_db=      ddl_log_entry->from_db;
-    to_table=   ddl_log_entry->from_name;
+    from_db=    Lex_ident_db(ddl_log_entry->db);
+    from_table= Lex_ident_table(ddl_log_entry->name);
+    to_db=      Lex_ident_db(ddl_log_entry->from_db);
+    to_table=   Lex_ident_table(ddl_log_entry->from_name);
   }
   else
   {
-    from_db=    ddl_log_entry->from_db;
-    from_table= ddl_log_entry->from_name;
-    to_db=      ddl_log_entry->db;
-    to_table=   ddl_log_entry->extra_name;
+    from_db=    Lex_ident_db(ddl_log_entry->from_db);
+    from_table= Lex_ident_table(ddl_log_entry->from_name);
+    to_db=      Lex_ident_db(ddl_log_entry->db);
+    to_table=   Lex_ident_table(ddl_log_entry->extra_name);
   }
 
   build_filename_and_delete_tmp_file(from_path, sizeof(from_path),
                                      &from_db, &from_table,
-                                     TRG_EXT, key_file_trg);
+                                     TRG_EXT, key_file_trg,
+                                     flags & FN_FROM_IS_TMP);
   build_filename_and_delete_tmp_file(to_path, sizeof(to_path),
                                      &to_db, &to_table,
-                                     TRG_EXT, key_file_trg);
+                                     TRG_EXT, key_file_trg,
+                                     flags & FN_TO_IS_TMP);
+  if (flags & FN_IS_TMP)
+  {
+    /*
+      Trigger file was renamed. No conversion of the content of the
+      file is needed.
+      Rename it back to its original name.
+    */
+    if (!access(from_path, F_OK))
+      my_rename(from_path, to_path, MYF(MY_WME));
+    DBUG_VOID_RETURN;
+  }
+
   if (lower_case_table_names)
   {
     uint errors;
@@ -1199,24 +1342,22 @@ static void rename_triggers(THD *thd, DDL_LOG_ENTRY *ddl_log_entry,
       We have to create a MDL lock as change_table_names() checks that we
       have a mdl locks for the table
     */
-    MDL_request mdl_request;
+    MDL_ticket *mdl_ticket;
     TRIGGER_RENAME_PARAM trigger_param;
-    int error __attribute__((unused));
-    MDL_REQUEST_INIT(&mdl_request, MDL_key::TABLE,
+    mdl_ticket= thd->mdl_context.MDL_ACQUIRE_LOCK(MDL_key::TABLE,
                      from_db.str,
                      from_converted_name.str,
-                     MDL_EXCLUSIVE, MDL_EXPLICIT);
-    error= thd->mdl_context.acquire_lock(&mdl_request, 1);
-    /* acquire_locks() should never fail during recovery */
-    DBUG_ASSERT(error == 0);
+                     MDL_EXCLUSIVE, MDL_EXPLICIT, 1);
+    /* acquire_lock() should never fail during recovery */
+    DBUG_ASSERT(mdl_ticket != NULL);
 
     (void) Table_triggers_list::prepare_for_rename(thd,
                                                    &trigger_param,
-                                                   &from_db,
-                                                   &from_table,
-                                                   &from_converted_name,
-                                                   &to_db,
-                                                   &to_table);
+                                                   from_db,
+                                                   from_table,
+                                                   from_converted_name,
+                                                   to_db,
+                                                   to_table);
     (void) Table_triggers_list::change_table_name(thd,
                                                   &trigger_param,
                                                   &from_db,
@@ -1224,8 +1365,9 @@ static void rename_triggers(THD *thd, DDL_LOG_ENTRY *ddl_log_entry,
                                                   &from_converted_name,
                                                   &to_db,
                                                   &to_table);
-    thd->mdl_context.release_lock(mdl_request.ticket);
+    thd->mdl_context.release_lock(mdl_ticket);
   }
+  DBUG_VOID_RETURN;
 }
 
 
@@ -1296,19 +1438,21 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
   handlerton *hton= 0;
   ddl_log_error_handler no_such_table_handler;
   uint entry_pos= ddl_log_entry->entry_pos;
-  int error;
+  int error= 0;
+  uint fn_flags= 0, invers_fn_flags= 0;
   bool frm_action= FALSE;
   DBUG_ENTER("ddl_log_execute_action");
 
   mysql_mutex_assert_owner(&LOCK_gdl);
   DBUG_PRINT("ddl_log",
-             ("entry type: %u  action type: %u (%s) phase: %u  next: %u  "
+             ("pos: %u->%u  type: %u  action: %u (%s) phase: %u  "
               "handler: '%s'  name: '%s'  from_name: '%s'  tmp_name: '%s'",
+              ddl_log_entry->entry_pos,
+              ddl_log_entry->next_entry,
               (uint) ddl_log_entry->entry_type,
               (uint) ddl_log_entry->action_type,
               ddl_log_action_name[ddl_log_entry->action_type],
               (uint) ddl_log_entry->phase,
-              ddl_log_entry->next_entry,
               ddl_log_entry->handler_name.str,
               ddl_log_entry->name.str,
               ddl_log_entry->from_name.str,
@@ -1328,6 +1472,17 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
     if (!(file= create_handler(thd, mem_root, &handler_name)))
       goto end;
     hton= file->ht;
+  }
+
+  if (ddl_log_entry->flags & DDL_LOG_FLAG_FROM_IS_TMP)
+  {
+    fn_flags|= FN_FROM_IS_TMP;
+    invers_fn_flags|= FN_TO_IS_TMP;
+  }
+  if (ddl_log_entry->flags & DDL_LOG_FLAG_TO_IS_TMP)
+  {
+    fn_flags|= FN_TO_IS_TMP;
+    invers_fn_flags|= FN_FROM_IS_TMP;
   }
 
   switch (ddl_log_entry->action_type) {
@@ -1357,9 +1512,9 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
             break;
         }
       }
+      error= 0;
       if (increment_phase(entry_pos))
         break;
-      error= 0;
       if (ddl_log_entry->action_type == DDL_LOG_DELETE_ACTION)
         break;
     }
@@ -1373,24 +1528,25 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
   /* fall through */
   case DDL_LOG_RENAME_ACTION:
   {
-    error= TRUE;
     if (frm_action)
     {
       strxmov(to_path, ddl_log_entry->name.str, reg_ext, NullS);
       strxmov(from_path, ddl_log_entry->from_name.str, reg_ext, NullS);
-      (void) mysql_file_rename(key_file_frm, from_path, to_path, MYF(MY_WME));
+      error= mysql_file_rename(key_file_frm, from_path, to_path, MYF(MY_WME));
 #ifdef WITH_PARTITION_STORAGE_ENGINE
       strxmov(to_path, ddl_log_entry->name.str, PAR_EXT, NullS);
       strxmov(from_path, ddl_log_entry->from_name.str, PAR_EXT, NullS);
-      (void) mysql_file_rename(key_file_partition_ddl_log, from_path, to_path,
-                               MYF(MY_WME));
+      int err2= mysql_file_rename(key_file_partition_ddl_log, from_path,
+                                  to_path, MYF(MY_WME));
+      if (!error)
+        error= err2;
 #endif
     }
     else
-      (void) file->ha_rename_table(ddl_log_entry->from_name.str,
+      error= file->ha_rename_table(ddl_log_entry->from_name.str,
                                    ddl_log_entry->name.str);
-    if (increment_phase(entry_pos))
-      break;
+    error= 0;
+    increment_phase(entry_pos);
     break;
   }
   case DDL_LOG_EXCHANGE_ACTION:
@@ -1444,25 +1600,40 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
     */
     switch (ddl_log_entry->phase) {
     case DDL_RENAME_PHASE_TRIGGER:
-      rename_triggers(thd, ddl_log_entry, 0);
+      rename_triggers(thd, ddl_log_entry, 0, invers_fn_flags);
       if (increment_phase(entry_pos))
         break;
     /* fall through */
     case DDL_RENAME_PHASE_STAT:
-      /*
-        Stat tables must be updated last so that we can handle a rename of
-        a stat table. For now we just rememeber that we have to update it
-      */
-      update_flags(ddl_log_entry->entry_pos, DDL_LOG_FLAG_UPDATE_STAT);
-      ddl_log_entry->flags|= DDL_LOG_FLAG_UPDATE_STAT;
+     if (fn_flags & FN_TO_IS_TMP)
+     {
+       /*
+         Only executed in case of CREATE OR REPLACE table when renaming
+         the original table to a temporary name.
+
+         If new code is added here please finish this block like this:
+
+         if (increment_phase(entry_pos))
+           break;
+       */
+     }
+     else
+     {
+       /*
+         Stat tables must be updated last so that we can handle a rename of
+         a stat table. For now we just remember that we have to update it.
+       */
+       update_flags(ddl_log_entry->entry_pos, DDL_LOG_FLAG_UPDATE_STAT);
+       ddl_log_entry->flags|= DDL_LOG_FLAG_UPDATE_STAT;
+     }
     /* fall through */
     case DDL_RENAME_PHASE_TABLE:
       /* Restore frm and table to original names */
-      execute_rename_table(ddl_log_entry, file,
-                           &ddl_log_entry->db, &ddl_log_entry->name,
-                           &ddl_log_entry->from_db, &ddl_log_entry->from_name,
-                           0,
-                           from_path, to_path);
+      error= execute_rename_table(thd, ddl_log_entry, file,
+                                  &ddl_log_entry->db, &ddl_log_entry->name,
+                                  &ddl_log_entry->from_db,
+                                  &ddl_log_entry->from_name,
+                                  invers_fn_flags, from_path, to_path);
 
       if (ddl_log_entry->flags & DDL_LOG_FLAG_UPDATE_STAT)
       {
@@ -1490,11 +1661,13 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
                                        &ddl_log_entry->db,
                                        &ddl_log_entry->name,
                                        reg_ext,
-                                       key_file_fileparser);
+                                       key_file_fileparser,
+                                       0);
     build_filename_and_delete_tmp_file(from_path, sizeof(from_path) - 1,
                                        &ddl_log_entry->from_db,
                                        &ddl_log_entry->from_name,
-                                       reg_ext, key_file_fileparser);
+                                       reg_ext, key_file_fileparser,
+                                       0);
 
     /* Rename view back if the original rename did succeed */
     if (!access(to_path, F_OK))
@@ -1546,14 +1719,8 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
       if (hton)
       {
         no_such_table_handler.only_ignore_non_existing_errors= 1;
-        error= hton->drop_table(hton, path.str);
+        error= execute_drop_table(thd, hton, &db, &table, path.str);
         no_such_table_handler.only_ignore_non_existing_errors= 0;
-        if (error)
-        {
-          if (!non_existing_table_error(error))
-            break;
-          error= -1;
-        }
       }
       else
         error= ha_delete_table_force(thd, path.str, &db, &table);
@@ -1569,29 +1736,48 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
       /* Fall through */
     case DDL_DROP_PHASE_TRIGGER:
       Table_triggers_list::drop_all_triggers(thd, &db, &table,
+                                             fn_flags,
                                              MYF(MY_WME | MY_IGNORE_ENOENT));
       if (increment_phase(entry_pos))
         break;
       /* Fall through */
     case DDL_DROP_PHASE_BINLOG:
-      if (strcmp(recovery_state.current_db, db.str))
+      if (fn_flags & FN_IS_TMP)
       {
-        append_identifier(thd, &recovery_state.drop_table, &db);
-        recovery_state.drop_table.append('.');
-      }
-      append_identifier(thd, &recovery_state.drop_table, &table);
-      recovery_state.drop_table.append(',');
-      /* We don't increment phase as we want to retry this in case of crash */
+        /*
+          If new code is added here please finish this block like this:
 
-      if (ddl_log_drop_to_binary_log(thd, ddl_log_entry,
-                                     &recovery_state.drop_table))
-      {
-        if (increment_phase(entry_pos))
-          break;
+          if (increment_phase(entry_pos))
+            break;
+        */
       }
+      else
+      {
+        if (strcmp(recovery_state.current_db, db.str))
+        {
+          append_identifier(thd, &recovery_state.drop_table, &db);
+          recovery_state.drop_table.append('.');
+        }
+        append_identifier(thd, &recovery_state.drop_table, &table);
+        recovery_state.drop_table.append(',');
+        /*
+          We don't increment phase as we want to retry this in case of crash.
+        */
+        if (ddl_log_drop_to_binary_log(thd, ddl_log_entry,
+                                      &recovery_state.drop_table))
+        {
+          if (increment_phase(entry_pos))
+            break;
+        }
+      }
+      if (ddl_log_entry->extra_name.str)
+        delete_statistics_for_table(thd, &db, &ddl_log_entry->extra_name);
       break;
     case DDL_DROP_PHASE_RESET:
-      /* We have already logged all previous drop's. Clear the query */
+      /*
+        We only come here if DDL_DROP_PHASE_BINLOG fails.
+        We have already logged all previous drop's. Clear the query
+      */
       recovery_state.drop_table.length(recovery_state.drop_table_init_length);
       recovery_state.drop_view.length(recovery_state.drop_view_init_length);
       break;
@@ -1643,7 +1829,7 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
                                             &ddl_log_entry->db,
                                             &ddl_log_entry->name,
                                             TRG_EXT,
-                                            key_file_fileparser))
+                                            key_file_fileparser, 0))
     {
       /* Temporary file existed and was deleted, nothing left to do */
       (void) update_phase(entry_pos, DDL_LOG_FINAL_PHASE);
@@ -1685,14 +1871,13 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
       }
       if (mysql_bin_log.is_open())
       {
-        mysql_mutex_unlock(&LOCK_gdl);
         thd->db= ddl_log_entry->db;
+        thd->transaction->stmt.mark_trans_did_ddl();
         (void) thd->binlog_query(THD::STMT_QUERY_TYPE,
                                  recovery_state.drop_table.ptr(),
                                  recovery_state.drop_table.length(), TRUE, FALSE,
                                  FALSE, 0);
         thd->db= thd_db;
-        mysql_mutex_lock(&LOCK_gdl);
       }
     }
     (void) update_phase(entry_pos, DDL_LOG_FINAL_PHASE);
@@ -1706,9 +1891,7 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
 
     switch (ddl_log_entry->phase) {
     case DDL_DROP_DB_PHASE_INIT:
-      drop_database_objects(thd, &path, &db,
-                            !my_strcasecmp(system_charset_info,
-                                           MYSQL_SCHEMA_NAME.str, db.str));
+      drop_database_objects(thd, &path, &db, MYSQL_SCHEMA_NAME.streq(db));
 
       strxnmov(to_path, sizeof(to_path)-1, path.str, MY_DB_OPT_FILE, NullS);
       mysql_file_delete_with_symlink(key_file_misc, to_path, "", MYF(0));
@@ -1728,11 +1911,10 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
 
       if (mysql_bin_log.is_open())
       {
-        mysql_mutex_unlock(&LOCK_gdl);
+        thd->transaction->stmt.mark_trans_did_ddl();
         (void) thd->binlog_query(THD::STMT_QUERY_TYPE,
                                  query->ptr(), query->length(),
                                  TRUE, FALSE, FALSE, 0);
-        mysql_mutex_lock(&LOCK_gdl);
       }
       (void) update_phase(entry_pos, DDL_LOG_FINAL_PHASE);
       break;
@@ -1751,14 +1933,7 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
     if (ddl_log_entry->flags == 0)
     {
       if (hton)
-      {
-        if ((error= hton->drop_table(hton, path.str)))
-        {
-          if (!non_existing_table_error(error))
-            break;
-          error= -1;
-        }
-      }
+        error= execute_drop_table(thd, hton, &db, &table, path.str);
       else
         error= ha_delete_table_force(thd, path.str, &db, &table);
     }
@@ -1782,11 +1957,10 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
 
       if (mysql_bin_log.is_open())
       {
-        mysql_mutex_unlock(&LOCK_gdl);
+        thd->transaction->stmt.mark_trans_did_ddl();
         (void) thd->binlog_query(THD::STMT_QUERY_TYPE,
                                  query->ptr(), query->length(),
                                  TRUE, FALSE, FALSE, 0);
-        mysql_mutex_lock(&LOCK_gdl);
       }
     }
     (void) update_phase(entry_pos, DDL_LOG_FINAL_PHASE);
@@ -1868,11 +2042,11 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
     (void) build_filename_and_delete_tmp_file(to_path, sizeof(to_path) - 1,
                                               &db, &table,
                                               TRG_EXT,
-                                              key_file_fileparser);
+                                              key_file_fileparser, 0);
     (void) build_filename_and_delete_tmp_file(to_path, sizeof(to_path) - 1,
                                               &db, &trigger,
                                               TRN_EXT,
-                                              key_file_fileparser);
+                                              key_file_fileparser, 0);
     switch (ddl_log_entry->phase) {
     case DDL_CREATE_TRIGGER_PHASE_DELETE_COPY:
     {
@@ -1982,10 +2156,10 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
         the original name failed. Now we have to delete the temporary table
         and restore the backup.
       */
-      quick_rm_table(thd, hton, &db, &table, FN_IS_TMP);
+      quick_rm_table(thd, hton, &db, &table, QRMT_DEFAULT | FN_IS_TMP);
       if (!is_renamed)
       {
-        execute_rename_table(ddl_log_entry, file,
+        execute_rename_table(thd, ddl_log_entry, file,
                              &ddl_log_entry->from_db,
                              &ddl_log_entry->extra_name, // #sql-backup
                              &ddl_log_entry->from_db,
@@ -2032,7 +2206,7 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
       {
         LEX_CUSTRING version= {ddl_log_entry->uuid, MY_UUID_SIZE};
         /*
-          Temporary .frm file exists.  This means that that the table in
+          Temporary .frm file exists.  This means that the table in
           the storage engine can be of either old or new version.
           If old version, delete the new .frm table and keep the old one.
           If new version, replace the old .frm with the new one.
@@ -2085,7 +2259,7 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
         /* After the renames above, the original table is now in from_name */
         ddl_log_entry->name= ddl_log_entry->from_name;
         /* Rename db.name -> db.extra_name */
-        execute_rename_table(ddl_log_entry, file,
+        execute_rename_table(thd, ddl_log_entry, file,
                              &ddl_log_entry->db, &ddl_log_entry->name,
                              &ddl_log_entry->db, &ddl_log_entry->extra_name,
                              0,
@@ -2113,9 +2287,8 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
       from_end= strend(from_path);
       if (likely(org_hton))
       {
-        error= org_hton->drop_table(org_hton, from_path);
-        if (non_existing_table_error(error))
-          error= 0;
+        error= execute_drop_table(thd, org_hton, &ddl_log_entry->from_db,
+                                  &ddl_log_entry->from_name, from_path);
       }
       strmov(from_end, reg_ext);
       mysql_file_delete(key_file_frm, from_path,
@@ -2136,7 +2309,7 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
       {
         uint length;
         /* Rename new "temporary" table to the original wanted name */
-        execute_rename_table(ddl_log_entry, file,
+        execute_rename_table(thd, ddl_log_entry, file,
                              &ddl_log_entry->db,
                              &ddl_log_entry->name,
                              &ddl_log_entry->from_db,
@@ -2162,19 +2335,19 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
                                  ddl_log_entry->from_db.str,
                                  ddl_log_entry->from_name.str,
                                  "", 0);
-            error= org_hton->drop_table(org_hton, to_path);
+            error= execute_drop_table(thd, org_hton, &ddl_log_entry->from_db,
+                                      &ddl_log_entry->from_name, to_path);
           }
           else
-            error= org_hton->drop_table(org_hton, from_path);
-          if (non_existing_table_error(error))
-            error= 0;
+            error= execute_drop_table(thd, org_hton, &ddl_log_entry->from_db,
+                                      &ddl_log_entry->from_name, from_path);
         }
         strmov(from_path + length, reg_ext);
         mysql_file_delete(key_file_frm, from_path,
                           MYF(MY_WME|MY_IGNORE_ENOENT));
       }
       else
-        execute_rename_table(ddl_log_entry, file,
+        execute_rename_table(thd, ddl_log_entry, file,
                              &ddl_log_entry->db, &ddl_log_entry->name,
                              &ddl_log_entry->db, &ddl_log_entry->extra_name,
                              FN_FROM_IS_TMP,
@@ -2188,7 +2361,7 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
       if (is_renamed)
       {
         // rename_triggers will rename from: from_db.from_name -> db.extra_name
-        rename_triggers(thd, ddl_log_entry, 1);
+        rename_triggers(thd, ddl_log_entry, 1, 0);
         (void) update_phase(entry_pos, DDL_ALTER_TABLE_PHASE_UPDATE_STATS);
       }
     }
@@ -2214,17 +2387,15 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
         thd->binlog_xid= recovery_state.xid;
         update_xid(recovery_state.execute_entry_pos, thd->binlog_xid);
 
-        mysql_mutex_unlock(&LOCK_gdl);
         save_db= thd->db;
-        lex_string_set3(&thd->db, recovery_state.db.ptr(),
-                        recovery_state.db.length());
+        thd->db= recovery_state.db.to_lex_cstring();
+        thd->transaction->stmt.mark_trans_did_ddl();
         (void) thd->binlog_query(THD::STMT_QUERY_TYPE,
                                  recovery_state.query.ptr(),
                                  recovery_state.query.length(),
                                  TRUE, FALSE, FALSE, 0);
         thd->binlog_xid= 0;
         thd->db= save_db;
-        mysql_mutex_lock(&LOCK_gdl);
       }
       recovery_state.query.length(0);
       (void) update_phase(entry_pos, DDL_LOG_FINAL_PHASE);
@@ -2241,9 +2412,9 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
       */
       if (likely(hton))
       {
-        error= hton->drop_table(hton, ddl_log_entry->tmp_name.str);
-        if (non_existing_table_error(error))
-          error= 0;
+        error= execute_drop_table(thd, hton, &ddl_log_entry->from_db,
+                                  &ddl_log_entry->from_name,
+                                  ddl_log_entry->tmp_name.str);
       }
       (void) update_phase(entry_pos, DDL_ALTER_TABLE_PHASE_INIT);
     }
@@ -2303,7 +2474,12 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
 
 end:
   delete file;
-  /* We are only interested in errors that where not ignored */
+  /*
+    We are only interested in errors that where not ignored
+    The old value of error is only needed for debugging and can be
+    ignored.
+    no_such_table_handler has recorded all relevant errors
+   */
   if ((error= (no_such_table_handler.unhandled_errors > 0)))
     my_errno= no_such_table_handler.first_error;
   thd->pop_internal_handler();
@@ -2406,7 +2582,15 @@ static bool ddl_log_execute_entry_no_lock(THD *thd, uint first_entry)
   DDL_LOG_ENTRY ddl_log_entry;
   uint read_entry= first_entry;
   MEM_ROOT mem_root;
+  partition_info *save_part_info;
   DBUG_ENTER("ddl_log_execute_entry_no_lock");
+
+  /*
+    We have to reset partition_info from the CREATE TABLE as
+    open_table() uses it to check how the table is partitioned.
+  */
+  save_part_info= thd->lex->part_info;
+  thd->lex->part_info= 0;
 
   mysql_mutex_assert_owner(&LOCK_gdl);
   init_sql_alloc(key_memory_gdl, &mem_root, TABLE_ALLOC_BLOCK_SIZE, 0,
@@ -2438,6 +2622,7 @@ static bool ddl_log_execute_entry_no_lock(THD *thd, uint first_entry)
   } while (read_entry);
 
   free_root(&mem_root, MYF(0));
+  thd->lex->part_info= save_part_info;
   DBUG_RETURN(FALSE);
 }
 
@@ -2480,16 +2665,20 @@ bool ddl_log_write_entry(DDL_LOG_ENTRY *ddl_log_entry,
   set_global_from_ddl_log_entry(ddl_log_entry);
   if (ddl_log_get_free_entry(active_entry))
     DBUG_RETURN(TRUE);
+#ifndef DBUG_OFF
+  /* Easier debugging of action entries */
+  (*active_entry)->action_type= ddl_log_entry->action_type;
+#endif
 
   error= FALSE;
   DBUG_PRINT("ddl_log",
-             ("entry type: %u  action type: %u (%s) phase: %u  next: %u  "
+             ("pos: %u->%u  action: %u (%s) phase: %u  "
               "handler: '%s'  name: '%s'  from_name: '%s'  tmp_name: '%s'",
-              (uint) ddl_log_entry->entry_type,
+              (*active_entry)->entry_pos,
+              (uint) ddl_log_entry->next_entry,
               (uint) ddl_log_entry->action_type,
               ddl_log_action_name[ddl_log_entry->action_type],
               (uint) ddl_log_entry->phase,
-              ddl_log_entry->next_entry,
               ddl_log_entry->handler_name.str,
               ddl_log_entry->name.str,
               ddl_log_entry->from_name.str,
@@ -2511,7 +2700,7 @@ bool ddl_log_write_entry(DDL_LOG_ENTRY *ddl_log_entry,
   @brief Write or update execute entry in the ddl log.
 
   @details An execute entry points to the first entry that should
-  be excuted during recovery. In some cases it's only written once,
+  be executed during recovery. In some cases it's only written once,
   in other cases it's updated for each log entry to point to the new
   header for the list.
 
@@ -2523,6 +2712,8 @@ bool ddl_log_write_entry(DDL_LOG_ENTRY *ddl_log_entry,
 
   @param first_entry               First entry in linked list of entries
                                    to execute.
+  @param cond_entry                Check and don't execute if cond_entry is
+                                   active or not active based on flags
   @param[in,out] active_entry      Entry to execute, 0 = NULL if the entry
                                    is written first time and needs to be
                                    returned. In this case the entry written
@@ -2533,6 +2724,7 @@ bool ddl_log_write_entry(DDL_LOG_ENTRY *ddl_log_entry,
 */
 
 bool ddl_log_write_execute_entry(uint first_entry,
+                                 uint cond_entry,
                                  DDL_LOG_MEMORY_ENTRY **active_entry)
 {
   uchar *file_entry_buf= global_ddl_log.file_entry_buf;
@@ -2549,13 +2741,18 @@ bool ddl_log_write_execute_entry(uint first_entry,
 
   file_entry_buf[DDL_LOG_ENTRY_TYPE_POS]= (uchar)DDL_LOG_EXECUTE_CODE;
   int4store(file_entry_buf + DDL_LOG_NEXT_ENTRY_POS, first_entry);
+  int8store(file_entry_buf + DDL_LOG_ID_POS,
+            ((ulonglong)cond_entry << DDL_LOG_RETRY_BITS));
 
   if (!(*active_entry))
   {
     if (ddl_log_get_free_entry(active_entry))
       DBUG_RETURN(TRUE);
     got_free_entry= TRUE;
- }
+  }
+  DBUG_PRINT("ddl_log",
+             ("pos: %u=>%u",
+             (*active_entry)->entry_pos, first_entry));
   if (write_ddl_log_file_entry((*active_entry)->entry_pos))
   {
     sql_print_error("DDL_LOG: Error writing execute entry %u",
@@ -2588,6 +2785,7 @@ bool ddl_log_increment_phase(uint entry_pos)
 {
   bool error;
   DBUG_ENTER("ddl_log_increment_phase");
+  DBUG_PRINT("ddl_log", ("pos: %u", entry_pos));
 
   mysql_mutex_lock(&LOCK_gdl);
   error= ddl_log_increment_phase_no_lock(entry_pos);
@@ -2684,12 +2882,14 @@ bool ddl_log_close_binlogged_events(HASH *xids)
   {
     if (read_ddl_log_entry(i, &ddl_log_entry))
       break;                                    // Read error. Stop reading
+
     DBUG_PRINT("xid",("xid: %llu", ddl_log_entry.xid));
     if (ddl_log_entry.entry_type == DDL_LOG_EXECUTE_CODE &&
         ddl_log_entry.xid != 0 &&
         my_hash_search(xids, (uchar*) &ddl_log_entry.xid,
                        sizeof(ddl_log_entry.xid)))
     {
+      /* Entry found in binary log, disable it */
       if (disable_execute_entry(i))
       {
         mysql_mutex_unlock(&LOCK_gdl);
@@ -2710,7 +2910,6 @@ bool ddl_log_close_binlogged_events(HASH *xids)
   @retval 0     Ok.
   @retval > 0   Fatal error. We have to abort (can't create ddl log)
   @return < -1  Recovery failed, but new log exists and is usable
-
 */
 
 int ddl_log_execute_recovery()
@@ -2739,12 +2938,11 @@ int ddl_log_execute_recovery()
   original_thd= current_thd;                    // Probably NULL
   thd->store_globals();
   thd->init();                                  // Needed for error messages
+  thd->set_query_inner((char*) STRING_WITH_LEN("intern:ddl_log_execute_recovery"),
+                       default_charset_info);
 
   thd->log_all_errors= (global_system_variables.log_warnings >= 3);
-  recovery_state.drop_table.free();
-  recovery_state.drop_view.free();
-  recovery_state.query.free();
-  recovery_state.db.free();
+  recovery_state.free();
 
   thd->set_query(recover_query_string, strlen(recover_query_string));
 
@@ -2759,20 +2957,20 @@ int ddl_log_execute_recovery()
     if (ddl_log_entry.entry_type == DDL_LOG_EXECUTE_CODE)
     {
       /*
-        Remeber information about executive ddl log entry,
+        Remember information about executive ddl log entry,
         used for binary logging during recovery
       */
       recovery_state.execute_entry_pos= i;
       recovery_state.xid= ddl_log_entry.xid;
 
       /* purecov: begin tested */
-      if (ddl_log_entry.unique_id > DDL_LOG_MAX_RETRY)
+      if ((ddl_log_entry.unique_id & DDL_LOG_RETRY_MASK) > DDL_LOG_MAX_RETRY)
       {
         error= -1;
         continue;
       }
       update_unique_id(i, ++ddl_log_entry.unique_id);
-      if (ddl_log_entry.unique_id > DDL_LOG_MAX_RETRY)
+      if ((ddl_log_entry.unique_id & DDL_LOG_RETRY_MASK) > DDL_LOG_MAX_RETRY)
       {
         sql_print_error("DDL_LOG: Aborting executing entry %u after %llu "
                         "retries", i, ddl_log_entry.unique_id);
@@ -2780,6 +2978,15 @@ int ddl_log_execute_recovery()
         continue;
       }
       /* purecov: end tested */
+
+      uint cond_entry= (uint)(ddl_log_entry.unique_id >> DDL_LOG_RETRY_BITS);
+
+      if (cond_entry && is_execute_entry_active(cond_entry))
+      {
+        if (disable_execute_entry(i))
+          error= -1;
+        continue;
+      }
 
       if (ddl_log_execute_entry_no_lock(thd, ddl_log_entry.next_entry))
       {
@@ -2790,10 +2997,7 @@ int ddl_log_execute_recovery()
       count++;
     }
   }
-  recovery_state.drop_table.free();
-  recovery_state.drop_view.free();
-  recovery_state.query.free();
-  recovery_state.db.free();
+  recovery_state.free();
   close_ddl_log();
   mysql_mutex_unlock(&LOCK_gdl);
   thd->reset_query();
@@ -2853,6 +3057,7 @@ void ddl_log_release()
 
   my_free(global_ddl_log.file_entry_buf);
   global_ddl_log.file_entry_buf= 0;
+  recovery_state.free();
   close_ddl_log();
 
   create_ddl_log_file_name(file_name, 0);
@@ -2866,8 +3071,7 @@ void ddl_log_release()
    Methods for DDL_LOG_STATE
 */
 
-static void add_log_entry(DDL_LOG_STATE *state,
-                          DDL_LOG_MEMORY_ENTRY *log_entry)
+void ddl_log_add_entry(DDL_LOG_STATE *state, DDL_LOG_MEMORY_ENTRY *log_entry)
 {
   log_entry->next_active_log_entry= state->list;
   state->main_entry= state->list= log_entry;
@@ -2944,6 +3148,20 @@ bool ddl_log_revert(THD *thd, DDL_LOG_STATE *state)
   mysql_mutex_unlock(&LOCK_gdl);
   state->list= 0;
   DBUG_RETURN(res);
+}
+
+/**
+   Disable a ddl entry. The entry will not be executed.
+*/
+
+void ddl_log_disable(DDL_LOG_STATE *state)
+{
+  if (likely(state->execute_entry))
+  {
+    mysql_mutex_lock(&LOCK_gdl);                // Required by next call
+    ddl_log_disable_execute_entry(&state->execute_entry);
+    mysql_mutex_unlock(&LOCK_gdl);
+  }
 }
 
 
@@ -3038,6 +3256,7 @@ static bool ddl_log_write(DDL_LOG_STATE *ddl_state,
   mysql_mutex_lock(&LOCK_gdl);
   error= ((ddl_log_write_entry(ddl_log_entry, &log_entry)) ||
           ddl_log_write_execute_entry(log_entry->entry_pos,
+                                      ddl_state->master_chain_pos,
                                       &ddl_state->execute_entry));
   DBUG_EXECUTE_IF("ddl_log_write_fail", error= true;);
   if (error)
@@ -3048,25 +3267,30 @@ static bool ddl_log_write(DDL_LOG_STATE *ddl_state,
     DBUG_RETURN(1);
   }
   mysql_mutex_unlock(&LOCK_gdl);
-  add_log_entry(ddl_state, log_entry);
+  ddl_log_add_entry(ddl_state, log_entry);
   ddl_state->flags|= ddl_log_entry->flags;      // Update cache
   DBUG_RETURN(0);
 }
 
 
 /**
-   Logging of rename table
+   Logging of rename
+
+   @param phase   Starting phase (usually DDL_RENAME_PHASE_TABLE)
+   @param flags   Rename flags (FN_FROM_IS_TMP, FN_TO_IS_TMP)
 */
 
-bool ddl_log_rename_table(THD *thd, DDL_LOG_STATE *ddl_state,
+bool ddl_log_rename_table(DDL_LOG_STATE *ddl_state,
                           handlerton *hton,
                           const LEX_CSTRING *org_db,
                           const LEX_CSTRING *org_alias,
                           const LEX_CSTRING *new_db,
-                          const LEX_CSTRING *new_alias)
+                          const LEX_CSTRING *new_alias,
+                          enum_ddl_log_rename_table_phase phase,
+                          uint16 flags)
 {
   DDL_LOG_ENTRY ddl_log_entry;
-  DBUG_ENTER("ddl_log_rename_file");
+  DBUG_ENTER("ddl_log_rename_table");
 
   bzero(&ddl_log_entry, sizeof(ddl_log_entry));
 
@@ -3078,7 +3302,8 @@ bool ddl_log_rename_table(THD *thd, DDL_LOG_STATE *ddl_state,
   ddl_log_entry.name=         *const_cast<LEX_CSTRING*>(new_alias);
   ddl_log_entry.from_db=      *const_cast<LEX_CSTRING*>(org_db);
   ddl_log_entry.from_name=    *const_cast<LEX_CSTRING*>(org_alias);
-  ddl_log_entry.phase=        DDL_RENAME_PHASE_TABLE;
+  ddl_log_entry.phase=        (uchar) phase;
+  ddl_log_entry.flags=        flags;
 
   DBUG_RETURN(ddl_log_write(ddl_state, &ddl_log_entry));
 }
@@ -3087,7 +3312,7 @@ bool ddl_log_rename_table(THD *thd, DDL_LOG_STATE *ddl_state,
   Logging of rename view
 */
 
-bool ddl_log_rename_view(THD *thd, DDL_LOG_STATE *ddl_state,
+bool ddl_log_rename_view(DDL_LOG_STATE *ddl_state,
                          const LEX_CSTRING *org_db,
                          const LEX_CSTRING *org_alias,
                          const LEX_CSTRING *new_db,
@@ -3118,13 +3343,13 @@ bool ddl_log_rename_view(THD *thd, DDL_LOG_STATE *ddl_state,
    is in original delete order.
 */
 
-static bool ddl_log_drop_init(THD *thd, DDL_LOG_STATE *ddl_state,
+static bool ddl_log_drop_init(DDL_LOG_STATE *ddl_state,
                               ddl_log_action_code action_code,
                               const LEX_CSTRING *db,
                               const LEX_CSTRING *comment)
 {
   DDL_LOG_ENTRY ddl_log_entry;
-  DBUG_ENTER("ddl_log_drop_file");
+  DBUG_ENTER("ddl_log_drop_init");
 
   bzero(&ddl_log_entry, sizeof(ddl_log_entry));
 
@@ -3136,18 +3361,18 @@ static bool ddl_log_drop_init(THD *thd, DDL_LOG_STATE *ddl_state,
 }
 
 
-bool ddl_log_drop_table_init(THD *thd, DDL_LOG_STATE *ddl_state,
+bool ddl_log_drop_table_init(DDL_LOG_STATE *ddl_state,
                              const LEX_CSTRING *db,
                              const LEX_CSTRING *comment)
 {
-  return ddl_log_drop_init(thd, ddl_state, DDL_LOG_DROP_INIT_ACTION,
+  return ddl_log_drop_init(ddl_state, DDL_LOG_DROP_INIT_ACTION,
                            db, comment);
 }
 
-bool ddl_log_drop_view_init(THD *thd, DDL_LOG_STATE *ddl_state,
+bool ddl_log_drop_view_init(DDL_LOG_STATE *ddl_state,
                             const LEX_CSTRING *db)
 {
-  return ddl_log_drop_init(thd, ddl_state, DDL_LOG_DROP_INIT_ACTION,
+  return ddl_log_drop_init(ddl_state, DDL_LOG_DROP_INIT_ACTION,
                            db, &empty_clex_str);
 }
 
@@ -3159,21 +3384,35 @@ bool ddl_log_drop_view_init(THD *thd, DDL_LOG_STATE *ddl_state,
    be stored in call order instead of reverse order, which is the normal
    case for all other events.
    See also comment before ddl_log_drop_init().
+
+   @param ddl_state     DDL log chain
+   @param action_code   DDL_LOG_DROP_TABLE_ACTION or DDL_LOG_DROP_VIEW_ACTION
+   @param phase         Starting phase (for table DDL_DROP_PHASE_TABLE)
+   @param hton          Handlerton
+   @param path          Table filepath without extension
+   @param db            DB name
+   @param table         Table name
+   @param orig_table    Original table name (in case of create or replace)
+   @param flags         DDL_LOG_FLAG_FROM_IS_TMP or DDL_LOG_FLAG_TO_IS_TMP
 */
 
-static bool ddl_log_drop(THD *thd, DDL_LOG_STATE *ddl_state,
+static bool ddl_log_drop(DDL_LOG_STATE *ddl_state,
                          ddl_log_action_code action_code,
                          uint phase,
                          handlerton *hton,
                          const LEX_CSTRING *path,
                          const LEX_CSTRING *db,
-                         const LEX_CSTRING *table)
+                         const LEX_CSTRING *table,
+                         const LEX_CSTRING *orig_table,
+                         uint16 flags)
 {
   DDL_LOG_ENTRY ddl_log_entry;
   DDL_LOG_MEMORY_ENTRY *log_entry;
   DBUG_ENTER("ddl_log_drop");
 
   DBUG_ASSERT(ddl_state->list);
+  DBUG_ASSERT(action_code == DDL_LOG_DROP_TABLE_ACTION ||
+              action_code == DDL_LOG_DROP_VIEW_ACTION);
   bzero(&ddl_log_entry, sizeof(ddl_log_entry));
 
   ddl_log_entry.action_type=  action_code;
@@ -3183,7 +3422,10 @@ static bool ddl_log_drop(THD *thd, DDL_LOG_STATE *ddl_state,
   ddl_log_entry.db=           *const_cast<LEX_CSTRING*>(db);
   ddl_log_entry.name=         *const_cast<LEX_CSTRING*>(table);
   ddl_log_entry.tmp_name=     *const_cast<LEX_CSTRING*>(path);
+  if (orig_table)
+    ddl_log_entry.extra_name=  *const_cast<LEX_CSTRING*>(orig_table);
   ddl_log_entry.phase=        (uchar) phase;
+  ddl_log_entry.flags=        flags;
 
   mysql_mutex_lock(&LOCK_gdl);
   if (ddl_log_write_entry(&ddl_log_entry, &log_entry))
@@ -3198,7 +3440,7 @@ static bool ddl_log_drop(THD *thd, DDL_LOG_STATE *ddl_state,
   }
 
   mysql_mutex_unlock(&LOCK_gdl);
-  add_log_entry(ddl_state, log_entry);
+  ddl_log_add_entry(ddl_state, log_entry);
   DBUG_RETURN(0);
 
 error:
@@ -3207,32 +3449,52 @@ error:
 }
 
 
-bool ddl_log_drop_table(THD *thd, DDL_LOG_STATE *ddl_state,
+/**
+   @param ddl_state     DDL log chain
+   @param hton          Handlerton
+   @param path          Table filepath without extension
+   @param db            DB name
+   @param table         Table name
+   @param orig_table    Original table name (in case of create or replace)
+   @param flags         DDL_LOG_FLAG_FROM_IS_TMP or DDL_LOG_FLAG_TO_IS_TMP
+*/
+
+bool ddl_log_drop_table(DDL_LOG_STATE *ddl_state,
                         handlerton *hton,
                         const LEX_CSTRING *path,
                         const LEX_CSTRING *db,
-                        const LEX_CSTRING *table)
+                        const LEX_CSTRING *table,
+                        const LEX_CSTRING *orig_table,
+                        uint16 flags)
 {
   DBUG_ENTER("ddl_log_drop_table");
-  DBUG_RETURN(ddl_log_drop(thd, ddl_state,
+  DBUG_RETURN(ddl_log_drop(ddl_state,
                            DDL_LOG_DROP_TABLE_ACTION, DDL_DROP_PHASE_TABLE,
-                           hton, path, db, table));
+                           hton, path, db, table, orig_table, flags));
 }
 
 
-bool ddl_log_drop_view(THD *thd, DDL_LOG_STATE *ddl_state,
+/**
+   @param ddl_state     DDL log chain
+   @param path          Table filepath without extension
+   @param db            DB name
+   @param table         Table name
+*/
+
+bool ddl_log_drop_view(DDL_LOG_STATE *ddl_state,
                         const LEX_CSTRING *path,
                         const LEX_CSTRING *db,
                         const LEX_CSTRING *table)
 {
   DBUG_ENTER("ddl_log_drop_view");
-  DBUG_RETURN(ddl_log_drop(thd, ddl_state,
+  DBUG_RETURN(ddl_log_drop(ddl_state,
                            DDL_LOG_DROP_VIEW_ACTION, 0,
-                           (handlerton*) 0, path, db, table));
+                           (handlerton*) 0, path, db, table, (LEX_CSTRING*) 0,
+                           0));
 }
 
 
-bool ddl_log_drop_trigger(THD *thd, DDL_LOG_STATE *ddl_state,
+bool ddl_log_drop_trigger(DDL_LOG_STATE *ddl_state,
                           const LEX_CSTRING *db,
                           const LEX_CSTRING *table,
                           const LEX_CSTRING *trigger_name,
@@ -3282,7 +3544,7 @@ bool ddl_log_drop_trigger(THD *thd, DDL_LOG_STATE *ddl_state,
    link to the previous entries (not setting ddl_log_entry.next_entry)
 */
 
-bool ddl_log_drop_db(THD *thd, DDL_LOG_STATE *ddl_state,
+bool ddl_log_drop_db(DDL_LOG_STATE *ddl_state,
                      const LEX_CSTRING *db, const LEX_CSTRING *path)
 {
   DDL_LOG_ENTRY ddl_log_entry;
@@ -3303,7 +3565,7 @@ bool ddl_log_drop_db(THD *thd, DDL_LOG_STATE *ddl_state,
                     example when deleting a table that was discovered.
 */
 
-bool ddl_log_create_table(THD *thd, DDL_LOG_STATE *ddl_state,
+bool ddl_log_create_table(DDL_LOG_STATE *ddl_state,
                           handlerton *hton,
                           const LEX_CSTRING *path,
                           const LEX_CSTRING *db,
@@ -3322,6 +3584,7 @@ bool ddl_log_create_table(THD *thd, DDL_LOG_STATE *ddl_state,
   ddl_log_entry.name=         *const_cast<LEX_CSTRING*>(table);
   ddl_log_entry.tmp_name=     *const_cast<LEX_CSTRING*>(path);
   ddl_log_entry.flags=        only_frm ? DDL_LOG_FLAG_ONLY_FRM : 0;
+  ddl_log_entry.next_entry=   ddl_state->list ? ddl_state->list->entry_pos : 0;
 
   DBUG_RETURN(ddl_log_write(ddl_state, &ddl_log_entry));
 }
@@ -3331,7 +3594,7 @@ bool ddl_log_create_table(THD *thd, DDL_LOG_STATE *ddl_state,
    Log CREATE VIEW
 */
 
-bool ddl_log_create_view(THD *thd, DDL_LOG_STATE *ddl_state,
+bool ddl_log_create_view(DDL_LOG_STATE *ddl_state,
                          const LEX_CSTRING *path,
                          enum_ddl_log_create_view_phase phase)
 {
@@ -3349,14 +3612,13 @@ bool ddl_log_create_view(THD *thd, DDL_LOG_STATE *ddl_state,
 /**
   Log creation of temporary file that should be deleted during recovery
 
-  @param thd             Thread handler
   @param ddl_log_state   ddl_state
   @param path            Path to file to be deleted
   @param depending_state If not NULL, then do not delete the temp file if this
                          entry exists and is active.
 */
 
-bool ddl_log_delete_tmp_file(THD *thd, DDL_LOG_STATE *ddl_state,
+bool ddl_log_delete_tmp_file(DDL_LOG_STATE *ddl_state,
                              const LEX_CSTRING *path,
                              DDL_LOG_STATE *depending_state)
 {
@@ -3377,7 +3639,7 @@ bool ddl_log_delete_tmp_file(THD *thd, DDL_LOG_STATE *ddl_state,
    Log CREATE TRIGGER
 */
 
-bool ddl_log_create_trigger(THD *thd, DDL_LOG_STATE *ddl_state,
+bool ddl_log_create_trigger(DDL_LOG_STATE *ddl_state,
                             const LEX_CSTRING *db, const LEX_CSTRING *table,
                             const LEX_CSTRING *trigger_name,
                             enum_ddl_log_create_trigger_phase phase)
@@ -3402,7 +3664,7 @@ bool ddl_log_create_trigger(THD *thd, DDL_LOG_STATE *ddl_state,
                         this is the final table name
 */
 
-bool ddl_log_alter_table(THD *thd, DDL_LOG_STATE *ddl_state,
+bool ddl_log_alter_table(DDL_LOG_STATE *ddl_state,
                          handlerton *org_hton,
                          const LEX_CSTRING *db, const LEX_CSTRING *table,
                          handlerton *new_hton,
@@ -3498,7 +3760,7 @@ bool ddl_log_store_query(THD *thd, DDL_LOG_STATE *ddl_state,
     goto err;
   parent_entry_pos= ddl_state->list->entry_pos;
   entry_pos= first_entry->entry_pos;
-  add_log_entry(ddl_state, first_entry);
+  ddl_log_add_entry(ddl_state, first_entry);
 
   while (length)
   {
@@ -3514,7 +3776,7 @@ bool ddl_log_store_query(THD *thd, DDL_LOG_STATE *ddl_state,
       if (ddl_log_get_free_entry(&next_entry))
         goto err;
       ddl_log_entry.next_entry= next_entry_pos= next_entry->entry_pos;
-      add_log_entry(ddl_state, next_entry);
+      ddl_log_add_entry(ddl_state, next_entry);
     }
     else
     {
@@ -3530,7 +3792,7 @@ bool ddl_log_store_query(THD *thd, DDL_LOG_STATE *ddl_state,
     ddl_log_entry.extra_name.length= 0;
     max_query_length= ddl_log_free_space_in_entry(&ddl_log_entry);
   }
-  if (ddl_log_write_execute_entry(first_entry->entry_pos,
+  if (ddl_log_write_execute_entry(first_entry->entry_pos, 0,
                                   &ddl_state->execute_entry))
     goto err;
 
@@ -3545,4 +3807,47 @@ err:
   */
   mysql_mutex_unlock(&LOCK_gdl);
   DBUG_RETURN(1);
+}
+
+
+/*
+  Log an delete frm file
+*/
+
+/*
+  TODO: Partitioning atomic DDL refactoring: this should be replaced with
+        ddl_log_create_table().
+*/
+bool ddl_log_delete_frm(DDL_LOG_STATE *ddl_state, const char *to_path)
+{
+  DDL_LOG_ENTRY ddl_log_entry;
+  DDL_LOG_MEMORY_ENTRY *log_entry;
+  DBUG_ENTER("ddl_log_delete_frm");
+  bzero(&ddl_log_entry, sizeof(ddl_log_entry));
+  ddl_log_entry.action_type= DDL_LOG_DELETE_ACTION;
+  ddl_log_entry.next_entry= ddl_state->list ? ddl_state->list->entry_pos : 0;
+
+  lex_string_set(&ddl_log_entry.handler_name, reg_ext);
+  lex_string_set(&ddl_log_entry.name, to_path);
+
+  mysql_mutex_assert_owner(&LOCK_gdl);
+  if (ddl_log_write_entry(&ddl_log_entry, &log_entry))
+    DBUG_RETURN(1);
+
+  ddl_log_add_entry(ddl_state, log_entry);
+  DBUG_RETURN(0);
+}
+
+/*
+   Link the ddl_log_state to another (master) chain. If the master
+   chain is active during DDL recovery, this event will not be executed.
+
+   This is used for DROP TABLE of the backup table when
+   CREATE OR REPLACE ... is used.
+*/
+
+void ddl_log_link_chains(DDL_LOG_STATE *state, DDL_LOG_STATE *master_state)
+{
+  DBUG_ASSERT(master_state->execute_entry);
+  state->master_chain_pos=   master_state->execute_entry->entry_pos;
 }

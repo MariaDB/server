@@ -788,6 +788,8 @@ Note	1003	select `test`.`t1`.`a` AS `a` from `test`.`t1` where `test`.`t1`.`a` =
 DROP TABLE t1;
 SET timestamp=DEFAULT;
 SET @@old_mode=zero_date_time_cast;
+Warnings:
+Warning	1287	'ZERO_DATE_TIME_CAST' is deprecated and will be removed in a future release
 # TIMESTAMP literal, old mode
 CREATE TABLE t1 (a TIME);
 INSERT INTO t1 VALUES ('0000-00-00 10:20:30'),('0000-00-00 10:20:31');
@@ -1231,6 +1233,8 @@ DROP TABLE t1;
 #
 SET @save_old_mode=@@old_mode;
 SET @@old_mode=zero_date_time_cast;
+Warnings:
+Warning	1287	'ZERO_DATE_TIME_CAST' is deprecated and will be removed in a future release
 CREATE TABLE t1 (a TIME);
 INSERT INTO t1 VALUES ('0000-00-00 10:20:30'),('0000-00-00 10:20:31');
 INSERT INTO t1 VALUES ('0000-00-01 10:20:30'),('0000-00-01 10:20:31');
@@ -2217,15 +2221,15 @@ pk
 17
 70
 Warnings:
-Warning	1292	Truncated incorrect time value: 'k'
-Warning	1292	Truncated incorrect time value: 'k'
+Warning	1292	Incorrect time value: 'k' for column `test`.`t1`.`x2` at row 1
+Warning	1292	Incorrect time value: 'k' for column `test`.`t1`.`x2` at row 2
 SELECT pk FROM v1 WHERE x1 >x2;
 pk
 17
 70
 Warnings:
-Warning	1292	Truncated incorrect time value: 'k'
-Warning	1292	Truncated incorrect time value: 'k'
+Warning	1292	Incorrect time value: 'k' for column `test`.`t1`.`x2` at row 1
+Warning	1292	Incorrect time value: 'k' for column `test`.`t1`.`x2` at row 2
 DROP VIEW v1;
 DROP TABLE t1;
 CREATE TABLE t1 (pk int, x1 time, x2 varchar(1));
@@ -2236,15 +2240,15 @@ pk
 17
 70
 Warnings:
-Warning	1292	Truncated incorrect time value: ''
-Warning	1292	Truncated incorrect time value: 'k'
+Warning	1292	Incorrect time value: '' for column `test`.`t1`.`x2` at row 1
+Warning	1292	Incorrect time value: 'k' for column `test`.`t1`.`x2` at row 2
 SELECT pk FROM v1 WHERE x1 >x2;
 pk
 17
 70
 Warnings:
-Warning	1292	Truncated incorrect time value: ''
-Warning	1292	Truncated incorrect time value: 'k'
+Warning	1292	Incorrect time value: '' for column `test`.`t1`.`x2` at row 1
+Warning	1292	Incorrect time value: 'k' for column `test`.`t1`.`x2` at row 2
 DROP VIEW IF EXISTS v1;
 DROP TABLE IF EXISTS t1;
 #
@@ -2586,21 +2590,21 @@ SELECT * FROM t1, t2 WHERE indexed_col=not_indexed_col;
 indexed_col	not_indexed_col
 00:00:01	1
 DROP TABLE t2;
-CREATE TABLE t2 (not_indexed_col VARCHAR(32));
+CREATE TABLE t2 (not_indexed_col VARCHAR(32)) CHARACTER SET latin1;
 INSERT INTO t2 VALUES ('2001-01-01'),('2001-01-02');
 SELECT * FROM t1, t2 WHERE indexed_col=not_indexed_col;
 indexed_col	not_indexed_col
 Warnings:
-Warning	1292	Truncated incorrect time value: '2001-01-01'
-Warning	1292	Truncated incorrect time value: '2001-01-02'
+Warning	1292	Incorrect time value: '2001-01-01' for column `test`.`t2`.`not_indexed_col` at row 1
+Warning	1292	Incorrect time value: '2001-01-02' for column `test`.`t2`.`not_indexed_col` at row 1
 DROP TABLE t2;
 CREATE TABLE t2 (not_indexed_col VARCHAR(32) CHARACTER SET utf8mb3);
 INSERT INTO t2 VALUES ('2001-01-01'),('2001-01-02');
 SELECT * FROM t1, t2 WHERE indexed_col=not_indexed_col;
 indexed_col	not_indexed_col
 Warnings:
-Warning	1292	Truncated incorrect time value: '2001-01-01'
-Warning	1292	Truncated incorrect time value: '2001-01-02'
+Warning	1292	Incorrect time value: '2001-01-01' for column `test`.`t2`.`not_indexed_col` at row 1
+Warning	1292	Incorrect time value: '2001-01-02' for column `test`.`t2`.`not_indexed_col` at row 1
 DROP TABLE t2;
 DROP TABLE t1;
 SET note_verbosity=DEFAULT;
@@ -2810,4 +2814,49 @@ DROP TABLE t1;
 DROP TABLE t0;
 #
 # End of 10.6 tests
+#
+#
+# MDEV-41836 Wrong result for indexed column = constant with fractional part
+#
+CREATE TABLE t1 (t TIME, KEY(t));
+INSERT INTO t1 VALUES ('10:00:00'),('10:00:01');
+SELECT t FROM t1 WHERE t = '10:00:00.5';
+t
+SELECT t FROM t1 WHERE t = '10:00:00';
+t
+10:00:00
+DROP TABLE t1;
+#
+# End of 10.11 tests
+#
+#
+# MDEV-43176 TIME range scan: my_time_compare() compared signed packed values as
+# unsigned, so a negative constant truncated to 00:00:00 made the range
+# open and lost the row equal to the truncated bound.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a TIME(0), KEY ka (a));
+INSERT INTO t1 VALUES (1,'00:00:01'), (2,'00:00:00'), (3,'-00:00:01'), (4,'12:00:00');
+SELECT id FROM t1 IGNORE INDEX (ka) WHERE a >= '-00:00:00.000001' ORDER BY id;
+id
+1
+2
+4
+SELECT id FROM t1 FORCE INDEX (ka) WHERE a >= '-00:00:00.000001' ORDER BY id;
+id
+1
+2
+4
+SELECT id FROM t1 FORCE INDEX (ka) WHERE a > '-00:00:00.000001' ORDER BY id;
+id
+1
+2
+4
+SELECT id FROM t1 FORCE INDEX (ka) WHERE a >= '-00:00:00' ORDER BY id;
+id
+1
+2
+4
+DROP TABLE t1;
+#
+# End of 13.3 tests
 #

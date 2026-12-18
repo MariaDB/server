@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2011, Oracle and/or its affiliates.
-   Copyright (c) 2008, 2017, MariaDB Corporation.
+   Copyright (c) 2008, 2021, MariaDB Corporation.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -52,10 +52,11 @@
 #include "sql_priv.h"
 #include "key.h"                                // key_cmp_if_same
 #include "sql_select.h"
+#include "opt_context_store_replay.h"
 
 static bool find_key_for_maxmin(bool max_fl, TABLE_REF *ref, Field* field,
                                 COND *cond, uint *range_fl,
-                                uint *key_prefix_length);
+                                uint *key_prefix_length, bool *reverse);
 static int reckey_in_range(bool max_fl, TABLE_REF *ref, Field* field,
                             COND *cond, uint range_fl, uint prefix_len);
 static int maxmin_in_range(bool max_fl, Field* field, COND *cond);
@@ -77,13 +78,17 @@ static int maxmin_in_range(bool max_fl, Field* field, COND *cond);
     #			Multiplication of number of rows in all tables
 */
 
-static ulonglong get_exact_record_count(List<TABLE_LIST> &tables)
+static ulonglong get_exact_record_count(THD *thd, List<TABLE_LIST> &tables)
 {
   ulonglong count= 1;
   TABLE_LIST *tl;
   List_iterator<TABLE_LIST> ti(tables);
   while ((tl= ti++))
   {
+    if (thd->opt_ctx_replay)
+    {
+      thd->opt_ctx_replay->infuse_table_rows(tl->table);
+    }
     ha_rows tmp= tl->table->file->records();
     if (tmp == HA_POS_ERROR)
       return ULONGLONG_MAX;
@@ -101,6 +106,7 @@ static ulonglong get_exact_record_count(List<TABLE_LIST> &tables)
   @item_field       Field used in MIN()
   @range_fl         Whether range endpoint is strict less than
   @prefix_len       Length of common key part for the range
+  @reverse          Whether key part used is reverse descending index
   
   @retval
     0               No errors
@@ -109,12 +115,15 @@ static ulonglong get_exact_record_count(List<TABLE_LIST> &tables)
 
 static int get_index_min_value(TABLE *table, TABLE_REF *ref,
                                Item_field *item_field, uint range_fl,
-                               uint prefix_len)
+                               uint prefix_len, bool reverse)
 {
   int error;
   
   if (!ref->key_length)
-    error= table->file->ha_index_first(table->record[0]);
+  {
+    error= reverse ? table->file->ha_index_last(table->record[0]) :
+                     table->file->ha_index_first(table->record[0]);
+  }
   else 
   {
     /*
@@ -139,6 +148,8 @@ static int get_index_min_value(TABLE *table, TABLE_REF *ref,
       error= table->file->ha_index_read_map(table->record[0],
                                             ref->key_buff,
                                             make_prev_keypart_map(ref->key_parts),
+                                            reverse ?
+                                            HA_READ_PREFIX_LAST_OR_PREV :
                                             HA_READ_KEY_OR_NEXT);
     else
     {
@@ -154,6 +165,7 @@ static int get_index_min_value(TABLE *table, TABLE_REF *ref,
       error= table->file->ha_index_read_map(table->record[0],
                                             ref->key_buff,
                                             make_prev_keypart_map(ref->key_parts),
+                                            reverse ? HA_READ_BEFORE_KEY :
                                             HA_READ_AFTER_KEY);
       /* 
          If the found record is outside the group formed by the search
@@ -194,27 +206,37 @@ static int get_index_min_value(TABLE *table, TABLE_REF *ref,
   @param table      Table object
   @param ref        Reference to the structure where we store the key value
   @range_fl         Whether range endpoint is strict greater than
+  @reverse          Whether the key part used is reverse descending index
   
   @retval
     0               No errors
     HA_ERR_...      Otherwise
 */
 
-static int get_index_max_value(TABLE *table, TABLE_REF *ref, uint range_fl)
+static int get_index_max_value(TABLE *table, TABLE_REF *ref, uint range_fl,
+                               bool reverse)
 {
-  return (ref->key_length ?
-          table->file->ha_index_read_map(table->record[0], ref->key_buff,
-                                         make_prev_keypart_map(ref->key_parts),
-                                         range_fl & NEAR_MAX ?
-                                         HA_READ_BEFORE_KEY : 
-                                         HA_READ_PREFIX_LAST_OR_PREV) :
-          table->file->ha_index_last(table->record[0]));
+  if (ref->key_length)
+  {
+    return table->file->ha_index_read_map(table->record[0], ref->key_buff,
+                                          make_prev_keypart_map(ref->key_parts),
+                                          range_fl & NEAR_MAX ?
+                                          (reverse ? HA_READ_AFTER_KEY :
+                                           HA_READ_BEFORE_KEY) :
+                                          (reverse ? HA_READ_KEY_OR_NEXT :
+                                           HA_READ_PREFIX_LAST_OR_PREV));
+  }
+  else
+  {
+    return reverse ? table->file->ha_index_first(table->record[0]) :
+                     table->file->ha_index_last(table->record[0]);
+  }
 }
 
 
 
 /**
-  Substitutes constants for some COUNT(), MIN() and MAX() functions.
+  Substitutes constants for some COUNT, ANY_VALUE, MIN and MAX functions.
 
   @param thd                   thread handler
   @param tables                list of leaves of join table tree
@@ -316,6 +338,9 @@ int opt_sum_query(THD *thd,
     else
     {
       error= tl->table->file->info(HA_STATUS_VARIABLE | HA_STATUS_NO_LOCK);
+
+      if (thd->opt_ctx_replay)
+        thd->opt_ctx_replay->infuse_table_rows(tl->table);
       if (unlikely(error))
       {
         tl->table->file->print_error(error, MYF(ME_FATAL));
@@ -340,15 +365,16 @@ int opt_sum_query(THD *thd,
         /*
           If the expr in COUNT(expr) can never be null we can change this
           to the number of rows in the tables if this number is exact and
-          there are no outer joins.
+          there are no outer joins and there is no filter clause.
         */
         if (!conds && !((Item_sum_count*) item)->get_arg(0)->maybe_null() &&
             !outer_tables && maybe_exact_count &&
-            ((item->used_tables() & OUTER_REF_TABLE_BIT) == 0))
+            ((item->used_tables() & OUTER_REF_TABLE_BIT) == 0) &&
+            !((Item_sum_count*) item)->has_filter())
         {
           if (!is_exact_count)
           {
-            if ((count= get_exact_record_count(tables)) == ULONGLONG_MAX)
+            if ((count= get_exact_record_count(thd, tables)) == ULONGLONG_MAX)
             {
               /* Error from handler in counting rows. Don't optimize count() */
               const_result= 0;
@@ -364,7 +390,19 @@ int opt_sum_query(THD *thd,
         break;
       case Item_sum::MIN_FUNC:
       case Item_sum::MAX_FUNC:
+      case Item_sum::ANY_VALUE_FUNC:
       {
+        /*
+          Do not attempt MIN/MAX constant replacement if a FILTER clause
+          is present on the aggregate. FILTER must be evaluated per-row and
+          cannot be folded by the index-based shortcut here.
+        */
+        if (item_sum->has_filter())
+        {
+          const_result= 0;
+          break;
+        }
+
         int is_max= MY_TEST(item_sum->sum_func() == Item_sum::MAX_FUNC);
         /*
           If MIN/MAX(expr) is the first part of a key or if all previous
@@ -378,6 +416,7 @@ int opt_sum_query(THD *thd,
           uchar key_buff[MAX_KEY_LENGTH];
           TABLE_REF ref;
           uint range_fl, prefix_len;
+          bool reverse= false;
 
           ref.key_buff= key_buff;
           Item_field *item_field= (Item_field*) (expr->real_item());
@@ -393,7 +432,7 @@ int opt_sum_query(THD *thd,
           */
           if (table->file->inited || (outer_tables & table->map) ||
               !find_key_for_maxmin(is_max, &ref, item_field->field, conds,
-                                   &range_fl, &prefix_len))
+                                   &range_fl, &prefix_len, &reverse))
           {
             const_result= 0;
             break;
@@ -402,20 +441,34 @@ int opt_sum_query(THD *thd,
           error= 0;
 
           table->file->info_push(INFO_KIND_FORCE_LIMIT_BEGIN, &info_limit);
+
+          /* Prepare to capture the MIN/MAX row for the optimizer context */
+          Opt_ctx_recorder_state state;
+          if (thd->opt_ctx_recorder)
+            thd->opt_ctx_recorder->prepare_captured_row_read(table, &state);
+
           if (!table->const_table)
           {
             if (likely(!(error= table->file->ha_index_init((uint) ref.key,
                                                            1))))
               error= (is_max ?
-                      get_index_max_value(table, &ref, range_fl) :
+                      get_index_max_value(table, &ref, range_fl, reverse) :
                       get_index_min_value(table, &ref, item_field, range_fl,
-                                          prefix_len));
+                                          prefix_len, reverse));
           }
           /* Verify that the read tuple indeed matches the search key */
 	  if (!error &&
               reckey_in_range(is_max, &ref, item_field->field,
                               conds, range_fl, prefix_len))
 	    error= HA_ERR_KEY_NOT_FOUND;
+
+          /* Capture the MIN/MAX row for the optimizer context */
+          if (Optimizer_context_recorder *rec= thd->opt_ctx_recorder)
+          {
+            if (!error)
+              rec->record_current_table_row(table);
+            rec->finish_captured_row_read(&state);
+          }
           if (!table->const_table)
           {
             table->file->ha_end_keyread();
@@ -899,6 +952,7 @@ static bool matching_cond(bool max_fl, TABLE_REF *ref, KEY *keyinfo,
   @param[in]     cond        WHERE condition
   @param[out]    range_fl    Bit flags for how to search if key is ok
   @param[out]    prefix_len  Length of prefix for the search range
+  @param[out]    reverse     Whether the key part used is descending index
 
   @note
     This function may set field->table->key_read to true,
@@ -914,7 +968,8 @@ static bool matching_cond(bool max_fl, TABLE_REF *ref, KEY *keyinfo,
       
 static bool find_key_for_maxmin(bool max_fl, TABLE_REF *ref,
                                 Field* field, COND *cond,
-                                uint *range_fl, uint *prefix_len)
+                                uint *range_fl, uint *prefix_len,
+                                bool *reverse)
 {
   if (!(field->flags & PART_KEY_FLAG))
     return FALSE;                               // Not key field
@@ -994,6 +1049,7 @@ static bool find_key_for_maxmin(bool max_fl, TABLE_REF *ref,
           */
           if (field->part_of_key.is_set(idx))
             table->file->ha_start_keyread(idx);
+          *reverse= part->key_part_flag & HA_REVERSE_SORT ? true : false;
           DBUG_RETURN(TRUE);
         }
       }
@@ -1010,7 +1066,7 @@ static bool find_key_for_maxmin(bool max_fl, TABLE_REF *ref,
   @param[in] ref            Reference to the key value and info
   @param[in] field          Field used the MIN/MAX expression
   @param[in] cond           WHERE condition
-  @param[in] range_fl       Says whether there is a condition to to be checked
+  @param[in] range_fl       Says whether there is a condition to be checked
   @param[in] prefix_len     Length of the constant part of the key
 
   @retval

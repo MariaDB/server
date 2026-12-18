@@ -1,4 +1,5 @@
 /* Copyright 2018-2025 Codership Oy <info@codership.com>
+   Copyright 2025-2026 MariaDB plc
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -21,6 +22,7 @@
 #include "sql_class.h"
 #include "debug_sync.h"
 #include "log.h"
+#include "wsrep_schema.h" // WSREP_SCHEMA, WSREP_STREAMING_TABLE
 
 extern "C" my_bool wsrep_on(const THD *thd)
 {
@@ -77,6 +79,12 @@ extern "C" const char *wsrep_thd_query(const THD *thd)
     // Mask away some security related details from error log
     case SQLCOM_CREATE_USER:
       return "CREATE USER";
+    case SQLCOM_ALTER_USER:
+      return "ALTER USER";
+    case SQLCOM_CREATE_SERVER:
+      return "CREATE SERVER";
+    case SQLCOM_ALTER_SERVER:
+      return "ALTER SERVER";
     case SQLCOM_GRANT:
       return "GRANT";
     case SQLCOM_REVOKE:
@@ -117,7 +125,7 @@ extern "C" void wsrep_thd_self_abort(THD *thd)
 
 extern "C" const char* wsrep_get_sr_table_name()
 {
-  return wsrep_sr_table_name_full;
+  return WSREP_SCHEMA "/" WSREP_STREAMING_TABLE;
 }
 
 extern "C" my_bool wsrep_get_debug()
@@ -226,6 +234,11 @@ extern "C" my_bool wsrep_thd_bf_abort(THD *bf_thd, THD *victim_thd,
    */
   if ((ret || !wsrep_on(victim_thd)) && signal)
   {
+    WSREP_DEBUG("wsrep_thd_bf_abort thread %ld sending "
+                "KILL_QUERY_HARD to %ld ret=%d signal %d",
+                bf_thd->thread_id,
+                victim_thd->thread_id,
+                ret, signal);
     victim_thd->wsrep_aborter= bf_thd->thread_id;
     victim_thd->awake_no_mutex(KILL_QUERY_HARD);
   } else {
@@ -294,6 +307,22 @@ extern "C" my_bool wsrep_thd_is_aborting(const MYSQL_THD thd)
   }
 
   return false;
+}
+
+/** Check if a wsrep applier is rolling back a transaction locally.
+
+This function is used for notifying InnoDB routines that this thread
+is rolling back a wsrep transaction locally.
+
+@param thd         thread handle
+
+@return true       if wsrep applier is rolling back a transaction locally
+@return false      otherwise
+
+*/
+extern "C" my_bool wsrep_thd_in_rollback(const THD *thd)
+{
+  return thd->wsrep_applier_is_in_rollback();
 }
 
 static inline enum wsrep::key::type

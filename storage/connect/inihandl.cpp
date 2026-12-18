@@ -621,18 +621,18 @@ void PROFILE_End(void)
   if (trace(3))
     htrc("PROFILE_End: CurProfile=%p N=%d\n", CurProfile, N_CACHED_PROFILES);
 
-	if (!CurProfile)						   //	Sergey Vojtovich
-		return;
-
   /* Close all opened files and free the cache structure */
   for (i = 0; i < N_CACHED_PROFILES; i++) {
+    CurProfile = MRUProfile[i];
+    if (!CurProfile)
+      continue;
     if (trace(3))
-      htrc("MRU=%s i=%d\n", SVP(MRUProfile[i]->filename), i);
+      htrc("MRU=%s i=%d\n", SVP(CurProfile->filename), i);
 
-//  CurProfile = MRUProfile[i];			Sergey Vojtovich
-//  PROFILE_ReleaseFile();					see MDEV-9997
-    free(MRUProfile[i]);
+    PROFILE_ReleaseFile();
+    memfree(CurProfile);
     } // endfor i
+    CurProfile = NULL;
 
 }  // end of PROFILE_End
 
@@ -1318,7 +1318,7 @@ BOOL WritePrivateProfileSection(LPCSTR section,
  * - note that this means if the buffer was to small to return even just
  *   the first section name then a single '\0' will be returned.
  * - the return value is the number of characters written in the buffer,
- *   except if the buffer was too smal in which case len-2 is returned
+ *   except if the buffer was too small in which case len-2 is returned
  *
  * Win2000:
  * - if the buffer is 0, 1 or 2 characters long then it is filled with

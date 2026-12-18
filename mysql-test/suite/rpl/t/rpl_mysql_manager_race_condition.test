@@ -66,7 +66,7 @@ create table t1 (a int);
 --echo # the mysql handle manager has started.
 --connection slave
 
---echo # Add test suppresssions so crash recovery messages don't fail the test
+--echo # Add test suppressions so crash recovery messages don't fail the test
 set session sql_log_bin=0;
 call mtr.add_suppression("mariadbd: Got error '145.*");
 call mtr.add_suppression("Checking table:.*");
@@ -91,7 +91,7 @@ set @@session.debug_dbug="+d,crash_before_writing_xid";
 --source include/wait_until_disconnected.inc
 
 --connection slave1
---error 2013,ER_CONNECTION_KILLED
+--error 2013,2026,ER_CONNECTION_KILLED
 --reap
 
 --echo # Restart mariadbd in recovery mode. Note --tc-heuristic-recover

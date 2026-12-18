@@ -33,7 +33,7 @@
 
   DESCRIPTION
     init_dynamic_array() initiates array and allocate space for
-    init_alloc eilements.
+    init_alloc elements.
     Array is usable even if space allocation failed, hence, the
     function never returns TRUE.
 
@@ -42,8 +42,9 @@
 */
 
 my_bool init_dynamic_array2(PSI_memory_key psi_key, DYNAMIC_ARRAY *array,
-                            uint element_size, void *init_buffer,
-                            uint init_alloc, uint alloc_increment, myf my_flags)
+                            size_t element_size, void *init_buffer,
+                            size_t init_alloc, size_t alloc_increment,
+                            myf my_flags)
 {
   DBUG_ENTER("init_dynamic_array2");
   if (!alloc_increment)
@@ -91,7 +92,7 @@ my_bool init_dynamic_array2(PSI_memory_key psi_key, DYNAMIC_ARRAY *array,
 my_bool insert_dynamic(DYNAMIC_ARRAY *array, const void * element)
 {
   void *buffer;
-  if (array->elements == array->max_element)
+  if (unlikely(array->elements == array->max_element))
   {						/* Call only when necessary */
     if (!(buffer=alloc_dynamic(array)))
       return TRUE;
@@ -101,7 +102,42 @@ my_bool insert_dynamic(DYNAMIC_ARRAY *array, const void * element)
     buffer=array->buffer+(array->elements * array->size_of_element);
     array->elements++;
   }
-  memcpy(buffer,element,(size_t) array->size_of_element);
+  memcpy(buffer, element, array->size_of_element);
+  return FALSE;
+}
+
+
+/* Fast version of appending to dynamic array */
+
+void init_append_dynamic(DYNAMIC_ARRAY_APPEND *append,
+                         DYNAMIC_ARRAY *array)
+{
+  append->array= array;
+  append->pos= array->buffer + array->elements * array->size_of_element;
+  append->end= array->buffer + array->max_element * array->size_of_element;
+}
+
+
+my_bool append_dynamic(DYNAMIC_ARRAY_APPEND *append,
+                       const void *element)
+{
+  DYNAMIC_ARRAY *array= append->array;
+  size_t size_of_element= array->size_of_element;
+  if (unlikely(append->pos == append->end))
+  {
+    void *buffer;
+    if (!(buffer=alloc_dynamic(array)))
+      return TRUE;
+    append->pos= (uchar*)buffer + size_of_element;
+    append->end= array->buffer + array->max_element * size_of_element;
+    memcpy(buffer, element, size_of_element);
+  }
+  else
+  {
+    array->elements++;
+    memcpy(append->pos, element, size_of_element);
+    append->pos+= size_of_element;
+  }
   return FALSE;
 }
 
@@ -199,7 +235,7 @@ void *pop_dynamic(DYNAMIC_ARRAY *array)
     FALSE	Ok
 */
 
-my_bool set_dynamic(DYNAMIC_ARRAY *array, const void *element, uint idx)
+my_bool set_dynamic(DYNAMIC_ARRAY *array, const void *element, size_t idx)
 {
   if (idx >= array->elements)
   {
@@ -210,7 +246,7 @@ my_bool set_dynamic(DYNAMIC_ARRAY *array, const void *element, uint idx)
     array->elements=idx+1;
   }
   memcpy(array->buffer+(idx * array->size_of_element),element,
-	 (size_t) array->size_of_element);
+         array->size_of_element);
   return FALSE;
 }
 
@@ -231,20 +267,20 @@ my_bool set_dynamic(DYNAMIC_ARRAY *array, const void *element, uint idx)
     TRUE	Allocation of new memory failed
 */
 
-my_bool allocate_dynamic(DYNAMIC_ARRAY *array, uint max_elements)
+my_bool allocate_dynamic(DYNAMIC_ARRAY *array, size_t max_elements)
 {
   DBUG_ENTER("allocate_dynamic");
 
   if (max_elements >= array->max_element)
   {
-    uint size;
+    size_t size;
     uchar *new_ptr;
     size= (max_elements + array->alloc_increment)/array->alloc_increment;
     size*= array->alloc_increment;
     if (array->malloc_flags & MY_INIT_BUFFER_USED)
     {
        /*
-         In this senerio, the buffer is statically preallocated,
+         In this scenario, the buffer is statically preallocated,
          so we have to create an all-new malloc since we overflowed
        */
        if (!(new_ptr= (uchar *) my_malloc(array->m_psi_key, size *
@@ -278,11 +314,11 @@ my_bool allocate_dynamic(DYNAMIC_ARRAY *array, uint max_elements)
       idx	Index of element wanted.
 */
 
-void get_dynamic(DYNAMIC_ARRAY *array, void *element, uint idx)
+void get_dynamic(DYNAMIC_ARRAY *array, void *element, size_t idx)
 {
-  if (idx >= array->elements)
+  if (unlikely(idx >= array->elements))
   {
-    DBUG_PRINT("warning",("To big array idx: %d, array size is %d",
+    DBUG_PRINT("warning",("To big array idx: %zu, array size is %zu",
                           idx,array->elements));
     bzero(element,array->size_of_element);
     return;
@@ -305,7 +341,7 @@ void delete_dynamic(DYNAMIC_ARRAY *array)
   /*
     Just mark as empty if we are using a static buffer
   */
-  if (!(array->malloc_flags & MY_INIT_BUFFER_USED) && array->buffer)
+  if (array->buffer && !(array->malloc_flags & MY_INIT_BUFFER_USED))
     my_free(array->buffer);
 
   array->buffer= 0;
@@ -321,7 +357,7 @@ void delete_dynamic(DYNAMIC_ARRAY *array)
       idx        Index of element to be deleted
 */
 
-void delete_dynamic_element(DYNAMIC_ARRAY *array, uint idx)
+void delete_dynamic_element(DYNAMIC_ARRAY *array, size_t idx)
 {
   char *ptr= (char*) array->buffer+array->size_of_element*idx;
   array->elements--;
@@ -340,7 +376,7 @@ void delete_dynamic_element(DYNAMIC_ARRAY *array, uint idx)
                  deleting the array;
 */
 void delete_dynamic_with_callback(DYNAMIC_ARRAY *array, FREE_FUNC f) {
-  uint i;
+  size_t i;
   char *ptr= (char*) array->buffer;
   for (i= 0; i < array->elements; i++, ptr+= array->size_of_element) {
     f(ptr);
@@ -358,7 +394,7 @@ void delete_dynamic_with_callback(DYNAMIC_ARRAY *array, FREE_FUNC f) {
 
 void freeze_size(DYNAMIC_ARRAY *array)
 {
-  uint elements;
+  size_t elements;
 
   /*
     Do nothing if we are using a static buffer
@@ -376,28 +412,128 @@ void freeze_size(DYNAMIC_ARRAY *array)
   }
 }
 
-#ifdef NOT_USED
-/*
-  Get the index of a dynamic element
-
-  SYNOPSIS
-    get_index_dynamic()
-     array	Array
-     element Whose element index
-
-*/
-
-int get_index_dynamic(DYNAMIC_ARRAY *array, void* element)
+int mem_root_dynamic_array_resize_not_allowed(MEM_ROOT_DYNAMIC_ARRAY *array)
 {
-  size_t ret;
-  if (array->buffer > (uchar*) element)
-    return -1;
-
-  ret= ((uchar*) element - array->buffer) /  array->size_of_element;
-  if (ret > array->elements)
-    return -1;
-
-  return ret;
-
+  return (array->malloc_flags & MY_BUFFER_NO_RESIZE);
 }
-#endif
+
+int mem_root_dynamic_array_init(MEM_ROOT *current_mem_root,
+                                PSI_memory_key psi_key,
+                                MEM_ROOT_DYNAMIC_ARRAY *array,
+                                size_t element_size, void *init_buffer,
+                                size_t init_alloc, size_t alloc_increment,
+                                myf my_flags)
+{
+  DBUG_ENTER("init_mem_root_dynamic_array");
+
+  array->elements=0;
+  array->max_element=init_alloc;
+  array->alloc_increment=alloc_increment;
+  array->size_of_element=element_size;
+  array->m_psi_key= psi_key;
+  array->malloc_flags= my_flags;
+  array->mem_root= current_mem_root;
+
+  if ((array->buffer= (uchar*)init_buffer))
+  {
+    array->malloc_flags|= MY_INIT_BUFFER_USED;
+    memset(array->buffer, 0, array->size_of_element*array->max_element);
+    DBUG_RETURN(FALSE);
+  }
+
+  if (!alloc_increment && !(my_flags & MY_BUFFER_NO_RESIZE))
+  {
+    alloc_increment=MY_MAX((8192-MALLOC_OVERHEAD)/element_size,16);
+    if (init_alloc > 8 && alloc_increment > init_alloc * 2)
+      alloc_increment=init_alloc*2;
+  }
+
+  /*
+    Since the dynamic array is usable even if allocation fails here malloc
+    should not throw an error
+  */
+  if (init_alloc &&
+      !(array->buffer= (uchar*) alloc_root(array->mem_root,
+                                           array->size_of_element*
+                                                 array->max_element)))
+    array->max_element=0;
+  memset(array->buffer, 0, array->size_of_element*array->max_element);
+
+  DBUG_RETURN(FALSE);
+}
+
+void mem_root_dynamic_array_reset(MEM_ROOT_DYNAMIC_ARRAY *array)
+{
+  memset(array->buffer, 0, (array->size_of_element)*(array->max_element));
+}
+
+
+int mem_root_allocate_dynamic(MEM_ROOT *mem_root,
+                              MEM_ROOT_DYNAMIC_ARRAY *array,
+                              size_t idx)
+{
+  DBUG_ENTER("allocate_dynamic");
+
+  if (idx >= array->max_element)
+  {
+    size_t size;
+    uchar *new_ptr;
+
+    if (mem_root_dynamic_array_resize_not_allowed(array))
+      DBUG_RETURN(TRUE);
+
+    size= (idx + array->alloc_increment);
+    if (array->malloc_flags & MY_INIT_BUFFER_USED)
+    {
+       /*
+         In this senerio, the buffer is statically preallocated,
+         so we have to create an all-new malloc since we overflowed
+       */
+       if (!(new_ptr= (uchar *) alloc_root(mem_root,
+                                           size * array->size_of_element)))
+         DBUG_RETURN(TRUE);
+       array->malloc_flags&= ~MY_INIT_BUFFER_USED;
+    }
+    else if (!(new_ptr= (uchar*) alloc_root(mem_root, size*array->size_of_element)))
+      DBUG_RETURN(TRUE);
+    /* copy old elements first. */
+    memcpy(new_ptr, array->buffer,
+              array->max_element * array->size_of_element);
+    /* set the remainging memory to 0. */
+    memset(new_ptr+((array->max_element) * array->size_of_element), 0,
+           (size - array->max_element) * array->size_of_element);
+    array->buffer= new_ptr;
+    array->max_element= size;
+  }
+  DBUG_RETURN(FALSE);
+}
+
+/*
+  Note: If these two are merged, the resultant function will have to have
+  a conditional block of code. Now, these are called in recursive functions.
+  and although in non-recursive case it would probably not matter much,
+  calling functions with conditional block recursively introduces performance
+  delay.
+
+  Hence, to avoid the performance issue, where we know for sure
+  that there will be no need to resize, directly get value. And
+  in other places where there might be a need to resize the array,
+  use the one with resize.
+*/
+inline void* mem_root_dynamic_array_get_val(MEM_ROOT_DYNAMIC_ARRAY *array, size_t idx)
+{
+  void* element_ptr;
+
+  DBUG_ASSERT(idx < array->max_element);
+
+  // Calculate the pointer to the desired element in the array
+  element_ptr = array->buffer + (idx * array->size_of_element);
+  return element_ptr;
+}
+
+inline void mem_root_dynamic_array_copy_values(MEM_ROOT_DYNAMIC_ARRAY *dest, MEM_ROOT_DYNAMIC_ARRAY *src)
+{
+  size_t number_of_elements= dest->max_element < src->max_element ? dest->max_element : src->max_element;
+
+  memcpy(dest->buffer, src->buffer, dest->size_of_element * number_of_elements);
+}

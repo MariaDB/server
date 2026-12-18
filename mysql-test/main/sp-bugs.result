@@ -150,28 +150,28 @@ TESTF_bug11763507()
 0
 SHOW FUNCTION STATUS LIKE  'testf_bug11763507';
 Db	Name	Type	Definer	Modified	Created	Security_type	Comment	character_set_client	collation_connection	Database Collation
-test	testf_bug11763507	FUNCTION	root@localhost	#	#	DEFINER		latin1	latin1_swedish_ci	latin1_swedish_ci
+test	testf_bug11763507	FUNCTION	root@localhost	#	#	DEFINER		latin1	latin1_swedish_ci	utf8mb4_uca1400_ai_ci
 SHOW FUNCTION STATUS WHERE NAME='testf_bug11763507';
 Db	Name	Type	Definer	Modified	Created	Security_type	Comment	character_set_client	collation_connection	Database Collation
-test	testf_bug11763507	FUNCTION	root@localhost	#	#	DEFINER		latin1	latin1_swedish_ci	latin1_swedish_ci
+test	testf_bug11763507	FUNCTION	root@localhost	#	#	DEFINER		latin1	latin1_swedish_ci	utf8mb4_uca1400_ai_ci
 SHOW FUNCTION STATUS LIKE  'TESTF_bug11763507';
 Db	Name	Type	Definer	Modified	Created	Security_type	Comment	character_set_client	collation_connection	Database Collation
-test	testf_bug11763507	FUNCTION	root@localhost	#	#	DEFINER		latin1	latin1_swedish_ci	latin1_swedish_ci
+test	testf_bug11763507	FUNCTION	root@localhost	#	#	DEFINER		latin1	latin1_swedish_ci	utf8mb4_uca1400_ai_ci
 SHOW FUNCTION STATUS WHERE NAME='TESTF_bug11763507';
 Db	Name	Type	Definer	Modified	Created	Security_type	Comment	character_set_client	collation_connection	Database Collation
-test	testf_bug11763507	FUNCTION	root@localhost	#	#	DEFINER		latin1	latin1_swedish_ci	latin1_swedish_ci
+test	testf_bug11763507	FUNCTION	root@localhost	#	#	DEFINER		latin1	latin1_swedish_ci	utf8mb4_uca1400_ai_ci
 SHOW CREATE FUNCTION testf_bug11763507;
 Function	sql_mode	Create Function	character_set_client	collation_connection	Database Collation
 testf_bug11763507		CREATE DEFINER=`root`@`localhost` FUNCTION `testf_bug11763507`() RETURNS int(11)
 BEGIN
 RETURN 0;
-END	latin1	latin1_swedish_ci	latin1_swedish_ci
+END	latin1	latin1_swedish_ci	utf8mb4_uca1400_ai_ci
 SHOW CREATE FUNCTION TESTF_bug11763507;
 Function	sql_mode	Create Function	character_set_client	collation_connection	Database Collation
 TESTF_bug11763507		CREATE DEFINER=`root`@`localhost` FUNCTION `TESTF_bug11763507`() RETURNS int(11)
 BEGIN
 RETURN 0;
-END	latin1	latin1_swedish_ci	latin1_swedish_ci
+END	latin1	latin1_swedish_ci	utf8mb4_uca1400_ai_ci
 CALL testp_bug11763507();
 PROCEDURE testp_bug11763507
 PROCEDURE testp_bug11763507
@@ -180,28 +180,28 @@ PROCEDURE testp_bug11763507
 PROCEDURE testp_bug11763507
 SHOW PROCEDURE STATUS LIKE  'testp_bug11763507';
 Db	Name	Type	Definer	Modified	Created	Security_type	Comment	character_set_client	collation_connection	Database Collation
-test	testp_bug11763507	PROCEDURE	root@localhost	#	#	DEFINER		latin1	latin1_swedish_ci	latin1_swedish_ci
+test	testp_bug11763507	PROCEDURE	root@localhost	#	#	DEFINER		latin1	latin1_swedish_ci	utf8mb4_uca1400_ai_ci
 SHOW PROCEDURE STATUS WHERE NAME='testp_bug11763507';
 Db	Name	Type	Definer	Modified	Created	Security_type	Comment	character_set_client	collation_connection	Database Collation
-test	testp_bug11763507	PROCEDURE	root@localhost	#	#	DEFINER		latin1	latin1_swedish_ci	latin1_swedish_ci
+test	testp_bug11763507	PROCEDURE	root@localhost	#	#	DEFINER		latin1	latin1_swedish_ci	utf8mb4_uca1400_ai_ci
 SHOW PROCEDURE STATUS LIKE  'TESTP_bug11763507';
 Db	Name	Type	Definer	Modified	Created	Security_type	Comment	character_set_client	collation_connection	Database Collation
-test	testp_bug11763507	PROCEDURE	root@localhost	#	#	DEFINER		latin1	latin1_swedish_ci	latin1_swedish_ci
+test	testp_bug11763507	PROCEDURE	root@localhost	#	#	DEFINER		latin1	latin1_swedish_ci	utf8mb4_uca1400_ai_ci
 SHOW PROCEDURE STATUS WHERE NAME='TESTP_bug11763507';
 Db	Name	Type	Definer	Modified	Created	Security_type	Comment	character_set_client	collation_connection	Database Collation
-test	testp_bug11763507	PROCEDURE	root@localhost	#	#	DEFINER		latin1	latin1_swedish_ci	latin1_swedish_ci
+test	testp_bug11763507	PROCEDURE	root@localhost	#	#	DEFINER		latin1	latin1_swedish_ci	utf8mb4_uca1400_ai_ci
 SHOW CREATE PROCEDURE testp_bug11763507;
 Procedure	sql_mode	Create Procedure	character_set_client	collation_connection	Database Collation
 testp_bug11763507		CREATE DEFINER=`root`@`localhost` PROCEDURE `testp_bug11763507`()
 BEGIN
 SELECT "PROCEDURE testp_bug11763507";
-END	latin1	latin1_swedish_ci	latin1_swedish_ci
+END	latin1	latin1_swedish_ci	utf8mb4_uca1400_ai_ci
 SHOW CREATE PROCEDURE TESTP_bug11763507;
 Procedure	sql_mode	Create Procedure	character_set_client	collation_connection	Database Collation
 TESTP_bug11763507		CREATE DEFINER=`root`@`localhost` PROCEDURE `TESTP_bug11763507`()
 BEGIN
 SELECT "PROCEDURE testp_bug11763507";
-END	latin1	latin1_swedish_ci	latin1_swedish_ci
+END	latin1	latin1_swedish_ci	utf8mb4_uca1400_ai_ci
 SELECT specific_name FROM INFORMATION_SCHEMA.ROUTINES WHERE specific_name LIKE 'testf_bug11763507';
 specific_name
 testf_bug11763507
@@ -341,7 +341,7 @@ create procedure p1() select * from _t1;
 show create procedure p1;
 Procedure	sql_mode	Create Procedure	character_set_client	collation_connection	Database Collation
 p1		CREATE DEFINER=`root`@`localhost` PROCEDURE `p1`()
-select * from _t1	latin1	latin1_swedish_ci	latin1_swedish_ci
+select * from _t1	latin1	latin1_swedish_ci	utf8mb4_uca1400_ai_ci
 select routine_definition from information_schema.routines where routine_schema=database() and specific_name='p1';
 routine_definition
 select * from _t1
@@ -398,4 +398,107 @@ DROP PROCEDURE p;
 DROP FUNCTION f;
 #
 # End of 10.5 tests
+#
+#
+# MDEV-38861 heap-use-after-free in Prepared_statement::execute()
+#
+# A routine must not be removed from the SP cache while it is executing.
+#
+# DROP of the running routine
+create procedure p0()
+begin
+prepare stmt from "drop procedure p0";
+execute stmt;
+end$$
+call p0();
+call p0();
+ERROR 42000: PROCEDURE test.p0 does not exist
+deallocate prepare stmt;
+# CREATE OR REPLACE of the running routine
+create procedure p0()
+begin
+prepare stmt from "create or replace procedure p0() begin select 1 as replaced; end";
+execute stmt;
+end$$
+call p0();
+call p0();
+replaced
+1
+deallocate prepare stmt;
+drop procedure p0;
+# Recursive call after the self-DROP, with the default recursion depth
+set @save_depth=@@max_sp_recursion_depth;
+set @@max_sp_recursion_depth=0;
+create procedure p0()
+begin
+prepare stmt from "drop procedure p0";
+execute stmt;
+call p0();
+end$$
+call p0();
+ERROR HY000: Recursive limit 0 (as set by the max_sp_recursion_depth variable) was exceeded for routine p0
+call p0();
+ERROR 42000: PROCEDURE test.p0 does not exist
+deallocate prepare stmt;
+set @@max_sp_recursion_depth=@save_depth;
+# DROP of the caller, which then keeps running
+create procedure outer_p()
+begin
+call inner_p();
+select 'outer survived' as state;
+end$$
+create procedure inner_p()
+begin
+prepare stmt from "drop procedure outer_p";
+execute stmt;
+end$$
+call outer_p();
+state
+outer survived
+call outer_p();
+ERROR 42000: PROCEDURE test.outer_p does not exist
+deallocate prepare stmt;
+drop procedure inner_p;
+#
+# MDEV-41470 Server crashes in check_grant / delete_precheck on 2nd execution of SP
+#
+CREATE TABLE t1 (a INT);
+CREATE TABLE t2 (a INT);
+CREATE FUNCTION f1() RETURNS INT RETURN (SELECT COUNT(*) FROM t1, t2);
+CREATE VIEW v1 AS SELECT f1();
+CREATE PROCEDURE p1() DELETE FROM v1;
+CALL p1;
+ERROR HY000: The target table v1 of the DELETE is not updatable
+CALL p1;
+ERROR HY000: The target table v1 of the DELETE is not updatable
+DROP PROCEDURE p1;
+DROP VIEW v1;
+DROP FUNCTION f1;
+DROP TABLE t1, t2;
+#
+# End of 11.4 tests
+#
+#
+# MDEV-36876 Crash during the Item_subselect::init - outer_select is NULL
+#
+# Vectors are not allowed for SOME/ANY
+select row(1, 2) = some(select row(1, 2));
+ERROR 21000: Operand should contain 1 column(s)
+# Fine
+select 1 = some(select 1) = all(select 1);
+1 = some(select 1) = all(select 1)
+1
+# Comparison between vector and scalar
+select row(1, 2) = some(select 1) = all(select 1);
+ERROR 21000: Operand should contain 2 column(s)
+# Same
+create table t1 (dt datetime(6) default row(1, 2) = some(select 1) = all(select 1));
+ERROR 21000: Operand should contain 1 column(s)
+create procedure test_proc (id varchar(255))
+begin
+declare dt datetime(6) default row(1, 2) = some(select 1) = all(select 1);
+end$$
+drop procedure test_proc;
+#
+# End of 11.8 tests
 #

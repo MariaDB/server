@@ -17,6 +17,7 @@
 #define JSON_WRITER_INCLUDED
 
 #include "my_base.h"
+#include "sql_string.h"
 
 #if !defined(NDEBUG) || defined(JSON_WRITER_UNIT_TEST) || defined ENABLED_JSON_WRITER_CONSISTENCY_CHECKS
 #include <set>
@@ -26,13 +27,16 @@
 #endif
 
 #ifdef JSON_WRITER_UNIT_TEST
-#include "sql_string.h"
-constexpr uint FAKE_SELECT_LEX_ID= UINT_MAX;
 // Also, mock objects are defined in my_json_writer-t.cc
 #define VALIDITY_ASSERT(x) if (!(x)) this->invalid_json= true;
 #else
-#include "sql_select.h"
+#include "sql_class.h"  // For class THD
+#include "log.h" // for sql_print_error
+#ifndef NDEBUG
 #define VALIDITY_ASSERT(x) DBUG_ASSERT(x)
+#else
+#define VALIDITY_ASSERT(x) do { } while (0)
+#endif
 #endif
 
 #include <type_traits>
@@ -40,8 +44,10 @@ constexpr uint FAKE_SELECT_LEX_ID= UINT_MAX;
 class Opt_trace_stmt;
 class Opt_trace_context;
 class Json_writer;
-struct TABLE_LIST;
 
+struct TABLE;
+struct st_join_table;
+using JOIN_TAB= struct st_join_table;
 
 /*
   Single_line_formatting_helper is used by Json_writer to do better formatting
@@ -51,8 +57,8 @@ struct TABLE_LIST;
 
     arrayName : [ "boo", 123, 456 ] 
 
-  and actually print them on one line. Arrrays that occupy too much space on
-  the line, or have nested members cannot be printed on one line.
+  and actually print them on one line. Arrays that occupy too much space on
+  the line, or have nested members, cannot be printed on one line.
   
   We hook into JSON printing functions and try to detect the pattern. While
   detecting the pattern, we will accumulate "boo", 123, 456 as strings.
@@ -74,7 +80,7 @@ class Single_line_formatting_helper
   };
 
   /*
-    This works like a finite automaton. 
+    This works like a finite automation.
 
     state=DISABLED means the helper is disabled - all on_XXX functions will
     return false (which means "not handled") and do nothing.
@@ -216,6 +222,7 @@ class Json_writer
     produce an invalid JSON document (e.g. JSON array having named elements).
   */
   std::vector<bool> named_items_expectation;
+  std::stack<std::set<std::string> > named_items;
 
   bool named_item_expected() const;
 
@@ -235,10 +242,19 @@ public:
   Json_writer& add_member(const char *name, size_t len);
   
   /* Add atomic values */
+
+  /* All const char* arguments are strings in utf8mb4 */
   void add_str(const char* val);
   void add_str(const char* val, size_t num_bytes);
   void add_str(const String &str);
   void add_str(Item *item);
+
+  /*
+    Add a string for which the caller has done both
+    escaping and quoting needed in JSON.
+    It can also take an already-serialized JSON scalar.
+  */
+  void add_escaped_quoted_str(const char* val, size_t len);
   void add_table_name(const JOIN_TAB *tab);
   void add_table_name(const TABLE* table);
 
@@ -250,9 +266,6 @@ public:
   void add_null();
 
 private:
-  void add_unquoted_str(const char* val);
-  void add_unquoted_str(const char* val, size_t len);
-
   bool on_add_str(const char *str, size_t num_bytes);
   void on_start_object();
 
@@ -402,7 +415,7 @@ public:
   virtual ~Json_writer_struct() = default;
 #endif
 
-  bool trace_started() const
+  inline bool trace_started() const
   {
     return my_writer != 0;
   }
@@ -518,8 +531,12 @@ public:
   }
   Json_writer_object& add(const char *name, const char *value, size_t num_bytes)
   {
-    add_member(name);
-    context.add_str(value, num_bytes);
+    DBUG_ASSERT(!closed);
+    if (my_writer)
+    {
+      add_member(name);
+      context.add_str(value, num_bytes);
+    }
     return *this;
   }
   Json_writer_object& add(const char *name, const LEX_CSTRING &value)
@@ -653,7 +670,7 @@ public:
   {
     DBUG_ASSERT(!closed);
     if (my_writer)
-      context.add_ll(static_cast<longlong>(value));
+      my_writer->add_ull(value);
     return *this;
   }
   Json_writer_array& add(longlong value)
@@ -670,12 +687,18 @@ public:
       context.add_double(value);
     return *this;
   }
+  /*
+    On _WIN64, size_t is the same type as ulonglong, so the overload above
+    already covers it. Everywhere else size_t needs its own overload, which
+    must print unsigned, just like the ulonglong one, so that the output does
+    not depend on the platform.
+  */
   #ifndef _WIN64
   Json_writer_array& add(size_t value)
   {
     DBUG_ASSERT(!closed);
     if (my_writer)
-      context.add_ll(static_cast<longlong>(value));
+      my_writer->add_ull(static_cast<ulonglong>(value));
     return *this;
   }
   #endif
@@ -733,7 +756,7 @@ public:
 /*
   RAII-based class to disable writing into the JSON document
   The tracing is disabled as soon as the object is created.
-  The destuctor is called as soon as we exit the scope of the object
+  The destructor is called as soon as we exit the scope of the object
   and the tracing is enabled back.
 */
 
@@ -749,7 +772,7 @@ public:
   RAII-based helper class to detect incorrect use of Json_writer.
 
   The idea is that a function typically must leave Json_writer at the same
-  identation level as it was when it was invoked. Leaving it at a different 
+  indentation level as it was when it was invoked. Leaving it at a different
   level typically means we forgot to close an object or an array
 
   So, here is a way to guard
@@ -784,5 +807,15 @@ public:
   }
 #endif
 };
+
+/*
+  @brief
+    Escape and quote a JSON string and save it into *out. The result is
+    a complete, double-quoted JSON string value, ready to be appended
+    as-is (see add_escaped_quoted_str()).
+*/
+int json_escape_to_string(const String *str, String *out);
+int json_escape_to_string(const char *str, size_t len, CHARSET_INFO *cs,
+                          String *out);
 
 #endif

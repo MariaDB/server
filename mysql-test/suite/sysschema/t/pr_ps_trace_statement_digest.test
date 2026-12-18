@@ -31,7 +31,7 @@ SET @digest.insert = (SELECT DIGEST FROM performance_schema.events_statements_hi
 SELECT * FROM t1;
 SET @digest.select = (SELECT DIGEST FROM performance_schema.events_statements_history WHERE THREAD_ID = @threadid AND SQL_TEXT LIKE 'SELECT * FROM t1');
 
-# Get digets of a SHOW statement (doesn't support EXPLAIN)
+# Get digest of a SHOW statement (doesn't support EXPLAIN)
 SHOW CREATE TABLE test.t1;
 SET @digest.show = (SELECT DIGEST FROM performance_schema.events_statements_history WHERE THREAD_ID = @threadid AND SQL_TEXT LIKE 'SHOW CREATE TABLE test.t1');
 
@@ -63,3 +63,18 @@ SET @threadid      = NULL,
     @digest.insert = NULL,
     @digest.select = NULL,
     @digest.show   = NULL;
+
+--echo #
+--echo # MDEV-42005 sys.diagnostics(), sys.ps_trace_thread() and sys.ps_trace_statement_digest() leave session sql_log_bin disabled
+--echo #
+
+connect (con1,localhost,root,,);
+select @@sql_log_bin;
+--disable_result_log
+call sys.ps_trace_statement_digest('00000000000000000000000000000000', 0, 0.1, FALSE, TRUE);
+--enable_result_log
+select @@sql_log_bin;
+disconnect con1;
+connection default;
+
+--echo # End of 10.11 tests

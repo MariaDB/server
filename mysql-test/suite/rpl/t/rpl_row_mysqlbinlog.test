@@ -98,9 +98,10 @@ sync_slave_with_master;
 stop slave;
 --source include/wait_for_slave_to_stop.inc
 connection master;
+--source include/kill_binlog_dump_threads.inc
 reset master;
 connection slave;
-reset slave;
+--source include/reset_slave.inc
 start slave;
 --source include/wait_for_slave_to_start.inc
 connection master;
@@ -165,9 +166,10 @@ sync_slave_with_master;
 stop slave;
 --source include/wait_for_slave_to_stop.inc
 connection master;
+--source include/kill_binlog_dump_threads.inc
 reset master;
 connection slave;
-reset slave;
+--source include/reset_slave.inc
 start slave;
 --source include/wait_for_slave_to_start.inc
 connection master;
@@ -228,9 +230,10 @@ sync_slave_with_master;
 stop slave;
 --source include/wait_for_slave_to_stop.inc
 connection master;
+--source include/kill_binlog_dump_threads.inc
 reset master;
 connection slave;
-reset slave;
+--source include/reset_slave.inc
 start slave;
 --source include/wait_for_slave_to_start.inc
 connection master;
@@ -238,7 +241,7 @@ connection master;
 create table t4 (f text character set utf8);
 create table t5 (f text character set cp932); 
 --exec $MYSQL --default-character-set=utf8 test -e "insert into t4 values(_utf8'ã‚½')"
---exec $MYSQL --default-character-set=cp932 test -e "insert into t5 values(_cp932'ƒ\');"
+--exec $MYSQL --default-character-set=cp932 test -e "insert into t5 values(UNHEX('835C'))"
 flush logs;
 rename table t4 to t04, t5 to t05;
 --exec $MYSQL_BINLOG $MYSQLD_DATADIR/master-bin.000001 | $MYSQL --default-character-set=utf8

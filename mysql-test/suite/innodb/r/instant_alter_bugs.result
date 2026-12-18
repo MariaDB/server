@@ -1,3 +1,4 @@
+ALTER DATABASE test CHARACTER SET latin1 COLLATE latin1_swedish_ci;
 SET @save_stats_persistent = @@GLOBAL.innodb_stats_persistent;
 SET GLOBAL innodb_stats_persistent = 0;
 #
@@ -156,7 +157,7 @@ t2	CREATE TABLE `t2` (
   `status` enum('a','b','c') DEFAULT NULL,
   PRIMARY KEY (`f1`),
   KEY `idx1` (`f2`),
-  CONSTRAINT `t2_ibfk_1` FOREIGN KEY (`f2`) REFERENCES `t1` (`f1`)
+  CONSTRAINT `1` FOREIGN KEY (`f2`) REFERENCES `t1` (`f1`)
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
 ALTER TABLE t2 CHANGE status status VARCHAR(20) DEFAULT NULL;
 DROP TABLE t2, t1;
@@ -537,4 +538,5 @@ INSERT INTO t1 VALUES(1);
 DROP TABLE t1;
 # End of 10.5 tests
 # End of 10.6 tests
+ALTER DATABASE test CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_ci;
 SET GLOBAL innodb_stats_persistent = @save_stats_persistent;

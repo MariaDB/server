@@ -2,7 +2,7 @@
 
 Copyright (c) 2005, 2016, Oracle and/or its affiliates. All Rights Reserved.
 Copyright (c) 2012, Facebook Inc.
-Copyright (c) 2014, 2022, MariaDB Corporation.
+Copyright (c) 2014, 2023, MariaDB Corporation.
 
 This program is free software; you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
@@ -29,7 +29,6 @@ Created June 2005 by Marko Makela
 #include "fsp0types.h"
 #include "page0page.h"
 #include "buf0checksum.h"
-#include "ut0crc32.h"
 #include "zlib.h"
 #include "span.h"
 
@@ -409,8 +408,6 @@ inline void mtr_t::zmemcpy(const buf_block_t &b, void *dest, const void *str,
 static void page_zip_compress_write_log(buf_block_t *block,
                                         dict_index_t *index, mtr_t *mtr)
 {
-  ut_ad(!index->is_ibuf());
-
   if (!mtr->is_logged())
     return;
 
@@ -428,7 +425,7 @@ static void page_zip_compress_write_log(buf_block_t *block,
   else
     trailer_size*= PAGE_ZIP_DIR_SLOT_SIZE;
   /* Add the space occupied by BLOB pointers. */
-  trailer_size+= page_zip->n_blobs * BTR_EXTERN_FIELD_REF_SIZE;
+  trailer_size+= page_zip->n_blobs() * BTR_EXTERN_FIELD_REF_SIZE;
   ut_a(page_zip->m_end > PAGE_DATA);
   compile_time_assert(FIL_PAGE_DATA <= PAGE_DATA);
   ut_a(page_zip->m_end + trailer_size <= page_zip_get_size(page_zip));
@@ -464,8 +461,7 @@ page_zip_get_n_prev_extern(
 	ut_ad(page_is_leaf(page));
 	ut_ad(page_is_comp(page));
 	ut_ad(dict_table_is_comp(index->table));
-	ut_ad(dict_index_is_clust(index));
-	ut_ad(!dict_index_is_ibuf(index));
+	ut_ad(index->is_primary());
 
 	heap_no = rec_get_heap_no_new(rec);
 	ut_ad(heap_no >= PAGE_HEAP_NO_USER_LOW);
@@ -1239,6 +1235,25 @@ page_zip_compress_clust(
 func_exit:
 	return(err);}
 
+inline void page_zip_des_t::set_n_blobs_and_empty(ulint n_blobs) noexcept
+{
+  ut_ad(n_blobs < 1U << (STATE_BITS - N_BLOBS_SHIFT));
+  /* This snapshot-then-fetch_add does not race with PROMOTE/OLD: those
+  two flag bits sit outside the (NONEMPTY | n_blobs) mask used below, so
+  they cancel out of the computed delta exactly, whatever value they hold
+  at the time the fetch_add executes.
+
+  The one input this trick is not immune to is a concurrent write to
+  NONEMPTY or n_blobs themselves. That cannot happen here: every writer of
+  either (page_zip_write_rec() and its siblings, page_zip_compress(),
+  page_zip_decompress_low()) holds the page's own exclusive latch, the
+  same precondition this function relies on. */
+  uint16_t s= uint16_t((n_blobs << N_BLOBS_SHIFT) -
+                       (get_state() & (1 << NONEMPTY | ~0U << N_BLOBS_SHIFT)));
+  if (s)
+    state.fetch_add(s, std::memory_order_relaxed);
+}
+
 /** Attempt to compress a ROW_FORMAT=COMPRESSED page.
 @retval true on success
 @retval false on failure; block->page.zip will be left intact. */
@@ -1283,7 +1298,6 @@ page_zip_compress(
 	ut_ad(page_simple_validate_new((page_t*) page));
 	ut_ad(page_zip_simple_validate(page_zip));
 	ut_ad(dict_table_is_comp(index->table));
-	ut_ad(!dict_index_is_ibuf(index));
 
 	MEM_CHECK_DEFINED(page, srv_page_size);
 
@@ -1341,7 +1355,8 @@ page_zip_compress(
 		}
 	}
 #endif /* PAGE_ZIP_COMPRESS_DBG */
-	page_zip_stat[page_zip->ssize - 1].compressed++;
+	const auto ssize_1 = page_zip->ssize() - 1;
+	page_zip_stat[ssize_1].compressed++;
 	if (cmp_per_index_enabled) {
 		mysql_mutex_lock(&page_zip_stat_per_index_mutex);
 		page_zip_stat_per_index[ind_id].compressed++;
@@ -1493,8 +1508,7 @@ err_exit:
 		}
 
 		const uint64_t time_diff = (my_interval_timer() - ns) / 1000;
-		page_zip_stat[page_zip->ssize - 1].compressed_usec
-			+= time_diff;
+		page_zip_stat[ssize_1].compressed_usec += time_diff;
 		if (cmp_per_index_enabled) {
 			mysql_mutex_lock(&page_zip_stat_per_index_mutex);
 			page_zip_stat_per_index[ind_id].compressed_usec
@@ -1525,8 +1539,7 @@ err_exit:
 	page_zip->m_start =
 #endif /* UNIV_DEBUG */
 		page_zip->m_end = uint16_t(PAGE_DATA + c_stream.total_out);
-	page_zip->m_nonempty = FALSE;
-	page_zip->n_blobs = unsigned(n_blobs) & ((1U << 12) - 1);
+	page_zip->set_n_blobs_and_empty(n_blobs);
 	/* Copy those header fields that will not be written
 	in buf_flush_init_for_writing() */
 	memcpy_aligned<8>(page_zip->data + FIL_PAGE_PREV, page + FIL_PAGE_PREV,
@@ -1560,8 +1573,8 @@ err_exit:
 	}
 #endif /* PAGE_ZIP_COMPRESS_DBG */
 	const uint64_t time_diff = (my_interval_timer() - ns) / 1000;
-	page_zip_stat[page_zip->ssize - 1].compressed_ok++;
-	page_zip_stat[page_zip->ssize - 1].compressed_usec += time_diff;
+	page_zip_stat[ssize_1].compressed_ok++;
+	page_zip_stat[ssize_1].compressed_usec += time_diff;
 	if (cmp_per_index_enabled) {
 		mysql_mutex_lock(&page_zip_stat_per_index_mutex);
 		page_zip_stat_per_index[ind_id].compressed_ok++;
@@ -2367,6 +2380,7 @@ zlib_done:
 #ifdef UNIV_DEBUG
 	page_zip->m_start = uint16_t(PAGE_DATA + d_stream->total_in);
 #endif /* UNIV_DEBUG */
+	ut_ad(!page_zip->is_nonempty());
 
 	/* Apply the modification log. */
 	{
@@ -2381,7 +2395,9 @@ zlib_done:
 			return(FALSE);
 		}
 		page_zip->m_end = uint16_t(mod_log_ptr - page_zip->data);
-		page_zip->m_nonempty = mod_log_ptr != d_stream->next_in;
+		if (mod_log_ptr != d_stream->next_in) {
+			page_zip->set_nonempty();
+		}
 	}
 
 	if (UNIV_UNLIKELY
@@ -2520,6 +2536,7 @@ zlib_done:
 	}
 
 	ut_d(page_zip->m_start = uint16_t(PAGE_DATA + d_stream->total_in));
+	ut_ad(!page_zip->is_nonempty());
 
 	/* Apply the modification log. */
 	{
@@ -2535,7 +2552,9 @@ zlib_done:
 			return(FALSE);
 		}
 		page_zip->m_end = uint16_t(mod_log_ptr - page_zip->data);
-		page_zip->m_nonempty = mod_log_ptr != d_stream->next_in;
+		if (mod_log_ptr != d_stream->next_in) {
+			page_zip->set_nonempty();
+		}
 	}
 
 	if (UNIV_UNLIKELY(page_zip_get_trailer_len(page_zip, FALSE)
@@ -2851,6 +2870,7 @@ zlib_done:
 	}
 
 	ut_d(page_zip->m_start = uint16_t(PAGE_DATA + d_stream->total_in));
+	ut_ad(!page_zip->is_nonempty());
 
 	/* Apply the modification log. */
 	{
@@ -2866,7 +2886,9 @@ zlib_done:
 			return(FALSE);
 		}
 		page_zip->m_end = uint16_t(mod_log_ptr - page_zip->data);
-		page_zip->m_nonempty = mod_log_ptr != d_stream->next_in;
+		if (mod_log_ptr != d_stream->next_in) {
+			page_zip->set_nonempty();
+		}
 	}
 
 	if (UNIV_UNLIKELY(page_zip_get_trailer_len(page_zip, TRUE)
@@ -2886,6 +2908,10 @@ zlib_done:
 		* (DATA_TRX_ID_LEN + DATA_ROLL_PTR_LEN);
 
 	/* Restore the uncompressed columns in heap_no order. */
+
+	/* Count the BLOB pointers locally, so that the atomic
+	page_zip->add_n_blobs() is invoked only once. */
+	ulint	n_blobs = 0;
 
 	for (slot = 0; slot < n_dense; slot++) {
 		ulint	i;
@@ -2949,7 +2975,7 @@ zlib_done:
 				memcpy(dst, externs,
 				       BTR_EXTERN_FIELD_REF_SIZE);
 
-				page_zip->n_blobs++;
+				n_blobs++;
 			} else {
 				/* Deleted record:
 				clear the BLOB pointer */
@@ -2957,6 +2983,10 @@ zlib_done:
 				       BTR_EXTERN_FIELD_REF_SIZE);
 			}
 		}
+	}
+
+	if (n_blobs) {
+		page_zip->add_n_blobs(n_blobs);
 	}
 
 	return(TRUE);
@@ -3105,7 +3135,7 @@ zlib_error:
 	}
 
 	/* Decompress the user records. */
-	page_zip->n_blobs = 0;
+	page_zip->set_n_blobs_and_empty(0);
 	d_stream.next_out = page + PAGE_ZIP_START;
 
 	{
@@ -3200,8 +3230,10 @@ page_zip_decompress(
 	}
 
 	const uint64_t time_diff = (my_interval_timer() - ns) / 1000;
-	page_zip_stat[page_zip->ssize - 1].decompressed++;
-	page_zip_stat[page_zip->ssize - 1].decompressed_usec += time_diff;
+	const auto ssize_1 = page_zip->ssize() - 1;
+
+	page_zip_stat[ssize_1].decompressed++;
+	page_zip_stat[ssize_1].decompressed_usec += time_diff;
 
 	index_id_t	index_id = btr_page_get_index_id(page);
 
@@ -3313,14 +3345,15 @@ page_zip_validate_low(
 	MEM_CHECK_DEFINED(page_zip->data, page_zip_get_size(page_zip));
 
 	page_zip_des_t temp_page_zip(*page_zip);
+	temp_page_zip.set_n_blobs_and_empty(0);
 	valid = page_zip_decompress_low(&temp_page_zip, temp_page, TRUE);
 	if (!valid) {
 		fputs("page_zip_validate(): failed to decompress\n", stderr);
 		goto func_exit;
 	}
-	if (page_zip->n_blobs != temp_page_zip.n_blobs) {
+	if (page_zip->n_blobs() != temp_page_zip.n_blobs()) {
 		page_zip_fail(("page_zip_validate: n_blobs: %u!=%u\n",
-			       page_zip->n_blobs, temp_page_zip.n_blobs));
+			       page_zip->n_blobs(), temp_page_zip.n_blobs()));
 		valid = FALSE;
 	}
 #ifdef UNIV_DEBUG
@@ -3335,10 +3368,10 @@ page_zip_validate_low(
 			       page_zip->m_end, temp_page_zip.m_end));
 		valid = FALSE;
 	}
-	if (page_zip->m_nonempty != temp_page_zip.m_nonempty) {
+	if (page_zip->is_nonempty() != temp_page_zip.is_nonempty()) {
 		page_zip_fail(("page_zip_validate(): m_nonempty: %u!=%u\n",
-			       page_zip->m_nonempty,
-			       temp_page_zip.m_nonempty));
+			       page_zip->is_nonempty(),
+			       temp_page_zip.is_nonempty()));
 		valid = FALSE;
 	}
 	if (memcmp(page + PAGE_HEADER, temp_page + PAGE_HEADER,
@@ -3545,19 +3578,19 @@ page_zip_write_rec_ext(
 	ut_ad(data + rec_offs_data_size(offsets)
 	      - (DATA_TRX_ID_LEN + DATA_ROLL_PTR_LEN)
 	      - n_ext * FIELD_REF_SIZE
-	      < externs - FIELD_REF_SIZE * page_zip->n_blobs);
+	      < externs - FIELD_REF_SIZE * page_zip->n_blobs());
 
 	if (n_ext) {
 		ulint	blob_no = page_zip_get_n_prev_extern(
 			page_zip, rec, index);
-		byte*	ext_end = externs - page_zip->n_blobs * FIELD_REF_SIZE;
-		ut_ad(blob_no <= page_zip->n_blobs);
+		byte*	ext_end = externs - page_zip->n_blobs()
+			* FIELD_REF_SIZE;
+		ut_ad(blob_no <= page_zip->n_blobs());
 		externs -= blob_no * FIELD_REF_SIZE;
 
 		if (create) {
-			page_zip->n_blobs = (page_zip->n_blobs + n_ext)
-				& ((1U << 12) - 1);
 			ASSERT_ZERO_BLOB(ext_end - n_ext * FIELD_REF_SIZE);
+			page_zip->add_n_blobs(n_ext);
 			if (ulint len = ulint(externs - ext_end)) {
 				byte* ext_start = ext_end
 					- n_ext * FIELD_REF_SIZE;
@@ -3568,7 +3601,7 @@ page_zip_write_rec_ext(
 			}
 		}
 
-		ut_a(blob_no + n_ext <= page_zip->n_blobs);
+		ut_a(blob_no + n_ext <= page_zip->n_blobs());
 	}
 
 	for (i = 0; i < rec_offs_n_fields(offsets); i++) {
@@ -3814,7 +3847,15 @@ void page_zip_write_rec(buf_block_t *block, const byte *rec,
 	mtr->zmemcpy(*block, page_zip->m_end,
 		     data - page_zip->data - page_zip->m_end);
 	page_zip->m_end = uint16_t(data - page_zip->data);
-	page_zip->m_nonempty = TRUE;
+	/* If the flag is already set, avoid the atomic read-modify-write.
+	On x86, it is a full barrier: it waits until all earlier stores,
+	such as the m_end store above, are in the cache. It also needs
+	exclusive ownership of the cache line of the flag, which other
+	threads can concurrently access, for example in buf_page_t::fix().
+	The load in is_nonempty() needs neither. */
+	if (!page_zip->is_nonempty()) {
+		page_zip->set_nonempty();
+	}
 
 #ifdef UNIV_ZIP_DEBUG
 	ut_a(page_zip_validate(page_zip, page_align(rec), index));
@@ -3867,7 +3908,7 @@ page_zip_write_blob_ptr(
 
 	blob_no = page_zip_get_n_prev_extern(page_zip, rec, index)
 		+ rec_get_n_extern_new(rec, index, n);
-	ut_a(blob_no < page_zip->n_blobs);
+	ut_a(blob_no < page_zip->n_blobs());
 
 	externs = page_zip->data + page_zip_get_size(page_zip)
 		- (page_dir_get_n_heap(page) - PAGE_HEAP_NO_USER_LOW)
@@ -4341,15 +4382,16 @@ void page_zip_dir_delete(buf_block_t *block, byte *rec,
 
     /* Shift and zero fill the array of BLOB pointers. */
     ulint blob_no = page_zip_get_n_prev_extern(page_zip, rec, index);
-    ut_a(blob_no + n_ext <= page_zip->n_blobs);
+    const auto n_blobs= page_zip->n_blobs();
+    ut_a(blob_no + n_ext <= n_blobs);
 
     byte *externs= page_zip->data + page_zip_get_size(page_zip) -
       (page_dir_get_n_heap(block->page.frame) - PAGE_HEAP_NO_USER_LOW) *
       PAGE_ZIP_CLUST_LEAF_SLOT_SIZE;
-    byte *ext_end= externs - page_zip->n_blobs * FIELD_REF_SIZE;
+    byte *ext_end= externs - n_blobs * FIELD_REF_SIZE;
 
     /* Shift and zero fill the array. */
-    if (const ulint ext_len= ulint(page_zip->n_blobs - n_ext - blob_no) *
+    if (const ulint ext_len= ulint(n_blobs - n_ext - blob_no) *
         BTR_EXTERN_FIELD_REF_SIZE)
     {
       memmove(ext_end + n_ext * FIELD_REF_SIZE, ext_end, ext_len);
@@ -4358,7 +4400,7 @@ void page_zip_dir_delete(buf_block_t *block, byte *rec,
     }
     memset(ext_end, 0, n_ext * FIELD_REF_SIZE);
     mtr->memset(*block, ext_end - page_zip->data, n_ext * FIELD_REF_SIZE, 0);
-    page_zip->n_blobs = (page_zip->n_blobs - n_ext) & ((1U << 12) - 1);
+    page_zip->sub_n_blobs(n_ext);
   }
 
   /* The compression algorithm expects info_bits and n_owned
@@ -4373,10 +4415,6 @@ Reorganize and compress a page.  This is a low-level operation for
 compressed pages, to be used when page_zip_compress() fails.
 On success, redo log will be written.
 The function btr_page_reorganize() should be preferred whenever possible.
-IMPORTANT: if page_zip_reorganize() is invoked on a leaf page of a
-non-clustered index, the caller must update the insert buffer free
-bits in the same mini-transaction in such a way that the modification
-will be redo-logged.
 @return error code
 @retval DB_FAIL on overflow; the block_zip will be left intact */
 dberr_t
@@ -4391,13 +4429,11 @@ page_zip_reorganize(
 	bool		restore)/*!< whether to restore on failure */
 {
 	page_t*		page		= buf_block_get_frame(block);
-	buf_block_t*	temp_block;
 	page_t*		temp_page;
 
 	ut_ad(mtr->memo_contains_flagged(block, MTR_MEMO_PAGE_X_FIX));
 	ut_ad(block->page.zip.data);
 	ut_ad(page_is_comp(page));
-	ut_ad(!dict_index_is_ibuf(index));
 	ut_ad(!index->table->is_temporary());
 	/* Note that page_zip_validate(page_zip, page, index) may fail here. */
 	MEM_CHECK_DEFINED(page, srv_page_size);
@@ -4407,9 +4443,9 @@ page_zip_reorganize(
 	/* Disable logging */
 	mtr_log_t	log_mode = mtr_set_log_mode(mtr, MTR_LOG_NONE);
 
-	temp_block = buf_block_alloc();
-	btr_search_drop_page_hash_index(block, false);
-	temp_page = temp_block->page.frame;
+	btr_search_drop_page_hash_index(block, nullptr);
+	buf_tmp_buffer_t *tmp_buf= buf_pool.scratch_buf_reserve();
+	temp_page= tmp_buf->frame();
 
 	/* Copy the old page to temporary space */
 	memcpy_aligned<UNIV_PAGE_SIZE_MIN>(temp_page, block->page.frame,
@@ -4431,8 +4467,7 @@ page_zip_reorganize(
 	do not copy the lock bits yet */
 
 	dberr_t err = page_copy_rec_list_end_no_locks(
-		block, temp_block, page_get_infimum_rec(temp_page),
-		index, mtr);
+		block, page_get_infimum_rec(temp_page), index, mtr);
 
 	/* Copy the PAGE_MAX_TRX_ID or PAGE_ROOT_AUTO_INC. */
 	memcpy_aligned<8>(page + (PAGE_HEADER + PAGE_MAX_TRX_ID),
@@ -4479,10 +4514,10 @@ page_zip_reorganize(
 
 		err = DB_FAIL;
 	} else {
-		lock_move_reorganize_page(block, temp_block);
+		lock_move_reorganize_page(block, temp_page);
 	}
 
-	buf_block_free(temp_block);
+	tmp_buf->release();
 	return err;
 }
 
@@ -4504,7 +4539,6 @@ page_zip_copy_recs(
 
 	ut_ad(mtr->memo_contains_flagged(block, MTR_MEMO_PAGE_X_FIX));
 	ut_ad(mtr->memo_contains_page_flagged(src, MTR_MEMO_PAGE_X_FIX));
-	ut_ad(!dict_index_is_ibuf(index));
 	ut_ad(!index->table->is_temporary());
 #ifdef UNIV_ZIP_DEBUG
 	/* The B-tree operations that call this function may set
@@ -4514,7 +4548,7 @@ page_zip_copy_recs(
 	ut_a(page_zip_validate_low(src_zip, src, index, TRUE));
 #endif /* UNIV_ZIP_DEBUG */
 	ut_a(page_zip_get_size(page_zip) == page_zip_get_size(src_zip));
-	if (UNIV_UNLIKELY(src_zip->n_blobs)) {
+	if (UNIV_UNLIKELY(src_zip->n_blobs())) {
 		ut_a(page_is_leaf(src));
 		ut_a(dict_index_is_clust(index));
 	}
@@ -4553,13 +4587,7 @@ page_zip_copy_recs(
 		ut_ad(!page_is_leaf(src) == !page_get_max_trx_id(src));
 	}
 
-	/* Copy all fields of src_zip to page_zip, except the pointer
-	to the compressed data page. */
-	{
-		page_zip_t*	data = page_zip->data;
-		new (page_zip) page_zip_des_t(*src_zip, false);
-		page_zip->data = data;
-	}
+	page_zip->copy_from(*src_zip);
 	ut_ad(page_zip_get_trailer_len(page_zip, dict_index_is_clust(index))
 	      + page_zip->m_end < page_zip_get_size(page_zip));
 
@@ -4600,11 +4628,11 @@ uint32_t page_zip_calc_checksum(const void *data, size_t size, bool use_adler)
 	ut_ad(size > FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID);
 
 	if (!use_adler) {
-		return ut_crc32(s + FIL_PAGE_OFFSET,
-				FIL_PAGE_LSN - FIL_PAGE_OFFSET)
-			^ ut_crc32(s + FIL_PAGE_TYPE, 2)
-			^ ut_crc32(s + FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID,
-				   size - FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID);
+		return my_crc32c(0, s + FIL_PAGE_OFFSET,
+				 FIL_PAGE_LSN - FIL_PAGE_OFFSET)
+			^ my_crc32c(0, s + FIL_PAGE_TYPE, 2)
+			^ my_crc32c(0, s + FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID,
+				    size - FIL_PAGE_ARCH_LOG_NO_OR_SPACE_ID);
 	} else {
 		adler = adler32(0L, s + FIL_PAGE_OFFSET,
 				FIL_PAGE_LSN - FIL_PAGE_OFFSET);

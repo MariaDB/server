@@ -22,6 +22,11 @@
 
 #ifndef MYSQL_PERFORMANCE_SCHEMA_INTERFACE_H
 #define MYSQL_PERFORMANCE_SCHEMA_INTERFACE_H
+/**
+  @defgroup Instrumentation_interface Instrumentation Interface
+  @ingroup plugin_api_services_for_plugins
+  @{
+*/
 
 #ifndef MY_GLOBAL_INCLUDED
 /*
@@ -54,7 +59,6 @@
 #ifdef _WIN32
 typedef struct thread_attr pthread_attr_t;
 typedef DWORD pthread_t;
-typedef DWORD pthread_key_t;
 #endif
 
 /*
@@ -103,10 +107,6 @@ struct sql_digest_storage;
 /**
   @file mysql/psi/psi.h
   Performance schema instrumentation interface.
-
-  @defgroup Instrumentation_interface Instrumentation Interface
-  @ingroup Performance_schema
-  @{
 */
 
 /**
@@ -848,7 +848,7 @@ typedef unsigned int PSI_socket_key;
 #ifdef HAVE_PSI_1
 
 /**
-  @defgroup Group_PSI_v1 Application Binary Interface, version 1
+  @defgroup Group_PSI_v1 Application Binary Interface, Version 1
   @ingroup Instrumentation_interface
   @{
 */
@@ -1482,8 +1482,8 @@ typedef void (*destroy_cond_v1_t)(struct PSI_cond *cond);
 
 /**
   Socket instrumentation initialisation API.
-  @param key the registered mutex key
-  @param socket descriptor
+  @param key the registered socket key
+  @param fd the socket descriptor
   @param addr the socket ip address
   @param addr_len length of socket ip address
   @return an instrumented socket
@@ -1509,7 +1509,7 @@ typedef struct PSI_table_share* (*get_table_share_v1_t)
 
 /**
   Release a table share.
-  @param info the table share to release
+  @param share the table share to release
 */
 typedef void (*release_table_share_v1_t)(struct PSI_table_share *share);
 
@@ -1546,7 +1546,6 @@ typedef void (*unbind_table_v1_t)
   Rebind a table handle to the current thread.
   This operation happens when a table from the open table cache
   is reused for a thread.
-  @param table the table to unbind
 */
 typedef PSI_table* (*rebind_table_v1_t)
   (PSI_table_share *share, const void *identity, PSI_table *table);
@@ -1554,7 +1553,6 @@ typedef PSI_table* (*rebind_table_v1_t)
 /**
   Close an instrumentation table handle.
   Note that the table handle is invalid after this call.
-  @param table the table handle to close
 */
 typedef void (*close_table_v1_t)(struct TABLE_SHARE *server_share,
                                  struct PSI_table *table);
@@ -1588,6 +1586,7 @@ typedef int (*spawn_thread_v1_t)(PSI_thread_key key,
   Create instrumentation for a thread.
   @param key the registered key
   @param identity an address typical of the thread
+  @param thread_id the id of the thread
   @return an instrumented thread
 */
 typedef struct PSI_thread* (*new_thread_v1_t)
@@ -1596,7 +1595,7 @@ typedef struct PSI_thread* (*new_thread_v1_t)
 /**
   Assign a THD to an instrumented thread.
   @param thread the instrumented thread
-  @param THD the sql layer THD to assign
+  @param thd the sql layer THD to assign
 */
 typedef void (*set_thread_THD_v1_t)(struct PSI_thread *thread,
                                     THD *thd);
@@ -1624,6 +1623,12 @@ typedef void (*set_thread_os_id_v1_t)(struct PSI_thread *thread);
   @return the instrumentation for the running thread
 */
 typedef struct PSI_thread* (*get_thread_v1_t)(void);
+
+/**
+  Get name of the thread, according to the thread class.
+  The name is returns without the thread/subsystem prefix.
+*/
+typedef const char* (*get_thread_class_name_v1_t)(void);
 
 /**
   Assign a user name to the instrumented thread.
@@ -1774,8 +1779,8 @@ typedef void (*broadcast_cond_v1_t)
 /**
   Record an idle instrumentation wait start event.
   @param state data storage for the locker
-  @param file the source file name
-  @param line the source line number
+  @param src_file the source file name
+  @param src_line the source line number
   @return an idle locker, or NULL
 */
 typedef struct PSI_idle_locker* (*start_idle_wait_v1_t)
@@ -1793,8 +1798,8 @@ typedef void (*end_idle_wait_v1_t)
   @param state data storage for the locker
   @param mutex the instrumented mutex to lock
   @param op the operation to perform
-  @param file the source file name
-  @param line the source line number
+  @param src_file the source file name
+  @param src_line the source line number
   @return a mutex locker, or NULL
 */
 typedef struct PSI_mutex_locker* (*start_mutex_wait_v1_t)
@@ -1813,8 +1818,6 @@ typedef void (*end_mutex_wait_v1_t)
 
 /**
   Record a rwlock instrumentation read wait start event.
-  @param locker a thread locker for the running thread
-  @param must must block: 1 for lock, 0 for trylock
 */
 typedef struct PSI_rwlock_locker* (*start_rwlock_rdwait_v1_t)
   (struct PSI_rwlock_locker_state_v1 *state,
@@ -1832,8 +1835,6 @@ typedef void (*end_rwlock_rdwait_v1_t)
 
 /**
   Record a rwlock instrumentation write wait start event.
-  @param locker a thread locker for the running thread
-  @param must must block: 1 for lock, 0 for trylock
 */
 typedef struct PSI_rwlock_locker* (*start_rwlock_wrwait_v1_t)
   (struct PSI_rwlock_locker_state_v1 *state,
@@ -1851,8 +1852,6 @@ typedef void (*end_rwlock_wrwait_v1_t)
 
 /**
   Record a condition instrumentation wait start event.
-  @param locker a thread locker for the running thread
-  @param must must block: 1 for wait, 0 for timedwait
 */
 typedef struct PSI_cond_locker* (*start_cond_wait_v1_t)
   (struct PSI_cond_locker_state_v1 *state,
@@ -1871,9 +1870,12 @@ typedef void (*end_cond_wait_v1_t)
 
 /**
   Record a table instrumentation io wait start event.
-  @param locker a table locker for the running thread
-  @param file the source file name
-  @param line the source line number
+  @param state data storage for the locker
+  @param table the instrumented table to lock
+  @param op the operation to perform
+  @param index the index number to lock, or 0 if not applicable
+  @param src_file the source file name
+  @param src_line the source line number
 */
 typedef struct PSI_table_locker* (*start_table_io_wait_v1_t)
   (struct PSI_table_locker_state *state,
@@ -1893,9 +1895,6 @@ typedef void (*end_table_io_wait_v1_t)
 
 /**
   Record a table instrumentation lock wait start event.
-  @param locker a table locker for the running thread
-  @param file the source file name
-  @param line the source line number
 */
 typedef struct PSI_table_locker* (*start_table_lock_wait_v1_t)
   (struct PSI_table_locker_state *state,
@@ -1915,7 +1914,6 @@ typedef void (*unlock_table_v1_t)(struct PSI_table *table);
 /**
   Start a file instrumentation open operation.
   @param locker the file locker
-  @param op the operation to perform
   @param src_file the source file name
   @param src_line the source line number
 */
@@ -1951,7 +1949,6 @@ typedef void (*end_temp_file_open_wait_and_bind_to_descriptor_v1_t)
 /**
   Record a file instrumentation start event.
   @param locker a file locker for the running thread
-  @param op file operation to be performed
   @param count the number of bytes requested, or 0 if not applicable
   @param src_file the source file name
   @param src_line the source line number
@@ -1978,7 +1975,6 @@ typedef void (*end_file_wait_v1_t)
 /**
   Start a file instrumentation close operation.
   @param locker the file locker
-  @param op the operation to perform
   @param src_file the source file name
   @param src_line the source line number
 */
@@ -2025,6 +2021,7 @@ typedef void (*end_stage_v1_t) (void);
   @param state data storage for the locker
   @param key the statement instrumentation key
   @param charset client character set
+  @param sp_share the share
   @return a statement locker, or NULL
 */
 typedef struct PSI_statement_locker* (*get_thread_statement_locker_v1_t)
@@ -2034,7 +2031,7 @@ typedef struct PSI_statement_locker* (*get_thread_statement_locker_v1_t)
 /**
   Refine a statement locker to a more specific key.
   Note that only events declared mutable can be refined.
-  @param the statement locker for the current event
+  @param locker statement locker for the current event
   @param key the new key for the event
   @sa PSI_FLAG_MUTABLE
 */
@@ -2180,7 +2177,6 @@ typedef void (*inc_statement_sort_scan_t)
 /**
   Set a statement event "no index used" metric.
   @param locker the statement locker
-  @param count the metric value
 */
 typedef void (*set_statement_no_index_used_t)
   (struct PSI_statement_locker *locker);
@@ -2188,7 +2184,6 @@ typedef void (*set_statement_no_index_used_t)
 /**
   Set a statement event "no good index used" metric.
   @param locker the statement locker
-  @param count the metric value
 */
 typedef void (*set_statement_no_good_index_used_t)
   (struct PSI_statement_locker *locker);
@@ -2207,7 +2202,7 @@ typedef void (*end_statement_v1_t)
   @param state data storage for the locker
   @param xid the xid for this transaction
   @param trxid the InnoDB transaction id
-  @param iso_level isolation level for this transaction
+  @param isolation_level isolation level for this transaction
   @param read_only true if transaction access mode is read-only
   @param autocommit true if transaction is autocommit
   @return a transaction locker, or NULL
@@ -2231,7 +2226,7 @@ typedef void (*start_transaction_v1_t)
   Set the transaction xid.
   @param locker the transaction locker for this event
   @param xid the id of the XA transaction
-  #param xa_state is the state of the XA transaction
+  @param xa_state is the state of the XA transaction
 */
 typedef void (*set_transaction_xid_v1_t)
   (struct PSI_transaction_locker *locker,
@@ -2300,7 +2295,8 @@ typedef void (*end_transaction_v1_t)
 
 /**
   Record a socket instrumentation start event.
-  @param locker a socket locker for the running thread
+  @param state locker state for the running thread
+  @param socket the instrumented socket
   @param op socket operation to be performed
   @param count the number of bytes requested, or 0 if not applicable
   @param src_file the source file name
@@ -2340,7 +2336,6 @@ typedef void (*set_socket_state_v1_t)(struct PSI_socket *socket,
   @param fd the socket descriptor
   @param addr the socket ip address
   @param addr_len length of socket ip address
-  @param thread_id associated thread id
 */
 typedef void (*set_socket_info_v1_t)(struct PSI_socket *socket,
                                      const my_socket *fd,
@@ -2355,7 +2350,6 @@ typedef void (*set_socket_thread_owner_v1_t)(struct PSI_socket *socket);
 
 /**
   Get a prepare statement.
-  @param locker a statement locker for the running thread.
 */
 typedef PSI_prepared_stmt* (*create_prepared_stmt_v1_t)
   (void *identity, uint stmt_id, PSI_statement_locker *locker,
@@ -2369,7 +2363,7 @@ typedef void (*destroy_prepared_stmt_v1_t)
   (PSI_prepared_stmt *prepared_stmt);
 
 /**
-  repreare a prepare statement.
+  reprepare a prepare statement.
   @param prepared_stmt prepared statement.
 */
 typedef void (*reprepare_prepared_stmt_v1_t)
@@ -2402,8 +2396,7 @@ typedef struct PSI_digest_locker * (*digest_start_v1_t)
 /**
   Add a token to the current digest instrumentation.
   @param locker a digest locker for the current statement
-  @param token the lexical token to add
-  @param yylval the lexical token attributes
+  @param digest The digest storage to add the token to
 */
 typedef void (*digest_end_v1_t)
   (struct PSI_digest_locker *locker, const struct sql_digest_storage *digest);
@@ -2421,9 +2414,11 @@ typedef void (*drop_sp_v1_t)
 
 /**
   Acquire a sp share instrumentation.
-  @param type of stored program
-  @param schema name of stored program
-  @param name of stored program
+  @param object_type of stored program
+  @param schema_name of stored program
+  @param schema_name_length of stored program
+  @param object_name of stored program
+  @param object_name_length of stored program
   @return a stored program share instrumentation, or NULL
 */
 typedef struct PSI_sp_share* (*get_sp_share_v1_t)
@@ -2433,7 +2428,7 @@ typedef struct PSI_sp_share* (*get_sp_share_v1_t)
 
 /**
   Release a stored program share.
-  @param info the stored program share to release
+  @param share the stored program share to release
 */
 typedef void (*release_sp_share_v1_t)(struct PSI_sp_share *share);
 
@@ -2539,6 +2534,8 @@ struct PSI_v1
   set_thread_os_id_v1_t set_thread_os_id;
   /** @sa get_thread_v1_t. */
   get_thread_v1_t get_thread;
+  /** @sa get_thread_name_v1_t. */
+  get_thread_class_name_v1_t get_thread_class_name;
   /** @sa set_thread_user_v1_t. */
   set_thread_user_v1_t set_thread_user;
   /** @sa set_thread_account_v1_t. */
@@ -2761,7 +2758,7 @@ struct PSI_v1
 #ifdef HAVE_PSI_2
 
 /**
-  @defgroup Group_PSI_v2 Application Binary Interface, version 2
+  @defgroup Group_PSI_v2 Application Binary Interface, Version 2
   @ingroup Instrumentation_interface
   @{
 */

@@ -1,7 +1,7 @@
 /*****************************************************************************
 
 Copyright (c) 2012, 2016, Oracle and/or its affiliates. All Rights Reserved.
-Copyright (c) 2017, 2021, MariaDB Corporation.
+Copyright (c) 2017, 2023, MariaDB Corporation.
 
 This program is free software; you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
@@ -27,7 +27,6 @@ Created 2012-02-08 by Sunny Bains.
 #include "row0quiesce.h"
 #include "row0mysql.h"
 #include "buf0flu.h"
-#include "ibuf0ibuf.h"
 #include "srv0start.h"
 #include "trx0purge.h"
 
@@ -47,45 +46,38 @@ row_quiesce_write_index_fields(
 	FILE*			file,	/*!< in: file to write to */
 	THD*			thd)	/*!< in/out: session */
 {
-	byte			row[sizeof(ib_uint32_t) * 2];
+	byte			row[sizeof(ib_uint32_t) * 3];
 
 	for (ulint i = 0; i < index->n_fields; ++i) {
 		byte*			ptr = row;
 		const dict_field_t*	field = &index->fields[i];
 
 		mach_write_to_4(ptr, field->prefix_len);
-		ptr += sizeof(ib_uint32_t);
+		ptr += 4;
 
-		mach_write_to_4(ptr, field->fixed_len);
-
-		DBUG_EXECUTE_IF("ib_export_io_write_failure_9",
-				close(fileno(file)););
-
-		if (fwrite(row, 1, sizeof(row), file) != sizeof(row)) {
-
-			ib_senderrf(
-				thd, IB_LOG_LEVEL_WARN, ER_IO_WRITE_ERROR,
-				(ulong) errno, strerror(errno),
-				"while writing index fields.");
-
-			return(DB_IO_ERROR);
-		}
+		/* Since maximum fixed length can be
+		DICT_ANTELOPE_MAX_INDEX_COL_LEN, InnoDB
+		can use the 0th bit to store the
+		field descending information */
+		mach_write_to_4(ptr, field->fixed_len
+				     | uint32_t(field->descending) << 31);
+		ptr += 4;
 
 		const char* field_name = field->name ? field->name : "";
 		/* Include the NUL byte in the length. */
-		ib_uint32_t	len = static_cast<ib_uint32_t>(strlen(field_name) + 1);
-		mach_write_to_4(row, len);
+		uint32_t	len = uint32_t(strlen(field_name) + 1);
+		mach_write_to_4(ptr, len);
 
 		DBUG_EXECUTE_IF("ib_export_io_write_failure_10",
 				close(fileno(file)););
 
-		if (fwrite(row, 1,  sizeof(len), file) != sizeof(len)
+		if (fwrite(row, 1, sizeof(row), file) != sizeof(row)
 		    || fwrite(field_name, 1, len, file) != len) {
 
 			ib_senderrf(
 				thd, IB_LOG_LEVEL_WARN, ER_IO_WRITE_ERROR,
 				(ulong) errno, strerror(errno),
-				"while writing index column.");
+				"while writing index fields.");
 
 			return(DB_IO_ERROR);
 		}
@@ -218,6 +210,54 @@ row_quiesce_write_indexes(
 	return(err);
 }
 
+/** Compute dict_col_t::ord_part and dict_col_t::max_prefix
+of a column from the committed indexes that are present in
+the data dictionary cache, in the same way as
+dict_index_add_to_cache() would compute them when the table
+definition is being loaded from SYS_INDEXES.
+
+The cached values can be stale. A rolled back ADD INDEX
+can leave dict_col_t::ord_part set until the aborted index
+is removed from the dictionary cache by a subsequent DDL
+operation, and dict_col_t::max_prefix is never reset when an
+index is being dropped.
+@param table       table
+@param col         a column of the table
+@param max_prefix  computed dict_col_t::max_prefix
+@return computed dict_col_t::ord_part */
+static bool row_quiesce_col_ord_part(const dict_table_t &table,
+                                     const dict_col_t &col,
+                                     ulint &max_prefix)
+{
+  bool ord_part= false;
+  max_prefix= 0;
+
+  for (const dict_index_t* index= UT_LIST_GET_FIRST(table.indexes);
+       index; index= UT_LIST_GET_NEXT(indexes, index))
+  {
+    if (!index->is_committed())
+      continue;
+
+    for (unsigned i= 0; i < index->n_uniq; i++)
+    {
+      const dict_field_t& field= index->fields[i];
+      if (field.col != &col)
+        continue;
+
+      if (!field.prefix_len)
+      {
+        max_prefix= 0;
+        return true;
+      }
+
+      if (field.prefix_len > max_prefix)
+        max_prefix= field.prefix_len;
+      ord_part= true;
+    }
+  }
+  return ord_part;
+}
+
 /*********************************************************************//**
 Write the meta data (table columns) config file. Serialise the contents of
 dict_col_t structure, along with the column name. All fields are serialized
@@ -259,10 +299,15 @@ row_quiesce_write_table(
 		mach_write_to_4(ptr, col->ind);
 		ptr += sizeof(ib_uint32_t);
 
-		mach_write_to_4(ptr, col->ord_part);
+		/* Derive the values from the indexes rather than using
+		the cached dict_col_t fields, which can be stale. */
+		ulint	max_prefix;
+
+		mach_write_to_4(ptr, row_quiesce_col_ord_part(*table, *col,
+							      max_prefix));
 		ptr += sizeof(ib_uint32_t);
 
-		mach_write_to_4(ptr, col->max_prefix);
+		mach_write_to_4(ptr, max_prefix);
 
 		DBUG_EXECUTE_IF("ib_export_io_write_failure_2",
 				close(fileno(file)););
@@ -279,12 +324,10 @@ row_quiesce_write_table(
 		/* Write out the column name as [len, byte array]. The len
 		includes the NUL byte. */
 		ib_uint32_t	len;
-		const char*	col_name;
-
-		col_name = dict_table_get_col_name(table, dict_col_get_no(col));
+		const Lex_ident_column col_name = dict_table_get_col_name(table, dict_col_get_no(col));
 
 		/* Include the NUL byte in the length. */
-		len = static_cast<ib_uint32_t>(strlen(col_name) + 1);
+		len = static_cast<ib_uint32_t>(col_name.length + 1);
 		ut_a(len > 1);
 
 		mach_write_to_4(row, len);
@@ -293,7 +336,7 @@ row_quiesce_write_table(
 				close(fileno(file)););
 
 		if (fwrite(row, 1,  sizeof(len), file) != sizeof(len)
-		    || fwrite(col_name, 1, len, file) != len) {
+		    || fwrite(col_name.str, 1, len, file) != len) {
 
 			ib_senderrf(
 				thd, IB_LOG_LEVEL_WARN, ER_IO_WRITE_ERROR,
@@ -514,6 +557,7 @@ row_quiesce_table_start(
 	ut_a(trx->mysql_thd != 0);
 	ut_a(srv_n_purge_threads > 0);
 	ut_ad(!srv_read_only_mode);
+	ut_ad(!recv_sys.rpo);
 
 	ut_a(trx->mysql_thd != 0);
 
@@ -522,18 +566,6 @@ row_quiesce_table_start(
 
 	if (srv_undo_sources) {
 		purge_sys.stop();
-	}
-
-	for (ulint count = 0;
-	     ibuf_merge_space(table->space_id);
-	     ++count) {
-		if (trx_is_interrupted(trx)) {
-			goto aborted;
-		}
-		if (!(count % 20)) {
-			ib::info() << "Merging change buffer entries for "
-				<< table->name;
-		}
 	}
 
 	while (buf_flush_list_space(table->space)) {
@@ -624,8 +656,9 @@ row_quiesce_set_state(
 	trx_t*		trx)		/*!< in/out: transaction */
 {
 	ut_a(srv_n_purge_threads > 0);
+	ut_ad(!srv_read_only_mode || recv_sys.rpo);
 
-	if (srv_read_only_mode) {
+	if (recv_sys.rpo) {
 
 		ib_senderrf(trx->mysql_thd,
 			    IB_LOG_LEVEL_WARN, ER_READ_ONLY_MODE);

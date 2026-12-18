@@ -3,9 +3,10 @@
 # this collation before including this file
 #
 
---disable_warnings
-drop table if exists t1;
---enable_warnings
+
+--echo #
+--echo # Bug#31081 server crash in regexp function
+--echo #
 
 #
 # Create a table with two varchar(64) null-able column,

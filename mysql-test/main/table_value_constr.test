@@ -422,6 +422,7 @@ select * from t2;
 
 --echo # recursive CTE that uses VALUES structure(s) : that uses UNION ALL
 
+--sorted_result
 with recursive t2(a,b,st) as
 (
   values(1,1,1)
@@ -832,6 +833,7 @@ deallocate prepare stmt1;
 explain
 values (1,2);
 
+--source include/explain-no-costs.inc
 explain format=json
 values (1,2);
 
@@ -852,16 +854,19 @@ values (5,6)
 union
 values (1,2),(3,4);
 
+--source include/explain-no-costs.inc
 explain format=json
 select 1,2
 union
 values (1,2),(3,4);
 
+--source include/explain-no-costs.inc
 explain format=json
 values (1,2),(3,4)
 union
 select 1,2;
 
+--source include/explain-no-costs.inc
 explain format=json
 values (5,6)
 union
@@ -874,6 +879,7 @@ values (3,4)
 union
 values (1,2);
 
+--source include/explain-no-costs.inc
 explain format=json
 select 1,2
 union
@@ -898,16 +904,19 @@ values (1,2)
 union all
 values (1,2),(3,4);
 
+--source include/explain-no-costs.inc
 explain format=json
 values (1,2),(3,4)
 union all
 select 1,2;
 
+--source include/explain-no-costs.inc
 explain format=json
 select 1,2
 union
 values (1,2),(3,4);
 
+--source include/explain-no-costs.inc
 explain format=json
 values (1,2)
 union all
@@ -920,6 +929,7 @@ values (3,4)
 union all
 values (1,2);
 
+--source include/explain-no-costs.inc
 explain format=json
 select 1,2
 union all
@@ -932,6 +942,7 @@ values (1,2);
 analyze
 values (1,2);
 
+--source include/analyze-format.inc
 analyze format=json
 values (1,2);
 
@@ -952,16 +963,19 @@ values (5,6)
 union
 values (1,2),(3,4);
 
+--source include/analyze-format.inc
 analyze format=json
 select 1,2
 union
 values (1,2),(3,4);
 
+--source include/analyze-format.inc
 analyze format=json
 values (1,2),(3,4)
 union
 select 1,2;
 
+--source include/analyze-format.inc
 analyze format=json
 values (5,6)
 union
@@ -974,6 +988,7 @@ values (3,4)
 union
 values (1,2);
 
+--source include/analyze-format.inc
 analyze format=json
 select 1,2
 union
@@ -998,16 +1013,19 @@ values (1,2)
 union all
 values (1,2),(3,4);
 
+--source include/analyze-format.inc
 analyze format=json
 values (1,2),(3,4)
 union all
 select 1,2;
 
+--source include/analyze-format.inc
 analyze format=json
 select 1,2
 union
 values (1,2),(3,4);
 
+--source include/analyze-format.inc
 analyze format=json
 values (1,2)
 union all
@@ -1020,6 +1038,7 @@ values (3,4)
 union all
 values (1,2);
 
+--source include/analyze-format.inc
 analyze format=json
 select 1,2
 union all
@@ -1565,6 +1584,9 @@ values ((values (4)), (select 5)), ((select 2), (values (8)));
 
 values ((values (1) union values (1)));
 
+--error ER_SUBQUERY_NO_1_ROW
+values ((values (1) union all values (1)));
+
 values ((values (1) union values (1) union values (1)));
 
 values ((values ((values (4)))));
@@ -1814,4 +1836,49 @@ drop table t1,t2;
 
 --echo #
 --echo # End of 10.4 tests
+--echo #
+
+--echo #
+--echo # MDEV-42329 Assertion `(mem_root->flags & 4) == 0' failed in
+--echo #            mysql_insert_select_prepare() on the second execution
+--echo #            of INSERT ... VALUES ... UNION VALUES
+--echo #
+
+CREATE TABLE t1 (id INT, c VARCHAR(10));
+CREATE TABLE t2 (id INT, c VARCHAR(10));
+INSERT INTO t2 VALUES (9, 'z');
+
+PREPARE s FROM 'INSERT INTO t1 (id, c) VALUES (2, ''a'') UNION VALUES (3, ''b'')';
+EXECUTE s;
+EXECUTE s;
+EXECUTE s;
+PREPARE s FROM 'INSERT INTO t1 VALUES (2, ''a'') UNION ALL VALUES (3, ''b'')';
+EXECUTE s;
+EXECUTE s;
+PREPARE s FROM 'INSERT INTO t1 VALUES (2, ''a'') UNION SELECT * FROM t2';
+EXECUTE s;
+EXECUTE s;
+PREPARE s FROM 'INSERT INTO t1 VALUES (9, ''z''), (4, ''d'') EXCEPT SELECT * FROM t2';
+EXECUTE s;
+EXECUTE s;
+PREPARE s FROM 'INSERT INTO t1 VALUES (9, ''z''), (4, ''d'') INTERSECT SELECT * FROM t2';
+EXECUTE s;
+EXECUTE s;
+PREPARE s FROM 'REPLACE INTO t1 VALUES (5, ''e'') UNION VALUES (6, ''f'')';
+EXECUTE s;
+EXECUTE s;
+DEALLOCATE PREPARE s;
+
+DELIMITER |;
+CREATE PROCEDURE p() INSERT INTO t1 VALUES (7, 'g') UNION VALUES (8, 'h')|
+DELIMITER ;|
+CALL p();
+CALL p();
+DROP PROCEDURE p;
+
+SELECT * FROM t1 ORDER BY id;
+DROP TABLE t1, t2;
+
+--echo #
+--echo # End of 11.4 tests
 --echo #

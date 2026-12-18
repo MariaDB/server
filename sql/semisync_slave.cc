@@ -46,7 +46,8 @@ int rpl_semi_sync_enabled(THD *thd, SHOW_VAR *var, void *buff,
                           system_status_var *status_var,
                           enum_var_type scope)
 {
-  local_semi_sync_enabled= repl_semisync_slave.get_slave_enabled();
+  //TODO MDEV-40941
+  local_semi_sync_enabled= repl_semisync_slave.m_slave_enabled;
   var->type= SHOW_BOOL;
   var->value= (char*) &local_semi_sync_enabled;
   return 0;
@@ -55,30 +56,33 @@ int rpl_semi_sync_enabled(THD *thd, SHOW_VAR *var, void *buff,
 
 int Repl_semi_sync_slave::slave_read_sync_header(const uchar *header,
                                                  unsigned long total_len,
-                                                 int  *semi_flags,
+                                                 Master_info *mi,
                                                  const uchar **payload,
                                                  unsigned long *payload_len)
 {
   int read_res = 0;
   DBUG_ENTER("Repl_semi_sync_slave::slave_read_sync_header");
 
-  if (get_slave_enabled())
+  if (get_slave_enabled(mi))
   {
-    if (DBUG_EVALUATE_IF("semislave_corrupt_log", 0, 1)
+    if (!DBUG_IF("semislave_corrupt_log")
         && header[0] == k_packet_magic_num)
     {
       bool semi_sync_need_reply  = (header[1] & k_packet_flag_sync);
+      bool semi_sync_ack_gtid    = (header[1] & k_packet_flag_gtid);
       *payload_len = total_len - 2;
       *payload     = header + 2;
 
-      DBUG_PRINT("semisync", ("%s: reply - %d",
+      DBUG_PRINT("semisync", ("%s: reply - %d %d",
                               "Repl_semi_sync_slave::slave_read_sync_header",
-                              semi_sync_need_reply));
+                              semi_sync_need_reply, semi_sync_ack_gtid));
 
       if (semi_sync_need_reply)
-        *semi_flags |= SEMI_SYNC_NEED_ACK;
+        mi->semi_ack |= SEMI_SYNC_NEED_ACK;
+      if (semi_sync_ack_gtid)
+        mi->semi_ack |= SEMI_SYNC_ACK_GTID;
       if (is_delay_master())
-        *semi_flags |= SEMI_SYNC_SLAVE_DELAY_SYNC;
+        mi->semi_ack |= SEMI_SYNC_SLAVE_DELAY_SYNC;
     }
     else
     {
@@ -111,7 +115,7 @@ void Repl_semi_sync_slave::slave_start(Master_info *mi)
   */
   bool semi_sync= global_rpl_semi_sync_slave_enabled;
 
-  set_slave_enabled(semi_sync);
+  set_slave_enabled(mi, semi_sync);
   mi->semi_sync_reply_enabled= 0;
 
   sql_print_information("Slave I/O thread: Start %s replication to\
@@ -127,7 +131,7 @@ void Repl_semi_sync_slave::slave_start(Master_info *mi)
 
 void Repl_semi_sync_slave::slave_stop(Master_info *mi)
 {
-  if (get_slave_enabled())
+  if (get_slave_enabled(mi))
   {
 #ifdef ENABLED_DEBUG_SYNC
   /*
@@ -141,10 +145,10 @@ void Repl_semi_sync_slave::slave_stop(Master_info *mi)
     DBUG_ASSERT(!debug_sync_set_action(mi->io_thd, STRING_WITH_LEN(act)));
   };);
 #endif
-    kill_connection(mi->mysql);
+    kill_connection(mi);
   }
 
-  set_slave_enabled(0);
+  set_slave_enabled(mi, 0);
 }
 
 void Repl_semi_sync_slave::slave_reconnect(Master_info *mi)
@@ -153,13 +157,14 @@ void Repl_semi_sync_slave::slave_reconnect(Master_info *mi)
     Start semi-sync either if it globally enabled or if was enabled
     before the reconnect.
   */
-  if (global_rpl_semi_sync_slave_enabled || get_slave_enabled())
+  if (global_rpl_semi_sync_slave_enabled || get_slave_enabled(mi))
     slave_start(mi);
 }
 
 
-void Repl_semi_sync_slave::kill_connection(MYSQL *mysql)
+void Repl_semi_sync_slave::kill_connection(Master_info *mi)
 {
+  MYSQL *mysql= mi->mysql;
   if (!mysql)
     return;
 
@@ -168,13 +173,13 @@ void Repl_semi_sync_slave::kill_connection(MYSQL *mysql)
   size_t kill_buffer_length;
 
   kill_mysql = mysql_init(kill_mysql);
-  mysql_options(kill_mysql, MYSQL_OPT_CONNECT_TIMEOUT, &m_kill_conn_timeout);
-  mysql_options(kill_mysql, MYSQL_OPT_READ_TIMEOUT, &m_kill_conn_timeout);
+
+  setup_mysql_connection_for_master(kill_mysql, mi, m_kill_conn_timeout);
   mysql_options(kill_mysql, MYSQL_OPT_WRITE_TIMEOUT, &m_kill_conn_timeout);
 
   bool ret= (!mysql_real_connect(kill_mysql, mysql->host,
             mysql->user, mysql->passwd,0, mysql->port, mysql->unix_socket, 0));
-  if (DBUG_EVALUATE_IF("semisync_slave_failed_kill", 1, 0) || ret)
+  if (DBUG_IF("semisync_slave_failed_kill") || ret)
   {
     sql_print_information("cannot connect to master to kill slave io_thread's "
                           "connection");
@@ -214,7 +219,7 @@ int Repl_semi_sync_slave::request_transmit(Master_info *mi)
   MYSQL_ROW row;
   const char *query;
 
-  if (!get_slave_enabled())
+  if (!get_slave_enabled(mi))
     return 0;
 
   query= "SHOW VARIABLES LIKE 'rpl_semi_sync_master_enabled'";
@@ -222,19 +227,18 @@ int Repl_semi_sync_slave::request_transmit(Master_info *mi)
       !(res= mysql_store_result(mysql)))
   {
     sql_print_error("Execution failed on master: %s, error :%s", query, mysql_error(mysql));
-    set_slave_enabled(0);
+    set_slave_enabled(mi, 0);
     return 1;
   }
 
   row= mysql_fetch_row(res);
-  if (DBUG_EVALUATE_IF("master_not_support_semisync", 1, 0)
-      || (!row || ! row[1]))
+  if (DBUG_IF("master_not_support_semisync") || (!row || ! row[1]))
   {
     /* Master does not support semi-sync */
     if (!row)
       sql_print_warning("Master server does not support semi-sync, "
                         "fallback to asynchronous replication");
-    set_slave_enabled(0);
+    set_slave_enabled(mi, 0);
     mysql_free_result(res);
     return 0;
   }
@@ -253,7 +257,7 @@ int Repl_semi_sync_slave::request_transmit(Master_info *mi)
   if (mysql_real_query(mysql, query, (ulong)strlen(query)))
   {
     sql_print_error("%s on master failed", query);
-    set_slave_enabled(0);
+    set_slave_enabled(mi, 0);
     return 1;
   }
   mi->semi_sync_reply_enabled= 1;
@@ -264,30 +268,54 @@ int Repl_semi_sync_slave::request_transmit(Master_info *mi)
   return 0;
 }
 
-int Repl_semi_sync_slave::slave_reply(Master_info *mi)
+int Repl_semi_sync_slave::slave_reply(Master_info *mi, int semi_flags)
 {
   MYSQL* mysql= mi->mysql;
-  const char *binlog_filename= const_cast<char *>(mi->master_log_name);
-  my_off_t binlog_filepos= mi->master_log_pos;
   NET *net= &mysql->net;
   uchar reply_buffer[REPLY_MAGIC_NUM_LEN
                      + REPLY_BINLOG_POS_LEN
                      + REPLY_BINLOG_NAME_LEN];
   int reply_res = 0;
-  size_t name_len = strlen(binlog_filename);
+  size_t reply_len;
+
   DBUG_ENTER("Repl_semi_sync_slave::slave_reply");
-  DBUG_ASSERT(get_slave_enabled() && mi->semi_sync_reply_enabled);
+  DBUG_ASSERT(get_slave_enabled(mi) && mi->semi_sync_reply_enabled);
+  static_assert(REPLY_BINLOG_POS_LEN + REPLY_BINLOG_NAME_LEN >=
+                REPLY_MESSAGE_GTID_LENGTH,
+                "Buffer large enough for both file/pos and GTID case");
 
   /* Prepare the buffer of the reply. */
   reply_buffer[REPLY_MAGIC_NUM_OFFSET] = k_packet_magic_num;
-  int8store(reply_buffer + REPLY_BINLOG_POS_OFFSET, binlog_filepos);
-  memcpy(reply_buffer + REPLY_BINLOG_NAME_OFFSET,
-         binlog_filename,
-         name_len + 1 /* including trailing '\0' */);
 
-  DBUG_PRINT("semisync", ("%s: reply (%s, %lu)",
-                          "Repl_semi_sync_slave::slave_reply",
-                          binlog_filename, (ulong)binlog_filepos));
+  if (semi_flags & SEMI_SYNC_ACK_GTID)
+  {
+    const rpl_gtid *gtid= &mi->current_gtid;
+    int4store(reply_buffer + REPLY_GTID_OFFSET, gtid->domain_id);
+    int4store(reply_buffer + REPLY_GTID_OFFSET + 4, gtid->server_id);
+    int8store(reply_buffer + REPLY_GTID_OFFSET + 4 + 4, gtid->seq_no);
+    reply_len= REPLY_MESSAGE_GTID_LENGTH;
+
+    DBUG_PRINT("semisync", ("%s: reply %u-%u-%llu",
+                            "Repl_semi_sync_slave::slave_reply",
+                            gtid->domain_id, gtid->server_id,
+                            (ulonglong)gtid->seq_no));
+  }
+  else
+  {
+    const char *binlog_filename= const_cast<char *>(mi->master_log_name);
+    my_off_t binlog_filepos= mi->master_log_pos;
+    size_t name_len = strlen(binlog_filename);
+
+    int8store(reply_buffer + REPLY_BINLOG_POS_OFFSET, binlog_filepos);
+    memcpy(reply_buffer + REPLY_BINLOG_NAME_OFFSET,
+           binlog_filename,
+           name_len + 1 /* including trailing '\0' */);
+    reply_len= name_len + REPLY_BINLOG_NAME_OFFSET;
+
+    DBUG_PRINT("semisync", ("%s: reply (%s, %lu)",
+                            "Repl_semi_sync_slave::slave_reply",
+                            binlog_filename, (ulong)binlog_filepos));
+  }
 
   /*
     We have to do a net_clear() as with semi-sync the slave_reply's are
@@ -296,12 +324,10 @@ int Repl_semi_sync_slave::slave_reply(Master_info *mi)
   */
   net_clear(net, 0);
   /* Send the reply. */
-  reply_res = my_net_write(net, reply_buffer,
-                           name_len + REPLY_BINLOG_NAME_OFFSET);
+  reply_res = my_net_write(net, reply_buffer, reply_len);
   if (!reply_res)
   {
-    reply_res= DBUG_EVALUATE_IF("semislave_failed_net_flush", 1,
-                                net_flush(net));
+    reply_res= DBUG_IF("semislave_failed_net_flush") || net_flush(net);
     if (!reply_res)
       rpl_semi_sync_slave_send_ack++;
   }

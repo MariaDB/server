@@ -26,6 +26,18 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA
 #ifndef MYSQL_SOCKET_H
 #define MYSQL_SOCKET_H
 
+/**
+  @file mysql/psi/mysql_socket.h
+[...]
+*/
+
+/**
+  @defgroup Socket_instrumentation Socket Instrumentation
+  @ingroup Instrumentation_interface
+  @{
+*/
+
+
 /* For MY_STAT */
 #include <my_dir.h>
 /* For my_chsize */
@@ -40,22 +52,12 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA
   #include <netinet/in.h>
   #define SOCKBUF_T void
 #endif
-/**
-  @file mysql/psi/mysql_socket.h
-[...]
-*/
 
 #include "mysql/psi/psi.h"
 
 #ifndef PSI_SOCKET_CALL
 #define PSI_SOCKET_CALL(M) PSI_DYNAMIC_CALL(M)
 #endif
-
-/**
-  @defgroup Socket_instrumentation Socket Instrumentation
-  @ingroup Instrumentation_interface
-  @{
-*/
 
 /**
   @def mysql_socket_register(P1, P2, P3)
@@ -120,7 +122,8 @@ mysql_socket_invalid()
 
 /**
   Set socket descriptor and address.
-  @param socket nstrumented socket
+
+  @param socket instrumented socket
   @param addr unformatted socket address
   @param addr_len length of socket address
 */
@@ -612,7 +615,7 @@ inline_mysql_socket_fd
   mysql_socket.m_psi= PSI_SOCKET_CALL(init_socket)
     (key, (const my_socket*)&mysql_socket.fd, NULL, 0);
 #endif
-  /**
+  /*
     Currently systemd socket activation is the user of this
     function. Its API (man sd_listen_fds) says FD_CLOSE_EXEC
     is already called. If there becomes another user, we

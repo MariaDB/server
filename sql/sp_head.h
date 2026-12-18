@@ -19,10 +19,6 @@
 #ifndef _SP_HEAD_H_
 #define _SP_HEAD_H_
 
-#ifdef USE_PRAGMA_INTERFACE
-#pragma interface			/* gcc class implementation */
-#endif
-
 /*
   It is necessary to include set_var.h instead of item.h because there
   are dependencies on include order for set_var.h and item.h. This
@@ -46,6 +42,7 @@ sp_get_flags_for_command(LEX *lex);
 class sp_instr;
 class sp_instr_opt_meta;
 class sp_instr_jump_if_not;
+class sp_instr_cursor_copy_struct;
 
 /**
   Number of PSI_statement_info instruments
@@ -113,12 +110,16 @@ class sp_name : public Sql_alloc,
 public:
   bool       m_explicit_name;                   /**< Prepend the db name? */
 
-  sp_name(const LEX_CSTRING *db, const LEX_CSTRING *name,
+  sp_name(const Lex_ident_db_normalized &db, const LEX_CSTRING &name,
           bool use_explicit_name)
     : Database_qualified_name(db, name), m_explicit_name(use_explicit_name)
   {
-    if (lower_case_table_names && m_db.length)
-      m_db.length= my_casedn_str(files_charset_info, (char*) m_db.str);
+    /*
+      "db" can be {NULL,0} in case of a "DROP FUNCTION udf" statement.
+      Otherwise, a valid normalized non-NULL database name is expected.
+    */
+    DBUG_ASSERT((!db.str && !db.length) ||
+                !Lex_ident_fs(db).check_db_name_quick());
   }
 
   /** Create temporary sp_name object from MDL key. Store in qname_buff */
@@ -127,9 +128,6 @@ public:
   ~sp_name() = default;
 };
 
-
-bool
-check_routine_name(const LEX_CSTRING *ident);
 
 class sp_head :private Query_arena,
                public Database_qualified_name,
@@ -149,6 +147,14 @@ protected:
     member is output to the log with DBUG_PRINT.
   */
   ulong executed_counter;
+#endif
+#ifdef PROTECT_STATEMENT_MEMROOT
+  /*
+    Set when an executed instruction has LEX::dont_freeze_mem_root set.
+    Prevents freezing main_mem_root for this execution of the routine;
+    cleared at the end of sp_head::execute().
+  */
+  bool dont_freeze_mem_root= false;
 #endif
 public:
   /** Possible values of m_flags */
@@ -184,7 +190,16 @@ public:
     HAS_COLUMN_TYPE_REFS= 8192,
     /* Set if has FETCH GROUP NEXT ROW instr. Used to ensure that only
        functions with AGGREGATE keyword use the instr. */
-    HAS_AGGREGATE_INSTR= 16384
+    HAS_AGGREGATE_INSTR= 16384,
+    /*
+      Is set if a routine has EXECUTE or EXECUTE IMMEDIATE, which
+      may (but does not have to) return a result set to the client.
+      Unlike MULTI_RESULTS, this flag does not disqualify a routine
+      from being used as a stored function: a dynamic statement returning
+      a result set in a function context is detected at run time
+      in Prepared_statement::execute_loop().
+    */
+    MULTI_RESULTS_DYNAMIC= 32768
   };
 
   sp_package *m_parent;
@@ -196,9 +211,10 @@ public:
   */
   PSI_sp_share *m_sp_share;
 
-  Column_definition m_return_field_def; /**< This is used for FUNCTIONs only. */
+  Spvar_definition m_return_field_def; /**< This is used for FUNCTIONs only. */
 
   const char *m_tmp_query;	///< Temporary pointer to sub query string
+
 private:
   /*
     Private to guarantee that m_chistics.comment is properly set to:
@@ -213,6 +229,7 @@ private:
     m_chistics.agg_type= type;
   }
 public:
+  Sql_path   m_sql_path;
   sql_mode_t m_sql_mode;		///< For SHOW CREATE and execution
   bool       m_explicit_name;                   /**< Prepend the db name? */
   LEX_CSTRING m_qname;		///< db.name
@@ -229,6 +246,7 @@ public:
   bool detistic() const { return m_chistics.detistic; }
   enum_sp_data_access daccess() const { return m_chistics.daccess; }
   enum_sp_aggregate_type agg_type() const { return m_chistics.agg_type; }
+
   /**
     Is this routine being executed?
   */
@@ -272,6 +290,7 @@ private:
   */
   uint32 unsafe_flags;
 
+  bool new_query_arena_is_set;
 public:
   inline Stored_program_creation_ctx *get_creation_ctx()
   {
@@ -288,7 +307,7 @@ public:
   /** Recursion level of the current SP instance. The levels are numbered from 0 */
   ulong m_recursion_level;
   /**
-    A list of diferent recursion level instances for the same procedure.
+    A list of different recursion level instances for the same procedure.
     For every recursion level we have a sp_head instance. This instances
     connected in the list. The list ordered by increasing recursion level
     (m_recursion_level).
@@ -301,7 +320,7 @@ public:
   /**
     Pointer to the first free (non-INVOKED) routine in the list of
     cached instances for this SP. This pointer is set only for the first
-    SP in the list of instences (see above m_first_cached_sp pointer).
+    SP in the list of instances (see above m_first_cached_sp pointer).
     The pointer equal to 0 if we have no free instances.
     For non-first instance value of this pointer meanless (point to itself);
   */
@@ -318,7 +337,7 @@ public:
     by using for this set same objects that are used in 'sroutines' sets
     for statements of which this stored routine consists.
   */
-  HASH m_sroutines;
+  Sroutine_hash m_sroutines;
   // Pointers set during parsing
   const char *m_param_begin;
   const char *m_param_end;
@@ -332,6 +351,12 @@ private:
   */
   const char *m_cpp_body_begin;
 
+  /**
+    List of pointers to MEM_ROOT objects created when re-parsing failing
+    SP instructions.
+  */
+  List<MEM_ROOT> m_mem_roots_to_release;
+
 public:
   /*
     Security context for stored routine which should be run under
@@ -339,30 +364,28 @@ public:
   */
   Security_context m_security_ctx;
 
-  /**
-    List of all items (Item_trigger_field objects) representing fields in
-    old/new version of row in trigger. We use this list for checking whenever
-    all such fields are valid at trigger creation time and for binding these
-    fields to TABLE object at table open (although for latter pointer to table
-    being opened is probably enough).
-  */
-  SQL_I_List<Item_trigger_field> m_trg_table_fields;
-
 protected:
   sp_head(MEM_ROOT *mem_root, sp_package *parent, const Sp_handler *handler,
-          enum_sp_aggregate_type agg_type);
+          enum_sp_aggregate_type agg_type, sql_mode_t sql_mode,
+          const Sql_path &sql_path);
   virtual ~sp_head();
 public:
+
+  void deallocate_sp_instrs_mem_roots();
+
+  bool register_instr_mem_root_for_deallocation(MEM_ROOT *mem_root);
+
   static void destroy(sp_head *sp);
   static sp_head *create(sp_package *parent, const Sp_handler *handler,
-                         enum_sp_aggregate_type agg_type);
+                         enum_sp_aggregate_type agg_type, sql_mode_t sql_mode,
+                         const Sql_path &sql_path, MEM_ROOT *sp_mem_root);
 
   /// Initialize after we have reset mem_root
   void
   init(LEX *lex);
 
   /** Copy sp name from parser. */
-  void
+  bool
   init_sp_name(const sp_name *spname);
 
   /** Set the body-definition start position. */
@@ -398,6 +421,12 @@ public:
   int
   add_instr(sp_instr *instr);
 
+  int
+  add_instr(sp_instr_cursor_copy_struct *instr);
+
+  void move_expr_items_to_free_list(THD *thd, Item **list, Item *expr);
+  void add_to_free_list(THD *thd, Item *items);
+
   bool
   add_instr_jump(THD *thd, sp_pcontext *spcont);
 
@@ -415,10 +444,13 @@ public:
   }
 
   bool
-  add_instr_freturn(THD *thd, sp_pcontext *spcont, Item *item, LEX *lex);
+  add_instr_freturn(THD *thd, sp_pcontext *spcont, Item *item,
+                    sp_expr_lex *lex);
 
   bool
   add_instr_preturn(THD *thd, sp_pcontext *spcont);
+
+  bool add_sp_block_destruct_variables(THD *thd, sp_pcontext *pctx);
 
   Item *adjust_assignment_source(THD *thd, Item *val, Item *val2);
   /**
@@ -435,24 +467,37 @@ public:
   bool set_local_variable(THD *thd, sp_pcontext *spcont,
                           const Sp_rcontext_handler *rh,
                           sp_variable *spv, Item *val, LEX *lex,
-                          bool responsible_to_free_lex);
+                          bool responsible_to_free_lex,
+                          const LEX_CSTRING &value_query);
   bool set_local_variable_row_field(THD *thd, sp_pcontext *spcont,
                                     const Sp_rcontext_handler *rh,
                                     sp_variable *spv, uint field_idx,
-                                    Item *val, LEX *lex);
+                                    Item *val, LEX *lex,
+                                    const LEX_CSTRING &value_query);
   bool set_local_variable_row_field_by_name(THD *thd, sp_pcontext *spcont,
                                             const Sp_rcontext_handler *rh,
                                             sp_variable *spv,
                                             const LEX_CSTRING *field_name,
-                                            Item *val, LEX *lex);
+                                            Item *val, LEX *lex,
+                                            const LEX_CSTRING &value_query);
   bool check_package_routine_end_name(const LEX_CSTRING &end_name) const;
   bool check_standalone_routine_end_name(const sp_name *end_name) const;
   bool check_group_aggregate_instructions_function() const;
   bool check_group_aggregate_instructions_forbid() const;
   bool check_group_aggregate_instructions_require() const;
+
+  void sp_returns_type(THD *thd, String &result) const;
+
+protected:
+  void sp_returns_type_of(THD *thd, String &result,
+                          const Qualified_column_ident &ref) const;
+  void sp_returns_rowtype_of(THD *thd, String &result,
+                             const Table_ident &ref) const;
 private:
   /**
-    Generate a code to set a single cursor parameter variable.
+    Generate a code to set a single cursor parameter variable:
+      OPEN c(1);
+
     @param thd          - current thd, for mem_root allocations.
     @param param_spcont - the context of the parameter block
     @param idx          - the index of the parameter
@@ -474,7 +519,8 @@ private:
     m_thd->free_list= prm->get_free_list();
     if (set_local_variable(thd, param_spcont,
                            &sp_rcontext_handler_local,
-                           spvar, prm->get_item(), prm, true))
+                           spvar, prm->get_item(), prm, true,
+                           prm->get_expr_str()))
       return true;
     /*
       Safety:
@@ -488,6 +534,17 @@ private:
     prm->set_item_and_free_list(NULL, NULL);
     return false;
   }
+
+  /*
+    Generate instructions to set a single cursor placeholder
+    from a USING clause expresion:
+      OPEN c USING 1;
+  */
+  bool add_set_cursor_placeholder(THD *thd,
+                                  sp_pcontext *spcont,
+                                  const sp_rcontext_ref &cursor_ref,
+                                  uint placeholder_offset,
+                                  sp_assignment_lex *value);
 
   /**
     Generate a code to set all cursor parameter variables.
@@ -509,6 +566,21 @@ private:
     return false;
   }
 
+  // Generate instructions to set all cursor placeholders.
+  bool add_set_cursor_placeholders(THD *thd, sp_pcontext *spcont,
+                                   const sp_rcontext_ref &cursor_ref,
+                                   List<sp_assignment_lex> *using_clause)
+  {
+    sp_assignment_lex *value;
+    List_iterator<sp_assignment_lex> li(*using_clause);
+    for (uint idx= 0; (value= li++); idx++)
+    {
+      if (add_set_cursor_placeholder(thd, spcont, cursor_ref, idx, value))
+        return true;
+    }
+    return false;
+  }
+
   /**
     Generate a code to set all cursor parameter variables for a FOR LOOP, e.g.:
       FOR index IN cursor(1,2,3)
@@ -519,6 +591,19 @@ private:
                                                sp_assignment_lex *param_lex,
                                                Item_args *parameters);
 
+  bool bind_input_param(THD *thd,
+                        Item *arg_item,
+                        uint arg_no,
+                        sp_rcontext *octx,
+                        sp_rcontext *nctx,
+                        bool is_function);
+
+  bool bind_output_param(THD *thd,
+                         Item *arg_item,
+                         uint arg_no,
+                         sp_rcontext *octx,
+                         sp_rcontext *nctx);
+
 public:
   /**
     Generate a code for an "OPEN cursor" statement.
@@ -526,7 +611,8 @@ public:
     @param spcont       - the context of the cursor
     @param offset       - the offset of the cursor
     @param param_spcont - the context of the cursor parameter block
-    @param parameters   - the list of the OPEN actual parameters
+    @param parameters   - the list of the OPEN parenthesized actual parameters
+    @param using_clause - the USING clause expressions
 
     The caller must make sure that the number of local variables
     in "param_spcont" (formal parameters) matches the number of list elements
@@ -536,7 +622,23 @@ public:
   bool add_open_cursor(THD *thd, sp_pcontext *spcont,
                        uint offset,
                        sp_pcontext *param_spcont,
-                       List<sp_assignment_lex> *parameters);
+                       List<sp_assignment_lex> *parameters,
+                       List<sp_assignment_lex> *using_clause);
+
+  /**
+    Generate a code for an "OPEN cursor FOR" statement.
+    @param thd              - current thd, for mem_root allocations
+    @param spcont           - the context of the cursor
+    @param cursor_name      - the name of the cursor
+    @param cursor_ref       - the cursor address or reference
+    @param *stmt            - the cursor statement or query string
+    @param using_clause     - the USING clause parameters
+  */
+  bool add_open_cursor_for_stmt(THD *thd, sp_pcontext *spcont,
+                                const Lex_ident_column &cursor_name,
+                                const sp_rcontext_ref &cursor_ref,
+                                sp_lex_cursor *stmt,
+                                List<sp_assignment_lex> *using_clause);
 
   /**
     Generate an initiation code for a CURSOR FOR LOOP, e.g.:
@@ -544,7 +646,7 @@ public:
       FOR index IN cursor(1,2,3)  -- cursor with parameters
 
     The code generated by this method does the following during SP run-time:
-    - Sets all cursor parameter vartiables from "parameters"
+    - Sets all cursor parameter variables from "parameters"
     - Initializes the index ROW-type variable from the cursor
       (the structure is copied from the cursor to the index variable)
     - The cursor gets opened
@@ -574,8 +676,11 @@ public:
   bool modifies_data() const
   { return m_flags & MODIFIES_DATA; }
 
+  bool contains_dynamic_sql() const
+  { return m_flags & CONTAINS_DYNAMIC_SQL; }
+
   inline uint instructions()
-  { return m_instr.elements; }
+  { return (uint)m_instr.elements; }
 
   inline sp_instr *
   last_instruction()
@@ -636,12 +741,22 @@ public:
       initialized and linked. It gets automatically deleted
       by the Bison %destructor in sql_yacc.yy.
     */
-    LEX *oldlex= (LEX *) m_lex.pop();
+    LEX *oldlex= m_lex.pop();
     if (!oldlex)
       DBUG_RETURN(false); // Nothing to restore
     // This restores thd->lex and thd->stmt_lex
     DBUG_RETURN(thd->restore_from_local_lex_to_old_lex(oldlex));
   }
+
+
+  /**
+    Delete all auxiliary LEX objects created on parsing a statement and
+    restore a value of the data member THD::lex to point on the LEX object
+    that was actual before parsing started.
+  */
+
+  void unwind_aux_lexes_and_restore_original_lex();
+
 
   /**
     Iterate through the LEX stack from the top (the newest) to the bottom
@@ -697,7 +812,9 @@ public:
 
   char *create_string(THD *thd, ulong *lenp);
 
-  Field *create_result_field(uint field_max_length, const LEX_CSTRING *field_name,
+  Field *create_result_field(uint field_max_length,
+                             const LEX_CSTRING *field_name,
+                             const Column_definition &def,
                              TABLE *table) const;
 
 
@@ -707,7 +824,6 @@ public:
     function return values.
 
     @param[in]  thd          Thread handle
-    @param[in]  lex          Yacc parsing context
     @param[out] field_def    An instance of create_field to be filled
 
     @retval false on success
@@ -715,9 +831,7 @@ public:
   */
   bool fill_field_definition(THD *thd, Column_definition *field_def)
   {
-    const Type_handler *h= field_def->type_handler();
-    return h->Column_definition_fix_attributes(field_def) ||
-           field_def->sp_prepare_create_field(thd, mem_root);
+    return field_def->sp_prepare_create_field(thd, mem_root);
   }
   bool row_fill_field_definitions(THD *thd, Row_definition_list *row)
   {
@@ -745,7 +859,7 @@ public:
     return false;
   }
   bool fill_spvar_definition(THD *thd, Column_definition *def,
-                             LEX_CSTRING *name)
+                             const Lex_ident_column *name)
   {
     def->field_name= *name;
     return fill_spvar_definition(thd, def);
@@ -773,6 +887,8 @@ private:
     m_flags|= sp_head::HAS_COLUMN_TYPE_REFS;
   }
 
+  int add_instr_core(sp_instr *instr);
+
 public:
   bool spvar_fill_row(THD *thd, sp_variable *spvar, Row_definition_list *def);
   bool spvar_fill_type_reference(THD *thd, sp_variable *spvar,
@@ -787,6 +903,19 @@ public:
   bool spvar_fill_table_rowtype_reference(THD *thd, sp_variable *spvar,
                                           const LEX_CSTRING &db,
                                           const LEX_CSTRING &table);
+
+  bool spvar_def_fill_type_reference(THD *thd, Spvar_definition *def,
+                                 const LEX_CSTRING &table,
+                                 const LEX_CSTRING &column);
+  bool spvar_def_fill_type_reference(THD *thd, Spvar_definition *def,
+                                 const LEX_CSTRING &db,
+                                 const LEX_CSTRING &table,
+                                 const LEX_CSTRING &column);
+  bool spvar_def_fill_rowtype_reference(THD *thd, Spvar_definition *def,
+                                        const LEX_CSTRING &table);
+  bool spvar_def_fill_rowtype_reference(THD *thd, Spvar_definition *def,
+                                        const LEX_CSTRING &db,
+                                        const LEX_CSTRING &table);
 
   void set_c_chistics(const st_sp_chistics &chistics);
   void set_info(longlong created, longlong modified,
@@ -803,6 +932,10 @@ public:
     m_definer.copy(mem_root, user_name, host_name);
   }
 
+  void set_definition_string(LEX_STRING &defstr)
+  {
+    m_definition_string= defstr;
+  }
   void reset_thd_mem_root(THD *thd);
 
   void restore_thd_mem_root(THD *thd);
@@ -836,6 +969,7 @@ public:
 #ifdef PROTECT_STATEMENT_MEMROOT
   int has_all_instrs_executed();
   void reset_instrs_executed_counter();
+  void set_dont_freeze_mem_root() { dont_freeze_mem_root= true; }
 #endif
 
   /* Add tables used by routine to the table list. */
@@ -847,12 +981,14 @@ public:
     Check if this stored routine contains statements disallowed
     in a stored function or trigger, and set an appropriate error message
     if this is the case.
+
+    Note, CONTAINS_DYNAMIC_SQL is not tested here: whether dynamic SQL is
+    allowed depends on the context rather than on the routine itself.
+    It is checked later at run time rather than at parse time.
   */
   bool is_not_allowed_in_function(const char *where)
   {
-    if (m_flags & CONTAINS_DYNAMIC_SQL)
-      my_error(ER_STMT_NOT_ALLOWED_IN_SF_OR_TRG, MYF(0), "Dynamic SQL");
-    else if (m_flags & MULTI_RESULTS)
+    if (m_flags & MULTI_RESULTS)
       my_error(ER_SP_NO_RETSET, MYF(0), where);
     else if (m_flags & HAS_SET_AUTOCOMMIT_STMT)
       my_error(ER_SP_CANT_SET_AUTOCOMMIT, MYF(0));
@@ -864,9 +1000,17 @@ public:
       my_error(ER_STMT_NOT_ALLOWED_IN_SF_OR_TRG, MYF(0), "FLUSH");
 
     return MY_TEST(m_flags &
-                  (CONTAINS_DYNAMIC_SQL | MULTI_RESULTS |
+                  (MULTI_RESULTS |
                    HAS_SET_AUTOCOMMIT_STMT | HAS_COMMIT_OR_ROLLBACK |
                    HAS_SQLCOM_RESET | HAS_SQLCOM_FLUSH));
+  }
+
+  bool error_if_contains_dynamic_sql() const
+  {
+    if (!(m_flags & CONTAINS_DYNAMIC_SQL))
+      return false;
+    raise_error_dynamic_sql_not_allowed();
+    return true;
   }
 
 #ifndef DBUG_OFF
@@ -898,8 +1042,18 @@ public:
   sp_pcontext *get_parse_context() { return m_pcont; }
 
   /*
+    Remember a parse context of this routine, so that ~sp_head frees the
+    whole tree iteratively instead of recursing down sp_pcontext's children
+  */
+  void remember_pcontext(sp_pcontext *ctx)
+  {
+    ctx->m_next_pcont= m_pcont_list;
+    m_pcont_list= ctx;
+  }
+
+  /*
     Check EXECUTE access:
-    - in case of a standalone rotuine, for the routine itself
+    - in case of a standalone routine, for the routine itself
     - in case of a package routine, for the owner package body
   */
   bool check_execute_access(THD *thd) const;
@@ -911,12 +1065,39 @@ public:
 
   virtual void init_psi_share();
 
+  static void raise_unknown_data_type(const Lex_ident_db_normalized &db,
+                                      const Lex_ident_sys_st &package,
+                                      const Lex_ident_sys_st &type);
+  static void raise_unknown_data_type(const Lex_ident_sys_st &package,
+                                      const Lex_ident_sys_st &type);
+  bool check_maybe_qualified_type_context(const Lex_ident_sys_st &db,
+                                          const Lex_ident_sys_st &package,
+                                          const Lex_ident_sys_st &type) const;
+  bool check_maybe_foreign_type_context(THD *thd, const Lex_field_type_st &def,
+                                        column_definition_type_t type);
+  bool get_typedef_package_spec_or_error(THD *thd,
+                                         const sp_type_def **tdef,
+                                         const Lex_ident_sys_st &package,
+                                         const Lex_ident_sys_st &type);
+
+  bool get_typedef_package_spec_or_error(THD *thd,
+                                         const sp_type_def **tdef,
+                                         const Lex_ident_sys_st &db,
+                                         const Lex_ident_sys_st &package,
+                                         const Lex_ident_sys_st &type);
+  bool get_typedef_package_spec_or_error(THD *thd,
+                                         const sp_type_def **tdef,
+                                         sp_package *spec,
+                                         const Lex_ident_db_normalized &db,
+                                         const Lex_ident_sys_st &package,
+                                         const Lex_ident_sys_st &type);
 protected:
 
   MEM_ROOT *m_thd_root;		///< Temp. store for thd's mem_root
   THD *m_thd;			///< Set if we have reset mem_root
 
   sp_pcontext *m_pcont;		///< Parse context
+  sp_pcontext *m_pcont_list;	///< Head of context list, freed by ~sp_head
   List<LEX> m_lex;		///< Temp. store for the other lex
   DYNAMIC_ARRAY m_instr;	///< The "instructions"
 
@@ -953,6 +1134,12 @@ protected:
   */
   HASH m_sptabs;
 
+  /**
+    Text of the query CREATE PROCEDURE/FUNCTION/TRIGGER/EVENT ...
+    used for DDL parsing.
+  */
+  LEX_STRING m_definition_string;
+
   bool
   execute(THD *thd, bool merge_da_on_success);
 
@@ -973,6 +1160,30 @@ protected:
   push_backpatch(THD *thd, sp_instr *, sp_label *, List<bp_t> *list,
                  backpatch_instr_type itype);
 
+public:
+  /*
+    List of lists of Item_trigger_field objects representing all fields in
+    old/new version of row in trigger. We use this list of lists for checking
+    whenever all such fields are valid at trigger creation time and for binding
+    these fields to TABLE object at table open (although for latter pointer
+    to table being opened is probably enough).
+  */
+  SQL_I_List<SQL_I_List<Item_trigger_field> > m_trg_table_fields;
+
+  /**
+    The object of the Trigger class corresponding to this sp_head object.
+    This data member is set on table's triggers loading at the function
+    check_n_load and is used at the method sp_lex_instr::parse_expr
+    for accessing to the trigger's table after re-parsing of failed
+    trigger's instruction.
+  */
+  Trigger *m_trg= nullptr;
+
+  /*
+    List of Item_trigger_field objects created on parsing
+    a current instruction of trigger's body
+  */
+  SQL_I_List<Item_trigger_field> m_cur_instr_trig_field_items;
 }; // class sp_head : public Sql_alloc
 
 
@@ -1025,14 +1236,14 @@ public:
   bool m_is_cloning_routine;
 
 private:
-  sp_package(MEM_ROOT *mem_root,
-             LEX *top_level_lex,
-             const sp_name *name,
-             const Sp_handler *sph);
+  sp_package(MEM_ROOT *mem_root, LEX *top_level_lex, const sp_name *name,
+             const Sp_handler *sph, sql_mode_t sql_mode,
+             const Sql_path &sql_path);
   ~sp_package();
 public:
   static sp_package *create(LEX *top_level_lex, const sp_name *name,
-                            const Sp_handler *sph);
+                            const Sp_handler *sph, sql_mode_t sql_mode,
+                            const Sql_path &sql_path, MEM_ROOT *sp_mem_root);
 
   bool add_routine_declaration(LEX *lex)
   {
@@ -1064,1092 +1275,18 @@ public:
     sp_pcontext *ctx= m_pcont->child_context(0);
     return ctx ? ctx->find_variable(name, true) : NULL;
   }
+  sp_type_def *find_type_def(const Lex_ident_sys_st &type);
+
   bool validate_after_parser(THD *thd);
   bool instantiate_if_needed(THD *thd);
 };
 
 
-class sp_lex_cursor: public sp_lex_local, public Query_arena
-{
-public:
-  sp_lex_cursor(THD *thd, const LEX *oldlex, MEM_ROOT *mem_root_arg)
-   :sp_lex_local(thd, oldlex),
-    Query_arena(mem_root_arg, STMT_INITIALIZED_FOR_SP)
-  { }
-  sp_lex_cursor(THD *thd, const LEX *oldlex)
-   :sp_lex_local(thd, oldlex),
-    Query_arena(thd->lex->sphead->get_main_mem_root(), STMT_INITIALIZED_FOR_SP)
-  { }
-  ~sp_lex_cursor() { free_items(); }
-  bool cleanup_stmt(bool /*restore_set_statement_vars*/) override
-  { return false; }
-  Query_arena *query_arena() override { return this; }
-  bool validate()
-  {
-    DBUG_ASSERT(sql_command == SQLCOM_SELECT);
-    if (result)
-    {
-      my_error(ER_SP_BAD_CURSOR_SELECT, MYF(0));
-      return true;
-    }
-    return false;
-  }
-  bool stmt_finalize(THD *thd)
-  {
-    if (validate())
-      return true;
-    sp_lex_in_use= true;
-    free_list= thd->free_list;
-    thd->free_list= NULL;
-    return false;
-  }
-};
-
-
-//
-// "Instructions"...
-//
-
-class sp_instr :public Query_arena, public Sql_alloc
-{
-  sp_instr(const sp_instr &);	/**< Prevent use of these */
-  void operator=(sp_instr &);
-
-public:
-
-  uint marked;
-  uint m_ip;			///< My index
-  sp_pcontext *m_ctx;		///< My parse context
-  uint m_lineno;
-
-  /// Should give each a name or type code for debugging purposes?
-  sp_instr(uint ip, sp_pcontext *ctx)
-    :Query_arena(0, STMT_INITIALIZED_FOR_SP), marked(0), m_ip(ip), m_ctx(ctx)
-#ifdef PROTECT_STATEMENT_MEMROOT
-  , m_has_been_run(NON_RUN)
-#endif
-  {}
-
-  virtual ~sp_instr()
-  { free_items(); }
-
-
-  /**
-    Execute this instruction
-
-   
-    @param thd         Thread handle
-    @param[out] nextp  index of the next instruction to execute. (For most
-                       instructions this will be the instruction following this
-                       one). Note that this parameter is undefined in case of
-                       errors, use get_cont_dest() to find the continuation
-                       instruction for CONTINUE error handlers.
-   
-    @retval 0      on success, 
-    @retval other  if some error occurred
-  */
-
-  virtual int execute(THD *thd, uint *nextp) = 0;
-
-  /**
-    Execute <code>open_and_lock_tables()</code> for this statement.
-    Open and lock the tables used by this statement, as a pre-requisite
-    to execute the core logic of this instruction with
-    <code>exec_core()</code>.
-    @param thd the current thread
-    @param tables the list of tables to open and lock
-    @return zero on success, non zero on failure.
-  */
-  int exec_open_and_lock_tables(THD *thd, TABLE_LIST *tables);
-
-  /**
-    Get the continuation destination of this instruction.
-    @return the continuation destination
-  */
-  virtual uint get_cont_dest() const;
-
-  /*
-    Execute core function of instruction after all preparations (e.g.
-    setting of proper LEX, saving part of the thread context have been
-    done).
-
-    Should be implemented for instructions using expressions or whole
-    statements (thus having to have own LEX). Used in concert with
-    sp_lex_keeper class and its descendants (there are none currently).
-  */
-  virtual int exec_core(THD *thd, uint *nextp);
-
-  virtual void print(String *str) = 0;
-
-  virtual void backpatch(uint dest, sp_pcontext *dst_ctx)
-  {}
-
-  /**
-    Mark this instruction as reachable during optimization and return the
-    index to the next instruction. Jump instruction will add their
-    destination to the leads list.
-  */
-  virtual uint opt_mark(sp_head *sp, List<sp_instr> *leads)
-  {
-    marked= 1;
-    return m_ip+1;
-  }
-
-  /**
-    Short-cut jumps to jumps during optimization. This is used by the
-    jump instructions' opt_mark() methods. 'start' is the starting point,
-    used to prevent the mark sweep from looping for ever. Return the
-    end destination.
-  */
-  virtual uint opt_shortcut_jump(sp_head *sp, sp_instr *start)
-  {
-    return m_ip;
-  }
-
-  /**
-    Inform the instruction that it has been moved during optimization.
-    Most instructions will simply update its index, but jump instructions
-    must also take care of their destination pointers. Forward jumps get
-    pushed to the backpatch list 'ibp'.
-  */
-  virtual void opt_move(uint dst, List<sp_instr> *ibp)
-  {
-    m_ip= dst;
-  }
-  virtual PSI_statement_info* get_psi_info() = 0;
-
-#ifdef PROTECT_STATEMENT_MEMROOT
-  bool has_been_run() const
-  {
-    return m_has_been_run == RUN;
-  }
-
-  void mark_as_qc_used()
-  {
-    m_has_been_run= QC;
-  }
-
-  void mark_as_run()
-  {
-    if (m_has_been_run == QC)
-      m_has_been_run= NON_RUN; // answer was from WC => not really executed
-    else
-      m_has_been_run= RUN;
-  }
-
-  void mark_as_not_run()
-  {
-    m_has_been_run= NON_RUN;
-  }
-
-private:
-  enum {NON_RUN, QC, RUN} m_has_been_run;
-#endif
-}; // class sp_instr : public Sql_alloc
-
-
-/**
-  Auxilary class to which instructions delegate responsibility
-  for handling LEX and preparations before executing statement
-  or calculating complex expression.
-
-  Exist mainly to avoid having double hierarchy between instruction
-  classes.
-
-  @todo
-    Add ability to not store LEX and do any preparations if
-    expression used is simple.
-*/
-
-class sp_lex_keeper
-{
-  /** Prevent use of these */
-  sp_lex_keeper(const sp_lex_keeper &);
-  void operator=(sp_lex_keeper &);
-public:
-
-  sp_lex_keeper(LEX *lex, bool lex_resp)
-    : m_lex(lex), m_lex_resp(lex_resp), 
-      lex_query_tables_own_last(NULL)
-  {
-    lex->sp_lex_in_use= TRUE;
-  }
-  virtual ~sp_lex_keeper();
-
-  /**
-    Prepare execution of instruction using LEX, if requested check whenever
-    we have read access to tables used and open/lock them, call instruction's
-    exec_core() method, perform cleanup afterwards.
-   
-    @todo Conflicting comment in sp_head.cc
-  */
-  int reset_lex_and_exec_core(THD *thd, uint *nextp, bool open_tables,
-                              sp_instr* instr);
-
-  int cursor_reset_lex_and_exec_core(THD *thd, uint *nextp, bool open_tables,
-                                     sp_instr *instr);
-
-  inline uint sql_command() const
-  {
-    return (uint)m_lex->sql_command;
-  }
-
-  void disable_query_cache()
-  {
-    m_lex->safe_to_cache_query= 0;
-  }
-
-private:
-
-  LEX *m_lex;
-  /**
-    Indicates whenever this sp_lex_keeper instance responsible
-    for LEX deletion.
-  */
-  bool m_lex_resp;
-
-  /*
-    Support for being able to execute this statement in two modes:
-    a) inside prelocked mode set by the calling procedure or its ancestor.
-    b) outside of prelocked mode, when this statement enters/leaves
-       prelocked mode itself.
-  */
-  
-  /**
-    List of additional tables this statement needs to lock when it
-    enters/leaves prelocked mode on its own.
-  */
-  TABLE_LIST *prelocking_tables;
-
-  /**
-    The value m_lex->query_tables_own_last should be set to this when the
-    statement enters/leaves prelocked mode on its own.
-  */
-  TABLE_LIST **lex_query_tables_own_last;
-};
-
-
-/**
-  Call out to some prepared SQL statement.
-*/
-class sp_instr_stmt : public sp_instr
-{
-  sp_instr_stmt(const sp_instr_stmt &);	/**< Prevent use of these */
-  void operator=(sp_instr_stmt &);
-
-public:
-
-  LEX_STRING m_query;		///< For thd->query
-
-  sp_instr_stmt(uint ip, sp_pcontext *ctx, LEX *lex)
-    : sp_instr(ip, ctx), m_lex_keeper(lex, TRUE)
-  {
-    m_query.str= 0;
-    m_query.length= 0;
-  }
-
-  virtual ~sp_instr_stmt() = default;
-
-  int execute(THD *thd, uint *nextp) override;
-
-  int exec_core(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-
-private:
-
-  sp_lex_keeper m_lex_keeper;
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-
-}; // class sp_instr_stmt : public sp_instr
-
-
-class sp_instr_set : public sp_instr
-{
-  sp_instr_set(const sp_instr_set &);	/**< Prevent use of these */
-  void operator=(sp_instr_set &);
-
-public:
-
-  sp_instr_set(uint ip, sp_pcontext *ctx,
-               const Sp_rcontext_handler *rh,
-	       uint offset, Item *val,
-               LEX *lex, bool lex_resp)
-    : sp_instr(ip, ctx),
-      m_rcontext_handler(rh), m_offset(offset), m_value(val),
-      m_lex_keeper(lex, lex_resp)
-  {}
-
-  virtual ~sp_instr_set() = default;
-
-  int execute(THD *thd, uint *nextp) override;
-
-  int exec_core(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-
-protected:
-  sp_rcontext *get_rcontext(THD *thd) const;
-  const Sp_rcontext_handler *m_rcontext_handler;
-  uint m_offset;		///< Frame offset
-  Item *m_value;
-  sp_lex_keeper m_lex_keeper;
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-}; // class sp_instr_set : public sp_instr
-
-
-/*
-  This class handles assignments of a ROW fields:
-    DECLARE rec ROW (a INT,b INT);
-    SET rec.a= 10;
-*/
-class sp_instr_set_row_field : public sp_instr_set
-{
-  sp_instr_set_row_field(const sp_instr_set_row_field &); // Prevent use of this
-  void operator=(sp_instr_set_row_field &);
-  uint m_field_offset;
-
-public:
-
-  sp_instr_set_row_field(uint ip, sp_pcontext *ctx,
-                         const Sp_rcontext_handler *rh,
-                         uint offset, uint field_offset,
-                         Item *val,
-                         LEX *lex, bool lex_resp)
-    : sp_instr_set(ip, ctx, rh, offset, val, lex, lex_resp),
-      m_field_offset(field_offset)
-  {}
-
-  virtual ~sp_instr_set_row_field() = default;
-
-  int exec_core(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-}; // class sp_instr_set_field : public sp_instr_set
-
-
-/**
-  This class handles assignment instructions like this:
-  DECLARE
-    CURSOR cur IS SELECT * FROM t1;
-    rec cur%ROWTYPE;
-  BEGIN
-    rec.column1:= 10; -- This instruction
-  END;
-
-  The idea is that during sp_rcontext::create() we do not know the extact
-  structure of "rec". It gets resolved at run time, during the corresponding
-  sp_instr_cursor_copy_struct::exec_core().
-
-  So sp_instr_set_row_field_by_name searches for ROW fields by name,
-  while sp_instr_set_row_field (see above) searches for ROW fields by index.
-*/
-class sp_instr_set_row_field_by_name : public sp_instr_set
-{
-  // Prevent use of this
-  sp_instr_set_row_field_by_name(const sp_instr_set_row_field &);
-  void operator=(sp_instr_set_row_field_by_name &);
-  const LEX_CSTRING m_field_name;
-
-public:
-
-  sp_instr_set_row_field_by_name(uint ip, sp_pcontext *ctx,
-                                 const Sp_rcontext_handler *rh,
-                                 uint offset, const LEX_CSTRING &field_name,
-                                 Item *val,
-                                 LEX *lex, bool lex_resp)
-    : sp_instr_set(ip, ctx, rh, offset, val, lex, lex_resp),
-      m_field_name(field_name)
-  {}
-
-  virtual ~sp_instr_set_row_field_by_name() = default;
-
-  int exec_core(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-}; // class sp_instr_set_field_by_name : public sp_instr_set
-
-
-/**
-  Set NEW/OLD row field value instruction. Used in triggers.
-*/
-class sp_instr_set_trigger_field : public sp_instr
-{
-  sp_instr_set_trigger_field(const sp_instr_set_trigger_field &);
-  void operator=(sp_instr_set_trigger_field &);
-
-public:
-
-  sp_instr_set_trigger_field(uint ip, sp_pcontext *ctx,
-                             Item_trigger_field *trg_fld,
-                             Item *val, LEX *lex)
-    : sp_instr(ip, ctx),
-      trigger_field(trg_fld),
-      value(val), m_lex_keeper(lex, TRUE)
-  {}
-
-  virtual ~sp_instr_set_trigger_field() = default;
-
-  int execute(THD *thd, uint *nextp) override;
-
-  int exec_core(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-
-private:
-  Item_trigger_field *trigger_field;
-  Item *value;
-  sp_lex_keeper m_lex_keeper;
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-}; // class sp_instr_trigger_field : public sp_instr
-
-
-/**
-  An abstract class for all instructions with destinations that
-  needs to be updated by the optimizer.
-
-  Even if not all subclasses will use both the normal destination and
-  the continuation destination, we put them both here for simplicity.
-*/
-class sp_instr_opt_meta : public sp_instr
-{
-public:
-
-  uint m_dest;			///< Where we will go
-  uint m_cont_dest;             ///< Where continue handlers will go
-
-  sp_instr_opt_meta(uint ip, sp_pcontext *ctx)
-    : sp_instr(ip, ctx),
-      m_dest(0), m_cont_dest(0), m_optdest(0), m_cont_optdest(0)
-  {}
-
-  sp_instr_opt_meta(uint ip, sp_pcontext *ctx, uint dest)
-    : sp_instr(ip, ctx),
-      m_dest(dest), m_cont_dest(0), m_optdest(0), m_cont_optdest(0)
-  {}
-
-  virtual ~sp_instr_opt_meta() = default;
-
-  virtual void set_destination(uint old_dest, uint new_dest)
-    = 0;
-
-  uint get_cont_dest() const override;
-
-protected:
-
-  sp_instr *m_optdest;		///< Used during optimization
-  sp_instr *m_cont_optdest;     ///< Used during optimization
-
-}; // class sp_instr_opt_meta : public sp_instr
-
-class sp_instr_jump : public sp_instr_opt_meta
-{
-  sp_instr_jump(const sp_instr_jump &);	/**< Prevent use of these */
-  void operator=(sp_instr_jump &);
-
-public:
-
-  sp_instr_jump(uint ip, sp_pcontext *ctx)
-    : sp_instr_opt_meta(ip, ctx)
-  {}
-
-  sp_instr_jump(uint ip, sp_pcontext *ctx, uint dest)
-    : sp_instr_opt_meta(ip, ctx, dest)
-  {}
-
-  virtual ~sp_instr_jump() = default;
-
-  int execute(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-
-  uint opt_mark(sp_head *sp, List<sp_instr> *leads) override;
-
-  uint opt_shortcut_jump(sp_head *sp, sp_instr *start) override;
-
-  void opt_move(uint dst, List<sp_instr> *ibp) override;
-
-  void backpatch(uint dest, sp_pcontext *dst_ctx) override
-  {
-    /* Calling backpatch twice is a logic flaw in jump resolution. */
-    DBUG_ASSERT(m_dest == 0);
-    m_dest= dest;
-  }
-
-  /**
-    Update the destination; used by the optimizer.
-  */
-  void set_destination(uint old_dest, uint new_dest) override
-  {
-    if (m_dest == old_dest)
-      m_dest= new_dest;
-  }
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-}; // class sp_instr_jump : public sp_instr_opt_meta
-
-
-class sp_instr_jump_if_not : public sp_instr_jump
-{
-  sp_instr_jump_if_not(const sp_instr_jump_if_not &); /**< Prevent use of these */
-  void operator=(sp_instr_jump_if_not &);
-
-public:
-
-  sp_instr_jump_if_not(uint ip, sp_pcontext *ctx, Item *i, LEX *lex)
-    : sp_instr_jump(ip, ctx), m_expr(i),
-      m_lex_keeper(lex, TRUE)
-  {}
-
-  sp_instr_jump_if_not(uint ip, sp_pcontext *ctx, Item *i, uint dest, LEX *lex)
-    : sp_instr_jump(ip, ctx, dest), m_expr(i),
-      m_lex_keeper(lex, TRUE)
-  {}
-
-  virtual ~sp_instr_jump_if_not() = default;
-
-  int execute(THD *thd, uint *nextp) override;
-
-  int exec_core(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-
-  uint opt_mark(sp_head *sp, List<sp_instr> *leads) override;
-
-  /** Override sp_instr_jump's shortcut; we stop here */
-  uint opt_shortcut_jump(sp_head *sp, sp_instr *start) override
-  {
-    return m_ip;
-  }
-
-  void opt_move(uint dst, List<sp_instr> *ibp) override;
-
-  void set_destination(uint old_dest, uint new_dest) override
-  {
-    sp_instr_jump::set_destination(old_dest, new_dest);
-    if (m_cont_dest == old_dest)
-      m_cont_dest= new_dest;
-  }
-
-private:
-
-  Item *m_expr;			///< The condition
-  sp_lex_keeper m_lex_keeper;
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-}; // class sp_instr_jump_if_not : public sp_instr_jump
-
-
-class sp_instr_preturn : public sp_instr
-{
-  sp_instr_preturn(const sp_instr_preturn &);	/**< Prevent use of these */
-  void operator=(sp_instr_preturn &);
-
-public:
-
-  sp_instr_preturn(uint ip, sp_pcontext *ctx)
-    : sp_instr(ip, ctx)
-  {}
-
-  virtual ~sp_instr_preturn() = default;
-
-  int execute(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-
-  uint opt_mark(sp_head *sp, List<sp_instr> *leads) override
-  {
-    marked= 1;
-    return UINT_MAX;
-  }
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-}; // class sp_instr_preturn : public sp_instr
-
-
-class sp_instr_freturn : public sp_instr
-{
-  sp_instr_freturn(const sp_instr_freturn &);	/**< Prevent use of these */
-  void operator=(sp_instr_freturn &);
-
-public:
-
-  sp_instr_freturn(uint ip, sp_pcontext *ctx,
-		   Item *val, const Type_handler *handler, LEX *lex)
-    : sp_instr(ip, ctx), m_value(val), m_type_handler(handler),
-      m_lex_keeper(lex, TRUE)
-  {}
-
-  virtual ~sp_instr_freturn() = default;
-
-  int execute(THD *thd, uint *nextp) override;
-
-  int exec_core(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-
-  uint opt_mark(sp_head *sp, List<sp_instr> *leads) override
-  {
-    marked= 1;
-    return UINT_MAX;
-  }
-
-protected:
-
-  Item *m_value;
-  const Type_handler *m_type_handler;
-  sp_lex_keeper m_lex_keeper;
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-}; // class sp_instr_freturn : public sp_instr
-
-
-class sp_instr_hpush_jump : public sp_instr_jump
-{
-  sp_instr_hpush_jump(const sp_instr_hpush_jump &); /**< Prevent use of these */
-  void operator=(sp_instr_hpush_jump &);
-
-public:
-
-  sp_instr_hpush_jump(uint ip,
-                      sp_pcontext *ctx,
-                      sp_handler *handler)
-   :sp_instr_jump(ip, ctx),
-    m_handler(handler),
-    m_opt_hpop(0),
-    m_frame(ctx->current_var_count())
-  {
-    DBUG_ASSERT(m_handler->condition_values.elements == 0);
-  }
-
-  virtual ~sp_instr_hpush_jump()
-  {
-    m_handler->condition_values.empty();
-    m_handler= NULL;
-  }
-
-  int execute(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-
-  uint opt_mark(sp_head *sp, List<sp_instr> *leads) override;
-
-  /** Override sp_instr_jump's shortcut; we stop here. */
-  uint opt_shortcut_jump(sp_head *sp, sp_instr *start) override
-  {
-    return m_ip;
-  }
-
-  void backpatch(uint dest, sp_pcontext *dst_ctx) override
-  {
-    DBUG_ASSERT(!m_dest || !m_opt_hpop);
-    if (!m_dest)
-      m_dest= dest;
-    else
-      m_opt_hpop= dest;
-  }
-
-  void add_condition(sp_condition_value *condition_value)
-  { m_handler->condition_values.push_back(condition_value); }
-
-  sp_handler *get_handler()
-  { return m_handler; }
-
-private:
-  /// Handler.
-  sp_handler *m_handler;
-
-  /// hpop marking end of handler scope.
-  uint m_opt_hpop;
-
-  // This attribute is needed for SHOW PROCEDURE CODE only (i.e. it's needed in
-  // debug version only). It's used in print().
-  uint m_frame;
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-}; // class sp_instr_hpush_jump : public sp_instr_jump
-
-
-class sp_instr_hpop : public sp_instr
-{
-  sp_instr_hpop(const sp_instr_hpop &);	/**< Prevent use of these */
-  void operator=(sp_instr_hpop &);
-
-public:
-
-  sp_instr_hpop(uint ip, sp_pcontext *ctx, uint count)
-    : sp_instr(ip, ctx), m_count(count)
-  {}
-
-  virtual ~sp_instr_hpop() = default;
-
-  void update_count(uint count)
-  {
-    m_count= count;
-  }
-
-  int execute(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-
-private:
-
-  uint m_count;
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-}; // class sp_instr_hpop : public sp_instr
-
-
-class sp_instr_hreturn : public sp_instr_jump
-{
-  sp_instr_hreturn(const sp_instr_hreturn &);	/**< Prevent use of these */
-  void operator=(sp_instr_hreturn &);
-
-public:
-
-  sp_instr_hreturn(uint ip, sp_pcontext *ctx)
-   :sp_instr_jump(ip, ctx),
-    m_frame(ctx->current_var_count())
-  {}
-
-  virtual ~sp_instr_hreturn() = default;
-
-  int execute(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-
-  /* This instruction will not be short cut optimized. */
-  uint opt_shortcut_jump(sp_head *sp, sp_instr *start) override
-  {
-    return m_ip;
-  }
-
-  uint opt_mark(sp_head *sp, List<sp_instr> *leads) override;
-
-private:
-
-  uint m_frame;
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-}; // class sp_instr_hreturn : public sp_instr_jump
-
-
-/** This is DECLARE CURSOR */
-class sp_instr_cpush : public sp_instr, public sp_cursor
-{
-  sp_instr_cpush(const sp_instr_cpush &); /**< Prevent use of these */
-  void operator=(sp_instr_cpush &);
-
-public:
-
-  sp_instr_cpush(uint ip, sp_pcontext *ctx, LEX *lex, uint offset)
-    : sp_instr(ip, ctx), m_lex_keeper(lex, TRUE), m_cursor(offset)
-  {}
-
-  virtual ~sp_instr_cpush() = default;
-
-  int execute(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-
-  /**
-    This call is used to cleanup the instruction when a sensitive
-    cursor is closed. For now stored procedures always use materialized
-    cursors and the call is not used.
-  */
-  bool cleanup_stmt(bool /*restore_set_statement_vars*/) override
-  { return false; }
-private:
-
-  sp_lex_keeper m_lex_keeper;
-  uint m_cursor;                /**< Frame offset (for debugging) */
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-}; // class sp_instr_cpush : public sp_instr
-
-
-class sp_instr_cpop : public sp_instr
-{
-  sp_instr_cpop(const sp_instr_cpop &); /**< Prevent use of these */
-  void operator=(sp_instr_cpop &);
-
-public:
-
-  sp_instr_cpop(uint ip, sp_pcontext *ctx, uint count)
-    : sp_instr(ip, ctx), m_count(count)
-  {}
-
-  virtual ~sp_instr_cpop() = default;
-
-  void update_count(uint count)
-  {
-    m_count= count;
-  }
-
-  int execute(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-
-private:
-
-  uint m_count;
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-}; // class sp_instr_cpop : public sp_instr
-
-
-class sp_instr_copen : public sp_instr
-{
-  sp_instr_copen(const sp_instr_copen &); /**< Prevent use of these */
-  void operator=(sp_instr_copen &);
-
-public:
-
-  sp_instr_copen(uint ip, sp_pcontext *ctx, uint c)
-    : sp_instr(ip, ctx), m_cursor(c)
-  {}
-
-  virtual ~sp_instr_copen() = default;
-
-  int execute(THD *thd, uint *nextp) override;
-
-  int exec_core(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-
-private:
-
-  uint m_cursor;		///< Stack index
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-}; // class sp_instr_copen : public sp_instr_stmt
-
-
-/**
-  Initialize the structure of a cursor%ROWTYPE variable
-  from the LEX containing the cursor SELECT statement.
-*/
-class sp_instr_cursor_copy_struct: public sp_instr
-{
-  /**< Prevent use of these */
-  sp_instr_cursor_copy_struct(const sp_instr_cursor_copy_struct &);
-  void operator=(sp_instr_cursor_copy_struct &);
-  sp_lex_keeper m_lex_keeper;
-  uint m_cursor;
-  uint m_var;
-public:
-  sp_instr_cursor_copy_struct(uint ip, sp_pcontext *ctx, uint coffs,
-                              sp_lex_cursor *lex, uint voffs)
-    : sp_instr(ip, ctx), m_lex_keeper(lex, FALSE),
-      m_cursor(coffs),
-      m_var(voffs)
-  {}
-  virtual ~sp_instr_cursor_copy_struct() = default;
-  int execute(THD *thd, uint *nextp) override;
-  int exec_core(THD *thd, uint *nextp) override;
-  void print(String *str) override;
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-};
-
-
-class sp_instr_cclose : public sp_instr
-{
-  sp_instr_cclose(const sp_instr_cclose &); /**< Prevent use of these */
-  void operator=(sp_instr_cclose &);
-
-public:
-
-  sp_instr_cclose(uint ip, sp_pcontext *ctx, uint c)
-    : sp_instr(ip, ctx), m_cursor(c)
-  {}
-
-  virtual ~sp_instr_cclose() = default;
-
-  int execute(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-
-private:
-
-  uint m_cursor;
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-}; // class sp_instr_cclose : public sp_instr
-
-
-class sp_instr_cfetch : public sp_instr
-{
-  sp_instr_cfetch(const sp_instr_cfetch &); /**< Prevent use of these */
-  void operator=(sp_instr_cfetch &);
-
-public:
-
-  sp_instr_cfetch(uint ip, sp_pcontext *ctx, uint c, bool error_on_no_data)
-    : sp_instr(ip, ctx), m_cursor(c), m_error_on_no_data(error_on_no_data)
-  {
-    m_varlist.empty();
-  }
-
-  virtual ~sp_instr_cfetch() = default;
-
-  int execute(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-
-  void add_to_varlist(sp_variable *var)
-  {
-    m_varlist.push_back(var);
-  }
-
-private:
-
-  uint m_cursor;
-  List<sp_variable> m_varlist;
-  bool m_error_on_no_data;
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-}; // class sp_instr_cfetch : public sp_instr
-
-/*
-This class is created for the special fetch instruction
-FETCH GROUP NEXT ROW, used in the user-defined aggregate
-functions
-*/
-
-class sp_instr_agg_cfetch : public sp_instr
-{
-  sp_instr_agg_cfetch(const sp_instr_cfetch &); /**< Prevent use of these */
-  void operator=(sp_instr_cfetch &);
-
-public:
-
-  sp_instr_agg_cfetch(uint ip, sp_pcontext *ctx)
-    : sp_instr(ip, ctx){}
-
-  virtual ~sp_instr_agg_cfetch() = default;
-
-  int execute(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-}; // class sp_instr_agg_cfetch : public sp_instr
-
-
-
-
-class sp_instr_error : public sp_instr
-{
-  sp_instr_error(const sp_instr_error &); /**< Prevent use of these */
-  void operator=(sp_instr_error &);
-
-public:
-
-  sp_instr_error(uint ip, sp_pcontext *ctx, int errcode)
-    : sp_instr(ip, ctx), m_errcode(errcode)
-  {}
-
-  virtual ~sp_instr_error() = default;
-
-  int execute(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-
-  uint opt_mark(sp_head *sp, List<sp_instr> *leads) override
-  {
-    marked= 1;
-    return UINT_MAX;
-  }
-
-private:
-
-  int m_errcode;
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-}; // class sp_instr_error : public sp_instr
-
-
-class sp_instr_set_case_expr : public sp_instr_opt_meta
-{
-public:
-
-  sp_instr_set_case_expr(uint ip, sp_pcontext *ctx, uint case_expr_id,
-                         Item *case_expr, LEX *lex)
-    : sp_instr_opt_meta(ip, ctx),
-      m_case_expr_id(case_expr_id), m_case_expr(case_expr),
-      m_lex_keeper(lex, TRUE)
-  {}
-
-  virtual ~sp_instr_set_case_expr() = default;
-
-  int execute(THD *thd, uint *nextp) override;
-
-  int exec_core(THD *thd, uint *nextp) override;
-
-  void print(String *str) override;
-
-  uint opt_mark(sp_head *sp, List<sp_instr> *leads) override;
-
-  void opt_move(uint dst, List<sp_instr> *ibp) override;
-
-  void set_destination(uint old_dest, uint new_dest) override
-  {
-    if (m_cont_dest == old_dest)
-      m_cont_dest= new_dest;
-  }
-
-private:
-
-  uint m_case_expr_id;
-  Item *m_case_expr;
-  sp_lex_keeper m_lex_keeper;
-
-public:
-  PSI_statement_info* get_psi_info() override { return & psi_info; }
-  static PSI_statement_info psi_info;
-}; // class sp_instr_set_case_expr : public sp_instr_opt_meta
-
 bool check_show_routine_access(THD *thd, sp_head *sp, bool *full_access);
+bool check_db_routine_access(THD *thd, privilege_t privilege,
+                             const char *db, const char *name,
+                             const Sp_handler *sph,
+                             bool no_errors);
 
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
 bool

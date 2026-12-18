@@ -41,6 +41,8 @@ typedef bool (*dt_processor)(THD *thd, LEX *lex, TABLE_LIST *derived);
 static bool mysql_derived_init(THD *thd, LEX *lex, TABLE_LIST *derived);
 static bool mysql_derived_prepare(THD *thd, LEX *lex, TABLE_LIST *derived);
 static bool mysql_derived_optimize(THD *thd, LEX *lex, TABLE_LIST *derived);
+static bool mysql_derived_optimize_stage2(THD *thd, LEX *lex,
+            TABLE_LIST *derived);
 static bool mysql_derived_merge(THD *thd, LEX *lex, TABLE_LIST *derived);
 static bool mysql_derived_create(THD *thd, LEX *lex, TABLE_LIST *derived);
 static bool mysql_derived_fill(THD *thd, LEX *lex, TABLE_LIST *derived);
@@ -58,7 +60,23 @@ dt_processor processors[]=
   &mysql_derived_create,
   &mysql_derived_fill,
   &mysql_derived_reinit,
+  &mysql_derived_optimize_stage2
 };
+
+
+/*
+  Walk the embedding chain (nested tables) to see if there is
+  a IN converted to semijoin.
+*/
+
+static bool is_semijoin_inner_table(TABLE_LIST *tl)
+{
+  for (TABLE_LIST *emb= tl->embedding; emb; emb= emb->embedding)
+    if (emb->sj_subq_pred)
+      return true;
+  return false;
+}
+
 
 /*
   Run specified phases on all derived tables/views in given LEX.
@@ -107,10 +125,27 @@ mysql_handle_derived(LEX *lex, uint phases)
 	   cursor && !res;
 	   cursor= cursor->next_local)
       {
-        if (!cursor->is_view_or_derived() && phases == DT_MERGE_FOR_INSERT)
+        /*
+          During the DT_MERGE_FOR_INSERT pass, a plain base table is
+          not a VIEW or subquery and thus has nothing to merge, so the
+          original code skips these kinds of tables.
+
+          Converting an IN subquery to a semijoin moves the subquery's
+          tables to the first SELECT_LEX, and that conversion persists
+          across executions of prepared statements.  Because PREPARE
+          runs again on every execution of a prepared statement, the
+          second execution reaches DT_MERGE_FOR_INSERT with the VIEW
+          already flattened into the first SELECT_LEX.  Merging such a
+          VIEW again finds no underlying table and crashes on the NULL
+          table pointer, so a table whose embedding chain reaches a
+          semijoin nest is skipped here (as such a nest indicates an
+          IN-to-subquery conversion).
+        */
+        if (phases == DT_MERGE_FOR_INSERT &&
+            (!cursor->is_view_or_derived() || is_semijoin_inner_table(cursor)))
           continue;
-        uint8 allowed_phases= (cursor->is_merged_derived() ? DT_PHASES_MERGE :
-                               DT_PHASES_MATERIALIZE | DT_MERGE_FOR_INSERT);
+        uint allowed_phases= (cursor->is_merged_derived() ? DT_PHASES_MERGE :
+                              DT_PHASES_MATERIALIZE | DT_MERGE_FOR_INSERT);
         /*
           Skip derived tables to which the phase isn't applicable.
           TODO: mark derived at the parse time, later set it's type
@@ -170,7 +205,7 @@ bool
 mysql_handle_single_derived(LEX *lex, TABLE_LIST *derived, uint phases)
 {
   bool res= FALSE;
-  uint8 allowed_phases= (derived->is_merged_derived() ? DT_PHASES_MERGE :
+  uint allowed_phases= (derived->is_merged_derived() ? DT_PHASES_MERGE :
                          DT_PHASES_MATERIALIZE);
   DBUG_ENTER("mysql_handle_single_derived");
   DBUG_PRINT("enter", ("phases: 0x%x  allowed: 0x%x  alias: '%s'",
@@ -388,7 +423,7 @@ bool mysql_derived_merge(THD *thd, LEX *lex, TABLE_LIST *derived)
       make_leaves_list(thd, dt_select->leaf_tables, derived, TRUE, 0);
     } 
 
-    derived->nested_join= (NESTED_JOIN*) thd->calloc(sizeof(NESTED_JOIN));
+    derived->nested_join= thd->calloc<NESTED_JOIN>(1);
     if (!derived->nested_join)
     {
       res= TRUE;
@@ -656,7 +691,7 @@ bool mysql_derived_prepare(THD *thd, LEX *lex, TABLE_LIST *derived)
 {
   SELECT_LEX_UNIT *unit= derived->get_unit();
   SELECT_LEX *first_select;
-  bool res= FALSE, keep_row_order;
+  bool res= FALSE, keep_row_order, distinct;
   DBUG_ENTER("mysql_derived_prepare");
   DBUG_PRINT("enter", ("unit: %p  table_list: %p  alias: '%s'",
                        unit, derived, derived->alias.str));
@@ -702,7 +737,7 @@ bool mysql_derived_prepare(THD *thd, LEX *lex, TABLE_LIST *derived)
   {
     /* 
       Here 'derived' is either a non-recursive table reference to a recursive
-      with table or a recursive table reference to a recursvive table whose
+      with table or a recursive table reference to a recursive table whose
       specification has been already prepared (a secondary recursive table
       reference.
     */ 
@@ -855,27 +890,53 @@ bool mysql_derived_prepare(THD *thd, LEX *lex, TABLE_LIST *derived)
     goto exit;
 
   /*
-    Temp table is created so that it hounours if UNION without ALL is to be 
+    Temp table is created so that it honors if UNION without ALL is to be
     processed
 
-    As 'distinct' parameter we always pass FALSE (0), because underlying
-    query will control distinct condition by itself. Correct test of
-    distinct underlying query will be is_unit_op &&
-    !unit->union_distinct->next_select() (i.e. it is union and last distinct
-    SELECT is last SELECT of UNION).
+    We pass as 'distinct' parameter in any of the above cases
+
+    1) It is an UNION and the last part of an union is distinct (as
+       thus the final temporary table should not contain duplicates).
+    2) It is not an UNION and the unit->distinct flag is set. This is the
+       case for WHERE A IN (...).
+
+    Note that the underlying query will also control distinct condition.
   */
   thd->create_tmp_table_for_derived= TRUE;
-  if (!(derived->table) &&
-      derived->derived_result->create_result_table(thd, &unit->types, FALSE,
-                                                   (first_select->options |
-                                                   thd->variables.option_bits |
-                                                   TMP_TABLE_ALL_COLUMNS),
-                                                   &derived->alias,
-                                                   FALSE, FALSE, keep_row_order,
-                                                   0))
-  { 
-    thd->create_tmp_table_for_derived= FALSE;
-    goto exit;
+  distinct= (unit->first_select()->next_select() ?
+             unit->check_distinct_in_union() :
+             unit->distinct);
+  {
+    ulonglong create_options= (first_select->options |
+                               thd->variables.option_bits |
+                               TMP_TABLE_ALL_COLUMNS);
+    /*
+      Force a disk-based engine when the outer query uses FULLTEXT
+      functions, since HEAP does not support FULLTEXT indexes.
+    */
+    if (derived->select_lex &&
+        derived->select_lex->ftfunc_list->elements)
+      create_options= create_options | TMP_TABLE_FORCE_MYISAM;
+
+    if (!(derived->table) &&
+        derived->derived_result->create_result_table(thd, &unit->types,
+                                                     distinct,
+                                                     create_options,
+                                                     &derived->alias,
+                                                     FALSE, FALSE,
+                                                     keep_row_order, 0))
+    {
+      thd->create_tmp_table_for_derived= FALSE;
+      if (thd->is_error())
+      {
+        /*
+          EOM error, or attempted to a create a table with a Field
+          of a not allowed data type, e.g. SYS_REFCURSOR.
+        */
+        res= true;
+      }
+      goto exit;
+    }
   }
   thd->create_tmp_table_for_derived= FALSE;
 
@@ -886,22 +947,6 @@ bool mysql_derived_prepare(THD *thd, LEX *lex, TABLE_LIST *derived)
     first_select->mark_as_belong_to_derived(derived);
 
   derived->dt_handler= derived->find_derived_handler(thd);
-  if (derived->dt_handler)
-  {
-    char query_buff[4096];
-    String derived_query(query_buff, sizeof(query_buff), thd->charset());
-    derived_query.length(0);
-    derived->derived->print(&derived_query,
-                            enum_query_type(QT_VIEW_INTERNAL | 
-                                            QT_ITEM_ORIGINAL_FUNC_NULLIF |
-                                            QT_PARSABLE));
-    if (!thd->make_lex_string(&derived->derived_spec,
-                              derived_query.ptr(), derived_query.length()))
-    {
-      delete derived->dt_handler;
-      derived->dt_handler= NULL;
-    }
-  }
 
 exit:
   /* Hide "Unknown column" or "Unknown function" error */
@@ -930,6 +975,7 @@ exit:
       if (derived->table && derived->table->s->tmp_table)
         free_tmp_table(thd, derived->table);
       delete derived->derived_result;
+      derived->derived_result= NULL;
     }
   }
   else
@@ -944,8 +990,8 @@ exit:
     {
       DBUG_ASSERT(derived->is_derived());
       DBUG_ASSERT(derived->is_anonymous_derived_table());
-      table->grant.privilege= SELECT_ACL;
-      derived->grant.privilege= SELECT_ACL;
+      table->grant.privilege= access_t(SELECT_ACL);
+      derived->grant.privilege= access_t(SELECT_ACL);
     }
 #endif
     /* Add new temporary table to list of open derived tables */
@@ -1071,6 +1117,43 @@ err:
 }
 
 
+/*
+  @brief
+    Call JOIN::optimize_stage2_and_finish() for all child selects that use
+    two-phase optimization.
+*/
+
+static
+bool mysql_derived_optimize_stage2(THD *thd, LEX *lex, TABLE_LIST *derived)
+{
+  SELECT_LEX_UNIT *unit= derived->get_unit();
+  SELECT_LEX *first_select= unit->first_select();
+  SELECT_LEX *save_current_select= lex->current_select;
+  bool res= FALSE;
+
+  if (derived->merged || unit->is_unit_op())
+  {
+    /*
+      Two-phase join optimization is not applicable for merged derived tables
+      and UNIONs.
+    */
+    return FALSE;
+  }
+
+  lex->current_select= first_select;
+  /* Same condition as in mysql_derived_optimize(): */
+  if (unit->derived && !derived->is_merged_derived())
+  {
+    JOIN *join= first_select->join;
+    if (join && join->optimization_state == JOIN::OPTIMIZATION_PHASE_1_DONE)
+      res= join->optimize_stage2_and_finish();
+  }
+
+  lex->current_select= save_current_select;
+  return res;
+}
+
+
 /**
   Actually create result table for a materialized derived table/view.
 
@@ -1120,7 +1203,7 @@ bool mysql_derived_create(THD *thd, LEX *lex, TABLE_LIST *derived)
 
 void TABLE_LIST::register_as_derived_with_rec_ref(With_element *rec_elem)
 {
-  rec_elem->derived_with_rec_ref.link_in_list(this, &this->next_with_rec_ref);
+  rec_elem->derived_with_rec_ref.insert(this, &this->next_with_rec_ref);
   is_derived_with_recursive_reference= true;
   get_unit()->uncacheable|= UNCACHEABLE_DEPENDENT;
 }
@@ -1361,6 +1444,9 @@ bool mysql_derived_reinit(THD *thd, LEX *lex, TABLE_LIST *derived)
                        (derived->alias.str ? derived->alias.str : "<NULL>"),
                        derived->get_unit()));
   st_select_lex_unit *unit= derived->get_unit();
+
+  if (derived->original_names_source)
+    unit->first_select()->set_item_list_names(derived->original_names);
 
   // reset item names to that saved after wildcard expansion in JOIN::prepare
   for(st_select_lex *sl= unit->first_select(); sl; sl= sl->next_select())

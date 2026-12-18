@@ -8,11 +8,11 @@
 
 --connection node_2
 set global wsrep_on=OFF;
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 --connection node_1
 set global wsrep_on=OFF;
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 
 #
@@ -53,12 +53,18 @@ ALTER TABLE t1 ADD COLUMN f2 INTEGER;
 # Force SST
 #
 --echo Cleaning var directory ...
+--disable_query_log
 --remove_file $MYSQLTEST_VARDIR/mysqld.2/data/grastate.dat
 --remove_files_wildcard $MYSQLTEST_VARDIR/mysqld.2/data/mtr
---remove_files_wildcard $MYSQLTEST_VARDIR/mysqld.2/data/performance_schema
+if (`SELECT count(*) FROM information_schema.engines WHERE
+      (support = 'YES' OR support = 'DEFAULT') AND
+      engine = 'PERFORMANCE_SCHEMA'`){
+  --remove_files_wildcard $MYSQLTEST_VARDIR/mysqld.2/data/performance_schema
+}
 --remove_files_wildcard $MYSQLTEST_VARDIR/mysqld.2/data/test
 --remove_files_wildcard $MYSQLTEST_VARDIR/mysqld.2/data/mysql
 --remove_files_wildcard $MYSQLTEST_VARDIR/mysqld.2/data
+--enable_query_log
 
 --connection node_2
 
@@ -82,7 +88,7 @@ DROP TABLE t2;
 --echo #cleanup
 --connection node_1
 SET GLOBAL wsrep_on=OFF;
-RESET MASTER;
+--source include/reset_master.inc
 SET GLOBAL wsrep_on=ON;
 
 # Restore original auto_increment_offset values.

@@ -59,7 +59,7 @@ we trigger the start of a purge? When a transaction writes to an undo log,
 it may notice that the space is running out. When a read view is closed,
 it may make some history superfluous. The server can have an utility which
 periodically checks if it can purge some history.
-	In a parallellized purge we have the problem that a query thread
+	In a parallelized purge we have the problem that a query thread
 can remove a delete marked clustered index record before another query
 thread has processed an earlier version of the record, which cannot then
 be done because the row cannot be constructed from the clustered index
@@ -184,8 +184,8 @@ trx_undo_get_prev_rec_from_prev_page(buf_block_t *&block, uint16_t rec,
   if (UNIV_UNLIKELY(!block))
     return nullptr;
 
-  if (!buf_page_make_young_if_needed(&block->page))
-    buf_read_ahead_linear(block->page.id(), false);
+  if (!block->page.touch())
+    buf_read_ahead_linear(block->page.id());
   return trx_undo_page_get_last_rec(block, page_no, offset);
 }
 
@@ -282,8 +282,8 @@ trx_undo_get_first_rec(const fil_space_t &space, uint32_t page_no,
   if (!block)
     return nullptr;
 
-  if (!buf_page_make_young_if_needed(&b->page))
-    buf_read_ahead_linear(b->page.id(), false);
+  if (!b->page.touch())
+    buf_read_ahead_linear(b->page.id());
 
   if (trx_undo_rec_t *rec= trx_undo_page_get_first_rec(b, page_no, offset))
     return rec;
@@ -310,7 +310,7 @@ void UndorecApplier::apply_undo_rec(const trx_undo_rec_t *rec, uint16_t offset)
   dict_sys.unfreeze();
 
   ut_ad(table);
-  if (!table->is_active_ddl())
+  if (!table->is_native_online_ddl())
     return;
 
   dict_index_t *index= dict_table_get_first_index(table);
@@ -353,11 +353,12 @@ ATTRIBUTE_COLD void trx_t::apply_log()
     return;
   const page_id_t page_id{rsegs.m_redo.rseg->space->id, undo->hdr_page_no};
   page_id_t next_page_id(page_id);
-  buf_block_t *block= buf_pool.page_fix(page_id, nullptr, buf_pool_t::FIX_WAIT_READ);
+  buf_block_t *block=
+    buf_pool.page_fix(page_id, nullptr, this, buf_pool_t::FIX_WAIT_READ);
   if (UNIV_UNLIKELY(!block))
     return;
 
-  UndorecApplier log_applier(page_id, id);
+  UndorecApplier log_applier(page_id, *this);
 
   for (;;)
   {
@@ -380,7 +381,8 @@ ATTRIBUTE_COLD void trx_t::apply_log()
     if (next == FIL_NULL)
       break;
     next_page_id.set_page_no(next);
-    block= buf_pool.page_fix(next_page_id, nullptr, buf_pool_t::FIX_WAIT_READ);
+    block= buf_pool.page_fix(next_page_id, nullptr, this,
+                             buf_pool_t::FIX_WAIT_READ);
     if (UNIV_UNLIKELY(!block))
       break;
     log_applier.assign_next(next_page_id);
@@ -559,13 +561,8 @@ static uint16_t trx_undo_header_create(buf_block_t *undo_page, trx_id_t trx_id,
                                      undo_page->page.frame) != 0))
     mtr->memset(undo_page, free + TRX_UNDO_TRX_NO, 8, 0);
 
-  /* Write TRX_UNDO_NEEDS_PURGE=1 and TRX_UNDO_LOG_START. */
-  mach_write_to_2(buf, 1);
-  memcpy_aligned<2>(buf + 2, start, 2);
-  static_assert(TRX_UNDO_NEEDS_PURGE + 2 == TRX_UNDO_LOG_START,
-                "compatibility");
-  mtr->memcpy<mtr_t::MAYBE_NOP>(*undo_page, free + TRX_UNDO_NEEDS_PURGE +
-                                undo_page->page.frame, buf, 4);
+  mtr->memcpy<mtr_t::MAYBE_NOP>(*undo_page, free + TRX_UNDO_LOG_START +
+                                undo_page->page.frame, start, 2);
   /* Initialize all fields TRX_UNDO_XID_EXISTS to TRX_UNDO_HISTORY_NODE. */
   if (prev_log)
   {
@@ -661,7 +658,7 @@ buf_block_t *trx_undo_add_page(trx_undo_t *undo, mtr_t *mtr, dberr_t *err)
                      0, RW_X_LATCH, nullptr, BUF_GET, mtr, err);
   if (!header_block)
     goto func_exit;
-  buf_page_make_young_if_needed(&header_block->page);
+  header_block->page.touch();
 
   *err= fsp_reserve_free_extents(&n_reserved, rseg->space, 1, FSP_UNDO, mtr);
 
@@ -733,7 +730,7 @@ trx_undo_free_page(
 		return FIL_NULL;
 	}
 
-	buf_page_make_young_if_needed(&header_block->page);
+	header_block->page.touch();
 
 	const uint32_t limit = rseg->space->free_limit;
 
@@ -802,21 +799,17 @@ dberr_t trx_undo_free_last_page(trx_undo_t *undo, mtr_t *mtr)
 
 /** Truncate the tail of an undo log during rollback.
 @param[in,out]	undo	undo log
-@param[in]	limit	all undo logs after this limit will be discarded
-@param[in]	is_temp	whether this is temporary undo log
+@param[in,out]	mtr	mini-transaction
 @return error code */
-static dberr_t trx_undo_truncate_end(trx_undo_t &undo, undo_no_t limit,
-                                     bool is_temp)
+static dberr_t trx_undo_truncate_end(trx_undo_t &undo, mtr_t &mtr)
 {
-  ut_ad(is_temp == !undo.rseg->is_persistent());
-
   if (UNIV_UNLIKELY(undo.last_page_no == FIL_NULL))
     return DB_CORRUPTION;
 
-  for (mtr_t mtr;;)
+  for (const auto limit= mtr.trx->undo_no;;)
   {
     mtr.start();
-    if (is_temp)
+    if (!undo.rseg->is_persistent())
       mtr.set_log_mode(MTR_LOG_NO_REDO);
 
     trx_undo_rec_t *trunc_here= nullptr;
@@ -867,19 +860,21 @@ func_exit:
 /** Try to truncate the undo logs.
 @param trx transaction
 @return error code */
-dberr_t trx_undo_try_truncate(const trx_t &trx)
+dberr_t trx_undo_try_truncate(trx_t *trx)
 {
-  if (trx_undo_t *undo= trx.rsegs.m_redo.undo)
+  mtr_t mtr{trx};
+
+  if (trx_undo_t *undo= trx->rsegs.m_redo.undo)
   {
-    ut_ad(undo->rseg == trx.rsegs.m_redo.rseg);
-    if (dberr_t err= trx_undo_truncate_end(*undo, trx.undo_no, false))
+    ut_ad(undo->rseg == trx->rsegs.m_redo.rseg);
+    if (dberr_t err= trx_undo_truncate_end(*undo, mtr))
       return err;
   }
 
-  if (trx_undo_t *undo = trx.rsegs.m_noredo.undo)
+  if (trx_undo_t *undo = trx->rsegs.m_noredo.undo)
   {
-    ut_ad(undo->rseg == trx.rsegs.m_noredo.rseg);
-    if (dberr_t err= trx_undo_truncate_end(*undo, trx.undo_no, true))
+    ut_ad(undo->rseg == trx->rsegs.m_noredo.rseg);
+    if (dberr_t err= trx_undo_truncate_end(*undo, mtr))
       return err;
   }
 
@@ -904,7 +899,7 @@ trx_undo_truncate_start(
 {
 	trx_undo_rec_t* rec;
 	trx_undo_rec_t* last_rec;
-	mtr_t		mtr;
+	mtr_t		mtr{nullptr};
 
 	ut_ad(rseg->is_persistent());
 
@@ -965,14 +960,14 @@ done:
 trx_undo_t *
 trx_undo_mem_create_at_db_start(trx_rseg_t *rseg, ulint id, uint32_t page_no)
 {
-	mtr_t		mtr;
+	mtr_t		mtr{nullptr};
 	XID		xid;
 
 	ut_ad(id < TRX_RSEG_N_SLOTS);
 
 	mtr.start();
 	const page_id_t page_id{rseg->space->id, page_no};
-	const buf_block_t* block = buf_page_get(page_id, 0, RW_X_LATCH, &mtr);
+	const buf_block_t* block = recv_sys.recover(page_id, &mtr, nullptr);
 	if (UNIV_UNLIKELY(!block)) {
 corrupted:
 		mtr.commit();
@@ -1015,6 +1010,33 @@ corrupted_type:
 	case TRX_UNDO_ACTIVE:
 	case TRX_UNDO_PREPARED:
 		if (UNIV_LIKELY(type != 1)) {
+			/* The undo log of a previously committed
+			transaction that was logged in this page may
+			have trx_no greater than the trx_id of the
+			current undo log, because the trx_id of the
+			current transaction can be assigned before the
+			previous transaction is committed.
+
+			An undo page can contain several small
+			transactions when a TRX_UNDO_CACHED page is
+			being reused. Only the last (uncommitted)
+			transaction may lack a trx_no. By design, any
+			preceding transactions must be committed and
+			have a trx_no, and the last committed
+			transaction in the page must have the largest
+			trx_no. */
+			const uint16 prev_offset = mach_read_from_2(
+				undo_header + TRX_UNDO_PREV_LOG);
+			if (!prev_offset) {
+				break;
+			}
+			const trx_ulogf_t* const prev_undo_header=
+				block->page.frame + prev_offset;
+			const trx_id_t trx_no_prev = mach_read_from_8(
+				prev_undo_header + TRX_UNDO_TRX_NO);
+			if (trx_no_prev > trx_id) {
+				trx_no = trx_no_prev + 1;
+			}
 			break;
 		}
 		sql_print_error("InnoDB: upgrade from older version than"
@@ -1086,9 +1108,8 @@ corrupted_type:
 	undo->last_page_no = last_addr.page;
 	undo->top_page_no = last_addr.page;
 
-	const buf_block_t* last = buf_page_get(
-		page_id_t(rseg->space->id, undo->last_page_no), 0,
-		RW_X_LATCH, &mtr);
+	const buf_block_t* last = recv_sys.recover(
+		page_id_t(rseg->space->id, undo->last_page_no), &mtr, nullptr);
 
 	if (UNIV_UNLIKELY(!last)) {
 		goto corrupted_undo;
@@ -1152,6 +1173,8 @@ trx_undo_mem_create(
 
 	undo->rseg = rseg;
 
+	undo->top_offset = 0;
+	undo->old_offset = 0;
 	undo->hdr_page_no = page_no;
 	undo->hdr_offset = offset;
 	undo->last_page_no = page_no;
@@ -1191,17 +1214,16 @@ trx_undo_mem_init_for_reuse(
 }
 
 /** Create an undo log.
-@param[in,out]	trx	transaction
+@param[in,out]	mtr	mini-transaction
+@param[out]	err	error code
 @param[in,out]	rseg	rollback segment
 @param[out]	undo	undo log object
-@param[out]	err	error code
-@param[in,out]	mtr	mini-transaction
 @return undo log block
 @retval	NULL	on failure */
 static MY_ATTRIBUTE((nonnull, warn_unused_result))
 buf_block_t*
-trx_undo_create(trx_t* trx, trx_rseg_t* rseg, trx_undo_t** undo,
-		dberr_t* err, mtr_t* mtr)
+trx_undo_create(mtr_t *mtr, dberr_t *err, trx_rseg_t* rseg, trx_undo_t** undo)
+  noexcept
 {
 	ulint		id;
 	buf_block_t*	block = rseg->get(mtr, err);
@@ -1216,6 +1238,7 @@ trx_undo_create(trx_t* trx, trx_rseg_t* rseg, trx_undo_t** undo,
 
 	rseg->curr_size++;
 
+	trx_t *const trx{mtr->trx};
 	uint16_t offset = trx_undo_header_create(block, trx->id, mtr);
 
 	*undo = trx_undo_mem_create(rseg, id, trx->id, &trx->xid,
@@ -1245,18 +1268,17 @@ trx_undo_create(trx_t* trx, trx_rseg_t* rseg, trx_undo_t** undo,
 /*================ UNDO LOG ASSIGNMENT AND CLEANUP =====================*/
 
 /** Reuse a cached undo log block.
-@param[in,out]	trx	transaction
-@param[in,out]	rseg	rollback segment
-@param[out]	pundo	the undo log memory object
 @param[in,out]	mtr	mini-transaction
 @param[out]	err	error code
+@param[in,out]	rseg	rollback segment
+@param[out]	pundo	the undo log memory object
 @return	the undo log block
 @retval	NULL	if none cached */
-static
-buf_block_t*
-trx_undo_reuse_cached(trx_t* trx, trx_rseg_t* rseg, trx_undo_t** pundo,
-		      mtr_t* mtr, dberr_t *err)
+static buf_block_t *trx_undo_reuse_cached(mtr_t *mtr, dberr_t *err,
+                                          trx_rseg_t *rseg, trx_undo_t **pundo)
+  noexcept
 {
+	trx_t *const trx{mtr->trx};
 	ut_ad(rseg->is_persistent());
 	ut_ad(rseg->is_referenced());
 	ut_ad(rseg == trx->rsegs.m_redo.rseg);
@@ -1288,7 +1310,7 @@ trx_undo_reuse_cached(trx_t* trx, trx_rseg_t* rseg, trx_undo_t** pundo,
 		return NULL;
 	}
 
-	buf_page_make_young_if_needed(&block->page);
+	block->page.touch();
 
 	UT_LIST_REMOVE(rseg->undo_cached, undo);
 
@@ -1313,16 +1335,15 @@ trx_undo_reuse_cached(trx_t* trx, trx_rseg_t* rseg, trx_undo_t** pundo,
 
 /** Assign an undo log for a persistent transaction.
 A new undo log is created or a cached undo log reused.
-@param[in,out]	trx	transaction
-@param[out]	err	error code
 @param[in,out]	mtr	mini-transaction
+@param[out]	err	error code
 @return	the undo log block
 @retval	NULL	on error */
-buf_block_t*
-trx_undo_assign(trx_t* trx, dberr_t* err, mtr_t* mtr)
+buf_block_t *trx_undo_assign(mtr_t *mtr, dberr_t *err) noexcept
 {
 	ut_ad(mtr->get_log_mode() == MTR_LOG_ALL);
 
+	trx_t *const trx{mtr->trx};
 	trx_undo_t* undo = trx->rsegs.m_redo.undo;
 	buf_block_t* block;
 
@@ -1332,7 +1353,7 @@ trx_undo_assign(trx_t* trx, dberr_t* err, mtr_t* mtr)
 			0, RW_X_LATCH, undo->guess_block,
 			BUF_GET, mtr, err);
 		if (UNIV_LIKELY(block != nullptr)) {
-			buf_page_make_young_if_needed(&block->page);
+			block->page.touch();
 		}
 		return block;
 	}
@@ -1341,12 +1362,11 @@ trx_undo_assign(trx_t* trx, dberr_t* err, mtr_t* mtr)
 	trx_rseg_t* rseg = trx->rsegs.m_redo.rseg;
 
 	rseg->latch.wr_lock(SRW_LOCK_CALL);
-	block = trx_undo_reuse_cached(
-		trx, rseg, &trx->rsegs.m_redo.undo, mtr, err);
+	block = trx_undo_reuse_cached(mtr, err, rseg, &trx->rsegs.m_redo.undo);
 
 	if (!block) {
-		block = trx_undo_create(trx, rseg, &trx->rsegs.m_redo.undo,
-					err, mtr);
+		block = trx_undo_create(mtr, err, rseg,
+					&trx->rsegs.m_redo.undo);
 		ut_ad(!block == (*err != DB_SUCCESS));
 		if (!block) {
 			goto func_exit;
@@ -1363,23 +1383,22 @@ func_exit:
 /** Assign an undo log for a transaction.
 A new undo log is created or a cached undo log reused.
 @tparam is_temp  whether this is temporary undo log
-@param[in,out]	trx	transaction
-@param[in]	rseg	rollback segment
-@param[out]	undo	the undo log
 @param[in,out]	mtr	mini-transaction
 @param[out]	err	error code
+@param[in]	rseg	rollback segment
+@param[out]	undo	the undo log
 @return	the undo log block
 @retval	nullptr	on error */
 template<bool is_temp>
 buf_block_t*
-trx_undo_assign_low(trx_t *trx, trx_rseg_t *rseg, trx_undo_t **undo,
-                    mtr_t *mtr, dberr_t *err)
+trx_undo_assign_low(mtr_t *mtr, dberr_t *err,
+                    trx_rseg_t *rseg, trx_undo_t **undo)
 {
-	ut_ad(is_temp == (rseg == trx->rsegs.m_noredo.rseg));
-	ut_ad(is_temp || rseg == trx->rsegs.m_redo.rseg);
+	ut_ad(is_temp == (rseg == mtr->trx->rsegs.m_noredo.rseg));
+	ut_ad(is_temp || rseg == mtr->trx->rsegs.m_redo.rseg);
 	ut_ad(undo == (is_temp
-		       ? &trx->rsegs.m_noredo.undo
-		       : &trx->rsegs.m_redo.undo));
+		       ? &mtr->trx->rsegs.m_noredo.undo
+		       : &mtr->trx->rsegs.m_redo.undo));
 	ut_ad(mtr->get_log_mode()
 	      == (is_temp ? MTR_LOG_NO_REDO : MTR_LOG_ALL));
 	buf_block_t* block;
@@ -1390,7 +1409,7 @@ trx_undo_assign_low(trx_t *trx, trx_rseg_t *rseg, trx_undo_t **undo,
 			0, RW_X_LATCH, (*undo)->guess_block,
 			BUF_GET, mtr, err);
 		if (UNIV_LIKELY(block != nullptr)) {
-			buf_page_make_young_if_needed(&block->page);
+			block->page.touch();
 		}
 		return block;
 	}
@@ -1401,44 +1420,42 @@ trx_undo_assign_low(trx_t *trx, trx_rseg_t *rseg, trx_undo_t **undo,
 	);
 
 	*err = DB_SUCCESS;
+	DEBUG_SYNC_C("before_undo_log_trx_id_write");
 	rseg->latch.wr_lock(SRW_LOCK_CALL);
 	if (is_temp) {
 		ut_ad(!UT_LIST_GET_LEN(rseg->undo_cached));
 	} else {
-		block = trx_undo_reuse_cached(trx, rseg, undo, mtr, err);
+		block = trx_undo_reuse_cached(mtr, err, rseg, undo);
 		if (block) {
 			goto got_block;
 		}
 	}
-	block = trx_undo_create(trx, rseg, undo, err, mtr);
+	block = trx_undo_create(mtr, err, rseg, undo);
 	ut_ad(!block == (*err != DB_SUCCESS));
-	if (!block) {
-		goto func_exit;
+	if (block) {
+	got_block:
+		UT_LIST_ADD_FIRST(rseg->undo_list, *undo);
 	}
 
-got_block:
-	UT_LIST_ADD_FIRST(rseg->undo_list, *undo);
-
-func_exit:
 	rseg->latch.wr_unlock();
+	DEBUG_SYNC_C("after_undo_log_trx_id_write");
 	return block;
 }
 
 template buf_block_t*
-trx_undo_assign_low<false>(trx_t *trx, trx_rseg_t *rseg, trx_undo_t **undo,
-                           mtr_t *mtr, dberr_t *err);
+trx_undo_assign_low<false>(mtr_t *mtr, dberr_t *err,
+                           trx_rseg_t *rseg, trx_undo_t **undo);
 template buf_block_t*
-trx_undo_assign_low<true>(trx_t *trx, trx_rseg_t *rseg, trx_undo_t **undo,
-                          mtr_t *mtr, dberr_t *err);
+trx_undo_assign_low<true>(mtr_t *mtr, dberr_t *err,
+                          trx_rseg_t *rseg, trx_undo_t **undo);
 
 /** Set the state of the undo log segment at a XA PREPARE or XA ROLLBACK.
-@param[in,out]	trx		transaction
 @param[in,out]	undo		undo log
 @param[in]	rollback	false=XA PREPARE, true=XA ROLLBACK
 @param[in,out]	mtr		mini-transaction
 @return undo log segment header page, x-latched */
-void trx_undo_set_state_at_prepare(trx_t *trx, trx_undo_t *undo, bool rollback,
-				   mtr_t *mtr)
+void trx_undo_set_state_at_prepare(trx_undo_t *undo, bool rollback, mtr_t *mtr)
+  noexcept
 {
 	ut_a(undo->id < TRX_RSEG_N_SLOTS);
 
@@ -1463,7 +1480,7 @@ void trx_undo_set_state_at_prepare(trx_t *trx, trx_undo_t *undo, bool rollback,
 	/*------------------------------*/
 	ut_ad(undo->state == TRX_UNDO_ACTIVE);
 	undo->state = TRX_UNDO_PREPARED;
-	undo->xid   = trx->xid;
+	undo->xid   = mtr->trx->xid;
 	/*------------------------------*/
 
 	mtr->write<2>(*block, TRX_UNDO_SEG_HDR + TRX_UNDO_STATE
@@ -1479,6 +1496,8 @@ void trx_undo_set_state_at_prepare(trx_t *trx, trx_undo_t *undo, bool rollback,
 /** At shutdown, frees the undo logs of a transaction. */
 void trx_undo_free_at_shutdown(trx_t *trx)
 {
+	ut_ad(!srv_read_only_mode || recv_sys.rpo);
+
 	if (trx_undo_t*& undo = trx->rsegs.m_redo.undo) {
 		switch (undo->state) {
 		case TRX_UNDO_PREPARED:
@@ -1492,7 +1511,7 @@ void trx_undo_free_at_shutdown(trx_t *trx)
 			/* trx_t::commit_state() assigns
 			trx->state = TRX_STATE_COMMITTED_IN_MEMORY. */
 			ut_a(!srv_was_started
-			     || srv_read_only_mode
+			     || recv_sys.rpo
 			     || srv_force_recovery >= SRV_FORCE_NO_TRX_UNDO
 			     || srv_fast_shutdown);
 			break;

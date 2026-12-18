@@ -1,6 +1,7 @@
 --echo #
 --echo # MDEV-20016 Add MariaDB_DATA_TYPE_PLUGIN
 --echo #
+--disable_replay testfile plugins are not yet supported
 
 --vertical_results
 SELECT
@@ -17,6 +18,15 @@ FROM INFORMATION_SCHEMA.PLUGINS
   WHERE PLUGIN_TYPE='DATA TYPE'
     AND PLUGIN_NAME='test_int8';
 --horizontal_results
+
+--error ER_UNSUPPORTED_DATA_TYPE_ATTRIBUTE
+CREATE TABLE t1 (a TEST_INT8(6,2));
+
+--error ER_UNSUPPORTED_DATA_TYPE_ATTRIBUTE
+CREATE TABLE t1 (a TEST_INT8 CHARACTER SET latin1);
+
+--error ER_UNSUPPORTED_DATA_TYPE_ATTRIBUTE
+CREATE TABLE t1 (a TEST_INT8 REF_SYSTEM_ID=4);
 
 CREATE TABLE t1 (a TEST_INT8);
 SHOW CREATE TABLE t1;

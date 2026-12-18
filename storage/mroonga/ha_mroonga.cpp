@@ -24,10 +24,6 @@
 #include "mrn_mysql.h"
 #include "mrn_mysql_compat.h"
 
-#ifdef USE_PRAGMA_IMPLEMENTATION
-#pragma implementation
-#endif
-
 #include <sql_plugin.h>
 #include <sql_show.h>
 #include <key.h>
@@ -337,7 +333,7 @@ static int mrn_change_encoding(grn_ctx *ctx, const CHARSET_INFO *charset)
   return mrn::encoding::set(ctx, charset);
 }
 
-#if defined DBUG_TRACE && !defined(_lint)
+#if defined DBUG_TRACE
 static const char *mrn_inspect_thr_lock_type(enum thr_lock_type lock_type)
 {
   const char *inspected = "<unknown>";
@@ -552,11 +548,20 @@ static const char *mrn_inspect_extra_function(enum ha_extra_function operation)
   case HA_EXTRA_STARTING_ORDERED_INDEX_SCAN:
     inspected = "HA_EXTRA_STARTING_ORDERED_INDEX_SCAN";
     break;
-  case HA_EXTRA_BEGIN_ALTER_COPY:
-    inspected = "HA_EXTRA_BEGIN_ALTER_COPY";
+  case HA_EXTRA_BEGIN_COPY:
+    inspected = "HA_EXTRA_BEGIN_COPY";
     break;
-  case HA_EXTRA_END_ALTER_COPY:
-    inspected = "HA_EXTRA_END_ALTER_COPY";
+  case HA_EXTRA_END_COPY:
+    inspected = "HA_EXTRA_END_COPY";
+    break;
+  case HA_EXTRA_ABORT_COPY:
+    inspected = "HA_EXTRA_ABORT_COPY";
+    break;
+  case HA_EXTRA_BEGIN_ALTER_IGNORE_COPY:
+    inspected = "HA_EXTRA_BEGIN_ALTER_IGNORE_COPY";
+    break;
+  case HA_EXTRA_FULL_SCAN:
+    inspected = "HA_EXTRA_FULL_SCAN";
     break;
 #ifdef MRN_HAVE_HA_EXTRA_EXPORT
   case HA_EXTRA_EXPORT:
@@ -583,14 +588,19 @@ static const char *mrn_inspect_extra_function(enum ha_extra_function operation)
     inspected = "HA_EXTRA_SKIP_SERIALIZABLE_DD_VIEW";
     break;
 #endif
-#ifdef MRN_HAVE_HA_EXTRA_BEGIN_ALTER_COPY
-  case HA_EXTRA_BEGIN_ALTER_COPY:
-    inspected = "HA_EXTRA_BEGIN_ALTER_COPY";
+#ifdef MRN_HAVE_HA_EXTRA_BEGIN_COPY
+  case HA_EXTRA_BEGIN_COPY:
+    inspected = "HA_EXTRA_BEGIN_COPY";
     break;
 #endif
-#ifdef MRN_HAVE_HA_EXTRA_END_ALTER_COPY
-  case HA_EXTRA_END_ALTER_COPY:
-    inspected = "HA_EXTRA_END_ALTER_COPY";
+#ifdef MRN_HAVE_HA_EXTRA_END_COPY
+  case HA_EXTRA_END_COPY:
+    inspected = "HA_EXTRA_END_COPY";
+    break;
+#endif
+#ifdef MRN_HAVE_HA_EXTRA_ABORT_COPY
+  case HA_EXTRA_ABORT_COPY:
+    inspected = "HA_EXTRA_ABORT_COPY";
     break;
 #endif
 #ifdef MRN_HAVE_HA_EXTRA_NO_AUTOINC_LOCKING
@@ -653,12 +663,8 @@ static const char *mrn_boolean_mode_sytnax_flag_names[] = {
   "ALLOW_LEADING_NOT",
   NullS
 };
-static TYPELIB mrn_boolean_mode_syntax_flags_typelib = {
-  array_elements(mrn_boolean_mode_sytnax_flag_names) - 1,
-  "",
-  mrn_boolean_mode_sytnax_flag_names,
-  NULL
-};
+static TYPELIB mrn_boolean_mode_syntax_flags_typelib =
+                CREATE_TYPELIB_FOR(mrn_boolean_mode_sytnax_flag_names);
 #endif
 #ifdef MRN_GROONGA_EMBEDDED
 static mrn_bool mrn_libgroonga_embedded = true;
@@ -743,12 +749,8 @@ static const char *mrn_log_level_type_names[] = {
   "DUMP",
   NullS
 };
-static TYPELIB mrn_log_level_typelib = {
-  array_elements(mrn_log_level_type_names) - 1,
-  "mrn_log_level_typelib",
-  mrn_log_level_type_names,
-  NULL
-};
+static TYPELIB mrn_log_level_typelib =
+                CREATE_TYPELIB_FOR(mrn_log_level_type_names);
 
 static void mrn_log_level_update(THD *thd, struct st_mysql_sys_var *var,
                                  void *var_ptr, const void *save)
@@ -1005,7 +1007,7 @@ static MYSQL_SYSVAR_STR(default_tokenizer, mrn_default_tokenizer,
 static MYSQL_THDVAR_BOOL(
   dry_write, /* name */
   PLUGIN_VAR_OPCMDARG, /* options */
-  "If dry_write is true, any write operations are ignored.", /* comment */
+  "If dry_write is true, any write operations are ignored", /* comment */
   NULL, /* check */
   NULL, /* update */
   false /* default */
@@ -1014,7 +1016,7 @@ static MYSQL_THDVAR_BOOL(
 static MYSQL_THDVAR_BOOL(
   enable_optimization, /* name */
   PLUGIN_VAR_OPCMDARG, /* options */
-  "If enable_optimization is true, some optimizations will be applied.", /* comment */
+  "If enable_optimization is true, some optimizations will be applied", /* comment */
   NULL, /* check */
   NULL, /* update */
   true /* default */
@@ -1054,6 +1056,21 @@ static MYSQL_SYSVAR_STR(vector_column_delimiter, mrn_vector_column_delimiter,
                         &mrn_vector_column_delimiter_update,
                         " ");
 
+static int mrn_database_path_prefix_check(THD *thd,
+                                          struct st_mysql_sys_var *var,
+                                          void *save,
+                                          struct st_mysql_value *value)
+{
+  MRN_DBUG_ENTER_FUNCTION();
+  int length= 0;
+  const char *str= value->val_str(value, NULL, &length);
+  if (length >= MRN_MAX_PATH_SIZE)
+    DBUG_RETURN(1);
+  DBUG_ASSERT(!str || str[length] == 0); // val_str() guarantees that
+  *(const char**)save= str;
+  DBUG_RETURN(0);
+}
+
 static void mrn_database_path_prefix_update(THD *thd,
                                             struct st_mysql_sys_var *var,
                                             void *var_ptr, const void *save)
@@ -1078,7 +1095,7 @@ static MYSQL_SYSVAR_STR(database_path_prefix,
                         mrn::PathMapper::default_path_prefix,
                         PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_MEMALLOC,
                         "The database path prefix",
-                        NULL,
+                        &mrn_database_path_prefix_check,
                         &mrn_database_path_prefix_update,
                         NULL);
 
@@ -1098,12 +1115,7 @@ static const char *mrn_action_on_error_names[] = {
 };
 
 static TYPELIB mrn_action_on_error_typelib =
-{
-  array_elements(mrn_action_on_error_names) - 1,
-  "mrn_action_on_error_typelib",
-  mrn_action_on_error_names,
-  NULL
-};
+                CREATE_TYPELIB_FOR(mrn_action_on_error_names);
 
 static MYSQL_THDVAR_ENUM(action_on_fulltext_query_error,
                          PLUGIN_VAR_RQCMDARG,
@@ -1380,7 +1392,7 @@ static void mrn_drop_database(handlerton *hton, char *path)
   DBUG_VOID_RETURN;
 }
 
-static int mrn_close_connection(handlerton *hton, THD *thd)
+static int mrn_close_connection(THD *thd)
 {
   MRN_DBUG_ENTER_FUNCTION();
   void *p = thd_get_ha_data(thd, mrn_hton_ptr);
@@ -1962,7 +1974,9 @@ static int mrn_init(void *p)
                         MY_MUTEX_INIT_FAST) != 0)) {
     goto err_allocated_thds_mutex_init;
   }
-  if (mrn_my_hash_init(&mrn_allocated_thds, system_charset_info, 32, 0, 0,
+  if (mrn_my_hash_init(&mrn_allocated_thds,
+                       &my_charset_bin,
+                       32, 0, 0,
                        mrn_allocated_thds_get_key, 0, 0)) {
     goto error_allocated_thds_hash_init;
   }
@@ -1971,7 +1985,9 @@ static int mrn_init(void *p)
                         MY_MUTEX_INIT_FAST) != 0)) {
     goto err_allocated_open_tables_mutex_init;
   }
-  if (mrn_my_hash_init(&mrn_open_tables, system_charset_info, 32, 0, 0,
+  if (mrn_my_hash_init(&mrn_open_tables,
+                       Lex_ident_table::charset_info(),
+                       32, 0, 0,
                        mrn_open_tables_get_key, 0, 0)) {
     goto error_allocated_open_tables_hash_init;
   }
@@ -1980,7 +1996,9 @@ static int mrn_init(void *p)
                         MY_MUTEX_INIT_FAST) != 0)) {
     goto error_allocated_long_term_share_mutex_init;
   }
-  if (mrn_my_hash_init(&mrn_long_term_share, system_charset_info, 32, 0, 0,
+  if (mrn_my_hash_init(&mrn_long_term_share,
+                       Lex_ident_table::charset_info(),
+                       32, 0, 0,
                        mrn_long_term_share_get_key, 0, 0)) {
     goto error_allocated_long_term_share_hash_init;
   }
@@ -2381,7 +2399,7 @@ static ulonglong mrn_generic_ft_ext_get_flags()
 {
   MRN_DBUG_ENTER_FUNCTION();
   // TODO: Should we support FTS_ORDERED_RESULT?
-  // TODO: Shuold we support FTS_DOCID_IN_RESULT?
+  // TODO: Should we support FTS_DOCID_IN_RESULT?
   ulonglong flags = 0;
   DBUG_RETURN(flags);
 }
@@ -3017,13 +3035,11 @@ int ha_mroonga::create_share_for_create() const
   memset(&share_for_create, 0, sizeof(MRN_SHARE));
   if (table_share) {
     table_share_for_create.comment = table_share->comment;
-    table_share_for_create.connect_string = table_share->connect_string;
   } else {
 #ifdef MRN_HANDLER_HAVE_CHECK_IF_SUPPORTED_INPLACE_ALTER
     if (thd_sql_command(ha_thd()) != SQLCOM_CREATE_INDEX) {
 #endif
       table_share_for_create.comment = create_info->comment;
-      table_share_for_create.connect_string = create_info->connect_string;
 #ifdef MRN_HANDLER_HAVE_CHECK_IF_SUPPORTED_INPLACE_ALTER
     }
 #endif
@@ -3032,15 +3048,6 @@ int ha_mroonga::create_share_for_create() const
       st_mrn_slot_data *slot_data = mrn_get_slot_data(thd, false);
       if (slot_data && slot_data->alter_create_info) {
         create_info = slot_data->alter_create_info;
-        if (slot_data->alter_connect_string) {
-          table_share_for_create.connect_string.str =
-            slot_data->alter_connect_string;
-          table_share_for_create.connect_string.length =
-            strlen(slot_data->alter_connect_string);
-        } else {
-          table_share_for_create.connect_string.str = NULL;
-          table_share_for_create.connect_string.length = 0;
-        }
         if (slot_data->alter_comment) {
           table_share_for_create.comment.str =
             slot_data->alter_comment;
@@ -3152,6 +3159,7 @@ int ha_mroonga::wrapper_create(const char *name, TABLE *table,
     base_key_info = NULL;
     DBUG_RETURN(HA_ERR_OUT_OF_MEM);
   }
+  info->option_struct= table->s->option_struct_table;
   error = hnd->ha_create(name, table, info);
   MRN_SET_BASE_SHARE_KEY(tmp_share, table->s);
   MRN_SET_BASE_TABLE_KEY(this, table);
@@ -3665,7 +3673,7 @@ bool ha_mroonga::storage_create_foreign_key(TABLE *table,
   Alter_info *alter_info = &lex->alter_info;
   List_iterator<Key> key_iterator(alter_info->key_list);
   Key *key;
-  char ref_db_buff[NAME_LEN + 1], ref_table_buff[NAME_LEN + 1];
+  IdentBuffer<NAME_LEN> ref_db_buff, ref_table_buff;
   while ((key = key_iterator++))
   {
     if (key->type != MRN_KEYTYPE_FOREIGN)
@@ -3700,9 +3708,7 @@ bool ha_mroonga::storage_create_foreign_key(TABLE *table,
 #endif
     DBUG_PRINT("info", ("mroonga: ref_db_name=%s", ref_db_name.str));
     if (ref_db_name.str && lower_case_table_names) {
-      strmake(ref_db_buff, ref_db_name.str, sizeof(ref_db_buff) - 1);
-      my_casedn_str(system_charset_info, ref_db_buff);
-      ref_db_name.str = ref_db_buff;
+      ref_db_name= ref_db_buff.copy_casedn(ref_db_name).to_lex_cstring();
       DBUG_PRINT("info", ("mroonga: casedn ref_db_name=%s", ref_db_name.str));
     }
 #ifdef MRN_FOREIGN_KEY_USE_CONST_STRING
@@ -3712,9 +3718,7 @@ bool ha_mroonga::storage_create_foreign_key(TABLE *table,
 #endif
     DBUG_PRINT("info", ("mroonga: ref_table_name=%s", ref_table_name.str));
     if (ref_table_name.str && lower_case_table_names) {
-      strmake(ref_table_buff, ref_table_name.str, sizeof(ref_table_buff) - 1);
-      my_casedn_str(system_charset_info, ref_table_buff);
-      ref_table_name.str = ref_table_buff;
+      ref_table_name= ref_table_buff.copy_casedn(ref_table_name).to_lex_cstring();
       DBUG_PRINT("info", ("mroonga: casedn ref_table_name=%s", ref_table_name.str));
     }
     if (ref_db_name.str && strcmp(table->s->db.str, ref_db_name.str))
@@ -3747,8 +3751,9 @@ bool ha_mroonga::storage_create_foreign_key(TABLE *table,
     if (!grn_table_ref) {
       error = ER_CANT_CREATE_TABLE;
       char err_msg[MRN_BUFFER_SIZE];
-      sprintf(err_msg, "reference table [%s.%s] is not mroonga table",
-              table->s->db.str, ref_table_name.str);
+      snprintf(err_msg, MRN_BUFFER_SIZE,
+               "reference table [%s.%s] is not mroonga table",
+               table->s->db.str, ref_table_name.str);
       my_message(error, err_msg, MYF(0));
       DBUG_RETURN(false);
     }
@@ -3764,8 +3769,9 @@ bool ha_mroonga::storage_create_foreign_key(TABLE *table,
       grn_obj_unlink(ctx, grn_table_ref);
       error = ER_CANT_CREATE_TABLE;
       char err_msg[MRN_BUFFER_SIZE];
-      sprintf(err_msg, "reference table [%s.%s] is not found",
-              table->s->db.str, ref_table_name.str);
+      snprintf(err_msg, MRN_BUFFER_SIZE,
+               "reference table [%s.%s] is not found",
+               table->s->db.str, ref_table_name.str);
       my_message(error, err_msg, MYF(0));
       DBUG_RETURN(false);
     }
@@ -3777,8 +3783,9 @@ bool ha_mroonga::storage_create_foreign_key(TABLE *table,
       grn_obj_unlink(ctx, grn_table_ref);
       error = ER_CANT_CREATE_TABLE;
       char err_msg[MRN_BUFFER_SIZE];
-      sprintf(err_msg, "reference table [%s.%s] has no primary key",
-              table->s->db.str, ref_table_name.str);
+      snprintf(err_msg, MRN_BUFFER_SIZE,
+               "reference table [%s.%s] has no primary key",
+               table->s->db.str, ref_table_name.str);
       my_message(error, err_msg, MYF(0));
       DBUG_RETURN(false);
     }
@@ -3791,9 +3798,9 @@ bool ha_mroonga::storage_create_foreign_key(TABLE *table,
       grn_obj_unlink(ctx, grn_table_ref);
       error = ER_CANT_CREATE_TABLE;
       char err_msg[MRN_BUFFER_SIZE];
-      sprintf(err_msg,
-              "reference table [%s.%s] primary key is multiple column",
-              table->s->db.str, ref_table_name.str);
+      snprintf(err_msg, MRN_BUFFER_SIZE,
+               "reference table [%s.%s] primary key is multiple column",
+               table->s->db.str, ref_table_name.str);
       my_message(error, err_msg, MYF(0));
       DBUG_RETURN(false);
     }
@@ -3805,9 +3812,9 @@ bool ha_mroonga::storage_create_foreign_key(TABLE *table,
       grn_obj_unlink(ctx, grn_table_ref);
       error = ER_CANT_CREATE_TABLE;
       char err_msg[MRN_BUFFER_SIZE];
-      sprintf(err_msg,
-              "reference column [%s.%s.%s] is not used for primary key",
-              table->s->db.str, ref_table_name.str, ref_field_name.str);
+      snprintf(err_msg, MRN_BUFFER_SIZE,
+               "reference column [%s.%s.%s] is not used for primary key",
+               table->s->db.str, ref_table_name.str, ref_field_name.str);
       my_message(error, err_msg, MYF(0));
       DBUG_RETURN(false);
     }
@@ -3875,6 +3882,14 @@ int ha_mroonga::storage_create_validate_index(TABLE *table)
     KEY *key_info = &(table->s->key_info[i]);
     // must be single column key
     int key_parts = KEY_N_KEY_PARTS(key_info);
+    for (int j = 0; j < key_parts; j++) {
+      if (key_info->key_part[j].key_part_flag & HA_REVERSE_SORT) {
+        GRN_LOG(ctx, GRN_LOG_ERROR, "DESC indexes are not supported");
+        error = ER_CANT_CREATE_TABLE;
+        my_message(error, "DESC indexes are not supported", MYF(0));
+        DBUG_RETURN(error);
+      }
+    }
     if (key_parts != 1) {
       continue;
     }
@@ -3928,7 +3943,7 @@ int ha_mroonga::storage_create_index_table(TABLE *table,
   // TODO: Add NULL check for index_type
 
   int key_alg = key_info->algorithm;
-  if (key_info->flags & HA_FULLTEXT) {
+  if (key_info->algorithm == HA_KEY_ALG_FULLTEXT) {
     index_table_flags |= GRN_OBJ_TABLE_PAT_KEY;
     error = mrn_change_encoding(ctx, key_info->key_part->field->charset());
     if (error) {
@@ -3959,7 +3974,7 @@ int ha_mroonga::storage_create_index_table(TABLE *table,
     DBUG_RETURN(error);
   }
 
-  if (key_info->flags & HA_FULLTEXT) {
+  if (key_info->algorithm == HA_KEY_ALG_FULLTEXT) {
     grn_obj *tokenizer = find_tokenizer(key_info, tmp_share, i);
     if (tokenizer) {
       grn_info_type info_type = GRN_INFO_DEFAULT_TOKENIZER;
@@ -3981,7 +3996,7 @@ int ha_mroonga::storage_create_index_table(TABLE *table,
   {
     grn_obj *normalizer = NULL;
     Field *field = &(key_info->key_part->field[0]);
-    if (key_info->flags & HA_FULLTEXT) {
+    if (key_info->algorithm == HA_KEY_ALG_FULLTEXT) {
       if (have_custom_normalizer(key_info) ||
           should_normalize(field)) {
         normalizer = find_normalizer(key_info);
@@ -4076,7 +4091,7 @@ int ha_mroonga::storage_create_index(TABLE *table, const char *grn_table_name,
     if (tokenizer) {
       index_column_flags |= GRN_OBJ_WITH_POSITION;
     }
-    if (is_multiple_column_index && (key_info->flags & HA_FULLTEXT)) {
+    if (is_multiple_column_index && key_info->algorithm == HA_KEY_ALG_FULLTEXT) {
       index_column_flags |= GRN_OBJ_WITH_SECTION;
     }
   }
@@ -4104,7 +4119,7 @@ int ha_mroonga::storage_create_index(TABLE *table, const char *grn_table_name,
 
   mrn_change_encoding(ctx, system_charset_info);
   if (is_multiple_column_index) {
-    if (key_info->flags & HA_FULLTEXT) {
+    if (key_info->algorithm == HA_KEY_ALG_FULLTEXT) {
       grn_obj source_ids;
       GRN_UINT32_INIT(&source_ids, GRN_OBJ_VECTOR);
 
@@ -4328,6 +4343,7 @@ int ha_mroonga::wrapper_open(const char *name, int mode, uint open_options)
     wrap_handler->set_ha_share_ref(&table->s->ha_share);
 #endif
     error = wrap_handler->ha_open(table, name, mode, open_options);
+    wrap_handler->set_optimizer_costs(ha_thd());
   } else {
     if (!(wrap_handler = parent_for_clone->wrap_handler->clone(name,
       mem_root_for_clone)))
@@ -4583,7 +4599,7 @@ int ha_mroonga::storage_reindex()
 
     bool is_multiple_column_index =
       (KEY_N_KEY_PARTS(&(key_info[i])) != 1 &&
-       !(key_info[i].flags & HA_FULLTEXT));
+       key_info[i].algorithm != HA_KEY_ALG_FULLTEXT);
 
     if (n_columns == 1 || is_multiple_column_index) {
       grn_table_truncate(ctx, grn_index_tables[i]);
@@ -4953,8 +4969,7 @@ int ha_mroonga::open(const char *name,
     DBUG_RETURN(error);
   thr_lock_data_init(&share->lock,&thr_lock_data,NULL);
 
-  if (my_bitmap_init(&multiple_column_key_bitmap, NULL, table->s->fields,
-                     false))
+  if (my_bitmap_init(&multiple_column_key_bitmap, NULL, table->s->fields))
   {
     mrn_free_share(share);
     share = NULL;
@@ -5836,7 +5851,7 @@ bool ha_mroonga::wrapper_is_target_index(KEY *key_info)
 {
   MRN_DBUG_ENTER_METHOD();
   bool target_index =
-    (key_info->algorithm == HA_KEY_ALG_FULLTEXT) || mrn_is_geo_key(key_info);
+    key_info->algorithm == HA_KEY_ALG_FULLTEXT || mrn_is_geo_key(key_info);
   DBUG_PRINT("info", ("mroonga: %s", target_index ? "true" : "false"));
   DBUG_RETURN(target_index);
 }
@@ -6295,7 +6310,7 @@ int ha_mroonga::storage_write_row_multiple_column_indexes(const uchar *buf,
 
     KEY *key_info = &(table->key_info[i]);
 
-    if (KEY_N_KEY_PARTS(key_info) == 1 || (key_info->flags & HA_FULLTEXT)) {
+    if (KEY_N_KEY_PARTS(key_info) == 1 || key_info->algorithm == HA_KEY_ALG_FULLTEXT) {
       continue;
     }
 
@@ -6890,7 +6905,7 @@ int ha_mroonga::storage_update_row_index(const uchar *old_data,
 
     KEY *key_info = &(table->key_info[i]);
 
-    if (KEY_N_KEY_PARTS(key_info) == 1 || (key_info->flags & HA_FULLTEXT)) {
+    if (KEY_N_KEY_PARTS(key_info) == 1 || key_info->algorithm == HA_KEY_ALG_FULLTEXT) {
       continue;
     }
 
@@ -7249,7 +7264,7 @@ int ha_mroonga::storage_delete_row_index(const uchar *buf)
 
     KEY *key_info = &(table->key_info[i]);
 
-    if (KEY_N_KEY_PARTS(key_info) == 1 || (key_info->flags & HA_FULLTEXT)) {
+    if (KEY_N_KEY_PARTS(key_info) == 1 || key_info->algorithm == HA_KEY_ALG_FULLTEXT) {
       continue;
     }
 
@@ -9042,7 +9057,7 @@ void ha_mroonga::push_warning_unsupported_spatial_index_search(enum ha_rkey_func
   } else if (flag & HA_READ_MBR_EQUAL) {
     strcpy(search_name, "equal");
   } else {
-    sprintf(search_name, "unknown: %d", flag);
+    snprintf(search_name, MRN_BUFFER_SIZE, "unknown: %d", flag);
   }
   push_warning_printf(ha_thd(),
                       MRN_SEVERITY_WARNING,
@@ -9631,11 +9646,11 @@ grn_obj *ha_mroonga::find_tokenizer(const char *name, int name_length)
   tokenizer = grn_ctx_get(ctx, name, name_length);
   if (!tokenizer) {
     char message[MRN_BUFFER_SIZE];
-    sprintf(message,
-            "specified tokenizer for fulltext index <%.*s> doesn't exist. "
-            "The default tokenizer for fulltext index <%s> is used instead.",
-            name_length, name,
-            MRN_DEFAULT_TOKENIZER);
+    snprintf(message, MRN_BUFFER_SIZE,
+             "specified tokenizer for fulltext index <%.*s> doesn't exist. "
+             "The default tokenizer for fulltext index <%s> is used instead.",
+             name_length, name,
+             MRN_DEFAULT_TOKENIZER);
     push_warning(ha_thd(),
                  MRN_SEVERITY_WARNING, ER_UNSUPPORTED_EXTENSION,
                  message);
@@ -9800,9 +9815,9 @@ bool ha_mroonga::find_token_filters_put(grn_obj *token_filters,
     return true;
   } else {
     char message[MRN_BUFFER_SIZE];
-    sprintf(message,
-            "nonexistent token filter: <%.*s>",
-            token_filter_name_length, token_filter_name);
+    snprintf(message, MRN_BUFFER_SIZE,
+             "nonexistent token filter: <%.*s>",
+             token_filter_name_length, token_filter_name);
     push_warning(ha_thd(),
                  MRN_SEVERITY_WARNING, ER_UNSUPPORTED_EXTENSION,
                  message);
@@ -9857,12 +9872,12 @@ bool ha_mroonga::find_token_filters_fill(grn_obj *token_filters,
 break_loop:
   if (!name_start) {
     char message[MRN_BUFFER_SIZE];
-    sprintf(message,
-            "empty token filter name: "
-            "<%.*s|%.*s|%.*s>",
-            (int)(last_name_end - start), start,
-            (int)(current - last_name_end), last_name_end,
-            (int)(end - current), current);
+    snprintf(message, MRN_BUFFER_SIZE,
+             "empty token filter name: "
+             "<%.*s|%.*s|%.*s>",
+             (int)(last_name_end - start), start,
+             (int)(current - last_name_end), last_name_end,
+             (int)(end - current), current);
     push_warning(ha_thd(),
                  MRN_SEVERITY_WARNING, ER_UNSUPPORTED_EXTENSION,
                  message);
@@ -11801,7 +11816,7 @@ int ha_mroonga::storage_encode_key_timestamp2(Field *field, const uchar *key,
   bool truncated = false;
 
   Field_timestampf *timestamp2_field = (Field_timestampf *)field;
-  struct timeval tm;
+  struct my_timeval tm;
   my_timestamp_from_binary(&tm, key, timestamp2_field->decimals());
   MYSQL_TIME mysql_time;
   mrn_my_tz_UTC->gmt_sec_to_TIME(&mysql_time, (my_time_t)tm.tv_sec);
@@ -11915,7 +11930,7 @@ int ha_mroonga::storage_encode_key_set(Field *field, const uchar *key,
                      field->null_bit, field->unireg_check,
                      &field->field_name,
                      field->pack_length(),
-                     static_cast<Field_set*>(field)->typelib,
+                     static_cast<Field_set*>(field)->typelib_attr(),
                      static_cast<Field_set*>(field)->charset());
   switch (field->pack_length()) {
   case 1:
@@ -12343,6 +12358,7 @@ ha_rows ha_mroonga::wrapper_multi_range_read_info_const(uint keyno,
                                                         uint n_ranges,
                                                         uint *bufsz,
                                                         uint *flags,
+                                                        ha_rows limit,
                                                         Cost_estimate *cost)
 {
   MRN_DBUG_ENTER_METHOD();
@@ -12350,7 +12366,8 @@ ha_rows ha_mroonga::wrapper_multi_range_read_info_const(uint keyno,
   KEY *key_info = &(table->key_info[keyno]);
   if (mrn_is_geo_key(key_info)) {
     rows = handler::multi_range_read_info_const(keyno, seq, seq_init_param,
-                                                n_ranges, bufsz, flags, cost);
+                                                n_ranges, bufsz, flags, limit,
+                                                cost);
     DBUG_RETURN(rows);
   }
   MRN_SET_WRAP_SHARE_KEY(share, table->s);
@@ -12359,7 +12376,7 @@ ha_rows ha_mroonga::wrapper_multi_range_read_info_const(uint keyno,
     set_pk_bitmap();
   rows = wrap_handler->multi_range_read_info_const(keyno, seq, seq_init_param,
                                                    n_ranges, bufsz, flags,
-                                                   cost);
+                                                   limit, cost);
   MRN_SET_BASE_SHARE_KEY(share, table->s);
   MRN_SET_BASE_TABLE_KEY(this, table);
   DBUG_RETURN(rows);
@@ -12371,20 +12388,21 @@ ha_rows ha_mroonga::storage_multi_range_read_info_const(uint keyno,
                                                         uint n_ranges,
                                                         uint *bufsz,
                                                         uint *flags,
+                                                        ha_rows limit,
                                                         Cost_estimate *cost)
 {
   MRN_DBUG_ENTER_METHOD();
   ha_rows rows = handler::multi_range_read_info_const(keyno, seq,
                                                       seq_init_param,
                                                       n_ranges, bufsz, flags,
-                                                      cost);
+                                                      limit, cost);
   DBUG_RETURN(rows);
 }
 
 ha_rows ha_mroonga::multi_range_read_info_const(uint keyno, RANGE_SEQ_IF *seq,
                                                 void *seq_init_param,
                                                 uint n_ranges, uint *bufsz,
-                                                uint *flags,
+                                                uint *flags, ha_rows limit,
                                                 Cost_estimate *cost)
 {
   MRN_DBUG_ENTER_METHOD();
@@ -12393,11 +12411,11 @@ ha_rows ha_mroonga::multi_range_read_info_const(uint keyno, RANGE_SEQ_IF *seq,
   {
     rows = wrapper_multi_range_read_info_const(keyno, seq, seq_init_param,
                                                n_ranges, bufsz,
-                                               flags, cost);
+                                               flags, limit, cost);
   } else {
     rows = storage_multi_range_read_info_const(keyno, seq, seq_init_param,
                                                n_ranges, bufsz,
-                                               flags, cost);
+                                               flags, limit, cost);
   }
   DBUG_RETURN(rows);
 }
@@ -12886,9 +12904,13 @@ int ha_mroonga::wrapper_truncate()
 
   MRN_SET_WRAP_SHARE_KEY(share, table->s);
   MRN_SET_WRAP_TABLE_KEY(this, table);
-  error = parse_engine_table_options(ha_thd(), tmp_share->hton, table->s)
-    ? MRN_GET_ERROR_NUMBER
-    : wrap_handler->ha_truncate();
+  if (parse_engine_table_options(ha_thd(), tmp_share->hton, table->s))
+    error= MRN_GET_ERROR_NUMBER;
+  else
+  {
+    wrap_handler->option_struct= option_struct= table->s->option_struct_table;
+    error = wrap_handler->ha_truncate();
+  }
   MRN_SET_BASE_SHARE_KEY(share, table->s);
   MRN_SET_BASE_TABLE_KEY(this, table);
 
@@ -13000,7 +13022,7 @@ int ha_mroonga::storage_truncate_index()
 
     if (
       !(key_info->flags & HA_NOSAME) &&
-      (KEY_N_KEY_PARTS(key_info) == 1 || (key_info->flags & HA_FULLTEXT))
+      (KEY_N_KEY_PARTS(key_info) == 1 || key_info->algorithm == HA_KEY_ALG_FULLTEXT)
     ) {
       continue;
     }
@@ -13038,9 +13060,9 @@ int ha_mroonga::truncate()
   DBUG_RETURN(error);
 }
 
-double ha_mroonga::wrapper_scan_time()
+IO_AND_CPU_COST ha_mroonga::wrapper_scan_time()
 {
-  double res;
+  IO_AND_CPU_COST res;
   MRN_DBUG_ENTER_METHOD();
   MRN_SET_WRAP_SHARE_KEY(share, table->s);
   MRN_SET_WRAP_TABLE_KEY(this, table);
@@ -13050,17 +13072,16 @@ double ha_mroonga::wrapper_scan_time()
   DBUG_RETURN(res);
 }
 
-double ha_mroonga::storage_scan_time()
+IO_AND_CPU_COST ha_mroonga::storage_scan_time()
 {
   MRN_DBUG_ENTER_METHOD();
-  double time = handler::scan_time();
-  DBUG_RETURN(time);
+  DBUG_RETURN(handler::scan_time());
 }
 
-double ha_mroonga::scan_time()
+IO_AND_CPU_COST ha_mroonga::scan_time()
 {
   MRN_DBUG_ENTER_METHOD();
-  double time;
+  IO_AND_CPU_COST time;
   if (share->wrapper_mode)
   {
     time = wrapper_scan_time();
@@ -13070,50 +13091,86 @@ double ha_mroonga::scan_time()
   DBUG_RETURN(time);
 }
 
-double ha_mroonga::wrapper_read_time(uint index, uint ranges, ha_rows rows)
+IO_AND_CPU_COST ha_mroonga::wrapper_rnd_pos_time(ha_rows rows)
 {
-  double res;
+  IO_AND_CPU_COST res;
+  MRN_DBUG_ENTER_METHOD();
+  MRN_SET_WRAP_SHARE_KEY(share, table->s);
+  MRN_SET_WRAP_TABLE_KEY(this, table);
+  res = wrap_handler->rnd_pos_time(rows);
+  MRN_SET_BASE_SHARE_KEY(share, table->s);
+  MRN_SET_BASE_TABLE_KEY(this, table);
+  DBUG_RETURN(res);
+}
+
+IO_AND_CPU_COST ha_mroonga::storage_rnd_pos_time(ha_rows rows)
+{
+  MRN_DBUG_ENTER_METHOD();
+  IO_AND_CPU_COST time = handler::rnd_pos_time(rows);
+  DBUG_RETURN(time);
+}
+
+
+IO_AND_CPU_COST ha_mroonga::rnd_pos_time(ha_rows rows)
+{
+  MRN_DBUG_ENTER_METHOD();
+  IO_AND_CPU_COST time;
+  if (share->wrapper_mode)
+  {
+    time = wrapper_rnd_pos_time(rows);
+  } else {
+    time = storage_rnd_pos_time(rows);
+  }
+  DBUG_RETURN(time);
+}
+
+
+IO_AND_CPU_COST ha_mroonga::wrapper_keyread_time(uint index, ulong ranges,
+                                                 ha_rows rows, ulonglong blocks)
+{
+  IO_AND_CPU_COST res;
   MRN_DBUG_ENTER_METHOD();
   if (index < MAX_KEY) {
     KEY *key_info = &(table->key_info[index]);
     if (mrn_is_geo_key(key_info)) {
-      res = handler::read_time(index, ranges, rows);
+      res = handler::keyread_time(index, ranges, rows, blocks);
       DBUG_RETURN(res);
     }
     MRN_SET_WRAP_SHARE_KEY(share, table->s);
     MRN_SET_WRAP_TABLE_KEY(this, table);
-    res = wrap_handler->read_time(share->wrap_key_nr[index], ranges, rows);
+    res = wrap_handler->keyread_time(share->wrap_key_nr[index], ranges, rows, blocks);
     MRN_SET_BASE_SHARE_KEY(share, table->s);
     MRN_SET_BASE_TABLE_KEY(this, table);
   } else {
     MRN_SET_WRAP_SHARE_KEY(share, table->s);
     MRN_SET_WRAP_TABLE_KEY(this, table);
-    res = wrap_handler->read_time(index, ranges, rows);
+    res = wrap_handler->keyread_time(index, ranges, rows, blocks);
     MRN_SET_BASE_SHARE_KEY(share, table->s);
     MRN_SET_BASE_TABLE_KEY(this, table);
   }
   DBUG_RETURN(res);
 }
 
-double ha_mroonga::storage_read_time(uint index, uint ranges, ha_rows rows)
+IO_AND_CPU_COST ha_mroonga::storage_keyread_time(uint index, ulong ranges, ha_rows rows, ulonglong blocks)
 {
   MRN_DBUG_ENTER_METHOD();
-  double time = handler::read_time(index, ranges, rows);
+  IO_AND_CPU_COST time = handler::keyread_time(index, ranges, rows, blocks);
   DBUG_RETURN(time);
 }
 
-double ha_mroonga::read_time(uint index, uint ranges, ha_rows rows)
+IO_AND_CPU_COST ha_mroonga::keyread_time(uint index, ulong ranges, ha_rows rows, ulonglong blocks)
 {
   MRN_DBUG_ENTER_METHOD();
-  double time;
+  IO_AND_CPU_COST time;
   if (share->wrapper_mode)
   {
-    time = wrapper_read_time(index, ranges, rows);
+    time = wrapper_keyread_time(index, ranges, rows, blocks);
   } else {
-    time = storage_read_time(index, ranges, rows);
+    time = storage_keyread_time(index, ranges, rows, blocks);
   }
   DBUG_RETURN(time);
 }
+
 
 #ifdef MRN_HANDLER_HAVE_KEYS_TO_USE_FOR_SCANNING
 const key_map *ha_mroonga::wrapper_keys_to_use_for_scanning()
@@ -13210,11 +13267,6 @@ void ha_mroonga::storage_update_create_info(HA_CREATE_INFO* create_info)
 void ha_mroonga::update_create_info(HA_CREATE_INFO* create_info)
 {
   MRN_DBUG_ENTER_METHOD();
-  if (!create_info->connect_string.str)
-  {
-    create_info->connect_string.str = table->s->connect_string.str;
-    create_info->connect_string.length = table->s->connect_string.length;
-  }
   if (share->wrapper_mode)
     wrapper_update_create_info(create_info);
   else
@@ -13222,16 +13274,6 @@ void ha_mroonga::update_create_info(HA_CREATE_INFO* create_info)
   st_mrn_slot_data *slot_data = mrn_get_slot_data(ha_thd(), true);
   if (slot_data) {
     slot_data->alter_create_info = create_info;
-    if (slot_data->alter_connect_string) {
-      my_free(slot_data->alter_connect_string);
-      slot_data->alter_connect_string = NULL;
-    }
-    if (create_info->connect_string.str) {
-      slot_data->alter_connect_string =
-        mrn_my_strndup(create_info->connect_string.str,
-                       create_info->connect_string.length,
-                       MYF(MY_WME));
-    }
     if (slot_data->alter_comment) {
       my_free(slot_data->alter_comment);
       slot_data->alter_comment = NULL;
@@ -13681,7 +13723,7 @@ int ha_mroonga::wrapper_disable_indexes_mroonga(key_map map, bool persist)
   }
   KEY *key_info = table_share->key_info;
   for (i = 0; i < table_share->keys; i++) {
-    if (!(key_info[i].flags & HA_FULLTEXT) &&
+    if (key_info[i].algorithm != HA_KEY_ALG_FULLTEXT &&
         !mrn_is_geo_key(&key_info[i])) {
       continue;
     }
@@ -13785,7 +13827,7 @@ int ha_mroonga::wrapper_enable_indexes_mroonga(key_map map, bool persist)
   mrn_set_bitmap_by_key(table->read_set, p_key_info);
   mrn::PathMapper mapper(share->table_name);
   for (i = 0, j = 0; i < n_keys; i++) {
-    if (!(key_info[i].flags & HA_FULLTEXT) &&
+    if (key_info[i].algorithm != HA_KEY_ALG_FULLTEXT &&
       !mrn_is_geo_key(&key_info[i])) {
       j++;
       continue;
@@ -13799,7 +13841,7 @@ int ha_mroonga::wrapper_enable_indexes_mroonga(key_map map, bool persist)
     index_columns[i] = NULL;
     if (!grn_index_columns[i]) {
       if (
-        (key_info[i].flags & HA_FULLTEXT) &&
+        (key_info[i].algorithm == HA_KEY_ALG_FULLTEXT) &&
         (error = wrapper_create_index_fulltext(mapper.table_name(),
                                                i, &key_info[i],
                                                index_tables, index_columns,
@@ -13893,7 +13935,7 @@ int ha_mroonga::storage_enable_indexes(key_map map, bool persist)
       }
       if (
         KEY_N_KEY_PARTS(&(key_info[i])) != 1 &&
-        !(key_info[i].flags & HA_FULLTEXT)
+        key_info[i].algorithm != HA_KEY_ALG_FULLTEXT
       ) {
         mrn_set_bitmap_by_key(table->read_set, &key_info[i]);
         have_multiple_column_index = true;
@@ -14025,7 +14067,7 @@ int ha_mroonga::wrapper_fill_indexes(THD *thd, KEY *key_info,
         uint k;
         for (k = 0; k < n_keys; k++) {
           tmp_key_info = &key_info[k];
-          if (!(tmp_key_info->flags & HA_FULLTEXT) &&
+          if (tmp_key_info->algorithm != HA_KEY_ALG_FULLTEXT &&
             !mrn_is_geo_key(tmp_key_info)) {
             continue;
           }
@@ -14097,7 +14139,7 @@ int ha_mroonga::wrapper_recreate_indexes(THD *thd)
   grn_table = NULL;
   mrn_set_bitmap_by_key(table->read_set, p_key_info);
   for (i = 0; i < n_keys; i++) {
-    if (!(key_info[i].flags & HA_FULLTEXT) && !mrn_is_geo_key(&key_info[i])) {
+    if (key_info[i].algorithm != HA_KEY_ALG_FULLTEXT && !mrn_is_geo_key(&key_info[i])) {
       continue;
     }
     mrn::IndexTableName index_table_name(mapper.table_name(),
@@ -14384,8 +14426,7 @@ bool ha_mroonga::check_if_incompatible_data(
   MRN_DBUG_ENTER_METHOD();
   bool res;
   if (
-    create_info->comment.str != table_share->comment.str ||
-    create_info->connect_string.str != table_share->connect_string.str
+    create_info->comment.str != table_share->comment.str
   ) {
     DBUG_RETURN(COMPATIBLE_DATA_NO);
   }
@@ -14416,7 +14457,7 @@ int ha_mroonga::storage_add_index_multiple_columns(KEY *key_info,
         KEY *current_key_info = key_info + i;
         if (
           KEY_N_KEY_PARTS(current_key_info) == 1 ||
-          (current_key_info->flags & HA_FULLTEXT)
+          current_key_info->algorithm == HA_KEY_ALG_FULLTEXT
           ) {
           continue;
         }
@@ -14555,7 +14596,7 @@ enum_alter_inplace_result ha_mroonga::wrapper_check_if_supported_inplace_alter(
   n_keys = ha_alter_info->index_drop_count;
   for (i = 0; i < n_keys; ++i) {
     const KEY *key = ha_alter_info->index_drop_buffer[i];
-    if (key->flags & HA_FULLTEXT || mrn_is_geo_key(key)) {
+    if (key->algorithm == HA_KEY_ALG_FULLTEXT || mrn_is_geo_key(key)) {
       result_mroonga = HA_ALTER_INPLACE_EXCLUSIVE_LOCK;
     } else {
       memcpy(&alter_index_drop_buffer[alter_index_drop_count],
@@ -14570,7 +14611,7 @@ enum_alter_inplace_result ha_mroonga::wrapper_check_if_supported_inplace_alter(
   for (i = 0; i < n_keys; ++i) {
     const KEY *key =
       &altered_table->key_info[ha_alter_info->index_add_buffer[i]];
-    if (key->flags & HA_FULLTEXT || mrn_is_geo_key(key)) {
+    if (key->algorithm == HA_KEY_ALG_FULLTEXT || mrn_is_geo_key(key)) {
       result_mroonga = HA_ALTER_INPLACE_EXCLUSIVE_LOCK;
     } else {
       alter_index_add_buffer[alter_index_add_count] =
@@ -14585,7 +14626,7 @@ enum_alter_inplace_result ha_mroonga::wrapper_check_if_supported_inplace_alter(
   n_keys = ha_alter_info->key_count;
   for (i = 0; i < n_keys; ++i) {
     const KEY *key = &altered_table->key_info[i];
-    if (!(key->flags & HA_FULLTEXT || mrn_is_geo_key(key))) {
+    if (!(key->algorithm == HA_KEY_ALG_FULLTEXT || mrn_is_geo_key(key))) {
       memcpy(&alter_key_info_buffer[alter_key_count],
              &ha_alter_info->key_info_buffer[i], sizeof(KEY));
       memcpy(&wrap_altered_table_key_info[alter_key_count],
@@ -14753,7 +14794,7 @@ bool ha_mroonga::wrapper_inplace_alter_table(
   n_keys = ha_alter_info->index_drop_count;
   for (i = 0; i < n_keys; ++i) {
     const KEY *key = ha_alter_info->index_drop_buffer[i];
-    if (!(key->flags & HA_FULLTEXT || mrn_is_geo_key(key))) {
+    if (!(key->algorithm == HA_KEY_ALG_FULLTEXT || mrn_is_geo_key(key))) {
       continue;
     }
     while (strcmp(key_info[j].name.str, key->name.str)) {
@@ -14804,7 +14845,7 @@ bool ha_mroonga::wrapper_inplace_alter_table(
   for (i = 0; i < n_keys; ++i) {
     uint key_pos = ha_alter_info->index_add_buffer[i];
     KEY *key = &altered_table->key_info[key_pos];
-    if (!(key->flags & HA_FULLTEXT || mrn_is_geo_key(key))) {
+    if (!(key->algorithm == HA_KEY_ALG_FULLTEXT || mrn_is_geo_key(key))) {
       continue;
     }
     if (share->disable_keys) {
@@ -14816,7 +14857,7 @@ bool ha_mroonga::wrapper_inplace_alter_table(
     }
     DBUG_PRINT("info", ("mroonga: add key pos=%u", key_pos));
     if (
-      (key->flags & HA_FULLTEXT) &&
+      (key->algorithm == HA_KEY_ALG_FULLTEXT) &&
       (error = wrapper_create_index_fulltext(mapper.table_name(),
                                              key_pos,
                                              key, index_tables, NULL,
@@ -14880,7 +14921,7 @@ bool ha_mroonga::wrapper_inplace_alter_table(
     for (i = 0; i < n_keys; ++i) {
       uint key_pos = ha_alter_info->index_add_buffer[i];
       KEY *key = &altered_table->key_info[key_pos];
-      if (!(key->flags & HA_FULLTEXT || mrn_is_geo_key(key))) {
+      if (!(key->algorithm == HA_KEY_ALG_FULLTEXT || mrn_is_geo_key(key))) {
         continue;
       }
       if (share->disable_keys) {
@@ -14985,7 +15026,7 @@ bool ha_mroonga::storage_inplace_alter_table_add_index(
     }
     if (
       KEY_N_KEY_PARTS(key) != 1 &&
-      !(key->flags & HA_FULLTEXT)
+      key->algorithm != HA_KEY_ALG_FULLTEXT
     ) {
       mrn_set_bitmap_by_key(table->read_set, key);
       have_multiple_column_index = true;
@@ -15580,7 +15621,7 @@ int ha_mroonga::wrapper_add_index(TABLE *table_arg, KEY *key_info,
   mrn_set_bitmap_by_key(table->read_set, p_key_info);
   mrn::PathMapper mapper(share->table_name);
   for (i = 0, j = 0; i < num_of_keys; i++) {
-    if (!(key_info[i].flags & HA_FULLTEXT) && !mrn_is_geo_key(&key_info[i])) {
+    if (key_info[i].algorithm != HA_KEY_ALG_FULLTEXT && !mrn_is_geo_key(&key_info[i])) {
       wrap_alter_key_info[j] = key_info[i];
       j++;
       continue;
@@ -15594,7 +15635,7 @@ int ha_mroonga::wrapper_add_index(TABLE *table_arg, KEY *key_info,
     }
     index_tables[i + n_keys] = NULL;
     if (
-      (key_info[i].flags & HA_FULLTEXT) &&
+      (key_info[i].algorithm == HA_KEY_ALG_FULLTEXT) &&
       (error = wrapper_create_index_fulltext(mapper.table_name(),
                                              i + n_keys,
                                              &key_info[i], index_tables, NULL,
@@ -15614,7 +15655,7 @@ int ha_mroonga::wrapper_add_index(TABLE *table_arg, KEY *key_info,
   if (!error && i > j && !share->disable_keys) {
     for (k = 0; k < num_of_keys; k++) {
       tmp_key_info = &key_info[k];
-      if (!(tmp_key_info->flags & HA_FULLTEXT) &&
+      if (tmp_key_info->algorithm != HA_KEY_ALG_FULLTEXT &&
         !mrn_is_geo_key(tmp_key_info)) {
         continue;
       }
@@ -15644,7 +15685,7 @@ int ha_mroonga::wrapper_add_index(TABLE *table_arg, KEY *key_info,
   if (error)
   {
     for (k = 0; k < i; k++) {
-      if (!(key_info[k].flags & HA_FULLTEXT) && !mrn_is_geo_key(&key_info[k]))
+      if (key_info[k].algorithm != HA_KEY_ALG_FULLTEXT && !mrn_is_geo_key(&key_info[k]))
       {
         continue;
       }
@@ -15745,7 +15786,7 @@ int ha_mroonga::storage_add_index(TABLE *table_arg, KEY *key_info,
     }
     if (
       KEY_N_KEY_PARTS(&(key_info[i])) != 1 &&
-      !(key_info[i].flags & HA_FULLTEXT)
+      key_info[i].algorithm != HA_KEY_ALG_FULLTEXT
     ) {
       mrn_set_bitmap_by_key(table->read_set, &key_info[i]);
       have_multiple_column_index = true;
@@ -15867,7 +15908,7 @@ int ha_mroonga::wrapper_prepare_drop_index(TABLE *table_arg, uint *key_num,
   MRN_ALLOCATE_VARIABLE_LENGTH_ARRAYS(uint, wrap_key_num, num_of_keys);
   for (i = 0, j = 0; i < num_of_keys; i++) {
     uint key_index = key_num[i];
-    if (!(key_info[key_index].flags & HA_FULLTEXT) &&
+    if (key_info[key_index].algorithm != HA_KEY_ALG_FULLTEXT &&
         !mrn_is_geo_key(&key_info[key_index])) {
       wrap_key_num[j] = share->wrap_key_nr[key_index];
       j++;

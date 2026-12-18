@@ -24,10 +24,8 @@
 
 #define ARGS       MY_MIN(24,(int)len-i),s+MY_MAX(i-3,0)
 
-#if defined(_WIN32)
-#define EL  "\r\n"
-#else
-#define EL  "\n"
+#define EL "\n"
+#if !defined(_WIN32)
 #undef     SE_CATCH                  // Does not work for Linux
 #endif
 
@@ -1672,13 +1670,13 @@ PSZ JVALUE::GetString(PGLOBAL g, char *buff)
     p = Strp;
     break;
   case TYPE_INTG:
-    sprintf(p, "%d", N);
+    snprintf(p, 32, "%d", N);
     break;
   case TYPE_BINT:
-    sprintf(p, "%lld", LLn);
+    snprintf(p, 32, "%lld", LLn);
     break;
   case TYPE_DBL:
-    sprintf(p, "%.*lf", Nd, F);
+    snprintf(p, 32, "%.*lf", Nd, F);
     break;
   case TYPE_BOOL:
     p = (char*)((B) ? "true" : "false");
@@ -1873,6 +1871,8 @@ size_t SWAP::MoffJson(PJSON jsp) {
   return res;
 } // end of MoffJson
 
+static inline void ResetVptr(PJSON jp) { *(void**)jp= 0; }
+
 /***********************************************************************/
 /* Replace all array pointers by offsets.                              */
 /***********************************************************************/
@@ -1887,6 +1887,7 @@ size_t SWAP::MoffArray(PJAR jarp)
     jarp->Last = (PJVAL)MakeOff(Base, jarp->Last);
   } // endif First
 
+  ResetVptr(jarp);
   return MakeOff(Base, jarp);
 } // end of MoffArray
 
@@ -1899,6 +1900,7 @@ size_t SWAP::MoffObject(PJOB jobp) {
     jobp->Last = (PJPR)MakeOff(Base, jobp->Last);
   } // endif First
 
+  ResetVptr(jobp);
   return MakeOff(Base, jobp);
 } // end of MoffObject
 
@@ -1935,6 +1937,7 @@ size_t SWAP::MoffJValue(PJVAL jvp) {
   if (jvp->Next)
     jvp->Next = (PJVAL)MoffJValue(jvp->Next);
 
+  ResetVptr(jvp);
   return MakeOff(Base, jvp);
 } // end of MoffJValue
 

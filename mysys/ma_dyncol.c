@@ -1200,6 +1200,7 @@ dynamic_column_decimal_read(DYNAMIC_COLUMN_VALUE *store_it_here,
                             uchar *data, size_t length)
 {
   size_t intg_len, frac_len;
+  ulonglong u_intg, u_frac;
   int intg, frac, precision, scale;
 
   dynamic_column_prepare_decimal(store_it_here);
@@ -1207,18 +1208,27 @@ dynamic_column_decimal_read(DYNAMIC_COLUMN_VALUE *store_it_here,
   if (length == 0)
     return ER_DYNCOL_OK;                        /* value contains zero */
 
-  intg= (int)dynamic_column_var_uint_get(data, length, &intg_len);
+  u_intg= dynamic_column_var_uint_get(data, length, &intg_len);
   data+= intg_len;
-  frac= (int)dynamic_column_var_uint_get(data, length - intg_len, &frac_len);
+  u_frac= dynamic_column_var_uint_get(data, length - intg_len, &frac_len);
   data+= frac_len;
+
+  /* Reject before narrowing to int, so a wrap-around can't hide a bad value */
+  if (intg_len == 0 || frac_len == 0 ||
+      u_intg > DECIMAL_MAX_POSSIBLE_PRECISION ||
+      u_frac > DECIMAL_MAX_POSSIBLE_PRECISION)
+    return ER_DYNCOL_FORMAT;
+  intg= (int) u_intg;
+  frac= (int) u_frac;
 
   /* Check the size of data is correct */
   precision= intg + frac;
   scale=     frac;
-  if (scale < 0 || precision <= 0 || scale > precision ||
+  if (precision <= 0 || scale > precision ||
+      precision > DECIMAL_MAX_POSSIBLE_PRECISION ||
       (length - intg_len - frac_len) >
       (size_t) (DECIMAL_BUFF_LENGTH*sizeof(decimal_digit_t)) ||
-      decimal_bin_size(intg + frac, frac) !=
+      decimal_bin_size(precision, scale) !=
       (uint) (length - intg_len - frac_len))
     return ER_DYNCOL_FORMAT;
 
@@ -2552,7 +2562,11 @@ mariadb_dyncol_list_named(DYNAMIC_COLUMN *str, uint *count, LEX_STRING **names)
     {
       LEX_STRING tmp;
       if (read_name(&header, read, &tmp))
+      {
+        my_free(*names);
+        *names= NULL;
         return ER_DYNCOL_FORMAT;
+      }
       (*names)[i].length= tmp.length;
       (*names)[i].str= pool;
       pool+= tmp.length + 1;
@@ -3599,7 +3613,7 @@ dynamic_column_update_many_fmt(DYNAMIC_COLUMN *str,
                                            entry_size,  header_size,
                                            new_header.offset_size,
                                            new_header.entry_size,
-                                           new_heder.header_size, column_count,
+                                           new_header.header_size, column_count,
                                            new_header.column_count,
                                            add_column_count, header_end,
                                            header.data_size);
@@ -3680,7 +3694,7 @@ mariadb_dyncol_check(DYNAMIC_COLUMN *str)
   if (fmt->fixed_hdr + header.header_size + header.nmpool_size > str->length)
   {
     DBUG_PRINT("info", ("Fixed header: %u  Header size: %u  "
-                        "Name pool size: %u  but Strig length: %u",
+                        "Name pool size: %u  but String length: %u",
                         (uint)fmt->fixed_hdr,
                         (uint)header.header_size,
                         (uint)header.nmpool_size,
@@ -3787,7 +3801,7 @@ mariadb_dyncol_check(DYNAMIC_COLUMN *str)
        i++, header.entry+= header.entry_size)
   {
     DYNAMIC_COLUMN_VALUE store;
-    // already checked by previouse pass
+    // already checked by previous pass
     (*fmt->type_and_offset_read)(&header.type, &header.offset,
                                  header.entry + fmt->fixed_hdr_entry,
                                  header.offset_size);
@@ -4052,7 +4066,7 @@ mariadb_dyncol_val_long(longlong *ll, DYNAMIC_COLUMN_VALUE *val)
         break;
       }
     case DYN_COL_DECIMAL:
-      if (decimal2longlong(&val->x.decimal.value, ll) != E_DEC_OK)
+      if (decimal2longlong(&val->x.decimal.value, ll,TRUNCATE) != E_DEC_OK)
         rc= ER_DYNCOL_TRUNCATED;
       break;
     case DYN_COL_DATETIME:

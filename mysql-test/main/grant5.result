@@ -16,6 +16,7 @@ GRANT USAGE ON *.* TO `foo`
 show grants for foo@'%';
 ERROR 42000: Access denied for user 'test'@'%' to database 'mysql'
 connection default;
+disconnect conn_1;
 drop user test, foo;
 drop role foo;
 CREATE TABLE t1 (a INT);
@@ -261,10 +262,13 @@ connect  con1,localhost,foo,,db;
 create temporary table tmp (a int, key(a));
 show tables;
 Tables_in_db
+tmp
 show full tables;
 Tables_in_db	Table_type
+tmp	TEMPORARY TABLE
 show table status;
 Name	Engine	Version	Row_format	Rows	Avg_row_length	Data_length	Max_data_length	Index_length	Data_free	Auto_increment	Create_time	Update_time	Check_time	Collation	Checksum	Create_options	Comment	Max_index_length	Temporary
+tmp	MyISAM	10	Fixed	0	0	X	X	X	X	X	X	X	X	utf8mb4_uca1400_ai_ci	NULL			X	Y
 show index in tmp;
 Table	Non_unique	Key_name	Seq_in_index	Column_name	Collation	Cardinality	Sub_part	Packed	Null	Index_type	Comment	Index_comment	Ignored
 tmp	1	a	1	a	A	NULL	NULL	NULL	YES	BTREE			NO
@@ -276,7 +280,7 @@ Field	Type	Collation	Null	Key	Default	Extra	Privileges	Comment
 a	int(11)	NULL	YES	MUL	NULL		select,insert,update,references	
 # we don't expect to show temporary tables in information_schema.columns
 select * from information_schema.columns where table_schema='db';
-TABLE_CATALOG	TABLE_SCHEMA	TABLE_NAME	COLUMN_NAME	ORDINAL_POSITION	COLUMN_DEFAULT	IS_NULLABLE	DATA_TYPE	CHARACTER_MAXIMUM_LENGTH	CHARACTER_OCTET_LENGTH	NUMERIC_PRECISION	NUMERIC_SCALE	DATETIME_PRECISION	CHARACTER_SET_NAME	COLLATION_NAME	COLUMN_TYPE	COLUMN_KEY	EXTRA	PRIVILEGES	COLUMN_COMMENT	IS_GENERATED	GENERATION_EXPRESSION
+TABLE_CATALOG	TABLE_SCHEMA	TABLE_NAME	COLUMN_NAME	ORDINAL_POSITION	COLUMN_DEFAULT	IS_NULLABLE	DATA_TYPE	CHARACTER_MAXIMUM_LENGTH	CHARACTER_OCTET_LENGTH	NUMERIC_PRECISION	NUMERIC_SCALE	DATETIME_PRECISION	CHARACTER_SET_NAME	COLLATION_NAME	COLUMN_TYPE	COLUMN_KEY	EXTRA	PRIVILEGES	COLUMN_COMMENT	IS_GENERATED	GENERATION_EXPRESSION	IS_SYSTEM_TIME_PERIOD_START	IS_SYSTEM_TIME_PERIOD_END	CREATE_OPTIONS
 disconnect con1;
 connect  con1,localhost,bar,,db;
 show full columns in tmp;
@@ -344,6 +348,8 @@ create user u7@h identified with 'mysql_old_password';
 set password for u7@h = 'pwd';
 ERROR HY000: Password hash should be a 41-digit hexadecimal number
 set password for u7@h = old_password('pwd');
+Warnings:
+Warning	1287	'OLD_PASSWORD()' is deprecated and will be removed in a future release. Please use 'PASSWORD()' instead
 create user u8@h identified with 'mysql_old_password';
 set password for u8@h = '78a302dd267f6044';
 select user as User,host as Host,plugin,authentication_string from mysql.user where host='h';
@@ -441,18 +447,18 @@ show create table db.t1;
 Table	Create Table
 t1	CREATE TABLE `t1` (
   `a` int(11) DEFAULT NULL
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 delete from db.t1 returning *;
 ERROR 42000: SELECT command denied to user 'foo'@'localhost' for column 'a' in table 't1'
 disconnect con1;
 connection default;
 drop database db;
 drop user foo;
-call mtr.add_suppression('mysql.host table is damaged');
+call mtr.add_suppression('mysql\\.host');
 create table mysql.host (c1 int);
 insert mysql.host values (1);
 flush privileges;
-ERROR HY000: Fatal error: mysql.host table is damaged or in unsupported 3.20 format
+ERROR HY000: Cannot load from mysql.host. The table is probably corrupted
 drop table mysql.host;
 #
 # MDEV-30826 Invalid data on mysql.host segfaults the server after an upgrade to 10.4
@@ -472,7 +478,6 @@ DROP USER foo@localhost;
 CREATE USER foo@localhost IDENTIFIED VIA not_installed_plugin;
 ERROR HY000: Plugin 'not_installed_plugin' is not loaded
 # End of 10.5 tests
-#
 # MDEV-40470 GRANT PROXY with empty password incorrectly checks grantor's privileges
 #
 create user u1@localhost;
@@ -494,6 +499,8 @@ show create user u2@localhost;
 CREATE USER for u2@localhost
 CREATE USER `u2`@`localhost` IDENTIFIED BY PASSWORD '*975B2CD4FF9AE554FE8AD33168FBFC326D2021DD'
 drop user u1@localhost;
+Warnings:
+Note	4227	Dropped users 'u1'@'localhost' have active connections. Use KILL CONNECTION if they should not be used anymore.
 drop user u2@localhost;
 #
 # MDEV-40541 role vs user@localhost acl_cache key confusion
@@ -520,7 +527,77 @@ GRANT USAGE ON *.* TO `r1`
 select a from db.t1;
 ERROR 42000: SELECT command denied to user 'u1'@'localhost' for table `db`.`t1`
 connection default;
+disconnect r1;
+disconnect u1;
 drop database db;
 drop role r1;
 drop user r1@localhost, u1@'127.0.0.1';
 # End of 10.6 tests
+#
+# MDEV-37256: The permission check of LOAD INDEX INTO CACHE and CACHE INDEX is broken
+#
+create table t1 (c int primary key);
+insert t1 values (1),(2);
+create user foo@localhost;
+connect foo,localhost,foo;
+use test;
+ERROR 42000: Access denied for user 'foo'@'localhost' to database 'test'
+cache index test.t1 in default;
+ERROR 42000: CACHE INDEX command denied to user 'foo'@'localhost' for table `test`.`t1`
+load index into cache test.t1 key (primary);
+ERROR 42000: LOAD INDEX INTO CACHE command denied to user 'foo'@'localhost' for table `test`.`t1`
+cache index test.t2 in default;
+ERROR 42000: CACHE INDEX command denied to user 'foo'@'localhost' for table `test`.`t2`
+load index into cache test.t2 key (i2);
+ERROR 42000: LOAD INDEX INTO CACHE command denied to user 'foo'@'localhost' for table `test`.`t2`
+disconnect foo;
+connection default;
+drop table t1;
+drop user foo@localhost;
+#
+# MDEV-23086 Error codes/messages reveal information about table structure
+#
+create database db;
+create table db.t1 (a int, b int, c int);
+create user foo@localhost;
+grant select (a,b) on db.t1 to foo@localhost;
+alter table db.t1 drop column b;
+create table db.t2 (x int, y int);
+grant select on db.t2 to foo@localhost;
+create table t1 (k int, l int, m int);
+grant select on test.t1 to foo@localhost;
+connect con1,localhost,foo,,db;
+select a from t1;
+a
+select b from t1;
+ERROR 42S22: Unknown column 'b' in 'SELECT'
+select c from t1;
+ERROR 42000: SELECT command denied to user 'foo'@'localhost' for column 'c' in table 't1'
+select d from t1;
+ERROR 42000: SELECT command denied to user 'foo'@'localhost' for column 'd' in table 't1'
+select a from t0;
+ERROR 42000: SELECT command denied to user 'foo'@'localhost' for table `db`.`t0`
+use db2;
+ERROR 42000: Access denied for user 'foo'@'localhost' to database 'db2'
+select a from t2;
+ERROR 42S22: Unknown column 'a' in 'SELECT'
+select c from t2, t1;
+ERROR 42000: SELECT command denied to user 'foo'@'localhost' for column 'c' in table 't1'
+select c from t1, t2;
+ERROR 42000: SELECT command denied to user 'foo'@'localhost' for column 'c' in table 't1'
+select d from t2, t1;
+ERROR 42000: SELECT command denied to user 'foo'@'localhost' for column 'd' in table 't1'
+select d from t1, t2;
+ERROR 42000: SELECT command denied to user 'foo'@'localhost' for column 'd' in table 't1'
+select t2.c from t2,t1;
+ERROR 42S22: Unknown column 't2.c' in 'SELECT'
+select * from test.t1;
+k	l	m
+select test.t1.c from t1,test.t1;
+ERROR 42S22: Unknown column 'test.t1.c' in 'SELECT'
+connection default;
+disconnect con1;
+drop user foo@localhost;
+drop database db;
+drop table t1;
+# End of 10.11 tests

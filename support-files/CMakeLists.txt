@@ -1,5 +1,5 @@
 # Copyright (c) 2006, 2016, Oracle and/or its affiliates.
-# Copyright (c) 2012, 2021, MariaDB
+# Copyright (c) 2012, 2026, MariaDB plc
 # 
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -31,7 +31,21 @@ ELSE()
   SET(MYSQLD_USER "mysql")
   SET(MYSQLD_GROUP "mysql")
   SET(ini_file_extension "cnf")
-  SET(HOSTNAME "uname -n")
+
+  # Define directly here, as cmake/install_layout.cmake has no LOGDIR to be inherited
+  SET(su_user "su mysql mysql")
+  IF(RPM MATCHES "(suse|sles)")
+    SET(logdir "/var/log/mysql")
+  ELSEIF(RPM)
+    SET(logdir "/var/log/mariadb")
+  ELSE()
+    SET(logdir "/var/log/mysql")
+  ENDIF()
+  IF(DEB)
+    SET(su_user "#su mysql mysql")
+  ENDIF()
+  get_filename_component(MYSQL_UNIX_DIR ${MYSQL_UNIX_ADDR} DIRECTORY)
+  SET(mysqlunixdir ${MYSQL_UNIX_DIR})
 ENDIF()
 
 # XXX: shouldn't we just have variables for all this stuff and centralise
@@ -46,17 +60,17 @@ IF(WITH_WSREP AND NOT WITHOUT_SERVER)
   CONFIGURE_FILE(${CMAKE_CURRENT_SOURCE_DIR}/wsrep.cnf.sh
                  ${CMAKE_CURRENT_BINARY_DIR}/wsrep.${ini_file_extension} @ONLY)
   INSTALL(FILES ${CMAKE_CURRENT_BINARY_DIR}/wsrep.${ini_file_extension}
-          DESTINATION ${inst_location} COMPONENT IniFiles)
+          DESTINATION ${inst_location} COMPONENT server-galera)
 ENDIF()
 
 IF(UNIX AND NOT WITHOUT_SERVER)
   SET(prefix ${CMAKE_INSTALL_PREFIX})
-  SET(SCRIPTS mysqld_multi.server mysql-log-rotate binary-configure)
+  SET(SCRIPTS mysqld_multi.server mariadb.logrotate binary-configure mini-benchmark)
   IF(WITH_WSREP)
     SET(SCRIPTS ${SCRIPTS} wsrep_notify)
   ENDIF()
   FOREACH(script ${SCRIPTS})
-    CONFIGURE_FILE(${CMAKE_CURRENT_SOURCE_DIR}/${script}.sh 
+    CONFIGURE_FILE(${CMAKE_CURRENT_SOURCE_DIR}/${script}.sh
                    ${CMAKE_CURRENT_BINARY_DIR}/${script} @ONLY )
     INSTALL(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/${script}
       DESTINATION ${inst_location} COMPONENT Server_Scripts)
@@ -135,8 +149,14 @@ IF(UNIX AND NOT WITHOUT_SERVER)
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 
     IF(WITH_WSREP)
+      CONFIGURE_FILE(galera.conf.in
+                     ${CMAKE_CURRENT_BINARY_DIR}/galera.conf @ONLY)
+      INSTALL(FILES ${CMAKE_CURRENT_BINARY_DIR}/galera.conf
+              DESTINATION ${inst_location}/mariadb.service.d
+              COMPONENT server-galera)
+
       INSTALL(FILES use_galera_new_cluster.conf
-              DESTINATION ${inst_location}/systemd COMPONENT SupportFiles)
+              DESTINATION ${inst_location}/systemd COMPONENT server-galera)
     ENDIF()
     INSTALL(FILES
             ${CMAKE_CURRENT_BINARY_DIR}/mariadb.service
@@ -146,21 +166,19 @@ IF(UNIX AND NOT WITHOUT_SERVER)
 
     # @ in directory name broken between CMake version 2.8.12.2 and 3.3
     # http://public.kitware.com/Bug/view.php?id=14782
-    IF(NOT CMAKE_VERSION VERSION_LESS 3.3.0 OR NOT RPM)
-      CONFIGURE_FILE(mariadb@.service.in
-                     ${CMAKE_CURRENT_BINARY_DIR}/mariadb@.service @ONLY)
-      CONFIGURE_FILE(mariadb@.socket.in
-                     ${CMAKE_CURRENT_BINARY_DIR}/mariadb@.socket @ONLY)
-      CONFIGURE_FILE(mariadb-extra@.socket.in
-                     ${CMAKE_CURRENT_BINARY_DIR}/mariadb-extra@.socket @ONLY)
-      INSTALL(FILES
-              ${CMAKE_CURRENT_BINARY_DIR}/mariadb@.service
-              ${CMAKE_CURRENT_BINARY_DIR}/mariadb@.socket
-              ${CMAKE_CURRENT_BINARY_DIR}/mariadb-extra@.socket
-              ${CMAKE_CURRENT_BINARY_DIR}/mysql.service
-              ${CMAKE_CURRENT_BINARY_DIR}/mysqld.service
-              DESTINATION ${inst_location}/systemd COMPONENT SupportFiles)
-    ENDIF()
+    CONFIGURE_FILE(mariadb@.service.in
+                   ${CMAKE_CURRENT_BINARY_DIR}/mariadb@.service @ONLY)
+    CONFIGURE_FILE(mariadb@.socket.in
+                   ${CMAKE_CURRENT_BINARY_DIR}/mariadb@.socket @ONLY)
+    CONFIGURE_FILE(mariadb-extra@.socket.in
+                   ${CMAKE_CURRENT_BINARY_DIR}/mariadb-extra@.socket @ONLY)
+    INSTALL(FILES
+            ${CMAKE_CURRENT_BINARY_DIR}/mariadb@.service
+            ${CMAKE_CURRENT_BINARY_DIR}/mariadb@.socket
+            ${CMAKE_CURRENT_BINARY_DIR}/mariadb-extra@.socket
+            ${CMAKE_CURRENT_BINARY_DIR}/mysql.service
+            ${CMAKE_CURRENT_BINARY_DIR}/mysqld.service
+            DESTINATION ${inst_location}/systemd COMPONENT SupportFiles)
 
     IF(INSTALL_SYSTEMD_UNITDIR)
       INSTALL(FILES
@@ -171,18 +189,19 @@ IF(UNIX AND NOT WITHOUT_SERVER)
               ${CMAKE_CURRENT_BINARY_DIR}/mysqld.service
               DESTINATION ${INSTALL_SYSTEMD_UNITDIR} COMPONENT Server)
 
-      # http://public.kitware.com/Bug/view.php?id=14782
-      IF(NOT CMAKE_VERSION VERSION_LESS 3.3.0 OR NOT RPM)
-        INSTALL(FILES use_galera_new_cluster.conf
-                DESTINATION
-                "${INSTALL_SYSTEMD_UNITDIR}/mariadb@bootstrap.service.d"
-                COMPONENT Server)
-        INSTALL(FILES ${CMAKE_CURRENT_BINARY_DIR}/mariadb@.service
-                ${CMAKE_CURRENT_BINARY_DIR}/mariadb@.socket
-                ${CMAKE_CURRENT_BINARY_DIR}/mariadb-extra@.socket
-                DESTINATION ${INSTALL_SYSTEMD_UNITDIR} COMPONENT Server)
+      IF(WITH_WSREP)
+          INSTALL(FILES ${CMAKE_CURRENT_BINARY_DIR}/galera.conf
+                  DESTINATION ${INSTALL_SYSTEMD_UNITDIR}/mariadb.service.d
+                  COMPONENT server-galera)
       ENDIF()
-
+      INSTALL(FILES use_galera_new_cluster.conf
+              DESTINATION
+              "${INSTALL_SYSTEMD_UNITDIR}/mariadb@bootstrap.service.d"
+              COMPONENT Server)
+      INSTALL(FILES ${CMAKE_CURRENT_BINARY_DIR}/mariadb@.service
+              ${CMAKE_CURRENT_BINARY_DIR}/mariadb@.socket
+              ${CMAKE_CURRENT_BINARY_DIR}/mariadb-extra@.socket
+              DESTINATION ${INSTALL_SYSTEMD_UNITDIR} COMPONENT Server)
     ENDIF()
   ENDIF()
 
@@ -211,8 +230,9 @@ IF(UNIX AND NOT WITHOUT_SERVER)
   ENDIF()
 
   IF (INSTALL_SYSCONFDIR)
-    INSTALL(FILES ${CMAKE_CURRENT_BINARY_DIR}/mysql-log-rotate DESTINATION ${INSTALL_SYSCONFDIR}/logrotate.d
-            RENAME mysql COMPONENT SupportFiles)
+    INSTALL(FILES ${CMAKE_CURRENT_BINARY_DIR}/mariadb.logrotate
+            DESTINATION ${INSTALL_SYSCONFDIR}/logrotate.d
+            RENAME mariadb COMPONENT SupportFiles)
     IF(NOT HAVE_SYSTEMD)
       INSTALL(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/mysql.server
               DESTINATION  ${INSTALL_SYSCONFDIR}/init.d
@@ -240,4 +260,20 @@ IF(UNIX AND NOT WITHOUT_SERVER)
                    WORKING_DIRECTORY \$ENV{DESTDIR}${prefix})"
                    COMPONENT SupportFiles)
   ENDIF(INSTALL_SYSCONFDIR)
+ENDIF()
+
+# mariadb-plugin-config.cmake lets out-of-tree plugins build against an
+# installed MariaDB-devel / MariaDB SDK; needed on Windows same as on UNIX.
+IF(NOT WITHOUT_SERVER)
+  FILE(READ ${CMAKE_SOURCE_DIR}/cmake/install_layout.cmake install_layout.cmake)
+  FILE(READ ${CMAKE_SOURCE_DIR}/cmake/plugin.cmake plugin.cmake)
+  CONFIGURE_FILE(mariadb-plugin-config.cmake.in mariadb-plugin-config.cmake @ONLY)
+  # DBUG_OFF/ENABLED_DEBUG_SYNC/SAFE_MUTEX affect THD's ABI
+  SET(defines "TARGET_COMPILE_DEFINITIONS(mariadb_private INTERFACE $<$<CONFIG:Debug>:ENABLED_DEBUG_SYNC> $<$<NOT:$<CONFIG:Debug>>:DBUG_OFF> $<$<AND:$<CONFIG:Debug>,$<NOT:$<BOOL:${WIN32}>>>:SAFE_MUTEX>)\n")
+  FILE(GENERATE OUTPUT $<CONFIG>/mariadb-plugin-defines.cmake CONTENT "${defines}")
+  INSTALL(FILES ${CMAKE_CURRENT_BINARY_DIR}/mariadb-plugin-config.cmake
+          ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/mariadb-plugin-defines.cmake
+          DESTINATION ${INSTALL_SHAREDIR}/cmake/mariadb-plugin/ COMPONENT Development)
+  INSTALL(EXPORT mariadb-plugin-targets FILE mariadb-plugin-targets.cmake
+          DESTINATION ${INSTALL_SHAREDIR}/cmake/mariadb-plugin/ COMPONENT Development)
 ENDIF()

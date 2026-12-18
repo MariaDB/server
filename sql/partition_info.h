@@ -16,10 +16,6 @@
    along with this program; if not, write to the Free Software
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1335  USA */
 
-#ifdef USE_PRAGMA_INTERFACE
-#pragma interface			/* gcc class implementation */
-#endif
-
 #include "sql_class.h"
 #include "partition_element.h"
 #include "sql_partition.h"
@@ -36,23 +32,29 @@ struct st_ddl_log_memory_entry;
 
 #define MAX_PART_NAME_SIZE 8
 
-
 struct Vers_part_info : public Sql_alloc
 {
   Vers_part_info() :
     limit(0),
+    auto_hist(false),
     now_part(NULL),
     hist_part(NULL)
   {
     interval.type= INTERVAL_LAST;
   }
-  Vers_part_info(Vers_part_info &src) :
+  Vers_part_info(const Vers_part_info &src) :
     interval(src.interval),
     limit(src.limit),
+    auto_hist(src.auto_hist),
     now_part(NULL),
     hist_part(NULL)
   {
   }
+  /*
+    now_part and hist_part point to partition_element of a specific
+    partition_info, they must not be copied to another one.
+  */
+  Vers_part_info& operator= (const Vers_part_info &src)= delete;
   bool initialized()
   {
     if (now_part)
@@ -68,13 +70,23 @@ struct Vers_part_info : public Sql_alloc
     }
     return false;
   }
-  struct {
+  struct interval_t {
     my_time_t start;
     INTERVAL step;
     enum interval_type type;
-    bool is_set() { return type < INTERVAL_LAST; }
+    bool is_set() const { return type < INTERVAL_LAST; }
+    bool operator==(const interval_t &rhs) const
+    {
+      /* TODO: equivalent intervals like 1 hour and 60 mins should be considered equal */
+      return start == rhs.start && type == rhs.type && !memcmp(&step, &rhs.step, sizeof(INTERVAL));
+    }
+    bool operator!=(const interval_t &rhs) const
+    {
+      return !(*this == rhs);
+    }
   } interval;
   ulonglong limit;
+  bool auto_hist;
   partition_element *now_part;
   partition_element *hist_part;
 };
@@ -83,7 +95,7 @@ struct Vers_part_info : public Sql_alloc
   See generate_partition_syntax() for details of how the data is used
   in partition expression.
 */
-class partition_info : public Sql_alloc
+class partition_info : public DDL_LOG_STATE, public Sql_alloc
 {
 public:
   /*
@@ -162,17 +174,13 @@ public:
 
   Item *item_free_list;
 
-  struct st_ddl_log_memory_entry *first_log_entry;
-  struct st_ddl_log_memory_entry *exec_log_entry;
-  struct st_ddl_log_memory_entry *frm_log_entry;
-
   /* 
     Bitmaps of partitions used by the current query. 
     * read_partitions  - partitions to be used for reading.
     * lock_partitions  - partitions that must be locked (read or write).
     Usually read_partitions is the same set as lock_partitions, but
     in case of UPDATE the WHERE clause can limit the read_partitions set,
-    but not neccesarily the lock_partitions set.
+    but not necessarily the lock_partitions set.
     Usage pattern:
     * Initialized in ha_partition::open().
     * read+lock_partitions is set  according to explicit PARTITION,
@@ -198,6 +206,12 @@ public:
     part_column_list_val *range_col_array;
     part_column_list_val *list_col_array;
   };
+
+  /* TODO: change to pointer */
+  /* Interval used with auto-partitioning */
+  INTERVAL interval;
+  /* Type of the above interval, or INTERVAL_LAST if not defined */
+  enum interval_type int_type;
 
   Vers_part_info *vers_info;
   
@@ -271,7 +285,12 @@ public:
     {
       KEY_ALGORITHM_NONE= 0,
       KEY_ALGORITHM_51= 1,
-      KEY_ALGORITHM_55= 2
+      KEY_ALGORITHM_55= 2,
+      KEY_ALGORITHM_BASE31,
+      KEY_ALGORITHM_CRC32C,
+      KEY_ALGORITHM_XXH32,
+      KEY_ALGORITHM_XXH3,
+      KEY_ALGORITHM_END
     };
   enum_key_algorithm key_algorithm;
 
@@ -305,9 +324,8 @@ public:
     part_field_buffers(NULL), subpart_field_buffers(NULL),
     restore_part_field_ptrs(NULL), restore_subpart_field_ptrs(NULL),
     part_expr(NULL), subpart_expr(NULL), item_free_list(NULL),
-    first_log_entry(NULL), exec_log_entry(NULL), frm_log_entry(NULL),
     bitmaps_are_initialized(FALSE),
-    list_array(NULL), vers_info(NULL), err_value(0),
+    list_array(NULL), int_type(INTERVAL_LAST), vers_info(NULL), err_value(0),
     part_info_string(NULL),
     curr_part_elem(NULL), current_partition(NULL),
     curr_list_object(0), num_columns(0), table(NULL),
@@ -327,6 +345,7 @@ public:
     is_auto_partitioned(FALSE),
     has_null_value(FALSE), column_list(FALSE)
   {
+    bzero((DDL_LOG_STATE *) this, sizeof(DDL_LOG_STATE));
     all_fields_in_PF.clear_all();
     all_fields_in_PPF.clear_all();
     all_fields_in_SPF.clear_all();
@@ -335,6 +354,9 @@ public:
     temp_partitions.empty();
     part_field_list.empty();
     subpart_field_list.empty();
+    interval.second_part= interval.second= interval.minute=
+      interval.hour= interval.day= interval.month= interval.year= 0;
+    interval.neg= FALSE;
   }
   ~partition_info() = default;
 
@@ -381,11 +403,13 @@ public:
   bool check_partition_field_length();
   bool init_column_part(THD *thd);
   bool add_column_list_value(THD *thd, Item *item);
-  partition_element *get_part_elem(const char *partition_name, char *file_name,
+  partition_element *get_part_elem(const Lex_ident_partition &partition_name,
+                                   char *file_name,
                                    size_t file_name_size, uint32 *part_id);
   void report_part_expr_error(bool use_subpart_expr);
   bool has_same_partitioning(partition_info *new_part_info);
   bool error_if_requires_values() const;
+  bool set_key_algorithm(const LEX_CSTRING *str);
 private:
   bool set_up_default_partitions(THD *thd, handler *file, HA_CREATE_INFO *info,
                                  uint start_no);
@@ -402,24 +426,26 @@ public:
   bool field_in_partition_expr(Field *field) const;
 
   bool vers_init_info(THD *thd);
+  bool set_range_interval(THD* thd, Item* ival, interval_type type,
+                    const char *table_name);
+  bool set_range_interval(int num, LEX_CSTRING& type, bool is_ds,
+                    const char *table_name);
   bool vers_set_interval(THD *thd, Item *interval,
                          interval_type int_type, Item *starts,
-                         const char *table_name);
-  bool vers_set_limit(ulonglong limit)
-  {
-    DBUG_ASSERT(part_type == VERSIONING_PARTITION);
-    vers_info->limit= limit;
-    return !limit;
-  }
+                         bool auto_part, const char *table_name);
+  bool vers_set_limit(ulonglong limit, bool auto_part, const char *table_name);
+  bool vers_set_hist_part(THD* thd, uint *create_count);
+  bool range_interval_set_count(THD* thd, uint *create_count);
   bool vers_require_hist_part(THD *thd) const
   {
     return part_type == VERSIONING_PARTITION &&
       thd->lex->vers_history_generating();
   }
-  int vers_set_hist_part(THD *thd);
   void vers_check_limit(THD *thd);
   bool vers_fix_field_list(THD *thd);
   void vers_update_el_ids();
+  bool is_range_interval() const
+  { return int_type != INTERVAL_LAST && part_type == RANGE_PARTITION; }
   partition_element *get_partition(uint part_id)
   {
     List_iterator<partition_element> it(partitions);
@@ -432,10 +458,17 @@ public:
     return NULL;
   }
   uint next_part_no(uint new_parts) const;
+
+  int gen_part_type(THD *thd, String *str) const;
 };
+
+void part_type_error(THD *thd, partition_info *work_part_info,
+                     const char *part_type, partition_info *tab_part_info);
 
 uint32 get_next_partition_id_range(struct st_partition_iter* part_iter);
 bool check_partition_dirs(partition_info *part_info);
+bool vers_create_partitions(THD* thd, TABLE_LIST* tl, uint num_parts);
+bool range_interval_create_partitions(THD* thd, TABLE_LIST* tl, uint num_parts);
 
 /* Initialize the iterator to return a single partition with given part_id */
 
@@ -477,12 +510,20 @@ bool partition_info::vers_fix_field_list(THD * thd)
     return true;
   }
   DBUG_ASSERT(part_type == VERSIONING_PARTITION);
-  DBUG_ASSERT(table->versioned(VERS_TIMESTAMP));
+  if (!table->versioned(VERS_TIMESTAMP))
+  {
+    my_error(ER_VERS_FIELD_WRONG_TYPE, MYF(0),
+             table->vers_start_field()->field_name.str,
+             "TIMESTAMP(6)", table->s->table_name.str);
+    return true;
+  }
 
   Field *row_end= table->vers_end_field();
   // needed in handle_list_of_fields()
   row_end->flags|= GET_FIXED_FIELDS_FLAG;
-  Name_resolution_context *context= &thd->lex->current_select->context;
+  Name_resolution_context *context= (thd->lex && thd->lex->current_select)
+                                    ? &thd->lex->current_select->context
+                                    : nullptr;
   Item *row_end_item= new (thd->mem_root) Item_field(thd, context, row_end);
   Item *row_end_ts= new (thd->mem_root) Item_func_unix_timestamp(thd, row_end_item);
   set_part_expr(thd, row_end_ts, false);
@@ -491,11 +532,6 @@ bool partition_info::vers_fix_field_list(THD * thd)
 }
 
 
-/**
-  @brief Update partition_element's id
-
-  @returns true on error; false on success
-*/
 inline
 void partition_info::vers_update_el_ids()
 {
@@ -518,18 +554,25 @@ void partition_info::vers_update_el_ids()
 }
 
 
-inline
-bool make_partition_name(char *move_ptr, uint i)
+static inline
+Lex_ident_partition make_partition_name(char *move_ptr, uint i)
 {
   int res= snprintf(move_ptr, MAX_PART_NAME_SIZE + 1, "p%u", i);
-  return res < 0 || res > MAX_PART_NAME_SIZE;
+  return res < 0 || res > MAX_PART_NAME_SIZE ?
+         Lex_ident_partition() :
+         Lex_ident_partition(move_ptr, (size_t) res);
 }
 
 
 #ifdef WITH_PARTITION_STORAGE_ENGINE
+uint range_interval_next_part_no(uint new_parts, List<partition_element>& partitions);
+
 inline
 uint partition_info::next_part_no(uint new_parts) const
 {
+  if (is_range_interval())
+    return range_interval_next_part_no(new_parts,
+                                       table->part_info->partitions);
   if (part_type != VERSIONING_PARTITION)
     return num_parts;
   DBUG_ASSERT(new_parts > 0);
@@ -541,15 +584,16 @@ uint partition_info::next_part_no(uint new_parts) const
   for (uint cur_part= 0; cur_part < new_parts; ++cur_part, ++suffix)
   {
     uint32 cur_suffix= suffix;
-    if (make_partition_name(part_name, suffix))
+    Lex_ident_partition part_name_ls(make_partition_name(part_name, suffix));
+    if (!part_name_ls.str)
       return 0;
     partition_element *el;
     it.rewind();
     while ((el= it++))
     {
-      if (0 == my_strcasecmp(&my_charset_latin1, el->partition_name, part_name))
+      if (el->partition_name.streq(part_name_ls))
       {
-        if (make_partition_name(part_name, ++suffix))
+        if (!(part_name_ls= make_partition_name(part_name, ++suffix)).str)
           return 0;
         it.rewind();
       }
@@ -560,5 +604,28 @@ uint partition_info::next_part_no(uint new_parts) const
   return suffix - new_parts;
 }
 #endif
+
+
+class partition_element_iterator
+{
+  static List<partition_element> empty;
+  List_iterator_fast<partition_element> part_it, subpart_it;
+  public:
+  partition_element_iterator(List<partition_element> &partitions) :
+    part_it(partitions), subpart_it(empty) {}
+  partition_element *operator++(int)
+  {
+    partition_element *sub= subpart_it++;
+    if (sub)
+      return sub;
+    partition_element *part= part_it++;
+    if (!part)
+      return NULL;
+    subpart_it.init(part->subpartitions);
+    sub= subpart_it++;
+    return sub ? sub : part;
+  }
+};
+
 
 #endif /* PARTITION_INFO_INCLUDED */

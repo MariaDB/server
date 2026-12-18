@@ -1,4 +1,4 @@
-/* Copyright (C) 2013-2023 Codership Oy <info@codership.com>
+/* Copyright (C) 2013-2025 Codership Oy <info@codership.com>
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -198,6 +198,18 @@ void wsrep_store_threadvars(THD *);
 */
 void wsrep_reset_threadvars(THD *);
 
+static inline enum wsrep::client_error wsrep_current_error(const THD* thd)
+{
+  return thd->wsrep_cs().current_error();
+}
+ 
+static inline enum wsrep::provider::status
+  wsrep_current_error_status(const THD* thd)
+{
+  return thd->wsrep_cs().current_error_status();
+}
+
+
 /**
    Helper functions to override error status
 
@@ -243,11 +255,15 @@ static inline void wsrep_override_error(THD* thd,
   case wsrep::e_error_during_commit:
     if (status == wsrep::provider::error_size_exceeded)
       wsrep_override_error(thd, ER_UNKNOWN_ERROR, "Maximum writeset size exceeded");
+    else if (status == wsrep::provider::error_connection_failed)
+      wsrep_override_error(thd, ER_ERROR_DURING_COMMIT, "Could not replicate writeset "
+                           "(provider status: %s)",
+                           wsrep::provider::to_string(status).c_str());
     else
       /* TODO: Figure out better error number */
       if (status)
         wsrep_override_error(thd, ER_ERROR_DURING_COMMIT,
-                             "Error while appending streaming replication fragment"
+                             "Error while appending streaming replication fragment "
                              "(provider status: %s)",
                              wsrep::provider::to_string(status).c_str());
       else
@@ -267,6 +283,7 @@ static inline void wsrep_override_error(THD* thd,
     }
     break;
   case wsrep::e_interrupted_error:
+    wsrep_report_query_interrupted(thd, __FILE__, __LINE__);
     wsrep_override_error(thd, ER_QUERY_INTERRUPTED);
     break;
   case wsrep::e_size_exceeded_error:
@@ -276,7 +293,7 @@ static inline void wsrep_override_error(THD* thd,
     /* TODO: Figure out better error number */
     if (status)
       wsrep_override_error(thd, ER_ERROR_DURING_COMMIT,
-                           "Error while appending streaming replication fragment"
+                           "Error while appending streaming replication fragment "
                            "(provider status: %s)",
                            wsrep::provider::to_string(status).c_str());
     else

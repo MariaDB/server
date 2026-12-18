@@ -28,7 +28,7 @@ Item_window_func::resolve_window_name(THD *thd)
     return false;
   }
   DBUG_ASSERT(window_name != NULL && window_spec == NULL);
-  const char *ref_name= window_name->str;
+  const LEX_CSTRING &ref_name= *window_name;
 
   /* !TODO: Add the code to resolve ref_name in outer queries */ 
   /* 
@@ -41,9 +41,8 @@ Item_window_func::resolve_window_name(THD *thd)
   Window_spec *win_spec;
   while((win_spec= it++))
   {
-    const char *win_spec_name= win_spec->name();
-    if (win_spec_name &&
-        my_strcasecmp(system_charset_info, ref_name, win_spec_name) == 0)
+    const Lex_ident_window win_spec_name(win_spec->name());
+    if (win_spec_name.str && win_spec_name.streq(ref_name))
     {
       window_spec= win_spec;
       break;
@@ -52,7 +51,7 @@ Item_window_func::resolve_window_name(THD *thd)
 
   if (!window_spec)
   {
-    my_error(ER_WRONG_WINDOW_SPEC_NAME, MYF(0), ref_name);
+    my_error(ER_WRONG_WINDOW_SPEC_NAME, MYF(0), ref_name.str);
     return true;
   }
 
@@ -124,9 +123,10 @@ Item_window_func::fix_fields(THD *thd, Item **ref)
 
   const_item_cache= false;
 
-  with_flags= (with_flags & ~item_with_t::SUM_FUNC) | item_with_t::WINDOW_FUNC;
+  DBUG_ASSERT((bool) (with_flags & item_with_t::WINDOW_FUNC));
+  with_flags&= ~item_with_t::SUM_FUNC;
 
-  if (fix_length_and_dec())
+  if (fix_length_and_dec(thd))
     return TRUE;
 
   max_length= window_func()->max_length;
@@ -170,6 +170,11 @@ void Item_window_func::split_sum_func(THD *thd, Ref_ptr_array ref_pointer_array,
   {
     Item **p_item= &window_func()->arguments()[i];
     (*p_item)->split_sum_func2(thd, ref_pointer_array, fields, p_item, flags);
+  }
+  if (window_func()->has_filter())
+  {
+    Item **p_filter= window_func()->get_filter();
+    (*p_filter)->split_sum_func2(thd, ref_pointer_array, fields, p_filter, flags);
   }
   window_func()->setup_caches(thd);
 }
@@ -352,7 +357,7 @@ bool Item_sum_hybrid_simple::fix_fields(THD *thd, Item **ref)
     with_flags|= args[i]->with_flags;
   }
 
-  if (fix_length_and_dec())
+  if (fix_length_and_dec(thd))
     return TRUE;
 
   setup_hybrid(thd, args[0]);
@@ -368,7 +373,7 @@ bool Item_sum_hybrid_simple::fix_fields(THD *thd, Item **ref)
 }
 
 
-bool Item_sum_hybrid_simple::fix_length_and_dec()
+bool Item_sum_hybrid_simple::fix_length_and_dec(THD *thd)
 {
   set_maybe_null();
   null_value= true;
@@ -460,7 +465,8 @@ bool Item_sum_hybrid_simple::get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t f
 }
 
 Field *Item_sum_hybrid_simple::create_tmp_field(MEM_ROOT *root,
-                                                bool group, TABLE *table)
+                                                bool group, TABLE *table,
+                                                const Tmp_field_param *param)
 {
   DBUG_ASSERT(0);
   return NULL;

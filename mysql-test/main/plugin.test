@@ -4,6 +4,10 @@
 --error ER_UNKNOWN_STORAGE_ENGINE
 CREATE TABLE t1(a int) ENGINE=EXAMPLE;
 
+--replace_regex /\.dll/.so/
+--error ER_CANT_FIND_DL_ENTRY
+INSTALL PLUGIN non_exist SONAME 'ha_example';
+
 INSTALL PLUGIN example SONAME 'ha_example';
 --replace_regex /\.dll/.so/
 --error ER_PLUGIN_INSTALLED
@@ -99,7 +103,7 @@ select @@global.example_ulong_var;
 set global example_ulong_var=1111;
 select @@global.example_ulong_var;
 
-# now, try STRICT (error occurrs, no message is sent, so send default)
+# now, try STRICT (error occurs, no message is sent, so send default)
 set session sql_mode='STRICT_ALL_TABLES';
 set global example_ulong_var=500;
 select @@global.example_ulong_var;
@@ -113,7 +117,7 @@ set session sql_mode=@old_sql_mode;
 # finally, show that conditions that already raised an error are not
 # adversely affected (error was already sent, do nothing)
 --error ER_WRONG_VALUE_FOR_VAR
-set session old=bla;
+set session old_mode=bla;
 
 ###############################################################
 # engine-specific clauses in the CREATE TABLE:
@@ -259,8 +263,8 @@ select plugin_name from information_schema.plugins where plugin_library like 'ha
 #
 #
 --disable_service_connection
-set names utf8;
-select convert('admin𝌆' using utf8);
+set names utf8mb3;
+select convert('admin𝌆' using utf8mb3);
 --error ER_UDF_NO_PATHS
 install plugin foo soname 'admin𝌆';
 --enable_service_connection

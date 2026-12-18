@@ -14,7 +14,7 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1335 USA
 
-INCLUDE_DIRECTORIES(${ZLIB_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/mysys)
+INCLUDE_DIRECTORIES(${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/mysys)
 
 SET(MYSYS_SOURCES  array.c charset-def.c charset.c my_default.c
                 get_password.c
@@ -35,7 +35,7 @@ SET(MYSYS_SOURCES  array.c charset-def.c charset.c my_default.c
 				my_static.c my_symlink.c my_symlink2.c my_sync.c my_thr_init.c 
 				my_basename.c
 				my_write.c ptr_cmp.c queues.c stacktrace.c
-				string.c thr_alarm.c thr_lock.c thr_mutex.c
+				string.c thr_lock.c thr_mutex.c
 				thr_rwlock.c thr_timer.c my_stack.c
                                 tree.c typelib.c base64.c my_memmem.c
                                 my_getpagesize.c
@@ -46,7 +46,9 @@ SET(MYSYS_SOURCES  array.c charset-def.c charset.c my_default.c
                                 my_uuid.c wqueue.c waiting_threads.c ma_dyncol.c ../sql-common/my_time.c
 				my_rdtsc.c psi_noop.c
                                 my_atomic_writes.c my_cpu.c my_likely.c my_largepage.c
-                                file_logger.c my_dlerror.c   crc32/crc32c.cc)
+                                file_logger.c my_dlerror.c   crc32/crc32c.cc
+                                my_timezone.cc my_compr_int.cc my_thread_name.cc
+                                my_virtual_mem.c)
 
 IF (WIN32)
   SET (MYSYS_SOURCES ${MYSYS_SOURCES}
@@ -54,8 +56,7 @@ IF (WIN32)
     my_wintoken.c
     my_wincond.c
     my_winerr.c
-    my_winfile.c
-    my_conio.c
+    my_winfile.cc
     my_minidump.cc
     my_win_popen.cc)
 ENDIF()
@@ -65,24 +66,40 @@ IF(MSVC_INTEL)
   IF(CMAKE_SIZEOF_VOID_P EQUAL 8)
     SET (MYSYS_SOURCES ${MYSYS_SOURCES} crc32/crc32c_amd64.cc)
   ENDIF()
+ELSEIF(MSVC_ARM64)
+  SET (MYSYS_SOURCES ${MYSYS_SOURCES} crc32/crc32_arm64.c)
+  ADD_DEFINITIONS(-DHAVE_ARMV8_CRC -DHAVE_ARMV8_CRC_CRYPTO_INTRINSICS -DHAVE_ARMV8_CRYPTO)
+  IF(CLANG_CL)
+    SET_SOURCE_FILES_PROPERTIES(
+      crc32/crc32_arm64.c
+      PROPERTIES
+      COMPILE_FLAGS "-march=armv8-a+crc+crypto"
+  )
+  ENDIF()
 ELSEIF(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|i386|i686")
   SET(MYSYS_SOURCES ${MYSYS_SOURCES} crc32/crc32_x86.c crc32/crc32c_x86.cc)
-  IF(CMAKE_COMPILER_IS_GNUCC AND CMAKE_C_COMPILER_VERSION VERSION_LESS "5")
+  IF(CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION VERSION_LESS "5")
     SET_SOURCE_FILES_PROPERTIES(crc32/crc32_x86.c PROPERTIES
       COMPILE_FLAGS "-msse4.2 -mpclmul")
   ENDIF()
   IF(CMAKE_SIZEOF_VOID_P EQUAL 8)
     SET(MYSYS_SOURCES ${MYSYS_SOURCES} crc32/crc32c_amd64.cc)
-    IF(CMAKE_COMPILER_IS_GNUCC AND CMAKE_C_COMPILER_VERSION VERSION_LESS "5")
+    IF(CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION VERSION_LESS "5")
       SET_SOURCE_FILES_PROPERTIES(crc32/crc32c_amd64.cc PROPERTIES
         COMPILE_FLAGS "-msse4.2 -mpclmul")
     ENDIF()
   ENDIF()
 ELSEIF(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|AARCH64")
-  IF(CMAKE_COMPILER_IS_GNUCC)
-    include(CheckCXXSourceCompiles)
+  IF(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    include(CheckCSourceCompiles)
 
-    CHECK_CXX_SOURCE_COMPILES("
+    CHECK_C_COMPILER_FLAG(-march=armv8-a+crc+crypto HAVE_ARMV8_CRC_CRYPTO_MARCH)
+    IF(HAVE_ARMV8_CRC_CRYPTO_MARCH)
+      SET(SAVE_CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS}")
+      SET(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -march=armv8-a+crc+crypto")
+    ENDIF()
+
+    CHECK_C_SOURCE_COMPILES("
     #define CRC32CX(crc, value) __asm__(\"crc32cx %w[c], %w[c], %x[v]\":[c]\"+r\"(crc):[v]\"r\"(value))
     asm(\".arch_extension crc\");
     unsigned int foo(unsigned int ret) {
@@ -99,7 +116,7 @@ ELSEIF(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|AARCH64")
     #endif
     }" HAVE_ARMV8_CRC)
 
-    CHECK_CXX_SOURCE_COMPILES("
+    CHECK_C_SOURCE_COMPILES("
     asm(\".arch_extension crypto\");
     unsigned int foo(unsigned int ret) {
       __asm__(\"pmull  v2.1q,          v2.1d,  v1.1d\");
@@ -115,10 +132,8 @@ ELSEIF(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|AARCH64")
     #endif
     }" HAVE_ARMV8_CRYPTO)
 
-    CHECK_C_COMPILER_FLAG(-march=armv8-a+crc+crypto HAVE_ARMV8_CRC_CRYPTO_MARCH)
-
     IF(HAVE_ARMV8_CRC_CRYPTO_MARCH)
-      CHECK_INCLUDE_FILE(arm_acle.h HAVE_ARM_ACLE_H -march=armv8-a+crc+crypto)
+      CHECK_INCLUDE_FILE(arm_acle.h HAVE_ARM_ACLE_H)
       IF(HAVE_ARM_ACLE_H)
        ADD_DEFINITIONS(-DHAVE_ARMV8_CRC_CRYPTO_INTRINSICS)
       ENDIF()
@@ -131,6 +146,74 @@ ELSEIF(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|AARCH64")
       SET(MYSYS_SOURCES ${MYSYS_SOURCES} crc32/crc32_arm64.c)
       SET_SOURCE_FILES_PROPERTIES(crc32/crc32_arm64.c PROPERTIES
         COMPILE_FLAGS "-march=armv8-a+crc+crypto")
+
+      SET(CMAKE_REQUIRED_FLAGS "${SAVE_CMAKE_REQUIRED_FLAGS}")
+    ENDIF()
+  ENDIF()
+ELSEIF(CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64|RISCV64")
+  IF(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    include(CheckCXXSourceCompiles)
+
+    SET(SAVE_CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS}")
+    SET(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -march=rv64gc_zbc_zbb")
+
+    # Check for the Zbc extension by compiling the same inline assembler that
+    # the implementation uses. This also verifies that the compiler/assembler
+    # accepts the -march value.
+    CHECK_CXX_SOURCE_COMPILES("
+    #include <stdint.h>
+    uint64_t clmul(uint64_t a, uint64_t b) {
+      uint64_t r;
+      __asm__ (\"clmul %0, %1, %2\" : \"=r\"(r) : \"r\"(a), \"r\"(b));
+      return r;
+    }
+    uint64_t clmulh(uint64_t a, uint64_t b) {
+      uint64_t r;
+      __asm__ (\"clmulh %0, %1, %2\" : \"=r\"(r) : \"r\"(a), \"r\"(b));
+      return r;
+    }
+    int main() { return (int) (clmul(1, 2) ^ clmulh(1, 2)); }
+    " HAVE_RISCV_ZBC)
+
+    SET(CMAKE_REQUIRED_FLAGS "${SAVE_CMAKE_REQUIRED_FLAGS}")
+
+    IF(HAVE_RISCV_ZBC)
+      ADD_DEFINITIONS(-DHAVE_RISCV_ZBC)
+      # The ISA extension is enabled only for the core, so that the detection
+      # and dispatch code in crc32c_riscv.cc cannot be compiled for it.
+      SET(MYSYS_SOURCES ${MYSYS_SOURCES}
+        crc32/crc32c_riscv.cc crc32/crc32c_riscv_zbc.cc)
+      SET_SOURCE_FILES_PROPERTIES(crc32/crc32c_riscv_zbc.cc PROPERTIES
+        COMPILE_FLAGS "-march=rv64gc_zbc_zbb")
+
+      # Zvbc vector core (optional): separate TU compiled for the vector
+      # extension; the runtime probe/dispatch stay in crc32c_riscv.cc.
+      # Zbc is deliberately left out of the -march: this core is all-vector,
+      # and with Zbc present GCC's -foptimize-crc (on by default at -O2 since
+      # GCC 15) rewrites the bitwise fallback in that file into scalar clmul
+      # instructions, which do not exist on the Zvbc-without-Zbc cores this
+      # code is for.
+      SET(SAVE_REQ_FLAGS2 "${CMAKE_REQUIRED_FLAGS}")
+      SET(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -march=rv64gc_zbb_zvbc")
+      CHECK_CXX_SOURCE_COMPILES("
+      #include <riscv_vector.h>
+      #include <stdint.h>
+      uint64_t f(uint64_t a, const uint64_t *p, size_t vl) {
+        vuint64m1_t v = __riscv_vle64_v_u64m1(p, vl);
+        return __riscv_vmv_x_s_u64m1_u64(__riscv_vclmul_vx_u64m1(v, a, vl));
+      }
+      int main() { uint64_t x[4]={1,2,3,4}; return (int) f(5, x, 4); }
+      " HAVE_RISCV_ZVBC)
+      SET(CMAKE_REQUIRED_FLAGS "${SAVE_REQ_FLAGS2}")
+      IF(HAVE_RISCV_ZVBC)
+        MESSAGE(STATUS "RISC-V Zvbc detected: enabling vector CRC32C")
+        SET(MYSYS_SOURCES ${MYSYS_SOURCES} crc32/crc32c_riscv_zvbc.cc)
+        SET_SOURCE_FILES_PROPERTIES(crc32/crc32c_riscv_zvbc.cc PROPERTIES
+          COMPILE_FLAGS "-march=rv64gc_zbb_zvbc")
+        ADD_DEFINITIONS(-DHAVE_RISCV_ZVBC)
+      ELSE()
+        MESSAGE(STATUS "RISC-V Zvbc not available: using Zbc scalar CRC32C")
+      ENDIF()
     ENDIF()
   ENDIF()
 ENDIF()
@@ -148,20 +231,18 @@ IF(UNIX)
  SET (MYSYS_SOURCES ${MYSYS_SOURCES} my_addr_resolve.c my_setuser.c)
 ENDIF()
 
-IF(HAVE_ALARM)
- SET(MYSYS_SOURCES ${MYSYS_SOURCES} my_alarm.c)
-ENDIF()
-
 IF(HAVE_MLOCK)
  SET(MYSYS_SOURCES ${MYSYS_SOURCES} my_lockmem.c)
 ENDIF()
 
 ADD_CONVENIENCE_LIBRARY(mysys ${MYSYS_SOURCES})
 MAYBE_DISABLE_IPO(mysys)
-TARGET_LINK_LIBRARIES(mysys dbug strings ${ZLIB_LIBRARIES}
+TARGET_LINK_LIBRARIES(mysys dbug strings MariaDB::zlib
  ${LIBNSL} ${LIBM} ${LIBRT} ${CMAKE_DL_LIBS} ${LIBSOCKET} ${LIBEXECINFO})
 DTRACE_INSTRUMENT(mysys)
-
+IF(WIN32)
+  TARGET_LINK_LIBRARIES(mysys icuuc icuin)
+ENDIF()
 IF (HAVE_GCC_C11_ATOMICS_WITH_LIBATOMIC)
   TARGET_LINK_LIBRARIES(mysys atomic)
 ENDIF()
@@ -171,7 +252,7 @@ IF(HAVE_BFD_H)
 ENDIF(HAVE_BFD_H)
 
 IF (WIN32)
-  TARGET_LINK_LIBRARIES(mysys iphlpapi dbghelp)
+  TARGET_LINK_LIBRARIES(mysys iphlpapi dbghelp ws2_32 synchronization)
 ENDIF(WIN32)
 
 # Need explicit pthread for gcc -fsanitize=address

@@ -53,7 +53,9 @@ DROP TABLE t1, t2;
 CREATE OR REPLACE TABLE t1 (x INT) ENGINE=Aria;
 CREATE TEMPORARY TABLE t2 (a TIME) ENGINE=Aria;
 ALTER TABLE t2 ADD b DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP;
-ALTER TABLE t2 ADD CHECK (b = 4);
+ALTER TABLE t2 ADD CHECK (b <= "2001-01-01");
+INSERT INTO t2 values (1,"2000-01-01");
+INSERT INTO t2 values (2,"2000-02-02");
 INSERT IGNORE INTO t2 () VALUES (),(),(),();
 ALTER IGNORE TABLE t2 ADD c INT;
 SELECT count(a),sum(a) FROM t2;
@@ -64,7 +66,6 @@ SELECT count(a),sum(a) FROM t2;
 INSERT IGNORE INTO t2 SELECT * FROM t2;
 SET SQL_MODE= 'STRICT_ALL_TABLES';
 SELECT count(a),sum(a) FROM t2;
---error ER_TRUNCATED_WRONG_VALUE
 ALTER TABLE t2 CHANGE IF EXISTS d c INT;
 SELECT count(a),sum(a) FROM t2;
 ALTER IGNORE TABLE t2 ADD IF NOT EXISTS e BIT;
@@ -192,6 +193,39 @@ SET GLOBAL aria_max_sort_file_size= @max_size.save;
 --echo #
 --echo # End of 10.4 test
 --echo #
+
+--echo #
+--echo # MDEV-33660 ALTER TABLE ... AUTO_INCREMENT = NN; should return a Warning if it can not use the provided value
+--echo #
+CREATE TABLE t1 (id INT AUTO_INCREMENT PRIMARY KEY) ENGINE=Aria;
+INSERT INTO t1 VALUES (1),(2),(3),(4),(5);
+
+--echo # Attempt to set AUTO_INCREMENT to a lower value
+ALTER TABLE t1 AUTO_INCREMENT=3;
+SHOW WARNINGS;
+SHOW CREATE TABLE t1;
+
+--echo # Verify that next insert uses the correct value
+INSERT INTO t1 VALUES (NULL);
+SELECT * FROM t1;
+
+DROP TABLE t1;
+
+--echo # Test with CREATE TABLE and explicit AUTO_INCREMENT value
+CREATE TABLE t1 (id INT AUTO_INCREMENT PRIMARY KEY) AUTO_INCREMENT=3 ENGINE=Aria;
+INSERT INTO t1 VALUES (NULL), (NULL);
+SELECT * FROM t1;
+
+--echo # Attempt to set AUTO_INCREMENT to a lower value
+ALTER TABLE t1 AUTO_INCREMENT=3;
+SHOW WARNINGS;
+SHOW CREATE TABLE t1;
+
+--echo # Verify that next insert uses the correct value
+INSERT INTO t1 VALUES (NULL);
+SELECT * FROM t1;
+
+DROP TABLE t1;
 
 --echo #
 --echo # MDEV-25505 Assertion `old_flags == ((my_flags & 0x10000U) ? 1 : 0)'

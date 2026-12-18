@@ -17,7 +17,7 @@ INSERT INTO t1 VALUES (1);
 --connect node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1
 --connection node_1a
 SET GLOBAL wsrep_on=OFF;
-RESET MASTER;
+--source include/reset_master.inc
 SET GLOBAL wsrep_on=ON;
 SET AUTOCOMMIT=OFF;
 START TRANSACTION;
@@ -25,7 +25,7 @@ INSERT INTO t2 VALUES (1);
 
 --connection node_2
 SET GLOBAL wsrep_on=OFF;
-RESET MASTER;
+--source include/reset_master.inc
 SET GLOBAL wsrep_on=ON;
 SET AUTOCOMMIT=OFF;
 SET SESSION wsrep_trx_fragment_size = 1;
@@ -56,15 +56,11 @@ COMMIT;
 --connection node_1
 SELECT COUNT(*) = 2 FROM t4;
 
---replace_regex /xid=[0-9]+/xid=###/ /table_id: [0-9]+/table_id: ###/
---replace_column 2 <Pos> 5 <End_log_pos>
-SHOW BINLOG EVENTS IN 'mysqld-bin.000001' FROM 256;
+--source include/show_binlog_events.inc
 
 --connection node_2
 SELECT COUNT(*) = 2 FROM t4;
 
---replace_regex /xid=[0-9]+/xid=###/ /table_id: [0-9]+/table_id: ###/
---replace_column 2 <Pos> 5 <End_log_pos>
-SHOW BINLOG EVENTS IN 'mysqld-bin.000001' FROM 256;
+--source include/show_binlog_events.inc
 
 DROP TABLE t1,t2,t3,t4;

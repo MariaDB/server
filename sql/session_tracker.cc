@@ -1,5 +1,5 @@
-/* Copyright (c) 2015, Oracle and/or its affiliates. All rights reserved.
-   Copyright (c) 2016, 2020, MariaDB
+/* Copyright (c) 2015, Oracle and/or its affiliates.
+   Copyright (c) 2016, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -46,7 +46,7 @@ void Session_sysvars_tracker::vars_list::reinit()
   Copy the given list.
 
   @param  from    Source vars_list object.
-  @param  thd     THD handle to retrive the charset in use.
+  @param  thd     THD handle to retrieve the charset in use.
 
   @retval true  there is something to track
   @retval false nothing to track
@@ -59,6 +59,21 @@ void Session_sysvars_tracker::vars_list::copy(vars_list* from, THD *thd)
   m_registered_sysvars= from->m_registered_sysvars;
   from->init();
 }
+
+Session_sysvars_tracker::
+sysvar_node_st *Session_sysvars_tracker::vars_list::search(const sys_var *svar)
+{
+  if (((sys_var *)svar)->cast_pluginvar())
+    return reinterpret_cast<sysvar_node_st*>(
+             my_hash_search(&m_registered_sysvars,
+                           reinterpret_cast<const uchar*>(&svar),
+                           sizeof(sys_var*)));
+  return reinterpret_cast<sysvar_node_st*>(
+           my_hash_search(&m_registered_sysvars,
+                         reinterpret_cast<const uchar*>(&svar->offset),
+                         sizeof(svar->offset)));
+}
+
 
 /**
   Inserts the variable to be tracked into m_registered_sysvars hash.
@@ -82,6 +97,22 @@ bool Session_sysvars_tracker::vars_list::insert(const sys_var *svar)
   node->m_svar= (sys_var *)svar;
   node->test_load= node->m_svar->test_load;
   node->m_changed= false;
+  /*
+    No need to lock LOCK_plugin for non-plugin variables.
+  */
+  node->skip_plugin_lock= !node->m_svar->cast_pluginvar();
+  /*
+    No need to lock LOCK_global_system_variables for session or
+    session/global variables. Note that
+
+    1. Plugin global-only variables are not included in the session
+       sysvar tracker even if specified by the user
+    2. Plugin session variables require LOCK_global_system_variables
+       because of sync_dynamic_session_variables
+  */
+  node->skip_global_lock= (node->skip_plugin_lock &&
+                           node->m_svar->scope() == sys_var::SESSION);
+
   if (my_hash_insert(&m_registered_sysvars, (uchar *) node))
   {
     my_free(node);
@@ -107,7 +138,7 @@ bool Session_sysvars_tracker::vars_list::insert(const sys_var *svar)
   @param var_list        [IN]    System variable list.
   @param throw_error     [IN]    bool when set to true, returns an error
                                  in case of invalid/duplicate values.
-  @param char_set	 [IN]	 charecter set information used for string
+  @param char_set	 [IN]	 character set information used for string
 				 manipulations.
 
   @return
@@ -135,6 +166,7 @@ bool Session_sysvars_tracker::vars_list::parse_var_list(THD *thd,
   token= var_list.str;
 
   track_all= false;
+  mysql_prlock_rdlock(&LOCK_system_variables_hash);
   for (;;)
   {
     sys_var *svar;
@@ -158,7 +190,8 @@ bool Session_sysvars_tracker::vars_list::parse_var_list(THD *thd,
     {
       track_all= true;
     }
-    else if ((svar= find_sys_var(thd, var.str, var.length, throw_error)))
+    else if ((svar= find_sys_var(thd, var.str, var.length, throw_error,
+                                 /*hash_already_locked=*/true)))
     {
       if (insert(svar) == TRUE)
         return true;
@@ -178,6 +211,7 @@ bool Session_sysvars_tracker::vars_list::parse_var_list(THD *thd,
     else
       break;
   }
+  mysql_prlock_unlock(&LOCK_system_variables_hash);
   return false;
 }
 
@@ -284,6 +318,7 @@ bool Session_sysvars_tracker::vars_list::construct_var_list(char *buf,
   for (ulong i= 0; i < m_registered_sysvars.records; i++)
   {
     sysvar_node_st *node= at(i);
+    /* Global plugin variables are not included */
     if (*node->test_load)
       names[idx++]= &node->m_svar->name;
   }
@@ -319,7 +354,9 @@ bool Session_sysvars_tracker::vars_list::construct_var_list(char *buf,
   }
   mysql_mutex_unlock(&LOCK_plugin);
 
-  buf--; buf[0]= '\0';
+  if (idx > 0)
+    buf--;
+  buf[0]= '\0';
   my_safe_afree(names, names_size);
 
   return false;
@@ -428,30 +465,34 @@ bool Session_sysvars_tracker::vars_list::store(THD *thd, String *buf)
     SHOW_VAR show;
     CHARSET_INFO *charset;
     size_t val_length, length;
-    mysql_mutex_lock(&LOCK_global_system_variables);
-    mysql_mutex_lock(&LOCK_plugin);
+    if (!node->skip_global_lock)
+      mysql_mutex_lock(&LOCK_global_system_variables);
+    if (!node->skip_plugin_lock)
+      mysql_mutex_lock(&LOCK_plugin);
+    /* Happens if the corresponding plugin has been unloaded */
     if (!*node->test_load)
     {
+      DBUG_ASSERT(!node->skip_plugin_lock);
       mysql_mutex_unlock(&LOCK_plugin);
       mysql_mutex_unlock(&LOCK_global_system_variables);
       continue;
     }
     sys_var *svar= node->m_svar;
-    bool is_plugin= svar->cast_pluginvar();
-    if (!is_plugin)
-      mysql_mutex_unlock(&LOCK_plugin);
 
     /* As its always system variable. */
     show.type= SHOW_SYS;
     show.name= svar->name.str;
     show.value= (char *) svar;
 
-    const char *value= get_one_variable(thd, &show, OPT_SESSION, SHOW_SYS, NULL,
+    const enum enum_var_type vtype=
+      node->skip_global_lock ? SHOW_OPT_SESSION_NO_LOCK : OPT_SESSION;
+    const char *value= get_one_variable(thd, &show, vtype, SHOW_SYS, NULL,
                                         &charset, val_buf, &val_length);
 
-    if (is_plugin)
+    if (!node->skip_plugin_lock)
       mysql_mutex_unlock(&LOCK_plugin);
-    mysql_mutex_unlock(&LOCK_global_system_variables);
+    if (!node->skip_global_lock)
+      mysql_mutex_unlock(&LOCK_global_system_variables);
 
     length= net_length_size(svar->name.length) +
       svar->name.length +
@@ -507,6 +548,22 @@ bool Session_sysvars_tracker::store(THD *thd, String *buf)
   return false;
 }
 
+/* Parse all session track system variables if not parsed yet. */
+void Session_sysvars_tracker::maybe_parse_all(THD *thd)
+{
+  if (!m_parsed)
+  {
+    DBUG_ASSERT(thd->variables.session_track_system_variables);
+    LEX_STRING tmp= { thd->variables.session_track_system_variables,
+                      strlen(thd->variables.session_track_system_variables) };
+    if (orig_list.parse_var_list(thd, tmp, true, thd->charset()))
+    {
+      orig_list.reinit();
+      return;
+    }
+    m_parsed= true;
+  }
+}
 
 /**
   Mark the system variable as changed.
@@ -521,18 +578,7 @@ void Session_sysvars_tracker::mark_as_changed(THD *thd, const sys_var *var)
   if (!is_enabled())
     return;
 
-  if (!m_parsed)
-  {
-    DBUG_ASSERT(thd->variables.session_track_system_variables);
-    LEX_STRING tmp= { thd->variables.session_track_system_variables,
-                      strlen(thd->variables.session_track_system_variables) };
-    if (orig_list.parse_var_list(thd, tmp, true, thd->charset()))
-    {
-      orig_list.reinit();
-      return;
-    }
-    m_parsed= true;
-  }
+  maybe_parse_all(thd);
 
   /*
     Check if the specified system variable is being tracked, if so
@@ -541,6 +587,23 @@ void Session_sysvars_tracker::mark_as_changed(THD *thd, const sys_var *var)
   if (orig_list.is_enabled() && (node= orig_list.insert_or_search(var)))
   {
     node->m_changed= true;
+    set_changed(thd);
+  }
+}
+
+/**
+  Mark all session tracking system variables as changed.
+*/
+void Session_sysvars_tracker::mark_all_as_changed(THD *thd)
+{
+  if (!is_enabled())
+    return;
+
+  maybe_parse_all(thd);
+
+  for (ulong i= 0; i < orig_list.size(); i++)
+  {
+    orig_list.at(i)->m_changed= true;
     set_changed(thd);
   }
 }
@@ -559,9 +622,15 @@ void Session_sysvars_tracker::mark_as_changed(THD *thd, const sys_var *var)
 const uchar *Session_sysvars_tracker::sysvars_get_key(const void *entry,
                                                       size_t *length, my_bool)
 {
-  *length= sizeof(sys_var *);
-  return reinterpret_cast<const uchar *>(
-      &((static_cast<const sysvar_node_st *>(entry))->m_svar));
+  sys_var *svar= (static_cast<const sysvar_node_st *>(entry))->m_svar;
+  if (svar->cast_pluginvar())
+  {
+    *length= sizeof(sys_var *);
+    return (uchar *) &(((sysvar_node_st *) entry)->m_svar);
+  }
+  ptrdiff_t *key= &(svar->offset);
+  *length= sizeof(*key);
+  return reinterpret_cast<const uchar *>(key);
 }
 
 
@@ -755,22 +824,7 @@ bool Transaction_state_tracker::store(THD *thd, String *buf)
       (tx_changed & TX_CHG_CHISTICS))
   {
     bool is_xa= thd->transaction->xid_state.is_explicit_XA();
-    size_t start;
-
-    /* 2 length by 1 byte and code */
-    if (unlikely((1 + 1 + 1 + 110 + buf->length() >= MAX_PACKET_LENGTH) ||
-                 buf->reserve(1 + 1 + 1, EXTRA_ALLOC)))
-      return true;
-
-    compile_time_assert(SESSION_TRACK_TRANSACTION_CHARACTERISTICS < 251);
-    /* Session state type (SESSION_TRACK_TRANSACTION_CHARACTERISTICS) */
-    buf->q_append((char)SESSION_TRACK_TRANSACTION_CHARACTERISTICS);
-
-    /* placeholders for lengths. will be filled in at the end */
-    buf->q_append('\0');
-    buf->q_append('\0');
-
-    start= buf->length();
+    StringBuffer<512> acc;
 
     {
       /*
@@ -815,7 +869,7 @@ bool Transaction_state_tracker::store(THD *thd, String *buf)
            legal and equivalent syntax in MySQL, or START TRANSACTION
            sans options) will re-use any one-shots set up so far
            (with SET before the first transaction started, and with
-           all subsequent STARTs), except for WITH CONSISTANT SNAPSHOT,
+           all subsequent STARTs), except for WITH CONSISTENT SNAPSHOT,
            which will never be chained and only applies when explicitly
            given.
 
@@ -859,9 +913,9 @@ bool Transaction_state_tracker::store(THD *thd, String *buf)
           Unfortunately, we can't re-use tx_isolation_names /
           tx_isolation_typelib as it hyphenates its items.
         */
-        buf->append(STRING_WITH_LEN("SET TRANSACTION ISOLATION LEVEL "));
-        buf->append(&isol[tx_isol_level - 1]);
-        buf->append(STRING_WITH_LEN("; "));
+        acc.append(STRING_WITH_LEN("SET TRANSACTION ISOLATION LEVEL "));
+        acc.append(&isol[tx_isol_level - 1]);
+        acc.append(STRING_WITH_LEN("; "));
       }
 
       /*
@@ -875,7 +929,7 @@ bool Transaction_state_tracker::store(THD *thd, String *buf)
       */
       if ((tx_curr_state & TX_EXPLICIT) && !is_xa)
       {
-        buf->append(STRING_WITH_LEN("START TRANSACTION"));
+        acc.append(STRING_WITH_LEN("START TRANSACTION"));
 
         /*
           "WITH CONSISTENT SNAPSHOT"
@@ -884,9 +938,9 @@ bool Transaction_state_tracker::store(THD *thd, String *buf)
         */
         if (tx_curr_state & TX_WITH_SNAPSHOT)
         {
-          buf->append(STRING_WITH_LEN(" WITH CONSISTENT SNAPSHOT"));
+          acc.append(STRING_WITH_LEN(" WITH CONSISTENT SNAPSHOT"));
           if (tx_read_flags != TX_READ_INHERIT)
-            buf->append(STRING_WITH_LEN(","));
+            acc.append(STRING_WITH_LEN(","));
         }
 
         /*
@@ -908,73 +962,60 @@ bool Transaction_state_tracker::store(THD *thd, String *buf)
         if (tx_read_flags != TX_READ_INHERIT)
         {
           if (tx_read_flags == TX_READ_ONLY)
-            buf->append(STRING_WITH_LEN(" READ ONLY"));
+            acc.append(STRING_WITH_LEN(" READ ONLY"));
           else
-            buf->append(STRING_WITH_LEN(" READ WRITE"));
+            acc.append(STRING_WITH_LEN(" READ WRITE"));
         }
-        buf->append(STRING_WITH_LEN("; "));
+        acc.append(STRING_WITH_LEN("; "));
       }
       else if (tx_read_flags != TX_READ_INHERIT)
       {
         /*
           "READ ONLY" / "READ WRITE"
           We could transform this to SET TRANSACTION even when it occurs
-          in START TRANSACTION, but for now, we'll resysynthesize the original
+          in START TRANSACTION, but for now, we'll resynthesize the original
           command as closely as possible.
         */
-        buf->append(STRING_WITH_LEN("SET TRANSACTION "));
+        acc.append(STRING_WITH_LEN("SET TRANSACTION "));
         if (tx_read_flags == TX_READ_ONLY)
-          buf->append(STRING_WITH_LEN("READ ONLY; "));
+          acc.append(STRING_WITH_LEN("READ ONLY; "));
         else
-          buf->append(STRING_WITH_LEN("READ WRITE; "));
+          acc.append(STRING_WITH_LEN("READ WRITE; "));
       }
 
       if ((tx_curr_state & TX_EXPLICIT) && is_xa)
       {
         XID *xid= thd->transaction->xid_state.get_xid();
-        long glen, blen;
-
-        buf->append(STRING_WITH_LEN("XA START"));
-
-        if ((glen= xid->gtrid_length) > 0)
-        {
-          buf->append(STRING_WITH_LEN(" '"));
-          buf->append(xid->data, glen);
-
-          if ((blen= xid->bqual_length) > 0)
-          {
-            buf->append(STRING_WITH_LEN("','"));
-            buf->append(xid->data + glen, blen);
-          }
-          buf->append(STRING_WITH_LEN("'"));
-
-          if (xid->formatID != 1)
-          {
-            buf->append(STRING_WITH_LEN(","));
-            buf->append_ulonglong(xid->formatID);
-          }
-        }
-
-        buf->append(STRING_WITH_LEN("; "));
+        acc.append(STRING_WITH_LEN("XA START x'"));
+        acc.append_hex(xid->data, xid->gtrid_length);
+        acc.append(STRING_WITH_LEN("', x'"));
+        acc.append_hex(xid->data + xid->gtrid_length, xid->bqual_length);
+        acc.append(STRING_WITH_LEN("', "));
+        acc.append_ulonglong(xid->formatID);
+        acc.append(STRING_WITH_LEN("; "));
       }
 
       // discard trailing space
-      if (buf->length() > start)
-        buf->length(buf->length() - 1);
+      if (acc.length())
+        acc.length(acc.length() - 1);
     }
 
-    {
-      size_t length= buf->length() - start;
-      uchar *place= (uchar *)(buf->ptr() + (start - 2));
-      DBUG_ASSERT(length < 249); // in fact < 110
-      DBUG_ASSERT(start >= 3);
+    DBUG_ASSERT(acc.length() < 65536);
 
-      DBUG_ASSERT((place - 1)[0] == SESSION_TRACK_TRANSACTION_CHARACTERISTICS);
-      /* Length of the overall entity. */
-      place[0]= (uchar)length + 1;
-      /* Transaction characteristics (length-encoded string). */
-      place[1]= (uchar)length;
-    }
+    /* 6 bytes for 2 lengths below 64K, variable-length encoded */
+    if (unlikely((buf->length() + acc.length() + 6 + 1>= MAX_PACKET_LENGTH) ||
+                  buf->reserve(acc.length() + 7)))
+      return true;
+
+    uchar *ptr= (uchar*)buf->end();
+
+    compile_time_assert(SESSION_TRACK_TRANSACTION_CHARACTERISTICS < 251);
+    /* Session state type (SESSION_TRACK_TRANSACTION_CHARACTERISTICS) */
+    *ptr++= SESSION_TRACK_TRANSACTION_CHARACTERISTICS;
+    ptr= net_store_length(ptr, acc.length() +  net_length_size(acc.length()));
+    ptr= net_store_length(ptr, acc.length());
+    memcpy(ptr, acc.ptr(), acc.length());
+    buf->length(ptr + acc.length() - (uchar*)buf->ptr());
   }
 
   tx_reported_state= tx_curr_state;

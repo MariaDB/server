@@ -29,7 +29,8 @@
 
 static int silent;
 static int create_test_table(const char *table_name, int stage);
-static int copy_table(const char *table_name, int stage);
+static int copy_table_low_level(const char *table_name, int stage);
+static int copy_table_with_context(const char *table_name, int stage);
 static void create_record(uchar *record,uint rownr);
 
 int main(int argc __attribute__((unused)), char *argv[])
@@ -45,9 +46,10 @@ int main(int argc __attribute__((unused)), char *argv[])
 
   /* Maria requires that we always have a page cache */
   if (maria_init() ||
-      (init_pagecache(maria_pagecache, maria_block_size * 2000, 0, 0,
-                      maria_block_size, 0, MY_WME) == 0) ||
-      ma_control_file_open(TRUE, TRUE, TRUE) ||
+      multi_init_pagecache(&maria_pagecaches, 1,
+                           maria_block_size * 2000, 0, 0,
+                           maria_block_size, 0, MY_WME) ||
+      ma_control_file_open_or_create() ||
       (init_pagecache(maria_log_pagecache,
                       TRANSLOG_PAGECACHE_SIZE, 0, 0,
                       TRANSLOG_PAGE_SIZE, 0, MY_WME) == 0) ||
@@ -69,7 +71,9 @@ int main(int argc __attribute__((unused)), char *argv[])
     fflush(stdout);
     if (create_test_table(buff, i))
       goto err;
-    if (copy_table(buff, i))
+    if (copy_table_low_level(buff, i))
+      goto err;
+    if (copy_table_with_context(buff, i))
       goto err;
   }
   error= 0;
@@ -85,75 +89,156 @@ err:
 
 
 /**
-   Example of how to read an Aria table
+   Example of how to read an Aria table with the low level interface
+
+   This interface can be used for all Aria tables, also for tables
+   that are not transactional or not block based.
 */
 
-static int copy_table(const char *table_name, int stage)
+static int copy_table_low_level(const char *table_name, int stage)
 {
   char old_name[FN_REFLEN];
   uchar *copy_buffer= 0;
   ARIA_TABLE_CAPABILITIES cap;
+  File kfile= -1, dfile= -1;
   ulonglong block;
-  File org_file= -1;
+  size_t copy_size, length;
   int error= 1;
 
-  strxmov(old_name, table_name, ".MAI", NullS);
+  bzero(&cap, sizeof(cap));
+  printf("- Copying table with aria_read_index() and aria_read_data()\n");
 
-  if ((org_file= my_open(old_name,
-                         O_RDONLY | O_SHARE | O_NOFOLLOW | O_CLOEXEC,
-                         MYF(MY_WME))) < 0)
+  strxmov(old_name, table_name, ".MAI", NullS);
+  if ((kfile= my_open(old_name,
+                      O_RDONLY | O_SHARE | O_NOFOLLOW | O_CLOEXEC,
+                      MYF(MY_WME))) < 0)
     goto err;
-  if ((error= aria_get_capabilities(org_file, &cap)))
+  if ((error= aria_get_capabilities(kfile, table_name, &cap)))
   {
     fprintf(stderr, "aria_get_capabilities failed:  %d\n", error);
     goto err;
   }
-
-  printf("- Capabilities read. oneline_backup_safe: %d\n",
+  printf("- Capabilities read. online_backup_safe: %d\n",
          cap.online_backup_safe);
-  printf("- Copying index file\n");
 
-  copy_buffer= my_malloc(PSI_NOT_INSTRUMENTED, cap.block_size, MYF(0));
-  for (block= 0 ; ; block++)
-  {
-    if ((error= aria_read_index(org_file, &cap, block, copy_buffer) ==
-         HA_ERR_END_OF_FILE))
-      break;
-    if (error)
-    {
-      fprintf(stderr, "aria_read_index failed:  %d\n", error);
-      goto err;
-    }
-  }
-  my_close(org_file, MYF(MY_WME));
-
-
-  printf("- Copying data file\n");
   strxmov(old_name, table_name, ".MAD", NullS);
-  if ((org_file= my_open(old_name, O_RDONLY | O_SHARE | O_NOFOLLOW | O_CLOEXEC,
-                         MYF(MY_WME))) < 0)
+  if ((dfile= my_open(old_name,
+                      O_RDONLY | O_SHARE | O_NOFOLLOW | O_CLOEXEC,
+                      MYF(MY_WME))) < 0)
     goto err;
 
-  for (block= 0 ; ; block++)
+  copy_size= cap.block_size * 10;
+  if (!(copy_buffer= my_malloc(PSI_NOT_INSTRUMENTED, copy_size, MYF(MY_WME))))
+    goto err;
+
+  printf("- Copying index file\n");
+  for (block= 0 ; ; )
   {
-    size_t length;
-    if ((error= aria_read_data(org_file, &cap, block, copy_buffer,
-                               &length) == HA_ERR_END_OF_FILE))
-      break;
-    if (error)
+    if ((error= aria_read_index(kfile, &cap, block, copy_buffer, copy_size,
+                                &length)))
     {
+      if (error == HA_ERR_END_OF_FILE)
+        break;
       fprintf(stderr, "aria_read_index failed:  %d\n", error);
       goto err;
     }
+    /* Here one would copy the data to the backup */
+
+    /* A file that is not block based can end in the middle of a block */
+    block+= (length + cap.block_size - 1) / cap.block_size;
+  }
+
+  printf("- Copying data file\n");
+  for (block= 0 ; ; )
+  {
+    if ((error= aria_read_data(dfile, &cap, block, copy_buffer, copy_size,
+                               &length)))
+    {
+      if (error == HA_ERR_END_OF_FILE)
+        break;
+      fprintf(stderr, "aria_read_data failed:  %d\n", error);
+      goto err;
+    }
+    /* Here one would copy the data to the backup */
+    block+= (length + cap.block_size - 1) / cap.block_size;
   }
   error= 0;
 
 err:
   my_free(copy_buffer);
-  if (org_file >= 0)
-    my_close(org_file, MYF(MY_WME));
+  aria_free_capabilities(&cap);
+  if (kfile >= 0)
+    my_close(kfile, MYF(MY_WME));
+  if (dfile >= 0)
+    my_close(dfile, MYF(MY_WME));
   if (error)
-    fprintf(stderr, "Failed in copy_table stage: %d\n", stage);
+    fprintf(stderr, "Failed in copy_table_low_level stage: %d\n", stage);
+  return error;
+}
+
+
+/**
+   Example of how to read an Aria table with ARIA_BACKUP_CONTEXT
+
+   aria_read_data_file() can only be used with transactional tables
+   that have checksums. Other tables are not always block based and
+   have to be copied with my_copy() while there are no writes to them.
+*/
+
+static int copy_table_with_context(const char *table_name, int stage)
+{
+  uchar *copy_buffer= 0;
+  ARIA_BACKUP_CONTEXT context;
+  size_t copy_size;
+  longlong length;
+  int error;
+
+  printf("- Copying table with ARIA_BACKUP_CONTEXT\n");
+
+  if ((error= aria_open_files_for_backup(table_name, &context)))
+  {
+    fprintf(stderr, "aria_open_files_for_backup failed:  %d\n", error);
+    goto end;
+  }
+  error= 1;
+  if (!context.capabilities.online_backup_safe)
+  {
+    printf("- Not a transactional table; nothing to do here\n");
+    error= 0;
+    goto err;
+  }
+
+  copy_size= context.capabilities.block_size * 10;
+  if (!(copy_buffer= my_malloc(PSI_NOT_INSTRUMENTED, copy_size, MYF(MY_WME))))
+    goto err;
+
+  printf("- Copying index file\n");
+  while ((length= aria_read_index_file(&context, copy_buffer, copy_size)) > 0)
+    ;                                  /* Here one would copy the data */
+  if (length < 0)
+  {
+    error= (int) -length;
+    fprintf(stderr, "aria_read_index_file failed:  %d\n", error);
+    goto err;
+  }
+
+  printf("- Copying data file\n");
+  while ((length= aria_read_data_file(&context, copy_buffer, copy_size)) > 0)
+    ;                                  /* Here one would copy the data */
+  if (length < 0)
+  {
+    error= (int) -length;
+    fprintf(stderr, "aria_read_data_file failed:  %d\n", error);
+    goto err;
+  }
+  error= 0;
+
+err:
+  my_free(copy_buffer);
+  aria_close_files_for_backup(&context);
+end:
+  if (error)
+    fprintf(stderr, "Failed in copy_table_with_context stage: %d\n", stage);
   return error;
 }
 
@@ -340,14 +425,14 @@ static void create_key_part(uchar *key,uint rownr)
 {
   if (keyinfo[0].seg[0].type == HA_KEYTYPE_NUM)
   {
-    sprintf((char*) key,"%*d",keyinfo[0].seg[0].length,rownr);
+    snprintf((char*) key, UINT_MAX, "%*d",keyinfo[0].seg[0].length,rownr);
   }
   else if (keyinfo[0].seg[0].type == HA_KEYTYPE_VARTEXT1 ||
            keyinfo[0].seg[0].type == HA_KEYTYPE_VARTEXT2)
   {						/* Alpha record */
     /* Create a key that may be easily packed */
     bfill(key,keyinfo[0].seg[0].length,rownr < 10 ? 'A' : 'B');
-    sprintf((char*) key+keyinfo[0].seg[0].length-2,"%-2d",rownr % 100);
+    snprintf((char*) key+keyinfo[0].seg[0].length-2, 3, "%-2d",rownr % 100);
     if ((rownr & 7) == 0)
     {
       /* Change the key to force a unpack of the next key */
@@ -357,12 +442,12 @@ static void create_key_part(uchar *key,uint rownr)
   else
   {						/* Alpha record */
     if (keyinfo[0].seg[0].flag & HA_SPACE_PACK)
-      sprintf((char*) key,"%-*d",keyinfo[0].seg[0].length,rownr);
+      snprintf((char*) key, keyinfo[0].seg[0].length + 1, "%-*d",keyinfo[0].seg[0].length,rownr);
     else
     {
       /* Create a key that may be easily packed */
       bfill(key,keyinfo[0].seg[0].length,rownr < 10 ? 'A' : 'B');
-      sprintf((char*) key+keyinfo[0].seg[0].length-2,"%-2d",rownr % 100);
+      snprintf((char*) key+keyinfo[0].seg[0].length-2, 3, "%-2d",rownr % 100);
       if ((rownr & 7) == 0)
       {
 	/* Change the key to force a unpack of the next key */
@@ -417,7 +502,7 @@ static void create_record(uchar *record,uint rownr)
   {
     size_t tmp;
     uchar *ptr;;
-    sprintf((char*) blob_record,"... row: %d", rownr);
+    snprintf((char*) blob_record, sizeof(blob_record), "... row: %d", rownr);
     strappend((char*) blob_record, rownr % MAX_REC_LENGTH,'x');
     tmp=strlen((char*) blob_record);
     int4store(pos,tmp);
@@ -427,7 +512,7 @@ static void create_record(uchar *record,uint rownr)
   else if (recinfo[1].type == FIELD_VARCHAR)
   {
     size_t tmp, pack_length= HA_VARCHAR_PACKLENGTH(recinfo[1].length-1);
-    sprintf((char*) pos+pack_length, "... row: %d", rownr);
+    snprintf((char*) pos+pack_length, MAX_REC_LENGTH, "... row: %d", rownr);
     tmp= strlen((char*) pos+pack_length);
     if (pack_length == 1)
       *pos= (uchar) tmp;
@@ -436,7 +521,7 @@ static void create_record(uchar *record,uint rownr)
   }
   else
   {
-    sprintf((char*) pos,"... row: %d", rownr);
+    snprintf((char*) pos, MAX_REC_LENGTH, "... row: %d", rownr);
     strappend((char*) pos,recinfo[1].length,' ');
   }
 }

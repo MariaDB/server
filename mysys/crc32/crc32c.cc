@@ -455,27 +455,30 @@ static int arch_ppc_probe(void) {
 
   return arch_ppc_crc32;
 }
-# elif defined __FreeBSD__
-#  include <machine/cpu.h>
+# elif defined(__FreeBSD__) || defined(__OpenBSD__)
 #  include <sys/auxv.h>
-#  include <sys/elf_common.h>
+#  ifdef __FreeBSD__
+#    include <machine/cpu.h>
+#    include <sys/elf_common.h>
+#  endif
 static int arch_ppc_probe(void) {
   unsigned long cpufeatures;
   arch_ppc_crc32 = 0;
 
 #  if defined(__powerpc64__)
-  elf_aux_info(AT_HWCAP2, &cpufeatures, sizeof(cpufeatures));
+  if (elf_aux_info(AT_HWCAP2, &cpufeatures, sizeof(cpufeatures)) != 0)
+    cpufeatures = 0;
   if (cpufeatures & PPC_FEATURE2_HAS_VEC_CRYPTO) arch_ppc_crc32 = 1;
 #  endif  /* __powerpc64__ */
 
   return arch_ppc_crc32;
 }
-# elif defined(_AIX) || defined(__OpenBSD__)
+# elif defined(_AIX)
 static int arch_ppc_probe(void) {
   arch_ppc_crc32 = 0;
 
 #  if defined(__powerpc64__)
-  // AIX 7.1+/OpenBSD has vector crypto features on all POWER 8+
+  // AIX 7.1+ has vector crypto features on all POWER 8+
   arch_ppc_crc32 = 1;
 #  endif /* __powerpc64__ */
 
@@ -487,11 +490,68 @@ static int arch_ppc_probe(void) {
 #if defined(HAVE_ARMV8_CRC)
 extern "C" my_crc32_t crc32c_aarch64_available(void);
 extern "C" const char *crc32c_aarch64_impl(my_crc32_t);
+#elif defined HAVE_RISCV_ZBC
+extern "C" unsigned crc32c_riscv_zbc(unsigned, const void *, size_t);
+# ifdef HAVE_RISCV_ZVBC
+extern "C" unsigned crc32c_riscv_zvbc(unsigned, const void *, size_t);
+# endif
+extern "C" unsigned rv_riscv_crc_ext(void *);
+extern "C" const char *crc32c_riscv_impl(my_crc32_t);
 #elif defined __i386__||defined __x86_64__||defined _M_X64||defined _M_IX86
 extern "C" my_crc32_t crc32c_x86_available(void);
 extern "C" const char *crc32c_x86_impl(my_crc32_t);
 #endif
 
+#if defined HAVE_RISCV_ZBC
+static my_crc32_t crc32c_riscv_choose(void *hwprobe)
+{
+  unsigned ext= rv_riscv_crc_ext(hwprobe);
+  /* Where scalar Zbc is available, prefer it over the Zvbc vector core.
+
+     The vector core does not buy extra parallelism here. To stay
+     bit-exact with the scalar core it reuses exactly the same fold:
+     four 128-bit lanes over a fixed 64-byte span, with the same
+     constants k1..k4 and the same Barrett step. It therefore caps vl
+     at 4 and folds 64 bytes per iteration however wide VLEN is, and it
+     issues the same number of carry-less multiplies. Its only edge is
+     a single de-interleaving segment load per 64 bytes, which on large
+     input is offset by its per-call overhead (vsetvl, and injecting
+     the CRC into lane 0 through a store/load round trip): on Spacemit
+     X100 (VLEN=256) it ties the scalar fold at 64 KiB (11398 vs 11687
+     MB/s) and loses on small input (128 B: 1147 vs 5540 MB/s,
+     1 KiB: 5466 vs 10277 MB/s).
+
+     Its reason to exist is cores that implement Zvbc but not scalar
+     Zbc, where the only alternative is the slicing-by-4 crc32c_slow.
+     Where Zbc is present, selecting it would only touch the vector
+     register file for no gain. */
+  if (ext & 1)
+    return crc32c_riscv_zbc;
+#ifdef HAVE_RISCV_ZVBC
+  if (ext & 2)                    /* Zvbc only (no scalar Zbc) */
+    return crc32c_riscv_zvbc;
+#endif
+  return crc32c_slow;
+}
+
+/* The RISC-V resolver. Unlike the other architectures, the implementation is
+   selected by an indirect function instead of at the first call, because the
+   target operating systems of RISC-V (Linux and FreeBSD) support that.
+
+   The dynamic linker calls this at load time, before main(), so it may only
+   run code that is safe there. rv_riscv_crc_ext() is: it uses the
+   riscv_hwprobe system call and nothing else.
+
+   The resolver must never return NULL. Whereas the *_available() functions
+   used elsewhere return NULL to mean "the extension is not present", an ifunc
+   resolver that returns NULL crashes at the first call. crc32c_slow() is
+   therefore returned instead; it is linked unconditionally anyway. */
+extern "C" { static my_crc32_t rv_crc32c_resolver(unsigned long long,
+                                                 void *hwprobe, void *)
+{
+  return crc32c_riscv_choose(hwprobe);
+} }
+#else
 static inline my_crc32_t Choose_Extend()
 {
 #if defined HAVE_POWER8 && defined HAS_ALTIVEC
@@ -508,10 +568,18 @@ static inline my_crc32_t Choose_Extend()
 }
 
 static const my_crc32_t ChosenExtend= Choose_Extend();
+#endif
 
 extern "C" const char *my_crc32c_implementation()
 {
-#if defined HAVE_POWER8 && defined HAS_ALTIVEC
+#if defined HAVE_RISCV_ZBC
+  /* The address of an ifunc symbol is the address of the selected
+     implementation, so it cannot be compared against a specific one from
+     here. The probe is repeated instead; that is what the resolver uses to
+     make the same choice. */
+  if (const char *ret= crc32c_riscv_impl(crc32c_riscv_choose(NULL)))
+    return ret;
+#elif defined HAVE_POWER8 && defined HAS_ALTIVEC
   if (ChosenExtend == crc32c_ppc)
     return "Using POWER8 crc32 instructions";
 #elif defined HAVE_ARMV8_CRC
@@ -526,7 +594,12 @@ extern "C" const char *my_crc32c_implementation()
 }  // namespace crc32c
 }  // namespace mysys_namespace
 
+#if defined HAVE_RISCV_ZBC
+extern "C" uint32 my_crc32c(uint32, const void *, size_t)
+  __attribute__((ifunc("rv_crc32c_resolver")));
+#else
 extern "C" uint32 my_crc32c(uint32 crc, const void *buf, size_t size)
 {
   return mysys_namespace::crc32c::ChosenExtend(crc,buf, size);
 }
+#endif

@@ -6,6 +6,7 @@ static ST_FIELD_INFO index_stats_fields[]=
   Column("TABLE_NAME",   Varchar(NAME_LEN),   NOT_NULL, "Table_name"),
   Column("INDEX_NAME",   Varchar(NAME_LEN),   NOT_NULL, "Index_name"),
   Column("ROWS_READ",    SLonglong(),         NOT_NULL, "Rows_read"),
+  Column("QUERIES",      SLonglong(),         NOT_NULL, "Queries"),
   CEnd()
 };
 
@@ -29,7 +30,7 @@ static int index_stats_fill(THD *thd, TABLE_LIST *tables, COND *cond)
     tmp_table.db.length= strlen(index_stats->index);
     tmp_table.table_name.str= index_stats->index + tmp_table.db.length + 1;
     tmp_table.table_name.length= strlen(tmp_table.table_name.str);
-    tmp_table.grant.privilege= NO_ACL;
+    tmp_table.grant.privilege= access_t(NO_ACL);
     if (check_access(thd, SELECT_ACL, tmp_table.db.str,
                       &tmp_table.grant.privilege, NULL, 0, 1) ||
         check_grant(thd, SELECT_ACL, &tmp_table, 1, 1, 1))
@@ -44,6 +45,7 @@ static int index_stats_fill(THD *thd, TABLE_LIST *tables, COND *cond)
                            system_charset_info);
     table->field[2]->store(index_name, (uint) index_name_length, system_charset_info);
     table->field[3]->store((longlong)index_stats->rows_read, TRUE);
+    table->field[4]->store((longlong)index_stats->queries, TRUE);
 
     if (schema_table_store_record(thd, table))
     {

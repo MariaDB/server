@@ -185,6 +185,7 @@ row_create_prebuilt(
 					the MySQL format */
 /** Free a prebuilt struct for a TABLE handle. */
 void row_prebuilt_free(row_prebuilt_t *prebuilt);
+
 /*********************************************************************//**
 Updates the transaction pointers in query graphs stored in the prebuilt
 struct. */
@@ -556,6 +557,9 @@ struct row_prebuilt_t {
 					and updates */
 	btr_pcur_t*	clust_pcur;	/*!< persistent cursor used in
 					some selects and updates */
+	mtr_t*		mtr;		/*!< external mini-transaction for
+					DML operations; when set, row_search_mvcc
+					will use this instead of creating its own */
 	que_fork_t*	sel_graph;	/*!< dummy query graph used in
 					selects */
 	dtuple_t*	search_tuple;	/*!< prebuilt dtuple used in selects */
@@ -572,7 +576,28 @@ struct row_prebuilt_t {
 					updated */
 	dtuple_t*	clust_ref;	/*!< prebuilt dtuple used in
 					sel/upd/del */
-	lock_mode	select_lock_type;/*!< LOCK_NONE, LOCK_S, or LOCK_X */
+	lock_mode	select_lock_type;/*!< LOCK_NONE, LOCK_S, LOCK_X, or
+					LOCK_X_BY_TABLE */
+
+	/** @return the lock mode to request for records and tables:
+	select_lock_type, with LOCK_X_BY_TABLE mapped to LOCK_X */
+	lock_mode real_lock_mode() const
+	{
+		return static_cast<lock_mode>(select_lock_type & LOCK_MODE_MASK);
+	}
+
+	/** @return the table lock to request for a locking read: LOCK_IS or
+	LOCK_IX, or the stronger LOCK_S or LOCK_X when full_table_scan makes
+	a single table lock replace the record locks.
+	select_lock_type must be LOCK_S, LOCK_X or LOCK_X_BY_TABLE. */
+	lock_mode table_lock_mode() const
+	{
+		ut_ad(select_lock_type == LOCK_S || select_lock_type == LOCK_X
+		      || select_lock_type == LOCK_X_BY_TABLE);
+		return static_cast<lock_mode>(
+			select_lock_type & (1U | unsigned{full_table_scan} << 1));
+	}
+
 	bool		skip_locked;	/*!< TL_{READ,WRITE}_SKIP_LOCKED */
 	lock_mode	stored_select_lock_type;/*!< this field is used to
 					remember the original select_lock_type
@@ -649,7 +674,7 @@ struct row_prebuilt_t {
 					version is built in consistent read */
 	bool		in_fts_query;	/*!< Whether we are in a FTS query */
 	bool		fts_doc_id_in_read_set; /*!< true if table has externally
-					defined FTS_DOC_ID coulmn. */
+					defined FTS_DOC_ID column. */
 	/*----------------------*/
 	ulonglong	autoinc_last_value;
 					/*!< last value of AUTO-INC interval */
@@ -694,6 +719,11 @@ struct row_prebuilt_t {
 	uint		srch_key_val_len; /*!< Size of search key */
 	/** The MySQL table object */
 	TABLE*		m_mysql_table;
+
+	/** If TRUE, the SQL layer has advised that we're doing full scan.
+	A locking read will acquire a table-level lock (X or S) instead
+	of acquiring row-level locks. */
+	bool		full_table_scan;
 
 	/** Get template by dict_table_t::cols[] number */
 	const mysql_row_templ_t* get_template_by_col(ulint col) const

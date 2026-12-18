@@ -1,5 +1,6 @@
 /*
-   Copyright (c) 2009, 2022, MariaDB Corporation.
+   Copyright (c) 2000, 2016, Oracle and/or its affiliates.
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -23,8 +24,10 @@
 #include <thread>
 #include "dur_prop.h"
 #include <waiting_threads.h>
+#include "sql_array.h"
 #include "sql_const.h"
 #include "lex_ident.h"
+#include "sql_used.h"
 #include <mysql/plugin_audit.h>
 #include "log.h"
 #include "rpl_tblmap.h"
@@ -49,11 +52,15 @@
 #include <mysql/psi/mysql_table.h>
 #include <mysql_com_server.h>
 #include "session_tracker.h"
+#include "sql_path.h"
 #include "backup.h"
 #include "xa.h"
 #include "scope.h"
 #include "ddl_log.h"                            /* DDL_LOG_STATE */
 #include "ha_handler_stats.h"                    // ha_handler_stats */
+#include "sql_basic_types.h"                     // enum class active_dml_stmt
+#include "sql_trigger.h"
+#include "opt_context_store_replay.h"
 
 extern "C"
 void set_thd_stage_info(void *thd,
@@ -67,11 +74,12 @@ void set_thd_stage_info(void *thd,
   (thd)->enter_stage(&stage, __func__, __FILE__, __LINE__)
 
 #include "my_apc.h"
-#include "rpl_gtid.h"
+#include "rpl_gtid_base.h"
 
 #include "wsrep.h"
 #include "wsrep_on.h"
 #include <inttypes.h>
+#include <ilist.h>
 #ifdef WITH_WSREP
 /* wsrep-lib */
 #include "wsrep_client_service.h"
@@ -90,9 +98,9 @@ enum wsrep_consistency_check_mode {
 class Reprepare_observer;
 class Relay_log_info;
 struct rpl_group_info;
+struct rpl_parallel_thread;
 class Rpl_filter;
 class Query_log_event;
-class Load_log_event;
 class Log_event_writer;
 class sp_rcontext;
 class sp_cache;
@@ -120,7 +128,10 @@ enum enum_slave_run_triggers_for_rbr { SLAVE_RUN_TRIGGERS_FOR_RBR_NO,
                                        SLAVE_RUN_TRIGGERS_FOR_RBR_LOGGING,
                                        SLAVE_RUN_TRIGGERS_FOR_RBR_ENFORCE};
 enum enum_slave_type_conversions { SLAVE_TYPE_CONVERSIONS_ALL_LOSSY,
-                                   SLAVE_TYPE_CONVERSIONS_ALL_NON_LOSSY};
+                                   SLAVE_TYPE_CONVERSIONS_ALL_NON_LOSSY,
+                                   SLAVE_TYPE_CONVERSIONS_ERROR_IF_MISSING_FIELD };
+enum read_only_options { READONLY_OFF, READONLY_ON, READONLY_NO_LOCK,
+                         READONLY_NO_LOCK_NO_ADMIN};
 
 /*
   COLUMNS_READ:       A column is goind to be read.
@@ -148,7 +159,9 @@ enum enum_binlog_row_image {
   /** Whenever possible, before and after image contain all columns except blobs. */
   BINLOG_ROW_IMAGE_NOBLOB= 1,
   /** All columns in both before and after image. */
-  BINLOG_ROW_IMAGE_FULL= 2
+  BINLOG_ROW_IMAGE_FULL= 2,
+  /** All columns in before image, but only updated columns in after image */
+  BINLOG_ROW_IMAGE_FULL_NODUP= 3
 };
 
 
@@ -193,13 +206,43 @@ enum enum_binlog_row_image {
 #define MODE_TIME_ROUND_FRACTIONAL      (1ULL << 34)
 /* The following modes are specific to MySQL */
 #define MODE_MYSQL80_TIME_TRUNCATE_FRACTIONAL (1ULL << 32)
+#define WAS_ORACLE                      (1ULL << 35)
+#define IS_OR_WAS_ORACLE                (MODE_ORACLE | WAS_ORACLE)
 
 
 /* Bits for different old style modes */
-#define OLD_MODE_NO_DUP_KEY_WARNINGS_WITH_IGNORE	(1 << 0)
-#define OLD_MODE_NO_PROGRESS_INFO			(1 << 1)
-#define OLD_MODE_ZERO_DATE_TIME_CAST                    (1 << 2)
-#define OLD_MODE_UTF8_IS_UTF8MB3      (1 << 3)
+#define OLD_MODE_NO_DUP_KEY_WARNINGS_WITH_IGNORE        (1 <<  0)
+#define OLD_MODE_NO_PROGRESS_INFO                       (1 <<  1)
+#define OLD_MODE_ZERO_DATE_TIME_CAST                    (1 <<  2)
+#define OLD_MODE_IGNORE_INDEX_ONLY_FOR_JOIN             (1 <<  3)
+#define OLD_MODE_COMPAT_5_1_CHECKSUM                    (1 <<  4)
+#define OLD_MODE_NO_NULL_COLLATION_IDS                  (1 <<  5)
+#define OLD_MODE_LOCK_ALTER_TABLE_COPY                  (1 <<  6)
+#define OLD_MODE_OLD_FLUSH_STATUS                       (1 <<  7)
+#define OLD_MODE_SESSION_USER_IS_USER                   (1 <<  8)
+#define OLD_MODE_2_DIGIT_YEAR                           (1 <<  9)
+#define OLD_MODE_X509_LENIENT_COMPARE                   (1 << 10)
+#define OLD_MODE_UTF8_IS_UTF8MB3                        (1 << 11)
+
+#define OLD_MODE_DEFAULT_VALUE 0
+
+void old_mode_deprecated_warnings(ulonglong v);
+
+
+/*
+  Bits for @@new_mode -> thd->variables.new_behaviour system variable
+  See sys_vars.cc /new_mode_all_names
+*/
+
+#define NEW_MODE_REORDER_EXPENSIVE_CONDS                            (1ULL << 0)
+#define NEW_MODE_MAX                                                1
+
+/* Definitions above that have transitioned from new behaviour to default */
+
+#define NOW_DEFAULT                                             -1
+
+#define TEST_NEW_MODE_FLAG(thd, flag) \
+  (flag == NOW_DEFAULT ? TRUE : thd->variables.new_behavior & flag)
 
 extern char internal_table_name[2];
 extern char empty_c_string[1];
@@ -217,6 +260,8 @@ extern "C" LEX_CSTRING *thd_current_db(MYSQL_THD thd);
 extern "C" int thd_current_status(MYSQL_THD thd);
 extern "C" enum enum_server_command thd_current_command(MYSQL_THD thd);
 extern "C" int thd_double_innodb_cardinality(MYSQL_THD thd);
+
+extern void mariadb_error_read_only();
 
 /**
   @class CSET_STRING
@@ -249,25 +294,37 @@ public:
 };
 
 
+template <typename T> class Slice
+{
+  T m_offset;
+  T m_count;
+public:
+  Slice(T offset, T count)
+   :m_offset(offset), m_count(count)
+  { }
+  T offset() const { return m_offset; }
+  T count() const { return m_count; }
+};
+
+
 class Recreate_info
 {
-  ha_rows m_records_copied;
-  ha_rows m_records_duplicate;
 public:
+  ha_rows copied;
+  ha_rows duplicate;
+  uchar tabledef_version[MY_UUID_SIZE];
+
   Recreate_info()
-   :m_records_copied(0),
-    m_records_duplicate(0)
-  { }
-  Recreate_info(ha_rows records_copied,
-                ha_rows records_duplicate)
-   :m_records_copied(records_copied),
-    m_records_duplicate(records_duplicate)
-  { }
-  ha_rows records_copied() const { return m_records_copied; }
-  ha_rows records_duplicate() const { return m_records_duplicate; }
+   :copied(0),
+    duplicate(0)
+  {
+    bzero(tabledef_version, sizeof(tabledef_version));
+  }
+  ha_rows records_copied() const { return copied; }
+  ha_rows records_duplicate() const { return duplicate; }
   ha_rows records_processed() const
   {
-    return m_records_copied + m_records_duplicate;
+    return copied + duplicate;
   }
 };
 
@@ -320,11 +377,11 @@ typedef struct st_copy_info {
 
 class Key_part_spec :public Sql_alloc {
 public:
-  Lex_ident field_name;
+  Lex_ident_column field_name;
   uint length;
-  bool generated;
+  bool generated, asc;
   Key_part_spec(const LEX_CSTRING *name, uint len, bool gen= false)
-    : field_name(*name), length(len), generated(gen)
+    : field_name(*name), length(len), generated(gen), asc(1)
   {}
   bool operator==(const Key_part_spec& other) const;
   /**
@@ -355,13 +412,15 @@ public:
 class Alter_drop :public Sql_alloc {
 public:
   enum drop_type { KEY, COLUMN, FOREIGN_KEY, CHECK_CONSTRAINT, PERIOD };
-  const char *name;
+  Lex_ident_column name;
   enum drop_type type;
   bool drop_if_exists;
-  Alter_drop(enum drop_type par_type,const char *par_name, bool par_exists)
+  Alter_drop(enum drop_type par_type,
+             const LEX_CSTRING &par_name,
+             bool par_exists)
     :name(par_name), type(par_type), drop_if_exists(par_exists)
   {
-    DBUG_ASSERT(par_name != NULL);
+    DBUG_ASSERT(par_name.str != NULL);
   }
   /**
     Used to make a clone of this object for ALTER/CREATE TABLE
@@ -406,8 +465,8 @@ public:
 class Alter_rename_key : public Sql_alloc
 {
 public:
-  LEX_CSTRING old_name;
-  LEX_CSTRING new_name;
+  const Lex_ident_column old_name;
+  const Lex_ident_column new_name;
   bool alter_if_exists;
 
   Alter_rename_key(LEX_CSTRING old_name_arg, LEX_CSTRING new_name_arg, bool exists)
@@ -423,13 +482,14 @@ public:
 class Alter_index_ignorability: public Sql_alloc
 {
 public:
-  Alter_index_ignorability(const char *name, bool is_ignored, bool if_exists) :
+  Alter_index_ignorability(const LEX_CSTRING &name,
+                           bool is_ignored, bool if_exists) :
     m_name(name), m_is_ignored(is_ignored), m_if_exists(if_exists)
   {
-    assert(name != NULL);
+    DBUG_ASSERT(name.str != NULL);
   }
 
-  const char *name() const { return m_name; }
+  const Lex_ident_column &name() const { return m_name; }
   bool if_exists() const { return m_if_exists; }
 
   /* The ignorability after the operation is performed. */
@@ -438,7 +498,7 @@ public:
     { return new (mem_root) Alter_index_ignorability(*this); }
 
 private:
-  const char *m_name;
+  const Lex_ident_column m_name;
   bool m_is_ignored;
   bool m_if_exists;
 };
@@ -446,19 +506,19 @@ private:
 
 class Key :public Sql_alloc, public DDL_options {
 public:
-  enum Keytype { PRIMARY, UNIQUE, MULTIPLE, FULLTEXT, SPATIAL, FOREIGN_KEY,
-                 IGNORE_KEY};
+  enum Keytype { PRIMARY, UNIQUE, MULTIPLE, FULLTEXT, SPATIAL, VECTOR,
+                 FOREIGN_KEY, IGNORE_KEY};
   enum Keytype type;
   KEY_CREATE_INFO key_create_info;
   List<Key_part_spec> columns;
-  LEX_CSTRING name;
+  Lex_ident_column name;
   engine_option_value *option_list;
   bool generated;
   bool invisible;
   bool without_overlaps;
   bool old;
   uint length;
-  Lex_ident period;
+  Lex_ident_column period;
 
   Key(enum Keytype type_par, const LEX_CSTRING *name_arg,
       ha_key_alg algorithm_arg, bool generated_arg, DDL_options_st ddl_options)
@@ -593,7 +653,8 @@ typedef enum enum_diag_condition_item_name
   DIAG_CURSOR_NAME= 9,
   DIAG_MESSAGE_TEXT= 10,
   DIAG_MYSQL_ERRNO= 11,
-  LAST_DIAG_SET_PROPERTY= DIAG_MYSQL_ERRNO
+  DIAG_ROW_NUMBER= 12,
+  LAST_DIAG_SET_PROPERTY= DIAG_ROW_NUMBER
 } Diag_condition_item_name;
 
 /**
@@ -694,16 +755,19 @@ typedef struct system_variables
   char* dynamic_variables_ptr;
   uint dynamic_variables_head;    /* largest valid variable offset */
   uint dynamic_variables_size;    /* how many bytes are in use */
-  
+
   ulonglong max_heap_table_size;
   ulonglong tmp_memory_table_size;
   ulonglong tmp_disk_table_size;
-  ulonglong long_query_time;
+  ulonglong log_slow_query_time;
+  ulonglong log_slow_always_query_time;
   ulonglong max_statement_time;
   ulonglong optimizer_switch;
   ulonglong optimizer_trace;
+  ulonglong optimizer_join_limit_pref_ratio;
   sql_mode_t sql_mode; ///< which non-standard SQL behaviour should be enabled
   sql_mode_t old_behavior; ///< which old SQL behaviour should be enabled
+  sql_mode_t new_behavior; ///< which new SQL behaviour should be enabled
   ulonglong option_bits; ///< OPTION_xxx constants, e.g. OPTION_PROFILING
   ulonglong join_buff_space_limit;
   ulonglong log_slow_filter; 
@@ -716,11 +780,8 @@ typedef struct system_variables
   ulonglong sortbuff_size;
   ulonglong default_regex_flags;
   ulonglong max_mem_used;
-  /*
-    A bitmap of OPTIMIZER_ADJ_* flags (defined in sql_priv.h).
-    See sys_vars.cc:adjust_secondary_key_cost for symbolic names.
-  */
-  ulonglong optimizer_adjust_secondary_key_costs;
+  ulonglong max_rowid_filter_size;
+  ulonglong create_temporary_table_binlog_formats;
 
   /**
      Place holders to store Multi-source variables in sys_var.cc during
@@ -728,12 +789,17 @@ typedef struct system_variables
   */
   ulonglong slave_skip_counter;
   ulonglong max_relay_log_size;
+  ulonglong max_tmp_space_usage;
+
+  double optimizer_where_cost, optimizer_scan_setup_cost;
+  double log_slow_query_time_double, max_statement_time_double;
+  double log_slow_always_query_time_double;
+  double sample_percentage;
 
   ha_rows select_limit;
   ha_rows max_join_size;
   ha_rows expensive_subquery_limit;
-  uint analyze_max_length;
-  ulong auto_increment_increment, auto_increment_offset;
+
 #ifdef WITH_WSREP
   /*
     Stored values of the auto_increment_increment and auto_increment_offset
@@ -742,11 +808,13 @@ typedef struct system_variables
     original values (which are set by the user) by calculated ones (which
     are based on the cluster size):
   */
+  ulonglong wsrep_gtid_seq_no;
   ulong saved_auto_increment_increment, saved_auto_increment_offset;
   ulong saved_lock_wait_timeout;
-  ulonglong wsrep_gtid_seq_no;
 #endif /* WITH_WSREP */
-  uint eq_range_index_dive_limit;
+
+  uint analyze_max_length;
+  ulong auto_increment_increment, auto_increment_offset;
   ulong column_compression_zlib_strategy;
   ulong lock_wait_timeout;
   ulong join_cache_level;
@@ -755,7 +823,6 @@ typedef struct system_variables
   ulong max_length_for_sort_data;
   ulong max_recursive_iterations;
   ulong max_sort_length;
-  ulong max_tmp_tables;
   ulong max_insert_delayed_threads;
   ulong min_examined_row_limit;
   ulong net_buffer_length;
@@ -764,7 +831,7 @@ typedef struct system_variables
   ulong net_retry_count;
   ulong net_wait_timeout;
   ulong net_write_timeout;
-  ulonglong optimizer_join_limit_pref_ratio;
+  ulong optimizer_extra_pruning_depth;
   ulong optimizer_prune_level;
   ulong optimizer_search_depth;
   ulong optimizer_selectivity_sampling_limit;
@@ -772,8 +839,8 @@ typedef struct system_variables
   ulong optimizer_max_sel_arg_weight;
   ulong optimizer_max_sel_args;
   ulong optimizer_trace_max_mem_size;
+  ulong optimizer_adjust_secondary_key_costs;
   ulong use_stat_tables;
-  double sample_percentage;
   ulong histogram_size;
   ulong histogram_type;
   ulong preload_buff_size;
@@ -793,6 +860,7 @@ typedef struct system_variables
   ulong trans_alloc_block_size;
   ulong trans_prealloc_size;
   ulong log_warnings;
+  ulong block_encryption_mode;
   ulong log_slow_max_warnings;
   /* Flags for slow log filtering */
   ulong log_slow_rate_limit; 
@@ -803,9 +871,16 @@ typedef struct system_variables
   ulong query_cache_type;
   ulong tx_isolation;
   ulong updatable_views_with_limit;
-  ulong alter_algorithm;
-  int max_user_connections;
+  ulong alter_algorithm_unused;
   ulong server_id;
+  ulong session_track_transaction_info;
+  ulong threadpool_priority;
+  ulong vers_alter_history;
+
+  /* deadlock detection */
+  ulong wt_timeout_short, wt_deadlock_search_depth_short;
+  ulong wt_timeout_long, wt_deadlock_search_depth_long;
+
   /**
     In slave thread we need to know in behalf of which
     thread the query is being run to replicate temp tables properly
@@ -815,10 +890,20 @@ typedef struct system_variables
      When replicating an event group with GTID, keep these values around so
      slave binlog can receive the same GTID as the original.
   */
-  uint32     gtid_domain_id;
   uint64     gtid_seq_no;
+  uint32     gtid_domain_id;
 
   uint group_concat_max_len;
+  uint eq_range_index_dive_limit;
+  uint idle_transaction_timeout;
+  uint idle_readonly_transaction_timeout;
+  uint idle_write_transaction_timeout;
+  uint column_compression_threshold;
+  uint column_compression_zlib_level;
+  uint in_subquery_conversion_threshold;
+  uint log_slow_max_query_length;
+  uint max_open_cursors;
+  int max_user_connections;
 
   /**
     Default transaction access mode. READ ONLY (true) or READ WRITE (false).
@@ -827,10 +912,8 @@ typedef struct system_variables
   my_bool low_priority_updates;
   my_bool query_cache_wlock_invalidate;
   my_bool keep_files_on_create;
-
-  my_bool old_mode;
+  my_bool drop_before_create_or_replace;
   my_bool old_passwords;
-  my_bool big_tables;
   my_bool only_standard_compliant_cte;
   my_bool query_cache_strip_comments;
   my_bool sql_log_slow;
@@ -838,7 +921,19 @@ typedef struct system_variables
   my_bool binlog_annotate_row_events;
   my_bool binlog_direct_non_trans_update;
   my_bool column_compression_zlib_wrap;
-
+  my_bool sysdate_is_now;
+  my_bool wsrep_on;
+  my_bool wsrep_dirty_reads;
+  my_bool pseudo_slave_mode;
+  my_bool session_track_schema;
+  my_bool session_track_state_change;
+#ifdef USER_VAR_TRACKING
+  my_bool session_track_user_variables;
+#endif // USER_VAR_TRACKING
+  my_bool tcp_nodelay;
+  my_bool optimizer_record_context;
+  /* Name of the user @variable that has the context we're replaying */
+  char *optimizer_replay_context;
   plugin_ref table_plugin;
   plugin_ref tmp_table_plugin;
   plugin_ref enforced_table_plugin;
@@ -864,47 +959,21 @@ typedef struct system_variables
   MY_LOCALE *lc_time_names;
 
   Time_zone *time_zone;
+  char *session_track_system_variables;
+  char *redirect_url;
 
-  my_bool sysdate_is_now;
-
-  /* deadlock detection */
-  ulong wt_timeout_short, wt_deadlock_search_depth_short;
-  ulong wt_timeout_long, wt_deadlock_search_depth_long;
-
-  my_bool wsrep_on;
-  my_bool wsrep_causal_reads;
-  uint    wsrep_sync_wait;
-  ulong   wsrep_retry_autocommit;
+  /* Some wsrep variables */
   ulonglong wsrep_trx_fragment_size;
+  ulong   wsrep_retry_autocommit;
   ulong   wsrep_trx_fragment_unit;
   ulong   wsrep_OSU_method;
-  my_bool wsrep_dirty_reads;
-  double long_query_time_double, max_statement_time_double;
-
-  my_bool pseudo_slave_mode;
-
-  char *session_track_system_variables;
-  ulong session_track_transaction_info;
-  my_bool session_track_schema;
-  my_bool session_track_state_change;
-#ifdef USER_VAR_TRACKING
-  my_bool session_track_user_variables;
-#endif // USER_VAR_TRACKING
-  my_bool tcp_nodelay;
-
-  ulong threadpool_priority;
-
-  uint idle_transaction_timeout;
-  uint idle_readonly_transaction_timeout;
-  uint idle_write_transaction_timeout;
-  uint column_compression_threshold;
-  uint column_compression_zlib_level;
-  uint in_subquery_conversion_threshold;
-
-  ulonglong max_rowid_filter_size;
+  uint    wsrep_sync_wait;
 
   vers_asof_timestamp_t vers_asof_timestamp;
-  ulong vers_alter_history;
+  my_bool binlog_alter_two_phase;
+
+  Charset_collation_map_st character_set_collations;
+  Sql_path path;
 } SV;
 
 /**
@@ -938,6 +1007,7 @@ typedef struct system_status_var
   ulong ha_read_first_count;
   ulong ha_read_last_count;
   ulong ha_read_key_count;
+  ulong ha_read_key_miss;
   ulong ha_read_next_count;
   ulong ha_read_prev_count;
   ulong ha_read_retry_count;
@@ -981,31 +1051,36 @@ typedef struct system_status_var
   ulong update_scan_count;
   ulong delete_scan_count;
   ulong executed_triggers;
+  ulong executed_functions;
   ulong long_query_count;
   ulong filesort_merge_passes_;
   ulong filesort_range_count_;
   ulong filesort_rows_;
   ulong filesort_scan_count_;
   ulong filesort_pq_sorts_;
+  ulong optimizer_join_prefixes_check_calls;
 
   /* Features used */
   ulong feature_custom_aggregate_functions; /* +1 when custom aggregate
                                             functions are used */
   ulong feature_dynamic_columns;    /* +1 when creating a dynamic column */
   ulong feature_fulltext;	    /* +1 when MATCH is used */
-  ulong feature_gis;                /* +1 opening a table with GIS features */
-  ulong feature_invisible_columns;     /* +1 opening a table with invisible column */
-  ulong feature_json;		    /* +1 when JSON function appears in the statement */
+  ulong feature_gis;                /* +1 opening table with GIS features */
+  ulong feature_invisible_columns;  /* +1 opening table with invisible column */
+  ulong feature_json;		    /* +1 when JSON function is used */
   ulong feature_locale;		    /* +1 when LOCALE is set */
   ulong feature_subquery;	    /* +1 when subqueries are used */
-  ulong feature_system_versioning;  /* +1 opening a table WITH SYSTEM VERSIONING */
+  ulong feature_system_versioning;  /* +1 opening table WITH SYSTEM VERSIONING */
   ulong feature_application_time_periods;
                                     /* +1 opening a table with application-time period */
-  ulong feature_insert_returning;  /* +1 when INSERT...RETURNING is used */
+  ulong feature_insert_returning;   /* +1 when INSERT...RETURNING is used */
   ulong feature_timezone;	    /* +1 when XPATH is used */
   ulong feature_trigger;	    /* +1 opening a table with triggers */
   ulong feature_xml;		    /* +1 when XPATH is used */
+  ulong feature_vector_index;       /* +1 when open table with vector index */
   ulong feature_window_functions;   /* +1 when window functions are used */
+  ulong feature_into_outfile;       /* +1 when INTO OUTFILE is used */
+  ulong feature_into_variable;      /* +1 when INTO VARIABLE is used */
 
   /* From MASTER_GTID_WAIT usage */
   ulong master_gtid_wait_timeouts;          /* Number of timeouts */
@@ -1041,15 +1116,23 @@ typedef struct system_status_var
   ulonglong table_open_cache_hits;
   ulonglong table_open_cache_misses;
   ulonglong table_open_cache_overflows;
+  ulonglong cpu_time, busy_time, query_time;
   double last_query_cost;
-  double cpu_time, busy_time;
   uint32 threads_running;
-  /* Don't initialize */
+
+  /* Memory used by internal temporary tables and on disk transaction cache */
+  ulonglong max_tmp_space_used;
   /* Memory used for thread local storage */
   int64 max_local_memory_used;
+  /*
+    Following variables are not cleared by FLUSH STATUS
+    Don't copy them back to THD after show status
+  */
+  ulonglong tmp_space_used;
   volatile int64 local_memory_used;
   /* Memory allocated for global usage */
   volatile int64 global_memory_used;
+  time_t flush_status_time;
 } STATUS_VAR;
 
 /*
@@ -1059,12 +1142,22 @@ typedef struct system_status_var
 */
 
 #define last_system_status_var questions
-#define last_cleared_system_status_var local_memory_used
+
+/* Parameters to set_status_var_init() */
+
+#define STATUS_OFFSET(A) offsetof(STATUS_VAR,A)
+/* Clear as part of flush */
+#define clear_for_flush_status           STATUS_OFFSET(tmp_space_used)
+/* Clear as part of a new connection and reuse connection */
+#define clear_for_new_connection         STATUS_OFFSET(max_tmp_space_used)
+/* Full initialization. Note that global_memory_used is updated early! */
+#define clear_for_server_start           STATUS_OFFSET(global_memory_used)
+#define last_restored_status_var         clear_for_flush_status
+
 
 /** Number of contiguous global status variables */
-constexpr int COUNT_GLOBAL_STATUS_VARS= int(offsetof(STATUS_VAR,
-                                                     last_system_status_var) /
-                                            sizeof(ulong)) + 1;
+constexpr int COUNT_GLOBAL_STATUS_VARS=
+  int(STATUS_OFFSET(last_system_status_var) /sizeof(ulong)) + 1;
 
 /*
   Global status variables
@@ -1104,33 +1197,6 @@ static inline void update_global_memory_status(int64 size)
   my_atomic_add64_explicit(ptr, size, MY_MEMORY_ORDER_RELAXED);
 }
 
-/**
-  Get collation by name, send error to client on failure.
-  @param name     Collation name
-  @param name_cs  Character set of the name string
-  @return
-  @retval         NULL on error
-  @retval         Pointter to CHARSET_INFO with the given name on success
-*/
-static inline CHARSET_INFO *
-mysqld_collation_get_by_name(const char *name, myf utf8_flag,
-                             CHARSET_INFO *name_cs= system_charset_info)
-{
-  CHARSET_INFO *cs;
-  MY_CHARSET_LOADER loader;
-  my_charset_loader_init_mysys(&loader);
-
-  if (!(cs= my_collation_get_by_name(&loader, name, MYF(utf8_flag))))
-  {
-    ErrConvString err(name, name_cs);
-    my_error(ER_UNKNOWN_COLLATION, MYF(0), err.ptr());
-    if (loader.error[0])
-      push_warning_printf(current_thd,
-                          Sql_condition::WARN_LEVEL_WARN,
-                          ER_UNKNOWN_COLLATION, "%s", loader.error);
-  }
-  return cs;
-}
 
 static inline bool is_supported_parser_charset(CHARSET_INFO *cs)
 {
@@ -1150,7 +1216,7 @@ public:
     Iterates registered threads.
 
     @param action      called for every element
-    @param argument    opque argument passed to action
+    @param argument    opaque argument passed to action
 
     @return
       @retval 0 iteration completed successfully
@@ -1177,7 +1243,7 @@ public:
   done before any other THD constructors and decrement - after any other THD
   destructors.
 
-  Destructor unblocks close_conneciton() if there are no more THD's left.
+  Destructor unblocks close_connection() if there are no more THD's left.
 */
 struct THD_count
 {
@@ -1189,6 +1255,9 @@ struct THD_count
 };
 
 #ifdef MYSQL_SERVER
+
+#include "select_result.h"
+#include "statement_rcontext.h"
 
 void free_tmp_table(THD *thd, TABLE *entry);
 
@@ -1214,7 +1283,7 @@ public:
   bool is_reprepared;
 #endif
   /*
-    The states relfects three diffrent life cycles for three
+    The state reflects three different life cycles for three
     different types of statements:
     Prepared statement: STMT_INITIALIZED -> STMT_PREPARED -> STMT_EXECUTED.
     Stored procedure:   STMT_INITIALIZED_FOR_SP -> STMT_EXECUTED.
@@ -1238,6 +1307,28 @@ public:
 
   enum_state state;
 
+  /*
+    Bit-ORed mask of Item::with_flag for *some* items in free_list.
+    The goal is to have the cumulated COMPLEX_DATA_TYPE flag.
+    So far only only some items can can COMPLEX_DATA_TYPE:
+      Item_param, Item_func, Item_sp_variable, Item_row
+    For other Item types this flag is not collected.
+  */
+  item_with_t with_flags_bit_or_for_complex_data_types;
+
+  bool with_complex_data_types() const
+  {
+    return (bool) (with_flags_bit_or_for_complex_data_types &
+                   item_with_t::COMPLEX_DATA_TYPE);
+  }
+
+  /*
+    Raise an error if free_list contains items with complex data types.
+      @param op - the operation name for the error message, e.g. "CREATE VIEW"
+      @return   - true if the error was raised, or false otherwise
+  */
+  bool check_free_list_no_complex_data_types(const char *op);
+
 public:
   /* We build without RTTI, so dynamic_cast can't be used. */
   enum Type
@@ -1246,7 +1337,8 @@ public:
   };
 
   Query_arena(MEM_ROOT *mem_root_arg, enum enum_state state_arg) :
-    free_list(0), mem_root(mem_root_arg), state(state_arg)
+    free_list(0), mem_root(mem_root_arg), state(state_arg),
+    with_flags_bit_or_for_complex_data_types(item_with_t::NONE)
   { INIT_ARENA_DBUG_INFO; }
   /*
     This constructor is used only when Query_arena is created as
@@ -1267,21 +1359,37 @@ public:
   inline bool is_conventional() const
   { return state == STMT_CONVENTIONAL_EXECUTION; }
 
-  inline void* alloc(size_t size) { return alloc_root(mem_root,size); }
-  inline void* calloc(size_t size)
+  template <typename T=char>
+  inline T* alloc(size_t size) const
   {
-    void *ptr;
-    if (likely((ptr=alloc_root(mem_root,size))))
-      bzero(ptr, size);
-    return ptr;
+    return (T*)alloc_root(mem_root, sizeof(T)*size);
   }
-  inline char *strdup(const char *str)
+
+  template <typename T=char>
+  inline T* calloc(size_t size) const
+  {
+    void* ptr= alloc_root(mem_root, sizeof(T)*size);
+    if (ptr)
+      bzero(ptr, sizeof(T)*size);
+    return (T*)ptr;
+  }
+  inline char *strdup(const char *str) const
   { return strdup_root(mem_root,str); }
-  inline char *strmake(const char *str, size_t size)
+  inline char *strmake(const char *str, size_t size) const
   { return strmake_root(mem_root,str,size); }
-  inline void *memdup(const void *str, size_t size)
+  inline LEX_CSTRING strcat(const LEX_CSTRING &a, const LEX_CSTRING &b) const
+  {
+    char *buf= alloc(a.length + b.length + 1);
+    if (unlikely(!buf))
+      return null_clex_str;
+    memcpy(buf, a.str, a.length);
+    memcpy(buf + a.length, b.str, b.length);
+    buf[a.length + b.length] = 0;
+    return {buf, a.length + b.length};
+  }
+  inline void *memdup(const void *str, size_t size) const
   { return memdup_root(mem_root,str,size); }
-  inline void *memdup_w_gap(const void *str, size_t size, size_t gap)
+  inline void *memdup_w_gap(const void *str, size_t size, size_t gap) const
   {
     void *ptr;
     if (likely((ptr= alloc_root(mem_root,size+gap))))
@@ -1289,7 +1397,214 @@ public:
     return ptr;
   }
 
+  /*
+    Methods to copy a string to the memory root
+    and return the value as a LEX_CSTRING.
+  */
+  LEX_STRING strmake_lex_string(const char *str, size_t length) const
+  {
+    char *tmp= strmake_root(mem_root, str, length);
+    if (!tmp)
+      return {0,0};
+    return {tmp, length};
+  }
+  LEX_CSTRING strmake_lex_cstring(const char *str, size_t length) const
+  {
+    return strmake_lex_string(str, length);
+  }
+  LEX_CSTRING strmake_lex_cstring(const LEX_CSTRING &from) const
+  {
+    return strmake_lex_cstring(from.str, from.length);
+  }
+  LEX_CUSTRING strmake_lex_custring(const LEX_CUSTRING &from) const
+  {
+    const void *tmp= memdup(from.str, from.length);
+    if (!tmp)
+      return {0,0};
+    return {(const uchar*)tmp, from.length};
+  }
+  LEX_CSTRING strmake_lex_cstring_trim_whitespace(const LEX_CSTRING &from,
+                                                  CHARSET_INFO *cs)
+  {
+    return strmake_lex_cstring(Lex_cstring(from).trim_whitespace(cs));
+  }
+
+  /*
+    Methods to copy a string to memory root,
+    write the result to the out parameter,
+    and return as a LEX_STRING/LEX_CSTRING pointer.
+  */
+  LEX_STRING *make_lex_string(LEX_STRING *lex_str, const char* str,
+                              size_t length) const
+  {
+    if (!(lex_str->str= strmake_root(mem_root, str, length)))
+    {
+      lex_str->length= 0;
+      return 0;
+    }
+    lex_str->length= length;
+    return lex_str;
+  }
+  LEX_CSTRING *make_lex_string(LEX_CSTRING *lex_str, const char* str,
+                               size_t length) const
+  {
+    if (!(lex_str->str= strmake_root(mem_root, str, length)))
+    {
+      lex_str->length= 0;
+      return 0;
+    }
+    lex_str->length= length;
+    return lex_str;
+  }
+
+  /*
+    Methods to copy a string value on memory root,
+    but also allocate on memory root LEX_CSTRING itself
+    and return a pointer to it.
+  */
+  LEX_CSTRING *make_clex_string(const char* str, size_t length) const
+  {
+    LEX_CSTRING *lex_str;
+    char *tmp;
+    if (unlikely(!(lex_str= (LEX_CSTRING *)alloc_root(mem_root,
+                                                      sizeof(LEX_CSTRING) +
+                                                      length+1))))
+      return 0;
+    tmp= (char*) (lex_str+1);
+    lex_str->str= tmp;
+    memcpy(tmp, str, length);
+    tmp[length]= 0;
+    lex_str->length= length;
+    return lex_str;
+  }
+  LEX_CSTRING *make_clex_string(const LEX_CSTRING from) const
+  {
+    return make_clex_string(from.str, from.length);
+  }
+
+  // Allocate LEX_STRING for character set conversion
+  bool alloc_lex_string(LEX_STRING *dst, size_t length) const
+  {
+    if (likely((dst->str= alloc(length))))
+      return false;
+    dst->length= 0;  // Safety
+    return true;     // EOM
+  }
+
+  // Remove double quotes:  aaa""bbb -> aaa"bbb
+  bool quote_unescape(LEX_CSTRING *dst, const LEX_CSTRING *src,
+                      char quote) const
+  {
+    const char *tmp= src->str;
+    const char *tmpend= src->str + src->length;
+    char *to;
+    if (!(dst->str= to= alloc(src->length + 1)))
+    {
+      dst->length= 0; // Safety
+      return true;
+    }
+    for ( ; tmp < tmpend; )
+    {
+      if ((*to++= *tmp++) == quote)
+        tmp++;                                  // Skip double quotes
+    }
+    *to= 0;                                     // End null for safety
+    dst->length= to - dst->str;
+    return false;
+  }
+
+  /*
+    Make a lower-cased copy of an identifier on mem_root.
+
+    @param src    - The original identifier (usually coming from the parser)
+    @return       - {NULL,0} in case of EOM, or a non-NULL LEX_STRING
+                    with the lower-cased identifier copy.
+  */
+  LEX_STRING make_ident_casedn(const LEX_CSTRING &src)
+  {
+    return lex_string_casedn_root(mem_root, &my_charset_utf8mb3_general_ci,
+                                  src.str, src.length);
+  }
+
+  /*
+    Make an exact copy or a lower-cased copy of an identifier on mem_root.
+
+    @param src    - The original identifier (usually coming from the parser)
+    @param casedn - If the name should be converted to lower case
+    @return       - {NULL,0} in case of EOM,
+                    or a non-NULL LEX_STRING with the identifier copy.
+  */
+  LEX_STRING make_ident_opt_casedn(const LEX_CSTRING &src, bool casedn)
+  {
+    return casedn ? make_ident_casedn(src) :
+                    lex_string_strmake_root(mem_root, src.str, src.length);
+  }
+
+  template <typename Lex_ident_XXX>
+  Lex_ident_XXX lex_ident_copy(const Lex_ident_XXX &src)
+  {
+    return Lex_ident_XXX(strmake_lex_cstring(src));
+  }
+
+  template <typename Lex_ident_XXX>
+  Lex_ident_XXX lex_ident_casedn(const Lex_ident_XXX &src)
+  {
+    return Lex_ident_XXX(make_ident_casedn(src));
+  }
+
+  /*
+    Convert a LEX_CSTRING to a valid database name:
+    - validated with Lex_ident_fs::check_db_name()
+    - optionally lower-cased
+    The lower-cased copy is created on Query_arena::mem_root, when needed.
+
+    @param name         - The name to normalize. Must not be {NULL,0}.
+    @param casedn       - If the name should be lower-cased.
+    @return             - {NULL,0} on EOM or a bad database name
+                          (with an errror is raised,
+                          or a good database name otherwise.
+  */
+  Lex_ident_db to_ident_db_opt_casedn_with_error(const LEX_CSTRING &name,
+                                                 bool casedn);
+
+  /*
+    Convert a LEX_CSTRING to a valid internal database name:
+    - validated with Lex_ident_db::check_name()
+    - optionally lower-cased when lower_case_table_names==1
+    The lower-cased copy is created on Query_arena::mem_root, when needed.
+
+    @param name         - The name to normalize. Must not be {NULL,0}.
+    @return             - {NULL,0} on EOM or a bad database name
+                          (with an errror is raised,
+                          or a good database name otherwise.
+  */
+  Lex_ident_db to_ident_db_internal_with_error(const LEX_CSTRING &name)
+  {
+    return to_ident_db_opt_casedn_with_error(name, lower_case_table_names == 1);
+  }
+
+  /*
+    Convert a LEX_CSTRING to a valid normalized database name:
+    - validated with Lex_ident_fs::check_db_name()
+    - optionally lower-cased when lower_case_table_names>0
+    The lower-cased copy is created on Query_arena::mem_root, when needed.
+
+    @param name         - The name to normalize. Must not be {NULL,0}.
+    @return             - {NULL,0} on EOM or a bad database name
+                          (with an errror is raised,
+                          or a good database name otherwise.
+  */
+  Lex_ident_db_normalized to_ident_db_normalized_with_error(
+                                                      const LEX_CSTRING &name)
+  {
+    Lex_ident_db tmp= to_ident_db_opt_casedn_with_error(name,
+                                                   lower_case_table_names > 0);
+    return Lex_ident_db_normalized(tmp);
+  }
+
   void set_query_arena(Query_arena *set);
+
+  void expr_event_handler_for_free_list(THD *thd, expr_event_t event);
 
   void free_items();
   /* Close the active state associated with execution of this statement */
@@ -1326,8 +1641,6 @@ public:
 };
 
 
-class Server_side_cursor;
-
 /*
   Struct to catch changes in column metadata that is sent to client. 
   in the "result set metadata". Used to support 
@@ -1358,6 +1671,170 @@ struct send_column_info_state
     checksum= 0;
   }
 };
+
+
+/* Bits in sql_command_flags */
+
+enum cf_flags_t : uint {
+  CF_CHANGES_DATA = 1U << 0,
+  CF_REPORT_PROGRESS = 1U << 1,
+  CF_STATUS_COMMAND = 1U << 2,
+  CF_SHOW_TABLE_COMMAND = 1U << 3,
+  CF_WRITE_LOGS_COMMAND = 1U << 4,
+
+/**
+  Must be set for SQL statements that may contain
+  Item expressions and/or use joins and tables.
+  Indicates that the parse tree of such statement may
+  contain rule-based optimizations that depend on metadata
+  (i.e. number of columns in a table), and consequently
+  that the statement must be re-prepared whenever
+  referenced metadata changes. Must not be set for
+  statements that themselves change metadata, e.g. RENAME,
+  ALTER and other DDL, since otherwise will trigger constant
+  reprepare. Consequently, complex item expressions and
+  joins are currently prohibited in these statements.
+*/
+  CF_REEXECUTION_FRAGILE = 1U << 5,
+/**
+  Implicitly commit before the SQL statement is executed.
+
+  Statements marked with this flag will cause any active
+  transaction to end (commit) before proceeding with the
+  command execution.
+
+  This flag should be set for statements that probably can't
+  be rolled back or that do not expect any previously metadata
+  locked tables.
+*/
+  CF_IMPLICIT_COMMIT_BEGIN = 1U << 6,
+/**
+  Implicitly commit after the SQL statement.
+
+  Statements marked with this flag are automatically committed
+  at the end of the statement.
+
+  This flag should be set for statements that will implicitly
+  open and take metadata locks on system tables that should not
+  be carried for the whole duration of a active transaction.
+*/
+  CF_IMPLICIT_COMMIT_END = 1U << 7,
+/**
+  CF_IMPLICT_COMMIT_BEGIN and CF_IMPLICIT_COMMIT_END are used
+  to ensure that the active transaction is implicitly committed
+  before and after every DDL statement and any statement that
+  modifies our currently non-transactional system tables.
+*/
+#define CF_AUTO_COMMIT_TRANS  (CF_IMPLICIT_COMMIT_BEGIN | CF_IMPLICIT_COMMIT_END)
+
+/**
+  Diagnostic statement.
+  Diagnostic statements:
+  - SHOW WARNING
+  - SHOW ERROR
+  - GET DIAGNOSTICS (WL#2111)
+  do not modify the diagnostics area during execution.
+*/
+  CF_DIAGNOSTIC_STMT = 1U << 8,
+
+/**
+  Identifies statements that may generate row events
+  and that may end up in the binary log.
+*/
+  CF_CAN_GENERATE_ROW_EVENTS = 1U << 9,
+
+/**
+  Identifies statements which may deal with temporary tables and for which
+  temporary tables should be pre-opened to simplify privilege checks.
+*/
+  CF_PREOPEN_TMP_TABLES = 1U << 10,
+
+/**
+  Identifies statements for which open handlers should be closed in the
+  beginning of the statement.
+*/
+  CF_HA_CLOSE = 1U << 11,
+
+/**
+  Identifies statements that can be explained with EXPLAIN.
+*/
+  CF_CAN_BE_EXPLAINED = 1U << 12,
+
+/** Identifies statements which may generate an optimizer trace */
+  CF_OPTIMIZER_TRACE = 1U << 14,
+
+/**
+   Identifies statements that should always be disallowed in
+   read only transactions.
+*/
+  CF_DISALLOW_IN_RO_TRANS = 1U << 15,
+
+/**
+  Statement that need the binlog format to be unchanged.
+*/
+  CF_FORCE_ORIGINAL_BINLOG_FORMAT = 1U << 16,
+
+/**
+  Statement that inserts new rows (INSERT, REPLACE, LOAD, ALTER TABLE)
+*/
+  CF_INSERTS_DATA = 1U << 17,
+
+/**
+  Statement that updates existing rows (UPDATE, multi-update)
+*/
+  CF_UPDATES_DATA = 1U << 18,
+
+/**
+  Not logged into slow log as "admin commands"
+*/
+  CF_ADMIN_COMMAND = 1U << 19,
+
+/**
+  SP Bulk execution safe
+*/
+  CF_PS_ARRAY_BINDING_SAFE = 1U << 20,
+/**
+  SP Bulk execution optimized
+*/
+  CF_PS_ARRAY_BINDING_OPTIMIZED = 1U << 21,
+/**
+  If command creates or drops a table
+*/
+  CF_SCHEMA_CHANGE = 1U << 22,
+/**
+  If command creates or drops a database
+*/
+  CF_DB_CHANGE = 1U << 23,
+/**
+  Statement that deletes existing rows (DELETE, DELETE_MULTI)
+*/
+  CF_DELETES_DATA = 1U << 24,
+
+#ifdef WITH_WSREP
+/**
+  DDL statement that may be subject to error filtering.
+*/
+  CF_WSREP_MAY_IGNORE_ERRORS = 1U << 25,
+/**
+   Basic DML statements that create writeset.
+*/
+  CF_WSREP_BASIC_DML = 1U << 26,
+#endif /* WITH_WSREP */
+
+};
+
+static inline constexpr cf_flags_t operator|(cf_flags_t a, cf_flags_t b)
+{
+  return static_cast<cf_flags_t>(static_cast<ulonglong>(a) |
+                                  static_cast<ulonglong>(b));
+}
+
+static inline cf_flags_t& operator|=(cf_flags_t &a, cf_flags_t b)
+{
+  return a= a | b;
+}
+
+extern cf_flags_t sql_command_flags[];
 
 
 /**
@@ -1439,6 +1916,10 @@ public:
   {
     set_query_inner(CSET_STRING());
   }
+  cf_flags_t sql_command_flags() const
+  {
+    return ::sql_command_flags[lex->sql_command];
+  }
   /**
     Name of the current (default) database.
 
@@ -1468,6 +1949,63 @@ public:
   void restore_backup_statement(Statement *stmt, Statement *backup);
   /* return class type */
   Type type() const override;
+
+private:
+  Dynamic_array<active_dml_stmt> m_running_stmts{PSI_INSTRUMENT_MEM};
+
+  /**
+    Stack of events of triggers being invoked on running a DML statement.
+    E.g. if there is a trigger BEFORE INSERT ON t1 that calls the statement
+    `DELETE FROM t2` and there is a BEFORE DELETE trigger for the table t2
+    that runs the statement `UPDATE t3` and there is a BEFORE UPDATE trigger
+    for the table t3 then at the moment when the statement `UPDATE t3 ...`
+    be invoked, the stack m_running_trgs would contain the following events:
+     top ->   TRG_EVENT_UPDATE
+              TRG_EVENT_DELETE
+     bottom ->TRG_EVENT_INSERT
+    }
+  */
+  Dynamic_array<trg_event_type> m_running_trgs{PSI_INSTRUMENT_MEM};
+
+public:
+  active_dml_stmt current_active_stmt();
+  bool push_active_stmt(active_dml_stmt new_active_stmt);
+  void pop_current_active_stmt();
+
+  trg_event_type current_trg_event();
+  bool push_current_trg_event(trg_event_type trg_event);
+  void pop_current_trg_event();
+};
+
+
+/**
+  This class is responsible for storing a kind of current DML statement
+  for further matching with type of statement represented by the clauses
+    INSERTING / UPDATING / DELETING.
+  On handling the statements INSERT / UPDATE / DELETE the corresponding type
+  of the statement specified by the enum active_dml_stmt is pushed on top of
+  the Statement's stack in constructor of the class Running_stmt_guard and
+  popped up on finishing execution of the statement by destructor of the class
+  Running_stmt_guard.
+  Every time when the one of the clauses INSERTING / UPDATING / DELETING
+  is evaluated, the last pushed type of DML statement matched with the type
+  representing by the clause INSERTING / UPDATING / DELETING.
+  @see Item_trigger_type_of_statement::val_bool()
+*/
+class Running_stmt_guard
+{
+  Statement *m_stmt;
+public:
+  Running_stmt_guard(Statement *stmt,
+                     active_dml_stmt new_active_stmt)
+  : m_stmt{stmt}
+  {
+    m_stmt->push_active_stmt(new_active_stmt);
+  }
+  ~Running_stmt_guard()
+  {
+    m_stmt->pop_current_active_stmt();
+  }
 };
 
 
@@ -1565,8 +2103,8 @@ public:
   char   *external_user;
   /* points to host if host is available, otherwise points to ip */
   const char *host_or_ip;
-  privilege_t master_access;            /* Global privileges from mysql.user */
-  privilege_t db_access;                /* Privileges for current db */
+  access_t master_access;            /* Global privileges from mysql.user */
+  access_t db_access;                /* Privileges for current db */
 
   bool password_expired;
 
@@ -1591,7 +2129,7 @@ public:
   void
   restore_security_context(THD *thd, Security_context *backup);
 #endif
-  bool user_matches(Security_context *);
+  bool priv_user_matches(const Security_context *) const;
   /**
     Check global access
     @param want_access The required privileges
@@ -1600,9 +2138,9 @@ public:
     @return True if the security context fulfills the access requirements.
   */
   bool check_access(const privilege_t want_access, bool match_any = false);
-  bool is_priv_user(const char *user, const char *host);
+  bool is_priv_user(const LEX_CSTRING &user, const LEX_CSTRING &host) const;
   bool is_user_defined() const
-    { return user && user != delayed_user && user != slave_user; };
+    { return user && user != delayed_user && user != slave_user && user != wsrep_user; };
 };
 
 
@@ -1660,6 +2198,10 @@ enum enum_locked_tables_mode
   LTM_NONE= 0,
   LTM_LOCK_TABLES,
   LTM_PRELOCKED,
+  /*
+     TODO: remove LTM_PRELOCKED_UNDER_LOCK_TABLES: it is never used apart from
+     LTM_LOCK_TABLES.
+  */
   LTM_PRELOCKED_UNDER_LOCK_TABLES,
   LTM_always_last
 };
@@ -1842,7 +2384,7 @@ public:
     *this= *state;
   }
 
-  void reset_open_tables_state(THD *thd)
+  void reset_open_tables_state()
   {
     open_tables= 0;
     temporary_tables= 0;
@@ -1889,7 +2431,8 @@ public:
 #define SUB_STMT_TRIGGER 1
 #define SUB_STMT_FUNCTION 2
 #define SUB_STMT_STAT_TABLES 4
-
+#define SUB_STMT_BEFORE_TRIGGER 8
+#define SUB_STMT_PS_SAFE_CONTEXT 16 // e.g. func used in assignment right hand
 
 class Sub_statement_state
 {
@@ -1904,8 +2447,10 @@ public:
   ulonglong tmp_tables_size;
   ulonglong client_capabilities;
   ulonglong cuted_fields, sent_row_count, examined_row_count;
+  ulonglong sent_row_count_for_statement, examined_row_count_for_statement;
   ulonglong affected_rows;
   ulonglong bytes_sent_old;
+  ulonglong max_tmp_space_used;
   ha_handler_stats handler_stats;
   ulong     tmp_tables_used;
   ulong     tmp_tables_disk_used;
@@ -1914,6 +2459,8 @@ public:
   uint in_sub_stmt;    /* 0,  SUB_STMT_TRIGGER or SUB_STMT_FUNCTION */
   bool enable_slow_log;
   bool last_insert_id_used;
+  bool in_stored_procedure;
+  bool do_union;
   enum enum_check_fields count_cuted_fields;
 };
 
@@ -1978,7 +2525,7 @@ public:
     - mask a warning/error and throw another one instead.
     When this method returns true, the sql condition is considered
     'handled', and will not be propagated to upper layers.
-    It is the responsability of the code installing an internal handler
+    It is the responsibility of the code installing an internal handler
     to then check for trapped conditions, and implement logic to recover
     from the anticipated conditions trapped during runtime.
 
@@ -2057,6 +2604,76 @@ public:
     return false;
   }
   Counting_error_handler() : errors(0) {}
+};
+
+
+extern "C" void my_message_sql(uint error, const char *str, myf MyFlags);
+
+/**
+  Error handler that captures and postpones errors.
+  Warnings and notes are passed through to the next handler.
+  Stored errors can be re-emitted later via emit_errors().
+*/
+
+class Postponed_error_handler : public Internal_error_handler
+{
+  struct Error_entry
+  {
+    uint sql_errno;
+    char message[MYSQL_ERRMSG_SIZE];
+    Error_entry *next;
+  };
+
+  Error_entry *m_first;
+  Error_entry *m_last;
+  MEM_ROOT *m_mem_root;
+
+public:
+  Postponed_error_handler(MEM_ROOT *mem_root)
+    : m_first(nullptr), m_last(nullptr), m_mem_root(mem_root)
+  {}
+
+  bool handle_condition(THD *thd,
+                        uint sql_errno,
+                        const char *sqlstate,
+                        Sql_condition::enum_warning_level *level,
+                        const char *msg,
+                        Sql_condition **cond_hdl) override
+  {
+    /* Only capture errors, let warnings and notes pass through */
+    if (*level != Sql_condition::WARN_LEVEL_ERROR)
+      return false;
+
+    Error_entry *entry= (Error_entry*) alloc_root(m_mem_root,
+                                                  sizeof(Error_entry));
+    if (!entry)
+      return false;  // Can't store, let error propagate
+
+    entry->sql_errno= sql_errno;
+    strmake(entry->message, msg, sizeof(entry->message) - 1);
+    entry->next= nullptr;
+
+    if (m_last)
+      m_last->next= entry;
+    else
+      m_first= entry;
+    m_last= entry;
+
+    return true;
+  }
+
+  bool has_errors() const { return m_first != nullptr; }
+
+  void emit_errors()
+  {
+    for (Error_entry *e= m_first; e; e= e->next)
+      my_message_sql(e->sql_errno, e->message, MYF(0));
+  }
+
+  void clear()
+  {
+    m_first= m_last= nullptr;
+  }
 };
 
 
@@ -2141,6 +2758,20 @@ struct Suppress_warnings_error_handler : public Internal_error_handler
 };
 
 
+class Suppress_warnings_and_notes_error_handler: public Internal_error_handler
+{
+public:
+  bool handle_condition(THD *,
+                        uint,
+                        const char *,
+                        Sql_condition::enum_warning_level *level,
+                        const char *,
+                        Sql_condition **) override
+  {
+    return *level != Sql_condition::WARN_LEVEL_ERROR;
+  }
+};
+
 
 /**
   Tables that were locked with LOCK TABLES statement.
@@ -2212,9 +2843,9 @@ public:
                                 size_t reopen_count);
   bool reopen_tables(THD *thd, bool need_reopen);
   bool restore_lock(THD *thd, TABLE_LIST *dst_table_list, TABLE *table,
-                    MYSQL_LOCK *lock);
+                    MYSQL_LOCK *lock, bool restore_lock);
   void add_back_last_deleted_lock(TABLE_LIST *dst_table_list);
-  void mark_table_for_reopen(THD *thd, TABLE *table);
+  void mark_table_for_reopen(TABLE *table);
 };
 
 
@@ -2464,16 +3095,16 @@ struct wait_for_commit
 
 class Sp_caches
 {
+protected:
+  ulong m_sp_cache_version;
 public:
   sp_cache *sp_proc_cache;
   sp_cache *sp_func_cache;
   sp_cache *sp_package_spec_cache;
   sp_cache *sp_package_body_cache;
   Sp_caches()
-   :sp_proc_cache(NULL),
-    sp_func_cache(NULL),
-    sp_package_spec_cache(NULL),
-    sp_package_body_cache(NULL)
+   :m_sp_cache_version(0), sp_proc_cache(NULL), sp_func_cache(NULL),
+    sp_package_spec_cache(NULL), sp_package_body_cache(NULL)
   { }
   ~Sp_caches()
   {
@@ -2483,19 +3114,22 @@ public:
     DBUG_ASSERT(sp_package_spec_cache == NULL);
     DBUG_ASSERT(sp_package_body_cache == NULL);
   }
-  void sp_caches_swap(Sp_caches &rhs)
-  {
-    swap_variables(sp_cache*, sp_proc_cache, rhs.sp_proc_cache);
-    swap_variables(sp_cache*, sp_func_cache, rhs.sp_func_cache);
-    swap_variables(sp_cache*, sp_package_spec_cache, rhs.sp_package_spec_cache);
-    swap_variables(sp_cache*, sp_package_body_cache, rhs.sp_package_body_cache);
-  }
   void sp_caches_clear();
   /**
     Clear content of sp related caches.
     Don't delete cache objects itself.
   */
   void sp_caches_empty();
+  ulong sp_cache_version() const
+  {
+    DBUG_ASSERT(m_sp_cache_version);
+    return m_sp_cache_version;
+  }
+  void set_sp_cache_version_if_needed(ulong version)
+  {
+    if (!m_sp_cache_version)
+      m_sp_cache_version= version;
+  }
 };
 
 
@@ -2597,7 +3231,10 @@ struct thd_async_state
 
   ~thd_async_state()
   {
-    wait_for_pending_ops();
+    mysql_mutex_lock(&m_mtx);
+    while (m_pending_ops)
+      mysql_cond_wait(&m_cond, &m_mtx);
+    mysql_mutex_unlock(&m_mtx);
     mysql_mutex_destroy(&m_mtx);
     mysql_cond_destroy(&m_cond);
   }
@@ -2703,7 +3340,6 @@ enum class THD_WHERE
 };
 
 
-class THD;
 const char *thd_where(THD *thd);
 
 
@@ -2714,6 +3350,7 @@ const char *thd_where(THD *thd);
 */
 
 class THD: public THD_count, /* this must be first */
+           public Sql_used,
            public Statement,
            /*
              This is to track items changed during execution of a prepared
@@ -2723,9 +3360,9 @@ class THD: public THD_count, /* this must be first */
              For conventional execution it's always empty.
            */
            public Item_change_list,
-           public MDL_context_owner,
            public Open_tables_state,
-           public Sp_caches
+           public Sp_caches,
+           public Statement_rcontext
 {
 private:
   inline bool is_stmt_prepare() const
@@ -2741,6 +3378,7 @@ private:
   { DBUG_ASSERT(0); return Statement::is_conventional(); }
 
 public:
+  bool is_setting_returning;
   MDL_context mdl_context;
 
   /* Used to execute base64 coded binlog events in MySQL server */
@@ -2756,7 +3394,7 @@ public:
   /* Used for BACKUP LOCK */
   MDL_ticket *mdl_backup_ticket, *mdl_backup_lock;
   /* Used to register that thread has a MDL_BACKUP_WAIT_COMMIT lock */
-  MDL_request *backup_commit_lock;
+  MDL_ticket *backup_commit_lock;
 
   void reset_for_next_command(bool do_clear_errors= 1);
 
@@ -2779,11 +3417,9 @@ public:
   */
   struct st_mysql_stmt *current_stmt;
 #endif
-#ifdef HAVE_QUERY_CACHE
   Query_cache_tls query_cache_tls;
-#endif
   NET	  net;				// client connection descriptor
-  /** Aditional network instrumentation for the server only. */
+  /** Additional network instrumentation for the server only. */
   NET_SERVER m_net_server_extension;
   scheduler_functions *scheduler;       // Scheduler for this connection
   Protocol *protocol;			// Current protocol
@@ -2791,7 +3427,7 @@ public:
   Protocol_binary protocol_binary;	// Binary protocol
   HASH    user_vars;			// hash for user variables
   String  packet;			// dynamic buffer for network I/O
-  String  convert_buffer;               // buffer for charset conversions
+  String  convert_buffer;		// buffer for charset conversions
   struct  my_rnd_struct rand;		// used for authentication
   struct  system_variables variables;	// Changeable local variables
   struct  system_status_var status_var; // Per thread statistic vars
@@ -2799,6 +3435,7 @@ public:
   struct  system_status_var *initial_status_var; /* used by show status */
   ha_handler_stats handler_stats;       // Handler statistics
   THR_LOCK_INFO lock_info;              // Locking info of this thread
+
   /**
     Protects THD data accessed from other threads:
     - thd->query and thd->query_length (used by SHOW ENGINE
@@ -2927,18 +3564,17 @@ public:
   /* Needed by MariaDB semi sync replication */
   Trans_binlog_info *semisync_info;
 
-#ifndef DBUG_OFF
-  /*
-    If Active_tranx is missing an entry for a transaction which is planning to
-    await an ACK, this ensures that the reason is because semi-sync was turned
-    off then on in-between the binlogging of the transaction, and before it had
-    started waiting for the ACK.
-  */
-  ulong expected_semi_sync_offs;
-#endif
-
   /* If this is a semisync slave connection. */
   bool semi_sync_slave;
+  /* Several threads may share this thd. Used with parallel repair */
+  bool shared_thd;
+  /*
+    Mark if query was logged as statement or to mark that there was no
+    changes in the table.  Used to check if tmp table changes are
+    properly logged.
+  */
+  bool tmp_table_binlog_handled;
+  bool in_binlog_commit;        /* Disable tmp file size check during commit */
   ulonglong client_capabilities;  /* What the client supports */
   ulong max_client_packet_length;
 
@@ -2949,7 +3585,7 @@ public:
     chapter 'Miscellaneous functions', for functions GET_LOCK, RELEASE_LOCK.
   */
   HASH ull_hash;
-  /* Hash of used seqeunces (for PREVIOUS value) */
+  /* Hash of used sequences (for PREVIOUS value) */
   HASH sequences;
 #ifdef DBUG_ASSERT_EXISTS
   uint dbug_sentry; // watch out for memory corruption
@@ -3002,6 +3638,67 @@ public:
 
   /* <> 0 if we are inside of trigger or stored function. */
   uint in_sub_stmt;
+
+  /*
+    Check if THD::in_sub_stmt indicates that we're in a "real" substatement.
+    A PS-safe function call is not considered as a real substatement - it
+    behaves more like a procedure call in terms of table locking and
+    transaction handling.
+
+    - Case 1a: in_sub_stmt==0
+      The current evaluation is at the top level.
+      We're not in a substatement. Return false.
+
+    - Case 1b: in_sub_stmt==0
+      The current evaluation is inside a stored procedure
+      and there are no stored functions or triggers in the call stack.
+      I.e. the call stack consists only of stored procedure calls.
+      We're not in a substatement. Return false.
+
+    - Case 2: in_sub_stmt==(SUB_STMT_FUNCTION | SUB_STMT_PS_SAFE_CONTEXT)
+      The current evaluation is inside a stored function f1() and the function
+      f1() is used in a safe context (e.g. in an assignment right hand).
+      We're not in a "real" substatement. Return false.
+
+    - Case 3: in_sub_stmt is something else
+      We're in a "real" substatement. Return true.
+  */
+  bool in_sub_stmt_ps_unsafe() const
+  {
+    return in_sub_stmt &&
+           (in_sub_stmt != (SUB_STMT_FUNCTION | SUB_STMT_PS_SAFE_CONTEXT));
+  }
+
+  /*
+    Reject a dynamic SQL statement (PREPARE, EXECUTE, DEALLOCATE PREPARE,
+    EXECUTE IMMEDIATE) which is executed in a "real" substatement, i.e. in
+    a trigger, or in a stored function called outside of a safe PS context.
+    See in_sub_stmt_ps_unsafe() above.
+
+    Note, the error message argument is hardcoded to "Dynamic SQL", so this
+    is not a general purpose substatement test. Call it only from the
+    dynamic SQL statements; use in_sub_stmt_ps_unsafe() elsewhere.
+
+    @retval true   the statement was rejected, an error was raised
+    @retval false  the statement can continue
+  */
+  bool error_if_in_sub_stmt_ps_unsafe() const
+  {
+    if (!in_sub_stmt_ps_unsafe())
+      return false;
+    raise_error_dynamic_sql_not_allowed();
+    return true;
+  }
+
+  /*
+    Check if the current statement is in the middle of something that a
+    nested prepared statement would destroy: a non-empty LEX::query_tables
+    (the whole list, not only the own tables), whose tables
+    Prepared_statement::prepare() would close, or a statement transaction,
+    which it assumes to be empty.
+  */
+  bool stmt_state_conflicts_with_ps() const;
+
   /* True when opt_userstat_running is set at start of query */
   bool userstat_running;
   /*
@@ -3031,6 +3728,7 @@ public:
     must be reset (all items be removed from it).
   */
   bool reset_sp_cache;
+  bool killed_for_exceeding_limit_rows_warning_given;
 
   /* container for handler's private per-connection data */
   Ha_data ha_data[MAX_HA];
@@ -3062,38 +3760,56 @@ public:
   */
   void binlog_start_trans_and_stmt();
   void binlog_set_stmt_begin();
-  int binlog_write_row(TABLE* table, bool is_transactional,
+  int binlog_write_row(TABLE* table, Event_log *bin_log,
+                       binlog_cache_data *cache_data, bool is_transactional,
                        const uchar *buf);
-  int binlog_delete_row(TABLE* table, bool is_transactional,
-                        const uchar *buf);
-  int binlog_update_row(TABLE* table, bool is_transactional,
+  int binlog_delete_row(TABLE* table,  Event_log *bin_log,
+                        binlog_cache_data *cache_data, bool is_transactional,
+                        enum_binlog_row_image row_image, const uchar *buf);
+  int binlog_update_row(TABLE* table, Event_log *bin_log,
+                        binlog_cache_data *cache_data, bool is_transactional,
+                        enum_binlog_row_image row_image,
                         const uchar *old_data, const uchar *new_data);
   bool prepare_handlers_for_update(uint flag);
-  bool binlog_write_annotated_row(Log_event_writer *writer);
+  bool binlog_write_annotated_row(bool use_trans_cache);
   void binlog_prepare_for_row_logging();
   bool binlog_write_table_maps();
-  bool binlog_write_table_map(TABLE *table, bool with_annotate);
-  static void binlog_prepare_row_images(TABLE* table);
+  uint count_tables_without_rollback();
 
   void set_server_id(uint32 sid) { variables.server_id = sid; }
 
   /*
     Member functions to handle pending event for row-level logging.
   */
-  template <class RowsEventT> Rows_log_event*
-    binlog_prepare_pending_rows_event(TABLE* table, uint32 serv_id,
-                                      size_t needed,
-                                      bool is_transactional,
-                                      RowsEventT* hint);
-  Rows_log_event* binlog_get_pending_rows_event(bool is_transactional) const;
-  void binlog_set_pending_rows_event(Rows_log_event* ev, bool is_transactional);
+  binlog_cache_mngr *binlog_get_cache_mngr() const;
   inline int binlog_flush_pending_rows_event(bool stmt_end)
   {
     return (binlog_flush_pending_rows_event(stmt_end, FALSE) || 
             binlog_flush_pending_rows_event(stmt_end, TRUE));
   }
   int binlog_flush_pending_rows_event(bool stmt_end, bool is_transactional);
-  int binlog_remove_pending_rows_event(bool clear_maps, bool is_transactional);
+  void binlog_remove_rows_events();
+  uint has_pending_row_events();
+  bool binlog_need_stmt_format(bool is_transactional) const
+  {
+    if (!log_current_statement())
+      return false;
+    binlog_cache_mngr *cache_mngr= binlog_get_cache_mngr();
+    if (!cache_mngr)
+      return true;
+    return !binlog_get_pending_rows_event(cache_mngr,
+                                          use_trans_cache(this,
+                                                          is_transactional));
+  }
+
+  bool binlog_for_noop_dml(bool transactional_table);
+
+  void binlog_truncate_tmp_files()
+  {
+    binlog_cache_mngr *cache_mngr= binlog_get_cache_mngr();
+    if (cache_mngr)
+      ::binlog_truncate_tmp_files(cache_mngr);
+  }
 
   /**
     Determine the binlog format of the current statement.
@@ -3107,6 +3823,33 @@ public:
     DBUG_ASSERT(current_stmt_binlog_format == BINLOG_FORMAT_STMT ||
                 current_stmt_binlog_format == BINLOG_FORMAT_ROW);
     return current_stmt_binlog_format == BINLOG_FORMAT_ROW;
+  }
+
+  int is_binlog_format_row() const
+  {
+    return variables.binlog_format == BINLOG_FORMAT_ROW;
+  }
+
+  /*
+    Should we binlog a CREATE TEMPORARY statement.
+
+    This should happen only if all of the following is true
+    - binlog format is either BINLOG_FORMAT_STMT or BINLOG_FORMAT_MIXED
+      and the corresponding bit is set in binlog_format_for_create_temporary.
+    - The server is not in readonly mode or this is a slave thread.
+      - Slave threads are not affected by readonly in this case.
+
+    Note that CREATE TEMPORARY is always logged in STATEMENT from as
+    temporary tables does not support ROW logging.
+
+    @result 1 CREATE should be logged
+    @result 0 CREATE should not be logged
+  */
+  bool binlog_create_tmp_table()
+  {
+    return (((1ULL << variables.binlog_format) &
+             variables.create_temporary_table_binlog_formats) &&
+            (!opt_readonly || slave_thread));
   }
   /**
     Determine if binlogging is disabled for this session
@@ -3150,14 +3893,19 @@ public:
     return m_binlog_filter_state;
   }
 
+  bool binlog_renamed_tmp_tables(TABLE_LIST *table_list);
+
   /**
     Checks if a user connection is read-only
   */
-  inline bool is_read_only_ctx()
+  inline bool check_read_only_with_error()
   {
-    return opt_readonly &&
-           !(security_ctx->master_access & PRIV_IGNORE_READ_ONLY) &&
-           !slave_thread;
+    if (likely(!opt_readonly) || slave_thread ||
+        ((security_ctx->master_access & PRIV_IGNORE_READ_ONLY) &&
+         opt_readonly != READONLY_NO_LOCK_NO_ADMIN))
+      return false;
+    mariadb_error_read_only();
+    return true;
   }
 
 private:
@@ -3191,6 +3939,11 @@ public:
   }
   bool binlog_table_should_be_logged(const LEX_CSTRING *db);
 
+  // Accessors and setters of two-phase loggable ALTER binlog properties
+  uchar get_binlog_flags_for_alter();
+  void   set_binlog_flags_for_alter(uchar);
+  uint64 get_binlog_start_alter_seq_no();
+  void   set_binlog_start_alter_seq_no(uint64);
 #endif /* MYSQL_CLIENT */
 
 public:
@@ -3205,12 +3958,21 @@ public:
     WT_THD wt;                          ///< for deadlock detection
     Rows_log_event *m_pending_rows_event;
 
-    struct st_trans_time : public timeval
+    struct st_trans_time : public my_timeval
     {
       void reset(THD *thd)
       {
         tv_sec= thd->query_start();
-        tv_usec= (long) thd->query_start_sec_part();
+
+        /*
+          The type of tv_usec depends on the system and on macOS
+          it is __darwin_suseconds_t.  Using decltype is system
+          agnostic because its result is whatever the underlying
+          type of tv_usec is.  This should be more portable than
+          assuming that the left hand side is (long) (the previous
+          cast value).
+         */
+        tv_usec= static_cast<decltype(tv_usec)>(thd->query_start_sec_part());
       }
     } start_time;
 
@@ -3407,6 +4169,17 @@ public:
     if (first_successful_insert_id_in_cur_stmt == 0)
       first_successful_insert_id_in_cur_stmt= id_arg;
   }
+  void set_last_insert_id_from_cur_stmt()
+  {
+    if (first_successful_insert_id_in_cur_stmt > 0)
+    {
+      /* set what LAST_INSERT_ID() will return */
+      first_successful_insert_id_in_prev_stmt=
+        first_successful_insert_id_in_cur_stmt;
+      first_successful_insert_id_in_cur_stmt= 0;
+      substitute_null_with_insert_id= TRUE;
+    }
+  }
   inline ulonglong read_first_successful_insert_id_in_prev_stmt(void)
   {
     if (!stmt_depends_on_first_successful_insert_id_in_prev_stmt)
@@ -3480,6 +4253,19 @@ public:
   {
     m_row_count_func= row_count_func;
   }
+
+  /*
+    Free all top level statement data (e.g. belonging to SYS_REFCURSORs)
+    and reinit it for a new top level statement.
+    It's called in the very end of the top level statement
+    (it's not called for individual stored routune statements).
+  */
+  void statement_rcontext_reinit()
+  {
+    Statement_rcontext::reinit(this);
+    with_flags_bit_or_for_complex_data_types= item_with_t::NONE;
+  }
+
   inline void set_affected_rows(longlong row_count_func)
   {
     /*
@@ -3491,12 +4277,13 @@ public:
 
   ha_rows    cuted_fields;
 
-private:
   /*
     number of rows we actually sent to the client, including "synthetic"
     rows in ROLLUP etc.
   */
   ha_rows    m_sent_row_count;
+  /* Number of rows for the total statement */
+  ha_rows    sent_row_count_for_statement;
 
   /**
     Number of rows read and/or evaluated for a statement. Used for
@@ -3509,8 +4296,9 @@ private:
     filesort() before reading it for e.g. update.
   */
   ha_rows    m_examined_row_count;
+  /* Number of rows for the top level query */
+  ha_rows    examined_row_count_for_statement;
 
-public:
   ha_rows get_sent_row_count() const
   { return m_sent_row_count; }
 
@@ -3525,10 +4313,25 @@ public:
   { return affected_rows; }
 
   void set_sent_row_count(ha_rows count);
-  void set_examined_row_count(ha_rows count);
 
-  void inc_sent_row_count(ha_rows count);
-  void inc_examined_row_count(ha_rows count);
+  inline void inc_sent_row_count(ha_rows count)
+  {
+    m_sent_row_count+= count;
+    sent_row_count_for_statement+= count;
+    MYSQL_SET_STATEMENT_ROWS_SENT(m_statement_psi, m_sent_row_count);
+  }
+  inline void inc_examined_row_count_fast(ha_rows count= 1)
+  {
+    m_examined_row_count+= count;
+    examined_row_count_for_statement+= count;
+  }
+  inline void inc_examined_row_count(ha_rows count= 1)
+  {
+    inc_examined_row_count_fast();
+    MYSQL_SET_STATEMENT_ROWS_EXAMINED(m_statement_psi, m_examined_row_count);
+  }
+
+  void ps_report_examined_row_count();
 
   void inc_status_created_tmp_disk_tables();
   void inc_status_created_tmp_files();
@@ -3555,10 +4358,11 @@ public:
     Check if the number of rows accessed by a statement exceeded
     LIMIT ROWS EXAMINED. If so, signal the query engine to stop execution.
   */
-  void check_limit_rows_examined()
+  void killed_for_exceeding_limit_rows();
+  inline void check_limit_rows_examined()
   {
     if (++accessed_rows_and_keys > lex->limit_rows_examined_cnt)
-      set_killed(ABORT_QUERY);
+      killed_for_exceeding_limit_rows();
   }
 
   USER_CONN *user_connect;
@@ -3606,7 +4410,7 @@ public:
     update auto-updatable fields (like auto_increment and timestamp).
   */
   query_id_t query_id;
-  privilege_t col_access;
+  access_t col_access{NO_ACL};
 
   /* Statement id is thread-wide. This counter is used to generate ids */
   ulong      statement_id_counter;
@@ -3620,6 +4424,7 @@ public:
   ulonglong  tmp_tables_size;
   ulonglong  bytes_sent_old;
   ulonglong  affected_rows;                     /* Number of changed rows */
+  ulonglong  max_tmp_space_used= 0;
 
   Opt_trace_context opt_trace;
   pthread_t  real_id;                           /* For debugging */
@@ -3635,15 +4440,15 @@ public:
   /*
     Current or next transaction isolation level.
     When a connection is established, the value is taken from
-    @@session.tx_isolation (default transaction isolation for
-    the session), which is in turn taken from @@global.tx_isolation
-    (the global value).
+    @@session.transaction_isolation (default transaction isolation
+    for the session), which is in turn taken from
+    @@global.transaction_isolation (the global value).
     If there is no transaction started, this variable
     holds the value of the next transaction's isolation level.
     When a transaction starts, the value stored in this variable
     becomes "actual".
     At transaction commit or rollback, we assign this variable
-    again from @@session.tx_isolation.
+    again from @@session.transaction_isolation.
     The only statement that can otherwise change the value
     of this variable is SET TRANSACTION ISOLATION LEVEL.
     Its purpose is to effect the isolation level of the next
@@ -3653,13 +4458,13 @@ public:
     transaction, this assignment (naturally) only affects the
     upcoming transaction.
     At the end of the current active transaction the value is
-    be reset again from @@session.tx_isolation, as described
+    be reset again from @@session.transaction_isolation, as described
     above.
   */
   enum_tx_isolation tx_isolation;
   /*
     Current or next transaction access mode.
-    See comment above regarding tx_isolation.
+    See comment above regarding transaction_isolation.
   */
   bool              tx_read_only;
   enum_check_fields count_cuted_fields;
@@ -3710,10 +4515,9 @@ public:
 
   /*
     If this is a slave, the name of the connection stored here.
-    This is used for taging error messages in the log files.
+    This is used for tagging error messages in the log files.
   */
   LEX_CSTRING connection_name;
-  char       default_master_connection_buff[MAX_CONNECTION_NAME+1];
   uint8      password; /* 0, 1 or 2 */
   uint8      failed_com_change_user;
   bool       slave_thread;
@@ -3745,15 +4549,11 @@ public:
     Reset to FALSE when we leave the sub-statement mode.
   */
   bool       is_fatal_sub_stmt_error;
-  bool	     rand_used, time_zone_used;
-  bool       query_start_sec_part_used;
   /* for IS NULL => = last_insert_id() fix in remove_eq_conds() */
   bool       substitute_null_with_insert_id;
   bool	     in_lock_tables;
   bool       bootstrap, cleanup_done, free_connection_done;
 
-  /**  is set if some thread specific value(s) used in a statement. */
-  bool       thread_specific_used;
   /**  
     is set if a statement accesses a temporary table created through
     CREATE TEMPORARY TABLE. 
@@ -3768,8 +4568,10 @@ public:
   /* set during loop of derived table processing */
   bool       derived_tables_processing;
   bool       tablespace_op;	/* This is TRUE in DISCARD/IMPORT TABLESPACE */
-  /* True if we have to log the current statement */
-  bool	     log_current_statement;
+  bool       log_current_statement() const
+  {
+    return variables.option_bits & OPTION_BINLOG_THIS_STMT;
+  }
   /**
     True if a slave error. Causes the slave to stop. Not the same
     as the statement execution error (is_error()), since
@@ -3799,9 +4601,12 @@ public:
     execution stack when the event turns out to be ignored.
   */
   int	     slave_expected_error;
-  enum_sql_command last_sql_command;  // Last sql_command exceuted in mysql_execute_command()
+  enum_sql_command last_sql_command;  // Last sql_command executed in mysql_execute_command()
 
   sp_rcontext *spcont;		// SP runtime context
+
+  sp_rcontext *get_rcontext(const sp_rcontext_addr &addr);
+  Item_field *get_variable(const sp_rcontext_addr &addr);
 
   /** number of name_const() substitutions, see sp_head.cc:subst_spvars() */
   uint       query_name_consts;
@@ -3869,6 +4674,19 @@ public:
 
   Locked_tables_list locked_tables_list;
 
+  /*
+    If non-NULL, used to record all the "context" (i.e. environment data) that
+    the optimizer sees. The idea is to save the context and then re-create it
+    somewhere else.
+  */
+  Optimizer_context_recorder *opt_ctx_recorder= NULL;
+
+  /* Optimizer Context we are replaying */
+  Optimizer_context_replay *opt_ctx_replay= NULL;
+
+  /* Previously captured context, available through I_S.OPTIMIZER_CONTEXT */
+  Optimizer_context_capture *captured_opt_ctx= NULL;
+
 #ifdef WITH_PARTITION_STORAGE_ENGINE
   partition_info *work_part_info;
 #endif
@@ -3919,6 +4737,7 @@ public:
   void free_connection();
   void reset_for_reuse();
   void store_globals();
+  void set_thread_stack(void **stack_end= NULL);
   void reset_stack()
   {
     thread_stack= 0;
@@ -3943,12 +4762,16 @@ public:
   }
   void close_active_vio();
 #endif
-  void awake_no_mutex(killed_state state_to_set);
-  void awake(killed_state state_to_set)
+  void awake_no_mutex(killed_state state_to_set,
+                       int killed_errno_arg= 0,
+                       const char *killed_err_msg_arg= 0);
+  void awake(killed_state state_to_set,
+             int killed_errno_arg= 0,
+             const char *killed_err_msg_arg= 0)
   {
     mysql_mutex_lock(&LOCK_thd_kill);
     mysql_mutex_lock(&LOCK_thd_data);
-    awake_no_mutex(state_to_set);
+    awake_no_mutex(state_to_set, killed_errno_arg, killed_err_msg_arg);
     mysql_mutex_unlock(&LOCK_thd_data);
     mysql_mutex_unlock(&LOCK_thd_kill);
   }
@@ -3991,7 +4814,7 @@ public:
   enter_cond(mysql_cond_t *cond, mysql_mutex_t* mutex,
              const PSI_stage_info *stage, PSI_stage_info *old_stage,
              const char *src_function, const char *src_file,
-             int src_line) override
+             int src_line)
   {
     mysql_mutex_assert_owner(mutex);
     mysys_var->current_mutex = mutex;
@@ -4003,7 +4826,7 @@ public:
   }
   inline void exit_cond(const PSI_stage_info *stage,
                         const char *src_function, const char *src_file,
-                        int src_line) override
+                        int src_line)
   {
     /*
       Putting the mutex unlock in thd->exit_cond() ensures that
@@ -4020,8 +4843,7 @@ public:
     mysql_mutex_unlock(&mysys_var->mutex);
     return;
   }
-  int is_killed() override { return killed; }
-  THD* get_thd() override { return this; }
+  int is_killed() { return killed; }
 
   /**
     A callback to the server internals that is used to address
@@ -4038,7 +4860,7 @@ public:
     @note This function does not wait for the thread to give away its
           locks. Waiting is done outside for all threads at once.
 
-    @param ctx_in_use           The MDL context owner (thread) to wake up.
+    @param in_use               The THD to wake up.
     @param needs_thr_lock_abort Indicates that to wake up thread
                                 this call needs to abort its waiting
                                 on table-level lock.
@@ -4046,10 +4868,9 @@ public:
     @retval  TRUE  if the thread was woken up
     @retval  FALSE otherwise.
    */
-  bool notify_shared_lock(MDL_context_owner *ctx_in_use,
-                          bool needs_thr_lock_abort) override;
-
-  // End implementation of MDL_context_owner interface.
+  bool notify_shared_lock(THD *in_use,
+                          bool needs_thr_lock_abort,
+                          bool needs_non_slave_abort);
 
   inline bool is_strict_mode() const
   {
@@ -4065,12 +4886,22 @@ public:
                          ulong sec_part, date_mode_t fuzzydate);
   inline my_time_t query_start() { return start_time; }
   inline ulong query_start_sec_part()
-  { query_start_sec_part_used=1; return start_time_sec_part; }
+  { used|= QUERY_START_SEC_PART_USED; return start_time_sec_part; }
   MYSQL_TIME query_start_TIME();
   time_round_mode_t temporal_round_mode() const
   {
     return variables.sql_mode & MODE_TIME_ROUND_FRACTIONAL ?
            TIME_FRAC_ROUND : TIME_FRAC_TRUNCATE;
+  }
+  /*
+    Default allowed max ram usage for creating internal buffers, for
+    TREE, Unique, distinct handling etc.
+  */
+  inline size_t ram_limitation()
+  {
+    return MY_MAX(8192-MALLOC_OVERHEAD,
+                  (size_t)MY_MIN(variables.tmp_memory_table_size,
+                                 variables.max_heap_table_size));
   }
 
 private:
@@ -4106,7 +4937,7 @@ private:
   }
 
 public:
-  timeval transaction_time()
+  my_timeval transaction_time()
   {
     if (!in_multi_stmt_transaction_mode())
       transaction->start_time.reset(this);
@@ -4182,6 +5013,8 @@ public:
     utime_after_query= current_utime();
   }
 
+  Timeval_null safe_timeval_replacement_for_nonzero_datetime(const Datetime &);
+
   /**
    Update server status after execution of a top level statement.
    Currently only checks if a query was slow, and assigns
@@ -4192,8 +5025,13 @@ public:
   void update_server_status()
   {
     set_time_for_next_stage();
-    if (utime_after_query >= utime_after_lock + variables.long_query_time)
+    if (utime_after_query >= utime_after_lock + variables.log_slow_query_time)
       server_status|= SERVER_QUERY_WAS_SLOW;
+  }
+  /* True if query took longer than log_slow_always_query_time */
+  bool log_slow_always_query_time()
+  {
+    return (utime_after_query >= utime_after_lock + variables.log_slow_always_query_time);
   }
   inline ulonglong found_rows(void)
   {
@@ -4285,104 +5123,23 @@ public:
   {
     return !stmt_arena->is_stmt_prepare();
   }
-  inline void* trans_alloc(size_t size)
+  inline void* trans_alloc(size_t size) const
   {
     return alloc_root(&transaction->mem_root,size);
   }
-
-  LEX_CSTRING strmake_lex_cstring(const char *str, size_t length)
-  {
-    const char *tmp= strmake_root(mem_root, str, length);
-    if (!tmp)
-      return {0,0};
-    return {tmp, length};
-  }
-  LEX_CSTRING strmake_lex_cstring(const LEX_CSTRING &from)
-  {
-    return strmake_lex_cstring(from.str, from.length);
-  }
   LEX_CSTRING strmake_lex_cstring_trim_whitespace(const LEX_CSTRING &from)
   {
-    return strmake_lex_cstring(Lex_cstring(from).trim_whitespace(charset()));
-  }
-
-  LEX_STRING *make_lex_string(LEX_STRING *lex_str, const char* str, size_t length)
-  {
-    if (!(lex_str->str= strmake_root(mem_root, str, length)))
-    {
-      lex_str->length= 0;
-      return 0;
-    }
-    lex_str->length= length;
-    return lex_str;
-  }
-  LEX_CSTRING *make_lex_string(LEX_CSTRING *lex_str, const char* str, size_t length)
-  {
-    if (!(lex_str->str= strmake_root(mem_root, str, length)))
-    {
-      lex_str->length= 0;
-      return 0;
-    }
-    lex_str->length= length;
-    return lex_str;
-  }
-  // Remove double quotes:  aaa""bbb -> aaa"bbb
-  bool quote_unescape(LEX_CSTRING *dst, const LEX_CSTRING *src, char quote)
-  {
-    const char *tmp= src->str;
-    const char *tmpend= src->str + src->length;
-    char *to;
-    if (!(dst->str= to= (char *) alloc(src->length + 1)))
-    {
-      dst->length= 0; // Safety
-      return true;
-    }
-    for ( ; tmp < tmpend; )
-    {
-      if ((*to++= *tmp++) == quote)
-        tmp++;                                  // Skip double quotes
-    }
-    *to= 0;                                     // End null for safety
-    dst->length= to - dst->str;
-    return false;
-  }
-
-  LEX_CSTRING *make_clex_string(const char* str, size_t length)
-  {
-    LEX_CSTRING *lex_str;
-    char *tmp;
-    if (unlikely(!(lex_str= (LEX_CSTRING *)alloc_root(mem_root,
-                                                      sizeof(LEX_CSTRING) +
-                                                      length+1))))
-      return 0;
-    tmp= (char*) (lex_str+1);
-    lex_str->str= tmp;
-    memcpy(tmp, str, length);
-    tmp[length]= 0;
-    lex_str->length= length;
-    return lex_str;
-  }
-  LEX_CSTRING *make_clex_string(const LEX_CSTRING from)
-  {
-    return make_clex_string(from.str, from.length);
-  }
-
-  // Allocate LEX_STRING for character set conversion
-  bool alloc_lex_string(LEX_STRING *dst, size_t length)
-  {
-    if (likely((dst->str= (char*) alloc(length))))
-      return false;
-    dst->length= 0;  // Safety
-    return true;     // EOM
+    return Query_arena::strmake_lex_cstring_trim_whitespace(from, charset());
   }
   bool convert_string(LEX_STRING *to, CHARSET_INFO *to_cs,
 		      const char *from, size_t from_length,
-		      CHARSET_INFO *from_cs);
+		      CHARSET_INFO *from_cs) const;
   bool reinterpret_string_from_binary(LEX_CSTRING *to, CHARSET_INFO *to_cs,
-                                      const char *from, size_t from_length);
+                                      const char *from, size_t from_length)
+                                      const;
   bool convert_string(LEX_CSTRING *to, CHARSET_INFO *to_cs,
                       const char *from, size_t from_length,
-                      CHARSET_INFO *from_cs)
+                      CHARSET_INFO *from_cs) const
   {
     LEX_STRING tmp;
     bool rc= convert_string(&tmp, to_cs, from, from_length, from_cs);
@@ -4392,7 +5149,7 @@ public:
   }
   bool convert_string(LEX_CSTRING *to, CHARSET_INFO *tocs,
                       const LEX_CSTRING *from, CHARSET_INFO *fromcs,
-                      bool simple_copy_is_possible)
+                      bool simple_copy_is_possible) const
   {
     if (!simple_copy_is_possible)
       return unlikely(convert_string(to, tocs, from->str, from->length, fromcs));
@@ -4408,7 +5165,7 @@ public:
   */
   bool convert_fix(CHARSET_INFO *dstcs, LEX_STRING *dst,
                    CHARSET_INFO *srccs, const char *src, size_t src_length,
-                   String_copier *status);
+                   String_copier *status) const;
 
   /*
     Same as above, but additionally sends ER_INVALID_CHARACTER_STRING
@@ -4416,7 +5173,7 @@ public:
   */
   bool convert_with_error(CHARSET_INFO *dstcs, LEX_STRING *dst,
                           CHARSET_INFO *srccs,
-                          const char *src, size_t src_length);
+                          const char *src, size_t src_length) const;
   /*
     If either "dstcs" or "srccs" is &my_charset_bin,
     then performs native copying using copy_fix().
@@ -4424,16 +5181,18 @@ public:
   */
   bool copy_fix(CHARSET_INFO *dstcs, LEX_STRING *dst,
                 CHARSET_INFO *srccs, const char *src, size_t src_length,
-                String_copier *status);
+                String_copier *status) const;
 
   /*
     Same as above, but additionally sends ER_INVALID_CHARACTER_STRING
     in case of bad byte sequences or Unicode conversion problems.
   */
   bool copy_with_error(CHARSET_INFO *dstcs, LEX_STRING *dst,
-                       CHARSET_INFO *srccs, const char *src, size_t src_length);
+                       CHARSET_INFO *srccs, const char *src, size_t src_length)
+                       const;
 
-  bool convert_string(String *s, CHARSET_INFO *from_cs, CHARSET_INFO *to_cs);
+  bool convert_string(String *s, CHARSET_INFO *from_cs,
+                      CHARSET_INFO *to_cs);
 
   /*
     Check if the string is wellformed, raise an error if not wellformed.
@@ -4444,7 +5203,8 @@ public:
                                        size_t length,
                                        CHARSET_INFO *cs) const;
 
-  bool to_ident_sys_alloc(Lex_ident_sys_st *to, const Lex_ident_cli_st *from);
+  bool to_ident_sys_alloc(Lex_ident_sys_st *to,
+                          const Lex_ident_cli_st *from) const;
 
   /*
     Create a string literal with optional client->connection conversion.
@@ -4454,7 +5214,8 @@ public:
   */
   Item_basic_constant *make_string_literal(const char *str, size_t length,
                                            my_repertoire_t repertoire);
-  Item_basic_constant *make_string_literal(const Lex_string_with_metadata_st &str)
+  Item_basic_constant *
+  make_string_literal(const Lex_string_with_metadata_st &str)
   {
     my_repertoire_t repertoire= str.repertoire(variables.character_set_client);
     return make_string_literal(str.str, str.length, repertoire);
@@ -4570,6 +5331,14 @@ public:
   const Diagnostics_area *get_stmt_da() const
   { return m_stmt_da; }
 
+  /*
+    Bulk operation sums affected rows and warnings of all executions in
+    the diagnostics area, so statements of triggers and stored functions
+    called by it must not set the status
+  */
+  bool in_bulk_sub_stmt() const
+  { return in_sub_stmt && m_stmt_da->is_bulk_op(); }
+
   /// Sets Diagnostics-area for the current statement.
   void set_stmt_da(Diagnostics_area *da)
   { m_stmt_da= da; }
@@ -4669,7 +5438,7 @@ public:
 
   /*
     Mark thread to be killed, with optional error number and string.
-    string is not released, so it has to be allocted on thd mem_root
+    string is not released, so it has to be allocated on thd mem_root
     or be a global string
 
     Ensure that we don't replace a kill with a lesser one. For example
@@ -4725,13 +5494,15 @@ public:
       mysys_var->abort= 0;
     }
   }
-  inline void send_kill_message()
+  /* Return true if the kill has an error and it was raised */
+  inline bool send_kill_message()
   {
     mysql_mutex_lock(&LOCK_thd_kill);
     int err= killed_errno();
     if (err)
       my_message(err, killed_err ? killed_err->msg : ER_THD(this, err), MYF(0));
     mysql_mutex_unlock(&LOCK_thd_kill);
+    return err != 0;
   }
   /* return TRUE if we will abort query if we make a warning now */
   inline bool really_abort_on_warning()
@@ -4740,13 +5511,13 @@ public:
             (!transaction->stmt.modified_non_trans_table ||
              (variables.sql_mode & MODE_STRICT_ALL_TABLES)));
   }
-  void set_status_var_init();
+  void set_status_var_init(ulong offset);
   void reset_n_backup_open_tables_state(Open_tables_backup *backup);
   void restore_backup_open_tables_state(Open_tables_backup *backup);
   void reset_sub_statement_state(Sub_statement_state *backup, uint new_state);
   void restore_sub_statement_state(Sub_statement_state *backup);
   void store_slow_query_state(Sub_statement_state *backup);
-  void reset_slow_query_state();
+  void reset_slow_query_state(Sub_statement_state *backup);
   void add_slow_query_state(Sub_statement_state *backup);
   void set_n_backup_active_arena(Query_arena *set, Query_arena *backup);
   void restore_active_arena(Query_arena *set, Query_arena *backup);
@@ -4800,7 +5571,8 @@ public:
       tests fail and so force them to propagate the
       lex->binlog_row_based_if_mixed upwards to the caller.
     */
-    if ((wsrep_binlog_format(variables.binlog_format) == BINLOG_FORMAT_MIXED) && (in_sub_stmt == 0))
+    if ((wsrep_binlog_format(variables.binlog_format) == BINLOG_FORMAT_MIXED) &&
+        !in_sub_stmt_ps_unsafe())
       set_current_stmt_binlog_format_row();
 
     DBUG_VOID_RETURN;
@@ -4835,21 +5607,6 @@ public:
   inline void reset_current_stmt_binlog_format_row()
   {
     DBUG_ENTER("reset_current_stmt_binlog_format_row");
-    /*
-      If there are temporary tables, don't reset back to
-      statement-based. Indeed it could be that:
-      CREATE TEMPORARY TABLE t SELECT UUID(); # row-based
-      # and row-based does not store updates to temp tables
-      # in the binlog.
-      INSERT INTO u SELECT * FROM t; # stmt-based
-      and then the INSERT will fail as data inserted into t was not logged.
-      So we continue with row-based until the temp table is dropped.
-      If we are in a stored function or trigger, we mustn't reset in the
-      middle of its execution (as the binary logging way of a stored function
-      or trigger is decided when it starts executing, depending for example on
-      the caller (for a stored function: if caller is SELECT or
-      INSERT/UPDATE/DELETE...).
-    */
     DBUG_PRINT("debug",
                ("temporary_tables: %s, in_sub_stmt: %s, system_thread: %s",
                 YESNO(has_temporary_tables()), YESNO(in_sub_stmt),
@@ -4858,7 +5615,7 @@ public:
     {
       if (wsrep_binlog_format(variables.binlog_format) == BINLOG_FORMAT_ROW)
         set_current_stmt_binlog_format_row();
-      else if (!has_temporary_tables())
+      else
         set_current_stmt_binlog_format_stmt();
     }
     DBUG_VOID_RETURN;
@@ -4890,6 +5647,25 @@ public:
   /** Set the current database, without copying */
   void reset_db(const LEX_CSTRING *new_db);
 
+  bool check_if_current_db_is_set_with_error() const
+  {
+    if (db.str == NULL)
+    {
+      /*
+        No default database is set. In this case if it's guaranteed that
+        no CTE can be used in the statement then we can throw an error right
+        now at the parser stage. Otherwise the decision about throwing such
+        a message must be postponed until a post-parser stage when we are able
+        to resolve all CTE names as we don't need this message to be thrown
+        for any CTE references.
+      */
+      if (!lex->with_cte_resolution)
+        my_message(ER_NO_DB_ERROR, ER(ER_NO_DB_ERROR), MYF(0));
+      return TRUE;
+    }
+    return false;
+  }
+
   /*
     Copy the current database to the argument. Use the current arena to
     allocate memory for a deep copy: current database may be freed after
@@ -4899,24 +5675,34 @@ public:
   */
   bool copy_db_to(LEX_CSTRING *to)
   {
-    if (db.str)
-    {
-      to->str= strmake(db.str, db.length);
-      to->length= db.length;
-      return to->str == NULL;                     /* True on error */
-    }
+    if (check_if_current_db_is_set_with_error())
+      return true;
 
+    to->str= strmake(db.str, db.length);
+    to->length= db.length;
+    return to->str == NULL;                     /* True on error */
+  }
+
+
+  /*
+    Make a normalized copy of the current database.
+    Raise an error if no current database is set.
+    Note, in case of lower_case_table_names==2, thd->db can contain the
+    name in arbitrary case typed by the user, so it must be lower-cased.
+    For other lower_case_table_names values the name is already in
+    its normalized case, so it's copied as is.
+  */
+  Lex_ident_db_normalized copy_db_normalized()
+  {
+    if (check_if_current_db_is_set_with_error())
+      return Lex_ident_db_normalized();
+    LEX_CSTRING ident= make_ident_opt_casedn(db, lower_case_table_names == 2);
     /*
-      No default database is set. In this case if it's guaranteed that
-      no CTE can be used in the statement then we can throw an error right
-      now at the parser stage. Otherwise the decision about throwing such
-      a message must be postponed until a post-parser stage when we are able
-      to resolve all CTE names as we don't need this message to be thrown
-      for any CTE references.
+      A non-empty thd->db is always known to satisfy check_db_name().
+      So after optional lower-casing above it's safe to
+      make Lex_ident_db_normalized.
     */
-    if (!lex->with_cte_resolution)
-      my_message(ER_NO_DB_ERROR, ER(ER_NO_DB_ERROR), MYF(0));
-    return TRUE;
+    return Lex_ident_db_normalized(ident);
   }
   /* Get db name or "". */
   const char *get_db()
@@ -5005,6 +5791,9 @@ public:
   void parse_error(const char *err_text, const char *yytext)
   {
     Lex_input_stream *lip= &m_parser_state->m_lip;
+    /* The lexer reported the kill. */
+    if (lip->stopped_on_kill)
+      return;
     if (!yytext && !(yytext= lip->get_tok_start()))
         yytext= "";
     /* Push an error into the error stack */
@@ -5047,45 +5836,17 @@ private:
     @param msg the condition message text
     @return The condition raised, or NULL
   */
-  Sql_condition*
-  raise_condition(uint sql_errno,
-                  const char* sqlstate,
-                  Sql_condition::enum_warning_level level,
-                  const char* msg)
+  Sql_condition* raise_condition(uint sql_errno, const char* sqlstate,
+                  Sql_condition::enum_warning_level level, const char* msg)
   {
-    return raise_condition(sql_errno, sqlstate, level,
-                           Sql_user_condition_identity(), msg);
+    Sql_condition cond(NULL, // don't strdup the msg
+                       Sql_condition_identity(sql_errno, sqlstate, level,
+                                              Sql_user_condition_identity()),
+                       msg, get_stmt_da()->current_row_for_warning());
+    return raise_condition(&cond);
   }
 
-  /**
-    Raise a generic or a user defined SQL condition.
-    @param ucid      - the user condition identity
-                       (or an empty identity if not a user condition)
-    @param sql_errno - the condition error number
-    @param sqlstate  - the condition SQLSTATE
-    @param level     - the condition level
-    @param msg       - the condition message text
-    @return The condition raised, or NULL
-  */
-  Sql_condition*
-  raise_condition(uint sql_errno,
-                  const char* sqlstate,
-                  Sql_condition::enum_warning_level level,
-                  const Sql_user_condition_identity &ucid,
-                  const char* msg);
-
-  Sql_condition*
-  raise_condition(const Sql_condition *cond)
-  {
-    Sql_condition *raised= raise_condition(cond->get_sql_errno(),
-                                           cond->get_sqlstate(),
-                                           cond->get_level(),
-                                           *cond/*Sql_user_condition_identity*/,
-                                           cond->get_message_text());
-    if (raised)
-      raised->copy_opt_attributes(cond);
-    return raised;
-  }
+  Sql_condition* raise_condition(const Sql_condition *cond);
 
 private:
   void push_warning_truncated_priv(Sql_condition::enum_warning_level level,
@@ -5248,7 +6009,7 @@ public:
     locked_tables_mode= mode_arg;
   }
   void leave_locked_tables_mode();
-  /* Relesae transactional locks if there are no active transactions */
+  /* Release transactional locks if there are no active transactions */
   void release_transactional_locks()
   {
     if (!in_active_multi_stmt_transaction())
@@ -5304,7 +6065,7 @@ public:
         }
       }
       Security_context *sctx= &main_security_ctx;
-      sql_print_warning(ER_THD(this, ER_NEW_ABORTING_CONNECTION),
+      sql_print_warning(ER_DEFAULT(ER_NEW_ABORTING_CONNECTION),
                         thread_id, (db.str ? db.str : "unconnected"),
                         sctx->user ? sctx->user : "unauthenticated",
                         sctx->host_or_ip, real_ip_str, reason);
@@ -5356,6 +6117,7 @@ public:
 
   void mark_transaction_to_rollback(bool all);
   bool internal_transaction() { return transaction != &default_transaction; }
+  MEM_ROOT *user_vars_root() { return &user_vars_memroot; }
 private:
 
   /** The current internal error handler for this thread, or NULL. */
@@ -5377,6 +6139,10 @@ private:
     tree itself is reused between executions and thus is stored elsewhere.
   */
   MEM_ROOT main_mem_root;
+  /**
+    Memory root the user_var_entry objects and their names are allocated on.
+  */
+  MEM_ROOT user_vars_memroot;
   Diagnostics_area main_da;
   Diagnostics_area *m_stmt_da;
 
@@ -5413,7 +6179,7 @@ public:
       1) Non-leader threads use COND_wakeup_ready to wait for the leader thread
          to complete binlog commit.
       2) The leader thread uses COND_wakeup_ready to await ACKs from the
-         replica before signalling the non-leader threads to wake up.
+         slave before signalling the non-leader threads to wake up.
 
     With wait_point=AFTER_COMMIT, there is no overlap as binlogging has
     finished, so COND_wakeup_ready is safe to re-use.
@@ -5429,7 +6195,7 @@ private:
   rpl_gtid m_last_commit_gtid;
 
 public:
-  rpl_gtid get_last_commit_gtid() { return m_last_commit_gtid; }
+  const rpl_gtid *get_last_commit_gtid() { return &m_last_commit_gtid; }
   void set_last_commit_gtid(rpl_gtid &gtid);
 
 
@@ -5458,26 +6224,30 @@ public:
   };
   bool has_thd_temporary_tables();
   bool has_temporary_tables();
+  bool has_not_logged_temporary_tables();
+  bool has_logged_temporary_tables();
 
   TABLE *create_and_open_tmp_table(LEX_CUSTRING *frm,
                                    const char *path,
-                                   const char *db,
-                                   const char *table_name,
+                                   const Lex_ident_db &db,
+                                   const Lex_ident_table &table_name,
                                    bool open_internal_tables);
 
-  TABLE *find_temporary_table(const char *db, const char *table_name,
+  TABLE *find_temporary_table(const Lex_ident_db &db,
+                              const Lex_ident_table &table_name,
                               Temporary_table_state state= TMP_TABLE_IN_USE);
   TABLE *find_temporary_table(const TABLE_LIST *tl,
                               Temporary_table_state state= TMP_TABLE_IN_USE);
 
   TMP_TABLE_SHARE *find_tmp_table_share_w_base_key(const char *key,
                                                    uint key_length);
-  TMP_TABLE_SHARE *find_tmp_table_share(const char *db,
-                                        const char *table_name);
+  TMP_TABLE_SHARE *find_tmp_table_share(const Lex_ident_db &db,
+                                        const Lex_ident_table &table_name);
   TMP_TABLE_SHARE *find_tmp_table_share(const TABLE_LIST *tl);
   TMP_TABLE_SHARE *find_tmp_table_share(const char *key, size_t key_length);
 
   bool open_temporary_table(TABLE_LIST *tl);
+  bool check_and_open_tmp_table(TABLE_LIST *tl);
   bool open_temporary_tables(TABLE_LIST *tl);
 
   bool close_temporary_tables();
@@ -5496,14 +6266,16 @@ private:
   /* Whether a lock has been acquired? */
   bool m_tmp_tables_locked;
 
-  uint create_tmp_table_def_key(char *key, const char *db,
-                                const char *table_name);
+  uint create_tmp_table_def_key(char *key, const Lex_ident_db &db,
+                                const Lex_ident_table &table_name);
   TMP_TABLE_SHARE *create_temporary_table(LEX_CUSTRING *frm,
-                                          const char *path, const char *db,
-                                          const char *table_name);
+                                          const char *path,
+                                          const Lex_ident_db &db,
+                                          const Lex_ident_table &table_name);
   TABLE *find_temporary_table(const char *key, uint key_length,
                               Temporary_table_state state);
-  TABLE *open_temporary_table(TMP_TABLE_SHARE *share, const char *alias);
+  TABLE *open_temporary_table(TMP_TABLE_SHARE *share,
+                              const Lex_ident_table &alias);
   bool find_and_use_tmp_table(const TABLE_LIST *tl, TABLE **out_table);
   bool use_temporary_table(TABLE *table, TABLE **out_table);
   void close_temporary_table(TABLE *table);
@@ -5544,6 +6316,8 @@ public:
   bool is_binlog_dump_thread();
 #endif
 
+  bool check_slave_ignored_db_with_error(const Lex_ident_db &db) const;
+
   inline ulong wsrep_binlog_format(ulong binlog_format) const
   {
 #ifdef WITH_WSREP
@@ -5561,6 +6335,8 @@ public:
 #ifdef WITH_WSREP
   bool                      wsrep_applier; /* dedicated slave applier thread */
   bool                      wsrep_applier_closing; /* applier marked to close */
+  bool                      wsrep_applier_in_rollback; /* applier is rolling
+                                                          back a transaction */
   bool                      wsrep_client_thread; /* to identify client threads*/
   query_id_t                wsrep_last_query_id;
   XID                       wsrep_xid;
@@ -5578,7 +6354,6 @@ public:
   uint32                    wsrep_rand;
   rpl_group_info            *wsrep_rgi;
   bool                      wsrep_converted_lock_session;
-  char                      wsrep_info[128]; /* string for dynamic proc info */
   ulong                     wsrep_retry_counter; // of autocommit
   bool                      wsrep_PA_safe;
   char*                     wsrep_retry_query;
@@ -5596,6 +6371,13 @@ public:
   void                      *wsrep_apply_format;
   uchar*                    wsrep_rbr_buf;
   wsrep_gtid_t              wsrep_sync_wait_gtid;
+  /*
+    True once a locking read (SELECT ... FOR UPDATE / LOCK IN SHARE MODE)
+    has executed in the current transaction. wsrep_has_changes(thd) only
+    reflects writes - a locking read takes row locks without appending any
+    certification key - so this covers the gap. See wsrep_must_sync_wait().
+  */
+  bool                      wsrep_trx_locking_read_done;
   uint64                    wsrep_last_written_gtid_seqno;
   uint64                    wsrep_current_gtid_seqno;
   ulong                     wsrep_affected_rows;
@@ -5640,7 +6422,6 @@ public:
     return m_wsrep_client_state.transaction().id().get();
   }
 
-
   /*
     Set next trx id
    */
@@ -5678,35 +6459,60 @@ public:
      be able to delete applier service object in case of background
      rollback. */
   Wsrep_applier_service* wsrep_applier_service;
+  /* Set by Wsrep_applier_service::check_exit_status() once it has
+     decremented wsrep_running_applier_threads for this applier thread,
+     so that the thread's own exit (wsrep_mysqld.cc) does not decrement
+     it again. */
+  bool wsrep_applier_is_exiting= false;
   /* wait_for_commit struct for binlog group commit */
   wait_for_commit wsrep_wfc;
+  bool wsrep_applier_is_in_rollback() const
+  { return wsrep_applier_in_rollback; }
 #endif /* WITH_WSREP */
 
   /* Handling of timeouts for commands */
   thr_timer_t query_timer;
 
+  /*
+    Number of strings which were involved in sorting or grouping and whose
+    lengths were truncated according to the max_sort_length system variable
+    setting
+  */
+  ulonglong  num_of_strings_sorted_on_truncated_length;
+
 public:
-  void set_query_timer()
+  void set_query_timer_if_needed()
   {
 #ifndef EMBEDDED_LIBRARY
+    /*
+      Slave vs user threads have timeouts configured via different variables,
+      so pick the appropriate one to use.
+    */
+    ulonglong timeout_val=
+        slave_thread ? slave_max_statement_time : variables.max_statement_time;
+
     /*
       Don't start a query timer if
       - If timeouts are not set
       - if we are in a stored procedure or sub statement
-      - If this is a slave thread
       - If we already have set a timeout (happens when running prepared
         statements that calls mysql_execute_command())
     */
-    if (!variables.max_statement_time || spcont  || in_sub_stmt ||
-        slave_thread || query_timer.expired == 0)
+    if (!timeout_val || spcont || in_sub_stmt || query_timer.expired == 0)
       return;
-    thr_timer_settime(&query_timer, variables.max_statement_time);
+    set_query_timer_force(timeout_val);
+#endif
+  }
+  void set_query_timer_force(ulonglong timeout_val)
+  {
+#ifndef EMBEDDED_LIBRARY
+    thr_timer_settime(&query_timer, timeout_val);
 #endif
   }
   void reset_query_timer()
   {
 #ifndef EMBEDDED_LIBRARY
-    if (spcont || in_sub_stmt || slave_thread)
+    if (spcont || in_sub_stmt)
       return;
     if (!query_timer.expired)
       thr_timer_end(&query_timer);
@@ -5724,7 +6530,7 @@ public:
     transaction->all.m_unsafe_rollback_flags|=
       (transaction->stmt.m_unsafe_rollback_flags &
        (THD_TRANS::MODIFIED_NON_TRANS_TABLE |
-        THD_TRANS::DID_WAIT | THD_TRANS::CREATED_TEMP_TABLE |
+        THD_TRANS::CREATED_TEMP_TABLE |
         THD_TRANS::DROPPED_TEMP_TABLE | THD_TRANS::DID_DDL |
         THD_TRANS::EXECUTED_TABLE_ADMIN_CMD));
   }
@@ -5776,7 +6582,8 @@ public:
   bool restore_from_local_lex_to_old_lex(LEX *oldlex);
 
   Item *sp_fix_func_item(Item **it_addr);
-  Item *sp_prepare_func_item(Item **it_addr, uint cols= 1);
+  Item *sp_fix_func_item_for_assignment(const Field *to, Item **it_addr);
+  Item *sp_prepare_func_item(Item **it_addr, uint cols);
   bool sp_eval_expr(Field *result_field, Item **expr_item_ptr);
 
   bool sql_parser(LEX *old_lex, LEX *lex,
@@ -5787,6 +6594,19 @@ public:
     return (variables.old_behavior & OLD_MODE_UTF8_IS_UTF8MB3 ?
             MY_UTF8_IS_UTF8MB3 : 0);
   }
+
+  Charset_collation_context
+    charset_collation_context_create_db() const
+  {
+    return Charset_collation_context(variables.collation_server,
+                                     variables.collation_server);
+  }
+  Charset_collation_context
+    charset_collation_context_alter_db(const char *db);
+  Charset_collation_context
+    charset_collation_context_create_table_in_db(const char *db);
+  Charset_collation_context
+    charset_collation_context_alter_table(const TABLE_SHARE *s);
 
   /**
     Save current lex to the output parameter and reset it to point to
@@ -5825,7 +6645,7 @@ public:
     */
     handler_stats.active=
       ((variables.log_slow_verbosity & LOG_SLOW_VERBOSITY_ENGINE) ||
-       lex->analyze_stmt);
+       userstat_running || lex->analyze_stmt);
     return handler_stats.active;
   }
 
@@ -5838,7 +6658,63 @@ public:
   }
 
   uint gconcat_max_len()
-  { return MY_MIN(variables.group_concat_max_len, variables.max_allowed_packet); }
+  {
+    return MY_MIN(variables.group_concat_max_len,
+                  (uint)variables.max_allowed_packet);
+  }
+
+  bool vers_insert_history_fast(const TABLE *table)
+  {
+    DBUG_ASSERT(table->versioned());
+    return table->versioned(VERS_TIMESTAMP) &&
+           (variables.option_bits & OPTION_INSERT_HISTORY) &&
+            lex->duplicates == DUP_ERROR;
+  }
+
+  bool vers_insert_history(const Field *field)
+  {
+    if (!field->vers_sys_field())
+      return false;
+    if (!vers_insert_history_fast(field->table))
+      return false;
+    if (lex->sql_command != SQLCOM_INSERT &&
+        lex->sql_command != SQLCOM_INSERT_SELECT &&
+        lex->sql_command != SQLCOM_LOAD)
+      return false;
+    return !is_set_timestamp_forbidden(this);
+  }
+
+  /**
+    @brief
+    Return true if current statement uses cursor protocol for execution.
+
+    @details
+    Cursor protocol execution is determined by checking if lex->result is a
+    Select_materialize object, which is exclusively used by the server for
+    cursor result set materialization.
+  */
+  bool is_cursor_execution() const;
+
+  /*
+    Return true if we are in stored procedure, not in a function or
+    trigger.
+  */
+  bool in_stored_procedure()
+  {
+    return (lex->sphead != 0 &&
+            !(in_sub_stmt & (SUB_STMT_FUNCTION | SUB_STMT_TRIGGER)));
+  }
+
+  bool reparsing_sp_stmt= {false};
+
+  /* Data and methods for bulk multiple unit result reporting */
+  DYNAMIC_ARRAY *unit_results;
+  void stop_collecting_unit_results();
+  bool collect_unit_results(ulonglong id, ulonglong affected_rows);
+  bool need_report_unit_results();
+  bool report_collected_unit_results();
+  bool init_collecting_unit_results();
+  void push_final_warnings();
 };
 
 
@@ -5884,6 +6760,8 @@ my_ok(THD *thd, ulonglong affected_rows_arg= 0, ulonglong id= 0,
 {
   thd->set_row_count_func(affected_rows_arg);
   thd->set_affected_rows(affected_rows_arg);
+  if (thd->in_bulk_sub_stmt())
+    return;
   thd->get_stmt_da()->set_ok_status(affected_rows_arg, id, message);
 }
 
@@ -5949,144 +6827,6 @@ public:
 
 class JOIN;
 
-/* Pure interface for sending tabular data */
-class select_result_sink: public Sql_alloc
-{
-public:
-  THD *thd;
-  select_result_sink(THD *thd_arg): thd(thd_arg) {}
-  inline int send_data_with_check(List<Item> &items,
-                              SELECT_LEX_UNIT *u,
-                              ha_rows sent)
-  {
-    if (u->lim.check_offset(sent))
-      return 0;
-
-    if (u->thd->killed == ABORT_QUERY)
-      return 0;
-
-    return send_data(items);
-  }
-  /*
-    send_data returns 0 on ok, 1 on error and -1 if data was ignored, for
-    example for a duplicate row entry written to a temp table.
-  */
-  virtual int send_data(List<Item> &items)=0;
-  virtual ~select_result_sink() = default;
-  // Used in cursors to initialize and reset
-  void reinit(THD *thd_arg) { thd= thd_arg; }
-};
-
-class select_result_interceptor;
-
-/*
-  Interface for sending tabular data, together with some other stuff:
-
-  - Primary purpose seems to be seding typed tabular data:
-     = the DDL is sent with send_fields()
-     = the rows are sent with send_data()
-  Besides that,
-  - there seems to be an assumption that the sent data is a result of 
-    SELECT_LEX_UNIT *unit,
-  - nest_level is used by SQL parser
-*/
-
-class select_result :public select_result_sink 
-{
-protected:
-  /* 
-    All descendant classes have their send_data() skip the first 
-    unit->offset_limit_cnt rows sent.  Select_materialize
-    also uses unit->get_column_types().
-  */
-  SELECT_LEX_UNIT *unit;
-  /* Something used only by the parser: */
-public:
-  ha_rows est_records;  /* estimated number of records in the result */
-  select_result(THD *thd_arg): select_result_sink(thd_arg), est_records(0) {}
-  void set_unit(SELECT_LEX_UNIT *unit_arg) { unit= unit_arg; }
-  virtual ~select_result() = default;
-  /**
-    Change wrapped select_result.
-
-    Replace the wrapped result object with new_result and call
-    prepare() and prepare2() on new_result.
-
-    This base class implementation doesn't wrap other select_results.
-
-    @param new_result The new result object to wrap around
-
-    @retval false Success
-    @retval true  Error
-  */
-  virtual bool change_result(select_result *new_result)
-  {
-    return false;
-  }
-  virtual int prepare(List<Item> &list, SELECT_LEX_UNIT *u)
-  {
-    unit= u;
-    return 0;
-  }
-  virtual int prepare2(JOIN *join) { return 0; }
-  /*
-    Because of peculiarities of prepared statements protocol
-    we need to know number of columns in the result set (if
-    there is a result set) apart from sending columns metadata.
-  */
-  virtual uint field_count(List<Item> &fields) const
-  { return fields.elements; }
-  virtual bool send_result_set_metadata(List<Item> &list, uint flags)=0;
-  virtual bool initialize_tables (JOIN *join) { return 0; }
-  virtual bool send_eof()=0;
-  /**
-    Check if this query returns a result set and therefore is allowed in
-    cursors and set an error message if it is not the case.
-
-    @retval FALSE     success
-    @retval TRUE      error, an error message is set
-  */
-  virtual bool check_simple_select() const;
-  virtual void abort_result_set() {}
-  virtual void reset_for_next_ps_execution();
-  void set_thd(THD *thd_arg) { thd= thd_arg; }
-  void reinit(THD *thd_arg)
-  {
-    select_result_sink::reinit(thd_arg);
-    unit= NULL;
-  }
-#ifdef EMBEDDED_LIBRARY
-  virtual void begin_dataset() {}
-#else
-  void begin_dataset() {}
-#endif
-  virtual void update_used_tables() {}
-
-  /* this method is called just before the first row of the table can be read */
-  virtual void prepare_to_read_rows() {}
-
-  void remove_offset_limit()
-  {
-    unit->lim.remove_offset();
-  }
-
-  /*
-    This returns
-    - NULL if the class sends output row to the client
-    - this if the output is set elsewhere (a file, @variable, or table).
-  */
-  virtual select_result_interceptor *result_interceptor()=0;
-
-  /*
-    This method is used to distinguish an normal SELECT from the cursor
-    structure discovery for cursor%ROWTYPE routine variables.
-    If this method returns "true", then a SELECT execution performs only
-    all preparation stages, but does not fetch any rows.
-  */
-  virtual bool view_structure_only() const { return false; }
-};
-
-
 /*
   This is a select_result_sink which simply writes all data into a (temporary)
   table. Creation/deletion of the table is outside of the scope of the class
@@ -6130,142 +6870,6 @@ private:
 
   List<char*> rows;
   int n_columns;
-};
-
-
-/*
-  Base class for select_result descendands which intercept and
-  transform result set rows. As the rows are not sent to the client,
-  sending of result set metadata should be suppressed as well.
-*/
-
-class select_result_interceptor: public select_result
-{
-public:
-  select_result_interceptor(THD *thd_arg):
-    select_result(thd_arg), suppress_my_ok(false)
-  {
-    DBUG_ENTER("select_result_interceptor::select_result_interceptor");
-    DBUG_PRINT("enter", ("this %p", this));
-    DBUG_VOID_RETURN;
-  }              /* Remove gcc warning */
-  uint field_count(List<Item> &fields) const override { return 0; }
-  bool send_result_set_metadata(List<Item> &fields, uint flag) override { return FALSE; }
-  select_result_interceptor *result_interceptor() override { return this; }
-
-  /*
-    Instruct the object to not call my_ok(). Client output will be handled
-    elsewhere. (this is used by ANALYZE $stmt feature).
-  */
-  void disable_my_ok_calls() { suppress_my_ok= true; }
-  void reinit(THD *thd_arg)
-  {
-    select_result::reinit(thd_arg);
-    suppress_my_ok= false;
-  }
-protected:
-  bool suppress_my_ok;
-};
-
-
-class sp_cursor_statistics
-{
-protected:
-  ulonglong m_fetch_count; // Number of FETCH commands since last OPEN
-  ulonglong m_row_count;   // Number of successful FETCH since last OPEN
-  bool m_found;            // If last FETCH fetched a row
-public:
-  sp_cursor_statistics()
-   :m_fetch_count(0),
-    m_row_count(0),
-    m_found(false)
-  { }
-  bool found() const
-  { return m_found; }
-
-  ulonglong row_count() const
-  { return m_row_count; }
-
-  ulonglong fetch_count() const
-  { return m_fetch_count; }
-  void reset() { *this= sp_cursor_statistics(); }
-};
-
-
-/* A mediator between stored procedures and server side cursors */
-class sp_lex_keeper;
-class sp_cursor: public sp_cursor_statistics
-{
-private:
-  /// An interceptor of cursor result set used to implement
-  /// FETCH <cname> INTO <varlist>.
-  class Select_fetch_into_spvars: public select_result_interceptor
-  {
-    List<sp_variable> *spvar_list;
-    uint field_count;
-    bool m_view_structure_only;
-    bool send_data_to_variable_list(List<sp_variable> &vars, List<Item> &items);
-  public:
-    Select_fetch_into_spvars(THD *thd_arg, bool view_structure_only)
-     :select_result_interceptor(thd_arg),
-      m_view_structure_only(view_structure_only)
-    {}
-    void reset(THD *thd_arg)
-    {
-      select_result_interceptor::reinit(thd_arg);
-      spvar_list= NULL;
-      field_count= 0;
-    }
-    uint get_field_count() { return field_count; }
-    void set_spvar_list(List<sp_variable> *vars) { spvar_list= vars; }
-
-    bool send_eof() override { return FALSE; }
-    int send_data(List<Item> &items) override;
-    int prepare(List<Item> &list, SELECT_LEX_UNIT *u) override;
-    bool view_structure_only() const override { return m_view_structure_only; }
-};
-
-public:
-  sp_cursor()
-   :result(NULL, false),
-    m_lex_keeper(NULL),
-    server_side_cursor(NULL)
-  { }
-  sp_cursor(THD *thd_arg, sp_lex_keeper *lex_keeper, bool view_structure_only)
-   :result(thd_arg, view_structure_only),
-    m_lex_keeper(lex_keeper),
-    server_side_cursor(NULL)
-  {}
-
-  virtual ~sp_cursor()
-  { destroy(); }
-
-  sp_lex_keeper *get_lex_keeper() { return m_lex_keeper; }
-
-  int open(THD *thd);
-
-  int close(THD *thd);
-
-  my_bool is_open()
-  { return MY_TEST(server_side_cursor); }
-
-  int fetch(THD *, List<sp_variable> *vars, bool error_on_no_data);
-
-  bool export_structure(THD *thd, Row_definition_list *list);
-
-  void reset(THD *thd_arg, sp_lex_keeper *lex_keeper)
-  {
-    sp_cursor_statistics::reset();
-    result.reinit(thd_arg);
-    m_lex_keeper= lex_keeper;
-    server_side_cursor= NULL;
-  }
-
-private:
-  Select_fetch_into_spvars result;
-  sp_lex_keeper *m_lex_keeper;
-  Server_side_cursor *server_side_cursor;
-  void destroy();
 };
 
 
@@ -6373,6 +6977,8 @@ public:
   int send_data(List<Item> &items) override;
 };
 
+class Write_record; // defined in sql_insert.h
+
 
 class select_insert :public select_result_interceptor {
  public:
@@ -6380,18 +6986,20 @@ class select_insert :public select_result_interceptor {
   TABLE_LIST *table_list;
   TABLE *table;
   List<Item> *fields;
+  Write_record *write;
   ulonglong autoinc_value_of_last_inserted_row; // autogenerated or not
   COPY_INFO info;
+  Table_specification_st *create_info;
   bool insert_into_view;
   select_insert(THD *thd_arg, TABLE_LIST *table_list_par, TABLE *table_par,
                 List<Item> *fields_par, List<Item> *update_fields,
                 List<Item> *update_values, enum_duplicates duplic,
-                bool ignore, select_result *sel_ret_list);
+                bool ignore, select_result *sel_ret_list, Write_record *write);
   ~select_insert();
   int prepare(List<Item> &list, SELECT_LEX_UNIT *u) override;
   int prepare2(JOIN *join) override;
   int send_data(List<Item> &items) override;
-  virtual bool store_values(List<Item> &values);
+  virtual bool store_values(List<Item> &values, bool *trg_skip_row);
   virtual bool can_rollback_data() { return 0; }
   bool prepare_eof();
   bool send_ok_packet();
@@ -6403,8 +7011,6 @@ class select_insert :public select_result_interceptor {
 
 
 class select_create: public select_insert {
-  TABLE_LIST *create_table;
-  Table_specification_st *create_info;
   TABLE_LIST *select_tables;
   Alter_info *alter_info;
   Field **field;
@@ -6421,28 +7027,15 @@ public:
                 Table_specification_st *create_info_par,
                 Alter_info *alter_info_arg,
                 List<Item> &select_fields,enum_duplicates duplic, bool ignore,
-                TABLE_LIST *select_tables_arg):
-    select_insert(thd_arg, table_arg, NULL, &select_fields, 0, 0, duplic,
-                  ignore, NULL),
-    create_table(table_arg),
-    create_info(create_info_par),
-    select_tables(select_tables_arg),
-    alter_info(alter_info_arg),
-    m_plock(NULL), exit_done(0),
-    saved_tmp_table_share(0)
-    {
-      bzero(&ddl_log_state_create, sizeof(ddl_log_state_create));
-      bzero(&ddl_log_state_rm, sizeof(ddl_log_state_rm));
-    }
+                TABLE_LIST *select_tables_arg, Write_record *write);
   int prepare(List<Item> &list, SELECT_LEX_UNIT *u) override;
 
-  int binlog_show_create_table(TABLE **tables, uint count);
-  bool store_values(List<Item> &values) override;
+  bool store_values(List<Item> &values, bool *trg_skip_row) override;
   bool send_eof() override;
   void abort_result_set() override;
   bool can_rollback_data() override { return 1; }
 
-  // Needed for access from local class MY_HOOKS in prepare(), since thd is proteted.
+  // Needed for access from local class MY_HOOKS in prepare(), since thd is protected.
   const THD *get_thd(void) { return thd; }
   const HA_CREATE_INFO *get_create_info() { return create_info; };
   int prepare2(JOIN *join) override { return 0; }
@@ -6450,8 +7043,8 @@ public:
 private:
   TABLE *create_table_from_items(THD *thd,
                                   List<Item> *items,
-                                  MYSQL_LOCK **lock,
-                                  TABLEOP_HOOKS *hooks);
+                                  MYSQL_LOCK **lock);
+  int postlock(THD *thd, TABLE **tables);
 };
 
 #include <myisam.h>
@@ -6477,6 +7070,13 @@ inline uint tmp_table_max_key_parts() { return MI_MAX_KEY_SEG; }
 #endif
 
 /*
+  The longest row position (handler::ref) of the engines that can hold an
+  internal temporary table: a pointer into memory (HEAP) or an offset in a
+  data file (Aria and MyISAM row pointers take at most 7 bytes).
+*/
+#define TMP_TABLE_MAX_REF_LENGTH 8
+
+/*
   Param to create temporary tables when doing SELECT:s
   NOTE
     This structure is copied using memcpy as a part of JOIN.
@@ -6492,6 +7092,7 @@ public:
   Item	    **items_to_copy;			/* Fields in tmp table */
   TMP_ENGINE_COLUMNDEF *recinfo, *start_recinfo;
   KEY *keyinfo;
+  ulong *rec_per_key;
   ha_rows end_write_records;
   /**
     Number of normal fields in the query, including those referred to
@@ -6538,8 +7139,6 @@ public:
   bool  using_outer_summary_function;
   CHARSET_INFO *table_charset;
   bool schema_table;
-  /* TRUE if the temp table is created for subquery materialization. */
-  bool materialized_subquery;
   /* TRUE if all columns of the table are guaranteed to be non-nullable */
   bool force_not_null_cols;
   /*
@@ -6567,7 +7166,7 @@ public:
     :copy_field(0), group_parts(0),
      group_length(0), group_null_parts(0),
      using_outer_summary_function(0),
-     schema_table(0), materialized_subquery(0), force_not_null_cols(0),
+     schema_table(0), force_not_null_cols(0),
      precomputed_group_by(0), group_concat(0),
      force_copy_fields(0), bit_fields_as_long(0), skip_create_table(0)
   {
@@ -6666,7 +7265,7 @@ public:
     ("c"),("b"),("c"),("c"),("a"),("b"),("g")
     ("c"),("a"),("b"),("d"),("b"),("e")
 
-  - Let's demonstrate how the the set operation INTERSECT ALL is proceesed
+  - Let's demonstrate how the set operation INTERSECT ALL is proceesed
     for the query
               SELECT f FROM t1 INTERSECT ALL SELECT f FROM t2
 
@@ -6714,7 +7313,7 @@ public:
       |0      |1      |c  |
       |0      |1      |c  |
 
-  - Let's demonstrate how the the set operation EXCEPT ALL is proceesed
+  - Let's demonstrate how the set operation EXCEPT ALL is proceesed
     for the query
               SELECT f FROM t1 EXCEPT ALL SELECT f FROM t3
 
@@ -6831,7 +7430,7 @@ class select_union_recursive :public select_unit
 
   Function calls are forwarded to the wrapped select_result, but some
   functions are expected to be called only once for each query, so
-  they are only executed for the first SELECT in the union (execept
+  they are only executed for the first SELECT in the union (except
   for send_eof(), which is executed only for the last SELECT).
 
   This select_result is used when a UNION is not DISTINCT and doesn't
@@ -6947,7 +7546,7 @@ public:
 
 /*
   This class specializes select_union to collect statistics about the
-  data stored in the temp table. Currently the class collects statistcs
+  data stored in the temp table. Currently the class collects statistics
   about NULLs.
 */
 
@@ -6974,9 +7573,9 @@ protected:
   */
   uint max_nulls_in_row;
   /*
-    Count of rows writtent to the temp table. This is redundant as it is
+    Count of rows written to the temp table. This is redundant as it is
     already stored in handler::stats.records, however that one is relatively
-    expensive to compute (given we need that for evry row).
+    expensive to compute (given we need that for every row).
   */
   ha_rows count_rows;
 
@@ -7073,13 +7672,13 @@ public:
   /* 
     Cost to materialize - execute the sub-join and write rows into temp.table
   */
-  Cost_estimate materialization_cost;
+  double materialization_cost;
 
   /* Cost to make one lookup in the temptable */
-  Cost_estimate lookup_cost;
+  double lookup_cost;
   
   /* Cost of scanning the materialized table */
-  Cost_estimate scan_cost;
+  double scan_cost;
 
   /* --- Execution structures ---------- */
   
@@ -7212,7 +7811,7 @@ public:
   inline Table_ident(SELECT_LEX_UNIT *s) : sel(s)
   {
     /* We must have a table name here as this is used with add_table_to_list */
-    db.str= empty_c_string;                    /* a subject to casedn_str */
+    db.str= empty_c_string;
     db.length= 0;
     table.str= internal_table_name;
     table.length=1;
@@ -7224,13 +7823,23 @@ public:
   }
   bool resolve_table_rowtype_ref(THD *thd, Row_definition_list &defs);
   bool append_to(THD *thd, String *to) const;
+  /*
+    Convert Table_ident::m_db to a valid internal database name:
+    - validated with Lex_ident_db::check_name()
+    - optionally lower-cased when lower_case_table_names==1
+
+    @param arena - the arena to allocate the lower-cased copy on, when needed.
+    @return        {NULL,0} in case of EOM or invalid database name,
+                   or a good identifier otherwise.
+  */
+  Lex_ident_db to_ident_db_internal_with_error(Query_arena *arena) const;
 };
 
 
 class Qualified_column_ident: public Table_ident
 {
 public:
-  LEX_CSTRING m_column;
+  const Lex_ident_column m_column;
 public:
   Qualified_column_ident(const LEX_CSTRING *column)
     :Table_ident(&null_clex_str),
@@ -7247,8 +7856,77 @@ public:
    :Table_ident(thd, db, table, false),
     m_column(*column)
   { }
-  bool resolve_type_ref(THD *thd, Column_definition *def);
+  bool resolve_type_ref(THD *thd, Column_definition *def) const;
   bool append_to(THD *thd, String *to) const;
+};
+
+
+class Qualified_ident: public Sql_alloc
+{
+protected:
+  Lex_ident_cli_st m_pos;
+  Lex_ident_sys m_parts[3];
+  sp_variable *m_spvar;
+  uint m_defined_parts;
+public:
+  Qualified_ident(THD *thd, const Lex_ident_cli_st &a);
+  Qualified_ident(THD *thd,
+                  const Lex_ident_cli_st &a,
+                  const Lex_ident_cli_st &b);
+  Qualified_ident(THD *thd,
+                  const Lex_ident_cli_st &a,
+                  const Lex_ident_cli_st &b,
+                  const Lex_ident_cli_st &c);
+
+  Qualified_ident(const Lex_ident_sys_st &a);
+  /*
+    Returns the client query fragment starting at the first character
+    of the leftmost identifier and ending at after the last character
+    of the rightmist identifier.
+  */
+  const Lex_ident_cli_st &pos() const
+  {
+    return m_pos;
+  }
+
+  sp_variable *spvar() const
+  {
+    return m_spvar;
+  }
+
+  const Lex_ident_sys &part(uint i) const
+  {
+    DBUG_ASSERT(i < array_elements(m_parts));
+    return m_parts[i];
+  }
+
+  uint defined_parts() const
+  {
+    return m_defined_parts;
+  }
+
+  /*
+    When initializing m_parts[n] in the constructor, a EOM could happen.
+    This method checks that all defined parts were initialized without error.
+  */
+  bool is_sane() const
+  {
+    for (uint i= 0; i < m_defined_parts; i++)
+    {
+      if (m_parts[i].is_null())
+        return false; // E.g. EOM happened in the constructor
+    }
+    return true;
+  }
+
+  void set_pos(const Lex_ident_cli_st &pos)
+  {
+    m_pos= pos;
+  }
+  void set_spvar(sp_variable *spvar)
+  {
+    m_spvar= spvar;
+  }
 };
 
 
@@ -7278,9 +7956,10 @@ class SORT_INFO;
 class multi_delete :public select_result_interceptor
 {
   TABLE_LIST *delete_tables, *table_being_deleted;
-  Unique **tempfiles;
+  TMP_TABLE_PARAM *tmp_table_param;
+  TABLE **tmp_tables, *main_table;
   ha_rows deleted, found;
-  uint num_of_tables;
+  uint table_count;
   int error;
   bool do_delete;
   /* True if at least one table we delete from is transactional */
@@ -7288,26 +7967,33 @@ class multi_delete :public select_result_interceptor
   /* True if at least one table we delete from is not transactional */
   bool normal_tables;
   bool delete_while_scanning;
+  bool tables_initialized;
   /*
      error handling (rollback and binlogging) can happen in send_eof()
      so that afterward abort_result_set() needs to find out that.
   */
   bool error_handled;
+  /* True if the engine has performed the whole DELETE, see select_handler */
+  bool direct_dml_done;
 
 public:
   // Methods used by ColumnStore
-  uint get_num_of_tables() const { return num_of_tables; }
+  uint get_num_of_tables() const { return table_count; }
   TABLE_LIST* get_tables() const { return delete_tables; }
 public:
   multi_delete(THD *thd_arg, TABLE_LIST *dt, uint num_of_tables);
   ~multi_delete();
   int prepare(List<Item> &list, SELECT_LEX_UNIT *u) override;
+  int prepare2(JOIN *join) override;
   int send_data(List<Item> &items) override;
   bool initialize_tables (JOIN *join) override;
   int do_deletes();
+  int rowid_table_deletes(TABLE *table, bool ignore);
   int do_table_deletes(TABLE *table, SORT_INFO *sort_info, bool ignore);
   bool send_eof() override;
   inline ha_rows num_deleted() const { return deleted; }
+  void direct_update_delete_done(ha_rows found_rows,
+                                 ha_rows affected_rows) override;
   void abort_result_set() override;
   void prepare_to_read_rows() override;
 };
@@ -7317,7 +8003,8 @@ class multi_update :public select_result_interceptor
 {
   TABLE_LIST *all_tables; /* query/update command tables */
   List<TABLE_LIST> *leaves;     /* list of leaves of join table tree */
-  List<TABLE_LIST> updated_leaves;  /* list of of updated leaves */
+  List<TABLE_LIST> updated_leaves;  /* a superset of tables which will be updated */
+  List<TABLE_LIST> update_targets;  /* the tables that will be UPDATE'd */
   TABLE_LIST *update_tables;
   TABLE **tmp_tables, *main_table, *table_to_update;
   TMP_TABLE_PARAM *tmp_table_param;
@@ -7341,7 +8028,9 @@ class multi_update :public select_result_interceptor
      so that afterward  abort_result_set() needs to find out that.
   */
   bool error_handled;
-  
+  /* True if the engine has performed the whole UPDATE, see select_handler */
+  bool direct_dml_done;
+
   /* Need this to protect against multiple prepare() calls */
   bool prepared;
 
@@ -7349,6 +8038,7 @@ class multi_update :public select_result_interceptor
   ha_rows updated_sys_ver;
 
   bool has_vers_fields;
+  const table_map tables_to_update;
 
 public:
   multi_update(THD *thd_arg, TABLE_LIST *ut, List<TABLE_LIST> *leaves_list,
@@ -7356,6 +8046,7 @@ public:
 	       enum_duplicates handle_duplicates, bool ignore);
   ~multi_update();
   bool init(THD *thd);
+  bool init_for_single_table(THD *thd);
   int prepare(List<Item> &list, SELECT_LEX_UNIT *u) override;
   int send_data(List<Item> &items) override;
   bool initialize_tables (JOIN *join) override;
@@ -7364,7 +8055,11 @@ public:
   bool send_eof() override;
   inline ha_rows num_found() const { return found; }
   inline ha_rows num_updated() const { return updated; }
-  void abort_result_set() override;
+  inline void set_found (ha_rows n) { found= n; }
+  inline void set_updated (ha_rows n) { updated= n; }
+  void direct_update_delete_done(ha_rows found_rows,
+                                 ha_rows affected_rows) override;
+  virtual void abort_result_set() override;
   void update_used_tables() override;
   void prepare_to_read_rows() override;
 };
@@ -7381,47 +8076,53 @@ public:
   virtual my_var_sp *get_my_var_sp() { return NULL; }
 };
 
-class my_var_sp: public my_var {
-  const Sp_rcontext_handler *m_rcontext_handler;
+class my_var_sp: public my_var,
+                 public sp_rcontext_addr
+{
   const Type_handler *m_type_handler;
 public:
-  uint offset;
   /*
     Routine to which this Item_splocal belongs. Used for checking if correct
     runtime context is used for variable handling.
   */
   sp_head *sp;
-  my_var_sp(const Sp_rcontext_handler *rcontext_handler,
-            const LEX_CSTRING *j, uint o, const Type_handler *type_handler,
-            sp_head *s)
-    : my_var(j, LOCAL_VAR),
-      m_rcontext_handler(rcontext_handler),
-      m_type_handler(type_handler), offset(o), sp(s) { }
+  my_var_sp(const Lex_ident_sys_st &name, const sp_rcontext_addr &addr,
+            const Type_handler *type_handler, sp_head *s)
+    : my_var(&name, LOCAL_VAR),
+      sp_rcontext_addr(addr), m_type_handler(type_handler), sp(s) { }
   ~my_var_sp() = default;
   bool set(THD *thd, Item *val) override;
+  virtual bool set_row(THD *thd, List<Item> &select_list)
+  {
+    DBUG_ASSERT(0);
+    return set(thd, select_list.head());
+  }
   my_var_sp *get_my_var_sp() override { return this; }
   const Type_handler *type_handler() const
   { return m_type_handler; }
   sp_rcontext *get_rcontext(sp_rcontext *local_ctx) const;
+  /*
+    Check if the value list is compatible with the INTO variable.
+    This method is called if there is only one variable in the INTO list, e.g.:
+      SELECT <select list> INTO spvar_varchar; -- scalar variable
+  */
+  virtual bool check_assignability(THD *thd,
+                                   const List<Item> &select_list,
+                                   bool *assign_as_row) const
+  {
+    // The ROW data type has its own my_var_sp. See sql_type_row.cc.
+    DBUG_ASSERT(type_handler() != &type_handler_row);
+    /*
+      If the variable is not scalar (and it's also known not to be ROW),
+      then it's not compatible with the select list, because Items
+      in the select list can only be scalar.
+    */
+    *assign_as_row= false;
+    return select_list.elements != 1 ||
+           !type_handler()->is_scalar_type() /*e.g. assoc array */;
+  }
 };
 
-/*
-  This class handles fields of a ROW SP variable when it's used as a OUT
-  parameter in a stored procedure.
-*/
-class my_var_sp_row_field: public my_var_sp
-{
-  uint m_field_offset;
-public:
-  my_var_sp_row_field(const Sp_rcontext_handler *rcontext_handler,
-                      const LEX_CSTRING *varname, const LEX_CSTRING *fieldname,
-                      uint var_idx, uint field_idx, sp_head *s)
-   :my_var_sp(rcontext_handler, varname, var_idx,
-              &type_handler_double/*Not really used*/, s),
-    m_field_offset(field_idx)
-  { }
-  bool set(THD *thd, Item *val) override;
-};
 
 class my_var_user: public my_var {
 public:
@@ -7448,158 +8149,7 @@ public:
   void reset_for_next_ps_execution() override;
 };
 
-/* Bits in sql_command_flags */
-
-#define CF_CHANGES_DATA           (1U << 0)
-#define CF_REPORT_PROGRESS        (1U << 1)
-#define CF_STATUS_COMMAND         (1U << 2)
-#define CF_SHOW_TABLE_COMMAND     (1U << 3)
-#define CF_WRITE_LOGS_COMMAND     (1U << 4)
-
-/**
-  Must be set for SQL statements that may contain
-  Item expressions and/or use joins and tables.
-  Indicates that the parse tree of such statement may
-  contain rule-based optimizations that depend on metadata
-  (i.e. number of columns in a table), and consequently
-  that the statement must be re-prepared whenever
-  referenced metadata changes. Must not be set for
-  statements that themselves change metadata, e.g. RENAME,
-  ALTER and other DDL, since otherwise will trigger constant
-  reprepare. Consequently, complex item expressions and
-  joins are currently prohibited in these statements.
-*/
-#define CF_REEXECUTION_FRAGILE    (1U << 5)
-/**
-  Implicitly commit before the SQL statement is executed.
-
-  Statements marked with this flag will cause any active
-  transaction to end (commit) before proceeding with the
-  command execution.
-
-  This flag should be set for statements that probably can't
-  be rolled back or that do not expect any previously metadata
-  locked tables.
-*/
-#define CF_IMPLICIT_COMMIT_BEGIN   (1U << 6)
-/**
-  Implicitly commit after the SQL statement.
-
-  Statements marked with this flag are automatically committed
-  at the end of the statement.
-
-  This flag should be set for statements that will implicitly
-  open and take metadata locks on system tables that should not
-  be carried for the whole duration of a active transaction.
-*/
-#define CF_IMPLICIT_COMMIT_END    (1U << 7)
-/**
-  CF_IMPLICT_COMMIT_BEGIN and CF_IMPLICIT_COMMIT_END are used
-  to ensure that the active transaction is implicitly committed
-  before and after every DDL statement and any statement that
-  modifies our currently non-transactional system tables.
-*/
-#define CF_AUTO_COMMIT_TRANS  (CF_IMPLICIT_COMMIT_BEGIN | CF_IMPLICIT_COMMIT_END)
-
-/**
-  Diagnostic statement.
-  Diagnostic statements:
-  - SHOW WARNING
-  - SHOW ERROR
-  - GET DIAGNOSTICS (WL#2111)
-  do not modify the diagnostics area during execution.
-*/
-#define CF_DIAGNOSTIC_STMT        (1U << 8)
-
-/**
-  Identifies statements that may generate row events
-  and that may end up in the binary log.
-*/
-#define CF_CAN_GENERATE_ROW_EVENTS (1U << 9)
-
-/**
-  Identifies statements which may deal with temporary tables and for which
-  temporary tables should be pre-opened to simplify privilege checks.
-*/
-#define CF_PREOPEN_TMP_TABLES   (1U << 10)
-
-/**
-  Identifies statements for which open handlers should be closed in the
-  beginning of the statement.
-*/
-#define CF_HA_CLOSE             (1U << 11)
-
-/**
-  Identifies statements that can be explained with EXPLAIN.
-*/
-#define CF_CAN_BE_EXPLAINED       (1U << 12)
-
-/** Identifies statements which may generate an optimizer trace */
-#define CF_OPTIMIZER_TRACE        (1U << 14)
-
-/**
-   Identifies statements that should always be disallowed in
-   read only transactions.
-*/
-#define CF_DISALLOW_IN_RO_TRANS   (1U << 15)
-
-/**
-  Statement that need the binlog format to be unchanged.
-*/
-#define CF_FORCE_ORIGINAL_BINLOG_FORMAT (1U << 16)
-
-/**
-  Statement that inserts new rows (INSERT, REPLACE, LOAD, ALTER TABLE)
-*/
-#define CF_INSERTS_DATA (1U << 17)
-
-/**
-  Statement that updates existing rows (UPDATE, multi-update)
-*/
-#define CF_UPDATES_DATA (1U << 18)
-
-/**
-  Not logged into slow log as "admin commands"
-*/
-#define CF_ADMIN_COMMAND (1U << 19)
-
-/**
-  SP Bulk execution safe
-*/
-#define CF_PS_ARRAY_BINDING_SAFE (1U << 20)
-/**
-  SP Bulk execution optimized
-*/
-#define CF_PS_ARRAY_BINDING_OPTIMIZED (1U << 21)
-/**
-  If command creates or drops a table
-*/
-#define CF_SCHEMA_CHANGE (1U << 22)
-/**
-  If command creates or drops a database
-*/
-#define CF_DB_CHANGE (1U << 23)
-
-#ifdef WITH_WSREP
-/**
-  DDL statement that may be subject to error filtering.
-*/
-#define CF_WSREP_MAY_IGNORE_ERRORS (1U << 24)
-/**
-   Basic DML statements that create writeset.
-*/
-#define CF_WSREP_BASIC_DML (1u << 25)
-
-#endif /* WITH_WSREP */
-
-
 /* Bits in server_command_flags */
-
-/**
-  Statement that deletes existing rows (DELETE, DELETE_MULTI)
-*/
-#define CF_DELETES_DATA (1U << 24)
-
 /**
   Skip the increase of the global query id counter. Commonly set for
   commands that are stateless (won't cause any change on the server
@@ -7671,11 +8221,38 @@ inline void handler::increment_statistics(ulong SSV::*offset) const
   table->in_use->check_limit_rows_examined();
 }
 
+inline void handler::fast_increment_statistics(ulong SSV::*offset) const
+{
+  status_var_increment(table->in_use->status_var.*offset);
+}
+
 inline void handler::decrement_statistics(ulong SSV::*offset) const
 {
   status_var_decrement(table->in_use->status_var.*offset);
 }
 
+/* Update references in the handler to the table */
+
+inline void handler::set_table(TABLE* table_arg)
+{
+  table= table_arg;
+  costs= &table_arg->s->optimizer_costs;
+}
+
+inline bool handler::pk_is_clustering_key(uint index) const
+{
+   /*
+     We have to check for MAX_INDEX as table->s->primary_key can be
+     MAX_KEY in the case where there is no primary key.
+   */
+   return index != MAX_KEY && is_clustering_key(index);
+}
+
+inline bool handler::is_clustering_key(uint index) const
+{
+  DBUG_ASSERT(index != MAX_KEY);
+  return table->is_clustering_key(index);
+}
 
 inline int handler::ha_ft_read(uchar *buf)
 {
@@ -7746,6 +8323,22 @@ inline bool handler::has_long_unique()
   return table->s->long_unique_table;
 }
 
+/**
+  Return whether the handler is root.
+  @return false if table is maintained by different handlerton, true otherwise.
+  @note The implementation supposes that the same handler can't be found as both
+  root and non-root.
+
+  There are two known cases when it's non-root:
+  1. under partition's ha_write_row() (also true for copy_partitions())
+  2. under ha_mroonga::wrapper_write_row();
+  same applies for ha_delete_row/ha_update_row.
+*/
+inline bool handler::is_root_handler() const
+{
+  return ht == table->file->ht;
+}
+
 extern pthread_attr_t *get_connection_attrib(void);
 
 /**
@@ -7793,12 +8386,32 @@ void thd_exit_cond(MYSQL_THD thd, const PSI_stage_info *stage,
 #define THD_EXIT_COND(P1, P2) \
   thd_exit_cond(P1, P2, __func__, __FILE__, __LINE__)
 
+/**
+  @def ENTER_COND(C, M, S, O)
+  Start a wait on a condition.
+  @param C the condition to wait on
+  @param M the associated mutex
+  @param S the new stage to enter
+  @param O the previous stage
+  @sa EXIT_COND().
+*/
+#define ENTER_COND(C, M, S, O) enter_cond(C, M, S, O, __func__, __FILE__, __LINE__)
+
+/**
+  @def EXIT_COND(S)
+  End a wait on a condition
+  @param S the new stage to enter
+*/
+#define EXIT_COND(S) exit_cond(S, __func__, __FILE__, __LINE__)
+
 inline bool binlog_should_compress(size_t len)
 {
   return opt_bin_log_compress &&
     len >= opt_bin_log_compress_min_len;
 }
 
+void binlog_prepare_row_images(TABLE* table,
+                               enum_binlog_row_image row_image);
 
 /**
    Save thd sql_mode on instantiation.
@@ -7810,9 +8423,30 @@ class Sql_mode_save
   Sql_mode_save(THD *thd) : thd(thd), old_mode(thd->variables.sql_mode) {}
   ~Sql_mode_save() { thd->variables.sql_mode = old_mode; }
 
- private:
+ protected:
   THD *thd;
   sql_mode_t old_mode; // SQL mode saved at construction time.
+};
+
+
+/*
+  Suspend wakeup of subsequent commits for the lifetime of the
+  object and resume them when it goes out of scope.
+*/
+
+class Suspend_subsequent_commits
+{
+  THD *thd;
+  wait_for_commit *suspended_wfc;
+public:
+  Suspend_subsequent_commits(THD *thd_arg)
+    :thd(thd_arg), suspended_wfc(thd_arg->suspend_subsequent_commits())
+  {}
+  ~Suspend_subsequent_commits()
+  {
+    if (suspended_wfc)
+      thd->resume_subsequent_commits(suspended_wfc);
+  }
 };
 
 
@@ -7827,6 +8461,9 @@ public:
   Sql_mode_save_for_frm_handling(THD *thd)
    :Sql_mode_save(thd)
   {
+    if (thd->variables.sql_mode & MODE_ORACLE)
+      thd->variables.sql_mode|= IS_OR_WAS_ORACLE;
+
     /*
       - MODE_REAL_AS_FLOAT            affect only CREATE TABLE parsing
       + MODE_PIPES_AS_CONCAT          affect expression parsing
@@ -7856,6 +8493,12 @@ public:
                                 MODE_IGNORE_SPACE | MODE_NO_BACKSLASH_ESCAPES |
                                 MODE_ORACLE | MODE_EMPTY_STRING_IS_NULL);
   };
+
+  ~Sql_mode_save_for_frm_handling()
+  {
+    if (thd->variables.sql_mode & IS_OR_WAS_ORACLE)
+      thd->variables.sql_mode&= ~IS_OR_WAS_ORACLE;
+  }
 };
 
 
@@ -7947,66 +8590,6 @@ public:
 };
 
 
-class Identifier_chain2
-{
-  LEX_CSTRING m_name[2];
-public:
-  Identifier_chain2()
-   :m_name{Lex_cstring(), Lex_cstring()}
-  { }
-  Identifier_chain2(const LEX_CSTRING &a, const LEX_CSTRING &b)
-   :m_name{a, b}
-  { }
-
-  const LEX_CSTRING& operator [] (size_t i) const
-  {
-    return m_name[i];
-  }
-
-  static Identifier_chain2 split(const LEX_CSTRING &txt)
-  {
-    DBUG_ASSERT(txt.str[txt.length] == '\0'); // Expect 0-terminated input
-    const char *dot= strchr(txt.str, '.');
-    if (!dot)
-      return Identifier_chain2(Lex_cstring(), txt);
-    size_t length0= dot - txt.str;
-    Lex_cstring name0(txt.str, length0);
-    Lex_cstring name1(txt.str + length0 + 1, txt.length - length0 - 1);
-    return Identifier_chain2(name0, name1);
-  }
-
-  // Export as a qualified name string: 'db.name'
-  size_t make_qname(char *dst, size_t dstlen, bool casedn_part1) const
-  {
-    size_t res= my_snprintf(dst, dstlen, "%.*s.%.*s",
-                            (int) m_name[0].length, m_name[0].str,
-                            (int) m_name[1].length, m_name[1].str);
-    if (casedn_part1 && dstlen > m_name[0].length)
-      my_casedn_str(system_charset_info, dst + m_name[0].length + 1);
-    return res;
-  }
-
-  // Export as a qualified name string, allocate on mem_root.
-  LEX_CSTRING make_qname(MEM_ROOT *mem_root, bool casedn_part1) const
-  {
-    LEX_STRING dst;
-    /* format: [pkg + dot] + name + '\0' */
-    size_t dst_size= m_name[0].length + 1 /*dot*/ + m_name[1].length + 1/*\0*/;
-    if (unlikely(!(dst.str= (char*) alloc_root(mem_root, dst_size))))
-      return {NULL, 0};
-    if (!m_name[0].length)
-    {
-      DBUG_ASSERT(!casedn_part1); // Should not be called this way
-      dst.length= my_snprintf(dst.str, dst_size, "%.*s",
-                              (int) m_name[1].length, m_name[1].str);
-      return {dst.str, dst.length};
-    }
-    dst.length= make_qname(dst.str, dst_size, casedn_part1);
-    return {dst.str, dst.length};
-  }
-};
-
-
 /**
   This class resembles the SQL Standard schema qualified object name:
   <schema qualified name> ::= [ <schema name> <period> ] <qualified identifier>
@@ -8014,50 +8597,33 @@ public:
 class Database_qualified_name
 {
 public:
-  LEX_CSTRING m_db;
-  LEX_CSTRING m_name;
-  Database_qualified_name(const LEX_CSTRING *db, const LEX_CSTRING *name)
-   :m_db(*db), m_name(*name)
+  Lex_ident_db m_db;
+  Lex_cstring m_name; // no comparison semantics
+  Database_qualified_name()
   { }
-  Database_qualified_name(const LEX_CSTRING &db, const LEX_CSTRING &name)
+  Database_qualified_name(const Lex_ident_db &db, const LEX_CSTRING &name)
    :m_db(db), m_name(name)
   { }
-  Database_qualified_name(const char *db, size_t db_length,
-                          const char *name, size_t name_length)
+
+  Identifier_chain2 to_identifier_chain2() const
   {
-    m_db.str= db;
-    m_db.length= db_length;
-    m_name.str= name;
-    m_name.length= name_length;
+    return Identifier_chain2(m_db, m_name);
   }
 
-  bool eq(const Database_qualified_name *other) const
-  {
-    CHARSET_INFO *cs= lower_case_table_names ?
-                      &my_charset_utf8mb3_general_ci :
-                      &my_charset_utf8mb3_bin;
-    return
-      m_db.length == other->m_db.length &&
-      m_name.length == other->m_name.length &&
-      !cs->strnncoll(m_db.str, m_db.length,
-                     other->m_db.str, other->m_db.length) &&
-      !cs->strnncoll(m_name.str, m_name.length,
-                     other->m_name.str, other->m_name.length);
-  }
-  void copy(MEM_ROOT *mem_root, const LEX_CSTRING &db,
-                                const LEX_CSTRING &name);
 
-  // Export db and name as a qualified name string: 'db.name'
-  size_t make_qname(char *dst, size_t dstlen, bool casedn_name) const
+  bool eq_routine_name(const Database_qualified_name *other) const
   {
-    return Identifier_chain2(m_db, m_name).make_qname(dst, dstlen, casedn_name);
+
+    return m_db.streq_safe(other->m_db) &&
+           Lex_ident_routine(m_name).streq(other->m_name);
   }
-  // Export db and name as a qualified name string, allocate on mem_root.
-  LEX_CSTRING make_qname(MEM_ROOT *mem_root, bool casedn_name) const
-  {
-    DBUG_SLOW_ASSERT(ok_for_lower_case_names(m_db.str));
-    return Identifier_chain2(m_db, m_name).make_qname(mem_root, casedn_name);
-  }
+  /*
+    Make copies of "db" and "name" on the memory root in internal format:
+    - Lower-case "db" if lower-case-table-names==1.
+    - Preserve "name" as is.
+  */
+  bool copy_sp_name_internal(MEM_ROOT *mem_root, const Lex_ident_db &db,
+                             const LEX_CSTRING &name);
 
   bool make_package_routine_name(MEM_ROOT *mem_root,
                                  const LEX_CSTRING &package,
@@ -8067,8 +8633,7 @@ public:
     size_t length= package.length + 1 + routine.length + 1;
     if (unlikely(!(tmp= (char *) alloc_root(mem_root, length))))
       return true;
-    m_name.length= Identifier_chain2(package, routine).make_qname(tmp, length,
-                                                                  false);
+    m_name.length= Identifier_chain2(package, routine).make_qname(tmp, length);
     m_name.str= tmp;
     return false;
   }
@@ -8090,6 +8655,7 @@ public:
 
 class ErrConvDQName: public ErrConv
 {
+protected:
   const Database_qualified_name *m_name;
 public:
   ErrConvDQName(const Database_qualified_name *name)
@@ -8097,26 +8663,33 @@ public:
   { }
   LEX_CSTRING lex_cstring() const override
   {
-    size_t length= m_name->make_qname(err_buffer, sizeof(err_buffer), false);
-    return {err_buffer, length};
+    if (m_name->m_db.length)
+    {
+      size_t length= m_name->to_identifier_chain2().make_qname(err_buffer,
+                                                           sizeof(err_buffer));
+      return {err_buffer, length};
+    }
+    return {m_name->m_name.str, m_name->m_name.length};
   }
 };
+
 
 class Type_holder: public Sql_alloc,
                    public Item_args,
                    public Type_handler_hybrid_field_type,
-                   public Type_all_attributes
+                   public Type_all_attributes,
+                   public Type_extra_attributes
 {
-  const TYPELIB *m_typelib;
   bool m_maybe_null;
 public:
   Type_holder()
-   :m_typelib(NULL),
-    m_maybe_null(false)
+  :m_maybe_null(false)
   { }
 
   void set_type_maybe_null(bool maybe_null_arg) override
-  { m_maybe_null= maybe_null_arg; }
+  {
+    m_maybe_null= maybe_null_arg;
+  }
   bool get_maybe_null() const { return m_maybe_null; }
 
   decimal_digits_t decimal_precision() const override
@@ -8131,13 +8704,13 @@ public:
     DBUG_ASSERT(0);
     return 0;
   }
-  void set_typelib(const TYPELIB *typelib) override
+  Type_extra_attributes *type_extra_attributes_addr() override
   {
-    m_typelib= typelib;
+    return this;
   }
-  const TYPELIB *get_typelib() const override
+  const Type_extra_attributes type_extra_attributes() const override
   {
-    return m_typelib;
+    return *this;
   }
 
   bool aggregate_attributes(THD *thd)
@@ -8199,24 +8772,25 @@ public:
 void dbug_serve_apcs(THD *thd, int n_calls);
 #endif 
 
-class ScopedStatementReplication
+class StatementBinlog
 {
-public:
-  ScopedStatementReplication(THD *thd) :
-    saved_binlog_format(thd
-                        ? thd->set_current_stmt_binlog_format_stmt()
-                        : BINLOG_FORMAT_MIXED),
-    thd(thd)
-  {}
-  ~ScopedStatementReplication()
-  {
-    if (thd)
-      thd->restore_stmt_binlog_format(saved_binlog_format);
-  }
-
-private:
   const enum_binlog_format saved_binlog_format;
   THD *const thd;
+
+public:
+  StatementBinlog(THD *thd, bool need_stmt) :
+    saved_binlog_format(thd->get_current_stmt_binlog_format()),
+    thd(thd)
+  {
+    if (need_stmt && saved_binlog_format != BINLOG_FORMAT_STMT)
+    {
+      thd->set_current_stmt_binlog_format_stmt();
+    }
+  }
+  ~StatementBinlog()
+  {
+    thd->set_current_stmt_binlog_format(saved_binlog_format);
+  }
 };
 
 
@@ -8279,6 +8853,60 @@ void setup_tmp_table_column_bitmaps(TABLE *table, uchar *bitmaps,
 C_MODE_START
 void mariadb_sleep_for_space(unsigned int seconds);
 C_MODE_END
+
+#ifdef WITH_WSREP
+extern void wsrep_to_isolation_end(THD*);
+#endif
+/*
+  RAII utility class to ease binlogging with temporary setting
+  THD etc context and restoring the original one upon logger execution.
+*/
+class Write_log_with_flags
+{
+  THD*   m_thd;
+#ifdef WITH_WSREP
+  bool wsrep_to_isolation;
+#endif
+
+public:
+~Write_log_with_flags()
+  {
+    m_thd->set_binlog_flags_for_alter(0);
+    m_thd->set_binlog_start_alter_seq_no(0);
+#ifdef WITH_WSREP
+    if (wsrep_to_isolation)
+      wsrep_to_isolation_end(m_thd);
+#endif
+  }
+
+  Write_log_with_flags(THD *thd, uchar flags,
+                       bool do_wsrep_iso __attribute__((unused))= false) :
+    m_thd(thd)
+  {
+    m_thd->set_binlog_flags_for_alter(flags);
+#ifdef WITH_WSREP
+    wsrep_to_isolation= do_wsrep_iso && WSREP(m_thd);
+#endif
+  }
+};
+
+
+/**
+  Make a new string allocated on THD's mem-root.
+
+  @param thd        thread handler.
+  @param start_ptr  start of the new string.
+  @param end_ptr    end of the new string.
+
+  @return LEX_CSTRING object, containing a pointer to a newly
+  constructed/allocated string, and its length. The data member
+  LEX_CSTRING::str has the value nullptr in case of out-of-memory error.
+*/
+
+LEX_CSTRING make_string(THD *thd, const char *start_ptr,
+                        const char *end_ptr);
+
+#include "deprecation.h"
 
 #endif /* MYSQL_SERVER */
 #endif /* SQL_CLASS_INCLUDED */

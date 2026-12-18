@@ -33,11 +33,6 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
-
-#ifdef USE_PRAGMA_INTERFACE
-#pragma interface			/* gcc class implementation */
-#endif
-
 //#include <mysql.h>
 #include <my_global.h>
 #include <thr_lock.h>
@@ -182,6 +177,13 @@ public:
   virtual size_t max_query_size() const=0;
 
   virtual my_ulonglong affected_rows() const=0;
+  /*
+    Number of rows that matched the WHERE clause of the last statement.
+    For an UPDATE this can be larger than affected_rows() (rows that matched
+    but were left unchanged). When the server does not report it (e.g. for a
+    DELETE) this returns the same value as affected_rows().
+  */
+  virtual my_ulonglong matched_rows() const=0;
   virtual my_ulonglong last_insert_id() const=0;
 
   virtual int error_code()=0;
@@ -222,7 +224,6 @@ public:
   virtual int seek_position(FEDERATEDX_IO_RESULT **io_result,
                             const void *ref)=0;
   virtual void set_thd(void *thd) { }
-
 };
 
 
@@ -291,17 +292,16 @@ private:
                                       FEDERATEDX_IO_RESULT *result);
   bool create_where_from_key(String *to, KEY *key_info,
                              const key_range *start_key,
-                             const key_range *end_key,
-                             bool records_in_range, bool eq_range);
+                             const key_range *end_key, bool eq_range);
   int stash_remote_error();
 
   static federatedx_txn *get_txn(THD *thd, bool no_create= FALSE);
-  static int disconnect(handlerton *hton, MYSQL_THD thd);
-  static int savepoint_set(handlerton *hton, MYSQL_THD thd, void *sv);
-  static int savepoint_rollback(handlerton *hton, MYSQL_THD thd, void *sv);
-  static int savepoint_release(handlerton *hton, MYSQL_THD thd, void *sv);
-  static int commit(handlerton *hton, MYSQL_THD thd, bool all);
-  static int rollback(handlerton *hton, MYSQL_THD thd, bool all);
+  static int disconnect(MYSQL_THD thd);
+  static int savepoint_set(MYSQL_THD thd, void *sv);
+  static int savepoint_rollback(MYSQL_THD thd, void *sv);
+  static int savepoint_release(MYSQL_THD thd, void *sv);
+  static int commit(MYSQL_THD thd, bool all);
+  static int rollback(MYSQL_THD thd, bool all);
   static int discover_assisted(handlerton *, THD*, TABLE_SHARE *,
                                HA_CREATE_INFO *);
 
@@ -313,6 +313,8 @@ private:
                                      uint key_len,
                                      ha_rkey_function find_flag,
                                      FEDERATEDX_IO_RESULT **result);
+  int index_read_keep_result(uchar *buf, uint index, const uchar *key,
+                             uint key_len, ha_rkey_function find_flag);
   int real_query(const char *query, uint length);
   int real_connect(FEDERATEDX_SHARE *my_share, uint create_flag);
 public:
@@ -366,29 +368,31 @@ public:
     Talk to Kostja about this - how to get the
     number of rows * ...
     disk scan time on other side (block size, size of the row) + network time ...
-    The reason for "records * 1000" is that such a large number forces
-    this to use indexes "
+    The reason for "1000" is that such a large number forces this to use indexes "
   */
-  double scan_time() override
+  IO_AND_CPU_COST scan_time() override
   {
     DBUG_PRINT("info", ("records %lu", (ulong) stats.records));
-    return (double)(stats.records*1000);
+    return
+    {
+      0,
+        (double) (stats.mean_rec_length * stats.records)/8192 * DISK_READ_COST+
+        1000,
+    };
   }
-  /*
-    The next method will never be called if you do not implement indexes.
-  */
-  double read_time(uint index, uint ranges, ha_rows rows) override
+  IO_AND_CPU_COST keyread_time(uint index, ulong ranges, ha_rows rows,
+                               ulonglong blocks) override
   {
-    /*
-      Per Brian, this number is bugus, but this method must be implemented,
-      and at a later date, he intends to document this issue for handler code
-    */
-    return (double) rows /  20.0+1;
+    return {0, (double) (ranges + rows) * DISK_READ_COST };
+  }
+  IO_AND_CPU_COST rnd_pos_time(ha_rows rows) override
+  {
+    return {0, (double) rows * DISK_READ_COST };
   }
 
   const key_map *keys_to_use_for_scanning() override { return &key_map_full; }
   /*
-    Everything below are methods that we implment in ha_federatedx.cc.
+    Everything below are methods that we implement in ha_federatedx.cc.
 
     Most of these methods are not obligatory, skip them and
     MySQL will treat them as not implemented
@@ -405,8 +409,9 @@ public:
   ha_rows estimate_rows_upper_bound() override;
   int index_read(uchar *buf, const uchar *key,
                  uint key_len, enum ha_rkey_function find_flag) override;
-  int index_read_idx(uchar *buf, uint idx, const uchar *key,
-                     uint key_len, enum ha_rkey_function find_flag);
+  int index_read_idx_map(uchar *buf, uint index, const uchar *key,
+                         key_part_map keypart_map,
+                         enum ha_rkey_function find_flag) override;
   int index_next(uchar *buf) override;
   int index_end() override;
   int read_range_first(const key_range *start_key,
@@ -467,6 +472,8 @@ public:
   const FEDERATEDX_SHARE *get_federatedx_share() const { return share; }
   friend class ha_federatedx_derived_handler;
   friend class ha_federatedx_select_handler;
+  friend class ha_federatedx_multi_upddel_handler;
+  friend class federatedx_handler_base;
 };
 
 extern const char ident_quote_char;              // Character for quoting

@@ -30,6 +30,7 @@ let $debug= 0;
 
 # The server must support partitioning.
 --source include/have_partition.inc
+--source include/have_sequence.inc
 
 #------------------------------------------------------------------------------#
 # Engine specific settings and requirements
@@ -77,8 +78,9 @@ DROP TABLE t1;
 --echo #
 --echo # Bug#53676: Unexpected errors and possible table corruption on
 --echo #            ADD PARTITION and LOCK TABLE
+# Avoid a MDL conflict between statistics recalc and the DROP TABLE below
 CREATE TABLE t1 ( i INT NOT NULL AUTO_INCREMENT PRIMARY KEY, f INT )
-        ENGINE = InnoDB PARTITION BY HASH(i) PARTITIONS 2;
+        ENGINE = InnoDB STATS_PERSISTENT=0 PARTITION BY HASH(i) PARTITIONS 2;
 INSERT INTO t1 VALUES (2, 2), (3, 3), (4, 4), (5, 5);
 
 LOCK TABLE t1 READ;
@@ -232,3 +234,15 @@ DROP TABLE t1;
 
 --disconnect con2
 --connection default
+
+--echo #
+--echo # MDEV-27569  Valgrind/MSAN errors in ha_partition::swap_blobs()
+--echo #		for BLOB not in secondary index
+--echo #
+CREATE TABLE t1(f1 INT, f2 INT, f3 TEXT, KEY(f2),
+		PRIMARY KEY(f1))ENGINE=InnoDB
+		PARTITION BY HASH(f1) PARTITIONS 2;
+INSERT INTO t1(f1, f2) SELECT seq, seq%10 FROM seq_1_to_20;
+EXPLAIN SELECT * FROM t1 WHERE f1 >= 1900 or f2 in (2,4) LIMIT 1;
+SELECT * FROM t1 WHERE f1 >= 1900 or f2 in (2,4) LIMIT 1;
+DROP TABLE t1;

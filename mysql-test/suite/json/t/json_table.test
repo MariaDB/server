@@ -1,4 +1,5 @@
 --source include/have_sequence.inc
+--source include/test_db_charset_latin1.inc
 
 select * from json_table('[{"a": 1, "b": [11,111]}, {"a": 2, "b": [22,222]}]', '$[*]' COLUMNS( a INT PATH '$.a')) as tt;
 
@@ -69,6 +70,7 @@ insert into t1 select * from t1;
 
 set @save_optimizer_switch=@@optimizer_switch;
 set optimizer_switch='firstmatch=off';
+--sorted_result
 select * from 
   json_table('[{"color": "blue", "price": 50},
                      {"color": "red", "price": 100}]',
@@ -144,6 +146,7 @@ create view v2 as select * from   json_table('[{"co\\\\lor": "blue", "price": 50
 select * from v2;
 drop view v2;
 
+--source include/explain-no-costs.inc
 explain format=json select * from
   json_table('[{"a": 1, "b": [11,111]}, {"a": 2, "b": [22,222]}]', '$[*]' COLUMNS( a INT PATH '$.a')) as tt;
 explain select * from
@@ -414,7 +417,7 @@ SELECT * FROM JSON_TABLE(CONVERT('{"x":1}' USING utf8mb4), '$' COLUMNS(a INT PAT
 --echo #
 SET NAMES utf8;
 SELECT * FROM ( SELECT * FROM JSON_TABLE('{}', '$' COLUMNS( a BINARY(12) PATH '$.*', b VARCHAR(40) PATH '$[*]', c VARCHAR(8) PATH '$**.*')) AS jt ) AS sq;
-SET NAMES default;
+SET NAMES latin1;
 
 --echo #
 --echo # MDEV-25189 JSON_TABLE: Assertion `l_offset >= 0 && table->s->rec_buff_length - l_offset > 0' failed upon CREATE .. SELECT.
@@ -422,7 +425,7 @@ SET NAMES default;
 SET NAMES utf8;
 CREATE TABLE t1 AS SELECT * FROM JSON_TABLE('{}', '$' COLUMNS(a CHAR(16) PATH '$.*', b TIMESTAMP PATH '$**.*')) AS jt;
 DROP TABLE t1;
-SET NAMES default;
+SET NAMES latin1;
 
 
 --echo #
@@ -810,7 +813,7 @@ select * from json_table( '[{"a":"asd"}, {"a":123}, {"a":[]}, {"a":{}} ]', '$[*]
 --echo #
 select * from json_table('{"a":"foo", "b":1, "c":1000}', '$.*' columns(converted tinyint path '$', original text path '$')) as jt;
  
-select * from json_table('{"a":"foo", "b":1, "c":1000}', '$.*' columns(converted tinyint path '$', original text path '$')) as jt order by converted;
+select * from json_table('{"a":"foo", "b":1, "c":1000}', '$.*' columns(converted tinyint path '$', original text path '$')) as jt order by converted, original;
  
 select * from json_table('{"a":"foo", "b":1, "c":1000}', '$.*' columns(converted tinyint path '$', original text path '$')) as jt order by original;
 
@@ -917,6 +920,426 @@ show create view v;
 drop view v;
 
 
---echo #
 --echo # End of 10.6 tests
+
 --echo #
+--echo #  MDEV-27743 Remove Lex::charset
+--echo #
+
+SELECT collation(name)
+FROM json_table('[{"name":"Jeans"}]', '$[*]'
+  COLUMNS(
+    name  VARCHAR(10) PATH '$.name'
+  )
+) AS jt;
+
+SELECT collation(name)
+FROM json_table('[{"name":"Jeans"}]', '$[*]'
+  COLUMNS(
+    name  VARCHAR(10) COLLATE DEFAULT PATH '$.name'
+  )
+) AS jt;
+
+SELECT collation(name)
+FROM json_table('[{"name":"Jeans"}]', '$[*]'
+  COLUMNS(
+    name  VARCHAR(10) BINARY PATH '$.name'
+  )
+) AS jt;
+
+
+CREATE VIEW v1 AS
+SELECT *
+FROM json_table('[{"name":"Jeans"}]', '$[*]'
+  COLUMNS(
+    name  VARCHAR(10) PATH '$.name'
+  )
+) AS jt;
+SHOW CREATE VIEW v1;
+SELECT collation(name) FROM v1;
+DROP VIEW v1;
+
+CREATE VIEW v1 AS
+SELECT *
+FROM json_table('[{"name":"Jeans"}]', '$[*]'
+  COLUMNS(
+    name  VARCHAR(10) COLLATE DEFAULT PATH '$.name'
+  )
+) AS jt;
+SHOW CREATE VIEW v1;
+SELECT collation(name) FROM v1;
+DROP VIEW v1;
+
+CREATE VIEW v1 AS
+SELECT *
+FROM json_table('[{"name":"Jeans"}]', '$[*]'
+  COLUMNS(
+    name  VARCHAR(10) BINARY PATH '$.name'
+  )
+) AS jt;
+SHOW CREATE VIEW v1;
+SELECT collation(name) FROM v1;
+DROP VIEW v1;
+
+--echo #
+--echo # MDEV-28319: Assertion `cur_step->type & JSON_PATH_KEY' failed in json_find_path
+--echo #
+
+SELECT * FROM JSON_TABLE('{"foo":{"bar":1},"qux":2}', '$' COLUMNS(c1 VARCHAR(8) PATH '$[0]', c2 CHAR(8) PATH '$.*.x')) AS js;
+
+
+--echo #
+--echo # MDEV-29446 Change SHOW CREATE TABLE to display default collations
+--echo #
+
+CREATE VIEW v1 AS
+SELECT * FROM
+JSON_TABLE('[{"name":"Laptop"}]', '$[*]'
+COLUMNS
+(
+  name VARCHAR(10) CHARACTER SET latin1 PATH '$.name')
+) AS jt;
+SHOW CREATE VIEW v1;
+DROP VIEW v1;
+
+CREATE VIEW v1 AS
+SELECT * FROM
+JSON_TABLE('[{"name":"Laptop"}]', '$[*]'
+COLUMNS
+(
+  name VARCHAR(10) CHARACTER SET utf8mb3 PATH '$.name')
+) AS jt;
+SHOW CREATE VIEW v1;
+DROP VIEW v1;
+
+CREATE VIEW v1 AS
+SELECT * FROM
+JSON_TABLE('[{"name":"Laptop"}]', '$[*]'
+COLUMNS
+(
+  name VARCHAR(10) CHARACTER SET BINARY PATH '$.name')
+) AS jt;
+SHOW CREATE VIEW v1;
+DROP VIEW v1;
+
+# ENUM is not supported yet in JSON_TABLE.
+# But if it is eventually supported, the below
+# test should be modified to make sure that "CHARACTER SET BINARY"
+# is not followed by "COLLATE BINARY".
+--error ER_PARSE_ERROR
+CREATE VIEW v1 AS
+SELECT * FROM
+JSON_TABLE('[{"name":"Laptop"}]', '$[*]'
+COLUMNS
+(
+  name ENUM('Laptop') CHARACTER SET BINARY PATH '$.name')
+) AS jt;
+
+--echo # End of 10.9 tests
+
+--echo #
+--echo # MDEV-27898 CREATE VIEW AS SELECT FROM JSON_TABLE column requires global privileges
+--echo #
+
+--echo # Beginning of 10.11 tests
+
+create view v1 as (select * from
+	json_table('[{"a":"1"}]', '$[*]' columns(a int path '$.a')  ) as jt);
+
+create user u1@localhost;
+grant ALL on test.* to u1@localhost;
+
+--connect (con1,localhost,u1,,test)
+
+create view v2 as
+	(select * from json_table('[{"a":"1"}]', '$[*]' columns(a int path '$.a')  ) as jt);
+
+disconnect con1;
+connection default;
+DROP VIEW v2;
+DROP VIEW v1;
+DROP USER u1@localhost;
+
+--echo #
+--echo # MDEV-34081: View containing JSON_TABLE does not return JSON
+--echo #
+
+CREATE OR REPLACE VIEW test_view AS SELECT * FROM JSON_TABLE('
+[
+  {
+    "caption": "First Element",
+    "value": 1
+  },
+  {
+    "caption": "Second Element",
+    "value": 2
+  }
+]
+', '$[*]' COLUMNS(
+  caption VARCHAR(200) PATH '$.caption', 
+  whole_block JSON PATH '$')) t;
+ 
+SELECT * FROM test_view;
+
+SELECT * FROM JSON_TABLE('
+[
+  {
+    "caption": "First Element",
+    "value": 1
+  },
+  {
+    "caption": "Second Element",
+    "value": 2
+  }
+]
+', '$[*]' COLUMNS(
+  caption VARCHAR(200) PATH '$.caption', 
+  whole_block JSON PATH '$')) t;
+
+DROP VIEW test_view;
+
+
+--echo #
+--echo # MDEV-36764: Unexpected collation when using json_table
+--echo #
+
+CREATE DATABASE collation_testing CHARACTER SET='utf8mb4' COLLATE='utf8mb4_uca1400_ai_ci';
+USE collation_testing;
+
+CREATE TABLE table_with_longtext_column (column_with_json LONGTEXT);
+INSERT INTO table_with_longtext_column VALUES ('[{"property": "value"}]');
+
+SELECT COLLATION(column_with_json) FROM table_with_longtext_column;
+SELECT COLLATION(JSON_VALUE(column_with_json, "$.value")) FROM table_with_longtext_column;
+SELECT COLLATION(virtual_table_from_json.property) FROM JSON_TABLE((SELECT column_with_json FROM table_with_longtext_column),'$[*]' COLUMNS (property varchar(100) path '$.property')) AS virtual_table_from_json;
+
+DROP TABLE table_with_longtext_column;
+DROP DATABASE collation_testing;
+USE test;
+
+--echo #
+--echo # MDEV-39969: JSON_TABLE conversion of numeric values to BIT
+--echo #
+
+SELECT ord, b+0 AS bit_value
+FROM JSON_TABLE('[0,1]', '$[*]'
+  COLUMNS (ord FOR ORDINALITY, b BIT(1) PATH '$')) AS jt ORDER BY ord;
+SELECT ord, b+0 AS bit_value
+FROM JSON_TABLE('[0,2,255,256,0.4,0.5,1.5,1e1,1e-1]', '$[*]'
+  COLUMNS (ord FOR ORDINALITY, b BIT(9) PATH '$')) AS jt ORDER BY ord;
+SELECT ord, b+0 AS bit_value, b+0 = u AS matches_unsigned
+FROM JSON_TABLE('[9223372036854775808,18446744073709551615]', '$[*]'
+  COLUMNS (ord FOR ORDINALITY, b BIT(64) PATH '$',
+           u BIGINT UNSIGNED PATH '$')) AS jt ORDER BY ord;
+SELECT ord, b+0 AS bit_value, i, s
+FROM JSON_TABLE('[false,true]', '$[*]'
+  COLUMNS (ord FOR ORDINALITY, b BIT(1) PATH '$',
+           i INT PATH '$', s VARCHAR(5) PATH '$')) AS jt ORDER BY ord;
+SELECT ord, b+0 AS bit_value
+FROM JSON_TABLE('["0","1",null]', '$[*]'
+  COLUMNS (ord FOR ORDINALITY, b BIT(8) PATH '$')) AS jt ORDER BY ord;
+SELECT i, d, f = 1e100 AS real_value_matches, s, dt
+FROM JSON_TABLE('[{"n":1e2,"f":1e100,"d":20260924}]', '$[*]'
+  COLUMNS (i INT PATH '$.n', d DECIMAL(6,2) PATH '$.n',
+           f DOUBLE PATH '$.f', s VARCHAR(10) PATH '$.n',
+           dt DATE PATH '$.d')) AS jt;
+SELECT ord, b+0 AS bit_value, s
+FROM JSON_TABLE(CONVERT('[false,true,0,1]' USING utf8mb4), '$[*]'
+  COLUMNS (ord FOR ORDINALITY, b BIT(1) PATH '$',
+           s VARCHAR(5) PATH '$')) AS jt ORDER BY ord;
+
+# Out-of-range numeric conversions use the configured ON ERROR response.
+SELECT b+0 AS bit_value
+FROM JSON_TABLE('[2]', '$[*]' COLUMNS (b BIT(1) PATH '$')) AS jt;
+SELECT b+0 AS bit_value
+FROM JSON_TABLE('[2]', '$[*]'
+  COLUMNS (b BIT(1) PATH '$' NULL ON ERROR)) AS jt;
+SELECT b+0 AS bit_value
+FROM JSON_TABLE('[256]', '$[*]'
+  COLUMNS (b BIT(8) PATH '$' DEFAULT 'A' ON ERROR)) AS jt;
+--error ER_JSON_TABLE_ERROR_ON_FIELD
+SELECT b+0 AS bit_value
+FROM JSON_TABLE('[2]', '$[*]'
+  COLUMNS (b BIT(1) PATH '$' ERROR ON ERROR)) AS jt;
+SELECT ord, b+0 AS bit_value
+FROM JSON_TABLE('[-1,18446744073709551616,1e1000]', '$[*]'
+  COLUMNS (ord FOR ORDINALITY, b BIT(64) PATH '$')) AS jt ORDER BY ord;
+
+# JSON structure errors still use the configured ON ERROR response.
+SELECT ord, b+0 AS bit_value
+FROM JSON_TABLE('[{},[]]', '$[*]'
+  COLUMNS (ord FOR ORDINALITY, b BIT(1) PATH '$' NULL ON ERROR)) AS jt
+ORDER BY ord;
+SELECT b+0 AS bit_value
+FROM JSON_TABLE('[{}]', '$[*]'
+  COLUMNS (b BIT(8) PATH '$' DEFAULT 'A' ON ERROR)) AS jt;
+--error ER_JSON_TABLE_SCALAR_EXPECTED
+SELECT b+0 AS bit_value
+FROM JSON_TABLE('[{}]', '$[*]'
+  COLUMNS (b BIT(1) PATH '$' ERROR ON ERROR)) AS jt;
+SELECT b+0 AS bit_value
+FROM JSON_TABLE('[{}]', '$[*]'
+  COLUMNS (b BIT(8) PATH '$.missing' DEFAULT 'A' ON EMPTY)) AS jt;
+
+--echo #
+--echo # MDEV-39938 JSON_TABLE row path and NESTED PATH ignore negative
+--echo # indexes and 'last'
+--echo #
+
+select n, v, j from json_table('[10,20,30,40]', '$[1 to 2]'
+  columns(n for ordinality, v int path '$', j json path '$')) as jt;
+select n, v from json_table('[10,20,30]', '$[-1]'
+  columns(n for ordinality, v int path '$')) as jt;
+select n, v from json_table('[10,20,30]', '$[last]'
+  columns(n for ordinality, v int path '$')) as jt;
+select n, v from json_table('[10,20,30]', '$[last-1]'
+  columns(n for ordinality, v int path '$')) as jt;
+select n, v from json_table('[10,20,30]', '$[1 to last]'
+  columns(n for ordinality, v int path '$')) as jt;
+select n, v from json_table('[10,20,30]', '$[-2 to -1]'
+  columns(n for ordinality, v int path '$')) as jt;
+select n, v from json_table('{"a":[10,20,30]}', '$.a[last]'
+  columns(n for ordinality, v int path '$')) as jt;
+--echo # Each array has its own size
+select n, v from json_table('[{"a":[1,2]},{"a":[3,4,5]},{"a":[]}]',
+  '$[*].a[last]' columns(n for ordinality, v int path '$')) as jt;
+select n, v from json_table('[[1,[2,3]],[4,5,[6,7,8]]]', '$[last][last][0]'
+  columns(n for ordinality, v int path '$')) as jt;
+--echo # NESTED PATH
+select * from json_table('[{"a":[1,2,3]}]', '$[*]'
+  columns(c int path '$.a[last]',
+          nested path '$.a[last]' columns (v int path '$'))) as jt;
+select * from json_table('[{"a":[1,2,3]}]', '$[*]'
+  columns(nested path '$.a[0 to 1]' columns (v int path '$'))) as jt;
+select * from json_table('[{"a":[1,2,3]},{"a":[4,5]}]', '$[*]'
+  columns(n for ordinality,
+          nested path '$.a[last-1 to last]' columns (v int path '$'))) as jt;
+select * from json_table('{"x":[[1,2],[3,4,5]]}', '$.x[last]'
+  columns(nested path '$[-1]' columns (v int path '$'))) as jt;
+--echo # Invalid JSON is still reported
+--error ER_JSON_EOS
+select * from json_table('[1,2', '$[last]'
+  columns(v int path '$')) as jt;
+
+--echo #
+--echo # Arrays of different sizes in the rows of a table
+--echo #
+create table t2 (id int, j varchar(100));
+insert into t2 values (1,'[1,2]'),
+                      (2,'[1,2,3]'),
+                      (3,'[]'),
+                      (4,'[7]');
+select id, n, v from t2, json_table(t2.j, '$[last]'
+  columns(n for ordinality, v int path '$')) as jt order by id;
+
+insert into t2 values (5,'{"a":[1,2]}'),
+                      (6,'{"a":[3,4,5]}'),
+                      (7,'{"a":[]}'),
+                      (8,'{"a":[9]}');
+select id, v from t2, json_table(t2.j, '$'
+  columns(nested path '$.a[last]' columns (v int path '$'))) as jt
+  where id > 4 order by id;
+drop table t2;
+--echo #
+--echo # Invalid JSON under a negative NESTED PATH
+--echo #
+--error ER_JSON_EOS
+select * from json_table('[{"a":[1,2,3]},{"a":[4,5', '$[*]'
+  columns(nested path '$.a[last]' columns (v int path '$'))) as jt;
+
+--echo # End of 10.11 test
+
+use test;
+--echo #
+--echo # MDEV-29390: Improve coverage for UPDATE and DELETE statements in MTR test suites
+--echo #
+
+--echo # Multi-update with JSON_TABLE
+
+create table  t1 ( name  varchar(10), 
+   color varchar(10),
+   price decimal(8,2),
+   instock BOOLEAN);
+
+insert into t1 values ("Laptop", "black", 20000, 1);
+insert into t1 values ("Jacket", "brown", 5000, 1);
+insert into t1 values ("Jeans", "blue", 5000, 1);
+
+select * from t1;
+
+set @json='
+[
+  {"name":"Laptop", "color":"black", "price":"1000", "ordered":"3"},
+  {"name":"Jeans",  "color":"blue",  "ordered":"0"},
+  {"name":"Phone",  "color":"red",  "ordered":"0"}
+]';
+
+select * from json_table(@json, '$[*]' 
+  columns(
+   name  varchar(10) path '$.name', 
+   color varchar(10) path '$.color',
+   price decimal(8,2) path '$.price',
+   ordered boolean path '$.ordered' ) 
+) as jt;
+
+explain update t1, JSON_TABLE(@json,'$[*]'  
+    COLUMNS (
+        name  varchar(10) path '$.name',
+        color varchar(10) path '$.color',
+        price decimal(8,2) path '$.price',
+        ordered boolean path '$.ordered'
+    )) AS jt1
+  SET t1.instock=0 where t1.name=jt1.name and jt1.ordered=3;
+
+update t1, JSON_TABLE(@json,'$[*]'  
+    COLUMNS (
+        name  varchar(10) path '$.name',
+        color varchar(10) path '$.color',
+        price decimal(8,2) path '$.price',
+        ordered boolean path '$.ordered'
+    )) AS jt1
+  SET t1.instock=0 where t1.name=jt1.name and jt1.ordered=2;
+
+select * from t1;
+
+explain update t1
+  SET t1.instock=2 where t1.name in (
+    select jt1.name from json_table(@json, '$[*]' 
+      columns(
+      name  varchar(10) path '$.name', 
+      color varchar(10) path '$.color',
+      price decimal(8,2) path '$.price',
+      ordered boolean path '$.ordered' ) 
+    ) as jt1);
+
+
+update t1
+  SET t1.instock=2 where t1.name in (
+    select jt1.name from json_table(@json, '$[*]' 
+      columns(
+      name  varchar(10) path '$.name', 
+      color varchar(10) path '$.color',
+      price decimal(8,2) path '$.price',
+      ordered boolean path '$.ordered' ) 
+    ) as jt1);
+
+select * from t1;
+
+
+-- error ER_NON_UPDATABLE_TABLE
+update t1, JSON_TABLE(@json,'$[*]'  
+    COLUMNS (
+        name  varchar(10) path '$.name',
+        color varchar(10) path '$.color',
+        price decimal(8,2) path '$.price',
+        ordered boolean path '$.ordered'
+    )) AS jt1
+  SET t1.instock=0, jt1.ordered=1  where t1.name=jt1.name;
+
+select * from t1;
+
+drop table t1;
+
+--echo # End of 11.0 tests
+
+--source include/test_db_charset_restore.inc

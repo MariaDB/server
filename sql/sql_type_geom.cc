@@ -16,11 +16,27 @@
 
 #include "mariadb.h"
 
-#ifdef HAVE_SPATIAL
-
 #include "sql_class.h"
 #include "sql_type_geom.h"
 #include "item_geofunc.h"
+
+
+class GeomTypeStr: public BinaryStringBuffer<64>
+{
+public:
+  GeomTypeStr(const Type_handler &th, const Type_geom_attributes &gattr)
+  {
+    append_char('`');
+    append(th.name().lex_cstring());
+    append_char(' ');
+    append(STRING_WITH_LEN("ref_system_id="));
+    append_ulonglong(gattr.get_srid());
+    append_char('`');
+    DBUG_ASSERT(str_length < Alloced_length);
+    Ptr[str_length]= '\0';
+  }
+};
+
 
 Named_type_handler<Type_handler_geometry> type_handler_geometry("geometry");
 Named_type_handler<Type_handler_point> type_handler_point("point");
@@ -240,6 +256,24 @@ const Type_handler *Type_handler_geometry::type_handler_for_comparison() const
 }
 
 
+const Type_handler*
+Type_handler_geometry::type_handler_for_tmp_table(const Item *,
+                                                  const Tmp_field_param *param)
+                                                                          const
+{
+  if (param->group_concat())
+  {
+   /*
+     Field_geom::store() asserts !table->blob_storage, but GROUP_CONCAT
+     with ORDER BY/DISTINCT sets blob_storage on its temp table.
+     Downgrade to plain Field_blob.
+   */
+    return &type_handler_long_blob;
+  }
+  return this;
+}
+
+
 Field *Type_handler_geometry::make_conversion_table_field(MEM_ROOT *root,
                                                           TABLE *table,
                                                           uint metadata,
@@ -256,23 +290,31 @@ Field *Type_handler_geometry::make_conversion_table_field(MEM_ROOT *root,
   const Field_geom *fg= static_cast<const Field_geom*>(target);
   return new (root)
          Field_geom(NULL, (uchar *) "", 1, Field::NONE, &empty_clex_str,
-                    table->s, 4, fg->type_handler_geom(), fg->srid);
+                    table->s, 4, fg->type_handler_geom(), *fg);
 }
 
 
-bool Type_handler_geometry::
-       Column_definition_fix_attributes(Column_definition *def) const
+bool Type_handler_geometry::Column_definition_set_attributes(THD *thd,
+                                                Column_definition *def,
+                                                const Lex_field_type_st &attr,
+                                                column_definition_type_t type)
+                                                const
 {
+  if (Type_handler_string_result::Column_definition_set_attributes(thd, def,
+                                                                   attr, type))
+    return true;
   def->flags|= BLOB_FLAG;
   return false;
 }
+
 
 void Type_handler_geometry::
        Column_definition_reuse_fix_attributes(THD *thd,
                                               Column_definition *def,
                                               const Field *field) const
 {
-  def->srid= ((Field_geom*) field)->srid;
+  DBUG_ASSERT(dynamic_cast<const Field_geom*>(field));
+  static_cast<const Field_geom*>(field)->Type_geom_attributes::store(def);
 }
 
 
@@ -280,8 +322,7 @@ bool Type_handler_geometry::
        Column_definition_prepare_stage1(THD *thd,
                                         MEM_ROOT *mem_root,
                                         Column_definition *def,
-                                        handler *file,
-                                        ulonglong table_flags,
+                                        column_definition_type_t type,
                                         const Column_derived_attributes
                                               *derived_attr) const
 {
@@ -487,13 +528,41 @@ Field *Type_handler_geometry::make_table_field(MEM_ROOT *root,
 {
   return new (root)
          Field_geom(addr.ptr(), addr.null_ptr(), addr.null_bit(),
-                    Field::NONE, name, share, 4, this, 0);
+                    Field::NONE, name, share, 4, this,
+                    Type_geom_attributes(attr.type_extra_attributes()));
+}
+
+
+Field *Type_handler_geometry::make_table_field_ex(MEM_ROOT *root,
+                                             const LEX_CSTRING *name,
+                                             const Record_addr &addr,
+                                             const Type_all_attributes &attr,
+                                             const Tmp_field_param *param,
+                                             TABLE_SHARE *share) const
+{
+  if (param->part_of_unique_key())
+  {
+    /* Unique keys parts must be of type blob_key for memory tables */
+    return type_handler_blob_key.
+      make_table_field(root, name, addr, attr, share);
+  }
+  if (param->group_concat())
+  {
+    /*
+      Field_geom::store() asserts !table->blob_storage, but GROUP_CONCAT
+      with ORDER BY/DISTINCT sets blob_storage on its temp table.
+      Downgrade to plain Field_blob.
+    */
+    return type_handler_long_blob.
+             make_table_field(root, name, addr, attr, share);
+  }
+  return make_table_field(root, name, addr, attr, share);
 }
 
 
 bool Type_handler_geometry::
        Item_hybrid_func_fix_attributes(THD *thd,
-                                       const LEX_CSTRING &func_name,
+                                       const LEX_CSTRING &op_name,
                                        Type_handler_hybrid_field_type *handler,
                                        Type_all_attributes *func,
                                        Item **items, uint nitems) const
@@ -504,6 +573,24 @@ bool Type_handler_geometry::
   func->decimals= 0;
   func->max_length= (uint32) UINT_MAX32;
   func->set_type_maybe_null(true);
+  Type_extra_attributes *func_eattr= func->type_extra_attributes_addr();
+  if (func_eattr && nitems > 0)
+  {
+    Type_geom_attributes gattr(items[0]->type_extra_attributes());
+    for (uint32 i= 1; i < nitems; i++)
+    {
+      const Type_geom_attributes gattr1(items[i]->type_extra_attributes());
+      if (gattr.join(gattr1))
+      {
+        my_error(ER_ILLEGAL_PARAMETER_DATA_TYPES2_FOR_OPERATION, MYF(0),
+                 GeomTypeStr(*items[i-1]->type_handler(), gattr).ptr(),
+                 GeomTypeStr(*items[i]->type_handler(), gattr1).ptr(),
+                 op_name.str);
+        return true;
+      }
+    }
+    gattr.store(func_eattr);
+  }
   return false;
 }
 
@@ -661,7 +748,8 @@ Field *Type_handler_geometry::
   return new (root)
     Field_geom(rec.ptr(), rec.null_ptr(), rec.null_bit(),
                attr->unireg_check, name, share,
-               attr->pack_flag_to_pack_length(), this, attr->srid);
+               attr->pack_flag_to_pack_length(), this,
+               Type_geom_attributes(*attr));
 }
 
 
@@ -709,7 +797,7 @@ Type_handler_geometry::
     cbuf[5]= (uchar) def.decimals;
 
     cbuf[6]= FIELDGEOM_SRID;
-    int4store(cbuf + 7, ((uint32) def.srid));
+    int4store(cbuf + 7, Type_geom_attributes(def).get_srid());
 
     cbuf[11]= FIELDGEOM_END;
   }
@@ -776,11 +864,13 @@ bool Type_handler_geometry::
 {
   uint gis_opt_read, gis_length, gis_decimals;
   Field_geom::storage_type st_type;
+  uint32 srid= 0;
   attr->frm_unpack_basic(buffer);
   gis_opt_read= gis_field_options_read(gis_options->str,
                                        gis_options->length,
                                        &st_type, &gis_length,
-                                       &gis_decimals, &attr->srid);
+                                       &gis_decimals, &srid);
+  Type_geom_attributes(srid).store(attr);
   gis_options->str+= gis_opt_read;
   gis_options->length-= gis_opt_read;
   return false;
@@ -841,6 +931,7 @@ int Field_geom::store_decimal(const my_decimal *)
 
 int Field_geom::store(const char *from, size_t length, CHARSET_INFO *cs)
 {
+  DBUG_ASSERT(!table->blob_storage);
   const char *dummy;
   Geometry_buffer buffer;
   Geometry *geom;
@@ -956,11 +1047,99 @@ uint Field_geom::get_key_image(uchar *buff,uint length, const uchar *ptr_arg,
   return Field_blob::get_key_image_itRAW(ptr_arg, buff, length);
 }
 
+/*
+  @brief
+    Print the value of a key part over a GEOMETRY column.
+
+  @detail
+    SPATIAL indexes do not store the column value. They store its MBR
+    (Minimum Bounding Rectangle) instead, as four doubles:
+      xmin, xmax, ymin, ymax
+    Print the MBR as a WKT POLYGON, with the same vertex order
+    ST_Envelope() uses (see Geometry::envelope()). That does not hold for
+    an unparsable geometry (or a value shorter than SRID_SIZE): its key
+    image is all-zero (see Geometry::get_key_image_itMBR()), which this
+    function prints as the same POLYGON a real MBR at the origin would
+    produce. An empty GEOMETRYCOLLECTION has a successful but default MBR
+    (DBL_MAX/-DBL_MAX bounds, see MBR::MBR()), which prints as a huge
+    inverted POLYGON. ST_Envelope() is unambiguous for the empty case, as
+    it returns an empty GEOMETRYCOLLECTION for a geometry with no MBR.
+    For the other index types the key holds the value (or its prefix),
+    which is printed by Field::print_key_part_value().
+*/
+
+void Field_geom::print_key_part_value(String *out, const uchar *key,
+                                      uint32 length, imagetype image_type)
+{
+  if (image_type != itMBR)
+  {
+    Field::print_key_part_value(out, key, length, image_type);
+    return;
+  }
+
+  /*
+    The key part is expected to hold a full MBR (four doubles). A shorter
+    key part should not happen for a SPATIAL index, whose key_part->length
+    is always SIZEOF_STORED_DOUBLE * 4. The assert documents that; the
+    fallback is kept because this runs while producing optimizer trace and
+    context output, which must not read past the key (or crash) even if
+    an invariant is broken elsewhere.
+  */
+  DBUG_ASSERT(length >= SIZEOF_STORED_DOUBLE * 4);
+  if (length < SIZEOF_STORED_DOUBLE * 4)
+  {
+    out->append(STRING_WITH_LEN("<invalid MBR key length>"));
+    return;
+  }
+
+  /*
+    SPATIAL keys do not support NULL: the column must be NOT NULL
+    (ER_INDEX_CANNOT_HAVE_NULL, raised in mysql_prepare_create_table()),
+    and Item_func_spatial_rel::get_mm_leaf() builds no range otherwise.
+  */
+  DBUG_ASSERT(!real_maybe_null() || !*key);
+  if (real_maybe_null())
+  {
+    // Be graceful about a NULL key here, as this is only used for printing.
+    if (*key)
+    {
+      out->append(NULL_clex_str);
+      return;
+    }
+    key++;                                      // Skip the null byte
+  }
+
+  double xmin, xmax, ymin, ymax;
+  float8get(xmin, key);
+  float8get(xmax, key + SIZEOF_STORED_DOUBLE);
+  float8get(ymin, key + SIZEOF_STORED_DOUBLE * 2);
+  float8get(ymax, key + SIZEOF_STORED_DOUBLE * 3);
+
+  const double points[5][2]= {{xmin, ymin}, {xmax, ymin}, {xmax, ymax},
+                              {xmin, ymax}, {xmin, ymin}};
+  /*
+    2 * array_elements(points) doubles, plus "POLYGON((", "))", the commas and
+    spaces between them (32 bytes is ample slack for those separators).
+  */
+  if (out->reserve(MY_GCVT_MAX_FIELD_WIDTH * array_elements(points) * 2 + 32))
+    return;     // Out of memory, the allocator has already raised the error
+
+  out->qs_append(STRING_WITH_LEN("POLYGON(("));
+  for (uint i= 0; i < array_elements(points); i++)
+  {
+    if (i)
+      out->qs_append(',');
+    out->qs_append(points[i][0]);
+    out->qs_append(' ');
+    out->qs_append(points[i][1]);
+  }
+  out->qs_append(STRING_WITH_LEN("))"));
+}
+
+
 Binlog_type_info Field_geom::binlog_type_info() const
 {
   DBUG_ASSERT(Field_geom::type() == binlog_type());
-  return Binlog_type_info(Field_geom::type(), pack_length_no_ptr(), 1,
+  return Binlog_type_info(Field_geom::type(), length_size(), 1,
                           field_charset(), type_handler_geom()->geometry_type());
 }
-
-#endif // HAVE_SPATIAL

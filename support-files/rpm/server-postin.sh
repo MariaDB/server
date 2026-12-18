@@ -57,10 +57,6 @@ if [ $1 = 1 ] ; then
 
   # Change permissions again to fix any new files.
   chown -R %{mysqld_user}:%{mysqld_group} $datadir
-
-  # Fix permissions for the permission database so that only the user
-  # can read them.
-  chmod -R og-rw $datadir/mysql
 fi
 
 # install SELinux files - but don't override existing ones
@@ -69,7 +65,7 @@ SEDOMPROG=$SETARGETDIR/domains/program
 SECONPROG=$SETARGETDIR/file_contexts/program
 
 if [ -x /usr/sbin/semodule ] ; then
-  /usr/sbin/semodule -i /usr/share/mysql/policy/selinux/mariadb.pp
+  /usr/sbin/semodule -i /usr/share/mariadb/policy/selinux/mariadb.pp
 fi
 
 if [ -x /sbin/restorecon -a -d /var/lib/mysql ] ; then

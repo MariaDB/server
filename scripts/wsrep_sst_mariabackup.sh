@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 
 set -ue
-
-# Copyright (C) 2017-2024 MariaDB
+# For script debugging
+# set -uex
+#
+# Copyright (C) 2017-2025 MariaDB
 # Copyright (C) 2013 Percona Inc
 #
 # This program is free software; you can redistribute it and/or modify
@@ -22,7 +24,7 @@ set -ue
 # This is a reference script for mariadb-backup-based state snapshot transfer.
 
 # Documentation:
-# https://mariadb.com/kb/en/mariabackup-overview/
+# https://mariadb.com/docs/server/server-usage/backup-and-restore/mariadb-backup/mariadb-backup-overview
 # Make sure to read that before proceeding!
 
 . $(dirname "$0")/wsrep_sst_common
@@ -35,7 +37,7 @@ fi
 
 BACKUP_PID=""
 
-INFO_FILE='xtrabackup_galera_info'
+INFO_FILE='mariadb_backup_galera_info'
 DONOR_INFO_FILE='donor_galera_info'
 IST_FILE='xtrabackup_ist'
 
@@ -84,6 +86,7 @@ STATDIR=""
 tmpopts=""
 itmpdir=""
 xtmpdir=""
+sstdir=""
 
 scomp=""
 sdecomp=""
@@ -133,6 +136,27 @@ timeit()
     fi
 
     return $extcode
+}
+
+#
+# Pipeline filter for the backup data stage: the donor prefixes its
+# stream with one "secret <value>" line before the actual mbstream
+# payload. Reject the connection, without letting any of it reach
+# mariadb-backup, unless that line matches our secret.
+#
+check_auth_stream()
+{
+    local line=""
+    # Bound both how long we wait and how much of a line with no newline
+    # we will buffer: the real secret line is a few dozen bytes, so 128
+    # is generous headroom without letting an attacker who never sends a
+    # newline tie up the connection or grow this read unboundedly.
+    IFS= read -r -t 30 -n 128 line
+    if [ "$line" != "$SECRET_TAG $MY_SECRET" ]; then
+        wsrep_log_error "Donor does not know my secret! (backup data stage)"
+        exit 1
+    fi
+    cat
 }
 
 get_keys()
@@ -231,6 +255,19 @@ get_socat_ver()
         wsrep_log_error "* Cannot determine the socat version. *"
         wsrep_log_error "***************************************"
         exit 2
+    fi
+}
+
+check_for_socat_commonname()
+{
+    [ -n "${SOCAT_COMMONNAME+x}" ] && return
+    # Some socat builds don't register "commonname" as an option at all
+    # (parseopts() rejects it as unknown regardless of value), so probe
+    # the actual binary instead of relying on the socat version number.
+    if socat -hhh 2>&1 | grep -qw 'openssl-commonname'; then
+        SOCAT_COMMONNAME=1
+    else
+        SOCAT_COMMONNAME=0
     fi
 }
 
@@ -434,6 +471,15 @@ get_transfer()
             exit 22
         fi
 
+        if [ -n "$CN_option" ]; then
+            check_for_socat_commonname
+            if [ "$SOCAT_COMMONNAME" -eq 0 ]; then
+                wsrep_log_info \
+                    "socat lacks the 'commonname' option; skipping peer name verification"
+                CN_option=""
+            fi
+        fi
+
         tcmd="$tcmd$CN_option$sockopt"
 
         if [ "$WSREP_SST_OPT_ROLE" = 'joiner' ]; then
@@ -567,6 +613,31 @@ read_cnf()
         ;;
     esac
 
+    # By default every SST connection (both the small GTID stage and the
+    # actual backup data stage) must present a per-transfer secret,
+    # regardless of ssl-mode. This is a wire-protocol change: a donor on
+    # an unpatched version will not send the secret, so during a rolling
+    # upgrade set this to 1 on every node first (so an upgraded joiner
+    # still accepts an unpatched donor). Each node's own value only
+    # governs what that node itself expects (as joiner) and sends (as
+    # donor): there is no negotiation between them. So when later
+    # clearing it back to 0, do that in one pass across the whole
+    # cluster rather than a slow rolling restart -- while any node is
+    # still at 1, a node already back at 0 will reject SST from it (it
+    # expects the secret, that donor won't send one), the same way an
+    # SST from a genuinely unpatched donor would be rejected.
+    allow_unauthenticated_donor=$(parse_cnf sst \
+                                  'sst-mariabackup-allow-unauthenticated-donor' 0)
+    case "$allow_unauthenticated_donor" in
+        0|1) ;;
+        *)
+            wsrep_log_error "Invalid value for" \
+                "sst-mariabackup-allow-unauthenticated-donor: '$allow_unauthenticated_donor'" \
+                "(must be 0 or 1); treating as 0 (authentication required)"
+            allow_unauthenticated_donor=0
+            ;;
+    esac
+
     if [ $encrypt -eq 0 -o $encrypt -ge 2 ]; then
         if [ "$tmode" != 'DISABLED' -o $encrypt -ge 2 ]; then
             check_server_ssl_config
@@ -579,7 +650,7 @@ read_cnf()
         if [ "$tmode" != 'DISABLED' ]; then
             if [ 0 -eq $encrypt -a -n "$tpem" -a -n "$tkey" ]
             then
-                encrypt=3 # enable cert/key SSL encyption
+                encrypt=3 # enable cert/key SSL encryption
                 # avoid CA verification if not set explicitly:
                 # nodes may happen to have different CA if self-generated,
                 # zeroing up tcert and tcap does the trick:
@@ -624,6 +695,39 @@ read_cnf()
     cpat='.*\.pem$\|.*galera\.cache$\|.*sst_in_progress$\|.*\.sst$\|.*gvwstate\.dat$\|.*grastate\.dat$\|.*\.err$\|.*\.log$\|.*RPM_UPGRADE_MARKER$\|.*RPM_UPGRADE_HISTORY$'
     [ "$OS" = 'FreeBSD' ] && cpat=$(echo "$cpat" | sed 's/\\|/|/g')
     cpat=$(parse_cnf sst cpat "$cpat")
+
+    # Directories listed in ignore_db_dirs are not schemas; keep them out
+    # of the joiner's datadir wipe the same way the server itself skips
+    # them when scanning the datadir. Appended unconditionally, after any
+    # sst.cpat override, so a custom cpat cannot silently lose this
+    # protection. Only the joiner wipes its datadir, so only the joiner
+    # needs to parse ignore_db_dirs. mariabackup itself already excludes
+    # these directories from the backup stream on the donor (it reads
+    # @@ignore_db_dirs from the server it backs up).
+    if [ "$WSREP_SST_OPT_ROLE" = 'joiner' ]; then
+        local ignore_db_dirs
+        local ignore_db_dir
+        local data_regex
+        local alt='\|'
+        [ "$OS" = 'FreeBSD' ] && alt='|'
+        ignore_db_dirs=$(get_ignore_db_dirs '--mysqld')
+        if [ -n "$ignore_db_dirs" ]; then
+            # '.' and '+' are the only characters get_ignore_db_dirs()
+            # lets through that are also find -regex operators; escape
+            # them (and any in $DATA) as single-character bracket
+            # expressions so a directory actually named e.g. "a+b" is
+            # matched literally instead of silently not matching itself:
+            data_regex=$(printf '%s' "$DATA" | sed 's/[.+]/[&]/g')
+            local oldIFS="$IFS"
+            IFS=','
+            for ignore_db_dir in $ignore_db_dirs; do
+                [ -z "$ignore_db_dir" ] && continue
+                ignore_db_dir=$(printf '%s' "$ignore_db_dir" | sed 's/[.+]/[&]/g')
+                cpat="$cpat$alt$data_regex/$ignore_db_dir\$"
+            done
+            IFS="$oldIFS"
+        fi
+    fi
     scomp=$(parse_cnf sst compressor)
     sdecomp=$(parse_cnf sst decompressor)
 
@@ -703,6 +807,13 @@ get_stream()
             strmcmd="tar cf - '$INFO_FILE' '$DONOR_INFO_FILE'"
         fi
     fi
+    # strmcmd_authed mirrors strmcmd but with check_auth_stream spliced in
+    # right in front of the raw decoder. Every encrypt/decompress/progress
+    # wrapping applied to strmcmd below is applied to strmcmd_authed too,
+    # so recv_joiner() can simply pick whichever one it needs instead of
+    # trying to locate the decoder inside an already-wrapped string.
+    strmcmd_base="$strmcmd"
+    strmcmd_authed="check_auth_stream | $strmcmd_base"
     wsrep_log_info "Streaming with $sfmt"
 }
 
@@ -834,6 +945,7 @@ recv_joiner()
     local tmt=$3
     local checkf=$4
     local wait=$5
+    local authstream=${6:-0}
 
     if [ ! -d "$dir" ]; then
         # This indicates that IST is in progress
@@ -866,9 +978,20 @@ recv_joiner()
         wait_for_listen &
     fi
 
+    local lstrmcmd="$strmcmd"
+    if [ $authstream -ne 0 -a $allow_unauthenticated_donor -eq 0 -a \
+         -n "$MY_SECRET" ]; then
+        # strmcmd_authed is strmcmd with check_auth_stream spliced in right
+        # before the raw decoder (see get_stream()): it carries the same
+        # decrypt/decompress/progress wrapping as strmcmd, built in lockstep
+        # rather than reconstructed here, so it stays correct regardless of
+        # which of those layers happen to be active.
+        lstrmcmd="$strmcmd_authed"
+    fi
+
     cd "$dir"
     set +e
-    timeit "$msg" "$ltcmd | $strmcmd; RC=( "\${PIPESTATUS[@]}" )"
+    timeit "$msg" "$ltcmd | $lstrmcmd; RC=( "\${PIPESTATUS[@]}" )"
     set -e
     cd "$OLD_PWD"
 
@@ -887,7 +1010,13 @@ recv_joiner()
     done
 
     if [ $checkf -eq 1 ]; then
-        if [ ! -r "$MAGIC_FILE" ]; then
+        if [ -r "$MAGIC_FILE" ]; then
+            :
+        elif [ -r "$dir/xtrabackup_galera_info" ]; then
+            mv "$dir/xtrabackup_galera_info" "$MAGIC_FILE"
+            wsrep_log_info "the SST donor uses an old version" \
+                           "of mariabackup or xtrabackup"
+        else
             # this message should cause joiner to abort:
             wsrep_log_error "receiving process ended without creating" \
                             "magic file ($MAGIC_FILE)"
@@ -958,6 +1087,8 @@ monitor_process()
         fi
         sleep 0.1
     done
+    wait $sst_stream_pid
+    return $?
 }
 
 read_cnf
@@ -1021,14 +1152,14 @@ else
         if [ -n "$sstlogarchivedir" ]; then
             if [ ! -d "$sstlogarchivedir" ]; then
                 if ! mkdir -p "$sstlogarchivedir"; then
-                    sstlogarchivedir=""
                     wsrep_log_warning \
                         "Unable to create '$sstlogarchivedir' directory"
+                    sstlogarchivedir=""
                 fi
             elif [ ! -w "$sstlogarchivedir" ]; then
-                sstlogarchivedir=""
                 wsrep_log_warning \
-                    "The '$sstlogarchivedir' directory is not writtable"
+                    "The '$sstlogarchivedir' directory is not writable"
+                sstlogarchivedir=""
             fi
         fi
 
@@ -1086,7 +1217,46 @@ setup_commands()
     if [ -n "$use_memory" ]; then
         INNOEXTRA="$INNOEXTRA --use-memory=$use_memory"
     fi
-    INNOAPPLY="$BACKUP_BIN --prepare$disver$recovery${iapts:+ }$iapts$INNOEXTRA --target-dir='$DATA' --datadir='$DATA'$mysqld_args $INNOAPPLY"
+    # mariadb-backup --prepare gets no --defaults-file of its own, and the
+    # received backup-my.cnf's own plugin_dir is not locally trusted (it
+    # came from whoever answered the SST request). Pass our own,
+    # locally-configured plugin-dir explicitly, which wins over whatever
+    # backup-my.cnf says, unless the user already chose one of their own
+    # via inno-apply-opts: that is a deliberate local choice and takes
+    # priority over our default. Probe a mariadbd on PATH with the
+    # joiner's own --defaults-file/--defaults-group-suffix for the
+    # plugin-dir it would use, config file or compiled-in default,
+    # rather than only looking for an explicit cnf setting. This does
+    # not replay the running server's own command-line arguments
+    # (WSREP_SST_OPT_MYSQLD), so a plugin-dir set only on that server's
+    # actual command line, never in a config file, can still be missed.
+    local joiner_plugin_dir=""
+    local mysqld_bin=$(commandex mariadbd)
+    if [ -n "$mysqld_bin" ]; then
+        joiner_plugin_dir=$("$mysqld_bin" \
+            ${WSREP_SST_OPT_DEFAULT:+"$WSREP_SST_OPT_DEFAULT"} \
+            ${WSREP_SST_OPT_EXTRA_DEFAULT:+"$WSREP_SST_OPT_EXTRA_DEFAULT"} \
+            ${WSREP_SST_OPT_SUFFIX_DEFAULT:+"$WSREP_SST_OPT_SUFFIX_DEFAULT"} \
+            --verbose --help 2>/dev/null | \
+            awk '/^plugin-dir[ \t]/{print $2; exit}')
+    fi
+    if [ -z "$joiner_plugin_dir" ]; then
+        joiner_plugin_dir=$(parse_cnf '--mysqld' plugin-dir)
+    fi
+    local prepare_plugin_dir=""
+    if printf '%s' "$iapts" | \
+       grep -qE '(^|[[:space:]])--(loose[_-])?plugin[_-]dir(=|[[:space:]])'; then
+        : # the user already chose one explicitly; leave it alone
+    elif [ -n "$joiner_plugin_dir" ]; then
+        prepare_plugin_dir=" --plugin-dir='$joiner_plugin_dir'"
+    else
+        wsrep_log_error "Could not determine a local plugin-dir" \
+            "(mariadbd not found on PATH, its --verbose --help failed," \
+            "or no plugin-dir is configured anywhere); --prepare will" \
+            "fall back to whatever backup-my.cnf itself says, which is" \
+            "not locally trusted"
+    fi
+    INNOAPPLY="$BACKUP_BIN --prepare$disver$recovery${iapts:+ }$iapts$INNOEXTRA$prepare_plugin_dir --target-dir='$DATA' --datadir='$DATA'$mysqld_args $INNOAPPLY"
     INNOMOVE="$BACKUP_BIN$WSREP_SST_OPT_CONF --move-back$disver${impts:+ }$impts$INNOEXTRA --galera-info --force-non-empty-directories --target-dir='$DATA' --datadir='${TDATA:-$DATA}' $INNOMOVE"
     INNOBACKUP="$BACKUP_BIN$WSREP_SST_OPT_CONF --backup$disver${iopts:+ }$iopts$tmpopts$INNOEXTRA --galera-info --stream=$sfmt --target-dir='$itmpdir' --datadir='$DATA'$mysqld_args $INNOBACKUP"
 }
@@ -1205,12 +1375,6 @@ if [ "$WSREP_SST_OPT_ROLE" = 'donor' ]; then
 
         iopts="--databases-exclude='lost+found'${iopts:+ }$iopts"
 
-        if [ ${FORCE_FTWRL:-0} -eq 1 ]; then
-            wsrep_log_info "Forcing FTWRL due to environment variable" \
-                           "FORCE_FTWRL equal to $FORCE_FTWRL"
-            iopts="--no-backup-locks${iopts:+ }$iopts"
-        fi
-
         # if compression is enabled for backup files, then add the
         # appropriate options to the mariadb-backup command line:
         if [ "$compress" != 'none' ]; then
@@ -1229,8 +1393,23 @@ if [ "$WSREP_SST_OPT_ROLE" = 'donor' ]; then
 
         setup_commands
 
+        # Prove to the joiner that we are the donor it asked for by
+        # prefixing the backup data stream with its secret, the same
+        # way send_magic() already does for the small GTID stage.
+        sst_source="$INNOBACKUP"
+        if [ $allow_unauthenticated_donor -eq 0 -a \
+             -n "$WSREP_SST_OPT_REMOTE_PSWD" ]; then
+            # Keep the secret out of timeit()'s "Evaluating ..." log
+            # line below: reference it through a shell variable that is
+            # only expanded when this string is eval'd, not when it is
+            # built (or logged) as text.
+            WSREP_SST_DONOR_SECRET=$(safe WSREP_SST_OPT_REMOTE_PSWD)
+            sst_source="{ printf '%s %s\n' '$SECRET_TAG' \
+                        \"\$WSREP_SST_DONOR_SECRET\"; $INNOBACKUP; }"
+        fi
+
         set +e
-        timeit "$stagemsg-SST" "$INNOBACKUP | $tcmd; RC=( "\${PIPESTATUS[@]}" )"
+        timeit "$stagemsg-SST" "$sst_source | $tcmd; RC=( "\${PIPESTATUS[@]}" )"
         set -e
 
         if [ ${RC[0]} -ne 0 ]; then
@@ -1286,26 +1465,41 @@ else # joiner
     MODULE="${WSREP_SST_OPT_MODULE:-xtrabackup_sst}"
     ADDR="$WSREP_SST_OPT_HOST"
 
-    if [ "${tmode#VERIFY}" != "$tmode" ]; then
-        # backward-incompatible behavior:
-        CN=""
-        if [ -n "$tpem" ]; then
-            CN=$(openssl_getCN "$tpem")
-        fi
+    # The socat commonname= check for VERIFY_* modes is independent of
+    # the secret below and must stay active even when the secret is
+    # disabled for a rolling upgrade.
+    CN=""
+    if [ "${tmode#VERIFY}" != "$tmode" -a -n "$tpem" ]; then
+        CN=$(openssl_getCN "$tpem")
+    fi
+
+    # backward-incompatible behavior: generate a per-transfer secret
+    # regardless of ssl-mode, unless explicitly disabled for a rolling
+    # upgrade (see read_cnf()). VERIFY_* modes already generated this
+    # secret unconditionally before this change (it guards the small
+    # GTID stage there); keep doing so regardless of the rolling-upgrade
+    # setting, since an unpatched VERIFY_* donor already understands that
+    # stage's secret protocol and setting the option must not weaken
+    # VERIFY_* below its pre-existing baseline.
+    MY_SECRET=""
+    if [ "${tmode#VERIFY}" != "$tmode" -o $allow_unauthenticated_donor -eq 0 ]; then
         MY_SECRET="$(wsrep_gen_secret)"
+    fi
+
+    if [ -n "$CN" -o -n "$MY_SECRET" ]; then
         # Add authentication data to address
         ADDR="$CN:$MY_SECRET@$ADDR"
-    else
-        MY_SECRET="" # for check down in recv_joiner()
     fi
 
     get_keys
     if [ $encrypt -eq 1 ]; then
         strmcmd="$ecmd | $strmcmd"
+        strmcmd_authed="$ecmd | $strmcmd_authed"
     fi
 
     if [ -n "$sdecomp" ]; then
         strmcmd="$sdecomp | $strmcmd"
+        strmcmd_authed="$sdecomp | $strmcmd_authed"
     fi
 
     check_sockets_utils
@@ -1331,20 +1525,31 @@ else # joiner
             if [ -n "$rcmd" ]; then
                 # redirect pv stderr to rcmd for tagging and output to parent
                 strmcmd="{ $pcmd 2>&3 | $strmcmd; } 3>&1 | $rcmd"
+                strmcmd_authed="{ $pcmd 2>&3 | $strmcmd_authed; } 3>&1 | $rcmd"
             else
                 # use user-configured pv output
                 strmcmd="$pcmd | $strmcmd"
+                strmcmd_authed="$pcmd | $strmcmd_authed"
             fi
         fi
 
-        if [ -d "$DATA/.sst" ]; then
+	# If user has configured temporary sst directory use it
+	if [ -n "$WSREP_SST_OPT_TMP_DIR" ]; then
+	    sstdir="$WSREP_SST_OPT_TMP_DIR/.sst"
+	    wsrep_log_info "Using user configured SST directory $sstdir"
+	else
+	    sstdir="$DATA/.sst"
+	    wsrep_log_info "Using default SST directory $sstdir"
+	fi
+
+        if [ -d "$sstdir" ]; then
             wsrep_log_info \
                 "WARNING: Stale temporary SST directory:" \
-                "'$DATA/.sst' from previous state transfer, removing..."
-            rm -rf "$DATA/.sst"
+                "'$sstdir' from previous state transfer, removing..."
+            rm -rf "$sstdir"
         fi
-        mkdir -p "$DATA/.sst"
-        (recv_joiner "$DATA/.sst" "$stagemsg-SST" 0 0 0) &
+        mkdir -p "$sstdir"
+        (recv_joiner "$sstdir" "$stagemsg-SST" 0 0 0 1) &
         BACKUP_PID=$!
         wsrep_log_info "Proceeding with SST"
 
@@ -1388,7 +1593,7 @@ else # joiner
                 "$DATA" -mindepth 1 -prune -regex "$cpat" \
                 -o -exec rm -rf {} >&2 \+
 
-        # Deleting files from previous SST and legacy files from old versions:
+        # Deleting legacy files from old versions:
         [ -f "$DATA/xtrabackup_binary" ]      && rm -f "$DATA/xtrabackup_binary"
         [ -f "$DATA/xtrabackup_pid" ]         && rm -f "$DATA/xtrabackup_pid"
         [ -f "$DATA/xtrabackup_checkpoints" ] && rm -f "$DATA/xtrabackup_checkpoints"
@@ -1397,22 +1602,72 @@ else # joiner
         [ -f "$DATA/xtrabackup_binlog_info" ] && rm -f "$DATA/xtrabackup_binlog_info"
         [ -f "$DATA/xtrabackup_binlog_pos_innodb" ] && rm -f "$DATA/xtrabackup_binlog_pos_innodb"
 
+        # Deleting files from previous SST:
+        [ -f "$DATA/mariadb_backup_checkpoints" ] && rm -f "$DATA/mariadb_backup_checkpoints"
+        [ -f "$DATA/mariadb_backup_info" ]        && rm -f "$DATA/mariadb_backup_info"
+        [ -f "$DATA/mariadb_backup_slave_info" ]  && rm -f "$DATA/mariadb_backup_slave_info"
+        [ -f "$DATA/mariadb_backup_binlog_info" ] && rm -f "$DATA/mariadb_backup_binlog_info"
+        [ -f "$DATA/mariadb_backup_binlog_pos_innodb" ] && rm -f "$DATA/mariadb_backup_binlog_pos_innodb"
+
         TDATA="$DATA"
-        DATA="$DATA/.sst"
+        DATA="$sstdir"
         MAGIC_FILE="$DATA/$INFO_FILE"
 
         wsrep_log_info "Waiting for SST streaming to complete!"
-        monitor_process $BACKUP_PID
+        if ! monitor_process $BACKUP_PID; then
+            BACKUP_PID=""
+            wsrep_log_error "Receiving the backup-data stream failed" \
+                            "(see earlier errors in this log for the cause)"
+            exit 32
+        fi
         BACKUP_PID=""
 
-        if [ ! -s "$DATA/xtrabackup_checkpoints" ]; then
-            wsrep_log_error "xtrabackup_checkpoints missing," \
+        # It is possible that the old version of the galera
+        # information file will be transferred second time:
+        if [ ! -f "$DATA/$INFO_FILE" -a \
+               -f "$DATA/xtrabackup_galera_info" ]
+        then
+            mv "$DATA/xtrabackup_galera_info" "$DATA/$INFO_FILE"
+        fi
+
+        # Correcting the name of the common information file
+        # if the donor has an old version:
+        if [ ! -f "$DATA/mariadb_backup_info" -a \
+               -f "$DATA/xtrabackup_info" ]
+        then
+            mv "$DATA/xtrabackup_info" "$DATA/mariadb_backup_info"
+            wsrep_log_info "general information file with a legacy" \
+                           "name has been renamed"
+        fi
+
+        # Correcting the name for the file with the binlog position
+        # for the master if the donor has an old version:
+        if [ ! -f "$DATA/mariadb_backup_slave_info" -a \
+               -f "$DATA/xtrabackup_slave_info" ]
+        then
+            mv "$DATA/xtrabackup_slave_info" "$DATA/mariadb_backup_slave_info"
+            wsrep_log_info "binlog position file with a legacy" \
+                           "name has been renamed"
+        fi
+
+        # An old version of the donor may send a checkpoints
+        # list file under an outdated name:
+        if [ ! -f "$DATA/mariadb_backup_checkpoints" -a \
+               -f "$DATA/xtrabackup_checkpoints" ]
+        then
+            mv "$DATA/xtrabackup_checkpoints" "$DATA/mariadb_backup_checkpoints"
+            wsrep_log_info "list of checkpoints with a legacy" \
+                           "name has been renamed"
+        fi
+
+        if [ ! -s "$DATA/mariadb_backup_checkpoints" ]; then
+            wsrep_log_error "mariadb_backup_checkpoints missing," \
                             "failed mariadb-backup/SST on donor"
             exit 2
         fi
 
         # Compact backups are not supported by mariadb-backup
-        if grep -qw -F 'compact = 1' "$DATA/xtrabackup_checkpoints"; then
+        if grep -qw -F 'compact = 1' "$DATA/mariadb_backup_checkpoints"; then
             wsrep_log_info "Index compaction detected"
             wsrep_log_error "Compact backups are not supported by mariadb-backup"
             exit 2
@@ -1464,6 +1719,16 @@ else # joiner
             fi
         fi
 
+        # An old version of the donor may send a binary logs
+        # list file under an outdated name:
+        if [ ! -f "$DATA/mariadb_backup_binlog_info" -a \
+               -f "$DATA/xtrabackup_binlog_info" ]
+        then
+            mv "$DATA/xtrabackup_binlog_info" "$DATA/mariadb_backup_binlog_info"
+            wsrep_log_info "list of binary logs with a legacy" \
+                           "name has been renamed"
+        fi
+
         wsrep_log_info "Preparing the backup at $DATA"
         setup_commands
         timeit 'mariadb-backup prepare stage' "$INNOAPPLY"
@@ -1475,41 +1740,56 @@ else # joiner
 
         if [ -n "$WSREP_SST_OPT_BINLOG" ]; then
             cd "$DATA"
-            binlogs=""
-            if [ -f 'xtrabackup_binlog_info' ]; then
-                NL=$'\n'
+            #
+            # MDEV-38147: do NOT move the donor's binary log into
+            # place on the joiner.
+            #
+            # The donor still ships its (freshly rotated) current binary log so
+            # that an old joiner keeps working and a new joiner can identify
+            # exactly which file was sent. That file, however, only carries a
+            # Gtid_list, and its position can be ahead of the engine snapshot
+            # (BACKUP STAGE BLOCK_COMMIT does not pause commits if mariabackup
+            # is used for SST). With gtid_strict_mode=ON that ahead position
+            # makes the joiner raise error 1950 when it re-binlogs transactions
+            # during IST, and keeping the file could also collide with the
+            # joiner's own binary log numbering.
+            #
+            # Therefore the joiner removes the received binary log file(s) and
+            # starts a fresh binary log, seeding its GTID position from the
+            # storage-engine checkpoint during recovery (see
+            # wsrep_seed_binlog_gtid_state() in sql/log.cc) - the exact position
+            # from which IST resumes, which keeps the joiner's binary log in
+            # lockstep with the rest of the cluster.
+            #
+            binlogs=()
+            if [ -f 'mariadb_backup_binlog_info' ]; then
                 while read bin_string || [ -n "$bin_string" ]; do
                     bin_file=$(echo "$bin_string" | cut -f1)
-                    if [ -f "$bin_file" ]; then
-                        binlogs="$binlogs${binlogs:+$NL}$bin_file"
+                    if [ -n "$bin_file" -a -f "$bin_file" ]; then
+                        binlogs+=("$bin_file")
                     fi
-                done < 'xtrabackup_binlog_info'
+                done < 'mariadb_backup_binlog_info'
             else
-                binlogs=$(ls -d -1 "$binlog_base".[0-9]* 2>/dev/null || :)
-            fi
-            cd "$DATA_DIR"
-            if [ -n "$binlog_dir" -a "$binlog_dir" != '.' -a \
-                 "$binlog_dir" != "$DATA_DIR" ]
-            then
-                [ ! -d "$binlog_dir" ] && mkdir -p "$binlog_dir"
-            fi
-            index_dir=$(dirname "$binlog_index");
-            if [ -n "$index_dir" -a "$index_dir" != '.' -a \
-                 "$index_dir" != "$DATA_DIR" ]
-            then
-                [ ! -d "$index_dir" ] && mkdir -p "$index_dir"
-            fi
-            if [ -n "$binlogs" ]; then
-                wsrep_log_info "Moving binary logs to $binlog_dir"
-                echo "$binlogs" | \
-                while read bin_file || [ -n "$bin_file" ]; do
-                    mv "$DATA/$bin_file" "$binlog_dir"
-                    echo "$binlog_dir${binlog_dir:+/}$bin_file" >> "$binlog_index"
+                for bin_file in "$binlog_base".[0-9]*; do
+                    [ -f "$bin_file" ] && binlogs+=("$bin_file")
                 done
+            fi
+            if [ ${#binlogs[@]} -ne 0 ]; then
+                wsrep_log_info "Removing received binary log(s) so the joiner" \
+                               "starts a fresh binary log seeded from the" \
+                               "storage-engine checkpoint"
+                for bin_file in "${binlogs[@]}"; do
+                    rm -f "$DATA/$bin_file"
+                done
+            else
+                wsrep_log_info "No binary log received from donor; the joiner" \
+                               "will start a fresh binary log seeded from the" \
+                               "storage-engine checkpoint"
             fi
             cd "$OLD_PWD"
         fi
 
+        cd "$TDATA"
         MAGIC_FILE="$TDATA/$INFO_FILE"
         DONOR_MAGIC_FILE="$TDATA/$DONOR_INFO_FILE"
 
@@ -1523,6 +1803,38 @@ else # joiner
             wsrep_log_error "Move failed, keeping '$DATA' for further diagnosis"
             wsrep_log_error "Check syslog or '$INNOMOVELOG' for details"
             exit 22
+        fi
+
+        #
+        # The joiner starts a fresh binary log after SST (see the MDEV-38147
+        # note above), but the server does not create the log-bin directory
+        # itself - it must exist before mysqld reopens the binary log. When the
+        # binary log lives outside the datadir it may not exist yet on a freshly
+        # provisioned joiner, and when it lives in a subdirectory of the datadir
+        # the cleanup above removed it and the move stage did not restore it
+        # (binary logs are not part of the backup). Recreate the binary log and
+        # index directories here, after the move so they are not wiped again.
+        # Relative paths are resolved against the datadir, matching the server.
+        #
+        if [ -n "$WSREP_SST_OPT_BINLOG" ]; then
+            cd "$DATA_DIR"
+            if [ -n "$binlog_dir" -a "$binlog_dir" != '.' -a \
+                 "$binlog_dir" != "$DATA_DIR" -a ! -d "$binlog_dir" ]
+            then
+                wsrep_log_info "Creating the binlog directory '$binlog_dir'"
+                mkdir -p "$binlog_dir"
+            fi
+            if [ -n "$binlog_index" ]; then
+                index_dir=$(dirname "$binlog_index")
+                if [ -n "$index_dir" -a "$index_dir" != '.' -a \
+                     "$index_dir" != "$DATA_DIR" -a ! -d "$index_dir" ]
+                then
+                    wsrep_log_info \
+                        "Creating the binlog index directory '$index_dir'"
+                    mkdir -p "$index_dir"
+                fi
+            fi
+            cd "$OLD_PWD"
         fi
 
     else

@@ -37,9 +37,10 @@ static void mi_extra_keyflag(MI_INFO *info, enum ha_extra_function function);
 
 int mi_extra(MI_INFO *info, enum ha_extra_function function, void *extra_arg)
 {
-  int error=0;
+  int error=0, error2;
   ulong cache_size;
   MYISAM_SHARE *share=info->s;
+  uint save_update;
   DBUG_ENTER("mi_extra");
   DBUG_PRINT("enter",("function: %d",(int) function));
 
@@ -200,7 +201,22 @@ int mi_extra(MI_INFO *info, enum ha_extra_function function, void *extra_arg)
       bmove((uchar*) info->lastkey,
 	    (uchar*) info->lastkey+share->base.max_key_length*2,
 	    info->save_lastkey_length);
-      info->update=	info->save_update | HA_STATE_WRITTEN;
+      /*
+        Preserve current HA_STATE_RNEXT_SAME state: a wrapped ha_update_row may
+        have reused lastkey2 and cleared the bit. Restoring the saved value would
+        resurrect it, so mi_rnext_same would compare against a stale reference key
+        and end the scan early, leading to Halloween-like skip. Only for
+        RESTORE_POS: NO_KEYREAD ends a key-read scan and must restore save_update
+        as is, otherwise the temporary scan's bit/reference would leak in.
+
+        See also: hp_update.c HA_STATE_NEXT_FOUND, ma_extra.c (MDEV-41050).
+      */
+      if (function == HA_EXTRA_RESTORE_POS)
+        save_update= (info->save_update & ~HA_STATE_RNEXT_SAME) |
+                     (info->update & HA_STATE_RNEXT_SAME);
+      else
+        save_update= info->save_update;
+      info->update=	save_update | HA_STATE_WRITTEN;
       info->lastinx=	info->save_lastinx;
       info->lastpos=	info->save_lastpos;
       info->lastkey_length=info->save_lastkey_length;
@@ -208,7 +224,7 @@ int mi_extra(MI_INFO *info, enum ha_extra_function function, void *extra_arg)
     info->read_record=	share->read_record;
     info->opt_flag&= ~(KEY_READ_USED | REMEMBER_OLD_POS);
     break;
-  case HA_EXTRA_NO_USER_CHANGE: /* Database is somehow locked against changes */
+  case HA_EXTRA_NO_USER_CHANGE: /* Database is locked preventing changes */
     info->lock_type= F_EXTRA_LCK; /* Simulate as locked */
     break;
   case HA_EXTRA_WAIT_LOCK:
@@ -275,12 +291,31 @@ int mi_extra(MI_INFO *info, enum ha_extra_function function, void *extra_arg)
     mysql_mutex_unlock(&share->intern_lock);
     mysql_mutex_unlock(&THR_LOCK_myisam);
     break;
-  case HA_EXTRA_END_ALTER_COPY:
+  case HA_EXTRA_END_COPY:
   case HA_EXTRA_FLUSH:
-    if (!share->temporary)
-      flush_key_blocks(share->key_cache, share->kfile, &share->dirty_part_map,
-                       FLUSH_KEEP);
     mysql_mutex_lock(&share->intern_lock);
+    if (!share->temporary)
+    {
+      if (flush_key_blocks(share->key_cache, share->kfile, &share->dirty_part_map,
+                           FLUSH_KEEP))
+        error= my_errno;
+      /*
+        Check if this is the primary table holding the state of the table
+        If there are multiple usage of the same table, only one is holding
+        the true state.
+      */
+      if (info->state == &info->save_state)
+      {
+        info->s->state.state= *info->state;
+        if (info->opt_flag & WRITE_CACHE_USED)
+        {
+          if ((error2= my_b_flush_io_cache(&info->rec_cache, 0)))
+            error= error2;
+        }
+        if ((error2= mi_state_info_write(share->kfile, &share->state, 1)))
+          error= error2;
+      }
+    }
     /* Tell mi_lock_database() that we locked the intern_lock mutex */
     info->intern_lock_locked= 1;
     _mi_decrement_open_count(info);
@@ -369,16 +404,16 @@ void mi_set_index_cond_func(MI_INFO *info, index_cond_func_t func,
 {
   info->index_cond_func= func;
   info->index_cond_func_arg= func_arg;
+  info->has_cond_pushdown= (info->index_cond_func || info->rowid_filter_func);
 }
 
 void mi_set_rowid_filter_func(MI_INFO *info,
                               rowid_filter_func_t check_func,
-                              rowid_filter_is_active_func_t is_active_func,
                               void *func_arg)
 {
   info->rowid_filter_func= check_func;
-  info->rowid_filter_is_active_func= is_active_func;
   info->rowid_filter_func_arg= func_arg;
+  info->has_cond_pushdown= (info->index_cond_func || info->rowid_filter_func);
 }
 
 /*

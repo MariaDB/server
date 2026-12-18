@@ -126,6 +126,7 @@ SELECT @@GLOBAL.gtid_slave_pos;
 connection node_2;
 STOP SLAVE;
 RESET SLAVE ALL;
+SET GLOBAL gtid_slave_pos = "";
 SET GLOBAL replicate_ignore_table='';
 connection node_1;
 SET GLOBAL replicate_ignore_table='';
@@ -134,4 +135,4 @@ DROP TABLE t1,t2,t3;
 connection node_2;
 DROP TABLE t1,t2,t3;
 connection node_3;
-RESET MASTER;
+include/reset_master.inc

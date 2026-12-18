@@ -1,7 +1,7 @@
 #ifndef ITEM_FUNC_INCLUDED
 #define ITEM_FUNC_INCLUDED
 /* Copyright (c) 2000, 2016, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2021, MariaDB
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -19,10 +19,6 @@
 
 /* Function items used by mysql */
 
-#ifdef USE_PRAGMA_INTERFACE
-#pragma interface			/* gcc class implementation */
-#endif
-
 #ifdef HAVE_IEEEFP_H
 extern "C"				/* Bug in BSDI include file */
 {
@@ -35,8 +31,8 @@ extern "C"				/* Bug in BSDI include file */
 #include <cmath>
 
 
-extern int st_append_json(String *s,
-             CHARSET_INFO *json_cs, const uchar *js, uint js_len);
+extern bool st_append_json(String *s,
+              CHARSET_INFO *json_cs, const uchar *js, uint js_len);
 class Item_func :public Item_func_or_sum
 {
   void sync_with_sum_func_and_with_field(List<Item> &list);
@@ -50,6 +46,7 @@ protected:
   bool check_argument_types_traditional_scalar(uint start, uint end) const;
   bool check_argument_types_or_binary(const Type_handler *handler,
                                       uint start, uint end) const;
+  bool check_argument_types_can_return_bool(uint start, uint end) const;
   bool check_argument_types_can_return_int(uint start, uint end) const;
   bool check_argument_types_can_return_real(uint start, uint end) const;
   bool check_argument_types_can_return_str(uint start, uint end) const;
@@ -85,11 +82,11 @@ protected:
     return print_sql_mode_qualified_name(to, query_type, func_name_cstring());
   }
 
-public:
+  void update_nullability_post_fix_fields();
 
-  // Print an error message for a builtin-schema qualified function call
-  static void wrong_param_count_error(const LEX_CSTRING &schema_name,
-                                      const LEX_CSTRING &func_name);
+  bool aggregate_args2_for_comparison_with_conversion(THD *thd,
+                                           Type_handler_hybrid_field_type *th);
+public:
 
   table_map not_null_tables_cache= 0;
 
@@ -101,7 +98,7 @@ public:
 		  INTERVAL_FUNC, ISNOTNULLTEST_FUNC,
 		  SP_EQUALS_FUNC, SP_DISJOINT_FUNC,SP_INTERSECTS_FUNC,
 		  SP_TOUCHES_FUNC,SP_CROSSES_FUNC,SP_WITHIN_FUNC,
-		  SP_CONTAINS_FUNC,SP_OVERLAPS_FUNC,
+		  SP_CONTAINS_FUNC, SP_COVEREDBY_FUNC, SP_OVERLAPS_FUNC,
 		  SP_STARTPOINT,SP_ENDPOINT,SP_EXTERIORRING,
 		  SP_POINTN,SP_GEOMETRYN,SP_INTERIORRINGN, SP_RELATE_FUNC,
                   NOT_FUNC, NOT_ALL_FUNC, TEMPTABLE_ROWID,
@@ -112,6 +109,7 @@ public:
                   JSON_EXTRACT_FUNC, JSON_VALID_FUNC, ROWNUM_FUNC,
                   CASE_SEARCHED_FUNC, // Used by ColumnStore/Spider
                   CASE_SIMPLE_FUNC,   // Used by ColumnStore/spider,
+                  DATE_FUNC, YEAR_FUNC, SUBSTR_FUNC, LEFT_FUNC
                 };
 
   /*
@@ -133,6 +131,8 @@ public:
     BITMAP_BETWEEN=    1ULL << BETWEEN,
     BITMAP_IN=         1ULL << IN_FUNC,
     BITMAP_MULT_EQUAL= 1ULL << MULT_EQUAL_FUNC,
+    BITMAP_ISNULL=     1ULL << ISNULL_FUNC,
+    BITMAP_ISNOTNULL=  1ULL << ISNOTNULL_FUNC,
     BITMAP_OTHER=      1ULL << 63,
     BITMAP_ALL=        0xFFFFFFFFFFFFFFFFULL,
     BITMAP_ANY_EQUALITY= BITMAP_EQ | BITMAP_EQUAL | BITMAP_MULT_EQUAL,
@@ -224,7 +224,7 @@ public:
     DBUG_ENTER("Item_func::get_mm_tree");
     DBUG_RETURN(const_item() ? get_mm_tree_for_const(param) : NULL);
   }
-  bool eq(const Item *item, bool binary_cmp) const override;
+  bool eq(const Item *item, const Eq_config &config) const override;
   virtual Item *key_item() const { return args[0]; }
   void set_arguments(THD *thd, List<Item> &list)
   {
@@ -249,11 +249,16 @@ public:
     return null_value;
   }
   String *val_str_from_val_str_ascii(String *str, String *str2);
-
+protected:
   void signal_divide_by_null();
+  double signal_log_domain_error(double value);
+public:
   friend class udf_handler;
   Field *create_field_for_create_select(MEM_ROOT *root, TABLE *table) override
-  { return tmp_table_field_from_field_type(root, table); }
+  {
+    const Tmp_field_param param(false, false, false, false, false, false);
+    return tmp_table_field_from_field_type(root, table, &param);
+  }
   Item *get_tmp_table_item(THD *thd) override;
 
   void fix_char_length_ulonglong(ulonglong max_char_length_arg)
@@ -487,7 +492,7 @@ public:
   { return get_date_from_real(thd, ltime, fuzzydate); }
   const Type_handler *type_handler() const override
   { return &type_handler_double; }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     decimals= NOT_FIXED_DEC;
     max_length= float_length(decimals);
@@ -500,7 +505,8 @@ public:
   Functions whose returned field type is determined at fix_fields() time.
 */
 class Item_hybrid_func: public Item_func,
-                        public Type_handler_hybrid_field_type
+                        public Type_handler_hybrid_field_type,
+                        public Type_extra_attributes
 {
 protected:
   bool fix_attributes(Item **item, uint nitems);
@@ -515,6 +521,14 @@ public:
     :Item_func(thd, item), Type_handler_hybrid_field_type(item) { }
   const Type_handler *type_handler() const override
   { return Type_handler_hybrid_field_type::type_handler(); }
+  Type_extra_attributes *type_extra_attributes_addr() override
+  {
+    return this;
+  }
+  const Type_extra_attributes type_extra_attributes() const override
+  {
+    return *this;
+  }
   void fix_length_and_dec_long_or_longlong(uint char_length, bool unsigned_arg)
   {
     collation= DTCollation_numeric();
@@ -627,7 +641,9 @@ public:
     const Type_handler *
       type_handler_for_create_select(const Item_handled_func *item) const override
     {
-      return return_type_handler(item)->type_handler_for_tmp_table(item);
+      const Tmp_field_param param(false, false, false, false, false, false);
+      return return_type_handler(item)->type_handler_for_tmp_table(item,
+                                                                   &param);
     }
     double val_real(Item_handled_func *item) const override
     {
@@ -735,6 +751,44 @@ public:
   };
 
 
+  class Handler_double: public Handler
+  {
+  public:
+    const Type_handler *return_type_handler(const Item_handled_func *)
+                                                        const override
+    {
+      return &type_handler_double;
+    }
+
+    String *val_str(Item_handled_func *item, String *to) const override
+    {
+      double nr= val_real(item);
+      if (item->null_value)
+        return 0;
+      to->set_real(nr, NOT_FIXED_DEC, item->collation.collation);
+      return to;
+    }
+    String *val_str_ascii(Item_handled_func *item, String *to) const override
+    {
+      return item->Item::val_str_ascii(to);
+    }
+    double val_real(Item_handled_func *item) const override= 0;
+    my_decimal *val_decimal(Item_handled_func *item, my_decimal *to) const override
+    {
+      return item->val_decimal_from_real(to);
+    }
+    bool get_date(THD *thd, Item_handled_func *item,
+                  MYSQL_TIME *to, date_mode_t fuzzydate) const override
+    {
+      return item->get_date_from_real(thd, to, fuzzydate);
+    }
+    longlong val_int(Item_handled_func *item) const override
+    {
+      return item->val_int_from_real();
+    }
+  };
+
+
   class Handler_int: public Handler
   {
   public:
@@ -819,10 +873,16 @@ public:
 protected:
   const Handler *m_func_handler;
 public:
+  Item_handled_func(THD *thd)
+   :Item_func(thd), m_func_handler(NULL) { }
+  Item_handled_func(THD *thd, List<Item> & args)
+   :Item_func(thd, args), m_func_handler(NULL) { }
   Item_handled_func(THD *thd, Item *a)
    :Item_func(thd, a), m_func_handler(NULL) { }
   Item_handled_func(THD *thd, Item *a, Item *b)
    :Item_func(thd, a, b), m_func_handler(NULL) { }
+  Item_handled_func(THD *thd, Item *a, Item *b, Item *c)
+  :Item_func(thd, a, b, c), m_func_handler(NULL) { }
   void set_func_handler(const Handler *handler)
   {
     m_func_handler= handler;
@@ -866,6 +926,12 @@ public:
   bool val_native(THD *thd, Native *to) override
   {
     return m_func_handler->val_native(thd, this, to);
+  }
+  virtual bool get_date_common(THD *thd, MYSQL_TIME *ltime,
+                               date_mode_t fuzzydate, timestamp_type)
+  {
+    DBUG_ASSERT(0);
+    return 0;
   }
 };
 
@@ -940,6 +1006,7 @@ public:
   my_decimal *val_decimal_from_time_op(my_decimal *dec);
 
   longlong val_int_from_str_op();
+  longlong val_int_from_hex_hybrid_str_op();
   longlong val_int_from_real_op();
   longlong val_int_from_date_op();
   longlong val_int_from_time_op();
@@ -978,6 +1045,12 @@ public:
     DBUG_ASSERT(fixed());
     return Item_func_hybrid_field_type::type_handler()->
            Item_func_hybrid_field_type_val_int(this);
+  }
+  Type_ref_null val_ref(THD *thd) override
+  {
+    DBUG_ASSERT(fixed());
+    return Item_func_hybrid_field_type::type_handler()->
+           Item_func_hybrid_field_type_val_ref(thd, this);
   }
   my_decimal *val_decimal(my_decimal *dec) override
   {
@@ -1077,6 +1150,8 @@ public:
   virtual bool time_op(THD *thd, MYSQL_TIME *res)= 0;
 
   virtual bool native_op(THD *thd, Native *native)= 0;
+
+  virtual Type_ref_null ref_op(THD *thd)= 0;
 };
 
 
@@ -1089,6 +1164,15 @@ public:
 */
 class Item_func_case_expression: public Item_func_hybrid_field_type
 {
+  bool check_arguments() const override
+  {
+    /*
+      Arguments to CASE-style expressions are subject to aggregate_for_result()
+      and/or aggregate_for_comparision(). These methods validate the arguments.
+      No needs to check arguments here.
+    */
+    return false;
+  }
 public:
   Item_func_case_expression(THD *thd)
    :Item_func_hybrid_field_type(thd)
@@ -1149,6 +1233,11 @@ public:
   {
     DBUG_ASSERT(0);
     return true;
+  }
+  Type_ref_null ref_op(THD *thd) override
+  {
+    DBUG_ASSERT(0);
+    return Type_ref_null();
   }
 };
 
@@ -1243,7 +1332,7 @@ public:
   bool get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t fuzzydate) override
   { return get_date_from_int(thd, ltime, fuzzydate); }
   const Type_handler *type_handler() const override= 0;
-  bool fix_length_and_dec() override { return FALSE; }
+  bool fix_length_and_dec(THD *thd) override { return FALSE; }
 };
 
 
@@ -1262,7 +1351,7 @@ public:
       return &type_handler_ulong;
     return &type_handler_slong;
   }
-  bool fix_length_and_dec() override { max_length= 11; return FALSE; }
+  bool fix_length_and_dec(THD *thd) override { max_length= 11; return FALSE; }
 };
 
 
@@ -1280,7 +1369,7 @@ public:
     DBUG_ASSERT(!unsigned_flag);
     return &type_handler_slong_ge0;
   }
-  bool fix_length_and_dec() override { max_length= 10; return FALSE; }
+  bool fix_length_and_dec(THD *) override { max_length= 10; return FALSE; }
 };
 
 
@@ -1290,7 +1379,7 @@ public:
   Item_func_hash(THD *thd, List<Item> &item): Item_int_func(thd, item)
   {}
   longlong val_int() override;
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   const Type_handler *type_handler() const override
   { return &type_handler_slong; }
   LEX_CSTRING func_name_cstring() const override
@@ -1342,14 +1431,16 @@ public:
 };
 
 
-class Cursor_ref
+class Cursor_ref: public sp_rcontext_ref
 {
 protected:
   LEX_CSTRING m_cursor_name;
-  uint m_cursor_offset;
-  class sp_cursor *get_open_cursor_or_error();
-  Cursor_ref(const LEX_CSTRING *name, uint offset)
-   :m_cursor_name(*name), m_cursor_offset(offset)
+public:
+  Cursor_ref(const LEX_CSTRING *name,
+             const Sp_rcontext_handler *h, uint offset,
+             const Sp_rcontext_handler *deref_rcontext_handler)
+   :sp_rcontext_ref(sp_rcontext_addr(h, offset), deref_rcontext_handler),
+    m_cursor_name(*name)
   { }
   void print_func(String *str, const LEX_CSTRING &func_name);
 };
@@ -1359,11 +1450,20 @@ protected:
 class Item_func_cursor_rowcount: public Item_longlong_func,
                                  public Cursor_ref
 {
+protected:
+  THD *m_thd;
 public:
-  Item_func_cursor_rowcount(THD *thd, const LEX_CSTRING *name, uint offset)
-   :Item_longlong_func(thd), Cursor_ref(name, offset)
+  Item_func_cursor_rowcount(THD *thd, const Cursor_ref &ref)
+   :Item_longlong_func(thd), Cursor_ref(ref), m_thd(nullptr)
   {
     set_maybe_null();
+  }
+  bool fix_fields(THD *thd, Item **ref) override
+  {
+    if (Item_longlong_func::fix_fields(thd, ref))
+      return true;
+    m_thd= thd;
+    return false;
   }
   LEX_CSTRING func_name_cstring() const override
   {
@@ -1398,7 +1498,7 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("connection_id") };
     return name;
   }
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   bool fix_fields(THD *thd, Item **ref) override;
   longlong val_int() override { DBUG_ASSERT(fixed()); return value; }
   bool check_vcol_func_processor(void *arg) override
@@ -1472,7 +1572,7 @@ public:
     set_if_bigger(char_length, 1U + (unsigned_flag ? 0 : 1));
     fix_char_length(char_length);
   }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     return args[0]->type_handler()->Item_func_signed_fix_length_and_dec(this);
   }
@@ -1511,7 +1611,7 @@ public:
     null_value= args[0]->null_value;
     return value;
   }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     return args[0]->type_handler()->Item_func_unsigned_fix_length_and_dec(this);
   }
@@ -1550,7 +1650,7 @@ public:
   const Type_handler *type_handler() const override
   { return &type_handler_newdecimal; }
   void fix_length_and_dec_generic() {}
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     return
       args[0]->type_handler()->Item_decimal_typecast_fix_length_and_dec(this);
@@ -1597,7 +1697,7 @@ public:
   { }
   const Type_handler *type_handler() const override
   { return &type_handler_float; }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     return
       args[0]->type_handler()->Item_float_typecast_fix_length_and_dec(this);
@@ -1632,7 +1732,7 @@ public:
   Item_double_typecast(THD *thd, Item *a, uint len, uint dec):
     Item_real_typecast(thd, a, len, dec)
   { }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     return
       args[0]->type_handler()->Item_double_typecast_fix_length_and_dec(this);
@@ -1671,7 +1771,7 @@ public:
     return name;
   }
   enum precedence precedence() const override { return ADD_PRECEDENCE; }
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   longlong int_op() override;
   double real_op() override;
   my_decimal *decimal_op(my_decimal *) override;
@@ -1699,7 +1799,7 @@ public:
   longlong int_op() override;
   double real_op() override;
   my_decimal *decimal_op(my_decimal *) override;
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   void fix_unsigned_flag();
   void fix_length_and_dec_double()
   {
@@ -1738,7 +1838,7 @@ public:
   double real_op() override;
   my_decimal *decimal_op(my_decimal *) override;
   void result_precision() override;
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   bool check_partition_func_processor(void *int_arg) override {return FALSE;}
   bool check_vcol_func_processor(void *arg) override { return FALSE;}
 
@@ -1762,7 +1862,7 @@ public:
     return name;
   }
   enum precedence precedence() const override { return MUL_PRECEDENCE; }
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   void fix_length_and_dec_double();
   void fix_length_and_dec_int();
   void result_precision() override;
@@ -1787,7 +1887,7 @@ public:
   enum precedence precedence() const override { return MUL_PRECEDENCE; }
   const Type_handler *type_handler() const override
   { return type_handler_long_or_longlong(); }
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   void print(String *str, enum_query_type query_type) override
   {
     print_op(str, query_type);
@@ -1817,7 +1917,7 @@ public:
   }
   enum precedence precedence() const override { return MUL_PRECEDENCE; }
   void result_precision() override;
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   void fix_length_and_dec_double()
   {
     Item_num_op::fix_length_and_dec_double();
@@ -1865,7 +1965,7 @@ public:
   void fix_length_and_dec_int();
   void fix_length_and_dec_double();
   void fix_length_and_dec_decimal();
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   decimal_digits_t decimal_precision() const  override
   { return args[0]->decimal_precision(); }
   bool need_parentheses_in_default() override { return true; }
@@ -1892,7 +1992,7 @@ public:
   void fix_length_and_dec_sint_ge0();
   void fix_length_and_dec_double();
   void fix_length_and_dec_decimal();
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
 
 protected:
   Item *shallow_copy(THD *thd) const override
@@ -1908,7 +2008,7 @@ class Item_dec_func :public Item_real_func
  public:
   Item_dec_func(THD *thd, Item *a): Item_real_func(thd, a) {}
   Item_dec_func(THD *thd, Item *a, Item *b): Item_real_func(thd, a, b) {}
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     decimals= NOT_FIXED_DEC;
     max_length= float_length(decimals);
@@ -2172,8 +2272,13 @@ public:
     // Thinks like CEILING(TIMESTAMP'0000-01-01 23:59:59.9') returns NULL
     set_maybe_null();
   }
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   String *str_op(String *str) override { DBUG_ASSERT(0); return 0; }
+  Type_ref_null ref_op(THD *thd) override
+  {
+    DBUG_ASSERT(0);
+    return Type_ref_null();
+  }
   bool native_op(THD *thd, Native *to) override;
 };
 
@@ -2249,6 +2354,11 @@ public:
     DBUG_ASSERT(0);
     return NULL;
   }
+  Type_ref_null ref_op(THD *thd) override
+  {
+    DBUG_ASSERT(0);
+    return Type_ref_null();
+  }
   void fix_arg_decimal();
   void fix_arg_int(const Type_handler *preferred,
                    const Type_std_attributes *preferred_attributes,
@@ -2259,7 +2369,7 @@ public:
   void fix_arg_time();
   void fix_arg_datetime();
   void fix_arg_temporal(const Type_handler *h, uint int_part_length);
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     /*
       We don't want to translate ENUM/SET to CHAR here.
@@ -2310,7 +2420,7 @@ class Item_func_rownum final :public Item_longlong_func
 {
   /*
     This points to a variable that contains the number of rows
-    accpted so far in the result set
+    accepted so far in the result set
   */
   ha_rows *accepted_rows;
   SELECT_LEX *select;
@@ -2326,7 +2436,7 @@ public:
   void update_used_tables() override {}
   bool const_item() const override { return 0; }
   void fix_after_optimize(THD *thd) override;
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     unsigned_flag= 1;
     used_tables_cache= RAND_TABLE_BIT;
@@ -2375,7 +2485,7 @@ public:
     return name;
   }
   decimal_digits_t decimal_precision() const override { return 1; }
-  bool fix_length_and_dec() override { fix_char_length(2); return FALSE; }
+  bool fix_length_and_dec(THD *thd) override { fix_char_length(2); return FALSE; }
   longlong val_int() override;
 
 protected:
@@ -2400,7 +2510,7 @@ public:
   }
   double val_real() override;
   LEX_CSTRING func_name_cstring() const override { return name; }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     decimals= NOT_FIXED_DEC;
     max_length= float_length(decimals);
@@ -2497,7 +2607,7 @@ public:
     Item_func::aggregate_attributes_real(items, nitems);
     max_length= float_length(decimals);
   }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     if (aggregate_for_min_max(func_name_cstring(), args, arg_count))
       return true;
@@ -2567,7 +2677,7 @@ public:
   bool const_item() const override { return 0; }
   const Type_handler *type_handler() const override
   { return args[0]->type_handler(); }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     Type_std_attributes::set(*args[0]);
     return FALSE;
@@ -2585,7 +2695,7 @@ class Item_long_func_length: public Item_long_func
   { return args[0]->check_type_can_return_str(func_name_cstring()); }
 public:
   Item_long_func_length(THD *thd, Item *a): Item_long_func(thd, a) {}
-  bool fix_length_and_dec() override { max_length=10; return FALSE; }
+  bool fix_length_and_dec(THD *thd) override { max_length=10; return FALSE; }
 };
 
 
@@ -2611,7 +2721,7 @@ class Item_func_bit_length :public Item_longlong_func
   String value;
 public:
   Item_func_bit_length(THD *thd, Item *a): Item_longlong_func(thd, a) {}
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     max_length= 11; // 0x100000000*8 = 34,359,738,368
     return FALSE;
@@ -2659,7 +2769,10 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("coercibility") };
     return name;
   }
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
+  // block standard processor for never null
+  bool add_maybe_null_after_ora_join_processor(void *arg) override
+  { return 0; }
   bool eval_not_null_tables(void *) override
   {
     not_null_tables_cache= 0;
@@ -2707,7 +2820,7 @@ public:
     return name;
   }
   longlong val_int() override;
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     max_length= MY_INT32_NUM_DECIMAL_DIGITS;
     return agg_arg_charsets_for_comparison(cmp_collation, args, 2);
@@ -2733,11 +2846,14 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("field") };
     return name;
   }
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
 
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_field>(thd, this); }
+  // block standard processor for never null
+  bool add_maybe_null_after_ora_join_processor(void *arg) override
+  { return 0; }
 };
 
 
@@ -2754,7 +2870,7 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("ascii") };
     return name;
   }
-  bool fix_length_and_dec() override { max_length=3; return FALSE; }
+  bool fix_length_and_dec(THD *thd) override { max_length=3; return FALSE; }
 
 protected:
   Item *shallow_copy(THD *thd) const override
@@ -2768,7 +2884,7 @@ class Item_func_ord :public Item_long_func
   String value;
 public:
   Item_func_ord(THD *thd, Item *a): Item_long_func(thd, a) {}
-  bool fix_length_and_dec() override { fix_char_length(7); return FALSE; }
+  bool fix_length_and_dec(THD *thd) override { fix_char_length(7); return FALSE; }
   longlong val_int() override;
   LEX_CSTRING func_name_cstring() const override
   {
@@ -2798,7 +2914,7 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("find_in_set") };
     return name;
   }
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
 
 protected:
   Item *shallow_copy(THD *thd) const override
@@ -2840,7 +2956,7 @@ class Item_func_bit_or :public Item_func_bit_operator
 public:
   Item_func_bit_or(THD *thd, Item *a, Item *b)
    :Item_func_bit_operator(thd, a, b) {}
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   LEX_CSTRING func_name_cstring() const override
   {
     static LEX_CSTRING name= {STRING_WITH_LEN("|") };
@@ -2856,7 +2972,7 @@ class Item_func_bit_and :public Item_func_bit_operator
 public:
   Item_func_bit_and(THD *thd, Item *a, Item *b)
    :Item_func_bit_operator(thd, a, b) {}
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   LEX_CSTRING func_name_cstring() const override
   {
     static LEX_CSTRING name= {STRING_WITH_LEN("&") };
@@ -2879,7 +2995,7 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("bit_count") };
     return name;
   }
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_bit_count>(thd, this); }
@@ -2890,7 +3006,7 @@ class Item_func_shift_left :public Item_func_bit_operator
 public:
   Item_func_shift_left(THD *thd, Item *a, Item *b)
    :Item_func_bit_operator(thd, a, b) {}
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   LEX_CSTRING func_name_cstring() const override
   {
     static LEX_CSTRING name= {STRING_WITH_LEN("<<") };
@@ -2907,7 +3023,7 @@ class Item_func_shift_right :public Item_func_bit_operator
 public:
   Item_func_shift_right(THD *thd, Item *a, Item *b)
    :Item_func_bit_operator(thd, a, b) {}
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   LEX_CSTRING func_name_cstring() const override
   {
     static LEX_CSTRING name= {STRING_WITH_LEN(">>") };
@@ -2923,7 +3039,7 @@ class Item_func_bit_neg :public Item_func_bit_operator
 {
 public:
   Item_func_bit_neg(THD *thd, Item *a): Item_func_bit_operator(thd, a) {}
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   LEX_CSTRING func_name_cstring() const override
   {
     static LEX_CSTRING name= {STRING_WITH_LEN("~") };
@@ -2954,7 +3070,7 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("last_insert_id") };
     return name;
   }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     unsigned_flag= true;
     if (arg_count)
@@ -2989,12 +3105,15 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("benchmark") };
     return name;
   }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     max_length=1;
     base_flags&= ~item_base_t::MAYBE_NULL;
     return FALSE;
   }
+  // block standard processor for never null
+  bool add_maybe_null_after_ora_join_processor(void *arg) override
+  { return 0; }
   void print(String *str, enum_query_type query_type) override;
   bool check_vcol_func_processor(void *arg) override
   {
@@ -3015,7 +3134,7 @@ class Item_func_sleep :public Item_long_func
   { return args[0]->check_type_can_return_real(func_name_cstring()); }
 public:
   Item_func_sleep(THD *thd, Item *a): Item_long_func(thd, a) {}
-  bool fix_length_and_dec() override { fix_char_length(1); return FALSE; }
+  bool fix_length_and_dec(THD *thd) override { fix_char_length(1); return FALSE; }
   bool const_item() const override { return 0; }
   LEX_CSTRING func_name_cstring() const override
   {
@@ -3189,7 +3308,7 @@ class Item_func_udf_float :public Item_udf_func
   String *val_str(String *str) override;
   const Type_handler *type_handler() const override
   { return &type_handler_double; }
-  bool fix_length_and_dec() override { fix_num_length_and_dec(); return FALSE; }
+  bool fix_length_and_dec(THD *thd) override { fix_num_length_and_dec(); return FALSE; }
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_udf_float>(thd, this); }
@@ -3217,7 +3336,7 @@ public:
       return &type_handler_ulonglong;
     return &type_handler_slonglong;
   }
-  bool fix_length_and_dec() override { decimals= 0; max_length= 21; return FALSE; }
+  bool fix_length_and_dec(THD *thd) override { decimals= 0; max_length= 21; return FALSE; }
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_udf_int>(thd, this); }
@@ -3246,7 +3365,7 @@ public:
   }
   const Type_handler *type_handler() const override
   { return &type_handler_newdecimal; }
-  bool fix_length_and_dec() override { fix_num_length_and_dec(); return FALSE; }
+  bool fix_length_and_dec(THD *thd) override { fix_num_length_and_dec(); return FALSE; }
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_udf_decimal>(thd, this); }
@@ -3287,7 +3406,7 @@ public:
   }
   const Type_handler *type_handler() const override
   { return string_type_handler(); }
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_udf_str>(thd, this); }
@@ -3343,7 +3462,7 @@ public:
     { DBUG_ASSERT(fixed()); null_value=1; return 0; }
   double val_real() { DBUG_ASSERT(fixed()); null_value= 1; return 0.0; }
   longlong val_int() { DBUG_ASSERT(fixed()); null_value=1; return 0; }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   { base_flags|= item_base_t::MAYBE_NULL; max_length=0; return FALSE; }
 };
 
@@ -3388,7 +3507,7 @@ class Item_func_get_lock final :public Item_func_lock
     static LEX_CSTRING name= {STRING_WITH_LEN("get_lock") };
     return name;
   }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     max_length= 1;
     set_maybe_null();
@@ -3430,7 +3549,7 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("release_lock") };
     return name;
   }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     max_length= 1;
     set_maybe_null();
@@ -3468,7 +3587,7 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("master_pos_wait") };
     return name;
   }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     max_length=21;
     set_maybe_null();
@@ -3503,7 +3622,7 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("master_gtid_wait") };
     return name;
   }
-  bool fix_length_and_dec() override { max_length=2; return FALSE; }
+  bool fix_length_and_dec(THD *thd) override { max_length=2; return FALSE; }
   bool check_vcol_func_processor(void *arg) override
   {
     return mark_unsupported_function(func_name(), "()", arg, VCOL_IMPOSSIBLE);
@@ -3549,6 +3668,7 @@ public:
   {
     return type_handler()->Item_get_date_with_warn(thd, this, ltime, fuzzydate);
   }
+  Item *safe_charset_converter(THD *thd, CHARSET_INFO *tocs) override;
 };
 
 
@@ -3607,7 +3727,7 @@ public:
   void save_item_result(Item *item);
   bool update();
   bool fix_fields(THD *thd, Item **ref) override;
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   void print(String *str, enum_query_type query_type) override;
   enum precedence precedence() const override { return ASSIGN_PRECEDENCE; }
   void print_as_stmt(String *str, enum_query_type query_type);
@@ -3650,7 +3770,7 @@ public:
   longlong val_int() override;
   my_decimal *val_decimal(my_decimal*) override;
   String *val_str(String* str) override;
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   void print(String *str, enum_query_type query_type) override;
   /*
     We must always return variables as strings to guard against selects of type
@@ -3664,7 +3784,7 @@ public:
   bool const_item() const override;
   table_map used_tables() const override
   { return const_item() ? 0 : RAND_TABLE_BIT; }
-  bool eq(const Item *item, bool binary_cmp) const override;
+  bool eq(const Item *item, const Eq_config &config) const override;
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_get_user_var>(thd, this); }
@@ -3681,7 +3801,7 @@ public:
 
 /*
   This item represents user variable used as out parameter (e.g in LOAD DATA),
-  and it is supposed to be used only for this purprose. So it is simplified
+  and it is supposed to be used only for this purpose. So it is simplified
   a lot. Actually you should never obtain its value.
 
   The only two reasons for this thing being an Item is possibility to store it
@@ -3782,7 +3902,7 @@ public:
                            size_t name_len_arg);
   enum Functype functype() const override { return GSYSVAR_FUNC; }
   void update_null_value() override;
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   void print(String *str, enum_query_type query_type) override;
   bool const_item() const override { return true; }
   table_map used_tables() const override { return 0; }
@@ -3811,7 +3931,7 @@ public:
     @return true if the variable is written to the binlog, false otherwise.
   */
   bool is_written_to_binlog();
-  bool eq(const Item *item, bool binary_cmp) const override;
+  bool eq(const Item *item, const Eq_config &config) const override;
 
   void cleanup() override;
   bool check_vcol_func_processor(void *arg) override;
@@ -3848,6 +3968,7 @@ public:
     ft_handler= 0;
     concat_ws= 0;
     table= 0;           // required by Item_func_match::eq()
+    master= 0;
     DBUG_VOID_RETURN;
   }
   bool is_expensive_processor(void *arg) override { return TRUE; }
@@ -3867,7 +3988,7 @@ public:
     return false;
   }
   bool fix_fields(THD *thd, Item **ref) override;
-  bool eq(const Item *, bool binary_cmp) const override;
+  bool eq(const Item *, const Eq_config &config) const override;
   /* The following should be safe, even if we compare doubles */
   longlong val_int() override { DBUG_ASSERT(fixed()); return val_real() != 0.0; }
   double val_real() override;
@@ -3925,7 +4046,7 @@ class Item_func_bit_xor : public Item_func_bit_operator
 public:
   Item_func_bit_xor(THD *thd, Item *a, Item *b)
    :Item_func_bit_operator(thd, a, b) {}
-  bool fix_length_and_dec() override;
+  bool fix_length_and_dec(THD *thd) override;
   LEX_CSTRING func_name_cstring() const override
   {
     static LEX_CSTRING name= {STRING_WITH_LEN("^") };
@@ -3950,7 +4071,7 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("is_free_lock") };
     return name;
   }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     decimals=0;
     max_length=1;
@@ -3979,7 +4100,7 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("is_used_lock") };
     return name;
   }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     decimals=0; max_length=10;
     set_maybe_null();
@@ -3999,35 +4120,43 @@ struct Lex_cast_type_st: public Lex_length_and_dec_st
 {
 private:
   const Type_handler *m_type_handler;
+  CHARSET_INFO *m_charset;
 public:
-  void set(const Type_handler *handler, const char *length, const char *dec)
+  void set(const Type_handler *handler,
+           Lex_length_and_dec_st length_and_dec,
+           CHARSET_INFO *cs= NULL)
   {
     m_type_handler= handler;
-    Lex_length_and_dec_st::set(length, dec);
-  }
-  void set(const Type_handler *handler, Lex_length_and_dec_st length_and_dec)
-  {
-    m_type_handler= handler;
+    m_charset= cs;
     Lex_length_and_dec_st::operator=(length_and_dec);
   }
-  void set(const Type_handler *handler, const char *length)
+  bool set(const Type_handler *handler,
+           const Lex_length_and_dec_st & length_and_dec,
+           Sql_used *used,
+           const Charset_collation_map_st &map,
+           const Lex_column_charset_collation_attrs_st &cscl,
+           CHARSET_INFO *defcs)
   {
-    set(handler, length, 0);
+    CHARSET_INFO *tmp= cscl.resolved_to_character_set(used, map, defcs);
+    if (!tmp)
+      return true;
+    set(handler, length_and_dec, tmp);
+    return false;
   }
   void set(const Type_handler *handler)
   {
-    set(handler, 0, 0);
+    m_type_handler= handler;
+    m_charset= NULL;
+    Lex_length_and_dec_st::reset();
   }
   const Type_handler *type_handler() const { return m_type_handler; }
-  Item *create_typecast_item(THD *thd, Item *item,
-                             CHARSET_INFO *cs= NULL) const
+  CHARSET_INFO *charset() const { return m_charset; }
+  Item *create_typecast_item(THD *thd, Item *item) const
   {
     return m_type_handler->
-      create_typecast_item(thd, item,
-                           Type_cast_attributes(length(), dec(), cs));
+      create_typecast_item(thd, item, Type_cast_attributes(*this, m_charset));
   }
-  Item *create_typecast_item_or_error(THD *thd, Item *item,
-                                      CHARSET_INFO *cs= NULL) const;
+  Item *create_typecast_item_or_error(THD *thd, Item *item) const;
 };
 
 
@@ -4041,12 +4170,15 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("row_count") };
     return name;
   }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     decimals= 0;
     base_flags&= ~item_base_t::MAYBE_NULL;
     return FALSE;
   }
+  // block standard processor for never null
+  bool add_maybe_null_after_ora_join_processor(void *arg) override
+  { return 0; }
   bool check_vcol_func_processor(void *arg) override
   {
     return mark_unsupported_function(func_name(), "()", arg, VCOL_IMPOSSIBLE);
@@ -4068,6 +4200,7 @@ class Item_func_sp :public Item_func,
 {
 private:
   const Sp_handler *m_handler;
+  Item *m_filter;
 
   bool execute();
 
@@ -4090,6 +4223,15 @@ public:
 
   virtual ~Item_func_sp() = default;
 
+  bool is_in_ps_safe_context() const override
+  {
+    return bool(base_flags & item_base_t::IS_IN_PS_SAFE_CONTEXT);
+  }
+
+  void set_filter(Item *filter) { m_filter= filter; }
+
+  void print(String *str, enum_query_type query_type) override;
+
   void update_used_tables() override;
 
   void cleanup() override;
@@ -4098,13 +4240,134 @@ public:
 
   const Type_handler *type_handler() const override;
 
+  uint cols() const override
+  {
+    return sp_result_field->cols();
+  }
+
+  Item* element_index(uint i) override
+  {
+    DBUG_ASSERT(sp_result_field_items.argument_count() || !i);
+    return sp_result_field_items.argument_count() ?
+           sp_result_field_items.arguments()[i] :
+           this;
+  }
+  Item** addr(uint i) override
+  {
+    DBUG_ASSERT(sp_result_field_items.argument_count() || !i);
+    return sp_result_field_items.argument_count() ?
+           &sp_result_field_items.arguments()[i] :
+           nullptr;
+  }
+
+  bool check_cols(uint c) override
+  {
+    if (cmp_type() != ROW_RESULT)
+      return Item_func::check_cols(c);
+    /*
+      We don't support ROWs with a single member yet, e.g. ROW(a INT).
+      Neither in stored function RETURNS, nor in SP variables.
+      There must be at least two members.
+      So raise an error in case of c==1, like Item_splocal does.
+      See comments in Item_splocal::check_cols() for more details.
+    */
+    if (cols() != c || c == 1)
+    {
+      my_error(ER_OPERAND_COLUMNS, MYF(0), c);
+      return true;
+    }
+    return false;
+  }
+
+  void bring_value() override
+  {
+    DBUG_ASSERT(fixed());
+    /*
+      This comment describes the difference between a single row
+      subselect and a stored function returning ROW.
+
+      In case of a single column subselect:
+        SELECT 1=(SELECT a FROM t1) FROM seq_1_to_5;
+      Item_singlerow_subselect pretends to be a scalar,
+      so its type_handler() returns the type handler of the column "a".
+      (*) This is according to the SQL scandard, which says:
+          The declared type of a <scalar subquery> is the declared
+          type of the column of QE (i.e. its query expression).
+      In the above SELECT statement Arg_comparator calls a scalar comparison
+      function e.g. compare_int_signed(), which does not call bring_value().
+      Item_singlerow_subselect::exec() is called when
+      Arg_comparator::compare_int_signed(), or another scalar comparison
+      function, calls a value method like Item_singlerow_subselect::val_int().
+
+      In case of a multiple-column subselect:
+        SELECT (1,1)=(SELECT a,a FROM t1) FROM seq_1_to_5;
+      Item_singlerow_subselect::type_handler() returns &type_handler_row.
+      Arg_comparator uses compare_row() to compare its arguments.
+      compare_row() calls bring_value(), which calls
+      Item_singlerow_subselect::exec().
+
+      Unlike a single row subselect, a stored function returning a ROW does
+      not pretend to be a scalar when there is only one column in the ROW:
+        SELECT sp_row_func_with_one_col()=sp_row_var_with_one_col FROM ...;
+      Item_function_sp::type_handler() still returns &type_handler_row when
+      the return type is a ROW with one column.
+      Arg_comparator choses compare_row() as the comparison function.
+      So the execution comes to here.
+
+      This chart summarizes how a comparison of ROW values works.
+      In particular, how Item_singlerow_subselect::exec() vs
+      Item_func_sp::execute() are called.
+
+                         Single row subselect    ROW value stored function
+                         --------------------    -------------------------
+      1. bring_value()     Yes                     Yes
+         is called when
+         cols>1
+      2. exec()/execute()  Yes                     Yes
+         is called from
+         bring_value()
+         when cols>1
+      3. Pretends          Yes                     No
+         to be a scalar
+         when cols==1
+      4. bring_value()     No                      Yes
+         is called
+         when cols==1
+      5. exec()/execute()  N/A                     No
+         is called from
+         bring_value()
+         when cols==1
+      6. exec()/execute()  Yes                     Yes
+         is called from
+         a value method,
+         like val_int()
+         when cols==1
+    */
+    if (result_type() == ROW_RESULT)
+    {
+      /*
+        The condition in the "if" above catches the *intentional* difference
+        in the chart lines 3,4,5 (between a single row subselect and a stored
+        function returning ROW). Thus the condition makes #6 work in the same
+        way. See (*) in the beginning of the comment why the difference is
+        intentional.
+      */
+      execute();
+    }
+  }
+
   Field *create_tmp_field_ex(MEM_ROOT *root, TABLE *table, Tmp_field_src *src,
                              const Tmp_field_param *param) override;
   Field *create_field_for_create_select(MEM_ROOT *root, TABLE *table) override
   {
-    return result_type() != STRING_RESULT ?
-           sp_result_field :
-           create_table_field_from_handler(root, table);
+    /*
+      The below call makes execution go through
+      type_handler()->make_table_field() which in case of SYS_REFCURSOR:
+        CREATE TABLE t1 AS SELECT stored_function_returning_sys_refcursor();
+      produces an error:
+       Illegal parameter data type sys_refcursor for operation 'CREATE TABLE'
+    */
+    return create_table_field_from_handler(root, table);
   }
   void make_send_field(THD *thd, Send_field *tmp_field) override;
 
@@ -4162,6 +4425,20 @@ public:
     return (null_value= sp_result_field->val_native(to));
   }
 
+  Type_ref_null val_ref(THD *thd) override
+  {
+    const Type_ref_null ref= execute() ? Type_ref_null() :
+                                         sp_result_field->val_ref(thd);
+    if (with_complex_data_types())
+      expr_event_handler_args(thd, expr_event_t::DESTRUCT_ROUTINE_ARG);
+    return ref;
+  }
+  void expr_event_handler(THD *thd, expr_event_t event) override
+  {
+    if (with_complex_data_types())
+      sp_result_field->expr_event_handler(thd, event);
+  }
+
   void update_null_value() override
   { 
     execute();
@@ -4173,7 +4450,7 @@ public:
   enum Functype functype() const override { return FUNC_SP; }
 
   bool fix_fields(THD *thd, Item **ref) override;
-  bool fix_length_and_dec(void) override;
+  bool fix_length_and_dec(THD *thd) override;
   bool is_expensive() override;
 
   inline Field *get_sp_result_field()
@@ -4217,12 +4494,15 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("found_rows") };
     return name;
   }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     decimals= 0;
     base_flags&= ~item_base_t::MAYBE_NULL;
     return FALSE;
   }
+  // block standard processor for never null
+  bool add_maybe_null_after_ora_join_processor(void *arg) override
+  { return 0; }
   bool check_vcol_func_processor(void *arg) override
   {
     return mark_unsupported_function(func_name(), "()", arg, VCOL_IMPOSSIBLE);
@@ -4275,13 +4555,16 @@ public:
   {
     return mark_unsupported_function(func_name(), "()", arg, VCOL_IMPOSSIBLE);
   }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
     base_flags&= ~item_base_t::MAYBE_NULL;
     null_value= false;
     max_length= 11;
     return FALSE;
   }
+  // block standard processor for never null
+  bool add_maybe_null_after_ora_join_processor(void *arg) override
+  { return 0; }
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_sqlcode>(thd, this); }
@@ -4302,7 +4585,7 @@ public:
   }
   longlong val_int() override;
   bool const_item() const override { return false; }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   { max_length= 21; unsigned_flag=1; return FALSE; }
   table_map used_tables() const override { return RAND_TABLE_BIT; }
   bool check_vcol_func_processor(void *arg) override
@@ -4328,7 +4611,8 @@ public:
   my_decimal *val_decimal(my_decimal *) override;
   bool get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t fuzzydate) override;
   bool val_native(THD *thd, Native *) override;
-  bool fix_length_and_dec() override;
+  Type_ref_null val_ref(THD *thd) override;
+  bool fix_length_and_dec(THD *thd) override;
   LEX_CSTRING func_name_cstring() const override
   {
     static LEX_CSTRING name= {STRING_WITH_LEN("last_value") };
@@ -4346,7 +4630,7 @@ public:
     return false;
   }
   bool const_item() const override { return 0; }
-  void evaluate_sideeffects();
+  void evaluate_sideeffects(THD *thd);
   void update_used_tables() override
   {
     Item_func::update_used_tables();
@@ -4365,10 +4649,11 @@ class Item_func_nextval :public Item_longlong_func
 protected:
   TABLE_LIST *table_list;
   TABLE *table;
+  bool print_table_list_identifier(THD *thd, String *to) const;
   bool check_access(THD *, privilege_t);
 public:
   Item_func_nextval(THD *thd, TABLE_LIST *table_list_arg):
-  Item_longlong_func(thd), table_list(table_list_arg) {}
+  Item_longlong_func(thd), table_list(table_list_arg), table(0) {}
   longlong val_int() override;
   LEX_CSTRING func_name_cstring() const override
   {
@@ -4383,9 +4668,10 @@ public:
   }
   bool check_sequence_privileges(void *thd) override
   { return check_access((THD*)thd, INSERT_ACL | SELECT_ACL); }
-  bool fix_length_and_dec() override
+  bool fix_length_and_dec(THD *thd) override
   {
-    unsigned_flag= 0;
+    if (table_list->table)
+      unsigned_flag= table_list->table->s->sequence->is_unsigned;
     max_length= MAX_BIGINT_WIDTH;
     set_maybe_null();             /* In case of errors */
     return FALSE;
@@ -4397,14 +4683,8 @@ public:
   */
   void update_table()
   {
-    if (!(table= table_list->table))
-    {
-      /*
-        If nextval was used in DEFAULT then next_local points to
-        the table_list used by to open the sequence table
-      */
-      table= table_list->next_local->table;
-    }
+    table= table_list->table;
+    DBUG_ASSERT(table);
   }
   bool const_item() const override { return 0; }
 protected:
@@ -4444,11 +4724,11 @@ protected:
 
 class Item_func_setval :public Item_func_nextval
 {
-  longlong nextval;
+  Longlong_hybrid nextval;
   ulonglong round;
   bool is_used;
 public:
-  Item_func_setval(THD *thd, TABLE_LIST *table_list_arg, longlong nextval_arg,
+  Item_func_setval(THD *thd, TABLE_LIST *table_list_arg, Longlong_hybrid nextval_arg,
                    ulonglong round_arg, bool is_used_arg)
     : Item_func_nextval(thd, table_list_arg),
     nextval(nextval_arg), round(round_arg), is_used(is_used_arg)

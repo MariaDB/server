@@ -19,7 +19,7 @@ begin;
 insert into t1 select @s:=1+(seq mod 9), point(@s, @s)
 from seq_1_to_576;
 
-#Check second round spliting.
+#Check second round splitting.
 SET @saved_dbug = @@SESSION.debug_dbug;
 SET debug_dbug = '+d,rtr_page_need_second_split';
 insert into t1 select @s:=1+(seq mod 9), point(@s, @s)
@@ -56,7 +56,7 @@ create spatial index idx2 on t1(c2);
 show create table t1;
 
 # test read only case
-let $restart_parameters = --innodb-read-only;
+let $restart_parameters = --innodb-read-only --innodb-log-recovery-start=0;
 --source include/restart_mysqld.inc
 set @g1 = ST_GeomFromText('Polygon((0 0,0 100,100 100,100 0,0 0))');
 select count(*) from t1 where MBRWithin(t1.c2, @g1);
@@ -93,7 +93,8 @@ DROP TABLE t1;
 --echo #
 CREATE TABLE t1 (f1 INT, f2 INT, f3 VARCHAR(2500),
 		 f4 MULTIPOLYGON NOT NULL,
-		 PRIMARY KEY (f1,f2,f3), SPATIAL(f4)) ENGINE=InnoDB;
+		 PRIMARY KEY (f1,f2,f3), SPATIAL(f4)) ENGINE=InnoDB
+		 DEFAULT CHARSET latin1;
 INSERT INTO t1 VALUES
 (1,1,'id',MULTIPOLYGONFromText('MULTIPOLYGON(((0.12 0.53,0.23 0.92,0.12 0.53)))')),
 (2,2,REPEAT('s',853),MULTIPOLYGONFromText('MULTIPOLYGON(((0.09 0.71,0.92 0.49,0.09 0.71)))')),

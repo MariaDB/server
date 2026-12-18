@@ -2,6 +2,7 @@
 # Tests for setting innodb-page-size=16k; default value
 --source include/have_innodb.inc
 --source include/have_innodb_16k.inc
+--source include/test_db_charset_latin1.inc
 
 SET @save_stats_persistent = @@GLOBAL.innodb_stats_persistent;
 SET GLOBAL innodb_stats_persistent = 0;
@@ -54,43 +55,43 @@ c36 char(200), c37 char(200), c38 char(200), c39 char(200), c40 char(160)
 # Max key Part length is 767
 # InnoDB assumes 3 bytes for each UTF8 character.
 #
-CREATE TABLE t1 (a varchar(255) character set utf8,
-                 b varchar(255) character set utf8,
-                 c varchar(255) character set utf8,
-                 d varchar(255) character set utf8,
-                 e varchar(4) character set utf8,
+CREATE TABLE t1 (a varchar(255) character set utf8mb3,
+                 b varchar(255) character set utf8mb3,
+                 c varchar(255) character set utf8mb3,
+                 d varchar(255) character set utf8mb3,
+                 e varchar(4) character set utf8mb3,
                  PRIMARY KEY (a,b,c,d,e))
 		 ENGINE=innodb;
 
 DROP TABLE t1;
 
 --error ER_TOO_LONG_KEY
-CREATE TABLE t1 (a varchar(255) character set utf8,
-                 b varchar(255) character set utf8,
-                 c varchar(255) character set utf8,
-                 d varchar(255) character set utf8,
-                 e varchar(5) character set utf8,
+CREATE TABLE t1 (a varchar(255) character set utf8mb3,
+                 b varchar(255) character set utf8mb3,
+                 c varchar(255) character set utf8mb3,
+                 d varchar(255) character set utf8mb3,
+                 e varchar(5) character set utf8mb3,
                  PRIMARY KEY (a,b,c,d,e))
 		 ENGINE=innodb;
 
-CREATE TABLE t1 (a varchar(255) character set utf8,
-                 b varchar(255) character set utf8,
-                 c varchar(255) character set utf8,
-                 d varchar(255) character set utf8,
-                 e varchar(255) character set utf8,
-                 f varchar(4)   character set utf8,
+CREATE TABLE t1 (a varchar(255) character set utf8mb3,
+                 b varchar(255) character set utf8mb3,
+                 c varchar(255) character set utf8mb3,
+                 d varchar(255) character set utf8mb3,
+                 e varchar(255) character set utf8mb3,
+                 f varchar(4)   character set utf8mb3,
                  PRIMARY KEY (a), KEY (b,c,d,e,f))
 		 ENGINE=innodb;
 
 DROP TABLE t1;
 
 --error ER_TOO_LONG_KEY
-CREATE TABLE t1 (a varchar(255) character set utf8,
-                 b varchar(255) character set utf8,
-                 c varchar(255) character set utf8,
-                 d varchar(255) character set utf8,
-                 e varchar(255) character set utf8,
-                 f varchar(5)   character set utf8,
+CREATE TABLE t1 (a varchar(255) character set utf8mb3,
+                 b varchar(255) character set utf8mb3,
+                 c varchar(255) character set utf8mb3,
+                 d varchar(255) character set utf8mb3,
+                 e varchar(255) character set utf8mb3,
+                 f varchar(5)   character set utf8mb3,
                  PRIMARY KEY (a), KEY (b,c,d,e,f))
 		 ENGINE=innodb;
 
@@ -465,3 +466,5 @@ SET GLOBAL innodb_stats_persistent = @save_stats_persistent;
 DROP TABLE t1_purge, t2_purge, t3_purge, t4_purge;
 DROP TABLE tlong;
 DROP TABLE tlong2;
+
+--source include/test_db_charset_restore.inc

@@ -1,7 +1,7 @@
 include/master-slave.inc
 [connection master]
 drop table if exists t1;
-SET @old_debug= @@session.debug;
+SET @old_debug= @@session.debug_dbug;
 CREATE TABLE t1 (i INT, KEY(i)) ENGINE=InnoDB;
 CREATE OR REPLACE TEMPORARY TABLE tmp (a int, b int, key(a)) engine=myisam;
 SET debug_dbug='+d,send_kill_after_delete';
@@ -9,6 +9,7 @@ CREATE OR REPLACE TABLE t1 LIKE tmp;
 SET debug_dbug=@old_debug;
 SHOW TABLES;
 Tables_in_test
+tmp
 t1
 show create table t1;
 Table	Create Table
@@ -16,7 +17,7 @@ t1	CREATE TABLE `t1` (
   `a` int(11) DEFAULT NULL,
   `b` int(11) DEFAULT NULL,
   KEY `a` (`a`)
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 connection slave;
 SHOW TABLES;
 Tables_in_test
@@ -24,4 +25,27 @@ t1
 connection master;
 drop temporary table if exists tmp;
 drop table t1;
+#
+# MDEV-36498 Failed CoR in non-atomic mode no longer generates DROP
+# in RBR, replica diverges
+#
+set drop_before_create_or_replace= on;
+include/rpl_reset.inc
+create table t1 (a int);
+create or replace table t1 (a int primary key) as select 1 as a from seq_1_to_2;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; create table t1 (a int)
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TABLE IF EXISTS `test`.`t1`/* Generated to handle failed CREATE OR REPLACE */
+master-bin.000001	#	Query	#	#	ROLLBACK
+show tables;
+Tables_in_test
+connection slave;
+show tables;
+Tables_in_test
+connection master;
+set drop_before_create_or_replace= default;
 include/rpl_end.inc

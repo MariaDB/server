@@ -185,15 +185,14 @@ drop table tempty;
 drop table mysql_json_test;
 drop table mysql_json_test_big;
 #
-# MDEV-32790: Output result in show create table
-#             for mysql_json type should be longtext
+# MDEV-32790: Output result in show create table for mysql_json type should be longtext
 #
 create table t1(j json);
 show create table t1;
 Table	Create Table
 t1	CREATE TABLE `t1` (
   `j` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL CHECK (json_valid(`j`))
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 drop table t1;
 create table t1(j mysql_json);
 ERROR HY000: 'MYSQL_JSON' is not allowed in this context
@@ -256,3 +255,10 @@ alter table t1 force;
 ERROR HY000: Error parsing MySQL JSON format, please dump this table from MySQL and then restore it to be able to use it in MariaDB.
 drop table t1;
 # End of 10.6 tests
+#
+# MDEV-41473 more mysql_json plugin OOB reads
+#
+alter table t1 force;
+ERROR HY000: Error parsing MySQL JSON format, please dump this table from MySQL and then restore it to be able to use it in MariaDB.
+drop table t1;
+# End of 10.11 tests

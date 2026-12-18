@@ -9,7 +9,7 @@
 # after the file mariadb.service itself is parsed.
 #
 # For more info about custom unit files, see systemd.unit(5) or
-# https://mariadb.com/kb/en/mariadb/systemd/
+# https://mariadb.com/docs/server/server-management/starting-and-stopping-mariadb/systemd
 #
 # Copyright notice:
 #
@@ -21,7 +21,7 @@
 [Unit]
 Description=MariaDB @VERSION@ database server
 Documentation=man:mariadbd(8)
-Documentation=https://mariadb.com/kb/en/library/systemd/
+Documentation=https://mariadb.com/docs/server/server-management/starting-and-stopping-mariadb/systemd
 After=network.target
 
 [Install]
@@ -51,10 +51,6 @@ Group=mysql
 # These are enabled by default
 AmbientCapabilities=CAP_IPC_LOCK
 
-# PrivateDevices=true implies NoNewPrivileges=true and
-# SUID auth_pam_tool suddenly doesn't do setuid anymore
-PrivateDevices=false
-
 # Prevent writes to /usr, /boot, and /etc
 ProtectSystem=full
 
@@ -63,32 +59,19 @@ ProtectSystem=full
 # Doesn't yet work properly with SELinux enabled
 # NoNewPrivileges=true
 
+# Restrict modifications of cgroups from the MariaDB service context.
+ProtectControlGroups=true
+
 # Prevent accessing /home, /root and /run/user
 ProtectHome=true
 
-# Use an environment file to pass variable _WSREP_NEW_CLUSTER.
-# Must not be writable by mysql user.
-EnvironmentFile=-@INSTALL_RUNDIR@/mariadb-wsrep-new-cluster
-
 # Needed to create system tables etc.
-# ExecStartPre=@scriptdir@/mysql_install_db -u mysql
+# ExecStartPre=@scriptdir@/mariadb-install-db
 
 # Start main service
-# MYSQLD_OPTS here is for users to set in /etc/systemd/system/mariadb.service.d/MY_SPECIAL.conf
-# Use the [Service] section and Environment="MYSQLD_OPTS=...".
-# This isn't a replacement for my.cnf.
-# _WSREP_NEW_CLUSTER is for the exclusive use of the script galera_new_cluster
-#
-# Perform automatic wsrep recovery. When server is started without wsrep,
-# galera_recovery simply returns an empty string. In any case, however, it is
-# not expected to return a non-zero status.
-ExecStart=/bin/sh -c "set -f; [ ! -e @bindir@/galera_recovery ] && VAR= || \
- VAR=`@bindir@/galera_recovery`; [ $? -eq 0 ] || exit 1; \
- exec @sbindir@/mariadbd $MYSQLD_OPTS $_WSREP_NEW_CLUSTER $VAR"
-
-# have to set the name explicitly now, otherwise it'll be the
-# first name from ExecStart
-SyslogIdentifier=mariadbd
+# MYSQLD_OPTS as a user environment variable is deprecated.
+# Please put equivalent configuration in the MariaDB configuration files.
+ExecStart=@sbindir@/mariadbd $MYSQLD_OPTS
 
 @SYSTEMD_EXECSTARTPOST@
 
@@ -128,7 +111,7 @@ PrivateTmp=false
 # Set an explicit Start and Stop timeout of 900 seconds (15 minutes!)
 # this is the same value as used in SysV init scripts in the past
 # Galera might need a longer timeout, check the KB if you want to change this:
-# https://mariadb.com/kb/en/library/systemd/#configuring-the-systemd-service-timeout
+# https://mariadb.com/docs/server/server-management/starting-and-stopping-mariadb/systemd
 TimeoutStartSec=900
 TimeoutStopSec=900
 
@@ -158,7 +141,7 @@ LimitNOFILE=32768
 
 # Library substitutions. previously [mysqld_safe] malloc-lib with explicit paths
 # (in LD_LIBRARY_PATH) and library name (in LD_PRELOAD).
-# Environment="LD_LIBRARY_PATH=/path1 /path2" "LD_PRELOAD=
+# Environment="LD_LIBRARY_PATH=/path1 /path2" "LD_PRELOAD="
 
 # Flush caches. previously [mysqld_safe] flush-caches=1
 # ExecStartPre=sync

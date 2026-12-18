@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2011, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2019, MariaDB Corporation.
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -21,8 +21,6 @@
 
 #include "mysys_priv.h"
 #include "my_static.h"
-#include "my_alarm.h"
-
 
 PSI_memory_key key_memory_DYNAMIC_STRING;
 PSI_memory_key key_memory_IO_CACHE;
@@ -96,9 +94,6 @@ USED_MEM* my_once_root_block=0;			/* pointer to first block */
 uint	  my_once_extra=ONCE_ALLOC_INIT;	/* Memory to alloc / block */
 size_t    my_once_allocated= 0;
 
-	/* from my_alarm */
-int volatile my_have_got_alarm=0;	/* declare variable to reset */
-ulong my_time_to_wait_for_lock=2;	/* In seconds */
 
 	/* from errors.c */
 #ifdef SHARED_LIBRARY
@@ -124,8 +119,8 @@ void (*proc_info_hook)(void *, const PSI_stage_info *, PSI_stage_info *,
                        const char *, const char *, const unsigned int)= proc_info_dummy;
 void (*debug_sync_C_callback_ptr)(MYSQL_THD, const char *, size_t)= 0;
 
-	/* How to disable options */
-my_bool my_disable_locking=0;
+/* How to disable options */
+READ_ONLY_SYSVAR my_bool my_disable_locking=0;
 my_bool my_disable_sync=0;
 my_bool my_disable_async_io=0;
 my_bool my_disable_flush_key_blocks=0;
@@ -136,5 +131,4 @@ my_bool my_disable_copystat_in_redel=0;
 const char *sql_protocol_names_lib[] =
 { "TCP", "SOCKET", "PIPE", NullS };
 
-TYPELIB sql_protocol_typelib ={ array_elements(sql_protocol_names_lib) - 1, "",
-                                sql_protocol_names_lib, NULL };
+TYPELIB sql_protocol_typelib= CREATE_TYPELIB_FOR(sql_protocol_names_lib);

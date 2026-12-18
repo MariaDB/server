@@ -89,25 +89,36 @@ void reset_mqh(LEX_USER *lu, bool get_them);
 bool check_mqh(THD *thd, uint check_command);
 void time_out_user_resource_limits(THD *thd, USER_CONN *uc);
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
+int get_or_create_user_conn(THD *thd, const char *user,
+                            const char *host, const USER_RESOURCES *mqh);
 void decrease_user_connections(USER_CONN *uc);
 #else
+#define get_or_create_user_conn(A,B,C,D) 0
 #define decrease_user_connections(X) do { } while(0)       /* nothing */
 #endif
 bool thd_init_client_charset(THD *thd, uint cs_number);
 void setup_connection_thread_globals(THD *thd);
 bool thd_prepare_connection(THD *thd);
 bool thd_is_connection_alive(THD *thd);
+enum host_check_mode
+{
+  /* An address in proxy_protocol_networks is exempt (the real check
+     happens later, on the client address from its PROXY header);
+     failure is raised immediately. */
+  HOST_CHECK_MODE_DEFAULT,
+  /* Checking the real client address learned from a parsed PROXY
+     header: failure is deferred until the client's handshake response
+     is parsed, completing SSL first if requested. */
+  HOST_CHECK_MODE_PROXY_PROTOCOL_CLIENT_IP
+};
 int thd_set_peer_addr(THD *thd, sockaddr_storage *addr,
                       const char *ip, uint port,
-                      bool check_proxy_networks,
+                      host_check_mode mode,
                       uint *host_errors);
 
-bool login_connection(THD *thd);
 void prepare_new_connection_state(THD* thd);
 void end_connection(THD *thd);
 void update_global_user_stats(THD* thd, bool create_user, time_t now);
-int get_or_create_user_conn(THD *thd, const char *user,
-                            const char *host, const USER_RESOURCES *mqh);
 int check_for_max_user_connections(THD *thd, USER_CONN *uc);
 
 extern HASH global_user_stats;

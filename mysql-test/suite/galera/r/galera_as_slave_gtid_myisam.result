@@ -28,16 +28,16 @@ DROP TABLE t1;
 connection node_1;
 connection node_2;
 connection node_3;
-RESET MASTER;
 connection node_1;
 STOP SLAVE;
 RESET SLAVE ALL;
+SET GLOBAL gtid_slave_pos = "";
 SET GLOBAL WSREP_ON=OFF;
-reset master;
+include/reset_master.inc
 SET GLOBAL WSREP_ON=ON;
 connection node_2;
 SET GLOBAL WSREP_ON=OFF;
-reset master;
+include/reset_master.inc
 SET GLOBAL WSREP_ON=ON;
 connection node_3;
-RESET MASTER;
+include/reset_master.inc

@@ -87,7 +87,7 @@ reset master;
 
 create table t1 (a int, b char(255)) engine=innodb;
 
-flush status;
+flush global status;
 show status like "binlog_cache_use";
 
 let $1=100;
@@ -261,6 +261,7 @@ create table t1 (a int);
 create table if not exists t2 select * from t1;
 
 # bug#22762
+select @@binlog_format;
 create temporary table tt1 (a int);
 create table if not exists t3 like tt1;
 
@@ -419,7 +420,16 @@ create table t (old_table_field int);
 create or replace table t as select 1 as b, 2 as b;
 --error ER_DUP_FIELDNAME
 create or replace temporary table t as select 1 as b, 2 as b;
+
+create or replace temporary table t as select 1 as temp;
+--error ER_DUP_FIELDNAME
+create or replace temporary table t as select 1 as b, 2 as b;
+--error ER_BAD_TABLE_ERROR
+drop temporary table t;
+
+--error ER_TABLE_EXISTS_ERROR
 create table t (new_table_field int);
+create or replace table t (new_table_field int);
 
 --source include/show_binlog_events.inc
 

@@ -9,7 +9,7 @@
 # released.
 #
 # References:
-#   DBAAS-7828: Primary/replica: configuration change of "autocommit=0" can
+#   DBAAS-7828: Master/slave: configuration change of "autocommit=0" can
 #               not be applied
 #
 
@@ -36,6 +36,15 @@ ALTER TABLE mysql.gtid_slave_pos ENGINE=innodb;
 --echo # Set gtid_slave_pos should not hang
 SET GLOBAL gtid_slave_pos=@@gtid_binlog_pos;
 COMMIT;
+
+--echo ### MDEV-22848: SET GLOBAL gtid_slave_pos leaves dangling partial transaction
+CREATE TABLE t1 (c INT) ENGINE=MyISAM;
+SET GLOBAL gtid_slave_pos="0-1-100";
+INSERT INTO t1 VALUES (0);
+--error ER_BAD_TABLE_ERROR
+DROP TABLE not_there;
+DROP TABLE t1;
+
 
 # Revert table type
 --disable_query_log

@@ -1,4 +1,5 @@
 /* Copyright (c) 2008, 2023, Oracle and/or its affiliates.
+   Copyright (c) 2026, MariaDB plc
 
   This program is free software; you can redistribute it and/or modify
   it under the terms of the GNU General Public License, version 2.0,
@@ -50,23 +51,16 @@ static handler* pfs_create_handler(handlerton *hton,
   return new (mem_root) ha_perfschema(hton, table);
 }
 
-static int compare_database_names(const char *name1, const char *name2)
-{
-  if (lower_case_table_names)
-    return strcasecmp(name1, name2);
-  return strcmp(name1, name2);
-}
-
 static const PFS_engine_table_share*
-find_table_share(const char *db, const char *name)
+find_table_share(const PFS_ident_db &db, const PFS_ident_table &name)
 {
   DBUG_ENTER("find_table_share");
 
-  if (compare_database_names(db, PERFORMANCE_SCHEMA_str.str) != 0)
+  if (!db.streq(PERFORMANCE_SCHEMA_str))
     DBUG_RETURN(NULL);
 
   const PFS_engine_table_share* result;
-  result= PFS_engine_table::find_engine_table_share(name);
+  result= PFS_engine_table::find_engine_table_share(name.str);
   DBUG_RETURN(result);
 }
 
@@ -74,7 +68,8 @@ static int pfs_discover_table(handlerton *hton, THD *thd, TABLE_SHARE *share)
 {
   const PFS_engine_table_share *pfs_share;
 
-  if ((pfs_share= find_table_share(share->db.str, share->table_name.str)))
+  if ((pfs_share= find_table_share(PFS_ident_db(share->db),
+                                   PFS_ident_table(share->table_name))))
     return share->init_from_sql_statement_string(thd, false,
                                                  pfs_share->sql.str,
                                                  pfs_share->sql.length);
@@ -84,7 +79,9 @@ static int pfs_discover_table(handlerton *hton, THD *thd, TABLE_SHARE *share)
 static int pfs_discover_table_existence(handlerton *hton, const char *db,
                                         const char *table_name)
 {
-  return MY_TEST(find_table_share(db, table_name));
+  return MY_TEST(find_table_share(
+                   PFS_ident_db(Lex_cstring_strlen(db)),
+                   PFS_ident_table(Lex_cstring_strlen(table_name))));
 }
 
 static int pfs_init_func(void *p)
@@ -246,8 +243,8 @@ int ha_perfschema::open(const char *name, int mode, uint test_if_locked)
 {
   DBUG_ENTER("ha_perfschema::open");
 
-  m_table_share= find_table_share(table_share->db.str,
-                                  table_share->table_name.str);
+  m_table_share= find_table_share(PFS_ident_db(table_share->db),
+                                  PFS_ident_table(table_share->table_name));
   if (! m_table_share)
     DBUG_RETURN(HA_ERR_NO_SUCH_TABLE);
 
@@ -454,34 +451,32 @@ int ha_perfschema::delete_table(const char *name)
     isolate the schema and table name.
   */
 
-  char table_path[FN_REFLEN+1];
-  strncpy(table_path, name, sizeof(table_path));
-  table_path[FN_REFLEN]='\0';
-
   char *ptr;
+  char table_path[FN_REFLEN+1];
   char *table_name;
   char *db_name;
   const PFS_engine_table_share *share;
 
-  /* Start scan from the end. */
-  ptr = strend(table_path) - 1;
+  ptr= strmake(table_path, name, sizeof(table_path)-1);
 
-  /* Find path separator */
-  while ((ptr >= table_path) && (*ptr != '\\') && (*ptr != '/')) {
+  /* Find table separator */
+  while ((ptr > table_path) && (ptr[-1] != '\\') && (ptr[-1] != '/'))
+    ptr--;
+
+  table_name= ptr;
+  if (ptr != table_path)
+  {
+    ptr[-1]= '\0';
     ptr--;
   }
-
-  table_name = ptr + 1;
-  *ptr = '\0';
-
-  /* Find path separator */
-  while ((ptr >= table_path) && (*ptr != '\\') && (*ptr != '/')) {
+  /* Find db separator */
+  while ((ptr > table_path) && (ptr[-1] != '\\') && (ptr[-1] != '/'))
     ptr--;
-  }
 
-  db_name = ptr + 1;
+  db_name= ptr;
 
-  share = find_table_share(db_name, table_name);
+  share = find_table_share(PFS_ident_db(Lex_cstring_strlen(db_name)),
+                           PFS_ident_table(Lex_cstring_strlen(table_name)));
   if (share != NULL) {
     if (share->m_optional) {
       /*

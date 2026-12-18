@@ -1,3 +1,4 @@
+ALTER DATABASE test CHARACTER SET latin1 COLLATE latin1_swedish_ci;
 # 
 # WL#8867: Add JSON_TABLE table function
 # 
@@ -59,10 +60,10 @@ id	jpath_i	jpath_r	jsn_path	jexst
 2	2	2	2	0
 3	33	33.3	{"x":33}	1
 4	0	0.33	0.33	0
-5	0	0	"asd"	0
+5	66	77.7	"asd"	0
 Warnings:
-Warning	1366	Incorrect integer value: 'asd' for column ``.`(temporary)`.`jpath_i` at row 5
-Warning	1366	Incorrect double value: 'asd' for column ``.`(temporary)`.`jpath_r` at row 5
+Warning	1366	Incorrect integer value: 'asd' for column `*any*`.`json_table`.`jpath_i` at row 5
+Warning	1366	Incorrect double value: 'asd' for column `*any*`.`json_table`.`jpath_r` at row 5
 select * from
 json_table(
 '[{"x":"3"},{"a":2},{"b":1},{"a":0},{"a":[1,2]}]',
@@ -103,6 +104,86 @@ jexst int exists path '$.b')
 where id = 3;
 id	jpath	json_path	jexst
 3	NULL	NULL	1
+select * from
+json_table(
+'[{"name":"Jeans","sizes":[32,34,36],"details":{"fit":"regular"},"flag":true,"jsnull":null},
+      {"name":"T-Shirt","sizes":["Medium","Large"],"details":{"fit":"loose"},"flag":false,"jsnull":null},
+      {"name":"Cellphone"}]',
+'$[*]' columns (name varchar(10) path '$.name',
+sizes varchar(100) format json path '$.sizes',
+details text format json path '$.details',
+flag varchar(10) format json path '$.flag',
+jsnull varchar(10) format json path '$.jsnull')
+) as jt;
+name	sizes	details	flag	jsnull
+Jeans	[32,34,36]	{"fit":"regular"}	true	null
+T-Shirt	["Medium","Large"]	{"fit":"loose"}	false	null
+Cellphone	NULL	NULL	NULL	NULL
+select * from
+json_table(
+'[{"doc":[1,2]},{"doc":{"k":"v"}},{"doc":null},{}]',
+'$[*]' columns (doc json format json path '$.doc' null on empty)
+) as jt;
+doc
+[1,2]
+{"k":"v"}
+null
+NULL
+SELECT HEX(doc) FROM
+json_table(
+'[{"doc":[1,2]},{}]',
+'$[*]' columns (doc blob format json path '$.doc' null on empty)
+) as jt;
+HEX(doc)
+5B312C325D
+NULL
+select * from
+json_table(
+'[{"name":"Jeans","sizes":[32,34,36]},{"name":"Cellphone"}]',
+'$[*]' columns (name varchar(10) path '$.name',
+sizes varchar(100) format json path '$.sizes'
+               default '[99]' on empty)
+) as jt;
+name	sizes
+Jeans	[32,34,36]
+Cellphone	[99]
+select * from
+json_table(
+'[{"a":[1]},{"a":[2]}]',
+'$' columns (a varchar(20) format json path '$[*].a' error on error)
+) as jt;
+ERROR HY000: Can't store multiple matches of the path in the column 'a' of JSON_TABLE 'jt'.
+select * from
+json_table(
+'[{"a":[1,2,3]}]',
+'$[*]' columns (a int format json path '$.a')
+) as jt;
+ERROR HY000: Incorrect usage of FORMAT JSON and non-string JSON_TABLE column
+create view v_fmt as
+select * from
+json_table(
+'[{"sizes":[1,2]}]',
+'$[*]' columns (sizes varchar(20) format json path '$.sizes')
+) as jt;
+select * from v_fmt;
+sizes
+[1,2]
+show create view v_fmt;
+View	Create View	character_set_client	collation_connection
+v_fmt	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v_fmt` AS select `jt`.`sizes` AS `sizes` from JSON_TABLE('[{"sizes":[1,2]}]', '$[*]' COLUMNS (`sizes` varchar(20) FORMAT JSON PATH '$.sizes')) `jt`	latin1	latin1_swedish_ci
+drop view v_fmt;
+create view v_fmt_cs as
+select * from
+json_table(
+'[{"sizes":[1,2]}]',
+'$[*]' columns (
+sizes varchar(20) character set utf8mb4 collate utf8mb4_bin
+format json path '$.sizes')
+) as jt;
+show create view v_fmt_cs;
+View	Create View	character_set_client	collation_connection
+v_fmt_cs	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v_fmt_cs` AS select `jt`.`sizes` AS `sizes` from JSON_TABLE('[{"sizes":[1,2]}]', '$[*]' COLUMNS (`sizes` varchar(20) CHARSET utf8mb4 COLLATE utf8mb4_bin FORMAT JSON PATH '$.sizes')) `jt`	latin1	latin1_swedish_ci
+drop view v_fmt_cs;
 select * from
 json_table(
 '[{"a":"3"},{"a":2},{"b":1},{"a":0}]',
@@ -189,13 +270,20 @@ EXPLAIN
 {
   "query_block": {
     "select_id": 1,
-    "table": {
-      "table_name": "tt",
-      "access_type": "ALL",
-      "rows": 40,
-      "filtered": 100,
-      "table_function": "json_table"
-    }
+    "cost": "COST_REPLACED",
+    "nested_loop": [
+      {
+        "table": {
+          "table_name": "tt",
+          "access_type": "ALL",
+          "loops": 1,
+          "rows": 40,
+          "cost": "COST_REPLACED",
+          "filtered": 100,
+          "table_function": "json_table"
+        }
+      }
+    ]
   }
 }
 select * from
@@ -399,10 +487,7 @@ v	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIE
 DROP VIEW v;
 SELECT * FROM JSON_TABLE('"asdf"',
 '$' COLUMNS (a INT PATH '$' ERROR ON ERROR)) AS jt;
-a
-0
-Warnings:
-Warning	1366	Incorrect integer value: 'asdf' for column ``.`(temporary)`.`a` at row 1
+ERROR HY000: Field 'a' can't be set for JSON_TABLE 'jt'.
 SELECT * FROM
 JSON_TABLE('[{"a":1},{"a":2}]',
 '$' COLUMNS (a INT PATH '$[*].a' ERROR ON ERROR)) AS jt;
@@ -413,14 +498,11 @@ JSON_TABLE('[{"a":1},{"a":2}]',
 ERROR HY000: Can't store multiple matches of the path in the column 'a' of JSON_TABLE 'jt'.
 SELECT * FROM
 JSON_TABLE('123.456', '$' COLUMNS (a DECIMAL(2,1) PATH '$' ERROR ON ERROR)) AS jt;
-a
-9.9
-Warnings:
-Warning	1264	Out of range value for column 'a' at row 1
+ERROR HY000: Field 'a' can't be set for JSON_TABLE 'jt'.
 SELECT * FROM
 JSON_TABLE('123.456', '$' COLUMNS (a DECIMAL(2,1) PATH '$')) AS jt;
 a
-9.9
+NULL
 Warnings:
 Warning	1264	Out of range value for column 'a' at row 1
 SELECT * FROM
@@ -461,7 +543,7 @@ id	jid	val
 2	1	2
 2	2	4
 2	3	6
-SELECT /*+ JOIN_ORDER(jt, t1) */ id, jt.*
+SELECT id, jt.*
 FROM t1,
 JSON_TABLE(jd, '$[*]' COLUMNS (jid FOR ORDINALITY,
 val INT PATH '$')) AS jt;
@@ -472,14 +554,14 @@ id	jid	val
 2	1	2
 2	2	4
 2	3	6
-EXPLAIN SELECT /*+ JOIN_ORDER(jt, t1) */ id, jt.*
+EXPLAIN SELECT id, jt.*
 FROM t1,
 JSON_TABLE(jd, '$[*]' COLUMNS (jid FOR ORDINALITY,
 val INT PATH '$')) AS jt;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	2	
 1	SIMPLE	jt	ALL	NULL	NULL	NULL	NULL	40	Table function: json_table
-SELECT /*+ JOIN_ORDER(t2,jt) */ t1.id, t2.id, jt.*
+SELECT t1.id, t2.id, jt.*
 FROM t1,
 JSON_TABLE(t1.jd, '$[*]' COLUMNS (jid FOR ORDINALITY,
 val INT PATH '$')) AS jt,
@@ -506,7 +588,7 @@ id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	2	
 1	SIMPLE	t2	ALL	NULL	NULL	NULL	NULL	2	Using join buffer (flat, BNL join)
 1	SIMPLE	jt	ALL	NULL	NULL	NULL	NULL	40	Table function: json_table
-EXPLAIN SELECT /*+ JOIN_ORDER(t2,jt) */ t1.id, t2.id, jt.*
+EXPLAIN SELECT t1.id, t2.id, jt.*
 FROM t1,
 JSON_TABLE(t1.jd, '$[*]' COLUMNS (jid FOR ORDINALITY,
 val INT PATH '$')) AS jt,
@@ -526,8 +608,7 @@ EXPLAIN SELECT * FROM t1 WHERE id IN
 (id INT PATH '$')) AS jt);
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 1	PRIMARY	t1	ALL	NULL	NULL	NULL	NULL	2	
-1	PRIMARY	<subquery2>	eq_ref	distinct_key	distinct_key	4	func	1	
-2	MATERIALIZED	jt	ALL	NULL	NULL	NULL	NULL	40	Table function: json_table
+1	PRIMARY	jt	ALL	NULL	NULL	NULL	NULL	40	Table function: json_table; Using where; FirstMatch(t1); Using join buffer (flat, BNL join)
 DROP TABLE t1;
 SELECT * FROM JSON_TABLE('"asdf"', '$' COLUMNS(
 tm TIME PATH '$',
@@ -536,13 +617,13 @@ i INT PATH '$',
 f FLOAT PATH '$',
 d DECIMAL PATH '$')) AS jt;
 tm	dt	i	f	d
-00:00:00	0000-00-00	0	0	0
+NULL	NULL	NULL	NULL	NULL
 Warnings:
 Warning	1265	Data truncated for column 'tm' at row 1
 Warning	1265	Data truncated for column 'dt' at row 1
-Warning	1366	Incorrect integer value: 'asdf' for column ``.`(temporary)`.`i` at row 1
-Warning	1366	Incorrect double value: 'asdf' for column ``.`(temporary)`.`f` at row 1
-Warning	1366	Incorrect decimal value: 'asdf' for column ``.`(temporary)`.`d` at row 1
+Warning	1366	Incorrect integer value: 'asdf' for column `*any*`.`json_table`.`i` at row 1
+Warning	1366	Incorrect double value: 'asdf' for column `*any*`.`json_table`.`f` at row 1
+Warning	1366	Incorrect decimal value: 'asdf' for column `*any*`.`json_table`.`d` at row 1
 SELECT * FROM
 JSON_TABLE('{}', '$' COLUMNS (x INT PATH '$.x' DEFAULT NULL ON EMPTY)) jt;
 x
@@ -787,7 +868,7 @@ JSON_TABLE('["3.14159"]',
 '$[*]' COLUMNS (col18 CHAR(6) PATH '$')
 ) AS alias2;
 col18
-3.1415
+NULL
 Warnings:
 Warning	1265	Data truncated for column 'col18' at row 1
 #Truncated space doesn't trigger ON ERROR
@@ -832,17 +913,14 @@ JSON_TABLE('[3.14159]',
 '$[*]' COLUMNS (col18 DECIMAL(3,3) PATH '$')
 ) AS alias2;
 col18
-0.999
+NULL
 Warnings:
 Warning	1264	Out of range value for column 'col18' at row 1
 SELECT * FROM
 JSON_TABLE('[3.14159]',
 '$[*]' COLUMNS (col18 DECIMAL(3,3) PATH '$' ERROR ON ERROR)
 ) AS alias2;
-col18
-0.999
-Warnings:
-Warning	1264	Out of range value for column 'col18' at row 1
+ERROR HY000: Field 'col18' can't be set for JSON_TABLE 'alias2'.
 SELECT * FROM
 JSON_TABLE('[0.9]',
 '$[*]' COLUMNS (col18 DECIMAL(3,3) PATH '$')
@@ -855,11 +933,13 @@ JSON_TABLE('["asdf","ghjk"]',
 DEFAULT "3.14159" ON ERROR)
 ) AS alias2;
 col18
-0.000
-0.000
+3.142
+3.142
 Warnings:
-Warning	1366	Incorrect decimal value: 'asdf' for column ``.`(temporary)`.`col18` at row 1
-Warning	1366	Incorrect decimal value: 'ghjk' for column ``.`(temporary)`.`col18` at row 2
+Warning	1366	Incorrect decimal value: 'asdf' for column `*any*`.`json_table`.`col18` at row 1
+Note	1265	Data truncated for column 'col18' at row 1
+Warning	1366	Incorrect decimal value: 'ghjk' for column `*any*`.`json_table`.`col18` at row 2
+Note	1265	Data truncated for column 'col18' at row 2
 CREATE TABLE t1(jd JSON);
 INSERT INTO t1 VALUES('["asdf"]'),('["ghjk"]');
 SELECT * FROM t1,
@@ -868,11 +948,13 @@ JSON_TABLE(jd,
 DEFAULT "3.14159" ON ERROR)
 ) AS alias2;
 jd	col18
-["asdf"]	0.000
-["ghjk"]	0.000
+["asdf"]	3.142
+["ghjk"]	3.142
 Warnings:
-Warning	1366	Incorrect decimal value: 'asdf' for column ``.`(temporary)`.`col18` at row 1
-Warning	1366	Incorrect decimal value: 'ghjk' for column ``.`(temporary)`.`col18` at row 1
+Warning	1366	Incorrect decimal value: 'asdf' for column `*any*`.`json_table`.`col18` at row 1
+Note	1265	Data truncated for column 'col18' at row 1
+Warning	1366	Incorrect decimal value: 'ghjk' for column `*any*`.`json_table`.`col18` at row 1
+Note	1265	Data truncated for column 'col18' at row 1
 DROP TABLE t1;
 #
 # Bug#25540027: SIG 11 IN FIND_FIELD_IN_TABLE | SQL/SQL_BASE.CC
@@ -1035,8 +1117,7 @@ SELECT * FROM
 (SELECT CAST(blb AS JSON) jf FROM
 JSON_TABLE('"asd123"', '$' COLUMNS (blb BLOB PATH '$')) AS jti) AS dt,
 JSON_TABLE(jf, '$' COLUMNS (blb BLOB PATH '$')) AS jto;
-ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'JSON) jf FROM
-JSON_TABLE('"asd123"', '$' COLUMNS (blb BLOB PATH '$')) AS jti)...' at line 2
+ERROR HY000: Syntax error in JSON text in argument 1 to function 'cast_as_json' at position 1
 DROP TABLE t1;
 #
 # Bug#26500384: ASSERT FAILURE IN QUERY WITH WINDOW FUNCTION AND
@@ -1354,7 +1435,7 @@ id
 SELECT id FROM JSON_TABLE('[{"id":"9223372036854775808"}]', '$[*]' COLUMNS
 (id BIGINT PATH '$.id')) AS json;
 id
-9223372036854775807
+NULL
 Warnings:
 Warning	1264	Out of range value for column 'id' at row 1
 # Here the JSON value is a NUMERIC value, and we thus know if the value
@@ -1362,7 +1443,7 @@ Warning	1264	Out of range value for column 'id' at row 1
 SELECT id FROM JSON_TABLE('[{"id":9223372036854775808}]', '$[*]' COLUMNS
 (id BIGINT PATH '$.id')) AS json;
 id
-9223372036854775807
+NULL
 Warnings:
 Warning	1264	Out of range value for column 'id' at row 1
 # If we tell the JSON table column to be unsigned, we get to store the
@@ -1450,7 +1531,7 @@ PATH '$')) AS jt1;
 SHOW CREATE TABLE t1;
 Table	Create Table
 t1	CREATE TABLE `t1` (
-  `x` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL
+  `x` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_ci DEFAULT NULL
 ) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
 DROP TABLE t1;
 #
@@ -1463,7 +1544,7 @@ FROM JSON_TABLE('"test"', '$' COLUMNS(col VARCHAR(10) PATH '$')) AS a;
 SHOW CREATE TABLE t1;
 Table	Create Table
 t1	CREATE TABLE `t1` (
-  `col` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL
+  `col` varchar(10) DEFAULT NULL
 ) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
 SET @@SESSION.collation_connection = latin1_bin;
 CREATE TABLE t2 SELECT a.col
@@ -1471,7 +1552,7 @@ FROM JSON_TABLE('"test"', '$' COLUMNS(col VARCHAR(10) PATH '$')) AS a;
 SHOW CREATE TABLE t2;
 Table	Create Table
 t2	CREATE TABLE `t2` (
-  `col` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL
+  `col` varchar(10) DEFAULT NULL
 ) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
 DROP TABLE t1, t2;
 SET @@SESSION.character_set_connection = DEFAULT;
@@ -1501,12 +1582,10 @@ CREATE VIEW v1 AS
 SELECT * FROM JSON_TABLE('{"å":{"å":1}}', '$.å' COLUMNS (x INT PATH '$.å')) t;
 SELECT * FROM v1;
 x
-1
 SET NAMES latin1;
 SELECT * FROM v1;
 x
-1
-SET NAMES DEFAULT;
+SET NAMES latin1;
 DROP VIEW v1;
 CREATE VIEW v2 AS
 SELECT * FROM JSON_TABLE('{}', '$' COLUMNS (
@@ -1562,7 +1641,7 @@ JSON_OBJECT('a', 1000, 'b', 'xyz'),
 JSON_OBJECT('c', TIME'12:00:00', 'd', 1e308)),
 '$[*]' COLUMNS (id FOR ORDINALITY,
 a TINYINT PATH '$.a' DEFAULT '111' ON ERROR,
-b VARCHAR(3) PATH '$.b' DEFAULT '"ERR"' ON ERROR,
+b VARCHAR(3) PATH '$.b' DEFAULT 'ERR' ON ERROR,
 c DATE PATH '$.c' DEFAULT '"2001-01-01"' ON ERROR,
 d DECIMAL PATH '$.c' DEFAULT '999' ON ERROR)
 ) AS jt;
@@ -1573,9 +1652,9 @@ Warning	1265	Data truncated for column 'd' at row 4
 SELECT * FROM t ORDER BY id;
 id	a	b	c	d
 1	1	abc	NULL	NULL
-2	2	abc	NULL	NULL
-3	127	xyz	NULL	NULL
-4	NULL	NULL	2012-00-00	12
+2	2	ERR	NULL	NULL
+3	111	xyz	NULL	NULL
+4	NULL	NULL	2012-00-00	999
 DROP TABLE t;
 #
 # Bug#30263373: INCORRECT OUTPUT FROM TABLE_FUNCTION_JSON::PRINT()
@@ -1664,3 +1743,4 @@ SELECT HEX(a) FROM JSON_TABLE(
 ) e;
 HEX(a)
 0000000000
+ALTER DATABASE test CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_ci;

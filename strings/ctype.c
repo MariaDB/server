@@ -279,8 +279,8 @@ static const struct my_cs_file_section_st
 
 typedef struct my_cs_file_info
 {
-  char   csname[MY_CS_NAME_SIZE];
-  char   name[MY_CS_NAME_SIZE];
+  char   csname[MY_CS_CHARACTER_SET_NAME_SIZE];
+  char   name[MY_CS_COLLATION_NAME_SIZE];
   uchar  ctype[MY_CS_CTYPE_TABLE_SIZE];
   uchar  to_lower[MY_CS_TO_LOWER_TABLE_SIZE];
   uchar  to_upper[MY_CS_TO_UPPER_TABLE_SIZE];
@@ -388,7 +388,8 @@ tailoring_append(MY_XML_PARSER *st,
   if (MY_XML_OK == my_charset_file_tailoring_realloc(i, newlen))
   {
     char *dst= i->tailoring + i->tailoring_length;
-    sprintf(dst, fmt, (int) len, attr);
+    snprintf(dst, i->tailoring_alloced_length - i->tailoring_length,
+             fmt, (int) len, attr);
     i->tailoring_length+= strlen(dst);
     return MY_XML_OK;
   }
@@ -407,7 +408,8 @@ tailoring_append2(MY_XML_PARSER *st,
   if (MY_XML_OK == my_charset_file_tailoring_realloc(i, newlen))
   {
     char *dst= i->tailoring + i->tailoring_length;
-    sprintf(dst, fmt, (int) len1, attr1, (int) len2, attr2);
+    snprintf(dst, i->tailoring_alloced_length - i->tailoring_length,
+             fmt, (int) len1, attr1, (int) len2, attr2);
     i->tailoring_length+= strlen(dst);
     return MY_XML_OK;
   }
@@ -608,11 +610,11 @@ static int cs_value(MY_XML_PARSER *st,const char *attr, size_t len)
     i->cs.primary_number= strtol(attr,(char**)NULL,10);
     break;
   case _CS_COLNAME:
-    i->cs.coll_name.str= mstr(i->name,attr,len,MY_CS_NAME_SIZE-1);
+    i->cs.coll_name.str= mstr(i->name,attr,len,MY_CS_COLLATION_NAME_SIZE-1);
     i->cs.coll_name.length= strlen(i->cs.coll_name.str);
     break;
   case _CS_CSNAME:
-    i->cs.cs_name.str= mstr(i->csname,attr,len,MY_CS_NAME_SIZE-1);
+    i->cs.cs_name.str= mstr(i->csname,attr,len,MY_CS_CHARACTER_SET_NAME_SIZE-1);
     i->cs.cs_name.length= strlen(i->cs.cs_name.str);
     break;
   case _CS_CSDESCRIPT:
@@ -675,7 +677,10 @@ static int cs_value(MY_XML_PARSER *st,const char *attr, size_t len)
     /* 1, 2, 3, 4, 5, or primary, secondary, tertiary, quaternary, identical */
     rc= tailoring_append(st, "[strength %.*s]", len, attr);
     if (len && attr[0] >= '1' && attr[0] <= '9')
-      i->cs.levels_for_order= attr[0] - '0';
+    {
+      uint strength= attr[0] - '0';
+      my_ci_set_strength(&i->cs, MY_MIN(strength, MY_UCA_WEIGHT_LEVELS));
+    }
     break;
 
   case _CS_ST_ALTERNATE:
@@ -827,13 +832,37 @@ my_parse_charset_xml(MY_CHARSET_LOADER *loader, const char *buf, size_t len)
     if (sizeof(loader->error) > 32 + strlen(errstr))
     {
       /* We cannot use my_snprintf() here. See previous comment. */
-      sprintf(loader->error, "at line %d pos %d: %s",
-                my_xml_error_lineno(&p)+1,
-                (int) my_xml_error_pos(&p),
-                my_xml_error_string(&p));
+      snprintf(loader->error, sizeof(loader->error),
+               "at line %d pos %d: %s",
+               my_xml_error_lineno(&p)+1,
+               (int) my_xml_error_pos(&p),
+               my_xml_error_string(&p));
     }
   }
   return rc;
+}
+
+
+/*
+  Return a repertoire the given character belongs to.
+*/
+static inline uint my_uint_repertoire_generic(uint ch)
+{
+  if (ch > 0x7F)
+    return MY_REPERTOIRE_EXTENDED;
+  if (ch >= 'A' && ch <= 'Z')
+    return MY_REPERTOIRE_ASCII_LETTERS_UPPER;
+  if (ch >= 'a' && ch <= 'z')
+    return MY_REPERTOIRE_ASCII_LETTERS_LOWER;
+  if (ch >= '0' && ch <= '9')
+    return MY_REPERTOIRE_ASCII_DIGITS;
+  if (ch == '_')
+    return MY_REPERTOIRE_ASCII_UNDERSCORE;
+  if (ch == '.')
+    return MY_REPERTOIRE_ASCII_DOT;
+  if (ch == '-')
+    return MY_REPERTOIRE_ASCII_MINUS;
+  return MY_REPERTOIRE_ASCII_NOT_IDENT;
 }
 
 
@@ -841,23 +870,26 @@ uint
 my_string_repertoire_8bit(CHARSET_INFO *cs, const char *str, size_t length)
 {
   const char *strend;
+  uint res= 0;
   if ((cs->state & MY_CS_NONASCII) && length > 0)
     return MY_REPERTOIRE_UNICODE30;
   if (!str) // Avoid UBSAN nullptr-with-offset
-    return MY_REPERTOIRE_ASCII;
+    return MY_REPERTOIRE_NONE;
   for (strend= str + length; str < strend; str++)
   {
-    if (((uchar) *str) > 0x7F)
-      return MY_REPERTOIRE_UNICODE30;
+    uint byte_repertoire= my_uint_repertoire_generic((uchar) *str);
+    res|= byte_repertoire;
+    if (res == MY_REPERTOIRE_UNICODE30)
+      return res;
   }
-  return MY_REPERTOIRE_ASCII;
+  return res;
 }
 
 
 static void
 my_string_metadata_init(MY_STRING_METADATA *metadata)
 {
-  metadata->repertoire= MY_REPERTOIRE_ASCII;
+  metadata->repertoire= MY_REPERTOIRE_NONE;
   metadata->char_length= 0;
 }
 
@@ -879,8 +911,8 @@ my_string_metadata_get_mb(MY_STRING_METADATA *metadata,
     int mblen= my_ci_mb_wc(cs, &wc, (const uchar *) str, (const uchar *) strend);
     if (mblen > 0) /* Assigned character */
     {
-      if (wc > 0x7F)
-        metadata->repertoire|= MY_REPERTOIRE_EXTENDED;
+      uint wc_repertoire= my_uint_repertoire_generic((uint) wc);
+      metadata->repertoire|= wc_repertoire;
       str+= mblen;
     }
     else if (mblen == MY_CS_ILSEQ) /* Bad byte sequence */
@@ -927,6 +959,7 @@ my_string_metadata_get(MY_STRING_METADATA *metadata,
 my_repertoire_t
 my_string_repertoire(CHARSET_INFO *cs, const char *str, size_t length)
 {
+  uint res= 0;
   if (cs->mbminlen == 1 && !(cs->state & MY_CS_NONASCII))
   {
     return my_string_repertoire_8bit(cs, str, length);
@@ -936,15 +969,28 @@ my_string_repertoire(CHARSET_INFO *cs, const char *str, size_t length)
     const char *strend= str + length;
     my_wc_t wc;
     int chlen;
-    for (;
-         (chlen= my_ci_mb_wc(cs, &wc, (uchar*) str, (uchar*) strend)) > 0;
-         str+= chlen)
+    uint wc_repertoire;
+    for (; str < strend; str+= chlen)
     {
-      if (wc > 0x7F)
-        return MY_REPERTOIRE_UNICODE30;
+      chlen= my_ci_mb_wc(cs, &wc, (uchar*) str, (uchar*) strend);
+      if (chlen <= 0)
+      {
+        /*
+          A bad byte sequence, an unassigned character,
+          or an incomplete character at the end of the string.
+          Do not stop with the repertoire found so far, which can even be
+          MY_REPERTOIRE_NONE (compatible with everything): the rest of
+          the string is unknown, so it can contain any characters.
+        */
+        return (my_repertoire_t) (res | MY_REPERTOIRE_EXTENDED);
+      }
+      wc_repertoire= my_uint_repertoire_generic((uint) wc);
+      res|= wc_repertoire;
+      if (res == MY_REPERTOIRE_UNICODE30)
+        return res;
     }
   }
-  return MY_REPERTOIRE_ASCII;
+  return res;
 }
 
 
@@ -1391,4 +1437,340 @@ int my_strnncollsp_nchars_generic_8bit(CHARSET_INFO *cs,
   set_if_smaller(len2, nchars);
   DBUG_ASSERT((cs->state & MY_CS_NOPAD) == 0);
   return cs->coll->strnncollsp(cs, str1, len1, str2, len2);
+}
+
+
+uint my_ci_get_id_generic(CHARSET_INFO *cs, my_collation_id_type_t type)
+{
+  return cs->number;
+}
+
+
+LEX_CSTRING my_ci_get_collation_name_generic(CHARSET_INFO *cs,
+                                             my_collation_name_mode_t mode)
+{
+  return cs->coll_name;
+}
+
+
+uint my_casefold_multiply_1(CHARSET_INFO *cs)
+{
+  return 1;
+}
+
+
+uint my_casefold_multiply_2(CHARSET_INFO *cs)
+{
+  return 2;
+}
+
+
+my_bool my_ci_eq_collation_generic(CHARSET_INFO *self, CHARSET_INFO *other)
+{
+  return FALSE;
+}
+
+
+/*
+  A tailoring() handler for collations which cannot be proven compatible
+  with any other collation on any non-empty repertoire.
+  It returns the null tailoring {0,0} for every repertoire except
+  MY_REPERTOIRE_NONE. On the empty repertoire there are no characters
+  to disagree on, so it returns the shared empty-repertoire tailoring.
+*/
+LEX_CSTRING my_tailoring_none(CHARSET_INFO *self,
+                             my_repertoire_t repertoire)
+{
+  const LEX_CSTRING res={0,0};
+  if (repertoire == MY_REPERTOIRE_NONE)
+    return my_tailoring_str_empty;
+  return res;
+}
+
+
+LEX_CSTRING my_tailoring_bin_generic(CHARSET_INFO *self,
+                                     my_repertoire_t repertoire)
+{
+  const MY_TAILORING_SET set=
+  {
+    my_tailoring_str_digits, /* DIGITS */
+    my_tailoring_str_minus_dot_digits, /* MINUS_DOT_DIGITS */
+    my_tailoring_str_alnum_09_AZ_az, /* ALNUM */
+    my_tailoring_str_ident_09_AZ_underscore_az, /* IDENT */
+    my_tailoring_str_ascii_bin /* ASCII */
+  };
+  return my_tailoring_by_set_and_repertoire(&set, repertoire);
+}
+
+/*
+  Allocate a memory block for a new charset_info_st together with
+  its name and its comment in a single once_alloc() call.
+  Copy the name and the comment into the new block.
+*/
+struct charset_info_st *my_ci_alloc(MY_CHARSET_LOADER *loader,
+                                    const LEX_CSTRING name,
+                                    LEX_CSTRING *out_name,
+                                    const LEX_CSTRING comment,
+                                    LEX_CSTRING *out_comment)
+{
+  size_t nbytes= sizeof(struct charset_info_st) +
+                 name.length + comment.length + 2;
+  struct charset_info_st *csinfo;
+  char *dst;
+  if (!(csinfo= (struct charset_info_st*) (loader->once_alloc)(nbytes)))
+    return NULL;
+  dst= ((char*) csinfo) + sizeof(struct charset_info_st);
+
+  memcpy(dst, name.str, name.length + 1);
+  out_name->str= dst;
+  out_name->length= name.length;
+  dst+= name.length + 1;
+
+  memcpy(dst, comment.str, comment.length + 1);
+  out_comment->str= dst;
+  out_comment->length= comment.length;
+
+  return csinfo;
+}
+
+
+/*
+  The empty repertoire (MY_REPERTOIRE_NONE) has no characters to disagree
+  on, so any two collations are trivially compatible on it. Every
+  my_collation_handler_st::tailoring() implementation returns this shared
+  singleton for MY_REPERTOIRE_NONE, regardless of how incompatible
+  the two collations otherwise are.
+*/
+const LEX_CSTRING my_tailoring_str_empty=
+  {STRING_WITH_LEN("")};
+
+
+/*** ASCII digits repertoire ***/
+
+/*
+  Collations with MY_CS_DIGITS_STD, including those which have irregular
+  order of the letters: the digits 0..9 are sorted in the code point order.
+*/
+const LEX_CSTRING my_tailoring_str_digits=
+  {STRING_WITH_LEN("[digit7]")};
+
+
+/*** ASCII minus, dot and digits repertoire ***/
+
+const LEX_CSTRING my_tailoring_str_minus_dot_digits=
+  {STRING_WITH_LEN("-<.<[digit7]")};
+
+
+/*** ALNUM repertoires ***/
+
+/* Most _ci collations - both UCA and non-UCA */
+const LEX_CSTRING my_tailoring_str_alnum_09_AaZz_ci=
+  {STRING_WITH_LEN("[digit7]<[letter7_ci]")};
+
+
+/*
+  Most UCA case sensitive _cs collations:
+  case difference of the third level with lower letter preference
+*/
+const LEX_CSTRING my_tailoring_str_alnum_09_aAzZ3_cs=
+  {STRING_WITH_LEN("[digit7]<[letter7_cs3_LowerFirst]")};
+
+/* Most _bin collations */
+const LEX_CSTRING my_tailoring_str_alnum_09_AZ_az=
+  {STRING_WITH_LEN("[digit7]<[upper7]<[lower7]")};
+
+
+/*** IDENT repertoires ***/
+
+/* Most UCA _ci collations */
+const LEX_CSTRING my_tailoring_str_ident_underscore_09_AaZz_ci=
+  {STRING_WITH_LEN("_<[digit7]<[letter7_ci]")};
+
+/*
+  Most UCA case sensitive _cs collations:
+  case difference of the third level with lower letter preference
+*/
+const LEX_CSTRING my_tailoring_str_ident_underscore_09_aAzZ3_cs=
+  {STRING_WITH_LEN("_<[digit7]<[letter7_cs3_LowerFirst]")};
+
+/* Most non-UCA _ci collations */
+const LEX_CSTRING my_tailoring_str_ident_09_AaZz_ci_underscore=
+  {STRING_WITH_LEN("[digit7]<[letter7_ci]<_")};
+
+/* Collations folding to lower case, e.g. tis620_thai_ci */
+const LEX_CSTRING my_tailoring_str_ident_09_underscore_AaZz_ci=
+  {STRING_WITH_LEN("[digit7]<_<[letter7_ci]")};
+
+/* Most _bin collations */
+const LEX_CSTRING my_tailoring_str_ident_09_AZ_underscore_az=
+  {STRING_WITH_LEN("[digit7]<[upper7]<_<[lower7]")};
+
+/*** ASCII repertoires ***/
+const LEX_CSTRING my_tailoring_str_ascii_caseup_ci=
+  {STRING_WITH_LEN("ascii7_caseup_ci")};
+
+const LEX_CSTRING my_tailoring_str_ascii_casedn_ci=
+  {STRING_WITH_LEN("ascii7_casedn_ci")};
+
+const LEX_CSTRING my_tailoring_str_ascii_bin=
+  {STRING_WITH_LEN("ascii7_bin")};
+
+
+/*** Repertoires for simple collations ***/
+static LEX_CSTRING my_tailoring_ascii_caseup_ci(my_repertoire_t repertoire)
+{
+  const MY_TAILORING_SET set=
+  {
+    my_tailoring_str_digits, /* DIGITS */
+    my_tailoring_str_minus_dot_digits, /* MINUS_DOT_DIGITS */
+    my_tailoring_str_alnum_09_AaZz_ci, /* ALNUM */
+    my_tailoring_str_ident_09_AaZz_ci_underscore, /* IDENT */
+    my_tailoring_str_ascii_caseup_ci /* ASCII */
+  };
+  return my_tailoring_by_set_and_repertoire(&set, repertoire);
+}
+
+
+/*
+  A tailoring for collations which fold upper case letters to lower case
+  and then compare by the code point on the entire ASCII range,
+  e.g. tis620_thai_ci. Unlike caseup collations, punctuation between
+  the upper and the lower letters ([ \ ] ^ _ `) sorts before the letters.
+*/
+LEX_CSTRING my_tailoring_ascii_casedn_ci(my_repertoire_t repertoire)
+{
+  const MY_TAILORING_SET set=
+  {
+    my_tailoring_str_digits, /* DIGITS */
+    my_tailoring_str_minus_dot_digits, /* MINUS_DOT_DIGITS */
+    my_tailoring_str_alnum_09_AaZz_ci, /* ALNUM */
+    my_tailoring_str_ident_09_underscore_AaZz_ci, /* IDENT */
+    my_tailoring_str_ascii_casedn_ci /* ASCII */
+  };
+  return my_tailoring_by_set_and_repertoire(&set, repertoire);
+}
+
+
+static LEX_CSTRING my_tailoring_ident_caseup_ci(my_repertoire_t repertoire,
+                                                uint flags)
+{
+  const LEX_CSTRING nl= {0,0};
+  const MY_TAILORING_SET set=
+  {
+    my_tailoring_str_digits, /* DIGITS */
+    /* MINUS_DOT_DIGITS: irregularities are possible on ASCII punctuation */
+    (flags & MY_CS_ASCII_MINUS_DOT_DIGITS) ?
+      my_tailoring_str_minus_dot_digits : nl,
+    my_tailoring_str_alnum_09_AaZz_ci, /* ALNUM */
+    my_tailoring_str_ident_09_AaZz_ci_underscore, /* IDENT */
+    nl /* ASCII: Irregularities are possible on ASCII punctuation */
+  };
+  return my_tailoring_by_set_and_repertoire(&set, repertoire);
+}
+
+
+/*
+  A tailoring for collations which are known to sort the digits 0..9
+  regularly (MY_CS_DIGITS_STD), and optionally the minus and the dot
+  (MY_CS_ASCII_MINUS_DOT_DIGITS), but have no tailorings on wider
+  repertoires.
+*/
+LEX_CSTRING my_tailoring_by_digit_flags(my_repertoire_t repertoire, uint flags)
+{
+  const LEX_CSTRING nl= {0,0};
+  const MY_TAILORING_SET set=
+  {
+    (flags & (MY_CS_DIGITS_STD | MY_CS_ASCII_MINUS_DOT_DIGITS)) ?
+      my_tailoring_str_digits : nl, /* DIGITS */
+    /* MINUS_DOT_DIGITS */
+    (flags & MY_CS_ASCII_MINUS_DOT_DIGITS) ?
+      my_tailoring_str_minus_dot_digits : nl,
+    nl, /* ALNUM */
+    nl, /* IDENT */
+    nl  /* ASCII */
+  };
+  return my_tailoring_by_set_and_repertoire(&set, repertoire);
+}
+
+
+LEX_CSTRING my_tailoring_simple_ci_by_flags(my_repertoire_t repertoire,
+                                            uint flags)
+{
+  const LEX_CSTRING nl= {0,0};
+  if (flags & MY_CS_ASCII_CASEUP_CI)
+    return my_tailoring_ascii_caseup_ci(repertoire);
+  if (flags & MY_CS_IDENT_CASEUP_CI)
+    return my_tailoring_ident_caseup_ci(repertoire, flags);
+  if (flags & (MY_CS_DIGITS_STD | MY_CS_ASCII_MINUS_DOT_DIGITS))
+    return my_tailoring_by_digit_flags(repertoire, flags);
+  if (repertoire == MY_REPERTOIRE_NONE)
+    return my_tailoring_str_empty;
+  return nl;
+}
+
+
+/*
+  Check if two collations compare strings consisting of characters
+  of the given repertoire in the same way, so they can be mutually
+  replaced in a comparison operator.
+
+  Equal tailorings are necessary, but not sufficient:
+  - PAD and NOPAD collations compare trailing spaces differently.
+  - The order of ASCII punctuation depends on the UCA version
+    (e.g. UCA-6.2.0 moved GRAVE ACCENT and CIRCUMFLEX ACCENT
+    after PERCENT SIGN). So UCA collations of different versions are
+    not compatible on the repertoire which includes this punctuation.
+    The version is not a part of the tailoring string.
+
+  @return 0  The collations are not known to be equal on the repertoire
+  @return 1  The collations are equal on the repertoire
+*/
+my_bool my_collations_equal_on_repertoire(CHARSET_INFO *cs1, CHARSET_INFO *cs2,
+                                          my_repertoire_t repertoire)
+{
+  LEX_CSTRING t1, t2;
+  if ((cs1->state & MY_CS_NOPAD) != (cs2->state & MY_CS_NOPAD))
+    return FALSE;
+  if (!my_repertoire_is_subset_of(repertoire, MY_REPERTOIRE_ASCII_IDENT) &&
+      cs1->uca && cs2->uca && cs1->uca->version != cs2->uca->version)
+    return FALSE;
+  t1= (cs1->coll->tailoring)(cs1, repertoire);
+  t2= (cs2->coll->tailoring)(cs2, repertoire);
+  return t1.str && t2.str && t1.str == t2.str;
+}
+
+
+/*
+  A tailoring() handler for collations (e.g. multibyte or Unicode
+  *_general_ci) which do not have MY_CS_ASCII_CASEUP_CI in CHARSET_INFO::state
+  but are known to have no irregularities on the ASCII repertoire.
+  The flag is supplied here, on behalf of the collation, rather than
+  taken from self->state.
+*/
+LEX_CSTRING my_tailoring_ascii_caseup_ci_generic(CHARSET_INFO *self,
+                                                 my_repertoire_t repertoire)
+{
+  return my_tailoring_simple_ci_by_flags(repertoire, MY_CS_ASCII_CASEUP_CI);
+}
+
+
+/*
+  Like my_tailoring_ascii_caseup_ci_generic(), but for collations which
+  are known to have no irregularities on the IDENT repertoire only
+  (but possibly have irregularities on ASCII punctuation),
+  e.g. big5_chinese_ci, gbk_chinese_ci, gb2312_chinese_ci.
+  Supplies MY_CS_IDENT_CASEUP_CI.
+  These collations also sort the minus, the dot and the digits in the code
+  point order (MY_CS_ASCII_MINUS_DOT_DIGITS, MY_CS_DIGITS_STD),
+  so these flags are supplied too. This is checked by the func_test
+  test ctype_digits_verify. Do not use this handler for a collation
+  which does not sort -.0123456789 in this way.
+*/
+LEX_CSTRING my_tailoring_ident_caseup_ci_generic(CHARSET_INFO *self,
+                                                 my_repertoire_t repertoire)
+{
+  return my_tailoring_simple_ci_by_flags(repertoire,
+                                         MY_CS_IDENT_CASEUP_CI |
+                                         MY_CS_DIGITS_STD |
+                                         MY_CS_ASCII_MINUS_DOT_DIGITS);
 }

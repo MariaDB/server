@@ -13,6 +13,7 @@ call mtr.add_suppression("Could not use master-bin for logging");
 SET @old_debug= @@global.debug_dbug;
 SELECT repeat('x',8192) INTO OUTFILE 'MYSQLTEST_VARDIR/tmp/bug_46166.data';
 SELECT repeat('x',10) INTO OUTFILE 'MYSQLTEST_VARDIR/tmp/bug_46166-2.data';
+include/kill_binlog_dump_threads.inc
 RESET MASTER;
 ###################### TEST #1
 FLUSH LOGS;
@@ -34,8 +35,8 @@ SET @@global.debug_dbug=@old_debug;
 RESET MASTER;
 ###################### TEST #3
 CREATE TABLE t1 (a INT);
-CREATE TABLE t2 (a VARCHAR(16384)) Engine=InnoDB;
-CREATE TABLE t4 (a VARCHAR(16384));
+CREATE TABLE t2 (a VARCHAR(16384)) Engine=InnoDB CHARSET=latin1;
+CREATE TABLE t4 (a VARCHAR(16384)) CHARSET=latin1;
 INSERT INTO t1 VALUES (1);
 RESET MASTER;
 LOAD DATA INFILE 'MYSQLTEST_VARDIR/tmp/bug_46166.data' INTO TABLE t2;
@@ -223,6 +224,9 @@ connection master;
 #######################################################################
 include/rpl_reset.inc
 connection slave;
+include/stop_slave.inc
+CHANGE MASTER TO MASTER_USE_GTID=NO;
+include/start_slave.inc
 call mtr.add_suppression("Slave I/O: Relay log write failure: could not queue event from master.*");
 call mtr.add_suppression("Error writing file .*");
 call mtr.add_suppression("Could not use .*");
@@ -268,5 +272,6 @@ include/stop_slave_sql.inc
 Warnings:
 Note	1255	Slave already has been stopped
 RESET SLAVE;
+include/kill_binlog_dump_threads.inc
 RESET MASTER;
 include/rpl_end.inc

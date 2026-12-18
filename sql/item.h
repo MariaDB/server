@@ -17,11 +17,6 @@
    along with this program; if not, write to the Free Software
    Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1335  USA */
 
-
-#ifdef USE_PRAGMA_INTERFACE
-#pragma interface			/* gcc class implementation */
-#endif
-
 #include "sql_priv.h"                /* STRING_BUFFER_USUAL_SIZE */
 #include "unireg.h"
 #include "sql_const.h"                 /* RAND_TABLE_BIT, MAX_FIELD_NAME */
@@ -33,6 +28,8 @@
 #include <typeinfo>
 
 #include "cset_narrowing.h"
+#include "sql_basic_types.h"
+
 
 C_MODE_START
 #include <ma_dyncol.h>
@@ -53,6 +50,10 @@ public:
   st_value(char *buffer, size_t buffer_size) :
   m_string(buffer, buffer_size, &my_charset_bin)
   {}
+  bool is_null() const
+  {
+    return m_type == DYN_COL_NULL;
+  }
   enum enum_dynamic_column_type m_type;
   union
   {
@@ -100,14 +101,25 @@ public:
 };
 
 
+struct ora_join_processor_param
+{
+  TABLE_LIST *inner;
+  List<TABLE_LIST> outer;
+  /* TRUE means Oracle join operator was used inside some OR clause */
+  bool or_present;
+};
+
+
 class Virtual_tmp_table;
 class sp_head;
+class sp_rcontext;
 class Protocol;
 struct TABLE_LIST;
 void item_init(void);			/* Init item functions */
 class Item_basic_value;
 class Item_result_field;
 class Item_field;
+class Item_old_field;
 class Item_ref;
 class Item_param;
 class user_var_entry;
@@ -116,6 +128,7 @@ struct KEY_FIELD;
 struct SARGABLE_PARAM;
 class RANGE_OPT_PARAM;
 class SEL_TREE;
+class sp_cursor;
 
 enum precedence {
   LOWEST_PRECEDENCE,
@@ -158,8 +171,6 @@ bool mark_unsupported_function(const char *w1, const char *w2,
   Note that for Item_fields, the marker contains
   'select->cur_pos_in_select_list
 */
-/* Used to check GROUP BY list in the MODE_ONLY_FULL_GROUP_BY mode */
-#define MARKER_UNDEF_POS      -1
 #define MARKER_UNUSED         0
 #define MARKER_CHANGE_COND    1
 #define MARKER_PROCESSED      2
@@ -413,68 +424,6 @@ typedef enum monotonicity_info
 
 /*************************************************************************/
 
-class sp_rcontext;
-
-/**
-  A helper class to collect different behavior of various kinds of SP variables:
-  - local SP variables and SP parameters
-  - PACKAGE BODY routine variables
-  - (there will be more kinds in the future)
-*/
-
-class Sp_rcontext_handler
-{
-public:
-  virtual ~Sp_rcontext_handler() = default;
-  /**
-    A prefix used for SP variable names in queries:
-    - EXPLAIN EXTENDED
-    - SHOW PROCEDURE CODE
-    Local variables and SP parameters have empty prefixes.
-    Package body variables are marked with a special prefix.
-    This improves readability of the output of these queries,
-    especially when a local variable or a parameter has the same
-    name with a package body variable.
-  */
-  virtual const LEX_CSTRING *get_name_prefix() const= 0;
-  /**
-    At execution time THD->spcont points to the run-time context (sp_rcontext)
-    of the currently executed routine.
-    Local variables store their data in the sp_rcontext pointed by thd->spcont.
-    Package body variables store data in separate sp_rcontext that belongs
-    to the package.
-    This method provides access to the proper sp_rcontext structure,
-    depending on the SP variable kind.
-  */
-  virtual sp_rcontext *get_rcontext(sp_rcontext *ctx) const= 0;
-};
-
-
-class Sp_rcontext_handler_local: public Sp_rcontext_handler
-{
-public:
-  const LEX_CSTRING *get_name_prefix() const override;
-  sp_rcontext *get_rcontext(sp_rcontext *ctx) const override;
-};
-
-
-class Sp_rcontext_handler_package_body: public Sp_rcontext_handler
-{
-public:
-  const LEX_CSTRING *get_name_prefix() const override;
-  sp_rcontext *get_rcontext(sp_rcontext *ctx) const override;
-};
-
-
-extern MYSQL_PLUGIN_IMPORT
-  Sp_rcontext_handler_local sp_rcontext_handler_local;
-
-
-extern MYSQL_PLUGIN_IMPORT
-  Sp_rcontext_handler_package_body sp_rcontext_handler_package_body;
-
-
-
 class Item_equal;
 
 struct st_join_table* const NO_PARTICULAR_TAB= (struct st_join_table*)0x1;
@@ -719,21 +668,29 @@ class Tmp_field_param
   bool m_modify_item;
   bool m_table_cant_handle_bit_fields;
   bool m_make_copy_field;
+  bool m_part_of_unique_key;
+  bool m_group_concat;
 public:
   Tmp_field_param(bool group,
                   bool modify_item,
                   bool table_cant_handle_bit_fields,
-                  bool make_copy_field)
+                  bool make_copy_field,
+                  bool part_of_unique_key,
+                  bool group_concat)
    :m_group(group),
     m_modify_item(modify_item),
     m_table_cant_handle_bit_fields(table_cant_handle_bit_fields),
-    m_make_copy_field(make_copy_field)
+    m_make_copy_field(make_copy_field),
+    m_part_of_unique_key(part_of_unique_key),
+    m_group_concat(group_concat)
   { }
   bool group() const { return m_group; }
   bool modify_item() const { return m_modify_item; }
   bool table_cant_handle_bit_fields() const
   { return m_table_cant_handle_bit_fields; }
   bool make_copy_field() const { return m_make_copy_field; }
+  bool part_of_unique_key() const { return m_part_of_unique_key; }
+  bool group_concat() const { return m_group_concat; }
   void set_modify_item(bool to) { m_modify_item= to; }
 };
 
@@ -765,11 +722,9 @@ struct subselect_table_finder_param
 
 /****************************************************************************/
 
-#define STOP_PTR ((void *) 1)
-
 /* Base flags (including IN) for an item */
 
-typedef uint8 item_flags_t;
+typedef uint16 item_flags_t;
 
 enum class item_base_t : item_flags_t
 {
@@ -781,12 +736,14 @@ enum class item_base_t : item_flags_t
   FIXED=                 (1<<2),   // Was fixed with fix_fields().
   IS_EXPLICIT_NAME=      (1<<3),   // The name of this Item was set by the user
                                    // (or was auto generated otherwise)
-  IS_IN_WITH_CYCLE=      (1<<4),   // This item is in CYCLE clause
-                                   // of WITH.
-  IS_COND=               (1<<5)    // The item is used as <search condition>.
+  IS_IN_WITH_CYCLE=      (1<<4),   // This item is in CYCLE clause of WITH.
+  IS_COND=               (1<<5),   // The item is used as <search condition>.
                                    // Must be evaluated using val_bool().
                                    // Note, not all items used as a search
                                    // condition set this flag yet.
+  AT_TOP_LEVEL=          (1<<6),   // At top (AND) level of item tree
+  IS_IN_PS_SAFE_CONTEXT= (1<<7)    // Appears bare in PS safe context,
+                                   // such as assignment right hand.
 };
 
 
@@ -799,9 +756,12 @@ enum class item_with_t : item_flags_t
   WINDOW_FUNC= (1<<1), // If item contains a window func
   FIELD=       (1<<2), // If any item except Item_sum contains a field.
   SUM_FUNC=    (1<<3), // If item contains a sum func
-  SUBQUERY=    (1<<4), // If item containts a sub query
+  SUBQUERY=    (1<<4), // If item contains a subquery
   ROWNUM_FUNC= (1<<5), // If ROWNUM function was used
-  PARAM=       (1<<6)  // If user parameter was used
+  PARAM=       (1<<6), // If user parameter was used
+  COMPLEX_DATA_TYPE= (1<<7),// If the expression is of a complex data type which
+                            // requires special handling on destruction
+  ORA_JOIN=    (1<<8), // If Oracle join syntax was used
 };
 
 
@@ -861,6 +821,15 @@ static inline item_with_t operator~(const item_with_t a)
 }
 
 
+/*
+  Flags of walking function
+*/
+typedef uint8 item_walk_flags;
+const item_walk_flags WALK_SUBQUERY=          1;
+const item_walk_flags WALK_NO_CACHE_PROCESS= (1<<1);
+const item_walk_flags WALK_NO_REF=           (1<<2);
+
+
 class Item :public Value_source,
             public Type_all_attributes
 {
@@ -892,7 +861,7 @@ public:
              PROC_ITEM,COND_ITEM, REF_ITEM, FIELD_STD_ITEM,
              FIELD_VARIANCE_ITEM, INSERT_VALUE_ITEM,
              SUBSELECT_ITEM, ROW_ITEM, CACHE_ITEM, TYPE_HOLDER,
-             PARAM_ITEM, TRIGGER_FIELD_ITEM,
+             PARAM_ITEM, TRIGGER_FIELD_ITEM, FIELD_OLD_ITEM,
              EXPR_CACHE_ITEM};
 
   enum cond_result { COND_UNDEF,COND_OK,COND_TRUE,COND_FALSE };
@@ -921,10 +890,13 @@ protected:
     @retval  NULL  error
     @retval  !NULL on success
   */
-  Field *tmp_table_field_from_field_type(MEM_ROOT *root, TABLE *table)
+  Field *tmp_table_field_from_field_type(MEM_ROOT *root, TABLE *table,
+                                         const Tmp_field_param *param)
   {
     DBUG_ASSERT(fixed());
-    const Type_handler *h= type_handler()->type_handler_for_tmp_table(this);
+
+    const Type_handler *h= type_handler()->type_handler_for_tmp_table(this,
+                                                                      param);
     return h->make_and_init_table_field(root, &name,
                                         Record_addr(maybe_null()),
                                         *this, table);
@@ -946,7 +918,7 @@ protected:
     DBUG_ASSERT(!param->make_copy_field());
     DBUG_ASSERT(!is_result_field());
     DBUG_ASSERT(type() != NULL_ITEM);
-    return tmp_table_field_from_field_type(root, table);
+    return tmp_table_field_from_field_type(root, table, param);
   }
   Field *create_tmp_field_int(MEM_ROOT *root, TABLE *table,
                               uint convert_int_length);
@@ -985,6 +957,13 @@ protected:
       res= NULL;
     return res;
   }
+  bool val_native_result_from_item(THD *thd, Item *item, Native *to)
+  {
+    DBUG_ASSERT(fixed());
+    null_value= item->val_native_result(thd, to);
+    DBUG_ASSERT(null_value == item->null_value);
+    return null_value;
+  }
   bool val_native_from_item(THD *thd, Item *item, Native *to)
   {
     DBUG_ASSERT(fixed());
@@ -1020,7 +999,7 @@ protected:
     return rc;
   }
 public:
-
+  bool is_old_value_reference;
   /*
     Cache val_str() into the own buffer, e.g. to evaluate constant
     expressions with subqueries in the ORDER/GROUP clauses.
@@ -1039,6 +1018,7 @@ public:
   {
     return null_to_empty ? val_str_null_to_empty(to) : val_str(to);
   }
+  void hash_val_str(Hasher *hasher, String *buffer);
   virtual Item_func *get_item_func() { return NULL; }
 
   const MY_LOCALE *locale_from_val_str();
@@ -1060,9 +1040,9 @@ public:
   */
   String str_value;
 
-  LEX_CSTRING name;			/* Name of item */
+  Lex_ident_column name;                  /* Name of item */
   /* Original item name (if it was renamed)*/
-  const char *orig_name;
+  Lex_ident_column orig_name;
 
   /* All common bool variables for an Item is stored here */
   item_base_t base_flags;
@@ -1114,10 +1094,14 @@ public:
   { return (bool) (with_flags & item_with_t::SUM_FUNC); }
   inline bool with_subquery() const
   { return (bool) (with_flags & item_with_t::SUBQUERY); }
-  inline bool with_rownum_func() const
+  virtual inline bool with_rownum_func() const
   { return (bool) (with_flags & item_with_t::ROWNUM_FUNC); }
   inline bool with_param() const
   { return (bool) (with_flags & item_with_t::PARAM); }
+  inline bool with_complex_data_types() const
+  { return (bool) (with_flags & item_with_t::COMPLEX_DATA_TYPE); }
+  inline bool with_ora_join() const
+  { return (bool) (with_flags & item_with_t::ORA_JOIN); }
   inline void copy_flags(const Item *org, item_base_t mask)
   {
     base_flags= (item_base_t) (((item_flags_t) base_flags &
@@ -1152,13 +1136,13 @@ public:
     name.length= 0;
 #endif
   }		/*lint -e1509 */
-  void set_name(THD *thd, const char *str, size_t length, CHARSET_INFO *cs);
-  void set_name(THD *thd, String *str)
+  virtual void set_name(THD *thd, const char *str, size_t length, CHARSET_INFO *cs);
+  virtual void set_name(THD *thd, String *str)
   {
     set_name(thd, str->ptr(), str->length(), str->charset());
   }
-  void set_name(THD *thd, const LEX_CSTRING &str,
-                CHARSET_INFO *cs= system_charset_info)
+  virtual void set_name(THD *thd, const LEX_CSTRING &str,
+                CHARSET_INFO *cs= Lex_ident_column::charset_info())
   {
     set_name(thd, str.str, str.length, cs);
   }
@@ -1244,9 +1228,9 @@ public:
     DBUG_ASSERT(0);
   }
 
-  bool save_in_value(THD *thd, st_value *value)
+  void save_in_value(THD *thd, st_value *value)
   {
-    return type_handler()->Item_save_in_value(thd, this, value);
+    type_handler()->Item_save_in_value(thd, this, value);
   }
 
   /* Function returns 1 on overflow and -1 on fatal errors */
@@ -1265,7 +1249,17 @@ public:
   {
     return type_handler()->Item_send(this, protocol, buffer);
   }
-  virtual bool eq(const Item *, bool binary_cmp) const;
+  struct Eq_config
+  {
+    bool binary_cmp;        /**< Make binary comparison */
+    bool omit_table_names;  /**< Skip table and db names comparison */
+    bool unordered_conditions; /**< Ignore AND/OR operand order and duplicates */
+    Eq_config(bool binary_cmp, bool omit_table_names= false,
+              bool unordered_conditions= false)
+      : binary_cmp(binary_cmp), omit_table_names(omit_table_names),
+        unordered_conditions(unordered_conditions) {}
+  };
+  virtual bool eq(const Item *, const Eq_config &config) const;
   enum_field_types field_type() const
   {
     return type_handler()->field_type();
@@ -1340,7 +1334,14 @@ public:
   {
     return type_handler()->max_display_length(this);
   }
-  const TYPELIB *get_typelib() const override { return NULL; }
+  const Type_extra_attributes type_extra_attributes() const override
+  {
+    return Type_extra_attributes();
+  }
+  Type_extra_attributes *type_extra_attributes_addr() override
+  {
+    return nullptr;
+  }
   /* optimized setting of maybe_null without jumps. Minimizes code size */
   inline void set_maybe_null(bool maybe_null_arg)
   {
@@ -1359,11 +1360,38 @@ public:
     set_maybe_null(maybe_null_arg);
   }
 
-  void set_typelib(const TYPELIB *typelib) override
+  /*
+    Mark that this item is evaluated in a context where a stored function
+    is allowed to execute prepared statements, e.g. an assignment right
+    hand side. The flag is only ever consulted by Item_func_sp, see
+    Item_sp::execute_impl(). A container item overrides this to opt its
+    children in, see Item_row::set_in_ps_safe_context().
+  */
+  virtual void set_in_ps_safe_context()
   {
-    // Non-field Items (e.g. hybrid functions) never have ENUM/SET types yet.
-    DBUG_ASSERT(0);
+    base_flags|= item_base_t::IS_IN_PS_SAFE_CONTEXT;
   }
+
+  /*
+    Mark the item that it is a top level item, or part of a top level AND item,
+    for WHERE and ON clauses:
+    Example:   ... WHERE a=5 AND b=6;   Both a=5 and b=6 are top level items
+
+    This is used to indicate that there is no distinction between if the
+    value of the item is FALSE or NULL..
+    This enables Item_cond_and and subquery related items to do special
+    "top level" optimizations.
+  */
+  virtual void top_level_item()
+  {
+    base_flags|= item_base_t::AT_TOP_LEVEL;
+  }
+  /*
+    Return TRUE if this item of top WHERE level (AND/OR)
+  */
+  bool is_top_level_item() const
+  { return (bool) (base_flags & item_base_t::AT_TOP_LEVEL); }
+
   Item_cache* get_cache(THD *thd) const
   {
     return type_handler()->Item_get_cache(thd, this);
@@ -1409,7 +1437,7 @@ public:
 
       The value of const is supplied implicitly as the value this item's
       argument, the form of $CMP$ comparison is specified through the
-      function's arguments. The calle returns the result interval
+      function's arguments. The call returns the result interval
          
          F(x) $CMP2$ F(const)
       
@@ -1713,6 +1741,23 @@ public:
     return type_handler()->Item_val_bool(this);
   }
 
+  virtual Type_ref_null val_ref(THD *thd)
+  {
+    return Type_ref_null();
+  }
+
+  /*
+    expr_event_handler()
+    Performs extra handling on an Item, e.g. destruction
+    of the Item's value when the value is not needed any more.
+    See also:
+    - comments near expr_event_handler() in fields.h
+    - the definition of expr_event_t in sql_type.h
+    - Field_sys_refcursor::expr_event_handler() in /plugin/type_cursor/
+  */
+  virtual void expr_event_handler(THD *thd, expr_event_t event)
+  { }
+
   bool eval_const_cond()
   {
     DBUG_ASSERT(const_item());
@@ -1746,6 +1791,7 @@ public:
     return Converter_double_to_longlong_with_warn(val_real(), false).result();
   }
   longlong val_int_from_str(int *error);
+  bool val_bool_from_str();
 
   /*
     Returns true if this item can be calculated during
@@ -1776,6 +1822,7 @@ public:
   int save_time_in_field(Field *field, bool no_conversions);
   int save_date_in_field(Field *field, bool no_conversions);
   int save_str_in_field(Field *field, bool no_conversions);
+  int save_hex_hybrid_in_field(Field *field, bool no_conversions);
   int save_real_in_field(Field *field, bool no_conversions);
   int save_int_in_field(Field *field, bool no_conversions);
   int save_bool_in_field(Field *field, bool no_conversions);
@@ -1865,6 +1912,16 @@ public:
   */
   virtual bool is_evaluable_expression() const { return true; }
 
+  virtual bool check_assignability_to(const Field *to, bool ignore) const
+  {
+    /*
+      "this" must be neither DEFAULT/IGNORE,
+      nor Item_param bound to DEFAULT/IGNORE.
+    */
+    DBUG_ASSERT(is_evaluable_expression());
+    return to->check_assignability_from(type_handler(), ignore);
+  }
+
   /**
    * Check whether the item is a parameter  ('?') of stored routine.
    * Default implementation returns false. Method is overridden in the class
@@ -1917,6 +1974,15 @@ public:
     return clone;
   }
 
+#ifndef DBUG_OFF
+  /*
+    Check, once per dynamic type, that shallow_copy() creates an object of
+    the same class as this item, i.e. that the class did not inherit
+    shallow_copy() from a concrete parent.
+  */
+  void dbug_check_shallow_copy_type(THD *thd) const;
+#endif
+
   /*
     Clones the constant item (not necessary returning the same item type)
 
@@ -1931,6 +1997,19 @@ public:
   */
   virtual Item *clone_constant(THD *thd) const { return nullptr; }
 
+  /*
+    @detail
+    The meaning of this function seems to be:
+      Check what the item would return if it was provided with two identical
+      non-NULL arguments.
+    It is not clear why it is defined for generic class Item or what its other
+    uses are.
+
+    @return
+       COND_TRUE   Would return true
+       COND_FALSE  Would return false
+       COND_OK     May return either, depending on the argument type.
+  */
   virtual cond_result eq_cmp_result() const { return COND_OK; }
   inline uint float_length(uint decimals_par) const
   { return decimals < FLOATING_POINT_DECIMALS ? (DBL_DIG+2+decimals_par) : DBL_DIG+8;}
@@ -2031,6 +2110,7 @@ public:
                      (enum_query_type)(QT_ITEM_ORIGINAL_FUNC_NULLIF |
                                        QT_ITEM_IDENT_SKIP_DB_NAMES |
                                        QT_ITEM_IDENT_SKIP_TABLE_NAMES |
+                                       QT_DEFAULT_PARAM_INFO_SCHEMA |
                                        QT_NO_DATA_EXPANSION |
                                        QT_TO_SYSTEM_CHARSET |
                                        QT_FOR_FRM),
@@ -2050,7 +2130,7 @@ public:
   void print_value(String *str);
 
   virtual void update_used_tables() {}
-  virtual COND *build_equal_items(THD *thd, COND_EQUAL *inheited,
+  virtual COND *build_equal_items(THD *thd, COND_EQUAL *inherited,
                                   bool link_item_fields,
                                   COND_EQUAL **cond_equal_ref)
   {
@@ -2060,6 +2140,7 @@ public:
   }
   virtual COND *remove_eq_conds(THD *thd, Item::cond_result *cond_value,
                                 bool top_level);
+  virtual key_map part_of_sortkey() const { return key_map(0); }
   virtual void add_key_fields(JOIN *join, KEY_FIELD **key_fields,
                               uint *and_level,
                               table_map usable_tables,
@@ -2130,25 +2211,6 @@ public:
   {
     return type_handler()->Item_update_null_value(this);
   }
-
-  /*
-    Inform the item that there will be no distinction between its result
-    being FALSE or NULL.
-
-    NOTE
-      This function will be called for eg. Items that are top-level AND-parts
-      of the WHERE clause. Items implementing this function (currently
-      Item_cond_and and subquery-related item) enable special optimizations
-      when they are "top level".
-  */
-  virtual void top_level_item() {}
-  /*
-    Return TRUE if it is item of top WHERE level (AND/OR)  and it is
-    important, return FALSE if it not important (we can not use to simplify
-    calculations) or not top level
-  */
-  virtual bool is_top_level_item() const
-  { return FALSE; /* not important */}
   /*
     return IN/ALL/ANY subquery or NULL
   */
@@ -2194,7 +2256,8 @@ public:
     return type_handler()->charset_for_protocol(this);
   };
 
-  virtual bool walk(Item_processor processor, bool walk_subquery, void *arg)
+  virtual bool walk(Item_processor processor, void *arg,
+                    item_walk_flags flags)
   {
     return (this->*processor)(arg);
   }
@@ -2263,12 +2326,26 @@ public:
   // FIXME reduce the number of "add field to bitmap" processors
   virtual bool add_field_to_set_processor(void *arg) { return 0; }
   virtual bool register_field_in_read_map(void *arg) { return 0; }
+  virtual bool change_field_ptr(void *arg) { return 0; }
   virtual bool register_field_in_write_map(void *arg) { return 0; }
   virtual bool register_field_in_bitmap(void *arg) { return 0; }
   virtual bool update_table_bitmaps_processor(void *arg) { return 0; }
-
+  /*
+    Compute the intersection of index coverings of all fields in the
+    tree. Used for updating the index coverings of vcols.
+  */
+  virtual bool intersect_field_part_of_key(void *arg) { return 0; }
+  /*
+    Get the name resolution context from the item and assign it to
+    arg, which should be the context of a newly created Item_field of
+    an indexed vcol in an indexed vcol substitution and the vcol
+    should have the same expression as the item for which walk is
+    invoked with this processor
+  */
+  virtual bool get_context_for_vcol_processor(void *arg) { return 0; }
   virtual bool enumerate_field_refs_processor(void *arg) { return 0; }
   virtual bool mark_as_eliminated_processor(void *arg) { return 0; }
+  virtual bool unmark_as_eliminated_processor(void *arg) { return 0; }
   virtual bool eliminate_subselect_processor(void *arg) { return 0; }
   virtual bool view_used_tables_processor(void *arg) { return 0; }
   virtual bool eval_not_null_tables(void *arg) { return 0; }
@@ -2282,6 +2359,19 @@ public:
     is_expensive_cache= (int8)(-1);
     return 0;
   }
+  virtual bool ora_join_processor(void *arg) { return 0; }
+  /*
+    This marks the item as nullable. Note that if we'd want a method that
+    marks the item as not nullable (maybe_null=false) we'd need to process
+    carefully functions (e.g. json*) that can always return null even with
+    non-null arguments
+  */
+  virtual bool add_maybe_null_after_ora_join_processor(void *arg) { return 0; }
+  virtual bool remove_ora_join_processor(void *arg)
+  {
+    with_flags&= ~item_with_t::ORA_JOIN;
+    return 0;
+  }
 
   virtual bool set_extraction_flag_processor(void *arg)
   {
@@ -2292,7 +2382,7 @@ public:
 
   /* 
     TRUE if the expression depends only on the table indicated by tab_map
-    or can be converted to such an exression using equalities.
+    or can be converted to such an expression using equalities.
     Not to be used for AND/OR formulas.
   */
   virtual bool excl_dep_on_table(table_map tab_map) { return false; }
@@ -2369,7 +2459,6 @@ public:
   virtual bool check_partition_func_processor(void *arg) { return true; }
   virtual bool post_fix_fields_part_expr_processor(void *arg) { return 0; }
   virtual bool rename_fields_processor(void *arg) { return 0; }
-  virtual bool rename_table_processor(void *arg) { return 0; }
   /*
     TRUE if the function is knowingly TRUE or FALSE.
     Not to be used for AND/OR formulas.
@@ -2397,13 +2486,6 @@ public:
     LEX_CSTRING db_name;
     LEX_CSTRING table_name;
     List<Create_field> fields;
-  };
-  struct func_processor_rename_table
-  {
-    Lex_ident_db old_db;
-    Lex_ident_table old_table;
-    Lex_ident_db new_db;
-    Lex_ident_table new_table;
   };
   virtual bool check_vcol_func_processor(void *arg)
   {
@@ -2471,6 +2553,9 @@ public:
   bool cache_const_expr_analyzer(uchar **arg);
   Item* cache_const_expr_transformer(THD *thd, uchar *arg);
 
+  bool vcol_subst_analyzer(uchar **);
+  virtual Item* vcol_subst_transformer(THD *thd, uchar *arg) { return this; }
+
   virtual Item* propagate_equal_fields(THD*, const Context &, COND_EQUAL *)
   {
     return this;
@@ -2517,6 +2602,7 @@ public:
   bool check_type_or_binary(const LEX_CSTRING &opname,
                             const Type_handler *handler) const;
   bool check_type_general_purpose_string(const LEX_CSTRING &opname) const;
+  bool check_type_can_return_bool(const LEX_CSTRING &opname) const;
   bool check_type_can_return_int(const LEX_CSTRING &opname) const;
   bool check_type_can_return_decimal(const LEX_CSTRING &opname) const;
   bool check_type_can_return_real(const LEX_CSTRING &opname) const;
@@ -2526,7 +2612,17 @@ public:
   bool check_type_can_return_time(const LEX_CSTRING &opname) const;
   // It is not row => null inside is impossible
   virtual bool null_inside() { return 0; }
-  // used in row subselects to get value of elements
+  /*
+    bring_value()
+    - For scalar Item types this method does not do anything.
+    - For Items which can be of the ROW data type,
+      this method brings the row, so its component values become available
+      for calling their value methods (such as val_int(), get_date() etc).
+      * Item_singlerow_subselect stores component values in
+        the array of Item_cache in Item_singlerow_subselect::row.
+      * Item_func_sp stores component values in Field_row::m_table
+        of the Field_row instance pointed by Item_func_sp::sp_result_field.
+  */
   virtual void bring_value() {}
 
   const Type_handler *type_handler_long_or_longlong() const
@@ -2572,6 +2668,10 @@ public:
   virtual Item *field_transformer_for_having_pushdown(THD *thd, uchar *arg)
   { return this; }
   virtual Item *multiple_equality_transformer(THD *thd, uchar *arg);
+  virtual Item* varchar_upper_cmp_transformer(THD *thd, uchar *arg)
+  { return this; }
+  virtual Item* date_conds_transformer(THD *thd, uchar *arg)
+  { return this; }
   virtual bool expr_cache_is_needed(THD *) { return FALSE; }
   virtual Item *safe_charset_converter(THD *thd, CHARSET_INFO *tocs);
   bool needs_charset_converter(uint32 length, CHARSET_INFO *tocs) const
@@ -2601,7 +2701,7 @@ public:
       not only numeric/datetime origin.
     */
     if (collation.derivation == DERIVATION_NUMERIC &&
-        collation.repertoire == MY_REPERTOIRE_ASCII &&
+        collation.repertoire_is_subset_of(MY_REPERTOIRE_ASCII) &&
         !(collation.collation->state & MY_CS_NONASCII) &&
         !(tocs->state & MY_CS_NONASCII))
       return false;
@@ -2613,9 +2713,9 @@ public:
     return needs_charset_converter(1, tocs);
   }
   Item *const_charset_converter(THD *thd, CHARSET_INFO *tocs, bool lossless,
-                                const char *func_name);
+                                const Lex_ident_routine &func_name);
   Item *const_charset_converter(THD *thd, CHARSET_INFO *tocs, bool lossless)
-  { return const_charset_converter(thd, tocs, lossless, NULL); }
+  { return const_charset_converter(thd, tocs, lossless, Lex_ident_routine()); }
   void delete_self()
   {
     cleanup();
@@ -2668,7 +2768,7 @@ public:
   virtual bool is_expensive()
   {
     if (is_expensive_cache < 0)
-      is_expensive_cache= walk(&Item::is_expensive_processor, 0, NULL);
+      is_expensive_cache= walk(&Item::is_expensive_processor, 0, 0);
     return MY_TEST(is_expensive_cache);
   }
   String *check_well_formed_result(String *str, bool send_error= 0);
@@ -2710,7 +2810,7 @@ public:
   table_map view_used_tables(TABLE_LIST *view)
   {
     view->view_used_tables= 0;
-    walk(&Item::view_used_tables_processor, 0, view);
+    walk(&Item::view_used_tables_processor, view, 0);
     return view->view_used_tables;
   }
 
@@ -2739,18 +2839,27 @@ public:
   void register_in(THD *thd);	 
   
   bool depends_only_on(table_map view_map) 
-  { return marker & MARKER_FULL_EXTRACTION; }
-  int get_extraction_flag()
-  { return marker & MARKER_EXTRACTION_MASK; }
+  { return get_extraction_flag() & MARKER_FULL_EXTRACTION; }
+   int get_extraction_flag() const
+  {
+    if (basic_const_item())
+      return MARKER_FULL_EXTRACTION;
+    else
+      return marker & MARKER_EXTRACTION_MASK;
+  }
   void set_extraction_flag(int16 flags)
   {
-    marker &= ~MARKER_EXTRACTION_MASK;
-    marker|= flags;
+    if (!basic_const_item())
+    {
+      marker= marker & ~MARKER_EXTRACTION_MASK;
+      marker|= flags;
+    }
   }
   void clear_extraction_flag()
   {
-    marker &= ~MARKER_EXTRACTION_MASK;
-  }
+    if (!basic_const_item())
+      marker= marker & ~MARKER_EXTRACTION_MASK;
+   }
   void check_pushable_cond(Pushdown_checker excl_dep_func, uchar *arg);
   bool pushable_cond_checker_for_derived(uchar *arg)
   {
@@ -2807,13 +2916,22 @@ protected:
 MEM_ROOT *get_thd_memroot(THD *thd);
 
 template <class T>
-inline Item* get_item_copy (THD *thd, const T* item)
+inline T* get_item_copy (THD *thd, const T* item)
 {
-  Item *copy= new (get_thd_memroot(thd)) T(*item);
+  T *copy= new (get_thd_memroot(thd)) T(*item);
   if (likely(copy))
     copy->register_in(thd);
   return copy;
-}	
+}
+
+/*
+  Every instantiable Item class must declare its own shallow_copy(): one
+  inherited from a concrete parent creates an object of the parent class.
+  Item::dbug_check_shallow_copy_type() asserts that in debug builds.
+*/
+#define ITEM_SHALLOW_COPY(CLASS)                                  \
+  Item *shallow_copy(THD *thd) const override                     \
+  { return get_item_copy<CLASS>(thd, this); }
 
 
 #ifndef DBUG_OFF
@@ -2847,7 +2965,7 @@ bool cmp_items(Item *a, Item *b);
 
 
 /**
-  Array of items, e.g. function or aggerate function arguments.
+  Array of items, e.g. function or aggregate function arguments.
 */
 class Item_args
 {
@@ -2855,14 +2973,32 @@ protected:
   Item **args, *tmp_arg[2];
   uint arg_count;
   void set_arguments(THD *thd, List<Item> &list);
-  bool walk_args(Item_processor processor, bool walk_subquery, void *arg)
+  bool walk_args(Item_processor processor, void *arg, item_walk_flags flags)
   {
     for (uint i= 0; i < arg_count; i++)
     {
-      if (args[i]->walk(processor, walk_subquery, arg))
+      if (args[i]->walk(processor, arg, flags))
         return true;
     }
     return false;
+  }
+  bool is_any_arg_maybe_null()
+  {
+    for (uint i= 0; i < arg_count; i++)
+    {
+      if (args[i]->maybe_null())
+        return true;
+    }
+    return false;
+  }
+  bool is_all_arg_maybe_null()
+  {
+    for (uint i= 0; i < arg_count; i++)
+    {
+      if (!args[i]->maybe_null())
+        return false;
+    }
+    return true;
   }
   bool transform_args(THD *thd, Item_transformer transformer, uchar *arg);
   void propagate_equal_fields(THD *, const Item::Context &, COND_EQUAL *);
@@ -2870,7 +3006,12 @@ protected:
   {
     for (uint i= 0; i < arg_count; i++)
     {
-      if (args[i]->const_item())
+      /*
+        Constant expression doesn't need to be checked.
+        BUT if it still reports to have references to tables, we must check
+        that only allowed table is referred.
+      */
+      if (args[i]->const_item() && !args[i]->used_tables())
         continue;
       if (!args[i]->excl_dep_on_table(tab_map))
         return false;
@@ -2878,11 +3019,11 @@ protected:
     return true;
   }
   bool excl_dep_on_grouping_fields(st_select_lex *sel);
-  bool eq(const Item_args *other, bool binary_cmp) const
+  bool eq(const Item_args *other, const Item::Eq_config &config) const
   {
     for (uint i= 0; i < arg_count ; i++)
     {
-      if (!args[i]->eq(other->args[i], binary_cmp))
+      if (!args[i]->eq(other->args[i], config))
         return false;
     }
     return true;
@@ -2897,6 +3038,11 @@ protected:
         return false;
     }
     return true;
+  }
+  void set_in_ps_safe_context_args()
+  {
+    for (uint i= 0; i < arg_count; i++)
+      args[i]->set_in_ps_safe_context();
   }
 public:
   Item_args(void)
@@ -2949,6 +3095,7 @@ public:
   {
     args[arg_count++]= item;
   }
+  bool add_array_of_item_field(THD *thd, const Virtual_tmp_table &vtable);
   /**
     Extract row elements from the given position.
     For example, for this input:  (1,2),(3,4),(5,6)
@@ -2977,6 +3124,18 @@ public:
   inline uint argument_count() const { return arg_count; }
   inline void remove_arguments() { arg_count=0; }
   Sql_mode_dependency value_depends_on_sql_mode_bit_or() const;
+  void expr_event_handler_args(THD * thd, expr_event_t event,
+                               uint start, uint end)
+  {
+    DBUG_ASSERT(start <= end);
+    DBUG_ASSERT(end <= arg_count);
+    for (uint i= start; i < end; i++)
+      args[i]->expr_event_handler(thd, event);
+  }
+  void expr_event_handler_args(THD *thd, expr_event_t event)
+  {
+    expr_event_handler_args(thd, event, 0, arg_count);
+  }
 };
 
 
@@ -3102,7 +3261,7 @@ public:
                                             table, src, param,
                                             type() == Item::NULL_ITEM);
   }
-  bool eq(const Item *item, bool binary_cmp) const override;
+  bool eq(const Item *item, const Eq_config &config) const override;
   const Type_all_attributes *get_type_all_attributes_from_const() const
     override
   { return this; }
@@ -3166,11 +3325,20 @@ public:
   my_decimal *val_decimal(my_decimal *decimal_value) override;
   bool get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t fuzzydate) override;
   bool val_native(THD *thd, Native *to) override;
+  Type_ref_null val_ref(THD *thd) override;
   bool is_null() override;
 
 public:
   void make_send_field(THD *thd, Send_field *field) override;
-  bool const_item() const override { return true; }
+  bool const_item() const override
+  {
+    /*
+      SP variables of tricky data types with side effects, e.g. SYS_REFCURSOR,
+      are not constants to avoid various item tree transformations
+      (e.g. by the optimizer).
+    */
+    return !type_handler()->is_complex();
+  }
   Field *create_tmp_field_ex(MEM_ROOT *root,
                              TABLE *table, Tmp_field_src *src,
                              const Tmp_field_param *param) override
@@ -3222,6 +3390,11 @@ protected:
   sp_rcontext *get_rcontext(sp_rcontext *local_ctx) const;
   Item_field *get_variable(sp_rcontext *ctx) const;
 
+  sp_rcontext_addr rcontext_addr() const
+  {
+    return sp_rcontext_addr(m_rcontext_handler, m_var_idx);
+  }
+
 public:
   Item_splocal(THD *thd, const Sp_rcontext_handler *rh,
                const LEX_CSTRING *sp_var_name, uint sp_var_idx,
@@ -3243,17 +3416,38 @@ public:
   Type type() const override { return m_type; }
   const Type_handler *type_handler() const override
   { return Type_handler_hybrid_field_type::type_handler(); }
+  const Type_extra_attributes type_extra_attributes() const override
+  {
+    return this_item()->type_extra_attributes();
+  }
   uint cols() const override { return this_item()->cols(); }
   Item* element_index(uint i) override
   { return this_item()->element_index(i); }
   Item** addr(uint i) override { return this_item()->addr(i); }
   bool check_cols(uint c) override;
+  const Sp_rcontext_handler *rcontext_handler() const
+  {
+    return m_rcontext_handler;
+  }
 
 private:
   bool set_value(THD *thd, sp_rcontext *ctx, Item **it) override;
 
 public:
   Item_splocal *get_item_splocal() override { return this; }
+
+  /*
+    Return true if the item is a part of its SP variable (e.g. a ROW field,
+    an assoc array element), rather than the whole variable.
+    Passing such an item as an OUT parameter must not destruct the variable.
+
+    The default is false (the item is the whole variable). A class derived
+    from Item_splocal, which stands for a part of a variable, must override
+    this method. If it does not, the whole variable is destructed when
+    the item is passed as an OUT argument (e.g. all other elements of
+    an assoc array are lost).
+  */
+  virtual bool is_part_of_variable() const { return false; }
 
   Rewritable_query_parameter *get_rewritable_query_parameter() override
   { return this; }
@@ -3312,6 +3506,7 @@ public:
    :Item_splocal(thd, rh, sp_var_name, sp_var_idx, &type_handler_null,
                  pos_in_q, len_in_q)
   { }
+  bool is_part_of_variable() const override { return false; } // A variable
 
 protected:
   Item *shallow_copy(THD *) const override { return nullptr; }
@@ -3342,6 +3537,7 @@ public:
     m_field_name(*sp_field_name),
     m_field_idx(sp_field_idx)
   { }
+  bool is_part_of_variable() const override { return true; }
   bool fix_fields(THD *thd, Item **) override;
   Item *this_item() override;
   const Item *this_item() const override;
@@ -3474,6 +3670,10 @@ public:
   {
     return value_item->type_handler();
   }
+  decimal_digits_t decimal_precision() const override
+  {
+    return value_item->decimal_precision();
+  }
 
   bool const_item() const override { return true; }
 
@@ -3564,13 +3764,14 @@ public:
                              const Tmp_field_param *param) override
   {
     DBUG_ASSERT(fixed());
-    const Type_handler *h= type_handler()->type_handler_for_tmp_table(this);
+    const Type_handler *h= type_handler()->type_handler_for_tmp_table(this,
+                                                                      param);
     return create_tmp_field_ex_from_handler(root, table, src, param, h);
   }
   void get_tmp_field_src(Tmp_field_src *src, const Tmp_field_param *param);
   /*
     This implementation of used_tables() used by Item_avg_field and
-    Item_variance_field which work when only temporary table left, so theu
+    Item_variance_field which work when only temporary table left, so they
     return table map of the temporary table.
   */
   table_map used_tables() const override { return 1; }
@@ -3593,17 +3794,17 @@ protected:
     updated during fix_fields() to values from Field object and life-time 
     of those is shorter than life-time of Item_field.
   */
-  Lex_table_name orig_db_name;
-  Lex_table_name orig_table_name;
-  Lex_ident      orig_field_name;
+  Lex_ident_db orig_db_name;
+  Lex_ident_table orig_table_name;
+  Lex_ident_column orig_field_name;
 
   void undeclared_spvar_error() const;
 
 public:
   Name_resolution_context *context;
-  Lex_table_name db_name;
-  Lex_table_name table_name;
-  Lex_ident      field_name;
+  Lex_ident_db db_name;
+  Lex_ident_table table_name;
+  Lex_ident_column field_name;
   /*
     Cached pointer to table which contains this field, used for the same reason
     by prep. stmt. too in case then we have not-fully qualified field.
@@ -3640,6 +3841,7 @@ public:
              const LEX_CSTRING &db_name_arg, const LEX_CSTRING &table_name_arg,
              const LEX_CSTRING &field_name_arg);
   Item_ident(THD *thd, Item_ident *item);
+  Item_ident(THD *thd):Item_result_field(thd) {}
   Item_ident(THD *thd, TABLE_LIST *view_arg, const LEX_CSTRING &field_name_arg);
   LEX_CSTRING full_name_cstring() const override;
   void cleanup() override;
@@ -3652,10 +3854,9 @@ public:
     Collect outer references
   */
   bool collect_outer_ref_processor(void *arg) override;
-  friend bool insert_fields(THD *thd, Name_resolution_context *context,
-                            const char *db_name,
-                            const char *table_name, List_iterator<Item> *it,
-                            bool any_privileges, bool returning_field);
+
+  bool ora_join_add_table_ref(ora_join_processor_param *arg,
+                              TABLE_LIST *table);
 };
 
 
@@ -3663,7 +3864,7 @@ class Item_field :public Item_ident,
                   public Load_data_outvar
 {
 protected:
-  void set_field(Field *field);
+  virtual void set_field(Field *field);
 public:
   Field *field;
   Item_equal *item_equal;
@@ -3674,16 +3875,36 @@ public:
   privilege_t have_privileges;
   /* field need any privileges (for VIEW creation) */
   bool any_privileges;
+
+private:
+  /*
+    Indicates whether this Item_field refers to a regular or some kind of
+    temporary table.
+    This is needed for print() to work: it may be called even after the table
+    referred by the Item_field has been dropped.
+
+    See ExplainDataStructureLifetime in sql_explain.h for details.
+  */
+  enum {
+    NO_TEMP_TABLE= 0,
+    REFERS_TO_DERIVED_TMP= 1,
+    REFERS_TO_OTHER_TMP=2
+  } refers_to_temp_table = NO_TEMP_TABLE;
+
+public:
   Item_field(THD *thd, Name_resolution_context *context_arg,
              const LEX_CSTRING &db_arg, const LEX_CSTRING &table_name_arg,
 	     const LEX_CSTRING &field_name_arg);
   Item_field(THD *thd, Name_resolution_context *context_arg,
              const LEX_CSTRING &field_name_arg)
    :Item_field(thd, context_arg, null_clex_str, null_clex_str, field_name_arg)
-  { }
+  {}
+  Item_field(THD *thd):Item_ident(thd), field(0), item_equal(0),
+                                        have_privileges(NO_ACL),
+                                        any_privileges(0) {}
   Item_field(THD *thd, Name_resolution_context *context_arg)
    :Item_field(thd, context_arg, null_clex_str, null_clex_str, null_clex_str)
-  { }
+  {}
   /*
     Constructor needed to process subselect with temporary tables (see Item)
   */
@@ -3700,10 +3921,24 @@ public:
     reset_field() before fix_fields() for all fields created this way.
   */
   Item_field(THD *thd, Field *field);
+
   Type type() const override { return FIELD_ITEM; }
-  bool eq(const Item *item, bool binary_cmp) const override;
+  /*
+    Resolve the data type from a cursor.
+    Example 1:
+      r0 cursor0%ROWTYPE;
+    Example 2:
+      c0 IS REF CURSOR RETURN cursor0%ROWTYPE;
+  */
+  virtual bool resolve_spvar_cursor_rowtype(THD *thd, const sp_cursor &cursor)
+  {
+    DBUG_ASSERT(0);
+    return false;
+  }
+  bool eq(const Item *item, const Eq_config &config) const override;
   double val_real() override;
   longlong val_int() override;
+  bool val_bool() override;
   my_decimal *val_decimal(my_decimal *) override;
   String *val_str(String*) override;
   void save_result(Field *to) override;
@@ -3715,6 +3950,7 @@ public:
   my_decimal *val_decimal_result(my_decimal *) override;
   bool val_bool_result() override;
   bool is_null_result() override;
+  Type_ref_null val_ref(THD *thd) override;
   bool send(Protocol *protocol, st_value *buffer) override;
   Load_data_outvar *get_load_data_outvar() override { return this; }
   bool load_data_set_null(THD *thd, const Load_data_param *param) override
@@ -3737,6 +3973,7 @@ public:
   {
     return field->field_length;
   }
+  key_map part_of_sortkey() const override { return field->part_of_sortkey; }
   void reset_field(Field *f);
   bool fix_fields(THD *, Item **) override;
   void fix_after_pullout(st_select_lex *new_parent, Item **ref, bool merge)
@@ -3769,7 +4006,10 @@ public:
   Field *create_tmp_field_ex(MEM_ROOT *root,
                              TABLE *table, Tmp_field_src *src,
                              const Tmp_field_param *param) override;
-  const TYPELIB *get_typelib() const override { return field->get_typelib(); }
+  const Type_extra_attributes type_extra_attributes() const override
+  {
+    return field->type_extra_attributes();
+  }
   enum_monotonicity_info get_monotonicity_info() const override
   {
     return MONOTONIC_STRICT_INCREASING;
@@ -3839,6 +4079,8 @@ public:
   bool register_field_in_read_map(void *arg) override;
   bool register_field_in_write_map(void *arg) override;
   bool register_field_in_bitmap(void *arg) override;
+  bool intersect_field_part_of_key(void *arg) override;
+  bool get_context_for_vcol_processor(void *arg) override;
   bool check_partition_func_processor(void *) override {return false;}
   bool post_fix_fields_part_expr_processor(void *bool_arg) override;
   bool check_valid_arguments_processor(void *bool_arg) override;
@@ -3848,7 +4090,6 @@ public:
   bool switch_to_nullable_fields_processor(void *arg) override;
   bool update_vcol_processor(void *arg) override;
   bool rename_fields_processor(void *arg) override;
-  bool rename_table_processor(void *arg) override;
   bool check_vcol_func_processor(void *arg) override;
   bool set_fields_as_dependent_processor(void *arg) override
   {
@@ -3859,16 +4100,32 @@ public:
     }
     return 0;
   }
+  bool ora_join_processor(void *arg) override;
+  bool add_maybe_null_after_ora_join_processor(void *arg) override
+  {
+    /*
+      Before this operation field nullability can not be removed
+      (only can be set).
+      maybe_null() store the old nullability state, and
+      field->maybe_null() is the current state.
+    */
+    DBUG_ASSERT(!maybe_null() || field->maybe_null());
+    set_maybe_null(field->maybe_null());
+    return 0;
+  }
+  bool check_ora_join(Item **reference, bool outer_ref_fixed);
   void cleanup() override;
   Item_equal *get_item_equal() override { return item_equal; }
   void set_item_equal(Item_equal *item_eq) override { item_equal= item_eq; }
   Item_equal *find_item_equal(COND_EQUAL *cond_equal) override;
+  bool contains(Field *field);
   Item* propagate_equal_fields(THD *, const Context &, COND_EQUAL *) override;
   Item *replace_equal_field(THD *thd, uchar *arg) override;
   uint32 max_display_length() const override
   { return field->max_display_length(); }
   Item_field *field_for_view_update() override { return this; }
   int fix_outer_field(THD *thd, Field **field, Item **reference);
+  bool change_field_ptr(void *arg) override;
   Item *update_value_transformer(THD *thd, uchar *select_arg) override;
   Item *derived_field_transformer_for_having(THD *thd, uchar *arg) override;
   Item *derived_field_transformer_for_where(THD *thd, uchar *arg) override;
@@ -3890,6 +4147,7 @@ public:
     return field->table->pos_in_table_list->outer_join;
   }
   bool check_index_dependence(void *arg) override;
+  void set_refers_to_temp_table();
   friend class Item_default_value;
   friend class Item_insert_value;
   friend class st_select_lex_unit;
@@ -3901,6 +4159,94 @@ protected:
   { return shallow_copy_with_checks(thd); }
 };
 
+
+class Item_old_field: public Item_field
+{
+public:
+  Item_old_field(THD *thd,
+                 Name_resolution_context *context_arg,
+                 const LEX_CSTRING &db_arg,
+                 const LEX_CSTRING &table_name_arg,
+                 const LEX_CSTRING &field_name_arg, Item *item=nullptr)
+    : Item_field(thd, context_arg, db_arg, table_name_arg, field_name_arg)
+  { is_old_value_reference= true; expr= item;}
+
+  Item_old_field(THD *thd,
+                 Name_resolution_context *context_arg,
+                 const LEX_CSTRING &field_name_arg,
+                  Item *item=nullptr)
+    : Item_field(thd, context_arg, field_name_arg)
+  { is_old_value_reference= true; expr= item;}
+
+  Item_old_field(THD *thd, Item* item= nullptr):Item_field(thd)
+  { expr= item; is_old_value_reference= true; }
+
+  Item_old_field(THD *thd, Item_field *item, Item *item_expr=nullptr)
+    : Item_field(thd, item)
+  { is_old_value_reference= true; expr= item_expr;}
+
+  Item_old_field(THD *thd,
+                 Name_resolution_context *context_arg,
+                 Field *field=nullptr, Item *item=nullptr)
+    : Item_field(thd, context_arg, field)
+  { is_old_value_reference= true; expr= item; }
+
+  Item_old_field(THD *thd, Field *field= nullptr, Item *item=nullptr)
+    : Item_field(thd, field)
+  { is_old_value_reference= true; expr= item; }
+
+  bool send(Protocol *protocol, st_value *buffer) override;
+  Type type() const override { return FIELD_OLD_ITEM; }
+  void make_send_field(THD *thd, Send_field *tmp_field) override;
+  const Type_handler *type_handler() const override
+  {
+    const Type_handler *handler= field ? field->type_handler() : expr->type_handler();
+    return handler->type_handler_for_item_field();
+  }
+  table_map used_tables() const override
+  {
+    return (expr ? expr->used_tables() :
+                    Item_field::used_tables());
+  }
+  bool with_rownum_func() const override
+  {
+    return (expr ? expr->with_rownum_func() :
+                   Item_field::with_rownum_func());
+  }
+  bool walk(Item_processor processor, void *arg,
+                    item_walk_flags flags) override
+  {
+    return (expr ? expr->walk(processor, arg, flags) :
+                   Item_field::walk(processor, arg, flags));
+  }
+  void set_name(THD *thd, const char *str,
+                size_t length, CHARSET_INFO *cs) override
+  {
+     return (expr ? expr->set_name(thd, str, length, cs) :
+                    Item_field::set_name(thd, str, length, cs));
+  }
+  void set_name(THD *thd, const LEX_CSTRING &str,
+                CHARSET_INFO *cs=
+                     Lex_ident_column::charset_info()) override
+  {
+    return expr ? expr->set_name(thd, str.str, str.length, cs) :
+                  Item_field::set_name(thd, str.str, str.length, cs);
+  }
+  void set_name(THD *thd, String *str) override
+  {
+    return (expr ? expr->set_name(thd, str->ptr(),
+                                  str->length(), str->charset()) :
+           Item_field::set_name(thd, str->ptr(),
+                                str->length(), str->charset()));
+  }
+
+  Item *expr;
+
+private:
+  uchar *saved_row_ref;
+protected:
+  ITEM_SHALLOW_COPY(Item_old_field)
+};
 
 /**
   Item_field for the ROW data type
@@ -3917,8 +4263,18 @@ public:
   const Type_handler *type_handler() const override
   { return &type_handler_row; }
   uint cols() const override { return arg_count; }
-  Item* element_index(uint i) override { return arg_count ? args[i] : this; }
-  Item** addr(uint i) override { return arg_count ? args + i : NULL; }
+  Item* element_index(uint i) override
+  {
+    DBUG_ASSERT(arg_count);
+    DBUG_ASSERT(i < arg_count);
+    return args[i];
+  }
+  Item** addr(uint i) override
+  {
+    DBUG_ASSERT(arg_count);
+    DBUG_ASSERT(i < arg_count);
+    return &args[i];
+  }
   bool check_cols(uint c) override
   {
     if (cols() != c)
@@ -3928,51 +4284,12 @@ public:
     }
     return false;
   }
-  bool row_create_items(THD *thd, List<Spvar_definition> *list);
+  virtual bool resolve_spvar_cursor_rowtype(THD *thd, const sp_cursor &cursor)
+                                                                     override;
 
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_field_row>(thd, this); }
-};
-
-
-/*
-  @brief 
-    Item_temptable_field is the same as Item_field, except that print() 
-    continues to work even if the table has been dropped.
-
-  @detail
-
-    We need this item for "ANALYZE statement" feature. Query execution has 
-    these steps:
-
-      1. Run the query.
-      2. Cleanup starts. Temporary tables are destroyed
-      3. print "ANALYZE statement" output, if needed
-      4. Call close_thread_table() for regular tables.
-
-    Step #4 is done after step #3, so "ANALYZE stmt" has no problem printing
-    Item_field objects that refer to regular tables.
-
-    However, Step #3 is done after Step #2. Attempt to print Item_field objects
-    that refer to temporary tables will cause access to freed memory. 
-    
-    To resolve this, we use Item_temptable_field to refer to items in temporary
-    (work) tables.
-*/
-
-class Item_temptable_field :public Item_field
-{
-public:
-  Item_temptable_field(THD *thd, Name_resolution_context *context_arg, Field *field)
-   : Item_field(thd, context_arg, field) {}
-
-  Item_temptable_field(THD *thd, Field *field)
-   : Item_field(thd, field) {}
-
-  Item_temptable_field(THD *thd, Item_field *item) : Item_field(thd, item) {};
-
-  void print(String *str, enum_query_type query_type) override;
 };
 
 
@@ -3987,7 +4304,7 @@ public:
     max_length= 0;
     name.str= name_par ? name_par : "NULL";
     name.length= strlen(name.str);
-    collation.set(cs, DERIVATION_IGNORABLE, MY_REPERTOIRE_ASCII);
+    collation.set(cs, DERIVATION_IGNORABLE, MY_REPERTOIRE_NONE);
   }
   Type type() const override { return NULL_ITEM; }
   bool vcol_assignment_allowed_value() const override { return true; }
@@ -4027,6 +4344,29 @@ protected:
   { return shallow_copy_with_checks(thd); }
 };
 
+
+/*
+  A pseudo-Item to parse Oracle style outer join operator:
+    WHERE t1.a = t2.b (+);
+*/
+class Item_join_operator_plus: public Item_null
+{
+public:
+  using Item_null::Item_null;
+  /*
+    Need to override as least one method to have an unique vtable,
+    to make dynamic_cast work.
+  */
+  void print(String *str, enum_query_type) override
+  {
+    str->append("(+)"_LEX_CSTRING);
+  }
+  static List<Item> *make_as_item_list(THD *thd);
+protected:
+  ITEM_SHALLOW_COPY(Item_join_operator_plus)
+};
+
+
 class Item_null_result :public Item_null
 {
 public:
@@ -4054,6 +4394,8 @@ public:
   {
     return mark_unsupported_function(full_name(), arg, VCOL_IMPOSSIBLE);
   }
+protected:
+  ITEM_SHALLOW_COPY(Item_null_result)
 };
 
 /*
@@ -4083,10 +4425,10 @@ public:
      - Item_param::set_from_item(), for EXECUTE and EXECUTE IMMEDIATE.
 */
 
-class Item_param :public Item_basic_value,
-                  private Settable_routine_parameter,
-                  public Rewritable_query_parameter,
-                  private Type_handler_hybrid_field_type
+class Item_param final :public Item_basic_value,
+                        private Settable_routine_parameter,
+                        public Rewritable_query_parameter,
+                        private Type_handler_hybrid_field_type
 {
   /*
     NO_VALUE is a special value meaning that the parameter has not been
@@ -4179,6 +4521,11 @@ class Item_param :public Item_basic_value,
   };
 
   bool m_empty_string_is_null;
+  /*
+    The value is changed during the execution (optimized array binding),
+    so the parameter is not a constant
+  */
+  bool m_changing_value;
 
   class PValue_simple
   {
@@ -4235,6 +4582,7 @@ class Item_param :public Item_basic_value,
   const String *value_query_val_str(THD *thd, String* str) const;
   Item *value_clone_item(THD *thd) const;
   bool is_evaluable_expression() const override;
+  bool check_assignability_to(const Field *field, bool ignore) const override;
   bool can_return_value() const;
 
 public:
@@ -4263,11 +4611,31 @@ public:
 
   Item_param(THD *thd, const LEX_CSTRING *name_arg,
              uint pos_in_query_arg, uint len_in_query_arg);
+  Item_param(THD *thd, const Item_param &item);
 
   void cleanup() override
   {
     m_default_field= NULL;
     Item::cleanup();
+  }
+
+  Type_ref_null val_ref_from_int() const
+  {
+    // Item_param uses value.integer as a storage for not-NULL references
+    const longlong *addr;
+    if (has_no_value() || !(addr= const_ptr_longlong()))
+      return Type_ref_null();
+    return Type_ref_null((ulonglong) *addr);
+  }
+
+  Type_ref_null val_ref(THD *thd) override
+  {
+    return type_handler()->Item_param_val_ref(thd, this);
+  }
+
+  void expr_event_handler(THD *thd, expr_event_t event) override
+  {
+    type_handler()->Item_param_expr_event_handler(thd, this, event);
   }
 
   Type type() const override
@@ -4350,7 +4718,32 @@ public:
 
   void set_default(bool set_type_handler_null);
   void set_ignore(bool set_type_handler_null);
-  void set_null();
+  void set_null(const DTCollation &c);
+  void set_null_string(const DTCollation &c)
+  {
+    /*
+      We need to distinguish explicit NULL (marked by DERIVATION_IGNORABLE)
+      from other item types:
+
+      - These statements should give an error, because
+        the character set of the bound parameter is not known:
+          EXECUTE IMMEDIATE "SELECT ? COLLATE utf8mb4_bin" USING NULL;
+          EXECUTE IMMEDIATE "SELECT ? COLLATE utf8mb4_bin" USING CONCAT(NULL);
+
+      - These statements should return a good result, because
+        the character set of the bound parameter is known:
+          EXECUTE IMMEDIATE "SELECT ? COLLATE utf8mb4_bin"
+                      USING CONVERT(NULL USING utf8mb4);
+          EXECUTE IMMEDIATE "SELECT ? COLLATE utf8mb4_bin"
+                      USING CAST(NULL AS CHAR CHARACTER SET utf8mb4);
+    */
+    set_null(DTCollation(c.collation, MY_MAX(c.derivation,
+                                             DERIVATION_COERCIBLE)));
+  }
+  void set_null()
+  {
+    set_null(DTCollation(&my_charset_bin, DERIVATION_IGNORABLE));
+  }
   void set_int(longlong i, uint32 max_length_arg);
   void set_double(double i);
   void set_decimal(const char *str, ulong length);
@@ -4407,6 +4800,19 @@ public:
     return h->Item_param_set_from_value(thd, this, attr, val);
   }
 
+  /*
+    Set "this" from st_value.
+    @param thd                    - the current THD
+    @param value                  - the st_value instance to set from
+    @param th                     - the type handler of the "value"
+    @param attr                   - the attributes of "value", i.e.
+                                    of the Item who earlier initialized "value"
+                                    by using the method save_in_value().
+  */
+  bool set_from_value(THD *thd, const st_value &value,
+                      const Type_handler *th,
+                      const Type_all_attributes &attrs);
+
   bool set_limit_clause_param(longlong nr)
   {
     value.set_handler(&type_handler_slonglong);
@@ -4421,15 +4827,18 @@ public:
     If value for parameter was not set we treat it as non-const
     so no one will use parameters value in fix_fields still
     parameter is constant during execution.
+    During optimized array binding execution the value changes for every
+    set of parameters, so it is not constant either.
   */
   bool const_item() const override
   {
-    return state != NO_VALUE;
+    return state != NO_VALUE && !m_changing_value;
   }
   table_map used_tables() const override
   {
-    return state != NO_VALUE ? (table_map)0 : PARAM_TABLE_BIT;
+    return const_item() ? (table_map)0 : PARAM_TABLE_BIT;
   }
+  void set_changing_value(bool changing);
   void print(String *str, enum_query_type query_type) override;
   bool is_null() override
   { DBUG_ASSERT(state != NO_VALUE); return state == NULL_VALUE; }
@@ -4513,8 +4922,9 @@ private:
   Field *m_default_field;
 
 protected:
-  Item *shallow_copy(THD *thd) const override { return nullptr; }
-  Item *deep_copy(THD *thd) const override { return nullptr; }
+  Item *shallow_copy(THD *thd) const override;
+  Item *deep_copy(THD *thd) const override
+  { return shallow_copy_with_checks(thd); }
 };
 
 
@@ -4555,7 +4965,10 @@ public:
   const Type_handler *type_handler() const override
   { return type_handler_long_or_longlong(); }
   Field *create_field_for_create_select(MEM_ROOT *root, TABLE *table) override
-  { return tmp_table_field_from_field_type(root, table); }
+  {
+    const Tmp_field_param param(false, false, false, false, false, false);
+    return tmp_table_field_from_field_type(root, table, &param);
+  }
   const longlong *const_ptr_longlong() const override { return &value; }
   bool val_bool() override { return value != 0; }
   longlong val_int() override
@@ -4592,10 +5005,10 @@ class Item_bool :public Item_int
 {
 public:
   Item_bool(THD *thd, const char *str_arg, longlong i):
-    Item_int(thd, str_arg, i, 1) {}
-  Item_bool(THD *thd, bool i) :Item_int(thd, (longlong) i, 1) { }
+    Item_int(thd, str_arg, i, 5) {}
+  Item_bool(THD *thd, bool i) :Item_int(thd, (longlong) i, 5) { }
   Item_bool(const char *str_arg, longlong i):
-    Item_int(str_arg, i, 1) {}
+    Item_int(str_arg, i, 5) {}
   bool is_bool_literal() const override { return true; }
   Item *neg_transformer(THD *thd) override;
   const Type_handler *type_handler() const override
@@ -4624,15 +5037,20 @@ public:
   Item_bool_static(const char *str_arg, longlong i):
     Item_bool(str_arg, i) {};
 
+  /* Don't mark static items as top level item */
+  virtual void top_level_item() override {}
   void set_join_tab_idx(uint8 join_tab_idx_arg) override
   { DBUG_ASSERT(0); }
+
+  void cleanup() override {}
 
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_bool_static>(thd, this); }
 };
 
-extern const Item_bool_static Item_false, Item_true;
+/* The following variables are stored in a read only segment */
+extern Item_bool_static *Item_false, *Item_true;
 
 class Item_uint :public Item_int
 {
@@ -4658,15 +5076,26 @@ protected:
   MYSQL_TIME ltime;
 public:
   Item_datetime(THD *thd): Item_int(thd, 0) { unsigned_flag=0; }
+  Item_datetime(THD *thd, const Datetime &dt, decimal_digits_t dec)
+   :Item_int(thd, 0),
+    ltime(*dt.get_mysql_time())
+  {
+    unsigned_flag= 0;
+    decimals= dec;
+  }
   int save_in_field(Field *field, bool no_conversions) override;
   longlong val_int() override;
   double val_real() override { return (double)val_int(); }
-  void set(longlong packed, enum_mysql_timestamp_type ts_type);
+  void set(const MYSQL_TIME *datetime) { ltime= *datetime; }
+  void set_from_packed(longlong packed, enum_mysql_timestamp_type ts_type);
   bool get_date(THD *thd, MYSQL_TIME *to, date_mode_t fuzzydate) override
   {
     *to= ltime;
     return false;
   }
+  void print(String *str, enum_query_type query_type) override;
+protected:
+  ITEM_SHALLOW_COPY(Item_datetime)
 };
 
 
@@ -4776,15 +5205,15 @@ protected:
 
 class Item_static_float_func :public Item_float
 {
-  const char *func_name;
+  const Lex_ident_routine func_name;
 public:
-  Item_static_float_func(THD *thd, const char *str, double val_arg,
+  Item_static_float_func(THD *thd, const Lex_ident_routine &str, double val_arg,
                          uint decimal_par, uint length):
     Item_float(thd, NullS, val_arg, decimal_par, length), func_name(str)
   {}
   void print(String *str, enum_query_type) override
   {
-    str->append(func_name, strlen(func_name));
+    str->append(func_name);
   }
   Item *safe_charset_converter(THD *thd, CHARSET_INFO *tocs) override
   {
@@ -4817,7 +5246,7 @@ protected:
   {
     collation.set(cs, dv);
     max_length= 0;
-    set_name(thd, NULL, 0, system_charset_info);
+    set_name(thd, NULL, 0, Lex_ident_column::charset_info());
     decimals= NOT_FIXED_DEC;
   }
 public:
@@ -4825,7 +5254,7 @@ public:
    :Item_literal(thd)
   {
     collation.set(csi, DERIVATION_COERCIBLE);
-    set_name(thd, NULL, 0, system_charset_info);
+    set_name(thd, NULL, 0, Lex_ident_column::charset_info());
     decimals= NOT_FIXED_DEC;
     str_value.copy(str_arg, length_arg, csi);
     max_length= str_value.numchars() * csi->mbmaxlen;
@@ -4890,7 +5319,7 @@ public:
   }
   int save_in_field(Field *field, bool no_conversions) override;
   const Type_handler *type_handler() const override
-  { return &type_handler_varchar; }
+  { return  Type_handler::string_type_handler(max_length); }
   Item *clone_constant(THD *thd) const override;
   Item *safe_charset_converter(THD *thd, CHARSET_INFO *tocs) override
   {
@@ -4968,10 +5397,10 @@ class Item_string_sys :public Item_string
 {
 public:
   Item_string_sys(THD *thd, const char *str, uint length):
-    Item_string(thd, str, length, system_charset_info)
+    Item_string(thd, str, length, system_charset_info_for_i_s)
   { }
   Item_string_sys(THD *thd, const char *str):
-    Item_string(thd, str, (uint) strlen(str), system_charset_info)
+    Item_string(thd, str, (uint) strlen(str), system_charset_info_for_i_s)
   { }
 
 protected:
@@ -5000,14 +5429,14 @@ protected:
 
 class Item_static_string_func :public Item_string
 {
-  const LEX_CSTRING func_name;
+  const Lex_ident_routine func_name;
 public:
-  Item_static_string_func(THD *thd, const LEX_CSTRING &name_par,
+  Item_static_string_func(THD *thd, const Lex_ident_routine &name_par,
                           const LEX_CSTRING &str, CHARSET_INFO *cs,
                           Derivation dv= DERIVATION_COERCIBLE):
     Item_string(thd, LEX_CSTRING({NullS,0}), str, cs, dv), func_name(name_par)
   {}
-  Item_static_string_func(THD *thd, const LEX_CSTRING &name_par,
+  Item_static_string_func(THD *thd, const Lex_ident_routine &name_par,
                           const String *str,
                           CHARSET_INFO *tocs, uint *conv_errors,
                           Derivation dv, my_repertoire_t repertoire):
@@ -5016,7 +5445,7 @@ public:
   {}
   Item *safe_charset_converter(THD *thd, CHARSET_INFO *tocs) override
   {
-    return const_charset_converter(thd, tocs, true, func_name.str);
+    return const_charset_converter(thd, tocs, true, func_name);
   }
 
   void print(String *str, enum_query_type) override
@@ -5061,8 +5490,8 @@ protected:
 
 /**
   Item_empty_string -- is a utility class to put an item into List<Item>
-  which is then used in protocol.send_result_set_metadata() when sending SHOW output to
-  the client.
+  which is then used in protocol.send_result_set_metadata() when sending SHOW
+  output to the client.
 */
 
 class Item_empty_string :public Item_partition_func_safe_string
@@ -5078,6 +5507,8 @@ public:
                                     length * cs->mbmaxlen, cs)
   { }
   void make_send_field(THD *thd, Send_field *field) override;
+protected:
+  ITEM_SHALLOW_COPY(Item_empty_string)
 };
 
 
@@ -5097,6 +5528,8 @@ public:
       Type_handler::get_handler_by_field_type(int_field_type);
     return unsigned_flag ? h->type_handler_unsigned() : h;
   }
+protected:
+  ITEM_SHALLOW_COPY(Item_return_int)
 };
 
 
@@ -5145,7 +5578,6 @@ public:
     Item_hex_constant(thd, str, str_length) {}
   const Type_handler *type_handler() const override
   { return &type_handler_hex_hybrid; }
-  decimal_digits_t decimal_precision() const override;
   bool val_bool() override
   {
     return longlong_from_hex_hybrid(str_value.ptr(), str_value.length()) != 0;
@@ -5246,9 +5678,23 @@ class Item_timestamp_literal: public Item_literal
 public:
   Item_timestamp_literal(THD *thd)
    :Item_literal(thd)
-  { }
+  {
+    collation= DTCollation_numeric();
+  }
+  Item_timestamp_literal(THD *thd,
+                         const Timestamp_or_zero_datetime &value,
+                         decimal_digits_t dec)
+   :Item_literal(thd),
+    m_value(value)
+  {
+    DBUG_ASSERT(value.is_zero_datetime() ||
+                !value.to_timestamp().fraction_remainder(dec));
+    collation= DTCollation_numeric();
+    decimals= dec;
+  }
   const Type_handler *type_handler() const override
   { return &type_handler_timestamp2; }
+  void print(String *str, enum_query_type query_type) override;
   int save_in_field(Field *field, bool) override
   {
     Timestamp_or_zero_datetime_native native(m_value, decimals);
@@ -5284,6 +5730,10 @@ public:
   bool val_native(THD *thd, Native *to) override
   {
     return m_value.to_native(to, decimals);
+  }
+  const Timestamp_or_zero_datetime &value() const
+  {
+    return m_value;
   }
   void set_value(const Timestamp_or_zero_datetime &value)
   {
@@ -5477,6 +5927,17 @@ public:
     set_maybe_null(cached_time.check_date(TIME_NO_ZERO_DATE |
                                           TIME_NO_ZERO_IN_DATE));
   }
+  Item_datetime_literal(THD *thd, const char *name_arg,
+                        decimal_digits_t dec_arg):
+    Item_temporal_literal(thd, dec_arg),
+    cached_time(Datetime::zero())
+  {
+    max_length= MAX_DATETIME_WIDTH + (decimals ? decimals + 1 : 0);
+    set_maybe_null(true);
+    // Set the name (see also a similar code in Item_int):
+    name.str= name_arg;
+    name.length= strlen(name.str);
+  }
   const Type_handler *type_handler() const override
   { return &type_handler_datetime2; }
   void print(String *str, enum_query_type query_type) override;
@@ -5666,6 +6127,8 @@ class Item_func_or_sum: public Item_result_field,
                         public Used_tables_and_const_cache
 {
 protected:
+  bool check_fsp_or_error() const;
+
   bool agg_arg_charsets(DTCollation &c, Item **items, uint nitems,
                         uint flags, int item_sep)
   {
@@ -5777,11 +6240,18 @@ public:
     Used_tables_and_const_cache(item) { }
   Item_func_or_sum(THD *thd, List<Item> &list):
     Item_result_field(thd), Item_args(thd, list) { }
-  bool walk(Item_processor processor, bool walk_subquery, void *arg) override
+  bool walk(Item_processor processor, void *arg, item_walk_flags flags) override
   {
-    if (walk_args(processor, walk_subquery, arg))
+    if (walk_args(processor, arg, flags))
       return true;
     return (this->*processor)(arg);
+  }
+  bool add_maybe_null_after_ora_join_processor(void *arg) override
+  {
+    // see Item::add_maybe_null_after_ora_join_processor
+    if (!maybe_null() && is_any_arg_maybe_null())
+      set_maybe_null();
+    return 0;
   }
   /*
     Built-in schema, e.g. mariadb_schema, oracle_schema, maxdb_schema
@@ -5796,7 +6266,7 @@ public:
     item to the debug log. The second use of this method is as
     a helper function of print() and error messages, where it is
     applicable. To suit both goals it should return a meaningful,
-    distinguishable and sintactically correct string. This method
+    distinguishable and syntactically correct string. This method
     should not be used for runtime type identification, use enum
     {Sum}Functype and Item_func::functype()/Item_sum::sum_func()
     instead.
@@ -5811,7 +6281,7 @@ public:
   inline const char *func_name() const
   { return (char*) func_name_cstring().str; }
   virtual LEX_CSTRING func_name_cstring() const= 0;
-  virtual bool fix_length_and_dec()= 0;
+  virtual bool fix_length_and_dec(THD *thd)= 0;
   bool const_item() const override { return const_item_cache; }
   table_map used_tables() const override { return used_tables_cache; }
   Item* deep_copy(THD *thd) const override;
@@ -5843,10 +6313,22 @@ public:
      The result field of the stored function.
   */
   Field *sp_result_field;
+  Item_args sp_result_field_items;
+
   Item_sp(THD *thd, Name_resolution_context *context_arg, sp_name *name_arg);
   Item_sp(THD *thd, Item_sp *item);
+  virtual ~Item_sp()
+  {
+    delete sp_result_field;
+    sp_result_field= NULL;
+  }
+  virtual bool is_in_ps_safe_context() const
+  {
+    return false;
+  }
   LEX_CSTRING func_name_cstring(THD *thd, bool is_package_function) const;
   void cleanup();
+  void free_call_ctx();
   bool sp_check_access(THD *thd);
   bool execute(THD *thd, bool *null_value, Item **args, uint arg_count);
   bool execute_impl(THD *thd, Item **args, uint arg_count);
@@ -5903,10 +6385,10 @@ public:
   enum Type type() const override	{ return REF_ITEM; }
   enum Type real_type() const override
   { return ref ? (*ref)->type() : REF_ITEM; }
-  bool eq(const Item *item, bool binary_cmp) const override
+  bool eq(const Item *item, const Eq_config &config) const override
   {
     const Item *it= item->real_item();
-    return ref && (*ref)->eq(it, binary_cmp);
+    return ref && (*ref)->eq(it, config);
   }
   void save_val(Field *to) override;
   void save_result(Field *to) override;
@@ -5990,15 +6472,22 @@ public:
   {
     return const_cast<Item_ref*>(this)->Item_ref::real_item();
   }
-  const TYPELIB *get_typelib() const override
+  const Type_extra_attributes type_extra_attributes() const override
   {
-    return ref ? (*ref)->get_typelib() : NULL;
+    return ref ? (*ref)->type_extra_attributes() : Type_extra_attributes();
+  }
+  key_map part_of_sortkey() const override
+  {
+    return ref ? (*ref)->part_of_sortkey() : Item::part_of_sortkey();
   }
 
-  bool walk(Item_processor processor, bool walk_subquery, void *arg) override
+  bool walk(Item_processor processor, void *arg,
+            item_walk_flags flags) override
   {
+    if (flags & WALK_NO_REF)
+      return  (this->*processor)(arg);
     if (ref && *ref)
-      return (*ref)->walk(processor, walk_subquery, arg) ||
+      return (*ref)->walk(processor, arg, flags) ||
              (this->*processor)(arg); 
     else
       return FALSE;
@@ -6095,6 +6584,13 @@ public:
         ((Item_field *) item)->field && item->const_item())
       return 0;
     return cleanup_processor(arg);
+  }
+  bool ora_join_processor(void *arg) override;
+  bool add_maybe_null_after_ora_join_processor(void *arg) override
+  {
+    if ((*ref)->maybe_null())
+      set_maybe_null();
+    return 0;
   }
   Item *field_transformer_for_having_pushdown(THD *thd, uchar *arg) override
   { return (*ref)->field_transformer_for_having_pushdown(thd, arg); }
@@ -6258,10 +6754,10 @@ public:
   { return orig_item->full_name_cstring(); }
   void make_send_field(THD *thd, Send_field *field) override
   { orig_item->make_send_field(thd, field); }
-  bool eq(const Item *item, bool binary_cmp) const override
+  bool eq(const Item *item, const Eq_config &config) const override
   {
     const Item *it= item->real_item();
-    return orig_item->eq(it, binary_cmp);
+    return orig_item->eq(it, config);
   }
   void fix_after_pullout(st_select_lex *new_parent, Item **refptr, bool merge)
     override
@@ -6280,9 +6776,10 @@ public:
   bool const_item() const override { return orig_item->const_item(); }
   table_map not_null_tables() const override
   { return orig_item->not_null_tables(); }
-  bool walk(Item_processor processor, bool walk_subquery, void *arg) override
+  bool walk(Item_processor processor, void *arg,
+            item_walk_flags flags) override
   {
-    return orig_item->walk(processor, walk_subquery, arg) ||
+    return orig_item->walk(processor, arg, flags) ||
       (this->*processor)(arg);
   }
   bool enumerate_field_refs_processor(void *arg) override
@@ -6319,8 +6816,14 @@ public:
   }
 protected:
   Item *shallow_copy(THD *thd) const override
-  { return get_item_copy<Item_cache_wrapper>(thd, this); }
+  { return NULL; /* Not supported */ }
   Item *deep_copy(THD *) const override { return nullptr; }
+  bool add_maybe_null_after_ora_join_processor(void *arg) override
+  {
+    if (orig_item->maybe_null())
+      set_maybe_null();
+    return 0;
+  }
 };
 
 
@@ -6371,7 +6874,7 @@ public:
   }
 
   bool fix_fields(THD *, Item **) override;
-  bool eq(const Item *item, bool binary_cmp) const override;
+  bool eq(const Item *item, const Eq_config &config) const override;
   Item *get_tmp_table_item(THD *thd) override
   {
     if (const_item())
@@ -6394,9 +6897,12 @@ public:
     return (*ref)->const_item() && (null_ref_table == NO_NULL_TABLE);
   }
   TABLE *get_null_ref_table() const { return null_ref_table; }
-  bool walk(Item_processor processor, bool walk_subquery, void *arg) override
+  bool walk(Item_processor processor, void *arg,
+            item_walk_flags flags) override
   {
-    return (*ref)->walk(processor, walk_subquery, arg) ||
+    if (flags & WALK_NO_REF)
+      return (this->*processor)(arg);
+    return (*ref)->walk(processor, arg, flags) ||
            (this->*processor)(arg);
   }
   bool view_used_tables_processor(void *arg) override
@@ -6406,6 +6912,7 @@ public:
       view_arg->view_used_tables|= (*ref)->used_tables();
     return 0;
   }
+  bool ora_join_processor(void *arg) override;
   bool excl_dep_on_table(table_map tab_map) override;
   bool excl_dep_on_grouping_fields(st_select_lex *sel) override;
   bool excl_dep_on_in_subq_left_part(Item_in_subselect *subq_pred) override;
@@ -6538,6 +7045,21 @@ protected:
 public:
   Item *field_transformer_for_having_pushdown(THD *, uchar *) override
   { return this; }
+  /*
+    Do the same thing as Item_field: if we were referring to a local view,
+    now we refer to somewhere outside of our SELECT.
+  */
+  bool set_fields_as_dependent_processor(void *arg) override
+  {
+    if (!(used_tables() & OUTER_REF_TABLE_BIT))
+    {
+      depended_from= (st_select_lex *) arg;
+      item_equal= NULL;
+    }
+    return 0;
+  }
+  void print(String *str, enum_query_type query_type) override;
+  bool add_maybe_null_after_ora_join_processor(void *arg) override;
 };
 
 
@@ -6565,7 +7087,7 @@ public:
   bool found_in_select_list;
   bool found_in_group_by;
   Item_outer_ref(THD *thd, Name_resolution_context *context_arg,
-                 Item_field *outer_field_arg):
+                 Item_ident *outer_field_arg):
     Item_direct_ref(thd, context_arg, 0, outer_field_arg->table_name,
                     outer_field_arg->field_name),
     outer_ref(outer_field_arg), in_sum_func(0),
@@ -6789,9 +7311,10 @@ public:
   double val_real() override = 0;
   longlong val_int() override = 0;
   int save_in_field(Field *field, bool no_conversions) override = 0;
-  bool walk(Item_processor processor, bool walk_subquery, void *args) override
+  bool walk(Item_processor processor, void *args,
+            item_walk_flags flags) override
   {
-    return (item->walk(processor, walk_subquery, args)) ||
+    return (item->walk(processor, args, flags)) ||
       (this->*processor)(args);
   }
 };
@@ -6820,6 +7343,64 @@ public:
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_copy_string>(thd, this); }
+  Item *deep_copy(THD *thd) const override
+  { return shallow_copy_with_checks(thd); }
+};
+
+
+/*
+  Caches a real number as a double, the same representation Item_cache_real
+  uses.  The generic Item_copy_string stores a copied value through its text
+  form, but a FLOAT keeps only FLT_DIG significant digits as text and that is
+  too few to reproduce its 24 bit mantissa.  The value read back then differs
+  from the original, which gave a wrong result when a FLOAT expression was
+  copied through an aggregation temporary table.
+*/
+class Item_copy_real : public Item_copy
+{
+protected:
+  double cached_value;
+public:
+  Item_copy_real(THD *thd, Item *item_arg)
+   :Item_copy(thd, item_arg), cached_value(0) {}
+  double val_real() override;
+  longlong val_int() override;
+  my_decimal *val_decimal(my_decimal *) override;
+  bool get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t fuzzydate) override
+  {
+    DBUG_ASSERT(copied_in);
+    return get_date_from_real(thd, ltime, fuzzydate);
+  }
+  void copy() override;
+  int save_in_field(Field *field, bool no_conversions) override;
+};
+
+
+/*
+  FLOAT and DOUBLE keep the same cached double and differ only in the text
+  conversion, the same split made by Item_cache_float and Item_cache_double.
+*/
+class Item_copy_float : public Item_copy_real
+{
+public:
+  Item_copy_float(THD *thd, Item *item_arg): Item_copy_real(thd, item_arg) {}
+  String *val_str(String *str) override;
+protected:
+  Item *shallow_copy(THD *thd) const override
+  { return get_item_copy<Item_copy_float>(thd, this); }
+  Item *deep_copy(THD *thd) const override
+  { return shallow_copy_with_checks(thd); }
+};
+
+
+class Item_copy_double : public Item_copy_real
+{
+public:
+  Item_copy_double(THD *thd, Item *item_arg): Item_copy_real(thd, item_arg) {}
+  String *val_str(String *str) override;
+protected:
+  Item *shallow_copy(THD *thd) const override
+  { return get_item_copy<Item_copy_double>(thd, this); }
   Item *deep_copy(THD *thd) const override
   { return shallow_copy_with_checks(thd); }
 };
@@ -6856,7 +7437,8 @@ public:
     DBUG_ASSERT(sane());
     if (null_value)
       return set_field_to_null(field);
-    Timestamp_or_zero_datetime_native native(m_value, decimals);
+    decimal_digits_t dec= MY_MIN(decimals, TIME_SECOND_PART_DIGITS);
+    Timestamp_or_zero_datetime_native native(m_value, dec);
     return native.save_in_field(field, decimals);
   }
   longlong val_int() override
@@ -6899,7 +7481,8 @@ public:
   {
     DBUG_ASSERT(copied_in);
     DBUG_ASSERT(sane());
-    return null_value || m_value.to_native(to, decimals);
+    decimal_digits_t dec= MY_MIN(decimals, TIME_SECOND_PART_DIGITS);
+    return null_value || m_value.to_native(to, dec);
   }
 protected:
   Item *shallow_copy(THD *thd) const override
@@ -7035,10 +7618,11 @@ public:
     m_share_field= false;
   }
   Type type() const override { return DEFAULT_VALUE_ITEM; }
-  bool eq(const Item *item, bool binary_cmp) const override;
+  bool eq(const Item *item, const Eq_config &config) const override;
   bool fix_fields(THD *, Item **) override;
   void cleanup() override;
   void print(String *str, enum_query_type query_type) override;
+  bool val_bool() override;
   String *val_str(String *str) override;
   double val_real() override;
   longlong val_int() override;
@@ -7086,9 +7670,10 @@ public:
   bool check_func_default_processor(void *) override { return true; }
   bool update_func_default_processor(void *arg) override;
   bool register_field_in_read_map(void *arg) override;
-  bool walk(Item_processor processor, bool walk_subquery, void *args) override
+  bool walk(Item_processor processor, void *args,
+            item_walk_flags flags) override
   {
-    return (arg && arg->walk(processor, walk_subquery, args)) ||
+    return (arg && arg->walk(processor, args, flags)) ||
       (this->*processor)(args);
   }
   Item *transform(THD *thd, Item_transformer transformer, uchar *args)
@@ -7097,6 +7682,10 @@ public:
   { return NULL; }
   Item *derived_field_transformer_for_where(THD *thd, uchar *arg) override
   { return NULL; }
+  /*
+    Note that grouping_field_transformer_for_where() is not implemented for
+    some reason.
+  */
   Field *create_tmp_field_ex(MEM_ROOT *root, TABLE *table, Tmp_field_src *src,
                              const Tmp_field_param *param) override;
 
@@ -7108,14 +7697,19 @@ public:
 protected:
   Item *shallow_copy(THD *thd) const override
   {
-    Item_default_value *new_item=
-      (Item_default_value *) get_item_copy<Item_default_value>(thd, this);
+    Item_default_value *new_item= get_item_copy<Item_default_value>(thd, this);
     // This is a copy so do not manage the field and should not delete it
     new_item->m_share_field= 1;
     return new_item;
   }
   Item* deep_copy(THD *thd) const override
-  { return shallow_copy_with_checks(thd); }
+  {
+    Item_default_value *copy=
+      (Item_default_value *) shallow_copy_with_checks(thd);
+    if (!copy || (arg && !(copy->arg= arg->deep_copy_with_checks(thd))))
+      return NULL;
+    return copy;
+  }
 private:
   bool tie_field(THD *thd);
 };
@@ -7128,7 +7722,7 @@ public:
   { }
   Type type() const override { return CONTEXTUALLY_TYPED_VALUE_ITEM; }
   bool vcol_assignment_allowed_value() const override { return true; }
-  bool eq(const Item *item, bool binary_cmp) const override { return false; }
+  bool eq(const Item *item, const Eq_config &config) const override { return false; }
   bool is_evaluable_expression() const override { return false; }
   Field *create_tmp_field_ex(MEM_ROOT *,
                              TABLE *, Tmp_field_src *,
@@ -7193,6 +7787,10 @@ public:
   {
     str->append(STRING_WITH_LEN("default"));
   }
+  bool check_assignability_to(const Field *to, bool ignore) const override
+  {
+    return false;
+  }
   int save_in_field(Field *field_arg, bool) override
   {
     return field_arg->save_in_field_default_value(false);
@@ -7211,9 +7809,9 @@ protected:
 
 
 /**
-  This class is used as bulk parameter INGNORE representation.
+  This class is used as bulk parameter IGNORE representation.
 
-  It just do nothing when assigned to a field
+  It just does nothing when assigned to a field
 
   This is a non-standard MariaDB extension.
 */
@@ -7228,6 +7826,10 @@ public:
   void print(String *str, enum_query_type) override
   {
     str->append(STRING_WITH_LEN("ignore"));
+  }
+  bool check_assignability_to(const Field *to, bool ignore) const override
+  {
+    return false;
   }
   int save_in_field(Field *field_arg, bool) override
   {
@@ -7264,7 +7866,7 @@ public:
   Item_insert_value(THD *thd, Name_resolution_context *context_arg, Item *a)
     :Item_field(thd, context_arg),
      arg(a) {}
-  bool eq(const Item *item, bool binary_cmp) const override;
+  bool eq(const Item *item, const Eq_config &config) const override;
   bool fix_fields(THD *, Item **) override;
   void print(String *str, enum_query_type query_type) override;
   int save_in_field(Field *field_arg, bool no_conversions) override
@@ -7280,9 +7882,10 @@ public:
 
   Item_field *field_for_view_update() override { return nullptr; }
 
-  bool walk(Item_processor processor, bool walk_subquery, void *args) override
+  bool walk(Item_processor processor, void *args,
+            item_walk_flags flags) override
   {
-    return arg->walk(processor, walk_subquery, args) ||
+    return arg->walk(processor, args, flags) ||
 	    (this->*processor)(args);
   }
   bool check_partition_func_processor(void *) override { return true; }
@@ -7318,6 +7921,14 @@ private:
 public:
   /* Next in list of all Item_trigger_field's in trigger */
   Item_trigger_field *next_trg_field;
+
+  /**
+    Pointer to the next list of Item_trigger_field objects. This pointer
+    is used to organize an intrusive list of lists of Item_trigger_field
+    objects managed by sp_head.
+  */
+  SQL_I_List<Item_trigger_field> *next_trig_field_list;
+
   /* Pointer to Table_trigger_list object for table of this trigger */
   Table_triggers_list *triggers;
   /* Is this item represents row from NEW or OLD row ? */
@@ -7347,19 +7958,20 @@ private:
   privilege_t want_privilege;
 public:
 
-Item_trigger_field(THD *thd, Name_resolution_context *context_arg,
+  Item_trigger_field(THD *thd, Name_resolution_context *context_arg,
                      row_version_type row_ver_arg,
                      const LEX_CSTRING &field_name_arg,
                      privilege_t priv, const bool ro)
     :Item_field(thd, context_arg, field_name_arg),
-    table_grants(NULL),  next_trg_field(NULL),  triggers(NULL),
+    table_grants(nullptr),  next_trg_field(nullptr),
+    next_trig_field_list(nullptr), triggers(nullptr),
     row_version(row_ver_arg), field_idx(NO_CACHED_FIELD_INDEX),
     read_only (ro),  original_privilege(priv), want_privilege(priv)
   {
   }
   void setup_field(THD *thd, TABLE *table, GRANT_INFO *table_grant_info);
   Type type() const override { return TRIGGER_FIELD_ITEM; }
-  bool eq(const Item *item, bool binary_cmp) const override;
+  bool eq(const Item *item, const Eq_config &config) const override;
   bool fix_fields(THD *, Item **) override;
   void print(String *str, enum_query_type query_type) override;
   table_map used_tables() const override { return (table_map)0L; }
@@ -7377,6 +7989,7 @@ private:
   void set_required_privilege(bool rw) override;
   bool set_value(THD *thd, sp_rcontext *ctx, Item **it) override;
 
+  void check_new_old_qulifiers_comform_with_trg_event(THD *thd);
 public:
   Settable_routine_parameter *get_settable_routine_parameter() override
   {
@@ -7391,6 +8004,40 @@ public:
 public:
   bool unknown_splocal_processor(void *) override { return false; }
   bool check_vcol_func_processor(void *arg) override;
+
+  int save_in_field(Field *to, bool no_conversions) override;
+  double val_real() override;
+  longlong val_int() override;
+  bool val_bool() override;
+  my_decimal *val_decimal(my_decimal *) override;
+  String *val_str(String*) override;
+};
+
+
+/**
+  This item is instantiated in case one of the clauses
+    INSERTING, UPDATING, DELETING
+  encountered in trigger's body. The method val_bool() of this class returns
+  true if currently running DML statement matches the type of DML
+  activity (insert, update, delete) describing by the one of the clauses
+  INSERTING, UPDATING, DELETING
+*/
+
+class Item_trigger_type_of_statement : public Item_int
+{
+public:
+  Item_trigger_type_of_statement(THD *thd,
+                                 active_dml_stmt stmt_type)
+  : Item_int(thd, 0), m_thd{thd}, m_trigger_stmt_type{stmt_type}
+  {}
+
+  bool val_bool() override;
+
+private:
+  THD *m_thd;
+  active_dml_stmt m_trigger_stmt_type;
+protected:
+  ITEM_SHALLOW_COPY(Item_trigger_type_of_statement)
 };
 
 
@@ -7475,6 +8122,12 @@ public:
 
   const Type_handler *type_handler() const override
   { return Type_handler_hybrid_field_type::type_handler(); }
+  const Type_extra_attributes type_extra_attributes() const override
+  {
+    DBUG_ASSERT(fixed());
+    return example ? example->type_extra_attributes() :
+                     Type_extra_attributes();
+  }
   Field *create_tmp_field_ex(MEM_ROOT *root, TABLE *table, Tmp_field_src *src,
                              const Tmp_field_param *param) override
   {
@@ -7490,7 +8143,7 @@ public:
   {
     return cached_field ? cached_field->eq_def (field) : FALSE;
   }
-  bool eq(const Item *item, bool binary_cmp) const override
+  bool eq(const Item *item, const Eq_config &config) const override
   {
     return this == item;
   }
@@ -7554,11 +8207,12 @@ public:
     return example->is_expensive_processor(arg);
   }
   virtual void set_null();
-  bool walk(Item_processor processor, bool walk_subquery, void *arg) override
+  bool walk(Item_processor processor, void *arg,
+            item_walk_flags flags) override
   {
-    if (arg == STOP_PTR)
+    if (flags & WALK_NO_CACHE_PROCESS)
       return FALSE;
-    if (example && example->walk(processor, walk_subquery, arg))
+    if (example && example->walk(processor, arg, flags))
       return TRUE;
     return (this->*processor)(arg);
   }
@@ -7642,6 +8296,9 @@ public:
   }
   Item *deep_copy(THD *thd) const override
   { return shallow_copy_with_checks(thd); }
+protected:
+  Item *shallow_copy(THD *thd) const override
+  { return get_item_copy<Item_cache_year>(thd, this); }
 };
 
 
@@ -8055,15 +8712,17 @@ protected:
   Item_type_holder do not need cleanup() because its time of live limited by
   single SP/PS execution.
 */
-class Item_type_holder: public Item, public Type_handler_hybrid_field_type
+class Item_type_holder: public Item,
+                        public Type_handler_hybrid_field_type,
+                        public Type_extra_attributes
 {
-protected:
-  const TYPELIB *enum_set_typelib;
 public:
   Item_type_holder(THD *thd, Item *item, const Type_handler *handler,
-                   const Type_all_attributes *attr, bool maybe_null_arg)
-   :Item(thd), Type_handler_hybrid_field_type(handler),
-    enum_set_typelib(attr->get_typelib())
+                   const Type_all_attributes *attr,
+                   bool maybe_null_arg)
+   :Item(thd),
+    Type_handler_hybrid_field_type(handler),
+    Type_extra_attributes(attr->type_extra_attributes())
   {
     name= item->name;
     Type_std_attributes::set(*attr);
@@ -8083,7 +8742,14 @@ public:
   }
 
   Type type() const override { return TYPE_HOLDER; }
-  const TYPELIB *get_typelib() const override { return enum_set_typelib; }
+  Type_extra_attributes *type_extra_attributes_addr() override
+  {
+    return this;
+  }
+  const Type_extra_attributes type_extra_attributes() const override
+  {
+    return *this;
+  }
   /*
     When handling a query like this:
       VALUES ('') UNION VALUES( _utf16 0x0020 COLLATE utf16_bin);
@@ -8107,12 +8773,7 @@ public:
   String *val_str(String*) override;
   bool get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t fuzzydate) override;
   Field *create_tmp_field_ex(MEM_ROOT *root, TABLE *table, Tmp_field_src *src,
-                             const Tmp_field_param *param) override
-  {
-    return Item_type_holder::real_type_handler()->
-      make_and_init_table_field(root, &name, Record_addr(maybe_null()),
-                                *this, table);
-  }
+                             const Tmp_field_param *param) override;
 protected:
   Item *shallow_copy(THD *) const override { return nullptr; }
   Item *deep_copy(THD *) const override { return nullptr; }
@@ -8132,6 +8793,9 @@ extern Cached_item *new_Cached_item(THD *thd, Item *item,
 extern Item_result item_cmp_type(Item_result a,Item_result b);
 extern void resolve_const_item(THD *thd, Item **ref, Item *cmp_item);
 extern int stored_field_cmp_to_item(THD *thd, Field *field, Item *item);
+extern int stored_field_cmp_to_item_no_warnings(THD *thd,
+                                                Field *field,
+                                                Item *item);
 
 extern const String my_null_string;
 
@@ -8227,7 +8891,7 @@ public:
 
   The value meaning a not-initialized ESCAPE character must not be equal to
   any valid value, so must be outside of these ranges:
-  - -128..+127, not to conflict with a valid 8bit charcter
+  - -128..+127, not to conflict with a valid 8bit character
   - 0..0x10FFFF, not to conflict with a valid Unicode code point
   The exact value does not matter.
 */
@@ -8242,11 +8906,14 @@ bool fix_escape_item(THD *thd, Item *escape_item, String *tmp_str,
                      bool escape_used_in_parsing, CHARSET_INFO *cmp_cs,
                      int *escape);
 
-inline bool Virtual_column_info::is_equal(const Virtual_column_info* vcol) const
+inline bool Virtual_column_info::is_equal(const Virtual_column_info* vcol,
+                                          bool omit_table_names,
+                                          bool unordered_conditions) const
 {
   return type_handler()  == vcol->type_handler()
-      && stored_in_db == vcol->is_stored()
-      && expr->eq(vcol->expr, true);
+      && is_stored() == vcol->is_stored()
+      && expr->eq(vcol->expr,
+                  {true, omit_table_names, unordered_conditions});
 }
 
 inline void Virtual_column_info::print(String* str)
@@ -8284,10 +8951,10 @@ public:
   { return m_item->full_name_cstring(); }
   void make_send_field(THD *thd, Send_field *field) override
   { m_item->make_send_field(thd, field); }
-  bool eq(const Item *item, bool binary_cmp) const override
+  bool eq(const Item *item, const Eq_config &config) const override
   {
     const Item *it= item->real_item();
-    return m_item->eq(it, binary_cmp);
+    return m_item->eq(it, config);
   }
   void fix_after_pullout(st_select_lex *new_parent, Item **refptr, bool merge) override
   { m_item->fix_after_pullout(new_parent, &m_item, merge); }
@@ -8303,9 +8970,12 @@ public:
   { m_item->update_used_tables(); }
   bool const_item() const override { return m_item->const_item(); }
   table_map not_null_tables() const override { return m_item->not_null_tables(); }
-  bool walk(Item_processor processor, bool walk_subquery, void *arg) override
+  bool walk(Item_processor processor, void *arg,
+            item_walk_flags flags) override
   {
-    return m_item->walk(processor, walk_subquery, arg) ||
+    if (flags & WALK_NO_REF)
+      return (this->*processor)(arg);
+    return m_item->walk(processor, arg, flags) ||
       (this->*processor)(arg);
   }
   bool enumerate_field_refs_processor(void *arg) override
@@ -8397,7 +9067,8 @@ inline void TABLE::mark_virtual_column_deps(Field *field)
 {
   DBUG_ASSERT(field->vcol_info);
   DBUG_ASSERT(field->vcol_info->expr);
-  field->vcol_info->expr->walk(&Item::register_field_in_read_map, 1, 0);
+  field->vcol_info->expr->walk(&Item::register_field_in_read_map,
+                               0, WALK_SUBQUERY);
 }
 
 inline void TABLE::use_all_stored_columns()
@@ -8405,7 +9076,11 @@ inline void TABLE::use_all_stored_columns()
   bitmap_set_all(read_set);
   if (Field **vf= vfield)
     for (; *vf; vf++)
-      bitmap_clear_bit(read_set, (*vf)->field_index);
+    {
+      if (!(*vf)->stored_in_db())
+        bitmap_clear_bit(read_set, (*vf)->field_index);
+    }
+
 }
 
 #endif /* SQL_ITEM_INCLUDED */

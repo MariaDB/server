@@ -59,7 +59,8 @@ Sql_cmd_get_diagnostics::execute(THD *thd)
   /* Bail out early if statement succeeded. */
   if (! rv)
   {
-    thd->get_stmt_da()->set_ok_status(0, 0, NULL);
+    if (!thd->in_bulk_sub_stmt())
+      thd->get_stmt_da()->set_ok_status(0, 0, NULL);
     DBUG_RETURN(false);
   }
 
@@ -81,7 +82,7 @@ Sql_cmd_get_diagnostics::execute(THD *thd)
                              message);
 
   /* Appending might have failed. */
-  if (unlikely(!(rv= thd->is_error())))
+  if (unlikely(!(rv= thd->is_error())) && !thd->in_bulk_sub_stmt())
     thd->get_stmt_da()->set_ok_status(0, 0, NULL);
 
   DBUG_RETURN(rv);
@@ -338,6 +339,8 @@ Condition_information_item::get_value(THD *thd, const Sql_condition *cond)
     str.set_ascii(cond->get_sqlstate(), strlen(cond->get_sqlstate()));
     value= make_utf8_string_item(thd, &str);
     break;
+  case ROW_NUMBER:
+    value= new (thd->mem_root) Item_uint(thd, cond->m_row_number);
   }
 
   DBUG_RETURN(value);

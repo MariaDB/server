@@ -77,16 +77,39 @@ class Opt_trace_start
  public:
   Opt_trace_start(THD *thd_arg): ctx(&thd_arg->opt_trace), traceable(false) {}
 
+  /*
+    Fast path for the common case where optimizer trace is disabled: this
+    inlines at the call site so a non-traced statement pays only a flag load
+    and a predicted-not-taken branch, instead of an out-of-line call with a
+    full prologue/epilogue. The actual context setup lives in init_traceable().
+  */
   void init(THD *thd, TABLE_LIST *tbl,
             enum enum_sql_command sql_command,
             List<set_var_base> *set_vars,
             const char *query,
             size_t query_length,
-            const CHARSET_INFO *query_charset);
+            const CHARSET_INFO *query_charset)
+  {
+    /*
+      traceable was set false by the constructor; assert that invariant
+      instead of re-storing it, so the disabled hot path stays store-free.
+    */
+    DBUG_ASSERT(!traceable);
+    if (unlikely(thd->variables.optimizer_trace & Opt_trace_context::FLAG_ENABLED))
+      init_traceable(thd, tbl, sql_command, set_vars, query, query_length,
+                     query_charset);
+  }
 
   ~Opt_trace_start();
 
  private:
+  void init_traceable(THD *thd, TABLE_LIST *tbl,
+                      enum enum_sql_command sql_command,
+                      List<set_var_base> *set_vars,
+                      const char *query,
+                      size_t query_length,
+                      const CHARSET_INFO *query_charset);
+
   Opt_trace_context *const ctx;
   /*
     True: the query will be traced
@@ -107,10 +130,10 @@ void opt_trace_print_expanded_query(THD *thd, SELECT_LEX *select_lex,
                                     Json_writer_object *trace_object);
 
 void add_table_scan_values_to_trace(THD *thd, JOIN_TAB *tab);
-void trace_plan_prefix(JOIN *join, uint idx, table_map join_tables);
+void trace_plan_prefix(Json_writer_object *jsobj, JOIN *join, uint idx,
+                       table_map join_tables);
 void print_final_join_order(JOIN *join);
-void print_best_access_for_table(THD *thd, POSITION *pos,
-                                 enum join_type type);
+void print_best_access_for_table(THD *thd, POSITION *pos);
 
 void trace_condition(THD * thd, const char *name, const char *transform_type,
                     Item *item, const char *table_name= nullptr);
@@ -202,6 +225,8 @@ void opt_trace_disable_if_no_stored_proc_func_access(THD *thd, sp_head *sp);
    @retval 1 error
 */
 int fill_optimizer_trace_info(THD *thd, TABLE_LIST *tables, Item *);
+
+bool list_has_optimizer_trace_table(const TABLE_LIST *tbl);
 
 #define OPT_TRACE_TRANSFORM(thd, object_level0, object_level1, \
                             select_number, from, to)             \

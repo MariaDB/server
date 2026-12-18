@@ -35,17 +35,11 @@ extern int memcntl(caddr_t, size_t, int, caddr_t, int, int);
 #endif /* __sun__ ... */
 #endif /* HAVE_SOLARIS_LARGE_PAGES */
 
-#if defined(_WIN32)
-static size_t my_large_page_size;
-#define HAVE_LARGE_PAGES
-#elif defined(HAVE_MMAP)
-#define HAVE_LARGE_PAGES
-#endif
 
-#ifdef HAVE_LARGE_PAGES
-static my_bool my_use_large_pages= 0;
-#else
-#define my_use_large_pages 0
+READ_ONLY_SYSVAR myf my_large_pages_flag;
+
+#ifdef _WIN32
+static size_t my_large_page_size;
 #endif
 
 #if defined(HAVE_GETPAGESIZES) || defined(__linux__)
@@ -172,7 +166,7 @@ static void my_get_large_page_sizes(size_t sizes[])
   @retval  a large page size that is valid on this system or 0 if no large page
            size possible.
 */
-#if defined(HAVE_MMAP) && !defined(_WIN32)
+#ifndef _WIN32
 static size_t my_next_large_page_size(size_t sz, int *start)
 {
   DBUG_ENTER("my_next_large_page_size");
@@ -188,31 +182,31 @@ static size_t my_next_large_page_size(size_t sz, int *start)
   }
   DBUG_RETURN(0);
 }
-#endif /* defined(MMAP) || !defined(_WIN32) */
+#endif
 
 
-int my_init_large_pages(my_bool super_large_pages)
+int my_init_large_pages(void)
 {
 #ifdef _WIN32
-  if (!my_obtain_privilege(SE_LOCK_MEMORY_NAME))
-  {
+  my_large_pages_flag= my_obtain_privilege(SE_LOCK_MEMORY_NAME)
+    ? MY_TRY_LARGE_PAGES : 0;
+  if (!my_large_pages_flag)
     my_printf_error(EE_PERM_LOCK_MEMORY,
                     "Lock Pages in memory access rights required for use with"
-                    " large-pages, see https://mariadb.com/kb/en/library/"
-                    "mariadb-memory-allocation/#huge-pages", MYF(MY_WME));
-  }
+                    " large-pages, see "
+		    "https://mariadb.com/docs/server/ha-and-performance/mariadb-memory-allocation#huge-pages"
+                    , MYF(MY_WME));
   my_large_page_size= GetLargePageMinimum();
 #endif
 
-  my_use_large_pages= 1;
   my_get_large_page_sizes(my_large_page_sizes);
-
-#ifndef HAVE_LARGE_PAGES
-  my_printf_error(EE_OUTOFMEMORY, "No large page support on this platform",
-                  MYF(MY_WME));
+#ifndef _WIN32
+  /* my_large_pages_flag is 0 unless a usable large page size exists. */
+  my_large_pages_flag= my_large_page_sizes[0] ? MY_TRY_LARGE_PAGES : 0;
 #endif
 
 #ifdef HAVE_SOLARIS_LARGE_PAGES
+  extern my_bool opt_super_large_pages;
   /*
     tell the kernel that we want to use 4/256MB page for heap storage
     and also for the stack. We use 4 MByte as default and if the
@@ -222,9 +216,15 @@ int my_init_large_pages(my_bool super_large_pages)
     measured in a number of GBytes.
     We use as big pages as possible which isn't bigger than the above
     desired page sizes.
+
+    Note: This refers to some implementations of the SPARC ISA,
+    where the supported page sizes are
+    8KiB, 64KiB, 512KiB, 4MiB, 32MiB, 256MiB, 2GiB, and 16GiB.
+    On implementations of the AMD64 ISA, the available page sizes
+    should be 4KiB, 2MiB, and 1GiB.
   */
   int nelem= 0;
-  size_t max_desired_page_size= (super_large_pages ? 256 : 4) * 1024 * 1024;
+  size_t max_desired_page_size= opt_super_large_pages ? 256 << 20 : 4 << 20;
   size_t max_page_size= my_next_large_page_size(max_desired_page_size, &nelem);
 
   if (max_page_size > 0)
@@ -251,6 +251,28 @@ int my_init_large_pages(my_bool super_large_pages)
 }
 
 
+/**
+   Large page size helper.
+   This rounds down, if needed, the size parameter to the largest
+   multiple of an available large page size on the system.
+*/
+void my_large_page_truncate(size_t *size)
+{
+  if (my_large_pages_flag)
+  {
+    size_t large_page_size= 0;
+#ifdef _WIN32
+    large_page_size= my_large_page_size;
+#elif defined(HAVE_MMAP)
+    int page_i= 0;
+    large_page_size= my_next_large_page_size(*size, &page_i);
+#endif
+    if (large_page_size > 0)
+      *size-= *size % large_page_size;
+  }
+}
+
+
 #if defined(HAVE_MMAP) && !defined(_WIN32)
 /* Solaris for example has only MAP_ANON, FreeBSD has MAP_ANONYMOUS and
 MAP_ANON but MAP_ANONYMOUS is marked "for compatibility" */
@@ -260,6 +282,9 @@ MAP_ANON but MAP_ANONYMOUS is marked "for compatibility" */
 #define OS_MAP_ANON     MAP_ANON
 #else
 #error unsupported mmap - no MAP_ANON{YMOUS}
+#endif
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
 #endif
 #endif /* HAVE_MMAP && !_WIN32 */
 
@@ -272,13 +297,21 @@ MAP_ANON but MAP_ANONYMOUS is marked "for compatibility" */
 uchar *my_large_malloc(size_t *size, myf my_flags)
 {
   uchar *ptr= NULL;
+  /*
+    Only actually attempt large pages if the caller passed
+    MY_TRY_LARGE_PAGES (the caller is expected to only pass what it got
+    from my_large_pages_flag); otherwise always do a plain allocation of
+    the exact requested size, so *size is never rounded up to the large
+    page granularity.
+  */
+  const my_bool use_large_pages= (my_flags & MY_TRY_LARGE_PAGES) != 0;
 
 #ifdef _WIN32
   DWORD alloc_type= MEM_COMMIT | MEM_RESERVE;
   size_t orig_size= *size;
   DBUG_ENTER("my_large_malloc");
 
-  if (my_use_large_pages)
+  if (use_large_pages)
   {
     alloc_type|= MEM_LARGE_PAGES;
     /* Align block size to my_large_page_size */
@@ -289,7 +322,7 @@ uchar *my_large_malloc(size_t *size, myf my_flags)
   {
     if (my_flags & MY_WME)
     {
-      if (my_use_large_pages)
+      if (use_large_pages)
       {
         my_printf_error(EE_OUTOFMEMORY,
                         "Couldn't allocate %zu bytes (MEM_LARGE_PAGES page "
@@ -302,7 +335,7 @@ uchar *my_large_malloc(size_t *size, myf my_flags)
         my_error(EE_OUTOFMEMORY, MYF(ME_BELL+ME_ERROR_LOG), *size);
       }
     }
-    if (my_use_large_pages)
+    if (use_large_pages)
     {
       *size= orig_size;
       ptr= VirtualAlloc(NULL, *size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -322,7 +355,7 @@ uchar *my_large_malloc(size_t *size, myf my_flags)
   while (1)
   {
     mapflag= MAP_PRIVATE | OS_MAP_ANON;
-    if (my_use_large_pages)
+    if (use_large_pages)
     {
       large_page_size= my_next_large_page_size(*size, &page_i);
       /* this might be 0, in which case we do a standard mmap */
@@ -404,6 +437,101 @@ uchar *my_large_malloc(size_t *size, myf my_flags)
   DBUG_RETURN(ptr);
 }
 
+#ifndef _WIN32
+/**
+  Special large pages allocator, with possibility to commit to allocating
+  more memory later.
+  Every implementation returns a zero filled buffer here.
+  Initial protection of returned buffer is readwrite, if MY_TRY_LARGE_PAGES
+  is set in my_flags or on AIX(ask Marko why), but no access otherwise.
+  The caller is expected to call my_virtual_mem_commit() before using memory.
+*/
+char *my_large_virtual_alloc(size_t *size, myf my_flags)
+{
+  char *ptr;
+#ifdef _AIX
+  int flags= MAP_PRIVATE | OS_MAP_ANON;
+  int prot= PROT_READ | PROT_WRITE;
+#else
+  /*
+    Illumos important to have MAP_NORESERVE otherwise reserves all swap. On
+    innodb_buffer_pool_size_max overallocation.
+    Linux is controlled on sysctl vm.overcommit_memory.
+  */
+  int flags= MAP_PRIVATE | OS_MAP_ANON | MAP_NORESERVE;
+  int prot= PROT_NONE;
+#endif
+  DBUG_ENTER("my_large_virtual_alloc");
+
+  if (my_flags & MY_TRY_LARGE_PAGES)
+  {
+    size_t large_page_size;
+    int page_i= 0;
+    /*
+      MY_TRY_LARGE_PAGES needs memory that is guaranteed to be usable right
+      away, whether or not a usable large page size is found below, so
+      MAP_NORESERVE does not apply here (matching the loop's own mapflag,
+      which never uses it either). On AIX, this is already the case.
+    */
+    prot= PROT_READ | PROT_WRITE;
+    flags= MAP_PRIVATE | OS_MAP_ANON;
+
+    while ((large_page_size= my_next_large_page_size(*size, &page_i)) != 0)
+    {
+      /*
+        note we don't use MAP_NORESERVE here. Doing so would successfully allocate
+        large pages that fail on the first access to those memory regions.
+      */
+      int mapflag= MAP_PRIVATE |
+# ifdef MAP_POPULATE
+        MAP_POPULATE |
+# endif
+# if defined MAP_HUGETLB /* linux 2.6.32 */
+        MAP_HUGETLB |
+#  if defined MAP_HUGE_SHIFT /* Linux-3.8+ */
+        my_bit_log2_size_t(large_page_size) << MAP_HUGE_SHIFT |
+#  else
+#   warning "No explicit large page (HUGETLB pages) support in Linux < 3.8"
+#  endif
+# elif defined MAP_ALIGNED
+        MAP_ALIGNED(my_bit_log2_size_t(large_page_size)) |
+#  if defined MAP_ALIGNED_SUPER
+        MAP_ALIGNED_SUPER |
+#  endif
+# endif
+        OS_MAP_ANON;
+
+      size_t aligned_size= MY_ALIGN(*size, (size_t) large_page_size);
+      ptr= mmap(NULL, aligned_size, prot, mapflag, -1, 0);
+      if (ptr == MAP_FAILED)
+      {
+        ptr= NULL;
+        /* try next smaller memory size */
+        if (errno == ENOMEM)
+          continue;
+
+        /* other errors are more serious */
+        break;
+      }
+      else /* success */
+      {
+        /*
+          we do need to record the adjustment so that munmap gets called with
+          the right size. This is only the case for HUGETLB pages.
+        */
+        *size= aligned_size;
+        DBUG_RETURN(ptr);
+      }
+    }
+  }
+
+  ptr= mmap(NULL, *size, prot, flags, -1, 0);
+  if (ptr == MAP_FAILED)
+    ptr= NULL;
+
+  DBUG_RETURN(ptr);
+}
+#endif
 
 /**
   General large pages deallocator.
@@ -421,10 +549,10 @@ void my_large_free(void *ptr, size_t size)
 
     For ASAN, we need to explicitly unpoison this memory region because the OS
     may reuse that memory for some TLS or stack variable. It will remain
-    poisoned if it was explicitly poisioned before release. If this happens,
+    poisoned if it was explicitly poisoned before release. If this happens,
     we'll have hard to debug false positives like in MDEV-21239.
     For valgrind, we mark it as UNDEFINED rather than NOACCESS because of the
-    implict reuse possiblility.
+    implicit reuse possibility.
   */
 #if defined(HAVE_MMAP) && !defined(_WIN32)
   if (munmap(ptr, size))
@@ -460,7 +588,7 @@ void my_large_free(void *ptr, size_t size)
 #endif /* memory_sanitizer */
 #else
   my_free_lock(ptr);
-#endif /* HAVE_MMMAP */
+#endif /* HAVE_MMAP */
 
   DBUG_VOID_RETURN;
 }

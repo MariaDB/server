@@ -3,6 +3,8 @@
 --source include/have_ujis.inc
 --source include/have_utf8.inc
 --source include/have_innodb.inc
+--source include/not_embedded.inc
+
 --disable_warnings
 drop table if exists `Ｔ１`;
 drop table if exists `Ｔ２`;
@@ -19,6 +21,7 @@ drop table if exists `Ｔ９`;
 # Test CONVERT() function with Japanese character in utf8 encoding
 #
 
+SET character_set_collations='utf8mb3=utf8mb3_general_ci';
 SET NAMES utf8;
 SET character_set_database = utf8;
 

@@ -9,6 +9,12 @@
 --source include/big_test.inc
 --source include/have_innodb.inc
 --source include/galera_cluster.inc
+# This test asserts exact gtid_binlog_state values (e.g. 2-3-4, 1-1-3). The
+# galera wsrep GTID domain seqno is cluster-global state that "reset master"
+# does not reset (and the mid-test SST restart only rejoins, preserving it), so
+# the cluster must start clean on every run (e.g. with --repeat). Only a full
+# restart that re-bootstraps the cluster resets the wsrep domain seqno.
+--source include/force_restart.inc
 
 # As node #3 is not a Galera node, and galera_cluster.inc does not open connetion to it
 # we open the node_3 connection here
@@ -17,7 +23,7 @@
 --echo #Connection 2
 --connection node_2
 --disable_query_log
---eval CHANGE MASTER TO MASTER_HOST='127.0.0.1', MASTER_USER='root', MASTER_PORT=$NODE_MYPORT_3, master_use_gtid=slave_pos;
+--eval CHANGE MASTER TO MASTER_HOST='127.0.0.1', MASTER_USER='root', MASTER_SSL_VERIFY_SERVER_CERT=0, MASTER_PORT=$NODE_MYPORT_3, master_use_gtid=slave_pos;
 --enable_query_log
 START SLAVE;
 --sleep 1
@@ -194,9 +200,11 @@ DROP TABLE t2,t1;
 --echo #Connection 2
 --connection node_2
 STOP SLAVE;
+--disable_warnings
 RESET SLAVE ALL;
+--enable_warnings
 set global wsrep_on=OFF;
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 
 --disable_warnings
@@ -206,12 +214,12 @@ set global gtid_slave_pos="";
 --echo #Connection 1
 --connection node_1
 set global wsrep_on=OFF;
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 
 --echo #Connection 3
 --connection node_3
-reset master;
+--source include/reset_master.inc
 
 --connection node_2
 CALL mtr.add_suppression("Ignoring server id .* for non bootstrap node");

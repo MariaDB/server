@@ -67,8 +67,8 @@ if (-d '../sql') {
   @plugin_suitedirs= ('storage/*/mysql-test', 'plugin/*/mysql-test', 'storage/*/*/mysql-test', );
   $overlay_regex= '\b(?:storage|plugin|storage[/][^/]*)/(\w+)/mysql-test\b';
 } else {
-  @plugin_suitedirs= ('mysql-test/plugin/*');
-  $overlay_regex= '\bmysql-test/plugin/(\w+)\b';
+  @plugin_suitedirs= ('mariadb-test/plugin/*');
+  $overlay_regex= '\bmariadb-test/plugin/(\w+)\b';
 }
 $plugin_suitedir_regex= $overlay_regex;
 $plugin_suitedir_regex=~ s/\Q(\w+)\E/\\w+/;
@@ -84,7 +84,7 @@ sub init_pattern {
   return undef unless defined $from;
   if ( $from =~ /^[a-z0-9\.]*$/ ) {
     # Does not contain any regex (except . that we allow as
-    # separator betwen suite and testname), make the pattern match
+    # separator between suite and testname), make the pattern match
     # beginning of string
     $from= "^$from";
     mtr_verbose2("$what='$from'");
@@ -184,7 +184,7 @@ sub collect_test_cases ($$$$) {
       #
       # Collect the criteria for sorting, in order of importance.
       # Note that criteria are also used in mysql-test-run.pl to
-      # schedule tests to workers, and it preferres tests that have
+      # schedule tests to workers, and it prefers tests that have
       # *identical* criteria. That is, test name is *not* part of
       # the criteria, but it's part of the sorting function below.
       #
@@ -244,8 +244,13 @@ sub split_testname {
 }
 
 our %file_to_tags;
-our %file_to_master_opts;
-our %file_to_slave_opts;
+# options from the file's own .opt, -master.opt, -slave.opt
+our %file_own_master_opts;
+our %file_own_slave_opts;
+# ordered list of files (the file itself and everything it sources,
+# directly or indirectly) whose own options apply, each file listed once,
+# at the position of its last occurrence
+our %file_opt_sources;
 our %file_combinations;
 our %skip_combinations;
 our %file_in_overlay;
@@ -288,8 +293,8 @@ sub load_suite_object {
 sub suite_for_file($) {
   my ($file) = @_;
   return ($2, $1) if $file =~ m@^(.*/$plugin_suitedir_regex/(\w+))/@o;
-  return ($2, $1) if $file =~ m@^(.*/mysql-test/suite/(\w+))/@;
-  return ('main', $1) if $file =~ m@^(.*/mysql-test)/@;
+  return ($2, $1) if $file =~ m@^(.*/(?:mysql|mariadb)-test/suite/(\w+))/@;
+  return ('main', $1) if $file =~ m@^(.*/(?:mysql|mariadb)-test)/@;
   mtr_error("Cannot determine suite for $file");
 }
 
@@ -397,7 +402,7 @@ sub collect_suite_name($$)
     else
     {
       my @dirs = my_find_dir(dirname($::glob_mysql_test_dir),
-                             ["mysql-test/suite", @plugin_suitedirs ],
+                             ["mariadb-test/suite", "mysql-test/suite", @plugin_suitedirs ],
                              $suitename,
                              $::opt_skip_not_found ? NOT_REQUIRED : undef);
       #
@@ -405,7 +410,7 @@ sub collect_suite_name($$)
       # their overlays here. Let's group them appropriately.
       #
       for (@dirs) {
-        m@^.*/(?:mysql-test/suite|$plugin_suitedir_regex)/(.*)$@o or confess $_;
+        m@^.*/(?:mariadb-test/suite|mysql-test/suite|$plugin_suitedir_regex)/(.*)$@o or confess $_;
         push @{$suites{$1}}, $_;
       }
     }
@@ -455,8 +460,9 @@ sub collect_one_suite {
   # despite the fact that b.inc itself is not replaced.
   for (@overlays) {
     local %file_to_tags = ();
-    local %file_to_master_opts = ();
-    local %file_to_slave_opts = ();
+    local %file_own_master_opts = ();
+    local %file_own_slave_opts = ();
+    local %file_opt_sources = ();
     local %file_combinations = ();
     local %file_in_overlay = ();
 
@@ -487,7 +493,7 @@ sub process_suite {
 					     $suitedir));
 
   #
-  # Read suite config files, unless it was done aleady
+  # Read suite config files, unless it was done already
   #
   unless (defined $suite->{name}) {
     $suite->{name} = $suitename;
@@ -1001,7 +1007,11 @@ my $tags_regex= qr:include/($tags_regex_string)\.inc:o;
 # Get various tags from a file, recursively scanning also included files.
 # And get options from .opt file, also recursively for included files.
 # Return a list of [TAG_TO_SET, VALUE_TO_SET_TO] of found tags.
-# Also returns lists of options for master and slave found in .opt files.
+# Also collects options for master and slave found in .opt files.
+# Options of an .opt file are applied only once, even if the corresponding
+# file is sourced many times or via different include paths. They are placed
+# where the file is sourced for the last time, so that the effective option
+# values are the same as if every inclusion added the options again.
 # Each include file is scanned only once, and subsequent calls just look up the
 # cached result.
 # We need to be a bit careful about speed here; previous version of this code
@@ -1017,6 +1027,7 @@ sub get_tags_from_file($$) {
   my $tags= [];
   my $master_opts= [];
   my $slave_opts= [];
+  my @opt_sources;
   my @combinations;
 
   my $over = defined $suite->{parent};
@@ -1072,8 +1083,7 @@ sub get_tags_from_file($$) {
         if (-e $sourced_file)
         {
           push @$tags, get_tags_from_file($sourced_file, $suite);
-          push @$master_opts, @{$file_to_master_opts{$sourced_file}};
-          push @$slave_opts, @{$file_to_slave_opts{$sourced_file}};
+          push @opt_sources, @{$file_opt_sources{$sourced_file}};
           push @combinations, @{$file_combinations{$sourced_file}};
           $file_in_overlay{$file} ||= $file_in_overlay{$sourced_file};
           last;
@@ -1114,8 +1124,13 @@ sub get_tags_from_file($$) {
 
   # Save results so we can reuse without parsing if seen again.
   $file_to_tags{$file}= $tags;
-  $file_to_master_opts{$file}= $master_opts;
-  $file_to_slave_opts{$file}= $slave_opts;
+  $file_own_master_opts{$file}= $master_opts;
+  $file_own_slave_opts{$file}= $slave_opts;
+  # Keep the last occurrence of each file: a test can source a file again
+  # to override options which came from files sourced in between.
+  my %seen;
+  $file_opt_sources{$file}=
+    [ reverse grep { !$seen{$_}++ } reverse @opt_sources, $file ];
   $file_combinations{$file}= [ sort ::uniq(@combinations) ];
   $file_in_overlay{$file} = 1 if $in_overlay;
 
@@ -1134,7 +1149,9 @@ sub tags_from_test_file {
   {
     $tinfo->{$_->[0]}= $_->[1];
   }
-  return ($file_to_master_opts{$file}, $file_to_slave_opts{$file});
+  my @sources= @{$file_opt_sources{$file}};
+  return ([ map { @{$file_own_master_opts{$_}} } @sources ],
+          [ map { @{$file_own_slave_opts{$_}} } @sources ]);
 }
 
 sub unspace {

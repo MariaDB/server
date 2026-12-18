@@ -38,6 +38,7 @@
 
    @fn     _ma_setup_live_state
    @param info		Maria handler
+   @param all
 
    @notes
      This function ensures that trn->used_tables contains a list of
@@ -52,7 +53,7 @@
    @retval 1  error (out of memory)
 */
 
-my_bool _ma_setup_live_state(MARIA_HA *info)
+my_bool _ma_setup_live_state(MARIA_HA *info, my_bool all)
 {
   TRN *trn;
   MARIA_SHARE *share= info->s;
@@ -63,7 +64,7 @@ my_bool _ma_setup_live_state(MARIA_HA *info)
 
   DBUG_ASSERT(share->lock_key_trees);
 
-  if (maria_create_trn_hook(info))
+  if (maria_create_trn_hook(info, all))
     DBUG_RETURN(1);
 
   trn= info->trn;
@@ -334,12 +335,10 @@ void _ma_update_status(void* param)
     DBUG_ASSERT(!info->s->base.born_transactional);
     share->state.state= *info->state;
     info->state= &share->state.state;
-#ifdef HAVE_QUERY_CACHE
     DBUG_PRINT("info", ("invalidator... '%s' (status update)",
                         info->s->data_file_name.str));
     DBUG_ASSERT(info->s->chst_invalidator != NULL);
     (*info->s->chst_invalidator)((const char *)info->s->data_file_name.str);
-#endif
 
   }
   info->append_insert_at_end= 0;
@@ -494,7 +493,7 @@ my_bool _ma_trnman_end_trans_hook(TRN *trn, my_bool commit,
               share->state_history.  Create a new history item for this
               commit and add it first in the state_history list. This
               ensures that all history items are stored in the list in
-              decresing trid order.
+              decreasing trid order.
             */
             if (!(history= my_malloc(PSI_INSTRUMENT_ME, sizeof(*history),
                                      MYF(MY_WME))))
@@ -664,7 +663,7 @@ my_bool _ma_block_start_trans(void* param)
       out of memory conditions)
       TODO: Fix this by having one extra state pre-allocated
     */
-    DBUG_RETURN(_ma_setup_live_state(info));
+    DBUG_RETURN(_ma_setup_live_state(info, 0));
   }
   else
   {
@@ -693,7 +692,7 @@ my_bool _ma_block_start_trans(void* param)
       Assume for now that this doesn't fail (It can only fail in
       out of memory conditions)
     */
-    DBUG_RETURN(maria_create_trn_hook(info) != 0);
+    DBUG_RETURN(maria_create_trn_hook(info, 0) != 0);
   }
   DBUG_RETURN(0);
 }
@@ -739,7 +738,7 @@ my_bool _ma_block_start_trans_no_versioning(void* param)
       Assume for now that this doesn't fail (It can only fail in
       out of memory conditions)
     */
-    DBUG_RETURN(maria_create_trn_hook(info));
+    DBUG_RETURN(maria_create_trn_hook(info, 0));
   }
   DBUG_RETURN(0);
 }
@@ -781,12 +780,15 @@ void maria_versioning(MARIA_HA *info, my_bool versioning)
      Only used by block records
 */
 
-void _ma_set_share_data_file_length(MARIA_SHARE *share, ulonglong new_length)
+int _ma_set_share_data_file_length(MARIA_HA *info, ulonglong new_length)
 {
+  MARIA_SHARE *share= info->s;
+  my_bool updated= 0;
   if (!share->internal_table)
     mysql_mutex_lock(&share->intern_lock);
   if (share->state.state.data_file_length < new_length)
   {
+    updated= share->tracked;
     share->state.state.data_file_length= new_length;
     if (new_length >= share->base.max_data_file_length)
     {
@@ -795,7 +797,18 @@ void _ma_set_share_data_file_length(MARIA_SHARE *share, ulonglong new_length)
     }
   }
   if (!share->internal_table)
-  mysql_mutex_unlock(&share->intern_lock);
+    mysql_mutex_unlock(&share->intern_lock);
+  else
+  {
+    if (updated &&
+        _ma_update_tmp_file_size(&share->track_data,
+                                 share->state.state.data_file_length))
+    {
+      share->state.changed|= STATE_DATA_FILE_FULL;
+      return 1;
+    }
+  }
+  return 0;
 }
 
 

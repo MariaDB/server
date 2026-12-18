@@ -230,7 +230,6 @@ PCOL TDBTBL::InsertSpecialColumn(PCOL scp)
 /***********************************************************************/
 bool TDBTBL::InitTableList(PGLOBAL g)
   {
-  uint    sln;
   const char   *scs;
   PTABLE  tp, tabp;
   PCOL    colp;
@@ -238,8 +237,7 @@ bool TDBTBL::InitTableList(PGLOBAL g)
   PCATLG  cat = To_Def->GetCat();
   PHC     hc = ((MYCAT*)cat)->GetHandler();
 
-  scs = hc->get_table()->s->connect_string.str;
-  sln = hc->get_table()->s->connect_string.length;
+  scs = hc->option_struct->connect;
 //  PlugSetPath(filename, Tdbp->GetFile(g), Tdbp->GetPath());
 
   for (tp = tdp->Tablep; tp; tp = tp->GetNext()) {
@@ -248,8 +246,7 @@ bool TDBTBL::InitTableList(PGLOBAL g)
 
       if (tabp->GetSrc()) {
         // Table list is a list of connections
-        hc->get_table()->s->connect_string.str = (char*)tabp->GetName();
-        hc->get_table()->s->connect_string.length = strlen(tabp->GetName());
+        hc->option_struct->connect= (char*)tabp->GetName();
         } // endif Src
 
       // Get the table description block of this table
@@ -279,20 +276,27 @@ bool TDBTBL::InitTableList(PGLOBAL g)
 
     } // endfor tp
 
-  hc->get_table()->s->connect_string.str = (char*)scs;
-  hc->get_table()->s->connect_string.length = sln;
+  hc->option_struct->connect = (char*)scs;
 
 //NumTables = n;
   To_CondFil = NULL;        // To avoid doing it several times
   return FALSE;
   } // end of InitTableList
 
+#define OP_SIZE 7
+#define TN_SIZE 192
+#if TN_SIZE != NAME_LEN
+#error "TN_SIZE must equal NAME_LEN"
+#endif
+#define _OP STRINGIFY_ARG(OP_SIZE)
+#define _TN STRINGIFY_ARG(TN_SIZE)
+
 /***********************************************************************/
 /*  Test the tablename against the pseudo "local" filter.              */
 /***********************************************************************/
 bool TDBTBL::TestFil(PGLOBAL g, PCFIL filp, PTABLE tabp)
   {
-  char *body, *fil, op[8], tn[NAME_LEN];
+  char *body, *fil, op[OP_SIZE+1], tn[TN_SIZE+1];
   bool  neg;
 
   if (!filp)
@@ -305,7 +309,7 @@ bool TDBTBL::TestFil(PGLOBAL g, PCFIL filp, PTABLE tabp)
   else
     fil = body + (*body == '(' ? 1 : 0);
 
-  if (sscanf(fil, "TABID %s", op) != 1)
+  if (sscanf(fil, "TABID %" _OP "s", op) != 1)
     return TRUE;               // ignore invalid filter
 
   if ((neg = !strcmp(op, "NOT")))
@@ -313,7 +317,7 @@ bool TDBTBL::TestFil(PGLOBAL g, PCFIL filp, PTABLE tabp)
 
   if (!strcmp(op, "=")) {
     // Temporarily, filter must be "TABID = 'value'" only
-    if (sscanf(fil, "TABID = '%[^']'", tn) != 1)
+    if (sscanf(fil, "TABID = '%" _TN "[^']'", tn) != 1)
       return TRUE;             // ignore invalid filter
 
     return !stricmp(tn, tabp->GetName());
@@ -333,7 +337,7 @@ bool TDBTBL::TestFil(PGLOBAL g, PCFIL filp, PTABLE tabp)
       if ((p = strchr(tnl, ',')))
         *p++ = 0;
 
-      if (sscanf(tnl, "'%[^']'", tn) != 1)
+      if (sscanf(tnl, "'%" _TN "[^']'", tn) != 1)
         return TRUE;           // ignore invalid filter
       else if (!stricmp(tn, tabp->GetName()))
         return !neg;           // Found

@@ -301,8 +301,6 @@ hej
 hej 
 hej
 1
-
-
 a long variable content
 a long variable content
 a long a long variable content variable content
@@ -357,8 +355,8 @@ create table t1 (a varchar(100));
 insert into t1 values ('`select 42`');
 `select 42`
 insert into t1 values ('$dollar');
-$dollar
 `select 42`
+$dollar
 drop table t1;
 mysqltest: At line 1: query 'let $var2= `failing query`' failed: ER_PARSE_ERROR (1064): You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'failing query' at line 1
 mysqltest: At line 1: Missing required argument 'filename' to command 'source'
@@ -733,6 +731,10 @@ These lines should be repeated,
 if things work as expected
 These lines should be repeated,
 if things work as expected
+===
+These lines should be repeated,
+if things work as expected
+===
 Some data
 for cat_file command
 of mysqltest
@@ -949,6 +951,10 @@ drop table t1;
 mysqltest: At line 1: query 'change_user root,,inexistent' failed: ER_BAD_DB_ERROR (1049): Unknown database 'inexistent'
 mysqltest: At line 1: query 'change_user inexistent,,test' failed: ER_ACCESS_DENIED_ERROR (1045): Access denied for user 'inexistent'@'localhost' (using password: NO)
 mysqltest: At line 1: query 'change_user root,inexistent,test' failed: ER_ACCESS_DENIED_ERROR (1045): Access denied for user 'root'@'localhost' (using password: YES)
+change_user root,,test;
+change_user root,,;
+change_user root,,;
+change_user root,,test;
 REPLACED_FILE1.txt
 file1.txt
 file2.txt
@@ -1032,3 +1038,48 @@ select hex("1 2");
 hex("1\x002")
 310032
 # End of 10.6 tests
+#
+# MDEV-29344: engines/iuds.insert_time cannot run with PS protocol (syntax error)
+#
+SELECT 1 /* doesn't throw error */;
+1
+1
+SELECT 1 /* doesn't throw error */;
+1
+1
+#
+# MDEV-38696: infinite loop in my_copy() function
+#
+# caught error and exited my_copy()
+# End of 10.11 tests
+#
+# PS_bind_long binds like PS_bind, but sends every value as a string
+# with mysql_stmt_send_long_data() before each PS_execute
+#
+PS_prepare select concat('[', ?, ']') as a, concat('[', ?, ']') as b;
+# PS_bind: 010 is bound as an integer, no long data is sent
+PS_bind 010 abc;
+PS_execute;
+a	b
+[10]	[abc]
+# long data packets: 0
+PS_close;
+PS_prepare select concat('[', ?, ']') as a, concat('[', ?, ']') as b;
+# PS_bind_long: 010 stays a string, both values are sent as long data
+# for each of the two executions
+PS_bind_long 010 abc;
+PS_execute;
+a	b
+[010]	[abc]
+PS_execute;
+a	b
+[010]	[abc]
+# long data packets: 4
+# A later PS_bind sends no long data
+PS_bind 7 xyz;
+PS_execute;
+a	b
+[7]	[xyz]
+# long data packets: 0
+PS_close;
+# End of 11.4 tests

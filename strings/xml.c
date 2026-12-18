@@ -33,6 +33,7 @@
 #define MY_XML_PROCESSING_INSTRUCTION  '?'
 #define MY_XML_CDATA    'A'
 #define MY_XML_DTD      'D'
+#define MY_XML_CDATA_UNTERMINATED 256
 
 typedef struct xml_attr_st
 {
@@ -89,6 +90,7 @@ static const char *lex2str(int lex)
     case MY_XML_STRING:   return "STRING";
     case MY_XML_IDENT:    return "IDENT";
     case MY_XML_CDATA:    return "CDATA";
+    case MY_XML_CDATA_UNTERMINATED: return "unterminated CDATA";
     case MY_XML_EQ:       return "'='";
     case MY_XML_LT:       return "'<'";
     case MY_XML_GT:       return "'>'";
@@ -194,7 +196,12 @@ static int my_xml_scan(MY_XML_PARSER *p,MY_XML_ATTR *a)
         break;
       }
     }
-    lex= MY_XML_CDATA;
+    if (a->end == a->beg) {
+      p->cur = p->end;
+      a->end = p->cur;
+      lex = MY_XML_CDATA_UNTERMINATED;
+    } else
+      lex= MY_XML_CDATA;
   }
   else if (!my_xml_parser_prefix_cmp(p, C_STRING_WITH_LEN("<!DOCTYPE")))
   {
@@ -291,6 +298,20 @@ ret:
 
 static int my_xml_value(MY_XML_PARSER *st, const char *str, size_t len)
 {
+  if ((st->flags & MY_XML_FLAG_ASSERT_WELL_FORMED) &&
+      st->attr.end == st->attr.start)
+  {
+    /*
+      Values are not allowed on the root level of XML.
+      Though spaces are ok.
+    */
+    while (len > 0)
+    {
+      if (!my_xml_is_space(str[--len]))
+        return MY_XML_ERROR;
+    }
+    return MY_XML_OK;
+  }
   return (st->value) ? (st->value)(st,str,len) : MY_XML_OK;
 }
 
@@ -351,6 +372,14 @@ static int my_xml_enter(MY_XML_PARSER *st, const char *str, size_t len)
   {
     st->attr.end[0]= '/';
     st->attr.end++;
+  }
+  else if ((st->flags & MY_XML_FLAG_ASSERT_WELL_FORMED) &&
+           st->current_node_type == MY_XML_NODE_TAG)
+  {
+    /* level 0 nesting of the XML document .*/
+    if (st->root_node_counter++)
+      return MY_XML_ERROR; /* no multiple root nodes allowed. */
+    st->item_counter++;
   }
   memcpy(st->attr.end, str, len);
   st->attr.end+= len;
@@ -431,10 +460,27 @@ int my_xml_parse(MY_XML_PARSER *p,const char *str, size_t len)
       
       if (MY_XML_COMMENT == lex ||
           MY_XML_DTD == lex)
+      {
+        p->item_counter++;
         continue;
+      }
       
       if (MY_XML_PROCESSING_INSTRUCTION == lex)
       {
+        size_t tag_len= (size_t) (a.end - a.beg);
+        if ((p->flags & MY_XML_FLAG_ASSERT_WELL_FORMED) &&
+            tag_len == 3 && memcmp(a.beg, "xml", 3) == 0)
+        {
+          /*
+            The <?xml ..?> processing instruction has special meaning.
+            If appears it must be first line of the XML document.
+          */
+          if (p->item_counter)
+            return MY_XML_ERROR;
+        }
+
+        p->item_counter++;
+
         if (p->processing_instruction &&
             MY_XML_OK != p->processing_instruction(p,
               a.beg, (size_t) (a.end-a.beg),
@@ -443,11 +489,17 @@ int my_xml_parse(MY_XML_PARSER *p,const char *str, size_t len)
         continue;
       }
 
+      if (lex == MY_XML_CDATA_UNTERMINATED) {
+        sprintf(p->errstr, "unexpected END-OF-INPUT");
+        return MY_XML_ERROR;
+      }
+
       if (lex == MY_XML_CDATA)
       {
         a.beg+= 9;
         a.end-= 3;
-        my_xml_value(p, a.beg, (size_t) (a.end-a.beg));
+        if (MY_XML_OK != my_xml_value(p, a.beg, (size_t) (a.end-a.beg)))
+          return MY_XML_ERROR;
         continue;
       }
       
@@ -536,12 +588,15 @@ gt:
         my_xml_norm_text(&a);
       if (a.beg != a.end)
       {
-        my_xml_value(p,a.beg,(size_t) (a.end-a.beg));
+        if (MY_XML_OK != my_xml_value(p, a.beg, (size_t) (a.end-a.beg)))
+          return MY_XML_ERROR;
       }
     }
   }
 
-  if (p->attr.start[0])
+  if (p->attr.start[0] ||
+      ((p->flags & MY_XML_FLAG_ASSERT_WELL_FORMED) &&
+       p->root_node_counter == 0))
   {
     snprintf(p->errstr,sizeof(p->errstr),"unexpected END-OF-INPUT");
     return MY_XML_ERROR;

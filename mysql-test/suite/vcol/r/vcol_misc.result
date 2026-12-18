@@ -102,7 +102,7 @@ SHOW CREATE TABLE t2;
 Table	Create Table
 t2	CREATE TABLE `t2` (
   `v1` int(11) DEFAULT NULL
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 DROP TABLE t1,t2;
 CREATE TABLE t1 (p int, a double NOT NULL, v double AS (ROUND(a,p)) VIRTUAL);
 INSERT IGNORE INTO t1 VALUES (0,1,0);
@@ -129,8 +129,8 @@ SHOW CREATE TABLE t1;
 Table	Create Table
 t1	CREATE TABLE `t1` (
   `a` char(32) DEFAULT NULL,
-  `v` char(32) CHARACTER SET ucs2 COLLATE ucs2_general_ci GENERATED ALWAYS AS (`a`) VIRTUAL
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+  `v` char(32) CHARACTER SET ucs2 COLLATE ucs2_uca1400_ai_ci GENERATED ALWAYS AS (`a`) VIRTUAL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 DROP TABLE t1;
 CREATE TABLE t1 (a int, b int);
 CREATE TABLE t2 (a int, b int as (a+1) VIRTUAL);
@@ -155,7 +155,7 @@ t1	CREATE TABLE `t1` (
   `a` int(11) NOT NULL,
   `b` char(2) NOT NULL,
   `c` enum('Y','N') GENERATED ALWAYS AS (case when `b` = 'aa' then 'Y' else 'N' end) STORED
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 insert into t1(a,b) values (1,'bb'), (2,'aa'), (3,'cc');
 select * from t1;
 a	b	c
@@ -173,7 +173,7 @@ t2	CREATE TABLE `t2` (
   `a` int(11) DEFAULT NULL,
   `b` int(11) DEFAULT NULL,
   `c` set('y','n') GENERATED ALWAYS AS (if(`a` = 0,if(`b` = 0,'n,n','n,y'),if(`b` = 0,'y,n','y,y'))) STORED
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 insert into t2(a,b) values (7,0), (2,3), (0,1);
 select * from t2;
 a	b	c
@@ -181,8 +181,8 @@ a	b	c
 2	3	y
 0	1	y,n
 drop table t1,t2;
-SET @old_debug= @@global.debug;
-SET @old_debug= @@global.debug;
+SET @old_debug= @@global.debug_dbug;
+SET @old_debug= @@global.debug_dbug;
 SET GLOBAL debug_dbug= "+d,write_delay_wakeup";
 CREATE TABLE t1 (a int,
 ts TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -247,7 +247,7 @@ Table	Create Table
 t1	CREATE TABLE `t1` (
   `a` bigint(20) DEFAULT NULL,
   `b` bigint(20) GENERATED ALWAYS AS (`a` > 2) VIRTUAL
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 insert into t1 (a) values (1),(3);
 select * from t1;
 a	b
@@ -264,7 +264,7 @@ Table	Create Table
 t1	CREATE TABLE `t1` (
   `a` bigint(20) DEFAULT NULL,
   `b` bigint(20) GENERATED ALWAYS AS (`a` between 0 and 2) VIRTUAL
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 insert into t1 (a) values (1),(3);
 select * from t1;
 a	b
@@ -281,7 +281,7 @@ Table	Create Table
 t1	CREATE TABLE `t1` (
   `a` char(10) DEFAULT NULL,
   `b` char(10) GENERATED ALWAYS AS (`a` between 0 and 2) VIRTUAL
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 insert into t1 (a) values (1),(3);
 select * from t1;
 a	b
@@ -305,7 +305,7 @@ t1	CREATE TABLE `t1` (
   `b` varchar(32) DEFAULT NULL,
   `c` int(11) GENERATED ALWAYS AS (`a` MOD 10) VIRTUAL,
   `d` varchar(5) GENERATED ALWAYS AS (left(`b`,5)) STORED
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 show columns from t1;
 Field	Type	Null	Key	Default	Extra
 a	int(11)	NO		NULL	
@@ -315,9 +315,9 @@ d	varchar(5)	YES		NULL	STORED GENERATED
 show full columns from t1;
 Field	Type	Collation	Null	Key	Default	Extra	Privileges	Comment
 a	int(11)	NULL	NO		NULL		#	
-b	varchar(32)	latin1_swedish_ci	YES		NULL		#	
+b	varchar(32)	utf8mb4_uca1400_ai_ci	YES		NULL		#	
 c	int(11)	NULL	YES		NULL	VIRTUAL GENERATED	#	
-d	varchar(5)	latin1_swedish_ci	YES		NULL	STORED GENERATED	#	
+d	varchar(5)	utf8mb4_uca1400_ai_ci	YES		NULL	STORED GENERATED	#	
 INSERT INTO `test`.`t1`(`a`,`b`,`c`,`d`) VALUES ( '1','a',NULL,NULL);
 UPDATE IGNORE `test`.`t1` SET `d`='b' WHERE `a`='1' AND `b`='a' AND `c`='1' AND  `d`='a';
 Warnings:
@@ -395,7 +395,7 @@ Table	Create Table
 t1	CREATE TABLE `t1` (
   `a` datetime DEFAULT NULL,
   `b` timestamp GENERATED ALWAYS AS (cast(`a` as datetime)) VIRTUAL
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 DROP TABLE t1;
 CREATE TABLE t1 (a DATETIME, b TIMESTAMP AS (TIMESTAMP(a)),c TIMESTAMP);
 SHOW CREATE TABLE t1;
@@ -403,8 +403,8 @@ Table	Create Table
 t1	CREATE TABLE `t1` (
   `a` datetime DEFAULT NULL,
   `b` timestamp GENERATED ALWAYS AS (cast(`a` as datetime)) VIRTUAL,
-  `c` timestamp NOT NULL DEFAULT '0000-00-00 00:00:00'
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+  `c` timestamp NULL DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 DROP TABLE t1;
 #
 # MDEV-8839 COLUMN_GET() produces warnings with no data
@@ -545,7 +545,7 @@ t1	CREATE TABLE `t1` (
   `v1` char(1) CHARACTER SET ucs2 COLLATE ucs2_test_ci GENERATED ALWAYS AS (`c1`) VIRTUAL,
   `v2` int(11) GENERATED ALWAYS AS (`c1` = 'b') VIRTUAL,
   `v3` int(11) GENERATED ALWAYS AS (`v1` = 'b') VIRTUAL
-) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 drop table t1;
 #
 # End of 10.2 tests
@@ -591,3 +591,70 @@ DROP TABLE t;
 #
 # End of 10.5 tests
 #
+#
+# Start of 10.11 tests
+#
+SET character_set_connection=ucs2;
+CREATE TABLE t1 (d1 date not null, d2 date, gd text as (concat(d1,if(d1 <> d2, date_format(d2, 'to %y-%m-%d '), '' COLLATE uca1400_ai_ci))) );
+SELECT (SELECT 1 FROM foo) FROM t1;
+ERROR 42S02: Table 'test.foo' doesn't exist
+INSERT INTO t1 (d1) VALUES ('2009-07-02');
+DROP TABLE t1;
+#
+# MDEV-26820 Assertion `marked_for_read()' failed upon SELECT with VALUE(virtual column)
+#
+CREATE TABLE t1 (a VARCHAR(8), b VARCHAR(8) AS (REPEAT(a,1)) VIRTUAL) ENGINE=MyISAM;
+INSERT INTO t1 (a) VALUES ('foo'),('bar');
+SELECT VALUE(b) FROM (SELECT * FROM t1) sq;
+VALUE(b)
+NULL
+NULL
+DROP TABLE t1;
+CREATE TABLE t1 ( id uuid, vid varchar(255) GENERATED always AS (id)) engine=aria;
+INSERT INTO t1 (id) values (uuid()),(uuid()),(uuid());
+SELECT VALUE( vid ) FROM (select * from t1)dt;
+VALUE( vid )
+NULL
+NULL
+NULL
+DROP TABLE t1;
+#
+# MDEV-28610 Assertion `marked_for_read()' failed upon range select with virtual column in index
+#
+CREATE TABLE t (
+a INT UNSIGNED NOT NULL DEFAULT 0,
+b INT AS (a) VIRTUAL,
+c TIME,
+d INT,
+e DATE,
+f VARCHAR(1024),
+PRIMARY KEY(c),
+KEY(c,b,d,f(64))
+);
+INSERT INTO t (c) VALUES ('00:00:00'),('00:00:04');
+SELECT c FROM t WHERE c BETWEEN '00:00:00' AND '00:00:00' ORDER BY d;
+c
+00:00:00
+DROP TABLE t;
+# End of 10.11 tests
+#
+# Start of 11.4 tests
+#
+#
+# MDEV-34992 Assertion 'marked_for_read()' failed in virtual my_time_t Field_timestamp0::get_timestamp(const uchar*, ulong*) const
+#
+SET @old_mysql56_temporal_format = @@GLOBAL.mysql56_temporal_format;
+SET @old_explicit_defaults_for_timestamp = @@SESSION.explicit_defaults_for_timestamp;
+SET GLOBAL mysql56_temporal_format = 0;
+SET explicit_defaults_for_timestamp = 0;
+Warnings:
+Warning	1287	'explicit_defaults_for_timestamp=0' is deprecated and will be removed in a future release
+CREATE TABLE t (b TIMESTAMP, a INT AS (1 IN (DAYOFMONTH(b BETWEEN '' AND current_user) = b)));
+SELECT * FROM t, t2;
+ERROR 42S02: Table 'test.t2' doesn't exist
+SELECT * FROM t;
+b	a
+DROP TABLE t;
+SET GLOBAL mysql56_temporal_format = @old_mysql56_temporal_format;
+SET explicit_defaults_for_timestamp = @old_explicit_defaults_for_timestamp;
+# End of 11.4 tests

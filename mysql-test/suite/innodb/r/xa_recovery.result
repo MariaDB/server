@@ -19,8 +19,7 @@ connect  con1,localhost,root;
 SET STATEMENT innodb_lock_wait_timeout=1 FOR # work around MDEV-38741
 SELECT * FROM t1 LOCK IN SHARE MODE;
 connection default;
-SET innodb_lock_wait_timeout=1;
-DROP TABLE t2;
+SET STATEMENT lock_wait_timeout=1 FOR DROP TABLE t2;
 ERROR HY000: Lock wait timeout exceeded; try restarting transaction
 disconnect con1;
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
@@ -31,7 +30,7 @@ XA ROLLBACK 'x';
 SELECT * FROM t1;
 a
 1
-DROP TABLE t2;
+SET STATEMENT lock_wait_timeout=1 FOR DROP TABLE t2;
 ERROR HY000: Lock wait timeout exceeded; try restarting transaction
 XA ROLLBACK 'y';
 DROP TABLE t2;
@@ -39,7 +38,7 @@ CREATE TABLE t3(a INT PRIMARY KEY REFERENCES t1(a)) ENGINE=InnoDB;
 XA START 'a';
 INSERT INTO t3 SET a=1;
 INSERT INTO t3 SET a=42;
-ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`t3`, CONSTRAINT `t3_ibfk_1` FOREIGN KEY (`a`) REFERENCES `t1` (`a`))
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`t3`, CONSTRAINT `1` FOREIGN KEY (`a`) REFERENCES `t1` (`a`))
 XA END 'a';
 XA PREPARE 'a';
 SET GLOBAL innodb_fast_shutdown=0;

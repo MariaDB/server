@@ -28,12 +28,17 @@
    Features that are not implemented yet:
    - No Normalization From D is done
      + No decomposition is done
-     + No Thai/Lao orderding is done
+     + No Thai/Lao ordering is done
    - No combining marks processing is done
 */
 
 #include "strings_def.h"
+#include "myisampack.h"
 #include <m_ctype.h>
+#include "ctype-uca.h"
+#include "ctype-uca0520.h"
+#include "ctype-unidata.h"
+#include "my_bit.h"
 
 typedef struct
 {
@@ -6546,7 +6551,9 @@ MY_UCA_INFO my_uca_v400=
         NULL,    /*   item            */
         NULL     /*   flags           */
       },
-      0         /* levelno            */
+      0,         /* levelno            */
+      {0},       /* contraction_hash   */
+      NULL       /* booster            */
     },
     {
       0,
@@ -6557,8 +6564,11 @@ MY_UCA_INFO my_uca_v400=
         NULL,
         NULL
       },
-      1         /* levelno            */
+      1,        /* levelno            */
+      {0},      /* contraction_hash   */
+      NULL      /* booster            */
     },
+    {0}
   },
 
   /* Logical positions */
@@ -6579,6 +6589,9 @@ MY_UCA_INFO my_uca_v400=
 
   0x0009,    /* first_variable            */
   0x2183,    /* last_variable             */
+
+  /* Misc */
+  400        /* Version */
 };
 
 /******************************************************/
@@ -30103,7 +30116,9 @@ MY_UCA_INFO my_uca_v520_th=
           thai_contractions, /*   item */
           NULL               /*   flags */
       },
-      0              /* levelno */
+      0,             /* levelno */
+      {0},           /* contraction_hash   */
+      NULL           /* booster            */
     },
     {
       0x10FFFF,      /* maxchar */
@@ -30114,8 +30129,11 @@ MY_UCA_INFO my_uca_v520_th=
           thai_contractions_w2, /*   item */
           NULL                  /*   flags */
       },
-      1              /* levelno */
+      1,             /* levelno */
+      {0},           /* contraction_hash   */
+      NULL           /* booster            */
     },
+    {0}
   },
 
   0x0009,    /* first_non_ignorable       p != ignore                       */
@@ -30135,6 +30153,9 @@ MY_UCA_INFO my_uca_v520_th=
 
   0x0009,    /* first_variable            if alt=non-ignorable: p != ignore */
   0x1D371,   /* last_variable             if alt=shifter: p,s,t == ignore   */
+
+  /* Misc */
+  520        /* Version */
 };
 
 MY_UCA_INFO my_uca_v520=
@@ -30149,7 +30170,9 @@ MY_UCA_INFO my_uca_v520=
 	NULL,        /*   item            */
 	NULL         /*   flags           */
       },
-      0              /* levelno */
+      0,             /* levelno */
+      {0},           /* contraction_hash   */
+      NULL           /* booster            */
     },
 
     {
@@ -30161,8 +30184,12 @@ MY_UCA_INFO my_uca_v520=
         NULL,      /*   item */
         NULL       /*   flags */
       },
-      1            /* levelno */
+      1,           /* levelno */
+      {0},         /* contraction_hash   */
+      NULL         /* booster            */
     },
+
+    {0}
   },
 
   0x0009,    /* first_non_ignorable       p != ignore                       */
@@ -30182,6 +30209,9 @@ MY_UCA_INFO my_uca_v520=
 
   0x0009,    /* first_variable            if alt=non-ignorable: p != ignore */
   0x1D371,   /* last_variable             if alt=shifter: p,s,t == ignore   */
+
+  /* Misc */
+  520        /* Version */
 };
 
 
@@ -30532,7 +30562,7 @@ static const char vietnamese[]=
   Myanmar, according to CLDR Revision 8900.
   http://unicode.org/cldr/trac/browser/trunk/common/collation/my.xml
 */
-static const char myanmar[]= "[shift-after-method expand][version 5.2.0]"
+static const char myanmar[]= "[shift-after-method expand]"
 /* Tones */
 "&\\u108C"
 "<\\u1037"
@@ -31147,6 +31177,75 @@ static const char myanmar[]= "[shift-after-method expand][version 5.2.0]"
 
 
 /*
+  UCA1400 collation definitions in the order of their UCA400 counterparts,
+  with IDs of their closest UCA1400 counterparts, for character sets
+  utf8mb3, utf8mb4, ucs2, utf16, utf32.
+*/
+MY_UCA1400_COLLATION_DEFINITION
+my_uca1400_collation_definitions[MY_UCA1400_COLLATION_DEFINITION_COUNT]=
+{
+#define COLDEF(tl,name,id_utf8mb3,id_utf8mb4,id_ucs2,id_utf16,id_utf32) \
+  {(tl), (name), (id_utf8mb3), (id_utf8mb4), (id_ucs2), (id_utf16), (id_utf32)}
+  /* Block N1 */
+  COLDEF("",                "",                  192, 224, 128, 101, 160),
+  COLDEF(icelandic,         "icelandic",         193, 225, 129, 102, 161),
+  COLDEF(latvian,           "latvian",           194, 226, 130, 103, 162),
+  COLDEF(romanian,          "romanian",          195, 227, 131, 104, 163),
+  COLDEF(slovenian,         "slovenian",         196, 228, 132, 105, 164),
+  COLDEF(polish,            "polish",            197, 229, 133, 106, 165),
+  COLDEF(estonian,          "estonian",          198, 230, 134, 107, 166),
+  COLDEF(spanish,           "spanish",           199, 231, 135, 108, 167),
+  COLDEF(swedish,           "swedish",           200, 232, 136, 109, 168),
+  COLDEF(turkish,           "turkish",           201, 233, 137, 110, 169),
+  COLDEF(czech,             "czech",             202, 234, 138, 111, 170),
+  COLDEF(danish,            "danish",            203, 235, 139, 112, 171),
+  COLDEF(lithuanian,        "lithuanian",        204, 236, 140, 113, 172),
+  COLDEF(slovak,            "slovak",            205, 237, 141, 114, 173),
+  COLDEF(spanish2,          "spanish2",          206, 238, 142, 115, 174),
+  COLDEF(roman,             "roman",             207, 239, 143, 116, 175),
+  COLDEF(persian,           "persian",           208, 240, 144, 117, 176),
+  COLDEF(esperanto,         "esperanto",         209, 241, 145, 118, 177),
+  COLDEF(hungarian,         "hungarian",         210, 242, 146, 119, 178),
+  COLDEF(sinhala,           "sinhala",           211, 243, 147, 120, 179),
+  COLDEF(german2,           "german2",           212, 244, 148, 121, 180),
+  /*
+    Don't add "croatian_mysql561", as its UCA-4.0.0 version was added for
+    compatibility only, to open MySQL tables.
+    The "croatian" version is closer to CLDR. Checked with CLDR-40.
+  */
+  COLDEF(NULL,/*croatian_mysql561*/ NULL,        213, 245, 149, 122, 181),
+  COLDEF(NULL,/*unicode_520_ci*/    NULL,        214, 246, 150, 123, 182),
+  COLDEF(vietnamese,        "vietnamese",        215, 247, 151, 124, 183),
+  /* Block N2 */
+  COLDEF(croatian_mariadb,  "croatian",          576, 608, 640, 672, 736),
+  /* Don't add myanmar yet. It causes too long weights on the tertiary level.*/
+  COLDEF(NULL,/*myanmar*/    NULL,               577, 609, 641, 673, 737)
+
+#undef COLDEF
+};
+
+
+static my_bool
+my_ci_eq_collation_uca(CHARSET_INFO *a, CHARSET_INFO *b)
+{
+  return a->cset == b->cset &&
+         a->coll == b->coll &&
+         a->uca == b->uca &&
+         a->casefold == b->casefold &&
+         (a->state & MY_CS_NOPAD) == (b->state & MY_CS_NOPAD) &&
+         a->levels_for_order == b->levels_for_order &&
+         a->tailoring == b->tailoring;
+}
+
+
+typedef struct my_uca_scanner_param_st
+{
+  const MY_UCA_WEIGHT_LEVEL *level;
+  CHARSET_INFO *cs;
+} my_uca_scanner_param;
+
+
+/*
   Unicode Collation Algorithm:
   Collation element (weight) scanner, 
   for consequent scan of collations
@@ -31157,11 +31256,9 @@ typedef struct my_uca_scanner_st
   const uint16 *wbeg;	/* Beginning of the current weight string */
   const uchar  *sbeg;	/* Beginning of the input string          */
   const uchar  *send;	/* End of the input string                */
-  const MY_UCA_WEIGHT_LEVEL *level;
   uint16 implicit[2];
   int page;
   int code;
-  CHARSET_INFO *cs;
 } my_uca_scanner;
 
 
@@ -31180,6 +31277,33 @@ static const uint16 nochar[]= {0,0};
 
 #define MY_UCA_PREVIOUS_CONTEXT_HEAD 64
 #define MY_UCA_PREVIOUS_CONTEXT_TAIL 128
+
+
+static inline uint16
+my_uca_scanner_next_expansion_weight(my_uca_scanner *scanner)
+{
+  if (scanner->wbeg[0])
+    return *scanner->wbeg++;
+  return 0;
+}
+
+
+static inline uint16
+my_uca_scanner_set_weight(my_uca_scanner *scanner, const uint16 *weight)
+{
+  scanner->wbeg= weight + 1;
+  return *weight;
+}
+
+
+static inline uint16
+my_uca_scanner_set_weight_outside_maxchar(my_uca_scanner *scanner)
+{
+  /* Return 0xFFFD as weight for all characters outside BMP */
+  scanner->wbeg= nochar;
+  return 0xFFFD;
+}
+
 
 /********** Helper functions to handle contraction ************/
 
@@ -31364,7 +31488,7 @@ my_uca_can_be_contraction_part(const MY_CONTRACTIONS *c, my_wc_t wc, int flag)
   @retval   ptr  - contraction weight array
 */
 
-uint16 *
+const uint16 *
 my_uca_contraction2_weight(const MY_CONTRACTIONS *list, my_wc_t wc1, my_wc_t wc2)
 {
   MY_CONTRACTION *c, *last;
@@ -31449,10 +31573,26 @@ my_uca_needs_context_handling(const MY_UCA_WEIGHT_LEVEL *level, my_wc_t wc)
   @retval       non-zero - strings are different
 */
 
-static int
-my_wmemcmp(my_wc_t *a, my_wc_t *b, size_t len)
+static inline int
+my_wmemcmp(const my_wc_t *a, const my_wc_t *b, size_t len)
 {
   return memcmp(a, b, len * sizeof(my_wc_t));
+}
+
+
+/*
+  Test if the MY_CONTRACTION instance is equal to the wide
+  string with the given length.
+  Note, only true contractions are checked,
+  while previous context pairs always return FALSE.
+*/
+static inline my_bool
+my_uca_true_contraction_eq(const MY_CONTRACTION *c,
+                           const my_wc_t *wc, size_t len)
+{
+  return (len >= MY_UCA_MAX_CONTRACTION || c->ch[len] == 0) &&
+         !c->with_context &&
+         !my_wmemcmp(c->ch, wc, len);
 }
 
 
@@ -31468,6 +31608,150 @@ static inline uint my_contraction_char_length(const MY_CONTRACTION *cnt)
       return i;
   }
   return array_elements(cnt->ch);
+}
+
+
+/*
+  The number of elements must be a degree of 2.
+  This allows to use the faster & operator instead of the
+  slow % operator to find the remainder of the division:
+    pos= (start_pos + iteration) & MASK
+  instead of:
+    pos= (start_pos + iteration) % NUMBER_OF_PREALLOCED_HASH_ELEMENTS
+
+  DUCET as of Unicode-14.0.0 has 939 default contractions.
+  CLDR-40 has around 2601 contractions (all collations total).
+  The built-in Myanmar collation tailoring has 912 contractions.
+  4096 as the contraction prealloced hash size should be enough
+  for all collations.
+*/
+#define MY_UCA_CONTRACTION_HASH_ALLOC_ELEMENTS  4096
+#define MY_UCA_CONTRACTION_HASH_LSHIFT          2
+#define MY_UCA_CONTRACTION_HASH_MASK \
+  ((MY_UCA_CONTRACTION_HASH_ALLOC_ELEMENTS-1)>>MY_UCA_CONTRACTION_HASH_LSHIFT)
+#define MY_UCA_CONTRACTION_HASH_ALLOWED_COLLISIONS \
+  (MY_UCA_CONTRACTION_HASH_ALLOC_ELEMENTS-1)
+
+/*#define DBUG_UCA_CONTRACTIONS*/
+#ifdef DBUG_UCA_CONTRACTIONS
+static ulonglong collisions= 0;
+static ulonglong collisions_eq= 0;
+#endif
+
+
+/*
+  An empirical hash function for contractions.
+  It does not produce collisions for built-in DUCET contractions
+  as of Unicode-14.0.0.
+*/
+static uint16
+my_uca_contraction_hash_func(my_wc_t a, my_wc_t b)
+{
+  return (uint16) (((a * 465 + b) & MY_UCA_CONTRACTION_HASH_MASK) <<
+                  MY_UCA_CONTRACTION_HASH_LSHIFT);
+}
+
+
+/*
+  Find an unused cell in the contraction hash table.
+*/
+static my_bool
+my_uca_contraction_hash_find_empty(const MY_UCA_CONTRACTION_HASH *cnt,
+                                   uint16 start,
+                                   uint16 *ppos)
+{
+  uint16 i;
+  for (i= 0; i < MY_UCA_CONTRACTION_HASH_ALLOWED_COLLISIONS; i++)
+  {
+    uint16 pos= (i + start) % cnt->nitems_alloced;
+    if (!cnt->item[pos].ch[0])
+    {
+      *ppos= pos;
+      return FALSE;
+    }
+  }
+  return TRUE;
+}
+
+
+/*
+  Find a contraction in the hash table
+*/
+static inline const MY_CONTRACTION *
+my_uca_contraction_hash_find(const MY_UCA_CONTRACTION_HASH *cnt,
+                             const my_wc_t *wc, size_t len)
+{
+  uint16 start= my_uca_contraction_hash_func(wc[0], wc[1]);
+  uint16 i;
+  DBUG_ASSERT(len <= MY_UCA_MAX_CONTRACTION);
+
+  for (i=0 ; i < MY_UCA_CONTRACTION_HASH_ALLOWED_COLLISIONS; i++)
+  {
+    uint16 pos= (i + start) % cnt->nitems_alloced;
+    const MY_CONTRACTION *c= &cnt->item[pos];
+    if (!c->ch[0])
+      return NULL; /* An empty cell found - there is no such contraction */
+    if (my_uca_true_contraction_eq(c, wc, len))
+      return c; /* The given contraction was found */
+  }
+  /*
+    We scanned every single cell in the hash table and neither found
+    the given contraction nor met an empty cell. This is a very unlikely
+    scenario and is possible only if the hash table is full.
+    Anyway, the given contraction was not found in the hash.
+  */
+  return NULL;
+}
+
+
+/*
+  Allocate an empty hash table for contractions.
+*/
+static my_bool
+my_uca_contraction_hash_allocate(MY_UCA_CONTRACTION_HASH *dst,
+                                 MY_CHARSET_LOADER *loader)
+{
+  size_t nbytes= MY_UCA_CONTRACTION_HASH_ALLOC_ELEMENTS * sizeof(MY_CONTRACTION);
+  bzero(dst, sizeof(*dst));
+  if (!(dst->item= (MY_CONTRACTION*) (loader->once_alloc)(nbytes)))
+    return TRUE;
+  bzero(dst->item, nbytes);
+  dst->nitems_alloced= MY_UCA_CONTRACTION_HASH_ALLOC_ELEMENTS;
+  return FALSE;
+}
+
+
+/*
+  Add all contractions from the list "src" into the hash table "dst".
+*/
+static my_bool
+my_uca_contraction_hash_populate(MY_UCA_CONTRACTION_HASH *dst,
+                                 const MY_CONTRACTIONS *src)
+{
+  size_t i;
+  DBUG_ASSERT(dst->nitems_alloced > 0);
+  for (i= 0; i < src->nitems; i++)
+  {
+    const MY_CONTRACTION *c= &src->item[i];
+    uint16 start= my_uca_contraction_hash_func(c->ch[0], c->ch[1]);
+    if (!dst->item[start].ch[0])
+      dst->item[start]= src->item[i];
+    else
+    {
+      uint16 pos;
+#ifdef DBUG_UCA_CONTRACTIONS
+      if (dst->item[start].ch[0] != c->ch[0] &&
+          dst->item[start].ch[1] != c->ch[1])
+        collisions++;
+      else
+        collisions_eq++;
+#endif
+      if (my_uca_contraction_hash_find_empty(dst, start, &pos))
+        return TRUE;
+      dst->item[pos]= src->item[i];
+    }
+  }
+  return FALSE;
 }
 
 
@@ -31492,9 +31776,7 @@ my_uca_contraction_find(const MY_CONTRACTIONS *list, my_wc_t *wc, size_t len)
 
   for (c= list->item, last= c + list->nitems; c < last; c++)
   {
-    if ((len >= MY_UCA_MAX_CONTRACTION || c->ch[len] == 0) &&
-        !c->with_context &&
-        !my_wmemcmp(c->ch, wc, len))
+    if (my_uca_true_contraction_eq(c, wc, len))
       return c;
   }
   return NULL;
@@ -31502,7 +31784,7 @@ my_uca_contraction_find(const MY_CONTRACTIONS *list, my_wc_t *wc, size_t len)
 
 
 /**
-  Find a contraction in the input stream and return its weight array
+  Find a contraction in the input stream
 
   Scan input characters while their flags tell that they can be
   a contraction part. Then try to find real contraction among the
@@ -31512,18 +31794,23 @@ my_uca_contraction_find(const MY_CONTRACTIONS *list, my_wc_t *wc, size_t len)
   @param[OUT] *wc        Where to store the scanned string
   @param max_char_length The longest contraction character length allowed
 
-  @return         Weight array
+  @return
   @retval         NULL - no contraction found
   @retval         ptr  - the address of MY_CONTRACTION found
 */
 
 static const MY_CONTRACTION *
-my_uca_scanner_contraction_find(my_uca_scanner *scanner, my_wc_t *wc,
-                                size_t max_char_length)
+my_uca_scanner_contraction_hash_find(my_uca_scanner *scanner,
+                                     const my_uca_scanner_param *param,
+                                     my_wc_t currwc,
+                                     size_t max_char_length)
 {
   size_t clen= 1;
   int flag;
   const uchar *s, *beg[MY_UCA_MAX_CONTRACTION];
+  my_wc_t wc[MY_UCA_MAX_CONTRACTION];
+  wc[0]= currwc;
+
   memset((void*) beg, 0, sizeof(beg));
 
   /* Scan all contraction candidates */
@@ -31532,10 +31819,10 @@ my_uca_scanner_contraction_find(my_uca_scanner *scanner, my_wc_t *wc,
        flag<<= 1)
   {
     int mblen;
-    if ((mblen= my_ci_mb_wc(scanner->cs, &wc[clen], s, scanner->send)) <= 0)
+    if ((mblen= my_ci_mb_wc(param->cs, &wc[clen], s, scanner->send)) <= 0)
       break;
     beg[clen]= s= s + mblen;
-    if (!my_uca_can_be_contraction_part(&scanner->level->contractions,
+    if (!my_uca_can_be_contraction_part(&param->level->contractions,
                                         wc[clen++], flag))
       break;
   }
@@ -31544,12 +31831,11 @@ my_uca_scanner_contraction_find(my_uca_scanner *scanner, my_wc_t *wc,
   for ( ; clen > 1; clen--)
   {
     const MY_CONTRACTION *cnt;
-    if (my_uca_can_be_contraction_tail(&scanner->level->contractions,
+    if (my_uca_can_be_contraction_tail(&param->level->contractions,
                                        wc[clen - 1]) &&
-        (cnt= my_uca_contraction_find(&scanner->level->contractions,
-                                      wc, clen)))
+        (cnt= my_uca_contraction_hash_find(&param->level->contraction_hash,
+                                           wc, clen)))
     {
-      scanner->wbeg= cnt->weight + 1;
       scanner->sbeg= beg[clen - 1];
       return cnt;
     }
@@ -31561,7 +31847,6 @@ my_uca_scanner_contraction_find(my_uca_scanner *scanner, my_wc_t *wc,
 
 /**
   Find weight for contraction with previous context
-  and return its weight array.
 
   @param scanner  Pointer to UCA scanner
   @param wc0      Previous character
@@ -31573,18 +31858,14 @@ my_uca_scanner_contraction_find(my_uca_scanner *scanner, my_wc_t *wc,
 */
 
 static const MY_CONTRACTION *
-my_uca_previous_context_find(my_uca_scanner *scanner,
+my_uca_previous_context_find(const MY_CONTRACTIONS *list,
                              my_wc_t wc0, my_wc_t wc1)
 {
-  const MY_CONTRACTIONS *list= &scanner->level->contractions;
   MY_CONTRACTION *c, *last;
   for (c= list->item, last= c + list->nitems; c < last; c++)
   {
     if (c->with_context && wc0 == c->ch[0] && wc1 == c->ch[1])
-    {
-      scanner->wbeg= c->weight + 1;
       return c;
-    }
   }
   return NULL;
 }
@@ -31610,11 +31891,14 @@ my_uca_previous_context_find(my_uca_scanner *scanner,
   @retval          non null pointer - the address of MY_CONTRACTION found
 */
 static inline const MY_CONTRACTION *
-my_uca_context_weight_find(my_uca_scanner *scanner, my_wc_t *wc,
+my_uca_context_weight_find(my_uca_scanner *scanner,
+                           const my_uca_scanner_param *param,
+                           my_wc_t currwc,
                            size_t max_char_length)
 {
   const MY_CONTRACTION *cnt;
-  DBUG_ASSERT(scanner->level->contractions.nitems);
+  my_wc_t prevwc;
+  DBUG_ASSERT(param->level->contractions.nitems);
   /*
     If we have scanned a character which can have previous context,
     and there were some more characters already before,
@@ -31624,22 +31908,24 @@ my_uca_context_weight_find(my_uca_scanner *scanner, my_wc_t *wc,
     Note, we support only 2-character long sequences with previous
     context at the moment. CLDR does not have longer sequences.
   */
-  if (my_uca_can_be_previous_context_tail(&scanner->level->contractions,
-                                          wc[0]) &&
+  if (my_uca_can_be_previous_context_tail(&param->level->contractions,
+                                          currwc) &&
       scanner->wbeg != nochar &&     /* if not the very first character */
-      my_uca_can_be_previous_context_head(&scanner->level->contractions,
-                                          (wc[1]= ((scanner->page << 8) +
+      my_uca_can_be_previous_context_head(&param->level->contractions,
+                                          (prevwc= ((scanner->page << 8) +
                                                     scanner->code))) &&
-      (cnt= my_uca_previous_context_find(scanner, wc[1], wc[0])))
+      (cnt= my_uca_previous_context_find(&param->level->contractions,
+                                         prevwc, currwc)))
   {
     scanner->page= scanner->code= 0; /* Clear for the next character */
     return cnt;
   }
-  else if (my_uca_can_be_contraction_head(&scanner->level->contractions,
-                                          wc[0]))
+  else if (my_uca_can_be_contraction_head(&param->level->contractions,
+                                          currwc))
   {
     /* Check if w[0] starts a contraction */
-    if ((cnt= my_uca_scanner_contraction_find(scanner, wc, max_char_length)))
+    if ((cnt= my_uca_scanner_contraction_hash_find(scanner, param, currwc,
+                                                   max_char_length)))
       return cnt;
   }
   return NULL;
@@ -31648,62 +31934,14 @@ my_uca_context_weight_find(my_uca_scanner *scanner, my_wc_t *wc,
 
 /****************************************************************/
 
-/**
-  Implicit weights for a code CP are constructed as follows:
-    [.AAAA.0020.0002][.BBBB.0000.0000]
-
-  where:
-    AAAA= BASE + (CP >> 15);
-    BBBB= (CP & 0x7FFF) | 0x8000;
-
-  There are two weights in the primary level (AAAA followed by BBBB).
-  There is one weight on other levels:
-  - 0020 on the secondary level
-  - 0002 on the tertiary level
-*/
-
-
-/**
-  Return BASE for an implicit weight on the primary level
-
-  According to UCA, BASE is calculated as follows:
-  - FB40 for Unified_Ideograph=True AND
-             ((Block=CJK_Unified_Ideograph) OR
-              (Block=CJK_Compatibility_Ideographs))
-  - FB80 for Unified_Ideograph=True AND NOT
-             ((Block=CJK_Unified_Ideograph) OR
-              (Block=CJK_Compatibility_Ideographs))
-  - FBC0 for any other code point
-  TODO: it seems we're not handling BASE correctly:
-  - check what are those blocks
-  - there are more Unified Ideograph blocks in the latest Unicode versions
-*/
-static inline uint16
-my_uca_implicit_weight_base(my_wc_t code)
-{
-  if (code >= 0x3400 && code <= 0x4DB5)
-    return 0xFB80;
-  if (code >= 0x4E00 && code <= 0x9FA5)
-    return 0xFB40;
-  return 0xFBC0;
-}
-
-
 static inline void
-my_uca_implicit_weight_put(uint16 *to, my_wc_t code, uint level)
+my_uca_implicit_weight_put(uint16 *to, const MY_UCA_INFO *src_uca,
+                           my_wc_t code, uint level)
 {
-  switch (level) {
-  case 1: to[0]= 0x0020; to[1]= 0; break; /* Secondary level */
-  case 2: to[0]= 0x0002; to[1]= 0; break; /* Tertiary level */
-  case 3: to[0]= 0x0001; to[1]= 0; break; /* Quaternary level */
-  default:
-    DBUG_ASSERT(0);
-  case 0:
-    break;
-  }
-  /* Primary level */
-  to[0]= (uint16)(code >> 15) + my_uca_implicit_weight_base(code);
-  to[1]= (code & 0x7FFF) | 0x8000;
+  MY_UCA_IMPLICIT_WEIGHT weight;
+  weight= my_uca_implicit_weight_on_level(src_uca->version, code, level);
+  to[0]= weight.weight[0];
+  to[1]= weight.weight[1];
   to[2]= 0;
 }
 
@@ -31722,26 +31960,30 @@ my_uca_implicit_weight_put(uint16 *to, my_wc_t code, uint level)
 */
 
 static inline int
-my_uca_scanner_next_implicit_primary(my_uca_scanner *scanner)
+my_uca_scanner_next_implicit_primary(my_uca_scanner *scanner,
+                                     const my_uca_scanner_param *param)
 {
   my_wc_t wc= (scanner->page << 8) + scanner->code;
-  scanner->implicit[0]= (wc & 0x7FFF) | 0x8000; /* The second weight */
-  scanner->implicit[1]= 0;                      /* 0 terminator      */
+  uint version= param->cs->uca->version;
+  MY_UCA_IMPLICIT_WEIGHT weight= my_uca_implicit_weight_primary(version, wc);
+  scanner->implicit[0]= weight.weight[1]; /* The second weight */
+  scanner->implicit[1]= 0;                /* 0 terminator      */
   scanner->wbeg= scanner->implicit;
-  return my_uca_implicit_weight_base(wc) + (wc >> 15);
+  return weight.weight[0];                /* The first weight  */
 }
 
 
 /**
   Return an implicit weight for the current level
-  (according to scanner->level->levelno).
+  (according to param->level->levelno).
 
 */
 static inline int
-my_uca_scanner_next_implicit(my_uca_scanner *scanner)
+my_uca_scanner_next_implicit(my_uca_scanner *scanner,
+                             const my_uca_scanner_param *param)
 {
-  switch (scanner->level->levelno) {
-  case 0: return my_uca_scanner_next_implicit_primary(scanner);/* Primary level*/
+  switch (param->level->levelno) {
+  case 0: return my_uca_scanner_next_implicit_primary(scanner, param);/* Primary level*/
   case 1: scanner->wbeg= nochar; return 0x0020; /* Secondary level */
   case 2: scanner->wbeg= nochar; return 0x0002; /* Tertiary level  */
   default: scanner->wbeg= nochar; break;
@@ -31750,21 +31992,41 @@ my_uca_scanner_next_implicit(my_uca_scanner *scanner)
   return 0;
 }
 
+
+static void
+my_uca_scanner_param_init(my_uca_scanner_param *param,
+                          CHARSET_INFO *cs,
+                          const MY_UCA_WEIGHT_LEVEL *level)
+{
+  param->cs= cs;
+  param->level= level;
+}
+
+
 /*
   The same two functions for any character set
 */
 static void
 my_uca_scanner_init_any(my_uca_scanner *scanner,
-                        CHARSET_INFO *cs,
-                        const MY_UCA_WEIGHT_LEVEL *level,
                         const uchar *str, size_t length)
 {
   /* Note, no needs to initialize scanner->wbeg */
   scanner->sbeg= str;
   scanner->send= str + length;
   scanner->wbeg= nochar; 
-  scanner->level= level;
-  scanner->cs= cs;
+}
+
+
+/*
+  Test if both scanners have reached the end of their strings,
+  so there is no data left to compare.
+*/
+static inline my_bool
+my_uca_scanner_eof2(const my_uca_scanner *scanner0,
+                    const my_uca_scanner *scanner1)
+{
+  return scanner0->sbeg >= scanner0->send &&
+         scanner1->sbeg >= scanner1->send;
 }
 
 
@@ -31799,16 +32061,20 @@ my_char_weight_addr(const MY_UCA_WEIGHT_LEVEL *level, uint wc)
 }
 
 
-static uchar *
+static my_strnxfrm_pad_ret_t
 my_strnxfrm_uca_padn(uchar *dst, uchar *de, uint nweights, int weight)
 {
-  uint count= MY_MIN((uint) (de - dst) / 2, nweights);
+  size_t dstlen= de - dst;
+  uint count= MY_MIN((uint) (dstlen) / 2, nweights);
+  my_strnxfrm_pad_ret_t rc= {count * 2,
+                             count < nweights ?
+                             MY_STRNXFRM_TRUNCATED_WEIGHT_TRAILING_SPACE : 0};
   for (; count ; count--)
   {
     *dst++= weight >> 8;
     *dst++= weight & 0xFF;
   }
-  return dst;
+  return rc;
 }
 
 
@@ -31830,8 +32096,10 @@ my_strnxfrm_uca_pad(uchar *dst, uchar *de, int weight)
 */
 static uint min_weight_on_level(MY_UCA_WEIGHT_LEVEL *level)
 {
-  DBUG_ASSERT(level->levelno < 2); /* No 3-level NOPAD collations yet */
-  return level->levelno == 0 ? 0x0200 : 0x0020;
+  DBUG_ASSERT(level->levelno < 3); /* No 4-level NOPAD collations yet */
+  return level->levelno == 0 ? 0x0200 :
+         level->levelno == 1 ? 0x0020 :
+                               0x0002;
 }
 
 
@@ -31874,158 +32142,27 @@ static int my_uca_charcmp_onelevel(CHARSET_INFO *cs, my_wc_t wc1,
 
 static int my_uca_charcmp(CHARSET_INFO *cs, my_wc_t wc1, my_wc_t wc2)
 {
-  uint num_level= cs->levels_for_order;
-  int ret;
-  uint i;
-  for (i= 0; i != num_level; i++)
+  uint i, level_flags= cs->levels_for_order;
+  for (i= 0; level_flags; i++, level_flags>>= 1)
   {
-    ret= my_uca_charcmp_onelevel(cs, wc1, wc2, i);
-    if (ret) {
+    int ret;
+    if ((level_flags & 1) &&
+        (ret= my_uca_charcmp_onelevel(cs, wc1, wc2, i)))
       return ret;
-    }
   }
   return 0;
 }
 
+
 /*
-** Compare string against string with wildcard
-**	0 if matched
-**	-1 if not matched with wildcard
-**	 1 if matched with wildcard
+  my_wildcmp_uca_impl()
+  A generic function for all Unicode character sets.
+  For UCA collations.
 */
-
-static
-int my_wildcmp_uca_impl(CHARSET_INFO *cs,
-                        const char *str,const char *str_end,
-                        const char *wildstr,const char *wildend,
-                        int escape, int w_one, int w_many, int recurse_level)
-{
-  int result= -1;                             /* Not found, using wildcards */
-  my_wc_t s_wc, w_wc;
-  int scan;
-  my_charset_conv_mb_wc mb_wc= cs->cset->mb_wc;
-
-  if (my_string_stack_guard && my_string_stack_guard(recurse_level))
-    return 1;
-  while (wildstr != wildend)
-  {
-    while (1)
-    {
-      my_bool escaped= 0;
-      if ((scan= mb_wc(cs, &w_wc, (const uchar*)wildstr,
-                       (const uchar*)wildend)) <= 0)
-        return 1;
-
-      if (w_wc == (my_wc_t) w_many)
-      {
-        result= 1;                                /* Found an anchor char */
-        break;
-      }
-
-      wildstr+= scan;
-      if (w_wc ==  (my_wc_t) escape && wildstr < wildend)
-      {
-        if ((scan= mb_wc(cs, &w_wc, (const uchar*)wildstr,
-                         (const uchar*)wildend)) <= 0)
-          return 1;
-        wildstr+= scan;
-        escaped= 1;
-      }
-
-      if ((scan= mb_wc(cs, &s_wc, (const uchar*)str,
-                       (const uchar*)str_end)) <= 0)
-        return 1;
-      str+= scan;
-
-      if (!escaped && w_wc == (my_wc_t) w_one)
-      {
-        result= 1;                                /* Found an anchor char */
-      }
-      else
-      {
-        if (my_uca_charcmp(cs,s_wc,w_wc))
-          return 1;                               /* No match */
-      }
-      if (wildstr == wildend)
-        return (str != str_end);                  /* Match if both are at end */
-    }
-
-    if (w_wc == (my_wc_t) w_many)
-    {                                             /* Found w_many */
-      /* Remove any '%' and '_' from the wild search string */
-      for ( ; wildstr != wildend ; )
-      {
-        if ((scan= mb_wc(cs, &w_wc, (const uchar*)wildstr,
-                         (const uchar*)wildend)) <= 0)
-          return 1;
-
-        if (w_wc == (my_wc_t) w_many)
-        {
-          wildstr+= scan;
-          continue;
-        }
-
-        if (w_wc == (my_wc_t) w_one)
-        {
-          wildstr+= scan;
-          if ((scan= mb_wc(cs, &s_wc, (const uchar*)str,
-                           (const uchar*)str_end)) <= 0)
-            return 1;
-          str+= scan;
-          continue;
-        }
-        break;                                        /* Not a wild character */
-      }
-
-      if (wildstr == wildend)
-        return 0;                                /* Ok if w_many is last */
-
-      if (str == str_end)
-        return -1;
-
-      if ((scan= mb_wc(cs, &w_wc, (const uchar*)wildstr,
-                       (const uchar*)wildend)) <= 0)
-        return 1;
-      wildstr+= scan;
-
-      if (w_wc ==  (my_wc_t) escape)
-      {
-        if (wildstr < wildend)
-        {
-          if ((scan= mb_wc(cs, &w_wc, (const uchar*)wildstr,
-                           (const uchar*)wildend)) <= 0)
-            return 1;
-          wildstr+= scan;
-        }
-      }
-
-      while (1)
-      {
-        /* Skip until the first character from wildstr is found */
-        while (str != str_end)
-        {
-          if ((scan= mb_wc(cs, &s_wc, (const uchar*)str,
-                           (const uchar*)str_end)) <= 0)
-            return 1;
-
-          if (!my_uca_charcmp(cs,s_wc,w_wc))
-            break;
-          str+= scan;
-        }
-        if (str == str_end)
-          return -1;
-
-        str+= scan;
-        result= my_wildcmp_uca_impl(cs, str, str_end, wildstr, wildend,
-                                    escape, w_one, w_many,
-                                    recurse_level + 1);
-        if (result <= 0)
-          return result;
-      }
-    }
-  }
-  return (str != str_end ? 1 : 0);
-}
+#define MY_FUNCTION_NAME(x)       my_ ## x ## _uca_impl
+#define MY_MB_WC(cs, pwc, s, e)   ((cs)->cset->mb_wc)(cs, pwc, s, e)
+#define MY_CHAR_EQ(cs, wc1, wc2)  (my_uca_charcmp(cs, wc1, wc2)==0)
+#include "ctype-wildcmp.inl"
 
 
 int my_wildcmp_uca(CHARSET_INFO *cs,
@@ -32046,10 +32183,11 @@ int my_wildcmp_uca(CHARSET_INFO *cs,
 static my_bool
 my_uca_collation_can_optimize_no_contractions(CHARSET_INFO *cs)
 {
-  uint i;
-  for (i= 0; i < cs->levels_for_order ; i++)
+  uint i, level_flags= cs->levels_for_order;
+  for (i= 0; level_flags; i++, level_flags>>= 1)
   {
-    if (my_uca_have_contractions_quick(&cs->uca->level[i]))
+    if ((level_flags & 1) &&
+        my_uca_have_contractions_quick(&cs->uca->level[i]))
       return FALSE;
   }
   return TRUE;
@@ -32073,7 +32211,7 @@ my_uca_collation_can_optimize_no_contractions(CHARSET_INFO *cs)
   Diff command:
     <d1> :=  <     - Identifies a primary difference.
     <d2> :=  <<    - Identifies a secondary difference.
-    <d3> := <<<    - Idenfifies a tertiary difference.
+    <d3> := <<<    - Identifies a tertiary difference.
   
   
   Collation rules:
@@ -32151,7 +32289,7 @@ typedef struct my_coll_lexem_st
 
 
 /*
-  Initialize collation rule lexical anilizer
+  Initialize collation rule lexical analyzer
   
   SYNOPSIS
     my_coll_lexem_init
@@ -32502,7 +32640,7 @@ my_coll_rule_reset(MY_COLL_RULE *r)
 /*
   Shift methods:
   Simple: "&B < C" : weight('C') = weight('B') + 1
-  Expand: weght('C') =  { weight('B'), weight(last_non_ignorable) + 1 }
+  Expand: weight('C') =  { weight('B'), weight(last_non_ignorable) + 1 }
 */
 typedef enum
 {
@@ -32515,12 +32653,15 @@ typedef struct my_coll_rules_st
 {
   uint version;              /* Unicode version, e.g. 400 or 520  */
   uint strength;             /* Number of levels                  */
-  MY_UCA_INFO *uca;          /* Unicode weight data               */
+  const MY_UCA_INFO *uca;    /* Unicode weight data               */
   size_t nrules;             /* Number of rules in the rule array */
   size_t mrules;             /* Number of allocated rules         */
   MY_COLL_RULE *rule;        /* Rule array                        */
   MY_CHARSET_LOADER *loader;
   my_coll_shift_method shift_after_method;
+  my_bool with_anomalies_on_ascii_range;
+  my_bool with_anomalies_on_digits;
+  my_bool with_anomalies_on_dot_minus;
 } MY_COLL_RULES;
 
 
@@ -32549,6 +32690,34 @@ my_coll_rules_realloc(MY_COLL_RULES *rules, size_t n)
 
 
 /**
+  Check if a rule touches the ASCII range, and its parts,
+  and set the corresponding flags in the rule container:
+  - with_anomalies_on_ascii_range: any character in U+0000..U+007F
+  - with_anomalies_on_digits: any of the digits 0..9
+  - with_anomalies_on_dot_minus: any of the dot (.) and the minus (-)
+  A contraction is checked character by character.
+*/
+static void
+my_coll_rules_check_ascii_anomalies(MY_COLL_RULES *rules,
+                                    const MY_COLL_RULE *rule)
+{
+  uint j;
+  DBUG_ASSERT(array_elements(rule->curr) == MY_UCA_MAX_CONTRACTION);
+  for (j= 0 ; j < array_elements(rule->curr) && rule->curr[j]; j++)
+  {
+    my_wc_t wc= rule->curr[j];
+    if (wc > 0x007F)
+      continue;
+    rules->with_anomalies_on_ascii_range= TRUE;
+    if (wc >= '0' && wc <= '9')
+      rules->with_anomalies_on_digits= TRUE;
+    else if (wc == '.' || wc == '-')
+      rules->with_anomalies_on_dot_minus= TRUE;
+  }
+}
+
+
+/**
   Append one new rule to a rule array
 
   @param  rules   Rule container
@@ -32563,6 +32732,7 @@ my_coll_rules_add(MY_COLL_RULES *rules, MY_COLL_RULE *rule)
   if (my_coll_rules_realloc(rules, rules->nrules + 1))
     return -1;
   rules->rule[rules->nrules++]= rule[0];
+  my_coll_rules_check_ascii_anomalies(rules, rule);
   return 0;
 }
 
@@ -32787,6 +32957,11 @@ my_coll_parser_scan_setting(MY_COLL_RULE_PARSER *p)
   {
     rules->version= 520;
     rules->uca= &my_uca_v520;
+  }
+  else if (!lex_cmp(lexem, C_STRING_WITH_LEN("[version 14.0.0]")))
+  {
+    rules->version= 1400;
+    rules->uca= &my_uca_v1400;
   }
   else if (!lex_cmp(lexem, C_STRING_WITH_LEN("[shift-after-method expand]")))
   {
@@ -33147,7 +33322,7 @@ my_coll_parser_scan_rule(MY_COLL_RULE_PARSER *p)
   @param  p        Collation customization parser
 
   @return
-  @retval          0 if collation customozation expression was not scanned.
+  @retval          0 if collation customization expression was not scanned.
   @retval          1 if collation customization expression was scanned.
 */
 
@@ -33205,8 +33380,8 @@ my_coll_rule_parse(MY_COLL_RULES *rules,
   Copies UCA weights for a given "uint" string
   to the given location.
   
+  @dst        destination UCA weight level data
   @src_uca    source UCA weight data
-  @dst_uca    destination UCA weight data
   @to         destination address
   @to_length  size of destination
   @nweights   OUT number of weights put to "to"
@@ -33218,6 +33393,7 @@ my_coll_rule_parse(MY_COLL_RULES *rules,
 
 static my_bool
 my_char_weight_put(MY_UCA_WEIGHT_LEVEL *dst,
+                   const MY_UCA_INFO *src_uca,
                    uint16 *to, size_t to_length, size_t *nweights,
                    my_wc_t *str, size_t len)
 {
@@ -33255,7 +33431,7 @@ my_char_weight_put(MY_UCA_WEIGHT_LEVEL *dst,
       if (!from)
       {
         from= implicit_weights;
-        my_uca_implicit_weight_put(implicit_weights, *str, dst->levelno);
+        my_uca_implicit_weight_put(implicit_weights, src_uca, *str, dst->levelno);
       }
       str++;
       len--;
@@ -33312,6 +33488,7 @@ my_uca_copy_page(MY_CHARSET_LOADER *loader,
 static my_bool
 my_uca_generate_implicit_page(MY_CHARSET_LOADER *loader,
                               MY_UCA_WEIGHT_LEVEL *dst,
+                              const MY_UCA_INFO *src_uca,
                               uint page)
 {
   uint chc, size= 256 * dst->lengths[page] * sizeof(uint16);
@@ -33322,7 +33499,7 @@ my_uca_generate_implicit_page(MY_CHARSET_LOADER *loader,
   for (chc= 0 ; chc < 256; chc++)
   {
     uint16 *w= dst->weights[page] + chc * dst->lengths[page];
-    my_uca_implicit_weight_put(w, (page << 8) + chc, dst->levelno);
+    my_uca_implicit_weight_put(w, src_uca, (page << 8) + chc, dst->levelno);
   }
   return FALSE;
 }
@@ -33354,7 +33531,7 @@ apply_shift(MY_CHARSET_LOADER *loader,
             'a' must be sorted before 'A'.
             
             Note, there are no real collations in CLDR which shift
-            after and before two neighbourgh characters. We need this
+            after and before two adjacent characters. We need this
             just in case. Reserving 4096 (0x1000) weights for such
             cases is perfectly enough.
           */
@@ -33423,7 +33600,7 @@ my_charset_loader_error_for_rule(MY_CHARSET_LOADER *loader,
 */
 static uint16 *
 my_uca_init_one_contraction(MY_CONTRACTIONS *contractions,
-                            my_wc_t *str, uint length, my_bool with_context)
+                            my_wc_t *str, size_t length, my_bool with_context)
 {
   int flag;
   uint i;
@@ -33498,10 +33675,10 @@ apply_one_rule(MY_CHARSET_LOADER *loader,
   {
     MY_CONTRACTIONS *contractions= &dst->contractions;
     to= my_uca_init_one_contraction(contractions,
-                                    r->curr, (uint)nshift, r->with_context);
+                                    r->curr, nshift, r->with_context);
     /* Store weights of the "reset to" character */
     dst->contractions.nitems--; /* Temporarily hide - it's incomplete */
-    rc= my_char_weight_put(dst,
+    rc= my_char_weight_put(dst, rules->uca,
                            to, MY_UCA_CONTRACTION_MAX_WEIGHT_SIZE, &nweights,
                            r->base, nreset);
     dst->contractions.nitems++; /* Activate, now it's complete */
@@ -33512,7 +33689,8 @@ apply_one_rule(MY_CHARSET_LOADER *loader,
     DBUG_ASSERT(dst->weights[pagec]);
     to= my_char_weight_addr(dst, r->curr[0]);
     /* Store weights of the "reset to" character */
-    rc= my_char_weight_put(dst, to, dst->lengths[pagec], &nweights, r->base, nreset);
+    rc= my_char_weight_put(dst, rules->uca,
+                           to, dst->lengths[pagec], &nweights, r->base, nreset);
   }
   if (rc)
   {
@@ -33534,9 +33712,10 @@ check_rules(MY_CHARSET_LOADER *loader,
             const MY_COLL_RULES *rules,
             const MY_UCA_WEIGHT_LEVEL *dst, const MY_UCA_WEIGHT_LEVEL *src)
 {
-  const MY_COLL_RULE *r, *rlast;
-  for (r= rules->rule, rlast= rules->rule + rules->nrules; r < rlast; r++)
+  size_t i;
+  for (i= 0; i < rules->nrules; i++)
   {
+    const MY_COLL_RULE *r= &rules->rule[i];
     if (r->curr[0] > dst->maxchar)
     {
       my_snprintf(loader->error, sizeof(loader->error),
@@ -33581,7 +33760,9 @@ static uint my_weight_size_on_page(const MY_UCA_WEIGHT_LEVEL *src, uint page)
 */
 static my_bool
 my_uca_generate_page(MY_CHARSET_LOADER *loader,
-                     MY_UCA_WEIGHT_LEVEL *dst, const MY_UCA_WEIGHT_LEVEL *src,
+                     MY_UCA_WEIGHT_LEVEL *dst,
+                     const MY_UCA_INFO *src_uca,
+                     const MY_UCA_WEIGHT_LEVEL *src,
                      uint pageno)
 {
   DBUG_ASSERT(dst->levelno == src->levelno);
@@ -33596,7 +33777,7 @@ my_uca_generate_page(MY_CHARSET_LOADER *loader,
       Generate default weights for all characters on this page
       algorithmically now, at initialization time.
     */
-    my_uca_generate_implicit_page(loader, dst, pageno);
+    my_uca_generate_implicit_page(loader, dst, src_uca, pageno);
 }
 
 
@@ -33607,6 +33788,7 @@ my_uca_generate_page(MY_CHARSET_LOADER *loader,
 static my_bool
 my_uca_generate_pages(MY_CHARSET_LOADER *loader,
                       MY_UCA_WEIGHT_LEVEL *dst,
+                      const MY_UCA_INFO *src_uca,
                       const MY_UCA_WEIGHT_LEVEL *src,
                       uint npages)
 {
@@ -33631,18 +33813,686 @@ my_uca_generate_pages(MY_CHARSET_LOADER *loader,
     }
 
     /* Found a page with some special rules. */
-    if (my_uca_generate_page(loader, dst, src, page))
+    if (my_uca_generate_page(loader, dst, src_uca, src, page))
       return TRUE;
   }
   return FALSE;
 }
 
 
+static size_t
+my_uca_weight_cpy(uint16 *dst, const uint16 *src)
+{
+  const uint16 *src0= src;
+  for ( ; ; dst++, src++ )
+  {
+    *dst= *src;
+    if (!dst[0])
+      break;
+  }
+  return src - src0;
+}
+
+
+/*
+  The value 0xFFFF does not exist in UCA weights.
+  Let's use it to mark byte pairs that have complex
+  mapping.
+*/
+#define MY_UCA_2BYTES_NOT_APPLICABLE 0xFFFF
+
+
+static inline my_bool
+my_uca_2bytes_item_is_applicable(const MY_UCA_2BYTES_ITEM *w2)
+{
+  return w2->weight[1] != MY_UCA_2BYTES_NOT_APPLICABLE;
+}
+
+
+static void
+my_uca_2bytes_item_set_not_applicable(MY_UCA_2BYTES_ITEM *dst)
+{
+  dst->weight[0]= 0;
+  dst->weight[1]= MY_UCA_2BYTES_NOT_APPLICABLE;
+}
+
+
+/* Calculate the length of a 0-terminated weight string */
+static inline size_t
+my_uca_weight_length(const uint16 *str)
+{
+  uint res;
+  for (res= 0; str[res] ; res++)
+  { }
+  return res;
+}
+
+
+/*
+  Copy a 0-terminated weight string if it fits,
+  otherwise mark the byte pair as not applicable for optimization.
+*/
+static void
+my_uca_2bytes_item_weight_cpy(MY_UCA_2BYTES_ITEM *dst, const uint16 *src)
+{
+  size_t wlen= my_uca_weight_length(src);
+  if (wlen + 1 > array_elements(dst->weight))
+    my_uca_2bytes_item_set_not_applicable(dst);
+  else
+    my_uca_weight_cpy(dst->weight, src);
+}
+
+
+/*
+  Concatenate two 0-terminated weight strings if they fit together,
+  otherwise mark the byte pair as not applicable for optimization.
+*/
+static void
+my_uca_2bytes_item_weight_cpy2(MY_UCA_2BYTES_ITEM *dst,
+                               const uint16 *wa,
+                               const uint16 *wb)
+{
+  size_t la= my_uca_weight_length(wa);
+  size_t lb= my_uca_weight_length(wb);
+  if (la + lb + 1 > array_elements(dst->weight))
+  {
+    my_uca_2bytes_item_set_not_applicable(dst);
+  }
+  else
+  {
+    my_uca_weight_cpy(dst->weight, wa);
+    my_uca_weight_cpy(dst->weight + la, wb);
+  }
+}
+
+
+/*
+  Contatenate weights of two ASCII characters if they fit together,
+  otherwise mark the byte pair as not applicable for optimization.
+*/
+static void
+my_uca_2bytes_item_set_ascii2(MY_UCA_2BYTES_ITEM *dst,
+                              const MY_UCA_WEIGHT_LEVEL *level,
+                              uchar a, uchar b)
+{
+  const uint16 *wa= level->weights[0] + (uint) a * level->lengths[0];
+  const uint16 *wb= level->weights[0] + (uint) b * level->lengths[0];
+  my_uca_2bytes_item_weight_cpy2(dst, wa, wb);
+}
+
+
+/*
+  Check if two bytes make a well-formed 2-byte character.
+  Copy its weight if it fits.
+  If the two bytes do not make a well-formed 2-byte character,
+  or the weight of a valid 2-byte character is too long, then
+  mark this byte pair as not applicable for optimization.
+*/
+static  void
+my_uca_2bytes_item_set_non_ascii2(MY_UCA_2BYTES_ITEM *dst,
+                                  const MY_UCA_WEIGHT_LEVEL *level,
+                                  CHARSET_INFO *cs,
+                                  uchar a, uchar b)
+{
+  uchar ch[2]= {a, b};
+  my_wc_t wc;
+  int rc= my_ci_mb_wc(cs, &wc, &ch[0], &ch[2]);
+  if (rc == 2)
+  {
+    /* Byte sequence 'ab' make one valid 2-byte character */
+    uint pageno= wc>>8;
+    const uint16 *w= level->weights[pageno] + (wc & 0xFF) * level->lengths[pageno];
+    my_uca_2bytes_item_weight_cpy(dst, w);
+  }
+  else
+  {
+    my_uca_2bytes_item_set_not_applicable(dst);
+  }
+}
+
+
+static inline MY_UCA_2BYTES_ITEM *
+my_uca_level_booster_2bytes_item_addr(MY_UCA_LEVEL_BOOSTER *booster,
+                                      uchar a, uchar b)
+{
+  size_t w2offs= a * 256 + b;
+  return &booster->weight_strings_2bytes[w2offs];
+}
+
+
+static inline const MY_UCA_2BYTES_ITEM *
+my_uca_level_booster_2bytes_item_addr_const(const MY_UCA_LEVEL_BOOSTER *booster,
+                                            uchar a, uchar b)
+{
+  size_t w2offs= a * 256 + b;
+  return &booster->weight_strings_2bytes[w2offs];
+}
+
+
+static inline const MY_UCA_WEIGHT2 *
+my_uca_level_booster_simple_weight2_addr_const(
+                                        const MY_UCA_LEVEL_BOOSTER *booster,
+                                        uchar a, uchar b)
+{
+  uint offs= (uint) a * 256 + b;
+  return &booster->weight_strings_2bytes_to_1_or_2_weights[offs];
+}
+
+
+static void
+my_uca_level_booster_2bytes_disable2(MY_UCA_LEVEL_BOOSTER *booster,
+                                     uchar a, uchar b)
+{
+  MY_UCA_2BYTES_ITEM *dst= my_uca_level_booster_2bytes_item_addr(booster, a, b);
+  my_uca_2bytes_item_set_not_applicable(dst);
+}
+
+
+static void
+my_uca_level_booster_2bytes_disable_if_2byte_mb(MY_UCA_LEVEL_BOOSTER *booster,
+                                                CHARSET_INFO *cs,
+                                                my_wc_t wc)
+{
+  uchar tmp[MY_CS_MBMAXLEN];
+  int rc= my_ci_wc_mb(cs, wc, tmp, tmp + sizeof(tmp));
+  if (rc == 2)
+    my_uca_level_booster_2bytes_disable2(booster, tmp[0], tmp[1]);
+}
+
+
+static inline void
+my_uca_level_booster_2bytes_set_not_applicable_by_tail(
+                                                 MY_UCA_LEVEL_BOOSTER *booster,
+                                                 uchar tail)
+{
+  uint head;
+  for (head= 0; head < 256; head++)
+    my_uca_level_booster_2bytes_disable2(booster, (uchar) head, tail);
+}
+
+
+/*
+  Mark all byte pairs whose weight depend on the surrounding context
+  because of the given true contraction.
+*/
+static void
+my_uca_level_booster_2bytes_disable_contraction(MY_UCA_LEVEL_BOOSTER *booster,
+                                                const MY_CONTRACTION *c,
+                                                CHARSET_INFO *cs)
+{
+  /* Previous context sequences are handled by a separate routine */
+  DBUG_ASSERT(!c->with_context);
+
+  if (c->ch[0] < 0x80)
+  {
+    /*
+      2-byte pairs that end with an ASCII contraction head.
+      ...xAB...
+      Suppose AB is a contraction where A is an ASCII character.
+      Disable byte pairs xA (for all x=0x00..0xFF).
+    */
+    my_uca_level_booster_2bytes_set_not_applicable_by_tail(booster,
+                                                           (uchar) c->ch[0]);
+
+    /*
+      Disable 2-byte ASCII combinations that start
+      3-character (or longer) contractions.
+    */
+    if (c->ch[1] < 0x80 && c->ch[2] != 0)
+    {
+      /*
+         A 3+ character contraction that starts with two ASCII characters:
+           ...ABx...
+      */
+      my_uca_level_booster_2bytes_disable2(booster,
+                                           (uchar) c->ch[0],
+                                           (uchar) c->ch[1]);
+    }
+  }
+  else
+  {
+    /*
+      Disable 2-byte characters that start contractions:
+        ...[Aa][B]...    MB    +  ASCII
+        ...[Aa][Bb]..    MB    +  MB2
+        ...[Aa][Bbb]..   MB    +  MB3
+        ...[Aa][Bbbb]..  MB    +  MB4
+      The weight of the character [Aa] depends on what goes after it.
+    */
+    my_uca_level_booster_2bytes_disable_if_2byte_mb(booster, cs, c->ch[0]);
+  }
+}
+
+
+/*
+  Mark all byte pairs whose weight depend on the surrounding context
+  because of the given previous context sequence.
+*/
+static void
+my_uca_level_booster_2bytes_disable_previous_context(
+                                                 MY_UCA_LEVEL_BOOSTER *booster,
+                                                 const MY_CONTRACTION *c,
+                                                 CHARSET_INFO *cs)
+{
+  /* True contractions are handled by a separate routine */
+  DBUG_ASSERT(c->with_context);
+
+  if (c->ch[0] < 0x80 && c->ch[1] < 0x80)
+  {
+    DBUG_ASSERT(c->ch[2] == 0);
+    if (c->ch[2] == 0)
+    {
+      /*
+        A previous context pair with exactly two ASCII characters:
+          ...AB...
+        "A" is a look-behind character (the context).
+        "B" is a character that we need to generate a weight for.
+        The underlying code does not support handling these character
+        in a single shot yet. It works as follows at the moment:
+        - A is scanned separately from B and generates its independent weight.
+        - B is scanned separately on the next step and and generates its
+          context dependent weight (by looking behind).
+      */
+      my_uca_level_booster_2bytes_disable2(booster,
+                                           (uchar) c->ch[0],
+                                           (uchar) c->ch[1]);
+    }
+  }
+  else
+  {
+    /*
+      Disable 2-byte characters that start pairs with a previous context:
+        ...[Aa][B]...    MB    +  ASCII
+        ...[Aa][Bb]..    MB    +  MB
+      These characters can be actually scanned in a single shot,
+      but the relevant code in scanner_next() assumes previous context
+      head characters are ASCII only, so it sets the previous
+      character simply as sbeg[1].
+    */
+    my_uca_level_booster_2bytes_disable_if_2byte_mb(booster, cs, c->ch[0]);
+  }
+}
+
+
+/*
+  Set the weight of a 2-byte sequence,
+  or mark the sequence as not applicable for optimization.
+*/
+static void
+my_uca_2bytes_item_set_pair(MY_UCA_2BYTES_ITEM *dst,
+                            const MY_UCA_WEIGHT_LEVEL *level,
+                            CHARSET_INFO *cs,
+                            uchar a, uchar b)
+{
+  if (a < 0x80 && b < 0x80)
+    my_uca_2bytes_item_set_ascii2(dst, level, a, b);
+  else
+    my_uca_2bytes_item_set_non_ascii2(dst, level, cs, a, b);
+}
+
+
+/*
+  For every byte pair [00..FF][00..FF] set its weight,
+  or mark it as not applicable for optimization.
+*/
+static void
+my_uca_level_booster_2bytes_populate_pairs(MY_UCA_LEVEL_BOOSTER *booster,
+                                           const MY_UCA_WEIGHT_LEVEL *level,
+                                           CHARSET_INFO *cs)
+{
+  uint a, b;
+  for (a= 0; a < 256; a++)
+  {
+    for (b= 0; b < 256; b++)
+    {
+      MY_UCA_2BYTES_ITEM *dst;
+      dst= my_uca_level_booster_2bytes_item_addr(booster, (uchar) a, (uchar) b);
+      my_uca_2bytes_item_set_pair(dst, level, cs, (uchar) a, (uchar) b);
+    }
+  }
+}
+
+
+/*
+  Populate contractions consisting of two ASCII letters.
+  Only true contractions are handled here so far.
+  Previous context pairs are handled separately.
+*/
+static void
+my_uca_level_booster_2bytes_pupulate_ascii2_contractions(
+                                                 MY_UCA_LEVEL_BOOSTER *booster,
+                                                 const MY_CONTRACTIONS *list)
+{
+  size_t i;
+  for (i= 0; i < list->nitems; i++)
+  {
+    const MY_CONTRACTION *c= &list->item[i];
+    if (c->ch[0] < 0x80 && c->ch[1] < 0x80 && c->ch[2] == 0 &&
+        !c->with_context)
+    {
+      MY_UCA_2BYTES_ITEM *dst;
+      dst= my_uca_level_booster_2bytes_item_addr(booster,
+                                                 (uchar) c->ch[0],
+                                                 (uchar) c->ch[1]);
+      my_uca_2bytes_item_weight_cpy(dst, c->weight);
+    }
+  }
+}
+
+
+/*
+  Mark all byte pairs whose weight depend on the context
+  (because of contractions and previous context sequences)
+  as not applicable for optimization.
+*/
+static void
+my_uca_level_booster_2bytes_disable_context_dependent(
+                                              MY_UCA_LEVEL_BOOSTER *booster,
+                                              const MY_CONTRACTIONS *list,
+                                              CHARSET_INFO *cs)
+{
+  size_t i;
+  for (i= 0; i < list->nitems; i++)
+  {
+    const MY_CONTRACTION *c= &list->item[i];
+    if (c->with_context)
+      my_uca_level_booster_2bytes_disable_previous_context(booster, c, cs);
+    else
+      my_uca_level_booster_2bytes_disable_contraction(booster, c, cs);
+  }
+}
+
+
+/*
+  Populate the array of MY_UCA_WEIGHT2 for all possible byte pairs {a,b}
+  as follows:
+
+  Number of characters        Number of weights                      WEIGHT2
+  --------------------        -----------------                      ------
+  2 (two ASCII chars)         0  (both ignorable)                    {0,0} [IGN]
+  2 (two ASCII chars)         1  (e.g. Czech "ch")                   {X,0}
+  2 (two ASCII chars)         1  (e.g. ignorable + non-ignorable)    {X,0}
+  2 (two ASCII chars)         2  (two ASCII chars, one weight each)  {X,0}
+  2 (two ASCII chars)         3+ (contraction with a long expansion) {0,0} [E3]
+  1 (one 2-byte char)         0  (ignorable)                         {0,0} [IGN]
+  1 (one 2-byte char)         1                                      {X,0}
+  1 (one 2-byte char)         2  (short expansion, e.g. German SZ)   {X,Y}
+  1 (one 2-byte char)         3+ (long expansion)                    {0,0} [E3]
+  0 (incomplete 3/4-byte char)                                       {0,0} [INC]
+
+  All byte pairs that depend on the context (e.g. contraction parts)
+  and that were previously marked as such by
+  my_uca_level_booster_2bytes_disable_context_dependent()
+  set WEIGHT2 to {0,0} [CTX].
+
+  After the initialization, the array contains non-zero weights for
+  the most typical simple cases of mapping from 2-bytes to weights,
+  so inside strnncoll*() we can skip equal string prefixes much faster,
+  using a cheaper simpler code.
+*/
+static void
+my_uca_level_booster_weight2_populate(MY_UCA_LEVEL_BOOSTER *booster)
+{
+  size_t i;
+  for (i= 0; i < 0x10000; i++)
+  {
+    MY_UCA_WEIGHT2 *dst= &booster->weight_strings_2bytes_to_1_or_2_weights[i];
+    MY_UCA_2BYTES_ITEM *src= &booster->weight_strings_2bytes[i];
+    if (src->weight[0] && (!src->weight[1] || !src->weight[2]))
+    {
+      /*
+        Simplest mapping:
+        - Two ASCII characters make one or two weights
+        - One 2-byte character makes one or two weights
+        Handled by the simpler loop at the comparison time.
+      */
+      dst->weight[0]= src->weight[0];
+      dst->weight[1]= src->weight[1];
+    }
+    else
+    {
+      /*
+        More complex mapping:
+        - Ignorable                                 - see [IGN] above
+        - More than two weights                     - see [E3]  above
+        - Incomplete (a 3-byte or 4-byte char head) - see [INC] above
+        - Not applicable (context dependent)        - see [CTX] above
+        Handled by the full-featured slower loop at the comparison time.
+      */
+      dst->weight[0]= 0;
+      dst->weight[1]= 0;
+    }
+  }
+}
+
+
+static void
+my_uca_level_booster_1byte_to_1weight_standalone_populate(
+                                            MY_UCA_LEVEL_BOOSTER *dst,
+                                            const MY_UCA_WEIGHT_LEVEL *src)
+{
+  size_t i;
+  /* One array element for every possible byte value */
+  compile_time_assert(array_elements(dst->weight_1byte_to_1weight_standalone) ==
+                      256);
+  for (i= 0; i < 0x80; i++)
+  {
+    const uint16 *w= src->weights[0] + i * src->lengths[0];
+    dst->weight_1byte_to_1weight_standalone[i]= w[1] ? 0 : w[0];
+  }
+  for (i= 0x80; i < 0x100; i++)
+  {
+    /*
+      Invalid utf8 one-byte character.
+      Set weight to near-biggest possible uint16 value.
+      This makes a broken string greater than a non-broken string.
+    */
+    dst->weight_1byte_to_1weight_standalone[i]= (uint16) (0xFF00 + i);
+  }
+}
+
+
+static void
+my_uca_level_booster_populate(MY_UCA_LEVEL_BOOSTER *dst,
+                              const MY_UCA_WEIGHT_LEVEL *src,
+                              CHARSET_INFO *cs)
+{
+  my_uca_level_booster_1byte_to_1weight_standalone_populate(dst, src);
+  my_uca_level_booster_2bytes_populate_pairs(dst, src, cs);
+  my_uca_level_booster_2bytes_pupulate_ascii2_contractions(dst,
+                                                           &src->contractions);
+  my_uca_level_booster_2bytes_disable_context_dependent(dst,
+                                                        &src->contractions,
+                                                        cs);
+  my_uca_level_booster_weight2_populate(dst);
+}
+
+
+static MY_UCA_LEVEL_BOOSTER *
+my_uca_level_booster_alloc(MY_CHARSET_LOADER *loader)
+{
+  size_t nbytes= sizeof(MY_UCA_LEVEL_BOOSTER);
+  MY_UCA_LEVEL_BOOSTER *res;
+  if (!(res= (MY_UCA_LEVEL_BOOSTER *) (loader->once_alloc)(nbytes)))
+    return NULL;
+  bzero(res, nbytes);
+  return res;
+}
+
+
+static MY_UCA_LEVEL_BOOSTER *
+my_uca_level_booster_new(MY_CHARSET_LOADER *loader,
+                         CHARSET_INFO *cs,
+                         MY_UCA_WEIGHT_LEVEL *level)
+{
+  MY_UCA_LEVEL_BOOSTER *res;
+  if (!(res= my_uca_level_booster_alloc(loader)))
+    return NULL;
+  my_uca_level_booster_populate(res, level, cs);
+  return res;
+}
+
+
+/*
+  A helper data type to store a compound value consisting of
+  two UCA 16-bit weights, in the form:
+    weight[0] * 0x10000 + weight[1]
+*/
+typedef uint32 my_compound2_t;
+
+
+/*
+  Helper functions to handle compound weight values.
+
+  Make a compond value from weight[0] and weight[1].
+*/
+static inline my_compound2_t compound2_make(const uint16 *weights)
+{
+  return (my_compound2_t) weights[0] * 0x10000 + weights[1];
+}
+
+
+/*
+  Check if weight[0]s are equal in two compound values.
+*/
+static inline int compound2_weight0_equal(my_compound2_t a,
+                                          my_compound2_t b)
+{
+  return ((a ^ b) & 0xFFFF0000) == 0;
+}
+
+
+/*
+  Check if two compound values have incompatible weight[1]s.
+*/
+static inline int compound2_weight1_incompatible(my_compound2_t a,
+                                                 my_compound2_t b)
+{
+  return ((a & 0xFFFF) == 0) != ((b & 0xFFFF) == 0);
+}
+
+
+/*
+  Compare a simple prefix of two string using
+  "One or two bytes produce one or two weights" optimization.
+  Return the comparison result.
+*/
+static int
+my_uca_level_booster_simple_prefix_cmp(my_uca_scanner *sscanner,
+                                       my_uca_scanner *tscanner,
+                                       const MY_UCA_LEVEL_BOOSTER *booster)
+{
+  size_t slen= sscanner->send - sscanner->sbeg;
+  size_t tlen= tscanner->send - tscanner->sbeg;
+  size_t length= MY_MIN(slen, tlen);
+  for ( ; length >= 2; sscanner->sbeg+= 2, tscanner->sbeg+= 2, length-= 2)
+  {
+    uint32 cws, cwt;
+    const MY_UCA_WEIGHT2 *ws, *wt;
+    ws= my_uca_level_booster_simple_weight2_addr_const(booster,
+                                                       sscanner->sbeg[0],
+                                                       sscanner->sbeg[1]);
+    wt= my_uca_level_booster_simple_weight2_addr_const(booster,
+                                                       tscanner->sbeg[0],
+                                                       tscanner->sbeg[1]);
+    /*
+      By implementation, if weight[0] is 0 then weight[1] is also 0.
+    */
+    DBUG_ASSERT(!ws->weight[1] || ws->weight[0]);
+    DBUG_ASSERT(!wt->weight[1] || wt->weight[0]);
+
+    /*
+      If either of the two strings has not produced any weights at this
+      position then return 0, to make the caller switch to the slow loop.
+      Note: XXXX, YYYY, AAAA, BBBB in the below comments mean non-zero
+      unsigned 16-bit hex numbers.
+    */
+
+    if ((cws= compound2_make(ws->weight)) == 0)
+    {
+      /* [0000][0000] */
+      return 0; /*Can't continue: the first string produced no weights*/
+    }
+
+    if (cws == (cwt= compound2_make(wt->weight)))
+    {
+      /*
+        Compound weights are not zero and are equal:
+        - at least weight[0]>0
+        - whether weight[1]>0 is not important here
+        So we have:
+        - [AAAA][0000] vs [AAAA][0000], or
+        - [AAAA][BBBB] vs [AAAA][BBBB]
+      */
+      continue;
+    }
+
+    if (cwt == 0)
+    {
+      /* [0000][0000] */
+      return 0; /*Can't continue: the second string produced no weights*/
+    }
+
+    /*
+      Handle a special case with incompatible weights:
+      If weight[1] are incompatible:
+      - weight[1] in one string is zero (meaning no second weight), and
+      - weight[1] in the other string is not zero (meaning a real second weight)
+      then we cannot return a comparison result if weight[0]s appear to
+      be equal. Let's return 0 in this case, to make the caller switch to
+      the slow loop.
+    */
+    if (compound2_weight1_incompatible(cws, cwt) &&
+        compound2_weight0_equal(cws, cwt))
+    {
+      /*
+        Can't continue: incompatible weights:
+        - [AAAA][BBBB] vs [XXXX][0000], or
+        - [AAAA][0000] vs [XXXX][YYYY]
+      */
+      return 0;
+    }
+
+    /*
+      Compatible weights:
+      - [AAAA][BBBB] vs [XXXX][YYYY], or
+      - [AAAA][0000] vs [XXXX][0000]
+      Let's return the sign of the difference.
+    */
+    return cws < cwt ? -1 : +1;
+  }
+
+  if (length == 1 &&
+      sscanner->send - sscanner->sbeg == 1 &&
+      tscanner->send - tscanner->sbeg == 1) /* One byte left on both sides */
+  {
+    uint16 ws, wt;
+    if ((ws= booster->weight_1byte_to_1weight_standalone[sscanner->sbeg[0]]) &&
+        (wt= booster->weight_1byte_to_1weight_standalone[tscanner->sbeg[0]]))
+    {
+      /*
+        The increments below are important only if the two weights are equal:
+          the caller will check if both scanners reached line ends to
+          decide if it needs to continue with a slower loop.
+        But it's not harmful to increment even of the weights are different:
+          the caller will return on "greater" or "less",
+          so scanner positions are not important any more.
+        Let's always increment, to avoid a conditional jump.
+      */
+      sscanner->sbeg++;
+      tscanner->sbeg++;
+      return (int) ws - (int) wt;
+    }
+  }
+  return 0;
+}
+
+
 static my_bool
-init_weight_level(MY_CHARSET_LOADER *loader, MY_COLL_RULES *rules,
+init_weight_level(MY_CHARSET_LOADER *loader, CHARSET_INFO *cs,
+                  MY_COLL_RULES *rules,
                   MY_UCA_WEIGHT_LEVEL *dst, const MY_UCA_WEIGHT_LEVEL *src)
 {
-  MY_COLL_RULE *r, *rlast;
   int ncontractions= 0;
   size_t i, npages= (src->maxchar + 1) / 256;
 
@@ -33667,8 +34517,9 @@ init_weight_level(MY_CHARSET_LOADER *loader, MY_COLL_RULES *rules,
     Mark pages that will be otherwriten as NULL.
     We'll allocate their own memory.
   */
-  for (r= rules->rule, rlast= rules->rule + rules->nrules; r < rlast; r++)
+  for (i= 0; i < rules->nrules; i++)
   {
+    const MY_COLL_RULE *r= &rules->rule[i];
     if (!r->curr[1]) /* If not a contraction */
     {
       uint pagec= (r->curr[0] >> 8);
@@ -33697,7 +34548,7 @@ init_weight_level(MY_CHARSET_LOADER *loader, MY_COLL_RULES *rules,
 
   ncontractions += (int)src->contractions.nitems;
 
-  if ((my_uca_generate_pages(loader, dst, src, (uint)npages)))
+  if ((my_uca_generate_pages(loader, dst, rules->uca, src, (uint)npages)))
     return TRUE;
 
   if (ncontractions)
@@ -33714,9 +34565,9 @@ init_weight_level(MY_CHARSET_LOADER *loader, MY_COLL_RULES *rules,
     Now iterate through the rules, overwrite weights for the characters
     that appear in the rules, and put all contractions into contraction list.
   */
-  for (r= rules->rule; r < rlast;  r++)
+  for (i= 0; i < rules->nrules; i++)
   {
-    if (apply_one_rule(loader, rules, r, dst))
+    if (apply_one_rule(loader, rules, &rules->rule[i], dst))
       return TRUE;
   }
 
@@ -33726,17 +34577,29 @@ init_weight_level(MY_CHARSET_LOADER *loader, MY_COLL_RULES *rules,
   for (i= 0; i != src->contractions.nitems; i++)
   {
     MY_CONTRACTION *item= &src->contractions.item[i];
-    /*
-      TODO: calculate length from item->ch.
-      Generally contractions can consist of more than 2 characters.
-    */
-    uint length= 2;
+    size_t length= my_wstrnlen(item->ch, array_elements(item->ch));
     uint16 *weights= my_uca_init_one_contraction(&dst->contractions,
                                                  item->ch, length,
                                                  item->with_context);
-    memcpy(weights, item->weight, length * sizeof(uint16));
-    weights[length]= 0;
+    memcpy(weights, item->weight, sizeof(item->weight));
   }
+
+  if (ncontractions)
+  {
+    if (ncontractions > MY_UCA_CONTRACTION_HASH_ALLOC_ELEMENTS ||
+        my_uca_contraction_hash_allocate(&dst->contraction_hash, loader) ||
+        my_uca_contraction_hash_populate(&dst->contraction_hash,
+                                         &dst->contractions))
+    {
+      my_snprintf(loader->error, sizeof(loader->error),
+                  "Can't initialize %d contractions", (int) ncontractions);
+      return TRUE;
+    }
+  }
+
+  if (cs->mbminlen == 1)
+    dst->booster= my_uca_level_booster_new(loader, cs, dst);
+
   return FALSE;
 }
 
@@ -33750,8 +34613,8 @@ my_coll_init_uca(struct charset_info_st *cs, MY_CHARSET_LOADER *loader)
 {
   cs->pad_char= ' ';
   cs->m_ctype= my_charset_utf8mb3_unicode_ci.m_ctype;
-  if (!cs->caseinfo)
-    cs->caseinfo= &my_unicase_default;
+  if (!cs->casefold)
+    cs->casefold= &my_casefold_default;
   return create_tailoring(cs, loader);
 }
 
@@ -33764,7 +34627,8 @@ static size_t my_strnxfrmlen_any_uca(CHARSET_INFO *cs, size_t len)
 
 static size_t my_strnxfrmlen_any_uca_multilevel(CHARSET_INFO *cs, size_t len)
 {
-  return my_strnxfrmlen_any_uca(cs, len) * cs->levels_for_order;
+  return my_strnxfrmlen_any_uca(cs, len) *
+         my_count_bits_uint32(cs->levels_for_order);
 }
 
 
@@ -33803,12 +34667,82 @@ static void my_uca_handler_map(struct charset_info_st *cs,
   instead of generic.
 */
 #define MY_FUNCTION_NAME(x)   my_uca_ ## x ## _generic
-#define MY_MB_WC(scanner, wc, beg, end) (my_ci_mb_wc(scanner->cs, wc, beg, end))
+#define MY_MB_WC(scanner, param, wc, beg, end) (my_ci_mb_wc(param->cs, wc, beg, end))
 #define MY_LIKE_RANGE my_like_range_generic
 #define MY_UCA_ASCII_OPTIMIZE 0
 #define MY_UCA_COMPILE_CONTRACTIONS 1
 #define MY_UCA_COLL_INIT my_coll_init_uca
 #include "ctype-uca.inl"
+
+
+
+static my_bool
+my_uca_init_levels(MY_CHARSET_LOADER *loader, MY_UCA_INFO *dst,
+                   MY_COLL_RULES *rules,
+                   CHARSET_INFO *cs,
+                   const MY_UCA_INFO *src, uint level_flags)
+{
+  uint i;
+  for (i= 0;
+       level_flags;
+       i++, level_flags>>= 1)
+  {
+    if (!(level_flags & 1))
+      continue;
+    if (src->level[i].maxchar == 0)
+    {
+      my_snprintf(loader->error, sizeof(loader->error) - 1,
+                  "%s: no level #%d data for this Unicode version.",
+                  cs->coll_name.str, i + 1);
+      return TRUE;
+    }
+    if (init_weight_level(loader, cs, rules,
+                          &dst->level[i], &src->level[i]))
+      return TRUE;
+  }
+  return FALSE;
+}
+
+
+static my_bool
+my_uca_info_init(MY_CHARSET_LOADER *loader,
+                 MY_UCA_INFO *dst_uca,
+                 MY_COLL_RULES *rules,
+                 CHARSET_INFO *cs,
+                 const MY_UCA_INFO *src_uca,
+                 uint level_flags)
+{
+  /* Copy logical positions, version. */
+  *dst_uca= *src_uca;
+  /* But don't copy levels. */
+  bzero(&dst_uca->level, sizeof(dst_uca->level));
+  /* Now initialize levels */
+  return my_uca_init_levels(loader, dst_uca, rules, cs, src_uca, level_flags);
+}
+
+
+/*
+  Initialize (if needed) an element of the array my_uca1400_info_tailored[].
+  UCA1400 collations with equal character set and tailoring
+  (but with different level flags) share the same MY_UCA_INFO.
+*/
+static MY_UCA_INFO *
+my_uca1400_collation_get_initialized_shared_uca(MY_CHARSET_LOADER *loader,
+                                                struct charset_info_st *cs,
+                                                MY_COLL_RULES *rules,
+                                                const MY_UCA_INFO *src_uca,
+                                                uint id)
+{
+  my_cs_encoding_t enc= my_uca1400_collation_id_to_charset_id(id);
+  uint tailoring= my_uca1400_collation_id_to_tailoring_id(id);
+  MY_UCA_INFO *dst_uca= &my_uca1400_info_tailored[enc][tailoring];
+  DBUG_ASSERT(my_collation_id_is_uca1400(id));
+  if (!dst_uca->level[0].weights/*Check if already initialized*/ &&
+     (my_uca_info_init(loader, dst_uca, rules, cs, src_uca,
+                       (1<<MY_UCA_WEIGHT_LEVELS)-1)))
+    return NULL; /* EOM or an error in rules */
+  return dst_uca;
+}
 
 
 /*
@@ -33833,9 +34767,8 @@ create_tailoring(struct charset_info_st *cs,
                           MY_CHARSET_LOADER *loader)
 {
   MY_COLL_RULES rules;
-  MY_UCA_INFO new_uca, *src_uca= NULL;
+  MY_UCA_INFO *src_uca= NULL;
   int rc= 0;
-  uint i;
 
   *loader->error= '\0';
 
@@ -33845,7 +34778,6 @@ create_tailoring(struct charset_info_st *cs,
   memset(&rules, 0, sizeof(rules));
   rules.loader= loader;
   rules.uca= cs->uca ? cs->uca : &my_uca_v400; /* For logical positions, etc */
-  memset(&new_uca, 0, sizeof(new_uca));
 
   /* Parse ICU Collation Customization expression */
   if ((rc= my_coll_rule_parse(&rules,
@@ -33856,46 +34788,68 @@ create_tailoring(struct charset_info_st *cs,
   if (rules.version == 520)           /* Unicode-5.2.0 requested */
   {
     src_uca= &my_uca_v520;
-    cs->caseinfo= &my_unicase_unicode520;
-    if (cs->mbminlen == 1 && cs->mbmaxlen >=3)
-    {
-      cs->caseup_multiply= 2;
-      cs->casedn_multiply= 2;
-    }
+    cs->casefold= &my_casefold_unicode520;
+  }
+  else if (rules.version == 1400)     /* Unicode-14.0.0 */
+  {
+    src_uca= &my_uca_v1400;
+    cs->casefold= &my_casefold_unicode1400;
   }
   else if (rules.version == 400)      /* Unicode-4.0.0 requested */
   {
     src_uca= &my_uca_v400;
-    cs->caseinfo= &my_unicase_default;
+    cs->casefold= &my_casefold_default;
   }
   else                                /* No Unicode version specified */
   {
     src_uca= cs->uca ? cs->uca : &my_uca_v400;
-    if (!cs->caseinfo)
-      cs->caseinfo= &my_unicase_default;
+    if (!cs->casefold)
+      cs->casefold= &my_casefold_default;
   }
-  cs->levels_for_order= rules.strength ? rules.strength : 1;
+  if (rules.strength)
+    my_ci_set_strength(cs, rules.strength);
+  else if (!cs->levels_for_order)
+    my_ci_set_strength(cs, 1);
 
-  for (i= 0; i != cs->levels_for_order; i++)
+  if (!rules.with_anomalies_on_ascii_range)
+    cs->state|= MY_CS_ASCII_STD_UCA;
+  if (!rules.with_anomalies_on_digits)
   {
-    if ((rc= (src_uca->level[i].maxchar == 0)))
+    cs->state|= MY_CS_DIGITS_STD;
+    if (!rules.with_anomalies_on_dot_minus)
+      cs->state|= MY_CS_ASCII_MINUS_DOT_DIGITS;
+  }
+
+  if (my_collation_id_is_mysql_uca0900(cs->number))
+  {
+    uint id1400= mysql_0900_mapping[cs->number - mysql_0900_collation_start].
+                                                                collation_id;
+    if (!(cs->uca= my_uca1400_collation_get_initialized_shared_uca(loader, cs,
+                                                                   &rules,
+                                                                   src_uca,
+                                                                   id1400)))
+      goto ex;
+  }
+  else if (my_collation_id_is_uca1400(cs->number))
+  {
+    if (!(cs->uca= my_uca1400_collation_get_initialized_shared_uca(loader, cs,
+                                                                   &rules,
+                                                                   src_uca,
+                                                                   cs->number)))
+      goto ex;
+  }
+  else
+  {
+    if (!(cs->uca= (MY_UCA_INFO *) (loader->once_alloc)(sizeof(MY_UCA_INFO))))
     {
-      my_snprintf(loader->error, sizeof(loader->error) - 1,
-                  "%s: no level #%d data for this Unicode version.",
-                  cs->coll_name.str, i + 1);
+      rc= 1;
       goto ex;
     }
-    if ((rc= init_weight_level(loader, &rules,
-                               &new_uca.level[i], &src_uca->level[i])))
+    if ((rc= my_uca_info_init(loader, cs->uca, &rules, cs, src_uca,
+                              cs->levels_for_order)))
       goto ex;
   }
 
-  if (!(cs->uca= (MY_UCA_INFO *) (loader->once_alloc)(sizeof(MY_UCA_INFO))))
-  {
-    rc= 1;
-    goto ex;
-  }
-  cs->uca[0]= new_uca;
   if (cs->levels_for_order > 1)
     cs->coll= (cs->state & MY_CS_NOPAD) ?
                &my_uca_collation_handler_nopad_multilevel_generic :
@@ -33913,7 +34867,7 @@ ex:
 
 #include "ctype-ucs2.h"
 #define MY_FUNCTION_NAME(x)   my_uca_ ## x ## _ucs2
-#define MY_MB_WC(scanner, wc, beg, end) (my_mb_wc_ucs2_quick(wc, beg, end))
+#define MY_MB_WC(scanner, param, wc, beg, end) (my_mb_wc_ucs2_quick(wc, beg, end))
 #define MY_LIKE_RANGE my_like_range_generic
 #define MY_UCA_ASCII_OPTIMIZE 0
 #define MY_UCA_COMPILE_CONTRACTIONS 1
@@ -33938,19 +34892,17 @@ struct charset_info_st my_charset_ucs2_unicode_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -33970,19 +34922,17 @@ struct charset_info_st my_charset_ucs2_icelandic_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34002,19 +34952,17 @@ struct charset_info_st my_charset_ucs2_latvian_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34034,19 +34982,17 @@ struct charset_info_st my_charset_ucs2_romanian_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34066,19 +35012,17 @@ struct charset_info_st my_charset_ucs2_slovenian_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34098,19 +35042,17 @@ struct charset_info_st my_charset_ucs2_polish_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34130,19 +35072,17 @@ struct charset_info_st my_charset_ucs2_estonian_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34162,19 +35102,17 @@ struct charset_info_st my_charset_ucs2_spanish_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34194,19 +35132,17 @@ struct charset_info_st my_charset_ucs2_swedish_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34226,19 +35162,17 @@ struct charset_info_st my_charset_ucs2_turkish_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_turkish,/* caseinfo     */
+    &my_casefold_turkish,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34258,19 +35192,17 @@ struct charset_info_st my_charset_ucs2_czech_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34291,19 +35223,17 @@ struct charset_info_st my_charset_ucs2_danish_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34323,19 +35253,17 @@ struct charset_info_st my_charset_ucs2_lithuanian_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34355,19 +35283,17 @@ struct charset_info_st my_charset_ucs2_slovak_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34387,19 +35313,17 @@ struct charset_info_st my_charset_ucs2_spanish2_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34420,19 +35344,17 @@ struct charset_info_st my_charset_ucs2_roman_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34453,19 +35375,17 @@ struct charset_info_st my_charset_ucs2_persian_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34486,19 +35406,17 @@ struct charset_info_st my_charset_ucs2_esperanto_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34519,19 +35437,17 @@ struct charset_info_st my_charset_ucs2_hungarian_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,			/* mbminlen     */
     2,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34551,19 +35467,17 @@ struct charset_info_st my_charset_ucs2_sinhala_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     2,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34585,19 +35499,17 @@ struct charset_info_st my_charset_ucs2_german2_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     2,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34617,19 +35529,17 @@ struct charset_info_st my_charset_ucs2_croatian_mysql561_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     2,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34650,19 +35560,17 @@ struct charset_info_st my_charset_ucs2_croatian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     2,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34680,22 +35588,20 @@ struct charset_info_st my_charset_ucs2_myanmar_uca_ci=
     NULL,                /* to_lower     */
     NULL,                /* to_upper     */
     NULL,                /* sort_order   */
-    NULL,                /* uca          */
+    &my_uca_v520,        /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_unicode520,/* caseinfo   */
+    &my_casefold_unicode520,/* casefold  */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     2,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34716,19 +35622,17 @@ struct charset_info_st my_charset_ucs2_thai_520_w2=
     &my_uca_v520_th,     /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_unicode520,/* caseinfo   */
+    &my_casefold_unicode520,/* casefold  */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     4,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     2,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    2,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S2,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_multilevel_ucs2
 };
@@ -34748,19 +35652,17 @@ struct charset_info_st my_charset_ucs2_unicode_520_ci=
     &my_uca_v520,       /* uca          */
     NULL,               /* tab_to_uni   */
     NULL,               /* tab_from_uni */
-    &my_unicase_unicode520,/* caseinfo  */
+    &my_casefold_unicode520,/* casefold */
     NULL,               /* state_map    */
     NULL,               /* ident_map    */
     8,                  /* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,                  /* mbminlen     */
     2,                  /* mbmaxlen     */
     9,                  /* min_sort_char */
     0xFFFF,             /* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34781,19 +35683,17 @@ struct charset_info_st my_charset_ucs2_vietnamese_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     2,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_ucs2
 };
@@ -34814,19 +35714,17 @@ struct charset_info_st my_charset_ucs2_unicode_nopad_ci=
     NULL,                      /* uca              */
     NULL,                      /* tab_to_uni       */
     NULL,                      /* tab_from_uni     */
-    &my_unicase_default,       /* caseinfo         */
+    &my_casefold_default,      /* casefold         */
     NULL,                      /* state_map        */
     NULL,                      /* ident_map        */
     8,                         /* strxfrm_multiply */
-    1,                         /* caseup_multiply  */
-    1,                         /* casedn_multiply  */
     2,                         /* mbminlen         */
     2,                         /* mbmaxlen         */
     9,                         /* min_sort_char    */
     0xFFFF,                    /* max_sort_char    */
     ' ',                       /* pad char         */
     0,                         /* escape_with_backslash_is_dangerous */
-    1,                         /* levels_for_order */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_nopad_ucs2
 };
@@ -34847,19 +35745,17 @@ struct charset_info_st my_charset_ucs2_unicode_520_nopad_ci=
     &my_uca_v520,               /* uca              */
     NULL,                       /* tab_to_uni       */
     NULL,                       /* tab_from_uni     */
-    &my_unicase_unicode520,     /* caseinfo         */
+    &my_casefold_unicode520,    /* casefold         */
     NULL,                       /* state_map        */
     NULL,                       /* ident_map        */
     8,                          /* strxfrm_multiply */
-    1,                          /* caseup_multiply  */
-    1,                          /* casedn_multiply  */
     2,                          /* mbminlen         */
     2,                          /* mbmaxlen         */
     9,                          /* min_sort_char    */
     0xFFFF,                     /* max_sort_char    */
     ' ',                        /* pad char         */
     0,                          /* escape_with_backslash_is_dangerous */
-    1,                          /* levels_for_order */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_ucs2_handler,
     &my_uca_collation_handler_nopad_ucs2
 };
@@ -34875,7 +35771,7 @@ my_uca_coll_init_utf8mb3(struct charset_info_st *cs, MY_CHARSET_LOADER *loader);
 
 #include "ctype-utf8.h"
 #define MY_FUNCTION_NAME(x)   my_uca_ ## x ## _utf8mb3
-#define MY_MB_WC(scanner, wc, beg, end) (my_mb_wc_utf8mb3_quick(wc, beg, end))
+#define MY_MB_WC(scanner, param, wc, beg, end) (my_mb_wc_utf8mb3_quick(wc, beg, end))
 #define MY_LIKE_RANGE my_like_range_mb
 #define MY_UCA_ASCII_OPTIMIZE 1
 #define MY_UCA_COMPILE_CONTRACTIONS 1
@@ -34883,7 +35779,7 @@ my_uca_coll_init_utf8mb3(struct charset_info_st *cs, MY_CHARSET_LOADER *loader);
 #include "ctype-uca.inl"
 
 #define MY_FUNCTION_NAME(x)   my_uca_ ## x ## _no_contractions_utf8mb3
-#define MY_MB_WC(scanner, wc, beg, end) (my_mb_wc_utf8mb3_quick(wc, beg, end))
+#define MY_MB_WC(scanner, param, wc, beg, end) (my_mb_wc_utf8mb3_quick(wc, beg, end))
 #define MY_LIKE_RANGE my_like_range_mb
 #define MY_UCA_ASCII_OPTIMIZE 1
 #define MY_UCA_COMPILE_CONTRACTIONS 0
@@ -34949,19 +35845,17 @@ struct charset_info_st my_charset_utf8mb3_unicode_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -34982,19 +35876,17 @@ struct charset_info_st my_charset_utf8mb3_icelandic_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35014,19 +35906,17 @@ struct charset_info_st my_charset_utf8mb3_latvian_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35046,19 +35936,17 @@ struct charset_info_st my_charset_utf8mb3_romanian_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35078,19 +35966,17 @@ struct charset_info_st my_charset_utf8mb3_slovenian_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35110,19 +35996,17 @@ struct charset_info_st my_charset_utf8mb3_polish_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35142,19 +36026,17 @@ struct charset_info_st my_charset_utf8mb3_estonian_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35174,19 +36056,17 @@ struct charset_info_st my_charset_utf8mb3_spanish_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35206,19 +36086,17 @@ struct charset_info_st my_charset_utf8mb3_swedish_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35238,19 +36116,17 @@ struct charset_info_st my_charset_utf8mb3_turkish_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_turkish,/* caseinfo     */
+    &my_casefold_turkish,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    2,                  /* caseup_multiply  */
-    2,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35270,19 +36146,17 @@ struct charset_info_st my_charset_utf8mb3_czech_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35303,19 +36177,17 @@ struct charset_info_st my_charset_utf8mb3_danish_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35335,19 +36207,17 @@ struct charset_info_st my_charset_utf8mb3_lithuanian_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35367,19 +36237,17 @@ struct charset_info_st my_charset_utf8mb3_slovak_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35399,19 +36267,17 @@ struct charset_info_st my_charset_utf8mb3_spanish2_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35431,19 +36297,17 @@ struct charset_info_st my_charset_utf8mb3_roman_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35463,19 +36327,17 @@ struct charset_info_st my_charset_utf8mb3_persian_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35495,19 +36357,17 @@ struct charset_info_st my_charset_utf8mb3_esperanto_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35527,19 +36387,17 @@ struct charset_info_st my_charset_utf8mb3_hungarian_uca_ci=
     NULL,		/* uca          */
     NULL,		/* tab_to_uni   */
     NULL,		/* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,		/* state_map    */
     NULL,		/* ident_map    */
     8,			/* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,			/* mbminlen     */
     3,			/* mbmaxlen     */
     9,			/* min_sort_char */
     0xFFFF,		/* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35559,19 +36417,17 @@ struct charset_info_st my_charset_utf8mb3_sinhala_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     3,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35592,19 +36448,17 @@ struct charset_info_st my_charset_utf8mb3_german2_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     3,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35624,19 +36478,17 @@ struct charset_info_st my_charset_utf8mb3_croatian_mysql561_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     3,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35657,19 +36509,17 @@ struct charset_info_st my_charset_utf8mb3_croatian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     3,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35687,22 +36537,20 @@ struct charset_info_st my_charset_utf8mb3_myanmar_uca_ci=
     NULL,                /* to_lower     */
     NULL,                /* to_upper     */
     NULL,                /* sort_order   */
-    NULL,                /* uca          */
+    &my_uca_v520,        /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_unicode520,/* caseinfo   */
+    &my_casefold_unicode520,/* casefold  */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    2,                   /* caseup_multiply  */
-    2,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     3,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35723,19 +36571,17 @@ struct charset_info_st my_charset_utf8mb3_unicode_520_ci=
     &my_uca_v520,        /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_unicode520,/* caseinfo   */
+    &my_casefold_unicode520,/* casefold  */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    2,                   /* caseup_multiply  */
-    2,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     3,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35755,19 +36601,17 @@ struct charset_info_st my_charset_utf8mb3_thai_520_w2=
     &my_uca_v520_th,     /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_unicode520,/* caseinfo   */
+    &my_casefold_unicode520,/* casefold  */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     4,                   /* strxfrm_multiply */
-    2,                   /* caseup_multiply  */
-    2,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     3,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    2,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S2,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_multilevel_utf8mb3
 };
@@ -35787,19 +36631,17 @@ struct charset_info_st my_charset_utf8mb3_vietnamese_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     3,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_utf8mb3
 };
@@ -35820,19 +36662,17 @@ struct charset_info_st my_charset_utf8mb3_unicode_nopad_ci=
     NULL,                          /* uca              */
     NULL,                          /* tab_to_uni       */
     NULL,                          /* tab_from_uni     */
-    &my_unicase_default,           /* caseinfo         */
+    &my_casefold_default,          /* casefold         */
     NULL,                          /* state_map        */
     NULL,                          /* ident_map        */
     8,                             /* strxfrm_multiply */
-    1,                             /* caseup_multiply  */
-    1,                             /* casedn_multiply  */
     1,                             /* mbminlen         */
     3,                             /* mbmaxlen         */
     9,                             /* min_sort_char    */
     0xFFFF,                        /* max_sort_char    */
     ' ',                           /* pad char         */
     0,                             /* escape_with_backslash_is_dangerous */
-    1,                             /* levels_for_order */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_nopad_utf8mb3
 };
@@ -35853,19 +36693,17 @@ struct charset_info_st my_charset_utf8mb3_unicode_520_nopad_ci=
     &my_uca_v520,                       /* uca              */
     NULL,                               /* tab_to_uni       */
     NULL,                               /* tab_from_uni     */
-    &my_unicase_unicode520,             /* caseinfo         */
+    &my_casefold_unicode520,            /* casefold         */
     NULL,                               /* state_map        */
     NULL,                               /* ident_map        */
     8,                                  /* strxfrm_multiply */
-    2,                                  /* caseup_multiply  */
-    2,                                  /* casedn_multiply  */
     1,                                  /* mbminlen         */
     3,                                  /* mbmaxlen         */
     9,                                  /* min_sort_char    */
     0xFFFF,                             /* max_sort_char    */
     ' ',                                /* pad char         */
     0,                                  /* escape_with_backslash_is_dangerous */
-    1,                                  /* levels_for_order */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb3_handler,
     &my_uca_collation_handler_nopad_utf8mb3
 };
@@ -35880,7 +36718,7 @@ my_uca_coll_init_utf8mb4(struct charset_info_st *cs, MY_CHARSET_LOADER *loader);
 
 
 #define MY_FUNCTION_NAME(x)   my_uca_ ## x ## _utf8mb4
-#define MY_MB_WC(scanner, wc, beg, end) (my_mb_wc_utf8mb4_quick(wc, beg, end))
+#define MY_MB_WC(scanner, param, wc, beg, end) (my_mb_wc_utf8mb4_quick(wc, beg, end))
 #define MY_LIKE_RANGE my_like_range_mb
 #define MY_UCA_ASCII_OPTIMIZE 1
 #define MY_UCA_COMPILE_CONTRACTIONS 1
@@ -35888,7 +36726,7 @@ my_uca_coll_init_utf8mb4(struct charset_info_st *cs, MY_CHARSET_LOADER *loader);
 #include "ctype-uca.inl"
 
 #define MY_FUNCTION_NAME(x)   my_uca_ ## x ## _no_contractions_utf8mb4
-#define MY_MB_WC(scanner, wc, beg, end) (my_mb_wc_utf8mb4_quick(wc, beg, end))
+#define MY_MB_WC(scanner, param, wc, beg, end) (my_mb_wc_utf8mb4_quick(wc, beg, end))
 #define MY_LIKE_RANGE my_like_range_mb
 #define MY_UCA_ASCII_OPTIMIZE 1
 #define MY_UCA_COMPILE_CONTRACTIONS 0
@@ -35928,19 +36766,17 @@ struct charset_info_st my_charset_utf8mb4_unicode_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -35961,19 +36797,17 @@ struct charset_info_st my_charset_utf8mb4_icelandic_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -35993,19 +36827,17 @@ struct charset_info_st my_charset_utf8mb4_latvian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36025,19 +36857,17 @@ struct charset_info_st my_charset_utf8mb4_romanian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36057,19 +36887,17 @@ struct charset_info_st my_charset_utf8mb4_slovenian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36089,19 +36917,17 @@ struct charset_info_st my_charset_utf8mb4_polish_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36121,19 +36947,17 @@ struct charset_info_st my_charset_utf8mb4_estonian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36153,19 +36977,17 @@ struct charset_info_st my_charset_utf8mb4_spanish_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36185,19 +37007,17 @@ struct charset_info_st my_charset_utf8mb4_swedish_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36217,19 +37037,17 @@ struct charset_info_st my_charset_utf8mb4_turkish_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_turkish, /* caseinfo     */
+    &my_casefold_turkish,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    2,                   /* caseup_multiply  */
-    2,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36249,19 +37067,17 @@ struct charset_info_st my_charset_utf8mb4_czech_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36282,19 +37098,17 @@ struct charset_info_st my_charset_utf8mb4_danish_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36314,19 +37128,17 @@ struct charset_info_st my_charset_utf8mb4_lithuanian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36346,19 +37158,17 @@ struct charset_info_st my_charset_utf8mb4_slovak_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36378,19 +37188,17 @@ struct charset_info_st my_charset_utf8mb4_spanish2_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36410,19 +37218,17 @@ struct charset_info_st my_charset_utf8mb4_roman_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36442,19 +37248,17 @@ struct charset_info_st my_charset_utf8mb4_persian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36474,19 +37278,17 @@ struct charset_info_st my_charset_utf8mb4_esperanto_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36506,19 +37308,17 @@ struct charset_info_st my_charset_utf8mb4_hungarian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36538,19 +37338,17 @@ struct charset_info_st my_charset_utf8mb4_sinhala_uca_ci=
     NULL,               /* uca          */
     NULL,               /* tab_to_uni   */
     NULL,               /* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,               /* state_map    */
     NULL,               /* ident_map    */
     8,                  /* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,                  /* mbminlen      */
     4,                  /* mbmaxlen      */
     9,                  /* min_sort_char */
     0xFFFF,             /* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36570,19 +37368,17 @@ struct charset_info_st my_charset_utf8mb4_german2_uca_ci=
     NULL,               /* uca          */
     NULL,               /* tab_to_uni   */
     NULL,               /* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,               /* state_map    */
     NULL,               /* ident_map    */
     8,                  /* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,                  /* mbminlen      */
     4,                  /* mbmaxlen      */
     9,                  /* min_sort_char */
     0xFFFF,             /* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36602,19 +37398,17 @@ struct charset_info_st my_charset_utf8mb4_croatian_mysql561_uca_ci=
     NULL,               /* uca          */
     NULL,               /* tab_to_uni   */
     NULL,               /* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,               /* state_map    */
     NULL,               /* ident_map    */
     8,                  /* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,                  /* mbminlen     */
     4,                  /* mbmaxlen     */
     9,                  /* min_sort_char */
     0xFFFF,             /* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36635,19 +37429,17 @@ struct charset_info_st my_charset_utf8mb4_croatian_uca_ci=
     NULL,               /* uca          */
     NULL,               /* tab_to_uni   */
     NULL,               /* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,               /* state_map    */
     NULL,               /* ident_map    */
     8,                  /* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,                  /* mbminlen     */
     4,                  /* mbmaxlen     */
     9,                  /* min_sort_char */
     0xFFFF,             /* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36665,22 +37457,20 @@ struct charset_info_st my_charset_utf8mb4_myanmar_uca_ci=
     NULL,               /* to_lower     */
     NULL,               /* to_upper     */
     NULL,               /* sort_order   */
-    NULL,               /* uca          */
+    &my_uca_v520,       /* uca          */
     NULL,               /* tab_to_uni   */
     NULL,               /* tab_from_uni */
-    &my_unicase_unicode520,/* caseinfo  */
+    &my_casefold_unicode520,/* casefold */
     NULL,               /* state_map    */
     NULL,               /* ident_map    */
     8,                  /* strxfrm_multiply */
-    2,                  /* caseup_multiply  */
-    2,                  /* casedn_multiply  */
     1,                  /* mbminlen     */
     4,                  /* mbmaxlen     */
     9,                  /* min_sort_char */
     0xFFFF,             /* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36700,19 +37490,17 @@ struct charset_info_st my_charset_utf8mb4_thai_520_w2=
     &my_uca_v520_th,     /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_unicode520,/* caseinfo   */
+    &my_casefold_unicode520,/* casefold  */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     4,                   /* strxfrm_multiply */
-    2,                   /* caseup_multiply  */
-    2,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    2,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S2,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_multilevel_utf8mb4
 };
@@ -36732,19 +37520,17 @@ struct charset_info_st my_charset_utf8mb4_unicode_520_ci=
     &my_uca_v520,        /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_unicode520,/* caseinfo   */
+    &my_casefold_unicode520,/* casefold  */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    2,                   /* caseup_multiply  */
-    2,                   /* casedn_multiply  */
     1,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0x10FFFF,            /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36765,19 +37551,17 @@ struct charset_info_st my_charset_utf8mb4_vietnamese_ci=
     NULL,               /* uca          */
     NULL,               /* tab_to_uni   */
     NULL,               /* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,               /* state_map    */
     NULL,               /* ident_map    */
     8,                  /* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     1,                  /* mbminlen      */
     4,                  /* mbmaxlen      */
     9,                  /* min_sort_char */
     0xFFFF,             /* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_utf8mb4
 };
@@ -36798,19 +37582,17 @@ struct charset_info_st my_charset_utf8mb4_unicode_nopad_ci=
     NULL,                           /* uca              */
     NULL,                           /* tab_to_uni       */
     NULL,                           /* tab_from_uni     */
-    &my_unicase_default,            /* caseinfo         */
+    &my_casefold_default,           /* casefold         */
     NULL,                           /* state_map        */
     NULL,                           /* ident_map        */
     8,                              /* strxfrm_multiply */
-    1,                              /* caseup_multiply  */
-    1,                              /* casedn_multiply  */
     1,                              /* mbminlen         */
     4,                              /* mbmaxlen         */
     9,                              /* min_sort_char    */
     0xFFFF,                         /* max_sort_char    */
     ' ',                            /* pad char         */
     0,                              /* escape_with_backslash_is_dangerous */
-    1,                              /* levels_for_order */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_nopad_utf8mb4
 };
@@ -36831,19 +37613,17 @@ struct charset_info_st my_charset_utf8mb4_unicode_520_nopad_ci=
     &my_uca_v520,                   /* uca              */
     NULL,                           /* tab_to_uni       */
     NULL,                           /* tab_from_uni     */
-    &my_unicase_unicode520,         /* caseinfo         */
+    &my_casefold_unicode520,        /* casefold         */
     NULL,                           /* state_map        */
     NULL,                           /* ident_map        */
     8,                              /* strxfrm_multiply */
-    2,                              /* caseup_multiply  */
-    2,                              /* casedn_multiply  */
     1,                              /* mbminlen         */
     4,                              /* mbmaxlen         */
     9,                              /* min_sort_char    */
     0x10FFFF,                       /* max_sort_char    */
     ' ',                            /* pad char         */
     0,                              /* escape_with_backslash_is_dangerous */
-    1,                              /* levels_for_order */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf8mb4_handler,
     &my_uca_collation_handler_nopad_utf8mb4
 };
@@ -36856,7 +37636,7 @@ struct charset_info_st my_charset_utf8mb4_unicode_520_nopad_ci=
 
 #include "ctype-utf32.h"
 #define MY_FUNCTION_NAME(x)   my_uca_ ## x ## _utf32
-#define MY_MB_WC(scanner, wc, beg, end) (my_mb_wc_utf32_quick(wc, beg, end))
+#define MY_MB_WC(scanner, param, wc, beg, end) (my_mb_wc_utf32_quick(wc, beg, end))
 #define MY_LIKE_RANGE my_like_range_generic
 #define MY_UCA_ASCII_OPTIMIZE 0
 #define MY_UCA_COMPILE_CONTRACTIONS 1
@@ -36883,19 +37663,17 @@ struct charset_info_st my_charset_utf32_unicode_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -36916,19 +37694,17 @@ struct charset_info_st my_charset_utf32_icelandic_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -36948,19 +37724,17 @@ struct charset_info_st my_charset_utf32_latvian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -36980,19 +37754,17 @@ struct charset_info_st my_charset_utf32_romanian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37012,19 +37784,17 @@ struct charset_info_st my_charset_utf32_slovenian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37044,19 +37814,17 @@ struct charset_info_st my_charset_utf32_polish_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37076,19 +37844,17 @@ struct charset_info_st my_charset_utf32_estonian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37108,19 +37874,17 @@ struct charset_info_st my_charset_utf32_spanish_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37140,19 +37904,17 @@ struct charset_info_st my_charset_utf32_swedish_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37172,19 +37934,17 @@ struct charset_info_st my_charset_utf32_turkish_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_turkish, /* caseinfo     */
+    &my_casefold_turkish,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37204,19 +37964,17 @@ struct charset_info_st my_charset_utf32_czech_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37237,19 +37995,17 @@ struct charset_info_st my_charset_utf32_danish_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37269,19 +38025,17 @@ struct charset_info_st my_charset_utf32_lithuanian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37301,19 +38055,17 @@ struct charset_info_st my_charset_utf32_slovak_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37333,19 +38085,17 @@ struct charset_info_st my_charset_utf32_spanish2_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37365,19 +38115,17 @@ struct charset_info_st my_charset_utf32_roman_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37397,19 +38145,17 @@ struct charset_info_st my_charset_utf32_persian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37429,19 +38175,17 @@ struct charset_info_st my_charset_utf32_esperanto_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37461,19 +38205,17 @@ struct charset_info_st my_charset_utf32_hungarian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37493,19 +38235,17 @@ struct charset_info_st my_charset_utf32_sinhala_uca_ci=
     NULL,               /* uca          */
     NULL,               /* tab_to_uni   */
     NULL,               /* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,               /* state_map    */
     NULL,               /* ident_map    */
     8,                  /* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     4,                  /* mbminlen     */
     4,                  /* mbmaxlen     */
     9,                  /* min_sort_char */
     0xFFFF,             /* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37525,19 +38265,17 @@ struct charset_info_st my_charset_utf32_german2_uca_ci=
     NULL,               /* uca          */
     NULL,               /* tab_to_uni   */
     NULL,               /* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,               /* state_map    */
     NULL,               /* ident_map    */
     8,                  /* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     4,                  /* mbminlen     */
     4,                  /* mbmaxlen     */
     9,                  /* min_sort_char */
     0xFFFF,             /* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37557,19 +38295,17 @@ struct charset_info_st my_charset_utf32_croatian_mysql561_uca_ci=
     NULL,               /* uca          */
     NULL,               /* tab_to_uni   */
     NULL,               /* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,               /* state_map    */
     NULL,               /* ident_map    */
     8,                  /* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     4,                  /* mbminlen     */
     4,                  /* mbmaxlen     */
     9,                  /* min_sort_char */
     0xFFFF,             /* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37589,19 +38325,17 @@ struct charset_info_st my_charset_utf32_croatian_uca_ci=
     NULL,               /* uca          */
     NULL,               /* tab_to_uni   */
     NULL,               /* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,               /* state_map    */
     NULL,               /* ident_map    */
     8,                  /* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     4,                  /* mbminlen     */
     4,                  /* mbmaxlen     */
     9,                  /* min_sort_char */
     0xFFFF,             /* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37619,22 +38353,20 @@ struct charset_info_st my_charset_utf32_myanmar_uca_ci=
     NULL,               /* to_lower     */
     NULL,               /* to_upper     */
     NULL,               /* sort_order   */
-    NULL,               /* uca          */
+    &my_uca_v520,       /* uca          */
     NULL,               /* tab_to_uni   */
     NULL,               /* tab_from_uni */
-    &my_unicase_unicode520,/* caseinfo   */
+    &my_casefold_unicode520,/* casefold */
     NULL,               /* state_map    */
     NULL,               /* ident_map    */
     8,                  /* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     4,                  /* mbminlen     */
     4,                  /* mbmaxlen     */
     9,                  /* min_sort_char */
     0xFFFF,             /* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37655,19 +38387,17 @@ struct charset_info_st my_charset_utf32_thai_520_w2=
     &my_uca_v520_th,    /* uca          */
     NULL,               /* tab_to_uni   */
     NULL,               /* tab_from_uni */
-    &my_unicase_unicode520,/* caseinfo  */
+    &my_casefold_unicode520,/* casefold */
     NULL,               /* state_map    */
     NULL,               /* ident_map    */
     4,                  /* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     4,                  /* mbminlen     */
     4,                  /* mbmaxlen     */
     9,                  /* min_sort_char */
     0xFFFF,             /* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    2,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S2,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_multilevel_utf32
 };
@@ -37688,19 +38418,17 @@ struct charset_info_st my_charset_utf32_unicode_520_ci=
     &my_uca_v520,        /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_unicode520,/* caseinfo   */
+    &my_casefold_unicode520,/* casefold  */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     4,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0x10FFFF,            /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37721,19 +38449,17 @@ struct charset_info_st my_charset_utf32_vietnamese_ci=
     NULL,               /* uca          */
     NULL,               /* tab_to_uni   */
     NULL,               /* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,               /* state_map    */
     NULL,               /* ident_map    */
     8,                  /* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     4,                  /* mbminlen     */
     4,                  /* mbmaxlen     */
     9,                  /* min_sort_char */
     0xFFFF,             /* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_utf32
 };
@@ -37754,19 +38480,17 @@ struct charset_info_st my_charset_utf32_unicode_nopad_ci=
     NULL,                        /* uca              */
     NULL,                        /* tab_to_uni       */
     NULL,                        /* tab_from_uni     */
-    &my_unicase_default,         /* caseinfo         */
+    &my_casefold_default,        /* casefold         */
     NULL,                        /* state_map        */
     NULL,                        /* ident_map        */
     8,                           /* strxfrm_multiply */
-    1,                           /* caseup_multiply  */
-    1,                           /* casedn_multiply  */
     4,                           /* mbminlen         */
     4,                           /* mbmaxlen         */
     9,                           /* min_sort_char    */
     0xFFFF,                      /* max_sort_char    */
     ' ',                         /* pad char         */
     0,                           /* escape_with_backslash_is_dangerous */
-    1,                           /* levels_for_order */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_nopad_utf32
 };
@@ -37787,19 +38511,17 @@ struct charset_info_st my_charset_utf32_unicode_520_nopad_ci=
     &my_uca_v520,                /* uca              */
     NULL,                        /* tab_to_uni       */
     NULL,                        /* tab_from_uni     */
-    &my_unicase_unicode520,      /* caseinfo         */
+    &my_casefold_unicode520,     /* casefold         */
     NULL,                        /* state_map        */
     NULL,                        /* ident_map        */
     8,                           /* strxfrm_multiply */
-    1,                           /* caseup_multiply  */
-    1,                           /* casedn_multiply  */
     4,                           /* mbminlen         */
     4,                           /* mbmaxlen         */
     9,                           /* min_sort_char    */
     0x10FFFF,                    /* max_sort_char    */
     ' ',                         /* pad char         */
     0,                           /* escape_with_backslash_is_dangerous */
-    1,                           /* levels_for_order */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf32_handler,
     &my_uca_collation_handler_nopad_utf32
 };
@@ -37813,7 +38535,7 @@ struct charset_info_st my_charset_utf32_unicode_520_nopad_ci=
 
 #include "ctype-utf16.h"
 #define MY_FUNCTION_NAME(x)   my_uca_ ## x ## _utf16
-#define MY_MB_WC(scanner, wc, beg, end) (my_mb_wc_utf16_quick(wc, beg, end))
+#define MY_MB_WC(scanner, param, wc, beg, end) (my_mb_wc_utf16_quick(wc, beg, end))
 #define MY_LIKE_RANGE my_like_range_generic
 #define MY_UCA_ASCII_OPTIMIZE 0
 #define MY_UCA_COMPILE_CONTRACTIONS 1
@@ -37840,19 +38562,17 @@ struct charset_info_st my_charset_utf16_unicode_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -37873,19 +38593,17 @@ struct charset_info_st my_charset_utf16_icelandic_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -37905,19 +38623,17 @@ struct charset_info_st my_charset_utf16_latvian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -37937,19 +38653,17 @@ struct charset_info_st my_charset_utf16_romanian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -37969,19 +38683,17 @@ struct charset_info_st my_charset_utf16_slovenian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38001,19 +38713,17 @@ struct charset_info_st my_charset_utf16_polish_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38033,19 +38743,17 @@ struct charset_info_st my_charset_utf16_estonian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38065,19 +38773,17 @@ struct charset_info_st my_charset_utf16_spanish_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38097,19 +38803,17 @@ struct charset_info_st my_charset_utf16_swedish_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38129,19 +38833,17 @@ struct charset_info_st my_charset_utf16_turkish_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_turkish, /* caseinfo     */
+    &my_casefold_turkish,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38161,19 +38863,17 @@ struct charset_info_st my_charset_utf16_czech_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38194,19 +38894,17 @@ struct charset_info_st my_charset_utf16_danish_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38226,19 +38924,17 @@ struct charset_info_st my_charset_utf16_lithuanian_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38258,19 +38954,17 @@ struct charset_info_st my_charset_utf16_slovak_uca_ci=
     NULL,                /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_default, /* caseinfo     */
+    &my_casefold_default,/* casefold     */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0xFFFF,              /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38290,19 +38984,17 @@ struct charset_info_st my_charset_utf16_spanish2_uca_ci=
     NULL,               /* uca          */
     NULL,               /* tab_to_uni   */
     NULL,               /* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,               /* state_map    */
     NULL,               /* ident_map    */
     8,                  /* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,                  /* mbminlen      */
     4,                  /* mbmaxlen      */
     9,                  /* min_sort_char */
     0xFFFF,             /* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38322,19 +39014,17 @@ struct charset_info_st my_charset_utf16_roman_uca_ci=
     NULL,               /* uca          */
     NULL,               /* tab_to_uni   */
     NULL,               /* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,               /* state_map    */
     NULL,               /* ident_map    */
     8,                  /* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,                  /* mbminlen      */
     4,                  /* mbmaxlen      */
     9,                  /* min_sort_char */
     0xFFFF,             /* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38354,19 +39044,17 @@ struct charset_info_st my_charset_utf16_persian_uca_ci=
     NULL,               /* uca          */
     NULL,               /* tab_to_uni   */
     NULL,               /* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,               /* state_map    */
     NULL,               /* ident_map    */
     8,                  /* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,                  /* mbminlen      */
     4,                  /* mbmaxlen      */
     9,                  /* min_sort_char */
     0xFFFF,             /* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38386,19 +39074,17 @@ struct charset_info_st my_charset_utf16_esperanto_uca_ci=
     NULL,               /* uca          */
     NULL,               /* tab_to_uni   */
     NULL,               /* tab_from_uni */
-    &my_unicase_default,/* caseinfo     */
+    &my_casefold_default,/* casefold    */
     NULL,               /* state_map    */
     NULL,               /* ident_map    */
     8,                  /* strxfrm_multiply */
-    1,                  /* caseup_multiply  */
-    1,                  /* casedn_multiply  */
     2,                  /* mbminlen      */
     4,                  /* mbmaxlen      */
     9,                  /* min_sort_char */
     0xFFFF,             /* max_sort_char */
     ' ',                /* pad char      */
     0,                  /* escape_with_backslash_is_dangerous */
-    1,                  /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38418,19 +39104,17 @@ struct charset_info_st my_charset_utf16_hungarian_uca_ci=
     NULL,              /* uca          */
     NULL,              /* tab_to_uni   */
     NULL,              /* tab_from_uni */
-    &my_unicase_default,/* caseinfo    */
+    &my_casefold_default,/* casefold   */
     NULL,              /* state_map    */
     NULL,              /* ident_map    */
     8,                 /* strxfrm_multiply */
-    1,                 /* caseup_multiply  */
-    1,                 /* casedn_multiply  */
     2,                 /* mbminlen      */
     4,                 /* mbmaxlen      */
     9,                 /* min_sort_char */
     0xFFFF,            /* max_sort_char */
     ' ',               /* pad char      */
     0,                 /* escape_with_backslash_is_dangerous */
-    1,                 /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38450,19 +39134,17 @@ struct charset_info_st my_charset_utf16_sinhala_uca_ci=
     NULL,              /* uca          */
     NULL,              /* tab_to_uni   */
     NULL,              /* tab_from_uni */
-    &my_unicase_default,/* caseinfo    */
+    &my_casefold_default,/* casefold   */
     NULL,              /* state_map    */
     NULL,              /* ident_map    */
     8,                 /* strxfrm_multiply */
-    1,                 /* caseup_multiply  */
-    1,                 /* casedn_multiply  */
     2,                 /* mbminlen     */
     4,                 /* mbmaxlen     */
     9,                 /* min_sort_char */
     0xFFFF,            /* max_sort_char */
     ' ',               /* pad char      */
     0,                 /* escape_with_backslash_is_dangerous */
-    1,                 /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38482,19 +39164,17 @@ struct charset_info_st my_charset_utf16_german2_uca_ci=
     NULL,              /* uca          */
     NULL,              /* tab_to_uni   */
     NULL,              /* tab_from_uni */
-    &my_unicase_default,/* caseinfo    */
+    &my_casefold_default,/* casefold   */
     NULL,              /* state_map    */
     NULL,              /* ident_map    */
     8,                 /* strxfrm_multiply */
-    1,                 /* caseup_multiply  */
-    1,                 /* casedn_multiply  */
     2,                 /* mbminlen     */
     4,                 /* mbmaxlen     */
     9,                 /* min_sort_char */
     0xFFFF,            /* max_sort_char */
     ' ',               /* pad char      */
     0,                 /* escape_with_backslash_is_dangerous */
-    1,                 /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38515,19 +39195,17 @@ struct charset_info_st my_charset_utf16_croatian_mysql561_uca_ci=
     NULL,              /* uca          */
     NULL,              /* tab_to_uni   */
     NULL,              /* tab_from_uni */
-    &my_unicase_default,/* caseinfo    */
+    &my_casefold_default,/* casefold   */
     NULL,              /* state_map    */
     NULL,              /* ident_map    */
     8,                 /* strxfrm_multiply */
-    1,                 /* caseup_multiply  */
-    1,                 /* casedn_multiply  */
     2,                 /* mbminlen     */
     4,                 /* mbmaxlen     */
     9,                 /* min_sort_char */
     0xFFFF,            /* max_sort_char */
     ' ',               /* pad char      */
     0,                 /* escape_with_backslash_is_dangerous */
-    1,                 /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38548,19 +39226,17 @@ struct charset_info_st my_charset_utf16_croatian_uca_ci=
     NULL,              /* uca          */
     NULL,              /* tab_to_uni   */
     NULL,              /* tab_from_uni */
-    &my_unicase_default,/* caseinfo    */
+    &my_casefold_default,/* casefold   */
     NULL,              /* state_map    */
     NULL,              /* ident_map    */
     8,                 /* strxfrm_multiply */
-    1,                 /* caseup_multiply  */
-    1,                 /* casedn_multiply  */
     2,                 /* mbminlen     */
     4,                 /* mbmaxlen     */
     9,                 /* min_sort_char */
     0xFFFF,            /* max_sort_char */
     ' ',               /* pad char      */
     0,                 /* escape_with_backslash_is_dangerous */
-    1,                 /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38578,22 +39254,20 @@ struct charset_info_st my_charset_utf16_myanmar_uca_ci=
     NULL,              /* to_lower     */
     NULL,              /* to_upper     */
     NULL,              /* sort_order   */
-    NULL,              /* uca          */
+    &my_uca_v520,      /* uca          */
     NULL,              /* tab_to_uni   */
     NULL,              /* tab_from_uni */
-    &my_unicase_unicode520,/* caseinfo */
+    &my_casefold_unicode520,/* casefold*/
     NULL,              /* state_map    */
     NULL,              /* ident_map    */
     8,                 /* strxfrm_multiply */
-    1,                 /* caseup_multiply  */
-    1,                 /* casedn_multiply  */
     2,                 /* mbminlen     */
     4,                 /* mbmaxlen     */
     9,                 /* min_sort_char */
     0xFFFF,            /* max_sort_char */
     ' ',               /* pad char      */
     0,                 /* escape_with_backslash_is_dangerous */
-    1,                 /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38614,19 +39288,17 @@ struct charset_info_st my_charset_utf16_thai_520_w2=
     &my_uca_v520_th,   /* uca          */
     NULL,              /* tab_to_uni   */
     NULL,              /* tab_from_uni */
-    &my_unicase_unicode520,/* caseinfo */
+    &my_casefold_unicode520,/* casefold*/
     NULL,              /* state_map    */
     NULL,              /* ident_map    */
     4,                 /* strxfrm_multiply */
-    1,                 /* caseup_multiply  */
-    1,                 /* casedn_multiply  */
     2,                 /* mbminlen     */
     4,                 /* mbmaxlen     */
     9,                 /* min_sort_char */
     0xFFFF,            /* max_sort_char */
     ' ',               /* pad char      */
     0,                 /* escape_with_backslash_is_dangerous */
-    2,                 /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S2,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_multilevel_utf16
 };
@@ -38647,19 +39319,17 @@ struct charset_info_st my_charset_utf16_unicode_520_ci=
     &my_uca_v520,        /* uca          */
     NULL,                /* tab_to_uni   */
     NULL,                /* tab_from_uni */
-    &my_unicase_unicode520,/* caseinfo   */
+    &my_casefold_unicode520,/* casefold   */
     NULL,                /* state_map    */
     NULL,                /* ident_map    */
     8,                   /* strxfrm_multiply */
-    1,                   /* caseup_multiply  */
-    1,                   /* casedn_multiply  */
     2,                   /* mbminlen     */
     4,                   /* mbmaxlen     */
     9,                   /* min_sort_char */
     0x10FFFF,            /* max_sort_char */
     ' ',                 /* pad char      */
     0,                   /* escape_with_backslash_is_dangerous */
-    1,                   /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38680,19 +39350,17 @@ struct charset_info_st my_charset_utf16_vietnamese_ci=
     NULL,              /* uca          */
     NULL,              /* tab_to_uni   */
     NULL,              /* tab_from_uni */
-    &my_unicase_default,/* caseinfo    */
+    &my_casefold_default,/* casefold   */
     NULL,              /* state_map    */
     NULL,              /* ident_map    */
     8,                 /* strxfrm_multiply */
-    1,                 /* caseup_multiply  */
-    1,                 /* casedn_multiply  */
     2,                 /* mbminlen     */
     4,                 /* mbmaxlen     */
     9,                 /* min_sort_char */
     0xFFFF,            /* max_sort_char */
     ' ',               /* pad char      */
     0,                 /* escape_with_backslash_is_dangerous */
-    1,                 /* levels_for_order   */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_utf16
 };
@@ -38713,19 +39381,17 @@ struct charset_info_st my_charset_utf16_unicode_nopad_ci=
     NULL,                        /* uca              */
     NULL,                        /* tab_to_uni       */
     NULL,                        /* tab_from_uni     */
-    &my_unicase_default,         /* caseinfo         */
+    &my_casefold_default,        /* casefold         */
     NULL,                        /* state_map        */
     NULL,                        /* ident_map        */
     8,                           /* strxfrm_multiply */
-    1,                           /* caseup_multiply  */
-    1,                           /* casedn_multiply  */
     2,                           /* mbminlen         */
     4,                           /* mbmaxlen         */
     9,                           /* min_sort_char    */
     0xFFFF,                      /* max_sort_char    */
     ' ',                         /* pad char         */
     0,                           /* escape_with_backslash_is_dangerous */
-    1,                           /* levels_for_order */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_nopad_utf16
 };
@@ -38746,19 +39412,17 @@ struct charset_info_st my_charset_utf16_unicode_520_nopad_ci=
     &my_uca_v520,                /* uca              */
     NULL,                        /* tab_to_uni       */
     NULL,                        /* tab_from_uni     */
-    &my_unicase_unicode520,      /* caseinfo         */
+    &my_casefold_unicode520,     /* casefold         */
     NULL,                        /* state_map        */
     NULL,                        /* ident_map        */
     8,                           /* strxfrm_multiply */
-    1,                           /* caseup_multiply  */
-    1,                           /* casedn_multiply  */
     2,                           /* mbminlen         */
     4,                           /* mbmaxlen         */
     9,                           /* min_sort_char    */
     0x10FFFF,                    /* max_sort_char    */
     ' ',                         /* pad char         */
     0,                           /* escape_with_backslash_is_dangerous */
-    1,                           /* levels_for_order */
+    MY_CS_COLL_LEVELS_S1,
     &my_charset_utf16_handler,
     &my_uca_collation_handler_nopad_utf16
 };
@@ -38767,5 +39431,108 @@ struct charset_info_st my_charset_utf16_unicode_520_nopad_ci=
 #endif /* HAVE_CHARSET_utf16 */
 
 
+uint my_ci_get_id_uca(CHARSET_INFO *cs, my_collation_id_type_t type)
+{
+  switch (type)
+  {
+  case MY_COLLATION_ID_TYPE_PRECISE:
+    break;
+  case MY_COLLATION_ID_TYPE_COMPAT_100800:
+    /*
+      Return UCA-4.0.0 compatible ID, e.g. for use in the protocol
+      with the old clients.
+    */
+    if (my_collation_id_is_uca1400(cs->number))
+      return my_uca1400_collation_id_uca400_compat(cs->number);
+    break; 
+  }
+  return cs->number;
+}
+
+
+LEX_CSTRING my_ci_get_collation_name_uca(CHARSET_INFO *cs,
+                                         my_collation_name_mode_t mode)
+{
+  if (!my_collation_id_is_uca1400(cs->number))
+    return cs->coll_name;
+
+  switch (mode) {
+  case MY_COLLATION_NAME_MODE_FULL:
+    break;
+  case MY_COLLATION_NAME_MODE_CONTEXT:
+    return my_ci_get_collation_name_uca1400_context(cs);
+  }
+
+  return cs->coll_name;
+}
+
+
+static LEX_CSTRING my_tailoring_uca_ci(my_repertoire_t repertoire)
+{
+  static const LEX_CSTRING ascii_uca_ci=
+    {STRING_WITH_LEN("ascii7_uca_ci")};
+
+  const MY_TAILORING_SET set=
+  {
+    my_tailoring_str_digits, /* DIGITS */
+    my_tailoring_str_minus_dot_digits, /* MINUS_DOT_DIGITS */
+    my_tailoring_str_alnum_09_AaZz_ci, /* ALNUM */
+    my_tailoring_str_ident_underscore_09_AaZz_ci, /* IDENT */
+    ascii_uca_ci /* ASCII */
+  };
+  return my_tailoring_by_set_and_repertoire(&set, repertoire);
+}
+
+
+static LEX_CSTRING my_tailoring_uca_cs(my_repertoire_t repertoire)
+{
+  static const LEX_CSTRING ascii_uca_cs=
+    {STRING_WITH_LEN("ascii7_uca_cs")};
+
+  const MY_TAILORING_SET set=
+  {
+    my_tailoring_str_digits, /* DIGITS */
+    my_tailoring_str_minus_dot_digits, /* MINUS_DOT_DIGITS */
+    my_tailoring_str_alnum_09_aAzZ3_cs, /* ALNUM */
+    my_tailoring_str_ident_underscore_09_aAzZ3_cs, /* IDENT */
+    ascii_uca_cs /* ASCII */
+  };
+  return my_tailoring_by_set_and_repertoire(&set, repertoire);
+}
+
+
+/*
+  Detect a correct tailoring of a UCA collation taking into account:
+  - The requested repertoire
+  - Anomalies on the ASCII range
+  - Case sensitivity
+
+  The PAD/NOPAD attribute and the UCA version are not taken into account:
+  the returned tailoring does not depend on them. The caller,
+  DTCollation::aggregate_by_tailoring(), compares MY_CS_NOPAD of the
+  collations, and the UCA versions on the repertoires with punctuation.
+*/
+
+LEX_CSTRING my_tailoring_uca(CHARSET_INFO *cs, my_repertoire_t repertoire)
+{
+  if (repertoire != MY_REPERTOIRE_NONE &&
+      !(cs->state & MY_CS_ASCII_STD_UCA))
+  {
+    /*
+      Anomalies on the ASCII letter range.
+      The digits can still be sorted in the standard way.
+    */
+    return my_tailoring_by_digit_flags(repertoire, cs->state);
+  }
+
+  /*
+    In UCA case sensitive collations case difference is
+    on the third (tertiary) level. If MY_STRXFRM_LEVEL3 is not given in
+    levels_for_order, then we have a case insensitive collation.
+  */
+  return (cs->levels_for_order & MY_STRXFRM_LEVEL3) ?
+         my_tailoring_uca_cs(repertoire) :
+         my_tailoring_uca_ci(repertoire);
+}
 
 #endif /* HAVE_UCA_COLLATIONS */

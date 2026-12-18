@@ -16,10 +16,6 @@
 
 /* This file is originally from the mysql distribution. Coded by monty */
 
-#ifdef USE_PRAGMA_IMPLEMENTATION
-#pragma implementation				// gcc: Class implementation
-#endif
-
 #include "mariadb.h"
 #include <m_string.h>
 #include <m_ctype.h>
@@ -68,7 +64,7 @@ bool Binary_string::real_alloc(size_t length)
        null character is inserted at the appropriate position.
 
    - If the String does not keep a private buffer on the heap, such a buffer
-     will be allocated and the string copied accoring to its length, as found
+     will be allocated and the string copied according to its length, as found
      in String::length().
  
    For C compatibility, the new string buffer is null terminated if it was
@@ -214,7 +210,8 @@ bool Binary_string::set_fcvt(double num, uint decimals)
 }
 
 
-bool String::set_real(double num,uint decimals, CHARSET_INFO *cs)
+bool String::set_real_with_type(double num, uint decimals, CHARSET_INFO *cs,
+                                my_gcvt_arg_type type)
 {
   char buff[FLOATING_POINT_BUFFER];
   uint dummy_errors;
@@ -223,12 +220,11 @@ bool String::set_real(double num,uint decimals, CHARSET_INFO *cs)
   set_charset(cs);
   if (decimals >= FLOATING_POINT_DECIMALS)
   {
-    len= my_gcvt(num, MY_GCVT_ARG_DOUBLE, sizeof(buff) - 1, buff, NULL);
+    len= my_gcvt(num, type, sizeof(buff) - 1, buff, NULL);
     return copy(buff, (uint)len, &my_charset_latin1, cs, &dummy_errors);
   }
   len= my_fcvt(num, decimals, buff, NULL);
-  return copy(buff, (uint32) len, &my_charset_latin1, cs,
-              &dummy_errors);
+  return copy(buff, (uint32) len, &my_charset_latin1, cs, &dummy_errors);
 }
 
 
@@ -257,9 +253,7 @@ bool Binary_string::copy(const Binary_string &str)
 {
   if (alloc(str.str_length+1))
     return TRUE;
-  if ((str_length=str.str_length))
-    bmove(Ptr,str.Ptr,str_length);		// May be overlapping
-  Ptr[str_length]=0;
+  bmove_from(str.Ptr, str.str_length);          // May be overlapping
   return FALSE;
 }
 
@@ -344,7 +338,7 @@ bool String::needs_conversion(size_t arg_length,
   Checks that the source string can just be copied to the destination string
   without conversion.
   Unlike needs_conversion it will require conversion on incoming binary data
-  to ensure the data are verified for vailidity first.
+  to ensure the data are verified for validity first.
 
   @param arg_length   Length of string to copy.
   @param from_cs      Character set to copy from
@@ -376,6 +370,26 @@ bool String::needs_conversion_on_storage(size_t arg_length,
 }
 
 
+bool String::is_charset_conversion_lossless(const CHARSET_INFO *from_cs,
+                                            const CHARSET_INFO *to_cs)
+{
+  if (to_cs == &my_charset_bin)
+    return true; // binary swallows any bytes
+  if (from_cs == &my_charset_bin)
+    return false; // arbitrary bytes ⊄ text charset
+  if (my_charset_same(from_cs, to_cs))
+    return true;                             // same repertoire family
+  if (from_cs->state & MY_CS_PUREASCII)      // ASCII-only source...
+    return my_charset_is_ascii_based(to_cs); // ...into any ASCII-based target
+  if ((to_cs->state &
+       MY_CS_UNICODE) && // Unicode target covers every repertoire,
+      (to_cs->state &
+       MY_CS_UNICODE_SUPPLEMENT)) // incl. non-BMP (so utf8mb4/utf16/utf32,
+    return true;                  // but NOT plain utf8mb3/ucs2)
+  return false;                   // unknown → treat as possibly lossy
+}
+
+
 /*
   Copy a multi-byte character sets with adding leading zeros.
 
@@ -389,7 +403,7 @@ bool String::needs_conversion_on_storage(size_t arg_length,
   cs			Character set for 'str'
 
   NOTES
-    For real multi-byte, ascii incompatible charactser sets,
+    For real multi-byte, ascii incompatible character sets,
     like UCS-2, add leading zeros if we have an incomplete character.
     Thus, 
       SELECT _ucs2 0xAA 
@@ -477,6 +491,49 @@ bool String::copy(const char *str, size_t arg_length,
                               str, arg_length, from_cs, errors);
   set_charset(to_cs);
   return FALSE;
+}
+
+
+/**
+   Copies the value of "str" into this String, where "str" is allowed to
+   point into the buffer of this String.
+
+   This happens when an Item::val_str() implementation returns a String that
+   reuses the buffer it was given instead of copying. For ex:
+    - Item_char_typecast::reuse() returns the whole buffer and
+    - Item_func_right::val_str() returns a fragment of the buffer.
+   copy() alone cannot be used when "str" is the entire buffer: it asks
+   alloc() for one byte more, for the terminating '\0', and alloc() frees
+   the buffer, and thus the source data, when the data does not fit. When
+   "str" is a fragment, no allocation is needed at all, just a move to the
+   beginning of the buffer.
+
+   @param  str    The string to copy, possibly a substring of this String.
+
+   @retval false  Success
+   @retval true   Memory allocation failed
+*/
+bool String::copy_maybe_substring(const String &str)
+{
+  if (str.uses_buffer_owned_by(this))
+  {
+    DBUG_ASSERT(!str.is_alloced());
+    DBUG_ASSERT(str.end() <= ptr() + alloced_length());
+    set_charset(str.charset());
+    if (str.ptr() == ptr())
+    {
+      /*
+        "str" starts at the beginning of our buffer, so the data is already
+        where it belongs. Only the length and the character set can differ.
+      */
+      length(str.length());
+      return FALSE;
+    }
+    // "str" starts at a non-zero offset in our buffer, so just move the data
+    bmove_from(str.ptr(), str.length());
+    return FALSE;
+  }
+  return copy(str);
 }
 
 
@@ -804,6 +861,15 @@ void Binary_string::qs_append(ulonglong i)
 }
 
 
+void Binary_string::qs_append_int64(longlong i)
+{
+  char *buff= Ptr + str_length;
+  char *end= longlong10_to_str(i, buff, -10);
+  ASSERT_LENGTH((size_t) (end-buff));
+  str_length+= (uint32) (end-buff);
+}
+
+
 bool Binary_string::copy_printable_hhhh(CHARSET_INFO *to_cs,
                                         CHARSET_INFO *from_cs,
                                         const char *from,
@@ -900,7 +966,7 @@ int stringcmp(const Binary_string *s, const Binary_string *t)
   then "to" is reallocated to fit "from_length" bytes, the value is copied
   from "from" to "to", then "to" is returned.
 */
-String *copy_if_not_alloced(String *to,String *from,uint32 from_length)
+String *copy_if_not_alloced(String *to, String *from, size_t from_length)
 {
   DBUG_ASSERT(to);
   /*
@@ -957,7 +1023,7 @@ String *copy_if_not_alloced(String *to,String *from,uint32 from_length)
       "from" typically points to a temporary buffer inside Item_xxx::val_str(),
       or to Item::str_value, and thus is "less permanent" than "to".
 
-      Reallocating "to" may give more benifits:
+      Reallocating "to" may give more benefits:
       - "to" can point to a "more permanent" storage and can be reused
         for multiple rows, e.g. str_buffer in Protocol::send_result_set_row(),
         which is passed to val_str() for all string type rows.
@@ -1011,7 +1077,7 @@ String *copy_if_not_alloced(String *to,String *from,uint32 from_length)
   }
   if (to->alloc(from_length))
     return from;				// Actually an error
-  if ((to->str_length=MY_MIN(from->str_length,from_length)))
+  if ((to->str_length=MY_MIN(from->str_length,(uint32)from_length)))
     memcpy(to->Ptr,from->Ptr,to->str_length);
   to->set_charset(*from);
   return to; // "from" was of types #a, #b, #e, or small #c.
@@ -1130,7 +1196,6 @@ String_copier::well_formed_copy(CHARSET_INFO *to_cs,
   return (uint) my_convert_fix(to_cs, to, to_length, from_cs, from, from_length,
                         nchars, this, this);
 }
-
 
 
 /*

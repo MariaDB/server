@@ -41,8 +41,23 @@ public:
 
   ulonglong undo_records_read;
 
+  ulonglong ahi_searches;  /* Successful adaptive hash lookups */
+  ulonglong ahi_searches_btree;  /* B-tree searches (AHI miss) */
+  ulonglong ahi_rows_added;  /* Rows added to adaptive hash index */
+  ulonglong ahi_pages_added;  /* Pages added to adaptive hash index */
+
   /* Time spent in engine, in timer_tracker_frequency() units */
   ulonglong engine_time;
+
+  /*
+    Index Condition Pushdown: number of times condition was checked for index
+    tuple
+  */
+  ulonglong icp_attempts;
+  /*
+    Index Condition Pushdown: number of times condition check evaluated to TRUE
+  */
+  ulonglong icp_match;
   uint      active;                      /* <> 0 if status has to be updated */
 
   ha_handler_stats()
@@ -51,7 +66,7 @@ public:
   }
 
 #define first_stat pages_accessed
-#define last_stat  engine_time
+#define last_stat  icp_match
   inline void reset()
   {
     bzero((void*) this, sizeof(*this));

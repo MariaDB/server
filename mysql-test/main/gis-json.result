@@ -125,19 +125,6 @@ Warning	4048	Incorrect GeoJSON format specified for st_geomfromgeojson function.
 #
 # End of 10.2 tests
 #
-#
-# MDEV-39813 ST_GeomFromGeoJSON does not control recursion depth
-#
-SELECT ST_GeomFromGeoJSON(
-concat(
-repeat('{"type":"GeometryCollection","geometries":[', 2000),
-'{"type":"Point","coordinates":[0,0]}',
-repeat(']}', 2000)
-)) as exp;
-exp
-NULL
-Warnings:
-Warning	4040	Limit of 32 on JSON nested structures depth is reached in argument 1 to function 'st_geomfromgeojson' at position 688
 # Boundary condition: foreign-member nesting at depth 32
 SET @geom := '{"type":"Point","coordinates":[1,2]}';
 SET @doc := CONCAT(
@@ -161,7 +148,7 @@ SELECT ST_GeomFromGeoJSON(@doc) AS expr;
 expr
 NULL
 Warnings:
-Warning	4040	Limit of 32 on JSON nested structures depth is reached in argument 1 to function 'st_geomfromgeojson' at position 181
+Warning	4048	Incorrect GeoJSON format specified for st_geomfromgeojson function.
 # Deep foreign member attached to otherwise valid GeoJSON
 SET @foreign := CONCAT(
 REPEAT('{"x":', 28),
@@ -258,3 +245,40 @@ SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"geometries":[{"geometries":[{"type":"Poin
 expr
 GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(POINT(9 10)))
 # End of 10.6 tests
+#
+# MDEV-34079: ST_AsGeoJSON returns incorrect value for empty geometry
+#
+SELECT ST_AsGeoJSON(GeomFromText('GeometryCollection EMPTY'));
+ST_AsGeoJSON(GeomFromText('GeometryCollection EMPTY'))
+{"type": "GeometryCollection", "geometries": []}
+SELECT ST_AsGeoJSON(ST_DIFFERENCE(POINT(0,0), POINT(0,0)));
+ST_AsGeoJSON(ST_DIFFERENCE(POINT(0,0), POINT(0,0)))
+{"type": "GeometryCollection", "geometries": []}
+SELECT ST_AsGeoJSON(GeomFromText('MultiPoint EMPTY'));
+ST_AsGeoJSON(GeomFromText('MultiPoint EMPTY'))
+NULL
+SELECT ST_AsGeoJSON(GeomFromText('MultiLineString EMPTY'));
+ST_AsGeoJSON(GeomFromText('MultiLineString EMPTY'))
+NULL
+SELECT ST_AsGeoJSON(GeomFromText('MultiPolygon EMPTY'));
+ST_AsGeoJSON(GeomFromText('MultiPolygon EMPTY'))
+NULL
+#
+# MDEV-40423: use-of-uninitialized-value in Gis_point::get_data_as_wkt
+#
+SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Point","coordinates":[]}',4)) as a;
+a
+NULL
+Warnings:
+Warning	4048	Incorrect GeoJSON format specified for st_geomfromgeojson function.
+SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Point","coordinates":[1]}',4)) as a;
+a
+NULL
+Warnings:
+Warning	4048	Incorrect GeoJSON format specified for st_geomfromgeojson function.
+SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"LineString","coordinates":[[1,2],[]]}')) as a;
+a
+NULL
+Warnings:
+Warning	4048	Incorrect GeoJSON format specified for st_geomfromgeojson function.
+# End of 10.11 tests

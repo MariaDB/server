@@ -20,6 +20,7 @@
 
 #include "maria_def.h"
 #include "ma_rt_index.h"
+#include "my_bit.h"
 
 static ha_rows _ma_record_pos(MARIA_HA *,const uchar *, key_part_map,
 			      enum ha_rkey_function, ulonglong *);
@@ -65,7 +66,6 @@ ha_rows maria_records_in_range(MARIA_HA *info, int inx,
     mysql_rwlock_rdlock(&keyinfo->root_lock);
 
   switch (keyinfo->key_alg) {
-#ifdef HAVE_RTREE_KEYS
   case HA_KEY_ALG_RTREE:
   {
     uchar *key_buff;
@@ -93,7 +93,6 @@ ha_rows maria_records_in_range(MARIA_HA *info, int inx,
     res= res ? res : 1;                       /* Don't return 0 */
     break;
   }
-#endif
   case HA_KEY_ALG_BTREE:
   default:
     start_pos= (min_key ?
@@ -145,11 +144,12 @@ static ha_rows _ma_record_pos(MARIA_HA *info, const uchar *key_data,
   key_buff= info->lastkey_buff+info->s->base.max_key_length;
   _ma_pack_key(info, &key, inx, key_buff, key_data, keypart_map,
 		       (HA_KEYSEG**) 0);
+  DBUG_ASSERT(key.keyinfo->keysegs);
   DBUG_EXECUTE("key", _ma_print_key(DBUG_FILE, &key););
   nextflag=maria_read_vec[search_flag];
   
   /* Indicate if we're doing a search on a key prefix */
-  if (((((key_part_map)1) << key.keyinfo->keysegs) - 1) != keypart_map)
+  if ((key_part_map) my_set_bits(key.keyinfo->keysegs) != keypart_map)
     nextflag |= SEARCH_PART_KEY;
 
   /*

@@ -1,6 +1,10 @@
 # Description
 # -----------
 # Testing string functions
+--source include/have_sequence.inc
+
+--source include/test_db_charset_latin1.inc
+
 
 set @save_max_allowed_packet=@@global.max_allowed_packet;
 set global max_allowed_packet=1048576;
@@ -91,7 +95,7 @@ SELECT CONCAT('"',CONCAT_WS('";"',repeat('a',60),repeat('b',60),repeat('c',60),r
 select insert('txs',2,1,'hi'),insert('is ',4,0,'a'),insert('txxxxt',2,4,'es');
 select replace('aaaa','a','b'),replace('aaaa','aa','b'),replace('aaaa','a','bb'),replace('aaaa','','b'),replace('bbbb','a','c');
 --disable_view_protocol
-#chaeck after fix MDEV-31540
+#check after fix MDEV-31540
 --disable_cursor_protocol
 --enable_metadata
 select replace('aaaa','a','bbbb');
@@ -281,8 +285,21 @@ select 1=_latin1'1';
 select _latin1'1'=1;
 select _latin2'1'=1;
 select 1=_latin2'1';
---error 1267
 select _latin1'1'=_latin2'1';
+
+# The tests using latin7_general_ci below expect an error: this collation
+# has anomalies on the ASCII letters, so it is not compatible with other
+# collations even on ASCII-only strings with letters.
+--error ER_CANT_AGGREGATE_2COLLATIONS
+select _latin1'a'=_latin7'a';
+
+# But the ASCII digits are sorted in the same way in all collations
+select _latin1'1'=_latin7'1';
+
+# The empty string has repertoire NONE on both sides, so it is always
+# compatible, regardless of collation anomalies.
+select _latin1'' = _latin7'';
+
 select row('a','b','c') = row('a','b','c');
 select row('A','b','c') = row('a','b','c');
 select row('A' COLLATE latin1_bin,'b','c') = row('a','b','c');
@@ -294,8 +311,10 @@ select row('A' COLLATE latin1_general_ci,'b','c') = row('a' COLLATE latin1_bin,'
 select concat(_latin1'a',_latin2'a');
 --error 1270
 select concat(_latin1'a',_latin2'a',_latin5'a');
---error 1271
+
+--error ER_CANT_AGGREGATE_NCOLLATIONS
 select concat(_latin1'a',_latin2'a',_latin5'a',_latin7'a');
+
 --error 1267
 select concat_ws(_latin1'a',_latin2'a');
 
@@ -308,10 +327,14 @@ select FIELD('b' COLLATE latin1_bin,'A','B');
 select FIELD('b','A' COLLATE latin1_bin,'B');
 #enable after fix MDEV-29601
 --disable_service_connection
---error 1270
 select FIELD(_latin2'b','A','B');
---error 1270
 select FIELD('b',_latin2'A','B');
+
+--error ER_CANT_AGGREGATE_3COLLATIONS
+select FIELD(_latin7'b','A','B');
+--error ER_CANT_AGGREGATE_3COLLATIONS
+select FIELD('b',_latin7'A','B');
+
 --enable_service_connection
 select FIELD('1',_latin2'3','2',1);
 
@@ -320,10 +343,12 @@ select POSITION(_latin1'B' IN _latin1'abcd' COLLATE latin1_bin);
 select POSITION(_latin1'B' COLLATE latin1_bin IN _latin1'abcd');
 --error 1267
 select POSITION(_latin1'B' COLLATE latin1_general_ci IN _latin1'abcd' COLLATE latin1_bin);
---error 1267
 select POSITION(_latin1'B' IN _latin2'abcd');
 
 select FIND_IN_SET(_latin1'B',_latin1'a,b,c,d');
+
+--error ER_CANT_AGGREGATE_2COLLATIONS
+select POSITION(_latin1'B' IN _latin7'abcd');
 
 # fix this:
 --disable_parsing
@@ -333,8 +358,10 @@ select FIND_IN_SET(_latin1'B' COLLATE latin1_bin,_latin1'a,b,c,d');
 
 --error 1267
 select FIND_IN_SET(_latin1'B' COLLATE latin1_general_ci,_latin1'a,b,c,d' COLLATE latin1_bin);
---error 1267
 select FIND_IN_SET(_latin1'B',_latin2'a,b,c,d');
+
+--error ER_CANT_AGGREGATE_2COLLATIONS
+select FIND_IN_SET(_latin1'B',_latin7'a,b,c,d');
 
 select SUBSTRING_INDEX(_latin1'abcdabcdabcd',_latin1'd',2);
 
@@ -353,12 +380,17 @@ select _latin1'B' between _latin1'a' and _latin1'c';
 select _latin1'B' collate latin1_bin between _latin1'a' and _latin1'c';
 select _latin1'B' between _latin1'a' collate latin1_bin and _latin1'c';
 select _latin1'B' between _latin1'a' and _latin1'c' collate latin1_bin;
---error 1270
 select _latin2'B' between _latin1'a' and _latin1'b';
---error 1270
 select _latin1'B' between _latin2'a' and _latin1'b';
---error 1270
 select _latin1'B' between _latin1'a' and _latin2'b';
+
+--error ER_CANT_AGGREGATE_3COLLATIONS
+select _latin1'B' between _latin7'a' and _latin1'b';
+--error ER_CANT_AGGREGATE_3COLLATIONS
+select _latin1'B' between _latin1'a' and _latin7'b';
+--error ER_CANT_AGGREGATE_3COLLATIONS
+select _latin7'B' between _latin1'a' and _latin1'b';
+
 --error 1270
 select _latin1'B' collate latin1_general_ci between _latin1'a' collate latin1_bin and _latin1'b';
 
@@ -366,12 +398,17 @@ select _latin1'B' in (_latin1'a',_latin1'b');
 select _latin1'B' collate latin1_bin in (_latin1'a',_latin1'b');
 select _latin1'B' in (_latin1'a' collate latin1_bin,_latin1'b');
 select _latin1'B' in (_latin1'a',_latin1'b' collate latin1_bin);
---error 1270
 select _latin2'B' in (_latin1'a',_latin1'b');
---error 1270
 select _latin1'B' in (_latin2'a',_latin1'b');
---error 1270
 select _latin1'B' in (_latin1'a',_latin2'b');
+
+--error ER_CANT_AGGREGATE_3COLLATIONS
+select _latin1'B' in (_latin1'a',_latin7'b');
+--error ER_CANT_AGGREGATE_3COLLATIONS
+select _latin7'B' in (_latin1'a',_latin1'b');
+--error ER_CANT_AGGREGATE_3COLLATIONS
+select _latin1'B' in (_latin7'a',_latin1'b');
+
 --error 1270
 select _latin1'B' COLLATE latin1_general_ci in (_latin1'a' COLLATE latin1_bin,_latin1'b');
 --error 1270
@@ -459,7 +496,7 @@ select charset(a), collation(a), coercibility(a) from t1;
 drop table t1;
 select charset(null), collation(null), coercibility(null);
 #
-# Make sure OUTER JOIN is not replaced with a regular joun
+# Make sure OUTER JOIN is not replaced with a regular join
 #
 CREATE TABLE t1 (a int, b int);
 CREATE TABLE t2 (a int, b int);
@@ -470,7 +507,7 @@ where collation(t2.a) = _utf8'binary' order by t1.a,t2.a;
 select t1.*,t2.* from t1 left join t2 on (t1.b=t2.b)
 where charset(t2.a) = _utf8'binary' order by t1.a,t2.a;
 select t1.*,t2.* from t1 left join t2 on (t1.b=t2.b)
-where coercibility(t2.a) = 5 order by t1.a,t2.a;
+where coercibility(t2.a) = 7 order by t1.a,t2.a;
 DROP TABLE t1, t2;
 
 #
@@ -486,7 +523,7 @@ select SUBSTR('abcdefg',1,-1) FROM DUAL;
 
 #
 # Test that fix_fields doesn't follow to upper level (to comparison)
-# when an error on a lower level (in concat) has accured:
+# when an error on a lower level (in concat) has occurred:
 #
 create table t7 (s1 char);
 --error 1267
@@ -555,7 +592,7 @@ SELECT lpad(12345, 5, "#");
 #
  
 SELECT conv(71, 10, 36), conv('1Z', 36, 10);
-SELECT conv(71, 10, 37), conv('1Z', 37, 10), conv(0,1,10),conv(0,0,10), conv(0,-1,10);
+SELECT conv(71, 10, 63), conv('1Z', 63, 10), conv(0,1,10),conv(0,0,10), conv(0,-1,10);
 
 #
 # Bug in SUBSTRING when mixed with CONCAT and ORDER BY (Bug #3089)
@@ -1533,11 +1570,7 @@ SELECT CONVERT(('' IN (REVERSE(CAST(('') AS DECIMAL)), '')), CHAR(3));
 --echo #
 CREATE TABLE t1 ( a TEXT );
 --replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
---disable_cursor_protocol
---disable_ps2_protocol
 --eval SELECT 'aaaaaaaaaaaaaa' INTO OUTFILE '$MYSQLTEST_VARDIR/tmp/bug58165.txt';
---enable_ps2_protocol
---enable_cursor_protocol
 SELECT insert( substring_index( 'a', 'a', 'b' ), 1, 0, 'x' );
 --replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
 --eval LOAD DATA INFILE '$MYSQLTEST_VARDIR/tmp/bug58165.txt' INTO TABLE t1;
@@ -1626,8 +1659,9 @@ SELECT format(12345678901234567890.123, 3, 'en_IN');
 SELECT format(12345678901234567890.123, 3, 'en_US');
 --enable_cursor_protocol
 SELECT format(12345678901234567890.123, 3, 'it_CH');
+SELECT format(12345678901234567890.123, 3, 'it_IT');
 SELECT format(12345678901234567890.123, 3, 'ru_RU');
-#checkafter fix MDEV-31512
+#check after fix MDEV-31512
 --disable_cursor_protocol
 SELECT format(12345678901234567890.123, 3, 'ta_IN');
 --enable_cursor_protocol
@@ -2313,7 +2347,7 @@ DROP TABLE t1,t2;
 --echo # MDEV-18205 Assertion `str_length < len' failed in Binary_string::realloc_raw
 --echo #
 
-SELECT GROUP_CONCAT( UpdateXML( '<a>new year</a>', '/a', '2019-01-01 00:00:00' ), ENCODE('text','pass') ) AS f;
+SELECT GROUP_CONCAT( UpdateXML( '<a>new year</a>', '/a', '<z>2019-01-01 00:00:00</z>' ), ENCODE('text','pass') ) AS f;
 
 
 --echo #
@@ -2465,3 +2499,454 @@ SELECT LOCATE(a , 'data1-data2', a) AS c FROM (SELECT TRIM(i) AS a FROM t0 )dt;
 DROP TABLE t0;
 
 --echo # End of 10.6 tests
+
+--echo #
+--echo # MDEV-25704 Function random_bytes
+--echo #
+
+create table t1 as select random_bytes(100);
+show create table t1;
+drop table t1;
+
+--echo # The sequence starts at 17 so that the probability of test failure is small enough (about 2^(-136))
+select count(*) from seq_17_to_1024 where random_bytes(seq) <=> random_bytes(seq);
+
+select count(*) from seq_1_to_1024 where length(random_bytes(seq)) = seq;
+
+select random_bytes(`0`),`1` from (values (0,1),(null,2),(0,3)) t1;
+
+--echo #
+--echo # Test NULL output for NULL input
+--echo #
+
+SELECT random_bytes(NULL);
+
+--echo #
+--echo # Test For values outside range from 1 to 1024 return NULL
+--echo #
+
+SELECT random_bytes(0);
+SELECT random_bytes(-1);
+SELECT random_bytes(-100);
+SELECT random_bytes(-26);
+SELECT random_bytes(-132);
+SELECT random_bytes(1025);
+SELECT random_bytes(11111);
+SELECT random_bytes(2056);
+
+#double warning for view protocol 
+--disable_view_protocol
+SELECT length(random_bytes(10.0));
+SELECT length(random_bytes(10.1));
+SELECT length(random_bytes(+1e1));
+SELECT length(random_bytes(time("00:01")));
+SELECT length(random_bytes("10.0"));
+SELECT length(random_bytes("10.1"));
+SELECT length(random_bytes("+1e1"));
+SELECT length(random_bytes("10.0bunnies"));
+SELECT length(random_bytes("10.1chickens"));
+SELECT length(random_bytes("+1e1rabbits"));
+--enable_view_protocol
+
+--delimiter |
+create procedure p1()
+begin
+  declare r ROW (c1 INT);
+  set r.c1= 10;
+  select random_bytes(r);
+end|
+--delimiter ;
+--error 1241
+call p1();
+drop procedure p1;
+
+--echo #
+--echo # Test For invalid argument return NULL
+--echo #
+#double warning for view protocol 
+--disable_view_protocol
+SELECT random_bytes('s');
+SELECT random_bytes('r');
+SELECT random_bytes('res');
+SELECT random_bytes('test');
+--enable_view_protocol
+
+--echo #
+--echo # MDEV-29108 RANDOM_BYTES - assertion in Create_tmp_table::finalize
+--echo #
+
+CREATE TABLE t (a INT);
+INSERT INTO t VALUES (1),(2);
+SELECT RANDOM_BYTES(-10) f1, IFNULL(a,1) f2 FROM t GROUP BY f1, f2;
+
+# Cleanup
+DROP TABLE t;
+
+--echo #
+--echo # MDEV-29154 Excessive warnings upon a call to RANDOM_BYTES
+--echo #
+#double warning for view protocol 
+--disable_view_protocol
+select length(random_bytes(cast('x' as unsigned)+1));
+select repeat('.', cast('x' as unsigned)+1);
+--enable_view_protocol
+
+--echo #
+--echo # MDEV-23149 Server crashes in my_convert / ErrConvString::ptr / Item_char_typecast::check_truncation_with_warn
+--echo #
+#double warning for view protocol 
+--disable_view_protocol
+--replace_regex /'.*'/'...random bytes...'/
+select "a" in ("abc", (convert(random_bytes(8) ,binary(2))));
+--enable_view_protocol
+--echo #
+--echo # End of 10.10 tests
+--echo #
+
+--echo #
+--echo # Start of 10.11 tests
+--echo #
+
+--echo #
+--echo # MDEV-33392 Server crashes when using RANDOM_BYTES function and GROUP BY clause on a column with a negative value
+--echo #
+
+SET sql_mode='';
+CREATE TABLE t1 (a VARCHAR(255)) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (9494),(9495),(9496),(9497),(9498),(9499),(9500),(9501),(9502),(9503);
+SELECT RANDOM_BYTES (-1) f1,a f2 FROM t1 GROUP BY f1,f2;
+CREATE TABLE t2 AS SELECT RANDOM_BYTES (-1) f1,a f2 FROM t1 GROUP BY f1,f2;
+SHOW CREATE TABLE t2;
+DROP TABLE t2;
+DROP TABLE t1;
+SET sql_mode=DEFAULT;
+
+--echo #
+--echo # MDEV-37740 LOCATE(X,Y,NULL) is not NULL
+--echo #
+select locate(1,2,NULL);
+
+--echo #
+--echo # MDEV-37835 mysqli silently trims each json_arrayagg result to modulo 64KB
+--echo #
+let $a=`select repeat('a', 65540)`;
+let $b=`select repeat('b', 65540)`;
+replace_regex /a{65535}/a.../ /b{65535}/b.../;
+evalp select group_concat(v) from ( select '$a' as v union all select '$b' as v) t;
+
+--echo #
+--echo # MDEV-38233 Inconsistent results for make_set of cast
+--echo #
+create table t1 (c1 int);
+insert into t1 values (9067);
+select cast(make_set(3, cast(c1 as binary), 0) as char) from t1;
+drop table t1;
+
+--echo #
+--echo # MDEV-39111 The query returns an incorrect value when using LPAD and REPLACE
+--echo #
+
+create table t0 (c0 decimal(10,0));
+insert into t0 values (-1453243642), (0);
+select c0 from t0
+where   (lpad('0', c0 + 1, '1') or replace(cast(false as char), false, c0))
+and not (lpad('0', c0 + 1, '1') or replace(cast(false as char), false, c0));
+drop table t0;
+
+--echo #
+--echo # MDEV-39112 The query returns incorrect results when using LPAD
+--echo #
+create table t0 (c0 text);
+insert into t0 values ('1'),('foo');
+select c0 from t0 where lpad('123', 2-c0, c0);
+select c0 from t0 where rpad('123', 2-c0, c0);
+drop table t0;
+
+--echo #
+--echo # MDEV-39235 Incorrect result with LEFT JOIN and QUOTE
+--echo #
+create table t1 (a int, b int);
+insert t1 values (1,1),(2,3);
+select * from t1 left join t1 t2 on (t1.a=t2.b) where quote(t2.b)>'';
+drop table t1;
+
+--echo #
+--echo # MDEV-41496 OOB write with RPAD() crash and multi-byte charsets
+--echo #
+
+SET @p=_latin1'x';
+SELECT RPAD(_latin1'a', 766, @p)>'' FROM DUAL
+ WHERE (@p := CONVERT(UNHEX('0034002d') USING ucs2)) IS NOT NULL;
+
+# charset convertor if @p is assigned to, no convertor otherwise
+EXPLAIN EXTENDED SELECT RPAD(_latin1'a', 766, @p)>'' FROM DUAL
+ WHERE (@p := CONVERT(UNHEX('0034002d') USING ucs2)) IS NOT NULL;
+EXPLAIN EXTENDED SELECT RPAD(_latin1'a', 766, @p)>'' FROM DUAL
+ WHERE (@p = CONVERT(UNHEX('0034002d') USING ucs2)) IS NOT NULL;
+
+SET @p=_utf16'x';
+SELECT RPAD(_utf16'a', 766, @p)>'' FROM DUAL
+ WHERE (@p := CONCAT(_latin1'ab', _latin1 0xD800, REPEAT(_latin1'z',1000))) IS NOT NULL;
+
+--echo #
+--echo # RPAD(), LPAD(), INSERT() should not mangle their arguments
+--echo #
+
+create table t1 (c varchar(10) charset utf8mb4);
+insert t1 values (_utf8mb4 0xD0B4), (_utf8mb4 0x61);
+select hex(max(c)) as h, max(c) as m from t1
+  having rpad(m, 3, cast('x' as binary)) <> '' and char_length(m) = 1;
+select hex(max(c)) as h, max(c) as m from t1
+  having lpad(m, 3, cast('x' as binary)) <> '' and char_length(m) = 1;
+select hex(max(c)) as h, max(c) as m from t1
+  having insert(m, 1, 0, cast('x' as binary)) <> '' and char_length(m) = 1;
+drop table t1;
+
+--echo # End of 10.11 tests
+
+--echo #
+--echo # MDEV-9069 extend AES_ENCRYPT() and AES_DECRYPT() to support IV and the algorithm
+--echo #
+select aes_encrypt('foo', 'bar', '1234') = aes_encrypt('foo', 'bar') `expected 1`;
+select aes_encrypt('foo', 'bar', NULL, 'aes-128-ecb') = aes_encrypt('foo', 'bar') `expected 1`;
+
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+select aes_encrypt(1);
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+select aes_encrypt(1,2,3,4,5);
+select aes_encrypt('foo', 'bar', '0123', 'something');
+select aes_encrypt('foo', 'bar', '0123', 'aes-111-ecb');
+select aes_encrypt('foo', 'bar', '0123', 'aes-128-bar');
+select aes_encrypt('foo', 'bar', '0123', 'aes-128-cbc');
+select hex(aes_encrypt('foo', 'bar', '0123456789abcdef', 'aes-256-cbc')) `x`;
+select aes_decrypt(x'42A3EB91E6DFC40A900D278F99E0726E', 'bar', '0123456789abcdef###', 'AES-256-CBC') `expected foo`;
+select hex(aes_encrypt('foo', 'bar', '0123456789abcdef', 'aes-128-ctr')) `x`;
+select aes_decrypt(x'C57C4B', 'bar', '0123456789abcdef', 'aes-128-ctr') `expected foo`;
+
+set @@block_encryption_mode='aes-128-ctr';
+select aes_decrypt(x'C57C4B', 'bar', '0123456789abcdef');
+set @@block_encryption_mode='aes-192-cbc';
+select hex(aes_encrypt('foo', 'bar'));
+select hex(aes_encrypt('foo', 'bar', 'abcdefghabcdefgh'));
+select aes_decrypt(x'9E6F76516B4DE68FED7A77632FC0913D', 'bar', 'abcdefghabcdefgh') `expected foo`;
+
+# wrong key
+select aes_decrypt(x'00000000000000011111111111111111', 'bar', 'abcdefghabcdefgh') `expected NULL`;
+# wrong iv
+select aes_decrypt(x'9E6F76516B4DE68FED7A77632FC0913D', 'bar', '0000000011111111') `expected NULL`;
+# wrong alg
+select aes_decrypt(x'9E6F76516B4DE68FED7A77632FC0913D', 'bar', 'abcdefghabcdefgh', 'aes-128-ecb') `expected NULL`;
+# but ctr doesn't use padding, so:
+select hex(aes_decrypt(x'9E6F76516B4DE68FED7A77632FC0913D', 'bar', 'abcdefghabcdefgh', 'aes-128-ctr')) `expected garbage`;
+
+set @@block_encryption_mode=default;
+
+--echo #
+--echo # MDEV-31633 Assertion `!item->null_value' failed in Type_handler::Item_send_str
+--echo #
+select aes_encrypt(a,a) is null from (values('a'),(NULL),('b')) x;
+
+--echo #
+--echo # MDEV-33659: Server crashed at Create_func_aes_decrypt::create_native
+--echo #
+
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+select aes_encrypt();
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+select aes_decrypt();
+
+--echo #
+--echo # End of 11.2 tests
+--echo #
+
+--echo #
+--echo # MDEV-30879 Add conversion to based 62 for CONV function
+--echo #
+
+SELECT CONV('1z', 62, 10);
+SELECT CONV('1Z', 62, 10);
+
+SELECT CONV('-1Z', 62, 10);
+SELECT CONV('-1Z', -62, 10);
+SELECT CONV('-1Z', 62, -10);
+SELECT CONV('-1Z', -62, -10);
+
+# Check limits
+SELECT CONV('AzL8n0Y58m7', 62, 10);
+SELECT CONV('LygHa16AHYE', 62, 10);
+SELECT CONV('LygHa16AHYF', 62, 10);
+
+# Overflow doesn't appear to warn, but does overflow
+SELECT CONV('LygHa16AHZ0', 62, 10);
+
+SELECT CONV('-AzL8n0Y58m7', -62, -10);
+SELECT CONV('-AzL8n0Y58m8', -62, -10);
+SELECT CONV('-AzL8n0Y58m9', -62, -10);
+SELECT CONV('-LygHa16AHZ0', -62, -10);
+
+# Should NULL
+SELECT CONV('LygHa16AHYF', 63, 10);
+SELECT CONV(18446744073709551615, 10, 63);
+
+# Test 10 -> 62
+SELECT CONV(18446744073709551615, 10, 62);
+SELECT CONV(-9223372036854775808, -10, -62);
+
+--echo #
+--echo # End of 11.4 tests
+--echo #
+
+
+--echo #
+--echo # Start of 11.5 tests
+--echo #
+
+--echo #
+--echo # MDEV-25829 Change default collation to utf8mb4_1400_ai_ci
+--echo #
+
+--vertical_results
+SELECT
+  coercibility(CAST(1 AS CHAR)),
+  coercibility(CONVERT('a' USING latin1));
+
+SELECT
+  coercibility(CAST(1 AS BINARY)),
+  coercibility(CONVERT('a' USING binary)),
+  coercibility(binary'a');
+--horizontal_results
+
+EXPLAIN EXTENDED SELECT
+  CAST(1 AS BINARY) AS c,
+  CONVERT('a' USING binary),
+  BINARY'a';
+
+--vertical_results
+SELECT
+  coercibility(collation('a')),
+  coercibility(charset('a')),
+  coercibility(user()),
+  coercibility(database());
+--horizontal_results
+
+--echo #
+--echo # End of 11.5 tests
+--echo #
+
+--echo #
+--echo # MDEV-34911 Make conditions SUBSTR(col, 1, n) = const_str sargable
+--echo #
+
+create table t (c varchar(5), key (c));
+insert into t values ('ddd'), ('bbcd'), ('bba'), ('b%_cd'), ('aaa');
+
+# positive cases
+
+let $query=
+select * from t where substr(c, 1, 2) = 'bb';
+eval explain $query;
+eval $query;
+
+let $query=
+select * from t where 'bb' = substr(c, 1, 2);
+eval explain $query;
+eval $query;
+
+let $query=
+select * from t where left(c, 2) = 'bb';
+eval explain $query;
+eval $query;
+
+let $query=
+select * from t where 'bb' = left(c, 2);
+eval explain $query;
+eval $query;
+
+let $query=
+select * from t where substr(c, 1, 4) = 'b%_c';
+eval explain $query;
+eval $query;
+
+# RHS can_eval_in_optimize()
+let $query=
+select * from t where substr(c, 1, 2) = concat('b', 'b');
+eval explain $query;
+eval $query;
+
+# RHS can_eval_in_optimize()
+let $query=
+select * from t where substr(c, 1, 2) = substr('bb1', 1, 2);
+eval explain $query;
+eval $query;
+
+# works with view
+create table t1 (a varchar(32), b int, index(a));
+insert into t1 select seq, seq / 33 from seq_1_to_100;
+explain select * from t1 where substr(a, 1, 2)='80';
+# The range is a necessary condition, and further filtering happens in
+# the exec stage
+explain select * from t1 where substr(a, 1, b)='80';
+create view v1 as select a,b from t1;
+explain select * from v1 where substr(a, 1, 2)='80';
+drop view v1;
+drop table t1;
+
+# negative cases
+
+let $query=
+select * from t where substr(c, 1, 1) = 'bb';
+eval explain $query;
+eval $query;
+
+let $query=
+select * from t where substr(c, 1, 3) = 'bb';
+eval explain $query;
+eval $query;
+
+let $query=
+select * from t where substr(c, 1) = 'bb';
+eval explain $query;
+eval $query;
+
+let $query=
+select * from t where substr(c, 1, 2) = substr(c, 2, 3);
+eval explain $query;
+eval $query;
+
+# full table scan when no index on sargable substr
+drop index c on t;
+
+let $query=
+select * from t where substr(c, 1, 2) = 'bb';
+eval explain $query;
+eval $query;
+
+drop table t;
+
+# czech has the same behaviour as in LIKE
+set @old_collation_connection=@@collation_connection;
+SET collation_connection=utf32_czech_ci;
+CREATE TABLE t1 AS SELECT REPEAT(' ', 10) AS s1 LIMIT 0;
+INSERT INTO t1 VALUES ('%c'),('%ce'),('%cé'),('%ch'), ('c'), ('d'), ('c%'), ('c\\g');
+SELECT * FROM t1 WHERE s1 LIKE '\\%c%';
+SELECT * FROM t1 WHERE substr(s1, 1, 2) = '%c';
+SELECT * FROM t1 WHERE s1 LIKE 'c\\\\%';
+SELECT * FROM t1 WHERE substr(s1, 1, 2) = 'c\\';
+ALTER TABLE t1 ADD KEY s1 (s1);
+SELECT * FROM t1 WHERE s1 LIKE '\\%c%';
+SELECT * FROM t1 WHERE substr(s1, 1, 2) = '%c';
+SELECT * FROM t1 WHERE s1 LIKE 'c\\\\%';
+SELECT * FROM t1 WHERE substr(s1, 1, 2) = 'c\\';
+DROP TABLE t1;
+set collation_connection=@old_collation_connection;
+
+# no stack overrun escaping long string
+create table t1 (a varchar(100), b varchar(100), key(a));
+insert into t1 select seq, seq from seq_1_to_1000;
+explain select * from t1 where LEFT(a, 20) ='%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%';
+drop table t1;
+
+--echo #
+--echo # End of 11.8 tests
+--echo #
+--source include/test_db_charset_restore.inc

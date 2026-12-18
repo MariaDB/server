@@ -1,5 +1,5 @@
 /* Copyright (c) 2010, Oracle and/or its affiliates. All rights reserved.
-   Copyright (c) 2016, 2020, MariaDB Corporation
+   Copyright (c) 2016, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -20,6 +20,9 @@
                                              // mysql_exchange_partition
 #include "sql_statistics.h"                  // delete_statistics_for_column
 #include "sql_alter.h"
+#include "rpl_mi.h"
+#include "slave.h"
+#include "debug_sync.h"
 #include "wsrep_mysqld.h"
 
 Alter_info::Alter_info(const Alter_info &rhs, MEM_ROOT *mem_root)
@@ -28,6 +31,7 @@ Alter_info::Alter_info(const Alter_info &rhs, MEM_ROOT *mem_root)
   key_list(rhs.key_list, mem_root),
   alter_rename_key_list(rhs.alter_rename_key_list, mem_root),
   create_list(rhs.create_list, mem_root),
+  select_field_count(rhs.select_field_count),
   alter_index_ignorability_list(rhs.alter_index_ignorability_list, mem_root),
   check_constraint_list(rhs.check_constraint_list, mem_root),
   flags(rhs.flags), partition_flags(rhs.partition_flags),
@@ -176,16 +180,14 @@ bool Alter_info::supports_algorithm(THD *thd,
 }
 
 
-bool Alter_info::supports_lock(THD *thd,
-                               const Alter_inplace_info *ha_alter_info)
+bool Alter_info::supports_lock(THD *thd, bool online,
+                               Alter_inplace_info *ha_alter_info)
 {
   switch (ha_alter_info->inplace_supported) {
   case HA_ALTER_INPLACE_EXCLUSIVE_LOCK:
     // If SHARED lock and no particular algorithm was requested, use COPY.
     if (requested_lock == Alter_info::ALTER_TABLE_LOCK_SHARED &&
-        algorithm(thd) == Alter_info::ALTER_TABLE_ALGORITHM_DEFAULT &&
-        thd->variables.alter_algorithm ==
-                Alter_info::ALTER_TABLE_ALGORITHM_DEFAULT)
+        algorithm(thd) == Alter_info::ALTER_TABLE_ALGORITHM_DEFAULT)
          return false;
 
     if (requested_lock == Alter_info::ALTER_TABLE_LOCK_SHARED ||
@@ -206,8 +208,13 @@ bool Alter_info::supports_lock(THD *thd,
   case HA_ALTER_INPLACE_SHARED_LOCK:
     if (requested_lock == Alter_info::ALTER_TABLE_LOCK_NONE)
     {
-      ha_alter_info->report_unsupported_error("LOCK=NONE", "LOCK=SHARED");
-      return true;
+      if (online)
+        ha_alter_info->inplace_supported= HA_ALTER_INPLACE_NOT_SUPPORTED;
+      else
+      {
+        ha_alter_info->report_unsupported_error("LOCK=NONE", "LOCK=SHARED");
+        return true;
+      }
     }
     return false;
   case HA_ALTER_ERROR:
@@ -250,8 +257,16 @@ Alter_info::enum_alter_table_algorithm
 Alter_info::algorithm(const THD *thd) const
 {
   if (requested_algorithm == ALTER_TABLE_ALGORITHM_NONE)
-   return (Alter_info::enum_alter_table_algorithm) thd->variables.alter_algorithm;
+    return ALTER_TABLE_ALGORITHM_DEFAULT;
   return requested_algorithm;
+}
+
+bool Alter_info::algorithm_is_nocopy(const THD *thd) const
+{
+  auto alg= algorithm(thd);
+  return alg == ALTER_TABLE_ALGORITHM_INPLACE
+         || alg == ALTER_TABLE_ALGORITHM_INSTANT
+         || alg == ALTER_TABLE_ALGORITHM_NOCOPY;
 }
 
 
@@ -268,9 +283,9 @@ uint Alter_info::check_vcol_field(Item_field *item) const
       ((item->db_name.length && !db.streq(item->db_name)) ||
        (item->table_name.length && !table_name.streq(item->table_name))))
   {
-    char *ptr= (char*)current_thd->alloc(item->db_name.length +
-                                         item->table_name.length +
-                                         item->field_name.length + 3);
+    char *ptr= current_thd->alloc(item->db_name.length +
+                                  item->table_name.length +
+                                  item->field_name.length + 3);
     strxmov(ptr, safe_str(item->db_name.str), item->db_name.length ? "." : "",
             item->table_name.str, ".", item->field_name.str, NullS);
     item->field_name.str= ptr;
@@ -292,7 +307,7 @@ uint Alter_info::check_vcol_field(Item_field *item) const
   }
   for (Create_field &cf: create_list)
   {
-    if (item->field_name.streq(cf.field_name))
+    if (item->field_name.streq_safe(cf.field_name))
       return cf.vcol_info ? cf.vcol_info->flags : 0;
   }
   return 0;
@@ -340,9 +355,7 @@ bool Alter_info::add_stat_drop_index(THD *thd, const LEX_CSTRING *key_name)
     KEY *key_info= original_table->key_info;
     for (uint i= 0; i < original_table->s->keys; i++, key_info++)
     {
-      if (key_info->name.length &&
-          !lex_string_cmp(system_charset_info, &key_info->name,
-                          key_name))
+      if (key_info->name.length && key_info->name.streq(*key_name))
         return add_stat_drop_index(key_info, false, thd->mem_root);
     }
   }
@@ -399,7 +412,7 @@ Alter_table_ctx::Alter_table_ctx(THD *thd, TABLE_LIST *table_list,
   table_name= table_list->table_name;
   alias= (lower_case_table_names == 2) ? table_list->alias : table_name;
 
-  if (!new_db.str || !my_strcasecmp(table_alias_charset, new_db.str, db.str))
+  if (!new_db.str || new_db.streq(db))
     new_db= db;
 
   if (new_name.str)
@@ -408,22 +421,31 @@ Alter_table_ctx::Alter_table_ctx(THD *thd, TABLE_LIST *table_list,
 
     if (lower_case_table_names == 1) // Convert new_name/new_alias to lower
     {
-      new_name.length= my_casedn_str(files_charset_info, (char*) new_name.str);
+      if (new_db.str != db.str)
+        new_db= Lex_ident_db(new_db_buff.copy_casedn(files_charset_info,
+                                                      new_db).
+                                          to_lex_cstring());
+      new_name= Lex_ident_table(new_name_buff.copy_casedn(files_charset_info,
+                                                          new_name).
+                                                to_lex_cstring());
       new_alias= new_name;
     }
     else if (lower_case_table_names == 2) // Convert new_name to lower case
     {
-      new_alias.str=    new_alias_buff;
-      new_alias.length= new_name.length;
-      strmov(new_alias_buff, new_name.str);
-      new_name.length= my_casedn_str(files_charset_info, (char*) new_name.str);
-
+      if (new_db.str != db.str)
+        new_db= Lex_ident_db(new_db_buff.copy_casedn(files_charset_info,
+                                                      new_db).
+                                          to_lex_cstring());
+      new_alias= new_name;
+      new_name= Lex_ident_table(new_name_buff.copy_casedn(files_charset_info,
+                                                          new_name).
+                                                to_lex_cstring());
     }
     else
       new_alias= new_name; // LCTN=0 => case sensitive + case preserving
 
     if (!is_database_changed() &&
-        !my_strcasecmp(table_alias_charset, new_name.str, table_name.str))
+        new_name.streq(table_name))
     {
       /*
         Source and destination table names are equal:
@@ -440,12 +462,8 @@ Alter_table_ctx::Alter_table_ctx(THD *thd, TABLE_LIST *table_list,
   }
 
   tmp_name.str= tmp_name_buff;
-  tmp_name.length= my_snprintf(tmp_name_buff, sizeof(tmp_name_buff),
-                               "%s-alter-%lx-%llx",
-                               tmp_file_prefix, current_pid, thd->thread_id);
-  /* Safety fix for InnoDB */
-  if (lower_case_table_names)
-    tmp_name.length= my_casedn_str(files_charset_info, tmp_name_buff);
+  tmp_name.length= sizeof(tmp_name_buff);
+  make_tmp_table_name(thd, (LEX_STRING*) &tmp_name, "alter");
 
   if (table_list->table->s->tmp_table == NO_TMP_TABLE)
   {
@@ -527,10 +545,10 @@ bool Sql_cmd_alter_table::execute(THD *thd)
     referenced from this structure will be modified.
     @todo move these into constructor...
   */
-  HA_CREATE_INFO create_info(lex->create_info);
+  Table_specification_st create_info(lex->create_info);
   Alter_info alter_info(lex->alter_info, thd->mem_root);
   create_info.alter_info= &alter_info;
-  privilege_t priv(NO_ACL);
+  access_t priv(NO_ACL);
   privilege_t priv_needed(ALTER_ACL);
   bool result;
 
@@ -542,11 +560,15 @@ bool Sql_cmd_alter_table::execute(THD *thd)
     DBUG_RETURN(TRUE);
   }
   /*
-    We also require DROP priv for ALTER TABLE ... DROP PARTITION, as well
-    as for RENAME TO, as being done by SQLCOM_RENAME_TABLE
+    DROP PARTITION, CONVERT OUT require DROP privilege only (not ALTER),
+    consistent with TRUNCATE PARTITION; but CONVERT IN, RENAME TO require both
+    ALTER and DROP.
   */
   if ((alter_info.partition_flags & ALTER_PARTITION_DROP) ||
-      (alter_info.flags & ALTER_RENAME))
+      (alter_info.partition_flags & ALTER_PARTITION_CONVERT_OUT))
+    priv_needed= DROP_ACL;
+  else if ((alter_info.partition_flags & ALTER_PARTITION_CONVERT_IN) ||
+           (alter_info.flags & ALTER_RENAME))
     priv_needed|= DROP_ACL;
 
   /* Must be set in the parser */
@@ -562,6 +584,19 @@ bool Sql_cmd_alter_table::execute(THD *thd)
                    NULL, /* Don't use first_tab->grant with sel_lex->db */
                    0, 0))
     DBUG_RETURN(TRUE);                  /* purecov: inspected */
+
+  /*
+    CONVERT TABLE ... TO PARTITION removes the table it moves in,
+    check_grant() below verifies priv_needed on it too
+  */
+  if ((alter_info.partition_flags & ALTER_PARTITION_CONVERT_IN))
+  {
+    TABLE_LIST *tl= first_table->next_local;
+    if (check_access(thd, priv_needed, tl->db.str, &tl->grant.privilege,
+                     &tl->grant.m_internal, 0, 0))
+      DBUG_RETURN(TRUE);
+  }
+
 
   /* If it is a merge table, check privileges for merge children. */
   if (create_info.merge_list)

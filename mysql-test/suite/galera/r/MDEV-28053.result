@@ -11,4 +11,4 @@ connection node_2;
 STOP SLAVE;
 RESET SLAVE ALL;
 connection node_3;
-RESET MASTER;
+include/reset_master.inc

@@ -2,6 +2,10 @@
 --source include/big_test.inc
 --source include/force_restart.inc
 
+# Make sure that the test is operating on the right version of galera library.
+--let $galera_version=26.4.30
+source ../wsrep/include/check_galera_version.inc;
+
 #
 # Testing gtid consistency in 3 node cluster when nodes drop
 # and join back to cluster.
@@ -199,7 +203,7 @@ show variables like '%gtid_binlog_pos%';
 
 
 ###########################################
-#  scenario: restart full custer
+#  scenario: restart full cluster
 ##########################################
 
 
@@ -228,7 +232,7 @@ show variables like '%gtid_binlog_pos%';
 --source include/shutdown_mysqld.inc
 
 #
-# bootstap cluster in order node1 - node2 - node3
+# bootstrap cluster in order node1 - node2 - node3
 # send some inserts and DDL after each node started
 #
 

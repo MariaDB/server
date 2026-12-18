@@ -26,6 +26,8 @@ int heap_rprev(HP_INFO *info, uchar *record)
   HP_KEYDEF *keyinfo;
   DBUG_ENTER("heap_rprev");
 
+  if (heap_is_crashed(share))
+    DBUG_RETURN(my_errno= HA_ERR_CRASHED);
   if (info->lastinx < 0)
     DBUG_RETURN(my_errno=HA_ERR_WRONG_INDEX);
   keyinfo = share->keydef + info->lastinx;
@@ -54,7 +56,7 @@ int heap_rprev(HP_INFO *info, uchar *record)
     {
       custom_arg.keyseg = keyinfo->seg;
       custom_arg.key_length = keyinfo->length;
-      custom_arg.search_flag = SEARCH_SAME;
+      custom_arg.search_flag = SEARCH_SMALLER;
       info->last_find_flag= HA_READ_KEY_OR_PREV;
       pos = tree_search_key(&keyinfo->rb_tree, info->lastkey, info->parents, 
                            &info->last_pos, info->last_find_flag, &custom_arg);
@@ -62,8 +64,9 @@ int heap_rprev(HP_INFO *info, uchar *record)
     }
     if (pos)
     {
-      memcpy(&pos, pos + (*keyinfo->get_key_length)(keyinfo, pos),
-	     sizeof(uchar*));
+      info->lastkey_len= (*keyinfo->get_key_length)(keyinfo, pos);
+      memcpy(info->lastkey, pos, info->lastkey_len + sizeof(uchar*));
+      memcpy(&pos, pos + info->lastkey_len, sizeof(uchar*));
       info->current_ptr = pos;
     }
     else
@@ -94,6 +97,8 @@ int heap_rprev(HP_INFO *info, uchar *record)
     DBUG_RETURN(my_errno);
   }
   memcpy(record,pos,(size_t) share->reclength);
+  if (share->blob_count && hp_read_blobs(info, record, pos))
+    DBUG_RETURN(my_errno);
   info->update=HA_STATE_AKTIV | HA_STATE_PREV_FOUND;
   DBUG_RETURN(0);
 }

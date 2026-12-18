@@ -81,8 +81,8 @@ PVBLK AllocValBlock(PGLOBAL g, void *mp, int type, int nval, int len,
         blkp = new(g) TYPBLK<int>(mp, nval, type);
 
       break;
-    case TYPE_DATE:        // ?????
-      blkp = new(g) DATBLK(mp, nval);
+    case TYPE_DATE:
+      blkp = new(g) TYPBLK<ulonglong>(mp, nval, type, 0, true);
       break;
     case TYPE_BIGINT:
       if (un)
@@ -268,14 +268,14 @@ bool TYPBLK<TYPE>::Init(PGLOBAL g, bool check)
 template <class TYPE>
 char *TYPBLK<TYPE>::GetCharString(char *p, int n)
   {
-  sprintf(p, Fmt, UnalignedRead(n));
+  snprintf(p, 32, Fmt, UnalignedRead(n));
   return p;
   } // end of GetCharString
 
 template <>
 char *TYPBLK<double>::GetCharString(char *p, int n)
   {
-  sprintf(p, Fmt, Prec, UnalignedRead(n));
+  snprintf(p, 32, Fmt, Prec, UnalignedRead(n));
   return p;
   } // end of GetCharString
 
