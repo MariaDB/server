@@ -154,6 +154,8 @@ public:
   int info(uint) override;
   int extra(enum ha_extra_function operation) override;
   int external_lock(THD *thd, int lock_type) override;
+  /** Under LOCK TABLES the server calls this instead of external_lock(). */
+  int start_stmt(THD *thd, thr_lock_type lock_type) override;
   int delete_all_rows(void) override;
   const COND *cond_push(const COND *cond) override;
   int direct_delete_rows_init() override;

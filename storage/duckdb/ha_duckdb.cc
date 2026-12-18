@@ -1160,6 +1160,29 @@ int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
   DBUG_RETURN(0);
 }
 
+/*
+  The server calls start_stmt(), not external_lock(), for each statement
+  under LOCK TABLES and for sub-statements of stored functions and triggers.
+  Without registering here DuckDB would not take part in the transaction:
+  its read-write mark would be dropped and a commit could lose the changes
+  silently.
+*/
+int ha_duckdb::start_stmt(THD *thd, thr_lock_type lock_type)
+{
+  DBUG_ENTER("ha_duckdb::start_stmt");
+  /* Same rejection as external_lock(): DuckDB has no row locks. */
+  if (thd_sql_command(thd) == SQLCOM_SELECT &&
+      (lock_type == TL_READ_WITH_SHARED_LOCKS || lock_type >= TL_FIRST_WRITE))
+  {
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0), "locking SELECT");
+    DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+  }
+  /* DuckDB does not support XA transactions. Reject DML early. */
+  if (myduck::reject_xa_if_active(thd))
+    DBUG_RETURN(HA_ERR_WRONG_COMMAND);
+  DBUG_RETURN(duckdb_register_trx(thd));
+}
+
 int ha_duckdb::external_lock(THD *thd, int lock_type)
 {
   DBUG_ENTER("ha_duckdb::external_lock");
