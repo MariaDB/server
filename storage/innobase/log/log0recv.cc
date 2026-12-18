@@ -5663,32 +5663,14 @@ ATTRIBUTE_COLD bool log_t::archive_rename() noexcept
   ut_ad(!archive);
   ut_ad(!srv_read_only_mode);
   /* Only rename if we successfully applied all the log. */
-  bool success= recv_sys.rpo && recv_sys.rpo < get_flushed_lsn();
-  if (!success)
-  {
-    const lsn_t cap{capacity()};
-    const lsn_t lsn= first_lsn + ((recv_sys.lsn - first_lsn) / cap) * cap;
-    {
-      const std::string old_name{get_archive_path(lsn)};
-      sql_print_warning("InnoDB: Renaming %.*s to ib_logfile0",
-                        int(old_name.size()), old_name.data());
-#ifdef _WIN32
-      /* On Windows, open files cannot be renamed. */
-      ut_ad(!is_mmap());
-      log.close();
-#endif
-      success= !rename(old_name);
-    }
-#ifdef _WIN32
-    if (success)
-    {
-      log.m_file= os_file_create_func(get_path().c_str(), OS_FILE_OPEN,
-                                      OS_LOG_FILE, false, &success);
-      ut_ad(success == log.is_opened());
-    }
-#endif
-  }
-  return success;
+  if (recv_sys.rpo && recv_sys.rpo < get_flushed_lsn())
+    return true;
+  const lsn_t cap{capacity()};
+  const lsn_t lsn= first_lsn + ((recv_sys.lsn - first_lsn) / cap) * cap;
+  const std::string old_name{get_archive_path(lsn)};
+  sql_print_warning("InnoDB: Renaming %.*s to ib_logfile0",
+                    int(old_name.size()), old_name.data());
+  return !rename(old_name);
 }
 
 inline bool recv_sys_t::validate_checkpoint() const noexcept

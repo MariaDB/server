@@ -2128,7 +2128,6 @@ inline lsn_t log_t::write_checkpoint(lsn_t checkpoint, lsn_t end_lsn) noexcept
     ut_ad(resize_log.m_file != log.m_file);
     /* Make the previous archived log file read-only */
 #ifdef _WIN32
-    resize_log.close();
     SetFileAttributesA(get_archive_path().c_str(),
                        FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_ARCHIVE);
 #else
@@ -2140,8 +2139,8 @@ inline lsn_t log_t::write_checkpoint(lsn_t checkpoint, lsn_t end_lsn) noexcept
     if (fchmod(resize_log.m_file, st.st_mode))
       my_error(ER_ERROR_ON_CLOSE, MYF(ME_ERROR_LOG),
                get_archive_path().c_str(), errno);
-    resize_log.close();
 #endif
+    resize_log.close();
   }
   else
     goto checkpoint_completed;
@@ -2169,7 +2168,6 @@ inline lsn_t log_t::write_checkpoint(lsn_t checkpoint, lsn_t end_lsn) noexcept
     {
       if (!log_write_through)
         ut_a(resize_log.flush());
-      IF_WIN(log.close(),);
     }
 
     if (resize_rename())
@@ -2187,15 +2185,6 @@ inline lsn_t log_t::write_checkpoint(lsn_t checkpoint, lsn_t end_lsn) noexcept
         ut_ad(!is_mmap());
         ut_free_dodump(resize_buf, buf_size);
         ut_free_dodump(resize_flush_buf, buf_size);
-#ifdef _WIN32
-        ut_ad(!log.is_opened());
-        bool success;
-        log.m_file=
-          os_file_create_func(get_circular_path().c_str(), OS_FILE_OPEN,
-                              OS_LOG_FILE, false, &success);
-        ut_a(success);
-        ut_a(log.is_opened());
-#endif
       }
     }
     else
@@ -2213,7 +2202,7 @@ inline lsn_t log_t::write_checkpoint(lsn_t checkpoint, lsn_t end_lsn) noexcept
 #endif
       {
         ut_ad(!is_mmap());
-        IF_WIN(,log.close());
+        log.close();
         std::swap(log, resize_log);
         ut_free_dodump(buf, buf_size);
         ut_free_dodump(flush_buf, buf_size);
