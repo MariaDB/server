@@ -39,6 +39,83 @@ id	LEFT(b,5)	LENGTH(b)	LEFT(gv,5)	LENGTH(gv)	s	e
 1	mmmmm	50000	Vmmmm	50001	2020-03-01	2020-06-01
 1	xxxxx	100000	Vxxxx	100001	2020-06-01	2020-12-31
 DROP TABLE t1, log;
+#
+# MDEV-43208 Heap-use-after-free in UPDATE FOR PORTION OF with a NOT NULL
+# blob column and a BEFORE INSERT trigger
+#
+# When the table has BEFORE triggers, the UPDATE and the triggers assign
+# a NOT NULL column through a copy of the field, which has its own
+# buffer. The values of the saved row must stay valid when the BEFORE
+# INSERT trigger assigns the column of a remainder row.
+#
+CREATE TABLE t1 (id INT, b LONGBLOB NOT NULL, s DATE, e DATE, PERIOD FOR p(s,e));
+CREATE TABLE log (b LONGBLOB);
+INSERT INTO t1 VALUES (1, REPEAT('o',1000), '2020-01-01', '2020-12-31');
+CREATE TRIGGER trb BEFORE INSERT ON t1 FOR EACH ROW SET NEW.b= REPEAT('x',100000);
+CREATE TRIGGER tra AFTER UPDATE ON t1 FOR EACH ROW INSERT INTO log VALUES (NEW.b);
+# An AFTER UPDATE trigger reads the new value
+UPDATE t1 FOR PORTION OF p FROM '2020-03-01' TO '2020-06-01' SET b=REPEAT('m',50000);
+SELECT LEFT(b,10), LENGTH(b) FROM log;
+LEFT(b,10)	LENGTH(b)
+mmmmmmmmmm	50000
+# Several updates in a row
+UPDATE t1 FOR PORTION OF p FROM '2020-04-01' TO '2020-05-01' SET b=REPEAT('n',30000);
+SELECT id, s, e, LEFT(b,5), LENGTH(b) FROM t1 ORDER BY s;
+id	s	e	LEFT(b,5)	LENGTH(b)
+1	2020-01-01	2020-03-01	xxxxx	100000
+1	2020-03-01	2020-04-01	xxxxx	100000
+1	2020-04-01	2020-05-01	nnnnn	30000
+1	2020-05-01	2020-06-01	xxxxx	100000
+1	2020-06-01	2020-12-31	xxxxx	100000
+SELECT LEFT(b,10), LENGTH(b) FROM log;
+LEFT(b,10)	LENGTH(b)
+mmmmmmmmmm	50000
+nnnnnnnnnn	30000
+DROP TABLE t1, log;
+#
+# Several NOT NULL blobs, a nullable blob, a geometry and a virtual
+# generated blob: some blobs have a copy of the field in the triggers,
+# some do not
+#
+CREATE TABLE t1 (id INT, a LONGBLOB, b LONGTEXT NOT NULL, g GEOMETRY NOT NULL,
+c MEDIUMBLOB NOT NULL, gv LONGBLOB AS (CONCAT('V', b)) VIRTUAL,
+s DATE, e DATE, PERIOD FOR p(s,e));
+CREATE TABLE log (a LONGBLOB, b LONGTEXT, g LONGBLOB, c LONGBLOB, gv LONGBLOB);
+INSERT INTO t1 (id,a,b,g,c,s,e) VALUES (1, REPEAT('a',1000), REPEAT('b',1000),
+POINT(1,1), REPEAT('c',1000), '2020-01-01', '2020-12-31');
+CREATE TRIGGER trb BEFORE INSERT ON t1 FOR EACH ROW SET NEW.a= REPEAT('X',90000),
+NEW.b= REPEAT('Y',90000),
+NEW.g= ST_GeomFromText(CONCAT('LINESTRING(', REPEAT('1 1,', 3000), '2 2)')),
+NEW.c= REPEAT('Z',90000);
+CREATE TRIGGER tra AFTER UPDATE ON t1 FOR EACH ROW
+INSERT INTO log VALUES (NEW.a, NEW.b, ST_AsText(NEW.g), NEW.c, NEW.gv);
+UPDATE t1 FOR PORTION OF p FROM '2020-03-01' TO '2020-06-01'
+  SET a=REPEAT('m',50000), b=REPEAT('n',50000), g=POINT(7,7), c=REPEAT('o',50000);
+SELECT LEFT(a,5), LENGTH(a), LEFT(b,5), LENGTH(b), g, LEFT(c,5), LENGTH(c),
+LEFT(gv,5), LENGTH(gv) FROM log;
+LEFT(a,5)	LENGTH(a)	LEFT(b,5)	LENGTH(b)	g	LEFT(c,5)	LENGTH(c)	LEFT(gv,5)	LENGTH(gv)
+mmmmm	50000	nnnnn	50000	POINT(7 7)	ooooo	50000	Vnnnn	50001
+DROP TABLE t1, log;
+#
+# A BEFORE UPDATE trigger changes the NOT NULL blob too
+#
+CREATE TABLE t1 (id INT, b LONGBLOB NOT NULL, s DATE, e DATE, PERIOD FOR p(s,e));
+CREATE TABLE log (b LONGBLOB);
+INSERT INTO t1 VALUES (1, REPEAT('o',1000), '2020-01-01', '2020-12-31');
+CREATE TRIGGER tru BEFORE UPDATE ON t1 FOR EACH ROW
+SET NEW.b= CONCAT(NEW.b, REPEAT('u',70000));
+CREATE TRIGGER trb BEFORE INSERT ON t1 FOR EACH ROW SET NEW.b= REPEAT('x',100000);
+CREATE TRIGGER tra AFTER UPDATE ON t1 FOR EACH ROW INSERT INTO log VALUES (NEW.b);
+UPDATE t1 FOR PORTION OF p FROM '2020-03-01' TO '2020-06-01' SET b=REPEAT('m',50000);
+SELECT LEFT(b,10), LENGTH(b), RIGHT(b,3) FROM log;
+LEFT(b,10)	LENGTH(b)	RIGHT(b,3)
+mmmmmmmmmm	120000	uuu
+SELECT s, e, LEFT(b,5), LENGTH(b) FROM t1 ORDER BY s;
+s	e	LEFT(b,5)	LENGTH(b)
+2020-01-01	2020-03-01	xxxxx	100000
+2020-03-01	2020-06-01	mmmmm	120000
+2020-06-01	2020-12-31	xxxxx	100000
+DROP TABLE t1, log;
 # End of 10.11 tests
 #
 # MDEV-42742 Memory leak in UPDATE ... FOR PORTION OF when a BEFORE
@@ -71,4 +148,29 @@ SELECT id, LEFT(b,10), LENGTH(b), s, e FROM t1 ORDER BY s;
 id	LEFT(b,10)	LENGTH(b)	s	e
 1	mmmmmmmmmm	50000	2020-03-01	2020-06-01
 DROP TABLE t1, log;
+#
+# MDEV-43208 The same with many blob columns (11.8)
+#
+# A row skipped by a trigger (MDEV-34724) is in 11.8 and newer.
+# The saved blob values of a table with many blobs do not fit into
+# the stack buffer, they are allocated on the heap. They must be
+# released when the BEFORE INSERT trigger skips the row.
+#
+SET SESSION group_concat_max_len=1000000;
+CREATE TRIGGER trb BEFORE INSERT ON t1 FOR EACH ROW
+BEGIN
+SET NEW.c1= 'x';
+SIGNAL SQLSTATE '02TRG';
+END
+$
+UPDATE t1 FOR PORTION OF p FROM '2020-03-01' TO '2020-06-01' SET c2='m';
+Warnings:
+Error	4208	The row is skipped by a trigger implementation
+Note	4094	At line 4 in test.trb
+Error	4208	The row is skipped by a trigger implementation
+Note	4094	At line 4 in test.trb
+SELECT id, c1, c2, c100, s, e FROM t1 ORDER BY s;
+id	c1	c2	c100	s	e
+1	v	m	v	2020-03-01	2020-06-01
+DROP TABLE t1;
 # End of 11.8 tests
