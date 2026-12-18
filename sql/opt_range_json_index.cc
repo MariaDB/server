@@ -21,6 +21,50 @@
   (like opt_range_mrr.cc), so it can use that file's static functions and
   classes.
 
+  Overview
+  --------
+  A JSON array index (INDEX(json_col ARRAY), HA_KEY_ALG_ARRAY) is stored
+  as an hlindex: a separate table with one (typ, value, rowid) row per
+  element of each row's array (see sql/index/json.cc). It is not a key of
+  the table's own handler, so the range optimizer handles it specially:
+
+  1. Key setup. test_quick_select() only loops over ordinary keys.
+     add_json_index_key_part() then adds the ARRAY key as one more candidate
+     with a single KEY_PART of image_type=itMVI.
+
+  2. Ranges. MEMBER OF, JSON_CONTAINS and JSON_OVERLAPS implement
+     get_func_mm_tree()/get_mm_leaf(), which call json_array_leaf(). Each
+     lookup element is encoded with hlindex::make_key() into a "point".
+     Points are kept in a SEL_ARG_ARRAY (a SEL_ARG subclass, recognized by
+     min_flag == GEOM_FLAG exactly; spatial SEL_ARGs also have GEOM_FLAG but
+     always OR'ed with a nonzero HA_READ_MBR_* mode, see is_array()).
+     A SEL_ARG_ARRAY means "the array contains ANY of the points":
+     - JSON_OVERLAPS: all points in one SEL_ARG_ARRAY.
+     - MEMBER OF, JSON_CONTAINS ("contains ALL"): only the single point
+       with the fewest rows is kept; the WHERE clause is re-checked anyway.
+     Other conditions on the ARRAY key part (e.g. IS NULL) produce no range.
+
+  3. AND/OR. key_and() and key_or() dispatch two SEL_ARG_ARRAYs to
+     key_and_array() (keep the more selective one) and key_or_array()
+     (union of the points).
+
+  4. Estimates. SEL_ARG_ARRAY::estimate() sorts/de-duplicates the points
+     and calls hlindex records_in_range() for each point, or for a sample of
+     eq_range_index_dive_limit points, scaling up the result.
+     check_quick_select() hands ARRAY keys to check_quick_select_array(),
+     which fills param->quick_rows and table->opt_range[] like a range scan
+     would (never ROR, no MRR).
+
+  5. Execution. TRP_RANGE::make_quick() calls get_quick_select_json_index()
+     to build a QUICK_JSON_INDEX_SELECT. It reads all points in one
+     hlindex_read_first()/hlindex_read_next() scan. With several points a row
+     may be found more than once, so rowids are first collected in a Unique
+     and then rows are read in rowid order. Being a QUICK_MERGEABLE_SELECT,
+     it can also take part in index_merge (in rowid-only mode).
+
+  6. Optimizer trace: ranges are shown as
+     "(value) MEMBER OF json_col" (trace_json_index_ranges()).
+
  ****************************************************************************/
 
 static SEL_ARG sel_arg_json_impossible(SEL_ARG::IMPOSSIBLE);
