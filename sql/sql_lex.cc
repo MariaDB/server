@@ -3300,6 +3300,7 @@ void st_select_lex::init_select()
   item_list_usage= MARK_COLUMNS_READ;
   opt_hints_qb= 0;
   parsed_optimizer_hints= 0;
+  grouping_func_list.empty();
 }
 
 /*

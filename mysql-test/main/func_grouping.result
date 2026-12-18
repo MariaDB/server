@@ -601,4 +601,14 @@ SELECT DISTINCT *, COUNT(0), GROUPING(a,b,c) FROM t1 WHERE a > 0 GROUP BY a, b, 
 a	b	c	COUNT(0)	GROUPING(a,b,c)
 NULL	NULL	NULL	0	7
 DROP TABLE t1;
-# End of 13.2 tests.
+#
+# MDEV-43733 Signal 11 seen when describing a table following delete with grouping
+#
+create table m (a int);
+DELETE FROM m WHERE GROUPING(a) = 0;
+ERROR HY000: Invalid use of group function
+desc m;
+Field	Type	Null	Key	Default	Extra
+a	int(11)	YES		NULL	
+drop table m;
+# End of 13.3 tests.

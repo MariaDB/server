@@ -391,4 +391,14 @@ SELECT *, COUNT(0), GROUPING(a,b,c) FROM t1 WHERE a > 0 GROUP BY a, b, c WITH RO
 SELECT DISTINCT *, COUNT(0), GROUPING(a,b,c) FROM t1 WHERE a > 0 GROUP BY a, b, c WITH ROLLUP;
 DROP TABLE t1;
 
---echo # End of 13.2 tests.
+--echo #
+--echo # MDEV-43733 Signal 11 seen when describing a table following delete with grouping
+--echo #
+
+create table m (a int);
+--error ER_INVALID_GROUP_FUNC_USE
+DELETE FROM m WHERE GROUPING(a) = 0;
+desc m;
+drop table m;
+
+--echo # End of 13.3 tests.
