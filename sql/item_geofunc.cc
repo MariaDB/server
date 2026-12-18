@@ -476,6 +476,7 @@ String *Item_func_boundary::val_str(String *str_value)
   DBUG_RETURN(str_value);
 
 mem_error:
+  res_receiver.reset();
   null_value= 1;
   DBUG_RETURN(0);
 }
