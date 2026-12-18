@@ -3296,3 +3296,14 @@ DO STR_TO_DATE(LOWER('q'), '%@');
 DO STR_TO_DATE(LOWER('.'), '%.');
 
 --echo # End of 10.11 tests
+
+--echo #
+--echo # MDEV-43813: UBSAN: signed integer overflow in Item_func_period_add::val_int
+--echo #
+SELECT PERIOD_ADD(NULL, 1), PERIOD_ADD(200305, NULL), PERIOD_ADD(NULL, NULL);
+SELECT PERIOD_ADD(-5, 10), PERIOD_ADD(0, 10), PERIOD_ADD(200305, -12), PERIOD_ADD(200305, -30000), PERIOD_ADD(200305, -9223372036854775808);
+--disable_result_log
+SELECT PERIOD_ADD(200305, 2147483647), PERIOD_ADD(200305, 4294967296), PERIOD_ADD(200305, 18446744073709551615);
+--enable_result_log
+
+--echo # End of 10.11 tests
