@@ -112,7 +112,7 @@ uint temp_pool_set_next();
 extern my_bool opt_bin_log, opt_large_files;
 extern bool opt_error_log, opt_bin_log_compress;
 extern uint opt_bin_log_compress_min_len;
-extern my_bool opt_log, opt_bootstrap;
+extern my_bool opt_log, opt_bootstrap, opt_syntax_checker;
 extern my_bool opt_support_flashback;
 extern ulonglong log_output_options;
 extern my_bool opt_disable_networking, opt_skip_show_db;
