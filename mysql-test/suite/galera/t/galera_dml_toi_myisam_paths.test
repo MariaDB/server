@@ -7,6 +7,11 @@
 # 2. The same through a prepared statement, under LOCK TABLES, on a partitioned
 #    table, and inside a function and a procedure
 # 3. After each group node_2 has the same rows
+# 4. node_2 applies the prepared statements without placeholders. The binary
+#    log, the general log and the slow log each put the parameter values in
+#    the query text, so the .combinations file runs the test with all
+#    three on and with all three off.
+# 5. node_2 applies a prepared statement once, at EXECUTE, and not at PREPARE
 #
 
 --source include/galera_cluster.inc
@@ -35,11 +40,11 @@ EOF
 --disable_query_log
 --eval LOAD DATA INFILE '$MYSQLTEST_VARDIR/tmp/dml_paths.txt' INTO TABLE d.m
 --enable_query_log
---remove_file $MYSQLTEST_VARDIR/tmp/dml_paths.txt
 
 --connection node_2
 --let $wait_condition= SELECT COUNT(*) = 5 FROM d.m
 --source include/wait_condition.inc
+--remove_file $MYSQLTEST_VARDIR/tmp/dml_paths.txt
 SELECT * FROM d.m ORDER BY id;
 SELECT * FROM d.n ORDER BY id;
 
@@ -52,6 +57,12 @@ EXECUTE s2 USING @a;
 PREPARE s3 FROM 'DELETE FROM d.m WHERE id = ?';
 SET @a= 10;
 EXECUTE s3 USING @a;
+EXECUTE IMMEDIATE 'INSERT INTO d.m VALUES (?, ?)' USING 21, 210;
+--echo # Statements without placeholders: s4 runs once, s5 never runs
+PREPARE s4 FROM 'UPDATE d.m SET v= v + 1 WHERE id = 11';
+EXECUTE s4;
+PREPARE s5 FROM 'DELETE FROM d.m WHERE id = 1';
+DEALLOCATE PREPARE s5;
 LOCK TABLES d.m WRITE, d.n WRITE;
 INSERT INTO d.m VALUES (30, 300);
 UPDATE d.m SET v= 301 WHERE id = 30;
@@ -82,6 +93,10 @@ CALL d.pr();
 SELECT * FROM d.m ORDER BY id;
 SELECT * FROM d.n ORDER BY id;
 SELECT * FROM d.p ORDER BY id;
+
+--let SEARCH_FILE= $MYSQLTEST_VARDIR/log/mysqld.2.err
+--let SEARCH_PATTERN= Query: .*d[.]m .*[?]
+--source include/search_pattern_in_file.inc
 
 --connection node_1
 SET GLOBAL wsrep_mode= DEFAULT;

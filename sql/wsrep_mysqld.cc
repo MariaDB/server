@@ -1474,7 +1474,12 @@ bool wsrep_check_mode_after_open_table (THD *thd,
 	TABLE_LIST *tables)
 {
   enum_sql_command sql_command= thd->lex->sql_command;
-  bool is_dml_stmt= (thd->get_command() != COM_STMT_PREPARE &&
+  /*
+    PREPARE runs nothing: no checks and no TOI. EXECUTE does both and
+    replicates the statement with the parameter values, see
+    Prepared_statement::setup_set_params().
+  */
+  bool is_dml_stmt= (!thd->stmt_arena->is_stmt_prepare() &&
                      (sql_command_flags[sql_command] & CF_WSREP_BASIC_DML));
 
   if (!is_dml_stmt)
@@ -1528,8 +1533,8 @@ bool wsrep_check_mode_after_open_table (THD *thd,
         return false;
       }
 
-      /* Sub-statements and PREPARE never reach the lock: TOI at open */
-      if (thd->in_sub_stmt || thd->stmt_arena->is_stmt_prepare())
+      /* Sub-statements never reach the lock: TOI at open */
+      if (thd->in_sub_stmt)
       {
         wsrep_before_rollback(thd, true);
         wsrep_after_rollback(thd, true);
