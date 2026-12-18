@@ -1589,6 +1589,7 @@ public:
   which look up the hlindex table and translate hits back into base
   table rows (see json_index::read_first/read_next in sql/index/json.cc).
 
+  The hlindex is looked up one point at a time (see read_hlindex_row()).
   With more than one point, the same base table row may match several
   points. Then the rowids are first collected into a Unique (which sorts
   and de-duplicates them, like QUICK_INDEX_MERGE_SELECT does), and the
@@ -1604,16 +1605,21 @@ class QUICK_JSON_INDEX_SELECT: public QUICK_MERGEABLE_SELECT
   /* true <=> get_next() has started the scan */
   bool scan_started;
   bool ref_only;
+  /* The point currently looked up in the hlindex */
+  uint cur_point;
+  /* true <=> hlindex_read_first() was called for cur_point */
+  bool point_read_started;
+  int read_hlindex_row(bool rowid_only);
   int collect_rowids();
   void end_unique_read();
 public:
   /*
     Array elements concatenated.
-    Each is JSON_INDEX_KEY_MAX_LEN bytes.
+    Each is point_len (JSON_INDEX_KEY_MAX_LEN) bytes.
   */
   uchar *points;
-  /* Total length of the concatenated elements */
-  uint points_length;
+  /* Length of one element in points */
+  uint point_len;
   /* Number of elements in points */
   uint n_points;
 
@@ -1621,7 +1627,8 @@ public:
                           bool no_alloc, MEM_ROOT *parent_alloc)
     :QUICK_MERGEABLE_SELECT(thd, table, index_arg, no_alloc, parent_alloc),
      unique(0), reading_from_unique(false), scan_started(false),
-     ref_only(false), points(0), points_length(0), n_points(0)
+     ref_only(false), cur_point(0), point_read_started(false),
+     points(0), point_len(0), n_points(0)
     {};
   ~QUICK_JSON_INDEX_SELECT();
   int init() override { return 0; }

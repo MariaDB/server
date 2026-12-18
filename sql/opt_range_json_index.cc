@@ -485,7 +485,7 @@ QUICK_JSON_INDEX_SELECT *get_quick_select_json_index(PARAM *param, uint idx,
   for (size_t i= 0; i < n; i++)
     memcpy(quick->points + i * len, array->points.at(i), len);
   quick->n_points= (uint) n;
-  quick->points_length= (uint) (n * len);
+  quick->point_len= len;
   quick->max_used_key_length= len;
   quick->used_key_parts= 1;
   DBUG_RETURN(quick);
@@ -515,6 +515,7 @@ void QUICK_JSON_INDEX_SELECT::range_end()
   end_unique_read();
   if (head->hli && head->hli->reading())
     head->hlindex_read_end();
+  point_read_started= false;
   scan_started= false;
 }
 
@@ -527,6 +528,43 @@ void QUICK_JSON_INDEX_SELECT::end_unique_read()
     end_read_record(&read_record); // also ends head->file's rnd scan
     unique->sort.reset();          // free the sorted rowids early
     reading_from_unique= false;
+  }
+}
+
+
+/*
+  Read the next row matching any of the points from the hlindex: look
+  up the points one after another, starting with cur_point. With
+  rowid_only, only put the row's rowid into file->ref.
+
+  The caller sets cur_point= 0 to start from the first point. Rows
+  matching several points are returned once for each of them.
+
+  @return 0, HA_ERR_END_OF_FILE after the last point, or an error
+*/
+int QUICK_JSON_INDEX_SELECT::read_hlindex_row(bool rowid_only)
+{
+  for (;;)
+  {
+    int err;
+    if (!point_read_started)
+    {
+      if (cur_point == n_points)
+        return HA_ERR_END_OF_FILE;
+      point_read_started= true;
+      err= head->hlindex_read_first(index, points + cur_point * point_len,
+                                    point_len, HA_POS_ERROR, rowid_only);
+    }
+    else
+      err= head->hlindex_read_next();
+
+    if (err != HA_ERR_END_OF_FILE)
+      return err;
+
+    /* Done with this point, go on to the next one */
+    head->hlindex_read_end();
+    point_read_started= false;
+    cur_point++;
   }
 }
 
@@ -559,11 +597,9 @@ int QUICK_JSON_INDEX_SELECT::collect_rowids()
 
   DBUG_ASSERT(file->ref_length == unique->get_size());
 
-  /* ref_only: get rowids in file->ref, don't read the base table rows */
-  for (err= head->hlindex_read_first(index, points, points_length,
-                                     HA_POS_ERROR, true);
-       !err;
-       err= head->hlindex_read_next())
+  /* rowid_only: get rowids in file->ref, don't read the base table rows */
+  cur_point= 0;
+  while (!(err= read_hlindex_row(true)))
   {
     if (thd->killed)
     {
@@ -576,9 +612,12 @@ int QUICK_JSON_INDEX_SELECT::collect_rowids()
       break;
     }
   }
-  head->hlindex_read_end();
   if (err != HA_ERR_END_OF_FILE)
+  {
+    head->hlindex_read_end();
+    point_read_started= false;
     DBUG_RETURN(err);
+  }
 
   if (unique->get(head))
     DBUG_RETURN(1);
@@ -600,10 +639,11 @@ int QUICK_JSON_INDEX_SELECT::collect_rowids()
   json_index::read_first/read_next in sql/index/json.cc). Rows are read
   straight into head->record[0].
 
-  All points are passed to the hlindex in one read. With one point, rows
-  are returned as the hlindex finds them. With several points, the same
-  row may match more than one of them, so the rowids are first collected
-  and de-duplicated in collect_rowids().
+  The hlindex is looked up one point at a time. With one point, rows are
+  returned as the hlindex finds them. With several points, the same row
+  may match more than one of them, so the rowids are first collected and
+  de-duplicated in collect_rowids() -- except in rowid-only mode, where
+  the caller (index_merge) removes duplicates itself.
 */
 int QUICK_JSON_INDEX_SELECT::get_next()
 {
@@ -631,20 +671,17 @@ int QUICK_JSON_INDEX_SELECT::get_next()
     DBUG_RETURN(result);
   }
 
-  /* One point: no duplicates are possible, return rows as we find them */
+  /*
+    One point (no duplicates are possible), or rowid-only mode: return
+    rows as we find them
+  */
   if (!scan_started)
   {
     scan_started= true;
-    result= head->hlindex_read_first(index, points, points_length,
-                                     HA_POS_ERROR, ref_only);
+    cur_point= 0;
   }
-  else
-    result= head->hlindex_read_next();
-  if (result == HA_ERR_END_OF_FILE)
-  {
-    head->hlindex_read_end();
+  if ((result= read_hlindex_row(ref_only)) == HA_ERR_END_OF_FILE)
     scan_started= false;
-  }
   DBUG_RETURN(result);
 }
 
