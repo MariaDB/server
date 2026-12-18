@@ -337,19 +337,11 @@ void SEL_ARG_ARRAY::estimate(RANGE_OPT_PARAM *param)
 
 
 /*
-  ARRAY-key (JSON array/hlindex) counterpart of check_quick_select() below:
-  keynr is the JSON array/hlindex key (see json_array_leaf(),
-  test_quick_select() above). Its physical storage (if any -- that's the
-  hlindex implementation's own business, see hlindex::records_in_range() in
-  sql/index/hlindex.h) is not param->table's own handler, so the generic
-  handler::multi_range_read_info_const() path check_quick_select() otherwise
-  uses -- which always targets param->table->file -- does not apply:
-  redirect the estimate through the hlindex interface instead. tree->min_value
-  already holds the {type-tag, payload} encoded lookup value (a single
-  point: min_value == max_value), produced by json_index_encode_value().
+  ARRAY-index counterpart of check_quick_select().
 
-  Same return contract as check_quick_select(): the row estimate, or
-  HA_POS_ERROR on failure.
+  @param keynr  JSON array/hlindex key
+
+  @return Estimated number of rows, or HA_POS_ERROR on failure.
 */
 static
 ha_rows check_quick_select_array(PARAM *param, uint keynr, SEL_ARG *tree,
@@ -457,20 +449,11 @@ QUICK_JSON_INDEX_SELECT *get_quick_select_json_index(PARAM *param, uint idx,
 
 
 /*
-  Unlike QUICK_RANGE_SELECT::reset(), this must not call
-  file->ha_index_init() -- "index" here is a phantom key number that only
-  exists in the SQL layer's KEY_PART/key_info arrays (see
-  test_quick_select()'s hlindex-key enumeration): it is never a real
-  index in head->file's own engine, since HA_KEY_ALG_ARRAY is implemented
-  entirely via the hlindex overlay. MyISAM/Aria happen to tolerate opening
-  it anyway, but InnoDB's dictionary genuinely has no such key and
-  change_active_index() fails outright ("could not find key no N ... from
-  dict cache"). All hlindex reads go through head->hlindex_read_first() in
-  get_next() below, on a completely different handler (the hlindex's own
-  backing table).
+  @brief  [Re]start the index scan. This is called before get_next() calls.
 
-  A previous scan may have been stopped before the end (e.g. by LIMIT),
-  so end it first.
+  @note
+    A previous scan may have been stopped before the end (e.g. by LIMIT),
+    so end it first.
 */
 int QUICK_JSON_INDEX_SELECT::reset()
 {
@@ -633,7 +616,7 @@ void QUICK_JSON_INDEX_SELECT::add_used_key_part_to_set()
 #ifndef DBUG_OFF
 void QUICK_JSON_INDEX_SELECT::dbug_dump(int indent, bool verbose)
 {
-  fprintf(DBUG_FILE, "%*squick range array select, key %s, length: %d, "
+  fprintf(DBUG_FILE, "%*squick json index select, key %s, length: %d, "
           "points: %u\n", indent, "", head->key_info[index].name.str,
           max_used_key_length, n_points);
 }
@@ -755,10 +738,9 @@ static void add_json_index_key_part(THD *thd, PARAM *param, KEY *key_info,
 }
 
 
-
 /*
-  For two SEL_ARG_ARRAYs under a common AND, keep the rarer one:
-  key_and() counterpart of key_or_array().
+  For two SEL_ARG_ARRAYs under a common AND, keep the more restrictive one.
+  This is JSON index counterpart of key_and().
 */
 static SEL_ARG *key_and_array(RANGE_OPT_PARAM *param, SEL_ARG_ARRAY *key1,
                               SEL_ARG_ARRAY *key2)
