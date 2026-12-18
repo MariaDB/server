@@ -946,6 +946,14 @@ bool Sql_cmd_alter_table_truncate_partition::execute(THD *thd)
     DBUG_RETURN(true);
 
   /*
+    This is after lock_tables(), which under LOCK TABLES refuses a table
+    that is not locked for write: such table can have the named partitions
+    closed.
+  */
+  if (check_partition_referenced(thd, first_table->table, alter_info, false))
+    DBUG_RETURN(true);
+
+  /*
     Under locked table modes this might still not be an exclusive
     lock. Hence, upgrade the lock since the handler truncate method
     mandates an exclusive metadata lock.

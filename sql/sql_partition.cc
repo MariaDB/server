@@ -4890,40 +4890,248 @@ static bool check_name_in_fields(const Field * const *fields, const char *name)
 
 
 /**
-  Check if a partition that is to be dropped is referenced by a foreign key.
+  Check if the table of a partition is referenced by a foreign key.
 
-  Partitioned tables do not support foreign keys, but CONVERT TABLE ... TO
-  PARTITION accepted a referenced table before MDEV-42472. The engine
-  refuses to drop such partition, and that is after the partition was
-  removed from the table definition.
+  @param thd            Thread object
+  @param file           Handler of the partition
+  @param any_reference  true to count any reference; false to leave out
+                        the references the engine can drop or truncate the
+                        table with: a reference of the table to itself,
+                        and in DROP DATABASE a reference from a table of
+                        the same database
 
-  @param table      Table object
-  @param part_info  Partition info with the dropped partitions marked as
-                    PART_TO_BE_DROPPED
-
-  @return true if such partition is referenced, false otherwise
+  @retval 0   Not referenced
+  @retval 1   Referenced
+  @retval -1  Error, it is reported
 */
 
-static bool dropped_partition_is_referenced(TABLE *table,
-                                            partition_info *part_info)
+static int partition_handler_is_referenced(THD *thd, handler *file,
+                                           bool any_reference)
 {
+  if (!file->referenced_by_foreign_key())
+    return 0;
+  if (any_reference)
+    return 1;
+
+  const bool drop_db= thd->lex->sql_command == SQLCOM_DROP_DB;
+  /*
+    DROP TABLE of several tables goes on after an error, so an error can be
+    set already.
+  */
+  const bool had_error= thd->is_error();
+  List<FOREIGN_KEY_INFO> fk_list;
+  file->get_parent_foreign_key_list(thd, &fk_list);
+  /* Out of memory when building the list */
+  if (!had_error && thd->is_error())
+    return -1;
+
+  /* The names are compared as the engine does it, with case. */
+  List_iterator_fast<FOREIGN_KEY_INFO> it(fk_list);
+  while (FOREIGN_KEY_INFO *fk= it++)
+  {
+    if (!cmp(fk->foreign_db, fk->referenced_db) &&
+        (drop_db || !cmp(fk->foreign_table, fk->referenced_table)))
+      continue;
+    return 1;
+  }
+  return 0;
+}
+
+
+/**
+  Check if a partition of the table is referenced by a foreign key.
+
+  Partitioned tables do not support foreign keys, but CONVERT TABLE ... TO
+  PARTITION accepted a referenced table before MDEV-42472. Statements that
+  drop, truncate or replace the table of such partition fail in the engine
+  after they have changed the partitioned table, or break its foreign keys.
+
+  @param thd            Thread object
+  @param table          Table object
+  @param alter_info     ALTER TABLE info with the names of the partitions
+                        to check, or with ALTER_PARTITION_ALL, or NULL to
+                        check all partitions
+  @param any_reference  See partition_handler_is_referenced()
+
+  @retval 0   No such partition is referenced
+  @retval 1   Such partition is referenced
+  @retval -1  Error, it is reported
+*/
+
+static int partition_is_referenced(THD *thd, TABLE *table,
+                                   Alter_info *alter_info,
+                                   bool any_reference)
+{
+  partition_info *part_info= table->part_info;
+  DBUG_ASSERT(table->file->ht == partition_hton);
   handler **file= static_cast<ha_partition*>(table->file)->get_child_handlers();
+  const bool all= !alter_info ||
+                  (alter_info->partition_flags & ALTER_PARTITION_ALL);
+  DBUG_ASSERT(all || alter_info->partition_names.elements);
   const uint num_subparts= part_info->is_sub_partitioned() ?
                            part_info->num_subparts : 1;
   List_iterator<partition_element> part_it(part_info->partitions);
   partition_element *part_elem;
 
-  for (uint part_id= 0; (part_elem= part_it++); part_id++)
+  for (; (part_elem= part_it++); file+= num_subparts)
   {
-    if (part_elem->part_state != PART_TO_BE_DROPPED)
-      continue;
+    const bool part_named= all ||
+      is_name_in_list(part_elem->partition_name, alter_info->partition_names);
+    List_iterator<partition_element> sub_it(part_elem->subpartitions);
+
     for (uint i= 0; i < num_subparts; i++)
     {
-      if (file[part_id * num_subparts + i]->referenced_by_foreign_key())
-        return true;
+      /*
+        There is a child handler for every subpartition, or for every
+        partition if the table is not subpartitioned.
+      */
+      DBUG_ASSERT(file[i]);
+      partition_element *sub_elem= sub_it++;
+      if (!part_named &&
+          !(sub_elem && is_name_in_list(sub_elem->partition_name,
+                                        alter_info->partition_names)))
+        continue;
+      if (!file[i]->is_open())
+      {
+        /*
+          Only an open handler can be asked. A table locked through a view
+          that names partitions has only those open, so the check is done
+          in another instance of the table, which has them all open.
+        */
+        TABLE tmp_table;
+        if (open_table_from_share(thd, table->s, &empty_clex_str,
+                                  HA_OPEN_KEYFILE | HA_TRY_READ_ONLY,
+                                  EXTRA_RECORD, thd->open_options, &tmp_table,
+                                  false))
+          return -1;
+        int res= partition_is_referenced(thd, &tmp_table, alter_info,
+                                         any_reference);
+        closefrm(&tmp_table);
+        return res;
+      }
+      if (int res= partition_handler_is_referenced(thd, file[i],
+                                                   any_reference))
+        return res;
     }
   }
-  return false;
+  /*
+    The child handlers go in the order of partitions and their
+    subpartitions, so the end of their array must be reached here.
+  */
+  DBUG_ASSERT(!*file);
+  return 0;
+}
+
+
+/**
+  Refuse the statement if a partition it changes is referenced by a foreign
+  key.
+
+  @param thd            Thread object
+  @param table          Table object. A table that is not partitioned is
+                        not checked.
+  @param alter_info     ALTER TABLE info with the names of the partitions to
+                        check, or with ALTER_PARTITION_ALL, or NULL to check
+                        all partitions
+  @param any_reference  false for the statements that drop or truncate the
+                        table of the partition: they are not refused where
+                        the engine can drop or truncate a referenced table,
+                        that is with foreign_key_checks=0 and for the
+                        references that partition_handler_is_referenced()
+                        does not count. true for REBUILD PARTITION and
+                        REORGANIZE PARTITION, which drop the table of the
+                        partition and rename a new table to its name: the
+                        foreign keys that reference the dropped table can
+                        be lost or stop matching its rows, so any
+                        reference refuses them.
+
+  A partition whose handler is not open in this instance of the table is
+  checked in another instance, and an error of its open refuses the
+  statement too.
+
+  @return true if the statement is refused, the error is reported
+*/
+
+bool check_partition_referenced(THD *thd, TABLE *table,
+                                Alter_info *alter_info, bool any_reference)
+{
+  if (!table->part_info)
+    return false;
+  if (!any_reference &&
+      (thd->variables.option_bits & OPTION_NO_FOREIGN_KEY_CHECKS))
+    return false;
+  int res= partition_is_referenced(thd, table, alter_info, any_reference);
+  if (res > 0)
+    my_error(ER_ROW_IS_REFERENCED, MYF(0));
+  return res;
+}
+
+
+/**
+  Refuse DROP TABLE if a partition of the table is referenced by a foreign
+  key. This is also for the tables dropped by DROP DATABASE and by CREATE
+  OR REPLACE TABLE.
+
+  The engine refuses to drop such partition, and that is after the .par
+  file and other partitions of the table were deleted. The table is not
+  open at DROP TABLE, so it is opened here. Under LOCK TABLES it is open,
+  but not always with all its partitions (a table locked through a view
+  that names partitions), so it is opened here as well. This makes DROP
+  TABLE of every partitioned table open the table once, when its partitions
+  are of an engine with foreign keys. There is no cheaper way to ask the
+  engine about foreign keys of a table that is not open.
+
+  @param thd          Thread object
+  @param table_list   Table to be dropped
+  @param engine_name  Engine of the partitions
+
+  @return true if DROP TABLE is refused, the error is reported. false if no
+          partition is referenced, if foreign_key_checks=0, or if the engine
+          of the partitions has no foreign keys. Also false if the table
+          cannot be opened: DROP TABLE has to go on then. The errors of the
+          failed open are not reported to the client, but the engine can
+          write its own to the error log, as InnoDB does for a partition it
+          does not have.
+*/
+
+bool check_dropped_table_partition_referenced(THD *thd, TABLE_LIST *table_list,
+                                              const LEX_CSTRING *engine_name)
+{
+  /* Do not open the table when the check will not be done anyway. */
+  if (thd->variables.option_bits & OPTION_NO_FOREIGN_KEY_CHECKS)
+    return false;
+
+  plugin_ref plugin= ha_resolve_by_name(thd, engine_name, false);
+  if (!plugin || !(plugin_hton(plugin)->flags & HTON_SUPPORTS_FOREIGN_KEYS))
+    return false;
+
+  /*
+    DROP TABLE of several tables goes on after an error, and the open of a
+    table with a decimal or float literal in an expression fails while an
+    error is set: the parser stops on it. So the open does not see that
+    error.
+  */
+  Diagnostics_area tmp_da(true);
+  Diagnostics_area *save_da= thd->get_stmt_da();
+  thd->set_stmt_da(&tmp_da);
+  Dummy_error_handler error_handler;
+  thd->push_internal_handler(&error_handler);
+  TABLE table;
+  TABLE_SHARE *share= tdc_acquire_share(thd, table_list, GTS_TABLE);
+  const bool opened= share &&
+    !open_table_from_share(thd, share, &empty_clex_str,
+                           HA_OPEN_KEYFILE | HA_TRY_READ_ONLY, EXTRA_RECORD,
+                           thd->open_options, &table, false);
+  thd->pop_internal_handler();
+  thd->set_stmt_da(save_da);
+
+  const bool refused= opened &&
+                      check_partition_referenced(thd, &table, NULL, false);
+  if (opened)
+    closefrm(&table);
+  if (share)
+    tdc_release_share(share);
+  return refused;
 }
 
 
@@ -5633,11 +5841,8 @@ that are reorganised.
         goto err;
       }
       if (!(alter_info->partition_flags & ALTER_PARTITION_CONVERT_OUT) &&
-          dropped_partition_is_referenced(table, tab_part_info))
-      {
-        my_error(ER_ROW_IS_REFERENCED, MYF(0));
+          check_partition_referenced(thd, table, alter_info, false))
         goto err;
-      }
       DBUG_ASSERT(!(alter_info->partition_flags & ALTER_PARTITION_CONVERT_OUT) ||
                   num_parts_dropped == 1);
       /* NOTE: num_parts is used in generate_partition_syntax() */
@@ -5664,6 +5869,8 @@ that are reorganised.
         table->file->print_error(HA_ERR_WRONG_COMMAND, MYF(0));
         goto err;
       }
+      if (check_partition_referenced(thd, table, alter_info, true))
+        goto err;
     }
     else if (alter_info->partition_flags & ALTER_PARTITION_COALESCE)
     {
@@ -5786,6 +5993,8 @@ state of p1.
       uint num_parts_new= thd->work_part_info->partitions.elements;
       uint check_total_partitions;
 
+      if (check_partition_referenced(thd, table, alter_info, true))
+        goto err;
       tab_part_info->is_auto_partitioned= FALSE;
       if (num_parts_reorged > tab_part_info->num_parts)
       {
