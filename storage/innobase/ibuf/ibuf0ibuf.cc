@@ -699,7 +699,7 @@ static bool ibuf_bitmap_buffered(const buf_block_t *bitmap, uint32_t offset)
     return false;
   offset&= uint32_t(bitmap->physical_size() - 1);
   byte *map_byte= &bitmap->page.frame[PAGE_DATA + offset / 2];
-  return *map_byte & (byte{4} << ((offset & 1) << 4));
+  return *map_byte & (byte{4} << ((offset & 1) * 4));
 }
 
 /** Apply changes to a block. */
