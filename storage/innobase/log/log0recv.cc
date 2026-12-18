@@ -3767,13 +3767,12 @@ recv_sys_t::parse_mtr_result recv_sys_t::parse_mtr(bool if_exists)
   return recv_sys.parse<recv_buf,storing,format>(s, if_exists);
 }
 
-inline void log_t::archived_switch_recovery_rewind_checkpoint() noexcept
+inline void log_t::archived_switch_recovery_rewind() noexcept
 {
   ut_ad(latch_have_wr());
   ut_ad(archive);
   ut_ad(log.is_opened());
   ut_ad(resize_log.is_opened());
-  ut_ad(!uint16_t(~next_checkpoint_no));
   ut_ad(is_mmap() == !!resize_buf);
 
   if (is_mmap())
@@ -3858,18 +3857,6 @@ bool log_t::archived_switch_recovery() noexcept
   if (!archived_switch_recovery_prepare(first_lsn + capacity()))
     return false;
 
-  if (uint16_t(~next_checkpoint_no))
-  {
-    /* We have completed recv_sys_t::find_checkpoint_archived(),
-    and archived_switch_recovery_rewind_checkpoint() will not be called. */
-    if (is_mmap())
-    {
-      my_munmap(buf, size_t(file_size));
-      buf= nullptr;
-    }
-    log.close();
-  }
-
   if (is_mmap())
     std::swap(buf, resize_buf);
 
@@ -3881,7 +3868,8 @@ bool log_t::archived_switch_recovery() noexcept
   return true;
 }
 
-ATTRIBUTE_COLD void log_t::archived_mmap_switch_recovery_complete() noexcept
+ATTRIBUTE_COLD
+void log_t::archived_mmap_switch_recovery_complete(bool discard) noexcept
 {
   ut_ad(archived_mmap_switch());
   ut_ad(buf);
@@ -3890,11 +3878,19 @@ ATTRIBUTE_COLD void log_t::archived_mmap_switch_recovery_complete() noexcept
 
   if (uint16_t(~next_checkpoint_no))
   {
+    if (discard)
+    {
+      my_munmap(resize_buf, size_t(resize_target));
+      resize_buf= nullptr;
+      resize_log.close();
+      return;
+    }
     my_munmap(buf, size_t(file_size));
     buf= resize_buf;
     resize_buf= nullptr;
     std::swap(log, resize_log);
     resize_log.close();
+    next_checkpoint_no= 4 * is_encrypted();
   }
   else
   {
@@ -3931,7 +3927,10 @@ recv_sys_t::parse_mtr_result recv_sys_t::parse_mmap(bool if_exists)
     recv_warp s{&log_sys.buf[recv_sys.offset]};
     auto r= recv_sys.parse<recv_warp,storing,format>(s,if_exists);
     if (UNIV_LIKELY(r != GOT_OOM))
-      log_sys.archived_mmap_switch_recovery_complete();
+      /* Ignore the next file if the log ends within the current one. */
+      log_sys.archived_mmap_switch_recovery_complete
+        (r == GOT_EOF &&
+         recv_sys.lsn < (log_sys.get_first_lsn() + log_sys.capacity()));
     else
       /* rewind() must have closed the next file when invoking
       log_sys.set_recovered_lsn(start_lsn) */
@@ -5119,6 +5118,7 @@ recv_scan_log(const bool last_phase, const recv_sys_t::parser *parser) noexcept
   for (ut_d(lsn_t source_offset= 0);;)
   {
     ut_ad(log_sys.latch_have_wr());
+    bool archive_switched{false};
 #ifdef UNIV_DEBUG
     const bool wrap{source_offset + recv_sys.len == log_sys.file_size};
 #endif
@@ -5136,9 +5136,10 @@ recv_scan_log(const bool last_phase, const recv_sys_t::parser *parser) noexcept
       if (source_offset + size > log_sys.file_size)
         size= static_cast<size_t>(log_sys.file_size - source_offset);
 
-      if (log_sys.archive &&
-          end_lsn >= log_sys.get_first_lsn() + log_sys.capacity() &&
-          !log_sys.archived_switch_recovery())
+      archive_switched= log_sys.archive &&
+        end_lsn >= log_sys.get_first_lsn() + log_sys.capacity();
+
+      if (archive_switched && !log_sys.archived_switch_recovery())
       {
         ut_ad(!archive_exhausted);
         archive_exhausted= true;
@@ -5176,10 +5177,10 @@ recv_scan_log(const bool last_phase, const recv_sys_t::parser *parser) noexcept
     {
       ut_ad(!last_phase);
       ut_ad(recv_sys.lsn >= log_sys.last_checkpoint_lsn);
+      ut_ad(store == !!recv_sys.file_checkpoint);
 
       if (!store)
       {
-        ut_ad(!recv_sys.file_checkpoint);
         for (;;)
         {
           const byte b{log_sys.buf[recv_sys.offset]};
@@ -5195,18 +5196,27 @@ recv_scan_log(const bool last_phase, const recv_sys_t::parser *parser) noexcept
               continue;
           }
 
-          const lsn_t end{recv_sys.file_checkpoint};
-          ut_ad(!end || end == recv_sys.lsn);
-          bool corrupt_fs= recv_sys.is_corrupt_fs();
-
-          if (!end && !corrupt_fs && !log_sys.archive)
+          if (archive_switched)
           {
-            recv_sys.set_corrupt_log();
-            if (!recv_sys_rpo_exceeded)
-              sql_print_error("InnoDB: Missing FILE_CHECKPOINT(" LSN_PF
-                              ") at " LSN_PF,
-                              log_sys.last_checkpoint_lsn.load(),
-                              recv_sys.lsn);
+            if (uint16_t(~log_sys.next_checkpoint_no) &&
+                recv_sys.lsn < log_sys.get_first_lsn())
+              log_sys.archived_switch_recovery_rewind();
+          }
+          else
+          {
+            const lsn_t end{recv_sys.file_checkpoint};
+            ut_ad(!end || end == recv_sys.lsn);
+            bool corrupt_fs= recv_sys.is_corrupt_fs();
+
+            if (!end && !corrupt_fs && !log_sys.archive)
+            {
+              recv_sys.set_corrupt_log();
+              if (!recv_sys_rpo_exceeded)
+                sql_print_error("InnoDB: Missing FILE_CHECKPOINT(" LSN_PF
+                                ") at " LSN_PF,
+                                log_sys.last_checkpoint_lsn.load(),
+                                recv_sys.lsn);
+            }
           }
           mysql_mutex_unlock(&recv_sys.mutex);
           DBUG_RETURN(true);
@@ -5247,6 +5257,12 @@ recv_scan_log(const bool last_phase, const recv_sys_t::parser *parser) noexcept
           goto skip_the_rest;
         ut_ad(recv_sys.file_checkpoint);
         goto rewind_exit;
+      }
+      if (r == recv_sys_t::GOT_EOF)
+      {
+        if (archive_switched && recv_sys.lsn < log_sys.get_first_lsn())
+          log_sys.archived_switch_recovery_rewind();
+        goto got_eof;
       }
     }
     else
@@ -5794,7 +5810,11 @@ dberr_t recv_sys_t::find_checkpoint_archived(lsn_t first_lsn, bool silent)
     if (UNIV_LIKELY(lsn != log_sys.get_first_lsn()))
       n_checkpoint++;
     else
+    {
       n_checkpoint= 4 * log_sys.is_encrypted();
+      if (byte *b= log_sys.checkpoint_buf)
+        memset(b + 32, 0, log_sys.write_size - 32);
+    }
 
     if (first_lsn != log_sys.get_first_lsn())
     {
@@ -5803,7 +5823,8 @@ dberr_t recv_sys_t::find_checkpoint_archived(lsn_t first_lsn, bool silent)
       log_t::archived_switch_recovery() switched log_sys.log to point
       to the second file, or log_t::archived_mmap_switch_recovery_complete()
       switched both log_sys.log and log_sys.buf. */
-      log_sys.archived_switch_recovery_rewind_checkpoint();
+      ut_ad(!uint16_t(~log_sys.next_checkpoint_no));
+      log_sys.archived_switch_recovery_rewind();
       break;
     }
 
@@ -6096,6 +6117,9 @@ read_only_recovery:
 				ut_ad(log_sys.next_checkpoint_no == 4);
 				log_sys.next_checkpoint_no = 4;
 				ut_ad(log_sys.get_first_lsn()
+				      + log_sys.capacity()
+				      == log_sys.get_lsn()
+				      || log_sys.get_first_lsn()
 				      == log_sys.get_lsn());
 				log_crypt_write_header(
 					log_sys.checkpoint_buf

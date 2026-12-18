@@ -1378,6 +1378,7 @@ ATTRIBUTE_COLD void log_t::archive_new_write(const byte *buf, size_t length,
 
   ut_a(offset + length + START_OFFSET <= file_size + resize_target);
 
+  DEBUG_SYNC_C("archive_new_write_create");
   archive_create(first_lsn + capacity(), true);
   if (length)
     log.write(START_OFFSET, {buf, length});
@@ -1659,7 +1660,10 @@ void log_t::archived_mmap_switch_prepare(bool late, bool ex) noexcept
       but write_checkpoint() did not clean up yet. */
       ut_ad(last_checkpoint_lsn < first_lsn);
     else
+    {
+      DEBUG_SYNC_C("archive_new_write_create");
       archive_create(first_lsn + capacity(), true);
+    }
 
     ut_ad(lsn - get_flushed_lsn(std::memory_order_relaxed) < capacity());
     persist(lsn);

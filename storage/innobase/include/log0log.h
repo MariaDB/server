@@ -615,8 +615,10 @@ public:
 
   /** Prepare for multi-file memory-mapped log recovery. */
   ATTRIBUTE_COLD void archived_mmap_switch_recovery_prepare() noexcept;
-  /** Finish archived_mmap_switch_recovery_prepare(). */
-  ATTRIBUTE_COLD void archived_mmap_switch_recovery_complete() noexcept;
+  /** Finish archived_mmap_switch_recovery_prepare().
+  @param discard  whether to ignore the last log file */
+  ATTRIBUTE_COLD void archived_mmap_switch_recovery_complete(bool discard)
+    noexcept;
   /** Prepare to switch archive log files on recovery.
   @param lsn   first sequence number of the file
   @return whether a spare log file was opened */
@@ -624,9 +626,8 @@ public:
   /** Try to switch archive log files on recovery.
   @return whether the log file was switched */
   bool archived_switch_recovery() noexcept;
-  /** Undo archived_switch_recovery()
-  in recv_sys_t::find_checkpoint_archived() */
-  inline void archived_switch_recovery_rewind_checkpoint() noexcept;
+  /** Undo archived_switch_recovery() */
+  inline void archived_switch_recovery_rewind() noexcept;
   /** Rewind the log during recovery.
   @param lsn  log sequence number to rewind to */
   ATTRIBUTE_COLD void recovery_rewind(lsn_t lsn) noexcept;
