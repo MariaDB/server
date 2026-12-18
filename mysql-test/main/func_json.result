@@ -3387,4 +3387,67 @@ NULL	NULL
 Warnings:
 Warning	4042	Syntax error in JSON path in argument 2 to function 'json_array_insert' at position 12
 Warning	4042	Syntax error in JSON path in argument 2 to function 'json_insert' at position 12
+#
+# MDEV-43244 JSON_ARRAY() and JSON_OBJECT() with no arguments: a derived
+# table, UNION and the subquery cache give an empty string in place of
+# [] and {} with utf8mb4
+#
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1), (2);
+CREATE TABLE t2 (a INT);
+INSERT INTO t2 VALUES (1), (1), (1);
+SET NAMES utf8mb4;
+SELECT JSON_ARRAY(), JSON_OBJECT();
+JSON_ARRAY()	JSON_OBJECT()
+[]	{}
+SELECT * FROM (SELECT DISTINCT JSON_ARRAY() AS v, JSON_OBJECT() AS w FROM t1) AS d;
+v	w
+[]	{}
+SELECT JSON_ARRAY() AS v UNION ALL SELECT JSON_OBJECT();
+v
+[]
+{}
+SELECT JSON_ARRAY() AS v UNION SELECT JSON_OBJECT();
+v
+[]
+{}
+SELECT (SELECT JSON_ARRAY() FROM t1 WHERE t1.a = t2.a) AS v FROM t2;
+v
+[]
+[]
+[]
+SELECT (SELECT JSON_OBJECT() FROM t1 WHERE t1.a = t2.a) AS v FROM t2;
+v
+{}
+{}
+{}
+CREATE TABLE t3 AS SELECT JSON_ARRAY() AS v, JSON_OBJECT() AS w;
+SHOW CREATE TABLE t3;
+Table	Create Table
+t3	CREATE TABLE `t3` (
+  `v` varchar(2) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL,
+  `w` varchar(2) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+SELECT * FROM t3;
+v	w
+[]	{}
+DROP TABLE t3;
+SET NAMES utf8mb3;
+SELECT * FROM (SELECT DISTINCT JSON_ARRAY() AS v, JSON_OBJECT() AS w FROM t1) AS d;
+v	w
+[]	{}
+SELECT JSON_ARRAY() AS v UNION ALL SELECT JSON_OBJECT();
+v
+[]
+{}
+SET NAMES latin1;
+SELECT * FROM (SELECT DISTINCT JSON_ARRAY() AS v, JSON_OBJECT() AS w FROM t1) AS d;
+v	w
+[]	{}
+SELECT JSON_ARRAY() AS v UNION ALL SELECT JSON_OBJECT();
+v
+[]
+{}
+SET NAMES default;
+DROP TABLE t1, t2;
 # End of 10.11 Test
