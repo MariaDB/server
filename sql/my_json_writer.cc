@@ -533,9 +533,8 @@ void Single_line_formatting_helper::disable_and_flush()
     }
     else
     {
-      //if (nr == 1)
-      //  owner->start_array();
-      owner->add_str(str, len);
+      /* Buffered strings were escaped in Json_writer::add_str() already */
+      owner->add_escaped_str(str, len);
     }
     
     nr++;
