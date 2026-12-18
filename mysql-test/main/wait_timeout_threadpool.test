@@ -1,0 +1,13 @@
+--source include/not_embedded.inc
+--source include/have_pool_of_threads.inc
+
+--echo #
+--echo # MDEV-43092 Windows thread pool: wait_timeout not enforced after a long statement
+--echo #
+connect (con1,localhost,root);
+let $con1_id= `SELECT CONNECTION_ID()`;
+SET SESSION wait_timeout= 1;
+SELECT SLEEP(2.1) AS sleep_result;
+connection default;
+let $wait_condition= SELECT COUNT(*)=0 FROM information_schema.processlist WHERE id=$con1_id;
+--source include/wait_condition.inc
