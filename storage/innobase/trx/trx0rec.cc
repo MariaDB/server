@@ -2184,12 +2184,19 @@ dberr_t trx_undo_prev_version_build(const rec_t *rec, dict_index_t *index,
   mariadb_increment_undo_records_read();
   const auto savepoint= mtr->get_savepoint();
   dberr_t err= DB_MISSING_HISTORY;
-  purge_sys_t::view_guard check{v_status == TRX_UNDO_CHECK_PURGE_PAGES
+  purge_sys_t::view_guard check{v_status & (TRX_UNDO_CHECK_PURGE_PAGES |
+                                            TRX_UNDO_PREV_IN_PURGE)
                                 ? purge_sys_t::view_guard::PURGE
                                 : v_status == TRX_UNDO_CHECK_PURGEABILITY
                                 ? purge_sys_t::view_guard::VIEW
                                 : purge_sys_t::view_guard::END_VIEW};
-  if (!check.view().changes_visible(rec_trx_id))
+  /* With TRX_UNDO_PREV_IN_PURGE, a purge task is recovering the virtual
+  column values of rec from the undo log, and it needs the undo log record
+  even if purge_sys.view or purge_sys.end_view sees rec_trx_id.
+  The callers will not walk past the undo log record that is being
+  purged, and no undo log record at or after it can have been freed. */
+  if (v_status & TRX_UNDO_PREV_IN_PURGE ||
+      !check.view().changes_visible(rec_trx_id))
   {
     trx_undo_rec_t *undo_rec= nullptr;
     static_assert(ROLL_PTR_RSEG_ID_POS == 48, "");
@@ -2299,9 +2306,21 @@ static dberr_t trx_undo_prev_version(const rec_t *rec, dict_index_t *index,
 		after trx_id was committed, provided that no view was started
 		before trx_id. If the purge view can see the committed
 		delete-marked record by trx_id, no transactions need to access
-		the BLOB. */
+		the BLOB.
+
+		TRX_UNDO_PREV_IN_PURGE is exempt: purge_sys.view always sees
+		trx_id here, and the purge task only needs the virtual column
+		values from undo_rec and the DB_TRX_ID, DB_ROLL_PTR of
+		*old_vers; it never dereferences the BLOBs of *old_vers.
+		Building *old_vers may read the prefix of a BLOB that is
+		part of the PRIMARY KEY (row_upd_ext_fetch()). That BLOB
+		was disowned by an undo log record at or after the one
+		being purged, and row_purge_upd_exist_or_extern() frees it
+		only after the secondary indexes for that record have been
+		purged. */
 
 		if (update->info_bits & REC_INFO_DELETED_FLAG
+		    && !(v_status & TRX_UNDO_PREV_IN_PURGE)
 		    && check.view().changes_visible(trx_id)) {
 			return DB_SUCCESS;
 		}
