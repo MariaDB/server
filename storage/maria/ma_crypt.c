@@ -171,6 +171,7 @@ ma_crypt_read(MARIA_SHARE* share, uchar *buff, my_bool silent, my_bool no_alloc)
                     "Unsupported crypt scheme type: %d iv_length: %d",
                     MYF(ME_ERROR_LOG | (silent ? ME_WARNING : ME_FATAL)),
                     type, iv_length);
+    my_errno= HA_ERR_UNSUPPORTED;
     return 0;
   }
 
