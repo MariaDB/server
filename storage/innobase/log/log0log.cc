@@ -1047,23 +1047,7 @@ void log_t::set_archive(my_bool archive, THD *thd) noexcept
     }
 #endif
 
-#ifdef _WIN32
-    /* On Microsoft Windows, there must be no open file handles to a
-    file that is being renamed. */
-    if (const dberr_t err= log.close())
-      log_close_failed(err);
-#endif
-    int fail= my_rename(old_name, new_name, MY_SYNC_DIR);
-#ifdef _WIN32
-    {
-      bool success;
-      log.m_file= os_file_create_func(fail ? old_name : new_name,
-                                      OS_FILE_OPEN, OS_LOG_FILE,
-                                      false, &success);
-      ut_a(log.m_file != OS_FILE_CLOSED);
-    }
-#endif
-    if (fail)
+    if (my_rename(old_name, new_name, MY_SYNC_DIR))
     {
       my_error(ER_ERROR_ON_RENAME, MYF(0), old_name, new_name, my_errno);
       first_lsn= old_first_lsn;
@@ -1394,6 +1378,7 @@ ATTRIBUTE_COLD void log_t::archive_new_write(const byte *buf, size_t length,
 
   ut_a(offset + length + START_OFFSET <= file_size + resize_target);
 
+  DEBUG_SYNC_C("archive_new_write_create");
   archive_create(first_lsn + capacity(), true);
   if (length)
     log.write(START_OFFSET, {buf, length});
@@ -1675,7 +1660,10 @@ void log_t::archived_mmap_switch_prepare(bool late, bool ex) noexcept
       but write_checkpoint() did not clean up yet. */
       ut_ad(last_checkpoint_lsn < first_lsn);
     else
+    {
+      DEBUG_SYNC_C("archive_new_write_create");
       archive_create(first_lsn + capacity(), true);
+    }
 
     ut_ad(lsn - get_flushed_lsn(std::memory_order_relaxed) < capacity());
     persist(lsn);

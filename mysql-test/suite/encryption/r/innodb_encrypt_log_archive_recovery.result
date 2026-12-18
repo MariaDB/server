@@ -28,7 +28,8 @@ SET GLOBAL debug_dbug='+d,ib_log_checkpoint_avoid';
 SELECT COUNT(*) FROM t1;
 COUNT(*)
 14100
-# restart
 SET GLOBAL innodb_log_archive=OFF;
+SET GLOBAL innodb_log_file_size=$log_file_size;
 SET GLOBAL innodb_log_archive=$archive;
 DROP TABLE t1;
+# restart
