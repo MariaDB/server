@@ -34,6 +34,12 @@ EXECUTE s2 USING @a;
 PREPARE s3 FROM 'DELETE FROM d.m WHERE id = ?';
 SET @a= 10;
 EXECUTE s3 USING @a;
+EXECUTE IMMEDIATE 'INSERT INTO d.m VALUES (?, ?)' USING 21, 210;
+# Statements without placeholders: s4 runs once, s5 never runs
+PREPARE s4 FROM 'UPDATE d.m SET v= v + 1 WHERE id = 11';
+EXECUTE s4;
+PREPARE s5 FROM 'DELETE FROM d.m WHERE id = 1';
+DEALLOCATE PREPARE s5;
 LOCK TABLES d.m WRITE, d.n WRITE;
 INSERT INTO d.m VALUES (30, 300);
 UPDATE d.m SET v= 301 WHERE id = 30;
@@ -61,8 +67,9 @@ id	v
 1	2
 2	102
 3	30
-11	110
+11	111
 20	201
+21	210
 30	301
 31	310
 50	50
@@ -76,6 +83,7 @@ id	v
 2	2
 3	30
 4	40
+NOT FOUND /Query: .*d[.]m .*[?]/ in mysqld.2.err
 connection node_1;
 SET GLOBAL wsrep_mode= DEFAULT;
 DROP DATABASE d;
