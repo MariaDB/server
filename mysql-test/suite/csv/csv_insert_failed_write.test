@@ -1,0 +1,78 @@
+--source include/have_debug.inc
+--source include/have_csv.inc
+
+--echo #
+--echo # MDEV-42539 UPDATE of a CSV row to over 2 GB fails with Errcode 14,
+--echo # and the row is lost
+--echo #
+--echo # INSERT had the same problem with a partial row: the next row was
+--echo # appended to it, and the table was corrupt.
+--echo #
+
+CREATE TABLE t1 (a LONGBLOB NOT NULL, b LONGBLOB NOT NULL) ENGINE=CSV;
+INSERT INTO t1 VALUES ('1','1'),('2','2'),('3','3');
+
+SET @save_debug_dbug= @@debug_dbug;
+SET debug_dbug= '+d,csv_write_row_partial_write';
+--error 3
+INSERT INTO t1 VALUES (REPEAT('x',100), REPEAT('y',100));
+SET debug_dbug= @save_debug_dbug;
+INSERT INTO t1 VALUES ('5','5');
+SELECT LEFT(a,10), LENGTH(a), LEFT(b,10), LENGTH(b) FROM t1 ORDER BY a;
+CHECK TABLE t1;
+
+--echo # The second row of a multi-row INSERT fails
+--delimiter |
+CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW
+BEGIN
+  SET @n= @n + 1;
+  IF @n = 2 THEN SET SESSION debug_dbug= "+d,csv_write_row_partial_write"; END IF;
+END|
+--delimiter ;
+SET @n= 0;
+--error 3
+INSERT INTO t1 VALUES ('6','6'),('7','7'),('8','8');
+SET debug_dbug= @save_debug_dbug;
+DROP TRIGGER tr;
+INSERT INTO t1 VALUES ('9','9');
+SELECT a, b FROM t1 ORDER BY a;
+CHECK TABLE t1;
+DROP TABLE t1;
+
+--echo #
+--echo # A row that does not fit into the buffer, which has a 32 bit length,
+--echo # is an error, and the table is not changed. The limit is lowered here
+--echo # to 100 bytes, the length of the row includes the quotes, the commas,
+--echo # the escaping of the special characters and the line feed.
+--echo #
+
+CREATE TABLE t1 (a LONGBLOB NOT NULL, b LONGBLOB NOT NULL) ENGINE=CSV;
+INSERT INTO t1 VALUES ('1','1');
+SET debug_dbug= '+d,csv_small_max_row_length';
+
+--echo # 47 + 47 characters, 100 bytes: fits
+INSERT INTO t1 VALUES (REPEAT('a',47), REPEAT('b',47));
+--echo # 48 + 47 characters, 101 bytes
+--error ER_GET_ERRNO
+INSERT INTO t1 VALUES (REPEAT('a',48), REPEAT('b',47));
+--echo # 23 + 23 quotes, each of them is written as two characters, 98 bytes
+INSERT INTO t1 VALUES (REPEAT('"',23), REPEAT('"',23));
+--echo # 24 + 24 quotes, 102 bytes
+--error ER_GET_ERRNO
+INSERT INTO t1 VALUES (REPEAT('"',24), REPEAT('"',24));
+--echo # The same for the line feed and the backslash
+--error ER_GET_ERRNO
+INSERT INTO t1 VALUES (REPEAT('\n',25), REPEAT('\\',25));
+
+--echo # UPDATE to a row that is too big keeps the old row
+--error ER_GET_ERRNO
+UPDATE t1 SET a= REPEAT('c',99) WHERE a= '1';
+UPDATE t1 SET a= 'two' WHERE a= '1';
+SET debug_dbug= @save_debug_dbug;
+
+SELECT LENGTH(a), LENGTH(b) FROM t1 ORDER BY a;
+SELECT a, b FROM t1 WHERE a IN ('two','"""""""""""""""""""""""');
+CHECK TABLE t1;
+DROP TABLE t1;
+
+--echo # End of 10.11 tests
