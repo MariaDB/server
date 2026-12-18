@@ -104,6 +104,11 @@ void cleanup_program_hash(void)
   }
 }
 
+/*
+  A routine or event name is keyed by its weights in utf8mb3_general_ci, the
+  collation of mysql.proc.name and mysql.event.name, so all spellings of the
+  name share one record. Trigger and schema names are keyed lower cased.
+*/
 static void set_program_key(PFS_program_key *key,
                             enum_object_type object_type,
                             const char *object_name, uint object_name_length,
@@ -112,26 +117,9 @@ static void set_program_key(PFS_program_key *key,
   assert(object_name_length <= COL_OBJECT_NAME_SIZE);
   assert(schema_name_length <= COL_OBJECT_SCHEMA_SIZE);
 
-  /*
-    To make sure generated key is case insensitive,
-    convert object_name/schema_name to lowercase.
-   */
-
   char *ptr= &key->m_hash_key[0];
 
   ptr[0]= object_type;
-  ptr++;
-
-  if (object_name_length > 0)
-  {
-    char tmp_object_name[COL_OBJECT_NAME_SIZE + 1];
-    memcpy(tmp_object_name, object_name, object_name_length);
-    tmp_object_name[object_name_length]= '\0';
-    my_casedn_str(system_charset_info, tmp_object_name);
-    memcpy(ptr, tmp_object_name, object_name_length);
-    ptr+= object_name_length;
-  }
-  ptr[0]= 0;
   ptr++;
 
   if (schema_name_length > 0)
@@ -145,6 +133,20 @@ static void set_program_key(PFS_program_key *key,
   }
   ptr[0]= 0;
   ptr++;
+
+  if (object_name_length > 0)
+  {
+    /* types added later will be keyed by weights, unless excluded here */
+    if (object_type == OBJECT_TYPE_TRIGGER)
+      ptr+= system_charset_info->casedn(object_name, object_name_length,
+                                        ptr, object_name_length * 2);
+    else
+      ptr+= my_charset_utf8mb3_general_ci.strnxfrm(ptr,
+                                                   object_name_length * 2,
+                                                   object_name_length,
+                                                   object_name,
+                                                   object_name_length, 0);
+  }
 
   key->m_key_length= static_cast<uint>(ptr - &key->m_hash_key[0]);
 }
@@ -240,9 +242,15 @@ search:
     pfs->m_key.m_key_length= key.m_key_length;
     pfs->m_type= object_type;
 
-    pfs->m_object_name= pfs->m_key.m_hash_key + 1;
-    pfs->m_object_name_length= object_name_length;
-    pfs->m_schema_name= pfs->m_object_name + object_name_length + 1;
+    pfs->m_object_name= pfs->m_object_name_buf;
+    pfs->m_object_name_length= 0;
+    /* An anonymous block has no name */
+    if (object_name_length > 0)
+      pfs->m_object_name_length= static_cast<int>(
+        system_charset_info->casedn(object_name, object_name_length,
+                                    pfs->m_object_name_buf,
+                                    sizeof(pfs->m_object_name_buf)));
+    pfs->m_schema_name= pfs->m_key.m_hash_key + 1;
     pfs->m_schema_name_length= schema_name_length;
     pfs->m_enabled= is_enabled;
     pfs->m_timed= is_timed;
