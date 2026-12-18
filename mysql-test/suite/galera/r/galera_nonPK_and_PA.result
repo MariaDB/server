@@ -1,5 +1,8 @@
 connection node_2;
 connection node_1;
+connection node_2;
+FLUSH STATUS;
+connection node_1;
 CREATE TABLE t1 (f1 VARCHAR(32) NOT NULL) ENGINE=InnoDB;
 INSERT INTO t1 (f1) VALUES ('0e66c5227a8a');
 INSERT INTO t1 (f1) VALUES ('c6c112992c9');
