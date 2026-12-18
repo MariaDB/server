@@ -751,7 +751,102 @@ bool CreateTableConvertor::check()
     return true;
   }
 
+  /*
+    DuckDB only supports the default NO ACTION / RESTRICT referential
+    actions and the default MATCH. Silently dropping CASCADE, SET NULL,
+    SET DEFAULT, MATCH FULL or MATCH PARTIAL would change semantics.
+  */
+  if (m_create_info->alter_info)
+  {
+    List_iterator<Key> it(m_create_info->alter_info->key_list);
+    Key *key;
+    while ((key= it++))
+    {
+      if (key->type != Key::FOREIGN_KEY || key->old)
+        continue;
+      auto *fk= static_cast<Foreign_key *>(key);
+      /* Name the first refused clause, e.g. "ON DELETE CASCADE". */
+      auto refused= [](const char *clause, enum_fk_option o) -> std::string
+      {
+        switch (o)
+        {
+        case FK_OPTION_CASCADE:
+          return std::string(clause) + " CASCADE";
+        case FK_OPTION_SET_NULL:
+          return std::string(clause) + " SET NULL";
+        case FK_OPTION_SET_DEFAULT:
+          return std::string(clause) + " SET DEFAULT";
+        default:
+          return "";
+        }
+      };
+      std::string what= refused("ON DELETE", fk->delete_opt);
+      if (what.empty())
+        what= refused("ON UPDATE", fk->update_opt);
+      if (what.empty() && fk->match_opt == Foreign_key::FK_MATCH_FULL)
+        what= "MATCH FULL";
+      if (what.empty() && fk->match_opt == Foreign_key::FK_MATCH_PARTIAL)
+        what= "MATCH PARTIAL";
+      if (!what.empty())
+      {
+        my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
+                        "DuckDB: FOREIGN KEY on '%s' referencing '%s': %s is "
+                        "not supported, only RESTRICT / NO ACTION and the "
+                        "default MATCH are",
+                        MYF(0), m_table_name.c_str(),
+                        std::string(fk->ref_table.str,
+                                    fk->ref_table.length).c_str(),
+                        what.c_str());
+        return true;
+      }
+    }
+  }
+
   return false;
+}
+
+void CreateTableConvertor::append_foreign_keys(std::ostringstream &output)
+{
+  if (!m_create_info->alter_info)
+    return;
+
+  auto cols= [](List<Key_part_spec> &parts)
+  {
+    std::string out;
+    List_iterator_fast<Key_part_spec> it(parts);
+    while (const Key_part_spec *part= it++)
+    {
+      if (!out.empty())
+        out+= ",";
+      out+= quote_duckdb_identifier(
+          {part->field_name.str, part->field_name.length});
+    }
+    return out;
+  };
+
+  List_iterator<Key> it(m_create_info->alter_info->key_list);
+  Key *key;
+  while ((key= it++))
+  {
+    if (key->type != Key::FOREIGN_KEY || key->old)
+      continue;
+    auto *fk= static_cast<Foreign_key *>(key);
+
+    output << ",";
+    if (fk->constraint_name.str && fk->constraint_name.length)
+      output << "CONSTRAINT "
+             << quote_duckdb_identifier({fk->constraint_name.str,
+                                         fk->constraint_name.length})
+             << " ";
+    output << "FOREIGN KEY (" << cols(fk->columns) << ") REFERENCES ";
+    std::string ref_db= fk->ref_db.str
+                            ? std::string(fk->ref_db.str, fk->ref_db.length)
+                            : m_schema_name;
+    output << quote_duckdb_identifier(ref_db) << "."
+           << quote_duckdb_identifier(
+                  {fk->ref_table.str, fk->ref_table.length});
+    output << " (" << cols(fk->ref_columns) << ")";
+  }
 }
 
 std::string CreateTableConvertor::translate()
@@ -792,6 +887,7 @@ std::string CreateTableConvertor::translate()
   result << " (";
 
   append_column_definition(result);
+  append_foreign_keys(result);
   result << ");";
 
   return result.str();
