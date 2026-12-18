@@ -206,8 +206,8 @@ bool Update_plan::save_explain_data_intern(THD *thd,
   if (select && select->quick && 
       select->quick->get_type() == QUICK_SELECT_I::QS_TYPE_RANGE)
   {
-    explain_append_mrr_info((QUICK_RANGE_SELECT*)select->quick, 
-                            &explain->mrr_type);
+    static_cast<QUICK_MERGEABLE_SELECT*>(select->quick)->
+      append_mrr_info(&explain->mrr_type);
   }
 
   /* Save subquery children */

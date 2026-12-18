@@ -34,8 +34,16 @@ public:
   hlindex(TABLE *t) : table(t) { my_bitmap_clear(&key_columns); }
   virtual ~hlindex();
 
+  /*
+    Start a read of base table rows matching "value".
+
+    With ref_only=true, read_first()/read_next() don't read the base table
+    row: they only put its rowid into tbl->file->ref (as handler::position()
+    would). Not every hlindex supports this (e.g. vector search doesn't).
+  */
   virtual int read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
-                         size_t value_len, ulonglong limit) = 0;
+                         size_t value_len, ulonglong limit,
+                         bool ref_only) = 0;
   virtual int read_next(TABLE *tbl) = 0;
   virtual int read_end(TABLE *tbl) = 0;
 
@@ -46,7 +54,7 @@ public:
   /*
     Row-count estimate for a read_first(tbl, keyinfo, value, value_len, ...)
     lookup, for the range optimizer's cost estimation (see
-    Item_func_member_of::get_mm_leaf(), check_quick_select() in
+    json_array_leaf() and check_quick_select() in
     opt_range.cc). How that estimate is obtained (if at all) is this
     hlindex's own business -- e.g. it may have no single underlying
     handler to call records_in_range() on. Also fills in *cost with this
@@ -64,20 +72,22 @@ public:
   { return HA_POS_ERROR; }
 
   /*
-    Encode "value" into key_buf as a read_first() lookup key, for the range
-    optimizer (see Item_func_member_of::get_mm_leaf() in item_jsonfunc.cc).
+    Encode "value", the JSON text of one scalar in charset "cs", into
+    key_buf as a read_first() lookup key, for the range optimizer (see
+    json_array_leaf() in opt_range_json_index.cc).
     How a value is turned into a lookup key -- and how large key_buf needs
     to be -- is this hlindex's own business, not the range optimizer's.
 
-    Returns true if "value" can never match anything (e.g. it is SQL NULL),
-    in which case key_buf is left untouched and the caller must not call
-    read_first() with it.
+    Returns true if "value" can never match anything (e.g. it is not a
+    JSON scalar), in which case key_buf is left untouched and the caller
+    must not call read_first() with it.
 
     Only a hlindex whose KEY_PART image_type get_mm_leaf() acts on
     (Field::itMVI, currently ARRAY only) is ever asked this, so the
     default is unreachable, not a graceful "unsupported" answer.
   */
-  virtual bool make_key(THD *thd, Item *value, uchar *key_buf)
+  virtual bool make_key(THD *thd, const LEX_CSTRING &value, CHARSET_INFO *cs,
+                        uchar *key_buf)
   { DBUG_ASSERT(0); return true; }
 
   /*

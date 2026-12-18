@@ -397,6 +397,7 @@ public:
      elements(1),use_count(1),left(0),right(0),
      next_key_part(0), color(BLACK), type(type_arg), weight(1)
   {}
+  virtual ~SEL_ARG() = default;
   /**
     returns true if a range predicate is equal. Use all_same()
     to check for equality of all the predicates on this keypart.
@@ -487,6 +488,11 @@ public:
   {						// min <= X <= key_max
     return new SEL_ARG(field, part, min_value, arg->max_value,
 		       min_flag, arg->max_flag, maybe_flag | arg->maybe_flag);
+  }
+  virtual SEL_ARG *clone_node(MEM_ROOT *root)
+  {
+    return new (root) SEL_ARG(field, part, min_value, max_value,
+                              min_flag, max_flag, maybe_flag);
   }
   SEL_ARG *clone(RANGE_OPT_PARAM *param, SEL_ARG *new_parent, SEL_ARG **next);
 
@@ -880,6 +886,74 @@ public:
 };
 
 
+/*
+  A JSON index SEL_ARG corresponding to a disjunction of array
+  elements, i.e. "the array contains any of the elements"
+*/
+class SEL_ARG_ARRAY: public SEL_ARG
+{
+public:
+  /* Each point is an element encoded by json_index::make_key */
+  Mem_root_array<const uchar*, true> points;
+  /* Length of an encoded element */
+  uint point_len;
+  uint keynr;
+  bool normalized;
+  bool estimated;
+  /* Estimated number of rows containing any of the elements */
+  ha_rows rows;
+  /* Cost of reading the rows */
+  Cost_estimate cost;
+
+  SEL_ARG_ARRAY(MEM_ROOT *root, Field *field, const uchar *point, uint len,
+                uint keynr_arg)
+   :SEL_ARG(field, point, point), points(root), point_len(len),
+    keynr(keynr_arg), normalized(true), estimated(false), rows(HA_POS_ERROR)
+  {
+    maybe_null= false;
+    min_flag= GEOM_FLAG;
+    max_flag= NO_MAX_RANGE;
+  }
+  SEL_ARG *clone_node(MEM_ROOT *root) override
+  {
+    SEL_ARG_ARRAY *tmp;
+    if (!(tmp= new (root) SEL_ARG_ARRAY(root, field, min_value, point_len,
+                                        keynr)) ||
+        tmp->add_points(this))
+      return 0;
+    tmp->part= part;
+    tmp->maybe_flag= maybe_flag;
+    tmp->normalized= normalized;
+    tmp->estimated= estimated;
+    tmp->rows= rows;
+    tmp->cost= cost;
+    return tmp;
+  }
+  /* Whether arg is a SEL_ARG_ARRAY */
+  static bool is_array(const SEL_ARG *arg)
+  {
+    return arg->type == SEL_ARG::KEY_RANGE && arg->min_flag == GEOM_FLAG;
+  }
+  bool add_points(const SEL_ARG_ARRAY *other)
+  {
+    for (size_t i= 0; i < other->points.size(); i++)
+      if (points.push_back(other->points.at(i)))
+        return true;
+    normalized= false;
+    estimated= false;
+    return false;
+  }
+  void normalize();
+  void estimate(RANGE_OPT_PARAM *param);
+  ha_rows get_rows(RANGE_OPT_PARAM *param)
+  {
+    if (!estimated)
+      estimate(param);
+    return rows;
+  }
+};
+
+
 class RANGE_OPT_PARAM
 {
 public:
@@ -891,7 +965,12 @@ public:
 
   /* Array of parts of all keys for which range analysis is performed */
   KEY_PART *key_parts;
+  /*
+    End of non-cloned key parts, followed by cloned key parts (see
+    get_claimed_key_part())
+  */
   KEY_PART *key_parts_end;
+  KEY_PART *key_part_clones_end;
   MEM_ROOT *mem_root; /* Memory that will be freed when range analysis completes */
   MEM_ROOT *old_root; /* Memory that will last until the query end */
   /*
@@ -899,6 +978,12 @@ public:
     #keys elements are not empty)
   */
   uint keys;
+  /*
+    Allocated size of SEL_TREE::keys. MAX_KEY for R-tree keys (#keys
+    grows when get_claimed_key_part() clones key parts), #keys
+    otherwise. Always keys <= max_keys.
+  */
+  uint max_keys;
 
   /*
     If true, the index descriptions describe real indexes (and it is ok to
@@ -1345,19 +1430,57 @@ bool quick_range_seq_next(range_seq_t rseq, KEY_MULTI_RANGE *range);
 
 
 /*
-  Quick select that does a range scan on a single key. The records are
-  returned in key order.
+  Base class for quick selects that can be merged by index_merge
+  (QUICK_INDEX_MERGE_SELECT and QUICK_INDEX_INTERSECT_SELECT):
+  QUICK_RANGE_SELECT (and its descendants) and QUICK_JSON_INDEX_SELECT.
+
+  Each reads rows using a single index. get_type() returns QS_TYPE_RANGE
+  for them (unless a descendant overrides it).
 */
-class QUICK_RANGE_SELECT : public QUICK_SELECT_I
+class QUICK_MERGEABLE_SELECT : public QUICK_SELECT_I
 {
 protected:
   THD *thd;
   bool no_alloc;
   MEM_ROOT *parent_alloc;
-
-  /* true if we enabled key only reads */
+  bool dont_free; /* Used by QUICK_SELECT_DESC */
+public:
+  /*
+    The handler used to read rows. index_merge sets it to NULL for the
+    quick selects it owns before deleting them, as they share the
+    handler with the table.
+  */
   handler *file;
+  MEM_ROOT alloc;
 
+  QUICK_MERGEABLE_SELECT(THD *thd, TABLE *table, uint index_arg,
+                         bool no_alloc, MEM_ROOT *parent_alloc);
+  ~QUICK_MERGEABLE_SELECT();
+
+  bool reverse_sorted() override { return 0; }
+  int get_type() override { return QS_TYPE_RANGE; }
+  void add_keys_and_lengths(String *key_names, String *used_lengths) override;
+  Explain_quick_select *get_explain(MEM_ROOT *alloc) override;
+
+  /*
+    Append the description of the Multi-Range-Read implementation used
+    (if any) to res, for EXPLAIN.
+  */
+  virtual void append_mrr_info(String *res) {}
+  /* Whether to get rowids only, instead of whole rows */
+  virtual void set_rowid_only(bool rowid_only) {}
+};
+
+
+/*
+  Quick select that does a range scan on a single key.
+
+  The records are returned in key order unless MRR is used and
+  specifies otherwise.
+*/
+class QUICK_RANGE_SELECT : public QUICK_MERGEABLE_SELECT
+{
+protected:
   /* Members to deal with case when this quick select is a ROR-merged scan */
   bool in_ror_merged_scan;
   MY_BITMAP column_bitmap;
@@ -1381,15 +1504,11 @@ protected:
   
   KEY_PART *key_parts;
   KEY_PART_INFO *key_part_info;
-  
-  bool dont_free; /* Used by QUICK_SELECT_DESC */
 
   int cmp_next(QUICK_RANGE *range);
   int cmp_prev(QUICK_RANGE *range);
   bool row_in_ranges();
 public:
-  MEM_ROOT alloc;
-
   QUICK_RANGE_SELECT(THD *thd, TABLE *table,uint index_arg,bool no_alloc,
                      MEM_ROOT *parent_alloc, bool *create_err);
   ~QUICK_RANGE_SELECT();
@@ -1401,14 +1520,11 @@ public:
   void range_end() override;
   int get_next_prefix(uint prefix_length, uint group_key_parts, 
                       uchar *cur_prefix);
-  bool reverse_sorted() override { return 0; }
   bool unique_key_range() override;
   int init_ror_merged_scan(bool reuse_handler, MEM_ROOT *alloc) override;
   void save_last_pos() override
   { file->position(record); }
-  int get_type() override { return QS_TYPE_RANGE; }
-  void add_keys_and_lengths(String *key_names, String *used_lengths) override;
-  Explain_quick_select *get_explain(MEM_ROOT *alloc) override;
+  void append_mrr_info(String *res) override;
 #ifndef DBUG_OFF
   void dbug_dump(int indent, bool verbose) override;
 #endif
@@ -1444,7 +1560,7 @@ private:
                                           uint n_ranges, uint flags);
   friend 
   int read_keys_and_merge_scans(THD *thd, TABLE *head,
-                                List<QUICK_RANGE_SELECT> quick_selects,
+                                List<QUICK_MERGEABLE_SELECT> quick_selects,
                                 QUICK_RANGE_SELECT *pk_quick_select,
                                 READ_RECORD *read_record,
                                 bool intersection,
@@ -1472,20 +1588,76 @@ public:
   "index": get_next() drives TABLE::hlindex_read_first()/hlindex_read_next(),
   which look up the hlindex table and translate hits back into base
   table rows (see json_index::read_first/read_next in sql/index/json.cc).
+
+  With more than one point, the same base table row may match several
+  points. Then the rowids are first collected into a Unique (which sorts
+  and de-duplicates them, like QUICK_INDEX_MERGE_SELECT does), and the
+  base table rows are read from it through read_record.
 */
-class QUICK_RANGE_SELECT_ARRAY: public QUICK_RANGE_SELECT
+class QUICK_JSON_INDEX_SELECT: public QUICK_MERGEABLE_SELECT
 {
+  Unique *unique;
+  /* used to get rows collected in Unique */
+  READ_RECORD read_record;
+  /* true <=> rows are returned from the Unique via read_record */
+  bool reading_from_unique;
+  /* true <=> get_next() has started the scan */
+  bool scan_started;
+  bool ref_only;
+  int collect_rowids();
 public:
-  QUICK_RANGE_SELECT_ARRAY(THD *thd, TABLE *table, uint index_arg,
-                          bool no_alloc, MEM_ROOT *parent_alloc,
-                          bool *create_err)
-    :QUICK_RANGE_SELECT(thd, table, index_arg, no_alloc, parent_alloc,
-    create_err)
+  /*
+    With several points: stream the rows, letting json_index skip the
+    rows already returned for an earlier point, instead of collecting and
+    sorting all rowids in collect_rowids() first. Set when only part of
+    the rows is likely to be read (LIMIT), as rows then come out at once.
+  */
+  bool stream_points;
+private:
+  void end_unique_read();
+public:
+  /*
+    Array elements concatenated.
+    Each is JSON_INDEX_KEY_MAX_LEN bytes.
+  */
+  uchar *points;
+  /* Total length of the concatenated elements */
+  uint points_length;
+  /* Number of elements in points */
+  uint n_points;
+
+  QUICK_JSON_INDEX_SELECT(THD *thd, TABLE *table, uint index_arg,
+                          bool no_alloc, MEM_ROOT *parent_alloc)
+    :QUICK_MERGEABLE_SELECT(thd, table, index_arg, no_alloc, parent_alloc),
+     unique(0), reading_from_unique(false), scan_started(false),
+     ref_only(false), stream_points(false), points(0), points_length(0),
+     n_points(0)
     {};
-  ~QUICK_RANGE_SELECT_ARRAY();
+  ~QUICK_JSON_INDEX_SELECT();
+  int init() override { return 0; }
   int reset() override;
   int get_next() override;
+  void range_end() override;
+  /* The rows are not returned in index order, and can't be */
+  void need_sorted_output() override { DBUG_ASSERT(0); }
+  void add_used_key_part_to_set() override;
+#ifndef DBUG_OFF
+  void dbug_dump(int indent, bool verbose) override;
+#endif
+  void set_rowid_only(bool rowid_only) override
+  { ref_only= rowid_only; }
+  /*
+    Put the rowid of the last row from get_next() into file->ref. In
+    rowid-only mode json_index has already copied it there and no row
+    was read, so there is nothing to do
+  */
+  void save_last_pos() override
+  { if (!ref_only) file->position(record); }
 };
+
+QUICK_JSON_INDEX_SELECT *get_quick_select_json_index(PARAM *param, uint idx,
+                                                     SEL_ARG *key_tree,
+                                                     MEM_ROOT *parent_alloc);
 
 
 /*
@@ -1495,7 +1667,7 @@ public:
     
 
     QUICK_INDEX_SORT_SELECT uses
-     * QUICK_RANGE_SELECTs to get rows
+     * QUICK_MERGEABLE_SELECTs to get rows
      * Unique class
        - to remove duplicate rows for QUICK_INDEX_MERGE_SELECT
        - to intersect rows for QUICK_INDEX_INTERSECT_SELECT
@@ -1571,10 +1743,10 @@ public:
 #endif
   Explain_quick_select *get_explain(MEM_ROOT *alloc) override;
 
-  bool push_quick_back(QUICK_RANGE_SELECT *quick_sel_range);
+  bool push_quick_back(QUICK_MERGEABLE_SELECT *quick_sel_range);
 
   /* range quick selects this index merge/intersect consists of */
-  List<QUICK_RANGE_SELECT> quick_selects;
+  List<QUICK_MERGEABLE_SELECT> quick_selects;
 
   /* quick select that uses clustered primary key (NULL if none) */
   QUICK_RANGE_SELECT* pk_quick_select;
@@ -1583,8 +1755,8 @@ public:
   THD *thd;
   bool is_valid() override
   {
-    List_iterator_fast<QUICK_RANGE_SELECT> it(quick_selects);
-    QUICK_RANGE_SELECT *quick;
+    List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
+    QUICK_MERGEABLE_SELECT *quick;
     bool valid= true;
     while ((quick= it++))
     {
@@ -2108,4 +2280,7 @@ public:
   virtual ~Range_print_enumerator(){}
 };
 
+ha_rows hook_hl_records_in_range(THD *thd, TABLE *table, uint keynr,
+                                 const uchar *value, size_t value_len,
+                                 Cost_estimate *cost);
 #endif

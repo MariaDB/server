@@ -257,6 +257,8 @@ bool filesort_use_addons(TABLE *table, uint sortlength,
                          uint *m_packable_length);
 
 void change_double_for_sort(double nr,uchar *to);
+double change_sort_key_to_double(const uchar *from);
+
 void store_length(uchar *to, uint length, uint pack_length);
 void
 reverse_key(uchar *to, const SORT_FIELD_ATTR *sort_field);

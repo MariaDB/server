@@ -10641,7 +10641,7 @@ int TABLE::hlindexes_on_delete_all(bool truncate)
 }
 
 int TABLE::hlindex_read_first(uint nr, const uchar *value, size_t value_len,
-                              ulonglong limit)
+                              ulonglong limit, bool ref_only)
 {
   DBUG_ASSERT(s->hlindexes() == 1);
   DBUG_ASSERT(nr == s->keys);
@@ -10651,7 +10651,8 @@ int TABLE::hlindex_read_first(uint nr, const uchar *value, size_t value_len,
 
   DBUG_ASSERT(hli->table->in_use == in_use);
 
-  return hli->read_first(this, key_info + s->keys, value, value_len, limit);
+  return hli->read_first(this, key_info + s->keys, value, value_len, limit,
+                         ref_only);
 }
 
 int TABLE::hlindex_read_next()

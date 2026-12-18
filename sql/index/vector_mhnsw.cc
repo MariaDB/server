@@ -477,7 +477,7 @@ public:
 
   int insert_row(TABLE *tbl, KEY *keyinfo) override;
   int read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
-                 size_t value_len, ulonglong limit) override;
+                 size_t value_len, ulonglong limit, bool ref_only) override;
   int read_next(TABLE *tbl) override;
   int read_end(TABLE *tbl) override;
   int delete_row(TABLE *tbl, const uchar *rec, KEY *keyinfo) override;
@@ -1626,9 +1626,10 @@ struct Search_context: public Sql_alloc
 
 
 int mhnsw_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
-                            size_t value_len, ulonglong limit)
+                            size_t value_len, ulonglong limit, bool ref_only)
 {
   THD *thd= tbl->in_use;
+  DBUG_ASSERT(!ref_only);
 
   limit= std::min<ulonglong>(limit, max_ef);
 

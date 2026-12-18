@@ -271,7 +271,7 @@ id	other
 5	0
 # (b) DELETE always removes every indexed element of the row -- this
 # is the one case that genuinely interleaves the read scan
-# (QUICK_RANGE_SELECT_ARRAY::get_next(), via ha_index_next_same())
+# (QUICK_JSON_INDEX_SELECT::get_next(), via ha_index_next_same())
 # with the per-row delete_row() (via hlindexes_on_delete()) on the
 # very same hlindex handler, row by row: delete_row() must not
 # disturb the read scan's position, or later matches get silently
@@ -654,7 +654,7 @@ test.t16	analyze	Warning	Engine-independent statistics are not collected for col
 test.t16	analyze	status	OK
 EXPLAIN SELECT id FROM t16 WHERE 5 MEMBER OF (tags) OR 1999 MEMBER OF (tags);
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	t16	index_merge	arr_idx	arr_idx,arr_idx	19,19	NULL	#	Using sort_union(arr_idx,arr_idx); Using where
+1	SIMPLE	t16	range	arr_idx	arr_idx	19	NULL	#	Using where
 SELECT id FROM t16 WHERE 5 MEMBER OF (tags) OR 1999 MEMBER OF (tags) ORDER BY id;
 id
 5
@@ -670,7 +670,7 @@ total_rows	distinct_ids
 # to degrade to ALL before get_claimed_key_part())
 EXPLAIN SELECT id FROM t16 WHERE 5 MEMBER OF (tags) OR c=1500 OR 1999 MEMBER OF (tags);
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	t16	index_merge	cidx,arr_idx	arr_idx,cidx,arr_idx	19,5,19	NULL	#	Using sort_union(arr_idx,cidx,arr_idx); Using where
+1	SIMPLE	t16	index_merge	cidx,arr_idx	arr_idx,cidx	19,5	NULL	#	Using sort_union(arr_idx,cidx); Using where
 SELECT id FROM t16 WHERE 5 MEMBER OF (tags) OR c=1500 OR 1999 MEMBER OF (tags) ORDER BY id;
 id
 5
@@ -1101,4 +1101,508 @@ id	other
 5	0
 FLUSH TABLES;
 DROP TABLE t23;
+create table t3 (
+pk int primary key,
+js json,
+index i1(cast(js as unsigned array))
+);
+insert into t3 select seq, concat('["value-', seq, '"]') from seq_1_to_200;
+explain format=json select * from t3 FORCE INDEX (i1)
+where
+'value-100' member of (js) or
+'value-101' member of (js) or
+'value-102' member of (js) or
+'value-103' member of (js) or
+'value-104' member of (js) or
+'value-105' member of (js) or
+'value-106' member of (js) or
+'value-107' member of (js) or
+'value-108' member of (js);
+EXPLAIN
+{
+  "query_block": {
+    "select_id": 1,
+    "cost": "COST_REPLACED",
+    "nested_loop": [
+      {
+        "table": {
+          "table_name": "t3",
+          "access_type": "range",
+          "possible_keys": ["i1"],
+          "key": "i1",
+          "key_length": "19",
+          "used_key_parts": ["js"],
+          "loops": 1,
+          "rows": 9,
+          "cost": "COST_REPLACED",
+          "filtered": 100,
+          "attached_condition": "'value-100' member of (t3.js) or 'value-101' member of (t3.js) or 'value-102' member of (t3.js) or 'value-103' member of (t3.js) or 'value-104' member of (t3.js) or 'value-105' member of (t3.js) or 'value-106' member of (t3.js) or 'value-107' member of (t3.js) or 'value-108' member of (t3.js)"
+        }
+      }
+    ]
+  }
+}
+select * from t3 FORCE INDEX (i1)
+where
+'value-100' member of (js) or
+'value-101' member of (js) or
+'value-102' member of (js) or
+'value-103' member of (js) or
+'value-104' member of (js) or
+'value-105' member of (js) or
+'value-106' member of (js) or
+'value-107' member of (js) or
+'value-108' member of (js);
+pk	js
+100	["value-100"]
+101	["value-101"]
+102	["value-102"]
+103	["value-103"]
+104	["value-104"]
+105	["value-105"]
+106	["value-106"]
+107	["value-107"]
+108	["value-108"]
+DROP TABLE t3;
+# IS [NOT] NULL
+create table t1 (
+pk int primary key,
+js json,
+index i1(cast(js as char(30) array))
+);
+insert into t1 values (1, '["a", "b"]'), (2, '["b"]'), (4, '["a"]');
+insert into t1 select seq, concat('["v', seq, '"]') from seq_100_to_300;
+# IS [NOT] NULL builds no range on the ARRAY key part, so ANDing
+# it with MEMBER OF keeps the range on i1
+explain select pk from t1 where js is not null and 'a' member of (js);
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	range	i1	i1	19	NULL	#	Using where
+select pk from t1 where js is not null and 'a' member of (js);
+pk
+1
+4
+select pk from t1 ignore index(i1) where js is not null and 'a' member of (js);
+pk
+1
+4
+explain select pk from t1 where 'a' member of (js) and js is not null;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	range	i1	i1	19	NULL	#	Using where
+explain select pk from t1 where js is null and 'a' member of (js);
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	range	i1	i1	19	NULL	#	Using where
+select pk from t1 where js is null and 'a' member of (js);
+pk
+# IS NULL alone: no range on i1, correct rows
+explain select pk from t1 where js is null;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ALL	i1	NULL	NULL	NULL	#	Using where
+select pk from t1 where js is null;
+pk
+select pk from t1 where js is not null and pk < 5;
+pk
+1
+2
+4
+drop table t1;
+#
+# 24. MEMBER OF with an array or object candidate matches an equal
+# array element / an object element containing it.
+#
+CREATE TABLE t24 (
+id INT PRIMARY KEY,
+j JSON NOT NULL,
+INDEX arr_idx (CAST(j AS UNSIGNED ARRAY))
+);
+INSERT INTO t24 VALUES
+(1, '[[1, 2], 3]'),
+(2, '[{"a": 1}, 4]'),
+(3, '[1, 2]'),
+(4, '[[], 5]'),
+(5, '[[1, [2]], 3]'),
+(6, '[1, [2]]'),
+(7, '[null, 6]');
+# array candidate: an element equal to [1, 2] (row 1 only)
+EXPLAIN SELECT id FROM t24 WHERE JSON_ARRAY(1, 2) MEMBER OF (j);
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t24	range	arr_idx	arr_idx	19	NULL	#	Using where
+SELECT id FROM t24 WHERE JSON_ARRAY(1, 2) MEMBER OF (j);
+id
+1
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_ARRAY(1, 2) MEMBER OF (j);
+id
+1
+EXPLAIN SELECT id FROM t24 WHERE JSON_ARRAY(1, JSON_ARRAY(2)) MEMBER OF (j);
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t24	ALL	arr_idx	NULL	NULL	NULL	7	Using where
+SELECT id FROM t24 WHERE JSON_ARRAY(1, JSON_ARRAY(2)) MEMBER OF (j);
+id
+5
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_ARRAY(1, JSON_ARRAY(2)) MEMBER OF (j);
+id
+5
+# object candidate: an element containing {"a": 1} (row 2)
+SELECT id FROM t24 WHERE JSON_OBJECT('a', 1) MEMBER OF (j);
+id
+2
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_OBJECT('a', 1) MEMBER OF (j);
+id
+2
+# empty array candidate (row 4)
+SELECT id FROM t24 WHERE JSON_ARRAY() MEMBER OF (j);
+id
+4
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_ARRAY() MEMBER OF (j);
+id
+4
+# the array branch of an OR must not be dropped (rows 1, 7)
+SELECT id FROM t24 WHERE 6 MEMBER OF (j) OR JSON_ARRAY(1, 2) MEMBER OF (j);
+id
+1
+7
+SELECT id FROM t24 IGNORE INDEX (arr_idx)
+WHERE 6 MEMBER OF (j) OR JSON_ARRAY(1, 2) MEMBER OF (j);
+id
+1
+7
+# an array candidate ANDed with a scalar one (row 1)
+SELECT id FROM t24 WHERE 3 MEMBER OF (j) AND JSON_ARRAY(1, 2) MEMBER OF (j);
+id
+1
+SELECT id FROM t24 IGNORE INDEX (arr_idx)
+WHERE 3 MEMBER OF (j) AND JSON_ARRAY(1, 2) MEMBER OF (j);
+id
+1
+# SQL NULL candidate is rendered as JSON null (row 7)
+SELECT id FROM t24 WHERE NULL MEMBER OF (j);
+id
+7
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE NULL MEMBER OF (j);
+id
+7
+# JSON_OVERLAPS / JSON_CONTAINS with non-scalar elements: no range
+explain SELECT id FROM t24 WHERE JSON_OVERLAPS(j, '[[1, 2], 6]');
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t24	ALL	arr_idx	NULL	NULL	NULL	7	Using where
+SELECT id FROM t24 WHERE JSON_OVERLAPS(j, '[[1, 2], 6]');
+id
+1
+7
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[[1, 2], 6]');
+id
+1
+7
+explain SELECT id FROM t24 WHERE JSON_CONTAINS(j, '[[1, 2]]');
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t24	ALL	arr_idx	NULL	NULL	NULL	7	Using where
+SELECT id FROM t24 WHERE JSON_CONTAINS(j, '[[1, 2]]');
+id
+1
+3
+5
+6
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_CONTAINS(j, '[[1, 2]]');
+id
+1
+3
+5
+6
+explain SELECT id FROM t24 WHERE JSON_CONTAINS(j, '{"a": 1}');
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t24	ALL	arr_idx	NULL	NULL	NULL	7	Using where
+SELECT id FROM t24 WHERE JSON_CONTAINS(j, '{"a": 1}');
+id
+2
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_CONTAINS(j, '{"a": 1}');
+id
+2
+DROP TABLE t24;
+#
+# Several lookup points: duplicate rows are removed with a Unique
+# (one row can match several points), rows are not repeated
+#
+CREATE TABLE t25 (
+id INT PRIMARY KEY,
+j JSON NOT NULL,
+INDEX arr_idx (CAST(j AS UNSIGNED ARRAY))
+);
+INSERT INTO t25 SELECT seq, JSON_ARRAY(seq % 10, seq % 10 + 1, 100 + seq % 3)
+FROM seq_1_to_3000;
+# each row with seq%10 in (2,3) matches up to three points
+EXPLAIN SELECT COUNT(*) FROM t25 FORCE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 4]');
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t25	range	arr_idx	arr_idx	19	NULL	#	Using where
+SELECT COUNT(*), COUNT(DISTINCT id) FROM t25 FORCE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 4]');
+COUNT(*)	COUNT(DISTINCT id)
+1200	1200
+SELECT COUNT(*), COUNT(DISTINCT id) FROM t25 IGNORE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 4]');
+COUNT(*)	COUNT(DISTINCT id)
+1200	1200
+# all rows match two or three points; a small sort buffer makes
+# the Unique spill to disk
+SET @save_sort_buffer_size= @@sort_buffer_size;
+SET sort_buffer_size= 1024;
+SELECT COUNT(*), COUNT(DISTINCT id), SUM(id) FROM t25 FORCE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[100, 101, 102, 1, 2]');
+COUNT(*)	COUNT(DISTINCT id)	SUM(id)
+3000	3000	4501500
+SELECT COUNT(*), COUNT(DISTINCT id), SUM(id) FROM t25 IGNORE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[100, 101, 102, 1, 2]');
+COUNT(*)	COUNT(DISTINCT id)	SUM(id)
+3000	3000	4501500
+SET sort_buffer_size= @save_sort_buffer_size;
+# DELETE using the index with several points
+EXPLAIN DELETE FROM t25 FORCE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[5, 6]');
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t25	range	arr_idx	arr_idx	19	NULL	#	Using where
+DELETE FROM t25 FORCE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[5, 6]');
+SELECT ROW_COUNT();
+ROW_COUNT()
+900
+SELECT COUNT(*) FROM t25 FORCE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[5, 6]');
+COUNT(*)
+0
+SELECT COUNT(*) FROM t25 IGNORE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[5, 6]');
+COUNT(*)
+0
+SELECT COUNT(*) FROM t25;
+COUNT(*)
+2100
+DROP TABLE t25;
+#
+# 26. QUICK_JSON_INDEX_SELECT as part of index_merge, and re-execution
+# of a scan that was stopped before its end
+#
+CREATE TABLE t26 (
+id INT PRIMARY KEY,
+j JSON NOT NULL,
+c INT,
+INDEX arr_idx (CAST(j AS UNSIGNED ARRAY)),
+INDEX cidx (c)
+);
+INSERT INTO t26 SELECT seq, JSON_ARRAY(MOD(seq,100), MOD(seq,100) + 1), seq
+FROM seq_1_to_1000;
+ANALYZE TABLE t26;
+Table	Op	Msg_type	Msg_text
+test.t26	analyze	status	Engine-independent statistics collected
+test.t26	analyze	Warning	Engine-independent statistics are not collected for column 'j'
+test.t26	analyze	status	OK
+# sort_union of a several-point array index scan and a range scan
+SET optimizer_switch='index_merge=on,index_merge_sort_union=on';
+EXPLAIN SELECT COUNT(*) FROM t26 FORCE INDEX (arr_idx, cidx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 50]') OR c < 5;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t26	index_merge	cidx,arr_idx	arr_idx,cidx	19,5	NULL	#	Using sort_union(arr_idx,cidx); Using where
+SELECT COUNT(*), SUM(id) FROM t26 FORCE INDEX (arr_idx, cidx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 50]') OR c < 5;
+COUNT(*)	SUM(id)
+51	23554
+SELECT COUNT(*), SUM(id) FROM t26 IGNORE INDEX (arr_idx, cidx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 50]') OR c < 5;
+COUNT(*)	SUM(id)
+51	23554
+SET optimizer_switch=DEFAULT;
+SET optimizer_switch='index_merge=on,index_merge_sort_union=on';
+# the array part only returns rowids, which are deduplicated by
+# index_merge and each row is read once
+FLUSH STATUS;
+SELECT COUNT(*) FROM t26 FORCE INDEX (arr_idx, cidx)  WHERE JSON_OVERLAPS(j, '[2, 3, 50]') OR c < 5;
+COUNT(*)
+51
+SHOW STATUS LIKE 'Handler_read_rnd';
+Variable_name	Value
+Handler_read_rnd	51
+# same with a one-point array part
+FLUSH STATUS;
+SELECT COUNT(*) FROM t26 FORCE INDEX (arr_idx, cidx)  WHERE JSON_OVERLAPS(j, '[50]') OR c < 5;
+COUNT(*)
+24
+SHOW STATUS LIKE 'Handler_read_rnd';
+Variable_name	Value
+Handler_read_rnd	24
+SET optimizer_switch=DEFAULT;
+# The subquery is re-executed for each row of t26o, and LIMIT 1 stops
+# the one-point array index scan before its end each time
+CREATE TABLE t26o (x INT);
+INSERT INTO t26o VALUES (0), (100), (200), (300);
+SET @save_optimizer_switch= @@optimizer_switch;
+SET optimizer_switch='subquery_cache=off';
+EXPLAIN
+SELECT x, (SELECT id FROM t26 FORCE INDEX (arr_idx)
+WHERE 5 MEMBER OF (j) AND t26.c > t26o.x LIMIT 1) IS NOT NULL AS r
+FROM t26o;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PRIMARY	t26o	ALL	NULL	NULL	NULL	NULL	#	
+2	DEPENDENT SUBQUERY	t26	range	arr_idx	arr_idx	19	NULL	#	Using where
+SELECT x, (SELECT id FROM t26 FORCE INDEX (arr_idx)
+WHERE 5 MEMBER OF (j) AND t26.c > t26o.x LIMIT 1) IS NOT NULL AS r
+FROM t26o;
+x	r
+0	1
+100	1
+200	1
+300	1
+# same with several points (which matching row comes first varies)
+SELECT x, (SELECT id FROM t26 FORCE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[5, 7]') AND t26.c > t26o.x
+LIMIT 1) IS NOT NULL AS r
+FROM t26o;
+x	r
+0	1
+100	1
+200	1
+300	1
+SET optimizer_switch= @save_optimizer_switch;
+DROP TABLE t26, t26o;
+#
+# 27. With innodb sort_union of an array index and a clustered
+# PRIMARY KEY range: array rows inside the PK range are
+# filtered out with pk_quick_select->row_in_ranges(), which
+# reads record[0]
+#
+CREATE TABLE t27 (
+pk INT PRIMARY KEY,
+j JSON NOT NULL,
+INDEX arr_idx (CAST(j AS UNSIGNED ARRAY))
+);
+INSERT INTO t27 SELECT seq, JSON_ARRAY(seq % 100) FROM seq_1_to_1000;
+SET optimizer_switch='index_merge=on,index_merge_sort_union=on';
+EXPLAIN SELECT COUNT(*) FROM t27 FORCE INDEX (arr_idx, PRIMARY)
+WHERE JSON_OVERLAPS(j, '[1, 5]') OR pk < 3;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t27	index_merge	PRIMARY,arr_idx	arr_idx,PRIMARY	19,4	NULL	#	Using sort_union(arr_idx,PRIMARY); Using where
+SELECT COUNT(*), COUNT(DISTINCT pk), SUM(pk) FROM t27
+FORCE INDEX (arr_idx, PRIMARY)
+WHERE JSON_OVERLAPS(j, '[1, 5]') OR pk < 3;
+COUNT(*)	COUNT(DISTINCT pk)	SUM(pk)
+21	21	9062
+SELECT COUNT(*), COUNT(DISTINCT pk), SUM(pk) FROM t27
+IGNORE INDEX (arr_idx, PRIMARY)
+WHERE JSON_OVERLAPS(j, '[1, 5]') OR pk < 3;
+COUNT(*)	COUNT(DISTINCT pk)	SUM(pk)
+21	21	9062
+SET optimizer_switch=DEFAULT;
+DROP TABLE t27;
+#
+# 28. sort_intersect with a several-point array part whose rows can
+# match two points. The WHERE is re-checked after index_merge, so
+# a row added twice by the array part is at worst a wasted read.
+#
+CREATE TABLE t28 (
+id INT PRIMARY KEY,
+j JSON NOT NULL,
+c INT,
+INDEX arr_idx (CAST(j AS UNSIGNED ARRAY)),
+INDEX cidx (c)
+);
+INSERT INTO t28 SELECT seq, JSON_ARRAY(seq % 10, seq % 10 + 1), seq
+FROM seq_1_to_10000;
+ANALYZE TABLE t28;
+Table	Op	Msg_type	Msg_text
+test.t28	analyze	status	Engine-independent statistics collected
+test.t28	analyze	Warning	Engine-independent statistics are not collected for column 'j'
+test.t28	analyze	status	OK
+SET optimizer_switch='index_merge=on,index_merge_sort_intersection=on';
+EXPLAIN SELECT COUNT(*) FROM t28 FORCE INDEX (arr_idx, cidx)
+WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 3000;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t28	index_merge	cidx,arr_idx	cidx,arr_idx	5,19	NULL	#	Using sort_intersect(cidx,arr_idx); Using where
+FLUSH STATUS;
+SELECT COUNT(*), SUM(id) FROM t28 FORCE INDEX (arr_idx, cidx)
+WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 3000;
+COUNT(*)	SUM(id)
+900	1350000
+SHOW STATUS LIKE 'Handler_read_rnd';
+Variable_name	Value
+Handler_read_rnd	900
+SELECT COUNT(*), SUM(id) FROM t28 IGNORE INDEX (arr_idx, cidx)
+WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 3000;
+COUNT(*)	SUM(id)
+900	1350000
+SET optimizer_switch=DEFAULT;
+DROP TABLE t28;
+#
+# delete_handler
+#
+# delete_handler is necessary
+CREATE TABLE t29 (
+id INT PRIMARY KEY,
+j JSON NOT NULL,
+INDEX arr_idx (CAST(j AS UNSIGNED ARRAY))
+);
+INSERT INTO t29 SELECT seq, '[5, 6]' FROM seq_1_to_10;
+DELETE FROM t29 FORCE INDEX (arr_idx) WHERE 5 MEMBER OF (j);
+SELECT COUNT(*) FROM t29;
+COUNT(*)
+0
+SELECT COUNT(*) FROM t29 FORCE INDEX (arr_idx) WHERE 6 MEMBER OF (j);
+COUNT(*)
+0
+DROP TABLE t29;
+#
+# 34. Several points with a LIMIT below the estimated number of rows:
+# rows are streamed, and a row found under a later point is skipped
+# if it contains an earlier point, so it is returned once
+#
+CREATE TABLE t34 (
+id INT PRIMARY KEY,
+j JSON NOT NULL,
+INDEX arr_idx (CAST(j AS UNSIGNED ARRAY))
+);
+INSERT INTO t34 SELECT seq, JSON_ARRAY(seq % 10, seq % 10 + 1, 100 + seq % 3)
+FROM seq_1_to_3000;
+# 1200 rows match, through 1800 index entries; LIMIT 1210 keeps all
+SELECT COUNT(*), COUNT(DISTINCT id), SUM(id) FROM
+(SELECT id FROM t34 FORCE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 4]') LIMIT 1210) dt;
+COUNT(*)	COUNT(DISTINCT id)	SUM(id)
+1200	1200	1797000
+SELECT COUNT(*), COUNT(DISTINCT id), SUM(id) FROM t34 IGNORE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 4]');
+COUNT(*)	COUNT(DISTINCT id)	SUM(id)
+1200	1200	1797000
+# streamed: one base row read per index entry, 1800
+FLUSH STATUS;
+SELECT COUNT(*) FROM
+(SELECT id FROM t34 FORCE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 4]') LIMIT 1210) dt;
+COUNT(*)
+1200
+SHOW STATUS LIKE 'Handler_read_rnd';
+Variable_name	Value
+Handler_read_rnd	1800
+# and it stops early
+FLUSH STATUS;
+SELECT COUNT(*) FROM
+(SELECT id FROM t34 FORCE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 4]') LIMIT 3) dt;
+COUNT(*)
+3
+SHOW STATUS LIKE 'Handler_read_rnd';
+Variable_name	Value
+Handler_read_rnd	3
+# without LIMIT: rowids collected first, one read per row, 1200
+FLUSH STATUS;
+SELECT COUNT(*) FROM t34 FORCE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 4]');
+COUNT(*)
+1200
+SHOW STATUS LIKE 'Handler_read_rnd';
+Variable_name	Value
+Handler_read_rnd	1200
+# DELETE ... LIMIT streams too (delete_handler)
+DELETE FROM t34 FORCE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[2, 3, 4]')
+LIMIT 100;
+SELECT COUNT(*) FROM t34 FORCE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 4]');
+COUNT(*)
+1100
+SELECT COUNT(*) FROM t34 IGNORE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 4]');
+COUNT(*)
+1100
+DROP TABLE t34;
 # End of 13.3 tests

@@ -119,6 +119,7 @@
 #include "opt_hints.h"
 #include "index/hlindex.h"     // hlindex (TABLE::hli)
 #include "index/json.h"        // JSON_INDEX_VALUE_MAX_LEN
+#include <algorithm>
 
 #ifndef EXTRA_DEBUG
 #define test_rb_tree(A,B) {}
@@ -256,14 +257,14 @@ public:
   */
   enum Type { IMPOSSIBLE, ALWAYS, MAYBE, KEY, KEY_SMALLER } type;
 
-  SEL_TREE(enum Type type_arg, MEM_ROOT *root)
-    : type(type_arg), keys(root, MAX_KEY), n_ror_scans(0)
+  SEL_TREE(enum Type type_arg, MEM_ROOT *root, size_t num_keys)
+    : type(type_arg), keys(root, num_keys), n_ror_scans(0)
   {
     keys_map.clear_all();
   }
 
-  SEL_TREE(MEM_ROOT *root) :
-    type(KEY), keys(root, MAX_KEY), n_ror_scans(0)
+  SEL_TREE(MEM_ROOT *root, size_t num_keys) :
+    type(KEY), keys(root, num_keys), n_ror_scans(0)
   { 
     keys_map.clear_all();
   }
@@ -275,9 +276,9 @@ public:
     merit in range analyzer functions (e.g. get_mm_parts) returning a
     pointer to such SEL_TREE instead of NULL)
 
-    keys is always sized to MAX_KEY because one key of GEOM_FLAG can generate
-    many ranges (more than number of keys in a table), they cannot be combined.
-    See get_claimed_key_part().
+    SEL_ARG range graphs, keys[i] is for the index listed in
+    param->real_keynr[i]. Note that the same GIS index may have multiple
+    entries there, see get_claimed_key_part().
   */
   Mem_root_array<SEL_ARG *, true> keys;
   key_map keys_map;        /* bitmask of non-NULL elements in keys */
@@ -320,8 +321,7 @@ public:
     Keys for which check_quick_select()/check_quick_select_array() has
     already stored a candidate within this test_quick_select() call.
     get_claimed_key_part() can give several idx the same real keynr
-    (RTREE: independent predicates sharing one spatial field; ARRAY:
-    independent MEMBER OF predicates against the same array field), so
+    (RTREE: independent predicates sharing one spatial field), so
     more than one such call can reach the same keynr within one pass --
     among those, only the cheapest is kept. A later, unrelated
     test_quick_select() call (different PARAM, e.g. one built by
@@ -347,6 +347,9 @@ public:
   /* Number of ranges in the last checked tree->key */
   uint n_ranges;
   uint8 first_null_comp; /* first null component if any, 0 - otherwise */
+
+  /* The limit passed to test_quick_select(), HA_POS_ERROR if none */
+  ha_rows limit;
 };
 
 
@@ -489,9 +492,8 @@ static ha_rows hook_records_in_range(MEM_ROOT *mem_root, THD *thd,
                                      const key_range *min_range,
                                      const key_range *max_range,
                                      page_range *pages);
-static ha_rows hook_hl_records_in_range(THD *thd, TABLE *table, uint keynr,
-                                        const uchar *value, size_t value_len,
-                                        Cost_estimate *cost);
+
+#include "opt_range_json_index.cc"
 
 /*
   SEL_IMERGE is a list of possible ways to do index merge, i.e. it is
@@ -649,7 +651,7 @@ int SEL_IMERGE::and_sel_tree(RANGE_OPT_PARAM *param, SEL_TREE *tree,
   {
     SEL_TREE *res_or_tree= 0;
     SEL_TREE *and_tree= 0;
-    if (!(res_or_tree= new SEL_TREE(param->mem_root)) ||
+    if (!(res_or_tree= new SEL_TREE(param->mem_root, param->max_keys)) ||
         !(and_tree= new SEL_TREE(tree, TRUE, param)))
       return (-1);
     if (!and_range_trees(param, *or_tree, and_tree, res_or_tree))
@@ -857,15 +859,11 @@ int SEL_IMERGE::or_sel_imerge_with_checks(RANGE_OPT_PARAM *param,
     The constructor creates a full copy of the SEL_TREE arg if
     the prameter without_merges==FALSE. Otherwise a tree is created
     that contains the copy only of the range part of the tree arg.
-
-  NOTE
-    keys is sized to MAX_KEY because one key of GEOM_FLAG can generate many
-    ranges, they cannot be combined algebraically. See get_claimed_key_part().
 */
 
 SEL_TREE::SEL_TREE(SEL_TREE *arg, bool without_merges, RANGE_OPT_PARAM *param)
   : Sql_alloc(),
-    keys(param->mem_root, MAX_KEY),
+    keys(param->mem_root, param->max_keys),
     n_ror_scans(0)
 {
   keys_map= arg->keys_map;
@@ -1301,23 +1299,22 @@ QUICK_SELECT_I::QUICK_SELECT_I()
    used_key_parts(0)
 {}
 
-QUICK_RANGE_SELECT::QUICK_RANGE_SELECT(THD *thd, TABLE *table, uint key_nr,
-                                       bool no_alloc, MEM_ROOT *parent_alloc,
-                                       bool *create_error)
-  :thd(thd), no_alloc(no_alloc), parent_alloc(parent_alloc),
-   free_file(0),cur_range(NULL),last_range(0),dont_free(0)
-{
-  my_bitmap_map *bitmap;
-  DBUG_ENTER("QUICK_RANGE_SELECT::QUICK_RANGE_SELECT");
+/*
+  @param no_alloc      Don't allocate the internal mem_root
+  @param parent_alloc  If not NULL, the mem_root the caller uses for this
+                       quick select. If both no_alloc and parent_alloc are
+                       not set, an internal mem_root is created and made
+                       thd->mem_root: the caller must restore it.
+*/
 
-  in_ror_merged_scan= 0;
+QUICK_MERGEABLE_SELECT::QUICK_MERGEABLE_SELECT(THD *thd, TABLE *table,
+                                               uint key_nr,
+                                               bool no_alloc,
+                                               MEM_ROOT *parent_alloc)
+  :thd(thd), no_alloc(no_alloc), parent_alloc(parent_alloc), dont_free(0)
+{
   index= key_nr;
   head=  table;
-  key_part_info= head->key_info[index].key_part;
-
-  /* 'thd' is not accessible in QUICK_RANGE_SELECT::reset(). */
-  mrr_buf_size= thd->variables.mrr_buff_size;
-  mrr_buf_desc= NULL;
 
   if (!no_alloc && !parent_alloc)
   {
@@ -1330,6 +1327,31 @@ QUICK_RANGE_SELECT::QUICK_RANGE_SELECT(THD *thd, TABLE *table, uint key_nr,
     bzero((char*) &alloc,sizeof(alloc));
   file= head->file;
   record= head->record[0];
+}
+
+
+QUICK_MERGEABLE_SELECT::~QUICK_MERGEABLE_SELECT()
+{
+  if (!dont_free)
+    free_root(&alloc,MYF(0));
+}
+
+
+QUICK_RANGE_SELECT::QUICK_RANGE_SELECT(THD *thd, TABLE *table, uint key_nr,
+                                       bool no_alloc, MEM_ROOT *parent_alloc,
+                                       bool *create_error)
+  :QUICK_MERGEABLE_SELECT(thd, table, key_nr, no_alloc, parent_alloc),
+   free_file(0),cur_range(NULL),last_range(0)
+{
+  my_bitmap_map *bitmap;
+  DBUG_ENTER("QUICK_RANGE_SELECT::QUICK_RANGE_SELECT");
+
+  in_ror_merged_scan= 0;
+  key_part_info= head->key_info[index].key_part;
+
+  /* 'thd' is not accessible in QUICK_RANGE_SELECT::reset(). */
+  mrr_buf_size= thd->variables.mrr_buff_size;
+  mrr_buf_desc= NULL;
 
   my_init_dynamic_array2(PSI_INSTRUMENT_ME, &ranges, sizeof(QUICK_RANGE*),
                          thd->alloc<QUICK_RANGE>(16), 16, 16,
@@ -1398,7 +1420,7 @@ QUICK_RANGE_SELECT::~QUICK_RANGE_SELECT()
       }
     }
     delete_dynamic(&ranges); /* ranges are allocated in alloc */
-    free_root(&alloc,MYF(0));
+    /* ~QUICK_MERGEABLE_SELECT() frees alloc */
   }
   my_free(mrr_buf_desc);
   DBUG_VOID_RETURN;
@@ -1436,10 +1458,11 @@ int QUICK_INDEX_SORT_SELECT::reset()
 }
 
 bool
-QUICK_INDEX_SORT_SELECT::push_quick_back(QUICK_RANGE_SELECT *quick_sel_range)
+QUICK_INDEX_SORT_SELECT::push_quick_back(QUICK_MERGEABLE_SELECT *quick_sel_range)
 {
   DBUG_ENTER("QUICK_INDEX_SORT_SELECT::push_quick_back");
-  if (head->file->is_clustering_key(quick_sel_range->index))
+  if (!head->key_info[quick_sel_range->index].is_hlindex() &&
+      head->file->is_clustering_key(quick_sel_range->index))
   {
    /*
      A quick_select over a clustered primary key is handled specifically
@@ -1453,7 +1476,7 @@ QUICK_INDEX_SORT_SELECT::push_quick_back(QUICK_RANGE_SELECT *quick_sel_range)
        CPK, remembering the rowid, then making rnd_pos() call with
        that rowid.
     */
-    pk_quick_select= quick_sel_range;
+    pk_quick_select= static_cast<QUICK_RANGE_SELECT*>(quick_sel_range);
     DBUG_RETURN(0);
   }
   DBUG_RETURN(quick_selects.push_back(quick_sel_range, thd->mem_root));
@@ -1461,8 +1484,8 @@ QUICK_INDEX_SORT_SELECT::push_quick_back(QUICK_RANGE_SELECT *quick_sel_range)
 
 QUICK_INDEX_SORT_SELECT::~QUICK_INDEX_SORT_SELECT()
 {
-  List_iterator_fast<QUICK_RANGE_SELECT> quick_it(quick_selects);
-  QUICK_RANGE_SELECT* quick;
+  List_iterator_fast<QUICK_MERGEABLE_SELECT> quick_it(quick_selects);
+  QUICK_MERGEABLE_SELECT *quick;
   DBUG_ENTER("QUICK_INDEX_SORT_SELECT::~QUICK_INDEX_SORT_SELECT");
   delete unique;
   quick_it.rewind();
@@ -2098,9 +2121,7 @@ SEL_ARG *SEL_ARG::clone(RANGE_OPT_PARAM *param, SEL_ARG *new_parent,
   }
   else
   {
-    if (!(tmp= new (param->mem_root) SEL_ARG(field, part,
-                                             min_value, max_value,
-                                             min_flag, max_flag, maybe_flag)))
+    if (!(tmp= clone_node(param->mem_root)))
       return 0;					// OOM
     tmp->parent=new_parent;
     tmp->next_key_part=next_key_part;
@@ -2337,9 +2358,26 @@ public:
                              MEM_ROOT *parent_alloc) override
   {
     DBUG_ENTER("TRP_RANGE::make_quick");
-    QUICK_RANGE_SELECT *quick;
-    if ((quick= get_quick_select(param, key_idx, key,  mrr_flags, 
-                                 mrr_buf_size, parent_alloc)))
+    QUICK_MERGEABLE_SELECT *quick;
+    const KEY &keyinfo= param->table->key_info[param->real_keynr[key_idx]];
+    if (keyinfo.algorithm == HA_KEY_ALG_ARRAY)
+    {
+      QUICK_JSON_INDEX_SELECT *json_quick;
+      if ((json_quick= get_quick_select_json_index(param, key_idx, key,
+                                                   parent_alloc)))
+      {
+        /*
+          Fewer rows wanted than estimated: stream them rather than
+          collecting and sorting all rowids before returning the first
+        */
+        json_quick->stream_points= param->limit < records;
+      }
+      quick= json_quick;
+    }
+    else
+      quick= get_quick_select(param, key_idx, key, mrr_flags, mrr_buf_size,
+                              parent_alloc);
+    if (quick)
     {
       quick->records= records;
       quick->read_time= read_cost;
@@ -2828,7 +2866,8 @@ SQL_SELECT::test_quick_select(THD *thd,
   KEY_PART *key_parts;
   KEY *key_info;
   PARAM param;
-  bool force_group_by= false, group_by_optimization_used= false;
+  bool force_group_by= false, group_by_optimization_used= false,
+    can_clone= false;
 
   if (check_stack_overrun(thd, 2*STACK_MIN_SIZE + sizeof(PARAM), buff))
     DBUG_RETURN(ERROR);               // Fatal error flag is set
@@ -2851,6 +2890,7 @@ SQL_SELECT::test_quick_select(THD *thd,
   param.max_key_parts= 0;
   param.remove_false_where_parts= remove_false_parts_of_where;
   param.force_default_mrr= ordered_output;
+  param.limit= limit;
   param.note_unusable_keys= thd->give_notes_for_unusable_keys() ?
                             note_unusable_keys :
                             Item_func::BITMAP_NONE;
@@ -2930,6 +2970,8 @@ SQL_SELECT::test_quick_select(THD *thd,
       key_parts->field=	key_part_info->field;
       key_parts->null_bit= key_part_info->null_bit;
       key_parts->image_type= Field::image_type(key_info->algorithm);
+      if (key_parts->image_type == Field::itMBR)
+        can_clone= true;
       /* Only HA_PART_KEY_SEG is used */
       key_parts->flag= (uint8) key_part_info->key_part_flag;
       key_parts->claimed= false;
@@ -2941,80 +2983,16 @@ SQL_SELECT::test_quick_select(THD *thd,
       max_key_len= cur_key_len;
   }
 
-  /*
-    The loop above only considers "ordinary" keys (idx < head->s->keys).
-    A JSON array (HA_KEY_ALG_ARRAY) index is an hlindex key
-    (head->s->keys <= idx < head->s->total_keys) -- its physical storage
-    is a separate table, not a real key of this table's own handler.
-    Unlike VECTOR (HA_KEY_ALG_VECTOR), which is only ever used via its own
-    dedicated ORDER BY ... LIMIT rewrite and must stay out of this loop, an
-    ARRAY key is eligible for the classic range optimizer via
-    Item_func_member_of::get_mm_leaf(); add it here as one more candidate
-    key, since the loop above's bound (idx < head->s->keys) would
-    otherwise never reach it.
-  */
   if (head->s->hlindexes() && key_info->algorithm == HA_KEY_ALG_ARRAY)
   {
-    Json_writer_object trace_idx_details(thd);
-    trace_idx_details.add("index", key_info->name);
-    if (!keys_to_use.is_set(head->s->keys))
-      trace_idx_details.add("usable", false).add("cause", "not applicable");
-    else if (hint_key_state(thd, head, head->s->keys, NO_RANGE_HINT_ENUM, 0))
-      trace_idx_details.add("usable", false)
-                       .add("cause", "no_range_optimization hint");
-    else
-    {
-      trace_idx_details.add("usable", true);
-      param.key[param.keys]= key_parts;
-      Json_writer_array trace_keypart(thd, "key_parts");
-      key_parts->key= param.keys;
-      key_parts->part= 0;
-      /*
-        key_info->key_part->{length,store_length} describe the underlying
-        JSON column's own (large) key length, not the small, fixed-format
-        {typ, value} encoding Item_func_member_of::get_mm_leaf() and
-        json_index_encode_value() actually produce and, via key_copy(), store
-        in SEL_ARG::min_value/max_value as a key spanning the hlindex table's
-        `typ tinyint unsigned` and `value varbinary(JSON_INDEX_VALUE_MAX_LEN)`
-        columns. get_quick_keys()/store_min_max() copy exactly
-        key_parts->store_length bytes out of that buffer, so this must match
-        the key_copy()-encoded size (JSON_INDEX_KEY_MAX_LEN, prefixes
-        included), not the JSON column's own length -- else it would read
-        past that small buffer.
-      */
-      key_parts->length= JSON_INDEX_VALUE_MAX_LEN;
-      key_parts->store_length= JSON_INDEX_KEY_MAX_LEN;
-      key_parts->field= key_info->key_part->field;
-      /*
-        Not key_info->key_part->null_bit: that's the underlying (now
-        nullable, see sql_table.cc's Key::ARRAY case) JSON column's own
-        null_bit, but this key part's bytes are never a null-indicator
-        byte followed by a value the way a normal nullable key part's are
-        -- json_index::make_key() always writes a real {typ, value} key
-        starting at byte 0 (typ is never 0: JSON_VALUE_UNINITIALIZED/
-        OBJECT/ARRAY are rejected before encoding, see
-        json_index_encode_token()). A nonzero null_bit here would make
-        null_part_in_key()/QUICK_RANGE_SELECT::cmp_next() misread that
-        always-nonzero typ byte as "this key part is NULL", breaking every
-        MEMBER OF lookup. NULL rows have no hlindex entry to find in the
-        first place (json_index::insert_row() skips them), so this key
-        part is never actually used to search for NULL.
-      */
-      key_parts->null_bit= 0;
-      key_parts->image_type= Field::image_type(key_info->algorithm);
-      key_parts->flag= (uint8) key_info->key_part->key_part_flag;
-      trace_keypart.add(key_parts->field->field_name);
-      key_parts->claimed= false;
-      key_parts++;
-      trace_keypart.end();
-      param.real_keynr[param.keys++]= head->s->keys;
-      if (JSON_INDEX_KEY_MAX_LEN > max_key_len)
-        max_key_len= JSON_INDEX_KEY_MAX_LEN;
-    }
+    add_json_index_key_part(thd, &param, key_info, keys_to_use,
+                            &key_parts, &max_key_len);
   }
   trace_idx.end();
 
+  param.max_keys= can_clone ? MAX_KEY : param.keys;
   param.key_parts_end=key_parts;
+  param.key_part_clones_end= key_parts;
   param.alloced_sel_args= 0;
 
   max_key_len++; /* Take into account the "+1" in QUICK_RANGE::QUICK_RANGE */
@@ -3482,6 +3460,7 @@ bool create_key_parts_for_pseudo_indexes(RANGE_OPT_PARAM *param,
     return true;
   }
   param->keys= keys;
+  param->max_keys= keys;
   param->key_parts_end= key_part;
 
   return FALSE;
@@ -3860,6 +3839,7 @@ end_of_range_loop:
     param.prev_tables= param.read_tables= 0;
     param.current_table= table->map;
     param.using_real_indexes= FALSE;
+    param.limit= HA_POS_ERROR;
     MEM_UNDEFINED(&param.real_keynr, sizeof(param.real_keynr));
 
     param.alloced_sel_args= 0;
@@ -4384,7 +4364,7 @@ bool prune_partitions(THD *thd, TABLE *table, Item *pprune_cond)
   /* It should be possible to switch the following ON: */
   range_par->remove_false_where_parts= false;
 
-  range_par->keys= 1; // one index
+  range_par->max_keys= range_par->keys= 1; // one index
   range_par->using_real_indexes= FALSE;
   range_par->remove_jump_scans= FALSE;
   range_par->real_keynr[0]= 0;
@@ -8268,7 +8248,7 @@ QUICK_SELECT_I *TRP_INDEX_MERGE::make_quick(PARAM *param,
                                             MEM_ROOT *parent_alloc)
 {
   QUICK_INDEX_MERGE_SELECT *quick_imerge;
-  QUICK_RANGE_SELECT *quick;
+  QUICK_MERGEABLE_SELECT *quick;
   /* index_merge always retrieves full rows, ignore retrieve_full_rows */
   if (!(quick_imerge= new QUICK_INDEX_MERGE_SELECT(param->thd, param->table)))
     return NULL;
@@ -8278,7 +8258,7 @@ QUICK_SELECT_I *TRP_INDEX_MERGE::make_quick(PARAM *param,
   for (TRP_RANGE **range_scan= range_scans; range_scan != range_scans_end;
        range_scan++)
   {
-    if (!(quick= (QUICK_RANGE_SELECT*)
+    if (!(quick= (QUICK_MERGEABLE_SELECT*)
           ((*range_scan)->make_quick(param, FALSE, &quick_imerge->alloc)))||
         quick_imerge->push_quick_back(quick))
     {
@@ -8296,7 +8276,7 @@ QUICK_SELECT_I *TRP_INDEX_INTERSECT::make_quick(PARAM *param,
                                                 MEM_ROOT *parent_alloc)
 {
   QUICK_INDEX_INTERSECT_SELECT *quick_intersect;
-  QUICK_RANGE_SELECT *quick;
+  QUICK_MERGEABLE_SELECT *quick;
   /* index_merge always retrieves full rows, ignore retrieve_full_rows */
   if (!(quick_intersect= new QUICK_INDEX_INTERSECT_SELECT(param->thd, param->table)))
     return NULL;
@@ -8307,7 +8287,7 @@ QUICK_SELECT_I *TRP_INDEX_INTERSECT::make_quick(PARAM *param,
   for (TRP_RANGE **range_scan= range_scans; range_scan != range_scans_end;
        range_scan++)
   {
-    if (!(quick= (QUICK_RANGE_SELECT*)
+    if (!(quick= (QUICK_MERGEABLE_SELECT*)
           ((*range_scan)->make_quick(param, FALSE, &quick_intersect->alloc)))||
         quick_intersect->push_quick_back(quick))
     {
@@ -8924,7 +8904,7 @@ SEL_TREE *Item_func_in::get_func_row_mm_tree(RANGE_OPT_PARAM *param,
   {
     /* It's turned out that all disjuncts are always FALSE */
     res_tree= new (param->mem_root) SEL_TREE(SEL_TREE::IMPOSSIBLE,
-                                             param->mem_root);
+                                             param->mem_root, param->max_keys);
   }
   DBUG_RETURN(res_tree);
 }
@@ -9175,7 +9155,7 @@ SEL_TREE *Item::get_mm_tree_for_const(RANGE_OPT_PARAM *param)
   const SEL_TREE::Type type= val_bool()? SEL_TREE::ALWAYS: SEL_TREE::IMPOSSIBLE;
   param->thd->mem_root= tmp_root;
 
-  tree= new (tmp_root) SEL_TREE(type, tmp_root);
+  tree= new (tmp_root) SEL_TREE(type, tmp_root, param->max_keys);
   DBUG_RETURN(tree);
 }
 
@@ -9201,7 +9181,8 @@ SEL_TREE *Item::get_mm_tree(RANGE_OPT_PARAM *param, Item **cond_ptr)
   if ((ref_tables & param->current_table) ||
       (ref_tables & ~(param->prev_tables | param->read_tables)))
     DBUG_RETURN(0);
-  DBUG_RETURN(new (param->mem_root) SEL_TREE(SEL_TREE::MAYBE, param->mem_root));
+  DBUG_RETURN(new (param->mem_root) SEL_TREE(SEL_TREE::MAYBE, param->mem_root,
+                                             param->max_keys));
 }
 
 
@@ -9581,10 +9562,10 @@ get_mm_leaf_for_LIKE(Item_bool_func *item, RANGE_OPT_PARAM *param,
 
 
 /*
-  For a predicate matching an RTREE/ARRAY key part (image_type != itRAW),
+  For a predicate matching an RTREE key part (image_type != itRAW),
   return the key part to actually build a range against.
 
-  Two independent predicates against the same spatial/array field can't be
+  Two independent predicates against the same spatial field can't be
   combined into one range tree (see key_and()/key_or()'s GEOM_FLAG checks):
   each one needs its own key part/idx, so that tree_and()/tree_or() see
   them as if they were different indexes and combine them the way they
@@ -9603,7 +9584,7 @@ get_mm_leaf_for_LIKE(Item_bool_func *item, RANGE_OPT_PARAM *param,
 static KEY_PART *get_claimed_key_part(RANGE_OPT_PARAM *param,
                                       KEY_PART *key_part)
 {
-  DBUG_ASSERT(key_part->image_type != Field::itRAW);
+  DBUG_ASSERT(key_part->image_type == Field::itMBR);
   if (!key_part->claimed)
   {
     key_part->claimed= true;
@@ -9611,7 +9592,7 @@ static KEY_PART *get_claimed_key_part(RANGE_OPT_PARAM *param,
   }
   if (param->keys >= MAX_KEY)
     return NULL;
-  KEY_PART *new_part= param->key_parts_end++;
+  KEY_PART *new_part= param->key_part_clones_end++;
   *new_part= *key_part;
   new_part->key= (uint16) param->keys;
   new_part->claimed= true;
@@ -9646,7 +9627,8 @@ Item_bool_func::get_mm_parts(RANGE_OPT_PARAM *param, Field *field,
     if (field->eq(key_part->field))
     {
       SEL_ARG *sel_arg=0;
-      if (!tree && !(tree=new (param->thd->mem_root) SEL_TREE(param->mem_root)))
+      if (!tree && !(tree=new (param->thd->mem_root) SEL_TREE(param->mem_root,
+                                                              param->max_keys)))
 	DBUG_RETURN(0);				// OOM
       if (!value || !(value_used_tables & ~param->read_tables))
       {
@@ -9691,9 +9673,12 @@ Item_bool_func::get_mm_parts(RANGE_OPT_PARAM *param, Field *field,
       KEY_PART *use_key_part= key_part;
       /* if we've created MAX_KEY parts with GEOM_FLAG, skip the rest */
       if (sel_arg->type == SEL_ARG::KEY_RANGE &&
-          (sel_arg->min_flag & GEOM_FLAG) &&
-          !(use_key_part= get_claimed_key_part(param, key_part)))
-        continue;
+          key_part->image_type == Field::itMBR)
+      {
+        DBUG_ASSERT(sel_arg->min_flag & GEOM_FLAG);
+        if (!(use_key_part= get_claimed_key_part(param, key_part)))
+          continue;
+      }
       sel_arg->part=(uchar) use_key_part->part;
       sel_arg->max_part_no= sel_arg->part+1;
       tree->keys[use_key_part->key]=sel_add(tree->keys[use_key_part->key],
@@ -9728,6 +9713,8 @@ Item_func_null_predicate::get_mm_leaf(RANGE_OPT_PARAM *param,
   */
   if (!field->real_maybe_null())
     DBUG_RETURN(type == ISNULL_FUNC ? &null_element : NULL);
+  if (key_part->image_type == Field::itMVI)
+    DBUG_RETURN(0);
   SEL_ARG *tree;
   if (!(tree= new (alloc) SEL_ARG(field, is_null_string, is_null_string)))
     DBUG_RETURN(0);
@@ -9780,12 +9767,11 @@ Item_bool_func::get_mm_leaf(RANGE_OPT_PARAM *param,
   DBUG_ENTER("Item_bool_func::get_mm_leaf");
   DBUG_ASSERT(value); // IS NULL and IS NOT NULL are handled separately
   if (key_part->image_type != Field::itRAW)
-    DBUG_RETURN(0);   // e.g. SPATIAL index
+    DBUG_RETURN(0);   // e.g. SPATIAL or JSON ARRAY index
   DBUG_RETURN(field->get_mm_leaf(param, key_part, this,
                                  functype_to_scalar_comparison_op(functype),
                                  value));
 }
-
 
 Data_type_compatibility
 Field::can_optimize_scalar_range(const RANGE_OPT_PARAM *param,
@@ -10786,7 +10772,8 @@ tree_or(RANGE_OPT_PARAM *param,SEL_TREE *tree1,SEL_TREE *tree2)
     }
     else
     {
-      if (!(result= new (param->mem_root) SEL_TREE(param->mem_root)))
+      if (!(result= new (param->mem_root) SEL_TREE(param->mem_root,
+                                                   param->max_keys)))
       {
         DBUG_RETURN(result);
       }
@@ -10810,7 +10797,8 @@ tree_or(RANGE_OPT_PARAM *param,SEL_TREE *tree1,SEL_TREE *tree2)
   }
   else
   {
-    if (!result && !(result= new (param->mem_root) SEL_TREE(param->mem_root)))
+    if (!result && !(result= new (param->mem_root) SEL_TREE(param->mem_root,
+                                                            param->max_keys)))
       DBUG_RETURN(result);
   }
 
@@ -11018,15 +11006,20 @@ key_and(RANGE_OPT_PARAM *param, SEL_ARG *key1, SEL_ARG *key2, uint clone_flag)
     return key1;
   }
 
+  if (SEL_ARG_ARRAY::is_array(key1) && SEL_ARG_ARRAY::is_array(key2))
+    return key_and_array(param, static_cast<SEL_ARG_ARRAY*>(key1),
+                         static_cast<SEL_ARG_ARRAY*>(key2));
+
   if ((key1->min_flag | key2->min_flag) & GEOM_FLAG)
   {
     /*
-      Combining two GEOM_FLAG trees is done elsewhere, so here it
-      means that one SEL_ARG has GEOM_FLAG and the other doesn't, like
-      MBRIntersects and IS NULL - which is impossible for spatial indexes
-      but possible for ARRAY
+      Two GEOM_FLAG trees never get here: SEL_ARG_ARRAYs are merged
+      above, and each RTREE predicate gets its own key part
+      (get_claimed_key_part()). A GEOM_FLAG tree and a plain one on the
+      same key part can't happen either (no plain leaves are built on
+      RTREE or ARRAY key parts).
     */
-    DBUG_ASSERT((key1->min_flag ^ key2->min_flag) & GEOM_FLAG);
+    DBUG_ASSERT(0);
     key1->free_tree();
     key2->free_tree();
     return 0;					// Can't optimize this
@@ -11264,19 +11257,10 @@ key_or(RANGE_OPT_PARAM *param, SEL_ARG *key1,SEL_ARG *key2)
     return 0;                                   // Can't optimize this
   }
 
-  if ((key1->min_flag | key2->min_flag) & GEOM_FLAG)
-  {
-    /*
-      Combining two GEOM_FLAG trees is done elsewhere, so here it
-      means that one SEL_ARG has GEOM_FLAG and the other doesn't, like
-      MBRIntersects and IS NULL - which is impossible for spatial indexes
-      but possible for ARRAY
-    */
-    DBUG_ASSERT((key1->min_flag ^ key2->min_flag) & GEOM_FLAG);
-    key1->free_tree();
-    key2->free_tree();
-    return 0;                                   // Can't optimize this
-  }
+  /* If both are SEL_ARG_ARRAYs then merge them */
+  if (SEL_ARG_ARRAY::is_array(key1) && SEL_ARG_ARRAY::is_array(key2))
+    return key_or_array(param, static_cast<SEL_ARG_ARRAY*>(key1),
+                        static_cast<SEL_ARG_ARRAY*>(key2));
 
   // If one of the key is MAYBE_KEY then the found region may be bigger
   if (key1->type == SEL_ARG::MAYBE_KEY)
@@ -11290,6 +11274,21 @@ key_or(RANGE_OPT_PARAM *param, SEL_ARG *key1,SEL_ARG *key2)
     key1->free_tree();
     key2->use_count++;
     return key2;
+  }
+
+  if ((key1->min_flag | key2->min_flag) & GEOM_FLAG)
+  {
+    /*
+      Two GEOM_FLAG trees never get here: SEL_ARG_ARRAYs are merged
+      above, and each RTREE predicate gets its own key part
+      (get_claimed_key_part()). A GEOM_FLAG tree and a plain one on the
+      same key part can't happen either (no plain leaves are built on
+      RTREE or ARRAY key parts).
+    */
+    DBUG_ASSERT(0);
+    key1->free_tree();
+    key2->free_tree();
+    return 0;                                   // Can't optimize this
   }
 
   if (key1->use_count > 0)
@@ -12692,68 +12691,6 @@ static bool check_if_first_key_part_has_only_one_value(SEL_ARG *arg)
     HA_POS_ERROR if estimate calculation failed due to table handler problems.
 */
 
-/*
-  ARRAY-key (JSON array/hlindex) counterpart of check_quick_select() below:
-  keynr is the JSON array/hlindex key (see Item_func_member_of::get_mm_leaf(),
-  test_quick_select() above). Its physical storage (if any -- that's the
-  hlindex implementation's own business, see hlindex::records_in_range() in
-  sql/index/hlindex.h) is not param->table's own handler, so the generic
-  handler::multi_range_read_info_const() path check_quick_select() otherwise
-  uses -- which always targets param->table->file -- does not apply:
-  redirect the estimate through the hlindex interface instead. tree->min_value
-  already holds the {type-tag, payload} encoded lookup value (a single
-  point: min_value == max_value), produced by json_index_encode_value().
-
-  Same return contract as check_quick_select(): the row estimate, or
-  HA_POS_ERROR on failure.
-*/
-static
-ha_rows check_quick_select_array(PARAM *param, uint keynr, SEL_ARG *tree,
-                                 bool update_tbl_stats, uint *mrr_flags,
-                                 uint *bufsize, Cost_estimate *cost,
-                                 bool *is_ror_scan)
-{
-  TABLE::OPT_RANGE *range= param->table->opt_range + keynr;
-  ha_rows rows;
-
-  if (param->table->hlindex_open(keynr) || param->table->hlindex_lock(keynr))
-    return HA_POS_ERROR;
-
-  rows= hook_hl_records_in_range(param->thd, param->table, keynr,
-                                 tree->min_value, JSON_INDEX_KEY_MAX_LEN,
-                                 cost);
-  param->quick_rows[keynr]= rows;
-  if (rows == HA_POS_ERROR)
-    return HA_POS_ERROR;
-
-  *is_ror_scan= FALSE;
-  *mrr_flags= HA_MRR_USE_DEFAULT_IMPL;
-  *bufsize= 0;
-  param->possible_keys.set_bit(keynr);
-  cost->comp_cost= rows2double(rows) * param->table->file->WHERE_COST;
-  range->max_index_blocks= 0; // no file-block-based cost model for hlindex
-  range->max_row_blocks= 0;
-  if (update_tbl_stats)
-  {
-    param->table->set_opt_range_condition_rows(rows);
-    if (!param->range_keys_seen.is_set(keynr) ||
-        cost->total_cost() < range->cost.total_cost())
-    {
-      param->range_keys_seen.set_bit(keynr);
-      param->table->opt_range_keys.set_bit(keynr);
-      range->key_parts= 1;
-      range->ranges= 1;
-      range->rows= rows;
-      range->cost= *cost;
-      range->first_key_part_has_only_one_value= true; // always a single point
-      range->selectivity= rows ?
-        (double) param->table->opt_range_condition_rows / rows : 1.0;
-    }
-  }
-  return rows;
-}
-
-
 static
 ha_rows check_quick_select(PARAM *param, uint idx, ha_rows limit,
                            bool index_only,
@@ -13087,19 +13024,18 @@ get_quick_select(PARAM *param,uint idx,SEL_ARG *key_tree, uint mrr_flags,
 {
   QUICK_RANGE_SELECT *quick;
   bool create_err= FALSE;
+  const enum ha_key_alg algo=
+    param->table->key_info[param->real_keynr[idx]].algorithm;
   DBUG_ENTER("get_quick_select");
 
-  if (param->table->key_info[param->real_keynr[idx]].algorithm == HA_KEY_ALG_RTREE)
+  /* JSON array indexes use get_quick_select_json_index() instead */
+  DBUG_ASSERT(algo != HA_KEY_ALG_ARRAY);
+
+  if (algo == HA_KEY_ALG_RTREE)
     quick=new QUICK_RANGE_SELECT_GEOM(param->thd, param->table,
                                       param->real_keynr[idx],
                                       MY_TEST(parent_alloc),
                                       parent_alloc, &create_err);
-  else if (param->table->key_info[param->real_keynr[idx]].algorithm ==
-           HA_KEY_ALG_ARRAY)
-    quick=new QUICK_RANGE_SELECT_ARRAY(param->thd, param->table,
-                                       param->real_keynr[idx],
-                                       MY_TEST(parent_alloc),
-                                       parent_alloc, &create_err);
   else
     quick=new QUICK_RANGE_SELECT(param->thd, param->table,
                                  param->real_keynr[idx],
@@ -13108,8 +13044,8 @@ get_quick_select(PARAM *param,uint idx,SEL_ARG *key_tree, uint mrr_flags,
   if (quick)
   {
     if (create_err ||
-	get_quick_keys(param,quick,param->key[idx],key_tree,param->min_key,0,
-		       param->max_key,0))
+        get_quick_keys(param,quick,param->key[idx],key_tree,param->min_key,0,
+                       param->max_key,0))
     {
       delete quick;
       quick=0;
@@ -13362,8 +13298,8 @@ bool QUICK_SELECT_I::is_keys_used(const MY_BITMAP *fields)
 
 bool QUICK_INDEX_SORT_SELECT::is_keys_used(const MY_BITMAP *fields)
 {
-  QUICK_RANGE_SELECT *quick;
-  List_iterator_fast<QUICK_RANGE_SELECT> it(quick_selects);
+  QUICK_MERGEABLE_SELECT *quick;
+  List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
   while ((quick= it++))
   {
     if (is_key_used(head, quick->index, fields))
@@ -13551,15 +13487,15 @@ err:
 
 int read_keys_and_merge_scans(THD *thd,
                               TABLE *head,
-                              List<QUICK_RANGE_SELECT> quick_selects,
+                              List<QUICK_MERGEABLE_SELECT> quick_selects,
                               QUICK_RANGE_SELECT *pk_quick_select,
                               READ_RECORD *read_record,
                               bool intersection,
                               key_map *filtered_scans,
                               Unique **unique_ptr)
 {
-  List_iterator_fast<QUICK_RANGE_SELECT> cur_quick_it(quick_selects);
-  QUICK_RANGE_SELECT* cur_quick;
+  List_iterator_fast<QUICK_MERGEABLE_SELECT> cur_quick_it(quick_selects);
+  QUICK_MERGEABLE_SELECT *cur_quick;
   int result;
   Unique *unique= *unique_ptr;
   handler *file= head->file;
@@ -13575,6 +13511,18 @@ int read_keys_and_merge_scans(THD *thd,
   DBUG_ASSERT(cur_quick != 0);
   if (!head->key_info[cur_quick->index].is_hlindex())
     head->file->ha_start_keyread(cur_quick->index);
+
+  {
+    List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
+    /*
+      cpk filter needs record[0].
+
+      With intersection duplicate rowids could result in false
+      positives but a recheck eliminates them.
+    */
+    while (QUICK_MERGEABLE_SELECT *q= it++)
+      q->set_rowid_only(pk_quick_select == NULL);
+  }
 
   /*
     We reuse the same instance of handler so we need to call both init and 
@@ -13645,7 +13593,7 @@ int read_keys_and_merge_scans(THD *thd,
         pk_quick_select->row_in_ranges() != intersection )
       continue;
 
-    cur_quick->file->position(cur_quick->record);
+    cur_quick->save_last_pos();
     if (unique->unique_add((char*)cur_quick->file->ref))
       goto err;
   }
@@ -14206,72 +14154,6 @@ int QUICK_RANGE_SELECT_GEOM::get_next()
 
 
 /*
-  Get next for a JSON array (HA_KEY_ALG_ARRAY / hlindex) "index": drives
-  TABLE::hlindex_read_first()/hlindex_read_next(), which look up the
-  hlindex table and translate hits back into base table rows (see
-  json_index::read_first/read_next in sql/index/json.cc). Unlike ordinary
-  QUICK_RANGE_SELECT/_GEOM, this never touches "file"/"record" directly --
-  head->hlindex_read_next() reads straight into head->record[0].
-
-  Unlike QUICK_RANGE_SELECT/_GEOM, there is never more than one range to
-  iterate: Item_func_member_of::get_mm_leaf() builds exactly one point per
-  predicate, and key_and()/key_or() (see their GEOM_FLAG checks) refuse to
-  merge two such points on the same keypart into one tree, so
-  "x MEMBER OF (col) OR y MEMBER OF (col)" can't produce two ranges on the
-  same QUICK_RANGE_SELECT_ARRAY object either -- hence the plain
-  if/DBUG_ASSERT below instead of QUICK_RANGE_SELECT/_GEOM's ranges loop.
-*/
-
-/*
-  Unlike QUICK_RANGE_SELECT::reset(), this must not call
-  file->ha_index_init() -- "index" here is a phantom key number that only
-  exists in the SQL layer's KEY_PART/key_info arrays (see
-  test_quick_select()'s hlindex-key enumeration): it is never a real
-  index in head->file's own engine, since HA_KEY_ALG_ARRAY is implemented
-  entirely via the hlindex overlay. MyISAM/Aria happen to tolerate opening
-  it anyway, but InnoDB's dictionary genuinely has no such key and
-  change_active_index() fails outright ("could not find key no N ... from
-  dict cache"). All actual reads go through head->hlindex_read_first() in
-  get_next() below, on a completely different handler (the hlindex's own
-  backing table), so head->file is simply never touched here.
-*/
-int QUICK_RANGE_SELECT_ARRAY::reset()
-{
-  last_range= NULL;
-  cur_range= (QUICK_RANGE**) ranges.buffer;
-  return 0;
-}
-
-int QUICK_RANGE_SELECT_ARRAY::get_next()
-{
-  int result;
-  DBUG_ENTER("QUICK_RANGE_SELECT_ARRAY::get_next");
-  DBUG_ASSERT(ranges.elements == 1);
-
-  if (!last_range)
-  {
-    last_range= *((QUICK_RANGE**) ranges.buffer);
-    result= head->hlindex_read_first(index, last_range->min_key,
-                                     last_range->min_length, HA_POS_ERROR);
-  }
-  else
-    result= head->hlindex_read_next();
-  if (result == HA_ERR_END_OF_FILE)
-  {
-    head->hlindex_read_end();
-    last_range= 0;
-  }
-  DBUG_RETURN(result);
-}
-
-QUICK_RANGE_SELECT_ARRAY::~QUICK_RANGE_SELECT_ARRAY()
-{
-  if (head->hli && head->hli->reading())
-    head->hlindex_read_end();
-}
-
-
-/*
   Check if current row will be retrieved by this QUICK_RANGE_SELECT
 
   NOTES
@@ -14595,7 +14477,8 @@ void QUICK_SELECT_I::add_key_name(String *str, bool *first)
 }
  
 
-Explain_quick_select* QUICK_RANGE_SELECT::get_explain(MEM_ROOT *local_alloc)
+Explain_quick_select*
+QUICK_MERGEABLE_SELECT::get_explain(MEM_ROOT *local_alloc)
 {
   Explain_quick_select *res;
   if ((res= new (local_alloc) Explain_quick_select(QS_TYPE_RANGE)))
@@ -14621,9 +14504,9 @@ QUICK_INDEX_SORT_SELECT::get_explain(MEM_ROOT *local_alloc)
   if (!(res= new (local_alloc) Explain_quick_select(get_type())))
     return NULL;
 
-  QUICK_RANGE_SELECT *quick;
+  QUICK_MERGEABLE_SELECT *quick;
   Explain_quick_select *child_explain;
-  List_iterator_fast<QUICK_RANGE_SELECT> it(quick_selects);
+  List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
   while ((quick= it++))
   {
     if ((child_explain= quick->get_explain(local_alloc)))
@@ -14665,8 +14548,8 @@ QUICK_INDEX_INTERSECT_SELECT::get_explain(MEM_ROOT *local_alloc)
       return NULL;
   }
 
-  QUICK_RANGE_SELECT *quick;
-  List_iterator_fast<QUICK_RANGE_SELECT> it(quick_selects);
+  QUICK_MERGEABLE_SELECT *quick;
+  List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
   while ((quick= it++))
   {
     if ((child_explain= quick->get_explain(local_alloc)))
@@ -14752,21 +14635,34 @@ void QUICK_SELECT_I::add_key_and_length(String *key_names,
 }
 
 
-void QUICK_RANGE_SELECT::add_keys_and_lengths(String *key_names,
-                                              String *used_lengths)
+void QUICK_MERGEABLE_SELECT::add_keys_and_lengths(String *key_names,
+                                                  String *used_lengths)
 {
   bool first= TRUE;
 
   add_key_and_length(key_names, used_lengths, &first);
 }
 
+
+void QUICK_RANGE_SELECT::append_mrr_info(String *res)
+{
+  char mrr_str_buf[128];
+  mrr_str_buf[0]=0;
+  int len;
+  handler *h= head->file;
+  len= h->multi_range_read_explain_info(mrr_flags, mrr_str_buf,
+                                        sizeof(mrr_str_buf));
+  if (len > 0)
+    res->append(mrr_str_buf, len);
+}
+
 void QUICK_INDEX_MERGE_SELECT::add_keys_and_lengths(String *key_names,
                                                     String *used_lengths)
 {
-  QUICK_RANGE_SELECT *quick;
+  QUICK_MERGEABLE_SELECT *quick;
   bool first= TRUE;
 
-  List_iterator_fast<QUICK_RANGE_SELECT> it(quick_selects);
+  List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
 
   while ((quick= it++))
   {
@@ -14781,10 +14677,10 @@ void QUICK_INDEX_MERGE_SELECT::add_keys_and_lengths(String *key_names,
 void QUICK_INDEX_INTERSECT_SELECT::add_keys_and_lengths(String *key_names,
                                                         String *used_lengths)
 {
-  QUICK_RANGE_SELECT *quick;
+  QUICK_MERGEABLE_SELECT *quick;
   bool first= TRUE;
 
-  List_iterator_fast<QUICK_RANGE_SELECT> it(quick_selects);
+  List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
 
   if (pk_quick_select)
     pk_quick_select->add_key_and_length(key_names, used_lengths, &first);
@@ -14884,8 +14780,8 @@ void QUICK_ROR_INTERSECT_SELECT::add_used_key_part_to_set()
 
 void QUICK_INDEX_SORT_SELECT::add_used_key_part_to_set()
 {
-  QUICK_RANGE_SELECT *quick;
-  List_iterator_fast<QUICK_RANGE_SELECT> it(quick_selects);
+  QUICK_MERGEABLE_SELECT *quick;
+  List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
   while ((quick= it++))
   {
     quick->add_used_key_part_to_set();
@@ -17982,8 +17878,8 @@ void QUICK_RANGE_SELECT::dbug_dump(int indent, bool verbose)
 
 void QUICK_INDEX_SORT_SELECT::dbug_dump(int indent, bool verbose)
 {
-  List_iterator_fast<QUICK_RANGE_SELECT> it(quick_selects);
-  QUICK_RANGE_SELECT *quick;
+  List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
+  QUICK_MERGEABLE_SELECT *quick;
   fprintf(DBUG_FILE, "%*squick index_merge select\n", indent, "");
   fprintf(DBUG_FILE, "%*smerged scans {\n", indent, "");
   while ((quick= it++))
@@ -18204,15 +18100,7 @@ void print_range(String *out, const KEY_PART_INFO *key_part,
                       range->start_key.length, image_type);
     }
     else
-    {
-      /* "value MEMBER OF (json_array_column)", not "col (value)" */
-      out->append('(');
-      key_part->field->table->hli->print_key(out, range->start_key.key,
-                                             range->start_key.length);
-      out->append(STRING_WITH_LEN(") MEMBER OF "));
-      print_keyparts_name(out, key_part, n_key_parts,
-                          range->start_key.keypart_map);
-    }
+      print_json_index_range(out, key_part, range, n_key_parts);
     return;
   }
 
@@ -18290,6 +18178,12 @@ static void trace_ranges(Json_writer_array *range_trace, PARAM *param,
                          const KEY_PART_INFO *key_parts)
 {
   DBUG_ASSERT(range_trace->trace_started());
+  if (SEL_ARG_ARRAY::is_array(keypart))
+  {
+    trace_json_index_ranges(range_trace, static_cast<SEL_ARG_ARRAY*>(keypart),
+                            key_parts);
+    return;
+  }
   Range_print_enumerator_impl range_iter(param, idx, keypart);
 
   while (!range_iter.next())
@@ -18397,32 +18291,5 @@ static ha_rows hook_records_in_range(MEM_ROOT *mem_root, THD *thd,
     recorder->record_records_in_range(table, key_part, keynr,
                                       min_range, max_range, records);
   }
-  return records;
-}
-
-
-/*
-  @brief
-    Call hli->records_in_range(). If necessary,
-    - Replace its return value and cost from Optimizer Context, and/or
-    - Save them in the Optimizer Context we're recording.
-
-  @detail
-    This is the hlindex counterpart of hook_records_in_range().
-*/
-static ha_rows hook_hl_records_in_range(THD *thd, TABLE *table, uint keynr,
-                                        const uchar *value, size_t value_len,
-                                        Cost_estimate *cost)
-{
-  ha_rows records= table->hli->records_in_range(table, table->key_info + keynr,
-                                                value, value_len, cost);
-
-  if (Optimizer_context_replay *repl= thd->opt_ctx_replay)
-    repl->infuse_hl_records_in_range(table, keynr, value, value_len, &records,
-                                     cost);
-
-  if (Optimizer_context_recorder *recorder= thd->opt_ctx_recorder)
-    recorder->record_hl_records_in_range(table, keynr, value, value_len,
-                                         records, cost);
   return records;
 }

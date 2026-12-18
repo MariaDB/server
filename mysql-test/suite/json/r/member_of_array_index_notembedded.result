@@ -11,19 +11,19 @@ INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
 );
 INSERT INTO t VALUES (1, '[1, 2, 3]'), (2, '[4, 5, 6]');
 SET optimizer_trace='enabled=on';
-SELECT id FROM t WHERE 2 MEMBER OF (tags);
+SELECT id FROM t FORCE INDEX (arr_idx) WHERE 2 MEMBER OF (tags);
 id
 1
 SELECT * FROM information_schema.OPTIMIZER_TRACE;
 QUERY	TRACE	MISSING_BYTES_BEYOND_MAX_MEM_SIZE	INSUFFICIENT_PRIVILEGES
-SELECT id FROM t WHERE 2 MEMBER OF (tags)	{
+SELECT id FROM t FORCE INDEX (arr_idx) WHERE 2 MEMBER OF (tags)	{
   "steps": [
     {
       "join_preparation": {
         "select_id": 1,
         "steps": [
           {
-            "expanded_query": "select t.`id` AS `id` from t where 2 member of (t.tags)"
+            "expanded_query": "select t.`id` AS `id` from t FORCE INDEX (arr_idx) where 2 member of (t.tags)"
           }
         ]
       }
@@ -60,10 +60,6 @@ SELECT id FROM t WHERE 2 MEMBER OF (tags)	{
               {
                 "table": "t",
                 "range_analysis": {
-                  "table_scan": {
-                    "rows": 2,
-                    "cost": 0.01034841
-                  },
                   "potential_range_indexes": [
                     {
                       "index": "PRIMARY",
@@ -81,12 +77,12 @@ SELECT id FROM t WHERE 2 MEMBER OF (tags)	{
                     "range_scan_alternatives": [
                       {
                         "index": "arr_idx",
-                        "ranges": ["(2) MEMBER OF (tags)"],
+                        "ranges": ["(2) MEMBER OF tags"],
                         "rowid_ordered": false,
                         "using_mrr": false,
                         "index_only": false,
                         "rows": 1,
-                        "cost": 0.007040096,
+                        "cost": "COST_REPLACED",
                         "chosen": true
                       }
                     ],
@@ -103,7 +99,7 @@ SELECT id FROM t WHERE 2 MEMBER OF (tags)	{
                       "type": "range_scan",
                       "index": "arr_idx",
                       "rows": 1,
-                      "ranges": ["(2) MEMBER OF (tags)"]
+                      "ranges": ["(2) MEMBER OF tags"]
                     },
                     "rows_for_plan": 1,
                     "cost_for_plan": 0.007040096,
@@ -150,7 +146,7 @@ SELECT id FROM t WHERE 2 MEMBER OF (tags)	{
                           "rows": 1,
                           "rows_after_filter": 1,
                           "rows_out": 1,
-                          "cost": 0.006835296,
+                          "cost": "COST_REPLACED",
                           "chosen": true
                         }
                       ],
@@ -159,7 +155,7 @@ SELECT id FROM t WHERE 2 MEMBER OF (tags)	{
                         "index": "arr_idx",
                         "rows_read": 1,
                         "rows_out": 1,
-                        "cost": 0.006835296,
+                        "cost": "COST_REPLACED",
                         "uses_join_buffering": false
                       }
                     }
@@ -177,7 +173,7 @@ SELECT id FROM t WHERE 2 MEMBER OF (tags)	{
           {
             "best_join_order": ["t"],
             "rows": 1,
-            "cost": 0.006835296
+            "cost": "COST_REPLACED"
           },
           {
             "substitute_best_equal": {
@@ -220,18 +216,18 @@ INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
 );
 INSERT INTO t VALUES (1, '[1, 2, 3]'), (2, '[4, 5, 6]');
 SET optimizer_trace='enabled=on';
-SELECT id FROM t WHERE 2 MEMBER OF (tags) AND 5 MEMBER OF (tags);
+SELECT id FROM t FORCE INDEX (arr_idx) WHERE 2 MEMBER OF (tags) AND 5 MEMBER OF (tags);
 id
 SELECT * FROM information_schema.OPTIMIZER_TRACE;
 QUERY	TRACE	MISSING_BYTES_BEYOND_MAX_MEM_SIZE	INSUFFICIENT_PRIVILEGES
-SELECT id FROM t WHERE 2 MEMBER OF (tags) AND 5 MEMBER OF (tags)	{
+SELECT id FROM t FORCE INDEX (arr_idx) WHERE 2 MEMBER OF (tags) AND 5 MEMBER OF (tags)	{
   "steps": [
     {
       "join_preparation": {
         "select_id": 1,
         "steps": [
           {
-            "expanded_query": "select t.`id` AS `id` from t where 2 member of (t.tags) and 5 member of (t.tags)"
+            "expanded_query": "select t.`id` AS `id` from t FORCE INDEX (arr_idx) where 2 member of (t.tags) and 5 member of (t.tags)"
           }
         ]
       }
@@ -268,10 +264,6 @@ SELECT id FROM t WHERE 2 MEMBER OF (tags) AND 5 MEMBER OF (tags)	{
               {
                 "table": "t",
                 "range_analysis": {
-                  "table_scan": {
-                    "rows": 2,
-                    "cost": 0.01034841
-                  },
                   "potential_range_indexes": [
                     {
                       "index": "PRIMARY",
@@ -289,24 +281,13 @@ SELECT id FROM t WHERE 2 MEMBER OF (tags) AND 5 MEMBER OF (tags)	{
                     "range_scan_alternatives": [
                       {
                         "index": "arr_idx",
-                        "ranges": ["(2) MEMBER OF (tags)"],
+                        "ranges": ["(2) MEMBER OF tags"],
                         "rowid_ordered": false,
                         "using_mrr": false,
                         "index_only": false,
                         "rows": 1,
-                        "cost": 0.007040096,
+                        "cost": "COST_REPLACED",
                         "chosen": true
-                      },
-                      {
-                        "index": "arr_idx",
-                        "ranges": ["(5) MEMBER OF (tags)"],
-                        "rowid_ordered": false,
-                        "using_mrr": false,
-                        "index_only": false,
-                        "rows": 1,
-                        "cost": 0.007040096,
-                        "chosen": false,
-                        "cause": "cost"
                       }
                     ],
                     "analyzing_roworder_intersect": {
@@ -322,7 +303,7 @@ SELECT id FROM t WHERE 2 MEMBER OF (tags) AND 5 MEMBER OF (tags)	{
                       "type": "range_scan",
                       "index": "arr_idx",
                       "rows": 1,
-                      "ranges": ["(2) MEMBER OF (tags)"]
+                      "ranges": ["(2) MEMBER OF tags"]
                     },
                     "rows_for_plan": 1,
                     "cost_for_plan": 0.007040096,
@@ -369,7 +350,7 @@ SELECT id FROM t WHERE 2 MEMBER OF (tags) AND 5 MEMBER OF (tags)	{
                           "rows": 1,
                           "rows_after_filter": 1,
                           "rows_out": 1,
-                          "cost": 0.006835296,
+                          "cost": "COST_REPLACED",
                           "chosen": true
                         }
                       ],
@@ -378,7 +359,7 @@ SELECT id FROM t WHERE 2 MEMBER OF (tags) AND 5 MEMBER OF (tags)	{
                         "index": "arr_idx",
                         "rows_read": 1,
                         "rows_out": 1,
-                        "cost": 0.006835296,
+                        "cost": "COST_REPLACED",
                         "uses_join_buffering": false
                       }
                     }
@@ -396,7 +377,7 @@ SELECT id FROM t WHERE 2 MEMBER OF (tags) AND 5 MEMBER OF (tags)	{
           {
             "best_join_order": ["t"],
             "rows": 1,
-            "cost": 0.006835296
+            "cost": "COST_REPLACED"
           },
           {
             "substitute_best_equal": {
@@ -438,20 +419,20 @@ INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
 );
 INSERT INTO t VALUES (1, '[1, 2, 3]'), (2, '[4, 5, 6]');
 SET optimizer_trace='enabled=on';
-SELECT id FROM t WHERE 2 MEMBER OF (tags) OR 5 MEMBER OF (tags);
+SELECT id FROM t FORCE INDEX (arr_idx) WHERE 2 MEMBER OF (tags) OR 5 MEMBER OF (tags);
 id
 1
 2
 SELECT * FROM information_schema.OPTIMIZER_TRACE;
 QUERY	TRACE	MISSING_BYTES_BEYOND_MAX_MEM_SIZE	INSUFFICIENT_PRIVILEGES
-SELECT id FROM t WHERE 2 MEMBER OF (tags) OR 5 MEMBER OF (tags)	{
+SELECT id FROM t FORCE INDEX (arr_idx) WHERE 2 MEMBER OF (tags) OR 5 MEMBER OF (tags)	{
   "steps": [
     {
       "join_preparation": {
         "select_id": 1,
         "steps": [
           {
-            "expanded_query": "select t.`id` AS `id` from t where 2 member of (t.tags) or 5 member of (t.tags)"
+            "expanded_query": "select t.`id` AS `id` from t FORCE INDEX (arr_idx) where 2 member of (t.tags) or 5 member of (t.tags)"
           }
         ]
       }
@@ -488,10 +469,6 @@ SELECT id FROM t WHERE 2 MEMBER OF (tags) OR 5 MEMBER OF (tags)	{
               {
                 "table": "t",
                 "range_analysis": {
-                  "table_scan": {
-                    "rows": 2,
-                    "cost": 0.01034841
-                  },
                   "potential_range_indexes": [
                     {
                       "index": "PRIMARY",
@@ -506,55 +483,36 @@ SELECT id FROM t WHERE 2 MEMBER OF (tags) OR 5 MEMBER OF (tags)	{
                   ],
                   "setup_range_conditions": [],
                   "analyzing_range_alternatives": {
-                    "range_scan_alternatives": [],
+                    "range_scan_alternatives": [
+                      {
+                        "index": "arr_idx",
+                        "ranges": ["(2) MEMBER OF tags", "(5) MEMBER OF tags"],
+                        "rowid_ordered": false,
+                        "using_mrr": false,
+                        "index_only": false,
+                        "rows": 2,
+                        "cost": "COST_REPLACED",
+                        "chosen": true
+                      }
+                    ],
                     "analyzing_roworder_intersect": {
                       "cause": "too few roworder scans"
-                    },
-                    "analyzing_index_merge_union": [
-                      {
-                        "indexes_to_merge": [
-                          {
-                            "range_scan_alternatives": [
-                              {
-                                "index": "arr_idx",
-                                "ranges": ["(2) MEMBER OF (tags)"],
-                                "rowid_ordered": false,
-                                "using_mrr": false,
-                                "index_only": true,
-                                "rows": 1,
-                                "cost": 0.007040096,
-                                "chosen": true
-                              }
-                            ],
-                            "index_to_merge": "arr_idx",
-                            "cumulated_cost": 0.007040096
-                          },
-                          {
-                            "range_scan_alternatives": [
-                              {
-                                "index": "arr_idx",
-                                "ranges": ["(5) MEMBER OF (tags)"],
-                                "rowid_ordered": false,
-                                "using_mrr": false,
-                                "index_only": true,
-                                "rows": 1,
-                                "cost": 0.007040096,
-                                "chosen": true
-                              }
-                            ],
-                            "index_to_merge": "arr_idx",
-                            "cumulated_cost": 0.014080192
-                          }
-                        ],
-                        "cost_of_reading_ranges": 0.014080192,
-                        "chosen": false,
-                        "cause": "cost"
-                      }
-                    ]
+                    }
                   },
                   "group_index_range": {
                     "chosen": false,
                     "cause": "no group by or distinct"
+                  },
+                  "chosen_range_access_summary": {
+                    "range_access_plan": {
+                      "type": "range_scan",
+                      "index": "arr_idx",
+                      "rows": 2,
+                      "ranges": ["(2) MEMBER OF tags", "(5) MEMBER OF tags"]
+                    },
+                    "rows_for_plan": 2,
+                    "cost_for_plan": 0.014080192,
+                    "chosen": true
                   }
                 }
               },
@@ -588,20 +546,21 @@ SELECT id FROM t WHERE 2 MEMBER OF (tags) OR 5 MEMBER OF (tags)	{
                       },
                       "considered_access_paths": [
                         {
-                          "access_type": "scan",
+                          "access_type": "range",
+                          "range_index": "arr_idx",
                           "rows": 2,
                           "rows_after_filter": 2,
                           "rows_out": 2,
-                          "cost": 0.01034841,
-                          "index_only": false,
+                          "cost": "COST_REPLACED",
                           "chosen": true
                         }
                       ],
                       "chosen_access_method": {
-                        "type": "scan",
+                        "type": "range",
+                        "index": "arr_idx",
                         "rows_read": 2,
                         "rows_out": 2,
-                        "cost": 0.01034841,
+                        "cost": "COST_REPLACED",
                         "uses_join_buffering": false
                       }
                     }
@@ -612,14 +571,14 @@ SELECT id FROM t WHERE 2 MEMBER OF (tags) OR 5 MEMBER OF (tags)	{
                 "plan_prefix": "",
                 "table": "t",
                 "rows_for_plan": 2,
-                "cost_for_plan": 0.01034841
+                "cost_for_plan": 0.013670592
               }
             ]
           },
           {
             "best_join_order": ["t"],
             "rows": 2,
-            "cost": 0.01034841
+            "cost": "COST_REPLACED"
           },
           {
             "substitute_best_equal": {

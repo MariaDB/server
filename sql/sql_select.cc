@@ -7083,30 +7083,55 @@ Item_func_between::add_key_fields(JOIN *join, KEY_FIELD **key_fields,
   }
 }
 
-
+/*
+  @brief
+    If this item can be used for index access, add the index to possible_keys
+    so range analysis is run for it.
+*/
 void
 Item_func_member_of::add_key_fields(JOIN *join, KEY_FIELD **key_fields,
                                     uint *and_level, table_map usable_tables,
                                     SARGABLE_PARAM **sargables)
 {
   /*
-    "value MEMBER OF (json_col)" is handled like a spatial relation
-    predicate (Item_func_spatial_rel::add_key_fields(), item_geofunc.h):
-    json_col (args[1]) is the fixed field side, value (args[0]) the value
-    side -- there is no reversed "json_col MEMBER OF value" form.
-    eq_func=false because this is not a literal equality on the field's
-    own value (it is a per-array-element containment test), exactly as a
-    spatial relation is not a literal comparison of the field's raw bytes
-    either; this still lets a const/available value populate
-    const_keys/cond_set/sargables for the field's ARRAY index, which is
-    what makes range analysis (get_mm_leaf(), see item_jsonfunc.h/.cc) get
-    attempted for it at all.
+    The sargable form is
+      const_value MEMBER OF (array_indexed_json_column)
+    Check if the second argument is a table field and add it.
   */
   if (Item_field *field_item= get_local_field(args[1]))
     add_key_equal_fields(join, key_fields, *and_level, this, field_item,
                          false /*eq_func*/, args, 1, usable_tables, sargables);
 }
 
+void
+Item_func_json_overlaps::add_key_fields(JOIN *join, KEY_FIELD **key_fields,
+                                        uint *and_level,
+                                        table_map usable_tables,
+                                        SARGABLE_PARAM **sargables)
+{
+  if (Item_field *field_item= get_local_field(args[0]))
+    add_key_equal_fields(join, key_fields, *and_level, this, field_item,
+                         false, args + 1, 1, usable_tables, sargables);
+  if (Item_field *field_item= get_local_field(args[1]))
+    add_key_equal_fields(join, key_fields, *and_level, this, field_item,
+                         false, args, 1, usable_tables, sargables);
+}
+
+void
+Item_func_json_contains::add_key_fields(JOIN *join, KEY_FIELD **key_fields,
+                                        uint *and_level,
+                                        table_map usable_tables,
+                                        SARGABLE_PARAM **sargables)
+{
+  if (arg_count != 2)
+  {
+    /* No optimization for the JSON_CONTAINS(a, b, path) variant */
+    return;
+  }
+  if (Item_field *field_item= get_local_field(args[0]))
+    add_key_equal_fields(join, key_fields, *and_level, this, field_item,
+                         false, args + 1, 1, usable_tables, sargables);
+}
 
 void
 Item_func_in::add_key_fields(JOIN *join, KEY_FIELD **key_fields,
@@ -31931,26 +31956,6 @@ int print_explain_message_line(select_result_sink *result,
 }
 
 
-/*
-  Append MRR information from quick select to the given string
-*/
-
-void explain_append_mrr_info(QUICK_RANGE_SELECT *quick, String *res)
-{
-  char mrr_str_buf[128];
-  mrr_str_buf[0]=0;
-  int len;
-  handler *h= quick->head->file;
-  len= h->multi_range_read_explain_info(quick->mrr_flags, mrr_str_buf,
-                                        sizeof(mrr_str_buf));
-  if (len > 0)
-  {
-    //res->append(STRING_WITH_LEN("; "));
-    res->append(mrr_str_buf, len);
-  }
-}
-
-
 ///////////////////////////////////////////////////////////////////////////////
 int append_possible_keys(MEM_ROOT *alloc, String_list &list, TABLE *table, 
                          key_map possible_keys)
@@ -32396,8 +32401,8 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
 
     if (quick_type == QUICK_SELECT_I::QS_TYPE_RANGE)
     {
-      explain_append_mrr_info((QUICK_RANGE_SELECT*)(tab_select->quick),
-                              &eta->mrr_type);
+      static_cast<QUICK_MERGEABLE_SELECT*>(tab_select->quick)->
+        append_mrr_info(&eta->mrr_type);
       if (eta->mrr_type.length() > 0)
         eta->push_extra(ET_USING_MRR);
     }

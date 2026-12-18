@@ -376,6 +376,20 @@ protected:
 };
 
 
+enum class Json_range_elements
+{
+  /* Cannot express as a list of index points */
+  NO_RANGE,
+  /* SQL NULL */
+  IS_NULL,
+  /* Parsed successfully into a list of scalar elements */
+  OK
+};
+
+Json_range_elements json_get_range_elements(THD *thd, Item *value,
+                                            CHARSET_INFO *cs,
+                                            List<LEX_CSTRING> *elements);
+
 class Item_func_json_contains: public Item_bool_func
 {
 protected:
@@ -400,8 +414,17 @@ public:
   }
   bool fix_length_and_dec(THD *thd) override;
   bool val_bool() override;
-
+  void add_key_fields(JOIN *join, KEY_FIELD **key_fields, uint *and_level,
+                      table_map usable_tables, SARGABLE_PARAM **sargables)
+                      override;
+  SEL_TREE *get_mm_tree(RANGE_OPT_PARAM *param, Item **cond_ptr) override;
 protected:
+  SEL_TREE *get_func_mm_tree(RANGE_OPT_PARAM *param,
+                             Field *field, Item *value) override;
+  SEL_ARG *get_mm_leaf(RANGE_OPT_PARAM *param, Field *field,
+                       KEY_PART *key_part, Item_func::Functype type,
+                       Item *value) override;
+  bool count_sargable_conds(void *arg) override;
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_json_contains>(thd, this); }
   bool json_value_eq(json_engine_t *a, json_engine_t *b);
@@ -953,7 +976,7 @@ protected:
 
 extern bool is_json_type(const Item *item);
 
-class Item_func_json_overlaps: public Item_bool_func
+class Item_func_json_overlaps: public Item_bool_func2_with_rev
 {
   String tmp_js;
   bool a2_constant, a2_parsed;
@@ -963,7 +986,7 @@ class Item_func_json_overlaps: public Item_bool_func
 
 public:
   Item_func_json_overlaps(THD *thd, Item *a, Item *b):
-    Item_bool_func(thd, a, b)
+    Item_bool_func2_with_rev(thd, a, b)
     {}
   LEX_CSTRING func_name_cstring() const override
   {
@@ -974,6 +997,19 @@ public:
   bool val_bool() override;
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_json_overlaps>(thd, this); }
+  enum Functype rev_functype() const override
+  {
+    /* JSON_OVERLAPS(a,b) is the same as JSON_OVERLAPS(b,a) */
+    return functype();
+  }
+  SEL_TREE *get_func_mm_tree(RANGE_OPT_PARAM *param,
+                             Field *field, Item *value) override;
+  SEL_ARG *get_mm_leaf(RANGE_OPT_PARAM *param, Field *field,
+                       KEY_PART *key_part, Item_func::Functype type,
+                       Item *value) override;
+  void add_key_fields(JOIN *join, KEY_FIELD **key_fields, uint *and_level,
+                      table_map usable_tables, SARGABLE_PARAM **sargables)
+                      override;
 };
 
 class Item_func_json_schema_valid: public Item_bool_func
@@ -1182,13 +1218,8 @@ class Item_func_member_of : public Item_func_opt_neg
   Item_func_json_contains *json_contains_item;
 protected:
   /*
-    Range-optimizer hooks: let "value MEMBER OF (json_array_column)" use a
-    JSON array (HA_KEY_ALG_ARRAY / hlindex) index on the array column, the
-    same way Item_func_spatial_rel::get_mm_leaf() hooks spatial predicates
-    onto RTREE indexes (see sql/item_geofunc.cc). args[1] (the array/field
-    side) is fixed -- unlike a reversible comparison, there is no "array
-    MEMBER OF value" form -- so this mirrors Item_func_between's shape
-    (get_mm_tree() + get_func_mm_tree()), not Item_bool_func2_with_rev's.
+    Range optimizer hooks: "value MEMBER OF (json_array_column)" can use
+    JSON ARRAY index to read matching rows.
   */
   SEL_TREE *get_mm_tree(RANGE_OPT_PARAM *param, Item **cond_ptr) override;
   SEL_TREE *get_func_mm_tree(RANGE_OPT_PARAM *param, Field *field,
@@ -1225,19 +1256,6 @@ public:
     return Item_func::propagate_equal_fields(thd, ctx, cond);
   }
   void update_used_tables() override;
-  /*
-    Registers args[1] (the array column) as a sargable field for args[0]
-    (the value), the same way Item_func_spatial_rel does for its field/value
-    pair (see item_geofunc.h) -- implemented in sql_select.cc because it
-    needs that file's private is_local_field()/add_key_equal_fields()
-    helpers, like every other non-Item_bool_func2 add_key_fields() override.
-    This is what lets a const (or otherwise already-available, e.g.
-    correlated) "value MEMBER OF (json_col)" populate const_keys/
-    cond_set/sargables for the ARRAY index on json_col, so
-    make_join_statistics() attempts range analysis for it at all -- without
-    this override, get_mm_leaf() below is unreachable for every query,
-    since nothing ever calls it.
-  */
   void add_key_fields(JOIN *join, KEY_FIELD **key_fields, uint *and_level,
                       table_map usable_tables, SARGABLE_PARAM **sargables)
                       override;
