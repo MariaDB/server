@@ -1776,9 +1776,17 @@ bool is_locked_view(THD *thd, TABLE_LIST *t)
 bool TABLE::vers_switch_partition(THD *thd, TABLE_LIST *table_list,
                                   Open_table_context *ot_ctx)
 {
+  /*
+    Reopen of the table (MYSQL_OPEN_REOPEN), like the one of the tables
+    locked by LOCK TABLES, does not add partitions: its caller cannot do the
+    requested action. It does not choose the history partition either: the
+    statement that writes history opens the table without MYSQL_OPEN_REOPEN
+    first, and that open adds the partitions and chooses the one to write.
+  */
   if (!part_info || part_info->part_type != VERSIONING_PARTITION ||
       table_list->vers_conditions.delete_history ||
       thd->stmt_arena->is_stmt_prepare() ||
+      (ot_ctx->get_flags() & MYSQL_OPEN_REOPEN) == MYSQL_OPEN_REOPEN ||
       table_list->lock_type < TL_WRITE_ALLOW_WRITE ||
       table_list->mdl_request.type < MDL_SHARED_WRITE ||
       table_list->mdl_request.type == MDL_EXCLUSIVE)
@@ -3518,6 +3526,59 @@ public:
   }
 };
 
+
+/**
+  An error handler to hide the error of the table locked for read when it is
+  opened for adding the history partitions.
+*/
+class Vers_locked_for_read_handler : public Internal_error_handler
+{
+  uint m_handled_errors;
+  uint m_unhandled_errors;
+public:
+  Vers_locked_for_read_handler() : m_handled_errors(0), m_unhandled_errors(0)
+  {}
+  bool handle_condition(THD *, uint sql_errno, const char *,
+                        Sql_condition::enum_warning_level *level, const char *,
+                        Sql_condition **) override
+  {
+    if (sql_errno == ER_TABLE_NOT_LOCKED_FOR_WRITE)
+    {
+      m_handled_errors++;
+      return true;
+    }
+    if (*level == Sql_condition::WARN_LEVEL_ERROR)
+      m_unhandled_errors++;
+    return false;
+  }
+  /** @return true if the only error was that the table is locked for read */
+  bool safely_trapped_errors() const
+  {
+    return m_handled_errors && !m_unhandled_errors;
+  }
+};
+
+/**
+  The history partitions were not added. Let the next statement try that
+  again: other statements only reopen the table while the flag is set.
+*/
+
+void Open_table_context::vers_auto_create_failed()
+{
+  DBUG_ASSERT(m_action == OT_ADD_HISTORY_PARTITION);
+  TABLE_SHARE *share= tdc_acquire_share(m_thd, m_failed_table, GTS_TABLE,
+                                        NULL);
+  if (share)
+  {
+    mysql_mutex_lock(&share->LOCK_share);
+    share->vers_skip_auto_create= false;
+    mysql_mutex_unlock(&share->LOCK_share);
+    tdc_release_share(share);
+  }
+  vers_create_count= 0;
+}
+
+
 /**
    Recover from failed attempt of open table by performing requested action.
 
@@ -3565,18 +3626,13 @@ Open_table_context::recover_from_failed_open()
       {
         if (m_action == OT_ADD_HISTORY_PARTITION)
         {
-          TABLE_SHARE *share= tdc_acquire_share(m_thd, m_failed_table,
-                                                GTS_TABLE, NULL);
-          if (share)
-          {
-            share->vers_skip_auto_create= false;
-            tdc_release_share(share);
-          }
-          if (m_thd->get_stmt_da()->sql_errno() == ER_LOCK_WAIT_TIMEOUT)
+          bool timeout= m_thd->get_stmt_da()->sql_errno() ==
+                        ER_LOCK_WAIT_TIMEOUT;
+          vers_auto_create_failed();
+          if (timeout)
           {
             // MDEV-23642 Locking timeout caused by auto-creation affects original DML
             m_thd->clear_error();
-            vers_create_count= 0;
             result= false;
           }
         }
@@ -3621,11 +3677,26 @@ Open_table_context::recover_from_failed_open()
 #ifdef WITH_PARTITION_STORAGE_ENGINE
         {
           result= false;
-          TABLE *table= open_ltable(m_thd, m_failed_table, TL_WRITE,
+          Vers_locked_for_read_handler locked_for_read;
+          TABLE *table= NULL;
+          m_thd->push_internal_handler(&locked_for_read);
+          if (DBUG_IF("vers_auto_create_open_fail"))
+            my_error(ER_UNKNOWN_ERROR, MYF(0));
+          else
+            table= open_ltable(m_thd, m_failed_table, TL_WRITE,
                     MYSQL_OPEN_HAS_MDL_LOCK | MYSQL_OPEN_IGNORE_LOGGING_FORMAT);
+          m_thd->pop_internal_handler();
           if (table == NULL)
           {
-            m_thd->clear_error();
+            /*
+              When the table is locked for read by LOCK TABLES or FLUSH
+              TABLES ... FOR EXPORT the statement goes on without new
+              partitions: it gets its own error if it writes into the table.
+              Any other error fails the statement.
+            */
+            vers_auto_create_failed();
+            result= !locked_for_read.safely_trapped_errors() ||
+                    m_thd->is_error();
             break;
           }
 
@@ -3638,7 +3709,11 @@ Open_table_context::recover_from_failed_open()
                       !m_thd->locked_tables_mode ||
                       m_thd->lock->lock_count);
           if (result)
+          {
+            /* The partitions were not added: the next statement tries again. */
+            vers_auto_create_failed();
             break;
+          }
           if (!m_thd->locked_tables_mode)
           {
             /*

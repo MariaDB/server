@@ -180,6 +180,8 @@ drop table t1;
 create table t1 (id int auto_increment, f int, s datetime, e datetime, period for p(s,e), primary key(id));
 insert into t1 (s,e) values ('1994-01-06','2004-11-30'),('1994-06-21','1997-06-20');
 update ignore t1 set id = 2429681664;
+# MDEV-40735: IGNORE does not skip the row which is already cut to the portion.
+--error HA_ERR_AUTOINC_ERANGE
 update ignore t1 for portion of p from '1995-07-06' to '2009-01-12' set f = 1;
 
 drop table t1;
@@ -280,5 +282,49 @@ UPDATE t1 FOR PORTION OF app_time FROM '2005-01-01' TO '2010-01-01' SET a='new' 
 SELECT id,a,s,e,g,g=CONCAT('g-',a) AS ok FROM t1 ORDER BY id,s;
 SELECT 'oracle',COUNT(*) AS rows_seen,SUM(NOT(g <=> CONCAT('g-',a))) AS mismatches FROM t1;
 DROP TABLE t1;
+
+--echo #
+--echo # MDEV-40735 UPDATE/DELETE IGNORE ... FOR PORTION OF silently drops the
+--echo #            part of the row outside the portion
+--echo #
+create table t1 (id int primary key, f int, s date, e date, period for p(s, e))
+engine=innodb;
+insert into t1 values (1, 0, '2000-01-01', '2010-01-01');
+--error ER_DUP_ENTRY
+update t1 for portion of p from '2002-01-01' to '2003-01-01' set f= 1;
+--error ER_DUP_ENTRY
+update ignore t1 for portion of p from '2002-01-01' to '2003-01-01' set f= 1;
+select * from t1;
+drop table t1;
+
+--echo # Only the second insert fails.
+create table t1 (id int, f int, s date, e date, period for p(s, e), unique(s))
+engine=innodb;
+insert into t1 values (1, 0, '2000-01-01', '2010-01-01'),
+                      (2, 0, '2003-01-01', '2004-01-01');
+--error ER_DUP_ENTRY
+update ignore t1 for portion of p from '2002-01-01' to '2003-01-01' set f= 1;
+select * from t1 order by id;
+drop table t1;
+
+--echo # The error before the row is changed is still ignored.
+create table t1 (id int, f int, s date, e date, period for p(s, e), unique(f))
+engine=innodb;
+insert into t1 values (1, 0, '2000-01-01', '2010-01-01'),
+                      (2, 1, '2020-01-01', '2021-01-01'),
+                      (3, 5, '2000-01-01', '2010-01-01');
+update ignore t1 for portion of p from '2005-01-01' to '2020-01-01'
+  set f= f + 1;
+select * from t1 order by id, s;
+drop table t1;
+
+--echo # Non-transactional engine keeps the changes done before the error.
+create table t1 (id int primary key, f int, s date, e date, period for p(s, e))
+engine=myisam;
+insert into t1 values (1, 0, '2000-01-01', '2010-01-01');
+--error ER_DUP_ENTRY
+update ignore t1 for portion of p from '2002-01-01' to '2003-01-01' set f= 1;
+select * from t1;
+drop table t1;
 
 --echo # End of 10.11 tests

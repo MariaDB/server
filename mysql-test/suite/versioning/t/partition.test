@@ -2994,6 +2994,186 @@ select a from t1 for system_time all order by a;
 drop table t1;
 set system_versioning_alter_history= keep;
 
+--echo #
+--echo # MDEV-41712 Aria or MyISAM table can no longer be opened after
+--echo #            SYSTEM_TIME AUTO or INTERVAL partitioning adds partitions
+--echo #            without its ROW_FORMAT
+--echo #
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+create table t1 (a int) engine=aria row_format=fixed with system versioning
+partition by system_time interval 1 hour auto partitions 3;
+create table t2 (a int) engine=aria row_format=dynamic with system versioning
+partition by system_time interval 1 hour auto partitions 3;
+create table t3 (a int) engine=myisam row_format=dynamic with system versioning
+partition by system_time interval 1 hour auto partitions 3;
+create table t4 (a int, b varchar(10)) engine=myisam row_format=fixed
+with system versioning
+partition by system_time interval 1 hour auto partitions 3;
+create table t5 (a int) engine=innodb row_format=redundant
+with system versioning
+partition by system_time interval 1 hour auto partitions 3;
+--echo # In non-strict mode InnoDB takes ROW_FORMAT=DYNAMIC for ROW_FORMAT=FIXED
+--echo # and ignores KEY_BLOCK_SIZE with ROW_FORMAT=DYNAMIC, with a warning.
+set innodb_strict_mode= off;
+create table t6 (a int) engine=innodb row_format=fixed
+with system versioning
+partition by system_time interval 1 hour auto partitions 3;
+create table t7 (a int) engine=innodb row_format=dynamic key_block_size=8
+with system versioning
+partition by system_time interval 1 hour auto partitions 3;
+set innodb_strict_mode= default;
+insert into t1 values (1), (2);
+insert into t2 values (1), (2);
+insert into t3 values (1), (2);
+insert into t4 values (1, 'a'), (2, 'b');
+insert into t5 values (1), (2);
+insert into t6 values (1), (2);
+insert into t7 values (1), (2);
+set timestamp= unix_timestamp('2000-01-01 05:00:00');
+--echo # The DELETE adds history partitions.
+delete from t1 where a = 1;
+delete from t2 where a = 1;
+delete from t3 where a = 1;
+delete from t4 where a = 1;
+delete from t5 where a = 1;
+--echo # The new partitions are created like the ones of CREATE TABLE, with the
+--echo # same warnings.
+# The warnings are not shown with --ps-protocol.
+--disable_ps_protocol
+delete from t6 where a = 1;
+delete from t7 where a = 1;
+--enable_ps_protocol
+select a from t1 for system_time all order by a;
+select a from t2 for system_time all order by a;
+select a from t3 for system_time all order by a;
+select a from t4 for system_time all order by a;
+select a from t5 for system_time all order by a;
+select a from t6 for system_time all order by a;
+select a from t7 for system_time all order by a;
+show create table t1;
+select table_name, create_options from information_schema.tables
+where table_schema = 'test' and table_name like 't_'
+order by table_name;
+--replace_result #p# #P#
+select name, row_format from information_schema.innodb_sys_tables
+where name like 'test/t5#%' or name like 'test/t6#%' or name like 'test/t7#%'
+order by name;
+drop tables t1, t2, t3, t4, t5, t6, t7;
+
+--echo # The option that InnoDB cannot use anymore after the settings changed is
+--echo # ignored with a warning too.
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+create table t1 (a int) engine=innodb row_format=compressed key_block_size=8
+with system versioning
+partition by system_time interval 1 hour auto;
+insert into t1 values (1);
+set @save_file_per_table= @@global.innodb_file_per_table;
+--disable_warnings
+set global innodb_file_per_table= 0;
+--enable_warnings
+set timestamp= unix_timestamp('2000-01-01 02:00:00');
+--disable_ps_protocol
+update t1 set a= 2;
+--enable_ps_protocol
+--disable_warnings
+set global innodb_file_per_table= @save_file_per_table;
+--enable_warnings
+--replace_result #p# #P#
+select name, row_format from information_schema.innodb_sys_tables
+where name like 'test/t1#%' order by name;
+select a from t1 for system_time all order by a;
+drop table t1;
+set timestamp= default;
+
+--echo #
+--echo # MDEV-42206 UPDATE on a SYSTEM_TIME ... AUTO table under LOCK TABLES
+--echo #            READ never returns when it needs a new history partition
+--echo #
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+create table t1 (a int) engine=innodb with system versioning
+partition by system_time interval 1 hour auto;
+insert into t1 values (1);
+set timestamp= unix_timestamp('2000-01-01 05:00:00');
+lock tables t1 read;
+--error ER_TABLE_NOT_LOCKED_FOR_WRITE
+update t1 set a= 2;
+--error ER_TABLE_NOT_LOCKED_FOR_WRITE
+delete from t1;
+--error ER_TABLE_NOT_LOCKED_FOR_WRITE
+replace into t1 values (3);
+--error ER_TABLE_NOT_LOCKED_FOR_WRITE
+insert into t1 values (3) on duplicate key update a= 4;
+--error ER_TABLE_NOT_LOCKED_FOR_WRITE
+select * from t1 for update;
+unlock tables;
+flush tables t1 for export;
+--error ER_TABLE_NOT_LOCKED_FOR_WRITE
+update t1 set a= 2;
+unlock tables;
+--echo # The statement that only reads the table locked for read works.
+create table t2 (a int);
+insert into t2 values (0);
+lock tables t1 read, t2 write;
+# With --ps-protocol t1 is already known as read only when it is opened.
+--disable_ps_protocol
+update t2, t1 set t2.a= t1.a;
+--enable_ps_protocol
+select * from t2;
+unlock tables;
+drop table t2;
+--echo # The partitions are added when the table is not locked for read.
+update t1 set a= 2;
+show create table t1;
+drop table t1;
+
+--echo # The table stays locked after it is reopened under LOCK TABLES WRITE.
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+create table t1 (a int) engine=innodb with system versioning
+partition by system_time interval 1 hour auto;
+create table t2 (a int);
+insert into t1 values (1);
+lock tables t1 write, t2 write;
+set timestamp= unix_timestamp('2000-01-01 05:00:00');
+alter table t1 add partition (partition px history);
+select * from t1;
+--error ER_PARTITION_DOES_NOT_EXIST
+alter table t1 drop partition p_none;
+select * from t1;
+create trigger tr before insert on t1 for each row set @a= 1;
+select * from t1;
+flush tables t1;
+select * from t1;
+--echo # The partitions are added by DML.
+update t1 set a= 2;
+show create table t1;
+unlock tables;
+drop table t1, t2;
+
+--echo # The next statement does not hang after the partitions could not be
+--echo # added.
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+create table t1 (a int) engine=memory with system versioning
+partition by system_time interval 1 hour auto partitions 8190;
+insert into t1 values (1);
+lock tables t1 write;
+set timestamp= unix_timestamp('2001-01-01 00:00:00');
+--error ER_TOO_MANY_PARTITIONS_ERROR
+update t1 set a= 2;
+--error ER_TOO_MANY_PARTITIONS_ERROR
+update t1 set a= 2;
+unlock tables;
+--error ER_TOO_MANY_PARTITIONS_ERROR
+update t1 set a= 2;
+--error ER_TOO_MANY_PARTITIONS_ERROR
+update t1 set a= 2;
+--error ER_TOO_MANY_PARTITIONS_ERROR
+lock tables t1 write;
+--error ER_TOO_MANY_PARTITIONS_ERROR
+delete from t1;
+select * from t1;
+drop table t1;
+set timestamp= default;
+
 --echo # End of 10.11 tests
 
 set global innodb_stats_persistent= @save_persistent;

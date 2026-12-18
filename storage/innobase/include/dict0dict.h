@@ -1352,7 +1352,28 @@ private:
   Atomic_relaxed<row_id_t> row_id;
   /** The synchronization interval of row_id */
   static constexpr size_t ROW_ID_WRITE_MARGIN= 256;
+  /** Identifiers of the transactions that created the tables into which
+  no rows are copied: the history partitions that DML adds. Read views
+  older than such transaction may use the indexes it created.
+  dict_index_t::trx_id of these is 0, and stays 0 when the table
+  definition is loaded again while the transaction is here.
+  Protected by latch. */
+  std::set<trx_id_t> autohist_transactions;
 public:
+  /** Let every read view use the indexes of a table into which no rows
+  are copied: set their dict_index_t::trx_id to 0 and remember the
+  transaction that created them. Forget the oldest remembered
+  transactions that every read view sees by now.
+  @param table  table that was just created */
+  void set_autohist(dict_table_t *table) noexcept;
+
+  /** @return whether the transaction is remembered by set_autohist() */
+  bool is_autohist_transaction(trx_id_t id) const noexcept
+  {
+    ut_ad(locked());
+    return autohist_transactions.count(id);
+  }
+
   /** Diagnostic message for exceeding the lock_wait() timeout */
   static const char fatal_msg[];
 

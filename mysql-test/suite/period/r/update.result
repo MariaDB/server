@@ -291,6 +291,7 @@ Warnings:
 Warning	1264	Out of range value for column 'id' at row 1
 Warning	1264	Out of range value for column 'id' at row 2
 update ignore t1 for portion of p from '1995-07-06' to '2009-01-12' set f = 1;
+ERROR 22003: Out of range value for column 'id' at row 1
 drop table t1;
 #
 # MDEV-22805 SIGSEGV in check_fields on UPDATE (optimized builds) | Assertion `thd->lex->sql_command == SQLCOM_UPDATE' failed.
@@ -408,4 +409,56 @@ SELECT 'oracle',COUNT(*) AS rows_seen,SUM(NOT(g <=> CONCAT('g-',a))) AS mismatch
 oracle	rows_seen	mismatches
 oracle	4	0
 DROP TABLE t1;
+#
+# MDEV-40735 UPDATE/DELETE IGNORE ... FOR PORTION OF silently drops the
+#            part of the row outside the portion
+#
+create table t1 (id int primary key, f int, s date, e date, period for p(s, e))
+engine=innodb;
+insert into t1 values (1, 0, '2000-01-01', '2010-01-01');
+update t1 for portion of p from '2002-01-01' to '2003-01-01' set f= 1;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+update ignore t1 for portion of p from '2002-01-01' to '2003-01-01' set f= 1;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+select * from t1;
+id	f	s	e
+1	0	2000-01-01	2010-01-01
+drop table t1;
+# Only the second insert fails.
+create table t1 (id int, f int, s date, e date, period for p(s, e), unique(s))
+engine=innodb;
+insert into t1 values (1, 0, '2000-01-01', '2010-01-01'),
+(2, 0, '2003-01-01', '2004-01-01');
+update ignore t1 for portion of p from '2002-01-01' to '2003-01-01' set f= 1;
+ERROR 23000: Duplicate entry '2003-01-01' for key 's'
+select * from t1 order by id;
+id	f	s	e
+1	0	2000-01-01	2010-01-01
+2	0	2003-01-01	2004-01-01
+drop table t1;
+# The error before the row is changed is still ignored.
+create table t1 (id int, f int, s date, e date, period for p(s, e), unique(f))
+engine=innodb;
+insert into t1 values (1, 0, '2000-01-01', '2010-01-01'),
+(2, 1, '2020-01-01', '2021-01-01'),
+(3, 5, '2000-01-01', '2010-01-01');
+update ignore t1 for portion of p from '2005-01-01' to '2020-01-01'
+  set f= f + 1;
+select * from t1 order by id, s;
+id	f	s	e
+1	0	2000-01-01	2010-01-01
+2	1	2020-01-01	2021-01-01
+3	5	2000-01-01	2005-01-01
+3	6	2005-01-01	2010-01-01
+drop table t1;
+# Non-transactional engine keeps the changes done before the error.
+create table t1 (id int primary key, f int, s date, e date, period for p(s, e))
+engine=myisam;
+insert into t1 values (1, 0, '2000-01-01', '2010-01-01');
+update ignore t1 for portion of p from '2002-01-01' to '2003-01-01' set f= 1;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+select * from t1;
+id	f	s	e
+1	1	2002-01-01	2003-01-01
+drop table t1;
 # End of 10.11 tests

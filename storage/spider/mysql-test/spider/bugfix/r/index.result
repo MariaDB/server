@@ -60,6 +60,46 @@ select a, b from ts where a > 0 and b = 'g' order by a;
 a	b
 2	g
 drop table ts, auto_test_local.t;
+#
+# MDEV-40735 UPDATE/DELETE IGNORE ... FOR PORTION OF silently drops the
+#            part of the row outside the portion
+#
+create table auto_test_local.t (id int primary key, f int, s date, e date,
+period for p(s, e));
+create table ts (id int primary key, f int, s date, e date, period for p(s, e))
+engine=spider comment='wrapper "mysql", srv "s_1", table "t"';
+insert into ts values (1, 0, '2000-01-01', '2010-01-01');
+update ignore ts for portion of p from '2002-01-01' to '2003-01-01' set f= 1;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+select * from ts;
+id	f	s	e
+1	1	2002-01-01	2003-01-01
+delete from ts;
+insert into ts values (1, 0, '2000-01-01', '2010-01-01');
+delete ignore from ts for portion of p from '2002-01-01' to '2003-01-01';
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+select * from ts;
+id	f	s	e
+1	0	2000-01-01	2002-01-01
+drop table ts, auto_test_local.t;
+# The row that the remote server does not update gets no parts: the
+# statement fails with the error of the remote server.
+create table auto_test_local.t (id int, f int, s date, e date,
+period for p(s, e), primary key (id, s),
+unique (f, s));
+create table ts (id int, f int, s date, e date, period for p(s, e),
+primary key (id, s), unique (f, s))
+engine=spider comment='wrapper "mysql", srv "s_1", table "t"';
+insert into ts values (1, 0, '2000-01-01', '2010-01-01'),
+(2, 1, '2000-01-01', '2001-01-01');
+update ignore ts for portion of p from '2000-01-01' to '2003-01-01'
+  set f= 1 where id = 1;
+ERROR 23000: Duplicate entry '1-2000-01-01' for key 'f'
+select * from ts order by id, s;
+id	f	s	e
+1	0	2000-01-01	2010-01-01
+2	1	2000-01-01	2001-01-01
+drop table ts, auto_test_local.t;
 drop database auto_test_local;
 for master_1
 for child2

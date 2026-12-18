@@ -4421,6 +4421,24 @@ void dict_sys_t::resize() noexcept
   unlock();
 }
 
+void dict_sys_t::set_autohist(dict_table_t *table) noexcept
+{
+  ut_ad(locked());
+  while (!autohist_transactions.empty() &&
+         purge_sys.is_purgeable(*autohist_transactions.begin()))
+    autohist_transactions.erase(autohist_transactions.begin());
+  ut_ad(!table->is_temporary());
+  dict_index_t *index= dict_table_get_first_index(table);
+  const trx_id_t id= index->trx_id;
+  ut_ad(id);
+  autohist_transactions.insert(id);
+  for (; index; index= dict_table_get_next_index(index))
+  {
+    ut_ad(index->trx_id == id);
+    index->trx_id= 0;
+  }
+}
+
 /** Close the data dictionary cache on shutdown. */
 void dict_sys_t::close() noexcept
 {
@@ -4443,6 +4461,8 @@ void dict_sys_t::close() noexcept
 
   /* No temporary tables should exist at this point. */
   temp_id_hash.free();
+
+  autohist_transactions.clear();
 
   unlock();
   latch.destroy();

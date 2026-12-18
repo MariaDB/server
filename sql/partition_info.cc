@@ -940,6 +940,8 @@ bool vers_create_partitions(THD *thd, TABLE_LIST* tl, uint num_parts)
     create_info.db_type= table->s->db_type();
     create_info.options|= HA_VERSIONED_TABLE;
     DBUG_ASSERT(create_info.db_type);
+    /* Keep the row format of the table, like mysql_alter_table() does. */
+    create_info.row_type= table->s->row_type;
 
     create_info.vers_info.set_start(table->s->vers_start_field()->field_name);
     create_info.vers_info.set_end(table->s->vers_end_field()->field_name);

@@ -1,4 +1,5 @@
 --source include/have_partition.inc
+--source include/have_sequence.inc
 
 # Test both myisam and innodb
 --source suite/period/engines.inc
@@ -531,3 +532,176 @@ insert cars(price, s, e) values (1000, '2018-01-01', '2020-01-01');
 delete from cars for portion of p from '2019-12-10' to '2019-12-20';
 
 drop table cars;
+
+--echo #
+--echo # MDEV-42835 Partitioning changes the result of an INSERT: a WITHOUT
+--echo #            OVERLAPS key accepts a period that overlaps a row with the
+--echo #            same key value
+--echo #
+create table t1 (a int, s date, e date, period for p(s, e),
+                 unique (a, p without overlaps))
+partition by hash (a) partitions 2;
+insert into t1 values (1, '2020-01-01', '2020-12-31'),
+                      (2, '2020-01-01', '2020-12-31');
+--error ER_DUP_ENTRY
+insert into t1 values (1, '2020-06-01', '2020-07-01');
+insert ignore into t1 values (1, '2020-06-01', '2020-07-01');
+--sorted_result
+select * from t1;
+drop table t1;
+
+create table t1 (a int, s date, e date, period for p(s, e),
+                 primary key (a, p without overlaps))
+partition by key (a) partitions 3;
+insert into t1 select seq, '2020-01-01', '2020-12-31' from seq_1_to_20;
+--disable_warnings
+insert ignore into t1 select seq, '2020-06-01', '2020-07-01' from seq_1_to_20;
+--enable_warnings
+select count(*) from t1;
+drop table t1;
+
+--echo # UPDATE, the next row in the partition has another key value.
+create table t1 (a int, s date, e date, period for p(s, e),
+                 unique (a, p without overlaps))
+partition by range columns (s) (
+  partition p0 values less than ('2021-01-01'),
+  partition p1 values less than (maxvalue));
+insert into t1 values (1, '2020-01-01', '2020-06-01'),
+                      (2, '2020-01-01', '2020-06-01'),
+                      (1, '2021-02-01', '2021-12-01');
+# WHERE on the partitioning column would prune the partitions, that is
+# another bug: MDEV-41578.
+--error ER_DUP_ENTRY
+update t1 set e= '2021-06-01' where a = 1 and e = '2020-06-01';
+--sorted_result
+select * from t1;
+drop table t1;
+
+--echo # Only the partition of the new row is read when the table is
+--echo # partitioned by the columns of the key before the period.
+create table t1 (a int, s date, e date, period for p(s, e),
+                 unique (a, p without overlaps))
+partition by hash (a) partitions 4;
+insert into t1 values (1, '2020-01-01', '2020-12-31'),
+                      (2, '2020-01-01', '2020-12-31'),
+                      (3, '2020-01-01', '2020-12-31'),
+                      (4, '2020-01-01', '2020-12-31');
+flush status;
+insert into t1 values (1, '2021-01-01', '2021-12-31');
+show status like 'Handler_read_key';
+--error ER_DUP_ENTRY
+insert into t1 values (1, '2020-06-01', '2020-07-01');
+drop table t1;
+
+--echo # All partitions are read when it is partitioned by another column.
+create table t1 (a int, s date, e date, period for p(s, e),
+                 unique (a, p without overlaps))
+partition by range columns (s) (
+  partition p0 values less than ('2021-01-01'),
+  partition p1 values less than ('2022-01-01'),
+  partition p2 values less than ('2023-01-01'),
+  partition p3 values less than (maxvalue));
+insert into t1 values (1, '2020-01-01', '2020-12-31'),
+                      (1, '2021-01-01', '2021-12-31'),
+                      (1, '2022-01-01', '2022-12-31'),
+                      (1, '2023-01-01', '2023-12-31');
+flush status;
+insert into t1 values (1, '2024-01-01', '2024-12-31');
+show status like 'Handler_read_key';
+drop table t1;
+
+--echo # UPDATE goes on with the next partitions after the check of the row.
+create table t1 (a int, f int, s date, e date, period for p(s, e),
+                 unique (a, p without overlaps))
+partition by hash (a) partitions 4;
+insert into t1 values (1, 0, '2020-01-01', '2020-12-31'),
+                      (2, 0, '2020-01-01', '2020-12-31'),
+                      (3, 0, '2020-01-01', '2020-12-31'),
+                      (4, 0, '2020-01-01', '2020-12-31'),
+                      (4, 0, '2021-01-01', '2021-12-31');
+update t1 set s= s + interval 1 day;
+select * from t1 order by a, s;
+update t1 for portion of p from '2020-03-01' to '2020-04-01' set f= 1;
+select * from t1 order by a, s;
+delete from t1 for portion of p from '2020-06-01' to '2020-07-01';
+select * from t1 order by a, s;
+--error ER_DUP_ENTRY
+update t1 set e= e + interval 6 month;
+select count(*) from t1;
+drop table t1;
+
+--echo # All subpartitions are read when the subpartitioning column is the
+--echo # period column.
+create table t1 (a int, s date, e date, period for p(s, e),
+                 unique (a, p without overlaps))
+partition by range (a) subpartition by hash (to_days(s)) subpartitions 4
+(partition p0 values less than (10), partition p1 values less than (maxvalue));
+insert into t1 values (1, '2020-01-01', '2020-12-31'),
+                      (20, '2020-01-01', '2020-12-31');
+--error ER_DUP_ENTRY
+insert into t1 values (1, '2020-06-01', '2020-07-01');
+--error ER_DUP_ENTRY
+insert into t1 values (1, '2020-06-02', '2020-07-01');
+--error ER_DUP_ENTRY
+insert into t1 values (1, '2020-06-03', '2020-07-01');
+--error ER_DUP_ENTRY
+insert into t1 values (1, '2020-06-04', '2020-07-01');
+insert into t1 values (20, '2021-01-01', '2021-12-31');
+--error ER_DUP_ENTRY
+update t1 set s= '2020-06-01' where e = '2021-12-31';
+select * from t1 order by a, s;
+drop table t1;
+
+--echo # The row of another key value in the first partition does not hide the
+--echo # overlap in the next one.
+create table t1 (a int, s date, e date, period for p(s, e),
+                 unique (a, p without overlaps))
+partition by range columns (s) (
+  partition p0 values less than ('2021-01-01'),
+  partition p1 values less than (maxvalue));
+insert into t1 values (2, '2020-01-01', '2020-12-31'),
+                      (1, '2021-01-01', '2021-12-31');
+--error ER_DUP_ENTRY
+insert into t1 values (1, '2021-06-01', '2021-07-01');
+select * from t1 order by a, s;
+drop table t1;
+
+--echo # The row that does not match the partitions of the statement, or has
+--echo # no partition.
+create table t1 (a int, s date, e date, period for p(s, e),
+                 unique (a, p without overlaps))
+partition by hash (a) partitions 2;
+insert into t1 values (1, '2020-01-01', '2020-12-31');
+--error ER_ROW_DOES_NOT_MATCH_GIVEN_PARTITION_SET
+insert into t1 partition (p0) values (1, '2020-06-01', '2020-07-01');
+insert into t1 partition (p1) values (1, '2021-01-01', '2021-12-31');
+--error ER_DUP_ENTRY
+insert into t1 partition (p1) values (1, '2021-06-01', '2021-07-01');
+select * from t1 order by a, s;
+drop table t1;
+create table t1 (a int, s date, e date, period for p(s, e),
+                 unique (a, p without overlaps))
+partition by list (a) (partition p0 values in (1), partition p1 values in (2));
+insert into t1 values (1, '2020-01-01', '2020-12-31');
+--error ER_NO_PARTITION_FOR_GIVEN_VALUE
+insert into t1 values (3, '2020-01-01', '2020-12-31');
+--error ER_NO_PARTITION_FOR_GIVEN_VALUE
+update t1 set a= 3;
+select * from t1;
+drop table t1;
+
+--echo # UPDATE moves the row into another partition: the partition of the new
+--echo # row is checked.
+create table t1 (a int, f int, s date, e date, period for p(s, e),
+                 unique (a, p without overlaps))
+partition by hash (a) partitions 2;
+insert into t1 values (1, 1, '2020-01-01', '2020-12-31'),
+                      (2, 2, '2020-01-01', '2020-12-31'),
+                      (3, 3, '2021-01-01', '2021-12-31');
+--error ER_DUP_ENTRY
+update t1 set a= 2 where f = 1;
+update t1 set a= 2 where f = 3;
+select * from t1 order by f;
+drop table t1;
+
+--echo # End of 10.11 tests

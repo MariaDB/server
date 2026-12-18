@@ -451,4 +451,99 @@ id	b	gs	s	e
 1	xx	Sxx	2020-01-01	2020-03-01
 1	xx	Sxx	2020-06-01	2020-12-31
 drop table t1;
+#
+# MDEV-40735 UPDATE/DELETE IGNORE ... FOR PORTION OF silently drops the
+#            part of the row outside the portion
+#
+create table t1 (id int primary key, s date, e date, period for p(s, e))
+engine=innodb;
+insert into t1 values (1, '2000-01-01', '2010-01-01');
+delete from t1 for portion of p from '2002-01-01' to '2003-01-01';
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+delete ignore from t1 for portion of p from '2002-01-01' to '2003-01-01';
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+select * from t1;
+id	s	e
+1	2000-01-01	2010-01-01
+# DELETE and INSERT instead of UPDATE
+create trigger tr before insert on t1 for each row set @a= 1;
+delete ignore from t1 for portion of p from '2002-01-01' to '2003-01-01';
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+select * from t1;
+id	s	e
+1	2000-01-01	2010-01-01
+drop table t1;
+# The error before the row is changed is still ignored.
+create table t1 (id int, s date, e date, period for p(s, e), unique(e))
+engine=innodb;
+create table t2 (e date, foreign key (e) references t1 (e)) engine=innodb;
+insert into t1 values (1, '2000-01-01', '2010-01-01'),
+(2, '2000-01-01', '2011-01-01');
+insert into t2 values ('2010-01-01');
+delete ignore from t1 for portion of p from '2005-01-01' to '2012-01-01';
+Warnings:
+Warning	1451	Cannot delete or update a parent row: a foreign key constraint fails (`test`.`t2`, CONSTRAINT `t2_ibfk_1` FOREIGN KEY (`e`) REFERENCES `t1` (`e`))
+select * from t1 order by id;
+id	s	e
+1	2000-01-01	2010-01-01
+2	2000-01-01	2005-01-01
+# DELETE and INSERT instead of UPDATE
+create trigger tr before insert on t1 for each row set @a= 1;
+delete ignore from t1 for portion of p from '2004-01-01' to '2012-01-01';
+Warnings:
+Warning	1451	Cannot delete or update a parent row: a foreign key constraint fails (`test`.`t2`, CONSTRAINT `t2_ibfk_1` FOREIGN KEY (`e`) REFERENCES `t1` (`e`))
+select * from t1 order by id;
+id	s	e
+1	2000-01-01	2010-01-01
+2	2000-01-01	2004-01-01
+drop table t2, t1;
+# The error shows the key value of the row that failed.
+create table t1 (id int, s date, e date, period for p(s, e), unique(e))
+engine=innodb;
+insert into t1 values (1, '2000-01-01', '2010-01-01'),
+(2, '1990-01-01', '2005-01-01');
+delete from t1 for portion of p from '2005-01-01' to '2012-01-01';
+ERROR 23000: Duplicate entry '2005-01-01' for key 'e'
+delete ignore from t1 for portion of p from '2005-01-01' to '2012-01-01';
+Warnings:
+Warning	1062	Duplicate entry '2005-01-01' for key 'e'
+select * from t1 order by id;
+id	s	e
+1	2000-01-01	2010-01-01
+2	1990-01-01	2005-01-01
+drop table t1;
+create table t1 (id int, s date, e date, period for p(s, e), unique(s))
+engine=innodb;
+insert into t1 values (1, '2000-01-01', '2010-01-01'),
+(2, '2003-01-01', '2004-01-01');
+delete ignore from t1 for portion of p from '2002-01-01' to '2003-01-01';
+ERROR 23000: Duplicate entry '2003-01-01' for key 's'
+select * from t1 order by id;
+id	s	e
+1	2000-01-01	2010-01-01
+2	2003-01-01	2004-01-01
+drop table t1;
+# Non-transactional engine keeps the changes done before the error
+# and writes the statement into binary log.
+create table t1 (id int primary key, s date, e date, period for p(s, e))
+engine=myisam;
+insert into t1 values (1, '2000-01-01', '2010-01-01');
+set binlog_format= statement;
+delete from t1 for portion of p from '2002-01-01' to '2003-01-01';
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+delete ignore from t1 for portion of p from '2000-06-01' to '2001-01-01';
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; delete from t1 for portion of p from '2002-01-01' to '2003-01-01'
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; delete ignore from t1 for portion of p from '2000-06-01' to '2001-01-01'
+master-bin.000001	#	Query	#	#	COMMIT
+set binlog_format= default;
+select * from t1;
+id	s	e
+1	2000-01-01	2000-06-01
+drop table t1;
 # End of 10.11 tests

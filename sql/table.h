@@ -1810,6 +1810,7 @@ public:
   void restore_blob_values(String *blob_storage, bool with_stored= false);
   void remember_all_blob_values(String *blob_storage);
   void restore_all_blob_values(String *blob_storage);
+  void free_all_blob_values(String *blob_storage);
   void free_blob_values(String *blob_storage, bool with_stored);
 
   uint actual_n_key_parts(KEY *keyinfo);
@@ -1943,7 +1944,14 @@ public:
 
   int update_generated_fields();
   void period_prepare_autoinc();
+  /*
+    Insert the copy of record[0] with dst set from src. On error record[0]
+    keeps that new row, for the error message, and the blob values of the
+    rows saved before the call are freed: record[1] and the row that the
+    caller saved must not be read or restored after the error.
+  */
   int period_make_insert(Item *src, Field *dst);
+  /* Insert the parts of record[0] outside the portion, see above for error. */
   int insert_portion_of_time(THD *thd, const vers_select_conds_t &period_conds,
                              ha_rows *rows_inserted);
   bool vers_check_update(List<Item> &items);
