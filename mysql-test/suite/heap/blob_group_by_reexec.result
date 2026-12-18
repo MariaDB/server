@@ -1,0 +1,95 @@
+#
+# MDEV-42930 heap-use-after-free in free_tmp_table() on 2nd PS
+# execution after setting tmp_memory_table_size=0
+#
+# GROUP BY on a TEXT column, re-executed by a prepared statement or a
+# stored procedure. The first execution groups in a MEMORY tmp table,
+# which builds a key field for the GROUP BY column. The second
+# execution groups in an Aria tmp table with a unique constraint,
+# which builds no key field. Created_tmp_disk_tables shows which
+# engine each execution used.
+#
+CREATE TABLE t1 (c TEXT) ENGINE=InnoDB;
+# Prepared statement, empty table
+PREPARE s FROM 'SELECT c FROM t1 GROUP BY c';
+FLUSH STATUS;
+EXECUTE s;
+c
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+Variable_name	Value
+Created_tmp_disk_tables	0
+SET SESSION tmp_memory_table_size=0;
+EXECUTE s;
+c
+SET SESSION tmp_memory_table_size=DEFAULT;
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+Variable_name	Value
+Created_tmp_disk_tables	1
+EXECUTE s;
+c
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+Variable_name	Value
+Created_tmp_disk_tables	1
+DEALLOCATE PREPARE s;
+INSERT INTO t1 SELECT CONCAT('v', seq MOD 3) FROM seq_1_to_10;
+# Prepared statement, non-empty table
+PREPARE s FROM 'SELECT c, COUNT(*) FROM t1 GROUP BY c';
+FLUSH STATUS;
+EXECUTE s;
+c	COUNT(*)
+v0	3
+v1	4
+v2	3
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+Variable_name	Value
+Created_tmp_disk_tables	0
+SET SESSION tmp_memory_table_size=0;
+EXECUTE s;
+c	COUNT(*)
+v0	3
+v1	4
+v2	3
+SET SESSION tmp_memory_table_size=DEFAULT;
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+Variable_name	Value
+Created_tmp_disk_tables	1
+EXECUTE s;
+c	COUNT(*)
+v0	3
+v1	4
+v2	3
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+Variable_name	Value
+Created_tmp_disk_tables	1
+DEALLOCATE PREPARE s;
+# Stored procedure
+CREATE PROCEDURE p1() SELECT c, COUNT(*) FROM t1 GROUP BY c;
+FLUSH STATUS;
+CALL p1();
+c	COUNT(*)
+v0	3
+v1	4
+v2	3
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+Variable_name	Value
+Created_tmp_disk_tables	0
+SET SESSION tmp_memory_table_size=0;
+CALL p1();
+c	COUNT(*)
+v0	3
+v1	4
+v2	3
+SET SESSION tmp_memory_table_size=DEFAULT;
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+Variable_name	Value
+Created_tmp_disk_tables	1
+CALL p1();
+c	COUNT(*)
+v0	3
+v1	4
+v2	3
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+Variable_name	Value
+Created_tmp_disk_tables	1
+DROP PROCEDURE p1;
+DROP TABLE t1;

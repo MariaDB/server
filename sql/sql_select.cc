@@ -24792,10 +24792,18 @@ free_tmp_table(THD *thd, TABLE *entry)
     by finalize() for GROUP BY tables.  Callers that pass a non-NULL
     group to create_tmp_table must heap-allocate the ORDER (e.g. via
     alloc_root) so table->group remains valid until free_tmp_table.
+    The key field is allocated on the table's own mem_root, which is
+    freed below, while the ORDER list can outlive the table (it is
+    re-used by every execution of a prepared statement or stored
+    routine).  Reset group->field so that no later reader of the list
+    can reach the freed field.
   */
   for (ORDER *group= entry->group ; group ; group= group->next)
+  {
     if (group->field)
       group->field->free();
+    group->field= NULL;
+  }
 
   if (entry->temp_pool_slot != MY_BIT_NONE)
     temp_pool_clear_bit(entry->temp_pool_slot);
