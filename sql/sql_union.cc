@@ -891,6 +891,7 @@ bool select_unit_ext::send_eof()
       if (dup_cnt == 1)
         continue;
 
+      store_record(table, record[1]);
       duplicate_cnt->store((longlong)1, 0);
       if (additional_cnt)
         additional_cnt->store((longlong)0, 0);

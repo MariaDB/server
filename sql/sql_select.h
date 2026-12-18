@@ -3042,10 +3042,8 @@ public:
 
   The row whose update did not fit into the HEAP table is written from
   record[0], which holds its new image, instead of being read from the
-  table. Blob values of record[0] that were read from the HEAP table can
-  point into the handler's shared blob reassembly buffer
-  (@see hp_read_blobs()), which reading the other rows overwrites, so they
-  are first given memory of their own.
+  table. Its blob values already have memory of their own
+  (@see create_internal_tmp_table_from_heap()).
 
   That row is written in its own place in the sequence, and not from
   write_pending_row() after the bulk insert as the default copier writes
@@ -3063,15 +3061,9 @@ public:
   Window_rowid_remapper(SORT_INFO *sort_arg, const uchar *pending_ref_arg,
                         uint ref_length_arg)
     : sort(sort_arg), pending_ref(pending_ref_arg),
-      ref_length(ref_length_arg), new_ref_length(0), rows(0),
-      pending_blob_buf(NULL)
+      ref_length(ref_length_arg), new_ref_length(0), rows(0)
   {
     bzero(new_pending_ref_buf, sizeof(new_pending_ref_buf));
-  }
-
-  ~Window_rowid_remapper()
-  {
-    my_free(pending_blob_buf);
   }
 
   int copy_rows(TABLE *from, TABLE *to) override;
@@ -3080,15 +3072,11 @@ public:
   const uchar *new_pending_ref() const { return new_pending_ref_buf; }
 
 private:
-  int materialize_pending_blobs(TABLE *from);
-
   SORT_INFO *sort;
   const uchar *pending_ref;
   uint ref_length;                              // Ref_length from heap table
   uint new_ref_length;                          // Ref_length for Aria table
   ha_rows rows;
-  /* Owned copies of the pending row's blob values */
-  uchar *pending_blob_buf;
   uchar new_pending_ref_buf[TMP_TABLE_MAX_REF_LENGTH];
 };
 

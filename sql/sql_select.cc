@@ -24345,44 +24345,41 @@ int Tmp_table_default_copier::write_pending_row(TABLE *from, TABLE *to)
 
 
 /*
-  The pending row is written from record[0], whose blob values can point
-  into the HEAP handler's shared reassembly buffer. Reading the other rows
-  of the table overwrites that buffer, so copy the values into memory that
-  stays valid until the pending row has been written.
+  Give the blob values of the pending record[0] of a HEAP table that is
+  about to be converted memory of their own, on the MEM_ROOT of the table.
+
+  The pending row can have been read from the HEAP table itself, and its
+  blob values then point into memory of that table: into its blocks, or
+  into the handler's blob reassembly buffer (@see hp_read_blobs()). The
+  conversion overwrites that buffer by reading the other rows, and frees
+  all of that memory when it closes the HEAP table, while the caller can
+  go on writing the same record[0] into the converted table: EXCEPT ALL and
+  INTERSECT ALL write each row read back from the table once per duplicate
+  (@see select_unit_ext::send_eof()). The copy lives as long as the table
+  does, and a table is converted only once.
+
+  @retval false  copied, or no blob value to copy
+  @retval true   out of memory, the error has been reported
 */
 
-int Window_rowid_remapper::materialize_pending_blobs(TABLE *from)
+static bool copy_pending_blobs(TABLE *table)
 {
-  size_t total= 0;
-  uchar *pos;
-  uint *bf_end= from->s->blob_field + from->s->blob_fields;
-  DBUG_ENTER("Window_rowid_remapper::materialize_pending_blobs");
+  uint *bf_end= table->s->blob_field + table->s->blob_fields;
+  DBUG_ENTER("copy_pending_blobs");
 
-  for (uint *bf= from->s->blob_field; bf < bf_end; bf++)
+  for (uint *bf= table->s->blob_field; bf < bf_end; bf++)
   {
-    Field_blob *fb= (Field_blob*) from->field[*bf];
-    if (!fb->is_null())
-      total+= fb->get_length();
-  }
-  if (!total)
-    DBUG_RETURN(0);
-
-  if (!(pending_blob_buf= (uchar*) my_malloc(PSI_INSTRUMENT_ME, total,
-                                             MYF(MY_WME))))
-    DBUG_RETURN(-1);                            // The error is reported
-
-  pos= pending_blob_buf;
-  for (uint *bf= from->s->blob_field; bf < bf_end; bf++)
-  {
-    Field_blob *fb= (Field_blob*) from->field[*bf];
+    Field_blob *fb= (Field_blob*) table->field[*bf];
     uint32 length;
+    uchar *copy;
     if (fb->is_null() || !(length= fb->get_length()))
       continue;
-    memcpy(pos, fb->get_ptr(), length);
-    fb->set_ptr(length, pos);
-    pos+= length;
+    if (!(copy= (uchar*) memdup_root(&table->mem_root, fb->get_ptr(),
+                                     length)))
+      DBUG_RETURN(true);                        // The error is reported
+    fb->set_ptr(length, copy);
   }
-  DBUG_RETURN(0);
+  DBUG_RETURN(false);
 }
 
 
@@ -24418,9 +24415,6 @@ int Window_rowid_remapper::copy_rows(TABLE *from, TABLE *to)
     DBUG_ASSERT(0);
     DBUG_RETURN(HA_ERR_RECORD_FILE_FULL);
   }
-
-  if (materialize_pending_blobs(from))
-    DBUG_RETURN(-1);                            // The error is reported
 
   if (in_file)
   {
@@ -24592,7 +24586,11 @@ err:
     constraint of the table, so they need no checking.  The pending row
     does not, so it is written afterwards, by
     Tmp_table_row_copier::write_pending_row(), once the bulk insert has
-    ended and the indexes are back in place.
+    ended and the indexes are back in place.  Before anything is read
+    from the HEAP table, the blob values of the pending row are copied to
+    the MEM_ROOT of the table (@see copy_pending_blobs()), so that they
+    stay valid while the other rows are read, and after the HEAP table is
+    gone.
 
   DESCRIPTION
     Creates a new internal temporary table using the on-disk tmp engine
@@ -24636,6 +24634,9 @@ create_internal_tmp_table_from_heap(THD *thd, TABLE *table,
     table->file->print_error(error, MYF(ME_FATAL));
     DBUG_RETURN(1);
   }
+  /* Before new_table takes over the MEM_ROOT that the copy is made on */
+  if (copy_pending_blobs(table))
+    DBUG_RETURN(1);
   new_table= *table;
   share= *table->s;
   new_table.s= &share;
@@ -27289,13 +27290,10 @@ end:
   HA_ERR_RECORD_FILE_FULL, then re-locate the duplicate row and retry the
   update.
 
-  After conversion the HEAP blocks are freed, so any blob pointers in
-  record[0] that referenced HEAP memory become dangling.  We re-derive
-  record[0] by reading the pre-update row from Aria (ha_rnd_pos into
-  record[1], restore_record, update_tmptable_sum_func) before retrying.
-  update_field() is stateless (reads result_field + args[0], writes
-  result_field) so re-running it on the pre-update values is safe and
-  produces the correct post-update result.
+  record[0] still holds the updated row: its blob values were given memory
+  of their own before the HEAP table was freed
+  (@see create_internal_tmp_table_from_heap()).  record[1] is read again
+  from Aria, because the update needs the old row as it is stored there.
 
   @return 0  success (table converted, update applied, index re-opened)
   @return -1 error (already printed)
@@ -27321,12 +27319,8 @@ convert_heap_to_aria_update(JOIN *join, JOIN_TAB *join_tab,
   error= table->file->ha_rnd_pos(table->record[1],
                                    table->file->dup_ref);
   if (likely(!error))
-  {
-    restore_record(table, record[1]);
-    update_tmptable_sum_func(join->sum_funcs, table);
     error= table->file->ha_update_tmp_row(table->record[1],
                                            table->record[0]);
-  }
   if (unlikely(error) ||
       unlikely((error= table->file->ha_rnd_end())) ||
       unlikely((error= table->file->ha_index_init(0, 0))))
