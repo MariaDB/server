@@ -1,0 +1,15 @@
+--source include/windows.inc
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-42549 Windows: autosized thread_pool_max_threads is not applied
+--echo #
+
+--source include/count_sessions.inc
+SELECT GET_LOCK('a', 0);
+--echo # 501 sessions wait for the lock, each needs a thread of the pool
+--exec $MYSQL_TEST --max-connections=600 < $MYSQL_TEST_DIR/main/mdev-42549.inc 2>&1
+SELECT RELEASE_LOCK('a');
+--source include/wait_until_count_sessions.inc
+
+--echo # End of 10.11 tests
