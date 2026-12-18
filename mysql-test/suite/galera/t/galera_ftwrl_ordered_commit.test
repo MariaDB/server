@@ -1,0 +1,72 @@
+#
+# A local commit that the provider orders must not take MDL_BACKUP_COMMIT.
+# FTWRL holds MDL_BACKUP_FTWRL1, and an applier waits for it. A local
+# commit replicates after the applier, so it waits in the provider order
+# for the applier. FTWRL fails with ER_LOCK_WAIT_TIMEOUT if
+# MDL_BACKUP_FTWRL2 waits for the local commit.
+#
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_debug_sync.inc
+
+--echo #
+--echo # MDEV-42510 Galera: mariabackup and SST copy corrupt Aria tables
+--echo #
+
+--connection node_1
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=InnoDB;
+SET SESSION wsrep_sync_wait= 0;
+
+# The DML backup lock is released at the end of the statement.
+--connect (node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_sync_wait= 0;
+BEGIN;
+INSERT INTO t1 VALUES (1);
+
+# FTWRL stops after MDL_BACKUP_FTWRL1, before MDL_BACKUP_FTWRL2.
+--connect (node_1b, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_sync_wait= 0;
+SET SESSION lock_wait_timeout= 10;
+SET DEBUG_SYNC= 'after_purge_tables SIGNAL ftwrl1_taken WAIT_FOR ftwrl1_continue';
+--send FLUSH TABLES WITH READ LOCK
+--connection node_1
+SET DEBUG_SYNC= 'now WAIT_FOR ftwrl1_taken';
+
+--connection node_2
+INSERT INTO t2 VALUES (1);
+--connection node_1
+--let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE USER = 'system user' AND STATE = 'Waiting for backup lock'
+--source include/wait_condition.inc
+
+# The local commit is ordered after the applier.
+--let $replicated= `SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_replicated'`
+--connection node_1a
+--send COMMIT
+--connection node_1
+--let $wait_condition= SELECT VARIABLE_VALUE > $replicated FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_replicated'
+--source include/wait_condition.inc
+
+SET DEBUG_SYNC= 'now SIGNAL ftwrl1_continue';
+
+--connection node_1b
+--reap
+UNLOCK TABLES;
+--connection node_1a
+--reap
+
+--connection node_1
+SET DEBUG_SYNC= 'RESET';
+--let $wait_condition= SELECT VARIABLE_VALUE = 'Synced' FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_state_comment'
+--source include/wait_condition.inc
+SELECT COUNT(*) FROM t1;
+SELECT COUNT(*) FROM t2;
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 1 FROM t1
+--source include/wait_condition.inc
+DROP TABLE t1, t2;
+
+--disconnect node_1a
+--disconnect node_1b
+
+--echo # End of 10.11 tests

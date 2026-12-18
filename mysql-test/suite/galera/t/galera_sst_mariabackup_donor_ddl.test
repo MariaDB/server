@@ -1,0 +1,89 @@
+#
+# A mariabackup SST donor does not pause the provider at BACKUP STAGE
+# BLOCK_DDL or BLOCK_COMMIT, so a local ALTER TABLE on the donor must wait
+# for the backup lock. An ALTER TABLE that is not blocked at BLOCK_COMMIT
+# fails an assertion in backup_log_ddl() in a debug build.
+#
+# An ALTER TABLE that waits for the backup lock holds the provider order,
+# so each ALTER TABLE runs in its own SST. Node 2 requests SST from node
+# 1, and the donor's mariabackup is held after the stage. The test prints
+# a line that starts with "BUG:" if the ALTER TABLE ends while the stage
+# is held.
+#
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_debug_sync.inc
+--source include/have_mariabackup.inc
+
+--echo #
+--echo # MDEV-42510 Galera: mariabackup and SST copy corrupt Aria tables
+--echo #
+
+--let $node_1= node_1
+--let $node_2= node_2
+--source include/auto_increment_offset_save.inc
+
+--connection node_1
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+
+--connect (node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_sync_wait= 0;
+--let $op_id= `SELECT CONNECTION_ID()`
+--connect (node_1b, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_sync_wait= 0;
+
+--let $sst_i= 1
+while ($sst_i <= 2)
+{
+  --let $sst_stage= BLOCK_DDL
+  if ($sst_i == 2)
+  {
+    --let $sst_stage= BLOCK_COMMIT
+  }
+  --echo # Donor held after $sst_stage: local ALTER TABLE
+  --connection node_2
+  --source include/shutdown_mysqld.inc
+  --remove_file $MYSQLTEST_VARDIR/mysqld.2/data/grastate.dat
+  --connection node_1b
+  --let $wait_condition= SELECT VARIABLE_VALUE = 1 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size'
+  --source include/wait_condition.inc
+  --eval SET GLOBAL debug_dbug= '+d,sst_hold_$sst_stage'
+  --write_line "restart" $_expect_file_name
+  --eval SET DEBUG_SYNC= 'now WAIT_FOR sst_held_$sst_stage'
+  SET GLOBAL debug_dbug= '';
+
+  --connection node_1a
+  --send_eval ALTER TABLE t1 COMMENT '$sst_stage'
+  --connection node_1b
+  --let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = $op_id AND (STATE = 'Waiting for backup lock' OR COMMAND <> 'Query')
+  --source include/wait_condition.inc
+  if (`SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = $op_id AND COMMAND <> 'Query'`)
+  {
+    --echo BUG: $sst_stage local toi_ddl: committed while BACKUP STAGE $sst_stage is held on the SST donor
+  }
+  if (`SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = $op_id AND STATE = 'Waiting for backup lock'`)
+  {
+    --echo $sst_stage local toi_ddl: waits for the backup lock
+  }
+  --eval SET DEBUG_SYNC= 'now SIGNAL sst_continue_$sst_stage'
+  --connection node_1a
+  --reap
+
+  --connection node_2
+  --let $galera_wait_ready_timeout= 300
+  --source include/galera_wait_ready.inc
+  --inc $sst_i
+}
+
+SELECT TABLE_COMMENT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't1';
+
+--disconnect node_1a
+--disconnect node_1b
+--connection node_1
+SET DEBUG_SYNC= 'RESET';
+DROP TABLE t1;
+
+--source include/auto_increment_offset_restore.inc
+--source include/galera_end.inc
+
+--echo # End of 10.11 tests

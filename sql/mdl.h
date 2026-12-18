@@ -260,7 +260,7 @@ enum enum_mdl_type {
 };
 
 
-/** Backup locks */
+/** Backup locks. Galera: see wsrep_backup.h. */
 
 /**
   Block concurrent backup
@@ -721,6 +721,7 @@ public:
 
 #ifdef WITH_WSREP
   void wsrep_report(bool debug) const;
+  void reschedule_waiters();
 #endif /* WITH_WSREP */
   bool has_pending_conflicting_lock() const;
 

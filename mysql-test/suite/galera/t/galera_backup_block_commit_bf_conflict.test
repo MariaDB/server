@@ -1,0 +1,113 @@
+#
+# With wsrep_mode=BF_ABORT_MARIABACKUP, BACKUP STAGE BLOCK_DDL does not
+# pause the provider. A TOI or applier DDL or non-transactional write
+# that waits for the backup lock gets it when BLOCK_COMMIT pauses. The
+# backup does not contain the write, so BLOCK_COMMIT fails after the
+# pause. An applied InnoDB write does not make BLOCK_COMMIT fail.
+#
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-42510 Galera: mariabackup and SST copy corrupt Aria tables
+--echo #
+
+--connection node_1
+CALL mtr.add_suppression("WSREP: BACKUP STAGE BLOCK_COMMIT failed");
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=MyISAM;
+
+--connect (node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_sync_wait= 0;
+--let $op_id= `SELECT CONNECTION_ID()`
+--connect (node_1b, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_sync_wait= 0;
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 2 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'test'
+--source include/wait_condition.inc
+
+# BLOCK_COMMIT desyncs node 1. It resyncs after BACKUP STAGE END.
+--let $synced= SELECT VARIABLE_VALUE = 'Synced' FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_state_comment'
+
+--echo # Applier: InnoDB INSERT during BLOCK_DDL
+--connection node_1
+BACKUP STAGE START;
+BACKUP STAGE FLUSH;
+BACKUP STAGE BLOCK_DDL;
+--connection node_2
+INSERT INTO t1 VALUES (1);
+--connection node_1b
+--let $wait_condition= SELECT COUNT(*) = 1 FROM t1
+--source include/wait_condition.inc
+--connection node_1
+BACKUP STAGE BLOCK_COMMIT;
+BACKUP STAGE END;
+
+--echo # Local TOI: ALTER TABLE during BLOCK_DDL
+--connection node_1b
+--let $wait_condition= $synced
+--source include/wait_condition.inc
+--connection node_1
+BACKUP STAGE START;
+BACKUP STAGE FLUSH;
+BACKUP STAGE BLOCK_DDL;
+--connection node_1a
+--send ALTER TABLE t1 COMMENT 'local'
+--connection node_1b
+--let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = $op_id AND STATE = 'Waiting for backup lock'
+--source include/wait_condition.inc
+--connection node_1
+--error ER_BACKUP_STAGE_FAILED
+BACKUP STAGE BLOCK_COMMIT;
+BACKUP STAGE END;
+--connection node_1a
+--reap
+
+--echo # Applier: ALTER TABLE during BLOCK_DDL
+--connection node_1b
+--let $wait_condition= $synced
+--source include/wait_condition.inc
+--connection node_1
+BACKUP STAGE START;
+BACKUP STAGE FLUSH;
+BACKUP STAGE BLOCK_DDL;
+--connection node_2
+ALTER TABLE t1 COMMENT 'applier';
+--connection node_1b
+--let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE USER = 'system user' AND STATE = 'Waiting for backup lock'
+--source include/wait_condition.inc
+--connection node_1
+--error ER_BACKUP_STAGE_FAILED
+BACKUP STAGE BLOCK_COMMIT;
+BACKUP STAGE END;
+SELECT TABLE_COMMENT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't1';
+
+--echo # Applier: REPLICATE_MYISAM INSERT during BLOCK_DDL
+--connection node_1b
+--let $wait_condition= $synced
+--source include/wait_condition.inc
+--connection node_1
+BACKUP STAGE START;
+BACKUP STAGE FLUSH;
+BACKUP STAGE BLOCK_DDL;
+--connection node_2
+INSERT INTO t2 VALUES (1);
+--connection node_1b
+--let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE USER = 'system user' AND STATE = 'Waiting for backup lock'
+--source include/wait_condition.inc
+--connection node_1
+--error ER_BACKUP_STAGE_FAILED
+BACKUP STAGE BLOCK_COMMIT;
+BACKUP STAGE END;
+SELECT COUNT(*) FROM t2;
+
+--connection node_1b
+--let $wait_condition= $synced
+--source include/wait_condition.inc
+--disconnect node_1a
+--disconnect node_1b
+--connection node_1
+DROP TABLE t1, t2;
+
+--echo # End of 10.11 tests

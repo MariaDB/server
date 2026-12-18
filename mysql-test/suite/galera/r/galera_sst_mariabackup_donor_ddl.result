@@ -1,0 +1,50 @@
+connection node_2;
+connection node_1;
+#
+# MDEV-42510 Galera: mariabackup and SST copy corrupt Aria tables
+#
+connection node_1;
+connection node_2;
+connection node_1;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+connect  node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_sync_wait= 0;
+connect  node_1b, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_sync_wait= 0;
+# Donor held after BLOCK_DDL: local ALTER TABLE
+connection node_2;
+connection node_1b;
+SET GLOBAL debug_dbug= '+d,sst_hold_BLOCK_DDL';
+SET DEBUG_SYNC= 'now WAIT_FOR sst_held_BLOCK_DDL';
+SET GLOBAL debug_dbug= '';
+connection node_1a;
+ALTER TABLE t1 COMMENT 'BLOCK_DDL';
+connection node_1b;
+BLOCK_DDL local toi_ddl: waits for the backup lock
+SET DEBUG_SYNC= 'now SIGNAL sst_continue_BLOCK_DDL';
+connection node_1a;
+connection node_2;
+# Donor held after BLOCK_COMMIT: local ALTER TABLE
+connection node_2;
+connection node_1b;
+SET GLOBAL debug_dbug= '+d,sst_hold_BLOCK_COMMIT';
+SET DEBUG_SYNC= 'now WAIT_FOR sst_held_BLOCK_COMMIT';
+SET GLOBAL debug_dbug= '';
+connection node_1a;
+ALTER TABLE t1 COMMENT 'BLOCK_COMMIT';
+connection node_1b;
+BLOCK_COMMIT local toi_ddl: waits for the backup lock
+SET DEBUG_SYNC= 'now SIGNAL sst_continue_BLOCK_COMMIT';
+connection node_1a;
+connection node_2;
+SELECT TABLE_COMMENT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't1';
+TABLE_COMMENT
+BLOCK_COMMIT
+disconnect node_1a;
+disconnect node_1b;
+connection node_1;
+SET DEBUG_SYNC= 'RESET';
+DROP TABLE t1;
+disconnect node_2;
+disconnect node_1;
+# End of 10.11 tests
