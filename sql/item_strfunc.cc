@@ -1469,8 +1469,15 @@ String *Item_func_sformat::val_str(String *res)
     switch (args[carg]->result_type())
     {
     case INT_RESULT:
-      arg_store.push_back(args[carg]->val_int());
+    {
+      Longlong_hybrid nr= args[carg]->to_longlong_hybrid();
+      Longlong_null snr= nr.val_int_signed();
+      if (snr.is_null())   // unsigned value above LONGLONG_MAX
+        arg_store.push_back((ulonglong) nr.value());
+      else
+        arg_store.push_back(snr.value());
       break;
+    }
     case DECIMAL_RESULT: // TODO
     case REAL_RESULT:
       if (args[carg]->field_type() == MYSQL_TYPE_FLOAT)
