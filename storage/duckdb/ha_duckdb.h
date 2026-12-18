@@ -176,6 +176,13 @@ public:
   THR_LOCK_DATA **store_lock(THD *thd, THR_LOCK_DATA **to,
                              enum thr_lock_type lock_type) override;
 
+  /**
+    Refuse to move a table that takes part in a FOREIGN KEY to another
+    engine: the other engine would create it without the constraint.
+    Reports its own error when it refuses, or when the DuckDB lookup fails.
+  */
+  bool can_switch_engines() override;
+
   enum_alter_inplace_result
   check_if_supported_inplace_alter(TABLE *altered_table,
                                    Alter_inplace_info *ha_alter_info) override;

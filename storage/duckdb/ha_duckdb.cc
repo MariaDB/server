@@ -22,6 +22,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include <my_global.h>
 #include <mysql/plugin.h>
@@ -268,6 +271,32 @@ static int duckdb_register_trx(THD *thd)
   return 0;
 }
 
+/*
+  The tables of a DROP DATABASE that delete_table() could not drop because
+  DuckDB refuses to drop a parent before its child. duckdb_drop_database()
+  drops them once their children are gone. Valid for the statement that made
+  the list (query_id) only.
+*/
+static thread_local struct DeferredDrops
+{
+  THD *thd= nullptr;
+  query_id_t query_id= 0;
+  std::vector<std::pair<std::string, std::string>> tables;
+} deferred_drops;
+
+/*
+  Drop the AUTO_INCREMENT sequence of a table, if any. It must go after the
+  table: while the column default exists the catalog dependency blocks the
+  drop. The name is derived from the table alone, so no lookup is needed and
+  the statement is harmless for tables without AUTO_INCREMENT.
+*/
+static std::string drop_sequence_query(const std::string &db,
+                                       const std::string &table)
+{
+  return "DROP SEQUENCE IF EXISTS " + quote_duckdb_identifier(db) + "." +
+         quote_duckdb_identifier(autoinc_sequence_name(table));
+}
+
 static void duckdb_drop_database(handlerton *hton, char *path)
 {
   THD *thd= current_thd;
@@ -275,12 +304,147 @@ static void duckdb_drop_database(handlerton *hton, char *path)
 
   Databasename db(path);
 
-  std::string query= "DROP SCHEMA IF EXISTS " + quote_duckdb_identifier(db.name);
-
   if (duckdb_register_trx(thd))
     DBUG_VOID_RETURN;
   auto *ctx= get_duckdb_context(thd);
+
+  /*
+    Only the tables that the server asked to drop are dropped: a plain DROP
+    SCHEMA below must not take with it what is not ours, such as the tables
+    of a database whose name differs only in case (DuckDB compares schema
+    names without case), or DuckDB-only tables made by run_in_duckdb().
+  */
+  if (deferred_drops.thd == thd && deferred_drops.query_id == thd->query_id)
+  {
+    std::vector<std::string> pending;
+    for (const auto &t : deferred_drops.tables)
+      if (t.first == db.name)
+        pending.push_back(t.second);
+
+    /*
+      A table can be refused again while a table that references it is still
+      there, and the server visits the tables in an order we do not control.
+      Repeat until a pass drops nothing: every pass drops at least the tables
+      whose children are gone, so a chain of any depth goes in as many passes
+      as it is deep.
+    */
+    std::string last_error;
+    bool progress= true;
+    while (progress && !pending.empty())
+    {
+      progress= false;
+      for (auto it= pending.begin(); it != pending.end();)
+      {
+        auto res= myduck::duckdb_query(
+            ctx->get_connection(),
+            "DROP TABLE IF EXISTS " + quote_duckdb_identifier(db.name) + "." +
+                quote_duckdb_identifier(*it));
+        if (res->HasError())
+        {
+          last_error= res->GetError();
+          ++it;
+          continue;
+        }
+        auto seq= myduck::duckdb_query(ctx->get_connection(),
+                                       drop_sequence_query(db.name, *it));
+        if (seq->HasError())
+          sql_print_warning("DuckDB: DROP SEQUENCE of '%s.%s' failed: %s",
+                            db.name.c_str(), it->c_str(),
+                            seq->GetError().c_str());
+        it= pending.erase(it);
+        progress= true;
+      }
+    }
+    for (const auto &t : pending)
+    {
+      sql_print_warning("DuckDB: DROP TABLE of '%s.%s' failed: %s",
+                        db.name.c_str(), t.c_str(), last_error.c_str());
+      push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                          ER_UNKNOWN_ERROR,
+                          "DuckDB: dropping table '%s.%s' failed, it "
+                          "remains in DuckDB: %s",
+                          db.name.c_str(), t.c_str(), last_error.c_str());
+    }
+  }
+  deferred_drops= {};
+
+  /*
+    DuckDB refuses to drop a schema that still has objects, and that error
+    aborts the transaction: its COMMIT then becomes a silent ROLLBACK that
+    undoes the drops above, while the server has removed the .frm files and
+    reports success. So look first, and drop the schema only when it is
+    empty. What can remain: an object made by run_in_duckdb() (a table,
+    view, sequence, macro or type), a table that could not be dropped, or
+    the tables of a database whose name differs only in case (DuckDB
+    compares schema names without case).
+  */
+  std::string schema_lit= "'";
+  for (char c : db.name)
+  {
+    if (c == '\'')
+      schema_lit+= '\'';
+    schema_lit+= c;
+  }
+  schema_lit+= "'";
+  auto left= myduck::duckdb_query(
+      ctx->get_connection(),
+      "SELECT DISTINCT name FROM ("
+      "SELECT table_name AS name, schema_name, database_name "
+      "FROM duckdb_tables() UNION ALL "
+      "SELECT view_name, schema_name, database_name FROM duckdb_views() "
+      "WHERE NOT internal UNION ALL "
+      "SELECT sequence_name, schema_name, database_name "
+      "FROM duckdb_sequences() UNION ALL "
+      "SELECT function_name, schema_name, database_name "
+      "FROM duckdb_functions() WHERE NOT internal UNION ALL "
+      "SELECT type_name, schema_name, database_name "
+      "FROM duckdb_types() WHERE NOT internal) "
+      "WHERE database_name = current_database() AND "
+      "lower(schema_name)=lower(" + schema_lit + ") ORDER BY name");
+  std::string remaining;
+  size_t remaining_count= 0;
+  if (left->HasError())
+  {
+    sql_print_warning("DuckDB: listing the objects of schema '%s' failed: %s",
+                      db.name.c_str(), left->GetError().c_str());
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR,
+                        "DuckDB: schema '%s' is not dropped, listing its "
+                        "objects failed: %s",
+                        db.name.c_str(), left->GetError().c_str());
+    DBUG_VOID_RETURN;
+  }
+  for (auto chunk= left->Fetch(); chunk && chunk->size(); chunk= left->Fetch())
+  {
+    for (size_t i= 0; i < chunk->size(); i++, remaining_count++)
+    {
+      if (remaining_count < 5)
+        remaining+= (remaining.empty() ? "" : ", ") +
+                    chunk->GetValue(0, i).ToString();
+    }
+  }
+  if (remaining_count)
+  {
+    if (remaining_count > 5)
+      remaining+= ", ...";
+    sql_print_warning("DuckDB: schema '%s' is not dropped, it still has: %s",
+                      db.name.c_str(), remaining.c_str());
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR,
+                        "DuckDB: schema '%s' is not dropped, it still has: %s",
+                        db.name.c_str(), remaining.c_str());
+    DBUG_VOID_RETURN;
+  }
+
+  std::string query= "DROP SCHEMA IF EXISTS " + quote_duckdb_identifier(db.name);
   auto query_result= myduck::duckdb_query(ctx->get_connection(), query);
+  if (query_result->HasError())
+  {
+    /* This hook returns void, so tell the client with a warning. */
+    sql_print_warning("DuckDB: %s failed: %s", query.c_str(),
+                      query_result->GetError().c_str());
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR,
+                        "DuckDB: dropping schema '%s' failed: %s",
+                        db.name.c_str(), query_result->GetError().c_str());
+  }
   DBUG_VOID_RETURN;
 }
 
@@ -487,10 +651,43 @@ static bool calc_pk_difference(const uchar *old_row, const uchar *new_row,
   return false;
 }
 
-static int get_batch_state(THD *thd, bool insert_only,
+static bool table_in_foreign_key(THD *thd, TABLE *table, bool *in_fk);
+
+/*
+  A table that takes part in a FOREIGN KEY is never batched. DuckDB checks the
+  constraint when the row reaches it, and the buffered rows are flushed in
+  table-name order, not in write order, so a child could reach DuckDB before
+  its parent. Its rows go to DuckDB at once, after the rows buffered so far
+  have been flushed. The other tables of the transaction are buffered anew.
+*/
+static int get_batch_state(THD *thd, bool insert_only, TABLE *table,
                            myduck::BatchState *batch_state)
 {
   auto *ctx= get_duckdb_context(thd);
+
+  /*
+    Also when the variable was switched OFF meanwhile: a transaction that
+    started batching keeps its batch state.
+  */
+  const myduck::BatchState cur_state= ctx->get_batch_state();
+  bool in_fk= false;
+  if ((dml_in_batch || cur_state == myduck::BatchState::IN_INSERT_ONLY_BATCH ||
+       cur_state == myduck::BatchState::IN_MIX_BATCH) &&
+      table_in_foreign_key(thd, table, &in_fk))
+    return HA_DUCKDB_DML_ERROR;
+  if (in_fk)
+  {
+    std::string error_msg;
+    if (ctx->flush_appenders(error_msg))
+    {
+      my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR,
+               error_msg.c_str(), "DuckDB");
+      return HA_DUCKDB_APPEND_ERROR;
+    }
+    *batch_state= myduck::BatchState::NOT_IN_BATCH;
+    return 0;
+  }
+
   *batch_state= ctx->get_batch_state();
 
   if (*batch_state == myduck::BatchState::IN_INSERT_ONLY_BATCH &&
@@ -571,7 +768,7 @@ int ha_duckdb::write_row(const uchar *buf)
   }
 
   myduck::BatchState batch_state;
-  ret= get_batch_state(thd, true, &batch_state);
+  ret= get_batch_state(thd, true, table, &batch_state);
   if (ret)
   {
     dbug_tmp_restore_column_map(&table->read_set, org_bitmap);
@@ -770,7 +967,7 @@ int ha_duckdb::update_row(const uchar *old_row, const uchar *new_row)
     DBUG_RETURN(ret);
 
   myduck::BatchState batch_state;
-  ret= get_batch_state(thd, false, &batch_state);
+  ret= get_batch_state(thd, false, table, &batch_state);
   if (ret)
     DBUG_RETURN(ret);
 
@@ -818,7 +1015,7 @@ int ha_duckdb::delete_row(const uchar *)
     DBUG_RETURN(ret);
 
   myduck::BatchState batch_state;
-  ret= get_batch_state(thd, false, &batch_state);
+  ret= get_batch_state(thd, false, table, &batch_state);
   if (ret)
     DBUG_RETURN(ret);
 
@@ -1289,6 +1486,395 @@ ha_rows ha_duckdb::records_in_range(uint, const key_range *, const key_range *,
 
 /* ----- DDL operations ----- */
 
+static std::string duckdb_string_literal(const char *str, size_t length)
+{
+  std::string out= "'";
+  for (size_t i= 0; i < length; i++)
+  {
+    if (str[i] == '\'')
+      out+= '\'';
+    out+= str[i];
+  }
+  return out + "'";
+}
+
+/*
+  SQL expression for lower(<str>). DuckDB keeps the case of names and compares
+  them case-insensitively, so lowering both sides with its lower() makes the
+  comparison independent of the case the user typed.
+*/
+static std::string duckdb_lower_literal(const std::string &str)
+{
+  return "lower(" + duckdb_string_literal(str.data(), str.size()) + ")";
+}
+
+static bool same_name(const std::string &a, const std::string &b)
+{
+  return strcasecmp(a.c_str(), b.c_str()) == 0;
+}
+
+static void report_add_foreign_key_unsupported()
+{
+  my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
+                  "ALTER TABLE ADD FOREIGN KEY operation not supported",
+                  MYF(0));
+}
+
+/* Run a query returning one row of BIGINTs, report an error on failure. */
+static bool duckdb_query_counts(THD *thd, const std::string &query,
+                                std::vector<int64_t> *counts)
+{
+  auto *ctx= get_duckdb_context(thd);
+  auto res= myduck::duckdb_query(ctx->get_connection(), query);
+  if (res->HasError())
+  {
+    push_duckdb_query_error(res->GetError());
+    return true;
+  }
+  auto chunk= res->Fetch();
+  if (!chunk || !chunk->size())
+  {
+    my_printf_error(ER_GET_ERRMSG, "DuckDB: unexpected empty result of '%s'",
+                    MYF(0), query.c_str());
+    return true;
+  }
+  for (size_t i= 0; i < counts->size(); i++)
+    (*counts)[i]= chunk->GetValue(i, 0).GetValue<int64_t>();
+  return false;
+}
+
+/*
+  Count the FOREIGN KEYs in which db.table is the child (as_child) or the
+  referenced parent. A child listed in children_excluded, as a (db, name)
+  pair, does not count: it is dropped earlier in the same DROP TABLE.
+  @return true on error.
+*/
+static bool duckdb_fk_count(THD *thd, const std::string &db,
+                            const std::string &table, bool as_child,
+                            const std::vector<std::pair<std::string,
+                                                        std::string>>
+                                &children_excluded,
+                            int64_t *count)
+{
+  std::string q= "SELECT count(*) FROM duckdb_constraints() WHERE "
+                 "constraint_type='FOREIGN KEY' AND lower(schema_name)=" +
+                 duckdb_lower_literal(db) + " AND " +
+                 (as_child ? "lower(table_name)=" : "lower(referenced_table)=") +
+                 duckdb_lower_literal(table);
+  for (const auto &c : children_excluded)
+    q+= " AND NOT (lower(schema_name)=" + duckdb_lower_literal(c.first) +
+        " AND lower(table_name)=" + duckdb_lower_literal(c.second) + ")";
+  std::vector<int64_t> counts(1);
+  if (duckdb_query_counts(thd, q, &counts))
+    return true;
+  *count= counts[0];
+  return false;
+}
+
+/* See the forward declaration above get_batch_state(). */
+static bool table_in_foreign_key(THD *thd, TABLE *table, bool *in_fk)
+{
+  auto *ctx= get_duckdb_context(thd);
+  const std::string db(table->s->db.str, table->s->db.length);
+  const std::string name(table->s->table_name.str, table->s->table_name.length);
+  std::string key= db + "." + name;
+  for (auto &c : key)
+    c= my_tolower(system_charset_info, c);
+
+  auto &cache= ctx->fk_tables();
+  auto it= cache.find(key);
+  if (it != cache.end())
+  {
+    *in_fk= it->second;
+    return false;
+  }
+
+  std::vector<int64_t> counts(1);
+  if (duckdb_query_counts(
+          thd,
+          "SELECT count(*) FROM duckdb_constraints() WHERE "
+          "constraint_type='FOREIGN KEY' AND lower(schema_name)=" +
+              duckdb_lower_literal(db) + " AND (lower(table_name)=" +
+              duckdb_lower_literal(name) + " OR lower(referenced_table)=" +
+              duckdb_lower_literal(name) + ")",
+          &counts))
+    return true;
+  *in_fk= counts[0] > 0;
+  cache[key]= *in_fk;
+  return false;
+}
+
+/**
+  ALTER TABLE reaches create() for the shadow table of an ALGORITHM=COPY
+  alter, where check_if_supported_inplace_alter() is not consulted.
+
+  - Adding a FOREIGN KEY by ALTER is not supported.
+  - ha_duckdb does not report existing foreign keys to the server, so a COPY
+    alter would rebuild the table without them. Reject it, for a child and
+    for a referenced parent (whose rebuild would fail on the dependency and
+    leave the shadow table behind).
+
+  @return true on error, the error is reported.
+*/
+static bool check_alter_foreign_keys(THD *thd,
+                                     const HA_CREATE_INFO *create_info)
+{
+  if (thd->lex->sql_command == SQLCOM_CREATE_TABLE ||
+      !create_info->alter_info)
+    return false;
+
+  List_iterator<Key> it(create_info->alter_info->key_list);
+  Key *key;
+  while ((key= it++))
+  {
+    if (key->type == Key::FOREIGN_KEY && !key->old)
+    {
+      report_add_foreign_key_unsupported();
+      return true;
+    }
+  }
+
+  TABLE_LIST *src= thd->lex->query_tables;
+  DBUG_ASSERT(src && src->db.str && src->table_name.str);
+  if (!src || !src->db.str || !src->table_name.str)
+  {
+    my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
+                    "DuckDB: cannot find the table being altered to check "
+                    "it for FOREIGN KEYs",
+                    MYF(0));
+    return true;
+  }
+
+  std::vector<int64_t> counts(1);
+  if (duckdb_query_counts(
+          thd,
+          "SELECT count(*) FROM duckdb_constraints() WHERE "
+          "lower(schema_name)=" +
+              duckdb_lower_literal(std::string(src->db.str, src->db.length)) +
+              " AND lower(table_name)=" +
+              duckdb_lower_literal(
+                  std::string(src->table_name.str, src->table_name.length)) +
+              " AND constraint_type='FOREIGN KEY'",
+          &counts))
+    return true;
+  /*
+    duckdb_constraints() lists an FK only under its child table, so a
+    referenced parent is found through referenced_table.
+  */
+  std::vector<int64_t> parent_counts(1);
+  if (duckdb_query_counts(
+          thd,
+          "SELECT count(*) FROM duckdb_constraints() WHERE "
+          "lower(schema_name)=" +
+              duckdb_lower_literal(std::string(src->db.str, src->db.length)) +
+              " AND constraint_type='FOREIGN KEY' AND "
+              "lower(referenced_table)=" +
+              duckdb_lower_literal(
+                  std::string(src->table_name.str, src->table_name.length)),
+          &parent_counts))
+    return true;
+  if (counts[0] > 0 || parent_counts[0] > 0)
+  {
+    my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
+                    "DuckDB: ALTER TABLE of '%s' that takes part in a "
+                    "FOREIGN KEY needs a table rebuild, which would drop "
+                    "the constraint or fail on the dependency",
+                    MYF(0), src->table_name.str);
+    return true;
+  }
+  return false;
+}
+
+/**
+  DuckDB accepts a FOREIGN KEY only if the referenced columns of the parent
+  carry a PRIMARY KEY or UNIQUE constraint, but ha_duckdb creates tables
+  without key constraints. So, before the child is created, add a PRIMARY KEY
+  on the referenced columns of every parent that has no such constraint yet.
+
+  All foreign keys are validated before the first parent is altered, so a
+  statement rejected by these checks does not leave a key behind. Pending
+  batched rows are flushed first, because the catalog queries and the ALTER
+  must see the parent's current data (an ADD PRIMARY KEY checks it). A failure
+  reported by DuckDB itself after the first ALTER can still leave one under
+  autocommit=0, where the statement is not rolled back, unless the error
+  invalidates the DuckDB transaction. @c err_type then receives the type of
+  that error. Messages about the added keys are returned in @c notes, to be
+  pushed by the caller.
+
+  @return true on error, the error is reported.
+*/
+static bool ensure_fk_parent_keys(THD *thd, const HA_CREATE_INFO *create_info,
+                                  const std::string &schema_name,
+                                  const std::string &table_name,
+                                  std::vector<std::string> *notes,
+                                  duckdb::ExceptionType *err_type)
+{
+  if (!create_info->alter_info)
+    return false;
+
+  struct parent_key
+  {
+    std::string db, table, names_plain, names_quoted;
+    std::vector<std::string> sorted_names;
+  };
+  std::vector<parent_key> to_add;
+
+  auto *ctx= get_duckdb_context(thd);
+  bool flushed= false;
+
+  List_iterator<Key> it(create_info->alter_info->key_list);
+  Key *key;
+  while ((key= it++))
+  {
+    if (key->type != Key::FOREIGN_KEY || key->old)
+      continue;
+    auto *fk= static_cast<Foreign_key *>(key);
+    /* mysql_prepare_create_table() always fills in the referenced columns. */
+    DBUG_ASSERT(fk->ref_columns.elements);
+
+    std::string ref_db= fk->ref_db.str
+                            ? std::string(fk->ref_db.str, fk->ref_db.length)
+                            : schema_name;
+    std::string ref_table(fk->ref_table.str, fk->ref_table.length);
+
+    if (!same_name(ref_db, schema_name))
+    {
+      my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
+                      "DuckDB: FOREIGN KEY on '%s' references '%s.%s', which "
+                      "is in another database; DuckDB does not support "
+                      "foreign keys across schemas",
+                      MYF(0), table_name.c_str(), ref_db.c_str(),
+                      ref_table.c_str());
+      return true;
+    }
+
+    if (same_name(ref_table, table_name))
+    {
+      my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
+                      "DuckDB: self-referencing FOREIGN KEY on '%s' is not "
+                      "supported",
+                      MYF(0), table_name.c_str());
+      return true;
+    }
+
+    std::string names_lower, names_plain, names_quoted;
+    std::vector<std::string> sorted_names;
+    List_iterator_fast<Key_part_spec> cit(fk->ref_columns);
+    while (const Key_part_spec *part= cit++)
+    {
+      std::string col(part->field_name.str, part->field_name.length);
+      std::string lower_col= col;
+      std::transform(lower_col.begin(), lower_col.end(), lower_col.begin(),
+                     [](unsigned char c) { return std::tolower(c); });
+      sorted_names.push_back(lower_col);
+      if (!names_lower.empty())
+      {
+        names_lower+= ",";
+        names_plain+= ",";
+        names_quoted+= ",";
+      }
+      names_lower+= duckdb_lower_literal(col);
+      names_plain+= col;
+      names_quoted+= quote_duckdb_identifier(col);
+    }
+    std::sort(sorted_names.begin(), sorted_names.end());
+
+    /* An earlier FK of this statement already asked for a key on the parent. */
+    bool pending= false;
+    for (const auto &p : to_add)
+    {
+      if (!same_name(p.db, ref_db) || !same_name(p.table, ref_table))
+        continue;
+      if (p.sorted_names != sorted_names)
+      {
+        my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
+                        "DuckDB: FOREIGN KEY on '%s' references (%s) of "
+                        "'%s.%s', but another FOREIGN KEY of this statement "
+                        "needs a different PRIMARY KEY there",
+                        MYF(0), table_name.c_str(), names_plain.c_str(),
+                        ref_db.c_str(), ref_table.c_str());
+        return true;
+      }
+      pending= true;
+    }
+    if (pending)
+      continue;
+
+    if (!flushed)
+    {
+      std::string flush_error;
+      if (ctx->flush_appenders(flush_error))
+      {
+        push_duckdb_query_error(flush_error);
+        return true;
+      }
+      flushed= true;
+    }
+
+    const std::string where=
+        " WHERE lower(schema_name)=" + duckdb_lower_literal(ref_db) +
+        " AND lower(table_name)=" + duckdb_lower_literal(ref_table);
+    const std::string constraints= "FROM duckdb_constraints()" + where;
+    std::vector<int64_t> counts(3);
+    if (duckdb_query_counts(
+            thd,
+            "SELECT (SELECT count(*) FROM duckdb_tables()" + where +
+                "), (SELECT count(*) " + constraints +
+                " AND constraint_type IN ('PRIMARY KEY','UNIQUE')"
+                " AND list_sort(list_transform(constraint_column_names,"
+                " x -> lower(x))) = list_sort([" + names_lower + "])),"
+                " (SELECT count(*) " + constraints +
+                " AND constraint_type='PRIMARY KEY')",
+            &counts))
+      return true;
+
+    if (counts[0] == 0)
+    {
+      my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
+                      "DuckDB: FOREIGN KEY on '%s' references '%s.%s', which "
+                      "does not exist or is not a DuckDB table",
+                      MYF(0), table_name.c_str(), ref_db.c_str(),
+                      ref_table.c_str());
+      return true;
+    }
+    if (counts[1] > 0)
+      continue; /* the referenced columns already form a key */
+    if (counts[2] > 0)
+    {
+      my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
+                      "DuckDB: FOREIGN KEY on '%s' references (%s) of '%s.%s', "
+                      "which are not its PRIMARY KEY columns",
+                      MYF(0), table_name.c_str(), names_plain.c_str(),
+                      ref_db.c_str(), ref_table.c_str());
+      return true;
+    }
+    to_add.push_back(
+        {ref_db, ref_table, names_plain, names_quoted, sorted_names});
+  }
+
+  for (const auto &p : to_add)
+  {
+    auto res= myduck::duckdb_query(
+        ctx->get_connection(),
+        "ALTER TABLE " + quote_duckdb_identifier(p.db) + "." +
+            quote_duckdb_identifier(p.table) + " ADD PRIMARY KEY (" +
+            p.names_quoted + ")");
+    if (res->HasError())
+    {
+      *err_type= res->GetErrorType();
+      push_duckdb_query_error("adding PRIMARY KEY (" + p.names_plain +
+                              ") to '" + p.db + "." + p.table +
+                              "' for the FOREIGN KEY on '" + table_name +
+                              "': " + res->GetError());
+      return true;
+    }
+    notes->push_back("DuckDB: added PRIMARY KEY (" + p.names_plain + ") to '" +
+                     p.db + "." + p.table + "' in DuckDB, as required by the "
+                     "FOREIGN KEY on '" + table_name + "'");
+  }
+  return false;
+}
+
 int ha_duckdb::create(const char *name, TABLE *form,
                       HA_CREATE_INFO *create_info)
 {
@@ -1303,8 +1889,43 @@ int ha_duckdb::create(const char *name, TABLE *form,
   CreateTableConvertor convertor(thd, form, create_info, dt.db_name,
                                  dt.table_name);
 
-  if (convertor.check())
+  /* Before convertor.check(): an ADD FOREIGN KEY by ALTER is reported as
+     such, not through the CREATE-time checks of the shadow table. */
+  std::vector<std::string> fk_notes;
+  if (check_alter_foreign_keys(thd, create_info) || convertor.check())
     DBUG_RETURN(HA_DUCKDB_CREATE_ERROR);
+
+  /*
+    Under autocommit=0 the statement is not rolled back in DuckDB (see
+    duckdb_rollback()), so a key added to a parent stays even when this
+    statement fails, unless DuckDB's error invalidated the transaction.
+    Tell the user, as the success path does.
+  */
+  auto report_leftover_keys= [&](duckdb::ExceptionType type)
+  {
+    /* After an error that invalidates the transaction the DuckDB transaction
+       is rolled back, so the key is gone. */
+    if (!(thd->variables.option_bits & OPTION_NOT_AUTOCOMMIT) ||
+        duckdb::Exception::InvalidatesTransaction(type))
+      return;
+    for (const auto &note : fk_notes)
+      push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                          ER_UNKNOWN_ERROR,
+                          "%s; the statement failed, but the key stays "
+                          "because autocommit=0",
+                          note.c_str());
+  };
+
+  duckdb::ExceptionType err_type= duckdb::ExceptionType::INVALID;
+  if (ensure_fk_parent_keys(thd, create_info, dt.db_name, dt.table_name,
+                            &fk_notes, &err_type))
+  {
+    report_leftover_keys(err_type);
+    DBUG_RETURN(HA_DUCKDB_CREATE_ERROR);
+  }
+
+  /* The FK lookups of the transaction, see table_in_foreign_key() */
+  get_duckdb_context(thd)->fk_tables().clear();
 
   std::string query= convertor.translate();
 
@@ -1314,10 +1935,145 @@ int ha_duckdb::create(const char *name, TABLE *form,
   if (query_result->HasError())
   {
     push_duckdb_query_error(query_result->GetError());
+    report_leftover_keys(query_result->GetErrorType());
     DBUG_RETURN(HA_DUCKDB_CREATE_ERROR);
   }
 
+  /*
+    A lasting change to a table that the statement does not name, hence a
+    Warning: a Note would be hidden by sql_notes=0.
+  */
+  for (const auto &note : fk_notes)
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR,
+                        "%s", note.c_str());
+
+  /* The server does not know the constraint. SHOW CREATE TABLE and mysqldump
+     need get_foreign_key_create_info(), information_schema and DROP FOREIGN
+     KEY need get_foreign_key_list(); ha_duckdb has neither. */
+  if (create_info->alter_info)
+  {
+    List_iterator<Key> it(create_info->alter_info->key_list);
+    Key *key;
+    while ((key= it++))
+    {
+      if (key->type == Key::FOREIGN_KEY && !key->old)
+      {
+        push_warning_printf(
+            thd, Sql_condition::WARN_LEVEL_NOTE, ER_UNKNOWN_ERROR,
+            "DuckDB: the FOREIGN KEYs of '%s' are enforced by DuckDB, but "
+            "SHOW CREATE TABLE, information_schema and mysqldump do not "
+            "show them",
+            dt.table_name.c_str());
+        break;
+      }
+    }
+  }
+
   DBUG_RETURN(0);
+}
+
+/*
+  Whether DuckDB has any FOREIGN KEY at all: without one the check of a
+  multi-table DROP TABLE below has nothing to find. Looked up once per
+  statement (query_id), not once per listed table. A failed lookup counts as
+  "yes", so that the check runs and reports it.
+*/
+static bool any_foreign_key(THD *thd)
+{
+  static thread_local struct
+  {
+    THD *thd= nullptr;
+    query_id_t query_id= 0;
+    bool any= true;
+  } cached;
+
+  if (cached.thd == thd && cached.query_id == thd->query_id)
+    return cached.any;
+
+  bool any= true;
+  auto *ctx= get_duckdb_context(thd);
+  auto res= myduck::duckdb_query(
+      ctx->get_connection(),
+      "SELECT count(*) FROM duckdb_constraints() WHERE "
+      "constraint_type='FOREIGN KEY'");
+  if (!res->HasError())
+  {
+    auto chunk= res->Fetch();
+    if (chunk && chunk->size())
+      any= chunk->GetValue(0, 0).GetValue<int64_t>() > 0;
+  }
+  cached= {thd, thd->query_id, any};
+  return any;
+}
+
+/*
+  The server deletes the .frm of each table whose drop succeeded, and a
+  failing drop in a multi-table DROP TABLE rolls the statement back in
+  DuckDB only. A parent listed before its child would therefore leave an
+  orphan table in DuckDB. So the whole list is checked before the first
+  DuckDB table is dropped, and every DuckDB table of such a statement is
+  refused alike. The verdict is the same on every call of the statement, so
+  it is computed once (per query_id) and reported on each call.
+
+  @return true if the statement is refused, the error is reported.
+*/
+static bool check_multi_drop(THD *thd)
+{
+  static thread_local struct
+  {
+    THD *thd= nullptr;
+    query_id_t query_id= 0;
+    int verdict= 0; /* 0 fine, 1 refused, 2 lookup failed (reported once) */
+    std::string refused;
+  } cached;
+
+  if (cached.thd != thd || cached.query_id != thd->query_id)
+  {
+    cached= {thd, thd->query_id, 0, ""};
+    if (any_foreign_key(thd))
+    {
+      std::vector<std::pair<std::string, std::string>> before;
+      for (TABLE_LIST *t= thd->lex->query_tables; t && !cached.verdict;
+           t= t->next_global)
+      {
+        if (!t->db.str || !t->table_name.str)
+          continue;
+        /*
+          A TEMPORARY table of that name is dropped instead of the real one.
+          The server drops it as soon as it reaches it, so it cannot be found
+          by name any more at a later call. Only a real table has a metadata
+          lock ticket in the list, taken before the first drop (sql_table.cc,
+          mysql_rm_table_no_locks()). Under LOCK TABLES it is the ticket of
+          the table lock, which is upgraded to exclusive only when the table
+          is reached, so the lock type is not tested.
+        */
+        if (!t->mdl_request.ticket)
+          continue;
+        std::string tdb(t->db.str, t->db.length);
+        std::string tn(t->table_name.str, t->table_name.length);
+        int64_t fk_count= 0;
+        /* Children of this table that are not dropped before it. */
+        if (duckdb_fk_count(thd, tdb, tn, false, before, &fk_count))
+          cached.verdict= 2;
+        else if (fk_count > 0)
+        {
+          cached.verdict= 1;
+          cached.refused= tn;
+        }
+        else
+          before.emplace_back(tdb, tn);
+      }
+    }
+    if (cached.verdict == 2)
+      return true;
+  }
+
+  if (cached.verdict == 1)
+    my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
+                    "DuckDB: cannot drop '%s': it is referenced by a "
+                    "FOREIGN KEY of a table not dropped before it",
+                    MYF(0), cached.refused.c_str());
+  return cached.verdict != 0;
 }
 
 int ha_duckdb::delete_table(const char *name)
@@ -1330,6 +2086,13 @@ int ha_duckdb::delete_table(const char *name)
     DBUG_RETURN(ret);
 
   DatabaseTableNames dt(name);
+  /* The FK lookups of the transaction, see table_in_foreign_key() */
+  get_duckdb_context(thd)->fk_tables().clear();
+
+  if (thd->lex->sql_command == SQLCOM_DROP_TABLE &&
+      !thd->lex->tmp_table() && thd->lex->query_tables &&
+      thd->lex->query_tables->next_global && check_multi_drop(thd))
+    DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
 
   std::string query= "DROP TABLE IF EXISTS " +
                      quote_duckdb_identifier(dt.db_name) + "." +
@@ -1342,20 +2105,37 @@ int ha_duckdb::delete_table(const char *name)
     DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
   if (query_result->HasError())
   {
+    /*
+      DROP DATABASE drops the tables in the order the server visits them, and
+      DuckDB refuses to drop a parent before its child. Leave such a table to
+      the drop of duckdb_drop_database(), which runs after the children are
+      gone and reports a failure to the client. Any other error is a real one.
+      Every CatalogException is deferred, not only the parent-before-child
+      one: the later drop reports what still fails. The AUTO_INCREMENT
+      sequence of such a table goes with it there.
+
+      DuckDB raises that refusal as a CatalogException. Under its default
+      transaction invalidation policy a CATALOG error leaves the transaction
+      usable, so the later drops can still run in it. Most other error
+      classes invalidate it, so they are reported, not deferred.
+    */
+    if (thd->lex->sql_command == SQLCOM_DROP_DB &&
+        query_result->GetErrorType() == duckdb::ExceptionType::CATALOG)
+    {
+      DBUG_PRINT("info", ("deferring DROP TABLE of %s.%s to DROP DATABASE: %s",
+                          dt.db_name.c_str(), dt.table_name.c_str(),
+                          query_result->GetError().c_str()));
+      if (deferred_drops.thd != thd || deferred_drops.query_id != thd->query_id)
+        deferred_drops= {thd, thd->query_id, {}};
+      deferred_drops.tables.emplace_back(dt.db_name, dt.table_name);
+      DBUG_RETURN(0);
+    }
     push_duckdb_query_error(query_result->GetError());
     DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
   }
 
-  /*
-    Drop the AUTO_INCREMENT sequence, if any. It must go after the table:
-    while the column default exists the catalog dependency blocks the drop.
-    The name is derived from the table alone, so no lookup is needed and
-    the statement is harmless for tables without AUTO_INCREMENT.
-  */
-  std::string seq_query= "DROP SEQUENCE IF EXISTS " +
-                         quote_duckdb_identifier(dt.db_name) + "." +
-                         quote_duckdb_identifier(
-                             autoinc_sequence_name(dt.table_name));
+  /* The AUTO_INCREMENT sequence goes after the table, see the helper. */
+  std::string seq_query= drop_sequence_query(dt.db_name, dt.table_name);
   auto seq_result= myduck::duckdb_query(ctx->get_connection(), seq_query);
 
   if (seq_result == nullptr)
@@ -1369,6 +2149,18 @@ int ha_duckdb::delete_table(const char *name)
   DBUG_RETURN(0);
 }
 
+/*
+  The last rename that failed in rename_table(), per thread. It is valid for
+  the statement that made it only: the pair is matched on query_id, so a
+  stale entry (ALTER ... RENAME TO has no undo) never skips a later rename.
+*/
+static thread_local struct RefusedRename
+{
+  THD *thd= nullptr;
+  query_id_t query_id= 0;
+  std::string from, to;
+} refused_rename;
+
 int ha_duckdb::rename_table(const char *from, const char *to)
 {
   DBUG_ENTER("ha_duckdb::rename_table");
@@ -1378,14 +2170,61 @@ int ha_duckdb::rename_table(const char *from, const char *to)
   if (ret)
     DBUG_RETURN(ret);
 
+  /*
+    When a rename of RENAME TABLE or CREATE OR REPLACE fails, the server
+    renames the tables it already handled back (the DDL log undo), the failed
+    one included, although
+    nothing was renamed in DuckDB for it. Skip that undo call, or its failure
+    replaces the real error. The pair is only valid for the statement that
+    recorded it (query_id): ALTER ... RENAME TO has no undo and leaves it.
+  */
+  if (refused_rename.thd == thd && refused_rename.query_id == thd->query_id &&
+      refused_rename.from == to && refused_rename.to == from)
+  {
+    refused_rename= {};
+    DBUG_RETURN(0);
+  }
+  refused_rename= {};
+
+  /* Every failure below leaves DuckDB unchanged: record it for the undo. */
+  auto fail= [&]() {
+    refused_rename= {thd, thd->query_id, from, to};
+    return HA_DUCKDB_RENAME_ERROR;
+  };
+
   DatabaseTableNames old_t(from);
   DatabaseTableNames new_t(to);
+  get_duckdb_context(thd)->fk_tables().clear();
 
   auto convertor= std::make_unique<RenameTableConvertor>(
       old_t.db_name, old_t.table_name, new_t.db_name, new_t.table_name);
 
   if (convertor->check())
-    DBUG_RETURN(HA_DUCKDB_RENAME_ERROR);
+    DBUG_RETURN(fail());
+
+  /*
+    DuckDB renames an FK child without complaint, but its parent keeps a
+    constraint that names the old child, and every later DML on the parent
+    fails. A referenced parent it refuses itself, but with an error that
+    aborts its transaction and hides the refusal behind the undo's error.
+    Refuse both before calling DuckDB.
+  */
+  {
+    int64_t as_child= 0, as_parent= 0;
+    if (duckdb_fk_count(thd, old_t.db_name, old_t.table_name, true, {},
+                        &as_child) ||
+        duckdb_fk_count(thd, old_t.db_name, old_t.table_name, false, {},
+                        &as_parent))
+      DBUG_RETURN(fail());
+    if (as_child > 0 || as_parent > 0)
+    {
+      my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
+                      "DuckDB: cannot rename '%s': it %s a FOREIGN KEY",
+                      MYF(0), old_t.table_name.c_str(),
+                      as_child > 0 ? "is the child of" : "is referenced by");
+      DBUG_RETURN(fail());
+    }
+  }
 
   std::string query= convertor->translate();
 
@@ -1394,7 +2233,7 @@ int ha_duckdb::rename_table(const char *from, const char *to)
   if (ctx->flush_appenders(error_msg))
   {
     push_duckdb_query_error(error_msg);
-    DBUG_RETURN(HA_DUCKDB_RENAME_ERROR);
+    DBUG_RETURN(fail());
   }
 
   auto query_result= myduck::duckdb_query(ctx->get_connection(), query);
@@ -1402,7 +2241,7 @@ int ha_duckdb::rename_table(const char *from, const char *to)
   if (query_result->HasError())
   {
     push_duckdb_query_error(query_result->GetError());
-    DBUG_RETURN(HA_DUCKDB_RENAME_ERROR);
+    DBUG_RETURN(fail());
   }
 
   DBUG_RETURN(0);
@@ -1445,6 +2284,41 @@ static inline bool database_changed(const char *old_schema,
   return strcasecmp(old_schema, new_schema) != 0;
 }
 
+bool ha_duckdb::can_switch_engines()
+{
+  DBUG_ENTER("ha_duckdb::can_switch_engines");
+  THD *thd= ha_thd();
+
+  if (duckdb_register_trx(thd))
+    DBUG_RETURN(false);
+
+  std::string schema(table->s->db.str, table->s->db.length);
+  std::string name(table->s->table_name.str, table->s->table_name.length);
+  const std::string schema_cond=
+      " lower(schema_name)=" + duckdb_lower_literal(schema);
+
+  /* A child, or a parent that another table references. */
+  std::vector<int64_t> counts(1);
+  if (duckdb_query_counts(
+          thd,
+          "SELECT count(*) FROM duckdb_constraints() WHERE "
+          "constraint_type='FOREIGN KEY' AND" + schema_cond +
+              " AND (lower(table_name)=" + duckdb_lower_literal(name) +
+              " OR lower(referenced_table)=" + duckdb_lower_literal(name) + ")",
+          &counts))
+    DBUG_RETURN(false);
+  if (counts[0] > 0)
+  {
+    /* The first error stays the statement's status, so this one is shown. */
+    my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
+                    "DuckDB: cannot change the engine of '%s': it is the "
+                    "child or the referenced parent of a FOREIGN KEY",
+                    MYF(0), name.c_str());
+    DBUG_RETURN(false);
+  }
+  DBUG_RETURN(true);
+}
+
 enum_alter_inplace_result
 ha_duckdb::check_if_supported_inplace_alter(TABLE *altered_table,
                                             Alter_inplace_info *ha_alter_info)
@@ -1465,6 +2339,37 @@ ha_duckdb::check_if_supported_inplace_alter(TABLE *altered_table,
   {
     my_error(ER_REQUIRES_PRIMARY_KEY, MYF(0));
     DBUG_RETURN(HA_ALTER_ERROR);
+  }
+
+  if (ha_alter_info->alter_info->flags & ALTER_ADD_FOREIGN_KEY)
+  {
+    report_add_foreign_key_unsupported();
+    DBUG_RETURN(HA_ALTER_ERROR);
+  }
+
+  /*
+    A rename together with an in-place change would run the change in DuckDB
+    and only then hit the refusal in rename_table(), leaving the .frm and
+    DuckDB out of step after the statement rollback. Refuse it up front.
+  */
+  if (ha_alter_info->alter_info->flags & ALTER_RENAME)
+  {
+    int64_t as_child= 0, as_parent= 0;
+    std::string db(table->s->db.str, table->s->db.length);
+    std::string name(table->s->table_name.str, table->s->table_name.length);
+    THD *thd= ha_thd();
+    if (duckdb_register_trx(thd) ||
+        duckdb_fk_count(thd, db, name, true, {}, &as_child) ||
+        duckdb_fk_count(thd, db, name, false, {}, &as_parent))
+      DBUG_RETURN(HA_ALTER_ERROR);
+    if (as_child > 0 || as_parent > 0)
+    {
+      my_printf_error(ER_ALTER_OPERATION_NOT_SUPPORTED,
+                      "DuckDB: cannot rename '%s': it takes part in a "
+                      "FOREIGN KEY",
+                      MYF(0), name.c_str());
+      DBUG_RETURN(HA_ALTER_ERROR);
+    }
   }
 
   DBUG_RETURN(HA_ALTER_INPLACE_NO_LOCK);

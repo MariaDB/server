@@ -26,6 +26,9 @@
 #include <my_global.h>
 #include <my_bitmap.h>
 
+#include <map>
+#include <string>
+
 class THD;
 struct TABLE;
 
@@ -110,6 +113,7 @@ public:
       }
     }
     set_batch_state(BatchState::UNDEFINED);
+    m_fk_tables.clear();
     return false;
   }
 
@@ -134,8 +138,20 @@ public:
       }
     }
     set_batch_state(BatchState::UNDEFINED);
+    m_fk_tables.clear();
     return false;
   }
+
+  /**
+    Whether a table takes part in a FOREIGN KEY, as child or parent, as
+    looked up in this transaction. Cached until the transaction ends or a
+    DDL of this thread, which can change it. Another session cannot change
+    the answer for a child meanwhile (it holds the child's MDL), but may
+    create a child of a parent: the parent is then not recognised as one
+    until the next transaction, and its rows stay buffered meanwhile.
+    Key: "db.table", lower case.
+  */
+  std::map<std::string, bool> &fk_tables() { return m_fk_tables; }
 
   duckdb::Connection &get_connection() { return *m_con; }
 
@@ -184,6 +200,7 @@ private:
   bool in_copy_ddl= false;
   BatchState batch_state;
   std::unique_ptr<DeltaAppenders> m_appenders;
+  std::map<std::string, bool> m_fk_tables;
 
   /* Cached session variable values — propagated to DuckDB on change */
   ulonglong m_merge_join_threshold= 4611686018427387904ULL;
