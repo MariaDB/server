@@ -7282,6 +7282,31 @@ CREATE TABLE "t2" (
 );
 /*!40101 SET character_set_client = @saved_cs_client */;
 DROP TABLE t1, t2;
+# MDEV-43711 mariadb-dump --compatible=ansi: events and routines fail to restore
+CREATE DATABASE db1;
+CREATE DATABASE db2;
+CREATE EVENT db1.ev ON SCHEDULE EVERY 1 DAY DISABLE DO SET @a= 1;
+Warnings:
+Warning	1105	Event scheduler is switched off, use SET GLOBAL event_scheduler=ON to enable it.
+CREATE PROCEDURE db1.p() SET @a= 1;
+CREATE FUNCTION db1.f() RETURNS INT RETURN 1;
+CREATE TABLE db2.t (a INT);
+DROP EVENT IF EXISTS `ev`;
+DROP FUNCTION IF EXISTS `f`;
+DROP PROCEDURE IF EXISTS `p`;
+DROP TABLE IF EXISTS "t";
+CREATE TABLE "t" (
+DROP DATABASE db1;
+DROP DATABASE db2;
+SELECT EVENT_NAME FROM information_schema.EVENTS WHERE EVENT_SCHEMA='db1';
+EVENT_NAME
+ev
+SELECT ROUTINE_NAME FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA='db1' ORDER BY 1;
+ROUTINE_NAME
+f
+p
+DROP DATABASE db1;
+DROP DATABASE db2;
 # End of 10.11 tests
 select @@max_connections into @save_max_connections;
 set global max_connections=10;
