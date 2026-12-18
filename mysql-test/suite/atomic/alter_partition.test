@@ -172,3 +172,124 @@ drop procedure prepare_table;
 --eval set @@debug_dbug="$save_debug"
 
 --enable_query_log
+
+--echo #
+--echo # MDEV-39745 fast_alter_partition_table lacks error handling
+--echo #
+call mtr.add_suppression("Write to binary log failed");
+--disable_query_log
+--eval set @@default_storage_engine=$default_engine
+--enable_query_log
+--let $grep_script= alter
+create table t1 (x int) partition by range(x) (
+  partition p0 values less than (10),
+  partition p1 values less than (20));
+insert into t1 values (2), (12);
+create table tp2 (x int);
+insert into tp2 values (22);
+create table tp4 (x int);
+insert into tp4 values (37);
+reset master;
+set @save_dbug= @@debug_dbug;
+
+--echo # The statement fails but stays done, it may have reached binary log
+set @@debug_dbug= "+d,injecting_fault_writing";
+--replace_regex /\(errno: .*\)/(errno: #)/
+--error ER_ERROR_ON_WRITE
+alter table t1 convert partition p1 to table tp1;
+--replace_regex /\(errno: .*\)/(errno: #)/
+--error ER_ERROR_ON_WRITE
+alter table t1 convert table tp2 to partition p2 values less than (30);
+--replace_regex /\(errno: .*\)/(errno: #)/
+--error ER_ERROR_ON_WRITE
+alter table t1 add partition (partition p3 values less than (40));
+--replace_regex /\(errno: .*\)/(errno: #)/
+--error ER_ERROR_ON_WRITE
+alter table t1 reorganize partition p3 into (
+  partition p3 values less than (35),
+  partition p4 values less than (40));
+--replace_regex /\(errno: .*\)/(errno: #)/
+--error ER_ERROR_ON_WRITE
+alter table t1 drop partition p4;
+set @@debug_dbug= @save_dbug;
+
+--list_files $MYSQLD_DATADIR/test *sql*
+--echo # Next statement writes out what the failed ones left in binary log
+create table t_marker1 (x int);
+--let $binlog_file= master-bin.000001
+--source include/show_binlog_events.inc
+--replace_result $default_engine DEFAULT_ENGINE ' PAGE_CHECKSUM=1' ''
+show create table t1;
+select * from t1;
+select * from tp1;
+--error ER_NO_SUCH_TABLE
+select * from tp2;
+
+--echo # Same under LOCK TABLES
+reset master;
+lock tables t1 write, tp4 write;
+set @@debug_dbug= "+d,injecting_fault_writing";
+--replace_regex /\(errno: .*\)/(errno: #)/
+--error ER_ERROR_ON_WRITE
+alter table t1 convert partition p3 to table tp3;
+--replace_regex /\(errno: .*\)/(errno: #)/
+--error ER_ERROR_ON_WRITE
+alter table t1 add partition (partition p3 values less than (40));
+--replace_regex /\(errno: .*\)/(errno: #)/
+--error ER_ERROR_ON_WRITE
+alter table t1 reorganize partition p3 into (
+  partition p3 values less than (35),
+  partition p4 values less than (40));
+--replace_regex /\(errno: .*\)/(errno: #)/
+--error ER_ERROR_ON_WRITE
+alter table t1 drop partition p4;
+--replace_regex /\(errno: .*\)/(errno: #)/
+--error ER_ERROR_ON_WRITE
+alter table t1 convert table tp4 to partition p4 values less than (40);
+set @@debug_dbug= @save_dbug;
+select * from t1;
+unlock tables;
+
+--echo # With NO_WRITE_TO_BINLOG there is no binary log write to fail
+set @@debug_dbug= "+d,injecting_fault_writing";
+alter table t1 rebuild partition no_write_to_binlog p0;
+set @@debug_dbug= @save_dbug;
+
+--list_files $MYSQLD_DATADIR/test *sql*
+create table t_marker2 (x int);
+--source include/show_binlog_events.inc
+--replace_result $default_engine DEFAULT_ENGINE ' PAGE_CHECKSUM=1' ''
+show create table t1;
+select * from t1;
+select * from tp3;
+--error ER_NO_SUCH_TABLE
+select * from tp4;
+drop tables t1, tp1, tp3, t_marker1, t_marker2;
+
+--echo # Table stays locked after the failure, also when its open parses
+--echo # an expression
+create table t1 (x int, check (x > 0.5)) partition by range(x) (
+  partition p0 values less than (10));
+create table t2 (x int) engine=myisam;
+create table tp2 (x int, check (x > 0.5));
+lock tables t1 write, t2 write, tp2 write;
+set @@debug_dbug= "+d,injecting_fault_writing";
+--replace_regex /\(errno: .*\)/(errno: #)/
+--error ER_ERROR_ON_WRITE
+alter table t1 add partition (partition p1 values less than (20));
+set @@debug_dbug= @save_dbug;
+select * from t1;
+--echo # Same when the statement is reverted
+set @@debug_dbug= "+d,fail_convert_partition_9";
+--error ER_UNKNOWN_ERROR
+alter table t1 convert partition p1 to table tp1;
+select * from t1;
+--error ER_UNKNOWN_ERROR
+alter table t1 convert table tp2 to partition p2 values less than (30);
+set @@debug_dbug= @save_dbug;
+insert into t1 values (12);
+select * from t1;
+unlock tables;
+drop tables t1, t2, tp2;
+
+--echo # End of 10.11 tests

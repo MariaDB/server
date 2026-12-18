@@ -7116,6 +7116,39 @@ static void release_log_entries(DDL_LOG_STATE *log_state)
 }
 
 
+/**
+  Reopen the tables of LOCK TABLES that ALTER TABLE of partitions has
+  closed.
+
+  The reopen can fail while an error is set, so after a failed statement it
+  gets a temporary Diagnostics_area. The statement fails with its own error
+  then, and the error of the reopen is not reported. When a table is not
+  reopened, a warning is written to the error log.
+
+  @return true if a table was not reopened
+*/
+
+static bool alter_partition_reopen_tables(THD *thd)
+{
+  if (!thd->locked_tables_mode)
+    return false;
+
+  Diagnostics_area *stmt_da= NULL;
+  Diagnostics_area tmp_stmt_da(true);
+  if (thd->is_error())
+  {
+    stmt_da= thd->get_stmt_da();
+    thd->set_stmt_da(&tmp_stmt_da);
+  }
+  const bool error= thd->locked_tables_list.reopen_tables(thd, false);
+  if (stmt_da)
+    thd->set_stmt_da(stmt_da);
+  if (error)
+    sql_print_warning("We failed to reacquire LOCKs in ALTER TABLE");
+  return error;
+}
+
+
 /*
   Final part of partition changes to handle things when under
   LOCK TABLES.
@@ -7138,10 +7171,7 @@ static bool alter_partition_lock_handling(ALTER_PARTITION_PARAM_TYPE *lpt)
   }
   lpt->table= 0;
   lpt->table_list->table= 0;
-  if (thd->locked_tables_mode)
-    return thd->locked_tables_list.reopen_tables(thd, false);
-
-  return false;
+  return alter_partition_reopen_tables(thd);
 }
 
 
@@ -7349,26 +7379,11 @@ static void handle_alter_part_error(ALTER_PARTITION_PARAM_TYPE *lpt,
     }
   }
 
-  if (thd->locked_tables_mode)
-  {
-    Diagnostics_area *stmt_da= NULL;
-    Diagnostics_area tmp_stmt_da(true);
-
-    if (unlikely(thd->is_error()))
-    {
-      /* reopen might fail if we have a previous error, use a temporary da. */
-      stmt_da= thd->get_stmt_da();
-      thd->set_stmt_da(&tmp_stmt_da);
-    }
-
-    /* NB: error status is not needed here, the statement fails with
-       the original error. */
-    if (unlikely(thd->locked_tables_list.reopen_tables(thd, false)))
-      sql_print_warning("We failed to reacquire LOCKs in ALTER TABLE");
-
-    if (stmt_da)
-      thd->set_stmt_da(stmt_da);
-  }
+  /*
+    NB: error status is not needed here, the statement fails with
+    the original error.
+  */
+  (void) alter_partition_reopen_tables(thd);
 
   DBUG_VOID_RETURN;
 }
@@ -7473,6 +7488,54 @@ static bool check_table_data(ALTER_PARTITION_PARAM_TYPE *lpt)
 
 
 /**
+  Write ALTER TABLE statement of partitions to the binary log.
+
+  @return false on success, true on error
+*/
+
+static bool write_bin_log_alter_part(THD *thd)
+{
+  return !thd->lex->no_write_to_binlog &&
+         write_bin_log(thd, false, thd->query(), thd->query_length());
+}
+
+
+/**
+  Write CONVERT PARTITION / CONVERT TABLE statement to the binary log.
+
+  The XID is stored in the DDL log first, so that DDL recovery can tell
+  whether the statement has reached the binary log.
+
+  @param[in]  lpt           Struct containing parameters
+  @param[out] binlog_error  true if writing to the binary log failed, false
+                            otherwise. The statement may have reached the
+                            binary log nevertheless, so the conversion must
+                            not be reverted then.
+
+  @return false if the conversion can be completed, true if the XID was not
+          stored and the conversion must be reverted
+*/
+
+static bool write_bin_log_convert(ALTER_PARTITION_PARAM_TYPE *lpt,
+                                  bool *binlog_error)
+{
+  THD *thd= lpt->thd;
+
+  *binlog_error= false;
+  if (thd->lex->no_write_to_binlog)
+    return false;
+
+  thd->binlog_xid= thd->query_id;
+  bool error= ddl_log_update_xid(lpt->part_info, thd->binlog_xid);
+  if (!error)
+    *binlog_error= write_bin_log(thd, false, thd->query(),
+                                 thd->query_length());
+  thd->binlog_xid= 0;
+  return error;
+}
+
+
+/**
   Actually perform the change requested by ALTER TABLE of partitions
   previously prepared.
 
@@ -7517,6 +7580,11 @@ uint fast_alter_partition_table(THD *thd, TABLE *table,
   ALTER_PARTITION_PARAM_TYPE lpt_obj, *lpt= &lpt_obj;
   bool action_completed= FALSE;
   bool frm_install= FALSE;
+  /*
+    Writing to the binary log failed. The change is not reverted then,
+    because the statement may have reached the binary log nevertheless.
+  */
+  bool binlog_error= false;
   MDL_ticket *mdl_ticket= table->mdl_ticket;
   /* option_bits is used to mark if we should log the query with IF EXISTS */
   ulonglong save_option_bits= thd->variables.option_bits;
@@ -7675,15 +7743,13 @@ uint fast_alter_partition_table(THD *thd, TABLE *table,
         mysql_drop_partitions(lpt) ||
         ERROR_INJECT("drop_partition_8") ||
         (write_log_completed(lpt->part_info, FALSE), FALSE) ||
-        ((!thd->lex->no_write_to_binlog) &&
-         (write_bin_log(thd, FALSE,
-                        thd->query(), thd->query_length()), FALSE)) ||
+        (binlog_error= write_bin_log_alter_part(thd), false) ||
         ERROR_INJECT("drop_partition_9"))
     {
       handle_alter_part_error(lpt, action_completed, TRUE, frm_install, true);
       goto err;
     }
-    if (alter_partition_lock_handling(lpt))
+    if (alter_partition_lock_handling(lpt) || binlog_error)
       goto err;
   }
   else if (alter_info->partition_flags & ALTER_PARTITION_CONVERT_OUT)
@@ -7709,25 +7775,21 @@ uint fast_alter_partition_table(THD *thd, TABLE *table,
         mysql_write_frm(lpt, WFRM_INSTALL_SHADOW|WFRM_BACKUP_ORIGINAL) ||
         log_partition_alter_to_ddl_log(lpt) ||
         ERROR_INJECT("convert_partition_8") ||
-        ((!thd->lex->no_write_to_binlog) &&
-          ((thd->binlog_xid= thd->query_id),
-           ddl_log_update_xid(lpt->part_info, thd->binlog_xid),
-           write_bin_log(thd, false, thd->query(), thd->query_length()),
-           (thd->binlog_xid= 0))) ||
+        write_bin_log_convert(lpt, &binlog_error) ||
         ERROR_INJECT("convert_partition_9"))
     {
       DDL_LOG_STATE main_state= *lpt->part_info;
       handle_alter_part_error(lpt, true, true, false, false);
       ddl_log_complete(&chain_drop_backup);
       (void) ddl_log_revert(thd, &main_state);
-      if (thd->locked_tables_mode)
-        thd->locked_tables_list.reopen_tables(thd, false);
+      (void) alter_partition_reopen_tables(thd);
       goto err;
     }
     ddl_log_complete(lpt->part_info);
     ERROR_INJECT("convert_partition_10");
     (void) ddl_log_revert(thd, &chain_drop_backup);
     if (alter_partition_lock_handling(lpt) ||
+        binlog_error ||
         ERROR_INJECT("convert_partition_11"))
       goto err;
   }
@@ -7772,25 +7834,21 @@ uint fast_alter_partition_table(THD *thd, TABLE *table,
         log_partition_alter_to_ddl_log(lpt) ||
         (frm_install= false, false) ||
         ERROR_INJECT("convert_partition_8") ||
-        ((!thd->lex->no_write_to_binlog) &&
-          ((thd->binlog_xid= thd->query_id),
-           ddl_log_update_xid(lpt->part_info, thd->binlog_xid),
-           write_bin_log(thd, false, thd->query(), thd->query_length()),
-           (thd->binlog_xid= 0))) ||
+        write_bin_log_convert(lpt, &binlog_error) ||
         ERROR_INJECT("convert_partition_9"))
     {
       DDL_LOG_STATE main_state= *lpt->part_info;
       handle_alter_part_error(lpt, true, true, false, false);
       ddl_log_complete(&chain_drop_backup);
       (void) ddl_log_revert(thd, &main_state);
-      if (thd->locked_tables_mode)
-        thd->locked_tables_list.reopen_tables(thd, false);
+      (void) alter_partition_reopen_tables(thd);
       goto err;
     }
     ddl_log_complete(lpt->part_info);
     ERROR_INJECT("convert_partition_10");
     (void) ddl_log_revert(thd, &chain_drop_backup);
     if (alter_partition_lock_handling(lpt) ||
+        binlog_error ||
         ERROR_INJECT("convert_partition_11"))
       goto err;
   }
@@ -7856,15 +7914,13 @@ uint fast_alter_partition_table(THD *thd, TABLE *table,
         (frm_install= FALSE, FALSE) ||
         ERROR_INJECT("add_partition_9") ||
         (write_log_completed(lpt->part_info, FALSE), FALSE) ||
-        ((!thd->lex->no_write_to_binlog) &&
-         (write_bin_log(thd, FALSE,
-                        thd->query(), thd->query_length()), FALSE)) ||
+        (binlog_error= write_bin_log_alter_part(thd), false) ||
         ERROR_INJECT("add_partition_10"))
     {
       handle_alter_part_error(lpt, action_completed, FALSE, frm_install, true);
       goto err;
     }
-    if (alter_partition_lock_handling(lpt))
+    if (alter_partition_lock_handling(lpt) || binlog_error)
       goto err;
   }
   else
@@ -7949,15 +8005,13 @@ uint fast_alter_partition_table(THD *thd, TABLE *table,
         mysql_rename_partitions(lpt) ||
         ERROR_INJECT("change_partition_11") ||
         (write_log_completed(lpt->part_info, FALSE), FALSE) ||
-        ((!thd->lex->no_write_to_binlog) &&
-         (write_bin_log(thd, FALSE,
-                        thd->query(), thd->query_length()), FALSE)) ||
+        (binlog_error= write_bin_log_alter_part(thd), false) ||
         ERROR_INJECT("change_partition_12"))
     {
       handle_alter_part_error(lpt, action_completed, FALSE, frm_install, true);
       goto err;
     }
-    if (alter_partition_lock_handling(lpt))
+    if (alter_partition_lock_handling(lpt) || binlog_error)
       goto err;
   }
   thd->variables.option_bits= save_option_bits;
