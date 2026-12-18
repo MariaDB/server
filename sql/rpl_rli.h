@@ -371,7 +371,8 @@ public:
    */
   
   enum {
-    UNTIL_NONE= 0, UNTIL_MASTER_POS, UNTIL_RELAY_POS, UNTIL_GTID
+    UNTIL_NONE= 0, UNTIL_MASTER_POS, UNTIL_RELAY_POS, UNTIL_GTID,
+    UNTIL_TIMESTAMP
   } until_condition;
   char until_log_name[FN_REFLEN];
   ulonglong until_log_pos;
@@ -390,6 +391,16 @@ public:
   slave_connection_state until_gtid_pos;
 
   bool is_until_before_gtids;
+
+  /*
+    Condition for UNTIL SQL_BEFORE_TIMESTAMP / SQL_AFTER_TIMESTAMP.
+    Only the SQL thread checks it, on GTID events, so the slave stops
+    between event groups.
+  */
+  my_time_t until_timestamp;
+  bool is_until_before_timestamp;
+  /* True between a GTID event and the end of its event group */
+  bool until_timestamp_gtid_seen;
 
   /*
     retried_trans is a cumulative counter: how many times the slave

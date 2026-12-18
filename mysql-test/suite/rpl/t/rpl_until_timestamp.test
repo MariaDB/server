@@ -1,0 +1,138 @@
+#
+# MDEV-7924 START SLAVE UNTIL SQL_BEFORE_TIMESTAMP / SQL_AFTER_TIMESTAMP
+#
+# The SQL thread stops before the first event group whose GTID event
+# timestamp is at or after (SQL_BEFORE_TIMESTAMP), or after
+# (SQL_AFTER_TIMESTAMP), the given time. The time is read in the session
+# time zone.
+#
+--source include/have_innodb.inc
+--source include/have_binlog_format_row.inc
+--source include/master-slave.inc
+
+--connection master
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+--sync_slave_with_master
+--source include/stop_slave.inc
+
+# 1800000000 is 2027-01-15 08:00:00 UTC
+--connection master
+SET TIMESTAMP= 1800000000 - 1;
+--echo # Logged with the master's time_zone, which the slave then uses to
+--echo # apply it. The stop message must not use that time zone.
+SET time_zone= '+05:00';
+SET SESSION binlog_format= STATEMENT;
+INSERT INTO t1 VALUES (1 + 0 * UNIX_TIMESTAMP('2027-01-01 00:00:00'));
+SET SESSION binlog_format= ROW;
+SET time_zone= DEFAULT;
+SET TIMESTAMP= 1800000000;
+BEGIN;
+INSERT INTO t1 VALUES (2);
+COMMIT;
+SET TIMESTAMP= 1800000000 + 1;
+INSERT INTO t1 VALUES (3);
+--echo # Timestamps are not always increasing.
+SET TIMESTAMP= 1800000000 - 10;
+INSERT INTO t1 VALUES (4);
+SET TIMESTAMP= 1800000000 + 5;
+INSERT INTO t1 VALUES (5);
+SET TIMESTAMP= DEFAULT;
+--source include/save_master_gtid.inc
+
+--connection slave
+SET @save_time_zone= @@session.time_zone;
+SET @save_global_time_zone= @@GLOBAL.time_zone;
+SET time_zone= '+00:00';
+SET GLOBAL time_zone= '+00:00';
+
+--echo #
+--echo # SQL_BEFORE_TIMESTAMP stops before the transaction at exactly that time.
+--echo #
+START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= '2027-01-15 08:00:00';
+--source include/wait_for_slave_sql_to_stop.inc
+SELECT * FROM t1 ORDER BY a;
+SELECT Until_Condition, Until_Timestamp FROM information_schema.SLAVE_STATUS;
+--echo # Shown in the session time zone.
+SET time_zone= '+01:00';
+SELECT Until_Condition, Until_Timestamp FROM information_schema.SLAVE_STATUS;
+SET time_zone= '+00:00';
+--source include/stop_slave_io.inc
+
+--echo #
+--echo # SQL_AFTER_TIMESTAMP also applies the transaction at exactly that time.
+--echo #
+START SLAVE UNTIL SQL_AFTER_TIMESTAMP= '2027-01-15 08:00:00';
+--source include/wait_for_slave_sql_to_stop.inc
+SELECT * FROM t1 ORDER BY a;
+--source include/stop_slave_io.inc
+
+--echo #
+--echo # The time is read in the session time zone. A transaction with an
+--echo # earlier timestamp before the stop point is applied.
+--echo #
+SET time_zone= '+01:00';
+START SLAVE UNTIL SQL_AFTER_TIMESTAMP= '2027-01-15 09:00:01';
+--source include/wait_for_slave_sql_to_stop.inc
+SELECT * FROM t1 ORDER BY a;
+SET time_zone= '+00:00';
+--source include/stop_slave_io.inc
+
+--echo #
+--echo # Invalid values.
+--echo #
+--error ER_BAD_SLAVE_UNTIL_COND
+START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= 'not a time';
+--error ER_BAD_SLAVE_UNTIL_COND
+START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= '2027-01-15';
+--error ER_BAD_SLAVE_UNTIL_COND
+START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= '2027-01-15 08:00:00.5';
+--error ER_BAD_SLAVE_UNTIL_COND
+START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= '1969-12-31 23:59:59';
+--error ER_BAD_SLAVE_UNTIL_COND
+START SLAVE UNTIL SQL_AFTER_TIMESTAMP= '0000-00-00 00:00:00';
+--error ER_BAD_SLAVE_UNTIL_COND
+START SLAVE UNTIL SQL_AFTER_TIMESTAMP= '2027-02-30 08:00:00';
+
+--echo #
+--echo # Ignored with a note if only the IO thread is started.
+--echo #
+START SLAVE IO_THREAD UNTIL SQL_BEFORE_TIMESTAMP= '2027-01-15 08:00:00';
+--source include/wait_for_slave_io_to_start.inc
+--source include/stop_slave_io.inc
+
+--echo #
+--echo # The keywords are not reserved.
+--echo #
+SET sql_log_bin= 0;
+CREATE TABLE t2 (sql_before_timestamp INT, sql_after_timestamp INT);
+DROP TABLE t2;
+SET sql_log_bin= 1;
+
+--echo #
+--echo # START SLAVE without UNTIL continues from where it stopped.
+--echo #
+--echo #
+--echo # The error log shows the stop time in the global time_zone.
+--echo #
+--let $assert_file= $MYSQLTEST_VARDIR/log/mysqld.2.err
+--let $assert_only_after= CURRENT_TEST: rpl.rpl_until_timestamp
+--let $assert_text= Stop message for SQL_BEFORE_TIMESTAMP
+--let $assert_select= reached its UNTIL SQL_BEFORE_TIMESTAMP '2027-01-15 08:00:00' \(time_zone '\+00:00'\)
+--let $assert_count= 1
+--source include/assert_grep.inc
+--let $assert_text= Stop message for SQL_AFTER_TIMESTAMP in another session time zone
+--let $assert_select= reached its UNTIL SQL_AFTER_TIMESTAMP '2027-01-15 08:00:01' \(time_zone '\+00:00'\)
+--source include/assert_grep.inc
+SET GLOBAL time_zone= @save_global_time_zone;
+
+SET time_zone= @save_time_zone;
+--source include/start_slave.inc
+--source include/sync_with_master_gtid.inc
+SELECT * FROM t1 ORDER BY a;
+SELECT Until_Condition, Until_Timestamp FROM information_schema.SLAVE_STATUS;
+
+--connection master
+DROP TABLE t1;
+--source include/rpl_end.inc
+
+--echo # End of rpl_until_timestamp.test

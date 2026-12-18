@@ -61,6 +61,8 @@ Relay_log_info::Relay_log_info(bool is_slave_recovery, const char* thread_name)
    gtid_skip_flag(GTID_SKIP_NOT), inited(0), abort_slave(0), stop_for_until(0),
    slave_running(MYSQL_SLAVE_NOT_RUN), until_condition(UNTIL_NONE),
    until_log_pos(0), is_until_before_gtids(false),
+   until_timestamp(0), is_until_before_timestamp(false),
+   until_timestamp_gtid_seen(false),
    retried_trans(0), executed_entries(0),
    last_trans_retry_count(0), sql_delay_end(0),
    until_relay_log_names_defer(false),
@@ -443,6 +445,8 @@ void Relay_log_info::clear_until_condition()
   until_condition= Relay_log_info::UNTIL_NONE;
   until_log_name[0]= 0;
   until_log_pos= 0;
+  until_timestamp= 0;
+  until_timestamp_gtid_seen= false;
   until_relay_log_names_defer= false;
 
   DBUG_VOID_RETURN;
@@ -1245,6 +1249,8 @@ err:
      In UNTIL_RELAY_POS the original caching and notification are simplified
      to straightforward files comparison when the current event can't be
      a part of an event group.
+     In UNTIL_TIMESTAMP only GTID events are checked. A GTID event starts
+     every event group, so the slave stops between event groups.
 
    RETURN VALUE
      true - condition met or error happened (condition seems to have
@@ -1260,6 +1266,11 @@ bool Relay_log_info::is_until_satisfied(Log_event *ev)
   bool in_trans= false;
 
   DBUG_ENTER("Relay_log_info::is_until_satisfied");
+
+  if (until_condition == UNTIL_TIMESTAMP)
+    DBUG_RETURN(ev && ev->get_type_code() == GTID_EVENT &&
+                (is_until_before_timestamp ? ev->when >= until_timestamp :
+                                             ev->when > until_timestamp));
 
   if (until_condition == UNTIL_MASTER_POS)
   {

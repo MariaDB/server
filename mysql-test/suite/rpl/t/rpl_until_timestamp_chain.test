@@ -1,0 +1,68 @@
+#
+# MDEV-7924 START SLAVE UNTIL SQL_BEFORE_TIMESTAMP / SQL_AFTER_TIMESTAMP
+# in a chain: server_1 -> server_2 -> server_3
+#
+# server_2 is a normal slave with log_slave_updates, so it writes the
+# transactions to its binlog with the timestamps from server_1. server_3
+# uses UNTIL with those timestamps, even though server_2 applied the
+# transactions at a different time.
+#
+--source include/have_innodb.inc
+--source include/have_binlog_format_row.inc
+--let $rpl_topology= 1->2->3
+--source include/rpl_init.inc
+
+--connection server_1
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+--source include/save_master_gtid.inc
+--connection server_2
+--source include/sync_with_master_gtid.inc
+--source include/save_master_gtid.inc
+--connection server_3
+--source include/sync_with_master_gtid.inc
+--source include/stop_slave.inc
+
+# 1800000000 is 2027-01-15 08:00:00 UTC
+--connection server_1
+SET TIMESTAMP= 1800000000 - 1;
+INSERT INTO t1 VALUES (1);
+SET TIMESTAMP= 1800000000;
+BEGIN;
+INSERT INTO t1 VALUES (2);
+COMMIT;
+SET TIMESTAMP= 1800000000 + 1;
+INSERT INTO t1 VALUES (3);
+SET TIMESTAMP= 1800000000 - 10;
+INSERT INTO t1 VALUES (4);
+SET TIMESTAMP= 1800000000 + 5;
+INSERT INTO t1 VALUES (5);
+SET TIMESTAMP= DEFAULT;
+--source include/save_master_gtid.inc
+
+--connection server_2
+--source include/sync_with_master_gtid.inc
+SELECT * FROM t1 ORDER BY a;
+--source include/save_master_gtid.inc
+
+--connection server_3
+SET time_zone= '+00:00';
+START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= '2027-01-15 08:00:00';
+--source include/wait_for_slave_sql_to_stop.inc
+SELECT * FROM t1 ORDER BY a;
+--source include/stop_slave_io.inc
+
+START SLAVE UNTIL SQL_AFTER_TIMESTAMP= '2027-01-15 08:00:01';
+--source include/wait_for_slave_sql_to_stop.inc
+SELECT * FROM t1 ORDER BY a;
+--source include/stop_slave_io.inc
+
+SET time_zone= DEFAULT;
+--source include/start_slave.inc
+--source include/sync_with_master_gtid.inc
+SELECT * FROM t1 ORDER BY a;
+
+--connection server_1
+DROP TABLE t1;
+--source include/rpl_end.inc
+
+--echo # End of rpl_until_timestamp_chain.test

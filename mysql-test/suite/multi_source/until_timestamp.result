@@ -1,0 +1,95 @@
+connect  slave,127.0.0.1,root,,,$SERVER_MYPORT_3;
+connect  master1,127.0.0.1,root,,,$SERVER_MYPORT_1;
+connect  master2,127.0.0.1,root,,,$SERVER_MYPORT_2;
+connection slave;
+CHANGE MASTER 'm1' TO master_port=MYPORT_1, master_host='127.0.0.1', master_user='root', master_ssl_verify_server_cert=0;
+CHANGE MASTER 'm2' TO master_port=MYPORT_2, master_host='127.0.0.1', master_user='root', master_ssl_verify_server_cert=0;
+START ALL SLAVES;
+Warnings:
+Note	1937	SLAVE 'm2' started
+Note	1937	SLAVE 'm1' started
+SET default_master_connection= 'm1';
+include/wait_for_slave_to_start.inc
+SET default_master_connection= 'm2';
+include/wait_for_slave_to_start.inc
+SET default_master_connection= '';
+connection master1;
+SET SESSION gtid_domain_id= 1;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+connection slave;
+connection master2;
+SET SESSION gtid_domain_id= 2;
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=InnoDB;
+connection slave;
+STOP ALL SLAVES;
+Warnings:
+Note	1938	SLAVE 'm2' stopped
+Note	1938	SLAVE 'm1' stopped
+connection master1;
+SET TIMESTAMP= 1800000000 - 1;
+INSERT INTO t1 VALUES (1);
+SET TIMESTAMP= 1800000000;
+INSERT INTO t1 VALUES (2);
+SET TIMESTAMP= DEFAULT;
+connection master2;
+SET TIMESTAMP= 1800000000 - 1;
+INSERT INTO t2 VALUES (1);
+SET TIMESTAMP= 1800000000;
+INSERT INTO t2 VALUES (2);
+SET TIMESTAMP= DEFAULT;
+connection slave;
+SET time_zone= '+00:00';
+START SLAVE 'm1' UNTIL SQL_BEFORE_TIMESTAMP= '2027-01-15 08:00:00';
+Warnings:
+Note	1278	It is recommended to use --skip-slave-start when doing step-by-step replication with START SLAVE UNTIL; otherwise, you will get problems if you get an unexpected slave's mariadbd restart
+START SLAVE 'm2';
+SET default_master_connection= 'm1';
+include/wait_for_slave_sql_to_stop.inc
+SET default_master_connection= '';
+SELECT * FROM t1 ORDER BY a;
+a
+1
+SELECT * FROM t2 ORDER BY a;
+a
+1
+2
+SELECT Connection_name, Slave_SQL_Running, Until_Condition, Until_Timestamp
+FROM information_schema.SLAVE_STATUS ORDER BY Connection_name;
+Connection_name	Slave_SQL_Running	Until_Condition	Until_Timestamp
+m1	No	Timestamp	2027-01-15 08:00:00
+m2	Yes	None	NULL
+# Continue m1 without UNTIL.
+STOP SLAVE 'm1';
+START SLAVE 'm1';
+connection master1;
+connection slave;
+SELECT * FROM t1 ORDER BY a;
+a
+1
+2
+SELECT Connection_name, Until_Condition, Until_Timestamp
+FROM information_schema.SLAVE_STATUS ORDER BY Connection_name;
+Connection_name	Until_Condition	Until_Timestamp
+m1	None	NULL
+m2	None	NULL
+SET time_zone= DEFAULT;
+connection master1;
+DROP TABLE t1;
+connection slave;
+connection master2;
+DROP TABLE t2;
+connection slave;
+connection slave;
+STOP ALL SLAVES;
+Warnings:
+Note	1938	SLAVE 'm2' stopped
+Note	1938	SLAVE 'm1' stopped
+include/reset_master_slave.inc
+disconnect slave;
+connection master1;
+include/reset_master_slave.inc
+disconnect master1;
+connection master2;
+include/reset_master_slave.inc
+disconnect master2;
+# End of until_timestamp.test
