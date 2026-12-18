@@ -728,4 +728,24 @@ flush tables;
 select * from t1 order by vec_distance_euclidean(v, vec_fromtext('[1]')) limit 1;
 ERROR HY000: Index for table 't1' is corrupt; try to repair it
 drop table t1, t2;
+#
+# MDEV-35321 INDEX_STATISTICS does not show the use of a vector key
+#
+set @userstat.save= @@userstat;
+set global userstat=1;
+flush index_statistics;
+create table t (b vector(1) not null, vector(b));
+insert into t values (0x31313131),(0x32323232),(0x33333333);
+explain select * from t order by vec_distance_euclidean(b,0x30303030) limit 2;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t	index	NULL	b	6	NULL	2	
+select * from t order by vec_distance_euclidean(b,0x30303030) limit 2;
+b
+1111
+2222
+show index_statistics;
+Table_schema	Table_name	Index_name	Rows_read	Queries
+test	t	b	2	1
+drop table t;
+set global userstat= @userstat.save;
 # End of 11.8 tests
