@@ -1,0 +1,31 @@
+#
+# MDEV-43169 aria_read_log destroys or keeps a table it cannot open,
+# such as an encrypted table
+#
+CREATE TABLE t1 (a INT) ENGINE=Aria TRANSACTIONAL=1;
+# restart
+SET GLOBAL aria_log_purge_type= external;
+RENAME TABLE t1 TO t2;
+DROP TABLE t2;
+SET GLOBAL aria_encrypt_tables= ON;
+CREATE TABLE t2 (a INT) ENGINE=Aria TRANSACTIONAL=1;
+INSERT INTO t2 VALUES (1), (2), (3);
+# From redo_rename_table on (t1: copy of t2): exit status 1
+Table './test/t1' to be renamed to './test/t2'; old-name table can't be opened (Error: 199), can't rename it
+Got error 199 when executing record redo_rename_table
+aria_read_log: FAILED
+# From redo_rename_table on: exit status 1
+Table './test/t1' to be renamed to './test/t2'; old-name table is ok for renaming; new-name table can't be opened (Error: 199), can't rename it
+Got error 199 when executing record redo_rename_table
+aria_read_log: FAILED
+# From redo_drop_table on: exit status 1
+Table './test/t2', can't be opened (Error: 199), can't drop it
+Got error 199 when executing record redo_drop_table
+aria_read_log: FAILED
+# From redo_create_table on: exit status 1
+Table './test/t2' can't be opened (Error: 199), can't recreate it
+Got error 199 when executing record redo_create_table
+aria_read_log: FAILED
+# restart
+DROP TABLE t2;
+# End of 10.11 tests
