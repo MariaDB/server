@@ -1,0 +1,53 @@
+#
+# MDEV-15854 sys.uuid_to_bin()
+#
+SELECT sys.uuid_to_bin(NULL);
+sys.uuid_to_bin(NULL)
+NULL
+SELECT sys.uuid_to_bin(NULL, 1);
+sys.uuid_to_bin(NULL, 1)
+NULL
+SELECT HEX(sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db'));
+HEX(sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db'))
+6CCD780CBABA102695645B8C656024DB
+SELECT HEX(sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db', 0));
+HEX(sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db', 0))
+6CCD780CBABA102695645B8C656024DB
+SELECT HEX(sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db', 1));
+HEX(sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db', 1))
+1026BABA6CCD780C95645B8C656024DB
+SELECT HEX(sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db', 7));
+HEX(sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db', 7))
+1026BABA6CCD780C95645B8C656024DB
+SELECT HEX(sys.uuid_to_bin('6CCD780CBABA102695645B8C656024DB', 1));
+HEX(sys.uuid_to_bin('6CCD780CBABA102695645B8C656024DB', 1))
+1026BABA6CCD780C95645B8C656024DB
+SELECT HEX(sys.uuid_to_bin('{6ccd780c-baba-1026-9564-5b8c656024db}', 1));
+HEX(sys.uuid_to_bin('{6ccd780c-baba-1026-9564-5b8c656024db}', 1))
+1026BABA6CCD780C95645B8C656024DB
+SELECT LENGTH(sys.uuid_to_bin(UUID()));
+LENGTH(sys.uuid_to_bin(UUID()))
+16
+SELECT sys.bin_to_uuid(sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db', 1), 1);
+sys.bin_to_uuid(sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db', 1), 1)
+6ccd780c-baba-1026-9564-5b8c656024db
+CREATE TABLE t1 (id INT, u CHAR(36));
+INSERT INTO t1 VALUES
+(1, '00000001-0000-11ef-8000-000000000000'),
+(2, '00000000-0001-11ef-8000-000000000000'),
+(3, '00000000-0000-11f0-8000-000000000000');
+SELECT id FROM t1 ORDER BY sys.uuid_to_bin(u, 1);
+id
+1
+2
+3
+DROP TABLE t1;
+SELECT sys.uuid_to_bin('nope');
+ERROR HY000: Incorrect string value: 'nope' for function uuid_to_bin
+SELECT sys.uuid_to_bin('');
+ERROR HY000: Incorrect string value: '' for function uuid_to_bin
+SELECT sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024dg', 1);
+ERROR HY000: Incorrect string value: '6ccd780c-baba-1026-9564-5b8c656024dg' for function uuid_to_bin
+SELECT sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db\n');
+ERROR HY000: Incorrect string value: '6ccd780c-baba-1026-9564-5b8c656024db
+' for function uuid_to_bin
