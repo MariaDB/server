@@ -7798,9 +7798,24 @@ public:
 class Item_cache_temporal: public Item_cache_int
 {
 protected:
+  /*
+    The value is cached in comparison mode (TIME_FUZZY_DATES), as needed by
+    val_datetime_packed() and val_time_packed(). In this mode a bad value,
+    e.g. CAST('x' AS DATETIME), is converted to a zero (or invalid) date,
+    while outside of comparison (val_str(), val_int(), is_null(), etc)
+    the cached item returns NULL for it. Remember that case, so the cache
+    returns the same as the cached item in all contexts (MDEV-42714).
+  */
+  bool m_null_outside_comparison;
   Item_cache_temporal(THD *thd, const Type_handler *handler);
+  void set_null_outside_comparison(THD *thd, bool had_conditions);
+  bool cache_packed_value(THD *thd, bool time);
 public:
   bool cache_value() override;
+  bool is_null() override
+  {
+    return !has_value() || m_null_outside_comparison;
+  }
   bool get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t fuzzydate) override;
   int save_in_field(Field *field, bool no_conversions) override;
   bool setup(THD *thd, Item *item) override
