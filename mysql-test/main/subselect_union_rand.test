@@ -26,3 +26,26 @@ SELECT
 FROM t1;
 --enable_result_log
 DROP TABLE t1;
+
+--echo #
+--echo # MDEV-32290: Assertion cache != NULL in sub_select_cache
+--echo #
+
+SELECT (SELECT @d EXCEPT SELECT 1 FROM (SELECT 1 a UNION SELECT 2) x
+                         JOIN (SELECT 1 b UNION SELECT 2) y)
+FROM (SELECT 1 c UNION SELECT 2) z;
+
+SELECT (SELECT 1 FROM (SELECT 1 a UNION SELECT 2) x
+                 JOIN (SELECT 1 b UNION SELECT 2) y
+        EXCEPT SELECT @d)
+FROM (SELECT 1 c UNION SELECT 2) z;
+
+CREATE TABLE t1 (a VARCHAR(100) NOT NULL);
+INSERT INTO t1 VALUES ('a'),('b');
+SELECT 1 FROM t1 GROUP BY a
+HAVING EXISTS (SELECT 1 FROM t1 x NATURAL JOIN (SELECT 1 FROM t1) dt1
+               UNION
+               SELECT 1 FROM (SELECT LAST_INSERT_ID(1)) dt2);
+DROP TABLE t1;
+
+--echo # End of 11.4 tests
