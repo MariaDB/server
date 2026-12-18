@@ -1085,8 +1085,12 @@ update_begin:
       if (need_update)
       {
         if (table->versioned(VERS_TIMESTAMP) &&
-            thd->lex->sql_command == SQLCOM_DELETE)
-          table->vers_update_end();
+            thd->lex->sql_command == SQLCOM_DELETE &&
+            table->vers_update_end(true))
+        {
+          error= 1;
+          break;
+        }
 
         if ((res= table_list->view_check_option(thd, ignore)) !=
             VIEW_CHECK_OK)
@@ -1194,7 +1198,7 @@ error:
             flags|= ME_FATAL; /* Other handler errors are fatal */
 
           prepare_record_for_error_message(error, table);
-          table->file->print_error(error,MYF(flags));
+          table->file->print_error_if_not_reported(error, MYF(flags));
           error= 1;
           break;
         }
@@ -2819,7 +2823,7 @@ error:
       flags|= ME_FATAL; /* Other handler errors are fatal */
 
     prepare_record_for_error_message(error, table);
-    table->file->print_error(error,MYF(flags));
+    table->file->print_error_if_not_reported(error, MYF(flags));
     DBUG_RETURN(1);
   } // for (cur_table)
   DBUG_RETURN(0);
@@ -3127,7 +3131,7 @@ int multi_update::do_updates()
 err:
   {
     prepare_record_for_error_message(local_error, err_table);
-    err_table->file->print_error(local_error,MYF(ME_FATAL));
+    err_table->file->print_error_if_not_reported(local_error, MYF(ME_FATAL));
   }
 
 err2:

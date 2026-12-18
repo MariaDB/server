@@ -800,4 +800,78 @@ select * from t;
 id	v	g	note
 2	20	40	new
 drop table t;
+#
+# MDEV-40162 Server silently accepts explicit inserts into generated
+#            columns of temporary tables instead of returning an error
+#
+create temporary table t1 (a int, v int as (a+1) virtual, s int as (a+2) stored);
+insert into t1 (a, v) values (1, 99);
+ERROR HY000: The value specified for generated column 'v' in table 't1' has been ignored
+insert into t1 (a, s) values (1, 99);
+ERROR HY000: The value specified for generated column 's' in table 't1' has been ignored
+insert into t1 set a= 1, v= 99;
+ERROR HY000: The value specified for generated column 'v' in table 't1' has been ignored
+insert into t1 (a, v) select 1, 99;
+ERROR HY000: The value specified for generated column 'v' in table 't1' has been ignored
+replace into t1 (a, s) values (1, 99);
+ERROR HY000: The value specified for generated column 's' in table 't1' has been ignored
+insert into t1 (a, v, s) values (1, default, default);
+update t1 set v= 99;
+ERROR HY000: The value specified for generated column 'v' in table 't1' has been ignored
+update t1 set s= 99;
+ERROR HY000: The value specified for generated column 's' in table 't1' has been ignored
+set @save_sql_mode= @@sql_mode;
+set sql_mode= '';
+insert into t1 (a, v, s) values (2, 99, 99);
+Warnings:
+Warning	1906	The value specified for generated column 'v' in table 't1' has been ignored
+Warning	1906	The value specified for generated column 's' in table 't1' has been ignored
+insert into t1 values (4, 99, 99);
+Warnings:
+Warning	1906	The value specified for generated column 'v' in table 't1' has been ignored
+Warning	1906	The value specified for generated column 's' in table 't1' has been ignored
+update t1 set v= 99, s= 99 where a = 1;
+Warnings:
+Warning	1906	The value specified for generated column 'v' in table 't1' has been ignored
+Warning	1906	The value specified for generated column 's' in table 't1' has been ignored
+set sql_mode= @save_sql_mode;
+select * from t1;
+a	v	s
+1	2	3
+2	3	4
+4	5	6
+# Internal temporary tables accept values of generated columns
+select * from t1 union select * from t1;
+a	v	s
+1	2	3
+2	3	4
+4	5	6
+select * from (select * from t1 limit 10) dt;
+a	v	s
+1	2	3
+2	3	4
+4	5	6
+# IGNORE gives a warning
+insert ignore into t1 (a, v) values (3, 99);
+Warnings:
+Warning	1906	The value specified for generated column 'v' in table 't1' has been ignored
+# A copy of the table gets plain columns
+create temporary table t3 select * from t1;
+show create table t3;
+Table	Create Table
+t3	CREATE TEMPORARY TABLE `t3` (
+  `a` int(11) DEFAULT NULL,
+  `v` int(11) DEFAULT NULL,
+  `s` int(11) DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+select * from t3 order by a;
+a	v	s
+1	2	3
+2	3	4
+3	4	5
+4	5	6
+drop temporary table t3;
+drop temporary table t1;
+create temporary table t1 (a int, v int as (a+1) virtual) select 1 as a, 99 as v;
+ERROR HY000: The value specified for generated column 'v' in table 't1' has been ignored
 # End of 10.11 tests

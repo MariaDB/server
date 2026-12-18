@@ -310,4 +310,246 @@ id	ok
 1	1
 2	1
 drop table t1, log;
+#
+# MDEV-41720 Stored generated column over row_end is stale in history
+#            row after DELETE; vers_update_end() ignores vcol errors
+#
+create table t1 (id int primary key, x int,
+rs timestamp(6) as row start invisible,
+re timestamp(6) as row end invisible,
+period for system_time (rs, re),
+v int as (year(re)) stored,
+v2 int as (v + x) stored,
+vi int as (year(re) + x) virtual,
+vv int as (year(re)) virtual,
+s int as (vv + x) stored,
+key (vi))
+with system versioning;
+create table t2 (x int);
+set timestamp= unix_timestamp('2020-01-01 00:00:00');
+insert t1 (id, x) values (1, 1), (2, 2), (3, 3), (4, 4);
+insert t2 values (1);
+set timestamp= unix_timestamp('2020-01-02 00:00:00');
+delete from t1 where id = 3;
+replace t1 (id, x) values (2, 20);
+delete t1 from t1, t2 where id = 4;
+set timestamp= default;
+select id, x, v = year(re) as v_ok, v2 = year(re) + x as v2_ok,
+vi = year(re) + x as vi_ok, s = year(re) + x as s_ok
+from t1 for system_time all order by id, re;
+id	x	v_ok	v2_ok	vi_ok	s_ok
+1	1	1	1	1	1
+2	2	1	1	1	1
+2	20	1	1	1	1
+3	3	1	1	1	1
+4	4	1	1	1	1
+select count(*) from t1 for system_time all force index (vi) where vi < 2038;
+count(*)
+3
+check table t1 extended;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+drop table t1, t2;
+# Error in the expression of a generated column over row_end
+create table t1 (id int primary key,
+rs timestamp(6) as row start invisible,
+re timestamp(6) as row end invisible,
+period for system_time (rs, re),
+v bigint as ((-9223372036854775807 - 1) +
+(cast(unix_timestamp(re) as signed) - 2147483648)) stored)
+with system versioning;
+create table t2 (id int);
+# Each statement uses its own row: with a non-transactional engine
+# a failed UPDATE keeps the changed current row
+insert t1 (id) values (1), (2), (3), (4), (5), (6), (7), (8);
+insert t2 values (2), (4);
+create table t3 (id int);
+create table t4 (id int);
+insert t3 values (7), (70);
+insert t4 values (8), (80);
+# DELETE
+delete from t1 where id = 1;
+ERROR 22003: BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+show warnings;
+Level	Code	Message
+Error	1690	BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+# Multi-table DELETE
+delete t1 from t1, t2 where t1.id = t2.id and t2.id = 2;
+ERROR 22003: BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+show warnings;
+Level	Code	Message
+Error	1690	BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+# UPDATE
+update t1 set id = 13 where id = 3;
+ERROR 22003: BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+show warnings;
+Level	Code	Message
+Error	1690	BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+# Multi-table UPDATE
+update t1, t2 set t1.id = 14 where t1.id = t2.id and t2.id = 4;
+ERROR 22003: BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+show warnings;
+Level	Code	Message
+Error	1690	BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+# REPLACE
+replace t1 (id) values (5);
+ERROR 22003: BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+show warnings;
+Level	Code	Message
+Error	1690	BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+# INSERT ... ON DUPLICATE KEY UPDATE
+insert t1 (id) values (6) on duplicate key update id = 16;
+ERROR 22003: BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+show warnings;
+Level	Code	Message
+Error	1690	BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+# IGNORE does not turn the error into a warning, as for the current row
+delete ignore from t1 where id = 1;
+ERROR 22003: BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+show warnings;
+Level	Code	Message
+Error	1690	BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+delete ignore t1 from t1, t2 where t1.id = t2.id and t2.id = 2;
+ERROR 22003: BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+show warnings;
+Level	Code	Message
+Error	1690	BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+# Multi-table DELETE that deletes from t1 after the join
+delete t1 from t3 straight_join t1 where t1.id = t3.id;
+ERROR 22003: BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+show warnings;
+Level	Code	Message
+Error	1690	BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+delete ignore t1 from t4 straight_join t1 where t1.id = t4.id;
+ERROR 22003: BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+show warnings;
+Level	Code	Message
+Error	1690	BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+update ignore t1 set id = 15 where id = 5;
+ERROR 22003: BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+show warnings;
+Level	Code	Message
+Error	1690	BIGINT value is out of range in '-9223372036854775807 - 1 + (cast(unix_timestamp(`test`.`t1`.`re`) as signed) - 2147483648)'
+# Stored procedure handler catches the error
+create procedure p()
+begin
+declare continue handler for sqlexception select 'caught' as res;
+delete from t1 where id = 1;
+update t1 set id = 11 where id = 1;
+end $$
+call p();
+res
+caught
+res
+caught
+drop procedure p;
+# No history row was written
+select count(*) from t1;
+count(*)
+8
+select count(*) from t1 for system_time all;
+count(*)
+8
+drop table t1, t2, t3, t4;
+# Value of a generated column over row_end that does not fit
+create table t1 (id int primary key,
+rs timestamp(6) as row start invisible,
+re timestamp(6) as row end invisible,
+period for system_time (rs, re),
+v tinyint as (if(year(re) >= 2038, 0, year(re))) stored)
+with system versioning;
+set timestamp= unix_timestamp('2020-01-01 00:00:00');
+insert t1 (id) values (1), (2), (3);
+set timestamp= unix_timestamp('2020-01-02 00:00:00');
+# In strict mode DELETE and UPDATE fail, as for the current row
+delete from t1 where id = 1;
+ERROR 22003: Out of range value for column 'v' at row 1
+update t1 set id = 13 where id = 3;
+ERROR 22003: Out of range value for column 'v' at row 1
+select count(*) from t1 for system_time all;
+count(*)
+3
+# DELETE IGNORE, and DELETE outside strict mode, cut it with a warning
+delete ignore from t1 where id = 1;
+Warnings:
+Warning	1264	Out of range value for column 'v' at row 1
+set @save_sql_mode= @@sql_mode;
+set sql_mode= '';
+delete from t1 where id = 2;
+Warnings:
+Warning	1264	Out of range value for column 'v' at row 1
+set sql_mode= @save_sql_mode;
+select id, v from t1 for system_time all where id in (1, 2) order by id;
+id	v
+1	127
+2	127
+set timestamp= default;
+drop table t1;
+# Value of a generated column not over row_end that does not fit is
+# not checked again by DELETE
+create table t1 (id int primary key, a int,
+rs timestamp(6) as row start invisible,
+re timestamp(6) as row end invisible,
+period for system_time (rs, re),
+w tinyint as (a) stored,
+x tinyint as (a) virtual, key(x))
+with system versioning;
+set @save_sql_mode= @@sql_mode;
+set sql_mode= '';
+insert t1 (id, a) values (1, 1000), (2, 1000), (3, 1000);
+Warnings:
+Warning	1264	Out of range value for column 'w' at row 1
+Warning	1264	Out of range value for column 'x' at row 1
+Warning	1264	Out of range value for column 'w' at row 2
+Warning	1264	Out of range value for column 'x' at row 2
+Warning	1264	Out of range value for column 'w' at row 3
+Warning	1264	Out of range value for column 'x' at row 3
+set sql_mode= @save_sql_mode;
+delete from t1 where id = 1;
+# Also DELETE in a trigger of UPDATE
+create table t2 (id int);
+insert t2 values (2);
+create trigger tr after update on t2 for each row
+delete from t1 where id = new.id;
+update t2 set id = 3;
+select id, w, x from t1 for system_time all order by id;
+id	w	x
+1	127	127
+2	127	127
+3	127	127
+# REPLACE and INSERT ... ON DUPLICATE KEY UPDATE check it as UPDATE
+set sql_mode= '';
+insert t1 (id, a) values (4, 1000);
+Warnings:
+Warning	1264	Out of range value for column 'w' at row 1
+Warning	1264	Out of range value for column 'x' at row 1
+set sql_mode= @save_sql_mode;
+replace t1 (id, a) values (4, 1);
+ERROR 22003: Out of range value for column 'w' at row 1
+insert t1 (id, a) values (4, 1) on duplicate key update a= 1;
+ERROR 22003: Out of range value for column 'w' at row 1
+update t1 set a= 1 where id = 4;
+ERROR 22003: Out of range value for column 'w' at row 1
+drop table t1, t2;
+# DELETE in a trigger of UPDATE checks a generated column over row_end
+create table t1 (id int primary key,
+rs timestamp(6) as row start invisible,
+re timestamp(6) as row end invisible,
+period for system_time (rs, re),
+v tinyint as (if(year(re) >= 2038, 0, year(re))) stored)
+with system versioning;
+create table t2 (id int);
+set timestamp= unix_timestamp('2020-01-01 00:00:00');
+insert t1 (id) values (1);
+insert t2 values (0);
+set timestamp= unix_timestamp('2020-01-02 00:00:00');
+create trigger tr after update on t2 for each row
+delete from t1 where id = new.id;
+update t2 set id = 1;
+ERROR 22003: Out of range value for column 'v' at row 1
+select count(*) from t1 for system_time all;
+count(*)
+1
+set timestamp= default;
+drop table t1, t2;
 # End of 10.11 tests

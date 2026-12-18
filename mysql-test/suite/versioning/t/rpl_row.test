@@ -159,6 +159,95 @@ from t for system_time all order by id, current;
 --connection master
 drop table t;
 --sync_slave_with_master
+
+--echo #
+--echo # MDEV-41720 Stored generated column over row_end is stale in history
+--echo #            row after DELETE; vers_update_end() ignores vcol errors
+--echo #            Unversioned master, versioned slave
+--echo #
+--connection master
+set statement sql_log_bin=0 for
+create table t (id int primary key, x int) engine=innodb;
+--connection slave
+set statement sql_log_bin=0 for
+create table t (id int primary key, x int,
+                rs timestamp(6) as row start invisible,
+                re timestamp(6) as row end invisible,
+                period for system_time (rs, re),
+                v int as (year(re)) stored,
+                vi int as (year(re) + x) virtual, key (vi))
+engine=innodb with system versioning;
+--echo # Slave reads only the columns from the master (minimal row image)
+--source include/stop_slave.inc
+set @old_row_image= @@global.binlog_row_image;
+set global binlog_row_image= minimal;
+--source include/start_slave.inc
+--connection master
+insert t values (1, 1), (2, 2), (3, 3);
+delete from t where id = 1;
+update t set x = 20 where id = 2;
+--sync_slave_with_master
+check table t extended;
+select id, x, v = year(re) as v_ok, vi = year(re) + x as vi_ok
+from t for system_time all order by id, x;
+select id, x from t for system_time all force index (vi) where vi < 2038
+order by id;
+--source include/stop_slave.inc
+set global binlog_row_image= @old_row_image;
+--source include/start_slave.inc
+--connection master
+drop table t;
+--sync_slave_with_master
+
+--echo # Error in the expression of a generated column over row_end
+--echo # stops the slave
+--connection master
+set statement sql_log_bin=0 for
+create table t (id int primary key) engine=innodb;
+--connection slave
+call mtr.add_suppression("Slave SQL.*BIGINT value is out of range");
+call mtr.add_suppression("Slave: BIGINT value is out of range");
+set statement sql_log_bin=0 for
+create table t (id int primary key,
+                rs timestamp(6) as row start invisible,
+                re timestamp(6) as row end invisible,
+                period for system_time (rs, re),
+                v bigint as (9223372036854775807 +
+                             (year(re) between 1971 and 2037)) stored)
+engine=innodb with system versioning;
+--connection master
+insert t values (1), (2);
+delete from t where id = 1;
+let $slave_sql_errno= 1690;
+--source include/wait_for_slave_sql_error_and_skip.inc
+--connection slave
+select id, re > now(6) as current from t for system_time all order by id;
+--connection master
+drop table t;
+--sync_slave_with_master
+--connection master
+
+--echo # Versioned master: value of a generated column not over row_end
+--echo # that does not fit is not checked again by DELETE with the full row
+--echo # image
+create table t (id int primary key, a int,
+  rs timestamp(6) as row start invisible,
+  re timestamp(6) as row end invisible,
+  period for system_time (rs, re),
+  w tinyint as (a) stored,
+  x tinyint as (a) virtual, key(x))
+engine=innodb with system versioning;
+set @save_sql_mode= @@sql_mode;
+set sql_mode= '';
+insert t (id, a) values (1, 1000);
+set sql_mode= @save_sql_mode;
+delete from t where id = 1;
+select id, w, x from t for system_time all;
+--sync_slave_with_master
+select id, w, x from t for system_time all;
+--connection master
+drop table t;
+--sync_slave_with_master
 --connection master
 
 --echo # End of 10.11 tests

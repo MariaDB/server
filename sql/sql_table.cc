@@ -7042,6 +7042,15 @@ static bool fill_alter_inplace_info(THD *thd, TABLE *table,
        about nature of changes than those provided from parser.
   */
   bool maybe_alter_vcol= false;
+  /*
+    Columns of the old table that are dropped or changed so that an
+    expression reading them may give another result. Generated columns that
+    read such columns must be computed again.
+  */
+  MY_BITMAP changed_cols;
+  my_bitmap_map changed_buf[bitmap_buffer_size(MAX_FIELDS) /
+                            sizeof(my_bitmap_map)];
+  my_bitmap_init(&changed_cols, changed_buf, table->s->fields);
   uint field_stored_index= 0;
   for (f_ptr= table->field; (field= *f_ptr); f_ptr++,
                                field_stored_index+= field->stored_in_db())
@@ -7093,6 +7102,7 @@ static bool fill_alter_inplace_info(THD *thd, TABLE *table,
         }
       }
 
+      bool field_value_changes= false;
       if (!is_equal)
       {
         if (field->table->file->can_convert_nocopy(*field, *new_field))
@@ -7103,6 +7113,13 @@ static bool fill_alter_inplace_info(THD *thd, TABLE *table,
             (for example, VARCHAR(300) is changed to VARCHAR(400)).
           */
           ha_alter_info->handler_flags|= ALTER_COLUMN_TYPE_CHANGE_BY_ENGINE;
+          /*
+            The engine keeps the stored value, but with another character
+            set or collation an expression reading the column may give
+            another result.
+          */
+          if (new_field->charset != field->charset())
+            bitmap_set_bit(&changed_cols, field->field_index);
         }
         else
         {
@@ -7110,6 +7127,7 @@ static bool fill_alter_inplace_info(THD *thd, TABLE *table,
           ha_alter_info->handler_flags|= field->stored_in_db()
                                              ? ALTER_STORED_COLUMN_TYPE
                                              : ALTER_VIRTUAL_COLUMN_TYPE;
+          bitmap_set_bit(&changed_cols, field->field_index);
 
           if (table->s->tmp_table == NO_TMP_TABLE)
           {
@@ -7138,6 +7156,8 @@ static bool fill_alter_inplace_info(THD *thd, TABLE *table,
           }
         }
       }
+      else if ((field_value_changes= field->value_changes(*new_field)))
+        bitmap_set_bit(&changed_cols, field->field_index);
 
       if (field->vcol_info || new_field->vcol_info)
       {
@@ -7147,7 +7167,7 @@ static bool fill_alter_inplace_info(THD *thd, TABLE *table,
                                            ALTER_VIRTUAL_COLUMN_TYPE);
         if (field->vcol_info && new_field->vcol_info)
         {
-          bool value_changes= !is_equal;
+          bool value_changes= !is_equal || field_value_changes;
           alter_table_operations alter_expr;
           if (field->stored_in_db())
             alter_expr= ALTER_STORED_GCOL_EXPR;
@@ -7174,6 +7194,9 @@ static bool fill_alter_inplace_info(THD *thd, TABLE *table,
             }
           }
 
+          if (value_changes)
+            bitmap_set_bit(&changed_cols, field->field_index);
+
           if (field->vcol_info->is_in_partitioning_expr() ||
               field->flags & PART_KEY_FLAG || field->stored_in_db())
           {
@@ -7184,7 +7207,10 @@ static bool fill_alter_inplace_info(THD *thd, TABLE *table,
           }
         }
         else /* base <-> stored */
+        {
           ha_alter_info->handler_flags|= ALTER_STORED_COLUMN_TYPE;
+          bitmap_set_bit(&changed_cols, field->field_index);
+        }
       }
 
       /*
@@ -7253,22 +7279,80 @@ static bool fill_alter_inplace_info(THD *thd, TABLE *table,
         ha_alter_info->handler_flags|= ALTER_DROP_STORED_COLUMN;
       else
         ha_alter_info->handler_flags|= ALTER_DROP_VIRTUAL_COLUMN;
+      /*
+        A generated column that stays in the table and reads this column by
+        name now reads another column: the one added or renamed to this name.
+      */
+      bitmap_set_bit(&changed_cols, field->field_index);
     }
   }
 
   if (maybe_alter_vcol)
   {
     /*
-      What if one of the normal columns was altered and it was part of the some
-      virtual column expression?  Currently we don't detect this correctly
-      (FIXME), so let's just say that a vcol *might* be affected if any other
-      column was altered.
+      Generated columns that read a changed column are found by the
+      dependency pass below. This check covers the changes that the pass
+      does not cover (NOT NULL and column options), and type changes,
+      with which any generated column with unchanged definition might be
+      affected.
     */
     if (ha_alter_info->handler_flags & (ALTER_STORED_COLUMN_TYPE |
                                         ALTER_VIRTUAL_COLUMN_TYPE |
                                         ALTER_COLUMN_NOT_NULLABLE |
                                         ALTER_COLUMN_OPTION))
       ha_alter_info->handler_flags|= ALTER_COLUMN_VCOL;
+  }
+
+  /*
+    Find generated columns that keep their definition but read a column from
+    changed_cols, directly or through other generated columns. Their values
+    change too, so they are added to changed_cols, and the loop repeats
+    until no more such columns are found. A stored or indexed one, or one
+    used in partitioning, must be computed again.
+
+    The expressions of generated columns are parsed with the collation of
+    the table as the connection collation (see parse_vcol_defs()). String
+    literals and strings made from numbers get this collation, so with
+    another collation of the table a generated column whose expression
+    makes a string may give another result.
+  */
+  const bool table_cs_changed=
+    ha_alter_info->create_info->default_table_charset &&
+    ha_alter_info->create_info->default_table_charset !=
+    table->s->table_charset;
+  if (table->vfield &&
+      (table_cs_changed || !bitmap_is_clear_all(&changed_cols)))
+  {
+    MY_BITMAP vcol_deps;
+    my_bitmap_map deps_buf[bitmap_buffer_size(MAX_FIELDS) /
+                           sizeof(my_bitmap_map)];
+    my_bitmap_init(&vcol_deps, deps_buf, table->s->fields);
+    bool found;
+    do
+    {
+      found= false;
+      for (Field **vf_ptr= table->vfield; *vf_ptr; vf_ptr++)
+      {
+        Field *vf= *vf_ptr;
+        if (bitmap_is_set(&changed_cols, vf->field_index))
+          continue;
+        if (!table_cs_changed ||
+            !vf->vcol_info->expr->walk(&Item::makes_string_processor, 0, 0))
+        {
+          bitmap_clear_all(&vcol_deps);
+          vf->vcol_info->expr->walk(&Item::register_field_in_bitmap, 1,
+                                    &vcol_deps);
+          if (!bitmap_is_overlapping(&vcol_deps, &changed_cols))
+            continue;
+        }
+        bitmap_set_bit(&changed_cols, vf->field_index);
+        found= true;
+        if (vf->vcol_info->is_in_partitioning_expr() ||
+            vf->flags & PART_KEY_FLAG || vf->stored_in_db())
+          ha_alter_info->handler_flags|= ALTER_COLUMN_VCOL;
+      }
+    }
+    while (found);
   }
 
   new_field_it.init(alter_info->create_list);

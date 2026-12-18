@@ -187,3 +187,50 @@ select * from t1;
 drop table t1;
 
 --echo # End of 10.6 tests
+
+--echo #
+--echo # MDEV-42211 Assertion `0' failed in row_upd_sec_index_entry on UPDATE of
+--echo #            partitioned table with long unique and vcol key
+--echo #
+create table t (c1 int, c2 text, c3 text, c4 text as (concat('v',c2)) virtual,
+                unique (c2,c3), key (c4(10)))
+engine=innodb partition by hash(c1) partitions 2;
+insert into t (c1,c2,c3) values (1,'ab','c'),(2,'a','bc'),(3,'b','c');
+--echo # ('ab','c'), ('a','bc') and ('abc','') have the same long unique hash
+update t set c2='abc',c3='' where c1=1;
+check table t extended;
+select c1, c2, c3, c4 from t force index (c4) order by c4;
+drop table t;
+
+--echo # KEY partitioning
+create table t (c1 int, c2 text, c3 text, c4 text as (concat('v',c2)) virtual,
+                unique (c2,c3), key (c4(10)))
+engine=innodb partition by key(c1) partitions 2;
+insert into t (c1,c2,c3) values (1,'ab','c'),(2,'a','bc'),(3,'b','c');
+update t set c2='abc',c3='' where c1=1;
+check table t extended;
+select c1, c2, c3, c4 from t force index (c4) order by c4;
+drop table t;
+
+--echo # LIST partitioning
+create table t (c1 int, c2 text, c3 text, c4 text as (concat('v',c2)) virtual,
+                unique (c2,c3), key (c4(10)))
+engine=innodb partition by list (c1)
+(partition p0 values in (1,3), partition p1 values in (2));
+insert into t (c1,c2,c3) values (1,'ab','c'),(2,'a','bc'),(3,'b','c');
+update t set c2='abc',c3='' where c1=1;
+check table t extended;
+select c1, c2, c3, c4 from t force index (c4) order by c4;
+drop table t;
+
+--echo # UPDATE of several rows
+create table t (c1 int, c2 text, c3 text, c4 text as (concat('v',c2)) virtual,
+                unique (c2,c3), key (c4(10)))
+engine=innodb partition by hash(c1) partitions 2;
+insert into t (c1,c2,c3) values (1,'ab','c'),(2,'a','bc'),(3,'xy','z'),(4,'x','yz');
+update t set c2=concat(c2,c3), c3='' where c1 in (1,3);
+check table t extended;
+select c1, c2, c3, c4 from t force index (c4) order by c4;
+drop table t;
+
+--echo # End of 10.11 tests

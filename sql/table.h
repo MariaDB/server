@@ -1636,6 +1636,14 @@ public:
   bool vers_write;                      // For versioning
 
   List<Virtual_column_info> vcol_refix_list;
+  /*
+    Number of read calls of a handler that took care of the virtual
+    columns of the row read into record[0] (computed them, or skipped them
+    under keyread). The ha_*() read calls save it before the read, and
+    handler::update_vcols_after_read() compares the saved value with it
+    and increments it.
+  */
+  ulonglong vcol_read_count;
   REGINFO reginfo;			/* field connections */
   MEM_ROOT mem_root;
   /* this is for temporary tables created inside Item_func_group_concat */
@@ -1808,6 +1816,8 @@ public:
   void move_fields(Field **ptr, const uchar *to, const uchar *from);
   void remember_blob_values(String *blob_storage, bool with_stored= false);
   void restore_blob_values(String *blob_storage, bool with_stored= false);
+  void remember_blob_read_values(String *blob_storage);
+  void restore_blob_read_values(String *blob_storage);
   void remember_all_blob_values(String *blob_storage);
   void restore_all_blob_values(String *blob_storage);
   void free_blob_values(String *blob_storage, bool with_stored);
@@ -1956,7 +1966,11 @@ public:
   /* Used in majority of DML (called from fill_record()) */
   bool vers_update_fields();
   /* Used in DELETE, DUP REPLACE and insert history row */
-  void vers_update_end();
+  int vers_update_end(bool deleting_row);
+  /* Used in mark_columns_needed_for_delete() and by slave */
+  void vers_mark_vcols_for_history();
+  /* vf must be written for a history row (see vers_mark_vcols_for_history) */
+  bool vers_vcol_for_history(Field *vf, MY_BITMAP *deps);
   void find_constraint_correlated_indexes();
 
 /** Number of additional fields used in versioned tables */

@@ -6305,6 +6305,17 @@ int Rows_log_event::do_apply_event(rpl_group_info *rgi)
       bitmap_set_bit(table->write_set, table->s->vers.start_fieldno);
       bitmap_set_bit(table->read_set, table->s->vers.end_fieldno);
       bitmap_set_bit(table->write_set, table->s->vers.end_fieldno);
+      /*
+        DELETE or UPDATE from a master with an unversioned table makes a
+        history row (see TABLE::delete_row() and vers_insert_history_row()),
+        so the generated columns over row_end must be read and computed.
+        Whether the table on the master is versioned is known only in
+        find_row(), so they are marked for any DELETE or UPDATE.
+      */
+      if (table->versioned(VERS_TIMESTAMP) &&
+          (get_general_type_code() == DELETE_ROWS_EVENT ||
+           get_general_type_code() == UPDATE_ROWS_EVENT))
+        table->vers_mark_vcols_for_history();
     }
     m_table->mark_columns_per_binlog_row_image();
 
@@ -8775,14 +8786,12 @@ int Delete_rows_log_event::do_exec_row(rpl_group_info *rgi)
     if (likely(!error))
     {
       m_table->mark_columns_per_binlog_row_image();
+      /*
+        TABLE::delete_row() makes the history row as DELETE does: it sets
+        row_end and computes the generated columns that read it.
+      */
       if (m_vers_from_plain && m_table->versioned(VERS_TIMESTAMP))
-      {
-        Field *end= m_table->vers_end_field();
-        store_record(m_table, record[1]);
-        end->set_time();
-        error= m_table->file->ha_update_row(m_table->record[1],
-                                            m_table->record[0]);
-      }
+        error= m_table->delete_row();
       else
       {
         error= m_table->file->ha_delete_row(m_table->record[0]);

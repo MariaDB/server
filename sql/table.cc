@@ -7940,11 +7940,68 @@ void TABLE::mark_columns_needed_for_delete()
     bitmap_set_bit(read_set, s->vers.start_fieldno);
     bitmap_set_bit(read_set, s->vers.end_fieldno);
     bitmap_set_bit(write_set, s->vers.end_fieldno);
+    if (versioned(VERS_TIMESTAMP))
+      vers_mark_vcols_for_history();
     need_signal= true;
   }
 
   if (need_signal)
     file->column_bitmaps_signal();
+}
+
+
+/*
+  Mark generated columns that must be computed for a history row
+
+  DELETE makes the history row from the deleted row, and UPDATE from the
+  old row, by setting row_end (see TABLE::vers_update_end()). A generated
+  column that reads row_end, directly or through other generated columns,
+  has another value in the history row. If it is stored, indexed, used in
+  partitioning or read by an indexed generated column, this value must be
+  written, so the column is marked in read_set together with all columns
+  it reads, and in write_set.
+*/
+
+void TABLE::vers_mark_vcols_for_history()
+{
+  if (!vfield)
+    return;
+  MY_BITMAP deps;
+  my_bitmap_map deps_buf[bitmap_buffer_size(MAX_FIELDS) /
+                         sizeof(my_bitmap_map)];
+  my_bitmap_init(&deps, deps_buf, s->fields);
+
+  for (Field **vf_ptr= vfield; *vf_ptr; vf_ptr++)
+  {
+    Field *vf= *vf_ptr;
+    if (!vers_vcol_for_history(vf, &deps))
+      continue;
+    bitmap_union(read_set, &deps);
+    bitmap_set_bit(read_set, vf->field_index);
+    bitmap_set_bit(write_set, vf->field_index);
+  }
+}
+
+
+/*
+  Whether the generated column vf is stored, indexed, used in partitioning
+  or read by an indexed generated column, and reads row_end, directly or
+  through other generated columns. For such vf deps gets all columns that
+  vf reads.
+*/
+
+bool TABLE::vers_vcol_for_history(Field *vf, MY_BITMAP *deps)
+{
+  if (!vf->stored_in_db() &&
+      !(vf->flags & (PART_KEY_FLAG | FIELD_IN_PART_FUNC_FLAG |
+                     PART_INDIRECT_KEY_FLAG)))
+    return false;
+  MY_BITMAP *save_read_set= read_set;
+  bitmap_clear_all(deps);
+  read_set= deps;
+  mark_virtual_column_deps(vf);
+  read_set= save_read_set;
+  return bitmap_is_set(deps, s->vers.end_fieldno);
 }
 
 
@@ -8460,13 +8517,59 @@ void TABLE::move_fields(Field **ptr, const uchar *to, const uchar *from)
 
 /*
   Generated blob fields handled by remember_blob_values(),
-  restore_blob_values() and free_blob_values()
+  restore_blob_values(), remember_blob_read_values(),
+  restore_blob_read_values() and free_blob_values()
 */
 
 static inline bool is_remembered_blob(const Field *field, bool with_stored)
 {
   return field->flags & BLOB_FLAG &&
          (with_stored || !field->vcol_info->stored_in_db);
+}
+
+
+/*
+  Move the buffer 'buf' (Field_blob::value or Field_blob::read_value) of
+  generated blob fields into blob_storage, leaving it empty.
+
+  @return  Number of values moved into blob_storage
+*/
+
+static uint remember_blob_buffers(Field **vfield, String *blob_storage,
+                                  bool with_stored, String Field_blob::*buf)
+{
+  uint count= 0;
+  for (Field **vfield_ptr= vfield; *vfield_ptr; vfield_ptr++)
+  {
+    if (is_remembered_blob(*vfield_ptr, with_stored))
+    {
+      String &str= static_cast<Field_blob*>(*vfield_ptr)->*buf;
+      memcpy((void*) &blob_storage[count++], (void*) &str, sizeof(str));
+      str.release();
+    }
+  }
+  return count;
+}
+
+
+/*
+  Free what was stored into the buffer 'buf' of generated blob fields since
+  remember_blob_buffers() and move the stored values back.
+*/
+
+static void restore_blob_buffers(Field **vfield, String *blob_storage,
+                                 bool with_stored, String Field_blob::*buf)
+{
+  for (Field **vfield_ptr= vfield; *vfield_ptr; vfield_ptr++)
+  {
+    if (is_remembered_blob(*vfield_ptr, with_stored))
+    {
+      String &str= static_cast<Field_blob*>(*vfield_ptr)->*buf;
+      str.free();
+      memcpy((void*) &str, (void*) blob_storage, sizeof(str));
+      blob_storage++;
+    }
+  }
 }
 
 
@@ -8486,17 +8589,12 @@ static inline bool is_remembered_blob(const Field *field, bool with_stored)
 
 void TABLE::remember_blob_values(String *blob_storage, bool with_stored)
 {
-  Field **vfield_ptr;
-  for (vfield_ptr= vfield; *vfield_ptr; vfield_ptr++)
-  {
-    if (is_remembered_blob(*vfield_ptr, with_stored))
-    {
-      Field_blob *blob= ((Field_blob*) *vfield_ptr);
-      memcpy((void*) blob_storage, (void*) &blob->value, sizeof(blob->value));
-      blob_storage++;
-      blob->value.release();
-    }
-  }
+  uint count= remember_blob_buffers(vfield, blob_storage, with_stored,
+                                    &Field_blob::value);
+  /* The caller sized blob_storage by these counts. */
+  DBUG_ASSERT(with_stored ? count <= s->virtual_fields :
+                            count == s->virtual_not_stored_blob_fields);
+  (void) count;
 }
 
 
@@ -8509,17 +8607,37 @@ void TABLE::remember_blob_values(String *blob_storage, bool with_stored)
 
 void TABLE::restore_blob_values(String *blob_storage, bool with_stored)
 {
-  Field **vfield_ptr;
-  for (vfield_ptr= vfield; *vfield_ptr; vfield_ptr++)
-  {
-    if (is_remembered_blob(*vfield_ptr, with_stored))
-    {
-      Field_blob *blob= ((Field_blob*) *vfield_ptr);
-      blob->value.free();
-      memcpy((void*) &blob->value, (void*) blob_storage, sizeof(blob->value));
-      blob_storage++;
-    }
-  }
+  restore_blob_buffers(vfield, blob_storage, with_stored, &Field_blob::value);
+}
+
+
+/*
+  Move Field_blob::read_value of virtual blob fields into blob_storage,
+  leaving read_value empty. Reading other rows then does not overwrite the
+  buffers that a saved record points to, however many times a read swaps
+  value and read_value.
+
+  @param blob_storage  must hold s->virtual_not_stored_blob_fields values
+*/
+
+void TABLE::remember_blob_read_values(String *blob_storage)
+{
+  uint count= remember_blob_buffers(vfield, blob_storage, false,
+                                    &Field_blob::read_value);
+  /* The caller sized blob_storage by this count. */
+  DBUG_ASSERT(count == s->virtual_not_stored_blob_fields);
+  (void) count;
+}
+
+
+/*
+  Free what was read into Field_blob::read_value since
+  remember_blob_read_values() and move the stored values back
+*/
+
+void TABLE::restore_blob_read_values(String *blob_storage)
+{
+  restore_blob_buffers(vfield, blob_storage, false, &Field_blob::read_value);
 }
 
 
@@ -9829,13 +9947,78 @@ int TABLE::vers_update_fields_vcols()
 }
 
 
-void TABLE::vers_update_end()
+/**
+  Set row_end of the history row to the current time and compute virtual
+  fields, which may depend on it.
+
+  @param deleting_row  DELETE makes the history row (TABLE::delete_row()
+                       not for REPLACE). DELETE does not check values
+                       stored into fields, so only the generated columns
+                       over row_end are checked, as UPDATE checks them;
+                       other generated columns keep the value of the row.
+                       Otherwise (UPDATE, REPLACE, INSERT ... ON DUPLICATE
+                       KEY UPDATE) all generated columns in read_set are
+                       computed with the checks of the statement. In both
+                       cases only the generated columns in read_set are
+                       computed, so the columns over row_end must be there,
+                       for example through vers_mark_vcols_for_history().
+
+  @retval 0               Success
+  @retval HA_ERR_GENERIC  Computing a generated column failed, or with
+                          deleting_row a value of a generated column over
+                          row_end does not fit in strict mode without
+                          IGNORE and not on a slave; the error is in the
+                          diagnostics area
+*/
+int TABLE::vers_update_end(bool deleting_row)
 {
   if (vers_end_field()->store_timestamp(in_use->query_start(),
                                         in_use->query_start_sec_part()))
     DBUG_ASSERT(0);
-  if (vfield)
-    update_virtual_fields(file, VCOL_UPDATE_FOR_WRITE);
+  if (!vfield)
+    return 0;
+  if (!deleting_row)
+    return update_virtual_fields(file, VCOL_UPDATE_FOR_WRITE) ?
+           HA_ERR_GENERIC : 0;
+  {
+    /*
+      The check level of the statement may come from an outer statement,
+      as for DELETE in a trigger
+    */
+    Check_level_instant_set check_level(in_use, CHECK_FIELD_IGNORE);
+    Abort_on_warning_instant_set abort_on_warning(in_use, false);
+    if (update_virtual_fields(file, VCOL_UPDATE_FOR_WRITE))
+      return HA_ERR_GENERIC;
+  }
+
+  /*
+    A value of a generated column over row_end, which is new in the
+    history row, is checked as UPDATE checks it: an error in strict mode
+    without IGNORE and not on a slave, otherwise a warning.
+  */
+  Check_level_instant_set check_level(in_use, CHECK_FIELD_WARN);
+  Abort_on_warning_instant_set abort_on_warning(in_use,
+    in_use->is_strict_mode() && !in_use->lex->ignore &&
+    !in_use->slave_thread);
+  MY_BITMAP deps;
+  my_bitmap_map deps_buf[bitmap_buffer_size(MAX_FIELDS) /
+                         sizeof(my_bitmap_map)];
+  my_bitmap_init(&deps, deps_buf, s->fields);
+  Query_arena backup_arena;
+  in_use->set_n_backup_active_arena(expr_arena, &backup_arena);
+  for (Field **vf_ptr= vfield; *vf_ptr && !in_use->is_error(); vf_ptr++)
+  {
+    Field *vf= *vf_ptr;
+    if (bitmap_is_set(read_set, vf->field_index) &&
+        vers_vcol_for_history(vf, &deps))
+    {
+      DBUG_FIX_WRITE_SET(vf);
+      vf->vcol_info->expr->save_in_field(vf, 0);
+      DBUG_RESTORE_WRITE_SET(vf);
+    }
+  }
+  in_use->restore_active_arena(expr_arena, &backup_arena);
+  return in_use->is_error() ? HA_ERR_GENERIC : 0;
 }
 
 /**

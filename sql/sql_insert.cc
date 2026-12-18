@@ -2015,12 +2015,13 @@ int vers_insert_history_row(TABLE *table)
   }
 
   // Set Sys_end to now()
-  table->vers_update_end();
-
-  Field *row_start= table->vers_start_field();
-  Field *row_end= table->vers_end_field();
-  if (row_start->cmp(row_start->ptr, row_end->ptr) < 0)
-    error= table->file->ha_write_row(table->record[0]);
+  if (!(error= table->vers_update_end(false)))
+  {
+    Field *row_start= table->vers_start_field();
+    Field *row_end= table->vers_end_field();
+    if (row_start->cmp(row_start->ptr, row_end->ptr) < 0)
+      error= table->file->ha_write_row(table->record[0]);
+  }
 
   if (blob_storage)
     table->restore_blob_values(blob_storage, true);
@@ -2480,7 +2481,7 @@ inline
 int Write_record::on_ha_error(int error)
 {
   info->last_errno= error;
-  table->file->print_error(error,MYF(0));
+  table->file->print_error_if_not_reported(error, MYF(0));
   DBUG_PRINT("info", ("Returning error %d", error));
   return restore_on_error();
 }
