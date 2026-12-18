@@ -6663,6 +6663,8 @@ int THD::decide_logging_format(TABLE_LIST *tables)
     bool has_auto_increment_write_tables_not_first= FALSE;
     bool found_first_not_own_table= FALSE;
     bool has_write_tables_with_unsafe_statements= FALSE;
+    /* If a table with a non-deterministic virtual column may be read */
+    bool has_nondeterministic_vcol_reads= FALSE;
     bool blackhole_table_found= 0;
 
     /*
@@ -6783,6 +6785,23 @@ int THD::decide_logging_format(TABLE_LIST *tables)
           has_unsafe_stmt_autoinc_lock_mode=
             table->file->autoinc_lock_mode_stmt_unsafe();
         }
+        /*
+          Any statement using a table with a non-deterministic vcol may read
+          it, so it's unsafe if it changes data, itself or in a stored
+          function. Except a plain INSERT/REPLACE/LOAD target: no
+          ON DUPLICATE KEY UPDATE, no triggers, not a view WITH CHECK OPTION.
+        */
+        if (share->non_deterministic_vcol &&
+            (lex->requires_prelocking() ||
+             ((sql_command_flags[lex->sql_command] & CF_CHANGES_DATA) &&
+              (sql_command_flags[lex->sql_command] &
+               CF_CAN_GENERATE_ROW_EVENTS))) &&
+            !(tbl->top_table() == lex->query_tables &&
+              (sql_command_flags[lex->sql_command] & CF_INSERTS_DATA) &&
+              lex->duplicates != DUP_UPDATE &&
+              !table->triggers &&
+              !tbl->top_table()->effective_with_check))
+          has_nondeterministic_vcol_reads= true;
       }
 
       if (tbl->lock_type >= TL_FIRST_WRITE)
@@ -6852,6 +6871,10 @@ int THD::decide_logging_format(TABLE_LIST *tables)
         lex->set_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_AUTOINC_NOT_FIRST);
 
       if (has_write_tables_with_unsafe_statements)
+        lex->set_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_SYSTEM_FUNCTION);
+
+      /* The table loop above found a non-deterministic vcol that may be read */
+      if (has_nondeterministic_vcol_reads)
         lex->set_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_SYSTEM_FUNCTION);
 
       if (has_unsafe_stmt_autoinc_lock_mode)

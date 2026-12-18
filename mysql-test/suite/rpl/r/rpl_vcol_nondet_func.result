@@ -1,0 +1,126 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-10436 non-deterministic vcol does not force rbr
+#
+# A stored function reads the virtual column and writes a table. It can
+# be called from something other than INSERT, UPDATE or DELETE.
+#
+CREATE TABLE r (a INT, b VARCHAR(36)) ENGINE=InnoDB;
+CREATE TABLE t1 (a INT, b VARCHAR(36) AS (UUID()) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO t1 (a) VALUES (1),(2);
+CREATE FUNCTION f_read() RETURNS INT
+BEGIN
+INSERT INTO r SELECT a, b FROM t1;
+RETURN 1;
+END|
+CREATE PROCEDURE p_if()
+BEGIN
+IF f_read()=1 THEN SET @d= 1; END IF;
+END|
+CREATE PROCEDURE p_while()
+BEGIN
+DECLARE i INT DEFAULT 0;
+WHILE i < 1 AND f_read()=1 DO SET i= i+1; END WHILE;
+END|
+CREATE PROCEDURE p_case()
+BEGIN
+CASE f_read() WHEN 1 THEN SET @d= 1; ELSE SET @d= 2; END CASE;
+END|
+CREATE PROCEDURE p_repeat()
+BEGIN
+REPEAT SET @d= 1; UNTIL f_read()=1 END REPEAT;
+END|
+CREATE PROCEDURE p_for()
+BEGIN
+FOR i IN f_read()..1 DO SET @d= 1; END FOR;
+END|
+CREATE PROCEDURE p_declare()
+BEGIN
+DECLARE x INT DEFAULT f_read();
+SET @d= x;
+END|
+CREATE PROCEDURE p_cursor()
+BEGIN
+DECLARE x INT;
+DECLARE c CURSOR(p INT) FOR SELECT p;
+OPEN c(f_read());
+FETCH c INTO x;
+CLOSE c;
+END|
+connection master;
+CALL p_if();
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+TRUNCATE TABLE r;
+DROP PROCEDURE p_if;
+connection master;
+CALL p_while();
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+TRUNCATE TABLE r;
+DROP PROCEDURE p_while;
+connection master;
+CALL p_case();
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+TRUNCATE TABLE r;
+DROP PROCEDURE p_case;
+connection master;
+CALL p_repeat();
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+TRUNCATE TABLE r;
+DROP PROCEDURE p_repeat;
+connection master;
+CALL p_for();
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+TRUNCATE TABLE r;
+DROP PROCEDURE p_for;
+connection master;
+CALL p_declare();
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+TRUNCATE TABLE r;
+DROP PROCEDURE p_declare;
+connection master;
+CALL p_cursor();
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+TRUNCATE TABLE r;
+DROP PROCEDURE p_cursor;
+connection master;
+SHOW DATABASES WHERE f_read()=1;
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+TRUNCATE TABLE r;
+# A function that uses no such table is still logged as a statement
+CREATE FUNCTION f_plain() RETURNS INT
+BEGIN
+INSERT INTO r VALUES (9, 'x');
+RETURN 1;
+END|
+CREATE PROCEDURE p_if()
+BEGIN
+IF f_plain()=1 THEN SET @d= 1; END IF;
+END|
+connection master;
+CALL p_if();
+# logged as: STATEMENT
+# slave error: 0
+# same data on master and slave: 1
+TRUNCATE TABLE r;
+DROP PROCEDURE p_if;
+DROP FUNCTION f_plain;
+DROP FUNCTION f_read;
+DROP TABLE t1, r;
+include/rpl_end.inc
