@@ -2507,6 +2507,26 @@ show create table t3;
 drop tables t1, t2, t3;
 
 --echo #
+--echo # MDEV-41969 Compound ALTER TABLE drops the implicit NULL default from
+--echo # a nullable column
+--echo #
+create table t1 (id int);
+alter table t1 add column a int default 9, alter column a drop default,
+               add column b int not null default 9, alter column b drop default;
+show create table t1;
+select column_name, column_default is null as no_default, is_nullable
+  from information_schema.columns
+  where table_schema='test' and table_name='t1' order by ordinal_position;
+set @save_sql_mode= @@sql_mode;
+set sql_mode='STRICT_ALL_TABLES';
+insert into t1 (id, a, b) values (1, default, 2);
+--error ER_NO_DEFAULT_FOR_FIELD
+insert into t1 (id, a) values (2, 3);
+set sql_mode= @save_sql_mode;
+select * from t1;
+drop table t1;
+
+--echo #
 --echo # End of 10.11 tests
 --echo #
 
