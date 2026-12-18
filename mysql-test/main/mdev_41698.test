@@ -1,5 +1,9 @@
 --source include/have_innodb.inc
 
+--echo #
+--echo # MDEV-41698: Wrong result from index lookup on CHAR(n)
+--echo #
+
 SET NAMES utf8mb4;
 
 CREATE TABLE t1 (
@@ -123,3 +127,5 @@ SELECT HEX(v) FROM t1 WHERE v = 'ss';
 SELECT COUNT(*) FROM t1 WHERE v = 's ';
 
 DROP TABLE t1;
+
+--echo End of 11.4 tests
