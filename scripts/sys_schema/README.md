@@ -3466,6 +3466,37 @@ mariadb> select * from waits_global_by_latency;
 
 ### Functions
 
+#### bin_to_uuid
+
+##### Description
+
+Converts a 16 byte binary UUID to a value of the UUID data type.
+If in_swap_flag is non-zero, undoes the swap done by `uuid_to_bin(..., 1)`.
+
+Compatible with the MySQL `BIN_TO_UUID()` function.
+
+##### Parameters
+
+* in_bin (VARBINARY(16)): A 16 byte binary UUID.
+* in_swap_flag (INT, default 0): 0 to keep the byte order, non-zero to swap back.
+
+##### Returns
+
+UUID, or NULL if in_bin is NULL. Values that the UUID data type does not accept
+(version 8 or higher with variant 0) give NULL and a warning, as `CAST(... AS UUID)` does.
+An error is raised if in_bin is not 16 bytes long.
+
+##### Example
+```SQL
+mariadb> SELECT sys.bin_to_uuid(UNHEX('1026BABA6CCD780C95645B8C656024DB'), 1) AS uuid;
++--------------------------------------+
+| uuid                                 |
++--------------------------------------+
+| 6ccd780c-baba-1026-9564-5b8c656024db |
++--------------------------------------+
+1 row in set (0.00 sec)
+```
+
 #### extract_schema_from_file_name
 
 ##### Description
@@ -3673,6 +3704,34 @@ mariadb> select format_time(34234);
 +--------------------+
 | 34.23 ns           |
 +--------------------+
+1 row in set (0.00 sec)
+```
+
+#### is_uuid
+
+##### Description
+
+Checks whether a string is a valid UUID in text form: 32 hex digits,
+the 8-4-4-4-12 dashed form, or the dashed form inside curly braces.
+
+Compatible with the MySQL `IS_UUID()` function.
+
+##### Parameters
+
+* in_uuid (TEXT): The string to check.
+
+##### Returns
+
+TINYINT: 1 if valid, 0 if not, NULL if in_uuid is NULL.
+
+##### Example
+```SQL
+mariadb> SELECT sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024db') AS valid;
++-------+
+| valid |
++-------+
+|     1 |
++-------+
 1 row in set (0.00 sec)
 ```
 
@@ -4119,6 +4178,36 @@ Query OK, 0 rows affected (0.00 sec)
 IF (@sys.statement_truncate_len IS NULL) THEN
     SET @sys.statement_truncate_len = sys.sys_get_config('statement_truncate_len', 64);
 END IF;
+```
+
+#### uuid_to_bin
+
+##### Description
+
+Converts a UUID in text form to a 16 byte binary string.
+If in_swap_flag is non-zero, the time-low and time-high parts are swapped,
+so that time-based UUIDs sort in creation order.
+
+Compatible with the MySQL `UUID_TO_BIN()` function.
+
+##### Parameters
+
+* in_uuid (TEXT): A UUID in any form accepted by `is_uuid()`.
+* in_swap_flag (INT, default 0): 0 to keep the byte order, non-zero to swap.
+
+##### Returns
+
+BINARY(16), or NULL if in_uuid is NULL. An error is raised if in_uuid is not a valid UUID.
+
+##### Example
+```SQL
+mariadb> SELECT HEX(sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db', 1)) AS bin;
++----------------------------------+
+| bin                              |
++----------------------------------+
+| 1026BABA6CCD780C95645B8C656024DB |
++----------------------------------+
+1 row in set (0.00 sec)
 ```
 
 #### version_major
