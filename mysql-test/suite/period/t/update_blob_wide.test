@@ -1,0 +1,24 @@
+--echo #
+--echo # MDEV-43208 UPDATE FOR PORTION OF on a table with thousands of blob
+--echo # columns and a BEFORE INSERT trigger must not need a big stack
+--echo #
+--echo # TABLE::period_make_insert() keeps two values for every blob. The
+--echo # storage must not be allocated on the stack if it is big, else the
+--echo # statement fails with ER_STACK_OVERRUN_NEED_MORE.
+--echo #
+
+--source include/have_sequence.inc
+
+SET SESSION group_concat_max_len=10000000;
+let $cols= `SELECT GROUP_CONCAT(CONCAT('c',seq,' TINYBLOB NOT NULL') SEPARATOR ',') FROM seq_1_to_2800`;
+let $vals= `SELECT GROUP_CONCAT('''v''' SEPARATOR ',') FROM seq_1_to_2800`;
+--disable_query_log
+eval CREATE TABLE t1 (id INT, $cols, s DATE, e DATE, PERIOD FOR p(s,e)) ENGINE=MyISAM;
+eval INSERT INTO t1 VALUES (1, $vals, '2020-01-01', '2020-12-31');
+--enable_query_log
+CREATE TRIGGER trb BEFORE INSERT ON t1 FOR EACH ROW SET NEW.c1= 'x';
+UPDATE t1 FOR PORTION OF p FROM '2020-03-01' TO '2020-06-01' SET c2='m';
+SELECT s, e, c1, c2, c2800 FROM t1 ORDER BY s;
+DROP TABLE t1;
+
+--echo # End of 10.11 tests

@@ -1,0 +1,18 @@
+#
+# MDEV-43208 UPDATE FOR PORTION OF on a table with thousands of blob
+# columns and a BEFORE INSERT trigger must not need a big stack
+#
+# TABLE::period_make_insert() keeps two values for every blob. The
+# storage must not be allocated on the stack if it is big, else the
+# statement fails with ER_STACK_OVERRUN_NEED_MORE.
+#
+SET SESSION group_concat_max_len=10000000;
+CREATE TRIGGER trb BEFORE INSERT ON t1 FOR EACH ROW SET NEW.c1= 'x';
+UPDATE t1 FOR PORTION OF p FROM '2020-03-01' TO '2020-06-01' SET c2='m';
+SELECT s, e, c1, c2, c2800 FROM t1 ORDER BY s;
+s	e	c1	c2	c2800
+2020-01-01	2020-03-01	x	v	v
+2020-03-01	2020-06-01	v	m	v
+2020-06-01	2020-12-31	x	v	v
+DROP TABLE t1;
+# End of 10.11 tests
