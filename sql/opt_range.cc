@@ -9750,7 +9750,7 @@ Item_bool_func::get_mm_leaf(RANGE_OPT_PARAM *param,
   DBUG_ENTER("Item_bool_func::get_mm_leaf");
   DBUG_ASSERT(value); // IS NULL and IS NOT NULL are handled separately
   if (key_part->image_type != Field::itRAW)
-    DBUG_RETURN(0);   // e.g. SPATIAL index
+    DBUG_RETURN(0);   // e.g. SPATIAL or JSON ARRAY index
   DBUG_RETURN(field->get_mm_leaf(param, key_part, this,
                                  functype_to_scalar_comparison_op(functype),
                                  value));
@@ -10996,12 +10996,13 @@ key_and(RANGE_OPT_PARAM *param, SEL_ARG *key1, SEL_ARG *key2, uint clone_flag)
   if ((key1->min_flag | key2->min_flag) & GEOM_FLAG)
   {
     /*
-      Combining two GEOM_FLAG trees is done elsewhere, so here it
-      means that one SEL_ARG has GEOM_FLAG and the other doesn't, like
-      MBRIntersects and IS NULL - which is impossible for spatial indexes
-      but possible for ARRAY
+      Two GEOM_FLAG trees never get here: SEL_ARG_ARRAYs are merged
+      above, and each RTREE predicate gets its own key part
+      (get_claimed_key_part()). A GEOM_FLAG tree and a plain one on the
+      same key part can't happen either (no plain leaves are built on
+      RTREE or ARRAY key parts).
     */
-    DBUG_ASSERT((key1->min_flag ^ key2->min_flag) & GEOM_FLAG);
+    DBUG_ASSERT(0);
     key1->free_tree();
     key2->free_tree();
     return 0;					// Can't optimize this
@@ -11244,23 +11245,6 @@ key_or(RANGE_OPT_PARAM *param, SEL_ARG *key1,SEL_ARG *key2)
     return key_or_array(param, static_cast<SEL_ARG_ARRAY*>(key1),
                         static_cast<SEL_ARG_ARRAY*>(key2));
 
-  if ((key1->min_flag | key2->min_flag) & GEOM_FLAG)
-  {
-    /*
-      Combining two GEOM_FLAG trees is done elsewhere, so here it
-      means that one SEL_ARG has GEOM_FLAG and the other doesn't, like
-      MBRIntersects and IS NULL - which is impossible for spatial indexes
-      but possible for ARRAY
-    */
-    DBUG_ASSERT((key1->min_flag ^ key2->min_flag) & GEOM_FLAG);
-
-    // TODO: this is not used anymore
-    DBUG_ASSERT(0);
-    key1->free_tree();
-    key2->free_tree();
-    return 0;                                   // Can't optimize this
-  }
-
   // If one of the key is MAYBE_KEY then the found region may be bigger
   if (key1->type == SEL_ARG::MAYBE_KEY)
   {
@@ -11273,6 +11257,21 @@ key_or(RANGE_OPT_PARAM *param, SEL_ARG *key1,SEL_ARG *key2)
     key1->free_tree();
     key2->use_count++;
     return key2;
+  }
+
+  if ((key1->min_flag | key2->min_flag) & GEOM_FLAG)
+  {
+    /*
+      Two GEOM_FLAG trees never get here: SEL_ARG_ARRAYs are merged
+      above, and each RTREE predicate gets its own key part
+      (get_claimed_key_part()). A GEOM_FLAG tree and a plain one on the
+      same key part can't happen either (no plain leaves are built on
+      RTREE or ARRAY key parts).
+    */
+    DBUG_ASSERT(0);
+    key1->free_tree();
+    key2->free_tree();
+    return 0;                                   // Can't optimize this
   }
 
   if (key1->use_count > 0)
