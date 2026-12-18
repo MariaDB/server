@@ -638,28 +638,19 @@ trx_undo_read_xid(const trx_ulogf_t* log_hdr, XID* xid)
 	memcpy(xid->data, log_hdr + TRX_UNDO_XA_XID, XIDDATASIZE);
 }
 
-/** Allocate an undo log page.
-@param[in,out]	undo	undo log
-@param[in,out]	mtr	mini-transaction, which must not be holding a
-			latch on the rollback segment header page or on page
-			allocation metadata, because rseg->latch will be
-			acquired. Until it is committed, the calling thread
-			must not allocate or free pages of the tablespace
-			of undo in another mini-transaction.
-@param[out]	err	error code
-@return	X-latched block if success
-@retval	nullptr	on failure */
-buf_block_t *trx_undo_add_page(trx_undo_t *undo, mtr_t *mtr, dberr_t *err)
+/** Allocate an undo log page while holding rseg->latch.
+@param undo  undo log
+@param mtr   mini-transaction
+@param err   error code
+@return X-latched block if success
+@retval nullptr on failure */
+static buf_block_t *trx_undo_add_page_low(trx_undo_t *undo, mtr_t *mtr,
+                                          dberr_t *err)
 {
   buf_block_t *new_block= nullptr;
   uint32_t n_reserved;
-
-  /* When we add a page to an undo log, this is analogous to
-   a pessimistic insert in a B-tree, and we must reserve the
-   counterpart of the tree latch, which is the rseg mutex. */
-
   trx_rseg_t *rseg= undo->rseg;
-  rseg->latch.wr_lock(SRW_LOCK_CALL);
+  ut_ad(rseg->latch.is_write_locked());
 
   buf_block_t *header_block=
     buf_page_get_gen(page_id_t{rseg->space->id, undo->hdr_page_no},
@@ -699,6 +690,28 @@ buf_block_t *trx_undo_add_page(trx_undo_t *undo, mtr_t *mtr, dberr_t *err)
   }
 
 func_exit:
+  return new_block;
+}
+
+/** Allocate an undo log page.
+@param[in,out]	undo	undo log
+@param[in,out]	mtr	mini-transaction, which must not be holding a
+			latch on the rollback segment header page or on page
+			allocation metadata, because rseg->latch will be
+			acquired. Until it is committed, the calling thread
+			must not allocate or free pages of the tablespace
+			of undo in another mini-transaction.
+@param[out]	err	error code
+@return	X-latched block if success
+@retval	nullptr	on failure */
+buf_block_t *trx_undo_add_page(trx_undo_t *undo, mtr_t *mtr, dberr_t *err)
+{
+  /* When we add a page to an undo log, this is analogous to
+   a pessimistic insert in a B-tree, and we must reserve the
+   counterpart of the tree latch, which is the rseg mutex. */
+  trx_rseg_t *rseg= undo->rseg;
+  rseg->latch.wr_lock(SRW_LOCK_CALL);
+  buf_block_t *new_block= trx_undo_add_page_low(undo, mtr, err);
   rseg->latch.wr_unlock();
   return new_block;
 }
@@ -1402,12 +1415,19 @@ A new undo log is created or a cached undo log reused.
 @param[out]	undo	the undo log
 @param[in,out]	mtr	mini-transaction
 @param[out]	err	error code
-@return	the undo log block
+@param[in]	len	length of the undo log record that is going to be
+			written, excluding the pointers to the next and the
+			previous undo log record; if the undo log is assigned
+			here and the record does not fit on its page, another
+			page is allocated while holding rseg->latch, because
+			mtr is then holding the rollback segment header page
+			and possibly page allocation metadata
+@return	the last page of the undo log
 @retval	nullptr	on error */
 template<bool is_temp>
 buf_block_t*
 trx_undo_assign_low(trx_t *trx, trx_rseg_t *rseg, trx_undo_t **undo,
-                    mtr_t *mtr, dberr_t *err)
+                    mtr_t *mtr, dberr_t *err, size_t len)
 {
 	ut_ad(is_temp == (rseg == trx->rsegs.m_noredo.rseg));
 	ut_ad(is_temp || rseg == trx->rsegs.m_redo.rseg);
@@ -1454,6 +1474,16 @@ trx_undo_assign_low(trx_t *trx, trx_rseg_t *rseg, trx_undo_t **undo,
 got_block:
 	UT_LIST_ADD_FIRST(rseg->undo_list, *undo);
 
+	if (!trx_undo_page_fits(*block, len)) {
+		/* trx_undo_add_page() would acquire rseg->latch while
+		mtr is holding the rollback segment header page and
+		possibly page allocation metadata. That would invert the
+		latching order of trx_t::write_serialisation_history().
+		Allocate the page while still holding rseg->latch. */
+		DEBUG_SYNC_C("trx_undo_assign_add_page");
+		block = trx_undo_add_page_low(*undo, mtr, err);
+	}
+
 func_exit:
 	rseg->latch.wr_unlock();
 	DEBUG_SYNC_C("after_undo_log_trx_id_write");
@@ -1462,10 +1492,10 @@ func_exit:
 
 template buf_block_t*
 trx_undo_assign_low<false>(trx_t *trx, trx_rseg_t *rseg, trx_undo_t **undo,
-                           mtr_t *mtr, dberr_t *err);
+                           mtr_t *mtr, dberr_t *err, size_t len);
 template buf_block_t*
 trx_undo_assign_low<true>(trx_t *trx, trx_rseg_t *rseg, trx_undo_t **undo,
-                          mtr_t *mtr, dberr_t *err);
+                          mtr_t *mtr, dberr_t *err, size_t len);
 
 /** Set the state of the undo log segment at a XA PREPARE or XA ROLLBACK.
 @param[in,out]	trx		transaction

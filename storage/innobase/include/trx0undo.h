@@ -198,12 +198,19 @@ A new undo log is created or a cached undo log reused.
 @param[out]	undo	the undo log
 @param[in,out]	mtr	mini-transaction
 @param[out]	err	error code
-@return	the undo log block
+@param[in]	len	length of the undo log record that is going to be
+			written, excluding the pointers to the next and the
+			previous undo log record; if the undo log is assigned
+			here and the record does not fit on its page, another
+			page is allocated while holding rseg->latch, because
+			mtr is then holding the rollback segment header page
+			and possibly page allocation metadata
+@return	the last page of the undo log
 @retval	nullptr	on error */
 template<bool is_temp>
 buf_block_t*
 trx_undo_assign_low(trx_t *trx, trx_rseg_t *rseg, trx_undo_t **undo,
-                    mtr_t *mtr, dberr_t *err)
+                    mtr_t *mtr, dberr_t *err, size_t len)
 	MY_ATTRIBUTE((nonnull, warn_unused_result));
 
 /** Set the state of the undo log segment at a XA PREPARE or XA ROLLBACK.
@@ -432,6 +439,22 @@ inline size_t trx_undo_max_rec_size()
   return srv_page_size - (TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE) -
     (10 + FIL_PAGE_DATA_END);
 }
+
+#ifndef UNIV_INNOCHECKSUM
+/** Determine whether an undo log record fits on an undo log page.
+@param block  undo log page
+@param len    length of the undo log record, excluding the pointers to
+              the next and the previous undo log record
+@return whether the record fits on the page */
+inline bool trx_undo_page_fits(const buf_block_t &block, size_t len)
+{
+  /* This must agree with trx_undo_left(), which leaves 10 bytes unused
+  in addition to FIL_PAGE_DATA_END, and with trx_undo_max_rec_size(). */
+  return mach_read_from_2(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE +
+                          block.page.frame) + 2 + len + 2 +
+    10 + FIL_PAGE_DATA_END <= srv_page_size;
+}
+#endif /* !UNIV_INNOCHECKSUM */
 
 /** An update undo segment with just one page can be reused if it has
 at most this many bytes used; we must leave space at least for one new undo

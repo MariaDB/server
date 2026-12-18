@@ -17,7 +17,7 @@ connect con_commit,localhost,root;
 BEGIN;
 INSERT INTO t2 VALUES(1);
 connect con_update,localhost,root;
-SET DEBUG_SYNC='trx_undo_report_add_page SIGNAL parked WAIT_FOR go';
+SET DEBUG_SYNC='trx_undo_assign_add_page SIGNAL parked WAIT_FOR go';
 UPDATE t1 SET k=1;
 connection default;
 SET DEBUG_SYNC='now WAIT_FOR parked';

@@ -160,14 +160,12 @@ trx_undo_report_row_operation(
 				/*!< out: DB_ROLL_PTR to the undo log record */
 	mtr_t&			mtr)	/*!< in/out: mini-transaction that
 				was started by the caller, and that the
-				caller will commit. If it is not holding
-				anything yet, it may be committed and
-				restarted here. Otherwise, it is the
+				caller will commit. It is never committed
+				here. If it is holding anything, it is the
 				mini-transaction that is going to modify the
-				instant ALTER TABLE metadata record, and it
-				is never committed here, so that the undo log
-				record and that modification cannot be
-				separated by a crash. */
+				instant ALTER TABLE metadata record, so that
+				the undo log record and that modification
+				cannot be separated by a crash. */
 	MY_ATTRIBUTE((nonnull(1,2), warn_unused_result));
 
 /** status bit used for trx_undo_prev_version_build() */

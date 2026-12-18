@@ -37,7 +37,10 @@ INSERT INTO t2 VALUES(1);
 # This is the first undo log record of the transaction. The undo log is
 # created in the mini-transaction, which acquires the rollback segment
 # header page and page allocation metadata while holding rseg->latch.
-SET DEBUG_SYNC='trx_undo_report_add_page SIGNAL parked WAIT_FOR go';
+# Because the record does not fit on the undo log header page,
+# trx_undo_assign_low() allocates another page before releasing
+# rseg->latch.
+SET DEBUG_SYNC='trx_undo_assign_add_page SIGNAL parked WAIT_FOR go';
 --send UPDATE t1 SET k=1
 
 --connection default
@@ -60,8 +63,10 @@ while ($n)
   if (!$busy) { let $n= 0; }
   if ($busy) { real_sleep 0.1; dec $n; }
 }
-# If the COMMIT is still waiting for the rollback segment header page
-# while holding rseg->latch, trx_undo_add_page() will wait for rseg->latch.
+# The COMMIT is waiting for rseg->latch. If the page were allocated after
+# releasing rseg->latch, the COMMIT would acquire rseg->latch and wait for
+# the rollback segment header page, while trx_undo_add_page() would wait
+# for rseg->latch.
 SET DEBUG_SYNC='now SIGNAL go';
 let $n= 50;
 while ($n)

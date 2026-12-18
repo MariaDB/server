@@ -70,45 +70,58 @@ static ulint trx_undo_left(const buf_block_t *undo_block, const byte *ptr)
   return left < 0 ? 0 : static_cast<ulint>(left);
 }
 
-/**********************************************************************//**
-Set the next and previous pointers in the undo page for the undo record
-that was written to ptr. Update the first free value by the number of bytes
-written for this undo record.
-@return offset of the inserted entry on the page if succeeded, 0 if fail */
-static
-uint16_t
-trx_undo_page_set_next_prev_and_add(
-/*================================*/
-	buf_block_t*	undo_block,	/*!< in/out: undo log page */
-	byte*		ptr,		/*!< in: ptr up to where data has been
-					written on this undo page. */
-	mtr_t*		mtr)		/*!< in: mtr */
+/** Calculate the free space left for extending an undo log record that
+is being built by trx_undo_rec_build_insert() or trx_undo_rec_build_modify().
+@param ptr  current end of the undo log record
+@param end  end of the space that is available for the undo log record
+@return bytes left */
+static ulint trx_undo_rec_left(const byte *ptr, const byte *end)
 {
-  ut_ad(page_align(ptr) == undo_block->page.frame);
+  return ptr < end ? ulint(end - ptr) : 0;
+}
 
-  if (UNIV_UNLIKELY(trx_undo_left(undo_block, ptr) < 2))
+
+/** Write an undo log record that was built by trx_undo_rec_build_insert()
+or trx_undo_rec_build_modify() to an undo log page, and link it to the
+previous undo log record on the page.
+@param undo_block  undo log page
+@param rec         undo log record, without the pointers to the next and
+                   the previous undo log record
+@param len         length of rec, in bytes
+@param mtr         mini-transaction
+@return byte offset of the undo log record on the page
+@retval 0 if the undo log record does not fit on the page; nothing was
+written then */
+static uint16_t trx_undo_page_write_rec(buf_block_t *undo_block,
+                                        const byte *rec, size_t len,
+                                        mtr_t *mtr)
+{
+  /* MariaDB 10.3.1+ in trx_undo_page_init() always initializes
+  TRX_UNDO_PAGE_TYPE as 0, but previous versions wrote
+  TRX_UNDO_INSERT == 1 into insert_undo pages,
+  or TRX_UNDO_UPDATE == 2 into update_undo pages. */
+  ut_ad(mach_read_from_2(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE +
+                         undo_block->page.frame) <= 2);
+
+  if (!trx_undo_page_fits(*undo_block, len))
     return 0;
 
   byte *ptr_to_first_free= my_assume_aligned<2>(TRX_UNDO_PAGE_HDR +
-						TRX_UNDO_PAGE_FREE +
-						undo_block->page.frame);
-
+                                                TRX_UNDO_PAGE_FREE +
+                                                undo_block->page.frame);
   const uint16_t first_free= mach_read_from_2(ptr_to_first_free);
+  const uint16_t new_free= static_cast<uint16_t>(first_free + 2 + len + 2);
+  byte *start= undo_block->page.frame + first_free;
 
-  /* Write offset of the previous undo log record */
-  memcpy(ptr, ptr_to_first_free, 2);
-  ptr += 2;
+  /* Write the offset of the next undo log record, the record itself,
+  and the offset of the previous undo log record. */
+  mach_write_to_2(start, new_free);
+  memcpy(start + 2, rec, len);
+  mach_write_to_2(start + 2 + len, first_free);
+  /* Update the offset to the first free byte */
+  mach_write_to_2(ptr_to_first_free, new_free);
 
-  const uint16_t end_of_rec= static_cast<uint16_t>
-    (ptr - undo_block->page.frame);
-
-  /* Update the offset to first free undo record */
-  mach_write_to_2(ptr_to_first_free, end_of_rec);
-  /* Write offset of the next undo log record */
-  memcpy(undo_block->page.frame + first_free, ptr_to_first_free, 2);
-  const byte *start= undo_block->page.frame + first_free + 2;
-
-  mtr->undo_append(*undo_block, start, ptr - start - 2);
+  mtr->undo_append(*undo_block, start + 2, len);
   return first_free;
 }
 
@@ -118,7 +131,7 @@ static const ulint VIRTUAL_COL_UNDO_FORMAT_1 = 0xF1;
 
 /** Write virtual column index info (index id and column position in index)
 to the undo log
-@param[in,out]	undo_block	undo log page
+@param[in]	end		end of the space available for the record
 @param[in]	table           the table
 @param[in]	pos		the virtual column position
 @param[in]      ptr             undo log record being written
@@ -128,7 +141,7 @@ to the undo log
 static
 byte*
 trx_undo_log_v_idx(
-	buf_block_t*		undo_block,
+	const byte*		end,
 	const dict_table_t*	table,
 	ulint			pos,
 	byte*			ptr,
@@ -141,10 +154,10 @@ trx_undo_log_v_idx(
 	ut_ad(!vcol->v_indexes.empty());
 
 	ulint		size = first_v_col ? 1 + 2 : 2;
-	const ulint	avail = trx_undo_left(undo_block, ptr);
+	const ulint	avail = trx_undo_rec_left(ptr, end);
 
 	/* The mach_write_compressed(ptr, flen) in
-	trx_undo_page_report_modify() will consume additional 1 to 5 bytes. */
+	trx_undo_rec_build_modify() will consume additional 1 to 5 bytes. */
 	if (avail < size + 5) {
 		return(NULL);
 	}
@@ -303,7 +316,7 @@ trx_undo_read_v_idx(
 }
 
 /** Reports in the undo log of an insert of virtual columns.
-@param[in]	undo_block	undo log page
+@param[in]	end		end of the space available for the record
 @param[in]	table		the table
 @param[in]	row		dtuple contains the virtual columns
 @param[in,out]	ptr		log ptr
@@ -311,7 +324,7 @@ trx_undo_read_v_idx(
 static
 bool
 trx_undo_report_insert_virtual(
-	buf_block_t*	undo_block,
+	const byte*	end,
 	dict_table_t*	table,
 	const dtuple_t*	row,
 	byte**		ptr)
@@ -319,7 +332,7 @@ trx_undo_report_insert_virtual(
 	byte*	start = *ptr;
 	bool	first_v_col = true;
 
-	if (trx_undo_left(undo_block, *ptr) < 2) {
+	if (trx_undo_rec_left(*ptr, end) < 2) {
 		return(false);
 	}
 
@@ -336,7 +349,7 @@ trx_undo_report_insert_virtual(
 		if (col->m_col.ord_part) {
 
 			/* make sure enought space to write the length */
-			if (trx_undo_left(undo_block, *ptr) < 5) {
+			if (trx_undo_rec_left(*ptr, end) < 5) {
 				return(false);
 			}
 
@@ -344,7 +357,7 @@ trx_undo_report_insert_virtual(
 			pos += REC_MAX_N_FIELDS;
 			*ptr += mach_write_compressed(*ptr, pos);
 
-			*ptr = trx_undo_log_v_idx(undo_block, table,
+			*ptr = trx_undo_log_v_idx(end, table,
 						  col_no, *ptr, first_v_col);
 			first_v_col = false;
 
@@ -356,7 +369,7 @@ trx_undo_report_insert_virtual(
 				row, col->v_pos);
 			switch (ulint flen = vfield->len) {
 			case 0: case UNIV_SQL_NULL:
-				if (trx_undo_left(undo_block, *ptr) < 5) {
+				if (trx_undo_rec_left(*ptr, end) < 5) {
 					return(false);
 				}
 
@@ -371,7 +384,7 @@ trx_undo_report_insert_virtual(
 					flen = max_len;
 				}
 
-				if (trx_undo_left(undo_block, *ptr)
+				if (trx_undo_rec_left(*ptr, end)
 				    < flen + 5) {
 					return(false);
 				}
@@ -389,55 +402,48 @@ trx_undo_report_insert_virtual(
 	return(true);
 }
 
-/** Reports in the undo log of an insert of a clustered index record.
-@param	undo_block	undo log page
-@param	trx		transaction
+/** Build an undo log record of an insert of a clustered index record.
+The record is written to a buffer, so that it can be built before any
+undo log page has been assigned or allocated for it, and then written
+by trx_undo_page_write_rec().
+@param	ptr		start of the buffer
+@param	end		end of the space that is available for the
+			record; trx_undo_max_rec_size() - 2 bytes after
+			ptr corresponds to an empty undo log page
+@param	undo_no		undo log record number
 @param	index		clustered index
 @param	clust_entry	index entry which will be inserted to the
 			clustered index
-@param	mtr		mini-transaction
 @param	write_empty	write empty table undo log record
-@return offset of the inserted entry on the page if succeed, 0 if fail */
+@return end of the undo log record
+@retval nullptr if the record does not fit in the buffer */
 static
-uint16_t
-trx_undo_page_report_insert(
-	buf_block_t*	undo_block,
-	trx_t*		trx,
+byte*
+trx_undo_rec_build_insert(
+	byte*		ptr,
+	const byte*	end,
+	undo_no_t	undo_no,
 	dict_index_t*	index,
 	const dtuple_t*	clust_entry,
-	mtr_t*		mtr,
 	bool		write_empty)
 {
 	ut_ad(index->is_primary());
-	/* MariaDB 10.3.1+ in trx_undo_page_init() always initializes
-	TRX_UNDO_PAGE_TYPE as 0, but previous versions wrote
-	TRX_UNDO_INSERT == 1 into insert_undo pages,
-	or TRX_UNDO_UPDATE == 2 into update_undo pages. */
-	ut_ad(mach_read_from_2(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE
-			       + undo_block->page.frame) <= 2);
 
-	uint16_t first_free = mach_read_from_2(my_assume_aligned<2>
-					       (TRX_UNDO_PAGE_HDR
-						+ TRX_UNDO_PAGE_FREE
-						+ undo_block->page.frame));
-	byte* ptr = undo_block->page.frame + first_free;
-
-	if (trx_undo_left(undo_block, ptr) < 2 + 1 + 11 + 11) {
+	if (trx_undo_rec_left(ptr, end) < 1 + 11 + 11) {
 		/* Not enough space for writing the general parameters */
-		return(0);
+		return nullptr;
 	}
 
-	/* Reserve 2 bytes for the pointer to the next undo log record */
-	ptr += 2;
+	byte* const start = ptr;
 
 	/* Store first some general parameters to the undo log */
 	*ptr++ = TRX_UNDO_INSERT_REC;
-	ptr += mach_u64_write_much_compressed(ptr, trx->undo_no);
+	ptr += mach_u64_write_much_compressed(ptr, undo_no);
 	ptr += mach_u64_write_much_compressed(ptr, index->table->id);
 
 	if (write_empty) {
 		/* Table is in bulk operation */
-		undo_block->page.frame[first_free + 2] = TRX_UNDO_EMPTY;
+		*start = TRX_UNDO_EMPTY;
 		goto done;
 	}
 
@@ -447,10 +453,7 @@ trx_undo_page_report_insert(
 	if (UNIV_UNLIKELY(clust_entry->info_bits != 0)) {
 		ut_ad(clust_entry->is_metadata());
 		ut_ad(index->is_instant());
-		ut_ad(undo_block->page.frame[first_free + 2]
-		      == TRX_UNDO_INSERT_REC);
-		undo_block->page.frame[first_free + 2]
-			= TRX_UNDO_INSERT_METADATA;
+		*start = TRX_UNDO_INSERT_METADATA;
 		goto done;
 	}
 
@@ -459,9 +462,8 @@ trx_undo_page_report_insert(
 		const dfield_t*	field	= dtuple_get_nth_field(clust_entry, i);
 		ulint		flen	= dfield_get_len(field);
 
-		if (trx_undo_left(undo_block, ptr) < 5) {
-
-			return(0);
+		if (trx_undo_rec_left(ptr, end) < 5) {
+			return nullptr;
 		}
 
 		ptr += mach_write_compressed(ptr, flen);
@@ -470,9 +472,8 @@ trx_undo_page_report_insert(
 		case 0: case UNIV_SQL_NULL:
 			break;
 		default:
-			if (trx_undo_left(undo_block, ptr) < flen) {
-
-				return(0);
+			if (trx_undo_rec_left(ptr, end) < flen) {
+				return nullptr;
 			}
 
 			memcpy(ptr, dfield_get_data(field), flen);
@@ -482,13 +483,14 @@ trx_undo_page_report_insert(
 
 	if (index->table->n_v_cols) {
 		if (!trx_undo_report_insert_virtual(
-			undo_block, index->table, clust_entry, &ptr)) {
-			return(0);
+			end, index->table, clust_entry, &ptr)) {
+			return nullptr;
 		}
 	}
 
 done:
-	return(trx_undo_page_set_next_prev_and_add(undo_block, ptr, mtr));
+	/* Leave space for the pointer to the previous undo log record */
+	return trx_undo_rec_left(ptr, end) < 2 ? nullptr : ptr;
 }
 
 /**********************************************************************//**
@@ -777,16 +779,24 @@ trx_undo_get_mbr_from_ext(
 }
 
 /**********************************************************************//**
-Reports in the undo log of an update or delete marking of a clustered index
-record.
-@return byte offset of the inserted undo log entry on the page if
-succeed, 0 if fail */
+Build an undo log record of an update or delete marking of a clustered index
+record. The record is written to a buffer, so that it can be built before
+any undo log page has been assigned or allocated for it, and then written
+by trx_undo_page_write_rec().
+@return end of the undo log record
+@retval nullptr if the record does not fit in the buffer */
 static
-uint16_t
-trx_undo_page_report_modify(
-/*========================*/
-	buf_block_t*	undo_block,	/*!< in: undo log page */
-	trx_t*		trx,		/*!< in: transaction */
+byte*
+trx_undo_rec_build_modify(
+/*======================*/
+	byte*		ptr,		/*!< out: start of the buffer */
+	const byte*	end,		/*!< in: end of the space that is
+					available for the record;
+					trx_undo_max_rec_size() - 2 bytes
+					after ptr corresponds to an empty
+					undo log page */
+	const trx_t*	trx,		/*!< in: transaction */
+	undo_no_t	undo_no,	/*!< in: undo log record number */
 	dict_index_t*	index,		/*!< in: clustered index where update or
 					delete marking is done */
 	const rec_t*	rec,		/*!< in: clustered index record which
@@ -797,34 +807,17 @@ trx_undo_page_report_modify(
 					a delete, this should be set to NULL */
 	ulint		cmpl_info,	/*!< in: compiler info on secondary
 					index updates */
-	const dtuple_t*	row,		/*!< in: clustered index row contains
+	const dtuple_t*	row)		/*!< in: clustered index row contains
 					virtual column info */
-	mtr_t*		mtr)		/*!< in: mtr */
 {
 	ut_ad(index->is_primary());
 	ut_ad(rec_offs_validate(rec, index, offsets));
-	/* MariaDB 10.3.1+ in trx_undo_page_init() always initializes
-	TRX_UNDO_PAGE_TYPE as 0, but previous versions wrote
-	TRX_UNDO_INSERT == 1 into insert_undo pages,
-	or TRX_UNDO_UPDATE == 2 into update_undo pages. */
-	ut_ad(mach_read_from_2(TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_TYPE
-			       + undo_block->page.frame) <= 2);
 
-	byte* ptr_to_first_free = my_assume_aligned<2>(
-		TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE
-		+ undo_block->page.frame);
-
-	const uint16_t first_free = mach_read_from_2(ptr_to_first_free);
-	byte *ptr = undo_block->page.frame + first_free;
-
-	if (trx_undo_left(undo_block, ptr) < 50) {
-		/* NOTE: the value 50 must be big enough so that the general
+	if (trx_undo_rec_left(ptr, end) < 48) {
+		/* NOTE: the value 48 must be big enough so that the general
 		fields written below fit on the undo log page */
-		return 0;
+		return nullptr;
 	}
-
-	/* Reserve 2 bytes for the pointer to the next undo log record */
-	ptr += 2;
 
 	dict_table_t*	table		= index->table;
 	const byte*	field;
@@ -863,7 +856,7 @@ trx_undo_page_report_modify(
 	type_cmpl_ptr = ptr;
 
 	*ptr++ = (byte) type_cmpl;
-	ptr += mach_u64_write_much_compressed(ptr, trx->undo_no);
+	ptr += mach_u64_write_much_compressed(ptr, undo_no);
 
 	ptr += mach_u64_write_much_compressed(ptr, table->id);
 
@@ -907,15 +900,15 @@ trx_undo_page_report_modify(
 		ut_ad(!rec_offs_nth_extern(offsets, i));
 		ut_ad(dict_index_get_nth_col(index, i)->ord_part);
 
-		if (trx_undo_left(undo_block, ptr) < 5) {
-			return(0);
+		if (trx_undo_rec_left(ptr, end) < 5) {
+			return nullptr;
 		}
 
 		ptr += mach_write_compressed(ptr, flen);
 
 		if (flen != UNIV_SQL_NULL) {
-			if (trx_undo_left(undo_block, ptr) < flen) {
-				return(0);
+			if (trx_undo_rec_left(ptr, end) < flen) {
+				return nullptr;
 			}
 
 			memcpy(ptr, field, flen);
@@ -927,8 +920,8 @@ trx_undo_page_report_modify(
 	/* Save to the undo log the old values of the columns to be updated. */
 
 	if (update) {
-		if (trx_undo_left(undo_block, ptr) < 5) {
-			return(0);
+		if (trx_undo_rec_left(ptr, end) < 5) {
+			return nullptr;
 		}
 
 		ulint	n_updated = upd_get_n_fields(update);
@@ -972,8 +965,8 @@ trx_undo_page_report_modify(
 		ptr += mach_write_compressed(ptr, n_updated);
 
 		for (; i < upd_get_n_fields(update); i++) {
-			if (trx_undo_left(undo_block, ptr) < 5) {
-				return 0;
+			if (trx_undo_rec_left(ptr, end) < 5) {
+				return nullptr;
 			}
 
 			upd_field_t*	fld = upd_get_nth_field(update, i);
@@ -998,17 +991,17 @@ trx_undo_page_report_modify(
 				ptr += mach_write_compressed(
 					ptr, pos + REC_MAX_N_FIELDS);
 
-				if (trx_undo_left(undo_block, ptr) < 15) {
-					return 0;
+				if (trx_undo_rec_left(ptr, end) < 15) {
+					return nullptr;
 				}
 
 				ut_ad(fld->field_no < table->n_v_def);
 
-				ptr = trx_undo_log_v_idx(undo_block, table,
+				ptr = trx_undo_log_v_idx(end, table,
 							 fld->field_no, ptr,
 							 first_v_col);
 				if (ptr == NULL) {
-					 return(0);
+					 return nullptr;
 				}
 				first_v_col = false;
 
@@ -1076,8 +1069,8 @@ write_field:
 			/* Write field number to undo log */
 			ptr += mach_write_compressed(ptr, pos);
 
-			if (trx_undo_left(undo_block, ptr) < 15) {
-				return 0;
+			if (trx_undo_rec_left(ptr, end) < 15) {
+				return nullptr;
 			}
 
 			if (rec_offs_n_fields(offsets) > pos
@@ -1111,8 +1104,8 @@ store_len:
 			}
 
 			if (flen != UNIV_SQL_NULL) {
-				if (trx_undo_left(undo_block, ptr) < flen) {
-					return(0);
+				if (trx_undo_rec_left(ptr, end) < flen) {
+					return nullptr;
 				}
 
 				memcpy(ptr, field, flen);
@@ -1128,16 +1121,16 @@ store_len:
 						flen, max_v_log_len);
 				}
 
-				if (trx_undo_left(undo_block, ptr) < 15) {
-					return(0);
+				if (trx_undo_rec_left(ptr, end) < 15) {
+					return nullptr;
 				}
 
 				ptr += mach_write_compressed(ptr, flen);
 
 				if (flen != UNIV_SQL_NULL) {
-					if (trx_undo_left(undo_block, ptr)
+					if (trx_undo_rec_left(ptr, end)
 					    < flen) {
-						return(0);
+						return nullptr;
 					}
 
 					memcpy(ptr, field, flen);
@@ -1170,8 +1163,8 @@ store_len:
 		double		mbr[SPDIMS * 2];
 		mem_heap_t*	row_heap = NULL;
 
-		if (trx_undo_left(undo_block, ptr) < 5) {
-			return(0);
+		if (trx_undo_rec_left(ptr, end) < 5) {
+			return nullptr;
 		}
 
 		/* Reserve 2 bytes to write the number of bytes the stored
@@ -1239,8 +1232,8 @@ store_len:
 
 			if (true) {
 				/* Write field number to undo log */
-				if (trx_undo_left(undo_block, ptr) < 5 + 15) {
-					return(0);
+				if (trx_undo_rec_left(ptr, end) < 5 + 15) {
+					return nullptr;
 				}
 
 				ptr += mach_write_compressed(ptr, pos);
@@ -1287,9 +1280,9 @@ store_len:
 
 				if (flen != UNIV_SQL_NULL
 				    && spatial_status != SPATIAL_ONLY) {
-					if (trx_undo_left(undo_block, ptr)
+					if (trx_undo_rec_left(ptr, end)
 					    < flen) {
-						return(0);
+						return nullptr;
 					}
 
 					memcpy(ptr, field, flen);
@@ -1297,9 +1290,9 @@ store_len:
 				}
 
 				if (spatial_status != SPATIAL_NONE) {
-					if (trx_undo_left(undo_block, ptr)
+					if (trx_undo_rec_left(ptr, end)
 					    < DATA_MBR_LEN) {
-						return(0);
+						return nullptr;
 					}
 
 					for (int i = 0; i < SPDIMS * 2;
@@ -1328,21 +1321,21 @@ already_logged:
 
 				/* Write field number to undo log.
 				Make sure there is enought space in log */
-				if (trx_undo_left(undo_block, ptr) < 5) {
-					return(0);
+				if (trx_undo_rec_left(ptr, end) < 5) {
+					return nullptr;
 				}
 
 				pos += REC_MAX_N_FIELDS;
 				ptr += mach_write_compressed(ptr, pos);
 
 				ut_ad(col_no < table->n_v_def);
-				ptr = trx_undo_log_v_idx(undo_block, table,
+				ptr = trx_undo_log_v_idx(end, table,
 							 col_no, ptr,
 							 first_v_col);
 				first_v_col = false;
 
 				if (!ptr) {
-					 return(0);
+					 return nullptr;
 				}
 
 				const dfield_t* vfield = NULL;
@@ -1381,9 +1374,9 @@ already_logged:
 				case 0: case UNIV_SQL_NULL:
 					break;
 				default:
-					if (trx_undo_left(undo_block, ptr)
+					if (trx_undo_rec_left(ptr, end)
 					    < flen) {
-						return(0);
+						return nullptr;
 					}
 
 					memcpy(ptr, field, flen);
@@ -1400,21 +1393,8 @@ already_logged:
 	}
 
 	/*----------------------------------------*/
-	/* Write pointers to the previous and the next undo log records */
-	if (trx_undo_left(undo_block, ptr) < 2) {
-		return(0);
-	}
-
-	mach_write_to_2(ptr, first_free);
-	const uint16_t new_free = static_cast<uint16_t>(
-		ptr + 2 - undo_block->page.frame);
-	mach_write_to_2(undo_block->page.frame + first_free, new_free);
-
-	mach_write_to_2(ptr_to_first_free, new_free);
-
-	const byte* start = &undo_block->page.frame[first_free + 2];
-	mtr->undo_append(*undo_block, start, ptr - start);
-	return(first_free);
+	/* Leave space for the pointer to the previous undo log record */
+	return trx_undo_rec_left(ptr, end) < 2 ? nullptr : ptr;
 }
 
 /**********************************************************************//**
@@ -1831,6 +1811,46 @@ trx_undo_rewrite_ignore(mtr_t *mtr, buf_block_t *undo_block,
   return trx->mod_tables.emplace(table, 0);
 }
 
+/** Build an undo log record about an insert, update, or a delete marking
+of a clustered index record. This is done before any undo log page is
+assigned or allocated for the record, so that a record that would not fit
+on an empty undo log page can be refused before anything is modified.
+@param trx      transaction
+@param index    clustered index
+@param op       the row change
+@param undo_no  undo log record number
+@param bulk     whether to write a TRX_UNDO_EMPTY record
+@param heap     memory heap for the undo log record
+@param len      length of the undo log record, excluding the pointers to
+                the next and the previous undo log record
+@return the undo log record
+@retval nullptr if the record would not fit on an empty undo log page */
+static const byte *trx_undo_build_row_operation(const trx_t *trx,
+                                                dict_index_t *index,
+                                                const trx_undo_row_op &op,
+                                                undo_no_t undo_no, bool bulk,
+                                                mem_heap_t *heap, size_t *len)
+{
+  /* The buffer corresponds to an empty undo log page, starting after the
+  pointer to the next undo log record. Like an undo log page, it extends
+  10 + FIL_PAGE_DATA_END bytes past the space that trx_undo_rec_left()
+  reports. */
+  const size_t size= trx_undo_max_rec_size() - 2;
+  byte *rec= static_cast<byte*>(mem_heap_alloc(heap, size + 10 +
+                                               FIL_PAGE_DATA_END));
+  const byte *end= op.rec
+    ? trx_undo_rec_build_modify(rec, rec + size, trx, undo_no, index,
+                                op.rec, op.offsets, op.update, op.cmpl_info,
+                                op.clust_entry)
+    : trx_undo_rec_build_insert(rec, rec + size, undo_no, index,
+                                op.clust_entry, bulk);
+  if (!end)
+    return nullptr;
+  *len= size_t(end - rec);
+  ut_ad(*len <= trx_undo_max_rec_size() - 4);
+  return rec;
+}
+
 /***********************************************************************//**
 Writes information to an undo log about an insert, update, or a delete marking
 of a clustered index record. This information is used in a rollback of the
@@ -1847,19 +1867,14 @@ trx_undo_report_row_operation(
 				/*!< out: DB_ROLL_PTR to the undo log record */
 	mtr_t&			mtr)	/*!< in/out: mini-transaction that
 				was started by the caller, and that the
-				caller will commit. If it is not holding
-				anything yet, it may be committed and
-				restarted here. Otherwise, it is the
+				caller will commit. It is never committed
+				here. If it is holding anything, it is the
 				mini-transaction that is going to modify the
-				instant ALTER TABLE metadata record, and it
-				is never committed here, so that the undo log
-				record and that modification cannot be
-				separated by a crash. */
+				instant ALTER TABLE metadata record, so that
+				the undo log record and that modification
+				cannot be separated by a crash. */
 {
 	trx_t*		trx;
-#ifdef UNIV_DEBUG
-	int		loop_count	= 0;
-#endif /* UNIV_DEBUG */
 
 	ut_a(dict_index_is_clust(index));
 	ut_ad(!op.update || op.rec);
@@ -1915,46 +1930,77 @@ trx_undo_report_row_operation(
 	}
 
 	ut_ad(mtr.is_active());
-	const bool	may_commit = mtr.is_empty();
-	dberr_t		err;
+	/* Whether mtr is the mini-transaction that is going to modify
+	the instant ALTER TABLE metadata record */
+	ut_d(const bool metadata = !mtr.is_empty());
+	const bool	is_temp	= index->table->is_temporary();
 	trx_undo_t**	pundo;
 	trx_rseg_t*	rseg;
-	const bool	is_temp	= index->table->is_temporary();
+	bool		clear_ignore = false;
+	dberr_t		err = DB_SUCCESS;
 	buf_block_t*	undo_block;
-	/* Whether trx_undo_assign_low() is going to assign an undo log
-	to the transaction in mtr, by reusing a cached one or creating
-	one. See the comment before trx_undo_add_page() below. */
-	bool		undo_assigned;
+	trx_undo_t*	undo;
+	uint16_t	offset;
+	mem_heap_t*	heap;
+	const byte*	rec;
+	size_t		len;
+	/* Whether trx_undo_assign_low() assigned an undo log to the
+	transaction; it will then have made room for the record */
+	ut_d(bool	undo_assigned);
 
 	if (is_temp) {
 		/* A temporary table never has an instant ALTER TABLE
 		metadata record, so the mini-transaction is one that the
 		caller started for writing the undo log record only. That
-		is essential here: changing the log mode would also disable
-		redo logging for any page modifications that it had
-		already buffered. */
-		ut_ad(may_commit);
-		mtr.set_log_mode(MTR_LOG_NO_REDO);
+		is essential below: changing the log mode would also
+		disable redo logging for any page modifications that it
+		had already buffered. */
+		ut_ad(!metadata);
 		rseg = trx->get_temp_rseg();
 		pundo = &trx->rsegs.m_noredo.undo;
-		undo_assigned = !*pundo;
-		undo_block = trx_undo_assign_low<true>(trx, rseg, pundo,
-						       &mtr, &err);
 	} else {
 		ut_ad(!trx->read_only);
 		ut_ad(trx->id);
+		rseg = trx->rsegs.m_redo.rseg;
 		pundo = &trx->rsegs.m_redo.undo;
-		const bool clear_ignore = *pundo && trx->undo_no
+		clear_ignore = *pundo && trx->undo_no
 			&& (*pundo)->old_offset <= (*pundo)->top_offset
 			&& index->table->skip_alter_undo
 			== dict_table_t::IGNORE_UNDO;
+		ut_ad(!clear_ignore || !op.rec);
+	}
 
-		rseg = trx->rsegs.m_redo.rseg;
-		undo_assigned = !*pundo;
+	/* Build the undo log record before any undo log page is assigned
+	or allocated for it, so that a record that would not fit on an
+	empty undo log page is refused before anything is modified. If the
+	undo log is going to be rewound by trx_undo_rewrite_ignore(), the
+	record will be the first one in it. */
+	heap = mem_heap_create(trx_undo_max_rec_size()
+			       + 10 + FIL_PAGE_DATA_END);
+	rec = trx_undo_build_row_operation(trx, index, op,
+					   clear_ignore ? 0 : trx->undo_no,
+					   bulk, heap, &len);
+
+	if (UNIV_UNLIKELY(!rec)) {
+		err = DB_UNDO_RECORD_TOO_BIG;
+		if (m.second) {
+			/* We are not going to modify
+			this table after all. */
+			trx->mod_tables.erase(m.first);
+		}
+		goto func_exit;
+	}
+
+	ut_d(undo_assigned = !*pundo);
+
+	if (is_temp) {
+		mtr.set_log_mode(MTR_LOG_NO_REDO);
+		undo_block = trx_undo_assign_low<true>(trx, rseg, pundo,
+						       &mtr, &err, len);
+	} else {
 		undo_block = trx_undo_assign_low<false>(trx, rseg, pundo,
-							&mtr, &err);
-		if (clear_ignore) {
-			ut_ad(!op.rec);
+							&mtr, &err, len);
+		if (clear_ignore && undo_block) {
 			m = trx_undo_rewrite_ignore(&mtr, undo_block,
 						    index->table, trx, *pundo);
 		}
@@ -1963,169 +2009,85 @@ trx_undo_report_row_operation(
 	/* The transaction of instant ALTER TABLE has modified the data
 	dictionary tables before the metadata record, so an undo log
 	has already been assigned to it. */
-	ut_ad(may_commit || !undo_assigned);
-
-	trx_undo_t*	undo	= *pundo;
+	ut_ad(!metadata || !undo_assigned);
 	ut_ad((err == DB_SUCCESS) == (undo_block != NULL));
 	if (UNIV_UNLIKELY(undo_block == NULL)) {
-err_exit:
-		return err;
+		goto undo_full;
 	}
 
+	undo = *pundo;
 	ut_ad(undo != NULL);
+	offset = trx_undo_page_write_rec(undo_block, rec, len, &mtr);
 
-	do {
-		uint16_t offset = !op.rec
-			? trx_undo_page_report_insert(
-				undo_block, trx, index, op.clust_entry, &mtr,
-				bulk)
-			: trx_undo_page_report_modify(
-				undo_block, trx, index, op.rec,
-				op.offsets, op.update, op.cmpl_info,
-				op.clust_entry, &mtr);
-
-		if (UNIV_LIKELY(offset != 0)) {
-			/* Success */
-			undo->top_page_no = undo_block->page.id().page_no();
-			undo->old_offset = offset;
-			undo->top_offset  = offset;
-			undo->top_undo_no = trx->undo_no++;
-			undo->guess_block = undo_block;
-			ut_ad(!undo->empty());
-
-			if (!is_temp) {
-				trx_mod_table_time_t& time = m.first->second;
-				ut_ad(time.valid(undo->top_undo_no));
-
-				if (!time.is_versioned()
-				    && index->table->versioned_by_id()
-				    && (!op.rec /* INSERT */
-					|| (op.update
-					    && op.update
-					    ->affects_versioned()))) {
-					time.set_versioned(undo->top_undo_no);
-				}
-			}
-
-			if (!bulk) {
-				*roll_ptr = trx_undo_build_roll_ptr(
-					!op.rec,
-					trx_sys.rseg_id(rseg, !is_temp),
-					undo->top_page_no, offset);
-			}
-
-			return DB_SUCCESS;
-		}
-
-		const uint16_t first_free = mach_read_from_2(
-			TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE
-			+ undo_block->page.frame);
-		memset(undo_block->page.frame + first_free, 0,
-		       (srv_page_size - FIL_PAGE_DATA_END) - first_free);
-		/* Write log for clearing the unused tail of the undo
-		page. It might contain some garbage from a previously
-		written record, and mtr_t::write() will optimize away
-		writes of unchanged bytes. Failure to write this caused
-		a recovery failure when we avoided reading the undo log
-		page from the data file and initialized it based on redo
-		log records (which included the write of the previous
-		garbage). */
-		mtr.memset(*undo_block, first_free,
-			   srv_page_size - first_free - FIL_PAGE_DATA_END, 0);
-		/* FIXME: construct the undo log record outside this function,
-		and detect this condition before allocating undo pages! */
-		if (first_free == TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE) {
-			/* The record did not fit on an empty undo page.
-			Discard the page and return DB_UNDO_RECORD_TOO_BIG. */
-			if (UNIV_UNLIKELY(!may_commit)) {
-				/* If mtr may not be committed, keep
-				the page allocated to the undo log; it
-				will be used by the next undo log
-				record, or freed by trx_undo_truncate_end()
-				or purge. */
-				ut_ad(err == DB_SUCCESS);
-			} else {
-				/* Removing an undo page is analogous
-				to a pessimistic B-tree operation, so
-				we must reserve rseg->latch, the
-				counterpart of the index->lock. To
-				prevent lock order inversion with
-				allocation metadata page latches, we
-				commit and restart mtr. */
-				mtr.commit();
-				mtr.start();
-				if (is_temp) {
-					mtr.set_log_mode(MTR_LOG_NO_REDO);
-				}
-
-				rseg->latch.wr_lock(SRW_LOCK_CALL);
-				err = trx_undo_free_last_page(undo, &mtr);
-				rseg->latch.wr_unlock();
-			}
-
-			if (m.second) {
-				/* We are not going to modify
-				this table after all. */
-				trx->mod_tables.erase(m.first);
-			}
-
-			if (err == DB_SUCCESS) {
-				err = DB_UNDO_RECORD_TOO_BIG;
-			}
-
-			goto err_exit;
-		}
-
+	if (UNIV_UNLIKELY(!offset)) {
+		/* The record does not fit on the last page of an undo log
+		that had been assigned to the transaction earlier. Then, mtr
+		is holding undo log pages of this transaction, which no
+		thread will wait for while holding rseg->latch, and possibly
+		the clustered index pages of the instant ALTER TABLE metadata
+		record. Add an undo log page in mtr. */
+		ut_ad(!undo_assigned);
 		ut_ad(undo_block->page.id().page_no() == undo->last_page_no);
-
-		/* We have to extend the undo log by one page */
-
-		ut_ad(++loop_count < 2);
-
-		if (UNIV_UNLIKELY(undo_assigned)) {
-			/* trx_undo_assign_low() may have created the
-			undo log in mtr. Then, mtr is holding latches
-			that it acquired while holding rseg->latch:
-			the rollback segment header page and page
-			allocation metadata. trx_undo_add_page() would
-			acquire rseg->latch while holding them, while
-			trx_write_serialisation_history() acquires
-			rseg->latch before the rollback segment header
-			page. Commit mtr to release them.
-
-			Otherwise, mtr is only holding undo log pages
-			of this transaction, which no thread will wait
-			for while holding rseg->latch. */
-			ut_ad(may_commit);
-			mtr.commit();
-			mtr.start();
-			if (is_temp) {
-				mtr.set_log_mode(MTR_LOG_NO_REDO);
-			}
-		}
-
-		DEBUG_SYNC_C("trx_undo_report_add_page");
 		undo_block = trx_undo_add_page(undo, &mtr, &err);
 
 		DBUG_EXECUTE_IF("ib_err_ins_undo_page_add_failure",
 				undo_block = NULL;
 				err = DB_OUT_OF_FILE_SPACE;);
-	} while (UNIV_LIKELY(undo_block != NULL));
 
-	if (err != DB_OUT_OF_FILE_SPACE) {
-		goto err_exit;
+		if (UNIV_UNLIKELY(undo_block == NULL)) {
+			goto undo_full;
+		}
+
+		offset = trx_undo_page_write_rec(undo_block, rec, len, &mtr);
+		/* The record was built so that it fits on an empty page. */
+		ut_a(offset);
 	}
 
-	ib_errf(trx->mysql_thd, IB_LOG_LEVEL_ERROR,
-		ER_INNODB_UNDO_LOG_FULL,
-		"No more space left over in %s tablespace for allocating UNDO"
-		" log pages. Please add new data file to the tablespace or"
-		" check if filesystem is full or enable auto-extension for"
-		" the tablespace",
-		undo->rseg->space == fil_system.sys_space
-		? "system" : is_temp ? "temporary" : "undo");
+	undo->top_page_no = undo_block->page.id().page_no();
+	undo->old_offset = offset;
+	undo->top_offset  = offset;
+	undo->top_undo_no = trx->undo_no++;
+	undo->guess_block = undo_block;
+	ut_ad(!undo->empty());
+	ut_ad(!clear_ignore || undo->top_undo_no == 0);
 
-	goto err_exit;
+	if (!is_temp) {
+		trx_mod_table_time_t& time = m.first->second;
+		ut_ad(time.valid(undo->top_undo_no));
+
+		if (!time.is_versioned()
+		    && index->table->versioned_by_id()
+		    && (!op.rec /* INSERT */
+			|| (op.update
+			    && op.update->affects_versioned()))) {
+			time.set_versioned(undo->top_undo_no);
+		}
+	}
+
+	if (!bulk) {
+		*roll_ptr = trx_undo_build_roll_ptr(
+			!op.rec, trx_sys.rseg_id(rseg, !is_temp),
+			undo->top_page_no, offset);
+	}
+
+	goto func_exit;
+
+undo_full:
+	/* If an undo log was assigned, adding a page to it failed. */
+	if (err == DB_OUT_OF_FILE_SPACE && *pundo) {
+		ib_errf(trx->mysql_thd, IB_LOG_LEVEL_ERROR,
+			ER_INNODB_UNDO_LOG_FULL,
+			"No more space left over in %s tablespace for"
+			" allocating UNDO log pages. Please add new data file"
+			" to the tablespace or check if filesystem is full or"
+			" enable auto-extension for the tablespace",
+			(*pundo)->rseg->space == fil_system.sys_space
+			? "system" : is_temp ? "temporary" : "undo");
+	}
+
+func_exit:
+	mem_heap_free(heap);
+	return err;
 }
 
 /*============== BUILDING PREVIOUS VERSION OF A RECORD ===============*/

@@ -2730,7 +2730,7 @@ next_column:
 
 	/* An undo log record is never split between pages. If the
 	metadata record already exists, it will be updated rather than
-	inserted, and trx_undo_page_report_modify() would have to write
+	inserted, and trx_undo_rec_build_modify() would have to write
 	an undo log record of the above size, plus the PRIMARY KEY of
 	the metadata record. */
 	const dict_index_t* pk = dict_table_get_first_index(
