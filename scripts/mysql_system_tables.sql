@@ -20,6 +20,11 @@
 
 set sql_mode='';
 
+-- @@warning_count is used below to detect tables that already existed,
+-- and it does not count notes when sql_notes is off or note_verbosity
+-- is empty
+set sql_notes=1, note_verbosity='all';
+
 set @orig_storage_engine=@@default_storage_engine;
 set default_storage_engine=Aria;
 
