@@ -5861,7 +5861,7 @@ dberr_t recv_sys_t::find_checkpoint_archived(lsn_t first_lsn, bool silent)
     ut_ad(recv_spaces.empty());
     if (!file_checkpoint)
     {
-      ut_ad(!silent);
+      ut_ad(!silent || recovery_start);
       sql_print_error("InnoDB: Did not find innodb_log_recovery_start=" LSN_PF
                       " in " LOG_ARCHIVE_NAME,
                       recovery_start, first_lsn);
