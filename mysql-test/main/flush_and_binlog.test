@@ -47,12 +47,16 @@ DROP TABLE t;
 --echo #
 
 RESET MASTER TO 7;
+--enable_prepare_warnings
 FLUSH MASTER;
+--disable_prepare_warnings
 --source include/show_binary_logs.inc
 
+--enable_prepare_warnings
 CREATE PROCEDURE p() FLUSH MASTER;
 RESET MASTER TO 7;
 CALL p();
+--disable_prepare_warnings
 --source include/show_binary_logs.inc
 DROP PROCEDURE p;
 

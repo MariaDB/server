@@ -702,10 +702,14 @@ insert into t1 values (0);
 ERROR 0A000: FLUSH is not allowed in stored function or trigger
 drop procedure p1;
 create procedure p1() flush slave;
+Warnings:
+Warning	1287	'FLUSH SLAVE' is deprecated and will be removed in a future release. Please use 'RESET SLAVE' instead
 insert into t1 values (0);
 ERROR 0A000: FLUSH is not allowed in stored function or trigger
 drop procedure p1;
 create procedure p1() flush master;
+Warnings:
+Warning	1287	'FLUSH MASTER' is deprecated and will be removed in a future release. Please use 'RESET MASTER' instead
 insert into t1 values (0);
 ERROR 0A000: FLUSH is not allowed in stored function or trigger
 drop procedure p1;

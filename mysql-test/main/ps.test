@@ -2343,10 +2343,12 @@ execute abc;
 deallocate prepare abc;
 
 
+--enable_prepare_warnings
 create procedure proc_1() flush slave;
 call proc_1();
 call proc_1();
 call proc_1();
+--disable_prepare_warnings
 delimiter |;
 --error ER_STMT_NOT_ALLOWED_IN_SF_OR_TRG
 create function func_1() returns int begin flush slave; return 1; end|
@@ -2363,7 +2365,9 @@ execute abc;
 deallocate prepare abc;
 
 
+--enable_prepare_warnings
 create procedure proc_1() flush master;
+--disable_prepare_warnings
 delimiter |;
 --error ER_STMT_NOT_ALLOWED_IN_SF_OR_TRG
 create function func_1() returns int begin flush master; return 1; end|

@@ -655,3 +655,40 @@ DROP VIEW v2, v1, v0;
 #
 # End of 10.6 tests
 #
+#
+# MDEV-43268 Formally deprecate FLUSH MASTER/SLAVE
+#
+PREPARE stmt FROM 'FLUSH MASTER';
+Warnings:
+Warning	1287	'FLUSH MASTER' is deprecated and will be removed in a future release. Please use 'RESET MASTER' instead
+DEALLOCATE PREPARE stmt;
+PREPARE stmt FROM 'FLUSH SLAVE';
+Warnings:
+Warning	1287	'FLUSH SLAVE' is deprecated and will be removed in a future release. Please use 'RESET SLAVE' instead
+DEALLOCATE PREPARE stmt;
+PREPARE stmt FROM 'FLUSH NO_WRITE_TO_BINLOG MASTER';
+Warnings:
+Warning	1287	'FLUSH MASTER' is deprecated and will be removed in a future release. Please use 'RESET MASTER' instead
+DEALLOCATE PREPARE stmt;
+PREPARE stmt FROM "FLUSH LOCAL SLAVE 'conn'";
+Warnings:
+Warning	1287	'FLUSH SLAVE' is deprecated and will be removed in a future release. Please use 'RESET SLAVE' instead
+DEALLOCATE PREPARE stmt;
+PREPARE stmt FROM 'FLUSH REPLICA';
+Warnings:
+Warning	1287	'FLUSH SLAVE' is deprecated and will be removed in a future release. Please use 'RESET SLAVE' instead
+DEALLOCATE PREPARE stmt;
+# One warning per deprecated option
+PREPARE stmt FROM 'FLUSH SLAVE, MASTER, STATUS';
+Warnings:
+Warning	1287	'FLUSH SLAVE' is deprecated and will be removed in a future release. Please use 'RESET SLAVE' instead
+Warning	1287	'FLUSH MASTER' is deprecated and will be removed in a future release. Please use 'RESET MASTER' instead
+DEALLOCATE PREPARE stmt;
+# The replacements must not warn
+PREPARE stmt FROM 'RESET MASTER';
+DEALLOCATE PREPARE stmt;
+PREPARE stmt FROM 'RESET SLAVE';
+DEALLOCATE PREPARE stmt;
+#
+# End of 13.3 tests
+#
