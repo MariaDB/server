@@ -50,6 +50,7 @@ class json_index : public hlindex
   int parse_array_next(json_engine_t *je);
   int parse_value(json_engine_t *je);
   bool has_earlier_point(TABLE *tbl);
+  json_engine_t *get_parser();
   /* All the points concatenated */
   const uchar *match_keys;
   /* Number of points; current point index */
@@ -60,11 +61,11 @@ class json_index : public hlindex
   /* The indexed JSON column of the base table, for has_earlier_point() */
   Field *json_field;
   /*
-    JSON parser for has_earlier_point(). Its stack is allocated once, on
-    the hlindex table's mem_root, and reused for every row
+    JSON parser for the documents of insert_row(), delete_row() and
+    has_earlier_point(), see get_parser()
   */
-  json_engine_t recheck_je;
-  bool recheck_je_ready;
+  json_engine_t parser;
+  bool parser_ready;
   /*
     A second handler to do deletes during the read_next scan. This is
     needed for single-point range access, which streams rows rather
@@ -80,7 +81,7 @@ class json_index : public hlindex
   handler *delete_handler;
 public:
   json_index(TABLE *t) :hlindex(t), match_started(false), ref_only(false),
-    json_field(0), recheck_je_ready(false), delete_handler(0)
+    json_field(0), parser_ready(false), delete_handler(0)
   {}
   ~json_index() { DBUG_ASSERT(!delete_handler); }
   int insert_row(TABLE *tbl, KEY *keyinfo) override;
@@ -112,10 +113,6 @@ int json_index::parse_array_first(TABLE *tbl, const uchar *rec,
 {
   tbl->file->position(rec);
   table->field[FIELD_TREF]->store_binary(tbl->file->ref, tbl->file->ref_length);
-
-  mem_root_dynamic_array_init(tbl->in_use->mem_root, PSI_INSTRUMENT_MEM,
-                              &je->stack, sizeof(int), NULL,
-                              JSON_DEPTH_DEFAULT, JSON_DEPTH_INC, MYF(0));
 
   if (json_scan_start(je, str->charset(), (const uchar*)str->ptr(),
                       (const uchar*)str->end()))
@@ -420,7 +417,7 @@ int json_index::insert_row(TABLE *tbl, KEY *keyinfo)
   StringBuffer<1024> buf;
   String *res= json_field->is_null() ? NULL : json_field->val_str(&buf);
   int err= 0;
-  json_engine_t je;
+  json_engine_t *je= NULL;
 
   DBUG_ASSERT(keyinfo->algorithm == HA_KEY_ALG_ARRAY);
   DBUG_ASSERT(keyinfo->usable_key_parts == 1);
@@ -432,9 +429,11 @@ int json_index::insert_row(TABLE *tbl, KEY *keyinfo)
     generated columns can never be declared NOT NULL) has no array to
     index
   */
-  if (res)
-    for (err= parse_array_first(tbl, tbl->record[0], &je, res); !err;
-         err= parse_array_next(&je))
+  if (res && !(je= get_parser()))
+    err= HA_ERR_OUT_OF_MEM;
+  else if (res)
+    for (err= parse_array_first(tbl, tbl->record[0], je, res); !err;
+         err= parse_array_next(je))
     {
       if ((err= table->file->ha_write_row(table->record[0])) &&
           err != HA_ERR_FOUND_DUPP_KEY) // skip duplicates in the array
@@ -463,7 +462,7 @@ int json_index::delete_row(TABLE *tbl, const uchar *rec, KEY *keyinfo)
   uchar *key;
   String *res;
   int err;
-  json_engine_t je;
+  json_engine_t *je= NULL;
   handler *h;
 
   json_field->move_field_offset(ptrdiff);
@@ -511,12 +510,17 @@ int json_index::delete_row(TABLE *tbl, const uchar *rec, KEY *keyinfo)
     }
   }
 
+  if (!(je= get_parser()))
+  {
+    err= HA_ERR_OUT_OF_MEM;
+    goto ret;
+  }
   if ((err= h->ha_index_init(0, false)))
     goto ret;
 
   key= (uchar*) my_alloca(table->key_info->key_length);
-  for (err= parse_array_first(tbl, rec, &je, res); !err;
-       err= parse_array_next(&je))
+  for (err= parse_array_first(tbl, rec, je, res); !err;
+       err= parse_array_next(je))
   {
     key_copy(key, table->record[0], table->key_info,
              table->key_info->key_length);
@@ -588,15 +592,8 @@ int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
                        match_keys + i * JSON_INDEX_KEY_MAX_LEN,
                        JSON_INDEX_KEY_MAX_LEN) < 0);
 #endif
-  if (n_keys > 1 && !ref_only && !recheck_je_ready)
-  {
-    if (mem_root_dynamic_array_init(&table->mem_root, PSI_INSTRUMENT_MEM,
-                                    &recheck_je.stack, sizeof(int), NULL,
-                                    JSON_DEPTH_DEFAULT, JSON_DEPTH_INC,
-                                    MYF(0)))
-      return HA_ERR_OUT_OF_MEM;
-    recheck_je_ready= true;
-  }
+  if (n_keys > 1 && !ref_only && !get_parser())
+    return HA_ERR_OUT_OF_MEM;
 
   /*
     (typ,value,tref) is the whole table -- all three columns are in the
@@ -664,6 +661,34 @@ int json_index::read_next(TABLE *tbl)
 
 
 /*
+  The JSON parser for this index's documents. Its stack is allocated
+  once, on the hlindex table's mem_root, and reused for every document:
+  json_scan_start() resets it. Allocating it for every row on the
+  statement's mem_root would keep it until the end of the statement,
+  e.g. about 128 bytes per row for a large INSERT ... SELECT or DELETE.
+
+  insert_row(), delete_row() and has_earlier_point() each parse a whole
+  document before returning, and nothing they call parses another one, so
+  they can share it.
+
+  @return the parser, NULL if out of memory
+*/
+json_engine_t *json_index::get_parser()
+{
+  if (!parser_ready)
+  {
+    if (mem_root_dynamic_array_init(&table->mem_root, PSI_INSTRUMENT_MEM,
+                                    &parser.stack, sizeof(int), NULL,
+                                    JSON_DEPTH_DEFAULT, JSON_DEPTH_INC,
+                                    MYF(0)))
+      return NULL;
+    parser_ready= true;
+  }
+  return &parser;
+}
+
+
+/*
   Whether the base table row in tbl->record[0] contains one of the points
   before the current one, i.e. was already returned for one of them.
 
@@ -678,7 +703,7 @@ int json_index::read_next(TABLE *tbl)
 */
 bool json_index::has_earlier_point(TABLE *tbl)
 {
-  DBUG_ASSERT(cur_key > 0 && !ref_only && recheck_je_ready);
+  DBUG_ASSERT(cur_key > 0 && !ref_only && parser_ready);
   StringBuffer<STRING_BUFFER_USUAL_SIZE> buf;
   MY_BITMAP *old_map= dbug_tmp_use_all_columns(tbl, &tbl->read_set);
   String *str= json_field->val_str(&buf);
@@ -688,13 +713,13 @@ bool json_index::has_earlier_point(TABLE *tbl)
     return it: at worst a duplicate, never a lost row
   */
   if (!str ||
-      json_scan_start(&recheck_je, str->charset(), (const uchar*) str->ptr(),
+      json_scan_start(&parser, str->charset(), (const uchar*) str->ptr(),
                       (const uchar*) str->end()))
     return false;
 
   uchar key[JSON_INDEX_KEY_MAX_LEN];
-  for (int err= parse_value(&recheck_je); !err;
-       err= parse_array_next(&recheck_je))
+  for (int err= parse_value(&parser); !err;
+       err= parse_array_next(&parser))
   {
     key_copy(key, table->record[0], table->key_info, JSON_INDEX_KEY_MAX_LEN);
     uint lo= 0, hi= cur_key;
