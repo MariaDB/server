@@ -84,7 +84,8 @@ public:
   int delete_all(TABLE *tbl, KEY *keyinfo, bool truncate) override;
   ha_rows records_in_range(TABLE *tbl, KEY *keyinfo, const uchar *value,
                            size_t value_len, Cost_estimate *cost) override;
-  bool make_key(THD *thd, Item *value, uchar *key_buf) override;
+  bool make_key(THD *thd, const LEX_CSTRING &value, CHARSET_INFO *cs,
+                uchar *key_buf) override;
   void print_key(String *out, const uchar *key, size_t key_len) override;
   bool reading() override
   { return table->file->inited != handler::NONE; }
@@ -267,7 +268,8 @@ int json_index::parse_value(json_engine_t *je)
   of this same encoding), and store them into "typ_field"/"value_field"
   (the hlindex table's table->field[FIELD_TYP]/[FIELD_VALUE]).
 
-  "value" must already evaluate (via val_str()) to valid JSON text -- e.g.
+  "value" is the JSON text, in charset "cs", of one scalar element of the
+  lookup value, as split up by json_get_range_elements() -- e.g. of
   Item_func_member_of's json_quote_item, which renders a plain SQL scalar
   the same way val_bool()'s JSON_CONTAINS(array, JSON_QUOTE(value)) does,
   so an indexed lookup matches the same rows the non-indexed evaluation
@@ -280,24 +282,20 @@ int json_index::parse_value(json_engine_t *je)
   typ_field/value_field into an actual lookup key.
 
   Returns true if "value" cannot be a member of any JSON array (e.g. it is
-  SQL NULL, or a JSON object/array) -- the caller must not build a key from
-  typ_field/value_field in that case.
+  a JSON object/array, or not valid JSON) -- the caller must not build a
+  key from typ_field/value_field in that case.
 */
-static bool json_index_encode_value(THD *thd, Item *value, Field *typ_field,
+static bool json_index_encode_value(THD *thd, const LEX_CSTRING &value,
+                                    CHARSET_INFO *cs, Field *typ_field,
                                     Field *value_field)
 {
-  StringBuffer<64> qbuf;
-  String *json_text= value->val_str(&qbuf);
-  if (!json_text)
-    return true; // SQL NULL: cannot be a JSON array member
-
   json_engine_t je;
   mem_root_dynamic_array_init(thd->mem_root, PSI_INSTRUMENT_MEM, &je.stack,
                               sizeof(int), NULL, JSON_DEPTH_DEFAULT,
                               JSON_DEPTH_INC, MYF(0));
 
-  if (json_scan_start(&je, json_text->charset(), (const uchar*) json_text->ptr(),
-                      (const uchar*) json_text->end()) ||
+  if (json_scan_start(&je, cs, (const uchar*) value.str,
+                      (const uchar*) value.str + value.length) ||
       json_read_value(&je))
     return true;
 
@@ -311,11 +309,12 @@ static bool json_index_encode_value(THD *thd, Item *value, Field *typ_field,
 }
 
 /* Encode value and make a key for table index access */
-bool json_index::make_key(THD *thd, Item *value, uchar *key_buf)
+bool json_index::make_key(THD *thd, const LEX_CSTRING &value,
+                          CHARSET_INFO *cs, uchar *key_buf)
 {
-  if (json_index_encode_value(thd, value, table->field[FIELD_TYP],
+  if (json_index_encode_value(thd, value, cs, table->field[FIELD_TYP],
                               table->field[FIELD_VALUE]))
-    return true; // NULL, or a JSON object/array
+    return true; // not a JSON scalar
 
   /*
     Build a lookup key for the (typ,value) keypart prefix of the hlindex
@@ -560,7 +559,7 @@ int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
 
   /*
     "value" is already the key_copy()-formatted lookup points -- built
-    once by json_array_point_leaf() (sql/item_jsonfunc.cc) via
+    once by json_array_leaf() (sql/opt_range_json_index.cc) via
     make_key(), and carried here as
     QUICK_JSON_INDEX_SELECT::points/points_length -- so there is
     nothing left to encode.
