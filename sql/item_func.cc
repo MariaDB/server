@@ -2536,9 +2536,19 @@ void Item_func_round::fix_length_and_dec_double(uint decimals_to_set)
   set_handler(&type_handler_double);
   unsigned_flag= args[0]->unsigned_flag;
   decimals= decimals_to_set;
-  max_length= float_length(decimals_to_set);
-}
 
+  if (decimals_to_set >= FLOATING_POINT_DECIMALS)
+  {
+    max_length= DBL_DIG + 8;
+  }
+  else
+  {
+    uint32 char_length=
+        args[0]->type_handler()->Item_decimal_notation_int_digits(args[0]);
+    max_length= char_length + decimals_to_set + (unsigned_flag ? 0 : 1) +
+                (decimals == 0 ? 0 : 1);
+  }
+}
 
 void Item_func_round::fix_arg_decimal()
 {

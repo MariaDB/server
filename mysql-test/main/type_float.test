@@ -948,3 +948,37 @@ DROP TABLE t1;
 --echo #
 --echo # End of 10.11 tests
 --echo #
+
+--echo #
+--echo # MDEV-43589 Out of range error in CREATE TABLE .. SELECT ROUND(double_col, N)
+--echo #
+CREATE TABLE t1 (c1 DOUBLE, c2 DOUBLE UNSIGNED, c3 FLOAT);
+INSERT INTO t1 VALUES (1e308, 1.7e308, 3e38), (-1e308, 0, -3e38),(1.98765432, 19.8765432, 198.087654321);
+CREATE TABLE t2 SELECT
+  ROUND(c1, 5) AS r_d5,
+  ROUND(c1, 30) AS r_d30, 
+  ROUND(c1, 31) AS r_d31,
+  ROUND(c1, 32) As r_d32,
+  ROUND(c1, 0) AS r_d0,
+  TRUNCATE(c1, 5) AS t_d5,
+  TRUNCATE(c1, 30) AS t_d30,
+  TRUNCATE(c1, 31) AS t_d31,
+  TRUNCATE(c1, 32) AS t_d32,
+  ROUND(c2, 5) AS r_du5,
+  ROUND(c2, 0) AS r_du0,
+  ROUND(c3, 5) AS r_f5
+FROM t1;
+SHOW CREATE TABLE t2;
+SELECT r_d5 + 0e0, r_d30 + 0e0, r_d31 + 0e0, r_d32 + 0e0, r_d0 + 0e0, t_d5 + 0e0, r_du5 + 0e0, r_du0 + 0e0, r_f5 + 0e0 FROM t2;
+--disable_view_protocol
+--disable_ps_protocol
+--enable_metadata
+SELECT * FROM t2 LIMIT 0;
+--disable_metadata
+--enable_ps_protocol
+--enable_view_protocol
+DROP TABLE t1, t2;
+
+--echo # 
+--echo # End of 11.4 tests
+--echo #
