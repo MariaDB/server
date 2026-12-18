@@ -1366,3 +1366,30 @@ DROP TABLE t1,t2,t3;
 DROP PROCEDURE restore_t1;
 
 --echo # End of 11.1 tests
+
+--echo #
+--echo # MDEV-42126 Multi-table DELETE with LEFT JOIN, ORDER BY and LIMIT
+--echo # skips a selected right-table row (multi table UPDATE)
+--echo #
+CREATE TABLE t1 (id INT PRIMARY KEY);
+CREATE TABLE t2 (id INT PRIMARY KEY, t1_id INT, sort_value INT);
+INSERT INTO t1 VALUES (1),(2),(3);
+INSERT INTO t2 VALUES (12,1,10),(21,2,20);
+SELECT t1.id, t2.id FROM t1 LEFT JOIN t2 ON t1.id=t2.t1_id
+  ORDER BY COALESCE(t2.sort_value,-1), t1.id, t2.id LIMIT 2;
+UPDATE t1 LEFT JOIN t2 ON t1.id=t2.t1_id SET t2.sort_value=0
+  ORDER BY COALESCE(t2.sort_value,-1), t1.id, t2.id LIMIT 2;
+--sorted_result
+SELECT * FROM t2;
+--echo # The same UPDATE without strict mode
+SET sql_mode='';
+DELETE FROM t2;
+INSERT INTO t2 VALUES (12,1,10),(21,2,20);
+UPDATE t1 LEFT JOIN t2 ON t1.id=t2.t1_id SET t2.sort_value=0
+  ORDER BY COALESCE(t2.sort_value,-1), t1.id, t2.id LIMIT 2;
+--sorted_result
+SELECT * FROM t2;
+SET sql_mode=DEFAULT;
+DROP TABLE t1, t2;
+
+--echo # End of 11.8 tests
