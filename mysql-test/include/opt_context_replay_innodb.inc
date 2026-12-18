@@ -1,3 +1,4 @@
+set optimizer_trace=0;
 set optimizer_record_context=OFF;
 
 create database db1;
