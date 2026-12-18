@@ -249,9 +249,10 @@ static void wsrep_rollback_local(THD *thd, THD *rollbacker)
      client to continue. */
   thd->event_scheduler.data= saved_esd;
   thd->thread_stack= orig_thread_stack;
-  thd->wsrep_cs().sync_rollback_complete();
   WSREP_DEBUG("rollbacker aborted thd: (%llu %lu)",
               thd->thread_id, thd->real_id);
+  /* The client thread can free thd once it is signalled. */
+  thd->wsrep_cs().sync_rollback_complete();
 }
 
 static void wsrep_rollback_process(THD *rollbacker,
@@ -279,6 +280,16 @@ static void wsrep_rollback_process(THD *rollbacker,
       continue;
     }
     mysql_mutex_unlock(&thd->LOCK_thd_data);
+
+    DBUG_EXECUTE_IF("sync.wsrep_rollback_process",
+                    {
+                      const char act[]=
+                        "now "
+                        "SIGNAL sync.wsrep_rollback_process_reached "
+                        "WAIT_FOR signal.wsrep_rollback_process";
+                      DBUG_ASSERT(!debug_sync_set_action(rollbacker,
+                                                         STRING_WITH_LEN(act)));
+                    };);
 
     wsrep_reset_threadvars(rollbacker);
     wsrep_store_threadvars(thd);
