@@ -75,6 +75,26 @@ public:
     return false;
   }
 
+  /**
+    DuckDB turns the COMMIT of a transaction that an earlier error (e.g. a
+    FOREIGN KEY violation) invalidated into a silent ROLLBACK. A statement on
+    such a transaction fails, so run a trivial one: the caller can then fail
+    the commit, or its prepare, instead of losing the rows without a
+    diagnostic. Without side effects on data, appenders or batch state.
+
+    @return true if the transaction is invalidated, error_msg has the reason
+  */
+  bool duckdb_trans_validate(std::string &error_msg)
+  {
+    if (!m_con || !m_con->HasActiveTransaction())
+      return false;
+    auto probe= duckdb_query(*m_con, "SELECT 1");
+    if (!probe->HasError())
+      return false;
+    error_msg= probe->GetError().c_str();
+    return true;
+  }
+
   bool duckdb_trans_commit(std::string &error_msg)
   {
     if (!m_con)

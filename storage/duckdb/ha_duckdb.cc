@@ -17,6 +17,7 @@
   Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335 USA
 */
 
+#define MYSQL_SERVER 1
 #include "ha_duckdb.h"
 
 #include <algorithm>
@@ -83,6 +84,44 @@ static myduck::DuckdbThdContext *get_duckdb_context(THD *thd)
 
 /* ----- Transaction callbacks ----- */
 
+/**
+  Fail a prepare or a commit of a transaction that an earlier DuckDB error
+  invalidated and that has changes in DuckDB: DuckDB would roll it back
+  silently. In a two-phase commit this must happen in prepare, before the
+  binlog and the other engines commit.
+
+  Only a transaction with changes needs the probe. The read-write flag of a
+  failed top-level statement is dropped with the statement, so a transaction
+  whose only DuckDB statement failed has nothing to lose, and the other engines must
+  still be able to commit. Its silent rollback is harmless.
+
+  @return true on error, the error is reported.
+*/
+static bool duckdb_transaction_invalid(THD *thd)
+{
+  Ha_trx_info *stmt_info= &thd->ha_data[duckdb_hton->slot].ha_info[0];
+  Ha_trx_info *all_info= &thd->ha_data[duckdb_hton->slot].ha_info[1];
+  if (!(stmt_info->is_started() && stmt_info->is_trx_read_write()) &&
+      !(all_info->is_started() && all_info->is_trx_read_write()))
+    return false;
+
+  std::string error_msg;
+  if (!get_duckdb_context(thd)->duckdb_trans_validate(error_msg))
+    return false;
+
+  /* The server rolls the transaction back, so drop DuckDB's advice. */
+  const std::string advice= " (please ROLLBACK)";
+  size_t pos= error_msg.find(advice);
+  if (pos != std::string::npos)
+    error_msg.erase(pos, advice.size());
+
+  my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC,
+           ("the transaction was aborted by an earlier error and is rolled "
+            "back, its changes in DuckDB are lost: " + error_msg).c_str(),
+           "DuckDB");
+  return true;
+}
+
 #if MYSQL_VERSION_ID >= 110800
 static int duckdb_prepare(THD *thd, bool all)
 #else
@@ -91,6 +130,9 @@ static int duckdb_prepare(handlerton *hton, THD *thd, bool all)
 {
   if (all || !thd_test_options(thd, OPTION_NOT_AUTOCOMMIT | OPTION_BEGIN))
   {
+    if (duckdb_transaction_invalid(thd))
+      return HA_ERR_GENERIC;
+
     std::string error_msg;
     auto *ctx= get_duckdb_context(thd);
     if (ctx->flush_appenders(error_msg))
@@ -127,6 +169,18 @@ static int duckdb_commit(handlerton *hton, THD *thd, bool commit_trx)
 
     std::string error_msg;
     auto *ctx= get_duckdb_context(thd);
+
+    /* The single-engine path has no prepare, see duckdb_transaction_invalid */
+    if (duckdb_transaction_invalid(thd))
+    {
+      {
+        std::string rb_msg;
+        if (ctx->duckdb_trans_rollback(rb_msg))
+          sql_print_warning("DuckDB: rollback after a failed commit failed: %s",
+                            rb_msg.c_str());
+      }
+      return HA_ERR_GENERIC;
+    }
 
     /* Safety net: flush if prepare() was not called (no 2PC).
        This is a no-op when appenders were already flushed. */
@@ -1175,7 +1229,7 @@ int ha_duckdb::direct_update_rows(ha_rows *update_rows, ha_rows *found_rows)
   under LOCK TABLES and for sub-statements of stored functions and triggers.
   Without registering here DuckDB would not take part in the transaction:
   its read-write mark would be dropped and a commit could lose the changes
-  silently.
+  silently, see duckdb_transaction_invalid().
 */
 int ha_duckdb::start_stmt(THD *thd, thr_lock_type lock_type)
 {
