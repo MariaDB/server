@@ -3153,6 +3153,13 @@ drop table t1;
 --error 1
 --exec $MYSQL_DUMP --xml --tab=$MYSQLTEST_VARDIR/tmp 2>&1
 
+--echo # MDEV-43862 mariadb-dump --compatible=ansi of a MySQL 8.0 or later server: every trigger fails to restore with ERROR 1064
+CREATE TABLE t1 (a INT);
+CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SET NEW.a = NEW.a + 1;
+CREATE TABLE t2 (b INT);
+--exec $MYSQL_DUMP --compatible=ansi --compact --no-data test t1 t2
+DROP TABLE t1, t2;
+
 --echo # End of 10.11 tests
 
 #
