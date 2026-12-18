@@ -1211,6 +1211,14 @@ int
 multi_delete::prepare(List<Item> &values, SELECT_LEX_UNIT *u)
 {
   DBUG_ENTER("multi_delete::prepare");
+  /*
+    Every DELETE is prepared with a multi_delete result, because a single
+    table DELETE executes as multi table when JOIN::prepare finds a
+    subquery to convert to a semi-join.  This function therefore also runs
+    for a DELETE executed as single table.  No element of delete_tables
+    gets its table set for such a DELETE, and the destructor resets
+    no_keyread and no_cache only for an element with its table set.
+  */
   unit= u;
   do_delete= 1;
   THD_STAGE_INFO(thd, stage_deleting_from_main_table);
@@ -1277,6 +1285,13 @@ void multi_delete::prepare_to_read_rows()
   {
     TABLE_LIST *tbl= walk->correspondent_table->find_table_for_update();
     tbl->table->mark_columns_needed_for_delete();
+    /*
+      Execution never uses keyread on a DELETE target table.  Turn keyread
+      off before the optimizer costs access methods, otherwise it can
+      choose a covering index scan executed as a full table scan.
+    */
+    tbl->table->no_keyread= 1;
+    tbl->table->covering_keys.clear_all();
   }
 }
 
@@ -1329,11 +1344,8 @@ multi_delete::initialize_tables(JOIN *join)
       TABLE *tbl=walk->table=tab->table;
       TABLE_LIST *prior= walk;
       walk= walk->next_local;
-      /* Don't use KEYREAD optimization on this table */
-      tbl->no_keyread=1;
       /* Don't use record cache */
       tbl->no_cache= 1;
-      tbl->covering_keys.clear_all();
       if (tbl->file->has_transactions())
 	transactional_tables= 1;
       else
@@ -1402,7 +1414,19 @@ multi_delete::~multi_delete()
     TABLE *table= walk->table;
     if (!table)
       continue;
-    table->no_keyread=0;
+    /*
+      no_keyread was set during prepare_to_read_rows on tables that
+      could correspond to VIEWs.  walk->table for a VIEW points to the
+      VIEW's internal temporary table.  An error, such as
+      ER_SUBQUERY_NO_1_ROW, ends the statement with walk->table still
+      pointing to that temp table.  no_keyread persists on the cached
+      TABLE across statements, so the changed flag persists on the
+      base table and makes later statements hoose a full table scan
+      instead of a covering index scan.
+
+      Bottom line: clear the flag here to avoid that problem.
+    */
+    walk->correspondent_table->find_table_for_update()->table->no_keyread= 0;
     table->no_cache= 0;
   }
 

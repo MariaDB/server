@@ -258,3 +258,79 @@ drop database  dbt3_s001;
 set default_storage_engine=@save_default_storage_engine;
 
 --echo # End of 11.1 tests
+
+--echo #
+--echo # Multi table DELETE chose a covering index scan on its target table
+--echo # when the engine independent statistics recorded zero rows.
+--echo # Execution does not use keyread on a DELETE target, so the plan read
+--echo # the whole table.
+--echo #
+
+use test;
+SET @save_use_stat_tables= @@use_stat_tables;
+
+CREATE TABLE t1 (id bigint PRIMARY KEY, a int NOT NULL,
+                 b varchar(255) NOT NULL, c varchar(255),
+                 KEY(a, b)) ENGINE=InnoDB;
+
+--echo # Collect engine independent statistics on the empty table
+SET use_stat_tables='PREFERABLY';
+ANALYZE TABLE t1;
+INSERT INTO t1
+  SELECT seq, seq % 12, CONCAT('E', seq), REPEAT('x', 200)
+  FROM seq_1_to_10000;
+--echo # Update InnoDB statistics only, cardinality in table_stats stays 0
+SET use_stat_tables='PREFERABLY_FOR_QUERIES';
+ANALYZE TABLE t1;
+SELECT cardinality FROM mysql.table_stats
+WHERE db_name='test' AND table_name='t1';
+
+--echo # Must use range on PRIMARY
+EXPLAIN DELETE t1a FROM t1 t1a
+WHERE t1a.id IN (11, 12, 13, 501, 502, 5001, 9001);
+
+--echo # Must use eq_ref on PRIMARY after the IN list is converted
+SET in_predicate_conversion_threshold=7;
+EXPLAIN DELETE t1a FROM t1 t1a
+WHERE t1a.id IN (11, 12, 13, 501, 502, 5001, 9001);
+SET in_predicate_conversion_threshold=DEFAULT;
+
+--echo # Must read 7 rows by key and none by scan
+FLUSH STATUS;
+DELETE t1a FROM t1 t1a
+WHERE t1a.id IN (11, 12, 13, 501, 502, 5001, 9001);
+SHOW SESSION STATUS
+WHERE Variable_name IN ('Handler_read_key', 'Handler_read_rnd_next');
+
+--echo # Keyread is allowed again after the DELETE
+EXPLAIN SELECT id FROM t1;
+
+DROP TABLE t1;
+SET use_stat_tables= @save_use_stat_tables;
+
+--echo #
+--echo # A multi table DELETE through a view failed during optimization and
+--echo # left keyread disabled on the base table of the view.  Later
+--echo # statements on that table then chose a full table scan in place of
+--echo # a covering index scan.
+--echo #
+
+CREATE TABLE t1 (a int, b int, KEY(a)) ENGINE=InnoDB;
+INSERT INTO t1 SELECT seq, seq FROM seq_1_to_100;
+CREATE TABLE t2 (x int) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1),(2),(3);
+CREATE TABLE t3 (b int) ENGINE=InnoDB;
+INSERT INTO t3 VALUES (1),(2);
+CREATE VIEW v1 AS SELECT * FROM t1 WHERE b > 0;
+
+--echo # The range optimizer evaluates the scalar subquery returning two rows
+--error ER_SUBQUERY_NO_1_ROW
+DELETE v1 FROM v1, t2 WHERE v1.a = (SELECT b FROM t3) AND v1.a = t2.x;
+
+--echo # Must use a covering index scan on a
+EXPLAIN SELECT a FROM t1;
+
+DROP VIEW v1;
+DROP TABLE t1, t2, t3;
+
+--echo # End of 11.8 tests
