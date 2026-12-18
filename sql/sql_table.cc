@@ -7615,13 +7615,21 @@ bool mysql_compare_tables(TABLE *table, Alter_info *alter_info,
   {
     Field *field= *f_ptr;
     /* Skip hidden generated field like long hash index. */
-    if (field->invisible >= INVISIBLE_SYSTEM)
+    if (field->invisible >= INVISIBLE_FULL)
       continue;
     Create_field *tmp_new_field= tmp_new_field_it++;
 
     /* Check that NULL behavior is the same. */
     if ((tmp_new_field->flags & NOT_NULL_FLAG) !=
 	(uint) (field->flags & NOT_NULL_FLAG))
+      DBUG_RETURN(false);
+
+    /*
+      Check that the field is row start in both tables, row end in both
+      tables, or neither. This also tells a versioned table from a
+      non-versioned one.
+    */
+    if ((tmp_new_field->flags ^ field->flags) & VERS_SYSTEM_FIELD)
       DBUG_RETURN(false);
 
     if (field->vcol_info)
