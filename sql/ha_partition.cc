@@ -4082,12 +4082,18 @@ int ha_partition::rebind()
 
 /*
   Check if the table definition has changed for the part tables
-  We use the first partition for the check.
+  We use the first opened partition for the check. Partitions are opened
+  lazily, so a cached table may have m_file[0] not opened (for example
+  after SELECT ... PARTITION (p1)), and asking an unopened handler would
+  make it access its uninitialized state.
 */
 
 int ha_partition::discover_check_version()
 {
-  return m_file[0]->discover_check_version();
+  uint first= bitmap_get_first_set(&m_opened_partitions);
+  if (first == MY_BIT_NONE)
+    return 0;
+  return m_file[first]->discover_check_version();
 }
 
 static int set_part_handler_stats(handler *h, void *stats)
