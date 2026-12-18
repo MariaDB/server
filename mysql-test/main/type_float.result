@@ -92,7 +92,7 @@ show create table t2;
 Table	Create Table
 t2	CREATE TABLE `t2` (
   `col1` double DEFAULT NULL,
-  `col2` double(22,5) DEFAULT NULL,
+  `col2` double(316,5) DEFAULT NULL,
   `col3` double DEFAULT NULL,
   `col4` double DEFAULT NULL
 ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
@@ -803,7 +803,7 @@ create or replace table t1 as select truncate(10.000000000001e1, 30) as t;
 show create table t1;
 Table	Create Table
 t1	CREATE TABLE `t1` (
-  `t` double(47,30) NOT NULL
+  `t` double(341,30) NOT NULL
 ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 create or replace table t1 as select truncate(10.000000000001e1, 31) as t;
 show create table t1;
@@ -1842,3 +1842,31 @@ DROP TABLE t1;
 #
 # End of 10.11 tests
 #
+#
+# MDEV-43589 Out of range error in CREATE TABLE .. SELECT ROUND(double_col, N)
+#
+CREATE TABLE t1 (c1 DOUBLE, c2 DOUBLE UNSIGNED, c3 FLOAT);
+INSERT INTO t1 VALUES (1e308, 1e308, 3e38), (-1e308, 0, -3e38);
+CREATE TABLE t2 SELECT
+ROUND(c1, 5) AS r_d5,
+ROUND(c1, 0) AS r_d0,
+TRUNCATE(c1, 5) AS t_d5,
+ROUND(c2, 5) AS r_du5,
+ROUND(c2, 0) AS r_du0,
+ROUND(c3, 5) AS r_f5
+FROM t1;
+SHOW CREATE TABLE t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `r_d5` double(316,5) DEFAULT NULL,
+  `r_d0` double(310,0) DEFAULT NULL,
+  `t_d5` double(316,5) DEFAULT NULL,
+  `r_du5` double(315,5) unsigned DEFAULT NULL,
+  `r_du0` double(309,0) unsigned DEFAULT NULL,
+  `r_f5` double(46,5) DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+SELECT r_d5 + 0e0, r_d0 + 0e0, t_d5 + 0e0, r_du5 + 0e0, r_du0 + 0e0, r_f5 + 0e0 FROM t2;
+r_d5 + 0e0	r_d0 + 0e0	t_d5 + 0e0	r_du5 + 0e0	r_du0 + 0e0	r_f5 + 0e0
+1e308	1e308	1e308	1e308	1e308	3.0000000054977558e38
+-1e308	-1e308	-1e308	0	0	-3.0000000054977558e38
+DROP TABLE t1, t2;
