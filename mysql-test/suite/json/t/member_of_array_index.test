@@ -1172,10 +1172,10 @@ SELECT x, (SELECT id FROM t26 FORCE INDEX (arr_idx)
 SELECT x, (SELECT id FROM t26 FORCE INDEX (arr_idx)
            WHERE 5 MEMBER OF (j) AND t26.c > t26o.x LIMIT 1) IS NOT NULL AS r
   FROM t26o;
---echo # same with several points
+--echo # same with several points (which matching row comes first varies)
 SELECT x, (SELECT id FROM t26 FORCE INDEX (arr_idx)
            WHERE JSON_OVERLAPS(j, '[5, 7]') AND t26.c > t26o.x
-           LIMIT 1) AS r
+           LIMIT 1) IS NOT NULL AS r
   FROM t26o;
 SET optimizer_switch= @save_optimizer_switch;
 DROP TABLE t26, t26o;
