@@ -2057,9 +2057,11 @@ total_rows	min_value	max_value	sum	avg
 SELECT count(*) as total_rows, min(c2) as min_value, max(c2) as max_value, sum(c2) as sum, avg(c2) as avg FROM t2;
 total_rows	min_value	max_value	sum	avg
 30	0	9999999999	43444444444	1448148148.1333
-SELECT count(*) as total_rows, min(c3) as min_value, max(c3) as max_value, sum(c3) as sum, avg(c3) as avg FROM t2;
-total_rows	min_value	max_value	sum	avg
-30	-1.7976931348623157e308	1.7976931348623157e308	inf	inf
+SELECT count(*) as total_rows, min(c3) as min_value, max(c3) as max_value FROM t2;
+total_rows	min_value	max_value
+30	-1.7976931348623157e308	1.7976931348623157e308
+SELECT sum(c3) as sum, avg(c3) as avg FROM t2;
+ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t2`.`c3`)'
 SELECT * FROM t1;
 c1	c2	c3	c4
 0.00000	-0.10000	-0.1	13

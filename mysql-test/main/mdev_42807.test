@@ -1,0 +1,114 @@
+--echo #
+--echo # MDEV-42807: SUM()/AVG() over DOUBLE avoid spurious ER_DATA_OUT_OF_RANGE
+--echo # when an intermediate partial sum overflows and cancels back into range
+--echo #
+
+--echo # Ordinary values are unaffected
+CREATE TABLE t_small (c DOUBLE);
+INSERT INTO t_small VALUES (1.5), (2.5), (3.0);
+SELECT SUM(c), AVG(c) FROM t_small;
+DROP TABLE t_small;
+
+--echo # 1. Intermediate overflow cancelling back to 1e308 (and -1e308)
+CREATE TABLE t1 (c DOUBLE);
+INSERT INTO t1 VALUES (1e308), (1e308), (-1e308);
+SELECT SUM(c), AVG(c) FROM t1;
+--echo # Re-run in same connection to verify clear() resets shift
+SELECT SUM(c), AVG(c) FROM t1;
+DROP TABLE t1;
+
+CREATE TABLE t1_neg (c DOUBLE);
+INSERT INTO t1_neg VALUES (-1e308), (-1e308), (1e308);
+SELECT SUM(c), AVG(c) FROM t1_neg;
+DROP TABLE t1_neg;
+
+--echo # 2. Tiny value preserved after full cancellation: expected 1e-200
+CREATE TABLE t2 (c DOUBLE);
+INSERT INTO t2 VALUES (1e308), (1e308), (-1e308), (-1e308), (1e-200);
+SELECT SUM(c), AVG(c) FROM t2;
+DROP TABLE t2;
+
+--echo # 2b. Smallest subnormal (DBL_TRUE_MIN) preserved after full cancellation
+CREATE TABLE t2_sub (c DOUBLE);
+INSERT INTO t2_sub VALUES
+  (1.7976931348623157e308), (1.7976931348623157e308),
+  (-1.7976931348623157e308), (-1.7976931348623157e308),
+  (4.9406564584124654e-324);
+SELECT SUM(c), AVG(c) FROM t2_sub;
+DROP TABLE t2_sub;
+
+--echo # 3. Unit value preserved after full cancellation: expected 1
+CREATE TABLE t3 (c DOUBLE);
+INSERT INTO t3 VALUES (1e308), (1e308), (-1e308), (-1e308), (1);
+SELECT SUM(c), AVG(c) FROM t3;
+DROP TABLE t3;
+
+--echo # 4. 53-bit ULP rounding unchanged: expected 0
+CREATE TABLE t4 (c DOUBLE);
+INSERT INTO t4 VALUES (1e308), (1e308), (1), (-1e308), (-1e308);
+SELECT SUM(c), AVG(c) FROM t4;
+DROP TABLE t4;
+
+--echo # 5. The 15-row case from MDEV-42747: sum 1.24502e308, avg 8.300122888736074e306
+CREATE TABLE t5 (c DOUBLE);
+INSERT INTO t5 VALUES
+  (-1.2335708474597002e308), (-6.407464560149157e307), (-6.316691906695407e307),
+  (-5.27752975193671e307), (-2.5182980596310596e307), (-2.1287565990777634e307),
+  (-1.8990501748552303e307), (-9.183), (1.6136585972362564e307), (3.0015645632310504e307),
+  (3.581477414839208e307), (3.8215596581294024e307), (6.961850876826118e307),
+  (1.35927471979141e308), (1.6760825551870305e308);
+SELECT SUM(c), AVG(c), MAX(c) FROM t5;
+DROP TABLE t5;
+
+--echo # 6. AVG succeeds when SUM overflows DBL_MAX (divides before unshifting)
+CREATE TABLE t_avg (c DOUBLE);
+INSERT INTO t_avg VALUES (1.5e308), (1.5e308);
+SELECT AVG(c) FROM t_avg;
+--error 1690
+SELECT SUM(c) FROM t_avg;
+DROP TABLE t_avg;
+
+--echo # 7. GROUP BY & SQL_BIG_RESULT temp-table paths (SUM, AVG, and NULL group)
+CREATE TABLE t_group (g INT, c DOUBLE);
+INSERT INTO t_group VALUES
+  (1, 1e308), (1, 1e308), (1, -1e308),
+  (2, 1e308), (2, 1e308), (2, -1e308), (2, -1e308), (2, 1e-200),
+  (3, 1.5), (3, 2.5),
+  (4, NULL);
+SELECT g, SUM(c), AVG(c) FROM t_group GROUP BY g ORDER BY g;
+DELETE FROM t_group WHERE g = 2;
+SELECT SQL_BIG_RESULT g, SUM(c), AVG(c) FROM t_group GROUP BY g ORDER BY g;
+DROP TABLE t_group;
+
+--echo # 8. Window functions (add and remove) and DISTINCT
+CREATE TABLE t_win (id INT, c DOUBLE);
+INSERT INTO t_win VALUES (1, -1e308), (2, 1e308), (3, 1e308), (4, -1e308);
+--echo # Row 4 removes -1e308 from 1e308 (overflowing to 2e308) then adds -1e308 -> 1e308
+SELECT id,
+  SUM(c) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS sliding_sum
+FROM t_win ORDER BY id;
+--echo # Unbounded frame overflows when partial sum reaches 2e308
+--error 1690
+SELECT id,
+  SUM(c) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_sum
+FROM t_win WHERE id >= 2 ORDER BY id;
+SELECT SUM(DISTINCT c), AVG(DISTINCT c) FROM t_win;
+DROP TABLE t_win;
+
+--echo # 9. Genuinely unrepresentable final overflow still raises ER_DATA_OUT_OF_RANGE
+CREATE TABLE t_ovf (c DOUBLE);
+INSERT INTO t_ovf VALUES (1e308), (1e308);
+--error 1690
+SELECT SUM(c) FROM t_ovf;
+SELECT AVG(c) FROM t_ovf;
+DROP TABLE t_ovf;
+
+--echo # 10. Index-assisted GROUP BY with filesort (group == false non-grouping tmp table)
+CREATE TABLE t_idx (a INT, b DOUBLE, KEY (a, b));
+INSERT INTO t_idx VALUES
+  (1, 10.5), (1, 20.5),
+  (2, 1e308), (2, 1e308), (2, -1e308),
+  (3, -5.25), (3, 2.25);
+SELECT SUM(b) s FROM t_idx GROUP BY a ORDER BY s;
+SELECT AVG(b) s FROM t_idx GROUP BY a ORDER BY s;
+DROP TABLE t_idx;
