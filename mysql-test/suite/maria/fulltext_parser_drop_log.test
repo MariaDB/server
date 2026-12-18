@@ -1,0 +1,93 @@
+--source include/have_simple_parser.inc
+--source include/not_embedded.inc
+# aria_read_log runs through the shell, and its trace prints Unix paths
+--source include/not_windows.inc
+
+--echo #
+--echo # MDEV-41747 Aria: DROP TABLE warns "uses an extension that doesn't exist"
+--echo # for a table with a fulltext parser plugin
+--echo #
+--echo # The REDO_DROP_TABLE record is written, and applying the log to a
+--echo # backup drops the table
+--echo #
+
+INSTALL PLUGIN simple_parser SONAME 'mypluglib';
+let $datadir= `select @@datadir`;
+CREATE TABLE t1 (a TEXT, FULLTEXT(a) WITH PARSER simple_parser) ENGINE=Aria TRANSACTIONAL=1;
+INSERT INTO t1 VALUES ('hello world');
+FLUSH TABLES;
+--copy_file $datadir/test/t1.MAI $MYSQLTEST_VARDIR/tmp/t1.MAI
+--copy_file $datadir/test/t1.MAD $MYSQLTEST_VARDIR/tmp/t1.MAD
+
+# The log also holds the records of earlier tests. Remember where it ends
+# before the DROP, so that only the records written after that are used.
+--source include/shutdown_mysqld.inc
+perl;
+  use strict;
+  my $datadir= $ENV{MYSQLTEST_VARDIR} . "/mysqld.1/data";
+  my $tmp= $ENV{MYSQLTEST_VARDIR} . "/tmp";
+  my $replay= "$tmp/replay";
+  (my $read_log= $ENV{MARIA_CHK}) =~ s/\s.*//;
+  $read_log =~ s/aria_chk$/aria_read_log/;
+  mkdir $replay;
+  system("cp '$datadir'/aria_log* '$replay'/") == 0 or die "cp log";
+  my @out= `cd '$replay' && '$read_log' -d -h '$replay' 2>&1`;
+  die "aria_read_log -d failed: $?\n@out"
+    if $? || !grep { /^aria_read_log: SUCCESS/ } @out;
+  my $end= 0;
+  for (@out)
+  {
+    # LSN = file * 2^32 + offset (no <<: Perl integers may have 32 bits)
+    $end= $1 * 4294967296 + hex($2) if /Rec#\d+ LSN \((\d+),0x([0-9a-f]+)\)/;
+  }
+  die "no log record\n@out" unless $end;
+  open(my $fh, '>', "$tmp/log_end") or die "log_end";
+  print $fh "$end\n" or die "log_end";
+  close($fh) or die "log_end";
+  system("rm -rf '$replay'");
+EOF
+--source include/start_mysqld.inc
+# Keep the log files that hold the records of this test
+SET GLOBAL aria_log_purge_type= external;
+
+DROP TABLE t1;
+--source include/shutdown_mysqld.inc
+
+perl;
+  use strict;
+  my $datadir= $ENV{MYSQLTEST_VARDIR} . "/mysqld.1/data";
+  my $tmp= $ENV{MYSQLTEST_VARDIR} . "/tmp";
+  my $replay= "$tmp/replay";
+  (my $read_log= $ENV{MARIA_CHK}) =~ s/\s.*//;
+  $read_log =~ s/aria_chk$/aria_read_log/;
+  mkdir $replay; mkdir "$replay/test";
+  system("cp '$datadir'/aria_log* '$replay'/") == 0 or die "cp log";
+  system("cp '$tmp'/t1.MAI '$tmp'/t1.MAD '$replay'/test/") == 0
+    or die "cp t1";
+  open(my $fh, '<', "$tmp/log_end") or die "log_end";
+  my $end= <$fh>;
+  close($fh);
+  die "log_end" unless $end && $end > 0;
+  my @out= `cd '$replay' && '$read_log' -d -h '$replay' 2>&1`;
+  die "aria_read_log -d failed: $?\n@out"
+    if $? || !grep { /^aria_read_log: SUCCESS/ } @out;
+  my @drops= grep { /Rec#\d+ LSN \((\d+),0x([0-9a-f]+)\) .*redo_drop_table/ &&
+                    $1 * 4294967296 + hex($2) > $end } @out;
+  print "REDO_DROP_TABLE records: ", scalar(@drops), "\n";
+  if (@drops)
+  {
+    # Apply the log from that record on
+    my ($file, $off)= $drops[-1] =~ /LSN \((\d+),0x([0-9a-f]+)\)/;
+    my $lsn= $file * 4294967296 + hex($off);
+    @out= `cd '$replay' && '$read_log' -a -o $lsn -h '$replay' 2>&1`;
+    print "aria_read_log -a failed: $?\n", @out if $?;
+    print grep { /^Table '\.\/test\/t1'/ || /^aria_read_log: / } @out;
+  }
+  print "t1 files left: ", scalar(my @f= glob("$replay/test/t1.*")), "\n";
+  system("rm -rf '$replay' '$tmp'/t1.MAI '$tmp'/t1.MAD '$tmp'/log_end");
+EOF
+
+--source include/start_mysqld.inc
+UNINSTALL PLUGIN simple_parser;
+
+--echo # End of 11.4 tests

@@ -1,0 +1,21 @@
+#
+# MDEV-41747 Aria: DROP TABLE warns "uses an extension that doesn't exist"
+# for a table with a fulltext parser plugin
+#
+# The REDO_DROP_TABLE record is written, and applying the log to a
+# backup drops the table
+#
+INSTALL PLUGIN simple_parser SONAME 'mypluglib';
+CREATE TABLE t1 (a TEXT, FULLTEXT(a) WITH PARSER simple_parser) ENGINE=Aria TRANSACTIONAL=1;
+INSERT INTO t1 VALUES ('hello world');
+FLUSH TABLES;
+# restart
+SET GLOBAL aria_log_purge_type= external;
+DROP TABLE t1;
+REDO_DROP_TABLE records: 1
+Table './test/t1', dropping './test/t1'
+aria_read_log: SUCCESS
+t1 files left: 0
+# restart
+UNINSTALL PLUGIN simple_parser;
+# End of 11.4 tests

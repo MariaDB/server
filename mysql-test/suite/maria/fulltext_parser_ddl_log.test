@@ -1,0 +1,113 @@
+--source include/have_simple_parser.inc
+--source include/not_embedded.inc
+# aria_read_log runs through the shell, and its trace prints Unix paths
+--source include/not_windows.inc
+
+--echo #
+--echo # MDEV-41752 Aria: RENAME TABLE, ALTER TABLE, REPAIR TABLE and crash
+--echo # recovery fail for a table with a fulltext parser plugin
+--echo #
+--echo # Applying the log to a backup replays REDO_CREATE_TABLE and
+--echo # REDO_RENAME_TABLE of such a table
+--echo #
+
+INSTALL PLUGIN simple_parser SONAME 'mypluglib';
+let $datadir= `select @@datadir`;
+
+# The log also holds the records of earlier tests. Remember where it ends
+# before the CREATE, so that only the records written after that are used.
+--source include/shutdown_mysqld.inc
+perl;
+  use strict;
+  my $datadir= $ENV{MYSQLTEST_VARDIR} . "/mysqld.1/data";
+  my $tmp= $ENV{MYSQLTEST_VARDIR} . "/tmp";
+  my $replay= "$tmp/replay";
+  (my $read_log= $ENV{MARIA_CHK}) =~ s/\s.*//;
+  $read_log =~ s/aria_chk$/aria_read_log/;
+  mkdir $replay;
+  system("cp '$datadir'/aria_log* '$replay'/") == 0 or die "cp log";
+  my @out= `cd '$replay' && '$read_log' -d -h '$replay' 2>&1`;
+  die "aria_read_log -d failed: $?\n@out"
+    if $? || !grep { /^aria_read_log: SUCCESS/ } @out;
+  my $end= 0;
+  for (@out)
+  {
+    # LSN = file * 2^32 + offset (no <<: Perl integers may have 32 bits)
+    $end= $1 * 4294967296 + hex($2) if /Rec#\d+ LSN \((\d+),0x([0-9a-f]+)\)/;
+  }
+  die "no log record\n@out" unless $end;
+  open(my $fh, '>', "$tmp/log_end") or die "log_end";
+  print $fh "$end\n" or die "log_end";
+  close($fh) or die "log_end";
+  system("rm -rf '$replay'");
+EOF
+--source include/start_mysqld.inc
+# Keep the log files that hold the records of this test
+SET GLOBAL aria_log_purge_type= external;
+
+CREATE TABLE t1 (a TEXT, FULLTEXT(a) WITH PARSER simple_parser) ENGINE=Aria TRANSACTIONAL=1;
+FLUSH TABLES;
+--copy_file $datadir/test/t1.MAI $MYSQLTEST_VARDIR/tmp/t1.MAI
+--copy_file $datadir/test/t1.MAD $MYSQLTEST_VARDIR/tmp/t1.MAD
+RENAME TABLE t1 TO t2;
+FLUSH TABLES;
+--copy_file $datadir/test/t2.MAI $MYSQLTEST_VARDIR/tmp/t2.MAI
+--copy_file $datadir/test/t2.MAD $MYSQLTEST_VARDIR/tmp/t2.MAD
+--source include/shutdown_mysqld.inc
+
+perl;
+  use strict;
+  my $datadir= $ENV{MYSQLTEST_VARDIR} . "/mysqld.1/data";
+  my $tmp= $ENV{MYSQLTEST_VARDIR} . "/tmp";
+  my $replay= "$tmp/replay";
+  (my $read_log= $ENV{MARIA_CHK}) =~ s/\s.*//;
+  $read_log =~ s/aria_chk$/aria_read_log/;
+  open(my $fh, '<', "$tmp/log_end") or die "log_end";
+  my $end= <$fh>;
+  close($fh);
+  die "log_end" unless $end && $end > 0;
+  mkdir $replay;
+  system("cp '$datadir'/aria_log* '$replay'/") == 0 or die "cp log";
+  my @out= `cd '$replay' && '$read_log' -d -h '$replay' 2>&1`;
+  die "aria_read_log -d failed: $?\n@out"
+    if $? || !grep { /^aria_read_log: SUCCESS/ } @out;
+  system("rm -rf '$replay'");
+  my @new= grep { /Rec#\d+ LSN \((\d+),0x([0-9a-f]+)\)/ &&
+                  $1 * 4294967296 + hex($2) > $end } @out;
+  my @creates= grep { /redo_create_table/ } @new;
+  print "REDO_CREATE_TABLE records: ", scalar(@creates), "\n";
+  print "REDO_RENAME_TABLE records: ",
+    scalar(my @r= grep { /redo_rename_table/ } @new), "\n";
+  die "no REDO_CREATE_TABLE record" unless @creates;
+  my ($file, $off)= $creates[0] =~ /LSN \((\d+),0x([0-9a-f]+)\)/;
+  my $lsn= $file * 4294967296 + hex($off);
+  # Apply the log from the CREATE on to a backup that holds the given table
+  sub replay
+  {
+    my ($what, $table)= @_;
+    print "# Backup taken $what\n";
+    mkdir $replay; mkdir "$replay/test";
+    system("cp '$datadir'/aria_log* '$replay'/") == 0 or die "cp log";
+    system("cp '$tmp'/$table.MAI '$tmp'/$table.MAD '$replay'/test/") == 0
+      or die "cp $table";
+    my @out= `cd '$replay' && '$read_log' -a -o $lsn -h '$replay' 2>&1`;
+    print "aria_read_log -a failed: $?\n", @out if $?;
+    s/\(\d+,0x[0-9a-f]+\)/(LSN)/g for @out;
+    # The tool prints the resolved path, which differs from $replay when
+    # the vardir is a symlink (mtr --mem)
+    s/'[^']*\/(test\/t[12]\.MAI)'/'REPLAY_DIR\/$1'/g for @out;
+    print grep { /^Table '\.\/test\/t[12]'/ || /^aria_read_log: / } @out;
+    print "Files left: ",
+      join(" ", map { s/.*\///r } sort glob("$replay/test/t*")), "\n";
+    system("rm -rf '$replay'");
+  }
+  replay("after CREATE", "t1");
+  replay("after RENAME", "t2");
+  system("rm -f '$tmp'/t[12].MA[ID] '$tmp'/log_end");
+EOF
+
+--source include/start_mysqld.inc
+DROP TABLE t2;
+UNINSTALL PLUGIN simple_parser;
+
+--echo # End of 11.4 tests
