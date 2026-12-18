@@ -1848,6 +1848,34 @@ static void restore_sql_mode(FILE *sql_file)
 }
 
 
+/* Switch ANSI_QUOTES of quote_name() and of the session sql_mode */
+static int set_ansi_quotes(ulong mode)
+{
+  char buff[300];
+  if (!((opt_compatible_mode ^ mode) & MASK_ANSI_QUOTES))
+    return 0;
+  opt_compatible_mode= mode;
+  my_snprintf(buff, sizeof(buff), "SET SESSION sql_mode='%s'",
+              mode & MASK_ANSI_QUOTES ? compatible_mode_normal_str : "");
+  return mysql_query_with_error_report(mysql, 0, buff);
+}
+
+
+/*
+  Run dump() with backticks. A trigger runs under its own sql_mode, which may
+  lack ANSI_QUOTES, and a MySQL server quotes SHOW CREATE TRIGGER by the
+  session sql_mode.
+*/
+template <class F> static int with_backticks(F dump)
+{
+  ulong mode= opt_compatible_mode;
+  int err= set_ansi_quotes(mode & ~MASK_ANSI_QUOTES);
+  if (!err)
+    err= dump();
+  return set_ansi_quotes(mode) | err;
+}
+
+
 static void switch_time_zone(FILE *sql_file, const char *time_zone)
 {
   fprintf(sql_file,
@@ -3993,7 +4021,6 @@ static int dump_triggers_for_table(char *table_name, char *db_name)
 {
   char       name_buff[NAME_LEN*4+3];
   char       query_buff[QUERY_LENGTH];
-  uint       old_opt_compatible_mode= opt_compatible_mode;
   MYSQL_RES  *show_triggers_rs= NULL;
   MYSQL_ROW  row;
   FILE      *sql_file= md_result_file;
@@ -4004,14 +4031,12 @@ static int dump_triggers_for_table(char *table_name, char *db_name)
   const int  use_show_create_trigger= mysql_get_server_version(mysql) >= 50121;
 
   DBUG_ENTER("dump_triggers_for_table");
+  DBUG_ASSERT(!(opt_compatible_mode & MASK_ANSI_QUOTES)); /* with_backticks() */
   DBUG_PRINT("enter", ("db: %s, table_name: %s", db_name, table_name));
 
   if (multi_file_output &&
       !(sql_file= open_sql_file_for_table(db_name, table_name, O_WRONLY | O_APPEND)))
     DBUG_RETURN(1);
-
-  /* Do not use ANSI_QUOTES on triggers in dump */
-  opt_compatible_mode&= ~MASK_ANSI_QUOTES;
 
   /* Get database collation. */
 
@@ -4080,12 +4105,6 @@ static int dump_triggers_for_table(char *table_name, char *db_name)
 skip:
   if (switch_character_set_results(mysql, default_charset))
     goto done;
-
-  /*
-    make sure to set back opt_compatible mode to
-    original value
-  */
-  opt_compatible_mode=old_opt_compatible_mode;
 
   ret= FALSE;
 
@@ -6144,7 +6163,8 @@ static int dump_all_tables_in_db(char *database)
       order_by= 0;
       if (opt_dump_triggers && mysql_get_server_version(mysql) >= 50009)
       {
-        if (dump_triggers_for_table(table, database))
+        if (with_backticks([&] {
+              return dump_triggers_for_table(table, database); }))
         {
           if (multi_file_output)
             my_fclose(md_result_file, MYF(MY_WME));
@@ -6536,7 +6556,7 @@ static int dump_selected_tables(char *db, char **table_names, int tables)
     if (opt_dump_triggers &&
         mysql_get_server_version(mysql) >= 50009)
     {
-      if (dump_triggers_for_table(*pos, db))
+      if (with_backticks([&] { return dump_triggers_for_table(*pos, db); }))
       {
         if (multi_file_output)
           my_fclose(md_result_file, MYF(MY_WME));
