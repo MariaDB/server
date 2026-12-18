@@ -1,0 +1,236 @@
+#
+# MDEV-37990: redundant Table_map events in binlog
+#
+# A statement logs one Table_map event per table, however many times the
+# table is open for it. The same table can be open several times when a
+# statement reaches it through
+#   - an FK constraint that the statement does not name itself, on the
+#     master as a child table and on the slave in addition to the
+#     Table_map event it was sent,
+#   - a stored function that uses it under two aliases,
+#   - triggers, one of them reached through another.
+# The scope of a Table_map event is the statement: in a transaction the
+# table is mapped again for each of its statements.
+#
+# The Table_map events of the tables concerned are counted in the binlog
+# of the master and in the binlog of the slave (--log-slave-updates).
+#
+include/master-slave.inc
+[connection master]
+#
+# 1. FK constraints
+#
+CREATE TABLE master (
+id INT PRIMARY KEY AUTO_INCREMENT,
+name VARCHAR(50) NOT NULL,
+description VARCHAR(100)
+) ENGINE=InnoDB;
+CREATE TABLE dependent_no_cascade (
+id INT PRIMARY KEY AUTO_INCREMENT,
+master_id INT NOT NULL,
+data VARCHAR(50),
+FOREIGN KEY (master_id) REFERENCES master(id)
+) ENGINE=InnoDB;
+CREATE TABLE dependent_with_cascade (
+id INT PRIMARY KEY AUTO_INCREMENT,
+master_id INT NOT NULL,
+data VARCHAR(50),
+FOREIGN KEY (master_id) REFERENCES master(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+INSERT INTO master (name, description) VALUES
+('Master 1', 'First master record'),
+('Master 2', 'Second master record'),
+('Master 3', 'Third master record'),
+('Master 4', 'Fourth master record'),
+('Master 5', 'Fifth master record'),
+('Master 6', 'Sixth master record');
+INSERT INTO dependent_no_cascade (master_id, data) VALUES
+(1, 'Dependent no cascade 1'),
+(2, 'Dependent no cascade 2'),
+(3, 'Dependent no cascade 3'),
+(4, 'Dependent no cascade 4'),
+(5, 'Dependent no cascade 5');
+INSERT INTO dependent_with_cascade (master_id, data) VALUES
+(1, 'Dependent with cascade 1'),
+(2, 'Dependent with cascade 2'),
+(3, 'Dependent with cascade 3'),
+(4, 'Dependent with cascade 4'),
+(5, 'Dependent with cascade 5'),
+(6, 'Dependent with cascade 6');
+# 1a. Delete of a parent row that cascades to a child: the parent and
+#     the ON DELETE CASCADE child are mapped once. The child with
+#     the default (RESTRICT) action is not written, so not mapped.
+include/sync_slave_sql_with_master.inc
+connection master;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection slave;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection master;
+DELETE FROM master WHERE id= 6;
+include/sync_slave_sql_with_master.inc
+connection master;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection slave;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection master;
+# MYSQL_BINLOG master binlog > MYSQL_TMP_DIR/mysqlbinlog_master.out
+# MYSQL_BINLOG slave binlog > MYSQL_TMP_DIR/mysqlbinlog_slave.out
+FOUND 1 /Table_map: .test.\..master. mapped/ in mysqlbinlog_master.out
+FOUND 1 /Table_map: .test.\..master. mapped/ in mysqlbinlog_slave.out
+FOUND 1 /Table_map: .test.\..dependent_with_cascade. mapped/ in mysqlbinlog_master.out
+FOUND 1 /Table_map: .test.\..dependent_with_cascade. mapped/ in mysqlbinlog_slave.out
+NOT FOUND /Table_map: .test.\..dependent_no_cascade. mapped/ in mysqlbinlog_master.out
+NOT FOUND /Table_map: .test.\..dependent_no_cascade. mapped/ in mysqlbinlog_slave.out
+# 1b. ON UPDATE CASCADE child, two statements of a transaction: both
+#     tables are mapped once for each statement, i.e. twice.
+ALTER TABLE dependent_with_cascade
+DROP FOREIGN KEY dependent_with_cascade_ibfk_1,
+ADD FOREIGN KEY (master_id) REFERENCES master(id)
+ON DELETE CASCADE ON UPDATE CASCADE;
+include/sync_slave_sql_with_master.inc
+connection master;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection slave;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection master;
+BEGIN;
+UPDATE master SET name= 'Master 5 UPDATE 1' WHERE id= 5;
+UPDATE master SET name= 'Master 5 UPDATE 2' WHERE id= 5;
+COMMIT;
+include/sync_slave_sql_with_master.inc
+connection master;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection slave;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection master;
+# MYSQL_BINLOG master binlog > MYSQL_TMP_DIR/mysqlbinlog_master.out
+# MYSQL_BINLOG slave binlog > MYSQL_TMP_DIR/mysqlbinlog_slave.out
+FOUND 2 /Table_map: .test.\..master. mapped/ in mysqlbinlog_master.out
+FOUND 2 /Table_map: .test.\..master. mapped/ in mysqlbinlog_slave.out
+FOUND 2 /Table_map: .test.\..dependent_with_cascade. mapped/ in mysqlbinlog_master.out
+FOUND 2 /Table_map: .test.\..dependent_with_cascade. mapped/ in mysqlbinlog_slave.out
+# 1c. A table that references itself is its own cascade child.
+CREATE TABLE selfref (
+id INT PRIMARY KEY,
+pid INT,
+FOREIGN KEY (pid) REFERENCES selfref(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+INSERT INTO selfref VALUES (1, NULL), (2, 1), (3, 2);
+include/sync_slave_sql_with_master.inc
+connection master;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection slave;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection master;
+DELETE FROM selfref WHERE id= 1;
+include/sync_slave_sql_with_master.inc
+connection master;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection slave;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection master;
+# MYSQL_BINLOG master binlog > MYSQL_TMP_DIR/mysqlbinlog_master.out
+# MYSQL_BINLOG slave binlog > MYSQL_TMP_DIR/mysqlbinlog_slave.out
+FOUND 1 /Table_map: .test.\..selfref. mapped/ in mysqlbinlog_master.out
+FOUND 1 /Table_map: .test.\..selfref. mapped/ in mysqlbinlog_slave.out
+DROP TABLE selfref, dependent_with_cascade, dependent_no_cascade, master;
+#
+# 2. Stored function using a table under two aliases
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+CREATE TABLE t3 (id INT PRIMARY KEY AUTO_INCREMENT, a INT) ENGINE=InnoDB;
+SET @save_trust= @@GLOBAL.log_bin_trust_function_creators;
+SET GLOBAL log_bin_trust_function_creators= 1;
+CREATE FUNCTION f_two_aliases(x INT) RETURNS INT
+BEGIN
+INSERT INTO t3 (a) VALUES (x);
+UPDATE t3 AS z SET z.a= z.a+1 WHERE z.a = x;
+RETURN x;
+END|
+include/sync_slave_sql_with_master.inc
+connection master;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection slave;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection master;
+INSERT INTO t1 VALUES (1, f_two_aliases(10));
+include/sync_slave_sql_with_master.inc
+connection master;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection slave;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection master;
+# MYSQL_BINLOG master binlog > MYSQL_TMP_DIR/mysqlbinlog_master.out
+# MYSQL_BINLOG slave binlog > MYSQL_TMP_DIR/mysqlbinlog_slave.out
+FOUND 1 /Table_map: .test.\..t1. mapped/ in mysqlbinlog_master.out
+FOUND 1 /Table_map: .test.\..t1. mapped/ in mysqlbinlog_slave.out
+FOUND 1 /Table_map: .test.\..t3. mapped/ in mysqlbinlog_master.out
+FOUND 1 /Table_map: .test.\..t3. mapped/ in mysqlbinlog_slave.out
+DROP FUNCTION f_two_aliases;
+SET GLOBAL log_bin_trust_function_creators= @save_trust;
+DROP TABLE t1, t3;
+#
+# 3. Triggers: a table reached by a trigger directly and through
+#    another trigger
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+CREATE TABLE t2 (id INT PRIMARY KEY AUTO_INCREMENT, a INT) ENGINE=InnoDB;
+CREATE TABLE t3 (id INT PRIMARY KEY AUTO_INCREMENT, a INT) ENGINE=InnoDB;
+CREATE TRIGGER t1_ai AFTER INSERT ON t1 FOR EACH ROW
+BEGIN
+INSERT INTO t2 (a) VALUES (NEW.a);
+INSERT INTO t3 (a) VALUES (NEW.a);
+END|
+CREATE TRIGGER t2_ai AFTER INSERT ON t2 FOR EACH ROW
+INSERT INTO t3 (a) VALUES (NEW.a);
+include/sync_slave_sql_with_master.inc
+connection master;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection slave;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection master;
+INSERT INTO t1 VALUES (1, 1);
+include/sync_slave_sql_with_master.inc
+connection master;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection slave;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection master;
+# MYSQL_BINLOG master binlog > MYSQL_TMP_DIR/mysqlbinlog_master.out
+# MYSQL_BINLOG slave binlog > MYSQL_TMP_DIR/mysqlbinlog_slave.out
+FOUND 1 /Table_map: .test.\..t1. mapped/ in mysqlbinlog_master.out
+FOUND 1 /Table_map: .test.\..t1. mapped/ in mysqlbinlog_slave.out
+FOUND 1 /Table_map: .test.\..t2. mapped/ in mysqlbinlog_master.out
+FOUND 1 /Table_map: .test.\..t2. mapped/ in mysqlbinlog_slave.out
+FOUND 1 /Table_map: .test.\..t3. mapped/ in mysqlbinlog_master.out
+FOUND 1 /Table_map: .test.\..t3. mapped/ in mysqlbinlog_slave.out
+DROP TRIGGER t2_ai;
+DROP TRIGGER t1_ai;
+DROP TABLE t1, t2, t3;
+#
+# 4. A statement with more tables than ids are preallocated for, in an
+#    order other than the ids', and with one of the tables under two
+#    aliases: every table is mapped once.
+#
+include/sync_slave_sql_with_master.inc
+connection master;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection slave;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection master;
+# UPDATE u20, u19, ..., u2, u1 x, u1 y SET u20.a= 1, ..., u2.a= 1, x.a= 1, y.b= 1
+include/sync_slave_sql_with_master.inc
+connection master;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection slave;
+FLUSH NO_WRITE_TO_BINLOG BINARY LOGS;
+connection master;
+# MYSQL_BINLOG master binlog > MYSQL_TMP_DIR/mysqlbinlog_master.out
+# MYSQL_BINLOG slave binlog > MYSQL_TMP_DIR/mysqlbinlog_slave.out
+FOUND 20 /Table_map: .test.\..u[0-9]+. mapped/ in mysqlbinlog_master.out
+FOUND 20 /Table_map: .test.\..u[0-9]+. mapped/ in mysqlbinlog_slave.out
+FOUND 1 /Table_map: .test.\..u1. mapped/ in mysqlbinlog_master.out
+FOUND 1 /Table_map: .test.\..u1. mapped/ in mysqlbinlog_slave.out
+FOUND 1 /Table_map: .test.\..u20. mapped/ in mysqlbinlog_master.out
+FOUND 1 /Table_map: .test.\..u20. mapped/ in mysqlbinlog_slave.out
+include/rpl_end.inc
