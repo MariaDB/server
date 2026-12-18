@@ -760,6 +760,7 @@ static void print_json_index_range(String *out, const KEY_PART_INFO *key_part,
                                    const KEY_MULTI_RANGE *range,
                                    uint n_key_parts)
 {
+  DBUG_ASSERT(0);
   out->append('(');
   key_part->field->table->hli->print_key(out, range->start_key.key,
                                          range->start_key.length);
