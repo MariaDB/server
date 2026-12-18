@@ -1,0 +1,33 @@
+# Inner test for --tail-warnings: generate real server warnings.
+#
+# A system-versioned table partitioned by SYSTEM_TIME LIMIT emits
+# "... last HISTORY partition (...) is out of LIMIT ..." warnings once the
+# history partitions overflow (see suite/versioning/t/partition.test).
+#
+# The test is made to fail at its end, which means mtr's per-test warning
+# check is skipped and the warnings survive to the post-shutdown report that
+# --tail-warnings trims. (It has no .result, but that alone does not fail a
+# test.)
+
+--source include/have_partition.inc
+
+create or replace table t1 (x int)
+  with system versioning
+  partition by system_time limit 2 partitions 3;
+
+--disable_query_log
+--disable_result_log
+let $i= 30;
+while ($i)
+{
+  insert into t1 values (1), (2), (3);
+  delete from t1;
+  dec $i;
+}
+--enable_result_log
+--enable_query_log
+
+drop table t1;
+
+# Force the test to fail, see the header
+select * from no_such_table_force_failure;

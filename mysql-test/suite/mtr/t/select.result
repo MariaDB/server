@@ -1,0 +1,110 @@
+#### --list-combinations ####
+Combinations for mtr/misc.empty: lcase1,lcase2,lcase_def,nm,timestamp,trx_id,heap,traditional,myisam
+mtr/misc.empty,lcase1,nm,timestamp
+mtr/misc.empty,lcase1,nm,trx_id
+mtr/misc.empty,heap,lcase1,nm
+mtr/misc.empty,lcase1,nm,traditional
+mtr/misc.empty,lcase1,myisam,nm
+mtr/misc.empty,lcase2,nm,timestamp
+mtr/misc.empty,lcase2,nm,trx_id
+mtr/misc.empty,heap,lcase2,nm
+mtr/misc.empty,lcase2,nm,traditional
+mtr/misc.empty,lcase2,myisam,nm
+mtr/misc.empty,lcase_def,nm,timestamp
+mtr/misc.empty,lcase_def,nm,trx_id
+mtr/misc.empty,heap,lcase_def,nm
+mtr/misc.empty,lcase_def,nm,traditional
+mtr/misc.empty,lcase_def,myisam,nm
+#### --ps --list-combinations ####
+Combinations for mtr/misc.empty: lcase1,lcase2,lcase_def,ps,timestamp,trx_id,heap,traditional,myisam
+mtr/misc.empty,lcase1,ps,timestamp
+mtr/misc.empty,lcase1,ps,trx_id
+mtr/misc.empty,heap,lcase1,ps
+mtr/misc.empty,lcase1,ps,traditional
+mtr/misc.empty,lcase1,myisam,ps
+mtr/misc.empty,lcase2,ps,timestamp
+mtr/misc.empty,lcase2,ps,trx_id
+mtr/misc.empty,heap,lcase2,ps
+mtr/misc.empty,lcase2,ps,traditional
+mtr/misc.empty,lcase2,myisam,ps
+mtr/misc.empty,lcase_def,ps,timestamp
+mtr/misc.empty,lcase_def,ps,trx_id
+mtr/misc.empty,heap,lcase_def,ps
+mtr/misc.empty,lcase_def,ps,traditional
+mtr/misc.empty,lcase_def,myisam,ps
+# a test without combinations together with one that has them
+15
+1
+0
+# --comb, the short form of --combination
+Combinations for mtr/misc.empty: --x
+mtr/misc.empty,--x
+#### --combination-select ####
+# --list-combinations of a test skipped by --skip-test
+Combinations for mtr/misc.empty: none, the test is skipped
+# a forced combination is not affected
+Combinations for mtr/misc.empty: lcase2,nm,timestamp
+mtr/misc.empty,lcase2,nm,timestamp
+# second combination of every file
+Combinations for mtr/misc.empty: lcase1,nm,trx_id
+mtr/misc.empty,lcase1,nm,trx_id
+# last combination of every file
+Combinations for mtr/misc.empty: lcase2,myisam,nm
+mtr/misc.empty,lcase2,myisam,nm
+# last but two combination of every file: the first one of a file of three
+Combinations for mtr/misc.empty: heap,lcase_def,nm
+mtr/misc.empty,heap,lcase_def,nm
+# negative and out of range
+Combinations for mtr/misc.empty: none, the test is skipped: --combination-select=-4 is out of range for the 3 combinations ...
+# a file with a combination whose options the test already has is left as is
+Combinations for mtr/misc.empty: heap,lcase1,nm
+mtr/misc.empty,heap,lcase1,nm
+# out of range for one of the files: the test is skipped
+mtr/misc.empty [ skipped ]  --combination-select=4 is out of range for the 3 combinations ...
+# out of range: --list-combinations shows the skip
+Combinations for mtr/misc.empty: none, the test is skipped: --combination-select=4 is out of range for the 3 combinations ...
+# with --combination
+mysql-test-run: *** ERROR: --combination-select cannot be used with --combination
+# zero
+mysql-test-run: *** ERROR: --combination-select must be a non-zero integer, not '0'
+# not a number
+mysql-test-run: *** ERROR: --combination-select must be a non-zero integer, not 'x'
+#### --suite with negation ####
+# everything is excluded
+mysql-test-run: *** ERROR: All suites are excluded (by --suite or [mtr] suite=)
+# exclusion that matches no suite
+mysql-test-run: WARNING: Suite exclusion !no_such_suite (from --suite or [mtr] suite=) does not exclude any suite
+Using suites: mtr
+No tests to run...
+# exclusion from the default suite set
+main- is there, rpl- is not there
+#### --suite accumulation and precedence ####
+# command line suites accumulate
+Using suites: main-,rpl-,mtr
+No tests to run...
+# later exclusion trims the earlier list
+Using suites: mtr
+No tests to run...
+# earlier exclusion applies to the later list
+mysql-test-run: *** ERROR: All suites are excluded (by --suite or [mtr] suite=)
+# exclusion in the same list
+Using suites: mtr
+No tests to run...
+# exclusion of a suite with a slash in its name
+Using suites: compat/mssql,mtr
+No tests to run...
+# a test named on the command line is run also from an excluded suite
+mtr.single
+# exclusion of a suite that a wildcard brings in
+engines/funcs
+engines/rr_trx
+# misspelled exclusion next to a wildcard
+Using suites: engines/*
+mysql-test-run: WARNING: Suite exclusion !engines/iud (from --suite or [mtr] suite=) does not exclude any suite
+No tests to run...
+# every suite of a wildcard is excluded
+Using suites: engines/iud*
+mysql-test-run: *** ERROR: All suites are excluded (by --suite or [mtr] suite=)
+# the same next to another suite
+Using suites: mtr,engines/iud*
+No tests to run...

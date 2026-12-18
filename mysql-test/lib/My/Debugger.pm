@@ -3,6 +3,7 @@ package My::Debugger;
 use strict;
 use warnings;
 use Text::Wrap;
+use Text::ParseWords;
 use Cwd;
 use My::Platform;
 use mtr_report;
@@ -12,16 +13,18 @@ use mtr_report;
 #       --manual-xxx[=ARGS]
 #       --client-xxx[=ARGS]
 #       --boot-xxx[=ARGS]
+#       --exec-xxx (gdb and rr only; it takes no ARGS)
 #       TODO --manual-client-xxx[=ARGS]
 #       TODO --manual-boot-xxx[=ARGS]
-#       TODO --exec-xxx[=ARGS] (for $ENV{MYSQL}, etc)
 #
 #       ARGS is a semicolon-separated list of commands for the
 #       command file. If the first command starts from '-' it'll
 #       be for a command line, not for a command file.
 #
-# 2. terminal to use: xterm
-#       TODO MTR_TERM="xterm -title {title} -e {command}"
+# 2. terminal to run gdb, lldb, dbx and valgdb in: configurable via the
+#    --terminal option or the $MTR_TERM environment variable (default
+#    "xterm -title {title} -e {command}").  {title} is the window title,
+#    {command} the debugger invocation.
 #
 # 3. debugger combinations are *not allowed*
 #       (thus no --valgrind --gdb)
@@ -44,6 +47,7 @@ my %debuggers = (
     term => 1,
     options => '-x {script} {exe}',
     script => 'set args {args} < {input}',
+    exec => 'gdb --args',
   },
   ddd => {
     interactive => 1,
@@ -80,6 +84,7 @@ my %debuggers = (
   rr => {
     options => '_RR_TRACE_DIR={log} rr record {exe} {args} --loose-skip-innodb-use-native-aio --loose-innodb-flush-method=fsync',
     run => 'env',
+    exec => 'rr record',
     pre => sub {
       push @::global_suppressions, qr/InnoDB: native AIO failed/;
       ::mtr_error('rr requires kernel.perf_event_paranoid <= 1')
@@ -114,6 +119,7 @@ my %opt_vals;
 my $debugger;
 my $boot_debugger;
 my $client_debugger;
+my $opt_terminal;
 
 my $help = "\n\nOptions for running debuggers\n\n";
 
@@ -134,6 +140,68 @@ for my $k (sort keys %debuggers) {
   register_opt "client-", $k, "Start mysqltest client";
   register_opt "boot-", $k, "Start bootstrap server";
   register_opt "manual-", "$k", "Before running test(s) let user manually start mariadbd";
+  register_opt "exec-", $k, "Run every mysqltest --exec command (only its ".
+                            "first simple command)"
+    if $v->{exec};
+}
+
+# Terminal emulator used to run interactive ({term}) debuggers.  The template
+# understands two placeholders: {title} (window title) and {command} (the
+# debugger invocation).  --terminal takes precedence over $MTR_TERM; the
+# default reproduces the former hard-coded xterm behaviour.
+$opts{"terminal=s"} = \$opt_terminal;
+$help .= wrap(sprintf("  %-23s", "terminal=TEMPL"), ' 'x25,
+              "Terminal to run gdb, lldb, dbx and valgdb in, with {title} ".
+              "and {command} ".
+              "placeholders (default 'xterm -title {title} -e {command}', ".
+              "also from \$MTR_TERM)\n");
+
+# Where the terminal template comes from, for error messages
+sub term_source()
+{
+  return $opt_terminal ? '--terminal or [mtr] terminal=' :
+         $ENV{MTR_TERM} ? '$MTR_TERM' : 'default';
+}
+
+sub term_template()
+{
+  my $t= $opt_terminal || $ENV{MTR_TERM} ||
+         'xterm -title {title} -e {command}';
+  my $from= term_source();
+  my @words= shellwords($t);
+  mtr_error "Malformed terminal template ($from): $t" unless @words;
+  # Without a {command} word the terminal would start, but not the debugger
+  mtr_error "Terminal template ($from) must have {command} as a separate ".
+            "word: $t"
+    unless grep { $_ eq '{command}' } @words;
+  return $t;
+}
+
+# Expand the terminal template into an argv list that runs @cmd (the debugger
+# and its arguments) in a window titled $title.  {command} expands to the
+# words of @cmd; {title} is substituted textually within any word.
+sub term_argv($@)
+{
+  my $title= shift;
+  my @cmd= @_;
+  my $templ= term_template();
+  # Honour shell-style quoting: the argv is exec'd directly (no shell), so a
+  # quoted argument in the template must become a single argv element.
+  my @words= shellwords($templ);
+  my @argv;
+  for my $word (@words)
+  {
+    if ($word eq '{command}')
+    {
+      push @argv, @cmd;
+    }
+    else
+    {
+      $word =~ s/\{title\}/$title/g;
+      push @argv, $word;
+    }
+  }
+  return @argv;
 }
 
 sub subst($%) {
@@ -183,8 +251,9 @@ sub do_args($$$$$) {
     print "$run $options\n";
     $$exe= undef; # Indicate the exe should not be started
   } elsif ($v->{term}) {
-    unshift @$$args, '-title', $type, '-e', $run;
-    $$exe = 'xterm';
+    my @argv= term_argv($type, $run, @$$args);
+    $$exe = shift @argv;
+    @$$args = @argv;
   } else {
     $$exe = $run;
   }
@@ -196,7 +265,8 @@ sub help() { $help }
 sub fix_options(@) {
   my $re=join '|', keys %opts;
   $re =~ s/=s//g;
-  # FIXME: what is '=;'? What about ':s' to denote optional argument in register_opt()
+  # A debugger option without a value gets the value ';' (an empty script),
+  # so it counts as given and does not take the next argument as its value.
   map { $_ . (/^--($re)$/ and '=;') } @_;
 }
 
@@ -206,6 +276,11 @@ sub pre_setup() {
   my %options;
   my %client_options;
   my %boot_options;
+
+  # fix_options() turns a bare --terminal into --terminal=;
+  mtr_error "--terminal (or [mtr] terminal) requires a value, as ".
+            "--terminal=TEMPLATE"
+    if defined $opt_terminal and $opt_terminal eq ';';
 
   my $embedded= $::opt_embedded_server ? ' with --embedded' : '';
 
@@ -247,13 +322,70 @@ sub pre_setup() {
   }
 
   if ((keys %client_options) > 1) {
-    mtr_error "Multiple client debuggers specified: ",
+    mtr_error "Multiple client debuggers specified$embedded: ",
         join (" ", map { "--$_" } keys %client_options);
   }
 
   $debugger= (keys %options)[0];
   $boot_debugger= (keys %boot_options)[0];
   $client_debugger= (keys %client_options)[0];
+
+  # Reject a bad terminal template before any server starts, not when the
+  # debugger is started (a manual-<debugger> is not run in a terminal)
+  for my $opt (grep { defined and !/^manual-/ }
+               $debugger, $boot_debugger, $client_debugger) {
+    (my $k= $opt) =~ s/^(?:boot|client)-//;
+    term_template() if $debuggers{$k}->{term};
+  }
+
+  # --exec-<debugger>: wrap every mysqltest '--exec' command line by exporting
+  # MYSQLTEST_EXEC_WRAP, which do_exec() injects after any leading NAME=VALUE
+  # assignments.  Independent of the mysqld/client/boot debuggers above.
+  # A value inherited from the environment must not wrap anything.
+  delete $ENV{MYSQLTEST_EXEC_WRAP};
+  my %exec_options;
+  for my $k (keys %debuggers) {
+    my $val= $opt_vals{"exec-$k"};
+    next unless defined $val;
+    mtr_error "--exec-$k is not supported" unless $debuggers{$k}->{exec};
+    # fix_options() turns a bare --exec-<debugger> into --exec-<debugger>=;
+    mtr_error "--exec-$k takes no value" unless $val eq ';';
+    $exec_options{$k}= $val;
+  }
+  if ((keys %exec_options) > 1) {
+    mtr_error "Multiple exec debuggers specified: ",
+        join (" ", map { "--exec-$_" } keys %exec_options);
+  }
+  if (my ($k)= keys %exec_options) {
+    my $v= $debuggers{$k};
+    # Run the debugger's one-time setup hook (a code ref, e.g. rr's
+    # perf_event_paranoid check and suppression registration).  delete()
+    # after calling it so it runs only once even when the same debugger is
+    # also selected for another role (e.g. --rr together with --exec-rr) -
+    # the hook has side effects (push @global_suppressions, env vars) that
+    # must not be applied twice.
+    if ($v->{pre}) {
+      $v->{pre}->();
+      delete $v->{pre};
+    }
+    my $wrap= $v->{exec};
+    $ENV{_RR_TRACE_DIR}= "$::opt_vardir/log" if $k eq 'rr';
+    if ($v->{term}) {
+      # Here the wrapper is a shell string that do_exec() prepends before the
+      # tool, so expand the template textually; {command} must be last for the
+      # tool to end up as an argument of the debugger.
+      my $t= term_template();
+      mtr_error "--exec-$k: {command} must be the last word of the terminal ".
+                "template (".term_source()."), not quoted: $t"
+        unless $t =~ /(?:^|\s)\{command\}\s*$/;
+      $t =~ s/\{title\}/exec/g;
+      $t =~ s/\{command\}/$wrap/;
+      $wrap= $t;
+    }
+    $ENV{MYSQLTEST_EXEC_WRAP}= $wrap;
+    $used= 1;
+    $interactive ||= $v->{term};
+  }
 
   if ($used) {
     $ENV{ASAN_OPTIONS}= 'abort_on_error=1:'.($ENV{ASAN_OPTIONS} || '');

@@ -1,0 +1,198 @@
+# MDEV-30281 - debugging options of a child mariadb-test-run.pl:
+#   * --tail-lines on the result of a failed test (suite/mtr/misc.tail)
+#   * --exec-<debugger> and where mysqltest puts MYSQLTEST_EXEC_WRAP
+#   * --terminal template checks
+#   * --exit-line stopping a test before a given line (mtr.single)
+--source feat.inc
+
+# misc.tail has a result file, so mysqltest shows the last lines of the
+# result of the failed test; the last of them is the query that failed
+--echo #### --tail-lines (result of a failed test) ####
+
+--echo # --tail=2 sets it too
+--exec $CHILD --tail=2 mtr/misc.tail > $TAIL_OUT 2>&1 || true
+--exec sed -n "/just before the failure was/,/^select . from no_such/p" $TAIL_OUT
+
+--echo # --head=2 sets it to 0: the result is not shown
+--exec $CHILD --head=2 mtr/misc.tail > $TAIL_OUT 2>&1 || true
+--exec grep -c "just before the failure was" $TAIL_OUT || true
+--echo # the test was run
+--exec grep -c "misc.tail  *[[] fail " $TAIL_OUT || true
+
+--echo # a negative value: the whole result
+--exec $CHILD --tail-lines=-1 mtr/misc.tail > $TAIL_OUT 2>&1 || true
+--exec sed -n "/just before the failure was/,/^select . from no_such/p" $TAIL_OUT
+
+# --exec-rr / --exec-gdb set MYSQLTEST_EXEC_WRAP; a wrapper that prints
+# the command line shows where mysqltest puts it: after the leading
+# NAME=VALUE assignments, which may hold quotes and backslashes
+--echo #### MYSQLTEST_EXEC_WRAP ####
+--let MYSQLTEST_EXEC_WRAP= echo wrapped:
+--exec A='x y' B=\" C= printf ok
+--exec A="x \" y" printf ok
+--let MYSQLTEST_EXEC_WRAP=
+
+# misc.crash crashes the server with an --exec, which must run unwrapped
+--echo # MYSQLTEST_EXEC_WRAP from the environment is not used
+--exec $CHILD_ENV MYSQLTEST_EXEC_WRAP=echo $CHILD_CMD --no-defaults --nowarnings --omit-hints mtr/misc.crash > $TAIL_OUT 2>&1 || true
+--exec grep -c "Server log from this test" $TAIL_OUT
+--echo # the same run has --omit-hints alone: no line of a hint paragraph
+--exec grep -cE "$HINT_LINES" $TAIL_OUT || true
+--echo # but the resource limits are in the log
+--exec grep -c "^Resource Limits" $TAIL_OUT || true
+
+--echo # --exec-gdb takes no value
+--exec $CHILD --exec-gdb=foo --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # two exec debuggers
+--exec $CHILD --exec-gdb --exec-rr --do-test=no_such_test 2>&1 | grep -o "ERROR: Multiple exec debuggers specified"
+
+--write_file $CONF_DIR/execabbr.cnf
+[mtr]
+Exec-GD
+force
+EOF
+
+--echo # abbreviated in the [mtr] group, it does not need a value either
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/execabbr.cnf --suite=mtr --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+# misc.wrap fails with the value of MYSQLTEST_EXEC_WRAP in its message
+--echo # the wrapper that mysqltest gets
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/execabbr.cnf mtr/misc.wrap 2>&1 | grep -o "wrap=\[[^]]*\]"
+
+--echo #### --terminal ####
+
+--echo # no value
+--exec $CHILD --terminal --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # empty value
+--exec $CHILD --terminal= --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # unbalanced quote
+--exec $CHILD "--terminal=xterm -e '{command}" --gdb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # no {command}
+--exec $CHILD "--terminal=xterm -e" --exec-gdb --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # no {command}, terminal debugger of the server
+--exec $CHILD "--terminal=xterm -e" --gdb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # no {command}, from the MTR_TERM variable
+--exec $CHILD_ENV MTR_TERM="xterm -e" $CHILD_CMD --no-defaults --gdb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # --terminal takes precedence over the MTR_TERM variable
+--exec $CHILD_ENV MTR_TERM="xterm -e" $CHILD_CMD --no-defaults --terminal={command} --exec-gdb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # no {command}, terminal debugger of the client
+--exec $CHILD "--terminal=xterm -e" --client-gdb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # {command} alone
+--exec $CHILD "--terminal={command}" --exec-gdb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # {command} is not the last word
+--exec $CHILD "--terminal=xterm -e {command} -hold" --exec-gdb --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # the wrapper is made from the template
+--exec $CHILD "--terminal=myterm -T {title} -e {command}" --exec-gdb mtr/misc.wrap 2>&1 | grep -o "wrap=\[[^]]*\]"
+
+# mtr/t/single.test has its only command, "select 1", at line 5
+--echo #### --exit-line ####
+
+--echo # stop before line 5: nothing is executed
+--exec $CHILD --exit-line=5 mtr.single > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # no command at or after line 6: the whole test is run
+--exec $CHILD --exit-line=6 mtr.single > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+# --dry-run, so that a broken check cannot overwrite single.result
+--echo # --record would truncate the result file
+--exec $CHILD -l 5 --record --dry-run mtr.single > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+# misc.leftover leaves a table behind when it is stopped at line 5, which
+# the check of the test case would report
+--echo # the check of the test case is turned off
+--exec $CHILD --exit-line=5 mtr/misc.leftover > $TAIL_OUT 2>&1 || true
+--exec grep -c "misc.leftover  *[[] pass " $TAIL_OUT || true
+--exec grep -cE "check of the test case|Check of testcase failed" $TAIL_OUT || true
+
+--write_file $CONF_DIR/exit_if.test
+select 1 as before_if;
+if (0)
+{
+  select 2 as in_false_if;
+}
+select 3 as after_if;
+EOF
+
+--echo # the line is in a false if block: the test stops there
+--exec $MYSQL_TEST --exit-line=4 < $CONF_DIR/exit_if.test 2>&1 || true
+
+--write_file $CONF_DIR/exit_inc.inc
+# the command of this file is at line 4, which is after the exit line
+
+
+select 4 as in_source;
+EOF
+
+--write_file $CONF_DIR/exit_src.test
+select 1 as before_source;
+--source $MYSQLTEST_VARDIR/tmp/mtrconf/exit_inc.inc
+select 3 as after_source;
+EOF
+
+--echo # the lines of a sourced file are not counted
+--exec $MYSQL_TEST --exit-line=3 < $CONF_DIR/exit_src.test 2>&1 || true
+
+--write_file $CONF_DIR/exit_multi.test
+select 1 as one;
+select 2
+  as two;
+select 3 as three;
+EOF
+
+--echo # the line is inside a command: the test stops at the next one
+--exec $MYSQL_TEST --exit-line=3 < $CONF_DIR/exit_multi.test 2>&1 || true
+
+--write_file $CONF_DIR/exit_parse.test
+select 1 as before_disable_parsing;
+--disable_parsing
+select 2 as not_parsed;
+--enable_parsing
+select 5 as after_enable_parsing;
+EOF
+
+--echo # stop where the parsing is disabled
+--exec $MYSQL_TEST --exit-line=4 < $CONF_DIR/exit_parse.test 2>&1 || true
+
+--remove_file $TAIL_OUT
+--exec rm -rf $CONF_DIR $MYSQLTEST_VARDIR/tmp/tail_child
