@@ -454,10 +454,21 @@ class Cache_flip_event_log: public Event_log {
   IO_CACHE alt_buf;
   IO_CACHE *current, *alt;
   std::atomic<uint> ref_count;
+  /* errno of the first change that the engine keeps but could not log */
+  std::atomic<int> lost_errno;
 public:
   Cache_flip_event_log() : Event_log(),
-                           current(&log_file), alt(&alt_buf), ref_count(1)
+                           current(&log_file), alt(&alt_buf), ref_count(1),
+                           lost_errno(0)
   { bzero(&alt_buf, sizeof(alt_buf)); }
+
+  /* The ALTER can't produce a correct table anymore and must fail */
+  void set_lost_changes(int err)
+  {
+    int none= 0;
+    lost_errno.compare_exchange_strong(none, err ? err : EIO);
+  }
+  int lost_changes() const { return lost_errno; }
 
   bool open(enum cache_type io_cache_type_arg)
   {
@@ -486,7 +497,8 @@ public:
     IO_CACHE *tmp= current;
     reinit_io_cache(alt, WRITE_CACHE, 0, 0, 0);
     mysql_mutex_lock(get_log_lock());
-    reinit_io_cache(current, READ_CACHE, 0, 0, 0);
+    if (reinit_io_cache(current, READ_CACHE, 0, 0, 0))
+      set_lost_changes(my_errno);  // unwritten events would be skipped
     current= alt;
     mysql_mutex_unlock(get_log_lock());
     alt= tmp;
@@ -1397,6 +1409,8 @@ Rows_log_event* binlog_get_pending_rows_event(binlog_cache_mngr *cache_mngr,
                                               bool use_trans_cache);
 int online_alter_log_row(TABLE* table, const uchar *before_record,
                          const uchar *after_record, Log_func *log_func);
+bool online_alter_flush_stmt(THD *thd, bool all);
+my_bool flush_write_buffer_if_file_backed(IO_CACHE *info);
 binlog_cache_data* binlog_get_cache_data(binlog_cache_mngr *cache_mngr,
                                          bool use_trans_cache);
 
