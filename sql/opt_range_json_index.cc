@@ -21,72 +21,142 @@
   (like opt_range_mrr.cc), so it can use that file's static functions and
   classes.
 
-  TODO: move get_mm_leaf() functions from item_jsonfunc.cc here, too?
-
  ****************************************************************************/
 
-/*
-  Helper to build a tree for a MEMBER OF / JSON_CONTAINS /
-  JSON_OVERLAPS `field'.
+static SEL_ARG sel_arg_json_impossible(SEL_ARG::IMPOSSIBLE);
 
-  Parse the json array `value', and for each array element, call
-  get_mm_parts on `field' and the element, then join them with
-  tree_and / tree_or
-*/
-template <class Get_mm_parts_func>
-static SEL_TREE *json_get_func_mm_tree(RANGE_OPT_PARAM *param, Field *field,
-                                       Item *value, bool conjunctive,
-                                       Get_mm_parts_func &&get_mm_parts)
+/* A SEL_ARG_ARRAY with the single point key_buf */
+static SEL_ARG_ARRAY *json_point_array(RANGE_OPT_PARAM *param, Field *field,
+                                       uint keynr, const uchar *key_buf)
 {
-  DBUG_ENTER("json_get_func_mm_tree");
-  /* Check that value can evaluated right now */
-  if (value->used_tables() & ~param->read_tables)
-    DBUG_RETURN(NULL);
+  SEL_ARG_ARRAY *arr;
+  if (!(arr= new (param->mem_root) SEL_ARG_ARRAY(param->mem_root, field,
+                                                 key_buf,
+                                                 JSON_INDEX_KEY_MAX_LEN,
+                                                 keynr)) ||
+      arr->points.push_back(key_buf))
+    return 0; // out of memory
+  return arr;
+}
 
-  List<Item> elements;
-  MEM_ROOT *tmp_root= param->mem_root;
-  param->thd->mem_root= param->old_root;
-  Json_range_elements jre=
-    json_get_range_elements(param->thd, value, field->charset(), &elements);
-  param->thd->mem_root= tmp_root;
-  if (jre == Json_range_elements::NO_RANGE)
-    DBUG_RETURN(NULL);
-  if (jre == Json_range_elements::IS_NULL)
-    DBUG_RETURN(new (param->mem_root) SEL_TREE(SEL_TREE::IMPOSSIBLE,
-                                               param->mem_root,
-                                               param->max_keys));
-  /*
-    Start with the identity element (NULL for tree_and and
-    SEL_TREE::IMPOSSIBLE for tree_or)
-  */
-  SEL_TREE *tree= conjunctive ? NULL :
-    new (param->mem_root) SEL_TREE(SEL_TREE::IMPOSSIBLE, param->mem_root,
-                                   param->max_keys);
-  List_iterator_fast<Item> it(elements);
-  Item *elem;
+
+/*
+  The get_mm_leaf() of MEMBER OF / JSON_CONTAINS / JSON_OVERLAPS: build the
+  SEL_ARG for the JSON value `value' (a scalar or an array of scalars) on
+  the ARRAY key part `key_part'.
+
+  Each element of `value' becomes a point, encoded by hlindex::make_key().
+  A SEL_ARG_ARRAY is a disjunction of points ("the array contains any of
+  them"), so:
+
+  - disjunctive (JSON_OVERLAPS): all points go into one SEL_ARG_ARRAY.
+  - conjunctive (JSON_CONTAINS, MEMBER OF): "contains all of them" has no
+    exact SEL_ARG_ARRAY, so return the single point with the fewest rows,
+    a superset of the matching rows (the WHERE condition is still checked).
+    Like key_and_array() for an AND of SEL_ARG_ARRAYs, and only looking at
+    the first eq_range_index_dive_limit elements, since each costs a dive.
+
+  @return
+    SEL_ARG_ARRAY
+    &sel_arg_json_impossible  `value' is SQL NULL, or no row can match
+    NULL                      no range (e.g. `value' is not a scalar or an
+                              array of scalars, conjunctive with an empty
+                              array), or out of memory
+*/
+static SEL_ARG *json_array_leaf(RANGE_OPT_PARAM *param, Field *field,
+                                KEY_PART *key_part, Item *value,
+                                bool conjunctive)
+{
+  DBUG_ENTER("json_array_leaf");
+  if (key_part->image_type != Field::itMVI)
+    DBUG_RETURN(0);
+
+  uint keynr= param->real_keynr[key_part->key];
+  if (param->table->hlindex_open(keynr) || param->table->hlindex_lock(keynr))
+    DBUG_RETURN(0);
+
+  CHARSET_INFO *cs= field->charset();
+  List<LEX_CSTRING> elements;
+  switch (json_get_range_elements(param->thd, value, cs, &elements)) {
+  case Json_range_elements::NO_RANGE:
+    DBUG_RETURN(0);
+  case Json_range_elements::IS_NULL:
+    DBUG_RETURN(&sel_arg_json_impossible);
+  case Json_range_elements::OK:
+    break;
+  }
+
+  SEL_ARG_ARRAY *res= 0;
   uint limit= param->thd->variables.eq_range_index_dive_limit;
   uint n_elements= 0;
+  List_iterator_fast<LEX_CSTRING> it(elements);
+  LEX_CSTRING *elem;
   while ((elem= it++))
   {
     if (conjunctive && limit && n_elements++ >= limit)
       break;
-    SEL_TREE *t= get_mm_parts(elem);
-    if (conjunctive)
-      tree= tree_and(param, tree, t);
-    else if (!(tree= tree_or(param, tree, t)))
-      DBUG_RETURN(NULL);
+    uchar *key_buf= (uchar*) alloc_root(param->mem_root,
+                                        JSON_INDEX_KEY_MAX_LEN);
+    if (!key_buf)
+      DBUG_RETURN(0); // out of memory
+    if (param->table->hli->make_key(param->thd, *elem, cs, key_buf))
+    {
+      /* This element can't match: no row can, or just drop the point */
+      if (conjunctive)
+        DBUG_RETURN(&sel_arg_json_impossible);
+      continue;
+    }
+    if (res && !conjunctive)
+    {
+      if (res->points.push_back(key_buf))
+        DBUG_RETURN(0); // out of memory
+      res->normalized= false;
+      res->estimated= false;
+      continue;
+    }
+    SEL_ARG_ARRAY *point= json_point_array(param, field, keynr, key_buf);
+    if (!point)
+      DBUG_RETURN(0); // out of memory
+    if (!res || point->get_rows(param) < res->get_rows(param))
+      res= point;
   }
-  DBUG_RETURN(tree);
+
+  if (!res)
+  {
+    /*
+      No points: JSON_CONTAINS(col, '[]') is always true, JSON_OVERLAPS
+      with no element that can match is always false
+    */
+    DBUG_RETURN(conjunctive ? 0 : &sel_arg_json_impossible);
+  }
+  DBUG_RETURN(res);
 }
+
+
+/*
+  The get_func_mm_tree() of MEMBER OF / JSON_CONTAINS / JSON_OVERLAPS below
+  pass `value' to get_mm_parts() as a whole (json_array_leaf() splits it
+  into points), and only if it can be evaluated now: get_mm_parts() would
+  otherwise build MAYBE_KEY trees for values read later.
+*/
 
 SEL_TREE *Item_func_member_of::get_func_mm_tree(RANGE_OPT_PARAM *param,
                                                 Field *field, Item *value)
 {
   DBUG_ENTER("Item_func_member_of::get_func_mm_tree");
   Item *json_value= json_quote_item ? (Item *) json_quote_item : value;
-  DBUG_RETURN(json_get_func_mm_tree(param, field, json_value, true,
-                [&](Item *elem)
-                { return get_mm_parts(param, field, functype(), elem); }));
+  if (json_value->used_tables() & ~param->read_tables)
+    DBUG_RETURN(NULL);
+  DBUG_RETURN(get_mm_parts(param, field, functype(), json_value));
+}
+
+SEL_ARG *
+Item_func_member_of::get_mm_leaf(RANGE_OPT_PARAM *param, Field *field,
+                                 KEY_PART *key_part, Item_func::Functype,
+                                 Item *value)
+{
+  DBUG_ENTER("Item_func_member_of::get_mm_leaf");
+  DBUG_RETURN(json_array_leaf(param, field, key_part, value, true));
 }
 
 /*
@@ -118,9 +188,18 @@ SEL_TREE *Item_func_json_overlaps::get_func_mm_tree(RANGE_OPT_PARAM *param,
                                                     Field *field, Item *value)
 {
   DBUG_ENTER("Item_func_json_overlaps::get_func_mm_tree");
-  DBUG_RETURN(json_get_func_mm_tree(param, field, value, false,
-                [&](Item *elem)
-                { return get_mm_parts(param, field, functype(), elem); }));
+  if (value->used_tables() & ~param->read_tables)
+    DBUG_RETURN(NULL);
+  DBUG_RETURN(get_mm_parts(param, field, functype(), value));
+}
+
+SEL_ARG *
+Item_func_json_overlaps::get_mm_leaf(RANGE_OPT_PARAM *param, Field *field,
+                                     KEY_PART *key_part, Item_func::Functype,
+                                     Item *value)
+{
+  DBUG_ENTER("Item_func_json_overlaps::get_mm_leaf");
+  DBUG_RETURN(json_array_leaf(param, field, key_part, value, false));
 }
 
 /*
@@ -133,7 +212,7 @@ SEL_TREE *Item_func_json_overlaps::get_func_mm_tree(RANGE_OPT_PARAM *param,
       JSON_CONTAINS(json_doc, '[]') -> 1 (NULL SEL_TREE*)
 
     JSON_CONTAINS returns 1 if each of the lookup values has a match in
-    json_doc. We generate an intersection of lookups for each lookup value.
+    json_doc. We use the lookup value with the fewest rows.
 
     The lookup side must be a scalar or an array of scalars. If we find a
     non-scalar there, we return no query plan, even if it's possible to
@@ -147,10 +226,20 @@ SEL_TREE *Item_func_json_contains::get_func_mm_tree(RANGE_OPT_PARAM *param,
                                                     Field *field, Item *value)
 {
   DBUG_ENTER("Item_func_json_contains::get_func_mm_tree");
-  DBUG_RETURN(json_get_func_mm_tree(param, field, value, true,
-                [&](Item *elem)
-                { return get_mm_parts(param, field, functype(), elem); }));
+  if (value->used_tables() & ~param->read_tables)
+    DBUG_RETURN(NULL);
+  DBUG_RETURN(get_mm_parts(param, field, functype(), value));
 }
+
+SEL_ARG *
+Item_func_json_contains::get_mm_leaf(RANGE_OPT_PARAM *param, Field *field,
+                                     KEY_PART *key_part, Item_func::Functype,
+                                     Item *value)
+{
+  DBUG_ENTER("Item_func_json_contains::get_mm_leaf");
+  DBUG_RETURN(json_array_leaf(param, field, key_part, value, true));
+}
+
 
 
 /*
@@ -249,7 +338,7 @@ void SEL_ARG_ARRAY::estimate(RANGE_OPT_PARAM *param)
 
 /*
   ARRAY-key (JSON array/hlindex) counterpart of check_quick_select() below:
-  keynr is the JSON array/hlindex key (see Item_func_member_of::get_mm_leaf(),
+  keynr is the JSON array/hlindex key (see json_array_leaf(),
   test_quick_select() above). Its physical storage (if any -- that's the
   hlindex implementation's own business, see hlindex::records_in_range() in
   sql/index/hlindex.h) is not param->table's own handler, so the generic
@@ -593,7 +682,7 @@ ha_rows hook_hl_records_in_range(THD *thd, TABLE *table, uint keynr,
   Unlike VECTOR (HA_KEY_ALG_VECTOR), which is only ever used via its own
   dedicated ORDER BY ... LIMIT rewrite and must stay out of this loop, an
   ARRAY key is eligible for the classic range optimizer via
-  Item_func_member_of::get_mm_leaf(); add it here as one more candidate
+  json_array_leaf(); add it here as one more candidate
   key, since that loop's bound (idx < head->s->keys) would otherwise
   never reach it.
 
@@ -624,7 +713,7 @@ static void add_json_index_key_part(THD *thd, PARAM *param, KEY *key_info,
     /*
       key_info->key_part->{length,store_length} describe the underlying
       JSON column's own (large) key length, not the small, fixed-format
-      {typ, value} encoding Item_func_member_of::get_mm_leaf() and
+      {typ, value} encoding json_array_leaf() and
       json_index_encode_value() actually produce and, via key_copy(), store
       in SEL_ARG::min_value/max_value as a key spanning the hlindex table's
       `typ tinyint unsigned` and `value varbinary(JSON_INDEX_VALUE_MAX_LEN)`

@@ -22,8 +22,6 @@
 #include "sql_parse.h" // For check_stack_overrun
 #include "json_schema_helper.h"
 #include "opt_range.h"          // RANGE_OPT_PARAM, SEL_ARG, SEL_TREE, GEOM_FLAG
-#include "index/hlindex.h"      // hlindex (TABLE::hli)
-#include "index/json.h"         // JSON_INDEX_KEY_MAX_LEN
 
 static bool get_current_value(json_engine_t *, const uchar *&, size_t &);
 static int check_overlaps(json_engine_t *, json_engine_t *, bool, MEM_ROOT*, json_engine_t *temp_je, MEM_ROOT_DYNAMIC_ARRAY *stack);
@@ -1675,12 +1673,16 @@ static const uchar *json_range_element_key(const void *p, size_t *len,
   Parse `value' as a list of scalar elements using column's charset.
   Succeeds only if value is an array or a scalar.
 
+  Each element is returned as its JSON text (e.g. "a" with the quotes, or
+  1.5), allocated on thd->mem_root, and in charset `cs', ready for
+  hlindex::make_key().
+
   TODO: reuse logic in json_index methods: parse_array_first,
   parse_array_next, and parse_value to support nested array candidates
 */
 Json_range_elements json_get_range_elements(THD *thd, Item *value,
                                             CHARSET_INFO *cs,
-                                            List<Item> *elements)
+                                            List<LEX_CSTRING> *elements)
 {
   StringBuffer<STRING_BUFFER_USUAL_SIZE> buf;
   String *js;
@@ -1736,7 +1738,6 @@ Json_range_elements json_get_range_elements(THD *thd, Item *value,
     if (!my_hash_search(&seen, je.value_begin, len))
     {
       LEX_CSTRING *key= (LEX_CSTRING *) thd->alloc(sizeof(LEX_CSTRING));
-      Item *elem;
       if (!key ||
           !(key->str= thd->strmake((const char *) je.value_begin, len)))
       {
@@ -1745,8 +1746,7 @@ Json_range_elements json_get_range_elements(THD *thd, Item *value,
       }
       key->length= len;
       if (my_hash_insert(&seen, (const uchar *) key) ||
-          !(elem= new (thd->mem_root) Item_string(thd, key->str, len, cs)) ||
-          elements->push_back(elem, thd->mem_root))
+          elements->push_back(key, thd->mem_root))
       {
         res= Json_range_elements::NO_RANGE;
         break;
@@ -7181,53 +7181,6 @@ SEL_TREE *Item_func_member_of::get_mm_tree(RANGE_OPT_PARAM *param,
   DBUG_RETURN(get_full_func_mm_tree_for_args(param, args[1], args[0]));
 }
 
-static SEL_ARG sel_arg_impossible_member_of(SEL_ARG::IMPOSSIBLE);
-
-static SEL_ARG *json_array_point_leaf(RANGE_OPT_PARAM *param, Field *field,
-                                      KEY_PART *key_part, Item *json_value)
-{
-  if (key_part->image_type != Field::itMVI)
-    return 0;
-
-  uint keynr= param->real_keynr[key_part->key];
-  if (param->table->hlindex_open(keynr) || param->table->hlindex_lock(keynr))
-    return 0;
-
-  uchar *key_buf= (uchar*) alloc_root(param->mem_root, JSON_INDEX_KEY_MAX_LEN);
-  if (!key_buf)
-    return 0; // out of memory
-
-  if (param->table->hli->make_key(param->thd, json_value, key_buf))
-    return &sel_arg_impossible_member_of;
-
-  /* Make a single-point SEL_ARG_ARRAY with the encoded key */
-  SEL_ARG_ARRAY *tree;
-  if (!(tree= new (param->mem_root) SEL_ARG_ARRAY(param->mem_root, field,
-                                                  key_buf,
-                                                  JSON_INDEX_KEY_MAX_LEN,
-                                                  keynr)) ||
-      tree->points.push_back(key_buf))
-    return 0; // out of memory
-  return tree;
-}
-
-SEL_ARG *
-Item_func_member_of::get_mm_leaf(RANGE_OPT_PARAM *param, Field *field,
-                                 KEY_PART *key_part, Item_func::Functype,
-                                 Item *value)
-{
-  DBUG_ENTER("Item_func_member_of::get_mm_leaf");
-  DBUG_RETURN(json_array_point_leaf(param, field, key_part, value));
-}
-
-SEL_ARG *
-Item_func_json_overlaps::get_mm_leaf(RANGE_OPT_PARAM *param, Field *field,
-                                     KEY_PART *key_part, Item_func::Functype,
-                                     Item *value)
-{
-  return json_array_point_leaf(param, field, key_part, value);
-}
-
 SEL_TREE *Item_func_json_contains::get_mm_tree(RANGE_OPT_PARAM *param,
                                                Item **)
 {
@@ -7235,14 +7188,6 @@ SEL_TREE *Item_func_json_contains::get_mm_tree(RANGE_OPT_PARAM *param,
   if (arg_count != 2)
     return NULL;
   return get_full_func_mm_tree_for_args(param, args[0], args[1]);
-}
-
-SEL_ARG *
-Item_func_json_contains::get_mm_leaf(RANGE_OPT_PARAM *param, Field *field,
-                                     KEY_PART *key_part, Item_func::Functype,
-                                     Item *value)
-{
-  return json_array_point_leaf(param, field, key_part, value);
 }
 
 bool Item_func_json_contains::count_sargable_conds(void *arg)

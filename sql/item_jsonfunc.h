@@ -388,7 +388,7 @@ enum class Json_range_elements
 
 Json_range_elements json_get_range_elements(THD *thd, Item *value,
                                             CHARSET_INFO *cs,
-                                            List<Item> *elements);
+                                            List<LEX_CSTRING> *elements);
 
 class Item_func_json_contains: public Item_bool_func
 {

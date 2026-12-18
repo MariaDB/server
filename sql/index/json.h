@@ -35,7 +35,7 @@ extern st_plugin_int *json_index_plugin;;
   JSON_INDEX_VALUE_MAX_LEN payload bytes for `value` (see key_copy()'s
   HA_VAR_LENGTH_PART/HA_BLOB_PART handling). This, not
   JSON_INDEX_VALUE_MAX_LEN, is the buffer size callers of
-  json_index_make_key() (and the range optimizer's SEL_ARG/KEY_PART for the
+  json_index::make_key() (and the range optimizer's SEL_ARG/KEY_PART for the
   hlindex key) must use.
 */
 #define JSON_INDEX_KEY_MAX_LEN (1 + JSON_INDEX_VALUE_MAX_LEN + HA_KEY_BLOB_LENGTH)
