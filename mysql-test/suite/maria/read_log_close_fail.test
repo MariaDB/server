@@ -1,0 +1,100 @@
+--source include/have_debug.inc
+--source include/not_embedded.inc
+# aria_read_log runs through the shell
+--source include/not_windows.inc
+
+--echo #
+--echo # MDEV-43168 aria_read_log crashes when closing a table fails while
+--echo # applying DROP TABLE or RENAME TABLE
+--echo #
+
+CREATE TABLE t1 (a INT) ENGINE=Aria TRANSACTIONAL=1;
+CREATE TABLE t2 (a INT) ENGINE=Aria TRANSACTIONAL=1;
+
+# Back up the tables, and remember where the log ends, so that only the
+# records written after that are used
+--source include/shutdown_mysqld.inc
+perl;
+  use strict;
+  my $datadir= $ENV{MYSQLTEST_VARDIR} . "/mysqld.1/data";
+  my $tmp= $ENV{MYSQLTEST_VARDIR} . "/tmp";
+  my $replay= "$tmp/replay";
+  (my $read_log= $ENV{MARIA_CHK}) =~ s/\s.*//;
+  $read_log =~ s/aria_chk$/aria_read_log/;
+  mkdir "$tmp/backup";
+  system("cp '$datadir'/test/t[12].MA[ID] '$tmp/backup/'") == 0
+    or die "cp backup";
+  mkdir $replay;
+  system("cp '$datadir'/aria_log* '$replay'/") == 0 or die "cp log";
+  my @out= `cd '$replay' && '$read_log' -d -h '$replay' 2>&1`;
+  die "aria_read_log -d failed: $?\n@out"
+    if $? || !grep { /^aria_read_log: SUCCESS/ } @out;
+  my $end= 0;
+  # LSN = file number * 2^32 + offset (not <<: Perl integers may be 32 bits)
+  for (@out)
+  {
+    $end= $1 * 4294967296 + hex($2) if /Rec#\d+ LSN \((\d+),0x([0-9a-f]+)\)/;
+  }
+  die "no log record\n@out" unless $end;
+  open(my $fh, '>', "$tmp/log_end") or die "log_end";
+  print $fh "$end\n" or die "log_end";
+  close($fh) or die "log_end";
+  system("rm -rf '$replay'");
+EOF
+--source include/start_mysqld.inc
+# Keep the log files that hold the records of this test
+SET GLOBAL aria_log_purge_type= external;
+
+RENAME TABLE t1 TO t3;
+DROP TABLE t2;
+--source include/shutdown_mysqld.inc
+
+# Apply the log to the backup from the REDO_RENAME_TABLE record and from
+# the REDO_DROP_TABLE record, with the first maria_close() failing, and
+# then without the failure
+perl;
+  use strict;
+  my $datadir= $ENV{MYSQLTEST_VARDIR} . "/mysqld.1/data";
+  my $tmp= $ENV{MYSQLTEST_VARDIR} . "/tmp";
+  my $replay= "$tmp/replay";
+  (my $read_log= $ENV{MARIA_CHK}) =~ s/\s.*//;
+  $read_log =~ s/aria_chk$/aria_read_log/;
+  mkdir $replay; mkdir "$replay/test";
+  system("cp '$datadir'/aria_log* '$replay'/") == 0 or die "cp log";
+  system("cp '$tmp'/backup/* '$replay'/test/") == 0 or die "cp backup";
+  open(my $fh, '<', "$tmp/log_end") or die "log_end";
+  my $end= <$fh>;
+  close($fh);
+  die "log_end" unless $end && $end > 0;
+  my @out= `cd '$replay' && '$read_log' -d -h '$replay' 2>&1`;
+  die "aria_read_log -d failed: $?\n@out"
+    if $? || !grep { /^aria_read_log: SUCCESS/ } @out;
+  my %lsn;
+  for (@out)
+  {
+    $lsn{$3}= $1 * 4294967296 + hex($2)
+      if /Rec#\d+ LSN \((\d+),0x([0-9a-f]+)\) .*(redo_(rename|drop)_table)/ &&
+         $1 * 4294967296 + hex($2) > $end;
+  }
+  die "no DDL record\n@out"
+    unless $lsn{redo_rename_table} && $lsn{redo_drop_table};
+  my $fail= "--debug=d,maria_close_fail_once";
+  for my $run (["redo_rename_table", $fail], ["redo_drop_table", $fail],
+               ["redo_rename_table", ""])
+  {
+    my ($rec, $opt)= @$run;
+    print "# $rec", $opt && ", the first maria_close() fails", "\n";
+    @out= `cd '$replay' && '$read_log' -a -o $lsn{$rec} -h '$replay' $opt 2>&1`;
+    print "exit status: ", ($? & 127 ? "signal " . ($? & 127) : $? >> 8),
+      ", tables: ", join(" ", map { m|([^/]+)$| } glob("$replay/test/t*")),
+      "\n";
+    print map { s/\s+$//r . "\n" }
+      grep { /^Table '\.\/test\/|^Got error|^aria_read_log: / } @out;
+  }
+  system("rm -rf '$replay' '$tmp'/backup '$tmp'/log_end");
+EOF
+
+--source include/start_mysqld.inc
+DROP TABLE t3;
+
+--echo # End of 10.11 tests
