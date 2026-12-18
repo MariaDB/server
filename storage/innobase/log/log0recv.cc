@@ -5667,9 +5667,9 @@ ATTRIBUTE_COLD bool log_t::archive_rename() noexcept
   if (!success)
   {
     const lsn_t cap{capacity()};
-    first_lsn+= ((recv_sys.lsn - first_lsn) / cap) * cap;
+    const lsn_t lsn= first_lsn + ((recv_sys.lsn - first_lsn) / cap) * cap;
     {
-      const std::string old_name{get_archive_path(first_lsn)};
+      const std::string old_name{get_archive_path(lsn)};
       sql_print_warning("InnoDB: Renaming %.*s to ib_logfile0",
                         int(old_name.size()), old_name.data());
 #ifdef _WIN32
