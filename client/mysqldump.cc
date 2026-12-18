@@ -1862,9 +1862,9 @@ static int set_ansi_quotes(ulong mode)
 
 
 /*
-  Run dump() with backticks. A trigger runs under its own sql_mode, which may
-  lack ANSI_QUOTES, and a MySQL server quotes SHOW CREATE TRIGGER by the
-  session sql_mode.
+  Run dump() with backticks, the DROP statements included. Triggers, events
+  and routines run under their own sql_mode, which may lack ANSI_QUOTES, and
+  SHOW CREATE TRIGGER and EVENT quote by the session sql_mode.
 */
 template <class F> static int with_backticks(F dump)
 {
@@ -2705,6 +2705,7 @@ static uint dump_events_for_db(char *db)
   int        db_cl_altered= FALSE;
 
   DBUG_ENTER("dump_events_for_db");
+  DBUG_ASSERT(!(opt_compatible_mode & MASK_ANSI_QUOTES)); /* with_backticks() */
   DBUG_PRINT("enter", ("db: '%s'", db));
 
   mysql_real_escape_string(mysql, db_name_buff, db, (ulong)strlen(db));
@@ -2922,6 +2923,7 @@ static uint dump_routines_for_db(char *db)
   uint upper_bound= mysql_get_server_version(mysql) >= 100300 ?
                     array_elements(routine_type) : 2;
   DBUG_ENTER("dump_routines_for_db");
+  DBUG_ASSERT(!(opt_compatible_mode & MASK_ANSI_QUOTES)); /* with_backticks() */
   DBUG_PRINT("enter", ("db: '%s'", db));
 
   mysql_real_escape_string(mysql, db_name_buff, db, (ulong)strlen(db));
@@ -3091,6 +3093,7 @@ static uint dump_routines_for_db(char *db)
     (void) mysql_query_with_error_report(mysql, 0, "UNLOCK TABLES");
   DBUG_RETURN(0);
 }
+
 
 /* general_log or slow_log tables under mysql database */
 static inline my_bool general_log_or_slow_log_tables(const char *db,
@@ -6215,12 +6218,12 @@ static int dump_all_tables_in_db(char *database)
   if (opt_events && mysql_get_server_version(mysql) >= 50106)
   {
     DBUG_PRINT("info", ("Dumping events for database %s", database));
-    dump_events_for_db(database);
+    with_backticks([&] { return dump_events_for_db(database); });
   }
   if (opt_routines && mysql_get_server_version(mysql) >= 50009)
   {
     DBUG_PRINT("info", ("Dumping routines for database %s", database));
-    dump_routines_for_db(database);
+    with_backticks([&] { return dump_routines_for_db(database); });
   }
   if (lock_tables)
     (void) mysql_query_with_error_report(mysql, 0, "UNLOCK TABLES");
@@ -6523,7 +6526,7 @@ static int dump_selected_tables(char *db, char **table_names, int tables)
   if (opt_routines && mysql_get_server_version(mysql) >= 50009)
   {
     DBUG_PRINT("info", ("Dumping routines for database %s", db));
-    dump_routines_for_db(db);
+    with_backticks([&] { return dump_routines_for_db(db); });
   }
 
   if (opt_single_transaction && mysql_get_server_version(mysql) >= 50500)
@@ -6607,7 +6610,7 @@ static int dump_selected_tables(char *db, char **table_names, int tables)
   if (opt_events && mysql_get_server_version(mysql) >= 50106)
   {
     DBUG_PRINT("info", ("Dumping events for database %s", db));
-    dump_events_for_db(db);
+    with_backticks([&] { return dump_events_for_db(db); });
   }
   free_root(&glob_root, MYF(0));
   if (opt_xml)
