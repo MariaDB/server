@@ -64,7 +64,7 @@ enum Json_index_fields { FIELD_TYP, FIELD_VALUE, FIELD_TREF };
 class json_index : public hlindex
 {
 public:
-  json_index(TABLE *t) :hlindex(t), match_started(false), ref_only(false),
+  json_index(TABLE *t) :hlindex(t), match_key(0), ref_only(false),
     delete_handler(0)
   {}
   ~json_index() { DBUG_ASSERT(!delete_handler); }
@@ -89,11 +89,9 @@ private:
                         String *str);
   int parse_array_next(json_engine_t *je);
   int parse_value(json_engine_t *je);
-  /* All the points concatenated */
-  const uchar *match_keys;
-  /* Number of points; current point index */
-  uint n_keys, cur_key;
-  bool match_started;
+  int return_row(TABLE *tbl);
+  /* The lookup key of the current read (JSON_INDEX_KEY_MAX_LEN bytes) */
+  const uchar *match_key;
   /* true <=> only return rowids in tbl->file->ref, don't read base rows */
   bool ref_only;
   /*
@@ -549,14 +547,15 @@ int json_index::delete_all(TABLE *tbl, KEY *keyinfo, bool truncate)
 }
 
 /*
-  Start a read and read the first row in base table tbl matching a
-  point in `value`.
+  Start a read and read the first row in base table tbl matching the
+  lookup key `value`.
 
-  @param value     An array of points
+  @param value     One lookup key, JSON_INDEX_KEY_MAX_LEN bytes, as built by
+                   make_key().
 
-  With several points, the same base table row may be returned more than
-  once (if it matches several points); removing the duplicates is up to the
-  caller (see QUICK_JSON_INDEX_SELECT, which uses ref_only=true for this).
+  To look up several values, do one read per value; the same base table
+  row may then be returned by more than one of them (see
+  QUICK_JSON_INDEX_SELECT).
 */
 int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
                            size_t value_len, ulonglong /*limit*/,
@@ -564,21 +563,16 @@ int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
 {
   DBUG_ASSERT(keyinfo->algorithm == HA_KEY_ALG_ARRAY);
   DBUG_ASSERT(keyinfo->usable_key_parts == 1);
-  DBUG_ASSERT(value && value_len && value_len % JSON_INDEX_KEY_MAX_LEN == 0);
+  DBUG_ASSERT(value && value_len == JSON_INDEX_KEY_MAX_LEN);
 
-  match_started= false;
   ref_only= ref_only_arg;
 
   /*
-    "value" is already the key_copy()-formatted lookup points -- built
-    once by json_array_leaf() (sql/opt_range_json_index.cc) via
-    make_key(), and carried here as
-    QUICK_JSON_INDEX_SELECT::points/points_length -- so there is
-    nothing left to encode.
+    "value" is already a key_copy()-formatted lookup key -- built by
+    json_array_leaf() (sql/opt_range_json_index.cc) via make_key() -- so
+    there is nothing left to encode.
   */
-  match_keys= value;
-  n_keys= (uint) (value_len / JSON_INDEX_KEY_MAX_LEN);
-  cur_key= 0;
+  match_key= value;
 
   /*
     (typ,value,tref) is the whole table -- all three columns are in the
@@ -595,48 +589,46 @@ int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
     if (int err= tbl->file->ha_rnd_init(0))
       return err; // read_end() will still close the index cursor above
   }
-  return read_next(tbl);
+
+  int err= table->file->ha_index_read_map(table->record[0], match_key,
+                                          (key_part_map) 3 /* typ,value */,
+                                          HA_READ_KEY_EXACT);
+  if (err)
+    return err == HA_ERR_KEY_NOT_FOUND ? HA_ERR_END_OF_FILE : err;
+  return return_row(tbl);
 }
 
 
 /*
-  Read the next row in base table tbl matching the current or a
-  subsequent point (key). With ref_only, only put its rowid into
-  tbl->file->ref.
+  Read the next row in base table tbl matching the lookup key. With
+  ref_only, only put its rowid into tbl->file->ref.
 */
 int json_index::read_next(TABLE *tbl)
 {
-  for (;;)
-  {
-    const uchar *key= match_keys + cur_key * JSON_INDEX_KEY_MAX_LEN;
-    int err= match_started
-      ? table->file->ha_index_next_same(table->record[0], key,
-                                        JSON_INDEX_KEY_MAX_LEN)
-      : table->file->ha_index_read_map(table->record[0], key,
-                                       (key_part_map) 3 /* typ,value */,
-                                       HA_READ_KEY_EXACT);
-    match_started= true;
-    /* Try the next point */
-    if (err == HA_ERR_KEY_NOT_FOUND || err == HA_ERR_END_OF_FILE)
-    {
-      if (++cur_key == n_keys)
-        return HA_ERR_END_OF_FILE;
-      match_started= false;
-      continue;
-    }
-    if (err)
-      return err;
+  int err= table->file->ha_index_next_same(table->record[0], match_key,
+                                           JSON_INDEX_KEY_MAX_LEN);
+  if (err)
+    return err == HA_ERR_KEY_NOT_FOUND ? HA_ERR_END_OF_FILE : err;
+  return return_row(tbl);
+}
 
-    StringBuffer<64> tref_buf;
-    String *tref= table->field[FIELD_TREF]->val_str(&tref_buf);
-    DBUG_ASSERT(tref->length() == tbl->file->ref_length);
-    if (ref_only)
-    {
-      memcpy(tbl->file->ref, tref->ptr(), tbl->file->ref_length);
-      return 0;
-    }
-    return tbl->file->ha_rnd_pos(tbl->record[0], (uchar*) tref->ptr());
+
+/*
+  The hlindex table is positioned on a matching row: read the base table
+  row it points to into tbl->record[0] or, with ref_only, only put its
+  rowid into tbl->file->ref.
+*/
+int json_index::return_row(TABLE *tbl)
+{
+  StringBuffer<64> tref_buf;
+  String *tref= table->field[FIELD_TREF]->val_str(&tref_buf);
+  DBUG_ASSERT(tref->length() == tbl->file->ref_length);
+  if (ref_only)
+  {
+    memcpy(tbl->file->ref, tref->ptr(), tbl->file->ref_length);
+    return 0;
   }
+  return tbl->file->ha_rnd_pos(tbl->record[0], (uchar*) tref->ptr());
 }
 
 /*
