@@ -224,7 +224,8 @@ void old_mode_deprecated_warnings(ulonglong v);
 
 #define NEW_MODE_FIX_INDEX_STATS_FOR_ALL_NULLS                      (1ULL << 0)
 #define NEW_MODE_FIX_INDEX_LOOKUP_COST                              (1ULL << 1)
-#define NEW_MODE_MAX                                                2
+#define NEW_MODE_FIX_RECORDS_IN_RANGE                               (1ULL << 2)
+#define NEW_MODE_MAX                                                3
 
 /* Definitions above that have transitioned from new behaviour to default */
 
