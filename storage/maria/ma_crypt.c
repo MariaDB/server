@@ -104,6 +104,14 @@ ma_crypt_create(MARIA_SHARE* share)
   uint key_version;
   MARIA_CRYPT_DATA *crypt_data=
     (MARIA_CRYPT_DATA*)my_malloc(PSI_INSTRUMENT_ME, sizeof(MARIA_CRYPT_DATA), MYF(MY_ZEROFILL));
+
+  DBUG_EXECUTE_IF("maria_crypt_create_oom",
+                  my_free(crypt_data); crypt_data= NULL;);
+  if (crypt_data == NULL)
+  {
+    my_errno= HA_ERR_OUT_OF_MEM;
+    return 1;
+  }
   crypt_data->scheme.type= CRYPT_SCHEME_1;
   crypt_data->scheme.locker= crypt_data_scheme_locker;
   crypt_data->no_alloc= 0;
@@ -182,6 +190,13 @@ ma_crypt_read(MARIA_SHARE* share, uchar *buff, my_bool silent, my_bool no_alloc)
                                     sizeof(MARIA_CRYPT_DATA), MYF(MY_ZEROFILL));
     uint key_version;
 
+    DBUG_EXECUTE_IF("maria_crypt_read_oom",
+                    my_free(crypt_data); crypt_data= NULL;);
+    if (crypt_data == NULL)
+    {
+      my_errno= HA_ERR_OUT_OF_MEM;
+      return 0;
+    }
     crypt_data->scheme.type= type;
     mysql_mutex_init(key_CRYPT_DATA_lock, &crypt_data->lock,
                      MY_MUTEX_INIT_FAST);
