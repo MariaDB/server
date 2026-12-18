@@ -4610,7 +4610,8 @@ void wsrep_ready_set(bool ready_value)
   the transaction did not generate any rows or keys and is committed
   as empty. Here the wsrep transaction is rolled back and after statement
   step is performed to leave the wsrep transaction in the state as it
-  never existed.
+  never existed. A transaction that must be replayed is left as it is:
+  the after statement hook of the caller replays it.
 
 */
 
@@ -4660,8 +4661,19 @@ void wsrep_commit_empty(THD* thd, bool all)
 #endif /* DBUG_OFF */
     bool have_error= wsrep_current_error(thd);
     int ret= wsrep_before_rollback(thd, all) ||
-      wsrep_after_rollback(thd, all) ||
-      wsrep_after_statement(thd);
+      wsrep_after_rollback(thd, all);
+    /*
+      A transaction that was certified and then BF aborted must be
+      replayed. Do not replay it here: the caller, for example the
+      implicit commit at the end of CREATE TABLE ... SELECT, still holds
+      the transactional metadata locks of the statement. The replay
+      starts from the after statement hook, after these locks are
+      released.
+    */
+    if (!ret &&
+        thd->wsrep_trx().state() == wsrep::transaction::s_must_replay)
+      DBUG_VOID_RETURN;
+    ret= ret || wsrep_after_statement(thd);
     /* The committing transaction was empty but it held some locks and
        got BF aborted. As there were no certified changes in the
        data, we ignore the deadlock error and rely on error reporting
