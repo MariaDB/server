@@ -442,6 +442,37 @@ ulong hp_rec_hashnr(HP_INFO *info, HP_KEYDEF *keydef, const uchar *rec)
 
 
 /*
+  Whether two blob key values of different byte length are always
+  unequal under a collation.  True only for a binary NO PAD collation,
+  where equal values are identical bytes; the same test as
+  IDENTITY_SUBST in Field_str::can_be_substituted_to_equal_item().
+  A PAD SPACE collation calls 'a' (len=1) and 'a  ' (len=3) equal, and
+  a NO PAD collation that compares by weight calls 'a' (len=1) and
+  a-umlaut (len=2) equal under utf8mb4_unicode_nopad_ci.
+*/
+
+static inline my_bool hp_blob_len_differs_means_unequal(CHARSET_INFO *cs)
+{
+  return (cs->state & MY_CS_BINSORT) && (cs->state & MY_CS_NOPAD);
+}
+
+
+/*
+  Data pointer of a blob value given by the caller (an input record or
+  a key), stored at ptr_pos.  The server gives an empty value a NULL
+  pointer, and a collation's compare may assert on one, so NULL is
+  returned as "".  The stored-side twin is hp_materialize_one_blob().
+*/
+
+static inline const uchar *hp_blob_input_data(const uchar *ptr_pos)
+{
+  const uchar *data;
+  memcpy(&data, ptr_pos, HP_PTR_SIZE);
+  return data ? data : (const uchar*) "";
+}
+
+
+/*
   Compare two records using key segments.
 
   @param keydef   Key definition
@@ -513,16 +544,11 @@ int hp_rec_key_cmp(HP_KEYDEF *keydef, const uchar *rec1, const uchar *rec2,
 
       if (len1 == 0 && len2 == 0)
         continue;
-      /*
-       Only short-circuit on length mismatch for NO PAD collations.
-        PAD SPACE collations treat trailing spaces as insignificant,
-        so 'a' (len=1) and 'a  ' (len=3) must compare equal.
-      */
-      if ((seg->charset->state & MY_CS_NOPAD) && len1 != len2)
+      if (hp_blob_len_differs_means_unequal(seg->charset) && len1 != len2)
         return 1;
 
       /* rec1: always input -- dereference pointer */
-      memcpy(&data1, pos1 + packlength, HP_PTR_SIZE);
+      data1= hp_blob_input_data(pos1 + packlength);
 
       /* rec2: if info != NULL, it's stored -- materialize from chain */
       if (info)
@@ -535,7 +561,7 @@ int hp_rec_key_cmp(HP_KEYDEF *keydef, const uchar *rec1, const uchar *rec2,
       }
       else
       {
-        memcpy(&data2, pos2 + packlength, HP_PTR_SIZE);
+        data2= hp_blob_input_data(pos2 + packlength);
       }
 
       if (my_ci_strnncollsp(seg->charset, data1, len1, data2, len2))
@@ -683,11 +709,12 @@ int hp_key_cmp(HP_KEYDEF *keydef, const uchar *rec, const uchar *key,
       const uchar *key_data;
       const uchar *rec_data;
 
-      memcpy(&key_data, key + 4, HP_PTR_SIZE);
+      key_data= hp_blob_input_data(key + 4);
 
       if (rec_blob_len == 0 && key_blob_len == 0)
         continue;
-      if ((seg->charset->state & MY_CS_NOPAD) && rec_blob_len != key_blob_len)
+      if (hp_blob_len_differs_means_unequal(seg->charset) &&
+          rec_blob_len != key_blob_len)
         return 1;
 
       /* rec is stored -- materialize from chain */
