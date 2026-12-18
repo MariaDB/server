@@ -76,6 +76,7 @@ id	v
 2	2
 3	30
 4	40
+NOT FOUND /Query: .*d[.]m .*[?]/ in mysqld.2.err
 connection node_1;
 SET GLOBAL wsrep_mode= DEFAULT;
 DROP DATABASE d;
