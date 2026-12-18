@@ -512,17 +512,26 @@ sub _lldb
     "quit\n";
   close $tmp or die "Error closing $tmp_name: $!";
 
-  my $lldb_output= `lldb -c '$core_name' -s '$tmp_name' 2>&1`;
+  # When lldb cannot load the core it does not get to the "quit" command.
+  # Without --batch it then waits for input, and mtr hangs. It also gets no
+  # input to read, so it does not wait even if --batch does not end it.
+  my $lldb_output=
+    `lldb --batch -c '$core_name' -s '$tmp_name' 2>&1 < /dev/null`;
 
   unlink $tmp_name or die "Error removing $tmp_name: $!";
 
-  if ($? == 127)
+  # The shell exits with 127 when it does not find the command
+  if (($? >> 8) == 127)
   {
     print "lldb not found, cannot get the stack trace\n";
     return;
   }
 
-  return if $?;
+  if ($?)
+  {
+    _print_failure('lldb', $?, $lldb_output);
+    return;
+  }
   return unless $lldb_output;
 
   resfile_print <<EOF . $lldb_output . "\n";
