@@ -89,7 +89,7 @@
 #define IGNORE_DATA 0x01 /* don't dump data for this table */
 #define IGNORE_INSERT_DELAYED 0x02 /* table doesn't support INSERT DELAYED */
 #define IGNORE_SEQUENCE_TABLE 0x04 /* catch the SEQUENCE*/
-#define IGNORE_S3_TABLE 0x08
+#define IGNORE_S3_TABLE 0x08 /* --copy-s3-tables: dump as Aria, then ALTER */
 #define IGNORE_DEFINITION 0x10 /* don't dump the CREATE statement */
 #define TABLE_IS_VIEW 0x20 /* object is a VIEW */
 
@@ -3163,9 +3163,6 @@ static int get_table_structure(const char *table, const char *db, char *table_ty
     DBUG_RETURN(-1);
   }
 
-  if (!opt_copy_s3_tables && *ignore_flag == IGNORE_S3_TABLE)
-    DBUG_RETURN(-1);
-
   delayed= opt_delayed;
   if (delayed && (*ignore_flag & IGNORE_INSERT_DELAYED))
   {
@@ -3280,7 +3277,7 @@ static int get_table_structure(const char *table, const char *db, char *table_ty
         write_header(sql_file, db);
       }
 
-      if (strcmp (table_type, "VIEW") == 0)         /* view */
+      if (*ignore_flag & TABLE_IS_VIEW)
         print_comment(sql_file, 0,
                       "\n--\n-- Temporary table structure for view %s\n--\n\n",
                       fix_for_comment(result_table));
@@ -3421,7 +3418,7 @@ static int get_table_structure(const char *table, const char *db, char *table_ty
       if (is_log_table)
         row[1]+= 13; /* strlen("CREATE TABLE ")= 13 */
       create_table_str.str= row[1];
-      if (opt_copy_s3_tables && (*ignore_flag & IGNORE_S3_TABLE) &&
+      if ((*ignore_flag & IGNORE_S3_TABLE) &&
           (s3_engine_ptr= strstr(row[1], s3_engine_token)))
       {
         init_dynamic_string_checked(&create_table_str, "", 1024, 1024);
@@ -3998,16 +3995,8 @@ static void dump_table(const char *table, const char *db, const uchar *hash_key,
   /*
     The "table" could be a view.  If so, we don't do anything here.
   */
-  if (strcmp(table_type, "VIEW") == 0)
+  if (ignore_flag & TABLE_IS_VIEW)
     DBUG_VOID_RETURN;
-
-  if (!opt_copy_s3_tables && (ignore_flag & IGNORE_S3_TABLE))
-  {
-    verbose_msg("-- Skipping dump data for table '%s', "
-                " this is S3 table and --copy-s3-tables=0\n",
-                table);
-    DBUG_VOID_RETURN;
-  }
 
   /* Check --no-data flag */
   if (opt_no_data || (hash_key && ignore_table_data(hash_key, len)))
@@ -4489,7 +4478,7 @@ static void dump_table(const char *table, const char *db, const uchar *hash_key,
         fputs("\t</table_data>\n", md_result_file);
     else if (extended_insert && row_break)
       fputs(";\n", md_result_file);             /* If not empty table */
-    if (!opt_xml && opt_copy_s3_tables && (ignore_flag & IGNORE_S3_TABLE))
+    if (!opt_xml && (ignore_flag & IGNORE_S3_TABLE))
     {
       DYNAMIC_STRING alter_string;
       init_dynamic_string_checked(&alter_string, "ALTER TABLE ", 1024, 1024);
@@ -6648,13 +6637,14 @@ char check_if_ignore_table(const char *table_name, char *table_type)
           strcmp(table_type,"ARCHIVE") &&
           strcmp(table_type,"HEAP") &&
           strcmp(table_type,"MEMORY"))
-        result= IGNORE_INSERT_DELAYED;
+        result|= IGNORE_INSERT_DELAYED;
     }
     if (!strcmp(row[1],"SEQUENCE"))
       result|= IGNORE_SEQUENCE_TABLE;
 
     if (!strcmp(table_type, "S3"))
-       result|= IGNORE_S3_TABLE;
+      result|= opt_copy_s3_tables ? IGNORE_S3_TABLE
+                                  : IGNORE_DEFINITION | IGNORE_DATA;
 
     /*
       If these two types, we do want to skip dumping the table
@@ -6663,7 +6653,7 @@ char check_if_ignore_table(const char *table_name, char *table_type)
     {
       const char *found= strstr(" " MED_ENGINES ",", table_type);
       if (found && found[-1] == ' ' && found[strlen(table_type)] == ',')
-        result= IGNORE_DATA;
+        result|= IGNORE_DATA;
     }
   }
   mysql_free_result(res);

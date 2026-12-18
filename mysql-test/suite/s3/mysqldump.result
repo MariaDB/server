@@ -66,4 +66,16 @@ SET AUTOCOMMIT=@OLD_AUTOCOMMIT;
 	</table_data>
 </database>
 </mysqldump>
+#####
+# mysqldump with --copy-s3-tables=0 and --delayed-insert
+###
+/*M!999999\- enable the sandbox mode */ 
+#####
+# mysqldump with --copy-s3-tables=0 and --delayed-insert XML
+###
+<?xml version="1.0"?>
+<mysqldump xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<database name="database">
+</database>
+</mysqldump>
 drop table t1;
