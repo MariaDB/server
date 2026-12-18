@@ -118,14 +118,15 @@ bool Sql_cmd_alter_table_exchange_partition::execute(THD *thd)
 
 
 /**
-  @brief Checks that the tables will be able to be used for EXCHANGE PARTITION.
+  @brief Checks that the tables will be able to be used for EXCHANGE PARTITION
+  or CONVERT TABLE ... TO PARTITION.
   @param table      Non partitioned table.
   @param part_table Partitioned table.
 
   @retval FALSE if OK, otherwise error is reported and TRUE is returned.
 */
 
-static bool check_exchange_partition(TABLE *table, TABLE *part_table)
+bool check_exchange_partition(TABLE *table, TABLE *part_table)
 {
   DBUG_ENTER("check_exchange_partition");
 

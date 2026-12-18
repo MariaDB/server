@@ -277,6 +277,7 @@ bool verify_data_with_partition(TABLE *table, TABLE *part_table,
                                 uint32 part_id);
 bool compare_partition_options(HA_CREATE_INFO *table_create_info,
                                partition_element *part_elem);
+bool check_exchange_partition(TABLE *table, TABLE *part_table);
 bool compare_table_with_partition(THD *thd, TABLE *table,
                                   TABLE *part_table,
                                   partition_element *part_elem,

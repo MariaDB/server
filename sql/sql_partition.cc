@@ -4889,6 +4889,44 @@ static bool check_name_in_fields(const Field * const *fields, const char *name)
 }
 
 
+/**
+  Check if a partition that is to be dropped is referenced by a foreign key.
+
+  Partitioned tables do not support foreign keys, but CONVERT TABLE ... TO
+  PARTITION accepted a referenced table before MDEV-42472. The engine
+  refuses to drop such partition, and that is after the partition was
+  removed from the table definition.
+
+  @param table      Table object
+  @param part_info  Partition info with the dropped partitions marked as
+                    PART_TO_BE_DROPPED
+
+  @return true if such partition is referenced, false otherwise
+*/
+
+static bool dropped_partition_is_referenced(TABLE *table,
+                                            partition_info *part_info)
+{
+  handler **file= static_cast<ha_partition*>(table->file)->get_child_handlers();
+  const uint num_subparts= part_info->is_sub_partitioned() ?
+                           part_info->num_subparts : 1;
+  List_iterator<partition_element> part_it(part_info->partitions);
+  partition_element *part_elem;
+
+  for (uint part_id= 0; (part_elem= part_it++); part_id++)
+  {
+    if (part_elem->part_state != PART_TO_BE_DROPPED)
+      continue;
+    for (uint i= 0; i < num_subparts; i++)
+    {
+      if (file[part_id * num_subparts + i]->referenced_by_foreign_key())
+        return true;
+    }
+  }
+  return false;
+}
+
+
 /*
   Prepare for ALTER TABLE of partition structure
 
@@ -5594,7 +5632,8 @@ that are reorganised.
         my_error(ER_PARTITION_DOES_NOT_EXIST, MYF(0));
         goto err;
       }
-      if (table->file->is_fk_defined_on_table_or_index(MAX_KEY))
+      if (!(alter_info->partition_flags & ALTER_PARTITION_CONVERT_OUT) &&
+          dropped_partition_is_referenced(table, tab_part_info))
       {
         my_error(ER_ROW_IS_REFERENCED, MYF(0));
         goto err;
@@ -7800,15 +7839,16 @@ uint fast_alter_partition_table(THD *thd, TABLE *table,
     TABLE *table_from= table_list->next_local->table;
 
     /*
-      A temporary table has no metadata lock to upgrade, and partitions
-      cannot be temporary. Reject it as EXCHANGE PARTITION does.
+      Reject the tables that check_exchange_partition() rejects for
+      EXCHANGE PARTITION. One of them is a temporary table, which has no
+      metadata lock to upgrade, so the check must precede
+      wait_while_table_is_used(). The debug keyword lets tests make
+      a partition with foreign keys, as CONVERT TABLE accepted it before
+      MDEV-42472.
     */
-    if (unlikely(table_from->s->tmp_table != NO_TMP_TABLE))
-    {
-      my_error(ER_PARTITION_EXCHANGE_TEMP_TABLE, MYF(0),
-               table_from->s->table_name.str);
+    if (!DBUG_IF("convert_table_skip_check") &&
+        check_exchange_partition(table_from, table))
       goto err;
-    }
 
     if (wait_while_table_is_used(thd, table, HA_EXTRA_NOT_USED) ||
         wait_while_table_is_used(thd, table_from, HA_EXTRA_PREPARE_FOR_RENAME) ||

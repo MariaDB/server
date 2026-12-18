@@ -85,3 +85,62 @@ let $crash_statement= ALTER TABLE t1 EXCHANGE PARTITION p0 WITH TABLE t2;
 --source suite/parts/inc/partition_crash_exchange.inc
 let $fail_statement= $crash_statement;
 --source suite/parts/inc/partition_fail_exchange.inc
+
+--echo #
+--echo # MDEV-42472 CONVERT TABLE ... TO PARTITION accepts table with foreign
+--echo #            keys, and failed DROP PARTITION then still removes
+--echo #            partition and its rows
+--echo #
+--echo # Partition referenced by foreign key, as it was accepted before the fix
+create table t1 (id int primary key) engine=innodb
+partition by range (id) (partition p0 values less than (10));
+create table t2 (id int primary key) engine=innodb;
+create table t3 (id int, key (id), foreign key (id) references t2 (id))
+engine=innodb;
+insert t1 values (5);
+insert t2 values (15);
+insert t3 values (15);
+set @save_dbug= @@debug_dbug;
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t1 convert table t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+alter table t1 add partition (partition p2 values less than (30));
+--error ER_ROW_IS_REFERENCED
+alter table t1 drop partition p1;
+--error ER_ROW_IS_REFERENCED
+alter table t1 drop partition p1, p2;
+lock tables t1 write;
+--error ER_ROW_IS_REFERENCED
+alter table t1 drop partition p1;
+unlock tables;
+show create table t1;
+select * from t1;
+--echo # Other partitions are dropped
+alter table t1 drop partition p2;
+--echo # The partition is converted back to table
+alter table t1 convert partition p1 to table t2;
+show create table t1;
+select * from t1;
+select * from t2;
+--error ER_ROW_IS_REFERENCED_2
+delete from t2;
+drop tables t3, t1, t2;
+
+--echo # Partition with foreign key is dropped
+create table t1 (id int primary key) engine=innodb;
+insert into t1 values (15);
+create table t2 (id int, key (id)) engine=innodb
+partition by range (id) (partition p0 values less than (10));
+create table t3 (id int, key (id), foreign key (id) references t1 (id))
+engine=innodb;
+insert into t3 values (15);
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t2 convert table t3 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+--error ER_ROW_IS_REFERENCED_2
+delete from t1;
+alter table t2 drop partition p1;
+delete from t1;
+drop tables t2, t1;
+
+--echo # End of 10.11 tests
