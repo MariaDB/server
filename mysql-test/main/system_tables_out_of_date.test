@@ -1,0 +1,128 @@
+--echo #
+--echo # MDEV-39343 System_tables_out_of_date status variable
+--echo #
+--echo # System_tables_out_of_date is OFF only if mysql.db, mysql.roles_mapping,
+--echo # mysql.proxies_priv, mysql.tables_priv, mysql.columns_priv,
+--echo # mysql.procs_priv and mysql.global_priv structurally match this
+--echo # server's compiled-in column definitions. It is recomputed in
+--echo # acl_reload()/grant_reload(), i.e. on every FLUSH PRIVILEGES.
+--echo #
+
+source include/not_embedded.inc;
+
+--echo # Both message shapes below are expected - they're exactly what
+--echo # Table_check_intact logs when it finds the mismatches this test
+--echo # deliberately introduces.
+call mtr.add_suppression("is wrong. Expected");
+call mtr.add_suppression("Incorrect definition of table");
+call mtr.add_suppression("Cannot load from mysql\\.(roles_mapping|procs_priv)");
+call mtr.add_suppression("Can't open and lock privilege tables");
+
+--echo # Baseline: a freshly bootstrapped server must not report out of date.
+# Earlier tests on the same server may have left the flag stale.
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+
+--echo #
+--echo # mysql.db has real historical tolerance (min_columns=9 against a
+--echo # current 23 columns), so dropping one privilege column still lets
+--echo # the table load - it just no longer matches exactly.
+--echo #
+ALTER TABLE mysql.db DROP COLUMN Delete_history_priv;
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+ALTER TABLE mysql.db ADD COLUMN Delete_history_priv enum('N','Y') COLLATE utf8mb3_general_ci DEFAULT 'N' NOT NULL AFTER Trigger_priv;
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+
+--echo #
+--echo # A type change on Host, instead, leaves the column count and key
+--echo # structure untouched, so the table still loads and our check
+--echo # actually gets exercised.
+--echo #
+
+--echo # mysql.roles_mapping
+ALTER TABLE mysql.roles_mapping MODIFY COLUMN Host char(60) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+ALTER TABLE mysql.roles_mapping MODIFY COLUMN Host char(255) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+
+--echo # mysql.proxies_priv
+ALTER TABLE mysql.proxies_priv MODIFY COLUMN Host char(60) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+ALTER TABLE mysql.proxies_priv MODIFY COLUMN Host char(255) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+
+--echo # mysql.tables_priv
+ALTER TABLE mysql.tables_priv MODIFY COLUMN Host char(60) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+ALTER TABLE mysql.tables_priv MODIFY COLUMN Host char(255) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+
+--echo # mysql.columns_priv
+ALTER TABLE mysql.columns_priv MODIFY COLUMN Host char(60) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+ALTER TABLE mysql.columns_priv MODIFY COLUMN Host char(255) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+
+--echo # mysql.procs_priv
+ALTER TABLE mysql.procs_priv MODIFY COLUMN Host char(60) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+ALTER TABLE mysql.procs_priv MODIFY COLUMN Host char(255) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+
+--echo # mysql.global_priv
+ALTER TABLE mysql.global_priv MODIFY COLUMN Host char(60) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+ALTER TABLE mysql.global_priv MODIFY COLUMN Host char(255) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+
+--echo #
+--echo # Missing column: the table can't even be loaded, so the reload fails
+--echo # before the structure comparison runs. The flag must still go ON
+--echo # instead of keeping its previous OFF.
+--echo #
+
+--echo # acl_reload() open failure: mysql.roles_mapping
+ALTER TABLE mysql.roles_mapping DROP COLUMN Admin_option;
+--error ER_CANNOT_LOAD_FROM_TABLE_V2
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+ALTER TABLE mysql.roles_mapping ADD COLUMN Admin_option enum('N','Y') COLLATE utf8mb3_general_ci DEFAULT 'N' NOT NULL;
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+
+--echo # grant_reload() open failure: mysql.procs_priv
+--echo # (acl_reload() succeeds first and sets OFF, so only the
+--echo # grant_reload() change can make this ON)
+ALTER TABLE mysql.procs_priv DROP COLUMN Timestamp;
+--error ER_CANNOT_LOAD_FROM_TABLE_V2
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+ALTER TABLE mysql.procs_priv ADD COLUMN Timestamp timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP;
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+
+--echo #
+--echo # Legacy mysql.user fallback (no mysql.global_priv) must not count as
+--echo # matching this server's current definitions, even when every other
+--echo # privilege table is current.
+--echo #
+source include/switch_to_mysql_user.inc;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+source include/switch_to_mysql_global_priv.inc;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+
+--echo # End of 10.11 tests
