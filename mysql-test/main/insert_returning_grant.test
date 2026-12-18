@@ -1,0 +1,33 @@
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-42717 UPDATE and INSERT RETURNING incorrectly require write
+--echo # privilege on returned columns
+--echo #
+
+CREATE DATABASE db1;
+CREATE TABLE db1.t2 (id INT AUTO_INCREMENT PRIMARY KEY, writable INT,
+                     secret INT);
+CREATE USER u1@localhost;
+GRANT INSERT(writable), SELECT(id) ON db1.t2 TO u1@localhost;
+
+connect (u1,localhost,u1,,db1);
+INSERT INTO t2(writable) VALUES (21);
+INSERT INTO t2(writable) VALUES (22) RETURNING id;
+INSERT INTO t2(writable) SELECT 23 RETURNING id;
+
+--echo # Returning a column without SELECT privilege must still fail
+--error ER_COLUMNACCESS_DENIED_ERROR
+INSERT INTO t2(writable) VALUES (24) RETURNING secret;
+
+--echo # Inserting a column without INSERT privilege must still fail
+--error ER_COLUMNACCESS_DENIED_ERROR
+INSERT INTO t2(id, writable) VALUES (100, 25) RETURNING id;
+
+disconnect u1;
+connection default;
+SELECT * FROM db1.t2;
+DROP USER u1@localhost;
+DROP DATABASE db1;
+
+--echo # End of 10.11 tests
