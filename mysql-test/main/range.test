@@ -2613,6 +2613,26 @@ t1.c30=1 AND (t1.c31=t2.x OR t1.c31 IS NULL) AND t1.c31 < 1;
 DROP TABLE t1, t2;
 
 --echo #
+--echo # MDEV-43008: NOT BETWEEN builds a range for one bound only, loses rows
+--echo #
+CREATE TABLE t1 (c1 DOUBLE PRIMARY KEY, c2 INT);
+INSERT INTO t1 VALUES (10,5),(-10,-5);
+SELECT * FROM t1 WHERE '0' NOT BETWEEN c2 AND c1;
+SELECT * FROM t1 WHERE '0' NOT BETWEEN c1 AND c2;
+EXPLAIN SELECT * FROM t1 WHERE '0' NOT BETWEEN c2 AND c1;
+DROP TABLE t1;
+
+--echo # MDEV-37570: same, with DECIMAL and BIGINT bounds
+CREATE TABLE t1 (c1 DECIMAL PRIMARY KEY, c2 BIGINT);
+INSERT INTO t1 VALUES (10,5),(-10,-5);
+SELECT * FROM t1 WHERE -1 NOT BETWEEN c1 AND c2;
+UPDATE t1 SET c2=c2+1 WHERE -1 NOT BETWEEN c1 AND c2;
+SELECT * FROM t1;
+DELETE FROM t1 WHERE -1 NOT BETWEEN c1 AND c2;
+SELECT * FROM t1;
+DROP TABLE t1;
+
+--echo #
 --echo # End of 10.11 tests
 --echo #
 set global innodb_stats_persistent= @innodb_stats_persistent_save;
