@@ -347,6 +347,9 @@ public:
   /* Number of ranges in the last checked tree->key */
   uint n_ranges;
   uint8 first_null_comp; /* first null component if any, 0 - otherwise */
+
+  /* The limit passed to test_quick_select(), HA_POS_ERROR if none */
+  ha_rows limit;
 };
 
 
@@ -2358,7 +2361,19 @@ public:
     QUICK_MERGEABLE_SELECT *quick;
     const KEY &keyinfo= param->table->key_info[param->real_keynr[key_idx]];
     if (keyinfo.algorithm == HA_KEY_ALG_ARRAY)
-      quick= get_quick_select_json_index(param, key_idx, key, parent_alloc);
+    {
+      QUICK_JSON_INDEX_SELECT *json_quick;
+      if ((json_quick= get_quick_select_json_index(param, key_idx, key,
+                                                   parent_alloc)))
+      {
+        /*
+          Fewer rows wanted than estimated: stream them rather than
+          collecting and sorting all rowids before returning the first
+        */
+        json_quick->stream_points= param->limit < records;
+      }
+      quick= json_quick;
+    }
     else
       quick= get_quick_select(param, key_idx, key, mrr_flags, mrr_buf_size,
                               parent_alloc);
@@ -2875,6 +2890,7 @@ SQL_SELECT::test_quick_select(THD *thd,
   param.max_key_parts= 0;
   param.remove_false_where_parts= remove_false_parts_of_where;
   param.force_default_mrr= ordered_output;
+  param.limit= limit;
   param.note_unusable_keys= thd->give_notes_for_unusable_keys() ?
                             note_unusable_keys :
                             Item_func::BITMAP_NONE;
@@ -3823,6 +3839,7 @@ end_of_range_loop:
     param.prev_tables= param.read_tables= 0;
     param.current_table= table->map;
     param.using_real_indexes= FALSE;
+    param.limit= HA_POS_ERROR;
     MEM_UNDEFINED(&param.real_keynr, sizeof(param.real_keynr));
 
     param.alloced_sel_args= 0;

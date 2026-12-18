@@ -584,7 +584,7 @@ int QUICK_JSON_INDEX_SELECT::get_next()
   DBUG_ENTER("QUICK_JSON_INDEX_SELECT::get_next");
   DBUG_ASSERT(n_points >= 1 && points);
 
-  if (n_points > 1 && !ref_only)
+  if (n_points > 1 && !ref_only && !stream_points)
   {
     if (!scan_started)
     {
@@ -604,7 +604,11 @@ int QUICK_JSON_INDEX_SELECT::get_next()
     DBUG_RETURN(result);
   }
 
-  /* One point: no duplicates are possible, return rows as we find them */
+  /*
+    Return rows as the hlindex finds them: one point (no duplicates
+    possible), rowids only (the caller removes duplicates), or
+    stream_points (json_index skips rows found for an earlier point)
+  */
   if (!scan_started)
   {
     scan_started= true;

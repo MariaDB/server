@@ -1605,6 +1605,15 @@ class QUICK_JSON_INDEX_SELECT: public QUICK_MERGEABLE_SELECT
   bool scan_started;
   bool ref_only;
   int collect_rowids();
+public:
+  /*
+    With several points: stream the rows, letting json_index skip the
+    rows already returned for an earlier point, instead of collecting and
+    sorting all rowids in collect_rowids() first. Set when only part of
+    the rows is likely to be read (LIMIT), as rows then come out at once.
+  */
+  bool stream_points;
+private:
   void end_unique_read();
 public:
   /*
@@ -1621,7 +1630,8 @@ public:
                           bool no_alloc, MEM_ROOT *parent_alloc)
     :QUICK_MERGEABLE_SELECT(thd, table, index_arg, no_alloc, parent_alloc),
      unique(0), reading_from_unique(false), scan_started(false),
-     ref_only(false), points(0), points_length(0), n_points(0)
+     ref_only(false), stream_points(false), points(0), points_length(0),
+     n_points(0)
     {};
   ~QUICK_JSON_INDEX_SELECT();
   int init() override { return 0; }

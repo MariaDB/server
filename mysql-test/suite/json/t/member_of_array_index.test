@@ -1252,4 +1252,50 @@ SELECT COUNT(*) FROM t29;
 SELECT COUNT(*) FROM t29 FORCE INDEX (arr_idx) WHERE 6 MEMBER OF (j);
 DROP TABLE t29;
 
+--echo #
+--echo # 34. Several points with a LIMIT below the estimated number of rows:
+--echo # rows are streamed, and a row found under a later point is skipped
+--echo # if it contains an earlier point, so it is returned once
+--echo #
+CREATE TABLE t34 (
+  id INT PRIMARY KEY,
+  j JSON NOT NULL,
+  INDEX arr_idx (CAST(j AS UNSIGNED ARRAY))
+);
+INSERT INTO t34 SELECT seq, JSON_ARRAY(seq % 10, seq % 10 + 1, 100 + seq % 3)
+  FROM seq_1_to_3000;
+--echo # 1200 rows match, through 1800 index entries; LIMIT 1210 keeps all
+SELECT COUNT(*), COUNT(DISTINCT id), SUM(id) FROM
+  (SELECT id FROM t34 FORCE INDEX (arr_idx)
+   WHERE JSON_OVERLAPS(j, '[2, 3, 4]') LIMIT 1210) dt;
+SELECT COUNT(*), COUNT(DISTINCT id), SUM(id) FROM t34 IGNORE INDEX (arr_idx)
+  WHERE JSON_OVERLAPS(j, '[2, 3, 4]');
+--echo # streamed: one base row read per index entry, 1800
+--disable_ps2_protocol
+FLUSH STATUS;
+SELECT COUNT(*) FROM
+  (SELECT id FROM t34 FORCE INDEX (arr_idx)
+   WHERE JSON_OVERLAPS(j, '[2, 3, 4]') LIMIT 1210) dt;
+SHOW STATUS LIKE 'Handler_read_rnd';
+--echo # and it stops early
+FLUSH STATUS;
+SELECT COUNT(*) FROM
+  (SELECT id FROM t34 FORCE INDEX (arr_idx)
+   WHERE JSON_OVERLAPS(j, '[2, 3, 4]') LIMIT 3) dt;
+SHOW STATUS LIKE 'Handler_read_rnd';
+--echo # without LIMIT: rowids collected first, one read per row, 1200
+FLUSH STATUS;
+SELECT COUNT(*) FROM t34 FORCE INDEX (arr_idx)
+  WHERE JSON_OVERLAPS(j, '[2, 3, 4]');
+SHOW STATUS LIKE 'Handler_read_rnd';
+--enable_ps2_protocol
+--echo # DELETE ... LIMIT streams too (delete_handler)
+DELETE FROM t34 FORCE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[2, 3, 4]')
+  LIMIT 100;
+SELECT COUNT(*) FROM t34 FORCE INDEX (arr_idx)
+  WHERE JSON_OVERLAPS(j, '[2, 3, 4]');
+SELECT COUNT(*) FROM t34 IGNORE INDEX (arr_idx)
+  WHERE JSON_OVERLAPS(j, '[2, 3, 4]');
+DROP TABLE t34;
+
 --echo # End of 13.3 tests

@@ -49,6 +49,7 @@ class json_index : public hlindex
                         String *str);
   int parse_array_next(json_engine_t *je);
   int parse_value(json_engine_t *je);
+  bool has_earlier_point(TABLE *tbl);
   /* All the points concatenated */
   const uchar *match_keys;
   /* Number of points; current point index */
@@ -56,6 +57,14 @@ class json_index : public hlindex
   bool match_started;
   /* true <=> only return rowids in tbl->file->ref, don't read base rows */
   bool ref_only;
+  /* The indexed JSON column of the base table, for has_earlier_point() */
+  Field *json_field;
+  /*
+    JSON parser for has_earlier_point(). Its stack is allocated once, on
+    the hlindex table's mem_root, and reused for every row
+  */
+  json_engine_t recheck_je;
+  bool recheck_je_ready;
   /*
     A second handler to do deletes during the read_next scan. This is
     needed for single-point range access, which streams rows rather
@@ -71,7 +80,7 @@ class json_index : public hlindex
   handler *delete_handler;
 public:
   json_index(TABLE *t) :hlindex(t), match_started(false), ref_only(false),
-    delete_handler(0)
+    json_field(0), recheck_je_ready(false), delete_handler(0)
   {}
   ~json_index() { DBUG_ASSERT(!delete_handler); }
   int insert_row(TABLE *tbl, KEY *keyinfo) override;
@@ -542,9 +551,14 @@ int json_index::delete_all(TABLE *tbl, KEY *keyinfo, bool truncate)
 
   @param value     An array of points
 
-  With several points, the same base table row may be returned more than
-  once (if it matches several points); removing the duplicates is up to the
-  caller (see QUICK_JSON_INDEX_SELECT, which uses ref_only=true for this).
+  With several points, a base table row may match more than one of them.
+  - With ref_only, it is returned once per point it matches; removing the
+    duplicates is up to the caller (see QUICK_JSON_INDEX_SELECT, which
+    collects the rowids into a Unique).
+  - Otherwise it is returned once: rows are streamed point by point, and a
+    row found under a point is skipped if it also contains an earlier point
+    (see has_earlier_point()). This needs the points sorted (memcmp order),
+    as QUICK_JSON_INDEX_SELECT::points are.
 */
 int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
                            size_t value_len, ulonglong /*limit*/,
@@ -567,6 +581,22 @@ int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
   match_keys= value;
   n_keys= (uint) (value_len / JSON_INDEX_KEY_MAX_LEN);
   cur_key= 0;
+  json_field= keyinfo->key_part->field;
+#ifndef DBUG_OFF
+  for (uint i= 1; i < n_keys; i++)
+    DBUG_ASSERT(memcmp(match_keys + (i - 1) * JSON_INDEX_KEY_MAX_LEN,
+                       match_keys + i * JSON_INDEX_KEY_MAX_LEN,
+                       JSON_INDEX_KEY_MAX_LEN) < 0);
+#endif
+  if (n_keys > 1 && !ref_only && !recheck_je_ready)
+  {
+    if (mem_root_dynamic_array_init(&table->mem_root, PSI_INSTRUMENT_MEM,
+                                    &recheck_je.stack, sizeof(int), NULL,
+                                    JSON_DEPTH_DEFAULT, JSON_DEPTH_INC,
+                                    MYF(0)))
+      return HA_ERR_OUT_OF_MEM;
+    recheck_je_ready= true;
+  }
 
   /*
     (typ,value,tref) is the whole table -- all three columns are in the
@@ -590,7 +620,8 @@ int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
 /*
   Read the next row in base table tbl matching the current or a
   subsequent point (key). With ref_only, only put its rowid into
-  tbl->file->ref.
+  tbl->file->ref. Otherwise skip rows already returned for an earlier
+  point (see read_first()).
 */
 int json_index::read_next(TABLE *tbl)
 {
@@ -623,8 +654,64 @@ int json_index::read_next(TABLE *tbl)
       memcpy(tbl->file->ref, tref->ptr(), tbl->file->ref_length);
       return 0;
     }
-    return tbl->file->ha_rnd_pos(tbl->record[0], (uchar*) tref->ptr());
+    if ((err= tbl->file->ha_rnd_pos(tbl->record[0], (uchar*) tref->ptr())))
+      return err;
+    if (cur_key > 0 && has_earlier_point(tbl))
+      continue; // already returned for that point
+    return 0;
   }
+}
+
+
+/*
+  Whether the base table row in tbl->record[0] contains one of the points
+  before the current one, i.e. was already returned for one of them.
+
+  The row's JSON column is encoded the same way insert_row() does
+  (parse_array_first()/parse_array_next(), into the hlindex table's
+  typ/value fields), so "contains" means exactly what found the row: an
+  entry in the index. Each encoded value is looked up among the earlier
+  points with a binary search (the points are sorted).
+
+  This writes the hlindex table's record[0], like delete_row() does
+  during a scan: the scan cursor does not depend on it.
+*/
+bool json_index::has_earlier_point(TABLE *tbl)
+{
+  DBUG_ASSERT(cur_key > 0 && !ref_only && recheck_je_ready);
+  StringBuffer<STRING_BUFFER_USUAL_SIZE> buf;
+  MY_BITMAP *old_map= dbug_tmp_use_all_columns(tbl, &tbl->read_set);
+  String *str= json_field->val_str(&buf);
+  dbug_tmp_restore_column_map(&tbl->read_set, old_map);
+  /*
+    The row was found in the index, so it has a valid JSON array. If not,
+    return it: at worst a duplicate, never a lost row
+  */
+  if (!str ||
+      json_scan_start(&recheck_je, str->charset(), (const uchar*) str->ptr(),
+                      (const uchar*) str->end()))
+    return false;
+
+  uchar key[JSON_INDEX_KEY_MAX_LEN];
+  for (int err= parse_value(&recheck_je); !err;
+       err= parse_array_next(&recheck_je))
+  {
+    key_copy(key, table->record[0], table->key_info, JSON_INDEX_KEY_MAX_LEN);
+    uint lo= 0, hi= cur_key;
+    while (lo < hi)
+    {
+      uint mid= (lo + hi) / 2;
+      int cmp= memcmp(match_keys + mid * JSON_INDEX_KEY_MAX_LEN, key,
+                      JSON_INDEX_KEY_MAX_LEN);
+      if (!cmp)
+        return true;
+      if (cmp < 0)
+        lo= mid + 1;
+      else
+        hi= mid;
+    }
+  }
+  return false;
 }
 
 /*
