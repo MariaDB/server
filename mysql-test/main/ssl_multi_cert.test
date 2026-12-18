@@ -2,6 +2,12 @@
 # Test RSA + ECDSA + EdDSA certificate support via --ssl-cert-add / --ssl-key-add
 # Server started with 3 cert types via ssl_multi_cert-master.opt
 #
+# Note: the master.opt file restricts the server to TLS 1.2 so that the
+# requested cipher determines which certificate is served. In TLS 1.3 the
+# cipher list does not select the certificate (the client's signature
+# algorithms do, and OpenSSL prefers ECDSA over RSA), which would make
+# the cipher-based selection below nondeterministic.
+#
 --source include/not_embedded.inc
 --source include/have_ssl_communication.inc
 --source include/have_openssl.inc

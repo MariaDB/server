@@ -4,6 +4,12 @@
 # can verify the served ECDSA certificate against the chain's root CA,
 # while the RSA primary still verifies against the regular test CA.
 #
+# Note: the master.opt file restricts the server to TLS 1.2 so that the
+# requested cipher deterministically selects the certificate. In TLS 1.3
+# the cipher list does not select the certificate (the client's signature
+# algorithms do, and OpenSSL prefers ECDSA over RSA), so a client asking
+# for an RSA cipher could be served the ECDSA certificate instead.
+#
 --source include/not_embedded.inc
 --source include/have_ssl_communication.inc
 --source include/have_openssl.inc

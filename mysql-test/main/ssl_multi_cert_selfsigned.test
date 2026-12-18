@@ -5,6 +5,12 @@
 # the server computes over the certificate that was actually served. This
 # must work for both the RSA primary and the added ECDSA certificate.
 #
+# Note: the master.opt file restricts the server to TLS 1.2 so that the
+# requested cipher deterministically selects the certificate. In TLS 1.3
+# the cipher list does not select the certificate (the client's signature
+# algorithms do, and OpenSSL prefers ECDSA over RSA), so a client asking
+# for the RSA cipher could be served the ECDSA certificate instead.
+#
 --source include/not_embedded.inc
 --source include/have_ssl_communication.inc
 --source include/have_openssl.inc
