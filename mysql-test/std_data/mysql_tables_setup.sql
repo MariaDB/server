@@ -3,7 +3,7 @@
 --
 --   1. mysql -uroot < mysql_tables_setup.sql   (on MySQL 8.0.23+)
 --   2. ./client/mariadb-dump --plugin-dir=$BUILD/libmariadb -uroot \
---        --skip-dump-date cap g iv ix ixf sr gc ng ax rf rt ck cm cm3 cf allx plain \
+--        --skip-dump-date cap g iv ix ixf sr gc ng ax rf rt ck cm cm3 cf allx plain mu mm \
 --        > mysql_tables_dump.sql
 --   3. Set the "-- Host:" line to "localhost" and commit the dump.
 
@@ -73,5 +73,9 @@ CREATE TABLE allx (id INT PRIMARY KEY,
   p POINT NOT NULL SRID 4326 INVISIBLE DEFAULT (POINT(0,0)),
   CONSTRAINT x CHECK (id>0) NOT ENFORCED, KEY (id) INVISIBLE) COMPRESSION='zlib';
 INSERT INTO allx (id, p) VALUES (1, ST_SRID(POINT(1,2),4326));
+
+CREATE TABLE mu (a INT) ENGINE=MyISAM;
+INSERT INTO mu VALUES (1),(2);
+CREATE TABLE mm (a INT) ENGINE=MERGE UNION=(mu) INSERT_METHOD=LAST;
 
 CREATE TABLE plain (a INT DEFAULT NULL COMMENT '/*!80023 INVISIBLE */', b TEXT);

@@ -3700,7 +3700,7 @@ static int get_table_structure(const char *table, const char *db, char *table_ty
       }
     }
 
-    if (complete_insert)
+    if (write_data && complete_insert)
       dynstr_append_checked(&insert_pat, insert_field_names.str);
     num_fields= field_flags.length;
     if (!num_fields)
@@ -3808,7 +3808,7 @@ continue_xml:
       check_io(sql_file);
     }
   }
-  if (complete_insert)
+  if (write_data && complete_insert)
   {
     dynstr_append_checked(&insert_pat, ") VALUES ");
     if (!extended_insert)
@@ -7285,8 +7285,13 @@ char check_if_ignore_table(const char *table_name, char *table_type)
     */
     if (!opt_no_data && opt_no_data_med)
     {
-      const char *found= strstr(" " MED_ENGINES ",", table_type);
-      if (found && found[-1] == ' ' && found[strlen(table_type)] == ',')
+      /* MySQL reports MRG_MYISAM */
+      char med[]= " " MED_ENGINES ",", type[NAME_LEN];
+      strmake_buf(type, table_type);
+      my_caseup_str_8bit(&my_charset_latin1, med);
+      my_caseup_str_8bit(&my_charset_latin1, type);
+      const char *found= strstr(med, type);
+      if (found && found[-1] == ' ' && found[strlen(type)] == ',')
         result= IGNORE_DATA;
     }
   }

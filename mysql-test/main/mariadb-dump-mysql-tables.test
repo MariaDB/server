@@ -55,4 +55,7 @@ SELECT 'rf', d FROM cap.rf UNION ALL SELECT 'rt', d FROM cap.rt;
 --echo # MDEV-43890 mariadb-dump of a MySQL source: a table with a STORAGE or COLUMN_FORMAT column attribute is not restored, ERROR 1064
 SHOW CREATE TABLE cap.cf;
 SELECT * FROM cap.cf;
+
+--echo # MDEV-43900 mariadb-dump of a MySQL source: the rows of a MERGE table are dumped and restored a second time into its underlying table
+SELECT * FROM cap.mu;
 DROP DATABASE cap;

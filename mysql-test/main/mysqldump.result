@@ -7354,6 +7354,22 @@ mariadb-dump: Error: path 'MYSQLTEST_VARDIR/tmp/mysql' exists, but it is not a d
 mariadb-dump: Path 'MYSQLTEST_VARDIR/tmp/dump' specified by option '--dir' is not a directory
 mariadb-dump: Path 'MYSQLTEST_VARDIR/does_not_exist' specified by option '--dir' does not exist
 ALTER DATABASE test CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_ci;
+#
+# MDEV-43900 mariadb-dump crashes on a MERGE table with an invisible column
+#
+USE test;
+CREATE TABLE t1 (a INT, b INT INVISIBLE) ENGINE=MyISAM;
+CREATE TABLE t2 (a INT, b INT INVISIBLE) ENGINE=MERGE UNION=(t1);
+/*M!999999\- enable the sandbox mode */ 
+SET @saved_cs_client     = @@character_set_client;
+SET character_set_client = utf8mb4;
+CREATE TABLE `t2` (
+  `a` int(11) DEFAULT NULL,
+  `b` int(11) DEFAULT NULL INVISIBLE
+) ENGINE=MRG_MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci UNION=(`t1`);
+SET character_set_client = @saved_cs_client;
+DROP TABLE t2, t1;
+# End of 11.8 tests
 # MDEV-21376 mysqldump should support wildcards.
 CREATE DATABASE test1;
 USE test1;

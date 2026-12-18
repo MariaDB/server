@@ -507,6 +507,45 @@ ALTER TABLE `plain` ENABLE KEYS;
 UNLOCK TABLES;
 COMMIT;
 SET AUTOCOMMIT=@OLD_AUTOCOMMIT;
+
+--
+-- Table structure for table `mu`
+--
+
+DROP TABLE IF EXISTS `mu`;
+SET @saved_cs_client     = @@character_set_client;
+SET character_set_client = utf8mb4;
+CREATE TABLE `mu` (
+  `a` int DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+SET character_set_client = @saved_cs_client;
+
+--
+-- Dumping data for table `mu`
+--
+
+SET @OLD_AUTOCOMMIT=@@AUTOCOMMIT, @@AUTOCOMMIT=0;
+LOCK TABLES `mu` WRITE;
+ALTER TABLE `mu` DISABLE KEYS;
+INSERT INTO `mu` VALUES
+(1),
+(2);
+ALTER TABLE `mu` ENABLE KEYS;
+UNLOCK TABLES;
+COMMIT;
+SET AUTOCOMMIT=@OLD_AUTOCOMMIT;
+
+--
+-- Table structure for table `mm`
+--
+
+DROP TABLE IF EXISTS `mm`;
+SET @saved_cs_client     = @@character_set_client;
+SET character_set_client = utf8mb4;
+CREATE TABLE `mm` (
+  `a` int DEFAULT NULL
+) ENGINE=MRG_MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci INSERT_METHOD=LAST UNION=(`mu`);
+SET character_set_client = @saved_cs_client;
 SET TIME_ZONE=@OLD_TIME_ZONE;
 
 SET SQL_MODE=@OLD_SQL_MODE;

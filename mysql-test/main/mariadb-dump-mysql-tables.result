@@ -31,6 +31,8 @@ ix	k,y	YES
 ixf	a	YES	
 ixf	t	YES	
 ixf	p	NO	
+mm	a	YES	
+mu	a	YES	
 ng	id	NO	
 ng	t	YES	
 plain	a	YES	
@@ -163,4 +165,9 @@ cf	CREATE TABLE `cf` (
 SELECT * FROM cap.cf;
 a	b	t
 1	2	x
+# MDEV-43900 mariadb-dump of a MySQL source: the rows of a MERGE table are dumped and restored a second time into its underlying table
+SELECT * FROM cap.mu;
+a
+1
+2
 DROP DATABASE cap;

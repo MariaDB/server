@@ -3278,6 +3278,17 @@ EOF
 
 --source include/test_db_charset_restore.inc
 
+--echo #
+--echo # MDEV-43900 mariadb-dump crashes on a MERGE table with an invisible column
+--echo #
+USE test;
+CREATE TABLE t1 (a INT, b INT INVISIBLE) ENGINE=MyISAM;
+CREATE TABLE t2 (a INT, b INT INVISIBLE) ENGINE=MERGE UNION=(t1);
+--exec $MYSQL_DUMP --compact test t2
+DROP TABLE t2, t1;
+
+--echo # End of 11.8 tests
+
 --echo # MDEV-21376 mysqldump should support wildcards.
 
 CREATE DATABASE test1;
