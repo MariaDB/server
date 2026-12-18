@@ -89,7 +89,9 @@
 #define IGNORE_DATA 0x01 /* don't dump data for this table */
 #define IGNORE_INSERT_DELAYED 0x02 /* table doesn't support INSERT DELAYED */
 #define IGNORE_SEQUENCE_TABLE 0x04 /* catch the SEQUENCE*/
-#define IGNORE_S3_TABLE 0x08
+#define IGNORE_S3_TABLE 0x08 /* --copy-s3-tables: dump as Aria, then ALTER */
+#define IGNORE_DEFINITION 0x10 /* don't dump the CREATE statement */
+#define TABLE_IS_VIEW 0x20 /* object is a VIEW */
 
 /* Chars needed to store LONGLONG, excluding trailing '\0'. */
 #define LONGLONG_LEN 20
@@ -116,7 +118,7 @@ static my_bool  verbose= 0, opt_no_create_info= 0, opt_no_data= 0, opt_no_data_m
                 quick= 1, extended_insert= 1,
                 lock_tables=1,ignore_errors=0,flush_logs=0,flush_privileges=0,
                 opt_drop=1,opt_keywords=0,opt_lock=1,opt_compress=0,
-                opt_copy_s3_tables=0,
+                opt_copy_s3_tables=0, opt_ignore_views=0,
                 opt_delayed=0,create_options=1,opt_quoted=0,opt_databases=0,
                 opt_alldbs=0,opt_create_db=0,opt_lock_all_tables=0,
                 opt_set_charset=0, opt_dump_date=1,
@@ -474,6 +476,8 @@ static struct my_option my_long_options[] =
    "be specified with both database and table names, e.g., "
    "--ignore-table=database.table.",
    0, 0, 0, GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
+  {"ignore-views", 0, "Do not dump views.",
+   &opt_ignore_views, &opt_ignore_views, 0, GET_BOOL, NO_ARG, 0, 0, 0, 0, 0, 0},
   {"include-master-host-port", 0,
    "Adds 'MASTER_HOST=<host>, MASTER_PORT=<port>' to 'CHANGE MASTER TO..' "
    "in dump produced with --dump-slave.", &opt_include_master_host_port,
@@ -3151,8 +3155,13 @@ static int get_table_structure(const char *table, const char *db, char *table_ty
 
   *ignore_flag= check_if_ignore_table(table, table_type);
 
-  if (!opt_copy_s3_tables && *ignore_flag == IGNORE_S3_TABLE)
+  if ((*ignore_flag & (IGNORE_DEFINITION | IGNORE_DATA)) ==
+      (IGNORE_DEFINITION | IGNORE_DATA))
+  {
+    verbose_msg("-- Skipping %s %s\n",
+                (*ignore_flag & TABLE_IS_VIEW) ? "view" : "table", table);
     DBUG_RETURN(-1);
+  }
 
   delayed= opt_delayed;
   if (delayed && (*ignore_flag & IGNORE_INSERT_DELAYED))
@@ -3268,7 +3277,7 @@ static int get_table_structure(const char *table, const char *db, char *table_ty
         write_header(sql_file, db);
       }
 
-      if (strcmp (table_type, "VIEW") == 0)         /* view */
+      if (*ignore_flag & TABLE_IS_VIEW)
         print_comment(sql_file, 0,
                       "\n--\n-- Temporary table structure for view %s\n--\n\n",
                       fix_for_comment(result_table));
@@ -3409,7 +3418,7 @@ static int get_table_structure(const char *table, const char *db, char *table_ty
       if (is_log_table)
         row[1]+= 13; /* strlen("CREATE TABLE ")= 13 */
       create_table_str.str= row[1];
-      if (opt_copy_s3_tables && (*ignore_flag & IGNORE_S3_TABLE) &&
+      if ((*ignore_flag & IGNORE_S3_TABLE) &&
           (s3_engine_ptr= strstr(row[1], s3_engine_token)))
       {
         init_dynamic_string_checked(&create_table_str, "", 1024, 1024);
@@ -3986,16 +3995,8 @@ static void dump_table(const char *table, const char *db, const uchar *hash_key,
   /*
     The "table" could be a view.  If so, we don't do anything here.
   */
-  if (strcmp(table_type, "VIEW") == 0)
+  if (ignore_flag & TABLE_IS_VIEW)
     DBUG_VOID_RETURN;
-
-  if (!opt_copy_s3_tables && (ignore_flag & IGNORE_S3_TABLE))
-  {
-    verbose_msg("-- Skipping dump data for table '%s', "
-                " this is S3 table and --copy-s3-tables=0\n",
-                table);
-    DBUG_VOID_RETURN;
-  }
 
   /* Check --no-data flag */
   if (opt_no_data || (hash_key && ignore_table_data(hash_key, len)))
@@ -4477,7 +4478,7 @@ static void dump_table(const char *table, const char *db, const uchar *hash_key,
         fputs("\t</table_data>\n", md_result_file);
     else if (extended_insert && row_break)
       fputs(";\n", md_result_file);             /* If not empty table */
-    if (!opt_xml && opt_copy_s3_tables && (ignore_flag & IGNORE_S3_TABLE))
+    if (!opt_xml && (ignore_flag & IGNORE_S3_TABLE))
     {
       DYNAMIC_STRING alter_string;
       init_dynamic_string_checked(&alter_string, "ALTER TABLE ", 1024, 1024);
@@ -4567,14 +4568,16 @@ static char *getTableName(int reset, int want_sequences)
         return(NULL);
     }
   }
-  if ((row= mysql_fetch_row(get_table_name_result)))
+  while ((row= mysql_fetch_row(get_table_name_result)))
   {
-    if (want_sequences != DUMP_TABLE_ALL)
-      while (row && MY_TEST(strcmp(row[1], "SEQUENCE")) == want_sequences)
-        row= mysql_fetch_row(get_table_name_result);
-
-    if (row)
-      return((char*) row[0]);
+    if (want_sequences != DUMP_TABLE_ALL &&
+        MY_TEST(strcmp(row[1], "SEQUENCE")) == want_sequences)
+      continue;
+    /* mysql_list_tables() has no table type column */
+    if (opt_ignore_views && mysql_num_fields(get_table_name_result) > 1 &&
+        !strcmp(row[1], "VIEW"))
+      continue;
+    return((char*) row[0]);
   }
   if (reset)
     mysql_data_seek(get_table_name_result,0);      /* We want to read again */
@@ -5944,6 +5947,12 @@ static int dump_selected_tables(char *db, char **table_names, int tables)
     if ((*pos= get_actual_table_name(*table_names, lower_case_table_names,
                                      &glob_root)))
     {
+      if (opt_ignore_views &&
+          (check_if_ignore_table(*pos, table_type) & TABLE_IS_VIEW))
+      {
+        verbose_msg("-- Skipping view %s\n", *pos);
+        continue;
+      }
       /* Add found table name to lock_tables_query */
       if (lock_tables)
       {
@@ -5966,7 +5975,7 @@ static int dump_selected_tables(char *db, char **table_names, int tables)
   end= pos;
 
   /* Can't LOCK TABLES in I_S / P_S, so don't try. */
-  if (lock_tables && !is_IS_or_PS(db))
+  if (lock_tables && end != dump_tables && !is_IS_or_PS(db))
   {
     if (mysql_real_query(mysql, lock_tables_query.str,
                          (ulong)lock_tables_query.length-1))
@@ -6581,6 +6590,7 @@ char check_if_ignore_table(const char *table_name, char *table_type)
   MYSQL_ROW row;
   DBUG_ENTER("check_if_ignore_table");
 
+  table_type[0]= 0;
   /* Check memory for quote_for_like() */
   DBUG_ASSERT(2*sizeof(table_name) < sizeof(show_name_buff));
   my_snprintf(buff, sizeof(buff),
@@ -6605,7 +6615,12 @@ char check_if_ignore_table(const char *table_name, char *table_type)
     DBUG_RETURN(result);                         /* assume table is ok */
   }
   if (!(row[0]))
+  {
     strmake(table_type, "VIEW", NAME_LEN-1);
+    result|= TABLE_IS_VIEW;
+    if (opt_ignore_views)
+      result|= IGNORE_DEFINITION | IGNORE_DATA;
+  }
   else
   {
     /*
@@ -6622,13 +6637,14 @@ char check_if_ignore_table(const char *table_name, char *table_type)
           strcmp(table_type,"ARCHIVE") &&
           strcmp(table_type,"HEAP") &&
           strcmp(table_type,"MEMORY"))
-        result= IGNORE_INSERT_DELAYED;
+        result|= IGNORE_INSERT_DELAYED;
     }
     if (!strcmp(row[1],"SEQUENCE"))
       result|= IGNORE_SEQUENCE_TABLE;
 
     if (!strcmp(table_type, "S3"))
-       result|= IGNORE_S3_TABLE;
+      result|= opt_copy_s3_tables ? IGNORE_S3_TABLE
+                                  : IGNORE_DEFINITION | IGNORE_DATA;
 
     /*
       If these two types, we do want to skip dumping the table
@@ -6637,7 +6653,7 @@ char check_if_ignore_table(const char *table_name, char *table_type)
     {
       const char *found= strstr(" " MED_ENGINES ",", table_type);
       if (found && found[-1] == ' ' && found[strlen(table_type)] == ',')
-        result= IGNORE_DATA;
+        result|= IGNORE_DATA;
     }
   }
   mysql_free_result(res);
