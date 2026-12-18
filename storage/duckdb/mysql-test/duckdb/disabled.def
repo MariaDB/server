@@ -14,7 +14,7 @@ duckdb_bit_string : hex/binary literal comparison broken in pushdown
 duckdb_fix_sql : oct() not in DuckDB
 duckdb_json : json_contains() not in DuckDB
 duckdb_kill : DEBUG sync points not implemented, timeout
-duckdb_numeric_func : ACOS domain error in DuckDB
+duckdb_numeric_func : result recorded on MySQL, CEIL/FLOOR/ROUND of a large DOUBLE differ in DuckDB
 duckdb_refuse_xa : XA PREPARED state handling
 duckdb_sql_mode : strict GROUP BY in DuckDB
 duckdb_time_func_unsupported : unsupported time functions
