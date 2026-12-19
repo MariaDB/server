@@ -492,7 +492,7 @@ protected:
   void invalidate_locked_for_write(THD *thd, TABLE_LIST *tables_used);
   void invalidate(THD *thd, TABLE *table);
   void invalidate(THD *thd, const char *key, size_t key_length,
-		  my_bool using_transactions);
+		  my_bool using_transactions, TABLE_SHARE *share= NULL);
 
   /* Remove all queries that uses any of the tables in following database */
   void invalidate(THD *thd, const LEX_CSTRING &db);
