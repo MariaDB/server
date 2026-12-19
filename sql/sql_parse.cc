@@ -4260,6 +4260,11 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
     if (check_global_access(thd, PRIV_STMT_SHOW_BINLOG_STATUS))
       goto error;
     res = show_binlog_info(thd);
+    DBUG_EXECUTE_IF("wait_after_sbs", {
+      DBUG_SET("-d,wait_after_sbs");
+      DBUG_ASSERT(!debug_sync_set_action(thd,
+        STRING_WITH_LEN("now SIGNAL after_sbs WAIT_FOR sbs_continue")));
+    });
     break;
   }
 
