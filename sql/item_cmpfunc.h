@@ -590,6 +590,7 @@ public:
     Item_func::print_op(str, query_type);
   }
   enum precedence precedence() const override { return CMP_PRECEDENCE; }
+  table_map not_null_tables() const override;
   Item *neg_transformer(THD *thd) override;
   virtual Item *negated_item(THD *thd);
   Item *propagate_equal_fields(THD *thd, const Context &ctx, COND_EQUAL *cond)

@@ -2665,4 +2665,50 @@ select hex(max(c)) as h, max(c) as m from t1
   having insert(m, 1, 0, cast('x' as binary)) <> '' and char_length(m) = 1;
 drop table t1;
 
+--echo #
+--echo # MDEV-40863 CHAR() on inner table of LEFT JOIN wrongly converts outer join to inner join
+--echo #
+
+--disable_view_protocol
+CREATE TABLE t1 (a INT, b INT);
+INSERT INTO t1 VALUES (1,1),(2,3);
+
+--echo # Not NULL for a NULL argument, the LEFT JOIN must stay
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE CHAR(t2.b) IS NOT NULL;
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE CHAR(t2.b USING utf8mb4) IS NOT NULL;
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE MAKE_SET(1, t2.b) IS NOT NULL;
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE ELT(2, t2.b, 'x') IS NOT NULL;
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE PASSWORD(t2.b) IS NOT NULL;
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE BENCHMARK(1, t2.b) IS NOT NULL;
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE RAND(t2.b) IS NOT NULL;
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE JSON_ARRAY_APPEND('[1]', '$', t2.b) IS NOT NULL;
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE JSON_ARRAY_INSERT('[1]', '$[0]', t2.b) IS NOT NULL;
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE JSON_SET('{}', '$.a', t2.b) IS NOT NULL;
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE JSON_INSERT('{}', '$.a', t2.b) IS NOT NULL;
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE JSON_REPLACE('{"a":1}', '$.a', t2.b) IS NOT NULL;
+SET sql_mode=ORACLE;
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE (t2.b || 'x') IS NOT NULL;
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE CONCAT(t2.b, 'x') IS NOT NULL;
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE REPLACE('abc', t2.b, 'z') IS NOT NULL;
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE REGEXP_REPLACE('a', 'a', t2.b) IS NOT NULL;
+SET sql_mode=DEFAULT;
+
+--echo # NULL for a NULL argument, the LEFT JOIN is still converted
+EXPLAIN EXTENDED SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE CHR(t2.b) IS NOT NULL;
+EXPLAIN EXTENDED SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE MAKE_SET(t2.b, 'x') IS NOT NULL;
+EXPLAIN EXTENDED SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE ELT(t2.b, 'x') IS NOT NULL;
+EXPLAIN EXTENDED SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE BENCHMARK(t2.b, 1) IS NOT NULL;
+EXPLAIN EXTENDED SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE OLD_PASSWORD(t2.b) IS NOT NULL;
+SET old_passwords=1;
+EXPLAIN EXTENDED SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE PASSWORD(t2.b) IS NOT NULL;
+SET old_passwords=DEFAULT;
+EXPLAIN EXTENDED SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE JSON_SET(t2.b, '$', 1) IS NOT NULL;
+SET sql_mode=ORACLE;
+EXPLAIN EXTENDED SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE REPLACE(t2.b, 'a', 'z') IS NOT NULL;
+EXPLAIN EXTENDED SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE REGEXP_REPLACE('a', t2.b, 'z') IS NOT NULL;
+SET sql_mode=DEFAULT;
+
+DROP TABLE t1;
+--enable_view_protocol
+
 --echo # End of 10.11 tests

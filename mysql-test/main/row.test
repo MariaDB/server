@@ -337,3 +337,34 @@ DROP TABLE t1;
 --echo #
 --echo # End of 10.5 tests
 --echo #
+
+--echo #
+--echo # MDEV-40863 CHAR() on inner table of LEFT JOIN wrongly converts outer join to inner join
+--echo #
+
+--disable_view_protocol
+CREATE TABLE t1 (a INT, b INT);
+INSERT INTO t1 VALUES (1,1),(2,3);
+
+--echo # A NULL after the first element does not make the result NULL
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE (t1.a, t2.b) < (5, 0);
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE (t1.a, t2.b) <= (5, 0);
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE (t1.a, t2.b) > (0, 9);
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE (t1.a, t2.b) >= (0, 9);
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE (t1.a, t2.b) <> (5, 0);
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE (t1.a, t2.b) NOT IN ((5, 0), (6, 0));
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE NOT ((t1.a, t2.b) = (5, 0));
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE (t1.a, t2.b) < (SELECT 5, 0);
+SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE ((t1.a, t2.b), 1) < ((5, 0), 1);
+
+--echo # NULL for a NULL argument, the LEFT JOIN is still converted
+EXPLAIN EXTENDED SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE (t2.b, t1.a) < (5, 0);
+EXPLAIN EXTENDED SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE (t1.a, t2.b) = (2, 3);
+EXPLAIN EXTENDED SELECT COUNT(*) FROM t1 LEFT JOIN t1 t2 ON t1.a = t2.b WHERE (t1.a, t2.b) IN ((2, 3), (1, 1));
+
+DROP TABLE t1;
+--enable_view_protocol
+
+--echo #
+--echo # End of 10.11 tests
+--echo #
