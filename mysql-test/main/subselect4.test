@@ -2734,4 +2734,74 @@ SHOW CREATE TABLE t1;
 DROP TABLE t0, t1;
 
 
+--echo #
+--echo # MDEV-30472: Unresolvable column reference in ORDER BY clause of union ignored
+--echo #
+
+CREATE TABLE t1 (a INT, b INT);
+INSERT INTO t1 VALUES (3,8), (7,2), (1,4), (5,9);
+CREATE TABLE t2 (a INT, b INT);
+INSERT INTO t2 VALUES (9,1), (7,3), (2,6);
+CREATE TABLE t3 (c INT, d INT);
+INSERT INTO t3 VALUES (7,8), (1,2), (3,8), (9,1);
+
+--error ER_BAD_FIELD_ERROR
+SELECT * FROM t3 AS t
+  WHERE (t.c,t.d) IN (
+    SELECT a,b FROM t1 WHERE t1.a > 3
+    UNION
+    SELECT a,b FROM t2 WHERE t2.b < 6
+    ORDER BY (a - b/x)
+  );
+
+--error ER_BAD_FIELD_ERROR
+SELECT * FROM t3 AS t
+  WHERE (t.c,t.d) IN (
+    SELECT a,b FROM t1 WHERE t1.a > 3
+    UNION ALL
+    SELECT a,b FROM t2 WHERE t2.b < 6
+    ORDER BY (a - b/x)
+  );
+
+--error ER_BAD_FIELD_ERROR
+SELECT * FROM t3 AS t
+  WHERE EXISTS (
+    SELECT a,b FROM t1 WHERE t1.a > 3
+    UNION
+    SELECT a,b FROM t2 WHERE t2.b < 6
+    ORDER BY (a - b/x)
+  );
+
+--error ER_BAD_FIELD_ERROR
+SELECT * FROM t3 AS t
+  WHERE (t.c,t.d) IN (
+    SELECT a,b FROM t1
+    UNION
+    SELECT a,b FROM t2
+    ORDER BY 3
+  );
+
+SELECT * FROM t3 AS t
+  WHERE (t.c,t.d) IN (
+    SELECT a,b FROM t1 WHERE t1.a > 3
+    UNION
+    SELECT a,b FROM t2 WHERE t2.b < 6
+    ORDER BY (a - b)
+  );
+
+PREPARE stmt FROM "
+  SELECT * FROM t3 AS t
+    WHERE (t.c,t.d) IN (
+      SELECT a,b FROM t1 WHERE t1.a > 3
+      UNION
+      SELECT a,b FROM t2 WHERE t2.b < 6
+      ORDER BY 1
+    )
+";
+EXECUTE stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+DROP TABLE t1, t2, t3;
+
 --echo # End of 10.11 tests
