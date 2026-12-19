@@ -204,4 +204,26 @@ SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Point","coordinates":[]}',4)) as a
 SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Point","coordinates":[1]}',4)) as a;
 SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"LineString","coordinates":[[1,2],[]]}')) as a;
 
+--echo #
+--echo # MDEV-42668 ST_GeomFromGeoJSON returns a non-NULL value for input that is not JSON
+--echo #
+SELECT ST_GEOMFROMGEOJSON('x') IS NULL AS a, HEX(ST_GEOMFROMGEOJSON('x')) AS b;
+SELECT ST_GEOMFROMGEOJSON('') IS NULL AS a;
+SELECT ST_GEOMFROMGEOJSON('  ') IS NULL AS a;
+SELECT ST_GEOMFROMGEOJSON('x', 1) IS NULL AS a;
+SELECT ST_GEOMFROMGEOJSON('x', 2, 4326) IS NULL AS a;
+--echo # Controls: malformed JSON and a JSON scalar were NULL already
+SELECT ST_GEOMFROMGEOJSON('{') IS NULL AS a;
+SELECT ST_GEOMFROMGEOJSON('"abc"') IS NULL AS a;
+--echo # A bad row between valid rows must not affect them
+CREATE TABLE t1 (id INT, j TEXT);
+INSERT INTO t1 VALUES
+  (1, '{"type":"Point","coordinates":[1,2]}'),
+  (2, 'x'),
+  (3, '{"type":"Point","coordinates":[3,4]}'),
+  (4, '');
+SELECT id, ST_ASTEXT(ST_GEOMFROMGEOJSON(j)) AS g,
+       ST_GEOMFROMGEOJSON(j) IS NULL AS n FROM t1 ORDER BY id;
+DROP TABLE t1;
+
 --echo # End of 10.11 tests
