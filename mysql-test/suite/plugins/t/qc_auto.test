@@ -1,10 +1,18 @@
 --source include/have_query_cache.inc
+--source include/have_debug.inc
 --source include/have_debug_sync.inc
 --source include/not_embedded.inc
 --source include/no_protocol.inc
 
+if (`select count(*) = 0 from information_schema.plugins where plugin_name = 'query_cache_info' and plugin_status='active'`)
+{
+  --skip QUERY_CACHE_INFO plugin is not active
+}
+
 --echo #
---echo # Queries that another thread is storing
+--echo # The automatic per-table caching decision. qc_fast sets the
+--echo # execution time of a stored query to 0, so that its caching
+--echo # saves nothing.
 --echo #
 
 --disable_ps2_protocol
@@ -12,12 +20,76 @@
 --disable_view_protocol
 set @save_query_cache_size= @@global.query_cache_size;
 set @save_query_cache_type= @@global.query_cache_type;
+set @save_debug_dbug= @@debug_dbug;
 set global query_cache_size= 1024*1024;
 set global query_cache_type= ON;
 set query_cache_type= ON;
 
+create table t1 (a int) engine=MyISAM;
+create table t2 (a int) engine=MyISAM;
 create table t3 (a int) engine=MyISAM;
+insert t1 values (1),(2);
+insert t2 values (1),(2);
 insert t3 values (1),(2);
+
+--echo # a table is cached for its first 10 queries, then not, if
+--echo # caching saves nothing
+set debug_dbug='+d,qc_fast';
+--disable_query_log
+--disable_result_log
+let $i= 10;
+while ($i)
+{
+  eval select a from t1 where a < $i;
+  update t1 set a= a + 1;
+  dec $i;
+}
+--enable_result_log
+--enable_query_log
+select a from t1 where a > 100;
+select statement_text from information_schema.query_cache_info;
+--echo # unless SQL_CACHE
+select sql_cache a from t1 where a > 100;
+select statement_text from information_schema.query_cache_info;
+update t1 set a= a + 1;
+
+--echo # a join with a table that isn't worth caching isn't cached
+select * from t2 where a > 100;
+select * from t1, t2 where t1.a > 100;
+--sorted_result
+select statement_text from information_schema.query_cache_info;
+
+--echo # invalidation charges only the changed table: t2 with 9 queries
+--echo # that saved nothing stays on after a join invalidated by t1
+update t2 set a= a + 1;
+--disable_query_log
+--disable_result_log
+let $i= 8;
+while ($i)
+{
+  eval select a from t2 where a < $i;
+  update t2 set a= a + 1;
+  dec $i;
+}
+--enable_result_log
+--enable_query_log
+select sql_cache * from t1, t2 where t1.a > 100;
+update t1 set a= a + 1;
+select * from t2 where a > 100;
+select statement_text from information_schema.query_cache_info;
+--echo # and the tenth query switches it off
+update t2 set a= a + 1;
+select * from t2 where a > 100;
+select statement_text from information_schema.query_cache_info;
+
+--echo # the statistics live in the table share, a new share starts anew
+select * from t2 where a > 100;
+select statement_text from information_schema.query_cache_info;
+flush tables;
+select * from t2 where a > 100;
+select statement_text from information_schema.query_cache_info;
+update t2 set a= a + 1;
+set debug_dbug= @save_debug_dbug;
 
 --echo # a query that another thread is storing is neither a hit nor
 --echo # stored, it skips the query cache before the lock and isn't counted
@@ -118,7 +190,7 @@ disconnect con2;
 connection default;
 set debug_sync='RESET';
 
-drop table t3;
+drop table t1, t2, t3;
 set global query_cache_size= @save_query_cache_size;
 set global query_cache_type= @save_query_cache_type;
 --enable_view_protocol

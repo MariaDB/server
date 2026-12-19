@@ -7972,7 +7972,8 @@ void mysql_parse(THD *thd, char *rawbuf, uint length,
   lex_start(thd);
   thd->reset_for_next_command();
 
-  if (query_cache_send_result_to_client(thd, rawbuf, length) <= 0)
+  if (query_cache_send_result_to_client(thd, rawbuf, length,
+                                        thd->start_utime) <= 0)
   {
     LEX *lex= thd->lex;
 

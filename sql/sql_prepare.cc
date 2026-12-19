@@ -5600,10 +5600,14 @@ bool Prepared_statement::execute(String *expanded_query, bool open_cursor,
     /*
       Try to find it in the query cache, if not, execute it.
       Note that multi-statements cannot exist here (they are not supported in
-      prepared statements).
+      prepared statements). In a stored procedure start_utime is the start
+      of the CALL, not of this statement.
     */
     if (query_cache_send_result_to_client(thd, thd->query(),
-                                          thd->query_length()) <= 0)
+                                          thd->query_length(),
+                                          thd->spcont ?
+                                          microsecond_interval_timer() :
+                                          thd->start_utime) <= 0)
     {
       MYSQL_QUERY_EXEC_START(thd->query(), thd->thread_id, thd->get_db(),
                              &thd->security_ctx->priv_user[0],

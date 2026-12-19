@@ -20,6 +20,7 @@
 #include "hash.h"
 #include "my_base.h"                            /* ha_rows */
 #include <lf.h>
+#include "my_atomic_wrapper.h"
 
 class MY_LOCALE;
 struct TABLE_LIST;
@@ -161,6 +162,9 @@ struct Query_cache_query
   unsigned int last_pkt_nr;
   uint8 ready;
   ulonglong hit_count;
+  ulonglong exec_time;                  // usec, set when the result is ready
+  ulonglong store_time;                 // usec, of store_query()
+  Atomic_relaxed<ulonglong> hit_time_sum; // usec, of all hits
 
   Query_cache_query() = default;                      /* Remove gcc warning */
   inline void init_n_lock();
@@ -214,6 +218,12 @@ struct Query_cache_table
     If table included in the table hash to be found by other queries
   */
   my_bool hashed;
+  /**
+    Time saved by the removed cached queries of this table (usec, can
+    be negative) and their number, not yet added to TABLE_SHARE::qc_add()
+  */
+  int64 saved;
+  uint32 queries;
 
   inline char *db()			     { return (char *) data(); }
   inline char *table()			     { return tbl; }
@@ -305,7 +315,13 @@ public:
   /* statistics */
   size_t free_memory, queries_in_cache, hits, inserts, refused,
     free_memory_blocks, total_blocks, lowmem_prunes;
-
+  /*
+    Moving average of the time of a cache hit, μs, each hit moves it
+    1/HIT_TIME_WINDOW of the way. Updated without the lock, a lost update
+    doesn't matter.
+  */
+  static constexpr double HIT_TIME_WINDOW= 16;
+  Atomic_relaxed<double> hit_time;
 
 private:
 #ifndef DBUG_OFF
@@ -319,7 +335,9 @@ private:
   Cache_staus m_cache_status;
 
   void free_query_internal(Query_cache_block *point);
-  void invalidate_table_internal(uchar *key, size_t key_length);
+  void invalidate_table_internal(uchar *key, size_t key_length,
+                                 int64 *saved, uint32 *queries);
+  int64 saved_time(Query_cache_query *query);
   LF_PINS *filter_pins(THD *thd);
   bool filter_add(THD *thd, uint64 hash);
   void filter_remove(uint64 hash, bool ready);
@@ -390,9 +408,10 @@ protected:
   void invalidate_table(THD *thd, TABLE_LIST *table);
   void invalidate_table(THD *thd, TABLE *table);
   void invalidate_table(THD *thd, uchar *key, size_t  key_length,
-                        TABLE_SHARE *share= NULL);
+                        TABLE_SHARE *share= NULL, bool fk_cascade= false);
   void invalidate_table(THD *thd, Query_cache_block *table_block);
-  void invalidate_query_block_list(Query_cache_block_table *list_root);
+  void invalidate_query_block_list(Query_cache_block_table *list_root,
+                                   int64 *saved, uint32 *queries);
 
   TABLE_COUNTER_TYPE
     register_tables_from_list(THD *thd, TABLE_LIST *tables_used,
@@ -488,7 +507,8 @@ protected:
     Check if the query is in the cache and if this is true send the
     data to client.
   */
-  int send_result_to_client(THD *thd, char *query, uint query_length);
+  int send_result_to_client(THD *thd, char *query, uint query_length,
+                            ulonglong start_utime);
 
   /* Remove all queries that uses any of the listed following tables */
   void invalidate(THD *thd, TABLE_LIST *tables_used);
@@ -593,8 +613,8 @@ struct Query_cache_query_flags
 #define query_cache_set_min_res_unit(A) query_cache.set_min_res_unit(A)
 #define query_cache_invalidate2(A, B) query_cache.invalidate(A, B)
 #define query_cache_invalidate1(A, B) query_cache.invalidate(A, B)
-#define query_cache_send_result_to_client(A, B, C) \
-  query_cache.send_result_to_client(A, B, C)
+#define query_cache_send_result_to_client(A, B, C, D) \
+  query_cache.send_result_to_client(A, B, C, D)
 #define query_cache_invalidate_by_MyISAM_filename_ref \
   &query_cache_invalidate_by_MyISAM_filename
 #define query_cache_invalidate_locked_for_write(A, B) \

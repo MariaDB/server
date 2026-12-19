@@ -619,6 +619,13 @@ struct Query_cache_tls
     functions and methods to maintain proper locking.
   */
   Query_cache_block *first_query_block;
+  /*
+    start of the statement, passed to send_result_to_client(). Every
+    statement that can be stored is looked up first
+  */
+  ulonglong utime_lookup;
+  /* time when store_query() has registered the query being stored */
+  ulonglong utime_after_store;
   void set_first_query_block(Query_cache_block *first_query_block_arg)
   {
     first_query_block= first_query_block_arg;

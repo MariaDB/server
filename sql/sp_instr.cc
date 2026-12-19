@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2002, 2016, Oracle and/or its affiliates.
-   Copyright (c) 2011, 2024, MariaDB
+   Copyright (c) 2011, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -1218,7 +1218,8 @@ sp_instr_stmt::execute(THD *thd, uint *nextp)
     general_log_write(thd, COM_QUERY, thd->query(), thd->query_length());
 
     if (query_cache_send_result_to_client(thd, thd->query(),
-                                          thd->query_length()) <= 0)
+                                          thd->query_length(),
+                                          microsecond_interval_timer()) <= 0)
     {
       thd->reset_slow_query_state(&backup_state);
       res= m_lex_keeper.validate_lex_and_exec_core(thd, nextp, false, this);

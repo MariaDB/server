@@ -963,7 +963,9 @@ inline void Query_cache_query::unlock_reading()
 void Query_cache_query::init_n_lock()
 {
   DBUG_ENTER("Query_cache_query::init_n_lock");
-  res=0; wri = 0; len = 0; ready= 0; hit_count = 0;
+  res=0; wri = 0; len = 0; ready= 0; hit_count = 0; exec_time= 0;
+  hit_time_sum= 0;
+  store_time= 0;
   mysql_rwlock_init(key_rwlock_query_cache_query_lock, &lock);
   lock_writing();
   DBUG_PRINT("qcache", ("inited & locked query for block %p",
@@ -1340,6 +1342,19 @@ void Query_cache::end_of_result(THD *thd)
                      emb_count_querycache_size(thd), 0);
 #endif
 
+  /*
+    execution time minus the caching overhead. Caching takes the query
+    cache lock twice, in store_query() and here, so the overhead is
+    estimated as twice the time of store_query()
+  */
+  ulonglong exec_time= thd->utime_after_query - query_cache_tls->utime_lookup;
+  ulonglong store_time= 0;
+  if (query_cache_tls->utime_after_store > thd->utime_after_lock)
+  {
+    store_time= query_cache_tls->utime_after_store - thd->utime_after_lock;
+    exec_time= exec_time > 2 * store_time ? exec_time - 2 * store_time : 0;
+  }
+  DBUG_EXECUTE_IF("qc_fast", exec_time= 0; store_time= 0;);
   if (try_lock(thd, Query_cache::WAIT))
   {
     if (is_disabled())
@@ -1384,6 +1399,8 @@ void Query_cache::end_of_result(THD *thd)
       query_cache.split_block(last_result_block,len);
 
     header->found_rows(limit_found_rows);
+    header->exec_time= exec_time;
+    header->store_time= store_time;
     header->set_results_ready(); // signal for plugin
     filter_ready(thd, query_block_hash(query_block));
     header->result()->type= Query_cache_block::RESULT;
@@ -1431,7 +1448,7 @@ Query_cache::Query_cache(size_t query_cache_limit_arg,
   :query_cache_size(0),
    query_cache_limit(query_cache_limit_arg),
    queries_in_cache(0), hits(0), inserts(0), refused(0),
-   total_blocks(0), lowmem_prunes(0),
+   total_blocks(0), lowmem_prunes(0), hit_time(0),
    m_cache_status(OK),
    min_allocation_unit(ALIGN_SIZE(min_allocation_unit_arg)),
    min_result_data_size(ALIGN_SIZE(min_result_data_size_arg)),
@@ -1746,6 +1763,7 @@ void Query_cache::store_query(THD *thd, TABLE_LIST *tables_used)
 	header->writer(&thd->query_cache_tls);
 
         unlock();
+        thd->query_cache_tls.utime_after_store= microsecond_interval_timer();
 
         DEBUG_SYNC(thd, "wait_in_query_cache_store_query");
 
@@ -1871,6 +1889,7 @@ size_t build_normalized_name(char *buff, size_t bufflen,
   @param thd Pointer to the thread handler
   @param org_sql A pointer to the sql statement *
   @param query_length Length of the statement in characters
+  @param start_utime when the statement started
 
   @return status code
   @retval 0  Query was not cached.
@@ -1884,7 +1903,8 @@ size_t build_normalized_name(char *buff, size_t bufflen,
 */
 
 int
-Query_cache::send_result_to_client(THD *thd, char *org_sql, uint query_length)
+Query_cache::send_result_to_client(THD *thd, char *org_sql, uint query_length,
+                                   ulonglong start_utime)
 {
   ulonglong engine_data;
   Query_cache_query *query;
@@ -1909,6 +1929,8 @@ Query_cache::send_result_to_client(THD *thd, char *org_sql, uint query_length)
   if (is_disabled() || thd->locked_tables_mode ||
       thd->variables.query_cache_type == 0)
     goto err;
+
+  thd->query_cache_tls.utime_lookup= start_utime;
 
   /*
     The following can only happen for prepared statements that was found
@@ -2323,8 +2345,11 @@ lookup:
                      ("Handler require invalidation queries of %.*s %llu-%llu",
                       (int)qcache_se_key_len, qcache_se_key_name,
                       engine_data, table->engine_data()));
+          int64 lost_saved= 0;
+          uint32 lost_queries= 0;
           invalidate_table_internal((uchar *) table->db(),
-                                    table->key_length());
+                                    table->key_length(),
+                                    &lost_saved, &lost_queries);
         }
         else
         {
@@ -2401,7 +2426,17 @@ lookup:
   (void) trans_commit_stmt(thd);
   thd->get_stmt_da()->disable_status();
 
+  {
+    ulonglong time= microsecond_interval_timer() -
+                    thd->query_cache_tls.utime_lookup;
+    /* the read lock keeps the query from being freed */
+    query->hit_time_sum+= time;
+    double avg= hit_time;
+    hit_time= avg + ((double) time - avg) / HIT_TIME_WINDOW;
+  }
+
   BLOCK_UNLOCK_RD(query_block);
+
   MYSQL_QUERY_CACHE_HIT(thd->query(), thd->limit_found_rows);
   DBUG_RETURN(1);				// Result sent to client
 
@@ -2451,7 +2486,9 @@ void Query_cache::invalidate(THD *thd, CHANGED_TABLE_LIST *tables_used)
   for (; tables_used; tables_used= tables_used->next)
   {
     THD_STAGE_INFO(thd, stage_invalidating_query_cache_entries_table_list);
-    invalidate_table(thd, (uchar*) tables_used->key, tables_used->key_length);
+    /* only tables changed by deferred foreign key cascades are here */
+    invalidate_table(thd, (uchar*) tables_used->key, tables_used->key_length,
+                     NULL, true);
     DBUG_PRINT("qcache", ("db: %s  table: %s", tables_used->key,
                           tables_used->key+
                           strlen(tables_used->key)+1));
@@ -2524,7 +2561,7 @@ void Query_cache::invalidate(THD *thd, const char *key, size_t  key_length,
       thd->add_changed_table(key, key_length);
   }
   else
-    invalidate_table(thd, (uchar*)key, key_length, share);
+    invalidate_table(thd, (uchar*)key, key_length, share, !share);
 
   DBUG_VOID_RETURN;
 }
@@ -2563,7 +2600,9 @@ void Query_cache::invalidate(THD *thd, const LEX_CSTRING &db)
           if (strcmp(table->db(), db.str) == 0)
           {
             Query_cache_block_table *list_root= table_block->table(0);
-            invalidate_query_block_list(list_root);
+            int64 lost_saved= 0;
+            uint32 lost_queries= 0;
+            invalidate_query_block_list(list_root, &lost_saved, &lost_queries);
           }
 
           table_block= next;
@@ -3112,12 +3151,47 @@ my_bool Query_cache::free_old_query()
 
     if (query_block != 0)
     {
+      int64 saved= saved_time(query_block->query());
+      Query_cache_block_table *block_table= query_block->table(0);
+      Query_cache_block_table *block_table_end=
+        block_table + query_block->n_tables;
+      for (; block_table != block_table_end; block_table++)
+      {
+        block_table->parent->saved+= saved;
+        block_table->parent->queries++;
+      }
       free_query(query_block);
       lowmem_prunes++;
       DBUG_RETURN(0);
     }
   }
   DBUG_RETURN(1);				// Nothing to remove
+}
+
+
+/**
+  Time saved by caching a query, μs, negative if caching cost more.
+
+  S is the execution time without the caching overhead (exec_time),
+  the storing execution takes two query cache locks L more, the query
+  has n hits with the times C_i and is invalidated at the cost I.
+
+    cached:      S + 2L + ΣC_i + I
+    not cached:  (n+1)·S
+
+  so caching saves n·S - ΣC_i - 2L - I. store_query() and a hit are
+  mostly one query cache lock, so L and I are estimated as the larger
+  of the store_query() time T and the average hit time C: a hit also
+  waits for the lock, but without hits there is no C.
+
+    saved = Σ(S - C_i) - 3·max(T, C)
+*/
+
+int64 Query_cache::saved_time(Query_cache_query *query)
+{
+  int64 lock_time= MY_MAX((int64) query->store_time, (int64) hit_time);
+  return ((int64) (query->hits() * query->exec_time - query->hit_time_sum) -
+          3 * lock_time);
 }
 
 
@@ -3512,17 +3586,26 @@ void Query_cache::invalidate_table(THD *thd, TABLE *table)
 }
 
 /**
-  Invalidate a table by name
+  Invalidate a table by name, add its removed queries to its statistics
 
-  @param share  the share of the table if it is open
+  @param share       the share of the table if it is open
+  @param fk_cascade  the table is not open and was changed by a foreign key
+                     cascade, the share is looked up in the table
+                     definition cache. It is not loaded if it is not
+                     there, the statistics are lost then.
+
+  If neither is set, the statistics are lost. Such invalidations are
+  DDL (TABLE_SHARE is dropped anyway) or MERGE children.
 
   Without the share the query cache is always locked, with it - only
   if the table has cached queries.
 */
 
 void Query_cache::invalidate_table(THD *thd, uchar * key, size_t key_length,
-                                   TABLE_SHARE *share)
+                                   TABLE_SHARE *share, bool fk_cascade)
 {
+  int64 saved= 0;
+  uint32 queries= 0;
   DEBUG_SYNC(thd, "wait_in_query_cache_invalidate1");
 
   if (share && !share->qc_needs_invalidation())
@@ -3537,11 +3620,56 @@ void Query_cache::invalidate_table(THD *thd, uchar * key, size_t key_length,
   DEBUG_SYNC(thd, "wait_in_query_cache_invalidate2");
 
   if (query_cache_size > 0)
-    invalidate_table_internal(key, key_length);
+    invalidate_table_internal(key, key_length, &saved, &queries);
   if (share)
     share->qc_has_queries= false;
 
   unlock();
+
+  if (!queries)
+    return;
+  if (share)
+    share->qc_add(saved, queries);
+  else if (fk_cascade)
+  {
+    const char *db= (const char *) key;
+    TDC_element *element= tdc_lock_share(thd, db, db + strlen(db) + 1);
+    if (element && element != MY_ERRPTR)
+    {
+      element->share->qc_add(saved, queries);
+      tdc_unlock_share(element);
+    }
+  }
+}
+
+
+/**
+  Add removed cached queries to the statistics of a table.
+
+  Both are halved when the number of queries exceeds the limit,
+  so that older queries weigh less.
+*/
+
+void TABLE_SHARE::qc_add(int64 saved, uint32 queries)
+{
+  static const uint64 limit= 1000;
+  uint64 v= qc_stats, n, q;
+  int64 s;
+  for (;;)
+  {
+    s= (int32) (v & 0xffffffff) + saved;
+    q= (v >> 32) + queries;
+    while (q > limit || s > INT_MAX32 || s < INT_MIN32)
+    {
+      s/= 2;
+      q/= 2;
+    }
+    n= (uint32) s | q << 32;
+    if (qc_stats.compare_exchange_weak(v, n))
+      break;
+  }
+  DBUG_PRINT("qcache", ("%s.%s saved: %lld queries: %llu", db.str,
+                        table_name.str, s, q));
 }
 
 
@@ -3550,18 +3678,28 @@ void Query_cache::invalidate_table(THD *thd, uchar * key, size_t key_length,
   The caller must ensure that no other thread is trying to work with
   the query cache when this function is executed.
 
+  @param[in,out] saved    time saved by the removed queries, not yet
+                          added to the table statistics, are added here
+  @param[in,out] queries  the number of these queries is added here
+
+  The table's statistics are not added to the other tables of its
+  queries, they are removed because of this table.
+
   @pre structure_guard_mutex is acquired or LOCKED is set.
 */
 
 void
-Query_cache::invalidate_table_internal(uchar *key, size_t key_length)
+Query_cache::invalidate_table_internal(uchar *key, size_t key_length,
+                                       int64 *saved, uint32 *queries)
 {
   Query_cache_block *table_block=
     (Query_cache_block*)my_hash_search(&tables, key, key_length);
   if (table_block)
   {
-    Query_cache_block_table *list_root= table_block->table(0);
-    invalidate_query_block_list(list_root);
+    Query_cache_table *table= table_block->table();
+    *saved+= table->saved;
+    *queries+= table->queries;
+    invalidate_query_block_list(table_block->table(0), saved, queries);
   }
 }
 
@@ -3574,16 +3712,26 @@ Query_cache::invalidate_table_internal(uchar *key, size_t key_length)
 
   @param[in,out] thd Thread context.
   @param[in,out] list_root A pointer to a circular list of query blocks.
+  @param[in,out] saved     time saved by the queries with ready
+                           results are added here
+  @param[in,out] queries   the number of these queries is added here
 
 */
 
 void
-Query_cache::invalidate_query_block_list(Query_cache_block_table *list_root)
+Query_cache::invalidate_query_block_list(Query_cache_block_table *list_root,
+                                         int64 *saved, uint32 *queries)
 {
   while (list_root->next != list_root)
   {
     Query_cache_block *query_block= list_root->next->block();
     BLOCK_LOCK_WR(query_block);
+    Query_cache_query *query= query_block->query();
+    if (query->is_results_ready())
+    {
+      *saved+= saved_time(query);
+      (*queries)++;
+    }
     free_query(query_block);
   }
 }
@@ -3663,6 +3811,15 @@ Query_cache::register_tables_from_list(THD *thd, TABLE_LIST *tables_used,
                         tables_used->engine_data,
                         TRUE))
       goto err_cleanup;
+
+      Query_cache_table *table= (*block_table)->parent;
+      if (table->queries)
+      {
+        tables_used->table->s->qc_add(table->saved,
+                                      table->queries);
+        table->saved= 0;
+        table->queries= 0;
+      }
 
       if (tables_used->table->file->
           register_query_cache_dependant_tables(thd, this, block_table, &n))
@@ -3762,7 +3919,9 @@ Query_cache::insert_table(THD *thd, size_t key_len, const char *key,
     */
     {
       Query_cache_block_table *list_root= table_block->table(0);
-      invalidate_query_block_list(list_root);
+      int64 lost_saved= 0;
+      uint32 lost_queries= 0;
+      invalidate_query_block_list(list_root, &lost_saved, &lost_queries);
     }
 
     table_block= 0;
@@ -3819,6 +3978,8 @@ Query_cache::insert_table(THD *thd, size_t key_len, const char *key,
       any queries.
     */
     header->m_cached_query_count= 0;
+    header->saved= 0;
+    header->queries= 0;
   }
 
   /*
@@ -3862,6 +4023,11 @@ void Query_cache::unlink_table(Query_cache_block_table *node)
       which contain exactly one Query_cache_block_table
       node object, thus we can use the block() method
       to calculate the Query_cache_block address.
+
+      Time saved by evicted queries (saved, queries) that wasn't added
+      to the table share yet is lost: the share can only be found in
+      tdc, under its lock, and a table that has no cached queries left
+      has little effect on the cache performance.
     */
     Query_cache_block *table_block= neighbour->block();
     double_linked_list_exclude(table_block,
@@ -4281,6 +4447,7 @@ Query_cache::process_and_count_tables(THD *thd, TABLE_LIST *tables_used)
 {
   DBUG_ENTER("process_and_count_tables");
   TABLE_COUNTER_TYPE table_count = 0;
+  bool not_worth_caching= false;
   for (; tables_used; tables_used= tables_used->next_global)
   {
     table_count++;
@@ -4344,7 +4511,17 @@ Query_cache::process_and_count_tables(THD *thd, TABLE_LIST *tables_used)
                   "other non-cacheable table(s)"));
       DBUG_RETURN(0);
     }
+    if (!tables_used->table->s->qc_worth_caching())
+    {
+      DBUG_PRINT("qcache", ("%s.%s: not worth caching",
+                            tables_used->table->s->db.str,
+                            tables_used->table->s->table_name.str));
+      not_worth_caching= true;
+    }
   }
+  if (not_worth_caching &&
+      !(thd->lex->first_select_lex()->options & OPTION_TO_QUERY_CACHE))
+    DBUG_RETURN(0);
   DBUG_RETURN(table_count);
 }
 
