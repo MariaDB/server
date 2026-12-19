@@ -8702,7 +8702,7 @@ INSERT INTO `t1` VALUES
 (2);
 COMMIT;
 SET AUTOCOMMIT=@OLD_AUTOCOMMIT;
-# Views named on the command line are skipped and not locked
+# Views named on the command line are skipped as well
 /*M!999999\- enable the sandbox mode */ 
 SET @saved_cs_client     = @@character_set_client;
 SET character_set_client = utf8mb4;

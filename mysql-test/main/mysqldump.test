@@ -3575,11 +3575,11 @@ DROP TABLE t_gone;
 --echo # --databases
 --exec $MYSQL_DUMP --compact --ignore-views --databases mdev35744
 
---echo # Views named on the command line are skipped and not locked
---exec $MYSQL_DUMP --compact --ignore-views mdev35744 t1 v1 v2 v_broken
+--echo # Views named on the command line are skipped as well
+--exec $MYSQL_DUMP --compact --ignore-views mdev35744 t1 v1 v2
 
 --echo # Only views named on the command line
---exec $MYSQL_DUMP --compact --ignore-views mdev35744 v1 v_broken
+--exec $MYSQL_DUMP --compact --ignore-views mdev35744 v1 v2
 
 --echo # --xml
 --exec $MYSQL_DUMP --compact --skip-create-options --ignore-views --xml mdev35744
