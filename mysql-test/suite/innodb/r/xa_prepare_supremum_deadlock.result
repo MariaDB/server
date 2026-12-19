@@ -1,0 +1,67 @@
+#
+# MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+# the page once for every waiting lock on the page, and a few hundred
+# lock waits on one page stop all updates of that page
+#
+# XA PREPARE releases the supremum lock of a transaction. The waiting
+# insert behind it now waits for another transaction, which waits for
+# the insert. The deadlock is reported, and the transaction with less
+# undo log is rolled back.
+#
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0);
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO u VALUES (1,0),(2,0);
+# a locks row 8 and the supremum. XA PREPARE releases the supremum
+# lock only if the transaction modified something.
+connect  a,localhost,root,,;
+XA START 'a';
+UPDATE t SET v= v + 1 WHERE id= 7;
+SELECT id FROM t WHERE id >= 8 FOR UPDATE;
+id
+8
+# b locks the supremum after a.
+connect  b,localhost,root,,;
+BEGIN;
+SELECT id FROM t WHERE id > 8 FOR UPDATE;
+id
+# w locks both rows of u, and its insert waits for a.
+connect  w,localhost,root,,;
+BEGIN;
+UPDATE u SET v= v + 1;
+INSERT INTO t VALUES (9,0);
+connection default;
+# b waits for w.
+connection b;
+UPDATE u SET v= v + 1 WHERE id= 1;
+connection default;
+# XA PREPARE makes the insert of w wait for b.
+connection a;
+XA END 'a';
+XA PREPARE 'a';
+XA COMMIT 'a';
+connection b;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+connection w;
+COMMIT;
+connection default;
+deadlocks: 1
+SELECT * FROM t;
+id	v
+1	0
+2	0
+3	0
+4	0
+5	0
+6	0
+7	1
+8	0
+9	0
+SELECT * FROM u;
+id	v
+1	1
+2	1
+disconnect a;
+disconnect b;
+disconnect w;
+DROP TABLE t, u;
