@@ -349,8 +349,9 @@ bool init_read_record(READ_RECORD *info,THD *thd, TABLE *table,
 
 
 
-void end_read_record(READ_RECORD *info)
+int end_read_record(READ_RECORD *info)
 {
+  int error= 0;
   /* free cache if used */
   free_cache(info);
   if (info->table)
@@ -358,9 +359,14 @@ void end_read_record(READ_RECORD *info)
     if (info->table->db_stat) // if opened
       (void) info->table->file->extra(HA_EXTRA_NO_CACHE);
     if (info->read_record_func != rr_quick) // otherwise quick_range does it
-      (void) info->table->file->ha_index_or_rnd_end();
-    info->table=0;
+    {
+      error= info->table->file->ha_index_or_rnd_end();
+      if (unlikely(error) && info->print_error && !info->thd->is_error())
+        info->table->file->print_error(error, MYF(0));
+    }
+    info->table= 0;
   }
+  return error;
 }
 
 
