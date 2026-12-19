@@ -284,3 +284,43 @@ SET GLOBAL query_cache_size=@save_query_cache_size;
 SET GLOBAL query_cache_type= DEFAULT;
 SET @@GLOBAL.concurrent_insert=@save_concurrent_insert;
 # End of 5.5 tests
+#
+# A table change between the engine check and the registration of
+# a stored query invalidates it
+#
+set global query_cache_size= 1024*1024;
+set global query_cache_type= ON;
+set global concurrent_insert= AUTO;
+set query_cache_type= ON;
+create table t1 (a int) engine=MyISAM;
+insert t1 values (1);
+connect con1, localhost, root;
+set query_cache_type= ON;
+set debug_sync= 'query_cache_after_handler_allowance SIGNAL checked WAIT_FOR go';
+select * from t1;
+connect con2, localhost, root;
+set debug_sync= 'now WAIT_FOR checked';
+set debug_sync= 'wait_after_query_cache_invalidate SIGNAL invalidated';
+insert t1 values (2);
+connection default;
+# the insert is either done or waits to invalidate the query
+set debug_sync= 'now SIGNAL go';
+connection con1;
+a
+1
+connection con2;
+disconnect con1;
+disconnect con2;
+connection default;
+select * from t1;
+a
+1
+2
+drop table t1;
+set debug_sync= 'RESET';
+set global query_cache_size= @save_query_cache_size;
+set global query_cache_type= DEFAULT;
+set global concurrent_insert= @save_concurrent_insert;
+#
+# End of 13.3 tests
+#

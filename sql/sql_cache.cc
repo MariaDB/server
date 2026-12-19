@@ -1640,12 +1640,24 @@ void Query_cache::store_query(THD *thd, TABLE_LIST *tables_used)
     }
     DUMP(this);
 
+    /*
+      The fence pairs with the one in qc_needs_invalidation(): either the
+      query reads the changed data, or the invalidation sees the flag.
+      The flag is set before the engines are asked, because they can fix
+      the data the query reads there (a read view, a data file length).
+    */
+    for (TABLE_LIST *table= tables_used; table; table= table->next_global)
+      if (table->table)
+        table->table->s->qc_has_queries= true;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+
     if (ask_handler_allowance(thd, tables_used))
     {
       refused++;
       unlock();
       DBUG_VOID_RETURN;
     }
+    DEBUG_SYNC(thd, "query_cache_after_handler_allowance");
 
     /* Check if another thread is processing the same query? */
     Query_cache_block *competitor = (Query_cache_block *)
@@ -3424,12 +3436,25 @@ void Query_cache::invalidate_table(THD *thd, TABLE_LIST *table_list)
 void Query_cache::invalidate_table(THD *thd, TABLE *table)
 {
   invalidate_table(thd, (uchar*) table->s->table_cache_key.str,
-                   table->s->table_cache_key.length);
+                   table->s->table_cache_key.length, table->s);
 }
 
-void Query_cache::invalidate_table(THD *thd, uchar * key, size_t key_length)
+/**
+  Invalidate a table by name
+
+  @param share  the share of the table if it is open
+
+  Without the share the query cache is always locked, with it - only
+  if the table has cached queries.
+*/
+
+void Query_cache::invalidate_table(THD *thd, uchar * key, size_t key_length,
+                                   TABLE_SHARE *share)
 {
   DEBUG_SYNC(thd, "wait_in_query_cache_invalidate1");
+
+  if (share && !share->qc_needs_invalidation())
+    return;
 
   /*
     Lock the query cache and queue all invalidation attempts to avoid
@@ -3441,6 +3466,8 @@ void Query_cache::invalidate_table(THD *thd, uchar * key, size_t key_length)
 
   if (query_cache_size > 0)
     invalidate_table_internal(key, key_length);
+  if (share)
+    share->qc_has_queries= false;
 
   unlock();
 }

@@ -388,6 +388,8 @@ TABLE_SHARE *alloc_table_share(const char *db, const char *table_name,
     if (key_length > 6 &&
         table_alias_charset->strnncoll(key, 6, "mysql", 6) == 0)
       share->not_usable_by_query_cache= 1;
+    /* queries could have been cached with the previous share */
+    share->qc_has_queries= true;
 
     memcpy((char*) &share->mem_root, (char*) &mem_root, sizeof(mem_root));
     mysql_mutex_init(key_TABLE_SHARE_LOCK_share,
