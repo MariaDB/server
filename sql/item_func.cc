@@ -3327,12 +3327,12 @@ longlong Item_func_field::val_int()
   }
   else if (cmp_type == INT_RESULT)
   {
-    longlong val= args[0]->val_int();
+    const Longlong_hybrid val= args[0]->to_longlong_hybrid();
     if (args[0]->null_value)
       return 0;
     for (uint i=1; i < arg_count ; i++)
     {
-      if (val == args[i]->val_int() && !args[i]->null_value)
+      if (val == args[i]->to_longlong_hybrid() && !args[i]->null_value)
         return (longlong) (i);
     }
   }
