@@ -3262,4 +3262,23 @@ EOF
 --error 3
 --exec $MYSQL_DUMP --dir=$MYSQLTEST_VARDIR/does_not_exist mysql 2>&1
 
+--echo #
+--echo # MDEV-43247 mariadb-import --dir restores no sequences: mariadb-dump
+--echo # --dir writes them to standard output, not into the dump directory
+--echo #
+
+CREATE DATABASE db1;
+CREATE SEQUENCE db1.s1;
+CREATE TABLE db1.t1 (a INT DEFAULT NEXTVAL(db1.s1));
+
+--let $dir= $MYSQLTEST_VARDIR/tmp/mdev43247
+--mkdir $dir
+--exec $MYSQL_DUMP --tab=$dir db1
+--list_files $dir
+
+DROP DATABASE db1;
+--rmdir $dir
+
+--echo # End of 11.8 tests
+
 --source include/test_db_charset_restore.inc

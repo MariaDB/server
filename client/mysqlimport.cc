@@ -127,7 +127,7 @@ struct table_load_params
         sql_text(parse_sql_script(sqlfile, &tz_utc, &triggers)),
         ddl_info(sql_text)
   {
-    is_view= ddl_info.table_name.empty();
+    is_view= ddl_info.table_name.empty() && !ddl_info.is_sequence;
     /* Convert dbname from FS safe encoding if needed. */
     char decoded_name[FN_REFLEN];
     uint len= decode_fs_safe_name(db, decoded_name, sizeof(decoded_name));
@@ -1255,10 +1255,16 @@ static void scan_backup_dir(const char *dir,
   }
   my_dirend(dir_info);
 
-  /* sort files by size, descending. Put view definitions at the end of the list.*/
+  /*
+    sort files by size, descending. Put sequences first, as tables can use
+    them in DEFAULT, and view definitions at the end of the list.
+  */
   std::sort(files.begin(), files.end(),
             [](const table_load_params &a, const table_load_params &b) -> bool
             {
+               /* Sort sequences before base tables and views */
+               if (a.ddl_info.is_sequence != b.ddl_info.is_sequence)
+                 return a.ddl_info.is_sequence;
                /* Sort views after base tables */
                if (a.is_view && !b.is_view)
                  return false;

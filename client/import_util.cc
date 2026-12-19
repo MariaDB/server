@@ -58,7 +58,7 @@ std::string extract_first_create_table(const std::string &script)
 TableDDLInfo::TableDDLInfo(const std::string &create_table_stmt)
 {
   regex_t primary_key_regex, constraint_regex, index_regex, engine_regex,
-      table_name_regex;
+      table_name_regex, sequence_regex;
   constexpr size_t MAX_MATCHES= 10;
   regmatch_t match[10];
 
@@ -73,6 +73,7 @@ TableDDLInfo::TableDDLInfo(const std::string &create_table_stmt)
   regcomp(&engine_regex, "\\bENGINE\\s*=\\s*(\\w+)", REG_EXTENDED);
   regcomp(&table_name_regex, "CREATE\\s+TABLE\\s+(`?(?:[^`]|``)+`?)\\s*\\(",
           REG_EXTENDED);
+  regcomp(&sequence_regex, "CREATE\\s+SEQUENCE\\s", REG_EXTENDED);
 
   const char *stmt= create_table_stmt.c_str();
   const char *search_start= stmt;
@@ -118,6 +119,8 @@ TableDDLInfo::TableDDLInfo(const std::string &create_table_stmt)
   {
     table_name= std::string(stmt + match[1].rm_so,  match[1].rm_eo - match[1].rm_so);
   }
+  else
+    is_sequence= !regexec(&sequence_regex, stmt, 0, NULL, 0);
   if (primary_key.definition.empty() && storage_engine == "InnoDB")
   {
     for (const auto &index : secondary_indexes)
@@ -134,6 +137,7 @@ TableDDLInfo::TableDDLInfo(const std::string &create_table_stmt)
   regfree(&index_regex);
   regfree(&engine_regex);
   regfree(&table_name_regex);
+  regfree(&sequence_regex);
 }
 
 /**

@@ -423,3 +423,39 @@ drop database `con_schöne_grüße`;
 drop database `com1`;
 drop database `con/bar`;
 drop database `con@fame`;
+#
+# MDEV-43247 mariadb-import --dir restores no sequences: mariadb-dump
+# --dir writes them to standard output, not into the dump directory
+#
+CREATE DATABASE db1;
+USE db1;
+CREATE SEQUENCE s1 START WITH 100 CACHE 1;
+CREATE SEQUENCE s2;
+CREATE TABLE t1 (a INT DEFAULT NEXTVAL(s1), b INT);
+INSERT INTO t1 (b) VALUES (1),(2);
+s1.sql
+s2.sql
+t1.sql
+t1.txt
+DROP DATABASE db1;
+USE db1;
+SELECT table_name, table_type FROM information_schema.tables
+WHERE table_schema = 'db1' ORDER BY table_name;
+table_name	table_type
+s1	SEQUENCE
+s2	SEQUENCE
+t1	BASE TABLE
+SELECT * FROM t1;
+a	b
+100	1
+101	2
+INSERT INTO t1 (b) VALUES (3);
+SELECT * FROM t1 WHERE b = 3;
+a	b
+102	3
+SELECT NEXTVAL(s2);
+NEXTVAL(s2)
+1
+USE test;
+DROP DATABASE db1;
+# End of 11.8 tests
