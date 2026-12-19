@@ -6111,4 +6111,82 @@ drop table t1;
 #
 # End of 11.8 tests
 #
+#
+# MDEV-42836 Add SPLIT_PART() string function
+#
+SELECT SPLIT_PART('a,b,c', ',', 1), SPLIT_PART('a,b,c', ',', 2), SPLIT_PART('a,b,c', ',', 3);
+SPLIT_PART('a,b,c', ',', 1)	SPLIT_PART('a,b,c', ',', 2)	SPLIT_PART('a,b,c', ',', 3)
+a	b	c
+SELECT SPLIT_PART('a,b,c', ',', 4);
+SPLIT_PART('a,b,c', ',', 4)
+
+SELECT SPLIT_PART('a,b,c', ',', 0);
+ERROR HY000: Incorrect field value: '0' for function split_part
+SELECT SPLIT_PART('', ',', 0);
+ERROR HY000: Incorrect field value: '0' for function split_part
+SELECT SPLIT_PART('a,b,c', ',', -1), SPLIT_PART('a,b,c', ',', -2), SPLIT_PART('a,b,c', ',', -3), SPLIT_PART('a,b,c', ',', -4);
+SPLIT_PART('a,b,c', ',', -1)	SPLIT_PART('a,b,c', ',', -2)	SPLIT_PART('a,b,c', ',', -3)	SPLIT_PART('a,b,c', ',', -4)
+c	b	a	
+SELECT SPLIT_PART('a--b--c', '--', 2), SPLIT_PART('abc', '', 1), SPLIT_PART('abc', '', 2);
+SPLIT_PART('a--b--c', '--', 2)	SPLIT_PART('abc', '', 1)	SPLIT_PART('abc', '', 2)
+b	abc	
+SELECT SPLIT_PART('', ',', 1), SPLIT_PART(NULL, ',', 1), SPLIT_PART('a,b', NULL, 1), SPLIT_PART('a,b', ',', NULL);
+SPLIT_PART('', ',', 1)	SPLIT_PART(NULL, ',', 1)	SPLIT_PART('a,b', NULL, 1)	SPLIT_PART('a,b', ',', NULL)
+	NULL	NULL	NULL
+SELECT SPLIT_PART(_utf8mb4'α,β,γ', _utf8mb4',', 2), SPLIT_PART(_utf8mb4'α,β,γ', _utf8mb4',', -1);
+SPLIT_PART(_utf8mb4'α,β,γ', _utf8mb4',', 2)	SPLIT_PART(_utf8mb4'α,β,γ', _utf8mb4',', -1)
+β	γ
+SELECT SPLIT_PART(_utf8mb4'α—β—γ', _utf8mb4'—', 2), SPLIT_PART(_utf8mb4'α—β—γ', _utf8mb4'—', -2), SPLIT_PART(_latin1'a,b,c', _utf8mb4',', 2);
+SPLIT_PART(_utf8mb4'α—β—γ', _utf8mb4'—', 2)	SPLIT_PART(_utf8mb4'α—β—γ', _utf8mb4'—', -2)	SPLIT_PART(_latin1'a,b,c', _utf8mb4',', 2)
+β	β	b
+SELECT SPLIT_PART('a,b,', ',', -1), SPLIT_PART('a,b,', ',', -2);
+SPLIT_PART('a,b,', ',', -1)	SPLIT_PART('a,b,', ',', -2)
+	b
+SELECT SPLIT_PART((SELECT GROUP_CONCAT(seq ORDER BY seq SEPARATOR ',') FROM seq_1_to_65), ',', -64) AS f64,
+SPLIT_PART((SELECT GROUP_CONCAT(seq ORDER BY seq SEPARATOR ',') FROM seq_1_to_65), ',', -65) AS f65;
+f64	f65
+2	1
+SELECT SPLIT_PART((SELECT GROUP_CONCAT(seq ORDER BY seq SEPARATOR ',') FROM seq_1_to_70), ',', -1) AS f70_1,
+SPLIT_PART((SELECT GROUP_CONCAT(seq ORDER BY seq SEPARATOR ',') FROM seq_1_to_70), ',', -2) AS f70_2,
+SPLIT_PART((SELECT GROUP_CONCAT(seq ORDER BY seq SEPARATOR ',') FROM seq_1_to_70), ',', -3) AS f70_3,
+SPLIT_PART((SELECT GROUP_CONCAT(seq ORDER BY seq SEPARATOR ',') FROM seq_1_to_70), ',', -64) AS f70_64,
+SPLIT_PART((SELECT GROUP_CONCAT(seq ORDER BY seq SEPARATOR ',') FROM seq_1_to_70), ',', -65) AS f70_65,
+SPLIT_PART((SELECT GROUP_CONCAT(seq ORDER BY seq SEPARATOR ',') FROM seq_1_to_129), ',', -64) AS f129_64;
+f70_1	f70_2	f70_3	f70_64	f70_65	f129_64
+70	69	68	7	6	66
+SELECT SPLIT_PART(_utf8mb4'xAy' COLLATE utf8mb4_general_ci, 'a', 2), SPLIT_PART(_utf8mb4'xAy' COLLATE utf8mb4_bin, 'a', 2);
+SPLIT_PART(_utf8mb4'xAy' COLLATE utf8mb4_general_ci, 'a', 2)	SPLIT_PART(_utf8mb4'xAy' COLLATE utf8mb4_bin, 'a', 2)
+y	
+SELECT SPLIT_PART('a,b,c', ',', -9223372036854775808), SPLIT_PART('a,b,c', ',', CAST(18446744073709551615 AS UNSIGNED)), SPLIT_PART('abc', '', CAST(18446744073709551615 AS UNSIGNED));
+SPLIT_PART('a,b,c', ',', -9223372036854775808)	SPLIT_PART('a,b,c', ',', CAST(18446744073709551615 AS UNSIGNED))	SPLIT_PART('abc', '', CAST(18446744073709551615 AS UNSIGNED))
+		
+SELECT SPLIT_PART('abc', '', -1), SPLIT_PART('abc', '', -2), SPLIT_PART('aaa', 'aa', 2), SPLIT_PART('ab', 'abcd', 1), SPLIT_PART(NULL, ',', 0);
+SPLIT_PART('abc', '', -1)	SPLIT_PART('abc', '', -2)	SPLIT_PART('aaa', 'aa', 2)	SPLIT_PART('ab', 'abcd', 1)	SPLIT_PART(NULL, ',', 0)
+abc		a	ab	NULL
+SELECT SPLIT_PART(_sjis 0x815C2C61, _sjis ',', 1), SPLIT_PART(_gbk 0x815C2C61, _gbk ',', 2);
+SPLIT_PART(_sjis 0x815C2C61, _sjis ',', 1)	SPLIT_PART(_gbk 0x815C2C61, _gbk ',', 2)
+―	a
+SELECT CONVERT(SPLIT_PART(CONVERT('a,b,c' USING ucs2), CONVERT(',' USING ucs2), 2) USING utf8mb4) AS ucs2_res,
+CONVERT(SPLIT_PART(CONVERT('a,b,c' USING utf16), CONVERT(',' USING utf16), 2) USING utf8mb4) AS utf16_res,
+CONVERT(SPLIT_PART(CONVERT('a,b,c' USING utf32), CONVERT(',' USING utf32), 2) USING utf8mb4) AS utf32_res;
+ucs2_res	utf16_res	utf32_res
+b	b	b
+SELECT SPLIT_PART(_utf8mb4'a,b' COLLATE utf8mb4_general_ci, _utf8mb4',' COLLATE utf8mb4_bin, 1);
+ERROR HY000: Illegal mix of collations (utf8mb4_general_ci,EXPLICIT) and (utf8mb4_bin,EXPLICIT) for operation 'split_part'
+SET @list='a,b,c';
+SELECT SPLIT_PART(@list, ',', FIND_IN_SET('b', @list)), SPLIT_PART(@list, ',', FIND_IN_SET('c', @list));
+SPLIT_PART(@list, ',', FIND_IN_SET('b', @list))	SPLIT_PART(@list, ',', FIND_IN_SET('c', @list))
+b	c
+CREATE TABLE t1 (s VARCHAR(20) NOT NULL, n INT NOT NULL);
+INSERT INTO t1 VALUES ('a,b,c',1),('x,y',0),('p,q',2);
+SET sql_mode='';
+SELECT s FROM t1 ORDER BY SPLIT_PART(s, ',', n);
+ERROR HY000: Incorrect field value: '0' for function split_part
+SELECT s FROM t1 WHERE SPLIT_PART(s, ',', n) IS NULL;
+ERROR HY000: Incorrect field value: '0' for function split_part
+DROP TABLE t1;
+SET sql_mode=DEFAULT;
+#
+# End of 13.3 tests
+#
 ALTER DATABASE test CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_ci;
