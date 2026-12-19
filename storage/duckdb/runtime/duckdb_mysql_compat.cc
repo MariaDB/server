@@ -28,6 +28,7 @@
 
 #include <my_global.h>
 #include "log.h"
+#include "sql_locale.h"
 
 #undef UNKNOWN
 
@@ -1319,6 +1320,119 @@ static void weekday_ts_func(duckdb::DataChunk &args,
 }
 
 /* ================================================================
+   DAYNAME(date) / MONTHNAME(date)
+   Respect MariaDB's session lc_time_names (propagated via the
+   mariadb_lc_time_names session setting) instead of DuckDB's
+   hardcoded English names.
+   ================================================================ */
+
+static MY_LOCALE *resolve_mariadb_locale(duckdb::ExpressionState &state)
+{
+  duckdb::Value val;
+  if (state.GetContext().TryGetCurrentSetting("mariadb_lc_time_names", val) &&
+      !val.IsNull())
+  {
+    auto str= val.GetValue<duckdb::string>();
+    MY_LOCALE *loc= my_locale_by_name(LEX_CSTRING{str.c_str(), str.size()});
+    if (loc)
+      return loc;
+  }
+  return &my_locale_en_US;
+}
+
+static duckdb::string_t lookup_day_name(duckdb::date_t d, MY_LOCALE *locale,
+                                        duckdb::Vector &result)
+{
+  /* ISO day of week is 1=Monday..7=Sunday; locale->day_names is 0-based */
+  int32_t wday= duckdb::Date::ExtractISODayOfTheWeek(d) - 1;
+  const char *name= locale->day_names->type_names[wday];
+  return duckdb::StringVector::AddString(result, name, strlen(name));
+}
+
+static duckdb::string_t lookup_month_name(duckdb::date_t d, MY_LOCALE *locale,
+                                          duckdb::Vector &result)
+{
+  int32_t month= duckdb::Date::ExtractMonth(d);
+  const char *name= locale->month_names->type_names[month - 1];
+  return duckdb::StringVector::AddString(result, name, strlen(name));
+}
+
+static void dayname_date_func(duckdb::DataChunk &args,
+                              duckdb::ExpressionState &state,
+                              duckdb::Vector &result)
+{
+  MY_LOCALE *locale= resolve_mariadb_locale(state);
+  duckdb::UnaryExecutor::ExecuteWithNulls<duckdb::date_t, duckdb::string_t>(
+      args.data[0], result, args.size(),
+      [&](duckdb::date_t d, duckdb::ValidityMask &mask,
+          idx_t idx) -> duckdb::string_t {
+        if (!duckdb::Date::IsFinite(d))
+        {
+          mask.SetInvalid(idx);
+          return duckdb::string_t();
+        }
+        return lookup_day_name(d, locale, result);
+      });
+}
+
+static void dayname_ts_func(duckdb::DataChunk &args,
+                            duckdb::ExpressionState &state,
+                            duckdb::Vector &result)
+{
+  MY_LOCALE *locale= resolve_mariadb_locale(state);
+  duckdb::UnaryExecutor::ExecuteWithNulls<duckdb::timestamp_t,
+                                          duckdb::string_t>(
+      args.data[0], result, args.size(),
+      [&](duckdb::timestamp_t ts, duckdb::ValidityMask &mask,
+          idx_t idx) -> duckdb::string_t {
+        if (!duckdb::Timestamp::IsFinite(ts))
+        {
+          mask.SetInvalid(idx);
+          return duckdb::string_t();
+        }
+        return lookup_day_name(duckdb::Timestamp::GetDate(ts), locale, result);
+      });
+}
+
+static void monthname_date_func(duckdb::DataChunk &args,
+                                duckdb::ExpressionState &state,
+                                duckdb::Vector &result)
+{
+  MY_LOCALE *locale= resolve_mariadb_locale(state);
+  duckdb::UnaryExecutor::ExecuteWithNulls<duckdb::date_t, duckdb::string_t>(
+      args.data[0], result, args.size(),
+      [&](duckdb::date_t d, duckdb::ValidityMask &mask,
+          idx_t idx) -> duckdb::string_t {
+        if (!duckdb::Date::IsFinite(d))
+        {
+          mask.SetInvalid(idx);
+          return duckdb::string_t();
+        }
+        return lookup_month_name(d, locale, result);
+      });
+}
+
+static void monthname_ts_func(duckdb::DataChunk &args,
+                              duckdb::ExpressionState &state,
+                              duckdb::Vector &result)
+{
+  MY_LOCALE *locale= resolve_mariadb_locale(state);
+  duckdb::UnaryExecutor::ExecuteWithNulls<duckdb::timestamp_t,
+                                          duckdb::string_t>(
+      args.data[0], result, args.size(),
+      [&](duckdb::timestamp_t ts, duckdb::ValidityMask &mask,
+          idx_t idx) -> duckdb::string_t {
+        if (!duckdb::Timestamp::IsFinite(ts))
+        {
+          mask.SetInvalid(idx);
+          return duckdb::string_t();
+        }
+        return lookup_month_name(duckdb::Timestamp::GetDate(ts), locale,
+                                 result);
+      });
+}
+
+/* ================================================================
    Registration
    ================================================================ */
 
@@ -1830,6 +1944,34 @@ static void register_dow_functions(duckdb::Catalog &catalog,
     info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
     catalog.CreateFunction(transaction, info);
   }
+
+  /* dayname(DATE/TIMESTAMP) -> VARCHAR (localized via mariadb_lc_time_names) */
+  {
+    duckdb::ScalarFunctionSet set("dayname");
+    set.AddFunction(duckdb::ScalarFunction(
+        {duckdb::LogicalType::DATE}, duckdb::LogicalType::VARCHAR,
+        dayname_date_func));
+    set.AddFunction(duckdb::ScalarFunction(
+        {duckdb::LogicalType::TIMESTAMP}, duckdb::LogicalType::VARCHAR,
+        dayname_ts_func));
+    duckdb::CreateScalarFunctionInfo info(std::move(set));
+    info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+    catalog.CreateFunction(transaction, info);
+  }
+
+  /* monthname(DATE/TIMESTAMP) -> VARCHAR (localized via mariadb_lc_time_names) */
+  {
+    duckdb::ScalarFunctionSet set("monthname");
+    set.AddFunction(duckdb::ScalarFunction(
+        {duckdb::LogicalType::DATE}, duckdb::LogicalType::VARCHAR,
+        monthname_date_func));
+    set.AddFunction(duckdb::ScalarFunction(
+        {duckdb::LogicalType::TIMESTAMP}, duckdb::LogicalType::VARCHAR,
+        monthname_ts_func));
+    duckdb::CreateScalarFunctionInfo info(std::move(set));
+    info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+    catalog.CreateFunction(transaction, info);
+  }
 }
 
 void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
@@ -1854,7 +1996,7 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
       "(octet_length, length, ascii, ord, hex, oct, bin, locate, mid, "
       "rtrim, ltrim, regexp_instr, regexp_replace, regexp_substr, "
       "json_unquote, json_contains, week, yearweek, to_days, dayofweek, "
-      "weekday)");
+      "weekday, dayname, monthname)");
 }
 
 } /* namespace myduck */

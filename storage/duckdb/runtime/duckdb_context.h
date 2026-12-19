@@ -172,6 +172,7 @@ private:
   std::string m_current_schema;
   std::string m_current_timezone;
   std::string m_collation;
+  std::string m_lc_time_names;
 };
 
 /** Return true (and push ER_XAER_RMFAIL) when THD is inside an XA

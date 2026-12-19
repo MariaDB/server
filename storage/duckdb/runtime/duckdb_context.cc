@@ -20,6 +20,7 @@
 #define MYSQL_SERVER 1
 #include <my_global.h>
 #include "sql_class.h"
+#include "sql_locale.h"
 #include "log.h"
 
 #undef UNKNOWN
@@ -134,6 +135,17 @@ void DuckdbThdContext::config_duckdb_session(THD *thd)
   {
     config_sql.push_back("SET explain_output = '" + eo_str + "'");
     m_explain_output_str= eo_str;
+  }
+
+  /* lc_time_names (session) */
+  const char *locale_name=
+      thd->variables.lc_time_names ? thd->variables.lc_time_names->name.str
+                                   : "en_US";
+  if (locale_name && m_lc_time_names != locale_name)
+  {
+    config_sql.push_back(std::string("SET mariadb_lc_time_names = '") +
+                         locale_name + "'");
+    m_lc_time_names= locale_name;
   }
 
   /* Execute all config statements */

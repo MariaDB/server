@@ -161,6 +161,13 @@ bool DuckdbManager::Initialize()
     }
   }
 
+  /* Register MariaDB session options before opening the database */
+  config.AddExtensionOption(
+      "mariadb_lc_time_names",
+      "MariaDB lc_time_names locale for localized date/time functions",
+      duckdb::LogicalType::VARCHAR, duckdb::Value("en_US"), nullptr,
+      duckdb::SetScope::SESSION);
+
   /* Store all tables in one file in the data directory */
   char path[FN_REFLEN];
   fn_format(path, DUCKDB_FILE_NAME, mysql_real_data_home, "", MYF(0));
