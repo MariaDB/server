@@ -4280,19 +4280,35 @@ int subselect_uniquesubquery_engine::scan_table()
   @details
     Copy ref key and check for conversion problems.
     If there is an error converting the left IN operand to the column type of
-    the right IN operand count it as no match. In this case IN has the value of
-    FALSE. We mark the subquery table cursor as having no more rows (to ensure
-    that the processing that follows will not find a match) and return FALSE,
-    so IN is not treated as returning NULL.
+    the right IN operand, the left operand cannot be equal to any non-NULL
+    value of the column. For the unique subquery engine this means IN is
+    FALSE: we return TRUE so that the caller does no lookup.
+
+    The index subquery engine with ref_or_null access (i.e. the subquery
+    column may contain NULLs and the predicate is not a top-level one) must
+    still find out whether the column contains a NULL, because in that case
+    IN is NULL and not FALSE. For it, the caller passes
+    null_ref_part_failed: a conversion error in the ref_or_null key part is
+    then not reported as "no match", instead *null_ref_part_failed is set to
+    TRUE and the remaining key parts are still copied, so that the caller can
+    do the lookup for NULL.
+
+  @param skip_constants        Do not copy constant key parts
+  @param null_ref_part_failed  If not NULL: tolerate a conversion error in
+                               the ref_or_null key part and report it here
 
   @returns
     @retval FALSE The outer ref was copied into an index lookup key.
     @retval TRUE  The outer ref cannot possibly match any row, IN is FALSE.
 */
 
-bool subselect_uniquesubquery_engine::copy_ref_key(bool skip_constants)
+bool subselect_uniquesubquery_engine::copy_ref_key(bool skip_constants,
+                                                   bool *null_ref_part_failed)
 {
   DBUG_ENTER("subselect_uniquesubquery_engine::copy_ref_key");
+
+  if (null_ref_part_failed)
+    *null_ref_part_failed= false;
 
   for (store_key **copy= tab->ref.key_copy ; *copy ; copy++)
   {
@@ -4308,6 +4324,14 @@ bool subselect_uniquesubquery_engine::copy_ref_key(bool skip_constants)
        Error converting the left IN operand to the column type of the right
        IN operand. 
       */
+      if (null_ref_part_failed && !thd->is_error() &&
+          tab->ref.null_ref_key &&
+          (*copy)->null_byte_ptr() == tab->ref.null_ref_key)
+      {
+        /* Only a lookup for NULL is possible in this key part */
+        *null_ref_part_failed= true;
+        continue;
+      }
       DBUG_RETURN(true);
     }
   }
@@ -4542,11 +4566,25 @@ int subselect_indexsubquery_engine::exec()
       DBUG_RETURN(scan_table());
   }
 
-  if (copy_ref_key(true))
+  bool null_ref_part_failed;
+  if (copy_ref_key(true, check_null ? &null_ref_part_failed : NULL))
   {
     /* We know that there will be no rows even if we scan. */
     in_subs->value= 0;
     DBUG_RETURN(0);
+  }
+
+  if (check_null && null_ref_part_failed)
+  {
+    /*
+      The left IN operand could not be converted to the type of the
+      subquery column, so it can't be equal to any non-NULL value of the
+      column. But the column may contain NULLs, in which case the result
+      is NULL rather than FALSE. Skip the lookup for the value and look up
+      NULL right away.
+    */
+    *tab->ref.null_ref_key= 1;
+    null_finding= 1;
   }
 
   if (!table->file->inited &&
