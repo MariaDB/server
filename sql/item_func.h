@@ -2288,6 +2288,7 @@ public:
   Item_func_rand(THD *thd, Item *a):
     Item_real_func(thd, a), rand(0), first_eval(TRUE) {}
   Item_func_rand(THD *thd): Item_real_func(thd) {}
+  table_map not_null_tables() const override { return 0; }
   double val_real() override;
   LEX_CSTRING func_name_cstring() const override
   {
@@ -2986,6 +2987,8 @@ public:
   Item_func_benchmark(THD *thd, Item *count_expr, Item *expr):
     Item_long_func(thd, count_expr, expr)
   {}
+  table_map not_null_tables() const override
+  { return args[0]->not_null_tables(); }
   longlong val_int() override;
   LEX_CSTRING func_name_cstring() const override
   {
