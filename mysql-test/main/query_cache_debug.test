@@ -362,3 +362,47 @@ SET GLOBAL query_cache_type= DEFAULT;
 SET @@GLOBAL.concurrent_insert=@save_concurrent_insert;
 
 --echo # End of 5.5 tests
+
+--echo #
+--echo # A table change between the engine check and the registration of
+--echo # a stored query invalidates it
+--echo #
+set global query_cache_size= 1024*1024;
+set global query_cache_type= ON;
+set global concurrent_insert= AUTO;
+set query_cache_type= ON;
+create table t1 (a int) engine=MyISAM;
+insert t1 values (1);
+connect con1, localhost, root;
+set query_cache_type= ON;
+set debug_sync= 'query_cache_after_handler_allowance SIGNAL checked WAIT_FOR go';
+send select * from t1;
+connect con2, localhost, root;
+let $con2_id= `select connection_id()`;
+set debug_sync= 'now WAIT_FOR checked';
+set debug_sync= 'wait_after_query_cache_invalidate SIGNAL invalidated';
+send insert t1 values (2);
+connection default;
+--echo # the insert is either done or waits to invalidate the query
+let $wait_condition= select count(*) from information_schema.processlist
+  where id = $con2_id and (state = 'Waiting for query cache lock' or
+    command = 'Sleep' and @@debug_sync like '%invalidated%');
+--source include/wait_condition.inc
+set debug_sync= 'now SIGNAL go';
+connection con1;
+reap;
+connection con2;
+reap;
+disconnect con1;
+disconnect con2;
+connection default;
+select * from t1;
+drop table t1;
+set debug_sync= 'RESET';
+set global query_cache_size= @save_query_cache_size;
+set global query_cache_type= DEFAULT;
+set global concurrent_insert= @save_concurrent_insert;
+
+--echo #
+--echo # End of 13.3 tests
+--echo #

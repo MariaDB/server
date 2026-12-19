@@ -1,7 +1,7 @@
 #ifndef TABLE_INCLUDED
 #define TABLE_INCLUDED
 /* Copyright (c) 2000, 2017, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2022, MariaDB
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -37,6 +37,7 @@
 #include "sql_type.h"               /* vers_kind_t */
 #include "privilege.h"              /* privilege_t */
 #include "my_bit.h"
+#include "my_atomic_wrapper.h"
 
 /*
   Buffer for unix timestamp in microseconds:
@@ -1011,6 +1012,24 @@ struct TABLE_SHARE
 
   enum enum_v_keys { NOT_INITIALIZED=0, NO_V_KEYS, V_KEYS };
   enum_v_keys check_set_initialized;
+
+  /*
+    false if the query cache has no queries of this table, the
+    invalidation is skipped then. Set under the query cache lock: true
+    when a query of this table is about to be stored, false when the
+    table is invalidated. Evicted or refused queries don't reset it.
+  */
+  Atomic_relaxed<bool> qc_has_queries;
+  /*
+    qc_has_queries for the invalidation after a data change. The fence
+    pairs with the one in Query_cache::store_query(): either the query
+    reads the changed data, or this returns true.
+  */
+  bool qc_needs_invalidation() const
+  {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    return qc_has_queries;
+  }
 
   bool use_ext_keys;                    /* Extended keys can be used */
   bool null_field_first;

@@ -384,7 +384,8 @@ protected:
 			      my_bool first_block);
   void invalidate_table(THD *thd, TABLE_LIST *table);
   void invalidate_table(THD *thd, TABLE *table);
-  void invalidate_table(THD *thd, uchar *key, size_t  key_length);
+  void invalidate_table(THD *thd, uchar *key, size_t  key_length,
+                        TABLE_SHARE *share= NULL);
   void invalidate_table(THD *thd, Query_cache_block *table_block);
   void invalidate_query_block_list(Query_cache_block_table *list_root);
 
