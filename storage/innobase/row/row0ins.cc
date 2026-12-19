@@ -2023,7 +2023,7 @@ row_ins_dupl_error_with_rec(
 @param trx    transaction
 @return error code
 @retval DB_SUCCESS                on success
-@retval DB_FOREIGN_DUPLICATE_KEY  if a history row was inserted by trx */
+@retval DB_DUPLICATE_KEY          if a history row was inserted by trx */
 static dberr_t vers_row_same_trx(dict_index_t* index, const rec_t* rec,
                                  trx_t *trx)
 {
@@ -2053,7 +2053,7 @@ static dberr_t vers_row_same_trx(dict_index_t* index, const rec_t* rec,
       ut_ad(trx_id_len == DATA_TRX_ID_LEN);
 
       if (trx->id == trx_read_trx_id(trx_id))
-        ret= DB_FOREIGN_DUPLICATE_KEY;
+        ret= DB_DUPLICATE_KEY;
     }
 
     if (UNIV_LIKELY_NULL(heap))
