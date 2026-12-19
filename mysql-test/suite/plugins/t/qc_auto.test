@@ -89,13 +89,15 @@ set debug_dbug='-d,qc_fast,qc_sample_never';
 set debug_dbug='+d,qc_slow,qc_sample_always';
 select a from t1 where a > 100;
 select a from t1 where a > 100;
-select statement_text from information_schema.query_cache_info;
+select statement_text, hits, exec_time, sampled
+  from information_schema.query_cache_info;
 update t1 set a= a + 1;
 set debug_dbug='-d,qc_sample_always';
 set debug_dbug='+d,qc_sample_never';
 select a from t1 where a > 100;
 select a from t1 where a > 100;
-select statement_text from information_schema.query_cache_info;
+select statement_text, hits, exec_time, sampled
+  from information_schema.query_cache_info;
 update t1 set a= a + 1;
 
 --echo # the statistics live in the table share, a new share starts anew
@@ -207,6 +209,24 @@ disconnect con1;
 disconnect con2;
 connection default;
 set debug_sync='RESET';
+
+--echo # the times of a statement in a stored procedure don't include
+--echo # the statements before it
+create table t4 (a int) engine=MyISAM;
+insert t4 values (1);
+--delimiter |
+create procedure p2() do sleep(0.5)|
+create procedure p1() begin call p2(); select * from t4; end|
+--delimiter ;
+call p1();
+select statement_text, exec_time < 250000 as exec_time_ok
+  from information_schema.query_cache_info where statement_text like '%t4%';
+call p1();
+select statement_text, hits, hit_time < 250000 as hit_time_ok
+  from information_schema.query_cache_info where statement_text like '%t4%';
+drop procedure p1;
+drop procedure p2;
+drop table t4;
 
 drop table t1, t2, t3;
 set global query_cache_size= @save_query_cache_size;

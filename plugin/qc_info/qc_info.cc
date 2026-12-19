@@ -3,6 +3,7 @@
   http://rpbouman.blogspot.com/
   roland.bouman@gmail.com
   All rights reserved.
+  Copyright (c) 2026, MariaDB plc.
 
   Redistribution and use in source and binary forms, with or without
   modification, are permitted provided that the following conditions are met:
@@ -79,6 +80,10 @@ bool schema_table_store_record(THD *thd, TABLE *table);
 #define COLUMN_AUTOCOMMIT 22
 #define COLUMN_PKT_NR 23
 #define COLUMN_HITS 24
+#define COLUMN_EXEC_TIME 25
+#define COLUMN_STORE_TIME 26
+#define COLUMN_HIT_TIME 27
+#define COLUMN_SAMPLED 28
 
 
 namespace Show {
@@ -111,6 +116,10 @@ static ST_FIELD_INFO qc_info_fields[]=
   Column("AUTOCOMMIT",            STiny(MY_INT32_NUM_DECIMAL_DIGITS), NOT_NULL),
   Column("PACKET_NUMBER",         STiny(MY_INT32_NUM_DECIMAL_DIGITS), NOT_NULL),
   Column("HITS",              SLonglong(MY_INT32_NUM_DECIMAL_DIGITS), NOT_NULL),
+  Column("EXEC_TIME",         ULonglong(MY_INT32_NUM_DECIMAL_DIGITS), NOT_NULL),
+  Column("STORE_TIME",        ULonglong(MY_INT32_NUM_DECIMAL_DIGITS), NOT_NULL),
+  Column("HIT_TIME",          ULonglong(MY_INT32_NUM_DECIMAL_DIGITS), NOT_NULL),
+  Column("SAMPLED",           STiny(MY_INT32_NUM_DECIMAL_DIGITS),     NOT_NULL),
   CEnd()
 };
 
@@ -226,6 +235,11 @@ static int qc_info_fill_table(THD *thd, TABLE_LIST *tables,
     table->field[COLUMN_AUTOCOMMIT]->store(flags.autocommit, 0);
     table->field[COLUMN_PKT_NR]->store(flags.pkt_nr, 0);
     table->field[COLUMN_HITS]->store(query_cache_query->hits(), 0);
+    table->field[COLUMN_EXEC_TIME]->store(query_cache_query->exec_time, 1);
+    table->field[COLUMN_STORE_TIME]->store(query_cache_query->store_time, 1);
+    table->field[COLUMN_HIT_TIME]->
+      store(query_cache_query->hit_time_sum, 1);
+    table->field[COLUMN_SAMPLED]->store(query_cache_query->sampled, 0);
 
     /* The database against which the statement is executed is part of the
        query cache query key
