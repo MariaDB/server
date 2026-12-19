@@ -102,7 +102,7 @@ typedef my_bool (*my_get_one_option)(const struct my_option *, const char *, con
 /**
   Used to retrieve a reference to the object (variable) that holds the value
   for the given option. For example, if var_type is GET_UINT, the function
-  must return a pointer to a variable of type uint. A argument is stored in
+  must return a pointer to a variable of type uint. An argument is stored in
   the location pointed to by the returned pointer.
 */
 typedef void *(*my_getopt_value)(const char *, uint, const struct my_option *,

@@ -260,7 +260,7 @@ int json_scan_next(json_engine_t *j);
 
 
 /*
-  json_read_keyname_chr() function assists parsing the name of an JSON key.
+  json_read_keyname_chr() function assists parsing the name of a JSON key.
   It only can be called when the json_engine is in JST_KEY.
   The json_read_keyname_chr() reads one character of the name of the key,
   and puts it in j_eng.s.next_c.

@@ -38,13 +38,13 @@ static void test_my_realpath()
   }
 
   /* Call my_realpath with empty string in current working directory,
-  expecting resolved abolute path to that directory */
+  expecting resolved absolute path to that directory */
   errcode= my_realpath(result, "", MYF(0));
   ok(errcode == 0, "my_realpath returned error code: %d", errcode);
   ok(!strcmp(result, resolved_cwd),
      "Output of my_realpath:  %s, expected: %s",
      result, resolved_cwd);
-  /* Creae a symlink, chdir to it and resolve empty string */
+  /* Create a symlink, chdir to it and resolve empty string */
 
   /* Generate a unique name for the symlink */
   srand(time(NULL));

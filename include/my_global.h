@@ -180,7 +180,7 @@
   The macros below are borrowed from include/linux/compiler.h in the
   Linux kernel. Use them to indicate the likelihood of the truthfulness
   of a condition. This serves two purposes - newer versions of gcc will be
-  able to optimize for branch predication, which could yield siginficant
+  able to optimize for branch predication, which could yield significant
   performance gains in frequently executed sections of the code, and the
   other reason to use them is for documentation
 */
@@ -677,7 +677,7 @@ typedef SOCKET_SIZE_TYPE size_socket;
 #define KEY_CACHE_SIZE		(ulong) (128L*1024L*1024L)
 	/* Default size of a key cache block  */
 #define KEY_CACHE_BLOCK_SIZE	(uint) 1024
-        /* Min resonable key cache size, only for testing */
+        /* Min reasonable key cache size, only for testing */
 #define MIN_KEY_CACHE_SIZE      8192*16L
 
 	/* Some things that this system doesn't have */
@@ -851,7 +851,7 @@ typedef long long	my_ptrdiff_t;
 #define STDCALL
 #endif
 
-/* Typdefs for easier portability */
+/* Typedefs for easier portability */
 
 #ifndef HAVE_UCHAR
 typedef unsigned char	uchar;	/* Short for unsigned char */

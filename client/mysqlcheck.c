@@ -579,7 +579,7 @@ static int process_selected_tables(char *db, char **table_names, int tables)
   {
     /* 
       We need table list in form `a`, `b`, `c`
-      that's why we need 2 more chars added to to each table name
+      that's why we need 2 more chars added to each table name
       space is for more readable output in logs and in case of error
     */	  
     char *table_names_comma_sep, *end;
@@ -689,7 +689,7 @@ static int process_all_tables_in_db(char *database)
   {
     /*
       We need table list in form `a`, `b`, `c`
-      that's why we need 2 more chars added to to each table name
+      that's why we need 2 more chars added to each table name
       space is for more readable output in logs and in case of error
      */
 

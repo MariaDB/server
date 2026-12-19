@@ -26,7 +26,7 @@
 
   - reserve range - memory is reserved, not allocated.
   - commit memory (within reserved range) - memory is allocated
-  - decommit previously commited memory  - memory is deallocated, stays reserved
+  - decommit previously committed memory  - memory is deallocated, stays reserved
   - release range - reserved range is released to OS
 
   Not every OS has a "reserve" functionality, i.e it is not always
@@ -110,7 +110,7 @@ char *my_virtual_mem_commit(char *ptr, size_t size, myf my_flags)
   {
 # ifdef _AIX
     /*
-      MAP_FIXED does not not work on IBM AIX in the way does works elsewhere.
+      MAP_FIXED does not work on IBM AIX in the way does works elsewhere.
       Apparently, it is not possible to mmap(2) a range that is already in use,
       at least not by default.
 
@@ -166,12 +166,12 @@ void my_virtual_mem_decommit(char *ptr, size_t size, myf my_flags)
 # ifdef _AIX
     disclaim(ptr, size, DISCLAIM_ZEROMEM);
 # elif defined __linux__ || defined __osf__
-    madvise(ptr, size, MADV_DONTNEED); /* OSF/1, Linux mimicing AIX disclaim() */
+    madvise(ptr, size, MADV_DONTNEED); /* OSF/1, Linux mimicking AIX disclaim() */
 # elif defined MADV_FREE_REUSABLE && defined MADV_FREE_REUSE
     /* Mac OS X 10.9; undocumented in Apple macOS */
-    madvise(ptr, size, MADV_FREE_REUSABLE); /* macOS mimicing AIX disclaim() */
+    madvise(ptr, size, MADV_FREE_REUSABLE); /* macOS mimicking AIX disclaim() */
 # elif defined MADV_PURGE /* Illumos */
-    madvise(ptr, size, MADV_PURGE); /* Illumos mimicing AIX disclaim() */
+    madvise(ptr, size, MADV_PURGE); /* Illumos mimicking AIX disclaim() */
 # elif defined MADV_FREE
     /* FreeBSD, NetBSD, OpenBSD, Dragonfly BSD, OpenSolaris, Apple macOS */
     madvise(ptr, size, MADV_FREE); /* allow lazy zeroing out */

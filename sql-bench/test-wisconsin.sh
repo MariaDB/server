@@ -35,7 +35,7 @@ if ($opt_small_test)
 }
 
 ####
-####  Connect and start timeing
+####  Connect and start timing
 ####
 
 $dbh = $server->connect();

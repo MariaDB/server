@@ -967,7 +967,7 @@ try_and_report("Automatic row id", "automatic_rowid",
    ["TRUNC","trunc","trunc(18.18,-1)",10,0], # oracle
    ["UID","uid","uid",0,2], # oracle uid from user
    ["UNIX_TIMESTAMP","unix_timestamp","unix_timestamp()",0,2],
-   ["USERENV","userenv","userenv",0,2], # oracle user enviroment
+   ["USERENV","userenv","userenv",0,2], # oracle user environment
    ["VERSION","version","version()",0,2],
    ["automatic num->string convert","auto_num2string","concat('a',2)","a2",1],
    ["automatic string->num convert","auto_string2num","'1'+2",3,0],

@@ -38,7 +38,7 @@ static const char HEX_DIGITS[]= "0123456789abcdef";
 
   @return Completion status.
   @retval true  - error, the given string does not represent an IPv4-address.
-  @retval false - ok, the string has been converted sucessfully.
+  @retval false - ok, the string has been converted successfully.
 
   @note The problem with inet_pton() is that it treats leading zeros in
   IPv4-part differently on different platforms.
@@ -162,7 +162,7 @@ bool Inet4::ascii_to_fbt(const char *str, size_t str_length)
 
   @return Completion status.
   @retval true  - error, the given string does not represent an IPv6-address.
-  @retval false - ok, the string has been converted sucessfully.
+  @retval false - ok, the string has been converted successfully.
 
   @note The problem with inet_pton() is that it treats leading zeros in
   IPv4-part differently on different platforms.
@@ -361,7 +361,7 @@ bool Inet6::ascii_to_fbt(const char *str, size_t str_length)
 
   @param[in] ipv4 IPv4-address data (byte array)
   @param[out] dst A buffer to store string representation of IPv4-address.
-  @param[in]  dstsize Number of bytes avaiable in "dst"
+  @param[in]  dstsize Number of bytes available in "dst"
 
   @note The problem with inet_ntop() is that it is available starting from
   Windows Vista, but the minimum supported version is Windows 2000.

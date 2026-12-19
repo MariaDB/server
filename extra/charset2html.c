@@ -96,7 +96,7 @@ static void print_cs(CHARSET_INFO *cs)
     if ((ch[i].uni >= 0x80) && (ch[i].uni <= 0x9F))
     {
       /* 
-       Control characters 0x0080..0x009F are dysplayed by some
+       Control characters 0x0080..0x009F are displayed by some
        browsers as if they were letters. Don't print them to
        avoid confusion.
       */

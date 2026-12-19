@@ -15,7 +15,7 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
 /*
-Read and write locks for Posix threads. All tread must acquire
+Read and write locks for Posix threads. All threads must acquire
 all locks it needs through thr_multi_lock() to avoid dead-locks.
 A lock consists of a master lock (THR_LOCK), and lock instances
 (THR_LOCK_DATA).
@@ -77,7 +77,7 @@ The lock algorithm allows one to have one TL_WRITE_CONCURRENT_INSERT or
 one TL_WRITE_DELAYED lock at the same time as multiple read locks.
 
 In addition, if lock->allow_multiple_concurrent_insert is set then there can
-be any number of TL_WRITE_CONCURRENT_INSERT locks aktive at the same time.
+be any number of TL_WRITE_CONCURRENT_INSERT locks active at the same time.
 */
 
 #if !defined(MAIN) && !defined(DBUG_OFF) && !defined(EXTRA_DEBUG)
@@ -510,7 +510,7 @@ wait_for_lock(struct st_lock_list *wait, THR_LOCK_DATA *data,
     if not, it calls wait_for_lock(). Here it unlocks the table lock
     while waiting on a condition. The sync point is located before this
     wait for condition. If we have a waiting action here, we hold the
-    the table locks mutex all the time. Any attempt to look at the table
+    table locks mutex all the time. Any attempt to look at the table
     lock by another thread blocks it immediately on lock->mutex. This
     can easily become an unexpected and unobvious blockage. So be
     warned: Do not request a WAIT_FOR action for the 'wait_for_lock'

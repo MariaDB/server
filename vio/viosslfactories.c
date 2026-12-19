@@ -559,7 +559,7 @@ new_VioSSLAcceptorFd(const char *key_file, const char *cert_file,
   struct st_VioSSLFd *ssl_fd;
   int verify= SSL_VERIFY_PEER | SSL_VERIFY_CLIENT_ONCE;
 
-  /* Init the the VioSSLFd as a "acceptor" ie. the server side */
+  /* Init the VioSSLFd as an "acceptor" ie. the server side */
   if (!(ssl_fd= new_VioSSLFd(key_file, cert_file, ca_file, ca_path, cipher,
                              FALSE, error, crl_file, crl_path, tls_version, passphrase)))
   {

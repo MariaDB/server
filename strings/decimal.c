@@ -221,7 +221,7 @@ static inline int ROUND_UP(int x)
   SYNOPSIS
     max_decimal()
     precision/scale - see decimal_bin_size() below
-    to              - decimal where where the result will be stored
+    to              - decimal where the result will be stored
                       to->buf and to->len must be set.
 */
 
@@ -521,7 +521,7 @@ static void digits_bounds(decimal_t *from, int *start_result, int *end_result)
     beg/end bounds of decimal digits (see digits_bounds())
 
   NOTE
-    Result fitting in the buffer should be garanted.
+    Result fitting in the buffer should be guaranteed.
     'shift' have to be from 1 to DIG_PER_DEC1-1 (inclusive)
 */
 
@@ -551,7 +551,7 @@ void do_mini_left_shift(decimal_t *dec, int shift, int beg, int last)
     beg/end bounds of decimal digits (see digits_bounds())
 
   NOTE
-    Result fitting in the buffer should be garanted.
+    Result fitting in the buffer should be guaranteed.
     'shift' have to be from 1 to DIG_PER_DEC1-1 (inclusive)
 */
 
@@ -781,7 +781,7 @@ int decimal_shift(decimal_t *dec, int shift)
   SYNOPSIS
     internal_str2decl()
       from    - value to convert. Doesn't have to be \0 terminated!
-      to      - decimal where where the result will be stored
+      to      - decimal where the result will be stored
                 to->buf and to->len must be set.
       end     - Pointer to pointer to end of string. Will on return be
 		set to the char after the last used character

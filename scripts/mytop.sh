@@ -367,7 +367,7 @@ if ($has_is_processlist == 1)
     if ($has_time_ms == 1)
     {
         ## Check if the server has the STAGE column on the I_S.PROCESSLIST
-        ## table (MariaDB) to retreive query completion information
+        ## table (MariaDB) to retrieve query completion information
         $has_progress = Execute("SELECT /*mytop*/ 1 FROM INFORMATION_SCHEMA.COLUMNS
                                 WHERE TABLE_SCHEMA = 'information_schema' AND
                                 TABLE_NAME = 'PROCESSLIST' AND
@@ -1047,7 +1047,7 @@ sub GetData()
         {
             ## To avoid warnings if the OS is not Linux
             open (my $fh, "<", "/proc/loadavg");
-            ## Only the first 3 values are interresting
+            ## Only the first 3 values are interesting
             $l = join(" ", (split /\s+/, <$fh>)[0..2]);
             close $fh;
         }

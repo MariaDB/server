@@ -179,7 +179,7 @@ my_bool check_datetime_range(const MYSQL_TIME *ltime);
 /*
   Accurate only for the past couple of centuries.
   Also works with 2 digit year 01-99 (1971-2069)
-  Year 0 is ignored as MariaDB uses year 0 as 'not specifed'. This
+  Year 0 is ignored as MariaDB uses year 0 as 'not specified'. This
   matches how things how leap year was calculated in calc_days_in_year().
 */
 

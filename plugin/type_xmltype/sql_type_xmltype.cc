@@ -342,7 +342,7 @@ err:
   as it can fit into LONG BLOB without any loss.
   But in any case values themselves can be invalid XML-s.
 
-  TODO: when the replication start sending UDT informatio,
+  TODO: when the replication start sending UDT information,
   we should only return CONV_TYPE_PRECISE for the XMLTYPE.
 */
 enum_conv_type

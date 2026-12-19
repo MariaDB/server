@@ -538,7 +538,7 @@ size_t swift_auth_header_read_cb(char *ptr, size_t size, size_t nmemb,
 
 /*********************************************************************//**
 Authenticate against Swift TempAuth. Fills swift_auth_info struct.
-Uses creadentials privided as global variables.
+Uses credentials provided as global variables.
 @returns true if access is granted and token received. */
 static
 bool
@@ -2189,7 +2189,7 @@ swift_parse_keystone_response_v2(char *response, size_t response_length,
 
 /*********************************************************************//**
 Authenticate against Swift TempAuth. Fills swift_auth_info struct.
-Uses creadentials privided as global variables.
+Uses credentials provided as global variables.
 @returns true if access is granted and token received. */
 static
 bool
@@ -2456,7 +2456,7 @@ size_t keystone_v3_header_cb(char *ptr, size_t size, size_t nmemb, void *data)
 
 /*********************************************************************//**
 Authenticate against Swift TempAuth. Fills swift_auth_info struct.
-Uses creadentials privided as global variables.
+Uses credentials provided as global variables.
 @returns true if access is granted and token received. */
 static
 bool

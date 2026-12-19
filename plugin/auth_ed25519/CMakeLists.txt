@@ -15,7 +15,7 @@ INCLUDE_DIRECTORIES(${CMAKE_CURRENT_SOURCE_DIR})
 
 ADD_CONVENIENCE_LIBRARY(ref10 ${REF10_SOURCES})
 IF(MSVC)
-   # Silence conversion (integer truncantion) warnings from reference code
+   # Silence conversion (integer truncation) warnings from reference code
   SET_SOURCE_FILES_PROPERTIES(${REF10_SOURCES} PROPERTY COMPILE_FLAGS "/wd4244 /wd4146")
 ENDIF()
 

@@ -46,7 +46,7 @@ Example:
 2;770A8A65DA156D24EE2A093277530142770A8A65DA156D24EE2A093277530142
 
 1 is the key identifier which can be used for table creation,
-it is followed by a AES key
+it is followed by an AES key
 
 The key file could be encrypted and the key to decrypt the file can
 be given with the optional file_key_management_filekey

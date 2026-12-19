@@ -1166,7 +1166,7 @@ dynamic_column_decimal_store(DYNAMIC_COLUMN *str,
 /**
   Prepare the value to be used as decimal.
 
-  @param value           The value structure which sould be setup.
+  @param value           The value structure which should be setup.
 */
 
 void mariadb_dyncol_prepare_decimal(DYNAMIC_COLUMN_VALUE *value)
@@ -2814,7 +2814,7 @@ dynamic_column_update_copy(DYNAMIC_COLUMN *str, PLAN *plan,
         }
         else
         {
-          nm= uint2korr(read);                    /* Column nummber */
+          nm= uint2korr(read);                    /* Column number */
           key= &nm;
         }
       }
@@ -2995,7 +2995,7 @@ dynamic_column_update_move_left(DYNAMIC_COLUMN *str, PLAN *plan,
         uint nm;
         DYNAMIC_COLUMN_TYPE tp;
 
-        nm= uint2korr(read);                    /* Column nummber */
+        nm= uint2korr(read);                    /* Column number */
         if (type_and_offset_read_num(&tp, &offs, read + COLUMN_NUMBER_SIZE,
                                      offset_size))
           return ER_DYNCOL_FORMAT;
@@ -3184,7 +3184,7 @@ dynamic_column_update_move_right(DYNAMIC_COLUMN *str, PLAN *plan,
         uint nm;
         DYNAMIC_COLUMN_TYPE tp;
 
-        nm= uint2korr(read);                    /* Column nummber */
+        nm= uint2korr(read);                    /* Column number */
         type_and_offset_read_num(&tp, &offs, read + COLUMN_NUMBER_SIZE,
                                  offset_size);
         if (k > start && offs < first_offset)
@@ -3514,7 +3514,7 @@ dynamic_column_update_many_fmt(DYNAMIC_COLUMN *str,
     }
     else
     {
-      /* Data did not exists. Add if it it's not NULL */
+      /* Data did not exists. Add if it's not NULL */
 
       if (plan[i].val->type == DYN_COL_NULL)
       {

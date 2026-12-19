@@ -31,7 +31,7 @@
 # --cmp      ==> Compare --server with one of the others (mysql/mSQL/Pg/Solid)
 # --comments ==> everything you want to say such as the extra options you
 #                gave to the db server. (use --comments="xxx xxx xxx"
-# --machine  ==> Give a OS/machine id for your logfiles.
+# --machine  ==> Give an OS/machine id for your logfiles.
 # --log	     ==> puts output in output/RUN-server-machine-cmp-$opt_cmp
 
 use DBI;

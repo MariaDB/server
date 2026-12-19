@@ -42,7 +42,7 @@ static int qa_auth_interface (MYSQL_PLUGIN_VIO *vio, MYSQL_SERVER_AUTH_INFO *inf
   if (strcmp((const char *) pkt, info->auth_string))
     return CR_ERROR;
 
-/* Check the contens of components of info */
+/* Check the contents of components of info */
   if (strcmp(info->user_name, "qa_test_1_user")== 0)
   {
     if (info->user_name_length != 14)

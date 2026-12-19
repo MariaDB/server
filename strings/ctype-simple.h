@@ -19,7 +19,7 @@
 
 #undef DBUG_ASSERT_AS_PRINTF
 #include <my_global.h>		/* Define standard vars */
-#include "m_string.h"		/* Exernal definitions of string functions */
+#include "m_string.h"		/* External definitions of string functions */
 
 
 size_t

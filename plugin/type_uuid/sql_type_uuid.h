@@ -92,7 +92,7 @@ public:
     {
       if (!(str= get_two_digits(&m_buffer[oidx], str, end)))
         goto err;
-      // Allow hypheps after two digits, but not after the last digit
+      // Allow hyphens after two digits, but not after the last digit
       if (oidx + 1 < binary_length())
         str+= skip_hyphens(str, end);
     }
@@ -291,7 +291,7 @@ public:
     This makes replication between UUID and BINARY(16) simpler:
 
     Transferring by compressing the in-record representation would require
-    extending the binary log format to put the extact data type name into
+    extending the binary log format to put the exact data type name into
     the column metadata.
   */
   static uchar *pack(uchar *to, const uchar *from)

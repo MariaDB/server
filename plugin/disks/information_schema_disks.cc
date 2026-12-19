@@ -46,7 +46,7 @@
   FreeBSD/OpenBSD/DragonFly/macOS (statfs) NetBSD (statvfs) uses getmntinfo().
   Linux can use getmntent_r(), but we've just used getmntent for simplification.
   Linux/Solaris/AIX/HP-UX uses setmntent()/getmntent().
-  Solaris uses getmntent() with a diffent prototype, return structure, and
+  Solaris uses getmntent() with a different prototype, return structure, and
     no setmntent(fopen instead)
 */
 #if defined(HAVE_GETMNTINFO_TAKES_statvfs) || defined(HAVE_GETMNTENT)

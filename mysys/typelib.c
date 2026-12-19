@@ -179,7 +179,7 @@ const char *get_type(TYPELIB *typelib, uint nr)
                 found or 0 if there was no error
 
   @retval
-    a integer representation of the supplied string
+    an integer representation of the supplied string
 */
 
 my_ulonglong find_typeset(const char *x, TYPELIB *lib, int *err)

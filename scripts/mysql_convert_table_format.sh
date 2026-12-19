@@ -130,7 +130,7 @@ sub usage
 Conversion of a MariaDB tables to other storage engines
 
  Usage: $0 database [table[ table ...]]
- If no tables has been specifed, all tables in the database will be converted.
+ If no tables have been specified, all tables in the database will be converted.
  You can also use wildcards, ie "my%"
 
  The following options are available:

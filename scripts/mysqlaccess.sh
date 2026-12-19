@@ -351,7 +351,7 @@ _TODO
 #
 #    1.First sort all entries by host by putting host without wildcards first,
 #      after this host with wildcards and entries with host = ".
-#      Under each host sort user by the same criterias.
+#      Under each host sort user by the same criteria.
 #    2.Get grant for user from the "db" table.
 #    3.If hostname is "empty" for the found entry, AND the privileges with
 #      the privileges for the host in "host" table.
@@ -718,7 +718,7 @@ if ($Param{'edit'} and $nerror=MySQLaccess::Grant::ReadTables('tmp')) {
 }
 
 #---------------------------------
-# reload temporay grant-tables 
+# reload temporary grant-tables 
 # with data from original ones
 if ( defined($Param{'copy'}) ) {
    $nerror=MySQLaccess::DB::LoadTmpTables();
@@ -1006,7 +1006,7 @@ BEGIN {
 #  Connecting to the MYSQL DB
 # ======================================
 # sub OpenConnection
-#  Open an connection to the mysql-db
+#  Open a connection to the mysql-db
 #  questions to MYSQL_Q
 #  answers from MYSQL_A
 # ======================================
@@ -1330,7 +1330,7 @@ sub CommitGrantTables {
     MySQLaccess::Debug::Print(2,"Making backup of original grant-tables...");
     BackupGrantTables();
 
-    ## Copy data from temporay tables to grant-tables
+    ## Copy data from temporary tables to grant-tables
     foreach $tbl (keys(%tables)) {
        print STDERR "$tbl -> $tables{$tbl}\n";
        MySQLaccess::Debug::Print(2,"Loading data $tables{$tbl} -> $tbl.");
@@ -2228,7 +2228,7 @@ sub Get_grant_from_host {
 # ===========================================================
 # sub Default_Access_Rights():
 #  return (a reference to) a hash which holds all default
-#  priviliges currently defined in the grant-tables.
+#  privileges currently defined in the grant-tables.
 # ===========================================================
 sub Default_Access_Rights {
     my %right = ();
@@ -3090,7 +3090,7 @@ BEGIN {
 # ############################################
 # SQL, WILDCARDS and REGULAR EXPRESSIONS 
 # ============================================
-# translage SQL-expressions to Reg-expressions
+# translate SQL-expressions to Reg-expressions
 # ============================================
 sub SQL2Reg {
     my ($expr) = @_;
@@ -3106,7 +3106,7 @@ sub SQL2Reg {
     return $expr;
 }
 
-# translage WILDcards to Reg-expressions
+# translate WILDcards to Reg-expressions
 # ============================================
 sub Wild2Reg {
     my ($expr) = @_;

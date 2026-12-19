@@ -41,7 +41,7 @@ char *strmake(register char *dst, register const char *src, size_t length)
         to be one character larger to accommodate the terminating
         '\0'.  This is easy to get wrong, so we make sure we write to
         the entire length of the buffer to identify incorrect
-        buffer-sizes.  We only initialism the "unused" part of the
+        buffer-sizes.  We only initialize the "unused" part of the
         buffer here, a) for efficiency, and b) because dst==src is
         allowed, so initializing the entire buffer would overwrite the
         source-string. Also, we write a character rather than '\0' as

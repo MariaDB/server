@@ -195,7 +195,7 @@ static CHARSET_INFO *find_charset_data_inheritance_source(CHARSET_INFO *cs)
 /**
   Detect if "cs" needs further loading from csname.xml
   @param   cs    - the character set pointer
-  @retval  FALSE - if the current data (e.g. loaded from from Index.xml)
+  @retval  FALSE - if the current data (e.g. loaded from Index.xml)
                    is not enough to dump the character set and requires
                    further reading from the csname.xml file.
   @retval  TRUE  - if the current data is enough to dump,
@@ -310,7 +310,7 @@ void print_arrays(FILE *f, CHARSET_INFO *cs)
   own array (e.g. the default collation for the character set).
   We print the name of this array using cs0->name and return.
 
-  If array1 is not null, then the CHARSET_INFO being dumpled reuses
+  If array1 is not null, then the CHARSET_INFO being dumped reuses
   the array from another collation. We print the name of the array of
   the referenced collation using cs1->name and return.
 

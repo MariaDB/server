@@ -119,7 +119,7 @@ public:
     cb->m_iovec.iov_len= cb->m_len;
 
     // The whole operation since io_uring_get_sqe() and till io_uring_submit()
-    // must be atomical. This is because liburing provides thread-unsafe calls.
+    // must be atomic. This is because liburing provides thread-unsafe calls.
     std::lock_guard<std::mutex> _(mutex_);
 
     io_uring_sqe *sqe= io_uring_get_sqe(&uring_);

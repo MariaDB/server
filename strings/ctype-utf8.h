@@ -22,7 +22,7 @@
 #define IS_CONTINUATION_BYTE(c)   (((uchar) (c) ^ 0x80) < 0x40)
 
 /*
-  Check MB2 character assuming that b0 is alredy known to be >= 0xC2.
+  Check MB2 character assuming that b0 is already known to be >= 0xC2.
   Use this macro if the caller already checked b0 for:
   - an MB1 character
   - an unused gap between MB1 and MB2HEAD

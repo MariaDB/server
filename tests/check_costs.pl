@@ -16,7 +16,7 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1335  USA
 
-# This is a test that runs queries to meassure if the MariaDB cost calculations
+# This is a test that runs queries to measure if the MariaDB cost calculations
 # are reasonable.
 #
 # The following test are run:
@@ -114,7 +114,7 @@ $opt_table_name="check_costs" if (!defined($opt_table_name));
 $base_table="$opt_db.$opt_table_name";
 
 ####
-####  Start timeing and start test
+####  Start timing and start test
 ####
 
 $|= 1;				# Autoflush
@@ -405,7 +405,7 @@ sub setup()
           die "Got error on '$query': " . $dbh->errstr . "\n";
     }
 
-    # Set variables that may interfer with timings
+    # Set variables that may interfere with timings
     $query= "set \@\@optimizer_switch='index_condition_pushdown=off'";
     $sth= $dbh->do($query) ||
         die "Got error on '$query': " . $dbh->errstr . "\n";
@@ -508,7 +508,7 @@ sub index_scan()
 }
 
 # Index scan with 2 key parts
-# This is to check how the number of key parts affects the timeings
+# This is to check how the number of key parts affects the timings
 
 sub index_scan_4_parts()
 {

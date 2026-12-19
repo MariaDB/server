@@ -25,7 +25,7 @@
 #define RENAME_MAX_RETRIES 50
 
 /*
-  On Windows, bad 3rd party programs (backup or anitivirus, or something else)
+  On Windows, bad 3rd party programs (backup or antivirus, or something else)
   can have file open with a sharing mode incompatible with renaming, i.e they
   won't use FILE_SHARE_DELETE when opening file.
 
