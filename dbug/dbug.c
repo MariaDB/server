@@ -2059,7 +2059,7 @@ static void DbugExit(const char *why)
  *  DESCRIPTION
  *
  *      Allocate more memory for debugger runtime support functions.
- *      Failure to to allocate the requested number of bytes is
+ *      Failure to allocate the requested number of bytes is
  *      immediately fatal to the current process.  This may be
  *      rather unfriendly behavior.  It might be better to simply
  *      print a warning message, freeze the current debugger cs,

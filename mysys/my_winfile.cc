@@ -33,7 +33,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
   Implemented are
   - POSIX routines(e.g open, read, lseek ...)
   - Some ANSI C stream routines (fopen, fdopen, fileno, fclose)
-  - Windows CRT equvalients (my_get_osfhandle, open_osfhandle)
+  - Windows CRT equivalents (my_get_osfhandle, open_osfhandle)
 
   Worth to note:
   - File descriptors used here are located in a range that is not compatible 
@@ -499,7 +499,7 @@ size_t my_win_write(File fd, const uchar *Buffer, size_t Count)
   if(my_get_open_flags(fd) & _O_APPEND)
   {
     /*
-       Atomic append to the end of file is is done by special initialization of 
+       Atomic append to the end of file is done by special initialization of 
        the OVERLAPPED structure. See MSDN WriteFile documentation for more info.
     */
     memset(&ov, 0, sizeof(ov));

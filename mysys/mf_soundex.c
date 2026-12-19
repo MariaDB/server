@@ -99,7 +99,7 @@ static char get_scode(CHARSET_INFO * cs,char **ptr, pbool remove_garbage)
   if (ch < 'A' || ch > 'Z')
   {
     if (my_isalpha(cs,ch))		/* If extended alfa (country spec) */
-      return '0';			/* threat as vokal */
+      return '0';			/* treat as vowel */
     return 0;				/* Can't map */
   }
   return(soundex_map[ch-'A']);

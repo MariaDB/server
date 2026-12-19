@@ -19,8 +19,8 @@
   Caсhing of files with only does (sequential) read or writes of fixed-
   length records. A read isn't allowed to go over file-length. A read is ok
   if it ends at file-length and next read can try to read after file-length
-  (and get a EOF-error).
-  Possibly use of asyncronic io.
+  (and get an EOF-error).
+  Possibly use of asynchronous io.
   macros for read and writes for faster io.
   Used instead of FILE when reading or writing whole files.
   One can change info->pos_in_file to a higher value to skip bytes in file if
@@ -188,7 +188,7 @@ init_functions(IO_CACHE* info)
   SYNOPSOS
     init_io_cache_ext()
     info		cache handler to initialize
-    file		File that should be associated to to the handler
+    file		File that should be associated to the handler
 			If == -1 then real_open_cached_file()
 			will be called when it's time to open file.
     cachesize		Size of buffer to allocate for read/write
@@ -239,7 +239,7 @@ int init_io_cache_ext(IO_CACHE *info, File file, size_t cachesize,
         seek_not_done that will make us again try to seek() later and fail.
 
         Additionally, if we're supposed to start somewhere other than the
-        the beginning of whatever this file is, then somebody made a bad
+        beginning of whatever this file is, then somebody made a bad
         assumption.
       */
       DBUG_ASSERT(seek_offset == 0);
@@ -736,7 +736,7 @@ int _my_b_cache_read(IO_CACHE *info, uchar *Buffer, size_t Count)
   }
 
   /*
-    Calculate, how much we are within a IO_SIZE block. Ideally this
+    Calculate, how much we are within an IO_SIZE block. Ideally this
     should be zero.
   */
   diff_length= (size_t) (pos_in_file & (IO_SIZE-1));
@@ -829,7 +829,7 @@ int _my_b_cache_read(IO_CACHE *info, uchar *Buffer, size_t Count)
 	   length == (size_t) -1)
     {
       /*
-        We got an read error, or less than requested (end of file).
+        We got a read error, or less than requested (end of file).
         If not a read error, copy, what we got.
       */
       if (length != (size_t) -1)

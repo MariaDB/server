@@ -17,7 +17,7 @@
 # Software Foundation, Inc., 51 Franklin St, Fifth Floor, Boston,
 # MA 02110-1335  USA
 #
-# start initialition
+# start initialization
 #
 
 $VER = "1.0";
@@ -280,7 +280,7 @@ sub odbc_to_sql
 }
 
 #
-# return an array with 1 for all coumns that we have to quote
+# return an array with 1 for all columns that we have to quote
 #
 					      
 sub get_columns_to_quote($sth)

@@ -350,8 +350,8 @@ int get_defaults_options(char **argv)
     load_defaults()
     conf_file			Basename for configuration file to search for.
     				If this is a path, then only this file is read.
-    groups			Which [group] entrys to read.
-				Points to an null terminated array of pointers
+    groups			Which [group] entries to read.
+				Points to a null terminated array of pointers
     argc			Pointer to argc of original program
     argv			Pointer to argv of original program
 
@@ -377,8 +377,8 @@ int load_defaults(const char *conf_file, const char **groups,
     my_load_defaults()
     conf_file			Basename for configuration file to search for.
     				If this is a path, then only this file is read.
-    groups			Which [group] entrys to read.
-				Points to an null terminated array of pointers
+    groups			Which [group] entries to read.
+				Points to a null terminated array of pointers
     argc			Pointer to argc of original program
     argv			Pointer to argv of original program
     default_directories         Pointer to a location where a pointer to the
@@ -652,7 +652,7 @@ static int search_default_file_with_ext(struct handle_option_ctx *ctx,
       the ROFS is protecting the file.
 
       An ideal, race free, implementation would do fstat / fstatvfs / ioctl
-      for permission, read only filesystem, and immutability resprectively.
+      for permission, read only filesystem, and immutability respectively.
     */
     if ((stat_info.st_mode & S_IWOTH) &&
 	(stat_info.st_mode & S_IFMT) == S_IFREG &&

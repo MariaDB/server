@@ -1002,7 +1002,7 @@ bool prepare(const char *target_dir) {
           - aria_log_control  (with last_logno==1)
           - aria_log.00000001 (last_logno)
           - aria_log.00000002 (last_logno+1, the extra log file)
-          This can happen if during the ealier run of
+          This can happen if during the earlier run of
           "mariadb-backup --backup" a log rotate happened.
           The extra log file is copied to the backup directory,
           but last_logno in aria_log_control does not get updated.

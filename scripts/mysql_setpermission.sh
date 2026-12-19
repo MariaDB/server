@@ -21,7 +21,7 @@
 ##
 ##        Permission setter for MySQL
 ##
-##        mady by Luuk de Boer (luuk@wxs.nl) 1998.
+##        made by Luuk de Boer (luuk@wxs.nl) 1998.
 ##        it's made under GPL ...:-))
 ##
 ##

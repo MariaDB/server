@@ -2246,7 +2246,7 @@ int cat_file(DYNAMIC_STRING* ds, const char* filename, uint max_lines)
       p++;
     }
   }
-  /* Output any chars that migh be left */
+  /* Output any chars that might be left */
   *p= 0;
   replace_dynstr_append_mem(ds, start, p-start);
 
@@ -2994,7 +2994,7 @@ VAR *var_obtain(const char *name, int len)
 
 /*
   - if variable starts with a $ it is regarded as a local test variable
-  - if not it is treated as a environment variable, and the corresponding
+  - if not it is treated as an environment variable, and the corresponding
   environment variable will be updated
 */
 
@@ -3129,7 +3129,7 @@ void revert_properties()
   Also assign each column of the result set to
   variable "$<var_name>_<column_name>"
   Thus the tab separated output can be read from $<var_name> and
-  and each individual column can be read as $<var_name>_<col_name>
+  each individual column can be read as $<var_name>_<col_name>
 
 */
 
@@ -3774,7 +3774,7 @@ static int replace(DYNAMIC_STRING *ds_str,
 /**
   Check if background execution of command was requested.
   Like in Unix shell, we assume background execution of the last
-  character in command is a ampersand (we do not tokenize though)
+  character in command is an ampersand (we do not tokenize though)
 */
 static bool is_background_command(const DYNAMIC_STRING *ds)
 {
@@ -4051,7 +4051,7 @@ int do_modify_var(struct st_command *command,
   If mysqltest is executed from cygwin shell, the command will be
   executed in the "windows command interpreter" cmd.exe and we prepend "sh"
   to make it be executed by cygwins "bash". Thus commands like "rm",
-  "mkdir" as well as shellscripts can executed by "system" in Windows.
+  "mkdir" as well as shellscripts can be executed by "system" in Windows.
 
 */
 
@@ -5098,7 +5098,7 @@ void do_send_quit(struct st_command *command)
   <db> - default database
 
   Changes the user and causes the database specified by db to become
-  the default (current) database for the the current connection.
+  the default (current) database for the current connection.
 
 */
 
@@ -8041,7 +8041,7 @@ void handle_expr_function_call(enum func_type func_type,
   DESCRIPTION
   let $<var_name>=<var_val><delimiter>
 
-  <var_name>  - is the string string found between the $ and =
+  <var_name>  - is the string found between the $ and =
   <var_val>   - is the content between the = and <delimiter>, it may span
   multiple line and contain any characters except <delimiter>
   <delimiter> - is a string containing of one or more chars, default is ;
@@ -9039,7 +9039,7 @@ int connect_n_handle_errors(struct st_command *command,
 
       There are various user-limits of which only max_user_connections
       and max_connections_per_hour apply at connect time. For the
-      the second to create a race in our logic, we'd need a limits
+      second to create a race in our logic, we'd need a limits
       test that runs without a FLUSH for longer than an hour, so we'll
       stay clear of trying to work out which exact user-limit was
       exceeded.
@@ -10735,7 +10735,7 @@ int parse_args(int argc, char **argv)
   str_to_file2
   fname - name of file to truncate/create and write to
   str - content to write to file
-  size - size of content witten to file
+  size - size of content written to file
   append - append to file instead of overwriting old file
 */
 
@@ -10770,7 +10770,7 @@ void str_to_file2(const char *fname, char *str, size_t size, my_bool append)
   str_to_file
   fname - name of file to truncate/create and write to
   str - content to write to file
-  size - size of content witten to file
+  size - size of content written to file
 */
 
 void str_to_file(const char *fname, char *str, size_t size)
@@ -11847,7 +11847,7 @@ int read_stmt_results(MYSQL_STMT* stmt,
   /*
     If we got here the statement succeeded and was expected to do so,
     get data. Note that this can still give errors found during execution!
-    Store the result of the query if if will return any fields
+    Store the result of the query if it will return any fields
   */
   if (mysql_stmt_field_count(stmt) && mysql_stmt_store_result(stmt))
   {
@@ -12198,7 +12198,7 @@ end:
 /*
  prepare query using prepared statement C API
 
-  SYNPOSIS
+  SYNOPSIS
   run_prepare_stmt
   mysql - mysql handle
   command - current command pointer
@@ -12265,7 +12265,7 @@ void run_prepare_stmt(struct st_connection *cn, struct st_command *command,
 /*
  bind parameters for a prepared statement C API
 
-  SYNPOSIS
+  SYNOPSIS
   run_bind_stmt
   mysql - mysql handle
   command - current command pointer
@@ -12362,7 +12362,7 @@ void run_bind_stmt(struct st_connection *cn, struct st_command *command,
 /*
  execute query using prepared statement C API
 
-  SYNPOSIS
+  SYNOPSIS
   run_axecute_stmt
   mysql - mysql handle
   command - current command pointer
@@ -12444,7 +12444,7 @@ void run_execute_stmt(struct st_connection *cn, struct st_command *command,
   /*
     If we got here the statement succeeded and was expected to do so,
     get data. Note that this can still give errors found during execution!
-    Store the result of the query if if will return any fields
+    Store the result of the query if it will return any fields
   */
   if (mysql_stmt_field_count(stmt) && mysql_stmt_store_result(stmt))
   {
@@ -12573,7 +12573,7 @@ end:
 /*
  close a prepared statement C API
 
-  SYNPOSIS
+  SYNOPSIS
   run_close_stmt
   mysql - mysql handle
   command - current command pointer
@@ -13269,7 +13269,7 @@ static void init_signal_handling(void)
   _CrtSetReportMode(_CRT_ASSERT, _CRTDBG_MODE_FILE);
   _CrtSetReportFile(_CRT_ASSERT, _CRTDBG_FILE_STDERR);
 
-  /* Do not not display the a error message box. */
+  /* Do not display the a error message box. */
   mode= SetErrorMode(0) | SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX;
   SetErrorMode(mode);
 
@@ -14122,7 +14122,7 @@ ulonglong timer_now(void)
   Get arguments for replace_columns. The syntax is:
   replace-column column_number to_string [column_number to_string ...]
   Where each argument may be quoted with ' or "
-  A argument may also be a variable, in which case the value of the
+  An argument may also be a variable, in which case the value of the
   variable is replaced.
 */
 
@@ -14200,7 +14200,7 @@ void free_pointer_array(POINTER_ARRAY *pa);
   Get arguments for replace. The syntax is:
   replace from to [from to ...]
   Where each argument may be quoted with ' or "
-  A argument may also be a variable, in which case the value of the
+  An argument may also be a variable, in which case the value of the
   variable is replaced.
 */
 

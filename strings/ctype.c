@@ -1054,7 +1054,7 @@ my_is_printable(my_wc_t wc)
       U+0100 .. U+10FFFF   As of Unicode-6.1.0, this range does not have any
                            characters of the "Cc" (Other, control) category.
                            Should be mostly safe to print.
-                           Except for the surrogate halfs,
+                           Except for the surrogate halves,
                            which are encoding components, not real characters.
   */
   if (wc >= 0x20 && wc <= 0x7E) /* Quickly detect ASCII printable */
@@ -1065,7 +1065,7 @@ my_is_printable(my_wc_t wc)
     return (wc == '\r' || wc == '\n' || wc == '\t');
   }
   /*
-    Surrogate halfs (when alone) print badly in terminals:
+    Surrogate halves (when alone) print badly in terminals:
       SELECT _ucs2 0xD800;
     Let's escape them as well.
   */

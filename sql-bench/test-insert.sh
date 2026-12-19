@@ -97,7 +97,7 @@ for ($i=0 ; $i < $opt_loop_count ; $i++)
 $total_rows=$opt_loop_count*3;
 
 ####
-####  Connect and start timeing
+####  Connect and start timing
 ####
 $start_time=new Benchmark;
 $dbh = $server->connect();
@@ -1942,7 +1942,7 @@ sub check_or_range
 	fetch_all_rows($dbh,$query . $in_part) or die $DBI::errstr;
 	$count++;
       }
-      # Do it a little harder by setting a extra range
+      # Do it a little harder by setting an extra range
       defined(($rows=fetch_all_rows($dbh,"$query($or_part) and $column < 10"))) or die $DBI::errstr;
       $found+=$rows;
     }

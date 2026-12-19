@@ -188,7 +188,7 @@ int sigwait(sigset_t *setp, int *sigp)
 ** is permanently modified to reflect the signal set. This is done to get
 ** a much faster implementation.
 **
-** This implementation uses a extra thread to handle the signals and one
+** This implementation uses an extra thread to handle the signals and one
 ** must always call sigwait() with the same signal mask!
 **
 ** BSDI 3.0 NOTE:

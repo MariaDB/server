@@ -125,7 +125,7 @@ struct my_alignment_imp { double m1; };
 /**
   A POD type with a given size and alignment.
 
-  @remark If the compiler does not support a alignment attribute
+  @remark If the compiler does not support an alignment attribute
           (MY_ALIGN macro), the default alignment of a double is
           used instead.
 

@@ -44,7 +44,7 @@ print "1 select and 1 flush thread\n";
 $firsttable  = "bench_f1";
 
 ####
-####  Start timeing and start test
+####  Start timing and start test
 ####
 
 $start_time=new Benchmark;

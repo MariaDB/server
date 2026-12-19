@@ -43,7 +43,7 @@ print "Testing truncate from $opt_threads multiple connections $opt_loop_count t
 @testtables = ( ["bench_f31", "type=heap"]);
 
 ####
-####  Start timeing and start test
+####  Start timing and start test
 ####
 
 $start_time=new Benchmark;

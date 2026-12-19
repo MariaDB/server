@@ -56,7 +56,7 @@
 #define HA_OPEN_MERGE_TABLE		2048U
 #define HA_OPEN_FOR_CREATE              4096U
 #define HA_OPEN_FOR_DROP                (1U << 13) /* Open part of drop */
-#define HA_OPEN_GLOBAL_TMP_TABLE	(1U << 14) /* TMP table used by repliction */
+#define HA_OPEN_GLOBAL_TMP_TABLE	(1U << 14) /* TMP table used by replication */
 #define HA_OPEN_SIZE_TRACKING           (1U << 15)
 /*
   This is to signal that the table will not be cached by the caller

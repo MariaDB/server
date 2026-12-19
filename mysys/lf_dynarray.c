@@ -70,7 +70,7 @@ void lf_dynarray_destroy(LF_DYNARRAY *array)
 
 static const ulong dynarray_idxes_in_prev_levels[LF_DYNARRAY_LEVELS]=
 {
-  0, /* +1 here to to avoid -1's below */
+  0, /* +1 here to avoid -1's below */
   LF_DYNARRAY_LEVEL_LENGTH,
   LF_DYNARRAY_LEVEL_LENGTH * LF_DYNARRAY_LEVEL_LENGTH +
     LF_DYNARRAY_LEVEL_LENGTH,
@@ -81,7 +81,7 @@ static const ulong dynarray_idxes_in_prev_levels[LF_DYNARRAY_LEVELS]=
 
 static const ulong dynarray_idxes_in_prev_level[LF_DYNARRAY_LEVELS]=
 {
-  0, /* +1 here to to avoid -1's below */
+  0, /* +1 here to avoid -1's below */
   LF_DYNARRAY_LEVEL_LENGTH,
   LF_DYNARRAY_LEVEL_LENGTH * LF_DYNARRAY_LEVEL_LENGTH,
   LF_DYNARRAY_LEVEL_LENGTH * LF_DYNARRAY_LEVEL_LENGTH *

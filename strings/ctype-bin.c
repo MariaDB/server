@@ -116,7 +116,7 @@ size_t my_lengthsp_binary(CHARSET_INFO *cs __attribute__((unused)),
 
   SYNOPSIS
     my_strnncollsp_binary()
-    cs			Chararacter set
+    cs			Character set
     s			String to compare
     slen		Length of 's'
     t			String to compare
@@ -202,7 +202,7 @@ int my_strnncollsp_padspace_bin(const uchar *str, size_t length)
 
   SYNOPSIS
     my_strnncollsp_8bit_bin()
-    cs			Chararacter set
+    cs			Character set
     s			String to compare
     slen		Length of 's'
     t			String to compare

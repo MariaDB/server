@@ -186,7 +186,7 @@ static bool check_username_match(CtxtHandle *ctxt,
 
 /*
   Checks the security token extracted from SSPI context
-  for membership in specfied group.
+  for membership in specified group.
 
   @param ctxt  -  SSPI context
   @param group_name - group name to check membership against

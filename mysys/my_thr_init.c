@@ -15,7 +15,7 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
 /*
-  Functions to handle initializating and allocating of all mysys & debug
+  Functions to handle initializing and allocating of all mysys & debug
   thread variables.
 */
 
@@ -327,7 +327,7 @@ void my_thread_end(void)
 
   /*
     We need to disable DBUG early for this thread to ensure that the
-    the mutex calls doesn't enable it again
+    mutex calls doesn't enable it again
     To this we have to both do DBUG_POP() and also reset THR_KEY_mysys
     as the key is used by DBUG.
   */

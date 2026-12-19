@@ -34,7 +34,7 @@
 
 	This file defines functions my_strxfrm and my_strcoll for
 	C-like zero terminated strings and my_strnxfrm and my_strnncoll
-	for strings where the length comes as an parameter. Also
+	for strings where the length comes as a parameter. Also
 	defined here you will find function my_like_range that returns
 	index range strings for LIKE expression and the
 	MY_STRXFRM_MULTIPLY set to value 4 -- this is the ratio the

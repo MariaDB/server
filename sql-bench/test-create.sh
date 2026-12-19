@@ -68,7 +68,7 @@ print "Testing the speed of creating and dropping tables\n";
 print "Testing with $max_tables tables and $opt_loop_count loop count\n\n";
 
 ####
-####  Connect and start timeing
+####  Connect and start timing
 ####
 
 $dbh = $server->connect();

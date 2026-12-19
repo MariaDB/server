@@ -140,7 +140,7 @@ String* Item_func_inet_ntoa::val_str(String* str)
 
   @return Completion status.
   @retval NULL  Given string does not represent an IP-address.
-  @retval !NULL The string has been converted sucessfully.
+  @retval !NULL The string has been converted successfully.
 */
 
 String *Item_func_inet6_aton::val_str(String *buffer)

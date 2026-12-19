@@ -26,7 +26,7 @@
   my_error family functions have to be used according following rules:
   - if message have not parameters use my_message(ER_CODE, ER(ER_CODE), MYF(N))
   - if message registered use my_error(ER_CODE, MYF(N), ...).
-  - With some special text of errror message use:
+  - With some special text of error message use:
   my_printf_error(ER_CODE, format, MYF(N), ...)
 */
 

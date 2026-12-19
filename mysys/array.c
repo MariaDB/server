@@ -13,7 +13,7 @@
    along with this program; if not, write to the Free Software
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
-/* Handling of arrays that can grow dynamicly. */
+/* Handling of arrays that can grow dynamically. */
 
 #include "mysys_priv.h"
 #include "m_string.h"
@@ -486,7 +486,7 @@ int mem_root_allocate_dynamic(MEM_ROOT *mem_root,
     if (array->malloc_flags & MY_INIT_BUFFER_USED)
     {
        /*
-         In this senerio, the buffer is statically preallocated,
+         In this scenario, the buffer is statically preallocated,
          so we have to create an all-new malloc since we overflowed
        */
        if (!(new_ptr= (uchar *) alloc_root(mem_root,
@@ -499,7 +499,7 @@ int mem_root_allocate_dynamic(MEM_ROOT *mem_root,
     /* copy old elements first. */
     memcpy(new_ptr, array->buffer,
               array->max_element * array->size_of_element);
-    /* set the remainging memory to 0. */
+    /* set the remaining memory to 0. */
     memset(new_ptr+((array->max_element) * array->size_of_element), 0,
            (size - array->max_element) * array->size_of_element);
     array->buffer= new_ptr;

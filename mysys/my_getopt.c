@@ -1351,7 +1351,7 @@ double getopt_double_limit_value(double num, const struct my_option *optp,
 }
 
 /*
-  Get double value withing ranges
+  Get double value within ranges
 
   Evaluates and returns the value that user gave as an argument to a variable.
 

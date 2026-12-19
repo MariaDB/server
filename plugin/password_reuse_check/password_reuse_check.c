@@ -185,7 +185,7 @@ static int validate(const MYSQL_CONST_LEX_STRING *username,
 
   /*
     Store: username, hostname, password
-    (password first to make its rewriting password in memory simplier)
+    (password first to make its rewriting password in memory simpler)
   */
   store_str(store_str(store_str(buff, password), username), hostname);
   buff[key_len]= 0; // safety

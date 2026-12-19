@@ -449,7 +449,7 @@ static my_bool check_plugin_option(struct upgrade_ctx *ctx,
   get_argument()
   keyword		Include directive keyword
   kwlen		Length of keyword
-  ptr			Pointer to the keword in the line under process
+  ptr			Pointer to the keyword in the line under process
   line			line number
 
   RETURN
@@ -495,7 +495,7 @@ static char *get_argument(const char *keyword, size_t kwlen,
 static char *find_end_comment(char *ptr)
 {
   char quote= 0;	/* we are inside quote marks */
-  char escape= 0;	/* symbol is protected by escape chagacter */
+  char escape= 0;	/* symbol is protected by escape character */
 
   for (; *ptr; ptr++)
   {
@@ -1194,7 +1194,7 @@ static int process_default_file_with_ext(struct upgrade_ctx *ctx,
       the ROFS is protecting the file.
 
       An ideal, race free, implementation would do fstat / fstatvfs / ioctl
-      for permission, read only filesystem, and immutability resprectively.
+      for permission, read only filesystem, and immutability respectively.
     */
     if ((stat_info.st_mode & S_IWOTH) &&
 	(stat_info.st_mode & S_IFMT) == S_IFREG &&
@@ -1600,7 +1600,7 @@ static int process_default_file_with_ext(struct upgrade_ctx *ctx,
       {
         line_valid= FALSE;
 
-        /* We have alread validated that buff contains an '=' */
+        /* We have already validated that buff contains an '=' */
         check_if_socket(option, strchr(new_line, '=')+1);
         if ((opt_edit_mode == EDIT_MODE_INLINE ||
              opt_edit_mode == EDIT_MODE_LAST))

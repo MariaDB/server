@@ -61,7 +61,7 @@ $numtables = $#testtables+1;
 srand 100;			# Make random numbers repeatable
 
 ####
-####  Start timeing and start test
+####  Start timing and start test
 ####
 
 $start_time=new Benchmark;
@@ -210,7 +210,7 @@ sub test_insert
 
 #
 # select records
-# Do continously select over all tables as long as there is changed
+# Do continuously select over all tables as long as there is changed
 # rows in the table
 #
 
@@ -278,7 +278,7 @@ sub test_select_count
 
 #
 # select records
-# Do continously joins between the first and second table
+# Do continuously joins between the first and second table
 #
 
 sub test_join

@@ -14,7 +14,7 @@
    along with this program; if not, write to the Free Software
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
-/* The hash functions used for saveing keys */
+/* The hash functions used for saving keys */
 /* One of key_length or key_length_offset must be given */
 /* Key length of 0 isn't allowed */
 
@@ -794,7 +794,7 @@ void my_hash_replace(HASH *hash, HASH_SEARCH_STATE *current_record,
    If one of functions calls returns 1 then the iteration aborts
 
    @retval 0  ok
-   @retval 1  iteration aborted becasue action returned 1
+   @retval 1  iteration aborted because action returned 1
 */
 
 my_bool my_hash_iterate(HASH *hash, my_hash_walk_action action, void *argument)
