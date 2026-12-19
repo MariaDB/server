@@ -1,5 +1,6 @@
 /* Copyright (C) 2006 MySQL AB & MySQL Finland AB & TCX DataKonsult AB
    Copyright (C) 2009-2010 Monty Program Ab
+   Copyright (c) 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -123,7 +124,7 @@ int maria_delete(MARIA_HA *info,const uchar *record)
   {
     DBUG_PRINT("info", ("invalidator... '%s' (delete)",
                         share->open_file_name.str));
-    (*info->invalidator)(share->open_file_name.str);
+    (*info->invalidator)(share->open_file_name.str, info->external_ref);
     info->invalidator=0;
   }
   DBUG_RETURN(0);

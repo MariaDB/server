@@ -1,5 +1,6 @@
 /* Copyright (C) 2004-2008 MySQL AB & MySQL Finland AB & TCX DataKonsult AB
    Copyright (C) 2008-2009 Sun Microsystems, Inc.
+   Copyright (c) 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -309,7 +310,7 @@ int maria_write(MARIA_HA *info, const uchar *record)
   {
     DBUG_PRINT("info", ("invalidator... '%s' (update)",
                         share->open_file_name.str));
-    (*info->invalidator)(share->open_file_name.str);
+    (*info->invalidator)(share->open_file_name.str, info->external_ref);
     info->invalidator=0;
   }
 

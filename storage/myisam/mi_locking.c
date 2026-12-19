@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2018, Oracle and/or its affiliates. All rights reserved.
-   Copyright (c) 2009, 2018, MariaDB Corporation
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -336,7 +336,8 @@ void mi_update_status(void* param)
     DBUG_PRINT("info", ("invalidator... '%s' (status update)",
                         info->filename));
     DBUG_ASSERT(info->s->chst_invalidator != NULL);
-    (*info->s->chst_invalidator)((const char *)info->filename);
+    (*info->s->chst_invalidator)((const char *)info->filename,
+                                  info->external_ref);
   }
 
   info->state= &info->s->state.state;

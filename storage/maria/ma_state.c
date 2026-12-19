@@ -1,4 +1,5 @@
 /* Copyright (C) 2008 Sun AB and Michael Widenius
+   Copyright (c) 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -338,7 +339,8 @@ void _ma_update_status(void* param)
     DBUG_PRINT("info", ("invalidator... '%s' (status update)",
                         info->s->data_file_name.str));
     DBUG_ASSERT(info->s->chst_invalidator != NULL);
-    (*info->s->chst_invalidator)((const char *)info->s->data_file_name.str);
+    (*info->s->chst_invalidator)((const char *)info->s->data_file_name.str,
+                                  info->external_ref);
 
   }
   info->append_insert_at_end= 0;

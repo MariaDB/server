@@ -260,7 +260,8 @@ extern "C"
   const uchar *query_cache_table_get_key(const void *record, size_t *length,
                                          my_bool);
 }
-extern "C" void query_cache_invalidate_by_MyISAM_filename(const char* filename);
+extern "C" void query_cache_invalidate_by_MyISAM_filename(const char* filename,
+                                                          void *table);
 
 
 struct Query_cache_memory_bin
@@ -497,7 +498,7 @@ protected:
   void invalidate(THD *thd, const LEX_CSTRING &db);
 
   /* Remove all queries that uses any of the listed following table */
-  void invalidate_by_MyISAM_filename(const char *filename);
+  void invalidate_by_MyISAM_filename(const char *filename, TABLE *table);
 
   void flush();
   void pack(THD *thd,
