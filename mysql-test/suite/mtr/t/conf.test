@@ -1,5 +1,5 @@
 # MDEV-30281 - options of a child mariadb-test-run.pl: a wrong --parallel
-# value; POSIXLY_CORRECT; errors in a test .cnf file
+# value; POSIXLY_CORRECT; errors in a test .cnf file; an empty MTR_BINDIR
 --source feat.inc
 
 --echo # wrong --parallel value
@@ -12,6 +12,20 @@
 --echo # POSIXLY_CORRECT is set: an option after a test name
 --exec $CHILD_ENV POSIXLY_CORRECT=1 HOME="$HOME" $CHILD_CMD mtr.single --dry-run > $TAIL_OUT 2>&1 || true
 --exec grep -oE "^mtr.single|Invalid command-line option.*" $TAIL_OUT
+
+--echo #### MTR_BINDIR ####
+
+# A child mtr that finds no test gets as far as looking for its programs.
+# Whether it finds them without MTR_BINDIR depends on the build (it does in
+# an in-source one), so its output is only compared with the output of a
+# child whose MTR_BINDIR is empty.
+--echo # an empty MTR_BINDIR is the same as none
+--exec env -i PATH="$PATH" MTR_BUILD_THREAD=auto $CHILD_CMD --suite=mtr --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--exec env -i PATH="$PATH" MTR_BUILD_THREAD=auto MTR_BINDIR= $CHILD_CMD --suite=mtr --do-test=no_such_test > $TAIL_OUT.empty 2>&1 || true
+--exec diff $TAIL_OUT $TAIL_OUT.empty && echo "the same output"
+--echo # the child got as far as looking for its programs
+--exec grep -cE "Could not find 'my_safe_process'|^Collecting tests" $TAIL_OUT
+--remove_file $TAIL_OUT.empty
 
 --write_file $CONF_DIR/template_noinc.cnf
 [mysqld]

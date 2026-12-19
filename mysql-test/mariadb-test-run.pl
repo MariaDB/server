@@ -1581,8 +1581,8 @@ sub command_line_setup {
   # --------------------------------------------------------------------------
   # Set the "var/" directory, the base for everything else
   # --------------------------------------------------------------------------
-  my $vardir_location= (defined $ENV{MTR_BINDIR} 
-                          ? "$ENV{MTR_BINDIR}/mysql-test" 
+  my $vardir_location= ($ENV{MTR_BINDIR}
+                          ? "$ENV{MTR_BINDIR}/mysql-test"
                           : $glob_mysql_test_dir);
   $vardir_location= realpath $vardir_location;
   $default_vardir= "$vardir_location/var";

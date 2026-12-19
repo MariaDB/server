@@ -58,7 +58,7 @@ sub get_basedir {
 
 # Retrive build directory (which is different from basedir in out-of-source build)
 sub get_bindir {
-  if (defined $ENV{MTR_BINDIR})
+  if ($ENV{MTR_BINDIR})
   {
     return $ENV{MTR_BINDIR};
   }
