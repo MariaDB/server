@@ -2166,7 +2166,9 @@ lookup:
                             ALIGN_SIZE(sizeof(Query_cache_result))))
       break;                                    // Client aborted
     result_block = result_block->next;
-    thd->net.pkt_nr= query->last_pkt_nr; // Keep packet number updated
+    /* Keep packet number updated, the same way as net_flush() does */
+    thd->net.pkt_nr= thd->net.compress ? thd->net.compress_pkt_nr
+                                       : query->last_pkt_nr;
   } while (result_block != first_result_block);
 #else
   {
