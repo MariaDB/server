@@ -46,6 +46,8 @@ select length(now()) from t1;
 show status like "Qcache_queries_in_cache";
 show status like "Qcache_inserts";
 show status like "Qcache_hits";
+--replace_column 2 #
+show status like "Qcache_hit_time";
 
 drop table t1;
 

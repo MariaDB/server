@@ -7933,6 +7933,17 @@ static int show_max_memory_used(THD *thd, SHOW_VAR *var, void *buff,
 }
 
 
+static int show_qcache_hit_time(THD *thd, SHOW_VAR *var, void *buff,
+                                struct system_status_var *status_var,
+                                enum enum_var_type scope)
+{
+  var->type= SHOW_LONGLONG;
+  var->value= buff;
+  *(longlong*) buff= (longlong) query_cache.hit_time;
+  return 0;
+}
+
+
 static int show_binlog_space_total(THD *thd, SHOW_VAR *var, void *buff,
                                    struct system_status_var *status_var,
                                    enum enum_var_type scope)
@@ -8178,6 +8189,7 @@ SHOW_VAR status_vars[]= {
 #endif /* HAVE_REPLICATION */
   {"Qcache_free_blocks",       (char*) &query_cache.free_memory_blocks, SHOW_LONG_NOFLUSH},
   {"Qcache_free_memory",       (char*) &query_cache.free_memory, SHOW_LONG_NOFLUSH},
+  {"Qcache_hit_time",          (char*) &show_qcache_hit_time,   SHOW_SIMPLE_FUNC},
   {"Qcache_hits",              (char*) &query_cache.hits,       SHOW_LONG},
   {"Qcache_inserts",           (char*) &query_cache.inserts,    SHOW_LONG},
   {"Qcache_lowmem_prunes",     (char*) &query_cache.lowmem_prunes, SHOW_LONG},

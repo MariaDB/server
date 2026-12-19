@@ -38,5 +38,5 @@ set time_zone= @time_zone, default_week_format= @default_week_format, character_
 --enable_cursor_protocol
 
 --sorted_result
---replace_column 5 # 20 # 24 #
+--replace_column 5 # 20 # 24 # 26 # 27 # 28 #
 select * from information_schema.query_cache_info;
