@@ -95,7 +95,7 @@ int main(int args, char **argv)
 {
   MY_INIT(argv[0]);
 
-  plan(130);
+  plan(136);
   diag("Testing Json_writer checks");
 
   {
@@ -424,6 +424,45 @@ int main(int args, char **argv)
        "}"),
        "Double very large value");
     ok(!w->invalid_json, "Double very large value is valid");
+  }
+
+  {
+    std::unique_ptr<Json_writer> w(new Json_writer());
+    w->start_object();
+    w->add_member("d").add_double(NAN);
+    w->end_object();
+    ok(json_output_eq(*w,
+       "{\n"
+       "  \"d\": \"NaN\"\n"
+       "}"),
+       "Double NaN");
+    ok(!w->invalid_json, "Double NaN is valid");
+  }
+
+  {
+    std::unique_ptr<Json_writer> w(new Json_writer());
+    w->start_object();
+    w->add_member("d").add_double(INFINITY);
+    w->end_object();
+    ok(json_output_eq(*w,
+       "{\n"
+       "  \"d\": \"Infinity\"\n"
+       "}"),
+       "Double infinity");
+    ok(!w->invalid_json, "Double infinity is valid");
+  }
+
+  {
+    std::unique_ptr<Json_writer> w(new Json_writer());
+    w->start_object();
+    w->add_member("d").add_double(-INFINITY);
+    w->end_object();
+    ok(json_output_eq(*w,
+       "{\n"
+       "  \"d\": \"-Infinity\"\n"
+       "}"),
+       "Double negative infinity");
+    ok(!w->invalid_json, "Double negative infinity is valid");
   }
 
   {
