@@ -7417,8 +7417,12 @@ int main(int argc, char **argv)
       first_error= EX_MYSQLERR;
     goto err;
   }
-  /* everything successful, purge the old logs files */
-  if (opt_delete_master_logs && purge_bin_logs_to(mysql, bin_log_name))
+  /*
+    Everything successful, purge the old logs files.
+    There is no file name if binary logging is off and --force is used.
+  */
+  if (opt_delete_master_logs && bin_log_name[0] &&
+      purge_bin_logs_to(mysql, bin_log_name))
     goto err;
 
   /* wait for outstanding asynchronous queries */
