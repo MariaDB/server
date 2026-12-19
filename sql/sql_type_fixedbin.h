@@ -1386,9 +1386,12 @@ public:
   {
     value->m_type= DYN_COL_STRING;
     String *str= item->val_str(&value->m_string);
-    if (str != &value->m_string && !item->null_value)
+    if (!item->null_value)
     {
-      // "item" returned a non-NULL value
+      /*
+        "item" returned a non-NULL value, either in its own buffer
+        or in value->m_string (e.g. a SET column)
+      */
       if (Fbt_null(*str).is_null())
       {
         /*
@@ -1402,7 +1405,8 @@ public:
         return true;
       }
       // "item" returned a non-NULL value, and it was a valid FBT
-      value->m_string.set(str->ptr(), str->length(), str->charset());
+      if (str != &value->m_string)
+        value->m_string.set(str->ptr(), str->length(), str->charset());
     }
     return check_null(item, value);
   }

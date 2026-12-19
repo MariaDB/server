@@ -1479,3 +1479,21 @@ DROP TABLE t1;
 --echo #
 --echo # End of 10.10 tests
 --echo #
+
+--echo #
+--echo # MDEV-42360 Assertion `!tmp.is_null()' failed in cmp_item_fbt::cmp_not_null()
+--echo # on DECODE_ORACLE comparing an INET4 value with a SET column
+--echo #
+
+CREATE TABLE t1 (a INET4, s SET('x','y','z','1.2.3.4'));
+INSERT INTO t1 VALUES
+  ('1.2.3.4', 'x'), ('1.2.3.4', '1.2.3.4'), ('1.2.3.4', ''),
+  (NULL, 'x,z'), (NULL, ''), (NULL, NULL);
+SELECT a, s, DECODE_ORACLE(a, s, 'one', 'other') FROM t1;
+SELECT a, s, DECODE_ORACLE(a, s, 'one', CAST('1.2.3.4' AS INET4),
+                         'later', 'other') AS decoded FROM t1;
+DROP TABLE t1;
+
+--echo #
+--echo # End of 10.11 tests
+--echo #
