@@ -3626,4 +3626,36 @@ INSERT INTO t1 VALUES (1, NULL, POINT(0,0)), (2, POINT(0,0), POINT(3,4)), (3, PO
 SELECT id, ST_Distance(a, b) d, ST_Distance(a, b) IS NULL n FROM t1 ORDER BY id;
 DROP TABLE t1;
 
+--echo #
+--echo # MDEV-43185 ASAN unknown-crash (wild out-of-bounds read) in
+--echo # Item_func_spatial_collection::val_str on POLYGON() with 0x10000000 point count
+--echo #
+
+CREATE TABLE t1 (b BLOB);
+# A LINESTRING header whose point count 0x10000000 makes n_points * 16
+# wrap to 0 in 32 bits, followed by no point data.
+INSERT INTO t1 VALUES (0x00000000010200000000000010);
+# Boundary case: the maximum point count.
+INSERT INTO t1 VALUES (0x000000000102000000ffffffff);
+# A point count of 0x10000001 makes the size wrap to 20 bytes, so one
+# point of data was enough to pass the old size check.
+INSERT INTO t1 VALUES
+  (CONCAT(0x00000000010200000001000010, REPEAT(0x00, 16)));
+# An ordinary truncated ring: four points declared, only one supplied.
+INSERT INTO t1 VALUES
+  (CONCAT(0x00000000010200000004000000, REPEAT(0x00, 16)));
+INSERT INTO t1 VALUES (ST_GeomFromText('LINESTRING(0 0,1 0,1 1,0 0)'));
+# With --ps-protocol the argument type check rejects the BLOB at prepare
+# time, so the crashing code is only reached in a normal query.
+--disable_ps_protocol
+--disable_cursor_protocol
+SELECT ST_AsText((SELECT POLYGON(t1.b))) AS p FROM t1 GROUP BY t1.b;
+# Validate later rings too, after a complete outer ring has been appended.
+SELECT ST_AsText((SELECT POLYGON(
+  ST_GeomFromText('LINESTRING(0 0,2 0,2 2,0 0)'), t1.b))) AS p
+  FROM t1 GROUP BY t1.b;
+--enable_cursor_protocol
+--enable_ps_protocol
+DROP TABLE t1;
+
 --echo # End of 10.11 tests
