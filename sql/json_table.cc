@@ -204,7 +204,7 @@ public:
       handler::mark_trx_read_write_internal() call.
       It relies on &ha_thd()->ha_data[ht->slot].ha_info[0] to be set.
       But we don't set the ha_data for the ha_json_table, and
-      that call makes no sence for ha_json_table.
+      that call makes no sense for ha_json_table.
    */
     mark_trx_read_write_done= 1;
 
@@ -286,7 +286,7 @@ public:
                const LEX_CSTRING *table_alias);
   bool choose_engine(THD *thd, TABLE *table, TMP_TABLE_PARAM *param) override
   {
-    return 0;                                   // Engine already choosen
+    return 0;                                   // Engine already chosen
   }
   bool add_json_table_fields(THD *thd, TABLE *table,
                              Table_function_json_table *jt);

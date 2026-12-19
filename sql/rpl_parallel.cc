@@ -576,7 +576,7 @@ pool_mark_busy(rpl_parallel_thread_pool *pool, THD *thd)
 
   /*
     Wait here while the queue is busy. This is done to make FLUSH TABLES WITH
-    READ LOCK work correctly, without incuring extra locking penalties in
+    READ LOCK work correctly, without incurring extra locking penalties in
     normal operation. FLUSH TABLES WITH READ LOCK needs to lock threads in the
     thread pool, and for this we need to make sure the pool will not go away
     during the operation. The LOCK_rpl_thread_pool is not suitable for
@@ -2452,9 +2452,9 @@ rpl_parallel_thread_pool::copy_pool_for_pfs(Relay_log_info *rli)
       e->rpl_threads[i]->current_owner != &e->rpl_threads[i] 
           Thread has been released, or about to //same as choose_thread logic
       !e->rpl_threads[i]->current_start_alter_id is 0 , safe to schedule.
-      We dont want to schedule on worker which already have been scheduled SA
+      We don't want to schedule on worker which already have been scheduled SA
       but CA/RA has not been scheduled yet. current_start_alter_id will indicate
-      this. If we dont do this we will get deadlock.
+      this. If we don't do this we will get deadlock.
     2. (For Gtid_log_event SA)
       call choose_thread_internal so that e->rpl_threads[idx] is not null
       update the current_start_alter_id
@@ -2502,7 +2502,7 @@ static bool handle_split_alter(rpl_parallel_entry *e,
           e->rpl_threads[j].thr->current_owner != &e->rpl_threads[j].thr ||
           !e->rpl_threads[j].thr->current_start_alter_id)
       {
-        //This condition will hit atleast one time no matter what happens
+        //This condition will hit at least one time no matter what happens
         *idx= j;
         DBUG_PRINT("info", ("Start alter id %d", j));
         goto idx_found;

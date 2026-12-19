@@ -1665,7 +1665,7 @@ int Wsrep_schema::store_gtid_event(THD* thd,
 
   if (in_ddl)
   {
-    /* gtid slave state recording above has started a trasaction and called for
+    /* gtid slave state recording above has started a transaction and called for
        statemet commit. Resetting here the transaction state for the actual DDL
        execution to happen by following events
     */

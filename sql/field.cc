@@ -1322,7 +1322,7 @@ bool Field::test_if_equality_guarantees_uniqueness(const Item *item) const
     x=y => F(x)=F(x/y).
   @n
     This means substitution of an item for an equal item not always
-    yields an equavalent condition. Here's an example:
+    yields an equivalent condition. Here's an example:
     @code
     'a'='a '
     (LENGTH('a')=1) != (LENGTH('a ')=2)
@@ -6076,7 +6076,7 @@ int Field_datetime::store_TIME_with_warning(const Datetime *dt,
   // Store the value
   DBUG_ASSERT(!dt->fraction_remainder(decimals()));
   store_datetime(*dt);
-  // Caclulate return value and send warnings if needed
+  // Calculate return value and send warnings if needed
   return store_TIME_return_code_with_warnings(was_cut, str, "datetime");
 }
 
@@ -6860,7 +6860,7 @@ int Field_date_common::store_TIME_with_warning(const Datetime *dt,
   if (!dt->hhmmssff_is_zero())
     was_cut|= MYSQL_TIME_NOTE_TRUNCATED;
   store_datetime(*dt);
-  // Caclulate return value and send warnings if needed
+  // Calculate return value and send warnings if needed
   return store_TIME_return_code_with_warnings(was_cut, str, "date");
 }
 
@@ -11753,7 +11753,7 @@ void Field::set_warning_truncated_wrong_value(const char *type_arg,
 /*
   Give warning for unusable key
 
-  Note that the caller is responsible to call it only under ther
+  Note that the caller is responsible to call it only under the
   right note_verbosity level
 */
 
@@ -11830,7 +11830,7 @@ void Field::raise_note_cannot_use_key_part(THD *thd,
 /*
   Give warning for unusable key
 
-  Note that the caller is responsible to call it only under ther
+  Note that the caller is responsible to call it only under the
   right note_verbosity level
 */
 
