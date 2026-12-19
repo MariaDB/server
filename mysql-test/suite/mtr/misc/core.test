@@ -1,7 +1,18 @@
 # Inner test for --print-core: leave a file named core in the datadir and
-# fail, so mtr finds it in the saved datadir.
+# fail, so mtr finds it in the saved datadir. Its text is a path that ends in
+# /mysql*, which is not the binary, and, if they are given, the truncated
+# path of the binary ($CORE_TRUNCATED) and its full path ($CORE_BINARY), as
+# in a core. Before the full path there are longer paths that are not the
+# binary: of no file, of its directory and of <binary>.data; after it there
+# is the path <binary>-2.
 --let $datadir= `select @@datadir`
 --write_file $datadir/core
-not a core
+/x/scripts/mysqlhotcopy
 EOF
+--exec echo "$CORE_TRUNCATED" >> $datadir/core
+--exec echo "$CORE_TRUNCATED-none" >> $datadir/core
+--exec dirname "$CORE_BINARY" >> $datadir/core
+--exec echo "$CORE_BINARY.data" >> $datadir/core
+--exec echo "$CORE_BINARY" >> $datadir/core
+--exec echo "$CORE_BINARY-2" >> $datadir/core
 --die core file written
