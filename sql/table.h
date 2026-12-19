@@ -1014,6 +1014,13 @@ struct TABLE_SHARE
   enum_v_keys check_set_initialized;
 
   /*
+    Query cache statistics of this table: the time saved by the removed
+    cached queries, usec, signed (bits 0-31) and their number (bits
+    32-63). Both are halved when the number exceeds a limit, so that
+    older queries weigh less. Updated by qc_add().
+  */
+  Atomic_relaxed<uint64> qc_stats;
+  /*
     false if the query cache has no queries of this table, the
     invalidation is skipped then. Set under the query cache lock: true
     when a query of this table is about to be stored, false when the
@@ -1029,6 +1036,18 @@ struct TABLE_SHARE
   {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     return qc_has_queries;
+  }
+  void qc_add(int64 saved, uint32 queries);
+  /*
+    whether cached queries of this table save time. A table with less
+    than 10 (warm-up period to suppress noise) removed queries is
+    cached: tables without samples (only in joins invalidated by other
+    tables) don't block caching.
+  */
+  bool qc_worth_caching() const
+  {
+    uint64 v= qc_stats;
+    return (v >> 32) < 10 || (int32) (v & 0xffffffff) > 0;
   }
 
   bool use_ext_keys;                    /* Extended keys can be used */

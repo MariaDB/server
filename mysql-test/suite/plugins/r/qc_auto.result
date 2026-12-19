@@ -1,13 +1,72 @@
 #
-# Queries that another thread is storing
+# The automatic per-table caching decision. qc_fast sets the
+# execution time of a stored query to 0, so that its caching
+# saves nothing.
 #
 set @save_query_cache_size= @@global.query_cache_size;
 set @save_query_cache_type= @@global.query_cache_type;
+set @save_debug_dbug= @@debug_dbug;
 set global query_cache_size= 1024*1024;
 set global query_cache_type= ON;
 set query_cache_type= ON;
+create table t1 (a int) engine=MyISAM;
+create table t2 (a int) engine=MyISAM;
 create table t3 (a int) engine=MyISAM;
+insert t1 values (1),(2);
+insert t2 values (1),(2);
 insert t3 values (1),(2);
+# a table is cached for its first 10 queries, then not, if
+# caching saves nothing
+set debug_dbug='+d,qc_fast';
+select a from t1 where a > 100;
+a
+select statement_text from information_schema.query_cache_info;
+statement_text
+# unless SQL_CACHE
+select sql_cache a from t1 where a > 100;
+a
+select statement_text from information_schema.query_cache_info;
+statement_text
+select sql_cache a from t1 where a > 100
+update t1 set a= a + 1;
+# a join with a table that isn't worth caching isn't cached
+select * from t2 where a > 100;
+a
+select * from t1, t2 where t1.a > 100;
+a	a
+select statement_text from information_schema.query_cache_info;
+statement_text
+select * from t2 where a > 100
+# invalidation charges only the changed table: t2 with 9 queries
+# that saved nothing stays on after a join invalidated by t1
+update t2 set a= a + 1;
+select sql_cache * from t1, t2 where t1.a > 100;
+a	a
+update t1 set a= a + 1;
+select * from t2 where a > 100;
+a
+select statement_text from information_schema.query_cache_info;
+statement_text
+select * from t2 where a > 100
+# and the tenth query switches it off
+update t2 set a= a + 1;
+select * from t2 where a > 100;
+a
+select statement_text from information_schema.query_cache_info;
+statement_text
+# the statistics live in the table share, a new share starts anew
+select * from t2 where a > 100;
+a
+select statement_text from information_schema.query_cache_info;
+statement_text
+flush tables;
+select * from t2 where a > 100;
+a
+select statement_text from information_schema.query_cache_info;
+statement_text
+select * from t2 where a > 100
+update t2 set a= a + 1;
+set debug_dbug= @save_debug_dbug;
 # a query that another thread is storing is neither a hit nor
 # stored, it skips the query cache before the lock and isn't counted
 # in Qcache_not_cached
@@ -97,7 +156,7 @@ disconnect con1;
 disconnect con2;
 connection default;
 set debug_sync='RESET';
-drop table t3;
+drop table t1, t2, t3;
 set global query_cache_size= @save_query_cache_size;
 set global query_cache_type= @save_query_cache_type;
 #
