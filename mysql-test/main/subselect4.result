@@ -3416,4 +3416,71 @@ t1	CREATE TABLE `t1` (
   `c2` varchar(3) DEFAULT NULL
 ) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
 DROP TABLE t0, t1;
+#
+# MDEV-30472: Unresolvable column reference in ORDER BY clause of union ignored
+#
+CREATE TABLE t1 (a INT, b INT);
+INSERT INTO t1 VALUES (3,8), (7,2), (1,4), (5,9);
+CREATE TABLE t2 (a INT, b INT);
+INSERT INTO t2 VALUES (9,1), (7,3), (2,6);
+CREATE TABLE t3 (c INT, d INT);
+INSERT INTO t3 VALUES (7,8), (1,2), (3,8), (9,1);
+SELECT * FROM t3 AS t
+WHERE (t.c,t.d) IN (
+SELECT a,b FROM t1 WHERE t1.a > 3
+UNION
+SELECT a,b FROM t2 WHERE t2.b < 6
+ORDER BY (a - b/x)
+);
+ERROR 42S22: Unknown column 'x' in 'ORDER BY'
+SELECT * FROM t3 AS t
+WHERE (t.c,t.d) IN (
+SELECT a,b FROM t1 WHERE t1.a > 3
+UNION ALL
+SELECT a,b FROM t2 WHERE t2.b < 6
+ORDER BY (a - b/x)
+);
+ERROR 42S22: Unknown column 'x' in 'ORDER BY'
+SELECT * FROM t3 AS t
+WHERE EXISTS (
+SELECT a,b FROM t1 WHERE t1.a > 3
+UNION
+SELECT a,b FROM t2 WHERE t2.b < 6
+ORDER BY (a - b/x)
+);
+ERROR 42S22: Unknown column 'x' in 'ORDER BY'
+SELECT * FROM t3 AS t
+WHERE (t.c,t.d) IN (
+SELECT a,b FROM t1
+UNION
+SELECT a,b FROM t2
+ORDER BY 3
+);
+ERROR 42S22: Unknown column '3' in 'ORDER BY'
+SELECT * FROM t3 AS t
+WHERE (t.c,t.d) IN (
+SELECT a,b FROM t1 WHERE t1.a > 3
+UNION
+SELECT a,b FROM t2 WHERE t2.b < 6
+ORDER BY (a - b)
+);
+c	d
+9	1
+PREPARE stmt FROM "
+  SELECT * FROM t3 AS t
+    WHERE (t.c,t.d) IN (
+      SELECT a,b FROM t1 WHERE t1.a > 3
+      UNION
+      SELECT a,b FROM t2 WHERE t2.b < 6
+      ORDER BY 1
+    )
+";
+EXECUTE stmt;
+c	d
+9	1
+EXECUTE stmt;
+c	d
+9	1
+DEALLOCATE PREPARE stmt;
+DROP TABLE t1, t2, t3;
 # End of 10.11 tests
