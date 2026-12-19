@@ -306,3 +306,69 @@ INSERT INTO t1 (c1) VALUES (1);
 SELECT c1 FROM t1 WHERE c1 NOT LIKE c1;
 SELECT c1 FROM t1 WHERE c1 LIKE c1;
 DROP TABLE t1;
+
+--echo #
+--echo # MDEV-42279 Wrong result: col LIKE '%literal%' misses matches
+--echo # on single-byte charsets
+--echo #
+SET NAMES latin1;
+SELECT 'abcbadccdccacdcc' LIKE '%dccacdcc%';
+SELECT 'abcbadccdccacdcc' LIKE '%DCCACDCC%';
+SELECT 'abcbadccdccacdcc' NOT LIKE '%dccacdcc%';
+SELECT 'aaaacceeceebecee' LIKE '%ceebecee%';
+SELECT 'bcabaccaccacadccacbaacc' LIKE '%cacadccac%';
+SELECT 'abcbadccdccacdcc' COLLATE latin1_bin LIKE '%dccacdcc%';
+SELECT _binary'abcbadccdccacdcc' LIKE _binary'%dccacdcc%';
+SELECT 'abcbadccdccacdcc' COLLATE latin1_bin NOT LIKE '%dccacdcc%';
+SELECT _binary'abcbadccdccacdcc' NOT LIKE _binary'%dccacdcc%';
+SELECT 'CAAAACCACTATGAGATATCATCTCACACCAGTTAGAATGGCAATCATTAAAAAGTCAGGAAACAACAGGTGCTGGAGAGGATGCGGAGAAATAGGAACAC'
+       LIKE '%ACAGGTGCTGGAGAGGATGCGGAGAAATAGGAACA%' AS mysql_bug_59973;
+
+CREATE TABLE t1 (txt VARCHAR(100)) CHARACTER SET latin1;
+INSERT INTO t1 VALUES ('abcbadccdccacdcc'), ('xxdccacdccxx'),
+                      ('abcbadccdccacdccacdcc'), ('dccacdc');
+SELECT txt FROM t1 WHERE txt LIKE '%dccacdcc%' ORDER BY txt;
+SELECT txt FROM t1 WHERE txt LIKE '%DCCACDCC%' ORDER BY txt;
+SELECT txt FROM t1 WHERE txt COLLATE latin1_bin LIKE '%dccacdcc%' ORDER BY txt;
+SELECT txt FROM t1 WHERE txt NOT LIKE '%dccacdcc%' ORDER BY txt;
+SELECT txt FROM t1 WHERE txt COLLATE latin1_bin NOT LIKE '%dccacdcc%' ORDER BY txt;
+DROP TABLE t1;
+
+# 0xE7 (c with cedilla) has the same weight as 'c' in latin1_swedish_ci,
+# so it matches there, but not in latin1_bin
+SET @s= CONCAT('abcbadccdc', _latin1 0xE7, 'acdcc');
+SELECT @s LIKE '%dccacdcc%' AS swedish_ci,
+       @s LIKE '%DCCACDCC%' AS swedish_ci_upper,
+       @s COLLATE latin1_bin LIKE '%dccacdcc%' AS bin;
+
+# 'c' followed by U+0327 COMBINING CEDILLA is equal to 0xE7 in UCA
+# collations, but LIKE compares character by character, so it does not
+# match 0xE7 (utf8 is multi-byte: no Turbo-BM here)
+SET @c= _utf8mb3 x'63CCA7';
+SELECT @c COLLATE utf8mb3_unicode_ci = _latin1 x'E7' AS unicode_eq,
+       @c COLLATE utf8mb3_unicode_ci LIKE _latin1 x'E7' AS unicode_like,
+       @c COLLATE utf8mb3_uca1400_ai_ci = _latin1 x'E7' AS uca1400_eq,
+       @c COLLATE utf8mb3_uca1400_ai_ci LIKE _latin1 x'E7' AS uca1400_like;
+SET @s= CONCAT('abcbadccdc', @c, 'acdcc') COLLATE utf8mb3_unicode_ci;
+SELECT @s = 'abcbadccdccacdcc' AS eq, @s LIKE '%dccacdcc%' AS `like`;
+
+# Fuzzer-found cases in both branches (LIKE must agree with LOCATE)
+SELECT 'aaccbcccacbcaaccaccacbcccbbccaccacbccacbb' LIKE '%cacbccac%' AS `like`,
+       LOCATE('cacbccac', 'aaccbcccacbcaaccaccacbcccbbccaccacbccacbb') > 0 AS loc,
+       'aaccbcccacbcaaccaccacbcccbbccaccacbccacbb' COLLATE latin1_bin LIKE '%cacbccac%' AS like_bin;
+SELECT 'ABBcAABAcAABbAABbAcAABbABaBbABbAcAAbAcAABbAc' LIKE '%ABbAcAABbA%' AS `like`,
+       LOCATE('ABbAcAABbA', 'ABBcAABAcAABbAABbAcAABbABaBbABbAcAAbAcAABbAc') > 0 AS loc;
+# Every letter spelled with a different byte of equal weight in
+# latin1_swedish_ci (c/C/0xE7/0xC7, a/A/0xE0/0xC1, ...)
+SET @t= _latin1 x'E0C063436563C7C7614365C761C06343C163C761436543E7C745C863E7C04363C043E86363C063C845';
+SET @p= _latin1 x'E741C7C96363C063';
+SELECT @t LIKE _latin1 x'25E741C7C96363C06325' AS `like`, LOCATE(@p, @t) > 0 AS loc;
+SET @t= _latin1 x'41414363C8E7C7E7C1C7E86361C0C743E043C7E163C963E7E7C9E8C7C76163E7E16365E7C7E0C7C9E8';
+SET @p= _latin1 x'C7C1C7E8C7C7E0E7';
+SELECT @t LIKE _latin1 x'25C7C1C7E8C7C7E0E725' AS `like`, LOCATE(@p, @t) > 0 AS loc;
+SET @t= _latin1 x'E04143C7E9C76343E1C7C8E741E1E7C7E0C74341634543434365E943E7E06343E1E7C8E743C163E9C9';
+SET @p= _latin1 x'63E1E74563C76143';
+SELECT @t LIKE _latin1 x'2563E1E74563C7614325' AS `like`, LOCATE(@p, @t) > 0 AS loc;
+SET NAMES DEFAULT;
+
+--echo # End of 10.11 tests
