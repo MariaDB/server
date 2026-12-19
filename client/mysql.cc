@@ -2972,10 +2972,28 @@ static void fix_history(String *final_command)
   char *ptr = final_command->c_ptr();
   String fixed_buffer; 	/* Converted buffer */
   char str_char = '\0';  /* Character if we are in a string or not */
+  bool in_hint= false;
   
   /* find out how many lines we have and remove newlines */
   while (*ptr != '\0') 
   {
+    if (!str_char && *ptr == '/' && ptr[1] == '*' && ptr[2] == '+')
+      in_hint= true;
+    else if (in_hint && *ptr == '*' && ptr[1] == '/')
+      in_hint= false;
+    else if (in_hint && !str_char && *ptr == '-' && ptr[1] == '-' && ptr[2] &&
+             (my_isspace(charset_info, ptr[2]) ||
+              my_iscntrl(charset_info, ptr[2])))
+    {
+      const char *start= ptr;
+      while (*ptr && *ptr != '\n' && !(*ptr == '*' && ptr[1] == '/'))
+        ptr++;
+      // Joining lines must not extend the comment over the following hints.
+      if (*ptr != '\n')
+        fixed_buffer.append(start, ptr - start);
+      continue;
+    }
+
     switch (*ptr) {
       /* string character */
     case '"':

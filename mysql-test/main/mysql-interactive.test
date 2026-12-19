@@ -111,3 +111,45 @@ if ($sys_errno == 127)
 remove_file $MYSQL_TMP_DIR/mysql_in;
 
 --echo # End of 13.1 tests
+
+--echo #
+--echo # MDEV-41606 Recalling a statement with line comments in optimizer hints
+--echo #
+CREATE TABLE t1 (a INT, KEY(a));
+INSERT INTO t1 VALUES (1),(2),(3);
+
+let $in= $MYSQL_TMP_DIR/mysql_in;
+let $out= $MYSQL_TMP_DIR/mysql_out;
+let MARIADB_HISTFILE= $MYSQL_TMP_DIR/mysql_history;
+write_file $in;
+EXPLAIN EXTENDED
+SELECT /*+
+  -- NO_INDEX(t1)
+  QB_NAME(qb)-- name the query block
+  -- INDEX(t1 a)
+  NO_INDEX(t1) -- do not use the index
+*/ a FROM t1 WHERE a= 2;
+EOF
+# Ctrl-P recalls the preceding statement.
+--exec printf '\020\nexit\n' >> $in
+exec socat -t10 EXEC:"$MYSQL test -s --show-warnings",pty STDIO < $in > $out;
+
+# Recall the same statement from the history file in a new client.
+--exec printf '\020\n' > $in
+
+# Keep the quoted dashes. Joining the lines can silently drop NO_INDEX.
+append_file $in;
+EXPLAIN EXTENDED SELECT /*+ QB_NAME(`-- kept`)--
+  NO_INDEX(t1) -- don't use the index */ a FROM t1 WHERE a= 2\S
+EOF
+--exec printf '\020\nexit\n' >> $in
+exec socat -t10 EXEC:"$MYSQL test -s --show-warnings",pty STDIO < $in >> $out;
+# Check the plans and active hints without terminal redisplay.
+--replace_regex /\r//
+--exec grep -E '^(1[[:space:]]+SIMPLE|Note |Warning |ERROR )' $out
+remove_file $out;
+remove_file $in;
+remove_file $MYSQL_TMP_DIR/mysql_history;
+DROP TABLE t1;
+
+--echo # End of 13.3 tests
