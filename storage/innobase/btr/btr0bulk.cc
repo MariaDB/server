@@ -584,7 +584,7 @@ PageBulk::getNodePtr()
 	return(node_ptr);
 }
 
-/** Get split rec in left page.We split a page in half when compresssion fails,
+/** Get split rec in left page.We split a page in half when compression fails,
 and the split rec will be copied to right page.
 @return split rec */
 rec_t*
@@ -668,7 +668,7 @@ PageBulk::copyOut(
 	infimum->r1->r2->r3->r4->r5->supremum, and r3 is the split rec.
 
 	after copyOut, we have 2 records on the page:
-	infimum->r1->r2->supremum. slot ajustment is not done. */
+	infimum->r1->r2->supremum. slot adjustment is not done. */
 
 	rec_t *rec = page_get_infimum_rec(m_page);
 	ulint n;
@@ -800,7 +800,7 @@ PageBulk::needExt(
 /** Store external record
 Since the record is not logged yet, so we don't log update to the record.
 the blob data is logged first, then the record is logged in bulk mode.
-@param[in]	big_rec		external recrod
+@param[in]	big_rec		external record
 @param[in]	offsets		record offsets
 @return	error code */
 dberr_t
@@ -825,7 +825,7 @@ PageBulk::storeExt(
 	return(err);
 }
 
-/** Release block by commiting mtr
+/** Release block by committing mtr
 Note: log_free_check requires holding no lock/latch in current thread. */
 void
 PageBulk::release()

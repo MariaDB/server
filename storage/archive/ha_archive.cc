@@ -58,7 +58,7 @@
   A rebuild scans the rows and rewrites the meta file. If corruption is found
   in the data file then the meta file is not repaired.
 
-  At some point a recovery method for such a drastic case needs to be divised.
+  At some point a recovery method for such a drastic case needs to be devised.
 
   Locks are row level, and you will get a consistent read.
 
@@ -555,7 +555,7 @@ int Archive_share::init_archive_writer()
   /*
     It is expensive to open and close the data files and since you can't have
     a gzip file that can be both read and written we keep a writer open
-    that is shared amoung all open tables.
+    that is shared among all open tables.
   */
   if (!(azopen(&archive_write, data_file_name,
                O_RDWR|O_BINARY)))
@@ -593,7 +593,7 @@ int ha_archive::init_archive_reader()
   /* 
     It is expensive to open and close the data files and since you can't have
     a gzip file that can be both read and written we keep a writer open
-    that is shared amoung all open tables, but have one reader open for
+    that is shared among all open tables, but have one reader open for
     each handler instance.
   */
   if (!archive_reader_open)
@@ -1141,7 +1141,7 @@ IO_AND_CPU_COST ha_archive::keyread_time(uint index, ulong ranges, ha_rows rows,
 {
   IO_AND_CPU_COST cost= scan_time();
   /*
-    As these is an unique indexe, assume that we have to scan half the file for
+    As these is a unique index, assume that we have to scan half the file for
     each range to find the row.
   */
   cost.cpu= cost.cpu * ranges / 2;

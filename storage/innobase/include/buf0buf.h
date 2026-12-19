@@ -223,7 +223,7 @@ buf_page_create(fil_space_t *space, uint32_t offset,
 
 /** Initialize a page in buffer pool while initializing the
 deferred tablespace
-@param space_id         space identfier
+@param space_id         space identifier
 @param zip_size         ROW_FORMAT=COMPRESSED page size or 0
 @param mtr              mini-transaction
 @param free_block       pre-allocated buffer block
@@ -1160,7 +1160,7 @@ struct buf_buddy_stat_t {
 class buf_pool_t
 {
   /** arrays of buf_block_t followed by page frames;
-  aliged to and repeating every innodb_buffer_pool_extent_size;
+  aligned to and repeating every innodb_buffer_pool_extent_size;
   each extent comprises pages_in_extent[] blocks */
   alignas(CPU_LEVEL1_DCACHE_LINESIZE) char *memory;
   /** the allocation of the above memory, possibly including some
@@ -1232,7 +1232,7 @@ public:
 #if defined(DBUG_OFF) && defined(HAVE_MADVISE) && defined(MADV_DODUMP)
   /** Enable buffers to be dumped to core files.
 
-  A convenience function, not called anyhwere directly however
+  A convenience function, not called anywhere directly however
   it is left available for gdb or any debugger to call
   in the event that you want all of the memory to be dumped
   to a core file.
@@ -1287,7 +1287,7 @@ public:
 
   /** Resize the buffer pool.
   @param size   requested innodb_buffer_pool_size in bytes
-  @param trx    current connnection */
+  @param trx    current connection */
   ATTRIBUTE_COLD void resize(size_t size, THD *thd) noexcept;
 
   /** Collect garbage (release pages from the LRU list) */
@@ -1775,7 +1775,7 @@ public:
 	LRUHp		lru_hp;
 
 	/** Iterator used to scan the LRU list when searching for
-	replacable victim. Protected by buf_pool_t::mutex. */
+	replaceable victim. Protected by buf_pool_t::mutex. */
 	LRUItr		lru_scan_itr;
 
 	UT_LIST_BASE_NODE_T(buf_page_t) LRU;
@@ -1835,7 +1835,7 @@ public:
   @param bpage   buffer pool page */
   void delete_from_flush_list(buf_page_t *bpage) noexcept;
 
-  /** Prepare to insert a modified blcok into flush_list.
+  /** Prepare to insert a modified block into flush_list.
   @param lsn start LSN of the mini-transaction
   @return insert position for insert_into_flush_list() */
   inline buf_page_t *prepare_insert_into_flush_list(lsn_t lsn) noexcept;

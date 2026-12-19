@@ -125,7 +125,7 @@ void read_ok(TRANSLOG_HEADER_BUFFER *rec)
     read_and_check_content()
     rec                  The record header buffer
     buffer               The buffer to read the record in
-    skip                 Skip this number of bytes ot the record content
+    skip                 Skip this number of bytes of the record content
 
   RETURN
     0 - OK

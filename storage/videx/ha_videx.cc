@@ -137,7 +137,7 @@ public:
   /** The multi range read session object */
   DsMrr_impl m_ds_mrr;
 
-  /** Flags that specificy the handler instance (table) capability. */
+  /** Flags that specify the handler instance (table) capability. */
   Table_flags m_int_table_flags;
 
   /** Index into the server's primary key meta-data table->key_info{} */

@@ -3610,7 +3610,7 @@ buf_page_create(fil_space_t *space, uint32_t offset,
 
 /** Initialize a page in buffer pool while initializing the
 deferred tablespace
-@param space_id		space identfier
+@param space_id		space identifier
 @param zip_size		ROW_FORMAT=COMPRESSED page size or 0
 @param mtr		mini-transaction
 @param free_block 	pre-allocated buffer block

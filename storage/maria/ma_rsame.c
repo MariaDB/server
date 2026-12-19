@@ -23,7 +23,7 @@
 
   @warning
   This function is not row version safe.
-  This is not crtical as this function is not used by MySQL
+  This is not critical as this function is not used by MySQL
 
   @return
   @retval 0                      Ok

@@ -472,8 +472,8 @@ IF(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarc
 ENDIF()
 
 # clang ~16+ with return values being uninitialized is resolved by basic optimization
-# compiler flags. The inlining of these function means the uninitalized paths are
-# elimated from mach_read_from_2 (per MDEV-36316) and i_s_dict_fill_sys_columns MDEV-36327
+# compiler flags. The inlining of these function means the uninitialized paths are
+# eliminated from mach_read_from_2 (per MDEV-36316) and i_s_dict_fill_sys_columns MDEV-36327
 IF(WITH_MSAN AND CMAKE_BUILD_TYPE STREQUAL "Debug")
     SET_SOURCE_FILES_PROPERTIES(
         btr/btr0btr.cc

@@ -23,7 +23,7 @@ extern PSI_memory_key csv_key_memory_Transparent_file;
 class Transparent_file
 {
   File filedes;
-  uchar *buff;  /* in-memory window to the file or mmaped area */
+  uchar *buff;  /* in-memory window to the file or mapped area */
   /* current window sizes */
   my_off_t lower_bound;
   my_off_t upper_bound;

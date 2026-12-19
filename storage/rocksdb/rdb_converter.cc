@@ -572,7 +572,7 @@ int Rdb_converter::decode_value_header(
 }
 
 /*
-  Convert RocksDb key slice and value slice to Mysql format
+  Convert RocksDB key slice and value slice to Mysql format
   @param      key_def        IN           key definition to decode
   @param      key_slice      IN           RocksDB key slice
   @param      value_slice    IN           RocksDB value slice

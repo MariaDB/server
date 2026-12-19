@@ -19,8 +19,8 @@
   A row may be stored in one or more linked blocks.
   The block size is between MARIA_MIN_BLOCK_LENGTH and MARIA_MAX_BLOCK_LENGTH.
   Each block is aligned on MARIA_DYN_ALIGN_SIZE.
-  The reson for the max block size is to not have too many different types
-  of blocks.  For the differnet block types, look at _ma_get_block_info()
+  The reason for the max block size is to not have too many different types
+  of blocks.  For the different block types, look at _ma_get_block_info()
 */
 
 #include "maria_def.h"
@@ -642,7 +642,7 @@ int _ma_write_part_record(MARIA_HA *info,
 
   res_length=extra_length=0;
   if (length > *reclength + MARIA_SPLIT_LENGTH)
-  {						/* Splitt big block */
+  {						/* Split big block */
     res_length=MY_ALIGN(length- *reclength - MARIA_EXTEND_BLOCK_LENGTH,
 			MARIA_DYN_ALIGN_SIZE);
     length-= res_length;			/* Use this for first part */
@@ -902,7 +902,7 @@ static my_bool update_dynamic_record(MARIA_HA *info, MARIA_RECORD_POS filepos,
 	  /*
 	    Check if next block is a deleted block
 	    Above we have MARIA_MIN_BLOCK_LENGTH to avoid the problem where
-	    the next block is so small it can't be splited which could
+	    the next block is so small it can't be split which could
 	    cause problems
 	  */
 
@@ -1580,7 +1580,7 @@ int _ma_read_dynamic_record(MARIA_HA *info, uchar *buf,
     filepos= block_info.next_filepos;
   } while (left_length);
 
-  info->update|= HA_STATE_AKTIV;	/* We have a aktive record */
+  info->update|= HA_STATE_AKTIV;	/* We have an active record */
   fast_ma_writeinfo(info);
   DBUG_RETURN(_ma_rec_unpack(info,buf,info->rec_buff,block_info.rec_len) !=
               MY_FILE_ERROR ? 0 : my_errno);
@@ -1723,7 +1723,7 @@ err:
 }
 
 
-	/* Compare file to buffert */
+	/* Compare file to buffer */
 
 static my_bool _ma_cmp_buffer(File file, const uchar *buff, my_off_t filepos,
                               uint length)
@@ -1768,7 +1768,7 @@ err:
     cases:
 
     - If there is no active row at 'filepos', continue scanning for
-      an active row. (This is becasue the previous
+      an active row. (This is because the previous
       _ma_read_rnd_dynamic_record() call stored the next block position
       in filepos, but this position may not be a start block for a row
     - We may have READ_CACHING enabled, in which case we use the cache

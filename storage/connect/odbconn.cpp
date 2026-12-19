@@ -2211,7 +2211,7 @@ class SQLQualifiedName
 
   /*********************************************************************/
   /*  Find the rightmost '.' delimiter and return the length           */
-  /*  of the qualifier, including the rightmost '.' delimier.          */
+  /*  of the qualifier, including the rightmost '.' delimiter.         */
   /*  For example, for the string {"a.b.c",5} it will return 4,        */
   /*  which is the length of the qualifier "a.b."                      */
   /*********************************************************************/

@@ -528,7 +528,7 @@ int TDBODBC::Cardinality(PGLOBAL g)
 /*  ODBC Access Method opening routine.                                */
 /*  New method now that this routine is called recursively (last table */
 /*  first in reverse order): index blocks are immediately linked to    */
-/*  join block of next table if it exists or else are discarted.       */
+/*  join block of next table if it exists or else are discarded.       */
 /***********************************************************************/
 bool TDBODBC::OpenDB(PGLOBAL g)
 {
@@ -576,7 +576,7 @@ bool TDBODBC::OpenDB(PGLOBAL g)
   /*  Note: this may not be the proper way to do. Perhaps it is better */
   /*  to test whether a connection is already open for this datasource */
   /*  and if so to allocate just a new result set. But this only for   */
-  /*  drivers allowing concurency in getting results ???               */
+  /*  drivers allowing concurrency in getting results ???              */
   /*********************************************************************/
   if (!Ocp)
     Ocp = new(g) ODBConn(g, this);
@@ -1209,7 +1209,7 @@ int TDBXDBC::GetMaxSize(PGLOBAL g)
 /*  ODBC Access Method opening routine.                                */
 /*  New method now that this routine is called recursively (last table */
 /*  first in reverse order): index blocks are immediately linked to    */
-/*  join block of next table if it exists or else are discarted.       */
+/*  join block of next table if it exists or else are discarded.       */
 /***********************************************************************/
 bool TDBXDBC::OpenDB(PGLOBAL g)
 {
@@ -1227,7 +1227,7 @@ bool TDBXDBC::OpenDB(PGLOBAL g)
   /*  Note: this may not be the proper way to do. Perhaps it is better */
   /*  to test whether a connection is already open for this datasource */
   /*  and if so to allocate just a new result set. But this only for   */
-  /*  drivers allowing concurency in getting results ???               */
+  /*  drivers allowing concurrency in getting results ???              */
   /*********************************************************************/
   if (!Ocp) {
     Ocp = new(g) ODBConn(g, this);

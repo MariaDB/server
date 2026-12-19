@@ -138,11 +138,11 @@ inline uint randomized_index(const void *ptr, uint max_size)
       stored (the data segment, the stack, the heap, ...).
     - To spread consecutive cells in an array further, we multiply by
       a factor A. This factor should not be too high, which would cause
-      an overflow and cause loss of randomness (droping the top high bits).
+      an overflow and cause loss of randomness (dropping the top high bits).
       The factor is a prime number, to help spread the distribution.
     - To add more noise, and to be more robust if the calling code is
       passing a constant value instead of a random identity,
-      we add the previous results, for hysteresys, with a degree 2 polynom,
+      we add the previous results, for hysteresis, with a degree 2 polynom,
       X^2 + X + 1.
     - Last, a modulo is applied to be within the [0, max_size - 1] range.
     Note that seed1 and seed2 are static, and are *not* thread safe,

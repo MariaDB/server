@@ -1997,7 +1997,7 @@ static int maria_sort_records(HA_CHECK *param,
                        share->pack.header_length,
                        "datafile-header"))
       goto err;
-  info->rec_cache.file=new_file;		/* Use this file for cacheing*/
+  info->rec_cache.file=new_file;		/* Use this file for caching*/
 
   maria_lock_memory(param);
   for (key=0 ; key < share->base.keys ; key++)
@@ -2166,7 +2166,7 @@ static int sort_record_index(MARIA_SORT_PARAM *sort_param,
     if (_ma_sort_write_record(sort_param))
       goto err;
   }
-  /* Clear end of block to get better compression if the table is backuped */
+  /* Clear end of block to get better compression if the table is backed up */
   bzero(ma_page->buff + used_length, keyinfo->block_length - used_length);
   if (my_pwrite(share->kfile.file, ma_page->buff, (uint)keyinfo->block_length,
 		ma_page->pos, param->myf_rw))

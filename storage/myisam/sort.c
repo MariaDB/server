@@ -14,7 +14,7 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
 /*
-  Creates a index for a database by reading keys, sorting them and outputing
+  Creates an index for a database by reading keys, sorting them and outputting
   them in sorted order through MI_SORT_INFO functions.
 */
 
@@ -107,13 +107,13 @@ static void set_sort_param_read_write(MI_SORT_PARAM *sort_param)
 
 
 /*
-  Creates a index of sorted keys
+  Creates an index of sorted keys
 
   SYNOPSIS
     _create_index_by_sort()
     info		Sort parameters
     no_messages		Set to 1 if no output
-    sortbuff_size	Size if sortbuffer to allocate
+    sortbuff_size	Size of sortbuffer to allocate
 
   RESULT
     0	ok

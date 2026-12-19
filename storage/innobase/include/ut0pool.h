@@ -109,7 +109,7 @@ struct Pool {
 	}
 
 	/** Get an object from the pool.
-	@retrun a free instance or NULL if exhausted. */
+	@return a free instance or NULL if exhausted. */
 	Type*	get()
 	{
 		Element*	elem;

@@ -100,8 +100,8 @@ class Rdb_cond_var : public rocksdb::TransactionDBCondVar {
   //
   // Returns OK if notified.
   // Returns TimedOut if timeout is reached.
-  // Returns other status if TransactionDB should otherwis stop waiting and
-  //  fail the operation.
+  // Returns other status if TransactionDB should otherwise stop waiting and
+  // fail the operation.
   // May return OK spuriously even if not notified.
   virtual rocksdb::Status WaitFor(
       const std::shared_ptr<rocksdb::TransactionDBMutex> mutex,

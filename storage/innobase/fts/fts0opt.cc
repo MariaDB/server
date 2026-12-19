@@ -486,7 +486,7 @@ fts_zip_deflate_end(
 /** Read the words from the FTS INDEX.
 @param executor query executor
 @param optim optimize scratch pad
-@param word  get words gerater than this
+@param word  get words greater than this
 @param n_words max words to read
 @return DB_SUCCESS if all OK, DB_TABLE_NOT_FOUND if no more indexes
         to search else error code */
@@ -947,7 +947,7 @@ fts_optimize_deleted_pos(
 
 	/* Get the first and last dict ids for the word, we will use
 	these values to determine which doc ids need to be removed
-	when we coalesce the nodes. This way we can reduce the numer
+	when we coalesce the nodes. This way we can reduce the number
 	of elements that need to be searched in the deleted doc ids
 	vector and secondly we can remove the doc ids during the
 	coalescing phase. */
@@ -1019,10 +1019,10 @@ fts_optimize_word(
 
 		ut_a(enc.src_ilist_ptr != NULL);
 
-		/* Determine the numer of bytes copied to dst_node. */
+		/* Determine the number of bytes copied to dst_node. */
 		copied = ulint(enc.src_ilist_ptr - src_node->ilist);
 
-		/* Can't copy more than whats in the vlc array. */
+		/* Can't copy more than what's in the vlc array. */
 		ut_a(copied <= src_node->ilist_size);
 
 		/* We are done with this node release the resources. */
@@ -1104,7 +1104,7 @@ dberr_t fts_optimize_write_word(FTSQueryExecutor *executor, dict_index_t *index,
 }
 
 /**********************************************************************//**
-Free fts_optimizer_word_t instanace.*/
+Free fts_optimizer_word_t instance.*/
 void
 fts_word_free(
 /*==========*/
@@ -1711,7 +1711,7 @@ static MY_ATTRIBUTE((nonnull))
 dberr_t
 fts_optimize_table_bk(
 /*==================*/
-	fts_slot_t*	slot)	/*!< in: table to optimiza */
+	fts_slot_t*	slot)	/*!< in: table to optimize */
 {
 	const time_t now = time(NULL);
 	const ulint interval = ulint(now - slot->last_run);

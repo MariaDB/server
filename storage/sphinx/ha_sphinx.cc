@@ -3123,7 +3123,7 @@ int ha_sphinx::delete_all_rows()
 // First you should go read the section "locking functions for mysql" in
 // lock.cc to understand this.
 // This create a lock on the table. If you are implementing a storage engine
-// that can handle transacations look at ha_berkely.cc to see how you will
+// that can handle transactions look at ha_berkely.cc to see how you will
 // want to go about doing this. Otherwise you should consider calling flock()
 // here.
 //

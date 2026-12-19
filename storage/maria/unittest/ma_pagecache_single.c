@@ -619,7 +619,7 @@ int simple_big_test()
     }
   }
   ok(1, "Simple big file sequential read");
-  /* chack random reads */
+  /* check random reads */
   for (i= 0; i < PCACHE_SIZE/(TEST_PAGE_SIZE); i++)
   {
     int j, page;

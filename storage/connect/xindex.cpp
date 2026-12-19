@@ -658,7 +658,7 @@ bool XINDEX::Make(PGLOBAL g, PIXDEF sxp)
 
   /*********************************************************************/
   /*  For sorted columns and fixed record size, file position can be   */
-  /*  calculated, so the Record array can be discarted.                */
+  /*  calculated, so the Record array can be discarded.                */
   /*  Not true for DBF tables because of eventual soft deleted lines.  */
   /*  Note: for Num_K = 1 any non null value is Ok.                    */
   /*********************************************************************/
@@ -1836,7 +1836,7 @@ int XINDEX::Fetch(PGLOBAL g)
 //    if (Tbxp->Key_Rank < 0) {
         /***************************************************************/
         /*  Look for the first key equal to the link column values     */
-        /*  and return its rank whithin the index table.               */
+        /*  and return its rank within the index table.                */
         /***************************************************************/
         for (n = 0, kp = To_KeyCol; n < Nval && kp; n++, kp = kp->Next)
           if (kp->InitFind(g, To_Vals[n]))
@@ -1851,7 +1851,7 @@ int XINDEX::Fetch(PGLOBAL g)
 
         if (Cur_K >= Num_K)
           /*************************************************************/
-          /* Rank not whithin index table, signal record not found.    */
+          /* Rank not within index table, signal record not found.     */
           /*************************************************************/
           return -2;
 
@@ -1876,7 +1876,7 @@ int XINDEX::Fetch(PGLOBAL g)
 
 /***********************************************************************/
 /*  FastFind: Returns the index of matching record in a join using an  */
-/*  optimized algorithm based on dichotomie and optimized comparing.   */
+/*  optimized algorithm based on dichotomy and optimized comparing.    */
 /***********************************************************************/
 int XINDEX::FastFind(void)
   {
@@ -2184,7 +2184,7 @@ int XINDXS::Fetch(PGLOBAL g)
     default:                     // Should be OP_EQ
       /*****************************************************************/
       /*  Look for the first key equal to the link column values       */
-      /*  and return its rank whithin the index table.                 */
+      /*  and return its rank within the index table.                  */
       /*****************************************************************/
       if (To_KeyCol->InitFind(g, To_Vals[0]))
         return -1;                 // No more constant values
@@ -2197,7 +2197,7 @@ int XINDXS::Fetch(PGLOBAL g)
       Cur_K = FastFind();
 
       if (Cur_K >= Num_K)
-        // Rank not whithin index table, signal record not found
+        // Rank not within index table, signal record not found
         return -2;
       else if (Mul)
         Op = OP_SAME;
@@ -2220,7 +2220,7 @@ int XINDXS::Fetch(PGLOBAL g)
 
 /***********************************************************************/
 /*  FastFind: Returns the index of matching indexed record using an    */
-/*  optimized algorithm based on dichotomie and optimized comparing.   */
+/*  optimized algorithm based on dichotomy and optimized comparing.    */
 /***********************************************************************/
 int XINDXS::FastFind(void)
   {
@@ -2948,13 +2948,13 @@ int XXROW::Fetch(PGLOBAL)
 
   /*********************************************************************/
   /*  Look for a key equal to the link column of previous table,       */
-  /*  and return its rank whithin the index table.                     */
+  /*  and return its rank within the index table.                      */
   /*********************************************************************/
   Cur_K = FastFind();
 
   if (Cur_K >= Num_K)
     /*******************************************************************/
-    /* Rank not whithin index table, signal record not found.          */
+    /* Rank not within index table, signal record not found.           */
     /*******************************************************************/
     return -2;      // Means record not found
 

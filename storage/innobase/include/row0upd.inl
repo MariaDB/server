@@ -103,7 +103,7 @@ upd_field_set_field_no(
 			   dfield_get_type(&upd_field->new_val));
 }
 
-/** set field number to a update vector field, marks this field is updated.
+/** set field number to an update vector field, marks this field is updated.
 @param[in,out]	upd_field	update vector field
 @param[in]	field_no	virtual column sequence num
 @param[in]	index		index */

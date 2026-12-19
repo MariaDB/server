@@ -164,7 +164,7 @@ fts_doc_free(
 	fts_doc_t*	doc)		/*!< in: document */
 	MY_ATTRIBUTE((nonnull));
 /******************************************************************//**
-Free fts_optimizer_word_t instanace.*/
+Free fts_optimizer_word_t instance.*/
 void
 fts_word_free(
 /*==========*/

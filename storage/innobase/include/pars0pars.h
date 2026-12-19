@@ -546,7 +546,7 @@ pars_lexer_close(void);
 struct pars_info_t {
 	mem_heap_t*	heap;		/*!< our own memory heap */
 
-	ib_vector_t*	funcs;		/*!< user functions, or NUll
+	ib_vector_t*	funcs;		/*!< user functions, or NULL
 					(pars_user_func_t*) */
 	ib_vector_t*	bound_lits;	/*!< bound literals, or NULL
 					(pars_bound_lit_t*) */

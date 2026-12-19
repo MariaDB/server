@@ -175,7 +175,7 @@ ARRAY::ARRAY(PGLOBAL g, int type, int size, int length, int prec)
       prec = length;
       break;
 #endif // 0
-    default:  // This is illegal an causes an ill formed array building
+    default:  // This is illegal and causes an ill formed array building
       snprintf(g->Message, sizeof(g->Message), MSG(BAD_ARRAY_TYPE), type);
       Type = TYPE_ERROR;
       return;
@@ -223,7 +223,7 @@ ARRAY::ARRAY(PGLOBAL g, PQUERY qryp) : CSORT(false)
 //    Vblp = qryp->GetColBlk(0);
 //    Value = qryp->GetColValue(0);
 //    break;
-    default:  // This is illegal an causes an ill formed array building
+    default:  // This is illegal and causes an ill formed array building
       snprintf(g->Message, sizeof(g->Message), MSG(BAD_ARRAY_TYPE), Type);
       Type = TYPE_ERROR;
     } // endswitch type
@@ -628,7 +628,7 @@ int ARRAY::Convert(PGLOBAL g, int k, PVAL vp)
   } // end of Convert
 
 /***********************************************************************/
-/*  ARRAY Save: save value at i (used while rordering).                */
+/*  ARRAY Save: save value at i (used while reordering).               */
 /***********************************************************************/
 void ARRAY::Save(int i)
   {
@@ -636,7 +636,7 @@ void ARRAY::Save(int i)
   } // end of Save
 
 /***********************************************************************/
-/*  ARRAY Restore: restore value to j (used while rordering).          */
+/*  ARRAY Restore: restore value to j (used while reordering).         */
 /***********************************************************************/
 void ARRAY::Restore(int j)
   {
@@ -644,7 +644,7 @@ void ARRAY::Restore(int j)
   } // end of Restore
 
 /***********************************************************************/
-/*  ARRAY Move: move value from k to j (used while rordering).         */
+/*  ARRAY Move: move value from k to j (used while reordering).        */
 /***********************************************************************/
 void ARRAY::Move(int j, int k)
   {
@@ -705,7 +705,7 @@ bool ARRAY::Sort(PGLOBAL g)
       PlgDBfree(Offset);
       } // endif Xsize
 
-    // Prepare non conservative sort with offet values
+    // Prepare non conservative sort with offset values
     Index.Size = Nval * sizeof(int);
 
     if (!PlgDBalloc(g, NULL, Index))
@@ -791,7 +791,7 @@ bool ARRAY::Sort(PGLOBAL g)
 /***********************************************************************/
 void *ARRAY::GetSortIndex(PGLOBAL g)
   {
-  // Prepare non conservative sort with offet values
+  // Prepare non conservative sort with offset values
   Index.Size = Nval * sizeof(int);
 
   if (!PlgDBalloc(g, NULL, Index))
@@ -971,7 +971,7 @@ PSZ ARRAY::MakeArrayList(PGLOBAL g)
     Value->SetValue_pvblk(Vblp, i);
     Value->Prints(g, tp, z);
     len += strlen(tp);
-  } // enfor i
+  } // endfor i
 
   xtrc(1, "Arraylist: len=%d\n", len);
   p = (char *)PlugSubAlloc(g, NULL, len);
@@ -982,7 +982,7 @@ PSZ ARRAY::MakeArrayList(PGLOBAL g)
     Value->Prints(g, tp, z);
     safe_strcat(p, len, tp);
     safe_strcat(p, len, (++i == Nval) ? ")" : ",");
-  } // enfor i
+  } // endfor i
 
   xtrc(1, "Arraylist: newlen=%d\n", strlen(p));
   return p;
@@ -1071,7 +1071,7 @@ bool MULAR::Sort(PGLOBAL g)
       return true;
       } // endif nval
 
-  // Prepare non conservative sort with offet values
+  // Prepare non conservative sort with offset values
   Index.Size = nval * sizeof(int);
 
   if (!PlgDBalloc(g, NULL, Index))

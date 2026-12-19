@@ -16,7 +16,7 @@
 
 /*
   locking of isam-tables.
-  reads info from a isam-table. Must be first request before doing any furter
+  reads info from an isam-table. Must be first request before doing any further
   calls to any isamfunktion.  Is used to allow many process use the same
   isamdatabase.
 */

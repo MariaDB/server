@@ -31,7 +31,7 @@ Created 12/29/1997 Heikki Tuuri
 #include "row0sel.h"
 #include "rem0cmp.h"
 
-/** Dummy adress used when we should allocate a buffer of size 0 in
+/** Dummy address used when we should allocate a buffer of size 0 in
 eval_node_alloc_val_buf */
 
 static byte	eval_dummy;

@@ -1134,7 +1134,7 @@ fts_query_difference(
 		n_doc_ids = rbt_size(query->doc_ids);
 	}
 
-	/* There is nothing we can substract from an empty set. */
+	/* There is nothing we can subtract from an empty set. */
 	if (query->doc_ids && !rbt_empty(query->doc_ids)) {
 		ulint			i;
 		const ib_vector_t*	nodes;
@@ -1315,7 +1315,7 @@ fts_query_intersect(
 		}
 
 		if (query->error == DB_SUCCESS) {
-			/* Make the intesection (rb tree) the current doc id
+			/* Make the intersection (rb tree) the current doc id
 			set and free the old set. */
 			fts_query_free_doc_ids(query, query->doc_ids);
 			query->doc_ids = query->intersection;
@@ -1585,7 +1585,7 @@ fts_query_match_phrase_terms(
 /*=========================*/
 	fts_phrase_t*	phrase,		/*!< in: phrase to match */
 	byte**		start,		/*!< in/out: text to search, we can't
-					make this const becase we need to
+					make this const because we need to
 					first convert the string to
 					lowercase */
 	const byte*	end,		/*!< in: pointer to the end of
@@ -1811,7 +1811,7 @@ fts_query_match_phrase_terms_by_parser(
 
 	ut_a(parser);
 
-	/* Set paramters for param */
+	/* Set parameters for param */
 	param.mysql_parse = fts_tokenize_document_internal;
 	param.mysql_add_word = fts_query_match_phrase_add_word_for_parser;
 	param.mysql_ftparam = phrase_param;
@@ -1836,7 +1836,7 @@ fts_query_match_phrase(
 /*===================*/
 	fts_phrase_t*	phrase,		/*!< in: phrase to match */
 	byte*		start,		/*!< in: text to search, we can't make
-					this const becase we need to first
+					this const because we need to first
 					convert the string to lowercase */
 	ulint		cur_len,	/*!< in: length of text */
 	ulint		prev_len,	/*!< in: total length for searched
@@ -3241,7 +3241,7 @@ fts_query_prepare_result(
 		ranking = rbt_value(fts_ranking_t, node);
 		fts_query_calculate_ranking(query, ranking);
 
-		// FIXME: I think we may requre this information to improve the
+		// FIXME: I think we may require this information to improve the
 		// ranking of doc ids which have more word matches from
 		// different FTS indexes.
 
@@ -3757,7 +3757,7 @@ fts_expand_query(
 		ranking = rbt_value(fts_ranking_t, node);
 
 		/* Fetch the documents with the doc_id from the
-		result of first seach pass. Since we do not
+		result of first search pass. Since we do not
 		store document-to-word mapping, we need to
 		fetch the original document and parse them.
 		Future optimization could be done here if we

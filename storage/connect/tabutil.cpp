@@ -609,7 +609,7 @@ bool TDBPRX::OpenDB(PGLOBAL g)
   } // end of OpenDB
 
 /***********************************************************************/
-/*  Data Base read routine for PROY access method.                     */
+/*  Data Base read routine for PROXY access method.                    */
 /***********************************************************************/
 int TDBPRX::ReadDB(PGLOBAL g)
   {

@@ -597,7 +597,7 @@ references. This function lazily fixes these imperfections in the hash
 index.
 @param cursor              B-tree cursor
 @param block               cursor block
-@param left_bytes_fields   AHI paramaters
+@param left_bytes_fields   AHI parameters
 @param mtr                 mini-transaction (to update trx AHI statistics)*/
 static void btr_search_update_hash_ref(const btr_cur_t &cursor,
                                        buf_block_t *block,
@@ -2118,7 +2118,7 @@ void btr_search_update_hash_on_insert(btr_cur_t *cursor, bool reorg,
       several INSERT with the same rec_fold() value, especially if the
       record prefix identified by n_bytes_fields is being duplicated
       in each INSERT. Therefore, we may fail to find the old rec
-      (and fail to update the AHI to point to to our ins_rec). */
+      (and fail to update the AHI to point to our ins_rec). */
       if (ins_rec &&
           ha_search_and_update_if_found(&part.table,
                                         cursor->fold, rec, block, ins_rec))

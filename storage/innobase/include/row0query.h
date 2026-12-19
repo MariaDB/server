@@ -169,7 +169,7 @@ public:
   dberr_t delete_record(dict_table_t *table, dtuple_t *tuple) noexcept;
 
   /** Delete all records from the clustered index of the table
-  @param table table be be deleted
+  @param table table to be deleted
   @return DB_SUCCESS on success, error code on failure */
   dberr_t delete_all(dict_table_t *table) noexcept;
 

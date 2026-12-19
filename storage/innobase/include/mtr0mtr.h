@@ -388,7 +388,7 @@ public:
   bool has_modifications() const { return m_modifications; }
 #endif /* UNIV_DEBUG */
 
-  /** Push a buffer page to an the memo.
+  /** Push a buffer page to the memo.
   @param block  buffer block
   @param type	object type: MTR_MEMO_S_LOCK, ... */
   void memo_push(buf_block_t *block, mtr_memo_type_t type)

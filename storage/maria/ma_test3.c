@@ -138,7 +138,7 @@ static void get_options(int argc, char **argv)
     case 't':
       tests=atoi(++pos);
       break;
-    case 'K':				/* Use key cacheing */
+    case 'K':				/* Use key caching */
       pagecacheing=1;
       break;
     case 'A':				/* All flags */

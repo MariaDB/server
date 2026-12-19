@@ -58,7 +58,7 @@
   of it that are there, such as table and system  variables.
 
   @note
-  When you create an CONNECT table, the MySQL Server creates a table .frm
+  When you create a CONNECT table, the MySQL Server creates a table .frm
   (format) file in the database directory, using the table name as the file
   name as is customary with MySQL.
   For file based tables, if a file name is not specified, this is an inward
@@ -97,7 +97,7 @@
 
   Here you see that the connect storage engine has 9 rows called before
   rnd_next signals that it has reached the end of its data. Calls to
-  ha_connect::extra() are hints as to what will be occuring to the request.
+  ha_connect::extra() are hints as to what will be occurring to the request.
 
 	Author  Olivier Bertrand
 	*/
@@ -1773,7 +1773,7 @@ PIXDEF ha_connect::GetIndexInfo(TABLE_SHARE *s)
     // Allocate the index description block
     xdp= new(g) INDEXDEF(name, unique, n);
 
-    // Get the the key parts info
+    // Get the key parts info
     for (int k= 0; (unsigned)k < kp.user_defined_key_parts; k++) {
       pn= (char*)kp.key_part[k].field->field_name.str;
       name= PlugDup(g, pn);
@@ -1841,7 +1841,7 @@ bool ha_connect::CheckVirtualIndex(TABLE_SHARE *s)
 
     // Now get index information
 
-    // Get the the key parts info
+    // Get the key parts info
     for (int k= 0; (unsigned)k < kp.user_defined_key_parts; k++) {
       fp= kp.key_part[k].field;
       rid= (fp->option_struct) ? fp->option_struct->special : NULL;
@@ -3850,7 +3850,7 @@ int ha_connect::delete_row(const uchar *)
 
 
 /****************************************************************************/
-/*  We seem to come here at the begining of an index use.                   */
+/*  We seem to come here at the beginning of an index use.                  */
 /****************************************************************************/
 int ha_connect::index_init(uint idx, bool sorted)
 {
@@ -4148,7 +4148,7 @@ int ha_connect::index_next_same(uchar *buf, const uchar *, uint)
   and sql_update.cc.
 
     @note
-  We always call open and extern_lock/start_stmt before comming here.
+  We always call open and extern_lock/start_stmt before coming here.
 
     @see
   filesort.cc, records.cc, sql_handler.cc, sql_select.cc, sql_table.cc and sql_update.cc
@@ -4918,7 +4918,7 @@ int ha_connect::start_stmt(THD *thd, thr_lock_type lock_type)
 /**
   @brief
   This create a lock on the table. If you are implementing a storage engine
-  that can handle transacations look at ha_berkely.cc to see how you will
+  that can handle transactions look at ha_berkely.cc to see how you will
   want to go about doing this. Otherwise you should consider calling flock()
   here. Hint: Read the section "locking functions for mysql" in lock.cc to understand
   this.

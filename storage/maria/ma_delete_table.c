@@ -91,7 +91,7 @@ int maria_delete_table(const char *name)
 }
 
 /**
-   Delete all files related to a aria table
+   Delete all files related to an aria table
 */
 
 int maria_delete_table_files(const char *name, my_bool temporary, myf flags)

@@ -94,7 +94,7 @@ int mi_update(register MI_INFO *info, const uchar *oldrec,
 	  if ((int) i == info->lastinx)
 	  {
 	  /*
-	    We are changeing the index we are reading on.  Mark that
+	    We are changing the index we are reading on.  Mark that
 	    the index data has changed and we need to do a full search
 	    when doing read-next
 	  */

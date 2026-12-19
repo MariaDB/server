@@ -800,7 +800,7 @@ ulonglong ma_retrieve_auto_increment(const uchar *key, uint8 key_type)
   }
 
   /*
-    The following code works becasue if s_value < 0 then value is 0
+    The following code works because if s_value < 0 then value is 0
     and if s_value == 0 then value will contain either s_value or the
     correct value.
   */

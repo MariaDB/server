@@ -70,7 +70,7 @@ class TDBOCCUR : public TDBPRX {
   // Members
   LPCSTR    Tabname;								// Name of source table
 	char     *Colist;                 // Source column list
-	char     *Xcolumn;								// Occurence column name
+	char     *Xcolumn;								// Occurrence column name
 	char     *Rcolumn;								// Rank column name
 	POCCURCOL Xcolp;									// To the OCCURCOL column
 	PCOL     *Col;									  // To source multiple columns

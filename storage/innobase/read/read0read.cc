@@ -51,7 +51,7 @@ Now consider that we have a cursor for a query
 select b from t1 where b >= 1;
 
 This query will use secondary key on the table t1. Now after the first fetch
-on this cursor if we do a update:
+on this cursor if we do an update:
 
 update t1 set b = 5 where b = 2;
 
@@ -96,7 +96,7 @@ Now consider that we have a cursor for a query
 select a from t1 where a >= 1;
 
 This query will use clustered key on the table t1. Now after the first fetch
-on this cursor if we do a update:
+on this cursor if we do an update:
 
 update t1 set a = 5 where a = 2;
 

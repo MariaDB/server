@@ -117,7 +117,7 @@ typedef struct st_isam_mrg {
   MARIA_HA **file,**current,**end;
   uint free_file;
   uint count;
-  uint	min_pack_length;		/* Theese is used by packed data */
+  uint	min_pack_length;		/* These is used by packed data */
   uint	max_pack_length;
   uint	ref_length;
   uint	max_blob_length;
@@ -1314,7 +1314,7 @@ static void check_counts(HUFF_COUNTS *huff_counts, uint trees,
 	huff_counts->counts[0]=0;
 	goto found_pack;
       }
-      /* Remeber the number of significant spaces. */
+      /* Remember the number of significant spaces. */
       old_space_count=huff_counts->counts[' '];
       /* Add all leading and trailing spaces. */
       huff_counts->counts[' ']+= (huff_counts->tot_end_space +
@@ -1852,7 +1852,7 @@ static my_off_t calc_packed_length(HUFF_COUNTS *huff_counts,
     table column. During the Huffman algorithm they are successively
     replaced by references to HUFF_ELEMENTs. This works, because
     HUFF_ELEMENTs have the incidence count at their beginning.
-    Regardless, wether the queue array contains references to counts of
+    Regardless, whether the queue array contains references to counts of
     type my_off_t or references to HUFF_ELEMENTs which have the count of
     type my_off_t at their beginning, it always points to a count of the
     same type.
@@ -1954,7 +1954,7 @@ static uint join_same_trees(HUFF_COUNTS *huff_counts, uint trees)
     {
       i->tree->tree_number= ++tree_number;
       if (i->tree_buff)
-	continue;			/* Don't join intervall */
+	continue;			/* Don't join interval */
       for (j=i+1 ; j < last_count ; j++)
       {
 	if (! j->tree->tree_number && ! j->tree_buff)
@@ -2456,9 +2456,9 @@ static uint *make_offset_code_tree(HUFF_TREE *huff_tree, HUFF_ELEMENT *element,
     'a.leaf.null' takes the same place as 'a.nod.left'. If this is null,
     then there is no left child and, hence no right child either. This
     is a property of a binary tree. An element is either a node with two
-    childs, or a leaf without childs.
+    children, or a leaf without children.
 
-    The current element is always a node with two childs. Go left first.
+    The current element is always a node with two children. Go left first.
   */
   if (!element->a.nod.left->a.leaf.null)
   {
@@ -2497,7 +2497,7 @@ static uint *make_offset_code_tree(HUFF_TREE *huff_tree, HUFF_ELEMENT *element,
   }
 }
 
-	/* Get number of bits neaded to represent value */
+	/* Get number of bits needed to represent value */
 
 static uint max_bit(register uint value)
 {

@@ -177,7 +177,7 @@ table_status_by_account::rnd_pos(const void *pos)
 
   /*
     Only materialize threads that were previously materialized by rnd_next().
-    If a account cannot be rematerialized, then do nothing.
+    If an account cannot be rematerialized, then do nothing.
   */
   if (m_context->is_item_set(m_pos.m_index_1) &&
       m_status_cache.materialize_account(pfs_account) == 0)

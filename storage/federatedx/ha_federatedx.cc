@@ -121,8 +121,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
   * Tables MUST be created on the foreign server prior to any action on those
     tables via the handler, first version. IMPORTANT: IF you MUST use the
     federatedx storage engine type on the REMOTE end, MAKE SURE [ :) ] That
-    the table you connect to IS NOT a table pointing BACK to your ORIGNAL
-    table! You know  and have heard the screaching of audio feedback? You
+    the table you connect to IS NOT a table pointing BACK to your ORIGINAL
+    table! You know  and have heard the screeching of audio feedback? You
     know putting two mirror in front of each other how the reflection
     continues for eternity? Well, need I say more?!
   * There will not be support for transactions.
@@ -134,7 +134,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
   * Support for SELECT, INSERT, UPDATE , DELETE, indexes.
   * No ALTER TABLE, DROP TABLE or any other Data Definition Language calls.
   * Prepared statements will not be used in the first implementation, it
-    remains to to be seen whether the limited subset of the client API for the
+    remains to be seen whether the limited subset of the client API for the
     server supports this.
   * This uses SELECT, INSERT, UPDATE, DELETE and not HANDLER for its
     implementation.
@@ -247,7 +247,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
     Once compiled, I did a 'make install' (not for the purpose of installing
     the binary, but to install all the files the binary expects to see in the
-    diretory I specified in the build with --prefix,
+    directory I specified in the build with --prefix,
     "/home/mysql/mysql-build/federatedx".
 
     Then, I started the foreign server:
@@ -260,7 +260,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
     gdb ./mysqld
 
-    Then, withn the (gdb) prompt:
+    Then, within the (gdb) prompt:
     (gdb) run --gdb --port=5554 --socket=/tmp/mysqld.5554 --skip-innodb --debug-dbug
 
     Next, I open several windows for each:
@@ -1248,7 +1248,7 @@ Summary:
 
 Conclusion:
 
-1. Need logic to determin if a key is min or max when the flag is
+1. Need logic to determine if a key is min or max when the flag is
 HA_READ_AFTER_KEY, and handle appending correct operator accordingly
 
 2. Need a boolean flag to pass to create_where_from_key, used in the
@@ -2026,7 +2026,7 @@ bool ha_federatedx::append_stmt_insert(String *query)
 
 /*
   write_row() inserts a row. No extra() hint is given currently if a bulk load
-  is happeneding. buf() is a byte array of data. You can use the field
+  is happening. buf() is a byte array of data. You can use the field
   information to extract the data from the native byte array type.
   Example of this would be:
   for (Field **field=table->field ; *field ; field++)
@@ -2508,7 +2508,7 @@ int ha_federatedx::update_row(const uchar *old_data, const uchar *new_data)
   either a previous rnd_next() or index call).
   If you keep a pointer to the last row or can access a primary key it will
   make doing the deletion quite a bit easier.
-  Keep in mind that the server does no guarentee consecutive deletions.
+  Keep in mind that the server does not guarantee consecutive deletions.
   ORDER BY clauses can be used.
 
   Called in sql_acl.cc and sql_udf.cc to manage internal table information.
@@ -2709,14 +2709,14 @@ error:
 
 
 /*
-  This method is used exlusevely by filesort() to check if we
+  This method is used exclusively by filesort() to check if we
   can create sorting buffers of necessary size.
   If the handler returns more records that it declares
   here server can just crash on filesort().
   We cannot guarantee that's not going to happen with
   the FEDERATEDX engine, as we have records==0 always if the
   client is a VIEW, and for the table the number of
-  records can inpredictably change during execution.
+  records can unpredictably change during execution.
   So we return maximum possible value here.
 */
 
@@ -2848,7 +2848,7 @@ int ha_federatedx::rnd_init(bool scan)
     then get called (this would be the result set we want to use).
 
     After this rnd_init (from sql_update.cc) would be called, it would then
-    unecessarily call "select * from table" on the foreign table, then call
+    unnecessarily call "select * from table" on the foreign table, then call
     mysql_store_result, which would wipe out the correct previous result set
     from the previous index lookup that had the result set
     containing the correct record, hence update the wrong row!
@@ -3144,7 +3144,7 @@ int ha_federatedx::info(uint flag)
       See handler.cc::keyread_time
     */
     if (flag & HA_STATUS_CONST)
-      stats.block_size= 1500;                   // Typical size of an TCP packet
+      stats.block_size= 1500;                   // Typical size of a TCP packet
 
     if ((*iop)->table_metadata(&stats, share->table_name,
                                (uint)share->table_name_length, flag))

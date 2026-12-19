@@ -305,7 +305,7 @@ static int run_test(const char *filename)
     goto err;
   }
 
-  /* We are looking for nrecords-necords/2 non-deleted records */
+  /* We are looking for nrecords-nrecords/2 non-deleted records */
   for (i=0, max_i= nrecords - nrecords/2; i < max_i ; i++)
   {
     my_errno=0;

@@ -299,7 +299,7 @@ btr_pcur_init(
 	pcur->btr_cur.rtr_info = NULL;
 }
 
-/** Opens an persistent cursor to an index tree without initializing the
+/** Opens a persistent cursor to an index tree without initializing the
 cursor.
 @param tuple      tuple on which search done
 @param mode       search mode; NOTE that if the search is made using a

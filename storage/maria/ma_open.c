@@ -76,7 +76,7 @@ MARIA_HA *_ma_test_if_reopen(const char *filename)
     maria_clone_internal()
     share	Share of already open table
     data_file   Filedescriptor of data file to use < 0 if one should open
-	        open it.
+	        it.
     internal_table <> 0 if this is an internal temporary table
 
  RETURN
@@ -1127,7 +1127,7 @@ MARIA_HA *maria_open(const char *name, int mode, uint open_flags,
             only if there is no auto-increment key.  To lift this restriction
             we have to:
             - Extend statement base replication to support auto-increment
-            intervalls.
+            intervals.
             - Fix that we allocate auto-increment in intervals and that
               it's properly reset if the interval was not used
           */
@@ -1499,7 +1499,7 @@ static void setup_key_functions(register MARIA_KEYDEF *keyinfo)
         _ma_prefix_search() compares end-space against ASCII blank (' ').
         It cannot be used for character sets, that do not encode the
         blank character like ASCII does. UCS2 is an example. All
-        character sets with a fixed width > 1 or a mimimum width > 1
+        character sets with a fixed width > 1 or a minimum width > 1
         cannot represent blank like ASCII does. In these cases we have
         to use _ma_seq_search() for the search.
       */
@@ -2148,7 +2148,7 @@ int _ma_open_keyfile(MARIA_SHARE *share)
   /*
     share->kfile.pagecache is updated in the caller if needed.
     This is needed as we don't want to change pagecache in ma_sort_index()
-    as we want to check pagecache concistency in ma_close().
+    as we want to check pagecache consistency in ma_close().
   */
   mysql_mutex_unlock(&share->intern_lock);
   return (share->kfile.file < 0);

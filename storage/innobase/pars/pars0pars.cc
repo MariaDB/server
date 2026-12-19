@@ -856,7 +856,7 @@ pars_select_list(
 }
 
 /*********************************************************************//**
-Checks if the query is an aggregate query, in which case the selct list must
+Checks if the query is an aggregate query, in which case the select list must
 contain only aggregate function items. */
 static
 void

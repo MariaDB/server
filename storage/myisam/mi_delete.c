@@ -497,7 +497,7 @@ err:
 } /* del */
 
 
-	/* Balances adjacent pages if underflow occours */
+	/* Balances adjacent pages if underflow occurs */
 
 static int underflow(register MI_INFO *info, register MI_KEYDEF *keyinfo,
 		     uchar *anc_buff,
@@ -760,7 +760,7 @@ err:
 
 
 	/*
-	  remove a key from packed buffert
+	  remove a key from packed buffer
 	  The current code doesn't handle the case that the next key may be
 	  packed better against the previous key if there is a case difference
 	  returns how many chars was removed or 0 on error

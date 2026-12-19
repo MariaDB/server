@@ -864,7 +864,7 @@ class Rdb_key_def {
   */
   uint m_ttl_field_index;
 
-  /* Prefix extractor for the column family of the key definiton */
+  /* Prefix extractor for the column family of the key definition */
   std::shared_ptr<const rocksdb::SliceTransform> m_prefix_extractor;
 
   /* Maximum length of the mem-comparable form. */
@@ -1197,7 +1197,7 @@ class Rdb_ddl_manager {
   // Maps index id to <table_name, index number>
   std::map<GL_INDEX_ID, std::pair<std::string, uint>> m_index_num_to_keydef;
 
-  // Maps index id to key definitons not yet committed to data dictionary.
+  // Maps index id to key definitions not yet committed to data dictionary.
   // This is mainly used to store key definitions during ALTER TABLE.
   std::map<GL_INDEX_ID, std::shared_ptr<Rdb_key_def>>
       m_index_num_to_uncommitted_keydef;

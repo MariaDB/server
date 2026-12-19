@@ -267,7 +267,7 @@ innodb_fast_shutdown=3 is a clean shutdown that skips the rollback
 of active transaction (to be done on restart). */
 uint	srv_fast_shutdown;
 
-/** copy of innodb_status_file; generate a innodb_status.<pid> file */
+/** copy of innodb_status_file; generate an innodb_status.<pid> file */
 ibool	srv_innodb_status;
 
 /** innodb_stats_transient_sample_pages;
@@ -359,7 +359,7 @@ thread ensures that we flush the log files at least once per
 second. */
 static time_t	srv_last_log_flush_time;
 
-/** Buffer pool dump status frequence in percentages */
+/** Buffer pool dump status frequency in percentages */
 ulong srv_buf_dump_status_frequency;
 
 /*
@@ -989,7 +989,7 @@ static void srv_monitor()
 		monitor_state.last_monitor_time = current_time;
 
 		if (srv_print_innodb_monitor) {
-			/* Reset mutex_skipped counter everytime
+			/* Reset mutex_skipped counter every time
 			srv_print_innodb_monitor changes. This is to
 			ensure we will not be blocked by lock_sys.latch
 			for short duration information printing */

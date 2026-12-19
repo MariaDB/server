@@ -70,7 +70,7 @@ int maria_preload(MARIA_HA *info, ulonglong key_map, my_bool ignore_leaves)
     preloading, so we use pagecache_read() instead of my_pread() because we
     observed that on some Linux, concurrent pread() and pwrite() (which
     could be from a page eviction by another thread) to the same page can
-    make pread() see an half-written page.
+    make pread() see a half-written page.
     In this future, we should find a way to read state.key_file_length
     reliably, handle concurrent shrinks (delete_all_rows()) etc.
   */

@@ -256,7 +256,7 @@ public:
 or NULL if fd, block will be used instead
 @param[in,out]	btr_bulk	btr bulk instance
 @param[in]	table_total_rows total rows of old table
-@param[in]	pct_progress	total progress percent untill now
+@param[in]	pct_progress	total progress percent until now
 @param[in]	pct_cost	current progress percent
 @param[in]	crypt_block	buffer for encryption or NULL
 @param[in]	space		space id
@@ -5268,7 +5268,7 @@ ATTRIBUTE_COLD
 dberr_t row_merge_bulk_t::load_one_row(trx_t *trx)
 {
   /* Load the single row into the clustered index. BtrBulk has
-  nothing to do for bulk insert here and used only as a interface
+  nothing to do for bulk insert here and used only as an interface
   to insert single row. */
   dict_index_t *index= m_merge_buf[0].index;
   BtrBulk btr_bulk(index, trx);

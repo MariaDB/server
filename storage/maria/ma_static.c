@@ -16,7 +16,7 @@
 
 
 /*
-  Static variables for MARIA library. All definied here for easy making of
+  Static variables for MARIA library. All defined here for easy making of
   a shared library
 */
 

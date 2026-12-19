@@ -109,7 +109,7 @@ int mi_panic(enum ha_panic_function flag)
   }
   if (flag == HA_PANIC_CLOSE)
   {
-    (void) mi_log(0);				/* Close log if neaded */
+    (void) mi_log(0);				/* Close log if needed */
     ft_free_stopwords();
   }
   mysql_mutex_unlock(&THR_LOCK_myisam);

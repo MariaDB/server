@@ -24,7 +24,7 @@ typedef class ZIPFAM *PZIPFAM;
 typedef class ZPXFAM *PZPXFAM;
 
 /***********************************************************************/
-/*  This is the ZIP utility fonctions class.                           */
+/*  This is the ZIP utility functions class.                           */
 /***********************************************************************/
 class DllExport ZIPUTIL : public BLOCK {
  public:
@@ -50,7 +50,7 @@ class DllExport ZIPUTIL : public BLOCK {
 }; // end of ZIPUTIL
 
 /***********************************************************************/
-/*  This is the unZIP utility fonctions class.                         */
+/*  This is the unZIP utility functions class.                         */
 /***********************************************************************/
 class DllExport UNZIPUTL : public BLOCK {
  public:

@@ -111,7 +111,7 @@ namespace open_query
     // fetch_row() as a workaround for making sure we return the correct
     // string to match the latch='' clause
     // (This is a hack for mariadb mysql compatibility)
-    // IT SHOULD ONLY BE CALLED IMMEIDATELY BEFORE search)(
+    // IT SHOULD ONLY BE CALLED IMMEDIATELY BEFORE search)(
     void retainLatchFieldValue(const char *retainedLatch);
 
     int search(int*, VertexID*, VertexID*) throw();

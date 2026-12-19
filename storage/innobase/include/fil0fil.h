@@ -1258,7 +1258,7 @@ extern const char*	fil_path_to_mysql_datadir;
 
 
 #define FIL_ADDR_PAGE	0U	/* first in address is the page offset */
-#define	FIL_ADDR_BYTE	4U	/* then comes 2-byte byte offset within page*/
+#define	FIL_ADDR_BYTE	4U	/* then comes 2-byte offset within page*/
 #define	FIL_ADDR_SIZE	6U	/* address size is 6 bytes */
 
 /** File space address */

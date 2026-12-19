@@ -1185,7 +1185,7 @@ static char * record_pos_to_txt(MARIA_HA *info, my_off_t recpos,
 
   SYNOPSIS
   check_keys_in_record()
-  param		Check paramenter
+  param		Check parameter
   info		Maria handler
   extend	Type of check (extended or normal)
   start_recpos	Position to row
@@ -2242,7 +2242,7 @@ int maria_chk_data_link(HA_CHECK *param, MARIA_HA *info, my_bool extend)
                             llstr(param->del_length,llbuff2),
                             llstr(share->state.state.empty,llbuff));
   }
-  /* Skip following checks for BLOCK RECORD as they don't make any sence */
+  /* Skip following checks for BLOCK RECORD as they don't make any sense */
   if (share->data_file_type != BLOCK_RECORD)
   {
     if (param->used + param->empty + param->del_length !=
@@ -2541,7 +2541,7 @@ static int initialize_variables_for_repair(HA_CHECK *param,
 
 /*
   During initialize_variables_for_repair and related functions we set some
-  variables to values that makes sence during repair.
+  variables to values that makes sense during repair.
   This function restores these values to their original values so that we can
   use the handler in MariaDB without having to close and open the table.
 */
@@ -2600,12 +2600,12 @@ static void restore_table_state_after_repair(MARIA_HA *info,
     optimization is implemented in this function.
 
     Note that in normal repair (T_CREATE_MISSING_KEYS not set) we
-    recreate all enabled indexes unconditonally. We do not change the
+    recreate all enabled indexes unconditionally. We do not change the
     key_map. Otherwise we invert the key map temporarily (outside of
     this function) and recreate the then "seemingly" enabled indexes.
     When we cannot use the optimization, and drop all indexes, we
     pretend that all indexes were disabled. By the inversion, we will
-    then recrate all indexes.
+    then recreate all indexes.
 */
 
 static int maria_drop_all_indexes(HA_CHECK *param, MARIA_HA *info,
@@ -3035,7 +3035,7 @@ err:
 }
 
 
-/* Uppdate keyfile when doing repair */
+/* Update keyfile when doing repair */
 
 static int writekeys(MARIA_SORT_PARAM *sort_param)
 {
@@ -3158,7 +3158,7 @@ int maria_movepoint(register MARIA_HA *info, uchar *record,
 
 void maria_lock_memory(HA_CHECK *param __attribute__((unused)))
 {
-#ifdef SUN_OS				/* Key-cacheing thrases on sun 4.1 */
+#ifdef SUN_OS				/* Key-caching thrashes on sun 4.1 */
   if (param->opt_maria_lock_memory)
   {
     int success = mlockall(MCL_CURRENT);	/* or plock(DATLOCK); */
@@ -3195,7 +3195,7 @@ static my_bool _ma_flush_table_files_before_swap(HA_CHECK *param,
 }
 
 
-	/* Sort index for more efficent reads */
+	/* Sort index for more efficient reads */
 
 int maria_sort_index(HA_CHECK *param, register MARIA_HA *info, char *name)
 {
@@ -3622,7 +3622,7 @@ static my_bool maria_zerofill_data(HA_CHECK *param, MARIA_HA *info,
                                is_head_page ?
                                share->base.min_block_length : 0);
 
-        /* compactation may have increased free space */
+        /* compaction may have increased free space */
         empty_space= uint2korr(buff + EMPTY_SPACE_OFFSET);
         if (!enough_free_entries_on_page(share, buff))
           empty_space= 0;                         /* Page is full */
@@ -3729,7 +3729,7 @@ int maria_zerofill(HA_CHECK *param, MARIA_HA *info, const char *name)
   This assumes that the new file was created in the same
   directory as given by realpath(filename).
   This will ensure that any symlinks that are used will still work.
-  Copy stats from old file to new file, deletes orignal and
+  Copy stats from old file to new file, deletes original and
   changes new file name to old file name
 */
 
@@ -4488,7 +4488,7 @@ int maria_repair_parallel(HA_CHECK *param, register MARIA_HA *info,
     but in parallel mode master thread can call sort_key_write
     before some other repair thread calls sort_key_read.
     Furthermore I'm not even sure +1 would be enough.
-    May be sort_info.max_records shold be always set to max value in
+    May be sort_info.max_records should be always set to max value in
     parallel mode.
   */
   sort_info.max_records++;
@@ -4626,7 +4626,7 @@ int maria_repair_parallel(HA_CHECK *param, register MARIA_HA *info,
   /*
     We cannot mark future memory allocations as thread specific when
     doing parallel repair as we don't have a THD for each thread. Sharing the
-    same THD this would requre mutex locks around mallocs/reallocs to ensure
+    same THD this would require mutex locks around mallocs/reallocs to ensure
     that two threads does not use the same THD at once.
   */
   param->malloc_flags= 0;
@@ -4784,7 +4784,7 @@ err:
   /*
     Destroy the write cache. The master thread did already detach from
     the share by remove_io_thread() or it was not yet started (if the
-    error happend before creating the thread).
+    error happened before creating the thread).
   */
   if (sort_info.new_info)
   {
@@ -4796,7 +4796,7 @@ err:
   /*
     Destroy the new data cache in case of non-quick repair. All slave
     threads did either detach from the share by remove_io_thread()
-    already or they were not yet started (if the error happend before
+    already or they were not yet started (if the error happened before
     creating the threads).
   */
   if (!rep_quick && my_b_inited(&new_data_cache))
@@ -5351,7 +5351,7 @@ static int sort_get_next_record(MARIA_SORT_PARAM *sort_param)
         /*
           Copy information that is already read. Avoid accessing data
           below the cache start. This could happen if the header
-          streched over the end of the previous buffer contents.
+          stretched over the end of the previous buffer contents.
         */
         {
           uint header_len= (uint) (block_info.filepos - pos);

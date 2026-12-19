@@ -85,7 +85,7 @@ bool transactional_lock_enabled() noexcept;
 
   Per FIXME in s390x's htmxlintrin.h, the __TM_simple_begin
   isn't always_inline resulting in duplicate definitions if
-  it where included more than once.  While xabort and xend
+  it were included more than once.  While xabort and xend
   could be implemented here, we keep the implementation the
   same as ppc64.
  */

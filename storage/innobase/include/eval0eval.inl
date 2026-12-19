@@ -162,7 +162,7 @@ eval_node_get_int_val(
 }
 
 /*****************************************************************//**
-Gets a iboolean value from a query node.
+Gets an iboolean value from a query node.
 @return iboolean value */
 UNIV_INLINE
 ibool
@@ -183,7 +183,7 @@ eval_node_get_ibool_val(
 }
 
 /*****************************************************************//**
-Sets a iboolean value as the value of a function node. */
+Sets an iboolean value as the value of a function node. */
 UNIV_INLINE
 void
 eval_node_set_ibool_val(

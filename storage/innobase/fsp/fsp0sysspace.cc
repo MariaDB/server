@@ -724,7 +724,7 @@ SysTablespace::check_file_status(
 /** Note that the data file was not found.
 @param[in]	file		data file object
 @param[out]	create_new_db	true if a new instance to be created
-@return DB_SUCESS or error code */
+@return DB_SUCCESS or error code */
 dberr_t
 SysTablespace::file_not_found(
 	Datafile&	file,

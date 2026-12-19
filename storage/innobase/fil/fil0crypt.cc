@@ -70,7 +70,7 @@ Atomic_relaxed<bool> srv_encrypt_rotate;
 /** Condition variable for srv_n_fil_crypt_threads_started */
 static pthread_cond_t fil_crypt_cond;
 
-/** Condition variable to to signal the key rotation threads */
+/** Condition variable to signal the key rotation threads */
 static pthread_cond_t fil_crypt_threads_cond;
 
 /** Condition variable for interrupting sleeptime_ms sleep at the end
@@ -267,7 +267,7 @@ fil_space_create_crypt_data(
 
 /******************************************************************
 Merge fil_space_crypt_t object
-@param[in,out]	dst		Destination cryp data
+@param[in,out]	dst		Destination crypt data
 @param[in]	src		Source crypt data */
 static
 void
@@ -479,7 +479,7 @@ static byte* fil_encrypt_buf_for_non_full_checksum(
 
 	/* For compressed tables we do not store the FIL header because
 	the whole page is not stored to the disk. In compressed tables only
-	the FIL header + compressed (and now encrypted) payload alligned
+	the FIL header + compressed (and now encrypted) payload aligned
 	to sector boundary is written. */
 	if (!page_compressed) {
 		/* FIL page trailer is also not encrypted */
@@ -748,7 +748,7 @@ static dberr_t fil_space_decrypt_for_non_full_checksum(
 
 	/* For compressed tables we do not store the FIL header because
 	the whole page is not stored to the disk. In compressed tables only
-	the FIL header + compressed (and now encrypted) payload alligned
+	the FIL header + compressed (and now encrypted) payload aligned
 	to sector boundary is written. */
 	if (!page_compressed) {
 		/* Copy FIL trailer */
@@ -2290,7 +2290,7 @@ restart_iteration:
 			mysql_mutex_unlock(&fil_crypt_threads_mutex);
 			fil_crypt_start_rotate_space(&new_state, &thr);
 
-			/* iterate all pages (cooperativly with other threads) */
+			/* iterate all pages (cooperatively with other threads) */
 			while (fil_crypt_find_page_to_rotate(&new_state, &thr)) {
 
 				/* If space is marked as stopping, release
@@ -2456,7 +2456,7 @@ void fil_crypt_set_rotate_key_age(uint val)
 
 /*********************************************************************
 Adjust rotation iops
-@param[in]	val		New max roation iops */
+@param[in]	val		New max rotation iops */
 void fil_crypt_set_rotation_iops(uint val)
 {
   mysql_mutex_lock(&fil_crypt_threads_mutex);

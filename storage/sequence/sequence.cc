@@ -17,7 +17,7 @@
 */
 
 /*
-  a engine that auto-creates tables with rows filled with sequential values
+  an engine that auto-creates tables with rows filled with sequential values
 */
 
 #include <my_config.h>
@@ -294,7 +294,7 @@ static bool parse_table_name(const char *name, size_t name_length,
   sscanf(name, "seq_%llu_to_%n%llu%n_step_%llu%n",
          from, &n0, to, &n1, step, &n2);
   // I consider this a bug in sscanf() - when an unsigned number
-  // is requested, -5 should *not* be accepted. But is is :(
+  // is requested, -5 should *not* be accepted. But it is :(
   // hence the additional check below:
   return
     n0 == 0 || !isdigit(name[4]) || !isdigit(name[n0]) || // reject negative numbers

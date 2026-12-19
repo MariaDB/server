@@ -61,7 +61,7 @@ int _ma_check_index(MARIA_HA *info, int inx)
 
 
 /**
-   @breif Search after row by a key
+   @brief Search after row by a key
 
    @note
      Position to row is stored in info->lastpos
@@ -101,7 +101,7 @@ int _ma_search(register MARIA_HA *info, MARIA_KEY *key, uint32 nextflag,
 }
 
 /**
-   @breif Search after row by a key
+   @brief Search after row by a key
 
    ret_page_link	Will contain pointer to page where we found key
 
@@ -486,7 +486,7 @@ int _ma_prefix_search(const MARIA_KEY *key, const MARIA_PAGE *ma_page,
     pointer          Reference to the data file (last_keyseg->length).
   */
 
-  matched=0;  /* how many char's from prefix were alredy matched */
+  matched=0;  /* how many char's from prefix were already matched */
   len=0;      /* length of previous key unpacked */
 
   while (page < end)
@@ -2097,7 +2097,7 @@ _ma_calc_var_pack_key_length(const MARIA_KEY *int_key, uint nod_flag,
             We put a different key between two identical variable length keys
             Extend next key to have same prefix as this key
           */
-          if (new_ref_length)                   /* prefix of previus key */
+          if (new_ref_length)                   /* prefix of previous key */
           {                                     /* make next key longer */
             s_temp->part_of_prev_key= new_ref_length;
             s_temp->prev_length=          org_key_length -
@@ -2282,7 +2282,7 @@ int _ma_calc_bin_pack_key_length(const MARIA_KEY *int_key,
 
 
 /*
-** store a key packed with _ma_calc_xxx_key_length in page-buffert
+** store a key packed with _ma_calc_xxx_key_length in page-buffer
 */
 
 /* store key without compression */

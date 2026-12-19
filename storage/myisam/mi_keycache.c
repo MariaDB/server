@@ -102,12 +102,12 @@ int mi_assign_to_key_cache(MI_INFO *info,
 
   /*
     ensure that setting the key cache and changing the multi_key_cache
-    is done atomicly
+    is done atomically
   */
   mysql_mutex_lock(&share->intern_lock);
   /*
     Tell all threads to use the new key cache
-    This should be seen at the lastes for the next call to an myisam function.
+    This should be seen at the latest for the next call to a myisam function.
   */
   share->key_cache= new_key_cache;
   share->dirty_part_map= 0;
@@ -133,7 +133,7 @@ int mi_assign_to_key_cache(MI_INFO *info,
   NOTES
     This is used when we delete one key cache.
 
-    To handle the case where some other threads tries to open an MyISAM
+    To handle the case where some other threads tries to open a MyISAM
     table associated with the to-be-deleted key cache while this operation
     is running, we have to call 'multi_key_cache_change()' from this
     function while we have a lock on the MyISAM table list structure.
@@ -164,7 +164,7 @@ void mi_change_key_cache(KEY_CACHE *old_key_cache,
   /*
     We have to do the following call while we have the lock on the
     MyISAM list structure to ensure that another thread is not trying to
-    open a new table that will be associted with the old key cache
+    open a new table that will be associated with the old key cache
   */
   multi_key_cache_change(old_key_cache, new_key_cache);
   mysql_mutex_unlock(&THR_LOCK_myisam);
