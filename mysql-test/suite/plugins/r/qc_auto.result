@@ -1,0 +1,105 @@
+#
+# Queries that another thread is storing
+#
+set @save_query_cache_size= @@global.query_cache_size;
+set @save_query_cache_type= @@global.query_cache_type;
+set global query_cache_size= 1024*1024;
+set global query_cache_type= ON;
+set query_cache_type= ON;
+create table t3 (a int) engine=MyISAM;
+insert t3 values (1),(2);
+# a query that another thread is storing is neither a hit nor
+# stored, it skips the query cache before the lock and isn't counted
+# in Qcache_not_cached
+connect con1, localhost, root;
+set query_cache_type= ON;
+set debug_sync='wait_in_query_cache_store_query SIGNAL storing WAIT_FOR go';
+select * from t3;
+connection default;
+set debug_sync='now WAIT_FOR storing';
+select * from t3;
+a
+1
+2
+inserts	hits	not_cached
+0	0	0
+set debug_sync='now SIGNAL go';
+connection con1;
+a
+1
+2
+disconnect con1;
+connection default;
+select * from t3;
+a
+1
+2
+hits
+1
+set debug_sync='RESET';
+# resizing the query cache removes its queries from the filter,
+# the same query being stored again still skips the query cache
+set global query_cache_size= 2*1024*1024;
+connect con1, localhost, root;
+set query_cache_type= ON;
+set debug_sync='wait_in_query_cache_store_query SIGNAL storing WAIT_FOR go';
+select * from t3;
+connection default;
+set debug_sync='now WAIT_FOR storing';
+select * from t3;
+a
+1
+2
+inserts	hits	not_cached
+0	0	0
+set debug_sync='now SIGNAL go';
+connection con1;
+a
+1
+2
+disconnect con1;
+connection default;
+set debug_sync='RESET';
+# the same, when the query was complete in the filter lookup, but
+# was invalidated and is being stored again when the query cache
+# is locked: store_query() isn't called
+connect con1, localhost, root;
+set query_cache_type= ON;
+set debug_sync='query_cache_after_filter_lookup SIGNAL looked WAIT_FOR go1';
+set debug_sync='query_cache_store_query_competitor SIGNAL competitor';
+select * from t3;
+connection default;
+set debug_sync='now WAIT_FOR looked';
+update t3 set a= a + 1;
+connect con2, localhost, root;
+set query_cache_type= ON;
+set debug_sync='wait_in_query_cache_store_query SIGNAL storing WAIT_FOR go2';
+select * from t3;
+connection default;
+set debug_sync='now WAIT_FOR storing';
+set debug_sync='now SIGNAL go1';
+connection con1;
+a
+2
+3
+connection default;
+inserts	hits	not_cached
+0	0	1
+select @@debug_sync like "%competitor%" as store_query_reached;
+store_query_reached
+0
+set debug_sync='now SIGNAL go2';
+connection con2;
+a
+2
+3
+disconnect con1;
+disconnect con2;
+connection default;
+set debug_sync='RESET';
+drop table t3;
+set global query_cache_size= @save_query_cache_size;
+set global query_cache_type= @save_query_cache_type;
+#
+# End of 13.3 tests
+#

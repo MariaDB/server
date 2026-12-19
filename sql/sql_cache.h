@@ -322,8 +322,10 @@ private:
   void invalidate_table_internal(uchar *key, size_t key_length);
   LF_PINS *filter_pins(THD *thd);
   bool filter_add(THD *thd, uint64 hash);
-  void filter_remove(uint64 hash);
-  bool filter_may_contain(THD *thd, uint64 hash);
+  void filter_remove(uint64 hash, bool ready);
+  void filter_ready(THD *thd, uint64 hash);
+  enum filter_state { FILTER_ABSENT, FILTER_PENDING, FILTER_READY };
+  filter_state filter_lookup(THD *thd, uint64 hash);
 
 protected:
   /*
@@ -352,10 +354,12 @@ protected:
   HASH queries, tables;
   /*
     64-bit hashes of the keys of the cached queries with the number of
-    queries per hash. Changed under the query cache lock, looked up
-    without it: a query whose hash isn't here cannot be a hit and skips
-    the lock. A stale answer costs either a locked lookup or a missed hit,
-    never a wrong result.
+    queries per hash and how many of them have a complete result. Changed
+    under the query cache lock, looked up without it:
+    a query whose hash isn't here cannot be a hit and skips the lock,
+    a query whose result is still being stored by another thread cannot
+    be a hit nor be stored and skips the query cache. A stale answer costs
+    either a locked lookup or a missed hit, never a wrong result.
   */
   LF_HASH filter;
   /* options */
