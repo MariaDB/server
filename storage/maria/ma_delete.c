@@ -31,7 +31,7 @@ static uint remove_key(MARIA_KEYDEF *keyinfo, uint page_flag, uint nod_flag,
                        uchar *keypos, uchar *lastkey, uchar *page_end,
 		       my_off_t *next_block, MARIA_KEY_PARAM *s_temp);
 
-/* @breif Remove a row from a MARIA table */
+/* @brief Remove a row from a MARIA table */
 
 int maria_delete(MARIA_HA *info,const uchar *record)
 {
@@ -411,7 +411,7 @@ static int d_search(MARIA_HA *info, MARIA_KEY *key, uint32 comp_flag,
   {
     if (!nod_flag)
     {
-      /* This should newer happend */
+      /* This should never happen */
       DBUG_PRINT("error",("Didn't find key"));
       _ma_set_fatal_error(info, HA_ERR_CRASHED);
       goto err;
@@ -541,7 +541,7 @@ err:
    @param leaf_buff      Buffer for leaf_page
    @param leaf_buff_link Pinned page link for leaf_buff
    @param keypos         Pos to where deleted key was on anc_buff
-   @param next_block	 Page adress for nod after deleted key
+   @param next_block	 Page address for nod after deleted key
    @param ret_key_buff	 Key before keypos in anc_buff
 
    @notes
@@ -749,7 +749,7 @@ err:
 
 
 /**
-   @brief Balances adjacent pages if underflow occours
+   @brief Balances adjacent pages if underflow occurs
 
    @fn    underflow()
    @param anc_buff        Ancestor page data
@@ -1631,7 +1631,7 @@ my_bool _ma_log_delete(MARIA_PAGE *ma_page, const uchar *key_pos,
   _ma_log_key_changes(ma_page,
                       log_array + translog_parts,
                       log_pos, &extra_length, &translog_parts);
-  /* Remember new page length for future log entires for same page */
+  /* Remember new page length for future log entries for same page */
   ma_page->org_size= current_size;
 
   if (translog_write_record(&lsn, LOGREC_REDO_INDEX,

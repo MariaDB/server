@@ -76,7 +76,7 @@ int mi_extra(MI_INFO *info, enum ha_extra_function function, void *extra_arg)
       mysql_mutex_lock(&share->intern_lock);
       if (_mi_memmap_file(info))
       {
-	/* We don't nead MADV_SEQUENTIAL if small file */
+	/* We don't need MADV_SEQUENTIAL if small file */
 	madvise((char*) share->file_map, share->state.state.data_file_length,
 		share->state.state.data_file_length <= RECORD_CACHE_SIZE*16 ?
 		MADV_RANDOM : MADV_SEQUENTIAL);

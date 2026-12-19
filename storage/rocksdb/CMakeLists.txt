@@ -242,7 +242,7 @@ INSTALL_SCRIPT(${CMAKE_CURRENT_BINARY_DIR}/myrocks_hotbackup COMPONENT rocksdb-e
 
 IF(MSVC)
   # RocksDB, the storage engine, overdoes "const" by adding
-  # additional const qualifiers to parameters of the overriden virtual functions
+  # additional const qualifiers to parameters of the overridden virtual functions
   # This creates a lot of warnings, that we silence here.
   ADD_DEFINITIONS(/wd4373)
   # Some checks in C++ runtime that make debug build much slower

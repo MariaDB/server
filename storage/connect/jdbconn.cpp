@@ -244,7 +244,7 @@ class SQLQualifiedName {
 
 		/*********************************************************************/
 		/*  Find the rightmost '.' delimiter and return the length           */
-		/*  of the qualifier, including the rightmost '.' delimier.          */
+		/*  of the qualifier, including the rightmost '.' delimiter.          */
 		/*  For example, for the string {"a.b.c",5} it will return 4,        */
 		/*  which is the length of the qualifier "a.b."                      */
 		/*********************************************************************/
@@ -464,7 +464,7 @@ PQRYRES JDBCSrcCols(PGLOBAL g, PCSZ src, PJPARM sjp)
 
 /**************************************************************************/
 /*  JDBCTables: constructs the result blocks containing all tables in     */
-/*  an JDBC database that will be retrieved by GetData commands.          */
+/*  a JDBC database that will be retrieved by GetData commands.           */
 /**************************************************************************/
 PQRYRES JDBCTables(PGLOBAL g, PCSZ db, PCSZ tabpat, PCSZ tabtyp,
 	                            int maxres, bool info, PJPARM sjp)

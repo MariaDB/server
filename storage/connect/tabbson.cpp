@@ -553,7 +553,7 @@ void BSONDISC::AddColumn(PGLOBAL g)
           break;
         default:
           break;
-        } // endswith Type
+        } // endswitch Type
 
     } // endif Type
 
@@ -2513,7 +2513,7 @@ bool TDBBSON::OpenDB(PGLOBAL g)
     } // endswitch Jmode
 
   if (Xcol)
-    To_Filter = NULL;              // Imcompatible
+    To_Filter = NULL;              // Incompatible
 
   Use = USE_OPEN;
   return false;

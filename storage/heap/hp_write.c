@@ -420,7 +420,7 @@ int hp_write_key(HP_INFO *info, HP_KEYDEF *keyinfo,
     b) A list of items with hash_mask=first_index. The list contains entries
        of 2 types:
        1) entries that should be relocated to the list that starts at new 
-          position we're adding ('uppper' list)
+          position we're adding ('upper' list)
        2) entries that should be left in the list starting at #first_index 
           position ('lower' list)
   */
@@ -571,7 +571,7 @@ int hp_write_key(HP_INFO *info, HP_KEYDEF *keyinfo,
   DBUG_RETURN(0);
 }
 
-	/* Returns ptr to block, and allocates block if neaded */
+	/* Returns ptr to block, and allocates block if needed */
 
 static HASH_INFO *hp_find_free_hash(HP_SHARE *info,
 				     HP_BLOCK *block, ulong records)

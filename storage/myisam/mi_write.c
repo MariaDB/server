@@ -691,7 +691,7 @@ uchar *_mi_find_half_pos(uint nod_flag, MI_KEYDEF *keyinfo, uchar *page,
     DBUG_RETURN(end);
   }
 
-  end=page+length/2-key_ref_length;		/* This is aprox. half */
+  end=page+length/2-key_ref_length;		/* This is approx. half */
   *key='\0';
   do
   {

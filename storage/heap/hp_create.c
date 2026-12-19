@@ -415,7 +415,7 @@ static void init_block(HP_BLOCK *block, size_t reclength, ulong min_records,
 
  /*
     We don't want too few records_in_block as otherwise the overhead of
-    of the HP_PTRS block will be too notable
+    the HP_PTRS block will be too notable
   */
   records_in_block= MY_MAX(min_records, max_records / heap_allocation_parts);
 

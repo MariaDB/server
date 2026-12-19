@@ -266,7 +266,7 @@ static int split_maria_rtree_node(SplitStruct *node, int n_entries,
   double-s 'if (d > max_d)' so the comparison can go differently from machine
   to machine or build to build, it has happened in real life).
   If one day we use precision-math instead of double-math, in GIS, then the
-  last parameter would become constant accross machines and builds and we
+  last parameter would become constant across machines and builds and we
   could some cheap logging: just log the few parameters above.
   Until then, we log the list of memcpy() operations (fortunately, we often do
   not have to log the source bytes, as they can be found in the page before
@@ -340,7 +340,7 @@ static my_bool _ma_log_rt_split(MARIA_PAGE *page,
   _ma_log_key_changes(page,
                       log_array + TRANSLOG_INTERNAL_PARTS + translog_parts,
                       log_pos, &extra_length, &translog_parts);
-  /* Remember new page length for future log entires for same page */
+  /* Remember new page length for future log entries for same page */
   page->org_size= page->size;
 
   if (translog_write_record(&lsn, LOGREC_REDO_INDEX,

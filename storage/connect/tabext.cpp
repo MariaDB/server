@@ -578,7 +578,7 @@ bool TDBEXT::MakeCommand(PGLOBAL g)
 	int   i = 0, k = 0;
 	size_t stmt_sz = 0;
 
-	// Make a lower case copy of the originale query and change
+	// Make a lower case copy of the original query and change
 	// back ticks to the data source identifier quoting character
 	do {
 		qrystr[i] = (Qrystr[i] == '`') ? q : tolower(Qrystr[i]);

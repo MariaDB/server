@@ -59,7 +59,7 @@ static my_bool _ma_log_key_middle(MARIA_PAGE *page,
                                   uint key_length, int move_length);
 
 /*
-  @brief Default handler for returing position to new row
+  @brief Default handler for returning position to new row
 
   @note
     This is only called for non transactional tables and not for block format
@@ -1137,7 +1137,7 @@ uchar *_ma_find_half_pos(MARIA_KEY *key, MARIA_PAGE *ma_page,
     DBUG_RETURN(end);
   }
 
-  end=page+length/2-key_ref_length;		/* This is aprox. half */
+  end=page+length/2-key_ref_length;		/* This is approx. half */
   key->data[0]= 0;                               /* Safety */
   do
   {
@@ -1958,7 +1958,7 @@ my_bool _ma_log_new(MARIA_PAGE *ma_page, my_bool root_page)
   log_array[TRANSLOG_INTERNAL_PARTS + 1].str=   ma_page->buff + LSN_STORE_SIZE;
   log_array[TRANSLOG_INTERNAL_PARTS + 1].length= page_length;
 
-  /* Remember new page length for future log entires for same page */
+  /* Remember new page length for future log entries for same page */
   ma_page->org_size= ma_page->size;
 
   if (translog_write_record(&lsn, LOGREC_REDO_INDEX_NEW_PAGE,
@@ -2188,7 +2188,7 @@ static my_bool _ma_log_split(MARIA_PAGE *ma_page,
   _ma_log_key_changes(ma_page,
                       log_array + TRANSLOG_INTERNAL_PARTS + translog_parts,
                       log_pos, &extra_length, &translog_parts);
-  /* Remember new page length for future log entires for same page */
+  /* Remember new page length for future log entries for same page */
   ma_page->org_size= ma_page->size;
 
   DBUG_RETURN(translog_write_record(&lsn, LOGREC_REDO_INDEX,
@@ -2310,7 +2310,7 @@ static my_bool _ma_log_del_prefix(MARIA_PAGE *ma_page,
   _ma_log_key_changes(ma_page,
                       log_array + TRANSLOG_INTERNAL_PARTS + translog_parts,
                       log_pos, &extra_length, &translog_parts);
-  /* Remember new page length for future log entires for same page */
+  /* Remember new page length for future log entries for same page */
   ma_page->org_size= ma_page->size;
 
   DBUG_RETURN(translog_write_record(&lsn, LOGREC_REDO_INDEX,
@@ -2435,7 +2435,7 @@ static my_bool _ma_log_key_middle(MARIA_PAGE *ma_page,
   _ma_log_key_changes(ma_page,
                       log_array + TRANSLOG_INTERNAL_PARTS + translog_parts,
                       log_pos, &extra_length, &translog_parts);
-  /* Remember new page length for future log entires for same page */
+  /* Remember new page length for future log entries for same page */
   ma_page->org_size= ma_page->size;
 
   DBUG_RETURN(translog_write_record(&lsn, LOGREC_REDO_INDEX,
@@ -2498,7 +2498,7 @@ static my_bool _ma_log_middle(MARIA_PAGE *ma_page,
   _ma_log_key_changes(ma_page,
                       log_array + TRANSLOG_INTERNAL_PARTS + translog_parts,
                       log_pos, &extra_length, &translog_parts);
-  /* Remember new page length for future log entires for same page */
+  /* Remember new page length for future log entries for same page */
   ma_page->org_size= ma_page->size;
 
   DBUG_RETURN(translog_write_record(&lsn, LOGREC_REDO_INDEX,

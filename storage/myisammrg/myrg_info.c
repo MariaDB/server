@@ -62,7 +62,7 @@ int myrg_status(MYRG_INFO *info,register MYMERGE_INFO *x,int flag)
         /*
           errkey is set to the index number of the myisam tables. But
           since the MERGE table can have less keys than the MyISAM
-          tables, errkey cannot be be used as an index into the key_info
+          tables, errkey cannot be used as an index into the key_info
           on the server. This value will be overwritten with MAX_KEY by
           the MERGE engine.
         */

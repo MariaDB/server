@@ -296,14 +296,14 @@ private:
 	}
 
 	/*
-	@return true if request can be fullfilled */
+	@return true if request can be fulfilled */
 	bool has_space(ulint size) const
 	{
 		return(back()->m_used + size <= MAX_DATA_SIZE);
 	}
 
 	/*
-	@return true if request can be fullfilled */
+	@return true if request can be fulfilled */
 	bool has_space(ulint size)
 	{
 		return(back()->m_used + size <= MAX_DATA_SIZE);

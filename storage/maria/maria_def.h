@@ -588,7 +588,7 @@ typedef struct st_ma_base_info
   /* Number of bytes in the index used to refer to another index page (2-8) */
   uint key_reflength;                   /* = 2-8 */
   uint keys;                            /* same as in state.header */
-  uint auto_key;                        /* Which key-1 is a auto key */
+  uint auto_key;                        /* Which key-1 is an auto key */
   uint blobs;                           /* Number of blobs */
   /* Length of packed bits (when table was created first time) */
   uint pack_bytes;
@@ -967,7 +967,7 @@ struct st_maria_handler
   uchar *keyread_buff;                   /* Buffer for last key read */
   uchar *lastkey_buff;			/* Last used search key */
   uchar *lastkey_buff2;
-  uchar *first_mbr_key;			/* Searhed spatial key */
+  uchar *first_mbr_key;			/* Searched spatial key */
   uchar *rec_buff;			/* Temp buffer for recordpack */
   uchar *blob_buff;                     /* Temp buffer for blobs */
   uchar *int_keypos;			/* Save position for next/previous */
@@ -1000,7 +1000,7 @@ struct st_maria_handler
   ulong packed_length, blob_length;	/* Length of found, packed record */
   size_t rec_buff_size, blob_buff_size;
   PAGECACHE_FILE dfile;			/* The datafile */
-  IO_CACHE rec_cache;			/* When cacheing records */
+  IO_CACHE rec_cache;			/* When caching records */
   LIST open_list;
   LIST share_list;
   MY_BITMAP changed_fields;
@@ -1604,7 +1604,7 @@ typedef struct st_maria_block_info
 #define BLOCK_SYNC_ERROR 16U			/* Right data at wrong place */
 #define BLOCK_FATAL_ERROR 32U			/* hardware-error */
 
-#define NEED_MEM	((uint) 10*4*(IO_SIZE+32)+32) /* Nead for recursion */
+#define NEED_MEM	((uint) 10*4*(IO_SIZE+32)+32) /* Need for recursion */
 #define MAXERR			20
 #define BUFFERS_WHEN_SORTING	16		/* Alloc for sort-key-tree */
 #define WRITE_COUNT		MY_HOW_OFTEN_TO_WRITE

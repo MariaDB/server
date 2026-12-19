@@ -216,7 +216,7 @@ enum OPVAL {OP_EQ      =   1,         /* Filtering operator =          */
             OP_NOT     =  15,         /* Filtering operator NOT        */
             OP_SEP     =  20,         /* Filtering separator           */
             OP_ADD     =  16,         /* Expression Add operator       */
-            OP_SUB     =  17,         /* Expression Substract operator */
+            OP_SUB     =  17,         /* Expression Subtract operator */
             OP_MULT    =  18,         /* Expression Multiply operator  */
             OP_DIV     =  19,         /* Expression Divide operator    */
             OP_NUM     =  22,         /* Scalar function Op Num        */

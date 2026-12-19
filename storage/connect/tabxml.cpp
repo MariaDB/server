@@ -269,7 +269,7 @@ PQRYRES XMLColumns(PGLOBAL g, char *db, char *tab, PTOS topt, bool info)
             break;
           default:
             goto err;
-          } // enswitch rc
+          } // endswitch rc
 
         if (j)
           strncat(fmt, colname, XLEN(fmt));
@@ -332,7 +332,7 @@ PQRYRES XMLColumns(PGLOBAL g, char *db, char *tab, PTOS topt, bool info)
             break;
           default:
             goto err;
-          } // enswitch rc
+          } // endswitch rc
 
       } // endif atp;
 
@@ -587,7 +587,7 @@ PTDB XMLDEF::GetTable(PGLOBAL g, MODE m)
 /* ------------------------- TDBXML Class ---------------------------- */
 
 /***********************************************************************/
-/*  Implementation of the TDBXML constuctor.                           */
+/*  Implementation of the TDBXML constructor.                          */
 /***********************************************************************/
 TDBXML::TDBXML(PXMLDEF tdp) : TDBASE(tdp)
   {
@@ -1760,7 +1760,7 @@ void XMLCOL::WriteColumn(PGLOBAL g)
     Value->SetValue_pval(To_Val, false);    // Convert the updated value
 
   /*********************************************************************/
-  /*  If a check pass was done while updating, all node contruction    */
+  /*  If a check pass was done while updating, all node construction   */
   /*  has been already one.                                            */
   /*********************************************************************/
   if (Status && Tdbp->Checked && !Value->IsNull()) {
@@ -2003,7 +2003,7 @@ void XMULCOL::WriteColumn(PGLOBAL g)
     return;
 
   /*********************************************************************/
-  /*  If a check pass was done while updating, all node contruction    */
+  /*  If a check pass was done while updating, all node construction   */
   /*  has been already one.                                            */
   /*********************************************************************/
   if (Status && Tdbp->Checked) {
@@ -2224,7 +2224,7 @@ void XPOSCOL::WriteColumn(PGLOBAL g)
     return;
 
   /*********************************************************************/
-  /*  If a check pass was done while updating, all node contruction    */
+  /*  If a check pass was done while updating, all node construction   */
   /*  has been already one.                                            */
   /*********************************************************************/
   if (Status && Tdbp->Checked) {

@@ -59,7 +59,7 @@ short XOBJECT::GetShortValue(void)
   } // end of GetShortValue
 
 /***********************************************************************/
-/*  GetIntValue: returns the Result value as a int integer.            */
+/*  GetIntValue: returns the Result value as an int integer.           */
 /***********************************************************************/
 int XOBJECT::GetIntValue(void)
   {

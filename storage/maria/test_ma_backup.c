@@ -435,7 +435,7 @@ static void create_key_part(uchar *key,uint rownr)
     snprintf((char*) key+keyinfo[0].seg[0].length-2, 3, "%-2d",rownr % 100);
     if ((rownr & 7) == 0)
     {
-      /* Change the key to force a unpack of the next key */
+      /* Change the key to force an unpack of the next key */
       bfill(key+3,keyinfo[0].seg[0].length-5,rownr < 10 ? 'a' : 'b');
     }
   }
@@ -450,7 +450,7 @@ static void create_key_part(uchar *key,uint rownr)
       snprintf((char*) key+keyinfo[0].seg[0].length-2, 3, "%-2d",rownr % 100);
       if ((rownr & 7) == 0)
       {
-	/* Change the key to force a unpack of the next key */
+	/* Change the key to force an unpack of the next key */
 	key[1]= (rownr < 10 ? 'a' : 'b');
       }
     }

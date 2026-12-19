@@ -2568,14 +2568,14 @@ bool DTVAL::MakeDate(PGLOBAL g, int *val, int nval)
       case 1:
         // If mktime handles apparently correctly large or negative
         // day values, it is not the same for months. Therefore we
-        // do the ajustment here, thus mktime has not to do it.
+        // do the adjustment here, thus mktime has not to do it.
         if (n > 0) {
           m = (n - 1) % 12;
           n = (n - 1) / 12;
         } else {
           m = 11 + n % 12;
           n = n / 12 - 1;
-        } // endfi n
+        } // endif n
 
         datm.tm_mon = m;
         datm.tm_year += n;

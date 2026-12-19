@@ -34,7 +34,7 @@ C_MODE_START
 /* Here is the interface of this module */
 
 /*
-  LSN of the last checkoint
+  LSN of the last checkpoint
   (if last_checkpoint_lsn == LSN_IMPOSSIBLE then there was never a checkpoint)
 */
 extern volatile LSN last_checkpoint_lsn;

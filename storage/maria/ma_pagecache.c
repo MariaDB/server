@@ -163,7 +163,7 @@ struct st_pagecache_hash_link
 #define PCBLOCK_READ        2 /* there is an active page in the block buffer */
 
 /*
-  A tread is reading the data to the page.
+  A thread is reading the data to the page.
   If the page contained old changed data, it will be written out with
   this state set on the block.
   The page is not yet ready to be used for reading.
@@ -2294,7 +2294,7 @@ restart:
     else
     {
       /*
-        The block was found in the cache. It's either a already read
+        The block was found in the cache. It's either an already read
         block or a block waiting to be read by another thread.
       */
       if (reg_req)
@@ -2414,8 +2414,8 @@ static void info_change_lock(PAGECACHE_BLOCK_LINK *block, my_bool wl)
 /**
   @brief waiting for lock for read and write lock
 
-  @parem pagecache       pointer to a page cache data structure
-  @parem block           the block to work with
+  @param pagecache       pointer to a page cache data structure
+  @param block           the block to work with
   @param file            file of the block when it was locked
   @param pageno          page number of the block when it was locked
   @param lock_type       MY_PTHREAD_LOCK_READ or MY_PTHREAD_LOCK_WRITE
@@ -2466,8 +2466,8 @@ static my_bool pagecache_wait_lock(PAGECACHE *pagecache,
 /**
   @brief Put on the block write lock
 
-  @parem pagecache       pointer to a page cache data structure
-  @parem block           the block to work with
+  @param pagecache       pointer to a page cache data structure
+  @param block           the block to work with
 
   @note We have loose scheme for locking by the same thread:
     * Downgrade to read lock if no other locks are taken
@@ -2525,7 +2525,7 @@ static my_bool get_wrlock(PAGECACHE *pagecache,
   @param pagecache       pointer to a page cache data structure
   @param block           the block to work with
   @param user_file	 Unique handler per handler file. Used to check if
-			 we request many write locks withing the same
+			 we request many write locks within the same
                          statement
 
   @note see note for get_wrlock().
@@ -3276,7 +3276,7 @@ void pagecache_unlock(PAGECACHE *pagecache,
 
   if (make_lock_and_pin(pagecache, block, lock, pin, FALSE))
   {
-    DBUG_ASSERT(0); /* should not happend */
+    DBUG_ASSERT(0); /* should not happen */
   }
 
   remove_reader(block);
@@ -3321,7 +3321,7 @@ void pagecache_unpin(PAGECACHE *pagecache,
                        (uint) file->file, (ulong) pageno));
   pagecache_pthread_mutex_lock(&pagecache->cache_lock);
   /*
-    As soon as we keep lock cache can be used, and we have lock bacause want
+    As soon as we keep lock cache can be used, and we have lock because want
     aunlock.
   */
   DBUG_ASSERT(pagecache->can_be_used);
@@ -3345,7 +3345,7 @@ void pagecache_unpin(PAGECACHE *pagecache,
   if (make_lock_and_pin(pagecache, block,
                         PAGECACHE_LOCK_LEFT_READLOCKED,
                         PAGECACHE_UNPIN, FALSE))
-    DBUG_ASSERT(0);                           /* should not happend */
+    DBUG_ASSERT(0);                           /* should not happen */
 
   remove_reader(block);
   /*
@@ -3412,7 +3412,7 @@ void pagecache_unlock_by_link(PAGECACHE *pagecache,
       lock == PAGECACHE_LOCK_READ_UNLOCK)
   {
     if (make_lock_and_pin(pagecache, block, lock, pin, FALSE))
-      DBUG_ASSERT(0);                         /* should not happend */
+      DBUG_ASSERT(0);                         /* should not happen */
     pagecache_pthread_mutex_unlock(&pagecache->cache_lock);
     DBUG_VOID_RETURN;
   }
@@ -3430,7 +3430,7 @@ void pagecache_unlock_by_link(PAGECACHE *pagecache,
     {
       /*
         LOCK_READ_UNLOCK is ok here as the page may have first locked
-        with WRITE lock that was temporarly converted to READ lock before
+        with WRITE lock that was temporarily converted to READ lock before
         it's unpinned
       */
       DBUG_ASSERT(lock == PAGECACHE_LOCK_WRITE_UNLOCK ||
@@ -3469,7 +3469,7 @@ void pagecache_unlock_by_link(PAGECACHE *pagecache,
   }
 
   if (make_lock_and_pin(pagecache, block, lock, pin, any))
-    DBUG_ASSERT(0);                           /* should not happend */
+    DBUG_ASSERT(0);                           /* should not happen */
 
   /*
     Link the block into the LRU chain if it's the last submitted request
@@ -3531,7 +3531,7 @@ void pagecache_unpin_by_link(PAGECACHE *pagecache,
   if (make_lock_and_pin(pagecache, block,
                         PAGECACHE_LOCK_LEFT_READLOCKED,
                         PAGECACHE_UNPIN, FALSE))
-    DBUG_ASSERT(0); /* should not happend */
+    DBUG_ASSERT(0); /* should not happen */
 
   /*
     Link the block into the LRU chain if it's the last submitted request
@@ -4046,7 +4046,7 @@ static my_bool pagecache_delete_internal(PAGECACHE *pagecache,
       need to change them here.
     */
   }
-  /* Cache is locked, so we can relese page before freeing it */
+  /* Cache is locked, so we can release page before freeing it */
   if (make_lock_and_pin(pagecache, block,
                         PAGECACHE_LOCK_WRITE_UNLOCK,
                         PAGECACHE_UNPIN, FALSE))
@@ -4059,7 +4059,7 @@ static my_bool pagecache_delete_internal(PAGECACHE *pagecache,
   return 0;
 
 out:
-  /* Cache is locked, so we can relese page before freeing it */
+  /* Cache is locked, so we can release page before freeing it */
   if (make_lock_and_pin(pagecache, block,
                         PAGECACHE_LOCK_WRITE_UNLOCK,
                         PAGECACHE_UNPIN, FALSE))
@@ -4788,7 +4788,7 @@ static int flush_cached_blocks(PAGECACHE *pagecache,
 
     /*
       In the case of non_transactional tables we want to flush also
-      block pinned with reads. This is becasue we may have other
+      block pinned with reads. This is because we may have other
       threads reading the block during flush, as non transactional
       tables can have many readers while the one writer is doing the
       flush.

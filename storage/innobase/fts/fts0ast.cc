@@ -74,7 +74,7 @@ fts_ast_state_add_node(
 }
 
 /******************************************************************//**
-Create a operator fts_ast_node_t.
+Create an operator fts_ast_node_t.
 @return new node */
 fts_ast_node_t*
 fts_ast_create_node_oper(
@@ -546,7 +546,7 @@ fts_ast_visit(
 	We process nodes with FTS_EXIST_SKIP in the exist pass, and then
 	process nodes with FTS_IGNORE_SKIP in the ignore pass.
 
-	The order should be restrictly followed, or we will get wrong results.
+	The order should be strictly followed, or we will get wrong results.
 	For example, we have a query 'a +b -c d +e -f'.
 	first pass: process 'a' and 'd' by union;
 	exist pass: process '+b' and '+e' by intersection;

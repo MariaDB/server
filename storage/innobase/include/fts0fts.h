@@ -756,7 +756,7 @@ fts_get_token_size(
 
 /*************************************************************//**
 FULLTEXT tokenizer internal in MYSQL_FTPARSER_SIMPLE_MODE
-@return 0 if tokenize sucessfully */
+@return 0 if tokenize successfully */
 int
 fts_tokenize_document_internal(
 /*===========================*/
@@ -879,7 +879,7 @@ and fetch the parent table id and index id
 @param[in]	name		table name
 @param[in,out]	table_id	parent table id
 @param[in,out]	index_id	index id
-@return true if it is auxilary table */
+@return true if it is auxiliary table */
 bool fts_check_aux_table(const char *name,
                          table_id_t *table_id,
                          index_id_t *index_id);

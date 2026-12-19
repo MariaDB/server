@@ -94,7 +94,7 @@
   lock - if it would be removed, a new lock would be also a conflict).
   So, a hash contains only "latest" locks - there can be only one latest
   lock per resource per transaction. But doubly-linked lists contain all
-  locks, even "obsolete" ones, because it doesnt't hurt. Note that old
+  locks, even "obsolete" ones, because it doesn't hurt. Note that old
   locks can not be freed early, in particular they stay in the
   'active_locks' list of a lock owner, because they may be "re-enabled"
   on a savepoint rollback.
@@ -346,7 +346,7 @@ tablockman_getlock(TABLOCKMAN *lm, TABLE_LOCK_OWNER *lo,
             if we never waited on a condition yet
             OR
             the lock before ours (blocker) waits on a lock (blocker2) that is
-               present in the hash AND and conflicts with 'blocker'
+               present in the hash AND conflicts with 'blocker'
 
             the condition after OR may fail if 'blocker2' was removed from
             the hash, its signal woke us up, but 'blocker' itself didn't see
@@ -622,7 +622,7 @@ void tablockman_destroy(TABLOCKMAN *lm)
 /*
   initialize a LOCKED_TABLE structure
 
-  SYNOPSYS
+  SYNOPSIS
     lt                          a LOCKED_TABLE to initialize
     initial_hash_size           initial size for 'latest_locks' hash
 */

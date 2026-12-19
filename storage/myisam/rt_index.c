@@ -175,7 +175,7 @@ int rtree_find_first(MI_INFO *info, uint keynr, uchar *key, uint key_length,
   /*
     At the moment index can only properly handle the
     MBR_INTERSECT, so we use it for all sorts of queries.
-    TODO: better searsh for CONTAINS/WITHIN.
+    TODO: better search for CONTAINS/WITHIN.
   */
   search_flag= nod_cmp_flag= MBR_INTERSECT;
 
@@ -228,7 +228,7 @@ int rtree_find_next(MI_INFO *info, uint keynr, uint search_flag)
   /*
     At the moment index can only properly handle the
     MBR_INTERSECT, so we use it for all sorts of queries.
-    TODO: better searsh for CONTAINS/WITHIN.
+    TODO: better search for CONTAINS/WITHIN.
   */
   search_flag= nod_cmp_flag= MBR_INTERSECT;
 

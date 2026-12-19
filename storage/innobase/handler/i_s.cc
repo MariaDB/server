@@ -130,7 +130,7 @@ struct buf_page_info_t{
 					the youngest modification */
 	lsn_t		oldest_mod;	/*!< Log sequence number of
 					the oldest modification */
-	index_id_t	index_id;	/*!< Index ID if a index page */
+	index_id_t	index_id;	/*!< Index ID if an index page */
 };
 
 /*

@@ -85,7 +85,7 @@ per n-column prefix (n = 1..n_uniq), rather than scanning all L leaf pages.
 Symbols:
 A = sampled pages/prefix;
 L = size of BTR_SEG_LEAF (including possible BLOB pages in clustered index)
-L_ORD = number of geniue (non-blob) leaf pages
+L_ORD = number of genuine (non-blob) leaf pages
 LA =  level chosen to sample from; see dict_stats_index_set_n_diff() [REF01]
 for the final estimator and the meaning of TOTAL_LA, N_DIFF_LA, Pi, R.
 

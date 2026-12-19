@@ -29,7 +29,7 @@ Created 1/8/1996 Heikki Tuuri
 #include "fil0fil.h"
 
 /**********************************************************************//**
-This function poplulates a dict_index_t index memory structure with
+This function populates a dict_index_t index memory structure with
 supplied information. */
 UNIV_INLINE
 void

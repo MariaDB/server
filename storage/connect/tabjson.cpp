@@ -562,7 +562,7 @@ void JSONDISC::AddColumn(PGLOBAL g)
           break;
         default:
           break;
-        } // endswith Type
+        } // endswitch Type
 
     } // endif Type
 
@@ -1050,7 +1050,7 @@ bool TDBJSN::OpenDB(PGLOBAL g)
 
 		/*********************************************************************/
 		/*  Open according to logical input/output mode required.            */
-		/*  Use conventionnal input/output functions.                        */
+		/*  Use conventional input/output functions.                        */
 		/*********************************************************************/
 		if (Txfp->OpenTableFile(g))
 			return true;
@@ -1076,7 +1076,7 @@ bool TDBJSN::OpenDB(PGLOBAL g)
     return true;
 
   if (Xcol)
-    To_Filter = NULL;              // Imcompatible
+    To_Filter = NULL;              // Incompatible
 
   return false;
 } // end of OpenDB
@@ -2559,7 +2559,7 @@ bool TDBJSON::OpenDB(PGLOBAL g)
       } // endswitch Jmode
 
   if (Xcol)
-    To_Filter = NULL;              // Imcompatible
+    To_Filter = NULL;              // Incompatible
 
   Use = USE_OPEN;
   return false;

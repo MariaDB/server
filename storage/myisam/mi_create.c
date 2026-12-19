@@ -349,7 +349,7 @@ int mi_create(const char *name,uint keys,MI_KEYDEF *keydefs,
 	}
 	else
 	{
-	  keydef->seg[0].flag|=HA_PACK_KEY;	/* for easyer intern test */
+	  keydef->seg[0].flag|=HA_PACK_KEY;	/* for easier intern test */
 	  keydef->flag|=HA_VAR_LENGTH_KEY;
 	  options|=HA_OPTION_PACK_KEYS;		/* Using packed keys */
 	}
@@ -590,7 +590,7 @@ int mi_create(const char *name,uint keys,MI_KEYDEF *keydefs,
     {
       char *path;
       /*
-        chop off the table name, tempory tables use generated name
+        chop off the table name, temporary tables use generated name
         TODO: Following is safe but should be done other way if possible
       */
       if ((path= strrchr((char *)ci->index_file_name, FN_LIBCHAR)))
@@ -659,7 +659,7 @@ int mi_create(const char *name,uint keys,MI_KEYDEF *keydefs,
         {
           char *path;
           /*
-            chop off the table name, tempory tables use generated name
+            chop off the table name, temporary tables use generated name
             TODO: Following is safe but should be done other way if possible
           */
           if ((path= strrchr((char *)ci->data_file_name, FN_LIBCHAR)))

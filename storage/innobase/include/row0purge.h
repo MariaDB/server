@@ -63,7 +63,7 @@ class purge_table
 {
   union
   {
-    /** TABLE* with the least signficant bit set */
+    /** TABLE* with the least significant bit set */
     uintptr_t mariadb_table;
     /** metadata lock when !get_mariadb_table() */
     MDL_ticket *ticket;

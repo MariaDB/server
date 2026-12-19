@@ -453,7 +453,7 @@ struct chunk_data_cache : public chunk_data_base {
 
       Because if updated before calling fsp_binlog_write_rec(), then a GTID
       state record binlogged right there, at the start of the commit record,
-      would incorrecly mark that the GTID is contained before that point,
+      would incorrectly mark that the GTID is contained before that point,
       when in fact it's after.
 
       And on the other hand, if updated after, then a GTID state record
@@ -884,7 +884,7 @@ bool binlog_recovery::init_recovery(bool space_id, uint32_t page_no,
   inited= true;
   /*
     ToDo: It would be good to find a way to not duplicate this logic for
-    where the binlog tablespace filess are stored with the code in
+    where the binlog tablespace files are stored with the code in
     innodb_binlog_init(). But it's a bit awkward, because InnoDB recovery
     runs during plugin init, so not even available for the server to call
     into until after recovery is done.
@@ -1454,7 +1454,7 @@ binlog_recovery::update_page_from_record(uint16_t offset,
     /*
       This recovery record is for the file header page.
       This record is special, it covers only the used part of the header page.
-      The reaminder of the page must be set to zeroes.
+      The remainder of the page must be set to zeroes.
       Additionally, there is an extra CRC corresponding to a minimum
       page size of IBB_PAGE_SIZE_MIN, in anticipation for future configurable
       page size.
@@ -2836,7 +2836,7 @@ innodb_binlog_write_cache(IO_CACHE *cache, const rpl_gtid *gtid,
       Write an XID commit record just before the main commit record.
       The XID commit record just contains the XID, and is used by binlog XA
       crash recovery to ensure than the other storage engine(s) that are part
-      of the transaciton commit or rollback consistently with the binlog
+      of the transaction commit or rollback consistently with the binlog
       engine.
     */
     chunk_data_xa_complete chunk_data2(binlog_info->xa_xid, true);
@@ -3397,7 +3397,7 @@ again:
       /* Leaf node. */
       if (e->is_leftmost && !(e->right_file_no == 0 && e->right_offset == 0))
       {
-        /* Traverse the prior tree(s) in the forst. */
+        /* Traverse the prior tree(s) in the forest. */
         e->state= ST_traversing_prior_trees;
         chunk_rd->save_pos(&e->saved_pos);
         push_state(ST_initial, e->right_file_no, e->right_offset, true);
@@ -4046,7 +4046,7 @@ ha_innodb_binlog_reader::init_legacy_pos(THD *thd, const char *filename,
   /*
     Start at the beginning of the page containing the requested position. Then
     read forwards until the requested position is reached. This way we avoid
-    reading garbaga data for invalid request offset.
+    reading garbage data for invalid request offset.
   */
 
   chunk_rd.seek(file_no,
@@ -4209,7 +4209,7 @@ pending_lsn_fifo::add_to_fifo(uint64_t lsn, uint64_t file_no, uint64_t offset)
   mysql_mutex_lock(&binlog_durable_mutex);
   /*
     The record_commit() operation is done outside of critical locks for
-    scalabitily, so can occur out-of-order. So only insert the new entry if
+    scalability, so can occur out-of-order. So only insert the new entry if
     it is newer than any previously inserted.
   */
   ut_ad(is_empty() || cur_head().lsn == last_lsn_added);
@@ -5001,7 +5001,7 @@ innodb_binlog_purge(handler_binlog_purge_info *purge_info)
   /*
     Let us check that we do not get an attempt to purge by file, date, and/or
     size at the same time.
-    (If we do, it is not necesarily a problem, but this cannot happen in
+    (If we do, it is not necessarily a problem, but this cannot happen in
     current server code).
   */
   ut_ad(1 == (!!purge_info->purge_by_name +

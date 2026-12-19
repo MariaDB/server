@@ -1561,7 +1561,7 @@ static void buf_do_LRU_batch(ulint max, flush_counters_t *n) noexcept
 
 /** This utility flushes dirty blocks from the end of the flush_list.
 The calling thread is not allowed to own any latches on pages!
-@param max_n    maximum mumber of blocks to flush
+@param max_n    maximum number of blocks to flush
 @param lsn      once an oldest_modification>=lsn is found, terminate the batch
 @return number of blocks for which the write request was queued */
 static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
@@ -1741,7 +1741,7 @@ static ulint buf_do_flush_list_batch(ulint max_n, lsn_t lsn) noexcept
 /** Write out dirty blocks from buf_pool.flush_list.
 The caller must invoke buf_dblwr.flush_buffered_writes()
 after releasing buf_pool.mutex.
-@param max_n    wished maximum mumber of blocks flushed
+@param max_n    wished maximum number of blocks flushed
 @param lsn      buf_pool.get_oldest_modification(LSN_MAX) target
 @return the number of processed pages
 @retval 0 if a buf_pool.flush_list batch is already running */
@@ -1782,7 +1782,7 @@ nothing_to_do:
 }
 
 /** Write out dirty blocks from buf_pool.flush_list.
-@param max_n    wished maximum mumber of blocks flushed
+@param max_n    wished maximum number of blocks flushed
 @param lsn      buf_pool.get_oldest_modification(LSN_MAX) target
 @return the number of processed pages
 @retval 0 if a buf_pool.flush_list batch is already running */
@@ -1931,7 +1931,7 @@ done:
 and move clean blocks to buf_pool.free.
 The caller must invoke buf_dblwr.flush_buffered_writes()
 after releasing buf_pool.mutex.
-@param max_n    wished maximum mumber of blocks flushed
+@param max_n    wished maximum number of blocks flushed
 @return number of pages written */
 static ulint buf_flush_LRU(ulint max_n) noexcept
 {

@@ -74,7 +74,7 @@
        materialize_session() - Materialize variables for a given PFS_thread or THD
        materialize_user()    - Materialize variables for a user, aggregate across related threads.
        materialize_host()    - Materialize variables for a host, aggregate across related threads.
-       materialize_account() - Materialize variables for a account, aggregate across related threads.
+       materialize_account() - Materialize variables for an account, aggregate across related threads.
      private
        m_show_var_array         - Prealloc_array of SHOW_VARs for input to Materialize
        m_cache                  - Prealloc_array of materialized variables for output
@@ -460,7 +460,7 @@ PFS_variable_cache<Var_type>::~PFS_variable_cache()
 
 /**
   Get a validated THD from the thread manager. Execute callback function while
-  while inside the thread manager lock.
+  inside the thread manager lock.
 */
 template <class Var_type>
 THD *PFS_variable_cache<Var_type>::get_THD(THD *unsafe_thd)

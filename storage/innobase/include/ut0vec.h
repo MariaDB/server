@@ -74,7 +74,7 @@ ib_vector_create(
 
 /********************************************************************
 Destroy the vector. Make sure the vector owns the allocator, e.g.,
-the heap in the the heap allocator. */
+the heap in the heap allocator. */
 UNIV_INLINE
 void
 ib_vector_free(
@@ -249,7 +249,7 @@ UNIV_INLINE
 void
 ib_heap_allocator_free(
 /*===================*/
-	ib_alloc_t*	ib_ut_alloc);	/* in: alloc instace to free */
+	ib_alloc_t*	ib_ut_alloc);	/* in: alloc instance to free */
 
 /* Allocator used by ib_vector_t. */
 struct ib_alloc_t {

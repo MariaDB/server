@@ -416,7 +416,7 @@ int maria_create(const char *name, enum data_file_type datafile_type,
   if (datafile_type == BLOCK_RECORD)
   {
     /*
-      The + 1 is for record position withing page
+      The + 1 is for record position within page
       The * 2 is because we need one bit for knowing if there is transid's
       after the row pointer
     */
@@ -551,7 +551,7 @@ int maria_create(const char *name, enum data_file_type datafile_type,
 	}
 	else
 	{
-	  keydef->seg[0].flag|=HA_PACK_KEY;	/* for easyer intern test */
+	  keydef->seg[0].flag|=HA_PACK_KEY;	/* for easier intern test */
 	  keydef->flag|=HA_VAR_LENGTH_KEY;
 	  options|=HA_OPTION_PACK_KEYS;		/* Using packed keys */
 	}
@@ -593,7 +593,7 @@ int maria_create(const char *name, enum data_file_type datafile_type,
           }
           else
           {
-            /* Ensure that that the blob has a fix max length */
+            /* Ensure that the blob has a fix max length */
             DBUG_ASSERT(keyseg->length > 0);
           }
           break;
@@ -664,7 +664,7 @@ int maria_create(const char *name, enum data_file_type datafile_type,
       share.state.rec_per_key_part[key_segs-1]=1L;
     length+=key_length;
     /*
-      A key can't be longer than than half a index block (as we have
+      A key can't be longer than half an index block (as we have
       to be able to put at least 2 keys on an index block for the key
       algorithms to work).
     */
@@ -1021,7 +1021,7 @@ int maria_create(const char *name, enum data_file_type datafile_type,
   DBUG_PRINT("info", ("write field definitions"));
   if (datafile_type == BLOCK_RECORD)
   {
-    /* Store columns in a more efficent order */
+    /* Store columns in a more efficient order */
     MARIA_COLUMNDEF **col_order, **pos;
     if (!(col_order= (MARIA_COLUMNDEF**) my_malloc(PSI_INSTRUMENT_ME,
                                                    share.base.fields *

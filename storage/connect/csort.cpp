@@ -21,7 +21,7 @@
 /*                                                                     */
 /*  REQUIRED LIBRARIES:                                                */
 /*  -------------------                                                */
-/*    OS2DEF.LIB     - OS2 libray definition subset.                   */
+/*    OS2DEF.LIB     - OS2 library definition subset.                  */
 /*                                                                     */
 /*  REQUIRED PROGRAMS:                                                 */
 /*  ------------------                                                 */
@@ -157,7 +157,7 @@ void CSORT::DebugSort(int ph, int n, int *base, int *mid, int *tmp)
 
 /***********************************************************************/
 /* Qsortx:   Version adapted from qsortx.c by O.Bertrand               */
-/* This version is specialy adapted for Index sorting, meaning that    */
+/* This version is specially adapted for Index sorting, meaning that   */
 /* the data is not moved, but the Index only is sorted.                */
 /* Index array elements are any 4-byte word (a pointer or a int int   */
 /* array index), they are not interpreted except by the user provided  */
@@ -420,7 +420,7 @@ void CSORT::Qstx(int *base, int *max)
     /*  a test on equality.  All values equal to the mid element are   */
     /*  placed under or over it.  Mid block can be also moved when it  */
     /*  is necessary because the other partition is full.  At the end  */
-    /*  of the for loop the mid block is definitely positionned.       */
+    /*  of the for loop the mid block is definitely positioned.        */
     /*******************************************************************/
     for (i = base, j = max - 1; ;) {
      CONT:
@@ -522,7 +522,7 @@ void CSORT::Qstx(int *base, int *max)
 
 /***********************************************************************/
 /*  Qsortc.c:   Version adapted from qsort.c by O.Bertrand             */
-/*  This version is specialy adapted for Index sorting, meaning that   */
+/*  This version is specially adapted for Index sorting, meaning that  */
 /*  the data is not moved, but the Index only is sorted.               */
 /*  Index array elements are any 4-byte word (a pointer or a int int  */
 /*  array index), they are not interpreted except by the user provided */

@@ -351,7 +351,7 @@ static
 int
 row_merge_fts_doc_add_word_for_parser(
 /*==================================*/
-	MYSQL_FTPARSER_PARAM	*param,		/* in: parser paramter */
+	MYSQL_FTPARSER_PARAM	*param,		/* in: parser parameter */
 	const char		*word,		/* in: token word */
 	int			word_len,	/* in: word len */
 	MYSQL_FTPARSER_BOOLEAN_INFO*	boolean_info)	/* in: boolean info */
@@ -414,7 +414,7 @@ row_merge_fts_doc_tokenize_by_parser(
 
 	ut_a(parser);
 
-	/* Set paramters for param */
+	/* Set parameters for param */
 	param.mysql_parse = fts_tokenize_document_internal;
 	param.mysql_add_word = row_merge_fts_doc_add_word_for_parser;
 	param.mysql_ftparam = t_ctx;
@@ -1079,7 +1079,7 @@ row_fts_start_parallel_merge(
 Write out a single word's data as new entry/entries in the INDEX table.
 @param[in]	ins_ctx	insert context
 @param[in]	word	word string
-@param[in]	node	node colmns
+@param[in]	node	node columns
 @return	DB_SUCCUESS if insertion runs fine, otherwise error code */
 static
 dberr_t
@@ -1106,7 +1106,7 @@ row_merge_write_fts_node(
 	fts_write_doc_id((byte*)&write_first_doc_id, node->first_doc_id);
 	dfield_set_data(field, &write_first_doc_id, sizeof(doc_id_t));
 
-	/* The third and fourth fileds(TRX_ID, ROLL_PTR) are filled already.*/
+	/* The third and fourth fields(TRX_ID, ROLL_PTR) are filled already.*/
 	/* The fifth field is last_doc_id */
 	field = dtuple_get_nth_field(tuple, 4);
 	fts_write_doc_id((byte*)&write_last_doc_id, node->last_doc_id);
@@ -1127,7 +1127,7 @@ row_merge_write_fts_node(
 }
 
 /********************************************************************//**
-Insert processed FTS data to auxillary index tables.
+Insert processed FTS data to auxiliary index tables.
 @return DB_SUCCESS if insertion runs fine */
 static MY_ATTRIBUTE((nonnull))
 dberr_t
@@ -1169,7 +1169,7 @@ row_merge_write_fts_word(
 }
 
 /*********************************************************************//**
-Read sorted FTS data files and insert data tuples to auxillary tables.
+Read sorted FTS data files and insert data tuples to auxiliary tables.
 @return DB_SUCCESS or error number */
 static
 void
@@ -1190,7 +1190,7 @@ row_fts_insert_tuple(
 	fts_string_t	token_word;
 	ulint		i;
 
-	/* Get fts_node for the FTS auxillary INDEX table */
+	/* Get fts_node for the FTS auxiliary INDEX table */
 	if (ib_vector_size(word->nodes) > 0) {
 		fts_node = static_cast<fts_node_t*>(
 			ib_vector_last(word->nodes));

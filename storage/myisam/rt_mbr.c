@@ -343,8 +343,8 @@ int rtree_d_mbr(HA_KEYSEG *keyseg, uchar *a, uint key_length, double *res)
 }
 
 /*
-  Creates common minimal bounding rectungle
-  for two input rectagnles a and b
+  Creates common minimal bounding rectangle
+  for two input rectangles a and b
   Result is written to c
 */
 

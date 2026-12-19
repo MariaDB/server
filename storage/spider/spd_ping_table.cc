@@ -64,7 +64,7 @@ pthread_mutex_t spider_mon_table_cache_mutex;
 and link id read from mysql.spider_link_mon_servers table. Initialised
 and populated in spider_init_ping_table_mon_cache(), and used in
 spider_ping_table_cache_compare(). The udf
-spider_flush_table_mon_cache is used to flag a initialisation. */
+spider_flush_table_mon_cache is used to flag an initialisation. */
 DYNAMIC_ARRAY spider_mon_table_cache;
 uint spider_mon_table_cache_id;
 const char *spider_mon_table_cache_func_name;

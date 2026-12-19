@@ -1,5 +1,5 @@
 /*
-  This libary has been modified for use by the MySQL Archive Engine.
+  This library has been modified for use by the MySQL Archive Engine.
      -Brian Aker
 */
 

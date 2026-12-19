@@ -99,7 +99,7 @@ int maria_update(register MARIA_HA *info, const uchar *oldrec,
 	  if ((int) i == info->lastinx)
 	  {
 	  /*
-	    We are changeing the index we are reading on.  Mark that
+	    We are changing the index we are reading on.  Mark that
 	    the index data has changed and we need to do a full search
 	    when doing read-next
 	  */
@@ -123,7 +123,7 @@ int maria_update(register MARIA_HA *info, const uchar *oldrec,
         {
           /*
             Can't make a key from the record from the table already.
-            Sholdn't happen normally. Table is corrupted.
+            Shouldn't happen normally. Table is corrupted.
           */
           goto err;
         }

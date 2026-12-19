@@ -368,7 +368,7 @@ int TDBMUL::RowNumber(PGLOBAL g, bool b)
 
 /***********************************************************************/
 /*  MUL Access Method opening routine.                                 */
-/*  Open first file, other will be opened sequencially when reading.   */
+/*  Open first file, other will be opened sequentially when reading.   */
 /***********************************************************************/
 bool TDBMUL::OpenDB(PGLOBAL g)
   {
@@ -779,7 +779,7 @@ int TDBDIR::GetMaxSize(PGLOBAL g)
 
 /***********************************************************************/
 /*  DIR Access Method opening routine.                                 */
-/*  Open first file, other will be opened sequencially when reading.   */
+/*  Open first file, other will be opened sequentially when reading.   */
 /***********************************************************************/
 bool TDBDIR::OpenDB(PGLOBAL g)
   {
@@ -1194,7 +1194,7 @@ int TDBSDR::FindInDir(PGLOBAL g)
 
 /***********************************************************************/
 /*  DIR Access Method opening routine.                                 */
-/*  Open first file, other will be opened sequencially when reading.   */
+/*  Open first file, other will be opened sequentially when reading.   */
 /***********************************************************************/
 bool TDBSDR::OpenDB(PGLOBAL g)
   {
@@ -1444,7 +1444,7 @@ int TDBDHR::GetMaxSize(PGLOBAL g)
 
 /***********************************************************************/
 /*  DHR Access Method opening routine.                                 */
-/*  Open first file, other will be opened sequencially when reading.   */
+/*  Open first file, other will be opened sequentially when reading.   */
 /***********************************************************************/
 bool TDBDHR::OpenDB(PGLOBAL g)
   {
@@ -1600,10 +1600,10 @@ void DHRCOL::ReadColumn(PGLOBAL g)
     case 2:                                // Name
       Value->SetValue(Fname, _MAX_FNAME);
       break;
-    case 3:                                // Extention
+    case 3:                                // Extension
       Value->SetValue(Ftype, _MAX_EXT);
       break;
-    case 4:                                // Extention
+    case 4:                                // Extension
       Value->SetValue(tdbp->FileData.cAlternateFileName, 14);
       break;
     case 5:

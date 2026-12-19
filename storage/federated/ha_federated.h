@@ -24,7 +24,7 @@
 
 /* 
   handler::print_error has a case statement for error numbers.
-  This value is (10000) is far out of range and will envoke the 
+  This value is (10000) is far out of range and will invoke the 
   default: case.  
   (Current error range is 120-159 from include/my_base.h)
 */
@@ -35,7 +35,7 @@
 #define FEDERATED_MAX_KEY_LENGTH 3500 // Same as innodb
 
 /*
-  FEDERATED_SHARE is a structure that will be shared amoung all open handlers
+  FEDERATED_SHARE is a structure that will be shared among all open handlers
   The example implements the minimum of what you will probably need.
 */
 typedef struct st_federated_share {

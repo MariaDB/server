@@ -685,7 +685,7 @@ opt_classify_comparison(
 		}
 	}
 
-	/* If the condition is an non-exact match condition used in
+	/* If the condition is a non-exact match condition used in
 	constructing the search tuple, it is classified as OPT_SCROLL_COND.
 	When the cursor is positioned, and if a non-scroll cursor is used,
 	there is no need to test this condition; if a scroll cursor is used

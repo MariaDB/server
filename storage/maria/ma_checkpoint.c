@@ -291,7 +291,7 @@ static int really_execute_checkpoint(void)
     }
     translog_lock();
     /*
-      This cannot be done as a inwrite_rec_hook of LOGREC_CHECKPOINT, because
+      This cannot be done as an inwrite_rec_hook of LOGREC_CHECKPOINT, because
       such hook would be called before translog_flush (and we must be sure
       that log was flushed before we write to the control file).
     */
@@ -665,7 +665,7 @@ pthread_handler_t ma_checkpoint_background(void *arg)
             maria_checkpoint_min_cache_activity)
         {
           /*
-            Not enough has happend since last checkpoint.
+            Not enough has happened since last checkpoint.
             Sleep for a while and try again later
           */
           sleep_time= interval;

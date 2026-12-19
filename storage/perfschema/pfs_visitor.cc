@@ -638,7 +638,7 @@ void PFS_instance_iterator::visit_file_instances(PFS_file_class *klass,
   }
 }
 
-/** Socket instance iterator visting a socket class and all instances */
+/** Socket instance iterator visiting a socket class and all instances */
 
 void PFS_instance_iterator::visit_socket_instances(PFS_socket_class *klass,
                                                    PFS_instance_visitor *visitor)
@@ -674,7 +674,7 @@ void PFS_instance_iterator::visit_socket_instances(PFS_socket_class *klass,
   }
 }
 
-/** Socket instance iterator visting sockets owned by PFS_thread. */
+/** Socket instance iterator visiting sockets owned by PFS_thread. */
 
 void PFS_instance_iterator::visit_socket_instances(PFS_socket_class *klass,
                                                    PFS_instance_visitor *visitor,

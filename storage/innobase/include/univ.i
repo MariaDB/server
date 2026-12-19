@@ -37,7 +37,7 @@ Created 1/20/1994 Heikki Tuuri
 /* Include a minimum number of SQL header files so that few changes
 made in SQL code cause a complete InnoDB rebuild.  These headers are
 used throughout InnoDB but do not include too much themselves.  They
-support cross-platform development and expose comonly used SQL names. */
+support cross-platform development and expose commonly used SQL names. */
 
 #include <my_global.h>
 #include "my_counter.h"
@@ -298,7 +298,7 @@ in both 32-bit and 64-bit environments. */
 # define UINT64scan     "llu"
 # define UINT64PFx	"%016llx"
 #elif defined _AIX
-/* Workaround for macros expension trouble */
+/* Workaround for macros expansion trouble */
 # define UINT32PF      "%u"
 # define UINT64scan    "lu"
 # define UINT64PFx     "%016lx"
@@ -323,7 +323,7 @@ typedef	ib_uint64_t		lsn_t;
 /** The 'undefined' value for a ulint */
 #define ULINT_UNDEFINED		((ulint)(-1))
 
-/** The 'undefined' value for a ib_uint64_t */
+/** The 'undefined' value for an ib_uint64_t */
 #define UINT64_UNDEFINED	((ib_uint64_t)(-1))
 
 /** The bitmask of 32-bit unsigned integer */

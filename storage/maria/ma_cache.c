@@ -14,7 +14,7 @@
    Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1335 USA */
 
 /*
-  Functions for read record cacheing with maria
+  Functions for read record caching with maria
   Used for reading dynamic/compressed records from datafile.
 
   Can fetch data directly from file (outside cache),

@@ -25,7 +25,7 @@
   files. The last two components of the path contain the database name
   and the table name respectively.
 
-  When a MERGE table is open, there exists an TABLE object for the MERGE
+  When a MERGE table is open, there exists a TABLE object for the MERGE
   table itself and a TABLE object for each of the MyISAM tables. For
   abbreviated writing, I call the MERGE table object "parent" and the
   MyISAM table objects "children".
@@ -67,7 +67,7 @@
   The version check is done in myisammrg_attach_children_callback(),
   which is called for every child. ha_myisammrg::attach_children()
   initializes 'need_compat_check' to FALSE and
-  myisammrg_attach_children_callback() sets it ot TRUE if a table
+  myisammrg_attach_children_callback() sets it to TRUE if a table
   def version mismatches the remembered child def version.
 
   The children chain remains in the statement query list until the table
@@ -943,7 +943,7 @@ err:
 
   @note
     Detach must not touch the child TABLE objects in any way.
-    They may have been closed at ths point already.
+    They may have been closed at this point already.
     All references to the children should be removed.
 */
 
@@ -1265,7 +1265,7 @@ int ha_myisammrg::info(uint flag)
     retrieve a number of index tuples.
     If the merge table has N underlying tables, there will be
     N more disk seeks compared to a scanning a normal MyISAM table.
-    The number of bytes read is the rougly the same for a normal MyISAM
+    The number of bytes read is roughly the same for a normal MyISAM
     and a MyISAM merge tables.
   */
   stats.block_size= myisam_block_size;
@@ -1328,7 +1328,7 @@ int ha_myisammrg::extra(enum ha_extra_function operation)
   {
     /*
       Note that detach must not touch the children in any way.
-      They may have been closed at ths point already.
+      They may have been closed at this point already.
     */
     int rc= detach_children();
     return(rc);
@@ -1582,7 +1582,7 @@ void ha_myisammrg::append_create_info(String *packet)
     packet->append(type, strlen(type));
   }
   /*
-    There is no sence adding UNION clause in case there is no underlying
+    There is no sense adding UNION clause in case there is no underlying
     tables specified.
   */
   if (file->open_tables == file->end_table)
@@ -1692,7 +1692,7 @@ my_bool ha_myisammrg::register_query_cache_dependant_tables(THD *thd
                                                  &db_length);
     (++(*block_table))->n= ++(*n);
     /*
-      There are not callback function for for MyISAM, and engine data
+      There are not callback function for MyISAM, and engine data
     */
     if (!cache->insert_table(thd, key_length, key, (*block_table),
                              db_length, 0,

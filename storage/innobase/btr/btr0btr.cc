@@ -1117,7 +1117,7 @@ dberr_t dict_index_t::clear(que_thr_t *thr)
 }
 
 /** Free a persistent index tree if it exists.
-@param[in,out]	space		tablespce
+@param[in,out]	space		tablespace
 @param[in]	page		root page number
 @param[in]	index_id	PAGE_INDEX_ID contents
 @param[in,out]	mtr		mini-transaction */
@@ -2029,7 +2029,7 @@ rec_t *btr_page_get_split_rec_to_left(const btr_cur_t *cursor) noexcept
     of the clustered index, if and only if index->is_instant().
     However, during innobase_instant_try(), index->is_instant() would
     already hold when row_ins_clust_index_entry_low() is being invoked
-    to insert the the metadata record.  So, we can only assert that
+    to insert the metadata record.  So, we can only assert that
     when the metadata record exists, index->is_instant() must hold. */
     const rec_t *const infimum= page + PAGE_NEW_INFIMUM;
     ut_ad(!page_is_leaf(page) || page_has_prev(page) ||
@@ -4790,7 +4790,7 @@ corrupted:
 		page = buf_block_get_frame(block);
 
 		/* For R-Tree, since record order might not be the same as
-		linked index page in the lower level, we need to travers
+		linked index page in the lower level, we need to traverse
 		backwards to get the first page rec in this level.
 		This is only used for index validation. Spatial index
 		does not use such scan for any of its DML or query

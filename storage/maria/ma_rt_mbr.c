@@ -347,8 +347,8 @@ int maria_rtree_d_mbr(const HA_KEYSEG *keyseg, const uchar *a,
 }
 
 /*
-  Creates common minimal bounding rectungle
-  for two input rectagnles a and b
+  Creates common minimal bounding rectangle
+  for two input rectangles a and b
   Result is written to c
 */
 

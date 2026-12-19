@@ -376,7 +376,7 @@ dict_mem_fill_column_struct(
 	ulint		prtype,		/*!< in: precise type */
 	ulint		col_len);	/*!< in: column length */
 /**********************************************************************//**
-This function poplulates a dict_index_t index memory structure with
+This function populates a dict_index_t index memory structure with
 supplied information. */
 UNIV_INLINE
 void
@@ -749,7 +749,7 @@ struct dict_v_col_t{
   }
 };
 
-/** Data structure for newly added virtual column in a index.
+/** Data structure for newly added virtual column in an index.
 It is used only during rollback_inplace_alter_table() of
 addition of index depending on newly added virtual columns
 and uses index heap. Should be freed when index is being
@@ -910,7 +910,7 @@ extern ulong	zip_failure_threshold_pct;
 compression failures */
 extern ulong	zip_pad_max;
 
-/** Data structure to hold information about about how much space in
+/** Data structure to hold information about how much space in
 an uncompressed page should be left as padding to avoid compression
 failures. This estimate is based on a self-adapting heuristic. */
 struct zip_pad_info_t {
@@ -2456,7 +2456,7 @@ public:
 	/** Number of non-virtual columns. */
 	unsigned				n_cols:10;
 
-	/** Number of total columns (inlcude virtual and non-virtual) */
+	/** Number of total columns (include virtual and non-virtual) */
 	unsigned				n_t_cols:10;
 
 	/** Number of total columns defined so far. */
@@ -2649,7 +2649,7 @@ public:
   /** Autoinc counter value to give to the next inserted row. */
   uint64_t autoinc;
 
-  /** The transaction that currently holds the the AUTOINC lock on this table.
+  /** The transaction that currently holds the AUTOINC lock on this table.
   Protected by lock_latch.
   The thread that is executing autoinc_trx may read this field without
   holding a latch, in row_lock_table_autoinc_for_mysql().

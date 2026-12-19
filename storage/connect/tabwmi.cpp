@@ -201,7 +201,7 @@ PQRYRES WMIColumns(PGLOBAL g, PCSZ nsp, PCSZ cls, bool info)
 
       len = (unsigned)SysStringLen(propname);
       length[0] = MY_MAX(length[0], len);
-      } // enfor i
+      } // endfor i
 
     res = SafeArrayDestroy(prnlist);
   } else

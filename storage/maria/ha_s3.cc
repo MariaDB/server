@@ -133,7 +133,7 @@ static void update_s3_debug(MYSQL_THD thd,
   if (s3_debug != new_state)
   {
     s3_debug= new_state;
-    if (s3_hton)                                // If library is initalized
+    if (s3_hton)                                // If library is initialized
     {
       ms3_debug(new_state);
       if (!new_state)
@@ -482,7 +482,7 @@ int ha_s3::rename_table(const char *from, const char *to)
     DBUG_RETURN(HA_ERR_NO_SUCH_TABLE);
 
   /*
-    Check if this is a on disk table created by ALTER TABLE that should be
+    Check if this is an on disk table created by ALTER TABLE that should be
     copied to S3. We know this is the case if the table is a temporary table
     and the .MAI file for the table is on disk
   */
@@ -631,7 +631,7 @@ int ha_s3::open(const char *name, int mode, uint open_flags)
   /*
     On slaves with s3_slave_ignore_updates set we allow tables to be
     opened in write mode to be able to ignore queries that modify
-    the table trough handler::check_if_updates_are_ignored().
+    the table through handler::check_if_updates_are_ignored().
 
     This is needed for the slave to be able to handle
     CREATE TABLE t1...

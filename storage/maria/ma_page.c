@@ -484,7 +484,7 @@ my_off_t _ma_new(register MARIA_HA *info, int level,
 
 
 /**
-   Log compactation of a index page
+   Log compaction of an index page
 */
 
 static my_bool _ma_log_compact_keypage(MARIA_PAGE *ma_page,
@@ -520,7 +520,7 @@ static my_bool _ma_log_compact_keypage(MARIA_PAGE *ma_page,
   _ma_log_key_changes(ma_page,
                       log_array + TRANSLOG_INTERNAL_PARTS + translog_parts,
                       log_pos, &extra_length, &translog_parts);
-  /* Remember new page length for future log entires for same page */
+  /* Remember new page length for future log entries for same page */
   ma_page->org_size= ma_page->size;
 
   if (translog_write_record(&lsn, LOGREC_REDO_INDEX,

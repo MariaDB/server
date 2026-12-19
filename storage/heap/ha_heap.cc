@@ -561,7 +561,7 @@ int ha_heap::reset_auto_increment(ulonglong value)
 
 
 /*
-  Check table consistenty on unlock under EXTRA_HEAP_DEBUG
+  Check table consistency on unlock under EXTRA_HEAP_DEBUG
 
   Note that heap tables does not have external locking.
   Locking against other handlers to the same table handled through
@@ -1104,7 +1104,7 @@ int ha_heap::find_unique_row(uchar *record, uint unique_idx)
   if (result)
   {
     /*
-      In case of error, restore orginal record, for possible
+      In case of error, restore original record, for possible
       error messages by caller.
     */
     memcpy(record, input_copy, (size_t) share->reclength);

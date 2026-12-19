@@ -63,7 +63,7 @@ my_bool multi_init_pagecache(PAGECACHES *pagecaches, ulong segments,
                        block_size, changed_blocks_hash_size,
                        my_readwrite_flags) == 0)
       goto err;
-    pagecache->multi= 1;                        /* Part of segemented cache */
+    pagecache->multi= 1;                        /* Part of segmented cache */
   }
   pagecaches->initialized= 1;
   DBUG_RETURN(0);

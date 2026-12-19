@@ -14,7 +14,7 @@
    Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1335 USA */
 
 /*
-  Creates a index for a database by reading keys, sorting them and outputing
+  Creates an index for a database by reading keys, sorting them and outputting
   them in sorted order through MARIA_SORT_INFO functions.
 */
 
@@ -107,7 +107,7 @@ static void set_sort_param_read_write(MARIA_SORT_PARAM *sort_param)
 
 
 /*
-  Creates a index of sorted keys
+  Creates an index of sorted keys
 
   SYNOPSIS
     _ma_create_index_by_sort()

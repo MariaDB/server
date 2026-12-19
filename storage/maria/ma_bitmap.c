@@ -310,7 +310,7 @@ my_bool _ma_bitmap_init(MARIA_SHARE *share, File file,
     *last_page= ((last_bitmap_page + bytes*8/3));
   }
 
-  /* Restore first_bitmap_with_space if it's resonable */
+  /* Restore first_bitmap_with_space if it's reasonable */
   if (first_bitmap_with_space <= (share->state.state.data_file_length /
                                   share->block_size))
     share->state.first_bitmap_with_space= first_bitmap_with_space;
@@ -503,7 +503,7 @@ my_bool _ma_bitmap_flush_all(MARIA_SHARE *share)
 
   /*
     The following should be true as it was tested above. We have to test
-    this again as _ma_bitmap_mark_file_changed() did temporarly release
+    this again as _ma_bitmap_mark_file_changed() did temporarily release
     the bitmap mutex.
   */
   if (bitmap->changed || bitmap->changed_not_flushed)
@@ -674,7 +674,7 @@ static void _ma_bitmap_unpin_all(MARIA_SHARE *share)
 
 
 /*
-  Intialize bitmap in memory to a zero bitmap
+  Initialize bitmap in memory to a zero bitmap
 
   SYNOPSIS
     _ma_bitmap_delete_all()
@@ -841,7 +841,7 @@ static uint free_size_to_tail_pattern(MARIA_FILE_BITMAP *bitmap, uint size)
 
 
 /*
-  Return size guranteed to be available on a page
+  Return size guaranteed to be available on a page
 
   SYNOPSIS
     pattern_to_head_size()
@@ -1373,7 +1373,7 @@ static my_bool allocate_head(MARIA_FILE_BITMAP *bitmap, uint size,
   else
   {
     /*
-      This is not strictly needed as used_size should be alligned on 6,
+      This is not strictly needed as used_size should be aligned on 6,
        but for easier debugging lets try to keep it more accurate
     */
     uint position= (uint)  (best_data - bitmap->map) + 6;
@@ -2089,7 +2089,7 @@ static my_bool write_rest_of_head(MARIA_HA *info, uint position,
 /*
   Find where to store one row
 
-  SYNPOSIS
+  SYNOPSIS
     _ma_bitmap_find_place()
     info                  Maria handler
     row                   Information about row to write
@@ -2199,7 +2199,7 @@ abort:
 /*
   Find where to put row on update (when head page is already defined)
 
-  SYNPOSIS
+  SYNOPSIS
     _ma_bitmap_find_new_place()
     info                  Maria handler
     row                   Information about row to write
@@ -2307,7 +2307,7 @@ abort:
   set_page_bits()
   info		Maria handler
   bitmap	Bitmap handler
-  page		Adress to page
+  page		Address to page
   fill_pattern  Pattern (not size) for page
 
   NOTES
@@ -2368,7 +2368,7 @@ static my_bool set_page_bits(MARIA_HA *info, MARIA_FILE_BITMAP *bitmap,
     set_if_smaller(bitmap->full_tail_size, used_offset);
   if (fill_pattern != 0)
   {
-    /* Calulcate which was the last changed byte */
+    /* Calculate which was the last changed byte */
     used_offset+= offset > 5 ? 2 : 1;
     set_if_bigger(bitmap->used_size, used_offset);
   }
@@ -2892,7 +2892,7 @@ my_bool _ma_bitmap_free_full_pages(MARIA_HA *info, const uchar *extents,
   SYNOPSIS
    _ma_bitmap_set()
    info		Maria handler
-   page		Adress to page
+   page		Address to page
    head		1 if page is a head page, 0 if tail page
    empty_space	How much empty space there is on page
 
@@ -2931,7 +2931,7 @@ my_bool _ma_bitmap_set(MARIA_HA *info, pgcache_page_no_t page, my_bool head,
     _ma_check_bitmap_data()
     info	    Maria handler
     page_type	    What kind of page this is
-    page	    Adress to page
+    page	    Address to page
     empty_space     Empty space on page
     bitmap_pattern  Bitmap pattern for page (from bitmap)
 
@@ -3039,7 +3039,7 @@ static void _ma_check_bitmap(MARIA_FILE_BITMAP *bitmap)
     _ma_check_if_right_bitmap_type()
     info	    Maria handler
     page_type	    What kind of page this is
-    page	    Adress to page
+    page	    Address to page
     bitmap_pattern  Store here the pattern that was in the bitmap for the
 		    page. This is always updated.
 

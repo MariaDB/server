@@ -176,7 +176,7 @@ btr_create(
 	MY_ATTRIBUTE((nonnull(2,5,6), warn_unused_result));
 
 /** Free a persistent index tree if it exists.
-@param[in,out]	space		tablespce
+@param[in,out]	space		tablespace
 @param[in]	page		root page number
 @param[in]	index_id	PAGE_INDEX_ID contents
 @param[in,out]	mtr		mini-transaction */

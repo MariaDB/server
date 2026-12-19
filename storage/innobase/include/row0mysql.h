@@ -282,7 +282,7 @@ row_unlock_for_mysql(
 	ibool		has_latches_on_recs);
 
 /*********************************************************************//**
-Creates an query graph node of 'update' type to be used in the MySQL
+Creates a query graph node of 'update' type to be used in the MySQL
 interface.
 @return own: update node */
 upd_node_t*

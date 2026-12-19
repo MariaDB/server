@@ -132,7 +132,7 @@ bool OcrColumns(PGLOBAL g, PQRYRES qrp, const char *col,
             case FLD_NULL:  crp->Kdata->SetValue(0, i);           break;
             case FLD_REM:   crp->Kdata->Reset(i);                 break;
             default: ;   // Ignored by CONNECT
-            } // endswich Fld
+            } // endswitch Fld
     
         rk = false;
       } else if (!b) {
@@ -142,7 +142,7 @@ bool OcrColumns(PGLOBAL g, PQRYRES qrp, const char *col,
             case FLD_NAME: crp->Kdata->SetValue((char*)ocr, i); break;
             case FLD_REM:  crp->Kdata->Reset(i);                break;
             default: ;   // Nothing to do
-            } // endswich Fld
+            } // endswitch Fld
     
         b = true;
       } else if (j == qrp->Nblin)

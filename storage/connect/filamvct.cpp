@@ -409,7 +409,7 @@ bool VCTFAM::MakeEmptyFile(PGLOBAL g, PCSZ fn)
 /*  VCT Access Method opening routine.                                 */
 /*  New method now that this routine is called recursively (last table */
 /*  first in reverse order): index blocks are immediately linked to    */
-/*  join block of next table if it exists or else are discarted.       */
+/*  join block of next table if it exists or else are discarded.       */
 /***********************************************************************/
 bool VCTFAM::OpenTableFile(PGLOBAL g)
   {
@@ -466,7 +466,7 @@ bool VCTFAM::OpenTableFile(PGLOBAL g)
     } // endswitch Mode
 
   /*********************************************************************/
-  /*  Use conventionnal input/output functions.                        */
+  /*  Use conventional input/output functions.                         */
   /*********************************************************************/
   PlugSetPath(filename, To_File, Tdbp->GetPath());
 
@@ -1328,7 +1328,7 @@ VCMFAM::VCMFAM(PVCMFAM txfp) : VCTFAM(txfp)
 /*  Mapped VCT Access Method opening routine.                          */
 /*  New method now that this routine is called recursively (last table */
 /*  first in reverse order): index blocks are immediately linked to    */
-/*  join block of next table if it exists or else are discarted.       */
+/*  join block of next table if it exists or else are discarded.       */
 /***********************************************************************/
 bool VCMFAM::OpenTableFile(PGLOBAL g)
   {
@@ -1888,7 +1888,7 @@ VECFAM::VECFAM(PVECFAM txfp) : VCTFAM(txfp)
 /*  VEC Access Method opening routine.                                 */
 /*  New method now that this routine is called recursively (last table */
 /*  first in reverse order): index blocks are immediately linked to    */
-/*  join block of next table if it exists or else are discarted.       */
+/*  join block of next table if it exists or else are discarded.       */
 /***********************************************************************/
 bool VECFAM::OpenTableFile(PGLOBAL g)
   {
@@ -2683,7 +2683,7 @@ VMPFAM::VMPFAM(PVMPFAM txfp) : VCMFAM(txfp)
 /*  VCT Access Method opening routine.                                 */
 /*  New method now that this routine is called recursively (last table */
 /*  first in reverse order): index blocks are immediately linked to    */
-/*  join block of next table if it exists or else are discarted.       */
+/*  join block of next table if it exists or else are discarded.       */
 /***********************************************************************/
 bool VMPFAM::OpenTableFile(PGLOBAL g)
   {
@@ -3596,7 +3596,7 @@ bool BGVFAM::OpenTableFile(PGLOBAL g)
         DelRows = Cardinality(g);
         del = true;
 
-        // This will delete the whole file and provoque ReadDB to
+        // This will delete the whole file and provoke ReadDB to
         // return immediately.
         oflag = O_RDWR | O_TRUNC;
         strncpy(g->Message, MSG(NO_VCT_DELETE), sizeof(g->Message));

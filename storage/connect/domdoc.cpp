@@ -680,7 +680,7 @@ char *DOMATTR::GetName(PGLOBAL g)
 
 /******************************************************************/
 /*  Return the next attribute node.                               */
-/*  This funtion is implemented as needed by XMLColumns.          */
+/*  This function is implemented as needed by XMLColumns.         */
 /******************************************************************/
 PXATTR DOMATTR::GetNext(PGLOBAL g)
   {

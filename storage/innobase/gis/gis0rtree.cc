@@ -272,7 +272,7 @@ rtr_update_mbr_field(
 					rec_offs_size(offsets),
 					false, mtr)) {
 
-				/* If there's not enought space for
+				/* If there's not enough space for
 				inplace update zip page, we do delete
 				insert. */
 				ins_suc = false;
@@ -1607,7 +1607,7 @@ rtr_page_copy_rec_list_end_no_locks(
 			}
 		}
 
-		/* If position is on suprenum rec, need to move to
+		/* If position is on supremum rec, need to move to
 		previous rec. */
 		if (page_rec_is_supremum(cur_rec)) {
 move_to_prev:
@@ -1731,7 +1731,7 @@ rtr_page_copy_rec_list_start_no_locks(
 			}
 		}
 
-		/* If position is on suprenum rec, need to move to
+		/* If position is on supremum rec, need to move to
 		previous rec. */
 		if (page_rec_is_supremum(cur_rec)) {
 move_to_prev:
@@ -1812,7 +1812,7 @@ rtr_merge_mbr_changed(
 }
 
 /****************************************************************//**
-Merge 2 mbrs and update the the mbr that cursor is on. */
+Merge 2 mbrs and update the mbr that cursor is on. */
 void
 rtr_merge_and_update_mbr(
 /*=====================*/

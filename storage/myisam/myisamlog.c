@@ -370,7 +370,7 @@ static int examine_log(char * file_name, char **table_names)
     case MI_LOG_OPEN:
       if (!table_names[0])
       {
-	com_count[command][0]--;		/* Must be counted explicite */
+	com_count[command][0]--;		/* Must be counted explicitly */
 	if (result)
 	  com_count[command][1]--;
       }

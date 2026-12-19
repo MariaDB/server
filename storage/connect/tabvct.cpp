@@ -180,7 +180,7 @@ int VCTDEF::MakeFnPattern(char *fpat)
 #endif
   char    direc[_MAX_DIR];
   char    fname[_MAX_FNAME];
-  char    ftype[_MAX_EXT];          // File extention
+  char    ftype[_MAX_EXT];          // File extension
   int     n, m, ncol = 0;
   PCOLDEF cdp;
 
@@ -298,7 +298,7 @@ bool TDBVCT::IsUsingTemp(PGLOBAL)
 /*  VCT Access Method opening routine.                                 */
 /*  New method now that this routine is called recursively (last table */
 /*  first in reverse order): index blocks are immediately linked to    */
-/*  join block of next table if it exists or else are discarted.       */
+/*  join block of next table if it exists or else are discarded.       */
 /***********************************************************************/
 bool TDBVCT::OpenDB(PGLOBAL g)
   {

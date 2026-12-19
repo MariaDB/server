@@ -355,7 +355,7 @@ static void create_key_part(uchar *key,uint rownr)
     snprintf((char*) key+keyinfo[0].seg[0].length-2, 3, "%-2d",rownr);
     if ((rownr & 7) == 0)
     {
-      /* Change the key to force a unpack of the next key */
+      /* Change the key to force an unpack of the next key */
       bfill(key+3,keyinfo[0].seg[0].length-4,rownr < 10 ? 'a' : 'b');
     }
   }
@@ -370,7 +370,7 @@ static void create_key_part(uchar *key,uint rownr)
       snprintf((char*) key+keyinfo[0].seg[0].length-2, 3, "%-2d",rownr);
       if ((rownr & 7) == 0)
       {
-	/* Change the key to force a unpack of the next key */
+	/* Change the key to force an unpack of the next key */
 	key[1]= (rownr < 10 ? 'a' : 'b');
       }
     }
@@ -653,7 +653,7 @@ get_one_option(const struct my_option *opt,
     pack_seg|= HA_VAR_LENGTH_PART;
     create_flag|= HA_PACK_RECORD;
     break;
-  case 'K':                                     /* Use key cacheing */
+  case 'K':                                     /* Use key caching */
     key_cacheing=1;
     break;
   case 'V':
