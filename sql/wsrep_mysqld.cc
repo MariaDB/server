@@ -1528,8 +1528,12 @@ bool wsrep_check_mode_after_open_table (THD *thd,
         return false;
       }
 
-      /* Sub-statements and PREPARE never reach the lock: TOI at open */
-      if (thd->in_sub_stmt || thd->stmt_arena->is_stmt_prepare())
+      /* PREPARE runs nothing: no TOI, EXECUTE replicates the statement */
+      if (thd->stmt_arena->is_stmt_prepare())
+        return true;
+
+      /* Sub-statements never reach the lock: TOI at open */
+      if (thd->in_sub_stmt)
       {
         wsrep_before_rollback(thd, true);
         wsrep_after_rollback(thd, true);
