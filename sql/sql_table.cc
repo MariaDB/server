@@ -4930,7 +4930,8 @@ int create_table_impl(THD *thd,
       if (ha_create_table(thd, path.str, db.str, table_name.str, create_info,
                           frm, 0))
       {
-        file->ha_create_partitioning_metadata(path.str, NULL, CHF_DELETE_FLAG);
+        file->ha_create_partitioning_metadata(path.str, NULL, CHF_DELETE_FLAG,
+                                              true);
         deletefrm(path.str);
         goto err;
       }
