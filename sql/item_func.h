@@ -4218,8 +4218,13 @@ public:
   Item_func_sp(THD *thd, Name_resolution_context *context_arg,
                sp_name *name, const Sp_handler *sph);
 
+  /*
+    arg_names: the argument names, see sp_head::collect_named_args().
+    They are collected by the caller: Item_func empties the list.
+  */
   Item_func_sp(THD *thd, Name_resolution_context *context_arg,
-               sp_name *name, const Sp_handler *sph, List<Item> &list);
+               sp_name *name, const Sp_handler *sph, List<Item> &list,
+               const Lex_ident_column *arg_names);
 
   virtual ~Item_func_sp() = default;
 
@@ -4237,6 +4242,8 @@ public:
   void cleanup() override;
 
   LEX_CSTRING func_name_cstring() const override;
+
+  bool eq(const Item *item, const Eq_config &config) const override;
 
   const Type_handler *type_handler() const override;
 

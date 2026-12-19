@@ -1255,6 +1255,7 @@ void LEX_Parser_state::reset_parser_state()
 {
   /* Undo the effect of the TRASH_FREE() done in parse_sql() */
   MEM_MAKE_ADDRESSABLE(this, sizeof(*this));
+  named_args.empty();
   lex_options= 0;
   select_stack_outer_barrier= 0;
   curr_with_clause= 0;
@@ -7347,6 +7348,10 @@ bool LEX::sp_set_assign_lvalue_function(THD *thd,
   DBUG_ASSERT(ident);
   DBUG_ASSERT(item);
 
+  // The arguments of a functor, e.g. a key, do not have names
+  if (reject_named_args(args, ident->part(0)))
+    return true;
+
   sp_pcontext *ctx;
   const Sp_rcontext_handler *rh;
 
@@ -7860,6 +7865,15 @@ bool LEX::sp_for_loop_cursor_declarations(THD *thd,
       "OPEN cursor(1,2,3)" where every expression belongs to a separate LEX.
     */
     item_func_sp= static_cast<Item_func_sp*>(item);
+    /*
+      Cursor parameters cannot be passed by name,
+      like in "OPEN cursor(a => 1)".
+    */
+    if (item_func_sp->m_arg_names)
+    {
+      thd->parse_error();
+      DBUG_RETURN(true);
+    }
     name= item_func_sp->get_sp_name()->m_name;
     param_count= item_func_sp->argument_count();
   }
@@ -10923,7 +10937,7 @@ bool LEX::direct_call(THD *thd, const Qualified_ident *ident,
 {
   DBUG_ASSERT(ident);
   if (!ident->spvar())
-    return false; // A procedure call
+    return check_call_args(thd, args); // A procedure call
 
   /*
     ident->part(0) is a known SP variable.
@@ -10945,6 +10959,10 @@ bool LEX::direct_call(THD *thd, const Qualified_ident *ident,
     return true;
   }
 
+  // Methods do not have named parameters
+  if (reject_named_args(args, ident->part(1)))
+    return true;
+
   if (!(item= ident->spvar()->type_handler()->
                create_item_method_or_error(thd,
                                   Type_handler::object_method_type_t::PROCEDURE,
@@ -10959,6 +10977,68 @@ bool LEX::direct_call(THD *thd, const Qualified_ident *ident,
   if (!(insert_list= List<Item>::make(thd->mem_root, item)))
     return true;
 
+  return false;
+}
+
+
+bool LEX::check_call_args(THD *thd, List<Item> *args)
+{
+  DBUG_ASSERT(sql_command == SQLCOM_CALL);
+  Sql_cmd_call *cmd= static_cast<Sql_cmd_call*>(m_sql_cmd);
+  return sp_head::collect_named_args(thd, args,
+                                     ER_WRONG_PARAMETERS_TO_PROCEDURE,
+                                     cmd->m_name->m_name.str,
+                                     &cmd->m_arg_names);
+}
+
+
+bool LEX::add_named_arg(THD *thd, Item *item, const LEX_CSTRING &name)
+{
+  Named_arg *arg= new (thd->mem_root) Named_arg(item, name);
+  return !arg || named_args.push_back(arg, thd->mem_root);
+}
+
+
+const Named_arg *LEX::find_named_arg(const Item *item)
+{
+  List_iterator_fast<Named_arg> it(named_args);
+  for (const Named_arg *arg; (arg= it++); )
+  {
+    if (arg->item == item)
+      return arg;
+  }
+  return NULL;
+}
+
+
+void LEX::set_udf_arg_names(THD *thd, List<Item> *args)
+{
+  if (!args)
+    return;
+  List_iterator_fast<Item> it(*args);
+  for (Item *arg; (arg= it++); )
+  {
+    const Named_arg *named;
+    if (arg->is_named_argument() && (named= find_named_arg(arg)))
+      arg->set_name(thd, named->name);
+  }
+}
+
+
+bool LEX::reject_named_args(List<Item> *args,
+                            const LEX_CSTRING &callee) const
+{
+  if (!args)
+    return false;
+  List_iterator_fast<Item> it(*args);
+  for (Item *arg; (arg= it++); )
+  {
+    if (arg->is_named_argument())
+    {
+      my_error(ER_WRONG_PARAMETERS_TO_NATIVE_FCT, MYF(0), callee.str);
+      return true;
+    }
+  }
   return false;
 }
 
@@ -11372,6 +11452,9 @@ Item *LEX::make_item_func_or_method_call(THD *thd,
       (spv= find_variable(&sys_a, &rh)) &&
       spv->type_handler()->has_methods())
   {
+    // Methods do not have named parameters
+    if (reject_named_args(args, sys_b))
+      return nullptr;
     if (Item *item= spv->type_handler()->
                create_item_method_or_error(thd,
                                   Type_handler::object_method_type_t::FUNCTION,
@@ -11455,10 +11538,16 @@ Item *LEX::make_item_func_call_generic(THD *thd,
 
   thd->lex->safe_to_cache_query= 0;
 
+  const Lex_ident_column *arg_names;
+  if (sp_head::collect_named_args(thd, args,
+                                  ER_WRONG_PARAMETERS_TO_STORED_FCT,
+                                  pkg_dot_func.str, &arg_names))
+    return NULL;
+
   if (args && args->elements > 0)
     return new (thd->mem_root) Item_func_sp(thd, thd->lex->current_context(),
                                             qname, &sp_handler_package_function,
-                                            *args);
+                                            *args, arg_names);
   return new (thd->mem_root) Item_func_sp(thd, thd->lex->current_context(),
                                           qname, &sp_handler_package_function);
 }
