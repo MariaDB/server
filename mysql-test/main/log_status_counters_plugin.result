@@ -1,0 +1,21 @@
+#
+# MDEV-5194 Adding status Log_errors / Log_warnings
+#
+# Warnings written by my_getopt through option_error_reporter()
+# are counted too
+SELECT variable_value INTO @w FROM information_schema.global_status
+WHERE variable_name='LOG_WARNINGS';
+INSTALL SONAME 'ha_example';
+SELECT @@global.example_ulong_var;
+@@global.example_ulong_var
+1000
+FOUND 1 /\[Warning\] option 'example-ulong-var': unsigned value 5000 adjusted/ in mysqld.1.err
+FOUND 1 /\[Warning\] Plugin 'EXAMPLE' is of maturity level/ in mysqld.1.err
+FOUND 1 /\[Warning\] Plugin 'UNUSABLE' is of maturity level/ in mysqld.1.err
+SELECT variable_value - @w AS log_warnings_delta
+FROM information_schema.global_status WHERE variable_name='LOG_WARNINGS';
+log_warnings_delta
+3
+UNINSTALL SONAME 'ha_example';
+call mtr.add_suppression("example-ulong-var");
+# End of 13.3 tests
