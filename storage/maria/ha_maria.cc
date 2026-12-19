@@ -1,6 +1,6 @@
 /* Copyright (C) 2004-2008 MySQL AB & MySQL Finland AB & TCX DataKonsult AB
    Copyright (C) 2008-2009 Sun Microsystems, Inc.
-   Copyright (c) 2009, 2021, MariaDB Corporation Ab
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -3124,7 +3124,8 @@ static void reset_thd_trn(THD *thd, MARIA_HA *first_table)
     {
       table->start_row_changes= table->row_changes;
       DBUG_ASSERT(table->s->chst_invalidator != NULL);
-      (*table->s->chst_invalidator)(table->s->data_file_name.str);
+      (*table->s->chst_invalidator)(table->s->data_file_name.str,
+                                    table->external_ref);
     }
   }
   DBUG_VOID_RETURN;

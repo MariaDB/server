@@ -1369,9 +1369,10 @@ void Query_cache::end_of_result(THD *thd)
   DBUG_VOID_RETURN;
 }
 
-void query_cache_invalidate_by_MyISAM_filename(const char *filename)
+void query_cache_invalidate_by_MyISAM_filename(const char *filename,
+                                               void *table)
 {
-  query_cache.invalidate_by_MyISAM_filename(filename);
+  query_cache.invalidate_by_MyISAM_filename(filename, (TABLE*) table);
   DBUG_EXECUTE("check_querycache",query_cache.check_integrity(0););
 }
 
@@ -2551,7 +2552,16 @@ void Query_cache::invalidate(THD *thd, const LEX_CSTRING &db)
 }
 
 
-void Query_cache::invalidate_by_MyISAM_filename(const char *filename)
+/**
+  Invalidate a MyISAM or Aria table
+
+  @param table  the TABLE of the handler or NULL. For MERGE children it
+                is the TABLE of the MERGE table, so it's used only if
+                its key matches the file name.
+*/
+
+void Query_cache::invalidate_by_MyISAM_filename(const char *filename,
+                                                TABLE *table)
 {
   DBUG_ENTER("Query_cache::invalidate_by_MyISAM_filename");
 
@@ -2562,8 +2572,12 @@ void Query_cache::invalidate_by_MyISAM_filename(const char *filename)
   char key[MAX_DBKEY_LENGTH];
   uint32 db_length;
   uint key_length= filename_2_table_key(key, filename, &db_length);
-  THD *thd= current_thd;
-  invalidate_table(thd,(uchar *)key, key_length);
+  TABLE_SHARE *share= NULL;
+  /* the key won't match if filename is .MYI but TABLE is MERGE */
+  if (table && table->s->table_cache_key.length == key_length &&
+      !memcmp(table->s->table_cache_key.str, key, key_length))
+    share= table->s;
+  invalidate_table(current_thd, (uchar *)key, key_length, share);
   DBUG_VOID_RETURN;
 }
 

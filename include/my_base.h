@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2012, Oracle and/or its affiliates.
-   Copyright (c) 1995, 2021, MariaDB Corporation.
+   Copyright (c) 1995, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -723,7 +723,8 @@ typedef my_off_t	ha_rows;
 
 /* invalidator function reference for Query Cache */
 C_MODE_START
-typedef void (* invalidator_by_filename)(const char * filename);
+/* table is the TABLE of the handler or NULL */
+typedef void (* invalidator_by_filename)(const char * filename, void *table);
 C_MODE_END
 
 static inline longlong read_lowendian(const uchar *from, uint bytes)
