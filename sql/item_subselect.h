@@ -468,6 +468,15 @@ TABLE_LIST * const NO_JOIN_NEST=(TABLE_LIST*)0x1;
 #define SUBS_MAXMIN_ENGINE 128
 
 
+/*
+  TRUE if the item is a ROW SP variable. Its type() is Item::ROW_ITEM,
+  but it is not an Item_row.
+*/
+static inline bool is_row_sp_variable(Item *item)
+{
+  return item->type() == Item::ROW_ITEM && item->get_item_splocal();
+}
+
 /**
   Representation of IN subquery predicates of the form
   "left_expr IN (SELECT ...)".

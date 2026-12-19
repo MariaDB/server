@@ -708,6 +708,9 @@ int check_and_do_in_subquery_rewrites(JOIN *join)
             This is needed for DuplicateWeedout strategy to work (which
             is the catch-all semi-join strategy so it must be applicable).
         13. Subquery does not have ROWNUM
+        14. The left expression is not a ROW SP variable: its elements are
+            fields of the routine's variable row, which can not take part
+            in the join-level equalities that flattening creates.
     */
     if (optimizer_flag(thd, OPTIMIZER_SWITCH_SEMIJOIN) &&
         in_subs &&                                                    // 1
@@ -724,7 +727,8 @@ int check_and_do_in_subquery_rewrites(JOIN *join)
           & SELECT_STRAIGHT_JOIN) &&                                  // 10
         select_lex->first_cond_optimization &&                        // 11
         join->not_usable_rowid_map == 0 &&                            // 12
-        !select_lex->with_rownum)                                     // 13
+        !select_lex->with_rownum &&                                   // 13
+        !is_row_sp_variable(in_subs->left_exp()))                     // 14
     {
       DBUG_PRINT("info", ("Subquery is semi-join conversion candidate"));
 
@@ -777,7 +781,8 @@ int check_and_do_in_subquery_rewrites(JOIN *join)
       */
       if (in_subs && !in_subs->has_strategy())
       {
-        if (is_materialization_applicable(thd, in_subs, select_lex))
+        if (!is_row_sp_variable(in_subs->left_exp()) &&
+            is_materialization_applicable(thd, in_subs, select_lex))
         {
           in_subs->add_strategy(SUBS_MATERIALIZATION);
 
