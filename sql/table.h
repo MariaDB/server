@@ -1655,7 +1655,27 @@ public:
   */
   bool keep_row_order;
 
+  /*
+    Turns off keyread on this table, i.e., reading column values from
+    index entries alone.  The server reads an index in covering_keys
+    with keyread while this flag is clear.  While it is set, the
+    optimizer plans a full scan as a table scan and costs ref access
+    through an index in covering_keys with row reads.  Range costing
+    tests covering_keys alone and assumes keyread regardless of this
+    flag.
+
+    Multi-table DELETE and UPDATE set this flag and clear
+    covering_keys, before costing access methods.  Deleting or
+    updating a row reads columns beyond those the statement
+    references; for example, MyISAM builds the key of every index from
+    the row that it deletes.  The flag stays set on the TABLE for
+    later statements, so these statements clear it when they end.
+
+    A set operation sets it on its result table while that table's
+    indexes are disabled, and clears it when it enables them again.
+  */
   bool no_keyread;
+
   /**
     If set, indicate that the table is not replicated by the server.
   */
