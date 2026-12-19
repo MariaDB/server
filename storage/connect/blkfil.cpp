@@ -612,7 +612,7 @@ void BLKFILIN::Reset(PGLOBAL)
   } // end of Reset
 
 /***********************************************************************/
-/*  Evaluate block filter for a IN operator on a constant array.       */
+/*  Evaluate block filter for an IN operator on a constant array.      */
 /*  Note: here we need to use the GetValPtrEx function to get a zero   */
 /*  ended string in case of string argument. This is because the ARRAY */
 /*  can have a different width than the char column.                   */
@@ -836,7 +836,7 @@ BLKFILIN2::BLKFILIN2(PGLOBAL g, PTDBDOS tdbp, int op, int opm, PXOB *xp)
   } // end of BLKFILIN2 constructor
 
 /***********************************************************************/
-/*  Evaluate block filter for a IN operator on a constant array.       */
+/*  Evaluate block filter for an IN operator on a constant array.      */
 /*  Note: here we need to use the GetValPtrEx function to get a zero   */
 /*  ended string in case of string argument. This is because the ARRAY */
 /*  can have a different width than the char column.                   */
@@ -936,7 +936,7 @@ void BLKSPCIN::Reset(PGLOBAL)
   } // end of Reset
 
 /***********************************************************************/
-/*  Evaluate block filter for a IN operator on a constant array.       */
+/*  Evaluate block filter for an IN operator on a constant array.      */
 /***********************************************************************/
 int BLKSPCIN::BlockEval(PGLOBAL g)
   {

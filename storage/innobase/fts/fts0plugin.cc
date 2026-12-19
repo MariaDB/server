@@ -61,7 +61,7 @@ struct st_mysql_ftparser fts_default_parser =
 };
 
 /******************************************************************//**
-Get a operator node from token boolean info
+Get an operator node from token boolean info
 @return node */
 static
 fts_ast_node_t*

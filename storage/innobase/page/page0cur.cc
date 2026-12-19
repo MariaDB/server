@@ -2564,7 +2564,7 @@ page_cur_delete_rec(
 	      : page_simple_validate_old(block->page.frame));
 }
 
-/** Apply a INSERT_HEAP_REDUNDANT or INSERT_REUSE_REDUNDANT record that was
+/** Apply an INSERT_HEAP_REDUNDANT or INSERT_REUSE_REDUNDANT record that was
 written by page_cur_insert_rec_low() for a ROW_FORMAT=REDUNDANT page.
 @param block      B-tree or R-tree page in ROW_FORMAT=COMPACT or DYNAMIC
 @param reuse      false=allocate from PAGE_HEAP_TOP; true=reuse PAGE_FREE
@@ -2574,7 +2574,7 @@ written by page_cur_insert_rec_low() for a ROW_FORMAT=REDUNDANT page.
 @param data_c     number of common data bytes with prev
 @param data       literal header and data bytes
 @param data_len   length of the literal data, in bytes
-@return whether the operation failed (inconcistency was noticed) */
+@return whether the operation failed (inconsistency was noticed) */
 bool page_apply_insert_redundant(const buf_block_t &block, bool reuse,
                                  ulint prev, ulint enc_hdr,
                                  size_t hdr_c, size_t data_c,
@@ -2805,7 +2805,7 @@ inc_dir:
   return false;
 }
 
-/** Apply a INSERT_HEAP_DYNAMIC or INSERT_REUSE_DYNAMIC record that was
+/** Apply an INSERT_HEAP_DYNAMIC or INSERT_REUSE_DYNAMIC record that was
 written by page_cur_insert_rec_low() for a ROW_FORMAT=COMPACT or DYNAMIC page.
 @param block      B-tree or R-tree page in ROW_FORMAT=COMPACT or DYNAMIC
 @param reuse      false=allocate from PAGE_HEAP_TOP; true=reuse PAGE_FREE
@@ -2816,7 +2816,7 @@ written by page_cur_insert_rec_low() for a ROW_FORMAT=COMPACT or DYNAMIC page.
 @param data_c     number of common data bytes with prev
 @param data       literal header and data bytes
 @param data_len   length of the literal data, in bytes
-@return whether the operation failed (inconcistency was noticed) */
+@return whether the operation failed (inconsistency was noticed) */
 bool page_apply_insert_dynamic(const buf_block_t &block, bool reuse,
                                ulint prev, ulint shift, ulint enc_hdr_l,
                                size_t hdr_c, size_t data_c,
@@ -3034,7 +3034,7 @@ inc_dir:
 page_cur_delete_rec() for a ROW_FORMAT=REDUNDANT page.
 @param block    B-tree or R-tree page in ROW_FORMAT=REDUNDANT
 @param prev     byte offset of the predecessor, relative to PAGE_OLD_INFIMUM
-@return whether the operation failed (inconcistency was noticed) */
+@return whether the operation failed (inconsistency was noticed) */
 bool page_apply_delete_redundant(const buf_block_t &block, ulint prev)
 {
   page_t * const page= block.page.frame;
@@ -3129,7 +3129,7 @@ page_cur_delete_rec() for a ROW_FORMAT=COMPACT or DYNAMIC page.
 @param prev       byte offset of the predecessor, relative to PAGE_NEW_INFIMUM
 @param hdr_size   record header size, excluding REC_N_NEW_EXTRA_BYTES
 @param data_size  data payload size, in bytes
-@return whether the operation failed (inconcistency was noticed) */
+@return whether the operation failed (inconsistency was noticed) */
 bool page_apply_delete_dynamic(const buf_block_t &block, ulint prev,
                                size_t hdr_size, size_t data_size)
 {

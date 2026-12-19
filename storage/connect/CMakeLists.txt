@@ -170,7 +170,7 @@ IF(LIBXML2_FOUND OR MSXML_FOUND)
 ENDIF()
 
 #
-# MySQL is now included unconditionnally
+# MySQL is now included unconditionally
 #
 
 IF(NOT UNIX)

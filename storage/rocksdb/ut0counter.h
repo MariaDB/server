@@ -144,7 +144,7 @@ public:
 		m_counter[i] += n;
 	}
 
-	/** Use this if you can use a unique indentifier, saves a
+	/** Use this if you can use a unique identifier, saves a
 	call to get_rnd_index().
 	@param i - index into a slot
 	@param n - amount to increment */
@@ -169,7 +169,7 @@ public:
 		m_counter[i] -= n;
 	}
 
-	/** Use this if you can use a unique indentifier, saves a
+	/** Use this if you can use a unique identifier, saves a
 	call to get_rnd_index().
 	@param i - index into a slot
 	@param n - amount to decrement */

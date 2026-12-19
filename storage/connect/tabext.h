@@ -91,7 +91,7 @@ protected:
 	PSZ     Qrystr;               /* The original query                  */
 	PSZ     Sep;                  /* Decimal separator                   */
 //PSZ     Alias;                /* Column alias list                   */
-	PSZ     Phpos;                /* Place holer positions               */
+	PSZ     Phpos;                /* Place holder positions               */
 	int     Options;              /* Open connection options             */
 	int     Cto;                  /* Open connection timeout             */
 	int     Qto;                  /* Query (command) timeout             */

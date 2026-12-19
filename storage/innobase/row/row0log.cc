@@ -3103,7 +3103,7 @@ row_log_apply_op_low(
 				exact record does not exist. For
 				example, we could detect a duplicate
 				key error in some old index before
-				logging an ROW_OP_INSERT for our
+				logging a ROW_OP_INSERT for our
 				index. This ROW_OP_DELETE could have
 				been logged for rolling back
 				TRX_UNDO_INSERT_REC. */
@@ -3186,7 +3186,7 @@ row_log_apply_op_low(
 		case ROW_OP_DELETE:
 			/* The record does not exist. For example, we
 			could detect a duplicate key error in some old
-			index before logging an ROW_OP_INSERT for our
+			index before logging a ROW_OP_INSERT for our
 			index. This ROW_OP_DELETE could be logged for
 			rolling back TRX_UNDO_INSERT_REC. */
 			goto func_exit;

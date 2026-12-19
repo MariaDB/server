@@ -507,7 +507,7 @@ class WDTBackup:
       sender_status = os.system(sender_cmd) >> 8
       remote_status = remote_process.wait()
       self.cleanup(snapshot_dir, server_log)
-      # TODO: handle retryable and non-retyable errors differently
+      # TODO: handle retryable and non-retryable errors differently
       return (sender_status == 0 and remote_status == 0)
 
     except Exception as e:

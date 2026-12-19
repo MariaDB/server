@@ -843,9 +843,9 @@ int aria_rename_s3(ms3_st *s3_client, const char *aws_bucket,
    @param s3_client   s3 client connection
    @param aws_bucket  bucket to use
    @param path        The path to the partitioned table files (no extension)
-   @param old_path    In some cases the partioned files are not yet renamed.
+   @param old_path    In some cases the partitioned files are not yet renamed.
                       This points to the temporary files that will later
-                      be renamed to the partioned table
+                      be renamed to the partitioned table
    @param database    Database for the partitioned table
    @param database    table name for the partitioned table
 */

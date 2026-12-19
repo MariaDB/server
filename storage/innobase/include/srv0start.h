@@ -52,7 +52,7 @@ void innodb_preshutdown();
 /** Shut down InnoDB. */
 void innodb_shutdown();
 
-/** Stop memory presure thread and free file descriptors */
+/** Stop memory pressure thread and free file descriptors */
 #ifdef __linux__
 void buf_mem_pressure_shutdown() noexcept;
 #else

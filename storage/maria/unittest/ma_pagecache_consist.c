@@ -80,7 +80,7 @@ static uint flush_divider= 1000;
 /*
   Get pseudo-random length of the field in (0;limit)
 
-  SYNOPSYS
+  SYNOPSIS
     get_len()
     limit                limit for generated value
 
@@ -96,7 +96,7 @@ static uint get_len(uint limit)
 
 /*
   Check page's consistency: layout is
-  4 bytes: number 'num' of records in this page, then num occurences of
+  4 bytes: number 'num' of records in this page, then num occurrences of
   { 4 bytes: record's length 'len'; then 4 bytes unchecked ('tag') then
   'len' bytes each equal to the record's sequential number in this page,
   modulo 256 }, then zeroes.

@@ -1061,7 +1061,7 @@ inline void purge_sys_t::reset_in_use(TABLE *table) const noexcept
 
 /** Close a single purge table entry.
 Clears the cached TABLE* pointer from vc_templ, closes the
-dict_table_t, and collects the MDL_ticket forlater release.
+dict_table_t, and collects the MDL_ticket for later release.
 @param pt           purge_table entry to close
 @param mdl_tickets  vector to collect standalone MDL tickets */
 static void trx_purge_close_table(purge_table &pt,

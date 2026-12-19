@@ -290,7 +290,7 @@ class ha_rocksdb : public my_core::handler {
   bool m_dup_pk_found;
 
 #ifndef DBUG_OFF
-  /* Last retreived record for sanity checking */
+  /* Last retrieved record for sanity checking */
   String m_dup_pk_retrieved_record;
 #endif
 

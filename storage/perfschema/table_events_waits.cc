@@ -668,7 +668,7 @@ static const LEX_STRING operation_names_map[]=
   /* Idle operations */
   { C_STRING_WITH_LEN("idle") },
 
-  /* Medatada lock operations */
+  /* Metadata lock operations */
   { C_STRING_WITH_LEN("metadata lock") }
 };
 

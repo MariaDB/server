@@ -166,7 +166,7 @@ bool CMGFAM::Init(PGLOBAL g)
 		return false;
 
 	/*********************************************************************/
-	/*  Open an C connection for this table.                             */
+	/*  Open a C connection for this table.                             */
 	/*********************************************************************/
 	if (!Cmgp) {
 		Pcg.Tdbp = Tdbp;

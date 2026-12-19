@@ -1375,7 +1375,7 @@ int BJSON::GetSize(PBVAL vlp, bool b)
     return GetObjectSize(vlp);
   default:
     return 1;
-  } // enswitch Type
+  } // endswitch Type
 
 } // end of GetSize
 

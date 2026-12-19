@@ -22,7 +22,7 @@
 #include "ma_rt_index.h"
 
 /****************************************************************************
-  Some helper functions used both by key page loggin and block page loggin
+  Some helper functions used both by key page logging and block page logging
 ****************************************************************************/
 
 /**
@@ -384,7 +384,7 @@ my_bool _ma_log_prefix(MARIA_PAGE *ma_page, uint changed_length,
   _ma_log_key_changes(ma_page, log_array + TRANSLOG_INTERNAL_PARTS +
                       translog_parts, log_pos, &changed_length,
                       &translog_parts);
-  /* Remember new page length for future log entires for same page */
+  /* Remember new page length for future log entries for same page */
   ma_page->org_size= ma_page->size;
 
   DBUG_RETURN(translog_write_record(&lsn, LOGREC_REDO_INDEX,
@@ -452,7 +452,7 @@ my_bool _ma_log_suffix(MARIA_PAGE *ma_page, uint org_length, uint new_length)
   _ma_log_key_changes(ma_page,
                       log_array + TRANSLOG_INTERNAL_PARTS + translog_parts,
                       log_pos, &extra_length, &translog_parts);
-  /* Remember new page length for future log entires for same page */
+  /* Remember new page length for future log entries for same page */
   ma_page->org_size= ma_page->size;
 
   DBUG_RETURN(translog_write_record(&lsn, LOGREC_REDO_INDEX,
@@ -478,8 +478,8 @@ my_bool _ma_log_suffix(MARIA_PAGE *ma_page, uint org_length, uint new_length)
      This may happen during underflow() handling where the buffer
      in memory temporary contains more data than block_size
 
-     ma_page may be a page that was previously logged and cuted down
-     becasue it's too big. (org_page_length > ma_page->org_size)
+     ma_page may be a page that was previously logged and cut down
+     because it's too big. (org_page_length > ma_page->org_size)
 */
 
 my_bool _ma_log_add(MARIA_PAGE *ma_page,
@@ -589,7 +589,7 @@ my_bool _ma_log_add(MARIA_PAGE *ma_page,
       current_size+= move_length;
     }
     /*
-      Handle case where page was shortend but 'changed_length' goes over
+      Handle case where page was shortened but 'changed_length' goes over
       'current_size'. This can only happen when there was a page overflow
       and we will below add back the overflow part
     */
@@ -1422,7 +1422,7 @@ my_bool _ma_lock_key_del(MARIA_HA *info, my_bool insert_at_end)
 
   @notes
   In case of many threads using the maria table, we always have a lock
-  on the translog when comming here.
+  on the translog when coming here.
 */
 
 void _ma_unlock_key_del(MARIA_HA *info)

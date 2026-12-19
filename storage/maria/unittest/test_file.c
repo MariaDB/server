@@ -27,7 +27,7 @@
     file                 File to test
     file_name            Path (and name) of file which is tested
     size                 size of file
-    buff_size            size of buffer which is enought to check the file
+    buff_size            size of buffer which is enough to check the file
     desc                 file descriptor to check with
 
   RETURN

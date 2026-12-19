@@ -65,7 +65,7 @@ PQRYRES PivotColumns(PGLOBAL g, const char *tab,   const char *src,
   return pvd.MakePivotColumns(g);
   } // end of PivotColumns
 
-/* --------------- Implementation of the PIVAID classe --------------- */
+/* --------------- Implementation of the PIVAID class --------------- */
 
 /***********************************************************************/
 /*  PIVAID constructor.                                                */
@@ -430,7 +430,7 @@ PCOL TDBPIVOT::MakeCol(PGLOBAL g, PCOLDEF cdp, PCOL cprec, int n)
   } // end of MakeCol
 
 /***********************************************************************/
-/*  Find default fonction and pivot columns.                           */
+/*  Find default function and pivot columns.                           */
 /***********************************************************************/
 bool TDBPIVOT::FindDefaultColumns(PGLOBAL g)
   {
@@ -787,7 +787,7 @@ int TDBPIVOT::ReadDB(PGLOBAL g)
 
       } // endif colp
 
-    // Set the value of the matching column from the fonction value
+    // Set the value of the matching column from the function value
     colp->GetValue()->SetValue_pval(Fcolp->GetValue());
     } while (RowFlag == 2);
 

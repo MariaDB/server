@@ -167,7 +167,7 @@ class MYSQLCOL : public COLBLK {
   // Members
   MYSQL_BIND   *Bind;            // This column bind structure pointer
   PVAL          To_Val;          // To value used for Update/Insert
-  unsigned long Slen;            // Bind string lengh
+  unsigned long Slen;            // Bind string length
   int           Rank;            // Rank (position) number in the query
   }; // end of class MYSQLCOL
 

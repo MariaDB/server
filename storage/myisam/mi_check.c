@@ -601,7 +601,7 @@ static int chk_index_down(HA_CHECK *param, MI_INFO *info, MI_KEYDEF *keyinfo,
                          llstr(info->state->key_file_length, llbuff2));
     if (page + keyinfo->block_length > max_length)
       goto err;
-    /* Fix the remebered key file length. */
+    /* Fix the remembered key file length. */
     info->state->key_file_length= (max_length &
                                    ~ (my_off_t) (keyinfo->block_length - 1));
     /* purecov: end */
@@ -1414,12 +1414,12 @@ int chk_data_link(HA_CHECK *param, MI_INFO *info, my_bool extend)
     optimization is implemented in this function.
 
     Note that in normal repair (T_CREATE_MISSING_KEYS not set) we
-    recreate all enabled indexes unconditonally. We do not change the
+    recreate all enabled indexes unconditionally. We do not change the
     key_map. Otherwise we invert the key map temporarily (outside of
     this function) and recreate the then "seemingly" enabled indexes.
     When we cannot use the optimization, and drop all indexes, we
     pretend that all indexes were disabled. By the inversion, we will
-    then recrate all indexes.
+    then recreate all indexes.
 */
 
 static int mi_drop_all_indexes(HA_CHECK *param, MI_INFO *info, my_bool force)
@@ -1882,7 +1882,7 @@ int movepoint(register MI_INFO *info, uchar *record, my_off_t oldpos,
 
 void lock_memory(HA_CHECK *param __attribute__((unused)))
 {
-#ifdef SUN_OS				/* Key-cacheing thrases on sun 4.1 */
+#ifdef SUN_OS				/* Key-caching thrashes on sun 4.1 */
   if (param->opt_lock_memory)
   {
     int success = mlockall(MCL_CURRENT);	/* or plock(DATLOCK); */
@@ -2106,7 +2106,7 @@ err:
 	  This assumes that the new file was created in the same
 	  directory as given by realpath(filename).
 	  This will ensure that any symlinks that are used will still work.
-	  Copy stats from old file to new file, deletes orignal and
+	  Copy stats from old file to new file, deletes original and
 	  changes new file name to old file name
 	*/
 
@@ -2792,7 +2792,7 @@ int mi_repair_parallel(HA_CHECK *param, register MI_INFO *info,
     but in parallel mode master thread can call sort_key_write
     before some other repair thread calls sort_key_read.
     Furthermore I'm not even sure +1 would be enough.
-    May be sort_info.max_records shold be always set to max value in
+    May be sort_info.max_records should be always set to max value in
     parallel mode.
   */
   sort_info.max_records=
@@ -3533,7 +3533,7 @@ static int sort_get_next_record(MI_SORT_PARAM *sort_param)
         /*
           Copy information that is already read. Avoid accessing data
           below the cache start. This could happen if the header
-          streched over the end of the previous buffer contents.
+          stretched over the end of the previous buffer contents.
         */
         {
           uint header_len= (uint) (block_info.filepos - pos);
@@ -4439,7 +4439,7 @@ end:
 }
 
 
-	/* write suffix to data file if neaded */
+	/* write suffix to data file if needed */
 
 int write_data_suffix(MI_SORT_INFO *sort_info, my_bool fix_datafile)
 {
@@ -4790,7 +4790,7 @@ static int replace_data_file(HA_CHECK *param, MI_INFO *info, File new_file)
   /*
     On Windows, the old data file cannot be deleted if it is either
     open, or memory mapped. Closing the file won't remove the memory
-    map implicilty on Windows. We closed the data file, but we keep
+    map implicitly on Windows. We closed the data file, but we keep
     the MyISAM table open. A memory map will be closed on the final
     mi_close() only. So we need to unmap explicitly here. After
     renaming the new file under the hook, we couldn't use the map of

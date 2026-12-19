@@ -32,7 +32,7 @@ enum XMOD {XMOD_EXECUTE =  0,         /* DOS execution mode            */
            XMOD_CONVERT =  3};        /* HQL conversion mode           */
 
 /***********************************************************************/
-/*  Following definitions indicate the use of a temporay file.         */
+/*  Following definitions indicate the use of a temporary file.        */
 /***********************************************************************/
 enum USETEMP {TMP_NO    =  0,         /* Never                         */
               TMP_AUTO  =  1,         /* Best choice                   */

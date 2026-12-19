@@ -4131,7 +4131,7 @@ lock_table_other_has_incompatible(
 	return(NULL);
 }
 
-/** Aqcuire or enqueue a table lock */
+/** Acquire or enqueue a table lock */
 static dberr_t lock_table_low(dict_table_t *table, lock_mode mode,
                               que_thr_t *thr, trx_t *trx)
 {
@@ -4153,7 +4153,7 @@ static dberr_t lock_table_low(dict_table_t *table, lock_mode mode,
 }
 
 #ifdef WITH_WSREP
-/** Aqcuire or enqueue a table lock in Galera replication mode. */
+/** Acquire or enqueue a table lock in Galera replication mode. */
 ATTRIBUTE_NOINLINE
 static dberr_t lock_table_wsrep(dict_table_t *table, lock_mode mode,
                                 que_thr_t *thr, trx_t *trx)
@@ -4912,7 +4912,7 @@ bool lock_rec_unlock_unmodified(buf_block_t *block, hash_cell_t *&cell,
 
         if (latch_type == GLOBAL) {
           lock_sys.wr_lock(SRW_LOCK_CALL);
-          /* concurent lock_sys_t::resize() call could make a previously
+          /* concurrent lock_sys_t::resize() call could make a previously
           computed cell address invalid */
           cell= lock_sys.rec_hash.cell_get(
               lock->un_member.rec_lock.page_id.fold());
@@ -4920,7 +4920,7 @@ bool lock_rec_unlock_unmodified(buf_block_t *block, hash_cell_t *&cell,
         else
         {
           lock_sys.rd_lock(SRW_LOCK_CALL);
-          /* concurent lock_sys_t::resize() call could make a previously
+          /* concurrent lock_sys_t::resize() call could make a previously
           computed cell address invalid */
           cell= lock_sys.rec_hash.cell_get(
               lock->un_member.rec_lock.page_id.fold());
@@ -5015,7 +5015,7 @@ reiterate:
           lock_sys.rd_lock(SRW_LOCK_CALL);
           if (block)
           {
-            /* concurent lock_sys_t::resize() call could make a previously
+            /* concurrent lock_sys_t::resize() call could make a previously
             computed cell address invalid */
             cell= lock_sys.rec_hash.cell_get(fold);
             latch= lock_sys_t::hash_table::latch(cell);
@@ -5192,7 +5192,7 @@ reiterate:
           lock_sys.wr_lock(SRW_LOCK_CALL);
           if (block)
           {
-            /* concurent lock_sys_t::resize() call could make a previously
+            /* concurrent lock_sys_t::resize() call could make a previously
             computed cell address invalid */
             cell= lock_sys.rec_hash.cell_get(fold);
             std::ignore=
@@ -5597,7 +5597,7 @@ lock_print_info_all_transactions(
 
 #ifdef UNIV_DEBUG
 /*********************************************************************//**
-Find the the lock in the trx_t::trx_lock_t::table_locks vector.
+Find the lock in the trx_t::trx_lock_t::table_locks vector.
 @return true if found */
 static
 bool
@@ -6994,7 +6994,7 @@ template dberr_t lock_sys_t::cancel<false>(trx_t *, lock_t *) noexcept;
 
 /*********************************************************************//**
 Unlocks AUTO_INC type locks that were possibly reserved by a trx. This
-function should be called at the the end of an SQL statement, by the
+function should be called at the end of an SQL statement, by the
 connection thread that owns the transaction (trx->mysql_thd). */
 void
 lock_unlock_table_autoinc(

@@ -223,7 +223,7 @@ public:
   @param block   undo log page
   @param data    undo log record
   @param len     length of the undo log record
-  @return whether the operation failed (inconcistency was noticed) */
+  @return whether the operation failed (inconsistency was noticed) */
   static bool undo_append(const buf_block_t &block, const byte *data,
                           size_t len)
   {

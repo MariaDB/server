@@ -124,7 +124,7 @@ void mtr_memo_slot_t::release() const
   }
 }
 
-/** Prepare to insert a modified blcok into flush_list.
+/** Prepare to insert a modified block into flush_list.
 @param lsn start LSN of the mini-transaction
 @return insert position for insert_into_flush_list() */
 inline buf_page_t *buf_pool_t::prepare_insert_into_flush_list(lsn_t lsn)

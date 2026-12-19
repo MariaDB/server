@@ -467,7 +467,7 @@ SPIDER_CONN *spider_udf_direct_sql_create_conn(
     pthread_mutex_unlock(&spider_ipport_conn_mutex);
     pthread_mutex_lock(&ip_port_conn->mutex);
     if (spider_param_max_connections())
-    { /* enable conncetion pool */
+    { /* enable connection pool */
       if (ip_port_conn->ip_port_count >= spider_param_max_connections())
       { /* bigger than the max num of connections, free conn and return NULL */
         pthread_mutex_unlock(&ip_port_conn->mutex);

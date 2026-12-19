@@ -24,7 +24,7 @@
 /*                                                                     */
 /*  REQUIRED LIBRARIES:                                                */
 /*  -------------------                                                */
-/*    OS2.LIB        - OS2 libray                                      */
+/*    OS2.LIB        - OS2 library                                     */
 /*    LLIBCE.LIB     - Protect mode/standard combined large model C    */
 /*                     library                                         */
 /*                                                                     */
@@ -449,7 +449,7 @@ static bool PlugCheckPattern(PGLOBAL g, LPCSTR string, LPCSTR pat)
 
 /***********************************************************************/
 /*  PlugEvalLike: evaluates a LIKE clause.                             */
-/*  Syntaxe: M like P escape C. strg->M, pat->P, C not implemented yet */
+/*  Syntax: M like P escape C. strg->M, pat->P, C not implemented yet */
 /***********************************************************************/
 bool PlugEvalLike(PGLOBAL g, LPCSTR strg, LPCSTR pat, bool ci)
   {

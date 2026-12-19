@@ -337,7 +337,7 @@ void fil_crypt_set_rotate_key_age(uint val);
 
 /*********************************************************************
 Adjust rotation iops
-@param[in]	val		New max roation iops */
+@param[in]	val		New max rotation iops */
 void fil_crypt_set_rotation_iops(uint val);
 
 /** Add the import tablespace to default_encrypt list

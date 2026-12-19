@@ -79,7 +79,7 @@ upd_field_set_field_no(
 					index */
 	dict_index_t*	index);
 
-/** set field number to a update vector field, marks this field is updated
+/** set field number to an update vector field, marks this field is updated
 @param[in,out]	upd_field	update vector field
 @param[in]	field_no	virtual column sequence num
 @param[in]	index		index */
@@ -208,7 +208,7 @@ row_upd_replace(
 					clustered index */
 	mem_heap_t*		heap);	/*!< in: memory heap */
 /** Replaces the virtual column values stored in a dtuple with that of
-a update vector.
+an update vector.
 @param[in,out]	row	dtuple whose column to be updated
 @param[in]	table	table
 @param[in]	update	an update vector built for the clustered index

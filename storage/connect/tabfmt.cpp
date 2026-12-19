@@ -1347,7 +1347,7 @@ int TDBFMT::ReadBuffer(PGLOBAL g)
       } // endif i
 
       if (n != 1 || deb < 0 || fin < 0 || nwp < 0) {
-        // This is to avoid a very strange sscanf bug occuring
+        // This is to avoid a very strange sscanf bug occurring
         // with fields that ends with a null character.
         // This bug causes subsequent sscanf to return in error,
         // so next lines are not parsed correctly.
@@ -1445,7 +1445,7 @@ bool CSVCOL::VarSize(void)
   } // end VarSize
 
 /***********************************************************************/
-/*  ReadColumn: call DOSCOL::ReadColumn after having set the offet     */
+/*  ReadColumn: call DOSCOL::ReadColumn after having set the offset    */
 /*  and length of the field to read as calculated by TDBCSV::ReadDB.   */
 /***********************************************************************/
 void CSVCOL::ReadColumn(PGLOBAL g)

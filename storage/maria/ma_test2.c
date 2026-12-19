@@ -1058,12 +1058,12 @@ static void get_options(int argc, char **argv)
       if (*++pos)
         use_blob= atol(pos);
       break;
-    case 'K':				/* Use key cacheing */
+    case 'K':				/* Use key caching */
       pagecacheing=1;
       if (*++pos)
 	pagecache_size=atol(pos);
       break;
-    case 'W':				/* Use write cacheing */
+    case 'W':				/* Use write caching */
       write_cacheing=1;
       if (*++pos)
 	my_default_record_cache_size=atoi(pos);

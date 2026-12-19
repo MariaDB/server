@@ -20,8 +20,8 @@
   A row may be stored in one or more linked blocks.
   The block size is between MI_MIN_BLOCK_LENGTH and MI_MAX_BLOCK_LENGTH.
   Each block is aligned on MI_DYN_ALIGN_SIZE.
-  The reson for the max block size is to not have too many different types
-  of blocks.  For the differnet block types, look at _mi_get_block_info()
+  The reason for the max block size is to not have too many different types
+  of blocks.  For the different block types, look at _mi_get_block_info()
 */
 
 #include "myisamdef.h"
@@ -618,7 +618,7 @@ int _mi_write_part_record(MI_INFO *info,
 
   res_length=extra_length=0;
   if (length > *reclength + MI_SPLIT_LENGTH)
-  {						/* Splitt big block */
+  {						/* Split big block */
     res_length=MY_ALIGN(length- *reclength - MI_EXTEND_BLOCK_LENGTH,
 			MI_DYN_ALIGN_SIZE);
     length-= res_length;			/* Use this for first part */
@@ -1524,7 +1524,7 @@ int _mi_read_dynamic_record(MI_INFO *info, my_off_t filepos, uchar *buf)
       filepos= block_info.next_filepos;
     } while (left_length);
 
-    info->update|= HA_STATE_AKTIV;	/* We have a aktive record */
+    info->update|= HA_STATE_AKTIV;	/* We have an active record */
     fast_mi_writeinfo(info);
     DBUG_RETURN(_mi_rec_unpack(info,buf,info->rec_buff,block_info.rec_len) !=
 		MY_FILE_ERROR ? 0 : -1);
@@ -1646,7 +1646,7 @@ err:
 }
 
 
-	/* Compare file to buffert */
+	/* Compare file to buffer */
 
 static int _mi_cmp_buffer(File file, const uchar *buff, my_off_t filepos,
 			  uint length)

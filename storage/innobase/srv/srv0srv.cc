@@ -267,7 +267,7 @@ innodb_fast_shutdown=3 is a clean shutdown that skips the rollback
 of active transaction (to be done on restart). */
 uint	srv_fast_shutdown;
 
-/** copy of innodb_status_file; generate a innodb_status.<pid> file */
+/** copy of innodb_status_file; generate an innodb_status.<pid> file */
 ibool	srv_innodb_status;
 
 /** innodb_stats_transient_sample_pages;

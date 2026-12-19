@@ -985,7 +985,7 @@ page_zip_compress_clust_ext(
 	z_stream*	c_stream,	/*!< in/out: compressed page stream */
 	const rec_t*	rec,		/*!< in: record */
 	const rec_offs*	offsets,	/*!< in: rec_get_offsets(rec) */
-	ulint		trx_id_col,	/*!< in: position of of DB_TRX_ID */
+	ulint		trx_id_col,	/*!< in: position of DB_TRX_ID */
 	byte*		deleted,	/*!< in: dense directory entry pointing
 					to the head of the free list */
 	byte*		storage,	/*!< in: end of dense page directory */
@@ -1261,7 +1261,7 @@ bool
 page_zip_compress(
 	buf_block_t*		block,	/*!< in/out: buffer block */
 	dict_index_t*		index,	/*!< in: index of the B-tree node */
-	ulint			level,	/*!< in: commpression level */
+	ulint			level,	/*!< in: compression level */
 	mtr_t*			mtr)	/*!< in/out: mini-transaction */
 {
 	z_stream		c_stream;
@@ -1932,7 +1932,7 @@ page_zip_apply_log_ext(
 /*===================*/
 	rec_t*		rec,		/*!< in/out: record */
 	const rec_offs*	offsets,	/*!< in: rec_get_offsets(rec) */
-	ulint		trx_id_col,	/*!< in: position of of DB_TRX_ID */
+	ulint		trx_id_col,	/*!< in: position of DB_TRX_ID */
 	const byte*	data,		/*!< in: modification log */
 	const byte*	end)		/*!< in: end of modification log */
 {
@@ -2585,7 +2585,7 @@ page_zip_decompress_clust_ext(
 	z_stream*	d_stream,	/*!< in/out: compressed page stream */
 	rec_t*		rec,		/*!< in/out: record */
 	const rec_offs*	offsets,	/*!< in: rec_get_offsets(rec) */
-	ulint		trx_id_col)	/*!< in: position of of DB_TRX_ID */
+	ulint		trx_id_col)	/*!< in: position of DB_TRX_ID */
 {
 	ulint	i;
 

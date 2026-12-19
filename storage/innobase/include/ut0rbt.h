@@ -199,7 +199,7 @@ rbt_next(
 			current);
 /**********************************************************************//**
 Return the prev node from current.
-@return precedessor node to current that is passed in */
+@return predecessor node to current that is passed in */
 const ib_rbt_node_t*
 rbt_prev(
 /*=====*/
@@ -207,7 +207,7 @@ rbt_prev(
 	const ib_rbt_node_t*			/* in: current node */
 			current);
 /**********************************************************************//**
-Search for the key, a node will be retuned in parent.last, whether it
+Search for the key, a node will be returned in parent.last, whether it
 was found or not. If not found then parent.last will contain the
 parent node for the possibly new key otherwise the matching node.
 @return result of last comparison */
@@ -218,7 +218,7 @@ rbt_search(
 	ib_rbt_bound_t*	parent,			/*!< in: search bounds */
 	const void*	key);			/*!< in: key to search */
 /**********************************************************************//**
-Search for the key, a node will be retuned in parent.last, whether it
+Search for the key, a node will be returned in parent.last, whether it
 was found or not. If not found then parent.last will contain the
 parent node for the possibly new key otherwise the matching node.
 @return result of last comparison */

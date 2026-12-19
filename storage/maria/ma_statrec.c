@@ -250,7 +250,7 @@ int _ma_read_rnd_static_record(MARIA_HA *info, uchar *buf,
       locked=1;
     }
     else
-    {						/* We don't nead new info */
+    {						/* We don't need new info */
 #ifndef UNSAFE_LOCKING
       if ((! cache_read || share->base.reclength > cache_length) &&
 	  share->tot_locks == 0)
@@ -273,13 +273,13 @@ int _ma_read_rnd_static_record(MARIA_HA *info, uchar *buf,
   info->cur_row.lastpos= filepos;
   info->cur_row.nextpos= filepos+share->base.pack_reclength;
 
-  if (! cache_read)			/* No cacheing */
+  if (! cache_read)			/* No caching */
   {
     error= _ma_read_static_record(info, buf, filepos);
     DBUG_RETURN(error);
   }
 
-	/* Read record with cacheing */
+	/* Read record with caching */
   error=my_b_read(&info->rec_cache, buf, share->base.reclength);
   if (info->s->base.pack_reclength != info->s->base.reclength && !error)
   {

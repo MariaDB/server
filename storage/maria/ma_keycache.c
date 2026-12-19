@@ -96,12 +96,12 @@ int maria_assign_to_pagecache(MARIA_HA *info,
 
   /*
     ensure that setting the key cache and changing the multi_pagecache
-    is done atomicly
+    is done atomically
   */
   mysql_mutex_lock(&share->intern_lock);
   /*
     Tell all threads to use the new key cache
-    This should be seen at the lastes for the next call to an maria function.
+    This should be seen at the latest for the next call to a maria function.
   */
   share->pagecache= pagecache;
 
@@ -127,7 +127,7 @@ int maria_assign_to_pagecache(MARIA_HA *info,
   NOTES
     This is used when we delete one key cache.
 
-    To handle the case where some other threads tries to open an MARIA
+    To handle the case where some other threads tries to open a MARIA
     table associated with the to-be-deleted key cache while this operation
     is running, we have to call 'multi_pagecache_change()' from this
     function while we have a lock on the MARIA table list structure.
@@ -159,7 +159,7 @@ void maria_change_pagecache(PAGECACHE *old_pagecache,
   /*
     We have to do the following call while we have the lock on the
     MARIA list structure to ensure that another thread is not trying to
-    open a new table that will be associted with the old key cache
+    open a new table that will be associated with the old key cache
   */
   multi_pagecache_change(old_pagecache, new_pagecache);
   mysql_mutex_unlock(&THR_LOCK_maria);

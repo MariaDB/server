@@ -134,7 +134,7 @@ struct row_import {
 
 	~row_import() UNIV_NOTHROW;
 
-	/** Find the index entry in in the indexes array.
+	/** Find the index entry in the indexes array.
 	@param name index name
 	@return instance if found else 0. */
 	row_index_t* get_index(const char* name) const UNIV_NOTHROW;
@@ -958,7 +958,7 @@ private:
 	@return DB_SUCCESS or error code */
 	dberr_t	update_index_page(buf_block_t*	block) UNIV_NOTHROW;
 
-	/** Update the BLOB refrences and write UNDO log entries for
+	/** Update the BLOB references and write UNDO log entries for
 	rows that can't be purged optimistically.
 	@param block block to update
 	@retval DB_SUCCESS or error code */
@@ -1080,7 +1080,7 @@ row_import::~row_import() UNIV_NOTHROW
 	UT_DELETE_ARRAY(m_hostname);
 }
 
-/** Find the index entry in in the indexes array.
+/** Find the index entry in the indexes array.
 @param name index name
 @return instance if found else 0. */
 row_index_t*
@@ -1863,7 +1863,7 @@ PageConverter::adjust_cluster_record(
 	return(err);
 }
 
-/** Update the BLOB refrences and write UNDO log entries for
+/** Update the BLOB references and write UNDO log entries for
 rows that can't be purged optimistically.
 @param block block to update
 @retval DB_SUCCESS or error code */
@@ -4624,7 +4624,7 @@ fil_tablespace_iterate(
 
 /**
 Iterate over all or some pages in the tablespace.
-@param table         the table definiton in the server
+@param table         the table definition in the server
 @param n_io_buffers  number of blocks to read and write together
 @param callback      functor that will do the page queries or updates
 @return DB_SUCCESS or error code */
@@ -5066,7 +5066,7 @@ import_error:
 	if (err != DB_SUCCESS) {
 		goto import_error;
 	}
-	/* The dictionary latches will be released in in row_import_cleanup()
+	/* The dictionary latches will be released in row_import_cleanup()
 	after the transaction commit, for both success and error. */
 
 	row_mysql_lock_data_dictionary(trx);

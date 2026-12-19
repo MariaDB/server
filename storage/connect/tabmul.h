@@ -175,7 +175,7 @@ public:
   char Fpath[_MAX_PATH];        // Absolute file search pattern
   char Direc[_MAX_DIR];         // Search path
   char Fname[_MAX_FNAME];       // File name
-  char Ftype[_MAX_EXT];         // File extention
+  char Ftype[_MAX_EXT];         // File extension
 	bool Nodir;                   // Exclude directories from file list
   }; // end of class TDBDIR
 

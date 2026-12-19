@@ -4013,7 +4013,7 @@ void jsonlocate_deinit(UDF_INIT* initid)
 } // end of jsonlocate_deinit
 
 /*********************************************************************************/
-/*  Locate all occurences of a value in a Json tree.                             */
+/*  Locate all occurrences of a value in a Json tree.                            */
 /*********************************************************************************/
 my_bool json_locate_all_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 {
@@ -6671,7 +6671,7 @@ void uvar_deinit(UDF_INIT* initid)
 #endif   // DEVELOPMENT
 
 /*********************************************************************************/
-/*  Returns the distinct number of B occurences in A.                            */
+/*  Returns the distinct number of B occurrences in A.                           */
 /*********************************************************************************/
 my_bool countin_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 {

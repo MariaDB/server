@@ -104,7 +104,7 @@ IMPORTANT NOTE: Any operation that generates redo MUST check that there
 is enough space in the redo log before for that operation. This is
 done by calling log_free_check(). The reason for checking the
 availability of the redo log space before the start of the operation is
-that we MUST not hold any synchonization objects when performing the
+that we MUST not hold any synchronization objects when performing the
 check.
 If you make a change in this module make sure that no codepath is
 introduced where a call to log_free_check() is bypassed. */
@@ -824,7 +824,7 @@ row_upd_index_replace_new_col_val(
 	return true;
 }
 
-/** Apply an update vector to an metadata entry.
+/** Apply an update vector to a metadata entry.
 @param[in,out]	entry	clustered index metadata record to be updated
 @param[in]	index	index of the entry
 @param[in]	update	update vector built for the entry
@@ -1000,7 +1000,7 @@ row_upd_set_vcol_data(
 }
 
 /** Replaces the virtual column values stored in a dtuple with that of
-a update vector.
+an update vector.
 @param[in,out]	row	row whose column to be updated
 @param[in]	table	table
 @param[in]	update	an update vector built for the clustered index
@@ -2246,7 +2246,7 @@ row_upd_clust_rec_by_insert(
 			goto err_exit;
 		}
 
-		/* If the the new row inherits externally stored
+		/* If the new row inherits externally stored
 		fields (off-page columns a.k.a. BLOBs) from the
 		delete-marked old record, mark them disowned by the
 		old record and owned by the new entry. */

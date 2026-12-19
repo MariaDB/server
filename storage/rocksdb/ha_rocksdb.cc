@@ -5205,7 +5205,7 @@ static int rocksdb_check_version(handlerton *hton,
 
 /*
   Setup costs factors for RocksDB to be able to approximate how many
-  ms different opperations takes. See cost functions in handler.h how
+  ms different operations takes. See cost functions in handler.h how
   the different variables are used
 */
 
@@ -9238,7 +9238,7 @@ int ha_rocksdb::index_last(uchar *const buf) {
   The 'first' here means "the first from start of the key space".
   For reverse-ordered key spaces, the first value will be the biggest, 'zzzz'.
 
-  An picture of a forward-ordered keyspace (remember, the keys have form
+  A picture of a forward-ordered keyspace (remember, the keys have form
   'indexnr-keyval'. Suppose the index we are at has number n)
 
       (n-1) - ...
@@ -9325,7 +9325,7 @@ int ha_rocksdb::index_first_intern(uchar *const buf) {
   The 'last' here means "the last from start of the key space".
   For reverse-ordered key spaces, we will actually read the smallest value.
 
-  An picture of a forward-ordered keyspace (remember, the keys have form
+  A picture of a forward-ordered keyspace (remember, the keys have form
   'indexnr-keyval'. Suppose the we are at a key that has number n)
 
      (n-1)-something
@@ -9450,7 +9450,7 @@ bool ha_rocksdb::skip_unique_check() const {
          and unique_check_lage_reset_threshold)
       3) the user set unique_checks option to 0, and the table does not have
          any indexes. If the table has secondary keys, then those might becomes
-         inconsisted/corrupted
+         inconsistent/corrupted
       4) We're using read-free replication
   */
   return THDVAR(table->in_use, bulk_load) ||
@@ -9574,7 +9574,7 @@ const std::string ha_rocksdb::generate_cf_name(
   *per_part_match_found = false;
 
   // Index comment is used to define the column family name specification(s).
-  // If there was no comment, we get an emptry string, and it means "use the
+  // If there was no comment, we get an empty string, and it means "use the
   // default column family".
   const char *const comment = get_key_comment(index, table_arg, tbl_def_arg);
 
@@ -9738,7 +9738,7 @@ int ha_rocksdb::check_and_lock_unique_pk(const uint key_id,
   DBUG_ASSERT(row_info.old_pk_slice.size() == 0 ||
               row_info.new_pk_slice.compare(row_info.old_pk_slice) != 0);
 
-  /* Ignore PK violations if this is a optimized 'replace into' */
+  /* Ignore PK violations if this is an optimized 'replace into' */
 #ifdef MARIAROCKS_NOT_YET  
   const bool ignore_pk_unique_check = ha_thd()->lex->blind_replace_into;
 #else
@@ -11031,7 +11031,7 @@ int ha_rocksdb::info(uint flag) {
         // the stats below are calculated from skiplist which is a probabilistic
         // data structure, so the results vary between test runs
         // it also can return 0 for quite a large tables which means that
-        // cardinality for memtable only indxes will be reported as 0
+        // cardinality for memtable only indexes will be reported as 0
         rdb->GetApproximateMemTableStats(m_pk_descr->get_cf(), r,
                                          &memtableCount, &memtableSize);
 
@@ -11822,7 +11822,7 @@ int ha_rocksdb::remove_rows(Rdb_tbl_def *const tbl) {
 
   /*
     Remove all records in each index.
-    (This is is not crash-safe, but it doesn't matter, because bulk row
+    (This is not crash-safe, but it doesn't matter, because bulk row
     deletion will be handled on rocksdb side)
   */
   for (uint i = 0; i < tbl->m_key_count; i++) {
@@ -12770,7 +12770,7 @@ int ha_rocksdb::inplace_populate_sk(
   }
 
   /*
-    Add uncommitted key definitons to ddl_manager.  We need to do this
+    Add uncommitted key definitions to ddl_manager.  We need to do this
     so that the property collector can find this keydef when it needs to
     update stats.  The property collector looks for the keydef in the
     data dictionary, but it won't be there yet since this key definition
@@ -12802,7 +12802,7 @@ int ha_rocksdb::inplace_populate_sk(
     finalize_bulk_load) on the handler where PK bulk load is done. However, if
     the thread ids of the bulk load thread and the alter thread differ by a
     multiple of table_cache_instances (8 by default), then they hash to the
-    same bucket in Table_cache_manager and the alter thread will not not call
+    same bucket in Table_cache_manager and the alter thread will not call
     the destructor on the handler it is holding. Thus, its m_sst_info will not
     be nullptr.
 
@@ -13038,7 +13038,7 @@ bool ha_rocksdb::commit_inplace_alter_table(
       delete ctx0->m_new_tdef;
     }
 
-    /* Remove uncommitted key definitons from ddl_manager */
+    /* Remove uncommitted key definitions from ddl_manager */
     ddl_manager.remove_uncommitted_keydefs(ctx0->m_added_indexes);
 
     /* Rollback any partially created indexes */
@@ -13102,7 +13102,7 @@ bool ha_rocksdb::commit_inplace_alter_table(
       }
 
       /*
-        Remove uncommitted key definitons from ddl_manager, as they are now
+        Remove uncommitted key definitions from ddl_manager, as they are now
         committed into the data dictionary.
       */
       ddl_manager.remove_uncommitted_keydefs(ctx->m_added_indexes);
@@ -14447,7 +14447,7 @@ static int rocksdb_validate_update_cf_options(
   str = value->val_str(value, buff, &length);
   // In some cases, str can point to buff in the stack.
   // This can cause invalid memory access after validation is finished.
-  // To avoid this kind case, let's alway duplicate the str if str is not
+  // To avoid this kind case, let's always duplicate the str if str is not
   // nullptr
   *(const char **)save = (str == nullptr) ? nullptr : my_strdup(PSI_INSTRUMENT_ME, str, MYF(0));
 

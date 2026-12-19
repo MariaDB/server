@@ -1133,7 +1133,7 @@ void trx_i_s_cache_end_read() noexcept
 }
 
 /*******************************************************************//**
-Selects a INFORMATION SCHEMA table cache from the whole cache.
+Selects an INFORMATION SCHEMA table cache from the whole cache.
 @return table cache */
 static
 i_s_table_cache_t*
@@ -1189,7 +1189,7 @@ void *trx_i_s_cache_get_nth_row(i_s_table table, ulint n)
 }
 
 /*******************************************************************//**
-Crafts a lock id string from a i_s_locks_row_t object. Returns its
+Crafts a lock id string from an i_s_locks_row_t object. Returns its
 second argument. This function aborts if there is not enough space in
 lock_id. Be sure to provide at least TRX_I_S_LOCK_ID_MAX_LEN + 1 if you
 want to be 100% sure that it will not abort.

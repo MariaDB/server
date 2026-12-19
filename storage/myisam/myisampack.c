@@ -1769,7 +1769,7 @@ static my_off_t calc_packed_length(HUFF_COUNTS *huff_counts,
     table column. During the Huffman algorithm they are successively
     replaced by references to HUFF_ELEMENTs. This works, because
     HUFF_ELEMENTs have the incidence count at their beginning.
-    Regardless, wether the queue array contains references to counts of
+    Regardless, whether the queue array contains references to counts of
     type my_off_t or references to HUFF_ELEMENTs which have the count of
     type my_off_t at their beginning, it always points to a count of the
     same type.
@@ -2376,9 +2376,9 @@ static uint *make_offset_code_tree(HUFF_TREE *huff_tree, HUFF_ELEMENT *element,
     'a.leaf.null' takes the same place as 'a.nod.left'. If this is null,
     then there is no left child and, hence no right child either. This
     is a property of a binary tree. An element is either a node with two
-    childs, or a leaf without childs.
+    children, or a leaf without children.
 
-    The current element is always a node with two childs. Go left first.
+    The current element is always a node with two children. Go left first.
   */
   if (!element->a.nod.left->a.leaf.null)
   {
@@ -2417,7 +2417,7 @@ static uint *make_offset_code_tree(HUFF_TREE *huff_tree, HUFF_ELEMENT *element,
   }
 }
 
-	/* Get number of bits neaded to represent value */
+	/* Get number of bits needed to represent value */
 
 static uint max_bit(register uint value)
 {

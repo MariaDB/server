@@ -45,7 +45,7 @@ extern uint	page_zip_level;
 #define DEFAULT_COMPRESSION_LEVEL	6
 /** Start offset of the area that will be compressed */
 #define PAGE_ZIP_START			PAGE_NEW_SUPREMUM_END
-/** Size of an compressed page directory entry */
+/** Size of a compressed page directory entry */
 #define PAGE_ZIP_DIR_SLOT_SIZE		2
 /** Predefine the sum of DIR_SLOT, TRX_ID & ROLL_PTR */
 #define PAGE_ZIP_CLUST_LEAF_SLOT_SIZE		\
@@ -106,7 +106,7 @@ bool
 page_zip_compress(
 	buf_block_t*		block,	/*!< in/out: buffer block */
 	dict_index_t*		index,	/*!< in: index of the B-tree node */
-	ulint			level,	/*!< in: commpression level */
+	ulint			level,	/*!< in: compression level */
 	mtr_t*			mtr)	/*!< in/out: mini-transaction */
 	MY_ATTRIBUTE((nonnull));
 

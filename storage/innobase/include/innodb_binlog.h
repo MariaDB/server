@@ -145,7 +145,7 @@ public:
     uint64_t offset;
   } fifo[fixed_size];
   /*
-    Set while we are duing a durable sync of the redo log to the LSN that we
+    Set while we are doing a durable sync of the redo log to the LSN that we
     are requesting to become durable. Used to avoid multiple threads
     needlessly trying to sync the redo log on top of one another.
   */

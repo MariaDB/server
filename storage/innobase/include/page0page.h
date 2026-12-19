@@ -253,7 +253,7 @@ page_has_garbage(const page_t* page)
 						  + page);
 }
 
-/** Determine whether an B-tree or R-tree index page is a leaf page.
+/** Determine whether a B-tree or R-tree index page is a leaf page.
 @param[in]	page	index page
 @return true if the page is a leaf (PAGE_LEVEL = 0) */
 inline
@@ -358,7 +358,7 @@ page_rec_is_infimum_low(ulint offset)
 	return(offset == PAGE_NEW_INFIMUM || offset == PAGE_OLD_INFIMUM);
 }
 
-/** Determine whether an B-tree or R-tree index record is in a leaf page.
+/** Determine whether a B-tree or R-tree index record is in a leaf page.
 @param[in]	rec	index record in an index page
 @return true if the record is in a leaf page */
 inline

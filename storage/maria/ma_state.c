@@ -149,7 +149,7 @@ end:
      state as first state in the history.  This is to allow us to just move
      the history from the global list to the share when we open the table.
 
-     Note that if 'all' is set trnman_is_locked must be 0, becasue
+     Note that if 'all' is set trnman_is_locked must be 0, because
      trnman_get_min_trid() will take a lock on trnman.
 
    @return
@@ -211,7 +211,7 @@ MARIA_STATE_HISTORY
    @notes
    share and trnman are not locked.
 
-   We must first lock trnman and then share->intern_lock. This is becasue
+   We must first lock trnman and then share->intern_lock. This is because
    _ma_trnman_end_trans_hook() has a lock on trnman and then
    takes share->intern_lock.
 */

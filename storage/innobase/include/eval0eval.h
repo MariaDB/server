@@ -88,7 +88,7 @@ eval_node_copy_val(
 	que_node_t*	node1,	/*!< in: node to copy to */
 	que_node_t*	node2);	/*!< in: node to copy from */
 /*****************************************************************//**
-Gets a iboolean value from a query node.
+Gets an iboolean value from a query node.
 @return iboolean value */
 UNIV_INLINE
 ibool

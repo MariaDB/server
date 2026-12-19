@@ -200,7 +200,7 @@ int maria_rtree_find_first(MARIA_HA *info, MARIA_KEY *key, uint32 search_flag)
   /*
     At the moment index can only properly handle the
     MBR_INTERSECT, so we use it for all sorts of queries.
-    TODO: better searsh for CONTAINS/WITHIN.
+    TODO: better search for CONTAINS/WITHIN.
   */
   search_flag= nod_cmp_flag= MBR_INTERSECT;
   if ((root= info->s->state.key_root[keyinfo->key_nr]) == HA_OFFSET_ERROR)
@@ -254,7 +254,7 @@ int maria_rtree_find_next(MARIA_HA *info, uint keynr, uint32 search_flag)
   /*
     At the moment index can only properly handle the
     MBR_INTERSECT, so we use it for all sorts of queries.
-    TODO: better searsh for CONTAINS/WITHIN.
+    TODO: better search for CONTAINS/WITHIN.
   */
   search_flag= nod_cmp_flag= MBR_INTERSECT;
 

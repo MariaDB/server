@@ -124,7 +124,7 @@ typedef struct st_mi_base_info
   uint rec_reflength;                   /* = 2-8 */
   uint key_reflength;                   /* = 2-8 */
   uint keys;                            /* same as in state.header */
-  uint auto_key;                        /* Which key-1 is a auto key */
+  uint auto_key;                        /* Which key-1 is an auto key */
   uint blobs;                           /* Number of blobs */
   uint pack_bits;                       /* Length of packed bits */
   uint max_key_block_length;            /* Max block length */
@@ -250,7 +250,7 @@ struct st_myisam_info
   char *filename;			/* parameter to open filename       */
   uchar *buff,				/* Temp area for key                */
 	*lastkey,*lastkey2;		/* Last used search key             */
-  uchar *first_mbr_key;			/* Searhed spatial key              */
+  uchar *first_mbr_key;			/* Searched spatial key              */
   uchar	*rec_buff;			/* Tempbuff for recordpack          */
   uchar *int_keypos,			/* Save position for next/previous  */
         *int_maxpos;			/*  -""-  */
@@ -294,7 +294,7 @@ struct st_myisam_info
   uint save_update;                     /* When using KEY_READ */
   int save_lastinx;
   LIST open_list;
-  IO_CACHE rec_cache;                   /* When cacheing records */
+  IO_CACHE rec_cache;                   /* When caching records */
   uint preload_buff_size;               /* When preloading indexes */
   myf lock_wait;                        /* is 0 or MY_SHORT_WAIT */
   my_bool was_locked;                   /* Was locked in panic */
@@ -639,7 +639,7 @@ struct st_sort_ftbuf
 #define BLOCK_SYNC_ERROR 16U            /* Right data at wrong place */
 #define BLOCK_FATAL_ERROR 32U           /* hardware-error */
 
-#define NEED_MEM        ((uint) 10*4*(IO_SIZE+32)+32) /* Nead for recursion */
+#define NEED_MEM        ((uint) 10*4*(IO_SIZE+32)+32) /* Need for recursion */
 #define MAXERR                  20
 #define BUFFERS_WHEN_SORTING    16      /* Alloc for sort-key-tree */
 #define WRITE_COUNT             MY_HOW_OFTEN_TO_WRITE

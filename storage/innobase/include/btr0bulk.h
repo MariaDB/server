@@ -52,7 +52,7 @@ class PageBulk
 public:
 	/** Constructor
 	@param[in]	index		B-tree index
-	@param[in,out]	trx		trnsaction
+	@param[in,out]	trx		transaction
 	@param[in]	page_no		page number
 	@param[in]	level		page level */
 	PageBulk(
@@ -137,7 +137,7 @@ public:
 	bool needExt(const dtuple_t* tuple, ulint rec_size);
 
 	/** Store external record
-	@param[in]	big_rec		external recrod
+	@param[in]	big_rec		external record
 	@param[in]	offsets		record offsets
 	@return	error code */
 	dberr_t storeExt(const big_rec_t* big_rec, rec_offs* offsets);
@@ -146,7 +146,7 @@ public:
 	@return node pointer */
 	dtuple_t* getNodePtr();
 
-	/** Get split rec in the page. We split a page in half when compresssion
+	/** Get split rec in the page. We split a page in half when compression
 	fails, and the split rec should be copied to the new page.
 	@return split rec */
 	rec_t*	getSplitRec();
@@ -167,7 +167,7 @@ public:
 	@param[in]	prev_page_no	previous page no */
 	inline void setPrev(ulint prev_page_no);
 
-	/** Release block by commiting mtr */
+	/** Release block by committing mtr */
 	inline void release();
 
 	/** Start mtr and latch block */

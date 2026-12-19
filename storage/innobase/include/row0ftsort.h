@@ -202,7 +202,7 @@ row_fts_psort_info_init(
 
 /********************************************************************//**
 Clean up and deallocate FTS parallel sort structures, and close
-temparary merge sort files */
+temporary merge sort files */
 void
 row_fts_psort_info_destroy(
 /*=======================*/

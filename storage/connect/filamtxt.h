@@ -85,10 +85,10 @@ class DllExport TXTFAM : public BLOCK {
   PFBLOCK To_Fb;             // Pointer to file block
   PPARM   To_Pos;            // Pointer to position list
   PPARM   To_Sos;            // Pointer to start position list
-  PPARM   To_Upd;            // Pointer to udated line list
+  PPARM   To_Upd;            // Pointer to updated line list
   PARRAY  Posar;             // Pointer to position array
   PARRAY  Sosar;             // Pointer to start position array
-  PARRAY  Updar;             // Pointer to udated lines array
+  PARRAY  Updar;             // Pointer to updated lines array
   bool    Placed;            // true if Recpos was externally set
   bool    IsRead;            // false for deferred reading
   bool    Blocked;           // true if using blocked I/O

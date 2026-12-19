@@ -2202,7 +2202,7 @@ void ha_maria::start_bulk_insert(ha_rows rows, uint flags)
       else if (table->s->avg_row_length)
         set_if_smaller(size, (size_t) (table->s->avg_row_length * rows));
     }
-    tmp= (ulong) size;                          // Safe becasue of limits
+    tmp= (ulong) size;                          // Safe because of limits
     maria_extra(file, HA_EXTRA_WRITE_CACHE, (void*) &tmp);
   }
 
@@ -3385,7 +3385,7 @@ int ha_maria::create(const char *name, TABLE *table_arg,
 
   if (share->table_type == TABLE_TYPE_SEQUENCE)
   {
-    /* For sequences, the simples record type is appropriate */
+    /* For sequences, the simplest record type is appropriate */
     row_type= STATIC_RECORD;
     ha_create_info->transactional= HA_CHOICE_NO;
   }

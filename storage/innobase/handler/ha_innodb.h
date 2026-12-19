@@ -545,7 +545,7 @@ protected:
         bool                    m_mysql_has_locked;
 
 	/** If true, disable the Rowid Filter. It is disabled when
-	the engine is intialized for making rnd_pos() calls */
+	the engine is initialized for making rnd_pos() calls */
 	bool                    m_disable_rowid_filter;
 };
 
@@ -586,7 +586,7 @@ innobase_trx_allocate(
 /*********************************************************************//**
 This function checks each index name for a table against reserved
 system default primary index name 'GEN_CLUST_INDEX'. If a name
-matches, this function pushes an warning message to the client,
+matches, this function pushes a warning message to the client,
 and returns true.
 @return true if the index name matches the reserved name */
 bool
@@ -722,7 +722,7 @@ private:
 	THD*		m_thd;
 
 	/** InnoDB transaction handle. Non-NULL only when
-	create is invoked from an truncation operation.
+	create is invoked from a truncation operation.
 	NULL for regular CREATE TABLE and ALTER TABLE,
 	which build their own transaction internally. */
 	trx_t*		m_trx;

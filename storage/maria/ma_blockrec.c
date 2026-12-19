@@ -77,7 +77,7 @@
   to a previous free entry (255 if no previous entry) and length[1]
   to the next free entry (or 255 if last free entry). This works because
   the directory entry 255 can never be marked free (if the first directory
-  entry is freed, the directory is shrinked).
+  entry is freed, the directory is shrunk).
 
   checksum     4 bytes  Reserved for full page read testing and live backup.
 
@@ -425,7 +425,7 @@ my_bool _ma_once_init_block_record(MARIA_SHARE *share, File data_file)
     rec_reflength.
 
     The 'rec_reflength - 1' is because one byte is used for row
-    position withing the page.
+    position within the page.
     The /2 comes from _ma_transaction_recpos_to_keypos() where we use
     the lowest bit to mark if there is a transid following the rownr.
   */
@@ -583,12 +583,12 @@ void _ma_end_block_record(MARIA_HA *info)
 ****************************************************************************/
 
 /*
-  Return the next unused postion on the page after a directory entry.
+  Return the next unused position on the page after a directory entry.
 
   SYNOPSIS
     start_of_next_entry()
     dir		Directory entry to be used. This can not be the
-                the last entry on the page!
+                last entry on the page!
 
   RETURN
     #   Position in page where next entry starts.
@@ -1090,14 +1090,14 @@ make_space_for_directory(MARIA_HA *info,
 
     If there is no free entry (entry with position == 0), then we create
     a new one. If there is not space for the directory entry (because
-    the last block overlapps with the directory), we compact the page.
+    the last block overlaps with the directory), we compact the page.
 
     We will update the offset and the length of the found dir entry to
     match the position and empty space found.
 
     buff[EMPTY_SPACE_OFFSET] is NOT updated but left up to the caller
 
-    See start of file for description of how free directory entires are linked
+    See start of file for description of how free directory entries are linked
 
   RETURN
     0      Error (directory full or last block goes over directory)
@@ -2507,7 +2507,7 @@ static my_bool free_full_pages(MARIA_HA *info, MARIA_ROW *row)
     if (!unlikely(extents_length= (uint) (to - compact_extent_info)))
     {
       /*
-        No ranges. This happens in the rear case when we have a allocated
+        No ranges. This happens in the rare case when we have an allocated
         place for a blob on a tail page but it did fit into the main page.
       */
       stack_alloc_free(compact_extent_info, buff_alloced);
@@ -3499,7 +3499,7 @@ disk_err:
      will be skipped).
 
      @todo RECOVERY to not let write errors go unnoticed, pagecache_write()
-     should take a MARIA_HA* in argument, and it it
+     should take a MARIA_HA* in argument, and if it
      fails when flushing a page to disk it should call
      (*the_maria_ha->write_error_func)(the_maria_ha)
      and this hook will mark the table corrupted.
@@ -3903,7 +3903,7 @@ err:
   @brief Store new row on it's original position
 
   @note
-  This is basicly a copy of _ma_update_block_record2
+  This is basically a copy of _ma_update_block_record2
   When we have a purge thread for deleted row, we can remove this function
   and use _ma_update_block_record2 instead.
 
@@ -4779,7 +4779,7 @@ int _ma_read_block_record2(MARIA_HA *info, uchar *record,
       DBUG_RETURN(my_errno= HA_ERR_ROW_NOT_VISIBLE);
   }
 
-  /* Skip trans header (for now, until we have MVCC csupport) */
+  /* Skip trans header (for now, until we have MVCC support) */
   data+= cur_row->header_length + 1 ;
   if (flag & ROW_FLAG_NULLS_EXTENDED)
     cur_null_bytes+= data[-1];
@@ -5650,7 +5650,7 @@ my_bool _ma_compare_block_record(MARIA_HA *info __attribute__ ((unused)),
 
   NOTES
     This is mostly used to store field numbers and lengths of strings.
-    We have to cast the result for the LL() becasue of a bug in Forte CC
+    We have to cast the result for the LL() because of a bug in Forte CC
     compiler.
 
     Packing used is:
@@ -5881,7 +5881,7 @@ static size_t fill_insert_undo_parts(MARIA_HA *info, const uchar *record,
     ulong blob_length= _ma_calc_blob_length(size_length, field_pos);
 
     /*
-      We don't have to check for null, as blob_length is guranteed to be 0
+      We don't have to check for null, as blob_length is guaranteed to be 0
       if the blob is null
     */
     if (blob_length)
@@ -6825,7 +6825,7 @@ err:
    @brief Apply LOGREC_REDO_INSERT_ROW_BLOBS
 
    @param  info            Maria handler
-   @parma  lsn             LSN to put on pages
+   @param  lsn             LSN to put on pages
    @param  header          Header (with FILEID)
    @param  redo_lsn        REDO record's LSN
    @param[out] number_of_blobs Number of blobs found in log record

@@ -769,7 +769,7 @@ const std::string Rdb_key_def::parse_comment_for_qualifier(
     return empty_result;
   }
 
-  // Let's fetch the comment for a index and check if there's a custom key
+  // Let's fetch the comment for an index and check if there's a custom key
   // name specified for a partition we are handling.
   std::vector<std::string> v =
       myrocks::parse_into_tokens(comment, RDB_QUALIFIER_SEP);
@@ -3234,7 +3234,7 @@ bool Rdb_field_packing::setup(const Rdb_key_def *const key_descr,
   if (!key_descr || key_descr->use_legacy_varbinary_format()) {
     m_use_legacy_varbinary_format = true;
   }
-  /* Calculate image length. By default, is is pack_length() */
+  /* Calculate image length. By default, it is pack_length() */
   m_max_image_len =
       field ? field->pack_length() : ROCKSDB_SIZEOF_HIDDEN_PK_COLUMN;
   m_skip_func = Rdb_key_def::skip_max_length;
@@ -3306,7 +3306,7 @@ bool Rdb_field_packing::setup(const Rdb_key_def *const key_descr,
                               : 0);
         // Return false because indexes on text/blob will always require
         // a prefix. With a prefix, the optimizer will not be able to do an
-        // index-only scan since there may be content occuring after the prefix
+        // index-only scan since there may be content occurring after the prefix
         // length.
         return false;
       }
@@ -3463,7 +3463,7 @@ bool Rdb_field_packing::setup(const Rdb_key_def *const key_descr,
        // via m_make_unpack_info_func do not make use of the m_charset_codec
        // provided as an argument. MemorySanitizer doesn't make the logical
        // there is no risk in m_charset_codec being uninitialized. Therefore we
-       // initialize to make MemorySanitizer satisified.
+       // initialize to make MemorySanitizer satisfied.
        m_charset_codec = nullptr;
 #endif
       } else {

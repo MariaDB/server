@@ -15,7 +15,7 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
 /*
-  open a isam-database
+  open an isam-database
 
   Internal temporary tables
   -------------------------
@@ -890,7 +890,7 @@ static void setup_key_functions(register MI_KEYDEF *keyinfo)
         _mi_prefix_search() compares end-space against ASCII blank (' ').
         It cannot be used for character sets, that do not encode the
         blank character like ASCII does. UCS2 is an example. All
-        character sets with a fixed width > 1 or a mimimum width > 1
+        character sets with a fixed width > 1 or a minimum width > 1
         cannot represent blank like ASCII does. In these cases we have
         to use _mi_seq_search() for the search.
       */

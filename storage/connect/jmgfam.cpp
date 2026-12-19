@@ -196,11 +196,11 @@ bool JMGFAM::Init(PGLOBAL g)
 		return false;
 
 	/*********************************************************************/
-	/*  Open an JDBC connection for this table.                          */
+	/*  Open a JDBC connection for this table.                          */
 	/*  Note: this may not be the proper way to do. Perhaps it is better */
 	/*  to test whether a connection is already open for this datasource */
 	/*  and if so to allocate just a new result set. But this only for   */
-	/*  drivers allowing concurency in getting results ???               */
+	/*  drivers allowing concurrency in getting results ???               */
 	/*********************************************************************/
 	if (!Jcp)
 		Jcp = new(g) JMgoConn(g, Coll_name, Wrapname);
