@@ -407,27 +407,14 @@ static int reset_transmit_packet(binlog_send_info *info, ushort flags,
   return ret;
 }
 
-int get_user_var_int(const char *name,
-                     long long int *value, int *null_value)
+static bool is_semi_sync_slave(THD *thd)
 {
-  bool null_val;
-  user_var_entry *entry=
-    (user_var_entry*) my_hash_search(&current_thd->user_vars,
-                                  (uchar*) name, strlen(name));
-  if (!entry)
-    return 1;
-  *value= entry->val_int(&null_val);
-  if (null_value)
-    *null_value= null_val;
-  return 0;
-}
-
-inline bool is_semi_sync_slave()
-{
-  int null_value;
-  long long val= 0;
-  get_user_var_int("rpl_semi_sync_slave", &val, &null_value);
-  return val;
+  bool null_value;
+  const LEX_CSTRING name= { STRING_WITH_LEN("rpl_semi_sync_slave") };
+  const user_var_entry *entry=
+    (user_var_entry*) my_hash_search(&thd->user_vars, (uchar*) name.str,
+                                     name.length);
+  return entry && entry->val_int(&null_value) && !null_value;
 }
 
 static int send_file(THD *thd)
@@ -3779,7 +3766,7 @@ void mysql_binlog_send(THD* thd, char* log_ident, my_off_t pos,
   start_use_binlog= true;
 
   /* Check if the dump thread is created by a slave with semisync enabled. */
-  thd->semi_sync_slave = is_semi_sync_slave();
+  thd->semi_sync_slave= is_semi_sync_slave(thd);
 
   if (init_binlog_sender(info, &linfo, log_ident, &pos))
     goto err;
