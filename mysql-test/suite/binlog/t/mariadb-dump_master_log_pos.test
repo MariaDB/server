@@ -1,0 +1,39 @@
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/have_binlog_format_mixed.inc # format-agnostic
+
+RESET MASTER;
+SET @prev_dbug= @@GLOBAL.debug_dbug;
+
+
+--connect (switcher, 127.0.0.1, root, , , $SERVER_MYPORT_1)
+  --delimiter //
+    CREATE PROCEDURE switch_binlog() BEGIN
+      SET @@SESSION.debug_sync= 'now WAIT_FOR after_sbs';
+      FLUSH BINARY LOGS;
+      FLUSH BINARY LOGS; # for good measure
+      SET @@SESSION.debug_sync= 'now SIGNAL sbs_continue';
+    END;//
+  --delimiter ;
+  --send CALL switch_binlog()
+--connection default
+
+SET @@GLOBAL.debug_dbug= 'd,wait_after_sbs';
+--echo  \$MYSQL_DUMP --delete-master-logs test
+--replace_regex /MASTER_LOG_POS=\d+/MASTER_LOG_POS/i
+--exec $MYSQL_DUMP --compact --delete-master-logs test
+
+
+--connection switcher
+  --reap
+  DROP PROCEDURE switch_binlog;
+--connection default
+--disconnect switcher
+
+--replace_column 2 #
+SHOW BINARY LOGS;
+
+
+# Clean-up
+SET @@GLOBAL.debug_dbug= @prev_dbug;
+SET @@SESSION.debug_sync= RESET;

@@ -6232,7 +6232,9 @@ const char fmt_gtid_pos[]= "%sSET GLOBAL gtid_slave_pos='%s';\n";
 static int do_show_master_status(MYSQL *mysql_con, int consistent_binlog_pos,
                                  int have_mariadb_gtid, int use_gtid,
                                  char *set_gtid_pos,
-                                 size_t set_gtid_pos_size)
+                                 size_t set_gtid_pos_size,
+                                 char *bin_log_name,
+                                 size_t bin_log_name_size)
 {
   MYSQL_ROW row;
   MYSQL_RES *UNINIT_VAR(master);
@@ -6289,6 +6291,9 @@ static int do_show_master_status(MYSQL *mysql_con, int consistent_binlog_pos,
     }
 
   }
+
+  /* --delete-master-logs must purge up to the same file as printed below */
+  strmake(bin_log_name, file, bin_log_name_size - 1);
 
   /* gtid */
   if (have_mariadb_gtid)
@@ -6568,31 +6573,6 @@ static int do_flush_tables_read_lock(MYSQL *mysql_con)
 static int do_unlock_tables(MYSQL *mysql_con)
 {
   return mysql_query_with_error_report(mysql_con, 0, "UNLOCK TABLES");
-}
-
-static int get_bin_log_name(MYSQL *mysql_con,
-                            char* buff_log_name, uint buff_len)
-{
-  MYSQL_RES *res;
-  MYSQL_ROW row;
-
-  if (mysql_query(mysql_con, "SHOW MASTER STATUS") ||
-      !(res= mysql_store_result(mysql)))
-    return 1;
-
-  if (!(row= mysql_fetch_row(res)))
-  {
-    mysql_free_result(res);
-    return 1;
-  }
-  /*
-    Only one row is returned, and the first column is the name of the
-    active log.
-  */
-  strmake(buff_log_name, row[0], buff_len - 1);
-
-  mysql_free_result(res);
-  return 0;
 }
 
 static int purge_bin_logs_to(MYSQL *mysql_con, char* log_name)
@@ -7221,7 +7201,7 @@ static void do_print_set_gtid_slave_pos(const char *set_gtid_pos,
 
 int main(int argc, char **argv)
 {
-  char bin_log_name[FN_REFLEN];
+  char bin_log_name[FN_REFLEN]= {0};
   int exit_code;
   int consistent_binlog_pos= 0;
   int have_mariadb_gtid= 0;
@@ -7324,12 +7304,6 @@ int main(int argc, char **argv)
     flush_logs= 0;
   }
 
-  if (opt_delete_master_logs)
-  {
-    if (get_bin_log_name(mysql, bin_log_name, sizeof(bin_log_name)))
-      goto err;
-  }
-
   if (opt_single_transaction)
   {
     if (start_transaction(mysql))
@@ -7348,7 +7322,9 @@ int main(int argc, char **argv)
                                                have_mariadb_gtid,
                                                opt_use_gtid,
                                                master_set_gtid_pos,
-                                               sizeof(master_set_gtid_pos)))
+                                               sizeof(master_set_gtid_pos),
+                                               bin_log_name,
+                                               sizeof(bin_log_name)))
     goto err;
   if (opt_slave_data && do_show_slave_status(mysql,
                                              have_mariadb_gtid,

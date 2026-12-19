@@ -1,0 +1,27 @@
+RESET MASTER;
+SET @prev_dbug= @@GLOBAL.debug_dbug;
+connect  switcher, 127.0.0.1, root, , , $SERVER_MYPORT_1;
+CREATE PROCEDURE switch_binlog() BEGIN
+SET @@SESSION.debug_sync= 'now WAIT_FOR after_sbs';
+FLUSH BINARY LOGS;
+FLUSH BINARY LOGS; # for good measure
+SET @@SESSION.debug_sync= 'now SIGNAL sbs_continue';
+END;//
+CALL switch_binlog();
+connection default;
+SET @@GLOBAL.debug_dbug= 'd,wait_after_sbs';
+$MYSQL_DUMP --delete-master-logs test
+/*M!999999\- enable the sandbox mode */ 
+-- CHANGE MASTER TO MASTER_LOG_FILE='master-bin.000002', MASTER_LOG_POS;
+-- SET GLOBAL gtid_slave_pos='0-1-1';
+connection switcher;
+DROP PROCEDURE switch_binlog;
+connection default;
+disconnect switcher;
+SHOW BINARY LOGS;
+Log_name	File_size
+master-bin.000002	#
+master-bin.000003	#
+master-bin.000004	#
+SET @@GLOBAL.debug_dbug= @prev_dbug;
+SET @@SESSION.debug_sync= RESET;
