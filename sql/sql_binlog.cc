@@ -460,7 +460,11 @@ void mysql_client_binlog_statement(THD* thd)
 end:
   if (unlikely(is_fragmented))
     my_free(const_cast<char*>(thd->lex->comment.str));
-  thd->variables.option_bits= thd_options;
+  {
+    const ulonglong trx_bits= OPTION_BEGIN | OPTION_BINLOG_THIS_TRX;
+    thd->variables.option_bits= (thd_options & ~trx_bits) |
+                                (thd->variables.option_bits & trx_bits);
+  }
   rgi->slave_close_thread_tables(thd);
   my_free(buf);
   delete rgi;
