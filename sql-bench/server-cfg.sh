@@ -24,7 +24,7 @@
 # Monty rewrote this again to use packages.
 #
 # Each database has a different package that has 3 functions:
-# new		Creates a object with some standard slot
+# new		Creates an object with some standard slot
 # version	Version number of the server
 # create	Generates commands to create a table
 #
@@ -559,8 +559,8 @@ sub create
   push(@queries,$query);
   $nr=0;
 
-  # Prepend table_name to index name because the the name may clash with
-  # a field name. (Should be diffent name space, but this is mSQL...)
+  # Prepend table_name to index name because the name may clash with
+  # a field name. (Should be different name space, but this is mSQL...)
 
   foreach $index (@$index)
   {

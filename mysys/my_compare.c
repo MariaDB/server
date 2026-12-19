@@ -97,7 +97,7 @@ static int compare_bin(const uchar *a, uint a_length,
                       here we assume that first key part is CHAR(3) NOT NULL)
 
   NOTES
-    Number-keys can't be splited
+    Number-keys can't be split
 
   RETURN VALUES
     <0	If a < b
@@ -379,7 +379,7 @@ int ha_key_cmp(HA_KEYSEG *keyseg, const uchar *a,
       /*
         The following may give a compiler warning about floating point
         comparison not being safe, but this is ok in this context as
-        we are bascily doing sorting
+        we are basically doing sorting
       */
       if (piks && (flag = CMP_NUM(f_1,f_2)))
         return ((keyseg->flag & HA_REVERSE_SORT) ? -flag : flag);
@@ -392,7 +392,7 @@ int ha_key_cmp(HA_KEYSEG *keyseg, const uchar *a,
       /*
         The following may give a compiler warning about floating point
         comparison not being safe, but this is ok in this context as
-        we are bascily doing sorting
+        we are basically doing sorting
       */
       if (piks && (flag = CMP_NUM(d_1,d_2)))
         return ((keyseg->flag & HA_REVERSE_SORT) ? -flag : flag);
@@ -503,12 +503,12 @@ end:
       - SEARCH_NEXT, SEARCH_PREVIOUS when we need to restart search
 
       The logic for comparing transid are as follows:
-      Keys with have a transid have lowest bit in the rowidt. This means that
+      Keys with have a transid have lowest bit in the rowid. This means that
       if we are comparing a key with a transid with another key that doesn't
       have a tranid, we must reset the lowest bit for both keys.
 
       When we have transid, the keys are compared in transid order.
-      A key without a transid is regared to be smaller than a key with
+      A key without a transid is regarded to be smaller than a key with
       a transid.
     */
 

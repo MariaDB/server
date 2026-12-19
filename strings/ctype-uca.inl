@@ -51,7 +51,7 @@
     s		First string
     slen	First string length
     t		Second string
-    tlen	Seconf string length
+    tlen	Second string length
     level	DUCETweight level
   
   NOTES:
@@ -73,7 +73,7 @@
        an illegal multibyte sequence in the first string.
        Return a negative number, i.e. the second string is bigger.
     5. (s_res<0) and (t_res<0)
-       Both scanners returned -1. It means we have riched
+       Both scanners returned -1. It means we have reached
        the end-of-string of illegal-sequence in both strings
        at the same time. Return 0, strings are equal.
     
@@ -183,7 +183,7 @@ MY_FUNCTION_NAME(strnncoll_multilevel)(CHARSET_INFO *cs,
     s		First string
     slen	First string length
     t		Second string
-    tlen	Seconf string length
+    tlen	Second string length
     level	DUCETweight level
 
   NOTES:
@@ -206,9 +206,9 @@ MY_FUNCTION_NAME(strnncoll_multilevel)(CHARSET_INFO *cs,
        an illegal multibyte sequence in the first string.
        Compare the second string to an infinite array of
        space characters until difference is found or until
-       the end of the second steing.
+       the end of the second string.
     5. (s_res<0) and (t_res<0)
-       Both scanners returned -1. It means we have riched
+       Both scanners returned -1. It means we have reached
        the end-of-string of illegal-sequence in both strings
        at the same time. Return 0, strings are equal.
 
@@ -679,7 +679,7 @@ MY_FUNCTION_NAME(hash_sort)(my_hasher_st *hasher, CHARSET_INFO *cs,
       do
       {
         /*
-          We can't use MY_HASH_ADD_16() here as we, because of a misstake
+          We can't use MY_HASH_ADD_16() here as we, because of a mistake
           in the original code, where we added the 16 byte variable the
           opposite way.  Changing this would cause old partitioned tables
           to fail.
@@ -790,7 +790,7 @@ MY_FUNCTION_NAME(strnxfrm_onelevel_internal)(CHARSET_INFO *cs,
       if (!*nweights)
         return my_strnxfrm_ret_construct(dst - dst0, src - src0,
                                       MY_STRNXFRM_TRUNCATED_WEIGHT_REAL_CHAR);
-      /* Here we have a character with extactly one 2-byte UCA weight */
+      /* Here we have a character with exactly one 2-byte UCA weight */
       if (dst < de2)        /* Most typical case is when both bytes fit */
       {
         *dst++= s_res >> 8;
@@ -991,7 +991,7 @@ MY_FUNCTION_NAME(strnxfrm_multilevel)(CHARSET_INFO *cs,
           only to find non-ignorable characters and set
           MY_STRNXFRM_TRUNCATED_WEIGHT_REAL_CHAR if found.
           But let's set ds_for_levels to dst to prevent putting
-          any weights into the destination buffer on the the next.
+          any weights into the destination buffer on the next.
         */
         de_for_levels= dst;
       }

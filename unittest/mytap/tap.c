@@ -597,9 +597,9 @@ static void end_timer(ulong start_time, char *buff, size_t buff_size)
 
    At the end, a complete test report should be written, with some
    statistics. If the test returns EXIT_SUCCESS, all tests were
-   successfull, otherwise at least one test failed.
+   successful, otherwise at least one test failed.
 
-   To get a TAP complient output and exit status, report the exit
+   To get a TAP compliant output and exit status, report the exit
    status in the following manner:
 
    @code
@@ -656,7 +656,7 @@ static void end_timer(ulong start_time, char *buff, size_t buff_size)
    size 96.
 
    The drawback is that the test suite takes longer to run, for little
-   or no benefit.  It is acceptable to do a exhaustive test if it
+   or no benefit.  It is acceptable to do an exhaustive test if it
    doesn't take too long to run and it is quite common to do an
    exhaustive test of a function for a small set of values.
    Use your judgment to decide what is excessive: your milage may
@@ -666,7 +666,7 @@ static void end_timer(ulong start_time, char *buff, size_t buff_size)
 /**
    @example simple.t.c
 
-   This is an simple example of how to write a test using the
+   This is a simple example of how to write a test using the
    library.  The output of this program is:
 
    @code

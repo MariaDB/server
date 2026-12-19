@@ -18,7 +18,7 @@
 #
 # Used to generate a mariadb.service file based on the current mysql/mariadb settings
 #
-# This is to assist distro maintainers in migrating to systemd service definations from
+# This is to assist distro maintainers in migrating to systemd service definitions from
 # a user mysqld_safe settings in the my.cnf files.
 #
 # Redirect output to user directory like /etc/systemd/system/mariadb.service.d/migrated-from-my.cnf-settings.conf

@@ -340,7 +340,7 @@ HANDLE create_named_pipe(MYSQL *mysql, uint connect_timeout, char **arg_host,
                                host, unix_socket, (ulong) GetLastError());
       return INVALID_HANDLE_VALUE;
     }
-    /* wait for for an other instance */
+    /* wait for another instance */
     if (! WaitNamedPipe(pipe_name, connect_timeout*1000) )
     {
       set_mysql_extended_error(mysql, CR_NAMEDPIPEWAIT_ERROR, unknown_sqlstate,
@@ -586,7 +586,7 @@ my_bool flush_one_result(MYSQL *mysql)
       data in the stream, i.e. no more data from the server.
       Since we know our position in the stream (somewhere in
       the middle of a result set), this latter case is an error too
-      -- each result set must end with a EOF packet.
+      -- each result set must end with an EOF packet.
       cli_safe_read() has set an error for us, just return.
     */
     if (packet_length == packet_error)
@@ -1561,7 +1561,7 @@ mysql_ssl_free(MYSQL *mysql __attribute__((unused)))
   Return the SSL cipher (if any) used for current
   connection to the server.
 
-  SYNOPSYS
+  SYNOPSIS
     mysql_get_ssl_cipher()
       mysql pointer to the mysql connection
 
@@ -3447,7 +3447,7 @@ static void mysql_prune_stmt_list(MYSQL *mysql)
   to give error on attempt to use a prepared statement of closed
   connection.
 
-  SYNOPSYS
+  SYNOPSIS
     mysql_detach_stmt_list()
       stmt_list  pointer to mysql->stmts
       func_name  name of calling function
@@ -3758,7 +3758,7 @@ mysql_fetch_row(MYSQL_RES *res)
 {
   DBUG_ENTER("mysql_fetch_row");
   if (!res->data)
-  {						/* Unbufferred fetch */
+  {						/* Unbuffered fetch */
     if (!res->eof)
     {
       MYSQL *mysql= res->handle;

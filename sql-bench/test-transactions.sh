@@ -46,7 +46,7 @@ if ($opt_small_test || $opt_small_tables)
 }
 
 ####
-####  Connect and start timeing
+####  Connect and start timing
 ####
 
 $start_time=new Benchmark;
@@ -80,7 +80,7 @@ do_many($dbh,$server->create("bench2",
 $dbh->{AutoCommit} = 0;
 
 ###
-### Test insert perfomance
+### Test insert performance
 ###
 
 if ($server->{transactions})
@@ -237,7 +237,7 @@ if ($server->{transactions})
 
 
 ###
-### Test update perfomance
+### Test update performance
 ###
 
 if ($server->{transactions})
@@ -266,7 +266,7 @@ sub test_update
 }
 
 ###
-### Test delete perfomance
+### Test delete performance
 ###
 
 if ($server->{transactions})

@@ -523,7 +523,7 @@ typedef struct st_io_cache		/* Used when caching files */
   struct st_io_cache *next_file_user;
   /*
     seek_not_done is set by my_b_seek() to inform the upcoming read/write
-    operation that a seek needs to be preformed prior to the actual I/O
+    operation that a seek needs to be performed prior to the actual I/O
     error is 0 if the cache operation was successful, -1 if there was a
     "hard" error, and the actual number of I/O-ed bytes if the read/write was
     partial.
@@ -1349,7 +1349,7 @@ public:
     @param my_flags  mysys flags (MY_WME, MY_UTF8_IS_UTF8MB3)
     @return
     @retval          NULL on error (e.g. not found)
-    @retval          A CHARSET_INFO pointter on success
+    @retval          A CHARSET_INFO pointer on success
   */
   CHARSET_INFO *get_charset(const char *cs_name, uint cs_flags, myf my_flags)
   {
@@ -1364,7 +1364,7 @@ public:
     @param my_flags  e.g. the utf8 translation flag
     @return
     @retval          NULL on error (e.g. not found)
-    @retval          A CHARSET_INFO pointter on success
+    @retval          A CHARSET_INFO pointer on success
   */
   CHARSET_INFO *get_exact_collation(const char *name, myf my_flags)
   {
@@ -1380,7 +1380,7 @@ public:
     @param utf8_flag The utf8 translation flag
     @return
     @retval          NULL on error (e.g. not found)
-    @retval          A CHARSET_INFO pointter on success
+    @retval          A CHARSET_INFO pointer on success
   */
   CHARSET_INFO *get_context_collation(const char *name, myf my_flags)
   {

@@ -47,7 +47,7 @@ static size_t wait_overlapped_result(Vio *vio, int timeout)
   /* The operation might have completed, attempt to retrieve the result. */
   if (wait_status == WAIT_OBJECT_0)
   {
-    /* If retrieval fails, a error code will have been set. */
+    /* If retrieval fails, an error code will have been set. */
     if (GetOverlappedResult(vio->hPipe, &vio->overlapped, &transferred, FALSE))
       ret= transferred;
   }

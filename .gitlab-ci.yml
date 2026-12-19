@@ -434,7 +434,7 @@ cppcheck:
     #
     # 1. remove all lines with "^"
     # 2. merge every 3 lines into 1 so it can be sorted (example: <file> foo.bar() <severity>: <message>)
-    # 3. sort to match ignorelist since parallel jobs may output findings in an nondeterministic order
+    # 3. sort to match ignorelist since parallel jobs may output findings in a nondeterministic order
     # 4. remove findings likely to be false positives (i.e, "unknown macros")
     # 5. remove line numbers for diffing against ignorelist
     - |

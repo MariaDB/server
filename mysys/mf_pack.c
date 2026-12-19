@@ -116,7 +116,7 @@ void pack_dirname(char * to, const char *from)
   //" is same as "/", except on Win32 at start of a file
   "/./" is removed
   Unpacks home_dir if "~/.." used
-  Unpacks current dir if if "./.." used
+  Unpacks current dir if "./.." used
 
   RETURN
     #  length of new name   
@@ -211,7 +211,7 @@ size_t cleanup_dirname(register char *to, const char *from)
 #ifdef FN_NETWORK_DRIVES
 	if (pos-start != 1)
 #endif
-	  pos--;			/* Remove dupplicate '/' */
+	  pos--;			/* Remove duplicate '/' */
       }
       else if (pos-start > 1 && pos[-1] == FN_CURLIB && pos[-2] == FN_LIBCHAR)
 	pos-=2;					/* Skip /./ */
@@ -422,10 +422,10 @@ size_t unpack_filename(char * to, const char *from)
   if (n_length+strlen(from+length) < FN_REFLEN)
   {
     (void) strmov(buff+n_length,from+length);
-    length= system_filename(to,buff);		/* Fix to usably filename */
+    length= system_filename(to,buff);		/* Fix to usable filename */
   }
   else
-    length= system_filename(to,from);		/* Fix to usably filename */
+    length= system_filename(to,from);		/* Fix to usable filename */
   DBUG_RETURN(length);
 } /* unpack_filename */
 

@@ -301,7 +301,7 @@ case $RESULT in
 
   *)
     # Reference number for GitLab runner on a 2 GB RAM and 2 CPU virtual
-    # machine on a AMD EPYC 7571 host reporting 4400 BogoMIPS
+    # machine on an AMD EPYC 7571 host reporting 4400 BogoMIPS
     if [ "$RESULT" -lt 4500 ]
     then
       echo # Newline improves readability

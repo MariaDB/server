@@ -330,7 +330,7 @@ static int add_collation(struct charset_info_st *cs)
         my_error(EE_DUPLICATE_CHARSET, MYF(ME_WARNING),
                  cs->number, cs->cs_name.str, newcs->cs_name.str);
         /*
-          Continue parsing rest of Index.xml. We got an warning in the log
+          Continue parsing rest of Index.xml. We got a warning in the log
           so the user can fix the wrong character set definition.
         */
         return MY_XML_OK;

@@ -50,7 +50,7 @@ print "Testing the speed of selecting on keys that consist of many parts\n";
 print "The test-table has $opt_loop_count rows and the test is done with $columns ranges.\n\n";
 
 ####
-####  Connect and start timeing
+####  Connect and start timing
 ####
 
 $dbh = $server->connect();
@@ -241,7 +241,7 @@ for ($i=0 ; $i < $opt_small_loop_count ; $i++)
   {
     $rows+=fetch_all_rows($dbh,$query . $or_part);
     $rows+=fetch_all_rows($dbh,$query . $or_part2);
-# Do it a little harder by setting a extra range
+# Do it a little harder by setting an extra range
     $rows+=fetch_all_rows($dbh,"$query ($or_part) and idn < 50");
     $rows+=fetch_all_rows($dbh,"$query (($or_part) or (region='A' and grp < 10)) and region <='B'")
   }

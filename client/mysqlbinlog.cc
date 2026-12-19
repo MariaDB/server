@@ -1145,7 +1145,7 @@ Exit_status process_event(PRINT_EVENT_INFO *print_event_info, Log_event *ev,
       offset= 0; // print everything and protect against cycling rec_count
       /*
         Skip events according to the --server-id flag.  However, don't
-        skip format_description or rotate events, because they they
+        skip format_description or rotate events, because they
         are really "global" events that are relevant for the entire
         binlog, even if they have a server_id.  Also, we have to read
         the format_description event so that we can parse subsequent
@@ -3451,7 +3451,7 @@ static Exit_status handle_event_text_mode(PRINT_EVENT_INFO *print_event_info,
     else if (type == FORMAT_DESCRIPTION_EVENT)
     {
       /*
-        This could be an fake Format_description_log_event that server
+        This could be a fake Format_description_log_event that server
         (5.0+) automatically sends to a slave on connect, before sending
         a first event at the requested position.  If this is the case,
         don't increment old_off. Real Format_description_log_event always

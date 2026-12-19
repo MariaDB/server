@@ -21,7 +21,7 @@
   Note that we can't have assertion on file descriptors;  The reason for
   this is that during mysql shutdown, another thread can close a file
   we are working on.  In this case we should just return read errors from
-  the file descriptior.
+  the file descriptor.
 */
 
 #include "vio_priv.h"
@@ -136,7 +136,7 @@ int vio_socket_io_wait(Vio *vio, enum enum_vio_io_event event)
 
 /*
   Define a stub MSG_DONTWAIT if unavailable. In this case, fcntl
-  (or a equivalent) is used to enable non-blocking operations.
+  (or an equivalent) is used to enable non-blocking operations.
   The flag must be supported in both send and recv operations.
 */
 #if defined(__linux__)
@@ -545,11 +545,11 @@ int vio_set_keepalive_options(Vio* vio, const struct vio_keepalive_opts *opts)
 
 
 /**
-  Indicate whether a I/O operation must be retried later.
+  Indicate whether an I/O operation must be retried later.
 
   @param vio  A VIO object
 
-  @return Whether a I/O operation should be deferred.
+  @return Whether an I/O operation should be deferred.
   @retval TRUE    Temporary failure, retry operation.
   @retval FALSE   Indeterminate failure.
 */
@@ -565,11 +565,11 @@ vio_should_retry(Vio *vio)
 
 
 /**
-  Indicate whether a I/O operation timed out.
+  Indicate whether an I/O operation timed out.
 
   @param vio  A VIO object
 
-  @return Whether a I/O operation timed out.
+  @return Whether an I/O operation timed out.
   @retval TRUE    Operation timed out.
   @retval FALSE   Not a timeout failure.
 */

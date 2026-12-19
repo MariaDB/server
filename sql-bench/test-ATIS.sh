@@ -42,7 +42,7 @@ if ($opt_small_test)
 print "ATIS table test\n\n";
 
 ####
-####  Connect and start timeing
+####  Connect and start timing
 ####
 
 $dbh = $server->connect();

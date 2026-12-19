@@ -14,8 +14,8 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
 /*
-  get_ptr_compare(len) returns a pointer to a optimal byte-compare function
-  for a array of stringpointer where all strings have size len.
+  get_ptr_compare(len) returns a pointer to an optimal byte-compare function
+  for an array of stringpointer where all strings have size len.
   The bytes are compare as unsigned chars.
   */
 

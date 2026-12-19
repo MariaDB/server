@@ -425,7 +425,7 @@ void lf_alloc_destroy(LF_ALLOCATOR *allocator)
 }
 
 /*
-  Allocate and return an new object.
+  Allocate and return a new object.
 
   DESCRIPTION
     Pop an unused object from the stack or malloc it is the stack is empty.

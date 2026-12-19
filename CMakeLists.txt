@@ -82,7 +82,7 @@ SET(MYSQL_PROJECT_NAME_DOCSTRING "MySQL project name")
 SET(CMAKE_C_STANDARD 99)
 SET(CMAKE_CXX_STANDARD 17)
 
-# Lower case package names from PROJECT are used if not explictly upper case.
+# Lower case package names from PROJECT are used if not explicitly upper case.
 SET(CPACK_PACKAGE_NAME "MariaDB")
 SET(CPACK_PACKAGE_DESCRIPTION_SUMMARY "MariaDB: a very fast and robust SQL database server")
 SET(CPACK_PACKAGE_URL "http://mariadb.org")

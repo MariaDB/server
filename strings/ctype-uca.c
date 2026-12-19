@@ -30227,13 +30227,13 @@ static const char german2[]=
 
 
 /*
-  Some sources treat LETTER A WITH DIARESIS (00E4,00C4)
+  Some sources treat LETTER A WITH DIAERESIS (00E4,00C4)
   secondary greater than LETTER AE (00E6,00C6).
   http://www.evertype.com/alphabets/icelandic.pdf
   http://developer.mimer.com/collations/charts/icelandic.htm
 
   Other sources do not provide any special rules
-  for LETTER A WITH DIARESIS:
+  for LETTER A WITH DIAERESIS:
   http://www.omniglot.com/writing/icelandic.htm
   http://en.wikipedia.org/wiki/Icelandic_alphabet
   http://oss.software.ibm.com/icu/charts/collation/is.html
@@ -31522,7 +31522,7 @@ my_uca_can_be_previous_context_head(const MY_CONTRACTIONS *list, my_wc_t wc)
 
 
 /**
-  Check if a character can be previois context tail
+  Check if a character can be previous context tail
 
   @param uca      Pointer to UCA contraction data
   @param wc       Code point
@@ -31541,7 +31541,7 @@ my_uca_can_be_previous_context_tail(const MY_CONTRACTIONS *list, my_wc_t wc)
 
 /**
   Check if a character needs previous/next context handling:
-  - can be a previois context tail
+  - can be a previous context tail
   - can be a contraction start
 
   @param level    Pointer to an UCA weight level data
@@ -32293,7 +32293,7 @@ typedef struct my_coll_lexem_st
   
   SYNOPSIS
     my_coll_lexem_init
-    lexem                Lex analizer to init
+    lexem                Lex analyzer to init
     str                  Const string to parse
     str_end               End of the string
   USAGE
@@ -32339,8 +32339,8 @@ lex_cmp(MY_COLL_LEXEM *lexem, const char *pattern, size_t patternlen)
   
   SYNOPSIS
     my_coll_lexem_print_error
-    lexem                Lex analizer to take context from
-    errstr               sting to write error to
+    lexem                Lex analyzer to take context from
+    errstr               string to write error to
     errsize              errstr size
     txt                  error message
   USAGE
@@ -32396,7 +32396,7 @@ static int ch2x(int ch)
   
   SYNOPSIS
     my_coll_lexem_next
-    lexem                Lex analizer, previously initialized by 
+    lexem                Lex analyzer, previously initialized by 
                          my_coll_lexem_init.
   USAGE
     Call this function in a loop
@@ -32551,7 +32551,7 @@ typedef struct my_coll_rule_item_st
   Return length of a 0-terminated wide string, analog to strnlen().
 
   @param  s       Pointer to wide string
-  @param  maxlen  Mamixum string length
+  @param  maxlen  Maximum string length
 
   @return         string length, or maxlen if no '\0' is met.
 */
@@ -32833,7 +32833,7 @@ my_coll_parser_scan(MY_COLL_RULE_PARSER *p)
 
   @param  p        Collation customization parser
   @param  rules    Where to store rules
-  @param  str      Beginning of a collation customization sting
+  @param  str      Beginning of a collation customization string
   @param  str_end  End of the collation customizations string
 */
 
@@ -32913,7 +32913,7 @@ my_coll_parser_scan_term(MY_COLL_RULE_PARSER *p, my_coll_lexem_num term)
 /*
   In the following code we have a few functions to parse
   various collation customization non-terminal symbols.
-  Unlike our usual coding convension, they return
+  Unlike our usual coding convention, they return
   - 0 on "error" (when the rule was not scanned) and
   - 1 on "success"(when the rule was scanned).
   This is done intentionally to make body of the functions look easier
@@ -32933,7 +32933,7 @@ my_coll_parser_scan_term(MY_COLL_RULE_PARSER *p, my_coll_lexem_num term)
 
 
 /**
-  Scan a collation setting in brakets, for example UCA version.
+  Scan a collation setting in brackets, for example UCA version.
 
   @param  p        Collation customization parser
 
@@ -33591,7 +33591,7 @@ my_charset_loader_error_for_rule(MY_CHARSET_LOADER *loader,
 /**
   Initialize one contraction:
   - add flags for the characters in the contraction
-  - add a contraction to the arrray
+  - add a contraction to the array
   @param    contractions -
   @param    str          - array of characters in the contraction
   @param    length       - number of characters in the contraction
@@ -33646,7 +33646,7 @@ apply_one_rule(MY_CHARSET_LOADER *loader,
       so using [BBBB-1] will likely make C equal to the previous character,
       which is A, so we'll get this order instead of the desired: A = C < B.
 
-      To guarantee that that C is sorted after A, we'll use expansion
+      To guarantee that C is sorted after A, we'll use expansion
       with a kind of "biggest possible character".
       As "biggest possible character" we'll use "last_non_ignorable":
 
@@ -33756,7 +33756,7 @@ static uint my_weight_size_on_page(const MY_UCA_WEIGHT_LEVEL *src, uint page)
   - copy default weights from "src", or
   - generate implicit weights algorithmically.
   Note, some of these default weights will change later,
-  during a apply_one_rule() call.
+  during an apply_one_rule() call.
 */
 static my_bool
 my_uca_generate_page(MY_CHARSET_LOADER *loader,
@@ -33907,7 +33907,7 @@ my_uca_2bytes_item_weight_cpy2(MY_UCA_2BYTES_ITEM *dst,
 
 
 /*
-  Contatenate weights of two ASCII characters if they fit together,
+  Concatenate weights of two ASCII characters if they fit together,
   otherwise mark the byte pair as not applicable for optimization.
 */
 static void
@@ -34090,7 +34090,7 @@ my_uca_level_booster_2bytes_disable_previous_context(
         The underlying code does not support handling these character
         in a single shot yet. It works as follows at the moment:
         - A is scanned separately from B and generates its independent weight.
-        - B is scanned separately on the next step and and generates its
+        - B is scanned separately on the next step and generates its
           context dependent weight (by looking behind).
       */
       my_uca_level_booster_2bytes_disable2(booster,
@@ -34344,7 +34344,7 @@ typedef uint32 my_compound2_t;
 /*
   Helper functions to handle compound weight values.
 
-  Make a compond value from weight[0] and weight[1].
+  Make a compound value from weight[0] and weight[1].
 */
 static inline my_compound2_t compound2_make(const uint16 *weights)
 {
@@ -34514,7 +34514,7 @@ init_weight_level(MY_CHARSET_LOADER *loader, CHARSET_INFO *cs,
 
   /*
     Calculate maximum lengths for the pages which will be overwritten.
-    Mark pages that will be otherwriten as NULL.
+    Mark pages that will be overwritten as NULL.
     We'll allocate their own memory.
   */
   for (i= 0; i < rules->nrules; i++)

@@ -52,7 +52,7 @@ print "Connect tests are done $small_loop_count times and other tests $opt_loop_
 
 ################################# PART:1 ###################################
 ####
-####  Start timeing and start connect test..
+####  Start timing and start connect test..
 ####
 
 $start_time=new Benchmark;

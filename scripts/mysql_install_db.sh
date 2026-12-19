@@ -546,7 +546,7 @@ fi
 # This is common when a user tries to install a personal mariadbd server and
 # the global config in /etc is using --log-error.
 # The server will internally change log-error to stderr to stderr if it cannot
-# write the the log file. This code only disables the error message from a not
+# write the log file. This code only disables the error message from a not
 # writable log-error, which can be confusing.
 if test -n "$log_error"
 then

@@ -87,7 +87,7 @@ wsrep_auto_increment_control=1
 # retry autoinc insert, which failed for duplicate key error
 wsrep_drupal_282555_workaround=0
 
-# Syncronization causality setting, (0 - disabled)
+# Synchronization causality setting, (0 - disabled)
 # same as deprecated and removed wsrep_causal_reads=0.
 wsrep_sync_wait=0
 

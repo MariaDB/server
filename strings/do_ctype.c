@@ -16,7 +16,7 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
 /* Prints case-convert and sort-convert tabell on stdout. This is used to
-   make _ctype.c easyer */
+   make _ctype.c easier */
 
 #ifdef DBUG_OFF
 #undef DBUG_OFF

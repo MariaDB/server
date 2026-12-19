@@ -211,7 +211,7 @@ static char *opt_dir;
  Usual backup outputs backup to stdout, or to a single file.
 
  However, using  --tab and --dir will produce multiple files per table
- (afile with extension ".sql" containing DDL and file with extension ".txt" containing
+ (a file with extension ".sql" containing DDL and file with extension ".txt" containing
  tab-separated data).
 */
 static bool multi_file_output;
@@ -2816,7 +2816,7 @@ err:
 
 static void print_blob_as_hex(FILE *output_file, const char *str, ulong len)
 {
-    /* sakaik got the idea to to provide blob's in hex notation. */
+    /* sakaik got the idea to provide blob's in hex notation. */
     const char *ptr= str, *end= ptr + len;
     for (; ptr < end ; ptr++)
       fprintf(output_file, "%02X", *((uchar *)ptr));
@@ -3878,7 +3878,7 @@ static void add_load_option(DYNAMIC_STRING *str, const char *option,
 /*
   Allow the user to specify field terminator strings like:
   "'", "\", "\\" (escaped backslash), "\t" (tab), "\n" (newline)
-  This is done by doubling ' and add a end -\ if needed to avoid
+  This is done by doubling ' and add an end -\ if needed to avoid
   syntax errors from the SQL parser.
 */
 
@@ -4715,7 +4715,7 @@ static int dump_all_users_roles_and_grants()
      be done because `special_role` isn't active.
 
      We create a new role for importing that becomes the default admin for new
-     roles. This is because without being a admin on new roles we don't
+     roles. This is because without being an admin on new roles we don't
      have the necessary privileges to grant users to a created role or to
      create new admins for the created role.
 
@@ -6610,7 +6610,7 @@ char check_if_ignore_table(const char *table_name, char *table_type)
   {
     /*
       If the table type matches any of these, we do support delayed inserts.
-      Note: we do not want to skip dumping this table if if is not one of
+      Note: we do not want to skip dumping this table if it is not one of
       these types, but we do want to use delayed inserts in the dump if
       the table type is _NOT_ one of these types
     */

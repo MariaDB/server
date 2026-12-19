@@ -25,7 +25,7 @@
 
 
 /*
-  Test my_decimal constuctor and assignement operators
+  Test my_decimal constructor and assignment operators
 */
 static int
 test_copy_and_compare()
