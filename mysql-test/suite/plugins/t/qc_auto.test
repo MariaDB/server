@@ -1,0 +1,130 @@
+--source include/have_query_cache.inc
+--source include/have_debug_sync.inc
+--source include/not_embedded.inc
+--source include/no_protocol.inc
+
+--echo #
+--echo # Queries that another thread is storing
+--echo #
+
+--disable_ps2_protocol
+--disable_cursor_protocol
+--disable_view_protocol
+set @save_query_cache_size= @@global.query_cache_size;
+set @save_query_cache_type= @@global.query_cache_type;
+set global query_cache_size= 1024*1024;
+set global query_cache_type= ON;
+set query_cache_type= ON;
+
+create table t3 (a int) engine=MyISAM;
+insert t3 values (1),(2);
+
+--echo # a query that another thread is storing is neither a hit nor
+--echo # stored, it skips the query cache before the lock and isn't counted
+--echo # in Qcache_not_cached
+connect con1, localhost, root;
+set query_cache_type= ON;
+set debug_sync='wait_in_query_cache_store_query SIGNAL storing WAIT_FOR go';
+send select * from t3;
+connection default;
+set debug_sync='now WAIT_FOR storing';
+let $inserts= query_get_value(show global status like 'Qcache_inserts', Value, 1);
+let $hits= query_get_value(show global status like 'Qcache_hits', Value, 1);
+let $not_cached= query_get_value(show global status like 'Qcache_not_cached', Value, 1);
+select * from t3;
+let $inserts2= query_get_value(show global status like 'Qcache_inserts', Value, 1);
+let $hits2= query_get_value(show global status like 'Qcache_hits', Value, 1);
+let $not_cached2= query_get_value(show global status like 'Qcache_not_cached', Value, 1);
+--disable_query_log
+eval select $inserts2 - $inserts as inserts, $hits2 - $hits as hits,
+  $not_cached2 - $not_cached as not_cached;
+--enable_query_log
+set debug_sync='now SIGNAL go';
+connection con1;
+reap;
+disconnect con1;
+connection default;
+select * from t3;
+let $hits2= query_get_value(show global status like 'Qcache_hits', Value, 1);
+--disable_query_log
+eval select $hits2 - $hits as hits;
+--enable_query_log
+set debug_sync='RESET';
+
+--echo # resizing the query cache removes its queries from the filter,
+--echo # the same query being stored again still skips the query cache
+set global query_cache_size= 2*1024*1024;
+connect con1, localhost, root;
+set query_cache_type= ON;
+set debug_sync='wait_in_query_cache_store_query SIGNAL storing WAIT_FOR go';
+send select * from t3;
+connection default;
+set debug_sync='now WAIT_FOR storing';
+let $inserts= query_get_value(show global status like 'Qcache_inserts', Value, 1);
+let $hits= query_get_value(show global status like 'Qcache_hits', Value, 1);
+let $not_cached= query_get_value(show global status like 'Qcache_not_cached', Value, 1);
+select * from t3;
+let $inserts2= query_get_value(show global status like 'Qcache_inserts', Value, 1);
+let $hits2= query_get_value(show global status like 'Qcache_hits', Value, 1);
+let $not_cached2= query_get_value(show global status like 'Qcache_not_cached', Value, 1);
+--disable_query_log
+eval select $inserts2 - $inserts as inserts, $hits2 - $hits as hits,
+  $not_cached2 - $not_cached as not_cached;
+--enable_query_log
+set debug_sync='now SIGNAL go';
+connection con1;
+reap;
+disconnect con1;
+connection default;
+set debug_sync='RESET';
+
+--echo # the same, when the query was complete in the filter lookup, but
+--echo # was invalidated and is being stored again when the query cache
+--echo # is locked: store_query() isn't called
+connect con1, localhost, root;
+set query_cache_type= ON;
+set debug_sync='query_cache_after_filter_lookup SIGNAL looked WAIT_FOR go1';
+set debug_sync='query_cache_store_query_competitor SIGNAL competitor';
+send select * from t3;
+connection default;
+set debug_sync='now WAIT_FOR looked';
+update t3 set a= a + 1;
+connect con2, localhost, root;
+set query_cache_type= ON;
+set debug_sync='wait_in_query_cache_store_query SIGNAL storing WAIT_FOR go2';
+send select * from t3;
+connection default;
+set debug_sync='now WAIT_FOR storing';
+let $inserts= query_get_value(show global status like 'Qcache_inserts', Value, 1);
+let $hits= query_get_value(show global status like 'Qcache_hits', Value, 1);
+let $not_cached= query_get_value(show global status like 'Qcache_not_cached', Value, 1);
+set debug_sync='now SIGNAL go1';
+connection con1;
+reap;
+connection default;
+let $inserts2= query_get_value(show global status like 'Qcache_inserts', Value, 1);
+let $hits2= query_get_value(show global status like 'Qcache_hits', Value, 1);
+let $not_cached2= query_get_value(show global status like 'Qcache_not_cached', Value, 1);
+--disable_query_log
+eval select $inserts2 - $inserts as inserts, $hits2 - $hits as hits,
+  $not_cached2 - $not_cached as not_cached;
+--enable_query_log
+select @@debug_sync like "%competitor%" as store_query_reached;
+set debug_sync='now SIGNAL go2';
+connection con2;
+reap;
+disconnect con1;
+disconnect con2;
+connection default;
+set debug_sync='RESET';
+
+drop table t3;
+set global query_cache_size= @save_query_cache_size;
+set global query_cache_type= @save_query_cache_type;
+--enable_view_protocol
+--enable_cursor_protocol
+--enable_ps2_protocol
+
+--echo #
+--echo # End of 13.3 tests
+--echo #

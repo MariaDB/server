@@ -1034,6 +1034,7 @@ struct Query_cache_filter_entry
 {
   uint64 hash;
   uint count;                                   // queries with this hash
+  Atomic_relaxed<uint> ready;                   // of them with a result
 };
 
 
@@ -1075,7 +1076,7 @@ bool Query_cache::filter_add(THD *thd, uint64 hash)
     lf_hash_search_unpin(pins);
     return false;
   }
-  Query_cache_filter_entry new_entry= { hash, 1 };
+  Query_cache_filter_entry new_entry= { hash, 1, 0 };
   return lf_hash_insert(&filter, pins, &new_entry);
 }
 
@@ -1086,9 +1087,11 @@ bool Query_cache::filter_add(THD *thd, uint64 hash)
   The callers don't always have a THD at hand, the pins are of
   current_thd. Without them (out of memory, or no THD when the cache is
   destroyed at shutdown) the hash stays in the filter.
+
+  @param ready  filter_ready() was called for this query
 */
 
-void Query_cache::filter_remove(uint64 hash)
+void Query_cache::filter_remove(uint64 hash, bool ready)
 {
   THD *thd= current_thd;
   LF_PINS *pins= thd ? filter_pins(thd) : NULL;
@@ -1099,6 +1102,8 @@ void Query_cache::filter_remove(uint64 hash)
   DBUG_ASSERT(entry);
   if (!entry)
     return;
+  if (ready)
+    entry->ready.fetch_sub(1);
   uint count= --entry->count;
   lf_hash_search_unpin(pins);
   if (!count)
@@ -1107,21 +1112,45 @@ void Query_cache::filter_remove(uint64 hash)
 
 
 /**
-  Check without the query cache lock if a query can be in the cache
-
-  @retval false  the query is not in the cache
-  @retval true   the query may be in the cache
+  Mark that a query added by filter_add() has a complete result,
+  by the same thread
 */
 
-bool Query_cache::filter_may_contain(THD *thd, uint64 hash)
+void Query_cache::filter_ready(THD *thd, uint64 hash)
+{
+  LF_PINS *pins= thd->qc_filter_pins;
+  DBUG_ASSERT(pins);
+  auto entry= static_cast<Query_cache_filter_entry *>
+    (lf_hash_search(&filter, pins, &hash, sizeof(hash)));
+  DBUG_ASSERT(entry);
+  if (!entry)
+    return;
+  entry->ready.fetch_add(1);
+  lf_hash_search_unpin(pins);
+}
+
+
+/**
+  Check without the query cache lock if a query can be in the cache
+
+  @retval FILTER_ABSENT   the query is not in the cache
+  @retval FILTER_PENDING  the query is in the cache, but another thread
+                          is still storing its result
+  @retval FILTER_READY    the query may be in the cache with a result
+*/
+
+Query_cache::filter_state Query_cache::filter_lookup(THD *thd, uint64 hash)
 {
   LF_PINS *pins= filter_pins(thd);
   if (!pins)
-    return true;
-  if (!lf_hash_search(&filter, pins, &hash, sizeof(hash)))
-    return false;
+    return FILTER_READY;
+  auto entry= static_cast<Query_cache_filter_entry *>
+    (lf_hash_search(&filter, pins, &hash, sizeof(hash)));
+  if (!entry)
+    return FILTER_ABSENT;
+  filter_state state= entry->ready ? FILTER_READY : FILTER_PENDING;
   lf_hash_search_unpin(pins);
-  return true;
+  return state;
 }
 
 
@@ -1356,6 +1385,7 @@ void Query_cache::end_of_result(THD *thd)
 
     header->found_rows(limit_found_rows);
     header->set_results_ready(); // signal for plugin
+    filter_ready(thd, query_block_hash(query_block));
     header->result()->type= Query_cache_block::RESULT;
 
     /* Drop the writer. */
@@ -1449,6 +1479,7 @@ size_t Query_cache::resize(size_t query_cache_size_arg)
         query->writer(0);
         refused++;
       }
+      filter_remove(query_block_hash(block), query->is_results_ready());
       query->unlock_n_destroy();
       block= block->next;
     } while (block != queries_blocks);
@@ -1693,7 +1724,7 @@ void Query_cache::store_query(THD *thd, TABLE_LIST *tables_used)
 	  DBUG_PRINT("qcache", ("insertion in query hash"));
 	  header->unlock_n_destroy();
 	  free_memory_block(query_block);
-          filter_remove(query_hash);
+          filter_remove(query_hash, false);
           unlock();
 	  goto end;
 	}
@@ -1704,7 +1735,7 @@ void Query_cache::store_query(THD *thd, TABLE_LIST *tables_used)
 	  my_hash_delete(&queries, (uchar *) query_block);
 	  header->unlock_n_destroy();
 	  free_memory_block(query_block);
-          filter_remove(query_hash);
+          filter_remove(query_hash, false);
           unlock();
 	  goto end;
 	}
@@ -1725,7 +1756,7 @@ void Query_cache::store_query(THD *thd, TABLE_LIST *tables_used)
       {
 	// We have not enough memory to store query => do nothing
 	refused++;
-        filter_remove(query_hash);
+        filter_remove(query_hash, false);
         unlock();
 	DBUG_PRINT("warning", ("Can't allocate query"));
       }
@@ -1735,6 +1766,7 @@ void Query_cache::store_query(THD *thd, TABLE_LIST *tables_used)
       // Another thread is processing the same query => do nothing
       refused++;
       unlock();
+      DEBUG_SYNC(thd, "query_cache_store_query_competitor");
       DBUG_PRINT("qcache", ("Another thread process same query"));
     }
   }
@@ -2110,12 +2142,19 @@ Query_cache::send_result_to_client(THD *thd, char *org_sql, uint query_length)
 	 (uchar*) &flags, QUERY_CACHE_FLAGS_SIZE);
 
   query_hash= query_key_hash((uchar*) sql, tot_length);
-  if (!filter_may_contain(thd, query_hash))
-  {
+  switch (filter_lookup(thd, query_hash)) {
+  case FILTER_PENDING:
+    /* another thread is storing it, store_query() would be refused */
+    thd->query_cache_is_applicable= 0;
+    [[fallthrough]];
+  case FILTER_ABSENT:
     DBUG_PRINT("qcache", ("Not in the query filter"));
     MYSQL_QUERY_CACHE_MISS(thd->query());
     DBUG_RETURN(0);
+  case FILTER_READY:
+    break;
   }
+  DEBUG_SYNC(thd, "query_cache_after_filter_lookup");
 
   /*
     Try to obtain an exclusive lock on the query cache. If the cache is
@@ -2145,11 +2184,18 @@ lookup:
     my_hash_search_using_hash_value(&queries, (my_hash_value_type) query_hash,
                                     (uchar*) sql, tot_length);
   /* Quick abort on unlocked data */
-  if (query_block == 0 ||
-      query_block->query()->result() == 0 ||
+  if (query_block == 0)
+  {
+    DBUG_PRINT("qcache", ("No query in query hash"));
+    goto err_unlock;
+  }
+  if (query_block->query()->result() == 0 ||
       query_block->query()->result()->type != Query_cache_block::RESULT)
   {
-    DBUG_PRINT("qcache", ("No query in query hash or no results"));
+    /* another thread is storing it, store_query() would be refused */
+    DBUG_PRINT("qcache", ("No results"));
+    refused++;
+    thd->query_cache_is_applicable= 0;
     goto err_unlock;
   }
   DBUG_PRINT("qcache", ("Query in query hash %p",query_block));
@@ -2979,7 +3025,8 @@ void Query_cache::free_cache()
       BLOCK_UNLOCK_WR(block);
 
       mysql_rwlock_destroy(&query->lock);
-      filter_remove(query_block_hash(block));
+      filter_remove(query_block_hash(block),
+                    query->is_results_ready());
       block= block->next;
     } while (block != queries_blocks);
   }
@@ -3024,7 +3071,8 @@ void Query_cache::flush_cache()
   while (queries_blocks != 0)
   {
     BLOCK_LOCK_WR(queries_blocks);
-    filter_remove(query_block_hash(queries_blocks));
+    filter_remove(query_block_hash(queries_blocks),
+                  queries_blocks->query()->is_results_ready());
     free_query_internal(queries_blocks);
   }
 }
@@ -3168,7 +3216,8 @@ void Query_cache::free_query(Query_cache_block *query_block)
 		      query_block,
 		      query_block->query()->length() ));
 
-  filter_remove(query_block_hash(query_block));
+  filter_remove(query_block_hash(query_block),
+                query_block->query()->is_results_ready());
   my_hash_delete(&queries,(uchar *) query_block);
   free_query_internal(query_block);
 
