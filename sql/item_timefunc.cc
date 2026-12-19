@@ -784,15 +784,27 @@ static bool get_interval_info(const char *str, size_t length,CHARSET_INFO *cs,
 longlong Item_func_period_add::val_int()
 {
   DBUG_ASSERT(fixed());
-  ulong period=(ulong) args[0]->val_int();
-  int months=(int) args[1]->val_int();
+  const Longlong_hybrid_null period_arg= args[0]->to_longlong_hybrid_null();
+  const Longlong_hybrid_null months_arg= args[1]->to_longlong_hybrid_null();
 
-  if ((null_value=args[0]->null_value || args[1]->null_value) ||
-      period == 0L)
+  if ((null_value= period_arg.is_null() || months_arg.is_null()))
     return 0; /* purecov: inspected */
-  return (longlong)
-    convert_month_to_period((uint) ((int) convert_period_to_month(period)+
-				    months));
+
+  const ulong period= period_arg.to_uint(999913);
+  if (period == 0L)
+    return 0; /* purecov: inspected */
+
+  const ulong months_cur= convert_period_to_month(period);
+  const ulonglong months_abs= months_arg.abs();
+  uint res;
+  if (months_arg.neg())
+    res= months_abs >= months_cur ? 0 : (uint) (months_cur - months_abs);
+  else
+  {
+    const ulonglong max_add= (ulonglong) UINT_MAX32 - months_cur;
+    res= months_abs > max_add ? UINT_MAX32 : (uint) (months_cur + months_abs);
+  }
+  return (longlong) convert_month_to_period(res);
 }
 
 
