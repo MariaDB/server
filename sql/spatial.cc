@@ -1213,8 +1213,7 @@ int Gis_point::spherical_distance_multipoints(Geometry *g, const double r,
                                               double *result, int *err)
 {  
   uint32 num_of_points2;
-    // To find the minimum radius it cannot be greater than Earth radius
-  double res= 6370986.0;
+  double res= DBL_MAX;
   double temp_res= 0.0;
   const uint32 len= 4 + WKB_HEADER_SIZE + POINT_DATA_SIZE + 1;
   char s[len];
@@ -2421,8 +2420,7 @@ int Gis_multi_point::spherical_distance_multipoints(Geometry *g, const double r,
   const uint32 len= 4 + WKB_HEADER_SIZE + POINT_DATA_SIZE + 1;
   // Check how many points are stored in Multipoints
   uint32 num_of_points1, num_of_points2;
-  // To find the minimum radius it cannot be greater than Earth radius
-  double res= 6370986.0;
+  double res= DBL_MAX;
 
   /* From Item_func_sphere_distance::spherical_distance_points,
      we are sure that there will be multiple points and we have to construct
@@ -2452,12 +2450,6 @@ int Gis_multi_point::spherical_distance_multipoints(Geometry *g, const double r,
     temp= Geometry::construct(&buff_temp, s, len);
     if (!temp)
       return 1;
-    // Optimization for single Multipoint
-    if (num_of_points2 == 1)
-    {
-      *result= static_cast<Gis_point *>(temp)->calculate_haversine(g, r, err);
-      return 0;
-    }
     for (uint32 j=1; j<= num_of_points2; j++)
     {
       Geometry_buffer buff_temp2;
