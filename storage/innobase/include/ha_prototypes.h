@@ -1,7 +1,7 @@
 /*****************************************************************************
 
 Copyright (c) 2006, 2016, Oracle and/or its affiliates. All Rights Reserved.
-Copyright (c) 2017, 2022, MariaDB Corporation.
+Copyright (c) 2017, 2026, MariaDB plc.
 
 This program is free software; you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
@@ -72,13 +72,9 @@ Invalidates the MySQL query cache for the table. */
 void
 innobase_invalidate_query_cache(
 /*============================*/
-	trx_t*		trx,		/*!< in: transaction which
+	trx_t*			trx,	/*!< in: transaction which
 					modifies the table */
-	const char*	full_name);	/*!< in: concatenation of
-					database name, path separator,
-					table name, null char NUL;
-					NOTE that in Windows this is
-					always in LOWER CASE! */
+	const dict_table_t*	table);	/*!< in: the table */
 
 /** Quote a standard SQL identifier like tablespace, index or column name.
 @param[in]	file	output stream

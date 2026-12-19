@@ -1,7 +1,7 @@
 /*****************************************************************************
 
 Copyright (c) 1996, 2016, Oracle and/or its affiliates. All Rights Reserved.
-Copyright (c) 2016, 2023, MariaDB Corporation.
+Copyright (c) 2016, 2026, MariaDB plc.
 
 This program is free software; you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
@@ -851,20 +851,6 @@ row_ins_foreign_report_add_err(
 	mysql_mutex_unlock(&dict_foreign_err_mutex);
 }
 
-/*********************************************************************//**
-Invalidate the query cache for the given table. */
-static
-void
-row_ins_invalidate_query_cache(
-/*===========================*/
-	que_thr_t*	thr,		/*!< in: query thread whose run_node
-					is an update node */
-	const char*	name)		/*!< in: table name prefixed with
-					database name and a '/' character */
-{
-	innobase_invalidate_query_cache(thr_get_trx(thr), name);
-}
-
 /** Fill virtual column information in cascade node for the child table.
 @param[out]	cascade		child update node
 @param[in]	rec		clustered rec of child table
@@ -1015,14 +1001,6 @@ row_ins_foreign_check_on_constraint(
 	DBUG_ENTER("row_ins_foreign_check_on_constraint");
 
 	trx = thr_get_trx(thr);
-
-	/* Since we are going to delete or update a row, we have to invalidate
-	the MySQL query cache for table. A deadlock of threads is not possible
-	here because the caller of this function does not hold any latches with
-	the mutex rank above the lock_sys.latch. The query cache mutex
-	has a rank just above the lock_sys.latch. */
-
-	row_ins_invalidate_query_cache(thr, table->name.m_name);
 
 	node = static_cast<upd_node_t*>(thr->run_node);
 
@@ -1346,8 +1324,24 @@ row_ins_foreign_check_on_constraint(
 
 	cascade->state = UPD_NODE_UPDATE_CLUSTERED;
 
-	err = row_update_cascade_for_mysql(thr, cascade,
-					   foreign->foreign_table);
+	{
+		const size_t n_mod_tables = trx->mod_tables.size();
+
+		err = row_update_cascade_for_mysql(thr, cascade,
+						   foreign->foreign_table);
+
+		/* Invalidate the query cache for the table when the
+		transaction modifies it for the first time. The changes
+		aren't visible to others until commit, so later
+		modifications don't need it. A deadlock of threads is not
+		possible here because the caller of this function does not
+		hold any latches with the mutex rank above the
+		lock_sys.latch. The query cache mutex has a rank just above
+		the lock_sys.latch. */
+		if (trx->mod_tables.size() != n_mod_tables) {
+			innobase_invalidate_query_cache(trx, table);
+		}
+	}
 
 	mtr_start(mtr);
 

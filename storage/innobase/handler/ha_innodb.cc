@@ -3,7 +3,7 @@
 Copyright (c) 2000, 2020, Oracle and/or its affiliates. All Rights Reserved.
 Copyright (c) 2009, Percona Inc.
 Copyright (c) 2012, Facebook Inc.
-Copyright (c) 2013, 2023, MariaDB Corporation.
+Copyright (c) 2013, 2026, MariaDB plc.
 
 Portions of this file contain modifications contributed and copyrighted
 by Percona Inc.. Those modifications are
@@ -3428,17 +3428,29 @@ Invalidates the MySQL query cache for the table. */
 void
 innobase_invalidate_query_cache(
 /*============================*/
-	trx_t*		trx,		/*!< in: transaction which
+	trx_t*			trx,	/*!< in: transaction which
 					modifies the table */
-	const char*	full_name)	/*!< in: concatenation of
-					database name, path separator,
-					table name, null char NUL;
-					NOTE that in Windows this is
-					always in LOWER CASE! */
+	const dict_table_t*	table)	/*!< in: the table */
 {
 	/* Note that the query cache mutex is just above the trx_sys.mutex.
 	The caller of this function must not have latches of a lower rank. */
 
+        THD *thd= trx->mysql_thd;
+
+        /* The table is normally open, FK prelocking opens it */
+        for (TABLE *t= thd->open_tables; t; t= t->next)
+        {
+          if (t->file->ht == innodb_hton_ptr &&
+              static_cast<ha_innobase*>(t->file)->dict_table() == table)
+          {
+            const LEX_CSTRING &key= t->s->table_cache_key;
+            /* Argument TRUE below means we are using transactions */
+            query_cache.invalidate(thd, key.str, key.length, TRUE, t->s);
+            return;
+          }
+        }
+
+        const char *full_name= table->name.m_name;
         char    qcache_key_name[2 * (NAME_LEN + 1)];
         char db_name[NAME_CHAR_LEN * MY_CS_MBMAXLEN + 1];
         const char *key_ptr;

@@ -2458,8 +2458,14 @@ void Query_cache::invalidate(THD *thd, TABLE *table)
   DBUG_VOID_RETURN;
 }
 
+/*
+  used for tables changed by InnoDB foreign key cascades
+  (mysql_query_cache_invalidate4()) and for RENAME of a view
+
+  @param share  the share of the table if it is open
+*/
 void Query_cache::invalidate(THD *thd, const char *key, size_t  key_length,
-			     my_bool using_transactions)
+			     my_bool using_transactions, TABLE_SHARE *share)
 {
   DBUG_ENTER("Query_cache::invalidate (key)");
   if (is_disabled())
@@ -2467,9 +2473,12 @@ void Query_cache::invalidate(THD *thd, const char *key, size_t  key_length,
 
   using_transactions= using_transactions && thd->in_multi_stmt_transaction_mode();
   if (using_transactions) // used for innodb => has_transactions() is TRUE
-    thd->add_changed_table(key, key_length);
+  {
+    if (!share || share->qc_needs_invalidation())
+      thd->add_changed_table(key, key_length);
+  }
   else
-    invalidate_table(thd, (uchar*)key, key_length);
+    invalidate_table(thd, (uchar*)key, key_length, share);
 
   DBUG_VOID_RETURN;
 }
