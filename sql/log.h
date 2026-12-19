@@ -422,6 +422,8 @@ private:
 
 class binlog_cache_mngr;
 class binlog_cache_data;
+class MDL_request;
+class MDL_ticket;
 struct rpl_gtid;
 struct wait_for_commit;
 
@@ -487,6 +489,11 @@ class MYSQL_BIN_LOG: public TC_LOG, private MYSQL_LOG
     bool check_purge;
     /* Flag used to optimise around wait_for_prior_commit. */
     bool queued_by_other;
+    /*
+      The thread released its MDL_BACKUP_COMMIT in queue_for_group_commit()
+      and re-acquires it itself, so the leader must not give it a copy.
+    */
+    bool backup_lock_released;
     ulong binlog_id;
     bool ro_1pc;  // passes the binlog_cache_mngr::ro_1pc value to Gtid ctor
   };
@@ -585,7 +592,16 @@ class MYSQL_BIN_LOG: public TC_LOG, private MYSQL_LOG
   int queue_for_group_commit(group_commit_entry *entry);
   bool write_transaction_to_binlog_events(group_commit_entry *entry);
   void trx_group_commit_leader(group_commit_entry *leader);
-  bool trx_group_commit_backup_lock(group_commit_entry *leader);
+  void fail_group_commit_entries(group_commit_entry *list,
+                                 group_commit_entry *leader, int err);
+  static MDL_ticket *group_backup_ticket(group_commit_entry *list,
+                                         group_commit_entry *skip);
+  bool trx_group_commit_backup_lock(group_commit_entry *leader,
+                                    MDL_request *group_lock,
+                                    MDL_request **leader_lock);
+  void group_participants_backup_lock(group_commit_entry *queue,
+                                      group_commit_entry **last,
+                                      MDL_request *leader_lock);
   bool is_xidlist_idle_nolock();
 public:
   /*

@@ -8230,6 +8230,7 @@ MYSQL_BIN_LOG::queue_for_group_commit(group_commit_entry *orig_entry)
   */
   wfc= orig_entry->thd->wait_for_commit_ptr;
   orig_entry->queued_by_other= false;
+  orig_entry->backup_lock_released= false;
   if (wfc && wfc->waitee.load(std::memory_order_acquire))
   {
     wait_for_commit *loc_waitee;
@@ -8261,6 +8262,7 @@ MYSQL_BIN_LOG::queue_for_group_commit(group_commit_entry *orig_entry)
           !backup_lock_released)
       {
         backup_lock_released= 1;
+        orig_entry->backup_lock_released= true;
         thd->mdl_context.release_lock(thd->backup_commit_lock->ticket);
         thd->backup_commit_lock->ticket= 0;
       }
@@ -8694,75 +8696,210 @@ MYSQL_BIN_LOG::write_transaction_to_binlog_events(group_commit_entry *entry)
 }
 
 /*
-  Take MDL_BACKUP_COMMIT for a binlog group commit on behalf of the leader.
+  Fail the group commit entries of the list with err and wake them up.
+  Nothing of them has been binlogged; each one reports the error and rolls
+  back in its own thread. The leader, if in the list, is not woken.
+*/
+void
+MYSQL_BIN_LOG::fail_group_commit_entries(group_commit_entry *list,
+                                         group_commit_entry *leader, int err)
+{
+  while (list)
+  {
+    group_commit_entry *next= list->next;
+    list->error= err;
+    list->thd->waiting_on_group_commit= false;
+    list->thd->wakeup_subsequent_commits(err);
+    if (list != leader)
+    {
+      if (list->queued_by_other)
+        list->thd->wait_for_commit_ptr->wakeup(err);
+      else
+        list->thd->signal_wakeup_ready();
+    }
+    list= next;
+  }
+}
+
+
+/*
+  A granted MDL_BACKUP_COMMIT ticket held by a member of the list other than
+  skip, or NULL. Such a member is parked until the leader wakes it, so the
+  ticket stays valid while the leader copies it. A member that released its
+  lock in queue_for_group_commit() is not used, it re-acquires the lock itself.
+*/
+MDL_ticket *
+MYSQL_BIN_LOG::group_backup_ticket(group_commit_entry *list,
+                                   group_commit_entry *skip)
+{
+  for (; list; list= list->next)
+  {
+    MDL_request *lock= list->thd->backup_commit_lock;
+    if (list != skip && !list->backup_lock_released && lock && lock->ticket)
+      return lock->ticket;
+  }
+  return NULL;
+}
+
+
+/*
+  Make sure the leader of a binlog group commit holds MDL_BACKUP_COMMIT
+  before it takes LOCK_log, when a parallel slave group needs one.
 
   Parallel slave workers do not acquire MDL_BACKUP_COMMIT in ha_commit_trans(),
   they only publish the request as thd->backup_commit_lock (with no ticket).
-  The leader acquires it for the whole group. It is done before LOCK_log:
-  nobody else in the group holds the lock and every member is parked either in
-  wait_for_wakeup_ready() or in the queue, so waiting for a pending BACKUP
-  STAGE BLOCK_COMMIT cannot form a cycle. The lock is released by the
-  leader's ha_commit_trans() as for any other thread.
-  Only a parallel slave leader has anything to do here. Any other leader
-  holds the lock already, it covers the group as it is kept until the leader's
-  ha_commit_trans() returns. So does a parallel slave leader whose transaction
-  did not defer the lock.
+  The leader gets the lock and every such participant gets a copy of it, see
+  group_participants_backup_lock().
 
-  @param leader  the group commit leader
+  A leader that holds the lock already (user threads, XA, one-phase workers)
+  has nothing to do here. A parallel slave leader without the lock first
+  tries to take it without waiting, which normally succeeds. When a pending
+  or granted BACKUP STAGE BLOCK_COMMIT refuses it, the leader copies the
+  ticket of a member that holds the lock: that never waits, while waiting for
+  the lock would wait for BLOCK_COMMIT, which waits for that member, which
+  waits for the leader. Only when no member holds the lock the leader waits
+  for it: then every member is parked holding nothing, so the wait cannot
+  form a cycle.
+
+  A parallel slave leader whose statement is binlogged without the lock (no
+  thd->backup_commit_lock) takes it into group_lock, which the caller releases
+  once the participants have their copies.
+
+  @param leader       the group commit leader
+  @param group_lock   request to use when the leader has none
+  @param leader_lock  [out] the request of the lock that covers the group, or
+                      NULL when the leader does not hold one
 
   @retval false  the group can go on
-  @retval true   the lock could not be taken (killed, lock wait timeout or
-                 deadlock victim). Nothing has been binlogged. Every member of
-                 the group has been failed with the error the leader got (it is
-                 in the diagnostics area of the leader) and woken up; each one
-                 reports it and rolls back in its own thread. The caller must
-                 return at once.
+  @retval true   the lock could not be taken (killed, lock wait timeout,
+                 deadlock victim or out of memory). Nothing has been binlogged.
+                 Every member of the group has been failed with the error the
+                 leader got (it is in the diagnostics area of the leader) and
+                 woken up; each one reports it and rolls back in its own
+                 thread. The caller must return at once.
 */
 inline bool
-MYSQL_BIN_LOG::trx_group_commit_backup_lock(group_commit_entry *leader)
+MYSQL_BIN_LOG::trx_group_commit_backup_lock(group_commit_entry *leader,
+                                            MDL_request *group_lock,
+                                            MDL_request **leader_lock)
 {
-  group_commit_entry *current;
-  MDL_request *lock= leader->thd->backup_commit_lock;
+  THD *thd= leader->thd;
+  MDL_request *lock= thd->backup_commit_lock;
+  MDL_ticket *src;
+  bool failed;
 
-  if (!leader->thd->rgi_slave || !leader->thd->rgi_slave->is_parallel_exec)
+  *leader_lock= lock;
+  if (lock && lock->ticket)
     return false;
-
-  /*
-    XA PREPARE/COMMIT/ROLLBACK take the lock themselves,
-    see trans_xa_get_backup_lock()
-  */
-  DBUG_ASSERT(lock && (!lock->ticket ||
-                       leader->thd->lex->sql_command == SQLCOM_XA_PREPARE ||
-                       leader->thd->lex->sql_command == SQLCOM_XA_COMMIT ||
-                       leader->thd->lex->sql_command == SQLCOM_XA_ROLLBACK));
-  if (lock->ticket)
+  if (!thd->rgi_slave || !thd->rgi_slave->is_parallel_exec)
+  {
+    DBUG_ASSERT(!lock);                         // only workers defer the lock
     return false;
+  }
+  if (!lock)
+  {
+    MDL_REQUEST_INIT(group_lock, MDL_key::BACKUP, "", "", MDL_BACKUP_COMMIT,
+                     MDL_EXPLICIT);
+    *leader_lock= lock= group_lock;
+  }
 
-  if (!leader->thd->mdl_context.acquire_lock(lock,
-                                  leader->thd->variables.lock_wait_timeout))
-    return false;
+  if (!(failed= thd->mdl_context.try_acquire_lock(lock)))
+  {
+    if (lock->ticket)
+      return false;
 
-  int lock_errno= leader->thd->get_stmt_da()->sql_errno();
+    mysql_mutex_lock(&LOCK_prepare_ordered);
+    src= group_backup_ticket(group_commit_queue, leader);
+    mysql_mutex_unlock(&LOCK_prepare_ordered);
+
+    if (src)
+    {
+      lock->ticket= src;                        // the source of the copy
+      if ((failed= thd->mdl_context.clone_ticket(lock)))
+      {
+        lock->ticket= NULL;
+        if (!thd->is_error())
+          my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      }
+    }
+    else
+      failed= thd->mdl_context.acquire_lock(lock,
+                                            thd->variables.lock_wait_timeout);
+    if (!failed)
+      return false;
+  }
+
+  group_commit_entry *list;
   mysql_mutex_lock(&LOCK_prepare_ordered);
-  current= group_commit_queue;
+  list= group_commit_queue;
   group_commit_queue= NULL;
   mysql_mutex_unlock(&LOCK_prepare_ordered);
-  while (current)
-  {
-    group_commit_entry *next= current->next;
-    current->error= lock_errno;
-    current->thd->waiting_on_group_commit= false;
-    current->thd->wakeup_subsequent_commits(lock_errno);
-    if (current != leader)
-    {
-      if (current->queued_by_other)
-        current->thd->wait_for_commit_ptr->wakeup(lock_errno);
-      else
-        current->thd->signal_wakeup_ready();
-    }
-    current= next;
-  }
+  fail_group_commit_entries(list, leader, thd->get_stmt_da()->sql_errno());
+  *leader_lock= NULL;
   return true;
+}
+
+
+/*
+  Give every participant of the binlog group commit that deferred its
+  MDL_BACKUP_COMMIT (parallel slave workers), a copy of the
+  ticket that covers the group.  A copy is granted without the
+  conflict check, so a pending BACKUP STAGE BLOCK_COMMIT cannot block
+  it, and the participant releases it at the end of its own
+  ha_commit_trans(). BACKUP STAGE BLOCK_COMMIT is therefore granted
+  only after every member of the group has completed its commit.
+
+  The copy is made from leader_lock, or, when the leader holds no lock (a user
+  thread whose statement is binlogged without it), from the ticket of another
+  member. A participant that cannot get a copy is never committed without
+  the lock: the group is cut before it, it and every member after it fail
+  (ER_OUT_OF_RESOURCES when out of memory, ER_LOCK_DEADLOCK when there is no
+  ticket to copy, so that a parallel slave retries), and *last is updated.
+
+  Called by the leader with LOCK_log held, before anything is binlogged.
+*/
+void
+MYSQL_BIN_LOG::group_participants_backup_lock(group_commit_entry *queue,
+                                              group_commit_entry **last,
+                                              MDL_request *leader_lock)
+{
+  MDL_ticket *src= leader_lock ? leader_lock->ticket : NULL;
+  group_commit_entry *prev= queue;              // the leader
+
+  for (group_commit_entry *p= queue->next; p; prev= p, p= p->next)
+  {
+    MDL_request *lock= p->thd->backup_commit_lock;
+    int err;
+
+    if (!lock || lock->ticket || p->backup_lock_released)
+      continue;
+    DBUG_ASSERT(p->thd->rgi_slave && p->thd->rgi_slave->is_parallel_exec);
+    /*
+      Only a leader that is not a parallel slave worker can come without a
+      ticket: trx_group_commit_backup_lock() leaves it as it is, e.g. a user
+      thread whose statement is binlogged without the lock. With no member
+      holding one either, the participant would commit unprotected, and
+      waiting for the lock under LOCK_log could deadlock, so it fails with an
+      error the slave retries.
+      TODO: remove this pessimistic, artificial deadlock error with the
+      planned master side fix, which takes MDL_BACKUP_COMMIT at a point
+      after the slave side's wait for the prior commit.
+    */
+    if (!src && !(src= group_backup_ticket(queue, NULL)))
+      err= ER_LOCK_DEADLOCK;
+    else
+    {
+      lock->ticket= src;                        // the source of the copy
+      if (likely(!p->thd->mdl_context.clone_ticket(lock)))
+        continue;
+      lock->ticket= NULL;
+      err= ER_OUT_OF_RESOURCES;
+    }
+    prev->next= NULL;
+    *last= prev;
+    fail_group_commit_entries(p, NULL, err);
+    return;
+  }
 }
 
 /*
@@ -8785,9 +8922,10 @@ MYSQL_BIN_LOG::trx_group_commit_leader(group_commit_entry *leader)
   bool check_purge= false;
   ulong UNINIT_VAR(binlog_id);
   uint64 commit_id;
+  MDL_request group_lock, *leader_lock;
   DBUG_ENTER("MYSQL_BIN_LOG::trx_group_commit_leader");
 
-  if (trx_group_commit_backup_lock(leader))
+  if (trx_group_commit_backup_lock(leader, &group_lock, &leader_lock))
     DBUG_VOID_RETURN;                           // The group has been failed
 
   {
@@ -8834,6 +8972,17 @@ MYSQL_BIN_LOG::trx_group_commit_leader(group_commit_entry *leader)
     DBUG_ASSERT(leader == queue /* the leader should be first in queue */);
 
     /* Now we have in queue the list of transactions to be committed in order. */
+
+    group_participants_backup_lock(queue, &last_in_queue, leader_lock);
+    if (leader_lock == &group_lock && group_lock.ticket)
+    {
+      /*
+        Taken only to give copies to the participants; this leader's own
+        statement is binlogged without MDL_BACKUP_COMMIT.
+      */
+      leader->thd->mdl_context.release_lock(group_lock.ticket);
+      group_lock.ticket= NULL;
+    }
   }
     
   DBUG_ASSERT(is_open());

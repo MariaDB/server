@@ -1818,18 +1818,11 @@ int ha_commit_trans(THD *thd, bool all)
     if (!WSREP(thd))
     {
       /*
-        A parallel slave worker doing two-phase commit that is going to be
-        binlogged does not take MDL_BACKUP_COMMIT here. The binlog group
-        commit leader acquires it for the whole group, after the engine
-        prepare and before it starts to binlog (see
-        MYSQL_BIN_LOG::trx_group_commit_leader()).
-
-        TODO: remove THD::backup_commit_lock related code/logics that the
-        poc commit put to sleep.
-
-        When the binlog does not take part in the transaction (binlog is
-        off, --log-slave-updates=0, events filtered out) there is no group
-        commit and the lock is taken here, before the prepare, as always.
+        A binlogged two-phase transaction of a parallel slave worker only
+        publishes the request here. The binlog group commit leader takes
+        MDL_BACKUP_COMMIT and gives each such member a copy of its ticket,
+        see MYSQL_BIN_LOG::trx_group_commit_backup_lock().
+        Any other transaction takes the lock here, before the prepare.
       */
       if (rw_trans && thd->rgi_slave && thd->rgi_slave->is_parallel_exec &&
           tc_log == &mysql_bin_log && get_binlog_hton(trans->ha_list) &&
@@ -1914,7 +1907,10 @@ int ha_commit_trans(THD *thd, bool all)
 
   if (trans->no_2pc || (rw_ha_count <= 1))
   {
-    /* A deferred MDL_BACKUP_COMMIT request is only for the log_and_order() path. */
+    /*
+      A deferred MDL_BACKUP_COMMIT request is only for the log_and_order()
+      path.
+    */
     DBUG_ASSERT(!thd->backup_commit_lock || thd->backup_commit_lock->ticket);
 #ifdef WITH_WSREP
     /*
