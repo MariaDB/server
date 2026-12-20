@@ -966,6 +966,7 @@ void Query_cache_query::init_n_lock()
   res=0; wri = 0; len = 0; ready= 0; hit_count = 0; exec_time= 0;
   hit_time_sum= 0;
   store_time= 0;
+  sampled= false;
   mysql_rwlock_init(key_rwlock_query_cache_query_lock, &lock);
   lock_writing();
   DBUG_PRINT("qcache", ("inited & locked query for block %p",
@@ -1355,6 +1356,7 @@ void Query_cache::end_of_result(THD *thd)
     exec_time= exec_time > 2 * store_time ? exec_time - 2 * store_time : 0;
   }
   DBUG_EXECUTE_IF("qc_fast", exec_time= 0; store_time= 0;);
+  DBUG_EXECUTE_IF("qc_slow", exec_time= 1000000; store_time= 0;);
   if (try_lock(thd, Query_cache::WAIT))
   {
     if (is_disabled())
@@ -1578,7 +1580,8 @@ void Query_cache::store_query(THD *thd, TABLE_LIST *tables_used)
   DBUG_ASSERT(thd->base_query.is_alloced() ||
               thd->base_query.ptr() == thd->query());
 
-  if ((local_tables= is_cacheable(thd, thd->lex, tables_used)))
+  bool sampled= false;
+  if ((local_tables= is_cacheable(thd, thd->lex, tables_used, &sampled)))
   {
     NET *net= &thd->net;
     Query_cache_query_flags flags;
@@ -1735,6 +1738,7 @@ void Query_cache::store_query(THD *thd, TABLE_LIST *tables_used)
 
 	Query_cache_query *header = query_block->query();
 	header->init_n_lock();
+	header->sampled= sampled;
 	if (my_hash_insert(&queries, (uchar*) query_block))
 	{
 	  refused++;
@@ -3158,7 +3162,7 @@ my_bool Query_cache::free_old_query()
       for (; block_table != block_table_end; block_table++)
       {
         block_table->parent->saved+= saved;
-        block_table->parent->queries++;
+        block_table->parent->queries+= query_block->query()->weight();
       }
       free_query(query_block);
       lowmem_prunes++;
@@ -3185,13 +3189,15 @@ my_bool Query_cache::free_old_query()
   waits for the lock, but without hits there is no C.
 
     saved = Σ(S - C_i) - 3·max(T, C)
+
+  multiplied by the weight of the query.
 */
 
 int64 Query_cache::saved_time(Query_cache_query *query)
 {
   int64 lock_time= MY_MAX((int64) query->store_time, (int64) hit_time);
   return ((int64) (query->hits() * query->exec_time - query->hit_time_sum) -
-          3 * lock_time);
+          3 * lock_time) * query->weight();
 }
 
 
@@ -3730,7 +3736,7 @@ Query_cache::invalidate_query_block_list(Query_cache_block_table *list_root,
     if (query->is_results_ready())
     {
       *saved+= saved_time(query);
-      (*queries)++;
+      *queries+= query->weight();
     }
     free_query(query_block);
   }
@@ -4436,6 +4442,8 @@ void Query_cache::double_linked_list_join(Query_cache_block *head_tail,
   SYNOPSIS
     process_and_count_tables()
     tables_used     table list for processing
+    sampled         set if a table isn't worth caching, but the query
+                    is cached as a sample
 
   RETURN
     0   error
@@ -4443,7 +4451,8 @@ void Query_cache::double_linked_list_join(Query_cache_block *head_tail,
 */
 
 TABLE_COUNTER_TYPE
-Query_cache::process_and_count_tables(THD *thd, TABLE_LIST *tables_used)
+Query_cache::process_and_count_tables(THD *thd, TABLE_LIST *tables_used,
+                                      bool *sampled)
 {
   DBUG_ENTER("process_and_count_tables");
   TABLE_COUNTER_TYPE table_count = 0;
@@ -4521,7 +4530,14 @@ Query_cache::process_and_count_tables(THD *thd, TABLE_LIST *tables_used)
   }
   if (not_worth_caching &&
       !(thd->lex->first_select_lex()->options & OPTION_TO_QUERY_CACHE))
-    DBUG_RETURN(0);
+  {
+    bool sample= my_rnd(&thd->rand) * Query_cache_query::SAMPLE_WEIGHT < 1;
+    DBUG_EXECUTE_IF("qc_sample_always", sample= true;);
+    DBUG_EXECUTE_IF("qc_sample_never", sample= false;);
+    if (!sample)
+      DBUG_RETURN(0);
+    *sampled= true;
+  }
   DBUG_RETURN(table_count);
 }
 
@@ -4545,7 +4561,7 @@ will not be called, so QC can't get results of the query
 
 TABLE_COUNTER_TYPE
 Query_cache::is_cacheable(THD *thd, LEX *lex,
-                          TABLE_LIST *tables_used)
+                          TABLE_LIST *tables_used, bool *sampled)
 {
   TABLE_COUNTER_TYPE table_count;
   DBUG_ENTER("Query_cache::is_cacheable");
@@ -4561,7 +4577,7 @@ Query_cache::is_cacheable(THD *thd, LEX *lex,
                           (long) lex->first_select_lex()->options,
                           (int) thd->variables.query_cache_type));
 
-    if (!(table_count= process_and_count_tables(thd, tables_used)))
+    if (!(table_count= process_and_count_tables(thd, tables_used, sampled)))
       DBUG_RETURN(0);
 
     DBUG_PRINT("qcache", ("select is using %d tables", table_count));

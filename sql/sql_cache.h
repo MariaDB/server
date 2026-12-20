@@ -165,6 +165,13 @@ struct Query_cache_query
   ulonglong exec_time;                  // usec, set when the result is ready
   ulonglong store_time;                 // usec, of store_query()
   Atomic_relaxed<ulonglong> hit_time_sum; // usec, of all hits
+  /*
+    A query of a table that isn't worth caching is cached with the
+    probability 1/SAMPLE_WEIGHT, to see whether it became worth it.
+    Such a sample stands for SAMPLE_WEIGHT queries in the statistics.
+  */
+  static constexpr uint32 SAMPLE_WEIGHT= 64;
+  bool sampled;
 
   Query_cache_query() = default;                      /* Remove gcc warning */
   inline void init_n_lock();
@@ -190,6 +197,7 @@ struct Query_cache_query
   inline bool is_results_ready()           { return ready; }
   inline void increment_hits() { hit_count++; }
   inline ulonglong hits() { return hit_count; }
+  uint32 weight() const { return sampled ? SAMPLE_WEIGHT : 1; }
   void lock_writing();
   void lock_reading();
   bool try_lock_writing();
@@ -474,9 +482,11 @@ protected:
     (query without tables not cached)
   */
   TABLE_COUNTER_TYPE is_cacheable(THD *thd,
-                                  LEX *lex, TABLE_LIST *tables_used);
+                                  LEX *lex, TABLE_LIST *tables_used,
+                                  bool *sampled);
   TABLE_COUNTER_TYPE process_and_count_tables(THD *thd,
-                                              TABLE_LIST *tables_used);
+                                              TABLE_LIST *tables_used,
+                                              bool *sampled);
 
   static my_bool ask_handler_allowance(THD *thd, TABLE_LIST *tables_used);
  public:
