@@ -19,7 +19,7 @@
 */
 
 #include "mariadb.h"
-#include "../mysys/xxhash.h"
+#include <xxhash.h>
 #include "unireg.h"
 
 #include "sql_string.h"

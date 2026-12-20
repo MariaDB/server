@@ -12,7 +12,7 @@
 #define XXH_NO_INLINE_HINTS 1
 #endif // !defined(XXH_NO_INLINE_HINTS)
 #endif // !defined(NDEBUG)
-#include "../mysys/xxhash.h"
+#include <xxhash.h>
 
 static void my_hasher_xxh32_hash_str(my_hasher_st *hasher, const uchar *key, size_t len)
 {
