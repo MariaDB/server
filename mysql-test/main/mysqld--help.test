@@ -48,6 +48,12 @@ perl;
   @env=qw/MYSQLTEST_REAL_VARDIR MYSQLTEST_VARDIR MYSQL_TEST_DIR
           MYSQL_CHARSETSDIR MYSQL_SHAREDIR/;
 
+  # The datadir is the shared install.db, which is not under
+  # MYSQLTEST_REAL_VARDIR of a worker in a parallel run
+  use Cwd 'realpath';
+  ($datadir)= $ENV{MYSQLD_BOOTSTRAP_CMD} =~ /--datadir=(\S+)/;
+  $datadir= realpath($datadir);
+
   $re1=join('|', @skipvars, @plugins);
   $re2=join('|', @plugins);
   $skip=0;
@@ -70,6 +76,7 @@ perl;
     s/\b2146435072\b/9223372036853727232/;
     s/\b392192\b/299008/;
     s/\b4294963200\b/18446744073709547520/;
+    s/\Q$datadir\E/DATADIR/;
     foreach $var (@env) { s/\Q$ENV{$var}\E/$var/ }
     next if /use --skip-(use-)?symbolic-links to disable/; # for valgrind, again
     next if $skip;
