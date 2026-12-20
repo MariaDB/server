@@ -54,11 +54,12 @@ enum Json_index_fields { FIELD_TYP, FIELD_VALUE, FIELD_TREF };
   A row in the primary table may have multiple (or none) counterparts in the
   secondary table.
   For example, if the primary table has
-    json_column='["foo", 123, "$LONG_STRING"]',
+    json_column='["foo", 123, "$LONG_STRING"]'
+
   it will create three rows in the secondary:
-   (JSON_VALUE_STRING, "foo",                          $rowid),
-   (JSON_VALUE_NUMBER, change_double_for_sort(123),    $rowid),
-   (JSON_VALUE_XXH3,   prefix_and_hash('$LONG_STRING', $rowid)
+    (JSON_VALUE_STRING, "foo",                          $rowid),
+    (JSON_VALUE_NUMBER, change_double_for_sort(123),    $rowid),
+    (JSON_VALUE_XXH3,   prefix_and_hash('$LONG_STRING', $rowid)
 */
 
 class json_index : public hlindex
