@@ -47,6 +47,7 @@ void wsrep_free_status_vars();
 
 extern bool wsrep_causal_reads_update        UPDATE_ARGS;
 extern bool wsrep_on_check                   CHECK_ARGS;
+extern bool wsrep_OSU_method_check          CHECK_ARGS;
 extern bool wsrep_on_update                  UPDATE_ARGS;
 extern bool wsrep_sync_wait_update           UPDATE_ARGS;
 extern bool wsrep_start_position_check       CHECK_ARGS;

@@ -176,6 +176,24 @@ bool wsrep_on_update (sys_var *self, THD* thd, enum_var_type var_type)
   return false;
 }
 
+/*
+  RSU runs the DDL with wsrep_on=OFF, so it is not replicated, and it desyncs
+  and pauses the node for the duration of the statement. This is what
+  wsrep_on=OFF permits, so it needs the same privilege (MDEV-43216). Switching
+  back to TOI is harmless and stays unrestricted, as does the global value,
+  which only a privileged user can change anyway.
+*/
+bool wsrep_OSU_method_check(sys_var *self, THD *thd, set_var *var)
+{
+  /* var->value is NULL for SET ... = DEFAULT, which only restores the
+     global value that a privileged user has set. */
+  if (var->type != OPT_GLOBAL && var->value &&
+      var->save_result.ulonglong_value == WSREP_OSU_RSU)
+    return check_has_super(self, thd, var);
+
+  return false;
+}
+
 bool wsrep_on_check(sys_var *self, THD* thd, set_var* var)
 {
   bool new_wsrep_on= (bool)var->save_result.ulonglong_value;
