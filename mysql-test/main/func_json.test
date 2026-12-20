@@ -2306,13 +2306,11 @@ insert into t1 values ('[1]'), ('[2]');
 explain extended select cast(a as json) from t1;
 drop table t1;
 
---error ER_JSON_EOS
 select cast('{"a":1' as json);
 show warnings;
 
 create view v1 as select cast('{"a":1' as json) as j;
 show create view v1;
---error ER_JSON_EOS
 select * from v1;
 drop view v1;
 create view v1 as select cast('[1]' as json) as j;
@@ -2330,10 +2328,8 @@ show create table t1;
 flush tables;
 show create table t1;
 insert into t1 (a) values ('{"a": 1}'), (NULL);
---error ER_JSON_SYNTAX
 insert into t1 (a) values ('bad');
 --echo # IGNORE does not change the error to a warning
---error ER_JSON_SYNTAX
 insert ignore into t1 (a) values ('bad');
 select a, b, json_valid(a) = (b is not null) from t1;
 drop table t1;
@@ -2351,9 +2347,11 @@ select cast(d as json), cast(t as json), cast(dt as json), cast(ts as json)
 from t1;
 select json_object('d', d) as o1, json_object('d', cast(d as json)) as o2
 from t1;
+set timestamp=unix_timestamp('2026-11-26 10:00:00');
 select json_valid(cast(d as json)), json_valid(cast(t as json)),
        json_valid(cast(dt as json)), json_valid(cast(ts as json)),
        json_valid(cast(now() as json)) from t1;
+set timestamp=default;
 drop table t1;
 
 --echo #

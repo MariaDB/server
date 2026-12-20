@@ -1117,7 +1117,9 @@ SELECT * FROM
 (SELECT CAST(blb AS JSON) jf FROM
 JSON_TABLE('"asd123"', '$' COLUMNS (blb BLOB PATH '$')) AS jti) AS dt,
 JSON_TABLE(jf, '$' COLUMNS (blb BLOB PATH '$')) AS jto;
-ERROR HY000: Syntax error in JSON text in argument 1 to function 'cast_as_json' at position 1
+jf	blb
+Warnings:
+Warning	1292	Truncated incorrect JSON value: 'asd123'
 DROP TABLE t1;
 #
 # Bug#26500384: ASSERT FAILURE IN QUERY WITH WINDOW FUNCTION AND

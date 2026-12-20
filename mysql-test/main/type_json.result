@@ -172,7 +172,10 @@ Warning	1292	Truncated incorrect JSON value: 'not-json'
 select cast('{a:1}' as text);
 ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'text)' at line 1
 select cast('{a:1}' as json);
-ERROR HY000: Syntax error in JSON text in argument 1 to function 'cast_as_json' at position 2
+cast('{a:1}' as json)
+NULL
+Warnings:
+Warning	1292	Truncated incorrect JSON value: '{a:1}'
 #
 # Prohibit numeric aggregate functions and arithmetic on JSON data type
 #

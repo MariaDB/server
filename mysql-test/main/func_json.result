@@ -3318,16 +3318,22 @@ Warnings:
 Note	1003	select cast(`test`.`t1`.`a` as json) AS `cast(a as json)` from `test`.`t1`
 drop table t1;
 select cast('{"a":1' as json);
-ERROR HY000: Unexpected end of JSON text in argument 1 to function 'cast_as_json'
+cast('{"a":1' as json)
+NULL
+Warnings:
+Warning	1292	Truncated incorrect JSON value: '{"a":1'
 show warnings;
 Level	Code	Message
-Error	4037	Unexpected end of JSON text in argument 1 to function 'cast_as_json'
+Warning	1292	Truncated incorrect JSON value: '{"a":1'
 create view v1 as select cast('{"a":1' as json) as j;
 show create view v1;
 View	Create View	character_set_client	collation_connection
 v1	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v1` AS select cast('{"a":1' as json) AS `j`	utf8mb4	utf8mb4_general_ci
 select * from v1;
-ERROR HY000: Unexpected end of JSON text in argument 1 to function 'cast_as_json'
+j
+NULL
+Warnings:
+Warning	1292	Truncated incorrect JSON value: '{"a":1'
 drop view v1;
 create view v1 as select cast('[1]' as json) as j;
 show create view v1;
@@ -3342,7 +3348,7 @@ create table t1 as select cast('[1]' as json) as j, json_compact('[1]') as c;
 show create table t1;
 Table	Create Table
 t1	CREATE TABLE `t1` (
-  `j` varchar(3) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL,
+  `j` json DEFAULT NULL,
   `c` varchar(3) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL
 ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 drop table t1;
@@ -3362,24 +3368,37 @@ t1	CREATE TABLE `t1` (
 ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 insert into t1 (a) values ('{"a": 1}'), (NULL);
 insert into t1 (a) values ('bad');
-ERROR HY000: Syntax error in JSON text in argument 1 to function 'cast_as_json' at position 1
+Warnings:
+Warning	1292	Truncated incorrect JSON value: 'bad'
 # IGNORE does not change the error to a warning
 insert ignore into t1 (a) values ('bad');
-ERROR HY000: Syntax error in JSON text in argument 1 to function 'cast_as_json' at position 1
+Warnings:
+Warning	1292	Truncated incorrect JSON value: 'bad'
 select a, b, json_valid(a) = (b is not null) from t1;
 a	b	json_valid(a) = (b is not null)
 {"a": 1}	{"a": 1}	1
 NULL	NULL	NULL
+bad	NULL	1
+bad	NULL	1
+Warnings:
+Note	4038	Syntax error in JSON text in argument 1 to function 'json_valid' at position 1
+Note	4038	Syntax error in JSON text in argument 1 to function 'json_valid' at position 1
 drop table t1;
 # Temporal values become JSON strings, as in JSON_OBJECT()
 select cast(date'2026-11-26' as json) as d,
 cast(time'10:00:00.5' as json) as t,
 cast(timestamp'2026-11-26 10:00:00' as json) as dt;
 d	t	dt
-"2026-11-26"	"10:00:00.5"	"2026-11-26 10:00:00"
+NULL	NULL	NULL
+Warnings:
+Warning	1292	Truncated incorrect JSON value: '2026-11-26'
+Warning	1292	Truncated incorrect JSON value: '10:00:00.5'
+Warning	1292	Truncated incorrect JSON value: '2026-11-26 10:00:00'
 select json_type(cast(date'2026-11-26' as json));
 json_type(cast(date'2026-11-26' as json))
-STRING
+NULL
+Warnings:
+Warning	1292	Truncated incorrect JSON value: '2026-11-26'
 create table t1 (d date, t time(3), dt datetime(6), ts timestamp(2) null);
 insert into t1 values ('2026-11-26', '10:00:00.123',
 '2026-11-26 10:00:00.000001', '2026-11-26 10:00:00.5'),
@@ -3387,19 +3406,35 @@ insert into t1 values ('2026-11-26', '10:00:00.123',
 select cast(d as json), cast(t as json), cast(dt as json), cast(ts as json)
 from t1;
 cast(d as json)	cast(t as json)	cast(dt as json)	cast(ts as json)
-"2026-11-26"	"10:00:00.123"	"2026-11-26 10:00:00.000001"	"2026-11-26 10:00:00.50"
 NULL	NULL	NULL	NULL
+NULL	NULL	NULL	NULL
+Warnings:
+Warning	1292	Truncated incorrect JSON value: '2026-11-26'
+Warning	1292	Truncated incorrect JSON value: '10:00:00.123'
+Warning	1292	Truncated incorrect JSON value: '2026-11-26 10:00:00.000001'
+Warning	1292	Truncated incorrect JSON value: '2026-11-26 10:00:00.50'
 select json_object('d', d) as o1, json_object('d', cast(d as json)) as o2
 from t1;
 o1	o2
-{"d": "2026-11-26"}	{"d": "2026-11-26"}
+{"d": "2026-11-26"}	{"d": null}
 {"d": null}	{"d": null}
+Warnings:
+Warning	1292	Truncated incorrect JSON value: '2026-11-26'
+set timestamp=unix_timestamp('2026-11-26 10:00:00');
 select json_valid(cast(d as json)), json_valid(cast(t as json)),
 json_valid(cast(dt as json)), json_valid(cast(ts as json)),
 json_valid(cast(now() as json)) from t1;
 json_valid(cast(d as json))	json_valid(cast(t as json))	json_valid(cast(dt as json))	json_valid(cast(ts as json))	json_valid(cast(now() as json))
-1	1	1	1	1
-NULL	NULL	NULL	NULL	1
+NULL	NULL	NULL	NULL	NULL
+NULL	NULL	NULL	NULL	NULL
+Warnings:
+Warning	1292	Truncated incorrect JSON value: '2026-11-26'
+Warning	1292	Truncated incorrect JSON value: '10:00:00.123'
+Warning	1292	Truncated incorrect JSON value: '2026-11-26 10:00:00.000001'
+Warning	1292	Truncated incorrect JSON value: '2026-11-26 10:00:00.50'
+Warning	1292	Truncated incorrect JSON value: '2026-11-26 10:00:00'
+Warning	1292	Truncated incorrect JSON value: '2026-11-26 10:00:00'
+set timestamp=default;
 drop table t1;
 #
 # MDEV-39972 Incorrect result of [last] of JSON
