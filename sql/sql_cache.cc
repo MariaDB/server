@@ -4642,6 +4642,11 @@ my_bool Query_cache::join_results(size_t join_limit)
 }
 
 
+/**
+  The table key of a table file path, the file names are decoded like
+  the names in TABLE_SHARE::table_cache_key
+*/
+
 uint Query_cache::filename_2_table_key (char *key, const char *path,
 					uint32 *db_length)
 {
@@ -4656,12 +4661,13 @@ uint Query_cache::filename_2_table_key (char *key, const char *path,
   filename=  tablename + dirname_length(tablename + 2) + 2;
   /* Find start of databasename */
   for (dbname= filename - 2 ; dbname[-1] != FN_LIBCHAR ; dbname--) ;
-  *db_length= (uint32)(filename - dbname) - 1;
-  DBUG_PRINT("qcache", ("table '%-.*s.%s'", *db_length, dbname, filename));
+  filename[-1]= 0;
+  DBUG_PRINT("qcache", ("table '%s.%s'", dbname, filename));
 
-  DBUG_RETURN((uint) (strmake(strmake(key, dbname,
-                                      MY_MIN(*db_length, NAME_LEN)) + 1,
-                              filename, NAME_LEN) - key) + 1);
+  *db_length= (uint32) filename_to_tablename(dbname, key, NAME_LEN + 1, true);
+  size_t table_length= filename_to_tablename(filename, key + *db_length + 1,
+                                             NAME_LEN + 1, true);
+  DBUG_RETURN((uint) (*db_length + 1 + table_length + 1));
 }
 
 /****************************************************************************
