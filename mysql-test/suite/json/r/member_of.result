@@ -279,7 +279,7 @@ DROP FUNCTION f;
 CREATE FUNCTION j_row_result() RETURNS JSON RETURN JSON_OBJECT('value', 2, 'key', 'golden');
 SELECT j_row_result() MEMBER OF ('[{"key": "golden", "value": 2E0}]');
 j_row_result() MEMBER OF ('[{"key": "golden", "value": 2E0}]')
-0
+1
 DROP FUNCTION j_row_result;
 #
 # 20. TIME_RESULT tests
