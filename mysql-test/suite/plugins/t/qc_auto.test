@@ -10,9 +10,11 @@ if (`select count(*) = 0 from information_schema.plugins where plugin_name = 'qu
 }
 
 --echo #
---echo # The automatic per-table caching decision. qc_fast sets the
---echo # execution time of a stored query to 0, so that its caching
---echo # saves nothing.
+--echo # The automatic per-table caching decision. qc_fast and qc_slow
+--echo # fix the execution time of a stored query (0 or 1s), so that its
+--echo # caching saves nothing or a lot, qc_sample_always and
+--echo # qc_sample_never replace the random sampling of tables that
+--echo # aren't worth caching.
 --echo #
 
 --disable_ps2_protocol
@@ -34,7 +36,7 @@ insert t3 values (1),(2);
 
 --echo # a table is cached for its first 10 queries, then not, if
 --echo # caching saves nothing
-set debug_dbug='+d,qc_fast';
+set debug_dbug='+d,qc_fast,qc_sample_never';
 --disable_query_log
 --disable_result_log
 let $i= 10;
@@ -82,7 +84,23 @@ update t2 set a= a + 1;
 select * from t2 where a > 100;
 select statement_text from information_schema.query_cache_info;
 
+--echo # a sample that saved time turns the table on again
+set debug_dbug='-d,qc_fast,qc_sample_never';
+set debug_dbug='+d,qc_slow,qc_sample_always';
+select a from t1 where a > 100;
+select a from t1 where a > 100;
+select statement_text from information_schema.query_cache_info;
+update t1 set a= a + 1;
+set debug_dbug='-d,qc_sample_always';
+set debug_dbug='+d,qc_sample_never';
+select a from t1 where a > 100;
+select a from t1 where a > 100;
+select statement_text from information_schema.query_cache_info;
+update t1 set a= a + 1;
+
 --echo # the statistics live in the table share, a new share starts anew
+set debug_dbug='-d,qc_slow';
+set debug_dbug='+d,qc_fast';
 select * from t2 where a > 100;
 select statement_text from information_schema.query_cache_info;
 flush tables;

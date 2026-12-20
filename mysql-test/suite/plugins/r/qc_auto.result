@@ -1,7 +1,9 @@
 #
-# The automatic per-table caching decision. qc_fast sets the
-# execution time of a stored query to 0, so that its caching
-# saves nothing.
+# The automatic per-table caching decision. qc_fast and qc_slow
+# fix the execution time of a stored query (0 or 1s), so that its
+# caching saves nothing or a lot, qc_sample_always and
+# qc_sample_never replace the random sampling of tables that
+# aren't worth caching.
 #
 set @save_query_cache_size= @@global.query_cache_size;
 set @save_query_cache_type= @@global.query_cache_type;
@@ -17,7 +19,7 @@ insert t2 values (1),(2);
 insert t3 values (1),(2);
 # a table is cached for its first 10 queries, then not, if
 # caching saves nothing
-set debug_dbug='+d,qc_fast';
+set debug_dbug='+d,qc_fast,qc_sample_never';
 select a from t1 where a > 100;
 a
 select statement_text from information_schema.query_cache_info;
@@ -54,7 +56,30 @@ select * from t2 where a > 100;
 a
 select statement_text from information_schema.query_cache_info;
 statement_text
+# a sample that saved time turns the table on again
+set debug_dbug='-d,qc_fast,qc_sample_never';
+set debug_dbug='+d,qc_slow,qc_sample_always';
+select a from t1 where a > 100;
+a
+select a from t1 where a > 100;
+a
+select statement_text from information_schema.query_cache_info;
+statement_text
+select a from t1 where a > 100
+update t1 set a= a + 1;
+set debug_dbug='-d,qc_sample_always';
+set debug_dbug='+d,qc_sample_never';
+select a from t1 where a > 100;
+a
+select a from t1 where a > 100;
+a
+select statement_text from information_schema.query_cache_info;
+statement_text
+select a from t1 where a > 100
+update t1 set a= a + 1;
 # the statistics live in the table share, a new share starts anew
+set debug_dbug='-d,qc_slow';
+set debug_dbug='+d,qc_fast';
 select * from t2 where a > 100;
 a
 select statement_text from information_schema.query_cache_info;
