@@ -64,6 +64,7 @@ extra/jemalloc/build/
 extra/jemalloc/tmp/
 extra/generate_option_list
 extra/mariabackup/mariabackup
+extra/mariabackup/mariadb-backup-pipe
 extra/mariabackup/mbstream
 extra/mariadb-migrate-config-file
 extra/mariadbd_options.h
