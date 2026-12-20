@@ -630,103 +630,23 @@ bool Item_func_json_valid::fix_length_and_dec(THD *thd)
   return FALSE;
 }
 
-/*
-  Check if a string is valid JSON. Shared by JSON_VALID() and
-  CAST(expr AS JSON).
-  A non valid JSON string is reported with the given level:
-  JSON_VALID() gives a note, CAST() gives an error.
-*/
-
-static bool
-check_json_valid(json_engine_t *je, const String *js, const char *func_name,
-                 Sql_condition::enum_warning_level level)
-{
-  THD *thd= current_thd;
-
-  JSON_DO_PAUSE_EXECUTION(thd, 0.0002);
-  je->killed_ptr= (uint32_t *) &thd->killed;
-
-  if (json_valid(js->ptr(), js->length(), js->charset(), je))
-    return true;
-  report_json_error_ex(js->ptr(), je, func_name, 0, level);
-  return false;
-}
-
-
 bool Item_func_json_valid::val_bool()
 {
   String *js= args[0]->val_json(&tmp_value);
+  THD *thd;
 
   if ((null_value= args[0]->null_value))
     return 0;
+
+  thd= current_thd;
+  JSON_DO_PAUSE_EXECUTION(thd, 0.0002);
+  je.killed_ptr= (uint32_t *) &thd->killed;
+
+  if (json_valid(js->ptr(), js->length(), js->charset(), &je))
+    return true;
   /* Sql_condition::WARN_LEVEL_WARN becomes an error in check constraints */
-  return check_json_valid(&je, js, func_name(),
-                          Sql_condition::WARN_LEVEL_NOTE);
-}
-
-
-bool Item_func_json_typecast::fix_length_and_dec(THD *thd)
-{
-  mem_root_dynamic_array_init(thd->mem_root, PSI_INSTRUMENT_MEM,
-                              &je.stack, sizeof(int), NULL,
-                              JSON_DEPTH_DEFAULT, JSON_DEPTH_INC, MYF(0));
-  collation.set(args[0]->collation);
-  max_length= args[0]->max_length;
-  /*
-    A temporal value is not valid JSON as such. Convert it to a JSON
-    string, like MySQL does and like JSON_OBJECT() and JSON_ARRAY() do.
-  */
-  if ((quote_value= args[0]->cmp_type() == TIME_RESULT))
-    max_length+= 2;
-  set_maybe_null();
-  return FALSE;
-}
-
-
-String *Item_func_json_typecast::val_str(String *str)
-{
-  String *js;
-
-  if (quote_value)
-  {
-    /*
-      Temporal values are returned as quoted string. This matches
-      MySQL 8.0 behavior
-    */
-    String *res= args[0]->val_str(&tmp_value);
-
-    if ((null_value= args[0]->null_value))
-      return 0;
-    /* A temporal string has no characters that need escaping */
-    str->set_charset(collation.collation);
-    str->length(0);
-    if (str->reserve(res->length() + 2))
-    {
-      null_value= 1;
-      return 0;
-    }
-    str->q_append('"');
-    str->q_append(res->ptr(), res->length());
-    str->q_append('"');
-    return str;
-  }
-
-  js= args[0]->val_json(str);
-
-  if ((null_value= args[0]->null_value))
-    return 0;
-  if (check_json_valid(&je, js, func_name(), Sql_condition::WARN_LEVEL_ERROR))
-    return js;
-  null_value= 1;
-  return 0;
-}
-
-
-void Item_func_json_typecast::print(String *str, enum_query_type query_type)
-{
-  str->append(STRING_WITH_LEN("cast("));
-  args[0]->print(str, query_type);
-  str->append(STRING_WITH_LEN(" as json)"));
+  report_json_error_ex(js->ptr(), &je, func_name(), 0, Sql_condition::WARN_LEVEL_NOTE);
+  return false;
 }
 
 

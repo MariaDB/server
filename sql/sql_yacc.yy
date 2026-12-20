@@ -12382,7 +12382,6 @@ cast_type:
           }
         | cast_type_numeric  { $$= $1; }
         | cast_type_temporal { $$= $1; }
-        | JSON_SYM { $$.set(&type_handler_long_blob_json); }
         | udt_name opt_binary
           {
             if (Lex->set_cast_type_udt(&$$, $1, $2))

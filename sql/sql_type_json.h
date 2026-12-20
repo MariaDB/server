@@ -139,13 +139,7 @@ class Type_handler_medium_blob_json:
 class Type_handler_long_blob_json:
   public Type_handler_general_purpose_string_to_json<Type_handler_long_blob,
                                                      type_handler_long_blob>
-{
-public:
-  /* CAST(expr AS JSON) */
-  Item *create_typecast_item(THD *thd, Item *item,
-                             const Type_cast_attributes &attr)
-                             const override;
-};
+{ };
 
 
 
