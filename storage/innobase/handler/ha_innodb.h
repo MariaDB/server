@@ -111,6 +111,9 @@ public:
 	int update_row(const uchar * old_data, const uchar * new_data) override;
 
 	int delete_row(const uchar * buf) override;
+private:
+	int process_fk_cascades(dberr_t error);
+public:
 
 	bool was_semi_consistent_read() override;
 

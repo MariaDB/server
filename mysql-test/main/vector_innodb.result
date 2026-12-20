@@ -387,4 +387,210 @@ ERROR 42S02: Table 'test.t1' doesn't exist in engine
 DROP TABLE t2,t1;
 Warnings:
 Warning	1932	Table 'test.t1' doesn't exist in engine
+#
+# MDEV-43792 Rows deleted by ON DELETE CASCADE break the VECTOR INDEX
+#
+CREATE TABLE parent (id INT UNSIGNED PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE child_cos (
+id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+parent_id INT UNSIGNED NOT NULL,
+v VECTOR(4) NOT NULL,
+VECTOR INDEX vi (v) M=8 DISTANCE=cosine,
+FOREIGN KEY (parent_id) REFERENCES parent (id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+CREATE TABLE child_euc (
+parent_id INT UNSIGNED NOT NULL,
+v VECTOR(4) NOT NULL,
+VECTOR INDEX vi (v) M=8 DISTANCE=euclidean,
+FOREIGN KEY (parent_id) REFERENCES parent (id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+INSERT INTO parent VALUES (1);
+INSERT INTO child_cos (parent_id, v) VALUES (1, VEC_FromText('[1, 0.1, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (1, VEC_FromText('[1, 0.1, 0, 0]'));
+INSERT INTO parent VALUES (2);
+INSERT INTO child_cos (parent_id, v) VALUES (2, VEC_FromText('[1, 0.2, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (2, VEC_FromText('[1, 0.2, 0, 0]'));
+INSERT INTO parent VALUES (3);
+INSERT INTO child_cos (parent_id, v) VALUES (3, VEC_FromText('[1, 0.3, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (3, VEC_FromText('[1, 0.3, 0, 0]'));
+INSERT INTO parent VALUES (4);
+INSERT INTO child_cos (parent_id, v) VALUES (4, VEC_FromText('[1, 0.4, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (4, VEC_FromText('[1, 0.4, 0, 0]'));
+INSERT INTO parent VALUES (5);
+INSERT INTO child_cos (parent_id, v) VALUES (5, VEC_FromText('[1, 0.5, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (5, VEC_FromText('[1, 0.5, 0, 0]'));
+INSERT INTO parent VALUES (6);
+INSERT INTO child_cos (parent_id, v) VALUES (6, VEC_FromText('[1, 0.6, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (6, VEC_FromText('[1, 0.6, 0, 0]'));
+INSERT INTO parent VALUES (7);
+INSERT INTO child_cos (parent_id, v) VALUES (7, VEC_FromText('[1, 0.7, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (7, VEC_FromText('[1, 0.7, 0, 0]'));
+INSERT INTO parent VALUES (8);
+INSERT INTO child_cos (parent_id, v) VALUES (8, VEC_FromText('[1, 0.8, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (8, VEC_FromText('[1, 0.8, 0, 0]'));
+INSERT INTO parent VALUES (9);
+INSERT INTO child_cos (parent_id, v) VALUES (9, VEC_FromText('[1, 0.9, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (9, VEC_FromText('[1, 0.9, 0, 0]'));
+INSERT INTO parent VALUES (10);
+INSERT INTO child_cos (parent_id, v) VALUES (10, VEC_FromText('[1, 1.0, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (10, VEC_FromText('[1, 1.0, 0, 0]'));
+INSERT INTO parent VALUES (11);
+INSERT INTO child_cos (parent_id, v) VALUES (11, VEC_FromText('[1, 1.1, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (11, VEC_FromText('[1, 1.1, 0, 0]'));
+INSERT INTO parent VALUES (12);
+INSERT INTO child_cos (parent_id, v) VALUES (12, VEC_FromText('[1, 1.2, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (12, VEC_FromText('[1, 1.2, 0, 0]'));
+INSERT INTO parent VALUES (13);
+INSERT INTO child_cos (parent_id, v) VALUES (13, VEC_FromText('[1, 1.3, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (13, VEC_FromText('[1, 1.3, 0, 0]'));
+INSERT INTO parent VALUES (14);
+INSERT INTO child_cos (parent_id, v) VALUES (14, VEC_FromText('[1, 1.4, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (14, VEC_FromText('[1, 1.4, 0, 0]'));
+INSERT INTO parent VALUES (15);
+INSERT INTO child_cos (parent_id, v) VALUES (15, VEC_FromText('[1, 1.5, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (15, VEC_FromText('[1, 1.5, 0, 0]'));
+INSERT INTO parent VALUES (16);
+INSERT INTO child_cos (parent_id, v) VALUES (16, VEC_FromText('[1, 1.6, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (16, VEC_FromText('[1, 1.6, 0, 0]'));
+INSERT INTO parent VALUES (17);
+INSERT INTO child_cos (parent_id, v) VALUES (17, VEC_FromText('[1, 1.7, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (17, VEC_FromText('[1, 1.7, 0, 0]'));
+INSERT INTO parent VALUES (18);
+INSERT INTO child_cos (parent_id, v) VALUES (18, VEC_FromText('[1, 1.8, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (18, VEC_FromText('[1, 1.8, 0, 0]'));
+INSERT INTO parent VALUES (19);
+INSERT INTO child_cos (parent_id, v) VALUES (19, VEC_FromText('[1, 1.9, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (19, VEC_FromText('[1, 1.9, 0, 0]'));
+INSERT INTO parent VALUES (20);
+INSERT INTO child_cos (parent_id, v) VALUES (20, VEC_FromText('[1, 2.0, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (20, VEC_FromText('[1, 2.0, 0, 0]'));
+INSERT INTO parent VALUES (21);
+INSERT INTO child_cos (parent_id, v) VALUES (21, VEC_FromText('[1, 2.1, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (21, VEC_FromText('[1, 2.1, 0, 0]'));
+INSERT INTO parent VALUES (22);
+INSERT INTO child_cos (parent_id, v) VALUES (22, VEC_FromText('[1, 2.2, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (22, VEC_FromText('[1, 2.2, 0, 0]'));
+INSERT INTO parent VALUES (23);
+INSERT INTO child_cos (parent_id, v) VALUES (23, VEC_FromText('[1, 2.3, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (23, VEC_FromText('[1, 2.3, 0, 0]'));
+INSERT INTO parent VALUES (24);
+INSERT INTO child_cos (parent_id, v) VALUES (24, VEC_FromText('[1, 2.4, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (24, VEC_FromText('[1, 2.4, 0, 0]'));
+INSERT INTO parent VALUES (25);
+INSERT INTO child_cos (parent_id, v) VALUES (25, VEC_FromText('[1, 2.5, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (25, VEC_FromText('[1, 2.5, 0, 0]'));
+INSERT INTO parent VALUES (26);
+INSERT INTO child_cos (parent_id, v) VALUES (26, VEC_FromText('[1, 2.6, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (26, VEC_FromText('[1, 2.6, 0, 0]'));
+INSERT INTO parent VALUES (27);
+INSERT INTO child_cos (parent_id, v) VALUES (27, VEC_FromText('[1, 2.7, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (27, VEC_FromText('[1, 2.7, 0, 0]'));
+INSERT INTO parent VALUES (28);
+INSERT INTO child_cos (parent_id, v) VALUES (28, VEC_FromText('[1, 2.8, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (28, VEC_FromText('[1, 2.8, 0, 0]'));
+INSERT INTO parent VALUES (29);
+INSERT INTO child_cos (parent_id, v) VALUES (29, VEC_FromText('[1, 2.9, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (29, VEC_FromText('[1, 2.9, 0, 0]'));
+INSERT INTO parent VALUES (30);
+INSERT INTO child_cos (parent_id, v) VALUES (30, VEC_FromText('[1, 3.0, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (30, VEC_FromText('[1, 3.0, 0, 0]'));
+INSERT INTO parent VALUES (31);
+INSERT INTO child_cos (parent_id, v) VALUES (31, VEC_FromText('[1, 3.1, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (31, VEC_FromText('[1, 3.1, 0, 0]'));
+INSERT INTO parent VALUES (32);
+INSERT INTO child_cos (parent_id, v) VALUES (32, VEC_FromText('[1, 3.2, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (32, VEC_FromText('[1, 3.2, 0, 0]'));
+INSERT INTO parent VALUES (33);
+INSERT INTO child_cos (parent_id, v) VALUES (33, VEC_FromText('[1, 3.3, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (33, VEC_FromText('[1, 3.3, 0, 0]'));
+INSERT INTO parent VALUES (34);
+INSERT INTO child_cos (parent_id, v) VALUES (34, VEC_FromText('[1, 3.4, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (34, VEC_FromText('[1, 3.4, 0, 0]'));
+INSERT INTO parent VALUES (35);
+INSERT INTO child_cos (parent_id, v) VALUES (35, VEC_FromText('[1, 3.5, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (35, VEC_FromText('[1, 3.5, 0, 0]'));
+INSERT INTO parent VALUES (36);
+INSERT INTO child_cos (parent_id, v) VALUES (36, VEC_FromText('[1, 3.6, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (36, VEC_FromText('[1, 3.6, 0, 0]'));
+INSERT INTO parent VALUES (37);
+INSERT INTO child_cos (parent_id, v) VALUES (37, VEC_FromText('[1, 3.7, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (37, VEC_FromText('[1, 3.7, 0, 0]'));
+INSERT INTO parent VALUES (38);
+INSERT INTO child_cos (parent_id, v) VALUES (38, VEC_FromText('[1, 3.8, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (38, VEC_FromText('[1, 3.8, 0, 0]'));
+INSERT INTO parent VALUES (39);
+INSERT INTO child_cos (parent_id, v) VALUES (39, VEC_FromText('[1, 3.9, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (39, VEC_FromText('[1, 3.9, 0, 0]'));
+INSERT INTO parent VALUES (40);
+INSERT INTO child_cos (parent_id, v) VALUES (40, VEC_FromText('[1, 4.0, 0, 0]'));
+INSERT INTO child_euc (parent_id, v) VALUES (40, VEC_FromText('[1, 4.0, 0, 0]'));
+START TRANSACTION;
+DELETE FROM parent WHERE id <= 20;
+SELECT id FROM child_cos ORDER BY VEC_DISTANCE_COSINE(v, VEC_FromText('[1, 0, 0, 0]')) LIMIT 5;
+id
+21
+22
+23
+24
+25
+ROLLBACK;
+SELECT id FROM child_cos ORDER BY VEC_DISTANCE_COSINE(v, VEC_FromText('[1, 0, 0, 0]')) LIMIT 5;
+id
+1
+2
+3
+4
+5
+DELETE FROM parent WHERE id <= 20;
+SELECT id FROM child_cos ORDER BY VEC_DISTANCE_COSINE(v, VEC_FromText('[1, 0, 0, 0]')) LIMIT 10;
+id
+21
+22
+23
+24
+25
+26
+27
+28
+29
+30
+SELECT parent_id FROM child_euc ORDER BY VEC_DISTANCE_EUCLIDEAN(v, VEC_FromText('[1, 0, 0, 0]')) LIMIT 10;
+parent_id
+21
+22
+23
+24
+25
+26
+27
+28
+29
+30
+DROP TABLE child_euc, child_cos, parent;
+CREATE TABLE parent (id INT UNSIGNED PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE child_upd (
+parent_id INT UNSIGNED NOT NULL,
+id INT UNSIGNED NOT NULL,
+v VECTOR(4) NOT NULL,
+PRIMARY KEY (parent_id, id),
+VECTOR INDEX vi (v) M=8 DISTANCE=cosine,
+FOREIGN KEY (parent_id) REFERENCES parent (id) ON UPDATE CASCADE ON DELETE CASCADE
+) ENGINE=InnoDB;
+INSERT INTO parent VALUES (1), (2), (3);
+INSERT INTO child_upd VALUES
+(1, 1, VEC_FromText('[1, 0.1, 0, 0]')),
+(2, 2, VEC_FromText('[1, 0.2, 0, 0]')),
+(3, 3, VEC_FromText('[1, 0.3, 0, 0]'));
+UPDATE parent SET id = 10 WHERE id = 1;
+SELECT parent_id, id FROM child_upd ORDER BY VEC_DISTANCE_COSINE(v, VEC_FromText('[1, 0, 0, 0]')) LIMIT 3;
+parent_id	id
+10	1
+2	2
+3	3
+DELETE FROM parent WHERE id = 10;
+SELECT parent_id, id FROM child_upd ORDER BY VEC_DISTANCE_COSINE(v, VEC_FromText('[1, 0, 0, 0]')) LIMIT 3;
+parent_id	id
+2	2
+3	3
+DROP TABLE child_upd, parent;
 # End of 11.8 tests

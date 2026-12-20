@@ -382,4 +382,71 @@ INSERT INTO t1 VALUES (0,'');
 # cleanup
 DROP TABLE t2,t1;
 
+--echo #
+--echo # MDEV-43792 Rows deleted by ON DELETE CASCADE break the VECTOR INDEX
+--echo #
+CREATE TABLE parent (id INT UNSIGNED PRIMARY KEY) ENGINE=InnoDB;
+
+CREATE TABLE child_cos (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  parent_id INT UNSIGNED NOT NULL,
+  v VECTOR(4) NOT NULL,
+  VECTOR INDEX vi (v) M=8 DISTANCE=cosine,
+  FOREIGN KEY (parent_id) REFERENCES parent (id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE child_euc (
+  parent_id INT UNSIGNED NOT NULL,
+  v VECTOR(4) NOT NULL,
+  VECTOR INDEX vi (v) M=8 DISTANCE=euclidean,
+  FOREIGN KEY (parent_id) REFERENCES parent (id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+let $i= 1;
+while ($i <= 40) {
+  eval INSERT INTO parent VALUES ($i);
+  let $y= `SELECT $i * 0.1`;
+  eval INSERT INTO child_cos (parent_id, v) VALUES ($i, VEC_FromText('[1, $y, 0, 0]'));
+  eval INSERT INTO child_euc (parent_id, v) VALUES ($i, VEC_FromText('[1, $y, 0, 0]'));
+  inc $i;
+}
+
+--disable_view_protocol
+START TRANSACTION;
+DELETE FROM parent WHERE id <= 20;
+SELECT id FROM child_cos ORDER BY VEC_DISTANCE_COSINE(v, VEC_FromText('[1, 0, 0, 0]')) LIMIT 5;
+ROLLBACK;
+--enable_view_protocol
+
+SELECT id FROM child_cos ORDER BY VEC_DISTANCE_COSINE(v, VEC_FromText('[1, 0, 0, 0]')) LIMIT 5;
+
+DELETE FROM parent WHERE id <= 20;
+SELECT id FROM child_cos ORDER BY VEC_DISTANCE_COSINE(v, VEC_FromText('[1, 0, 0, 0]')) LIMIT 10;
+SELECT parent_id FROM child_euc ORDER BY VEC_DISTANCE_EUCLIDEAN(v, VEC_FromText('[1, 0, 0, 0]')) LIMIT 10;
+
+DROP TABLE child_euc, child_cos, parent;
+
+CREATE TABLE parent (id INT UNSIGNED PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE child_upd (
+  parent_id INT UNSIGNED NOT NULL,
+  id INT UNSIGNED NOT NULL,
+  v VECTOR(4) NOT NULL,
+  PRIMARY KEY (parent_id, id),
+  VECTOR INDEX vi (v) M=8 DISTANCE=cosine,
+  FOREIGN KEY (parent_id) REFERENCES parent (id) ON UPDATE CASCADE ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+INSERT INTO parent VALUES (1), (2), (3);
+INSERT INTO child_upd VALUES
+  (1, 1, VEC_FromText('[1, 0.1, 0, 0]')),
+  (2, 2, VEC_FromText('[1, 0.2, 0, 0]')),
+  (3, 3, VEC_FromText('[1, 0.3, 0, 0]'));
+
+UPDATE parent SET id = 10 WHERE id = 1;
+SELECT parent_id, id FROM child_upd ORDER BY VEC_DISTANCE_COSINE(v, VEC_FromText('[1, 0, 0, 0]')) LIMIT 3;
+DELETE FROM parent WHERE id = 10;
+SELECT parent_id, id FROM child_upd ORDER BY VEC_DISTANCE_COSINE(v, VEC_FromText('[1, 0, 0, 0]')) LIMIT 3;
+
+DROP TABLE child_upd, parent;
+
 --echo # End of 11.8 tests

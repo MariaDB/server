@@ -987,6 +987,30 @@ and the constraint had an ON DELETE or ON UPDATE condition which was not
 RESTRICT.
 @return DB_SUCCESS, DB_LOCK_WAIT, or error code */
 static MY_ATTRIBUTE((nonnull, warn_unused_result))
+dtuple_t*
+row_ins_copy_clust_pk(
+	dict_index_t*	clust_index,
+	const rec_t*	clust_rec,
+	mem_heap_t*	heap)
+{
+	ulint		n_uniq = dict_index_get_n_unique(clust_index);
+	rec_offs*	offsets = rec_get_offsets(
+		clust_rec, clust_index, nullptr, clust_index->n_core_fields,
+		n_uniq, &heap);
+	dtuple_t*	pk_ref = dtuple_create(heap, n_uniq);
+
+	for (ulint k = 0; k < n_uniq; k++) {
+		ulint		len;
+		const byte*	data = rec_get_nth_field(
+			clust_rec, offsets, k, &len);
+		dfield_t*	df = dtuple_get_nth_field(pk_ref, k);
+		dfield_set_data(df, data, len);
+		dfield_dup(df, heap);
+	}
+	return pk_ref;
+}
+
+static
 dberr_t
 row_ins_foreign_check_on_constraint(
 /*================================*/
@@ -1345,6 +1369,50 @@ row_ins_foreign_check_on_constraint(
 		}
 	}
 #endif /* WITH_WSREP */
+	if (trx->mysql_thd) {
+		if (cascade->is_delete == PLAIN_DELETE) {
+			mem_heap_t* fk_heap = mem_heap_create(128);
+			dtuple_t* pk_ref = row_ins_copy_clust_pk(
+				clust_index, clust_rec, fk_heap);
+			trx->fk_cascades.emplace_back(
+				trx_t::fk_cascade_t{
+					table, pk_ref, nullptr, fk_heap, true});
+		} else if (!clust_index->is_gen_clust()) {
+			bool pk_updated = false;
+			for (ulint i = 0; i < cascade->update->n_fields; i++) {
+				if (cascade->update->fields[i].field_no
+				    < clust_index->n_uniq) {
+					pk_updated = true;
+					break;
+				}
+			}
+			if (pk_updated) {
+				mem_heap_t* fk_heap = mem_heap_create(128);
+				dtuple_t* pk_ref = row_ins_copy_clust_pk(
+					clust_index, clust_rec, fk_heap);
+				dtuple_t* new_pk_ref = dtuple_copy(
+					pk_ref, fk_heap);
+				for (ulint i = 0;
+				     i < cascade->update->n_fields; i++) {
+					const upd_field_t* uf =
+						&cascade->update->fields[i];
+					if (uf->field_no < clust_index->n_uniq) {
+						dfield_t* dst =
+							dtuple_get_nth_field(
+								new_pk_ref,
+								uf->field_no);
+						*dst = uf->new_val;
+						dfield_dup(dst, fk_heap);
+					}
+				}
+				trx->fk_cascades.emplace_back(
+					trx_t::fk_cascade_t{
+						table, pk_ref, new_pk_ref,
+						fk_heap, false});
+			}
+		}
+	}
+
 	mtr_commit(mtr);
 
 	ut_a(cascade->pcur->rel_pos == BTR_PCUR_ON);
