@@ -326,6 +326,8 @@ class RANGE_OPT_PARAM;
 
   6. For handling DESC keyparts, See HowRangeOptimizerHandlesDescKeyparts
   7. For GIS ranges, See HowRangeOptimizerHandlesGISRanges.
+  8. For JSON Array indexes, SEL_ARG_ARRAY objects are used. See
+     opt_range_json_index.cc
 */
 
 class SEL_ARG :public Sql_alloc
