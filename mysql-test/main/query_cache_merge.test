@@ -122,3 +122,25 @@ SET @@global.query_cache_size = @save_query_cache_size;
 SET @@global.table_definition_cache = @save_table_definition_cache;
 SET @@global.query_cache_type = @save_query_cache_type;
 --echo End of 5.1 tests
+
+--echo #
+--echo # MERGE children with names that need encoding are invalidated
+--echo #
+set @save_query_cache_size=@@global.query_cache_size;
+set global query_cache_size=1024*1024;
+set global query_cache_type=ON;
+set query_cache_type=ON;
+create database `my-app`;
+create table `my-app`.t1 (a int) engine=MyISAM;
+create table `my-app`.m1 (a int) engine=MERGE union=(`my-app`.t1);
+create table `my-app`.m2 (a int) engine=MERGE union=(`my-app`.t1) insert_method=last;
+select * from `my-app`.m1;
+insert into `my-app`.m2 values (5);
+select * from `my-app`.m1;
+drop database `my-app`;
+set global query_cache_size=@save_query_cache_size;
+set global query_cache_type=@save_query_cache_type;
+
+--echo #
+--echo # End of 13.3 tests
+--echo #
