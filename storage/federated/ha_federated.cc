@@ -941,21 +941,23 @@ ha_federated::ha_federated(handlerton *hton,
     to be stored to then return results back to the user
 
   RETURN VALUE
-    0   After fields have had field values stored from record
+    0                   After fields have had field values stored from record
+    HA_ERR_OUT_OF_MEM   Out of memory when storing the value of a field
 */
 
-uint ha_federated::convert_row_to_internal_format(uchar *record,
-                                                  MYSQL_ROW row,
-                                                  MYSQL_RES *result)
+int ha_federated::convert_row_to_internal_format(uchar *record,
+                                                 MYSQL_ROW row,
+                                                 MYSQL_RES *result)
 {
   ulong *lengths;
   Field **field;
+  int rc= 0;
   MY_BITMAP *old_map= dbug_tmp_use_all_columns(table, &table->write_set);
   DBUG_ENTER("ha_federated::convert_row_to_internal_format");
 
   lengths= mysql_fetch_lengths(result);
 
-  for (field= table->field; *field; field++, row++, lengths++)
+  for (field= table->field; *field && !rc; field++, row++, lengths++)
   {
     /*
       index variable to move us through the row at the
@@ -974,13 +976,14 @@ uint ha_federated::convert_row_to_internal_format(uchar *record,
       if (bitmap_is_set(table->read_set, (*field)->field_index))
       {
         (*field)->set_notnull();
-        (*field)->store_text(*row, *lengths, &my_charset_bin);
+        rc= field_buff.store_text_and_swap(*field, *row, *lengths,
+                                           &my_charset_bin);
       }
     }
     (*field)->move_field_offset(-old_ptr);
   }
   dbug_tmp_restore_column_map(&table->write_set, old_map);
-  DBUG_RETURN(0);
+  DBUG_RETURN(rc);
 }
 
 static bool emit_key_part_name(String *to, KEY_PART_INFO *part)
@@ -1654,6 +1657,9 @@ int ha_federated::open(const char *name, int mode, uint test_if_locked)
 {
   DBUG_ENTER("ha_federated::open");
 
+  if (field_buff.alloc_for_table(table->s))
+    DBUG_RETURN(HA_ERR_OUT_OF_MEM);
+
   if (!(share= get_share(name, table)))
     DBUG_RETURN(1);
   thr_lock_data_init(&share->lock, &lock, NULL);
@@ -1700,6 +1706,8 @@ int ha_federated::close(void)
   DBUG_ENTER("ha_federated::close");
 
   free_result();
+
+  field_buff.free();
 
   delete_dynamic(&results);
 
@@ -2701,8 +2709,10 @@ int ha_federated::rnd_next_int(uchar *buf)
      set and converts it to the internal table format
 
     RETURN VALUE
-      1    error
-      0    no error 
+      0                    The row was read and converted
+      HA_ERR_END_OF_FILE   No more rows in the result set
+      HA_ERR_OUT_OF_MEM    Out of memory when storing the value of a field,
+                           see convert_row_to_internal_format()
 */
 
 int ha_federated::read_next(uchar *buf, MYSQL_RES *result)
@@ -2986,6 +2996,14 @@ int ha_federated::extra(ha_extra_function operation)
 
 int ha_federated::reset(void)
 {
+  /*
+    Do not keep big buffers in a handler that goes back to the table cache,
+    as close_thread_table() does for Field_blob::value. reset() also runs at
+    the end of every statement under LOCK TABLES, where the table stays
+    open, so the buffers are trimmed there too.
+  */
+  field_buff.free_buffers_larger_than(MAX_TDC_BLOB_SIZE);
+
   table_will_be_deleted= false;
 
   insert_dup_update= FALSE;
