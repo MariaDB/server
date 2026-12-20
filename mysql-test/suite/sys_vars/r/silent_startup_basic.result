@@ -1,0 +1,17 @@
+# GLOBAL scope
+SELECT @@GLOBAL.silent_startup;
+@@GLOBAL.silent_startup
+1
+SELECT @@silent_startup;
+@@silent_startup
+1
+# Not SESSION scope
+SELECT @@SESSION.silent_startup;
+ERROR HY000: Variable 'silent_startup' is a GLOBAL variable
+# Read-only
+SET @@silent_startup= OFF;
+ERROR HY000: Variable 'silent_startup' is a read only variable
+SET @@GLOBAL.silent_startup= OFF;
+ERROR HY000: Variable 'silent_startup' is a read only variable
+SET @@SESSION.silent_startup= OFF;
+ERROR HY000: Variable 'silent_startup' is a read only variable

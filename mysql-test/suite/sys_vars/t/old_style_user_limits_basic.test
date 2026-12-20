@@ -1,0 +1,18 @@
+# MDEV-43871: Test minimal correctness of `@@old_style_user_limits` itself
+
+--echo # GLOBAL scope
+# Expect different from default (OFF) as configured by `.opt`
+SELECT @@GLOBAL.old_style_user_limits;
+SELECT @@old_style_user_limits;
+
+--echo # Not SESSION scope
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SELECT @@SESSION.old_style_user_limits;
+
+--echo # Read-only
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET @@old_style_user_limits= OFF;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET @@GLOBAL.old_style_user_limits= OFF;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET @@SESSION.old_style_user_limits= OFF;

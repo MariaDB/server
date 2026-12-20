@@ -1,0 +1,17 @@
+# GLOBAL scope
+SELECT @@GLOBAL.old_style_user_limits;
+@@GLOBAL.old_style_user_limits
+1
+SELECT @@old_style_user_limits;
+@@old_style_user_limits
+1
+# Not SESSION scope
+SELECT @@SESSION.old_style_user_limits;
+ERROR HY000: Variable 'old_style_user_limits' is a GLOBAL variable
+# Read-only
+SET @@old_style_user_limits= OFF;
+ERROR HY000: Variable 'old_style_user_limits' is a read only variable
+SET @@GLOBAL.old_style_user_limits= OFF;
+ERROR HY000: Variable 'old_style_user_limits' is a read only variable
+SET @@SESSION.old_style_user_limits= OFF;
+ERROR HY000: Variable 'old_style_user_limits' is a read only variable

@@ -36,6 +36,7 @@
 #include "sql_class.h"                          // set_var.h: THD
 #include "sys_vars.inl"
 #include "my_sys.h"
+#include <my_stacktrace.h>
 
 #include "events.h"
 #include "slave.h"
@@ -2962,6 +2963,34 @@ static Sys_var_ulong Sys_net_retry_count(
        VALID_RANGE(1, UINT_MAX), DEFAULT(MYSQLD_NET_RETRY_COUNT),
        BLOCK_SIZE(1), NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(0),
        ON_UPDATE(fix_net_retry_count));
+
+static Sys_var_mybool Sys_old_style_user_limits(
+       "old_style_user_limits",
+       "Enable old-style user limits (before 5.0.3, user resources were "
+       "counted per each user+host vs. per account)",
+       READ_ONLY GLOBAL_VAR(opt_old_style_user_limits),
+       CMD_LINE(OPT_ARG), DEFAULT(FALSE));
+
+static Sys_var_mybool Sys_silent_startup(
+       "silent_startup",
+       "Don't print [Note] or failed plugin_loads to the error log during "
+       "startup",
+       READ_ONLY GLOBAL_VAR(opt_silent_startup),
+       CMD_LINE(OPT_ARG), DEFAULT(FALSE));
+
+#ifdef HAVE_STACKTRACE
+static Sys_var_mybool Sys_stack_trace(
+       "stack_trace",
+       "Print a symbolic stack trace on failure",
+       READ_ONLY GLOBAL_VAR(opt_stack_trace),
+       CMD_LINE(OPT_ARG),
+#if defined(MY_ADDR_RESOLVE_FORK) && \
+  (defined(__SANITIZE_ADDRESS__) || __has_feature(memory_sanitizer))
+       DEFAULT(FALSE));
+#else
+       DEFAULT(TRUE));
+#endif
+#endif /* HAVE_STACKTRACE */
 
 static Sys_var_mybool Sys_opt_allow_suspicious_udfs(
        "allow_suspicious_udfs",

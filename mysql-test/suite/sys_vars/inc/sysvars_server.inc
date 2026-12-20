@@ -25,7 +25,7 @@ select VARIABLE_NAME,VARIABLE_SCOPE,VARIABLE_TYPE,VARIABLE_COMMENT,NUMERIC_MIN_V
           variable_name not like 'wsrep%' and
           variable_name not like 's3%' and
           variable_name not in (
-          'log_tc_size','have_sanitizer','timestamp'
+          'log_tc_size','have_sanitizer','timestamp','stack_trace'
         )
   order by variable_name;
 
