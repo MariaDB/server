@@ -1,0 +1,80 @@
+connection node_2;
+connection node_1;
+connection node_1;
+CREATE DATABASE db1;
+CREATE TABLE db1.t (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO db1.t VALUES (1);
+CREATE TABLE test.victim (id INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE USER ul@localhost;
+GRANT ALL ON db1.* TO ul@localhost;
+connection node_2;
+#
+# User ul has all privileges on db1, but neither wsrep_on nor RSU
+# is available to it.
+#
+connect  ul_a, 127.0.0.1, ul, , db1, $NODE_MYPORT_1;
+SET SESSION wsrep_on= OFF;
+ERROR 42000: Access denied; you need (at least one of) the SUPER privilege(s) for this operation
+SET SESSION wsrep_OSU_method= RSU;
+ERROR 42000: Access denied; you need (at least one of) the SUPER privilege(s) for this operation
+SELECT @@session.wsrep_OSU_method;
+@@session.wsrep_OSU_method
+TOI
+#
+# ul holds a metadata lock on its table with an open transaction.
+#
+connect  ul_b, 127.0.0.1, ul, , db1, $NODE_MYPORT_1;
+BEGIN;
+SELECT COUNT(*) FROM t;
+COUNT(*)
+1
+#
+# A privileged user runs an RSU ALTER on that table. It waits for
+# the lock.
+#
+connect  root_rsu, 127.0.0.1, root, , db1, $NODE_MYPORT_1;
+SET SESSION wsrep_OSU_method= RSU;
+ALTER TABLE t ADD COLUMN c INT;
+connection node_1;
+SET SESSION wsrep_sync_wait= 0;
+#
+# While it waits node_1 is neither desynced nor paused: it applies
+# what node_2 commits, and commits local writes.
+#
+SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_state_comment';
+VARIABLE_VALUE
+Synced
+connection node_2;
+INSERT INTO test.victim VALUES (100);
+connection node_1;
+INSERT INTO test.victim VALUES (200);
+SELECT COUNT(*) FROM test.victim;
+COUNT(*)
+2
+#
+# ul can not delay the RSU ALTER beyond its transaction.
+#
+connection ul_b;
+COMMIT;
+connection root_rsu;
+connection node_1;
+SELECT COUNT(*) FROM test.victim;
+COUNT(*)
+2
+#
+# The RSU ALTER was applied on node_1 only.
+#
+SELECT COUNT(*) = 2 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'db1' AND TABLE_NAME = 't';
+COUNT(*) = 2
+1
+connection node_2;
+SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'db1' AND TABLE_NAME = 't';
+COUNT(*) = 1
+1
+connection node_1;
+disconnect ul_a;
+disconnect ul_b;
+disconnect root_rsu;
+DROP USER ul@localhost;
+DROP DATABASE db1;
+DROP TABLE test.victim;

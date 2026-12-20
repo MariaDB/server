@@ -56,6 +56,8 @@
 #include "debug_sync.h"
 
 #include <sstream>
+#include <vector>
+#include <algorithm>
 
 /* wsrep-lib */
 Wsrep_server_state* Wsrep_server_state::m_instance;
@@ -163,6 +165,8 @@ mysql_cond_t  COND_wsrep_slave_threads;
 mysql_mutex_t LOCK_wsrep_gtid_wait_upto;
 mysql_mutex_t LOCK_wsrep_cluster_config;
 mysql_mutex_t LOCK_wsrep_desync;
+mysql_mutex_t LOCK_wsrep_rsu_gate;
+mysql_cond_t  COND_wsrep_rsu_gate;
 mysql_mutex_t LOCK_wsrep_config_state;
 mysql_mutex_t LOCK_wsrep_group_commit;
 mysql_mutex_t LOCK_wsrep_SR_pool;
@@ -185,7 +189,7 @@ PSI_mutex_key
   key_LOCK_wsrep_replaying, key_LOCK_wsrep_ready, key_LOCK_wsrep_sst,
   key_LOCK_wsrep_sst_thread, key_LOCK_wsrep_sst_init,
   key_LOCK_wsrep_slave_threads, key_LOCK_wsrep_gtid_wait_upto,
-  key_LOCK_wsrep_desync,
+  key_LOCK_wsrep_desync, key_LOCK_wsrep_rsu_gate,
   key_LOCK_wsrep_config_state, key_LOCK_wsrep_cluster_config,
   key_LOCK_wsrep_group_commit,
   key_LOCK_wsrep_SR_pool,
@@ -198,7 +202,8 @@ PSI_cond_key key_COND_wsrep_thd,
   key_COND_wsrep_replaying, key_COND_wsrep_ready, key_COND_wsrep_sst,
   key_COND_wsrep_sst_init, key_COND_wsrep_sst_thread,
   key_COND_wsrep_thd_queue, key_COND_wsrep_slave_threads, key_COND_wsrep_gtid_wait_upto,
-  key_COND_wsrep_joiner_monitor, key_COND_wsrep_donor_monitor;
+  key_COND_wsrep_joiner_monitor, key_COND_wsrep_donor_monitor,
+  key_COND_wsrep_rsu_gate;
 
 PSI_file_key key_file_wsrep_gra_log;
 
@@ -214,6 +219,7 @@ static PSI_mutex_info wsrep_mutexes[]=
   { &key_LOCK_wsrep_gtid_wait_upto, "LOCK_wsrep_gtid_wait_upto", PSI_FLAG_GLOBAL},
   { &key_LOCK_wsrep_cluster_config, "LOCK_wsrep_cluster_config", PSI_FLAG_GLOBAL},
   { &key_LOCK_wsrep_desync, "LOCK_wsrep_desync", PSI_FLAG_GLOBAL},
+  { &key_LOCK_wsrep_rsu_gate, "LOCK_wsrep_rsu_gate", PSI_FLAG_GLOBAL},
   { &key_LOCK_wsrep_config_state, "LOCK_wsrep_config_state", PSI_FLAG_GLOBAL},
   { &key_LOCK_wsrep_group_commit, "LOCK_wsrep_group_commit", PSI_FLAG_GLOBAL},
   { &key_LOCK_wsrep_SR_pool, "LOCK_wsrep_SR_pool", PSI_FLAG_GLOBAL},
@@ -233,7 +239,8 @@ static PSI_cond_info wsrep_conds[]=
   { &key_COND_wsrep_slave_threads, "COND_wsrep_wsrep_slave_threads", PSI_FLAG_GLOBAL},
   { &key_COND_wsrep_gtid_wait_upto, "COND_wsrep_gtid_wait_upto", PSI_FLAG_GLOBAL},
   { &key_COND_wsrep_joiner_monitor, "COND_wsrep_joiner_monitor", PSI_FLAG_GLOBAL},
-  { &key_COND_wsrep_donor_monitor, "COND_wsrep_donor_monitor", PSI_FLAG_GLOBAL}
+  { &key_COND_wsrep_donor_monitor, "COND_wsrep_donor_monitor", PSI_FLAG_GLOBAL},
+  { &key_COND_wsrep_rsu_gate, "COND_wsrep_rsu_gate", PSI_FLAG_GLOBAL}
 };
 
 static PSI_file_info wsrep_files[]=
@@ -972,6 +979,8 @@ void wsrep_thr_init()
   mysql_mutex_init(key_LOCK_wsrep_gtid_wait_upto, &LOCK_wsrep_gtid_wait_upto, MY_MUTEX_INIT_FAST);
   mysql_mutex_init(key_LOCK_wsrep_cluster_config, &LOCK_wsrep_cluster_config, MY_MUTEX_INIT_FAST);
   mysql_mutex_init(key_LOCK_wsrep_desync, &LOCK_wsrep_desync, MY_MUTEX_INIT_FAST);
+  mysql_mutex_init(key_LOCK_wsrep_rsu_gate, &LOCK_wsrep_rsu_gate, MY_MUTEX_INIT_FAST);
+  mysql_cond_init(key_COND_wsrep_rsu_gate, &COND_wsrep_rsu_gate, NULL);
   mysql_mutex_init(key_LOCK_wsrep_config_state, &LOCK_wsrep_config_state, MY_MUTEX_INIT_FAST);
   mysql_mutex_init(key_LOCK_wsrep_group_commit, &LOCK_wsrep_group_commit, MY_MUTEX_INIT_FAST);
   mysql_mutex_init(key_LOCK_wsrep_SR_pool,
@@ -1107,6 +1116,8 @@ void wsrep_thr_deinit()
   mysql_cond_destroy(&COND_wsrep_slave_threads);
   mysql_mutex_destroy(&LOCK_wsrep_cluster_config);
   mysql_mutex_destroy(&LOCK_wsrep_desync);
+  mysql_mutex_destroy(&LOCK_wsrep_rsu_gate);
+  mysql_cond_destroy(&COND_wsrep_rsu_gate);
   mysql_mutex_destroy(&LOCK_wsrep_config_state);
   mysql_mutex_destroy(&LOCK_wsrep_group_commit);
   mysql_mutex_destroy(&LOCK_wsrep_SR_pool);
@@ -3341,7 +3352,282 @@ static void wsrep_TOI_end(THD *thd) {
   }
 }
 
-static int wsrep_RSU_begin(THD *thd, const char *db_, const char *table_)
+/*
+  RSU gates.
+
+  An RSU operation can proceed only when it holds an exclusive metadata lock
+  on the target table, and it can pause the provider only after local client
+  transactions are done, since they can not commit with the provider paused.
+  So the operation first drains client threads from the table:
+
+  1. Registers the table in the gate registry. From now on a client thread
+     which does not use the table yet waits in MDL_context::acquire_lock()
+     for the gate to be removed instead of queueing for the lock.
+  2. Waits until no client thread holds or waits for a lock on the table.
+
+  Only after that the provider is paused and the appliers are drained.
+  The gate is kept until the end of the RSU operation.
+
+  Only client threads in the local mode are gated: appliers, replayers,
+  TOI and RSU threads, and system threads are not.
+
+  Waits are bounded by lock_wait_timeout. A client thread which holds a lock
+  on another table needed by the RSU operation and waits for the gate can
+  not be told from any other lock waiter, it is resolved by the timeout.
+*/
+
+std::atomic<uint> wsrep_rsu_gate_count{0};
+
+/* MDL_key is not copyable, wrap it. */
+struct Wsrep_rsu_key
+{
+  MDL_key key;
+  explicit Wsrep_rsu_key(const MDL_key *k) : key(k) { }
+  Wsrep_rsu_key(const Wsrep_rsu_key &o) : key(&o.key) { }
+  Wsrep_rsu_key &operator=(const Wsrep_rsu_key &o)
+  {
+    key.mdl_key_init(&o.key);
+    return *this;
+  }
+};
+
+struct Wsrep_rsu_gate
+{
+  Wsrep_rsu_key key;
+  my_thread_id owner;
+};
+
+static PSI_stage_info wsrep_stage_rsu_gate=
+  { 0, "Waiting for table metadata lock", 0 };
+
+/* Protected by LOCK_wsrep_rsu_gate. */
+static std::vector<Wsrep_rsu_gate> wsrep_rsu_gates;
+
+static bool rsu_gate_blocks(const MDL_key *key, my_thread_id thread_id)
+{
+  mysql_mutex_assert_owner(&LOCK_wsrep_rsu_gate);
+  for (const auto &gate : wsrep_rsu_gates)
+    if (gate.owner != thread_id && gate.key.key.is_equal(key))
+      return true;
+  return false;
+}
+
+bool wsrep_rsu_gate_client(const THD *thd)
+{
+  return thd && thd->wsrep_client_thread &&
+    thd->wsrep_cs().mode() == wsrep::client_state::m_local;
+}
+
+bool wsrep_rsu_gate_blocked(THD *thd, const MDL_key *key)
+{
+  if (key->mdl_namespace() != MDL_key::TABLE || !wsrep_rsu_gate_client(thd))
+    return false;
+  mysql_mutex_lock(&LOCK_wsrep_rsu_gate);
+  bool ret= rsu_gate_blocks(key, thd->thread_id);
+  mysql_mutex_unlock(&LOCK_wsrep_rsu_gate);
+  return ret;
+}
+
+/*
+  Wait while "blocked()" is true, until the timeout or until the thread is
+  killed. Returns true and reports an error if the wait failed.
+*/
+template <typename F>
+static bool rsu_gate_wait(THD *thd, double timeout, const PSI_stage_info *stage,
+                          F blocked)
+{
+  struct timespec abs_timeout;
+  set_timespec_nsec(abs_timeout, (ulonglong) (timeout * 1000000000ULL));
+
+  PSI_stage_info old_stage;
+  int wait_result= 0;
+  bool is_blocked;
+  bool killed= false;
+
+  mysql_mutex_lock(&LOCK_wsrep_rsu_gate);
+  thd->ENTER_COND(&COND_wsrep_rsu_gate, &LOCK_wsrep_rsu_gate, stage,
+                  &old_stage);
+  thd_wait_begin(thd, THD_WAIT_META_DATA_LOCK);
+  while ((is_blocked= blocked()) && !(killed= thd->is_killed()) &&
+         wait_result != ETIMEDOUT && wait_result != ETIME)
+  {
+    wait_result= mysql_cond_timedwait(&COND_wsrep_rsu_gate,
+                                      &LOCK_wsrep_rsu_gate, &abs_timeout);
+  }
+  thd_wait_end(thd);
+  thd->EXIT_COND(&old_stage);
+
+  if (!is_blocked)
+    return false;
+  if (killed)
+    thd->send_kill_message();
+  else
+    my_error(ER_LOCK_WAIT_TIMEOUT, MYF(0));
+  return true;
+}
+
+/*
+  Called when a client thread is about to queue for a metadata lock. Waits
+  for the table to be released by an RSU operation.
+*/
+bool wsrep_rsu_gate_wait(THD *thd, const MDL_key *key, double timeout)
+{
+  if (!wsrep_rsu_gate_blocked(thd, key))
+    return false;
+  return rsu_gate_wait(thd, timeout, key->get_wait_state_name(),
+                       [&]{ return rsu_gate_blocks(key, thd->thread_id); });
+}
+
+/*
+  Place gates on the tables of the statement. All the gates are placed
+  at once, so that two RSU operations can not deadlock on each other.
+
+  Returns true on error (reported).
+*/
+bool wsrep_rsu_gate_begin(THD *thd, const TABLE_LIST *table_list,
+                          const char *db, const char *table)
+{
+  std::vector<Wsrep_rsu_key> keys;
+  auto add= [&keys](const MDL_key *key)
+  {
+    if (key->mdl_namespace() == MDL_key::TABLE && key->length() > 0 &&
+        std::none_of(keys.begin(), keys.end(),
+                     [key](const Wsrep_rsu_key &k)
+                     { return k.key.is_equal(key); }))
+      keys.emplace_back(key);
+  };
+
+  for (const TABLE_LIST *tl= table_list; tl; tl= tl->next_global)
+    add(&tl->mdl_request.key);
+
+  if (keys.empty() && db && table && *table)
+  {
+    MDL_key key;
+    key.mdl_key_init(MDL_key::TABLE, db, table);
+    add(&key);
+  }
+  if (keys.empty())
+    return false;
+
+  auto taken= [&]
+  {
+    for (const auto &key : keys)
+      if (rsu_gate_blocks(&key.key, thd->thread_id))
+        return true;
+    return false;
+  };
+
+  if (rsu_gate_wait(thd, thd->variables.lock_wait_timeout,
+                    &wsrep_stage_rsu_gate, taken))
+    return true;
+
+  /* The mutex is released by now, but we can not be raced: take it again. */
+  mysql_mutex_lock(&LOCK_wsrep_rsu_gate);
+  while (taken())
+  {
+    /* Somebody else was quicker. */
+    mysql_mutex_unlock(&LOCK_wsrep_rsu_gate);
+    if (rsu_gate_wait(thd, thd->variables.lock_wait_timeout,
+                      &wsrep_stage_rsu_gate, taken))
+      return true;
+    mysql_mutex_lock(&LOCK_wsrep_rsu_gate);
+  }
+  for (const auto &key : keys)
+  {
+    bool mine= std::any_of(wsrep_rsu_gates.begin(), wsrep_rsu_gates.end(),
+                           [&](const Wsrep_rsu_gate &g)
+                           { return g.owner == thd->thread_id &&
+                                    g.key.key.is_equal(&key.key); });
+    if (!mine)
+    {
+      wsrep_rsu_gates.push_back({key, thd->thread_id});
+      wsrep_rsu_gate_count++;
+    }
+  }
+  mysql_mutex_unlock(&LOCK_wsrep_rsu_gate);
+  return false;
+}
+
+/*
+  Wait until no client thread other than the caller holds or waits for a lock
+  on a gated table. Returns true on error (reported).
+*/
+bool wsrep_rsu_gate_drain(THD *thd)
+{
+  std::vector<Wsrep_rsu_key> keys;
+  mysql_mutex_lock(&LOCK_wsrep_rsu_gate);
+  for (const auto &gate : wsrep_rsu_gates)
+    if (gate.owner == thd->thread_id)
+      keys.push_back(gate.key);
+  mysql_mutex_unlock(&LOCK_wsrep_rsu_gate);
+
+  const ulonglong deadline=
+    microsecond_interval_timer() +
+    (ulonglong) (thd->variables.lock_wait_timeout * 1000000.0);
+
+  for (;;)
+  {
+    bool busy= false;
+    for (const auto &key : keys)
+      if (thd->mdl_context.wsrep_has_client_tickets(&key.key))
+      {
+        busy= true;
+        break;
+      }
+    if (!busy)
+      return false;
+
+    /* Holders do not signal anything, poll. */
+    struct timespec abs_wait;
+    set_timespec_nsec(abs_wait, 10000000ULL);
+    PSI_stage_info old_stage;
+    mysql_mutex_lock(&LOCK_wsrep_rsu_gate);
+    thd->ENTER_COND(&COND_wsrep_rsu_gate, &LOCK_wsrep_rsu_gate,
+                    &wsrep_stage_rsu_gate, &old_stage);
+    thd_wait_begin(thd, THD_WAIT_META_DATA_LOCK);
+    if (!thd->is_killed())
+      mysql_cond_timedwait(&COND_wsrep_rsu_gate, &LOCK_wsrep_rsu_gate,
+                           &abs_wait);
+    thd_wait_end(thd);
+    thd->EXIT_COND(&old_stage);
+
+    if (thd->is_killed())
+    {
+      thd->send_kill_message();
+      return true;
+    }
+    if (microsecond_interval_timer() > deadline)
+    {
+      my_error(ER_LOCK_WAIT_TIMEOUT, MYF(0));
+      return true;
+    }
+  }
+}
+
+void wsrep_rsu_gate_end(THD *thd)
+{
+  mysql_mutex_lock(&LOCK_wsrep_rsu_gate);
+  size_t removed= 0;
+  for (auto it= wsrep_rsu_gates.begin(); it != wsrep_rsu_gates.end();)
+  {
+    if (it->owner == thd->thread_id)
+    {
+      it= wsrep_rsu_gates.erase(it);
+      removed++;
+    }
+    else
+      ++it;
+  }
+  if (removed)
+  {
+    wsrep_rsu_gate_count-= removed;
+    mysql_cond_broadcast(&COND_wsrep_rsu_gate);
+  }
+  mysql_mutex_unlock(&LOCK_wsrep_rsu_gate);
+}
+
+static int wsrep_RSU_begin(THD *thd, const TABLE_LIST *table_list,
+                          const char *db_, const char *table_)
 {
   WSREP_DEBUG("RSU BEGIN: %lld, : %s", wsrep_thd_trx_seqno(thd),
               wsrep_thd_query(thd));
@@ -3369,9 +3655,21 @@ static int wsrep_RSU_begin(THD *thd, const char *db_, const char *table_)
     return -1;
   }
 
+  /*
+    Drain local clients from the tables before pausing the provider, they
+    can not commit once it is paused.
+  */
+  if (wsrep_rsu_gate_begin(thd, table_list, db_, table_) ||
+      wsrep_rsu_gate_drain(thd))
+  {
+    wsrep_rsu_gate_end(thd);
+    return -1;
+  }
+
   if (thd->wsrep_cs().begin_rsu(5000))
   {
     WSREP_WARN("RSU begin failed");
+    wsrep_rsu_gate_end(thd);
   }
   else
   {
@@ -3389,6 +3687,7 @@ static void wsrep_RSU_end(THD *thd)
     WSREP_WARN("Failed to end RSU, server may need to be restarted");
   }
   thd->variables.wsrep_on= 1;
+  wsrep_rsu_gate_end(thd);
 }
 
 static inline bool is_replaying_connection(THD *thd)
@@ -3500,7 +3799,7 @@ int wsrep_to_isolation_begin(THD *thd, const char *db_, const char *table_,
                            create_info);
       break;
     case WSREP_OSU_RSU:
-      ret= wsrep_RSU_begin(thd, db_, table_);
+      ret= wsrep_RSU_begin(thd, table_list, db_, table_);
       break;
     default:
       WSREP_ERROR("Unsupported OSU method: %lu",

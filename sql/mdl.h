@@ -911,6 +911,10 @@ public:
                      const char *db, const char *name,
                      enum_mdl_type mdl_type);
   unsigned long get_lock_owner(MDL_key *mdl_key);
+#ifdef WITH_WSREP
+  bool wsrep_holds_key(const MDL_key *mdl_key);
+  bool wsrep_has_client_tickets(const MDL_key *mdl_key);
+#endif /* WITH_WSREP */
 
   bool has_lock(const MDL_savepoint &mdl_savepoint, MDL_ticket *mdl_ticket);
 
