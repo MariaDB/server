@@ -325,6 +325,7 @@ class RANGE_OPT_PARAM;
       parts of the graph.
 
   6. For handling DESC keyparts, See HowRangeOptimizerHandlesDescKeyparts
+  7. For GIS ranges, See HowRangeOptimizerHandlesGISRanges.
 */
 
 class SEL_ARG :public Sql_alloc
@@ -871,6 +872,33 @@ public:
 
   This is again achieved by sel_arg_range_seq_next() and get_quick_keys()
   flipping SEL_ARG's min,max, their flags and next/prev as needed.
+
+
+  HowRangeOptimizerHandlesGISRanges
+  =================================
+  For intervals over numeric or string columns, range optimizer can
+  compute union and intersection. For GIS ranges, it cannot do that.
+  That is, a SEL_ARG graph over a GIS index always has just one node.
+
+  Before 13.3, an attempt to combine GIS intervals produced no interval
+  at all:
+    gis_interval1 OR  gis_interval2 -> (nothing)
+    gis_interval1 AND gis_interval2 -> (nothing)
+
+  Starting from 13.3, range optimizer would treat each GIS interval as an
+  interval on its own index (see get_claimed_key_part):
+    gis_interval1 AND gis_interval2 ->
+      SEL_TREE(idx1: gis_interval1, idx2: gis_interval2)
+
+  get_key_scans_params() would treat them as ranges on different
+  indexes and make a cost-based choice to use one of them. index_merge
+  intersection will not be considered.
+
+  For OR, index_merge union plan will be constructed and considered:
+    gis_interval1 OR gis_interval2 ->
+      SEL_TREE(merges= SEL_IMERGE={SEL_TREE(idx1: gis_interval1),
+                                   SEL_TREE(idx2: gis_interval2)})
+  Execution will use index_merge/sort-intersection, on the same index.
 */
 
 extern MYSQL_PLUGIN_IMPORT SEL_ARG null_element;

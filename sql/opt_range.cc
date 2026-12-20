@@ -2887,9 +2887,8 @@ SQL_SELECT::test_quick_select(THD *thd,
   /*
     The "+1" is for the hlindex/ARRAY key's own single phantom key
     part, added below after this loop.
-    The "+MAX_KEY" reserves room for get_claimed_key_part() to clone an
-    RTREE/ARRAY key part on the fly, once per independent predicate beyond the
-    first one against the same field within this pass.
+    The "+MAX_KEY" reserves room for get_claimed_key_part(). See
+    opt_range.h, HowRangeOptimizerHandlesGISRanges.
   */
   if (!(param.key_parts= (KEY_PART*)
           alloc_root(&alloc, sizeof(KEY_PART) *
@@ -9563,6 +9562,9 @@ get_mm_leaf_for_LIKE(Item_bool_func *item, RANGE_OPT_PARAM *param,
 
   Returns NULL once param->keys has reached MAX_KEY: that predicate then
   gets no index support at all (falls back to a plain WHERE filter)
+
+  @seealso opt_range.h, HowRangeOptimizerHandlesGISRanges.
+
 */
 static KEY_PART *get_claimed_key_part(RANGE_OPT_PARAM *param,
                                       KEY_PART *key_part)
