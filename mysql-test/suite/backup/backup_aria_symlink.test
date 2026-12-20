@@ -2,6 +2,7 @@
 --source include/have_aria.inc
 --source include/have_symlink.inc
 --source include/have_sequence.inc
+--source include/not_valgrind_build.inc
 # An MSAN build defines HAVE_valgrind, and then mysqld does not install
 # path_starts_from_data_home_dir(): every symbolic link is accepted.
 if (`SELECT COUNT(*) FROM information_schema.system_variables WHERE variable_name='have_sanitizer' AND global_value LIKE 'MSAN%'`)
