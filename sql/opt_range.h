@@ -1612,16 +1612,22 @@ public:
 
 
 /*
-  Quick select for a lookup on an HA_KEY_ALG_ARRAY (JSON array/hlindex)
-  "index": get_next() drives TABLE::hlindex_read_first()/hlindex_read_next(),
-  which look up the hlindex table and translate hits back into base
-  table rows (see json_index::read_first/read_next in sql/index/json.cc).
+  @brief
+    Quick select for making lookups in json_index (HA_KEY_ALG_ARRAY).
 
-  The hlindex is looked up one point at a time (see read_hlindex_row()).
-  With more than one point, the same base table row may match several
-  points. Then the rowids are first collected into a Unique (which sorts
-  and de-duplicates them, like QUICK_INDEX_MERGE_SELECT does), and the
-  base table rows are read from it through read_record.
+  @details
+    This does one or more lookups in json_index to find rows matching
+
+       'lookup_value_1' MEMBER OF (json_col) OR
+       'lookup_value_2' MEMBER OF (json_col) OR ...
+
+    When there's more than one lookup value, the same row may be returned
+    multiple times. We follow QUICK_INDEX_SORT_SELECT and use class Unique
+    to remove the duplicates.
+
+    One can use set_rowid_only() and save_last_pos() to skip reading full
+    rows. NOTE: duplicates are not removed in this case but it doesn't
+    currently cause any harm.
 */
 class QUICK_JSON_INDEX_SELECT: public QUICK_MERGEABLE_SELECT
 {
