@@ -158,6 +158,7 @@ struct pfs_lock
 
     if (pass)
     {
+      std::atomic_thread_fence(std::memory_order_seq_cst);
       copy_ptr->m_version_state= new_val;
     }
 
@@ -179,6 +180,7 @@ struct pfs_lock
     /* We own the record, no need to use compare and swap. */
 
     m_version_state.store(new_val);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
 
     copy_ptr->m_version_state= new_val;
   }
@@ -223,6 +225,7 @@ struct pfs_lock
     /* Increment the version, set the DIRTY state */
     uint32 new_val= (copy & VERSION_MASK) + VERSION_INC + PFS_LOCK_DIRTY;
     m_version_state.store(new_val);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
 
     copy_ptr->m_version_state= new_val;
   }
@@ -285,7 +288,8 @@ struct pfs_lock
     if ((copy->m_version_state & STATE_MASK) != PFS_LOCK_ALLOCATED)
       return false;
 
-    version_state= m_version_state.load();
+    std::atomic_thread_fence(std::memory_order_acquire);
+    version_state= m_version_state.load(std::memory_order_relaxed);
 
     /* Check the version + state has not changed. */
     if (copy->m_version_state != version_state)
