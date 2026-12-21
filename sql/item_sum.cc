@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2015, Oracle and/or its affiliates.
-   Copyright (c) 2008, 2022, MariaDB
+   Copyright (c) 2008, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -3043,6 +3043,7 @@ void Item_sum_bit::clear()
   {
     reset_binary_accumulator();
     m_value_length_seen= FALSE;
+    m_value_length= m_prev_value_length= 0;
   }
   else
     bits= reset_bits;
@@ -3225,6 +3226,7 @@ bool Item_sum_bit::clear_as_window()
     if (m_binary_bit_counters)
       memset(m_binary_bit_counters, 0, m_binary_length * 8 * sizeof(uint32));
     m_value_length_seen= FALSE;
+    m_value_length= m_prev_value_length= 0;
   }
   else
     memset(bit_counters, 0, sizeof(bit_counters));
