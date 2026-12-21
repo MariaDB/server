@@ -92,7 +92,7 @@ struct extra2_fields
 };
 
 static Virtual_column_info * unpack_vcol_info_from_frm(THD *,
-              TABLE *, String *, Virtual_column_info **, bool *);
+              TABLE *, String *, Virtual_column_info **, bool *, bool);
 
 /*
   Lex_ident_db does not have operator""_Lex_ident_db,
@@ -1200,7 +1200,7 @@ static void update_vcol_key_covering(Field *vcol_field)
     expression
 */
 bool parse_vcol_defs(THD *thd, MEM_ROOT *mem_root, TABLE *table,
-                     bool *error_reported, vcol_init_mode mode)
+                     bool *error_reported, vcol_init_mode mode, bool frm_parser_mode)
 {
   struct check_vcol_forward_refs
   {
@@ -1296,7 +1296,7 @@ bool parse_vcol_defs(THD *thd, MEM_ROOT *mem_root, TABLE *table,
     case VCOL_GENERATED_VIRTUAL:
     case VCOL_GENERATED_STORED:
       vcol= unpack_vcol_info_from_frm(thd, table, &expr_str,
-                                    &((*field_ptr)->vcol_info), error_reported);
+                                    &((*field_ptr)->vcol_info), error_reported, frm_parser_mode);
       *(vfield_ptr++)= *field_ptr;
       DBUG_ASSERT(table->map == 0);
       /*
@@ -1322,7 +1322,7 @@ bool parse_vcol_defs(THD *thd, MEM_ROOT *mem_root, TABLE *table,
     case VCOL_DEFAULT:
       vcol= unpack_vcol_info_from_frm(thd, table, &expr_str,
                                       &((*field_ptr)->default_value),
-                                      error_reported);
+                                      error_reported, frm_parser_mode);
       if (vcol &&
           field_ptr[0]->check_assignability_from(vcol->expr->type_handler(),
                                                  false))
@@ -1337,12 +1337,12 @@ bool parse_vcol_defs(THD *thd, MEM_ROOT *mem_root, TABLE *table,
     case VCOL_CHECK_FIELD:
       vcol= unpack_vcol_info_from_frm(thd, table, &expr_str,
                                       &((*field_ptr)->check_constraint),
-                                      error_reported);
+                                      error_reported, frm_parser_mode);
       *check_constraint_ptr++= (*field_ptr)->check_constraint;
       break;
     case VCOL_CHECK_TABLE:
       vcol= unpack_vcol_info_from_frm(thd, table, &expr_str,
-                                      check_constraint_ptr, error_reported);
+                                      check_constraint_ptr, error_reported, frm_parser_mode);
       check_constraint_ptr++;
       break;
     }
@@ -1421,7 +1421,7 @@ bool parse_vcol_defs(THD *thd, MEM_ROOT *mem_root, TABLE *table,
       expr_str.append(')');
       vcol= unpack_vcol_info_from_frm(thd, table, &expr_str,
                                       &((*field_ptr)->default_value),
-                                      error_reported);
+                                      error_reported, frm_parser_mode);
       *(dfield_ptr++)= *field_ptr;
       if (!field->default_value->expr)
         goto end;
@@ -1870,7 +1870,7 @@ int TABLE_SHARE::init_from_binary_frm_image(THD *thd, bool write,
                                             const uchar *frm_image,
                                             size_t frm_length,
                                             const uchar *par_image,
-                                            size_t par_length)
+                                            size_t par_length, bool frm_parser_mode)
 {
   TABLE_SHARE *share= this;
   uint new_frm_ver, field_pack_length, new_field_pack_flag;
@@ -1982,13 +1982,23 @@ int TABLE_SHARE::init_from_binary_frm_image(THD *thd, bool write,
   {
     share->default_part_plugin= ha_resolve_by_name(NULL, &extra2.engine, false);
     if (!share->default_part_plugin)
-      goto err;
+    {
+      if (!frm_parser_mode)
+        goto err;
+      share->default_part_plugin= ha_lock_engine(NULL, ha_default_handlerton(thd));
+      if (extra2.engine.length &&
+          !(share->frm_engine_name.str= strmake_root(&share->mem_root,
+                                                     extra2.engine.str,
+                                                     extra2.engine.length)))
+        goto err;
+      share->frm_engine_name.length= extra2.engine.length;
+    }
   }
 
   if (frm_image[61] && !share->default_part_plugin)
   {
     enum legacy_db_type db_type= (enum legacy_db_type) (uint) frm_image[61];
-    share->default_part_plugin= ha_lock_engine(NULL, ha_checktype(thd, db_type, 1));
+    share->default_part_plugin= ha_lock_engine(NULL, ha_checktype(thd, db_type, !frm_parser_mode));
     if (!share->default_part_plugin)
       goto err;
   }
@@ -2142,17 +2152,28 @@ int TABLE_SHARE::init_from_binary_frm_image(THD *thd, bool write,
       else if (str_db_type_length == 9 &&
                !strncmp((char *) next_chunk + 2, "partition", 9))
       {
-        if (change_to_partiton_engine(&se_plugin))
+        if (!frm_parser_mode && change_to_partiton_engine(&se_plugin))
           goto err;
       }
 #endif
       else if (!tmp_plugin)
       {
-        /* purecov: begin inspected */
-        ((char*) se_name.str)[se_name.length]=0;
-        my_error(ER_UNKNOWN_STORAGE_ENGINE, MYF(0), se_name.str);
-        goto err;
-        /* purecov: end */
+        if (!frm_parser_mode)
+        {
+          /* purecov: begin inspected */
+          ((char*) se_name.str)[se_name.length]=0;
+          my_error(ER_UNKNOWN_STORAGE_ENGINE, MYF(0), se_name.str);
+          goto err;
+          /* purecov: end */
+        }
+        if (!share->frm_engine_name.str && se_name.length)
+        {
+          if (!(share->frm_engine_name.str= strmake_root(&share->mem_root,
+                                                         se_name.str,
+                                                         se_name.length)))
+            goto err;
+          share->frm_engine_name.length= se_name.length;
+        }
       }
       next_chunk+= str_db_type_length + 2;
     }
@@ -2186,7 +2207,7 @@ int TABLE_SHARE::init_from_binary_frm_image(THD *thd, bool write,
             share->mysql_version >= 50600 && share->mysql_version <= 50799)
         {
           share->keep_original_mysql_version= 1;
-          if (change_to_partiton_engine(&se_plugin))
+          if (!frm_parser_mode && change_to_partiton_engine(&se_plugin))
             goto err;
         }
       }
@@ -4258,7 +4279,7 @@ bool Virtual_column_info::check_access(THD *thd)
 static Virtual_column_info *
 unpack_vcol_info_from_frm(THD *thd, TABLE *table,
                           String *expr_str, Virtual_column_info **vcol_ptr,
-                          bool *error_reported)
+                          bool *error_reported, bool frm_parser_mode=false)
 {
   Create_field vcol_storage; // placeholder for vcol_info
   Parser_state parser_state;
@@ -4270,7 +4291,21 @@ unpack_vcol_info_from_frm(THD *thd, TABLE *table,
   DBUG_ENTER("unpack_vcol_info_from_frm");
 
   DBUG_ASSERT(vcol->expr == NULL);
-  
+
+  if (frm_parser_mode)
+  {
+    Frm_parser_item *frm_item= new (thd->mem_root) Frm_parser_item(thd, expr_str->c_ptr_safe(),
+                                                   expr_str->length());
+    vcol_info= new (thd->mem_root) Virtual_column_info();
+    vcol_info->expr= frm_item;
+    vcol_info->set_vcol_type(vcol->get_vcol_type());
+    vcol_info->name= vcol->name;
+    vcol_info->utf8= vcol->utf8;
+    *vcol_ptr= vcol_info;
+    DBUG_RETURN(vcol_info);
+  }
+
+
   if (parser_state.init(thd, expr_str->c_ptr_safe(), expr_str->length()))
     goto end;
 
@@ -4525,7 +4560,7 @@ void TABLE::update_keypart_vcol_info()
 enum open_frm_error open_table_from_share(THD *thd, TABLE_SHARE *share,
                        const LEX_CSTRING *alias, uint db_stat, uint prgflag,
                        uint ha_open_flags, TABLE *outparam,
-                       bool is_create_table, List<String> *partitions_to_open)
+                       bool is_create_table, List<String> *partitions_to_open, bool frm_parser_mode)
 {
   enum open_frm_error error;
   uint records, i, bitmap_size, bitmap_count;
@@ -4585,7 +4620,7 @@ enum open_frm_error open_table_from_share(THD *thd, TABLE_SHARE *share,
     DBUG_ASSERT(!db_stat);
   }
 
-  if (share->sequence && outparam->file)
+  if (share->sequence && outparam->file && sql_sequence_hton)
   {
     ha_sequence *file;
     /* SEQUENCE table. Create a sequence handler over the original handler */
@@ -4719,7 +4754,7 @@ enum open_frm_error open_table_from_share(THD *thd, TABLE_SHARE *share,
     }
 
     if (parse_vcol_defs(thd, &outparam->mem_root, outparam,
-                        &error_reported, mode))
+                        &error_reported, mode, frm_parser_mode))
     {
       error= OPEN_FRM_CORRUPTED;
       goto err;
@@ -4733,7 +4768,7 @@ enum open_frm_error open_table_from_share(THD *thd, TABLE_SHARE *share,
 
 #ifdef WITH_PARTITION_STORAGE_ENGINE
   bool work_part_info_used;
-  if (share->partition_info_str_len && outparam->file)
+  if (!frm_parser_mode && share->partition_info_str_len && outparam->file)
   {
   /*
     In this execution we must avoid calling thd->change_item_tree since
