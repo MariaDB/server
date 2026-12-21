@@ -1,0 +1,30 @@
+#
+# Test the after-auth certificate validation (MDEV-31855) with multiple
+# self-signed certificates: without a CA the client accepts a self-signed
+# server certificate only if it can validate the server's signature, which
+# the server computes over the certificate that was actually served. This
+# must work for both the RSA primary and the added ECDSA certificate.
+#
+# Note: the master.opt file restricts the server to TLS 1.2 so that the
+# requested cipher deterministically selects the certificate. In TLS 1.3
+# the cipher list does not select the certificate (the client's signature
+# algorithms do, and OpenSSL prefers ECDSA over RSA), so a client asking
+# for the RSA cipher could be served the ECDSA certificate instead.
+#
+--source include/not_embedded.inc
+--source include/have_ssl_communication.inc
+--source include/have_openssl.inc
+
+--disable_query_log
+create user ss@'%' identified via mysql_native_password using password('foo');
+--enable_query_log
+
+--echo # RSA self-signed certificate, validated through the password signature
+--exec $MYSQL --protocol tcp --host=localhost --port=$MASTER_MYPORT -uss -pfoo --ssl-verify-server-cert --ssl-cipher=ECDHE-RSA-AES128-GCM-SHA256 -e "SHOW STATUS LIKE 'Ssl_server_cert_type'"
+
+--echo # ECDSA self-signed certificate, validated through the password signature
+--exec $MYSQL --protocol tcp --host=localhost --port=$MASTER_MYPORT -uss -pfoo --ssl-verify-server-cert --ssl-cipher=ECDHE-ECDSA-AES128-GCM-SHA256 -e "SHOW STATUS LIKE 'Ssl_server_cert_type'"
+
+--disable_query_log
+drop user ss@'%';
+--enable_query_log
