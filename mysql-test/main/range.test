@@ -2613,6 +2613,14 @@ t1.c30=1 AND (t1.c31=t2.x OR t1.c31 IS NULL) AND t1.c31 < 1;
 DROP TABLE t1, t2;
 
 --echo #
+--echo #
+--echo # MDEV-43901: UBSAN: downcast to 'Item_row' (actual 'Item_cache_row') in Item_func_in::get_func_row_mm_tree
+--echo #
+CREATE TABLE t3 (c1 INT, c3 TINYINT, KEY i1 (c1));
+INSERT INTO t3 VALUES (18, NULL), (27, NULL), (NULL, NULL), (NULL, NULL), (NULL, -1), (NULL, NULL), (NULL, -1);
+SELECT c1 FROM t3 WHERE (c1, c3) IN ((0, 0), (1, 1), (NULL, NULL)) ORDER BY c1 LIMIT 1;
+DROP TABLE t3;
+
 --echo # End of 10.11 tests
 --echo #
 set global innodb_stats_persistent= @innodb_stats_persistent_save;
