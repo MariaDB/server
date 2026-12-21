@@ -489,6 +489,29 @@ set optimizer_replay_context='';
 SELECT a, b, v FROM t1;
 drop table t1;
 
+--echo #
+--echo # MDEV-42031: names needing quoting must be recorded and replayed
+--echo #
+create table `t;1` (`a)` int, `select` int, key(`a)`), key(`select`));
+insert into `t;1` select seq%3, seq%5 from seq_1_to_50;
+set optimizer_record_context=1;
+explain select * from `t;1` where `a)`=1 and `select`>2;
+select context into dumpfile "../../tmp/dump1.sql"
+from information_schema.optimizer_context;
+set optimizer_record_context=0;
+drop table `t;1`;
+--disable_query_log
+--disable_result_log
+--source "$MYSQLTEST_VARDIR/tmp/dump1.sql"
+--enable_query_log
+--enable_result_log
+set optimizer_replay_context='opt_context';
+--echo # Same query as above, must have same explain:
+explain select * from `t;1` where `a)`=1 and `select`>2;
+set optimizer_replay_context='';
+--remove_file "$MYSQLTEST_VARDIR/tmp/dump1.sql"
+drop table `t;1`;
+
 --echo # End of 13.1 tests
 
 --echo #

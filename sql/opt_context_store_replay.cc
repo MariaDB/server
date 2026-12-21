@@ -202,6 +202,9 @@ ST_FIELD_INFO optimizer_context_capture_info[]= {
 
 static void append_table_or_view_name(const TABLE_LIST *tbl, String *buf);
 static void append_base_table_name(const TABLE *table, String *buf);
+static void append_quoted_table_name(THD *thd, String *buf,
+                                     const LEX_CSTRING &db,
+                                     const LEX_CSTRING &table_name);
 
 static bool parse_range_cost_estimate(MEM_ROOT*, json_engine_t *je,
                                       String *err_buf, Cost_estimate *cost);
@@ -466,11 +469,10 @@ static bool get_create_table_stmt(THD *thd, TABLE_LIST *tbl, String *ddl)
     dumped script continues handing out NEXTVAL()s from where the
     original sequence had reached.
 
-  @return
-    false when no error occurred during the computation
+  @param quoted_tbl_name  "`db`.`seq`" as script text (not the hash key)
 */
 static void dump_sequence_current_value(THD *thd, TABLE_LIST *tbl,
-                                         const String *full_tbl_name,
+                                         const String *quoted_tbl_name,
                                          String &qry_ctx_script)
 {
   const char *key;
@@ -498,7 +500,7 @@ static void dump_sequence_current_value(THD *thd, TABLE_LIST *tbl,
     value= seq->reserved_until;
 
   qry_ctx_script.append(STRING_WITH_LEN("SELECT SETVAL("));
-  qry_ctx_script.append(*full_tbl_name);
+  qry_ctx_script.append(*quoted_tbl_name);
   qry_ctx_script.append(STRING_WITH_LEN(", "));
   qry_ctx_script.append_longlong(value);
   qry_ctx_script.append(STRING_WITH_LEN(");\n\n"));
@@ -553,10 +555,7 @@ static bool dump_sequence_placeholder(THD *thd, TABLE_LIST *tbl,
     return true;
 
   qry_ctx_script.append(STRING_WITH_LEN("CREATE SEQUENCE IF NOT EXISTS "));
-  append_identifier(thd, &qry_ctx_script, tbl->db.str, tbl->db.length);
-  qry_ctx_script.append(STRING_WITH_LEN("."));
-  append_identifier(thd, &qry_ctx_script, tbl->table_name.str,
-                    tbl->table_name.length);
+  append_quoted_table_name(thd, &qry_ctx_script, tbl->db, tbl->table_name);
   qry_ctx_script.append(STRING_WITH_LEN(";\n\n"));
 
   return false;
@@ -734,13 +733,13 @@ static bool store_db_ddl(THD *thd, HASH *db_name_hash, String &script,
       return true; // OOM
 
     script.append(STRING_WITH_LEN("CREATE DATABASE IF NOT EXISTS "));
-    script.append(db_name, db_name_len);
+    append_script_identifier(thd, &script, db_name, db_name_len);
     script.append(STRING_WITH_LEN(";\n\n"));
 
     if (req_use_db_stmt)
     {
       script.append(STRING_WITH_LEN("USE "));
-      script.append(db_name, db_name_len);
+      append_script_identifier(thd, &script, db_name, db_name_len);
       script.append(STRING_WITH_LEN(";\n\n"));
     }
   }
@@ -879,8 +878,11 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
   {
     StringBuffer<1024> ddl;
     StringBuffer<256> full_tbl_name;
+    StringBuffer<256> quoted_tbl_name;
     LEX_CSTRING *tbl_name_key= nullptr;
     append_table_or_view_name(tbl, &full_tbl_name);
+
+    append_quoted_table_name(thd, &quoted_tbl_name, tbl->db, tbl->table_name);
 
     /*
       A query can use the same table multiple times. Do not dump the
@@ -901,7 +903,7 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
         continue;
       my_hash_delete(&dep_seq_hash, dep_seq);
       qry_ctx_script.append(STRING_WITH_LEN("DROP SEQUENCE IF EXISTS "));
-      qry_ctx_script.append(full_tbl_name);
+      qry_ctx_script.append(quoted_tbl_name);
       qry_ctx_script.append(STRING_WITH_LEN(";\n\n"));
     }
     else
@@ -952,7 +954,7 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
     /* Add CREATE TABLE|VIEW statement */
     if (tbl->is_view())
     {
-      get_create_view_stmt(thd, tbl, &full_tbl_name, &ddl);
+      get_create_view_stmt(thd, tbl, &quoted_tbl_name, &ddl);
     }
     else
     {
@@ -978,7 +980,7 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
     */
     if (tbl->table->s->sequence)
     {
-      dump_sequence_current_value(thd, tbl, &full_tbl_name,
+      dump_sequence_current_value(thd, tbl, &quoted_tbl_name,
                                   qry_ctx_script);
       continue;
     }
@@ -1339,7 +1341,8 @@ void Optimizer_context_recorder::record_table_row(TABLE *tbl, int row_index)
                     "REPLACE(REPLACE(@@sql_mode,'STRICT_ALL_TABLES',''),"
                     "'STRICT_TRANS_TABLES','') FOR\n"));
   output.append(STRING_WITH_LEN("REPLACE INTO "));
-  append_base_table_name(tbl, &output);
+  append_quoted_table_name(tbl->in_use, &output, tbl->s->db,
+                           tbl->s->table_name);
   format_and_store_row(tbl, tbl->record[row_index], true, " VALUES ", false, output);
   table_context_for_store *table_ctx= get_table_context(tbl);
 
@@ -1376,7 +1379,7 @@ void Optimizer_context_recorder::record_subquery_exec(Item_subselect *subq)
 */
 static void append_base_table_name(const TABLE *table, String *buf)
 {
-  // TODO : eventually we'll need quoting.
+  // Intentionally not quoted: this is a lookup key, not script text.
   buf->append(table->s->db.str, table->s->db.length);
   buf->append(STRING_WITH_LEN("."));
   buf->append(table->s->table_name.str, table->s->table_name.length);
@@ -1391,10 +1394,32 @@ static void append_base_table_name(const TABLE *table, String *buf)
 */
 static void append_table_or_view_name(const TABLE_LIST *tbl, String *buf)
 {
-  // TODO : eventually we'll need quoting.
+  // Intentionally not quoted: this is a lookup key, not script text.
   buf->append(tbl->db.str, tbl->db.length);
   buf->append(STRING_WITH_LEN("."));
   buf->append(tbl->table_name.str, tbl->table_name.length);
+}
+
+
+bool append_script_identifier(THD *thd, String *packet, const char *name,
+                              size_t length)
+{
+  Sql_mode_instant_remove sms(thd, MODE_ANSI_QUOTES);
+  return append_identifier(thd, packet, name, length);
+}
+
+
+/*
+  Store "db_name.table_name" with both names quoted, for a statement in
+  the script. A name can hold any character, such as a semicolon
+*/
+static void append_quoted_table_name(THD *thd, String *buf,
+                                     const LEX_CSTRING &db,
+                                     const LEX_CSTRING &table_name)
+{
+  append_script_identifier(thd, buf, db.str, db.length);
+  buf->append(STRING_WITH_LEN("."));
+  append_script_identifier(thd, buf, table_name.str, table_name.length);
 }
 
 

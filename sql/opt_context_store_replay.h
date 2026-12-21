@@ -36,6 +36,15 @@ class Range_print_enumerator;
 class table_context_for_store;
 class Multi_range_read_const_call_record;
 
+/*
+  Append an identifier to the optimizer context script. Always backtick
+  quoted when quoting is needed: the script is replayed under the sql_mode
+  saved in it, which can differ from the current one (e.g. ANSI_QUOTES
+  inside a trigger body).
+*/
+bool append_script_identifier(THD *thd, String *packet, const char *name,
+                              size_t length);
+
 void init_optimizer_context_recorder_if_needed(THD *thd,
                                                const TABLE_LIST *query_tables);
 
