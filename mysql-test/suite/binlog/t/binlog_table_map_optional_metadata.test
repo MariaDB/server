@@ -332,3 +332,17 @@ SET SESSION debug_dbug = '';
 SET GLOBAL binlog_row_metadata = NO_LOG;
 DROP TABLE t1;
 RESET MASTER;
+
+--echo #
+--echo # MDEV-33884 mysqlbinlog --print-table-metadata is missing LF after
+--echo # INVALID_TYPE
+--echo #
+SET @save_mysql56_temporal_format= @@GLOBAL.mysql56_temporal_format;
+SET GLOBAL mysql56_temporal_format= OFF;
+CREATE TABLE t1 (a DATETIME, b INT, c TIME NOT NULL, d INT);
+SET GLOBAL mysql56_temporal_format= @save_mysql56_temporal_format;
+INSERT INTO t1 VALUES (NULL, NULL, '10:10:10', 1);
+--source include/print_optional_metadata.inc
+
+DROP TABLE t1;
+RESET MASTER;
