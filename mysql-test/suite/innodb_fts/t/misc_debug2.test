@@ -30,3 +30,23 @@ set debug_dbug="+d,fts_instrument_sync_request";
 UPDATE t1 SET f1="mariadb";
 set debug_dbug=@save_dbug;
 DROP TABLE t1;
+
+--echo #
+--echo # MDEV-37883 Assertion failure on trx->error_state in
+--echo #     que_eval_sql() called by trx_t::drop_table()
+--echo #
+call mtr.add_suppression("InnoDB: The InnoDB system tablespace ran out of space.");
+call mtr.add_suppression("InnoDB: Unable to drop table");
+call mtr.add_suppression("InnoDB: DROP TABLE `test`.`t1`: Out of disk space");
+call mtr.add_suppression("InnoDB: Unable to remove FTS tables");
+call mtr.add_suppression("InnoDB: \\(Out of disk space\\) during SYNC");
+let $restart_parameters= --innodb_file_per_table=0 --innodb-undo-tablespaces=0 --innodb-data-file-path=ibdata1:12M;
+--source include/restart_mysqld.inc
+CREATE TABLE t1(a LONGTEXT, FULLTEXT(a))ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO t1 VALUES (REPEAT('a',1048576)),(REPEAT('a',1048576));
+--error ER_RECORD_FILE_FULL
+DROP TABLE t1;
+let $restart_parameters=;
+--source include/restart_mysqld.inc
+DROP TABLE t1;
+--source include/force_restart.inc
