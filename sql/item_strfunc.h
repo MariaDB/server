@@ -358,6 +358,7 @@ public:
   Item_func_concat_operator_oracle(THD *thd, Item *a, Item *b)
    :Item_func_concat(thd, a, b)
   { }
+  table_map not_null_tables() const override { return 0; }
   String *val_str(String *) override;
   const Schema *schema() const override { return &oracle_schema_ref; }
   void print(String *str, enum_query_type query_type) override
@@ -500,6 +501,8 @@ class Item_func_replace_oracle :public Item_func_replace
 public:
   Item_func_replace_oracle(THD *thd, Item *org, Item *find, Item *replace):
     Item_func_replace(thd, org, find, replace) {}
+  table_map not_null_tables() const override
+  { return args[0]->not_null_tables(); }
   String *val_str(String *to) override
   { return val_str_internal(to, true); };
   const Schema *schema() const override { return &oracle_schema_ref; }
@@ -567,6 +570,8 @@ public:
   Item_func_regexp_replace_oracle(THD *thd, Item *a, Item *b, Item *c)
    :Item_func_regexp_replace(thd, a, b, c)
   {}
+  table_map not_null_tables() const override
+  { return args[0]->not_null_tables() | args[1]->not_null_tables(); }
   const Schema *schema() const override { return &oracle_schema_ref; }
   bool fix_length_and_dec(THD *thd) override
   {
@@ -1007,6 +1012,8 @@ public:
     Item_str_ascii_checksum_func(thd, a), alg(NEW), deflt(1) {}
   Item_func_password(THD *thd, Item *a, PW_Alg al):
     Item_str_ascii_checksum_func(thd, a), alg(al), deflt(0) {}
+  table_map not_null_tables() const override
+  { return alg == NEW ? 0 : args[0]->not_null_tables(); }
   String *val_str_ascii(String *str) override;
   bool fix_fields(THD *thd, Item **ref) override;
   bool fix_length_and_dec(THD *thd) override
@@ -1383,6 +1390,8 @@ class Item_func_elt :public Item_str_func
 {
 public:
   Item_func_elt(THD *thd, List<Item> &list): Item_str_func(thd, list) {}
+  table_map not_null_tables() const override
+  { return args[0]->not_null_tables(); }
   double val_real() override;
   longlong val_int() override;
   String *val_str(String *str) override;
@@ -1405,6 +1414,8 @@ class Item_func_make_set :public Item_str_func
 
 public:
   Item_func_make_set(THD *thd, List<Item> &list): Item_str_func(thd, list) {}
+  table_map not_null_tables() const override
+  { return args[0]->not_null_tables(); }
   String *val_str(String *str) override;
   bool fix_length_and_dec(THD *thd) override;
   LEX_CSTRING func_name_cstring() const override
@@ -1455,6 +1466,7 @@ public:
   { collation.set(cs); }
   String *val_str(String *) override;
   void append_char(String * str, int32 num);
+  table_map not_null_tables() const override { return 0; }
   bool fix_length_and_dec(THD *thd) override
   {
     max_length= arg_count * 4;
@@ -1478,6 +1490,8 @@ class Item_func_chr :public Item_func_char
 public:
   Item_func_chr(THD *thd, Item *arg1, CHARSET_INFO *cs):
     Item_func_char(thd, arg1, cs) {}
+  table_map not_null_tables() const override
+  { return Item_str_func::not_null_tables(); }
   String *val_str(String *) override;
   bool fix_length_and_dec(THD *thd) override
   {

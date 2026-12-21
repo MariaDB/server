@@ -474,6 +474,33 @@ Item_bool_rowready_func2::value_depends_on_sql_mode() const
 }
 
 
+static table_map row_first_element_not_null_tables(Item *item)
+{
+  while (item->type() == Item::ROW_ITEM)
+    item= item->element_index(0);
+  return item->not_null_tables();
+}
+
+
+table_map Item_bool_rowready_func2::not_null_tables() const
+{
+  if (args[0]->cols() == 1)
+    return Item_bool_func2_with_rev::not_null_tables();
+  switch (functype()) {
+  case EQ_FUNC:
+    return is_top_level_item() ? not_null_tables_cache : 0;
+  case LT_FUNC:
+  case LE_FUNC:
+  case GT_FUNC:
+  case GE_FUNC:
+    return row_first_element_not_null_tables(args[0]) |
+           row_first_element_not_null_tables(args[1]);
+  default:
+    return 0;
+  }
+}
+
+
 bool Item_bool_rowready_func2::fix_length_and_dec(THD *thd)
 {
   max_length= 1;				     // Function returns 0 or 1
@@ -4498,6 +4525,12 @@ Item_func_in::eval_not_null_tables(void *opt_arg)
 
   if (Item_func_opt_neg::eval_not_null_tables(NULL))
     return 1;
+
+  if (args[0]->cols() > 1 && (negated || !is_top_level_item()))
+  {
+    not_null_tables_cache= 0;
+    return 0;
+  }
 
   /* not_null_tables_cache == union(T1(e),union(T1(ei))) */
   if (is_top_level_item() && negated)

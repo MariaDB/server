@@ -1038,6 +1038,7 @@ class Item_func_isclosed: public Item_long_func_args_geometry
 public:
   Item_func_isclosed(THD *thd, Item *a)
    :Item_long_func_args_geometry(thd, a) {}
+  table_map not_null_tables() const override { return 0; }
   longlong val_int() override;
   LEX_CSTRING func_name_cstring() const override
   {

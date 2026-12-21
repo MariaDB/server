@@ -2254,6 +2254,22 @@ bool Item_func_json_array_append::fix_length_and_dec(THD *thd)
 }
 
 
+static table_map json_doc_and_paths_not_null_tables(Item **args,
+                                                    uint arg_count)
+{
+  table_map map= args[0]->not_null_tables();
+  for (uint n= 1; n < arg_count; n+= 2)
+    map|= args[n]->not_null_tables();
+  return map;
+}
+
+
+table_map Item_func_json_array_append::not_null_tables() const
+{
+  return json_doc_and_paths_not_null_tables(args, arg_count);
+}
+
+
 String *Item_func_json_array_append::val_str(String *str)
 {
   json_engine_t je;
@@ -3498,6 +3514,12 @@ bool Item_func_json_insert::fix_length_and_dec(THD *thd)
   fix_char_length_ulonglong(char_length);
   set_maybe_null();
   return FALSE;
+}
+
+
+table_map Item_func_json_insert::not_null_tables() const
+{
+  return json_doc_and_paths_not_null_tables(args, arg_count);
 }
 
 
