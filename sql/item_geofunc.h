@@ -815,6 +815,8 @@ public:
         return SP_WITHIN_FUNC;
       case SP_WITHIN_FUNC:
         return SP_CONTAINS_FUNC;
+      case SP_COVEREDBY_FUNC:
+        return SP_CONTAINS_FUNC;
       default:
         return spatial_rel;
     }
