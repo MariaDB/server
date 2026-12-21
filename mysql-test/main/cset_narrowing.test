@@ -167,3 +167,87 @@ drop table t1, t10;
 
 set optimizer_switch=@tmp_csetn_os;
 
+
+--echo # Start of 11.4 tests
+
+--echo #
+--echo # MDEV-41725: Wrong result with cset_narrowing=on when a utf8mb4 constant
+--echo # compared to a utf8mb3 key column is not utf8mb4_general_ci
+--echo #
+SET @save_optimizer_switch= @@optimizer_switch;
+SET @save_character_set_client= @@character_set_client;
+SET @save_character_set_results= @@character_set_results;
+SET @save_collation_connection= @@collation_connection;
+
+SET optimizer_switch='cset_narrowing=on';
+SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+CREATE TABLE t1 (a VARCHAR(10) CHARACTER SET utf8mb3 COLLATE utf8mb3_general_ci,
+                 b VARCHAR(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci,
+                 KEY(a));
+INSERT INTO t1 VALUES (_utf8mb3 0xEFBFBD, _utf8mb4 0xF09F9880), ('a', 'a');
+
+--echo # Jira test case: ref access with utf8mb4_unicode_ci connection collation
+EXPLAIN SELECT HEX(a), HEX(b) FROM t1 WHERE a = b AND b = '😀';
+SELECT HEX(a), HEX(b) FROM t1 WHERE a = b AND b = '😀';
+SELECT HEX(a), HEX(b) FROM t1 IGNORE INDEX(a) WHERE a = b AND b = '😀';
+
+--echo # Range access (get_mm_leaf) with non-general_ci utf8mb4 constant
+EXPLAIN SELECT HEX(a), HEX(b) FROM t1 FORCE INDEX(a) WHERE a = b AND b IN ('😀', 'z');
+SELECT HEX(a), HEX(b) FROM t1 FORCE INDEX(a) WHERE a = b AND b IN ('😀', 'z');
+SELECT HEX(a), HEX(b) FROM t1 IGNORE INDEX(a) WHERE a = b AND b IN ('😀', 'z');
+DROP TABLE t1;
+
+--echo # Same query with utf8mb4_bin connection collation
+SET NAMES utf8mb4 COLLATE utf8mb4_bin;
+CREATE TABLE t1 (a VARCHAR(10) CHARACTER SET utf8mb3 COLLATE utf8mb3_general_ci,
+                 b VARCHAR(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci,
+                 KEY(a));
+INSERT INTO t1 VALUES (_utf8mb3 0xEFBFBD, _utf8mb4 0xF09F9880), ('a', 'a');
+SELECT HEX(a), HEX(b) FROM t1 WHERE a = b AND b = '😀';
+SELECT HEX(a), HEX(b) FROM t1 IGNORE INDEX(a) WHERE a = b AND b = '😀';
+DROP TABLE t1;
+
+--echo # Controls: indexed and IGNORE INDEX results must be identical
+SET NAMES utf8mb4;
+CREATE TABLE t1 (a VARCHAR(10) CHARACTER SET utf8mb3 COLLATE utf8mb3_general_ci, KEY(a));
+INSERT INTO t1 VALUES (_utf8mb3 0xEFBFBD), ('a');
+SELECT HEX(a) FROM t1 WHERE a = _utf8mb4 0xF09F9880 COLLATE utf8mb4_unicode_ci;
+SELECT HEX(a) FROM t1 IGNORE INDEX(a) WHERE a = _utf8mb4 0xF09F9880 COLLATE utf8mb4_unicode_ci;
+SELECT HEX(a) FROM t1 WHERE a = _utf8mb4 0xF09F9880 COLLATE utf8mb4_unicode_520_ci;
+SELECT HEX(a) FROM t1 IGNORE INDEX(a) WHERE a = _utf8mb4 0xF09F9880 COLLATE utf8mb4_unicode_520_ci;
+SELECT HEX(a) FROM t1 WHERE a = _utf8mb4 0xF09F9880 COLLATE utf8mb4_bin;
+SELECT HEX(a) FROM t1 IGNORE INDEX(a) WHERE a = _utf8mb4 0xF09F9880 COLLATE utf8mb4_bin;
+SELECT HEX(a) FROM t1 WHERE a = _utf8mb4 0xF09F9880 COLLATE utf8mb4_general_ci;
+SELECT HEX(a) FROM t1 IGNORE INDEX(a) WHERE a = _utf8mb4 0xF09F9880 COLLATE utf8mb4_general_ci;
+DROP TABLE t1;
+
+--echo # Reviewer cases: utf8mb4_bin column must not propagate constants or raise ERROR 1267
+SET NAMES utf8mb4;
+CREATE TABLE t1 (a VARCHAR(10) CHARACTER SET utf8mb3 COLLATE utf8mb3_general_ci,
+                 b VARCHAR(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,
+                 KEY(a));
+INSERT INTO t1 VALUES ('a', 'A');
+SELECT * FROM t1 WHERE a = b AND b = 'A';
+SELECT * FROM t1 IGNORE INDEX(a) WHERE a = b AND b = 'A';
+DELETE FROM t1;
+SELECT * FROM t1 WHERE a = b AND b = '😀';
+SELECT * FROM t1 IGNORE INDEX(a) WHERE a = b AND b = '😀';
+DROP TABLE t1;
+
+--echo # utf8mb4_bin column, the table holds U+FFFD: the index lookup may find it,
+--echo # the comparison must still reject it
+CREATE TABLE t1 (a VARCHAR(10) CHARACTER SET utf8mb3 COLLATE utf8mb3_general_ci,
+                 b VARCHAR(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,
+                 KEY(a));
+INSERT INTO t1 VALUES (_utf8mb3 0xEFBFBD, _utf8mb4 0xF09F9880);
+SELECT HEX(a), HEX(b) FROM t1 WHERE a = b AND b = '😀';
+SELECT HEX(a), HEX(b) FROM t1 IGNORE INDEX(a) WHERE a = b AND b = '😀';
+DROP TABLE t1;
+
+SET optimizer_switch= @save_optimizer_switch;
+SET character_set_client= @save_character_set_client;
+SET character_set_results= @save_character_set_results;
+SET collation_connection= @save_collation_connection;
+
+--echo # End of 11.4 tests

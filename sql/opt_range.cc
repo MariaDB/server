@@ -9459,7 +9459,8 @@ SEL_ARG *Field_str::get_mm_leaf(RANGE_OPT_PARAM *prm, KEY_PART *key_part,
       See cset_narrowing.h for more details.
     */
     bool do_narrowing=
-      Utf8_narrow::should_do_narrowing(this, value->collation.collation);
+      Utf8_narrow::should_do_narrowing_for_key_value(
+        this, value->collation.collation);
     Utf8_narrow narrow(this, do_narrowing);
 
     err= value->save_in_field_no_warnings(this, 1);

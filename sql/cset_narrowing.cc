@@ -33,3 +33,12 @@ bool Utf8_narrow::should_do_narrowing(const THD *thd,
            value_cset == &my_charset_utf8mb4_general_ci;
 }
 
+bool Utf8_narrow::should_do_narrowing_for_key_value(const THD *thd,
+                                                    CHARSET_INFO *field_cset,
+                                                    CHARSET_INFO *value_cset)
+{
+  return optimizer_flag(thd, OPTIMIZER_SWITCH_CSET_NARROWING) &&
+           field_cset == &my_charset_utf8mb3_general_ci &&
+           !strcmp(value_cset->cs_name.str, MY_UTF8MB4);
+}
+

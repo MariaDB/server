@@ -49,12 +49,19 @@ public:
 
 /*
   A class to temporary change a field that uses utf8mb3_general_ci to enable
-  correct lookup key construction from string value in utf8mb4_general_ci
+  correct lookup key construction from a string value in utf8mb4 (when the
+  comparison uses utf8mb4_general_ci).
+
+  should_do_narrowing() checks whether a comparison or equality propagation
+  can use narrowing (requires utf8mb4_general_ci).
+  should_do_narrowing_for_key_value() checks whether a value being written
+  into a lookup key should be narrowed (allows any utf8mb4 collation).
 
   Intended usage:
 
     // can do this in advance:
-    bool do_narrowing= Utf8_narrow::should_do_narrowing(field, value_cset);
+    bool do_narrowing=
+      Utf8_narrow::should_do_narrowing_for_key_value(field, value_cset);
     ...
 
     // This sets the field to do narrowing if necessary:
@@ -81,6 +88,18 @@ public:
     CHARSET_INFO *field_cset= field->charset();
     THD *thd= field->table->in_use;
     return should_do_narrowing(thd, field_cset, value_cset);
+  }
+
+  static bool should_do_narrowing_for_key_value(const THD *thd,
+                                                CHARSET_INFO *field_cset,
+                                                CHARSET_INFO *value_cset);
+
+  static bool should_do_narrowing_for_key_value(const Field *field,
+                                                CHARSET_INFO *value_cset)
+  {
+    CHARSET_INFO *field_cset= field->charset();
+    THD *thd= field->table->in_use;
+    return should_do_narrowing_for_key_value(thd, field_cset, value_cset);
   }
 
   Utf8_narrow(Field *field_arg, bool is_applicable)
