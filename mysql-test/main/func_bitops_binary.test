@@ -707,6 +707,7 @@ CREATE TABLE t (id INT, a VARBINARY(4));
 INSERT INTO t VALUES (2,x'01'),(2,x'0203'),(2, x'03');
 
 --echo # BUG if error: each frame holds one value
+--sorted_result
 SELECT id, HEX(BIT_OR(a) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW)) FROM t;
 
 DROP TABLE t;
