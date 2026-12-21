@@ -812,7 +812,8 @@ static inline bool frame_is_streaming_compatible(Window_spec *win_spec)
 }
 
 static Item_window_func *
-find_longest_compatible_order(const List<Item_window_func> &win_funcs)
+find_longest_compatible_order(THD *thd,
+                              const List<Item_window_func> &win_funcs)
 {
   if (win_funcs.elements == 0)
     return nullptr;
@@ -834,7 +835,9 @@ find_longest_compatible_order(const List<Item_window_func> &win_funcs)
   it.rewind();
 
   Window_spec *longest_spec= longest->window_spec;
-  longest_spec->join_partition_and_order_lists();
+  ORDER *longest_order= concat_order_lists(
+      thd->mem_root, longest->window_spec->partition_list->first,
+      longest->window_spec->order_list->first);
 
   // Check compatibility with other window function frames
   while ((win_func= it++))
@@ -843,9 +846,9 @@ find_longest_compatible_order(const List<Item_window_func> &win_funcs)
       continue;
     Window_spec *spec= win_func->window_spec;
     spec->join_partition_and_order_lists();
-    int cmp= compare_order_lists(longest_spec->partition_list,
-                                 longest_spec->win_spec_number,
-                                 spec->partition_list, spec->win_spec_number);
+    int cmp= compare_order_lists(longest_order, longest_spec->win_spec_number,
+                                 spec->partition_list->first,
+                                 spec->win_spec_number);
     spec->disjoin_partition_and_order_lists();
     if (!(cmp == CMP_EQ || cmp == CMP_GT_C))
     {
@@ -853,7 +856,6 @@ find_longest_compatible_order(const List<Item_window_func> &win_funcs)
       break;
     }
   }
-  longest_spec->disjoin_partition_and_order_lists();
   return longest;
 }
 
@@ -906,7 +908,7 @@ bool have_streaming_window_funcs(THD *thd, List<Item_window_func> &win_funcs,
     return false;
 
   Item_window_func *win_func_with_longest_order=
-      find_longest_compatible_order(win_funcs);
+      find_longest_compatible_order(thd, win_funcs);
   if (!win_func_with_longest_order)
     return false;
 

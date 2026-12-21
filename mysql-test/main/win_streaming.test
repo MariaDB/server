@@ -421,6 +421,24 @@ DROP FUNCTION nd;
 
 DROP TABLE tg, t2;
 
+# Named windows: two functions sharing a named window + a third function with a
+# compatible inline spec should stream.
+--let $q= pk, a, b, row_number() OVER w AS rn, rank() OVER w AS rnk, dense_rank() OVER (PARTITION BY a ORDER BY b, pk) AS drnk FROM t1 WINDOW w AS (PARTITION BY a ORDER BY b, pk)
+eval EXPLAIN EXTENDED SELECT $q;
+--sorted_result
+eval SELECT $q;
+--sorted_result
+eval SELECT SQL_BUFFER_RESULT $q;
+
+# Named windows: two functions extending the same named window with incompatible
+# ORDER BY clauses must materialize and match SQL_BUFFER_RESULT.
+--let $q= pk, a, b, rank() OVER (w ORDER BY b) AS r1, rank() OVER (w ORDER BY b DESC) AS r2 FROM t1 WINDOW w AS (PARTITION BY a)
+eval EXPLAIN EXTENDED SELECT $q;
+--sorted_result
+eval SELECT $q;
+--sorted_result
+eval SELECT SQL_BUFFER_RESULT $q;
+
 DROP TABLE t1;
 
 --enable_warnings
