@@ -4824,4 +4824,46 @@ drop sequence s1;
 --enable_cursor_protocol
 --enable_ps2_protocol
 
+--echo #
+--echo # MDEV-42634 JSON_SCHEMA_VALID returns inverted results for length and count bounds above 32-bit range
+--echo #
+
+SELECT JSON_SCHEMA_VALID('{"maxLength":2147483647}', '"abc"') AS r1,
+       JSON_SCHEMA_VALID('{"maxLength":2147483648}', '"abc"') AS r2,
+       JSON_SCHEMA_VALID('{"maxLength":4294967297}', '"abc"') AS r3,
+       JSON_SCHEMA_VALID('{"maxLength":18446744073709551615}', '"abc"') AS r4;
+
+SELECT JSON_SCHEMA_VALID('{"minLength":2147483647}', '"abc"') AS r1,
+       JSON_SCHEMA_VALID('{"minLength":2147483648}', '"abc"') AS r2,
+       JSON_SCHEMA_VALID('{"minLength":4294967297}', '"abc"') AS r3,
+       JSON_SCHEMA_VALID('{"minLength":18446744073709551615}', '"abc"') AS r4;
+
+SELECT JSON_SCHEMA_VALID('{"maxItems":2147483647}', '[1,2]') AS r1,
+       JSON_SCHEMA_VALID('{"maxItems":2147483648}', '[1,2]') AS r2,
+       JSON_SCHEMA_VALID('{"maxItems":4294967297}', '[1,2]') AS r3,
+       JSON_SCHEMA_VALID('{"maxItems":18446744073709551615}', '[1,2]') AS r4;
+
+SELECT JSON_SCHEMA_VALID('{"minItems":2147483647}', '[1,2]') AS r1,
+       JSON_SCHEMA_VALID('{"minItems":2147483648}', '[1,2]') AS r2,
+       JSON_SCHEMA_VALID('{"minItems":4294967297}', '[1,2]') AS r3,
+       JSON_SCHEMA_VALID('{"minItems":18446744073709551615}', '[1,2]') AS r4;
+
+SELECT JSON_SCHEMA_VALID('{"maxProperties":2147483647}', '{"a":1}') AS r1,
+       JSON_SCHEMA_VALID('{"maxProperties":2147483648}', '{"a":1}') AS r2,
+       JSON_SCHEMA_VALID('{"maxProperties":4294967297}', '{"a":1}') AS r3,
+       JSON_SCHEMA_VALID('{"maxProperties":18446744073709551615}', '{"a":1}') AS r4;
+
+SELECT JSON_SCHEMA_VALID('{"minProperties":2147483647}', '{"a":1}') AS r1,
+       JSON_SCHEMA_VALID('{"minProperties":2147483648}', '{"a":1}') AS r2,
+       JSON_SCHEMA_VALID('{"minProperties":4294967297}', '{"a":1}') AS r3,
+       JSON_SCHEMA_VALID('{"minProperties":18446744073709551615}', '{"a":1}') AS r4;
+
+SELECT JSON_SCHEMA_VALID('{"maxLength":2}', '"abc"') AS max_small,
+       JSON_SCHEMA_VALID('{"minLength":2}', '"abc"') AS min_small;
+
+SELECT JSON_SCHEMA_VALID('{"maxLength":2.5}', '"ab"') AS max_ab,
+       JSON_SCHEMA_VALID('{"maxLength":2.5}', '"abc"') AS max_abc,
+       JSON_SCHEMA_VALID('{"minLength":2.5}', '"ab"') AS min_ab,
+       JSON_SCHEMA_VALID('{"minLength":2.5}', '"abc"') AS min_abc;
+
 --echo # End of 11.4 tests
