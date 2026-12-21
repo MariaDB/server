@@ -1,0 +1,79 @@
+include/master-slave.inc
+[connection master]
+connection master;
+CREATE TABLE t1 (m INT, i INT, PRIMARY KEY (m, i)) ENGINE=InnoDB;
+connection slave;
+include/stop_slave.inc
+SET @old_threads= @@GLOBAL.slave_parallel_threads;
+SET @old_mode= @@GLOBAL.slave_parallel_mode;
+SET GLOBAL slave_parallel_threads= 4;
+SET time_zone= '+00:00';
+#
+# The slave stops at the same transaction in every parallel mode.
+# Transactions alternate between two domains, so they can run in
+# parallel.
+#
+connection master;
+connection slave;
+SET GLOBAL slave_parallel_mode= conservative;
+# slave_parallel_mode= conservative, stop before i = 6.
+START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= '2027-01-15 08:01:46';
+include/wait_for_slave_sql_to_stop.inc
+SELECT m, COUNT(*), MAX(i) FROM t1 GROUP BY m ORDER BY m;
+m	COUNT(*)	MAX(i)
+1	5	5
+include/stop_slave_io.inc
+connection master;
+connection slave;
+SET GLOBAL slave_parallel_mode= optimistic;
+# slave_parallel_mode= optimistic, stop before i = 6.
+START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= '2027-01-15 08:03:26';
+include/wait_for_slave_sql_to_stop.inc
+SELECT m, COUNT(*), MAX(i) FROM t1 GROUP BY m ORDER BY m;
+m	COUNT(*)	MAX(i)
+1	10	10
+2	5	5
+include/stop_slave_io.inc
+connection master;
+connection slave;
+SET GLOBAL slave_parallel_mode= aggressive;
+# slave_parallel_mode= aggressive, stop before i = 6.
+START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= '2027-01-15 08:05:06';
+include/wait_for_slave_sql_to_stop.inc
+SELECT m, COUNT(*), MAX(i) FROM t1 GROUP BY m ORDER BY m;
+m	COUNT(*)	MAX(i)
+1	10	10
+2	10	10
+3	5	5
+include/stop_slave_io.inc
+#
+# With MASTER_DELAY, the slave stops at once instead of waiting out
+# the delay for a transaction it will not apply.
+#
+CHANGE MASTER TO MASTER_DELAY= 3600;
+connection master;
+INSERT INTO t1 VALUES (4, 1);
+connection slave;
+SET GLOBAL slave_parallel_threads= 4;
+START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= '2000-01-01 00:00:00';
+include/wait_for_slave_sql_to_stop.inc
+SELECT COUNT(*) FROM t1 WHERE m = 4;
+COUNT(*)
+0
+include/stop_slave_io.inc
+SET GLOBAL slave_parallel_threads= 0;
+START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= '2000-01-01 00:00:00';
+include/wait_for_slave_sql_to_stop.inc
+SELECT COUNT(*) FROM t1 WHERE m = 4;
+COUNT(*)
+0
+include/stop_slave_io.inc
+CHANGE MASTER TO MASTER_DELAY= 0;
+SET GLOBAL slave_parallel_mode= @old_mode;
+SET GLOBAL slave_parallel_threads= @old_threads;
+include/start_slave.inc
+connection master;
+DROP TABLE t1;
+connection slave;
+include/rpl_end.inc
+# End of rpl_until_timestamp_parallel.test
