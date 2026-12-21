@@ -3551,3 +3551,56 @@ DROP DATABASE dump_generated;
 USE test;
 
 --echo # End of 13.2 tests
+
+--echo #
+--echo # MDEV-35744 Add new option for mariadb-dump to ignore all views
+--echo #
+
+CREATE DATABASE mdev35744;
+USE mdev35744;
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1),(2);
+CREATE VIEW v1 AS SELECT a FROM t1;
+CREATE VIEW v2 AS SELECT a FROM v1;
+CREATE TABLE t_gone (b INT);
+CREATE VIEW v_broken AS SELECT b FROM t_gone;
+DROP TABLE t_gone;
+
+--echo # No placeholder view, no DROP TABLE and no CREATE VIEW for any view
+--exec $MYSQL_DUMP --skip-comments --ignore-views mdev35744
+
+--echo # --skip-ignore-views brings the views back
+--exec $MYSQL_DUMP --compact --ignore-views --skip-ignore-views mdev35744 t1 v1 v2
+
+--echo # --databases
+--exec $MYSQL_DUMP --compact --ignore-views --databases mdev35744
+
+--echo # Views named on the command line are skipped as well
+--exec $MYSQL_DUMP --compact --ignore-views mdev35744 t1 v1 v2
+
+--echo # Only views named on the command line
+--exec $MYSQL_DUMP --compact --ignore-views mdev35744 v1 v2
+
+--echo # --xml
+--exec $MYSQL_DUMP --compact --skip-create-options --ignore-views --xml mdev35744
+
+--echo # --tab writes no .sql file for views
+--mkdir $MYSQLTEST_VARDIR/tmp/mdev35744
+--exec $MYSQL_DUMP --ignore-views --tab=$MYSQLTEST_VARDIR/tmp/mdev35744 mdev35744
+--list_files $MYSQLTEST_VARDIR/tmp/mdev35744
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp/mdev35744 *
+--rmdir $MYSQLTEST_VARDIR/tmp/mdev35744
+
+--echo # Dump/reload roundtrip
+--exec $MYSQL_DUMP --ignore-views mdev35744 > $MYSQLTEST_VARDIR/tmp/mdev35744.sql
+DROP DATABASE mdev35744;
+CREATE DATABASE mdev35744;
+--exec $MYSQL mdev35744 < $MYSQLTEST_VARDIR/tmp/mdev35744.sql
+--remove_file $MYSQLTEST_VARDIR/tmp/mdev35744.sql
+SHOW FULL TABLES FROM mdev35744;
+SELECT * FROM mdev35744.t1;
+
+DROP DATABASE mdev35744;
+USE test;
+
+--echo # End of 13.3 tests
