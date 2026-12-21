@@ -167,6 +167,25 @@ SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
 --source include/shutdown_mysqld.inc
 
 --echo #
+--echo # Test 15: --ssl-cert-add/--ssl-key-add imply --ssl, like the other
+--echo # ssl options, so they override an earlier --skip-ssl
+--echo #
+--let $restart_parameters=--skip-ssl --ssl-cert-add=$ecdsa_cert --ssl-key-add=$ecdsa_key
+--source include/start_mysqld.inc
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+SHOW VARIABLES LIKE 'have_ssl';
+--source include/shutdown_mysqld.inc
+
+--echo #
+--echo # Test 16: an explicit --skip-ssl after the adds still disables SSL
+--echo #
+--let $restart_parameters=--ssl-cert-add=$ecdsa_cert --ssl-key-add=$ecdsa_key --skip-ssl
+--source include/start_mysqld.inc
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+SHOW VARIABLES LIKE 'have_ssl';
+--source include/shutdown_mysqld.inc
+
+--echo #
 --echo # Cleanup
 --echo #
 

@@ -88,6 +88,27 @@ SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
 Variable_name	Value
 Ssl_server_cert_types	RSA, ECDSA
 #
+# Test 15: --ssl-cert-add/--ssl-key-add imply --ssl, like the other
+# ssl options, so they override an earlier --skip-ssl
+#
+# restart: --skip-ssl --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	RSA, ECDSA
+SHOW VARIABLES LIKE 'have_ssl';
+Variable_name	Value
+have_ssl	YES
+#
+# Test 16: an explicit --skip-ssl after the adds still disables SSL
+#
+# restart: --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem --skip-ssl
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	
+SHOW VARIABLES LIKE 'have_ssl';
+Variable_name	Value
+have_ssl	DISABLED
+#
 # Cleanup
 #
 # restart

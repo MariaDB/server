@@ -8871,6 +8871,8 @@ mysqld_get_one_option(const struct my_option *opt, const char *argument,
 #include <sslopt-case.h>
 #if defined(HAVE_OPENSSL) && !defined(EMBEDDED_LIBRARY)
   case OPT_SSL_CERT_ADD:
+    /* like the other ssl options, --ssl-cert-add implies --ssl */
+    opt_use_ssl= 1;
     /* if no primary exists, the first add becomes the primary */
     if (!opt_ssl_cert || !opt_ssl_cert[0])
       opt_ssl_cert= (char *) argument;
@@ -8883,6 +8885,8 @@ mysqld_get_one_option(const struct my_option *opt, const char *argument,
     ssl_cert_files[ssl_cert_count++]= argument;
     break;
   case OPT_SSL_KEY_ADD:
+    /* like the other ssl options, --ssl-key-add implies --ssl */
+    opt_use_ssl= 1;
     /* if no primary exists, the first add becomes the primary */
     if (!opt_ssl_key || !opt_ssl_key[0])
       opt_ssl_key= (char *) argument;
