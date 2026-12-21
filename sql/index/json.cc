@@ -46,20 +46,20 @@ enum Json_index_fields { FIELD_TYP, FIELD_VALUE, FIELD_TREF };
     CREATE TABLE i (
       typ   TINYINT UNSIGNED NOT NULL,           -- Value type, JSON_VALUE_XXX
       value VARBINARY(JSON_INDEX_VALUE_MAX_LEN), -- The JSON value
-      tref  VARBINARY(primary_table_rowid_len)   -- Rowid of row in the primary
+      tref  VARBINARY(base_table_rowid_len)      -- Rowid of row in the base
                                                  --  table
       PRIMARY KEY (typ,value,tref)
     );
 
-  A row in the primary table may have multiple (or none) counterparts in the
+  A row in the base table may have multiple (or none) counterparts in the
   secondary table.
-  For example, if the primary table has
+  For example, if the base table has
     json_column='["foo", 123, "$LONG_STRING"]'
 
   it will create three rows in the secondary:
     (JSON_VALUE_STRING, "foo",                          $rowid),
     (JSON_VALUE_NUMBER, change_double_for_sort(123),    $rowid),
-    (JSON_VALUE_XXH3,   prefix_and_hash('$LONG_STRING', $rowid)
+    (JSON_VALUE_XXH3,   prefix_and_hash('$LONG_STRING'), $rowid)
 */
 
 class json_index : public hlindex

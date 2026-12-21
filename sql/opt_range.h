@@ -900,7 +900,7 @@ public:
     gis_interval1 OR gis_interval2 ->
       SEL_TREE(merges= SEL_IMERGE={SEL_TREE(idx1: gis_interval1),
                                    SEL_TREE(idx2: gis_interval2)})
-  Execution will use index_merge/sort-intersection, on the same index.
+  Execution will use index_merge/sort-union, on the same index.
 */
 
 extern MYSQL_PLUGIN_IMPORT SEL_ARG null_element;
@@ -1629,7 +1629,8 @@ public:
 
     One can use set_rowid_only() and save_last_pos() to skip reading full
     rows. NOTE: duplicates are not removed in this case but it doesn't
-    currently cause any harm.
+    currently cause any harm, because the only user, index_merge's
+    read_keys_and_merge_scans() removes duplicates in its own Unique
 */
 class QUICK_JSON_INDEX_SELECT: public QUICK_MERGEABLE_SELECT
 {
