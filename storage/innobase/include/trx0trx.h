@@ -914,6 +914,23 @@ public:
   /** AUTO_INCREMENT locks held by this transaction; a subset of trx_locks,
   protected by lock_sys.latch. */
   autoinc_lock_vector autoinc_locks;
+
+  struct fk_cascade_t
+  {
+    dict_table_t *table;
+    dtuple_t *pk_ref;
+    dtuple_t *new_pk_ref;
+    mem_heap_t *heap;
+    bool is_delete;
+  };
+  small_vector<fk_cascade_t, 4> fk_cascades;
+
+  void clear_fk_cascades()
+  {
+    for (const auto &c : fk_cascades)
+      mem_heap_free(c.heap);
+    fk_cascades.clear();
+  }
 	/*------------------------------*/
 	bool		read_only;	/*!< true if transaction is flagged
 					as a READ-ONLY transaction.
@@ -1113,6 +1130,7 @@ public:
     ut_ad(UT_LIST_GET_LEN(lock.trx_locks) == 0);
     ut_ad(lock.table_locks.empty());
     ut_ad(autoinc_locks.empty());
+    ut_ad(fk_cascades.empty());
     ut_ad(UT_LIST_GET_LEN(lock.evicted_tables) == 0);
     ut_ad(!dict_operation);
     ut_ad(!apply_online_log);

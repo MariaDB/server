@@ -357,6 +357,7 @@ struct TrxFactory {
 		ut_zalloc_nokey() in Pool::Pool() which would not call
 		the constructors of the trx_t members. */
 		new(&trx->autoinc_locks) trx_t::autoinc_lock_vector();
+		new(&trx->fk_cascades) small_vector<trx_t::fk_cascade_t, 4>();
 
 		new(&trx->mod_tables) trx_mod_tables_t();
 
@@ -422,6 +423,8 @@ struct TrxFactory {
 		trx->mutex_destroy();
 
 		trx->autoinc_locks.~small_vector();
+		trx->clear_fk_cascades();
+		trx->fk_cascades.~small_vector();
 
 		trx->mod_tables.~trx_mod_tables_t();
 
@@ -547,6 +550,7 @@ trx_t *trx_create()
 void trx_t::free() noexcept
 {
   autoinc_locks.fake_defined();
+  fk_cascades.fake_defined();
 #ifdef HAVE_MEM_CHECK
   if (xid.is_null())
     MEM_MAKE_DEFINED(&xid, sizeof xid);
@@ -556,6 +560,7 @@ void trx_t::free() noexcept
 #endif
   MEM_CHECK_DEFINED(this, sizeof *this);
   autoinc_locks.make_undefined();
+  fk_cascades.make_undefined();
   ut_ad(!active_handler_stats);
 
   if (size_t n_page_gets= pages_accessed)
@@ -584,6 +589,7 @@ void trx_t::free() noexcept
   mysql_thd= nullptr;
 
   autoinc_locks.deep_clear();
+  fk_cascades.deep_clear();
 
   MEM_NOACCESS(&skip_lock_inheritance_and_n_ref,
                sizeof skip_lock_inheritance_and_n_ref);
@@ -628,6 +634,7 @@ void trx_t::free() noexcept
   MEM_NOACCESS(&pages_undone, sizeof pages_undone);
   MEM_NOACCESS(&n_autoinc_rows, sizeof n_autoinc_rows);
   MEM_NOACCESS(&autoinc_locks, sizeof autoinc_locks);
+  MEM_NOACCESS(&fk_cascades, sizeof fk_cascades);
   MEM_NOACCESS(&read_only, sizeof read_only);
   MEM_NOACCESS(&auto_commit, sizeof auto_commit);
   MEM_NOACCESS(&will_lock, sizeof will_lock);
@@ -718,6 +725,7 @@ TRANSACTIONAL_TARGET void trx_free_at_shutdown(trx_t *trx)
 	trx->commit_state();
 	trx->release_locks();
 	trx->mod_tables.clear();
+	trx->clear_fk_cascades();
 	trx_undo_free_at_shutdown(trx);
 
 	ut_a(!trx->read_only);
@@ -1787,6 +1795,7 @@ bool trx_t::commit_cleanup() noexcept
   state= TRX_STATE_NOT_STARTED;
   *detailed_error= '\0';
   mod_tables.clear();
+  clear_fk_cascades();
 
   bulk_insert= TRX_NO_BULK;
   check_foreigns= true;

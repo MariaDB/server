@@ -584,11 +584,17 @@ public:
 class MHNSW_Trx : public MHNSW_Share
 {
 public:
-  MDL_ticket *table_id;
+  MDL_key table_key;
+  bool has_table_key;
   bool list_of_nodes_is_lost= false;
   MHNSW_Trx *next= nullptr;
 
-  MHNSW_Trx(TABLE *table) : MHNSW_Share(table), table_id(table->mdl_ticket) {}
+  MHNSW_Trx(TABLE *table)
+    : MHNSW_Share(table),
+      table_key(MDL_key::TABLE, table->s->db.str, table->s->table_name.str),
+      has_table_key(table->mdl_ticket != nullptr ||
+                    (table->s->tmp_table == NO_TMP_TABLE &&
+                     !is_prefix(table->s->table_name.str, tmp_file_prefix))) {}
   void reset(TABLE_SHARE *) override
   {
     node_cache.clear();
@@ -671,11 +677,12 @@ int MHNSW_Trx::do_commit(THD *thd, bool all)
        trx; trx= trx_next)
   {
     trx_next= trx->next;
-    if (trx->table_id)
+    if (trx->has_table_key)
     {
-      MDL_key *key= trx->table_id->get_key();
-      LEX_CSTRING db=  {key->db_name(), key->db_name_length()},
-                  tbl= {key->name(), key->name_length()};
+      LEX_CSTRING db=  {trx->table_key.db_name(),
+                        trx->table_key.db_name_length()},
+                  tbl= {trx->table_key.name(),
+                        trx->table_key.name_length()};
       TABLE_LIST tl;
       tl.init_one_table(&db, &tbl, nullptr, TL_IGNORE);
       TABLE_SHARE *share= tdc_acquire_share(thd, &tl, GTS_TABLE, nullptr);
@@ -727,7 +734,8 @@ MHNSW_Trx *MHNSW_Trx::get_from_thd(TABLE *table, bool for_update)
   if (!for_update && !trx)
     return NULL;
 
-  while (trx && trx->table_id != table->mdl_ticket) trx= trx->next;
+  MDL_key key(MDL_key::TABLE, table->s->db.str, table->s->table_name.str);
+  while (trx && !trx->table_key.is_equal(&key)) trx= trx->next;
   if (!trx)
   {
     trx= new (&thd->transaction->mem_root) MHNSW_Trx(table);

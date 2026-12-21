@@ -8857,6 +8857,9 @@ ha_innobase::update_row(
 		/* row_start was updated by vers_make_update()
 		in calc_row_difference() */
 		error = row_update_for_mysql(m_prebuilt);
+		if (int fk_err = process_fk_cascades(error)) {
+			DBUG_RETURN(fk_err);
+		}
 
 		if (error == DB_SUCCESS && m_prebuilt->versioned_write
 		    /* Multiple UPDATE of same rows in single transaction create
@@ -8953,6 +8956,224 @@ func_exit:
 	DBUG_RETURN(err);
 }
 
+static void
+innodb_store_pk_tuple_to_mysql(
+	TABLE*		tbl,
+	row_prebuilt_t*	pb,
+	const dtuple_t*	pk_ref)
+{
+	if (pb->clust_index_was_generated) {
+		ut_ad(pk_ref->n_fields == 1);
+		const dfield_t* df = dtuple_get_nth_field(pk_ref, 0);
+		ut_ad(df->len == DATA_ROW_ID_LEN);
+		memcpy(pb->row_id, df->data, DATA_ROW_ID_LEN);
+		return;
+	}
+
+	for (uint i = 0; i < pb->n_template; i++) {
+		const mysql_row_templ_t* templ = &pb->mysql_template[i];
+		if (templ->clust_rec_field_no >= pk_ref->n_fields) {
+			continue;
+		}
+		const dfield_t* df = dtuple_get_nth_field(
+			pk_ref, templ->clust_rec_field_no);
+		row_sel_field_store_in_mysql_format(
+			tbl->record[0] + templ->mysql_col_offset,
+			templ, pb->index, templ->clust_rec_field_no,
+			static_cast<const byte*>(df->data), df->len);
+	}
+}
+
+int
+ha_innobase::process_fk_cascades(
+	dberr_t	error)
+{
+	trx_t* trx = thd_to_trx(m_user_thd);
+	if (trx->fk_cascades.empty()) {
+		return 0;
+	}
+	if (error != DB_SUCCESS) {
+		trx->clear_fk_cascades();
+		return 0;
+	}
+
+	/* Move cascades out of trx before updating hlindex tables, since
+	hlindex DML re-enters ha_innobase::update_row/delete_row. */
+	small_vector<trx_t::fk_cascade_t, 4> cascades;
+	for (auto& c : trx->fk_cascades) {
+		cascades.emplace_back(c);
+	}
+	trx->fk_cascades.clear();
+
+	int err = 0;
+	for (size_t i = 0; i < cascades.size(); i++) {
+		dict_table_t* child_dict = cascades[i].table;
+		if (!child_dict) {
+			continue;
+		}
+
+		const char* full_name = child_dict->name.m_name;
+		const char* sep = strchr(full_name, '/');
+		if (!sep) {
+			continue;
+		}
+
+		char db_buf[NAME_LEN + 1];
+		char tbl_buf[NAME_LEN + 1];
+		char fs_db[FN_REFLEN];
+		size_t fs_db_len = size_t(sep - full_name);
+		if (fs_db_len >= sizeof(fs_db)) {
+			continue;
+		}
+		memcpy(fs_db, full_name, fs_db_len);
+		fs_db[fs_db_len] = '\0';
+
+		size_t db_len = filename_to_tablename(
+			fs_db, db_buf, sizeof(db_buf));
+		size_t tbl_len = filename_to_tablename(
+			sep + 1, tbl_buf, sizeof(tbl_buf));
+
+		LEX_CSTRING db_lex = {db_buf, db_len};
+		LEX_CSTRING tbl_lex = {tbl_buf, tbl_len};
+		TABLE_LIST tl;
+		tl.init_one_table(&db_lex, &tbl_lex, nullptr, TL_IGNORE);
+
+		TABLE_SHARE* share = tdc_acquire_share(
+			m_user_thd, &tl, GTS_TABLE, nullptr);
+		if (!share || !share->hlindexes()) {
+			if (share) {
+				tdc_release_share(share);
+			}
+			for (size_t j = i; j < cascades.size(); j++) {
+				if (cascades[j].table == child_dict) {
+					cascades[j].table = nullptr;
+				}
+			}
+			continue;
+		}
+
+		TABLE child_tbl;
+		if (open_table_from_share(
+			    m_user_thd, share, &empty_clex_str,
+			    HA_OPEN_KEYFILE, EXTRA_RECORD, 0,
+			    &child_tbl, 0)) {
+			tdc_release_share(share);
+			err = HA_ERR_INTERNAL_ERROR;
+			break;
+		}
+
+		child_tbl.in_use = m_user_thd;
+		child_tbl.reginfo.lock_type = TL_WRITE;
+
+		if (child_tbl.open_hlindexes_for_write()) {
+			closefrm(&child_tbl);
+			tdc_release_share(share);
+			err = HA_ERR_INTERNAL_ERROR;
+			break;
+		}
+
+		ha_innobase* child_ha =
+			static_cast<ha_innobase*>(child_tbl.file);
+		row_prebuilt_t* pb = child_ha->m_prebuilt;
+		bool idx_inited = false;
+
+		if (!pb->clust_index_was_generated) {
+			child_tbl.default_column_bitmaps();
+			bitmap_clear_all(child_tbl.read_set);
+			KEY* pk = child_tbl.key_info + child_tbl.s->primary_key;
+			for (uint p = 0; p < pk->user_defined_key_parts; p++) {
+				bitmap_set_bit(child_tbl.read_set,
+					       pk->key_part[p].field->field_index);
+			}
+			if ((err = child_ha->ha_index_init(
+				     child_tbl.s->primary_key, false))) {
+				child_tbl.unlock_hlindexes();
+				closefrm(&child_tbl);
+				tdc_release_share(share);
+				break;
+			}
+			idx_inited = true;
+		}
+
+		for (size_t j = i; j < cascades.size(); j++) {
+			auto& c = cascades[j];
+			if (c.table != child_dict) {
+				continue;
+			}
+			c.table = nullptr;
+
+			innodb_store_pk_tuple_to_mysql(
+				&child_tbl, pb, c.pk_ref);
+			if ((err = child_tbl.hlindexes_on_delete(
+				     child_tbl.record[0]))) {
+				break;
+			}
+
+			if (!c.is_delete && c.new_pk_ref) {
+				innodb_store_pk_tuple_to_mysql(
+					&child_tbl, pb, c.new_pk_ref);
+				KEY* pk = child_tbl.key_info +
+					child_tbl.s->primary_key;
+				uchar* key_buf = static_cast<uchar*>(
+					alloca(pk->key_length));
+				key_copy(key_buf, child_tbl.record[0], pk,
+					 pk->key_length);
+				child_tbl.use_all_columns();
+				if (idx_inited) {
+					child_ha->ha_index_end();
+					idx_inited = false;
+				}
+				if (!(err = child_ha->ha_external_lock(
+					      m_user_thd, F_RDLCK))) {
+					if (!(err = child_ha->ha_index_read_idx_map(
+						      child_tbl.record[0],
+						      child_tbl.s->primary_key,
+						      key_buf, HA_WHOLE_KEY,
+						      HA_READ_KEY_EXACT))) {
+						err = child_tbl.hlindexes_on_insert();
+					}
+					int uerr = child_ha->ha_external_lock(
+						m_user_thd, F_UNLCK);
+					if (!err) {
+						err = uerr;
+					}
+				}
+				if (err) {
+					break;
+				}
+				child_tbl.default_column_bitmaps();
+				bitmap_clear_all(child_tbl.read_set);
+				for (uint p = 0;
+				     p < pk->user_defined_key_parts; p++) {
+					bitmap_set_bit(
+						child_tbl.read_set,
+						pk->key_part[p].field->field_index);
+				}
+				if ((err = child_ha->ha_index_init(
+					     child_tbl.s->primary_key, false))) {
+					break;
+				}
+				idx_inited = true;
+			}
+		}
+
+		if (idx_inited) {
+			child_ha->ha_index_end();
+		}
+		child_tbl.unlock_hlindexes();
+		closefrm(&child_tbl);
+		tdc_release_share(share);
+		if (err) {
+			break;
+		}
+	}
+
+	for (const auto& c : cascades) {
+		mem_heap_free(c.heap);
+	}
+	return err;
+}
+
 /**********************************************************************//**
 Deletes a row given as the parameter.
 @return error number or 0 */
@@ -8986,6 +9207,9 @@ ha_innobase::delete_row(
 	ut_ad(!trx->is_bulk_insert());
 	mariadb_set_stats temp(trx, handler_stats);
 	error = row_update_for_mysql(m_prebuilt);
+	if (int fk_err = process_fk_cascades(error)) {
+		DBUG_RETURN(fk_err);
+	}
 
 	ut_ad(error != DB_DUPLICATE_KEY);
 	ut_ad(error != DB_FOREIGN_DUPLICATE_KEY);
