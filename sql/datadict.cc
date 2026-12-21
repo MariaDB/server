@@ -211,3 +211,194 @@ bool dd_recreate_table(THD *thd, const char *db, const char *table_name)
   DBUG_RETURN(ha_create_table(thd, path_buf, db, table_name, &create_info, 0, 0));
 }
 
+
+bool Extra2_info::read(const uchar *frm_image, size_t frm_size)
+{
+  DBUG_ENTER("Extra2_info::read");
+  DBUG_ASSERT(frm_size > FRM_HEADER_SIZE);
+
+  reset();
+  read_size= uint2korr(frm_image + 4);
+
+  /* The 4-byte forminfo offset follows the segment */
+  if (read_size + 4 > frm_size - FRM_HEADER_SIZE)
+    DBUG_RETURN(true);
+
+  const uchar *pos= frm_image + FRM_HEADER_SIZE;
+
+  if (*pos == '/')   // old frm had '/' there
+    DBUG_RETURN(false);
+
+  const uchar *e2end= pos + read_size;
+  while (pos + 3 <= e2end)
+  {
+    extra2_frm_value_type type= (extra2_frm_value_type)*pos++;
+    size_t length= extra2_read_len(&pos, e2end);
+    if (!length)
+      DBUG_RETURN(true);
+
+    bool fail= false;
+    switch (type) {
+      case EXTRA2_TABLEDEF_VERSION:
+        if (version.str) // repeated, accepted only with the same length
+        {
+          if (length != version.length)
+            DBUG_RETURN(true);
+        }
+        else
+        {
+          version.str= pos;
+          version.length= length;
+        }
+        break;
+      case EXTRA2_ENGINE_TABLEOPTS:
+        fail= read_once(&options, pos, length);
+        break;
+      case EXTRA2_DEFAULT_PART_ENGINE:
+        engine.set((const char*)pos, length);
+        break;
+      case EXTRA2_GIS:
+        fail= read_once(&gis, pos, length);
+        break;
+      case EXTRA2_PERIOD_FOR_SYSTEM_TIME:
+        fail= read_once(&system_period, pos, length)
+          || length != 2 * frm_fieldno_size;
+        break;
+      case EXTRA2_FIELD_FLAGS:
+        fail= read_once(&field_flags, pos, length);
+        break;
+      case EXTRA2_APPLICATION_TIME_PERIOD:
+        fail= read_once(&application_period, pos, length);
+        break;
+      case EXTRA2_FIELD_DATA_TYPE_INFO:
+        fail= read_once(&field_data_type_info, pos, length);
+        break;
+      case EXTRA2_PERIOD_WITHOUT_OVERLAPS:
+        fail= read_once(&without_overlaps, pos, length);
+        break;
+      case EXTRA2_INDEX_FLAGS:
+        fail= read_once(&index_flags, pos, length);
+        break;
+      default:
+        /* abort frm parsing if it's an unknown but important extra2 value */
+        if (type >= EXTRA2_ENGINE_IMPORTANT)
+          DBUG_RETURN(true);
+        /* keep an unknown optional value for write() */
+        {
+          Unknown_value u= { type, { pos, length } };
+          if (unknown.append(u))
+            DBUG_RETURN(true);
+        }
+    }
+    if (fail)
+      DBUG_RETURN(true);
+
+    pos+= length;
+  }
+  if (pos != e2end)
+    DBUG_RETURN(true);
+
+  // repeated entries are not counted
+  DBUG_ASSERT(store_size() <= read_size);
+  DBUG_RETURN(false);
+}
+
+
+/*
+  Write the extra2 segment at frm_image + FRM_HEADER_SIZE and its size at
+  frm_image + 4, where read() takes it from. The caller stores the forminfo
+  offset after the segment. The unknown values point into the image read()
+  parsed, so frm_image must not overlap it.
+*/
+uchar *
+Extra2_info::write(uchar *frm_image)
+{
+  DBUG_ASSERT(store_size() <= FRM_EXTRA2_MAX_SIZE);
+  uchar *pos= frm_image + FRM_HEADER_SIZE;
+  compile_time_assert(EXTRA2_TABLEDEF_VERSION != '/');
+
+  if (version.length)
+    pos= extra2_write(pos, EXTRA2_TABLEDEF_VERSION, version);
+
+  if (engine.length)
+    pos= extra2_write(pos, EXTRA2_DEFAULT_PART_ENGINE, engine);
+
+  if (options.length)
+    pos= extra2_write(pos, EXTRA2_ENGINE_TABLEOPTS, options);
+
+  if (gis.length)
+    pos= extra2_write(pos, EXTRA2_GIS, gis);
+
+  if (field_data_type_info.length)
+    pos= extra2_write(pos, EXTRA2_FIELD_DATA_TYPE_INFO, field_data_type_info);
+
+  if (application_period.length)
+    pos= extra2_write(pos, EXTRA2_APPLICATION_TIME_PERIOD, application_period);
+
+  if (without_overlaps.length)
+    pos= extra2_write(pos, EXTRA2_PERIOD_WITHOUT_OVERLAPS, without_overlaps);
+
+  if (system_period.length)
+    pos= extra2_write(pos, EXTRA2_PERIOD_FOR_SYSTEM_TIME, system_period);
+
+  if (field_flags.length)
+    pos= extra2_write(pos, EXTRA2_FIELD_FLAGS, field_flags);
+
+  if (index_flags.length)
+    pos= extra2_write(pos, EXTRA2_INDEX_FLAGS, index_flags);
+
+  for (size_t i= 0; i < unknown.elements(); i++)
+    pos= extra2_write(pos, unknown.at(i).type, unknown.at(i).value);
+
+  write_size= pos - frm_image - FRM_HEADER_SIZE;
+  DBUG_ASSERT(write_size == store_size());
+  int2store(frm_image + 4, write_size);
+  return pos;
+}
+
+
+#ifndef DBUG_OFF
+template <class S>
+static bool extra2_value_differs(const S &a, const S &b)
+{
+  return a.length != b.length ||
+         (a.length && memcmp(a.str, b.str, a.length));
+}
+
+
+/*
+  Test write() (the extra2_rewrite debug keyword): write the values into a
+  new image, read them back and compare
+*/
+bool Extra2_info::check_rewrite()
+{
+  size_t size= FRM_HEADER_SIZE + store_size() + 4;
+  uchar *image= (uchar*) my_malloc(PSI_INSTRUMENT_ME, size, MYF(MY_WME));
+  if (!image)
+    return true;
+  /* write() must not rely on a zeroed buffer */
+  memset(image, 0xa5, size);
+  write(image);
+
+  Extra2_info copy;
+  bool fail= copy.read(image, size) ||
+    copy.read_size != write_size ||
+    extra2_value_differs(copy.version, version) ||
+    extra2_value_differs(copy.options, options) ||
+    extra2_value_differs(copy.engine, engine) ||
+    extra2_value_differs(copy.gis, gis) ||
+    extra2_value_differs(copy.field_flags, field_flags) ||
+    extra2_value_differs(copy.system_period, system_period) ||
+    extra2_value_differs(copy.application_period, application_period) ||
+    extra2_value_differs(copy.field_data_type_info, field_data_type_info) ||
+    extra2_value_differs(copy.without_overlaps, without_overlaps) ||
+    extra2_value_differs(copy.index_flags, index_flags) ||
+    copy.unknown.elements() != unknown.elements();
+  for (size_t i= 0; !fail && i < unknown.elements(); i++)
+    fail= copy.unknown.at(i).type != unknown.at(i).type ||
+          extra2_value_differs(copy.unknown.at(i).value, unknown.at(i).value);
+
+  my_free(image);
+  return fail;
+}
+#endif

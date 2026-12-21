@@ -68,3 +68,204 @@ copy_file std_data/mdev41449.frm $MARIADB_DATADIR/test/t1.frm;
 select * from t1;
 drop table t1;
 --echo # End of 10.11 tests
+
+--write_file $MYSQLTEST_VARDIR/tmp/mdev20865_frm.pl
+# Corrupt an frm in place: mdev20865_frm.pl <frm file> <mode>
+use strict;
+my ($f, $mode)= @ARGV;
+die "unknown mode $mode"
+  unless grep { $_ eq $mode }
+    qw(segment segment_past version version_long name constr name_to_end);
+open(my $fh, '+<:raw', $f) or die "open $f: $!";
+sysread($fh, my $img, -s $f) == -s $f or die "read $f: $!";
+sub patch
+{
+  my ($off, $bytes)= @_;
+  sysseek($fh, $off, 0) or die "seek $f: $!";
+  syswrite($fh, $bytes) == length($bytes) or die "write $f: $!";
+  close($fh);
+  exit 0;
+}
+if ($mode eq 'segment')
+{
+  # The extra2 segment ends 2 bytes before the end of the file, so the 4-byte
+  # forminfo offset after it does not fit
+  patch(4, pack('v', (-s $f) - 64 - 2));
+}
+if ($mode eq 'segment_past')
+{
+  # The extra2 segment size in the frm header runs past the end of the file
+  patch(4, pack('v', (-s $f) - 64 + 1));
+}
+if ($mode eq 'version')
+{
+  # Byte 65 is the 1-byte length of EXTRA2_TABLEDEF_VERSION (normally 16)
+  die "unexpected extra2 start" unless substr($img, 64, 2) eq "\x00\x10";
+  patch(65, "\xff");
+}
+if ($mode eq 'version_long')
+{
+  # The same length in long form with a value below 256, which is malformed
+  die "unexpected extra2 start" unless substr($img, 64, 2) eq "\x00\x10";
+  patch(65, "\x00\x10\x00");
+}
+my $pos= 64;
+my $end= $pos + unpack('v', substr($img, 4, 2));
+while ($pos + 3 <= $end)
+{
+  my $type= ord(substr($img, $pos++, 1));
+  my $len= ord(substr($img, $pos++, 1));
+  if (!$len)
+  {
+    $len= unpack('v', substr($img, $pos, 2));
+    $pos+= 2;
+  }
+  if ($type == 3) # EXTRA2_APPLICATION_TIME_PERIOD
+  {
+    # The value is: name length (1), name "p", constraint name length (clen),
+    # constraint name, two 2-byte field numbers.
+    die "unexpected period name length" unless ord(substr($img, $pos, 1)) == 1;
+    my $clen= ord(substr($img, $pos + 2, 1));
+    # The name length overruns the value, and "p" becomes a constraint name
+    # length that keeps the field numbers and the value size in place, so
+    # that only the empty name check can reject it (extra2_read_len() skips
+    # the one length byte it rejects)
+    patch($pos, "\xff" . chr($len - 6)) if $mode eq 'name';
+    # The name takes "p", the constraint name length and all but the last
+    # character of the constraint name; that character becomes an
+    # overrunning constraint name length, the rest stays in place, so that
+    # only the empty constraint name check can reject it
+    if ($mode eq 'constr')
+    {
+      die "unexpected constraint name" unless
+        $clen >= 1 && $clen < 255 && ord(substr($img, $pos + 2 + $clen, 1)) > 4;
+      patch($pos, chr($clen + 1));
+    }
+    # The name takes the whole value, so the constraint name length would be
+    # read at the value end
+    patch($pos, chr($len - 1)) if $mode eq 'name_to_end';
+  }
+  $pos+= $len;
+}
+die "EXTRA2_APPLICATION_TIME_PERIOD not found";
+EOF
+
+--echo #
+--echo # MDEV-20865 extra2 short-form length beyond the segment end
+--echo #
+create table t1 (a int) engine=myisam;
+flush tables;
+copy_file $MARIADB_DATADIR/test/t1.frm $MARIADB_DATADIR/test/t1.frm.orig;
+--exec perl $MYSQLTEST_VARDIR/tmp/mdev20865_frm.pl $MARIADB_DATADIR/test/t1.frm version
+--replace_result $MARIADB_DATADIR .
+--error ER_NOT_FORM_FILE
+show create table t1;
+move_file $MARIADB_DATADIR/test/t1.frm.orig $MARIADB_DATADIR/test/t1.frm;
+drop table t1;
+
+--echo #
+--echo # MDEV-20865 application period name length beyond the value end,
+--echo #            the rest of the value still consistent
+--echo #
+create table t1 (s date, e date, period for p(s, e)) engine=myisam;
+flush tables;
+copy_file $MARIADB_DATADIR/test/t1.frm $MARIADB_DATADIR/test/t1.frm.orig;
+--exec perl $MYSQLTEST_VARDIR/tmp/mdev20865_frm.pl $MARIADB_DATADIR/test/t1.frm name
+--replace_result $MARIADB_DATADIR .
+--error ER_NOT_FORM_FILE
+show create table t1;
+move_file $MARIADB_DATADIR/test/t1.frm.orig $MARIADB_DATADIR/test/t1.frm;
+drop table t1;
+
+--echo #
+--echo # MDEV-20865 application period constraint name length beyond the
+--echo #            value end, the rest of the value still consistent
+--echo #
+create table t1 (s date, e date, period for p(s, e)) engine=myisam;
+flush tables;
+copy_file $MARIADB_DATADIR/test/t1.frm $MARIADB_DATADIR/test/t1.frm.orig;
+--exec perl $MYSQLTEST_VARDIR/tmp/mdev20865_frm.pl $MARIADB_DATADIR/test/t1.frm constr
+--replace_result $MARIADB_DATADIR .
+--error ER_NOT_FORM_FILE
+show create table t1;
+move_file $MARIADB_DATADIR/test/t1.frm.orig $MARIADB_DATADIR/test/t1.frm;
+drop table t1;
+
+--echo #
+--echo # MDEV-20865 application period name takes the whole value
+--echo #
+create table t1 (s date, e date, period for p(s, e)) engine=myisam;
+flush tables;
+copy_file $MARIADB_DATADIR/test/t1.frm $MARIADB_DATADIR/test/t1.frm.orig;
+--exec perl $MYSQLTEST_VARDIR/tmp/mdev20865_frm.pl $MARIADB_DATADIR/test/t1.frm name_to_end
+--replace_result $MARIADB_DATADIR .
+--error ER_NOT_FORM_FILE
+show create table t1;
+move_file $MARIADB_DATADIR/test/t1.frm.orig $MARIADB_DATADIR/test/t1.frm;
+drop table t1;
+
+--echo #
+--echo # MDEV-20865 extra2 segment leaves no room for the forminfo offset
+--echo #
+create table t1 (a int) engine=myisam;
+flush tables;
+copy_file $MARIADB_DATADIR/test/t1.frm $MARIADB_DATADIR/test/t1.frm.orig;
+--exec perl $MYSQLTEST_VARDIR/tmp/mdev20865_frm.pl $MARIADB_DATADIR/test/t1.frm segment
+--replace_result $MARIADB_DATADIR .
+--error ER_NOT_FORM_FILE
+show create table t1;
+move_file $MARIADB_DATADIR/test/t1.frm.orig $MARIADB_DATADIR/test/t1.frm;
+drop table t1;
+
+--echo #
+--echo # MDEV-20865 DROP TABLE of a partitioned table with corrupt extra2
+--echo #            falls back to the engine in the .par file
+--echo #
+create table t1 (a int) engine=myisam partition by hash(a) partitions 2;
+flush tables;
+--exec perl $MYSQLTEST_VARDIR/tmp/mdev20865_frm.pl $MARIADB_DATADIR/test/t1.frm version
+--replace_result $MARIADB_DATADIR . \\ /
+drop table t1;
+--list_files $MARIADB_DATADIR/test t1*
+
+--echo #
+--echo # MDEV-20865 RENAME TABLE of a partitioned table with corrupt extra2
+--echo #
+create table t1 (a int) engine=myisam partition by hash(a) partitions 2;
+flush tables;
+--exec perl $MYSQLTEST_VARDIR/tmp/mdev20865_frm.pl $MARIADB_DATADIR/test/t1.frm version
+--replace_result $MARIADB_DATADIR . \\ /
+--error ER_NOT_FORM_FILE
+rename table t1 to t2;
+--replace_result $MARIADB_DATADIR . \\ /
+show warnings;
+--list_files $MARIADB_DATADIR/test t*
+--replace_result $MARIADB_DATADIR . \\ /
+drop table t1;
+--list_files $MARIADB_DATADIR/test t*
+
+--echo #
+--echo # MDEV-20865 DROP TABLE of a partitioned table with a malformed
+--echo #            long-form extra2 length
+--echo #
+create table t1 (a int) engine=myisam partition by hash(a) partitions 2;
+flush tables;
+--exec perl $MYSQLTEST_VARDIR/tmp/mdev20865_frm.pl $MARIADB_DATADIR/test/t1.frm version_long
+--replace_result $MARIADB_DATADIR . \\ /
+drop table t1;
+--list_files $MARIADB_DATADIR/test t1*
+
+--echo #
+--echo # MDEV-20865 DROP TABLE of a partitioned table with the extra2 segment
+--echo #            past the end of the frm
+--echo #
+create table t1 (a int) engine=myisam partition by hash(a) partitions 2;
+flush tables;
+--exec perl $MYSQLTEST_VARDIR/tmp/mdev20865_frm.pl $MARIADB_DATADIR/test/t1.frm segment_past
+--replace_result $MARIADB_DATADIR . \\ /
+drop table t1;
+--list_files $MARIADB_DATADIR/test t1*
+
+remove_file $MYSQLTEST_VARDIR/tmp/mdev20865_frm.pl;
+
+--echo # End of 13.3 tests

@@ -3281,6 +3281,7 @@ handlerton *ha_partition::get_def_part_engine(const char *name)
     uchar *frm_image= 0;
     handlerton *hton= 0;
     bool use_legacy_type= false;
+    bool corrupt_frm= false;
 
     fn_format(buff, name, "", reg_ext, MY_APPEND_EXT);
 
@@ -3291,7 +3292,10 @@ handlerton *ha_partition::get_def_part_engine(const char *name)
     if (mysql_file_fstat(file, &state, MYF(MY_WME)))
       goto err;
     if (state.st_size <= 64)
+    {
+      corrupt_frm= true;
       goto err;
+    }
     if ((ulonglong)state.st_size >= SIZE_T_MAX) /* Whole file need to fit into memory*/
       goto err;
     if (!(frm_image= (uchar*)my_malloc(key_memory_Partition_share,
@@ -3305,13 +3309,19 @@ handlerton *ha_partition::get_def_part_engine(const char *name)
       const uchar *e2= frm_image + 64;
       const uchar *e2end = e2 + uint2korr(frm_image + 4);
       if (e2end > frm_image + state.st_size)
+      {
+        corrupt_frm= true;
         goto err;
+      }
       while (e2 + 3 < e2end)
       {
         uchar type= *e2++;
         size_t length= extra2_read_len(&e2, e2end);
         if (!length)
-          goto err;
+        {
+          corrupt_frm= true;
+          break;
+        }
         if (type == EXTRA2_DEFAULT_PART_ENGINE)
         {
           LEX_CSTRING name= { (char*)e2, length };
@@ -3327,6 +3337,17 @@ handlerton *ha_partition::get_def_part_engine(const char *name)
 err:
     my_free(frm_image);
     mysql_file_close(file, MYF(0));
+    /*
+      A corrupt frm: use the legacy engine type from the .par file, so that
+      DROP and RENAME can still handle the partition files, and warn
+    */
+    if (corrupt_frm)
+    {
+      use_legacy_type= true;
+      push_warning_printf(ha_thd(), Sql_condition::WARN_LEVEL_WARN,
+                          ER_NOT_FORM_FILE,
+                          ER_THD(ha_thd(), ER_NOT_FORM_FILE), buff);
+    }
     if (!use_legacy_type)
       return hton;
   }
