@@ -967,6 +967,24 @@ enum find_files_result {
   FIND_FILES_DIR
 };
 
+
+static void sort_file_list(THD *thd, Discovered_table_list *tl)
+{
+  if (is_show_command(thd))
+    tl->sort();
+#ifndef DBUG_OFF
+  else
+  {
+    /*
+      sort_desc() is used to find easier unstable mtr tests that query
+      INFORMATION_SCHEMA.{SCHEMATA|TABLES} without a proper ORDER BY.
+      This can be removed in some release after 10.3 (e.g. in 10.4).
+    */
+    tl->sort_desc();
+  }
+#endif
+}
+
 /*
   find_files() - find files in a given directory.
 
@@ -1040,19 +1058,7 @@ find_files(THD *thd, Dynamic_array<LEX_CSTRING*> *files,
     if (ha_discover_table_names(thd, db, dirp, &tl, false))
       goto err;
   }
-  if (is_show_command(thd))
-    tl.sort();
-#ifndef DBUG_OFF
-  else
-  {
-    /*
-      sort_desc() is used to find easier unstable mtr tests that query
-      INFORMATION_SCHEMA.{SCHEMATA|TABLES} without a proper ORDER BY.
-      This can be removed in some release after 10.3 (e.g. in 10.4).
-    */
-    tl.sort_desc();
-  }
-#endif
+  sort_file_list(thd, &tl);
 
   DBUG_PRINT("info",("found: %zu files", files->elements()));
   my_dirend(dirp);
@@ -4835,7 +4841,8 @@ enum enum_schema_tables get_schema_table_idx(ST_SCHEMA_TABLE *schema_table)
 */
 
 static int make_db_list(THD *thd, Dynamic_array<LEX_CSTRING*> *files,
-                        LOOKUP_FIELD_VALUES *lookup_field_vals)
+                        LOOKUP_FIELD_VALUES *lookup_field_vals,
+                        const IS_table_read_plan *plan)
 {
   if (lookup_field_vals->wild_db_value)
   {
@@ -4891,6 +4898,20 @@ static int make_db_list(THD *thd, Dynamic_array<LEX_CSTRING*> *files,
   */
   if (files->append_val(&INFORMATION_SCHEMA_NAME))
     return 1;
+
+#ifndef NO_EMBEDDED_ACCESS_CHECKS
+  /* Take the names plan_acl_db_list() read from the grants */
+  if (plan && plan->db_list_method == SCHEMA_DB_LIST_ACL)
+  {
+    Discovered_table_list tl(thd, files);
+    for (uint i= 0; i < plan->acl_db_count; i++)
+      if (files->append_val(&plan->acl_db_names[i]))
+        return 1;
+    sort_file_list(thd, &tl);
+    return 0;
+  }
+#endif
+
   return find_files(thd, files, 0, mysql_data_home, &null_clex_str);
 }
 
@@ -5894,7 +5915,7 @@ int get_all_tables(THD *thd, TABLE_LIST *tables, COND *cond)
     }
   }
 
-  if (make_db_list(thd, &db_names, &plan->lookup_field_vals))
+  if (make_db_list(thd, &db_names, &plan->lookup_field_vals, plan))
     goto err;
 
   for (size_t i=0; i < db_names.elements(); i++)
@@ -6092,7 +6113,8 @@ int fill_schema_schemata(THD *thd, TABLE_LIST *tables, COND *cond)
   DBUG_PRINT("INDEX VALUES",("db_name: %s  table_name: %s",
                              lookup_field_vals.db_value.str,
                              lookup_field_vals.table_value.str));
-  if (make_db_list(thd, &db_names, &lookup_field_vals))
+  if (make_db_list(thd, &db_names, &lookup_field_vals,
+                   tables->is_table_read_plan))
     DBUG_RETURN(1);
 
   /*
@@ -9910,6 +9932,46 @@ int make_schema_select(THD *thd, SELECT_LEX *sel,
 
 
 /*
+  A user without global database privileges sees only the databases the
+  grants name. Unless the condition names the database, read that list
+  now, so EXPLAIN can show it and make_db_list() need not scan the data
+  directory.
+
+  @param show_acl  the global privileges that show the fill function
+                   every database: it checks them with maybe_allowed(),
+                   so a DENY below the global level does not hide one
+
+  @return true on out of memory
+*/
+
+static bool plan_acl_db_list(THD *thd, IS_table_read_plan *plan,
+                             bool with_routines, privilege_t show_acl)
+{
+  if (plan->lookup_field_vals.db_value.str &&
+      !plan->lookup_field_vals.wild_db_value)
+    return false;
+  plan->db_list_method= SCHEMA_DB_LIST_DIRECTORY_SCAN;
+#ifndef NO_EMBEDDED_ACCESS_CHECKS
+  if (plan->lookup_field_vals.wild_db_value ||
+      thd->security_ctx->master_access.maybe_allowed(show_acl))
+    return false;
+  switch (get_acl_databases_for_user(thd, &plan->acl_db_names,
+                                     &plan->acl_db_count, with_routines)) {
+  case ACL_DB_LIST_OK:
+    plan->db_list_method= SCHEMA_DB_LIST_ACL;
+    break;
+  case ACL_DB_LIST_FALLBACK:
+    plan->db_list_method= SCHEMA_DB_LIST_DIRECTORY_SCAN;
+    break;
+  case ACL_DB_LIST_ERROR:
+    return true;
+  }
+#endif
+  return false;
+}
+
+
+/*
   Optimize reading from an I_S table.
 
   @detail
@@ -10008,7 +10070,11 @@ static bool optimize_for_get_all_tables(THD *thd, TABLE_LIST *tables, COND *cond
     plan->partial_cond= 0;
   else
     plan->partial_cond= make_cond_for_info_schema(thd, cond, tables);
-  
+
+  /* get_all_tables() opens every database for these global privileges */
+  if (plan_acl_db_list(thd, plan, false, DB_ACLS | SHOW_DB_ACL))
+    DBUG_RETURN(1);
+
 end:
   DBUG_RETURN(0);
 }
@@ -10112,6 +10178,34 @@ bool optimize_schema_tables_memory_usage(List<TABLE_LIST> &tables)
 
 
 /*
+  Prepare a read plan for INFORMATION_SCHEMA.SCHEMATA.
+*/
+
+static bool optimize_for_fill_schema_schemata(THD *thd, TABLE_LIST *tables,
+                                              COND *cond)
+{
+  IS_table_read_plan *plan;
+  DBUG_ENTER("optimize_for_fill_schema_schemata");
+
+  if (!(plan= new IS_table_read_plan()))
+    DBUG_RETURN(1);
+
+  tables->is_table_read_plan= plan;
+
+  /* No row matches; fill_schema_schemata() finds that itself */
+  if (get_lookup_field_values(thd, cond, true, tables,
+                              &plan->lookup_field_vals))
+    DBUG_RETURN(0);
+  /*
+    fill_schema_schemata() shows every database for these global
+    privileges; GRANT OPTION alone does not show one (MDEV-40730)
+  */
+  DBUG_RETURN(plan_acl_db_list(thd, plan, true,
+                               SHOW_DB_ACL | (DB_ACLS & ~GRANT_ACL)));
+}
+
+
+/*
   This is the optimizer part of get_schema_tables_result().
 */
 
@@ -10139,8 +10233,9 @@ bool optimize_schema_tables_reads(JOIN *join)
       if (table_list->schema_table->fill_table == 0)
         continue;
 
-      /* skip I_S optimizations specific to get_all_tables */
-      if (table_list->schema_table->fill_table != get_all_tables)
+      /* skip I_S optimizations specific to get_all_tables and SCHEMATA */
+      if (table_list->schema_table->fill_table != get_all_tables &&
+          table_list->schema_table->fill_table != fill_schema_schemata)
         continue;
 
       Item *cond= tab->select_cond;
@@ -10156,7 +10251,11 @@ bool optimize_schema_tables_reads(JOIN *join)
         */
         cond= tab->cache_select->cond;
       }
-      if (optimize_for_get_all_tables(thd, table_list, cond))
+      /* Read the grants of the user the table is filled for */
+      Switch_to_definer_security_ctx backup_ctx(thd, table_list);
+      if (table_list->schema_table->fill_table == fill_schema_schemata ?
+          optimize_for_fill_schema_schemata(thd, table_list, cond) :
+          optimize_for_get_all_tables(thd, table_list, cond))
         DBUG_RETURN(1);   // Handle OOM
     }
   }

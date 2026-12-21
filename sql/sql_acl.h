@@ -92,6 +92,18 @@ bool acl_reload(THD *thd);
 void acl_free(bool end=0);
 access_t acl_get_all3(Security_context *sctx, const char *db,
                          bool db_is_patern);
+#ifndef NO_EMBEDDED_ACCESS_CHECKS
+/* More grants than this make I_S scan the data directory */
+static constexpr uint ACL_DB_LIST_MAX= 10;
+enum enum_acl_db_list
+{
+  ACL_DB_LIST_OK,
+  ACL_DB_LIST_FALLBACK,
+  ACL_DB_LIST_ERROR
+};
+enum_acl_db_list get_acl_databases_for_user(THD *thd, LEX_CSTRING **names,
+                                            uint *count, bool with_routines);
+#endif
 bool acl_authenticate(THD *thd, uint com_change_user_pkt_len);
 bool acl_getroot(Security_context *sctx,
                  const LEX_CSTRING &user, const LEX_CSTRING &host,
@@ -271,6 +283,9 @@ public:
   */
   virtual const ACL_internal_table_access *lookup(const char *name) const= 0;
 };
+
+/* Internal schemas: information_schema and performance_schema */
+static constexpr uint ACL_INTERNAL_SCHEMAS= 2;
 
 /**
   A registry for per internal schema ACL.
