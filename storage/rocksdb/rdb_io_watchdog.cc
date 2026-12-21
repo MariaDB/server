@@ -92,7 +92,7 @@ void Rdb_io_watchdog::io_check_callback(union sigval timer_data) {
   for (const std::string &directory : m_dirs_to_check) {
     ret = check_write_access(directory);
 
-    // We'll log a warning and attept to continue to see if the problem happens
+    // We'll log a warning and attempt to continue to see if the problem happens
     // in other cases as well.
     if (unlikely(ret != HA_EXIT_SUCCESS)) {
       // NO_LINT_DEBUG

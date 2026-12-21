@@ -400,7 +400,7 @@ class trx_mod_table_time_t
   bool fts_aux_table= false;
 #endif /* UNIV_DEBUG */
 
-  /** Buffer to store insert opertion */
+  /** Buffer to store insert operation */
   row_merge_bulk_t *bulk_store= nullptr;
 
   friend struct trx_t;
@@ -638,7 +638,7 @@ public:
     memory area. */
     trx_id_t max_inactive_id;
     /** Same as max_inactive_id, for purge_sys.query->trx which may be
-    accessed by multiple concurrent threads in in
+    accessed by multiple concurrent threads in
     trx_sys_t::find_same_or_older_in_purge(). Writes are protected by
     trx_t::mutex. */
     Atomic_relaxed<trx_id_t> max_inactive_id_atomic;

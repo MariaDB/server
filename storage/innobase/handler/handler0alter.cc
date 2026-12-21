@@ -2404,7 +2404,7 @@ innodb_instant_alter_column_allowed_reason:
 
 	  Inplace ALTER would change the mtype/unsigned_flag (to what the
 	  current code generates) without changing the underlying data
-	  represenation, and it might result in data corruption.
+	  representation, and it might result in data corruption.
 
 	  Don't do inplace ALTER if mtype/unsigned_flag are wrong.
 	*/
@@ -2470,7 +2470,7 @@ innodb_instant_alter_column_allowed_reason:
 		     + ha_alter_info->key_count;
 	     new_key++) {
 
-		/* Do not support adding/droping a virtual column, while
+		/* Do not support adding/dropping a virtual column, while
 		there is a table rebuild caused by adding a new FTS_DOC_ID */
 		if ((new_key->algorithm == HA_KEY_ALG_FULLTEXT) && add_drop_v_cols
 		    && !DICT_TF2_FLAG_IS_SET(m_prebuilt->table,
@@ -3272,7 +3272,7 @@ innobase_get_foreign_key_info(
 				span<dict_index_t*>(drop_index, n_drop_index),
 				column_names, i);
 
-			/* MySQL would add a index in the creation
+			/* MySQL would add an index in the creation
 			list if no such index for foreign table,
 			so we have to use DBUG_EXECUTE_IF to simulate
 			the scenario */
@@ -3280,7 +3280,7 @@ innobase_get_foreign_key_info(
 					index = NULL;);
 
 			/* Check whether there exist such
-			index in the the index create clause */
+			index in the index create clause */
 			if (!index && !innobase_find_equiv_index(
 				    column_names, static_cast<uint>(i),
 				    ha_alter_info->key_info_buffer,
@@ -3347,7 +3347,7 @@ innobase_get_foreign_key_info(
 					referenced_index = NULL;);
 
 				/* Check whether there exist such
-				index in the the index create clause */
+				index in the index create clause */
 				if (!referenced_index) {
 					my_error(ER_FK_NO_INDEX_PARENT, MYF(0),
 						 fk_key->name.str
@@ -3378,7 +3378,7 @@ innobase_get_foreign_key_info(
 		is invoked by innobase_update_foreing_try().
 
 		In check_col_is_in_fk_indexes(), errors in anonymous
-		contraints will be attributed to a constraint name "0". */
+		constraints will be attributed to a constraint name "0". */
 		if (!innobase_init_foreign(
 			    fk, fk_key->name.str,
 			    table, index, column_names,
@@ -5099,7 +5099,7 @@ innobase_pk_order_preserved(
 			/* If a column's prefix length is decreased, it should
 			be the last old PK column in new PK.
 			Note: we set last_field_order to -2, so that if	there
-			are any old PK colmns or existing columns after it in
+			are any old PK columns or existing columns after it in
 			new PK, the comparison to new_field_order will fail in
 			the next round.*/
 			last_field_order = -2;
@@ -9105,7 +9105,7 @@ check_col_exists_in_indexes(
 }
 
 /** Rollback a secondary index creation, drop the indexes with
-temparary index prefix
+temporary index prefix
 @param user_table InnoDB table
 @param table the TABLE
 @param locked TRUE=table locked, FALSE=may need to do a lazy drop

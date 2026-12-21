@@ -14,7 +14,7 @@
    along with this program; if not, write to the Free Software
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
-/* write whats in isam.log */
+/* write what's in isam.log */
 
 #ifndef USE_MY_FUNC
 #define USE_MY_FUNC
@@ -370,7 +370,7 @@ static int examine_log(char * file_name, char **table_names)
     case MI_LOG_OPEN:
       if (!table_names[0])
       {
-	com_count[command][0]--;		/* Must be counted explicite */
+	com_count[command][0]--;		/* Must be counted explicitly */
 	if (result)
 	  com_count[command][1]--;
       }

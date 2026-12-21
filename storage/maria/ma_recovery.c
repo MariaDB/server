@@ -709,7 +709,7 @@ prototype_redo_exec_hook(INCOMPLETE_LOG)
   {
     /*
       This table was repaired at a time after this log entry.
-      We can assume that all rows was inserted sucessfully and we don't
+      We can assume that all rows was inserted successfully and we don't
       have to warn about that the inserted data was not logged
     */
     return 0;
@@ -1005,14 +1005,14 @@ prototype_redo_exec_hook(REDO_RENAME_TABLE)
     inexistent and so maria_rename() is done which overwrites u's index file,
     which is lost. Ok, the data file (v.MAD) is still available, but only a
     REPAIR USE_FRM can rebuild the index, which is unsafe and downtime.
-    So it is preferrable to not execute RENAME, and leave the "mess" of files,
+    So it is preferable to not execute RENAME, and leave the "mess" of files,
     rather than possibly destroy a file. DBA will manually rename files.
     A safe recovery method would probably require checking the existence of
     the index file and of the data file separately (not via maria_open()), and
     maybe also to store a create_rename_lsn in the data file too
     For now, all we risk is to leave the mess (half-renamed files) left by the
     crash. We however sync files and directories at each file rename. The SQL
-    layer is anyway not crash-safe for DDLs (except the repartioning-related
+    layer is anyway not crash-safe for DDLs (except the repartitioning-related
     ones).
     We replay DDLs in aria_read_log to be able to recreate tables from
     scratch. It means that "aria_read_log -a" should not be used on a
@@ -2824,7 +2824,7 @@ static int run_redo_phase(LSN lsn, LSN lsn_end, enum maria_apply_log_way apply)
   {
     fprintf(stderr, " 100%%");
     fflush(stderr);
-    procent_printed= 1;                         /* Will be follwed by time */
+    procent_printed= 1;                         /* Will be followed by time */
   }
   DBUG_RETURN(0);
 
@@ -3865,7 +3865,7 @@ taken when UNDO_ROW_INSERT|UPDATE|DELETE is written: we update "records" in
 under-log-mutex hooks when writing these records (thus "records" is
 not updated at the end of maria_write/update/delete() anymore).
 Thus Checkpoint takes the log's lock and can read "records" from
-memory an write it to disk and release log's lock.
+memory and write it to disk and release log's lock.
 We however want to avoid having the disk write under the log's
 lock. So it has to be under another mutex, natural choice is
 intern_lock (as Checkpoint needs it anyway to read MARIA_SHARE::kfile,

@@ -69,7 +69,7 @@ btr_pcur_init(
 /*==========*/
 	btr_pcur_t*	pcur);	/*!< in: persistent cursor */
 
-/** Opens an persistent cursor to an index tree without initializing the
+/** Opens a persistent cursor to an index tree without initializing the
 cursor.
 @param tuple      tuple on which search done
 @param mode       PAGE_CUR_L, ...; NOTE that if the search is made using a

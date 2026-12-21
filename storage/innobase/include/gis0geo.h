@@ -118,6 +118,6 @@ split_rtree_node(
 @param b first MBR
 @param a second MBR
 @retval 0 if the predicate holds
-@retval 1 if the precidate does not hold */
+@retval 1 if the predicate does not hold */
 int rtree_key_cmp(page_cur_mode_t mode, const void *b, const void *a);
 #endif

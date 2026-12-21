@@ -608,7 +608,7 @@ static int get_options(int argc,char *argv[])
   return 0;
 } /* get options */
 
-	/* Generate a random value in intervall 0 <=x <= n */
+	/* Generate a random value in interval 0 <=x <= n */
 
 static int rnd(int max_value)
 {

@@ -55,7 +55,7 @@ sym_tab_add_int_lit(
 	sym_tab_t*	sym_tab,	/*!< in: symbol table */
 	ulint		val);		/*!< in: integer value */
 /******************************************************************//**
-Adds an string literal to a symbol table.
+Adds a string literal to a symbol table.
 @return symbol table node */
 sym_node_t*
 sym_tab_add_str_lit(
@@ -118,7 +118,7 @@ enum sym_tab_entry {
 	SYM_UNSET,		/*!< Unset entry. */
 	SYM_VAR = 91,		/*!< declared parameter or local
 				variable of a procedure */
-	SYM_IMPLICIT_VAR,	/*!< storage for a intermediate result
+	SYM_IMPLICIT_VAR,	/*!< storage for an intermediate result
 				of a calculation */
 	SYM_LIT,		/*!< literal */
 	SYM_TABLE_REF_COUNTED,	/*!< database table name, ref counted. Must

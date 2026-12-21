@@ -232,7 +232,7 @@ int _mi_read_rnd_static_record(MI_INFO *info, uchar *buf,
       locked=1;
     }
     else
-    {						/* We don't nead new info */
+    {						/* We don't need new info */
 #ifndef UNSAFE_LOCKING
       if ((! cache_read || share->base.reclength > cache_length) &&
 	  share->tot_locks == 0)
@@ -258,7 +258,7 @@ int _mi_read_rnd_static_record(MI_INFO *info, uchar *buf,
   info->lastpos= filepos;
   info->nextpos= filepos+share->base.pack_reclength;
 
-  if (! cache_read)			/* No cacheing */
+  if (! cache_read)			/* No caching */
   {
     if ((error=_mi_read_static_record(info,filepos,buf)))
     {

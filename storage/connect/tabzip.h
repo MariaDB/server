@@ -3,7 +3,7 @@
 /*                                                                     */
 /*  (C) Copyright to the author Olivier BERTRAND          2016         */
 /*                                                                     */
-/*  This file contains the ZIP classe declares.                        */
+/*  This file contains the ZIP class declares.                         */
 /***********************************************************************/
 #include "osutil.h"
 #include "block.h"

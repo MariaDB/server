@@ -2510,7 +2510,7 @@ tagged as such. Read-only transactions that are writing to temporary
 tables are assigned an ID and a rollback segment but are not added
 to the trx read-write list because their updates should not be visible
 to other transactions and therefore their changes can be ignored by
-by MVCC. */
+MVCC. */
 void
 trx_set_rw_mode(
 /*============*/

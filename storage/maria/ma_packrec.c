@@ -493,7 +493,7 @@ static uint read_huff_table(MARIA_BIT_BUFF *bit_buff,
     This means so many bits from the input stream were needed to
     represent this uchar value. The remaining bits belong to later
     Huffman codes. This also means that for every Huffman code shorter
-    than table_bits there are multiple entires in the array, which
+    than table_bits there are multiple entries in the array, which
     differ just in the unused bits.
 
     If the high-order bit (16) is clear (0) then the remaining bits are
@@ -853,7 +853,7 @@ static void (*get_unpack_function(MARIA_COLUMNDEF *rec))
     return &uf_varchar2;
   case FIELD_LAST:
   default:
-    return 0;			/* This should never happend */
+    return 0;			/* This should never happen */
   }
 }
 
@@ -1184,7 +1184,7 @@ static void decode_bytes(MARIA_COLUMNDEF *rec,MARIA_BIT_BUFF *bit_buff,
       This means so many bits from the input stream were needed to
       represent this uchar value. The remaining bits belong to later
       Huffman codes. This also means that for every Huffman code shorter
-      than table_bits there are multiple entires in the array, which
+      than table_bits there are multiple entries in the array, which
       differ just in the unused bits.
 
       If the high-order bit (16) is clear (0) then the remaining bits are
@@ -1261,7 +1261,7 @@ static void decode_bytes(MARIA_COLUMNDEF *rec, MARIA_BIT_BUFF *bit_buff,
       bit_buff->pos+=3;
       bits+=24;
 #else
-      if (bits)				/* We must have at leasts 9 bits */
+      if (bits)				/* We must have at least 9 bits */
       {
 	bit_buff->current_byte=  (bit_buff->current_byte << 8) |
 	  (uint) ((uchar) bit_buff->pos[0]);
@@ -1519,7 +1519,7 @@ static void fill_buffer(MARIA_BIT_BUFF *bit_buff)
 #endif
 }
 
-	/* Get number of bits neaded to represent value */
+	/* Get number of bits needed to represent value */
 
 static uint max_bit(register uint value)
 {

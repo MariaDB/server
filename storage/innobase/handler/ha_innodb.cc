@@ -1302,7 +1302,7 @@ innobase_commit_by_xid(
    In binlog recovery, persistently mark that a transaction will be
    rolled back.
 
-   @param xid  Internal MySQLXid identificier
+   @param xid  Internal MySQLXid identifier
    @return 0 or error number
 */
 static int innobase_recover_rollback_by_xid(const XID *xid) noexcept;
@@ -4235,7 +4235,7 @@ skip_buffering_tweak:
 
 /*********************************************************************//**
 Setup costs factors for InnoDB to be able to approximate how many
-ms different opperations takes. See cost functions in handler.h how
+ms different operations takes. See cost functions in handler.h how
 the different variables are used */
 
 static void innobase_update_optimizer_costs(OPTIMIZER_COSTS *costs)
@@ -7973,7 +7973,7 @@ no_icp:
 					num_v++;
 					continue;
 				}
-				/* Even this is whole_row, if the seach is
+				/* Even this is whole_row, if the search is
 				on a virtual column, and read_just_key is
 				set, and field is not in this index, we
 				will not try to fill the value since they
@@ -8243,7 +8243,7 @@ ha_innobase::write_row(
 
 		/* Note the number of rows processed for this statement, used
 		by get_auto_increment() to determine the number of AUTO-INC
-		values to reserve. This is only useful for a mult-value INSERT
+		values to reserve. This is only useful for a multi-value INSERT
 		and is a statement level counter. */
 		if (trx->n_autoinc_rows > 0) {
 			--trx->n_autoinc_rows;
@@ -14846,7 +14846,7 @@ ha_innobase::rename_table(
 				error = DB_SUCCESS;
 				/* We may skip renaming statistics if
 				we cannot lock the tables, when the
-				table is being renamed from from a
+				table is being renamed from a
 				temporary name. */
 				stats.close();
 				stats_fail = true;
@@ -16343,7 +16343,7 @@ ha_innobase::get_foreign_key_create_info(void)
 
 
 /***********************************************************************//**
-Maps a InnoDB foreign key constraint to a equivalent MySQL foreign key info.
+Maps an InnoDB foreign key constraint to an equivalent MySQL foreign key info.
 @return pointer to foreign key info */
 static
 FOREIGN_KEY_INFO*
@@ -17770,7 +17770,7 @@ ha_innobase::get_auto_increment(
 		}
 
 		set_if_bigger(*first_value, autoinc);
-	/* Not in the middle of a mult-row INSERT. */
+	/* Not in the middle of a multi-row INSERT. */
 	} else if (m_prebuilt->autoinc_last_value == 0) {
 		set_if_bigger(*first_value, autoinc);
 	}
@@ -18657,7 +18657,7 @@ innodb_monitor_set_option(
 		MONITOR_SET_START(monitor_id);
 
 		/* If the monitor to be turned on uses
-		exisitng monitor counter (status variable),
+		existing monitor counter (status variable),
 		make special processing to remember existing
 		counter value. */
 		if (monitor_info->monitor_type & MONITOR_EXISTING) {
@@ -18759,7 +18759,7 @@ static
 ulint
 innodb_monitor_id_by_name_get(
 /*==========================*/
-	const char*	name)	/*!< in: monitor counter namer */
+	const char*	name)	/*!< in: monitor counter name */
 {
 	ut_a(name);
 	const Lex_ident_column ident = Lex_cstring_strlen(name);
@@ -18791,7 +18791,7 @@ static
 ibool
 innodb_monitor_validate_wildcard_name(
 /*==================================*/
-	const char*	name)	/*!< in: monitor counter namer */
+	const char*	name)	/*!< in: monitor counter name */
 {
 	for (ulint i = 0; i < NUM_MONITOR; i++) {
 		if (!innobase_wildcasecmp(
@@ -18950,7 +18950,7 @@ innodb_monitor_update(
 
 		ut_a(monitor_info);
 
-		/* If monitor is already truned on, someone could already
+		/* If monitor is already turned on, someone could already
 		collect monitor data, exit and ask user to turn off the
 		monitor before turn it on again. */
 		if (set_option == MONITOR_TURN_ON
@@ -19183,7 +19183,7 @@ static int show_innodb_vars(THD*, SHOW_VAR* var, void *,
 /****************************************************************//**
 This function checks each index name for a table against reserved
 system default primary index name 'GEN_CLUST_INDEX'. If a name
-matches, this function pushes an warning message to the client,
+matches, this function pushes a warning message to the client,
 and returns true.
 @return true if the index name matches the reserved name */
 bool
@@ -20090,7 +20090,7 @@ static MYSQL_SYSVAR_ULONG(max_purge_lag_delay, srv_max_purge_lag_delay,
    PLUGIN_VAR_RQCMDARG,
    "Maximum delay of user threads in micro-seconds",
    NULL, NULL,
-   0L,			/* Default seting */
+   0L,			/* Default setting */
    0L,			/* Minimum value */
    10000000UL, 0);	/* Maximum value */
 
@@ -20596,7 +20596,7 @@ static MYSQL_SYSVAR_UINT(undo_tablespaces, srv_undo_tablespaces,
   PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
   "Number of undo tablespaces to use",
   NULL, NULL,
-  3L,			/* Default seting */
+  3L,			/* Default setting */
   0L,			/* Minimum value */
   TRX_SYS_MAX_UNDO_SPACES, 0); /* Maximum value */
 
@@ -21361,7 +21361,7 @@ bool innobase_allocate_row_for_vcol(THD *thd, const dict_index_t *index,
   if (!*table)
     *table = innodb_find_table_for_vc(thd, index->table);
 
-  /* For purge thread, there is a possiblity that table could have
+  /* For purge thread, there is a possibility that table could have
      dropped, corrupted or unaccessible. */
   if (!*table)
     return false;
@@ -22092,7 +22092,7 @@ innodb_encrypt_tables_validate(
 
 static void innodb_remember_check_sysvar_funcs()
 {
-	/* remember build-in sysvar check functions */
+	/* remember built-in sysvar check functions */
 	ut_ad((MYSQL_SYSVAR_NAME(checksum_algorithm).flags & 0x1FF) == PLUGIN_VAR_ENUM);
 	check_sysvar_enum = MYSQL_SYSVAR_NAME(checksum_algorithm).check;
 

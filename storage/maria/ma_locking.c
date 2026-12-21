@@ -15,7 +15,7 @@
 
 /*
   Locking of Maria-tables.
-  Must be first request before doing any furter calls to any Maria function.
+  Must be first request before doing any further calls to any Maria function.
   Is used to allow many process use the same non transactional Maria table
 */
 

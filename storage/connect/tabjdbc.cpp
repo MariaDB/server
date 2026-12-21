@@ -561,7 +561,7 @@ int TDBJDBC::Cardinality(PGLOBAL g)
 /*  JDBC Access Method opening routine.                                */
 /*  New method now that this routine is called recursively (last table */
 /*  first in reverse order): index blocks are immediately linked to    */
-/*  join block of next table if it exists or else are discarted.       */
+/*  join block of next table if it exists or else are discarded.       */
 /***********************************************************************/
 bool TDBJDBC::OpenDB(PGLOBAL g)
 {
@@ -614,11 +614,11 @@ bool TDBJDBC::OpenDB(PGLOBAL g)
 	} // endif use
 
 	/*********************************************************************/
-	/*  Open an JDBC connection for this table.                          */
+	/*  Open a JDBC connection for this table.                          */
 	/*  Note: this may not be the proper way to do. Perhaps it is better */
 	/*  to test whether a connection is already open for this datasource */
 	/*  and if so to allocate just a new result set. But this only for   */
-	/*  drivers allowing concurency in getting results ???               */
+	/*  drivers allowing concurrency in getting results ???               */
 	/*********************************************************************/
 	if (!Jcp)
 		Jcp = new(g)JDBConn(g, Wrapname);
@@ -1143,7 +1143,7 @@ int TDBXJDC::GetMaxSize(PGLOBAL g)
 /*  JDBC Access Method opening routine.                                */
 /*  New method now that this routine is called recursively (last table */
 /*  first in reverse order): index blocks are immediately linked to    */
-/*  join block of next table if it exists or else are discarted.       */
+/*  join block of next table if it exists or else are discarded.       */
 /***********************************************************************/
 bool TDBXJDC::OpenDB(PGLOBAL g)
 {
@@ -1157,11 +1157,11 @@ bool TDBXJDC::OpenDB(PGLOBAL g)
 	} // endif use
 
 	/*********************************************************************/
-	/*  Open an JDBC connection for this table.                          */
+	/*  Open a JDBC connection for this table.                          */
 	/*  Note: this may not be the proper way to do. Perhaps it is better */
 	/*  to test whether a connection is already open for this datasource */
 	/*  and if so to allocate just a new result set. But this only for   */
-	/*  drivers allowing concurency in getting results ???               */
+	/*  drivers allowing concurrency in getting results ???               */
 	/*********************************************************************/
 	if (!Jcp) {
 		Jcp = new(g) JDBConn(g, Wrapname);

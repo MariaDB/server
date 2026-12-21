@@ -1090,7 +1090,7 @@ Opens an existing file or creates a new.
 				string
 @param[in]	create_mode	create mode
 @param[in]	type		OS_DATA_FILE or OS_LOG_FILE
-@param[in]	read_only	true, if read only checks should be enforcedm
+@param[in]	read_only	true, if read only checks should be enforced
 @param[in]	success		true if succeeded
 @return handle to the file, not defined if error, error number
 	can be retrieved with os_file_get_last_error */

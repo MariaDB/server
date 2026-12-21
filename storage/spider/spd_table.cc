@@ -2365,7 +2365,7 @@ static bool spider_parse_find_title(char*& start_title, char*& end_title)
 }
 
 /**
-  Find the beginning and the end of a paramter value, and the value
+  Find the beginning and the end of a parameter value, and the value
   delimiter
 
   Skip over whitespaces to find the start delimiter, then skip over

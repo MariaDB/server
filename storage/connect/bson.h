@@ -3,7 +3,7 @@
 /*                                                                     */
 /*  (C) Copyright to the author Olivier BERTRAND          2020         */
 /*                                                                     */
-/*  This file contains the BSON classe declares.                       */
+/*  This file contains the BSON class declares.                        */
 /***********************************************************************/
 #pragma once
 #include <mysql_com.h>

@@ -101,7 +101,7 @@ UNIV_INLINE
 void
 ib_heap_allocator_free(
 /*===================*/
-	ib_alloc_t*	ib_ut_alloc)	/* in: alloc instace to free */
+	ib_alloc_t*	ib_ut_alloc)	/* in: alloc instance to free */
 {
 	mem_heap_free((mem_heap_t*) ib_ut_alloc->arg);
 }
@@ -306,7 +306,7 @@ ib_vector_remove(
 
 /********************************************************************
 Destroy the vector. Make sure the vector owns the allocator, e.g.,
-the heap in the the heap allocator. */
+the heap in the heap allocator. */
 UNIV_INLINE
 void
 ib_vector_free(

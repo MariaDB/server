@@ -599,7 +599,7 @@ SPIDER_CONN *spider_create_conn(
     pthread_mutex_unlock(&spider_ipport_conn_mutex);
     pthread_mutex_lock(&ip_port_conn->mutex);
     if (spider_param_max_connections())
-    { /* enable conncetion pool */
+    { /* enable connection pool */
       if (ip_port_conn->ip_port_count >= spider_param_max_connections())
       { /* bigger than the max num of connections, free conn and return NULL */
         pthread_mutex_unlock(&ip_port_conn->mutex);
@@ -614,12 +614,12 @@ SPIDER_CONN *spider_create_conn(
   {// do not exist
     ip_port_conn = spider_create_ipport_conn(conn);
     if (!ip_port_conn) {
-      /* failed, always do not effect 'create conn' */
+      /* failed, always do not affect 'create conn' */
       pthread_mutex_unlock(&spider_ipport_conn_mutex);
       DBUG_RETURN(conn);
     }
     if (my_hash_insert(&spider_ipport_conns, (uchar *)ip_port_conn)) {
-      /* insert failed, always do not effect 'create conn' */
+      /* insert failed, always do not affect 'create conn' */
       pthread_mutex_unlock(&spider_ipport_conn_mutex);
       DBUG_RETURN(conn);
     }
@@ -700,7 +700,7 @@ SPIDER_CONN *spider_get_conn(
 
           }
           else
-          { /* did not enable conncetion pool , create_conn */
+          { /* did not enable connection pool , create_conn */
             DBUG_PRINT("info",("spider create new conn"));
             if (!(conn= spider_create_conn(share, spider, all_link_idx,
                                            link_idx, error_num)))
@@ -833,7 +833,7 @@ int spider_free_conn(
   (spider, link_idx)), there is an associated casual read value
   (`spider->result_list.casual_read[link_idx]').
 
-  If the CRV is 0, do nothing. Otherwise, An casual read id
+  If the CRV is 0, do nothing. Otherwise, a casual read id
   (`conn->casual_read_current_id`) is associated with the link and
   query id. The CRI starts from 2, and is used only when CRV is 1, to
   update the CRV (see below). The updated CRV is then used to

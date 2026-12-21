@@ -615,7 +615,7 @@ int ZBKFAM::WriteBuffer(PGLOBAL g)
     strcat(strcpy(CurLine, Tdbp->GetLine()), CrLf);
 
   /*********************************************************************/
-  /*  In Insert mode, blocs are added sequentialy to the file end.     */
+  /*  In Insert mode, blocks are added sequentially to the file end.   */
   /*  Note: Update mode is not handled for gz files.                   */
   /*********************************************************************/
   if (++CurNum == Rbuf) {
@@ -854,7 +854,7 @@ int GZXFAM::ReadBuffer(PGLOBAL g)
 int GZXFAM::WriteBuffer(PGLOBAL g)
   {
   /*********************************************************************/
-  /*  In Insert mode, blocs are added sequentialy to the file end.     */
+  /*  In Insert mode, blocks are added sequentially to the file end.   */
   /*  Note: Update mode is not handled for gz files.                   */
   /*********************************************************************/
   if (++CurNum == Rbuf) {
@@ -1284,7 +1284,7 @@ int ZLBFAM::WriteBuffer(PGLOBAL g)
     } // endif Closing
 
   /*********************************************************************/
-  /*  In Insert mode, blocs are added sequentialy to the file end.     */
+  /*  In Insert mode, blocks are added sequentially to the file end.   */
   /*********************************************************************/
   if (++CurNum != Rbuf) {
     if (Tdbp->GetFtype() == RECFM_VAR)

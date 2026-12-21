@@ -17,7 +17,7 @@
 /* !!! For inclusion into ha_federatedx.cc */
 
 /*
-  This is a quick a dirty implemention of the derived_handler and select_handler
+  This is a quick and dirty implementation of the derived_handler and select_handler
   interfaces to be used to push select queries and the queries specifying
   derived tables into FEDERATEDX engine.
   The functions
@@ -415,7 +415,7 @@ ha_federatedx_select_handler::ha_federatedx_select_handler(
     /*
       Other select_pushdown_types are not allowed in this constructor.
       The case of select_pushdown_type::WHOLE_UNIT is handled at another
-      overload of the constuctor
+      overload of the constructor
     */
     DBUG_ASSERT(0);
   }

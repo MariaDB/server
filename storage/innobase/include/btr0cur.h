@@ -696,7 +696,7 @@ struct btr_cur_t {
 					operation */
 	uint16_t	up_match;	/*!< If the search mode was PAGE_CUR_LE,
 					the number of matched fields to the
-					the first user record to the right of
+					first user record to the right of
 					the cursor record after search_leaf();
 					for the mode PAGE_CUR_GE, the matched
 					fields to the first user record AT THE

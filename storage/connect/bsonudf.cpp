@@ -1865,7 +1865,7 @@ PBVAL BJNX::MoveValue(PBJNX bxp, PBVAL jvp)
 		default:
 			nvp->To_Val = jvp->To_Val;
 			break;
-	}	// endswith Type
+	}	// endswitch Type
 
 	return nvp;
 } // end of MoveValue
@@ -3262,7 +3262,7 @@ void bsonlocate_deinit(UDF_INIT* initid) {
 } // end of bsonlocate_deinit
 
 /*********************************************************************************/
-/*  Locate all occurences of a value in a Json tree.                             */
+/*  Locate all occurrences of a value in a Json tree.                            */
 /*********************************************************************************/
 my_bool bson_locate_all_init(UDF_INIT* initid, UDF_ARGS* args, char* message) {
 	unsigned long reslen, memlen, more = 1000;
@@ -6179,7 +6179,7 @@ void bbin_file_deinit(UDF_INIT* initid)
 } // end of bbin_file_deinit
 
 /*********************************************************************************/
-/*  Locate all occurences of a value in a Json tree.                             */
+/*  Locate all occurrences of a value in a Json tree.                            */
 /*********************************************************************************/
 my_bool bbin_locate_all_init(UDF_INIT* initid, UDF_ARGS* args, char* message) {
 	return bson_locate_all_init(initid, args, message);

@@ -16,8 +16,8 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
 /*
-  Gives a approximated number of how many records there is between two keys.
-  Used when optimizing querries.
+  Gives an approximated number of how many records there is between two keys.
+  Used when optimizing queries.
  */
 
 #include "myisamdef.h"

@@ -1224,7 +1224,7 @@ void PFS_table::safe_aggregate_io(const TABLE_SHARE *optional_server_share,
           is asking to flush existing stats from table handles,
           but it does not know about index names used in handles.
           If the index stat already exists, find it and aggregate to it.
-          It the index stat does not exist yet, drop the stat and do nothing.
+          If the index stat does not exist yet, drop the stat and do nothing.
         */
         to_stat= table_share->find_index_stat(index);
       }

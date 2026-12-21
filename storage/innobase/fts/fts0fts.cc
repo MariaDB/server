@@ -76,7 +76,7 @@ RecordCompareAction doc_id_comparator(
     : RecordCompareAction::SKIP;
 }
 
-/** Verify if a aux table name is a obsolete table
+/** Verify if an aux table name is an obsolete table
 by looking up the key word in the obsolete table names */
 #define FTS_IS_OBSOLETE_AUX_TABLE(table_name)			\
 	(strstr((table_name), "DOC_ID") != NULL			\
@@ -3542,7 +3542,7 @@ fts_sync(
 begin_sync:
 	if (cache->total_size > fts_cache_size) {
 		/* Avoid the case: sync never finish when
-		insert/update keeps comming. */
+		insert/update keeps coming. */
 		ut_ad(sync->unlock_cache);
 		sync->unlock_cache = false;
 		ib::warn() << "Total InnoDB FTS size "
@@ -3864,7 +3864,7 @@ static
 int
 fts_tokenize_add_word_for_parser(
 /*=============================*/
-	MYSQL_FTPARSER_PARAM*	param,		/* in: parser paramter */
+	MYSQL_FTPARSER_PARAM*	param,		/* in: parser parameter */
 	const char*			word,		/* in: token word */
 	int			word_len,	/* in: word len */
 	MYSQL_FTPARSER_BOOLEAN_INFO*)
@@ -3908,7 +3908,7 @@ fts_tokenize_by_parser(
 
 	ut_a(parser);
 
-	/* Set paramters for param */
+	/* Set parameters for param */
 	param.mysql_parse = fts_tokenize_document_internal;
 	param.mysql_add_word = fts_tokenize_add_word_for_parser;
 	param.mysql_ftparam = fts_param;

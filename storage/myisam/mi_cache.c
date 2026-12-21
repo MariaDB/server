@@ -15,7 +15,7 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
 /*
-  Functions for read record cacheing with myisam
+  Functions for read record caching with myisam
   Used for reading dynamic/compressed records from datafile.
 
   Can fetch data directly from file (outside cache),

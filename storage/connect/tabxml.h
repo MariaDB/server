@@ -140,8 +140,8 @@ class DllExport TDBXML : public TDBASE {
   char   *XmlDB;                    // Name of XML DB node
   char   *Nslist;                   // List of namespaces to register
   char   *DefNs;                    // Dummy name of default namespace
-  char   *Attrib;                   // Table node attribut(s)
-  char   *Hdattr;                   // Header node attribut(s)
+  char   *Attrib;                   // Table node attribute(s)
+  char   *Hdattr;                   // Header node attribute(s)
 	PCSZ    Entry;						        // Zip entry name or pattern
 	int     Coltype;                  // Default column type
   int     Limit;                    // Limit of multiple values

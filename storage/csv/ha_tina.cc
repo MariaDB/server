@@ -102,7 +102,7 @@ int sort_set (const void *a_, const void *b_)
   const tina_set *a= static_cast<const tina_set*>(a_);
   const tina_set *b= static_cast<const tina_set*>(b_);
   /*
-    We assume that intervals do not intersect. So, it is enought to compare
+    We assume that intervals do not intersect. So, it is enough to compare
     any two points. Here we take start of intervals for comparison.
   */
   return ( a->begin > b->begin ? 1 : ( a->begin < b->begin ? -1 : 0 ) );
@@ -779,7 +779,7 @@ int ha_tina::find_current_row(uchar *buf)
             buffer.append('\n');
           else if (curr_char == '\\' || (!ietf_quotes && curr_char == '"'))
             buffer.append(curr_char);
-          else  /* This could only happed with an externally created file */
+          else  /* This could only happen with an externally created file */
           {
             buffer.append('\\');
             buffer.append(curr_char);
@@ -818,7 +818,7 @@ int ha_tina::find_current_row(uchar *buf)
             buffer.append('\n');
           else if (curr_char == '\\' || curr_char == '"')
             buffer.append(curr_char);
-          else  /* This could only happed with an externally created file */
+          else  /* This could only happen with an externally created file */
           {
             buffer.append('\\');
             buffer.append(curr_char);
@@ -1202,7 +1202,7 @@ int ha_tina::init_data_file()
   ha_tina::rnd_next
   ha_tina::rnd_next
   ha_tina::extra
-  ENUM HA_EXTRA_NO_CACHE   End cacheing of records (def)
+  ENUM HA_EXTRA_NO_CACHE   End caching of records (def)
   ha_tina::external_lock
   ha_tina::extra
   ENUM HA_EXTRA_RESET   Reset database to after open

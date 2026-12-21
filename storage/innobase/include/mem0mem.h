@@ -276,7 +276,7 @@ struct mem_block_info_t {
 	unsigned line;	/*!< line number where the mem heap was created */
 #endif /* UNIV_DEBUG */
 	UT_LIST_BASE_NODE_T(mem_block_t) base; /* In the first block in the
-			the list this is the base node of the list of blocks;
+			list this is the base node of the list of blocks;
 			in subsequent blocks this is undefined */
 	UT_LIST_NODE_T(mem_block_t) list; /* This contains pointers to next
 			and prev in the list. The first block allocated

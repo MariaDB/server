@@ -14,14 +14,14 @@
    along with this program; if not, write to the Free Software
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
-/* class for the the myisam merge handler */
+/* class for the myisam merge handler */
 
 #include <myisammrg.h>
 
 /** 
   Represents one name of a MERGE child.
 
-  @todo: Add MYRG_SHARE and store chlidren names in the
+  @todo: Add MYRG_SHARE and store children names in the
   share.
 */
 

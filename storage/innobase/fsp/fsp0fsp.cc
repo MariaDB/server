@@ -1165,7 +1165,7 @@ buf_block_t *fsp_alloc_free_page(fil_space_t *space, uint32_t hint,
       and add it to the FREE_FRAG list. NOTE that the allocation may
       have as a side-effect that an extent containing a descriptor
       page is added to the FREE_FRAG list. But we will allocate our
-      page from the the free extent anyway. */
+      page from the free extent anyway. */
       descr= fsp_alloc_free_extent(space, hint, &xdes, mtr, err);
       if (!descr)
         return nullptr;
@@ -3158,7 +3158,7 @@ std::ostream &fseg_header::to_stream(std::ostream &out) const
 }
 #endif /* UNIV_DEBUG */
 
-/** Get the latched page page or acquire the page.
+/** Get the latched page or acquire the page.
 @param page_id  page identifier to be acquired
 @param mtr      mini-transaction
 @param err      error code
@@ -3668,7 +3668,7 @@ public:
   /** Register an inode
   @param page index node page
   @param offset index node offset within the page
-  @retval true in case of successful registeration
+  @retval true in case of successful registration
   @retval false in case of invalid entry or already inserted inode */
   __attribute__((warn_unused_result))
   bool insert_inode(uint32_t page, uint16_t offset)
@@ -3680,7 +3680,7 @@ public:
 
   /** Register an inode
   @param inode index node information
-  @retval true in case of successful registeration
+  @retval true in case of successful registration
   @retval false in case of invalid entry or already inserted inode */
   __attribute__((warn_unused_result))
   bool insert_seg(const byte *inode)
@@ -4568,7 +4568,7 @@ found:
   }
 
   /** Prepare the steps for free extent allocation by validating
-  FLST_PREV, FLST_NEXT of choosen extent descriptor
+  FLST_PREV, FLST_NEXT of chosen extent descriptor
   and their FLST_LEN of FSP_FREE list in FSP_HEADER_PAGE.
   @return error code or DB_SUCCESS */
   dberr_t free_extent_prepare() noexcept
@@ -5190,7 +5190,7 @@ new_page:
 
   /** Assign the fragment slot of the index node.
   This step should be done after removing the old page
-  because there is a possiblity that FRAGMENT ARRAY
+  because there is a possibility that FRAGMENT ARRAY
   could be full. */
   void assign_frag_slot() noexcept
   {
@@ -5739,7 +5739,7 @@ err_exit:
     operation.complete_new_page();
 
     /* After allocating the new page, try to prepare the steps
-    of page removal function. Because there is a possiblity that
+    of page removal function. Because there is a possibility that
     last block in FSEG_NOT_FULL/FSP_FREE_FRAG/FSP_FREE last block
     could've changed while allocating the new block. */
     err= operation.prepare_old_page();

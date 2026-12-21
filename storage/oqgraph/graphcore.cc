@@ -711,7 +711,7 @@ namespace open_query
   // fetch_row() as a workaround for making sure we return the correct
   // string to match the latch='' clause
   // (This is a hack for mariadb mysql compatibility)
-  // IT SHOULD ONLY BE CALLED IMMEIDATELY BEFORE search)(
+  // IT SHOULD ONLY BE CALLED IMMEDIATELY BEFORE search)(
   void oqgraph::retainLatchFieldValue(const char *retainedLatch) 
   {
     // attempting to use std::string broke lots of stuff
@@ -1047,7 +1047,7 @@ namespace open_query
   void oqgraph::init_row_ref(void *ref_ptr) throw()
   {
     // Placement new will cause a constructor to be called avoiding the assignment operator of intrusive_ptr
-    // This doesnt allocate any memory, assumes ref_ptr is the correct size(!)
+    // This doesn't allocate any memory, assumes ref_ptr is the correct size(!)
     new (ref_ptr) reference(); 
   }
 

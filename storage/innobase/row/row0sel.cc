@@ -1257,7 +1257,7 @@ re_scan:
 			pcur->btr_cur.rtr_info);
 
 		if (!page_is_leaf(buf_block_get_frame(cur_block))) {
-			/* Page got splitted and promoted (only for
+			/* Page got split and promoted (only for
 			root page it is possible).  Release the
 			page and ask for a re-search */
 			mtr->commit();
@@ -3662,7 +3662,7 @@ func_exit:
 account that the record cursor was positioned on may have been deleted.
 Then we may have to move the cursor one step up or down.
 @param[out] same_user_rec true if we were able to restore the cursor on a user
-record with the same ordering prefix in in the B-tree index
+record with the same ordering prefix in the B-tree index
 @param[in] latch_mode latch mode wished in restoration
 @param[in] pcur cursor whose position has been stored
 @param[in] moves_up true if the cursor moves up in the index
@@ -4508,7 +4508,7 @@ row_search_mvcc(
 		&& prebuilt->index->has_virtual();
 
 	/* Reset the new record lock info if READ UNCOMMITTED or
-	READ COMMITED isolation level is used. Then
+	READ COMMITTED isolation level is used. Then
 	we are able to remove the record locks set here on an individual
 	row. */
 	prebuilt->new_rec_locks = 0;
@@ -6878,7 +6878,7 @@ rec_loop:
             not count the secondary index record; CHECK TABLE ... EXTENDED
             will flag such orphan records if appropriate.
 
-            A secondary index record may may be "temporarily orphan"
+            A secondary index record may be "temporarily orphan"
             if purge is in progress. We will only flag them if
             everything up to PAGE_MAX_TRX_ID has been fully purged.
 

@@ -43,7 +43,7 @@ class DllExport INIDEF : public TABDEF {      /* INI table description */
 
 /***********************************************************************/
 /*  This is the class declaration for the INI tables.                  */
-/*  These are tables represented by a INI like file.                   */
+/*  These are tables represented by an INI like file.                  */
 /***********************************************************************/
 class TDBINI : public TDBASE {
   friend class INICOL;
@@ -121,7 +121,7 @@ class INICOL : public COLBLK {
 
 /***********************************************************************/
 /*  This is the class declaration for the XINI tables.                 */
-/*  These are tables represented by a INI like file                    */
+/*  These are tables represented by an INI like file                   */
 /*  having 3 columns Section, Key, and Value.                          */
 /***********************************************************************/
 class TDBXIN : public TDBINI {

@@ -1192,7 +1192,7 @@ bool JOBJECT::Merge(PGLOBAL g, PJSON jsp)
     SetKeyValue(g, jpp->Val, jpp->Key);
 
   return false;
-} // end of Marge;
+} // end of Merge;
 
 /***********************************************************************/
 /* Set or add a value corresponding to the given key.                  */

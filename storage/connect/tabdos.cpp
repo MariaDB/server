@@ -1216,8 +1216,8 @@ bool TDBDOS::GetBlockValues(PGLOBAL g)
   } // end of GetBlockValues
 
 /***********************************************************************/
-/*  This fonction is used while making XDB2 block optimization.        */
-/*  It constructs for each elligible columns, the sorted list of the   */
+/*  This function is used while making XDB2 block optimization.        */
+/*  It constructs for each eligible columns, the sorted list of the   */
 /*  distinct values existing in the column. This function uses an      */
 /*  algorithm that permit to get several sets of distinct values by    */
 /*  reading the table only once, which cannot be done using a standard */
@@ -1777,7 +1777,7 @@ int TDBDOS::MakeIndex(PGLOBAL g, PIXDEF pxdf, bool add)
 					x = new(g) XINDEX(this, xdp, pxp, keycols);
 
 				if (!x->Make(g, sxp)) {
-					// Retreive define values from the index
+					// Retrieve define values from the index
 					xdp->SetMaxSame(x->GetMaxSame());
 					//      xdp->SetSize(x->GetSize());
 
@@ -1985,7 +1985,7 @@ int TDBDOS::Cardinality(PGLOBAL g)
       PIXDEF  xdp = dfp->To_Indx;
 
       if (xdp && xdp->IsValid()) {
-        // Cardinality can be retreived from one index
+        // Cardinality can be retrieved from one index
         PXLOAD  pxp;
     
         if (dfp->Huge)
@@ -2124,7 +2124,7 @@ bool TDBDOS::IsUsingTemp(PGLOBAL)
 /*  DOS Access Method opening routine.                                 */
 /*  New method now that this routine is called recursively (last table */
 /*  first in reverse order): index blocks are immediately linked to    */
-/*  join block of next table if it exists or else are discarted.       */
+/*  join block of next table if it exists or else are discarded.       */
 /***********************************************************************/
 bool TDBDOS::OpenDB(PGLOBAL g)
   {
@@ -2180,7 +2180,7 @@ bool TDBDOS::OpenDB(PGLOBAL g)
 
   /*********************************************************************/
   /*  Open according to logical input/output mode required.            */
-  /*  Use conventionnal input/output functions.                        */
+  /*  Use conventional input/output functions.                         */
   /*  Treat files as binary in Delete mode (for line moving)           */
   /*********************************************************************/
   if (Txfp->OpenTableFile(g))

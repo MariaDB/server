@@ -130,7 +130,7 @@ struct buf_page_info_t{
 					the youngest modification */
 	lsn_t		oldest_mod;	/*!< Log sequence number of
 					the oldest modification */
-	index_id_t	index_id;	/*!< Index ID if a index page */
+	index_id_t	index_id;	/*!< Index ID if an index page */
 };
 
 /*
@@ -2188,7 +2188,7 @@ i_s_fts_deleted_generic_fill(
 /*=========================*/
 	THD*		thd,		/*!< in: thread */
 	TABLE_LIST*	tables,		/*!< in/out: tables to fill */
-	ibool		being_deleted)	/*!< in: BEING_DELTED table */
+	ibool		being_deleted)	/*!< in: BEING_DELETED table */
 {
 	Field**			fields;
 	TABLE*			table = (TABLE*) tables->table;

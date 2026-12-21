@@ -1480,7 +1480,7 @@ row_prebuild_sel_graph(
 }
 
 /*********************************************************************//**
-Creates an query graph node of 'update' type to be used in the MySQL
+Creates a query graph node of 'update' type to be used in the MySQL
 interface.
 @return own: update node */
 upd_node_t*
@@ -1609,7 +1609,7 @@ void
 init_fts_doc_id_for_ref(
 /*====================*/
 	dict_table_t*	table,		/*!< in: table */
-	ulint*		depth,		/*!< in: recusive call depth */
+	ulint*		depth,		/*!< in: recursive call depth */
 	THD*		thd)		/*!< in: caller's THD */
 {
 	/* Limit on tables involved in cascading delete/update */

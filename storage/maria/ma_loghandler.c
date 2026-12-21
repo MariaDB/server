@@ -204,7 +204,7 @@ struct st_translog_buffer
     Usual case:
      1) translog_advance_pointer (i.e. reserve place for future writing)
      increase writers for all buffers where place reserved.
-       Simpliest case: just all space reserved in one buffer
+       Simplest case: just all space reserved in one buffer
        complex case: end of the first buffer, all second buffer, beginning
        of the third buffer.
      2) When we finish with writing translog_chaser_page_next() will be
@@ -317,7 +317,7 @@ struct st_translog_descriptor
   /*
     Half of the buffer capacity in case of chunk 2 filling,
     used to decide will we write a record in one group or many.
-    It is written to the variable just to avoid devision every
+    It is written to the variable just to avoid division every
     time we need it.
   */
   uint32 half_buffer_capacity_chunk_2;
@@ -1197,7 +1197,7 @@ static my_bool translog_max_lsn_to_header(File file, LSN lsn)
 
 
 /*
-  @brief Extract hander file information from loghandler file page
+  @brief Extract header file information from loghandler file page
 
   @param desc header information descriptor to be filled with information
   @param page_buff buffer with the page content
@@ -1226,7 +1226,7 @@ void translog_interpret_file_header(LOGHANDLER_FILE_INFO *desc,
 
 
 /*
-  @brief Read hander file information from loghandler file
+  @brief Read header file information from loghandler file
 
   @param desc header information descriptor to be filled with information
   @param file file descriptor to read
@@ -2760,7 +2760,7 @@ static my_bool translog_buffer_flush(struct st_translog_buffer *buffer)
 /*
   Recover page with sector protection (wipe out failed chunks)
 
-  SYNOPSYS
+  SYNOPSIS
     translog_recover_page_up_to_sector()
     page                 reference on the page
     offset               offset of failed sector
@@ -3644,7 +3644,7 @@ my_bool translog_init_with_table(const char *directory,
   log_descriptor.flush_no= 0;
   log_descriptor.next_pass_max_lsn= LSN_IMPOSSIBLE;
 
-  /* Normally in Aria this this calls translog_table_init() */
+  /* Normally in Aria this calls translog_table_init() */
   (*init_table_func)();
   compile_time_assert(sizeof(log_descriptor.dirty_buffer_mask) * 8 >=
                       TRANSLOG_BUFFERS_NO);
@@ -8002,7 +8002,7 @@ void check_skipped_lsn(MARIA_HA *info, LSN lsn, my_bool index_file,
 
   @param lsn             address up to which all LSNs should be flushed,
                          can be reset to real last LSN address
-  @parem sent_to_disk    returns 'sent to disk' position
+  @param sent_to_disk    returns 'sent to disk' position
   @param flush_horizon   returns horizon of the flush
 
   @note About terminology see comment to translog_flush().
@@ -9035,7 +9035,7 @@ void translog_sync()
 {
   DBUG_ENTER("ma_translog_sync");
 
-  /* The following is only true if initalization of translog succeded */
+  /* The following is only true if initialization of translog succeeded */
   if (log_descriptor.open_files.elements != 0)
   {
     uint32 max= get_current_logfile()->number;

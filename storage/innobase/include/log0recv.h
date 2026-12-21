@@ -356,7 +356,7 @@ private:
 
   /** Pass a binlog recovery record to the binlog implementation.
   @param space_id    binlog file identifier
-  @paral l           log record
+  @param l           log record
   @param rlen        record length
   @param page_no     page modified by the record
   @param start_lsn   LSN at start of record

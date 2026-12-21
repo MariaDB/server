@@ -367,7 +367,7 @@ int FIXFAM::WriteBuffer(PGLOBAL g)
 
   if (Tdbp->GetMode() == MODE_INSERT) {
     /*******************************************************************/
-    /*  In Insert mode, blocs are added sequentialy to the file end.   */
+    /*  In Insert mode, blocks are added sequentially to the file end. */
     /*******************************************************************/
     if (++CurNum != Rbuf) {
       Tdbp->IncLine(Lrecl);            // Used by DOSCOL functions
@@ -844,7 +844,7 @@ bool BGXFAM::OpenTableFile(PGLOBAL g)
         // Store the number of deleted rows
         DelRows = Cardinality(g);
 
-        // This will delete the whole file and provoque ReadDB to
+        // This will delete the whole file and provoke ReadDB to
         // return immediately.
         access = GENERIC_READ | GENERIC_WRITE;
         creation = TRUNCATE_EXISTING;
@@ -907,7 +907,7 @@ bool BGXFAM::OpenTableFile(PGLOBAL g)
       break;
     case MODE_DELETE:
       if (!Tdbp->GetNext()) {
-        // This will delete the whole file and provoque ReadDB to
+        // This will delete the whole file and provoke ReadDB to
         // return immediately.
         oflag |= (O_RDWR | O_TRUNC);
         Tdbp->ResetSize();
@@ -1204,7 +1204,7 @@ int BGXFAM::WriteBuffer(PGLOBAL g)
 
   if (Tdbp->GetMode() == MODE_INSERT) {
     /*******************************************************************/
-    /*  In Insert mode, blocks are added sequentialy to the file end.  */
+    /*  In Insert mode, blocks are added sequentially to the file end. */
     /*******************************************************************/
     if (++CurNum != Rbuf) {
       Tdbp->IncLine(Lrecl);            // Used by DOSCOL functions

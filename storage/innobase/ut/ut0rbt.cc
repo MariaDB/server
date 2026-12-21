@@ -413,7 +413,7 @@ rbt_find_successor(
 }
 
 /**********************************************************************//**
-Find the given node's precedecessor.
+Find the given node's predecessor.
 @return predecessor node or NULL if no predecessor */
 static
 ib_rbt_node_t*
@@ -435,7 +435,7 @@ rbt_find_predecessor(
 			prev = prev->right;
 		}
 
-	} else { /* We will have to go up the tree to find the precedecessor. */
+	} else { /* We will have to go up the tree to find the predecessor. */
 		ib_rbt_node_t*	parent = current->parent;
 
 		/* Cast away the const. */
@@ -905,7 +905,7 @@ rbt_lookup(
 }
 
 /**********************************************************************//**
-Delete a node indentified by key.
+Delete a node identified by key.
 @return TRUE if success FALSE if not found */
 ibool
 rbt_delete(

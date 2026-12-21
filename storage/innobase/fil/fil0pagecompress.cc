@@ -322,7 +322,7 @@ static ulint fil_page_compress_for_non_full_crc32(
 
 	ut_ad(write_size > 0 && block_size > 0);
 
-	/* Actual write needs to be alligned on block size */
+	/* Actual write needs to be aligned on block size */
 	if (write_size % block_size) {
 		size_t tmp = write_size;
 		write_size =  (size_t)ut_uint64_align_up(

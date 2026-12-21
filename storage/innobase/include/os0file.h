@@ -450,7 +450,7 @@ bool os_file_close_func(os_file_t file);
 extern mysql_pfs_key_t	innodb_data_file_key;
 extern mysql_pfs_key_t	innodb_temp_file_key;
 
-/* Following four macros are instumentations to register
+/* Following four macros are instrumentations to register
 various file I/O operations with performance schema.
 1) register_pfs_file_open_begin() and register_pfs_file_open_end() are
 used to register file creation, opening, closing and renaming.

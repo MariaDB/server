@@ -316,7 +316,7 @@ int set_found(set_t *set, set_key_t key) {
     return here != head && set_cmp(here->key, key) == 0;
 }
 
-/* Insert the key key. Return 0 on success, or 1 if key is already in the set. */
+/* Insert the key. Return 0 on success, or 1 if key is already in the set. */
 int set_insert(set_t *set, set_key_t key) {
     assert(set_ok(set) && "improper use");
 

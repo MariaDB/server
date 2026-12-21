@@ -13,7 +13,7 @@
    along with this program; if not, write to the Free Software
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
-/* close a isam-database */
+/* close an isam-database */
 /*
   TODO:
    We need to have a separate mutex on the closed file to allow other threads

@@ -62,7 +62,7 @@ using namespace open_query;
 static const LEX_CSTRING empty_lex_cstring= {"", 0};
 
 // Table of varchar latch operations.
-// In the future this needs to be refactactored to live somewhere else
+// In the future this needs to be refactored to live somewhere else
 struct oqgraph_latch_op_table { const char *key; int latch; };
 static const oqgraph_latch_op_table latch_ops_table[] = {
   { "", oqgraph::NO_SEARCH } ,  // suggested by Arjen, use empty string instead of no_search
@@ -245,7 +245,7 @@ static int error_code(int res)
   can only be created with varchar.
 
   This does present a small problem with regression testing;
-  so we work around that by using an system variable to allow
+  so we work around that by using a system variable to allow
   integer latch tables to be created.
 
  */
@@ -500,7 +500,7 @@ int ha_oqgraph::open(const char *name, int mode, uint test_if_locked)
 
   // So, we took a peek inside handler::ha_open() and learned a few things:
   // * this->table is set by handler::ha_open() before calling open().
-  //   Note that from this we can only assume that MariaDB knows what it is doing and wont call open() other anything else
+  //   Note that from this we can only assume that MariaDB knows what it is doing and won't call open() other anything else
   //   relying on this-0>table, re-entrantly...
   // * this->table_share should never be set back to NULL, an assertion checks for this in ha_open() after open()
   // * this->table_share is initialised in the constructor of handler
@@ -773,7 +773,7 @@ int ha_oqgraph::delete_row(const byte * buf)
 int ha_oqgraph::index_read(byte * buf, const byte * key, uint key_len, enum ha_rkey_function find_flag)
 {
   DBUG_ASSERT(inited==INDEX);
-  // reset before we have a cursor, so the memory is not junk, avoiding the sefgault in position() when select with order by (bug #1133093)
+  // reset before we have a cursor, so the memory is not junk, avoiding the segfault in position() when select with order by (bug #1133093)
   graph->init_row_ref(ref);
   return index_read_idx(buf, active_index, key, key_len, find_flag);
 }
@@ -818,7 +818,7 @@ static int parse_latch_string_to_legacy_int(const String& value, int &latch)
   // we have to exactly return in the latch column what was in the latch= clause
   // otherwise the rows get filtered out by the query optimiser.
 
-  // For the same reason, we cant simply treat latch='' as NO_SEARCH either.
+  // For the same reason, we can't simply treat latch='' as NO_SEARCH either.
 
   String latchValue = value;
   char *eptr;

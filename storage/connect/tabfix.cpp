@@ -291,7 +291,7 @@ bool TDBFIX::IsUsingTemp(PGLOBAL)
 /*  FIX Access Method opening routine (also used by the BIN a.m.)      */
 /*  New method now that this routine is called recursively (last table */
 /*  first in reverse order): index blocks are immediately linked to    */
-/*  join block of next table if it exists or else are discarted.       */
+/*  join block of next table if it exists or else are discarded.       */
 /***********************************************************************/
 bool TDBFIX::OpenDB(PGLOBAL g)
   {
@@ -331,7 +331,7 @@ bool TDBFIX::OpenDB(PGLOBAL g)
 
   /*********************************************************************/
   /*  Open according to required logical input/output mode.            */
-  /*  Use conventionnal input/output functions.                        */
+  /*  Use conventional input/output functions.                         */
   /*  Treat fixed length text files as binary.                         */
   /*********************************************************************/
   if (Txfp->OpenTableFile(g))

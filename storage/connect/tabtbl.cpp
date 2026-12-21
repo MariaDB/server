@@ -226,7 +226,7 @@ PCOL TDBTBL::InsertSpecialColumn(PCOL scp)
   } // end of InsertSpecialColumn
 
 /***********************************************************************/
-/*  Initializes the table table list.                                  */
+/*  Initializes the table list.                                        */
 /***********************************************************************/
 bool TDBTBL::InitTableList(PGLOBAL g)
   {
@@ -434,7 +434,7 @@ int TDBTBL::RowNumber(PGLOBAL g, bool b)
 
 /***********************************************************************/
 /*  TBL Access Method opening routine.                                 */
-/*  Open first file, other will be opened sequencially when reading.   */
+/*  Open first file, other will be opened sequentially when reading.   */
 /***********************************************************************/
 bool TDBTBL::OpenDB(PGLOBAL g)
   {
@@ -662,7 +662,7 @@ bool TDBTBM::IsLocal(PTABLE tbp)
 }	// end of IsLocal
 
 /***********************************************************************/
-/*  Initialyze table parallel processing.                              */
+/*  Initialize table parallel processing.                              */
 /***********************************************************************/
 bool TDBTBM::OpenTables(PGLOBAL g)
   {
@@ -715,7 +715,7 @@ bool TDBTBM::OpenTables(PGLOBAL g)
 
 /***********************************************************************/
 /*  TBL Access Method opening routine.                                 */
-/*  Open first file, other will be opened sequencially when reading.   */
+/*  Open first file, other will be opened sequentially when reading.   */
 /***********************************************************************/
 bool TDBTBM::OpenDB(PGLOBAL g)
   {

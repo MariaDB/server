@@ -98,7 +98,7 @@ int heap_check_heap(const HP_INFO *info, my_bool print_status)
   }
 
   /*
-    This is basicly the same code as in hp_scan, but we repeat it here to
+    This is basically the same code as in hp_scan, but we repeat it here to
     get shorter DBUG log file.
   */
   for (pos=next_block= 0 ; ; pos++)

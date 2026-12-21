@@ -58,12 +58,12 @@ IMPORTANT NOTE: Any operation that generates redo MUST check that there
 is enough space in the redo log before for that operation. This is
 done by calling log_free_check(). The reason for checking the
 availability of the redo log space before the start of the operation is
-that we MUST not hold any synchonization objects when performing the
+that we MUST not hold any synchronization objects when performing the
 check.
 If you make a change in this module make sure that no codepath is
 introduced where a call to log_free_check() is bypassed. */
 
-/** Create an row template for each index of a table. */
+/** Create a row template for each index of a table. */
 static void ins_node_create_entry_list(ins_node_t *node)
 {
   node->entry_list.reserve(UT_LIST_GET_LEN(node->table->indexes));
@@ -1415,7 +1415,7 @@ row_ins_set_shared_rec_lock(
 }
 
 /*********************************************************************//**
-Sets a exclusive lock on a record. Used in locking possible duplicate key
+Sets an exclusive lock on a record. Used in locking possible duplicate key
 records
 @return DB_SUCCESS, DB_SUCCESS_LOCKED_REC, or error code */
 static

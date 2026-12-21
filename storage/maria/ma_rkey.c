@@ -232,7 +232,7 @@ err:
 
 
 /*
-  Yield to possible other writers during a index scan.
+  Yield to possible other writers during an index scan.
   Check also if we got killed by the user and if yes, return
   HA_ERR_LOCK_WAIT_TIMEOUT
 

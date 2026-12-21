@@ -424,7 +424,7 @@ RCODE CntReadNext(PGLOBAL g, PTDB tdbp)
   if (!tdbp)
     return RC_FX;
   else if (tdbp->GetKindex()) {
-    // Reading sequencially an indexed table. This happens after the
+    // Reading sequentially an indexed table. This happens after the
     // handler function records_in_range was called and MySQL decides
     // to quit using the index (!!!) Drop the index.
 //  for (PCOL colp= tdbp->GetColumns(); colp; colp= colp->GetNext())

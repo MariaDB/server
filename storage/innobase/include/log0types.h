@@ -28,7 +28,7 @@ Created 2013-03-15 Sunny Bains
 
 #include "univ.i"
 
-/* Type used for all log sequence number storage and arithmetics */
+/* Type used for all log sequence number storage and arithmetic */
 typedef	ib_uint64_t		lsn_t;
 
 #define LSN_MAX			IB_UINT64_MAX

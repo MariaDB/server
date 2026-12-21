@@ -251,13 +251,13 @@ int hp_rb_delete_key(HP_INFO *info, register HP_KEYDEF *keyinfo,
 /*
   Remove one key from hash-table
 
-  SYNPOSIS
+  SYNOPSIS
     hp_delete_key()
     info		Hash handler
     keyinfo		key definition of key that we want to delete
     record		row data to be deleted
     recpos		Pointer to heap record in memory
-    flag		Is set if we want's to correct info->current_ptr
+    flag		Is set if we want to correct info->current_ptr
 
   RETURN
     0      Ok
@@ -313,7 +313,7 @@ int hp_delete_key(HP_INFO *info, register HP_KEYDEF *keyinfo,
     gpos=pos;
     if (!(pos=pos->next_key))
     {
-      DBUG_RETURN(my_errno=HA_ERR_CRASHED);	/* This shouldn't happend */
+      DBUG_RETURN(my_errno=HA_ERR_CRASHED);	/* This shouldn't happen */
     }
   }
 
@@ -360,7 +360,7 @@ int hp_delete_key(HP_INFO *info, register HP_KEYDEF *keyinfo,
   if (pos != pos3)
   {					/* pos is on wrong posit */
     empty[0]=pos[0];			/* Save it here */
-    pos[0]=lastpos[0];			/* This shold be here */
+    pos[0]=lastpos[0];			/* This should be here */
     hp_movelink(pos, pos3, empty);	/* Fix link to pos */
     DBUG_RETURN(0);
   }

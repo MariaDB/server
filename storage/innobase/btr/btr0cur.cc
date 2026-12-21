@@ -563,7 +563,7 @@ bool btr_cur_instant_root_init(dict_index_t* index, const page_t* page)
 }
 
 /**
-Gets intention in btr_intention_t from latch_mode, and cleares the intention
+Gets intention in btr_intention_t from latch_mode, and clears the intention
 at the latch_mode.
 @param latch_mode	in/out: pointer to latch_mode
 @return intention for latching tree */
@@ -638,7 +638,7 @@ btr_cur_will_modify_tree(
 	first record and last record. Because if the "delete & insert" are
 	done for the different page, the 2nd record become
 	first record and following compress might delete the record and causes
-	the uppper level node_ptr modification. */
+	the upper level node_ptr modification. */
 
 	const ulint n_recs = page_get_n_recs(page);
 
@@ -770,7 +770,7 @@ btr_cur_will_modify_tree(
 	return(false);
 }
 
-/** Detects whether the modifying record might need a opposite modification
+/** Detects whether the modifying record might need an opposite modification
 to the intention.
 @param bpage             buffer pool page
 @param is_clust          whether this is a clustered index
@@ -5658,7 +5658,7 @@ static void btr_blob_free(buf_block_t *block, bool all, mtr_t *mtr)
 
 /** Helper class used while writing blob pages, during insert or update. */
 struct btr_blob_log_check_t {
-	/** Persistent cursor on a clusterex index record with blobs. */
+	/** Persistent cursor on a clustered index record with blobs. */
 	btr_pcur_t*	m_pcur;
 	/** Mini transaction holding the latches for m_pcur */
 	mtr_t*		m_mtr;

@@ -726,7 +726,7 @@ bool FILTER::FindJoinFilter(POPJOIN opj, PFIL fprec, bool teq, bool tek,
   } // end of FindJoinFilter
 
 /***********************************************************************/
-/*  CheckHaving: check and process a filter of an HAVING clause.       */
+/*  CheckHaving: check and process a filter of a HAVING clause.        */
 /*  Check references to Columns and Functions in the filter.           */
 /*  All these references can correspond to items existing in the       */
 /*  SELECT list, else if it is a function, allocate a SELECT block     */
@@ -772,7 +772,7 @@ bool FILTER::CheckHaving(PGLOBAL g, PSQL sqlp)
 /*  The local filter is used to restrict the size of the index and the */
 /*  not local part remains to be executed later. This has been added   */
 /*  recently and not only to improve the performance but chiefly to    */
-/*  avoid loosing rows when processing distinct joins.                 */
+/*  avoid losing rows when processing distinct joins.                  */
 /*  Returns:                                                           */
 /*    0: the whole filter is local (both arguments are)                */
 /*    1: the whole filter is not local                                 */
@@ -1032,7 +1032,7 @@ bool FILTER::Convert(PGLOBAL g, bool having)
 
       if (GetArgType(i) == TYPE_CONST && argtyp == TYPE_INT) {
         // If possible, downcast the type to smaller types to avoid
-        // convertion as much as possible.
+        // conversion as much as possible.
         int n = Arg(i)->GetValue()->GetIntValue();
 
         if (n >= INT_MIN8 && n <= INT_MAX8)

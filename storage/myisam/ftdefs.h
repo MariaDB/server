@@ -40,7 +40,7 @@
 /* Interested readers may consult SMART
    (ftp://ftp.cs.cornell.edu/pub/smart/smart.11.0.tar.Z)
    for an excellent implementation of vector space model we use.
-   It also demonstrate the usage of different weghting techniques.
+   It also demonstrate the usage of different weighting techniques.
    This code, though, is completely original and is not based on the
    SMART code but was in some cases inspired by it.
 

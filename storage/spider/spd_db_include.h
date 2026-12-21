@@ -1752,7 +1752,7 @@ typedef struct st_spider_result_list
   spider_bulk_upd_start   bulk_update_start;
   bool                    check_direct_order_limit;
   bool                    direct_order_limit;
-  /* the limit_offeset, without where condition */
+  /* the limit_offset, without where condition */
   bool                    direct_limit_offset;
   bool                    direct_distinct;
   bool                    direct_aggregate;
