@@ -4746,7 +4746,7 @@ bool select_insert::prepare_eof(bool in_create_table, bool org_table_dropped)
       table->mark_as_not_binlogged();
     }
   }
-  else if (changed)
+  if (changed && !binary_logged)
     table->mark_as_not_binlogged();
 
   if (org_table_dropped && !binary_logged && likely(!error))
