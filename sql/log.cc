@@ -8751,8 +8751,8 @@ MYSQL_BIN_LOG::group_backup_ticket(group_commit_entry *list,
   The leader gets the lock and every such participant gets a copy of it, see
   group_participants_backup_lock().
 
-  A leader that holds the lock already (user threads, XA, one-phase workers)
-  has nothing to do here. A parallel slave leader without the lock first
+  A leader that holds the lock already (user threads, XA workers) has
+  nothing to do here. A parallel slave leader without the lock first
   tries to take it without waiting, which normally succeeds. When a pending
   or granted BACKUP STAGE BLOCK_COMMIT refuses it, the leader copies the
   ticket of a member that holds the lock: that never waits, while waiting for

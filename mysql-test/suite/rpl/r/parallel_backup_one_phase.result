@@ -1,0 +1,57 @@
+include/master-slave.inc
+[connection master]
+connection master;
+CREATE TABLE ti (a INT PRIMARY KEY) ENGINE = innodb;
+CREATE TABLE tm (a INT PRIMARY KEY) ENGINE = myisam;
+connection slave;
+include/stop_slave.inc
+SET STATEMENT sql_log_bin= 0 FOR ALTER TABLE mysql.gtid_slave_pos ENGINE=MyISAM;
+SET @old_parallel_threads= @@GLOBAL.slave_parallel_threads;
+SET @old_parallel_mode   = @@GLOBAL.slave_parallel_mode;
+SET @@global.slave_parallel_threads= 2;
+SET @@global.slave_parallel_mode   = 'conservative';
+connection master;
+SET @@gtid_domain_id= 0;
+SET @@gtid_seq_no= 201;
+INSERT INTO ti VALUES (1);
+SET @@gtid_domain_id= 1;
+INSERT INTO tm VALUES (1);
+SET @@gtid_domain_id= 0;
+# A local table lock keeps T2 out until G leads its group
+connect  aux_t2,127.0.0.1,root,,test,$SLAVE_MYPORT,;
+LOCK TABLES tm WRITE;
+connection slave;
+SET @@global.debug_dbug= "+d,hold_slave_group_commit_leader";
+include/start_slave.inc
+# G leads a binlog group commit and is held before it takes the lock
+SET debug_sync= 'now WAIT_FOR leader_held';
+# Release T2. It joins the group of G and waits for G
+connection aux_t2;
+UNLOCK TABLES;
+disconnect aux_t2;
+connection slave;
+# B gets BLOCK_COMMIT at once: neither G nor T2 holds MDL_BACKUP_COMMIT
+connect  backup_slave,127.0.0.1,root,,test,$SLAVE_MYPORT,;
+SET lock_wait_timeout= 5;
+BACKUP STAGE START;
+BACKUP STAGE BLOCK_COMMIT;
+# Release G. It waits for B
+connection slave;
+SET debug_sync= 'now SIGNAL leader_go';
+connection backup_slave;
+BACKUP STAGE END;
+disconnect backup_slave;
+connection slave;
+SET debug_sync= 'RESET';
+include/diff_tables.inc [master:ti,slave:ti]
+include/diff_tables.inc [master:tm,slave:tm]
+# Clean up.
+include/stop_slave.inc
+SET @@global.debug_dbug= "";
+SET @@global.slave_parallel_threads= @old_parallel_threads;
+SET @@global.slave_parallel_mode   = @old_parallel_mode;
+include/start_slave.inc
+connection master;
+DROP TABLE ti, tm;
+connection slave;
+include/rpl_end.inc
