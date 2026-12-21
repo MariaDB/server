@@ -1,0 +1,15 @@
+#
+# MDEV-43167 Buffered error log: all buffered messages are lost when
+# the server is killed by SIGUSR1 or a similar signal
+#
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/us.err --log-error-file-buffer-size=65536 --log-warnings=2
+Access denied lines in the error log: 1
+# A crash with no stack trace and no core file
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/us.err --log-error-file-buffer-size=65536 --log-warnings=2 --skip-stack-trace --skip-core-file
+Access denied lines in the error log: 1
+# The server ends by the signal, which is raised again with its default
+# action, and logs it. A signal that the parent ignores stays ignored.
+SIGUSR1: ended by SIGUSR1, lines that name the signal: 1
+SIGUSR1 ignored by the parent: exit 0, lines that name the signal: 0
+# restart
+# End of 13.3 tests

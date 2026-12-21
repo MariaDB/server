@@ -139,6 +139,47 @@ static inline void output_core_info()
 #endif
 }
 
+#ifndef _WIN32
+/**
+  Handler for a signal that ends the process by default and that the
+  server does not handle, for example SIGUSR1. init_signals() installs it
+  only for a signal that has the default action. Without
+  handle_fatal_signal() it is also the handler of the signals of a crash,
+  such as SIGSEGV and SIGABRT.
+
+  It writes the buffered error log messages and sets error_logger to NULL,
+  but does not free the handle. It points stdout and stderr at the error
+  log file again, and writes one line that names the signal. Then it ends
+  the process by the same signal: the handler is installed with
+  SA_RESETHAND, so the signal raised again has its default action.
+
+  handle_fatal_signal() makes the same calls. POSIX does not list
+  localtime_r() as async-signal-safe, and does not list pthread_self(),
+  which logger_write_buffer_on_crash() calls. pthread_self() is safe in
+  the GNU C library.
+
+  @param sig  The number of the signal
+*/
+extern "C" sig_handler handle_terminating_signal(int sig)
+{
+  if (LOGGER_HANDLE *log= error_logger.exchange(nullptr))
+    logger_write_buffer_on_crash(log);
+#ifndef EMBEDDED_LIBRARY
+  error_log_direct_std_streams();
+#endif
+  /* After the buffered messages: what ends the server */
+  time_t curr_time= my_time(0);
+  struct tm tm;
+  localtime_r(&curr_time, &tm);
+  my_safe_printf_stderr("%02d%02d%02d %2d:%02d:%02d [ERROR] %s got "
+                        SIGNAL_FMT " and ends\n",
+                        tm.tm_year % 100, tm.tm_mon + 1, tm.tm_mday,
+                        tm.tm_hour, tm.tm_min, tm.tm_sec, my_progname, sig);
+  raise(sig);
+}
+#endif
+
+
 /**
  * Handler for fatal signals on POSIX, exception handler on Windows.
  *
@@ -164,6 +205,18 @@ extern "C" sig_handler handle_fatal_signal(int sig)
      We will try and print the query at the end of the signal handler, in case
      we're wrong.
   */
+#endif
+
+  /*
+    Write the buffered error log messages before the crash report, and
+    make later messages go to stderr directly. The handle is not freed:
+    another thread can still be using it.
+  */
+  if (LOGGER_HANDLE *log= error_logger.exchange(nullptr))
+    logger_write_buffer_on_crash(log);
+  /* The crash report is written to the file directly */
+#ifndef EMBEDDED_LIBRARY
+  error_log_direct_std_streams();
 #endif
 
   if (segfaulted)

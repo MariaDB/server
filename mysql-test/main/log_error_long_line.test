@@ -1,0 +1,29 @@
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-33763 Buffered error logging for Server error log
+--echo #
+
+# An error log line longer than the first message buffer of 4096 bytes
+# is written in full, both with and without buffered error logging.
+--let $name= `SELECT REPEAT('a', 5000)`
+--let $datadir= $MYSQLTEST_VARDIR/tmp/log_error_long_line_data
+--let $log= $MYSQLTEST_VARDIR/tmp/log_error_long_line.err
+--mkdir $datadir
+
+--let $i= 0
+while ($i < 2)
+{
+  --let $buffer_size= `SELECT $i * 10240`
+  --error 1
+  --exec $MYSQLD --no-defaults --datadir=$datadir --skip-networking --socket=$MYSQLTEST_VARDIR/tmp/log_error_long_line.sock --log-error=$log --log-error-file-buffer-size=$buffer_size --default-storage-engine=$name
+  --let SEARCH_FILE= $log
+  --let SEARCH_PATTERN= Unknown/unsupported storage engine: a{5000}
+  --source include/search_pattern_in_file.inc
+  --remove_file $log
+  --inc $i
+}
+
+--rmdir $datadir
+
+--echo # End of 13.3 tests

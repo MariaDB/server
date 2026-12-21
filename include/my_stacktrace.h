@@ -104,6 +104,13 @@ size_t my_safe_printf_stderr(const char* fmt, ...)
 */
 size_t my_write_stderr(const void *buf, size_t count);
 
+/**
+  The stream whose file descriptor my_write_stderr(), my_safe_printf_stderr()
+  and the stack trace write to. NULL for stderr. The server sets it when
+  stderr is a stream without a file descriptor.
+*/
+extern FILE *my_stderr_fd_stream;
+
 C_MODE_END
 
 #endif /* _my_stacktrace_h_ */

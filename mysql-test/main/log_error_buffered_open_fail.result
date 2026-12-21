@@ -1,0 +1,8 @@
+#
+# MDEV-33763 Buffered error logging for Server error log
+#
+# A failed open of the buffered writer is reported with the
+# error text. A log file path of 510 bytes fits in the server, but
+# not with the rotation suffix ".999".
+FOUND 1 /\[Warning\] Could not open the error log '.*' for buffered writing \(errno: 36 "File name too long"\)\. Writing without buffer\./ in open_fail.err
+# End of 13.3 tests

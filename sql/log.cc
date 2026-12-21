@@ -28,6 +28,7 @@
 #include "mariadb.h"		/* NO_EMBEDDED_ACCESS_CHECKS */
 #include "sql_priv.h"
 #include "log.h"
+#include <my_stacktrace.h>
 #include "sql_base.h"                           // open_log_table
 #include "sql_repl.h"
 #include "sql_delete.h"                         // mysql_truncate
@@ -77,8 +78,15 @@
 #include <utility>     // pair
 #endif
 
-/* max size of the log message */
+/* Size of the general log message buffer */
 #define MAX_LOG_BUFFER_SIZE 1024
+/*
+  The first size of the error log message buffer, and the size of the
+  buffer of a redirected stream
+*/
+#define MAX_ERROR_LOG_BUFFER_SIZE 4096
+/* Longest message written to the error log */
+#define MAX_LOG_MESSAGE_SIZE (1024*1024)
 #define MAX_TIME_SIZE 32
 
 #define FLAGSTR(V,F) ((V)&(F)?#F" ":"")
@@ -11928,32 +11936,296 @@ bool reopen_fstreams(const char *filename, FILE *outstream, FILE *errstream)
 }
 
 
+#ifndef EMBEDDED_LIBRARY
+/*
+  stdout and stderr as they were before
+  redirect_std_streams_to_error_logger(), open on the error log file.
+  NULL while stdout and stderr are not redirected.
+*/
+static FILE *error_log_stdout= NULL, *error_log_stderr= NULL;
+#endif
+
+/**
+  Give the stream that writes to the error log file directly, and not
+  through the buffered error log writer: the original stderr after
+  redirect_std_streams_to_error_logger(), else stderr.
+
+  @return the stream
+*/
+static FILE *direct_stderr()
+{
+#ifndef EMBEDDED_LIBRARY
+  if (FILE *f= error_log_stderr)
+    return f;
+#endif
+  return stderr;
+}
+
+/**
+  Give the stream for stdout that writes to the error log file directly,
+  and not through the buffered error log writer: the original stdout
+  after redirect_std_streams_to_error_logger(), else stdout.
+
+  @return the stream
+*/
+static FILE *direct_stdout()
+{
+#ifndef EMBEDDED_LIBRARY
+  if (FILE *f= error_log_stdout)
+    return f;
+#endif
+  return stdout;
+}
+
+
+#ifndef EMBEDDED_LIBRARY
+/*
+  The end of the text written to a redirected stdout or stderr after its
+  last line end, protected by LOCK_error_log. See error_log_stream_write().
+*/
+struct Error_log_stream
+{
+  char rest[MAX_ERROR_LOG_BUFFER_SIZE];
+  size_t length;
+};
+static Error_log_stream error_log_stream_out, error_log_stream_err;
+/* What write_error_log() found, for report_error_log_problems() */
+struct Error_log_problems
+{
+  /* Messages lost before these writes, and the errno of the first one */
+  size_t lost= 0;
+  int lost_errno= 0;
+  /* A failed rotation, from logger_rotate_error() */
+  logger_rotate_step rotate_step= LOGGER_ROTATE_NONE;
+  int rotate_error= 0;
+};
+static void write_error_log_stream_rest(Error_log_problems *problems);
+static void report_error_log_problems(const Error_log_problems &problems);
+
+
+/**
+  Point stdout and stderr at the error log file again, after
+  redirect_std_streams_to_error_logger(). Text that waits in the
+  redirected streams is not written. Async-signal-safe, for the signal
+  handlers; close_error_logger() flushes the streams first.
+
+  Does nothing before redirect_std_streams_to_error_logger(), and without
+  the GNU C library.
+*/
+void error_log_direct_std_streams()
+{
+#ifdef __GLIBC__
+  if (FILE *f= error_log_stdout)
+    stdout= f;
+  if (FILE *f= error_log_stderr)
+    stderr= f;
+#endif
+}
+#endif
+
+
 /*
   Unfortunately, there seems to be no good way
   to restore the original streams upon failure.
 */
+#ifndef _WIN32
+/*
+  Point stdout and stderr at the named pipe file, without waiting for a
+  reader: freopen() waits until a reader opens the pipe, and the server
+  would hang with LOCK_error_log held.
+
+  The function flushes direct_stdout() and direct_stderr(), and points
+  their file descriptors at the pipe with dup2(). The caller holds
+  LOCK_error_log.
+
+  @param file  The name of the named pipe
+
+  @retval false  Success
+  @retval true   The pipe has no reader (ENXIO), cannot be opened, or
+                 dup2() failed. The error is reported with my_error().
+*/
+static bool redirect_std_streams_to_pipe(const char *file)
+{
+  FILE *out= direct_stdout(), *err= direct_stderr();
+  File fd= my_open_nowait(file, O_WRONLY | O_APPEND, MYF(0));
+  int error= 0;
+
+  if (fd < 0)
+    error= my_errno;
+  else
+  {
+    fflush(out);
+    fflush(err);
+    if (dup2(fd, fileno(out)) < 0 || dup2(fd, fileno(err)) < 0)
+      error= errno;
+    (void) my_close(fd, MYF(0));
+    clearerr(out);
+    clearerr(err);
+  }
+  if (error)
+  {
+    my_error(ER_CANT_CREATE_FILE, MYF(0), file, error);
+    return TRUE;
+  }
+  return FALSE;
+}
+#endif
+
+
 static bool redirect_std_streams(const char *file)
 {
-  if (reopen_fstreams(file, stdout, stderr))
+#ifndef _WIN32
+  MY_STAT stat;
+  if (my_stat(file, &stat, MYF(0)) && MY_S_ISFIFO(stat.st_mode))
+    return redirect_std_streams_to_pipe(file);
+#endif
+  if (reopen_fstreams(file, direct_stdout(), direct_stderr()))
     return TRUE;
 
-  setbuf(stderr, NULL);
+  setbuf(direct_stderr(), NULL);
   return FALSE;
 }
 
 
+/*
+  True while this thread holds LOCK_error_log. A mysys function that runs
+  under the lock can report an error with my_error(). With
+  log_warnings >= 10, my_global_flags adds MY_WME, and my_message_sql()
+  logs the error of a thread without a THD. With log_warnings >= 11 it
+  also adds ME_ERROR_LOG, and the error of a client thread is logged too.
+  vprint_msg_to_log() then writes that message to stderr without the lock.
+*/
+static thread_local bool error_log_locked= false;
+
+/**
+  Take LOCK_error_log and set error_log_locked for this thread.
+*/
+static void lock_error_log()
+{
+  mysql_mutex_lock(&LOCK_error_log);
+  error_log_locked= true;
+}
+
+/**
+  Clear error_log_locked for this thread and release LOCK_error_log.
+*/
+static void unlock_error_log()
+{
+  error_log_locked= false;
+  mysql_mutex_unlock(&LOCK_error_log);
+}
+
+
+#ifndef DBUG_OFF
+/**
+  For a test: a message from a thread that has no mysys thread data. The
+  thread function of the debug keyword error_log_library_thread in
+  flush_error_log(). Its argument, which has no name, is not used.
+
+  @return NULL
+*/
+static void *error_log_library_thread(void *)
+{
+  sql_print_information("MDEV-43146 message from a library thread");
+  return NULL;
+}
+#endif
+
+
+/*
+  Close and reopen the error log file.
+
+  @return true on error. The error is reported with my_error().
+*/
 bool flush_error_log()
 {
-  bool result= 0;
+  bool result= 0, logger_failed= 0;
+  int error= 0;
+  DBUG_EXECUTE_IF("error_log_message_over_limit",
+  {
+    /*
+      Longer than MAX_LOG_MESSAGE_SIZE, so the message is cut. One %s
+      prints at most 65535 bytes.
+    */
+    static char text[60000 + 1];
+    memset(text, 'z', sizeof text - 1);
+    sql_print_information("MDEV-43146 long message: %s%s%s%s%s%s%s%s%s"
+                          "%s%s%s%s%s%s%s%s%s", text, text, text, text,
+                          text, text, text, text, text, text, text, text,
+                          text, text, text, text, text, text);
+  });
+  DBUG_EXECUTE_IF("error_log_library_thread",
+  {
+    /* It waits in the buffer when the library thread writes */
+    sql_print_information("MDEV-43146 message before the library thread");
+    pthread_t thread;
+    if (!pthread_create(&thread, NULL, error_log_library_thread, NULL))
+      pthread_join(thread, NULL);
+  });
+  DBUG_EXECUTE_IF("error_log_stderr_long_write",
+  {
+    /*
+      One write of a line of 4097 bytes and a line of 15000 bytes: stdio
+      gives error_log_stream_write() a part with the first line end and
+      more than MAX_ERROR_LOG_BUFFER_SIZE bytes after it
+    */
+    static char text[4097 + 1 + 15000 + 1];
+    memset(text, 'x', 4097);
+    text[4097]= '\n';
+    memset(text + 4098, 'y', 15000);
+    text[sizeof text - 1]= '\n';
+    fwrite(text, 1, sizeof text, stderr);
+    fflush(stderr);
+  });
+  DBUG_EXECUTE_IF("error_log_stderr_partial_line",
+  {
+    /* A message comes while the start of a stderr line waits */
+    fputs("MDEV-43161 start of a line, ", stderr);
+    fflush(stderr);
+    sql_print_information("MDEV-43161 message between");
+    fputs("end of the line\n", stderr);
+    fflush(stderr);
+  });
+  DBUG_EXECUTE_IF("error_log_stderr_no_line_end",
+  {
+    /* close_error_logger() adds the line end */
+    fputs("MDEV-43161 no line end", stderr);
+    fflush(stderr);
+  });
+  DBUG_EXECUTE_IF("error_log_stderr_line_end",
+  {
+    fputs("\n", stderr);
+    fflush(stderr);
+  });
   if (opt_error_log)
   {
-    mysql_mutex_lock(&LOCK_error_log);
+    lock_error_log();
+#ifndef EMBEDDED_LIBRARY
+    /*
+      Write the buffered messages to the old file, then open the new one.
+      The messages that cannot be written to the old file go to the new one.
+    */
+    if (LOGGER_HANDLE *log= error_logger)
+      if (logger_reopen(log))
+      {
+        logger_failed= 1;
+        error= my_errno;
+      }
+#endif
+    /* reopen_fstreams() reports its error with my_error() */
     if (redirect_std_streams(log_error_file))
       result= 1;
-    mysql_mutex_unlock(&LOCK_error_log);
+    unlock_error_log();
+    /* my_error() can log the error, so it is called without the lock */
+    if (logger_failed)
+    {
+      result= 1;
+      my_error(ER_ERROR_ON_WRITE, MYF(0), log_error_file, error);
+    }
   }
   return result;
 }
+
 
 #ifdef _WIN32
 struct eventlog_source
@@ -12008,72 +12280,528 @@ static void print_buffer_to_nt_eventlog(enum loglevel level, char *buff,
 
 
 #ifndef EMBEDDED_LIBRARY
-#ifndef _WIN32
-#define fprintf_stderr(format, ...) fprintf(stderr, format, __VA_ARGS__)
-#else
 /*
- On Windows, if FILE* is unbuffered, fprintf() writes output byte by byte.
- This is suboptimal for printing to error log, we want full message at once.
+  Message buffer of the error log, protected by LOCK_error_log. It holds
+  the line prefix (time, thread id, level, connection tag) and the message.
+  Allocated with MAX_ERROR_LOG_BUFFER_SIZE bytes at startup by
+  init_error_log_buffer(). When a message does not fit, my_realloc()
+  grows the buffer until the message part has MAX_LOG_MESSAGE_SIZE bytes.
+  The grown buffer is kept for later messages and freed at shutdown by
+  free_error_log_buffer().
 */
-#define fprintf_stderr(format, ...)                                           \
-  do                                                                          \
-  {                                                                           \
-    char buf[256];                                                            \
-    size_t len= snprintf(buf, sizeof(buf), format, __VA_ARGS__);              \
-    if (len >= sizeof(buf))                                                   \
-      fprintf(stderr, format, __VA_ARGS__);                                   \
-    else                                                                      \
-      fwrite(buf, len, 1, stderr);                                            \
-  } while (0)
-#endif
+static char *error_log_buf= NULL;
+static size_t error_log_buf_size= 0;
 
-static void print_buffer_to_file(enum loglevel level, const char *buffer,
-                                 size_t length)
+/*
+  Messages lost because the buffered error log writer refused them while
+  data waited in its buffer, or because the write to stderr failed, and
+  the errno of the first one. Protected by LOCK_error_log. The count is
+  logged after the next message the writer takes, or at
+  close_error_logger().
+*/
+static size_t error_log_lost= 0;
+static int error_log_lost_errno= 0;
+
+/*
+  Mysys thread data for a thread that has none. Such a thread is created
+  by a library, for example a RocksDB background thread or a Galera
+  provider thread, and writes to the error log through a callback.
+  Formatting and writing the message read my_thread_var, so such a thread
+  uses this one while it holds LOCK_error_log.
+*/
+static st_my_thread_var *error_log_thread_var= NULL;
+
+/*
+  Lends error_log_thread_var to a thread without mysys thread data, for
+  as long as the thread holds LOCK_error_log.
+*/
+class Error_log_thread_var_guard
 {
-  time_t skr;
-  struct tm tm_tmp;
-  struct tm *start;
-  THD *thd= 0;
-  size_t tag_length= 0;
-  char tag[NAME_LEN];
-  DBUG_ENTER("print_buffer_to_file");
-  DBUG_PRINT("enter",("buffer: %s", buffer));
-
-  if (mysqld_server_initialized && (thd= current_thd))
+  const bool borrow;
+public:
+  /* A copy would end the loan twice */
+  Error_log_thread_var_guard(const Error_log_thread_var_guard &)= delete;
+  Error_log_thread_var_guard &
+  operator=(const Error_log_thread_var_guard &)= delete;
+  /**
+    Lend error_log_thread_var to this thread when it has no mysys thread
+    data. The caller holds LOCK_error_log. When error_log_thread_var is
+    NULL, the thread has no mysys thread data after the call either.
+  */
+  Error_log_thread_var_guard() : borrow(!my_thread_var)
   {
-    if (thd->connection_name.length)
+    mysql_mutex_assert_owner(&LOCK_error_log);
+    if (borrow)
+      set_mysys_var(error_log_thread_var);
+  }
+  /**
+    End the loan: when the constructor lent error_log_thread_var, the
+    thread has no mysys thread data again. The caller ends the guard
+    before it releases LOCK_error_log.
+  */
+  ~Error_log_thread_var_guard()
+  {
+    if (borrow)
+      set_mysys_var(NULL);
+  }
+};
+
+
+/*
+  Keeps errno and my_errno of the thread that logs a message. A failed
+  write of the error log sets them, and the code that logs a message often
+  checks them next: my_open() logs "File not found" with
+  log_warnings >= 10, and its caller then checks my_errno for ENOENT.
+*/
+class Error_log_errno_guard
+{
+  /*
+    The mysys thread data of the thread, NULL when it has none. A message
+    logged under LOCK_error_log by a thread without its own data gets
+    error_log_thread_var here, which stays valid while the lock is held.
+  */
+  st_my_thread_var *const var;
+  const int saved_errno;
+  const int saved_my_errno;
+public:
+  Error_log_errno_guard(const Error_log_errno_guard &)= delete;
+  Error_log_errno_guard &operator=(const Error_log_errno_guard &)= delete;
+  /** Save errno and, when the thread has mysys thread data, my_errno */
+  Error_log_errno_guard()
+    : var(my_thread_var), saved_errno(errno),
+      saved_my_errno(var ? var->thr_errno : 0) {}
+  /** Restore what the constructor saved */
+  ~Error_log_errno_guard()
+  {
+    if (var)
+      var->thr_errno= saved_my_errno;
+    errno= saved_errno;
+  }
+};
+
+
+/**
+  Allocate the message buffer and create error_log_thread_var.
+  Called once at startup, in the main thread, before other threads log.
+
+  The buffer is allocated here and not on first use: my_malloc() adds
+  my_global_flags, and with MY_WME an allocation error would log again
+  while LOCK_error_log is held.
+
+  On error the function logs the error with sql_print_error(), which
+  writes to stderr.
+
+  @retval false  Success
+  @retval true   The buffer or the thread data could not be created
+*/
+bool init_error_log_buffer()
+{
+  if (DBUG_IF("error_log_buffer_alloc_fail") ||
+      !(error_log_buf= static_cast<char*>(
+          my_malloc(PSI_NOT_INSTRUMENTED, MAX_ERROR_LOG_BUFFER_SIZE,
+                    MYF(0)))))
+  {
+    sql_print_error("Could not allocate the error log buffer");
+    return true;
+  }
+  error_log_buf_size= MAX_ERROR_LOG_BUFFER_SIZE;
+
+  st_my_thread_var *own= my_thread_var;
+  /* my_thread_init() creates the data of the calling thread */
+  set_mysys_var(NULL);
+  if (!my_thread_init())
+    error_log_thread_var= my_thread_var;
+  set_mysys_var(own);
+  if (!error_log_thread_var)
+  {
+    sql_print_error("Could not create the thread data of the error log");
+    return true;
+  }
+  return false;
+}
+
+
+/**
+  Free the message buffer and error_log_thread_var.
+  Called at shutdown, in the main thread, before LOCK_error_log is
+  destroyed. Takes LOCK_error_log. After it, print_msg_to_log() writes
+  with print_msg_to_stderr().
+*/
+void free_error_log_buffer()
+{
+  lock_error_log();
+  my_free(error_log_buf);
+  error_log_buf= NULL;
+  error_log_buf_size= 0;
+
+  if (st_my_thread_var *var= error_log_thread_var)
+  {
+    st_my_thread_var *own= my_thread_var;
+#ifdef HAVE_PSI_THREAD_INTERFACE
+    /* my_thread_end() deletes the instrumentation of the calling thread */
+    PSI_thread *psi= PSI_CALL_get_thread();
+    PSI_CALL_set_thread(NULL);
+#endif
+    error_log_thread_var= NULL;
+    set_mysys_var(var);
+    my_thread_end();
+    set_mysys_var(own);
+#ifdef HAVE_PSI_THREAD_INTERFACE
+    PSI_CALL_set_thread(psi);
+#endif
+  }
+  unlock_error_log();
+}
+
+
+/**
+  Write the buffered error log messages and close the buffered writer.
+  Later messages are written to stderr, which stays open.
+
+  Called at shutdown, and by exit() for a process that ends without
+  shutdown, for example at a start-up error. A thread without mysys
+  thread data uses error_log_thread_var while it holds the lock.
+
+  Does nothing when error_logger is NULL. The function flushes stdout and
+  stderr, points them at the error log file with
+  error_log_direct_std_streams(), and writes the text that waits in the
+  redirected streams. It takes LOCK_error_log, and sets error_logger to
+  NULL. After it releases the lock, it logs a failed write of the
+  buffered messages, and the count of lost messages, to stderr.
+*/
+void close_error_logger()
+{
+  int error= 0, lost_errno= 0;
+  size_t lost= 0;
+  if (!error_logger)
+    return;
+  /* Write the text that waits in the redirected stdout and stderr */
+  fflush(stdout);
+  fflush(stderr);
+  error_log_direct_std_streams();
+  lock_error_log();
+  {
+    Error_log_thread_var_guard guard;
+    Error_log_problems problems;
+    write_error_log_stream_rest(&problems);
+    /* Into the buffer, which logger_close() writes */
+    report_error_log_problems(problems);
+  }
+  if (LOGGER_HANDLE *log= error_logger.exchange(nullptr))
+  {
+    Error_log_thread_var_guard guard;
+    if (logger_close(log))
+      error= errno;
+  }
+  lost= error_log_lost;
+  lost_errno= error_log_lost_errno;
+  error_log_lost= 0;
+  error_log_lost_errno= 0;
+  unlock_error_log();
+  /* error_logger is NULL now, so these messages go to stderr */
+  if (error)
+    sql_print_error("Could not write the buffered error log messages to "
+                    "'%s' (errno: %iE). They are written to stderr.",
+                    log_error_file, error);
+  if (lost)
+    sql_print_error("%zu error log messages could not be written to '%s' "
+                    "(errno: %iE)", lost, log_error_file, lost_errno);
+}
+
+
+/**
+  Grow the message buffer to size bytes and keep its content.
+  The caller holds LOCK_error_log. my_realloc() does not log a failure.
+
+  @param size  The new size of error_log_buf in bytes
+
+  @retval false  Success
+  @retval true   The buffer could not grow: there is no buffer, this
+                 thread has no mysys thread data, or my_realloc() failed.
+                 The buffer is not changed.
+*/
+static bool grow_error_log_buf(size_t size)
+{
+  /*
+    my_realloc() sets my_errno when it fails. It does not add
+    my_global_flags to an existing block, so it does not log.
+  */
+  if (!error_log_buf || !my_thread_var)
+    return true;
+  DBUG_EXECUTE_IF("error_log_buf_grow_fail", return true;);
+  char *buf= static_cast<char*>(my_realloc(PSI_NOT_INSTRUMENTED,
+                                           error_log_buf, size, MYF(0)));
+  if (!buf)
+    return true;
+  error_log_buf= buf;
+  error_log_buf_size= size;
+  return false;
+}
+
+
+
+/** The prefix of an error log line */
+struct Error_log_prefix
+{
+  enum loglevel level;
+  time_t time;
+  THD *thd= NULL;
+  /* The connection name of a replica */
+  char tag[NAME_LEN];
+  size_t tag_length= 0;
+
+  /**
+    Take the current time. After the server is initialized, also take the
+    THD of this thread, and for a replica connection the tag with its
+    connection name.
+
+    @param level  The level of the message
+  */
+  Error_log_prefix(enum loglevel level) : level(level), time(my_time(0))
+  {
+    if (mysqld_server_initialized && (thd= current_thd))
     {
-      /*
-        Add tag for slaves so that the user can see from which connection
-        the error originates.
-      */
-      tag_length= my_snprintf(tag, sizeof(tag),
-                              ER_THD(thd, ER_MASTER_LOG_PREFIX),
-                              (int) thd->connection_name.length,
-                              thd->connection_name.str);
+      if (thd->connection_name.length)
+      {
+        /*
+          Add tag for slaves so that the user can see from which connection
+          the error originates.
+        */
+        tag_length= my_snprintf(tag, sizeof(tag),
+                                ER_THD(thd, ER_MASTER_LOG_PREFIX),
+                                (int) thd->connection_name.length,
+                                thd->connection_name.str);
+      }
     }
   }
 
-  mysql_mutex_lock(&LOCK_error_log);
+  /**
+    Format the prefix into buf: the date and time, the thread id, the
+    level and the tag. buf ends in a NUL byte after the prefix.
 
-  skr= my_time(0);
-  localtime_r(&skr, &tm_tmp);
-  start=&tm_tmp;
+    @param buf   The buffer that the function sets to the prefix
+    @param size  The size of buf in bytes
 
-  fprintf_stderr( "%d-%02d-%02d %2d:%02d:%02d %lu [%s] %.*s%.*s\n",
-          start->tm_year + 1900,
-          start->tm_mon+1,
-          start->tm_mday,
-          start->tm_hour,
-          start->tm_min,
-          start->tm_sec,
-          (unsigned long) (thd ? thd->thread_id : 0),
-          (level == ERROR_LEVEL ? "ERROR" : level == WARNING_LEVEL ?
-           "Warning" : "Note"),
-          (int) tag_length, tag,
-          (int) length, buffer);
+    @return the length of the prefix, 0 on error: snprintf() failed, or
+    the prefix does not fit in size bytes. The caller then writes the
+    message without the prefix.
+  */
+  size_t format(char *buf, size_t size) const
+  {
+    static const char *const level_msg[]=
+      { "ERROR", "Warning", "Note" };
+    struct tm tm_tmp;
+    localtime_r(&time, &tm_tmp);
+    int res= snprintf(buf, size, "%d-%02d-%02d %2d:%02d:%02d %lu [%s] %.*s",
+                      tm_tmp.tm_year + 1900,
+                      tm_tmp.tm_mon + 1,
+                      tm_tmp.tm_mday,
+                      tm_tmp.tm_hour,
+                      tm_tmp.tm_min,
+                      tm_tmp.tm_sec,
+                      (unsigned long) (thd ? thd->thread_id : 0),
+                      level_msg[level],
+                      (int) tag_length, tag);
+    DBUG_ASSERT(res > 0 && size_t(res) < size);
+    /* On a snprintf() error, the message is written without the prefix */
+    return res > 0 && size_t(res) < size ? size_t(res) : 0;
+  }
+};
 
-  fflush(stderr);
+
+/**
+  Write the message to stderr, cut at 511 bytes.
+  Used when error_log_buf cannot be used: before init_error_log_buffer(),
+  after free_error_log_buffer(), and for a message logged while this
+  thread holds LOCK_error_log.
+
+  The function writes to direct_stderr() and, on Windows, to the event
+  log. It takes no lock.
+
+  @param level   The level of the message
+  @param format  Printf style format of the message
+  @param args    The arguments for the message
+*/
+static void print_msg_to_stderr(enum loglevel level, const char *format,
+                                va_list args)
+{
+  char buf[NAME_LEN + 64 + 512];
+  const size_t prefix= Error_log_prefix(level).format(buf, sizeof buf - 512);
+  char *msg= buf + prefix;
+  size_t length= my_vsnprintf(msg, 512, format, args);
+  msg[length]= '\n';
+  fwrite(buf, 1, prefix + length + 1, direct_stderr());
+  fflush(direct_stderr());
+#ifdef _WIN32
+  print_buffer_to_nt_eventlog(level, msg, length, 512);
+#endif
+}
+
+
+static void print_msg_to_log_fmt(enum loglevel level, const char *format, ...)
+  ATTRIBUTE_FORMAT(printf, 2, 3);
+static void print_rotate_error(logger_rotate_step step, int error);
+
+
+
+/**
+  Write a text to the error log: through the buffered error log writer,
+  or to the file directly when it is not used. A text the writer refuses
+  goes to the file directly when no data waits in the writer's buffer,
+  else it is counted in error_log_lost.
+  The text is whole lines, except for the parts of a line that
+  error_log_stream_write() and write_error_log_stream_rest() write
+  separately. The caller holds LOCK_error_log.
+
+  The text also goes to the file directly when this thread has no mysys
+  thread data. When the writer refuses the text and the log file is not
+  open, the data in the writer's buffer goes to stderr first. A text that
+  cannot be written is counted in error_log_lost.
+
+  @param buf       The text
+  @param len       The length of the text in bytes
+  @param problems  What is to be logged after the text. When the writer
+                   takes the text, the function moves error_log_lost into
+                   it. It also sets the failed rotation step, if any.
+*/
+static void write_error_log(const char *buf, size_t len,
+                            Error_log_problems *problems)
+{
+  mysql_mutex_assert_owner(&LOCK_error_log);
+  LOGGER_HANDLE *log= error_logger;
+  /*
+    Without the buffered writer, write to the file directly. The buffered
+    writer needs mysys thread data, which a thread without its own lacks
+    when error_log_thread_var is NULL.
+  */
+  if (!log || !my_thread_var)
+  {
+    fwrite(buf, 1, len, direct_stderr());
+    fflush(direct_stderr());
+    return;
+  }
+  if (logger_write(log, buf, len) == int(len))
+  {
+    /* Added: one caller can write several texts before its report */
+    if (error_log_lost && !problems->lost)
+      problems->lost_errno= error_log_lost_errno;
+    problems->lost+= error_log_lost;
+    error_log_lost= 0;
+    error_log_lost_errno= 0;
+  }
+  else
+  {
+    int write_errno= errno;
+    /*
+      The writer takes a text whole or not at all, so with no data in its
+      buffer the file ends where the last text that it took ends (a whole
+      line, apart from the parts above), and a direct write keeps the
+      order. With data in the buffer, the file can end in a part of a
+      buffered line: a direct write would join that line and put the text
+      before older ones. When the file cannot be opened, the data in the
+      buffer goes to stderr first.
+    */
+    bool written= false;
+    if (!logger_write_buffer_to_err_stream(log))
+    {
+      written= fwrite(buf, 1, len, direct_stderr()) == len &&
+               !fflush(direct_stderr());
+      if (!written)
+        write_errno= errno;
+    }
+    if (!written && !error_log_lost++)
+      error_log_lost_errno= write_errno;
+  }
+  int rotate_error;
+  logger_rotate_step rotate_step= logger_rotate_error(log, &rotate_error);
+  if (rotate_step != LOGGER_ROTATE_NONE)
+  {
+    problems->rotate_step= rotate_step;
+    problems->rotate_error= rotate_error;
+  }
+}
+
+
+/**
+  Log what write_error_log() found. A call does not report the same
+  again: logger_rotate_error() gives an error once, and write_error_log()
+  clears error_log_lost. The caller holds LOCK_error_log.
+
+  The messages are formatted in error_log_buf, so the caller must not use
+  the text in it after the call.
+
+  @param problems  What write_error_log() found
+*/
+static void report_error_log_problems(const Error_log_problems &problems)
+{
+  if (problems.lost)
+  {
+    print_msg_to_log_fmt(ERROR_LEVEL, "%zu error log messages could not "
+                         "be written to '%s' (errno: %iE)", problems.lost,
+                         log_error_file, problems.lost_errno);
+    /*
+      The report was refused, and counted as one lost message. Count the
+      messages it reports instead.
+    */
+    if (error_log_lost)
+    {
+      error_log_lost+= problems.lost - 1;
+      error_log_lost_errno= problems.lost_errno;
+    }
+  }
+  if (problems.rotate_step != LOGGER_ROTATE_NONE)
+    print_rotate_error(problems.rotate_step, problems.rotate_error);
+}
+
+
+/**
+  Write the text that waits in the Error_log_streams, with a line end.
+  Called by close_error_logger(), which holds LOCK_error_log. The text of
+  stdout is written first, then the text of stderr.
+
+  @param problems  What the writes find, for report_error_log_problems().
+                   The function adds to it.
+*/
+static void write_error_log_stream_rest(Error_log_problems *problems)
+{
+  for (Error_log_stream *stream : {&error_log_stream_out,
+                                   &error_log_stream_err})
+    if (stream->length)
+    {
+      write_error_log(stream->rest, stream->length, problems);
+      write_error_log("\n", 1, problems);
+      stream->length= 0;
+    }
+}
+
+
+/**
+  Write a line to the error log, to the wsrep status file and, on Windows,
+  to the event log. The caller holds LOCK_error_log. The line can be in
+  error_log_buf: the function reports the problems that write_error_log()
+  finds last, because that report formats into error_log_buf.
+
+  @param level     The level of the message
+  @param p         The prefix of the line. Used with WITH_WSREP only.
+  @param line      The prefix, the message and a line end
+  @param prefix    The length of the prefix in bytes
+  @param length    The length of the message in bytes, without the line
+                   end
+  @param msg_size  The size of the buffer after the prefix in bytes. Used
+                   on Windows only.
+*/
+static void write_msg_to_log(enum loglevel level, const Error_log_prefix &p,
+                             char *line, size_t prefix, size_t length,
+                             size_t msg_size)
+{
+  DBUG_ENTER("write_msg_to_log");
+  mysql_mutex_assert_owner(&LOCK_error_log);
+  char *msg= line + prefix;
+  const size_t len= prefix + length + 1;
+  DBUG_PRINT("enter", ("message: %.*s", int(length), msg));
+
+  Error_log_problems problems;
+  write_error_log(line, len, &problems);
 
 #ifdef WITH_WSREP
   if (level <= WARNING_LEVEL)
@@ -12081,20 +12809,155 @@ static void print_buffer_to_file(enum loglevel level, const char *buffer,
     wsrep::reporter::log_level const lvl = (level <= ERROR_LEVEL ?
                                             wsrep::reporter::error :
                                             wsrep::reporter::warning);
-    Wsrep_status::report_log_msg(lvl, tag, tag_length, buffer, length, skr);
+    Wsrep_status::report_log_msg(lvl, p.tag, p.tag_length, msg, length,
+                                 p.time);
   }
 #endif /* WITH_WSREP */
 
-  mysql_mutex_unlock(&LOCK_error_log);
+#ifdef _WIN32
+  /* It replaces the line end */
+  print_buffer_to_nt_eventlog(level, msg, length, msg_size);
+#endif
+
+  /* Last: it formats a new message into error_log_buf */
+  report_error_log_problems(problems);
+
   DBUG_VOID_RETURN;
+}
+
+
+/**
+  Format the message with its line prefix into error_log_buf, which grows
+  for a long message, and write it with write_msg_to_log().
+  The caller holds LOCK_error_log.
+
+  The message part has at most MAX_LOG_MESSAGE_SIZE bytes. A message that
+  is cut ends in "...". Without error_log_buf, the message goes to
+  print_msg_to_stderr().
+
+  @param level   The level of the message
+  @param format  Printf style format of the message
+  @param args    The arguments for the message
+*/
+static void print_msg_to_log(enum loglevel level, const char *format,
+                             va_list args)
+{
+  DBUG_ENTER("print_msg_to_log");
+  mysql_mutex_assert_owner(&LOCK_error_log);
+  DBUG_ASSERT(level <= INFORMATION_LEVEL);
+
+  if (!error_log_buf)
+  {
+    print_msg_to_stderr(level, format, args);
+    DBUG_VOID_RETURN;
+  }
+
+  Error_log_prefix p(level);
+  /*
+    The prefix fits: the buffer has at least MAX_ERROR_LOG_BUFFER_SIZE
+    bytes
+  */
+  const size_t prefix= p.format(error_log_buf, error_log_buf_size);
+
+  /*
+    my_vsnprintf() truncates, so a message that fills the space after the
+    prefix may be cut. Grow the buffer and format again, until the message
+    part has MAX_LOG_MESSAGE_SIZE bytes. The terminating NUL byte is
+    replaced by the line end.
+  */
+  char *msg;
+  size_t msg_size, length;
+  for (;;)
+  {
+    va_list args_copy;
+    msg= error_log_buf + prefix;
+    msg_size= error_log_buf_size - prefix;
+    va_copy(args_copy, args);
+    length= my_vsnprintf(msg, msg_size, format, args_copy);
+    va_end(args_copy);
+    if (length < msg_size - 1 || msg_size >= MAX_LOG_MESSAGE_SIZE ||
+        grow_error_log_buf(prefix + MY_MIN(msg_size * 4,
+                                           MAX_LOG_MESSAGE_SIZE)))
+      break;
+  }
+  /*
+    A full buffer here means that the message was cut, at
+    MAX_LOG_MESSAGE_SIZE or because the buffer could not grow. The cut
+    message ends in "...".
+  */
+  if (length == msg_size - 1 && length >= 3)
+    memcpy(msg + length - 3, "...", 3);
+  msg[length]= '\n';
+  write_msg_to_log(level, p, error_log_buf, prefix, length, msg_size);
+  DBUG_VOID_RETURN;
+}
+
+
+/**
+  Format a message and write it with print_msg_to_log(). The caller holds
+  LOCK_error_log.
+
+  @param level   The level of the message
+  @param format  Printf style format of the message
+  @param ...     The arguments for the message
+*/
+static void print_msg_to_log_fmt(enum loglevel level, const char *format, ...)
+{
+  va_list args;
+  va_start(args, format);
+  print_msg_to_log(level, format, args);
+  va_end(args);
+}
+
+
+/**
+  Log a failed rotation of the error log, with what it means for the
+  messages. The caller holds LOCK_error_log.
+
+  @param step   The step of the rotation that failed. Not
+                LOGGER_ROTATE_NONE: a debug build asserts on it.
+  @param error  The errno of the step
+*/
+static void print_rotate_error(logger_rotate_step step, int error)
+{
+  switch (step) {
+  case LOGGER_ROTATE_NONE:
+    DBUG_ASSERT(0);
+    break;
+  case LOGGER_ROTATE_WRITE:
+    print_msg_to_log_fmt(ERROR_LEVEL, "Could not write the buffered error "
+                         "log messages to '%s' at rotation (errno: %iE). "
+                         "They are written, and the rotation is tried, "
+                         "again later.", log_error_file, error);
+    break;
+  case LOGGER_ROTATE_OPEN:
+    print_msg_to_log_fmt(ERROR_LEVEL, "Could not open the error log '%s' "
+                         "after rotation (errno: %iE). The open is tried "
+                         "again at the next message. Until it works, the "
+                         "messages are written to the newest rotated file.",
+                         log_error_file, error);
+    break;
+  case LOGGER_ROTATE_STREAMS:
+    print_msg_to_log_fmt(ERROR_LEVEL, "Could not point stdout and stderr at "
+                         "the error log '%s' after rotation (errno: %iE). "
+                         "Text written to them directly can be lost until "
+                         "the next rotation.", log_error_file, error);
+    break;
+  case LOGGER_ROTATE_RENAME:
+    print_msg_to_log_fmt(ERROR_LEVEL, "Could not rotate the error log '%s' "
+                         "(errno: %iE). Writing goes on to the same file, "
+                         "and the rotation is tried again later.",
+                         log_error_file, error);
+  }
 }
 
 /**
   Prints a printf style message to the error log and, under NT, to the
   Windows event log.
 
-  This function prints the message into a buffer and then sends that buffer
-  to other functions to write that message to other logging sources.
+  Takes LOCK_error_log. A message logged while this thread holds the lock
+  goes to stderr. A thread without mysys thread data uses
+  error_log_thread_var while it holds the lock.
 
   @param level          The level of the msg significance
   @param format         Printf style format of message
@@ -12107,8 +12970,9 @@ static void print_buffer_to_file(enum loglevel level, const char *buffer,
 */
 int vprint_msg_to_log(enum loglevel level, const char *format, va_list args)
 {
-  char   buff[1024];
-  size_t length;
+  /* Declared first, so that it restores errno after DBUG_RETURN too */
+  Error_log_errno_guard errno_guard;
+  /* DBUG does nothing in a thread without mysys thread data */
   DBUG_ENTER("vprint_msg_to_log");
 
   /*
@@ -12118,14 +12982,186 @@ int vprint_msg_to_log(enum loglevel level, const char *format, va_list args)
   if (level == WARNING_LEVEL)
     validate_config_has_warnings= 1;
 
-  length= my_vsnprintf(buff, sizeof(buff), format, args);
-  print_buffer_to_file(level, buff, length);
+  if (error_log_locked)
+  {
+    /* Logged by a mysys error under LOCK_error_log, see error_log_locked */
+    print_msg_to_stderr(level, format, args);
+    DBUG_RETURN(0);
+  }
 
-#ifdef _WIN32
-  print_buffer_to_nt_eventlog(level, buff, length, sizeof(buff));
+  /*
+    A thread with mysys thread data formats the line before it takes
+    LOCK_error_log, so that the threads that log do not wait for the
+    formatting of each other. A longer message, or the message of a thread
+    without mysys thread data, is formatted under the lock.
+  */
+  if (my_thread_var)
+  {
+    char line[MAX_ERROR_LOG_BUFFER_SIZE];
+    Error_log_prefix p(level);
+    const size_t prefix= p.format(line, sizeof line);
+    const size_t msg_size= sizeof line - prefix;
+    va_list args_copy;
+    va_copy(args_copy, args);
+    const size_t length= my_vsnprintf(line + prefix, msg_size, format,
+                                      args_copy);
+    va_end(args_copy);
+    /* my_vsnprintf() truncates: a message that fills the buffer may be cut */
+    if (length < msg_size - 1)
+    {
+      line[prefix + length]= '\n';
+      lock_error_log();
+      /*
+        The time of a line is taken under the lock, so that the lines are
+        in the order of their times. Only the time changes in the prefix,
+        and its fields have a fixed width.
+      */
+      const time_t now= my_time(0);
+      if (now != p.time)
+      {
+        char new_prefix[128 + sizeof p.tag];
+        p.time= now;
+        if (p.format(new_prefix, sizeof new_prefix) == prefix)
+          memcpy(line, new_prefix, prefix);
+      }
+      write_msg_to_log(level, p, line, prefix, length, msg_size);
+      unlock_error_log();
+      DBUG_RETURN(0);
+    }
+  }
+
+  lock_error_log();
+  {
+    Error_log_thread_var_guard guard;
+    print_msg_to_log(level, format, args);
+  }
+  unlock_error_log();
+  DBUG_RETURN(0);
+}
+
+
+#ifdef __GLIBC__
+/**
+  The write function of the redirected stdout and stderr: write the text
+  to the error log in order with the messages of the buffered writer.
+  stdio gives the text in parts that need not end in a line end: the end
+  of the text after its last line end waits in the stream's
+  Error_log_stream until its line end comes, so that no message is put
+  into the middle of the line. A thread that holds LOCK_error_log, and
+  every thread once error_logger is NULL, write to the file directly.
+
+  Other threads take LOCK_error_log. A line longer than the space in
+  Error_log_stream::rest is written in parts.
+
+  @param cookie  The Error_log_stream of the stream
+  @param buf     The text
+  @param size    The length of the text in bytes
+
+  @return size, also when the text could not be written. A failed write is
+  counted in error_log_lost, except in a thread that does not hold
+  LOCK_error_log while error_logger is NULL.
+*/
+static ssize_t error_log_stream_write(void *cookie, const char *buf,
+                                      size_t size)
+{
+  Error_log_stream *stream= static_cast<Error_log_stream*>(cookie);
+  if (error_log_locked || !error_logger)
+  {
+    /* A failure is counted under the lock only, which protects the count */
+    if ((fwrite(buf, 1, size, direct_stderr()) != size ||
+         fflush(direct_stderr())) && error_log_locked && !error_log_lost++)
+      error_log_lost_errno= errno;
+    return ssize_t(size);
+  }
+  Error_log_problems problems;
+  lock_error_log();
+  {
+    Error_log_thread_var_guard guard;
+    const char *end= static_cast<const char*>(memrchr(buf, '\n', size));
+    /* The whole lines, after the start of the first one that waited */
+    size_t lines= end ? size_t(end - buf) + 1 : 0;
+    /*
+      close_error_logger() ran after the test above, and nothing writes
+      the text that waits in stream->rest later: write all of it now
+    */
+    if (!error_logger)
+      lines= size;
+    if (lines || stream->length + size > sizeof(stream->rest))
+    {
+      /*
+        A line longer than Error_log_stream::rest is written in parts: also
+        the text after the last line end, when it does not fit
+      */
+      if (!lines || size - lines > sizeof(stream->rest))
+        lines= size;
+      if (stream->length)
+      {
+        write_error_log(stream->rest, stream->length, &problems);
+        stream->length= 0;
+      }
+      write_error_log(buf, lines, &problems);
+    }
+    if (size_t rest= size - lines)
+    {
+      DBUG_ASSERT(stream->length + rest <= sizeof(stream->rest));
+      memcpy(stream->rest + stream->length, buf + lines, rest);
+      stream->length+= rest;
+    }
+    report_error_log_problems(problems);
+  }
+  unlock_error_log();
+  return ssize_t(size);
+}
 #endif
 
-  DBUG_RETURN(0);
+
+/**
+  Make stdout and stderr write through the buffered error log writer, so
+  that text that code writes to them directly is in order with the other
+  messages. The streams are line buffered, so a line written with several
+  calls stays whole. Writes to the file descriptors of the original
+  streams, for example by the fatal signal handler or a child process,
+  still go to the file directly. Only with the GNU C library: elsewhere
+  stdout and stderr cannot be replaced. The streams are never closed:
+  another thread can still use them after close_error_logger().
+
+  Called at startup after error_logger is set. The function saves the
+  original streams for direct_stdout() and direct_stderr(), and sets
+  my_stderr_fd_stream to the original stderr. When the new streams cannot
+  be created or set up, it logs a warning, and stdout and stderr stay as
+  they are.
+*/
+void redirect_std_streams_to_error_logger()
+{
+#ifdef __GLIBC__
+  static cookie_io_functions_t functions= {NULL, error_log_stream_write,
+                                           NULL, NULL};
+  static char out_buf[MAX_ERROR_LOG_BUFFER_SIZE];
+  static char err_buf[MAX_ERROR_LOG_BUFFER_SIZE];
+  FILE *out= fopencookie(&error_log_stream_out, "w", functions);
+  FILE *err= fopencookie(&error_log_stream_err, "w", functions);
+  if (!out || !err || setvbuf(out, out_buf, _IOLBF, sizeof(out_buf)) ||
+      setvbuf(err, err_buf, _IOLBF, sizeof(err_buf)))
+  {
+    int error= errno;
+    if (out)
+      fclose(out);
+    if (err)
+      fclose(err);
+    sql_print_warning("Could not write stdout and stderr through the "
+                      "buffered error log (errno: %iE). Text written to "
+                      "them directly can be out of order.", error);
+    return;
+  }
+  fflush(stdout);
+  fflush(stderr);
+  error_log_stdout= stdout;
+  error_log_stderr= stderr;
+  /* my_safe_printf_stderr() and the stack trace need a file descriptor */
+  my_stderr_fd_stream= error_log_stderr;
+  stdout= out;
+  stderr= err;
+#endif
 }
 #endif /* EMBEDDED_LIBRARY */
 

@@ -1,0 +1,51 @@
+--source include/not_embedded.inc
+--source include/have_debug.inc
+
+--echo #
+--echo # MDEV-43146 Buffered error log crashes on a library thread
+--echo #
+
+# A thread created by a library, with no mysys thread data, writes a
+# message through the buffer, after the message that waits in the buffer.
+# The test uses its own error log.
+--let $log= $MYSQLTEST_VARDIR/tmp/log_error_buffered_library_thread.err
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp log_error_buffered_library_thread.err*
+--let $restart_noprint= 2
+--let $restart_parameters= --log-error=$log --log-error-file-buffer-size=10240
+--source include/restart_mysqld.inc
+
+SET @saved_dbug= @@SESSION.debug_dbug;
+SET debug_dbug= '+d,error_log_library_thread';
+FLUSH ERROR LOGS;
+SET debug_dbug= @saved_dbug;
+
+--source include/shutdown_mysqld.inc
+
+--let LOG_FILE= $log
+--perl
+my $log= $ENV{LOG_FILE};
+my @files= sort { ($b =~ /\.(\d+)$/)[0] <=> ($a =~ /\.(\d+)$/)[0] }
+           grep { /\.\d+$/ } glob("$log.*");
+push @files, $log;
+my ($n, $before, $msg, $sig)= (0, 0, 0, 0);
+for my $f (@files) {
+  open(my $fh, '<', $f) or die "$f: $!";
+  while (<$fh>) {
+    $n++;
+    $before= $n if /\[Note\] MDEV-43146 message before the library thread/;
+    $msg= $n if /\[Note\] MDEV-43146 message from a library thread/;
+    $sig++ if /got signal/;
+  }
+  close($fh);
+}
+print "message from the library thread: ", ($msg ? 1 : 0), "\n";
+print "it comes after the message that waited in the buffer: ",
+      ($before && $msg > $before ? 1 : 0), "\n";
+print "crash reports: $sig\n";
+EOF
+
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp log_error_buffered_library_thread.err*
+--let $restart_parameters=
+--source include/start_mysqld.inc
+
+--echo # End of 13.3 tests

@@ -1,0 +1,11 @@
+#
+# MDEV-43440 Buffered error log: rotation never works with a 510-byte
+# error log path
+#
+call mtr.add_suppression("Access denied for user");
+FLUSH ERROR LOGS;
+rotated file <log>.1: exists
+rotated file <log>.2: exists
+rotated file <log>.3: exists
+file with a cut suffix <log>.: none
+# End of 13.3 tests
