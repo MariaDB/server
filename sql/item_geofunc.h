@@ -64,6 +64,13 @@ protected:
 public:
   Item_real_func_args_geometry(THD *thd, Item *a)
    :Item_real_func(thd, a) {}
+  bool fix_length_and_dec(THD *thd) override
+  {
+    if (Item_real_func::fix_length_and_dec(thd))
+      return TRUE;
+    set_maybe_null();
+    return FALSE;
+  }
 };
 
 
@@ -180,6 +187,13 @@ protected:
 public:
   Item_real_func_args_geometry_geometry(THD *thd, Item *a, Item *b)
    :Item_real_func(thd, a, b) {}
+  bool fix_length_and_dec(THD *thd) override
+  {
+    if (Item_real_func::fix_length_and_dec(thd))
+      return TRUE;
+    set_maybe_null();
+    return FALSE;
+  }
 };
 
 
@@ -199,6 +213,13 @@ protected:
 public:
   Item_bool_func_args_geometry_geometry(THD *thd, Item *a, Item *b, Item *c)
    :Item_bool_func(thd, a, b, c) {}
+  bool fix_length_and_dec(THD *thd) override
+  {
+    if (Item_bool_func::fix_length_and_dec(thd))
+      return TRUE;
+    set_maybe_null();
+    return FALSE;
+  }
 };
 
 
@@ -1098,13 +1119,6 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("st_x") };
     return name;
   }
-  bool fix_length_and_dec(THD *thd) override
-  {
-    if (Item_real_func::fix_length_and_dec(thd))
-      return TRUE;
-    set_maybe_null();
-    return FALSE;
-  }
 
 protected:
   Item *shallow_copy(THD *thd) const override
@@ -1121,13 +1135,6 @@ public:
   {
     static LEX_CSTRING name= {STRING_WITH_LEN("st_y") };
     return name;
-  }
-  bool fix_length_and_dec(THD *thd) override
-  {
-    if (Item_real_func::fix_length_and_dec(thd))
-      return TRUE;
-    set_maybe_null();
-    return FALSE;
   }
 
 protected:
@@ -1206,13 +1213,6 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("st_area") };
     return name;
   }
-  bool fix_length_and_dec(THD *thd) override
-  {
-    if (Item_real_func::fix_length_and_dec(thd))
-      return TRUE;
-    set_maybe_null();
-    return FALSE;
-  }
 
 protected:
   Item *shallow_copy(THD *thd) const override
@@ -1231,13 +1231,6 @@ public:
   {
     static LEX_CSTRING name= {STRING_WITH_LEN("st_length") };
     return name;
-  }
-  bool fix_length_and_dec(THD *thd) override
-  {
-    if (Item_real_func::fix_length_and_dec(thd))
-      return TRUE;
-    set_maybe_null();
-    return FALSE;
   }
 
 protected:

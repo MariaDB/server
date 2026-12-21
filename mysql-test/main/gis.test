@@ -3626,4 +3626,58 @@ INSERT INTO t1 VALUES (1, NULL, POINT(0,0)), (2, POINT(0,0), POINT(3,4)), (3, PO
 SELECT id, ST_Distance(a, b) d, ST_Distance(a, b) IS NULL n FROM t1 ORDER BY id;
 DROP TABLE t1;
 
+--echo #
+--echo # MDEV-42267 ST_DISTANCE() returns NULL for an invalid geometry but is not marked nullable
+--echo #
+
+SELECT ST_DISTANCE(0x41,0x41) AS v,
+       ST_DISTANCE(0x41,0x41) IS NULL AS is_null,
+       ST_DISTANCE(0x41,0x41) <=> NULL AS null_safe_eq,
+       COALESCE(ST_DISTANCE(0x41,0x41), 'x') AS coalesced;
+
+CREATE TABLE t1 (id INT, g VARBINARY(10) NOT NULL);
+INSERT INTO t1 VALUES (1, 0x41);
+SELECT ST_DISTANCE(g,g) AS d, ST_DISTANCE(g,g) IS NULL AS is_null FROM t1;
+SELECT COUNT(*) FROM t1 WHERE ST_DISTANCE(g,g) IS NULL;
+SELECT COUNT(*) FROM t1 WHERE ST_DISTANCE(g,g) IS NOT NULL;
+CREATE TABLE t2 AS SELECT ST_DISTANCE(g,g) AS d FROM t1;
+SHOW CREATE TABLE t2;
+SELECT * FROM t2;
+DROP TABLE t1, t2;
+
+CREATE VIEW v1 AS SELECT ST_DISTANCE(0x41,0x41) AS c;
+SELECT c, c IS NULL FROM v1;
+DROP VIEW v1;
+
+--echo # ST_RELATE() gets the nullability in the same way
+SELECT ST_RELATE(0x41,0x41,'T********') AS v,
+       ST_RELATE(0x41,0x41,'T********') IS NULL AS is_null,
+       ST_RELATE(0x41,0x41,'T********') <=> NULL AS null_safe_eq,
+       COALESCE(ST_RELATE(0x41,0x41,'T********'), 'x') AS coalesced;
+
+CREATE TABLE t1 (id INT, g VARBINARY(10) NOT NULL);
+INSERT INTO t1 VALUES (1, 0x41);
+SELECT ST_RELATE(g,g,'T********') AS r,
+       ST_RELATE(g,g,'T********') IS NULL AS is_null FROM t1;
+SELECT COUNT(*) FROM t1 WHERE ST_RELATE(g,g,'T********') IS NULL;
+SELECT COUNT(*) FROM t1 WHERE ST_RELATE(g,g,'T********') IS NOT NULL;
+CREATE TABLE t2 AS SELECT ST_RELATE(g,g,'T********') AS r FROM t1;
+SHOW CREATE TABLE t2;
+SELECT * FROM t2;
+DROP TABLE t1, t2;
+
+--echo # Valid arguments still give a result
+SELECT ST_RELATE(POINT(1,1), POINT(1,1), 'T********') AS r,
+       ST_DISTANCE(POINT(0,0), POINT(3,4)) AS d,
+       ST_X(POINT(1,2)) AS x, ST_Y(POINT(1,2)) AS y;
+
+--echo # The other functions of these classes keep the nullability
+CREATE TABLE t1 (g VARBINARY(10) NOT NULL);
+INSERT INTO t1 VALUES (0x41);
+CREATE TABLE t2 AS SELECT ST_X(g) AS x, ST_Y(g) AS y, ST_AREA(g) AS a,
+                          ST_LENGTH(g) AS l FROM t1;
+SHOW CREATE TABLE t2;
+SELECT * FROM t2;
+DROP TABLE t1, t2;
+
 --echo # End of 10.11 tests
