@@ -20,7 +20,6 @@
 
 #include "mysqld.h"
 #include "log_event.h"
-#include "replication.h"
 
 /**
    This class is used to trace function calls and other process
