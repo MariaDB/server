@@ -24,3 +24,65 @@ DELIMITER ;$$
 SHOW WARNINGS;
 
 --echo # End of 12.1 bugs
+
+--echo #
+--echo # MDEV-43047 Server crashes in type_assoc_array THD::get_variable / Item_method_base::get_variable when trigger runs in another connection.
+--echo #
+
+CREATE TABLE t1 (a INT);
+DELIMITER $$;
+CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW
+DECLARE
+  TYPE t IS TABLE OF INT INDEX BY VARCHAR2(10);
+  arr t;
+BEGIN
+  arr('a'):= 42;
+  :NEW.a:= arr('a') + arr.COUNT;
+END;
+$$
+DELIMITER ;$$
+--connect (c1,localhost,root,,test)
+INSERT INTO t1 VALUES (1);
+--connection default
+INSERT INTO t1 VALUES (2);
+SELECT * FROM t1;
+--disconnect c1
+INSERT INTO t1 VALUES (3);
+SELECT * FROM t1;
+DROP TABLE t1;
+
+CREATE TABLE t2 (
+  id INT,
+  f_key VARCHAR(10),
+  l_key VARCHAR(10),
+  n_key VARCHAR(10),
+  p_key VARCHAR(10),
+  has_b TINYINT,
+  cnt_after_del INT
+);
+DELIMITER $$;
+CREATE TRIGGER tr2 BEFORE INSERT ON t2 FOR EACH ROW
+DECLARE
+  TYPE t IS TABLE OF INT INDEX BY VARCHAR2(10);
+  arr t;
+BEGIN
+  arr('a'):= 10;
+  arr('b'):= 20;
+  arr('c'):= 30;
+  :NEW.f_key:= arr.FIRST;
+  :NEW.l_key:= arr.LAST;
+  :NEW.n_key:= arr.NEXT('a');
+  :NEW.p_key:= arr.PRIOR('c');
+  :NEW.has_b:= arr.EXISTS('b');
+  arr.DELETE('b');
+  :NEW.cnt_after_del:= arr.COUNT;
+END;
+$$
+DELIMITER ;$$
+--connect (c2,localhost,root,,test)
+INSERT INTO t2 (id) VALUES (1);
+--disconnect c2
+--connection default
+INSERT INTO t2 (id) VALUES (2);
+SELECT * FROM t2;
+DROP TABLE t2;
