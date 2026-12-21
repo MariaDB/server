@@ -346,6 +346,17 @@ int Geometry::as_wkt(String *wkt, const char **end)
   if (wkt->reserve(len + 2, 512))
     return 1;
   wkt->qs_append(get_class_info()->m_name.str, len);
+  /*
+    Every type but POINT starts with its number of members;
+    with no members it is written as NAME EMPTY
+  */
+  if (get_class_info() != &geometrycollection_class &&
+      get_class_info() != &point_class &&
+      !no_data(m_data, 4) && uint4korr(m_data) == 0)
+  {
+    *end= m_data + 4;
+    return wkt->append(STRING_WITH_LEN(" EMPTY"));
+  }
   if (get_class_info() != &geometrycollection_class)
     wkt->qs_append('(');
   if (get_data_as_wkt(wkt, end))
@@ -1373,6 +1384,7 @@ bool Gis_line_string::get_data_as_wkt(String *txt, const char **end) const
   n_points= uint4korr(data);
   data += 4;
 
+  /* as_wkt() already wrote LINESTRING EMPTY for zero points */
   if (n_points < 1 ||
       not_enough_points(data, n_points) ||
       txt->reserve(((MAX_DIGITS_IN_DOUBLE + 1)*2 + 1) * n_points))
@@ -1792,6 +1804,12 @@ bool Gis_polygon::get_data_as_wkt(String *txt, const char **end) const
       return 1;
     n_points= uint4korr(data);
     data+= 4;
+    if (n_points == 0)
+    {
+      if (txt->append(STRING_WITH_LEN("EMPTY,"), 512))
+        return 1;
+      continue;
+    }
     if (not_enough_points(data, n_points) ||
 	txt->reserve(2 + ((MAX_DIGITS_IN_DOUBLE + 1) * 2 + 1) * n_points))
       return 1;
@@ -2677,6 +2695,12 @@ bool Gis_multi_line_string::get_data_as_wkt(String *txt,
       return 1;
     n_points= uint4korr(data + WKB_HEADER_SIZE);
     data+= WKB_HEADER_SIZE + 4;
+    if (n_points == 0)
+    {
+      if (txt->append(STRING_WITH_LEN("EMPTY,"), 512))
+        return 1;
+      continue;
+    }
     if (not_enough_points(data, n_points) ||
 	txt->reserve(2 + ((MAX_DIGITS_IN_DOUBLE + 1) * 2 + 1) * n_points))
       return 1;
@@ -3084,6 +3108,12 @@ bool Gis_multi_polygon::get_data_as_wkt(String *txt, const char **end) const
       return 1;
     n_linear_rings= uint4korr(data+WKB_HEADER_SIZE);
     data+= 4 + WKB_HEADER_SIZE;
+    if (n_linear_rings == 0)
+    {
+      if (txt->append(STRING_WITH_LEN("EMPTY,"), 512))
+        return 1;
+      continue;
+    }
     txt->q_append('(');
 
     while (n_linear_rings--)
@@ -3092,6 +3122,14 @@ bool Gis_multi_polygon::get_data_as_wkt(String *txt, const char **end) const
         return 1;
       uint32 n_points= uint4korr(data);
       data+= 4;
+      if (n_points == 0)
+      {
+        /* one more byte for the ',' after the last ring */
+        if (txt->reserve(7, 512))
+          return 1;
+        txt->qs_append(STRING_WITH_LEN("EMPTY,"));
+        continue;
+      }
       if (not_enough_points(data, n_points) ||
 	  txt->reserve(2 + ((MAX_DIGITS_IN_DOUBLE + 1) * 2 + 1) * n_points,
 		       512))
