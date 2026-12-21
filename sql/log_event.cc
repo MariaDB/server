@@ -1004,11 +1004,21 @@ Log_event* Log_event::read_log_event(IO_CACHE* file, int *out_error,
 err:
   if (unlikely(error))
   {
-    DBUG_ASSERT(!res);
 #ifdef MYSQL_CLIENT
+    /*
+      With --force-read, read_log_event(char*,...) returns a best-effort
+      Unknown_log_event together with an error string for an event that fails
+      its sanity checks.  Free it and report a clean unknown event instead;
+      the "no result on error" assertion below only holds when --force-read is
+      not in effect.
+    */
     if (force_opt)
+    {
+      delete res;
       DBUG_RETURN(new Unknown_log_event());
+    }
 #endif
+    DBUG_ASSERT(!res);
 
     /*
       The SQL slave thread will check *out_error to know
@@ -1122,7 +1132,18 @@ Log_event* Log_event::read_log_event(const uchar *buf, uint event_len,
     if (force_opt)
     {
       event_len-= BINLOG_CHECKSUM_LEN;
-      ev= new Unknown_log_event(buf, event_len);
+      /*
+        A Format_description event defines how every following event in the
+        log is decoded, so a failed checksum does not make it stop describing
+        the format.  Keep it as a Format_description event; reporting it as an
+        Unknown_log_event (as for other event types) would make callers fall
+        back to a default description event and decode the rest of the log
+        with the wrong format.
+      */
+      if (event_type == FORMAT_DESCRIPTION_EVENT)
+        ev= new Format_description_log_event(buf, event_len);
+      else
+        ev= new Unknown_log_event(buf, event_len);
       goto exit;
     }
     *error= "Event crc check failed! Most likely there is event corruption.";
