@@ -368,6 +368,7 @@ public:
   set_var_user(Item_func_set_user_var *item)
     :user_var_item(item)
   {}
+  Item_func_set_user_var *item() const { return user_var_item; }
   int check(THD *thd) override;
   int update(THD *thd) override;
   int light_check(THD *thd) override;
@@ -496,7 +497,7 @@ int default_regex_flags_pcre(THD *thd);
 
 extern sys_var *Sys_autocommit_ptr, *Sys_last_gtid_ptr,
   *Sys_character_set_client_ptr, *Sys_character_set_connection_ptr,
-  *Sys_character_set_results_ptr;
+  *Sys_character_set_results_ptr, *Sys_sql_mode_ptr;
 
 CHARSET_INFO *get_old_charset_by_name(const LEX_CSTRING &name);
 
