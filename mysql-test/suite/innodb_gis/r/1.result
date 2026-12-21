@@ -1492,3 +1492,93 @@ DROP DATABASE gis_ogs;
 #
 SELECT ST_Union('', ''), md5(1);
 ERROR HY000: Illegal parameter data type varchar for operation 'st_union'
+#
+# MDEV-43887 ST_SRID(g, srid) re-tags stored values
+#
+USE test;
+CREATE TABLE t1 (id INT PRIMARY KEY, g GEOMETRY NOT NULL, SPATIAL KEY (g))
+ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, ST_SRID(POINT(1,1), 4326)),
+(2, ST_SRID(POINT(2,2), 4326));
+SELECT id, ST_SRID(g), ST_AsText(g) FROM t1 ORDER BY id;
+id	ST_SRID(g)	ST_AsText(g)
+1	4326	POINT(1 1)
+2	4326	POINT(2 2)
+UPDATE t1 SET g= ST_SRID(g, 0);
+SELECT id, ST_SRID(g), ST_AsText(g) FROM t1 ORDER BY id;
+id	ST_SRID(g)	ST_AsText(g)
+1	0	POINT(1 1)
+2	0	POINT(2 2)
+SELECT id FROM t1 WHERE MBRContains(ST_GeomFromText('POLYGON((0 0,3 0,3 3,0 3,0 0))'), g)
+ORDER BY id;
+id
+1
+2
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+# SRID values from a column: NULL, 0, the largest SRID and
+# values outside of the SRID range, up to the BIGINT limits
+CREATE TABLE t2 (id INT PRIMARY KEY, s BIGINT, u BIGINT UNSIGNED)
+ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1, NULL, NULL), (2, 0, 0),
+(3, 4294967295, 4294967295), (4, -1, 4294967296),
+(5, -9223372036854775808, 9223372036854775808),
+(6, 9223372036854775807, 18446744073709551615);
+SELECT id, ST_SRID(POINT(1,1), s) IS NULL AS s_null,
+ST_SRID(POINT(1,1), u) IS NULL AS u_null
+FROM t2 WHERE id <= 3 ORDER BY id;
+id	s_null	u_null
+1	1	1
+2	0	0
+3	0	0
+# NULL SRID gives NULL, which the NOT NULL column rejects
+UPDATE t1 SET g= ST_SRID(g, (SELECT s FROM t2 WHERE id = 1)) WHERE id = 1;
+ERROR 23000: Column 'g' cannot be null
+UPDATE t1 SET g= ST_SRID(g, (SELECT s FROM t2 WHERE id = 3)) WHERE id = 1;
+UPDATE t1 SET g= ST_SRID(g, (SELECT u FROM t2 WHERE id = 3)) WHERE id = 2;
+SELECT id, ST_SRID(g) = 4294967295 AS srid_max, ST_AsText(g) FROM t1
+ORDER BY id;
+id	srid_max	ST_AsText(g)
+1	1	POINT(1 1)
+2	1	POINT(2 2)
+# Out of range SRIDs are an error and leave the rows unchanged
+UPDATE t1 SET g= ST_SRID(g, (SELECT s FROM t2 WHERE id = 4));
+ERROR 22003: SRID value is out of range in 'st_srid'
+UPDATE t1 SET g= ST_SRID(g, (SELECT s FROM t2 WHERE id = 5));
+ERROR 22003: SRID value is out of range in 'st_srid'
+UPDATE t1 SET g= ST_SRID(g, (SELECT s FROM t2 WHERE id = 6));
+ERROR 22003: SRID value is out of range in 'st_srid'
+UPDATE t1 SET g= ST_SRID(g, (SELECT u FROM t2 WHERE id = 4));
+ERROR 22003: SRID value is out of range in 'st_srid'
+UPDATE t1 SET g= ST_SRID(g, (SELECT u FROM t2 WHERE id = 5));
+ERROR 22003: SRID value is out of range in 'st_srid'
+UPDATE t1 SET g= ST_SRID(g, (SELECT u FROM t2 WHERE id = 6));
+ERROR 22003: SRID value is out of range in 'st_srid'
+INSERT INTO t1 SELECT id + 10, ST_SRID(POINT(id, id), s) FROM t2 WHERE id = 4;
+ERROR 22003: SRID value is out of range in 'st_srid'
+INSERT INTO t1 SELECT id + 10, ST_SRID(POINT(id, id), u) FROM t2
+WHERE id IN (2, 3);
+SELECT id, ST_SRID(g) = 4294967295 AS srid_max, ST_SRID(g) = 0 AS srid_0,
+ST_AsText(g) FROM t1 ORDER BY id;
+id	srid_max	srid_0	ST_AsText(g)
+1	1	0	POINT(1 1)
+2	1	0	POINT(2 2)
+12	0	1	POINT(2 2)
+13	1	0	POINT(3 3)
+# The spatial index still finds the rows after they are re-tagged
+UPDATE t1 SET g= ST_SRID(g, 0);
+SELECT id FROM t1 WHERE MBRContains(ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0))'), g)
+ORDER BY id;
+id
+1
+2
+12
+13
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1, t2;
+#
+# End of 13.3 tests
+#

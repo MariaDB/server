@@ -1328,6 +1328,31 @@ protected:
 };
 
 
+/* ST_SRID(g, srid): g with its SRID replaced */
+class Item_func_srid_set: public Item_geometry_func_args_geometry
+{
+  String tmp_value;
+  bool check_arguments() const override
+  {
+    return Item_geometry_func_args_geometry::check_arguments() ||
+           args[1]->check_type_can_return_int(func_name_cstring());
+  }
+public:
+  Item_func_srid_set(THD *thd, Item *a, Item *srid)
+   :Item_geometry_func_args_geometry(thd, a, srid) {}
+  String *val_str(String *) override;
+  LEX_CSTRING func_name_cstring() const override
+  {
+    static LEX_CSTRING name= {STRING_WITH_LEN("st_srid") };
+    return name;
+  }
+
+protected:
+  Item *shallow_copy(THD *thd) const override
+  { return get_item_copy<Item_func_srid_set>(thd, this); }
+};
+
+
 class Item_func_distance: public Item_real_func_args_geometry_geometry
 {
   String tmp_value1;

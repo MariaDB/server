@@ -1442,3 +1442,65 @@ DROP DATABASE gis_ogs;
 
 --error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
 SELECT ST_Union('', ''), md5(1);
+
+--echo #
+--echo # MDEV-43887 ST_SRID(g, srid) re-tags stored values
+--echo #
+USE test;
+CREATE TABLE t1 (id INT PRIMARY KEY, g GEOMETRY NOT NULL, SPATIAL KEY (g))
+ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, ST_SRID(POINT(1,1), 4326)),
+                      (2, ST_SRID(POINT(2,2), 4326));
+SELECT id, ST_SRID(g), ST_AsText(g) FROM t1 ORDER BY id;
+UPDATE t1 SET g= ST_SRID(g, 0);
+SELECT id, ST_SRID(g), ST_AsText(g) FROM t1 ORDER BY id;
+SELECT id FROM t1 WHERE MBRContains(ST_GeomFromText('POLYGON((0 0,3 0,3 3,0 3,0 0))'), g)
+ORDER BY id;
+CHECK TABLE t1;
+--echo # SRID values from a column: NULL, 0, the largest SRID and
+--echo # values outside of the SRID range, up to the BIGINT limits
+CREATE TABLE t2 (id INT PRIMARY KEY, s BIGINT, u BIGINT UNSIGNED)
+ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1, NULL, NULL), (2, 0, 0),
+  (3, 4294967295, 4294967295), (4, -1, 4294967296),
+  (5, -9223372036854775808, 9223372036854775808),
+  (6, 9223372036854775807, 18446744073709551615);
+SELECT id, ST_SRID(POINT(1,1), s) IS NULL AS s_null,
+       ST_SRID(POINT(1,1), u) IS NULL AS u_null
+FROM t2 WHERE id <= 3 ORDER BY id;
+--echo # NULL SRID gives NULL, which the NOT NULL column rejects
+--error ER_BAD_NULL_ERROR
+UPDATE t1 SET g= ST_SRID(g, (SELECT s FROM t2 WHERE id = 1)) WHERE id = 1;
+UPDATE t1 SET g= ST_SRID(g, (SELECT s FROM t2 WHERE id = 3)) WHERE id = 1;
+UPDATE t1 SET g= ST_SRID(g, (SELECT u FROM t2 WHERE id = 3)) WHERE id = 2;
+SELECT id, ST_SRID(g) = 4294967295 AS srid_max, ST_AsText(g) FROM t1
+ORDER BY id;
+--echo # Out of range SRIDs are an error and leave the rows unchanged
+--error ER_DATA_OUT_OF_RANGE
+UPDATE t1 SET g= ST_SRID(g, (SELECT s FROM t2 WHERE id = 4));
+--error ER_DATA_OUT_OF_RANGE
+UPDATE t1 SET g= ST_SRID(g, (SELECT s FROM t2 WHERE id = 5));
+--error ER_DATA_OUT_OF_RANGE
+UPDATE t1 SET g= ST_SRID(g, (SELECT s FROM t2 WHERE id = 6));
+--error ER_DATA_OUT_OF_RANGE
+UPDATE t1 SET g= ST_SRID(g, (SELECT u FROM t2 WHERE id = 4));
+--error ER_DATA_OUT_OF_RANGE
+UPDATE t1 SET g= ST_SRID(g, (SELECT u FROM t2 WHERE id = 5));
+--error ER_DATA_OUT_OF_RANGE
+UPDATE t1 SET g= ST_SRID(g, (SELECT u FROM t2 WHERE id = 6));
+--error ER_DATA_OUT_OF_RANGE
+INSERT INTO t1 SELECT id + 10, ST_SRID(POINT(id, id), s) FROM t2 WHERE id = 4;
+INSERT INTO t1 SELECT id + 10, ST_SRID(POINT(id, id), u) FROM t2
+WHERE id IN (2, 3);
+SELECT id, ST_SRID(g) = 4294967295 AS srid_max, ST_SRID(g) = 0 AS srid_0,
+       ST_AsText(g) FROM t1 ORDER BY id;
+--echo # The spatial index still finds the rows after they are re-tagged
+UPDATE t1 SET g= ST_SRID(g, 0);
+SELECT id FROM t1 WHERE MBRContains(ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0))'), g)
+ORDER BY id;
+CHECK TABLE t1;
+DROP TABLE t1, t2;
+
+--echo #
+--echo # End of 13.3 tests
+--echo #
