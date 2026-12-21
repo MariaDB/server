@@ -50,6 +50,18 @@ select distinct * from t2;
 
 drop table t2;
 
+--echo # MDEV-10584 The general log event has the passwords masked
+create user u1@localhost identified by 'pw1';
+--echo # A statement that fails to parse has no general log event
+--error ER_PARSE_ERROR
+create user u2@localhost identified byy 'pw2';
+--echo # log_raw sends the statement as received
+set @old_log_raw= @@global.log_raw;
+set global log_raw= on;
+alter user u1@localhost identified by 'pw3';
+set global log_raw= @old_log_raw;
+drop user u1@localhost;
+
 uninstall plugin audit_null;
 --enable_ps_protocol
 
