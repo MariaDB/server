@@ -178,3 +178,19 @@ drop view v1;
 --echo #
 --echo # End of 10.2 tests
 --echo #
+
+--echo #
+--echo # Start of 10.11 tests
+--echo #
+
+--echo #
+--echo # MDEV-42450 WEIGHT_STRING NULL-pointer assertion on REGEXP_REPLACE empty result
+--echo #
+SELECT HEX(WEIGHT_STRING(REGEXP_REPLACE(_utf8mb4'a' COLLATE utf8mb4_unicode_ci, 'a', '') AS CHAR(3))) AS w;
+SELECT LENGTH(WEIGHT_STRING(REGEXP_REPLACE(_utf8mb4'a' COLLATE utf8mb4_unicode_ci, 'a', '') AS CHAR(70000))) AS l;
+SELECT HEX(WEIGHT_STRING(REGEXP_REPLACE(_utf8mb4'a' COLLATE utf8mb4_unicode_ci, 'a', ''))) AS w;
+SELECT HEX(WEIGHT_STRING(REGEXP_REPLACE(_latin2'a' COLLATE latin2_czech_cs, 'a', ''))) AS w;
+
+--echo #
+--echo # End of 10.11 tests
+--echo #
