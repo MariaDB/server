@@ -45,7 +45,7 @@ $secondtable = "bench_f2";
 $kill_file= "/tmp/mysqltest_index_corrupt.$$";
 
 ####
-####  Start timeing and start test
+####  Start timing and start test
 ####
 
 $start_time=new Benchmark;

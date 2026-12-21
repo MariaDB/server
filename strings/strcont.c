@@ -31,7 +31,7 @@
     Updated: 1988.07.27
     Defines: strcont()
 
-    strcont(str, set) if str contanies any character in the string set.
+    strcont(str, set) if str contains any character in the string set.
     The result is the position of the first found character in str, or NullS
     if there isn't anything found.
 

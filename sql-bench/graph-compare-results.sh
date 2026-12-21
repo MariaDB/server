@@ -13,7 +13,7 @@
 ## if you want the seconds behind the bar printed or not ...
 ## or only the one where the bar is too big for the graph ...
 ## look at line 535 of this program and below ...
-## look in sub calculate for allmost all hard/soft settings :-)
+## look in sub calculate for almost all hard/soft settings :-)
 
 # a little program to generate a table of results
 # just read all the RUN-*.log files and format them nicely
@@ -54,7 +54,7 @@ if ($#ARGV == -1)
 
 
 #
-# Go trough all RUN files and gather statistics.
+# Go through all RUN files and gather statistics.
 #
 
 foreach (@ARGV)

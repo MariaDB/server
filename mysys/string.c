@@ -14,7 +14,7 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
 /*
-  Code for handling strings with can grow dynamicly.
+  Code for handling strings with can grow dynamically.
   Copyright Monty Program KB.
   By monty.
 */

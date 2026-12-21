@@ -283,7 +283,7 @@ case "$1" in
             # Extract the part that matches the LSN by removing all
             # characters starting from the very first "/":
             readonly WSREP_SST_OPT_LSN=$(trim_right "${remain%%/*}")
-            # Exctract everything after the first occurrence of
+            # Extract everything after the first occurrence of
             # the "/" character in the string:
             source="$remain"
             remain="${remain#*/}"
@@ -292,7 +292,7 @@ case "$1" in
             # our case):
             if [ "$remain" != "$source" ]; then
                 # Let's extract the version number by removing the tail
-                # after the very first occurence of the "/" character
+                # after the very first occurrence of the "/" character
                 # (inclusively):
                 readonly WSREP_SST_OPT_SST_VER=$(trim_right "${remain%%/*}")
             else
@@ -544,7 +544,7 @@ case "$1" in
                        original_cmd="$original_cmd -$slist"
                    fi
                elif [ -z "$options" ]; then
-                   # We found an minus sign without any characters after it:
+                   # We found a minus sign without any characters after it:
                    original_cmd="$original_cmd -"
                else
                    # We found a value that does not start with a minus -
@@ -1365,7 +1365,7 @@ is_local_ip()
     # one of the network cards:
     local ip_util=$(commandex 'ip')
     if [ -n "$ip_util" ]; then
-        # ip address show ouput format is " inet[6] <address>/<mask>":
+        # ip address show output format is " inet[6] <address>/<mask>":
         "$ip_util" address show \
             | grep -o -E '^[[:space:]]*inet.?[[:space:]]+[^[:space:]]+/' \
             | grep -qw -F -- "$1/" && return 0

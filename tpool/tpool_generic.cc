@@ -701,7 +701,7 @@ bool thread_pool_generic::add_thread()
   we would return from here.
 
   Do not use this flag for pool of fixed size.
-  (since they lack maintenence that would rectify the pool size, if it is too small)
+  (since they lack maintenance that would rectify the pool size, if it is too small)
   */
   if (m_min_threads != m_max_threads)
   {

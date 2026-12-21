@@ -30,7 +30,7 @@
 
 /* Gets current working directory in buff.
 
-  SYNPOSIS
+  SYNOPSIS
     my_getwd()
     buf		Buffer to store result. Can be curr_dir[].
     size	Size of buffer

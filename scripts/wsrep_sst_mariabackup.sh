@@ -1345,7 +1345,7 @@ if [ "$WSREP_SST_OPT_ROLE" = 'donor' ]; then
 
         send_donor "$DATA" "$stagemsg-gtid"
 
-        # Restore the transport commmand to its original state
+        # Restore the transport command to its original state
         tcmd="$ttcmd"
 
         if [ -n "$pcmd" ]; then

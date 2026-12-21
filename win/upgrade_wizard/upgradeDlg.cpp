@@ -262,7 +262,7 @@ BOOL CUpgradeDlg::OnInitDialog()
 
   /*
     Make all processes associated with the job terminate when the
-    last handle to the job is closed or job is teminated.
+    last handle to the job is closed or job is terminated.
   */
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = {0};
   jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;

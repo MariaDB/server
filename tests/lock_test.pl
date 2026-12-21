@@ -19,7 +19,7 @@
 # This is a test with uses two processes to a database.
 # The other inserts records in two tables, the other does a lot of joins
 # on these.
-# Every time the read thread outputs info, it does a ALTER TABLE command
+# Every time the read thread outputs info, it does an ALTER TABLE command
 # which should stop the insert thread until the ALTER TABLE command is ready.
 #
 # Warning, the output from this test will differ in 'found' from time to time,

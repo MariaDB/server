@@ -1066,7 +1066,7 @@ int my_wildcmp_8bit_impl(CHARSET_INFO *cs,
       if ((cmp= *wildstr) == escape && wildstr+1 != wildend)
 	cmp= *++wildstr;
 
-      INC_PTR(cs,wildstr,wildend);	/* This is compared trough cmp */
+      INC_PTR(cs,wildstr,wildend);	/* This is compared through cmp */
       cmp=likeconv(cs,cmp);
       do
       {
@@ -1814,7 +1814,7 @@ static ulonglong d10[DIGITS_IN_ULONGLONG]=
 
   DESCRIPTION
     This function takes the decimal representation of integer number
-    from string str and converts it to an signed or unsigned
+    from string str and converts it to a signed or unsigned
     long long integer value.
     Space characters and tab are ignored.
     A sign character might precede the digit characters.
@@ -1843,7 +1843,7 @@ static ulonglong d10[DIGITS_IN_ULONGLONG]=
 
     The error parameter contains information how things went:
     0	     ok
-    ERANGE   If the the value of the converted number is out of range
+    ERANGE   If the value of the converted number is out of range
     In this case the return value is:
     - ULONGLONG_MAX if unsigned_flag and the number was too big
     - 0 if unsigned_flag and the number was negative

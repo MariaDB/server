@@ -35,7 +35,7 @@
 #define HASHICORP_DEBUG_LOGGING 0
 
 #define PLUGIN_ERROR_HEADER "hashicorp: "
-// Plugin version (increment this everytime when plugin is updated)
+// Plugin version (increment this every time when plugin is updated)
 #define PLUGIN_VERSION 0x0210
 #define PLUGIN_VERSION_STR "2.1"
 

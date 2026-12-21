@@ -19,12 +19,12 @@
 
 #undef DBUG_ASSERT_AS_PRINTF
 #include <my_global.h>		/* Define standard vars */
-#include "m_string.h"		/* Exernal definitions of string functions */
+#include "m_string.h"		/* External definitions of string functions */
 #include "m_ctype.h"
 
 /*
   We can't use the original DBUG_ASSERT() (which includes _db_flush())
-  in the strings library as libdbug is compiled after the the strings
+  in the strings library as libdbug is compiled after the strings
   library and we don't want to have strings depending on libdbug which
   depends on mysys and strings.
 */

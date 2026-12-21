@@ -46,7 +46,7 @@ else
 $files.= "-cmp-$opt_cmp" if (length($opt_cmp));
 
 #
-# Go trough all RUN files and gather statistics.
+# Go through all RUN files and gather statistics.
 #
 
 if ($#ARGV == -1)
@@ -59,7 +59,7 @@ foreach (@ARGV)
 {
   next if (!$opt_cmp && /-cmp-/ && $automatic_files || defined($found{$_}));
   $prog=$filename = $_;
-  $found{$_}=1;			# Remove dupplicates
+  $found{$_}=1;			# Remove duplicates
   /RUN-(.*)$/;
   $tot{$prog}{'version'}=$1;
   push(@key_order,$prog);

@@ -1590,7 +1590,7 @@ static void test_prepare()
 }
 
 
-/* Test double comparision */
+/* Test double comparison */
 
 static void test_double_compare()
 {
@@ -5303,7 +5303,7 @@ static void test_manual_sample()
     exit(1);
   }
 
-  /* Prepare a insert query with 3 parameters */
+  /* Prepare an insert query with 3 parameters */
   strmov(query, "INSERT INTO test_table(col1, col2, col3) values(?, ?, ?)");
   if (!(stmt= mysql_simple_prepare(mysql, query)))
   {
@@ -8936,7 +8936,7 @@ static void test_bug19671()
 }
 
 
-/* Test a memory ovverun bug */
+/* Test a memory overrun bug */
 
 static void test_mem_overun()
 {
@@ -8949,7 +8949,7 @@ static void test_mem_overun()
   myheader("test_mem_overun");
 
   /*
-    Test a memory ovverun bug when a table had 1000 fields with
+    Test a memory overrun bug when a table had 1000 fields with
     a row of data
   */
   rc= mysql_query(mysql, "drop table if exists t_mem_overun");
@@ -10860,7 +10860,7 @@ static void test_bug1664()
 
     /*
       Now we are sending other long data. It should not be
-      concatened to previous.
+      concatenated to previous.
     */
 
     data= (char *)"SomeOtherData";
@@ -12568,7 +12568,7 @@ static void test_cursors_with_procedure()
 
 
 /*
-  Altough mysql_create_db(), mysql_rm_db() are deprecated since 4.0 they
+  Although mysql_create_db(), mysql_rm_db() are deprecated since 4.0 they
   should not crash server and should not hang in case of errors.
 
   Since those functions can't be seen in modern API (unless client library
@@ -13126,7 +13126,7 @@ static void test_rewind(void)
   rc= mysql_stmt_bind_result(stmt, &my_bind);
   DIE_UNLESS(rc == 0);
 
-  /* retreive all result sets till we are at the end */
+  /* retrieve all result sets till we are at the end */
   while(!mysql_stmt_fetch(stmt))
     if (!opt_silent)
       printf("fetched result:%ld\n", Data);
@@ -13486,7 +13486,7 @@ static void test_bug8330()
   myheader("test_bug8330");
 
   stmt_text= "drop table if exists t1";
-  /* in case some previos test failed */
+  /* in case some previous test failed */
   rc= mysql_real_query(mysql, stmt_text, strlen(stmt_text));
   myquery(rc);
   stmt_text= "create table t1 (a int, b int)";
@@ -13579,7 +13579,7 @@ static void test_bug15518()
 
   /*
     Use the same stmt and reprepare with another query that
-    suceeds
+    succeeds
   */
   rc= mysql_stmt_prepare(stmt, "SHOW STATUS", 12);
   if (!opt_silent)
@@ -13606,7 +13606,7 @@ static void test_bug15518()
 
   /*
     Use the same stmt and reprepare with another query that
-    suceeds. The prepare should fail with error 2013 since
+    succeeds. The prepare should fail with error 2013 since
     connection to server has been closed.
   */
   rc= mysql_stmt_prepare(stmt, "SHOW STATUS", 12);
@@ -13707,7 +13707,7 @@ from t2);");
 /*
  Test mysql_real_escape_string() with gbk charset
 
- The important part is that 0x27 (') is the second-byte in a invalid
+ The important part is that 0x27 (') is the second-byte in an invalid
  two-byte GBK character here. But 0xbf5c is a valid GBK character, so
  it needs to be escaped as 0x5cbf27
 */
@@ -18355,7 +18355,7 @@ static void test_bug36004()
 }
 
 /**
-  Test that COM_REFRESH issues a implicit commit.
+  Test that COM_REFRESH issues an implicit commit.
 */
 
 static void test_wl4284_1()
@@ -18806,7 +18806,7 @@ static void test_bug45010()
   rc= mysql_query(mysql, "set names utf8");
   myquery(rc);
 
-  /* \x80 (-128) could be used as a index of ident_map. */
+  /* \x80 (-128) could be used as an index of ident_map. */
   rc= mysql_real_query(mysql, query1, sizeof(query1) - 1);
   DIE_UNLESS(rc);
 

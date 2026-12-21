@@ -247,7 +247,7 @@ MY_FUNCTION_NAME(strnncoll)(CHARSET_INFO *cs __attribute__((unused)),
     {
       int res;
 #ifdef MY_STRCOLL_MB7_8BYTES
-      /*TODO: a a loop here >='a' <='z' here, for automatic vectorization*/
+      /*TODO: a loop here >='a' <='z' here, for automatic vectorization*/
       if (my_strcoll_ascii_4bytes_found(a + 4, a_end, b + 4, b_end))
       {
         if ((res= MY_STRCOLL_MB7_8BYTES(a, b)))

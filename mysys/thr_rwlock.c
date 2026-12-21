@@ -176,7 +176,7 @@ int rw_pr_unlock(rw_pr_lock_t *rwlock)
 
         Note that from view point of performance it would be better to
         signal on the condition variable after unlocking mutex (as it
-        reduces number of contex switches).
+        reduces number of context switches).
 
         Unfortunately this would mean that such rwlock can't be safely
         used by MDL subsystem, which relies on the fact that it is OK

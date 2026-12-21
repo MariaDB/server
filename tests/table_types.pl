@@ -72,7 +72,7 @@ for ($i=0 ; $i < $opt_loop_count ; $i++)
 $total_rows=$opt_loop_count*3;
 
 ####
-####  Connect and start timeing
+####  Connect and start timing
 ####
 $start_time=new Benchmark;
 $dbh = $server->connect();

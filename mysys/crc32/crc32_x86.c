@@ -14,7 +14,7 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
 /*
-  Implementation of CRC32 (Ethernet) uing Intel PCLMULQDQ
+  Implementation of CRC32 (Ethernet) using Intel PCLMULQDQ
   Ported from Intels work, see https://github.com/intel/soft-crc
 */
 

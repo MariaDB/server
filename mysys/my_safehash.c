@@ -182,7 +182,7 @@ uchar *safe_hash_search(SAFE_HASH *hash, const uchar *key, uint length,
     hash                 Hash handle
     key                  key (path to table etc..)
     length               Length of key
-    data                 data to to associate with the data
+    data                 data to associate with the data
 
   NOTES
     This can be used both to insert a new entry and change an existing

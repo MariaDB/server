@@ -241,7 +241,7 @@ FILE *my_fdopen(File Filedes, const char *name, int Flags, myf MyFlags)
 
 
 /*   
-  Make a fopen() typestring from a open() type bitmap
+  Make a fopen() typestring from an open() type bitmap
 
   SYNOPSIS
     make_ftype()

@@ -34,7 +34,7 @@ get_case_info_for_ch(CHARSET_INFO *cs, uint page, uint offs)
   Case conversion can optionally reduce string octet length.
   For example, in EUCKR,
     _euckr 0xA9A5 == "LATIN LETTER DOTLESS I" (Turkish letter)
-  is upper-cased to to
+  is upper-cased to
     _euckr 0x49 "LATIN CAPITAL LETTER I"  ('usual' letter I)
   Length is reduced in this example from two bytes to one byte.
 */
@@ -185,7 +185,7 @@ int my_wildcmp_mb_impl(CHARSET_INFO *cs,
 	
       mb=wildstr;
       mb_len= my_ismbchar(cs, wildstr, wildend);
-      INC_PTR(cs,wildstr,wildend);		/* This is compared trough cmp */
+      INC_PTR(cs,wildstr,wildend);		/* This is compared through cmp */
       cmp=likeconv(cs,cmp);   
       do
       {
@@ -735,7 +735,7 @@ fill_max_and_min:
     {
       /*
         Special case for collations with contractions.
-        For example, in Chezh, 'ch' is a separate letter
+        For example, in Czech, 'ch' is a separate letter
         which is sorted between 'h' and 'i'.
         If the pattern 'abc%', 'c' at the end can mean:
         - letter 'c' itself,
@@ -1061,7 +1061,7 @@ static int my_wildcmp_mb_bin_impl(CHARSET_INFO *cs,
 	
       mb=wildstr;
       mb_len= my_ismbchar(cs, wildstr, wildend);
-      INC_PTR(cs,wildstr,wildend);		/* This is compared trough cmp */
+      INC_PTR(cs,wildstr,wildend);		/* This is compared through cmp */
       do
       {
         for (;;)
@@ -1329,7 +1329,7 @@ size_t my_numcells_mb(CHARSET_INFO *cs, const char *b, const char *e)
     uint pg;
     if ((mb_len= my_ci_mb_wc(cs, &wc, (uchar*) b, (uchar*) e)) <= 0)
     {
-      mb_len= 1; /* Let's think a wrong sequence takes 1 dysplay cell */
+      mb_len= 1; /* Let's think a wrong sequence takes 1 display cell */
       b++;
       continue;
     }

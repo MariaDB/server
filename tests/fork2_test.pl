@@ -53,7 +53,7 @@ print "and 8 select connections and one ALTER TABLE.\n";
 $numtables = $#testtables;	# make emacs happier
 $dtable = "directory";
 ####  
-####  Start timeing and start test
+####  Start timing and start test
 ####
 
 $start_time=new Benchmark;

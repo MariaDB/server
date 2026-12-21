@@ -29,7 +29,7 @@
 
    SYNOPSIS
      my_compress()
-     packet	Data to compress. This is is replaced with the compressed data.
+     packet	Data to compress. This is replaced with the compressed data.
      len	Length of data to compress at 'packet'
      complen	out: 0 if packet was not compressed
 
@@ -141,7 +141,7 @@ uchar *my_compress_alloc(const uchar *packet, size_t *len, size_t *complen)
 
    SYNOPSIS
      my_uncompress()
-     packet	Compressed data. This is is replaced with the original data.
+     packet	Compressed data. This is replaced with the original data.
      len	Length of compressed data
      complen	Length of the packet buffer (must be enough for the original
 	        data)

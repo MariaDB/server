@@ -38,7 +38,7 @@
 # be useful for analysis of ABI differences (e.g. using a visual
 # diff tool).
 #
-# A ABI change that causes a build to fail will always be accompanied
+# An ABI change that causes a build to fail will always be accompanied
 # by new canons (.out files). The .out files that are not removed will
 # be replaced as the new .pp files.
 #

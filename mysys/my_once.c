@@ -24,7 +24,7 @@
 int64 my_malloc_init_memory_allocated= 0;
 
 /*
-  Alloc for things we don't nend to free run-time (that only
+  Alloc for things we don't need to free run-time (that only
   should be free'd on exit)
 
   SYNOPSIS

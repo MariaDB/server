@@ -431,7 +431,7 @@ void bitmap_intersect(MY_BITMAP *map, const MY_BITMAP *map2)
                         no bigger than the bits of the shortest bitmap.
 
   RETURN
-    TRUE  if an intersecion exists
+    TRUE  if an intersection exists
     FALSE no intersection
 */
 
@@ -724,7 +724,7 @@ void bitmap_export(uchar *to, MY_BITMAP *map)
   }
   int8store(buff, *value);
 
-  /* We want length & 7 to return a serie 8,2,3,4,5,6,7, 8,2,3,... */
+  /* We want length & 7 to return a series 8,2,3,4,5,6,7, 8,2,3,... */
   length= 1+ ((no_bytes_in_export_map(map) + 7) & 7);
   memcpy(to, buff, length);
 }
@@ -743,7 +743,7 @@ void bitmap_import(MY_BITMAP *map, uchar *from)
   }
   bzero(buff, sizeof(buff));
 
-  /* We want length & 7 to return a serie 8,2,3,4,5,6,7, 8,2,3,... */
+  /* We want length & 7 to return a series 8,2,3,4,5,6,7, 8,2,3,... */
   length= 1+ ((no_bytes_in_export_map(map) + 7) & 7);
   memcpy(buff, from, length);
   *value= uint8korr(buff) & ~map->last_bit_mask;

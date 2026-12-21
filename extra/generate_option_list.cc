@@ -169,7 +169,7 @@ std::string capture_group(std::string &str, PCRE2_SIZE *ovector, int group)
 bool ignore_option(std::string *option)
 {
   /*
-    wsrep_provider must not be threated as an enum as in mariadbd --help is both
+    wsrep_provider must not be treated as an enum as in mariadbd --help is both
     a string and an enum.
   */
   if (!strcmp(option->c_str(), "wsrep_provider"))

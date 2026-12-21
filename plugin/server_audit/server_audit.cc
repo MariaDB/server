@@ -639,7 +639,7 @@ static struct connection_info *get_loc_info(MYSQL_THD thd)
 {
   /*
     This is the original code and supposed to be returned
-    bach to this as the MENT-1438 is finally understood/resolved.
+    back to this as the MENT-1438 is finally understood/resolved.
   return (struct connection_info *) THDVAR(thd, loc_info);
   */
   struct connection_info *ci= (struct connection_info *) THDVAR(thd, loc_info);

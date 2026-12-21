@@ -1197,7 +1197,7 @@ mysql_hex_string(char *to, const char *from, ulong length)
 }
 
 /*
-  Add escape characters to a string (blob?) to make it suitable for a insert
+  Add escape characters to a string (blob?) to make it suitable for an insert
   to should at least have place for length*2+1 chars
   Returns the length of the to string
 */
@@ -1330,7 +1330,7 @@ static my_bool reset_stmt_handle(MYSQL_STMT *stmt, uint flags);
 /*
   Reallocate the NET package to have at least length bytes available.
 
-  SYNPOSIS
+  SYNOPSIS
     my_realloc_str()
     net                 The NET structure to modify.
     length              Ensure that net->buff has space for at least
@@ -2592,7 +2592,7 @@ int STDCALL mysql_stmt_execute(MYSQL_STMT *stmt)
 
   if (!mysql)
   {
-    /* Error is already set in mysql_detatch_stmt_list */
+    /* Error is already set in mysql_detach_stmt_list */
     DBUG_RETURN(1);
   }
 

@@ -50,7 +50,7 @@ print "Testing the speed of selecting on keys that consist of many parts\n";
 print "The test-table has $opt_loop_count rows and the test is done with $columns ranges.\n\n";
 
 ####
-####  Connect and start timeing
+####  Connect and start timing
 ####
 
 $dbh = $server->connect();

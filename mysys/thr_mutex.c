@@ -681,7 +681,7 @@ void safe_mutex_free_deadlock_data(safe_mutex_t *mp)
 
 void safe_mutex_end(FILE *file __attribute__((unused)))
 {
-  if (!safe_mutex_count)			/* safetly */
+  if (!safe_mutex_count)			/* safely */
     pthread_mutex_destroy(&THR_LOCK_mutex);
 #ifdef SAFE_MUTEX_DETECT_DESTROY
   if (!file)

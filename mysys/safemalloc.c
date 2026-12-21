@@ -109,7 +109,7 @@ void *sf_malloc(size_t size, myf my_flags)
   uchar *data;
 
   /*
-    this style of initialization looks like race conditon prone,
+    this style of initialization looks like race condition prone,
     but it is safe under the assumption that a program does
     at least one malloc() while still being single threaded.
   */

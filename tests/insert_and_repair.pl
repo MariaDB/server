@@ -43,7 +43,7 @@ $firsttable  = "bench_f1";
 $secondtable = "bench_f2";
 
 ####  
-####  Start timeing and start test
+####  Start timing and start test
 ####
 
 $start_time=new Benchmark;

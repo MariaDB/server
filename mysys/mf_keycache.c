@@ -47,7 +47,7 @@
 ******************************************************************************/
 
 /*
-  These functions handle keyblock cacheing for ISAM and MyISAM tables.
+  These functions handle keyblock caching for ISAM and MyISAM tables.
 
   One cache can handle many files.
   It must contain buffers of the same blocksize.
@@ -1040,7 +1040,7 @@ static void link_into_queue(KEYCACHE_WQUEUE *wqueue,
     DBUG_ASSERT(last->next->prev == &last->next);
     /* Add backlink to previous element */
     thread->prev=      last->next->prev;
-    /* Fix first in list to point backwords to current */
+    /* Fix first in list to point backwards to current */
     last->next->prev=  &thread->next;
     /* Next should point to the first element in list */
     thread->next=      last->next;
@@ -2048,7 +2048,7 @@ restart:
         block is in free (BLOCK_REASSIGNED). But the block is still
         assigned to the hash_link. The freeing thread waits until we
         release our request on the hash_link. The block must not be
-        again in eviction because we registered an request on it before
+        again in eviction because we registered a request on it before
         starting to wait.
       */
       DBUG_ASSERT(block->hash_link == hash_link);
@@ -2139,7 +2139,7 @@ restart:
     {
       /*
         Free block as we are going to write directly to file.
-        Although we have an exlusive lock for the updated key part,
+        Although we have an exclusive lock for the updated key part,
         the control can be yielded by the current thread as we might
         have unfinished readers of other key parts in the block
         buffer. Still we are guaranteed not to have any readers
@@ -2756,7 +2756,7 @@ static void read_block_secondary(SIMPLE_KEY_CACHE_CB *keycache,
     the data to be read of the specified size block_length can be read from one
     key cache buffer, then the function returns a pointer to the data in the
     key cache buffer.
-    The function takse into account parameters block_length and return buffer
+    The function takes into account parameters block_length and return buffer
     only in a single-threaded environment.
     The parameter 'level' is used only by the midpoint insertion strategy 
     when the data or its portion cannot be found in the key cache. 
@@ -3015,7 +3015,7 @@ end:
     0 if a success, 1 - otherwise.
 
   NOTES
-    The function is used by MyISAM to move all blocks from a index file to 
+    The function is used by MyISAM to move all blocks from an index file to 
     the key cache. It can be performed in parallel with reading the file data
     from the key buffers by other threads.
 
@@ -3459,7 +3459,7 @@ int simple_key_cache_write(void *keycache_,
         The block to be written must not be marked BLOCK_REASSIGNED.
         Otherwise it could be freed in dirty state or reused without
         another flush during eviction. It must also not be in flush.
-        Otherwise the old contens may have been flushed already and
+        Otherwise the old contents may have been flushed already and
         the flusher could clear BLOCK_CHANGED without flushing the
         new changes again.
       */
@@ -3662,7 +3662,7 @@ static void free_block(SIMPLE_KEY_CACHE_CB *keycache, BLOCK_LINK *block)
     pointer. The only place where it can become NULL is in free_block()
     (or before its first use ever, but for those blocks free_block() is
     not called). I don't remove the conditional as it cannot harm, but
-    place an DBUG_ASSERT to confirm my hypothesis. Eventually the
+    place a DBUG_ASSERT to confirm my hypothesis. Eventually the
     condition (if()) can be removed.
   */
   DBUG_ASSERT(block->hash_link && block->hash_link->block == block);
@@ -5090,7 +5090,7 @@ static SIMPLE_KEY_CACHE_CB
     to be built must be passed through the field 'partitions' of this
     structure.
     The parameter key_cache_block_size specifies the size of the
-    blocks in the the simple key caches to be built.
+    blocks in the simple key caches to be built.
     The parameters division_limit and  age_threshold determine the initial
     values of those characteristics of the simple key caches that are used for
     midpoint insertion strategy. The parameter use_mem specifies the total
@@ -5177,7 +5177,7 @@ int init_partitioned_key_cache(void *keycache_,
             1. i == 0 and cnt < 0
             cnt < 0 => mem_per_cache is not big enough to allocate minimal
             number of key blocks in the key cache of the partition.
-            Decrease the the number of the partitions by 1 and start again.
+            Decrease the number of the partitions by 1 and start again.
             2. i > 0 
             There is not enough memory for one of the succeeding partitions.
             Just skip this partition decreasing the number of partitions in
@@ -5526,7 +5526,7 @@ uchar *partitioned_key_cache_read(void *keycache_,
     0 if a success, 1 - otherwise.
 
   NOTES
-    The function is used by MyISAM to move all blocks from a index file to 
+    The function is used by MyISAM to move all blocks from an index file to 
     the key cache. It can be performed in parallel with reading the file data
     from the key buffers by other threads.
 */
@@ -5866,11 +5866,11 @@ static KEY_CACHE_FUNCS partitioned_key_cache_funcs =
   partitioned_key_cache_funcs - for partitioned key caches. When a key cache
   object is created the constructor procedure init_key_cache places a pointer
   to the corresponding table into one of its fields. The procedure also
-  initializes a control block for the key cache oject and saves the pointer
+  initializes a control block for the key cache object and saves the pointer
   to this block in another field of the key cache object.
   When a key cache wrapper function is invoked for a key cache object to
   perform a basic key cache operation it looks into the interface table
-  associated with the key cache oject and calls the corresponding
+  associated with the key cache object and calls the corresponding
   implementation of the operation. It passes the saved key cache control
   block to this implementation. If, for some reasons, the control block
   has not been fully initialized yet, the wrapper function either does not
@@ -5901,7 +5901,7 @@ int repartition_key_cache_internal(KEY_CACHE *keycache,
     age_threshold       age threshold (may be zero)
     changed_blocks_hash_size Number of hash buckets to hold a link of different
                         files. Should be proportional to number of different
-                        files sused.
+                        files used.
     partitions          Number of partitions in the key cache
     use_op_lock         if TRUE use keycache->op_lock, otherwise - ignore it
 
@@ -6311,7 +6311,7 @@ uchar *key_cache_read(KEY_CACHE *keycache,
     0 if a success, 1 - otherwise.
 
   NOTES
-    The function is used by MyISAM to move all blocks from a index file to 
+    The function is used by MyISAM to move all blocks from an index file to 
     the key cache. 
     It is assumed that it may be performed in parallel with reading the file
     data from the key buffers by other threads.

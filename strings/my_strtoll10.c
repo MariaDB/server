@@ -41,7 +41,7 @@ static unsigned long lfactor[9]=
 };
 
 /*
-  Convert a string to an to unsigned long long integer value
+  Convert a string to an unsigned long long integer value
   
   SYNOPSIS
     my_strtoll10()
@@ -52,7 +52,7 @@ static unsigned long lfactor[9]=
  
   DESCRIPTION
     This function takes the decimal representation of integer number
-    from string nptr and converts it to an signed or unsigned
+    from string nptr and converts it to a signed or unsigned
     long long integer value.
     Space characters and tab are ignored.
     A sign character might precede the digit characters. The number
@@ -71,7 +71,7 @@ static unsigned long lfactor[9]=
     The error parameter contains information how things went:
     -1		Number was an ok negative number
     0	 	ok
-    ERANGE	If the the value of the converted number exceeded the
+    ERANGE	If the value of the converted number exceeded the
 	        maximum negative/unsigned long long integer.
 		In this case the return value is ~0 if value was
 		positive and LONGLONG_MIN if value was negative.

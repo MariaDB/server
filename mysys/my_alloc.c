@@ -130,7 +130,7 @@ static void calculate_block_sizes(MEM_ROOT *mem_root, size_t block_size,
       pre_alloc_size - if non-0, then size of block that should be
                        pre-allocated during memory root initialization.
       my_flags	       MY_THREAD_SPECIFIC flag for my_malloc
-                       MY_ROOT_USE_VMEM to use anonymos mmap instead of malloc
+                       MY_ROOT_USE_VMEM to use anonymous mmap instead of malloc
 
   DESCRIPTION
     This function prepares memory root for further use, sets initial size of
@@ -557,7 +557,7 @@ void set_prealloc_root(MEM_ROOT *root, char *ptr)
   Move allocated objects from one root to another.
 
   Notes:
-  We do not increase 'to->block_num' here as the variable isused to
+  We do not increase 'to->block_num' here as the variable is used to
   increase block sizes in case of many allocations. This is special
   case where this is not needed to take into account
 */

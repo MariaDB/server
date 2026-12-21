@@ -1128,7 +1128,7 @@ struct charset_info_st
     return len;
   }
 
-  /* Convert to a upper-cased 0-terminated string */
+  /* Convert to an upper-cased 0-terminated string */
   size_t caseup_z(const char *src, size_t srclen,
                   char *dst, size_t dstlen) const
   {

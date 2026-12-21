@@ -52,7 +52,7 @@ static uint32_t binlog_page_size;
 
    - The main purpose of the code inside InnoDB is to very efficiently allow
      reading of binlog data concurrently with active writing threads and
-     concurrently with page fifo asynchroneous flushing. In contrast, the
+     concurrently with page fifo asynchronous flushing. In contrast, the
      purpose of the mysqlclient code is to have a simple stand-alone command
      line reader of the files. These two use cases are sufficiently
      different, and the code frameworks used for storage/innobase/ and
@@ -678,7 +678,7 @@ again:
       /* Leaf node. */
       if (e->is_leftmost && !(e->right_file_no == 0 && e->right_offset == 0))
       {
-        /* Traverse the prior tree(s) in the forst. */
+        /* Traverse the prior tree(s) in the forest. */
         e->state= ST_traversing_prior_trees;
         chunk_rd->save_pos(&e->saved_pos);
         push_state(ST_initial, e->right_file_no, e->right_offset, true);

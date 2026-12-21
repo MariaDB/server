@@ -17,7 +17,7 @@
   Note that we can't have assertion on file descriptors;  The reason for
   this is that during mysql shutdown, another thread can close a file
   we are working on.  In this case we should just return read errors from
-  the file descriptior.
+  the file descriptor.
 */
 
 #include "vio_priv.h"
@@ -65,7 +65,7 @@ static void ssl_set_sys_error(int ssl_error)
     break;
   };
 
-  /* Set error status to a equivalent of the SSL error. */
+  /* Set error status to an equivalent of the SSL error. */
   if (error)
   {
 #ifdef _WIN32

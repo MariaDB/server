@@ -1436,7 +1436,7 @@ Field *Field_assoc_array::get_element_field() const
 
 
 /*
-  We willl create 3 subfields in the associative array:
+  We will create 3 subfields in the associative array:
    1. The key field
    2. The value field
    3. The value assign field
@@ -2463,7 +2463,7 @@ bool Type_handler_assoc_array::
   /*
     Disallow wrong use of associative_array:
       CREATE TABLE t1 (a ASSOCIATIVE_ARRAY);
-      CREATE FUNCTION .. RETURN ASSOCIATEIVE ARRAY ..;
+      CREATE FUNCTION .. RETURN ASSOCIATIVE ARRAY ..;
   */
   if (!(tdef= dynamic_cast<const sp_type_def_composite2*>
                            (def->get_attr_const_generic_ptr(0))))
