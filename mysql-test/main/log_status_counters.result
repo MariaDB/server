@@ -1,0 +1,72 @@
+#
+# MDEV-5194 Adding status Log_errors / Log_warnings
+#
+SET @save_log_warnings= @@global.log_warnings;
+FLUSH GLOBAL STATUS;
+SHOW GLOBAL STATUS LIKE 'Log\_%';
+Variable_name	Value
+Log_errors	0
+Log_notes	0
+Log_warnings	0
+# log_warnings=2: failed login is written to the error log and counted
+SET GLOBAL log_warnings= 2;
+connect(localhost,no_such_user,wrong,test,MASTER_PORT,MASTER_SOCKET);
+connect con1,localhost,no_such_user,wrong,;
+ERROR 28000: Access denied for user 'no_such_user'@'localhost' (using password: YES)
+connection default;
+SHOW GLOBAL STATUS LIKE 'Log\_%';
+Variable_name	Value
+Log_errors	0
+Log_notes	0
+Log_warnings	1
+# log_warnings=1: failed login is not written, so not counted
+SET GLOBAL log_warnings= 1;
+connect(localhost,no_such_user,wrong,test,MASTER_PORT,MASTER_SOCKET);
+connect con1,localhost,no_such_user,wrong,;
+ERROR 28000: Access denied for user 'no_such_user'@'localhost' (using password: YES)
+connection default;
+SHOW GLOBAL STATUS LIKE 'Log\_%';
+Variable_name	Value
+Log_errors	0
+Log_notes	0
+Log_warnings	1
+# FLUSH GLOBAL STATUS resets the counters
+FLUSH GLOBAL STATUS;
+SHOW GLOBAL STATUS LIKE 'Log\_%';
+Variable_name	Value
+Log_errors	0
+Log_notes	0
+Log_warnings	0
+SET GLOBAL log_warnings= @save_log_warnings;
+# A failing event writes an [ERROR] and [Note] lines
+SET @save_event_scheduler= @@global.event_scheduler;
+CREATE TEMPORARY TABLE before_log
+SELECT variable_name, variable_value FROM information_schema.global_status
+WHERE variable_name LIKE 'LOG\_%';
+CREATE EVENT e_mdev5194 ON SCHEDULE AT CURRENT_TIMESTAMP
+ON COMPLETION PRESERVE DISABLE ON SLAVE
+DO SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT= 'mdev5194 event failure';
+Warnings:
+Warning	1105	Event scheduler is switched off, use SET GLOBAL event_scheduler=ON to enable it.
+ALTER EVENT e_mdev5194 ENABLE;
+SET GLOBAL event_scheduler= ON;
+SET GLOBAL event_scheduler= OFF;
+FOUND 1 /\[ERROR\] Event Scheduler: \[root@localhost\]\[test.e_mdev5194\] mdev5194 event failure/ in mysqld.1.err
+FOUND 1 /\[Note\] Event Scheduler: \[root@localhost\]\[test.e_mdev5194\] At line 1/ in mysqld.1.err
+SELECT g.variable_name, g.variable_value - b.variable_value AS delta
+FROM information_schema.global_status g JOIN before_log b USING (variable_name)
+WHERE g.variable_name IN ('LOG_ERRORS','LOG_WARNINGS')
+ORDER BY 1;
+variable_name	delta
+LOG_ERRORS	1
+LOG_WARNINGS	0
+SELECT g.variable_value - b.variable_value >= 2 AS notes_counted
+FROM information_schema.global_status g JOIN before_log b USING (variable_name)
+WHERE g.variable_name='LOG_NOTES';
+notes_counted
+1
+DROP EVENT e_mdev5194;
+DROP TEMPORARY TABLE before_log;
+SET GLOBAL event_scheduler= @save_event_scheduler;
+call mtr.add_suppression("mdev5194 event failure");
+# End of 13.3 tests
