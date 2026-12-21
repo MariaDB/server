@@ -36,12 +36,18 @@ DROP TABLE t;
 #
 RESET MASTER TO 7;
 FLUSH MASTER;
+Warnings:
+Warning	1287	'FLUSH MASTER' is deprecated and will be removed in a future release. Please use 'RESET MASTER' instead
 show binary logs;
 Log_name	File_size
 master-bin.000001	#
 CREATE PROCEDURE p() FLUSH MASTER;
+Warnings:
+Warning	1287	'FLUSH MASTER' is deprecated and will be removed in a future release. Please use 'RESET MASTER' instead
 RESET MASTER TO 7;
 CALL p();
+Warnings:
+Warning	1287	'FLUSH MASTER' is deprecated and will be removed in a future release. Please use 'RESET MASTER' instead
 show binary logs;
 Log_name	File_size
 master-bin.000001	#
