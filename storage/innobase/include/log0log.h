@@ -625,9 +625,10 @@ public:
   bool archived_switch_recovery_prepare(lsn_t lsn) noexcept;
   /** Try to switch archive log files on recovery.
   @return whether the log file was switched */
-  bool archived_switch_recovery() noexcept;
-  /** Undo archived_switch_recovery() */
-  inline void archived_switch_recovery_rewind() noexcept;
+  ATTRIBUTE_COLD bool archived_switch_recovery() noexcept;
+  /** Complete archived_switch_recovery()
+  @param rewind   whether to unconditionally rewind */
+  ATTRIBUTE_COLD void archived_switch_recovery_complete(bool rewind) noexcept;
   /** Rewind the log during recovery.
   @param lsn  log sequence number to rewind to */
   ATTRIBUTE_COLD void recovery_rewind(lsn_t lsn) noexcept;

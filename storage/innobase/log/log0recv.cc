@@ -3767,13 +3767,33 @@ recv_sys_t::parse_mtr_result recv_sys_t::parse_mtr(bool if_exists)
   return recv_sys.parse<recv_buf,storing,format>(s, if_exists);
 }
 
-inline void log_t::archived_switch_recovery_rewind() noexcept
+ATTRIBUTE_COLD void log_t::archived_switch_recovery_complete(bool rewind)
+  noexcept
 {
   ut_ad(latch_have_wr());
   ut_ad(archive);
   ut_ad(log.is_opened());
-  ut_ad(resize_log.is_opened());
   ut_ad(is_mmap() == !!resize_buf);
+
+  if (!rewind && recv_sys.lsn >= first_lsn)
+  {
+    /* We are not rewinding. */
+    if (!resize_log.is_opened())
+      return;
+
+    /* We are switching to a new log file. */
+
+    if (is_mmap())
+      /* This will be done in archived_mmap_switch_recovery_complete(). */
+      return;
+
+    /* Close the old log file. */
+    log.close();
+    std::swap(log, resize_log);
+    return;
+  }
+
+  ut_ad(resize_log.is_opened());
 
   if (is_mmap())
     std::swap(buf, resize_buf);
@@ -3852,7 +3872,7 @@ bool log_t::archived_switch_recovery_prepare(lsn_t lsn) noexcept
   return true;
 }
 
-bool log_t::archived_switch_recovery() noexcept
+ATTRIBUTE_COLD bool log_t::archived_switch_recovery() noexcept
 {
   if (!archived_switch_recovery_prepare(first_lsn + capacity()))
     return false;
@@ -5118,6 +5138,7 @@ recv_scan_log(const bool last_phase, const recv_sys_t::parser *parser) noexcept
   for (ut_d(lsn_t source_offset= 0);;)
   {
     ut_ad(log_sys.latch_have_wr());
+    bool archive_switch{false};
 #ifdef UNIV_DEBUG
     const bool wrap{source_offset + recv_sys.len == log_sys.file_size};
 #endif
@@ -5135,9 +5156,10 @@ recv_scan_log(const bool last_phase, const recv_sys_t::parser *parser) noexcept
       if (source_offset + size > log_sys.file_size)
         size= static_cast<size_t>(log_sys.file_size - source_offset);
 
-      if (log_sys.archive &&
-          end_lsn >= log_sys.get_first_lsn() + log_sys.capacity() &&
-          !log_sys.archived_switch_recovery())
+      archive_switch= log_sys.archive &&
+        end_lsn >= log_sys.get_first_lsn() + log_sys.capacity();
+
+      if (archive_switch && !log_sys.archived_switch_recovery())
       {
         ut_ad(!archive_exhausted);
         archive_exhausted= true;
@@ -5196,9 +5218,8 @@ recv_scan_log(const bool last_phase, const recv_sys_t::parser *parser) noexcept
 
           if (log_sys.archive)
           {
-            if (uint16_t(~log_sys.next_checkpoint_no) &&
-                recv_sys.lsn < log_sys.get_first_lsn())
-              log_sys.archived_switch_recovery_rewind();
+            if (archive_switch && uint16_t(~log_sys.next_checkpoint_no))
+              log_sys.archived_switch_recovery_complete(false);
           }
           else
           {
@@ -5258,8 +5279,8 @@ recv_scan_log(const bool last_phase, const recv_sys_t::parser *parser) noexcept
       }
       if (r == recv_sys_t::GOT_EOF)
       {
-        if (recv_sys.lsn < log_sys.get_first_lsn())
-          log_sys.archived_switch_recovery_rewind();
+        if (archive_switch)
+          log_sys.archived_switch_recovery_complete(false);
         goto got_eof;
       }
     }
@@ -5822,7 +5843,7 @@ dberr_t recv_sys_t::find_checkpoint_archived(lsn_t first_lsn, bool silent)
       to the second file, or log_t::archived_mmap_switch_recovery_complete()
       switched both log_sys.log and log_sys.buf. */
       ut_ad(!uint16_t(~log_sys.next_checkpoint_no));
-      log_sys.archived_switch_recovery_rewind();
+      log_sys.archived_switch_recovery_complete(true);
       break;
     }
 
