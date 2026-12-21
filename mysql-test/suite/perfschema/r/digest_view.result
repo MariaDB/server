@@ -191,17 +191,17 @@ SELECT SCHEMA_NAME, DIGEST, DIGEST_TEXT, COUNT_STAR
 FROM performance_schema.events_statements_summary_by_digest
 ORDER BY DIGEST_TEXT;
 SCHEMA_NAME	DIGEST	DIGEST_TEXT	COUNT_STAR
-test	df6db78c65a57c001a51104776a51891	EXPLAIN SELECT * FROM `test` . `v1` 	1
-test	55e44d0cd9a4622e6214abb73268edb6	EXPLAIN SELECT * FROM `test` . `v1` WHERE `a` = ? 	1
-test	85ce5f9cbaec906e02cecb5ea0e77b36	EXPLAIN SELECT * FROM `test` . `v1` WHERE `b` > ? 	1
-test	65e57fa4688722f4a5e5c018d83de4fa	EXPLAIN SELECT `a` , `b` FROM `test` . `v1` 	1
-test	bfb57af4f9b959f97c59f67d986bbd02	EXPLAIN SELECT `b` , `a` FROM `test` . `v1` 	1
-test	bdf75303d043a8e53cf737b7e3f24eaf	SELECT * FROM `test` . `v1` 	1
-test	b15e44d73186bd87b4d7593c6885e515	SELECT * FROM `test` . `v1` WHERE `a` = ? 	1
-test	e87e3fda198e4263a11dc3b44d084344	SELECT * FROM `test` . `v1` WHERE `b` > ? 	1
-test	0223713cd2c39cbcf7363890d294f074	SELECT `a` , `b` FROM `test` . `v1` 	1
-test	a90a4edc360edef6919e84f8fc9ec394	SELECT `b` , `a` FROM `test` . `v1` 	1
-test	3468091e6d6ce474aded20beaec36b53	TRUNCATE TABLE `performance_schema` . `events_statements_summary_by_digest` 	1
+test	8ed17a74f2b9c9163ae1d982bd5a422d	EXPLAIN SELECT * FROM `test` . `v1` 	1
+test	648eeac056cda7af1de1a8431bf6cc25	EXPLAIN SELECT * FROM `test` . `v1` WHERE `a` = ? 	1
+test	cf7b5872ef7b7f95303087476b21df86	EXPLAIN SELECT * FROM `test` . `v1` WHERE `b` > ? 	1
+test	66363d995a01e877138b657f1c3f2f1a	EXPLAIN SELECT `a` , `b` FROM `test` . `v1` 	1
+test	8290beda7a3435a8e3d9f47e40e51cc0	EXPLAIN SELECT `b` , `a` FROM `test` . `v1` 	1
+test	28802b46a40d4ff333394e2c1adbb03b	SELECT * FROM `test` . `v1` 	1
+test	5e5bf16fd58b92db4b9ffcf48fd072a6	SELECT * FROM `test` . `v1` WHERE `a` = ? 	1
+test	d7c28ffbda910eb9f7117ddbb57c1b2c	SELECT * FROM `test` . `v1` WHERE `b` > ? 	1
+test	a17b6548a4c064a997da2b2ad5bb0ecc	SELECT `a` , `b` FROM `test` . `v1` 	1
+test	57b86e7ac190d3362680eb66f7fe83ed	SELECT `b` , `a` FROM `test` . `v1` 	1
+test	d972cde0f9bbec28c84e4dcca8ef3281	TRUNCATE TABLE `performance_schema` . `events_statements_summary_by_digest` 	1
 DROP TABLE test.v1;
 CREATE VIEW test.v1 AS SELECT * FROM test.t1;
 EXPLAIN SELECT * from test.v1;
@@ -248,19 +248,19 @@ SELECT SCHEMA_NAME, DIGEST, DIGEST_TEXT, COUNT_STAR
 FROM performance_schema.events_statements_summary_by_digest
 ORDER BY DIGEST_TEXT;
 SCHEMA_NAME	DIGEST	DIGEST_TEXT	COUNT_STAR
-test	aab3134229c1d08a41c3bff52829ff9f	CREATE VIEW `test` . `v1` AS SELECT * FROM `test` . `t1` 	1
-test	dfee31dd0e991fb2f1b8811f1eb6a354	DROP TABLE `test` . `v1` 	1
-test	df6db78c65a57c001a51104776a51891	EXPLAIN SELECT * FROM `test` . `v1` 	2
-test	55e44d0cd9a4622e6214abb73268edb6	EXPLAIN SELECT * FROM `test` . `v1` WHERE `a` = ? 	2
-test	85ce5f9cbaec906e02cecb5ea0e77b36	EXPLAIN SELECT * FROM `test` . `v1` WHERE `b` > ? 	2
-test	65e57fa4688722f4a5e5c018d83de4fa	EXPLAIN SELECT `a` , `b` FROM `test` . `v1` 	2
-test	bfb57af4f9b959f97c59f67d986bbd02	EXPLAIN SELECT `b` , `a` FROM `test` . `v1` 	2
-test	bdf75303d043a8e53cf737b7e3f24eaf	SELECT * FROM `test` . `v1` 	2
-test	b15e44d73186bd87b4d7593c6885e515	SELECT * FROM `test` . `v1` WHERE `a` = ? 	2
-test	e87e3fda198e4263a11dc3b44d084344	SELECT * FROM `test` . `v1` WHERE `b` > ? 	2
-test	f68e79f807cbf002917d0032cd0175c1	SELECT SCHEMA_NAME , `DIGEST` , `DIGEST_TEXT` , `COUNT_STAR` FROM `performance_schema` . `events_statements_summary_by_digest` ORDER BY `DIGEST_TEXT` 	1
-test	0223713cd2c39cbcf7363890d294f074	SELECT `a` , `b` FROM `test` . `v1` 	2
-test	a90a4edc360edef6919e84f8fc9ec394	SELECT `b` , `a` FROM `test` . `v1` 	2
-test	3468091e6d6ce474aded20beaec36b53	TRUNCATE TABLE `performance_schema` . `events_statements_summary_by_digest` 	1
+test	e5d19f9acab50a04a82260bfe16cda20	CREATE VIEW `test` . `v1` AS SELECT * FROM `test` . `t1` 	1
+test	c6668b1de6d32a2b8654ff50f33e4682	DROP TABLE `test` . `v1` 	1
+test	8ed17a74f2b9c9163ae1d982bd5a422d	EXPLAIN SELECT * FROM `test` . `v1` 	2
+test	648eeac056cda7af1de1a8431bf6cc25	EXPLAIN SELECT * FROM `test` . `v1` WHERE `a` = ? 	2
+test	cf7b5872ef7b7f95303087476b21df86	EXPLAIN SELECT * FROM `test` . `v1` WHERE `b` > ? 	2
+test	66363d995a01e877138b657f1c3f2f1a	EXPLAIN SELECT `a` , `b` FROM `test` . `v1` 	2
+test	8290beda7a3435a8e3d9f47e40e51cc0	EXPLAIN SELECT `b` , `a` FROM `test` . `v1` 	2
+test	28802b46a40d4ff333394e2c1adbb03b	SELECT * FROM `test` . `v1` 	2
+test	5e5bf16fd58b92db4b9ffcf48fd072a6	SELECT * FROM `test` . `v1` WHERE `a` = ? 	2
+test	d7c28ffbda910eb9f7117ddbb57c1b2c	SELECT * FROM `test` . `v1` WHERE `b` > ? 	2
+test	5710987669f621e4fd222028391d3262	SELECT SCHEMA_NAME , `DIGEST` , `DIGEST_TEXT` , `COUNT_STAR` FROM `performance_schema` . `events_statements_summary_by_digest` ORDER BY `DIGEST_TEXT` 	1
+test	a17b6548a4c064a997da2b2ad5bb0ecc	SELECT `a` , `b` FROM `test` . `v1` 	2
+test	57b86e7ac190d3362680eb66f7fe83ed	SELECT `b` , `a` FROM `test` . `v1` 	2
+test	d972cde0f9bbec28c84e4dcca8ef3281	TRUNCATE TABLE `performance_schema` . `events_statements_summary_by_digest` 	1
 DROP VIEW test.v1;
 DROP TABLE test.t1;

@@ -41,6 +41,7 @@
 #include "sql_class.h"                // enum enum_column_usage
 #include "select_handler.h"
 #include "rpl_master_info_file.h"     // Master_info_file
+#include "event_parse_data.h"         // Event_parse_data::enum_status
 
 /* Used for flags of nesting constructs */
 #define SELECT_NESTING_MAP_SIZE 64
@@ -1821,8 +1822,8 @@ public:
 struct st_trg_chistics: public st_trg_execution_order
 {
   enum trg_action_time_type action_time;
-  trg_event_set events;
-
+  trg_all_events_set events;
+  enum Event_parse_data::enum_status status;
   const char *ordering_clause_begin;
   const char *ordering_clause_end;
 

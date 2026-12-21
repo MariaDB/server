@@ -528,6 +528,8 @@ char **copy_arguments(int argc, char **argv)
 
 char **		copy_arguments_ptr= 0;
 
+static bool bootstrap_or_noacl;
+
 int init_embedded_server(int argc, char **argv, char **groups)
 {
   /*
@@ -664,6 +666,10 @@ int init_embedded_server(int argc, char **argv, char **groups)
     mysql_server_end();
     return 1;
   }
+
+  bootstrap_or_noacl= (opt_bootstrap || opt_noacl);
+  run_after_startup_triggers(bootstrap_or_noacl);
+
   mysql_embedded_init= 1;
   return 0;
 }
@@ -672,6 +678,9 @@ void end_embedded_server()
 {
   if (mysql_embedded_init)
   {
+    /* Shutdown requested */
+    run_before_shutdown_triggers(bootstrap_or_noacl);
+
     my_free(copy_arguments_ptr);
     copy_arguments_ptr=0;
     clean_up(0);
