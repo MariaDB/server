@@ -1045,6 +1045,7 @@ static COMMANDS commands[] = {
   { "MAX", 0, 0, 0, ""},
   { "MBRCONTAINS", 0, 0, 0, ""},
   { "MBRCOVEREDBY", 0, 0, 0, ""},
+  { "MBRCOVERS", 0, 0, 0, ""},
   { "MBRDISJOINT", 0, 0, 0, ""},
   { "MBREQUAL", 0, 0, 0, ""},
   { "MBRINTERSECTS", 0, 0, 0, ""},

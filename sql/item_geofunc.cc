@@ -1133,6 +1133,7 @@ Item_func_spatial_rel::get_mm_leaf(RANGE_OPT_PARAM *param,
     tree->max_flag= NO_MAX_RANGE;
     break;
   case SP_CONTAINS_FUNC:
+  case SP_COVERS_FUNC:
     tree->min_flag= GEOM_FLAG | HA_READ_MBR_WITHIN;// NEAR_MIN;//512;
     tree->max_flag= NO_MAX_RANGE;
     break;
@@ -1155,6 +1156,8 @@ LEX_CSTRING Item_func_spatial_mbr_rel::func_name_cstring() const
       return { STRING_WITH_LEN("mbrcontains") };
     case SP_COVEREDBY_FUNC:
       return { STRING_WITH_LEN("mbrcoveredby") };
+    case SP_COVERS_FUNC:
+      return { STRING_WITH_LEN("mbrcovers") };
     case SP_WITHIN_FUNC:
       return { STRING_WITH_LEN("mbrwithin") } ;
     case SP_EQUALS_FUNC:
@@ -1204,6 +1207,8 @@ bool Item_func_spatial_mbr_rel::val_bool()
       return mbr1.contains(&mbr2);
     case SP_COVEREDBY_FUNC:
       return mbr1.coveredby(&mbr2);
+    case SP_COVERS_FUNC:
+      return mbr2.coveredby(&mbr1);
     case SP_WITHIN_FUNC:
       return mbr1.within(&mbr2);
     case SP_EQUALS_FUNC:
@@ -3633,6 +3638,23 @@ protected:
   ~Create_func_mbr_coveredby() override = default;
 };
 
+
+class Create_func_mbr_covers : public Create_func_arg2
+{
+public:
+  Item *create_2_arg(THD *thd, Item *arg1, Item *arg2) override
+  {
+    return new (thd->mem_root) Item_func_spatial_mbr_rel(thd, arg1, arg2,
+      Item_func::SP_COVERS_FUNC);
+  }
+
+  static Create_func_mbr_covers s_singleton;
+
+protected:
+  Create_func_mbr_covers() = default;
+  ~Create_func_mbr_covers() override = default;
+};
+
 class Create_func_coveredby : public Create_func_arg2
 {
 public:
@@ -4778,6 +4800,7 @@ Create_func_issimple Create_func_issimple::s_singleton;
 Create_func_simplify Create_func_simplify::s_singleton;
 Create_func_mbr_contains Create_func_mbr_contains::s_singleton;
 Create_func_mbr_coveredby Create_func_mbr_coveredby::s_singleton;
+Create_func_mbr_covers Create_func_mbr_covers::s_singleton;
 Create_func_mbr_disjoint Create_func_mbr_disjoint::s_singleton;
 Create_func_mbr_equals Create_func_mbr_equals::s_singleton;
 Create_func_mbr_intersects Create_func_mbr_intersects::s_singleton;
@@ -4854,6 +4877,7 @@ static Native_func_registry func_array_geom[] =
   { { STRING_WITH_LEN("LINESTRINGFROMWKB") }, GEOM_BUILDER(Create_func_geometry_from_wkb)},
   { { STRING_WITH_LEN("MBRCONTAINS") }, GEOM_BUILDER(Create_func_mbr_contains)},
   { { STRING_WITH_LEN("MBRCOVEREDBY") }, GEOM_BUILDER(Create_func_mbr_coveredby)},
+  { { STRING_WITH_LEN("MBRCOVERS") }, GEOM_BUILDER(Create_func_mbr_covers)},
   { { STRING_WITH_LEN("MBRDISJOINT") }, GEOM_BUILDER(Create_func_mbr_disjoint)},
   { { STRING_WITH_LEN("MBREQUAL") }, GEOM_BUILDER(Create_func_mbr_equals)},
   { { STRING_WITH_LEN("MBREQUALS") }, GEOM_BUILDER(Create_func_mbr_equals)},

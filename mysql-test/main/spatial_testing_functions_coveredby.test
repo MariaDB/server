@@ -964,3 +964,70 @@ SELECT MBRCOVEREDBY(
   ST_GEOMFROMTEXT('POINT(0 0)', 4326),
   ST_GEOMFROMTEXT('POINT(0 0)', 4326)
 ) c;
+
+--echo #
+--echo # MDEV-44592 Implement MBRCovers()
+--echo #
+
+--echo # MBRCovers(a, b) is MBRCoveredBy(b, a)
+CREATE TABLE t1 (id INT, a GEOMETRY, b GEOMETRY);
+INSERT INTO t1 VALUES
+  (1, ST_GeomFromText('POLYGON((0 0,0 2,2 2,2 0,0 0))'), ST_GeomFromText('POINT(1 1)')),
+  (2, ST_GeomFromText('POLYGON((0 0,0 2,2 2,2 0,0 0))'), ST_GeomFromText('POINT(2 2)')),
+  (3, ST_GeomFromText('POLYGON((0 0,0 2,2 2,2 0,0 0))'), ST_GeomFromText('POINT(3 3)')),
+  (4, ST_GeomFromText('POLYGON((0 0,0 2,2 2,2 0,0 0))'), ST_GeomFromText('LINESTRING(0 0,0 2)')),
+  (5, ST_GeomFromText('POLYGON((0 0,0 2,2 2,2 0,0 0))'), ST_GeomFromText('POLYGON((0 0,0 2,2 2,2 0,0 0))')),
+  (6, ST_GeomFromText('POLYGON((0 0,0 2,2 2,2 0,0 0))'), ST_GeomFromText('POLYGON((1 1,1 3,3 3,3 1,1 1))')),
+  (7, ST_GeomFromText('POINT(1 1)'), ST_GeomFromText('POLYGON((0 0,0 2,2 2,2 0,0 0))')),
+  (8, ST_GeomFromText('POINT(1 1)'), ST_GeomFromText('POINT(1 1)')),
+  (9, ST_GeomFromText('LINESTRING(0 0,0 2)'), ST_GeomFromText('POINT(0 1)')),
+  (10, ST_GeomFromText('LINESTRING(0 0,0 2)'), ST_GeomFromText('POINT(1 1)')),
+  (11, ST_GeomFromText('MULTIPOINT(0 0,2 2)'), ST_GeomFromText('LINESTRING(1 0,1 2)')),
+  (12, NULL, ST_GeomFromText('POINT(1 1)')),
+  (13, ST_GeomFromText('POINT(1 1)'), NULL);
+SELECT id, MBRCovers(a, b) AS covers, MBRCoveredBy(b, a) AS coveredby,
+       MBRCovers(b, a) AS rev
+FROM t1 ORDER BY id;
+SELECT COUNT(*) FROM t1 WHERE NOT (MBRCovers(a, b) <=> MBRCoveredBy(b, a));
+DROP TABLE t1;
+
+--echo # Invalid geometry gives NULL
+SELECT MBRCovers(0x41, POINT(0,0)) IS NULL AS a1, MBRCovers(POINT(0,0), 0x41) IS NULL AS a2;
+
+--echo # Wrong argument count and different SRIDs
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+SELECT MBRCovers(POINT(0,0));
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+SELECT MBRCovers(POINT(0,0), POINT(0,0), POINT(0,0));
+--error ER_GIS_DIFFERENT_SRIDS
+SELECT MBRCovers(ST_GeomFromText('POINT(0 0)', 4326), ST_GeomFromText('POINT(0 0)', 0));
+
+--echo # The function name survives a view
+CREATE VIEW v1 AS SELECT MBRCovers(POINT(0,0), POINT(0,0)) AS c;
+SHOW CREATE VIEW v1;
+SELECT * FROM v1;
+DROP VIEW v1;
+
+--echo # SPATIAL index, the column in either argument
+CREATE TABLE t1 (g GEOMETRY NOT NULL, SPATIAL INDEX(g));
+INSERT INTO t1 VALUES
+  (ST_GeomFromText('POINT(0 0)')),
+  (ST_GeomFromText('POINT(5 5)')),
+  (ST_GeomFromText('LINESTRING(1 -1,1 1)')),
+  (ST_GeomFromText('POLYGON((-1 -1,1 -1,1 1,-1 1,-1 -1))')),
+  (ST_GeomFromText('POLYGON((-2 -2,2 -2,2 2,-2 2,-2 -2))'));
+EXPLAIN SELECT ST_AsText(g) FROM t1 FORCE INDEX(g) WHERE MBRCovers(g,
+  ST_GeomFromText('POLYGON((-1 -1,1 -1,1 1,-1 1,-1 -1))'));
+EXPLAIN SELECT ST_AsText(g) FROM t1 FORCE INDEX(g) WHERE MBRCovers(
+  ST_GeomFromText('POLYGON((-1 -1,1 -1,1 1,-1 1,-1 -1))'), g);
+SELECT ST_AsText(g) FROM t1 FORCE INDEX(g) WHERE MBRCovers(g,
+  ST_GeomFromText('POLYGON((-1 -1,1 -1,1 1,-1 1,-1 -1))')) ORDER BY 1;
+SELECT ST_AsText(g) FROM t1 IGNORE INDEX(g) WHERE MBRCovers(g,
+  ST_GeomFromText('POLYGON((-1 -1,1 -1,1 1,-1 1,-1 -1))')) ORDER BY 1;
+SELECT ST_AsText(g) FROM t1 FORCE INDEX(g) WHERE MBRCovers(
+  ST_GeomFromText('POLYGON((-1 -1,1 -1,1 1,-1 1,-1 -1))'), g) ORDER BY 1;
+SELECT ST_AsText(g) FROM t1 IGNORE INDEX(g) WHERE MBRCovers(
+  ST_GeomFromText('POLYGON((-1 -1,1 -1,1 1,-1 1,-1 -1))'), g) ORDER BY 1;
+DROP TABLE t1;
+
+--echo # End of 13.3 tests
