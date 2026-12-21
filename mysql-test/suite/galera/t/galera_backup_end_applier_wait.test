@@ -1,0 +1,63 @@
+#
+# BACKUP STAGE END resumes the provider, then releases the backup lock.
+# An applied TOI that requests a conflicting backup lock between the two
+# must wait for the release. It must not kill the holder.
+#
+# BACKUP STAGE END is held at its sync point after the resume. The test
+# prints a line that starts with "BUG:" if the holder is killed or ends
+# before the applier waits.
+#
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_debug_sync.inc
+
+--echo #
+--echo # MDEV-42510 Galera: mariabackup and SST copy corrupt Aria tables
+--echo #
+
+--connection node_1
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+--let $holder_id= `SELECT CONNECTION_ID()`
+--connect (node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_sync_wait= 0;
+
+--connection node_1
+BACKUP STAGE START;
+BACKUP STAGE FLUSH;
+BACKUP STAGE BLOCK_DDL;
+BACKUP STAGE BLOCK_COMMIT;
+SET DEBUG_SYNC= 'wsrep_backup_stage_after_resume_and_resync SIGNAL resumed WAIT_FOR go';
+--send BACKUP STAGE END
+
+--connection node_1a
+SET DEBUG_SYNC= 'now WAIT_FOR resumed';
+
+--connection node_2
+ALTER TABLE t1 COMMENT 'end';
+
+--connection node_1a
+--let $applier_waits= EXISTS (SELECT * FROM INFORMATION_SCHEMA.PROCESSLIST WHERE USER = 'system user' AND STATE = 'Waiting for backup lock' AND INFO LIKE 'ALTER TABLE t1%')
+--let $holder_held= EXISTS (SELECT * FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = $holder_id AND COMMAND = 'Query' AND STATE = 'debug sync point: wsrep_backup_stage_after_resume_and_resync')
+--let $wait_condition= SELECT ($applier_waits) OR NOT ($holder_held)
+--source include/wait_condition.inc
+if (`SELECT ($applier_waits) AND ($holder_held)`)
+{
+  --echo The applier waits for the backup lock of BACKUP STAGE END
+}
+if (`SELECT NOT (($applier_waits) AND ($holder_held))`)
+{
+  --echo BUG: BACKUP STAGE END was killed or ended before the applier waits
+}
+SET DEBUG_SYNC= 'now SIGNAL go';
+
+--connection node_1
+--reap
+--let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't1' AND TABLE_COMMENT = 'end'
+--source include/wait_condition.inc
+SELECT TABLE_COMMENT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't1';
+
+--disconnect node_1a
+SET DEBUG_SYNC= 'RESET';
+DROP TABLE t1;
+
+--echo # End of 10.11 tests

@@ -1,0 +1,42 @@
+connection node_2;
+connection node_1;
+#
+# MDEV-42510 Galera: mariabackup and SST copy corrupt Aria tables
+#
+connection node_1;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1);
+SET SESSION wsrep_sync_wait= 0;
+BACKUP STAGE START;
+BACKUP STAGE FLUSH;
+connect  node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_sync_wait= 0;
+SET DEBUG_SYNC= 'wsrep_create_table_as_select SIGNAL ctas_locked WAIT_FOR ctas_go';
+CREATE TABLE t2 ENGINE=InnoDB SELECT * FROM t1;
+connect  node_1b, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_sync_wait= 0;
+SET DEBUG_SYNC= 'now WAIT_FOR ctas_locked';
+connection node_1;
+BACKUP STAGE BLOCK_DDL;
+connection node_1b;
+SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_state_comment';
+VARIABLE_VALUE
+Donor/Desynced
+SET DEBUG_SYNC= 'now SIGNAL ctas_go';
+BLOCK_DDL waits for the CTAS, and the CTAS waits for certification
+connection node_1;
+BLOCK_DDL errno: 1317
+connection node_1a;
+connection node_1;
+BACKUP STAGE BLOCK_DDL;
+BACKUP STAGE END;
+connection node_2;
+SELECT * FROM t2;
+a
+1
+disconnect node_1a;
+disconnect node_1b;
+connection node_1;
+SET DEBUG_SYNC= 'RESET';
+DROP TABLE t1, t2;
+# End of 10.11 tests

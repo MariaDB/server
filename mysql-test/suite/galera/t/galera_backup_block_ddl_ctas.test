@@ -1,0 +1,77 @@
+#
+# BACKUP STAGE BLOCK_DDL pauses the provider, then waits for running DDL.
+# CREATE TABLE ... SELECT is not TOI. It keeps its DDL lock while its
+# commit waits for certification. Check if BLOCK_DDL and a CTAS that
+# took its DDL lock before the pause wait for each other.
+#
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_debug_sync.inc
+
+--echo #
+--echo # MDEV-42510 Galera: mariabackup and SST copy corrupt Aria tables
+--echo #
+
+--connection node_1
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1);
+SET SESSION wsrep_sync_wait= 0;
+--let $holder_id= `SELECT CONNECTION_ID()`
+# BACKUP STAGE START waits for running DDL, so the CTAS starts after it.
+BACKUP STAGE START;
+BACKUP STAGE FLUSH;
+
+--connect (node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_sync_wait= 0;
+--let $ctas_id= `SELECT CONNECTION_ID()`
+SET DEBUG_SYNC= 'wsrep_create_table_as_select SIGNAL ctas_locked WAIT_FOR ctas_go';
+--send CREATE TABLE t2 ENGINE=InnoDB SELECT * FROM t1
+
+--connect (node_1b, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_sync_wait= 0;
+SET DEBUG_SYNC= 'now WAIT_FOR ctas_locked';
+
+--connection node_1
+--send BACKUP STAGE BLOCK_DDL
+
+--connection node_1b
+# BLOCK_DDL paused, and waits for the DDL lock of the CTAS.
+--let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = $holder_id AND STATE = 'Waiting for backup lock'
+--source include/wait_condition.inc
+SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_state_comment';
+
+SET DEBUG_SYNC= 'now SIGNAL ctas_go';
+--let $wait_condition= SELECT COUNT(*) > 0 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE (ID = $ctas_id AND STATE = 'Waiting for certification') OR (ID = $holder_id AND STATE <> 'Waiting for backup lock')
+--source include/wait_condition.inc
+--disable_query_log
+if (`SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = $holder_id AND STATE = 'Waiting for backup lock'`)
+{
+  --echo BLOCK_DDL waits for the CTAS, and the CTAS waits for certification
+  --eval KILL QUERY $holder_id
+}
+--enable_query_log
+
+--connection node_1
+--error 0, ER_QUERY_INTERRUPTED
+--reap
+--echo BLOCK_DDL errno: $mysql_errno
+
+--connection node_1a
+--reap
+
+--connection node_1
+BACKUP STAGE BLOCK_DDL;
+BACKUP STAGE END;
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't2'
+--source include/wait_condition.inc
+SELECT * FROM t2;
+
+--disconnect node_1a
+--disconnect node_1b
+--connection node_1
+SET DEBUG_SYNC= 'RESET';
+DROP TABLE t1, t2;
+
+--echo # End of 10.11 tests

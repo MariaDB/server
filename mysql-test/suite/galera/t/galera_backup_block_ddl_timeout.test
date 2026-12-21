@@ -1,0 +1,51 @@
+#
+# BACKUP STAGE BLOCK_DDL pauses and desyncs the node, then waits for
+# running DDL. If this wait fails, BLOCK_DDL must resume the provider.
+# Else the node stays paused, and the next BLOCK_DDL fails an assertion
+# in a debug build.
+#
+# An ALTER TABLE in a session with wsrep_on=OFF holds its DDL lock at a
+# sync point, so the wait fails with ER_LOCK_WAIT_TIMEOUT.
+#
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_debug_sync.inc
+
+--echo #
+--echo # MDEV-42510 Galera: mariabackup and SST copy corrupt Aria tables
+--echo #
+
+--connection node_1
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+SET SESSION wsrep_sync_wait= 0;
+# BACKUP STAGE START waits for running DDL, so the DDL starts after it.
+BACKUP STAGE START;
+BACKUP STAGE FLUSH;
+
+--connect (node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_on= OFF;
+SET DEBUG_SYNC= 'alter_opened_table SIGNAL ddl_held WAIT_FOR ddl_go';
+--send ALTER TABLE t1 COMMENT 'local'
+
+--connection node_1
+SET DEBUG_SYNC= 'now WAIT_FOR ddl_held';
+SET SESSION lock_wait_timeout= 1;
+--error ER_LOCK_WAIT_TIMEOUT
+BACKUP STAGE BLOCK_DDL;
+SET SESSION lock_wait_timeout= DEFAULT;
+--let $wait_condition= SELECT VARIABLE_VALUE = 'Synced' FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_state_comment'
+--source include/wait_condition.inc
+SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_state_comment';
+
+SET DEBUG_SYNC= 'now SIGNAL ddl_go';
+--connection node_1a
+--reap
+--disconnect node_1a
+
+--connection node_1
+BACKUP STAGE BLOCK_DDL;
+BACKUP STAGE END;
+SET DEBUG_SYNC= 'RESET';
+DROP TABLE t1;
+
+--echo # End of 10.11 tests
