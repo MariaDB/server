@@ -1,0 +1,18 @@
+# MDEV-43871: Test minimal correctness of `@@silent_startup` itself
+
+--echo # GLOBAL scope
+# Expect different from default (OFF) as configured by `.opt`
+SELECT @@GLOBAL.silent_startup;
+SELECT @@silent_startup;
+
+--echo # Not SESSION scope
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SELECT @@SESSION.silent_startup;
+
+--echo # Read-only
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET @@silent_startup= OFF;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET @@GLOBAL.silent_startup= OFF;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET @@SESSION.silent_startup= OFF;

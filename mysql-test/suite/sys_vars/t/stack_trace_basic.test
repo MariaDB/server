@@ -1,0 +1,23 @@
+# MDEV-43871: Test minimal correctness of `@@stack_trace` itself
+
+if (!`SELECT COUNT(*) FROM information_schema.system_variables WHERE variable_name = 'stack_trace'`)
+{
+  --skip Needs a build with stack trace support
+}
+
+--echo # GLOBAL scope
+# Expect OFF, as set by `.opt` (the default depends on the build)
+SELECT @@GLOBAL.stack_trace;
+SELECT @@stack_trace;
+
+--echo # Not SESSION scope
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SELECT @@SESSION.stack_trace;
+
+--echo # Read-only
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET @@stack_trace= OFF;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET @@GLOBAL.stack_trace= OFF;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET @@SESSION.stack_trace= OFF;

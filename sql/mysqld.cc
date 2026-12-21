@@ -384,7 +384,7 @@ my_bool opt_validate_config= 0;
 my_bool validate_config_has_warnings= 0;
 my_bool debug_assert_on_not_freed_memory= 0;
 my_bool disable_log_notes, opt_support_flashback= 0;
-my_bool opt_silent_startup= 0;
+READ_ONLY_SYSVAR my_bool opt_silent_startup= 0;
 static my_bool opt_abort;
 #ifndef EMBEDDED_LIBRARY
 static my_bool opt_version;
@@ -515,7 +515,8 @@ my_bool opt_myisam_use_mmap= 0;
 #if defined(ENABLED_DEBUG_SYNC)
 MYSQL_PLUGIN_IMPORT uint    opt_debug_sync_timeout= 0;
 #endif /* defined(ENABLED_DEBUG_SYNC) */
-my_bool opt_old_style_user_limits= 0, trust_function_creators= 0;
+READ_ONLY_SYSVAR my_bool opt_old_style_user_limits= 0;
+my_bool trust_function_creators= 0;
 ulong opt_replicate_events_marked_for_skip;
 
 /*
@@ -915,7 +916,7 @@ bool metadata_lock_info_plugin_loaded= 0;
 
 /* Static variables */
 
-my_bool opt_stack_trace;
+READ_ONLY_SYSVAR my_bool opt_stack_trace;
 my_bool opt_expect_abort= 0, opt_bootstrap= 0;
 static my_bool opt_myisam_log;
 static int cleanup_done;
@@ -7200,17 +7201,6 @@ struct my_option my_long_options[]=
    &opt_debug_sync_timeout, 0,
    0, GET_UINT, OPT_ARG, 0, 0, UINT_MAX, 0, 0, 0},
 #endif /* defined(ENABLED_DEBUG_SYNC) */
-#ifdef HAVE_STACKTRACE
-  {"stack-trace", 0, "Print a symbolic stack trace on failure",
-  &opt_stack_trace, &opt_stack_trace, 0, GET_BOOL, NO_ARG,
-#if defined(MY_ADDR_RESOLVE_FORK) && \
-  (defined(__SANITIZE_ADDRESS__) || __has_feature(memory_sanitizer))
-  0
-#else
-  1
-#endif
-  , 0, 0, 0, 0, 0},
-#endif /* HAVE_STACKTRACE */
   {"enforce-storage-engine", 0, "Force the use of a storage engine for new tables",
    &enforced_storage_engine, 0, 0, GET_STR, REQUIRED_ARG,
    0, 0, 0, 0, 0, 0 },
@@ -7299,11 +7289,6 @@ struct my_option my_long_options[]=
    REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
   {"memlock", 0, "Lock mariadbd process in memory", &locked_in_memory,
    &locked_in_memory, 0, GET_BOOL, NO_ARG, 0, 0, 0, 0, 0, 0},
-  {"old-style-user-limits", 0,
-   "Enable old-style user limits (before 5.0.3, user resources were counted "
-   "per each user+host vs. per account)",
-   &opt_old_style_user_limits, &opt_old_style_user_limits,
-   0, GET_BOOL, NO_ARG, 0, 0, 0, 0, 0, 0},
   {"port-open-timeout", 0,
    "Maximum time in seconds to wait for the port to become free. "
    "(Default: No wait)", &mysqld_port_timeout, &mysqld_port_timeout, 0,
@@ -7360,10 +7345,6 @@ struct my_option my_long_options[]=
    "Don't allow new user creation by the user who has no write privileges to the mysql.user table",
    &opt_safe_user_create, &opt_safe_user_create, 0, GET_BOOL,
    NO_ARG, 0, 0, 0, 0, 0, 0},
-  {"silent-startup", OPT_SILENT, "Don't print [Note] or failed plugin_loads "
-   "to the error log during startup",
-   &opt_silent_startup, &opt_silent_startup, 0,
-   GET_BOOL, NO_ARG, 0, 0, 0, 0, 0, 0},
   {"skip-host-cache", OPT_SKIP_HOST_CACHE, "Don't cache host names", 0, 0, 0,
    GET_NO_ARG, NO_ARG, 0, 0, 0, 0, 0, 0},
   {"skip-slave-start", 0,

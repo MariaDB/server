@@ -1,0 +1,17 @@
+# GLOBAL scope
+SELECT @@GLOBAL.stack_trace;
+@@GLOBAL.stack_trace
+0
+SELECT @@stack_trace;
+@@stack_trace
+0
+# Not SESSION scope
+SELECT @@SESSION.stack_trace;
+ERROR HY000: Variable 'stack_trace' is a GLOBAL variable
+# Read-only
+SET @@stack_trace= OFF;
+ERROR HY000: Variable 'stack_trace' is a read only variable
+SET @@GLOBAL.stack_trace= OFF;
+ERROR HY000: Variable 'stack_trace' is a read only variable
+SET @@SESSION.stack_trace= OFF;
+ERROR HY000: Variable 'stack_trace' is a read only variable
