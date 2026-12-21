@@ -22,10 +22,12 @@
   uses discovery via frm shipping.
 */
 
+#define MYSQL_SERVER 1
 #include <my_global.h>
 #include <mysql_version.h>
 #include <handler.h>
 #include <table.h>
+#include <sql_class.h>
 
 static MYSQL_THDVAR_STR(statement, PLUGIN_VAR_MEMALLOC,
   "The table name and the SQL statement to discover the next table",
@@ -167,6 +169,115 @@ static int init(void *p)
 struct st_mysql_storage_engine descriptor =
 { MYSQL_HANDLERTON_INTERFACE_VERSION };
 
+/*
+  test_sql_lazy_discovery: a table follows test_sql_lazy_discovery_statement.
+  While the session's value differs from the one the table was opened with, its
+  scan fails, and an SQL statement that failed on its definition is restarted.
+*/
+namespace lazy
+{
+
+static MYSQL_THDVAR_STR(statement, PLUGIN_VAR_MEMALLOC,
+  "The table name and the SQL statement to discover the next table",
+  NULL, NULL, 0);
+
+static struct st_mysql_sys_var *sysvars[] = {
+  MYSQL_SYSVAR(statement),
+  NULL
+};
+
+class Share: public TSD_share
+{
+public:
+  char *statement;
+  std::atomic<bool> stale{false};
+  Share(const char *sql)
+    : statement(my_strdup(PSI_NOT_INSTRUMENTED, safe_str(sql), MYF(MY_FAE)))
+  { }
+  ~Share() override { my_free(statement); }
+};
+
+class ha_test_lazy_discovery: public ha_tsd
+{
+  Share *lazy_share;
+  bool statement_changed()
+  {
+    return strcmp(lazy_share->statement,
+                  safe_str(THDVAR(ha_thd(), statement))) != 0;
+  }
+
+public:
+  ha_test_lazy_discovery(handlerton *hton, TABLE_SHARE *table_arg)
+    : ha_tsd(hton, table_arg) { }
+
+  int open(const char *name, int mode, uint test_if_locked) override
+  {
+    const char *sql= THDVAR(ha_thd(), statement);
+    lock_shared_ha_data();
+    /* ha_tsd::open() takes the share it finds */
+    if (!(lazy_share= static_cast<Share*>(get_ha_share_ptr())))
+      set_ha_share_ptr(lazy_share= new Share(sql));
+    unlock_shared_ha_data();
+    return ha_tsd::open(name, mode, test_if_locked);
+  }
+
+  int rnd_init(bool scan) override
+  { return statement_changed() ? HA_ERR_TABLE_DEF_CHANGED : 0; }
+
+  int discover_check_version() override
+  { return lazy_share->stale ? HA_ERR_TABLE_DEF_CHANGED : 0; }
+
+  int reset() override
+  {
+    THD *thd= ha_thd();
+    uint err= thd->is_error() ? thd->get_stmt_da()->sql_errno() : 0;
+
+    if ((err == ER_BAD_FIELD_ERROR || err == ER_TABLE_DEF_CHANGED ||
+         err == ER_VIEW_INVALID) && statement_changed() &&
+        !lazy_share->stale.exchange(true))
+      thd_request_statement_restart(thd, 1);
+    return 0;
+  }
+};
+
+static handler *create_handler(handlerton *hton, TABLE_SHARE *table,
+                               MEM_ROOT *mem_root)
+{
+  return new (mem_root) ha_test_lazy_discovery(hton, table);
+}
+
+static int discover_table(handlerton *hton, THD* thd, TABLE_SHARE *share)
+{
+  const char *sql= THDVAR(thd, statement);
+
+  if (!sql ||
+      strncmp(sql, share->table_name.str, share->table_name.length) ||
+      sql[share->table_name.length] != ':')
+    return HA_ERR_NO_SUCH_TABLE;
+
+  sql+= share->table_name.length + 1;
+  return share->init_from_sql_statement_string(thd, true, sql, strlen(sql));
+}
+
+static int drop_table(handlerton *hton, const char *path)
+{
+  const char *name= strrchr(path, FN_LIBCHAR)+1;
+  const char *sql= THDVAR(current_thd, statement);
+  return !sql || strncmp(sql, name, strlen(name)) || sql[strlen(name)] != ':'
+    ? ENOENT : 0;
+}
+
+static int init(void *p)
+{
+  handlerton *hton = (handlerton *)p;
+  hton->create = create_handler;
+  hton->discover_table = discover_table;
+  hton->drop_table= drop_table;
+  return 0;
+}
+
+} // namespace lazy
+
 maria_declare_plugin(test_sql_discovery)
 {
   MYSQL_STORAGE_ENGINE_PLUGIN,
@@ -180,6 +291,21 @@ maria_declare_plugin(test_sql_discovery)
   0x0001,
   NULL,
   sysvars,
+  "0.1",
+  MariaDB_PLUGIN_MATURITY_EXPERIMENTAL
+},
+{
+  MYSQL_STORAGE_ENGINE_PLUGIN,
+  &descriptor,
+  "TEST_SQL_LAZY_DISCOVERY",
+  "Nikita Malyavin",
+  "Engine to test statement restart after a table definition change",
+  PLUGIN_LICENSE_GPL,
+  lazy::init,
+  NULL,
+  0x0001,
+  NULL,
+  lazy::sysvars,
   "0.1",
   MariaDB_PLUGIN_MATURITY_EXPERIMENTAL
 }

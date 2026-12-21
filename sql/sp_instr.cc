@@ -445,6 +445,8 @@ sp_lex_keeper::reset_lex_and_exec_core(THD *thd, uint *nextp,
       thd->get_stmt_da()->set_overwrite_status(false);
     }
     close_thread_tables(thd);
+
+    thd->backoff_requested&= thd->in_sub_stmt_ps_unsafe();
     thd_proc_info(thd, 0);
 
     /*
