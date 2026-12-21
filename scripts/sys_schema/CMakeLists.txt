@@ -157,6 +157,7 @@ ${CMAKE_CURRENT_SOURCE_DIR}/procedures/ps_setup_show_enabled_instruments.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/procedures/ps_truncate_all_tables.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/procedures/statement_performance_analyzer.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/procedures/table_exists.sql
+${CMAKE_CURRENT_SOURCE_DIR}/procedures/vector_tune.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/after_setup.sql
 )
 ELSE()

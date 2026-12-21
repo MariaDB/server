@@ -1,0 +1,28 @@
+include/master-slave.inc
+[connection master]
+CREATE DATABASE vt_work;
+CREATE TABLE t1 (v VECTOR(2) NOT NULL) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (VEC_FromText('[1,0]')), (VEC_FromText('[0,1]'));
+SET SESSION binlog_format=STATEMENT;
+CALL sys.vector_tune('test','t1','v','cosine',NULL,NULL,NULL,100,'[4]','[1]',2,'vt_work');
+ERROR 45000: vector_tune requires ROW or MIXED format when binary logging is active
+SET SESSION binlog_format=MIXED;
+CALL sys.vector_tune('test','t1','v','cosine',NULL,NULL,NULL,100,'[4]','[1]',2,'vt_work');
+M	ef_search	recall	built_time	qps
+4	1	1	BUILD_TIME	QPS
+SET SESSION binlog_format=ROW;
+CALL sys.vector_tune('test','t1','v','cosine',NULL,NULL,NULL,100,'[4]','[1]',2,'vt_work');
+M	ef_search	recall	built_time	qps
+4	1	1	BUILD_TIME	QPS
+connection slave;
+SELECT COUNT(*) AS source_rows FROM t1;
+source_rows
+2
+SELECT COUNT(*) AS residual_tables FROM information_schema.tables
+WHERE table_schema='vt_work';
+residual_tables
+0
+connection master;
+DROP TABLE t1;
+DROP DATABASE vt_work;
+include/rpl_end.inc
