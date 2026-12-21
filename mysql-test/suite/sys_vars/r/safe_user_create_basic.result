@@ -1,0 +1,17 @@
+# GLOBAL scope
+SELECT @@GLOBAL.safe_user_create;
+@@GLOBAL.safe_user_create
+1
+SELECT @@safe_user_create;
+@@safe_user_create
+1
+# Not SESSION scope
+SELECT @@SESSION.safe_user_create;
+ERROR HY000: Variable 'safe_user_create' is a GLOBAL variable
+# Read-only
+SET @@safe_user_create= OFF;
+ERROR HY000: Variable 'safe_user_create' is a read only variable
+SET @@GLOBAL.safe_user_create= OFF;
+ERROR HY000: Variable 'safe_user_create' is a read only variable
+SET @@SESSION.safe_user_create= OFF;
+ERROR HY000: Variable 'safe_user_create' is a read only variable
