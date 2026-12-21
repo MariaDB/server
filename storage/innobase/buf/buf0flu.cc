@@ -1906,6 +1906,9 @@ inline lsn_t log_t::write_checkpoint(lsn_t checkpoint, lsn_t end_lsn) noexcept
   lsn_t resizing{resize_lsn.load(std::memory_order_relaxed)};
   byte *c= checkpoint_buf;
   lsn_t archive_header_was_reset{0};
+#ifdef _WIN32
+  const lsn_t old_first_lsn{first_lsn};
+#endif
 
   if (archive)
   {
@@ -2130,8 +2133,7 @@ inline lsn_t log_t::write_checkpoint(lsn_t checkpoint, lsn_t end_lsn) noexcept
     ut_ad(resize_log.m_file != log.m_file);
     /* Make the previous archived log file read-only */
 #ifdef _WIN32
-    resize_log.close();
-    SetFileAttributesA(get_archive_path().c_str(),
+    SetFileAttributesA(get_archive_path(old_first_lsn).c_str(),
                        FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_ARCHIVE);
 #else
     struct stat st;
@@ -2142,8 +2144,8 @@ inline lsn_t log_t::write_checkpoint(lsn_t checkpoint, lsn_t end_lsn) noexcept
     if (fchmod(resize_log.m_file, st.st_mode))
       my_error(ER_ERROR_ON_CLOSE, MYF(ME_ERROR_LOG),
                get_archive_path().c_str(), errno);
-    resize_log.close();
 #endif
+    resize_log.close();
   }
   else
     goto checkpoint_completed;

@@ -167,8 +167,9 @@ if ($lsn != $end)
 --disconnect con1
 # end the first file at the checkpoint; add an empty 4 MiB next file
 --perl
-truncate "$ENV{MARIADB_DATADIR}/ib_$ENV{FIRST_LSN}.log", $ENV{SIZE} or
-  die "ib_$ENV{FIRST_LSN}.log: $!";
+my $file= "$ENV{MARIADB_DATADIR}/ib_$ENV{FIRST_LSN}.log";
+truncate $file, $ENV{SIZE} or die "truncate $file: $!";
+chmod 0644, $file or die "chmod $file: $!";
 open(my $f, '>', "$ENV{MARIADB_DATADIR}/ib_$ENV{NEXT_LSN}.log") or
   die "ib_$ENV{NEXT_LSN}.log: $!";
 truncate $f, 4<<20 or die "truncate: $!";
@@ -252,6 +253,9 @@ INSERT INTO t1 (b) SELECT REPEAT('b', 200) FROM seq_1_to_1000;
 --let $restart_noprint=0
 evalp SELECT COUNT(*)-$c `expect 0` FROM t1;
 SET GLOBAL innodb_log_archive=OFF;
+if ($MARIADB_UPGRADE_EXE) {
+--exec attrib -r $MARIADB_DATADIR/ib_*.log
+}
 --remove_files_wildcard $MARIADB_DATADIR ib_*.log
 DROP TABLE t1;
 
