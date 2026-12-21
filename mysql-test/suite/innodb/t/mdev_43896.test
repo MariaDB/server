@@ -1,0 +1,69 @@
+--source include/have_innodb.inc
+--source include/have_perfschema.inc
+--source include/have_sequence.inc
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-43896: Memory leak in dict_table_t::instant_column()
+--echo #
+
+CREATE TABLE parent (id INT PRIMARY KEY) ENGINE=InnoDB;
+
+DELIMITER //;
+CREATE PROCEDURE mk(IN n VARCHAR(20), IN fk TEXT) BEGIN
+  SET SESSION group_concat_max_len=1000000;
+  SELECT GROUP_CONCAT('c', seq, ' INT' ORDER BY seq) INTO @cols FROM seq_1_to_300;
+  EXECUTE IMMEDIATE CONCAT('CREATE TABLE ', n, ' (id INT PRIMARY KEY, parent_id INT, ', @cols, fk, ') ENGINE=InnoDB');
+END//
+CREATE PROCEDURE churn(IN n VARCHAR(20), IN pairs INT) BEGIN
+  DECLARE i INT DEFAULT 0;
+  WHILE i < pairs DO
+    EXECUTE IMMEDIATE CONCAT('ALTER TABLE ', n, ' ADD COLUMN x INT, ALGORITHM=INSTANT');
+    EXECUTE IMMEDIATE CONCAT('ALTER TABLE ', n, ' DROP COLUMN x, ALGORITHM=INSTANT');
+    SET i = i + 1;
+  END WHILE;
+END//
+DELIMITER ;//
+
+CALL mk('child', ', FOREIGN KEY (parent_id) REFERENCES parent (id)');
+INSERT INTO parent VALUES (1);
+INSERT INTO child (id, parent_id, c1) VALUES (1, 1, 42);
+
+# Add a column with a non-null default value to verify def_val.data lifetime
+# across repeated instant ALTERs and freeing of old_instant_heap.
+ALTER TABLE child ADD COLUMN def_col VARCHAR(32) NOT NULL DEFAULT 'instant_default', ALGORITHM=INSTANT;
+
+# Warm up
+CALL churn('child', 5);
+
+SELECT CURRENT_NUMBER_OF_BYTES_USED INTO @mem_after_warmup
+FROM performance_schema.memory_summary_global_by_event_name
+WHERE EVENT_NAME='memory/innodb/mem0mem';
+
+CALL churn('child', 100);
+
+SELECT CURRENT_NUMBER_OF_BYTES_USED INTO @mem_after_200
+FROM performance_schema.memory_summary_global_by_event_name
+WHERE EVENT_NAME='memory/innodb/mem0mem';
+
+CALL churn('child', 100);
+
+SELECT CURRENT_NUMBER_OF_BYTES_USED INTO @mem_after_400
+FROM performance_schema.memory_summary_global_by_event_name
+WHERE EVENT_NAME='memory/innodb/mem0mem';
+
+# Without the fix, 400 instant ALTERs leak ~11 MB (~28 KB per ALTER).
+# With the fix, mem0mem should stay flat (allow a generous 256 KB margin).
+SELECT (@mem_after_400 - @mem_after_warmup) < 262144 AS memory_bounded;
+SELECT (@mem_after_400 - @mem_after_200) < 262144 AS memory_flat;
+
+# Verify non-null default value is still intact after old_instant_heap frees.
+SELECT id, parent_id, c1, def_col FROM child;
+
+FLUSH TABLES;
+ALTER TABLE child FORCE;
+SELECT id, parent_id, c1, def_col FROM child;
+
+DROP TABLE child, parent;
+DROP PROCEDURE mk;
+DROP PROCEDURE churn;
