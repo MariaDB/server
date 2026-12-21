@@ -5118,7 +5118,6 @@ recv_scan_log(const bool last_phase, const recv_sys_t::parser *parser) noexcept
   for (ut_d(lsn_t source_offset= 0);;)
   {
     ut_ad(log_sys.latch_have_wr());
-    bool archive_switched{false};
 #ifdef UNIV_DEBUG
     const bool wrap{source_offset + recv_sys.len == log_sys.file_size};
 #endif
@@ -5136,10 +5135,9 @@ recv_scan_log(const bool last_phase, const recv_sys_t::parser *parser) noexcept
       if (source_offset + size > log_sys.file_size)
         size= static_cast<size_t>(log_sys.file_size - source_offset);
 
-      archive_switched= log_sys.archive &&
-        end_lsn >= log_sys.get_first_lsn() + log_sys.capacity();
-
-      if (archive_switched && !log_sys.archived_switch_recovery())
+      if (log_sys.archive &&
+          end_lsn >= log_sys.get_first_lsn() + log_sys.capacity() &&
+          !log_sys.archived_switch_recovery())
       {
         ut_ad(!archive_exhausted);
         archive_exhausted= true;
@@ -5196,7 +5194,7 @@ recv_scan_log(const bool last_phase, const recv_sys_t::parser *parser) noexcept
               continue;
           }
 
-          if (archive_switched)
+          if (log_sys.archive)
           {
             if (uint16_t(~log_sys.next_checkpoint_no) &&
                 recv_sys.lsn < log_sys.get_first_lsn())
@@ -5208,7 +5206,7 @@ recv_scan_log(const bool last_phase, const recv_sys_t::parser *parser) noexcept
             ut_ad(!end || end == recv_sys.lsn);
             bool corrupt_fs= recv_sys.is_corrupt_fs();
 
-            if (!end && !corrupt_fs && !log_sys.archive)
+            if (!end && !corrupt_fs)
             {
               recv_sys.set_corrupt_log();
               if (!recv_sys_rpo_exceeded)
@@ -5260,7 +5258,7 @@ recv_scan_log(const bool last_phase, const recv_sys_t::parser *parser) noexcept
       }
       if (r == recv_sys_t::GOT_EOF)
       {
-        if (archive_switched && recv_sys.lsn < log_sys.get_first_lsn())
+        if (recv_sys.lsn < log_sys.get_first_lsn())
           log_sys.archived_switch_recovery_rewind();
         goto got_eof;
       }

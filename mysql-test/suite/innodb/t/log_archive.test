@@ -252,10 +252,7 @@ WHERE variable_name = 'INNODB_LSN_ARCHIVED';
 
 if ($MARIADB_UPGRADE_EXE) {
 # Windows cannot remove read-only files
-perl;
-my $file= "$ENV{DATADIR}/ib_ffffffffffc00000.log";
-chmod 0644, $file or die "Unable to chmod 644 $file\n";
-EOF
+--exec attrib -r $MARIADB_DATADIR/ib_ffffffffff*.log
 }
 --remove_files_wildcard $DATADIR ib_ffffffffff*.log
 --disable_result_log
