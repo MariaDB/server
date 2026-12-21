@@ -58,6 +58,9 @@ public:
 
   bool flush(bool idempotent_flag);
 
+  /** DuckDB error of the last failed flush(), e.g. a constraint violation. */
+  const std::string &last_error() const { return m_last_error; }
+
   void discard();
 
   void cleanup();
@@ -66,6 +69,8 @@ private:
   void generateQuery(std::stringstream &ss, bool delete_flag);
 
   bool m_use_tmp_table;
+
+  std::string m_last_error;
 
   std::string m_schema_name;
   std::string m_table_name;

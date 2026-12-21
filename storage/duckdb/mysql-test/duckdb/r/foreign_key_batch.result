@@ -1,0 +1,36 @@
+#
+# MDEV-40752 FOREIGN KEY tables are not batched with duckdb_dml_in_batch=ON
+#
+# A parent and its child in one transaction: buffered rows are flushed
+# in table-name order, so exams would reach DuckDB before students
+BEGIN;
+INSERT INTO students VALUES (1, 'Student 1');
+INSERT INTO exams VALUES (1, 1);
+COMMIT;
+SELECT * FROM exams;
+id	student_id
+1	1
+# An orphan row is rejected by its statement
+BEGIN;
+INSERT INTO exams VALUES (2, 2);
+ERROR HY000: Got error 168 'Constraint Error: Violates foreign key constraint' from DuckDB
+ROLLBACK;
+SELECT count(*) AS exams_rows FROM exams;
+exams_rows
+1
+# A child is deleted before its parent, each in its own transaction
+DELETE FROM exams WHERE id = 1;
+DELETE FROM students WHERE id = 1;
+SELECT count(*) AS students_rows FROM students;
+students_rows
+0
+# The variable is switched OFF while a batching transaction is open
+BEGIN;
+INSERT INTO plain VALUES (1);
+SET GLOBAL duckdb_dml_in_batch = OFF;
+INSERT INTO students VALUES (2, 'Student 2');
+INSERT INTO exams VALUES (2, 2);
+COMMIT;
+SELECT * FROM exams;
+id	student_id
+2	2

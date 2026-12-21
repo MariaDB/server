@@ -176,6 +176,9 @@ private:
   /** Append column definition to output.
   @param[in, out]  output  output stream */
   void append_column_definition(std::ostringstream &output);
+
+  /** Append FOREIGN KEY constraints of CREATE TABLE to output. */
+  void append_foreign_keys(std::ostringstream &output);
 };
 
 /** Convertor to translate "RENAME TABLE ... to ..." or
