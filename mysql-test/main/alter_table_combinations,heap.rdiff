@@ -1,26 +1,6 @@
---- /home/my/maria-blob/mysql-test/main/alter_table_combinations.result	2026-06-12 16:33:21.229261067 +0300
-+++ /home/my/maria-blob/mysql-test/main/alter_table_combinations,heap.reject	2026-06-13 18:15:57.691863880 +0300
-@@ -173,8 +173,7 @@
- t3	CREATE TABLE `t3` (
-   `a` int(11) DEFAULT NULL,
-   `b` int(11) DEFAULT NULL,
--  KEY `b` (`b`),
--  CONSTRAINT `1` FOREIGN KEY (`b`) REFERENCES `t1` (`bb`)
-+  KEY `b` (`b`)
- ) ENGINE=DEFAULT_ENGINE DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
- ALTER TABLE t1 RENAME COLUMN bb TO b;
- SHOW CREATE TABLE t1;
-@@ -190,8 +189,7 @@
- t3	CREATE TABLE `t3` (
-   `a` int(11) DEFAULT NULL,
-   `c` int(11) DEFAULT NULL,
--  KEY `b` (`c`),
--  CONSTRAINT `1` FOREIGN KEY (`c`) REFERENCES `t1` (`b`)
-+  KEY `b` (`c`)
- ) ENGINE=DEFAULT_ENGINE DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
- CREATE TABLE t4(a int);
- ALTER TABLE t4 RENAME COLUMN a TO aa, ALGORITHM = INPLACE;
-@@ -231,36 +229,6 @@
+--- alter_table_combinations.result
++++ alter_table_combinations,heap.reject
+@@ -231,36 +231,6 @@
  ERROR 42S22: Unknown column 'd' in 'INSERT INTO'
  DROP TRIGGER trg1;
  DROP PROCEDURE sp1;

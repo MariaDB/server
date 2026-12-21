@@ -5151,6 +5151,18 @@ restart:
     if (!tbl)
       continue;
 
+    /*
+      The tables that reference this one were prelocked from the reference
+      hints. Now that they are locked their foreign keys can be read. A
+      statement that did not lock them does not use the referenced keys: the
+      share is resolved only when the connection holds their locks already.
+    */
+    if (tbl->s->fk_is_unresolved() && tbl->s->fk_resolve_hints(thd, true))
+    {
+      error= TRUE;
+      goto error;
+    }
+
     if (tbl->file->ha_table_flags() & HA_CAN_MULTISTEP_MERGE &&
         !tbl->file->extra(HA_EXTRA_IS_ATTACHED_CHILDREN))
     {
@@ -5499,47 +5511,54 @@ prepare_fk_prelocking_list(THD *thd, Query_tables_list *prelocking_ctx,
                            uint8 op)
 {
   DBUG_ENTER("prepare_fk_prelocking_list");
-  List <FOREIGN_KEY_INFO> fk_list;
-  List_iterator<FOREIGN_KEY_INFO> fk_list_it(fk_list);
-  FOREIGN_KEY_INFO *fk;
-  Query_arena *arena, backup;
   TABLE *table= table_list->table;
+  TABLE_SHARE *share= table->s;
   bool error= FALSE;
+  Query_arena *arena, backup;
 
-  if (!table->file->referenced_by_foreign_key())
+  if (!share->referenced_by_foreign_key())
     DBUG_RETURN(FALSE);
 
   arena= thd->activate_stmt_arena_if_needed(&backup);
 
-  table->file->get_parent_foreign_key_list(thd, &fk_list);
-  if (unlikely(thd->is_error()))
-  {
-    if (arena)
-      thd->restore_active_arena(arena, &backup);
-    return TRUE;
-  }
+  const bool system_write=
+    share->table_category == TABLE_CATEGORY_SYSTEM &&
+    table_list->lock_type >= TL_WRITE_ALLOW_WRITE;
 
-  *need_prelocking= TRUE;
+  /*
+    Add the foreign table to the prelocking list.
 
-  while ((fk= fk_list_it++))
+    @param modifies  a referential action changes the rows of the table
+    @param if_exists the table may be missing: it is known by a reference
+                     hint only
+  */
+  auto prelock= [&](Lex_ident_db *foreign_db, Lex_ident_table *foreign_table,
+                    bool modifies, bool if_exists) -> bool
   {
     // FK_OPTION_RESTRICT and FK_OPTION_NO_ACTION only need read access
-    thr_lock_type lock_type;
-
-    if ((op & trg2bit(TRG_EVENT_DELETE) && fk_modifies_child(fk->delete_method))
-     || (op & trg2bit(TRG_EVENT_UPDATE) && fk_modifies_child(fk->update_method)))
-      lock_type= TL_FIRST_WRITE;
-    else
-      lock_type= TL_READ;
+    thr_lock_type lock_type= modifies || system_write ? TL_FIRST_WRITE :
+                                                         TL_READ;
 
     if (table_already_fk_prelocked(prelocking_ctx->query_tables,
-          fk->foreign_db, fk->foreign_table, lock_type))
-      continue;
+                                   foreign_db, foreign_table, lock_type))
+      return false;
 
+    *need_prelocking= TRUE;
+
+    /*
+      The names belong to the share, which FLUSH TABLES may free, while a
+      prepared statement keeps its prelocking list to the next execution
+    */
+    LEX_CSTRING db= thd->strmake_lex_cstring(*foreign_db);
+    LEX_CSTRING name= thd->strmake_lex_cstring(*foreign_table);
     TABLE_LIST *tl= thd->alloc<TABLE_LIST>(1);
-    tl->init_one_table_for_prelocking(fk->foreign_db, fk->foreign_table,
+    if (!tl || !db.str || !name.str)
+      return true;
+    tl->init_one_table_for_prelocking(&db, &name,
         NULL, lock_type, TABLE_LIST::PRELOCK_FK, table_list->belong_to_view,
         op, &prelocking_ctx->query_tables_last, table_list->for_insert_data);
+    if (if_exists && lock_type >= TL_FIRST_WRITE)
+      tl->open_strategy= TABLE_LIST::OPEN_IF_EXISTS;
 
 #ifdef WITH_WSREP
     /*
@@ -5548,12 +5567,52 @@ prepare_fk_prelocking_list(THD *thd, Query_tables_list *prelocking_ctx,
         - statement that deletes existing rows (DELETE, DELETE_MULTI)
       This is done to avoid potential MDL conflicts with concurrent DDLs.
     */
-    if (wsrep_foreign_key_append(thd, fk))
-    {
-      error= TRUE;
-      break;
-    }
+    FK_info fk;
+    fk.foreign_db= *foreign_db;
+    fk.foreign_table= *foreign_table;
+    if (wsrep_foreign_key_append(thd, &fk))
+      return true;
 #endif // WITH_WSREP
+    return false;
+  };
+
+  if (share->fk_is_unresolved())
+  {
+    /*
+      The foreign keys of the tables that reference this one are not known
+      yet: they are read under the locks this prelocking takes
+      (see open_tables()). The reference hints tell which tables to lock
+      and how.
+    */
+    for (FK_hint &hint: share->fk_hints)
+    {
+      const bool modifies=
+        (op & trg2bit(TRG_EVENT_DELETE) &&
+         hint.flags & FK_HINT_DELETE_MODIFIES) ||
+        (op & trg2bit(TRG_EVENT_UPDATE) &&
+         hint.flags & FK_HINT_UPDATE_MODIFIES);
+      if (prelock(&hint.db, &hint.name, modifies, true))
+      {
+        error= TRUE;
+        break;
+      }
+    }
+  }
+  else
+  {
+    for (FK_info &fk: share->referenced_keys)
+    {
+      const bool modifies=
+        (op & trg2bit(TRG_EVENT_DELETE) &&
+         fk_modifies_child(fk.delete_method)) ||
+        (op & trg2bit(TRG_EVENT_UPDATE) &&
+         fk_modifies_child(fk.update_method));
+      if (prelock(&fk.foreign_db, &fk.foreign_table, modifies, false))
+      {
+        error= TRUE;
+        break;
+      }
+    }
   }
   if (arena)
     thd->restore_active_arena(arena, &backup);

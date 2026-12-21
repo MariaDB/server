@@ -25,6 +25,7 @@
 #include "my_sys.h"
 
 extern MYSQL_PLUGIN_IMPORT CHARSET_INFO *table_alias_charset;
+extern MYSQL_PLUGIN_IMPORT uint lower_case_table_names;
 
 
 /*
@@ -165,6 +166,8 @@ public:
 };
 
 extern MYSQL_PLUGIN_IMPORT CHARSET_INFO *table_alias_charset;
+typedef Lex_ident<Compare_table_names> Lex_ident_names;
+
 
 /*
   Identifiers for the database objects stored on disk,
@@ -173,7 +176,7 @@ extern MYSQL_PLUGIN_IMPORT CHARSET_INFO *table_alias_charset;
   - the datadir filesystem case sensitivity, and
   - the value of --lower-case-table-names
 */
-class Lex_ident_fs: public Lex_ident<Compare_table_names>
+class Lex_ident_fs: public Lex_ident_names
 {
 protected:
   static bool check_body(const char *name, size_t length,
@@ -697,6 +700,49 @@ public:
   LEX_CSTRING make_qname_casedn_part1(MEM_ROOT *mem_root) const
   {
     return make_sep_name_opt_casedn_part1(mem_root, '.', true);
+  }
+};
+
+
+/*
+  Column names are compared by their collation, as streq() does, not by
+  bytes: two names that differ only in the letter case of a multibyte
+  character are equal.
+*/
+static inline int cmp_ident(const Lex_ident_column a, const Lex_ident_column b)
+{
+  return a.charset_info()->strnncoll(a, b);
+}
+
+/*
+  The names are compared as the metadata locks and the table cache key them:
+  by bytes, lowercased when lower_case_table_names is not 0. The collation
+  would take different tables for one (`ſ` and `s`).
+*/
+static inline int cmp_table(const LEX_CSTRING a, const LEX_CSTRING b)
+{
+  if (lower_case_table_names)
+  {
+    IdentBufferCasedn<SAFE_NAME_LEN> a_dn(a), b_dn(b);
+    return my_charset_bin.strnncoll(a_dn.to_lex_cstring(),
+                                    b_dn.to_lex_cstring());
+  }
+  return my_charset_bin.strnncoll(a, b);
+}
+
+struct Lex_ident_lt
+{
+  bool operator() (const Lex_ident_column &lhs, const Lex_ident_column &rhs) const
+  {
+    return cmp_ident(lhs, rhs) < 0;
+  }
+};
+
+struct UUID_lt
+{
+  bool operator() (const uchar *lhs, const uchar *rhs) const
+  {
+    return memcmp(lhs, rhs, MY_UUID_SIZE) < 0;
   }
 };
 

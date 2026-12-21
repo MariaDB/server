@@ -12841,30 +12841,31 @@ class key_text
 	char		    buf[MAX_TEXT + 1];
 
 public:
-	key_text(Key* key)
+	key_text(FK_info* key)
 	{
 		char* ptr = buf;
 		if (key->name.str) {
-			size_t len = std::min(key->name.length, MAX_TEXT - 2);
+			Lex_cstring& name = key->name;
+			size_t len = std::min(name.length, MAX_TEXT - 2);
 			*(ptr++)   = '`';
-			memcpy(ptr, key->name.str, len);
+			memcpy(ptr, name.str, len);
 			ptr	  += len;
 			*(ptr++)   = '`';
 			*ptr	   = '\0';
 			return;
 		}
 		*(ptr++)  = '(';
-		List_iterator_fast<Key_part_spec> it(key->columns);
-		while (Key_part_spec* k = it++) {
+		List_iterator_fast<Lex_ident_column> it(key->foreign_fields);
+		while (Lex_ident_column* field_name = it++) {
 			/* 3 is etc continuation ("...");
 			   2 is comma separator (", ") in case of next exists;
 			   1 is terminating ')' */
 			if (MAX_TEXT - (size_t)(ptr - buf)
 				>= (it.peek() ? 3 + 2 + 1 : 3 + 1)
-				+ k->field_name.length) {
-				memcpy(ptr, k->field_name.str,
-				       k->field_name.length);
-				ptr += k->field_name.length;
+				+ field_name->length) {
+				memcpy(ptr, field_name->str,
+				       field_name->length);
+				ptr += field_name->length;
 				if (it.peek()) {
 					*(ptr++) = ',';
 					*(ptr++) = ' ';
@@ -12972,7 +12973,7 @@ create_table_info_t::create_foreign_keys()
 	dict_foreign_set      local_fk_set;
 	dict_foreign_set_free local_fk_set_free(local_fk_set);
 	dberr_t		      error;
-	ulint		      number	      = 1;
+	ulint                 number          = 1;
 	static const unsigned MAX_COLS_PER_FK = 500;
 	const char*	      column_names[MAX_COLS_PER_FK];
 	const char*	      ref_column_names[MAX_COLS_PER_FK];
@@ -12988,9 +12989,23 @@ create_table_info_t::create_foreign_keys()
 	const bool	      tmp_table = m_flags2 & DICT_TF2_TEMPORARY;
 	const CHARSET_INFO*   cs	= m_thd->charset();
 	const char*	      operation = "Create ";
+	uint                  old_fkeys = m_create_info->alter_info->tmp_old_fkeys;
 
 	enum_sql_command sqlcom = enum_sql_command(thd_sql_command(m_thd));
 	LEX_CSTRING name= {m_table_name, strlen(m_table_name)};
+
+	if (tmp_table && !m_form->s->foreign_keys.is_empty()) {
+		ib_foreign_warn(m_trx, DB_CANNOT_ADD_CONSTRAINT,
+				m_table_name,
+				"%s table `%s`.`%s` with foreign key "
+				"constraint failed. "
+				"Temporary tables can't have "
+				"foreign key constraints.",
+				operation, m_form->s->db.str,
+				m_form->s->table_name.str);
+
+		return (DB_CANNOT_ADD_CONSTRAINT);
+	}
 
 	if (sqlcom == SQLCOM_ALTER_TABLE) {
 		mem_heap_t*   heap = mem_heap_create(10000);
@@ -13027,9 +13042,7 @@ create_table_info_t::create_foreign_keys()
 		*bufend = '\0';
 	}
 
-	Alter_info* alter_info = m_create_info->alter_info;
-	ut_ad(alter_info);
-	List_iterator_fast<Key> key_it(alter_info->key_list);
+	List_iterator_fast<FK_info> key_it(m_form->s->foreign_keys);
 
 	dict_table_t* table = dict_sys.find_table({name.str, name.length});
 	if (!table) {
@@ -13041,28 +13054,14 @@ create_table_info_t::create_foreign_keys()
 		return (DB_CANNOT_ADD_CONSTRAINT);
 	}
 
-	while (Key* key = key_it++) {
-		if (key->type != Key::FOREIGN_KEY || key->old)
+	while (FK_info* fk = key_it++) {
+
+		if (old_fkeys) {
+			old_fkeys--;
 			continue;
-
-		if (tmp_table) {
-			ib_foreign_warn(m_trx, DB_CANNOT_ADD_CONSTRAINT,
-					create_name,
-					"%s table `%s`.`%s` with foreign key "
-					"constraint failed. "
-					"Temporary tables can't have "
-					"foreign key constraints.",
-					operation, m_form->s->db.str,
-					m_form->s->table_name.str);
-
-			return (DB_CANNOT_ADD_CONSTRAINT);
-		} else if (!*create_name) {
-			ut_ad("should be unreachable" == 0);
-			return DB_CANNOT_ADD_CONSTRAINT;
 		}
 
-		Foreign_key*   fk = static_cast<Foreign_key*>(key);
-		Key_part_spec* col;
+		LEX_CSTRING*   col;
 		bool	       success;
 
 		dict_foreign_t* foreign = dict_mem_foreign_create();
@@ -13070,12 +13069,11 @@ create_table_info_t::create_foreign_keys()
 			return (DB_OUT_OF_MEMORY);
 		}
 
-		List_iterator_fast<Key_part_spec> col_it(fk->columns);
+		List_iterator_fast<Lex_ident_column> col_it(fk->foreign_fields);
 		unsigned			  i = 0, j = 0;
 		while ((col = col_it++)) {
 			column_names[i] = mem_heap_strdupl(
-				foreign->heap, col->field_name.str,
-				col->field_name.length);
+				foreign->heap, col->str, col->length);
 			success = find_col(table, column_names + i);
 			if (!success) {
 				ib_foreign_warn(
@@ -13086,7 +13084,6 @@ create_table_info_t::create_foreign_keys()
 					operation, create_name,
 					key_text(fk).str(),
 					column_names[i]);
-				dict_foreign_free(foreign);
 				return (DB_CANNOT_ADD_CONSTRAINT);
 			}
 			++i;
@@ -13100,7 +13097,6 @@ create_table_info_t::create_foreign_keys()
 					operation, create_name,
 					key_text(fk).str(), i,
 					MAX_COLS_PER_FK);
-				dict_foreign_free(foreign);
 				return (DB_CANNOT_ADD_CONSTRAINT);
 			}
 		}
@@ -13119,14 +13115,14 @@ create_table_info_t::create_foreign_keys()
 			return (DB_CANNOT_ADD_CONSTRAINT);
 		}
 
-		if (size_t fk_len = fk->constraint_name.length) {
+		if (size_t fk_len = fk->name.length) {
 			/* Prepend the table name to the constraint name. */
 			size_t s = strlen(table->name.m_name) + 2 + fk_len;
 			foreign->id = static_cast<char*>(
 				mem_heap_alloc(foreign->heap, s));
 			snprintf(foreign->id, s, "%s\377%.*s",
 				 table->name.m_name, int(fk_len),
-				 fk->constraint_name.str);
+				 fk->name.str);
 		} else {
 			dict_create_add_foreign_id(&number, table->name.m_name,
                                                    foreign);
@@ -13162,9 +13158,9 @@ create_table_info_t::create_foreign_keys()
 		memcpy(foreign->foreign_col_names, column_names,
 		       i * sizeof(void*));
 
-		LEX_CSTRING t = innodb_convert_name(cs, fk->ref_table, t_name);
-		LEX_CSTRING d = fk->ref_db.str
-			? innodb_convert_name(cs, fk->ref_db, db_name)
+		LEX_CSTRING t = innodb_convert_name(cs, fk->referenced_table, t_name);
+		LEX_CSTRING d = fk->referenced_db.str
+			? innodb_convert_name(cs, fk->referenced_db, db_name)
 			: LEX_CSTRING{table->name.m_name, table->name.dblen()};
 		foreign->referenced_table_name = dict_table_lookup(
 			d, t, &foreign->referenced_table, foreign->heap);
@@ -13199,11 +13195,10 @@ create_table_info_t::create_foreign_keys()
 			return (DB_CANNOT_ADD_CONSTRAINT);
 		}
 
-		col_it.init(fk->ref_columns);
+		col_it.init(fk->referenced_fields);
 		while ((col = col_it++)) {
 			ref_column_names[j] = mem_heap_strdupl(
-				foreign->heap, col->field_name.str,
-				col->field_name.length);
+				foreign->heap, col->str, col->length);
 			if (foreign->referenced_table) {
 				success = find_col(foreign->referenced_table,
 						   ref_column_names + j);
@@ -13262,8 +13257,8 @@ create_table_info_t::create_foreign_keys()
 		memcpy(foreign->referenced_col_names, ref_column_names,
 		       i * sizeof(void*));
 
-		if (fk->delete_opt == FK_OPTION_SET_NULL
-		    || fk->update_opt == FK_OPTION_SET_NULL) {
+		if (fk->delete_method == FK_OPTION_SET_NULL
+		    || fk->update_method == FK_OPTION_SET_NULL) {
 			for (j = 0; j < foreign->n_fields; j++) {
 				if ((dict_index_get_nth_col(
 					     foreign->foreign_index, j)
@@ -13303,7 +13298,8 @@ create_table_info_t::create_foreign_keys()
 # pragma GCC diagnostic push
 # pragma GCC diagnostic ignored "-Wconversion"
 #endif
-		switch (fk->delete_opt) {
+
+		switch (fk->delete_method) {
 		case FK_OPTION_UNDEF:
 		case FK_OPTION_RESTRICT:
 			break;
@@ -13324,7 +13320,7 @@ create_table_info_t::create_foreign_keys()
 			break;
 		}
 
-		switch (fk->update_opt) {
+		switch (fk->update_method) {
 		case FK_OPTION_UNDEF:
 		case FK_OPTION_RESTRICT:
 			break;
@@ -13358,12 +13354,7 @@ create_table_info_t::create_foreign_keys()
 	to the data dictionary system tables on disk */
 	m_trx->op_info = "adding foreign keys";
 
-	trx_start_if_not_started_xa(m_trx, true);
-
-	m_trx->dict_operation = true;
-
-	error = dict_create_add_foreigns_to_dictionary(local_fk_set, table,
-						       m_trx);
+	error = dict_create_add_foreigns_to_dictionary(local_fk_set, table, m_trx);
 
 	if (error == DB_SUCCESS) {
 
@@ -13501,11 +13492,15 @@ int create_table_info_t::create_table(bool create_fk, bool strict)
 	}
 
 	create_fk&= !m_creating_stub;
-	dberr_t err = create_fk ? create_foreign_keys() : DB_SUCCESS;
+	dberr_t err = create_fk && !m_form->s->foreign_keys.is_empty()
+		? create_foreign_keys() : DB_SUCCESS;
 
 	if (err == DB_SUCCESS) {
 		const dict_err_ignore_t ignore_err = m_trx->check_foreigns
 			? DICT_ERR_IGNORE_NONE : DICT_ERR_IGNORE_FK_NOKEY;
+
+		trx_start_if_not_started_xa(m_trx, true);
+		m_trx->dict_operation = true;
 
 		/* Check that also referencing constraints are ok */
 		dict_names_t	fk_tables;
@@ -14798,6 +14793,44 @@ ha_innobase::rename_table(
 	dict_table_t* t;
 	bool pause_purge = false, fts_exist = false;
 
+	/* ALTER TABLE...RENAME with ALGORITHM=COPY renames the copy of
+	the table to the new table name. The copy inherits the FOREIGN KEY
+	constraints of the original table by its name, so they have to be
+	renamed from the original table name to the new one first.
+	When the SQL layer undoes that and renames the copy back, the
+	constraints are renamed back to the original table name, where
+	the restored original table inherits them.
+	Only the copy has the #sql-alter- name: other renames of ALTER TABLE
+	(EXCHANGE PARTITION) do not rename the first table of the statement. */
+	char norm_orig[MAX_FULL_NAME_LEN];
+	bool inherit_fk = false, return_fk = false;
+	const bool copy_in = from_temp && strstr(norm_from, "/#sql-alter-")
+		&& !dict_table_t::is_temporary_name(norm_to)
+		&& !dict_is_partition(norm_to);
+	const bool copy_out = !from_temp && strstr(norm_to, "/#sql-alter-")
+		&& !dict_is_partition(norm_from);
+
+	if ((copy_in || copy_out)
+	    && thd_sql_command(thd) == SQLCOM_ALTER_TABLE) {
+		const TABLE_LIST* tl = thd->lex->query_tables;
+		ut_ad(tl);
+		if (tl) {
+			char db_name[MAX_DATABASE_NAME_LEN + 1];
+			char t_name[MAX_TABLE_NAME_LEN + 1];
+			LEX_CSTRING d = innodb_convert_name(
+				system_charset_info, tl->db, db_name);
+			LEX_CSTRING n = innodb_convert_name(
+				system_charset_info, tl->table_name, t_name);
+			Identifier_chain2(d, n).make_sep_name_opt_casedn(
+				norm_orig, sizeof norm_orig, '/',
+				lower_case_table_names > 0);
+			const bool renamed = strcmp(
+				norm_orig, copy_in ? norm_to : norm_from);
+			inherit_fk = copy_in && renamed;
+			return_fk = copy_out && renamed;
+		}
+	}
+
 	if (from_temp) {
 		/* There is no need to lock any FOREIGN KEY child tables. */
 		t = nullptr;
@@ -14869,9 +14902,23 @@ ha_innobase::rename_table(
 
 	row_mysql_lock_data_dictionary(trx);
 
+	if (error == DB_SUCCESS && inherit_fk) {
+		error = row_rename_constraints(norm_orig, norm_to, trx);
+	}
+
 	if (error == DB_SUCCESS) {
+		/* RENAME_ALTER_COPY would apply the DROP FOREIGN KEY
+		of the statement to a table that gets a temporary name.
+		That is for the original table, not for the copy that is
+		renamed back. */
 		error = innobase_rename_table(trx, from, to,
-					      RENAME_ALTER_COPY);
+					      copy_out
+					      ? RENAME_REBUILD
+					      : RENAME_ALTER_COPY);
+	}
+
+	if (error == DB_SUCCESS && return_fk) {
+		error = row_rename_constraints(norm_from, norm_orig, trx);
 	}
 
 	DEBUG_SYNC(thd, "after_innobase_rename_table");
@@ -14898,6 +14945,29 @@ ha_innobase::rename_table(
 				stats_deinit(t);
 			} else {
 				ut_ad("unexpected references" == 0);
+			}
+		}
+		if (from_temp) {
+			/* The constraints of the tables that refer to the
+			renamed table were attached to it. They may hold
+			another name: the name of the original table, or
+			the new name when the original table is restored. */
+			dict_table_t* to_table = dict_sys.find_table(
+				{norm_to, strlen(norm_to)});
+			ut_ad(to_table);
+			if (to_table) {
+				for (dict_foreign_t* foreign
+					     : to_table->referenced_set) {
+					if (!strcmp(foreign->referenced_table_name,
+						    to_table->name.m_name)) {
+						continue;
+					}
+					foreign->referenced_table_name
+						= mem_heap_strdup(
+							foreign->heap,
+							to_table->name.m_name);
+					foreign->referenced_table_name_lookup_set();
+				}
 			}
 		}
 		innobase_commit_low(trx);
@@ -16341,230 +16411,6 @@ ha_innobase::get_foreign_key_create_info(void)
 	return(fk_str);
 }
 
-
-/***********************************************************************//**
-Maps a InnoDB foreign key constraint to a equivalent MySQL foreign key info.
-@return pointer to foreign key info */
-static
-FOREIGN_KEY_INFO*
-get_foreign_key_info(
-/*=================*/
-	THD*		thd,	/*!< in: user thread handle */
-	dict_foreign_t* foreign)/*!< in: foreign key constraint */
-{
-	FOREIGN_KEY_INFO	f_key_info;
-	FOREIGN_KEY_INFO*	pf_key_info;
-	uint			i = 0;
-	size_t			len;
-	char			tmp_buff[MAX_DATABASE_NAME_LEN+1];
-	char			name_buff[NAME_LEN+1];
-	const char*		ptr = foreign->sql_id();
-	LEX_CSTRING*		name = NULL;
-
-	if (dict_table_t::is_temporary_name(foreign->foreign_table_name)) {
-		return NULL;
-	}
-
-	f_key_info.foreign_id = thd_make_lex_string(
-		thd, 0, ptr, strlen(ptr), 1);
-
-	/* Name format: database name, '/', table name, '\0' */
-
-	/* Referenced (parent) database name */
-	len = dict_get_db_name_len(foreign->referenced_table_name);
-	ut_a(len < sizeof(tmp_buff));
-	memcpy(tmp_buff, foreign->referenced_table_name, len);
-	tmp_buff[len] = 0;
-
-	len = filename_to_tablename(tmp_buff, name_buff, sizeof(name_buff));
-	f_key_info.referenced_db = thd_make_lex_string(
-		thd, 0, name_buff, len, 1);
-
-	/* Referenced (parent) table name */
-	ptr = dict_remove_db_name(foreign->referenced_table_name);
-	len = filename_to_tablename(ptr, name_buff, sizeof(name_buff), 1);
-	f_key_info.referenced_table = thd_make_lex_string(
-		thd, 0, name_buff, len, 1);
-
-	/* Dependent (child) database name */
-	len = dict_get_db_name_len(foreign->foreign_table_name);
-	ut_a(len < sizeof(tmp_buff));
-	memcpy(tmp_buff, foreign->foreign_table_name, len);
-	tmp_buff[len] = 0;
-
-	len = filename_to_tablename(tmp_buff, name_buff, sizeof(name_buff));
-	f_key_info.foreign_db = thd_make_lex_string(
-		thd, 0, name_buff, len, 1);
-
-	/* Dependent (child) table name */
-	ptr = dict_remove_db_name(foreign->foreign_table_name);
-	len = filename_to_tablename(ptr, name_buff, sizeof(name_buff), 1);
-	f_key_info.foreign_table = thd_make_lex_string(
-		thd, 0, name_buff, len, 1);
-
-	do {
-		ptr = foreign->foreign_col_names[i];
-		name = thd_make_lex_string(thd, name, ptr,
-					   strlen(ptr), 1);
-		f_key_info.foreign_fields.push_back(name);
-
-		if (dict_index_t* fidx = foreign->foreign_index) {
-			if (fidx->fields[i].col->is_nullable()) {
-				f_key_info.set_nullable(thd, false, i,
-							foreign->n_fields);
-			}
-		}
-		ptr = foreign->referenced_col_names[i];
-		name = thd_make_lex_string(thd, name, ptr,
-					   strlen(ptr), 1);
-		f_key_info.referenced_fields.push_back(name);
-
-		if (dict_index_t* ref_idx = foreign->referenced_index) {
-			if (ref_idx->fields[i].col->is_nullable()) {
-				f_key_info.set_nullable(thd, true, i,
-							foreign->n_fields);
-			}
-		}
-
-	} while (++i < foreign->n_fields);
-
-	if (foreign->type & foreign->DELETE_CASCADE) {
-		f_key_info.delete_method = FK_OPTION_CASCADE;
-	} else if (foreign->type & foreign->DELETE_SET_NULL) {
-		f_key_info.delete_method = FK_OPTION_SET_NULL;
-	} else if (foreign->type & foreign->DELETE_NO_ACTION) {
-		f_key_info.delete_method = FK_OPTION_NO_ACTION;
-	} else {
-		f_key_info.delete_method = FK_OPTION_RESTRICT;
-	}
-
-
-	if (foreign->type & foreign->UPDATE_CASCADE) {
-		f_key_info.update_method = FK_OPTION_CASCADE;
-	} else if (foreign->type & foreign->UPDATE_SET_NULL) {
-		f_key_info.update_method = FK_OPTION_SET_NULL;
-	} else if (foreign->type & foreign->UPDATE_NO_ACTION) {
-		f_key_info.update_method = FK_OPTION_NO_ACTION;
-	} else {
-		f_key_info.update_method = FK_OPTION_RESTRICT;
-	}
-
-	/* Load referenced table to update FK referenced key name. */
-	if (foreign->referenced_table == NULL) {
-
-		dict_table_t*	ref_table = dict_table_open_on_name(
-			foreign->referenced_table_name_lookup,
-			true, DICT_ERR_IGNORE_NONE);
-
-		if (ref_table == NULL) {
-
-			if (!thd_test_options(
-				thd, OPTION_NO_FOREIGN_KEY_CHECKS)) {
-				ib::info()
-					<< "Foreign Key referenced table "
-					<< foreign->referenced_table_name
-					<< " not found for foreign table "
-					<< foreign->foreign_table_name;
- 			}
-		} else {
-			ref_table->release();
-		}
-	}
-
-	if (foreign->referenced_index
-	    && foreign->referenced_index->name != NULL) {
-		f_key_info.referenced_key_name = thd_make_lex_string(
-			thd,
-			nullptr,
-			foreign->referenced_index->name,
-			strlen(foreign->referenced_index->name),
-			1);
-	} else {
-		f_key_info.referenced_key_name = NULL;
-	}
-
-	pf_key_info = (FOREIGN_KEY_INFO*) thd_memdup(thd, &f_key_info,
-						      sizeof(FOREIGN_KEY_INFO));
-
-	return(pf_key_info);
-}
-
-/*******************************************************************//**
-Gets the list of foreign keys in this table.
-@return always 0, that is, always succeeds */
-
-int
-ha_innobase::get_foreign_key_list(
-/*==============================*/
-	THD*			thd,		/*!< in: user thread handle */
-	List<FOREIGN_KEY_INFO>*	f_key_list)	/*!< out: foreign key list */
-{
-	update_thd(ha_thd());
-
-	m_prebuilt->trx->op_info = "getting list of foreign keys";
-
-	dict_sys.lock(SRW_LOCK_CALL);
-
-	for (dict_foreign_set::iterator it
-		= m_prebuilt->table->foreign_set.begin();
-	     it != m_prebuilt->table->foreign_set.end();
-	     ++it) {
-
-		FOREIGN_KEY_INFO*	pf_key_info;
-		dict_foreign_t*		foreign = *it;
-
-		pf_key_info = get_foreign_key_info(thd, foreign);
-
-		if (pf_key_info != NULL) {
-			f_key_list->push_back(pf_key_info);
-		}
-	}
-
-	dict_sys.unlock();
-
-	m_prebuilt->trx->op_info = "";
-
-	return(0);
-}
-
-/*******************************************************************//**
-Gets the set of foreign keys where this table is the referenced table.
-@return always 0, that is, always succeeds */
-
-int
-ha_innobase::get_parent_foreign_key_list(
-/*=====================================*/
-	THD*			thd,		/*!< in: user thread handle */
-	List<FOREIGN_KEY_INFO>*	f_key_list)	/*!< out: foreign key list */
-{
-	update_thd(ha_thd());
-
-	m_prebuilt->trx->op_info = "getting list of referencing foreign keys";
-
-	dict_sys.freeze(SRW_LOCK_CALL);
-
-	for (dict_foreign_set::iterator it
-		= m_prebuilt->table->referenced_set.begin();
-	     it != m_prebuilt->table->referenced_set.end();
-	     ++it) {
-
-		FOREIGN_KEY_INFO*	pf_key_info;
-		dict_foreign_t*		foreign = *it;
-
-		pf_key_info = get_foreign_key_info(thd, foreign);
-
-		if (pf_key_info != NULL) {
-			f_key_list->push_back(pf_key_info);
-		}
-	}
-
-	dict_sys.unfreeze();
-
-	m_prebuilt->trx->op_info = "";
-
-	return(0);
-}
-
 /** Table list item structure is used to store only the table
 and name. It is used by get_cascade_foreign_key_table_list to store
 the intermediate result for fetching the table set. */
@@ -16591,9 +16437,7 @@ REPLACE, not an update.
 @return whether the table is referenced by a FOREIGN KEY */
 bool ha_innobase::referenced_by_foreign_key() const noexcept
 {
-  dict_sys.freeze(SRW_LOCK_CALL);
   const bool empty= m_prebuilt->table->referenced_set.empty();
-  dict_sys.unfreeze();
   return !empty;
 }
 

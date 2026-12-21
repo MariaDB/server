@@ -52,3 +52,15 @@ count(*)
 0
 set debug_dbug= @save_dbug;
 drop table t1, t3, t4, t5;
+#
+# MDEV-20865 A foreign key with a key number below -1 in the frm (only -1,
+#            no key, is written) fails the open, here the one of CREATE
+#
+create table p (id int primary key);
+set debug_dbug= '+d,fk_store_bad_key_num';
+create table c (a int, foreign key (a) references p (id));
+ERROR HY000: Incorrect information in file: './test/c.frm'
+set debug_dbug= @save_dbug;
+show tables like 'c';
+Tables_in_test (c)
+drop table p;
