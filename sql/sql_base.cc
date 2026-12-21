@@ -10293,12 +10293,18 @@ int TABLE::hlindex_read_first(uint nr, Item *item, ulonglong limit)
 
   DBUG_ASSERT(hlindex->in_use == in_use);
 
-  return mhnsw_read_first(this, key_info + s->keys, item, limit);
+  int err= mhnsw_read_first(this, key_info + s->keys, item, limit);
+  if (!err)
+    file->update_hlindex_statistics(nr);
+  return err;
 }
 
 int TABLE::hlindex_read_next()
 {
-  return mhnsw_read_next(this);
+  int err= mhnsw_read_next(this);
+  if (!err)
+    file->update_hlindex_statistics(s->keys);
+  return err;
 }
 
 int TABLE::hlindex_read_end()

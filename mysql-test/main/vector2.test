@@ -588,4 +588,20 @@ flush tables;
 select * from t1 order by vec_distance_euclidean(v, vec_fromtext('[1]')) limit 1;
 drop table t1, t2;
 
+--echo #
+--echo # MDEV-35321 INDEX_STATISTICS does not show the use of a vector key
+--echo #
+set @userstat.save= @@userstat;
+set global userstat=1;
+flush index_statistics;
+create table t (b vector(1) not null, vector(b));
+insert into t values (0x31313131),(0x32323232),(0x33333333);
+explain select * from t order by vec_distance_euclidean(b,0x30303030) limit 2;
+--disable_ps2_protocol
+select * from t order by vec_distance_euclidean(b,0x30303030) limit 2;
+--enable_ps2_protocol
+show index_statistics;
+drop table t;
+set global userstat= @userstat.save;
+
 --echo # End of 11.8 tests

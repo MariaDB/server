@@ -6370,11 +6370,11 @@ void handler::update_global_index_stats()
   if (!table->in_use->userstat_running)
   {
     /* Reset all index read values */
-    bzero(index_rows_read, sizeof(index_rows_read[0]) * table->s->keys);
+    bzero(index_rows_read, sizeof(index_rows_read[0]) * table->s->total_keys);
     return;
   }
 
-  for (uint index = 0; index < table->s->keys; index++)
+  for (uint index = 0; index < table->s->total_keys; index++)
   {
     if (index_rows_read[index])
     {

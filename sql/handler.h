@@ -4606,6 +4606,11 @@ public:
   void update_global_table_stats();
   void update_global_index_stats();
 
+  inline void update_hlindex_statistics(uint idx)
+  {
+    index_rows_read[idx]++;
+  }
+
   /**
     @note lock_count() can return > 1 if the table is MERGE or partitioned.
   */
