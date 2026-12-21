@@ -672,3 +672,95 @@ Warning	1365	Division by 0
 Warning	1365	Division by 0
 drop table t1;
 set sql_mode=@@global.sql_mode;
+#
+# Preserve existing STORED values during unrelated DML
+#
+create table t1 (
+id int primary key,
+a int,
+u int default 0,
+c text as (10 div a) stored,
+v int as (c+1) virtual,
+s int as (v+1) stored,
+key(c(10))
+);
+insert ignore into t1 (id,a) values (1,0),(2,2),(3,0),(4,0),(5,0);
+Warnings:
+Warning	1365	Division by 0
+Warning	1365	Division by 0
+Warning	1365	Division by 0
+Warning	1365	Division by 0
+update t1 set u=1 where id=1 and c is null;
+select * from t1 where id=1;
+id	a	u	c	v	s
+1	0	1	NULL	NULL	NULL
+create table t2 (id int primary key);
+insert into t2 values (1),(2);
+update t2 straight_join t1 using(id) set t1.u=2 where t1.c is null;
+select * from t1 where id=1;
+id	a	u	c	v	s
+1	0	2	NULL	NULL	NULL
+drop table t2;
+update t1 set a=a where id=1;
+ERROR 22012: Division by 0
+update t1 set c=default where id=1;
+ERROR 22012: Division by 0
+insert into t1 (id,a) values (7,0);
+ERROR 22012: Division by 0
+update t1 set a=5 where id=2;
+select * from t1 where id=2;
+id	a	u	c	v	s
+2	5	0	2	3	4
+create trigger tr1 before update on t1 for each row set new.u=new.u+1;
+update t1 set u=3 where id=1;
+select * from t1 where id=1;
+id	a	u	c	v	s
+1	0	4	NULL	NULL	NULL
+drop trigger tr1;
+create trigger tr1 before update on t1 for each row set new.a=2;
+update t1 set u=4 where id=2;
+select * from t1 where id=2;
+id	a	u	c	v	s
+2	2	4	5	6	7
+drop trigger tr1;
+create trigger tr1 before update on t1 for each row set new.a=5;
+insert into t1 (id,a,u) values (2,1,5)
+on duplicate key update u=values(u);
+select * from t1 where id=2;
+id	a	u	c	v	s
+2	5	5	2	3	4
+drop trigger tr1;
+insert into t1 (id,a,u) values (3,1,9),(6,2,6)
+on duplicate key update u=values(u);
+ERROR 22012: Division by 0
+select * from t1 where id in (3,6) order by id;
+id	a	u	c	v	s
+3	0	0	NULL	NULL	NULL
+insert into t1 (id,a) values (3,1)
+on duplicate key update a=values(a);
+select * from t1 where id=3;
+id	a	u	c	v	s
+3	1	0	10	11	12
+replace into t1 (id,a) values (5,2);
+select * from t1 where id=5;
+id	a	u	c	v	s
+5	2	0	5	6	7
+delete from t1 where id=4 and c is null returning id,c;
+id	c
+4	NULL
+drop table t1;
+create table t1 (
+id int primary key,
+a int,
+ts timestamp default current_timestamp on update current_timestamp,
+c timestamp as (ts) stored
+);
+set timestamp=1000000000;
+insert into t1 (id,a) values (1,0);
+set timestamp=1000000010;
+insert into t1 (id,a) values (1,1) on duplicate key update a=values(a);
+select a,unix_timestamp(ts),unix_timestamp(c) from t1;
+a	unix_timestamp(ts)	unix_timestamp(c)
+1	1000000010	1000000010
+set timestamp=default;
+drop table t1;

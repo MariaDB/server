@@ -1,0 +1,57 @@
+set @vectors_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_vectors_generated');
+set debug_sync='ai_embed_check_killed SIGNAL callback WAIT_FOR killed';
+select ai_embed('a', 'mock/ada');
+connect con1, localhost, root;
+set debug_sync='now WAIT_FOR callback';
+kill query $connection_id;
+set debug_sync='now SIGNAL killed';
+connection default;
+ERROR 70100: Query execution was interrupted
+set debug_sync='RESET';
+select variable_value-@vectors_before as vectors_generated from information_schema.session_status where variable_name='Ai_embed_vectors_generated';
+vectors_generated
+0
+select hex(ai_embed('a', 'mock/ada'));
+hex(ai_embed('a', 'mock/ada'))
+0000803F0000803F
+alter server `mock/ada` options (request_timeout '1');
+set debug_sync='ai_embed_check_killed SIGNAL callback WAIT_FOR timed_out';
+select ai_embed('a', 'mock/ada');
+connection con1;
+set debug_sync='now WAIT_FOR callback';
+do sleep(2);
+set debug_sync='now SIGNAL timed_out';
+connection default;
+ERROR HY000: AI_EMBED: HTTP request to embedding service failed (curl error 28) - <libcurl diagnostic>
+set debug_sync='RESET';
+select hex(ai_embed('a', 'mock/ada'));
+hex(ai_embed('a', 'mock/ada'))
+0000803F0000803F
+disconnect con1;
+# Reuse each server profile within one execution, and refresh it on the next.
+alter server `mock/ada` options (request_timeout '300');
+create table t1 (id int primary key, doc varchar(10), server_name varchar(20));
+insert t1 values (1, 'a', 'mock/ada'), (2, 'a', 'mock/small'),
+(3, 'a', 'MOCK/ADA');
+prepare stmt from 'select id, hex(ai_embed(doc, server_name))
+                   from t1 force index (PRIMARY) order by id';
+set debug_sync='ai_embed_check_killed SIGNAL callback WAIT_FOR altered';
+execute stmt;
+connect con1, localhost, root;
+set debug_sync='now WAIT_FOR callback';
+alter server `mock/ada` options (model 'text-embedding-3-small');
+set debug_sync='now SIGNAL altered';
+disconnect con1;
+connection default;
+id	hex(ai_embed(doc, server_name))
+1	0000803F0000803F
+2	000000400000803F
+3	0000803F0000803F
+set debug_sync='RESET';
+execute stmt;
+id	hex(ai_embed(doc, server_name))
+1	000000400000803F
+2	000000400000803F
+3	000000400000803F
+deallocate prepare stmt;
+drop table t1;
