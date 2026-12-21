@@ -597,7 +597,7 @@ GRANT FILE, RELOAD ON *.* TO u43304@localhost;
 --exec $MYSQL_DUMP --dir=$MYSQLTEST_VARDIR/tmp/dump_mdev43304 db4
 DROP DATABASE db4;
 --echo # The trigger fails: u43304 cannot create it as DEFINER root
---replace_regex /^.*mariadb-import(\.exe)?: /mariadb-import: / /script: .*t1\.sql/script: t1.sql/
+--replace_regex /^.*mariadb-import(\.exe)?: /mariadb-import: /
 --exec $MYSQL_IMPORT --user=u43304 --dir $MYSQLTEST_VARDIR/tmp/dump_mdev43304 --silent --force 2>&1
 --rmdir $MYSQLTEST_VARDIR/tmp/dump_mdev43304
 SELECT COUNT(*) FROM db4.t1;
@@ -628,5 +628,160 @@ DROP DATABASE db8;
 --rmdir $MYSQLTEST_VARDIR/tmp/dump_mdev43304
 SELECT TRIGGER_NAME, SQL_MODE, HEX(ACTION_STATEMENT) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA='db8' ORDER BY 1;
 DROP DATABASE db8;
+
+--echo #
+--echo # MDEV-43941 mariadb-import --dir runs the statements it takes from a dump on a multi-statement connection
+--echo #
+--echo # A */ in a trigger ends the comment that mariadb-dump writes around it
+CREATE DATABASE db11;
+CREATE TABLE db11.t1 (a INT);
+CREATE USER u11@localhost;
+GRANT TRIGGER ON db11.t1 TO u11@localhost;
+connect (c11, localhost, u11,, db11);
+--query CREATE TRIGGER tr1 BEFORE INSERT ON t1 FOR EACH ROW SET @a= 2 */* 1;CREATE DATABASE mdev_multi1;# */ 3
+disconnect c11;
+connection default;
+DROP USER u11@localhost;
+--mkdir $MYSQLTEST_VARDIR/tmp/dump_multi
+--exec $MYSQL_DUMP --dir=$MYSQLTEST_VARDIR/tmp/dump_multi db11
+DROP DATABASE db11;
+--replace_regex /^.*mariadb-import(\.exe)?: /mariadb-import: /
+--error 1
+--exec $MYSQL_IMPORT --dir $MYSQLTEST_VARDIR/tmp/dump_multi --silent 2>&1
+--rmdir $MYSQLTEST_VARDIR/tmp/dump_multi
+SHOW DATABASES LIKE 'mdev_multi%';
+DROP DATABASE db11;
+
+--echo # The name on the DROP TRIGGER line is read in the trigger's charset.
+--echo # With --parallel the trigger is created on a load connection
+CREATE DATABASE db12;
+CREATE TABLE db12.t1 (a INT);
+SET @n= CONVERT(_utf8mb4 0xD181 USING sjis);
+SET NAMES sjis;
+SET @q= CONCAT('CREATE TRIGGER db12.`', @n, '``*/;CREATE DATABASE mdev_multi2;#` BEFORE INSERT ON db12.t1 FOR EACH ROW SET @a= 1');
+PREPARE s FROM @q;
+EXECUTE s;
+DEALLOCATE PREPARE s;
+SET NAMES latin1;
+--mkdir $MYSQLTEST_VARDIR/tmp/dump_multi
+--exec $MYSQL_DUMP --dir=$MYSQLTEST_VARDIR/tmp/dump_multi --add-drop-trigger db12
+DROP DATABASE db12;
+--replace_regex /^.*mariadb-import(\.exe)?: /mariadb-import: /
+--error 1
+--exec $MYSQL_IMPORT --dir $MYSQLTEST_VARDIR/tmp/dump_multi --silent --parallel=2 2>&1
+--rmdir $MYSQLTEST_VARDIR/tmp/dump_multi
+SHOW DATABASES LIKE 'mdev_multi%';
+DROP DATABASE db12;
+
+--echo # A dump restored under a global NO_BACKSLASH_ESCAPES, made with
+--echo # --compact, which writes no SET SQL_MODE line
+CREATE DATABASE db13;
+--delimiter |
+CREATE TABLE db13.t1 (a VARCHAR(9), CONSTRAINT c CHECK (a <> ''')) ; CREATE DATABASE mdev_multi3; #')) ENGINE=InnoDB|
+--delimiter ;
+CREATE TABLE db13.t2 (a INT, b VARCHAR(20));
+INSERT INTO db13.t2 VALUES (1, NULL), (2, CONCAT('x', CHAR(9), 'y')), (3, 'back\\slash');
+let $chk= SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS WHERE CONSTRAINT_SCHEMA='db13';
+let $dat= SELECT a, b IS NULL, HEX(b) FROM db13.t2 ORDER BY a;
+eval $chk;
+eval $dat;
+--mkdir $MYSQLTEST_VARDIR/tmp/dump_multi
+--exec $MYSQL_DUMP --dir=$MYSQLTEST_VARDIR/tmp/dump_multi --compact db13
+DROP DATABASE db13;
+SET @old_sql_mode= @@global.sql_mode;
+SET GLOBAL sql_mode= CONCAT(@@global.sql_mode, ',NO_BACKSLASH_ESCAPES');
+--exec $MYSQL_IMPORT --dir $MYSQLTEST_VARDIR/tmp/dump_multi --silent 2>&1
+SET GLOBAL sql_mode= @old_sql_mode;
+--rmdir $MYSQLTEST_VARDIR/tmp/dump_multi
+SHOW DATABASES LIKE 'mdev_multi%';
+--echo # The constraint and the data are the same as before the dump
+eval $chk;
+eval $dat;
+DROP DATABASE db13;
+
+--echo # --force: a trigger that fails before its sql_mode is saved does not
+--echo # leave its character set for the next table
+--mkdir $MYSQLTEST_VARDIR/tmp/dump_multi
+--mkdir $MYSQLTEST_VARDIR/tmp/dump_multi/db14
+--write_file $MYSQLTEST_VARDIR/tmp/dump_multi/db14/t1.sql
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8mb4 */;
+CREATE TABLE `t1` (
+  `a` int(11) DEFAULT NULL
+);
+/*!40101 SET character_set_client = @saved_cs_client */;
+/*!50003 SET @saved_cs_client      = @@character_set_client */ ;
+/*!50003 SET @saved_cs_results     = @@character_set_results */ ;
+/*!50003 SET @saved_col_connection = @@collation_connection */ ;
+/*!50003 SET character_set_client  = sjis */ ;
+/*!50003 SET character_set_results = sjis */ ;
+/*!50003 SET collation_connection  = nosuchcoll */ ;
+/*!50003 SET @saved_sql_mode       = @@sql_mode */ ;
+/*!50003 SET sql_mode              = '' */ ;
+DELIMITER ;;
+/*!50003 CREATE*/ /*!50003 TRIGGER tr1 BEFORE INSERT ON t1 FOR EACH ROW SET @a= 1 */;;
+DELIMITER ;
+/*!50003 SET sql_mode              = @saved_sql_mode */ ;
+/*!50003 SET character_set_client  = @saved_cs_client */ ;
+/*!50003 SET character_set_results = @saved_cs_results */ ;
+/*!50003 SET collation_connection  = @saved_col_connection */ ;
+EOF
+--write_file $MYSQLTEST_VARDIR/tmp/dump_multi/db14/t1.txt
+1
+2
+3
+4
+5
+EOF
+--write_file $MYSQLTEST_VARDIR/tmp/dump_multi/db14/@0p.sql
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8mb4 */;
+CREATE TABLE `é` (
+  `b` int(11) DEFAULT NULL
+) ENGINE=InnoDB;
+/*!40101 SET character_set_client = @saved_cs_client */;
+EOF
+--write_file $MYSQLTEST_VARDIR/tmp/dump_multi/db14/@0p.txt
+1
+EOF
+--replace_regex /^.*mariadb-import(\.exe)?: /mariadb-import: /
+--exec $MYSQL_IMPORT --dir $MYSQLTEST_VARDIR/tmp/dump_multi --silent --force 2>&1
+--rmdir $MYSQLTEST_VARDIR/tmp/dump_multi
+--echo # t1 is loaded first, as its data file is larger, and its trigger fails
+SELECT COUNT(*) FROM db14.t1;
+SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA='db14';
+--echo # The restore lines of t1 set the character set back from sjis, so the
+--echo # statements that name é in latin1 find it, and its row is there
+SET NAMES utf8mb4;
+SELECT COUNT(*) FROM db14.`é`;
+SET NAMES latin1;
+DROP DATABASE db14;
+
+--echo # A dump made without --compact restored with --parallel under a global
+--echo # NO_BACKSLASH_ESCAPES. The constraint is added back and the data is
+--echo # loaded on the worker connections. The single ) is for the ALTER TABLE
+--echo # that adds c back
+CREATE DATABASE db15;
+--delimiter |
+CREATE TABLE db15.t1 (a VARCHAR(9), CONSTRAINT c CHECK (a <> ''') ; CREATE DATABASE mdev_multi4; #')) ENGINE=InnoDB|
+--delimiter ;
+CREATE TABLE db15.t2 (a INT, b VARCHAR(20)) ENGINE=InnoDB;
+INSERT INTO db15.t2 VALUES (1, NULL), (2, CONCAT('x', CHAR(9), 'y')), (3, 'back\\slash');
+let $chk= SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS WHERE CONSTRAINT_SCHEMA='db15' ORDER BY 1;
+let $dat= SELECT a, b IS NULL, HEX(b) FROM db15.t2 ORDER BY a;
+eval $chk;
+eval $dat;
+--mkdir $MYSQLTEST_VARDIR/tmp/dump_multi
+--exec $MYSQL_DUMP --dir=$MYSQLTEST_VARDIR/tmp/dump_multi db15
+DROP DATABASE db15;
+SET @old_sql_mode= @@global.sql_mode;
+SET GLOBAL sql_mode= CONCAT(@@global.sql_mode, ',NO_BACKSLASH_ESCAPES');
+--exec $MYSQL_IMPORT --dir $MYSQLTEST_VARDIR/tmp/dump_multi --silent --parallel=2 2>&1
+SET GLOBAL sql_mode= @old_sql_mode;
+--rmdir $MYSQLTEST_VARDIR/tmp/dump_multi
+SHOW DATABASES LIKE 'mdev_multi%';
+eval $chk;
+eval $dat;
+DROP DATABASE db15;
 
 --echo # End of 11.8 tests

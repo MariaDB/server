@@ -56,11 +56,12 @@ static char *field_escape(char *to,const char *from,uint length);
 static char *add_load_option(char *ptr,const char *object,
 			     const char *statement);
 
-/*
-  first: SET and DROP TRIGGER lines and the CREATE TRIGGER;
-  second: SET lines restoring
-*/
-typedef std::pair<std::string, std::string> trigger_def;
+/* The statements of a trigger in a script, each run on its own */
+struct trigger_def
+{
+  std::vector<std::string> create;  /* SET, DROP TRIGGER, CREATE TRIGGER */
+  std::vector<std::string> restore; /* SET lines restoring the session */
+};
 
 static std::string parse_sql_script(const char *filepath, bool *tz_utc,
                                     std::vector<trigger_def> *trigger_defs,
@@ -719,6 +720,19 @@ static std::string parse_sql_script(const char *filepath, bool *tz_utc, std::vec
     if (!trigger_mask_options(sql_text, masked, pre_begin, pos + 1,
                               &trigger_opts, error))
       break;
+    /*
+      Take the SET and DROP TRIGGER lines before the trigger with it, so it
+      is created later with the sql_mode and character set it was dumped with.
+      Split at the line feeds of the masked copy, as one in a quoted name
+      does not end a statement.
+    */
+    trigger_def def;
+    for (size_t b= pre_begin; b <= pos;)
+    {
+      const size_t e= masked.find('\n', b);
+      def.create.push_back(sql_text.substr(b, e - b));
+      b= e + 1;
+    }
     masked= mask_non_code(sql_text.substr(pos), trigger_opts);
     auto end_pos= masked.find(CREATE_TRIGGER_SUFFIX);
     if (end_pos == std::string::npos)
@@ -727,11 +741,7 @@ static std::string parse_sql_script(const char *filepath, bool *tz_utc, std::vec
       break;
     }
     end_pos+= pos;
-    /*
-      Take the SET and DROP TRIGGER lines around the trigger with it, so it
-      is created later with the sql_mode and character set it was dumped
-      with.
-    */
+    /* The SET lines after the trigger restore the session */
     const size_t post_begin= end_pos + sizeof(CREATE_TRIGGER_SUFFIX) - 1;
     masked= mask_non_code(sql_text.substr(post_begin), file_opts);
     size_t post_len= 0;
@@ -741,13 +751,14 @@ static std::string parse_sql_script(const char *filepath, bool *tz_utc, std::vec
       const size_t e= nl == std::string::npos ? masked.size() : nl;
       if (!is_trigger_restore_line(masked, post_len, e))
         break;
+      def.restore.push_back(sql_text.substr(post_begin + post_len,
+                                            e - post_len));
       post_len= nl == std::string::npos ? masked.size() : nl + 1;
     }
-    create_trigger_Defs->emplace_back(
-        sql_text.substr(pre_begin, pos + 1 - pre_begin) +
+    def.create.push_back(
         sql_text.substr(pos + sizeof(CREATE_TRIGGER_PREFIX)-1,
-                        end_pos - pos - sizeof(CREATE_TRIGGER_PREFIX) +1),
-        sql_text.substr(post_begin, post_len));
+                        end_pos - pos - sizeof(CREATE_TRIGGER_PREFIX) +1));
+    create_trigger_Defs->push_back(std::move(def));
     sql_text.erase(pre_begin, post_begin + post_len - pre_begin);
   }
 
@@ -818,7 +829,20 @@ int table_load_params::create_table_or_view(MYSQL* mysql)
               sql_file.c_str());
     return 1;
   }
-  if (execute_sql_batch(mysql, sql_text.c_str(), sql_file.c_str()))
+  /* Only the script runs as several statements, see db_connect() */
+  if (mysql_set_server_option(mysql, MYSQL_OPTION_MULTI_STATEMENTS_ON))
+  {
+    db_error(mysql);
+    return 1;
+  }
+  int err= execute_sql_batch(mysql, sql_text.c_str(), sql_file.c_str());
+  if (mysql_set_server_option(mysql, MYSQL_OPTION_MULTI_STATEMENTS_OFF))
+  {
+    ignore_errors= 0;
+    db_error(mysql);
+    return 1;
+  }
+  if (err)
     return 1;
   /*
   Temporarily drop from table definitions, if --innodb-optimize-keys is given. We'll add them back
@@ -976,15 +1000,19 @@ int table_load_params::load_data(MYSQL *mysql)
       DBUG_RETURN(1);
   }
   /* Restore constrains and triggers */
-  for (const auto &create_trigger_def : triggers)
+  for (const auto &trigger : triggers)
   {
-    /* Restore the session even if the trigger fails (--force) */
-    int err= execute_sql_batch(mysql, create_trigger_def.first.c_str(),
-                               sql_file.c_str());
-    if (!create_trigger_def.second.empty() &&
-        execute_sql_batch(mysql, create_trigger_def.second.c_str(),
-                          sql_file.c_str()))
-      err= 1;
+    int err= 0;
+    for (const auto &stmt : trigger.create)
+      if ((err= exec_sql(mysql, stmt)))
+        break;
+    /*
+      With --force, run every restore line, even if the trigger or a restore
+      line fails
+    */
+    for (const auto &stmt : trigger.restore)
+      if (exec_sql(mysql, stmt))
+        err= 1;
     if (err)
       DBUG_RETURN(1);
   }
@@ -1071,9 +1099,14 @@ static MYSQL *db_connect(char *host, char *database,
   mysql_options(mysql, MYSQL_OPT_CONNECT_ATTR_RESET, 0);
   mysql_options4(mysql, MYSQL_OPT_CONNECT_ATTR_ADD,
                  "program_name", "mysqlimport");
+  /*
+    Multi-statements are on only while the script of a table or view runs,
+    so a statement taken from a script, or made from it, cannot carry
+    another one
+  */
   if (!(mysql_real_connect(mysql,host,user,passwd,
                            database,opt_mysql_port,opt_mysql_unix_port,
-                           opt_dir?CLIENT_MULTI_STATEMENTS:0)))
+                           0)))
   {
     ignore_errors=0;	  /* NO RETURN FROM db_error */
     db_error(mysql);
@@ -1104,6 +1137,17 @@ static MYSQL *db_connect(char *host, char *database,
     db_error(mysql);
   if (mysql_query(mysql, "/*M!100200 set check_constraint_checks=0*/"))
     db_error(mysql);
+  /*
+    Read a dump as it is written, with backslash escapes. Replace with ',',
+    as '' is NULL under EMPTY_STRING_IS_NULL.
+  */
+  if (opt_dir &&
+      mysql_query(mysql, "SET SESSION sql_mode="
+                         "REPLACE(@@sql_mode, 'NO_BACKSLASH_ESCAPES', ',')"))
+  {
+    ignore_errors= 0;
+    db_error(mysql);
+  }
   return mysql;
 }
 

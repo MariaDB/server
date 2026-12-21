@@ -715,7 +715,9 @@ GRANT ALL ON db4.* TO u43304@localhost;
 GRANT FILE, RELOAD ON *.* TO u43304@localhost;
 DROP DATABASE db4;
 # The trigger fails: u43304 cannot create it as DEFINER root
-mariadb-import: Error: 1227, Access denied; you need (at least one of) the SET USER privilege(s) for this operation, when using script: t1.sql, statement count = 9
+Error: 1227, Access denied; you need (at least one of) the SET USER privilege(s) for this operation, when using statement: /*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER db4.tr1 BEFORE INSERT ON db4.t1 FOR EACH ROW SET @a= 1 
+*/
+mariadb-import: Error 1227 Access denied; you need (at least one of) the SET USER privilege(s) for this operation
 SELECT COUNT(*) FROM db4.t1;
 COUNT(*)
 10
@@ -748,4 +750,125 @@ tr1	PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,MSSQL,NO_KEY_OPTIONS,NO_TABLE_OPTIO
 tr2	STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION	5345542040733D2031202D2D3F27206974
 tr3	ANSI_QUOTES	5345542040703D202853454C45435420312041532022615C2229
 DROP DATABASE db8;
+#
+# MDEV-43941 mariadb-import --dir runs the statements it takes from a dump on a multi-statement connection
+#
+# A */ in a trigger ends the comment that mariadb-dump writes around it
+CREATE DATABASE db11;
+CREATE TABLE db11.t1 (a INT);
+CREATE USER u11@localhost;
+GRANT TRIGGER ON db11.t1 TO u11@localhost;
+connect  c11, localhost, u11,, db11;
+CREATE TRIGGER tr1 BEFORE INSERT ON t1 FOR EACH ROW SET @a= 2 */* 1;CREATE DATABASE mdev_multi1;# */ 3;
+disconnect c11;
+connection default;
+DROP USER u11@localhost;
+DROP DATABASE db11;
+Error: 1064, You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'CREATE DATABASE mdev_multi1;# */ 3 
+*/' at line 1, when using statement: /*!50003 CREATE*/ /*!50017 DEFINER=`u11`@`localhost`*/ /*!50003 TRIGGER tr1 BEFORE INSERT ON t1 FOR EACH ROW SET @a= 2 */* 1;CREATE DATABASE mdev_multi1;# */ 3 
+*/
+mariadb-import: Error 1064 You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'CREATE DATABASE mdev_multi1;# */ 3 
+*/' at line 1
+SHOW DATABASES LIKE 'mdev_multi%';
+Database (mdev_multi%)
+DROP DATABASE db11;
+# The name on the DROP TRIGGER line is read in the trigger's charset.
+# With --parallel the trigger is created on a load connection
+CREATE DATABASE db12;
+CREATE TABLE db12.t1 (a INT);
+SET @n= CONVERT(_utf8mb4 0xD181 USING sjis);
+SET NAMES sjis;
+SET @q= CONCAT('CREATE TRIGGER db12.`', @n, '``*/;CREATE DATABASE mdev_multi2;#` BEFORE INSERT ON db12.t1 FOR EACH ROW SET @a= 1');
+PREPARE s FROM @q;
+EXECUTE s;
+DEALLOCATE PREPARE s;
+SET NAMES latin1;
+DROP DATABASE db12;
+Error: 1064, You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'CREATE DATABASE mdev_multi2;#` */' at line 1, when using statement: /*!50032 DROP TRIGGER IF EXISTS `с``*/;CREATE DATABASE mdev_multi2;#` */;
+mariadb-import: Error 1064 You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'CREATE DATABASE mdev_multi2;#` */' at line 1
+SHOW DATABASES LIKE 'mdev_multi%';
+Database (mdev_multi%)
+DROP DATABASE db12;
+# A dump restored under a global NO_BACKSLASH_ESCAPES, made with
+# --compact, which writes no SET SQL_MODE line
+CREATE DATABASE db13;
+CREATE TABLE db13.t1 (a VARCHAR(9), CONSTRAINT c CHECK (a <> ''')) ; CREATE DATABASE mdev_multi3; #')) ENGINE=InnoDB|
+CREATE TABLE db13.t2 (a INT, b VARCHAR(20));
+INSERT INTO db13.t2 VALUES (1, NULL), (2, CONCAT('x', CHAR(9), 'y')), (3, 'back\\slash');
+SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS WHERE CONSTRAINT_SCHEMA='db13';
+CONSTRAINT_NAME	CHECK_CLAUSE
+c	`a` <> '\')) ; CREATE DATABASE mdev_multi3; #'
+SELECT a, b IS NULL, HEX(b) FROM db13.t2 ORDER BY a;
+a	b IS NULL	HEX(b)
+1	1	NULL
+2	0	780979
+3	0	6261636B5C736C617368
+DROP DATABASE db13;
+SET @old_sql_mode= @@global.sql_mode;
+SET GLOBAL sql_mode= CONCAT(@@global.sql_mode, ',NO_BACKSLASH_ESCAPES');
+SET GLOBAL sql_mode= @old_sql_mode;
+SHOW DATABASES LIKE 'mdev_multi%';
+Database (mdev_multi%)
+# The constraint and the data are the same as before the dump
+SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS WHERE CONSTRAINT_SCHEMA='db13';
+CONSTRAINT_NAME	CHECK_CLAUSE
+c	`a` <> '\')) ; CREATE DATABASE mdev_multi3; #'
+SELECT a, b IS NULL, HEX(b) FROM db13.t2 ORDER BY a;
+a	b IS NULL	HEX(b)
+1	1	NULL
+2	0	780979
+3	0	6261636B5C736C617368
+DROP DATABASE db13;
+# --force: a trigger that fails before its sql_mode is saved does not
+# leave its character set for the next table
+Error: 1273, Unknown collation: 'nosuchcoll', when using statement: /*!50003 SET collation_connection  = nosuchcoll */ ;
+mariadb-import: Error 1273 Unknown collation: 'nosuchcoll'
+Error: 1231, Variable 'sql_mode' can't be set to the value of 'NULL', when using statement: /*!50003 SET sql_mode              = @saved_sql_mode */ ;
+mariadb-import: Error 1231 Variable 'sql_mode' can't be set to the value of 'NULL'
+# t1 is loaded first, as its data file is larger, and its trigger fails
+SELECT COUNT(*) FROM db14.t1;
+COUNT(*)
+5
+SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA='db14';
+COUNT(*)
+0
+# The restore lines of t1 set the character set back from sjis, so the
+# statements that name é in latin1 find it, and its row is there
+SET NAMES utf8mb4;
+SELECT COUNT(*) FROM db14.`é`;
+COUNT(*)
+1
+SET NAMES latin1;
+DROP DATABASE db14;
+# A dump made without --compact restored with --parallel under a global
+# NO_BACKSLASH_ESCAPES. The constraint is added back and the data is
+# loaded on the worker connections. The single ) is for the ALTER TABLE
+# that adds c back
+CREATE DATABASE db15;
+CREATE TABLE db15.t1 (a VARCHAR(9), CONSTRAINT c CHECK (a <> ''') ; CREATE DATABASE mdev_multi4; #')) ENGINE=InnoDB|
+CREATE TABLE db15.t2 (a INT, b VARCHAR(20)) ENGINE=InnoDB;
+INSERT INTO db15.t2 VALUES (1, NULL), (2, CONCAT('x', CHAR(9), 'y')), (3, 'back\\slash');
+SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS WHERE CONSTRAINT_SCHEMA='db15' ORDER BY 1;
+CONSTRAINT_NAME	CHECK_CLAUSE
+c	`a` <> '\') ; CREATE DATABASE mdev_multi4; #'
+SELECT a, b IS NULL, HEX(b) FROM db15.t2 ORDER BY a;
+a	b IS NULL	HEX(b)
+1	1	NULL
+2	0	780979
+3	0	6261636B5C736C617368
+DROP DATABASE db15;
+SET @old_sql_mode= @@global.sql_mode;
+SET GLOBAL sql_mode= CONCAT(@@global.sql_mode, ',NO_BACKSLASH_ESCAPES');
+SET GLOBAL sql_mode= @old_sql_mode;
+SHOW DATABASES LIKE 'mdev_multi%';
+Database (mdev_multi%)
+SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS WHERE CONSTRAINT_SCHEMA='db15' ORDER BY 1;
+CONSTRAINT_NAME	CHECK_CLAUSE
+c	`a` <> '\') ; CREATE DATABASE mdev_multi4; #'
+SELECT a, b IS NULL, HEX(b) FROM db15.t2 ORDER BY a;
+a	b IS NULL	HEX(b)
+1	1	NULL
+2	0	780979
+3	0	6261636B5C736C617368
+DROP DATABASE db15;
 # End of 11.8 tests
