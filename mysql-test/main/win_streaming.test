@@ -119,6 +119,15 @@ eval SELECT SQL_BUFFER_RESULT $q;
 eval EXPLAIN EXTENDED SELECT $q;
 eval SELECT $q; 
 
+# Window orders referencing columns with the same field_index on different
+# tables (t1.a and t2.c both have field_index 1) must not be treated as equal.
+--let $q= t1.pk, t1.a, t2.c, rank() OVER (ORDER BY t1.a) AS r1, rank() OVER (ORDER BY t2.c) AS r2 FROM t1 JOIN t2 ON t1.pk = t2.pk
+eval EXPLAIN EXTENDED SELECT $q;
+--sorted_result
+eval SELECT $q;
+--sorted_result
+eval SELECT SQL_BUFFER_RESULT $q;
+
 DROP TABLE t2;
 
 # Derived table in FROM: window functions in the outer query over a subquery.

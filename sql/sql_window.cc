@@ -460,10 +460,19 @@ int compare_order_elements(ORDER *ord1, int weight1,
   ptrdiff_t cmp;
   if (item1_field && item2_field)
   {
-    DBUG_ASSERT(((Item_field *) item1)->field->table ==
-                ((Item_field *) item2)->field->table);
-    cmp= ((Item_field *) item1)->field->field_index -
-         ((Item_field *) item2)->field->field_index;
+    Field *f1= ((Item_field *) item1)->field;
+    Field *f2= ((Item_field *) item2)->field;
+    if (f1->table != f2->table)
+    {
+      if (f1->table->tablenr != f2->table->tablenr)
+        return f1->table->tablenr > f2->table->tablenr ? CMP_GT : CMP_LT;
+      /*
+        Distinct TABLE objects can still share a tablenr across (correlated
+        subqueries). Break the tie by pointer address.
+      */
+      return (uintptr_t) f1->table > (uintptr_t) f2->table ? CMP_GT : CMP_LT;
+    }
+    cmp= f1->field_index - f2->field_index;
   }
   else if (item1_field && !item2_field)
     return CMP_LT;
