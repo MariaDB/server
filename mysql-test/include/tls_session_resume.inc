@@ -24,7 +24,7 @@ eval set @hits=($status 'Ssl_session_cache_hits'),
 --exec printf $not_login_packet | $s_client -sess_out $tls_session >/dev/null 2>&1
 
 --echo openssl s_client -ign_eof $tls_opt -sess_in tls_session.pem
---exec printf $not_login_packet | $s_client -sess_in $tls_session 2>/dev/null | grep -q '^Reused' && echo RESUMED || echo FULL
+--exec printf $not_login_packet | $s_client -sess_in $tls_session 2>/dev/null | grep '^Reused' >/dev/null && echo RESUMED || echo FULL
 
 # Counters are all 0's for WolfSSL, but RESUMED/FULL still should be correct
 eval select ($status 'Ssl_session_cache_hits') - @hits as 'hits increase',
