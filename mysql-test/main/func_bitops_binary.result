@@ -425,26 +425,26 @@ SELECT a & b FROM t_mismatch;
 a & b
 NULL
 Warnings:
-Warning	4283	Mismatched length of operands for bitwise operator: 4 and 2
+Warning	4285	Mismatched length of operands for bitwise operator: 4 and 2
 SHOW WARNINGS;
 Level	Code	Message
-Warning	4283	Mismatched length of operands for bitwise operator: 4 and 2
+Warning	4285	Mismatched length of operands for bitwise operator: 4 and 2
 SELECT a | b FROM t_mismatch;
 a | b
 NULL
 Warnings:
-Warning	4283	Mismatched length of operands for bitwise operator: 4 and 2
+Warning	4285	Mismatched length of operands for bitwise operator: 4 and 2
 SHOW WARNINGS;
 Level	Code	Message
-Warning	4283	Mismatched length of operands for bitwise operator: 4 and 2
+Warning	4285	Mismatched length of operands for bitwise operator: 4 and 2
 SELECT a ^ b FROM t_mismatch;
 a ^ b
 NULL
 Warnings:
-Warning	4283	Mismatched length of operands for bitwise operator: 4 and 2
+Warning	4285	Mismatched length of operands for bitwise operator: 4 and 2
 SHOW WARNINGS;
 Level	Code	Message
-Warning	4283	Mismatched length of operands for bitwise operator: 4 and 2
+Warning	4285	Mismatched length of operands for bitwise operator: 4 and 2
 SET sql_mode=DEFAULT;
 DROP TABLE t_mismatch;
 # =========================================================================
@@ -845,15 +845,15 @@ SELECT (c&d) IS NULL FROM t;
 1
 1
 Warnings:
-Warning	4283	Mismatched length of operands for bitwise operator: 2 and 3
-Warning	4283	Mismatched length of operands for bitwise operator: 2 and 3
+Warning	4285	Mismatched length of operands for bitwise operator: 2 and 3
+Warning	4285	Mismatched length of operands for bitwise operator: 2 and 3
 SELECT HEX(c) AS h FROM t ORDER BY c&d;
 h
 0102
 0102
 Warnings:
-Warning	4283	Mismatched length of operands for bitwise operator: 2 and 3
-Warning	4283	Mismatched length of operands for bitwise operator: 2 and 3
+Warning	4285	Mismatched length of operands for bitwise operator: 2 and 3
+Warning	4285	Mismatched length of operands for bitwise operator: 2 and 3
 DROP TABLE t;
 #
 # MDEV-42941 Assertion `value.length() == m_value_length' failed in Item_sum_bit::remove_binary_as_window on window BIT_OR over an empty string
