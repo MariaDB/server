@@ -31,7 +31,9 @@ HP_INFO *heap_open_from_share(HP_SHARE *share, int mode)
   DBUG_ENTER("heap_open_from_share");
 
   if (!(info= (HP_INFO*) my_malloc(hp_key_memory_HP_INFO,
-                                   sizeof(HP_INFO) + 2 * share->max_key_length,
+                                   sizeof(HP_INFO) +
+                                   2 * share->max_key_length +
+                                   3 * share->blob_count * sizeof(my_bool),
                                    MYF(MY_ZEROFILL +
                                        (share->internal ?
                                         MY_THREAD_SPECIFIC : 0)))))
@@ -43,6 +45,27 @@ HP_INFO *heap_open_from_share(HP_SHARE *share, int mode)
   info->s= share;
   info->lastkey= (uchar*) (info + 1);
   info->recbuf= (uchar*) (info->lastkey + share->max_key_length);
+  info->blob_read= (my_bool*) (info->recbuf + share->max_key_length);
+  info->blob_in_key= info->blob_read + share->blob_count;
+  info->blob_unread= info->blob_in_key + share->blob_count;
+  if (share->blob_count)
+  {
+    uint i, key, part;
+    /* Read every blob column until the caller says otherwise */
+    memset(info->blob_read, TRUE, share->blob_count * sizeof(my_bool));
+    for (key= 0; key < share->keys; key++)
+    {
+      HP_KEYDEF *keydef= share->keydef + key;
+      for (part= 0; part < keydef->keysegs; part++)
+      {
+        if (!(keydef->seg[part].flag & HA_BLOB_PART))
+          continue;
+        for (i= 0; i < share->blob_count; i++)
+          if (share->blob_descs[i].offset == keydef->seg[part].start)
+            info->blob_in_key[i]= TRUE;
+      }
+    }
+  }
   info->mode= mode;
   info->lock_type= F_UNLCK;
   info->current_record= (ulong) ~0L;		/* No current record */

@@ -127,32 +127,6 @@ static inline uint16 hp_cont_rec_count(const uchar *chain)
 */
 
 /*
-  Minimum contiguous run size parameters.
-  Runs smaller than this are not worth scavenging from the
-  delete list because the per-run header overhead (10 bytes)
-  becomes a significant fraction of payload.  Skip them and
-  allocate from the tail instead.
-
-  HP_CONT_MIN_RUN_BYTES: absolute floor for minimum run payload.
-  HP_CONT_RUN_FRACTION_NUM/DEN: minimum run size as a fraction
-    of blob size.
-    min_run_bytes = MAX(blob_length * NUM / DEN,
-                        HP_CONT_MIN_RUN_BYTES)
-*/
-#define HP_CONT_MIN_RUN_BYTES  128
-#define HP_CONT_RUN_FRACTION_NUM  1
-#define HP_CONT_RUN_FRACTION_DEN  10
-
-static inline uint32 hp_blob_min_run_bytes(uint32 blob_length)
-{
-  uint32 length= (blob_length / HP_CONT_RUN_FRACTION_DEN *
-                  HP_CONT_RUN_FRACTION_NUM);
-  set_if_bigger(length, HP_CONT_MIN_RUN_BYTES);
-  set_if_smaller(length, blob_length);
-  return length;
-}
-
-/*
   Delete-list block metadata.
 
   Deleted records store a del_link pointer in bytes 0..sizeof(uchar*)-1
