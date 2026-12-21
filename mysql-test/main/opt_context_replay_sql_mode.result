@@ -1,0 +1,128 @@
+#
+# MDEV-42030: NO_BACKSLASH_ESCAPES / ANSI_QUOTES in the recorded sql_mode
+#             must not break replay of the optimizer context
+#
+set optimizer_trace=0;
+create database db1;
+use db1;
+set @save_sql_mode= @@sql_mode;
+# Record under NO_BACKSLASH_ESCAPES, with backslashes and quotes in
+# DDL, persistent statistics and a const row
+set sql_mode= concat(@@sql_mode, ',NO_BACKSLASH_ESCAPES');
+create table t1
+(
+a int, b varchar(20) default 'it''s a\b',
+key(a)
+) comment='c:\dir''s';
+create table t2 (pk varchar(20) primary key, c int);
+insert into t1 select seq%3, if(seq%2, 'x\y''z', 'a\b') from seq_1_to_20;
+insert into t2 values ('k\1', 1);
+analyze table t1, t2 persistent for all;
+set optimizer_record_context=ON;
+explain select * from t1, t2 where t2.pk='k\1' and t1.a=t2.c;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t2	system	PRIMARY	NULL	NULL	NULL	1	
+1	SIMPLE	t1	ref	a	a	5	const	7	
+set optimizer_record_context=OFF;
+select context into
+dumpfile "../../tmp/dump_sql_mode1.sql" from information_schema.optimizer_context;
+set sql_mode= @save_sql_mode;
+drop table t1, t2;
+# The dump leaves the recorded sql_mode on
+select @@sql_mode = @opt_context_sql_mode as recorded_mode_in_effect,
+find_in_set('NO_BACKSLASH_ESCAPES', @@sql_mode) > 0 as nbe;
+recorded_mode_in_effect	nbe
+1	1
+set sql_mode= @save_sql_mode;
+# Replayed statistics, with the escaped min/max values
+select min_value, max_value from mysql.column_stats
+where db_name='db1' and table_name='t1' and column_name='b';
+min_value	max_value
+a\b	x\y'z
+# DDL is replayed intact
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` int(11) DEFAULT NULL,
+  `b` varchar(20) DEFAULT 'it''s a\\b',
+  KEY `a` (`a`)
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci COMMENT='c:\\dir''s'
+set sql_mode= concat(@@sql_mode, ',NO_BACKSLASH_ESCAPES');
+set optimizer_replay_context='opt_context';
+# Same query as above, must have same explain:
+explain select * from t1, t2 where t2.pk='k\1' and t1.a=t2.c;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t2	system	PRIMARY	NULL	NULL	NULL	1	
+1	SIMPLE	t1	ref	a	a	5	const	7	
+set optimizer_replay_context=NULL;
+set sql_mode= @save_sql_mode;
+drop table t1, t2;
+# Record under ANSI_QUOTES
+set sql_mode= concat(@@sql_mode, ',ANSI_QUOTES');
+create table "t1" ("a" int, "b" int, key("a"));
+insert into "t1" select seq%3, seq from seq_1_to_20;
+analyze table "t1" persistent for all;
+set optimizer_record_context=ON;
+explain select * from "t1" where "a"=1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ref	a	a	5	const	7	
+set optimizer_record_context=OFF;
+select context into
+dumpfile '../../tmp/dump_sql_mode2.sql' from information_schema.optimizer_context;
+set sql_mode= @save_sql_mode;
+drop table t1;
+# The dump leaves the recorded sql_mode on
+select @@sql_mode = @opt_context_sql_mode as recorded_mode_in_effect,
+find_in_set('ANSI_QUOTES', @@sql_mode) > 0 as ansi_quotes;
+recorded_mode_in_effect	ansi_quotes
+1	1
+set sql_mode= @save_sql_mode;
+set sql_mode= concat(@@sql_mode, ',ANSI_QUOTES');
+set optimizer_replay_context='opt_context';
+# Same query as above, must have same explain:
+explain select * from "t1" where "a"=1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ref	a	a	5	const	7	
+set optimizer_replay_context=NULL;
+set sql_mode= @save_sql_mode;
+drop table t1;
+# Record under ORACLE,NO_BACKSLASH_ESCAPES: the DDL is printed under a
+# different mode than the one the script restores afterwards
+set sql_mode= concat(@@sql_mode, ',ORACLE,NO_BACKSLASH_ESCAPES');
+create table t1 (a int, b varchar(20), key(a)) comment='c:\dir''s';
+insert into t1 select mod(seq,3), 'x\y''z' from seq_1_to_20;
+analyze table t1 persistent for all;
+set optimizer_record_context=ON;
+explain select * from t1 where a=1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ref	a	a	5	const	7	
+set optimizer_record_context=OFF;
+select context into
+dumpfile '../../tmp/dump_sql_mode3.sql' from information_schema.optimizer_context;
+set sql_mode= @save_sql_mode;
+drop table t1;
+# The dump leaves the recorded sql_mode on
+select find_in_set('ORACLE', @@sql_mode) > 0 as oracle,
+find_in_set('NO_BACKSLASH_ESCAPES', @@sql_mode) > 0 as nbe;
+oracle	nbe
+1	1
+set sql_mode= @save_sql_mode;
+# DDL is replayed intact, with its table options
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` int(11) DEFAULT NULL,
+  `b` varchar(20) DEFAULT NULL,
+  KEY `a` (`a`)
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci COMMENT='c:\\dir''s'
+set sql_mode= concat(@@sql_mode, ',ORACLE,NO_BACKSLASH_ESCAPES');
+set optimizer_replay_context='opt_context';
+# Same query as above, must have same explain:
+explain select * from t1 where a=1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ref	a	a	5	const	7	
+set optimizer_replay_context=NULL;
+set sql_mode= @save_sql_mode;
+drop table t1;
+drop database db1;
+# End of 13.1 tests
