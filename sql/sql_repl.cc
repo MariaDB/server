@@ -1064,7 +1064,7 @@ get_slave_gtid_until_before_gtids(THD *thd)
 
 
 /*
-  Function prepares and sends repliation heartbeat event.
+  Function prepares and sends replication heartbeat event.
 
   @param net                net object of THD
   @param packet             buffer to store the heartbeat instance
@@ -2146,7 +2146,7 @@ is_end_of_group_event(bool standalone, Log_event_type event_type,
     return !Log_event::is_part_of_group(event_type);
   return
     (event_type == XID_EVENT || event_type == XA_PREPARE_LOG_EVENT ||
-     ( /* QUERY_COMPRESSED_EVENT would never be commmit or rollback */
+     ( /* QUERY_COMPRESSED_EVENT would never be commit or rollback */
        event_type == QUERY_EVENT &&
        Query_log_event::peek_is_commit_rollback((uchar*) packet->ptr()
                                                   + ev_offset,
@@ -4577,7 +4577,7 @@ bool kill_zombie_dump_threads(THD *thd, uint32 slave_server_id)
 static bool get_string_parameter(char *to, const char *from, size_t length,
                                  const char *name, CHARSET_INFO *cs)
 {
-  if (from)                                     // Empty paramaters allowed
+  if (from)                                     // Empty parameters allowed
   {
     size_t from_length= strlen(from);
     size_t from_numchars= cs->numchars(from, from + from_length);

@@ -60,7 +60,7 @@ uint32 table_def::calc_field_size(uint col, uchar *master_data,
     {
       /*
         We are reading the actual size from the master_data record
-        because this field has the actual lengh stored in the first
+        because this field has the actual length stored in the first
         byte.
       */
       if (unlikely(available < 1))
@@ -378,7 +378,7 @@ bool event_checksum_test(uchar *event_buf, size_t event_len,
       DBUG_ASSERT(fd_alg == BINLOG_CHECKSUM_ALG_CRC32 || fd_alg == 0);
       DBUG_ASSERT(alg == BINLOG_CHECKSUM_ALG_CRC32);
       /*
-        Complile time guard to watch over  the max number of alg
+        Compile time guard to watch over  the max number of alg
       */
       compile_time_assert(BINLOG_CHECKSUM_ALG_ENUM_END <= 0x80);
     }

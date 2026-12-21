@@ -96,7 +96,7 @@
   2.2 Mergeable vs non-mergeable semi-joins
   ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
   Semi-join operation has some degree of commutability with inner join
-  operation: we can join subquery's tables with ouside table(s) and eliminate
+  operation: we can join subquery's tables with outside table(s) and eliminate
   duplicate record combination after that:
 
     ot1 JOIN ot2 SEMI_JOIN{it1,it2} (it1 JOIN it2) ON sjcond(ot2,it*) ->
@@ -967,7 +967,7 @@ bool subquery_types_allow_materialization(THD* thd, Item_in_subselect *in_subs)
      Make sure that create_tmp_table will not fail due to too long keys.
      See MDEV-7122. This check is performed inside create_tmp_table also and
      we must do it so that we know the table has keys created.
-     Make sure that the length of the key for the temp_table is atleast
+     Make sure that the length of the key for the temp_table is at least
      greater than 0.
   */
   if (!total_key_length)
@@ -2445,7 +2445,7 @@ int pull_out_semijoin_tables(JOIN *join)
             trace_arr.add(tbl->table->alias.c_ptr_safe());
             /*
               Pulling a table out of uncorrelated subquery in general makes
-              makes it correlated. See the NOTE to this funtion. 
+              makes it correlated. See the NOTE to this function.
             */
             sj_nest->sj_subq_pred->is_correlated= TRUE;
             sj_nest->nested_join->sj_corr_tables|= tbl->table->map;
@@ -2860,7 +2860,7 @@ bool find_eq_ref_candidate(TABLE *table, table_map sj_inner_tables)
             Check if this is "t.keypart = expr(outer_tables)
 
             Don't allow variants that can produce duplicates:
-            - Dont allow "ref or null"
+            - Don't allow "ref or null"
             - the keyuse (that is, the operation) must be null-rejecting,
               unless the other expression is non-NULLable.
           */
@@ -4346,7 +4346,7 @@ void fix_semijoin_strategies_for_picked_join_order(JOIN *join)
   DESCRIPTION
     The number of tables in the JOIN currently include all the inner tables of the
     mergeable semi-joins. The function would make sure that we only count the semi-join
-    nest and not the inner tables of teh semi-join nest.
+    nest and not the inner tables of the semi-join nest.
 */
 
 uint get_number_of_tables_at_top_level(JOIN *join)
@@ -5756,7 +5756,7 @@ int rewrite_to_index_subquery_engine(JOIN *join)
      - in order to set a more efficient engine, the optimizer needs to both
        decide to remove GROUP BY, *and* select one of the JT_[EQ_]REF[_OR_NULL]
        access methods, *and* loose scan should be more expensive or
-       inapliccable. When is that possible?
+       inapplicable. When is that possible?
      - Consider expanding the applicability of this rewrite for loose scan
        for group by queries.
   */
@@ -6606,7 +6606,7 @@ bool setup_degenerate_jtbm_semi_joins(JOIN *join,
     execute_degenerate_jtbm_semi_join().
 
     Otherwise the method creates a temporary table in which the subquery
-    of the jtbm semi join will be materialied.
+    of the jtbm semi join will be materialized.
 
     The function saves the equalities between all pairs of the expressions
     from the left part of the IN subquery predicate and the corresponding

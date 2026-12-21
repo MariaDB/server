@@ -356,7 +356,7 @@ prepare_tz_info(TIME_ZONE_INFO *sp, MEM_ROOT *storage)
   cur_offset= sp->ttis[i].tt_gmtoff;
 
 
-  /* let us find leap correction... unprobable, but... */
+  /* let us find leap correction... improbable, but... */
   for (next_leap_idx= 0; next_leap_idx < sp->leapcnt &&
          cur_t >= sp->lsis[next_leap_idx].ls_trans;
          ++next_leap_idx)
@@ -367,7 +367,7 @@ prepare_tz_info(TIME_ZONE_INFO *sp, MEM_ROOT *storage)
   else
     cur_corr= 0;
 
-  /* Iterate trough t space */
+  /* Iterate through t space */
   while (sp->revcnt < TZ_MAX_REV_RANGES - 1)
   {
     cur_off_and_corr= cur_offset - cur_corr;
@@ -840,7 +840,7 @@ sec_since_epoch(int year, int mon, int mday, int hour, int min ,int sec)
     and we have two possible answers).
 
     We use completely different approach. It is better since it is both
-    faster than iterative implementations and fully determenistic. If you
+    faster than iterative implementations and fully deterministic. If you
     look at my_time_t to MYSQL_TIME conversion then you'll find that it consist
     of two steps:
     The first is calculating shifted my_time_t value and the second - TIME

@@ -660,7 +660,7 @@ static int rr_unpack_from_buffer(READ_RECORD *info)
   info->unpack_counter++;
   return 0;
 }
-	/* cacheing of records from a database */
+	/* caching of records from a database */
 
 static const uint STRUCT_LENGTH= 3 + MAX_REFLENGTH;
 

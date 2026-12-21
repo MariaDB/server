@@ -2820,7 +2820,7 @@ Item_func_nullif::fix_length_and_dec(THD *thd)
       l_expr needs a special treatment, as it's referenced by both
       args[0] and args[2] initially.
 
-      args[2] is used to return the value. Afrer all transformations
+      args[2] is used to return the value. After all transformations
       (e.g. in fix_length_and_dec(), equal field propagation, etc)
       args[2] points to a an Item which preserves the exact data type and
       attributes (e.g. collation) of the original l_expr.
@@ -2971,7 +2971,7 @@ Item_func_nullif::fix_length_and_dec(THD *thd)
     - args[0] points to Item_func_conv_charset
     - args[0]->args[0] is equal to m_args0
     - args[1] points to Item_func_set_collation
-    - args[2] points is eqial to m_args0
+    - args[2] points is equal to m_args0
 
     In this case we remember and reuse m_arg0 during EXECUTE time as args[2].
 
@@ -4739,7 +4739,7 @@ bool Item_func_in::fix_length_and_dec(THD *thd)
       Note, prepare_predicant_and_values() aggregates this mixture as follows:
       - signed+unsigned produce &type_handler_newdecimal.
       - signed+signed or unsigned+unsigned produce &type_handler_slonglong
-      So we have extactly two distinct handlers.
+      So we have exactly two distinct handlers.
 
       The code below assumes that unsigned longlong is handled
       by &type_handler_slonglong in comparison context,

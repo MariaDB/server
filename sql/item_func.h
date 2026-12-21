@@ -1110,7 +1110,7 @@ public:
   virtual double real_op()= 0;
   Double_null to_double_null_op()
   {
-    // val_real() must be caleed on a separate line. See to_longlong_null()
+    // val_real() must be called on a separate line. See to_longlong_null()
     double nr= real_op();
     return Double_null(nr, null_value);
   }
