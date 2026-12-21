@@ -96,6 +96,31 @@ connect u2,127.0.0.1,u2,dwp11,,$port,,NOSSL;
 disconnect u2;
 # Round-trips: 2
 connection default;
+# 12. cached parsec key, the handshake announces native: the client
+#     signs without requesting the salt
+connect u,127.0.0.1,u,pwd11,,$port,,NOSSL;
+disconnect u;
+# Round-trips: 3
+connection default;
+# 13. cached parsec key, change user: the client signs without
+#     requesting the salt
+connect u2,127.0.0.1,u2,dwp11,,$port,,NOSSL;
+change_user u,pwd11,;
+disconnect u2;
+# Round-trips: 5
+connection default;
+# 14. the same with a server before 13.3: the client requests the salt
+# restart: --version=13.2.99
+connect u,127.0.0.1,u,pwd11,,$port,,NOSSL;
+disconnect u;
+# Round-trips: 4
+connection default;
+connect u2,127.0.0.1,u2,dwp11,,$port,,NOSSL;
+change_user u,pwd11,;
+disconnect u2;
+# Round-trips: 6
+connection default;
+# restart
 drop user u@'%';
 drop user u2@'%';
 set global default_authentication=default;

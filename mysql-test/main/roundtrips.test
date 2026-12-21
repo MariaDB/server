@@ -126,6 +126,42 @@ show global status like 'connection_init_auth';
 --exec $wait_counter
 --connection default
 
+--echo # 12. cached parsec key, the handshake announces native: the client
+--echo #     signs without requesting the salt
+--exec $counter
+--connect u,127.0.0.1,u,pwd11,,$port,,NOSSL
+--disconnect u
+--exec $wait_counter
+--connection default
+
+--echo # 13. cached parsec key, change user: the client signs without
+--echo #     requesting the salt
+--exec $counter
+--connect u2,127.0.0.1,u2,dwp11,,$port,,NOSSL
+--change_user u,pwd11
+--disconnect u2
+--exec $wait_counter
+--connection default
+
+--echo # 14. the same with a server before 13.3: the client requests the salt
+--let $restart_parameters=--version=13.2.99
+--source include/restart_mysqld.inc
+# restart_mysqld.inc uses $counter
+--let $counter=perl lib/roundtrips-mitm.pl --listen-on $port --connect-to $MASTER_MYPORT --report $report
+--exec $counter
+--connect u,127.0.0.1,u,pwd11,,$port,,NOSSL
+--disconnect u
+--exec $wait_counter
+--connection default
+--exec $counter
+--connect u2,127.0.0.1,u2,dwp11,,$port,,NOSSL
+--change_user u,pwd11
+--disconnect u2
+--exec $wait_counter
+--connection default
+--let $restart_parameters=
+--source include/restart_mysqld.inc
+
 drop user u@'%';
 drop user u2@'%';
 set global default_authentication=default;
