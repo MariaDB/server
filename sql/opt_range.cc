@@ -18057,15 +18057,10 @@ void print_range(String *out, const KEY_PART_INFO *key_part,
   {
     /*
       GEOM_FLAG ranges are always a single keypart (usable_key_parts == 1
-      for both RTREE and ARRAY), and the bytes are not necessarily a valid
+      for RTREE), and the bytes are not necessarily a valid
       key image for the field's own type -- print this one keypart
       directly instead of going through the generic, multi-keypart
-      print_key_value() below. Its store_length-based loop assumes an
-      ordinary key_part->length, which a JSON array key part doesn't have:
-      CAST(...AS...ARRAY) key parts are built with length=0 (there is no
-      fixed element length to give them), so store_length there degenerates
-      to just the blob-length-prefix size and the loop walks off past this
-      one keypart into whatever memory follows.
+      print_key_value() below.
     */
     if (key_part->field->type() == MYSQL_TYPE_GEOMETRY)
     {
@@ -18085,7 +18080,7 @@ void print_range(String *out, const KEY_PART_INFO *key_part,
                       range->start_key.length, image_type);
     }
     else
-      print_json_index_range(out, key_part, range, n_key_parts);
+      DBUG_ASSERT(0);           /* ARRAY keys do not reach this function */
     return;
   }
 

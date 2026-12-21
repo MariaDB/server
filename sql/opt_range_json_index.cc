@@ -41,7 +41,8 @@
      A SEL_ARG_ARRAY means "the array contains ANY of the points":
      - JSON_OVERLAPS: all points in one SEL_ARG_ARRAY.
      - MEMBER OF, JSON_CONTAINS ("contains ALL"): only the single point
-       with the fewest rows is kept; the WHERE clause is re-checked anyway.
+       with the fewest rows among the first eq_range_index_dive_limit points
+       is kept; the WHERE clause is re-checked anyway.
      Other conditions on the ARRAY key part (e.g. IS NULL) produce no range.
 
   3. AND/OR. key_and() and key_or() dispatch two SEL_ARG_ARRAYs to
@@ -56,11 +57,13 @@
      would (never ROR, no MRR).
 
   5. Execution. TRP_RANGE::make_quick() calls get_quick_select_json_index()
-     to build a QUICK_JSON_INDEX_SELECT. It reads all points in one
-     hlindex_read_first()/hlindex_read_next() scan. With several points a row
-     may be found more than once, so rowids are first collected in a Unique
-     and then rows are read in rowid order. Being a QUICK_MERGEABLE_SELECT,
-     it can also take part in index_merge (in rowid-only mode).
+     to build a QUICK_JSON_INDEX_SELECT. It does one hlindex read per point
+     using read_hlindex_row() scan. With several points a row may be found
+     more than once, so rowids are first collected in a Unique and then rows
+     are read in rowid order with one exception (read on). Being a
+     QUICK_MERGEABLE_SELECT, it can also take part in index_merge, which may
+     set a rowid-only mode, in which case rowids are streamed and
+     deduplication is done by index_merge's own Unique.
 
   6. Optimizer trace: ranges are shown as
      "(value) MEMBER OF json_col" (trace_json_index_ranges()).
@@ -672,8 +675,9 @@ int QUICK_JSON_INDEX_SELECT::get_next()
   }
 
   /*
-    One point (no duplicates are possible), or rowid-only mode: return
-    rows as we find them
+    One point (no duplicates are possible), or rowid-only mode (set by
+    index_merge, where deduplication is done by its own Unique):
+    return rows as we find them
   */
   if (!scan_started)
   {
@@ -830,24 +834,6 @@ static SEL_ARG *key_and_array(RANGE_OPT_PARAM *param, SEL_ARG_ARRAY *key1,
     swap_variables(SEL_ARG_ARRAY *, key1, key2);
   key2->use_count--;
   return key1;
-}
-
-
-/*
-  print_range() for a JSON array index range:
-  "(value) MEMBER OF json_array_column", not "col (value)"
-*/
-static void print_json_index_range(String *out, const KEY_PART_INFO *key_part,
-                                   const KEY_MULTI_RANGE *range,
-                                   uint n_key_parts)
-{
-  DBUG_ASSERT(0);
-  out->append('(');
-  key_part->field->table->hli->print_key(out, range->start_key.key,
-                                         range->start_key.length);
-  out->append(STRING_WITH_LEN(") MEMBER OF "));
-  print_keyparts_name(out, key_part, n_key_parts,
-                      range->start_key.keypart_map);
 }
 
 
