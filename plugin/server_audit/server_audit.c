@@ -965,6 +965,7 @@ static int sql_command_to_cmdtype(int sql_command)
     case SQLCOM_SELECT:
       return EVENT_QUERY_DML;
 
+    case SQLCOM_ALTER_USER:
     case SQLCOM_CREATE_USER:
     case SQLCOM_CREATE_ROLE:
     case SQLCOM_DROP_ROLE:
