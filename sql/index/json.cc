@@ -24,7 +24,7 @@
 #include <json_lib.h>
 #include "key.h"
 #include <math.h>
-#include "../../mysys/xxhash.h"
+#include <xxhash.h>
 
 /* our own JSON_VALUE tag used below */
 #define JSON_VALUE_XXH3 128
