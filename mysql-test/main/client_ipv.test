@@ -1,0 +1,96 @@
+--source include/not_embedded.inc
+--source include/have_log_bin.inc
+
+--echo #
+--echo # MDEV-41422: -4 and -6 restrict the address family
+--echo #
+
+--let $binlog= query_get_value(SHOW MASTER STATUS, File, 1)
+--let $tcp= --protocol=TCP -h 127.0.0.1
+--let $out= $MYSQLTEST_VARDIR/tmp/client_ipv.out
+CREATE TABLE t1 (a INT);
+--write_file $MYSQLTEST_VARDIR/tmp/t1.txt
+1
+EOF
+--write_file $MYSQLTEST_VARDIR/tmp/client_ipv_select.inc
+SELECT 1 AS a;
+EOF
+--write_file $MYSQLTEST_VARDIR/tmp/client_ipv_connect.inc
+connect (c1,127.0.0.1,root,,test,$MASTER_MYPORT);
+EOF
+
+--echo # both flags
+--replace_regex /.*--ipv4 and --ipv6 are mutually exclusive/CLIENT: --ipv4 and --ipv6 are mutually exclusive/
+--error 1
+--exec $MYSQL -4 -6 -e "SELECT 1" 2>&1
+--replace_regex /.*--ipv4 and --ipv6 are mutually exclusive/CLIENT: --ipv4 and --ipv6 are mutually exclusive/
+--error 1
+--exec $MYSQLADMIN -6 -4 ping 2>&1
+--replace_regex /.*--ipv4 and --ipv6 are mutually exclusive/CLIENT: --ipv4 and --ipv6 are mutually exclusive/
+--error 1
+--exec $MYSQL_BINLOG --ipv4 --ipv6 --read-from-remote-server $binlog 2>&1
+--replace_regex /.*--ipv4 and --ipv6 are mutually exclusive/CLIENT: --ipv4 and --ipv6 are mutually exclusive/
+--error 1
+--exec $MYSQL_CHECK -4 -6 test t1 2>&1
+--replace_regex /.*--ipv4 and --ipv6 are mutually exclusive/CLIENT: --ipv4 and --ipv6 are mutually exclusive/
+--error 1
+--exec $MYSQL_DUMP -4 -6 test t1 2>&1
+--replace_regex /.*--ipv4 and --ipv6 are mutually exclusive/CLIENT: --ipv4 and --ipv6 are mutually exclusive/
+--error 1
+--exec $MYSQL_IMPORT -4 -6 test $MYSQLTEST_VARDIR/tmp/t1.txt 2>&1
+--replace_regex /.*--ipv4 and --ipv6 are mutually exclusive/CLIENT: --ipv4 and --ipv6 are mutually exclusive/
+--error 1
+--exec $MYSQL_SHOW -4 -6 test 2>&1
+--replace_regex /.*--ipv4 and --ipv6 are mutually exclusive/CLIENT: --ipv4 and --ipv6 are mutually exclusive/
+--error 1
+--exec $MYSQL_SLAP -4 -6 --query="SELECT 1" 2>&1
+--replace_regex /.*--ipv4 and --ipv6 are mutually exclusive/CLIENT: --ipv4 and --ipv6 are mutually exclusive/
+--error 1
+--exec $MYSQL_TEST -4 -6 2>&1
+
+--echo # IPv6 lookup of an IPv4 literal, also in a connect command of mariadb-test
+--error 1
+--exec $MYSQL $tcp -6 -e "SELECT 1" >> $out 2>&1
+--error 1
+--exec $MYSQLADMIN $tcp -6 ping >> $out 2>&1
+--error 1
+--exec $MYSQL_BINLOG $tcp -6 --read-from-remote-server $binlog >> $out 2>&1
+--error 2
+--exec $MYSQL_CHECK $tcp -6 test t1 >> $out 2>&1
+--error 2
+--exec $MYSQL_DUMP $tcp -6 test t1 >> $out 2>&1
+--error 1
+--exec $MYSQL_IMPORT $tcp -6 test $MYSQLTEST_VARDIR/tmp/t1.txt >> $out 2>&1
+--error 1
+--exec $MYSQL_SHOW $tcp -6 test >> $out 2>&1
+--error 1
+--exec $MYSQL_SLAP $tcp -6 --query="SELECT 1" >> $out 2>&1
+--error 1
+--exec $MYSQL_TEST $tcp -6 < $MYSQLTEST_VARDIR/tmp/client_ipv_select.inc >> $out 2>&1
+--error 1
+--exec $MYSQL_TEST -6 < $MYSQLTEST_VARDIR/tmp/client_ipv_connect.inc >> $out 2>&1
+perl;
+open(F, "$ENV{MYSQLTEST_VARDIR}/tmp/client_ipv.out") or die "open: $!";
+while (<F>)
+{
+  print "Unknown server host '$1'\n" if /Unknown server host '([^']*)'/;
+}
+close(F);
+EOF
+
+--echo # IPv4 lookup reaches the server
+--exec $MYSQL $tcp -4 -e "SELECT 1" 2>&1
+--exec $MYSQLADMIN $tcp -4 ping 2>&1
+--exec $MYSQL_BINLOG $tcp -4 --read-from-remote-server $binlog > /dev/null
+--exec $MYSQL_CHECK $tcp -4 test t1 2>&1
+--exec $MYSQL_DUMP $tcp -4 test t1 > /dev/null
+--exec $MYSQL_IMPORT $tcp -4 test $MYSQLTEST_VARDIR/tmp/t1.txt 2>&1
+--exec $MYSQL_SHOW $tcp -4 test 2>&1
+--exec $MYSQL_SLAP $tcp -4 --create-schema=test --query="SELECT 1" --silent 2>&1
+--exec $MYSQL_TEST $tcp -4 < $MYSQLTEST_VARDIR/tmp/client_ipv_select.inc 2>&1
+
+--remove_file $out
+--remove_file $MYSQLTEST_VARDIR/tmp/t1.txt
+--remove_file $MYSQLTEST_VARDIR/tmp/client_ipv_select.inc
+--remove_file $MYSQLTEST_VARDIR/tmp/client_ipv_connect.inc
+DROP TABLE t1;
