@@ -1,0 +1,48 @@
+--echo #
+--echo # MDEV-42552 Stored functions can send a result set to the client
+--echo #
+--echo # sp_get_flags_for_command() did not mark XA RECOVER, SHOW TRIGGERS,
+--echo # SHOW PLUGINS, SHOW PROFILE[S], SHOW CREATE SERVER and HELP as
+--echo # statements that return a result set. A stored function with one of
+--echo # them was created, and sent the result set to the client.
+
+CREATE TABLE t1 (a INT);
+CREATE SERVER s1 FOREIGN DATA WRAPPER mysql OPTIONS (HOST '127.0.0.1');
+
+DELIMITER $$;
+--error ER_SP_NO_RETSET
+CREATE FUNCTION f_chk() RETURNS INT BEGIN CHECKSUM TABLE t1; RETURN 1; END;
+$$
+--error ER_SP_NO_RETSET
+CREATE FUNCTION f_xa() RETURNS INT BEGIN XA RECOVER; RETURN 1; END;
+$$
+--error ER_SP_NO_RETSET
+CREATE FUNCTION f_trg() RETURNS INT BEGIN SHOW TRIGGERS; RETURN 1; END;
+$$
+--error ER_SP_NO_RETSET
+CREATE FUNCTION f_plg() RETURNS INT BEGIN SHOW PLUGINS; RETURN 1; END;
+$$
+--error ER_SP_NO_RETSET
+CREATE FUNCTION f_prof() RETURNS INT BEGIN SHOW PROFILE; RETURN 1; END;
+$$
+--error ER_SP_NO_RETSET
+CREATE FUNCTION f_profs() RETURNS INT BEGIN SHOW PROFILES; RETURN 1; END;
+$$
+--error ER_SP_NO_RETSET
+CREATE FUNCTION f_srv() RETURNS INT BEGIN SHOW CREATE SERVER s1; RETURN 1; END;
+$$
+
+DELIMITER ;$$
+DELIMITER $$;
+CREATE PROCEDURE p_xa() XA RECOVER;
+$$
+CREATE FUNCTION g_xa() RETURNS INT BEGIN CALL p_xa(); RETURN 1; END;
+$$
+DELIMITER ;$$
+
+--error ER_SP_NO_RETSET
+SELECT g_xa();
+DROP PROCEDURE p_xa;
+DROP FUNCTION g_xa;
+DROP SERVER s1;
+DROP TABLE t1;
