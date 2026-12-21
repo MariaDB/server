@@ -321,12 +321,8 @@ DROP TABLE t9;
 --echo #
 --echo # The declared element type (UNSIGNED / CHAR(20) / ...) isn't stored
 --echo # anywhere -- see Key::ARRAY handling in sql_table.cc -- so it can't be
---echo # reproduced; SHOW CREATE TABLE prints CAST(... AS JSON ARRAY) instead,
---echo # JSON being a bare placeholder cast_type (sql_yacc.yy), equivalent to
---echo # LONGTEXT, until MDEV-38740 makes JSON a real data type. The base
---echo # column itself is unaffected by that -- it prints as a real "json"
---echo # column (Field_blob::sql_type(), see is_literal_json_field() in
---echo # sql_type_json.cc), so it re-parses back into a genuine JSON-typed
+--echo # reproduced; SHOW CREATE TABLE prints CAST(... AS JSON ARRAY) instead.
+--echo # The base column prints as "json", so it re-parses back into a JSON
 --echo # column, same as the original
 CREATE TABLE t10 (
   id INT PRIMARY KEY,
@@ -337,9 +333,8 @@ CREATE TABLE t10 (
 SHOW CREATE TABLE t10;
 DROP TABLE t10;
 
---echo # CAST(... AS JSON) is now a general placeholder cast_type, not
---echo # specific to array index definitions -- it's just LONGTEXT, with
---echo # no validation of its own (MDEV-38740 will give it real semantics)
+--echo # CAST(... AS JSON) is a general cast to the JSON type, not specific
+--echo # to array index definitions: it validates its argument
 SELECT CAST('not valid json either' AS JSON) AS value,
        CHARSET(CAST('x' AS JSON)) AS cs, COLLATION(CAST('x' AS JSON)) AS col;
 
@@ -431,8 +426,8 @@ DROP TABLE t11b;
 
 --echo #
 --echo # 12. Not a flat array of scalars: scalars are indexed at any depth,
---echo # objects are skipped. Only malformed JSON (needs check_constraint_checks=0
---echo # to get past CHECK(JSON_VALID())) is an error, an ignorable one
+--echo # objects are skipped. Only a value the index can't encode (a number
+--echo # out of the double range) is an error, an ignorable one
 --echo #
 CREATE TABLE t12 (
   id INT PRIMARY KEY,
@@ -448,12 +443,9 @@ INSERT INTO t12 VALUES (2, '42');
 INSERT INTO t12 VALUES (3, '[1, [2, 3]]');
 INSERT INTO t12 VALUES (4, '[1, {"a": 1}]');
 
---echo # not valid JSON
-SET @save_check_constraint= @@check_constraint_checks;
-SET check_constraint_checks= 0;
+--echo # valid JSON, but a number out of the double range
 --error ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
-INSERT INTO t12 VALUES (5, '[1, 2');
-SET check_constraint_checks= @save_check_constraint;
+INSERT INTO t12 VALUES (5, '[1, 1e999]');
 
 --echo # the base row of a failed INSERT is already written by the time
 --echo # json_index::insert_row() notices the problem (see handler.cc's
@@ -485,9 +477,7 @@ CREATE TABLE t12 (
   tags JSON NOT NULL,
   INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
 );
-SET check_constraint_checks= 0;
-INSERT IGNORE INTO t12 VALUES (10, '[3, 4]'), (11, 'not json'), (12, '[5, 6]');
-SET check_constraint_checks= @save_check_constraint;
+INSERT IGNORE INTO t12 VALUES (10, '[3, 4]'), (11, '[1e999]'), (12, '[5, 6]');
 
 --echo # all three rows are there -- IGNORE doesn't drop the row, only the
 --echo # (impossible) array index entry for the one that can't be indexed
@@ -505,7 +495,7 @@ SELECT id FROM t12 WHERE 5 MEMBER OF (tags);
 --echo # corruption, so json_index::delete_row()
 --echo # (called to remove the old array's hlindex entries, whether by an
 --echo # explicit DELETE or by UPDATE replacing the value) must treat
---echo # "can't reparse this value" the same as "found no entries to
+--echo # "can't encode this value" the same as "found no entries to
 --echo # delete", not as an error
 --echo #
 
@@ -520,9 +510,7 @@ SELECT * FROM t12;
 --echo # of the (nonexistent) old entries must not block indexing the new
 --echo # value. INSERT IGNORE here only to get the bad value stored to begin
 --echo # with (see section 13)
-SET check_constraint_checks= 0;
-INSERT IGNORE INTO t12 VALUES (13, 'still bad');
-SET check_constraint_checks= @save_check_constraint;
+INSERT IGNORE INTO t12 VALUES (13, '[1e999]');
 UPDATE t12 SET tags = '[7, 8]' WHERE id=13;
 SELECT id FROM t12 WHERE 7 MEMBER OF (tags);
 

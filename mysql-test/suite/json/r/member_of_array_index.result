@@ -342,12 +342,8 @@ DROP TABLE t9;
 #
 # The declared element type (UNSIGNED / CHAR(20) / ...) isn't stored
 # anywhere -- see Key::ARRAY handling in sql_table.cc -- so it can't be
-# reproduced; SHOW CREATE TABLE prints CAST(... AS JSON ARRAY) instead,
-# JSON being a bare placeholder cast_type (sql_yacc.yy), equivalent to
-# LONGTEXT, until MDEV-38740 makes JSON a real data type. The base
-# column itself is unaffected by that -- it prints as a real "json"
-# column (Field_blob::sql_type(), see is_literal_json_field() in
-# sql_type_json.cc), so it re-parses back into a genuine JSON-typed
+# reproduced; SHOW CREATE TABLE prints CAST(... AS JSON ARRAY) instead.
+# The base column prints as "json", so it re-parses back into a JSON
 # column, same as the original
 CREATE TABLE t10 (
 id INT PRIMARY KEY,
@@ -363,13 +359,14 @@ t10	CREATE TABLE `t10` (
   KEY `arr_idx` (CAST(`tags` AS JSON ARRAY))
 \)
 DROP TABLE t10;
-# CAST(... AS JSON) is now a general placeholder cast_type, not
-# specific to array index definitions -- it's just LONGTEXT, with
-# no validation of its own (MDEV-38740 will give it real semantics)
+# CAST(... AS JSON) is a general cast to the JSON type, not specific
+# to array index definitions: it validates its argument
 SELECT CAST('not valid json either' AS JSON) AS value,
 CHARSET(CAST('x' AS JSON)) AS cs, COLLATION(CAST('x' AS JSON)) AS col;
 value	cs	col
-not valid json either	utf8mb4	utf8mb4_bin
+NULL	utf8mb4	utf8mb4_bin
+Warnings:
+Warning	1292	Truncated incorrect JSON value: 'not valid json either'
 # CAST(... AS JSON ARRAY) still requires a genuine JSON column, same
 # as any other element type would
 CREATE TABLE t10 (
@@ -479,8 +476,8 @@ id
 DROP TABLE t11b;
 #
 # 12. Not a flat array of scalars: scalars are indexed at any depth,
-# objects are skipped. Only malformed JSON (needs check_constraint_checks=0
-# to get past CHECK(JSON_VALID())) is an error, an ignorable one
+# objects are skipped. Only a value the index can't encode (a number
+# out of the double range) is an error, an ignorable one
 #
 CREATE TABLE t12 (
 id INT PRIMARY KEY,
@@ -493,12 +490,9 @@ INSERT INTO t12 VALUES (2, '42');
 # an array, but one of its elements is itself an array/object
 INSERT INTO t12 VALUES (3, '[1, [2, 3]]');
 INSERT INTO t12 VALUES (4, '[1, {"a": 1}]');
-# not valid JSON
-SET @save_check_constraint= @@check_constraint_checks;
-SET check_constraint_checks= 0;
-INSERT INTO t12 VALUES (5, '[1, 2');
-ERROR 22007: Incorrect json value: '[1, 2' for column `test`.`t12`.`tags` at row 1
-SET check_constraint_checks= @save_check_constraint;
+# valid JSON, but a number out of the double range
+INSERT INTO t12 VALUES (5, '[1, 1e999]');
+ERROR 22007: Incorrect json value: '[1, 1e999]' for column `test`.`t12`.`tags` at row 1
 # the base row of a failed INSERT is already written by the time
 # json_index::insert_row() notices the problem (see handler.cc's
 # ha_write_row(): the hlindex insert happens after, not instead of,
@@ -530,17 +524,15 @@ id INT PRIMARY KEY,
 tags JSON NOT NULL,
 INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
 );
-SET check_constraint_checks= 0;
-INSERT IGNORE INTO t12 VALUES (10, '[3, 4]'), (11, 'not json'), (12, '[5, 6]');
+INSERT IGNORE INTO t12 VALUES (10, '[3, 4]'), (11, '[1e999]'), (12, '[5, 6]');
 Warnings:
-Warning	1366	Incorrect json value: 'not json' for column `test`.`t12`.`tags` at row 2
-SET check_constraint_checks= @save_check_constraint;
+Warning	1366	Incorrect json value: '[1e999]' for column `test`.`t12`.`tags` at row 2
 # all three rows are there -- IGNORE doesn't drop the row, only the
 # (impossible) array index entry for the one that can't be indexed
 SELECT * FROM t12;
 id	tags
 10	[3, 4]
-11	not json
+11	[1e999]
 12	[5, 6]
 # the un-indexable row is simply invisible to an indexed MEMBER OF
 # lookup -- as it must be: it has no array to search to begin with
@@ -556,7 +548,7 @@ id
 # corruption, so json_index::delete_row()
 # (called to remove the old array's hlindex entries, whether by an
 # explicit DELETE or by UPDATE replacing the value) must treat
-# "can't reparse this value" the same as "found no entries to
+# "can't encode this value" the same as "found no entries to
 # delete", not as an error
 #
 # delete the un-indexable row from 13: used to fail with the same
@@ -571,11 +563,9 @@ id	tags
 # of the (nonexistent) old entries must not block indexing the new
 # value. INSERT IGNORE here only to get the bad value stored to begin
 # with (see section 13)
-SET check_constraint_checks= 0;
-INSERT IGNORE INTO t12 VALUES (13, 'still bad');
+INSERT IGNORE INTO t12 VALUES (13, '[1e999]');
 Warnings:
-Warning	1366	Incorrect json value: 'still bad' for column `test`.`t12`.`tags` at row 1
-SET check_constraint_checks= @save_check_constraint;
+Warning	1366	Incorrect json value: '[1e999]' for column `test`.`t12`.`tags` at row 1
 UPDATE t12 SET tags = '[7, 8]' WHERE id=13;
 SELECT id FROM t12 WHERE 7 MEMBER OF (tags);
 id

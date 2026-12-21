@@ -36,6 +36,6 @@ EXPLAIN SELECT id FROM t1 WHERE 5 MEMBER OF (tags);
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 1	SIMPLE	t1	range	arr_idx	arr_idx	19	NULL	1	Using where
 Warnings:
-Warning	4283	Failed to match the stats from replay context with the optimizer stats: db1.t1 with key_number 1, key 5 doesn't exist in hl_records_in_range_calls
+Warning	4287	Failed to match the stats from replay context with the optimizer stats: db1.t1 with key_number 1, key 5 doesn't exist in hl_records_in_range_calls
 set optimizer_replay_context='';
 drop database db1;

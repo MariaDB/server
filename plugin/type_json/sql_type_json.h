@@ -17,6 +17,11 @@ public:
 
   const Type_collection *type_collection() const override;
   uint get_column_attributes() const override { return ATTR_NONE; }
+  bool Key_part_spec_init_json(Key_part_spec *part,
+                               const Column_definition &def) const override
+  {
+    return no_part_keypart(part);
+  }
 
   bool Column_definition_set_attributes(THD *thd,
                                         Column_definition *def,

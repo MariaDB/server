@@ -44,7 +44,7 @@ id
 104
 DROP TABLE t1;
 #
-# A row with malformed JSON value can't be indexed and must
+# A row with a number out of the double range can't be indexed and must
 # not leave InnoDB with a half-written row: the hlindex insert
 # (TABLE::hlindexes_on_insert(), called from handler::ha_write_row()
 # right after the base row write) fails only after the base row
@@ -57,10 +57,8 @@ id INT PRIMARY KEY,
 tags JSON NOT NULL,
 INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
 ) ENGINE=InnoDB;
-SET @save_check_constraint= @@check_constraint_checks;
-SET check_constraint_checks= 0;
-INSERT INTO t2 VALUES (1, 'not json');
-ERROR 22007: Incorrect json value: 'not json' for column `test`.`t2`.`tags` at row 1
+INSERT INTO t2 VALUES (1, '[1e999]');
+ERROR 22007: Incorrect json value: '[1e999]' for column `test`.`t2`.`tags` at row 1
 # nothing committed, and the table is not actually damaged
 SELECT * FROM t2;
 id	tags
@@ -68,9 +66,8 @@ CHECK TABLE t2;
 Table	Op	Msg_type	Msg_text
 test.t2	check	status	OK
 # same for a multi-row INSERT with one bad row: all-or-nothing
-INSERT INTO t2 VALUES (1, '[1, 2]'), (2, 'not json'), (3, '[3, 4]');
-ERROR 22007: Incorrect json value: 'not json' for column `test`.`t2`.`tags` at row 2
-SET check_constraint_checks= @save_check_constraint;
+INSERT INTO t2 VALUES (1, '[1, 2]'), (2, '[1e999]'), (3, '[3, 4]');
+ERROR 22007: Incorrect json value: '[1e999]' for column `test`.`t2`.`tags` at row 2
 SELECT * FROM t2;
 id	tags
 # the table must still be perfectly usable afterwards

@@ -40,7 +40,7 @@ SELECT id FROM t1 WHERE 5 MEMBER OF (tags);
 DROP TABLE t1;
 
 --echo #
---echo # A row with malformed JSON value can't be indexed and must
+--echo # A row with a number out of the double range can't be indexed and must
 --echo # not leave InnoDB with a half-written row: the hlindex insert
 --echo # (TABLE::hlindexes_on_insert(), called from handler::ha_write_row()
 --echo # right after the base row write) fails only after the base row
@@ -54,10 +54,8 @@ CREATE TABLE t2 (
   INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
 ) ENGINE=InnoDB;
 
-SET @save_check_constraint= @@check_constraint_checks;
-SET check_constraint_checks= 0;
 --error ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
-INSERT INTO t2 VALUES (1, 'not json');
+INSERT INTO t2 VALUES (1, '[1e999]');
 
 --echo # nothing committed, and the table is not actually damaged
 SELECT * FROM t2;
@@ -65,8 +63,7 @@ CHECK TABLE t2;
 
 --echo # same for a multi-row INSERT with one bad row: all-or-nothing
 --error ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
-INSERT INTO t2 VALUES (1, '[1, 2]'), (2, 'not json'), (3, '[3, 4]');
-SET check_constraint_checks= @save_check_constraint;
+INSERT INTO t2 VALUES (1, '[1, 2]'), (2, '[1e999]'), (3, '[3, 4]');
 SELECT * FROM t2;
 
 --echo # the table must still be perfectly usable afterwards
