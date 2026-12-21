@@ -391,10 +391,37 @@ static void get_create_view_stmt(THD *thd, TABLE_LIST *table, String *name,
 }
 
 
+/*
+  Append "<prefix><mode as string>'" to the script, e.g. prefix
+  "SET sql_mode='". The caller adds the statement terminator.
+  Returns true on error.
+*/
+static bool append_sql_mode_assignment(THD *thd, sql_mode_t mode,
+                                       const char *prefix, size_t prefix_len,
+                                       String *out)
+{
+  LEX_CSTRING str;
+  if (sql_mode_string_representation(thd, mode, &str))
+    return true;
+  return out->append(prefix, prefix_len) || out->append(str) ||
+         out->append('\'');
+}
+
+/*
+  The sql_mode the replay script runs under until the recorded query: the
+  recorded mode, but with backslash escaping on, as the script's body is
+  escaped with backslashes. get_create_table_stmt() must restore the same mode.
+*/
+static sql_mode_t opt_ctx_script_sql_mode(sql_mode_t recorded)
+{
+  return recorded & ~MODE_NO_BACKSLASH_ESCAPES;
+}
+
 static bool get_create_table_stmt(THD *thd, TABLE_LIST *tbl, String *ddl)
 {
   const sql_mode_t bad_modes= MODE_ORACLE|
-                              MODE_NO_TABLE_OPTIONS;
+                              MODE_NO_TABLE_OPTIONS|
+                              MODE_NO_BACKSLASH_ESCAPES;
   bool res= false;
   bool restore_mode= false;
   sql_mode_t saved_mode= thd->variables.sql_mode;
@@ -413,22 +440,26 @@ static bool get_create_table_stmt(THD *thd, TABLE_LIST *tbl, String *ddl)
   /*
     Some @@sql_mode settings prevent printing of essential table options like
     ENGINE=....
+    MODE_NO_BACKSLASH_ESCAPES is also treated as bad, so that the DDL text
+    does not depend on it.
     If these are enabled
     - Temporarily turn them off.
     - Write appropriate "SET sql_mode=..." into the SQL script we're producing.
-      Note that we've captured @@sql_mode as a "relevant system variable", so
-      that the replay side will have the same value.
+      dump_sql_script() puts the recorded @@sql_mode back only for the
+      recorded query, so the restore below goes back to the script's mode.
   */
   if (thd->variables.sql_mode & bad_modes)
   {
     sql_mode_t compatible_modes= thd->variables.sql_mode & ~bad_modes;
     thd->variables.sql_mode= compatible_modes;
     restore_mode= true;
-    LEX_CSTRING str;
-    sql_mode_string_representation(thd, compatible_modes, &str);
-    ddl->append(STRING_WITH_LEN("SET sql_mode='"));
-    ddl->append(str);
-    ddl->append(STRING_WITH_LEN("';\n"));
+    if (append_sql_mode_assignment(thd, compatible_modes,
+                                   STRING_WITH_LEN("SET sql_mode='"), ddl) ||
+        ddl->append(STRING_WITH_LEN(";\n")))
+    {
+      thd->variables.sql_mode= saved_mode;
+      return true;
+    }
   }
 
   /* CREATE TABLE should specify the database if it's not the current one */
@@ -443,13 +474,11 @@ static bool get_create_table_stmt(THD *thd, TABLE_LIST *tbl, String *ddl)
   if (restore_mode)
   {
     thd->variables.sql_mode= saved_mode;
-    LEX_CSTRING str;
-    sql_mode_string_representation(thd, saved_mode, &str);
-
-    ddl->append(STRING_WITH_LEN(";\n"));
-    ddl->append(STRING_WITH_LEN("SET sql_mode='"));
-    ddl->append(str);
-    ddl->append(STRING_WITH_LEN("';\n"));
+    if (ddl->append(STRING_WITH_LEN(";\n")) ||
+        append_sql_mode_assignment(thd, opt_ctx_script_sql_mode(saved_mode),
+                                   STRING_WITH_LEN("SET sql_mode='"), ddl))
+      res= true;
+    /* No terminator: the caller appends ";\n" after the DDL. */
   }
   return res;
 }
@@ -466,7 +495,6 @@ static const char *opt_ctx_sys_vars[]=
   "timestamp",
   "time_zone",
   "old_mode",
-  "sql_mode",
   "in_predicate_conversion_threshold",
   "sort_buffer_size",
   "note_verbosity",
@@ -481,8 +509,14 @@ static const char *opt_ctx_sys_vars[]=
 static const char *read_only_info_sys_vars[]= {
     "version", "version_source_revision", NULL};
 
+/*
+  sql_mode is handled on its own in dump_sql_script(). Everything the recorder
+  writes is escaped with backslashes, so the script must not turn backslash
+  escaping off before the recorded query.
+*/
 static const char *excluded_sys_vars[]= {"optimizer_replay_context",
-                                         "optimizer_record_context", NULL};
+                                         "optimizer_record_context",
+                                         "sql_mode", NULL};
 
 static bool is_var_in_list(const char **sys_vars, const char *var_name)
 {
@@ -585,8 +619,9 @@ static void store_system_variables(THD *thd, String &script)
         script.append(pos, len);
         break;
       default:
+        /* The script reads this with backslash escaping on. */
         script.append(STRING_WITH_LEN("'"));
-        script.append(pos, len);
+        script.append_for_single_quote(pos, len);
         script.append(STRING_WITH_LEN("'"));
         break;
       }
@@ -933,6 +968,26 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
 
   sql_script.set_charset(system_charset_info);
   sql_script.append(STRING_WITH_LEN("SET NAMES utf8mb4;\n\n"));
+
+  /*
+    The table definitions, the statistics rows, the const rows and the context
+    blob below are all escaped with backslashes. Keep the recorded sql_mode
+    but with backslash escaping on while the script reads them back, and put
+    the exact recorded sql_mode in place only for the recorded query itself.
+  */
+  if (append_sql_mode_assignment(thd, thd->variables.sql_mode,
+                                 STRING_WITH_LEN("SET @opt_context_sql_mode='"),
+                                 &sql_script) ||
+      sql_script.append(STRING_WITH_LEN(";\n")) ||
+      append_sql_mode_assignment(
+          thd, opt_ctx_script_sql_mode(thd->variables.sql_mode),
+          STRING_WITH_LEN("SET sql_mode='"), &sql_script) ||
+      sql_script.append(STRING_WITH_LEN(";\n")))
+  {
+    res= true;
+    goto end;
+  }
+  sql_script.append(STRING_WITH_LEN("\n"));
   store_optimizer_costs("heap", &heap_optimizer_costs, sys_vars_script);
   store_optimizer_costs("temp_table", &tmp_table_optimizer_costs,
                         sys_vars_script);
@@ -967,6 +1022,7 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
   sql_script.append(thd->variables.collation_connection->coll_name);
   sql_script.append(STRING_WITH_LEN(";\n"));
 
+  sql_script.append(STRING_WITH_LEN("SET sql_mode=@opt_context_sql_mode;\n"));
   sql_script.append(thd->query(), thd->query_length());
   sql_script.append(STRING_WITH_LEN(";\n\n"));
   sql_script.append(STRING_WITH_LEN("set optimizer_replay_context='';\n\n"));
