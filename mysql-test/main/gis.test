@@ -3626,4 +3626,13 @@ INSERT INTO t1 VALUES (1, NULL, POINT(0,0)), (2, POINT(0,0), POINT(3,4)), (3, PO
 SELECT id, ST_Distance(a, b) d, ST_Distance(a, b) IS NULL n FROM t1 ORDER BY id;
 DROP TABLE t1;
 
+--echo #
+--echo # MDEV-43910: Server crash (SIGSEGV) in Item_func_distance::val_real on derived table
+--echo #
+SELECT 1 FROM (
+  SELECT ST_GeomFromText('LINESTRING(0 0, 1 1, 2 0)') AS a,
+         ST_GeomFromText('LINESTRING(10 10, 11 11, 12 10)') AS b
+) AS t
+WHERE ST_Distance(a, b) > 0;
+
 --echo # End of 10.11 tests
