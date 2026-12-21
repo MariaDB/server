@@ -3087,37 +3087,6 @@ void Item_sum_bit::reset_binary_accumulator()
 
 
 /*
-  Check if a value is the neutral value of the declared length.
-
-  Such a value is what an aggregate over an empty set returns, e.g. from
-  a Spider data node without rows, or what is kept in a temporary table
-  field for a group without non-NULL values yet. It can not be told from
-  a real value, but combining it does not change the result, so it can
-  be skipped. It must be skipped when the real values are shorter than
-  the declared length.
-
-  As a consequence, a real partial result that equals the neutral value
-  of the declared length is not checked against the length of the other
-  values: with Spider, values of different lengths on different data
-  nodes give no ER_INVALID_BITWISE_OPERANDS_SIZE in this case, while
-  they do without the pushdown.
-*/
-
-bool Item_sum_bit::is_binary_neutral(const uchar *ptr, size_t length) const
-{
-  if (length != m_binary_length)
-    return false;
-  const uchar neutral= binary_neutral_byte();
-  for (uint i= 0; i < m_binary_length; i++)
-  {
-    if (ptr[i] != neutral)
-      return false;
-  }
-  return true;
-}
-
-
-/*
   Check that a value has the same length as the values aggregated so far.
   The first value sets the length of the result.
 
@@ -3169,7 +3138,13 @@ bool Item_sum_bit::add()
     if (unlikely(direct_added))
     {
       direct_added= FALSE;
-      if (is_binary_neutral(direct_binary_value, direct_binary_length))
+      /*
+        An empty data node returns an empty string. A data node where all
+        values are empty strings returns the same, so with Spider an empty
+        string and a longer value on different data nodes give no
+        ER_INVALID_BITWISE_OPERANDS_SIZE.
+      */
+      if (!direct_binary_length)
         return false;                           /* Nothing to combine */
       return add_binary(direct_binary_value, direct_binary_length);
     }
@@ -3716,7 +3691,8 @@ void Item_sum_bit::update_field()
       direct_added= direct_reseted_field= FALSE;
       value= direct_binary_value;
       value_length= direct_binary_length;
-      if (is_binary_neutral(value, value_length))
+      /* An empty data node returns an empty string, see add() */
+      if (!value_length)
         return;                                 /* The field is unchanged */
     }
     else
@@ -3729,16 +3705,17 @@ void Item_sum_bit::update_field()
     }
 
     /*
-      The field holds the neutral value of the declared length until the
-      first value of the group is aggregated.
+      The field holds an empty string until the first value of the group
+      is aggregated.
     */
     StringBuffer<MAX_BITWISE_AGGREGATE_BINARY_LENGTH> tmp(&my_charset_bin);
     String *res= result_field->val_str(&tmp, &tmp);
     DBUG_ASSERT(res->length() <= m_binary_length);
-    reset_binary_accumulator();
-    if (!is_binary_neutral((const uchar*) res->ptr(), res->length()))
+    clear();
+    if (res->length())
     {
-      m_value_length= res->length();
+      m_value_length_seen= true;
+      m_value_length= m_prev_value_length= res->length();
       memcpy(m_binary_value, res->ptr(), m_value_length);
     }
     if (add_binary(value, value_length))

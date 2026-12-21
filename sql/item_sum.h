@@ -1597,7 +1597,6 @@ protected:
   */
   uint binary_result_length() const
   { return m_value_length ; }
-  bool is_binary_neutral(const uchar *ptr, size_t length) const;
   bool check_binary_value_length(size_t length);
   bool add_binary(const uchar *ptr, size_t length);
   uchar *prepare_binary_window_result(uint *length);

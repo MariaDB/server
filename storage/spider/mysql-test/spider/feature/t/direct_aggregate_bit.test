@@ -152,7 +152,7 @@ eval $query;
 INSERT INTO t4_1 SELECT id - 10, grp, val_bin, val_int FROM t4_2;
 DELETE FROM t4_2;
 eval $query;
---echo # Both data nodes are empty: the neutral values of the declared length
+--echo # Both data nodes are empty: empty strings, as without Spider
 DELETE FROM t4_1;
 eval $query;
 --enable_ps2_protocol
@@ -195,13 +195,23 @@ eval $query_group;
 eval $query_window;
 SET spider_direct_aggregate= DEFAULT;
 
---echo # Known difference: a partial result that equals the neutral value of
---echo # the declared length is skipped (see is_binary_neutral()), so its
---echo # length is not checked against the length of the other values
+--echo # A partial result that equals the neutral value of the declared
+--echo # length is a value, its length is checked
+--error ER_INVALID_BITWISE_OPERANDS_SIZE
 SELECT HEX(BIT_OR(val_bin)) FROM t6_s WHERE grp = 4;
 SET spider_direct_aggregate= 0;
 --error ER_INVALID_BITWISE_OPERANDS_SIZE
 SELECT HEX(BIT_OR(val_bin)) FROM t6_s WHERE grp = 4;
+SET spider_direct_aggregate= DEFAULT;
+
+--echo # Known difference: a data node where all values are empty strings
+--echo # returns the same as an empty data node, so the length of the empty
+--echo # string is not checked against the length of the other values
+INSERT INTO t6_s VALUES (4, 5, x''), (14, 5, x'FF');
+SELECT HEX(BIT_OR(val_bin)) FROM t6_s WHERE grp = 5;
+SET spider_direct_aggregate= 0;
+--error ER_INVALID_BITWISE_OPERANDS_SIZE
+SELECT HEX(BIT_OR(val_bin)) FROM t6_s WHERE grp = 5;
 SET spider_direct_aggregate= DEFAULT;
 DROP TABLE t6_s, t6_1, t6_2;
 

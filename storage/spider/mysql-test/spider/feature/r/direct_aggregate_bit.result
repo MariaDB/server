@@ -149,7 +149,7 @@ grp	o	a	x	io	ia	ix
 2	FFFF	0000	FFFF	FFFF	0	FFFF
 3	5678	5678	5678	5678	5678	5678
 4	1234	1234	1234	1234	1234	1234
-5	0000	FFFF	0000	0	FFFFFFFFFFFFFFFF	0
+5				0	FFFFFFFFFFFFFFFF	0
 6	ABCD	ABCD	ABCD	ABCD	ABCD	ABCD
 SHOW STATUS LIKE 'Spider_direct_aggregate';
 Variable_name	Value
@@ -167,7 +167,7 @@ grp	o	a	x	io	ia	ix
 2	FFFF	0000	FFFF	FFFF	0	FFFF
 3	5678	5678	5678	5678	5678	5678
 4	1234	1234	1234	1234	1234	1234
-5	0000	FFFF	0000	0	FFFFFFFFFFFFFFFF	0
+5				0	FFFFFFFFFFFFFFFF	0
 6	ABCD	ABCD	ABCD	ABCD	ABCD	ABCD
 SET spider_direct_aggregate= DEFAULT;
 # Empty data nodes do not change the result, also when the values
@@ -191,7 +191,7 @@ HEX(BIT_XOR(val_int)) AS ix
 FROM t4_s;
 o	a	x	io	ia	ix
 FFFF	0008	0245	8FFF00000000FFFF	0	8FFF000000000DBA
-# Both data nodes are empty: the neutral values of the declared length
+# Both data nodes are empty: empty strings, as without Spider
 DELETE FROM t4_1;
 SELECT HEX(BIT_OR(val_bin)) AS o, HEX(BIT_AND(val_bin)) AS a,
 HEX(BIT_XOR(val_bin)) AS x,
@@ -199,7 +199,7 @@ HEX(BIT_OR(val_int)) AS io, HEX(BIT_AND(val_int)) AS ia,
 HEX(BIT_XOR(val_int)) AS ix
 FROM t4_s;
 o	a	x	io	ia	ix
-00000000	FFFFFFFF	00000000	0	FFFFFFFFFFFFFFFF	0
+			0	FFFFFFFFFFFFFFFF	0
 DROP TABLE t4_s, t4_1, t4_2;
 # The values of a group come from several data nodes and have
 # different lengths: ER_INVALID_BITWISE_OPERANDS_SIZE, as without
@@ -249,15 +249,24 @@ grp	v
 4	00000000
 4	FF
 SET spider_direct_aggregate= DEFAULT;
-# Known difference: a partial result that equals the neutral value of
-# the declared length is skipped (see is_binary_neutral()), so its
-# length is not checked against the length of the other values
+# A partial result that equals the neutral value of the declared
+# length is a value, its length is checked
 SELECT HEX(BIT_OR(val_bin)) FROM t6_s WHERE grp = 4;
-HEX(BIT_OR(val_bin))
-FF
+ERROR HY000: Mismatched length of operands for bitwise operator: 1 and 4
 SET spider_direct_aggregate= 0;
 SELECT HEX(BIT_OR(val_bin)) FROM t6_s WHERE grp = 4;
 ERROR HY000: Mismatched length of operands for bitwise operator: 1 and 4
+SET spider_direct_aggregate= DEFAULT;
+# Known difference: a data node where all values are empty strings
+# returns the same as an empty data node, so the length of the empty
+# string is not checked against the length of the other values
+INSERT INTO t6_s VALUES (4, 5, x''), (14, 5, x'FF');
+SELECT HEX(BIT_OR(val_bin)) FROM t6_s WHERE grp = 5;
+HEX(BIT_OR(val_bin))
+FF
+SET spider_direct_aggregate= 0;
+SELECT HEX(BIT_OR(val_bin)) FROM t6_s WHERE grp = 5;
+ERROR HY000: Mismatched length of operands for bitwise operator: 1 and 0
 SET spider_direct_aggregate= DEFAULT;
 DROP TABLE t6_s, t6_1, t6_2;
 # Partial results that can not be merged. The definitions of the
