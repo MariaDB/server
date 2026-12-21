@@ -9575,6 +9575,10 @@ String *Item_cache_wrapper::val_str(String* str)
     DBUG_RETURN(tmp);
   }
 
+  /* The cache column has up to DECIMAL_MAX_SCALE fraction digits. */
+  if (result_type() == DECIMAL_RESULT)
+    DBUG_RETURN(VDec(this).to_string_round(str, decimals));
+
   if ((cached_value= check_cache()))
   {
     String *tmp= cached_value->val_str(str);
