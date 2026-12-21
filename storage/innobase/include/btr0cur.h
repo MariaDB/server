@@ -468,10 +468,13 @@ the right leaf parent. After the right leaf page is fetched, commit mtr.
 @param index B-tree
 @param range_start first key
 @param range_end   last key
+@param legacy_doubling double extrapolated estimates in multi-level trees
+                       (behaviour before MDEV-42318)
 @return estimated number of rows; */
 ha_rows btr_estimate_n_rows_in_range(trx_t *trx, dict_index_t *index,
                                      btr_pos_t *range_start,
-                                     btr_pos_t *range_end);
+                                     btr_pos_t *range_end,
+                                     bool legacy_doubling);
 
 /** Gets the offset of the pointer to the externally stored part of a field.
 @param offsets offsets of record
