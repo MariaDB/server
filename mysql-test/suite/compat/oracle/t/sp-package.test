@@ -2812,7 +2812,8 @@ DROP DATABASE db1;
 DROP DATABASE db2;
 
 #
-# Make sure fully qualified package function call does not support AS syntax:
+# A fully qualified package function call supports named arguments,
+# also with the AS syntax:
 #   SELECT db.pkg.func(10 AS a);
 #
 
@@ -2830,7 +2831,6 @@ END;
 $$
 DELIMITER ;$$
 SELECT test.pkg1.f1('xxx');
---error ER_PARSE_ERROR
 SELECT test.pkg1.f1('xxx' AS a);
 DROP PACKAGE pkg1;
 

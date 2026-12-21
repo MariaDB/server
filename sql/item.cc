@@ -3098,9 +3098,9 @@ Item* Item_func_or_sum::deep_copy(THD *thd) const
 }
 
 Item_sp::Item_sp(THD *thd, Name_resolution_context *context_arg,
-                 sp_name *name_arg) :
+                 sp_name *name_arg, const Lex_ident_column *arg_names) :
   context(context_arg), m_name(name_arg), m_sp(NULL), func_ctx(NULL),
-  sp_result_field(NULL)
+  sp_result_field(NULL), m_arg_names(arg_names), m_actual_to_formal(NULL)
 {
   dummy_table= (TABLE*) thd->calloc(sizeof(TABLE) + sizeof(TABLE_SHARE) +
                                     sizeof(Query_arena));
@@ -3111,7 +3111,9 @@ Item_sp::Item_sp(THD *thd, Name_resolution_context *context_arg,
 
 Item_sp::Item_sp(THD *thd, Item_sp *item):
          context(item->context), m_name(item->m_name),
-         m_sp(item->m_sp), func_ctx(NULL), sp_result_field(NULL)
+         m_sp(item->m_sp), func_ctx(NULL), sp_result_field(NULL),
+         m_arg_names(item->m_arg_names),
+         m_actual_to_formal(item->m_actual_to_formal)
 {
   dummy_table= (TABLE*) thd->calloc(sizeof(TABLE)+ sizeof(TABLE_SHARE) +
                                     sizeof(Query_arena));
@@ -3178,10 +3180,74 @@ Item_sp::free_call_ctx()
 }
 
 
+/**
+  Find the formal parameters for the arguments of a call with named
+  arguments. Must be called from fix_fields(), when m_sp is known.
+
+  @retval false OK
+  @retval true  Error: e.g. an unknown parameter name
+*/
+
+bool Item_sp::map_named_args(THD *thd, uint arg_count)
+{
+  if (!m_arg_names)
+    return false;
+  m_actual_to_formal= m_sp->map_named_args(thd, m_arg_names, arg_count);
+  return !m_actual_to_formal;
+}
+
+
+/**
+  Check that every argument of two calls of the same routine is passed
+  by the same name, or by position in both calls.
+*/
+
+bool Item_sp::eq_arg_names(const Item_sp *other, uint arg_count) const
+{
+  if (!m_arg_names || !other->m_arg_names)
+    return !m_arg_names && !other->m_arg_names;
+  for (uint i= 0; i < arg_count; i++)
+  {
+    const Lex_ident_column &name= m_arg_names[i];
+    const Lex_ident_column &other_name= other->m_arg_names[i];
+    if (!name.str != !other_name.str ||
+        (name.str && !name.streq(other_name)))
+      return false;
+  }
+  return true;
+}
+
+
+/**
+  Print the arguments of the call in their actual positions, i.e. in the
+  order the caller wrote them, the named ones as "name => value". E.g.
+  f(c => 3, a => 1) is printed as `f`(`c` => 3,`a` => 1), not reordered
+  to the formal positions, so a view keeps calling the same parameters
+  even if the routine is recreated with another order of parameters.
+*/
+
+void Item_sp::print_call_args(String *str, enum_query_type query_type,
+                              Item **args, uint arg_count) const
+{
+  for (uint i= 0; i < arg_count; i++)
+  {
+    if (i)
+      str->append(',');
+    if (m_arg_names && m_arg_names[i].str)
+    {
+      append_identifier(current_thd, str, &m_arg_names[i]);
+      str->append(STRING_WITH_LEN(" => "));
+    }
+    args[i]->print(str, query_type);
+  }
+}
+
+
 void
 Item_sp::cleanup()
 {
   m_sp= NULL;
+  m_actual_to_formal= NULL;
   free_call_ctx();
   dummy_table->alias.free();
 }
@@ -3367,6 +3433,7 @@ Item_sp::execute_impl(THD *thd, Item **args, uint arg_count)
   }
 
   bool err_status= m_sp->execute_function(thd, args, arg_count,
+                                          m_actual_to_formal,
                                           sp_result_field, &func_ctx,
                                           sp_query_arena);
   /*

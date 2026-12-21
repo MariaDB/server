@@ -1,0 +1,43 @@
+--source include/have_log_bin.inc
+--source include/have_binlog_format_mixed_or_statement.inc
+# The protocols execute the statements more than once, or through a
+# temporary procedure, which changes the binary log
+--source include/no_protocol.inc
+
+--echo #
+--echo # MDEV-38329: Named Parameters in Invocation of Stored Routines
+--echo #
+--echo # A stored function that changes data, called from a statement that
+--echo # is not written to the binary log, is logged as a function call
+--echo # with the values of the passed parameters
+--echo #
+
+--disable_query_log
+reset master; # get rid of previous tests binlog
+--enable_query_log
+
+CREATE TABLE t1 (a INT, b INT, c INT);
+delimiter $$;
+CREATE FUNCTION f1(a INT, b INT DEFAULT a + 1, c INT DEFAULT 30) RETURNS INT
+BEGIN
+  INSERT INTO t1 VALUES (a, b, c);
+  RETURN 1;
+END;
+$$
+delimiter ;$$
+
+SELECT f1(1, 2, 3);
+SELECT f1(4);
+SELECT f1(c => 3, b => 2, a => 1);
+SELECT f1(b => 5, a => 4);
+SELECT f1(a => 7);
+SELECT f1(c => 9, a => 7);
+SELECT f1(7, c => 9);
+SELECT * FROM t1;
+
+--source include/show_binlog_events.inc
+
+DROP FUNCTION f1;
+DROP TABLE t1;
+
+--echo # End of 13.3 tests

@@ -2853,6 +2853,7 @@ protected:
   Checks if there are named parameters in a parameter list.
   The syntax to name parameters in a function call is as follow:
   <code>foo(expr AS named, expr named, expr AS "named", expr "named")</code>
+  or <code>foo(named => expr)</code>.
   @param params The parameter list, can be null
   @return true if one or more parameter is named
 */
@@ -3015,21 +3016,6 @@ Create_sp_func::create_with_db(THD *thd,
   const Sp_handler *sph= &sp_handler_function;
   Database_qualified_name pkgname;
 
-  if (unlikely(has_named_parameters(item_list)))
-  {
-    /*
-      The syntax "db.foo(expr AS p1, expr AS p2, ...) is invalid,
-      and has been rejected during syntactic parsing already,
-      because a stored function call may not have named parameters.
-
-      The syntax "foo(expr AS p1, expr AS p2, ...)" is correct,
-      because it can refer to a User Defined Function call.
-      For a Stored Function however, this has no semantic.
-    */
-    my_error(ER_WRONG_PARAMETERS_TO_STORED_FCT, MYF(0), name.str);
-    return NULL;
-  }
-
   if (item_list != NULL)
     arg_count= item_list->elements;
 
@@ -3047,9 +3033,16 @@ Create_sp_func::create_with_db(THD *thd,
       sp_handler_package_body.add_used_routine(lex, thd, &pkgname);
   }
 
+  const Lex_ident_column *arg_names;
+  if (sp_head::collect_named_args(thd, item_list,
+                                  ER_WRONG_PARAMETERS_TO_STORED_FCT,
+                                  name.str, &arg_names))
+    return NULL;
+
   Name_resolution_context *ctx= lex->current_context();
   if (arg_count > 0)
-    func= new (thd->mem_root) Item_func_sp(thd, ctx, qname, sph, *item_list);
+    func= new (thd->mem_root) Item_func_sp(thd, ctx, qname, sph, *item_list,
+                                           arg_names);
   else
     func= new (thd->mem_root) Item_func_sp(thd, ctx, qname, sph);
 

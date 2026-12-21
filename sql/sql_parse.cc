@@ -3048,7 +3048,12 @@ err:
 }
 
 
-static bool do_execute_sp(THD *thd, sp_head *sp)
+/*
+  arg_names: the names of the arguments in thd->lex->value_list,
+  see sp_head::collect_named_args()
+*/
+static bool do_execute_sp(THD *thd, sp_head *sp,
+                          const Lex_ident_column *arg_names)
 {
   /* bits that should be cleared in thd->server_status */
   uint bits_to_be_cleared= 0;
@@ -3102,7 +3107,7 @@ static bool do_execute_sp(THD *thd, sp_head *sp)
        about writing into binlog.
     So just execute the statement.
   */
-  int res= sp->execute_procedure(thd, &thd->lex->value_list);
+  int res= sp->execute_procedure(thd, &thd->lex->value_list, arg_names);
 
   thd->variables.select_limit= select_limit;
   thd->server_status&= ~bits_to_be_cleared;
@@ -3374,7 +3379,7 @@ bool Sql_cmd_call::execute(THD *thd)
         return true;
     }
 
-    if (do_execute_sp(thd, sp))
+    if (do_execute_sp(thd, sp, m_arg_names))
       return true;
 
     /*
@@ -5712,7 +5717,7 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
     sp->m_sp_share= MYSQL_GET_SP_SHARE(sp->m_handler->type(),
                                        sp->m_db.str, static_cast<uint>(sp->m_db.length),
                                        sp->m_name.str, static_cast<uint>(sp->m_name.length));
-    if (do_execute_sp(thd, lex->sphead))
+    if (do_execute_sp(thd, lex->sphead, nullptr))
       goto error;
     break;
   }
