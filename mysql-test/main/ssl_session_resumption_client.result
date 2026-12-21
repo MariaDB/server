@@ -45,4 +45,19 @@ Ssl_session_reused	1
 disconnect user2;
 connection default;
 drop user u1@localhost;
+#
+# The client certificate is replaced at the same path. A resumed
+# session restores the old certificate, the server rejects it, and
+# the next connection does a full handshake with the new one.
+# All in one mysql client process, the session cache is per process.
+#
+create user u@localhost require subject '/C=FI/ST=Helsinki/L=Helsinki/O=MariaDB/CN=client';
+ERROR 1045 (28000) at line 7: Access denied for user 'u'@'localhost' (using password: NO)
+Variable_name	Value
+Ssl_session_reused	0
+Variable_name	Value
+Ssl_session_reused	1
+Variable_name	Value
+Ssl_session_reused	0
+drop user u@localhost;
 # End of 13.3 tests

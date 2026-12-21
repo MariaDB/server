@@ -51,4 +51,31 @@ disconnect user2;
 connection default;
 drop user u1@localhost;
 
+--echo #
+--echo # The client certificate is replaced at the same path. A resumed
+--echo # session restores the old certificate, the server rejects it, and
+--echo # the next connection does a full handshake with the new one.
+--echo # All in one mysql client process, the session cache is per process.
+--echo #
+--copy_file $MYSQL_TEST_DIR/std_data/client-cert.pem $MYSQL_TMP_DIR/cert.pem
+--copy_file $MYSQL_TEST_DIR/std_data/client-key.pem $MYSQL_TMP_DIR/key.pem
+create user u@localhost require subject '/C=FI/ST=Helsinki/L=Helsinki/O=MariaDB/CN=client';
+--write_file $MYSQL_TMP_DIR/cert_swap.sql
+show session status like 'ssl_session_reused';
+connect;
+show session status like 'ssl_session_reused';
+system cp $MYSQL_TEST_DIR/std_data/serversan-cert.pem $MYSQL_TMP_DIR/cert.pem
+system cp $MYSQL_TEST_DIR/std_data/serversan-key.pem $MYSQL_TMP_DIR/key.pem
+system $MYSQL -e "alter user u@localhost require subject '/C=FI/ST=Helsinki/L=Helsinki/O=MariaDB/CN=server'"
+connect;
+connect;
+show session status like 'ssl_session_reused';
+EOF
+--error 0,1
+--exec $MYSQL -uu --ssl-cert=$MYSQL_TMP_DIR/cert.pem --ssl-key=$MYSQL_TMP_DIR/key.pem --force < $MYSQL_TMP_DIR/cert_swap.sql 2>&1
+drop user u@localhost;
+--remove_file $MYSQL_TMP_DIR/cert.pem
+--remove_file $MYSQL_TMP_DIR/key.pem
+--remove_file $MYSQL_TMP_DIR/cert_swap.sql
+
 --echo # End of 13.3 tests
