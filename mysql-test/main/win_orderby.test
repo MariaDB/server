@@ -164,15 +164,25 @@ explain update t set c=1 where exists (
 select * union select * from t order by c=row_number() over t;
 explain update t set c=1 where exists (
   select * union select * from t order by c=row_number() over t);
+--error ER_BAD_FIELD_ERROR
 explain update t set c=1 where exists (
   select * union select nullif(avg(1) over (order by 1), avg(1) over (order by 1)) x
   from t order by x=row_number() over t);
+--error ER_BAD_FIELD_ERROR
 explain update t set c=1 where exists (
   select * union select nullif(avg(1) over (order by 1), avg(1) over (order by 1)) x
   from t order by x=avg(row_number() over t));
+--error ER_BAD_FIELD_ERROR
 explain update t set c=1 where exists (
   select * union select nullif(avg(1) over (order by 1), avg(1) over (order by 1)) x
   from t order by x=avg(row_number() over t) over (order by 1));
+# Preserve MDEV-28619 window-func discard coverage using valid outer column c
+explain update t set c=1 where exists (
+  select * union select nullif(avg(1) over (order by 1), avg(1) over (order by 1)) x
+  from t order by c=avg(row_number() over t));
+explain update t set c=1 where exists (
+  select * union select nullif(avg(1) over (order by 1), avg(1) over (order by 1)) x
+  from t order by c=avg(row_number() over t) over (order by 1));
 drop table t;
 
 --echo #

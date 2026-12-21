@@ -1405,6 +1405,52 @@ static select_handler *find_unit_handler(THD *thd,
 }
 
 
+struct Order_field_val_arg
+{
+  THD *thd;
+  Name_resolution_context *outer_ctx;
+};
+
+bool Item::validate_order_field_processor(void *arg)
+{
+  if (type() != FIELD_ITEM || fixed())
+    return false;
+  Order_field_val_arg *val_arg= static_cast<Order_field_val_arg *>(arg);
+  THD *thd= val_arg->thd;
+  Item_field *fld= static_cast<Item_field *>(this);
+  if (!fld->table_name.str && !fld->db_name.str && val_arg->outer_ctx)
+  {
+    /*
+      Check the UNION output list and outer contexts without calling
+      fix_outer_field() so a discarded ORDER BY does not mark the subquery
+      as correlated/UNCACHEABLE.
+    */
+    uint counter;
+    enum_resolution_type resolution;
+    Item **found= find_item_in_list(this, thd->lex->current_select->item_list,
+                                    &counter, REPORT_EXCEPT_NOT_FOUND,
+                                    &resolution);
+    if (!found)
+      return true;
+    if (found != not_found_item)
+      return false;
+    for (Name_resolution_context *ctx= val_arg->outer_ctx;
+         ctx;
+         ctx= ctx->outer_context)
+    {
+      Item *view_ref= NULL;
+      Field *from_field=
+        find_field_in_tables(thd, fld, ctx->first_name_resolution_table,
+                             ctx->table_list, ignored_tables_list_t(NULL),
+                             &view_ref, IGNORE_ERRORS, FALSE, FALSE);
+      if (from_field && from_field != not_found_field)
+        return false;
+    }
+  }
+  Item *tmp= this;
+  return fix_fields(thd, &tmp);
+}
+
 bool st_select_lex_unit::prepare(TABLE_LIST *derived_arg,
                                  select_result *sel_result,
                                  ulonglong additional_options)
@@ -1502,15 +1548,23 @@ bool st_select_lex_unit::prepare(TABLE_LIST *derived_arg,
     Example:
      select ... col IN (select col2 FROM t1 union select col3 from t2 ORDER BY 1)
 
+    Save the first ORDER item so we can still validate column/position
+    references once the UNION output types/names are collected, before
+    discarding it. (We avoid fixing subqueries or window functions here so
+    EXPLAIN plans and MDEV-28619 discarded window-spec behavior stay intact.)
     (as for ORDER BY ... LIMIT, it currently not supported inside
      IN/ALL/ANY subqueries)
     (For non-UNION this removal of ORDER BY clause is done in
      check_and_do_in_subquery_rewrites())
   */
+  ORDER *unused_order= NULL;
+  SELECT_LEX *unused_order_sl= NULL;
   if (item && is_unit_op() &&
       (item->is_in_predicate() || item->is_exists_predicate()))
   {
-    global_parameters()->optimize_out_order_list();
+    unused_order_sl= global_parameters();
+    unused_order= unused_order_sl->order_list.first;
+    unused_order_sl->optimize_out_order_list();
   }
 
   /* will only optimize once */
@@ -1787,6 +1841,75 @@ bool st_select_lex_unit::prepare(TABLE_LIST *derived_arg,
   // In case of a non-recursive UNION, join data types for all UNION parts.
   if (!is_recursive && join_union_item_types(thd, types, union_part_count))
     goto err;
+
+  if (unused_order)
+  {
+    SELECT_LEX *ord_sl= unused_order_sl;
+    List<Item> saved_item_list= ord_sl->item_list;
+    TABLE_LIST *saved_tbl= ord_sl->context.table_list;
+    TABLE_LIST *saved_first_tbl= ord_sl->context.first_name_resolution_table;
+    bool saved_resolve= ord_sl->context.resolve_in_select_list;
+    bool saved_lookup= ord_sl->is_item_list_lookup;
+    enum_parsing_place saved_place= ord_sl->context_analysis_place;
+    THD_WHERE saved_where= thd->where;
+    Ref_ptr_array saved_ref_array= ord_sl->ref_pointer_array;
+
+    Item **refs= static_cast<Item**>(thd->alloc(sizeof(Item*) * types.elements));
+    if (!refs)
+      goto err;
+    {
+      List_iterator_fast<Item> it(types);
+      for (uint idx= 0; idx < types.elements; idx++)
+        refs[idx]= it++;
+    }
+    ord_sl->ref_pointer_array= Ref_ptr_array(refs, types.elements);
+
+    thd->lex->current_select= ord_sl;
+    ord_sl->item_list= types;
+    ord_sl->context.table_list= ord_sl->context.first_name_resolution_table= NULL;
+    ord_sl->context.resolve_in_select_list= TRUE;
+    ord_sl->is_item_list_lookup= TRUE;
+    ord_sl->context_analysis_place= IN_ORDER_BY;
+    thd->where= THD_WHERE::ORDER_CLAUSE;
+
+    Order_field_val_arg val_arg= { thd, first_sl->context.outer_context };
+    bool order_err= false;
+    for (ORDER *ord= unused_order; ord; ord= ord->next)
+    {
+      Item *ord_item= *ord->item;
+      if (ord_item->is_order_clause_position())
+      {
+        int count= (uint) ord_item->val_int();
+        if (count <= 0 || count > (int) types.elements)
+        {
+          char buf[64];
+          my_error(ER_BAD_FIELD_ERROR, MYF(0),
+                   llstr(count, buf), thd_where(thd));
+          order_err= true;
+          break;
+        }
+        continue;
+      }
+      if (ord_item->walk(&Item::validate_order_field_processor, FALSE,
+                         &val_arg))
+      {
+        order_err= true;
+        break;
+      }
+    }
+
+    ord_sl->ref_pointer_array= saved_ref_array;
+    ord_sl->item_list= saved_item_list;
+    ord_sl->context.table_list= saved_tbl;
+    ord_sl->context.first_name_resolution_table= saved_first_tbl;
+    ord_sl->context.resolve_in_select_list= saved_resolve;
+    ord_sl->is_item_list_lookup= saved_lookup;
+    ord_sl->context_analysis_place= saved_place;
+    thd->where= saved_where;
+    thd->lex->current_select= lex_select_save;
+    if (order_err)
+      goto err;
+  }
 
 cont:
   /*
