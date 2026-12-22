@@ -4238,6 +4238,12 @@ void Prepared_statement::setup_set_params()
   bool replace_params_with_values= false;
   // binlog
   replace_params_with_values|= mysql_bin_log.is_open() && is_update_query(lex->sql_command);
+#ifdef WITH_WSREP
+  // Galera TOI replicates the query text (wsrep_mode=REPLICATE_MYISAM).
+  // The provider is fixed at startup, unlike wsrep_on.
+  replace_params_with_values|= WSREP_PROVIDER_EXISTS_ &&
+                               is_update_query(lex->sql_command);
+#endif
   // general or slow log
   replace_params_with_values|= opt_log || thd->variables.sql_log_slow;
   // query cache

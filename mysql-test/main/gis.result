@@ -5653,4 +5653,43 @@ NULL
 SELECT ST_GEOMFROMWKB (0x0104000000010000008201000000000000000000000000000000000000000000000000) as multipoint_bad_inner_bo;
 multipoint_bad_inner_bo
 NULL
+#
+# MDEV-42667 ST_Distance() returns NULL for all rows after a NULL row
+#
+SELECT id, ST_Distance(a, b) FROM (SELECT 1 id, NULL a, POINT(0,0) b UNION ALL SELECT 2, POINT(0,0), POINT(3,4)) t ORDER BY id;
+id	ST_Distance(a, b)
+1	NULL
+2	5
+# Empty geometry sets NULL too, later rows must still get a distance
+SELECT id, ST_Distance(a, b) FROM (SELECT 1 id, ST_GeomFromText('GEOMETRYCOLLECTION EMPTY') a, POINT(0,0) b UNION ALL SELECT 2, POINT(0,0), POINT(3,4) UNION ALL SELECT 3, LINESTRING(POINT(0,0),POINT(2,0)), POINT(1,1)) t ORDER BY id;
+id	ST_Distance(a, b)
+1	NULL
+2	5
+3	1
+# Non-point shapes after a NULL row and after an empty row
+SELECT id, ST_Distance(a, b) FROM (SELECT 1 id, NULL a, POINT(0,0) b UNION ALL SELECT 2, LINESTRING(POINT(0,0),POINT(2,0)), POINT(1,1) UNION ALL SELECT 3, ST_GeomFromText('GEOMETRYCOLLECTION EMPTY'), POINT(0,0) UNION ALL SELECT 4, POLYGON(LINESTRING(POINT(0,0),POINT(2,0),POINT(2,2),POINT(0,0))), POINT(1,0)) t ORDER BY id;
+id	ST_Distance(a, b)
+1	NULL
+2	1
+3	NULL
+4	0
+CREATE TABLE t1 (id INT, a GEOMETRY, b GEOMETRY);
+INSERT INTO t1 VALUES (1, NULL, POINT(0,0)), (2, POINT(0,0), POINT(3,4)), (3, POINT(1,1), NULL), (4, POINT(0,0), POINT(6,8));
+SELECT id, ST_Distance(a, b) d, ST_Distance(a, b) IS NULL n FROM t1 ORDER BY id;
+id	d	n
+1	NULL	1
+2	5	0
+3	NULL	1
+4	10	0
+DROP TABLE t1;
+#
+# MDEV-43910: Server crash (SIGSEGV) in Item_func_distance::val_real on derived table
+#
+SELECT 1 FROM (
+SELECT ST_GeomFromText('LINESTRING(0 0, 1 1, 2 0)') AS a,
+ST_GeomFromText('LINESTRING(10 10, 11 11, 12 10)') AS b
+) AS t
+WHERE ST_Distance(a, b) > 0;
+1
+1
 # End of 10.11 tests

@@ -5975,12 +5975,12 @@ int Rows_log_event::do_apply_event(rpl_group_info *rgi)
   thd->set_query_timer();
 
   /*
-    If there is no locks taken, this is the first binrow event seen
-    after the table map events.  We should then lock all the tables
+    If there is no tables open, this must be the first binrow event seen
+    after the table map events.  We should then open and lock all the tables
     used in the transaction and proceed with execution of the actual
     event.
   */
-  if (!thd->lock)
+  if (!thd->open_tables)
   {
     /*
       Lock_tables() reads the contents of thd->lex, so they must be
@@ -6240,9 +6240,21 @@ int Rows_log_event::do_apply_event(rpl_group_info *rgi)
 # endif /* WITH_WSREP */
       query_cache.invalidate_locked_for_write(thd, rgi->tables_to_lock);
 #endif /* HAVE_QUERY_CACHE */
+    table= m_table= rgi->m_table_map.get_table(m_table_id);
   }
-
-  table= m_table= rgi->m_table_map.get_table(m_table_id);
+  else
+  {
+    table= m_table= rgi->m_table_map.get_table(m_table_id);
+    /*
+      This event continues a statement (REPLACE or INSERT..ON DUPLICATE
+      KEY UPDATE). It may look for a row which an earlier event of the
+      statement inserted. Let the storage engine make such rows visible.
+      This is skipped for the first event of a statement, where nothing
+      can be pending.
+    */
+    if (table)
+      table->file->extra(HA_EXTRA_FLUSH_BULK_INSERT);
+  }
 
   DBUG_PRINT("debug", ("m_table:%p, m_table_id: %llu%s",
                        m_table, m_table_id,
