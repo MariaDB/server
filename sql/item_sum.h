@@ -1077,7 +1077,7 @@ public:
     case SCALAR_CMP_LE:
       return true;
     case SCALAR_CMP_EQ:    // COUNT(..) = 0 is false as soon as count > 0
-      return !const_expr->val_real() && !const_expr->null_value;
+      return const_expr->val_real() == 0 && !const_expr->null_value;
     default:
       return false;
     }
