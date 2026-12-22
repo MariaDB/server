@@ -1,0 +1,191 @@
+--echo # MDEV-41402
+CREATE TABLE t (a INT, j JSON);
+INSERT INTO t VALUES (1, '[1,2,3]'), (2, '[4,5,6]');
+SELECT * FROM (SELECT * FROM t UNION SELECT * FROM t) dt WHERE dt.a MEMBER OF (dt.j);
+DROP TABLE t;
+
+--echo # MDEV-41404
+CREATE TABLE t (a INT, j JSON);
+INSERT INTO t VALUES (1, '[1,2,3]'), (2, '[2,3,4]');
+SELECT a, j, a MEMBER OF (j) FROM (SELECT SUM(a) OVER () AS a, j FROM t) dt;
+DROP TABLE t;
+
+--echo # Cross-join const-caching check
+CREATE TABLE t1 (id INT, val JSON);
+INSERT INTO t1 VALUES (1, '[1,2,3]'), (2, '[4,5,6]'), (3, NULL);
+CREATE TABLE t2 (candidate INT);
+INSERT INTO t2 VALUES (2), (4), (NULL);
+SELECT candidate, val, candidate MEMBER OF (val) FROM t1, t2 ORDER BY id, candidate;
+DROP TABLE t1, t2;
+
+--echo # Malformed JSON warnings check
+SELECT 1 MEMBER OF ('[1,2');
+CREATE TABLE t_json (j TEXT);
+INSERT INTO t_json VALUES ('[1,2');
+SELECT j MEMBER OF ('[1]') FROM t_json;
+DROP TABLE t_json;
+
+# MDEV-41418: JSON-typed NULL column must match [null] same as VARCHAR/INT NULL
+CREATE TABLE t_41418 (j JSON, c VARCHAR(10), i INT);
+INSERT INTO t_41418 VALUES (NULL, NULL, NULL);
+SELECT j MEMBER OF ('[1]'), c MEMBER OF ('[1]'), i MEMBER OF ('[1]') FROM t_41418;
+SELECT j MEMBER OF ('[null]'), c MEMBER OF ('[null]'), i MEMBER OF ('[null]') FROM t_41418;
+DROP TABLE t_41418;
+
+# MDEV-41586: latin1 candidate must match against utf8mb4 container
+CREATE TABLE t_41586 (a VARCHAR(10) CHARACTER SET latin1);
+INSERT INTO t_41586 VALUES ('é');
+SELECT a MEMBER OF (CONCAT('["',a,'"]')) FROM t_41586;
+DROP TABLE t_41586;
+
+
+
+--echo #
+--echo # MDEV-42148 MEMBER OF evaluates a non-string candidate twice
+--echo #
+--source include/have_sequence.inc
+--echo # Side effects: a second execution would give different results
+--disable_ps2_protocol
+--disable_cursor_protocol
+CREATE SEQUENCE s;
+SELECT NEXTVAL(s) MEMBER OF ('[1]'), NEXTVAL(s) MEMBER OF ('[2]'), NEXTVAL(s) MEMBER OF ('[3]');
+SELECT LASTVAL(s);
+DROP SEQUENCE s;
+
+SET @i= 0;
+SELECT (@i:= @i + 1) MEMBER OF ('[1]') AS i1;
+SELECT @i;
+SET @d= 0.5;
+SELECT (@d:= @d + 1) MEMBER OF ('[1.5]') AS d1;
+SELECT @d;
+SET @r= 0.5e0;
+SELECT (@r:= @r + 1) MEMBER OF ('[1.5]') AS r1;
+SELECT @r;
+SET @s= '';
+SELECT (@s:= CONCAT(@s, 'a')) MEMBER OF ('["a"]') AS s1;
+SELECT @s;
+
+CREATE TABLE t_calls (n INT);
+INSERT INTO t_calls VALUES (0);
+DELIMITER $$;
+CREATE FUNCTION f_count() RETURNS INT
+BEGIN
+  UPDATE t_calls SET n= n + 1;
+  RETURN 7;
+END$$
+DELIMITER ;$$
+SELECT f_count() MEMBER OF ('[7]');
+SELECT n FROM t_calls;
+SELECT JSON_QUOTE(f_count()) IS NOT NULL;
+SELECT n FROM t_calls;
+DROP FUNCTION f_count;
+DROP TABLE t_calls;
+--enable_cursor_protocol
+--enable_ps2_protocol
+
+--echo #
+--echo # MDEV-42152 MEMBER OF with OF inside an executable comment
+--echo #
+SELECT 1 MEMBER /*!OF*/ ('[1]');
+SELECT 1 MEMBER /*M!100000 OF*/ ('[1]');
+SELECT 1 /*!MEMBER OF*/ ('[1]');
+SELECT 1 /*!MEMBER*/ OF ('[1]');
+SELECT 1 /*!MEMBER */ /*!OF*/ ('[1]');
+SELECT 1 NOT MEMBER /*!OF*/ ('[1]');
+SELECT 1 MEMBER /* regular comment */ OF ('[1]');
+--echo # OF in a comment for a future version is discarded: MEMBER is an alias
+SELECT 1 MEMBER /*!999999 OF*/;
+SELECT 1 MEMBER /*M!999999 OF*/;
+--echo # OF in a regular comment is ignored: MEMBER is an alias
+SELECT 1 MEMBER /* OF */;
+
+--echo #
+--echo # MDEV-42144 Server crashes in Item_func_member_of::update_used_tables
+--echo # when a MEMBER OF select-list column is filtered through a UNION
+--echo # derived table
+--echo #
+CREATE TABLE t1 (a INT, j JSON, c VARCHAR(20) CHARACTER SET latin1);
+CREATE TABLE t2 (a INT);
+INSERT INTO t1 VALUES (1,'[1]','[1]'),(3,'[1]','[1]');
+INSERT INTO t2 VALUES (2);
+--sorted_result
+SELECT a FROM (SELECT a, a MEMBER OF (j) m FROM t1 UNION ALL SELECT a, 1 FROM t2) d WHERE m;
+--sorted_result
+SELECT a FROM (SELECT a, a MEMBER OF (c) m FROM t1 UNION ALL SELECT a, 1 FROM t2) d WHERE m;
+--sorted_result
+SELECT a FROM (SELECT a, a NOT MEMBER OF (j) m FROM t1 UNION ALL SELECT a, 1 FROM t2) d WHERE m;
+--sorted_result
+SELECT a FROM (SELECT a, a MEMBER OF (j) m FROM t1 UNION ALL SELECT a, a MEMBER OF ('[2]') FROM t2) d WHERE m;
+CREATE VIEW v1 AS SELECT a, a MEMBER OF (j) m FROM t1 UNION ALL SELECT a, 1 FROM t2;
+--sorted_result
+SELECT a FROM v1 WHERE m;
+DROP VIEW v1;
+DROP TABLE t1, t2;
+
+--echo #
+--echo # MDEV-42223 MEMBER OF with a non-utf8mb4 array is not matched to its
+--echo # GROUP BY expression: ER_WRONG_FIELD_WITH_GROUP
+--echo #
+SET @old_character_set_connection= @@character_set_connection;
+SET character_set_connection= latin1;
+CREATE TABLE t1 (a INT, b INT, c VARCHAR(20) CHARACTER SET latin1);
+INSERT INTO t1 VALUES (1,10,'[1]'),(1,20,'[1]'),(2,5,'[1]');
+SET sql_mode='ONLY_FULL_GROUP_BY';
+--sorted_result
+SELECT a MEMBER OF ('[1]') x, SUM(b) s FROM t1 GROUP BY a MEMBER OF ('[1]');
+--sorted_result
+SELECT a MEMBER OF (c) x, SUM(b) s FROM t1 GROUP BY a MEMBER OF (c);
+--sorted_result
+SELECT a NOT MEMBER OF (c) x, SUM(b) s FROM t1 GROUP BY a NOT MEMBER OF (c);
+SET sql_mode=DEFAULT;
+DROP TABLE t1;
+SET character_set_connection= @old_character_set_connection;
+
+--echo #
+--echo # MEMBER OF with a boolean value: JSON true or false, as in JSON_ARRAY()
+--echo #
+SELECT TRUE MEMBER OF (JSON_ARRAY(TRUE)) AS t1, (1=1) MEMBER OF (JSON_ARRAY(1=1)) AS t2;
+SELECT FALSE MEMBER OF (JSON_ARRAY(FALSE)) AS f1, (1=0) MEMBER OF ('[false]') AS f2;
+# (1=1), not TRUE: a view stores the literal TRUE as 1
+SELECT (1=1) MEMBER OF ('[true]') AS t3, (1=1) MEMBER OF ('[1]') AS t4;
+SELECT (NULL = 1) MEMBER OF ('[null]') AS n1;
+
+--echo #
+--echo # MEMBER OF with OF after a -- comment or in a nested executable comment
+--echo #
+SELECT 1 MEMBER --
+OF ('[1]');
+SELECT 1 /*!50000 MEMBER /*!50000 OF */ ('[1]');
+
+--echo #
+--echo # MDEV-43479 MEMBER OF matches '?' against invalid bytes in a binary array
+--echo #
+# x'5B22FF225D' is ["<0xFF>"], x'5B22E282AC225D' is ["<euro sign>"] in utf8mb4
+SELECT '?' MEMBER OF (x'5B22FF225D') AS lit;
+SET @b= x'5B22FF225D';
+SELECT '?' MEMBER OF (@b) AS uv, JSON_CONTAINS(@b, '"?"') AS jc;
+CREATE TABLE t1 (b VARBINARY(20));
+INSERT INTO t1 VALUES (x'5B22FF225D'), (x'5B22E282AC225D'), ('["?"]');
+SELECT HEX(b), '?' MEMBER OF (b) AS q, _utf8mb4 x'E282AC' MEMBER OF (b) AS euro FROM t1;
+DROP TABLE t1;
+--echo # The same with the euro sign written as an escape in the array
+SELECT _utf8mb4 x'E282AC' MEMBER OF (CAST('["\\u20ac"]' AS BINARY)) AS esc;
+
+--echo #
+--echo # MDEV-43490 ASAN use-after-poison in Item_func_opt_neg::eq with
+--echo # GROUP BY / ORDER BY ... MEMBER OF, wrong groups without ASAN
+--echo #
+CREATE TABLE t1 (a INT, b INT);
+INSERT INTO t1 VALUES (1,1),(0,2);
+--echo # Two groups, although a + b is the same in both rows
+SELECT a + b AS s, COUNT(*) AS cnt FROM t1 GROUP BY a MEMBER OF (b);
+SELECT a + b AS s, COUNT(*) AS cnt FROM t1 GROUP BY a NOT MEMBER OF (b);
+SELECT CONCAT(a, b) AS c FROM t1 ORDER BY a MEMBER OF (b);
+SELECT CONCAT(a, b) AS c FROM t1 ORDER BY a NOT MEMBER OF (b);
+DROP TABLE t1;
+--echo # An indexed virtual column is compared with the conditions in WHERE
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT, j VARCHAR(40),
+                 v INT AS (a MEMBER OF (j)) VIRTUAL, KEY(v));
+INSERT INTO t1 (id, a, j) VALUES (1,1,'[1]'),(2,2,'[1]'),(3,3,'[3]');
+SELECT id FROM t1 WHERE id % 3 = 0;
+DROP TABLE t1;
