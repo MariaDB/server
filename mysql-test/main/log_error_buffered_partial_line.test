@@ -70,13 +70,15 @@ SELECT @@log_error_file_buffer_size;
 --let $restart_parameters= --log-error=$MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=10240 --log-error-file-rotate-size=0 --log-error-file-rotations=2
 --source include/restart_mysqld.inc
 SELECT @@log_error_file_buffer_size, @@log_error_file_rotate_size;
-# The files are read after shutdown, when no write rotates them
+# The files are read after shutdown, when no write rotates them. A message
+# begins with a timestamp, and can have more than one line
 --source include/shutdown_mysqld.inc
 --let PLLOGF= $MYSQLTEST_VARDIR/tmp/pl.err
 --perl
 for my $f ("$ENV{PLLOGF}.2", "$ENV{PLLOGF}.1") {
   open(my $fh, '<', $f) or die "$f: $!"; my @l= <$fh>; close($fh);
-  print "lines in a rotated file: ", scalar(@l), "\n";
+  print "messages in a rotated file: ",
+        scalar(grep { /^\d{4}-\d\d-\d\d / } @l), "\n";
 }
 EOF
 

@@ -42,7 +42,7 @@ FOUND 1 /\[Warning\] log_error_file_buffer_size is changed from 2000000 to 10485
 SELECT @@log_error_file_buffer_size, @@log_error_file_rotate_size;
 @@log_error_file_buffer_size	@@log_error_file_rotate_size
 0	0
-lines in a rotated file: 1
-lines in a rotated file: 1
+messages in a rotated file: 1
+messages in a rotated file: 1
 # restart
 # End of 13.3 tests
