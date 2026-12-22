@@ -2012,8 +2012,8 @@ int mhnsw_index::start_bulk_insert(TABLE *tbl, KEY *keyinfo, ha_rows rows)
   if (err && err != HA_ERR_END_OF_FILE && err != HA_ERR_KEY_NOT_FOUND)
     return err;
 
-  const uint workers= std::min<ha_rows>(my_getncpus(),
-                                        rows / bulk_min_rows_per_worker);
+  const uint workers= (uint) std::min<ha_rows>(my_getncpus(),
+                                               rows / bulk_min_rows_per_worker);
   if (workers <= 1)
     return -1;
 
@@ -2224,8 +2224,8 @@ int mhnsw_index::end_bulk_insert(TABLE *tbl, KEY *keyinfo, bool discard)
   FVectorNode **top_end= top + top_nodes.elements;
   ctx->start= top[0];
 
-  size_t workers= std::min(
-    std::max<uint>(bottom_nodes.elements / bulk_min_rows_per_worker, 1),
+  uint workers= std::min(
+    std::max<uint>((uint) (bottom_nodes.elements / bulk_min_rows_per_worker), 1),
     std::min<uint>(my_getncpus(), 2*ctx->M) // heuristic, best by test
   );
 
