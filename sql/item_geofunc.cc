@@ -2467,6 +2467,8 @@ double Item_func_distance::val_real()
     evpos= scan_it.get_event_position();
     ev= scan_it.get_events();
 
+    if (!ev)
+      continue;
     if (ev->simple_event())
     {
       cur_point= ev->pi;
@@ -2554,8 +2556,19 @@ exit:
   scan_it.reset();
   DBUG_RETURN(distance);
 mem_error:
+  collector.reset();
+  func.reset();
+  scan_it.reset();
   null_value= 1;
   DBUG_RETURN(0);
+}
+
+
+static bool is_empty_multipoint(Geometry *g)
+{
+  uint32 n_points;
+  return g->get_class_info()->m_type_id == Geometry::wkb_multipoint &&
+         !g->num_geometries(&n_points) && n_points == 0;
 }
 
 
@@ -2605,6 +2618,12 @@ double Item_func_sphere_distance::val_real()
   {
     // Generate error message in case of unexpected geometry.
     my_error(ER_GIS_UNSUPPORTED_ARGUMENT, MYF(0), func_name());
+    return 0;
+  }
+  /* The distance to an empty MultiPoint is undefined, as in ST_Distance() */
+  if (is_empty_multipoint(g1) || is_empty_multipoint(g2))
+  {
+    null_value= true;
     return 0;
   }
   distance= spherical_distance_points(g1, g2, sphere_radius);
