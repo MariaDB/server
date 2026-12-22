@@ -3254,7 +3254,7 @@ bool Item_sum_bit::add_binary_as_window(const uchar *val_ptr, size_t length)
   else
   {
     m_value_length_seen= true;
-    m_prev_value_length= length;
+    m_prev_value_length= (uint) length;
   }
 
   m_value_length= (uint) length;
