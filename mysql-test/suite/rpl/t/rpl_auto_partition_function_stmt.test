@@ -66,7 +66,8 @@ END$$
 DELIMITER ;$$
 CREATE TABLE tt (b INT) ENGINE=InnoDB;
 CREATE TRIGGER trg BEFORE INSERT ON tt FOR EACH ROW SET @y= w();
---let $q= SELECT GROUP_CONCAT(partition_name, ':', table_rows ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='t'
+# table_rows of InnoDB is an estimate, the rows are counted
+--let $q= SELECT CONCAT((SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_schema=DATABASE() AND table_name='t'), ': ', (SELECT COUNT(*) FROM t PARTITION (p0)), ',', (SELECT COUNT(*) FROM t PARTITION (p1)), ',', (SELECT COUNT(*) FROM t PARTITION (pn)))
 --let $i= 1
 while ($i <= 5)
 {
@@ -111,7 +112,7 @@ while ($i <= 5)
   --let $q= SELECT GROUP_CONCAT(a ORDER BY a) FROM t FOR SYSTEM_TIME ALL
   --let $label= $label, data
   --source include/rpl_compare_query.inc
-  --let $q= SELECT GROUP_CONCAT(partition_name, ':', table_rows ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='t'
+  --let $q= SELECT CONCAT((SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_schema=DATABASE() AND table_name='t'), ': ', (SELECT COUNT(*) FROM t PARTITION (p0)), ',', (SELECT COUNT(*) FROM t PARTITION (p1)), ',', (SELECT COUNT(*) FROM t PARTITION (pn)))
   DROP TABLE t;
   --inc $i
 }

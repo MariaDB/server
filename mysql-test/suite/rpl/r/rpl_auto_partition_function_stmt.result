@@ -70,7 +70,7 @@ connection master;
 connection slave;
 connection slave;
 connection master;
-# SET @x= w(): p0:3,p1:3,pn:3
+# SET @x= w(): p0,p1,pn: 3,3,3
 connection master;
 connection master;
 connection slave;
@@ -87,7 +87,7 @@ connection master;
 connection slave;
 connection slave;
 connection master;
-# DO w(): p0:3,p1:3,pn:3
+# DO w(): p0,p1,pn: 3,3,3
 connection master;
 connection master;
 connection slave;
@@ -104,7 +104,7 @@ connection master;
 connection slave;
 connection slave;
 connection master;
-# CALL pw(): p0:3,p1:3,pn:3
+# CALL pw(): p0,p1,pn: 3,3,3
 connection master;
 connection master;
 connection slave;
@@ -121,7 +121,7 @@ connection master;
 connection slave;
 connection slave;
 connection master;
-# a trigger: p0:3,p1:3,pn:3
+# a trigger: p0,p1,pn: 3,3,3
 connection master;
 connection master;
 connection slave;
@@ -138,7 +138,7 @@ connection master;
 connection slave;
 connection slave;
 connection master;
-# SELECT w(), Aria: p0:3,p1:3,pn:3
+# SELECT w(), Aria: p0,p1,pn: 3,3,3
 connection master;
 connection master;
 connection slave;
