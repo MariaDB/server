@@ -83,3 +83,62 @@ EXECUTE stmtDropRole;
 
 --echo # Cleanup.
 DROP USER test_user;
+
+--echo #
+--echo # MDEV-43953: Invalidate cached GRANT_INFO pointers across PS/SP executions
+--echo #
+CREATE DATABASE db_mdev43953;
+CREATE TABLE db_mdev43953.t1 (a INT, secret INT);
+INSERT INTO db_mdev43953.t1 VALUES (1, 1);
+
+CREATE ROLE r_mdev43953_tbl, r_mdev43953_db;
+GRANT UPDATE, SELECT ON db_mdev43953.t1 TO r_mdev43953_tbl;
+GRANT LOCK TABLES ON db_mdev43953.* TO r_mdev43953_tbl;
+GRANT UPDATE ON db_mdev43953.* TO r_mdev43953_db;
+
+CREATE USER u_mdev43953@localhost;
+GRANT r_mdev43953_tbl TO u_mdev43953@localhost;
+GRANT r_mdev43953_db TO u_mdev43953@localhost;
+
+CREATE DEFINER=root@localhost PROCEDURE db_mdev43953.p_upd()
+  SQL SECURITY INVOKER
+  UPDATE db_mdev43953.t1 SET a = a + 1 WHERE secret = 1;
+GRANT EXECUTE ON PROCEDURE db_mdev43953.p_upd TO r_mdev43953_tbl, r_mdev43953_db;
+
+connect (con_mdev43953, localhost, u_mdev43953,,);
+
+# Prepared statement re-execution after switching role
+SET ROLE r_mdev43953_tbl;
+PREPARE st_upd FROM 'UPDATE db_mdev43953.t1 SET a = 2 WHERE secret = 1';
+EXECUTE st_upd;
+
+SET ROLE r_mdev43953_db;
+--error ER_COLUMNACCESS_DENIED_ERROR
+EXECUTE st_upd;
+DEALLOCATE PREPARE st_upd;
+
+# Stored procedure re-execution after switching role
+SET ROLE r_mdev43953_tbl;
+CALL db_mdev43953.p_upd();
+
+SET ROLE r_mdev43953_db;
+--error ER_COLUMNACCESS_DENIED_ERROR
+CALL db_mdev43953.p_upd();
+
+# LOCK TABLES across role switch
+SET ROLE r_mdev43953_tbl;
+LOCK TABLES db_mdev43953.t1 WRITE;
+UPDATE db_mdev43953.t1 SET a = 4 WHERE secret = 1;
+SET ROLE r_mdev43953_db;
+--error ER_COLUMNACCESS_DENIED_ERROR
+UPDATE db_mdev43953.t1 SET a = 5 WHERE secret = 1;
+UNLOCK TABLES;
+
+disconnect con_mdev43953;
+
+connection default;
+--disable_warnings
+DROP USER u_mdev43953@localhost;
+--enable_warnings
+DROP ROLE r_mdev43953_tbl, r_mdev43953_db;
+DROP DATABASE db_mdev43953;
