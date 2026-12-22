@@ -1,0 +1,242 @@
+--echo #
+--echo # MDEV-29459 ASAN errors in Field_blob::cmp_binary upon update
+--echo # on federated table
+--echo #
+
+--source include/federated.inc
+
+connection slave;
+CREATE TABLE federated.t1 (a LONGBLOB, b CHAR(1), i INT);
+INSERT INTO federated.t1 VALUES ('xx', 'x', 1), ('yy', 'y', 2);
+CREATE TABLE federated.t2 (a VARCHAR(8), i INT, b BLOB);
+INSERT INTO federated.t2 VALUES ('foo', 1, 'bar'), ('baz', 2, 'qux');
+CREATE TABLE federated.t3 (b1 BLOB, b2 BLOB, i INT);
+INSERT INTO federated.t3 VALUES ('one', 'two-longer', 1), ('three', 'four', 2);
+CREATE TABLE federated.t4 (a BLOB, i INT);
+INSERT INTO federated.t4 VALUES ('aaa', 1), (NULL, 2), ('cc', 3);
+
+connection master;
+--replace_result $SLAVE_MYPORT SLAVE_PORT
+eval CREATE TABLE federated.t1 (a LONGBLOB, b CHAR(1), i INT)
+  ENGINE=FEDERATED
+  CONNECTION='mysql://root@127.0.0.1:$SLAVE_MYPORT/federated/t1';
+--replace_result $SLAVE_MYPORT SLAVE_PORT
+eval CREATE TABLE federated.t2 (a VARCHAR(8), i INT, b BLOB)
+  ENGINE=FEDERATED
+  CONNECTION='mysql://root@127.0.0.1:$SLAVE_MYPORT/federated/t2';
+--replace_result $SLAVE_MYPORT SLAVE_PORT
+eval CREATE TABLE federated.t3 (b1 BLOB, b2 BLOB, i INT)
+  ENGINE=FEDERATED
+  CONNECTION='mysql://root@127.0.0.1:$SLAVE_MYPORT/federated/t3';
+--replace_result $SLAVE_MYPORT SLAVE_PORT
+eval CREATE TABLE federated.t4 (a BLOB, i INT)
+  ENGINE=FEDERATED
+  CONNECTION='mysql://root@127.0.0.1:$SLAVE_MYPORT/federated/t4';
+
+--echo # The new value of a blob column is taken from another column
+UPDATE federated.t1 SET a= b;
+SELECT * FROM federated.t1 ORDER BY i;
+
+--echo # The old value of a blob column is used in the WHERE condition
+UPDATE federated.t2 AS tbl1 SET i= 3, b= a WHERE a > b;
+SELECT * FROM federated.t2 ORDER BY a;
+
+--echo # A long value
+UPDATE federated.t1 SET a= REPEAT('z', 100000) WHERE i=1;
+UPDATE federated.t1 SET a= CONCAT(a, b) WHERE i=1;
+SELECT LENGTH(a) AS len, RIGHT(a, 3) AS tail FROM federated.t1 ORDER BY i;
+
+--echo # Two blob columns, each one must keep its own data
+UPDATE federated.t3 SET b1= b2 WHERE i=1;
+SELECT * FROM federated.t3 ORDER BY i;
+UPDATE federated.t3 SET b2= CONCAT(b1, '+', b2);
+SELECT * FROM federated.t3 ORDER BY i;
+UPDATE federated.t3 SET b1= REPEAT('a', 1000), b2= REPEAT('b', 2000) WHERE i=2;
+UPDATE federated.t3 SET b1= CONCAT(b1, b2) WHERE i=2;
+SELECT i, LENGTH(b1) AS len1, LEFT(b1, 3) AS head1, RIGHT(b1, 3) AS tail1,
+       LENGTH(b2) AS len2, LEFT(b2, 3) AS head2
+FROM federated.t3 ORDER BY i;
+
+--echo # NULL blob values between non-NULL ones, NULL to a value and back
+UPDATE federated.t4 SET a= IFNULL(a, 'filled');
+SELECT * FROM federated.t4 ORDER BY i;
+UPDATE federated.t4 SET a= NULL WHERE i=1;
+SELECT * FROM federated.t4 ORDER BY i;
+UPDATE federated.t4 SET a= IF(i=1, 'back', a);
+SELECT * FROM federated.t4 ORDER BY i;
+UPDATE federated.t4 SET a= NULL;
+SELECT * FROM federated.t4 ORDER BY i;
+
+connection slave;
+SELECT * FROM federated.t2 ORDER BY a;
+SELECT i, LENGTH(b1) AS len1, LEFT(b1, 12) AS head1,
+       LENGTH(b2) AS len2, LEFT(b2, 3) AS head2
+FROM federated.t3 ORDER BY i;
+SELECT * FROM federated.t4 ORDER BY i;
+
+DROP TABLE federated.t1, federated.t2, federated.t3, federated.t4;
+connection master;
+DROP TABLE federated.t1, federated.t2, federated.t3, federated.t4;
+
+--echo #
+--echo # The cases below protect the MDEV-29459 fix from being broken again.
+--echo # The engine must keep the blob of the row it has just read in a buffer
+--echo # of its own. If the data stays in Field_blob::value, the SQL layer
+--echo # overwrites or frees it when it assigns a new value to the column,
+--echo # while the old row (record[1]) still points to it.
+--echo #
+
+connection slave;
+CREATE TABLE federated.t5 (a BLOB, b BLOB, i INT);
+INSERT INTO federated.t5 VALUES
+  ('abc', 'AAA', 1), ('', 'B', 2), ('xyz', 'CCCC', 3),
+  (CONCAT('d', REPEAT('e', 49)), 'D', 4);
+CREATE TABLE federated.t6 (a BLOB, i INT);
+INSERT INTO federated.t6 VALUES
+  ('six-one', 1), (REPEAT('x', 200), 2), ('', 3), ('s4', 4);
+
+connection master;
+--replace_result $SLAVE_MYPORT SLAVE_PORT
+eval CREATE TABLE federated.t5 (a BLOB, b BLOB, i INT)
+  ENGINE=FEDERATED
+  CONNECTION='mysql://root@127.0.0.1:$SLAVE_MYPORT/federated/t5';
+--replace_result $SLAVE_MYPORT SLAVE_PORT
+eval CREATE TABLE federated.t6 (a BLOB, i INT)
+  ENGINE=FEDERATED
+  CONNECTION='mysql://root@127.0.0.1:$SLAVE_MYPORT/federated/t6';
+
+--echo # A BEFORE UPDATE trigger reads the old blob (OLD.a, OLD.b) after the
+--echo # new value of the same column has been assigned (NEW.a). The old row
+--echo # is read from record[1]. An empty blob is between non-empty ones.
+--echo # This case fails with heap-use-after-free if the data of the row is
+--echo # left in Field_blob::value.
+CREATE TRIGGER federated.tr5 BEFORE UPDATE ON federated.t5
+  FOR EACH ROW SET NEW.b= CONCAT(LEFT(OLD.a, 3), '|', LEFT(NEW.a, 3), '|', OLD.b);
+UPDATE federated.t5 SET a= REVERSE(a);
+SELECT i, LEFT(a, 5) AS a, b FROM federated.t5 ORDER BY i;
+DROP TRIGGER federated.tr5;
+
+--echo # The rows are read again by position after the sort. The buffers of
+--echo # the engine must stay intact when a row is read by rnd_pos().
+FLUSH STATUS;
+UPDATE federated.t5 SET a= CONCAT(a, b) ORDER BY i DESC LIMIT 3;
+SELECT VARIABLE_VALUE > 0 AS rnd_pos_used FROM information_schema.session_status
+  WHERE VARIABLE_NAME= 'HANDLER_READ_RND';
+SELECT i, LEFT(a, 8) AS a, LENGTH(a) AS len FROM federated.t5 ORDER BY i;
+FLUSH STATUS;
+UPDATE federated.t5 SET b= CONCAT(LEFT(a, 2), b) ORDER BY a LIMIT 4;
+SELECT VARIABLE_VALUE > 0 AS rnd_pos_used FROM information_schema.session_status
+  WHERE VARIABLE_NAME= 'HANDLER_READ_RND';
+SELECT i, b FROM federated.t5 ORDER BY i;
+
+--echo # Two federated tables are updated in one statement, each table has
+--echo # its own handler and its own buffers.
+UPDATE federated.t5, federated.t6 SET t5.a= t6.a, t6.a= t5.a WHERE t5.i= t6.i;
+SELECT i, LENGTH(a) AS len, LEFT(a, 8) AS a FROM federated.t5 ORDER BY i;
+SELECT i, LENGTH(a) AS len, LEFT(a, 8) AS a FROM federated.t6 ORDER BY i;
+
+connection slave;
+SELECT i, LENGTH(a) AS len, LEFT(a, 8) AS a, b FROM federated.t5 ORDER BY i;
+SELECT i, LENGTH(a) AS len, LEFT(a, 8) AS a FROM federated.t6 ORDER BY i;
+DROP TABLE federated.t5, federated.t6;
+connection master;
+DROP TABLE federated.t5, federated.t6;
+
+--echo # A WITHOUT OVERLAPS key makes the server clone the handler of the
+--echo # table (handler::create_lookup_handler()) for every UPDATE. INSERT does
+--echo # it only with IGNORE, REPLACE or ON DUPLICATE KEY UPDATE, and DELETE
+--echo # only for a versioned table or with FOR PORTION OF. Here the clone is
+--echo # made by the UPDATE statements.
+--echo # The clone is a second handler of the same TABLE, opened and closed
+--echo # during the statement. The buffers of the handler of the table must
+--echo # survive that.
+connection slave;
+CREATE TABLE federated.t7 (id INT, s DATE, e DATE, b BLOB,
+                           PERIOD FOR p(s,e), UNIQUE(id, p WITHOUT OVERLAPS));
+connection master;
+--replace_result $SLAVE_MYPORT SLAVE_PORT
+eval CREATE TABLE federated.t7 (id INT, s DATE, e DATE, b BLOB,
+                                PERIOD FOR p(s,e),
+                                UNIQUE(id, p WITHOUT OVERLAPS))
+  ENGINE=FEDERATED
+  CONNECTION='mysql://root@127.0.0.1:$SLAVE_MYPORT/federated/t7';
+INSERT INTO federated.t7 VALUES (1, '2020-01-01', '2021-01-01', 'one');
+INSERT INTO federated.t7 VALUES (2, '2020-01-01', '2021-01-01',
+                                 REPEAT('x', 50000));
+UPDATE federated.t7 SET b= CONCAT(b, '!');
+UPDATE federated.t7 SET b= REPEAT('y', 60000) WHERE id=1;
+SELECT id, LENGTH(b) AS len, RIGHT(b, 2) AS tail FROM federated.t7 ORDER BY id;
+DELETE FROM federated.t7 WHERE id=1;
+SELECT id, LENGTH(b) AS len FROM federated.t7 ORDER BY id;
+connection slave;
+SELECT id, LENGTH(b) AS len, RIGHT(b, 2) AS tail FROM federated.t7 ORDER BY id;
+DROP TABLE federated.t7;
+connection master;
+DROP TABLE federated.t7;
+
+--echo # TEXT columns with a multi-byte character set use the same code as BLOB.
+--echo # The remote value is stored as bytes (my_charset_bin), the data must
+--echo # stay intact when the buffers of the field are replaced.
+--echo # The engine connects to the remote server with the character set of the
+--echo # table, so the tables use utf8mb4: the data has characters outside latin1.
+connection master;
+SET NAMES utf8mb4;
+connection slave;
+SET NAMES utf8mb4;
+CREATE TABLE federated.t8 (a TEXT, b MEDIUMTEXT, i INT)
+  DEFAULT CHARSET=utf8mb4;
+INSERT INTO federated.t8 VALUES ('Ünïcödé 日本語', 'café', 1),
+                                ('日本語', 'x', 2), ('', 'résumé', 3);
+connection master;
+--replace_result $SLAVE_MYPORT SLAVE_PORT
+eval CREATE TABLE federated.t8 (a TEXT, b MEDIUMTEXT, i INT)
+  ENGINE=FEDERATED DEFAULT CHARSET=utf8mb4
+  CONNECTION='mysql://root@127.0.0.1:$SLAVE_MYPORT/federated/t8';
+UPDATE federated.t8 SET a= CONCAT(a, REPEAT('é', 20000));
+UPDATE federated.t8 SET a= CONCAT(b, a), b= LEFT(a, 3);
+SELECT i, CHAR_LENGTH(a) AS chars, LENGTH(a) AS bytes, LEFT(a, 8) AS head,
+       HEX(RIGHT(a, 4)) AS tail, b FROM federated.t8 ORDER BY i;
+connection slave;
+SELECT i, CHAR_LENGTH(a) AS chars, LENGTH(a) AS bytes, LEFT(a, 8) AS head,
+       HEX(RIGHT(a, 4)) AS tail, b FROM federated.t8 ORDER BY i;
+DROP TABLE federated.t8;
+connection master;
+DROP TABLE federated.t8;
+
+--echo # A table with a PRIMARY KEY. Rows are found by the key, and the server
+--echo # may read only some of the columns of the row.
+connection slave;
+CREATE TABLE federated.t9 (a BLOB, b BLOB, i INT PRIMARY KEY);
+INSERT INTO federated.t9 VALUES ('one', 'uno', 1), ('two', 'dos', 2),
+                                ('', 'tres', 3), (NULL, 'cuatro', 4);
+connection master;
+--replace_result $SLAVE_MYPORT SLAVE_PORT
+eval CREATE TABLE federated.t9 (a BLOB, b BLOB, i INT PRIMARY KEY)
+  ENGINE=FEDERATED
+  CONNECTION='mysql://root@127.0.0.1:$SLAVE_MYPORT/federated/t9';
+UPDATE federated.t9 SET a= b WHERE i=1;
+UPDATE federated.t9 SET a= REPEAT('z', 60000) WHERE i=2;
+UPDATE federated.t9 SET b= CONCAT(a, b) WHERE i=3;
+UPDATE federated.t9 SET a= CONCAT(a, b) WHERE i=2;
+UPDATE federated.t9 SET a= 'new' WHERE i=4;
+SELECT i, LENGTH(a) AS len_a, LEFT(a, 5) AS a, LENGTH(b) AS len_b, b
+  FROM federated.t9 ORDER BY i;
+--echo # Only blob columns are assigned, the key column is not changed
+UPDATE federated.t9 SET b= REVERSE(b) WHERE i IN (1, 3);
+UPDATE federated.t9 SET a= CONCAT(b, a) WHERE i > 1;
+--echo # Update by a range of the key, and delete by the key
+UPDATE federated.t9 SET a= CONCAT('<', a, '>'), b= LEFT(a, 3)
+  WHERE i BETWEEN 2 AND 4;
+DELETE FROM federated.t9 WHERE i=1;
+SELECT i, LENGTH(a) AS len_a, LEFT(a, 5) AS a, LENGTH(b) AS len_b, b
+  FROM federated.t9 ORDER BY i;
+connection slave;
+SELECT i, LENGTH(a) AS len_a, LEFT(a, 5) AS a, LENGTH(b) AS len_b, b
+  FROM federated.t9 ORDER BY i;
+DROP TABLE federated.t9;
+connection master;
+DROP TABLE federated.t9;
+
+--echo # End of 11.4 tests
+
+--source include/federated_cleanup.inc
