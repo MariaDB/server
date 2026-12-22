@@ -1,5 +1,6 @@
 --source include/not_windows.inc
 --source include/not_embedded.inc
+--source include/no_view_protocol.inc
 
 --let $port=$MITM_PORT
 --let $report=$MYSQL_TMP_DIR/roundtrips.inc
