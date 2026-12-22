@@ -4311,6 +4311,11 @@ select_insert::prepare(List<Item> &values, SELECT_LEX_UNIT *u)
     res= res || setup_fields(thd, Ref_ptr_array(), *info.update_values,
                              MARK_COLUMNS_READ, 0, NULL, 0,
                              THD_WHERE::UPDATE_CLAUSE) ||
+                (table_list->is_view() &&
+                 table_list->is_merged_derived() &&
+                 check_view_single_update(*info.update_fields,
+                                          info.update_values,
+                                          table_list, &map, false)) ||
                 /*
                   Check that all col=expr pairs are compatible for assignment in
                     INSERT INTO t1 SELECT ... FROM t2
