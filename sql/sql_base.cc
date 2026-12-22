@@ -8391,21 +8391,61 @@ bool setup_fields(THD *thd, Ref_ptr_array ref_pointer_array,
 
 int setup_returning_fields(THD* thd, TABLE_LIST* table_list)
 {
-  GRANT_INFO *saved_grant;
   int res= 0;
 
   if (!thd->lex->has_returning())
     return 0;
 
-  saved_grant= &table_list->table->grant;
-  table_list->table->grant.want_privilege|= SELECT_ACL;
+#ifndef NO_EMBEDDED_ACCESS_CHECKS
+  TABLE *table= table_list->is_view() ? nullptr : table_list->table;
+  GRANT_INFO saved_grant= table_list->grant;
+  GRANT_INFO saved_table_grant= table ? table->grant : saved_grant;
+
+  (void) check_table_access(thd, SELECT_ACL, table_list, false, 1, true);
+  table_list->grant.want_privilege= SELECT_ACL & ~table_list->grant.privilege;
+  if (table)
+    table->grant= table_list->grant;
+#endif
 
   res= setup_wild(thd, table_list, thd->lex->returning()->item_list, NULL,
-                     thd->lex->returning(), true)
-       || setup_fields(thd, Ref_ptr_array(), thd->lex->returning()->item_list,
-                       MARK_COLUMNS_READ, NULL, NULL, 0, THD_WHERE::RETURNING);
+                  thd->lex->returning(), true);
+#ifndef NO_EMBEDDED_ACCESS_CHECKS
+  if (!res && table_list->is_view() && table_list->grant.want_privilege)
+  {
+    /*
+      On PS/SP re-execution, setup_wild() has already expanded '*' into
+      Item_direct_view_ref entries in item_list, whose fix_fields()
+      does not re-check view column grants. Re-verify them here.
+    */
+    List_iterator_fast<Item> it(thd->lex->returning()->item_list);
+    Item *item;
+    while ((item= it++))
+    {
+      if (item->type() == Item::REF_ITEM &&
+          static_cast<Item_ref*>(item)->ref_type() == Item_ref::VIEW_REF)
+      {
+        Item_ref *view_ref= static_cast<Item_ref*>(item);
+        if (check_column_grant_in_table_ref(thd, table_list,
+                                            view_ref->field_name.str,
+                                            view_ref->field_name.length,
+                                            view_ref_found))
+        {
+          res= 1;
+          break;
+        }
+      }
+    }
+  }
+#endif
+  if (!res)
+    res= setup_fields(thd, Ref_ptr_array(), thd->lex->returning()->item_list,
+                      MARK_COLUMNS_READ, NULL, NULL, 0, THD_WHERE::RETURNING);
 
-  table_list->table->grant= *saved_grant;
+#ifndef NO_EMBEDDED_ACCESS_CHECKS
+  if (table)
+    table->grant= saved_table_grant;
+  table_list->grant= saved_grant;
+#endif
 
   return res;
 }
@@ -8804,8 +8844,8 @@ insert_fields(THD *thd, Name_resolution_context *context, const char *db_name,
     */
     if (!any_privileges &&
         !tables->is_derived() &&
-        !(tables->is_view() && (tables->grant.privilege & SELECT_ACL)) &&
-        !(table && (table->grant.privilege & SELECT_ACL)))
+        !(tables->is_view() ? ((tables->grant.privilege & SELECT_ACL) != NO_ACL)
+                            : (table && (table->grant.privilege & SELECT_ACL))))
     {
       field_iterator.set(tables);
       if (check_grant_all_columns(thd, SELECT_ACL, &field_iterator))
