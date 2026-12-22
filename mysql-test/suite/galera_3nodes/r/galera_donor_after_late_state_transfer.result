@@ -1,0 +1,43 @@
+connection node_2;
+connection node_1;
+# Correct Galera library found
+connection node_1;
+connection node_2;
+connection node_3;
+connection node_1;
+CREATE TABLE t1 (f1 INTEGER PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1);
+# Stop node_3 and node_2, and remove their saved state
+connection node_3;
+connection node_2;
+connection node_1;
+INSERT INTO t1 VALUES (2);
+# Start node_2, which holds its state transfer request
+FOUND 1 /Waiting for .*wsrep_sst_joiner_continue before the state transfer request/ in mysqld.2.err
+connection node_1;
+# Start node_3, which holds its state transfer request
+FOUND 1 /Waiting for .*wsrep_sst_joiner_continue before the state transfer request/ in mysqld.3.err
+connection node_1;
+# Release the state transfer request of node_2
+connection node_2;
+# Release the state transfer request of node_3
+connection node_3;
+# node_2 was the donor of node_3
+FOUND 1 /\(node3\) requested state transfer from 'node2'\. Selected [0-9.]+ \(node2\)\(SYNCED\) as donor/ in mysqld.3.err
+connection node_1;
+SELECT VARIABLE_VALUE AS expect_3 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+expect_3
+3
+connection node_2;
+SELECT COUNT(*) AS expect_2 FROM t1;
+expect_2
+2
+connection node_3;
+SELECT COUNT(*) AS expect_2 FROM t1;
+expect_2
+2
+connection node_1;
+DROP TABLE t1;
+disconnect node_3;
+disconnect node_2;
+disconnect node_1;
