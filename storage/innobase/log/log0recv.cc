@@ -5157,9 +5157,6 @@ recv_scan_log(const bool last_phase, const recv_sys_t::parser *parser) noexcept
       ut_ad(!wrap || source_offset == log_t::START_OFFSET);
       source_offset&= ~block_size_1;
 
-      if (source_offset + size > log_sys.file_size)
-        size= static_cast<size_t>(log_sys.file_size - source_offset);
-
       archive_switch= log_sys.archive &&
         end_lsn >= log_sys.get_first_lsn() + log_sys.capacity();
 
@@ -5174,16 +5171,22 @@ recv_scan_log(const bool last_phase, const recv_sys_t::parser *parser) noexcept
         ut_d(i++);
         ut_ad(i == recv_sys.log_archive.end());
       }
-      else if (dberr_t err=
-               log_sys.log.read(source_offset,
-                                {log_sys.buf + recv_sys.len, size}))
-      {
-        sql_print_error("InnoDB: Failed to read log at %" PRIu64 ": %s",
-                        source_offset, ut_strerr(err));
-        recv_sys.set_corrupt_log();
-      }
       else
-        recv_sys.len+= size;
+      {
+        if (source_offset + size > log_sys.file_size)
+          size= static_cast<size_t>(log_sys.file_size - source_offset);
+
+        if (dberr_t err=
+            log_sys.log.read(source_offset,
+                             {log_sys.buf + recv_sys.len, size}))
+        {
+          sql_print_error("InnoDB: Failed to read log at %" PRIu64 ": %s",
+                          source_offset, ut_strerr(err));
+          recv_sys.set_corrupt_log();
+        }
+        else
+          recv_sys.len+= size;
+      }
     }
 
     if (recv_sys.report(time(nullptr)))
