@@ -73,9 +73,11 @@ connect;
 show session status like 'ssl_session_reused';
 EOF
 --exec $MYSQL -uu --ssl-cert=$MYSQL_TMP_DIR/cert.pem --ssl-key=$MYSQL_TMP_DIR/key.pem < $MYSQL_TMP_DIR/cert_swap.sql 2>&1
+--disable_warnings
 drop user u@localhost;
+--enable_warnings
 --remove_file $MYSQL_TMP_DIR/cert.pem
 --remove_file $MYSQL_TMP_DIR/key.pem
 --remove_file $MYSQL_TMP_DIR/cert_swap.sql
 
---echo # End of 13.2 tests
+--echo # End of 13.3 tests
