@@ -1591,6 +1591,14 @@ static void store_log_file_pos(uchar *pos)
   int4store(pos, log_file_pos);
 }
 
+static void conversion_io_error(const char *message, const char *filename)
+{
+  const int err= my_errno;
+  char detail[MYSYS_STRERROR_SIZE];
+  error("%s '%s' (Errcode: %d \"%s\")", message, filename, err,
+        my_strerror(detail, sizeof(detail), err));
+}
+
 static bool write_event_header(FILE *outfile, Log_event_type event_type,
                                ulong extra_len, time_t timestamp,
                                uint32 server_id, my_bool *do_checksum,
@@ -1626,8 +1634,8 @@ static bool write_event_header(FILE *outfile, Log_event_type event_type,
   if (my_fwrite(outfile, (const uchar *) header, LOG_EVENT_HEADER_LEN,
                 MYF(MY_NABP)))
   {
-    error("Could not write header into converted binlog file '%s'",
-          out_file_name);
+    conversion_io_error("Could not write header into converted binlog file",
+                        out_file_name);
     return true;
   }
   if (*do_checksum)
@@ -1646,8 +1654,8 @@ static bool write_event_footer(FILE *outfile, my_bool do_checksum,
     int4store(b, crc);
     if (my_fwrite(outfile, (const uchar *) b, sizeof(b), MYF(MY_NABP)))
     {
-      error("Could not write footer into converted binlog file '%s'",
-            out_file_name);
+      conversion_io_error("Could not write footer into converted binlog file",
+                          out_file_name);
       return true;
     }
   }
@@ -1698,7 +1706,8 @@ static bool write_format_description_event_to_legacy_binlog(
     if (my_fwrite(outfile, (const uchar *) fdev->temp_buf, fdev->data_written,
                   MYF(MY_NABP)))
     {
-      error("Could not write into converted binlog file '%s'", out_file_name);
+      conversion_io_error("Could not write into converted binlog file",
+                          out_file_name);
       return true;
     }
     return false;
@@ -1739,8 +1748,8 @@ static bool write_format_description_event_to_legacy_binlog(
   if (my_fwrite(outfile, (const uchar *) str.ptr(), str.length(),
                 MYF(MY_NABP)))
   {
-    error("Could not write body into converted binlog file '%s'",
-          out_file_name);
+    conversion_io_error("Could not write body into converted binlog file",
+                        out_file_name);
     return true;
   }
 
@@ -1751,11 +1760,7 @@ static bool write_format_description_event_to_legacy_binlog(
 
   /* Write footer to output legacy binlog file */
   if (write_event_footer(outfile, do_checksum, crc))
-  {
-    error("Could not write footer into converted binlog file '%s'",
-          out_file_name);
     return true;
-  }
 
   return false;
 }
@@ -1789,8 +1794,8 @@ static bool write_gtid_list_event_to_legacy_binlog(FILE *outfile,
   if (my_fwrite(outfile, (const uchar *) str.ptr(), str.length(),
                 MYF(MY_NABP)))
   {
-    error("Could not write body into converted binlog file '%s'",
-          out_file_name);
+    conversion_io_error("Could not write body into converted binlog file",
+                        out_file_name);
     return true;
   }
 
@@ -1801,11 +1806,7 @@ static bool write_gtid_list_event_to_legacy_binlog(FILE *outfile,
 
   /* Write footer to output legacy binlog file */
   if (write_event_footer(outfile, do_checksum, crc))
-  {
-    error("Could not write footer into converted binlog file '%s'",
-          out_file_name);
     return true;
-  }
 
   return false;
 }
@@ -1858,8 +1859,8 @@ static bool write_binlog_checkpoint_event_to_legacy_binlog(
   if (my_fwrite(outfile, (const uchar *) str.ptr(), str.length(),
                 MYF(MY_NABP)))
   {
-    error("Could not write body into converted binlog file '%s'",
-          out_file_name);
+    conversion_io_error("Could not write body into converted binlog file",
+                        out_file_name);
     return true;
   }
 
@@ -1870,11 +1871,7 @@ static bool write_binlog_checkpoint_event_to_legacy_binlog(
 
   /* write footer to output legacy binlog file */
   if (write_event_footer(outfile, do_checksum, crc))
-  {
-    error("Could not write footer into converted binlog file '%s'",
-          out_file_name);
     return true;
-  }
 
   return false;
 }
@@ -1904,25 +1901,21 @@ write_rotate_log_event_to_legacy_binlog(FILE *outfile,
 
   if (my_fwrite(outfile, (const uchar *) buf, ROTATE_HEADER_LEN, MYF(MY_NABP)))
   {
-    error("Could not write body into converted binlog file '%s'",
-          out_file_name);
+    conversion_io_error("Could not write body into converted binlog file",
+                        out_file_name);
     return true;
   }
 
   if (my_fwrite(outfile, (const uchar *) p, ident_len, MYF(MY_NABP)))
   {
-    error("Could not write body into converted binlog file '%s'",
-          out_file_name);
+    conversion_io_error("Could not write body into converted binlog file",
+                        out_file_name);
     return true;
   }
 
   /* write footer to output legacy binlog file */
   if (write_event_footer(outfile, do_checksum, crc))
-  {
-    error("Could not write footer into converted binlog file '%s'",
-          out_file_name);
     return true;
-  }
 
   return false;
 }
@@ -1966,7 +1959,7 @@ static bool init_output_legacy_binlog(FILE **out_file, char *out_name,
   if (my_fwrite(*out_file, (const uchar *) BINLOG_MAGIC, BIN_LOG_HEADER_SIZE,
                 MYF(MY_NABP)))
   {
-    error("Could not write into converted binlog file '%s'", out_name);
+    conversion_io_error("Could not write into converted binlog file", out_name);
     return true;
   }
   log_file_pos+= BIN_LOG_HEADER_SIZE;
@@ -2025,8 +2018,8 @@ static bool rotate_output_legacy_binlog(FILE **out_file, char *out_name,
 
   if (err)
   {
-    error("Could not close converted binlog file '%s' during rotation",
-          out_name);
+    conversion_io_error("Could not close converted binlog file during rotation",
+                        out_name);
     return true;
   }
 
@@ -2119,7 +2112,8 @@ static Exit_status write_event_to_legacy_binlog(Log_event *ev)
   if (my_fwrite(output_legacy_binlog_file, (const uchar *) ev->temp_buf,
                 ev->data_written, MYF(MY_NABP)))
   {
-    error("Could not write into converted binlog file '%s'", out_file_name);
+    conversion_io_error("Could not write into converted binlog file",
+                        out_file_name);
     goto err;
   }
 
@@ -4504,7 +4498,7 @@ int main(int argc, char** argv)
   {
     if (my_fclose(output_legacy_binlog_file, MYF(0)))
     {
-      error("Could not close converted binlog file '%s'", out_file_name);
+      conversion_io_error("Could not close converted binlog file", out_file_name);
       retval= ERROR_STOP;
     }
     output_legacy_binlog_file= NULL;
