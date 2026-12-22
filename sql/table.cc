@@ -8594,6 +8594,18 @@ void TABLE::restore_all_blob_values(String *blob_storage)
 
 
 /*
+  Free the values stored by remember_all_blob_values() without moving them
+  back: Field_blob::value keeps what was put there since then
+*/
+
+void TABLE::free_all_blob_values(String *blob_storage)
+{
+  for (uint i= 0; i < s->blob_fields; i++)
+    blob_storage[i].free();
+}
+
+
+/*
   Free the values stored by remember_blob_values() without moving them
   back: Field_blob::value keeps what was computed since then
 
@@ -9686,6 +9698,18 @@ int TABLE::period_make_insert(Item *src, Field *dst)
     res= triggers->process_triggers(thd, TRG_EVENT_INSERT,
                                     TRG_ACTION_AFTER, true);
 
+  if (res)
+  {
+    /*
+      On error record[0] keeps the new row, for the error message. Its blobs
+      stay in Field_blob::value. The saved values are freed: the callers stop
+      at this error and do not read the row saved before the insert anymore.
+    */
+    if (blob_storage)
+      free_all_blob_values(blob_storage);
+    file->restore_auto_increment(prev_insert_id);
+    return res;
+  }
   /*
     Merge note: newer versions have trg_skip_row (a BEFORE INSERT trigger
     skips the row). Do not return early: add !trg_skip_row to the conditions
@@ -9699,8 +9723,6 @@ int TABLE::period_make_insert(Item *src, Field *dst)
     my_safe_afree(blob_storage, blob_storage_size);
   }
   restore_record(this, record[1]);
-  if (res)
-    file->restore_auto_increment(prev_insert_id);
   return res;
 }
 

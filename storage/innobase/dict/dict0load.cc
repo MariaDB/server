@@ -2042,8 +2042,11 @@ dberr_t dict_load_indexes(dict_table_t *table, bool uncommitted,
 			reload an older read view cannot use a renamed
 			index either. A discarded tablespace cannot be
 			read anyway, and IMPORT TABLESPACE will assign
-			the field. */
-			if (!(table->flags2 & DICT_TF2_DISCARDED)) {
+			the field. Any read view can use an index
+			of a table into which no rows were copied,
+			see dict_sys_t::set_autohist(). */
+			if (!(table->flags2 & DICT_TF2_DISCARDED)
+			    && !dict_sys.is_autohist_transaction(id)) {
 				index->trx_id = id;
 			}
 			if (id > table->def_trx_id) {

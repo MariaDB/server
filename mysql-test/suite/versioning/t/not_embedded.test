@@ -124,4 +124,44 @@ connection default;
 drop user mysqltest_1@localhost;
 drop database mysqltest;
 
+--echo #
+--echo # MDEV-41733 A consistent snapshot transaction, and so mariadb-dump
+--echo #            --single-transaction, fails with ERROR 1412 after DML in
+--echo #            another session adds SYSTEM_TIME AUTO or INTERVAL partitions
+--echo #
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+create table t1 (a int, key (a)) engine innodb with system versioning
+partition by system_time interval 1 hour auto;
+insert into t1 values (1);
+start transaction with consistent snapshot;
+--connect (con1,localhost,root,,)
+set timestamp= unix_timestamp('2000-01-01 05:00:00');
+--echo # The UPDATE adds history partitions.
+update t1 set a= 2;
+--disconnect con1
+--connection default
+select a from t1 for system_time all;
+select a from t1 for system_time all force index (a) where a > 0;
+select a from t1;
+commit;
+select a from t1 for system_time all order by a;
+drop table t1;
+set timestamp= default;
+
+--echo # The partition that ALTER TABLE adds cannot be read by older
+--echo # transaction, as before.
+create table t1 (a int, key (a)) engine innodb with system versioning
+partition by system_time (partition p0 history, partition pn current);
+insert into t1 values (1);
+start transaction with consistent snapshot;
+--connect (con1,localhost,root,,)
+alter table t1 add partition (partition p1 history);
+--disconnect con1
+--connection default
+--error ER_TABLE_DEF_CHANGED
+select a from t1 for system_time all;
+commit;
+select a from t1 for system_time all;
+drop table t1;
+
 --echo # End of 10.11 tests

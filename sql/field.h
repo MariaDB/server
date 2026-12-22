@@ -4704,6 +4704,7 @@ public:
     generated blobs.
 
     TABLE::remember_all_blob_values() and TABLE::restore_all_blob_values()
+    (or TABLE::free_all_blob_values() that drops the moved buffers)
     do the same for all blob fields, normal and generated. They are used
     when a BEFORE INSERT trigger can assign any blob while a saved record
     points into 'value'.

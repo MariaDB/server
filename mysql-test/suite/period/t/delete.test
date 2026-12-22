@@ -226,6 +226,14 @@ insert into t (s,e) select s,e from t;
 insert into t select * from t;
 
 --disable_warnings
+# MDEV-40735: IGNORE does not skip the row which is already deleted (MyISAM).
+let $error= 0;
+if (`select @@default_storage_engine = 'MyISAM'`)
+{
+  let $error= HA_ERR_AUTOINC_ERANGE;
+}
+--replace_regex /row \d+/row ROW/
+--error $error
 delete ignore from t
        for portion of app from '2015-07-07 00:00:00' to '2020-03-11 08:48:52';
 --enable_warnings
@@ -294,6 +302,79 @@ insert into t1 (id, b, s, e) values (1, 'nn', '2020-01-01', '2020-12-31');
 create trigger tr1 before insert on t1 for each row set new.b= 'xx';
 delete from t1 for portion of p from '2020-03-01' to '2020-06-01';
 select id, b, gs, s, e from t1 order by s;
+drop table t1;
+
+--echo #
+--echo # MDEV-40735 UPDATE/DELETE IGNORE ... FOR PORTION OF silently drops the
+--echo #            part of the row outside the portion
+--echo #
+create table t1 (id int primary key, s date, e date, period for p(s, e))
+engine=innodb;
+insert into t1 values (1, '2000-01-01', '2010-01-01');
+--error ER_DUP_ENTRY
+delete from t1 for portion of p from '2002-01-01' to '2003-01-01';
+--error ER_DUP_ENTRY
+delete ignore from t1 for portion of p from '2002-01-01' to '2003-01-01';
+select * from t1;
+
+--echo # DELETE and INSERT instead of UPDATE
+create trigger tr before insert on t1 for each row set @a= 1;
+--error ER_DUP_ENTRY
+delete ignore from t1 for portion of p from '2002-01-01' to '2003-01-01';
+select * from t1;
+drop table t1;
+
+--echo # The error before the row is changed is still ignored.
+create table t1 (id int, s date, e date, period for p(s, e), unique(e))
+engine=innodb;
+create table t2 (e date, foreign key (e) references t1 (e)) engine=innodb;
+insert into t1 values (1, '2000-01-01', '2010-01-01'),
+                      (2, '2000-01-01', '2011-01-01');
+insert into t2 values ('2010-01-01');
+delete ignore from t1 for portion of p from '2005-01-01' to '2012-01-01';
+select * from t1 order by id;
+
+--echo # DELETE and INSERT instead of UPDATE
+create trigger tr before insert on t1 for each row set @a= 1;
+delete ignore from t1 for portion of p from '2004-01-01' to '2012-01-01';
+select * from t1 order by id;
+drop table t2, t1;
+
+--echo # The error shows the key value of the row that failed.
+create table t1 (id int, s date, e date, period for p(s, e), unique(e))
+engine=innodb;
+insert into t1 values (1, '2000-01-01', '2010-01-01'),
+                      (2, '1990-01-01', '2005-01-01');
+--error ER_DUP_ENTRY
+delete from t1 for portion of p from '2005-01-01' to '2012-01-01';
+delete ignore from t1 for portion of p from '2005-01-01' to '2012-01-01';
+select * from t1 order by id;
+drop table t1;
+
+create table t1 (id int, s date, e date, period for p(s, e), unique(s))
+engine=innodb;
+insert into t1 values (1, '2000-01-01', '2010-01-01'),
+                      (2, '2003-01-01', '2004-01-01');
+--error ER_DUP_ENTRY
+delete ignore from t1 for portion of p from '2002-01-01' to '2003-01-01';
+select * from t1 order by id;
+drop table t1;
+
+--echo # Non-transactional engine keeps the changes done before the error
+--echo # and writes the statement into binary log.
+create table t1 (id int primary key, s date, e date, period for p(s, e))
+engine=myisam;
+insert into t1 values (1, '2000-01-01', '2010-01-01');
+set binlog_format= statement;
+--let $binlog_file= LAST
+--let $binlog_start= query_get_value(show master status, Position, 1)
+--error ER_DUP_ENTRY
+delete from t1 for portion of p from '2002-01-01' to '2003-01-01';
+--error ER_DUP_ENTRY
+delete ignore from t1 for portion of p from '2000-06-01' to '2001-01-01';
+--source include/show_binlog_events.inc
+set binlog_format= default;
+select * from t1;
 drop table t1;
 
 --echo # End of 10.11 tests

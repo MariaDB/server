@@ -110,4 +110,55 @@ disconnect user1;
 connection default;
 drop user mysqltest_1@localhost;
 drop database mysqltest;
+#
+# MDEV-41733 A consistent snapshot transaction, and so mariadb-dump
+#            --single-transaction, fails with ERROR 1412 after DML in
+#            another session adds SYSTEM_TIME AUTO or INTERVAL partitions
+#
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+create table t1 (a int, key (a)) engine innodb with system versioning
+partition by system_time interval 1 hour auto;
+insert into t1 values (1);
+start transaction with consistent snapshot;
+connect  con1,localhost,root,,;
+set timestamp= unix_timestamp('2000-01-01 05:00:00');
+# The UPDATE adds history partitions.
+update t1 set a= 2;
+disconnect con1;
+connection default;
+select a from t1 for system_time all;
+a
+1
+select a from t1 for system_time all force index (a) where a > 0;
+a
+1
+select a from t1;
+a
+1
+commit;
+select a from t1 for system_time all order by a;
+a
+1
+2
+drop table t1;
+set timestamp= default;
+# The partition that ALTER TABLE adds cannot be read by older
+# transaction, as before.
+create table t1 (a int, key (a)) engine innodb with system versioning
+partition by system_time (partition p0 history, partition pn current);
+insert into t1 values (1);
+start transaction with consistent snapshot;
+connect  con1,localhost,root,,;
+alter table t1 add partition (partition p1 history);
+Warnings:
+Warning	4115	Maybe missing parameters: no rotation condition for multiple HISTORY partitions.
+disconnect con1;
+connection default;
+select a from t1 for system_time all;
+ERROR HY000: Table definition has changed, please retry transaction
+commit;
+select a from t1 for system_time all;
+a
+1
+drop table t1;
 # End of 10.11 tests

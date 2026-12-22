@@ -13576,9 +13576,19 @@ ha_innobase::create(const char *name, TABLE *form, HA_CREATE_INFO *create_info,
   create_table_info_t info(ha_thd(), form, create_info, norm_name,
                            remote_path, file_per_table, trx);
 
+  /*
+    History partition that DML adds by itself gets the options of the table.
+    The table was already created with them, so they are not checked in
+    strict mode again: what CREATE TABLE ignored with a warning then, is
+    ignored with the same warning now. So is the option that cannot be used
+    anymore after the settings were changed.
+  */
+  const bool auto_hist= create_info->alter_info &&
+    (create_info->alter_info->partition_flags & ALTER_PARTITION_AUTO_HIST);
+
   int error= info.initialize();
   if (!error)
-    error= info.prepare_create_table(name, !trx);
+    error= info.prepare_create_table(name, !trx && !auto_hist);
   if (error)
     DBUG_RETURN(error);
 
@@ -13613,6 +13623,15 @@ ha_innobase::create(const char *name, TABLE *form, HA_CREATE_INFO *create_info,
       info.table()->acquire();
       info.create_table_update_dict(info.table(), info.thd(),
                                     *create_info, *form);
+      if (auto_hist && own_trx)
+      {
+        /*
+          No rows are copied into the history partition that DML adds, so no
+          history is missing in it for older read views. Let them use its
+          indexes, also after the table definition is loaded again.
+        */
+        dict_sys.set_autohist(info.table());
+      }
     }
 
     if (own_trx)

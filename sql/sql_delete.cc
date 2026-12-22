@@ -238,13 +238,14 @@ static bool record_should_be_deleted(THD *thd, TABLE *table, SQL_SELECT *sel,
 static
 int update_portion_of_time(THD *thd, TABLE *table,
                            const vers_select_conds_t &period_conds,
-                           bool *inside_period)
+                           bool *inside_period, bool *row_changed)
 {
   bool lcond= period_conds.field_start->val_datetime_packed(thd)
               < period_conds.start.item->val_datetime_packed(thd);
   bool rcond= period_conds.field_end->val_datetime_packed(thd)
               > period_conds.end.item->val_datetime_packed(thd);
 
+  *row_changed= false;
   *inside_period= !lcond && !rcond;
   if (*inside_period)
     return 0;
@@ -270,14 +271,19 @@ int update_portion_of_time(THD *thd, TABLE *table,
   }
 
   if(likely(!res))
+  {
     res= table->file->ha_update_row(table->record[1], table->record[0]);
+    *row_changed= !res;
+  }
 
   if (likely(!res) && table->triggers)
     res= table->triggers->process_triggers(thd, TRG_EVENT_INSERT,
                                            TRG_ACTION_AFTER, true);
-  restore_record(table, record[1]);
+  /* On error record[0] keeps the new row, for the error message. */
   if (res)
     table->file->restore_auto_increment(prev_insert_id);
+  else
+    restore_record(table, record[1]);
 
   if (likely(!res) && lcond && rcond)
     res= table->period_make_insert(period_conds.end.item,
@@ -956,11 +962,17 @@ bool mysql_delete(THD *thd, TABLE_LIST *table_list, COND *conds,
         break;
       }
 
+      /*
+        After the row is deleted or cut, a part of it outside the portion may
+        be not stored yet. IGNORE cannot skip such row anymore: that would
+        lose this part.
+      */
+      bool row_changed= false;
       if (table_list->has_period() && portion_of_time_through_update)
       {
         bool need_delete= true;
         error= update_portion_of_time(thd, table, table_list->period_conditions,
-                                      &need_delete);
+                                      &need_delete, &row_changed);
         if (likely(!error) && need_delete)
           error= table->delete_row();
       }
@@ -971,8 +983,11 @@ bool mysql_delete(THD *thd, TABLE_LIST *table_list, COND *conds,
         ha_rows rows_inserted;
         if (likely(!error) && table_list->has_period()
             && !portion_of_time_through_update)
+        {
+          row_changed= true;
           error= table->insert_portion_of_time(thd, table_list->period_conditions,
                                                &rows_inserted);
+        }
       }
 
       if (likely(!error))
@@ -993,8 +1008,16 @@ bool mysql_delete(THD *thd, TABLE_LIST *table_list, COND *conds,
       }
       else
       {
+        /*
+          Count the changed row: non-transactional table keeps the change,
+          so the statement must get into binary log and invalidate the
+          query cache.
+        */
+        if (row_changed)
+          deleted++;
 	table->file->print_error(error,
-                                 MYF(thd->lex->ignore ? ME_WARNING : 0));
+                                 MYF(thd->lex->ignore && !row_changed ?
+                                     ME_WARNING : 0));
         if (thd->is_error())
         {
           error= 1;
