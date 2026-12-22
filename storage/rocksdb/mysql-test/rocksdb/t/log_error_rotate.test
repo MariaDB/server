@@ -30,7 +30,7 @@ for my $f (glob("$ENV{LOG_FILE}*")) {
   open(my $fh, '<', $f) or die "$f: $!";
   my @lines= grep { /\S/ } <$fh>;
   close($fh);
-  my $n= grep { /^\S+ +\S+ 0 \[Note\] LibRocksDB:\[db\/flush_job\.cc/ } @lines;
+  my $n= grep { /^\S+ +\S+ 0 \[Note\] LibRocksDB:\[db[\/\\]flush_job\.cc/ } @lines;
   $flush+= $n;
   $shared++ if $n && @lines > 1;
   $sig+= grep { /got signal/ } @lines;
