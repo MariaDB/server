@@ -29,6 +29,12 @@ SELECT COUNT(*) FROM t1;
 
 SELECT COUNT(*) FROM t1;
 SET GLOBAL innodb_log_archive=OFF;
+if ($MARIADB_UPGRADE_EXE) {
+  --exec attrib -r $MARIADB_DATADIR/ib_*.log
+}
 --remove_files_wildcard $MARIADB_DATADIR ib_*.log
+# restore innodb_log_file_size
+--let $restart_parameters=--skip-innodb-log-archive
+--source include/restart_mysqld.inc
 evalp SET GLOBAL innodb_log_archive=$archive;
 DROP TABLE t1;
