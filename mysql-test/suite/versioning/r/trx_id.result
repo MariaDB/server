@@ -628,4 +628,168 @@ test.t	analyze	status	OK
 select * from t where row_end > current_time();
 ERROR HY000: TRX_ID ... not found in `mysql.transaction_registry`
 drop table t;
+#
+# MDEV-43946 UPDATE and INSERT ... ON DUPLICATE KEY UPDATE with
+# unchanged values count rows as changed on versioned tables
+#
+# TRX_ID versioning: a row that has the same values is not changed.
+# No history row is created for it.
+#
+create table t1 (a int primary key, u int without system versioning, v int,
+row_start bigint unsigned generated always as row start,
+row_end bigint unsigned generated always as row end,
+period for system_time(row_start, row_end)) engine=InnoDB
+with system versioning;
+insert into t1 (a, u, v) values (1, 1, 1);
+# UPDATE of a WITHOUT SYSTEM VERSIONING column to the same value:
+# not changed, no history row
+update t1 set u= u;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+select count(*) from t1 for system_time all;
+count(*)
+1
+# UPDATE of a WITHOUT SYSTEM VERSIONING column to another value:
+# changed, no history row
+update t1 set u= u + 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+select count(*) from t1 for system_time all;
+count(*)
+1
+# INSERT ... ON DUPLICATE KEY UPDATE of a WITHOUT SYSTEM VERSIONING
+# column to another value: changed. A history row is written, which
+# UPDATE does not do (will be fixed by MDEV-30701)
+insert into t1 (a, u, v) values (1, 5, 5) on duplicate key update u= 5;
+select row_count();
+row_count()
+2
+select count(*) from t1 for system_time all;
+count(*)
+2
+# The same row and the same values: not changed, no history row
+insert into t1 (a, u, v) values (1, 5, 5) on duplicate key update u= 5;
+select row_count();
+row_count()
+0
+select count(*) from t1 for system_time all;
+count(*)
+2
+select a, u, v from t1 for system_time all order by a, row_start;
+a	u	v
+1	2	1
+1	5	1
+drop table t1;
+#
+# A versioned column is changed twice in one transaction. InnoDB writes
+# a history row for the first change only, as the row is already
+# versioned by the transaction afterwards. The server counts a history
+# row for every change: the second ROW_COUNT() is 3 until MDEV-44157
+# (ODKU on a TRX_ID table reports a history row in ROW_COUNT() every
+# time) is fixed. It should be 2.
+#
+create table t1 (a int primary key, u int without system versioning, v int,
+row_start bigint unsigned generated always as row start,
+row_end bigint unsigned generated always as row end,
+period for system_time(row_start, row_end)) engine=InnoDB
+with system versioning;
+insert into t1 (a, u, v) values (1, 1, 1);
+begin;
+insert into t1 (a, u, v) values (1, 1, 2) on duplicate key update v= 2;
+select row_count();
+row_count()
+3
+insert into t1 (a, u, v) values (1, 1, 3) on duplicate key update v= 3;
+select row_count();
+row_count()
+3
+commit;
+select count(*) from t1 for system_time all;
+count(*)
+2
+select a, u, v from t1 for system_time all order by a, v;
+a	u	v
+1	1	1
+1	1	3
+drop table t1;
+#
+# Multi-table UPDATE of a TRX_ID versioned table: a WITHOUT SYSTEM
+# VERSIONING column that has the same value is not changed. A versioned
+# column is versioned by every transaction that updates it, also to the
+# same value, as each transaction has its own ROW_START.
+#
+create table t1 (a int primary key, u int without system versioning, v int,
+row_start bigint unsigned generated always as row start,
+row_end bigint unsigned generated always as row end,
+period for system_time(row_start, row_end)) engine=InnoDB
+with system versioning;
+create table t2 (a int primary key, w int) engine=InnoDB;
+insert into t1 (a, u, v) values (1, 1, 1), (2, 2, 2);
+insert into t2 values (1, 0), (2, 0);
+# WITHOUT SYSTEM VERSIONING column to the same value: not changed
+update t1, t2 set t1.u= t1.u where t1.a= t2.a;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# WITHOUT SYSTEM VERSIONING column to another value: changed, no
+# history row
+update t1, t2 set t1.u= t1.u + 1 where t1.a= t2.a;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+select count(*) from t1 for system_time all;
+count(*)
+2
+# Versioned column to the same value: changed, a history row for each
+# row
+update t1, t2 set t1.v= t1.v where t1.a= t2.a;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+select count(*) from t1 for system_time all;
+count(*)
+4
+# Versioned column to another value: changed, a history row for each row
+update t1, t2 set t1.v= t1.v + 10 where t1.a= t2.a;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+select count(*) from t1 for system_time all;
+count(*)
+6
+select a, u, v from t1 for system_time all order by a, v;
+a	u	v
+1	2	1
+1	2	1
+1	2	11
+2	3	2
+2	3	2
+2	3	12
+drop table t1, t2;
+#
+# INSERT ... ON DUPLICATE KEY UPDATE of several rows in one statement:
+# a duplicate that changes a versioned column, a duplicate with the same
+# value and a new row. The update list has a versioned column, so both
+# duplicates get a history row, and the new row is not versioned.
+#
+create table t1 (a int primary key, u int without system versioning, v int,
+row_start bigint unsigned generated always as row start,
+row_end bigint unsigned generated always as row end,
+period for system_time(row_start, row_end)) engine=InnoDB
+with system versioning;
+insert into t1 (a, u, v) values (1, 1, 1), (2, 2, 2);
+insert into t1 (a, u, v) values (1, 1, 5), (2, 2, 2), (3, 3, 3)
+on duplicate key update v= values(v);
+select count(*) from t1 for system_time all;
+count(*)
+5
+select a, u, v from t1 for system_time all order by a, v;
+a	u	v
+1	1	1
+1	1	5
+2	2	2
+2	2	2
+3	3	3
+select a, v from t1 order by a;
+a	v
+1	5
+2	2
+3	3
+drop table t1;
 # End of 10.11 tests

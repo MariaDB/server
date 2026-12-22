@@ -1,0 +1,63 @@
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-43946 UPDATE and INSERT ... ON DUPLICATE KEY UPDATE with
+--echo # unchanged values count rows as changed on versioned tables
+--echo #
+--echo # UPDATE of a NULL field to NULL on a table that is not system
+--echo # versioned.
+--echo #
+--echo # The row is not changed. The comparison skips the data of a field that
+--echo # is NULL in both rows only when it compares the fields one by one for an
+--echo # engine that does not read whole rows (InnoDB, HA_PARTIAL_COLUMN_READ)
+--echo # or for a table with an ON UPDATE column. The other ways to compare do
+--echo # not skip it: they pass on MyISAM, Aria and MEMORY because both records
+--echo # hold zeros in a NULL field.
+--echo # Three tables take the three ways to compare the old and the new row.
+--echo # Engines that read whole rows (MyISAM, Aria, MEMORY): in t1, which has
+--echo # only fixed length columns, the whole record is compared; in t2, which
+--echo # has a VARCHAR column, the fields are compared one by one. In t3, which
+--echo # has a column with ON UPDATE, the fields are compared one by one for
+--echo # every engine. InnoDB (HA_PARTIAL_COLUMN_READ) compares the fields one
+--echo # by one in all three tables.
+--echo #
+
+CREATE TABLE t1 (a INT PRIMARY KEY, n INT NULL DEFAULT 5, v INT);
+CREATE TABLE t2 (a INT PRIMARY KEY, n INT NULL DEFAULT 5, s VARCHAR(10) NULL,
+                 v INT);
+CREATE TABLE t3 (a INT PRIMARY KEY, n INT NULL DEFAULT 5, v INT,
+                 ts TIMESTAMP NOT NULL DEFAULT '2000-01-01 00:00:00'
+                    ON UPDATE CURRENT_TIMESTAMP);
+INSERT INTO t1 VALUES (1, NULL, 1);
+INSERT INTO t2 VALUES (1, NULL, NULL, 1);
+INSERT INTO t3 (a, n, v) VALUES (1, NULL, 1);
+
+--enable_info
+--echo # NULL to NULL: not changed
+UPDATE t1 SET n= NULL;
+UPDATE t1 SET n= NULL, v= v;
+UPDATE t2 SET n= NULL, s= NULL;
+UPDATE t2 SET n= NULL, s= NULL, v= v;
+UPDATE t3 SET n= NULL;
+UPDATE t3 SET n= NULL, v= v;
+--echo # A value is changed
+UPDATE t1 SET n= 1;
+UPDATE t2 SET s= 'a';
+UPDATE t3 SET v= 2;
+--echo # A value to NULL: changed
+UPDATE t1 SET n= NULL;
+UPDATE t2 SET s= NULL;
+UPDATE t3 SET n= 3;
+UPDATE t3 SET n= NULL;
+--echo # NULL to NULL again: not changed
+UPDATE t1 SET n= NULL;
+UPDATE t2 SET s= NULL;
+UPDATE t3 SET n= NULL, v= v;
+--disable_info
+
+SELECT * FROM t1;
+SELECT * FROM t2;
+SELECT a, n, v FROM t3;
+DROP TABLE t1, t2, t3;
+
+--echo # End of 10.11 tests

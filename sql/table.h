@@ -1620,6 +1620,7 @@ public:
 private:
   bool m_needs_reopen;
   bool created;    /* For tmp tables. TRUE <=> tmp table was actually created.*/
+  bool vers_timestamp_record_is_changed();
 public:
 #ifdef HAVE_REPLICATION
   /* used in RBR Triggers */
@@ -1811,6 +1812,7 @@ public:
   void remember_all_blob_values(String *blob_storage);
   void restore_all_blob_values(String *blob_storage);
   void free_blob_values(String *blob_storage, bool with_stored);
+  bool compare_record_fields() const;
 
   uint actual_n_key_parts(KEY *keyinfo);
   ulong actual_key_flags(KEY *keyinfo);
@@ -1947,6 +1949,9 @@ public:
   int insert_portion_of_time(THD *thd, const vers_select_conds_t &period_conds,
                              ha_rows *rows_inserted);
   bool vers_check_update(List<Item> &items);
+  bool record_is_changed(bool can_compare_record);
+  int vers_timestamp_insert_history_row(ha_rows *inserted);
+  int vers_count_insert_history_row(ha_rows *counter);
   static bool check_period_overlaps(const KEY &key, const uchar *lhs, const uchar *rhs);
   inline int delete_row(){ return delete_row<false>(versioned(VERS_TIMESTAMP)); }
   template <bool replace>

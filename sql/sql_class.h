@@ -7532,7 +7532,13 @@ class multi_update :public select_result_interceptor
   /* Need this to protect against multiple prepare() calls */
   bool prepared;
 
-  // For System Versioning (may need to insert new fields to a table).
+  /*
+    For System Versioning: the number of history rows of a multi-table
+    UPDATE. With TRX_ID versioning the engine writes the history row and
+    does not report it, so every updated row with versioned fields is
+    counted, also a row that the engine has not versioned. It is internal
+    bookkeeping and is not reported: the info has no Inserted count.
+  */
   ha_rows updated_sys_ver;
 
   bool has_vers_fields;
