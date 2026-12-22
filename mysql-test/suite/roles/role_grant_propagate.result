@@ -235,4 +235,70 @@ connection default;
 drop user u_mdev43960@localhost;
 drop role r_mdev43960_1, r_mdev43960_2;
 drop database db_mdev43960;
+#
+# MDEV-43960: Column grant/revoke must not leave empty or duplicate
+# entries in hash_columns
+#
+create database db_mdev43960_col;
+create table db_mdev43960_col.t1 (a int, b int);
+insert into db_mdev43960_col.t1 values (1, 2);
+create user u_mdev43960_u@localhost;
+grant select(a), select(b) on db_mdev43960_col.t1 to u_mdev43960_u@localhost;
+show status like 'Acl_column_grants';
+Variable_name	Value
+Acl_column_grants	2
+revoke select(a) on db_mdev43960_col.t1 from u_mdev43960_u@localhost;
+show status like 'Acl_column_grants';
+Variable_name	Value
+Acl_column_grants	1
+grant update(a) on db_mdev43960_col.t1 to u_mdev43960_u@localhost;
+show status like 'Acl_column_grants';
+Variable_name	Value
+Acl_column_grants	2
+revoke update(a) on db_mdev43960_col.t1 from u_mdev43960_u@localhost;
+show status like 'Acl_column_grants';
+Variable_name	Value
+Acl_column_grants	1
+grant select(a) on db_mdev43960_col.t1 to u_mdev43960_u@localhost;
+show status like 'Acl_column_grants';
+Variable_name	Value
+Acl_column_grants	2
+connect  con_mdev43960_u, localhost, u_mdev43960_u,,;
+select a, b from db_mdev43960_col.t1;
+a	b
+1	2
+disconnect con_mdev43960_u;
+connection default;
+drop user u_mdev43960_u@localhost;
+create role r_mdev43960_c1, r_mdev43960_c2;
+grant select(a), select(b) on db_mdev43960_col.t1 to r_mdev43960_c1;
+grant r_mdev43960_c1 to r_mdev43960_c2;
+grant update(a) on db_mdev43960_col.t1 to r_mdev43960_c2;
+show status like 'Acl_column_grants';
+Variable_name	Value
+Acl_column_grants	4
+create user u_mdev43960_c@localhost;
+grant r_mdev43960_c2 to u_mdev43960_c@localhost;
+set default role r_mdev43960_c2 for u_mdev43960_c@localhost;
+connect  con_mdev43960_c, localhost, u_mdev43960_c,,;
+select a, b from db_mdev43960_col.t1;
+a	b
+1	2
+update db_mdev43960_col.t1 set a = 5;
+connection default;
+revoke update(a) on db_mdev43960_col.t1 from r_mdev43960_c2;
+show status like 'Acl_column_grants';
+Variable_name	Value
+Acl_column_grants	4
+connection con_mdev43960_c;
+select a, b from db_mdev43960_col.t1;
+a	b
+5	2
+update db_mdev43960_col.t1 set a = 6;
+ERROR 42000: UPDATE command denied to user 'u_mdev43960_c'@'localhost' for table `db_mdev43960_col`.`t1`
+disconnect con_mdev43960_c;
+connection default;
+drop user u_mdev43960_c@localhost;
+drop role r_mdev43960_c1, r_mdev43960_c2;
+drop database db_mdev43960_col;
 # End of 10.11 tests

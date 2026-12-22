@@ -278,4 +278,68 @@ drop user u_mdev43960@localhost;
 drop role r_mdev43960_1, r_mdev43960_2;
 drop database db_mdev43960;
 
+--echo #
+--echo # MDEV-43960: Column grant/revoke must not leave empty or duplicate
+--echo # entries in hash_columns
+--echo #
+create database db_mdev43960_col;
+create table db_mdev43960_col.t1 (a int, b int);
+insert into db_mdev43960_col.t1 values (1, 2);
+
+# User column revoke followed by re-grant must delete the empty entry and
+# must not accumulate duplicate entries in hash_columns.
+create user u_mdev43960_u@localhost;
+grant select(a), select(b) on db_mdev43960_col.t1 to u_mdev43960_u@localhost;
+show status like 'Acl_column_grants';
+revoke select(a) on db_mdev43960_col.t1 from u_mdev43960_u@localhost;
+show status like 'Acl_column_grants';
+grant update(a) on db_mdev43960_col.t1 to u_mdev43960_u@localhost;
+show status like 'Acl_column_grants';
+revoke update(a) on db_mdev43960_col.t1 from u_mdev43960_u@localhost;
+show status like 'Acl_column_grants';
+grant select(a) on db_mdev43960_col.t1 to u_mdev43960_u@localhost;
+show status like 'Acl_column_grants';
+
+connect (con_mdev43960_u, localhost, u_mdev43960_u,,);
+select a, b from db_mdev43960_col.t1;
+disconnect con_mdev43960_u;
+
+connection default;
+--disable_warnings
+drop user u_mdev43960_u@localhost;
+--enable_warnings
+
+# Role direct column grant on a column already inherited from another role
+# must update the existing GRANT_COLUMN entry cleanly.
+create role r_mdev43960_c1, r_mdev43960_c2;
+grant select(a), select(b) on db_mdev43960_col.t1 to r_mdev43960_c1;
+grant r_mdev43960_c1 to r_mdev43960_c2;
+grant update(a) on db_mdev43960_col.t1 to r_mdev43960_c2;
+show status like 'Acl_column_grants';
+
+create user u_mdev43960_c@localhost;
+grant r_mdev43960_c2 to u_mdev43960_c@localhost;
+set default role r_mdev43960_c2 for u_mdev43960_c@localhost;
+
+connect (con_mdev43960_c, localhost, u_mdev43960_c,,);
+select a, b from db_mdev43960_col.t1;
+update db_mdev43960_col.t1 set a = 5;
+
+connection default;
+revoke update(a) on db_mdev43960_col.t1 from r_mdev43960_c2;
+show status like 'Acl_column_grants';
+
+connection con_mdev43960_c;
+select a, b from db_mdev43960_col.t1;
+--error ER_TABLEACCESS_DENIED_ERROR
+update db_mdev43960_col.t1 set a = 6;
+disconnect con_mdev43960_c;
+
+connection default;
+--disable_warnings
+drop user u_mdev43960_c@localhost;
+--enable_warnings
+drop role r_mdev43960_c1, r_mdev43960_c2;
+drop database db_mdev43960_col;
+
 --echo # End of 10.11 tests
