@@ -482,9 +482,10 @@ INSERT INTO t_vec VALUES
   (2, VEC_FromText('[2,2,2,2]')),
   (3, VEC_FromText('[3,3,3,3]'));
 
-# innodb needs time for the index size to stabilize
+# the index size is from innodb statistics, wait until they are
+# recalculated after the insert
 if ($MTR_COMBINATION_INNODB) {
---let $wait_condition=select index_size=49152 from information_schema.vector_indexes where table_schema = database() and table_name = 't_vec'
+--let $wait_condition=select n_rows=3 from mysql.innodb_table_stats where database_name = database() and table_name like 't\_vec#i#%'
 --source include/wait_condition.inc
 }
 
