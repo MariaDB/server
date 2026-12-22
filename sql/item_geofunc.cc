@@ -2110,9 +2110,9 @@ bool Item_func_isempty::val_bool()
   String *swkb= args[0]->val_str(&tmp);
   Geometry_buffer buffer;
   
-  null_value= args[0]->null_value ||
-              !(Geometry::construct(&buffer, swkb->ptr(), swkb->length()));
-  return null_value ? 1 : 0;
+  if ((null_value= args[0]->null_value))
+    return 0;
+  return !(Geometry::construct(&buffer, swkb->ptr(), swkb->length()));
 }
 
 
