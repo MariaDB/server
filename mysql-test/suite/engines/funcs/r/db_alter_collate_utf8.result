@@ -128,6 +128,7 @@ utf8mb3_croatian_ci	utf8mb3	576		#	#	PAD SPACE
 utf8mb3_myanmar_ci	utf8mb3	577		#	#	PAD SPACE
 utf8mb3_thai_520_w2	utf8mb3	578		#	#	PAD SPACE
 utf8mb3_general1400_as_ci	utf8mb3	579		#	#	PAD SPACE
+utf8mb3_chuvash_ci	utf8mb3	580		#	#	PAD SPACE
 utf8mb3_general_nopad_ci	utf8mb3	1057		#	#	NO PAD
 utf8mb3_nopad_bin	utf8mb3	1107		#	#	NO PAD
 utf8mb3_unicode_nopad_ci	utf8mb3	1216		#	#	NO PAD
@@ -162,6 +163,7 @@ ucs2_general_mysql500_ci	ucs2	159		#	#	PAD SPACE
 ucs2_croatian_ci	ucs2	640		#	#	PAD SPACE
 ucs2_myanmar_ci	ucs2	641		#	#	PAD SPACE
 ucs2_thai_520_w2	ucs2	642		#	#	PAD SPACE
+ucs2_chuvash_ci	ucs2	644		#	#	PAD SPACE
 ucs2_general_nopad_ci	ucs2	1059		#	#	NO PAD
 ucs2_nopad_bin	ucs2	1114		#	#	NO PAD
 ucs2_unicode_nopad_ci	ucs2	1152		#	#	NO PAD
@@ -266,6 +268,7 @@ utf8mb4_croatian_ci	utf8mb4	608		#	#	PAD SPACE
 utf8mb4_myanmar_ci	utf8mb4	609		#	#	PAD SPACE
 utf8mb4_thai_520_w2	utf8mb4	610		#	#	PAD SPACE
 utf8mb4_general1400_as_ci	utf8mb4	611		#	#	PAD SPACE
+utf8mb4_chuvash_ci	utf8mb4	612		#	#	PAD SPACE
 utf8mb4_general_nopad_ci	utf8mb4	1069		#	#	NO PAD
 utf8mb4_nopad_bin	utf8mb4	1070		#	#	NO PAD
 utf8mb4_unicode_nopad_ci	utf8mb4	1248		#	#	NO PAD
@@ -454,6 +457,14 @@ uca1400_croatian_nopad_ai_ci	NULL	NULL	NULL	#	#	NO PAD
 uca1400_croatian_nopad_ai_cs	NULL	NULL	NULL	#	#	NO PAD
 uca1400_croatian_nopad_as_ci	NULL	NULL	NULL	#	#	NO PAD
 uca1400_croatian_nopad_as_cs	NULL	NULL	NULL	#	#	NO PAD
+uca1400_chuvash_ai_ci	NULL	NULL	NULL	#	#	PAD SPACE
+uca1400_chuvash_ai_cs	NULL	NULL	NULL	#	#	PAD SPACE
+uca1400_chuvash_as_ci	NULL	NULL	NULL	#	#	PAD SPACE
+uca1400_chuvash_as_cs	NULL	NULL	NULL	#	#	PAD SPACE
+uca1400_chuvash_nopad_ai_ci	NULL	NULL	NULL	#	#	NO PAD
+uca1400_chuvash_nopad_ai_cs	NULL	NULL	NULL	#	#	NO PAD
+uca1400_chuvash_nopad_as_ci	NULL	NULL	NULL	#	#	NO PAD
+uca1400_chuvash_nopad_as_cs	NULL	NULL	NULL	#	#	NO PAD
 cp1251_bulgarian_ci	cp1251	14		#	#	PAD SPACE
 cp1251_ukrainian_ci	cp1251	23		#	#	PAD SPACE
 cp1251_bin	cp1251	50		#	#	PAD SPACE
@@ -490,6 +501,7 @@ utf16_vietnamese_ci	utf16	124		#	#	PAD SPACE
 utf16_croatian_ci	utf16	672		#	#	PAD SPACE
 utf16_myanmar_ci	utf16	673		#	#	PAD SPACE
 utf16_thai_520_w2	utf16	674		#	#	PAD SPACE
+utf16_chuvash_ci	utf16	676		#	#	PAD SPACE
 utf16_general_nopad_ci	utf16	1078		#	#	NO PAD
 utf16_nopad_bin	utf16	1079		#	#	NO PAD
 utf16_unicode_nopad_ci	utf16	1125		#	#	NO PAD
@@ -536,6 +548,7 @@ utf32_vietnamese_ci	utf32	183		#	#	PAD SPACE
 utf32_croatian_ci	utf32	736		#	#	PAD SPACE
 utf32_myanmar_ci	utf32	737		#	#	PAD SPACE
 utf32_thai_520_w2	utf32	738		#	#	PAD SPACE
+utf32_chuvash_ci	utf32	740		#	#	PAD SPACE
 utf32_general_nopad_ci	utf32	1084		#	#	NO PAD
 utf32_nopad_bin	utf32	1085		#	#	NO PAD
 utf32_unicode_nopad_ci	utf32	1184		#	#	NO PAD
