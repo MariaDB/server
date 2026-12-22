@@ -390,6 +390,9 @@ let $MYSQLD_DATADIR= `select @@datadir`;
 # mdev41803.000001 is a crafted binlog that, in one file, holds a format
 # description event, a rotate event naming the next log "../zztraversed_42",
 # and a second format description event.
+# The dump threads of the mariadb-binlog runs above can still be ending
+--let $wait_condition= SELECT COUNT(*) = 0 FROM information_schema.processlist WHERE command = 'Binlog Dump'
+--source include/wait_condition.inc
 reset master;
 --source include/shutdown_mysqld.inc
 --remove_file $MARIADB_DATADIR/master-bin.000001
