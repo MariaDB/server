@@ -13,10 +13,14 @@
 --let LOG_BASE= $base
 perl;
   my $base= $ENV{LOG_BASE};
-  my $dir= $base . "/" . ("d" x 200);
-  mkdir $dir or die "mkdir $dir: $!";
+  my $dir= $base;
+  # Directories are added until the file name fits in a path component
+  do {
+    $dir.= "/" . ("d" x 100);
+    mkdir $dir or die "mkdir $dir: $!";
+  } while (510 - length($dir) - 1 > 250);
   my $len= 510 - length($dir) - 1;
-  die "base dir too long" if $len < 10 || $len > 250;
+  die "base dir too long" if $len < 10;
   open(F, ">", "$base/name.inc") or die;
   print F "--let \$dir= $dir\n";
   print F "--let \$log= $dir/" . ("e" x ($len - 4)) . ".err\n";
@@ -32,9 +36,6 @@ EOF
 --let SEARCH_PATTERN= \[Warning\] Could not open the error log '.*' for buffered writing \(errno: 36 "File name too long"\)\. Writing without buffer\.
 --source include/search_pattern_in_file.inc
 
---remove_files_wildcard $dir *
---rmdir $dir
---remove_files_wildcard $base *
 --rmdir $base
 
 --echo # End of 13.3 tests
