@@ -3787,6 +3787,34 @@ id	a	v
 2	two	v-two
 drop table t1;
 #
+# MDEV-41720 Stored generated column over row_end is stale in history
+#            row after DELETE; vers_update_end() ignores vcol errors
+#
+# History row goes to the partition of its row_end
+create table t1 (id int,
+rs timestamp(6) as row start invisible,
+re timestamp(6) as row end invisible,
+period for system_time (rs, re),
+vp bigint as (unix_timestamp(re) div 31536000) virtual)
+with system versioning
+partition by list (vp) (partition p50 values in (50),
+partition pcur default);
+set timestamp= unix_timestamp('2020-01-01 00:00:00');
+insert t1 (id) values (1), (2);
+set timestamp= unix_timestamp('2020-01-02 00:00:00');
+delete from t1 where id = 1;
+set timestamp= default;
+select id, vp from t1 partition (p50) for system_time all;
+id	vp
+1	50
+select id from t1 partition (pcur) for system_time all;
+id
+2
+check table t1 extended;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+drop table t1;
+#
 # MDEV-43015 ALTER TABLE ... OPTIMIZE PARTITION rebuilds a
 # system-versioned table under system_versioning_alter_history=ERROR
 #

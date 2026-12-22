@@ -7860,15 +7860,36 @@ inline void handler::decrement_statistics(ulong SSV::*offset) const
 }
 
 
+/*
+  Compute the virtual columns of a row read into record[0]
+
+  A partitioned table reads the row with the handler of a partition. When
+  that handler reads into record[0], its own read call has taken care of
+  the virtual columns already (vcol_read_count changed), so ha_partition
+  does not compute them again. Computing twice would also swap the values
+  of virtual blob columns twice (see Field_blob::swap_value_and_read_value()).
+*/
+
+inline void handler::update_vcols_after_read(const uchar *buf,
+                                             ulonglong vcol_reads)
+{
+  if (table->vfield && buf == table->record[0] &&
+      table->vcol_read_count == vcol_reads)
+  {
+    table->update_virtual_fields(this, VCOL_UPDATE_FOR_READ);
+    table->vcol_read_count++;
+  }
+}
+
+
 inline int handler::ha_ft_read(uchar *buf)
 {
+  const ulonglong vcol_reads= table->vcol_read_count;
   int error= ft_read(buf);
   if (!error)
   {
     update_rows_read();
-
-    if (table->vfield && buf == table->record[0])
-      table->update_virtual_fields(this, VCOL_UPDATE_FOR_READ);
+    update_vcols_after_read(buf, vcol_reads);
   }
 
   table->status=error ? STATUS_NOT_FOUND: 0;

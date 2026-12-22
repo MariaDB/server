@@ -245,6 +245,193 @@ insert t1 (id, a) values (1, 'one'), (2, 'two');
 delete from t1;
 select * from log order by id;
 drop table t1, log;
+
+--echo #
+--echo # MDEV-41720 Stored generated column over row_end is stale in history
+--echo #            row after DELETE; vers_update_end() ignores vcol errors
+--echo #
+create table t1 (id int primary key, x int,
+  rs timestamp(6) as row start invisible,
+  re timestamp(6) as row end invisible,
+  period for system_time (rs, re),
+  v int as (year(re)) stored,
+  v2 int as (v + x) stored,
+  vi int as (year(re) + x) virtual,
+  vv int as (year(re)) virtual,
+  s int as (vv + x) stored,
+  key (vi))
+with system versioning;
+create table t2 (x int);
+set timestamp= unix_timestamp('2020-01-01 00:00:00');
+insert t1 (id, x) values (1, 1), (2, 2), (3, 3), (4, 4);
+insert t2 values (1);
+set timestamp= unix_timestamp('2020-01-02 00:00:00');
+delete from t1 where id = 3;
+replace t1 (id, x) values (2, 20);
+delete t1 from t1, t2 where id = 4;
+set timestamp= default;
+select id, x, v = year(re) as v_ok, v2 = year(re) + x as v2_ok,
+       vi = year(re) + x as vi_ok, s = year(re) + x as s_ok
+from t1 for system_time all order by id, re;
+select count(*) from t1 for system_time all force index (vi) where vi < 2038;
+check table t1 extended;
+drop table t1, t2;
+
+--echo # Error in the expression of a generated column over row_end
+# For the current row unix_timestamp(re) is 2147483647.999999, which the
+# CAST rounds to 2147483648, so v is the smallest BIGINT; for a history
+# row re is earlier, so v overflows
+create table t1 (id int primary key,
+  rs timestamp(6) as row start invisible,
+  re timestamp(6) as row end invisible,
+  period for system_time (rs, re),
+  v bigint as ((-9223372036854775807 - 1) +
+               (cast(unix_timestamp(re) as signed) - 2147483648)) stored)
+with system versioning;
+create table t2 (id int);
+--echo # Each statement uses its own row: with a non-transactional engine
+--echo # a failed UPDATE keeps the changed current row
+insert t1 (id) values (1), (2), (3), (4), (5), (6), (7), (8);
+insert t2 values (2), (4);
+create table t3 (id int);
+create table t4 (id int);
+insert t3 values (7), (70);
+insert t4 values (8), (80);
+--echo # DELETE
+--error ER_DATA_OUT_OF_RANGE
+delete from t1 where id = 1;
+show warnings;
+--echo # Multi-table DELETE
+--error ER_DATA_OUT_OF_RANGE
+delete t1 from t1, t2 where t1.id = t2.id and t2.id = 2;
+show warnings;
+--echo # UPDATE
+--error ER_DATA_OUT_OF_RANGE
+update t1 set id = 13 where id = 3;
+show warnings;
+--echo # Multi-table UPDATE
+--error ER_DATA_OUT_OF_RANGE
+update t1, t2 set t1.id = 14 where t1.id = t2.id and t2.id = 4;
+show warnings;
+--echo # REPLACE
+--error ER_DATA_OUT_OF_RANGE
+replace t1 (id) values (5);
+show warnings;
+--echo # INSERT ... ON DUPLICATE KEY UPDATE
+--error ER_DATA_OUT_OF_RANGE
+insert t1 (id) values (6) on duplicate key update id = 16;
+show warnings;
+--echo # IGNORE does not turn the error into a warning, as for the current row
+--error ER_DATA_OUT_OF_RANGE
+delete ignore from t1 where id = 1;
+show warnings;
+--error ER_DATA_OUT_OF_RANGE
+delete ignore t1 from t1, t2 where t1.id = t2.id and t2.id = 2;
+show warnings;
+--echo # Multi-table DELETE that deletes from t1 after the join
+--error ER_DATA_OUT_OF_RANGE
+delete t1 from t3 straight_join t1 where t1.id = t3.id;
+show warnings;
+--error ER_DATA_OUT_OF_RANGE
+delete ignore t1 from t4 straight_join t1 where t1.id = t4.id;
+show warnings;
+--error ER_DATA_OUT_OF_RANGE
+update ignore t1 set id = 15 where id = 5;
+show warnings;
+--echo # Stored procedure handler catches the error
+delimiter $$;
+create procedure p()
+begin
+  declare continue handler for sqlexception select 'caught' as res;
+  delete from t1 where id = 1;
+  update t1 set id = 11 where id = 1;
+end $$
+delimiter ;$$
+call p();
+drop procedure p;
+--echo # No history row was written
+select count(*) from t1;
+select count(*) from t1 for system_time all;
+drop table t1, t2, t3, t4;
+
+--echo # Value of a generated column over row_end that does not fit
+create table t1 (id int primary key,
+  rs timestamp(6) as row start invisible,
+  re timestamp(6) as row end invisible,
+  period for system_time (rs, re),
+  v tinyint as (if(year(re) >= 2038, 0, year(re))) stored)
+with system versioning;
+set timestamp= unix_timestamp('2020-01-01 00:00:00');
+insert t1 (id) values (1), (2), (3);
+set timestamp= unix_timestamp('2020-01-02 00:00:00');
+--echo # In strict mode DELETE and UPDATE fail, as for the current row
+--error ER_WARN_DATA_OUT_OF_RANGE
+delete from t1 where id = 1;
+--error ER_WARN_DATA_OUT_OF_RANGE
+update t1 set id = 13 where id = 3;
+select count(*) from t1 for system_time all;
+--echo # DELETE IGNORE, and DELETE outside strict mode, cut it with a warning
+delete ignore from t1 where id = 1;
+set @save_sql_mode= @@sql_mode;
+set sql_mode= '';
+delete from t1 where id = 2;
+set sql_mode= @save_sql_mode;
+select id, v from t1 for system_time all where id in (1, 2) order by id;
+set timestamp= default;
+drop table t1;
+
+--echo # Value of a generated column not over row_end that does not fit is
+--echo # not checked again by DELETE
+create table t1 (id int primary key, a int,
+  rs timestamp(6) as row start invisible,
+  re timestamp(6) as row end invisible,
+  period for system_time (rs, re),
+  w tinyint as (a) stored,
+  x tinyint as (a) virtual, key(x))
+with system versioning;
+set @save_sql_mode= @@sql_mode;
+set sql_mode= '';
+insert t1 (id, a) values (1, 1000), (2, 1000), (3, 1000);
+set sql_mode= @save_sql_mode;
+delete from t1 where id = 1;
+--echo # Also DELETE in a trigger of UPDATE
+create table t2 (id int);
+insert t2 values (2);
+create trigger tr after update on t2 for each row
+  delete from t1 where id = new.id;
+update t2 set id = 3;
+select id, w, x from t1 for system_time all order by id;
+--echo # REPLACE and INSERT ... ON DUPLICATE KEY UPDATE check it as UPDATE
+set sql_mode= '';
+insert t1 (id, a) values (4, 1000);
+set sql_mode= @save_sql_mode;
+--error ER_WARN_DATA_OUT_OF_RANGE
+replace t1 (id, a) values (4, 1);
+--error ER_WARN_DATA_OUT_OF_RANGE
+insert t1 (id, a) values (4, 1) on duplicate key update a= 1;
+--error ER_WARN_DATA_OUT_OF_RANGE
+update t1 set a= 1 where id = 4;
+drop table t1, t2;
+
+--echo # DELETE in a trigger of UPDATE checks a generated column over row_end
+create table t1 (id int primary key,
+  rs timestamp(6) as row start invisible,
+  re timestamp(6) as row end invisible,
+  period for system_time (rs, re),
+  v tinyint as (if(year(re) >= 2038, 0, year(re))) stored)
+with system versioning;
+create table t2 (id int);
+set timestamp= unix_timestamp('2020-01-01 00:00:00');
+insert t1 (id) values (1);
+insert t2 values (0);
+set timestamp= unix_timestamp('2020-01-02 00:00:00');
+create trigger tr after update on t2 for each row
+  delete from t1 where id = new.id;
+--error ER_WARN_DATA_OUT_OF_RANGE
+update t2 set id = 1;
+select count(*) from t1 for system_time all;
+set timestamp= default;
+drop table t1, t2;
 --disable_query_log
 eval set default_storage_engine= $default_engine;
 --enable_query_log

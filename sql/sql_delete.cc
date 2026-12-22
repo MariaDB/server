@@ -339,15 +339,16 @@ int TABLE::delete_row(bool treat_versioned)
       blob_storage= (String *) alloca(sizeof(String) * s->virtual_fields);
       remember_blob_values(blob_storage, true);
     }
-    vers_update_end();
+    if (!(err= vers_update_end(!replace)))
+    {
+      Field *row_start= vers_start_field();
+      Field *row_end= vers_end_field();
+      // Don't make history row with negative lifetime
+      delete_row= row_start->cmp(row_start->ptr, row_end->ptr) > 0;
 
-    Field *row_start= vers_start_field();
-    Field *row_end= vers_end_field();
-    // Don't make history row with negative lifetime
-    delete_row= row_start->cmp(row_start->ptr, row_end->ptr) > 0;
-
-    if (likely(!delete_row))
-      err= file->ha_update_row(record[1], record[0]);
+      if (!delete_row)
+        err= file->ha_update_row(record[1], record[0]);
+    }
     if (replace && blob_storage)
       restore_blob_values(blob_storage, true);
     if (unlikely(err))
@@ -993,8 +994,8 @@ bool mysql_delete(THD *thd, TABLE_LIST *table_list, COND *conds,
       }
       else
       {
-	table->file->print_error(error,
-                                 MYF(thd->lex->ignore ? ME_WARNING : 0));
+        table->file->print_error_if_not_reported(error,
+                                     MYF(thd->lex->ignore ? ME_WARNING : 0));
         if (thd->is_error())
         {
           error= 1;
@@ -1524,13 +1525,15 @@ int multi_delete::send_data(List<Item> &values)
                                               TRG_ACTION_AFTER, FALSE))
           DBUG_RETURN(1);
       }
-      else if (!ignore)
+      else if (!ignore || thd->is_error())
       {
         /*
-          If the IGNORE option is used errors caused by ha_delete_row don't
-          have to stop the iteration.
+          If the IGNORE option is used errors caused by delete_row() don't
+          have to stop the iteration. An error that the server already
+          reported (for example, from the expression of a generated column
+          of the history row) stops it.
         */
-        table->file->print_error(error,MYF(0));
+        table->file->print_error_if_not_reported(error, MYF(0));
         DBUG_RETURN(1);
       }
     }
@@ -1700,9 +1703,9 @@ int multi_delete::do_table_deletes(TABLE *table, SORT_INFO *sort_info,
     }
 
     local_error= table->delete_row();
-    if (unlikely(local_error) && !ignore)
+    if (local_error && (!ignore || thd->is_error()))
     {
-      table->file->print_error(local_error, MYF(0));
+      table->file->print_error_if_not_reported(local_error, MYF(0));
       break;
     }
       

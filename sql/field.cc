@@ -9783,6 +9783,20 @@ static bool compare_type_names(CHARSET_INFO *charset, const TYPELIB *t1,
   return TRUE;
 }
 
+/*
+  is_equal() compares the names of the values with the collation of the
+  column, so the names may still differ, for example in letter case. The
+  string value of the column is the name.
+*/
+
+bool Field_enum::value_changes(const Column_definition &new_field) const
+{
+  /* is_equal() has checked that the new list has all the old values */
+  DBUG_ASSERT(typelib->count <= new_field.interval->count);
+  return !compare_type_names(&my_charset_bin, typelib, new_field.interval);
+}
+
+
 /**
   @return
   returns 1 if the fields are equally defined
@@ -9876,6 +9890,27 @@ bool Field_num::eq_def(const Field *field) const
       dec != from_num->dec)
     return 0;
   return 1;
+}
+
+
+/* ZEROFILL pads the string value with zeros up to the display width */
+
+bool Field_num::value_changes(const Column_definition &new_field) const
+{
+  if ((flags ^ new_field.flags) & ZEROFILL_FLAG)
+    return true;
+  return (flags & ZEROFILL_FLAG) && field_length != new_field.length;
+}
+
+
+/*
+  FLOAT and DOUBLE round a stored value to the declared decimals, and their
+  string value has these decimals
+*/
+
+bool Field_real::value_changes(const Column_definition &new_field) const
+{
+  return Field_num::value_changes(new_field) || dec != new_field.decimals;
 }
 
 

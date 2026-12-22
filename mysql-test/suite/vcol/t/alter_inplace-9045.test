@@ -30,3 +30,203 @@ alter table t1 add column sha varchar(32) as (sha1(handle)) persistent, algorith
 alter table t1 add column sha varchar(32), algorithm=inplace;
 alter table t1 drop column hash, algorithm=inplace;
 drop table t1;
+
+--echo #
+--echo # MDEV-43294 Generated columns keep their old values after ALTER TABLE
+--echo #            changes the collation of the column they read, or
+--echo #            replaces that column: the index on a VIRTUAL column is
+--echo #            corrupt, and a STORED column is wrong
+--echo #
+--echo # Collation change of the column
+create table t1 (c varchar(10) character set utf8mb4 collate utf8mb4_general_ci,
+                 v int as (c='a') virtual, s int as (c='a') stored, key(v))
+engine=innodb;
+insert into t1 (c) values ('A'),('a');
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 modify c varchar(10) character set utf8mb4 collate utf8mb4_bin,
+  algorithm=inplace;
+alter table t1 modify c varchar(10) character set utf8mb4 collate utf8mb4_bin;
+select c, v, s from t1 force index(v) where v=1;
+select c, v, s from t1 ignore index(v) order by c;
+check table t1 extended;
+--echo # Longer column with the same collation is changed in place
+alter table t1 modify c varchar(20) character set utf8mb4 collate utf8mb4_bin,
+  algorithm=inplace;
+select c, v, s from t1 force index(v) where v=1;
+check table t1 extended;
+drop table t1;
+
+--echo # Column is dropped and added again
+create table t1 (a int, v int as (a+1) stored) engine=innodb;
+insert into t1 (a) values (3);
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 drop a, add a int default 10, algorithm=inplace;
+alter table t1 drop a, add a int default 10;
+select a, v from t1;
+drop table t1;
+
+--echo # Column is dropped and another one gets its name
+create table t1 (a int, b int, v int as (a+1) stored) engine=innodb;
+insert into t1 (a, b) values (3, 30);
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 drop a, change b a int, algorithm=inplace;
+alter table t1 drop a, change b a int;
+select a, v from t1;
+drop table t1;
+
+--echo # Collation change of a column that an unchanged virtual column reads,
+--echo # which a stored column reads
+create table t1 (c varchar(10) character set utf8mb4 collate utf8mb4_general_ci,
+                 v1 int as (c='a') virtual, s int as (v1) stored)
+engine=innodb;
+insert into t1 (c) values ('A'),('a');
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 modify c varchar(10) character set utf8mb4 collate utf8mb4_bin,
+  algorithm=inplace;
+alter table t1 modify c varchar(10) character set utf8mb4 collate utf8mb4_bin;
+select c, v1, s from t1 order by c;
+drop table t1;
+
+--echo # Expression change of a virtual column that other generated columns read
+create table t1 (a int, v1 int as (a+1) virtual, v2 int as (v1*10) virtual,
+                 s int as (v1*10) stored, key(v2)) engine=innodb;
+insert into t1 (a) values (1),(2);
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 modify v1 int as (a+2) virtual, algorithm=inplace;
+alter table t1 modify v1 int as (a+2) virtual;
+select a, v1, v2, s from t1 ignore index(v2) order by a;
+select a, v2 from t1 force index(v2) where v2=30;
+check table t1 extended;
+drop table t1;
+
+create table t1 (a int, v1 int as (a+1) virtual, v2 int as (v1*10) virtual,
+                 s int as (v1*10) stored, key(v2)) engine=myisam;
+insert into t1 (a) values (1),(2);
+alter table t1 modify v1 int as (a+2) virtual;
+select a, v1, v2, s from t1 ignore index(v2) order by a;
+select a, v2 from t1 force index(v2) where v2=30;
+drop table t1;
+
+--echo #
+--echo # MDEV-43418 Generated columns keep their old values after ALTER TABLE
+--echo #            changes the collation of the table, the letter case of an
+--echo #            ENUM value, ZEROFILL, or the decimals of a FLOAT column:
+--echo #            the index on a VIRTUAL column is corrupt, and a STORED
+--echo #            column is wrong
+--echo #
+--echo # Collation change of the table
+create table t1 (i int, v int as (hex(i) = 'a') virtual,
+                 s int as (hex(i) = 'a') stored, key(v))
+engine=innodb default charset=utf8mb4 collate=utf8mb4_general_ci;
+insert into t1 (i) values (10),(11);
+select i, v, s from t1 force index(v) where v=1;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 collate utf8mb4_bin, algorithm=inplace;
+alter table t1 collate utf8mb4_bin;
+select i, v, s from t1 force index(v) where v=1;
+select i, v, s from t1 ignore index(v) order by i;
+check table t1 extended;
+drop table t1;
+
+--echo # No generated column has a string literal or a function with a
+--echo # string result: the change is in place
+create table t1 (a int, c varchar(10),
+                 v int as (a * 2) virtual, s int as (a + 1) stored,
+                 sc varchar(10) as (c) stored, key(v))
+engine=innodb default charset=utf8mb4 collate=utf8mb4_general_ci;
+insert into t1 (a, c) values (1, 'x');
+alter table t1 collate utf8mb4_bin, algorithm=inplace;
+select a, c, v, s, sc from t1 force index(v) where v=2;
+check table t1 extended;
+drop table t1;
+
+--echo # Letter case change of an ENUM value
+create table t1 (e enum('a','b') character set utf8mb4 collate utf8mb4_general_ci,
+                 v varchar(10) as (hex(e)) virtual,
+                 s varchar(10) as (hex(e)) stored, key(v)) engine=innodb;
+insert into t1 (e) values ('a'),('b');
+--echo # A new value at the end is added in place
+alter table t1 modify e enum('a','b','c') character set utf8mb4
+  collate utf8mb4_general_ci, algorithm=inplace;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 modify e enum('A','b','c') character set utf8mb4
+  collate utf8mb4_general_ci, algorithm=inplace;
+alter table t1 modify e enum('A','b','c') character set utf8mb4
+  collate utf8mb4_general_ci;
+select e, v, s from t1 ignore index(v) order by e;
+select e from t1 force index(v) where v='41';
+check table t1 extended;
+drop table t1;
+
+--echo # Letter case change of a SET value and the decimals of DOUBLE
+create table t1 (st set('a','b') character set utf8mb4 collate utf8mb4_general_ci,
+                 d double(10,2),
+                 v varchar(30) as (concat(hex(st), ' ', d)) virtual,
+                 s varchar(30) as (concat(hex(st), ' ', d)) stored, key(v))
+engine=innodb;
+insert into t1 (st, d) values ('a', 1.5);
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 modify st set('A','b') character set utf8mb4
+  collate utf8mb4_general_ci, algorithm=inplace;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 modify d double(10,4), algorithm=inplace;
+alter table t1 modify st set('A','b') character set utf8mb4
+  collate utf8mb4_general_ci, modify d double(10,4);
+select st, d, v, s from t1 ignore index(v);
+select st from t1 force index(v) where v='41 1.5000';
+check table t1 extended;
+drop table t1;
+
+--echo # ZEROFILL and the decimals of FLOAT
+create table t1 (a int unsigned, f float(10,2),
+                 v varchar(30) as (concat(a, ' ', f)) virtual,
+                 s varchar(30) as (concat(a, ' ', f)) stored, key(v))
+engine=innodb;
+insert into t1 (a, f) values (7, 1.5);
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 modify a int(5) unsigned zerofill, algorithm=inplace;
+alter table t1 modify a int(5) unsigned zerofill;
+select a, f, v, s from t1 ignore index(v);
+select a from t1 force index(v) where v='00007 1.50';
+check table t1 extended;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 modify a int(6) unsigned zerofill, algorithm=inplace;
+alter table t1 modify a int(6) unsigned zerofill;
+select a, f, v, s from t1 ignore index(v);
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 modify f float(10,4), algorithm=inplace;
+alter table t1 modify f float(10,4);
+select a, f, v, s from t1 ignore index(v);
+select a from t1 force index(v) where v='000007 1.5000';
+check table t1 extended;
+drop table t1;
+
+--echo # Decimals of a generated FLOAT column
+create table t1 (a int, f float(10,2) as (a / 3) virtual,
+                 s float(10,2) as (a / 3) stored, key(f)) engine=innodb;
+insert into t1 (a) values (1), (2);
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 modify f float(10,4) as (a / 3) virtual, algorithm=inplace;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 modify s float(10,4) as (a / 3) stored, algorithm=inplace;
+alter table t1 modify f float(10,4) as (a / 3) virtual,
+  modify s float(10,4) as (a / 3) stored;
+select a, f, s from t1 ignore index(f) order by a;
+select a, f from t1 force index(f) where f between 0.3332 and 0.3334;
+check table t1 extended;
+drop table t1;
+
+--echo # ENUM letter case and ZEROFILL with MyISAM
+create table t1 (e enum('a','b') character set utf8mb4 collate utf8mb4_general_ci,
+                 a int unsigned,
+                 s varchar(30) as (concat(hex(e), ' ', a)) stored)
+engine=myisam;
+insert into t1 (e, a) values ('a', 7);
+alter table t1 modify e enum('A','b') character set utf8mb4
+  collate utf8mb4_general_ci;
+select e, a, s from t1;
+alter table t1 modify a int(5) unsigned zerofill;
+select e, a, s from t1;
+drop table t1;
+
+--echo # End of 10.11 tests
