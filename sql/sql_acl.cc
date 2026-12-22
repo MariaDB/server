@@ -13500,6 +13500,37 @@ void fill_effective_table_privileges(THD *thd, GRANT_INFO *grant,
   DBUG_VOID_RETURN;
 }
 
+
+privilege_t get_effective_table_or_column_privileges(THD *thd,
+                                                     const char *db,
+                                                     const char *table)
+{
+  Security_context *sctx= thd->security_ctx;
+  DBUG_ENTER("get_effective_table_or_column_privileges");
+  /* --skip-grants */
+  if (!initialized)
+    DBUG_RETURN(ALL_KNOWN_ACL);
+
+  if (db == any_db.str)
+    DBUG_RETURN(SELECT_ACL);
+
+  GRANT_INFO grant;
+  grant.version= 0;
+  grant.grant_table_user= grant.grant_table_role= grant.grant_public= NULL;
+  grant.privilege= sctx->master_access | acl_get_all3(sctx, db, FALSE);
+
+  mysql_rwlock_rdlock(&LOCK_grant);
+  if (my_hash_inited(&column_priv_hash))
+  {
+    grant.read(sctx, db, table);
+    grant.privilege|= grant.aggregate_privs();
+  }
+  privilege_t res= grant.all_privilege();
+  mysql_rwlock_unlock(&LOCK_grant);
+
+  DBUG_RETURN(res);
+}
+
 #else /* NO_EMBEDDED_ACCESS_CHECKS */
 
 /****************************************************************************
