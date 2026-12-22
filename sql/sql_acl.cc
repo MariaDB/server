@@ -15609,7 +15609,7 @@ static int native_password_get_salt(const char *hash, size_t hash_length,
 
   if (hash_length != SCRAMBLED_PASSWORD_CHAR_LENGTH)
   {
-    if (hash_length == 7 && strcmp(hash, "invalid") == 0)
+    if (hash_length == 7 && memcmp(hash, STRING_WITH_LEN("invalid")) == 0)
     {
       memcpy(out, invalid_password, sizeof(invalid_password));
       *out_length= sizeof(invalid_password);
@@ -15617,6 +15617,13 @@ static int native_password_get_salt(const char *hash, size_t hash_length,
     }
     my_error(ER_PASSWD_LENGTH, MYF(0), SCRAMBLED_PASSWORD_CHAR_LENGTH);
     return 1;
+  }
+
+  if (hash[0] != '*')
+  {
+    memcpy(out, invalid_password, sizeof(invalid_password));
+    *out_length= sizeof(invalid_password);
+    return 0;
   }
 
   for (const char *c= hash + 1; c < (hash + hash_length); c++)
