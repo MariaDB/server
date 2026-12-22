@@ -22,7 +22,7 @@
 --echo # The server ends by the signal, which is raised again with its default
 --echo # action, and logs it. A signal that the parent ignores stays ignored.
 --let SBLOG= $log
---let SBMARK= $MYSQLTEST_VARDIR/tmp/us_mark
+--let SBMARK= $MYSQL_TMP_DIR/us_mark
 --perl
 use POSIX ();
 my @cmd= (split(' ', $ENV{MYSQLD_BOOTSTRAP_CMD}), "--datadir=$ENV{SBDATA}",
