@@ -2051,13 +2051,19 @@ bool Item_func_substr::fix_length_and_dec(THD *thd)
   DBUG_ASSERT(collation.collation != NULL);
   if (args[1]->const_item())
   {
-    int32 start= (int32) get_position();
-    if (args[1]->null_value)
+    Longlong_hybrid pos(get_position(), args[1]->unsigned_flag);
+    if (args[1]->null_value || pos == 0)
       max_length= 0;
-    else if (start < 0)
-      max_length= ((uint)(-start) > max_length) ? 0 : (uint)(-start);
+    else if (pos.neg())
+    {
+      ulonglong magnitude= pos.abs();
+      max_length= magnitude > max_length ? 0 :
+                  Longlong_hybrid(magnitude, true).to_uint(max_length);
+    }
+    else if (pos.cmp(Longlong_hybrid(max_length, true)) > 0)
+      max_length= 0;
     else
-      max_length-= MY_MIN((uint)(start - 1), max_length);
+      max_length-= pos.to_uint(max_length) - 1;
   }
   if (arg_count == 3 && args[2]->const_item())
   {
