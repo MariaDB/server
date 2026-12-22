@@ -1675,7 +1675,18 @@ dberr_t srv_start(bool create_new_db)
 
 		recv_sys.debug_free();
 
-		if (log_sys.archive) log_sys.archive_set_size();
+		if (log_sys.archive) {
+			log_sys.latch.wr_lock();
+			log_sys.archive_set_size();
+                        const lsn_t lsn{log_sys.get_first_lsn()};
+			if (log_sys.last_checkpoint_lsn < lsn && !recv_sys.rpo) {
+				/* Create the first checkpoint in the current log. */
+				mysql_mutex_lock(&buf_pool.flush_list_mutex);
+				buf_flush_wait(lsn, true);
+				mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+			}
+			log_sys.latch.wr_unlock();
+		}
 
 		if (!recv_sys.rpo) {
 			const uint32_t flags = FSP_FLAGS_PAGE_SSIZE();
