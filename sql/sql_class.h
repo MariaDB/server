@@ -6198,6 +6198,14 @@ public:
   const rpl_gtid *get_last_commit_gtid() { return &m_last_commit_gtid; }
   void set_last_commit_gtid(rpl_gtid &gtid);
 
+  struct Last_query_stats
+  {
+    ulonglong query_time, lock_time;
+    ha_rows rows_sent, rows_examined;
+    ulong tmp_tables, tmp_disk_tables, query_plan_flags;
+  } last_query_stats{};
+  bool save_last_query_stats();
+
 
   LF_PINS *tdc_hash_pins;
   LF_PINS *xid_hash_pins;

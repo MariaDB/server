@@ -1,0 +1,71 @@
+#
+# MDEV-43868 Send per-query execution statistics to the client in the OK packet
+#
+CREATE TABLE t1 (a INT, b INT);
+INSERT INTO t1 VALUES (1,5),(2,4),(3,3),(4,2),(5,1);
+# Only filled while it is tracked
+SELECT @@last_query_stats;
+@@last_query_stats
+{"query_time": 0.000000, "lock_time": 0.000000, "rows_sent": 0, "rows_examined": 0, "tmp_tables": 0, "tmp_disk_tables": 0, "full_scan": false, "full_join": false, "filesort": false, "filesort_on_disk": false}
+SET session_track_system_variables= 'last_query_stats';
+SELECT a FROM t1 WHERE a > 2;
+a
+3
+4
+5
+SELECT JSON_VALUE(@@last_query_stats, '$.rows_sent') AS sent,
+JSON_VALUE(@@last_query_stats, '$.rows_examined') AS examined,
+JSON_VALUE(@@last_query_stats, '$.full_scan') AS full_scan,
+JSON_VALUE(@@last_query_stats, '$.filesort') AS filesort;
+sent	examined	full_scan	filesort
+3	5	1	0
+SELECT a FROM t1 ORDER BY b LIMIT 2;
+a
+5
+4
+SELECT JSON_VALUE(@@last_query_stats, '$.rows_sent') AS sent,
+JSON_VALUE(@@last_query_stats, '$.filesort') AS filesort;
+sent	filesort
+2	1
+SELECT b, COUNT(*) FROM t1 GROUP BY b ORDER BY COUNT(*) DESC, b LIMIT 1;
+b	COUNT(*)
+1	1
+SELECT JSON_VALUE(@@last_query_stats, '$.tmp_tables') > 0 AS tmp_tables;
+tmp_tables
+1
+UPDATE t1 SET b= b + 1 WHERE a < 3;
+SELECT JSON_VALUE(@@last_query_stats, '$.rows_examined') AS examined,
+JSON_VALUE(@@last_query_stats, '$.rows_sent') AS sent;
+examined	sent
+5	0
+SELECT JSON_VALID(@@last_query_stats) AS valid,
+JSON_VALUE(@@last_query_stats, '$.query_time') >= 0 AS has_time;
+valid	has_time
+1	1
+SET @@last_query_stats= '{}';
+ERROR HY000: Variable 'last_query_stats' is a read only variable
+SELECT @@global.last_query_stats;
+ERROR HY000: Variable 'last_query_stats' is a SESSION variable
+# The query cache is not used while last_query_stats is tracked
+SET @qc_size= @@global.query_cache_size, @qc_type= @@global.query_cache_type;
+SET GLOBAL query_cache_size= 1048576, GLOBAL query_cache_type= 1;
+SET query_cache_type= 1;
+SET session_track_system_variables= 'last_query_stats';
+SELECT a FROM t1 WHERE b > 1;
+SELECT a FROM t1 WHERE b > 1;
+SHOW STATUS LIKE 'Qcache_queries_in_cache';
+Variable_name	Value
+Qcache_queries_in_cache	0
+SET session_track_system_variables= DEFAULT;
+SELECT a FROM t1 WHERE b > 1;
+a
+1
+2
+3
+4
+SHOW STATUS LIKE 'Qcache_queries_in_cache';
+Variable_name	Value
+Qcache_queries_in_cache	1
+SET GLOBAL query_cache_size= @qc_size, GLOBAL query_cache_type= @qc_type;
+DROP TABLE t1;
+# End of 13.3 tests
