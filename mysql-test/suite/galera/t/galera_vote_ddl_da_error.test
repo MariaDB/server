@@ -1,0 +1,94 @@
+#
+# MDEV-43958: DA error buffer overflow and missing fatal error during
+# Galera TOI DDL error voting
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+--connection node_1
+SET GLOBAL wsrep_debug = 1;
+SET SESSION sql_mode = '';
+
+# t_mec: 1 conversion warning (1292) followed by fatal ER_DUP_ENTRY (1062).
+# With SESSION max_error_count=1 on node_1 and applier max_error_count=500 on
+# node_2, omitting fatal 1062 on node_1 causes a real Galera vote mismatch.
+CREATE TABLE t_mec (c VARCHAR(16)) ENGINE=InnoDB;
+INSERT INTO t_mec VALUES ('bad1'), ('0');
+
+# t_mec2: 2 conversion warnings (1292) followed by fatal ER_DUP_ENTRY (1062).
+CREATE TABLE t_mec2 (c VARCHAR(16)) ENGINE=InnoDB;
+INSERT INTO t_mec2 VALUES ('bad1'), ('bad2');
+
+# t_zero: 0 warnings followed by fatal ER_DUP_ENTRY (1062).
+CREATE TABLE t_zero (c VARCHAR(16)) ENGINE=InnoDB;
+INSERT INTO t_zero VALUES ('0'), ('0');
+
+# t_oob: 220 conversion warnings (1292) followed by fatal ER_DUP_ENTRY (1062).
+CREATE TABLE t_oob (c VARCHAR(16)) ENGINE=InnoDB;
+--disable_query_log
+let $i = 1;
+while ($i <= 220)
+{
+  eval INSERT INTO t_oob VALUES (CONCAT($i, 'bad'));
+  inc $i;
+}
+INSERT INTO t_oob VALUES ('1dup');
+--enable_query_log
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 221 FROM t_oob
+--source include/wait_condition.inc
+
+# 1. max_error_count=1: warning fills DA condition list; fatal 1062 must still
+#    be recorded so node_1 matches node_2's vote buffer (37 bytes).
+--connection node_1
+SET SESSION max_error_count = 1;
+--error ER_DUP_ENTRY
+ALTER TABLE t_mec MODIFY c INT NOT NULL, ADD UNIQUE (c);
+
+--let SEARCH_FILE = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let SEARCH_PATTERN = Error buffer \(DA\).*, 37 bytes: ' Error_code: 1292; Error_code: 1062;'
+--source include/search_pattern_in_file.inc
+
+# 2. max_error_count=64: fatal 1062 appears once without duplication (55 bytes).
+SET SESSION max_error_count = 64;
+--error ER_DUP_ENTRY
+ALTER TABLE t_mec2 MODIFY c INT NOT NULL, ADD UNIQUE (c);
+
+--let SEARCH_PATTERN = Error buffer \(DA\).*, 55 bytes: ' Error_code: 1292; Error_code: 1292; Error_code: 1062;'
+--source include/search_pattern_in_file.inc
+
+# 3. max_error_count=0: no conditions stored, fatal 1062 still recorded (19 bytes).
+SET SESSION max_error_count = 0;
+--error ER_DUP_ENTRY
+ALTER TABLE t_zero MODIFY c INT NOT NULL, ADD UNIQUE (c);
+
+--let SEARCH_PATTERN = Error buffer \(DA\).*, 19 bytes: ' Error_code: 1062;'
+--source include/search_pattern_in_file.inc
+
+# 4. >200 warnings + fatal 1062 with max_error_count=500: buffer must stay
+#    capped at 2048 bytes (no OOB write past 2 * MAX_SLAVE_ERRMSG) and match
+#    node_2's vote buffer.
+SET SESSION max_error_count = 500;
+--error ER_DUP_ENTRY
+ALTER TABLE t_oob MODIFY c INT NOT NULL, ADD UNIQUE (c);
+
+--let SEARCH_PATTERN = Error buffer \(DA\).*, 2048 bytes:
+--source include/search_pattern_in_file.inc
+
+# Verify both nodes stayed in the cluster across all failed TOI votes
+SELECT VARIABLE_VALUE AS cluster_size FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+--connection node_2
+SELECT VARIABLE_VALUE AS cluster_size FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+
+# Cleanup
+--connection node_1
+DROP TABLE t_mec, t_mec2, t_zero, t_oob;
+SET GLOBAL wsrep_debug = DEFAULT;
+SET SESSION sql_mode = DEFAULT;
+SET SESSION max_error_count = DEFAULT;
+CALL mtr.add_suppression("Slave SQL: Error 'Duplicate entry");
+
+--connection node_2
+CALL mtr.add_suppression("Slave SQL: Error 'Duplicate entry");
