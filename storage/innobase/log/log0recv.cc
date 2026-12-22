@@ -3898,7 +3898,6 @@ void log_t::archived_mmap_switch_recovery_complete(bool discard) noexcept
   ut_ad(archived_mmap_switch());
   ut_ad(buf);
   ut_ad(!checkpoint_buf);
-  ut_ad(recv_sys.offset > capacity());
 
   if (uint16_t(~next_checkpoint_no))
   {
@@ -3923,6 +3922,7 @@ void log_t::archived_mmap_switch_recovery_complete(bool discard) noexcept
   }
 
   const size_t jump= size_t(capacity());
+  ut_ad(recv_sys.offset > jump);
   recv_sys.offset-= jump;
   first_lsn+= jump;
   std::swap(file_size, resize_target);
