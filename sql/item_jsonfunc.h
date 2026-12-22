@@ -1191,6 +1191,8 @@ public:
   bool val_bool() override;
   bool fix_length_and_dec(THD *thd) override;
   void print(String *str, enum_query_type query_type) override;
+  /* Item_func_opt_neg::eq() tells functions apart by functype() */
+  enum Functype functype() const override { return MEMBER_OF_FUNC; }
   enum precedence precedence() const override { return CMP_PRECEDENCE; }
   LEX_CSTRING func_name_cstring() const override
   {

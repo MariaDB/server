@@ -170,3 +170,22 @@ SELECT HEX(b), '?' MEMBER OF (b) AS q, _utf8mb4 x'E282AC' MEMBER OF (b) AS euro 
 DROP TABLE t1;
 --echo # The same with the euro sign written as an escape in the array
 SELECT _utf8mb4 x'E282AC' MEMBER OF (CAST('["\\u20ac"]' AS BINARY)) AS esc;
+
+--echo #
+--echo # MDEV-43490 ASAN use-after-poison in Item_func_opt_neg::eq with
+--echo # GROUP BY / ORDER BY ... MEMBER OF, wrong groups without ASAN
+--echo #
+CREATE TABLE t1 (a INT, b INT);
+INSERT INTO t1 VALUES (1,1),(0,2);
+--echo # Two groups, although a + b is the same in both rows
+SELECT a + b AS s, COUNT(*) AS cnt FROM t1 GROUP BY a MEMBER OF (b);
+SELECT a + b AS s, COUNT(*) AS cnt FROM t1 GROUP BY a NOT MEMBER OF (b);
+SELECT CONCAT(a, b) AS c FROM t1 ORDER BY a MEMBER OF (b);
+SELECT CONCAT(a, b) AS c FROM t1 ORDER BY a NOT MEMBER OF (b);
+DROP TABLE t1;
+--echo # An indexed virtual column is compared with the conditions in WHERE
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT, j VARCHAR(40),
+                 v INT AS (a MEMBER OF (j)) VIRTUAL, KEY(v));
+INSERT INTO t1 (id, a, j) VALUES (1,1,'[1]'),(2,2,'[1]'),(3,3,'[3]');
+SELECT id FROM t1 WHERE id % 3 = 0;
+DROP TABLE t1;
