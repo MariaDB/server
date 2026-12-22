@@ -11,7 +11,7 @@
 # background thread rotates it too, and is alone in its file
 --let $log= $MYSQLTEST_VARDIR/tmp/log_error_rotate.err
 --remove_files_wildcard $MYSQLTEST_VARDIR/tmp log_error_rotate.err*
---let $restart_parameters= --rocksdb-info-log-level=info_level --log-error=$log --log-error-file-buffer-size=10240 --log-error-file-rotate-size=0 --log-error-file-rotations=999
+--let $restart_parameters= --rocksdb-info-log-level=info_level --log-error=$log --log-error-file-buffer-size=10240 --log-error-file-rotate-size=0 --log-error-file-rotations=50
 --let $restart_noprint= 2
 --source include/restart_mysqld.inc
 
