@@ -3604,18 +3604,29 @@ btr_cur_trim(
 			the instantly added columns going to be removed
 			later in the rollback. */
 			ut_ad(index->table->cached);
-			/* The DB_TRX_ID,DB_ROLL_PTR are always last,
-			and there should be some change to roll back.
-			The first field in the update vector is the
-			first instantly added column logged by
-			innobase_add_instant_try(). */
-			ut_ad(update->n_fields > 2);
+			/* The DB_TRX_ID,DB_ROLL_PTR are always last. */
+			ut_ad(update->n_fields >= 2);
 			if (update->is_alter_metadata()) {
 				btr_cur_trim_alter_metadata(
 					entry, index, update);
 				return;
 			}
 			ut_ad(!entry->is_alter_metadata());
+
+			/* The first field in the update vector is the
+			first instantly added column logged by
+			innobase_instant_try(). If an instant ADD COLUMN
+			metadata record was converted to an ALTER metadata
+			record without adding columns, the undo log record
+			contains no fields, because trx_undo_page_report_modify()
+			omits the metadata BLOB. The ADD COLUMN metadata
+			record then comprised all fields. */
+			if (update->n_fields == 2) {
+				ut_ad(upd_get_nth_field(update, 0)->field_no
+				      == index->db_trx_id());
+				ut_ad(entry->n_fields == index->n_fields);
+				return;
+			}
 
 			ulint n_fields = upd_get_nth_field(update, 0)
 				->field_no;
