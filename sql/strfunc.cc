@@ -363,7 +363,8 @@ const char *set_to_string(THD *thd, LEX_CSTRING *result, ulonglong set,
 
   tmp.length(0);
 
-  for (uint i= 0; set; i++, set >>= 1)
+  /* Bits without a name in lib (e.g. the internal WAS_ORACLE) are skipped */
+  for (uint i= 0; set && lib[i]; i++, set >>= 1)
     if (set & 1) {
       tmp.append(lib[i], strlen(lib[i]));
       tmp.append(',');
