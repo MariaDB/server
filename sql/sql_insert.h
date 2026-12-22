@@ -36,7 +36,7 @@ bool mysql_insert(THD *thd,TABLE_LIST *table,List<Item> &fields,
                   bool ignore, select_result* result);
 int check_that_all_fields_are_given_values(THD *thd, TABLE *entry,
                                            TABLE_LIST *table_list);
-int vers_insert_history_row(TABLE *table);
+int vers_insert_history_row(TABLE *table, bool *inserted);
 int check_duplic_insert_without_overlaps(THD *thd, TABLE *table,
                                          enum_duplicates duplic);
 void kill_delayed_threads(void);

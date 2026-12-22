@@ -1,0 +1,19 @@
+--- suite/binlog/r/binlog_update_versioned_unversioned.result
++++ suite/binlog/r/binlog_update_versioned_unversioned.reject
+@@ -30,7 +30,7 @@
+ master-bin.000001	#	Annotate_rows	#	#	UPDATE t1 SET b=b+10
+ master-bin.000001	#	Table_map	#	#	table_id: # (test.t1)
+ master-bin.000001	#	Update_rows_v1	#	#	table_id: # flags: STMT_END_F
+-master-bin.000001	#	Query	#	#	COMMIT
++master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+ master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+ master-bin.000001	#	Annotate_rows	#	#	UPDATE t1 SET a=a
+ master-bin.000001	#	Table_map	#	#	table_id: # (test.t1)
+@@ -38,6 +38,6 @@
+ master-bin.000001	#	Write_rows_v1	#	#	table_id: #
+ master-bin.000001	#	Update_rows_v1	#	#	table_id: #
+ master-bin.000001	#	Write_rows_v1	#	#	table_id: # flags: STMT_END_F
+-master-bin.000001	#	Query	#	#	COMMIT
++master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+ DROP TABLE t1;
+ # End of 10.11 tests

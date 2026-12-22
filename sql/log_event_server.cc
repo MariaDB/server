@@ -8983,9 +8983,8 @@ Update_rows_log_event::do_exec_row(rpl_group_info *rgi)
     error= 0;
   if (!error && m_vers_from_plain && m_table->versioned(VERS_TIMESTAMP))
   {
-    store_record(m_table, record[2]);
-    error= vers_insert_history_row(m_table);
-    restore_record(m_table, record[2]);
+    /* The replica does not count the history rows, hence NULL */
+    error= m_table->vers_timestamp_insert_history_row(NULL);
   }
 
   if (invoke_triggers && likely(!error) &&

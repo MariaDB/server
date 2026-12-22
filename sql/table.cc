@@ -8523,6 +8523,125 @@ void TABLE::restore_blob_values(String *blob_storage, bool with_stored)
 }
 
 
+/**
+  Compare record[0] and record[1] as cmp_record() does, but the data of
+  a field which is NULL in both records is not significant: it is whatever
+  the engine or the assignment has left in the record buffer, so it can
+  differ for two NULL values.
+
+  It matters whenever the server decides before calling the engine if a
+  row is changed: it is used by TABLE::compare_record_fields(), which
+  compare_record() and TABLE::vers_timestamp_record_is_changed() call.
+
+  It can be used only if the whole record can be compared
+  (TABLE_SHARE::can_cmp_whole_record).
+
+  @retval false  the records are equal
+  @retval true   the records differ
+*/
+
+bool TABLE::cmp_record_ignoring_null_data() const
+{
+  DBUG_ASSERT(s->can_cmp_whole_record);
+  if (!cmp_record(this, record[1]))
+    return false;
+  /*
+    The records differ. If there are no nullable columns the difference
+    is real. Otherwise it can be in the data of NULL fields (or in the
+    unused bits of the NULL bytes): compare the NULL bits of the fields,
+    and then the data of the fields which are not NULL.
+  */
+  if (!s->null_fields)
+    return true;
+  if (memcmp(null_flags, null_flags + s->rec_buff_length,
+             s->null_bytes_for_compare))
+    return true;
+  for (Field **ptr= field; *ptr; ptr++)
+  {
+    Field *fld= *ptr;
+    if (fld->real_maybe_null() && fld->is_null_in_record(record[0]))
+      continue;
+    if (fld->cmp_binary_offset(s->rec_buff_length))
+      return true;
+  }
+  return false;
+}
+
+
+/**
+  Find if UPDATE changes the current row of a TIMESTAMP versioned table.
+
+  The row is the same if it already has the ROW_START of the statement
+  (e.g. an earlier statement with a fixed @@timestamp) and the assigned
+  columns have the same values. Some engines (InnoDB) find it too, but
+  others (MyISAM, Aria, MEMORY) do not.
+
+  @retval true   the row changes
+  @retval false  the row is the same
+*/
+
+bool TABLE::vers_timestamp_record_is_changed()
+{
+  DBUG_ASSERT(versioned_write(VERS_TIMESTAMP));
+  Field *row_start= vers_start_field();
+  /*
+    ROW_START is assigned explicitly: leave the decision to the engine.
+    UPDATE ignores an explicit value of a generated column with a warning,
+    so this is defensive code: no test reaches it, and the assertion fails
+    if a change makes it reachable.
+  */
+  DBUG_ASSERT(!row_start->has_explicit_value());
+  if (row_start->has_explicit_value() || compare_record_fields())
+    return true;
+  /*
+    The new ROW_START is the time of the statement. Put it into the record
+    to compare with the old value, and restore the record.
+  */
+  uchar *new_ptr= row_start->ptr;
+  uchar *old_ptr= new_ptr + s->rec_buff_length;
+  uchar saved[STRING_BUFFER_TIMESTAMP_BINARY_SIZE];
+  DBUG_ASSERT(row_start->pack_length() <= sizeof(saved));
+  memcpy(saved, new_ptr, row_start->pack_length());
+  bool changed= true;
+  if (row_start->set_time())
+  {
+    DBUG_ASSERT(0);                     // Not a TIMESTAMP field: assume changed
+  }
+  else
+    changed= memcmp(new_ptr, old_ptr, row_start->pack_length()) != 0;
+  memcpy(new_ptr, saved, row_start->pack_length());
+  return changed;
+}
+
+
+/**
+  Find if the row of an UPDATE is changed, before the engine is asked to
+  update it, by the same rules for all the UPDATE statements.
+
+  A row that has not changed is not updated: the records are compared if
+  they are comparable, and the row of a TIMESTAMP versioned table is found
+  to be the same by vers_timestamp_record_is_changed(). Otherwise the row
+  is assumed to be changed. Some engines (InnoDB) still find an unchanged
+  row and ha_update_row() returns HA_ERR_RECORD_IS_THE_SAME; others
+  (MyISAM, Aria, MEMORY) update it.
+
+  @param can_compare_record  the result of records_are_comparable(): the
+                             records can be compared
+
+  @retval true   the row changes
+  @retval false  the row is the same
+*/
+
+bool TABLE::record_is_changed(bool can_compare_record)
+{
+  if (can_compare_record)
+    return compare_record_fields();
+  if (versioned_write(VERS_TIMESTAMP))
+    return vers_timestamp_record_is_changed();
+  return true;
+}
+
+
 /*
   Move Field_blob::value of all blob fields, normal and generated (virtual
   and stored), into blob_storage, leaving value empty. Unlike

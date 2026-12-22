@@ -1,0 +1,202 @@
+--source include/have_innodb.inc
+
+# See update_same_timestamp.combinations for the storage engines
+
+--echo #
+--echo # MDEV-43946 UPDATE of a WITHOUT SYSTEM VERSIONING column to the same
+--echo # value counts rows as changed on versioned MyISAM, Aria and MEMORY
+--echo # tables
+--echo #
+--echo # UPDATE of a system versioned table with the same @@timestamp twice
+--echo #
+--echo # The second UPDATE does not change the row: it has the ROW_START of the
+--echo # statement and the same values. It is not counted as changed by any
+--echo # engine, and no history row is created: Inserted is 0.
+--echo #
+
+CREATE TABLE t1 (a INT, v INT, n INT NULL DEFAULT 5) WITH SYSTEM VERSIONING;
+INSERT INTO t1 (a,v,n) VALUES (1,1,NULL);
+SET @@timestamp= UNIX_TIMESTAMP('2030-01-01 00:00:00');
+--enable_info
+--echo # The first UPDATE changes ROW_START
+UPDATE t1 SET v= v;
+--echo # The same row and the same values: not changed
+UPDATE t1 SET v= v;
+UPDATE t1 SET v= v, n= NULL;
+--echo # A value is changed: changed
+UPDATE t1 SET v= v + 1;
+--echo # Again the same values
+UPDATE t1 SET v= v + 0;
+--disable_info
+SET @@timestamp= DEFAULT;
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+SELECT a, v, n FROM t1;
+DROP TABLE t1;
+
+--echo #
+--echo # A table with a VARCHAR column cannot be compared as a whole record:
+--echo # the fields are compared one by one, and the data of a NULL field is
+--echo # not significant
+--echo #
+CREATE TABLE t1 (a INT, v INT, s VARCHAR(10) NULL);
+ALTER TABLE t1 ADD SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1,NULL);
+SET @@timestamp= UNIX_TIMESTAMP('2030-01-01 00:00:00');
+--enable_info
+UPDATE t1 SET v= v;
+UPDATE t1 SET v= v, s= NULL;
+--disable_info
+SET @@timestamp= DEFAULT;
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+DROP TABLE t1;
+
+--echo #
+--echo # Multi-table UPDATE: the first table may be updated while the rows are
+--echo # found, the other table after that
+--echo #
+CREATE TABLE t1 (a INT PRIMARY KEY, v INT) WITH SYSTEM VERSIONING;
+CREATE TABLE t2 (a INT PRIMARY KEY, v INT) WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1);
+INSERT INTO t2 VALUES (1,1);
+SET @@timestamp= UNIX_TIMESTAMP('2030-01-01 00:00:00');
+--enable_info
+UPDATE t1, t2 SET t1.v= t1.v, t2.v= t2.v WHERE t1.a= t2.a;
+--echo # Not changed
+UPDATE t1, t2 SET t1.v= t1.v, t2.v= t2.v WHERE t1.a= t2.a;
+--echo # Only one table is updated: the row may be updated while it is found
+UPDATE t1, t2 SET t1.v= t1.v WHERE t1.a= t2.a;
+UPDATE t1, t2 SET t1.v= t1.v + 1 WHERE t1.a= t2.a;
+UPDATE t1, t2 SET t1.v= t1.v + 0 WHERE t1.a= t2.a;
+--echo # One table is changed
+UPDATE t1, t2 SET t1.v= t1.v, t2.v= t2.v + 1 WHERE t1.a= t2.a;
+UPDATE t1, t2 SET t1.v= t1.v + 1, t2.v= t2.v WHERE t1.a= t2.a;
+--disable_info
+SET @@timestamp= DEFAULT;
+DROP TABLE t1, t2;
+
+--echo #
+--echo # Multi-table UPDATE of columns WITHOUT SYSTEM VERSIONING to the same
+--echo # values: no history row, the row is not changed. The first table in the
+--echo # join may be updated while the rows are found, the other table after
+--echo # that.
+--echo #
+CREATE TABLE t1 (a INT PRIMARY KEY, u INT WITHOUT SYSTEM VERSIONING, v INT)
+  WITH SYSTEM VERSIONING;
+CREATE TABLE t2 (a INT PRIMARY KEY, u INT WITHOUT SYSTEM VERSIONING, v INT)
+  WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1,1);
+INSERT INTO t2 VALUES (1,1,1);
+--enable_info
+UPDATE t1, t2 SET t1.u= t1.u, t2.u= t2.u WHERE t1.a= t2.a;
+UPDATE t1 STRAIGHT_JOIN t2 ON t1.a= t2.a SET t1.u= t1.u;
+--echo # A value is changed
+UPDATE t1, t2 SET t1.u= t1.u + 1, t2.u= t2.u + 1 WHERE t1.a= t2.a;
+--disable_info
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+SELECT COUNT(*) FROM t2 FOR SYSTEM_TIME ALL;
+DROP TABLE t1, t2;
+
+--echo #
+--echo # Multi-table UPDATE of the first table in the join, which is updated
+--echo # while the rows are found
+--echo #
+CREATE TABLE t1 (a INT PRIMARY KEY, v INT) WITH SYSTEM VERSIONING;
+CREATE TABLE t2 (a INT, KEY(a));
+INSERT INTO t1 VALUES (1,1);
+INSERT INTO t2 VALUES (1),(2);
+SET @@timestamp= UNIX_TIMESTAMP('2030-01-01 00:00:00');
+--enable_info
+UPDATE t1 STRAIGHT_JOIN t2 ON t1.a= t2.a SET t1.v= t1.v;
+--echo # Not changed
+UPDATE t1 STRAIGHT_JOIN t2 ON t1.a= t2.a SET t1.v= t1.v;
+UPDATE t1 STRAIGHT_JOIN t2 ON t1.a= t2.a SET t1.v= t1.v + 1;
+--disable_info
+SET @@timestamp= DEFAULT;
+DROP TABLE t1, t2;
+
+--echo #
+--echo # A table with a column ON UPDATE CURRENT_TIMESTAMP: the fields are
+--echo # compared one by one for every engine
+--echo #
+CREATE TABLE t1 (a INT PRIMARY KEY, v INT,
+                 ts TIMESTAMP NOT NULL DEFAULT '2000-01-01 00:00:00'
+                    ON UPDATE CURRENT_TIMESTAMP) WITH SYSTEM VERSIONING;
+INSERT INTO t1 (a, v) VALUES (1, 1);
+SET @@timestamp= UNIX_TIMESTAMP('2030-01-01 00:00:00');
+--enable_info
+--echo # The first UPDATE changes ROW_START and ts
+UPDATE t1 SET v= v;
+--echo # The same row and the same values: not changed
+UPDATE t1 SET v= v;
+--echo # A value is changed
+UPDATE t1 SET v= v + 1;
+--disable_info
+SET @@timestamp= DEFAULT;
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+DROP TABLE t1;
+
+--echo #
+--echo # A column ON UPDATE CURRENT_TIMESTAMP is updated only if the row is
+--echo # changed, as for a table which is not versioned. UPDATE of a column
+--echo # WITHOUT SYSTEM VERSIONING to the same value does not change it.
+--echo #
+CREATE TABLE t1 (a INT PRIMARY KEY, u INT WITHOUT SYSTEM VERSIONING, v INT,
+                 ts TIMESTAMP NOT NULL DEFAULT '2000-01-01 00:00:00'
+                    ON UPDATE CURRENT_TIMESTAMP) WITH SYSTEM VERSIONING;
+INSERT INTO t1 (a, u, v) VALUES (1, 1, 1);
+SET @@timestamp= UNIX_TIMESTAMP('2030-01-01 00:00:00');
+--enable_info
+--echo # Not changed: ts keeps its value
+UPDATE t1 SET u= u;
+--disable_info
+SELECT ts FROM t1;
+--enable_info
+--echo # Changed: ts is set to the timestamp of the statement
+UPDATE t1 SET u= u + 1;
+--disable_info
+SELECT ts FROM t1;
+SET @@timestamp= DEFAULT;
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+DROP TABLE t1;
+
+--echo #
+--echo # INSERT ... ON DUPLICATE KEY UPDATE. It has no Changed and Inserted
+--echo # in the info, the affected rows are 2 if the row is updated
+--echo # and 3 if a history row is added too
+--echo #
+CREATE TABLE t1 (a INT PRIMARY KEY, u INT WITHOUT SYSTEM VERSIONING, v INT)
+  WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1,1);
+SET @@timestamp= UNIX_TIMESTAMP('2030-01-01 00:00:00');
+--echo # A column WITHOUT SYSTEM VERSIONING is not changed
+INSERT INTO t1 VALUES (1,1,1) ON DUPLICATE KEY UPDATE u= 1;
+SELECT ROW_COUNT();
+--echo # The first UPDATE changes ROW_START
+INSERT INTO t1 VALUES (1,1,1) ON DUPLICATE KEY UPDATE v= 1;
+SELECT ROW_COUNT();
+--echo # The same row and the same values: not changed
+INSERT INTO t1 VALUES (1,1,1) ON DUPLICATE KEY UPDATE v= 1;
+SELECT ROW_COUNT();
+--echo # A value is changed: no history row, ROW_START is the same
+INSERT INTO t1 VALUES (1,1,1) ON DUPLICATE KEY UPDATE v= 2;
+SELECT ROW_COUNT();
+SET @@timestamp= DEFAULT;
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+DROP TABLE t1;
+
+--echo #
+--echo # An unchanged duplicate followed by a new row in the same statement:
+--echo # the new row must be a current row, versioning must still be enabled
+--echo # for it
+--echo #
+CREATE TABLE t1 (a INT PRIMARY KEY, u INT WITHOUT SYSTEM VERSIONING, v INT)
+  WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1,1);
+INSERT INTO t1 VALUES (1,1,1),(5,5,5) ON DUPLICATE KEY UPDATE u= 1;
+SELECT ROW_COUNT();
+SELECT a FROM t1 ORDER BY a;
+SELECT a, row_end > '2038-01-01' AS is_current
+  FROM t1 FOR SYSTEM_TIME ALL ORDER BY a;
+DROP TABLE t1;
+
+--echo # End of 10.11 tests

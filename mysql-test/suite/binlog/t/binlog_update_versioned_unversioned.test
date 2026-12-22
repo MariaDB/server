@@ -1,0 +1,74 @@
+--source include/have_log_bin.inc
+--source include/have_innodb.inc
+--source include/have_binlog_format_row.inc
+
+# See binlog_update_versioned_unversioned.combinations for the storage engines
+
+--echo #
+--echo # MDEV-43946 UPDATE of a WITHOUT SYSTEM VERSIONING column to the same
+--echo # value counts rows as changed on versioned MyISAM, Aria and MEMORY
+--echo # tables
+--echo #
+--echo # UPDATE of a system versioned table that sets only
+--echo # WITHOUT SYSTEM VERSIONING columns
+--echo #
+--echo # No history row is created. A row that has the same values is not
+--echo # changed: it is not counted as changed and no row event is logged,
+--echo # as it is for a table which is not versioned.
+--echo #
+
+CREATE TABLE t1 (a INT, b INT WITHOUT SYSTEM VERSIONING) WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1),(2,2);
+RESET MASTER;
+--enable_info
+--echo # The same values
+UPDATE t1 SET b=b;
+--echo # Different values
+UPDATE t1 SET b=b+10;
+--echo # A versioned column is set to the same value: a history row is created
+UPDATE t1 SET a=a;
+--disable_info
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+# The end of a transaction is logged differently by the engines,
+# see the .rdiff file for InnoDB
+--source include/show_binlog_events.inc
+DROP TABLE t1;
+
+--echo #
+--echo # Multi-table UPDATE that sets only WITHOUT SYSTEM VERSIONING columns
+--echo # to the same values: no row event is logged
+--echo #
+
+CREATE TABLE t1 (a INT PRIMARY KEY, u INT WITHOUT SYSTEM VERSIONING)
+  WITH SYSTEM VERSIONING;
+CREATE TABLE t2 (a INT PRIMARY KEY, u INT WITHOUT SYSTEM VERSIONING)
+  WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1);
+INSERT INTO t2 VALUES (1,1);
+RESET MASTER;
+--enable_info
+UPDATE t1, t2 SET t1.u= t1.u, t2.u= t2.u WHERE t1.a= t2.a;
+--disable_info
+--source include/show_binlog_events.inc
+DROP TABLE t1, t2;
+
+--echo #
+--echo # MDEV-43946 UPDATE of a NULL field to NULL on a table that is not
+--echo # system versioned
+--echo #
+--echo # The row is not changed: the data of a NULL field is not significant.
+--echo # No row event is logged.
+--echo #
+
+CREATE TABLE t1 (a INT PRIMARY KEY, n INT NULL DEFAULT 5,
+                 ts TIMESTAMP NOT NULL DEFAULT '2000-01-01 00:00:00'
+                    ON UPDATE CURRENT_TIMESTAMP);
+INSERT INTO t1 (a, n) VALUES (1, NULL);
+RESET MASTER;
+--enable_info
+UPDATE t1 SET n= NULL;
+--disable_info
+--source include/show_binlog_events.inc
+DROP TABLE t1;
+
+--echo # End of 10.11 tests

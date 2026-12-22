@@ -1,0 +1,80 @@
+#
+# MDEV-43946 UPDATE of a WITHOUT SYSTEM VERSIONING column to the same
+# value counts rows as changed on versioned MyISAM, Aria and MEMORY
+# tables
+#
+# UPDATE of a system versioned table that sets only
+# WITHOUT SYSTEM VERSIONING columns
+#
+# No history row is created. A row that has the same values is not
+# changed: it is not counted as changed and no row event is logged,
+# as it is for a table which is not versioned.
+#
+CREATE TABLE t1 (a INT, b INT WITHOUT SYSTEM VERSIONING) WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1),(2,2);
+RESET MASTER;
+# The same values
+UPDATE t1 SET b=b;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Inserted: 0  Warnings: 0
+# Different values
+UPDATE t1 SET b=b+10;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Inserted: 0  Warnings: 0
+# A versioned column is set to the same value: a history row is created
+UPDATE t1 SET a=a;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Inserted: 2  Warnings: 0
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+COUNT(*)
+4
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Annotate_rows	#	#	UPDATE t1 SET b=b+10
+master-bin.000001	#	Table_map	#	#	table_id: # (test.t1)
+master-bin.000001	#	Update_rows_v1	#	#	table_id: # flags: STMT_END_F
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Annotate_rows	#	#	UPDATE t1 SET a=a
+master-bin.000001	#	Table_map	#	#	table_id: # (test.t1)
+master-bin.000001	#	Update_rows_v1	#	#	table_id: #
+master-bin.000001	#	Write_rows_v1	#	#	table_id: #
+master-bin.000001	#	Update_rows_v1	#	#	table_id: #
+master-bin.000001	#	Write_rows_v1	#	#	table_id: # flags: STMT_END_F
+master-bin.000001	#	Query	#	#	COMMIT
+DROP TABLE t1;
+#
+# Multi-table UPDATE that sets only WITHOUT SYSTEM VERSIONING columns
+# to the same values: no row event is logged
+#
+CREATE TABLE t1 (a INT PRIMARY KEY, u INT WITHOUT SYSTEM VERSIONING)
+WITH SYSTEM VERSIONING;
+CREATE TABLE t2 (a INT PRIMARY KEY, u INT WITHOUT SYSTEM VERSIONING)
+WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1);
+INSERT INTO t2 VALUES (1,1);
+RESET MASTER;
+UPDATE t1, t2 SET t1.u= t1.u, t2.u= t2.u WHERE t1.a= t2.a;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+include/show_binlog_events.inc
+DROP TABLE t1, t2;
+#
+# MDEV-43946 UPDATE of a NULL field to NULL on a table that is not
+# system versioned
+#
+# The row is not changed: the data of a NULL field is not significant.
+# No row event is logged.
+#
+CREATE TABLE t1 (a INT PRIMARY KEY, n INT NULL DEFAULT 5,
+ts TIMESTAMP NOT NULL DEFAULT '2000-01-01 00:00:00'
+                    ON UPDATE CURRENT_TIMESTAMP);
+INSERT INTO t1 (a, n) VALUES (1, NULL);
+RESET MASTER;
+UPDATE t1 SET n= NULL;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+include/show_binlog_events.inc
+DROP TABLE t1;
+# End of 10.11 tests

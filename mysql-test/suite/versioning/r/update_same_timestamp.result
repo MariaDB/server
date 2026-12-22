@@ -1,0 +1,258 @@
+#
+# MDEV-43946 UPDATE of a WITHOUT SYSTEM VERSIONING column to the same
+# value counts rows as changed on versioned MyISAM, Aria and MEMORY
+# tables
+#
+# UPDATE of a system versioned table with the same @@timestamp twice
+#
+# The second UPDATE does not change the row: it has the ROW_START of the
+# statement and the same values. It is not counted as changed by any
+# engine, and no history row is created: Inserted is 0.
+#
+CREATE TABLE t1 (a INT, v INT, n INT NULL DEFAULT 5) WITH SYSTEM VERSIONING;
+INSERT INTO t1 (a,v,n) VALUES (1,1,NULL);
+SET @@timestamp= UNIX_TIMESTAMP('2030-01-01 00:00:00');
+# The first UPDATE changes ROW_START
+UPDATE t1 SET v= v;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Inserted: 1  Warnings: 0
+# The same row and the same values: not changed
+UPDATE t1 SET v= v;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Inserted: 0  Warnings: 0
+UPDATE t1 SET v= v, n= NULL;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Inserted: 0  Warnings: 0
+# A value is changed: changed
+UPDATE t1 SET v= v + 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Inserted: 0  Warnings: 0
+# Again the same values
+UPDATE t1 SET v= v + 0;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Inserted: 0  Warnings: 0
+SET @@timestamp= DEFAULT;
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+COUNT(*)
+2
+SELECT a, v, n FROM t1;
+a	v	n
+1	2	NULL
+DROP TABLE t1;
+#
+# A table with a VARCHAR column cannot be compared as a whole record:
+# the fields are compared one by one, and the data of a NULL field is
+# not significant
+#
+CREATE TABLE t1 (a INT, v INT, s VARCHAR(10) NULL);
+ALTER TABLE t1 ADD SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1,NULL);
+SET @@timestamp= UNIX_TIMESTAMP('2030-01-01 00:00:00');
+UPDATE t1 SET v= v;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Inserted: 1  Warnings: 0
+UPDATE t1 SET v= v, s= NULL;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Inserted: 0  Warnings: 0
+SET @@timestamp= DEFAULT;
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+COUNT(*)
+2
+DROP TABLE t1;
+#
+# Multi-table UPDATE: the first table may be updated while the rows are
+# found, the other table after that
+#
+CREATE TABLE t1 (a INT PRIMARY KEY, v INT) WITH SYSTEM VERSIONING;
+CREATE TABLE t2 (a INT PRIMARY KEY, v INT) WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1);
+INSERT INTO t2 VALUES (1,1);
+SET @@timestamp= UNIX_TIMESTAMP('2030-01-01 00:00:00');
+UPDATE t1, t2 SET t1.v= t1.v, t2.v= t2.v WHERE t1.a= t2.a;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# Not changed
+UPDATE t1, t2 SET t1.v= t1.v, t2.v= t2.v WHERE t1.a= t2.a;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# Only one table is updated: the row may be updated while it is found
+UPDATE t1, t2 SET t1.v= t1.v WHERE t1.a= t2.a;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+UPDATE t1, t2 SET t1.v= t1.v + 1 WHERE t1.a= t2.a;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t1, t2 SET t1.v= t1.v + 0 WHERE t1.a= t2.a;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+# One table is changed
+UPDATE t1, t2 SET t1.v= t1.v, t2.v= t2.v + 1 WHERE t1.a= t2.a;
+affected rows: 1
+info: Rows matched: 2  Changed: 1  Warnings: 0
+UPDATE t1, t2 SET t1.v= t1.v + 1, t2.v= t2.v WHERE t1.a= t2.a;
+affected rows: 1
+info: Rows matched: 2  Changed: 1  Warnings: 0
+SET @@timestamp= DEFAULT;
+DROP TABLE t1, t2;
+#
+# Multi-table UPDATE of columns WITHOUT SYSTEM VERSIONING to the same
+# values: no history row, the row is not changed. The first table in the
+# join may be updated while the rows are found, the other table after
+# that.
+#
+CREATE TABLE t1 (a INT PRIMARY KEY, u INT WITHOUT SYSTEM VERSIONING, v INT)
+WITH SYSTEM VERSIONING;
+CREATE TABLE t2 (a INT PRIMARY KEY, u INT WITHOUT SYSTEM VERSIONING, v INT)
+WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1,1);
+INSERT INTO t2 VALUES (1,1,1);
+UPDATE t1, t2 SET t1.u= t1.u, t2.u= t2.u WHERE t1.a= t2.a;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+UPDATE t1 STRAIGHT_JOIN t2 ON t1.a= t2.a SET t1.u= t1.u;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+# A value is changed
+UPDATE t1, t2 SET t1.u= t1.u + 1, t2.u= t2.u + 1 WHERE t1.a= t2.a;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+COUNT(*)
+1
+SELECT COUNT(*) FROM t2 FOR SYSTEM_TIME ALL;
+COUNT(*)
+1
+DROP TABLE t1, t2;
+#
+# Multi-table UPDATE of the first table in the join, which is updated
+# while the rows are found
+#
+CREATE TABLE t1 (a INT PRIMARY KEY, v INT) WITH SYSTEM VERSIONING;
+CREATE TABLE t2 (a INT, KEY(a));
+INSERT INTO t1 VALUES (1,1);
+INSERT INTO t2 VALUES (1),(2);
+SET @@timestamp= UNIX_TIMESTAMP('2030-01-01 00:00:00');
+UPDATE t1 STRAIGHT_JOIN t2 ON t1.a= t2.a SET t1.v= t1.v;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+# Not changed
+UPDATE t1 STRAIGHT_JOIN t2 ON t1.a= t2.a SET t1.v= t1.v;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+UPDATE t1 STRAIGHT_JOIN t2 ON t1.a= t2.a SET t1.v= t1.v + 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+SET @@timestamp= DEFAULT;
+DROP TABLE t1, t2;
+#
+# A table with a column ON UPDATE CURRENT_TIMESTAMP: the fields are
+# compared one by one for every engine
+#
+CREATE TABLE t1 (a INT PRIMARY KEY, v INT,
+ts TIMESTAMP NOT NULL DEFAULT '2000-01-01 00:00:00'
+                    ON UPDATE CURRENT_TIMESTAMP) WITH SYSTEM VERSIONING;
+INSERT INTO t1 (a, v) VALUES (1, 1);
+SET @@timestamp= UNIX_TIMESTAMP('2030-01-01 00:00:00');
+# The first UPDATE changes ROW_START and ts
+UPDATE t1 SET v= v;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Inserted: 1  Warnings: 0
+# The same row and the same values: not changed
+UPDATE t1 SET v= v;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Inserted: 0  Warnings: 0
+# A value is changed
+UPDATE t1 SET v= v + 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Inserted: 0  Warnings: 0
+SET @@timestamp= DEFAULT;
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+COUNT(*)
+2
+DROP TABLE t1;
+#
+# A column ON UPDATE CURRENT_TIMESTAMP is updated only if the row is
+# changed, as for a table which is not versioned. UPDATE of a column
+# WITHOUT SYSTEM VERSIONING to the same value does not change it.
+#
+CREATE TABLE t1 (a INT PRIMARY KEY, u INT WITHOUT SYSTEM VERSIONING, v INT,
+ts TIMESTAMP NOT NULL DEFAULT '2000-01-01 00:00:00'
+                    ON UPDATE CURRENT_TIMESTAMP) WITH SYSTEM VERSIONING;
+INSERT INTO t1 (a, u, v) VALUES (1, 1, 1);
+SET @@timestamp= UNIX_TIMESTAMP('2030-01-01 00:00:00');
+# Not changed: ts keeps its value
+UPDATE t1 SET u= u;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Inserted: 0  Warnings: 0
+SELECT ts FROM t1;
+ts
+2000-01-01 00:00:00
+# Changed: ts is set to the timestamp of the statement
+UPDATE t1 SET u= u + 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Inserted: 0  Warnings: 0
+SELECT ts FROM t1;
+ts
+2030-01-01 00:00:00
+SET @@timestamp= DEFAULT;
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+COUNT(*)
+1
+DROP TABLE t1;
+#
+# INSERT ... ON DUPLICATE KEY UPDATE. It has no Changed and Inserted
+# in the info, the affected rows are 2 if the row is updated
+# and 3 if a history row is added too
+#
+CREATE TABLE t1 (a INT PRIMARY KEY, u INT WITHOUT SYSTEM VERSIONING, v INT)
+WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1,1);
+SET @@timestamp= UNIX_TIMESTAMP('2030-01-01 00:00:00');
+# A column WITHOUT SYSTEM VERSIONING is not changed
+INSERT INTO t1 VALUES (1,1,1) ON DUPLICATE KEY UPDATE u= 1;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+# The first UPDATE changes ROW_START
+INSERT INTO t1 VALUES (1,1,1) ON DUPLICATE KEY UPDATE v= 1;
+SELECT ROW_COUNT();
+ROW_COUNT()
+3
+# The same row and the same values: not changed
+INSERT INTO t1 VALUES (1,1,1) ON DUPLICATE KEY UPDATE v= 1;
+SELECT ROW_COUNT();
+ROW_COUNT()
+0
+# A value is changed: no history row, ROW_START is the same
+INSERT INTO t1 VALUES (1,1,1) ON DUPLICATE KEY UPDATE v= 2;
+SELECT ROW_COUNT();
+ROW_COUNT()
+2
+SET @@timestamp= DEFAULT;
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+COUNT(*)
+2
+DROP TABLE t1;
+#
+# An unchanged duplicate followed by a new row in the same statement:
+# the new row must be a current row, versioning must still be enabled
+# for it
+#
+CREATE TABLE t1 (a INT PRIMARY KEY, u INT WITHOUT SYSTEM VERSIONING, v INT)
+WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1,1);
+INSERT INTO t1 VALUES (1,1,1),(5,5,5) ON DUPLICATE KEY UPDATE u= 1;
+SELECT ROW_COUNT();
+ROW_COUNT()
+1
+SELECT a FROM t1 ORDER BY a;
+a
+1
+5
+SELECT a, row_end > '2038-01-01' AS is_current
+FROM t1 FOR SYSTEM_TIME ALL ORDER BY a;
+a	is_current
+1	1
+5	1
+DROP TABLE t1;
+# End of 10.11 tests

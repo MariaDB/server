@@ -1,0 +1,35 @@
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-43946 UPDATE of a WITHOUT SYSTEM VERSIONING column to the same
+--echo # value counts rows as changed on versioned MyISAM, Aria and MEMORY
+--echo # tables
+--echo #
+--echo # TRX_ID versioning: a row that has the same values is not changed.
+--echo # No history row is created for it.
+--echo #
+
+CREATE TABLE t1 (a INT PRIMARY KEY, u INT WITHOUT SYSTEM VERSIONING, v INT,
+  row_start BIGINT UNSIGNED GENERATED ALWAYS AS ROW START,
+  row_end BIGINT UNSIGNED GENERATED ALWAYS AS ROW END,
+  PERIOD FOR SYSTEM_TIME(row_start, row_end)) ENGINE=InnoDB
+  WITH SYSTEM VERSIONING;
+INSERT INTO t1 (a, u, v) VALUES (1, 1, 1);
+
+--enable_info
+--echo # UPDATE
+UPDATE t1 SET u= u;
+UPDATE t1 SET u= u + 1;
+--disable_info
+SELECT a, u, v FROM t1 FOR SYSTEM_TIME ALL ORDER BY a, row_start;
+
+--echo # INSERT ... ON DUPLICATE KEY UPDATE
+INSERT INTO t1 (a, u, v) VALUES (1, 5, 5) ON DUPLICATE KEY UPDATE u= 5;
+SELECT ROW_COUNT();
+--echo # The same row and the same values: not changed, no history row
+INSERT INTO t1 (a, u, v) VALUES (1, 5, 5) ON DUPLICATE KEY UPDATE u= 5;
+SELECT ROW_COUNT();
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+DROP TABLE t1;
+
+--echo # End of 10.11 tests

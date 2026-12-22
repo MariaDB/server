@@ -2013,10 +2013,13 @@ ushort Write_record::get_last_unique_key() const
  The caller saves the new row into record[2] and restores it afterwards.
  This function keeps the generated blobs of the new row in
  Field_blob::value while it computes the history row.
+
+ @param inserted  set to true if the history row is written, else to false
 */
 
-int vers_insert_history_row(TABLE *table)
+int vers_insert_history_row(TABLE *table, bool *inserted)
 {
+  *inserted= false;
   DBUG_ASSERT(table->versioned(VERS_TIMESTAMP));
   DBUG_ASSERT(table->vers_write);
   String *blob_storage= NULL;
@@ -2039,10 +2042,36 @@ int vers_insert_history_row(TABLE *table)
   Field *row_start= table->vers_start_field();
   Field *row_end= table->vers_end_field();
   if (row_start->cmp(row_start->ptr, row_end->ptr) < 0)
+  {
     error= table->file->ha_write_row(table->record[0]);
+    if (!error)
+      *inserted= true;
+  }
 
   if (blob_storage)
     table->restore_blob_values(blob_storage, true);
+  return error;
+}
+
+
+/*
+  Inserts one historical row of a TIMESTAMP versioned table: saves the new
+  row (record[0]) into record[2], calls vers_insert_history_row() and restores
+  the new row.
+
+  @param inserted  if not NULL, it is increased if the history row is written
+
+  @return the error of ha_write_row(), or 0
+*/
+
+int TABLE::vers_timestamp_insert_history_row(ha_rows *inserted)
+{
+  bool written;
+  store_record(this, record[2]);
+  int error= ::vers_insert_history_row(this, &written);
+  restore_record(this, record[2]);
+  if (!error && written && inserted)
+    ++*inserted;
   return error;
 }
 
@@ -2246,8 +2275,17 @@ int Write_record::insert_on_duplicate_update(ha_rows *inserted,
                                            TRG_EVENT_UPDATE))
     return restore_on_error();
 
-  bool different_records= (!records_are_comparable(table) ||
-                           compare_record(table));
+  /*
+    As in UPDATE, the records are comparable if only columns WITHOUT SYSTEM
+    VERSIONING are updated. vers_check_update() clears vers_write in that
+    case, but INSERT needs it in the next bulk iteration (see MDEV-25644).
+    vers_write is true again when ha_update_row() is called, as before.
+  */
+  bool has_vers_fields= table->vers_check_update(*info->update_fields);
+  bool can_compare_record= records_are_comparable(table);
+  if (table->versioned())
+    table->vers_write= true;
+  bool different_records= table->record_is_changed(can_compare_record);
   /*
     Default fields must be updated before checking view updateability.
     This branch of INSERT is executed only when a UNIQUE key was violated
@@ -2291,23 +2329,24 @@ int Write_record::insert_on_duplicate_update(ha_rows *inserted,
       ++*updated;
       if (table->versioned())
       {
-        if (table->vers_check_update(*info->update_fields))
+        if (has_vers_fields)
         {
           if (versioned)
           {
-            store_record(table, record[2]);
-            error= vers_insert_history_row(table);
-            restore_record(table, record[2]);
+            error= table->vers_timestamp_insert_history_row(inserted);
             if (unlikely(error))
               return on_ha_error(error);
           }
-          ++*inserted;
+          else
+          {
+            /*
+              TRX_ID versioning: the engine decides if it writes the history
+              row (it does not if the transaction has versioned the row
+              already) and does not report it. It is counted as before.
+            */
+            ++*inserted;
+          }
         }
-        /*
-          INSERT will need it in the next bulk iteration
-          (see vers_check_update() and MDEV-25644).
-        */
-        table->vers_write= true;
       }
     }
     /*
