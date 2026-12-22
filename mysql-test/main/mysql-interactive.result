@@ -166,3 +166,20 @@ MariaDB [test]> select 3 as c;
 MariaDB [test]> exit
 Bye
 # End of 13.1 tests
+#
+# MDEV-41606 Recalling a statement with line comments in optimizer hints
+#
+CREATE TABLE t1 (a INT, KEY(a));
+INSERT INTO t1 VALUES (1),(2),(3);
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	3	100.00	Using where
+Note (Code 1003): select /*+ QB_NAME(`qb`) NO_INDEX(`t1`@`qb`) */ `test`.`t1`.`a` AS `a` from `test`.`t1` where `test`.`t1`.`a` = 2
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	3	100.00	Using where
+Note (Code 1003): select /*+ QB_NAME(`qb`) NO_INDEX(`t1`@`qb`) */ `test`.`t1`.`a` AS `a` from `test`.`t1` where `test`.`t1`.`a` = 2
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	3	100.00	Using where
+Note (Code 1003): select /*+ QB_NAME(`-- kept`) NO_INDEX(`t1`@`-- kept`) */ `test`.`t1`.`a` AS `a` from `test`.`t1` where `test`.`t1`.`a` = 2
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	3	100.00	Using where
+Note (Code 1003): select /*+ QB_NAME(`-- kept`) NO_INDEX(`t1`@`-- kept`) */ `test`.`t1`.`a` AS `a` from `test`.`t1` where `test`.`t1`.`a` = 2
+SELECT /*+ QB_NAME(`-- kept`) NO_INDEX(t1) */ a FROM t1 WHERE a= 2
+<resultset statement="SELECT /*+ QB_NAME(qb) -- note
+DROP TABLE t1;
+# End of 13.3 tests
