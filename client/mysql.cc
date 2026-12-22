@@ -2913,7 +2913,7 @@ static bool add_line(String &buffer, char *line, size_t line_length,
     uint length=(uint) (out-line);
 
     if (!truncated && (!is_delimiter_command(line, length) ||
-                       (*in_string || *ml_comment)))
+                       *in_string || *ml_comment || *ss_comment == SSC_HINT))
     {
       /* 
         Don't add a new line in case there's a DELIMITER command to be 
@@ -2976,6 +2976,46 @@ static void fix_history(String *final_command)
   /* find out how many lines we have and remove newlines */
   while (*ptr != '\0') 
   {
+    if (!str_char && ptr[0] == '/' && ptr[1] == '*' && ptr[2] == '+')
+    {
+      char *hint_end= strstr(ptr + 3, "*/");
+      if (!hint_end)
+        hint_end= ptr + strlen(ptr);
+      /*
+        The history file stores one entry per line. Keep hint newlines
+        only when joining lines would extend a comment or change a name.
+      */
+      bool keep_newlines= false;
+      char quote= 0;
+      for (const char *p= ptr + 3; p < hint_end;
+           p+= charset_info->charlen_fix(p, hint_end))
+      {
+        if (quote)
+        {
+          if (*p == quote)
+            quote= 0;
+          else if (*p == '\n')
+            keep_newlines= true;
+        }
+        else if (*p == '`' || *p == '"')
+          quote= *p;
+        else if (hint_end - p >= 3 && p[0] == '-' && p[1] == '-' &&
+                 (my_isspace(charset_info, p[2]) ||
+                  my_iscntrl(charset_info, p[2])))
+          keep_newlines= true;
+        if (keep_newlines)
+          break;
+      }
+      if (*hint_end)
+        hint_end+= 2;
+      for (; ptr < hint_end; ptr++)
+      {
+        if (*ptr == '\n')
+          total_lines++;
+        fixed_buffer.append(*ptr == '\n' && !keep_newlines ? ' ' : *ptr);
+      }
+      continue;
+    }
     switch (*ptr) {
       /* string character */
     case '"':
