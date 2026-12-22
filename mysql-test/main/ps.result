@@ -6149,4 +6149,28 @@ EXECUTE stmt;
 EXECUTE stmt;
 DROP VIEW v;
 DROP TABLE t;
+#
+# Prepared statement must not retain index hint state
+#
+PREPARE stmt FROM 'EXPLAIN SELECT payload FROM t_ps_hint USE INDEX(k_a) WHERE a BETWEEN 1 AND 512';
+EXECUTE stmt;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t_ps_hint	ALL	k_a	NULL	NULL	NULL	#	#
+EXECUTE stmt;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t_ps_hint	ALL	k_a	NULL	NULL	NULL	#	#
+EXPLAIN SELECT payload FROM t_ps_hint FORCE INDEX(k_a) WHERE a BETWEEN 1 AND 512;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t_ps_hint	range	k_a	k_a	4	NULL	#	#
+SELECT COUNT(payload) FROM t_ps_hint FORCE INDEX(k_a) WHERE a BETWEEN 1 AND 512;
+COUNT(payload)
+512
+EXECUTE stmt;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t_ps_hint	ALL	k_a	NULL	NULL	NULL	#	#
+EXPLAIN SELECT payload FROM t_ps_hint USE INDEX(k_a) WHERE a BETWEEN 1 AND 512;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t_ps_hint	ALL	k_a	NULL	NULL	NULL	#	#
+DEALLOCATE PREPARE stmt;
+DROP TABLE t_ps_hint;
 # End of 11.4 tests
