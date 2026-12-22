@@ -5813,4 +5813,28 @@ EXECUTE s;
 HEX(RPAD(CONVERT('a' USING utf16), 3, 'c'))	HEX(LPAD('a', 3, CONVERT('c' USING utf16)))
 006100630063	006300630061
 DEALLOCATE PREPARE s;
+#
+# MDEV-42463 UPPER()/LOWER() on ill-formed utf16 returns bytes the converter never wrote
+#
+SET @l= CONCAT(_latin1 0x0061D800, REPEAT(_latin1 'A', 800));
+SET @u= CONCAT(_latin1 0x0041D800, REPEAT(_latin1 'A', 800));
+DO IF(0, @l:=_utf16'x', 0), IF(0, @u:=_utf16'x', 0);
+SELECT HEX(UPPER(@l)), HEX(LOWER(@u));
+HEX(UPPER(@l))	HEX(LOWER(@u))
+0041	0061
+SET @l= _latin1 0x0000006100, @u= _latin1 0x0000004100;
+DO IF(0, @l:=_utf32'x', 0), IF(0, @u:=_utf32'x', 0);
+SELECT HEX(UPPER(@l)), HEX(LOWER(@u));
+HEX(UPPER(@l))	HEX(LOWER(@u))
+00000041	00000061
+SET @l= _latin1 0x006100, @u= _latin1 0x004100;
+DO IF(0, @l:=_ucs2'x', 0), IF(0, @u:=_ucs2'x', 0);
+SELECT HEX(UPPER(@l)), HEX(LOWER(@u));
+HEX(UPPER(@l))	HEX(LOWER(@u))
+0041	0061
+SET @l= _latin1 0x610000D8, @u= _latin1 0x410000D8;
+DO IF(0, @l:=_utf16le'x', 0), IF(0, @u:=_utf16le'x', 0);
+SELECT HEX(UPPER(@l)), HEX(LOWER(@u));
+HEX(UPPER(@l))	HEX(LOWER(@u))
+4100	6100
 # End of 10.11 tests
