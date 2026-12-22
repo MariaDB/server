@@ -1,0 +1,54 @@
+#
+# An RSU statement aborts a transaction, but its wait for the metadata lock
+# times out before the transaction has rolled back. A replicated DDL then
+# waits for the same transaction.
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+
+--connection node_1
+SET SESSION wsrep_sync_wait= 0;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+
+--connect (c1, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_sync_wait= 0;
+BEGIN;
+INSERT INTO t1 VALUES (1);
+
+--connection node_1
+SET GLOBAL debug_dbug= '+d,sync.wsrep_rollback_local';
+
+--connect (rsu, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_sync_wait= 0;
+SET SESSION wsrep_OSU_method= RSU;
+SET SESSION lock_wait_timeout= 1;
+--error ER_LOCK_WAIT_TIMEOUT
+ALTER TABLE t1 ADD COLUMN b INT;
+
+--connection node_1
+SET DEBUG_SYNC= 'now WAIT_FOR sync.wsrep_rollback_local_reached';
+
+--connection node_2
+ALTER TABLE t1 ADD COLUMN c INT;
+
+--connection node_1
+--let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE USER = 'system user' AND STATE = 'Waiting for table metadata lock'
+--source include/wait_condition.inc
+SET GLOBAL debug_dbug= '';
+SET DEBUG_SYNC= 'now SIGNAL signal.wsrep_rollback_local';
+
+--connection c1
+--error ER_LOCK_DEADLOCK
+COMMIT;
+
+--connection node_1
+SET SESSION wsrep_sync_wait= 15;
+SHOW CREATE TABLE t1;
+
+SET DEBUG_SYNC= 'RESET';
+--disconnect c1
+--disconnect rsu
+DROP TABLE t1;

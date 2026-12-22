@@ -397,12 +397,10 @@ void wsrep_abort_thd(THD *bf_thd,
   mysql_mutex_assert_owner(&victim_thd->LOCK_thd_kill);
   mysql_mutex_assert_owner(&victim_thd->LOCK_thd_data);
 
-  /* Note that when you use RSU node is desynced from cluster, thus WSREP(thd)
-  might not be true.
-  */
+  /* RSU runs with wsrep_on=OFF, thus WSREP(bf_thd) is not true for it. */
   if ((WSREP_NNULL(bf_thd)
-       || ((WSREP_ON || bf_thd->variables.wsrep_OSU_method == WSREP_OSU_RSU)
-           &&  wsrep_thd_is_toi(bf_thd))
+       || (WSREP_ON &&
+           (wsrep_thd_is_toi(bf_thd) || wsrep_thd_is_in_rsu(bf_thd)))
        || bf_thd->lex->sql_command == SQLCOM_KILL)
       && !wsrep_thd_is_aborting(victim_thd) &&
       wsrep_bf_abort_low(bf_thd, victim_thd) &&

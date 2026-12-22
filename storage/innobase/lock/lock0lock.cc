@@ -586,7 +586,14 @@ static void wsrep_assert_valid_bf_bf_wait(const lock_t *lock, const trx_t *trx,
 void wsrep_report_error(const lock_t* victim_lock, const trx_t *bf_trx);
 # endif /* UNIV_DEBUG */
 
-/** Check if a high priority (BF) trx has to wait for the current
+/** @return whether trx belongs to a DDL statement that runs with
+wsrep_OSU_method=RSU, that is, with wsrep_on=OFF and the provider paused */
+static bool wsrep_is_rsu(const trx_t *trx)
+{
+  return trx->mysql_thd && wsrep_thd_is_in_rsu(trx->mysql_thd);
+}
+
+/** Check if a high priority (BF) or RSU trx has to wait for the current
 lock holder based on Wsrep transaction state relations.
 
 This code resembles the one in `wsrep_handle_mdl_conflict()`, but
@@ -596,8 +603,8 @@ The decision whether to BF abort a victim may depend on other conditions
 like lock compatibility between InnoDB transactions.
 
 @param lock  other waiting lock
-@param trx   BF transaction requesting conflicting lock
-@return TRUE if BF trx has to wait for the lock to be removed
+@param trx   BF or RSU transaction requesting conflicting lock
+@return TRUE if trx has to wait for the lock to be removed
 */
 static bool wsrep_BF_has_to_wait(const lock_t *lock, const trx_t *trx,
                                  bool report_bf_bf_wait,
@@ -606,7 +613,7 @@ static bool wsrep_BF_has_to_wait(const lock_t *lock, const trx_t *trx,
   THD *request_thd= trx->mysql_thd;
   THD *granted_thd= lock->trx->mysql_thd;
 
-  ut_ad(wsrep_thd_is_BF(request_thd, false));
+  ut_ad(wsrep_thd_is_BF(request_thd, false) || wsrep_is_rsu(trx));
   ut_ad(lock->trx->is_wsrep());
 
   /* Granted is aborting, let it complete. */
@@ -616,6 +623,11 @@ static bool wsrep_BF_has_to_wait(const lock_t *lock, const trx_t *trx,
   /* Granted is not BF, may BF abort it. */
   if (!wsrep_thd_is_BF(granted_thd, false))
     return false;
+
+  /* RSU is local to this node, it must not abort a replicated
+     transaction. */
+  if (wsrep_is_rsu(trx))
+    return true;
 
   /* Applying SR cannot BF abort other high priority (BF). */
   if (wsrep_thd_is_SR(request_thd))
@@ -645,12 +657,12 @@ static bool wsrep_BF_has_to_wait(const lock_t *lock, const trx_t *trx,
 /** Determine whether BF abort on the lock holder is needed.
 
 @param lock  other waiting lock
-@param trx   BF transaction requesting conflicting lock
+@param trx   BF or RSU transaction requesting conflicting lock
 @return TRUE if BF abort is needed
 */
 static bool wsrep_will_BF_abort(const lock_t *lock, const trx_t *trx)
 {
-  ut_ad(wsrep_thd_is_BF(trx->mysql_thd, false));
+  ut_ad(wsrep_thd_is_BF(trx->mysql_thd, false) || wsrep_is_rsu(trx));
 
   /* Don't BF abort system transactions. */
   if (!lock->trx->is_wsrep())
@@ -1095,12 +1107,13 @@ void wsrep_report_error(const lock_t* victim_lock, const trx_t *bf_trx)
 #endif /* WITH_DEBUG */
 
 /** Kill the holders of conflicting locks.
-@param trx   brute-force applier transaction running in the current thread */
+@param trx   brute-force applier or RSU transaction running in the current
+             thread */
 ATTRIBUTE_COLD ATTRIBUTE_NOINLINE
 static void wsrep_handle_lock_conflict(trx_t *trx)
 {
-  DBUG_ASSERT(wsrep_on(trx->mysql_thd));
-  if (!wsrep_thd_is_BF(trx->mysql_thd, false))
+  DBUG_ASSERT(wsrep_on(trx->mysql_thd) || wsrep_is_rsu(trx));
+  if (!wsrep_thd_is_BF(trx->mysql_thd, false) && !wsrep_is_rsu(trx))
     return;
 
   std::set<trx_t*> victims;
@@ -2104,7 +2117,8 @@ dberr_t lock_wait(que_thr_t *thr)
 
   ut_ad(!trx->dict_operation_lock_mode);
 
-  IF_WSREP(if (trx->is_wsrep()) wsrep_handle_lock_conflict(trx),);
+  IF_WSREP(if (trx->is_wsrep() || wsrep_is_rsu(trx))
+             wsrep_handle_lock_conflict(trx),);
 
   const auto type_mode= wait_lock->type_mode;
 #ifdef HAVE_REPLICATION

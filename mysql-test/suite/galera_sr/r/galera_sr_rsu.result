@@ -1,0 +1,71 @@
+connection node_2;
+connection node_1;
+connection node_1;
+CALL mtr.add_suppression("safe_mutex: Found wrong usage of mutex 'LOCK_thd_kill' and 'LOCK_thd_kill'");
+SET SESSION wsrep_sync_wait= 0;
+CREATE TABLE parent (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE child (a INT PRIMARY KEY, p INT,
+FOREIGN KEY (p) REFERENCES parent (a)) ENGINE=InnoDB;
+connect  c1, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_sync_wait= 0;
+SET SESSION wsrep_trx_fragment_size= 1;
+connect  rsu, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_sync_wait= 0;
+SET SESSION wsrep_OSU_method= RSU;
+#
+# A local streaming transaction is aborted.
+#
+connection c1;
+BEGIN;
+INSERT INTO child VALUES (1, NULL);
+connection node_2;
+connection rsu;
+SET SESSION lock_wait_timeout= 30;
+SET SESSION innodb_lock_wait_timeout= 30;
+ALTER TABLE child ADD COLUMN b INT;
+connection c1;
+COMMIT;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+BEGIN;
+INSERT INTO child (a, p) VALUES (2, NULL);
+connection rsu;
+ALTER TABLE parent FORCE;
+connection c1;
+COMMIT;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+connection node_1;
+connection node_2;
+#
+# A streaming transaction of node_2 is not aborted.
+#
+SET SESSION wsrep_trx_fragment_size= 1;
+BEGIN;
+INSERT INTO child (a, p) VALUES (3, NULL);
+connection node_1;
+connection rsu;
+SET SESSION lock_wait_timeout= 1;
+SET SESSION innodb_lock_wait_timeout= 1;
+ALTER TABLE child ADD COLUMN c INT;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+ALTER TABLE parent FORCE;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+connection node_2;
+INSERT INTO child (a, p) VALUES (4, NULL);
+COMMIT;
+SET SESSION wsrep_trx_fragment_size= DEFAULT;
+SELECT a, p FROM child;
+a	p
+3	NULL
+4	NULL
+connection node_1;
+SET SESSION wsrep_sync_wait= 15;
+SELECT a, p FROM child;
+a	p
+3	NULL
+4	NULL
+SELECT COUNT(*) FROM mysql.wsrep_streaming_log;
+COUNT(*)
+0
+disconnect c1;
+disconnect rsu;
+DROP TABLE child, parent;

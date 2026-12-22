@@ -1,0 +1,176 @@
+#
+# An RSU statement pauses the provider, so a local transaction that holds
+# a lock on its tables can not commit and release the lock. The RSU
+# statement aborts the transaction instead of waiting for it.
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+--connection node_1
+CALL mtr.add_suppression("Event Scheduler: \\[root@localhost\\]\\[test\\.ev1\\]");
+SET SESSION wsrep_sync_wait= 0;
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 1);
+
+--connect (c1, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_sync_wait= 0;
+
+--connect (rsu, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_sync_wait= 0;
+SET SESSION wsrep_OSU_method= RSU;
+SET SESSION lock_wait_timeout= 30;
+SET SESSION innodb_lock_wait_timeout= 30;
+
+--echo #
+--echo # An open transaction that wrote to the table.
+--echo #
+--connection c1
+BEGIN;
+INSERT INTO t1 VALUES (2, 2);
+--connection rsu
+ALTER TABLE t1 ADD COLUMN c1 INT;
+--connection c1
+--error ER_LOCK_DEADLOCK
+COMMIT;
+
+--echo #
+--echo # An open transaction that read the table.
+--echo #
+BEGIN;
+SELECT a, b FROM t1;
+--connection rsu
+ALTER TABLE t1 ADD COLUMN c2 INT;
+--connection c1
+--error ER_LOCK_DEADLOCK
+COMMIT;
+
+--echo #
+--echo # A transaction that waits in certification is replayed after the
+--echo # RSU statement.
+--echo #
+# The backup lock stops the ALTER after it has paused the provider, before
+# it upgrades its table lock. With wsrep_on=OFF the backup does not pause
+# the provider.
+--connect (backup, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_on= OFF;
+BACKUP STAGE START;
+BACKUP STAGE BLOCK_DDL;
+
+--connection c1
+BEGIN;
+INSERT INTO t1 (a, b) VALUES (3, 3);
+
+--connection rsu
+--let $rsu_id= `SELECT CONNECTION_ID()`
+--send ALTER TABLE t1 ADD COLUMN c3 INT
+
+--connection node_1
+--let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = $rsu_id AND STATE = 'Waiting for backup lock'
+--source include/wait_condition.inc
+--let $replicated= query_get_value(SHOW GLOBAL STATUS LIKE 'wsrep_replicated', Value, 1)
+--let $replays= query_get_value(SHOW GLOBAL STATUS LIKE 'wsrep_local_replays', Value, 1)
+
+--connection c1
+--send COMMIT
+
+--connection node_1
+--let $wait_condition= SELECT VARIABLE_VALUE = $replicated + 1 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_replicated'
+--source include/wait_condition.inc
+
+--connection backup
+BACKUP STAGE END;
+--connection rsu
+--reap
+--connection c1
+--reap
+
+--connection node_1
+--disable_query_log
+--eval SELECT VARIABLE_VALUE - $replays AS replays FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_replays'
+--enable_query_log
+SELECT a, b FROM t1;
+--connection node_2
+SELECT a, b FROM t1;
+
+--echo #
+--echo # A transaction that wrote to the parent table of the new FOREIGN KEY.
+--echo #
+--connection node_1
+CREATE TABLE parent (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE child (a INT PRIMARY KEY, p INT, KEY (p)) ENGINE=InnoDB;
+INSERT INTO parent VALUES (1);
+
+--connection c1
+BEGIN;
+INSERT INTO parent VALUES (2);
+--connection rsu
+ALTER TABLE child ADD CONSTRAINT fk FOREIGN KEY (p) REFERENCES parent (a), ALGORITHM=COPY;
+--connection c1
+--error ER_LOCK_DEADLOCK
+COMMIT;
+
+--echo #
+--echo # A transaction that wrote to the child table of the rebuilt parent
+--echo # table. The conflict is on an InnoDB table lock.
+--echo #
+BEGIN;
+INSERT INTO child VALUES (1, NULL);
+--connection rsu
+ALTER TABLE parent FORCE;
+--connection c1
+--error ER_LOCK_DEADLOCK
+COMMIT;
+
+--echo #
+--echo # The transaction of an event.
+--echo #
+BEGIN;
+SELECT a, b FROM t1 WHERE a = 1 FOR UPDATE;
+
+--connection node_1
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=InnoDB;
+--let $waits= query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_row_lock_current_waits', Value, 1)
+--delimiter |
+CREATE EVENT ev1 ON SCHEDULE AT CURRENT_TIMESTAMP DO
+BEGIN
+  START TRANSACTION;
+  INSERT INTO t2 VALUES (1);
+  UPDATE t1 SET b = b + 1 WHERE a = 1;
+  COMMIT;
+END|
+--delimiter ;
+SET GLOBAL event_scheduler= ON;
+--let $wait_condition= SELECT VARIABLE_VALUE = $waits + 1 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'Innodb_row_lock_current_waits'
+--source include/wait_condition.inc
+
+--connection rsu
+ALTER TABLE t2 ADD COLUMN b INT;
+
+--connection c1
+COMMIT;
+
+--connection node_1
+SET GLOBAL event_scheduler= OFF;
+SELECT COUNT(*) FROM t2;
+SELECT a, b FROM t1 WHERE a = 1;
+
+--echo #
+--echo # The RSU statements were not replicated, and node_1 is in the cluster.
+--echo #
+--let $wait_condition= SELECT VARIABLE_VALUE = 'Synced' FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_state_comment'
+--source include/wait_condition.inc
+SHOW CREATE TABLE t1;
+SHOW CREATE TABLE child;
+--connection node_2
+SHOW CREATE TABLE t1;
+SHOW CREATE TABLE child;
+SELECT COUNT(*) FROM parent;
+SELECT COUNT(*) FROM child;
+SELECT COUNT(*) FROM t2;
+
+--connection node_1
+--disconnect c1
+--disconnect rsu
+--disconnect backup
+DROP TABLE t1, t2, child, parent;

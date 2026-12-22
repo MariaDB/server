@@ -1,0 +1,98 @@
+connection node_2;
+connection node_1;
+connection node_1;
+SET SESSION wsrep_sync_wait= 0;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+connect  c1, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_sync_wait= 0;
+connect  rsu, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_sync_wait= 0;
+SET SESSION wsrep_OSU_method= RSU;
+#
+# LOCK TABLES. The write of the lock holder waits for the provider.
+#
+connection c1;
+LOCK TABLES t1 WRITE;
+connection rsu;
+SET SESSION lock_wait_timeout= 3;
+ALTER TABLE t1 ADD COLUMN b INT;
+connection node_1;
+connection c1;
+INSERT INTO t1 VALUES (1);
+connection rsu;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+connection c1;
+#
+# KILL ends the wait.
+#
+connection rsu;
+SET SESSION lock_wait_timeout= 600;
+ALTER TABLE t1 ADD COLUMN b INT;
+connection node_1;
+connection rsu;
+ERROR 70100: Query execution was interrupted
+connection c1;
+INSERT INTO t1 VALUES (2);
+UNLOCK TABLES;
+#
+# HANDLER.
+#
+HANDLER t1 OPEN;
+connection rsu;
+SET SESSION lock_wait_timeout= 1;
+ALTER TABLE t1 ADD COLUMN b INT;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+connection c1;
+HANDLER t1 CLOSE;
+#
+# A transaction with wsrep_on=OFF.
+#
+SET SESSION wsrep_on= OFF;
+BEGIN;
+SELECT * FROM t1;
+a
+1
+2
+connection rsu;
+ALTER TABLE t1 ADD COLUMN b INT;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+connection c1;
+COMMIT;
+SET SESSION wsrep_on= ON;
+#
+# FLUSH TABLES WITH READ LOCK, which waits for the paused provider.
+#
+LOCK TABLES t1 READ;
+connection rsu;
+SET SESSION lock_wait_timeout= 5;
+DROP TABLE t1;
+connection node_1;
+connect  ftwrl, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+FLUSH TABLES WITH READ LOCK;
+connection node_1;
+connection c1;
+UNLOCK TABLES;
+connection rsu;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+connection ftwrl;
+UNLOCK TABLES;
+#
+# node_1 is in the cluster, and the RSU statement can run.
+#
+connection rsu;
+ALTER TABLE t1 ADD COLUMN b INT;
+connection node_1;
+SELECT * FROM t1;
+a	b
+1	NULL
+2	NULL
+connection node_2;
+SELECT * FROM t1;
+a
+1
+2
+connection node_1;
+disconnect c1;
+disconnect rsu;
+disconnect ftwrl;
+DROP TABLE t1;

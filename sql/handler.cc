@@ -8259,9 +8259,8 @@ Compare_keys handler::compare_key_parts(const Field &old_field,
 int ha_abort_transaction(THD *bf_thd, THD *victim_thd, my_bool signal)
 {
   DBUG_ENTER("ha_abort_transaction");
-  if (!WSREP(bf_thd) &&
-      !(bf_thd->variables.wsrep_OSU_method == WSREP_OSU_RSU &&
-        wsrep_thd_is_toi(bf_thd))) {
+  /* RSU runs with wsrep_on=OFF */
+  if (!WSREP(bf_thd) && !wsrep_thd_is_in_rsu(bf_thd)) {
     mysql_mutex_unlock(&victim_thd->LOCK_thd_data);
     mysql_mutex_unlock(&victim_thd->LOCK_thd_kill);
     DBUG_RETURN(0);

@@ -3819,7 +3819,8 @@ static void wsrep_abort_granted(THD* request_thd,
   mysql_mutex_assert_owner(&granted_thd->LOCK_thd_kill);
   mysql_mutex_assert_owner(&granted_thd->LOCK_thd_data);
   DBUG_ASSERT(!wsrep_thd_is_BF(granted_thd, false));
-  DBUG_ASSERT(wsrep_thd_is_BF(request_thd, false));
+  DBUG_ASSERT(wsrep_thd_is_BF(request_thd, false) ||
+              wsrep_thd_is_in_rsu(request_thd));
 
   if (wsrep_debug)
   {
@@ -3853,7 +3854,12 @@ static void wsrep_abort_granted(THD* request_thd,
    KILL_QUERY_HARD.
 
   * If requester is not wsrep thread it must wait for MDL to be released.
-  * If requester is not TOI or applying it must wait for MDL to be released.
+  * If requester is not TOI, RSU or applying it must wait for MDL to be
+    released.
+  * RSU has paused the provider, so a local transaction can not commit and
+    release MDL before RSU ends. RSU is not brute force: its wait for MDL
+    is bounded by lock_wait_timeout and it can be killed. It is local to
+    this node, so it must not abort a brute force thread.
 
   @param  requestor_ctx        The MDL context of the requestor
   @param  ticket               MDL ticket for the requested lock
@@ -3867,13 +3873,17 @@ void wsrep_handle_mdl_conflict(MDL_context *requestor_ctx,
   THD *request_thd= requestor_ctx->get_thd();
 
   /* Note here request_thd == current_thd */
-  /* Fallback to the non-wsrep behaviour */
-  if (!WSREP(request_thd)) return;
+  /* RSU runs with wsrep_on=OFF */
+  const bool request_rsu= wsrep_thd_is_in_rsu(request_thd);
 
-  /* Fallback to non-wsrep behaviour if request is not TOI or
+  /* Fallback to the non-wsrep behaviour */
+  if (!WSREP(request_thd) && !request_rsu) return;
+
+  /* Fallback to non-wsrep behaviour if request is not TOI, RSU or
      applying.
   */
-  if (!wsrep_thd_is_BF(request_thd, FALSE)) return; // requestor needs to wait
+  if (!wsrep_thd_is_BF(request_thd, FALSE) && !request_rsu)
+    return; // requestor needs to wait
 
   THD *granted_thd= ticket->get_ctx()->get_thd();
 
@@ -3904,8 +3914,8 @@ void wsrep_handle_mdl_conflict(MDL_context *requestor_ctx,
   if (granted_thd->wsrep_aborter != 0)
   {
     // Granted thread has being already selected as a victim for
-    // BF kill, we can wait until it releases MDL-lock
-    DBUG_ASSERT(granted_thd->wsrep_aborter == request_thd->thread_id);
+    // BF kill, we can wait until it releases MDL-lock. The aborter can
+    // be another thread, e.g. RSU whose wait for MDL has timed out.
   }
   else if (granted_thd->current_backup_stage != BACKUP_FINISHED ||
            granted_thd->global_read_lock.is_acquired() ||
@@ -3923,7 +3933,8 @@ void wsrep_handle_mdl_conflict(MDL_context *requestor_ctx,
   else if (wsrep_thd_is_BF(granted_thd, FALSE))
   {
     // Granted thread is either TOI or applying
-    wsrep_handle_granted_bf(request_thd, granted_thd, ticket, key);
+    if (!request_rsu)
+      wsrep_handle_granted_bf(request_thd, granted_thd, ticket, key);
   }
   else if (granted_thd->system_thread == SYSTEM_THREAD_GENERIC &&
            granted_thd->mdl_context.has_explicit_locks())

@@ -1,0 +1,136 @@
+#
+# An RSU statement does not abort a session with LOCK TABLES, an open
+# HANDLER, FLUSH TABLES WITH READ LOCK, or a transaction that does not
+# belong to wsrep. It waits for the lock with the provider paused. The wait
+# ends at lock_wait_timeout or with KILL, and the node continues.
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_metadata_lock_info.inc
+
+--connection node_1
+SET SESSION wsrep_sync_wait= 0;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+
+--connect (c1, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_sync_wait= 0;
+
+--connect (rsu, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_sync_wait= 0;
+--let $rsu_id= `SELECT CONNECTION_ID()`
+SET SESSION wsrep_OSU_method= RSU;
+
+--echo #
+--echo # LOCK TABLES. The write of the lock holder waits for the provider.
+--echo #
+--connection c1
+LOCK TABLES t1 WRITE;
+
+--connection rsu
+SET SESSION lock_wait_timeout= 3;
+--send ALTER TABLE t1 ADD COLUMN b INT
+
+--connection node_1
+--let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = $rsu_id AND STATE = 'Waiting for table metadata lock'
+--source include/wait_condition.inc
+
+--connection c1
+--send INSERT INTO t1 VALUES (1)
+--connection rsu
+--error ER_LOCK_WAIT_TIMEOUT
+--reap
+--connection c1
+--reap
+
+--echo #
+--echo # KILL ends the wait.
+--echo #
+--connection rsu
+SET SESSION lock_wait_timeout= 600;
+--send ALTER TABLE t1 ADD COLUMN b INT
+
+--connection node_1
+--let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = $rsu_id AND STATE = 'Waiting for table metadata lock'
+--source include/wait_condition.inc
+--disable_query_log
+--eval KILL QUERY $rsu_id
+--enable_query_log
+--connection rsu
+--error ER_QUERY_INTERRUPTED
+--reap
+
+--connection c1
+INSERT INTO t1 VALUES (2);
+UNLOCK TABLES;
+
+--echo #
+--echo # HANDLER.
+--echo #
+HANDLER t1 OPEN;
+--connection rsu
+SET SESSION lock_wait_timeout= 1;
+--error ER_LOCK_WAIT_TIMEOUT
+ALTER TABLE t1 ADD COLUMN b INT;
+--connection c1
+HANDLER t1 CLOSE;
+
+--echo #
+--echo # A transaction with wsrep_on=OFF.
+--echo #
+SET SESSION wsrep_on= OFF;
+BEGIN;
+SELECT * FROM t1;
+--connection rsu
+--error ER_LOCK_WAIT_TIMEOUT
+ALTER TABLE t1 ADD COLUMN b INT;
+--connection c1
+COMMIT;
+SET SESSION wsrep_on= ON;
+
+--echo #
+--echo # FLUSH TABLES WITH READ LOCK, which waits for the paused provider.
+--echo #
+LOCK TABLES t1 READ;
+
+--connection rsu
+SET SESSION lock_wait_timeout= 5;
+--send DROP TABLE t1
+
+--connection node_1
+--let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = $rsu_id AND STATE = 'Waiting for table metadata lock'
+--source include/wait_condition.inc
+
+--connect (ftwrl, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+--send FLUSH TABLES WITH READ LOCK
+
+--connection node_1
+--let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.METADATA_LOCK_INFO WHERE LOCK_MODE = 'MDL_BACKUP_FTWRL2'
+--source include/wait_condition.inc
+
+--connection c1
+UNLOCK TABLES;
+--connection rsu
+--error ER_LOCK_WAIT_TIMEOUT
+--reap
+--connection ftwrl
+--reap
+UNLOCK TABLES;
+
+--echo #
+--echo # node_1 is in the cluster, and the RSU statement can run.
+--echo #
+--connection rsu
+ALTER TABLE t1 ADD COLUMN b INT;
+--connection node_1
+--let $wait_condition= SELECT VARIABLE_VALUE = 'Synced' FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_state_comment'
+--source include/wait_condition.inc
+SELECT * FROM t1;
+--connection node_2
+SELECT * FROM t1;
+
+--connection node_1
+--disconnect c1
+--disconnect rsu
+--disconnect ftwrl
+DROP TABLE t1;
