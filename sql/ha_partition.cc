@@ -10353,6 +10353,9 @@ void ha_partition::print_error(int error, myf errflag)
   DBUG_ENTER("ha_partition::print_error");
   DBUG_PRINT("enter", ("error: %d", error));
 
+  if (error == HA_ERR_GENERIC && thd->is_error())
+    DBUG_VOID_RETURN;
+
   /* Should probably look for my own errors first */
   if ((error == HA_ERR_NO_PARTITION_FOUND) &&
       ! (thd->lex->sql_command == SQLCOM_ALTER_TABLE &&

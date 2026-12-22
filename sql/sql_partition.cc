@@ -2821,8 +2821,9 @@ bool partition_key_modified(TABLE *table, const MY_BITMAP *fields)
     out:result                The value of the partition function,
                                 LONGLONG_MIN if any null value in function
   RETURN VALUES
-    TRUE      Error in val_int()
-    FALSE     ok
+    HA_ERR_GENERIC              Error already in diagnostics area
+    HA_ERR_NO_PARTITION_FOUND   Value does not fit in a longlong
+    0                           ok
 */
 
 static inline int part_val_int(Item *item_expr, longlong *result)
@@ -2835,7 +2836,8 @@ static inline int part_val_int(Item *item_expr, longlong *result)
     my_decimal *val= item_expr->val_decimal(&buf);
     if (val && my_decimal2int(E_DEC_FATAL_ERROR, val, item_expr->unsigned_flag,
                               result, FLOOR) != E_DEC_OK)
-      return true;
+      return current_thd->is_error() ? HA_ERR_GENERIC :
+                                       HA_ERR_NO_PARTITION_FOUND;
     break;
   }
   case INT_RESULT:
@@ -2848,13 +2850,11 @@ static inline int part_val_int(Item *item_expr, longlong *result)
     DBUG_ASSERT(0);
     break;
   }
+  if (unlikely(current_thd->is_error()))
+    return HA_ERR_GENERIC;
   if (item_expr->null_value)
-  {
-    if (unlikely(current_thd->is_error()))
-      return true;
     *result= LONGLONG_MIN;
-  }
-  return false;
+  return 0;
 }
 
 
@@ -2916,10 +2916,11 @@ static int get_part_id_hash(uint num_parts,
                             longlong *func_value)
 {
   longlong int_hash_id;
+  int error;
   DBUG_ENTER("get_part_id_hash");
 
-  if (part_val_int(part_expr, func_value))
-    DBUG_RETURN(HA_ERR_NO_PARTITION_FOUND);
+  if (unlikely((error= part_val_int(part_expr, func_value))))
+    DBUG_RETURN(error);
 
   int_hash_id= *func_value % num_parts;
 
@@ -2951,10 +2952,11 @@ static int get_part_id_linear_hash(partition_info *part_info,
                                    uint32 *part_id,
                                    longlong *func_value)
 {
+  int error;
   DBUG_ENTER("get_part_id_linear_hash");
 
-  if (part_val_int(part_expr, func_value))
-    DBUG_RETURN(HA_ERR_NO_PARTITION_FOUND);
+  if (unlikely((error= part_val_int(part_expr, func_value))))
+    DBUG_RETURN(error);
 
   *part_id= get_part_id_from_linear_hash(*func_value,
                                          part_info->linear_hash_mask,
@@ -3258,6 +3260,9 @@ int get_partition_id_list(partition_info *part_info,
   bool unsigned_flag= part_info->part_expr->unsigned_flag;
   DBUG_ENTER("get_partition_id_list");
 
+  *func_value= part_func_value;
+  if (unlikely(error == HA_ERR_GENERIC))
+    DBUG_RETURN(error);
   if (error)
     goto notfound;
 
@@ -3270,7 +3275,6 @@ int get_partition_id_list(partition_info *part_info,
     }
     goto notfound;
   }
-  *func_value= part_func_value;
   if (unsigned_flag)
     part_func_value-= 0x8000000000000000ULL;
   while (max_list_index >= min_list_index)
@@ -3561,15 +3565,15 @@ int get_partition_id_range(partition_info *part_info,
   bool unsigned_flag= part_info->part_expr->unsigned_flag;
   DBUG_ENTER("get_partition_id_range");
 
+  *func_value= part_func_value;
   if (unlikely(error))
-    DBUG_RETURN(HA_ERR_NO_PARTITION_FOUND);
+    DBUG_RETURN(error);
 
   if (part_info->part_expr->null_value)
   {
     *part_id= 0;
     DBUG_RETURN(0);
   }
-  *func_value= part_func_value;
   if (unsigned_flag)
     part_func_value-= 0x8000000000000000ULL;
   /* Search for the partition containing part_func_value */
