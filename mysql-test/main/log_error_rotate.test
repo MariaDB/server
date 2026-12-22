@@ -1,3 +1,4 @@
+--source include/platform.inc
 --source include/not_embedded.inc
 
 --echo #
@@ -14,13 +15,21 @@
 
 SELECT @@global.log_error_file_buffer_size, @@global.log_error_file_rotate_size, @@global.log_error_file_rotations;
 
+# On Windows localhost is TCP, and 30000 connections in TIME_WAIT use up
+# the ephemeral ports. A named pipe uses none.
+--let $proto= SOCKET
+if ($MTR_COMBINATION_WIN)
+{
+  --let $proto= PIPE
+}
+
 --disable_query_log
 --disable_result_log
 --let $i= 0
 while ($i < 30000)
 {
   --error ER_ACCESS_DENIED_ERROR
-  --connect (con_bad_$i,localhost,no_such_user_$i,wrong_password,test)
+  --connect (con_bad_$i,localhost,no_such_user_$i,wrong_password,test,,,$proto)
   --inc $i
   # The file that FLUSH ERROR LOGS opens again is rotated like the others
   if ($i == 15000)

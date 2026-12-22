@@ -1,1 +1,2 @@
 --log-error-file-buffer-size=10240
+--loose-enable-named-pipe
