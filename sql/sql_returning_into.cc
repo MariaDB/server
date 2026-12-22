@@ -1,5 +1,5 @@
 /*
-   Copyright (c) 2026, MariaDB
+   Copyright (c) 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -373,7 +373,7 @@ void Returning_into::set_text_to_replace(THD *thd, sp_head *sphead,
   const Query_fragment first(thd, sphead, into_end, into_end);
   const bool no_blank= m_result->var_list.elements &&
     m_result->var_list.head()->pos_in_query == my_ptrdiff_t(first.pos());
-  set_position(into_pos.pos(), no_blank ? into_end - into_start : 0);
+  set_position(into_pos.pos(), no_blank ? (uint) (into_end - into_start) : 0);
 }
 
 

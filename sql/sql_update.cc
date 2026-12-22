@@ -1555,7 +1555,7 @@ update_end:
         log_query_length= replay_query.length();
       }
       if (thd->binlog_query(THD::ROW_QUERY_TYPE,
-                            log_query, log_query_length,
+                            log_query, (ulong) log_query_length,
                             transactional_table, false, false,
                             errcode) > 0)
       {
