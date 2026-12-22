@@ -2749,6 +2749,8 @@ char *generate_partition_syntax(THD *thd, partition_info *part_info,
         }
         else
         {
+          if (show_partition_options)
+            err+= add_engine_part_options(&str, part_elem);
           err+= str.append(STRING_WITH_LEN("\n ("));
           List_iterator<partition_element> sub_it(part_elem->subpartitions);
           j= 0;
