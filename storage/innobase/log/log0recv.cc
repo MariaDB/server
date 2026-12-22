@@ -3767,43 +3767,6 @@ recv_sys_t::parse_mtr_result recv_sys_t::parse_mtr(bool if_exists)
   return recv_sys.parse<recv_buf,storing,format>(s, if_exists);
 }
 
-ATTRIBUTE_COLD void log_t::archived_switch_recovery_complete(bool rewind)
-  noexcept
-{
-  ut_ad(latch_have_wr());
-  ut_ad(archive);
-  ut_ad(log.is_opened());
-  ut_ad(is_mmap() == !!resize_buf);
-
-  if (!rewind && recv_sys.lsn >= first_lsn)
-  {
-    /* We are not rewinding. */
-    if (!resize_log.is_opened())
-      return;
-
-    /* We are switching to a new log file. */
-
-    if (is_mmap())
-      /* This will be done in archived_mmap_switch_recovery_complete(). */
-      return;
-
-    /* Close the old log file. */
-    log.close();
-    std::swap(log, resize_log);
-    return;
-  }
-
-  ut_ad(resize_log.is_opened());
-
-  if (is_mmap())
-    std::swap(buf, resize_buf);
-
-  std::swap(log, resize_log);
-  std::swap(file_size, resize_target);
-
-  first_lsn-= capacity();
-}
-
 bool log_t::archived_switch_recovery_prepare(lsn_t lsn) noexcept
 {
   mysql_mutex_assert_owner(&recv_sys.mutex);
@@ -3813,7 +3776,15 @@ bool log_t::archived_switch_recovery_prepare(lsn_t lsn) noexcept
   ut_ad(!resize_flush_buf);
 
   if (resize_log.is_opened())
-    return true;
+  {
+    ut_ad(is_mmap() == !!resize_buf);
+
+    if (resize_buf || recv_sys.lsn < first_lsn)
+      return true;
+
+    /* We had switched to a new log file. Close the old one. */
+    resize_log.close();
+  }
 
   ut_ad(!resize_buf);
 
@@ -3877,7 +3848,9 @@ ATTRIBUTE_COLD bool log_t::archived_switch_recovery() noexcept
   if (!archived_switch_recovery_prepare(first_lsn + capacity()))
     return false;
 
-  if (is_mmap())
+  ut_ad(is_mmap() == !!resize_buf);
+
+  if (resize_buf)
     std::swap(buf, resize_buf);
 
   std::swap(log, resize_log);
@@ -3886,6 +3859,37 @@ ATTRIBUTE_COLD bool log_t::archived_switch_recovery() noexcept
   std::swap(file_size, resize_target);
 
   return true;
+}
+
+ATTRIBUTE_COLD void log_t::archived_switch_recovery_complete(bool rewind)
+  noexcept
+{
+  ut_ad(latch_have_wr());
+  ut_ad(archive);
+  ut_ad(log.is_opened());
+  ut_ad(is_mmap() == !!resize_buf);
+
+  if (!rewind && recv_sys.lsn >= first_lsn)
+  {
+    if (!resize_buf && resize_log.is_opened())
+      /*
+        We have switched to a new log file. Close the old one.
+        archived_mmap_switch_recovery_complete() does this for is_mmap().
+      */
+      resize_log.close();
+    return;
+  }
+
+  /* We are rewinding the log and closing the newer log file. */
+  ut_ad(resize_log.is_opened());
+
+  if (resize_buf)
+    std::swap(buf, resize_buf);
+
+  std::swap(log, resize_log);
+  std::swap(file_size, resize_target);
+
+  first_lsn-= capacity();
 }
 
 ATTRIBUTE_COLD
@@ -6135,18 +6139,16 @@ read_only_recovery:
 			    <= uint16_t(4 * log_sys.is_encrypted())) {
 				ut_ad(log_sys.next_checkpoint_no == 4);
 				log_sys.next_checkpoint_no = 4;
-				ut_ad(log_sys.get_first_lsn()
-				      + log_sys.capacity()
-				      == log_sys.get_lsn()
-				      || log_sys.get_first_lsn()
-				      == log_sys.get_lsn());
-				log_crypt_write_header(
-					log_sys.checkpoint_buf
+				byte* cp = log_sys.checkpoint_buf;
+				size_t size = log_sys.write_size;
 #ifdef HAVE_PMEM
-					? log_sys.checkpoint_buf
-					: log_sys.buf
+				if (!cp) {
+					cp = log_sys.buf;
+					size = log_t::START_OFFSET;
+				}
 #endif
-					, true);
+				memset_aligned<512>(cp, 0, size);
+				log_crypt_write_header(cp, true);
 			}
 		} else if (UNIV_UNLIKELY(!log_sys.archive_rename())) {
 			goto err_exit;
