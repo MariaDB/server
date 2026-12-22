@@ -1961,7 +1961,10 @@ bool Item_func_json_contains::val_bool()
     return 0;
   }
 
-  json_scan_start(&je, js->charset(),(const uchar *) js->ptr(),
+  /* MEMBER OF compares in utf8mb4, also when the array is binary */
+  json_scan_start(&je, member_of && js->charset() == &my_charset_bin ?
+                       &my_charset_utf8mb4_bin : js->charset(),
+                  (const uchar *) js->ptr(),
                   (const uchar *) js->ptr() + js->length());
   je.killed_ptr= (uint32_t *) &thd->killed;
 
@@ -6968,10 +6971,14 @@ bool Item_func_member_of::create_helpers(THD *thd)
     JSON_CONTAINS compares bytes, so it gets the array in utf8mb4.  args[1]
     itself is not replaced, so that this item still equals the same
     expression written elsewhere, e.g. in GROUP BY.
+
+    A binary array is not converted, as that would replace its invalid
+    bytes with '?'.  JSON_CONTAINS reads it as utf8mb4 instead.
   */
   Item *container= args[1];
   container_conv= NULL;
   if (args[1]->collation.collation != &my_charset_utf8mb4_bin &&
+      args[1]->collation.collation != &my_charset_bin &&
       args[1]->needs_charset_converter(&my_charset_utf8mb4_bin))
   {
     Item *conv= new (thd->mem_root)

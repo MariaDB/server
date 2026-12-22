@@ -235,3 +235,32 @@ OF ('[1]')
 SELECT 1 /*!50000 MEMBER /*!50000 OF */ ('[1]');
 1  MEMBER  OF  ('[1]')
 1
+#
+# MDEV-43479 MEMBER OF matches '?' against invalid bytes in a binary array
+#
+SELECT '?' MEMBER OF (x'5B22FF225D') AS lit;
+lit
+NULL
+Warnings:
+Warning	4035	Broken JSON string in argument 2 to function 'member of' at position 2
+SET @b= x'5B22FF225D';
+SELECT '?' MEMBER OF (@b) AS uv, JSON_CONTAINS(@b, '"?"') AS jc;
+uv	jc
+NULL	0
+Warnings:
+Warning	4035	Broken JSON string in argument 2 to function 'member of' at position 2
+CREATE TABLE t1 (b VARBINARY(20));
+INSERT INTO t1 VALUES (x'5B22FF225D'), (x'5B22E282AC225D'), ('["?"]');
+SELECT HEX(b), '?' MEMBER OF (b) AS q, _utf8mb4 x'E282AC' MEMBER OF (b) AS euro FROM t1;
+HEX(b)	q	euro
+5B22FF225D	NULL	NULL
+5B22E282AC225D	0	1
+5B223F225D	1	0
+Warnings:
+Warning	4035	Broken JSON string in argument 2 to function 'member of' at position 2
+Warning	4035	Broken JSON string in argument 2 to function 'member of' at position 2
+DROP TABLE t1;
+# The same with the euro sign written as an escape in the array
+SELECT _utf8mb4 x'E282AC' MEMBER OF (CAST('["\\u20ac"]' AS BINARY)) AS esc;
+esc
+1

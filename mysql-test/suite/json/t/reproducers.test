@@ -156,3 +156,17 @@ SELECT (NULL = 1) MEMBER OF ('[null]') AS n1;
 SELECT 1 MEMBER --
 OF ('[1]');
 SELECT 1 /*!50000 MEMBER /*!50000 OF */ ('[1]');
+
+--echo #
+--echo # MDEV-43479 MEMBER OF matches '?' against invalid bytes in a binary array
+--echo #
+# x'5B22FF225D' is ["<0xFF>"], x'5B22E282AC225D' is ["<euro sign>"] in utf8mb4
+SELECT '?' MEMBER OF (x'5B22FF225D') AS lit;
+SET @b= x'5B22FF225D';
+SELECT '?' MEMBER OF (@b) AS uv, JSON_CONTAINS(@b, '"?"') AS jc;
+CREATE TABLE t1 (b VARBINARY(20));
+INSERT INTO t1 VALUES (x'5B22FF225D'), (x'5B22E282AC225D'), ('["?"]');
+SELECT HEX(b), '?' MEMBER OF (b) AS q, _utf8mb4 x'E282AC' MEMBER OF (b) AS euro FROM t1;
+DROP TABLE t1;
+--echo # The same with the euro sign written as an escape in the array
+SELECT _utf8mb4 x'E282AC' MEMBER OF (CAST('["\\u20ac"]' AS BINARY)) AS esc;
