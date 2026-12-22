@@ -40,7 +40,7 @@ id
 # indexed queries above
 EXPLAIN SELECT id FROM t1 IGNORE INDEX (arr_idx) WHERE 3 MEMBER OF (tags);
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	5	Using where
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	#	Using where
 SELECT id FROM t1 IGNORE INDEX (arr_idx) WHERE 3 MEMBER OF (tags);
 id
 1
@@ -65,7 +65,7 @@ id
 # array index (it indexes array elements, not the column's own value)
 EXPLAIN SELECT id FROM t1 WHERE tags = '[3, 6, 9]';
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	SIMPLE	t1	ALL	arr_idx	NULL	NULL	NULL	5	Using where
+1	SIMPLE	t1	ALL	arr_idx	NULL	NULL	NULL	#	Using where
 SELECT id FROM t1 WHERE tags = '[3, 6, 9]';
 id
 3

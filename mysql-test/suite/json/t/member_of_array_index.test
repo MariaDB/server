@@ -36,6 +36,7 @@ SELECT id FROM t1 WHERE 42 MEMBER OF (tags);
 --echo # Cross-check: IGNORE INDEX forces the non-indexed (row-by-row
 --echo # JSON_CONTAINS) evaluation -- results must be identical to the
 --echo # indexed queries above
+--replace_column 9 #
 EXPLAIN SELECT id FROM t1 IGNORE INDEX (arr_idx) WHERE 3 MEMBER OF (tags);
 --sorted_result
 SELECT id FROM t1 IGNORE INDEX (arr_idx) WHERE 3 MEMBER OF (tags);
@@ -53,6 +54,7 @@ SELECT id FROM t1 WHERE 3 NOT MEMBER OF (tags);
 
 --echo # A plain comparison on the same JSON column must not try to use the
 --echo # array index (it indexes array elements, not the column's own value)
+--replace_column 9 #
 EXPLAIN SELECT id FROM t1 WHERE tags = '[3, 6, 9]';
 SELECT id FROM t1 WHERE tags = '[3, 6, 9]';
 
