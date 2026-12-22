@@ -3235,5 +3235,36 @@ t3	CREATE TABLE `t3` (
 ) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
 drop tables t1, t2, t3;
 #
+# MDEV-41969 Compound ALTER TABLE drops the implicit NULL default from
+# a nullable column
+#
+create table t1 (id int);
+alter table t1 add column a int default 9, alter column a drop default,
+add column b int not null default 9, alter column b drop default;
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int(11) DEFAULT NULL,
+  `a` int(11) DEFAULT NULL,
+  `b` int(11) NOT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+select column_name, column_default is null as no_default, is_nullable
+from information_schema.columns
+where table_schema='test' and table_name='t1' order by ordinal_position;
+column_name	no_default	is_nullable
+id	0	YES
+a	0	YES
+b	1	NO
+set @save_sql_mode= @@sql_mode;
+set sql_mode='STRICT_ALL_TABLES';
+insert into t1 (id, a, b) values (1, default, 2);
+insert into t1 (id, a) values (2, 3);
+ERROR HY000: Field 'b' doesn't have a default value
+set sql_mode= @save_sql_mode;
+select * from t1;
+id	a	b
+1	NULL	2
+drop table t1;
+#
 # End of 10.11 tests
 #
