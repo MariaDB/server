@@ -12099,7 +12099,8 @@ bool mysql_revoke_all(THD *thd,  List <LEX_USER> &list)
         host= safe_str(acl_db->host.hostname);
 
 	if (!strcmp(lex_user->user.str, user) &&
-            !strcmp(lex_user->host.str, host))
+            !strcmp(lex_user->host.str, host) &&
+            acl_db->initial_access)
 	{
       /* TODO(cvicentiu) refactor replace_db_table to use
          Db_table instead of TABLE directly. */
@@ -12132,7 +12133,8 @@ bool mysql_revoke_all(THD *thd,  List <LEX_USER> &list)
         host= safe_str(grant_table->host.hostname);
 
         if (!strcmp(lex_user->user.str,user) &&
-            !strcmp(lex_user->host.str, host))
+            !strcmp(lex_user->host.str, host) &&
+            (grant_table->init_privs || grant_table->init_cols))
 	{
 	    List<LEX_COLUMN> columns;
             /* TODO(cvicentiu) refactor replace_db_table to use
