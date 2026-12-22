@@ -6483,7 +6483,7 @@ SELECT_LEX *LEX::wrap_select_chain_into_derived(SELECT_LEX *sel)
     DBUG_RETURN(NULL);
 
   /* add SELECT list*/
-  if (sel->item_list.elements)
+  if (sel->item_list.elements && !sel->with_wild)
   {
     List_iterator<Item> li(sel->item_list);
     while ((sel_item= li++))
@@ -6493,7 +6493,6 @@ SELECT_LEX *LEX::wrap_select_chain_into_derived(SELECT_LEX *sel)
           add_item_to_list(thd, item))
         goto err;
     }
-    dummy_select->with_wild= sel->with_wild;
   }
   else
   {
