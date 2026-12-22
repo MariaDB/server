@@ -205,4 +205,34 @@ connection default;
 drop user user_1;
 drop role user_role_1, org_role_1, org_role_2, app_role_1, app_role_2;
 drop database mysqltest1;
+#
+# MDEV-43960: Scoped grant on role must not wipe inherited global privs
+#
+create database db_mdev43960;
+create table db_mdev43960.t1 (a int, b int);
+create table db_mdev43960.t2 (a int);
+insert into db_mdev43960.t1 values (1, 2);
+insert into db_mdev43960.t2 values (99);
+create role r_mdev43960_1, r_mdev43960_2;
+grant select on *.* to r_mdev43960_1;
+grant r_mdev43960_1 to r_mdev43960_2;
+grant insert on db_mdev43960.t1 to r_mdev43960_2;
+create user u_mdev43960@localhost;
+grant r_mdev43960_2 to u_mdev43960@localhost;
+set default role r_mdev43960_2 for u_mdev43960@localhost;
+connect  con_mdev43960, localhost, u_mdev43960,,;
+select * from db_mdev43960.t2;
+a
+99
+connection default;
+revoke select on *.* from r_mdev43960_1;
+connection con_mdev43960;
+set role r_mdev43960_2;
+select * from db_mdev43960.t2;
+ERROR 42000: SELECT command denied to user 'u_mdev43960'@'localhost' for table `db_mdev43960`.`t2`
+disconnect con_mdev43960;
+connection default;
+drop user u_mdev43960@localhost;
+drop role r_mdev43960_1, r_mdev43960_2;
+drop database db_mdev43960;
 # End of 10.11 tests

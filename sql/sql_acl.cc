@@ -5089,7 +5089,7 @@ end:
     {
       if (old_row_exists)
       {
-        role->initial_role_access= role->access= rights;
+        role->initial_role_access= rights;
         if (cleanup_tables)
         {
           /*
