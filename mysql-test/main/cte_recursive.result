@@ -6162,4 +6162,24 @@ UNION
 SELECT  1 > ( WITH cte AS ( SELECT 1 FROM x )  SELECT 1 FROM cte ) )
 SELECT 1 FROM x;
 ERROR HY000: Restrictions imposed on recursive definitions are violated for table 'x'
+#
+# MDEV-43880: Tmp_space_used leaks and Assertion fails in THD::free_connection after failed WITH RECURSIVE query
+#
+SHOW SESSION STATUS LIKE 'Tmp_space_used';
+Variable_name	Value
+WITH RECURSIVE v0 (v1) AS (
+SELECT * FROM v0 WHERE 1 + (SELECT 2 UNION SELECT ROW_NUMBER() OVER (ORDER BY v1))
+UNION SELECT NULLIF(@a, 'x')
+)
+SELECT v1 FROM v0
+GROUP BY EXISTS (
+SELECT 1 FROM v0
+WHERE ((SELECT v1 FROM (SELECT DISTINCT v1 FROM v0) AS x LIMIT 1), v1) IN (
+SELECT v1 FROM (SELECT v1 FROM v0) AS c
+GROUP BY v1 IN (SELECT v1 FROM v0 GROUP BY EXISTS (SELECT 1 FROM v0))
+) > 0 AND v1 = (SELECT 1 UNION SELECT 2)
+);
+Got one of the listed errors
+SHOW SESSION STATUS LIKE 'Tmp_space_used';
+Variable_name	Value
 # End of 10.11 tests
