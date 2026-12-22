@@ -3166,6 +3166,7 @@ void st_select_lex::init_query()
   window_specs.empty();
   window_funcs.empty();
   is_win_spec_list_built= false;
+  win_spec_saved_lists.empty();
   tvc= 0;
   versioned_tables= 0;
   pushdown_select= 0;

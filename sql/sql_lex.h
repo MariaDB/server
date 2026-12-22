@@ -1244,14 +1244,12 @@ public:
     group_list_ptrs, and re-establish the original list before each execution.
   */
   SQL_I_List<ORDER>       group_list;
-  SQL_I_List<ORDER>       save_group_list;
   Group_list_ptrs        *group_list_ptrs;
 
   List<Item>          item_list;  /* list of fields & expressions */
   List<Item>          pre_fix;    /* above list before fix_fields */
   List<Item>          fix_after_optimize;
   SQL_I_List<ORDER> order_list;   /* ORDER clause */
-  SQL_I_List<ORDER> save_order_list;
   SQL_I_List<ORDER> gorder_list;
   Lex_select_limit limit_params;  /* LIMIT clause parameters */
 
@@ -1645,7 +1643,20 @@ public:
   
   List<Window_spec> window_specs;
   bool is_win_spec_list_built;
-  void prepare_add_window_spec(THD *thd);
+  /*
+    group_list and order_list are used as work space when a window
+    specification is parsed. This is what they contained before that.
+    A window specification can be met inside another one, so it is a stack:
+    the head of the list is what the innermost specification has saved.
+  */
+  struct Win_spec_saved_lists: public Sql_alloc
+  {
+    SQL_I_List<ORDER> group_list;
+    SQL_I_List<ORDER> order_list;
+  };
+  List<Win_spec_saved_lists> win_spec_saved_lists;
+  bool prepare_add_window_spec(THD *thd);
+  void restore_lists_after_window_spec();
   bool add_window_def(THD *thd, LEX_CSTRING *win_name, LEX_CSTRING *win_ref,
                       SQL_I_List<ORDER> win_partition_list,
                       SQL_I_List<ORDER> win_order_list,
