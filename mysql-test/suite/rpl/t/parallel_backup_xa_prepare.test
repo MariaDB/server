@@ -1,0 +1,194 @@
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/have_innodb.inc
+# The test is not format specific, MIXED is required to optimize testing time
+--source include/have_binlog_format_mixed.inc
+--source include/master-slave.inc
+
+#
+# XA PREPARE of a parallel slave worker defers MDL_BACKUP_COMMIT (L) to the
+# binlog group commit when its binlog write precedes any engine prepare.
+# The test proves that the leader of a binlog group commit covers the work of
+# every member of the group, so a concurrent backup captures either all of
+# the group's changes or none of them.
+# The image is restored on the same slave server, as the recipient, to
+# demonstrate that its binlog GTID state is consistent with the donor's.
+#
+# G (gtid 0-1-301, InnoDB) and X1 (XA PREPARE 'x1', 0-1-302) are one master
+# binlog group, so the slave applies them in parallel. G is locked out by a
+# local transaction, X1 waits for G in the group commit queue holding no L.
+# G then leads the group {G, X1}: it takes L, gives X1 a copy, binlogs both,
+# wakes X1 and completes. X1 is held after its binlog write and its engine
+# prepare, before it records its GTID. BACKUP STAGE BLOCK_COMMIT (B) must
+# wait, for X1's copy; B is the backup that makes the image. Released, X1
+# records its GTID and releases its copy, and only then B gets the lock.
+#
+
+--connection master
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE = innodb;
+--sync_slave_with_master
+
+--source include/stop_slave.inc
+--let $old_gtid_engine= `SELECT ENGINE FROM information_schema.tables WHERE table_schema = 'mysql' AND table_name = 'gtid_slave_pos'`
+SET STATEMENT sql_log_bin= 0 FOR ALTER TABLE mysql.gtid_slave_pos ENGINE=InnoDB;
+SET @old_parallel_threads= @@GLOBAL.slave_parallel_threads;
+SET @old_parallel_mode   = @@GLOBAL.slave_parallel_mode;
+SET @@global.slave_parallel_threads= 2;
+SET @@global.slave_parallel_mode   = 'conservative';
+
+--echo # Master: G leads a binlog group, the XA PREPARE of X1 follows it
+--connection master
+--connect (con1,127.0.0.1,root,,test,$SERVER_MYPORT_1,)
+--connect (con2,127.0.0.1,root,,test,$SERVER_MYPORT_1,)
+
+--connection con2
+XA START 'x1';
+INSERT INTO t1 VALUES (2);
+XA END 'x1';
+
+--connection con1
+SET @@gtid_seq_no= 301;
+SET debug_sync='commit_after_release_LOCK_prepare_ordered SIGNAL q1 WAIT_FOR c1';
+--send INSERT INTO t1 VALUES (1)
+
+--connection master
+SET debug_sync='now WAIT_FOR q1';
+
+--connection con2
+SET debug_sync='commit_after_release_LOCK_prepare_ordered SIGNAL q2';
+--send XA PREPARE 'x1'
+
+--connection master
+SET debug_sync='now WAIT_FOR q2';
+SET debug_sync='now SIGNAL c1';
+
+--connection con1
+--reap
+--connection con2
+--reap
+
+--connection master
+SET debug_sync='RESET';
+--disconnect con1
+--disconnect con2
+--source include/save_master_gtid.inc
+
+--echo # Slave: a local transaction locks out G
+--connect (aux_slave,127.0.0.1,root,,test,$SLAVE_MYPORT,)
+BEGIN;
+INSERT INTO t1 VALUES (1);
+
+--connection slave
+SET @@global.debug_dbug= "+d,hold_slave_xa_prepare";
+--source include/start_slave.inc
+
+--echo # X1 waits for G in the group commit queue
+--let $wait_condition= SELECT count(*) = 1 FROM information_schema.processlist WHERE state = "Waiting for prior transaction to commit"
+--source include/wait_condition.inc
+
+--echo # Release G. It leads {G, X1}, binlogs both, wakes X1 and completes
+--connection aux_slave
+ROLLBACK;
+--connection slave
+SET debug_sync= 'now WAIT_FOR xap_prepared';
+--let $wait_condition= SELECT count(*) = 1 FROM information_schema.processlist WHERE state = "Waiting for work from SQL thread"
+--source include/wait_condition.inc
+
+--echo # X1 is binlogged and prepared, its GTID not recorded yet. B, a backup, starts
+--let $targetdir= $MYSQLTEST_VARDIR/tmp/backup
+--let $backup_log= $MYSQLTEST_VARDIR/tmp/parallel_backup_xa_prepare.backup.log
+--exec $XTRABACKUP --defaults-file=$MYSQLTEST_VARDIR/my.cnf --defaults-group-suffix=.2 --backup --target-dir=$targetdir < /dev/null > $backup_log 2>&1 &
+# In the following
+# 1. B waits after G completed and released L: X1's copy covers X1.
+# 2. B gets the lock only after X1 prepared and recorded its GTID, so the
+#    image has X1 prepared together with its GTID.
+--echo # B waits in BLOCK_COMMIT, for X1's copy
+--let $wait_condition= SELECT count(*) = 1 FROM information_schema.processlist WHERE info = "BACKUP STAGE BLOCK_COMMIT" AND state = "Waiting for backup lock"
+--source include/wait_condition.inc
+
+--echo # Release X1. It records its GTID and releases its copy, then B goes on
+SET debug_sync= 'now SIGNAL xap_go';
+--let SEARCH_FILE= $backup_log
+--let SEARCH_PATTERN= completed OK!
+--let SEARCH_WAIT= FOUND
+--source include/search_pattern_in_file.inc
+--let SEARCH_WAIT=
+--remove_file $backup_log
+
+# Nothing commits on the slave until XA COMMIT 'x1'
+--let $donor_gtid= `SELECT @@global.gtid_binlog_pos`
+# LOAD_FILE() needs a file readable by all
+--chmod 0644 $targetdir/xtrabackup_binlog_info
+--let $backup_gtid= `SELECT SUBSTRING_INDEX(TRIM(TRAILING CHAR(10) FROM LOAD_FILE('$targetdir/xtrabackup_binlog_info')), CHAR(9), -1)`
+
+--connection slave
+--source include/sync_with_master_gtid.inc
+SET debug_sync= 'RESET';
+
+--echo # G and X1 were one binlog group on the slave: equal commit ids
+--let $datadir= `SELECT @@datadir`
+--let $out= $MYSQLTEST_VARDIR/tmp/parallel_backup_xa_prepare.out
+--exec $MYSQL_BINLOG $datadir/slave-bin.000001 | sed -n 's/.*GTID 0-1-30[12] cid=\([0-9]*\).*/\1/p' | wc -l > $out
+--let $cid_all= `SELECT TRIM(TRAILING CHAR(10) FROM LOAD_FILE('$out'))`
+--remove_file $out
+--exec $MYSQL_BINLOG $datadir/slave-bin.000001 | sed -n 's/.*GTID 0-1-30[12] cid=\([0-9]*\).*/\1/p' | sort -u | wc -l > $out
+--let $cid_distinct= `SELECT TRIM(TRAILING CHAR(10) FROM LOAD_FILE('$out'))`
+--remove_file $out
+--echo # commit ids of G and X1, all: $cid_all, distinct: $cid_distinct
+
+--echo # Install the backup on the slave, as on a new one
+--source include/stop_slave.inc
+--let $datadir_slave= `SELECT @@datadir`
+--let $rpl_server_number= 2
+--source include/rpl_stop_server.inc
+--disable_result_log
+--exec $XTRABACKUP --prepare --target-dir=$targetdir
+--enable_result_log
+--rmdir $datadir_slave
+--disable_result_log
+--exec $XTRABACKUP --defaults-file=$MYSQLTEST_VARDIR/my.cnf --defaults-group-suffix=.2 --copy-back --datadir=$datadir_slave --target-dir=$targetdir
+--enable_result_log
+--rmdir $targetdir
+--source include/rpl_start_server.inc
+--source include/wait_until_connected_again.inc
+
+--echo # X1 is prepared on the restored slave
+--connection slave
+SET STATEMENT sql_log_bin= 0 FOR
+  CALL mtr.add_suppression("Found 1 prepared XA transactions");
+XA RECOVER;
+
+--echo # It takes the GTID state recorded in the backup, equal to the donor's
+--eval SET GLOBAL gtid_slave_pos= '$backup_gtid'
+--let $recipient_gtid= `SELECT @@global.gtid_slave_pos`
+--echo # donor: $donor_gtid, recipient: $recipient_gtid
+if (`SELECT '$donor_gtid' <> '$recipient_gtid'`)
+{
+  --die The GTID state of the restored backup differs from the donor's
+}
+
+--echo # Replicating from that state, it commits X1
+--connection master
+XA COMMIT 'x1';
+--source include/save_master_gtid.inc
+--connection slave
+--replace_result $MASTER_MYPORT ###
+--eval CHANGE MASTER TO MASTER_USER='root', MASTER_HOST='127.0.0.1', MASTER_PORT=$MASTER_MYPORT, MASTER_CONNECT_RETRY=1, MASTER_USE_GTID=slave_pos
+--source include/start_slave.inc
+--source include/sync_with_master_gtid.inc
+XA RECOVER;
+--let $diff_tables= master:t1,slave:t1
+--source include/diff_tables.inc
+
+--echo # Clean up.
+--source include/stop_slave.inc
+--disable_query_log
+--eval SET STATEMENT sql_log_bin= 0 FOR ALTER TABLE mysql.gtid_slave_pos ENGINE=$old_gtid_engine
+--enable_query_log
+--source include/start_slave.inc
+
+--connection master
+DROP TABLE t1;
+--sync_slave_with_master
+
+--source include/rpl_end.inc

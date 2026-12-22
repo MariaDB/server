@@ -489,11 +489,6 @@ class MYSQL_BIN_LOG: public TC_LOG, private MYSQL_LOG
     bool check_purge;
     /* Flag used to optimise around wait_for_prior_commit. */
     bool queued_by_other;
-    /*
-      The thread released its MDL_BACKUP_COMMIT in queue_for_group_commit()
-      and re-acquires it itself, so the leader must not give it a copy.
-    */
-    bool backup_lock_released;
     ulong binlog_id;
     bool ro_1pc;  // passes the binlog_cache_mngr::ro_1pc value to Gtid ctor
   };
@@ -1299,6 +1294,7 @@ int binlog_commit(THD *thd, bool all, bool is_ro_1pc= false);
 int binlog_rollback(handlerton *hton, THD *thd, bool all);
 int binlog_commit_by_xid(handlerton *hton, XID *xid);
 int binlog_rollback_by_xid(handlerton *hton, XID *xid);
+bool binlog_commits_first(THD *thd);
 bool write_bin_log_start_alter(THD *thd, bool& partial_alter,
                                uint64 start_alter_id, bool log_if_exists);
 

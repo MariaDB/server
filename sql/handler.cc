@@ -1481,6 +1481,14 @@ int ha_prepare(THD *thd)
   Ha_trx_info *ha_info= trans->ha_list;
   DBUG_ENTER("ha_prepare");
 
+  /*
+    A deferred MDL_BACKUP_COMMIT is taken in the binlog group commit, which
+    runs before any engine prepares.
+  */
+  DBUG_ASSERT(thd->backup_commit_lock &&
+              (thd->backup_commit_lock->ticket ||
+               (ha_info && ha_info->ht() == binlog_hton)));
+
   if (ha_info)
   {
     for (; ha_info; ha_info= ha_info->next())
@@ -1505,6 +1513,13 @@ int ha_prepare(THD *thd)
       }
     }
 
+#ifdef ENABLED_DEBUG_SYNC
+    DBUG_EXECUTE_IF("hold_slave_xa_prepare", {
+        if (thd->rgi_slave)
+          debug_sync_set_action(thd, STRING_WITH_LEN(
+                                "now SIGNAL xap_prepared WAIT_FOR xap_go"));
+      });
+#endif
     DEBUG_SYNC(thd, "at_unlog_xa_prepare");
 
     if (tc_log->unlog_xa_prepare(thd, all))

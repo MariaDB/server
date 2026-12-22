@@ -2235,6 +2235,23 @@ static int binlog_prepare(handlerton *hton, THD *thd, bool all)
 }
 
 
+/*
+  True when the binlog runs first among the handlertons of the transaction
+  and has transactional events to write, so the binlog group commit takes
+  place before any engine prepares or commits (with an empty transactional
+  cache binlog_commit() returns without the group commit).
+*/
+bool binlog_commits_first(THD *thd)
+{
+  Ha_trx_info *ha_info= thd->transaction->all.ha_list;
+  binlog_cache_mngr *cache_mngr=
+    (binlog_cache_mngr*) thd_get_ha_data(thd, binlog_hton);
+
+  return ha_info && ha_info->ht() == binlog_hton && cache_mngr &&
+         !cache_mngr->trx_cache.empty();
+}
+
+
 int binlog_commit_by_xid(handlerton *hton, XID *xid)
 {
   int rc= 0;
@@ -8230,7 +8247,6 @@ MYSQL_BIN_LOG::queue_for_group_commit(group_commit_entry *orig_entry)
   */
   wfc= orig_entry->thd->wait_for_commit_ptr;
   orig_entry->queued_by_other= false;
-  orig_entry->backup_lock_released= false;
   if (wfc && wfc->waitee.load(std::memory_order_acquire))
   {
     wait_for_commit *loc_waitee;
@@ -8261,8 +8277,13 @@ MYSQL_BIN_LOG::queue_for_group_commit(group_commit_entry *orig_entry)
       if (thd->backup_commit_lock && thd->backup_commit_lock->ticket &&
           !backup_lock_released)
       {
+        /*
+          A parallel slave worker either defers the lock to the group commit
+          leader, which may give it a copy while it is queued, or takes it
+          after the wait for the prior commit.
+        */
+        DBUG_ASSERT(!thd->rgi_slave || !thd->rgi_slave->is_parallel_exec);
         backup_lock_released= 1;
-        orig_entry->backup_lock_released= true;
         thd->mdl_context.release_lock(thd->backup_commit_lock->ticket);
         thd->backup_commit_lock->ticket= 0;
       }
@@ -8725,8 +8746,7 @@ MYSQL_BIN_LOG::fail_group_commit_entries(group_commit_entry *list,
 /*
   A granted MDL_BACKUP_COMMIT ticket held by a member of the list other than
   skip, or NULL. Such a member is parked until the leader wakes it, so the
-  ticket stays valid while the leader copies it. A member that released its
-  lock in queue_for_group_commit() is not used, it re-acquires the lock itself.
+  ticket stays valid while the leader copies it.
 */
 MDL_ticket *
 MYSQL_BIN_LOG::group_backup_ticket(group_commit_entry *list,
@@ -8735,7 +8755,7 @@ MYSQL_BIN_LOG::group_backup_ticket(group_commit_entry *list,
   for (; list; list= list->next)
   {
     MDL_request *lock= list->thd->backup_commit_lock;
-    if (list != skip && !list->backup_lock_released && lock && lock->ticket)
+    if (list != skip && lock && lock->ticket)
       return lock->ticket;
   }
   return NULL;
@@ -8751,8 +8771,9 @@ MYSQL_BIN_LOG::group_backup_ticket(group_commit_entry *list,
   The leader gets the lock and every such participant gets a copy of it, see
   group_participants_backup_lock().
 
-  A leader that holds the lock already (user threads, XA workers) has
-  nothing to do here. A parallel slave leader without the lock first
+  A leader that holds the lock already (user threads, a serial slave SQL
+  thread, an XA PREPARE worker that prepares before it binlogs) has nothing
+  to do here. A parallel slave leader without the lock first
   tries to take it without waiting, which normally succeeds. When a pending
   or granted BACKUP STAGE BLOCK_COMMIT refuses it, the leader copies the
   ticket of a member that holds the lock: that never waits, while waiting for
@@ -8871,7 +8892,7 @@ MYSQL_BIN_LOG::group_participants_backup_lock(group_commit_entry *queue,
     MDL_request *lock= p->thd->backup_commit_lock;
     int err;
 
-    if (!lock || lock->ticket || p->backup_lock_released)
+    if (!lock || lock->ticket)
       continue;
     DBUG_ASSERT(p->thd->rgi_slave && p->thd->rgi_slave->is_parallel_exec);
     /*
@@ -8984,7 +9005,7 @@ MYSQL_BIN_LOG::trx_group_commit_leader(group_commit_entry *leader)
       group_lock.ticket= NULL;
     }
   }
-    
+
   DBUG_ASSERT(is_open());
   if (likely(is_open()))                       // Should always be true
   {

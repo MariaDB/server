@@ -1,0 +1,93 @@
+include/master-slave.inc
+[connection master]
+connection master;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE = innodb;
+connection slave;
+include/stop_slave.inc
+SET STATEMENT sql_log_bin= 0 FOR ALTER TABLE mysql.gtid_slave_pos ENGINE=InnoDB;
+SET @@global.slave_parallel_threads= 2;
+SET @@global.slave_parallel_mode   = 'conservative';
+# Master: G leads a binlog group, the XA PREPARE of X1 follows it
+connection master;
+connect  con1,127.0.0.1,root,,test,$SERVER_MYPORT_1,;
+connect  con2,127.0.0.1,root,,test,$SERVER_MYPORT_1,;
+connection con2;
+XA START 'x1';
+INSERT INTO t1 VALUES (2);
+XA END 'x1';
+connection con1;
+SET debug_sync='commit_after_release_LOCK_prepare_ordered SIGNAL q1 WAIT_FOR c1';
+INSERT INTO t1 VALUES (1);
+connection master;
+SET debug_sync='now WAIT_FOR q1';
+connection con2;
+SET debug_sync='commit_after_release_LOCK_prepare_ordered SIGNAL q2';
+XA PREPARE 'x1';
+connection master;
+SET debug_sync='now WAIT_FOR q2';
+SET debug_sync='now SIGNAL c1';
+connection con1;
+connection con2;
+connection master;
+SET debug_sync='RESET';
+disconnect con1;
+disconnect con2;
+include/save_master_gtid.inc
+# Slave: a local transaction locks out G
+connect  aux_slave,127.0.0.1,root,,test,$SLAVE_MYPORT,;
+BEGIN;
+INSERT INTO t1 VALUES (1);
+connection slave;
+SET @@global.debug_dbug= "+d,hold_slave_xa_prepare";
+include/start_slave.inc
+# X1 waits for G, holding no MDL_BACKUP_COMMIT: B gets the lock at once
+connect  backup_slave,127.0.0.1,root,,test,$SLAVE_MYPORT,;
+SET lock_wait_timeout= 5;
+BACKUP STAGE START;
+BACKUP STAGE BLOCK_COMMIT;
+BACKUP STAGE END;
+disconnect backup_slave;
+# Release G. It commits, X1 takes the lock and prepares
+connection aux_slave;
+ROLLBACK;
+disconnect aux_slave;
+connection slave;
+SET debug_sync= 'now WAIT_FOR xap_prepared';
+# X1 is prepared, its GTID not recorded yet. B, a backup, starts
+# B waits in BLOCK_COMMIT, for X1's lock
+# Release X1. It records its GTID and releases the lock, then B goes on
+SET debug_sync= 'now SIGNAL xap_go';
+FOUND 1 /completed OK!/ in parallel_backup_xa_prepare_lsu_off.backup.log
+include/sync_with_master_gtid.inc
+SET debug_sync= 'RESET';
+# Install the backup on the slave, as on a new one
+include/stop_slave.inc
+include/rpl_stop_server.inc [server_number=2]
+include/rpl_start_server.inc [server_number=2]
+# X1 is prepared on the restored slave
+connection slave;
+SET STATEMENT sql_log_bin= 0 FOR
+CALL mtr.add_suppression("Found 1 prepared XA transactions");
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+1	2	0	x1
+# Its GTID state equals the donor's and the one in the backup
+# donor: 0-1-3, backup: 0-1-3, recipient: 0-1-3
+# Replicating from that state, it commits X1
+connection master;
+XA COMMIT 'x1';
+include/save_master_gtid.inc
+connection slave;
+CHANGE MASTER TO MASTER_USER='root', MASTER_HOST='127.0.0.1', MASTER_PORT=###, MASTER_CONNECT_RETRY=1, MASTER_USE_GTID=slave_pos;
+include/start_slave.inc
+include/sync_with_master_gtid.inc
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+include/diff_tables.inc [master:t1,slave:t1]
+# Clean up.
+include/stop_slave.inc
+include/start_slave.inc
+connection master;
+DROP TABLE t1;
+connection slave;
+include/rpl_end.inc
