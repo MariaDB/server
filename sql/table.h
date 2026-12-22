@@ -944,6 +944,9 @@ struct TABLE_SHARE
   /* This is set for temporary tables where CREATE was binary logged */
   bool table_creation_was_logged;
   bool non_determinstic_insert;
+  bool non_deterministic_vcol; /* a VIRTUAL column may differ on the slave */
+  bool unsafe_default;         /* a DEFAULT expression may differ on the slave */
+  bool vcol_uses_default;      /* a VIRTUAL column uses DEFAULT(col) */
   bool has_update_default_function;
   bool can_do_row_logging;              /* 1 if table supports RBR */
   bool long_unique_table;

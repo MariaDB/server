@@ -1,0 +1,115 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-10436 non-deterministic vcol does not force rbr
+#
+# More tables without a primary key, where the slave has to find the row
+# by its column values. It must also find the right row.
+#
+#
+# MyISAM
+#
+CREATE TABLE t1 (a INT, b VARCHAR(36) AS (UUID()) VIRTUAL) ENGINE=MyISAM;
+INSERT INTO t1 (a) VALUES (1),(2),(3);
+connection master;
+UPDATE t1 SET a=a+10 WHERE a=1;
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+DROP TABLE t1;
+#
+# TEXT virtual column
+#
+CREATE TABLE t1 (a INT, b TEXT AS (UUID()) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO t1 (a) VALUES (1),(2),(3);
+connection master;
+DELETE FROM t1 WHERE a=2;
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+DROP TABLE t1;
+#
+# Only fixed-length columns
+#
+CREATE TABLE t1 (a INT NOT NULL, b DOUBLE AS (RAND()) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO t1 (a) VALUES (1),(2),(3);
+connection master;
+DELETE FROM t1 WHERE a=2;
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+DROP TABLE t1;
+#
+# Virtual column that is NULL only on the slave
+#
+CREATE TABLE t1 (a INT, b INT AS (a + @v_no_pk) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO t1 (a) VALUES (1),(2),(3);
+SET @v_no_pk= 5;
+FLUSH TABLES t1;
+connection master;
+UPDATE t1 SET a=a+10 WHERE a=1;
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+DROP TABLE t1;
+#
+# Nullable unique key, the row to find has NULL in it
+#
+CREATE TABLE t1 (a INT, b VARCHAR(36) AS (UUID()) VIRTUAL, c INT, UNIQUE(a))
+ENGINE=InnoDB;
+INSERT INTO t1 (a, c) VALUES (1, 1),(NULL, 2),(NULL, 3);
+connection master;
+UPDATE t1 SET c=20 WHERE c=2;
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+DROP TABLE t1;
+#
+# A row that has NULL instead of the value must not match
+#
+CREATE TABLE t1 (a INT, b VARCHAR(36) AS (UUID()) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO t1 (a) VALUES (NULL),(5);
+connection master;
+DELETE FROM t1 WHERE a=5;
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+DROP TABLE t1;
+#
+# The right row must be found: same name, different stored id
+#
+CREATE TABLE people (id INT, name VARCHAR(20),
+b VARCHAR(36) AS (UUID()) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO people (id, name) VALUES (1,'Ana'),(2,'Ana'),(3,'Bob'),(3,'Bob');
+connection master;
+DELETE FROM people WHERE id=2;
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+# Two identical rows, exactly one of them changes
+connection master;
+UPDATE people SET name='Bobby' WHERE id=3 LIMIT 1;
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+connection slave;
+SELECT id, name FROM people ORDER BY id, name;
+id	name
+1	Ana
+3	Bob
+3	Bobby
+connection master;
+DROP TABLE people;
+#
+# Same, the id is a generated UUID() but it is stored
+#
+CREATE TABLE people (id VARCHAR(36) DEFAULT (UUID()), name VARCHAR(20),
+b VARCHAR(36) AS (UUID()) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO people (name) VALUES ('Ana'),('Ana'),('Ana');
+connection master;
+DELETE FROM people ORDER BY id LIMIT 1;
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+DROP TABLE people;
+include/rpl_end.inc

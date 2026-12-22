@@ -8177,11 +8177,15 @@ uint8 Write_rows_log_event::get_trg_event_map()
 /*
   Compares table->record[0] and table->record[1]
 
+  Virtual columns are not compared: they are computed from the other columns,
+  and a non-deterministic one has a different value on the slave.
+
   Returns TRUE if different.
 */
 static bool record_compare(TABLE *table, bool vers_from_plain= false)
 {
   bool result= FALSE;
+  const bool has_vcols= table->s->virtual_fields != 0;
   /**
     Compare full record only if:
     - there are no blob fields (otherwise we would also need 
@@ -8190,9 +8194,11 @@ static bool record_compare(TABLE *table, bool vers_from_plain= false)
       to compare varchar contents as well);
     - there are no null fields, otherwise NULLed fields 
       contents (i.e., the don't care bytes) may show arbitrary 
-      values, depending on how each engine handles internally.
+      values, depending on how each engine handles internally;
+    - there are no virtual columns, which must be skipped.
     */
-  if ((table->s->blob_fields + 
+  if (!has_vcols &&
+      (table->s->blob_fields +
        table->s->varchar_fields + 
        table->s->null_fields) == 0)
   {
@@ -8200,8 +8206,9 @@ static bool record_compare(TABLE *table, bool vers_from_plain= false)
     goto record_compare_exit;
   }
 
-  /* Compare null bits */
-  if (memcmp(table->null_flags,
+  /* Compare null bits. With virtual columns it is done per field below. */
+  if (!has_vcols &&
+      memcmp(table->null_flags,
 	     table->null_flags+table->s->rec_buff_length,
 	     table->s->null_bytes))
   {
@@ -8212,6 +8219,8 @@ static bool record_compare(TABLE *table, bool vers_from_plain= false)
   /* Compare fields */
   for (Field **ptr=table->field ; *ptr ; ptr++)
   {
+    if (!(*ptr)->stored_in_db())
+      continue;
     /*
       If the table is versioned, don't compare using the version if there is a
       primary key. If there isn't a primary key, we need the version to
@@ -8225,6 +8234,13 @@ static bool record_compare(TABLE *table, bool vers_from_plain= false)
         (table->s->primary_key < MAX_KEY ||
          (vers_from_plain && table->vers_start_field() == (*ptr))))
       continue;
+    /* NULL in only one of the two rows (record[0] and record[1]) */
+    if (has_vcols &&
+        (*ptr)->is_null() != (*ptr)->is_null(table->s->rec_buff_length))
+    {
+      result= TRUE;
+      goto record_compare_exit;
+    }
     /**
       We only compare field contents that are not null.
       NULL fields (i.e., their null bits) were compared 
