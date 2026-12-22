@@ -5645,7 +5645,7 @@ void GRANT_NAME::set_user_details(const char *h, const char *d,
     if (lower_case_table_names || is_routine)
       my_casedn_str(files_charset_info, tname);
   }
-  key_length= strlen(d) + strlen(u)+ strlen(t)+3;
+  key_length= strlen(db) + strlen(user) + strlen(tname) + 3;
   hash_key=   (char*) alloc_root(&grant_memroot,key_length);
   strmov(strmov(strmov(hash_key,user)+1,db)+1,tname);
 }
@@ -5833,9 +5833,9 @@ static GRANT_NAME *name_hash_search(HASH *name_hash,
   if (end > hend)
     return 0; // invalid name = not found
 
-  len  = (uint) (end - helping);
   if (name_tolower)
-    my_casedn_str(files_charset_info, tname_ptr);
+    end= tname_ptr + my_casedn_str(files_charset_info, tname_ptr) + 1;
+  len= (uint) (end - helping);
   for (grant_name= (GRANT_NAME*) my_hash_first(name_hash, (uchar*) helping,
                                                len, &state);
        grant_name ;

@@ -843,3 +843,32 @@ drop function f;
 #
 # End of 10.6 tests
 #
+#
+# MDEV-43961 GRANT_NAME::key_length must use case-folded string lengths
+#
+SET NAMES utf8mb4;
+CREATE DATABASE db_mdev43961;
+CREATE PROCEDURE db_mdev43961.`pİ`() SELECT 'ok_mdev43961';
+CREATE USER u_mdev43961@localhost;
+GRANT EXECUTE ON PROCEDURE db_mdev43961.`pİ` TO u_mdev43961@localhost;
+connect  con_mdev43961, localhost, u_mdev43961,,;
+SET NAMES utf8mb4;
+CALL db_mdev43961.`pİ`();
+ok_mdev43961
+ok_mdev43961
+CALL db_mdev43961.pi();
+ok_mdev43961
+ok_mdev43961
+connection default;
+REVOKE EXECUTE ON PROCEDURE db_mdev43961.`pİ` FROM u_mdev43961@localhost;
+connection con_mdev43961;
+CALL db_mdev43961.`pİ`();
+ERROR 42000: execute command denied to user 'u_mdev43961'@'localhost' for routine 'db_mdev43961.pİ'
+disconnect con_mdev43961;
+connection default;
+DROP USER u_mdev43961@localhost;
+DROP DATABASE db_mdev43961;
+SET NAMES default;
+#
+# End of 10.11 tests
+#
