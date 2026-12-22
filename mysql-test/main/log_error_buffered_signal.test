@@ -27,7 +27,8 @@
 use POSIX ();
 my @cmd= (split(' ', $ENV{MYSQLD_BOOTSTRAP_CMD}), "--datadir=$ENV{SBDATA}",
           "--tmpdir=$ENV{MYSQL_TMP_DIR}", "--log-error=$ENV{SBLOG}",
-          "--log-error-file-buffer-size=65536", "--log-warnings=2");
+          "--log-error-file-buffer-size=65536", "--log-warnings=2",
+          "--secure-file-priv=$ENV{MYSQL_TMP_DIR}");
 for my $ignore (0, 1)
 {
   local $SIG{USR1}= $ignore ? 'IGNORE' : 'DEFAULT';
