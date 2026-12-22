@@ -13494,7 +13494,18 @@ int read_keys_and_merge_scans(THD *thd,
   cur_quick= cur_quick_it++;
   bool first_quick= TRUE;
   DBUG_ASSERT(cur_quick != 0);
-  if (!head->key_info[cur_quick->index].is_hlindex())
+  bool keyread= !head->key_info[cur_quick->index].is_hlindex();
+  {
+    /*
+      Keyread stays on for all scans. A spatial key holds the MBR, not the
+      column value, it cannot be copied into the record.
+    */
+    List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
+    while (QUICK_MERGEABLE_SELECT *quick= it++)
+      if (head->key_info[quick->index].algorithm == HA_KEY_ALG_RTREE)
+        keyread= false;
+  }
+  if (keyread)
     head->file->ha_start_keyread(cur_quick->index);
 
   {
