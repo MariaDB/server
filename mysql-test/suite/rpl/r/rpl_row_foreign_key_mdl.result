@@ -39,6 +39,8 @@ SET DEBUG_SYNC= 'RESET';
 set debug_sync='now SIGNAL continue_rows_ev';
 SET @@GLOBAL.debug_dbug = @saved_dbug;
 SET @@GLOBAL.slave_exec_mode = @saved_exec_mode;
+connection master;
+connection slave;
 #
 # slave_exec_mode = STRICT
 connection slave;
@@ -60,6 +62,8 @@ SET DEBUG_SYNC= 'RESET';
 set debug_sync='now SIGNAL continue_rows_ev';
 SET @@GLOBAL.debug_dbug = @saved_dbug;
 SET @@GLOBAL.slave_exec_mode = @saved_exec_mode;
+connection master;
+connection slave;
 connection master;
 DROP TABLE t2;
 DROP TABLE t1;
