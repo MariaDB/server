@@ -293,10 +293,12 @@ SELECT RAISE_ERROR(1264, VEC_FromText('[1,2]'));
 --echo #
 
 --disable_view_protocol
+--disable_cursor_protocol
 --enable_metadata
 SELECT RAISE_ERROR(1264, 'x') FROM t1 WHERE 0;
 SELECT NULL FROM t1 WHERE 0;
 --disable_metadata
+--enable_cursor_protocol
 --enable_view_protocol
 CREATE TABLE t4 AS SELECT RAISE_ERROR(1264, 'x') AS c FROM t1 WHERE 0;
 SHOW CREATE TABLE t4;
