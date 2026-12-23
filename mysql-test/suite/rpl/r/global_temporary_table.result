@@ -1040,14 +1040,14 @@ drop table t0;
 # A GTT can't have a VECTOR index, as its instances are temporary
 # tables
 create global temporary table t (v vector(3) not null, vector index(v));
-ERROR HY000: Cannot create VECTOR index on temporary MyISAM table
+ERROR HY000: Cannot create mhnsw index on temporary MyISAM table
 create table t0 (v vector(3) not null, vector index(v));
 create global temporary table t like t0;
-ERROR HY000: Cannot create VECTOR index on temporary MyISAM table
+ERROR HY000: Cannot create mhnsw index on temporary MyISAM table
 drop table t0;
 create global temporary table t (v vector(3) not null);
 alter table t add vector index(v);
-ERROR HY000: Cannot create VECTOR index on temporary MyISAM table
+ERROR HY000: Cannot create mhnsw index on temporary MyISAM table
 drop table t;
 create table t0 (x int primary key, y int) engine=innodb;
 create table t1 (x int primary key references t0(x)) engine=innodb;
@@ -1058,14 +1058,13 @@ drop table t0;
 # MDEV-37667 SIGSEGV on ALTER on locked GTT in low memory env
 set @save_max_session_mem_used= @@max_session_mem_used;
 create global temporary table t (t text);
-set @memory=SUBSTRING_INDEX('Memory_used	64864', '	', -1);
-memory: 64864
-set max_session_mem_used= 64864+1024;
+set @memory=SUBSTRING_INDEX('$memory', '	', -1);
+set max_session_mem_used= $memory+1024;
 insert t values (0);
-ERROR HY000: The MariaDB server is running with the --max-session-mem-used=65888 option so it cannot execute this statement
+ERROR HY000: The MariaDB server is running with the --max-session-mem-used=# option so it cannot execute this statement
 set max_session_mem_used= @save_max_session_mem_used;
 lock table t write;
-set max_session_mem_used= 64864+1024;
+set max_session_mem_used= $memory+1024;
 alter table t add z int;
 ERROR HY000: Table 't' was not locked with LOCK TABLES
 set max_session_mem_used= @save_max_session_mem_used;
@@ -1079,9 +1078,8 @@ create global temporary table t (a1 int) engine=aria;
 lock tables t write;
 select * from t;
 a1
-set @memory=SUBSTRING_INDEX('Memory_used	106080', '	', -1);
-memory: 106080
-set max_session_mem_used= 106080+1024;
+set @memory=SUBSTRING_INDEX('$memory', '	', -1);
+set max_session_mem_used= $memory+1024;
 truncate t;
 set max_session_mem_used= @save_max_session_mem_used;
 unlock tables;

@@ -907,15 +907,15 @@ set @save_max_session_mem_used= @@max_session_mem_used;
 create global temporary table t (t text);
 
 let $memory=`show status like "Memory_used"`;
-eval set @memory=SUBSTRING_INDEX('$memory', '	', -1);
+evalp set @memory=SUBSTRING_INDEX('$memory', '	', -1);
 let $memory=`select @memory`;
---echo memory: $memory
-eval set max_session_mem_used= $memory+1024;
+evalp set max_session_mem_used= $memory+1024;
+--replace_regex /mem-used=[0-9]+/mem-used=#/
 --error ER_OPTION_PREVENTS_STATEMENT
 insert t values (0);
 set max_session_mem_used= @save_max_session_mem_used;
 lock table t write;
-eval set max_session_mem_used= $memory+1024;
+evalp set max_session_mem_used= $memory+1024;
 --error ER_TABLE_NOT_LOCKED
 alter table t add z int;
 set max_session_mem_used= @save_max_session_mem_used;
@@ -931,10 +931,9 @@ create global temporary table t (a1 int) engine=aria;
 lock tables t write;
 select * from t;
 let $memory=`show status like "Memory_used"`;
-eval set @memory=SUBSTRING_INDEX('$memory', '	', -1);
+evalp set @memory=SUBSTRING_INDEX('$memory', '	', -1);
 let $memory=`select @memory`;
---echo memory: $memory
-eval set max_session_mem_used= $memory+1024;
+evalp set max_session_mem_used= $memory+1024;
 truncate t;
 set max_session_mem_used= @save_max_session_mem_used;
 unlock tables;
