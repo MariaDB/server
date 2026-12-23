@@ -2171,13 +2171,8 @@ enum_nested_loop_state JOIN_CACHE::join_records(bool skip_last)
 
   if (!join_tab->first_unmatched)
   {
-    bool pfs_batch_update= join_tab->pfs_batch_update(join);
-    if (pfs_batch_update)
-      join_tab->table->file->start_psi_batch_mode();
     /* Find all records from join_tab that match records from join buffer */
     rc= join_matching_records(skip_last);   
-    if (pfs_batch_update)
-      join_tab->table->file->end_psi_batch_mode();
     if (rc != NESTED_LOOP_OK && rc != NESTED_LOOP_NO_MORE_ROWS)
       goto finish;
     if (outer_join_first_inner)
@@ -2319,6 +2314,7 @@ enum_nested_loop_state JOIN_CACHE::join_matching_records(bool skip_last)
 {
   int error;
   enum_nested_loop_state rc= NESTED_LOOP_OK;
+  bool pfs_batch_update= false;
   join_tab->table->null_row= 0;
   bool check_only_first_match= join_tab->check_only_first_match();
   DBUG_ENTER("JOIN_CACHE::join_matching_records");
@@ -2346,11 +2342,21 @@ enum_nested_loop_state JOIN_CACHE::join_matching_records(bool skip_last)
   if ((rc= join_tab_execution_startup(join_tab)) < 0)
     goto finish2;
 
+  if (!join_tab->preread_init_done && join_tab->preread_init())
+  {
+    rc= NESTED_LOOP_ERROR;
+    goto finish2;
+  }
+
   if (join_tab->build_range_rowid_filter_if_needed())
   {
     rc= NESTED_LOOP_ERROR;
     goto finish2;
   }
+
+  pfs_batch_update= join_tab->pfs_batch_update(join);
+  if (pfs_batch_update)
+    join_tab->table->file->start_psi_batch_mode();
 
   /* Prepare to retrieve all records of the joined table */
   if (unlikely((error= join_tab_scan->open())))
@@ -2432,6 +2438,8 @@ enum_nested_loop_state JOIN_CACHE::join_matching_records(bool skip_last)
   }
 
 finish: 
+  if (pfs_batch_update)
+    join_tab->table->file->end_psi_batch_mode();
   if (error)                 
     rc= error < 0 ? NESTED_LOOP_NO_MORE_ROWS: NESTED_LOOP_ERROR;
 finish2:    
