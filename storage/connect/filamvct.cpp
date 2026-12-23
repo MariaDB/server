@@ -6,6 +6,7 @@
 /* COPYRIGHT:                                                          */
 /* ----------                                                          */
 /*  (C) Copyright to the author Olivier BERTRAND          2005-2020    */
+/*  Copyright (c) 2013, 2026, MariaDB plc.                             */
 /*                                                                     */
 /* WHAT THIS PROGRAM DOES:                                             */
 /* -----------------------                                             */
@@ -133,6 +134,20 @@ VCTFAM::VCTFAM(PVCTFAM txfp) : FIXFAM(txfp)
   } // end of VCTFAM copy constructor
 
 /***********************************************************************/
+/*  Make the name of a column file (n is 1 based) from a pattern made  */
+/*  by MakeFnPattern. The size of filename must be _MAX_PATH.          */
+/***********************************************************************/
+void VCTFAM::MakeColumnFn(char *filename, PCSZ pattern, int n)
+  {
+  int width = 1;
+
+  for (int m = Ncol; m /= 10; width++) ;
+
+  snprintf(filename, _MAX_PATH, "%s%0*d%s", pattern, width, n,
+           pattern + strlen(pattern) + 1);
+  } // end of MakeColumnFn
+
+/***********************************************************************/
 /*  VCT GetFileLength: returns file size in number of bytes.           */
 /*  This function is here to be accessible by VECFAM and VMPFAM.       */
 /***********************************************************************/
@@ -147,14 +162,14 @@ int VCTFAM::GetFileLength(PGLOBAL g)
     //  Initialize the array of file structures
     if (!Colfn) {
       // Prepare the column file name pattern and set Ncol
-      Colfn = (char*)PlugSubAlloc(g, NULL, _MAX_PATH);
+      Colfn = (char*)PlugSubAlloc(g, NULL, _MAX_PATH + 1);
       Ncol = ((PVCTDEF)Tdbp->GetDef())->MakeFnPattern(Colfn);
       } // endif Colfn
 
     To_File = filename;
 
     for (i = 0; i < Ncol; i++) {
-      snprintf(filename, _MAX_PATH, Colfn, i+1);
+      MakeColumnFn(filename, Colfn, i+1);
       len += TXTFAM::GetFileLength(g);
       } // endfor i
 
@@ -321,13 +336,13 @@ int VCTFAM::Cardinality(PGLOBAL g)
 
       if (!Colfn) {
         // Prepare the column file name pattern
-        Colfn = (char*)PlugSubAlloc(g, NULL, _MAX_PATH);
+        Colfn = (char*)PlugSubAlloc(g, NULL, _MAX_PATH + 1);
         Ncol = ((VCTDEF*)Tdbp->GetDef())->MakeFnPattern(Colfn);
         } // endif Colfn
 
       // Use the first column file to calculate the cardinality
       clen = cdp->GetClen();
-      snprintf(filename, _MAX_PATH, Colfn, 1);
+      MakeColumnFn(filename, Colfn, 1);
       To_File = filename;
       len = TXTFAM::GetFileLength(g);
       To_File = savfn;
@@ -1945,7 +1960,7 @@ bool VECFAM::OpenTableFile(PGLOBAL g)
   /*********************************************************************/
   if (!Colfn) {
     // Prepare the column file name pattern and set Ncol
-    Colfn = (char*)PlugSubAlloc(g, NULL, _MAX_PATH);
+    Colfn = (char*)PlugSubAlloc(g, NULL, _MAX_PATH + 1);
     Ncol = ((VCTDEF*)Tdbp->GetDef())->MakeFnPattern(Colfn);
     } // endif Colfn
 
@@ -2013,7 +2028,7 @@ bool VECFAM::OpenColumnFile(PGLOBAL g, PCSZ opmode, int i)
   char    filename[_MAX_PATH];
   PDBUSER dup = PlgGetUser(g);
 
-  snprintf(filename, _MAX_PATH, Colfn, i+1);
+  MakeColumnFn(filename, Colfn, i+1);
 
   if (!(Streams[i] = PlugOpenFile(g, filename, opmode))) {
     if (trace(1))
@@ -2082,11 +2097,11 @@ bool VECFAM::AllocateBuffer(PGLOBAL g)
     if (UseTemp || mode == MODE_DELETE) {
       // Allocate all that is needed to move lines and make Temp
       if (UseTemp) {
-        Tempat = (char*)PlugSubAlloc(g, NULL, _MAX_PATH);
-        safe_strcpy(Tempat, _MAX_PATH, Colfn);
-        PlugSetPath(Tempat, Tempat, Tdbp->GetPath());
-        PlugRemoveType(Tempat, Tempat);
-        safe_strcat(Tempat, _MAX_PATH, ".t");
+        size_t len = strlen(Colfn) + 1;
+
+        Tempat = (char*)PlugSubAlloc(g, NULL, len + sizeof(".t"));
+        memcpy(Tempat, Colfn, len);
+        strcpy(Tempat + len, ".t");
         T_Fbs = (PFBLOCK *)PlugSubAlloc(g, NULL, Ncol * sizeof(PFBLOCK));
         } // endif UseTemp
 
@@ -2279,7 +2294,7 @@ int VECFAM::DeleteRecords(PGLOBAL g, int irc)
       int  h;                            // File handle, return code
 
       for (int i = 0; i < Ncol; i++) {
-        snprintf(filename, _MAX_PATH, Colfn, i + 1);
+        MakeColumnFn(filename, Colfn, i + 1);
         /*rc =*/ PlugCloseFile(g, To_Fbs[i]);
 
         if ((h= global_open(g, MSGID_OPEN_STRERROR, filename, O_WRONLY)) <= 0)
@@ -2339,7 +2354,7 @@ bool VECFAM::OpenTempFile(PGLOBAL g)
       /*****************************************************************/
       /*  Open the temporary file, Spos is at the beginning of file.   */
       /*****************************************************************/
-      snprintf(tempname, _MAX_PATH, Tempat, i+1);
+      MakeColumnFn(tempname, Tempat, i+1);
 
       if (!(T_Streams[i] = PlugOpenFile(g, tempname, "wb"))) {
         if (trace(1))
@@ -2458,7 +2473,7 @@ int VECFAM::RenameTempFile(PGLOBAL g)
     tempname = (char*)T_Fbs[i]->Fname;
 
     if (!Abort) {
-      snprintf(filename, _MAX_PATH, Colfn, i+1);
+      MakeColumnFn(filename, Colfn, i+1);
       PlugSetPath(filename, filename, Tdbp->GetPath());
       PlugRemoveType(filetemp, filename);
       safe_strcat(filetemp, sizeof(filetemp), ".ttt");
@@ -2586,7 +2601,7 @@ bool VECFAM::ReadBlock(PGLOBAL g, PVCTCOL colp)
   if (n != (size_t)Nrec && (CurBlk+1 != Block || n != (size_t)Last)) {
     char fn[_MAX_PATH];
 
-    snprintf(fn, _MAX_PATH, Colfn, colp->Index);
+    MakeColumnFn(fn, Colfn, colp->Index);
 #if defined(_WIN32)
     if (feof(Streams[i]))
 #else   // !_WIN32
@@ -2646,7 +2661,7 @@ bool VECFAM::WriteBlock(PGLOBAL g, PVCTCOL colp)
                             (size_t)colp->Clen, n, T_Streams[i])) {
     char fn[_MAX_PATH];
 
-    snprintf(fn, _MAX_PATH, (UseTemp) ? Tempat : Colfn, colp->Index);
+    MakeColumnFn(fn, (UseTemp) ? Tempat : Colfn, colp->Index);
     snprintf(g->Message, sizeof(g->Message), MSG(WRITE_STRERROR), fn, strerror(errno));
 
     if (trace(1))
@@ -2708,7 +2723,7 @@ bool VMPFAM::OpenTableFile(PGLOBAL g)
   /*********************************************************************/
   if (!Colfn) {
     // Prepare the column file name pattern
-    Colfn = (char*)PlugSubAlloc(g, NULL, _MAX_PATH);
+    Colfn = (char*)PlugSubAlloc(g, NULL, _MAX_PATH + 1);
     Ncol = ((VCTDEF*)Tdbp->GetDef())->MakeFnPattern(Colfn);
     } // endif Colfn
 
@@ -2780,7 +2795,7 @@ bool VMPFAM::MapColumnFile(PGLOBAL g, MODE mode, int i)
   PFBLOCK fp;
   PDBUSER dup = PlgGetUser(g);
 
-  snprintf(filename, _MAX_PATH, Colfn, i+1);
+  MakeColumnFn(filename, Colfn, i+1);
 
   /*********************************************************************/
   /*  The whole file will be mapped so we can use it as                */
