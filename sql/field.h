@@ -1479,7 +1479,8 @@ public:
   virtual bool load_data_set_null(THD *thd);
   // Reset when a LOAD DATA file ended unexpectedly
   virtual bool load_data_set_no_data(THD *thd, bool fixed_format);
-  void load_data_set_value(const char *pos, uint length, CHARSET_INFO *cs);
+  virtual void load_data_set_value(const char *pos, uint length,
+                                   CHARSET_INFO *cs);
 
   /* @return true if this field is NULL-able (even if temporarily) */
   inline bool real_maybe_null() const { return null_ptr != 0; }
