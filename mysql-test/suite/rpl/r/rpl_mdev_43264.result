@@ -1,0 +1,11 @@
+include/master-slave.inc
+[connection master]
+connection master;
+connect  c1,localhost,u1,,db1;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+connection master;
+disconnect c1;
+connection slave;
+# db2.t2 is present on the slave
+connection master;
+include/rpl_end.inc

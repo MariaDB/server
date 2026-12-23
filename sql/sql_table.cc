@@ -2116,9 +2116,13 @@ bool log_drop_table(THD *thd, const LEX_CSTRING *db_name,
       in the binary log. We log this for non temporary tables, as the slave
       may use a filter to ignore queries for a specific database.
     */
+    /* The query is in system_charset_info, let the event say so. */
+    CHARSET_INFO *cs_save= thd->variables.character_set_client;
+    thd->variables.character_set_client= system_charset_info;
     error= thd->binlog_query(THD::STMT_QUERY_TYPE,
                              query.ptr(), query.length(),
                              FALSE, FALSE, temporary_table, 0) > 0;
+    thd->variables.character_set_client= cs_save;
   }
   if (!temporary_table)
   {
