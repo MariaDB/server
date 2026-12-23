@@ -39,6 +39,10 @@ a. With a binlog, the position is fixed when the commit is put into the binlog g
 b. Without a binlog, the position is fixed when the commit reaches the engine's ordered commit step
    (wsrep_commit_ordered), and the next commit MUST be allowed to go without waiting for the first
    one to finish.
+c. The leave of the provider (commit_order_leave) MUST NOT remove the ticket of a commit and MUST
+   NOT let the later commits go on. The ticket is marked as ordered at the point named in a or b,
+   and it is removed after the commit has finished. A path that does not commit (an isolated
+   statement, a rollback, a fragment) removes its ticket itself (FR-15).
 
 FR-5: Isolated statement (DDL).
 a. The statement of an isolated write set (a ticket of kind ISOLATED) MUST NOT start until every
@@ -152,6 +156,9 @@ a. The server MUST offer the commit order service to the library at start
    library), the server MUST start with the existing commit order and MUST log a notice.
 b. The connect of the library (galera_connect) MUST fall back to the internal commit monitor when
    the service is not available (CommitOrderService::get() is NULL).
+c. The server MUST have a read-only startup variable wsrep_commit_order_service (default ON). With
+   OFF the server MUST NOT offer the commit order service, so the library commit monitor orders
+   the commits as for an older library, and MUST log a notice.
 
 FR-19: Library commit monitor.
 a. For a server that does not provide the commit order service, the commit monitor of the library,
@@ -159,6 +166,10 @@ a. For a server that does not provide the commit order service, the commit monit
    replicator.commit_order MUST keep working as they do today.
 b. When the server provides the commit order service, the library MUST NOT order commits in its
    commit monitor (CommitOrder::BYPASS).
+c. The statistics commit_oooe, commit_oool and commit_window and the parameter
+   replicator.commit_order describe the commit monitor of the library. They are meaningful only
+   while the library orders the commits (no commit order service). With the service the monitor is
+   bypassed and they are not maintained.
 
 FR-20: Registration in seqno order.
 a. A ticket MUST be registered with a seqno higher than the highest registered one (seqno >
@@ -173,6 +184,18 @@ b. At disconnect no ticket MUST be registered (ticket_head is empty).
 c. A ticket still registered when its session (~THD) is destroyed MUST be removed by the server. A
    ticket that the library still holds when it destroys its write set handle MUST be released by
    the library through the service (release_ticket).
+
+FR-22: Removed (moved to FR-4c and NFR-7, the rest is covered by FR-20 and FR-23).
+
+FR-23: Craft provider.
+a. Craft MUST register a ticket for every certified write set and for every view that has a seqno.
+   A view without a seqno and a write set that fails certification take no seqno and get no ticket.
+b. Craft MUST wait for the earlier commits through the manager and show the stage in the process
+   list like the library.
+c. Every craft path that does not run the normal commit hooks (FR-21) MUST remove its ticket
+   itself, at the point named in section 6.9 of the HLA.
+d. Craft MUST NOT report the committed position itself. The position comes from the ticket list.
+e. Craft has no mode choice. It ignores wsrep_commit_order_service.
 
 Non-functional requirements
 ---------------------------
@@ -191,6 +214,10 @@ Non-functional requirements
 - NFR-5: No new lock that reduces performance. No new lock or mutex MUST be introduced in the commit
   path that reduces performance.
 - NFR-6: Performance Throughput, with or without a binlog, SHOULD NOT regress.
+- NFR-7: Provider consistency. Every provider that uses the commit order service (the Galera
+  library and craft) MUST give the same result for the same workload: the same ticket states, the
+  same waits, the same committed position and the same observability (status variables and tickets
+  table).
 
 Non-requirements
 ----------------

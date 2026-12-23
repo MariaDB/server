@@ -325,6 +325,14 @@ is removed as in a normal commit. This is why the wait leaves the ticket unbound
  T10 WAITING --(abort)--> wait fails, ticket T10 stays in the list
    replay:  WAITING (same ticket) -> BOUND -> ORDERED -> REMOVED
 
+Deadlock detection. A wait for the earlier commits is not visible to the InnoDB or MDL deadlock
+detectors. A cycle needs a commit that waits for a later one. This cannot happen: a commit waits
+only for earlier tickets and a ticket is ordered only after all earlier ones are ordered. The
+cycle that can happen is an applier of an earlier write set waiting for a lock of a later
+transaction that waits for its turn. The applier aborts that transaction (Path D) and it is
+replayed. An ordered commit is not aborted and does not need to be, because nothing earlier waits
+for it.
+
 Path E: node failure
 
 What "node failure" means here. The library decides this node can no longer be trusted to commit in
@@ -358,6 +366,10 @@ and the next connection starts clean.
 What is not interrupted. A commit that is already ordered is not aborted: it finishes, or ends
 together with the node. Only waits are interrupted.
 
+KILL of a waiting commit. A KILL of a thread that waits for the earlier commits does not interrupt
+the wait. The commit finishes in its turn and the thread then sees the kill. Stopping the wait
+would leave a ticket that the later commits cannot pass.
+
 Why a normal shutdown does not do this. On a normal shutdown the commits ahead of the waiters do
 finish, so the waits end on their own. Failing them would turn a clean shutdown into errors. The
 interrupt is used only on the paths that already end in a failure.
@@ -376,8 +388,8 @@ Purpose. Library and server are two programs that must agree on a small set of c
 must not know which provider it talks to.
 
  Galera library --(service v1 callbacks)--> Commit_order_manager --(adapter)--> wsrep hooks
-                                                   ^
-                                    binlog group commit, engine commit stage
+ craft provider --(the same manager calls, in process)--^                ^
+                                                       binlog group commit, engine commit stage
 
 Service (callbacks the library gets; the header is identical in both repositories):
 
@@ -406,8 +418,7 @@ Service (callbacks the library gets; the header is identical in both repositorie
 +--------------------------------------+-------------------+---------------------------------------+
 
 Adapter (Commit_order_provider, one implementation): applies(thd, all) (is this commit ordered by
-the provider), leave(thd, all) (the provider's own release step, non-zero on failure),
-registers_tickets() (does the provider register, or the server).
+the provider), leave(thd, all) (the provider's own release step, non-zero on failure).
 
 Manager API by job: register (register_ticket, register_provider_ticket, bind_ticket, claim_ticket);
 wait (wait_ordered, wait_committed); release (release, mark_ordered, release_after_commit,
@@ -517,6 +528,26 @@ Rules (requirement: FR-20):
 - A queued aborted fragment gets a SKIPPED entry, not a ticket: it is never applied, so no thread
   would wait for it or remove it.
 - All kinds register together. Registering only some early would put the chain out of seqno order.
+
+Where craft registers (it runs on the one IO thread, in log order; requirement: FR-23):
+
++--------------------------------+--------------------------------+--------------------------------+
+| Case                           | Registered in                  | Kind                           |
++================================+================================+================================+
+| Local write set that certifies | the local branch of the        | COMMIT, ISOLATED, NBO          |
+|                                | delivery of write sets         |                                |
++--------------------------------+--------------------------------+--------------------------------+
+| Remote write set               | queue_write_set_for_applying   | COMMIT, ISOLATED, NBO          |
++--------------------------------+--------------------------------+--------------------------------+
+| View with a seqno              | handle_view                    | VIEW                           |
++--------------------------------+--------------------------------+--------------------------------+
+| View without a seqno           | handle_view                    | no ticket (it takes no seqno)  |
++--------------------------------+--------------------------------+--------------------------------+
+| Write set that fails           | the certification result       | no ticket (it takes no seqno)  |
+| certification                  |                                |                                |
++--------------------------------+--------------------------------+--------------------------------+
+
+The stream of seqnos that craft delivers has no gap, so FR-20 holds without a SKIPPED entry.
 
 6.4 Waiting and binding
 -----------------------
@@ -676,12 +707,20 @@ commit can simply never end. All three must wake the waiters, and the last one m
   the escalation happen once per connection.
 - The library calls interrupt_all through its function interrupt_commit_order() wherever it marks
   the node corrupt (mark_corrupt_and_close). A normal shutdown does not.
+- The idle time of the head of the list restarts when its predecessor leaves. Otherwise a ticket
+  queued behind a long isolated statement would be reported and escalated as soon as it becomes the
+  head.
+- Known limitation, Raft provider. It registers no stuck handler, so the escalation uses the
+  fallback: interrupt_all(1) and unireg_abort(1) on the waiting session thread. In a debug build
+  that thread still holds its transaction and hits an InnoDB assertion (trx_t::free, tables in
+  use). Not handled yet. Planned: a stuck handler for the Raft provider, or aborting from a thread
+  that holds no transaction. A release build was not checked.
 
 6.9 Paths that do not run the normal commit hooks
 -------------------------------------------------
 
 Purpose. A normal commit removes its ticket in the last of three hooks (wsrep_after_commit, which
-calls unregister_ticket). Three kinds of write sets have a ticket but do not go through those hooks,
+calls unregister_ticket). Several kinds of write sets have a ticket but do not go through those hooks,
 so each removes its ticket itself. Otherwise the ticket stays registered and every later commit
 waits behind it.
 
@@ -701,11 +740,20 @@ c. An ordered write set that is rolled back (set_position). A transaction that w
 then rolled back still has a place in the order. The server waits until everything before it has
 finished, writes the checkpoint and removes the ticket.
 
+d. A craft remote isolated statement or non-blocking operation. The applier runs the wsrep-lib
+commit order steps by hand, so it removes its ticket itself after the leave step.
+
+e. A craft view. The view waits for the earlier commits, reports itself finished, then removes its
+VIEW ticket. A view event that is dropped without being applied removes it when it is destroyed.
+
+f. A craft fragment committed by the storage thread. The storage thread removes the ticket at the
+end of the storage commit.
+
 As a safety net, a ticket that is still registered when its session (~THD) is destroyed is
 removed by the server. The library does the same for its own write set handle: when it destroys a
 handle whose ticket was never released, it calls release_ticket through the service.
 
-The requirements for these paths are FR-15 and FR-21.
+The requirements for these paths are FR-15, FR-21 and FR-23.
 
 6.10 Locks and threads
 ----------------------
@@ -724,6 +772,67 @@ matters.
 - Threads that register, wait or release: client threads, applier threads, the IST receiver and the
   replayer. No thread is added.
 
+6.11 The provider contract
+--------------------------
+
+Purpose. The manager serves more than one provider. This section says what every provider does and
+what the server does, so that the Galera library and the craft provider behave the same
+(requirements: NFR-7, FR-4c).
+
+Two moments of a commit, both set by the server:
+
+ REGISTERED --wait--> WAITING --bind--> BOUND --release--> ORDERED --after commit--> FINISHED
+                                        (place in the queue)              (ticket removed)
+
+- ORDERED: the commit has its place in the group commit queue, or in the ordered engine step
+  without a binlog. The next commit may go ahead.
+- FINISHED: the commit has finished. The ticket leaves the list and the position moves up.
+
+What a provider does:
+1. Register one ticket for every seqno it delivers, in seqno order, with a kind (COMMIT, DUMMY,
+   ISOLATED, NBO, VIEW). A seqno that is never applied is registered as SKIPPED.
+2. Bind the ticket to the thread that runs it.
+3. Wait through the manager at its commit order enter point.
+4. At its leave point do only its own work (for craft, report an apply error). It must not remove
+   the ticket or wake the later commits.
+5. Remove a ticket that never commits (DUMMY, ISOLATED, NBO, VIEW) with release_ticket.
+6. Abort a waiter and fail the node with abort_waiter and interrupt_all.
+
+What the server does: sets ORDERED at the release point and FINISHED after the commit, derives the
+committed position from the list, and shows the waits and the tickets (section 8).
+
+Modes.
+- Provider mode: the provider registers the tickets and gives the seqno. The Galera library with the
+  service and the craft provider use it. There is one implementation.
+- Legacy mode: the server registers a ticket without a seqno when the commit starts. It is used
+  for a library that does not offer the service, or with wsrep_commit_order_service=OFF, and the
+  library's commit monitor orders the commits. There is no position from the list and no tickets
+  table in this mode.
+The craft provider is part of the server and has no library to fall back to. It has no mode choice
+and ignores wsrep_commit_order_service.
+
+How each provider meets the contract:
+
++---------------------+------------------------------------+------------------------------------+
+| Duty                | Galera library                     | Craft provider                     |
++=====================+====================================+====================================+
+| Register            | finish_cert, IST, views, in seqno  | the IO thread, when it delivers a  |
+|                     | order (section 6.3)                | write set or a view with a seqno,  |
+|                     |                                    | in log order                       |
++---------------------+------------------------------------+------------------------------------+
+| Bind                | the committing thread calls bind   | the local thread at registration;  |
+|                     |                                    | the applier when it applies        |
++---------------------+------------------------------------+------------------------------------+
+| Wait                | wait, then the group commit        | commit_order_enter and TOI enter,  |
+|                     |                                    | then the group commit              |
++---------------------+------------------------------------+------------------------------------+
+| Leave hook          | nothing for the order              | reports an apply error             |
++---------------------+------------------------------------+------------------------------------+
+| Never commits       | release_ticket                     | release_ticket (section 6.9)       |
++---------------------+------------------------------------+------------------------------------+
+| Abort, failure      | abort_waiter, interrupt_all        | the same two calls                 |
++---------------------+------------------------------------+------------------------------------+
+
 7. USER INTERFACE
 =================
 
@@ -734,14 +843,28 @@ matters.
   10). A blocked commit is reported after this many seconds and again every this many seconds. 0
   turns the blocked commit report off.
 - With both set to 0 the commit order is neither limited nor reported.
+- New read-only global variable wsrep_commit_order_service (default ON). OFF does not offer the
+  commit order service, so the library commit monitor orders the commits (FR-18c). It exists so
+  that both ordering modes can be tested with the same server and library.
 - The idle transaction timeouts and max_statement_time are not used: they
   measure client idleness and statement run time, not whether the commit that is waited for is
   stuck.
-- commit_oooe, commit_oool, commit_window and replicator.commit_order are unchanged. With the commit
-  order service the library bypasses its commit monitor.
+- commit_oooe, commit_oool, commit_window and replicator.commit_order are unchanged and describe
+  the commit monitor of the library. They are meaningful only while the library orders the commits
+  (no commit order service, or wsrep_commit_order_service=OFF). With the service the library
+  bypasses the monitor (CommitOrder::BYPASS), its position does not move and these values are not
+  maintained. The ordering state is then in the wsrep_commit_order_* status variables and the
+  tickets table (section 8).
 
 8. OBSERVABILITY
 ================
 
-- The blocker report (info or warning) names seqno, kind, state, owner thread and age; a waiting
-  applier shows "Waiting for the earlier commits to finish" in the process list.
+- The blocker report (info or warning) names seqno, kind, state, owner thread and age.
+- Every thread that waits for the earlier commits shows the stage "Waiting for the earlier commits
+  to finish" in the process list. The stage is registered in the Performance Schema.
+- Status variables: wsrep_commit_order_waiters (threads waiting), wsrep_commit_order_longest_wait
+  (seconds), wsrep_commit_order_position (committed position), wsrep_commit_order_reports (blocker
+  reports so far), wsrep_commit_order_escalations (stuck escalations so far).
+- Table INFORMATION_SCHEMA.WSREP_COMMIT_ORDER_TICKETS (plugin wsrep_info) lists the registered
+  tickets: seqno, kind, state (REGISTERED, WAITING, BOUND, ORDERED), owner thread id and age.
+  It needs the SUPER privilege.
