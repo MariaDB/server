@@ -1014,6 +1014,7 @@ void log_t::set_archive(my_bool archive, THD *thd) noexcept
     const char *new_name= arch_name.c_str();
     if (!archive)
     {
+      ut_ad(wait_lsn - checkpoint < max_checkpoint_age);
       std::swap(old_name, new_name);
       std::string spare{get_archive_path(first_lsn + capacity())};
       if (!get_sequence_bit(checkpoint))
@@ -1065,7 +1066,6 @@ void log_t::set_archive(my_bool archive, THD *thd) noexcept
       ut_ad(wait_lsn == get_lsn());
       /* apply similar logic as log_close() */
       const lsn_t checkpoint_age{wait_lsn - checkpoint};
-      ut_ad(checkpoint_age < max_checkpoint_age);
       if (checkpoint_age < max_modified_age_async)
         wait_lsn= 0;
       else
