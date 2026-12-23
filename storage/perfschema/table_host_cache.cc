@@ -80,7 +80,7 @@ table_host_cache::m_share=
                       "LAST_SEEN TIMESTAMP(0) NOT NULL default 0 comment 'Timestamp of the most recent connection attempt by the IP.',"
                       "FIRST_ERROR_SEEN TIMESTAMP(0) null default 0 comment 'Timestamp of the first error seen from the IP.',"
                       "LAST_ERROR_SEEN TIMESTAMP(0) null default 0 comment 'Timestamp of the most recent error seen from the IP.')") },
-  false, /* m_perpetual */
+  true, /* m_perpetual */
   false, /* m_optional */
   &m_share_state
 };

@@ -3492,6 +3492,25 @@ public:
   void set_security_context(Security_context *sctx) { security_ctx = sctx; }
 
   /*
+    Connection attributes and account of this session, kept for
+    performance_schema.session_[account_]connect_attrs when the thread
+    is not instrumented (performance_schema=OFF).
+    Protected by LOCK_thd_data.
+  */
+  struct Connect_attrs
+  {
+    char *attrs;
+    uint attrs_length;
+    uint cs_number;
+    char *account;                              /* user, then host */
+    uint user_length;
+    uint host_length;
+  } connect_attrs{};
+  void set_connect_attrs(const char *attrs, uint length, uint cs_number);
+  void set_connect_account(const char *user, uint user_length,
+                           const char *host, uint host_length);
+
+  /*
     Points to info-string that we show in SHOW PROCESSLIST
     You are supposed to update thd->proc_info only if you have coded
     a time-consuming piece that MySQL can get stuck in for a long time.

@@ -1,0 +1,33 @@
+#
+# MDEV-35862 Enable "inexpensive" PERFORMANCE_SCHEMA tables even when
+# "performance_schema=OFF"
+#
+SELECT @@performance_schema;
+@@performance_schema
+0
+SET @save_threads= @@GLOBAL.slave_parallel_threads;
+SET GLOBAL slave_parallel_threads= 2;
+CHANGE MASTER TO MASTER_HOST='127.0.0.1', MASTER_USER='root', MASTER_DELAY=3;
+START SLAVE SQL_THREAD;
+include/wait_for_slave_sql_to_start.inc
+SELECT HOST, USER FROM performance_schema.replication_connection_configuration;
+HOST	USER
+127.0.0.1	root
+SELECT DESIRED_DELAY FROM performance_schema.replication_applier_configuration;
+DESIRED_DELAY
+3
+SELECT SERVICE_STATE FROM performance_schema.replication_applier_status;
+SERVICE_STATE
+ON
+SELECT THREAD_ID, SERVICE_STATE
+FROM performance_schema.replication_applier_status_by_coordinator;
+THREAD_ID	SERVICE_STATE
+NULL	ON
+SELECT THREAD_ID, SERVICE_STATE
+FROM performance_schema.replication_applier_status_by_worker;
+THREAD_ID	SERVICE_STATE
+NULL	ON
+NULL	ON
+include/stop_slave_sql.inc
+RESET SLAVE ALL;
+SET GLOBAL slave_parallel_threads= @save_threads;
