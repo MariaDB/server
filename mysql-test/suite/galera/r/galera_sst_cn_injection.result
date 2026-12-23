@@ -7,7 +7,7 @@ SELECT 1;
 # MDEV-39413 wsrep unsafe handling of parameters
 #
 call mtr.add_suppression("WSREP: Illegal character in state transfer request:");
-call mtr.add_suppression("WSREP: Bad remote auth string. SST canceled.");
+call mtr.add_suppression("WSREP: Bad remote auth string.*SST canceled.");
 call mtr.add_suppression("WSREP: SST preparation failed");
 call mtr.add_suppression("WSREP: SST failed:");
 call mtr.add_suppression(".*State transfer to:*");
@@ -17,7 +17,7 @@ connection node_2;
 # using a cert with shell-unsafe CN
 # start the server
 # the server failed to start
-FOUND 1 /Bad remote auth string. SST canceled./ in mysqld.1.err
+FOUND 1 /Bad remote auth string: invalid character in remote user \/ TLS certificate CN/ in mysqld.1.err
 # cleanup
 # restart
 call mtr.add_suppression(".*WSREP.*Will never receive state. Need to abort.");
