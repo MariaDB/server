@@ -526,7 +526,7 @@ public:
   int exterior_ring(String *result) const override;
   int num_interior_ring(uint32 *n_int_rings) const override;
   int interior_ring_n(uint32 num, String *result) const override;
-  int centroid_xy(double *x, double *y) const;
+  int centroid_xy(double *x, double *y, double *weight) const;
   int centroid(String *result) const override;
   bool dimension(uint32 *dim, const char **end) const override
   {

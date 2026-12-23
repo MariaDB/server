@@ -2010,11 +2010,26 @@ int Gis_polygon::interior_ring_n(uint32 num, String *result) const
 }
 
 
-int Gis_polygon::centroid_xy(double *x, double *y) const
+/**
+  Calculate the centroid of a polygon.
+
+  The coordinates are taken relative to the first point of the outer ring.
+  Otherwise, for a small polygon far from (0,0), the cross products are much
+  larger than the area and the subtraction loses the significant digits.
+
+  @param[out] x       X of the centroid
+  @param[out] y       Y of the centroid
+  @param[out] weight  Twice the area of the polygon without its holes
+
+  @retval 0  success
+  @retval 1  the polygon data is not valid
+*/
+int Gis_polygon::centroid_xy(double *x, double *y, double *weight) const
 {
   uint32 n_linear_rings;
   double UNINIT_VAR(res_area);
   double UNINIT_VAR(res_cx), UNINIT_VAR(res_cy);
+  double UNINIT_VAR(org_x), UNINIT_VAR(org_y);
   const char *data= m_data;
   bool first_loop= 1;
 
@@ -2038,6 +2053,13 @@ int Gis_polygon::centroid_xy(double *x, double *y) const
     if (n_points == 0 || not_enough_points(data, n_points))
       return 1;
     get_point(&prev_x, &prev_y, data);
+    if (first_loop)
+    {
+      org_x= prev_x;
+      org_y= prev_y;
+    }
+    prev_x-= org_x;
+    prev_y-= org_y;
     data+= POINT_DATA_SIZE;
 
     while (--n_points)				// One point is already read
@@ -2045,6 +2067,8 @@ int Gis_polygon::centroid_xy(double *x, double *y) const
       double tmp_x, tmp_y;
       double loc_area;
       get_point(&tmp_x, &tmp_y, data);
+      tmp_x-= org_x;
+      tmp_y-= org_y;
       data+= POINT_DATA_SIZE;
       loc_area= prev_x * tmp_y - tmp_x * prev_y;
       cur_area+= loc_area;
@@ -2062,7 +2086,7 @@ int Gis_polygon::centroid_xy(double *x, double *y) const
       cur_cx= sum_cx / cur_area / 3.0;
       cur_cy= sum_cy / cur_area / 3.0;
     }
-    else
+    else if (org_n_points > 1)			// A ring from WKB can have one point
     {
       cur_cx= cur_cx / (org_n_points - 1);
       cur_cy= cur_cy / (org_n_points - 1);
@@ -2072,9 +2096,14 @@ int Gis_polygon::centroid_xy(double *x, double *y) const
 
     if (!first_loop)
     {
-      double d_area= fabs(res_area - cur_area);
-      res_cx= (res_area * res_cx - cur_area * cur_cx) / d_area;
-      res_cy= (res_area * res_cy - cur_area * cur_cy) / d_area;
+      double d_area= res_area - cur_area;
+      /* If the holes leave no area, keep the last known centroid. */
+      if (d_area != 0.0)
+      {
+        res_cx= (res_area * res_cx - cur_area * cur_cx) / d_area;
+        res_cy= (res_area * res_cy - cur_area * cur_cy) / d_area;
+      }
+      res_area= d_area;
     }
     else
     {
@@ -2085,16 +2114,17 @@ int Gis_polygon::centroid_xy(double *x, double *y) const
     }
   }
 
-  *x= res_cx;
-  *y= res_cy;
+  *x= res_cx + org_x;
+  *y= res_cy + org_y;
+  *weight= fabs(res_area);
   return 0;
 }
 
 
 int Gis_polygon::centroid(String *result) const
 {
-  double x, y;
-  if (centroid_xy(&x, &y))
+  double x, y, weight;
+  if (centroid_xy(&x, &y, &weight))
     return 1;
   return create_point(result, x, y);
 }
@@ -3325,15 +3355,16 @@ int Gis_multi_polygon::area(double *ar,  const char **end_of_data) const
 
 int Gis_multi_polygon::centroid(String *result) const
 {
-  uint32 n_polygons;
+  uint32 n_polygons, org_n_polygons;
   Gis_polygon p;
   double res_area= 0.0, res_cx= 0.0, res_cy= 0.0;
-  double cur_area, cur_cx, cur_cy;
+  double sum_cx= 0.0, sum_cy= 0.0;
+  double cur_weight, cur_cx, cur_cy;
   const char *data= m_data;
 
   if (no_data(data, 4))
     return 1;
-  n_polygons= uint4korr(data);
+  org_n_polygons= n_polygons= uint4korr(data);
   data+= 4;
 
   while (n_polygons--)
@@ -3342,17 +3373,29 @@ int Gis_multi_polygon::centroid(String *result) const
       return 1;
     data+= WKB_HEADER_SIZE;
     p.set_data_ptr(data, (uint32) (m_data_end - data));
-    if (p.area(&cur_area, &data) ||
-	p.centroid_xy(&cur_cx, &cur_cy))
+    if (p.centroid_xy(&cur_cx, &cur_cy, &cur_weight))
       return 1;
+    /* centroid_xy() has checked the data, so the size is valid */
+    data+= p.get_data_size();
 
-    res_area+= cur_area;
-    res_cx+= cur_area * cur_cx;
-    res_cy+= cur_area * cur_cy;
+    res_area+= cur_weight;
+    res_cx+= cur_weight * cur_cx;
+    res_cy+= cur_weight * cur_cy;
+    sum_cx+= cur_cx;
+    sum_cy+= cur_cy;
   }
-   
-  res_cx/= res_area;
-  res_cy/= res_area;
+
+  if (res_area != 0.0)
+  {
+    res_cx/= res_area;
+    res_cy/= res_area;
+  }
+  else if (org_n_polygons)
+  {
+    /* No polygon has an area, so use the average of their centroids. */
+    res_cx= sum_cx / org_n_polygons;
+    res_cy= sum_cy / org_n_polygons;
+  }
 
   return create_point(result, res_cx, res_cy);
 }
