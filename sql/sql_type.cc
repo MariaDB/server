@@ -21,6 +21,7 @@
 #include "sql_class.h"
 #include "sql_time.h"
 #include "sql_string.h"
+#include "strfunc.h"
 #include "item.h"
 #include "log.h"
 #include "tztime.h"
@@ -1282,11 +1283,37 @@ uint Type_numeric_attributes::count_unsigned(Item **item, uint nitems)
 }
 
 
+/*
+  A floating-point literal can print wider than its SQL text (e.g. 1e14).
+  Only format it when sizing a string result, not while parsing numeric SQL.
+*/
+uint32 max_char_length_for_string(Item *item)
+{
+  uint32 length= item->max_char_length();
+  if (item->result_type() == REAL_RESULT)
+  {
+    Item *real= item->real_item();
+    if (real->type() == Item::CONST_ITEM && real->basic_const_item() &&
+        !real->get_rewritable_query_parameter())
+    {
+      DBUG_ASSERT(dynamic_cast<Item_float *>(real));
+      StringBuffer<FLOATING_POINT_BUFFER> buffer;
+      if (String *str= real->val_str(&buffer))
+        set_if_bigger(length, str->length());
+    }
+  }
+  return length;
+}
+
+
 uint32 Type_numeric_attributes::find_max_char_length(Item **item, uint nitems)
 {
   uint32 char_length= 0;
   for (uint i= 0; i < nitems ; i++)
-    set_if_bigger(char_length, item[i]->max_char_length());
+  {
+    uint32 length= max_char_length_for_string(item[i]);
+    set_if_bigger(char_length, length);
+  }
   return char_length;
 }
 
@@ -1295,7 +1322,12 @@ uint32 Type_numeric_attributes::find_max_octet_length(Item **item, uint nitems)
 {
   uint32 octet_length= 0;
   for (uint i= 0; i < nitems ; i++)
-    set_if_bigger(octet_length, item[i]->character_octet_length());
+  {
+    uint32 length= item[i]->result_type() == REAL_RESULT ?
+                   max_char_length_for_string(item[i]) :
+                   item[i]->character_octet_length();
+    set_if_bigger(octet_length, length);
+  }
   return octet_length;
 }
 

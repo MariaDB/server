@@ -1379,7 +1379,8 @@ Item *Item_num::safe_charset_converter(THD *thd, CHARSET_INFO *tocs)
     return this;
   
   Item *conv;
-  if ((conv= const_charset_converter(thd, tocs, true)))
+  if ((conv= const_charset_converter(thd, tocs, true)) &&
+      conv->max_char_length() < max_char_length())
     conv->fix_char_length(max_char_length());
   return conv;
 }

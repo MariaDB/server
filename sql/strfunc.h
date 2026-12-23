@@ -17,6 +17,9 @@
 #define STRFUNC_INCLUDED
 
 typedef struct st_typelib TYPELIB;
+class Item;
+
+uint32 max_char_length_for_string(Item *item);
 
 ulonglong find_set(const TYPELIB *lib,
                    const char *x, size_t length, CHARSET_INFO *cs,
