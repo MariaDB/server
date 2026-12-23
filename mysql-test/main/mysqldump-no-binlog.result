@@ -1,2 +1,22 @@
 mariadb-dump: Error: Binlogging on server not active
 /*M!999999\- enable the sandbox mode */ 
+#
+# MDEV-43966 mariadb-dump --delete-master-logs gives an empty dump
+#            and no error when binary logging is off
+#
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1);
+# This wrote an empty dump and exited with 0
+mariadb-dump: Error: Binlogging on server not active
+/*M!999999\- enable the sandbox mode */ 
+# With --force there is nothing to purge, but the tables are dumped
+/*M!999999\- enable the sandbox mode */ 
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8mb4 */;
+CREATE TABLE `t1` (
+  `a` int(11) DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+INSERT INTO `t1` VALUES
+(1);
+DROP TABLE t1;

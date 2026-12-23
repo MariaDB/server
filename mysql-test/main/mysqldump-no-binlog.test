@@ -5,3 +5,17 @@
 --replace_result mariadb-dump.exe mariadb-dump
 --error 2
 --exec $MYSQL_DUMP --compact --master-data=2 test 2>&1
+
+--echo #
+--echo # MDEV-43966 mariadb-dump --delete-master-logs gives an empty dump
+--echo #            and no error when binary logging is off
+--echo #
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1);
+--echo # This wrote an empty dump and exited with 0
+--replace_result mariadb-dump.exe mariadb-dump
+--error 2
+--exec $MYSQL_DUMP --compact --delete-master-logs test 2>&1
+--echo # With --force there is nothing to purge, but the tables are dumped
+--exec $MYSQL_DUMP --compact --delete-master-logs --force test 2>&1
+DROP TABLE t1;
