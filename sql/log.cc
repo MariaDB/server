@@ -7092,6 +7092,8 @@ bool MYSQL_BIN_LOG::write(Log_event *event_info, my_bool *with_annotate)
       DBUG_PRINT("info", ("direct is set"));
       DBUG_ASSERT(!thd->backup_commit_lock);
 
+      if ((res= thd->wait_for_prior_commit()))
+        DBUG_RETURN(res);
       MDL_REQUEST_INIT(&mdl_request, MDL_key::BACKUP, "", "", MDL_BACKUP_COMMIT,
                      MDL_EXPLICIT);
       if (thd->mdl_context.acquire_lock(&mdl_request,
@@ -7099,13 +7101,6 @@ bool MYSQL_BIN_LOG::write(Log_event *event_info, my_bool *with_annotate)
         DBUG_RETURN(1);
       thd->backup_commit_lock= &mdl_request;
 
-      if ((res= thd->wait_for_prior_commit()))
-      {
-        if (mdl_request.ticket)
-          thd->mdl_context.release_lock(mdl_request.ticket);
-        thd->backup_commit_lock= 0;
-        DBUG_RETURN(res);
-      }
       file= &log_file;
       my_org_b_tell= my_b_tell(file);
       mysql_mutex_lock(&LOCK_log);
@@ -8231,7 +8226,6 @@ MYSQL_BIN_LOG::queue_for_group_commit(group_commit_entry *orig_entry)
   group_commit_entry *entry, *orig_queue, *last;
   wait_for_commit *cur;
   wait_for_commit *wfc;
-  bool backup_lock_released= 0;
   int result= 0;
   THD *thd= orig_entry->thd;
   DBUG_ENTER("MYSQL_BIN_LOG::queue_for_group_commit");
@@ -8267,26 +8261,13 @@ MYSQL_BIN_LOG::queue_for_group_commit(group_commit_entry *orig_entry)
     {
       PSI_stage_info old_stage;
 
-        /*
-          Release MDL_BACKUP_COMMIT LOCK while waiting for other threads to
-          commit.
-          This is needed to avoid deadlock between the other threads (which not
-          yet have the MDL_BACKUP_COMMIT_LOCK) and any threads using
-          BACKUP LOCK BLOCK_COMMIT.
-        */
-      if (thd->backup_commit_lock && thd->backup_commit_lock->ticket &&
-          !backup_lock_released)
-      {
-        /*
-          A parallel slave worker either defers the lock to the group commit
-          leader, which may give it a copy while it is queued, or takes it
-          after the wait for the prior commit.
-        */
-        DBUG_ASSERT(!thd->rgi_slave || !thd->rgi_slave->is_parallel_exec);
-        backup_lock_released= 1;
-        thd->mdl_context.release_lock(thd->backup_commit_lock->ticket);
-        thd->backup_commit_lock->ticket= 0;
-      }
+      /*
+        No thread waits here holding MDL_BACKUP_COMMIT: a parallel slave
+        worker defers it or takes it after its prior commit, a wsrep
+        thread does not take it.
+      */
+      DBUG_ASSERT(!thd->backup_commit_lock ||
+                  !thd->backup_commit_lock->ticket);
 
       /*
         By setting wfc->opaque_pointer to our own entry, we mark that we are
@@ -8557,9 +8538,6 @@ MYSQL_BIN_LOG::queue_for_group_commit(group_commit_entry *orig_entry)
                       (orig_queue == NULL) ? "leader" : "participant"));
 
 end:
-  if (backup_lock_released)
-    thd->mdl_context.acquire_lock(thd->backup_commit_lock,
-                                  thd->variables.lock_wait_timeout);
   DBUG_RETURN(result);
 }
 
@@ -10122,6 +10100,17 @@ int TC_LOG_MMAP::log_and_order(THD *thd, my_xid xid, bool all,
   struct commit_entry entry;
   bool UNINIT_VAR(is_group_commit_leader);
 
+  /*
+    A parallel slave worker takes its deferred MDL_BACKUP_COMMIT after the
+    wait for the prior commit and before it queues for commit_ordered.
+  */
+  if (thd->wait_for_prior_commit())
+    return 0;
+  if (thd->backup_commit_lock && !thd->backup_commit_lock->ticket &&
+      thd->mdl_context.acquire_lock(thd->backup_commit_lock,
+                                    thd->variables.lock_wait_timeout))
+    return 0;
+
   if (need_prepare_ordered)
   {
     mysql_mutex_lock(&LOCK_prepare_ordered);
@@ -10141,9 +10130,6 @@ int TC_LOG_MMAP::log_and_order(THD *thd, my_xid xid, bool all,
     }
     mysql_mutex_unlock(&LOCK_prepare_ordered);
   }
-
-  if (thd->wait_for_prior_commit())
-    return 0;
 
   cookie= 0;
   if (xid)
@@ -11048,6 +11034,15 @@ TC_LOG_BINLOG::log_and_order(THD *thd, my_xid xid, bool all,
   DEBUG_SYNC(thd, "binlog_after_log_and_order");
 
   if (err)
+    DBUG_RETURN(0);
+
+  /*
+    A parallel slave worker whose >=2 engine transaction was not binlogged e.g,
+    log-slave-updates=0, has yet to acquire MDL_BACKUP_COMMIT, it takes it now.
+  */
+  if (thd->backup_commit_lock && !thd->backup_commit_lock->ticket &&
+      thd->mdl_context.acquire_lock(thd->backup_commit_lock,
+                                    thd->variables.lock_wait_timeout))
     DBUG_RETURN(0);
 
   bool need_unlog= cache_mngr->need_unlog;

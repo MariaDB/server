@@ -6,11 +6,11 @@
 # MDEV-42515: a backup taken with locks on a parallel slave that does not
 # binlog its updates (--log-slave-updates=0).
 #
-# The test ensures the MDEV fixes leave the execution branch of such workers
-# unchanged. Not binlogging, a worker does not defer MDL_BACKUP_COMMIT to the
-# binlog group commit: it takes the lock in ha_commit_trans() and releases
-# it while it waits for its prior commit, as before the fixes. The test
-# passes without the fixes as well.
+# Not binlogging, a worker gets no MDL_BACKUP_COMMIT from the binlog group
+# commit: it takes the lock itself after its wait for the prior commit, in
+# commit_one_phase_2(). Before the MDEV fixes it took the lock in
+# ha_commit_trans() and released it while it waited. The test passes either
+# way.
 #
 # A worker transaction of a single engine commits in one phase there, so it
 # is never prepared. T2 waits for its prior commit T1, which a local
