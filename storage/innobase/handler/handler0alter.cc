@@ -157,7 +157,7 @@ static const alter_table_operations INNOBASE_ALTER_INSTANT
 
 /** Initialize instant->field_map.
 @param[in]	table	table definition to copy from */
-inline void dict_table_t::init_instant(const dict_table_t& table)
+inline void dict_table_t::init_instant(const dict_table_t& table, mem_heap_t* new_heap)
 {
 	const dict_index_t& oindex __attribute__((unused))= *table.indexes.start;
 	dict_index_t& index = *indexes.start;
@@ -166,7 +166,7 @@ inline void dict_table_t::init_instant(const dict_table_t& table)
 	DBUG_ASSERT(index.n_fields >= oindex.n_fields);
 
 	field_map_element_t* field_map_it = static_cast<field_map_element_t*>(
-		mem_heap_zalloc(heap, (index.n_fields - u)
+		mem_heap_zalloc(new_heap, (index.n_fields - u)
 				* sizeof *field_map_it));
 	instant->field_map = field_map_it;
 
@@ -428,7 +428,7 @@ found_j:
 
 /** Adjust index metadata for instant ADD/DROP/reorder COLUMN.
 @param[in]	clustered index definition after instant ALTER TABLE */
-inline void dict_index_t::instant_add_field(const dict_index_t& instant)
+inline void dict_index_t::instant_add_field(const dict_index_t& instant, mem_heap_t* new_heap)
 {
 	DBUG_ASSERT(is_primary());
 	DBUG_ASSERT(instant.is_primary());
@@ -466,7 +466,7 @@ inline void dict_index_t::instant_add_field(const dict_index_t& instant)
 	n_def = instant.n_def;
 	n_nullable = instant.n_nullable;
 	fields = static_cast<dict_field_t*>(
-		mem_heap_dup(heap, instant.fields, n_fields * sizeof *fields));
+		mem_heap_dup(new_heap, instant.fields, n_fields * sizeof *fields));
 
 	ut_d(unsigned n_null = 0);
 	ut_d(unsigned n_dropped = 0);
@@ -493,9 +493,10 @@ inline void dict_index_t::instant_add_field(const dict_index_t& instant)
 /** Adjust table metadata for instant ADD/DROP/reorder COLUMN.
 @param[in]	table	altered table (with dropped columns)
 @param[in]	col_map	mapping from cols[] and v_cols[] to table
+@param[in]	new_heap	heap to allocate from for the instant metadata
 @return		whether the metadata record must be updated */
 inline bool dict_table_t::instant_column(const dict_table_t& table,
-					 const ulint* col_map)
+					 const ulint* col_map, mem_heap_t* new_heap)
 {
 	DBUG_ASSERT(!table.cached);
 	DBUG_ASSERT(table.n_def == table.n_cols);
@@ -514,11 +515,11 @@ inline bool dict_table_t::instant_column(const dict_table_t& table,
 		for (unsigned i = table.n_cols; i--; ) end += strlen(end) + 1;
 
 		col_names = static_cast<char*>(
-			mem_heap_dup(heap, table.col_names,
+			mem_heap_dup(new_heap, table.col_names,
 				     ulint(end - table.col_names)));
 	}
 	const dict_col_t* const old_cols = cols;
-	cols = static_cast<dict_col_t*>(mem_heap_dup(heap, table.cols,
+	cols = static_cast<dict_col_t*>(mem_heap_dup(new_heap, table.cols,
 						     table.n_cols
 						     * sizeof *cols));
 
@@ -529,6 +530,14 @@ inline bool dict_table_t::instant_column(const dict_table_t& table,
 
 		if (const dict_col_t* o = find(old_cols, col_map, n_cols, i)) {
 			c.def_val = o->def_val;
+			if (c.def_val.data
+			    && c.def_val.data != field_ref_zero
+			    && c.def_val.len != UNIV_SQL_NULL
+			    && c.def_val.len > 0) {
+				c.def_val.data = mem_heap_dup(
+					new_heap, c.def_val.data,
+					c.def_val.len);
+			}
 			DBUG_ASSERT(!((c.prtype ^ o->prtype)
 				      & ~(DATA_NOT_NULL | DATA_VERSIONED
 					  | CHAR_COLL_MASK << 16
@@ -553,7 +562,7 @@ inline bool dict_table_t::instant_column(const dict_table_t& table,
 				   c.def_val.len))) {
 			c.def_val.data = field_ref_zero;
 		} else if (const void*& d = c.def_val.data) {
-			d = mem_heap_dup(heap, d, c.def_val.len);
+			d = mem_heap_dup(new_heap, d, c.def_val.len);
 		} else {
 			DBUG_ASSERT(c.def_val.len == UNIV_SQL_NULL);
 		}
@@ -573,10 +582,10 @@ inline bool dict_table_t::instant_column(const dict_table_t& table,
 		}
 
 		v_col_names = static_cast<char*>(
-			mem_heap_dup(heap, table.v_col_names,
+			mem_heap_dup(new_heap, table.v_col_names,
 				     ulint(end - table.v_col_names)));
 		v_cols = static_cast<dict_v_col_t*>(
-			mem_heap_alloc(heap, table.n_v_cols * sizeof(*v_cols)));
+			mem_heap_alloc(new_heap, table.n_v_cols * sizeof(*v_cols)));
 		for (ulint i = table.n_v_cols; i--; ) {
 			new (&v_cols[i]) dict_v_col_t(table.v_cols[i]);
 			v_cols[i].v_indexes.clear();
@@ -597,7 +606,7 @@ inline bool dict_table_t::instant_column(const dict_table_t& table,
 		dict_v_col_t& v = v_cols[i];
 		DBUG_ASSERT(v.v_indexes.empty());
 		v.base_col = static_cast<dict_col_t**>(
-			mem_heap_dup(heap, v.base_col,
+			mem_heap_dup(new_heap, v.base_col,
 				     v.num_base * sizeof *v.base_col));
 
 		for (ulint n = v.num_base; n--; ) {
@@ -623,13 +632,14 @@ inline bool dict_table_t::instant_column(const dict_table_t& table,
 
 	dict_index_t* index = dict_table_get_first_index(this);
 	if (instant) {
-		instant->field_map= static_cast<field_map_element_t*>(
-			mem_heap_dup(heap, instant->field_map,
+		dict_instant_t* const orig_instant = instant;
+		instant = static_cast<dict_instant_t*>(
+			mem_heap_dup(new_heap, orig_instant, sizeof *instant));
+		instant->field_map = static_cast<field_map_element_t*>(
+			mem_heap_dup(new_heap, orig_instant->field_map,
 				     (index->n_fields -
 				      index->first_user_field()) *
 					sizeof *instant->field_map));
-		instant= static_cast<dict_instant_t*>(
-			mem_heap_dup(heap, instant, sizeof *instant));
 	}
 
 	bool metadata_changed;
@@ -637,33 +647,42 @@ inline bool dict_table_t::instant_column(const dict_table_t& table,
 		const dict_index_t& i = *dict_table_get_first_index(&table);
 		metadata_changed = i.n_fields > index->n_fields;
 		ut_ad(i.n_fields >= index->n_fields);
-		index->instant_add_field(i);
+		index->instant_add_field(i, new_heap);
 	}
 
 	if (instant || table.instant) {
 		const auto old_instant = instant;
 		/* FIXME: add instant->heap, and transfer ownership here */
 		if (!instant) {
-			instant = new (mem_heap_zalloc(heap, sizeof *instant))
+			instant = new (mem_heap_zalloc(new_heap, sizeof *instant))
 				dict_instant_t();
-			goto dup_dropped;
-		} else if (n_dropped() < table.n_dropped()) {
-dup_dropped:
+		}
+		if (table.instant->n_dropped) {
 			instant->dropped = static_cast<dict_col_t*>(
-				mem_heap_dup(heap, table.instant->dropped,
+				mem_heap_dup(new_heap, table.instant->dropped,
 					     table.instant->n_dropped
 					     * sizeof *instant->dropped));
 			instant->n_dropped = table.instant->n_dropped;
-		} else if (table.instant->n_dropped) {
-			memcpy(instant->dropped, table.instant->dropped,
-			       table.instant->n_dropped
-			       * sizeof *instant->dropped);
+			for (unsigned d = 0; d < instant->n_dropped; d++) {
+				dict_col_t& c = instant->dropped[d];
+				if (c.def_val.data
+				    && c.def_val.data != field_ref_zero
+				    && c.def_val.len != UNIV_SQL_NULL
+				    && c.def_val.len > 0) {
+					c.def_val.data = mem_heap_dup(
+						new_heap, c.def_val.data,
+						c.def_val.len);
+				}
+			}
+		} else {
+			instant->dropped = nullptr;
+			instant->n_dropped = 0;
 		}
 
 		const field_map_element_t* field_map = old_instant
 			? old_instant->field_map : NULL;
 
-		init_instant(table);
+		init_instant(table, new_heap);
 
 		if (!metadata_changed) {
 			metadata_changed = !field_map
@@ -721,6 +740,7 @@ dup_dropped:
 
 	n_cols = table.n_cols;
 	n_v_cols = table.n_v_cols;
+	instant_heap = new_heap;
 	return metadata_changed;
 }
 
@@ -760,6 +780,7 @@ inline void dict_table_t::rollback_instant(
 	unsigned	old_n_v_cols,
 	dict_v_col_t*	old_v_cols,
 	const char*	old_v_col_names,
+	mem_heap_t*	old_instant_heap,
 	const ulint*	col_map)
 {
 	ut_ad(dict_sys.locked());
@@ -781,6 +802,7 @@ inline void dict_table_t::rollback_instant(
 	DBUG_ASSERT(instant || !old_instant);
 
 	instant = old_instant;
+	instant_heap = old_instant_heap;
 
 	index->n_nullable = 0;
 
@@ -1100,6 +1122,10 @@ struct ha_innobase_inplace_ctx : public inplace_alter_handler_ctx
 	dict_v_col_t* const old_v_cols;
 	/** original virtual column names of the table */
 	const char* const old_v_col_names;
+	/** original instant_heap of the table */
+	mem_heap_t* const	old_instant_heap;
+	/** new instant_heap allocated for instant_column() */
+	mem_heap_t*		instant_heap;
 	/** 0, or 1 + first column whose position changes in instant ALTER */
 	unsigned	first_alter_pos;
 	/** Allow non-null conversion.
@@ -1170,6 +1196,8 @@ struct ha_innobase_inplace_ctx : public inplace_alter_handler_ctx
 		old_n_v_cols(prebuilt_arg->table->n_v_cols),
 		old_v_cols(prebuilt_arg->table->v_cols),
 		old_v_col_names(prebuilt_arg->table->v_col_names),
+		old_instant_heap(prebuilt_arg->table->instant_heap),
+		instant_heap(nullptr),
 		first_alter_pos(0),
 		allow_not_null(allow_not_null_flag),
 		page_compression_level(page_compressed
@@ -1241,7 +1269,9 @@ struct ha_innobase_inplace_ctx : public inplace_alter_handler_ctx
 		DBUG_ASSERT(is_instant());
 		DBUG_ASSERT(old_n_fields
 			    == old_table->indexes.start->n_fields);
-		return old_table->instant_column(*instant_table, col_map);
+		instant_heap = mem_heap_create(1024);
+		return old_table->instant_column(*instant_table, col_map,
+						 instant_heap);
 	}
 
 	/** Revert prepare_instant() if the transaction is rolled back. */
@@ -1255,8 +1285,14 @@ struct ha_innobase_inplace_ctx : public inplace_alter_handler_ctx
 					    old_n_core_fields,
 					    old_n_v_cols, old_v_cols,
 					    old_v_col_names,
+					    old_instant_heap,
 					    col_map);
+		if (instant_heap) {
+			mem_heap_free(instant_heap);
+			instant_heap = nullptr;
+		}
 	}
+
 
 	/** @return whether this is instant ALTER TABLE */
 	bool is_instant() const
@@ -11154,6 +11190,9 @@ commit_cache_norebuild(
 
 		if (!ctx->instant_table->persistent_autoinc) {
 			ctx->new_table->persistent_autoinc = 0;
+		}
+		if (ctx->instant_heap && ctx->old_instant_heap) {
+			mem_heap_free(ctx->old_instant_heap);
 		}
 	}
 
