@@ -5606,4 +5606,57 @@ EXECUTE stmt;
 DROP VIEW v;
 DROP TABLE t;
 
+
+--echo #
+--echo # Prepared statement must not retain index hint state
+--echo #
+
+--disable_ps_protocol
+--disable_ps2_protocol
+--disable_cursor_protocol
+
+--disable_query_log
+--disable_result_log
+CREATE TABLE t_ps_hint (
+  id INT PRIMARY KEY,
+  a INT NOT NULL,
+  payload VARCHAR(200),
+  KEY k_a(a)
+) ENGINE=MyISAM;
+INSERT INTO t_ps_hint VALUES (1,1,REPEAT('x',100));
+INSERT INTO t_ps_hint SELECT id+1, a+1, payload FROM t_ps_hint;
+INSERT INTO t_ps_hint SELECT id+2, a+2, payload FROM t_ps_hint;
+INSERT INTO t_ps_hint SELECT id+4, a+4, payload FROM t_ps_hint;
+INSERT INTO t_ps_hint SELECT id+8, a+8, payload FROM t_ps_hint;
+INSERT INTO t_ps_hint SELECT id+16, a+16, payload FROM t_ps_hint;
+INSERT INTO t_ps_hint SELECT id+32, a+32, payload FROM t_ps_hint;
+INSERT INTO t_ps_hint SELECT id+64, a+64, payload FROM t_ps_hint;
+INSERT INTO t_ps_hint SELECT id+128, a+128, payload FROM t_ps_hint;
+INSERT INTO t_ps_hint SELECT id+256, a+256, payload FROM t_ps_hint;
+ANALYZE TABLE t_ps_hint;
+--enable_result_log
+--enable_query_log
+
+PREPARE stmt FROM 'EXPLAIN SELECT payload FROM t_ps_hint USE INDEX(k_a) WHERE a BETWEEN 1 AND 512';
+--replace_column 9 # 10 #
+EXECUTE stmt;
+--replace_column 9 # 10 #
+EXECUTE stmt;
+
+--replace_column 9 # 10 #
+EXPLAIN SELECT payload FROM t_ps_hint FORCE INDEX(k_a) WHERE a BETWEEN 1 AND 512;
+SELECT COUNT(payload) FROM t_ps_hint FORCE INDEX(k_a) WHERE a BETWEEN 1 AND 512;
+
+--replace_column 9 # 10 #
+EXECUTE stmt;
+--replace_column 9 # 10 #
+EXPLAIN SELECT payload FROM t_ps_hint USE INDEX(k_a) WHERE a BETWEEN 1 AND 512;
+
+DEALLOCATE PREPARE stmt;
+DROP TABLE t_ps_hint;
+
+--enable_cursor_protocol
+--enable_ps2_protocol
+--enable_ps_protocol
+
 --echo # End of 11.4 tests
