@@ -1369,17 +1369,17 @@ ATTRIBUTE_COLD void log_t::archive_new_write(const byte *buf, size_t length,
     return;
   }
 
-  if (const size_t first{size_t(file_size - offset)})
-  {
-    log.write(offset, {buf, first});
-    length-= first;
-    buf+= first;
-  }
-
   ut_a(offset + length + START_OFFSET <= file_size + resize_target);
 
   DEBUG_SYNC_C("archive_new_write_create");
   archive_create(first_lsn + capacity(), true);
+  if (const size_t first{size_t(file_size - offset)})
+  {
+    resize_log.write(offset, {buf, first});
+    length-= first;
+    buf+= first;
+  }
+
   if (length)
     log.write(START_OFFSET, {buf, length});
 }
@@ -1873,8 +1873,12 @@ lsn_t log_t::write_buf() noexcept
     DBUG_PRINT("ib_log", ("write " LSN_PF " to " LSN_PF " at " LSN_PF,
                           write_lsn, lsn, offset));
 
-    if (resizing != RESIZING && archive && offset + length > file_size)
+    if (resizing != RESIZING && archive && offset + length >= file_size)
     {
+      /*
+        A successful recovery of a write that ends exactly at
+        file_size requires the next archive file to be created.
+      */
       archive_new_write(write_buf, length, offset);
       if (resizing != RETAIN_LATCH)
         latch.wr_unlock();
