@@ -53,3 +53,21 @@ truncate performance_schema.setup_actors;
 show global status like "performance_schema%";
 show session status like "performance_schema%";
 --enable_warnings
+
+--echo #
+--echo # MDEV-35862 Enable "inexpensive" PERFORMANCE_SCHEMA tables even when
+--echo # "performance_schema=OFF"
+--echo #
+
+SELECT COUNT(*) > 0 FROM performance_schema.global_status;
+SELECT COUNT(*) > 0 FROM performance_schema.session_status;
+
+SELECT p.VARIABLE_VALUE = i.VARIABLE_VALUE AS same_value
+FROM performance_schema.global_status p
+JOIN information_schema.GLOBAL_STATUS i USING (VARIABLE_NAME)
+WHERE VARIABLE_NAME = 'Threads_connected';
+
+TRUNCATE performance_schema.global_status;
+SELECT COUNT(*) > 0 FROM performance_schema.global_status;
+
+SELECT COUNT(*) FROM performance_schema.status_by_thread;

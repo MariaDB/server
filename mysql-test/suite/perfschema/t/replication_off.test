@@ -1,0 +1,32 @@
+--source include/not_embedded.inc
+--source include/have_perfschema.inc
+
+--echo #
+--echo # MDEV-35862 Enable "inexpensive" PERFORMANCE_SCHEMA tables even when
+--echo # "performance_schema=OFF"
+--echo #
+
+SELECT @@performance_schema;
+SET @save_threads= @@GLOBAL.slave_parallel_threads;
+SET GLOBAL slave_parallel_threads= 2;
+CHANGE MASTER TO MASTER_HOST='127.0.0.1', MASTER_USER='root', MASTER_DELAY=3;
+# No actual replication required
+START SLAVE SQL_THREAD;
+--source include/wait_for_slave_sql_to_start.inc
+let $wait_condition=
+  SELECT COUNT(*) = 2
+  FROM performance_schema.replication_applier_status_by_worker
+  WHERE SERVICE_STATE = 'ON';
+--source include/wait_condition.inc
+
+SELECT HOST, USER FROM performance_schema.replication_connection_configuration;
+SELECT DESIRED_DELAY FROM performance_schema.replication_applier_configuration;
+SELECT SERVICE_STATE FROM performance_schema.replication_applier_status;
+SELECT THREAD_ID, SERVICE_STATE
+FROM performance_schema.replication_applier_status_by_coordinator;
+SELECT THREAD_ID, SERVICE_STATE
+FROM performance_schema.replication_applier_status_by_worker;
+
+--source include/stop_slave_sql.inc
+RESET SLAVE ALL;
+SET GLOBAL slave_parallel_threads= @save_threads;

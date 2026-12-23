@@ -26,6 +26,22 @@
 #include "pfs_column_types.h"
 #include "pfs_engine_table.h"
 #include "pfs_instr.h"
+#include "sql_array.h"
+#include "sql_string.h"
+
+class THD;
+
+/**
+  Connection attributes of a session, copied from its THD when
+  performance_schema=OFF (there is no PFS_thread then).
+*/
+struct thd_connect_attrs
+{
+  ulonglong m_thread_id;
+  size_t m_offset;
+  uint m_length;
+  uint m_cs_number;
+};
 
 /**
   \addtogroup Performance_schema_tables
@@ -62,9 +78,11 @@ class cursor_by_thread_connect_attr : public PFS_engine_table
 public:
   static ha_rows get_row_count();
 
+  int rnd_init(bool scan) override;
   int rnd_next() override;
   int rnd_pos(const void *pos) override;
   void reset_position(void) override;
+  void add_thd(THD *thd);
 
 protected:
   cursor_by_thread_connect_attr(const PFS_engine_table_share *share);
@@ -74,14 +92,24 @@ public:
 
 protected:
   virtual void make_row(PFS_thread *thread, uint ordinal)= 0;
+  virtual void fill_row(const char *attrs, uint attrs_length,
+                        const CHARSET_INFO *cs,
+                        ulong process_id, uint ordinal)= 0;
+  virtual bool thd_fits(THD *) { return true; }
   /** True if row exists */
   bool m_row_exists;
 
 private:
+  void make_thd_row(const thd_connect_attrs *attrs, uint ordinal);
+
   /** Current position. */
   pos_connect_attr_by_thread_by_attr m_pos;
   /** Next position. */
   pos_connect_attr_by_thread_by_attr m_next_pos;
+  /** Sessions with attributes, sorted by thread id, when P_S is OFF. */
+  Dynamic_array<thd_connect_attrs> m_thd_attrs;
+  /** Attribute bytes of m_thd_attrs. */
+  String m_thd_attrs_buf;
 };
 
 /** @} */

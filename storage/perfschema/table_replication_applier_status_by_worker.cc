@@ -66,7 +66,7 @@ table_replication_applier_status_by_worker::m_share=
   "LAST_ERROR_TIMESTAMP TIMESTAMP(0) not null comment 'Time stamp of last error.',"
   "WORKER_IDLE_TIME BIGINT UNSIGNED not null comment 'Total idle time in seconds that the worker thread has spent waiting for work from SQL thread.',"
   "LAST_TRANS_RETRY_COUNT INTEGER not null comment 'Total number of retries attempted by last transaction.')") },
-  false, /* m_perpetual */
+  true, /* m_perpetual */
   false, /* m_optional */
   &m_share_state
 };

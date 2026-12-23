@@ -64,7 +64,7 @@ table_replication_applier_status::m_share=
   "SERVICE_STATE ENUM('ON','OFF') not null comment 'Shows ON when the replication channel''s applier threads are active or idle, OFF means that the applier threads are not active.',"
   "REMAINING_DELAY INTEGER unsigned comment 'Seconds the slave needs to wait to reach the desired delay from master.',"
   "COUNT_TRANSACTIONS_RETRIES BIGINT unsigned not null comment 'The number of retries that were made because the replication SQL thread failed to apply a transaction.')") },
-  false, /* m_perpetual */
+  true, /* m_perpetual */
   false, /* m_optional */
   &m_share_state
 };

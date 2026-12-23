@@ -1,0 +1,27 @@
+--source include/not_embedded.inc
+--source include/have_debug.inc
+--source include/have_perfschema.inc
+--source include/have_hostname_cache.inc
+
+--echo #
+--echo # MDEV-35862 Enable "inexpensive" PERFORMANCE_SCHEMA tables even when
+--echo # "performance_schema=OFF"
+--echo #
+
+SELECT @@performance_schema;
+FLUSH HOSTS;
+CREATE USER u1@'santa.claus.ipv4.example.com';
+SET @saved_dbug= @@GLOBAL.debug_dbug;
+SET GLOBAL debug_dbug=
+"+d,vio_peer_addr_fake_ipv4,getnameinfo_fake_ipv4,getaddrinfo_fake_good_ipv4";
+
+connect con1,"127.0.0.1",u1,,"*NO-ONE*",$MASTER_MYPORT,,NOSSL;
+disconnect con1;
+connection default;
+
+SELECT IP, HOST, HOST_VALIDATED FROM performance_schema.host_cache;
+TRUNCATE performance_schema.host_cache;
+SELECT COUNT(*) FROM performance_schema.host_cache;
+
+SET GLOBAL debug_dbug= @saved_dbug;
+DROP USER u1@'santa.claus.ipv4.example.com';
