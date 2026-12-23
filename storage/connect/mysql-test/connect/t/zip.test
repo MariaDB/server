@@ -147,4 +147,22 @@ select * from t1;
 drop table t1;
 --remove_file $MYSQLD_DATADIR/test/long.zip
 
+--echo #
+--echo # MDEV-43471 CONNECT ZIPPED table OPTION_LIST Load= reads any server-readable file, ignoring secure_file_priv
+--echo #
+--replace_result $MTR_SUITE_DIR SUITE_DIR
+--error ER_OPTION_PREVENTS_STATEMENT
+eval create table t1 (a varchar(100) not null) engine=connect table_type=dos file_name='t1.zip' zipped=1 option_list='Load=$MTR_SUITE_DIR/std_data/bios.json';
+--replace_result $MTR_SUITE_DIR SUITE_DIR
+--error ER_OPTION_PREVENTS_STATEMENT
+eval create table t1 (a varchar(100) not null) engine=connect table_type=dos file_name='t1.zip' zipped=1 option_list='Load=$MTR_SUITE_DIR/std_data/*.json,Mulentries=1';
+--error ER_UNKNOWN_ERROR
+create table t1 (a int not null) engine=connect table_type=tbl table_list='t2' file_name='t1.zip' zipped=1 option_list='Load=bios.json';
+--error ER_UNKNOWN_ERROR
+create table t1 (a int not null) engine=connect table_type=json connection='foo' zipped=1 option_list='Load=bios.json';
+--error ER_OPTION_PREVENTS_STATEMENT
+create table t1 (a varchar(100) not null) engine=connect table_type=dos file_name='t1.zip' zipped=1 option_list='Load=..\\..\\..\\..\\..\\..\\foo';
+--error 1
+--file_exists $MYSQLD_DATADIR/test/t1.zip
+
 --echo # End of 10.11 tests

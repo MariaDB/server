@@ -7048,9 +7048,20 @@ int ha_connect::create(const char *name, TABLE *table_arg,
 			PCSZ m= GetListOption(g, "Mulentries", options->oplist, "NO");
 			bool mul= *m == '1' || *m == 'Y' || *m == 'y' || !stricmp(m, "ON");
 
+			if (!IsFileType(type) || !options->filename) {
+				my_message(ER_UNKNOWN_ERROR,
+					"Load needs a file based table with a specified file name", MYF(0));
+				DBUG_RETURN(HA_ERR_UNSUPPORTED);
+			}	// endif type
+
 			strcat(strcat(strcpy(dbpath, "./"), table->s->db.str), "/");
 			PlugSetPath(zbuf, options->filename, dbpath);
 			PlugSetPath(buf, fn, dbpath);
+
+			if (!is_secure_file_path(buf)) {
+				my_error(ER_OPTION_PREVENTS_STATEMENT, MYF(0), "--secure-file-priv");
+				DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+			}	// endif buf
 
 			if (ZipLoadFile(g, zbuf, buf, entry, append, mul)) {
 				my_message(ER_UNKNOWN_ERROR, g->Message, MYF(0));

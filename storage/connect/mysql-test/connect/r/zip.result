@@ -253,4 +253,17 @@ create table t1 (a char(10)) engine=connect table_type=dos file_name='long.zip' 
 select * from t1;
 ERROR HY000: Got error 122 'New line is too long' from CONNECT
 drop table t1;
+#
+# MDEV-43471 CONNECT ZIPPED table OPTION_LIST Load= reads any server-readable file, ignoring secure_file_priv
+#
+create table t1 (a varchar(100) not null) engine=connect table_type=dos file_name='t1.zip' zipped=1 option_list='Load=SUITE_DIR/std_data/bios.json';
+ERROR HY000: The MariaDB server is running with the --secure-file-priv option so it cannot execute this statement
+create table t1 (a varchar(100) not null) engine=connect table_type=dos file_name='t1.zip' zipped=1 option_list='Load=SUITE_DIR/std_data/*.json,Mulentries=1';
+ERROR HY000: The MariaDB server is running with the --secure-file-priv option so it cannot execute this statement
+create table t1 (a int not null) engine=connect table_type=tbl table_list='t2' file_name='t1.zip' zipped=1 option_list='Load=bios.json';
+ERROR HY000: Load needs a file based table with a specified file name
+create table t1 (a int not null) engine=connect table_type=json connection='foo' zipped=1 option_list='Load=bios.json';
+ERROR HY000: Load needs a file based table with a specified file name
+create table t1 (a varchar(100) not null) engine=connect table_type=dos file_name='t1.zip' zipped=1 option_list='Load=..\\..\\..\\..\\..\\..\\foo';
+ERROR HY000: The MariaDB server is running with the --secure-file-priv option so it cannot execute this statement
 # End of 10.11 tests
