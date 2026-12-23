@@ -6,6 +6,7 @@
 /* COPYRIGHT:                                                          */
 /* ----------                                                          */
 /*  (C) Copyright to the author Olivier BERTRAND          2016-2020    */
+/*  Copyright (c) 2013, 2026, MariaDB plc.                             */
 /*                                                                     */
 /* WHAT THIS PROGRAM DOES:                                             */
 /* -----------------------                                             */
@@ -214,7 +215,7 @@ static bool ZipFiles(PGLOBAL g, ZIPUTIL *zutp, PCSZ pat, char *buf)
 
 #else   // !_WIN32
 	struct stat fileinfo;
-	char   fn[FN_REFLEN], direc[FN_REFLEN], pattern[FN_HEADLEN], ftype[FN_EXTLEN];
+	char   fn[_MAX_PATH], direc[_MAX_DIR], pattern[_MAX_FNAME], ftype[_MAX_EXT];
 	DIR   *dir;
 	struct dirent *entry;
 

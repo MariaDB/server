@@ -2,6 +2,7 @@
 /*  Name: XINDEX.CPP  Version 3.0                                      */
 /*                                                                     */
 /*  (C) Copyright to the author Olivier BERTRAND          2004-2017    */
+/*  Copyright (c) 2013, 2026, MariaDB plc.                             */
 /*                                                                     */
 /*  This file contains the class XINDEX implementation code.           */
 /***********************************************************************/
@@ -864,7 +865,7 @@ bool XINDEX::SaveIndex(PGLOBAL g, PIXDEF sxp)
     sxp = NULL;
   } else {
     id = ID;
-    strcat(PlugRemoveType(fn, strcpy(fn, defp->GetOfn())), ftype);
+    safe_strcat(PlugRemoveType(fn, defp->GetOfn()), sizeof(fn), ftype);
   } // endif sep
 
   PlugSetPath(fn, fn, Tdbp->GetPath());
@@ -1018,7 +1019,7 @@ bool XINDEX::Init(PGLOBAL g)
     _makepath(fn, drive, direc, fname, ftype);
   } else {
     id = ID;
-    strcat(PlugRemoveType(fn, strcpy(fn, defp->GetOfn())), ftype);
+    safe_strcat(PlugRemoveType(fn, defp->GetOfn()), sizeof(fn), ftype);
   } // endif sep
 
   PlugSetPath(fn, fn, Tdbp->GetPath());
@@ -1272,7 +1273,7 @@ bool XINDEX::MapInit(PGLOBAL g)
     _makepath(fn, drive, direc, fname, ftype);
   } else {
     id = ID;
-    strcat(PlugRemoveType(fn, strcpy(fn, defp->GetOfn())), ftype);
+    safe_strcat(PlugRemoveType(fn, defp->GetOfn()), sizeof(fn), ftype);
   } // endif SepIndex
 
   PlugSetPath(fn, fn, Tdbp->GetPath());
@@ -1488,7 +1489,7 @@ bool XINDEX::GetAllSizes(PGLOBAL g,/* int &ndif,*/ int &numk)
     _makepath(fn, drive, direc, fname, ftype);
   } else {
     id = ID;
-    strcat(PlugRemoveType(fn, strcpy(fn, defp->GetOfn())), ftype);
+    safe_strcat(PlugRemoveType(fn, defp->GetOfn()), sizeof(fn), ftype);
   } // endif sep
 
   PlugSetPath(fn, fn, Tdbp->GetPath());

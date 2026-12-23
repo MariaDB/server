@@ -6,6 +6,7 @@
 /* COPYRIGHT:                                                          */
 /* ----------                                                          */
 /*  (C) Copyright to the author Olivier BERTRAND          1998-2020    */
+/*  Copyright (c) 2013, 2026, MariaDB plc.                             */
 /*                                                                     */
 /* WHAT THIS PROGRAM DOES:                                             */
 /* -----------------------                                             */
@@ -205,7 +206,7 @@ bool DOSDEF::GetOptFileName(PGLOBAL g, char *filename)
     } // endswitch Ftype
 
   PlugSetPath(filename, Ofn, GetPath());
-  strcat(PlugRemoveType(filename, filename), ftype);
+  safe_strcat(PlugRemoveType(filename, filename), _MAX_PATH, ftype);
   return false;
   } // end of GetOptFileName
 

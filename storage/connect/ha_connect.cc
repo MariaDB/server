@@ -6995,13 +6995,15 @@ int ha_connect::create(const char *name, TABLE *table_arg,
         lwt[i]= tolower(options->type[i]);
 
     if (part_info) {
-      char *p;
+      const char *p= strrchr(name, slash) + 1;
 
-      strcpy(dbpath, name);
-      p= strrchr(dbpath, slash);
-      strncpy(partname, ++p, sizeof(partname) - 1);
-      strcat(strcat(strcpy(buf, p), "."), lwt);
-      *p= 0;
+      strncpy(partname, p, sizeof(partname) - 1);
+
+      // With an empty file name PlugSetPath makes an empty path
+      if (snprintf(buf, sizeof(buf), "%s.%s", p, lwt) >= (int) sizeof(buf) ||
+          snprintf(dbpath, sizeof(dbpath), "%.*s", (int) (p - name),
+                   name) >= (int) sizeof(dbpath))
+        *buf= 0;
     } else {
       strcat(strcat(strcpy(buf, GetTableName()), "."), lwt);
       snprintf(g->Message, sizeof(g->Message), "No file name. Table will use %s", buf);
@@ -7182,21 +7184,20 @@ bool ha_connect::FileExists(const char *fn, bool bf)
     s= "/";
 #endif  // !_WIN32
     if (IsPartitioned()) {
-      if (const char *p= strstr(fn, "%s"))
+      if (const char *p= strstr(fn, "%s")) {
         snprintf(tfn, sizeof(tfn), "%.*s%s%s", (int) (p - fn), fn,
                  GetPartName(), p + 2);
-      else
-        snprintf(tfn, sizeof(tfn), "%s", fn);
+        fn= tfn;
+      } // endif p
 
       // This is to avoid an initialization error raised by the
       // test on check_table_flags made in ha_partition::open
       // that can fail if some partition files are empty.
       b= true;
-    } else
-      strcpy(tfn, fn);
+    } // endif IsPartitioned
 
     strcat(strcat(strcat(strcpy(path, "."), s), table->s->db.str), s);
-    PlugSetPath(filename, tfn, path);
+    PlugSetPath(filename, fn, path);
     n= stat(filename, &info);
 
     if (n < 0) {

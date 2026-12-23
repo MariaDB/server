@@ -7,6 +7,7 @@
 /* ----------                                                          */
 /*  (C) Copyright to PlugDB Software Development          2003 - 2017  */
 /*  Author: Olivier BERTRAND                                           */
+/*  Copyright (c) 2013, 2026, MariaDB plc.                             */
 /*                                                                     */
 /* WHAT THIS PROGRAM DOES:                                             */
 /* -----------------------                                             */
@@ -37,6 +38,7 @@
 /*  Include relevant section of system dependant header files.         */
 /***********************************************************************/
 #include "my_global.h"
+#include "m_string.h"
 #if defined(_WIN32)
 #include <stdlib.h>
 #include <stdio.h>
@@ -756,7 +758,7 @@ int TDBDIR::GetMaxSize(PGLOBAL g)
       } // endif dir
 
     while ((Entry = readdir(Dir))) {
-      strcat(strcpy(Fpath, Direc), Entry->d_name);
+      snprintf(Fpath, sizeof(Fpath), "%s%s", Direc, Entry->d_name);
 
       if (lstat(Fpath, &Fileinfo) < 0) {
         snprintf(g->Message, sizeof(g->Message), "%s: %s", Fpath, strerror(errno));
@@ -854,7 +856,7 @@ int TDBDIR::ReadDB(PGLOBAL g)
   while (rc == RC_NF)
     if ((Entry = readdir(Dir))) {
       // We need the Fileinfo structure to get info about the file
-      strcat(strcpy(Fpath, Direc), Entry->d_name);
+      snprintf(Fpath, sizeof(Fpath), "%s%s", Direc, Entry->d_name);
 
       if (lstat(Fpath, &Fileinfo) < 0) {
         snprintf(g->Message, sizeof(g->Message), "%s: %s", Fpath, strerror(errno));
@@ -1160,7 +1162,7 @@ int TDBSDR::FindInDir(PGLOBAL g)
     } // endif dir
 
   while ((Entry = readdir(dir))) {
-    strcat(strcpy(Fpath, Direc), Entry->d_name);
+    snprintf(Fpath, sizeof(Fpath), "%s%s", Direc, Entry->d_name);
 
     if (lstat(Fpath, &Fileinfo) < 0) {
       snprintf(g->Message, sizeof(g->Message), "%s: %s", Fpath, strerror(errno));
@@ -1168,7 +1170,8 @@ int TDBSDR::FindInDir(PGLOBAL g)
       return -1;
     } else if (S_ISDIR(Fileinfo.st_mode) && *Entry->d_name != '.') {
       // Look in the name sub-directory
-      strcat(strcat(Direc, Entry->d_name), "/");
+      safe_strcat(Direc, sizeof(Direc), Entry->d_name);
+      safe_strcat(Direc, sizeof(Direc), "/");
 
       if ((k= FindInDir(g)) < 0) {
         closedir(dir);
@@ -1292,7 +1295,7 @@ int TDBSDR::ReadDB(PGLOBAL g)
   while (rc == RC_NF)
     if ((Entry = readdir(Sub->D))) {
       // We need the Fileinfo structure to get info about the file
-      strcat(strcpy(Fpath, Direc), Entry->d_name);
+      snprintf(Fpath, sizeof(Fpath), "%s%s", Direc, Entry->d_name);
 
       if (lstat(Fpath, &Fileinfo) < 0) {
         snprintf(g->Message, sizeof(g->Message), "%s: %s", Fpath, strerror(errno));
@@ -1312,7 +1315,8 @@ int TDBSDR::ReadDB(PGLOBAL g)
         Sub = Sub->Next;
         Sub->D = NULL;
         Sub->Len = strlen(Direc);
-        strcat(strcat(Direc, Entry->d_name), "/");
+        safe_strcat(Direc, sizeof(Direc), Entry->d_name);
+        safe_strcat(Direc, sizeof(Direc), "/");
         goto again;
       } else if (S_ISREG(Fileinfo.st_mode))
         // Test whether the file name matches the table name filter

@@ -75,6 +75,7 @@
 /***********************************************************************/
 #define STORAGE                     /* Initialize global variables     */
 
+#include "my_sys.h"
 #include "m_string.h"
 #include "osutil.h"
 #include "global.h"
@@ -215,28 +216,15 @@ PGLOBAL PlugExit(PGLOBAL g)
 
 /***********************************************************************/
 /*  Remove the file type from a file name.                             */
-/*  Note: this routine is not really implemented for Unix.             */
+/*  The size of pBuff must be _MAX_PATH, it can be the same as FileName.*/
 /***********************************************************************/
 LPSTR PlugRemoveType(LPSTR pBuff, LPCSTR FileName)
 {
-#if defined(_WIN32)
-  char drive[_MAX_DRIVE];
-#else
-  char *drive = NULL;
-#endif
-  char direc[_MAX_DIR];
-  char fname[_MAX_FNAME];
-  char ftype[_MAX_EXT];
+  size_t len = fn_ext2(FileName) - FileName;
 
-  _splitpath(FileName, drive, direc, fname, ftype);
-
-  if (trace(2)) {
-    htrc("after _splitpath: FileName=%-.256s\n", FileName);
-    htrc("drive=%-.256s dir=%-.256s fname=%-.256s ext=%-.256s\n",
-          SVP(drive), direc, fname, ftype);
-    } // endif trace
-
-  _makepath(pBuff, drive, direc, fname, "");
+  set_if_smaller(len, _MAX_PATH - 1);
+  memmove(pBuff, FileName, len);
+  pBuff[len] = '\0';
 
   if (trace(2))
     htrc("buff='%-.256s'\n", pBuff);
@@ -255,20 +243,29 @@ BOOL PlugIsAbsolutePath(LPCSTR path)
 }
 
 /***********************************************************************/
+/*  Check whether the directory part of a file name starts with a      */
+/*  slash. On Unix it is a backslash, that _fullpath converts, because */
+/*  names that start with a slash are absolute paths.                  */
+/***********************************************************************/
+static bool IsRootedPath(LPCSTR path)
+{
+#if defined(_WIN32)
+  return *path == '/' || *path == '\\';
+#else
+  return *path == '\\' && strchr(path, '/');
+#endif
+} // end of IsRootedPath
+
+/***********************************************************************/
 /*  Set the full path of a file relatively to a given path.            */
-/*  Note: this routine is not really implemented for Unix.             */
+/*  The size of pBuff must be _MAX_PATH, it can be the same buffer as  */
+/*  FileName. pBuff is set to an empty string if the path is too long. */
 /***********************************************************************/
 LPCSTR PlugSetPath(LPSTR pBuff, LPCSTR prefix, LPCSTR FileName, LPCSTR defpath)
 {
   char newname[_MAX_PATH];
-  char direc[_MAX_DIR], defdir[_MAX_DIR], tmpdir[_MAX_DIR];
-  char fname[_MAX_FNAME];
-  char ftype[_MAX_EXT];
-#if defined(_WIN32)
-  char drive[_MAX_DRIVE], defdrv[_MAX_DRIVE];
-#else
-  char *drive = NULL, *defdrv = NULL;
-#endif
+  int  len;
+  bool full = true;
 
 	if (trace(2))
 		htrc("prefix=%-.256s fn=%-.256s path=%-.256s\n", prefix, FileName, defpath);
@@ -279,94 +276,56 @@ LPCSTR PlugSetPath(LPSTR pBuff, LPCSTR prefix, LPCSTR FileName, LPCSTR defpath)
 		return FileName;
 	}
 
-  if (!strncmp(FileName, "//", 2) || !strncmp(FileName, "\\\\", 2)) {
-    strcpy(pBuff, FileName);       // Remote file
-    return pBuff;
-    } // endif
-
-  if (PlugIsAbsolutePath(FileName))
+  if (!strncmp(FileName, "//", 2) || !strncmp(FileName, "\\\\", 2) ||
+      PlugIsAbsolutePath(FileName))
   {
-    strcpy(pBuff, FileName); // FileName includes absolute path
+    if (pBuff != FileName)
+      strcpy(pBuff, FileName);       // Remote file or absolute path
     return pBuff;
   } // endif
-  
+
 #if !defined(_WIN32)
-  if (*FileName == '~') {
-    if (_fullpath(pBuff, FileName, _MAX_PATH)) {
-      if (trace(2))
-        htrc("pbuff='%-.256s'\n", pBuff);
-
-     return pBuff;
-    } else
-      return FileName;     // Error, return unchanged name
-      
-    } // endif FileName  
+  if (*FileName == '~')
+    len = snprintf(newname, sizeof(newname), "%s", FileName);
+  else
 #endif   // !_WIN32
-  
-  if (prefix && strcmp(prefix, ".") && !PlugIsAbsolutePath(defpath))
-  {
-    char tmp[_MAX_PATH];
-    int len= snprintf(tmp, sizeof(tmp) - 1, "%s%s%s",
-                      prefix, defpath, FileName);
-    memcpy(pBuff, tmp, (size_t) len);
-    pBuff[len]= '\0';
-    return pBuff;
-  }
+  if (prefix && strcmp(prefix, ".") && !PlugIsAbsolutePath(defpath)) {
+    len = snprintf(newname, sizeof(newname), "%s%s%s",
+                   prefix, defpath, FileName);
+    full = false;
+  } else if (IsRootedPath(FileName)) {
+    // Only the drive is taken from defpath
+    bool drive = IF_WIN(defpath && PlugIsAbsolutePath(defpath), false);
 
-  _splitpath(FileName, drive, direc, fname, ftype);
+    len = snprintf(newname, sizeof(newname), "%.*s%s",
+                   (drive) ? 2 : 0, (drive) ? defpath : "", FileName);
+  } else {
+    const char *dir = (defpath && *defpath) ? defpath : "./";
+    char c = dir[strlen(dir) - 1];
 
-  if (defpath) {
-    char c = defpath[strlen(defpath) - 1];
+    len = snprintf(newname, sizeof(newname), "%s%s%s",
+                   dir, (c != '/' && c != '\\') ? "/" : "", FileName);
+  } // endif's
 
-    strcpy(tmpdir, defpath);
-
-    if (c != '/' && c != '\\')
-      strcat(tmpdir, "/");
-
-  } else
-    strcpy(tmpdir, "./");
-
-  _splitpath(tmpdir, defdrv, defdir, NULL, NULL);
-
-  if (trace(2)) {
-    htrc("after _splitpath: FileName=%-.256s\n", FileName);
-#if defined(_WIN32)
-    htrc("drive=%-.256s dir=%-.256s fname=%-.256s ext=%-.256s\n", drive, direc, fname, ftype);
-    htrc("defdrv=%-.256s defdir=%-.256s\n", defdrv, defdir);
-#else
-    htrc("dir=%-.256s fname=%-.256s ext=%-.256s\n", direc, fname, ftype);
-#endif
-    } // endif trace
-
-  if (drive && !*drive)
-    strcpy(drive, defdrv);
-
-  switch (*direc) {
-    case '\0':
-      snprintf(direc, sizeof(direc), "%s", defdir);
-      break;
-    case '\\':
-    case '/':
-      break;
-    default:
-      // This supposes that defdir ends with a SLASH
-      safe_strcat(defdir, sizeof(defdir), direc);
-      snprintf(direc, sizeof(direc), "%s", defdir);
-    } // endswitch
-
-  _makepath(newname, drive, direc, fname, ftype);
+  if (len >= (int)sizeof(newname)) {
+    *pBuff = '\0';
+    return FileName;
+  } // endif len
 
   if (trace(2))
     htrc("newname='%-.256s'\n", newname);
 
-  if (_fullpath(pBuff, newname, _MAX_PATH)) {
-    if (trace(2))
-      htrc("pbuff='%-.256s'\n", pBuff);
-
-    return pBuff;
-  } else
+  if (!full)
+    strcpy(pBuff, newname);
+  else if (!_fullpath(pBuff, newname, _MAX_PATH)) {
+    *pBuff = '\0';
     return FileName;     // Error, return unchanged name
+  } // endif's
 
+  if (trace(2))
+    htrc("pbuff='%-.256s'\n", pBuff);
+
+  return pBuff;
 } // end of PlugSetPath
 
 #if defined(XMSG)
