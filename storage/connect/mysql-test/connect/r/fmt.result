@@ -66,3 +66,94 @@ ID	NAME	DEPNO	SALARY
 12345	BERTRAND	200	5009.13
 345		67	19000.25
 DROP TABLE t1;
+#
+# MDEV-43350 CONNECT: server crashes reading an FMT table with an unexpected FIELD_FORMAT
+#
+# one %n
+create table t1 (a char(60) not null field_format='  %s%n') engine=connect table_type=fmt file_name='funny.txt';
+select * from t1;
+ERROR HY000: Got error 174 'Bad format for field 1 of t1' from CONNECT
+drop table t1;
+create table t1 (a char(60) not null field_format='%n%s%s') engine=connect table_type=fmt file_name='funny.txt';
+select * from t1;
+ERROR HY000: Got error 174 'Bad format for field 1 of t1' from CONNECT
+drop table t1;
+# too many %n
+create table t1 (a char(60) not null field_format='%n%s%n%n%n%n%n%n') engine=connect table_type=fmt file_name='funny.txt';
+select * from t1;
+ERROR HY000: Got error 174 'Bad format for field 1 of t1' from CONNECT
+drop table t1;
+# %n after a conversion that ends with %
+create table t1 (a char(60) not null field_format='%n%s%n%*%%n%*%%n') engine=connect table_type=fmt file_name='funny.txt';
+select * from t1;
+ERROR HY000: Got error 174 'Bad format for field 1 of t1' from CONNECT
+drop table t1;
+create table t1 (a char(60) not null field_format='%n%s%n%5%%n%5%%n') engine=connect table_type=fmt file_name='funny.txt';
+select * from t1;
+ERROR HY000: Got error 174 'Bad format for field 1 of t1' from CONNECT
+drop table t1;
+# %n with a length modifier
+create table t1 (a char(60) not null field_format='%n%lln%s%n') engine=connect table_type=fmt file_name='funny.txt';
+select * from t1;
+ERROR HY000: Got error 174 'Bad format for field 1 of t1' from CONNECT
+drop table t1;
+# numbered argument
+create table t1 (a char(60) not null field_format='%n%3$s%n') engine=connect table_type=fmt file_name='funny.txt';
+select * from t1;
+ERROR HY000: Got error 122 'Bad format line 1 field 1 of t1' from CONNECT
+drop table t1;
+# %m is not the last
+create table t1 (a char(60) not null field_format='%n%s%m,') engine=connect table_type=fmt file_name='funny.txt';
+select * from t1;
+ERROR HY000: Got error 174 'Bad format for field 1 of t1' from CONNECT
+drop table t1;
+# incomplete conversions
+create table t1 (a char(60) not null field_format='%n%d%n%[^,') engine=connect table_type=fmt file_name='funny.txt';
+select * from t1;
+ERROR HY000: Got error 174 'Bad format for field 1 of t1' from CONNECT
+drop table t1;
+create table t1 (a char(60) not null field_format='%n%d%n %') engine=connect table_type=fmt file_name='funny.txt';
+select * from t1;
+ERROR HY000: Got error 174 'Bad format for field 1 of t1' from CONNECT
+drop table t1;
+# correct formats
+create table t1 (a char(60) not null field_format='%n%*d%n,%s') engine=connect table_type=fmt file_name='funny.txt';
+select * from t1;
+a
+12345
+56
+345
+drop table t1;
+create table t1 (
+id int not null field_format=' %n%5ld%n %*[,]',
+name char(16) not null field_format=" '%n%20[^]']%n' , ",
+depno int not null field_format='#%n%d%n',
+salary double(12,2) not null field_format=' ; %n%lf%n'
+) engine=connect table_type=fmt file_name='funny.txt';
+select * from t1;
+id	name	depno	salary
+12345	BERTRAND	200	5009.13
+56	POIROT-DELMOTTE	4256	18009.00
+345	TRUCMUCHE	67	19000.25
+drop table t1;
+# literal % and an optional last field
+create table t1 (
+a int not null field_format='%n%d%n%%n',
+b char(10) not null field_format=',%n%[]of]%m'
+) engine=connect table_type=fmt file_name='t1.txt';
+select * from t1;
+a	b
+5	foo
+6	
+drop table t1;
+# many conversions in a field, % in a set
+create table t1 (
+size char(10) not null field_format='%n%u%[KMG]%n ',
+name char(10) not null field_format='%n%[^%]%n%%'
+) engine=connect table_type=fmt file_name='t1.txt';
+select * from t1;
+size	name
+15K	a*b
+7M	c
+drop table t1;
+# End of 10.11 tests
