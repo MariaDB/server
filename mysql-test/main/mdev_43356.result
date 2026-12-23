@@ -1,0 +1,45 @@
+#
+# MDEV-43356: Prepared statement loses covering index scan
+#
+CREATE TABLE t1 (a INT, b INT, KEY(a)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,1),(2,2);
+PREPARE s FROM 'EXPLAIN SELECT a FROM t1';
+EXECUTE s;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	index	NULL	a	5	NULL	#	Using index
+SELECT b FROM t1;
+b
+1
+2
+EXECUTE s;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	index	NULL	a	5	NULL	#	Using index
+DEALLOCATE PREPARE s;
+PREPARE s FROM 'EXPLAIN SELECT a FROM t1 IGNORE INDEX(a)';
+EXECUTE s;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	#	
+SELECT a FROM t1;
+a
+1
+2
+EXECUTE s;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	#	
+DEALLOCATE PREPARE s;
+PREPARE s FROM 'EXPLAIN SELECT a,b FROM t1';
+EXECUTE s;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	#	
+SELECT a FROM t1;
+a
+1
+2
+EXECUTE s;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	#	
+DEALLOCATE PREPARE s;
+DROP TABLE t1;
+#
+# End of MDEV-43356 test
+#

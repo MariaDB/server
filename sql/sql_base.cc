@@ -8645,6 +8645,7 @@ bool setup_tables(THD *thd, Name_resolution_context *context,
         if (!(tbl->file->ha_table_flags() & HA_CAN_MULTISTEP_MERGE) ||
             !tbl->pos_in_table_list)
           tbl->pos_in_table_list= table_list;
+        tbl->covering_keys= tbl->s->keys_for_keyread;
         if (table_list->process_index_hints(table_list->table))
           DBUG_RETURN(1);
       }
