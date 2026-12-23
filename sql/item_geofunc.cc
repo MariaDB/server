@@ -2543,6 +2543,37 @@ longlong Item_func_srid::val_int()
 }
 
 
+String *Item_func_srid_set::val_str(String *str)
+{
+  DBUG_ASSERT(fixed());
+  String *swkb= args[0]->val_str(&tmp_value);
+  Longlong_hybrid_null srid= args[1]->to_longlong_hybrid_null();
+  Geometry_buffer buffer;
+
+  if ((null_value= (args[0]->null_value || srid.is_null() ||
+                    !Geometry::construct(&buffer,
+                                         swkb->ptr(), swkb->length()))))
+    return 0;
+
+  /* An SRID is stored as uint32: reject values that do not fit */
+  if (srid.neg() || srid.abs() > UINT_MAX32)
+  {
+    my_error(ER_DATA_OUT_OF_RANGE, MYF(0), "SRID", func_name());
+    null_value= true;
+    return 0;
+  }
+
+  str->set_charset(&my_charset_bin);
+  if (str->copy(*swkb))
+  {
+    null_value= true;                           /* purecov: inspected */
+    return 0;                                   /* purecov: inspected */
+  }
+  int4store(const_cast<char *>(str->ptr()), (uint32) srid.value());
+  return str;
+}
+
+
 double Item_func_distance::val_real()
 {
   bool cur_point_edge;
@@ -4621,6 +4652,37 @@ protected:
 };
 
 
+/* ST_SRID(g) returns the SRID, ST_SRID(g, srid) sets it */
+class Create_func_st_srid : public Create_native_func
+{
+public:
+  Item *create_native(THD *thd, const LEX_CSTRING *name,
+                      List<Item> *item_list) override
+  {
+    uint arg_count= item_list ? item_list->elements : 0;
+    switch (arg_count) {
+    case 1:
+      return new (thd->mem_root) Item_func_srid(thd, item_list->pop());
+    case 2:
+    {
+      Item *param_1= item_list->pop();
+      Item *param_2= item_list->pop();
+      return new (thd->mem_root) Item_func_srid_set(thd, param_1, param_2);
+    }
+    default:
+      my_error(ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT, MYF(0), name->str);
+      return NULL;
+    }
+  }
+
+  static Create_func_st_srid s_singleton;
+
+protected:
+  Create_func_st_srid() = default;
+  ~Create_func_st_srid() override = default;
+};
+
+
 class Create_func_startpoint : public Create_func_arg1
 {
 public:
@@ -4791,6 +4853,7 @@ Create_func_pointn Create_func_pointn::s_singleton;
 Create_func_pointonsurface Create_func_pointonsurface::s_singleton;
 Create_func_relate Create_func_relate::s_singleton;
 Create_func_srid Create_func_srid::s_singleton;
+Create_func_st_srid Create_func_st_srid::s_singleton;
 Create_func_startpoint Create_func_startpoint::s_singleton;
 Create_func_symdifference Create_func_symdifference::s_singleton;
 Create_func_touches Create_func_touches::s_singleton;
@@ -4963,7 +5026,7 @@ static Native_func_registry func_array_geom[] =
   { { STRING_WITH_LEN("ST_POLYGONFROMTEXT") }, GEOM_BUILDER(Create_func_geometry_from_text)},
   { { STRING_WITH_LEN("ST_POLYGONFROMWKB") }, GEOM_BUILDER(Create_func_geometry_from_wkb)},
   { { STRING_WITH_LEN("ST_RELATE") }, GEOM_BUILDER(Create_func_relate)},
-  { { STRING_WITH_LEN("ST_SRID") }, GEOM_BUILDER(Create_func_srid)},
+  { { STRING_WITH_LEN("ST_SRID") }, GEOM_BUILDER(Create_func_st_srid)},
   { { STRING_WITH_LEN("ST_STARTPOINT") }, GEOM_BUILDER(Create_func_startpoint)},
   { { STRING_WITH_LEN("ST_SYMDIFFERENCE") }, GEOM_BUILDER(Create_func_symdifference)},
   { { STRING_WITH_LEN("ST_TOUCHES") }, GEOM_BUILDER(Create_func_touches)},

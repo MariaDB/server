@@ -5817,3 +5817,154 @@ t
 #
 # End of 11.6 tests
 #
+#
+# MDEV-43887 ST_SRID() does not accept MySQL's two-argument form
+# ST_SRID(g, srid)
+#
+SELECT ST_SRID(ST_SRID(POINT(1,2), 4326)) AS srid,
+ST_AsText(ST_SRID(POINT(1,2), 4326)) AS g;
+srid	g
+4326	POINT(1 2)
+# The SRID is replaced, the geometry is not changed
+SET @g= ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 0))', 3857);
+SELECT ST_SRID(ST_SRID(@g, 0)) AS s0, ST_SRID(ST_SRID(@g, 4294967295)) = 4294967295 AS smax,
+ST_AsWKB(ST_SRID(@g, 4326)) = ST_AsWKB(@g) AS same_wkb,
+ST_SRID(ST_SRID(@g, 4326)) = ST_SRID(ST_GeomFromWKB(ST_AsWKB(@g), 4326)) AS like_wkb;
+s0	smax	same_wkb	like_wkb
+0	1	1	1
+# NULL or invalid geometry, NULL SRID
+SELECT ST_SRID(NULL, 4326) AS n1, ST_SRID(POINT(1,2), NULL) AS n2,
+ST_SRID(0x41, 4326) AS bad, ST_SRID(NULL, -1) AS n_bad_srid;
+n1	n2	bad	n_bad_srid
+NULL	NULL	NULL	NULL
+# SRID out of range
+SELECT ST_SRID(POINT(1,2), -1);
+ERROR 22003: SRID value is out of range in 'st_srid'
+SELECT ST_SRID(POINT(1,2), 4294967296);
+ERROR 22003: SRID value is out of range in 'st_srid'
+SELECT ST_SRID(POINT(1,2), 18446744073709551615);
+ERROR 22003: SRID value is out of range in 'st_srid'
+SELECT ST_SRID(POINT(1,2), 9223372036854775808);
+ERROR 22003: SRID value is out of range in 'st_srid'
+SELECT ST_SRID(POINT(1,2), -9223372036854775808);
+ERROR 22003: SRID value is out of range in 'st_srid'
+# Wrong argument count and types
+SELECT ST_SRID(POINT(1,2), 4326, 0);
+ERROR 42000: Incorrect parameter count in the call to native function 'ST_SRID'
+SELECT ST_SRID();
+ERROR 42000: Incorrect parameter count in the call to native function 'ST_SRID'
+SELECT ST_SRID(POINT(1,2), POINT(1,2));
+ERROR HY000: Illegal parameter data type point for operation 'st_srid'
+SELECT ST_SRID(1, 4326);
+ERROR HY000: Illegal parameter data type int for operation 'st_srid'
+# Only ST_SRID has the two-argument form, not the older SRID
+SELECT SRID(POINT(1,2), 4326);
+ERROR 42000: Incorrect parameter count in the call to native function 'SRID'
+SELECT SRID(ST_SRID(POINT(1,2), 7)) AS s;
+s
+7
+# Non-integer SRIDs
+SELECT ST_SRID(ST_SRID(POINT(1,2), 4326.6)) AS dec_srid,
+ST_SRID(ST_SRID(POINT(1,2), '4326')) AS str_srid;
+dec_srid	str_srid
+4327	4326
+SELECT ST_SRID(ST_SRID(POINT(1,2), '4326abc')) AS junk_srid;
+junk_srid
+4326
+Warnings:
+Warning	1292	Truncated incorrect INTEGER value: '4326abc'
+SELECT ST_SRID(POINT(1,2), 1e30);
+ERROR 22003: SRID value is out of range in 'st_srid'
+# SRID from a prepared statement parameter
+PREPARE s FROM 'SELECT ST_SRID(ST_SRID(POINT(1,2), ?)) AS s';
+SET @a= 99;
+EXECUTE s USING @a;
+s
+99
+SET @a= -1;
+EXECUTE s USING @a;
+ERROR 22003: SRID value is out of range in 'st_srid'
+SET @a= 18446744073709551615;
+EXECUTE s USING @a;
+ERROR 22003: SRID value is out of range in 'st_srid'
+SET @a= NULL;
+EXECUTE s USING @a;
+s
+NULL
+DEALLOCATE PREPARE s;
+# SRID from BIGINT UNSIGNED and DECIMAL columns
+CREATE TABLE t1 (u BIGINT UNSIGNED, d DECIMAL(30,0));
+INSERT INTO t1 VALUES (4294967295, 4294967295);
+SELECT ST_SRID(ST_SRID(POINT(1,2), u)) = 4294967295 AS u_max,
+ST_SRID(ST_SRID(POINT(1,2), d)) = 4294967295 AS d_max FROM t1;
+u_max	d_max
+1	1
+UPDATE t1 SET u= 18446744073709551615, d= 4294967296;
+SELECT ST_SRID(POINT(1,2), u) FROM t1;
+ERROR 22003: SRID value is out of range in 'st_srid'
+SELECT ST_SRID(POINT(1,2), d) FROM t1;
+ERROR 22003: SRID value is out of range in 'st_srid'
+# DECIMAL beyond BIGINT, and negative fractions
+UPDATE t1 SET d= 99999999999999999999;
+SELECT ST_SRID(POINT(1,2), d) FROM t1;
+ERROR 22003: SRID value is out of range in 'st_srid'
+UPDATE t1 SET d= -99999999999999999999;
+SELECT ST_SRID(POINT(1,2), d) FROM t1;
+ERROR 22003: SRID value is out of range in 'st_srid'
+SELECT ST_SRID(ST_SRID(POINT(1,2), -0.4)) AS round_to_0;
+round_to_0
+0
+SELECT ST_SRID(POINT(1,2), -0.5);
+ERROR 22003: SRID value is out of range in 'st_srid'
+DROP TABLE t1;
+# Out of range SRID in INSERT IGNORE is still an error,
+# like an overflow in arithmetic
+CREATE TABLE t1 (g GEOMETRY);
+INSERT IGNORE INTO t1 VALUES (ST_SRID(POINT(1,2), -5));
+ERROR 22003: SRID value is out of range in 'st_srid'
+INSERT IGNORE INTO t1 VALUES (18446744073709551615 + 1);
+ERROR 22003: BIGINT UNSIGNED value is out of range in '18446744073709551615 + 1'
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+0
+DROP TABLE t1;
+# Stored values, a typed column, a view and a generated column
+CREATE TABLE t1 (id INT, g GEOMETRY, s INT UNSIGNED);
+INSERT INTO t1 VALUES (1, POINT(1,1), 4326), (2, NULL, 4326),
+(3, ST_GeomFromText('LINESTRING(0 0,1 1)', 7), 0);
+SELECT id, ST_SRID(ST_SRID(g, s)) AS srid, ST_AsText(ST_SRID(g, s)) AS g
+FROM t1 ORDER BY id;
+id	srid	g
+1	4326	POINT(1 1)
+2	NULL	NULL
+3	0	LINESTRING(0 0,1 1)
+CREATE TABLE t2 (p POINT);
+INSERT INTO t2 VALUES (ST_SRID(POINT(5,6), 4326));
+SELECT ST_SRID(p), ST_AsText(p) FROM t2;
+ST_SRID(p)	ST_AsText(p)
+4326	POINT(5 6)
+CREATE VIEW v1 AS SELECT ST_SRID(g, 4326) AS g4326, ST_SRID(g) AS s FROM t1;
+SHOW CREATE VIEW v1;
+View	Create View	character_set_client	collation_connection
+v1	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v1` AS select st_srid(`t1`.`g`,4326) AS `g4326`,srid(`t1`.`g`) AS `s` from `t1`	utf8mb4	utf8mb4_uca1400_ai_ci
+SELECT ST_SRID(g4326), s FROM v1 ORDER BY 1, 2;
+ST_SRID(g4326)	s
+NULL	NULL
+4326	0
+4326	7
+CREATE TABLE t3 (g GEOMETRY, g4326 GEOMETRY AS (ST_SRID(g, 4326)) VIRTUAL);
+INSERT INTO t3 (g) VALUES (POINT(1,2));
+SELECT ST_SRID(g), ST_SRID(g4326), ST_AsText(g4326) FROM t3;
+ST_SRID(g)	ST_SRID(g4326)	ST_AsText(g4326)
+0	4326	POINT(1 2)
+SHOW CREATE TABLE t3;
+Table	Create Table
+t3	CREATE TABLE `t3` (
+  `g` geometry DEFAULT NULL,
+  `g4326` geometry GENERATED ALWAYS AS (st_srid(`g`,4326)) VIRTUAL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+DROP VIEW v1;
+DROP TABLE t1, t2, t3;
+#
+# End of 13.3 tests
+#
