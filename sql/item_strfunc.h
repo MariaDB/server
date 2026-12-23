@@ -1880,7 +1880,7 @@ public:
   bool fix_length_and_dec(THD *thd) override
   {
     collation.set(&my_charset_bin);
-    max_length=args[0]->max_length;
+    max_length= args[0]->max_octet_length_for_string();
     return FALSE;
   }
   void print(String *str, enum_query_type query_type) override;

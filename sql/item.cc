@@ -1379,7 +1379,8 @@ Item *Item_num::safe_charset_converter(THD *thd, CHARSET_INFO *tocs)
     return this;
   
   Item *conv;
-  if ((conv= const_charset_converter(thd, tocs, true)))
+  if ((conv= const_charset_converter(thd, tocs, true)) &&
+      conv->max_char_length() < max_char_length())
     conv->fix_char_length(max_char_length());
   return conv;
 }
@@ -3951,6 +3952,61 @@ Item *Item_decimal::clone_constant(THD *thd) const
 {
   return new (thd->mem_root) Item_decimal(thd, name.str, &decimal_value, decimals,
                                          max_length);
+}
+
+
+/*
+  Size a string conversion without changing numeric metadata. Only format
+  actual literals here. A parameter or variable can change between rows
+  or executions, even when it currently reports CONST_ITEM.
+*/
+uint32 Item::real_string_length()
+{
+  DBUG_ASSERT(result_type() == REAL_RESULT);
+  Item *arg= real_item()->this_item()->real_item();
+  if (Item_float *literal= dynamic_cast<Item_float *>(arg))
+  {
+    StringBuffer<FLOATING_POINT_BUFFER> buffer;
+    uint32 length= literal->val_str(&buffer)->length();
+    return MY_MAX(length, max_length);
+  }
+
+  /*
+    Binary protocol FLOAT parameters are promoted to double. A typed NULL
+    clears decimals and max_length, even when later rows have real values.
+  */
+  if (dynamic_cast<const Item_param *>(arg))
+    return MY_GCVT_MAX_FIELD_WIDTH;
+
+  bool is_float= type_handler() == &type_handler_float;
+  uint32 length;
+  if (decimals >= FLOATING_POINT_DECIMALS)
+  {
+    // Float::to_string() limits my_gcvt() to FLT_DIG significant digits.
+    length= is_float ? FLT_DIG + 2 + MAX_DECPT_FOR_F_FORMAT :
+                       MY_GCVT_MAX_FIELD_WIDTH;
+  }
+  else
+  {
+    /*
+      Fixed-scale columns count digits, not the sign or decimal point.
+      Expressions such as IF() and scalar subqueries may inherit this width.
+      Allow a leading zero for M=D or a carry when the upper bound rounds
+      to a power of ten. Unbounded temporary fields can use all integer digits.
+    */
+    uint32 digits= max_length;
+    const Item_field *field_item= dynamic_cast<const Item_field *>(arg);
+    const Field_real *field= field_item ?
+      dynamic_cast<const Field_real *>(field_item->field) : nullptr;
+    if (field && field->has_unbounded_range)
+      digits= type_handler()->Item_decimal_notation_int_digits(this) + decimals;
+    else if (digits == decimals ||
+             digits > (uint32) (is_float ? FLT_DIG : DBL_DIG))
+      digits++;
+    length= digits + !unsigned_flag + (decimals != 0);
+  }
+  // Preserve the declared width, including ZEROFILL padding.
+  return MY_MAX(length, max_length);
 }
 
 

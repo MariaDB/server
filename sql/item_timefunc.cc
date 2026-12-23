@@ -3299,6 +3299,8 @@ void Item_char_typecast::fix_length_and_dec_numeric()
   fix_length_and_dec_internal(from_cs= cast_cs->mbminlen == 1 ?
                                        cast_cs :
                                        &my_charset_latin1);
+  if (!has_explicit_length() && args[0]->result_type() == REAL_RESULT)
+    fix_char_length(args[0]->real_string_length());
   set_func_handler(&item_char_typecast_func_handler);
 }
 

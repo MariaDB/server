@@ -1987,6 +1987,18 @@ public:
   virtual cond_result eq_cmp_result() const { return COND_OK; }
   inline uint float_length(uint decimals_par) const
   { return decimals < FLOATING_POINT_DECIMALS ? (DBL_DIG+2+decimals_par) : DBL_DIG+8;}
+  /*
+    String results need room for val_str(), which can be wider than the
+    numeric display width. REAL values are formatted using ASCII digits.
+  */
+  uint32 real_string_length();
+  uint32 max_char_length_for_string()
+  {
+    return result_type() == REAL_RESULT ? real_string_length() :
+                                          max_char_length();
+  }
+  uint32 max_octet_length_for_string()
+  { return result_type() == REAL_RESULT ? real_string_length() : max_length; }
   /* Returns total number of decimal digits */
   decimal_digits_t decimal_precision() const override
   {
