@@ -562,6 +562,7 @@ sp_head::sp_head(MEM_ROOT *mem_root_arg, sp_package *parent,
      an assert when this is done.
    */
    m_qname(null_clex_str),
+   m_cache_key(null_clex_str),
    m_params(null_clex_str),
    m_body(null_clex_str),
    m_body_utf8(null_clex_str),
@@ -656,6 +657,14 @@ sp_package::~sp_package()
   if (m_current_routine)
     sp_head::destroy(m_current_routine->sphead);
   delete m_rcontext;
+}
+
+
+bool sp_head::init_qname()
+{
+  return !(m_qname= to_identifier_chain2().
+                      make_qname_casedn_part1(&main_mem_root)).str ||
+         !(m_cache_key= sp_cache_make_key(&main_mem_root, this)).str;
 }
 
 
@@ -1023,8 +1032,12 @@ sp_head::create_result_field(uint field_max_length,
     has not been called yet. It's called after create_result_field().
 
     2b. During EXEC:
-    field_max_length is set to the maximum possible octet length of the
-    RETURNS data type.
+    field_max_length is 0, because Item_func_sp::cleanup() and
+    Item_sum_sp::cleanup() reset max_length, so a value left from the
+    previous execution is not passed here.
+    Item_sum_sp::copy_or_same() (ROLLUP) is the exception: it passes
+    the max_length of an already fixed item, set according to the
+    RETURNS data type:
     - N for CHAR(N) CHARACTER SET latin1  (octet length)
     - 3*N for CHAR(N) CHARACTER SET utf8  (octet length)
     - 255 for TINYBLOB                    (octet length, not packed length !!!)

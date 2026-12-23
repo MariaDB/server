@@ -2606,12 +2606,34 @@ static Sys_var_bit Sys_skip_parallel_replication(
        SESSION_ONLY(option_bits), NO_CMD_LINE, OPTION_RPL_SKIP_PARALLEL,
        DEFAULT(FALSE));
 
+static bool check_binlog_alter_two_phase(sys_var *self, THD *thd,
+                                         set_var *var)
+{
+#ifdef WITH_WSREP
+  /*
+    Galera replicates ALTER TABLE as one TOI write set with one GTID, so it
+    can not log START ALTER and COMMIT ALTER (MDEV-42891). The global value
+    is the default for new sessions, which use the global wsrep_on. A
+    session with wsrep_on=OFF is not replicated and can set its own value.
+  */
+  if (var->value && var->save_result.ulonglong_value &&
+      (var->type == OPT_GLOBAL ? WSREP_ON : WSREP(thd)))
+  {
+    my_message(ER_WRONG_ARGUMENTS, "binlog_alter_two_phase=ON can't be set "
+               "if wsrep_on=ON", MYF(0));
+    return true;
+  }
+#endif /* WITH_WSREP */
+  return false;
+}
+
 static Sys_var_mybool Sys_binlog_alter_two_phase(
        "binlog_alter_two_phase",
        "When set, split ALTER at binary logging into 2 statements: "
        "START ALTER and COMMIT/ROLLBACK ALTER",
        SESSION_VAR(binlog_alter_two_phase), CMD_LINE(OPT_ARG),
-       DEFAULT(FALSE));
+       DEFAULT(FALSE), NO_MUTEX_GUARD, NOT_IN_BINLOG,
+       ON_CHECK(check_binlog_alter_two_phase));
 
 static bool
 check_gtid_ignore_duplicates(sys_var *self, THD *thd, set_var *var)

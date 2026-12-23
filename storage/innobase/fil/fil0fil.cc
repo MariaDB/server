@@ -2718,6 +2718,11 @@ void fsp_flags_try_adjust(fil_space_t *space, uint32_t flags)
 		mtr.write<4,mtr_t::FORCED>(*b,
 					   FSP_HEADER_OFFSET + FSP_SPACE_FLAGS
 					   + b->page.frame, flags);
+#ifdef UNIV_DEBUG
+		/* Note that this is a known log write during recovery. */
+		extern bool ibuf_upgrade_was_needed;
+		if (recv_recovery_is_on()) ibuf_upgrade_was_needed = true;
+#endif
 	}
 func_exit:
 	mtr.commit();

@@ -211,6 +211,10 @@ bool
 event_basic_identifier_equal(const LEX_CSTRING *db, const LEX_CSTRING *name,
                              Event_basic *b);
 
+bool
+event_identifier_equal(const LEX_CSTRING *db1, const LEX_CSTRING *name1,
+                       const LEX_CSTRING *db2, const LEX_CSTRING *name2);
+
 /**
   @} (End of group Event_Scheduler)
 */

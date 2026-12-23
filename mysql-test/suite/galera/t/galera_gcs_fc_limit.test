@@ -22,7 +22,9 @@ SET GLOBAL wsrep_provider_options = 'gcs.fc_limit=1';
 LOCK TABLE t1 WRITE;
 
 --connection node_1
-FLUSH STATUS;
+# Reset wsrep_flow_control_paused, so that a pause from an earlier test
+# does not satisfy the wait below. FLUSH STATUS resets only session status.
+FLUSH GLOBAL STATUS;
 INSERT INTO t1 VALUES (2,2);
 INSERT INTO t1 VALUES (3,3);
 INSERT INTO t1 VALUES (4,4);
@@ -59,3 +61,5 @@ SELECT COUNT(*) FROM t1;
 --source include/wait_until_connected_again.inc
 
 DROP TABLE t1;
+
+--source include/galera_end.inc

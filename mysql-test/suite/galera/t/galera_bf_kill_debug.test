@@ -93,6 +93,9 @@ SET DEBUG_SYNC = "now SIGNAL continue_kill";
 select * from t1;
 
 --connection node_2b
+# The applier released above is not reaped by anything, wait until it has
+# left the sync point before RESET clears the signal.
+--source include/galera_debug_sync_wait_resumed.inc
 SET DEBUG_SYNC = "RESET";
 
 drop table t1;

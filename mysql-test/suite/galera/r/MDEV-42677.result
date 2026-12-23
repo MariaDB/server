@@ -1,0 +1,32 @@
+connection node_2;
+connection node_1;
+connection node_1;
+CREATE DATABASE d1;
+CREATE TABLE d1.src (id INT PRIMARY KEY, secret VARCHAR(100)) ENGINE=InnoDB;
+INSERT INTO d1.src VALUES (1, 'SECRET');
+CREATE TABLE d1.dst (id INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE USER attacker@localhost;
+GRANT ALTER, DROP ON d1.src TO attacker@localhost;
+CREATE USER reader@localhost;
+GRANT SELECT ON d1.dst TO reader@localhost;
+DROP TABLE d1.dst;
+connect  attacker,127.0.0.1,attacker,,*NO-ONE*,$NODE_MYPORT_1;
+ALTER TABLE d1.src RENAME TO d1.dst;
+ERROR 42000: INSERT, CREATE command denied to user 'attacker'@'localhost' for table `d1`.`dst`
+connection node_1;
+CREATE TABLE d1.marker (a INT) ENGINE=InnoDB;
+connection node_2;
+# src must still exist on both nodes
+SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='d1' AND TABLE_NAME='src';
+COUNT(*)
+1
+connection node_1;
+SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='d1' AND TABLE_NAME='src';
+COUNT(*)
+1
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+disconnect attacker;
+DROP USER attacker@localhost, reader@localhost;
+DROP DATABASE d1;

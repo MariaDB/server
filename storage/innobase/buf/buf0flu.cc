@@ -207,6 +207,34 @@ void buf_pool_t::page_cleaner_wakeup(bool for_LRU) noexcept
   }
 }
 
+void buf_pool_t::page_cleaner_wake_if_lwm() noexcept
+{
+  if (!page_cleaner_idle() || srv_max_dirty_pages_pct_lwm != 0.0)
+    /* With innodb_max_dirty_pages_pct_lwm>0 and dirty pages, the idle
+    page cleaner already uses a timed wait and checks the redo log age. */
+    return;
+  const lsn_t lsn= log_sys.get_lsn_approx();
+  const lsn_t af_lwm= lsn_t(srv_adaptive_flushing_lwm *
+                            double(log_sys.log_capacity) / 100);
+  if (lsn <= log_sys.last_checkpoint_lsn + af_lwm)
+    /* No dirty page is older than the latest checkpoint. Within the
+    limit, skip the flush_list_mutex acquisition. */
+    return;
+  mysql_mutex_lock(&flush_list_mutex);
+  /* buf_flush_page_cleaner() invokes log_checkpoint() after
+  page_cleaner_set_idle(true), without holding flush_list_mutex.
+  log_sys.last_checkpoint_lsn can therefore lag behind; the oldest
+  modification estimates the next checkpoint LSN. */
+  if (page_cleaner_idle())
+    if (const lsn_t oldest_lsn= get_oldest_modification(0))
+      if (lsn > oldest_lsn + af_lwm)
+      {
+        page_cleaner_idle_flag= false;
+        pthread_cond_signal(&do_flush_list);
+      }
+  mysql_mutex_unlock(&flush_list_mutex);
+}
+
 /** Remove a block from flush_list.
 @param bpage   buffer pool page */
 void buf_pool_t::delete_from_flush_list(buf_page_t *bpage) noexcept
@@ -2489,12 +2517,14 @@ func_exit:
 	MONITOR_SET(MONITOR_FLUSH_PCT_FOR_LSN, pct_for_lsn);
 
 	double total_ratio;
-	if (pct_lwm == 0.0 || max_pct == 0.0) {
-		total_ratio = 1;
+	if (pct_lwm * max_pct == 0.0) {
+		/* Below innodb_max_dirty_pages_pct, only the redo log
+		age scales the innodb_io_capacity term. */
+		total_ratio = double(dirty_pct >= max_pct);
 	} else {
-		total_ratio = std::max(double(pct_for_lsn) / 100,
-				       (dirty_pct / max_pct));
+		total_ratio = dirty_pct / max_pct;
 	}
+	total_ratio = std::max(total_ratio, double(pct_for_lsn) / 100);
 
 	MONITOR_SET(MONITOR_FLUSH_PCT_FOR_DIRTY, ulint(total_ratio * 100));
 

@@ -1,0 +1,78 @@
+#
+# MDEV-41074 Galera test failure on MDEV-29293
+#
+# A replicated write BF-aborts an idle client that has an open
+# transaction. The background rollbacker rolls the transaction back
+# on the client THD, and resets its diagnostics area. At the same
+# time KILL CONNECTION closes the client socket, and the client
+# thread wakes up from the socket read with ER_CONNECTION_KILLED.
+# The client thread must wait for the rollback to complete before it
+# uses its THD, and the read error must stay set.
+#
+# The rollbacker is held before and after it resets the client THD.
+# The client thread is held at the read error until the reset is done.
+#
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+
+--connection node_1
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 1);
+
+--connect node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1
+--let $victim_id = `SELECT CONNECTION_ID()`
+SET DEBUG_SYNC = 'do_command_net_read_error SIGNAL victim_read_error WAIT_FOR victim_continue';
+BEGIN;
+UPDATE t1 SET b = 2 WHERE a = 1;
+
+--connection node_1
+# The applier on node_1 waits for the row lock of the client until the
+# rollback completes, so queries here must not wait for the applier.
+SET SESSION wsrep_sync_wait = 0;
+SET @debug_dbug_saved = @@GLOBAL.debug_dbug;
+SET GLOBAL debug_dbug = '+d,sync.wsrep_rollback_local';
+
+# The applier BF-aborts the idle transaction on node_1 and hands
+# the client THD to the rollbacker.
+--connection node_2
+UPDATE t1 SET b = 3 WHERE a = 1;
+
+# The rollbacker has the client THD and has not reset it yet.
+--connection node_1
+SET DEBUG_SYNC = 'now WAIT_FOR sync.wsrep_rollback_local_reached';
+
+# A soft kill closes the client socket, and does not interrupt the
+# debug sync wait of the client thread.
+--replace_result $victim_id VICTIM_ID
+--eval KILL SOFT CONNECTION $victim_id
+
+# The client thread has ER_CONNECTION_KILLED set.
+SET DEBUG_SYNC = 'now WAIT_FOR victim_read_error';
+
+# Let the rollbacker reset the client THD.
+SET DEBUG_SYNC = 'now SIGNAL signal.wsrep_rollback_local';
+SET DEBUG_SYNC = 'now WAIT_FOR sync.wsrep_rollback_local_reset';
+SET GLOBAL debug_dbug = @debug_dbug_saved;
+
+# Let the client thread continue while the rollback is in progress.
+SET DEBUG_SYNC = 'now SIGNAL victim_continue';
+--let $wait_condition = SELECT COUNT(*) = 0 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = $victim_id AND STATE LIKE 'debug sync point: do_command_net_read_error%'
+--source include/wait_condition.inc
+
+# Let the rollbacker complete. The client connection closes.
+SET DEBUG_SYNC = 'now SIGNAL signal.wsrep_rollback_local_reset';
+--let $wait_condition = SELECT COUNT(*) = 0 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = $victim_id
+--source include/wait_condition.inc
+SET SESSION wsrep_sync_wait = DEFAULT;
+
+SELECT * FROM t1;
+
+--connection node_2
+SELECT * FROM t1;
+
+--disconnect node_1a
+--connection node_1
+DROP TABLE t1;
+SET DEBUG_SYNC = 'RESET';
