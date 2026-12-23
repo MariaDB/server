@@ -6,6 +6,7 @@
 /* COPYRIGHT:                                                          */
 /* ----------                                                          */
 /*  (C) Copyright to the author Olivier BERTRAND          1998-2020    */
+/*  Copyright (c) 2013, 2026, MariaDB plc.                             */
 /*                                                                     */
 /* WHAT THIS PROGRAM DOES:                                             */
 /* -----------------------                                             */
@@ -674,7 +675,8 @@ PDTP MakeDateFormat(PGLOBAL g, PCSZ dfmt, bool in, bool out, int flag)
 
   memset(pdp, 0, sizeof(DATPAR));
   pdp->Format = pdp->Curp = PlugDup(g, dfmt);
-  pdp->Outsize = 2 * strlen(dfmt) + 1;
+  // One character of dfmt makes at most 3 characters ("D" -> "%2d")
+  pdp->Outsize = 3 * strlen(dfmt) + 1;
 
   if (in)
     pdp->InFmt = (char*)PlugSubAlloc(g, NULL, pdp->Outsize);
@@ -695,6 +697,12 @@ PDTP MakeDateFormat(PGLOBAL g, PCSZ dfmt, bool in, bool out, int flag)
   if (trace(1))
     htrc("Done: in=%s out=%s rc=%d\n", SVP(pdp->InFmt), SVP(pdp->OutFmt), rc);
 
+  if (pdp->Num > DATE_MAX_ELEMS) {
+    snprintf(g->Message, sizeof(g->Message),
+             "Too many elements in the date format '%s'", dfmt);
+    throw 1;
+    } // endif Num
+
   return pdp;
 } // end of MakeDateFormat
 
@@ -704,7 +712,7 @@ PDTP MakeDateFormat(PGLOBAL g, PCSZ dfmt, bool in, bool out, int flag)
 int ExtractDate(char *dts, PDTP pdp, int defy, int val[6])
   {
 	PCSZ fmt;
-	char c, d, e, W[8][12];
+	char c, d, e, W[DATE_MAX_ELEMS][DATE_ELEM_SIZE];
   int  i, k, m, numval;
   int  n, y = 30;
   bool b = true;           // true for null dates
