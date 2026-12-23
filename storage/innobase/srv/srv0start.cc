@@ -1678,12 +1678,24 @@ dberr_t srv_start(bool create_new_db)
 		if (log_sys.archive) {
 			log_sys.latch.wr_lock();
 			log_sys.archive_set_size();
-                        const lsn_t lsn{log_sys.get_first_lsn()};
-			if (log_sys.last_checkpoint_lsn < lsn && !recv_sys.rpo) {
-				/* Create the first checkpoint in the current log. */
+			lsn_t lsn{log_sys.get_first_lsn()};
+			if (log_sys.last_checkpoint_lsn < lsn
+			    && !recv_sys.rpo) {
+				/* Create the first checkpoint in
+				the current log. */
+			make_checkpoint:
 				mysql_mutex_lock(&buf_pool.flush_list_mutex);
 				buf_flush_wait(lsn, true);
 				mysql_mutex_unlock(&buf_pool.flush_list_mutex);
+			} else if (recv_sys.recovery_start) {
+				/* innodb_log_recovery_start may be
+				before the latest checkpoint. In case
+				we will be killed and recovered from
+				the latest checkpoint, write a checkpoint now
+				so that we will correctly remember to write
+				FILE_MODIFY records for all modified files. */
+				lsn = log_sys.get_lsn();
+				goto make_checkpoint;
 			}
 			log_sys.latch.wr_unlock();
 		}
