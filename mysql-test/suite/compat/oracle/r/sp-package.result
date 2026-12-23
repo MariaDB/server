@@ -3552,3 +3552,41 @@ r.a || ' ' || r.b
 DROP PACKAGE pkg;
 DROP TABLE t1;
 # End of 11.7 tests
+#
+# MDEV-43990 Assertion failed in Lex_ident_routine::Lex_ident_routine() on CREATE PACKAGE with a 64 character name and two routines
+#
+CREATE PACKAGE aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa AS
+PROCEDURE p1;
+PROCEDURE p1;
+END;
+$$
+ERROR 42000: PROCEDURE aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.p1 already exists
+CREATE PACKAGE aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa AS
+PROCEDURE p1;
+FUNCTION f1 RETURN INT;
+END;
+$$
+CREATE PACKAGE BODY aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa AS
+PROCEDURE p2;
+PROCEDURE p1 AS
+BEGIN
+p2;
+END p1;
+FUNCTION f1 RETURN INT AS
+BEGIN
+RETURN 1;
+END f1;
+PROCEDURE p2 AS
+BEGIN
+SELECT f1() AS f1;
+END p2;
+END;
+$$
+CALL aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.p1;
+f1
+1
+SELECT aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.f1() AS f1;
+f1
+1
+DROP PACKAGE aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;
+# End of 11.8 tests
