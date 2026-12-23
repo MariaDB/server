@@ -258,7 +258,11 @@ const uchar *dboptions_get_key(const void *opt_, size_t *length, my_bool)
 static inline int write_to_binlog(THD *thd, const char *query, size_t q_len,
                                   const char *db, size_t db_len)
 {
+  /* The query is in system_charset_info, let the event say so. */
+  CHARSET_INFO *cs_save= thd->variables.character_set_client;
+  thd->variables.character_set_client= system_charset_info;
   Query_log_event qinfo(thd, query, q_len, FALSE, TRUE, FALSE, 0);
+  thd->variables.character_set_client= cs_save;
   qinfo.db= db;
   qinfo.db_len= (uint32)db_len;
   return mysql_bin_log.write(&qinfo);

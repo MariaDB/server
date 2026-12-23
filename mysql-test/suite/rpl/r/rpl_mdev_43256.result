@@ -1,0 +1,27 @@
+include/master-slave.inc
+[connection master]
+CREATE DATABASE db1;
+CREATE DATABASE db2;
+CREATE TABLE db1.parent (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE db2.child (a INT, FOREIGN KEY (a) REFERENCES db1.parent (a)) ENGINE=InnoDB;
+CREATE TABLE db2.t2 (a INT);
+SET NAMES sjis;
+# Fails because of db1.parent, the other table of db1 is dropped
+DROP DATABASE db1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+SET NAMES DEFAULT;
+SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema IN ('db1', 'db2') ORDER BY 1, 2;
+table_schema	table_name
+db1	parent
+db2	child
+db2	t2
+connection slave;
+SELECT table_schema, table_name FROM information_schema.tables WHERE table_schema IN ('db1', 'db2') ORDER BY 1, 2;
+table_schema	table_name
+db1	parent
+db2	child
+db2	t2
+connection master;
+DROP DATABASE db2;
+DROP DATABASE db1;
+include/rpl_end.inc
