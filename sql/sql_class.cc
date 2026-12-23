@@ -7011,6 +7011,40 @@ void start_new_trans::restore_old_transaction()
 
 
 /*
+  Set variables.option_bits and binlog_states depending on state of
+  variables.sql_log_bin. Must be called when sql_log_bin changes value
+*/
+
+void THD::set_binlog_bit()
+{
+  if (variables.sql_log_bin)
+  {
+    binlog_state= binlog_state & ~BINLOG_STATE_USER_DISABLED;
+    /*
+      Only flip OPTION_BIN_LOG back on outside scope-level disables
+      (tmp_disable_binlog / sub-statement / slave / wsrep-disable).
+      Those scopes own OPTION_BIN_LOG and restore it via
+      reenable_binlog() on exit; if we re-enable it here we leave
+      OPTION_BIN_LOG and BYPASS disagreeing — see the assert at
+      decide_logging_format().
+    */
+    if (!(binlog_state & (BINLOG_STATE_DISABLED_FLAGS &
+                          ~BINLOG_STATE_UNION_DISABLED)))
+    {
+      variables.option_bits|= OPTION_BIN_LOG;
+      binlog_state= binlog_state & ~BINLOG_STATE_BYPASS;
+    }
+  }
+  else
+  {
+    variables.option_bits &= ~OPTION_BIN_LOG;
+    binlog_state|= BINLOG_STATE_BYPASS | BINLOG_STATE_USER_DISABLED;
+  }
+  check_binlog_state();
+}
+
+
+/*
   Check that binlog_state is up to date
   binlog_state can be BINLOG_STATE_NONE in case of
   mysql_real_connect_local(), wsrep_init_thd_for_schema() or thd::thd()

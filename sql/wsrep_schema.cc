@@ -695,7 +695,13 @@ static void wsrep_init_thd_variables(THD *thd)
   /* Allow modifications in a transaction read-only context */
   thd->tx_read_only= false;
   thd->variables.tx_read_only= false;
-  /* No binlogging */
+  /* No binlogging.
+     set_binlog_bit() (with sql_log_bin=0 and wsrep disabled below)
+     clears OPTION_BIN_LOG and sets BINLOG_STATE_BYPASS |
+     BINLOG_STATE_USER_DISABLED — the invariants checked in
+     decide_logging_format() require those flags to track each other,
+     so we must not blast binlog_state back to NONE afterwards.
+  */
   thd->variables.sql_log_bin= 0;
   thd->set_binlog_bit();
   thd->variables.option_bits&= ~OPTION_BIN_LOG;

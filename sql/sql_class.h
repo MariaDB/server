@@ -4256,23 +4256,7 @@ public:
     variables.sql_log_bin. Must be called when sql_log_bin changes value
   */
 
-  inline void set_binlog_bit()
-  {
-    if (variables.sql_log_bin)
-    {
-      variables.option_bits|= OPTION_BIN_LOG;
-      binlog_state= binlog_state & ~BINLOG_STATE_USER_DISABLED;
-      /* Reset BINLOG_STATE_BYPASS if no disabled states */
-      if ((binlog_state & BINLOG_STATE_DISABLED) == BINLOG_STATE_BYPASS)
-        binlog_state= binlog_state & ~BINLOG_STATE_BYPASS;
-    }
-    else
-    {
-      variables.option_bits &= ~OPTION_BIN_LOG;
-      binlog_state|= BINLOG_STATE_BYPASS | BINLOG_STATE_USER_DISABLED;
-    }
-    check_binlog_state();
-  }
+  void set_binlog_bit();
 
   /*
     Return true if
@@ -4376,6 +4360,7 @@ public:
     variables.wsrep_on= 1;
     if (binlog_state & BINLOG_STATE_WSREP)
       binlog_state|= BINLOG_STATE_ACTIVE_WSREP;
+    set_binlog_bit();
 #endif
   }
 
@@ -4385,6 +4370,7 @@ public:
     variables.wsrep_on= 0;
     if (!(binlog_state & BINLOG_STATE_OPEN))
       binlog_state= binlog_state & ~BINLOG_STATE_ACTIVE_WSREP;
+    set_binlog_bit();
 #endif
   }
 
@@ -4396,12 +4382,26 @@ public:
       disable_wsrep_on();
   }
 
-  /* We come here if binlog open state has changed */
+  /*
+    Refresh binlog_state if it no longer matches the runtime binlog
+    configuration. Two cases need to fire part2():
+    - mysql_bin_log open state differs from BINLOG_STATE_OPEN, or
+    - wsrep_emulate_bin_log is on with mysql_bin_log closed, but
+      BINLOG_STATE_WSREP isn't set yet. This second case matters for
+      fresh THDs in galera-without-log-bin setups: without it, row
+      writes never reach the binlog cache and wsrep_has_changes()
+      returns false, leading to wsrep_commit_empty() rolling back
+      transactions that did real work.
+  */
+
   inline void sync_binlog_state_with_binlog_open()
   {
-    if (mysql_bin_log.is_open() != MY_TEST(binlog_state & BINLOG_STATE_OPEN))
+    if (mysql_bin_log.is_open() != (bool) (binlog_state & BINLOG_STATE_OPEN) ||
+        (wsrep_emulate_bin_log && (binlog_state & BINLOG_STATE_OPEN) == 0 &&
+         !(binlog_state & BINLOG_STATE_WSREP)))
       sync_binlog_state_with_binlog_open_part2();
   }
+
   void sync_binlog_state_with_binlog_open_part2();
 
   ulonglong  limit_found_rows;
