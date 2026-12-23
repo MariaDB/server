@@ -3349,6 +3349,19 @@ static void get_type_name(uint type, unsigned char** meta_ptr,
                 (((*meta_ptr)[0])) + (*meta_ptr)[1]*8);
     (*meta_ptr)+= 2;
     break;
+  /*
+    Pre-MySQL-5.6 temporal formats (mysql56_temporal_format=OFF). No field
+    metadata is written for them, so the fractional precision is not known.
+  */
+  case MYSQL_TYPE_TIMESTAMP:
+    my_snprintf(typestr, typestr_length, "TIMESTAMP");
+    break;
+  case MYSQL_TYPE_DATETIME:
+    my_snprintf(typestr, typestr_length, "DATETIME");
+    break;
+  case MYSQL_TYPE_TIME:
+    my_snprintf(typestr, typestr_length, "TIME");
+    break;
   case MYSQL_TYPE_TIMESTAMP2:
     if (**meta_ptr != 0)
       my_snprintf(typestr, typestr_length, "TIMESTAMP(%d)", **meta_ptr);
@@ -3515,11 +3528,9 @@ void Table_map_log_event::print_columns(IO_CACHE *file,
                   TYPE_NAME_LEN, geometry_type);
 
     if (type_name[0] == '\0')
-    {
       my_b_printf(file, "INVALID_TYPE(%d)", real_type);
-      continue;
-    }
-    my_b_printf(file, "%s", type_name);
+    else
+      my_b_printf(file, "%s", type_name);
 
     // Print UNSIGNED for numeric column
     if (is_numeric_type(real_type) &&
