@@ -1,0 +1,38 @@
+include/master-slave.inc
+[connection master]
+connection slave;
+SET @save_dbug= @@GLOBAL.debug_dbug;
+SET @@GLOBAL.debug_dbug=
+'+d,pause_sql_thread_on_next_event,negate_clock_diff_with_master';
+connection master;
+SET @@SESSION.timestamp= UNIX_TIMESTAMP() - 1000;
+CREATE TABLE poison(a INT);
+SET @@SESSION.timestamp= DEFAULT;
+SET @@SESSION.timestamp= UNIX_TIMESTAMP() + 1000;
+INSERT INTO poison VALUES (0);
+SET @@SESSION.timestamp= DEFAULT;
+# `exec_time`s shold not put the `1000`s into calculation.
+FLUSH BINARY LOGS;
+#MYSQL_BINLOG --result-file=#SEARCH_FILE #MYSQLD_DATADIR/#binlog_file
+# `Seconds_Behind_Master` should consistently reflect `@@timestamp`s
+connection slave;
+SET @@SESSION.debug_sync= 'now WAIT_FOR paused_on_event';
+SET @@SESSION.debug_sync=
+'now SIGNAL sql_thread_continue WAIT_FOR paused_on_event';
+include/assert.inc [[SHOW SLAVE STATUS, Seconds_Behind_Master, 1] >= 1000]
+SET @@SESSION.debug_sync=
+'now SIGNAL sql_thread_continue WAIT_FOR paused_on_event';
+include/assert.inc [[SHOW SLAVE STATUS, Seconds_Behind_Master, 1] >= 1000]
+SET @@SESSION.debug_sync=
+'now SIGNAL sql_thread_continue WAIT_FOR paused_on_event';
+include/assert.inc [[SHOW SLAVE STATUS, Seconds_Behind_Master, 1] <= 0]
+SET @@SESSION.debug_sync=
+'now SIGNAL sql_thread_continue WAIT_FOR paused_on_event';
+include/assert.inc [[SHOW SLAVE STATUS, Seconds_Behind_Master, 1] <= 0]
+SET @@GLOBAL.debug_dbug= @save_dbug;
+SET @@SESSION.debug_sync= 'now SIGNAL sql_thread_continue';
+connection master;
+DROP TABLE poison;
+connection slave;
+SET @@SESSION.debug_sync= 'RESET';
+include/rpl_end.inc
