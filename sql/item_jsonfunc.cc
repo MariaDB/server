@@ -1842,6 +1842,155 @@ bool Item_func_json_contains::json_array_eq(json_engine_t *a, json_engine_t *b)
   return (loc_a.state == JST_ARRAY_END && loc_b.state == JST_ARRAY_END);
 }
 
+/*
+  A JSON number token, classified as MySQL does (see json_number_eq()).
+*/
+struct Json_number
+{
+  /* true <=> written without '.' and exponent, and in [-2^63, 2^64-1] */
+  bool is_int;
+  /* With is_int: the sign and the absolute value. -0 is 0. */
+  bool neg;
+  ulonglong abs;
+  /* Without is_int: the value rounded to the nearest double */
+  double d;
+  /*
+    Without is_int: |value| is too big for a double. MySQL rejects such
+    numbers when parsing; here they are not equal to any number (the JSON
+    array index can't store them either).
+  */
+  bool overflow;
+
+  bool parse(CHARSET_INFO *cs, const uchar *str, size_t len);
+};
+
+
+/*
+  Classify the number token str and compute its value.
+
+  @return true on error (out of memory)
+*/
+bool Json_number::parse(CHARSET_INFO *cs, const uchar *str, size_t len)
+{
+  StringBuffer<64> buf;
+  const char *s= (const char *) str;
+  if (cs->mbminlen > 1)
+  {
+    uint errors;
+    if (buf.copy(s, len, cs, &my_charset_latin1, &errors))
+      return true;
+    s= buf.ptr();
+    len= buf.length();
+  }
+  const char *end= s + len, *p= s;
+
+  neg= p < end && *p == '-';
+  if (neg)
+    p++;
+  is_int= true;
+  abs= 0;
+  overflow= false;
+  for (; p < end; p++)
+  {
+    /* '.', 'e' or 'E': not an integer literal */
+    if (*p < '0' || *p > '9')
+    {
+      is_int= false;
+      break;
+    }
+    uint digit= *p - '0';
+    /* Above 2^64-1: a double */
+    if (abs > (ULONGLONG_MAX - digit) / 10)
+    {
+      is_int= false;
+      break;
+    }
+    abs= abs * 10 + digit;
+  }
+  /* Below -2^63: a double */
+  if (is_int && neg && abs > (ulonglong) LONGLONG_MAX + 1)
+    is_int= false;
+
+  if (is_int)
+  {
+    if (!abs)
+      neg= false;
+    return false;
+  }
+  /*
+    The nearest double, ties to even. Underflow gives +-0.0 or a
+    subnormal, which is not an error. On overflow, my_strtod() returns
+    +-DBL_MAX and sets err.
+  */
+  int err;
+  char *e= (char *) end;
+  d= my_strtod(s, &e, &err);
+  overflow= err != 0;
+  return false;
+}
+
+
+/*
+  Compare two JSON numbers for equality the way MySQL does
+  (Json_wrapper::compare()), see MDEV-42978:
+
+  - A number that is too big for a double is not equal to any number.
+  - Two integers (Json_number::is_int) are compared exactly.
+  - Two doubles are compared as doubles; -0.0 and 0.0 are equal.
+  - An integer n and a double d are equal if their values are equal.
+    MySQL compares n with the shortest decimal that rounds to d instead,
+    which differs above 2^53: there the integer 9223372036854775808 (2^63)
+    is not equal to the double 9223372036854775808.0, because the shortest
+    decimal for that double is 9223372036854776000.
+
+  Numbers that are equal by these rules always have the same value as
+  doubles (with -0.0 = 0.0), which is what the JSON array index stores
+  (see json_index_encode_token() in sql/index/json.cc). So an index lookup
+  finds all matching rows; rows it finds that do not match are filtered
+  out by the WHERE condition.
+*/
+static bool json_number_eq(const Json_number &a, const Json_number &b)
+{
+  if ((!a.is_int && a.overflow) || (!b.is_int && b.overflow))
+    return false;
+  if (a.is_int && b.is_int)
+    return a.neg == b.neg && a.abs == b.abs;
+  if (!a.is_int && !b.is_int)
+    return a.d == b.d;
+
+  const Json_number &n= a.is_int ? a : b;
+  double d= a.is_int ? b.d : a.d;
+
+  /* Compare as doubles */
+  double n_d= (double) n.abs;
+  if (n.neg)
+    n_d= -n_d;
+  if (n_d != d)
+    return false;
+  if (!n.abs)
+    return true;                                // d is 0.0 or -0.0
+
+  /*
+    Equal as doubles, so d is a whole number with |d| <= 2^64. Every whole
+    double below 2^64 converts to ulonglong exactly; 2^64 itself is above
+    any n.
+  */
+  double abs_d= n.neg ? -d : d;
+  if (abs_d >= 18446744073709551616.0)
+    return false;
+  return (ulonglong) abs_d == n.abs;
+}
+
+
+static bool json_number_eq(json_engine_t *a, json_engine_t *b)
+{
+  Json_number na, nb;
+  return !na.parse(a->s.cs, a->value, a->value_len) &&
+         !nb.parse(b->s.cs, b->value, b->value_len) &&
+         json_number_eq(na, nb);
+}
+
+
 bool Item_func_json_contains::json_value_eq(json_engine_t *a, json_engine_t *b)
 {
   if (a->value_type != b->value_type)
@@ -1854,14 +2003,7 @@ bool Item_func_json_contains::json_value_eq(json_engine_t *a, json_engine_t *b)
                                a->value, a->value_len, a->value_escaped,
                                b->value, b->value_len, b->value_escaped) == 0;
   case JSON_VALUE_NUMBER:
-  {
-    double d_a, d_b;
-    char *end;
-    int err;
-    d_a= a->s.cs->strntod((char *) a->value, a->value_len, &end, &err);
-    d_b= b->s.cs->strntod((char *) b->value, b->value_len, &end, &err);
-    return (fabs(d_a - d_b) < 1e-12);
-  }
+    return json_number_eq(a, b);
   case JSON_VALUE_ARRAY:
     return json_array_eq(a, b);
   case JSON_VALUE_OBJECT:
@@ -2010,21 +2152,8 @@ int Item_func_json_contains::check_contains(json_engine_t *js,
                                value->value, value->value_len,
                                value->value_escaped) == 0;
   case JSON_VALUE_NUMBER:
-    if (value->value_type == JSON_VALUE_NUMBER)
-    {
-      double d_j, d_v;
-      char *end;
-      int err;
-
-      d_j= js->s.cs->strntod((char *) js->value, js->value_len, &end, &err);;
-      d_v= value->s.cs->strntod((char *) value->value, value->value_len, &end, &err);;
-
-      return (fabs(d_j - d_v) < 1e-12);
-    }
-    else
-    {
-      return FALSE;
-    }
+    return value->value_type == JSON_VALUE_NUMBER &&
+           json_number_eq(js, value);
   default:
     break;
   }
@@ -5396,17 +5525,7 @@ static bool json_find_overlap_with_scalar(json_engine_t *js, json_engine_t *valu
     if (js->value_type == value->value_type)
     {
       if (js->value_type == JSON_VALUE_NUMBER)
-      {
-        double d_j, d_v;
-        char *end;
-        int err;
-
-        d_j= js->s.cs->strntod((char *) js->value, js->value_len, &end, &err);
-        d_v= value->s.cs->strntod((char *) value->value, value->value_len,
-                                   &end, &err);
-
-        return (fabs(d_j - d_v) < 1e-12);
-      }
+        return json_number_eq(js, value);
       else if (js->value_type == JSON_VALUE_STRING)
       {
         return json_string_compare(js->s.cs,

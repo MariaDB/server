@@ -1,0 +1,101 @@
+--echo #
+--echo # MDEV-42978 JSON number comparison follows MySQL's rules, except
+--echo # that an integer and a double are compared exactly
+--echo #
+
+--echo # 2^53 = 9007199254740992
+--echo # 2^63 = 9223372036854775808
+--echo # 2^64 = 18446744073709551616
+
+--echo # No tolerance: different numbers are not equal
+SELECT JSON_CONTAINS('[2e-30]', '1e-30') AS r1,
+       JSON_CONTAINS('[1.00000000000001]', '1') AS r2,
+       JSON_OVERLAPS('[1.00000000000001]', '[1]') AS r3,
+       1.00000000000001 MEMBER OF ('[1]') AS r4;
+
+--echo # Integer and double spellings of the same value are equal
+SELECT JSON_CONTAINS('[1]', '1.0') AS r1,
+       JSON_CONTAINS('[1]', '1e0') AS r2,
+       JSON_CONTAINS('[100]', '1E2') AS r3,
+       JSON_CONTAINS('[[1, 2]]', '[[1.0, 2e0]]') AS r4;
+
+--echo # -0 and 0 are equal
+SELECT JSON_CONTAINS('[-0]', '0') AS r1,
+       JSON_CONTAINS('[-0.0]', '0') AS r2,
+       JSON_CONTAINS('[0]', '-0e0') AS r3,
+       JSON_OVERLAPS('[-0.0]', '[0.0]') AS r4;
+
+--echo # Integers in [-2^63, 2^64-1] are compared exactly
+SELECT JSON_CONTAINS('[9007199254740993]', '9007199254740992') AS r1,
+       JSON_CONTAINS('[18446744073709551615]', '18446744073709551615') AS r2,
+       JSON_CONTAINS('[-9223372036854775808]', '-9223372036854775808') AS r3;
+
+--echo # Integers outside that range are doubles
+SELECT JSON_CONTAINS('[912345007199254740993]', '912345007199254740992') AS r;
+
+--echo # Integer vs double: equal when their values are equal (MySQL compares
+--echo # the integer with the shortest decimal for the double instead)
+SELECT JSON_CONTAINS('[9007199254740993]', '9007199254740992.0') AS r1,
+       JSON_CONTAINS('[9223372036854775808]', '9223372036854775808.0') AS r2,
+       JSON_CONTAINS('[9223372036854775808.0]', '9223372036854775808') AS r3,
+       JSON_CONTAINS('[1152921504606847000]', '1152921504606846976.0') AS r4,
+       JSON_CONTAINS('[18446744073709551616]', '18446744073709551615') AS r5,
+       JSON_CONTAINS('[-9223372036854775809]', '-9223372036854775808') AS r6,
+       JSON_CONTAINS('[[9223372036854775808]]', '[[9223372036854775808.0]]') AS r7;
+
+--echo # Too big for a double: not equal to any number
+SELECT JSON_CONTAINS('[1e400]', '1e400') AS r1,
+       JSON_CONTAINS('[1.7976931348623157e308]', '1e400') AS r2,
+       JSON_OVERLAPS('[-1e400]', '[-1e400]') AS r3;
+
+--echo # Underflow gives 0
+SELECT JSON_CONTAINS('[1e-400]', '0') AS r1,
+       JSON_CONTAINS('[-1e-400]', '0') AS r2;
+
+--echo # The JSON array index gives the same results as a full scan
+create table t1 (
+  pk int primary key,
+  js json,
+  index i1(cast(js as unsigned array))
+);
+insert into t1 values
+  (1, '[-0.0]'),
+  (2, '[0]'),
+  (3, '[-0]'),
+  (4, '[1e-13]'),
+  (5, '[9223372036854775808]'),
+  (6, '[9223372036854775808.0]'),
+  (7, '[1]'),
+  (8, '[1.0]');
+
+let $cond= 0 MEMBER OF (js);
+--sorted_result
+eval select pk from t1 force index(i1) where $cond;
+--sorted_result
+eval select pk from t1 ignore index(i1) where $cond;
+
+let $cond= json_contains(js, '-0.0');
+--sorted_result
+eval select pk from t1 force index(i1) where $cond;
+--sorted_result
+eval select pk from t1 ignore index(i1) where $cond;
+
+let $cond= json_contains(js, '9223372036854775808');
+--sorted_result
+eval select pk from t1 force index(i1) where $cond;
+--sorted_result
+eval select pk from t1 ignore index(i1) where $cond;
+
+let $cond= json_contains(js, '9223372036854775808.0');
+--sorted_result
+eval select pk from t1 force index(i1) where $cond;
+--sorted_result
+eval select pk from t1 ignore index(i1) where $cond;
+
+let $cond= json_overlaps(js, '[1e-13, 1]');
+--sorted_result
+eval select pk from t1 force index(i1) where $cond;
+--sorted_result
+eval select pk from t1 ignore index(i1) where $cond;
+
+drop table t1;
