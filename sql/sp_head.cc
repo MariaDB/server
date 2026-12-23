@@ -709,7 +709,7 @@ bool sp_package::validate_public_routines(THD *thd, sp_package *spec)
     for (LEX *lex2; (lex2= it2++); )
     {
       DBUG_ASSERT(lex2->sphead);
-      if (Lex_ident_routine(lex2->sphead->m_name).streq(lex->sphead->m_name) &&
+      if (Lex_ident_ci(lex2->sphead->m_name).streq(lex->sphead->m_name) &&
           lex2->sphead->eq_routine_spec(lex->sphead))
       {
         found= true;
@@ -743,7 +743,7 @@ bool sp_package::validate_private_routines(THD *thd)
     for (LEX *lex2; (lex2= it2++); )
     {
       DBUG_ASSERT(lex2->sphead);
-      if (Lex_ident_routine(lex2->sphead->m_name).streq(lex->sphead->m_name) &&
+      if (Lex_ident_ci(lex2->sphead->m_name).streq(lex->sphead->m_name) &&
           lex2->sphead->eq_routine_spec(lex->sphead))
       {
         found= true;
@@ -774,7 +774,7 @@ LEX *sp_package::LexList::find(const LEX_CSTRING &name,
         (dot= strrchr(lex->sphead->m_name.str, '.')))
     {
       size_t ofs= dot + 1 - lex->sphead->m_name.str;
-      Lex_ident_routine non_qualified_sphead_name(lex->sphead->m_name);
+      Lex_ident_ci non_qualified_sphead_name(lex->sphead->m_name);
       non_qualified_sphead_name.str+= ofs;
       non_qualified_sphead_name.length-= ofs;
       if (non_qualified_sphead_name.streq(name))
@@ -793,7 +793,7 @@ LEX *sp_package::LexList::find_qualified(const LEX_CSTRING &name,
   {
     DBUG_ASSERT(lex->sphead);
     if (lex->sphead->m_handler->type() == type &&
-        Lex_ident_routine(lex->sphead->m_name).streq(name))
+        Lex_ident_ci(lex->sphead->m_name).streq(name))
       return lex;
   }
   return NULL;
@@ -4254,7 +4254,7 @@ bool sp_head::check_group_aggregate_instructions_function() const
 
 bool sp_head::check_package_routine_end_name(const LEX_CSTRING &end_name) const
 {
-  Lex_ident_routine non_qualified_name(m_name);
+  Lex_ident_ci non_qualified_name(m_name);
   const char *errpos;
   size_t ofs;
   if (!end_name.length)
