@@ -1,6 +1,7 @@
 set @old_binlog_annotate_row_events= @@global.binlog_annotate_row_events;
 set global binlog_annotate_row_events= OFF;
 set session binlog_annotate_row_events= OFF;
+reset master;
 # Safety
 set lock_wait_timeout= 5;
 create table t1 (x int, t text) on commit preserve rows;
