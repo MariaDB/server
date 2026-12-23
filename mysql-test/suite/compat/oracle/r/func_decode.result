@@ -175,3 +175,63 @@ a	DECODE(a,NULL,1,2)
 NULL	1
 1	2
 DROP TABLE t1;
+#
+# MDEV-43992 DECODE_ORACLE incorrectly matches distinct TIMESTAMP values
+#
+SET @save_sql_mode= @@sql_mode;
+SET @save_time_zone= @@time_zone;
+SET sql_mode= '';
+SET time_zone= '+00:00';
+CREATE TABLE t1 (
+id INT PRIMARY KEY,
+a TIMESTAMP NOT NULL,
+b TIMESTAMP NOT NULL
+);
+INSERT INTO t1 VALUES
+(1, '2024-01-01 00:00:00', '2024-01-02 00:00:00'),
+(2, '2024-01-02 00:00:00', '2024-01-01 00:00:00'),
+(3, '2024-01-01 00:00:00', '2024-01-01 00:00:00'),
+(4, '1976-03-18 04:27:55', '2036-12-31 12:39:21'),
+(5, '0000-00-00 00:00:00', '2024-01-01 00:00:00'),
+(6, '0000-00-00 00:00:00', '0000-00-00 00:00:00');
+SELECT id, DECODE_ORACLE(a,b,1,a,2,0) AS matched_branch FROM t1 ORDER BY id;
+id	matched_branch
+1	2
+2	2
+3	1
+4	2
+5	2
+6	1
+SET sql_mode= 'ORACLE';
+SELECT id, DECODE(a,b,1,a,2,0) AS matched_branch FROM t1 ORDER BY id;
+id	matched_branch
+1	2
+2	2
+3	1
+4	2
+5	2
+6	1
+DROP TABLE t1;
+CREATE TABLE t1 (
+id INT PRIMARY KEY,
+a TIMESTAMP(6) NULL DEFAULT NULL,
+b TIMESTAMP(3) NULL DEFAULT NULL
+);
+INSERT INTO t1 VALUES
+(1, '2024-01-01 00:00:00.000001', '2024-01-01 00:00:00.000'),
+(2, '2024-01-01 00:00:00.123000', '2024-01-01 00:00:00.123'),
+(3, NULL, '2024-01-01 00:00:00.000'),
+(4, '2024-01-01 00:00:00.000000', NULL),
+(5, NULL, NULL);
+SELECT id,
+DECODE_ORACLE(a, b, 'eq_b', NULL, 'is_null', a, 'eq_a', 'other') AS res
+FROM t1 ORDER BY id;
+id	res
+1	eq_a
+2	eq_b
+3	is_null
+4	eq_a
+5	eq_b
+DROP TABLE t1;
+SET sql_mode= @save_sql_mode;
+SET time_zone= @save_time_zone;

@@ -4348,15 +4348,42 @@ void cmp_item_timestamp::store_value(Item *item)
 }
 
 
+int cmp_item::cmp_nulls_equal(THD *thd, Item *predicant, Item *arg,
+                              const Type_handler *handler)
+{
+  ValueBuffer<MAX_FIELD_WIDTH> val;
+  handler->Item_save_in_value(thd, arg, &val);
+  if (predicant->null_value && val.is_null())
+    return FALSE; // Two nulls are equal
+  if (predicant->null_value || val.is_null())
+    return UNKNOWN;
+  return cmp_not_null(&val);
+}
+
+
 int cmp_item_timestamp::cmp_not_null(const Value *val)
 {
   /*
     This method will be implemented when we add this syntax:
       SELECT TIMESTAMP WITH LOCAL TIME ZONE '2001-01-01 10:20:30'
-    For now TIMESTAMP is compared to non-TIMESTAMP using DATETIME.
+    For now TIMESTAMP is compared to non-TIMESTAMP using DATETIME,
+    and DECODE_ORACLE() uses cmp_nulls_equal() directly.
   */
   DBUG_ASSERT(0);
   return 0;
+}
+
+
+int cmp_item_timestamp::cmp_nulls_equal(THD *thd, Item * /*predicant*/,
+                                          Item *arg,
+                                          const Type_handler * /*handler*/)
+{
+  Timestamp_or_zero_datetime_native_null tmp(thd, arg, true);
+  if (m_null_value && tmp.is_null())
+    return FALSE; // Two nulls are equal
+  if (m_null_value || tmp.is_null())
+    return UNKNOWN;
+  return type_handler_timestamp2.cmp_native(m_native, tmp) != 0;
 }
 
 
