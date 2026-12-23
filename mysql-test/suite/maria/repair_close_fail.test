@@ -1,0 +1,38 @@
+--source include/have_debug.inc
+
+--echo #
+--echo # MDEV-41709 Aria: a write error during OPTIMIZE/REPAIR TABLE
+--echo # (maria_repair_by_sort) makes maria_close() of the new data handle
+--echo # fail; the error path then uses and frees the already freed MARIA_HA
+--echo # (heap-use-after-free, double free, server abort)
+--echo #
+
+# REPAIR uses maria_repair_by_sort() for t1 and maria_repair() for t2
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=Aria ROW_FORMAT=PAGE;
+CREATE TABLE t2 (a INT) ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 VALUES (1),(2),(3);
+INSERT INTO t2 VALUES (1),(2),(3);
+# The keyword fails only the next maria_close() of this thread: no
+# cached instance of t1/t2 may be closed before the new data handle
+FLUSH TABLES;
+
+SET @save_dbug= @@debug_dbug;
+SET debug_dbug='+d,maria_close_fail_once';
+REPAIR TABLE t1;
+SET debug_dbug='+d,maria_close_fail_once';
+REPAIR TABLE t2;
+SET debug_dbug= @save_dbug;
+
+--echo # The temporary data files are removed
+--let $datadir= `SELECT @@datadir`
+--error 1
+--file_exists $datadir/test/t1.TMD
+--error 1
+--file_exists $datadir/test/t2.TMD
+
+REPAIR TABLE t1, t2;
+SELECT * FROM t1;
+SELECT * FROM t2;
+DROP TABLE t1, t2;
+
+--echo # End of 10.11 tests

@@ -1,0 +1,42 @@
+#
+# MDEV-41709 Aria: a write error during OPTIMIZE/REPAIR TABLE
+# (maria_repair_by_sort) makes maria_close() of the new data handle
+# fail; the error path then uses and frees the already freed MARIA_HA
+# (heap-use-after-free, double free, server abort)
+#
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=Aria ROW_FORMAT=PAGE;
+CREATE TABLE t2 (a INT) ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 VALUES (1),(2),(3);
+INSERT INTO t2 VALUES (1),(2),(3);
+FLUSH TABLES;
+SET @save_dbug= @@debug_dbug;
+SET debug_dbug='+d,maria_close_fail_once';
+REPAIR TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	repair	error	Got error 5 on close
+test.t1	repair	status	Operation failed
+SET debug_dbug='+d,maria_close_fail_once';
+REPAIR TABLE t2;
+Table	Op	Msg_type	Msg_text
+test.t2	repair	error	Got error 5 on close
+test.t2	repair	status	Operation failed
+SET debug_dbug= @save_dbug;
+# The temporary data files are removed
+REPAIR TABLE t1, t2;
+Table	Op	Msg_type	Msg_text
+test.t1	repair	warning	Number of rows changed from 0 to 3
+test.t1	repair	status	OK
+test.t2	repair	warning	Number of rows changed from 0 to 3
+test.t2	repair	status	OK
+SELECT * FROM t1;
+a
+1
+2
+3
+SELECT * FROM t2;
+a
+1
+2
+3
+DROP TABLE t1, t2;
+# End of 10.11 tests
