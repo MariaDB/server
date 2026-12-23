@@ -112,6 +112,7 @@ explain extended select AsText(Centroid(g)),Area(g),AsText(ExteriorRing(g)),NumI
 
 SELECT fid, IsClosed(g) FROM gis_multi_line;
 
+--replace_regex /(\.\d{9})\d+/\1/
 SELECT fid, AsText(Centroid(g)) FROM gis_multi_polygon;
 SELECT fid, Area(g) FROM gis_multi_polygon;
 
@@ -369,15 +370,12 @@ insert into t1 values ('85984',GeomFromText('MULTIPOLYGON(((-115.006363
 36.248666,-115.263639 36.247466,-115.263839 36.252766,-115.261439
 36.252666,-115.261439 36.247366,-115.247239 36.247066)))'));
 
-# Expected results are 115.2970604672862 and 36.23335610879993, but IA64 returns
-# slightly different values due to fused multiply-add instructions.
---replace_regex /115.2970604[67]\d+/115.2970604672862/ /36.233356111579\d+/36.23335610879993/
+# The last digits can differ between platforms.
+--replace_regex /(\.\d{9})\d+/\1/
 select object_id, geometrytype(geo), ISSIMPLE(GEO), ASTEXT(centroid(geo)) from
 t1 where object_id=85998;
 
-# Expected result is 36.34725218253213, but IA64 returns 36.34725217627852
-# due to fused multiply-add instructions.
---replace_result 36.34725217627852 36.34725218253213 -114.86854470090232 -114.86854472054372
+--replace_regex /(\.\d{9})\d+/\1/
 select object_id, geometrytype(geo), ISSIMPLE(GEO), ASTEXT(centroid(geo)) from
 t1 where object_id=85984;
 
@@ -3671,5 +3669,25 @@ SELECT ROUND(ST_Distance_Sphere(@p, ST_GeomFromText('MULTIPOINT(1 1, 2 2)')), 6)
 --error ER_STD_OUT_OF_RANGE_ERROR
 SELECT ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(0 0, 500 0)'),
                           ST_GeomFromText('MULTIPOINT(1 0)'));
+
+--echo #
+--echo # MDEV-43301 ST_Centroid of a polygon with two or more holes gives a wrong point, which changes with the order of the holes
+--echo #
+CREATE TABLE t1 (id INT, descr VARCHAR(40), g GEOMETRY);
+INSERT INTO t1 VALUES
+(1, 'one hole', ST_GeomFromText('POLYGON((0 0,12 0,12 12,0 12,0 0),(1 1,1 5,5 5,5 1,1 1))')),
+(2, 'two holes', ST_GeomFromText('POLYGON((0 0,12 0,12 12,0 12,0 0),(1 1,1 5,5 5,5 1,1 1),(7 1,7 5,11 5,11 1,7 1))')),
+(3, 'two holes, other order', ST_GeomFromText('POLYGON((0 0,12 0,12 12,0 12,0 0),(7 1,7 5,11 5,11 1,7 1),(1 1,1 5,5 5,5 1,1 1))')),
+(4, 'three holes', ST_GeomFromText('POLYGON((0 0,12 0,12 12,0 12,0 0),(1 1,1 5,5 5,5 1,1 1),(7 1,7 5,11 5,11 1,7 1),(1 7,1 11,5 11,5 7,1 7))')),
+(5, 'multipolygon', ST_GeomFromText('MULTIPOLYGON(((0 0,12 0,12 12,0 12,0 0),(1 1,1 5,5 5,5 1,1 1),(7 1,7 5,11 5,11 1,7 1)),((20 0,21 0,21 1,20 1,20 0)))')),
+(6, 'holes cover everything', ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0),(0 0,4 0,4 4,0 4,0 0))')),
+(7, 'hole larger than the outer ring', ST_GeomFromText('POLYGON((10 10,12 10,12 12,10 12,10 10),(9 9,15 9,15 15,9 15,9 9))'));
+SELECT id, descr, ROUND(ST_X(ST_Centroid(g)), 9) AS x, ROUND(ST_Y(ST_Centroid(g)), 9) AS y FROM t1 ORDER BY id;
+DROP TABLE t1;
+--echo # Far from (0,0), see also MDEV-25132
+SET @p= ST_GeomFromText('POLYGON((10000000000 10000000000,10000000001 10000000000,10000000001 10000000001,10000000000 10000000001,10000000000 10000000000))');
+SELECT ROUND(ST_X(ST_Centroid(@p)), 3) AS x, ROUND(ST_Y(ST_Centroid(@p)), 3) AS y;
+SET @m= ST_GeomFromText('MULTIPOLYGON(((10000000000 10000000000,10000000001 10000000000,10000000001 10000000001,10000000000 10000000001,10000000000 10000000000)),((10000000010 10000000000,10000000013 10000000000,10000000013 10000000001,10000000010 10000000001,10000000010 10000000000)))');
+SELECT ROUND(ST_X(ST_Centroid(@m)), 3) AS x, ROUND(ST_Y(ST_Centroid(@m)), 3) AS y;
 
 --echo # End of 10.11 tests

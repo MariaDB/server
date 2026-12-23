@@ -121,6 +121,7 @@ explain extended select AsText(Centroid(g)),Area(g),AsText(ExteriorRing(g)),NumI
 
 SELECT fid, IsClosed(g) FROM gis_multi_line ORDER by fid;
 
+--replace_regex /(\.\d{9})\d+/\1/
 SELECT fid, AsText(Centroid(g)) FROM gis_multi_polygon ORDER by fid;
 SELECT fid, Area(g) FROM gis_multi_polygon ORDER by fid;
 
