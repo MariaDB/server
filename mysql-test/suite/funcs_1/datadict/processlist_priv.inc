@@ -125,21 +125,14 @@ while ($counter)
 --echo ####################################################################################
 --echo 1.1 Create two user
 --echo ####################################################################################
-# access to info tables as normal user
---error 0, ER_CANNOT_USER
-DROP USER ddicttestuser1@'localhost';
---error 0, ER_CANNOT_USER
-DROP USER ddicttestuser2@'localhost';
 CREATE USER ddicttestuser1@'localhost';
 CREATE USER ddicttestuser2@'localhost';
 GRANT SELECT,UPDATE,DELETE,INSERT,CREATE,CREATE TEMPORARY TABLES,CREATE VIEW,DROP on test.* to ddicttestuser1@'localhost';
 GRANT SELECT,UPDATE,DELETE,INSERT,CREATE,CREATE TEMPORARY TABLES,CREATE VIEW,DROP on test.* to ddicttestuser2@'localhost';
-SET PASSWORD FOR ddicttestuser1@'localhost' = PASSWORD('ddictpass');
-SET PASSWORD FOR ddicttestuser2@'localhost' = PASSWORD('ddictpass');
 
 --echo ####################################################################################
 --echo 1.2 Establish connection con100 (user=ddicttestuser1 with no PROCESS privilege):
-connect (con100,localhost,ddicttestuser1,ddictpass,information_schema);
+connect (con100,localhost,ddicttestuser1,,information_schema);
 --echo ####################################################################################
 
 
@@ -195,7 +188,7 @@ eval SELECT $columns FROM $table $select_where ORDER BY id;
 --echo   connection default (user=root)
 --echo ####################################################################################
 connection default;
-GRANT PROCESS ON *.* TO ddicttestuser1@'localhost' IDENTIFIED BY 'ddictpass';
+GRANT PROCESS ON *.* TO ddicttestuser1@'localhost' IDENTIFIED BY '';
 --real_sleep 0.3
 
 --echo ####################################################################################
@@ -217,7 +210,7 @@ SELECT * FROM information_schema.processlist;
 --echo 4.2 New connection con101 (ddicttestuser1 with PROCESS privilege)
 --echo     SHOW/SELECT shows all processes/threads.
 --echo ####################################################################################
-connect (con101,localhost,ddicttestuser1,ddictpass,information_schema);
+connect (con101,localhost,ddicttestuser1,,information_schema);
 SHOW GRANTS;
 --replace_result Execute Query
 --replace_column 1 ID 3 HOST_NAME 6 TIME 9 TIME_MS
@@ -261,7 +254,7 @@ REVOKE PROCESS ON *.* FROM ddicttestuser1@'localhost';
 
 --echo ####################################################################################
 --echo 6.1 New connection con102 (ddicttestuser1 has no more PROCESS privilege)
-connect (con102,localhost,ddicttestuser1,ddictpass,information_schema);
+connect (con102,localhost,ddicttestuser1,,information_schema);
 --echo     Again (compared to state before GRANT PROCESS) only the processes of
 --echo     ddicttestuser1 are visible.
 --echo ####################################################################################
@@ -311,7 +304,7 @@ GRANT SUPER ON *.* TO 'ddicttestuser1'@'localhost';
 
 --echo ####################################################################################
 --echo 8.1 New connection con103 (ddicttestuser1 with SUPER privilege)
-connect (con103,localhost,ddicttestuser1,ddictpass,information_schema);
+connect (con103,localhost,ddicttestuser1,,information_schema);
 --echo     Only the processes of ddicttestuser1 user are visible.
 --echo ####################################################################################
 SHOW GRANTS FOR 'ddicttestuser1'@'localhost';
@@ -333,7 +326,7 @@ REVOKE SUPER ON *.* FROM 'ddicttestuser1'@'localhost';
 
 --echo ####################################################################################
 --echo 9.1 New connection con104 (ddicttestuser1 without SUPER privilege)
-connect (con104,localhost,ddicttestuser1,ddictpass,information_schema);
+connect (con104,localhost,ddicttestuser1,,information_schema);
 --echo     ddicttestuser1 has no more the SUPER privilege.
 --echo     Only the processes of ddicttestuser1 are visible.
 --echo ####################################################################################
@@ -356,7 +349,7 @@ GRANT SUPER ON *.* TO 'ddicttestuser1'@'localhost' WITH GRANT OPTION;
 
 --echo ####################################################################################
 --echo 10.1 New connection con105 (ddicttestuser1 with SUPER privilege and GRANT OPTION)
-connect (con105,localhost,ddicttestuser1,ddictpass,information_schema);
+connect (con105,localhost,ddicttestuser1,,information_schema);
 --echo      Try to grant PROCESS privilege to user ddicttestuser2 without having it.
 --echo ####################################################################################
 SHOW GRANTS FOR 'ddicttestuser1'@'localhost';
@@ -373,7 +366,7 @@ GRANT SUPER,PROCESS ON *.* TO 'ddicttestuser1'@'localhost' WITH GRANT OPTION;
 
 --echo ####################################################################################
 --echo 10.3 New connection con106 (ddicttestuser1 with SUPER,PROCESS WITH GRANT OPTION)
-connect (con106,localhost,ddicttestuser1,ddictpass,information_schema);
+connect (con106,localhost,ddicttestuser1,,information_schema);
 --echo      Grant PROCESS privilege to user ddicttestuser2
 --echo ####################################################################################
 SHOW GRANTS FOR 'ddicttestuser1'@'localhost';
@@ -382,7 +375,7 @@ GRANT PROCESS ON *.* TO 'ddicttestuser2'@'localhost';
 
 --echo ####################################################################################
 --echo 10.4 New connection con200 (ddicttestuser2 with PROCESS privilege)
-connect (con200,localhost,ddicttestuser2,ddictpass,information_schema);
+connect (con200,localhost,ddicttestuser2,,information_schema);
 --echo      ddicttestuser2 has now the PROCESS privilege and sees all connections
 --echo ####################################################################################
 SHOW GRANTS FOR 'ddicttestuser2'@'localhost';
@@ -404,7 +397,7 @@ REVOKE PROCESS ON *.* FROM 'ddicttestuser2'@'localhost';
 
 --echo ####################################################################################
 --echo 11.1 New connection con201 (ddicttestuser2)
-connect (con201,localhost,ddicttestuser2,ddictpass,information_schema);
+connect (con201,localhost,ddicttestuser2,,information_schema);
 --echo      ddicttestuser2 has no more the PROCESS privilege and can only see own connects
 --echo ####################################################################################
 SHOW GRANTS;
@@ -425,7 +418,7 @@ REVOKE SUPER,PROCESS,GRANT OPTION ON *.* FROM 'ddicttestuser1'@'localhost';
 
 --echo ####################################################################################
 --echo 11.3 New connection con107 (ddicttestuser1)
-connect (con107,localhost,ddicttestuser1,ddictpass,information_schema);
+connect (con107,localhost,ddicttestuser1,,information_schema);
 --echo      ddicttestuser1 has no more the PROCESS privilege and can only see own connects
 --echo      He is also unable to GRANT the PROCESS privilege to ddicttestuser2
 --echo ####################################################################################
@@ -450,7 +443,7 @@ REVOKE SELECT ON *.* FROM 'ddicttestuser1'@'localhost';
 
 --echo ####################################################################################
 --echo 12.1 New connection con108 (ddicttestuser1)
-connect (con108,localhost,ddicttestuser1,ddictpass,information_schema);
+connect (con108,localhost,ddicttestuser1,,information_schema);
 --echo      ddicttestuser1 has neither PROCESS nor SELECT privilege
 --echo      Manual says: Each MySQL user has the right to access these tables, but can see
 --echo                   only the rows ...

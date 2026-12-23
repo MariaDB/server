@@ -1,0 +1,8 @@
+!include include/default_my.cnf
+
+[mysqld.1]
+plugin-load-add=@ENV.AUTH_PARSEC_SO
+loose-parsec
+
+[ENV]
+MITM_PORT= @OPT.port

@@ -933,6 +933,7 @@ typedef struct system_variables
   my_bool optimizer_record_context;
   /* Name of the user @variable that has the context we're replaying */
   char *optimizer_replay_context;
+  plugin_ref auth_plugin;
   plugin_ref table_plugin;
   plugin_ref tmp_table_plugin;
   plugin_ref enforced_table_plugin;

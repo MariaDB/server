@@ -134,6 +134,7 @@ SELECT upgrade_del_func();
 sync_slave_with_master;
 --replace_column 8 #
 SELECT * FROM mysql.procs_priv;
+--replace_regex /:[A-Za-z0-9+\/]{43}'/:password'/ /:[A-Za-z0-9+\/]{24}:/:salt:/
 SHOW GRANTS FOR 'create_rout_db'@'localhost';
 
 USE bug42217_db;
