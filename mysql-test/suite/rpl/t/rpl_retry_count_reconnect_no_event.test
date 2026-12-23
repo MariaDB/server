@@ -7,16 +7,36 @@
 --echo # MDEV-40743 slave does not retry connect in some cases even when
 --echo # master_retry_count=0 is set
 --echo #
+--echo # MDEV-42991 Slave does not error when reaching disconnect limit by
+--echo # @@master_retry_count
+--echo #
 
 --connection slave
 CALL mtr.add_suppression("SET @master_heartbeat_period to master failed");
 CALL mtr.add_suppression("Master command COM_REGISTER_SLAVE failed");
+CALL mtr.add_suppression("error reconnecting to master");
 CHANGE MASTER TO MASTER_CONNECT_RETRY= 1;
 SET @saved_dbug= @@GLOBAL.debug_dbug;
 # Connecting succeeds each time, but setup fails on the first two attempts.
 # No event is read between them. Setup succeeds on the third attempt.
 SET @@GLOBAL.debug_dbug= '+d,simulate_slave_heartbeat_network_error';
---source include/start_slave.inc
-SET @@GLOBAL.debug_dbug= @saved_dbug;
+if ($MTR_COMBINATION_RETRY_COUNT_1)
+{
+  # Only one reconnect is allowed without an event read in between, so the
+  # IO thread must give up on the second failure, and report an error.
+  START SLAVE;
+  # CR_SERVER_LOST
+  --let $slave_io_errno= 2013
+  --source include/wait_for_slave_io_error.inc
+  SET @@GLOBAL.debug_dbug= @saved_dbug;
+  # The debug point no longer fails, so the IO thread can now connect.
+  START SLAVE IO_THREAD;
+  --source include/wait_for_slave_io_to_start.inc
+}
+if (!$MTR_COMBINATION_RETRY_COUNT_1)
+{
+  --source include/start_slave.inc
+  SET @@GLOBAL.debug_dbug= @saved_dbug;
+}
 
 --source include/rpl_end.inc

@@ -4960,7 +4960,8 @@ static bool check_io_slave_killed(Master_info *mi, const char *info)
   Unless @c suppres_warnings is TRUE, a warning is put in the server error log
   when reconnecting. The warning message and messages used to report errors
   are taken from @c messages array. In case @c master_retry_count is exceeded,
-  no messages are added to the log.
+  an error is reported (setting Last_IO_Errno/Last_IO_Error) so that the
+  stop of the IO thread is visible to monitoring.
 
   @param[in]     thd                 Thread context.
   @param[in]     mysql               MySQL connection.
@@ -4985,14 +4986,30 @@ static int try_to_reconnect(THD *thd, MYSQL *mysql, Master_info *mi,
   thd->clear_active_vio();
 #endif
   end_server(mysql);
+  if (check_io_slave_killed(mi, messages[SLAVE_RECON_MSG_KILLED_WAITING]))
+    return 1;
   if ((*retry_count)++)
   {
     if (master_retry_count && *retry_count > master_retry_count)
-      return 1;                             // Don't retry forever
+    {
+      /*
+        Don't retry forever. Report an error, as the last successful
+        reconnect has cleared Last_IO_Error.
+        mysql_errno() is 0 if the master ended the stream (e.g., on shutdown)
+        during COM_BINLOG_DUMP, hence the fallback to CR_SERVER_LOST.
+      */
+      uint last_errno= mysql_errno(mysql);
+      mi->report(ERROR_LEVEL, last_errno ? last_errno : CR_SERVER_LOST, NULL,
+                 "error reconnecting to master '%s@%s:%d'"
+                 " - retry-time: %d  maximum-retries: %lu  message: %s",
+                 mi->user, mi->host, mi->port,
+                 mi->connect_retry, master_retry_count,
+                 last_errno ? mysql_error(mysql) :
+                              "master closed the connection");
+      return 1;
+    }
     slave_sleep(thd, mi->connect_retry, io_slave_killed, mi);
   }
-  if (check_io_slave_killed(mi, messages[SLAVE_RECON_MSG_KILLED_WAITING]))
-    return 1;
   thd->proc_info = messages[SLAVE_RECON_MSG_AFTER];
   if (!suppress_warnings) 
   {
