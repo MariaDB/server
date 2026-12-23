@@ -1838,6 +1838,7 @@ rule:
 %type <NONE> call sp_proc_stmts sp_proc_stmts1 sp_proc_stmt
 %type <NONE> sp_if_then_statements sp_case_then_statements
 %type <NONE> sp_proc_stmt_statement sp_proc_stmt_return
+%type <num> sp_statement
 %type <NONE> sp_proc_stmt_compound_ok
 %type <NONE> sp_proc_stmt_if
 %type <NONE> sp_labeled_control sp_unlabeled_control
@@ -3925,7 +3926,8 @@ sp_proc_stmt_statement:
           }
           sp_statement
           {
-            if (Lex->sp_proc_stmt_statement_finalize(thd, yychar == YYEMPTY) ||
+            if (Lex->sp_proc_stmt_statement_finalize(thd, yychar == YYEMPTY,
+                                                     $2) ||
                 Lex->sphead->restore_lex(thd))
               MYSQL_YYABORT;
           }
@@ -18412,7 +18414,7 @@ statement:
         ;
 
 sp_statement:
-          statement
+          statement { $$= 0; }
         ;
 
 sp_if_then_statements:
@@ -18846,7 +18848,7 @@ statement:
         ;
 
 sp_statement:
-          statement
+          statement { $$= 0; }
         | ident_cli_directly_assignable
           {
             // Direct procedure call (without the CALL keyword)
@@ -18859,6 +18861,7 @@ sp_statement:
           {
             if (Lex->check_cte_dependencies_and_resolve_references())
               MYSQL_YYABORT;
+            $$= 1; // A call without the CALL keyword
           }
         | ident_cli_directly_assignable '.' ident
           {
@@ -18871,6 +18874,7 @@ sp_statement:
           {
             if (Lex->check_cte_dependencies_and_resolve_references())
               MYSQL_YYABORT;
+            $$= 1; // A call without the CALL keyword
           }
         | ident_cli_directly_assignable '.' ident '.' ident
           {
@@ -18882,6 +18886,7 @@ sp_statement:
           {
             if (Lex->check_cte_dependencies_and_resolve_references())
               MYSQL_YYABORT;
+            $$= 1; // A call without the CALL keyword
           }
         ;
 

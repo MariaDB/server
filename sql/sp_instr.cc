@@ -1042,6 +1042,19 @@ LEX* sp_lex_instr::parse_expr(THD *thd, sp_head *sp, LEX *sp_instr_lex)
 PSI_statement_info sp_instr_stmt::psi_info=
 { 0, "stmt", 0};
 
+
+void sp_instr_stmt::rewritable_params_add_query_prefix_offset(
+                                                        size_t prefix_length)
+{
+  for (Item *item= free_list; item; item= item->next)
+  {
+    Rewritable_query_parameter *rqp= item->get_rewritable_query_parameter();
+    // The position 0 means that the parameter is not replaced, so keep it 0
+    if (rqp && rqp->pos_in_query)
+      rqp->pos_in_query+= prefix_length;
+  }
+}
+
 int
 sp_instr_stmt::execute(THD *thd, uint *nextp)
 {

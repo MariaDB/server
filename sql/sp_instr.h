@@ -590,6 +590,18 @@ public:
     sql_query->append(get_expr_query());
   }
 
+  /*
+    Add prefix_length to the position in the query text of every routine
+    variable (Rewritable_query_parameter) of the instruction.
+    It is for the positions which were counted from the start of the text
+    of the statement, when a prefix, e.g. "CALL " or "SET ", is put in front
+    of the text in m_query: subst_spvars() uses the positions to replace the
+    routine variables in m_query by NAME_CONST().
+    The parameters must be in free_list, so call it after the instruction
+    is added to the routine, see sp_head::add_instr().
+  */
+  void rewritable_params_add_query_prefix_offset(size_t prefix_length);
+
 protected:
   LEX_CSTRING get_expr_query() const override
   {
