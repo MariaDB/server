@@ -1014,9 +1014,13 @@ String *Item_func_json_quote::val_str(String *str)
     Stored function calls can report ROW_RESULT with a single column; use
     the type of that column.
   */
+  Item *value_item= args[0];
   Item_result t= args[0]->result_type();
   if (t == ROW_RESULT && args[0]->cols() == 1)
-    t= args[0]->element_index(0)->result_type();
+  {
+    value_item= args[0]->element_index(0);
+    t= value_item->result_type();
+  }
 
   switch (t)
   {
@@ -1070,6 +1074,18 @@ String *Item_func_json_quote::val_str(String *str)
     double rval= args[0]->val_real();
     if ((null_value= args[0]->null_value))
       return 0;
+    if (value_item->field_type() == MYSQL_TYPE_FLOAT)
+    {
+      /*
+        Print a FLOAT as SELECT and JSON_ARRAY() print it (Float::to_string(),
+        without ZEROFILL), not as the double it converts to: the FLOAT 0.1
+        is the double 0.10000000149011612 (MDEV-43505).
+      */
+      if (Float(rval).to_string(&tmp_s, value_item->decimals) ||
+          str->append(tmp_s))
+        goto err;
+      return str;
+    }
     size_t rlen= my_gcvt(rval, MY_GCVT_ARG_DOUBLE,
                          MY_GCVT_MAX_FIELD_WIDTH, rbuf, NULL);
     if (str->append(rbuf, rlen))
