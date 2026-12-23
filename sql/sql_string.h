@@ -31,7 +31,7 @@
 
 class String;
 #ifdef MYSQL_SERVER
-extern PSI_memory_key key_memory_String_value;
+extern MYSQL_PLUGIN_IMPORT PSI_memory_key key_memory_String_value;
 #define STRING_PSI_MEMORY_KEY key_memory_String_value
 #else
 #define STRING_PSI_MEMORY_KEY PSI_NOT_INSTRUMENTED
@@ -493,6 +493,7 @@ public:
       thread_specific= 1;
   }
   bool is_alloced() const { return alloced; }
+  bool is_thread_specific() const { return thread_specific; }
   inline uint32 alloced_length() const { return Alloced_length;}
   inline uint32 extra_allocation() const { return extra_alloc;}
   inline void extra_allocation(size_t len) { extra_alloc= (uint32)len; }

@@ -111,6 +111,7 @@ SET DEBUG_SYNC = "now WAIT_FOR sync.wsrep_log_dummy_write_set_reached";
 #
 --connection node_2
 SET GLOBAL DEBUG_DBUG = "";
+--source ../galera/include/galera_debug_sync_wait_resumed.inc
 SET DEBUG_SYNC = "RESET";
 
 --disable_query_log

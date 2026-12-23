@@ -30,6 +30,7 @@ SET DEBUG_SYNC = "now SIGNAL signal.wsrep_apply_cb";
 
 FLUSH QUERY CACHE;
 SET GLOBAL debug_dbug = "d,sync.wsrep_apply_cb";
+--source include/galera_debug_sync_wait_resumed.inc
 SET DEBUG_SYNC = "RESET";
 
 #

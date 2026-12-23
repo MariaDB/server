@@ -1632,8 +1632,15 @@ int Wsrep_schema::store_gtid_event(THD* thd,
   DBUG_ENTER("Wsrep_schema::store_gtid_event");
   int error=0;
   void *hton= NULL;
-  const bool in_transaction= (gtid->flags2 & Gtid_log_event::FL_TRANSACTIONAL);
   const bool in_ddl= (gtid->flags2 & Gtid_log_event::FL_DDL);
+  /*
+    A two-phase ALTER's START/ROLLBACK ALTER event can carry both flags
+    set; a DDL write set has no surviving transaction, so in_ddl wins.
+    Otherwise record_gtid() below only releases statement-scoped locks,
+    leaving this table's metadata lock held past the TOI action.
+  */
+  const bool in_transaction=
+    (gtid->flags2 & Gtid_log_event::FL_TRANSACTIONAL) && !in_ddl;
 
   DBUG_PRINT("info", ("thd: %p, in_transaction: %d, in_ddl: %d "
                       "in_active_multi_stmt_transaction: %d",

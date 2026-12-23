@@ -25,6 +25,7 @@
 #endif
 
 #include <mysql.h>
+#include "ha_field_buffers.h"
 
 /* 
   handler::print_error has a case statement for error numbers.
@@ -95,14 +96,20 @@ class ha_federated: public handler
   bool ignore_duplicates, replace_duplicates;
   bool insert_dup_update;
   DYNAMIC_STRING bulk_insert;
+  /**
+    Buffers for the BLOB/TEXT data of the row that was read last, so the data
+    does not stay in Field_blob::value, see Handler_field_buffers and
+    convert_row_to_internal_format(). Allocated in open().
+  */
+  Handler_field_buffers field_buff;
 
 private:
   /*
       return 0 on success
       return errorcode otherwise
   */
-  uint convert_row_to_internal_format(uchar *buf, MYSQL_ROW row,
-                                      MYSQL_RES *result);
+  int convert_row_to_internal_format(uchar *buf, MYSQL_ROW row,
+                                     MYSQL_RES *result);
   bool create_where_from_key(String *to, KEY *key_info, 
                              const key_range *start_key,
                              const key_range *end_key,

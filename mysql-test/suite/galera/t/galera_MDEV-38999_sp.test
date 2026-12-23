@@ -67,6 +67,8 @@ SET DEBUG_SYNC = "now SIGNAL mdev38999_sp_continue";
 --connection node_2a
 SET GLOBAL debug_dbug = "";
 SET DEBUG_SYNC = "now SIGNAL signal.wsrep_apply_cb";
+# Do not RESET before the applier has left the sync point.
+--source include/galera_debug_sync_wait_resumed.inc
 SET DEBUG_SYNC = "RESET";
 
 --connection node_2
