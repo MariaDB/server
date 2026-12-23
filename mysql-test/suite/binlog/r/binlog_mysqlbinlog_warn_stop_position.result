@@ -107,4 +107,7 @@ include/assert_grep.inc [Ensure the last GTID binlogged is present]
 WARNING: Did not reach stop position <BINLOG_F2_OVER_EOF> before end of input
 include/assert_grep.inc [Ensure a GTID exists for each transaction]
 #
+# MDEV-42116: Raw mode ignores --stop-position
+WARNING: The --stop-position option is ignored in raw mode
+#
 # End of binlog_mysqlbinlog_warn_stop_position.test

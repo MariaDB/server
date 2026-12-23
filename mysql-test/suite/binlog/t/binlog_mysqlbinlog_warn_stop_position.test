@@ -83,4 +83,12 @@ if ($binlog_f2_mid > $binlog_f1_end)
 --source binlog_mysqlbinlog_warn_stop_position.inc
 
 --echo #
+--echo # MDEV-42116: Raw mode ignores --stop-position
+--exec $MYSQL_BINLOG --read-from-remote-server --raw --user=root --host=127.0.0.1 --port=$MASTER_MYPORT --result-file=$MYSQLTEST_VARDIR/tmp/raw-full- $binlog_f1 2>&1
+--exec $MYSQL_BINLOG --read-from-remote-server --raw --user=root --host=127.0.0.1 --port=$MASTER_MYPORT --stop-position=5 --result-file=$MYSQLTEST_VARDIR/tmp/raw-stop- $binlog_f1 2>&1
+--diff_files $MYSQLTEST_VARDIR/tmp/raw-full-$binlog_f1 $MYSQLTEST_VARDIR/tmp/raw-stop-$binlog_f1
+--remove_file $MYSQLTEST_VARDIR/tmp/raw-full-$binlog_f1
+--remove_file $MYSQLTEST_VARDIR/tmp/raw-stop-$binlog_f1
+
+--echo #
 --echo # End of binlog_mysqlbinlog_warn_stop_position.test
