@@ -7546,13 +7546,46 @@ Data_type_compatibility
 Field_longstr::cmp_to_string_with_stricter_collation(const Item_bool_func *cond,
                                                      const Item *item) const
 {
-  return (!cmp_is_done_using_type_handler_of_this(cond, item) ?
-          Data_type_compatibility::INCOMPATIBLE_DATA_TYPE :
-          (!charset()->eq_collation(cond->compare_collation()) &&
-           !(cond->compare_collation()->state & MY_CS_BINSORT) &&
-           !Utf8_narrow::should_do_narrowing(this, cond->compare_collation())) ?
-          Data_type_compatibility::INCOMPATIBLE_COLLATION :
-          Data_type_compatibility::OK);
+  if (!cmp_is_done_using_type_handler_of_this(cond, item))
+    return Data_type_compatibility::INCOMPATIBLE_DATA_TYPE;
+
+  CHARSET_INFO *cs= cond->compare_collation();
+
+  if (!charset()->eq_collation(cs) &&
+      !(cs->state & MY_CS_BINSORT) &&
+      !Utf8_narrow::should_do_narrowing(this, cs))
+    return Data_type_compatibility::INCOMPATIBLE_COLLATION;
+
+  /*
+    A longer string can compare equal to a shorter string in a collation
+    with expansions, contractions or ignorable characters. Converting
+    it to the key field can truncate it and miss matching rows.
+  */
+  if ((cs->state & MY_CS_NON1TO1) &&
+      item->max_char_length() > char_length())
+  {
+    /*
+      A known string literal may still fit after removing insignificant
+      trailing spaces in a PAD SPACE collation.
+    */
+    if (!(cs->state & MY_CS_NOPAD) &&
+        charset()->eq_collation(cs) &&
+        item->type() == Item::CONST_ITEM)
+    {
+      const Item_const *literal= item->get_item_const();
+      const String *str= literal ? literal->const_ptr_string() : NULL;
+      if (str && my_charset_same(str->charset(), cs))
+      {
+        size_t len= str->lengthsp();
+        if (cs->numchars(str->ptr(), str->ptr() + len) <= char_length() &&
+            !cs->strnncollsp(str->ptr(), str->length(), str->ptr(), len))
+          return Data_type_compatibility::OK;
+      }
+    }
+    return Data_type_compatibility::INCOMPATIBLE_STRING_LENGTH;
+  }
+
+  return Data_type_compatibility::OK;
 }
 
 
@@ -11545,6 +11578,15 @@ void Field::raise_note_cannot_use_key_part(THD *thd,
                           (int) value_length, value_buffer.c_ptr_safe(),
                           (int) colv.length, colv.str);
     }
+    break;
+  case Data_type_compatibility::INCOMPATIBLE_STRING_LENGTH:
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_NOTE,
+                        ER_UNKNOWN_ERROR,
+                        "Cannot use key %`.*s part[%u] for lookup: "
+                        "comparison value may exceed the key field's "
+                        "character length (%u)",
+                        (int) keyname.length, keyname.str, part,
+                        (uint) char_length());
     break;
   case Data_type_compatibility::OK:
     DBUG_ASSERT(0);

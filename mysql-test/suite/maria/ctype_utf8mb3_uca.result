@@ -71,5 +71,145 @@ SET big_tables=DEFAULT;
 Warnings:
 Warning	1287	'@@big_tables' is deprecated and will be removed in a future release
 #
+# MDEV-41698: Wrong result from index lookup on CHAR(n)
+#
+SET NAMES utf8mb4;
+CREATE TABLE t1 (
+v CHAR(1) CHARACTER SET utf8mb4
+COLLATE utf8mb4_german2_ci,
+KEY(v) USING BTREE
+);
+INSERT INTO t1 VALUES ('ß'), ('s'), ('x'), (NULL);
+SET @mdev41698_saved_note_verbosity=@@session.note_verbosity;
+SET note_verbosity=unusable_keys;
+SELECT HEX(v) FROM t1 WHERE v = 'ss';
+HEX(v)
+C39F
+Warnings:
+Note	1105	Cannot use key `v` part[0] for lookup: comparison value may exceed the key field's character length (1)
+SET note_verbosity=@mdev41698_saved_note_verbosity;
+SELECT HEX(v) FROM t1 FORCE INDEX(v) WHERE v = 'ss';
+HEX(v)
+C39F
+SELECT HEX(v) FROM t1 IGNORE INDEX(v) WHERE v = 'ss';
+HEX(v)
+C39F
+SELECT HEX(v) FROM t1 WHERE v <=> 'ss';
+HEX(v)
+C39F
+SELECT HEX(v) FROM t1 WHERE v = 'ss' OR v = 'x';
+HEX(v)
+78
+C39F
+SELECT HEX(v) FROM t1 WHERE v IN ('ss', 'x');
+HEX(v)
+78
+C39F
+SELECT HEX(v) FROM t1 WHERE v = 's';
+HEX(v)
+73
+SELECT HEX(v) FROM t1 WHERE v = 'ß';
+HEX(v)
+C39F
+DROP TABLE t1;
+CREATE TABLE t1 (
+v VARCHAR(1) CHARACTER SET utf8mb4
+COLLATE utf8mb4_german2_ci,
+KEY(v) USING BTREE
+);
+INSERT INTO t1 VALUES ('ß'), ('s'), ('x');
+SELECT HEX(v) FROM t1 WHERE v = 'ss';
+HEX(v)
+C39F
+SELECT HEX(v) FROM t1 IGNORE INDEX(v) WHERE v = 'ss';
+HEX(v)
+C39F
+DROP TABLE t1;
+CREATE TABLE t1 (
+v CHAR(2) CHARACTER SET utf8mb4
+COLLATE utf8mb4_german2_ci,
+KEY(v) USING BTREE
+);
+INSERT INTO t1 VALUES ('ß'), ('s'), ('ss');
+SELECT HEX(v) FROM t1 WHERE v = 'ss';
+HEX(v)
+7373
+C39F
+DROP TABLE t1;
+CREATE TABLE t1 (
+v CHAR(1) CHARACTER SET utf8mb4
+COLLATE utf8mb4_bin,
+KEY(v) USING BTREE
+);
+INSERT INTO t1 VALUES ('ß'), ('s'), ('x');
+SELECT COUNT(*) FROM t1 WHERE v = 'ss';
+COUNT(*)
+0
+DROP TABLE t1;
+CREATE TABLE t1 (
+v CHAR(1) CHARACTER SET utf8mb4
+COLLATE utf8mb4_german2_ci,
+KEY(v) USING BTREE
+);
+CREATE TABLE t2 (
+v CHAR(2) CHARACTER SET utf8mb4
+COLLATE utf8mb4_german2_ci,
+KEY(v) USING BTREE
+);
+INSERT INTO t1 VALUES ('ß'), ('s'), ('x');
+INSERT INTO t2 VALUES ('ß'), ('ss'), ('s'), ('x');
+EXPLAIN SELECT v FROM t1 WHERE v = 's ';
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ref	v	v	5	const	#	Using where; Using index
+SELECT HEX(v) FROM t1 WHERE v = 's ';
+HEX(v)
+73
+EXPLAIN SELECT v FROM t1 WHERE v = 'ß ';
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ref	v	v	5	const	#	Using where; Using index
+SELECT HEX(v) FROM t1 WHERE v = 'ß ';
+HEX(v)
+C39F
+PREPARE stmt FROM 'SELECT HEX(v) FROM t1 WHERE v = ?';
+SET @p = 'ss';
+EXECUTE stmt USING @p;
+HEX(v)
+C39F
+SET @p = 's';
+EXECUTE stmt USING @p;
+HEX(v)
+73
+SET @p = 's ';
+EXECUTE stmt USING @p;
+HEX(v)
+73
+SET @p = 'ss';
+EXECUTE stmt USING @p;
+HEX(v)
+C39F
+DEALLOCATE PREPARE stmt;
+SELECT HEX(t2.v), HEX(t1.v)
+FROM t2 STRAIGHT_JOIN t1 ON t1.v = t2.v;
+HEX(t2.v)	HEX(t1.v)
+73	73
+7373	C39F
+78	78
+C39F	C39F
+DROP TABLE t1, t2;
+CREATE TABLE t1 (
+v VARCHAR(1) CHARACTER SET utf8mb4
+COLLATE utf8mb4_unicode_nopad_ci,
+KEY(v) USING BTREE
+);
+INSERT INTO t1 VALUES ('ß'), ('s'), ('x');
+SELECT HEX(v) FROM t1 WHERE v = 'ss';
+HEX(v)
+C39F
+SELECT COUNT(*) FROM t1 WHERE v = 's ';
+COUNT(*)
+0
+DROP TABLE t1;
+SET NAMES utf8mb3;
+#
 # End of 10.4 tests
 #
