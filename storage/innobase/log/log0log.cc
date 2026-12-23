@@ -1371,17 +1371,23 @@ ATTRIBUTE_COLD void log_t::archive_new_write(const byte *buf, size_t length,
 
   ut_a(offset + length + START_OFFSET <= file_size + resize_target);
 
-  DEBUG_SYNC_C("archive_new_write_create");
-  archive_create(first_lsn + capacity(), true);
-  if (const size_t first{size_t(file_size - offset)})
+  const lsn_t cap{capacity()};
+  if ((get_lsn() - first_lsn) >= cap)
   {
-    resize_log.write(offset, {buf, first});
-    length-= first;
-    buf+= first;
+    DEBUG_SYNC_C("archive_new_write_create");
+    archive_create(first_lsn + cap, true);
+    if (const size_t first{size_t(file_size - offset)})
+    {
+      resize_log.write(offset, {buf, first});
+      length-= first;
+      if (!length)
+        return;
+      buf+= first;
+    }
+    offset= START_OFFSET;
   }
 
-  if (length)
-    log.write(START_OFFSET, {buf, length});
+  log.write(offset, {buf, length});
 }
 
 ATTRIBUTE_COLD void log_t::archive_create(lsn_t lsn, bool ex) noexcept
