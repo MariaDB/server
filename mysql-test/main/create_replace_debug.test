@@ -115,6 +115,7 @@ set @@create_tmp_table_binlog_formats=@save_create_tmp_table_binlog_formats;
 set @@drop_before_create_or_replace=@save_drop_before_create_or_replace;
 set @@binlog_format=@save_binlog_format;
 --source include/show_binlog_events.inc
+drop table t1;
 
 --echo #
 --echo # End of 13.3 test
