@@ -599,6 +599,15 @@ bool federatedx_io_mysql::table_metadata(ha_statistics *stats,
   if (!is_column_null(row, 4))
     stats->records= (ha_rows) my_strtoll10(get_column_data(row, 4),
 	                                   (char**) 0, &error);
+  else if (!(flag & (HA_STATUS_TIME | HA_STATUS_OPEN)))
+    /*
+      Remote views return NULL for Rows in SHOW TABLE STATUS. Leaving
+      stats->records at 0 causes the range optimizer to treat indexed
+      range scans as empty.
+    */
+    stats->records= FEDERATEDX_RECORDS_IN_RANGE;
+  else
+    stats->records= 0;
   if (!is_column_null(row, 5))
     stats->mean_rec_length= (ulong) my_strtoll10(get_column_data(row, 5),
 	                                         (char**) 0, &error);

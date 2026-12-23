@@ -1,0 +1,44 @@
+--source include/not_embedded.inc
+--source suite/federated/have_federatedx.inc
+
+--echo #
+--echo # MDEV-43823 FederatedX: Incorrect empty results for indexed range queries against remote views
+--echo #
+
+CREATE TABLE base (id INT PRIMARY KEY);
+INSERT INTO base VALUES (1), (2), (3);
+CREATE VIEW v AS SELECT id FROM base;
+
+--replace_result $MASTER_MYPORT MASTER_PORT
+eval CREATE TABLE f_table (id INT PRIMARY KEY) ENGINE=FEDERATED
+  CONNECTION='mysql://root@127.0.0.1:$MASTER_MYPORT/test/base';
+--replace_result $MASTER_MYPORT MASTER_PORT
+eval CREATE TABLE f_nokey (id INT) ENGINE=FEDERATED
+  CONNECTION='mysql://root@127.0.0.1:$MASTER_MYPORT/test/v';
+--replace_result $MASTER_MYPORT MASTER_PORT
+eval CREATE TABLE f_view (id INT PRIMARY KEY) ENGINE=FEDERATED
+  CONNECTION='mysql://root@127.0.0.1:$MASTER_MYPORT/test/v';
+
+SELECT 'table' AS target, COUNT(*) AS cnt FROM f_table WHERE id >= 1
+UNION ALL SELECT 'view', COUNT(*) FROM f_nokey WHERE id >= 1
+UNION ALL SELECT 'view + key', COUNT(*) FROM f_view WHERE id >= 1;
+
+--sorted_result
+SELECT * FROM f_view WHERE id >= 1;
+--sorted_result
+SELECT * FROM f_view WHERE id > 1;
+--sorted_result
+SELECT * FROM f_view WHERE id <= 2;
+--sorted_result
+SELECT * FROM f_view WHERE id BETWEEN 1 AND 2;
+SELECT * FROM f_view WHERE id = 2;
+SELECT * FROM f_view WHERE id >= 100;
+
+EXPLAIN SELECT * FROM f_view WHERE id >= 1;
+
+DELETE FROM base;
+SELECT COUNT(*) FROM f_view WHERE id >= 1;
+
+DROP TABLE f_table, f_nokey, f_view;
+DROP VIEW v;
+DROP TABLE base;
