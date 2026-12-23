@@ -2756,5 +2756,38 @@ SELECT CONV(18446744073709551615, 10, 62);
 SELECT CONV(-9223372036854775808, -10, -62);
 
 --echo #
+--echo # MDEV-43866 FIELD() incorrectly matches the maximum BIGINT UNSIGNED value with -1
+--echo #
+
+# In rows 4 and 5 both columns have the same 64 bits, but different values.
+# In rows 6 to 8 NULL must not match anything, not even 0 or another NULL.
+CREATE TABLE t1 (id INT PRIMARY KEY, u BIGINT UNSIGNED, s BIGINT);
+INSERT INTO t1 VALUES
+  (1, 0, 0),
+  (2, 5, 5),
+  (3, 9223372036854775807, 9223372036854775807),
+  (4, 9223372036854775808, -9223372036854775808),
+  (5, 18446744073709551615, -1),
+  (6, NULL, NULL),
+  (7, NULL, 0),
+  (8, 0, NULL);
+
+SELECT id, u, s, u = s, FIELD(u, s), FIELD(s, u), FIELD(u, s, u), FIELD(s, u, s)
+  FROM t1 ORDER BY id;
+SELECT id, u FROM t1 WHERE FIELD(u, -1);
+SELECT id, u FROM t1 WHERE id IN (2, 4, 5) ORDER BY FIELD(u, -1, 5), id DESC;
+DROP TABLE t1;
+
+SELECT FIELD(18446744073709551615, -1) AS `expected 0`;
+SELECT FIELD(-1, 18446744073709551615) AS `expected 0`;
+SELECT FIELD(18446744073709551615, -1, 18446744073709551615) AS `expected 2`;
+SELECT FIELD(-1, 18446744073709551615, -1) AS `expected 2`;
+
+# The same values compared as DECIMAL, DOUBLE and strings
+SELECT FIELD(18446744073709551615, -1.0, 18446744073709551615.0) AS `expected 2`;
+SELECT FIELD(18446744073709551615, -1e0, 18446744073709551615e0) AS `expected 2`;
+SELECT FIELD('18446744073709551615', '-1', '18446744073709551615') AS `expected 2`;
+
+--echo #
 --echo # End of 11.4 tests
 --echo #
