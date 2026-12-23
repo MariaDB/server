@@ -1,0 +1,35 @@
+#
+# MDEV-41700: Multiple REF_OR_NULL candidates on a composite key
+#
+CREATE TABLE t1 (
+a INT,
+b INT,
+KEY (a,b)
+) ENGINE=InnoDB;
+CREATE TABLE t2 (
+x INT
+) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (NULL,2);
+INSERT INTO t2 VALUES (2);
+SELECT (
+SELECT COUNT(*)
+FROM t2 AS i, t1
+WHERE (t1.a = 1 OR t1.a IS NULL)
+AND (t1.b = o.x OR t1.b IS NULL)
+AND t1.b = i.x
+) AS c
+FROM t2 AS o;
+c
+1
+SELECT (
+SELECT COUNT(*)
+FROM t2 AS i, t1 IGNORE INDEX(a)
+WHERE (t1.a = 1 OR t1.a IS NULL)
+AND (t1.b = o.x OR t1.b IS NULL)
+AND t1.b = i.x
+) AS c
+FROM t2 AS o;
+c
+1
+DROP TABLE t1,t2;
+# End of 11.4 tests
