@@ -2191,12 +2191,18 @@ static void clean_up(bool print_message, bool use_dummy_thd)
   tdc_start_shutdown(use_dummy_thd);
 #ifdef HAVE_REPLICATION
   semi_sync_master_deinit();
-  delete repl_semisync_master;
 #endif
   plugin_shutdown();
   query_cache_destroy();
   udf_free();
   ha_end();
+#ifdef HAVE_REPLICATION
+  /*
+    Storage engines destroy their background THDs on shutdown,
+    THD::cleanup() does a rollback, and that uses repl_semisync_master
+  */
+  delete repl_semisync_master;
+#endif
   if (tc_log)
     tc_log->close();
   xid_cache_free();
