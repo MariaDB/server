@@ -5718,4 +5718,34 @@ NULL
 SELECT ST_Distance_Sphere(@p, ST_GeomFromText('MULTIPOINT(0 0,1 1)'));
 ST_Distance_Sphere(@p, ST_GeomFromText('MULTIPOINT(0 0,1 1)'))
 0
+#
+# MDEV-43912 ST_Distance_Sphere() returns a wrong minimum distance for MultiPoint arguments
+#
+SET @p= ST_GeomFromText('POINT(0 0)');
+# Distances above the Earth radius were capped at 6370986
+SELECT ROUND(ST_Distance_Sphere(@p, ST_GeomFromText('POINT(90 0)')), 6) AS p_p,
+ROUND(ST_Distance_Sphere(@p, ST_GeomFromText('MULTIPOINT(90 0, 100 0)')), 6) AS p_mp,
+ROUND(ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(90 0, 100 0)'), @p), 6) AS mp_p,
+ROUND(ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(0 0, 1 1)'),
+ST_GeomFromText('MULTIPOINT(90 0, 100 0)')), 6) AS mp_mp;
+p_p	p_mp	mp_p	mp_mp
+10007521.406862	10007521.406862	10007521.406862	9896343.661771
+SELECT ROUND(ST_Distance_Sphere(@p, ST_GeomFromText('MULTIPOINT(179 0, 178 0)'), 1e9), 6) AS big_radius;
+big_radius
+3106686068.549910
+# Only the first point was used when the second MultiPoint had one point
+SELECT ROUND(ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(0 0, 50 0)'),
+ST_GeomFromText('MULTIPOINT(51 0)')), 6) AS mp_mp1,
+ROUND(ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(51 0)'),
+ST_GeomFromText('MULTIPOINT(0 0, 50 0)')), 6) AS mp1_mp;
+mp_mp1	mp1_mp
+111194.682298	111194.682298
+# Short distances are unchanged
+SELECT ROUND(ST_Distance_Sphere(@p, ST_GeomFromText('MULTIPOINT(1 1, 2 2)')), 6) AS short_dist;
+short_dist
+157249.035723
+# Every point is checked, whatever the argument order
+SELECT ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(0 0, 500 0)'),
+ST_GeomFromText('MULTIPOINT(1 0)'));
+ERROR HY000: Out of range error: Longitude should be [-180,180] in function ST_Distance_Sphere.
 # End of 10.11 tests
