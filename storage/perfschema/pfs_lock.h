@@ -289,7 +289,7 @@ struct pfs_lock
       return false;
 
     std::atomic_thread_fence(std::memory_order_acquire);
-    version_state= m_version_state.load(std::memory_order_relaxed);
+    version_state= m_version_state.load();
 
     /* Check the version + state has not changed. */
     if (copy->m_version_state != version_state)
