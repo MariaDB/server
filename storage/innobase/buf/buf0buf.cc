@@ -2639,6 +2639,8 @@ buf_block_t *buf_pool_t::page_fix(const page_id_t id,
 
     hash_lock.unlock_shared();
 
+    if (c == FIX_ALSO_FREED)
+      return nullptr;
     if (c == FIX_NOWAIT)
       return reinterpret_cast<buf_block_t*>(-1);
     buf_block_t *block= buf_read_page(id, err, chain);
