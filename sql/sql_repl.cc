@@ -701,12 +701,6 @@ int log_in_use(const char* log_name, uint min_connected)
 }
 
 
-struct st_engine_binlog_in_use {
-  uint64_t min_file_no;
-  uint count;
-};
-
-
 my_bool
 engine_binlog_in_use_callback(THD *thd, st_engine_binlog_in_use *arg)
 {
@@ -730,16 +724,16 @@ engine_binlog_in_use_callback(THD *thd, st_engine_binlog_in_use *arg)
 /*
   Find earliest binlog file in use (--binlog-storage-engine).
 
-  Returns a pair of the earliest file_no binlog in use by a dump thread,
+  Stores in in_use the earliest file_no binlog in use by a dump thread,
   and the number of actively running dump threads.
 */
-std::pair<uint64_t, uint>
-engine_binlog_in_use()
+
+void engine_binlog_in_use(st_engine_binlog_in_use *in_use)
 {
   DBUG_ASSERT(opt_binlog_engine_hton);
-  st_engine_binlog_in_use arg{~(uint64_t)0, 0};
-  server_threads.iterate(engine_binlog_in_use_callback, &arg);
-  return {arg.min_file_no, arg.count};
+  in_use->min_file_no= ~(uint64_t) 0;
+  in_use->count= 0;
+  server_threads.iterate(engine_binlog_in_use_callback, in_use);
 }
 
 
@@ -754,9 +748,12 @@ engine_binlog_in_use()
 bool
 ha_binlog_purge_info(handler_binlog_purge_info *out_info)
 {
-  auto p= engine_binlog_in_use();
-  out_info->limit_file_no= p.first;
-  uint num_dump_threads= p.second;
+  st_engine_binlog_in_use in_use;
+  uint num_dump_threads;
+
+  engine_binlog_in_use(&in_use);
+  out_info->limit_file_no= in_use.min_file_no;
+  num_dump_threads= in_use.count;
   out_info->purge_by_name= false;
   out_info->limit_name= nullptr;
   if (binlog_expire_logs_seconds)
@@ -839,9 +836,10 @@ bool purge_master_logs(THD* thd, const char* to_log)
   else
   {
     handler_binlog_purge_info purge_info;
-    auto p= engine_binlog_in_use();
-    purge_info.limit_file_no= p.first;
-    uint num_dump_threads __attribute__((unused))= p.second;
+    st_engine_binlog_in_use in_use;
+
+    engine_binlog_in_use(&in_use);
+    purge_info.limit_file_no= in_use.min_file_no;
     /* Interactive purge ignores slave_connections_needed_for_purge */
     purge_info.nonpurge_reason= nullptr;
     purge_info.nonpurge_filename[0]= '\0';
@@ -887,9 +885,10 @@ bool purge_master_logs_before_date(THD* thd, time_t purge_time)
   else
   {
     handler_binlog_purge_info purge_info;
-    auto p= engine_binlog_in_use();
-    purge_info.limit_file_no= p.first;
-    uint num_dump_threads __attribute__((unused))= p.second;
+    st_engine_binlog_in_use in_use;
+
+    engine_binlog_in_use(&in_use);
+    purge_info.limit_file_no= in_use.min_file_no;
     /* Interactive purge ignores slave_connections_needed_for_purge */
     purge_info.nonpurge_reason= nullptr;
     purge_info.nonpurge_filename[0]= '\0';

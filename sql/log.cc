@@ -6563,10 +6563,11 @@ MYSQL_BIN_LOG::engine_purge_logs_by_size(ulonglong max_total_size)
     return;
 
   handler_binlog_purge_info purge_info;
-  auto p= engine_binlog_in_use();
-  purge_info.limit_file_no= p.first;
-  uint num_dump_threads= p.second;
-  if (num_dump_threads < slave_connections_needed_for_purge)
+  st_engine_binlog_in_use in_use;
+
+  engine_binlog_in_use(&in_use);
+  purge_info.limit_file_no= in_use.min_file_no;
+  if (in_use.count < slave_connections_needed_for_purge)
   {
     purge_info.limit_file_no= 0;
     purge_info.nonpurge_reason= "less than "
