@@ -480,7 +480,18 @@ public:
   Item_bool_func2(THD *thd, Item *a, Item *b):
     Item_bool_func(thd, a, b) { }
 
-  bool is_null() override { return MY_TEST(args[0]->is_null() || args[1]->is_null()); }
+  bool is_null() override
+  {
+    /*
+      For scalar operands the result is NULL if one of the operands is NULL.
+      That does not hold for ROW operands: the rows themselves are never NULL,
+      but the comparison is NULL if a NULL element is met before a
+      difference, e.g. (0,NULL) < (0,1). Evaluate the comparison then.
+    */
+    if (args[0]->cols() > 1)
+      return Item_func::is_null();
+    return MY_TEST(args[0]->is_null() || args[1]->is_null());
+  }
   COND *remove_eq_conds(THD *thd, Item::cond_result *cond_value,
                         bool top_level) override;
   bool count_sargable_conds(void *arg) override;

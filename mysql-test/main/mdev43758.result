@@ -1,0 +1,31 @@
+#
+# MDEV-43758 COUNT() incorrectly includes NULL results of row comparisons
+#
+CREATE TABLE t1 (a INT, b INT);
+INSERT INTO t1 VALUES (0, 0), (0, 2), (0, NULL);
+SELECT a, b, (a,b) < (0,1) AS lt, (a,b) = (0,1) AS eq FROM t1;
+a	b	lt	eq
+0	0	1	0
+0	2	0	0
+0	NULL	NULL	NULL
+SELECT COUNT(*), COUNT((a,b) < (0,1)), COUNT((a,b) <= (0,1)),
+COUNT((a,b) > (0,1)), COUNT((a,b) >= (0,1)), COUNT((a,b) = (0,1)),
+COUNT((a,b) <> (0,1)), COUNT((a,b) <=> (0,1)) FROM t1;
+COUNT(*)	COUNT((a,b) < (0,1))	COUNT((a,b) <= (0,1))	COUNT((a,b) > (0,1))	COUNT((a,b) >= (0,1))	COUNT((a,b) = (0,1))	COUNT((a,b) <> (0,1))	COUNT((a,b) <=> (0,1))
+3	2	2	2	2	2	2	3
+SELECT COUNT(CASE WHEN (a,b) < (0,1) THEN 1 END) AS true_count,
+COUNT(CASE WHEN NOT ((a,b) < (0,1)) THEN 1 END) AS false_count FROM t1;
+true_count	false_count
+1	1
+# Scalar comparison is unchanged
+SELECT COUNT(b < 1), COUNT(b <=> 1) FROM t1;
+COUNT(b < 1)	COUNT(b <=> 1)
+2	3
+DROP TABLE t1;
+CREATE TEMPORARY TABLE t1 (a INT, b INT);
+INSERT INTO t1 VALUES (0, NULL);
+SELECT COUNT(*), COUNT((a,b) < (0,1)) FROM t1;
+COUNT(*)	COUNT((a,b) < (0,1))
+1	0
+DROP TEMPORARY TABLE t1;
+# End of tests
