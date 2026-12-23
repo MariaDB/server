@@ -485,6 +485,15 @@ int sp_lex_keeper::validate_lex_and_exec_core(THD *thd, uint *nextp,
     {
       thd->clear_error();
       free_lex(thd);
+      /*
+        The instruction may not have run yet in this call. A cursor LEX is
+        re-parsed in place, and reset_lex_and_exec_core() does not set a query
+        id after a re-parse (a retry after ER_NEED_REPREPARE keeps its id).
+      */
+      if (m_lex && m_lex->get_lex_for_cursor())
+        thd->lex= m_lex;
+      if (!rerun_the_same_instr)
+        thd->set_query_id(next_query_id());
       LEX *lex= instr->parse_expr(thd, thd->spcont->m_sp, m_lex);
 
       if (!lex) return true;
@@ -562,6 +571,8 @@ int sp_lex_keeper::validate_lex_and_exec_core(THD *thd, uint *nextp,
     }
 
     instr->invalidate();
+    /* The re-parse keeps the query id and the warnings of this attempt */
+    rerun_the_same_instr= true;
   }
 
   return 0;
