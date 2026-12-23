@@ -1679,8 +1679,8 @@ dberr_t srv_start(bool create_new_db)
 			log_sys.latch.wr_lock();
 			log_sys.archive_set_size();
 			lsn_t lsn{log_sys.get_first_lsn()};
-			if (log_sys.last_checkpoint_lsn < lsn
-			    && !recv_sys.rpo) {
+			if (recv_sys.rpo) {
+			} else if (log_sys.last_checkpoint_lsn < lsn) {
 				/* Create the first checkpoint in
 				the current log. */
 			make_checkpoint:
