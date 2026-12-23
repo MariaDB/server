@@ -1597,15 +1597,15 @@ void log_t::archived_mmap_switch_prepare(bool late, bool ex) noexcept
   ut_ad(is_mmap());
   ut_ad(is_mmap_writeable());
   ut_ad(log.is_opened());
-  ut_ad(!resize_log.is_opened());
   ut_ad(!resize_buf);
-  ut_ad(!checkpoint_buf);
   ut_ad(!resize_in_progress());
   ut_ad(resize_target >= 4U << 20);
   ut_ad(is_latest());
 
   if (UNIV_LIKELY(!ex))
   {
+    if (UNIV_LIKELY_NULL(checkpoint_buf))
+      set_check_for_checkpoint(true);
     latch.rd_unlock();
     if (!late)
     {
@@ -1639,6 +1639,8 @@ void log_t::archived_mmap_switch_prepare(bool late, bool ex) noexcept
   }
   else
   {
+    ut_ad(!resize_log.is_opened());
+    ut_ad(!checkpoint_buf);
   got_ex:
     const uint64_t l= write_lsn_offset.load(std::memory_order_relaxed);
     const lsn_t lsn= base_lsn.load(std::memory_order_relaxed) +

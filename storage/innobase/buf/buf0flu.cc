@@ -2882,7 +2882,7 @@ static void buf_flush_page_cleaner() noexcept
     }
 
     mysql_mutex_lock(&buf_pool.flush_list_mutex);
-    if (!buf_pool.need_LRU_eviction())
+    if (!buf_pool.need_LRU_eviction() && !log_sys.check_for_checkpoint())
     {
       if (UNIV_UNLIKELY(srv_shutdown_state >= SRV_SHUTDOWN_LAST_PHASE))
         break;
