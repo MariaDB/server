@@ -1474,7 +1474,12 @@ bool wsrep_check_mode_after_open_table (THD *thd,
 	TABLE_LIST *tables)
 {
   enum_sql_command sql_command= thd->lex->sql_command;
-  bool is_dml_stmt= (thd->get_command() != COM_STMT_PREPARE &&
+  /*
+    PREPARE runs nothing: no checks and no TOI. EXECUTE does both and
+    replicates the statement with the parameter values, see
+    Prepared_statement::setup_set_params().
+  */
+  bool is_dml_stmt= (!thd->stmt_arena->is_stmt_prepare() &&
                      (sql_command_flags[sql_command] & CF_WSREP_BASIC_DML));
 
   if (!is_dml_stmt)
@@ -1528,8 +1533,8 @@ bool wsrep_check_mode_after_open_table (THD *thd,
         return false;
       }
 
-      /* Sub-statements and PREPARE never reach the lock: TOI at open */
-      if (thd->in_sub_stmt || thd->stmt_arena->is_stmt_prepare())
+      /* Sub-statements never reach the lock: TOI at open */
+      if (thd->in_sub_stmt)
       {
         wsrep_before_rollback(thd, true);
         wsrep_after_rollback(thd, true);
@@ -4536,7 +4541,7 @@ enum wsrep::streaming_context::fragment_unit wsrep_fragment_unit(ulong unit)
 
 void THD::wsrep_parallel_slave_mark_start_commit()
 {
-  /* Serial replica: no parallel_entry, which mark_start_commit() locks. */
+  /* Serial slave: no parallel_entry, which mark_start_commit() locks. */
   if (!rgi_slave || !rgi_slave->parallel_entry)
     return;
   /* No-op if mark_start_commit_unless_wsrep() already marked it. */

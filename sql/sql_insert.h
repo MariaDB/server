@@ -46,6 +46,13 @@ int prepare_for_replace(TABLE *table, enum_duplicates handle_duplicates,
                         bool ignore);
 int finalize_replace(TABLE *table, enum_duplicates handle_duplicates,
                      bool ignore);
+/**
+  Tell the storage engine whether it may replace conflicting rows itself.
+  @param table              table being written to
+  @param handle_duplicates  duplicate handling mode; only DUP_REPLACE has
+                            an effect, for other values nothing is sent
+*/
+void set_replace_mode(TABLE *table, enum_duplicates handle_duplicates);
 static inline void restore_default_record_for_insert(TABLE *t)
 {
   restore_record(t,s->default_values);

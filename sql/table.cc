@@ -8532,7 +8532,13 @@ void TABLE::restore_blob_values(String *blob_storage, bool with_stored)
   points to the blob buffers of Field_blob::value, and a BEFORE INSERT
   trigger that assigns a blob frees the buffer that the saved row uses.
 
-  @param blob_storage  must hold s->blob_fields values
+  A table with BEFORE triggers has a copy of every NOT NULL field in
+  Table_triggers_list::nullable_fields() (it can be set to NULL by
+  a trigger). The assignments of the UPDATE and of the triggers are done
+  through the copy, and the copy has its own Field_blob::value. So the values
+  of these copies are moved too.
+
+  @param blob_storage  must hold 2 * s->blob_fields values
 */
 
 void TABLE::remember_all_blob_values(String *blob_storage)
@@ -8543,6 +8549,19 @@ void TABLE::remember_all_blob_values(String *blob_storage)
     memcpy((void*) &blob_storage[i], (void*) &blob->value,
            sizeof(blob->value));
     blob->value.release();
+
+    /* The value of the copy, or an empty value if there is no copy */
+    Field_blob *copy= blob;
+    if (triggers && triggers->nullable_fields())
+      copy= (Field_blob*) triggers->nullable_fields()[s->blob_field[i]];
+    String *saved= &blob_storage[s->blob_fields + i];
+    if (copy != blob)
+    {
+      memcpy((void*) saved, (void*) &copy->value, sizeof(copy->value));
+      copy->value.release();
+    }
+    else
+      bzero((void*) saved, sizeof(*saved));
   }
 }
 
@@ -8560,6 +8579,16 @@ void TABLE::restore_all_blob_values(String *blob_storage)
     blob->value.free();
     memcpy((void*) &blob->value, (void*) &blob_storage[i],
            sizeof(blob->value));
+
+    Field_blob *copy= blob;
+    if (triggers && triggers->nullable_fields())
+      copy= (Field_blob*) triggers->nullable_fields()[s->blob_field[i]];
+    if (copy != blob)
+    {
+      copy->value.free();
+      memcpy((void*) &copy->value, (void*) &blob_storage[s->blob_fields + i],
+             sizeof(copy->value));
+    }
   }
 }
 
@@ -9606,6 +9635,16 @@ int TABLE::period_make_insert(Item *src, Field *dst)
 
   ulonglong prev_insert_id= file->next_insert_id;
   String *blob_storage= NULL;
+  /*
+    The storage for the saved blob values: two Strings for every blob
+    (see remember_all_blob_values()). It can be big (a table can have
+    thousands of blob columns), so it is allocated on the stack only if it
+    is small. It must be released with the same size.
+  */
+  const size_t blob_storage_size= sizeof(String) * 2 * s->blob_fields;
+  if (s->blob_fields &&
+      !(blob_storage= (String *) my_safe_alloca(blob_storage_size)))
+    return 1;
   store_record(this, record[1]);
   /*
     update_generated_fields() computes generated blobs into
@@ -9614,11 +9653,8 @@ int TABLE::period_make_insert(Item *src, Field *dst)
     of UPDATE FOR PORTION OF in record[2]) points to. Keep the values of all
     blobs while the inserted row is in record[0].
   */
-  if (s->blob_fields)
-  {
-    blob_storage= (String *) alloca(sizeof(String) * s->blob_fields);
+  if (blob_storage)
     remember_all_blob_values(blob_storage);
-  }
   int res= src->save_in_field(dst, true);
 
   if (likely(!res))
@@ -9651,12 +9687,17 @@ int TABLE::period_make_insert(Item *src, Field *dst)
                                     TRG_ACTION_AFTER, true);
 
   /*
-    Merge note: newer versions have a trg_skip_row early return before this
-    point. It must call restore_all_blob_values() too, else the moved
-    Field_blob::value buffers leak when a BEFORE INSERT trigger skips the row.
+    Merge note: newer versions have trg_skip_row (a BEFORE INSERT trigger
+    skips the row). Do not return early: add !trg_skip_row to the conditions
+    of the steps above that must not run for a skipped row, so that the
+    cleanup below (restore_all_blob_values(), my_safe_afree()) is the only
+    exit and is done for a skipped row too.
   */
   if (blob_storage)
+  {
     restore_all_blob_values(blob_storage);
+    my_safe_afree(blob_storage, blob_storage_size);
+  }
   restore_record(this, record[1]);
   if (res)
     file->restore_auto_increment(prev_insert_id);

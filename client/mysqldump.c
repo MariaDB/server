@@ -2819,8 +2819,12 @@ static uint dump_routines_for_db(char *db)
 
   char       db_cl_name[MY_CS_COLLATION_NAME_SIZE];
   int        db_cl_altered= FALSE;
-  // before 10.3 packages are not supported
-  uint upper_bound= mysql_get_server_version(mysql) >= 100300 ?
+  /*
+    Packages are a MariaDB feature, supported since 10.3. Check that the
+    server is MariaDB, as MySQL version numbers can be higher than 10.3.
+  */
+  uint upper_bound= mariadb_connection(mysql) &&
+                    mysql_get_server_version(mysql) >= 100300 ?
                     array_elements(routine_type) : 2;
   DBUG_ENTER("dump_routines_for_db");
   DBUG_PRINT("enter", ("db: '%s'", db));

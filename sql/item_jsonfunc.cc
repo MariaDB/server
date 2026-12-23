@@ -2155,11 +2155,10 @@ bool Item_func_json_array::fix_length_and_dec(THD *thd)
 
   if (arg_count == 0)
   {
-    THD* thd= current_thd;
     collation.set(thd->variables.collation_connection,
                   DERIVATION_COERCIBLE, MY_REPERTOIRE_ASCII);
     tmp_val.set_charset(thd->variables.collation_connection);
-    max_length= 2;
+    fix_char_length(2); /* '[]' or '{}' */
     return FALSE;
   }
 
