@@ -42,3 +42,5 @@ SELECT VARIABLE_VALUE = 2 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_N
 --enable_query_log
 
 DROP TABLE t1;
+
+--source include/galera_end.inc

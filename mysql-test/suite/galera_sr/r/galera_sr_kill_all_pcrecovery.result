@@ -30,3 +30,5 @@ SELECT COUNT(*) = 0 FROM mysql.wsrep_streaming_log;
 COUNT(*) = 0
 1
 DROP TABLE t1;
+disconnect node_2;
+disconnect node_1;

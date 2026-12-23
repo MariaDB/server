@@ -172,3 +172,5 @@ COUNT(*) = 0
 1
 DROP TABLE t1;
 COMMIT;
+disconnect node_2;
+disconnect node_1;

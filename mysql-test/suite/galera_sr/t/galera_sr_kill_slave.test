@@ -83,3 +83,5 @@ SELECT COUNT(*) AS EXPECT_0 FROM mysql.wsrep_streaming_log;
 
 DROP TABLE t1;
 DROP TABLE t2;
+
+--source include/galera_end.inc

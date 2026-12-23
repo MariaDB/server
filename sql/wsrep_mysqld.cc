@@ -1474,7 +1474,12 @@ bool wsrep_check_mode_after_open_table (THD *thd,
 	TABLE_LIST *tables)
 {
   enum_sql_command sql_command= thd->lex->sql_command;
-  bool is_dml_stmt= (thd->get_command() != COM_STMT_PREPARE &&
+  /*
+    PREPARE runs nothing: no checks and no TOI. EXECUTE does both and
+    replicates the statement with the parameter values, see
+    Prepared_statement::setup_set_params().
+  */
+  bool is_dml_stmt= (!thd->stmt_arena->is_stmt_prepare() &&
                      (sql_command_flags[sql_command] & CF_WSREP_BASIC_DML));
 
   if (!is_dml_stmt)
@@ -1528,12 +1533,19 @@ bool wsrep_check_mode_after_open_table (THD *thd,
         return false;
       }
 
-      // Roll back current stmt if exists
-      wsrep_before_rollback(thd, true);
-      wsrep_after_rollback(thd, true);
-      wsrep_after_statement(thd);
-
-      WSREP_TO_ISOLATION_BEGIN(NULL, NULL, (tables));
+      /* Sub-statements never reach the lock: TOI at open */
+      if (thd->in_sub_stmt)
+      {
+        wsrep_before_rollback(thd, true);
+        wsrep_after_rollback(thd, true);
+        wsrep_after_statement(thd);
+        WSREP_TO_ISOLATION_BEGIN(NULL, NULL, (tables));
+      }
+      else
+      {
+        thd->wsrep_toi_pending= true;
+        thd->wsrep_toi_tables= tables;
+      }
     }
   } else if (db_type != DB_TYPE_UNKNOWN &&
              db_type != DB_TYPE_PERFORMANCE_SCHEMA)
@@ -1582,6 +1594,188 @@ bool wsrep_check_mode_after_open_table (THD *thd,
 
 wsrep_error_label:
   return false;
+}
+
+/*
+  A DML TOI statement relies on a privilege check that only runs after TOI
+  started (column grants, function bodies): warn, or refuse with
+  STRICT_DML_PRIVILEGES. The applier cannot tell what the sender was allowed.
+*/
+static bool wsrep_dml_unchecked(THD *thd, const char *what,
+                                const char *db, const char *table)
+{
+  char buf[FN_REFLEN + NAME_LEN + 64];
+  my_snprintf(buf, sizeof(buf), "%s %s.%s in a Galera cluster", what, db,
+              table);
+  if (wsrep_check_mode(WSREP_MODE_STRICT_DML_PRIVILEGES))
+  {
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0), buf);
+    return true;
+  }
+  push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_NOT_SUPPORTED_YET,
+                      ER_THD(thd, ER_NOT_SUPPORTED_YET), buf);
+  WSREP_DEBUG("DML TOI relies on a check done after TOI: %s", buf);
+  return false;
+}
+
+/* True if the statement can read a column: SELECT is then needed */
+static bool wsrep_reads_columns(const LEX *lex)
+{
+  const SELECT_LEX *sl= lex->first_select_lex();
+  /* WHERE and ORDER BY of INSERT ... SELECT belong to its SELECT */
+  const bool insert_cmd= lex->sql_command == SQLCOM_INSERT_SELECT ||
+                         lex->sql_command == SQLCOM_REPLACE_SELECT;
+  if (!insert_cmd)
+  {
+    if (sl->where && (sl->where->with_field() || sl->where->with_subquery()))
+      return true;
+    for (const ORDER *o= sl->order_list.first; o; o= o->next)
+      if ((*o->item)->with_field() || (*o->item)->with_subquery())
+        return true;
+  }
+  List_iterator_fast<Item> it(const_cast<LEX*>(lex)->value_list);
+  while (const Item *i= it++)
+    if (i->with_field() || i->with_subquery())
+      return true;
+  return false;
+}
+
+/* Table level privileges a table of the DML statement needs */
+static privilege_t wsrep_dml_want(THD *thd, const TABLE_LIST *tl)
+{
+  const LEX *lex= thd->lex;
+  if (tl->lock_type < TL_FIRST_WRITE)
+    return SELECT_ACL;
+  privilege_t want(NO_ACL);
+  switch (lex->sql_command)
+  {
+  case SQLCOM_INSERT:
+  case SQLCOM_INSERT_SELECT:
+  case SQLCOM_REPLACE:
+  case SQLCOM_REPLACE_SELECT:
+  case SQLCOM_LOAD:
+    want= INSERT_ACL;
+    if (lex->duplicates == DUP_UPDATE)
+    {
+      want|= UPDATE_ACL;
+      if (wsrep_reads_columns(lex))
+        want|= SELECT_ACL;
+    }
+    else if (lex->duplicates == DUP_REPLACE)
+      want|= DELETE_ACL;
+    break;
+  case SQLCOM_UPDATE:
+  case SQLCOM_UPDATE_MULTI:
+    want= UPDATE_ACL;
+    if (wsrep_reads_columns(lex))
+      want|= SELECT_ACL;
+    break;
+  case SQLCOM_DELETE:
+    want= DELETE_ACL;
+    if (wsrep_reads_columns(lex))
+      want|= SELECT_ACL;
+    break;
+  case SQLCOM_DELETE_MULTI:
+    want= DELETE_ACL;
+    /* A join condition reads columns too */
+    if (wsrep_reads_columns(lex) ||
+        lex->first_select_lex()->table_list.elements > 1)
+      want|= SELECT_ACL;
+    break;
+  default:
+    break;
+  }
+  return want;
+}
+
+/* Rule: table level privileges must cover the statement, not column grants */
+static bool wsrep_check_dml_tables(THD *thd, TABLE_LIST *tables)
+{
+  const TABLE_LIST *const first_not_own= thd->lex->first_not_own_table();
+  for (TABLE_LIST *tl= tables; tl && tl != first_not_own; tl= tl->next_global)
+  {
+    if (!tl->table || tl->placeholder() || is_temporary_table(tl) ||
+        tl->table->s->table_type == TABLE_TYPE_SEQUENCE)
+      continue;
+    const privilege_t want= wsrep_dml_want(thd, tl);
+    if (want == NO_ACL)
+      continue;
+    Switch_to_definer_security_ctx backup_ctx(thd, tl);
+    if (!table_level_access_covers(thd, want, tl->db.str, tl->table_name.str) &&
+        wsrep_dml_unchecked(thd, "table-level privileges needed on table",
+                            tl->db.str, tl->table_name.str))
+      return true;
+  }
+  return false;
+}
+
+struct Wsrep_dml_sp_ctx
+{
+  THD *thd;
+  const char *routine;
+};
+
+static bool wsrep_check_dml_sp_table(void *arg, const LEX_CSTRING *db,
+                                     const LEX_CSTRING *table, bool write)
+{
+  const Wsrep_dml_sp_ctx *ctx= static_cast<const Wsrep_dml_sp_ctx*>(arg);
+  const privilege_t want= write ? INSERT_ACL | UPDATE_ACL | DELETE_ACL
+                                : SELECT_ACL;
+  /* A write routine needs one of the write privileges */
+  if (write ? (table_level_access_covers(ctx->thd, INSERT_ACL, db->str, table->str) ||
+               table_level_access_covers(ctx->thd, UPDATE_ACL, db->str, table->str) ||
+               table_level_access_covers(ctx->thd, DELETE_ACL, db->str, table->str))
+            : table_level_access_covers(ctx->thd, want, db->str, table->str))
+    return false;
+  char what[NAME_LEN * 3 + 64];
+  my_snprintf(what, sizeof(what),
+              "table-level privileges needed by function %s on table",
+              ctx->routine);
+  return wsrep_dml_unchecked(ctx->thd, what, db->str, table->str);
+}
+
+/* Rule: SQL SECURITY INVOKER functions run with the privileges of the user */
+bool wsrep_check_dml_functions(THD *thd)
+{
+  LEX *lex= thd->lex;
+  uint own= lex->sroutines_list_own_elements;
+  for (Sroutine_hash_entry *rt= lex->sroutines_list.first; rt && own;
+       rt= rt->next, own--)
+  {
+    if (rt->mdl_request.key.mdl_namespace() != MDL_key::FUNCTION)
+      continue;
+    sp_head *sp= nullptr;
+    if (rt->sp_cache_routine(thd, &sp) || !sp ||
+        sp->suid() != SP_IS_NOT_SUID)
+      continue;
+    char name[NAME_LEN * 2 + 4];
+    my_snprintf(name, sizeof(name), "%s.%s", sp->m_db.str, sp->m_name.str);
+    Wsrep_dml_sp_ctx ctx= { thd, name };
+    if (sp->wsrep_for_each_table(wsrep_check_dml_sp_table, &ctx))
+      return true;
+  }
+  return false;
+}
+
+/* Start the TOI of a MyISAM/Aria DML statement: its tables are open, the
+   table checks come first, no table is locked yet */
+bool wsrep_start_pending_toi(THD *thd, TABLE_LIST *tables)
+{
+  /* Only for the statement's own table list, not for internal opens */
+  if (tables != thd->wsrep_toi_tables)
+    return false;
+  thd->wsrep_toi_pending= false;
+  thd->wsrep_toi_tables= NULL;
+  if (wsrep_check_dml_tables(thd, tables) || wsrep_check_dml_functions(thd))
+    return true;
+
+  /* Roll back current stmt if exists */
+  wsrep_before_rollback(thd, true);
+  wsrep_after_rollback(thd, true);
+  wsrep_after_statement(thd);
+
+  return WSREP_ON && WSREP(thd) &&
+         wsrep_to_isolation_begin(thd, NULL, NULL, tables);
 }
 
 bool wsrep_check_mode_before_cmd_execute (THD *thd)
@@ -2468,6 +2662,15 @@ int wsrep_to_buf_helper(
   if (wsrep_gtid_mode && !thd->variables.gtid_seq_no)
     ev.server_id= wsrep_gtid_server.server_id;
   ev.checksum_alg= current_binlog_check_alg;
+  /* DML TOI carries the sender, so the applier can check its privileges */
+  if (sql_command_flags[thd->lex->sql_command] & CF_WSREP_BASIC_DML)
+  {
+    const Security_context *ctx= thd->security_ctx;
+    ev.wsrep_invoker= true;
+    ev.wsrep_user= { ctx->priv_user, strlen(ctx->priv_user) };
+    ev.wsrep_host= { ctx->priv_host, strlen(ctx->priv_host) };
+    ev.wsrep_role= { ctx->priv_role, strlen(ctx->priv_role) };
+  }
   if (!ret && writer.write(&ev)) ret= 1;
   if (!ret && wsrep_write_cache_buf(&tmp_io_cache, buf, buf_len)) ret= 1;
   close_cached_file(&tmp_io_cache);
@@ -3045,7 +3248,7 @@ static int wsrep_TOI_begin(THD *thd, const char *db, const char *table,
     switch (cs.current_error())
     {
     case wsrep::e_size_exceeded_error:
-      my_error(ER_UNKNOWN_ERROR, MYF(0), "Maximum writeset size exceeded");
+      my_message(ER_UNKNOWN_ERROR, "Maximum writeset size exceeded", MYF(0));
       break;
     case wsrep::e_deadlock_error:
       my_error(ER_LOCK_DEADLOCK, MYF(0));
@@ -4334,6 +4537,23 @@ enum wsrep::streaming_context::fragment_unit wsrep_fragment_unit(ulong unit)
     DBUG_ASSERT(0);
     return wsrep::streaming_context::bytes;
   }
+}
+
+void THD::wsrep_parallel_slave_mark_start_commit()
+{
+  /* Serial slave: no parallel_entry, which mark_start_commit() locks. */
+  if (!rgi_slave || !rgi_slave->parallel_entry)
+    return;
+  /* No-op if mark_start_commit_unless_wsrep() already marked it. */
+  rgi_slave->mark_start_commit();
+#ifdef ENABLED_DEBUG_SYNC
+  DBUG_EXECUTE_IF("sync.wsrep_parallel_slave_after_mark", {
+    const char act[]= "now "
+                      "SIGNAL sync.wsrep_parallel_slave_after_mark_reached "
+                      "WAIT_FOR signal.wsrep_parallel_slave_after_mark";
+    debug_sync_set_action(this, STRING_WITH_LEN(act));
+  };);
+#endif
 }
 
 bool THD::wsrep_parallel_slave_wait_for_prior_commit()

@@ -128,3 +128,4 @@ DROP PROCEDURE fill;
 DROP TABLE t1, t2;
 
 --source include/auto_increment_offset_restore.inc
+--source include/galera_end.inc

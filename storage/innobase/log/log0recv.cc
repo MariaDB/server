@@ -1313,7 +1313,7 @@ file_delete_process(file_name_t &fname, uint32_t space_id)
     recv_spaces.emplace(space_id, fname);
   ut_ad(p.first->first == space_id);
 
-  file_name_t &f{p.first->second};
+  file_name_t &f= p.first->second;
   ut_ad(!f.space || f.space->id == space_id);
   if (!p.second)
     /* This tablespace was previously encountered, possibly with a

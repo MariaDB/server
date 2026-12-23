@@ -99,3 +99,5 @@ SET GLOBAL wsrep_slave_threads = DEFAULT;
 --connection node_1a
 SET GLOBAL DEBUG_DBUG=NULL;
 SET DEBUG_SYNC = "RESET";
+
+--source include/galera_end.inc

@@ -136,3 +136,5 @@ CALL mtr.add_suppression("Skipped GCache ring buffer recovery");
 connection node_2;
 call mtr.add_suppression("Error in Log_event::read_log_event\\(\\)");
 CALL mtr.add_suppression("Skipped GCache ring buffer recovery");
+disconnect node_2;
+disconnect node_1;

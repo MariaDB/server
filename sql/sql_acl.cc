@@ -6594,7 +6594,7 @@ struct NODE_STATE
                             this error code
 */
 static int traverse_role_graph_impl(ACL_USER_BASE *user, void *context,
-       off_t offset,
+       my_ptrdiff_t offset,
        int (*on_node) (ACL_USER_BASE *role, void *context),
        int (*on_edge) (ACL_USER_BASE *current, ACL_ROLE *neighbour, void *context))
 {
@@ -9522,6 +9522,29 @@ privilege_t get_table_grant(THD *thd, TABLE_LIST *table)
   privilege_t privilege(table->grant.privilege);
   mysql_rwlock_unlock(&LOCK_grant);
   return privilege;
+}
+
+
+/*
+  Do the global, database and table grants of the current security context
+  cover 'want' on db.table? Column grants do not count. Read only, leaves
+  the grant state of the TABLE_LIST alone.
+*/
+
+bool table_level_access_covers(THD *thd, privilege_t want,
+                               const char *db, const char *table)
+{
+  privilege_t have(NO_ACL);
+  GRANT_INFO grant;
+
+  /* Fills 'have' with the global and database privileges */
+  (void) check_access(thd, want, db, &have, NULL, 0, true);
+
+  mysql_rwlock_rdlock(&LOCK_grant);
+  grant.read(thd->security_ctx, db, table);
+  have|= grant.aggregate_privs();
+  mysql_rwlock_unlock(&LOCK_grant);
+  return !(want & ~have);
 }
 
 
