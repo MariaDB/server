@@ -5920,6 +5920,35 @@ bool Item_bool_func2::count_sargable_conds(void *arg)
   return 0;
 }
 
+
+bool Item_func_like::eq(const Item *item, const Eq_config &config) const
+{
+  if (this == item)
+    return true;
+  if (!Item_func::eq(item, config))
+    return false;
+  const Item_func_like *other= static_cast<const Item_func_like *>(item);
+  if (negated != other->negated)
+    return false;
+
+  const Item *other_esc= other->escape_item;
+  // fix_escape_item() resolves constant escapes in the LIKE character set.
+  if (fixed() && other->fixed() &&
+      escape_item->const_item() && other_esc->const_item())
+    return escape == other->escape;
+
+  // GROUP BY can compare expressions before fix_fields() resolves ESCAPE.
+  if (escape_used_in_parsing != other->escape_used_in_parsing)
+    return false;
+  if (escape_item->basic_const_item() && other_esc->basic_const_item() &&
+      escape_item->collation.collation != other_esc->collation.collation)
+    return false;
+  Eq_config binary_config= config;
+  binary_config.binary_cmp= true;
+  return escape_item->eq(other_esc, binary_config);
+}
+
+
 void Item_func_like::print(String *str, enum_query_type query_type)
 {
   args[0]->print_parenthesised(str, query_type, precedence());
