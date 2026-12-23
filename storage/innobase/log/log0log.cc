@@ -1014,6 +1014,7 @@ void log_t::set_archive(my_bool archive, THD *thd) noexcept
     const char *new_name= arch_name.c_str();
     if (!archive)
     {
+      ut_ad(wait_lsn - checkpoint < max_checkpoint_age);
       std::swap(old_name, new_name);
       std::string spare{get_archive_path(first_lsn + capacity())};
       if (!get_sequence_bit(checkpoint))
@@ -1047,23 +1048,7 @@ void log_t::set_archive(my_bool archive, THD *thd) noexcept
     }
 #endif
 
-#ifdef _WIN32
-    /* On Microsoft Windows, there must be no open file handles to a
-    file that is being renamed. */
-    if (const dberr_t err= log.close())
-      log_close_failed(err);
-#endif
-    int fail= my_rename(old_name, new_name, MY_SYNC_DIR);
-#ifdef _WIN32
-    {
-      bool success;
-      log.m_file= os_file_create_func(fail ? old_name : new_name,
-                                      OS_FILE_OPEN, OS_LOG_FILE,
-                                      false, &success);
-      ut_a(log.m_file != OS_FILE_CLOSED);
-    }
-#endif
-    if (fail)
+    if (my_rename(old_name, new_name, MY_SYNC_DIR))
     {
       my_error(ER_ERROR_ON_RENAME, MYF(0), old_name, new_name, my_errno);
       first_lsn= old_first_lsn;
@@ -1081,7 +1066,6 @@ void log_t::set_archive(my_bool archive, THD *thd) noexcept
       ut_ad(wait_lsn == get_lsn());
       /* apply similar logic as log_close() */
       const lsn_t checkpoint_age{wait_lsn - checkpoint};
-      ut_ad(checkpoint_age < max_checkpoint_age);
       if (checkpoint_age < max_modified_age_async)
         wait_lsn= 0;
       else
@@ -1385,18 +1369,25 @@ ATTRIBUTE_COLD void log_t::archive_new_write(const byte *buf, size_t length,
     return;
   }
 
-  if (const size_t first{size_t(file_size - offset)})
-  {
-    log.write(offset, {buf, first});
-    length-= first;
-    buf+= first;
-  }
-
   ut_a(offset + length + START_OFFSET <= file_size + resize_target);
 
-  archive_create(first_lsn + capacity(), true);
-  if (length)
-    log.write(START_OFFSET, {buf, length});
+  const lsn_t cap{capacity()};
+  if ((get_lsn() - first_lsn) >= cap)
+  {
+    DEBUG_SYNC_C("archive_new_write_create");
+    archive_create(first_lsn + cap, true);
+    if (const size_t first{size_t(file_size - offset)})
+    {
+      resize_log.write(offset, {buf, first});
+      length-= first;
+      if (!length)
+        return;
+      buf+= first;
+    }
+    offset= START_OFFSET;
+  }
+
+  log.write(offset, {buf, length});
 }
 
 ATTRIBUTE_COLD void log_t::archive_create(lsn_t lsn, bool ex) noexcept
@@ -1612,15 +1603,15 @@ void log_t::archived_mmap_switch_prepare(bool late, bool ex) noexcept
   ut_ad(is_mmap());
   ut_ad(is_mmap_writeable());
   ut_ad(log.is_opened());
-  ut_ad(!resize_log.is_opened());
   ut_ad(!resize_buf);
-  ut_ad(!checkpoint_buf);
   ut_ad(!resize_in_progress());
   ut_ad(resize_target >= 4U << 20);
   ut_ad(is_latest());
 
   if (UNIV_LIKELY(!ex))
   {
+    if (UNIV_LIKELY_NULL(checkpoint_buf))
+      set_check_for_checkpoint(true);
     latch.rd_unlock();
     if (!late)
     {
@@ -1654,6 +1645,8 @@ void log_t::archived_mmap_switch_prepare(bool late, bool ex) noexcept
   }
   else
   {
+    ut_ad(!resize_log.is_opened());
+    ut_ad(!checkpoint_buf);
   got_ex:
     const uint64_t l= write_lsn_offset.load(std::memory_order_relaxed);
     const lsn_t lsn= base_lsn.load(std::memory_order_relaxed) +
@@ -1675,7 +1668,10 @@ void log_t::archived_mmap_switch_prepare(bool late, bool ex) noexcept
       but write_checkpoint() did not clean up yet. */
       ut_ad(last_checkpoint_lsn < first_lsn);
     else
+    {
+      DEBUG_SYNC_C("archive_new_write_create");
       archive_create(first_lsn + capacity(), true);
+    }
 
     ut_ad(lsn - get_flushed_lsn(std::memory_order_relaxed) < capacity());
     persist(lsn);
@@ -1883,8 +1879,12 @@ lsn_t log_t::write_buf() noexcept
     DBUG_PRINT("ib_log", ("write " LSN_PF " to " LSN_PF " at " LSN_PF,
                           write_lsn, lsn, offset));
 
-    if (resizing != RESIZING && archive && offset + length > file_size)
+    if (resizing != RESIZING && archive && offset + length >= file_size)
     {
+      /*
+        A successful recovery of a write that ends exactly at
+        file_size requires the next archive file to be created.
+      */
       archive_new_write(write_buf, length, offset);
       if (resizing != RETAIN_LATCH)
         latch.wr_unlock();

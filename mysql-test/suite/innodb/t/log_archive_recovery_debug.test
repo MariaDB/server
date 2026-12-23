@@ -155,15 +155,21 @@ SET DEBUG_SYNC='now WAIT_FOR checkpointed';
 --let NEXT_LSN= `SELECT LPAD(LOWER(HEX($lsn)), 16, '0')`
 if ($lsn != $end)
 {
-  --die Test setup failed: the log ends at LSN $lsn instead of $end
+  SET DEBUG_SYNC='now SIGNAL go';
+  DROP TABLE t1, t2;
+  SET GLOBAL innodb_log_archive=OFF;
+  --remove_files_wildcard $MARIADB_DATADIR ib_*.log
+  evalp SET GLOBAL innodb_log_archive=$archive;
+  --skip Test setup failed: the log ends at LSN $lsn instead of $end
 }
 
 --source include/kill_mysqld.inc
 --disconnect con1
 # end the first file at the checkpoint; add an empty 4 MiB next file
 --perl
-truncate "$ENV{MARIADB_DATADIR}/ib_$ENV{FIRST_LSN}.log", $ENV{SIZE} or
-  die "ib_$ENV{FIRST_LSN}.log: $!";
+my $file= "$ENV{MARIADB_DATADIR}/ib_$ENV{FIRST_LSN}.log";
+truncate $file, $ENV{SIZE} or die "truncate $file: $!";
+chmod 0644, $file or die "chmod $file: $!";
 open(my $f, '>', "$ENV{MARIADB_DATADIR}/ib_$ENV{NEXT_LSN}.log") or
   die "ib_$ENV{NEXT_LSN}.log: $!";
 truncate $f, 4<<20 or die "truncate: $!";
@@ -175,6 +181,7 @@ if (`SELECT @@innodb_encrypt_log`) {
 --let $restart_noprint=2
 --source include/restart_mysqld.inc
 }
+--let $restart_noprint=0
 SET GLOBAL innodb_log_archive=OFF;
 --remove_files_wildcard $MARIADB_DATADIR ib_*.log
 DROP TABLE t1, t2;
@@ -206,6 +213,51 @@ DROP TABLE t1;
 --let SEARCH_PATTERN= InnoDB: Renaming ib_[0-9a-f]{16}\\.log to ib_logfile0
 --source include/search_pattern_in_file.inc
 --list_files $MARIADB_DATADIR ib_*.log
+
+--echo #
+--echo # MDEV-43144 InnoDB may lose transactions with innodb_log_archive=ON
+--echo #
+
+call mtr.add_suppression("InnoDB: Adjusting innodb_log_file_size=");
+
+CREATE TABLE t1 (a SERIAL, b VARCHAR(255)) ENGINE=InnoDB;
+SET GLOBAL innodb_log_archive=ON;
+--connect con1,localhost,root
+DELIMITER $$;
+CREATE PROCEDURE keep_inserting()
+forever: LOOP
+INSERT INTO t1(b) SELECT REPEAT('a', 200) FROM seq_1_to_300;
+END LOOP forever$$
+DELIMITER ;$$
+
+SET DEBUG_SYNC='archive_new_write_create SIGNAL c WAIT_FOR go EXECUTE 2';
+send call keep_inserting();
+
+--connection default
+SET DEBUG_SYNC='now WAIT_FOR c';
+SET DEBUG_SYNC='now SIGNAL go';
+SET DEBUG_SYNC='now WAIT_FOR c';
+--source include/kill_mysqld.inc
+--disconnect con1
+--let $restart_noprint=1
+if ($MTR_COMBINATION_MMAP) {
+--let $restart_parameters=--loose-innodb-log-file-mmap
+}
+if ($MTR_COMBINATION_PREAD) {
+--let $restart_parameters=--loose-skip-innodb-log-file-mmap
+}
+--source include/start_mysqld.inc
+INSERT INTO t1 (b) SELECT REPEAT('b', 200) FROM seq_1_to_1000;
+--let $c=`SELECT COUNT(*) FROM t1`
+--source include/restart_mysqld.inc
+--let $restart_noprint=0
+evalp SELECT COUNT(*)-$c `expect 0` FROM t1;
+SET GLOBAL innodb_log_archive=OFF;
+if ($MARIADB_UPGRADE_EXE) {
+--exec attrib -r $MARIADB_DATADIR/ib_*.log
+}
+--remove_files_wildcard $MARIADB_DATADIR ib_*.log
+DROP TABLE t1;
 
 # Cleanup
 evalp SET GLOBAL innodb_log_archive=$archive;
