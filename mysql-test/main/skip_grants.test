@@ -213,3 +213,11 @@ drop table mysql.host;
 select * from information_schema.users;
 
 --echo # End of 11.8 tests
+
+--echo #
+--echo # MDEV-12320 change initial authentication plugin in the server
+--echo #
+select @@default_authentication;
+show global status like 'connection_init_auth';
+
+--echo # End of 13.2 tests

@@ -3405,13 +3405,13 @@ bool acl_init(bool dont_read_acl_tables)
   plugin_stats= new Hash_set<plugin_stat>(PSI_INSTRUMENT_MEM,
                   &my_charset_latin1, 0, 0, 0, plugin_stat::get_key,
                   plugin_stat::free, HASH_UNIQUE);
-  {
-    char buf[NAME_LEN + 1];
-    LEX_CSTRING first= default_auth_plugin_name(buf);
-    mysql_mutex_lock(&acl_cache->lock);
-    reset_plugin_stats(first);
-    mysql_mutex_unlock(&acl_cache->lock);
-  }
+  /*
+    With --skip-grant-tables the server accepts the first client reply without
+    running the plugin, some clients only support that for the native plugin.
+  */
+  mysql_mutex_lock(&acl_cache->lock);
+  reset_plugin_stats(native_password_plugin_name);
+  mysql_mutex_unlock(&acl_cache->lock);
 
   if (dont_read_acl_tables)
   {
