@@ -5091,7 +5091,11 @@ bool Table_specification_st::finalize_locked_tables(THD *thd,
     return false;
   }
 
-  if (table_was_renamed)
+  /*
+    A GTT that replaced a locked table is not locked by LOCK TABLES. The
+    caller releases the MDL locks of the replaced table.
+  */
+  if (table_was_renamed && (operation_failed || !is_gtt()))
   {
     /* The following is true if it was not a CREATE ... SELECT */
     if (!pos_in_locked_tables->table)

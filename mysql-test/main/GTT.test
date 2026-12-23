@@ -1768,3 +1768,36 @@ connection default;
 drop view view_gtt;
 drop table tmp_gtt_preserve;
 --source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # CREATE OR REPLACE GTT of a table locked by LOCK TABLES, the GTT
+--echo # is not locked, and a DDL of another locked table does not open it
+--echo #
+create table t1 (a int);
+create table t2 (a int);
+insert t2 values (5);
+lock tables t1 write, t2 write;
+create or replace global temporary table t1 (a int);
+alter table t2 add b int;
+insert t1 values (1);
+select * from t2;
+unlock tables;
+drop table t1;
+
+create table t1 (a int);
+lock tables t1 write, t2 write;
+create or replace global temporary table t1 like t2;
+alter table t2 add c int;
+insert t1 values (1,2);
+select * from t2;
+unlock tables;
+drop table t1;
+
+create table t1 (a int);
+lock tables t1 write, t2 write;
+create or replace global temporary table t1 select a from t2;
+alter table t2 add d int;
+insert t1 values (1);
+select * from t2;
+unlock tables;
+drop table t1, t2;

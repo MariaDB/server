@@ -2838,6 +2838,9 @@ Locked_tables_list::unlock_locked_table(THD *thd, MDL_ticket *mdl_ticket)
     thd->mdl_context.release_all_locks_for_name(mdl_ticket);
   }
 
+  /* reopen_tables() must not open the table again */
+  unlink_closed_tables();
+
   if (thd->lock->table_count == 0)
     return unlock_locked_tables(thd);
   return 0;
@@ -2920,6 +2923,26 @@ void Locked_tables_list::unlink_from_list(THD *thd,
   }
 }
 
+/** Exclude all closed tables from the LOCK TABLES list. */
+
+void Locked_tables_list::unlink_closed_tables()
+{
+  for (TABLE_LIST *table_list= m_locked_tables; table_list; table_list=
+       table_list->next_global)
+  {
+    if (table_list->table == NULL)
+    {
+      /* Unlink from list. */
+      *table_list->prev_global= table_list->next_global;
+      if (table_list->next_global == NULL)
+        m_locked_tables_last= table_list->prev_global;
+      else
+        table_list->next_global->prev_global= table_list->prev_global;
+      m_locked_tables_count--;
+    }
+  }
+}
+
 /**
   This is an attempt to recover (somewhat) in case of an error.
   If we failed to reopen a closed table, let's unlink it from the
@@ -2959,21 +2982,7 @@ unlink_all_closed_tables(THD *thd, MYSQL_LOCK *lock, size_t reopen_count)
       close_thread_table(thd, &thd->open_tables);
     }
   }
-  /* Exclude all closed tables from the LOCK TABLES list. */
-  for (TABLE_LIST *table_list= m_locked_tables; table_list; table_list=
-       table_list->next_global)
-  {
-    if (table_list->table == NULL)
-    {
-      /* Unlink from list. */
-      *table_list->prev_global= table_list->next_global;
-      if (table_list->next_global == NULL)
-        m_locked_tables_last= table_list->prev_global;
-      else
-        table_list->next_global->prev_global= table_list->prev_global;
-      m_locked_tables_count--;
-    }
-  }
+  unlink_closed_tables();
 
   /* If no tables left, do an automatic UNLOCK TABLES */
   if (thd->lock && thd->lock->table_count == 0)
