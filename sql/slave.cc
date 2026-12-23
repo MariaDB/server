@@ -3507,7 +3507,7 @@ static bool send_show_master_info_data(THD *thd, Master_info *mi, bool full,
       {
         time_diff= ((long)(time(0) - stamp) - mi->clock_diff_with_master);
       /*
-        Apparently on some systems time_diff can be <0. Here are possible
+        `time_diff` can be < 0. Here are possible
         reasons related to MySQL:
         - the master is itself a slave of another master whose time is ahead.
         - somebody used an explicit SET TIMESTAMP on the master.
