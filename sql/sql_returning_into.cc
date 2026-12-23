@@ -325,7 +325,8 @@ bool Returning_into::check_views_with_auto_partitions(
     bool is_view= tl->view != NULL;
     if (!is_view && !tl->derived && !tl->with && !tl->schema_table &&
         !tl->table_function && tl->db.str && tl->table_name.str &&
-        !(thd->has_temporary_tables() && thd->find_tmp_table_share(tl)))
+        !(thd->has_temporary_tables() &&
+          thd->find_tmp_table_share(tl, TMP_TABLE_LOCAL_OR_GLOBAL)))
     {
       /* A table that is not opened yet: check the type of its .frm file */
       char path[FN_REFLEN + 1];
