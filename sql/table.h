@@ -3605,6 +3605,14 @@ public:
     FIELD_COUNT
   };
 
+  enum index_id_t {
+    IDX_TRX_ID= 0,
+    IDX_COMMIT_ID,
+    IDX_BEGIN_TS,
+    IDX_COMMIT_TS,
+    IDX_count /* Number of indexes */
+  };
+
   enum enabled {NO, MAYBE, YES};
   static enum enabled use_transaction_registry;
 
@@ -3651,12 +3659,16 @@ public:
   bool query(ulonglong trx_id);
   /**
      Gets a row from transaction_registry with the closest commit_timestamp to
-     first argument. We can search for a value which a lesser or greater than
-     first argument. Also loads a row into an internal TABLE object.
+     commit_time. We can search for a value which is lesser or equal, or
+     greater or equal to commit_time. Among rows with the same
+     commit_timestamp the first search takes the bigger transaction_id, the
+     second one takes the smaller. Also loads a row into an internal TABLE
+     object.
 
-     @param[in] timestamp
-     @param[in] true if we search for a lesser timestamp, false if greater
-     @retval true if exists, false it not exists or an error occurred
+     @param[in] commit_time timestamp to search
+     @param[in] backwards   true if we search for a greater or equal
+                            timestamp, false if lesser or equal
+     @retval true if exists, false if not exists or an error occurred
    */
   bool query(MYSQL_TIME &commit_time, bool backwards);
   /**
@@ -3695,6 +3707,12 @@ public:
      @param[in] a message explained what's incorrect in schema
    */
   void warn_schema_incorrect(const char *reason);
+  /*
+    Note once per statement that query() falls back to slow scan because
+    of unexpected transaction_registry definition. Not a warning, as it
+    would fail DML in strict mode.
+  */
+  void warn_slow_scan();
   /**
      Checks whether transaction_registry table has a correct schema.
 
@@ -3722,6 +3740,24 @@ public:
   bool operator!= (const TABLE_LIST &subj) const
   {
     return !(*this == subj);
+  }
+  /*
+    Index idx can be used for ordered search by its first key part fld:
+    it reads in key order by key prefix and the key part is not descending.
+  */
+  bool is_idx_correct(uint idx, field_index_t fld) const
+  {
+    DBUG_ASSERT(table->s->keys == IDX_count);
+
+    if (table->s->keys <= idx)
+      return false;
+
+    const ulong flags= table->file->index_flags(idx, 0, false) &
+                       (HA_READ_ORDER | HA_ONLY_WHOLE_INDEX);
+    const KEY *key= &table->key_info[idx];
+    return flags == HA_READ_ORDER &&
+           key->key_part->fieldnr - 1 == fld &&
+           !(key->key_part->key_part_flag & HA_REVERSE_SORT);
   }
 };
 

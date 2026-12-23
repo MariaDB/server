@@ -1,0 +1,106 @@
+--- trx_id.result
++++ trx_id,scan.reject
+@@ -134,30 +134,42 @@
+ 1
+ 2
+ 3
++Warnings:
++Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+ select * from t1 for system_time as of timestamp @ts1;
+ x
+ 100
+ 3
++Warnings:
++Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+ select * from t1 for system_time as of transaction @trx_id2;
+ x
+ 100
+ 2
+ 3
++Warnings:
++Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+ select * from t1 for system_time as of timestamp @ts2;
+ x
+ 100
+ 2
+ 3
++Warnings:
++Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+ select * from t1 for system_time as of transaction @trx_id3;
+ x
+ 100
+ 3
++Warnings:
++Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+ select * from t1 for system_time as of timestamp @ts3;
+ x
+ 100
+ 1
+ 2
+ 3
++Warnings:
++Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+ #
+ # MDEV-15427 IB: TRX_ID based operations inside transaction generate history
+ #
+@@ -264,6 +276,8 @@
+ delete from t1;
+ select * from t1 for system_time as of timestamp'1990-1-1 00:00';
+ x
++Warnings:
++Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+ select * from t1 for system_time as of NULL;
+ x
+ # MDEV-16024 transaction_registry.begin_timestamp is wrong for explicit transactions
+@@ -420,6 +434,8 @@
+ SELECT * FROM t1 FOR SYSTEM_TIME AS OF '2038-12-30 00:00:00';
+ x
+ 1
++Warnings:
++Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+ SELECT * FROM t2 FOR SYSTEM_TIME AS OF '2038-12-30 00:00:00';
+ x
+ DROP TABLE t1, t2;
+@@ -661,8 +677,12 @@
+ select * from t1 for system_time as of '2000-01-01 00:00:09';
+ x
+ 1
++Warnings:
++Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+ select * from t1 for system_time as of '2000-01-01 00:00:10';
+ x
++Warnings:
++Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+ # Timestamp result
+ select * from t2 for system_time all;
+ x
+@@ -691,6 +711,8 @@
+ x
+ 1
+ 2
++Warnings:
++Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+ drop table t1;
+ #
+ # Slow scan fallback does not fail DML in strict mode
+@@ -704,7 +726,11 @@
+ create or replace table t2 (x int) engine innodb;
+ insert into t1 values (1);
+ insert into t2 select * from t1 for system_time as of now(6);
++Warnings:
++Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+ insert into t2 select * from t1 for system_time as of '2038-12-30 00:00:00';
++Warnings:
++Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+ select * from t2;
+ x
+ 1
+@@ -846,7 +872,7 @@
+ select variable_value = 0 as no_scan from information_schema.session_status
+ where variable_name = 'Handler_read_rnd_next';
+ no_scan
+-1
++0
+ # Microseconds
+ set timestamp= unix_timestamp('2004-01-01 00:00:05.25');
+ insert into t1 values (6);

@@ -731,14 +731,23 @@ String dbug_format_row(TABLE *table, const uchar *rec, bool print_names)
 
   Example usage:
   (gdb) p dbug_print_row(table, table->record[1])
+
+  print_names tells to print column names along with values. gdb uses the
+  overload without it, which prints the names.
 */
-const char *dbug_print_row(TABLE *table, const uchar *rec)
+const char *dbug_print_row(TABLE *table, const uchar *rec, bool print_names)
 {
-  String row= dbug_format_row(table, table->record[0]);
+  String row= dbug_format_row(table, rec, print_names);
   if (row.length() > sizeof dbug_row_print_buf - 1)
     return "Couldn't fit into buffer";
-  memcpy(dbug_row_print_buf, row.c_ptr(), row.length());
+  memcpy(dbug_row_print_buf, row.c_ptr(), row.length() + 1);
   return dbug_row_print_buf;
+}
+
+/* For gdb, which cannot call a function with default arguments */
+const char *dbug_print_row(TABLE *table, const uchar *rec)
+{
+  return dbug_print_row(table, rec, true);
 }
 
 /**
@@ -751,10 +760,19 @@ const char *dbug_print_row(TABLE *table, const uchar *rec)
     (gdb)
 
   Only columns in table->read_set are printed
+
+  print_names tells to print column names along with values. gdb uses the
+  overload without it, which prints the names.
 */
+const char* dbug_print_table_row(TABLE *table, bool print_names)
+{
+  return dbug_print_row(table, table->record[0], print_names);
+}
+
+/* For gdb, which cannot call a function with default arguments */
 const char* dbug_print_table_row(TABLE *table)
 {
-  return dbug_print_row(table, table->record[0]);
+  return dbug_print_row(table, table->record[0], true);
 }
 
 

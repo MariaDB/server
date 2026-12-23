@@ -552,7 +552,7 @@ COUNT(*)
 1
 DROP TABLE t;
 SET @@SYSTEM_VERSIONING_ALTER_HISTORY=ERROR;
-SELECT count(*) from mysql.transaction_registry where begin_timestamp>=commit_timestamp;
+SELECT count(*) from mysql.transaction_registry where transaction_id > @trt_start and begin_timestamp>=commit_timestamp;
 count(*)
 0
 # MDEV-18875 Assertion `thd->transaction.stmt.ha_list == __null ||
@@ -628,4 +628,313 @@ test.t	analyze	status	OK
 select * from t where row_end > current_time();
 ERROR HY000: TRX_ID ... not found in `mysql.transaction_registry`
 drop table t;
+#
+# MDEV-39384 Wrong result when selecting from precise-versioned table
+#
+create or replace table t1 (
+x int primary key,
+sys_trx_start bigint(20) unsigned as row start invisible,
+sys_trx_end bigint(20) unsigned as row end invisible,
+period for system_time (sys_trx_start, sys_trx_end)
+) with system versioning engine innodb;
+create or replace table t2 (
+x int primary key,
+sys_trx_start timestamp(6) as row start invisible,
+sys_trx_end timestamp(6) as row end invisible,
+period for system_time (sys_trx_start, sys_trx_end)
+) with system versioning engine innodb;
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+insert into t1 values (1);
+insert into t2 values (1);
+set timestamp= unix_timestamp('2000-01-01 00:00:10');
+delete from t1;
+delete from t2;
+set timestamp= unix_timestamp('2000-01-01 00:00:20');
+insert into t1 values (2);
+insert into t2 values (2);
+flush tables;
+# TRX result
+select * from t1 for system_time all;
+x
+1
+2
+select * from t1 for system_time as of '2000-01-01 00:00:09';
+x
+1
+select * from t1 for system_time as of '2000-01-01 00:00:10';
+x
+# Timestamp result
+select * from t2 for system_time all;
+x
+1
+2
+select * from t2 for system_time as of '2000-01-01 00:00:09';
+x
+1
+select * from t2 for system_time as of '2000-01-01 00:00:10';
+x
+drop tables t1, t2;
+#
+# Transactions with same commit_timestamp
+#
+create or replace table t1 (
+x int primary key,
+sys_trx_start bigint(20) unsigned as row start invisible,
+sys_trx_end bigint(20) unsigned as row end invisible,
+period for system_time (sys_trx_start, sys_trx_end)
+) with system versioning engine innodb;
+set timestamp= unix_timestamp('2001-01-01 00:00:00');
+insert into t1 values (1);
+insert into t1 values (2);
+set timestamp= default;
+select * from t1 for system_time as of '2001-01-01 00:00:00';
+x
+1
+2
+drop table t1;
+#
+# Slow scan fallback does not fail DML in strict mode
+#
+create or replace table t1 (
+x int,
+sys_trx_start bigint(20) unsigned as row start invisible,
+sys_trx_end bigint(20) unsigned as row end invisible,
+period for system_time (sys_trx_start, sys_trx_end)
+) with system versioning engine innodb;
+create or replace table t2 (x int) engine innodb;
+insert into t1 values (1);
+insert into t2 select * from t1 for system_time as of now(6);
+insert into t2 select * from t1 for system_time as of '2038-12-30 00:00:00';
+select * from t2;
+x
+1
+1
+drop tables t1, t2;
+#
+# Slow scan on unexpected transaction_registry index
+#
+create or replace table t1 (
+x int primary key,
+sys_trx_start bigint(20) unsigned as row start invisible,
+sys_trx_end bigint(20) unsigned as row end invisible,
+period for system_time (sys_trx_start, sys_trx_end)
+) with system versioning engine innodb;
+set timestamp= unix_timestamp('2002-01-01 00:00:00');
+insert into t1 values (1);
+set timestamp= unix_timestamp('2002-01-01 00:00:10');
+delete from t1;
+set timestamp= unix_timestamp('2002-01-01 00:00:20');
+insert into t1 values (2);
+set timestamp= default;
+alter table mysql.transaction_registry drop index commit_timestamp,
+add index commit_timestamp (commit_timestamp);
+# MDEV-39384 is checked by scan also in lookup combination
+select * from t1 for system_time as of '2002-01-01 00:00:09';
+x
+1
+Warnings:
+Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+select * from t1 for system_time as of '2002-01-01 00:00:10';
+x
+Warnings:
+Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+# The note does not fail DML in strict mode
+create or replace table t2 (x int) engine innodb;
+insert into t2 select * from t1 for system_time as of '2002-01-01 00:00:09';
+Warnings:
+Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+select * from t2;
+x
+1
+drop table t2;
+# Other unexpected definitions of the index
+alter table mysql.transaction_registry drop index commit_timestamp,
+add index commit_timestamp (commit_timestamp desc, transaction_id);
+select * from t1 for system_time as of '2002-01-01 00:00:09';
+x
+1
+Warnings:
+Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+alter table mysql.transaction_registry drop index commit_timestamp,
+add index commit_timestamp (commit_timestamp, transaction_id desc);
+select * from t1 for system_time as of '2002-01-01 00:00:09';
+x
+1
+Warnings:
+Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+alter table mysql.transaction_registry drop index commit_timestamp,
+add index commit_timestamp (commit_timestamp, commit_id);
+select * from t1 for system_time as of '2002-01-01 00:00:09';
+x
+1
+Warnings:
+Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+alter table mysql.transaction_registry drop index commit_timestamp,
+add index commit_timestamp (begin_timestamp, transaction_id);
+select * from t1 for system_time as of '2002-01-01 00:00:09';
+x
+1
+Warnings:
+Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+# Unique index goes before begin_timestamp index
+alter table mysql.transaction_registry drop index commit_timestamp,
+add unique index commit_timestamp (commit_timestamp, transaction_id);
+select * from t1 for system_time as of '2002-01-01 00:00:09';
+x
+1
+Warnings:
+Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+alter table mysql.transaction_registry drop index commit_timestamp,
+add index commit_timestamp (commit_timestamp, transaction_id);
+# Unexpected definition of the primary key
+alter table mysql.transaction_registry drop primary key,
+add primary key (transaction_id desc);
+select * from t1 for system_time as of '2002-01-01 00:00:09';
+x
+1
+Warnings:
+Note	1105	`mysql`.`transaction_registry` has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)
+alter table mysql.transaction_registry drop primary key,
+add primary key (transaction_id);
+drop table t1;
+#
+# Search by time out of TIMESTAMP range or in DST gap
+#
+create or replace table t1 (
+x int,
+sys_trx_start bigint(20) unsigned as row start invisible,
+sys_trx_end bigint(20) unsigned as row end invisible,
+period for system_time (sys_trx_start, sys_trx_end)
+) with system versioning engine innodb;
+set time_zone= 'MET';
+# Commits before the gap, at the end of the gap and after it
+set timestamp= unix_timestamp('2003-03-30 01:59:59');
+insert into t1 values (1);
+set timestamp= unix_timestamp('2003-03-30 03:00:00');
+insert into t1 values (2);
+set timestamp= unix_timestamp('2003-03-30 03:00:30');
+insert into t1 values (3);
+set timestamp= default;
+insert into t1 values (4);
+select trt_commit_ts(trt_trx_id('2003-03-30 02:00:00')) as forward,
+trt_commit_ts(trt_trx_id('2003-03-30 02:00:00', true)) as backward;
+forward	backward
+2003-03-30 01:59:59.000000	2003-03-30 03:00:00.000000
+select trt_commit_ts(trt_trx_id('2003-03-30 02:30:45.5')) as forward,
+trt_commit_ts(trt_trx_id('2003-03-30 02:30:45.5', true)) as backward;
+forward	backward
+2003-03-30 01:59:59.000000	2003-03-30 03:00:00.000000
+select trt_commit_ts(trt_trx_id('2003-03-30 02:59:59.999999')) as forward,
+trt_commit_ts(trt_trx_id('2003-03-30 02:59:59.999999', true)) as backward;
+forward	backward
+2003-03-30 01:59:59.000000	2003-03-30 03:00:00.000000
+select * from t1 for system_time as of '2003-03-30 02:30:45.5';
+x
+1
+# Check for table scan
+flush status;
+select trt_trx_id('2003-03-30 02:30:45.5') is not null as dst_gap,
+trt_trx_id('2200-01-01 00:00:00') is not null as above_max,
+trt_trx_id('1960-01-01 00:00:00', true) is not null as below_min,
+trt_trx_id('2200-01-01 00:00:00', true) is not null as above_max_backward,
+trt_trx_id('1960-01-01 00:00:00') is not null as below_min_forward,
+trt_trx_id('2003-03-30 02:30:45.5', true) is not null as dst_gap_backward,
+trt_trx_id('2003-03-30 01:59:59') is not null as in_range,
+trt_trx_id('2003-03-30 01:59:59', true) is not null as in_range_backward;
+dst_gap	above_max	below_min	above_max_backward	below_min_forward	dst_gap_backward	in_range	in_range_backward
+1	1	1	0	0	1	1	1
+select variable_value = 0 as no_scan from information_schema.session_status
+where variable_name = 'Handler_read_rnd_next';
+no_scan
+1
+# Microseconds
+set timestamp= unix_timestamp('2004-01-01 00:00:05.25');
+insert into t1 values (6);
+set timestamp= unix_timestamp('2004-01-01 00:00:05.75');
+insert into t1 values (7);
+set timestamp= default;
+select trt_commit_ts(trt_trx_id('2004-01-01 00:00:05.5')) as forward,
+trt_commit_ts(trt_trx_id('2004-01-01 00:00:05.5', true)) as backward;
+forward	backward
+2004-01-01 00:00:05.250000	2004-01-01 00:00:05.750000
+# Zero in date is searched by scan
+set timestamp= unix_timestamp('2003-02-28 12:00:00');
+insert into t1 values (5);
+set timestamp= default;
+select trt_commit_ts(trt_trx_id('2003-03-00 00:00:00')) as forward,
+trt_commit_ts(trt_trx_id('2003-03-00 00:00:00', true)) as backward;
+forward	backward
+2003-02-28 12:00:00.000000	2003-03-30 01:59:59.000000
+select trt_commit_ts(trt_trx_id('2003-00-01 00:00:00')) =
+(select max(commit_timestamp) from mysql.transaction_registry
+where commit_timestamp < '2003-01-01') as forward,
+trt_commit_ts(trt_trx_id('2003-00-01 00:00:00', true)) as backward;
+forward	backward
+1	2003-02-28 12:00:00.000000
+set time_zone= 'MET';
+# Out of TIMESTAMP range
+select @@time_zone;
+@@time_zone
+MET
+select trt_trx_id('2200-01-01 00:00:00', true) as above_backward,
+trt_trx_id('1960-01-01 00:00:00') as below_forward;
+above_backward	below_forward
+NULL	NULL
+select trt_commit_ts(trt_trx_id('2200-01-01 00:00:00')) =
+(select max(commit_timestamp) from mysql.transaction_registry)
+as above_forward,
+trt_commit_ts(trt_trx_id('1960-01-01 00:00:00', true)) =
+(select min(commit_timestamp) from mysql.transaction_registry)
+as below_backward;
+above_forward	below_backward
+1	1
+select * from t1 for system_time as of '2200-01-01 00:00:00';
+x
+1
+2
+3
+4
+select * from t1 for system_time as of '1960-01-01 00:00:00';
+x
+set time_zone= default;
+# Out of TIMESTAMP range
+select @@time_zone;
+@@time_zone
+SYSTEM
+select trt_trx_id('2200-01-01 00:00:00', true) as above_backward,
+trt_trx_id('1960-01-01 00:00:00') as below_forward;
+above_backward	below_forward
+NULL	NULL
+select trt_commit_ts(trt_trx_id('2200-01-01 00:00:00')) =
+(select max(commit_timestamp) from mysql.transaction_registry)
+as above_forward,
+trt_commit_ts(trt_trx_id('1960-01-01 00:00:00', true)) =
+(select min(commit_timestamp) from mysql.transaction_registry)
+as below_backward;
+above_forward	below_backward
+1	1
+select * from t1 for system_time as of '2200-01-01 00:00:00';
+x
+1
+2
+3
+4
+select * from t1 for system_time as of '1960-01-01 00:00:00';
+x
+set time_zone= default;
+# Zero timestamp
+set time_zone= '+00:00';
+select trt_trx_id('1970-01-01 00:00:00') as forward,
+trt_commit_ts(trt_trx_id('1970-01-01 00:00:00', true)) =
+(select min(commit_timestamp) from mysql.transaction_registry)
+as backward;
+forward	backward
+NULL	1
+create or replace table t2 (x int) engine innodb;
+insert into t2 select * from t1 for system_time as of '1970-01-01 00:00:00';
+select * from t2;
+x
+set time_zone= default;
+drop tables t1, t2;
+uninstall plugin test_versioning;
 # End of 10.11 tests
