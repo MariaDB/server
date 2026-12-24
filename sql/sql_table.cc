@@ -12444,6 +12444,13 @@ static int online_alter_read_from_binlog(THD *thd, rpl_group_info *rgi,
 
   IO_CACHE *log_file= log->flip();
 
+  // Changes were lost, and the log may end with a part of a transaction
+  if (int lost= log->lost_changes())
+  {
+    my_error(ER_ERROR_ON_WRITE, MYF(0), log->get_name(), lost);
+    return 1;
+  }
+
   thd_progress_report(thd, 1, MY_MAX(1, my_b_write_tell(log_file)));
 
   Has_default_error_handler hdeh;
@@ -12451,8 +12458,8 @@ static int online_alter_read_from_binlog(THD *thd, rpl_group_info *rgi,
   do
   {
     const auto *descr_event= rgi->rli->relay_log.description_event_for_exec;
+    // A broken event sets error, the end of the log does not
     auto *ev= Log_event::read_log_event(log_file, &error, descr_event, 0, 1, ~0UL);
-    error= log_file->error;
     if (unlikely(!ev))
     {
       if (error)

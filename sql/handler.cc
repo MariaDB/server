@@ -1930,6 +1930,12 @@ int ha_commit_trans(THD *thd, bool all)
   }
 #endif
 
+#ifdef HAVE_REPLICATION
+  // Before any engine commits, so that a failure rolls the statement back
+  if (online_alter_flush_stmt(thd, all))
+    goto err;
+#endif
+
   if (trans->no_2pc || (rw_ha_count <= 1))
   {
 #ifdef WITH_WSREP

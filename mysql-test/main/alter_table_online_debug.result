@@ -1835,3 +1835,467 @@ disconnect con2;
 #
 # End of 11.2 tests
 #
+#
+# MDEV-42344 Online ALTER TABLE (ALGORITHM=COPY, LOCK=NONE, the default): a statement that fails in a concurrent transaction is rolled back in InnoDB, but the rows it had already logged are applied to the new table at COMMIT; committed rows get deleted
+#
+create table t (a int primary key, b int, c varchar(100), unique (b))
+engine=innodb;
+insert t select seq, seq, repeat('o', 100) from seq_1_to_3000;
+connect  con1, localhost, root,,;
+set debug_sync= 'alter_table_online_progress signal copying wait_for go';
+alter table t modify b bigint, algorithm=copy, lock=none;
+connect  con2, localhost, root,,;
+set debug_sync= 'now wait_for copying';
+begin;
+select a from t where a = 3000 for update;
+a
+3000
+connection default;
+set innodb_lock_wait_timeout= 1;
+begin;
+update t set c= 'committed' where a = 1;
+insert t select seq + 10000, seq + 10000, repeat('x', 100)
+from seq_1_to_2000 union all select 1, 1, 'duplicate';
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+update t set c= 'failed', b= if(a = 1500, 1600, b + 20000)
+where a between 2 and 1500;
+ERROR 23000: Duplicate entry '1600' for key 'b'
+delete from t where a between 1501 and 3000;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+savepoint s;
+insert t select seq + 20000, seq + 20000, repeat('y', 100)
+from seq_1_to_2000;
+rollback to savepoint s;
+insert t select seq + 30000, seq + 30000, repeat('z', 100)
+from seq_1_to_2000 union all select 1, 1, 'duplicate';
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+select count(*), sum(a > 3000) as failed_inserts,
+sum(c = 'failed') as failed_updates,
+sum(a between 1501 and 3000) as not_deleted,
+sum(c = 'committed') as committed from t;
+count(*)	failed_inserts	failed_updates	not_deleted	committed
+3000	0	0	1500	1
+commit;
+set innodb_lock_wait_timeout= default;
+connection con2;
+commit;
+set debug_sync= 'now signal go';
+connection con1;
+connection default;
+select count(*), sum(a > 3000) as failed_inserts,
+sum(c = 'failed') as failed_updates,
+sum(a between 1501 and 3000) as not_deleted,
+sum(c = 'committed') as committed from t;
+count(*)	failed_inserts	failed_updates	not_deleted	committed
+3000	0	0	1500	1
+drop table t;
+# The same in an XA transaction
+create table t (a int primary key, c varchar(100)) engine=innodb;
+insert t select seq, 'o' from seq_1_to_10;
+connection con1;
+set debug_sync= 'alter_table_online_progress signal copying_xa wait_for go_xa';
+alter table t add b int, algorithm=copy, lock=none;
+connection default;
+set debug_sync= 'now wait_for copying_xa';
+xa start 'x';
+update t set c= 'committed' where a = 1;
+insert t select seq + 10000, repeat('x', 90) from seq_1_to_3000
+union all select 1, 'duplicate';
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+select count(*), sum(a > 10000) as failed_inserts,
+sum(c = 'committed') as committed from t;
+count(*)	failed_inserts	committed
+10	0	1
+xa end 'x';
+xa prepare 'x';
+xa commit 'x';
+set debug_sync= 'now signal go_xa';
+connection con1;
+connection default;
+select count(*), sum(a > 10000) as failed_inserts,
+sum(c = 'committed') as committed from t;
+count(*)	failed_inserts	committed
+10	0	1
+drop table t;
+# The same when the statement fails because the cache is full
+create table t (a int primary key, c text) engine=innodb;
+insert t select seq, repeat('o', 1000) from seq_1_to_50;
+connection con1;
+set debug_sync= 'alter_table_online_progress signal copying3 wait_for go3';
+alter table t add b int, algorithm=copy, lock=none;
+connection default;
+set debug_sync= 'now wait_for copying3';
+set @old_dbug= @@debug_dbug;
+set debug_dbug= '+d,online_alter_small_cache';
+begin;
+update t set c= 'committed' where a = 1;
+update t set c= repeat('y', 1000) where a > 1;
+ERROR HY000: Multi-statement transaction required more than 'max_binlog_cache_size' bytes of storage; increase this mariadbd variable and try again
+select count(*), sum(c = 'committed'), sum(c like 'y%') from t;
+count(*)	sum(c = 'committed')	sum(c like 'y%')
+50	1	0
+commit;
+set debug_dbug= @old_dbug;
+set debug_sync= 'now signal go3';
+connection con1;
+connection default;
+select count(*), sum(c = 'committed'), sum(c like 'y%') from t;
+count(*)	sum(c = 'committed')	sum(c like 'y%')
+50	1	0
+drop table t;
+# A failed statement must not truncate the online ALTER cache of
+# another table to an undefined position after ROLLBACK TO SAVEPOINT
+create table t1 (a int primary key) engine=innodb;
+create table t2 (a int primary key) engine=innodb;
+insert t1 values (1), (2);
+insert t2 values (1), (2);
+connection con1;
+set debug_sync= 'alter_table_online_progress signal copying1 wait_for go1';
+alter table t1 add b int, algorithm=copy, lock=none;
+connection con2;
+set debug_sync= 'now wait_for copying1';
+set debug_sync= 'alter_table_online_progress signal copying2 wait_for go2';
+alter table t2 add b int, algorithm=copy, lock=none;
+connection default;
+set debug_sync= 'now wait_for copying2';
+begin;
+insert t1 values (5);
+savepoint s;
+insert t2 values (10);
+rollback to savepoint s;
+insert t1 values (20), (1);
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+insert t2 values (30);
+insert t1 values (40);
+commit;
+set debug_sync= 'now signal go1';
+set debug_sync= 'now signal go2';
+connection con1;
+connection con2;
+connection default;
+select * from t1;
+a	b
+1	NULL
+2	NULL
+5	NULL
+40	NULL
+select * from t2;
+a	b
+1	NULL
+2	NULL
+30	NULL
+drop table t1, t2;
+disconnect con1;
+disconnect con2;
+set debug_sync= reset;
+#
+# MDEV-43289 Online ALTER TABLE loses rows, also of later transactions, or applies a broken event, after a write to the online ALTER cache fails at the end of a statement
+#
+call mtr.add_suppression("Error writing file 'online-alter-binlog'");
+call mtr.add_suppression("Error writing file .*No space left on device");
+set @old_dbug= @@debug_dbug;
+create table t (a int primary key, c varchar(300)) engine=innodb;
+insert t select seq + 5000, 'seed' from seq_1_to_3;
+connect  con1, localhost, root,,;
+set debug_sync= 'alter_table_online_progress signal copying wait_for go';
+alter table t add x int, algorithm=copy, lock=none;
+connect  con2, localhost, root,,;
+connection default;
+set debug_sync= 'now wait_for copying';
+set debug_dbug= '+d,online_alter_small_cache';
+begin;
+insert t select seq, repeat('a', 300) from seq_1_to_100;
+# The last row event of the statement does not fit into the cache
+insert t select seq + 100, repeat('b', 300) from seq_1_to_15;
+ERROR HY000: Multi-statement transaction required more than 'max_binlog_cache_size' bytes of storage; increase this mariadbd variable and try again
+show warnings;
+Level	Code	Message
+Error	1197	Multi-statement transaction required more than 'max_binlog_cache_size' bytes of storage; increase this mariadbd variable and try again
+insert t values (200, 'later statement');
+select count(*), sum(a between 1 and 100) as stmt1,
+sum(a between 101 and 115) as failed_stmt,
+sum(a = 200) as later_stmt,
+sum(a between 301 and 330) as other_trx from t;
+count(*)	stmt1	failed_stmt	later_stmt	other_trx
+104	100	0	1	0
+commit;
+set debug_dbug= @old_dbug;
+connection con2;
+insert t select seq + 300, repeat('o', 300) from seq_1_to_30;
+connection default;
+set debug_sync= 'now signal go';
+connection con1;
+connection default;
+select count(*), sum(a between 1 and 100) as stmt1,
+sum(a between 101 and 115) as failed_stmt,
+sum(a = 200) as later_stmt,
+sum(a between 301 and 330) as other_trx from t;
+count(*)	stmt1	failed_stmt	later_stmt	other_trx
+134	100	0	1	30
+drop table t;
+# The same in autocommit mode
+create table t (a int primary key, c varchar(300)) engine=innodb;
+insert t select seq + 5000, 'seed' from seq_1_to_3;
+connection con1;
+set debug_sync= 'alter_table_online_progress signal copying2 wait_for go2';
+alter table t add x int, algorithm=copy, lock=none;
+connection default;
+set debug_sync= 'now wait_for copying2';
+set debug_dbug= '+d,online_alter_small_cache';
+insert t select seq, repeat('a', 300) from seq_1_to_115;
+ERROR HY000: Multi-statement transaction required more than 'max_binlog_cache_size' bytes of storage; increase this mariadbd variable and try again
+set debug_dbug= @old_dbug;
+insert t values (200, 'later statement');
+select count(*), sum(a <= 115) as failed_stmt from t;
+count(*)	failed_stmt
+4	0
+set debug_sync= 'now signal go2';
+connection con1;
+connection default;
+select count(*), sum(a <= 115) as failed_stmt from t;
+count(*)	failed_stmt
+4	0
+drop table t;
+# The same in an XA transaction
+create table t (a int primary key, c varchar(300)) engine=innodb;
+insert t select seq + 5000, 'seed' from seq_1_to_3;
+connection con1;
+set debug_sync= 'alter_table_online_progress signal copying3 wait_for go3';
+alter table t add x int, algorithm=copy, lock=none;
+connection default;
+set debug_sync= 'now wait_for copying3';
+set debug_dbug= '+d,online_alter_small_cache';
+xa start 'x';
+insert t select seq, repeat('a', 300) from seq_1_to_100;
+insert t select seq + 100, repeat('b', 300) from seq_1_to_15;
+ERROR HY000: Multi-statement transaction required more than 'max_binlog_cache_size' bytes of storage; increase this mariadbd variable and try again
+insert t values (200, 'later statement');
+xa end 'x';
+xa prepare 'x';
+xa commit 'x';
+set debug_dbug= @old_dbug;
+set debug_sync= 'now signal go3';
+connection con1;
+connection default;
+select count(*), sum(a between 101 and 115) as failed_stmt,
+sum(a = 200) as later_stmt from t;
+count(*)	failed_stmt	later_stmt
+104	0	1
+drop table t;
+# The statement rollback drops rows that are in the temporary file
+# of the cache, while writes to files fail
+create table t (a int primary key, c varchar(300)) engine=innodb;
+insert t select seq, repeat('o', 300) from seq_1_to_200;
+set @old_general_log= @@global.general_log;
+set @old_global_dbug= @@global.debug_dbug;
+set global general_log= 0;
+connection con1;
+set debug_sync= 'alter_table_online_progress signal copying4 wait_for go4';
+alter table t add x int, algorithm=copy, lock=none;
+connection con2;
+set debug_sync= 'now wait_for copying4';
+begin;
+select a from t where a = 200 for update;
+a
+200
+connect  con3, localhost, root,,;
+set innodb_lock_wait_timeout= 3;
+begin;
+update t set c= 'committed' where a = 1;
+# About 120 KB of row events, then a lock wait timeout on row 200
+update t set c= repeat('y', 300) where a between 2 and 200;
+connection default;
+set global debug_dbug= '+d,simulate_file_write_error';
+connection con3;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+connection default;
+set global debug_dbug= @old_global_dbug;
+connection con3;
+select count(*), sum(c = 'committed') as committed,
+sum(c like 'y%') as failed_update from t;
+count(*)	committed	failed_update
+200	1	0
+commit;
+disconnect con3;
+connection con2;
+commit;
+connection default;
+set debug_sync= 'now signal go4';
+connection con1;
+connection default;
+select count(*), sum(c = 'committed') as committed,
+sum(c like 'y%') as failed_update from t;
+count(*)	committed	failed_update
+200	1	0
+drop table t;
+set global general_log= @old_general_log;
+# Changes of a non-transactional table can't be rolled back:
+# the ALTER fails
+create table t (a int primary key, c varchar(300)) engine=myisam;
+insert t select seq + 5000, 'seed' from seq_1_to_3;
+connection con1;
+set debug_sync= 'alter_table_online_progress signal copying5 wait_for go5';
+alter table t add x int, algorithm=copy, lock=none;
+connection default;
+set debug_sync= 'now wait_for copying5';
+set debug_dbug= '+d,online_alter_small_cache';
+insert t select seq, repeat('a', 300) from seq_1_to_115;
+ERROR HY000: Multi-statement transaction required more than 'max_binlog_cache_size' bytes of storage; increase this mariadbd variable and try again
+set debug_dbug= @old_dbug;
+select count(*) from t;
+count(*)
+118
+set debug_sync= 'now signal go5';
+connection con1;
+ERROR HY000: Error writing file 'online-alter-binlog' (errno: #)
+connection default;
+select count(*) from t;
+count(*)
+118
+show create table t;
+Table	Create Table
+t	CREATE TABLE `t` (
+  `a` int(11) NOT NULL,
+  `c` varchar(300) DEFAULT NULL,
+  PRIMARY KEY (`a`)
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+drop table t;
+# The same for a partitioned table, which is non-transactional for
+# the online ALTER cache (MDEV-42540)
+create table t (a int primary key, c varchar(300)) engine=innodb
+partition by hash(a) partitions 2;
+insert t select seq + 5000, 'seed' from seq_1_to_3;
+connection con1;
+set debug_sync= 'alter_table_online_progress signal copying6 wait_for go6';
+alter table t add x int, algorithm=copy, lock=none;
+connection default;
+set debug_sync= 'now wait_for copying6';
+set debug_dbug= '+d,online_alter_small_cache';
+begin;
+insert t select seq, repeat('a', 300) from seq_1_to_115;
+ERROR HY000: Multi-statement transaction required more than 'max_binlog_cache_size' bytes of storage; increase this mariadbd variable and try again
+commit;
+set debug_dbug= @old_dbug;
+select count(*) from t;
+count(*)
+118
+set debug_sync= 'now signal go6';
+connection con1;
+ERROR HY000: Error writing file 'online-alter-binlog' (errno: #)
+connection default;
+select count(*) from t;
+count(*)
+118
+show create table t;
+Table	Create Table
+t	CREATE TABLE `t` (
+  `a` int(11) NOT NULL,
+  `c` varchar(300) DEFAULT NULL,
+  PRIMARY KEY (`a`)
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+ PARTITION BY HASH (`a`)
+PARTITIONS 2
+drop table t;
+# Copying a committed transaction to the online ALTER log fails:
+# the transaction commits with a warning, and the ALTER fails
+create table t (a int primary key, c varchar(300)) engine=innodb;
+insert t select seq + 5000, 'seed' from seq_1_to_3;
+connection con1;
+set debug_sync= 'alter_table_online_progress signal copying7 wait_for go7';
+alter table t add x int, algorithm=copy, lock=none;
+connection default;
+set debug_sync= 'now wait_for copying7';
+begin;
+# More than one read buffer, so that only a part is copied
+insert t select seq, repeat('a', 300) from seq_1_to_200;
+set debug_dbug= '+d,online_alter_copy_error';
+commit;
+Warnings:
+Warning	1026	Error writing file 'online-alter-binlog' (errno: #)
+set debug_dbug= @old_dbug;
+connection con2;
+insert t select seq + 300, repeat('o', 300) from seq_1_to_30;
+connection default;
+select count(*) from t;
+count(*)
+233
+set debug_sync= 'now signal go7';
+connection con1;
+ERROR HY000: Error writing file 'online-alter-binlog' (errno: #)
+connection default;
+select count(*) from t;
+count(*)
+233
+show create table t;
+Table	Create Table
+t	CREATE TABLE `t` (
+  `a` int(11) NOT NULL,
+  `c` varchar(300) DEFAULT NULL,
+  PRIMARY KEY (`a`)
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+drop table t;
+# A transaction whose row events fill the write buffer of the cache
+# (binlog_cache_size) exactly is copied to the online ALTER log too
+create table t (a int primary key, c mediumtext) engine=innodb;
+insert t values (1, 'seed');
+connection con1;
+set debug_sync= 'alter_table_online_progress signal copying8 wait_for go8';
+alter table t add x int, algorithm=copy, lock=none;
+connection default;
+set debug_sync= 'now wait_for copying8';
+# One of these autocommit transactions writes exactly 32768 bytes
+create table t_before select a from t;
+set debug_sync= 'now signal go8';
+connection con1;
+connection default;
+select count(*) as missing_rows from t_before
+where a not in (select a from t);
+missing_rows
+0
+drop table t, t_before;
+# A full tmpdir when the cache is written to its temporary file at
+# COMMIT, XA PREPARE or the end of an autocommit statement rolls the
+# transaction back, and the ALTER TABLE succeeds
+create table t (a int primary key, c varchar(1000)) engine=innodb;
+insert t values (1, 'seed');
+connection con1;
+set debug_sync= 'alter_table_online_progress signal copying9 wait_for go9';
+alter table t add x int, algorithm=copy, lock=none;
+connection default;
+set debug_sync= 'now wait_for copying9';
+begin;
+insert t select seq, repeat('a', 1000) from seq_2_to_100;
+set debug_dbug= '+d,simulate_binlog_tmp_file_no_space_left_on_flush';
+commit;
+ERROR HY000: Error writing file '<FILENAME>' (Errcode: 28 "No space left on device")
+set debug_dbug= @old_dbug;
+xa start 'x';
+insert t select seq, repeat('a', 1000) from seq_101_to_200;
+xa end 'x';
+set debug_dbug= '+d,simulate_binlog_tmp_file_no_space_left_on_flush';
+xa prepare 'x';
+ERROR HY000: Error writing file '<FILENAME>' (Errcode: 28 "No space left on device")
+set debug_dbug= @old_dbug;
+xa recover;
+formatID	gtrid_length	bqual_length	data
+set debug_dbug= '+d,simulate_binlog_tmp_file_no_space_left_on_flush';
+insert t select seq, repeat('a', 1000) from seq_201_to_250;
+ERROR HY000: Error writing file '<FILENAME>' (Errcode: 28 "No space left on device")
+set debug_dbug= @old_dbug;
+insert t values (300, 'later');
+set debug_sync= 'now signal go9';
+connection con1;
+connection default;
+select count(*), sum(a = 300) as later_trx from t;
+count(*)	later_trx
+2	1
+select count(x) from t;
+count(x)
+0
+drop table t;
+disconnect con1;
+disconnect con2;
+set debug_sync= reset;
+#
+# End of 11.4 tests
+#

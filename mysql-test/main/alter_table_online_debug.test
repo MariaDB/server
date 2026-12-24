@@ -2107,3 +2107,485 @@ eval set global default_storage_engine= $default_storage_engine;
 --echo #
 --echo # End of 11.2 tests
 --echo #
+
+--echo #
+--echo # MDEV-42344 Online ALTER TABLE (ALGORITHM=COPY, LOCK=NONE, the default): a statement that fails in a concurrent transaction is rolled back in InnoDB, but the rows it had already logged are applied to the new table at COMMIT; committed rows get deleted
+--echo #
+# Each failed statement writes several row events into the online ALTER
+# cache (also with a binlog_row_event_max_size of 64K), and only the
+# last, pending, event used to be rolled back.
+--disable_view_protocol
+create table t (a int primary key, b int, c varchar(100), unique (b))
+  engine=innodb;
+insert t select seq, seq, repeat('o', 100) from seq_1_to_3000;
+let $q= select count(*), sum(a > 3000) as failed_inserts,
+               sum(c = 'failed') as failed_updates,
+               sum(a between 1501 and 3000) as not_deleted,
+               sum(c = 'committed') as committed from t;
+
+--connect (con1, localhost, root,,)
+set debug_sync= 'alter_table_online_progress signal copying wait_for go';
+--send
+alter table t modify b bigint, algorithm=copy, lock=none;
+
+--connect (con2, localhost, root,,)
+set debug_sync= 'now wait_for copying';
+begin;
+select a from t where a = 3000 for update;
+
+--connection default
+set innodb_lock_wait_timeout= 1;
+begin;
+update t set c= 'committed' where a = 1;
+--error ER_DUP_ENTRY
+insert t select seq + 10000, seq + 10000, repeat('x', 100)
+         from seq_1_to_2000 union all select 1, 1, 'duplicate';
+--error ER_DUP_ENTRY
+update t set c= 'failed', b= if(a = 1500, 1600, b + 20000)
+         where a between 2 and 1500;
+--error ER_LOCK_WAIT_TIMEOUT
+delete from t where a between 1501 and 3000;
+savepoint s;
+insert t select seq + 20000, seq + 20000, repeat('y', 100)
+         from seq_1_to_2000;
+rollback to savepoint s;
+--error ER_DUP_ENTRY
+insert t select seq + 30000, seq + 30000, repeat('z', 100)
+         from seq_1_to_2000 union all select 1, 1, 'duplicate';
+eval $q;
+commit;
+set innodb_lock_wait_timeout= default;
+
+--connection con2
+commit;
+set debug_sync= 'now signal go';
+
+--connection con1
+--reap
+--connection default
+eval $q;
+drop table t;
+
+--echo # The same in an XA transaction
+create table t (a int primary key, c varchar(100)) engine=innodb;
+insert t select seq, 'o' from seq_1_to_10;
+
+--connection con1
+set debug_sync= 'alter_table_online_progress signal copying_xa wait_for go_xa';
+--send
+alter table t add b int, algorithm=copy, lock=none;
+
+--connection default
+set debug_sync= 'now wait_for copying_xa';
+xa start 'x';
+update t set c= 'committed' where a = 1;
+--error ER_DUP_ENTRY
+insert t select seq + 10000, repeat('x', 90) from seq_1_to_3000
+         union all select 1, 'duplicate';
+select count(*), sum(a > 10000) as failed_inserts,
+       sum(c = 'committed') as committed from t;
+xa end 'x';
+xa prepare 'x';
+xa commit 'x';
+set debug_sync= 'now signal go_xa';
+
+--connection con1
+--reap
+--connection default
+select count(*), sum(a > 10000) as failed_inserts,
+       sum(c = 'committed') as committed from t;
+drop table t;
+
+--echo # The same when the statement fails because the cache is full
+create table t (a int primary key, c text) engine=innodb;
+insert t select seq, repeat('o', 1000) from seq_1_to_50;
+
+--connection con1
+set debug_sync= 'alter_table_online_progress signal copying3 wait_for go3';
+--send
+alter table t add b int, algorithm=copy, lock=none;
+
+--connection default
+set debug_sync= 'now wait_for copying3';
+set @old_dbug= @@debug_dbug;
+set debug_dbug= '+d,online_alter_small_cache';
+begin;
+update t set c= 'committed' where a = 1;
+--error ER_TRANS_CACHE_FULL
+update t set c= repeat('y', 1000) where a > 1;
+select count(*), sum(c = 'committed'), sum(c like 'y%') from t;
+commit;
+set debug_dbug= @old_dbug;
+set debug_sync= 'now signal go3';
+
+--connection con1
+--reap
+--connection default
+select count(*), sum(c = 'committed'), sum(c like 'y%') from t;
+drop table t;
+
+--echo # A failed statement must not truncate the online ALTER cache of
+--echo # another table to an undefined position after ROLLBACK TO SAVEPOINT
+create table t1 (a int primary key) engine=innodb;
+create table t2 (a int primary key) engine=innodb;
+insert t1 values (1), (2);
+insert t2 values (1), (2);
+
+--connection con1
+set debug_sync= 'alter_table_online_progress signal copying1 wait_for go1';
+--send
+alter table t1 add b int, algorithm=copy, lock=none;
+
+--connection con2
+set debug_sync= 'now wait_for copying1';
+set debug_sync= 'alter_table_online_progress signal copying2 wait_for go2';
+--send
+alter table t2 add b int, algorithm=copy, lock=none;
+
+--connection default
+set debug_sync= 'now wait_for copying2';
+begin;
+insert t1 values (5);
+savepoint s;
+insert t2 values (10);
+rollback to savepoint s;
+--error ER_DUP_ENTRY
+insert t1 values (20), (1);
+insert t2 values (30);
+insert t1 values (40);
+commit;
+set debug_sync= 'now signal go1';
+set debug_sync= 'now signal go2';
+
+--connection con1
+--reap
+--connection con2
+--reap
+--connection default
+select * from t1;
+select * from t2;
+drop table t1, t2;
+
+--disconnect con1
+--disconnect con2
+set debug_sync= reset;
+--enable_view_protocol
+
+
+--echo #
+--echo # MDEV-43289 Online ALTER TABLE loses rows, also of later transactions, or applies a broken event, after a write to the online ALTER cache fails at the end of a statement
+--echo #
+--disable_view_protocol
+call mtr.add_suppression("Error writing file 'online-alter-binlog'");
+# Logged too with encrypt_tmp_files: MY_ENCRYPT and ME_ERROR_LOG are one bit
+call mtr.add_suppression("Error writing file .*No space left on device");
+set @old_dbug= @@debug_dbug;
+create table t (a int primary key, c varchar(300)) engine=innodb;
+insert t select seq + 5000, 'seed' from seq_1_to_3;
+let $q= select count(*), sum(a between 1 and 100) as stmt1,
+               sum(a between 101 and 115) as failed_stmt,
+               sum(a = 200) as later_stmt,
+               sum(a between 301 and 330) as other_trx from t;
+
+--connect (con1, localhost, root,,)
+set debug_sync= 'alter_table_online_progress signal copying wait_for go';
+--send
+alter table t add x int, algorithm=copy, lock=none;
+
+--connect (con2, localhost, root,,)
+--connection default
+set debug_sync= 'now wait_for copying';
+set debug_dbug= '+d,online_alter_small_cache';
+begin;
+insert t select seq, repeat('a', 300) from seq_1_to_100;
+--echo # The last row event of the statement does not fit into the cache
+--error ER_TRANS_CACHE_FULL
+insert t select seq + 100, repeat('b', 300) from seq_1_to_15;
+show warnings;
+insert t values (200, 'later statement');
+eval $q;
+commit;
+set debug_dbug= @old_dbug;
+
+--connection con2
+insert t select seq + 300, repeat('o', 300) from seq_1_to_30;
+--connection default
+set debug_sync= 'now signal go';
+--connection con1
+--reap
+--connection default
+eval $q;
+drop table t;
+
+--echo # The same in autocommit mode
+create table t (a int primary key, c varchar(300)) engine=innodb;
+insert t select seq + 5000, 'seed' from seq_1_to_3;
+--connection con1
+set debug_sync= 'alter_table_online_progress signal copying2 wait_for go2';
+--send
+alter table t add x int, algorithm=copy, lock=none;
+
+--connection default
+set debug_sync= 'now wait_for copying2';
+set debug_dbug= '+d,online_alter_small_cache';
+--error ER_TRANS_CACHE_FULL
+insert t select seq, repeat('a', 300) from seq_1_to_115;
+set debug_dbug= @old_dbug;
+insert t values (200, 'later statement');
+select count(*), sum(a <= 115) as failed_stmt from t;
+set debug_sync= 'now signal go2';
+--connection con1
+--reap
+--connection default
+select count(*), sum(a <= 115) as failed_stmt from t;
+drop table t;
+
+--echo # The same in an XA transaction
+create table t (a int primary key, c varchar(300)) engine=innodb;
+insert t select seq + 5000, 'seed' from seq_1_to_3;
+--connection con1
+set debug_sync= 'alter_table_online_progress signal copying3 wait_for go3';
+--send
+alter table t add x int, algorithm=copy, lock=none;
+
+--connection default
+set debug_sync= 'now wait_for copying3';
+set debug_dbug= '+d,online_alter_small_cache';
+xa start 'x';
+insert t select seq, repeat('a', 300) from seq_1_to_100;
+--error ER_TRANS_CACHE_FULL
+insert t select seq + 100, repeat('b', 300) from seq_1_to_15;
+insert t values (200, 'later statement');
+xa end 'x';
+xa prepare 'x';
+xa commit 'x';
+set debug_dbug= @old_dbug;
+set debug_sync= 'now signal go3';
+--connection con1
+--reap
+--connection default
+select count(*), sum(a between 101 and 115) as failed_stmt,
+       sum(a = 200) as later_stmt from t;
+drop table t;
+
+--echo # The statement rollback drops rows that are in the temporary file
+--echo # of the cache, while writes to files fail
+create table t (a int primary key, c varchar(300)) engine=innodb;
+insert t select seq, repeat('o', 300) from seq_1_to_200;
+set @old_general_log= @@global.general_log;
+set @old_global_dbug= @@global.debug_dbug;
+set global general_log= 0;
+--connection con1
+set debug_sync= 'alter_table_online_progress signal copying4 wait_for go4';
+--send
+alter table t add x int, algorithm=copy, lock=none;
+
+--connection con2
+set debug_sync= 'now wait_for copying4';
+begin;
+select a from t where a = 200 for update;
+
+--connect (con3, localhost, root,,)
+set innodb_lock_wait_timeout= 3;
+begin;
+update t set c= 'committed' where a = 1;
+--echo # About 120 KB of row events, then a lock wait timeout on row 200
+--send
+update t set c= repeat('y', 300) where a between 2 and 200;
+
+--connection default
+let $wait_condition= select count(*) = 1 from information_schema.innodb_trx
+                     where trx_state = 'LOCK WAIT';
+--source include/wait_condition.inc
+# con3 follows the global value
+set global debug_dbug= '+d,simulate_file_write_error';
+--connection con3
+--error ER_LOCK_WAIT_TIMEOUT
+--reap
+--connection default
+set global debug_dbug= @old_global_dbug;
+--connection con3
+select count(*), sum(c = 'committed') as committed,
+       sum(c like 'y%') as failed_update from t;
+commit;
+--disconnect con3
+--connection con2
+commit;
+--connection default
+set debug_sync= 'now signal go4';
+--connection con1
+--reap
+--connection default
+select count(*), sum(c = 'committed') as committed,
+       sum(c like 'y%') as failed_update from t;
+drop table t;
+set global general_log= @old_general_log;
+
+--echo # Changes of a non-transactional table can't be rolled back:
+--echo # the ALTER fails
+create table t (a int primary key, c varchar(300)) engine=myisam;
+insert t select seq + 5000, 'seed' from seq_1_to_3;
+--connection con1
+set debug_sync= 'alter_table_online_progress signal copying5 wait_for go5';
+--send
+alter table t add x int, algorithm=copy, lock=none;
+
+--connection default
+set debug_sync= 'now wait_for copying5';
+set debug_dbug= '+d,online_alter_small_cache';
+--replace_regex /errno: [0-9]+ "[^"]*"/errno: #/
+--error ER_TRANS_CACHE_FULL
+insert t select seq, repeat('a', 300) from seq_1_to_115;
+set debug_dbug= @old_dbug;
+select count(*) from t;
+set debug_sync= 'now signal go5';
+--connection con1
+--replace_regex /errno: [0-9]+ "[^"]*"/errno: #/
+--error ER_ERROR_ON_WRITE
+--reap
+--connection default
+select count(*) from t;
+show create table t;
+drop table t;
+
+--echo # The same for a partitioned table, which is non-transactional for
+--echo # the online ALTER cache (MDEV-42540)
+create table t (a int primary key, c varchar(300)) engine=innodb
+  partition by hash(a) partitions 2;
+insert t select seq + 5000, 'seed' from seq_1_to_3;
+--connection con1
+set debug_sync= 'alter_table_online_progress signal copying6 wait_for go6';
+--send
+alter table t add x int, algorithm=copy, lock=none;
+
+--connection default
+set debug_sync= 'now wait_for copying6';
+set debug_dbug= '+d,online_alter_small_cache';
+begin;
+--replace_regex /errno: [0-9]+ "[^"]*"/errno: #/
+--error ER_TRANS_CACHE_FULL
+insert t select seq, repeat('a', 300) from seq_1_to_115;
+commit;
+set debug_dbug= @old_dbug;
+select count(*) from t;
+set debug_sync= 'now signal go6';
+--connection con1
+--replace_regex /errno: [0-9]+ "[^"]*"/errno: #/
+--error ER_ERROR_ON_WRITE
+--reap
+--connection default
+select count(*) from t;
+show create table t;
+drop table t;
+
+--echo # Copying a committed transaction to the online ALTER log fails:
+--echo # the transaction commits with a warning, and the ALTER fails
+create table t (a int primary key, c varchar(300)) engine=innodb;
+insert t select seq + 5000, 'seed' from seq_1_to_3;
+--connection con1
+set debug_sync= 'alter_table_online_progress signal copying7 wait_for go7';
+--send
+alter table t add x int, algorithm=copy, lock=none;
+
+--connection default
+set debug_sync= 'now wait_for copying7';
+begin;
+--echo # More than one read buffer, so that only a part is copied
+insert t select seq, repeat('a', 300) from seq_1_to_200;
+set debug_dbug= '+d,online_alter_copy_error';
+--replace_regex /errno: [0-9]+ "[^"]*"/errno: #/
+commit;
+set debug_dbug= @old_dbug;
+--connection con2
+insert t select seq + 300, repeat('o', 300) from seq_1_to_30;
+--connection default
+select count(*) from t;
+set debug_sync= 'now signal go7';
+--connection con1
+--replace_regex /errno: [0-9]+ "[^"]*"/errno: #/
+--error ER_ERROR_ON_WRITE
+--reap
+--connection default
+select count(*) from t;
+show create table t;
+drop table t;
+
+--echo # A transaction whose row events fill the write buffer of the cache
+--echo # (binlog_cache_size) exactly is copied to the online ALTER log too
+create table t (a int primary key, c mediumtext) engine=innodb;
+insert t values (1, 'seed');
+--connection con1
+set debug_sync= 'alter_table_online_progress signal copying8 wait_for go8';
+--send
+alter table t add x int, algorithm=copy, lock=none;
+
+--connection default
+set debug_sync= 'now wait_for copying8';
+--echo # One of these autocommit transactions writes exactly 32768 bytes
+let $i= 32500;
+--disable_query_log
+while ($i < 32800)
+{
+  eval insert t values ($i, repeat('a', $i));
+  inc $i;
+}
+--enable_query_log
+create table t_before select a from t;
+set debug_sync= 'now signal go8';
+--connection con1
+--reap
+--connection default
+select count(*) as missing_rows from t_before
+  where a not in (select a from t);
+drop table t, t_before;
+
+--echo # A full tmpdir when the cache is written to its temporary file at
+--echo # COMMIT, XA PREPARE or the end of an autocommit statement rolls the
+--echo # transaction back, and the ALTER TABLE succeeds
+create table t (a int primary key, c varchar(1000)) engine=innodb;
+insert t values (1, 'seed');
+--connection con1
+set debug_sync= 'alter_table_online_progress signal copying9 wait_for go9';
+--send
+alter table t add x int, algorithm=copy, lock=none;
+
+--connection default
+set debug_sync= 'now wait_for copying9';
+begin;
+insert t select seq, repeat('a', 1000) from seq_2_to_100;
+set debug_dbug= '+d,simulate_binlog_tmp_file_no_space_left_on_flush';
+--replace_regex /Error writing file '[^']+'/Error writing file '<FILENAME>'/
+--error 3
+commit;
+set debug_dbug= @old_dbug;
+xa start 'x';
+insert t select seq, repeat('a', 1000) from seq_101_to_200;
+xa end 'x';
+set debug_dbug= '+d,simulate_binlog_tmp_file_no_space_left_on_flush';
+--replace_regex /Error writing file '[^']+'/Error writing file '<FILENAME>'/
+--error 3
+xa prepare 'x';
+set debug_dbug= @old_dbug;
+xa recover;
+set debug_dbug= '+d,simulate_binlog_tmp_file_no_space_left_on_flush';
+--replace_regex /Error writing file '[^']+'/Error writing file '<FILENAME>'/
+--error 3
+insert t select seq, repeat('a', 1000) from seq_201_to_250;
+set debug_dbug= @old_dbug;
+insert t values (300, 'later');
+set debug_sync= 'now signal go9';
+--connection con1
+--reap
+--connection default
+select count(*), sum(a = 300) as later_trx from t;
+select count(x) from t;
+drop table t;
+
+--disconnect con1
+--disconnect con2
+set debug_sync= reset;
+--enable_view_protocol
+
+--echo #
+--echo # End of 11.4 tests
+--echo #
