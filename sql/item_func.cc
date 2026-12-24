@@ -453,7 +453,8 @@ Item_func::eval_not_null_tables(void *opt_arg)
 bool
 Item_func::find_not_null_fields(table_map allowed)
 {
-  if (~allowed & used_tables())
+  /* Nothing can be inferred if the function itself is not null-rejecting */
+  if ((~allowed & used_tables()) || !not_null_tables())
     return false;
 
   Item **arg,**arg_end;

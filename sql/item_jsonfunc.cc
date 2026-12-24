@@ -1188,6 +1188,27 @@ bool Item_json_str_multipath::fix_fields(THD *thd, Item **ref)
 }
 
 
+table_map Item_json_path_value_func::not_null_tables() const
+{
+  table_map res= args[0]->not_null_tables();
+  for (uint i= 1; i < arg_count; i+= 2)
+    res|= args[i]->not_null_tables();
+  return res;
+}
+
+
+bool Item_json_path_value_func::find_not_null_fields(table_map allowed)
+{
+  if (~allowed & used_tables())
+    return false;
+
+  args[0]->find_not_null_fields(allowed);
+  for (uint i= 1; i < arg_count; i+= 2)
+    args[i]->find_not_null_fields(allowed);
+  return false;
+}
+
+
 bool Item_func_json_extract::fix_length_and_dec(THD *thd)
 {
   collation.set(args[0]->collation);

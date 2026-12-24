@@ -3450,4 +3450,159 @@ v
 {}
 SET NAMES default;
 DROP TABLE t1, t2;
+#
+# MDEV-44094 JSON_SET / JSON_INSERT / JSON_REPLACE treat value arguments
+#            as null-rejecting in LEFT JOIN and not_null_range_scan
+#
+CREATE TABLE t1 (id INT);
+CREATE TABLE t2 (id INT, a INT, doc VARCHAR(20), path VARCHAR(20));
+INSERT INTO t1 VALUES (1), (2);
+INSERT INTO t2 VALUES (1, NULL, '{}', '$.a'), (3, 3, '{}', '$.a');
+# A NULL value does not make the result NULL: both rows are expected
+SELECT t1.id, t2.a FROM t1 LEFT JOIN t2 ON t1.id=t2.id WHERE JSON_SET('{}', '$.a', t2.a) IS NOT NULL;
+id	a
+1	NULL
+2	NULL
+SELECT t1.id, t2.a FROM t1 LEFT JOIN t2 ON t1.id=t2.id WHERE JSON_INSERT('{}', '$.a', t2.a) IS NOT NULL;
+id	a
+1	NULL
+2	NULL
+SELECT t1.id, t2.a FROM t1 LEFT JOIN t2 ON t1.id=t2.id WHERE JSON_REPLACE('{"a":1}', '$.a', t2.a) IS NOT NULL;
+id	a
+1	NULL
+2	NULL
+SELECT t1.id, t2.a FROM t1 LEFT JOIN t2 ON t1.id=t2.id WHERE JSON_ARRAY_APPEND('[]', '$', t2.a) IS NOT NULL;
+id	a
+1	NULL
+2	NULL
+SELECT t1.id, t2.a FROM t1 LEFT JOIN t2 ON t1.id=t2.id WHERE JSON_ARRAY_INSERT('[]', '$[0]', t2.a) IS NOT NULL;
+id	a
+1	NULL
+2	NULL
+SELECT t1.id, t2.a FROM t1 LEFT JOIN t2 ON t1.id=t2.id WHERE JSON_ARRAY(t2.a) IS NOT NULL;
+id	a
+1	NULL
+2	NULL
+SELECT t1.id, t2.a FROM t1 LEFT JOIN t2 ON t1.id=t2.id WHERE JSON_OBJECT('a', t2.a) IS NOT NULL;
+id	a
+1	NULL
+2	NULL
+SELECT t1.id, t2.a FROM t1 LEFT JOIN t2 ON t1.id=t2.id WHERE JSON_MERGE_PATCH(t2.a, '[1]') IS NOT NULL;
+id	a
+1	NULL
+2	NULL
+# The second value, a comparison, nested calls, a merged derived table
+SELECT t1.id, t2.a FROM t1 LEFT JOIN t2 ON t1.id=t2.id WHERE JSON_SET('{}', '$.a', 1, '$.b', t2.a) IS NOT NULL;
+id	a
+1	NULL
+2	NULL
+SELECT t1.id, t2.a FROM t1 LEFT JOIN t2 ON t1.id=t2.id WHERE JSON_SET('{}', '$.a', t2.a) = '{"a": null}';
+id	a
+1	NULL
+2	NULL
+SELECT t1.id, t2.a FROM t1 LEFT JOIN t2 ON t1.id=t2.id WHERE JSON_SET(JSON_SET('{}', '$.a', t2.a), '$.b', 1) IS NOT NULL;
+id	a
+1	NULL
+2	NULL
+SELECT * FROM (SELECT t1.id, JSON_SET('{}', '$.a', t2.a) AS j
+FROM t1 LEFT JOIN t2 ON t1.id=t2.id) dt WHERE j IS NOT NULL;
+id	j
+1	{"a": null}
+2	{"a": null}
+# Prepared statement
+PREPARE stmt FROM
+"SELECT t1.id, t2.a FROM t1 LEFT JOIN t2 ON t1.id=t2.id WHERE JSON_SET('{}', '$.a', t2.a) IS NOT NULL ORDER BY t1.id";
+EXECUTE stmt;
+id	a
+1	NULL
+2	NULL
+EXECUTE stmt;
+id	a
+1	NULL
+2	NULL
+DEALLOCATE PREPARE stmt;
+# A subquery converted to a semi-join
+SELECT id FROM t1 WHERE id IN
+(SELECT t3.id FROM t1 t3 LEFT JOIN t2 ON t3.id=t2.id
+WHERE JSON_SET('{}', '$.a', t2.a) IS NOT NULL) ORDER BY id;
+id
+1
+2
+# LEFT JOIN is preserved for a value
+EXPLAIN EXTENDED
+SELECT t1.id, t2.a FROM t1 LEFT JOIN t2 ON t1.id=t2.id WHERE JSON_SET('{}', '$.a', t2.a) IS NOT NULL;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	2	100.00	
+1	SIMPLE	t2	ALL	NULL	NULL	NULL	NULL	2	100.00	Using where; Using join buffer (flat, BNL join)
+Warnings:
+Note	1003	select `test`.`t1`.`id` AS `id`,`test`.`t2`.`a` AS `a` from `test`.`t1` left join `test`.`t2` on(`test`.`t2`.`id` = `test`.`t1`.`id`) where json_set('{}','$.a',`test`.`t2`.`a`) is not null
+# The document and the paths do reject NULL: converted to an inner join
+EXPLAIN EXTENDED
+SELECT t1.id, t2.a FROM t1 LEFT JOIN t2 ON t1.id=t2.id WHERE JSON_SET(t2.doc, '$.a', 1) IS NOT NULL;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	2	100.00	
+1	SIMPLE	t2	ALL	NULL	NULL	NULL	NULL	2	100.00	Using where; Using join buffer (flat, BNL join)
+Warnings:
+Note	1003	select `test`.`t1`.`id` AS `id`,`test`.`t2`.`a` AS `a` from `test`.`t1` join `test`.`t2` where `test`.`t2`.`id` = `test`.`t1`.`id` and json_set(`test`.`t2`.`doc`,'$.a',1) is not null
+EXPLAIN EXTENDED
+SELECT t1.id, t2.a FROM t1 LEFT JOIN t2 ON t1.id=t2.id WHERE JSON_SET('{}', '$.a', 1, t2.path, 1) IS NOT NULL;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	2	100.00	
+1	SIMPLE	t2	ALL	NULL	NULL	NULL	NULL	2	100.00	Using where; Using join buffer (flat, BNL join)
+Warnings:
+Note	1003	select `test`.`t1`.`id` AS `id`,`test`.`t2`.`a` AS `a` from `test`.`t1` join `test`.`t2` where `test`.`t2`.`id` = `test`.`t1`.`id` and json_set('{}','$.a',1,`test`.`t2`.`path`,1) is not null
+EXPLAIN EXTENDED
+SELECT t1.id, t2.a FROM t1 LEFT JOIN t2 ON t1.id=t2.id WHERE JSON_ARRAY_APPEND('[]', t2.path, 1) IS NOT NULL;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	2	100.00	
+1	SIMPLE	t2	ALL	NULL	NULL	NULL	NULL	2	100.00	Using where; Using join buffer (flat, BNL join)
+Warnings:
+Note	1003	select `test`.`t1`.`id` AS `id`,`test`.`t2`.`a` AS `a` from `test`.`t1` join `test`.`t2` where `test`.`t2`.`id` = `test`.`t1`.`id` and json_array_append('[]',`test`.`t2`.`path`,1) is not null
+EXPLAIN EXTENDED
+SELECT t1.id, t2.a FROM t1 LEFT JOIN t2 ON t1.id=t2.id WHERE JSON_MERGE_PRESERVE(t2.doc, '{}') IS NOT NULL;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	2	100.00	
+1	SIMPLE	t2	ALL	NULL	NULL	NULL	NULL	2	100.00	Using where; Using join buffer (flat, BNL join)
+Warnings:
+Note	1003	select `test`.`t1`.`id` AS `id`,`test`.`t2`.`a` AS `a` from `test`.`t1` join `test`.`t2` where `test`.`t2`.`id` = `test`.`t1`.`id` and json_merge_preserve(`test`.`t2`.`doc`,'{}') is not null
+DROP TABLE t1, t2;
+# not_null_range_scan
+CREATE TABLE t1 (a INT, doc VARCHAR(20), KEY(a), KEY(doc));
+INSERT INTO t1 VALUES (1, '{}'), (NULL, NULL), (NULL, NULL), (NULL, NULL),
+(NULL, NULL), (NULL, NULL), (NULL, NULL), (NULL, NULL), (NULL, NULL);
+SET @save_optimizer_switch= @@optimizer_switch;
+SET optimizer_switch= 'not_null_range_scan=on';
+SELECT COUNT(*) FROM t1 WHERE JSON_SET('{}', '$.a', a) IS NOT NULL;
+COUNT(*)
+9
+SELECT COUNT(*) FROM t1 WHERE JSON_INSERT('{}', '$.a', a) IS NOT NULL;
+COUNT(*)
+9
+SELECT COUNT(*) FROM t1 WHERE JSON_REPLACE('{"a":1}', '$.a', a) IS NOT NULL;
+COUNT(*)
+9
+SELECT COUNT(*) FROM t1 WHERE JSON_ARRAY_APPEND('[]', '$', a) IS NOT NULL;
+COUNT(*)
+9
+SELECT COUNT(*) FROM t1 WHERE JSON_ARRAY_INSERT('[]', '$[0]', a) IS NOT NULL;
+COUNT(*)
+9
+SELECT COUNT(*) FROM t1 WHERE JSON_ARRAY(a) IS NOT NULL;
+COUNT(*)
+9
+SELECT COUNT(*) FROM t1 WHERE JSON_OBJECT('a', a) IS NOT NULL;
+COUNT(*)
+9
+SELECT COUNT(*) FROM t1 WHERE JSON_MERGE_PATCH(a, '[1]') IS NOT NULL;
+COUNT(*)
+9
+# NOT NULL is inferred for the document, but not for the value
+EXPLAIN SELECT * FROM t1 WHERE JSON_SET(doc, '$.a', a) IS NOT NULL;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	range	NULL	doc	23	NULL	1	Using where
+SELECT * FROM t1 WHERE JSON_SET(doc, '$.a', a) IS NOT NULL;
+a	doc
+1	{}
+SET optimizer_switch= @save_optimizer_switch;
+DROP TABLE t1;
 # End of 10.11 Test
