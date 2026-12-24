@@ -1,0 +1,207 @@
+#
+# MDEV-44180 Do not search mysql.proc again for a package that does not exist
+#
+CREATE DATABASE shop;
+CREATE FUNCTION shop.f1() RETURNS VARCHAR(20) RETURN 'schema';
+# Number of index lookups: only the first call reads mysql.proc
+SELECT shop.f1();
+shop.f1()
+schema
+FLUSH STATUS;
+SELECT shop.f1();
+shop.f1()
+schema
+SHOW STATUS LIKE 'Handler_read_key';
+Variable_name	Value
+Handler_read_key	0
+SELECT shop.f1(), shop.f1(), shop.f1();
+shop.f1()	shop.f1()	shop.f1()
+schema	schema	schema
+SHOW STATUS LIKE 'Handler_read_key';
+Variable_name	Value
+Handler_read_key	0
+SET @@path='CURRENT_SCHEMA,sys';
+SELECT shop.f1();
+shop.f1()
+schema
+FLUSH STATUS;
+SELECT shop.f1();
+shop.f1()
+schema
+SHOW STATUS LIKE 'Handler_read_key';
+Variable_name	Value
+Handler_read_key	0
+SET @@path=DEFAULT;
+# A package created, dropped and created again by another connection
+connect  con1,localhost,root,,test;
+CREATE PACKAGE shop FUNCTION f1() RETURNS VARCHAR(20); END;
+$$
+CREATE PACKAGE BODY shop FUNCTION f1() RETURNS VARCHAR(20) RETURN 'package'; END;
+$$
+connection default;
+SELECT shop.f1();
+shop.f1()
+package
+connection con1;
+DROP PACKAGE shop;
+connection default;
+SELECT shop.f1();
+shop.f1()
+schema
+SELECT shop.f1();
+shop.f1()
+schema
+connection con1;
+# The name in upper case
+CREATE PACKAGE SHOP FUNCTION f1() RETURNS VARCHAR(20); END;
+$$
+CREATE PACKAGE BODY SHOP FUNCTION f1() RETURNS VARCHAR(20) RETURN 'package 2'; END;
+$$
+connection default;
+SELECT shop.f1();
+shop.f1()
+package 2
+DROP PACKAGE shop;
+# Only CREATE PACKAGE, without a body: the package must be noticed
+SELECT shop.f1();
+shop.f1()
+schema
+connection con1;
+CREATE PACKAGE shop FUNCTION f1() RETURNS VARCHAR(20); END;
+$$
+connection default;
+SELECT shop.f1();
+ERROR 42000: FUNCTION test.shop.f1 does not exist
+DROP PACKAGE shop;
+# A package created in the middle of a statement
+CREATE PROCEDURE p1()
+BEGIN
+EXECUTE IMMEDIATE 'SELECT shop.f1() AS before_create';
+EXECUTE IMMEDIATE 'CREATE PACKAGE shop FUNCTION f1() RETURNS VARCHAR(20); END';
+EXECUTE IMMEDIATE 'CREATE PACKAGE BODY shop FUNCTION f1() RETURNS VARCHAR(20) RETURN ''package''; END';
+EXECUTE IMMEDIATE 'SELECT shop.f1() AS after_create';
+EXECUTE IMMEDIATE 'DROP PACKAGE shop';
+EXECUTE IMMEDIATE 'SELECT shop.f1() AS after_drop';
+END;
+$$
+CALL p1();
+before_create
+schema
+after_create
+package
+after_drop
+schema
+CALL p1();
+before_create
+schema
+after_create
+package
+after_drop
+schema
+DROP PROCEDURE p1;
+# Prepared statement
+PREPARE s1 FROM 'SELECT shop.f1()';
+EXECUTE s1;
+shop.f1()
+schema
+connection con1;
+CREATE PACKAGE shop FUNCTION f1() RETURNS VARCHAR(20); END;
+$$
+CREATE PACKAGE BODY shop FUNCTION f1() RETURNS VARCHAR(20) RETURN 'package'; END;
+$$
+connection default;
+PREPARE s1 FROM 'SELECT shop.f1()';
+EXECUTE s1;
+shop.f1()
+package
+DEALLOCATE PREPARE s1;
+DROP PACKAGE shop;
+# The database is dropped and created again, with a package
+CREATE DATABASE db1;
+USE db1;
+SELECT shop.f1();
+shop.f1()
+schema
+connection con1;
+DROP DATABASE db1;
+CREATE DATABASE db1;
+USE db1;
+CREATE PACKAGE shop FUNCTION f1() RETURNS VARCHAR(20); END;
+$$
+CREATE PACKAGE BODY shop FUNCTION f1() RETURNS VARCHAR(20) RETURN 'package in db1'; END;
+$$
+USE test;
+connection default;
+USE db1;
+SELECT shop.f1();
+shop.f1()
+package in db1
+USE test;
+SELECT shop.f1();
+shop.f1()
+schema
+USE db1;
+SELECT shop.f1();
+shop.f1()
+package in db1
+USE test;
+DROP DATABASE db1;
+# `a.b`.`c` and `a`.`b.c` are different packages
+CREATE DATABASE `a.b`;
+CREATE DATABASE a;
+CREATE DATABASE c;
+CREATE FUNCTION c.f1() RETURNS VARCHAR(20) RETURN 'schema c';
+USE a;
+CREATE PACKAGE `b.c` FUNCTION f1() RETURNS VARCHAR(20); END;
+$$
+CREATE PACKAGE BODY `b.c` FUNCTION f1() RETURNS VARCHAR(20) RETURN 'package b.c'; END;
+$$
+USE `a.b`;
+SELECT c.f1();
+c.f1()
+schema c
+USE a;
+SELECT `b.c`.f1();
+`b.c`.f1()
+package b.c
+USE test;
+DROP DATABASE `a.b`;
+DROP DATABASE a;
+DROP DATABASE c;
+# stored_program_cache limits the cache, 0 disables it
+SET @old_size= @@global.stored_program_cache;
+SET GLOBAL stored_program_cache= 0;
+SELECT shop.f1();
+shop.f1()
+schema
+FLUSH STATUS;
+SELECT shop.f1(), shop.f1(), shop.f1();
+shop.f1()	shop.f1()	shop.f1()
+schema	schema	schema
+SHOW STATUS LIKE 'Handler_read_key';
+Variable_name	Value
+Handler_read_key	4
+SET GLOBAL stored_program_cache= 1;
+SET @@path='CURRENT_SCHEMA,sys';
+SELECT shop.f1();
+shop.f1()
+schema
+SELECT shop.f1();
+shop.f1()
+schema
+SET @@path=DEFAULT;
+SET GLOBAL stored_program_cache= @old_size;
+# COM_RESET_CONNECTION and COM_CHANGE_USER
+SELECT shop.f1();
+shop.f1()
+schema
+USE test;
+SELECT shop.f1();
+shop.f1()
+schema
+change_user root,,test;
+SELECT shop.f1();
+shop.f1()
+schema
+disconnect con1;
+DROP DATABASE shop;

@@ -18,6 +18,7 @@
 #include "unireg.h"
 #include "sp_cache.h"
 #include "sp_head.h"
+#include "sql_hset.h"
 
 static mysql_mutex_t Cversion_lock;
 static ulong volatile Cversion= 1;
@@ -78,6 +79,102 @@ private:
 public:
   void clear();
 }; // class sp_cache
+
+
+/**
+  Cache of names that were searched in mysql.proc and not found.
+
+  All names in the cache were searched under the same value of Cversion.
+  Any CREATE, ALTER or DROP of a routine changes Cversion, and this makes
+  the whole cache out of date.
+*/
+class sp_missing_cache
+{
+  /* The value of Cversion before the names were searched */
+  ulong m_version;
+  Hash_set<LEX_CSTRING> m_names;
+
+  /*
+    The parts are separated by a zero byte, which an identifier can not
+    contain. With a dot `a.b`.`c` and `a`.`b.c` would have the same key.
+  */
+  class Key
+  {
+    char m_buf[NAME_LEN * 2 + 2];
+    size_t m_length;
+  public:
+    explicit Key(const Database_qualified_name *name)
+     :m_length(name->to_identifier_chain2().
+                 make_sep_name_casedn_part1(m_buf, sizeof(m_buf), '\0'))
+    { }
+    const uchar *ptr() const { return (const uchar *) m_buf; }
+    size_t length() const { return m_length; }
+  };
+
+  static const uchar *get_key(const void *ptr, size_t *length, my_bool)
+  {
+    const LEX_CSTRING *rec= static_cast<const LEX_CSTRING *>(ptr);
+    *length= rec->length;
+    return (const uchar *) rec->str;
+  }
+
+public:
+  sp_missing_cache()
+   :m_version(0),
+    m_names(key_memory_sp_cache, &my_charset_bin, 0, 0, 0, get_key, my_free,
+            HASH_UNIQUE)
+  { }
+
+  void clear()
+  {
+    m_names.clear();
+  }
+
+  /**
+    Check if the name is known not to exist.
+
+    This compares with the current Cversion rather than with
+    THD::sp_cache_version(). The latter does not change during a statement,
+    so a package created by the same statement would not be noticed.
+  */
+  bool lookup(const Database_qualified_name *name) const
+  {
+    if (m_version != Cversion || m_names.is_empty())
+      return false;
+    const Key key(name);
+    return m_names.find(key.ptr(), key.length()) != NULL;
+  }
+
+  /**
+    Remember that the name does not exist.
+
+    @param name                      The name that was not found
+    @param version                   The value of Cversion before the search
+    @param upper_limit_for_elements  Forget all names if there are this many
+  */
+  void insert(const Database_qualified_name *name, ulong version,
+              ulong upper_limit_for_elements)
+  {
+    if (m_version != version ||
+        m_names.size() >= upper_limit_for_elements)
+      clear();
+    m_version= version;
+
+    const Key key(name);
+    LEX_CSTRING *rec;
+    char *str;
+    if (!my_multi_malloc(key_memory_sp_cache, MYF(0),
+                         &rec, (uint) sizeof(*rec),
+                         &str, (uint) key.length(), NullS))
+      return;                                   // Works without the cache too
+    memcpy(str, key.ptr(), key.length());
+    rec->str= str;
+    rec->length= key.length();
+    if (m_names.insert(rec))
+      my_free(rec);                             // Exists, or out of memory
+  }
+};
+
 
 #ifdef HAVE_PSI_INTERFACE
 static PSI_mutex_key key_Cversion_lock;
@@ -260,6 +357,53 @@ sp_cache_enforce_limit(sp_cache *c, ulong upper_limit_for_elements)
    c->enforce_limit(upper_limit_for_elements);
 }
 
+
+/**
+  Check if a routine is known not to exist.
+
+  @param c     Cache to look into, can be NULL
+  @param name  Name of the routine
+
+  @retval true   There is no such routine in mysql.proc
+  @retval false  Not known, mysql.proc must be read
+*/
+bool sp_missing_cache_lookup(const sp_missing_cache *c,
+                             const Database_qualified_name *name)
+{
+  return c && name->m_db.str && c->lookup(name);
+}
+
+
+/**
+  Remember that a routine does not exist.
+
+  @param[in,out] cp                    The cache, created if it is NULL
+  @param name                          Name of the routine
+  @param version                       sp_cache_version() from before
+                                       mysql.proc was read
+  @param upper_limit_for_elements      Limit for the number of names,
+                                       0 disables the cache
+*/
+void sp_missing_cache_insert(sp_missing_cache **cp,
+                             const Database_qualified_name *name,
+                             ulong version, ulong upper_limit_for_elements)
+{
+  if (!upper_limit_for_elements || !name->m_db.str)
+    return;
+  if (!*cp && !(*cp= new sp_missing_cache()))
+    return;                                     // End of memory error
+  (*cp)->insert(name, version, upper_limit_for_elements);
+}
+
+
+/** Delete the cache *cp and set *cp to NULL. */
+void sp_missing_cache_clear(sp_missing_cache **cp)
+{
+  delete *cp;
+  *cp= NULL;
+}
+
+
 /*************************************************************************
   Internal functions
  *************************************************************************/
@@ -320,6 +464,7 @@ void Sp_caches::sp_caches_clear()
   sp_cache_clear(&sp_func_cache);
   sp_cache_clear(&sp_package_spec_cache);
   sp_cache_clear(&sp_package_body_cache);
+  sp_missing_cache_clear(&sp_package_spec_missing_cache);
 }
 
 void Sp_caches::sp_caches_empty()
@@ -332,4 +477,6 @@ void Sp_caches::sp_caches_empty()
     sp_package_spec_cache->clear();
   if (sp_package_body_cache)
     sp_package_body_cache->clear();
+  if (sp_package_spec_missing_cache)
+    sp_package_spec_missing_cache->clear();
 }

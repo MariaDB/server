@@ -1,0 +1,43 @@
+#
+# MDEV-44180 Search for a package while another connection creates it
+#
+CREATE DATABASE shop;
+CREATE FUNCTION shop.f1() RETURNS VARCHAR(20) RETURN 'schema';
+# con1 has written the package and changed the version, but holds the lock
+connect  con1,localhost,root,,test;
+SET debug_sync='sp_create_routine_after_invalidate SIGNAL written WAIT_FOR go';
+CREATE PACKAGE shop FUNCTION f1() RETURNS VARCHAR(20); END;
+$$
+connection default;
+SET debug_sync='now WAIT_FOR written';
+SELECT shop.f1();
+connect  con2,localhost,root,,test;
+SET debug_sync='now SIGNAL go';
+connection con1;
+connection default;
+# The package has no body, so the call must fail
+ERROR 42000: FUNCTION test.shop.f1 does not exist
+# And also later
+SELECT shop.f1();
+ERROR 42000: FUNCTION test.shop.f1 does not exist
+disconnect con1;
+disconnect con2;
+SET debug_sync='RESET';
+DROP PACKAGE shop;
+#
+# A failed read does not mean that the package does not exist
+#
+CREATE PACKAGE shop FUNCTION f1() RETURNS VARCHAR(20); END;
+$$
+CREATE PACKAGE BODY shop FUNCTION f1() RETURNS VARCHAR(20) RETURN 'package'; END;
+$$
+SET @old_debug= @@debug_dbug;
+SET debug_dbug='+d,sp_find_read_aborted';
+SELECT shop.f1();
+ERROR 42000: FUNCTION shop.f1 does not exist
+SET debug_dbug= @old_debug;
+SELECT shop.f1();
+shop.f1()
+package
+DROP PACKAGE shop;
+DROP DATABASE shop;
