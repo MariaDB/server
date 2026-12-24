@@ -1,0 +1,68 @@
+--source include/have_binlog_format_statement.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-43010 String functions which return NULL if the result is longer
+--echo # than max_allowed_packet, when the master and the slave differ
+--echo #
+
+set @save_max_allowed_packet=@@global.max_allowed_packet;
+--sync_slave_with_master
+set @save_slave_max_allowed_packet=@@global.slave_max_allowed_packet;
+set @save_slave_global_max_allowed_packet=@@global.max_allowed_packet;
+
+--echo # The master has a small max_allowed_packet
+connection master;
+set global max_allowed_packet=1024;
+connect (con1,127.0.0.1,root,,test,$MASTER_MYPORT);
+set sql_mode='';
+create table t1 (a varchar(800) not null, b varchar(10) not null);
+insert into t1 values ('y', 'y');
+create table t2 as
+  select concat(a,a) c1, concat(b,b) c2, json_array(b) c3 from t1;
+insert into t2 select concat(a,a), concat(b,b), json_array(b) from t1;
+show create table t2;
+select * from t2;
+--sync_slave_with_master
+show create table t2;
+select * from t2;
+
+--echo # With row format the definition is logged, so the slave gets the same
+connection con1;
+set session binlog_format=row;
+create table t4 as
+  select concat(a,a) c1, concat(b,b) c2, json_array(b) c3 from t1;
+show create table t4;
+connection slave;
+--sync_with_master
+show create table t4;
+connection con1;
+set session binlog_format=statement;
+
+--echo # The slave has a small max_allowed_packet
+connection slave;
+set global slave_max_allowed_packet=1024;
+set global max_allowed_packet=1024;
+--source include/stop_slave.inc
+--source include/start_slave.inc
+connection master;
+disconnect con1;
+set global max_allowed_packet=@save_max_allowed_packet;
+set sql_mode='';
+create table t3 as
+  select concat(a,a) c1, concat(b,b) c2, json_array(b) c3 from t1;
+insert into t3 select concat(a,a), concat(b,b), json_array(b) from t1;
+show create table t3;
+select * from t3;
+--sync_slave_with_master
+show create table t3;
+select * from t3;
+
+set global slave_max_allowed_packet=@save_slave_max_allowed_packet;
+set global max_allowed_packet=@save_slave_global_max_allowed_packet;
+--source include/stop_slave.inc
+--source include/start_slave.inc
+connection master;
+set sql_mode=default;
+drop table t1, t2, t3, t4;
+--source include/rpl_end.inc

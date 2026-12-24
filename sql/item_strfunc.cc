@@ -160,6 +160,13 @@ String *Item_func::val_str_from_val_str_ascii(String *str, String *ascii_buffer)
 }
 
 
+void Item_str_func::set_maybe_null_if_over_packet(THD *thd, ulonglong length)
+{
+  if (length > thd->variables.max_allowed_packet)
+    set_maybe_null();
+}
+
+
 bool Item_str_func::fix_fields(THD *thd, Item **ref)
 {
   bool res= Item_func::fix_fields(thd, ref);
@@ -441,6 +448,7 @@ bool Item_func_to_base64::fix_length_and_dec(THD *thd)
     int length= my_base64_needed_encoded_length((int) args[0]->max_length);
     DBUG_ASSERT(length > 0);
     fix_char_length_ulonglong((ulonglong) length - 1);
+    set_maybe_null_if_over_packet(thd, max_length);
   }
   return FALSE;
 }
@@ -760,6 +768,7 @@ bool Item_func_concat::fix_length_and_dec(THD *thd)
     char_length+= args[i]->max_char_length();
 
   fix_char_length_ulonglong(char_length);
+  set_maybe_null_if_over_packet(thd, max_length);
   return FALSE;
 }
 
@@ -1157,6 +1166,7 @@ bool Item_func_concat_ws::fix_length_and_dec(THD *thd)
     char_length+= args[i]->max_char_length();
 
   fix_char_length_ulonglong(char_length);
+  set_maybe_null_if_over_packet(thd, max_length);
   return FALSE;
 }
 
@@ -1372,6 +1382,7 @@ bool Item_func_replace::fix_length_and_dec(THD *thd)
   if (agg_arg_charsets_for_string_result_with_comparison(collation, args, 3))
     return TRUE;
   fix_char_length_ulonglong(char_length);
+  set_maybe_null_if_over_packet(thd, max_length);
   return FALSE;
 }
 
@@ -1412,6 +1423,8 @@ bool Item_func_sformat::fix_length_and_dec(THD *thd)
 
   max_length= (uint32)MY_MIN((ulonglong)thd->variables.max_allowed_packet,
                              thd->variables.max_mem_used);
+  /* max_length cannot tell: a too long result or a format error is NULL */
+  set_maybe_null();
   return FALSE;
 }
 
@@ -1853,6 +1866,7 @@ bool Item_func_insert::fix_length_and_dec(THD *thd)
     char_length= ((ulonglong) args[0]->max_char_length() +
                   (ulonglong) args[3]->max_char_length());
   fix_char_length_ulonglong(char_length);
+  set_maybe_null_if_over_packet(thd, max_length);
   return FALSE;
 }
 
@@ -3367,6 +3381,7 @@ bool Item_func_repeat::fix_length_and_dec(THD *thd)
     uint32 length= max_length_for_string(args[1], &neg);
     ulonglong char_length= (ulonglong) args[0]->max_char_length() * length;
     fix_char_length_ulonglong(char_length);
+    set_maybe_null_if_over_packet(thd, max_length);
     return false;
   }
   max_length= MAX_BLOB_WIDTH;
@@ -3440,6 +3455,7 @@ bool Item_func_space::fix_length_and_dec(THD *thd)
   {
     bool neg;
     fix_char_length_ulonglong(max_length_for_string(args[0], &neg));
+    set_maybe_null_if_over_packet(thd, max_length);
     return false;
   }
   max_length= MAX_BLOB_WIDTH;
@@ -3567,6 +3583,7 @@ bool Item_func_pad::fix_length_and_dec(THD *thd)
   {
     bool neg;
     fix_char_length_ulonglong(max_length_for_string(args[1], &neg));
+    set_maybe_null_if_over_packet(thd, max_length);
     if (neg)
       set_maybe_null();
     return false;
@@ -4389,6 +4406,7 @@ bool Item_func_export_set::fix_length_and_dec(THD *thd)
                                          args + 1, MY_MIN(4, arg_count) - 1))
     return TRUE;
   fix_char_length(length * 64 + sep_length * 63);
+  set_maybe_null_if_over_packet(thd, max_length);
   return FALSE;
 }
 

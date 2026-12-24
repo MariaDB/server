@@ -5739,4 +5739,331 @@ having insert(m, 1, 0, cast('x' as binary)) <> '' and char_length(m) = 1;
 h	m
 D0B4	д
 drop table t1;
+#
+# MDEV-43010 String functions return NULL from a NOT NULL item if the
+# result is larger than max_allowed_packet in non-strict mode
+#
+set @save_max_allowed_packet=@@global.max_allowed_packet;
+set global max_allowed_packet=1024;
+Warnings:
+Warning	1708	The value of 'max_allowed_packet' should be no less than the value of 'net_buffer_length'
+connect  con1,localhost,root,,;
+set sql_mode='';
+create table t1 (a varchar(800) not null);
+insert into t1 values (repeat('\'',800)), (repeat('y',10));
+select length(a), concat(a,a) is null from t1;
+length(a)	concat(a,a) is null
+800	1
+10	0
+Warnings:
+Warning	1301	Result of concat() was larger than max_allowed_packet (1024) - truncated
+select length(a) from t1 where concat(a,a) is null;
+length(a)
+800
+Warnings:
+Warning	1301	Result of concat() was larger than max_allowed_packet (1024) - truncated
+select length(a) from t1 order by concat(a,a);
+length(a)
+800
+10
+Warnings:
+Warning	1301	Result of concat() was larger than max_allowed_packet (1024) - truncated
+select length(a) from t1 order by concat_ws(',',a,a);
+length(a)
+800
+10
+Warnings:
+Warning	1301	Result of concat_ws() was larger than max_allowed_packet (1024) - truncated
+select length(a) from t1 order by replace(a,'\'',a);
+length(a)
+800
+10
+Warnings:
+Warning	1301	Result of replace() was larger than max_allowed_packet (1024) - truncated
+select length(a) from t1 order by insert(a,1,0,a);
+length(a)
+800
+10
+Warnings:
+Warning	1301	Result of insert() was larger than max_allowed_packet (1024) - truncated
+select length(a) from t1 order by sformat('{}{}',a,a);
+length(a)
+800
+10
+select length(a) from t1 order by repeat(a,2);
+length(a)
+800
+10
+Warnings:
+Warning	1301	Result of repeat() was larger than max_allowed_packet (1024) - truncated
+select length(a) from t1 order by hex(a);
+length(a)
+800
+10
+Warnings:
+Warning	1301	Result of hex() was larger than max_allowed_packet (1024) - truncated
+select length(a) from t1 order by quote(a);
+length(a)
+800
+10
+Warnings:
+Warning	1301	Result of quote() was larger than max_allowed_packet (1024) - truncated
+select length(a) from t1 order by to_base64(a);
+length(a)
+800
+10
+Warnings:
+Warning	1301	Result of to_base64() was larger than max_allowed_packet (1024) - truncated
+select length(a) from t1 order by export_set(3,a,a);
+length(a)
+800
+10
+Warnings:
+Warning	1301	Result of export_set() was larger than max_allowed_packet (1024) - truncated
+select length(a) from t1 order by json_array(a,a);
+length(a)
+800
+10
+Warnings:
+Warning	1301	Result of json_array() was larger than max_allowed_packet (1024) - truncated
+select length(a) from t1 order by json_object('k',a,'l',a);
+length(a)
+800
+10
+Warnings:
+Warning	1301	Result of json_object() was larger than max_allowed_packet (1024) - truncated
+create table t2 as
+select concat(a,a) c1, concat_ws(',',a,a) c2, replace(a,'\'',a) c3,
+         insert(a,1,0,a) c4, sformat('{}{}',a,a) c5, hex(a) c6, quote(a) c7,
+         to_base64(a) c8, export_set(3,a,a) c9, json_array(a,a) c10,
+         json_object('k',a,'l',a) c11
+  from t1;
+Warnings:
+Warning	1301	Result of concat() was larger than max_allowed_packet (1024) - truncated
+Warning	1301	Result of concat_ws() was larger than max_allowed_packet (1024) - truncated
+Warning	1301	Result of replace() was larger than max_allowed_packet (1024) - truncated
+Warning	1301	Result of insert() was larger than max_allowed_packet (1024) - truncated
+Warning	1301	Result of hex() was larger than max_allowed_packet (1024) - truncated
+Warning	1301	Result of quote() was larger than max_allowed_packet (1024) - truncated
+Warning	1301	Result of to_base64() was larger than max_allowed_packet (1024) - truncated
+Warning	1301	Result of export_set() was larger than max_allowed_packet (1024) - truncated
+Warning	1301	Result of json_array() was larger than max_allowed_packet (1024) - truncated
+Warning	1301	Result of json_object() was larger than max_allowed_packet (1024) - truncated
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `c1` text DEFAULT NULL,
+  `c2` text DEFAULT NULL,
+  `c3` mediumtext DEFAULT NULL,
+  `c4` text DEFAULT NULL,
+  `c5` text DEFAULT NULL,
+  `c6` text DEFAULT NULL,
+  `c7` text DEFAULT NULL,
+  `c8` text DEFAULT NULL,
+  `c9` text DEFAULT NULL,
+  `c10` text DEFAULT NULL,
+  `c11` text DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+select length(c1), length(c2), length(c3), length(c4), length(c5) from t2;
+length(c1)	length(c2)	length(c3)	length(c4)	length(c5)
+NULL	NULL	NULL	NULL	NULL
+20	21	10	20	20
+select length(c6), length(c7), length(c8), length(c9), length(c10),
+length(c11) from t2;
+length(c6)	length(c7)	length(c8)	length(c9)	length(c10)	length(c11)
+NULL	NULL	NULL	NULL	NULL	NULL
+20	12	16	703	28	38
+drop table t2;
+# A constant length does not make these functions NOT NULL either
+create table t2 as
+select repeat(a,200) c1, space(2000) c2, lpad(a,2000,'x') c3,
+rpad(a,2000,'x') c4
+from t1;
+Warnings:
+Warning	1301	Result of repeat() was larger than max_allowed_packet (1024) - truncated
+Warning	1301	Result of space() was larger than max_allowed_packet (1024) - truncated
+Warning	1301	Result of lpad() was larger than max_allowed_packet (1024) - truncated
+Warning	1301	Result of rpad() was larger than max_allowed_packet (1024) - truncated
+Warning	1301	Result of repeat() was larger than max_allowed_packet (1024) - truncated
+Warning	1301	Result of space() was larger than max_allowed_packet (1024) - truncated
+Warning	1301	Result of lpad() was larger than max_allowed_packet (1024) - truncated
+Warning	1301	Result of rpad() was larger than max_allowed_packet (1024) - truncated
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `c1` mediumtext DEFAULT NULL,
+  `c2` text DEFAULT NULL,
+  `c3` text DEFAULT NULL,
+  `c4` text DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+select c1 is null, c2 is null, c3 is null, c4 is null from t2;
+c1 is null	c2 is null	c3 is null	c4 is null
+1	1	1	1
+1	1	1	1
+drop table t2;
+# A too long row must not turn the next row into NULL
+select length(a), json_array(a,a) is null, json_object('k',a) is null from t1;
+length(a)	json_array(a,a) is null	json_object('k',a) is null
+800	1	0
+10	0	0
+Warnings:
+Warning	1301	Result of json_array() was larger than max_allowed_packet (1024) - truncated
+# A result which always fits stays NOT NULL
+create table t2 (b varchar(10) not null);
+create table t3 as
+select concat(b,b) c1, concat_ws(',',b,b) c2, replace(b,'y',b) c3,
+insert(b,1,0,b) c4, hex(b) c5, quote(b) c6, to_base64(b) c7,
+export_set(3,b,b) c8, repeat(b,2) c9, space(10) c10,
+lpad(b,20,'x') c11
+from t2;
+show create table t3;
+Table	Create Table
+t3	CREATE TABLE `t3` (
+  `c1` varchar(20) NOT NULL,
+  `c2` varchar(21) NOT NULL,
+  `c3` varchar(100) NOT NULL,
+  `c4` varchar(20) NOT NULL,
+  `c5` varchar(20) NOT NULL,
+  `c6` varchar(22) NOT NULL,
+  `c7` varchar(16) NOT NULL,
+  `c8` text NOT NULL,
+  `c9` varchar(20) NOT NULL,
+  `c10` varchar(10) NOT NULL,
+  `c11` varchar(20) NOT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+drop table t2, t3;
+# The same NULL can come from invalid input
+select length(a) from t1 order by sformat('{',a), a;
+length(a)
+800
+10
+Warnings:
+Warning	4183	SFORMAT error: invalid format string
+Warning	4183	SFORMAT error: invalid format string
+select length(a) from t1 order by json_merge_preserve(a,a), a;
+length(a)
+800
+10
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'json_merge_preserve' at position 1
+Warning	4038	Syntax error in JSON text in argument 1 to function 'json_merge_preserve' at position 1
+# Escaping can make JSON much longer than its argument
+create table t2 (c varchar(180) not null);
+insert into t2 values (repeat(char(1),180));
+select length(c) from t2 order by json_array(c);
+length(c)
+180
+select length(c) from t2 order by json_object('k',c);
+length(c)
+180
+drop table t2;
+# Invalid JSON gives NULL even if the arguments are short
+create table t2 (c varchar(10) not null);
+insert into t2 values ('x'), ('1');
+select c from t2 order by json_merge_preserve(c,c), c;
+c
+x
+1
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'json_merge_preserve' at position 1
+select c from t2 order by json_merge_patch(c,c), c;
+c
+x
+1
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'json_merge_patch' at position 1
+drop table t2;
+set sql_mode=ORACLE;
+select length(a) from t1 order by a || a;
+length(a)
+800
+10
+Warnings:
+Warning	1301	Result of concat() was larger than max_allowed_packet (1024) - truncated
+select length(a) from t1 order by replace(a,'\'',a);
+length(a)
+800
+10
+Warnings:
+Warning	1301	Result of replace() was larger than max_allowed_packet (1024) - truncated
+set sql_mode=default;
+drop table t1;
+disconnect con1;
+connection default;
+set global max_allowed_packet=@save_max_allowed_packet;
+#
+# MDEV-43010 Nullability follows max_allowed_packet of the session which
+# prepares or re-prepares the statement
+#
+set sql_mode='';
+create table t1 (a varchar(800) not null, b varchar(10) not null);
+insert into t1 values (repeat('x',800), 'x'), ('y', 'y');
+create table t3 (i int);
+create table log (len int);
+create trigger tr before insert on t3 for each row
+insert into log select length(a) from t1 order by concat(a,a), a;
+# Prepared with the default max_allowed_packet: the result fits
+prepare s from 'create or replace table t2 as
+  select concat(a,a) c1, concat(b,b) c2, json_array(b) c3 from t1';
+execute s;
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `c1` text NOT NULL,
+  `c2` varchar(20) NOT NULL,
+  `c3` varchar(26) NOT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+insert into t3 values (1);
+set global max_allowed_packet=1024;
+Warnings:
+Warning	1708	The value of 'max_allowed_packet' should be no less than the value of 'net_buffer_length'
+connect  con1,localhost,root,,;
+set sql_mode='';
+# Prepared and executed with a small max_allowed_packet
+prepare s from 'create or replace table t2 as
+  select concat(a,a) c1, concat(b,b) c2, json_array(b) c3 from t1';
+execute s;
+Warnings:
+Warning	1301	Result of concat() was larger than max_allowed_packet (1024) - truncated
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `c1` text DEFAULT NULL,
+  `c2` varchar(20) NOT NULL,
+  `c3` varchar(26) NOT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+# Re-prepared after a change of the table
+alter table t1 add column d int;
+execute s;
+Warnings:
+Warning	1301	Result of concat() was larger than max_allowed_packet (1024) - truncated
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `c1` text DEFAULT NULL,
+  `c2` varchar(20) NOT NULL,
+  `c3` varchar(26) NOT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+# The trigger, loaded by a session with a small max_allowed_packet
+delete from log;
+insert into t3 values (2);
+select * from log;
+len
+800
+1
+disconnect con1;
+connection default;
+set global max_allowed_packet=@save_max_allowed_packet;
+# Same statement, default max_allowed_packet again: the result fits
+create or replace table t2 as
+select concat(a,a) c1, concat(b,b) c2, json_array(b) c3 from t1;
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `c1` text NOT NULL,
+  `c2` varchar(20) NOT NULL,
+  `c3` varchar(26) NOT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+set sql_mode=default;
+drop table t1, t2, t3, log;
 # End of 10.11 tests
