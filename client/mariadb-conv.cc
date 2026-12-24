@@ -157,6 +157,11 @@ bool File_buffer::load_binary_file_by_name(const char *filename)
 
   size_t nbytes= my_read(fd, (uchar*) Ptr, (size_t)sbuf.st_size, MYF(0));
   my_close(fd, MYF(0));
+  if (nbytes == MY_FILE_ERROR)
+  {
+    fprintf(stderr, "Could not read '%s'\n", filename);
+    return true;
+  }
   length((uint32) nbytes);
 
   return false;
