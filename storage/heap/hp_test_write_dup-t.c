@@ -24,7 +24,10 @@
    table exactly as before, including multi-key rollback, NULL key
    parts and non-unique keys.  Last, an empty and an all-space value
    are one value under a PAD SPACE collation, whichever is stored, and
-   two values under a NO PAD collation.
+   two values under a NO PAD collation; two values of different byte
+   length that a NO PAD collation weighs alike are one value; and an
+   empty value given with a NULL data pointer compares safely under
+   such a collation.
 
    Record layout (same as hp_test_helpers.h, plus a nullable variant):
      byte 0:       null bitmap (1 byte, bit 2 = blob null)
@@ -114,6 +117,23 @@ static void init_colliding_nopad_charset(void)
   colliding_nopad_coll= *my_charset_latin1_nopad.coll;
   colliding_nopad_coll.hash_sort= colliding_hash_sort;
   colliding_nopad_cs.coll= &colliding_nopad_coll;
+}
+
+
+/*
+  Colliding copy of utf8mb4_general_nopad_ci: a NO PAD collation that
+  compares by weight, built on strings/strcoll.inl, whose compare
+  asserts that neither string pointer is NULL.
+*/
+static struct charset_info_st colliding_utf8_nopad_cs;
+static struct my_collation_handler_st colliding_utf8_nopad_coll;
+
+static void init_colliding_utf8_nopad_charset(void)
+{
+  colliding_utf8_nopad_cs= my_charset_utf8mb4_general_nopad_ci;
+  colliding_utf8_nopad_coll= *my_charset_utf8mb4_general_nopad_ci.coll;
+  colliding_utf8_nopad_coll.hash_sort= colliding_hash_sort;
+  colliding_utf8_nopad_cs.coll= &colliding_utf8_nopad_coll;
 }
 
 
@@ -977,14 +997,180 @@ static void test_no_pad_empty_vs_spaces(void)
 }
 
 
+/*
+  Test 12 (MDEV-43242): a NO PAD collation that compares by weight calls
+  two values of different byte length one value: 'a' (1 byte) and
+  a-umlaut (2 bytes, U+00E4) under utf8mb4_unicode_nopad_ci.  The
+  collation hashes both alike, so they share a bucket, and the duplicate
+  probe (hp_rec_key_cmp) and the key lookup (hp_key_cmp) must compare
+  them by the collation, not by their byte length.  Each value is stored
+  in turn and the other one is the input.
+*/
+
+static void test_no_pad_weight_equal_lengths_differ(void)
+{
+  HP_SHARE *share;
+  HP_INFO *info;
+  HP_KEYDEF keydef;
+  HA_KEYSEG keyseg;
+  uchar rec[REC_LENGTH];
+  uchar key[BLOB_KEY_LEN];
+  const uchar *a= (const uchar*) "a";
+  const uchar *a_umlaut= (const uchar*) "\xC3\xA4";
+  /* Looked up by name: that is what initializes the UCA weight tables */
+  CHARSET_INFO *cs= get_charset_by_name("utf8mb4_unicode_nopad_ci", MYF(0));
+
+  init_blob_keyseg(&keyseg, FALSE);
+  keyseg.charset= cs;
+  init_keydef(&keydef, &keyseg, BLOB_KEY_LEN, HA_NOSAME);
+
+  if (!cs || create_and_open("t_no_pad_weight", 1, &keydef, &share, &info))
+  {
+    ok(0, "setup failed: %d", my_errno);
+    skip(12, "setup failed");
+    return;
+  }
+  ok(1, "created table with unique NO PAD accent-insensitive blob hash key");
+
+  build_record(rec, 1, a, 1, FALSE);
+  ok(heap_write(info, rec) == 0, "insert (1, 'a')");
+  build_blob_key(key, a_umlaut, 2);
+  memset(rec, 0, sizeof(rec));
+  ok(heap_rkey(info, rec, 0, key, 1, HA_READ_KEY_EXACT) == 0,
+     "key a-umlaut finds stored 'a'");
+  ok(sint4korr(rec + INT_OFFSET) == 1, "found row 1 (got %d)",
+     (int) sint4korr(rec + INT_OFFSET));
+  build_record(rec, 2, a_umlaut, 2, FALSE);
+  ok(heap_write(info, rec) == HA_ERR_FOUND_DUPP_KEY,
+     "a-umlaut rejected as a duplicate of stored 'a'");
+  ok(share->records == 1, "records=1");
+
+  heap_clear(info);
+  ok(share->records == 0, "table emptied");
+
+  build_record(rec, 3, a_umlaut, 2, FALSE);
+  ok(heap_write(info, rec) == 0, "insert (3, a-umlaut)");
+  build_blob_key(key, a, 1);
+  memset(rec, 0, sizeof(rec));
+  ok(heap_rkey(info, rec, 0, key, 1, HA_READ_KEY_EXACT) == 0,
+     "key 'a' finds stored a-umlaut");
+  ok(sint4korr(rec + INT_OFFSET) == 3, "found row 3 (got %d)",
+     (int) sint4korr(rec + INT_OFFSET));
+  build_record(rec, 4, a, 1, FALSE);
+  ok(heap_write(info, rec) == HA_ERR_FOUND_DUPP_KEY,
+     "'a' rejected as a duplicate of stored a-umlaut");
+  ok(share->records == 1, "records=1");
+
+  ok(heap_check_heap(info, 0) == 0, "heap_check_heap OK");
+
+  heap_drop_table(info);
+  heap_close(info);
+}
+
+
+/*
+  Test 13 (MDEV-43242): an empty value given by the server has a NULL
+  data pointer.  Under a NO PAD collation that compares by weight, an
+  empty value and a non-empty value of the same hash reach the
+  collation's compare, which must be handed a valid pointer.  Covered:
+  the key lookup (hp_key_cmp), the duplicate probe against a stored row
+  (hp_rec_key_cmp), and the old-versus-new compare of heap_update(),
+  where both records come from the caller, with the empty value as the
+  new and as the old value.  The collation hashes every value alike, so
+  'a' and the empty value share a bucket.
+*/
+
+static void test_no_pad_weight_empty_null_pointer(void)
+{
+  HP_SHARE *share;
+  HP_INFO *info;
+  HP_KEYDEF keydef;
+  HA_KEYSEG keyseg;
+  uchar rec[REC_LENGTH];
+  uchar oldrec[REC_LENGTH];
+  uchar newrec[REC_LENGTH];
+  uchar key[BLOB_KEY_LEN];
+  const uchar *a= (const uchar*) "a";
+
+  init_blob_keyseg(&keyseg, FALSE);
+  keyseg.charset= &colliding_utf8_nopad_cs;
+  init_keydef(&keydef, &keyseg, BLOB_KEY_LEN, HA_NOSAME);
+
+  if (create_and_open("t_no_pad_null_empty", 1, &keydef, &share, &info))
+  {
+    ok(0, "setup failed: %d", my_errno);
+    skip(17, "setup failed");
+    return;
+  }
+  ok(1, "created table with unique NO PAD utf8mb4 blob hash key");
+
+  /* 'a' is stored, the empty value is the input */
+  build_record(rec, 1, a, 1, FALSE);
+  ok(heap_write(info, rec) == 0, "insert (1, 'a')");
+  build_blob_key(key, NULL, 0);
+  ok(heap_rkey(info, rec, 0, key, 1, HA_READ_KEY_EXACT) ==
+     HA_ERR_KEY_NOT_FOUND, "key '' with a NULL pointer does not find 'a'");
+  build_record(rec, 2, NULL, 0, FALSE);
+  ok(heap_write(info, rec) == 0,
+     "insert (2, '') with a NULL pointer beside stored 'a'");
+  ok(share->records == 2, "records=2");
+  build_blob_key(key, NULL, 0);
+  memset(rec, 0, sizeof(rec));
+  ok(heap_rkey(info, rec, 0, key, 1, HA_READ_KEY_EXACT) == 0,
+     "key '' with a NULL pointer finds its own row");
+  ok(sint4korr(rec + INT_OFFSET) == 2, "found row 2 (got %d)",
+     (int) sint4korr(rec + INT_OFFSET));
+
+  heap_clear(info);
+
+  /* heap_update() from '' to 'a' and back, '' given with a NULL pointer */
+  build_record(rec, 3, NULL, 0, FALSE);
+  ok(heap_write(info, rec) == 0, "insert (3, '') with a NULL pointer");
+  build_blob_key(key, NULL, 0);
+  ok(heap_rkey(info, rec, 0, key, 1, HA_READ_KEY_EXACT) == 0,
+     "positioned row 3 via key ''");
+  build_record(oldrec, 3, NULL, 0, FALSE);
+  build_record(newrec, 3, a, 1, FALSE);
+  ok(heap_update(info, oldrec, newrec) == 0,
+     "updated row 3 from '' (NULL pointer) to 'a'");
+  build_blob_key(key, a, 1);
+  memset(rec, 0, sizeof(rec));
+  ok(heap_rkey(info, rec, 0, key, 1, HA_READ_KEY_EXACT) == 0,
+     "key 'a' finds the updated row");
+  ok(sint4korr(rec + INT_OFFSET) == 3, "found row 3 (got %d)",
+     (int) sint4korr(rec + INT_OFFSET));
+
+  build_blob_key(key, a, 1);
+  ok(heap_rkey(info, rec, 0, key, 1, HA_READ_KEY_EXACT) == 0,
+     "positioned row 3 via key 'a'");
+  build_record(oldrec, 3, a, 1, FALSE);
+  build_record(newrec, 3, NULL, 0, FALSE);
+  ok(heap_update(info, oldrec, newrec) == 0,
+     "updated row 3 from 'a' to '' (NULL pointer)");
+  build_blob_key(key, NULL, 0);
+  memset(rec, 0, sizeof(rec));
+  ok(heap_rkey(info, rec, 0, key, 1, HA_READ_KEY_EXACT) == 0,
+     "key '' with a NULL pointer finds the updated row");
+  ok(sint4korr(rec + INT_OFFSET) == 3, "found row 3 (got %d)",
+     (int) sint4korr(rec + INT_OFFSET));
+  ok(share->records == 1, "records=1");
+
+  ok(heap_check_heap(info, 0) == 0, "heap_check_heap OK");
+
+  heap_drop_table(info);
+  heap_close(info);
+}
+
+
 int main(int argc __attribute__((unused)),
          char **argv __attribute__((unused)))
 {
   MY_INIT("hp_test_write_dup");
-  plan(131);
+  plan(162);
 
   init_counting_charset();
   init_colliding_nopad_charset();
+  init_colliding_utf8_nopad_charset();
 
   diag("Test 1: hashing cost of unique inserts and rejected duplicates");
   test_dup_insert_hash_cost();
@@ -1018,6 +1204,12 @@ int main(int argc __attribute__((unused)),
 
   diag("Test 11: NO PAD empty and all-space values are two values");
   test_no_pad_empty_vs_spaces();
+
+  diag("Test 12: MDEV-43242 NO PAD values of different length can be equal");
+  test_no_pad_weight_equal_lengths_differ();
+
+  diag("Test 13: MDEV-43242 NO PAD compare of an empty value given as NULL");
+  test_no_pad_weight_empty_null_pointer();
 
   my_end(0);
   return exit_status();
