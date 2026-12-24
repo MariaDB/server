@@ -1,0 +1,28 @@
+#
+# MDEV-43168 aria_read_log crashes when closing a table fails while
+# applying DROP TABLE or RENAME TABLE
+#
+CREATE TABLE t1 (a INT) ENGINE=Aria TRANSACTIONAL=1;
+CREATE TABLE t2 (a INT) ENGINE=Aria TRANSACTIONAL=1;
+# restart
+SET GLOBAL aria_log_purge_type= external;
+RENAME TABLE t1 TO t3;
+DROP TABLE t2;
+# redo_rename_table, the first maria_close() fails
+exit status: 1, tables: t1.MAD t1.MAI t2.MAD t2.MAI
+Table './test/t1' to be renamed to './test/t3'; old-name table
+Got error 5 when executing record redo_rename_table
+aria_read_log: FAILED
+# redo_drop_table, the first maria_close() fails
+exit status: 1, tables: t1.MAD t1.MAI t2.MAD t2.MAI
+Table './test/t2'
+Got error 5 when executing record redo_drop_table
+aria_read_log: FAILED
+# redo_rename_table
+exit status: 0, tables: t3.MAD t3.MAI
+Table './test/t1' to be renamed to './test/t3'; old-name table is ok for renaming; new-name table can't be opened, probably does not exist, renaming './test/t1'
+Table './test/t2', dropping './test/t2'
+aria_read_log: SUCCESS
+# restart
+DROP TABLE t3;
+# End of 10.11 tests
