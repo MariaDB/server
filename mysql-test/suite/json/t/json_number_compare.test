@@ -1,0 +1,175 @@
+--echo #
+--echo # MDEV-42978 JSON numbers are equal when their values are equal
+--echo #
+
+--echo # 2^53 = 9007199254740992
+--echo # 2^63 = 9223372036854775808
+--echo # 2^64 = 18446744073709551616
+
+--echo # No tolerance: different numbers are not equal
+SELECT JSON_CONTAINS('[2e-30]', '1e-30') AS r1,
+       JSON_CONTAINS('[1.00000000000001]', '1') AS r2,
+       JSON_OVERLAPS('[1.00000000000001]', '[1]') AS r3,
+       1.00000000000001 MEMBER OF ('[1]') AS r4;
+
+--echo # Different spellings of the same value are equal
+SELECT JSON_CONTAINS('[1]', '1.0') AS r1,
+       JSON_CONTAINS('[1]', '1e0') AS r2,
+       JSON_CONTAINS('[100]', '1E2') AS r3,
+       JSON_CONTAINS('[1.5]', '15e-1') AS r4,
+       JSON_CONTAINS('[0.0015]', '15e-4') AS r5,
+       JSON_CONTAINS('[150]', '1.50e+2') AS r6,
+       JSON_CONTAINS('[[1, 2]]', '[[1.0, 2e0]]') AS r7;
+
+--echo # -0 and 0 are equal
+SELECT JSON_CONTAINS('[-0]', '0') AS r1,
+       JSON_CONTAINS('[-0.0]', '0') AS r2,
+       JSON_CONTAINS('[0]', '-0e0') AS r3,
+       JSON_OVERLAPS('[-0.0]', '[0.0]') AS r4,
+       JSON_CONTAINS('[0e99999999999999999999]', '0') AS r5;
+
+--echo # Integers are compared exactly, whatever their size
+SELECT JSON_CONTAINS('[9007199254740993]', '9007199254740992') AS r1,
+       JSON_CONTAINS('[18446744073709551615]', '18446744073709551615') AS r2,
+       JSON_CONTAINS('[-9223372036854775808]', '-9223372036854775808') AS r3,
+       JSON_CONTAINS('[912345007199254740993]', '912345007199254740992') AS r4,
+       JSON_CONTAINS('[912345007199254740993]', '912345007199254740993') AS r5;
+
+--echo # An integer and a number with '.' or an exponent are equal when
+--echo # their values are equal
+SELECT JSON_CONTAINS('[9007199254740993]', '9007199254740992.0') AS r1,
+       JSON_CONTAINS('[9223372036854775808]', '9223372036854775808.0') AS r2,
+       JSON_CONTAINS('[9223372036854775808.0]', '9223372036854775808') AS r3,
+       JSON_CONTAINS('[1152921504606847000]', '1152921504606846976.0') AS r4,
+       JSON_CONTAINS('[1152921504606846976]', '1152921504606846976.0') AS r5,
+       JSON_CONTAINS('[18446744073709551616]', '18446744073709551615') AS r6,
+       JSON_CONTAINS('[-9223372036854775809]', '-9223372036854775808') AS r7,
+       JSON_CONTAINS('[[9223372036854775808]]', '[[9223372036854775808.0]]') AS r8;
+
+--echo # Numbers that round to the same double are not equal
+SELECT JSON_CONTAINS('[0.1]', '0.10000000000000001') AS r1,
+       JSON_CONTAINS('[1e-400]', '2e-400') AS r2,
+       JSON_CONTAINS('[1e-400]', '0') AS r3,
+       JSON_CONTAINS('[-1e-400]', '0') AS r4,
+       JSON_CONTAINS('[1e-400]', '10e-401') AS r5;
+
+--echo # Numbers too big for a double
+SELECT JSON_CONTAINS('[1e400]', '1e400') AS r1,
+       JSON_CONTAINS('[1.7976931348623157e308]', '1e400') AS r2,
+       JSON_OVERLAPS('[-1e400]', '[-1e400]') AS r3,
+       JSON_CONTAINS('[1e1000000000000000000]', '1e1000000000000000000') AS r4,
+       JSON_CONTAINS('[1e-1000000000000000000]', '1e-1000000000000000000') AS r5;
+
+--echo # SQL values in MEMBER OF are converted to JSON text first (the text
+--echo # JSON_QUOTE() returns): integers and DECIMAL keep their digits,
+--echo # DOUBLE and FLOAT become the shortest decimal for their double value
+SELECT 1.50 MEMBER OF ('[1.5]') AS r1,
+       912345007199254740993 MEMBER OF ('[912345007199254740993]') AS r2,
+       9223372036854775808 MEMBER OF ('[9223372036854775808.0]') AS r3,
+       0.1e0 MEMBER OF ('[0.1]') AS r4,
+       0.1e0 MEMBER OF ('[0.10000000000000001]') AS r5;
+
+--echo # MDEV-43505 A FLOAT is printed as SELECT and JSON_ARRAY() print it
+--echo # (6 significant digits, or its fixed number of decimals), not as
+--echo # the double it converts to
+create table t2 (f float, f2 float(5,2));
+insert into t2 values (1.1, 1.1), (2.5, 2.5), (0.1, 0.1), (16777217, 0);
+SELECT f, JSON_QUOTE(f), JSON_ARRAY(f), f MEMBER OF (JSON_ARRAY(f)) AS fm,
+       f MEMBER OF ('[1.1,2.5,0.1]') AS fm2,
+       f MEMBER OF ('[0.10000000149011612]') AS f_long,
+       JSON_QUOTE(f2), f2 MEMBER OF ('[1.1,2.5,0.1,0]') AS f2m
+FROM t2 ORDER BY f;
+drop table t2;
+
+--echo # The shortest decimal for a double is not always the number written:
+--echo # results of arithmetic, literals with more digits than a double
+--echo # holds, and integers above 2^53 stored in a DOUBLE
+create table t2 (d double);
+insert into t2 values (0.1);
+SELECT JSON_QUOTE(d) AS d_text,
+       d MEMBER OF ('[0.1]') AS d_01
+FROM t2;
+drop table t2;
+SELECT JSON_QUOTE(0.1e0 + 0.2e0) AS txt,
+       (0.1e0 + 0.2e0) MEMBER OF ('[0.3]') AS r;
+SELECT JSON_QUOTE(0.10000000000000001e0) AS txt,
+       0.10000000000000001e0 MEMBER OF ('[0.10000000000000001]') AS r1,
+       0.10000000000000001e0 MEMBER OF (JSON_ARRAY(0.10000000000000001e0)) AS r2,
+       JSON_CONTAINS('[0.10000000000000001]', '0.10000000000000001e0') AS r3;
+SELECT JSON_QUOTE(CAST(1152921504606846976 AS DOUBLE)) AS txt,
+       CAST(1152921504606846976 AS DOUBLE) MEMBER OF ('[1152921504606846976]') AS r1,
+       CAST(1152921504606846976 AS DOUBLE) MEMBER OF ('[1152921504606847000]') AS r2,
+       1152921504606846976 MEMBER OF ('[1152921504606846976]') AS r3,
+       1152921504606846976 MEMBER OF ('[1152921504606847000]') AS r4;
+
+--echo # MDEV-43507 MEMBER OF compares numbers as doubles with a 1e-12
+--echo # tolerance
+SELECT 1 MEMBER OF ('[1.0000000000001]') AS r1,
+       0.0000000000001 MEMBER OF ('[0.0000000000009]') AS r2,
+       9007199254740993 MEMBER OF ('[9007199254740992]') AS r3;
+
+--echo # Exponents too big for a 64-bit integer are compared exactly, and
+--echo # JSON_EQUALS() and JSON_NORMALIZE() use the same rule
+SELECT JSON_CONTAINS('[1e100000000000000000000]', '0.1e100000000000000000001') AS r1,
+       JSON_CONTAINS('[1e99999999999999999999]', '1e99999999999999999998') AS r2,
+       JSON_EQUALS('[1e100000000000000000000]', '[0.1e100000000000000000001]') AS r3,
+       JSON_EQUALS('[1e99999999999999999999]', '[1e99999999999999999998]') AS r4;
+SELECT JSON_NORMALIZE('[10e9223372036854775807, 0.1e100000000000000000001]') AS n;
+
+--echo # The JSON array index gives the same results as a full scan
+create table t1 (
+  pk int primary key,
+  js json,
+  index i1(cast(js as unsigned array))
+);
+insert into t1 values
+  (1, '[-0.0]'),
+  (2, '[0]'),
+  (3, '[-0]'),
+  (4, '[1e-13]'),
+  (5, '[9223372036854775808]'),
+  (6, '[9223372036854775808.0]'),
+  (7, '[1]'),
+  (8, '[1.0]'),
+  (9, '[0.1]'),
+  (10, '[0.10000000000000001]'),
+  (11, '[1e-400]'),
+  (12, '[1e-401]');
+
+let $cond= 0 MEMBER OF (js);
+--sorted_result
+eval select pk from t1 force index(i1) where $cond;
+--sorted_result
+eval select pk from t1 ignore index(i1) where $cond;
+
+let $cond= json_contains(js, '-0.0');
+--sorted_result
+eval select pk from t1 force index(i1) where $cond;
+--sorted_result
+eval select pk from t1 ignore index(i1) where $cond;
+
+let $cond= json_contains(js, '9223372036854775808');
+--sorted_result
+eval select pk from t1 force index(i1) where $cond;
+--sorted_result
+eval select pk from t1 ignore index(i1) where $cond;
+
+let $cond= json_contains(js, '0.1');
+--sorted_result
+eval select pk from t1 force index(i1) where $cond;
+--sorted_result
+eval select pk from t1 ignore index(i1) where $cond;
+
+let $cond= json_contains(js, '1e-400');
+--sorted_result
+eval select pk from t1 force index(i1) where $cond;
+--sorted_result
+eval select pk from t1 ignore index(i1) where $cond;
+
+let $cond= json_overlaps(js, '[1e-13, 1]');
+--sorted_result
+eval select pk from t1 force index(i1) where $cond;
+--sorted_result
+eval select pk from t1 ignore index(i1) where $cond;
+
+drop table t1;

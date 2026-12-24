@@ -2434,3 +2434,155 @@ void initJsonArray(MEM_ROOT *mem_root, MEM_ROOT_DYNAMIC_ARRAY *mem_root_array, s
                               JSON_DEPTH_LIMIT, 0, MYF(myflag));
   return;
 }
+
+
+void json_number_parse(json_number_t *n, const char *s, size_t len)
+{
+  const char *end= s + len, *p= s, *int_start;
+  size_t seen= 0;               /* digits from the first significant one */
+
+  n->neg= p < end && *p == '-';
+  if (n->neg)
+    p++;
+  n->first= NULL;
+  n->n_digits= 0;
+  n->adj= 0;
+
+  /* Integer part */
+  for (int_start= p; p < end && *p >= '0' && *p <= '9'; p++)
+  {
+    if (n->first)
+      seen++;
+    if (*p != '0')
+    {
+      if (!n->first)
+      {
+        n->first= p;
+        /* First significant (non-zero) digit */
+        seen= 1;
+      }
+      /* Trailing zeros are discarded: eg 37000 -> n_digits=2 */
+      n->n_digits= seen;
+    }
+  }
+  /* Number of digits after the first significant one up to the '.' */
+  if (n->first)
+    n->adj= (longlong) ((size_t) (p - int_start) -
+                        (size_t) (n->first - int_start)) - 1;
+
+  /* Fraction */
+  if (p < end && *p == '.')
+  {
+    size_t pos;
+    p++;
+    for (pos= 1; p < end && *p >= '0' && *p <= '9'; p++, pos++)
+    {
+      if (n->first)
+        seen++;
+      if (*p != '0')
+      {
+        /* All preceding digits are zero */
+        if (!n->first)
+        {
+          n->first= p;
+          seen= 1;
+          n->adj= -(longlong) pos;
+        }
+        n->n_digits= seen;
+      }
+    }
+  }
+
+  n->zero= !n->first;
+  if (n->zero)
+    return;
+
+  /* Exponent */
+  n->exp_neg= 0;
+  n->exp_str= p;
+  n->exp_len= 0;
+  if (p < end && (*p == 'e' || *p == 'E'))
+  {
+    p++;
+    if (p < end && (*p == '-' || *p == '+'))
+      n->exp_neg= *p++ == '-';
+    while (p < end && *p == '0')
+      p++;
+    n->exp_str= p;
+    n->exp_len= (size_t) (end - p);
+  }
+
+  if (n->exp_len <= JSON_NUMBER_SMALL_EXP)
+  {
+    longlong e= 0;
+    for (; p < end; p++)
+      e= e * 10 + (*p - '0');
+    /* |e| < 10^18 and |adj| < len: no overflow */
+    n->exp= (n->exp_neg ? -e : e) + n->adj;
+  }
+}
+
+
+/*
+  Write the decimal digits of x + u to out (at least len + 1 bytes),
+  without leading zeros, where x is len digits without leading zeros and
+  |u| < x. Returns the number of digits.
+*/
+static size_t json_number_add_small(const char *x, size_t len, longlong u,
+                                    char *out)
+{
+  ulonglong m= u < 0 ? (ulonglong) -(u + 1) + 1 : (ulonglong) u;
+  int sub= u < 0, carry= 0;
+  char *o= out + len + 1, *p= out;
+  size_t i= len, n= len + 1;
+
+  while (i > 0)
+  {
+    int d= x[--i] - '0', md= (int) (m % 10);
+    m/= 10;
+    if (sub)
+    {
+      d-= md + carry;
+      carry= d < 0;
+      if (carry)
+        d+= 10;
+    }
+    else
+    {
+      d+= md + carry;
+      carry= d >= 10;
+      if (carry)
+        d-= 10;
+    }
+    *--o= (char) ('0' + d);
+  }
+  /* |u| < x, so a subtraction does not borrow past the first digit */
+  *--o= (char) ('0' + (sub ? 0 : carry));
+  while (n > 1 && *p == '0')
+  {
+    p++;
+    n--;
+  }
+  memmove(out, p, n);
+  return n;
+}
+
+
+size_t json_number_write_exp(const json_number_t *n, char *buf)
+{
+  char *p= buf;
+
+  if (n->exp_len <= JSON_NUMBER_SMALL_EXP)
+    return (size_t) (longlong10_to_str(n->exp, buf, -10) - buf);
+
+  /*
+    E = +-X + adj, where X >= 10^18 is the written exponent and |adj| is
+    less than the token length: the sign is the sign of the exponent and
+    the magnitude is X + adj or X - adj.
+  */
+  if (n->exp_neg)
+    *p++= '-';
+  return (size_t) (p - buf) +
+         json_number_add_small(n->exp_str, n->exp_len,
+                               n->exp_neg ? -n->adj : n->adj, p);
+}
