@@ -432,6 +432,7 @@ public:
   size_t byte_len= 0;
   Atomic_relaxed<double> ef_power{0.6}; // for the bloom filter size heuristic
   Atomic_relaxed<float>  diameter{0};   // for the generosity heuristic
+  Atomic_relaxed<size_t> graph_size{0}; // a search cannot visit more nodes
   FVectorNode *start= 0;
   const uint tref_len;
   const uint gref_len;
@@ -443,6 +444,24 @@ public:
       gref_len(t->hlindex->file->ref_length),
       M(static_cast<uint>(t->s->key_info[t->s->keys].option_struct->M)),
       metric(t->s->key_info[t->s->keys].option_struct->metric)
+  {
+    init();
+  }
+
+  /*
+    An empty cache of the same graph that starts from what the searches of
+    `prev` learned about it: ef_power and diameter describe the graph, not
+    the cache.
+  */
+  MHNSW_Share(MHNSW_Share &prev)
+    : version(prev.version), ef_power(prev.ef_power),
+      diameter(prev.diameter), tref_len(prev.tref_len),
+      gref_len(prev.gref_len), M(prev.M), metric(prev.metric)
+  {
+    init();
+  }
+
+  void init()
   {
     mysql_rwlock_init(PSI_INSTRUMENT_ME, &commit_lock);
     mysql_mutex_init(PSI_INSTRUMENT_ME, &cache_lock, MY_MUTEX_INIT_FAST);
@@ -488,12 +507,23 @@ public:
   static int acquire(MHNSW_Share **ctx, TABLE *table, bool for_update);
   static MHNSW_Share *get_from_share(TABLE_SHARE *share, TABLE *table);
 
+  /*
+    Drop the cached graph. The share that replaces this one keeps what the
+    searches learned about the graph: a graph larger than
+    mhnsw_max_cache_size resets its cache after nearly every query, and
+    with the defaults each of those searches sized its visited set for far
+    fewer nodes than it visits and stopped early (diameter 0), missing rows,
+    even a row equal to the query.
+  */
   virtual void reset(TABLE_SHARE *share)
   {
     share->lock_share();
     if (static_cast<MHNSW_Share*>(share->hlindex->hlindex_data) == this)
     {
-      share->hlindex->hlindex_data= nullptr;
+      MHNSW_Share *next= new (&share->hlindex->mem_root) MHNSW_Share(*this);
+      if (next)
+        next->refcnt++;
+      share->hlindex->hlindex_data= next;
       --refcnt;
     }
     share->unlock_share();
@@ -757,8 +787,6 @@ MHNSW_Share *MHNSW_Share::get_from_share(TABLE_SHARE *share, TABLE *table)
   }
   if (ctx)
     ctx->refcnt++;
-  if (table) // hijack TABLE::used_stat_records
-    table->hlindex->used_stat_records= ctx->node_cache.size();
   share->unlock_share();
   return ctx;
 }
@@ -787,6 +815,10 @@ int MHNSW_Share::acquire(MHNSW_Share **ctx, TABLE *table, bool for_update)
 
   graph->file->position(graph->record[0]);
   (*ctx)->set_lengths(FVector::data_to_value_size(graph->field[FIELD_VEC]->value_length()));
+
+  if (int err= graph->file->info(HA_STATUS_VARIABLE))
+    return err;
+  (*ctx)->graph_size= graph->file->stats.records;
 
   auto node= (*ctx)->get_node(graph->file->ref);
   if ((err= node->load_from_record(graph)))
@@ -1157,7 +1189,7 @@ static int search_layer(MHNSW_Share *ctx, TABLE *graph, const FVector *target,
   // WARNING! heuristic here
   const double est_heuristic= 8 * std::sqrt(ctx->max_neighbors(layer));
   double est_size= est_heuristic * std::pow(ef, ctx->ef_power);
-  set_if_smaller(est_size, graph->used_stat_records/1.3);
+  set_if_smaller(est_size, ctx->graph_size/1.3);
   VisitedSet visited(root, target, static_cast<uint>(est_size));
 
   candidates.init(max_ef, false, Visited::cmp);
@@ -1276,7 +1308,10 @@ int mhnsw_insert(TABLE *table, KEY *keyinfo)
     FVectorNode *target= new (ctx->alloc_node())
                    FVectorNode(ctx, table->file->ref, 0, res->ptr());
     if (!((err= target->save(graph))))
+    {
       ctx->start= target;
+      ctx->graph_size= 1;
+    }
     return err;
   }
 
@@ -1326,6 +1361,7 @@ int mhnsw_insert(TABLE *table, KEY *keyinfo)
 
   if (int err= target->save(graph))
     return err;
+  ctx->graph_size+= 1;
 
   if (target_layer > max_layer)
     ctx->start= target;
