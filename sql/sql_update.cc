@@ -3171,6 +3171,50 @@ err:
 
 
 /**
+  @brief Destroy the update result while its target tables are still open
+
+  The multi_update destructor clears TABLE::no_keyread on the target tables.
+*/
+
+void Sql_cmd_update::delete_result()
+{
+  delete result;
+  result= nullptr;
+}
+
+
+/**
+  @brief Prepare the UPDATE and release its result on failure
+
+  @param thd  Thread context of the statement
+  @returns false on success, true on error
+*/
+
+bool Sql_cmd_update::prepare(THD *thd)
+{
+  if (!Sql_cmd_dml::prepare(thd))
+    return false;
+  delete_result();
+  return true;
+}
+
+
+/**
+  @brief Release any remaining update result before clearing the prepared state
+
+  This also handles statements that finish without reaching execute_inner().
+
+  @param thd  Thread context of the statement
+*/
+
+void Sql_cmd_update::unprepare(THD *thd)
+{
+  delete_result();
+  Sql_cmd_dml::unprepare(thd);
+}
+
+
+/**
   @brief Perform optimization and execution actions needed for updates
 
   @param thd  global context the processed statement
@@ -3215,7 +3259,7 @@ bool Sql_cmd_update::execute_inner(THD *thd)
     }
 
     res= false;
-    delete result;
+    delete_result();
   }
 
   status_var_add(thd->status_var.rows_sent, thd->get_sent_row_count());

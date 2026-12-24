@@ -73,6 +73,10 @@ public:
      changed= this->updated;
   }
 
+  bool prepare(THD *thd) override;
+
+  void unprepare(THD *thd) override;
+
 protected:
   /**
     @brief Perform precheck of table privileges for update statements
@@ -95,6 +99,8 @@ private:
     @brief Special handling of single-table updates after prepare phase
   */
   bool update_single_table(THD *thd);
+
+  void delete_result();
 
   /* Original value of the 'multitable' flag set by constructor */
   const bool orig_multitable;
