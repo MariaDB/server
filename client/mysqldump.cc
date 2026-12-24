@@ -5158,8 +5158,8 @@ static int dump_all_stats()
   opt_replace_into|= !opt_ignore;
   prev_no_create_info= opt_no_create_info;
   opt_no_create_info= 1; /* don't overwrite recreate tables */
-  /* EITS added in 10.0.1 */
-  if (mysql_get_server_version(mysql) >= 100001)
+  /* EITS is a MariaDB feature, added in 10.0.1 */
+  if (mariadb_connection(mysql) && mysql_get_server_version(mysql) >= 100001)
   {
     dump_table("column_stats", "mysql", NULL, 0);
     dump_table("index_stats", "mysql", NULL, 0);
@@ -6390,14 +6390,20 @@ static int do_stop_slave_sql(MYSQL *mysql_con)
       /* if SLAVE SQL is not running, we don't stop it */
       if (strcmp(row[11 + multi_source], "No"))
       {
-        char query[160];
+        int query_error;
         if (multi_source)
+        {
+          char query[160];
           snprintf(query, sizeof(query), "STOP SLAVE '%.80s' SQL_THREAD",
                    row[0]);
+          query_error= mysql_query_with_error_report(mysql_con, 0, query);
+        }
         else
-          strmov(query, "STOP SLAVE SQL_THREAD");
+          query_error= mysql_query_with_retry(mysql_con, 0,
+                                              "STOP REPLICA SQL_THREAD",
+                                              "STOP SLAVE SQL_THREAD");
 
-        if (mysql_query_with_error_report(mysql_con, 0, query))
+        if (query_error)
         {
           return 1;
         }
@@ -6555,13 +6561,20 @@ static int do_start_slave_sql(MYSQL *mysql_con)
       */
       if (strcmp(row[11 + multi_source], "No"))
       {
-        char query[160];
+        int query_error;
         if (multi_source)
-          snprintf(query, sizeof(query), "START SLAVE '%.80s' SQL_THREAD", row[0]);
+        {
+          char query[160];
+          snprintf(query, sizeof(query), "START SLAVE '%.80s' SQL_THREAD",
+                   row[0]);
+          query_error= mysql_query_with_error_report(mysql_con, 0, query);
+        }
         else
-          strmov(query, "START SLAVE SQL_THREAD");
+          query_error= mysql_query_with_retry(mysql_con, 0,
+                                              "START REPLICA SQL_THREAD",
+                                              "START SLAVE SQL_THREAD");
 
-        if (mysql_query_with_error_report(mysql_con, 0, query))
+        if (query_error)
         {
           fprintf(stderr, "%s: Error: Unable to start slave '%s'\n",
                   my_progname_short, multi_source ? row[0] : "");
@@ -7311,8 +7324,11 @@ int main(int argc, char **argv)
   else if (opt_parallel)
     init_connection_pool(opt_parallel);
 
-  /* Check if the server support multi source */
-  if (mysql_get_server_version(mysql) >= 100000)
+  /*
+    Check if the server support multi source. Only MariaDB does, and
+    MySQL version numbers can be higher than 10.0.
+  */
+  if (mariadb_connection(mysql) && mysql_get_server_version(mysql) >= 100000)
   {
     multi_source= 2;
     have_mariadb_gtid= 1;
