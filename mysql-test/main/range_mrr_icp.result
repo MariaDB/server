@@ -3799,6 +3799,39 @@ id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 1	SIMPLE	t1	ref_or_null	k32	k32	160	const,const,const,const,const,const,const,const,const,const,const,const,const,const,const,const,const,const,const,const,const,const,const,const,const,const,const,const,const,const,const,test.t2.x	798	Using where; Using index
 DROP TABLE t1, t2;
 #
+# MDEV-43008: NOT BETWEEN builds a range for one bound only, loses rows
+#
+CREATE TABLE t1 (c1 DOUBLE PRIMARY KEY, c2 INT);
+INSERT INTO t1 VALUES (10,5),(-10,-5);
+SELECT * FROM t1 WHERE '0' NOT BETWEEN c2 AND c1;
+c1	c2
+10	5
+-10	-5
+SELECT * FROM t1 WHERE '0' NOT BETWEEN c1 AND c2;
+c1	c2
+10	5
+-10	-5
+EXPLAIN SELECT * FROM t1 WHERE '0' NOT BETWEEN c2 AND c1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ALL	PRIMARY	NULL	NULL	NULL	2	Using where
+DROP TABLE t1;
+# MDEV-37570: same, with DECIMAL and BIGINT bounds
+CREATE TABLE t1 (c1 DECIMAL PRIMARY KEY, c2 BIGINT);
+INSERT INTO t1 VALUES (10,5),(-10,-5);
+SELECT * FROM t1 WHERE -1 NOT BETWEEN c1 AND c2;
+c1	c2
+10	5
+-10	-5
+UPDATE t1 SET c2=c2+1 WHERE -1 NOT BETWEEN c1 AND c2;
+SELECT * FROM t1;
+c1	c2
+10	6
+-10	-4
+DELETE FROM t1 WHERE -1 NOT BETWEEN c1 AND c2;
+SELECT * FROM t1;
+c1	c2
+DROP TABLE t1;
+#
 # End of 10.11 tests
 #
 set global innodb_stats_persistent= @innodb_stats_persistent_save;
