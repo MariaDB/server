@@ -4387,6 +4387,7 @@ void Item_func_binary::print(String *str, enum_query_type query_type)
 
 
 #include <my_dir.h>				// For my_stat
+#include <mysys_err.h>
 
 String *Item_load_file::val_str(String *str)
 {
@@ -4396,29 +4397,44 @@ String *Item_load_file::val_str(String *str)
   MY_STAT stat_info;
   char path[FN_REFLEN];
   ulonglong file_size;
+  size_t read_length= 0;
   DBUG_ENTER("load_file");
 
-  if (!(file_name= args[0]->val_str(str))
+  null_value= 1;
+  if (!(file_name= args[0]->val_str(str)))
+    DBUG_RETURN(0);
+
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
-      || !(current_thd->security_ctx->master_access & FILE_ACL)
+  if (!(current_thd->security_ctx->master_access & FILE_ACL))
+  {
+    my_error(ER_SPECIFIC_ACCESS_DENIED_ERROR, MYF(0), "FILE");
+    DBUG_RETURN(0);
+  }
 #endif
-      )
-    goto err;
 
   (void) fn_format(path, file_name->c_ptr_safe(), mysql_real_data_home, "",
                    MY_RETURN_REAL_PATH | MY_UNPACK_FILENAME);
 
   /* Read only allowed from within dir specified by secure_file_priv */
   if (!is_secure_file_path(path))
-    goto err;
-
-  if (!mysql_file_stat(key_file_loadfile, path, &stat_info, MYF(0)))
-    goto err;
-
-  if (!(stat_info.st_mode & S_IROTH))
   {
-    /* my_error(ER_TEXTFILE_NOT_READABLE, MYF(0), file_name->c_ptr()); */
-    goto err;
+    my_error(ER_OPTION_PREVENTS_STATEMENT, MYF(0), "--secure-file-priv");
+    DBUG_RETURN(0);
+  }
+
+  if ((file= mysql_file_open(key_file_loadfile, path, O_RDONLY,
+                             MYF(MY_NOSYMLINKS))) < 0)
+  {
+    my_error(EE_FILENOTFOUND, MYF(ME_WARNING),
+             file_name->c_ptr_safe(), my_errno);
+    DBUG_RETURN(0);
+  }
+  SCOPE_EXIT([file]() { mysql_file_close(file, MYF(0)); });
+
+  if (mysql_file_fstat(file, &stat_info, MYF(0)))
+  {
+    my_error(EE_STAT, MYF(ME_WARNING), file_name->c_ptr_safe(), my_errno);
+    DBUG_RETURN(0);
   }
   file_size= stat_info.st_size;
 
@@ -4430,28 +4446,25 @@ String *Item_load_file::val_str(String *str)
                           ER_WARN_ALLOWED_PACKET_OVERFLOWED,
                           ER_THD(thd, ER_WARN_ALLOWED_PACKET_OVERFLOWED),
                           func_name(), thd->variables.max_allowed_packet);
-      goto err;
+      DBUG_RETURN(0);
     }
   }
   if (tmp_value.alloc((ulong)file_size))
-    goto err;
-  if ((file= mysql_file_open(key_file_loadfile,
-                             path, O_RDONLY, MYF(MY_NOSYMLINKS))) < 0)
-    goto err;
-  if (mysql_file_read(file, (uchar*) tmp_value.ptr(), (size_t)stat_info.st_size,
-                      MYF(MY_NABP)))
+    DBUG_RETURN(0);
+  if (file_size)
   {
-    mysql_file_close(file, MYF(0));
-    goto err;
+    read_length= mysql_file_read(file, (uchar*) tmp_value.ptr(),
+                                 (size_t) file_size, MYF(0));
+    if (read_length == 0 || read_length == MY_FILE_ERROR)
+    {
+      my_error(EE_READ, MYF(ME_WARNING),
+               file_name->c_ptr_safe(), my_errno);
+      DBUG_RETURN(0);
+    }
   }
-  tmp_value.length((uint32)stat_info.st_size);
-  mysql_file_close(file, MYF(0));
-  null_value = 0;
+  tmp_value.length((uint32) read_length);
+  null_value= 0;
   DBUG_RETURN(&tmp_value);
-
-err:
-  null_value = 1;
-  DBUG_RETURN(0);
 }
 
 

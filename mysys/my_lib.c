@@ -335,16 +335,23 @@ error:
 ****************************************************************************/ 
 
 
-int my_fstat(File Filedes, MY_STAT *stat_area,
-             myf MyFlags __attribute__((unused)))
+int my_fstat(File Filedes, MY_STAT *stat_area, myf MyFlags)
 {
+  int res;
   DBUG_ENTER("my_fstat");
   DBUG_PRINT("my",("fd: %d  MyFlags: %lu", Filedes, MyFlags));
 #ifdef _WIN32
-  DBUG_RETURN(my_win_fstat(Filedes, stat_area));
+  res= my_win_fstat(Filedes, stat_area);
 #else
-  DBUG_RETURN(fstat(Filedes, (struct stat *) stat_area));
+  res= fstat(Filedes, (struct stat *) stat_area);
 #endif
+  if (res)
+  {
+    my_errno= errno;
+    if (MyFlags & (MY_FAE+MY_WME))
+      my_error(EE_STAT, MYF(ME_BELL), my_filename(Filedes), my_errno);
+  }
+  DBUG_RETURN(res);
 }
 
 

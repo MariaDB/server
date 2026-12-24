@@ -1281,9 +1281,13 @@ drop table t1;
 select load_file("lkjlkj");
 load_file("lkjlkj")
 NULL
+Warnings:
+Warning	29	File 'lkjlkj' not found (Errcode: ##)
 select ifnull(load_file("lkjlkj"),"it's null");
 ifnull(load_file("lkjlkj"),"it's null")
 it's null
+Warnings:
+Warning	29	File 'lkjlkj' not found (Errcode: ##)
 create table t1 (f1 varchar(4), f2 varchar(64), unique key k1 (f1,f2));
 insert into t1 values ( 'test',md5('test')), ('test', sha('test'));
 select * from t1 where f1='test' and (f2= md5("test") or f2= md5("TEST"));
@@ -2730,6 +2734,8 @@ INSERT INTO t1 VALUES ('aaaaaaaa');
 SELECT LOAD_FILE(a) FROM t1;
 LOAD_FILE(a)
 NULL
+Warnings:
+Warning	29	File 'aaaaaaaa' not found (Errcode: ##)
 DROP TABLE t1;
 CREATE TABLE t1 (f2 VARCHAR(20));
 CREATE TABLE t2 (f2 VARCHAR(20));
