@@ -3681,4 +3681,36 @@ INSERT INTO t1 VALUES(ST_GEOMFROMTEXT('MULTIPOINT((1 1),(2 2))'));
 SELECT ST_ASTEXT(g) FROM t1;
 DROP TABLE t1;
 
+--echo #
+--echo # MDEV-40016 Virtual POINT column empty value
+--echo #
+
+CREATE TABLE t1 (id INT, a VARBINARY(128),
+                 b POINT AS (a) VIRTUAL,
+                 c GEOMETRY AS (a) VIRTUAL);
+INSERT INTO t1 (id, a) VALUES
+  (1, ST_GeomFromText('POINT(1 2)')),
+  (2, 'test'),
+  (3, ST_GeomFromText('LINESTRING(0 0,1 1)')),
+  (4, NULL);
+SELECT id, ST_AsText(b), b IS NULL, ST_AsText(c), c IS NULL FROM t1 ORDER BY id;
+CREATE TABLE t2 (g POINT NOT NULL);
+--error ER_BAD_NULL_ERROR
+INSERT INTO t2 SELECT b FROM t1 WHERE id=2;
+DROP TABLE t2;
+
+--echo # Check invalid geometry introduced through UPDATE
+UPDATE t1 SET a='test' WHERE id=1;
+SELECT id, b IS NULL, c IS NULL FROM t1 WHERE id=1;
+CREATE TABLE t2 AS SELECT b FROM t1 WHERE id=1;
+SELECT b IS NULL FROM t2;
+DROP TABLE t2;
+DROP TABLE t1;
+
+--echo # Ordinary geometry columns still reject wrong values
+CREATE TABLE t1 (g POINT NULL);
+--error ER_CANT_CREATE_GEOMETRY_OBJECT
+INSERT IGNORE INTO t1 VALUES ('test');
+DROP TABLE t1;
+
 --echo # End of 11.4 tests
