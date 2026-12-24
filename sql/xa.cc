@@ -896,8 +896,6 @@ bool trans_xa_detach(THD *thd)
     ha_rollback_trans(thd, true);
   }
 
-  thd->transaction->xid_state.xid_cache_element->acquired_to_recovered();
-  thd->transaction->xid_state.xid_cache_element= 0;
   thd->transaction->cleanup();
 
   Ha_trx_info *ha_info, *ha_info_next;
@@ -911,6 +909,14 @@ bool trans_xa_detach(THD *thd)
 
   thd->transaction->all.ha_list= 0;
   thd->transaction->all.no_2pc= 0;
+
+  /*
+    The engines must let go of the transaction before other connections
+    can find the XID. Otherwise their XA COMMIT or XA ROLLBACK is lost.
+  */
+  ha_close_connection(thd);
+  thd->transaction->xid_state.xid_cache_element->acquired_to_recovered();
+  thd->transaction->xid_state.xid_cache_element= 0;
   thd->m_transaction_psi= 0;
   thd->server_status&= ~(SERVER_STATUS_IN_TRANS |
                          SERVER_STATUS_IN_TRANS_READONLY);
