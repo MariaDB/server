@@ -1,0 +1,52 @@
+# Restart in strict mode only after the hardware opt-in, not in -master.opt.
+if (!$MTR_RWF_ATOMIC)
+{
+  --skip Set MTR_RWF_ATOMIC=1 with a 16 KiB atomic-write-capable vardir
+}
+--source include/have_innodb.inc
+--source include/not_embedded.inc
+--let $restart_noprint=2
+--let $restart_parameters=--innodb-doublewrite=OFF --innodb-experimental-rwf-atomic=ON --innodb-use-native-aio=OFF --innodb-use-atomic-writes=OFF --innodb-flush-method=O_DIRECT --innodb-data-file-buffering=OFF --innodb-file-per-table=ON
+--source include/restart_mysqld.inc
+--disable_query_log
+CREATE TABLE atomic_page (id INT PRIMARY KEY, v INT NOT NULL)
+ENGINE=InnoDB ROW_FORMAT=DYNAMIC STATS_PERSISTENT=0;
+INSERT INTO atomic_page VALUES (1, 100), (2, 200);
+FLUSH TABLES atomic_page FOR EXPORT;
+UNLOCK TABLES;
+
+--disable_result_log
+--error ER_WRONG_USAGE
+SET GLOBAL innodb_doublewrite=DEFAULT;
+--error ER_WRONG_USAGE
+SET GLOBAL innodb_data_file_buffering=ON;
+--error ER_NOT_SUPPORTED_YET
+ALTER TABLE atomic_page IMPORT TABLESPACE;
+--error ER_ILLEGAL_HA_CREATE_OPTION,ER_CANT_CREATE_TABLE
+ALTER TABLE atomic_page PAGE_COMPRESSED=1;
+--enable_result_log
+SELECT @@GLOBAL.innodb_doublewrite AS doublewrite_mode,
+       @@GLOBAL.innodb_data_file_buffering AS buffering;
+
+# Changing write-through reopens the data files. No descriptor may fall back.
+SET GLOBAL innodb_data_file_write_through=1-@@GLOBAL.innodb_data_file_write_through;
+SET @before_atomic = (SELECT CAST(VARIABLE_VALUE AS UNSIGNED)
+  FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME='Innodb_rwf_atomic_pages_written');
+UPDATE atomic_page SET v=v+1;
+FLUSH TABLES atomic_page FOR EXPORT;
+UNLOCK TABLES;
+SELECT CAST(VARIABLE_VALUE AS UNSIGNED) > @before_atomic AS atomic_flush
+  FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME='Innodb_rwf_atomic_pages_written';
+SELECT VARIABLE_VALUE=0 AS no_doublewrite
+  FROM information_schema.GLOBAL_STATUS WHERE VARIABLE_NAME='Innodb_dblwr_pages_written';
+
+# Leave a committed change for redo and restart with the same strict settings.
+UPDATE atomic_page SET v=v+1;
+--source include/kill_mysqld.inc
+--source include/start_mysqld.inc
+--disable_query_log
+SELECT id, v FROM atomic_page ORDER BY id;
+DROP TABLE atomic_page;
+--enable_query_log

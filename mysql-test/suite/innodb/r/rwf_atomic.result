@@ -1,0 +1,10 @@
+doublewrite_mode	buffering
+OFF	0
+atomic_flush
+1
+no_doublewrite
+1
+# Kill the server
+id	v
+1	102
+2	202

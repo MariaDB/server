@@ -312,6 +312,10 @@ static dberr_t srv_undo_tablespace_create(const char* name)
 		err = DB_ERROR;
 	} else if (srv_read_only_mode) {
 		ib::info() << name << " opened in read-only mode";
+	} else if (srv_use_rwf_atomic && !os_file_supports_rwf_atomic(name, fh)) {
+		os_file_delete(innodb_data_file_key, name);
+		os_file_close(fh);
+		err = DB_UNSUPPORTED;
 	} else {
 		/* We created the data file and now write it full of zeros */
 
@@ -661,6 +665,12 @@ static uint32_t srv_undo_tablespace_open(bool create, const char* name,
 
   if (!success)
     return 0;
+
+  if (srv_use_rwf_atomic && !os_file_supports_rwf_atomic(name, fh))
+  {
+    os_file_close(fh);
+    return ~0U;
+  }
 
   ulint n_retries = 5;
   os_offset_t size= os_file_get_size(fh);

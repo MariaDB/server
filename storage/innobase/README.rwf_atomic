@@ -1,0 +1,61 @@
+Experimental Linux atomic page writes
+=====================================
+
+To require a single RWF_ATOMIC write for each live persistent InnoDB page,
+start a test instance with:
+
+  [mariadbd]
+  innodb_doublewrite=OFF
+  innodb_experimental_rwf_atomic=ON
+  innodb_use_native_aio=OFF
+  innodb_page_size=16384
+  innodb_flush_method=O_DIRECT
+  innodb_data_file_buffering=OFF
+
+The experimental switch defaults to OFF. Unlike innodb_use_atomic_writes
+(legacy device-specific support), this is not an opportunistic optimization.
+With doublewrite=ON or fast at startup, the experiment is inactive, even if
+an internal operation temporarily disables doublewriting. With doublewrite=OFF
+alone, InnoDB still makes its original assumption about the underlying storage;
+it does not request RWF_ATOMIC. Entering or leaving the experiment requires a
+restart. In active mode SET GLOBAL cannot enable doublewrite or buffered I/O.
+
+Use a Linux build with pwritev2 and the statx atomic-write and DIO alignment
+fields, a supporting kernel, filesystem and device. The final writable file
+descriptor must have O_DIRECT and advertise atomic writes of 16 KiB, not just
+4 KiB. Check the actual data files, including system and undo files and files
+on separate mounts. The probe checks the filesystem's per-file guarantee,
+not whether the filesystem implements it in hardware or software.
+Unsupported system/undo files prevent InnoDB initialization; individual .ibd
+files are checked on creation/open, not by scanning the datadir at startup.
+An unsupported CREATE is rejected. Losing the required capability on open or
+reopen of an already registered tablespace is fatal: an open failure must not
+be mistaken for a dropped tablespace whose dirty pages can be discarded.
+Normal writable startup is required. Raw devices, compressed tablespaces
+(both ROW_FORMAT=COMPRESSED and PAGE_COMPRESSED), and IMPORT TABLESPACE are
+not supported in active mode.
+
+The page cleaner keeps its normal redo-before-page and checkpoint protocol.
+After the target file and offset have been resolved, a simulated AIO worker
+writes one page with one iovec and RWF_ATOMIC | RWF_DSYNC. The latter flag
+requests data durability; atomicity alone does not. This also applies to page
+0, system and undo pages, and synchronous recovery writes of old doublewrite
+copies. Doublewrite structures on disk and recovery of pre-existing copies
+are not removed. Temporary space, allocation/extension, already freed space,
+redo, binlog and backup output are not live InnoDB data pages.
+
+After admission, a failed or short atomic page write stops the server rather
+than completing the flush, writing a suffix, or switching to ordinary writes.
+Only EINTR before transfer retries the original request. Successful page
+writes are counted in Innodb_rwf_atomic_pages_written.
+
+Verification (use a disposable MTR vardir, not production data):
+
+  ./mtr innodb.rwf_atomic_legacy innodb.rwf_atomic_reject
+  MTR_RWF_ATOMIC_UNSUPPORTED=1 ./mtr innodb.rwf_atomic_reject
+  MTR_RWF_ATOMIC=1 ./mtr --vardir=/path/on/atomic-xfs/mtr innodb.rwf_atomic
+
+Use the second command on an atomic-enabled build with a 16 KiB-page vardir
+on unsupported storage. Use the third only when all persistent data files
+support 16 KiB atomic writes. It exercises flush, file reopen and process
+crash/restart; a process crash is not a device power-loss test.

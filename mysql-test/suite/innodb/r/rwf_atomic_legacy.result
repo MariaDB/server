@@ -1,0 +1,10 @@
+doublewrite_mode	experiment	atomic_pages
+OFF	0	0
+doublewrite_mode	atomic_pages
+ON	0
+internal_doublewrite	recovered_value
+OFF	2
+doublewrite_mode	doublewritten
+fast	1
+atomic_pages
+0

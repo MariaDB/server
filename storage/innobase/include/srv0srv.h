@@ -85,6 +85,8 @@ struct srv_stats_t
 
 	/** Count the amount of data written in total (in bytes) */
 	ulint_ctr_1_t		data_written;
+	/** Successful durable data page writes using Linux RWF_ATOMIC. */
+	ulint_ctr_n_t		rwf_atomic_pages_written;
 	/** Number of bytes saved by page compression */
 	ulint_ctr_n_t          page_compression_saved;
 	/* Number of pages compressed with page compression */
@@ -188,6 +190,9 @@ extern my_bool	srv_numa_interleave;
 
 /* Use atomic writes i.e disable doublewrite buffer */
 extern my_bool srv_use_atomic_writes;
+
+/** Startup-only policy, independent of legacy device atomic writes. */
+extern bool srv_use_rwf_atomic;
 
 /* Compression algorithm*/
 extern ulong innodb_compression_algorithm;
@@ -593,6 +598,7 @@ struct export_var_t{
 	ulint innodb_data_written;		/*!< Data bytes written */
 	ulint innodb_data_reads;		/*!< I/O read requests */
 	ulint innodb_dblwr_pages_written;	/*!< srv_dblwr_pages_written */
+	ulint innodb_rwf_atomic_pages_written;
 	ulint innodb_dblwr_writes;		/*!< srv_dblwr_writes */
 	ulint innodb_history_list_length;
 	lsn_t innodb_lsn_current;

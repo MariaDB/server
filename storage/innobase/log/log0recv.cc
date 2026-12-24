@@ -923,7 +923,7 @@ free_space:
           fil_space_free(it->first, false);
           goto next_item;
         }
-        if (os_file_write(IORequestWrite, node->name, node->handle,
+        if (os_file_write(IORequestWriteRecoveryPage, node->name, node->handle,
                           page, 0, fil_space_t::physical_size(flags)) !=
             DB_SUCCESS)
         {
