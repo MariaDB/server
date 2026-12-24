@@ -1,0 +1,60 @@
+--source include/not_embedded.inc
+--source include/have_query_cache.inc
+# The wrapping statements of these protocols are the last statement
+--disable_view_protocol
+--disable_ps_protocol
+--disable_cursor_protocol
+
+--echo #
+--echo # MDEV-43868 Send per-query execution statistics to the client in the OK packet
+--echo #
+
+CREATE TABLE t1 (a INT, b INT);
+INSERT INTO t1 VALUES (1,5),(2,4),(3,3),(4,2),(5,1);
+--echo # Only filled while it is tracked
+SELECT @@last_query_stats;
+SET session_track_system_variables= 'last_query_stats';
+
+SELECT a FROM t1 WHERE a > 2;
+SELECT JSON_VALUE(@@last_query_stats, '$.rows_sent') AS sent,
+       JSON_VALUE(@@last_query_stats, '$.rows_examined') AS examined,
+       JSON_VALUE(@@last_query_stats, '$.full_scan') AS full_scan,
+       JSON_VALUE(@@last_query_stats, '$.filesort') AS filesort;
+
+SELECT a FROM t1 ORDER BY b LIMIT 2;
+SELECT JSON_VALUE(@@last_query_stats, '$.rows_sent') AS sent,
+       JSON_VALUE(@@last_query_stats, '$.filesort') AS filesort;
+
+SELECT b, COUNT(*) FROM t1 GROUP BY b ORDER BY COUNT(*) DESC, b LIMIT 1;
+SELECT JSON_VALUE(@@last_query_stats, '$.tmp_tables') > 0 AS tmp_tables;
+
+UPDATE t1 SET b= b + 1 WHERE a < 3;
+SELECT JSON_VALUE(@@last_query_stats, '$.rows_examined') AS examined,
+       JSON_VALUE(@@last_query_stats, '$.rows_sent') AS sent;
+
+SELECT JSON_VALID(@@last_query_stats) AS valid,
+       JSON_VALUE(@@last_query_stats, '$.query_time') >= 0 AS has_time;
+
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET @@last_query_stats= '{}';
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SELECT @@global.last_query_stats;
+
+--echo # The query cache is not used while last_query_stats is tracked
+SET @qc_size= @@global.query_cache_size, @qc_type= @@global.query_cache_type;
+SET GLOBAL query_cache_size= 1048576, GLOBAL query_cache_type= 1;
+SET query_cache_type= 1;
+SET session_track_system_variables= 'last_query_stats';
+--disable_result_log
+SELECT a FROM t1 WHERE b > 1;
+SELECT a FROM t1 WHERE b > 1;
+--enable_result_log
+SHOW STATUS LIKE 'Qcache_queries_in_cache';
+SET session_track_system_variables= DEFAULT;
+SELECT a FROM t1 WHERE b > 1;
+SHOW STATUS LIKE 'Qcache_queries_in_cache';
+SET GLOBAL query_cache_size= @qc_size, GLOBAL query_cache_type= @qc_type;
+
+DROP TABLE t1;
+
+--echo # End of 13.3 tests

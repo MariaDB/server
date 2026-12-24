@@ -2825,6 +2825,51 @@ public:
 };
 
 
+class Sys_var_last_query_stats: public sys_var
+{
+public:
+  Sys_var_last_query_stats(const char *name_arg,
+          const char *comment, int flag_args, CMD_LINE getopt)
+    : sys_var(&all_sys_vars, name_arg, comment, flag_args, 0, getopt.id,
+              getopt.arg_type, SHOW_CHAR, 0, NULL, VARIABLE_NOT_IN_BINLOG,
+              NULL, NULL, NULL)
+  {
+    SYSVAR_ASSERT(getopt.id < 0);
+    SYSVAR_ASSERT(is_readonly());
+    option.var_type|= GET_STR;
+  }
+  bool do_check(THD *thd, set_var *var) override
+  {
+    DBUG_ASSERT(false);
+    return true;
+  }
+  bool session_update(THD *thd, set_var *var) override
+  {
+    DBUG_ASSERT(false);
+    return true;
+  }
+  bool global_update(THD *thd, set_var *var) override
+  {
+    DBUG_ASSERT(false);
+    return true;
+  }
+  void session_save_default(THD *thd, set_var *var) override
+  {
+    DBUG_ASSERT(false);
+  }
+  void global_save_default(THD *thd, set_var *var) override
+  {
+    DBUG_ASSERT(false);
+  }
+  const uchar *session_value_ptr(THD *thd, const LEX_CSTRING *base) const override;
+  const uchar *global_value_ptr(THD *thd, const LEX_CSTRING *base) const override
+  {
+    DBUG_ASSERT(false);
+    return NULL;
+  }
+};
+
+
 /**
    Class for connection_name.slave_parallel_mode.
 */

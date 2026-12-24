@@ -126,6 +126,7 @@ class Session_sysvars_tracker: public State_tracker
 {
   struct sysvar_node_st {
     sys_var *m_svar;
+    ptrdiff_t m_key;
     bool *test_load;
     bool m_changed;
     bool skip_plugin_lock;
@@ -140,12 +141,14 @@ class Session_sysvars_tracker: public State_tracker
       user.
     */
     HASH m_registered_sysvars;
+    bool m_has_last_query_stats;
     /**
       If TRUE then we want to check all session variable.
     */
     bool track_all;
     void init()
     {
+      m_has_last_query_stats= false;
       my_hash_init(PSI_INSTRUMENT_ME, &m_registered_sysvars, &my_charset_bin,
                    0, 0, 0, sysvars_get_key, my_free,
                    HASH_UNIQUE |
@@ -164,6 +167,7 @@ class Session_sysvars_tracker: public State_tracker
     void deinit() { free_hash(); }
 
     ulong size() { return m_registered_sysvars.records; }
+    bool has_last_query_stats() const { return m_has_last_query_stats; }
     sysvar_node_st *at(ulong i)
     {
       DBUG_ASSERT(i < m_registered_sysvars.records);
@@ -205,6 +209,7 @@ class Session_sysvars_tracker: public State_tracker
   vars_list orig_list;
   bool m_parsed;
   void maybe_parse_all(THD *thd);
+  static ptrdiff_t sysvar_key(const sys_var *svar);
 
 public:
   void init(THD *thd);
@@ -212,7 +217,15 @@ public:
   bool enable(THD *thd) override;
   bool update(THD *thd, set_var *var) override;
   bool store(THD *thd, String *buf) override;
-  void mark_as_changed(THD *thd, const sys_var *var);
+  bool mark_as_changed(THD *thd, const sys_var *var);
+  /* last_query_stats is not tracked with '*', only when it is named */
+  bool last_query_stats_tracked(THD *thd)
+  {
+    if (!is_enabled())
+      return false;
+    maybe_parse_all(thd);
+    return orig_list.has_last_query_stats();
+  }
   void mark_all_as_changed(THD *thd);
   void deinit() { orig_list.deinit(); }
   /* callback */

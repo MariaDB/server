@@ -38,6 +38,7 @@ static const unsigned int EXTRA_ALLOC= 1024;
 void Session_sysvars_tracker::vars_list::reinit()
 {
   track_all= 0;
+  m_has_last_query_stats= false;
   if (m_registered_sysvars.records)
     my_hash_reset(&m_registered_sysvars);
 }
@@ -55,23 +56,34 @@ void Session_sysvars_tracker::vars_list::reinit()
 void Session_sysvars_tracker::vars_list::copy(vars_list* from, THD *thd)
 {
   track_all= from->track_all;
+  m_has_last_query_stats= from->m_has_last_query_stats;
   free_hash();
   m_registered_sysvars= from->m_registered_sysvars;
   from->init();
 }
 
+/*
+  Server variables are keyed by their offset in system_variables, so that
+  aliases like tx_isolation and transaction_isolation are one variable.
+  Plugin variables, and variables that are not stored in system_variables
+  and so all have offset 0, like last_gtid, are keyed by the sys_var.
+  The key is kept in the node, as a plugin variable can be freed by
+  UNINSTALL while its node is still in the hash.
+*/
+ptrdiff_t Session_sysvars_tracker::sysvar_key(const sys_var *svar)
+{
+  if (((sys_var *) svar)->cast_pluginvar() || !svar->offset)
+    return (ptrdiff_t) svar;
+  return svar->offset;
+}
+
 Session_sysvars_tracker::
 sysvar_node_st *Session_sysvars_tracker::vars_list::search(const sys_var *svar)
 {
-  if (((sys_var *)svar)->cast_pluginvar())
-    return reinterpret_cast<sysvar_node_st*>(
-             my_hash_search(&m_registered_sysvars,
-                           reinterpret_cast<const uchar*>(&svar),
-                           sizeof(sys_var*)));
+  ptrdiff_t key= sysvar_key(svar);
   return reinterpret_cast<sysvar_node_st*>(
            my_hash_search(&m_registered_sysvars,
-                         reinterpret_cast<const uchar*>(&svar->offset),
-                         sizeof(svar->offset)));
+                          reinterpret_cast<const uchar*>(&key), sizeof(key)));
 }
 
 
@@ -95,6 +107,7 @@ bool Session_sysvars_tracker::vars_list::insert(const sys_var *svar)
     return true;
 
   node->m_svar= (sys_var *)svar;
+  node->m_key= sysvar_key(svar);
   node->test_load= node->m_svar->test_load;
   node->m_changed= false;
   /*
@@ -122,6 +135,8 @@ bool Session_sysvars_tracker::vars_list::insert(const sys_var *svar)
       return true;
     }
   }
+  if (svar == Sys_last_query_stats_ptr)
+    m_has_last_query_stats= true;
   return false;
 }
 
@@ -569,14 +584,16 @@ void Session_sysvars_tracker::maybe_parse_all(THD *thd)
   Mark the system variable as changed.
 
   @param               [IN] pointer on a variable
+
+  @return true if the variable is tracked
 */
 
-void Session_sysvars_tracker::mark_as_changed(THD *thd, const sys_var *var)
+bool Session_sysvars_tracker::mark_as_changed(THD *thd, const sys_var *var)
 {
   sysvar_node_st *node;
 
   if (!is_enabled())
-    return;
+    return false;
 
   maybe_parse_all(thd);
 
@@ -588,7 +605,9 @@ void Session_sysvars_tracker::mark_as_changed(THD *thd, const sys_var *var)
   {
     node->m_changed= true;
     set_changed(thd);
+    return true;
   }
+  return false;
 }
 
 /**
@@ -622,13 +641,7 @@ void Session_sysvars_tracker::mark_all_as_changed(THD *thd)
 const uchar *Session_sysvars_tracker::sysvars_get_key(const void *entry,
                                                       size_t *length, my_bool)
 {
-  sys_var *svar= (static_cast<const sysvar_node_st *>(entry))->m_svar;
-  if (svar->cast_pluginvar())
-  {
-    *length= sizeof(sys_var *);
-    return (uchar *) &(((sysvar_node_st *) entry)->m_svar);
-  }
-  ptrdiff_t *key= &(svar->offset);
+  const ptrdiff_t *key= &static_cast<const sysvar_node_st *>(entry)->m_key;
   *length= sizeof(*key);
   return reinterpret_cast<const uchar *>(key);
 }

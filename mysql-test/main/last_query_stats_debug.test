@@ -1,0 +1,34 @@
+--source include/have_debug.inc
+--source include/not_embedded.inc
+--disable_view_protocol
+--disable_ps_protocol
+--disable_cursor_protocol
+
+--echo #
+--echo # MDEV-43868 Send per-query execution statistics to the client in the OK packet
+--echo #
+
+SET @save_dbug= @@debug_dbug;
+SET debug_dbug= '+d,last_query_stats_no_time';
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1),(2),(3);
+
+--enable_session_track_info
+SET session_track_system_variables= 'last_query_stats';
+--echo # Without CLIENT_DEPRECATE_EOF a result set ends with EOF, which has no session state
+SELECT COUNT(*) FROM t1;
+INSERT INTO t1 VALUES (4);
+DELETE FROM t1 WHERE a > 2;
+--echo # With another variable that is not stored in system_variables
+SET session_track_system_variables= 'last_insert_id,last_query_stats';
+INSERT INTO t1 VALUES (5);
+--echo # Not included by '*'
+SET session_track_system_variables= '*';
+INSERT INTO t1 VALUES (6);
+SET session_track_system_variables= DEFAULT;
+--disable_session_track_info
+
+DROP TABLE t1;
+SET debug_dbug= @save_dbug;
+
+--echo # End of 13.3 tests

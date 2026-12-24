@@ -506,6 +506,7 @@ bool sql_mode_string_representation(THD *thd, sql_mode_t sql_mode,
 int default_regex_flags_pcre(THD *thd);
 
 extern sys_var *Sys_autocommit_ptr, *Sys_last_gtid_ptr,
+  *Sys_last_query_stats_ptr,
   *Sys_character_set_client_ptr, *Sys_character_set_connection_ptr,
   *Sys_character_set_results_ptr;
 

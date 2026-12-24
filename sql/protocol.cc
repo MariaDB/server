@@ -238,6 +238,9 @@ Protocol::net_send_ok(THD *thd,
   /* last insert id */
   store.q_net_store_length(id);
 
+  if (thd->save_last_query_stats())
+    server_status|= SERVER_SESSION_STATE_CHANGED;
+
   /* if client has not session tracking capability, don't send state change flag*/
   if (!(thd->client_capabilities & CLIENT_SESSION_TRACK)) {
     server_status &= ~SERVER_SESSION_STATE_CHANGED;
@@ -341,6 +344,7 @@ Protocol::net_send_eof(THD *thd, uint server_status, uint statement_warn_count)
   /* Set to TRUE if no active vio, to work well in case of --init-file */
   if (net->vio != 0)
   {
+    thd->save_last_query_stats();
     thd->get_stmt_da()->set_overwrite_status(true);
     error= write_eof_packet(thd, net, server_status, statement_warn_count);
     if (likely(!error))

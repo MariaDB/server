@@ -1,0 +1,42 @@
+#
+# MDEV-43868 Send per-query execution statistics to the client in the OK packet
+#
+SET @save_dbug= @@debug_dbug;
+SET debug_dbug= '+d,last_query_stats_no_time';
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1),(2),(3);
+SET session_track_system_variables= 'last_query_stats';
+-- Tracker : SESSION_TRACK_SYSTEM_VARIABLES
+-- last_query_stats: {"query_time": 0.000000, "lock_time": 0.000000, "rows_sent": 0, "rows_examined": 0, "tmp_tables": 0, "tmp_disk_tables": 0, "full_scan": false, "full_join": false, "filesort": false, "filesort_on_disk": false}
+
+# Without CLIENT_DEPRECATE_EOF a result set ends with EOF, which has no session state
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+3
+INSERT INTO t1 VALUES (4);
+-- Tracker : SESSION_TRACK_SYSTEM_VARIABLES
+-- last_query_stats: {"query_time": 0.000000, "lock_time": 0.000000, "rows_sent": 0, "rows_examined": 0, "tmp_tables": 0, "tmp_disk_tables": 0, "full_scan": false, "full_join": false, "filesort": false, "filesort_on_disk": false}
+
+DELETE FROM t1 WHERE a > 2;
+-- Tracker : SESSION_TRACK_SYSTEM_VARIABLES
+-- last_query_stats: {"query_time": 0.000000, "lock_time": 0.000000, "rows_sent": 0, "rows_examined": 4, "tmp_tables": 0, "tmp_disk_tables": 0, "full_scan": false, "full_join": false, "filesort": false, "filesort_on_disk": false}
+
+# With another variable that is not stored in system_variables
+SET session_track_system_variables= 'last_insert_id,last_query_stats';
+-- Tracker : SESSION_TRACK_SYSTEM_VARIABLES
+-- last_query_stats: {"query_time": 0.000000, "lock_time": 0.000000, "rows_sent": 0, "rows_examined": 0, "tmp_tables": 0, "tmp_disk_tables": 0, "full_scan": false, "full_join": false, "filesort": false, "filesort_on_disk": false}
+
+INSERT INTO t1 VALUES (5);
+-- Tracker : SESSION_TRACK_SYSTEM_VARIABLES
+-- last_query_stats: {"query_time": 0.000000, "lock_time": 0.000000, "rows_sent": 0, "rows_examined": 0, "tmp_tables": 0, "tmp_disk_tables": 0, "full_scan": false, "full_join": false, "filesort": false, "filesort_on_disk": false}
+
+# Not included by '*'
+SET session_track_system_variables= '*';
+-- Tracker : SESSION_TRACK_SYSTEM_VARIABLES
+-- session_track_system_variables: *
+
+INSERT INTO t1 VALUES (6);
+SET session_track_system_variables= DEFAULT;
+DROP TABLE t1;
+SET debug_dbug= @save_dbug;
+# End of 13.3 tests
