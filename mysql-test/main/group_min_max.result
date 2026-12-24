@@ -4402,5 +4402,130 @@ a	MAX(b)
 33	NULL
 DROP TABLE t1;
 #
+# MDEV-42863 Loose index scan loses the group for MAX(b) with
+# (b > 4) IS FALSE and for MIN(b) with (b < 4) IS FALSE
+#
+CREATE TABLE t1 (a INT, b INT, KEY (a, b));
+INSERT INTO t1 SELECT 1, seq FROM seq_1_to_100;
+INSERT INTO t1 SELECT 2, seq FROM seq_1_to_3;
+INSERT INTO t1 SELECT 3, seq FROM seq_50_to_60;
+INSERT INTO t1 VALUES (4, NULL), (4, 2), (4, 9);
+ANALYZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	Engine-independent statistics collected
+test.t1	analyze	status	OK
+# A range condition on b nested in another function is not a range
+# condition on b: the loose index scan must not be used
+EXPLAIN SELECT a, MAX(b) FROM t1 WHERE (b > 4) IS FALSE GROUP BY a;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	index	NULL	a	10	NULL	117	Using where; Using index
+SELECT a, MAX(b) FROM t1 WHERE (b > 4) IS FALSE GROUP BY a;
+a	MAX(b)
+1	4
+2	3
+4	2
+SELECT a, MAX(b) FROM t1 IGNORE INDEX (a) WHERE (b > 4) IS FALSE GROUP BY a;
+a	MAX(b)
+1	4
+2	3
+4	2
+EXPLAIN SELECT a, MIN(b) FROM t1 WHERE (b < 4) IS FALSE GROUP BY a;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	index	NULL	a	10	NULL	117	Using where; Using index
+SELECT a, MIN(b) FROM t1 WHERE (b < 4) IS FALSE GROUP BY a;
+a	MIN(b)
+1	4
+3	50
+4	9
+SELECT a, MIN(b) FROM t1 IGNORE INDEX (a) WHERE (b < 4) IS FALSE GROUP BY a;
+a	MIN(b)
+1	4
+3	50
+4	9
+SELECT a, MAX(b) FROM t1 WHERE (b > 4) IS NOT TRUE GROUP BY a;
+a	MAX(b)
+1	4
+2	3
+4	2
+SELECT a, MAX(b) FROM t1 WHERE (b > 4) IS UNKNOWN GROUP BY a;
+a	MAX(b)
+4	NULL
+SELECT a, MAX(b) FROM t1 WHERE (b > 4) = 0 GROUP BY a;
+a	MAX(b)
+1	4
+2	3
+4	2
+SELECT a, MAX(b) FROM t1 WHERE IF(b > 4, 0, 1) GROUP BY a;
+a	MAX(b)
+1	4
+2	3
+4	2
+SELECT a, MAX(b) FROM t1 WHERE COALESCE(b > 4, 1) = 0 GROUP BY a;
+a	MAX(b)
+1	4
+2	3
+4	2
+SELECT a, MAX(b) FROM t1 WHERE NOT (b <=> 100) GROUP BY a;
+a	MAX(b)
+1	99
+2	3
+3	60
+4	9
+SELECT a, MIN(b) FROM t1 WHERE (b BETWEEN 1 AND 3) IS FALSE GROUP BY a;
+a	MIN(b)
+1	4
+3	50
+4	9
+SELECT a, MIN(b) FROM t1 WHERE (b IS NULL) = 0 GROUP BY a;
+a	MIN(b)
+1	1
+2	1
+3	50
+4	2
+SELECT a, MIN(b), MAX(b) FROM t1 WHERE (b > 4) IS FALSE AND a < 4 GROUP BY a;
+a	MIN(b)	MAX(b)
+1	1	4
+2	1	3
+PREPARE stmt FROM
+'SELECT a, MAX(b) FROM t1 WHERE (b > ?) IS FALSE GROUP BY a';
+EXECUTE stmt USING 4;
+a	MAX(b)
+1	4
+2	3
+4	2
+EXECUTE stmt USING 55;
+a	MAX(b)
+1	55
+2	3
+3	55
+4	9
+DEALLOCATE PREPARE stmt;
+# Range conditions on b that are not nested still use the scan
+EXPLAIN SELECT a, MAX(b) FROM t1 WHERE b <= 4 GROUP BY a;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	range	NULL	a	10	NULL	5	Using where; Using index for group-by
+SELECT a, MAX(b) FROM t1 WHERE b <= 4 GROUP BY a;
+a	MAX(b)
+1	4
+2	3
+4	2
+EXPLAIN SELECT a, MAX(b) FROM t1 WHERE NOT (b > 4) GROUP BY a;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	range	NULL	a	10	NULL	5	Using where; Using index for group-by
+SELECT a, MAX(b) FROM t1 WHERE NOT (b > 4) GROUP BY a;
+a	MAX(b)
+1	4
+2	3
+4	2
+# A function over other columns only does not prevent the scan
+EXPLAIN SELECT a, MAX(b) FROM t1 WHERE (a > 2) IS FALSE GROUP BY a;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	range	NULL	a	5	NULL	5	Using where; Using index for group-by
+SELECT a, MAX(b) FROM t1 WHERE (a > 2) IS FALSE GROUP BY a;
+a	MAX(b)
+1	100
+2	3
+DROP TABLE t1;
+#
 # End of 10.11 tests
 #
