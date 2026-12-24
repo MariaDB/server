@@ -121,21 +121,42 @@ PTDB TDBMUL::Duplicate(PGLOBAL g)
   } // end of Duplicate
 
 /***********************************************************************/
+/*  Element of the list used to collect file names.                    */
+/***********************************************************************/
+typedef struct _fname {
+  struct _fname *Next;
+  char  *Name;                    // Stored right after this structure
+  } FNAME, *PFNAME;
+
+/***********************************************************************/
+/*  Add a file name to the end of the list, return true on error.      */
+/***********************************************************************/
+static bool AddFileName(PGLOBAL g, PFNAME **last, PCSZ name)
+  {
+  PFNAME fnp = (PFNAME)PlgDBSubAlloc(g, NULL, sizeof(FNAME) + strlen(name) + 1);
+
+  if (!fnp)
+    return true;
+
+  fnp->Next = NULL;
+  fnp->Name = strcpy((char*)(fnp + 1), name);
+  **last = fnp;
+  *last = &fnp->Next;
+  return false;
+  } // end of AddFileName
+
+/***********************************************************************/
 /*  Initializes the table filename list.                               */
 /*  Note: tables created by concatenating the file components without  */
 /*  specifying the LRECL value (that should be restricted to _MAX_PATH)*/
 /*  have a LRECL that is the sum of the lengths of all components.     */
 /*  This is why we use a big filename array to take care of that.      */
 /***********************************************************************/
-
-PRAGMA_DISABLE_CHECK_STACK_FRAME
-
 bool TDBMUL::InitFileNames(PGLOBAL g)
 {
-#define PFNZ  4096
 #define FNSZ  (_MAX_DRIVE+_MAX_DIR+_MAX_FNAME+_MAX_EXT)
 	PTDBDIR dirp;
-	PSZ     pfn[PFNZ];
+  PFNAME  first = NULL, *last = &first;
   PSZ     filename;
   int     rc, n = 0;
 
@@ -177,7 +198,13 @@ bool TDBMUL::InitFileNames(PGLOBAL g)
 				strcpy(filename, dirp->Direc);
 #endif  // !_WIN32
 				strcat(strcat(filename, dirp->Fname), dirp->Ftype);
-				pfn[n++] = PlugDup(g, filename);
+
+				if (AddFileName(g, &last, filename)) {
+					dirp->CloseDB(g);
+					return true;
+				} // endif AddFileName
+
+				n++;
 			} else
 				break;
 
@@ -196,7 +223,7 @@ bool TDBMUL::InitFileNames(PGLOBAL g)
     if (!(stream= global_fopen(g, MSGID_OPEN_MODE_STRERROR, filename, "r")))
       return true;
 
-    while (n < PFNZ) {
+    while (true) {
       if (!fgets(filename, FNSZ, stream)) {
         fclose(stream);
         break;
@@ -220,16 +247,21 @@ bool TDBMUL::InitFileNames(PGLOBAL g)
       *(++p) = '\0';
 
       // Suballocate the file name
-      pfn[n++] = PlugDup(g, filename);
-    } // endfor n
+      if (AddFileName(g, &last, filename)) {
+        fclose(stream);
+        return true;
+        } // endif AddFileName
+
+      n++;
+    } // endwhile
 
   } // endif Mul
 
   if (n) {
     Filenames = (char**)PlugSubAlloc(g, NULL, n * sizeof(char*));
 
-    for (int i = 0; i < n; i++)
-      Filenames[i] = pfn[i];
+    for (int i = 0; i < n; i++, first = first->Next)
+      Filenames[i] = first->Name;
 
   } else {
     Filenames = (char**)PlugSubAlloc(g, NULL, sizeof(char*));
@@ -239,7 +271,6 @@ bool TDBMUL::InitFileNames(PGLOBAL g)
   NumFiles = n;
   return false;
   } // end of InitFileNames
-PRAGMA_REENABLE_CHECK_STACK_FRAME
 
 /***********************************************************************/
 /*  The table column list is the sub-table column list.                */

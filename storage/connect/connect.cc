@@ -1,5 +1,5 @@
 /* Copyright (C) Olivier Bertrand 2004 - 2017
-   Copyright (C) MariaDB Corporation Ab
+   Copyright (C) 2013, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -166,13 +166,23 @@ bool CntInfo(PGLOBAL g, PTDB tp, PXF info)
 		bool    b = (tp->GetFtype() == RECFM_NAF);
 		PTDBDOS tdbp = b ? NULL : (PTDBDOS)tp;
 
-		info->data_file_length = (b) ? 0 : (ulonglong)tdbp->GetFileLength(g);
+		try {
+			info->data_file_length = (b) ? 0 : (ulonglong)tdbp->GetFileLength(g);
 
-    if (b || info->data_file_length)
-      info->records= (unsigned)tp->Cardinality(g);
-//    info->records= (unsigned)tp->GetMaxSize(g);
-    else
-      info->records= 0;
+			if (b || info->data_file_length)
+				info->records= (unsigned)tp->Cardinality(g);
+//			info->records= (unsigned)tp->GetMaxSize(g);
+			else
+				info->records= 0;
+
+		} catch (int n) {
+			if (trace(1))
+				htrc("Exception %d: %s\n", n, g->Message);
+			info->records= (unsigned)-1;
+		} catch (const char *msg) {
+			strcpy(g->Message, msg);
+			info->records= (unsigned)-1;
+		} // end catch
 
 //  info->mean_rec_length= tdbp->GetLrecl();
     info->mean_rec_length= 0;
