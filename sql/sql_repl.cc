@@ -3813,9 +3813,12 @@ bool change_master(THD* thd, Master_info* mi, bool *master_info_added)
   {
     if (master_info_index->add_master_info(mi, TRUE))
     {
-      my_error(ER_MASTER_INFO, MYF(0),
-               (int) lex_mi->connection_name.length,
-               lex_mi->connection_name.str);
+      if (unlikely(abort_loop))
+        my_error(ER_SERVER_SHUTDOWN, MYF(0));
+      else
+        my_error(ER_MASTER_INFO, MYF(0),
+                 (int) lex_mi->connection_name.length,
+                 lex_mi->connection_name.str);
       ret= TRUE;
       goto err;
     }
