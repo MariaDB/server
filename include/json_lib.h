@@ -495,6 +495,58 @@ inline static int json_scan_ended(json_engine_t *j)
 
 void initJsonArray(MEM_ROOT *mem_root, MEM_ROOT_DYNAMIC_ARRAY *mem_root_array, size_t size, void *buffer, myf myflag);
 
+/*
+  A JSON number reduced to its exact value: the sign, the significant
+  digits d1 d2 ... dn (no leading or trailing zeros) and the decimal
+  exponent E such that the value is d1.d2...dn * 10^E, as JSON_NORMALIZE()
+  writes it. For example, 1.5, 15e-1 and 0.150e1 all have the digits 15
+  and E = 0.
+
+  E is adj plus the exponent written after 'e'. If the written exponent
+  has at most JSON_NUMBER_SMALL_EXP digits, E is also in exp; otherwise
+  json_number_write_exp() gives it.
+*/
+#define JSON_NUMBER_SMALL_EXP 18
+
+typedef struct st_json_number
+{
+  int zero;                /* the value is 0; the other members are unset */
+  int neg;
+  const char *first;       /* the first significant digit */
+  size_t n_digits;         /* significant digits; a '.' is not counted */
+  int exp_neg;             /* the exponent written after 'e': its sign, */
+  const char *exp_str;     /* its digits without leading zeros, */
+  size_t exp_len;          /* and their number */
+  /*
+    The number of digits after the first significant one up to the '.', or
+    minus the position after the '.' of the first significant digit. E.g.
+    123.4 -> 2 (1.234 * 10^2), 0.005 -> -3 (5 * 10^-3). |adj| is less than
+    the length of the token.
+  */
+  longlong adj;
+  longlong exp;            /* E, if exp_len <= JSON_NUMBER_SMALL_EXP */
+} json_number_t;
+
+/*
+  The size of the buffer json_number_write_exp() needs, exp_len + 2 for
+  large exponent (exp_len > 18), 21 for small exponent (exp_len <= 18). See
+  json_number_write_exp()
+*/
+#define JSON_NUMBER_EXP_BUF_SIZE(n) MY_MAX((n)->exp_len + 2, 21)
+
+/*
+  Reduce the number token [s, s+len) to its exact value. The token is
+  ASCII: -?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?
+*/
+void json_number_parse(json_number_t *n, const char *s, size_t len);
+
+/*
+  Write E in decimal, exactly, to buf, which must have room for
+  JSON_NUMBER_EXP_BUF_SIZE(n) bytes. n must not be zero. Returns the
+  number of characters written; buf is not NUL-terminated.
+*/
+size_t json_number_write_exp(const json_number_t *n, char *buf);
+
 #ifdef  __cplusplus
 }
 #endif

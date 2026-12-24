@@ -147,89 +147,48 @@ json_norm_number_free(DYNAMIC_STRING *number)
 }
 
 
+/*
+  Write the number str as [-]d.dddE<exponent>: its significant digits,
+  with the '.' after the first one, and the exponent of the first digit.
+  Equal values give the same text; the exponent is exact whatever its size.
+*/
 int
 json_normalize_number(DYNAMIC_STRING *out, const char *str, size_t str_len)
 {
   int err= 0;
-  long int magnitude= 0;
-  int negative= 0;
-  size_t i= 0;
-  size_t j= 0;
-  size_t k= 0;
-  char *buf= NULL;
-  size_t buf_size = str_len + 1;
+  json_number_t n;
+  const char *p;
+  size_t left, run;
+  char *buf;
 
-  buf= json_norm_malloc(buf_size);
+  json_number_parse(&n, str, str_len);
+  if (n.zero)
+    return dynstr_append_mem(out, STRING_WITH_LEN("0.0E0")) ? 1 : 0;
+
+  buf= json_norm_malloc(JSON_NUMBER_EXP_BUF_SIZE(&n));
   if (!buf)
     return 1;
 
-  memset(buf, 0x00, buf_size);
-
-  if (str[0] == '-')
-  {
-    negative= 1;
-    ++i;
-  }
-
-  /* grab digits preceding the decimal */
-  for (; i < str_len && str[i] != '.' && str[i] != 'e' && str[i] != 'E'; ++i)
-    buf[j++] = str[i];
-
-  magnitude = (long)(j - 1);
-
-  if (i < str_len)
-  {
-    /* skip the . */
-    if (str[i] == '.')
-      ++i;
-
-    /* grab rest of digits before the E */
-    for (; i < str_len && str[i] != 'e' && str[i] != 'E'; ++i)
-      buf[j++] = str[i];
-  }
-
-  /* trim trailing zeros */
-  for (k = j - 1; k && buf[k] == '0'; --k, --j)
-    buf[k] = '\0';
-
-  /* trim the leading zeros */
-  for (k = 0; buf[k] && buf[k] == '0'; ++k);
-  if (k)
-  {
-    memmove(buf, buf + k, j - k);
-    j = j - k;
-    buf[j] = '\0';
-    magnitude -= (long)k;
-  }
-
-  if (!j)
-  {
-    err= dynstr_append_mem(out, STRING_WITH_LEN("0.0E0"));
-    my_free(buf);
-    return err;
-  }
-
-  if (negative)
+  if (n.neg)
     err|= dynstr_append_mem(out, STRING_WITH_LEN("-"));
-  err|= dynstr_append_mem(out, buf, 1);
+  err|= dynstr_append_mem(out, n.first, 1);
   err|= dynstr_append_mem(out, STRING_WITH_LEN("."));
-  if (j == 1)
+  p= n.first + 1;
+  left= n.n_digits - 1;
+  if (!left)
     err|= dynstr_append_mem(out, STRING_WITH_LEN("0"));
-  else
-    err|= dynstr_append(out, buf + 1);
-
-  err|= dynstr_append_mem(out, STRING_WITH_LEN("E"));
-
-  if (i < str_len && (str[i] == 'e' || str[i] == 'E'))
+  while (left)
   {
-    char *endptr = NULL;
-    /* skip the [eE] */
-    ++i;
-    /* combine the exponent with current magnitude */
-    magnitude += strtol(str + i, &endptr, 10);
+    if (*p == '.')
+      p++;
+    for (run= 0; run < left && p[run] != '.'; run++)
+    {}
+    err|= dynstr_append_mem(out, p, run);
+    p+= run;
+    left-= run;
   }
-  snprintf(buf, buf_size, "%ld", magnitude);
-  err|= dynstr_append(out, buf);
+  err|= dynstr_append_mem(out, STRING_WITH_LEN("E"));
+  err|= dynstr_append_mem(out, buf, json_number_write_exp(&n, buf));
 
   my_free(buf);
   return err ? 1 : 0;

@@ -267,7 +267,7 @@ main(int argc, char** argv)
                               &stack,
                               sizeof(struct json_norm_value*), NULL,
                               JSON_DEPTH_DEFAULT, JSON_DEPTH_INC, MYF(0));
-  plan(88);
+  plan(96);
   diag("Testing json_normalization.");
 
   check_number_normalize("0", "0.0E0");
@@ -289,6 +289,13 @@ main(int argc, char** argv)
   check_number_normalize("123.456e-9", "1.23456E-7");
   check_number_normalize("0000123.456000000e-9", "1.23456E-7");
   check_number_normalize("0000123.456000000e+9", "1.23456E11");
+  /* Exponents too big for a long are kept exactly */
+  check_number_normalize("1e99999999999999999999", "1.0E99999999999999999999");
+  check_number_normalize("10e9223372036854775807", "1.0E9223372036854775808");
+  check_number_normalize("0.1e100000000000000000001",
+                         "1.0E100000000000000000000");
+  check_number_normalize("-12.5e-100000000000000000000",
+                         "-1.25E-99999999999999999999");
 
   test_json_normalize_invalid(&je, &stack);
   test_json_normalize_values(&je, &stack);
