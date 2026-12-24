@@ -1,0 +1,124 @@
+#
+# MDEV-41752 Aria: RENAME TABLE, ALTER TABLE, REPAIR TABLE and crash
+# recovery fail for a table with a fulltext parser plugin
+#
+# mariadb-backup --prepare applies the log to such a table
+#
+INSTALL PLUGIN simple_parser SONAME 'mypluglib';
+CREATE TABLE t_src (a TEXT) ENGINE=Aria;
+INSERT INTO t_src VALUES ('abcd-efgh'), ('bulk-one'), ('bulk-two');
+CREATE TABLE t1 (a TEXT, FULLTEXT(a) WITH PARSER simple_parser)
+ENGINE=Aria TRANSACTIONAL=1 PAGE_CHECKSUM=1;
+INSERT INTO t1 VALUES ('abc-def'), ('update-before'), ('delete-before');
+CREATE TABLE t2 (a TEXT, FULLTEXT(a) WITH PARSER simple_parser)
+ENGINE=Aria TRANSACTIONAL=1 PAGE_CHECKSUM=1;
+FLUSH TABLES;
+CREATE PROCEDURE bulk_insert()
+BEGIN
+SET DEBUG_SYNC= 'now WAIT_FOR tables_copied';
+SET DEBUG_SYNC=
+'maria_before_repair_log SIGNAL repair_ready WAIT_FOR log_advanced';
+INSERT INTO t2 SELECT a FROM t_src;
+SET DEBUG_SYNC= 'now SIGNAL bulk_insert_done';
+END|
+CREATE PROCEDURE changes()
+BEGIN
+SET DEBUG_SYNC= 'now WAIT_FOR repair_ready';
+INSERT INTO t1 VALUES ('insert-one');
+SET DEBUG_SYNC= 'now SIGNAL log_advanced WAIT_FOR bulk_insert_done';
+UPDATE t1 SET a= 'update-after' WHERE a= 'update-before';
+DELETE FROM t1 WHERE a= 'delete-before';
+INSERT INTO t2 VALUES ('insert-two');
+END|
+CREATE PROCEDURE repair()
+BEGIN
+SET DEBUG_SYNC= 'now WAIT_FOR tables_copied';
+REPAIR TABLE t1;
+INSERT INTO t1 VALUES ('insert-three');
+INSERT INTO t2 VALUES ('insert-four');
+SET DEBUG_SYNC= 'now SIGNAL go_on';
+END|
+# Change the tables after mariadb-backup has copied them. mariadb-backup
+# copies t2 again because of the bulk insert. The LOCK TABLES keeps t2
+# open, so its index file still has the state from before the record of
+# the repair that ended the bulk insert.
+connect  con1,localhost,root;
+CALL bulk_insert();
+connect  con2,localhost,root;
+CALL changes(); LOCK TABLES t2 READ; SET DEBUG_SYNC= 'now SIGNAL go_on';
+connection default;
+connection con1;
+connection con2;
+UNLOCK TABLES;
+connection default;
+SET DEBUG_SYNC= 'RESET';
+# shutdown server
+# remove datadir
+# xtrabackup move back
+# restart
+SELECT a FROM t1 ORDER BY a;
+a
+abc-def
+insert-one
+update-after
+SELECT a FROM t1
+WHERE MATCH(a) AGAINST('abc-def insert-one update-after update-before')
+ORDER BY a;
+a
+abc-def
+insert-one
+update-after
+SELECT a FROM t2 ORDER BY a;
+a
+abcd-efgh
+bulk-one
+bulk-two
+insert-two
+SELECT a FROM t2 WHERE MATCH(a) AGAINST('abcd bulk-one insert-two') ORDER BY a;
+a
+bulk-one
+insert-two
+CHECK TABLE t1, t2 EXTENDED;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+test.t2	check	status	OK
+# After REPAIR TABLE, the copy of t1 is too old for the log, and
+# prepare has no parser to repeat the repair. It fails and marks t1 as
+# crashed, but recovers t2.
+disconnect con1;
+disconnect con2;
+connect  con1,localhost,root;
+CALL repair();
+connection default;
+connection con1;
+Table	Op	Msg_type	Msg_text
+test.t1	repair	status	OK
+disconnect con1;
+connection default;
+SET DEBUG_SYNC= 'RESET';
+FOUND 1 /Table '[^']*t1' was repaired during the backup[^\n]* Please take a new backup/ in backup.log
+FOUND 1 /Aria log apply FAILED/ in backup.log
+# shutdown server
+# remove datadir
+# xtrabackup move back
+# restart
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	warning	Table is marked as crashed
+test.t1	check	status	OK
+SELECT a FROM t2 ORDER BY a;
+a
+abcd-efgh
+bulk-one
+bulk-two
+insert-four
+insert-two
+CHECK TABLE t2 EXTENDED;
+Table	Op	Msg_type	Msg_text
+test.t2	check	status	OK
+DROP PROCEDURE bulk_insert;
+DROP PROCEDURE changes;
+DROP PROCEDURE repair;
+DROP TABLE t1, t2, t_src;
+UNINSTALL PLUGIN simple_parser;
+# End of 11.4 tests

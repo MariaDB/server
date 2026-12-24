@@ -1,0 +1,27 @@
+#
+# MDEV-41752 Aria: RENAME TABLE, ALTER TABLE, REPAIR TABLE and crash
+# recovery fail for a table with a fulltext parser plugin
+#
+# RENAME TABLE and copying ALTER TABLE, also to and from MyISAM
+#
+INSTALL PLUGIN simple_parser SONAME 'mypluglib';
+CREATE TABLE t1 (a TEXT, FULLTEXT(a) WITH PARSER simple_parser) ENGINE=Aria;
+INSERT INTO t1 VALUES ('hello world');
+RENAME TABLE t1 TO t2;
+ALTER TABLE t2 ADD COLUMN b INT;
+ALTER TABLE t2 RENAME TO t1;
+ALTER TABLE t1 ENGINE=MyISAM;
+ALTER TABLE t1 ENGINE=Aria;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` text DEFAULT NULL,
+  `b` int(11) DEFAULT NULL,
+  FULLTEXT KEY `a` (`a`) /*!50100 WITH PARSER `simple_parser` */ 
+) ENGINE=Aria DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci PAGE_CHECKSUM=1
+SELECT * FROM t1;
+a	b
+hello world	NULL
+DROP TABLE t1;
+UNINSTALL PLUGIN simple_parser;
+# End of 11.4 tests

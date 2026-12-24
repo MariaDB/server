@@ -343,6 +343,13 @@ void _ma_update_auto_increment_key(HA_CHECK *param, MARIA_HA *info,
 
 /* maria_open() flag, specific for maria_pack */
 #define HA_OPEN_IGNORE_MOVED_STATE (1U << 30)
+/*
+  maria_open() flag: the caller reads or writes no key of the table. It
+  reads or updates the header and the state, or initialises an empty data
+  file. Such a caller may open a table whose keys rely on the SQL layer
+  (a fulltext parser plugin), see maria_open().
+*/
+#define HA_OPEN_NO_KEY_ACCESS (1U << 29)
 
 typedef struct st_sort_key_blocks MA_SORT_KEY_BLOCKS;
 typedef struct st_sort_ftbuf MA_SORT_FT_BUF;
