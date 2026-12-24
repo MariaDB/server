@@ -1757,10 +1757,13 @@ class sp_instr_hpush_jump : public sp_instr_jump
 
 public:
 
+  uint m_saved_ccount;
+
   sp_instr_hpush_jump(uint ip,
                       sp_pcontext *ctx,
                       sp_handler *handler)
    :sp_instr_jump(ip, ctx),
+    m_saved_ccount(0),
     m_handler(handler),
     m_opt_hpop(0),
     m_frame(ctx->current_var_count())
