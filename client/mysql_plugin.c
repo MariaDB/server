@@ -184,14 +184,15 @@ static char *get_value(char *line, const char *item)
   int item_len= (int)strlen(item);
   int line_len = (int)strlen(line);
 
-  if ((strncasecmp(line, item, item_len) == 0))
+  if ((strncasecmp(line, item, item_len) == 0) &&
+      (line[item_len] == '=') && (line_len > item_len + 1))
   {
-    int start= 0;
-    char *s= 0;
+    int value_len= line_len - item_len - 1;
+    char *s= line + item_len + 1;
 
-    s = line + item_len + 1;
-    destination= my_strndup(PSI_NOT_INSTRUMENTED, s, line_len - start, MYF(MY_FAE));
-    destination[line_len - item_len - 2]= 0;
+    destination= my_strndup(PSI_NOT_INSTRUMENTED, s, value_len, MYF(MY_FAE));
+    if (value_len > 0 && destination[value_len - 1] == '\n')
+      destination[value_len - 1]= 0;
   }
   return destination;
 }
