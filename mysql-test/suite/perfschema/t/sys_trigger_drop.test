@@ -1,0 +1,29 @@
+--source include/not_embedded.inc
+--source include/have_perfschema.inc
+--source include/no_protocol.inc
+
+--echo #
+--echo # MDEV-30645: CREATE TRIGGER FOR { STARTUP | SHUTDOWN }
+--echo #
+--echo # Check that statistics of a system trigger is removed from
+--echo # performance schema on DROP TRIGGER and DROP DATABASE.
+--echo #
+
+--let $query= SELECT object_type, object_schema, object_name FROM performance_schema.objects_summary_global_by_type WHERE object_name LIKE 'trg_pfs%' ORDER BY object_name
+
+CREATE TRIGGER trg_pfs1 AFTER STARTUP SET @a=1;
+--echo # Performance schema objects are registered when triggers are loaded
+--source include/restart_mysqld.inc
+--eval $query
+DROP TRIGGER trg_pfs1;
+--echo # Expected: no rows
+--eval $query
+
+CREATE DATABASE db_pfs;
+CREATE TRIGGER db_pfs.trg_pfs2 AFTER STARTUP SET @a=1;
+CREATE TRIGGER db_pfs.trg_pfs3 BEFORE SHUTDOWN SET @a=1;
+--source include/restart_mysqld.inc
+--eval $query
+DROP DATABASE db_pfs;
+--echo # Expected: no rows
+--eval $query

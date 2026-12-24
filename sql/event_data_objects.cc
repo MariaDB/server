@@ -27,6 +27,7 @@
 #include "tztime.h"     // my_tz_find, my_tz_OFFSET0, struct Time_zone
 #include "sp.h"         // load_charset, load_collation
 #include "events.h"
+#include "event_common.h"            // Event_creation_ctx
 #include "event_data_objects.h"
 #include "event_db_repository.h"
 #include "sp_head.h"
@@ -52,124 +53,6 @@ void init_scheduler_psi_keys()
 PSI_statement_info Event_queue_element_for_exec::psi_info=
 { 0, "event", 0};
 #endif
-
-/*************************************************************************/
-
-/**
-  Event_creation_ctx -- creation context of events.
-*/
-
-class Event_creation_ctx :public Stored_program_creation_ctx,
-                          public Sql_alloc
-{
-public:
-  static bool load_from_db(THD *thd,
-                           MEM_ROOT *event_mem_root,
-                           const char *db_name,
-                           const char *event_name,
-                           TABLE *event_tbl,
-                           Stored_program_creation_ctx **ctx);
-
-public:
-  Stored_program_creation_ctx *clone(MEM_ROOT *mem_root) override
-  {
-    return new (mem_root)
-               Event_creation_ctx(m_client_cs, m_connection_cl, m_db_cl);
-  }
-
-protected:
-  Object_creation_ctx *create_backup_ctx(THD *thd) const override
-  {
-    /*
-      We can avoid usual backup/restore employed in stored programs since we
-      know that this is a top level statement and the worker thread is
-      allocated exclusively to execute this event.
-    */
-
-    return NULL;
-  }
-
-private:
-  Event_creation_ctx(CHARSET_INFO *client_cs,
-                     CHARSET_INFO *connection_cl,
-                     CHARSET_INFO *db_cl)
-    : Stored_program_creation_ctx(client_cs, connection_cl, db_cl)
-  { }
-};
-
-/**************************************************************************
-  Event_creation_ctx implementation.
-**************************************************************************/
-
-bool
-Event_creation_ctx::load_from_db(THD *thd,
-                                 MEM_ROOT *event_mem_root,
-                                 const char *db_name,
-                                 const char *event_name,
-                                 TABLE *event_tbl,
-                                 Stored_program_creation_ctx **ctx)
-{
-  /* Load character set/collation attributes. */
-
-  CHARSET_INFO *client_cs;
-  CHARSET_INFO *connection_cl;
-  CHARSET_INFO *db_cl;
-
-  bool invalid_creation_ctx= FALSE;
-
-  if (load_charset(thd, event_mem_root,
-                   event_tbl->field[ET_FIELD_CHARACTER_SET_CLIENT],
-                   thd->variables.character_set_client,
-                   &client_cs))
-  {
-    sql_print_warning("Event '%s'.'%s': invalid value "
-                      "in column mysql.event.character_set_client.",
-                      (const char *) db_name,
-                      (const char *) event_name);
-
-    invalid_creation_ctx= TRUE;
-  }
-
-  if (load_collation(thd, event_mem_root,
-                     event_tbl->field[ET_FIELD_COLLATION_CONNECTION],
-                     thd->variables.collation_connection,
-                     &connection_cl))
-  {
-    sql_print_warning("Event '%s'.'%s': invalid value "
-                      "in column mysql.event.collation_connection.",
-                      (const char *) db_name,
-                      (const char *) event_name);
-
-    invalid_creation_ctx= TRUE;
-  }
-
-  if (load_collation(thd, event_mem_root,
-                     event_tbl->field[ET_FIELD_DB_COLLATION],
-                     NULL,
-                     &db_cl))
-  {
-    sql_print_warning("Event '%s'.'%s': invalid value "
-                      "in column mysql.event.db_collation.",
-                      (const char *) db_name,
-                      (const char *) event_name);
-
-    invalid_creation_ctx= TRUE;
-  }
-
-  /*
-    If we failed to resolve the database collation, load the default one
-    from the disk.
-  */
-
-  if (!db_cl)
-    db_cl= get_default_db_collation(thd, db_name);
-
-  /* Create the context. */
-
-  *ctx= new Event_creation_ctx(client_cs, connection_cl, db_cl);
-
-  return invalid_creation_ctx;
-}
 
 /*************************************************************************/
 
@@ -273,7 +156,7 @@ Event_basic::load_string_fields(Field **fields, ...)
 
   va_start(args, fields);
   field_name= (enum enum_events_table_field) va_arg(args, int);
-  while (field_name < ET_FIELD_COUNT)
+  while (field_name < ET_FIELD_COUNT_WO_TRG)
   {
     field_value= va_arg(args, LEX_CSTRING *);
     if ((field_value->str= get_field(&mem_root, fields[field_name])) == NullS)
@@ -414,7 +297,7 @@ Event_job_data::load_from_row(THD *thd, TABLE *table)
   if (!table)
     DBUG_RETURN(TRUE);
 
-  if (table->s->fields < ET_FIELD_COUNT)
+  if (table->s->fields < ET_FIELD_COUNT_WO_TRG)
     DBUG_RETURN(TRUE);
 
   if (load_string_fields(table->field,
@@ -423,14 +306,14 @@ Event_job_data::load_from_row(THD *thd, TABLE *table)
                          ET_FIELD_BODY, &body,
                          ET_FIELD_DEFINER, &definer,
                          ET_FIELD_TIME_ZONE, &tz_name,
-                         ET_FIELD_COUNT))
+                         ET_FIELD_KIND))
     DBUG_RETURN(TRUE);
 
   if (load_time_zone(thd, &tz_name))
     DBUG_RETURN(TRUE);
 
   Event_creation_ctx::load_from_db(thd, &mem_root, dbname.str, name.str, table,
-                                   &creation_ctx);
+                                   &creation_ctx, true);
 
   ptr= strchr(definer.str, '@');
 
@@ -454,6 +337,9 @@ Event_job_data::load_from_row(THD *thd, TABLE *table)
 /**
   Load an event's body from a row from mysql.event.
 
+  @param thd                   Thread context
+  @param table                 Opened mysql.event table
+
   @details This method is silent on errors and should behave like that.
   Callers should handle throwing of error messages. The reason is that the
   class should not know about how to deal with communication.
@@ -475,15 +361,22 @@ Event_queue_element::load_from_row(THD *thd, TABLE *table)
   if (!table)
     DBUG_RETURN(TRUE);
 
-  if (table->s->fields < ET_FIELD_COUNT)
+  if (table->s->fields < ET_FIELD_COUNT_WO_TRG)
     DBUG_RETURN(TRUE);
+
+  /*
+    Callers are responsible for skipping rows that represent system triggers
+    (see Events::load_events_from_db(), copy_event_to_schema_table() and
+    Event_db_repository::find_named_event()).
+  */
+  DBUG_ASSERT(!is_sys_trigger_row(table));
 
   if (load_string_fields(table->field,
                          ET_FIELD_DB, &dbname,
                          ET_FIELD_NAME, &name,
                          ET_FIELD_DEFINER, &definer,
                          ET_FIELD_TIME_ZONE, &tz_name,
-                         ET_FIELD_COUNT))
+                         ET_FIELD_KIND))
     DBUG_RETURN(TRUE);
 
   if (load_time_zone(thd, &tz_name))
@@ -619,17 +512,20 @@ Event_timed::load_from_row(THD *thd, TABLE *table)
 
   DBUG_ENTER("Event_timed::load_from_row");
 
+  /* Rows representing system triggers must be filtered out by callers */
+  DBUG_ASSERT(!is_sys_trigger_row(table));
+
   if (Event_queue_element::load_from_row(thd, table))
     DBUG_RETURN(TRUE);
 
   if (load_string_fields(table->field,
                          ET_FIELD_BODY, &body,
                          ET_FIELD_BODY_UTF8, &body_utf8,
-                         ET_FIELD_COUNT))
+                         ET_FIELD_KIND))
     DBUG_RETURN(TRUE);
 
   if (Event_creation_ctx::load_from_db(thd, &mem_root, dbname.str, name.str,
-                                       table, &creation_ctx))
+                                       table, &creation_ctx, true))
   {
     push_warning_printf(thd,
                         Sql_condition::WARN_LEVEL_WARN,

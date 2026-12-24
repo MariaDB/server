@@ -7982,3 +7982,10 @@ static Sys_var_path Sys_path(
         "path", "Comma-separated list of schema names that defines the search "
         "order for stored routines",
         SESSION_VAR(path), NO_CMD_LINE, NOT_IN_BINLOG);
+
+static Sys_var_uint Sys_trg_lock_wait_timeout(
+       "sys_trg_lock_wait_timeout",
+       "Timeout in seconds to wait for a lock before returning an error "
+       "on running system triggers",
+       GLOBAL_VAR(sys_trg_lock_wait_timeout), CMD_LINE(REQUIRED_ARG),
+       VALID_RANGE(1, LONG_TIMEOUT), DEFAULT(10), BLOCK_SIZE(1));

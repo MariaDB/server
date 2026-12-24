@@ -1,0 +1,19 @@
+#
+# MDEV-30645: CREATE TRIGGER FOR { STARTUP | SHUTDOWN }
+#
+# Check that an AFTER STARTUP trigger is run on start up of the
+# embedded server. The trigger is created by the file specified
+# in --init-file, which is executed before system triggers are run.
+# BEFORE SHUTDOWN triggers run from end_embedded_server(), after
+# the test client has finished, so their effect can't be observed here.
+#
+SELECT * FROM sys_trg_embedded.t1;
+a
+Startup
+SELECT trigger_name, event_manipulation, action_timing, status
+FROM information_schema.triggers WHERE trigger_schema='sys_trg_embedded';
+trigger_name	event_manipulation	action_timing	status
+trg_startup	STARTUP	AFTER	ENABLED
+# Clean up
+DROP DATABASE sys_trg_embedded;
+# End of 13.3 tests

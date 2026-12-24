@@ -41,6 +41,7 @@
 #include "sql_class.h"                // enum enum_column_usage
 #include "select_handler.h"
 #include "rpl_master_info_file.h"     // Master_info_file
+#include "event_parse_data.h"         // Event_parse_data::enum_status
 
 /* Used for flags of nesting constructs */
 #define SELECT_NESTING_MAP_SIZE 64
@@ -1821,8 +1822,8 @@ public:
 struct st_trg_chistics: public st_trg_execution_order
 {
   enum trg_action_time_type action_time;
-  trg_event_set events;
-
+  trg_all_events_set events;
+  enum Event_parse_data::enum_status status;
   const char *ordering_clause_begin;
   const char *ordering_clause_end;
 
@@ -1832,6 +1833,18 @@ struct st_trg_chistics: public st_trg_execution_order
   */
   List<LEX_CSTRING> *on_update_col_names;
 };
+
+/* The DML part of events; valid only for DML triggers */
+static inline trg_event_set dml_events(const st_trg_chistics &trg_chistics)
+{
+  return to_dml_event_mask(trg_chistics.events);
+}
+
+static inline bool is_dml_event_on(const st_trg_chistics &trg_chistics,
+                     enum trg_event_type event_type)
+{
+  return is_trg_event_on(dml_events(trg_chistics), event_type);
+}
 
 enum xa_option_words {XA_NONE, XA_JOIN, XA_RESUME, XA_ONE_PHASE,
                       XA_SUSPEND, XA_FOR_MIGRATE};

@@ -311,6 +311,7 @@ extern const char *encryption_algorithm_names[];
 extern long opt_secure_timestamp;
 extern uint default_password_lifetime;
 extern my_bool disconnect_on_expired_password;
+extern uint sys_trg_lock_wait_timeout;
 #ifndef DBUG_OFF
 extern bool is_in_ddl_recovery;
 #endif

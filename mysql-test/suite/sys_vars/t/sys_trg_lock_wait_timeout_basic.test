@@ -1,0 +1,70 @@
+############## mysql-test\suite\sys_vars\t\sys_trg_lock_wait_timeout_basic.test
+#
+# Variable Name: sys_trg_lock_wait_timeout
+# Scope: GLOBAL
+# Access Type: Dynamic
+# Data Type: Numeric
+# Default Value: 10
+# Range: 1 - 31536000
+#
+# Description: Test Cases of Dynamic System Variable
+#              "sys_trg_lock_wait_timeout" that checks behavior of this
+#              variable in the following ways
+#              * Default Value
+#              * Valid & Invalid values
+#              * Scope & Access method
+#
+################################################################################
+
+--source include/load_sysvars.inc
+
+SET @start_global_value = @@global.sys_trg_lock_wait_timeout;
+SELECT @start_global_value;
+
+--echo # Default value
+SET @@global.sys_trg_lock_wait_timeout = 100;
+SET @@global.sys_trg_lock_wait_timeout = DEFAULT;
+SELECT @@global.sys_trg_lock_wait_timeout;
+
+--echo # Valid values, including both range bounds
+SET @@global.sys_trg_lock_wait_timeout = 1;
+SELECT @@global.sys_trg_lock_wait_timeout;
+SET @@global.sys_trg_lock_wait_timeout = 60020;
+SELECT @@global.sys_trg_lock_wait_timeout;
+SET @@global.sys_trg_lock_wait_timeout = 31536000;
+SELECT @@global.sys_trg_lock_wait_timeout;
+
+--echo # Out-of-range values are adjusted to the range bounds
+SET @@global.sys_trg_lock_wait_timeout = 0;
+SELECT @@global.sys_trg_lock_wait_timeout;
+SET @@global.sys_trg_lock_wait_timeout = 31536001;
+SELECT @@global.sys_trg_lock_wait_timeout;
+SET @@global.sys_trg_lock_wait_timeout = -1;
+SELECT @@global.sys_trg_lock_wait_timeout;
+
+--echo # Invalid types
+--error ER_WRONG_TYPE_FOR_VAR
+SET @@global.sys_trg_lock_wait_timeout = 1.5;
+--error ER_WRONG_TYPE_FOR_VAR
+SET @@global.sys_trg_lock_wait_timeout = 'abc';
+--error ER_WRONG_TYPE_FOR_VAR
+SET @@global.sys_trg_lock_wait_timeout = ON;
+SELECT @@global.sys_trg_lock_wait_timeout;
+
+--echo # Scope: the variable is global only
+--error ER_GLOBAL_VARIABLE
+SET @@session.sys_trg_lock_wait_timeout = 1;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SELECT @@session.sys_trg_lock_wait_timeout;
+
+SELECT @@global.sys_trg_lock_wait_timeout = VARIABLE_VALUE
+  FROM information_schema.global_variables
+ WHERE VARIABLE_NAME = 'sys_trg_lock_wait_timeout';
+SELECT @@global.sys_trg_lock_wait_timeout = VARIABLE_VALUE
+  FROM information_schema.session_variables
+ WHERE VARIABLE_NAME = 'sys_trg_lock_wait_timeout';
+
+SET @@global.sys_trg_lock_wait_timeout = @start_global_value;
+SELECT @@global.sys_trg_lock_wait_timeout;
+
+--echo # End of 13.3 tests

@@ -591,6 +591,63 @@ SHOW TRIGGERS;
 connection master;
 drop table t1;
 
+--echo #
+--echo # MDEV-40104: Triggers after startup/before shutdown are replicated as ENABLEd, which may lead to divergence
+--echo #
+CREATE TRIGGER trg1 AFTER STARTUP SET @a=1;
+CREATE TRIGGER trg2 BEFORE SHUTDOWN SET @b=1;
+--replace_column 6 #
+SHOW TRIGGERS;
+--replace_column 7 #
+SHOW CREATE TRIGGER trg1;
+--replace_column 7 #
+SHOW CREATE TRIGGER trg2;
+--sync_slave_with_master
+--echo # System triggers are replicated with state=SLAVESIDE_DISABLED
+--echo # Checking it.
+--replace_column 6 #
+SHOW TRIGGERS;
+--replace_column 7 #
+SHOW CREATE TRIGGER trg1;
+--replace_column 7 #
+SHOW CREATE TRIGGER trg2;
+
+--echo # Direct query from mysql.event to see that triggers are replicated
+--echo # with state=SLAVESIDE_DISABLED
+SELECT db, name, status, kind, `when`, body FROM mysql.event WHERE name IN ('trg1', 'trg2');
+
+--echo # Check that the explicitly DISABLEd system trigger stays DISABLED
+--echo # (not SLAVESIDE_DISABLED) after being replicated, and that none of
+--echo # the replicated system triggers is run on the slave after its restart
+connection master;
+CREATE TABLE t_sys (a VARCHAR(20));
+CREATE TRIGGER trg3 AFTER STARTUP INSERT INTO t_sys VALUES ('trg3');
+CREATE TRIGGER trg4 AFTER STARTUP DISABLE INSERT INTO t_sys VALUES ('trg4');
+CREATE TRIGGER trg5 AFTER STARTUP DISABLE ON SLAVE
+  INSERT INTO t_sys VALUES ('trg5');
+--sync_slave_with_master
+SELECT name, status FROM mysql.event
+  WHERE name IN ('trg1', 'trg2', 'trg3', 'trg4', 'trg5') ORDER BY name;
+
+--echo # Restart the slave
+--let $rpl_server_number= 2
+--source include/rpl_restart_server.inc
+--source include/wait_until_connected_again.inc
+--echo # No system trigger has been run on the slave
+SELECT * FROM t_sys;
+--source include/start_slave.inc
+
+connection master;
+DROP TRIGGER trg1;
+DROP TRIGGER trg2;
+DROP TRIGGER trg3;
+DROP TRIGGER trg4;
+DROP TRIGGER trg5;
+DROP TABLE t_sys;
+--sync_slave_with_master
+--echo # DROP TRIGGER must be replicated: no system triggers left on the slave
+SELECT COUNT(*) FROM mysql.event;
+--connection master
 #
 # End of tests
 #

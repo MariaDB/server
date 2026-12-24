@@ -80,6 +80,7 @@
 #include "sp_cache.h"
 #include "events.h"
 #include "sql_trigger.h"
+#include "sql_sys_or_ddl_trigger.h"   // is_ddl_trg_events, is_sys_trg_events
 #include "transaction.h"
 #include "sql_alter.h"
 #include "sql_audit.h"
@@ -3643,13 +3644,25 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
       if (!all_tables)
       {
         /*
-          If table name cannot be loaded,
-          it means the trigger does not exists possibly because
-          CREATE TRIGGER was previously skipped for this trigger
+          A system trigger (AFTER STARTUP / BEFORE SHUTDOWN) is not
+          associated with any table, so there is no table name to load
+          for it. If a system trigger with the supplied name exists, let
+          the statement go on to be executed on the slave.
+        */
+        bool sys_trigger_found= false;
+        if (find_sys_trigger_by_name(thd, thd->lex->spname,
+                                     &sys_trigger_found))
+          DBUG_RETURN(1);
+
+        /*
+          If table name cannot be loaded and there is no system trigger
+          with such a name, it means the trigger does not exists possibly
+          because CREATE TRIGGER was previously skipped for this trigger
           according to slave filtering rules.
           Returning success without producing any errors in this case.
         */
-        if (!thd->lex->create_info.if_exists() &&
+        if (!sys_trigger_found &&
+            !thd->lex->create_info.if_exists() &&
             !(thd->variables.option_bits & OPTION_IF_EXISTS))
           DBUG_RETURN(0);
         /*
@@ -5781,7 +5794,17 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
   case SQLCOM_CREATE_TRIGGER:
   {
     /* Conditionally writes to binlog. */
-    res= mysql_create_or_drop_trigger(thd, all_tables, 1);
+    if (is_dml_trg_events(thd->lex->trg_chistics.events))
+      res= mysql_create_or_drop_trigger(thd, all_tables, 1, false);
+    else if (is_sys_trg_events(thd->lex->trg_chistics.events))
+      res= mysql_create_sys_trigger(thd);
+    else
+    {
+      // TODO: Add implementation of triggers on DDL events
+      DBUG_ASSERT(is_ddl_trg_events(thd->lex->trg_chistics.events));
+      my_error(ER_NOT_SUPPORTED_YET, MYF(0), "DDL triggers");
+      res= true;
+    }
 
     break;
   }
@@ -5790,8 +5813,35 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
     if (thd->variables.option_bits & OPTION_IF_EXISTS)
       lex->create_info.set(DDL_options_st::OPT_IF_EXISTS);
 
+    /*
+      The DROP TRIGGER statement doesn't contain any clauses specifying
+      what kind of a trigger we are dealing with, so the kind of the trigger
+      should be extracted from its metadata.
+
+      First try to drop a system/ddl trigger with the specified name by
+      calling the function mysql_drop_sys_or_ddl_trigger(). Inside this
+      function checking for presence a trigger with specified name is performed
+      by querying the system table mysql.event. If the trigger exist,
+      acquire lock on trigger name and handle dropping of the trigger.
+      If there is no a system or ddl trigger with supplied name, assume that
+      specified trigger name is for dml trigger and call
+      mysql_create_or_drop_trigger() to handle dropping.
+    */
+    bool no_ddl_trigger_found;
+    bool wsrep_isolation_started= false;
+    res= mysql_drop_sys_or_ddl_trigger(thd, &no_ddl_trigger_found,
+                                       &wsrep_isolation_started);
+    if (res)
+      break;
+
+    /*
+      Drop a DML trigger, raise the error ER_TRG_DOES_NOT_EXIST
+      in case there is no on DML trigger with the specified name
+    */
+    if (no_ddl_trigger_found)
     /* Conditionally writes to binlog. */
-    res= mysql_create_or_drop_trigger(thd, all_tables, 0);
+      res= mysql_create_or_drop_trigger(thd, all_tables, 0,
+                                        wsrep_isolation_started);
     break;
   }
   case SQLCOM_XA_START:

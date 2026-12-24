@@ -1,0 +1,27 @@
+#
+# MDEV-30645: CREATE TRIGGER FOR { STARTUP | SHUTDOWN }
+#
+# Check that statistics of a system trigger is removed from
+# performance schema on DROP TRIGGER and DROP DATABASE.
+#
+CREATE TRIGGER trg_pfs1 AFTER STARTUP SET @a=1;
+# Performance schema objects are registered when triggers are loaded
+# restart
+SELECT object_type, object_schema, object_name FROM performance_schema.objects_summary_global_by_type WHERE object_name LIKE 'trg_pfs%' ORDER BY object_name;
+object_type	object_schema	object_name
+PROCEDURE	test	trg_pfs1
+DROP TRIGGER trg_pfs1;
+# Expected: no rows
+SELECT object_type, object_schema, object_name FROM performance_schema.objects_summary_global_by_type WHERE object_name LIKE 'trg_pfs%' ORDER BY object_name;
+object_type	object_schema	object_name
+CREATE DATABASE db_pfs;
+CREATE TRIGGER db_pfs.trg_pfs2 AFTER STARTUP SET @a=1;
+CREATE TRIGGER db_pfs.trg_pfs3 BEFORE SHUTDOWN SET @a=1;
+# restart
+SELECT object_type, object_schema, object_name FROM performance_schema.objects_summary_global_by_type WHERE object_name LIKE 'trg_pfs%' ORDER BY object_name;
+object_type	object_schema	object_name
+PROCEDURE	db_pfs	trg_pfs2
+DROP DATABASE db_pfs;
+# Expected: no rows
+SELECT object_type, object_schema, object_name FROM performance_schema.objects_summary_global_by_type WHERE object_name LIKE 'trg_pfs%' ORDER BY object_name;
+object_type	object_schema	object_name

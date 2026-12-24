@@ -718,6 +718,66 @@ private:
   uint first_error;
 };
 
+
+class Table_exists_error_handler : public Internal_error_handler
+{
+public:
+  Table_exists_error_handler()
+    : m_handled_errors(0), m_unhandled_errors(0)
+  {}
+
+  bool handle_condition(THD *thd,
+                        uint sql_errno,
+                        const char* sqlstate,
+                        Sql_condition::enum_warning_level *level,
+                        const char* msg,
+                        Sql_condition ** cond_hdl) override
+  {
+    *cond_hdl= nullptr;
+    if (non_existing_table_error(sql_errno))
+    {
+      m_handled_errors++;
+      return true;
+    }
+
+    if (*level == Sql_condition::WARN_LEVEL_ERROR)
+      m_unhandled_errors++;
+    return false;
+  }
+
+  bool safely_trapped_errors()
+  {
+    return ((m_handled_errors > 0) && (m_unhandled_errors == 0));
+  }
+
+protected:
+  int m_handled_errors;
+  int m_unhandled_errors;
+};
+
+class Table_exists_error_handler_ex : public Table_exists_error_handler
+{
+public:
+  bool handle_condition(THD *thd,
+                        uint sql_errno,
+                        const char* sqlstate,
+                        Sql_condition::enum_warning_level *level,
+                        const char* msg,
+                        Sql_condition ** cond_hdl) override
+  {
+    if (sql_errno == ER_FILE_NOT_FOUND)
+    {
+      *cond_hdl= nullptr;
+      m_handled_errors++;
+      return true;
+    }
+
+    return Table_exists_error_handler::handle_condition(thd, sql_errno,
+                                                        sqlstate, level,
+                                                        msg, cond_hdl);
+  }
+};
+
 bool setup_oracle_join(THD *thd, Item **conds,
                        TABLE_LIST *tables,
                        SQL_I_List<TABLE_LIST> &select_table_list,

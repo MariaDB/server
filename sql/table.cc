@@ -5721,6 +5721,151 @@ bool check_column_name(const Lex_cstring &ident)
 }
 
 
+bool Table_check_intact::check_columns(TABLE *table,
+                                       const TABLE_FIELD_DEF *table_def,
+                                       uint number_of_fields)
+{
+  const TABLE_FIELD_TYPE *field_def= table_def->field;
+  StringBuffer<1024> sql_type(system_charset_info);
+  bool error= false;
+
+  sql_type.extra_allocation(256); // Allocate min 256 characters at once
+  for (uint i=0 ; i < number_of_fields; i++, field_def++)
+  {
+    sql_type.length(0);
+    Field *field= table->field[i];
+
+    if (strncmp(field->field_name.str, field_def->name.str,
+                field_def->name.length))
+    {
+      /*
+        Name changes are not fatal, we use ordinal numbers to access columns.
+        Still this can be a sign of a tampered table, output an error
+        to the error log.
+      */
+      report_error(0, "Incorrect definition of table %s.%s: "
+                   "expected column '%s' at position %d, found '%s'.",
+                   table->s->db.str, table->alias.c_ptr(),
+                   field_def->name.str, i,
+                   field->field_name.str);
+    }
+    field->sql_type(sql_type);
+    /*
+      Generally, if column types don't match, then something is
+      wrong.
+
+      However, we only compare column definitions up to the
+      length of the original definition, since we consider the
+      following definitions compatible:
+
+      1. DATETIME and DATETIM
+      2. INT(11) and INT(11
+      3. SET('one', 'two') and SET('one', 'two', 'more')
+
+      For SETs or ENUMs, if the same prefix is there it's OK to
+      add more elements - they will get higher ordinal numbers and
+      the new table definition is backward compatible with the
+      original one.
+    */
+    size_t type_len= field_def->type.length & ~CAN_BE_NULL;
+    if (strncmp(sql_type.c_ptr_safe(), field_def->type.str, type_len - 1))
+    {
+      report_error(0, "Incorrect definition of table %s.%s: "
+                   "expected column '%s' at position %d to have type "
+                   "%s, found type %s.", table->s->db.str,
+                   table->alias.c_ptr(),
+                   field_def->name.str, i, field_def->type.str,
+                   sql_type.c_ptr_safe());
+      error= true;
+    }
+    else if (field_def->cset.str && !field->has_charset())
+    {
+      report_error(0, "Incorrect definition of table %s.%s: "
+                   "expected the type of column '%s' at position %d "
+                   "to have character set '%s' but the type has no "
+                   "character set.", table->s->db.str,
+                   table->alias.c_ptr(),
+                   field_def->name.str, i, field_def->cset.str);
+      error= true;
+    }
+    else if (field_def->cset.str &&
+        strncmp(field->charset()->cs_name.str, field_def->cset.str,
+                field_def->cset.length))
+    {
+      report_error(0, "Incorrect definition of table %s.%s: "
+                   "expected the type of column '%s' at position %d "
+                   "to have character set '%s' but found "
+                   "character set '%s'.", table->s->db.str,
+                   table->alias.c_ptr(),
+                   field_def->name.str, i, field_def->cset.str,
+                   field->charset()->cs_name.str);
+      error= true;
+    }
+    bool col_can_be_null= field_def->type.length & CAN_BE_NULL;
+    if (col_can_be_null != field->real_maybe_null())
+    {
+      report_error(0, "Incorrect definition of table %s.%s: "
+                   "expected column '%s' at position %d to be %s.",
+                   table->s->db.str, table->alias.c_ptr(),
+                   field_def->name.str, i,
+                   col_can_be_null ? "nullable" : "NOT NULL");
+      error= true;
+    }
+  }
+
+  return error;
+}
+
+
+bool Table_check_intact::check_primary_keys(TABLE *table,
+                                            const TABLE_FIELD_DEF *table_def)
+{
+  bool error= false;
+
+  if (table_def->primary_key_parts)
+  {
+    if (table->s->primary_key == MAX_KEY)
+    {
+      report_error(0, "Incorrect definition of table %s.%s: "
+                   "missing primary key.", table->s->db.str,
+                   table->alias.c_ptr());
+      error= true;
+    }
+    else
+    {
+      KEY *pk= &table->s->key_info[table->s->primary_key];
+      if (pk->user_defined_key_parts != table_def->primary_key_parts)
+      {
+        report_error(0, "Incorrect definition of table %s.%s: "
+                     "Expected primary key to have %u columns, but instead "
+                     "found %u columns.", table->s->db.str,
+                     table->alias.c_ptr(), table_def->primary_key_parts,
+                     pk->user_defined_key_parts);
+        error= true;
+      }
+      else
+      {
+        for (uint i= 0; i < pk->user_defined_key_parts; ++i)
+        {
+          if (table_def->primary_key_columns[i] + 1 != pk->key_part[i].fieldnr)
+          {
+            report_error(0, "Incorrect definition of table %s.%s: Expected "
+                         "primary key part %u to refer to column %u, but "
+                         "instead found column %u.", table->s->db.str,
+                         table->alias.c_ptr(), i + 1,
+                         table_def->primary_key_columns[i] + 1,
+                         pk->key_part[i].fieldnr);
+            error= true;
+          }
+        }
+      }
+    }
+  }
+
+  return error;
+}
+
+
 /**
   Checks whether a table is intact. Should be done *just* after the table has
   been opened.
@@ -5733,16 +5878,14 @@ bool check_column_name(const Lex_cstring &ident)
   @retval  TRUE   There was an error. An error message is output
                   to the error log.  We do not push an error
                   message into the error stack because this
-                  function is currently only called at start up,
+                  function can be called at start up,
                   and such errors never reach the user.
 */
 
 bool
 Table_check_intact::check(TABLE *table, const TABLE_FIELD_DEF *table_def)
 {
-  uint i;
   my_bool error= FALSE;
-  const TABLE_FIELD_TYPE *field_def= table_def->field;
   DBUG_ENTER("table_check_intact");
   DBUG_PRINT("info",("table: %s  expected_count: %d",
                      table->alias.c_ptr(), table_def->count));
@@ -5784,143 +5927,11 @@ Table_check_intact::check(TABLE *table, const TABLE_FIELD_DEF *table_def)
   }
   else
   {
-  StringBuffer<1024> sql_type(system_charset_info);
-  sql_type.extra_allocation(256); // Allocate min 256 characters at once
-  for (i=0 ; i < table_def->count; i++, field_def++)
-  {
-    sql_type.length(0);
-    if (i < table->s->fields)
-    {
-      Field *field= table->field[i];
-
-      if (strncmp(field->field_name.str, field_def->name.str,
-                  field_def->name.length))
-      {
-        /*
-          Name changes are not fatal, we use ordinal numbers to access columns.
-          Still this can be a sign of a tampered table, output an error
-          to the error log.
-        */
-        report_error(0, "Incorrect definition of table %s.%s: "
-                     "expected column '%s' at position %d, found '%s'.",
-                     table->s->db.str, table->alias.c_ptr(),
-                     field_def->name.str, i,
-                     field->field_name.str);
-      }
-      field->sql_type(sql_type);
-      /*
-        Generally, if column types don't match, then something is
-        wrong.
-
-        However, we only compare column definitions up to the
-        length of the original definition, since we consider the
-        following definitions compatible:
-
-        1. DATETIME and DATETIM
-        2. INT(11) and INT(11
-        3. SET('one', 'two') and SET('one', 'two', 'more')
-
-        For SETs or ENUMs, if the same prefix is there it's OK to
-        add more elements - they will get higher ordinal numbers and
-        the new table definition is backward compatible with the
-        original one.
-       */
-      size_t type_len= field_def->type.length & ~CAN_BE_NULL;
-      if (strncmp(sql_type.c_ptr_safe(), field_def->type.str, type_len - 1))
-      {
-        report_error(0, "Incorrect definition of table %s.%s: "
-                     "expected column '%s' at position %d to have type "
-                     "%s, found type %s.", table->s->db.str,
-                     table->alias.c_ptr(),
-                     field_def->name.str, i, field_def->type.str,
-                     sql_type.c_ptr_safe());
-        error= TRUE;
-      }
-      else if (field_def->cset.str && !field->has_charset())
-      {
-        report_error(0, "Incorrect definition of table %s.%s: "
-                     "expected the type of column '%s' at position %d "
-                     "to have character set '%s' but the type has no "
-                     "character set.", table->s->db.str,
-                     table->alias.c_ptr(),
-                     field_def->name.str, i, field_def->cset.str);
-        error= TRUE;
-      }
-      else if (field_def->cset.str &&
-               strncmp(field->charset()->cs_name.str, field_def->cset.str,
-                       field_def->cset.length))
-      {
-        report_error(0, "Incorrect definition of table %s.%s: "
-                     "expected the type of column '%s' at position %d "
-                     "to have character set '%s' but found "
-                     "character set '%s'.", table->s->db.str,
-                     table->alias.c_ptr(),
-                     field_def->name.str, i, field_def->cset.str,
-                     field->charset()->cs_name.str);
-        error= TRUE;
-      }
-      bool col_can_be_null= field_def->type.length & CAN_BE_NULL;
-      if (col_can_be_null != field->real_maybe_null())
-      {
-        report_error(0, "Incorrect definition of table %s.%s: "
-                     "expected column '%s' at position %d to be %s.",
-                     table->s->db.str, table->alias.c_ptr(),
-                     field_def->name.str, i,
-                     col_can_be_null ? "nullable" : "NOT NULL");
-        error= TRUE;
-      }
-    }
-    else
-    {
-      report_error(0, "Incorrect definition of table %s.%s: "
-                   "expected column '%s' at position %d to have type %s "
-                   " but the column is not found.",
-                   table->s->db.str, table->alias.c_ptr(),
-                   field_def->name.str, i, field_def->type.str);
-      error= TRUE;
-    }
-  }
+    if (check_columns(table, table_def, table->s->fields))
+      DBUG_RETURN(true);
   }
 
-  if (table_def->primary_key_parts)
-  {
-    if (table->s->primary_key == MAX_KEY)
-    {
-      report_error(0, "Incorrect definition of table %s.%s: "
-                   "missing primary key.", table->s->db.str,
-                   table->alias.c_ptr());
-      error= TRUE;
-    }
-    else
-    {
-      KEY *pk= &table->s->key_info[table->s->primary_key];
-      if (pk->user_defined_key_parts != table_def->primary_key_parts)
-      {
-        report_error(0, "Incorrect definition of table %s.%s: "
-                     "Expected primary key to have %u columns, but instead "
-                     "found %u columns.", table->s->db.str,
-                     table->alias.c_ptr(), table_def->primary_key_parts,
-                     pk->user_defined_key_parts);
-        error= TRUE;
-      }
-      else
-      {
-        for (i= 0; i < pk->user_defined_key_parts; ++i)
-        {
-          if (table_def->primary_key_columns[i] + 1 != pk->key_part[i].fieldnr)
-          {
-            report_error(0, "Incorrect definition of table %s.%s: Expected "
-                         "primary key part %u to refer to column %u, but "
-                         "instead found column %u.", table->s->db.str,
-                         table->alias.c_ptr(), i + 1,
-                         table_def->primary_key_columns[i] + 1,
-                         pk->key_part[i].fieldnr);
-            error= TRUE;
-          }
-        }
-      }
-    }
-  }
+  error= check_primary_keys(table, table_def);
 
   if (likely(! error))
     table->s->table_field_def_cache= table_def;
