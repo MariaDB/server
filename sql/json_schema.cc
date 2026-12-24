@@ -840,7 +840,7 @@ bool Json_schema_max_len::handle_keyword(THD *thd, json_engine_t *je,
    my_error(ER_JSON_INVALID_VALUE_FOR_KEYWORD, MYF(0), "maxLength");
    return true;
   }
-  value= (int)val;
+  value= val;
 
   return false;
 }
@@ -876,7 +876,7 @@ bool Json_schema_min_len::handle_keyword(THD *thd, json_engine_t *je,
     my_error(ER_JSON_INVALID_VALUE_FOR_KEYWORD, MYF(0), "minLength");
     return true;
   }
-  value= (int)val;
+  value= val;
 
   return false;
 }
@@ -990,7 +990,7 @@ bool Json_schema_max_items::handle_keyword(THD *thd, json_engine_t *je,
    my_error(ER_JSON_INVALID_VALUE_FOR_KEYWORD, MYF(0), "maxItems");
    return true;
   }
-  value= (int)val;
+  value= val;
 
   return false;
 }
@@ -1044,7 +1044,7 @@ bool Json_schema_min_items::handle_keyword(THD *thd, json_engine_t *je,
     my_error(ER_JSON_INVALID_VALUE_FOR_KEYWORD, MYF(0), "maxLength");
     return true;
   }
-  value= (int)val;
+  value= val;
 
   return false;
 }
@@ -1469,7 +1469,7 @@ bool Json_schema_max_prop::handle_keyword(THD *thd, json_engine_t *je,
     my_error(ER_JSON_INVALID_VALUE_FOR_KEYWORD, MYF(0), "maxProperties");
     return true;
   }
-  value= (int)val;
+  value= val;
 
   return false;
 }
@@ -1528,7 +1528,7 @@ bool Json_schema_min_prop::handle_keyword(THD *thd, json_engine_t *je,
     my_error(ER_JSON_INVALID_VALUE_FOR_KEYWORD, MYF(0), "minProperties");
     return true;
   }
-  value= (int)val;
+  value= val;
 
   return false;
 }
