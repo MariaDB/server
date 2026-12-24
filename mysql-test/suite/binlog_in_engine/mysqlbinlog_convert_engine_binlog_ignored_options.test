@@ -1,0 +1,56 @@
+# MDEV-42265
+#
+# Options that have no effect with --convert-engine-binlog must give a warning.
+# The conversion must still succeed and its output must not change.
+#
+# mtr always runs mariadb-binlog with --local-load, which is one of these
+# options. So its warning is expected in every run below.
+--source include/have_innodb_binlog.inc
+
+--let $datadir= `SELECT @@datadir`
+--source include/reset_master.inc
+
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1), (2), (3);
+FLUSH BINARY LOGS;
+--let $binlog_name= binlog-000002.ibb
+--let $binlog_size= 262144
+--source include/wait_for_engine_binlog.inc
+
+--let $input= $datadir/binlog-000000.ibb
+--mkdir $MYSQL_TMP_DIR/ref
+--mkdir $MYSQL_TMP_DIR/new
+
+--echo *** Only --local-load, added by mtr
+--replace_result $MYSQL_TMP_DIR TMP
+--exec $MYSQL_BINLOG --convert-engine-binlog --result-file=$MYSQL_TMP_DIR/ref/conv $input 2>&1
+
+--let $i= 1
+while ($i <= 9)
+{
+  --let $option= `SELECT ELT($i, '--verbose', '--short-form', '--base64-output=never', '--print-table-metadata', '--stop-never', '--to-last-log', '--force-if-open', '--verify-binlog-checksum', '--binlog-row-event-max-size=1024')`
+  --echo *** Ignored option $i: $option
+  --replace_result $MYSQL_TMP_DIR TMP
+  --exec $MYSQL_BINLOG $option --convert-engine-binlog --result-file=$MYSQL_TMP_DIR/new/conv $input 2>&1
+  --diff_files $MYSQL_TMP_DIR/ref/conv.000001 $MYSQL_TMP_DIR/new/conv.000001
+  --remove_file $MYSQL_TMP_DIR/new/conv.000001
+  --inc $i
+}
+
+--echo *** Two ignored options, given after --convert-engine-binlog
+--replace_result $MYSQL_TMP_DIR TMP
+--exec $MYSQL_BINLOG --convert-engine-binlog --verbose --stop-never --result-file=$MYSQL_TMP_DIR/new/conv $input 2>&1
+
+--echo *** Without --convert-engine-binlog: no warning
+--exec $MYSQL_BINLOG --verbose $input > $MYSQL_TMP_DIR/new/plain.txt 2>&1
+--let SEARCH_FILE= $MYSQL_TMP_DIR/new/plain.txt
+--let SEARCH_PATTERN= is ignored with
+--source include/search_pattern_in_file.inc
+
+# Cleanup
+--remove_file $MYSQL_TMP_DIR/new/plain.txt
+--remove_file $MYSQL_TMP_DIR/new/conv.000001
+--remove_file $MYSQL_TMP_DIR/ref/conv.000001
+--rmdir $MYSQL_TMP_DIR/new
+--rmdir $MYSQL_TMP_DIR/ref
+DROP TABLE t1;
