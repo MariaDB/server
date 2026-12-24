@@ -95,7 +95,7 @@ CREATE TABLE IF NOT EXISTS `t1` (
   `b` int(11) DEFAULT NULL
 ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
 
-CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW IF NOT EXISTS db1.view1 AS (select `db1`.`t1`.`a` AS `a`,`db1`.`t1`.`b` AS `b`,`db1`.`t2`.`a` AS `c` from (`db1`.`t1` join `db1`.`t2`) where `db1`.`t1`.`a` = `db1`.`t2`.`a`);
+CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW IF NOT EXISTS `db1`.`view1` AS (select `db1`.`t1`.`a` AS `a`,`db1`.`t1`.`b` AS `b`,`db1`.`t2`.`a` AS `c` from (`db1`.`t1` join `db1`.`t2`) where `db1`.`t1`.`a` = `db1`.`t2`.`a`);
 
 
 #
@@ -158,7 +158,7 @@ CREATE TABLE IF NOT EXISTS `t1` (
   `b` int(11) DEFAULT NULL
 ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
 
-CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW IF NOT EXISTS db1.view1 AS (select `db1`.`t1`.`a` AS `a`,`db1`.`t1`.`b` AS `b`,`db1`.`t2`.`a` AS `c` from (`db1`.`t1` join `db1`.`t2`) where `db1`.`t1`.`a` = `db1`.`t2`.`a`);
+CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW IF NOT EXISTS `db1`.`view1` AS (select `db1`.`t1`.`a` AS `a`,`db1`.`t1`.`b` AS `b`,`db1`.`t2`.`a` AS `c` from (`db1`.`t1` join `db1`.`t2`) where `db1`.`t1`.`a` = `db1`.`t2`.`a`);
 
 
 #
@@ -284,7 +284,7 @@ CREATE TABLE IF NOT EXISTS `t1` (
   `a` int(11) DEFAULT NULL
 ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
 
-CREATE DATABASE IF NOT EXISTS db1;
+CREATE DATABASE IF NOT EXISTS `db1`;
 
 CREATE TABLE IF NOT EXISTS `db1`.`t1` (
   `a` int(11) DEFAULT NULL,
@@ -342,7 +342,7 @@ CREATE TABLE IF NOT EXISTS `t2` (
 ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
 
 SET STATEMENT sql_mode=REPLACE(REPLACE(@@sql_mode,'STRICT_ALL_TABLES',''),'STRICT_TRANS_TABLES','') FOR
-REPLACE INTO db1.t2(a, b) VALUES (1, 1);
+REPLACE INTO `db1`.`t2`(`a`, `b`) VALUES (1, 1);
 
 CREATE TABLE IF NOT EXISTS `t1` (
   `a` int(11) DEFAULT NULL,
@@ -539,7 +539,7 @@ CREATE TABLE IF NOT EXISTS `s1` (
   `cycle_count` bigint(21) NOT NULL COMMENT 'How many cycles have been done'
 ) ENGINE=MyISAM SEQUENCE=1;
 
-SELECT SETVAL(db1.s1, 1);
+SELECT SETVAL(`db1`.`s1`, 1);
 
 
 drop table s1;
@@ -570,6 +570,106 @@ CREATE TABLE IF NOT EXISTS `seq_1_to_15_step_2` (
 ) ENGINE=SEQUENCE DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
 
 
+#
+# MDEV-42031: db, table and column names must be quoted in the script
+#
+create sequence `s;1`;
+create table `t;1` (`a)` int, `select` int, `c` int default nextval(`s;1`),
+unique key(`a)`));
+insert into `t;1` values (1,1,1),(2,2,2);
+select nextval(`s;1`);
+nextval(`s;1`)
+1
+flush tables;
+# the sequence is both a DEFAULT dependency and used directly
+select * from `s;1`, `t;1` where `a)` = 1;
+next_not_cached_value	minimum_value	maximum_value	start_value	increment	cache_size	cycle_option	cycle_count	a)	select	c
+1001	1	9223372036854775806	1	1	1000	0	0	1	1	1
+# == Optimizer Context Tables
+name
+db1.t;1
+# === Optimizer Context DDLs
+@ddls
+CREATE SEQUENCE IF NOT EXISTS `db1`.`s;1`;
+
+CREATE TABLE IF NOT EXISTS `t;1` (
+  `a)` int(11) DEFAULT NULL,
+  `select` int(11) DEFAULT NULL,
+  `c` int(11) DEFAULT nextval(`db1`.`s;1`),
+  UNIQUE KEY `a)` (`a)`)
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
+
+SET STATEMENT sql_mode=REPLACE(REPLACE(@@sql_mode,'STRICT_ALL_TABLES',''),'STRICT_TRANS_TABLES','') FOR
+REPLACE INTO `db1`.`t;1`(`a)`, `select`, `c`) VALUES (1, 1, 1);
+
+DROP SEQUENCE IF EXISTS `db1`.`s;1`;
+
+CREATE TABLE IF NOT EXISTS `s;1` (
+  `next_not_cached_value` bigint(21) NOT NULL,
+  `minimum_value` bigint(21) NOT NULL,
+  `maximum_value` bigint(21) NOT NULL,
+  `start_value` bigint(21) NOT NULL COMMENT 'start value when sequences is created or value if RESTART is used',
+  `increment` bigint(21) NOT NULL COMMENT 'increment value',
+  `cache_size` bigint(21) unsigned NOT NULL,
+  `cycle_option` tinyint(1) unsigned NOT NULL COMMENT '0 if no cycles are allowed, 1 if the sequence should begin a new cycle when maximum_value is passed',
+  `cycle_count` bigint(21) NOT NULL COMMENT 'How many cycles have been done'
+) ENGINE=MyISAM SEQUENCE=1;
+
+SELECT SETVAL(`db1`.`s;1`, 1);
+
+
+drop table `t;1`;
+drop sequence `s;1`;
+# names are quoted per sql_mode: ANSI_QUOTES gives "..."
+set @save_sql_mode= @@sql_mode;
+set sql_mode= concat(@@sql_mode, ',ANSI_QUOTES');
+create table "t;2" ("a)" int, "select" int);
+select * from "t;2" where "a)" = 1;
+a)	select
+# == Optimizer Context Tables
+name
+db1.t;2
+# === Optimizer Context DDLs
+@ddls
+CREATE TABLE IF NOT EXISTS "t;2" (
+  "a)" int(11) DEFAULT NULL,
+  "select" int(11) DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
+
+
+drop table "t;2";
+set sql_mode= @save_sql_mode;
+# a table read only by a trigger running under ANSI_QUOTES: the script
+# is replayed under the session's sql_mode, so the names must not
+# be written as "..."
+create table t1 (a int primary key);
+insert into t1 values (1);
+create table t2 (x int);
+set sql_mode='ANSI_QUOTES';
+create trigger tr before insert on t2 for each row
+set new.x=(select a from t1 where a=1);
+set sql_mode= @save_sql_mode;
+insert into t2 values (5);
+# == Optimizer Context Tables
+name
+db1.t1
+db1.t2
+# === Optimizer Context DDLs
+@ddls
+CREATE TABLE IF NOT EXISTS `t1` (
+  `a` int(11) NOT NULL,
+  PRIMARY KEY (`a`)
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
+
+SET STATEMENT sql_mode=REPLACE(REPLACE(@@sql_mode,'STRICT_ALL_TABLES',''),'STRICT_TRANS_TABLES','') FOR
+REPLACE INTO `db1`.`t1`(`a`) VALUES (1);
+
+CREATE TABLE IF NOT EXISTS `t2` (
+  `x` int(11) DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
+
+
+drop table t1, t2;
 # End of 13.1 tests
 #
 # MDEV-40598: Capture sequences used only in column DEFAULT expressions
@@ -595,7 +695,7 @@ CREATE TABLE IF NOT EXISTS `s1` (
   `cycle_count` bigint(21) NOT NULL COMMENT 'How many cycles have been done'
 ) ENGINE=MyISAM SEQUENCE=1;
 
-SELECT SETVAL(db1.s1, 2);
+SELECT SETVAL(`db1`.`s1`, 2);
 
 CREATE TABLE IF NOT EXISTS `t1` (
   `a` int(11) NOT NULL DEFAULT nextval(`db1`.`s1`),
@@ -738,7 +838,7 @@ CREATE TABLE IF NOT EXISTS `t3` (
 ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
 
 SET STATEMENT sql_mode=REPLACE(REPLACE(@@sql_mode,'STRICT_ALL_TABLES',''),'STRICT_TRANS_TABLES','') FOR
-REPLACE INTO db1.t3(a, d) VALUES (1, 1);
+REPLACE INTO `db1`.`t3`(`a`, `d`) VALUES (1, 1);
 
 
 drop table t3;
@@ -853,7 +953,7 @@ CREATE TABLE IF NOT EXISTS `t1` (
 ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
 
 SET STATEMENT sql_mode=REPLACE(REPLACE(@@sql_mode,'STRICT_ALL_TABLES',''),'STRICT_TRANS_TABLES','') FOR
-REPLACE INTO db1.t1(a, b) VALUES (100, 1);
+REPLACE INTO `db1`.`t1`(`a`, `b`) VALUES (100, 1);
 
 
 drop table t1;
@@ -883,7 +983,7 @@ CREATE TABLE IF NOT EXISTS `t1` (
   `b` int(11) DEFAULT NULL
 ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
 
-DROP SEQUENCE IF EXISTS db1.s1;
+DROP SEQUENCE IF EXISTS `db1`.`s1`;
 
 CREATE TABLE IF NOT EXISTS `s1` (
   `next_not_cached_value` bigint(21) NOT NULL,
@@ -896,7 +996,7 @@ CREATE TABLE IF NOT EXISTS `s1` (
   `cycle_count` bigint(21) NOT NULL COMMENT 'How many cycles have been done'
 ) ENGINE=MyISAM SEQUENCE=1;
 
-SELECT SETVAL(db1.s1, 100);
+SELECT SETVAL(`db1`.`s1`, 100);
 
 
 flush tables;
@@ -920,7 +1020,7 @@ CREATE TABLE IF NOT EXISTS `s1` (
   `cycle_count` bigint(21) NOT NULL COMMENT 'How many cycles have been done'
 ) ENGINE=MyISAM SEQUENCE=1;
 
-SELECT SETVAL(db1.s1, 100);
+SELECT SETVAL(`db1`.`s1`, 100);
 
 CREATE TABLE IF NOT EXISTS `t1` (
   `a` int(11) DEFAULT nextval(`db1`.`s1`),

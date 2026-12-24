@@ -327,6 +327,46 @@ explain select * from seq_1_to_10;
 explain select * from seq_1_to_15_step_2 where seq = 5;
 --source include/opt_context_list_tables_ddls.inc
 
+--echo #
+--echo # MDEV-42031: db, table and column names must be quoted in the script
+--echo #
+create sequence `s;1`;
+create table `t;1` (`a)` int, `select` int, `c` int default nextval(`s;1`),
+                    unique key(`a)`));
+insert into `t;1` values (1,1,1),(2,2,2);
+--disable_ps_protocol
+select nextval(`s;1`);
+--enable_ps_protocol
+flush tables;
+--echo # the sequence is both a DEFAULT dependency and used directly
+select * from `s;1`, `t;1` where `a)` = 1;
+--source include/opt_context_list_tables_ddls.inc
+drop table `t;1`;
+drop sequence `s;1`;
+
+--echo # names are quoted per sql_mode: ANSI_QUOTES gives "..."
+set @save_sql_mode= @@sql_mode;
+set sql_mode= concat(@@sql_mode, ',ANSI_QUOTES');
+create table "t;2" ("a)" int, "select" int);
+select * from "t;2" where "a)" = 1;
+--source include/opt_context_list_tables_ddls.inc
+drop table "t;2";
+set sql_mode= @save_sql_mode;
+
+--echo # a table read only by a trigger running under ANSI_QUOTES: the script
+--echo # is replayed under the session's sql_mode, so the names must not
+--echo # be written as "..."
+create table t1 (a int primary key);
+insert into t1 values (1);
+create table t2 (x int);
+set sql_mode='ANSI_QUOTES';
+create trigger tr before insert on t2 for each row
+  set new.x=(select a from t1 where a=1);
+set sql_mode= @save_sql_mode;
+insert into t2 values (5);
+--source include/opt_context_list_tables_ddls.inc
+drop table t1, t2;
+
 --echo # End of 13.1 tests
 
 --echo #

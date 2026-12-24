@@ -39,8 +39,8 @@ WHERE l.a > 2 AND r.b > 3;
 SET @ctx= (SELECT context FROM information_schema.optimizer_context);
 --source include/opt_context_list_tables_ddls.inc
 --echo # both databases must be present in the context
-SELECT @ctx LIKE '%CREATE DATABASE IF NOT EXISTS db1;%' AS has_db1,
-       @ctx LIKE '%CREATE DATABASE IF NOT EXISTS DB1;%' AS has_DB1;
+SELECT @ctx LIKE '%CREATE DATABASE IF NOT EXISTS `db1`;%' AS has_db1,
+       @ctx LIKE '%CREATE DATABASE IF NOT EXISTS `DB1`;%' AS has_DB1;
 --echo # each table must keep its own recorded index calls
 SELECT jt.name, JSON_EXTRACT(jt.calls, '$[*].index_name') AS mrr_indexes
 FROM JSON_TABLE(@opt_context, '$.tables[*]'

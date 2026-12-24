@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS `DB1`.`t1` (
   KEY `b` (`b`)
 ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
 
-CREATE DATABASE IF NOT EXISTS db1;
+CREATE DATABASE IF NOT EXISTS `db1`;
 
 CREATE TABLE IF NOT EXISTS `db1`.`t1` (
   `a` int(11) DEFAULT NULL,
@@ -78,8 +78,8 @@ CREATE TABLE IF NOT EXISTS `db1`.`t1` (
 
 
 # both databases must be present in the context
-SELECT @ctx LIKE '%CREATE DATABASE IF NOT EXISTS db1;%' AS has_db1,
-@ctx LIKE '%CREATE DATABASE IF NOT EXISTS DB1;%' AS has_DB1;
+SELECT @ctx LIKE '%CREATE DATABASE IF NOT EXISTS `db1`;%' AS has_db1,
+@ctx LIKE '%CREATE DATABASE IF NOT EXISTS `DB1`;%' AS has_DB1;
 has_db1	has_DB1
 1	1
 # each table must keep its own recorded index calls
