@@ -4099,7 +4099,17 @@ bool subselect_single_select_engine::fix_length_and_dec(Item_cache **row)
     return TRUE;
   item->collation.set(row[0]->collation);
   if (cols() != 1)
+  {
+    /*
+      A row is not NULL itself, but the result of its comparison is NULL-able
+      if any of its columns is, the same as for Item_row.
+    */
+    Item *sel_item;
+    List_iterator_fast<Item> li(select_lex->item_list);
     maybe_null= 0;
+    while ((sel_item= li++))
+      maybe_null|= sel_item->maybe_null();
+  }
   return FALSE;
 }
 
