@@ -2588,6 +2588,17 @@ JOIN::optimize_inner()
           if (pushdown_cond_for_derived(thd, conds, tbl))
 	    DBUG_RETURN(1);
         }
+        else if (tbl->on_expr)
+        {
+          /*
+            The table is the only inner table of an outer join:
+              ... LEFT JOIN tbl ON on_expr
+            Conditions from on_expr that depend only on tbl can be pushed:
+            rows of tbl that do not satisfy them cannot have a match.
+          */
+          if (pushdown_cond_for_derived(thd, tbl->on_expr, tbl))
+            DBUG_RETURN(1);
+        }
 	if (mysql_handle_single_derived(thd->lex, tbl, DT_OPTIMIZE))
 	  DBUG_RETURN(1);
       }

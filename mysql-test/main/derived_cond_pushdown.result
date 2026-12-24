@@ -25369,4 +25369,205 @@ id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 deallocate prepare s;
 drop table t1;
 set names default;
+#
+# MDEV-30022 Lateral Derived optimization is not applied when it should
+#
+create table t1 (user_id int primary key, user_name varchar(32));
+insert into t1 select seq, concat('user-', seq) from seq_1_to_1000;
+create table t2 (order_id int primary key, user_id int, amount int, key(user_id));
+insert into t2 select seq, seq/10, seq from seq_1_to_2000;
+analyze table t1, t2 persistent for all;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	Engine-independent statistics collected
+test.t1	analyze	status	OK
+test.t2	analyze	status	Engine-independent statistics collected
+test.t2	analyze	status	Table is already up to date
+create view v1 as
+select t1.user_id, user_name, total
+from t1 left join
+(select user_id, sum(amount) as total from t2 group by user_id) dt
+on dt.user_id=t1.user_id;
+# The equality with a constant from WHERE is pushed into dt through ON:
+# t2 must be read by ref on a constant
+explain select user_name, total from v1 where user_id=1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PRIMARY	t1	const	PRIMARY	PRIMARY	4	const	1	
+1	PRIMARY	<derived3>	ALL	NULL	NULL	NULL	NULL	10	Using where
+3	DERIVED	t2	ref	user_id	user_id	5	const	10	
+select user_name, total from v1 where user_id=1;
+user_name	total
+user-1	95
+set statement optimizer_switch='condition_pushdown_for_derived=off' for
+select user_name, total from v1 where user_id=1;
+user_name	total
+user-1	95
+# No row in dt for the constant
+select user_name, total from v1 where user_id=500;
+user_name	total
+user-500	NULL
+# Conditions from ON that depend only on dt are pushed into dt:
+# the condition on dt.user_id into WHERE, the one on total into HAVING
+explain format=json select t1.user_id, total
+from t1 left join
+(select user_id, sum(amount) as total from t2 group by user_id) dt
+on dt.user_id=t1.user_id and dt.user_id < 3 and dt.total > 100
+where t1.user_id < 5;
+EXPLAIN
+{
+  "query_block": {
+    "select_id": 1,
+    "cost": "COST_REPLACED",
+    "nested_loop": [
+      {
+        "table": {
+          "table_name": "t1",
+          "access_type": "range",
+          "possible_keys": ["PRIMARY"],
+          "key": "PRIMARY",
+          "key_length": "4",
+          "used_key_parts": ["user_id"],
+          "loops": 1,
+          "rows": 4,
+          "cost": "COST_REPLACED",
+          "filtered": 100,
+          "attached_condition": "t1.user_id < 5",
+          "using_index": true
+        }
+      },
+      {
+        "table": {
+          "table_name": "<derived2>",
+          "access_type": "ref",
+          "possible_keys": ["key0"],
+          "key": "key0",
+          "key_length": "5",
+          "used_key_parts": ["user_id"],
+          "ref": ["test.t1.user_id"],
+          "loops": 4,
+          "rows": 2,
+          "cost": "COST_REPLACED",
+          "filtered": 100,
+          "attached_condition": "trigcond(dt.total > 100 and trigcond(t1.user_id < 3))",
+          "materialized": {
+            "query_block": {
+              "select_id": 2,
+              "cost": "COST_REPLACED",
+              "having_condition": "total > 100",
+              "filesort": {
+                "sort_key": "t2.user_id",
+                "temporary_table": {
+                  "nested_loop": [
+                    {
+                      "table": {
+                        "table_name": "t2",
+                        "access_type": "range",
+                        "possible_keys": ["user_id"],
+                        "key": "user_id",
+                        "key_length": "5",
+                        "used_key_parts": ["user_id"],
+                        "loops": 1,
+                        "rows": 24,
+                        "cost": "COST_REPLACED",
+                        "filtered": 100,
+                        "index_condition": "t2.user_id < 3"
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+}
+select t1.user_id, total
+from t1 left join
+(select user_id, sum(amount) as total from t2 group by user_id) dt
+on dt.user_id=t1.user_id and dt.user_id < 3 and dt.total > 100
+where t1.user_id < 5;
+user_id	total
+1	NULL
+2	195
+3	NULL
+4	NULL
+set statement optimizer_switch='condition_pushdown_for_derived=off' for
+select t1.user_id, total
+from t1 left join
+(select user_id, sum(amount) as total from t2 group by user_id) dt
+on dt.user_id=t1.user_id and dt.user_id < 3 and dt.total > 100
+where t1.user_id < 5;
+user_id	total
+1	NULL
+2	195
+3	NULL
+4	NULL
+# A condition from ON that depends on the outer table is not pushed,
+# and a condition from WHERE is still not pushed into the inner table
+select t1.user_id, total
+from t1 left join
+(select user_id, sum(amount) as total from t2 group by user_id) dt
+on dt.user_id=t1.user_id and dt.total > t1.user_id * 100
+where t1.user_id < 5 and (dt.total is null or dt.total < 300);
+user_id	total
+1	NULL
+2	NULL
+3	NULL
+4	NULL
+set statement optimizer_switch='condition_pushdown_for_derived=off' for
+select t1.user_id, total
+from t1 left join
+(select user_id, sum(amount) as total from t2 group by user_id) dt
+on dt.user_id=t1.user_id and dt.total > t1.user_id * 100
+where t1.user_id < 5 and (dt.total is null or dt.total < 300);
+user_id	total
+1	NULL
+2	NULL
+3	NULL
+4	NULL
+# dt is the inner table of a nested outer join
+select t1.user_id, t3.user_id, total
+from t1 left join
+(t1 as t3 left join
+(select user_id, sum(amount) as total from t2 group by user_id) dt
+on dt.user_id=t3.user_id and dt.user_id in (2,3))
+on t3.user_id=t1.user_id + 1
+where t1.user_id < 4;
+user_id	user_id	total
+1	2	195
+2	3	295
+3	4	NULL
+set statement optimizer_switch='condition_pushdown_for_derived=off' for
+select t1.user_id, t3.user_id, total
+from t1 left join
+(t1 as t3 left join
+(select user_id, sum(amount) as total from t2 group by user_id) dt
+on dt.user_id=t3.user_id and dt.user_id in (2,3))
+on t3.user_id=t1.user_id + 1
+where t1.user_id < 4;
+user_id	user_id	total
+1	2	195
+2	3	295
+3	4	NULL
+# Prepared statement, executed twice
+prepare s from
+'select t1.user_id, total
+   from t1 left join
+        (select user_id, sum(amount) as total from t2 group by user_id) dt
+        on dt.user_id=t1.user_id and dt.user_id < ?
+   where t1.user_id < 4';
+execute s using 3;
+user_id	total
+1	95
+2	195
+3	NULL
+execute s using 2;
+user_id	total
+1	95
+2	NULL
+3	NULL
+deallocate prepare s;
+drop view v1;
+drop table t1, t2;
 # End of 11.4 tests
