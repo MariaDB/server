@@ -136,6 +136,7 @@ int main(int argc, char **argv)
     goto err;
   }
 
+  aria_readonly= opt_display_only;   /* No table imports, see maria_open() */
   if (opt_display_only)
     printf("You are using --display-only, NOTHING will be written to disk\n");
 
