@@ -392,7 +392,7 @@ id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 1	SIMPLE	t1	ref	a	a	5	const	49	
 # == Optimizer Context Tables
 name
-db1.t1
+db1.t1 PARTITION (p1)
 # === Optimizer Context DDLs
 @ddls
 CREATE TABLE IF NOT EXISTS `t1` (
