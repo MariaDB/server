@@ -3592,7 +3592,7 @@ static uint get_table_structure(const char *table, const char *db, char *table_t
       }
     }
 
-    if (complete_insert)
+    if (write_data && complete_insert)
       dynstr_append_checked(&insert_pat, insert_field_names.str);
     num_fields= mysql_num_rows(result) + (vers_hidden ? 2 : 0);
     mysql_free_result(result);
@@ -3846,7 +3846,7 @@ continue_xml:
       check_io(sql_file);
     }
   }
-  if (complete_insert)
+  if (write_data && complete_insert)
   {
     dynstr_append_checked(&insert_pat, ") VALUES ");
     if (!extended_insert)
