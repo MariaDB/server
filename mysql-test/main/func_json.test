@@ -1256,6 +1256,7 @@ create temporary table t (c varchar(20) character set latin1);
 insert into t values ('ab'), ('cd'), ('ef');
 select json_arrayagg(c order by c) from t;
 drop temporary table t;
+set group_concat_max_len= default;
 
 --echo # End of 10.6 tests
 
@@ -2381,5 +2382,16 @@ SELECT JSON_ARRAY() AS v UNION ALL SELECT JSON_OBJECT();
 
 SET NAMES default;
 DROP TABLE t1, t2;
+
+--echo #
+--echo # MDEV-40546 ASAN : stack-use-after-return in strings/ctype-latin1.c | my_mb_wc_latin1 | json_escape
+--echo #
+create table t1 (a int, b int);
+insert into t1 values (1,10),(null,20),(3,30);
+select json_objectagg(cast(a as char), b) as j from t1;
+--echo # the key does not fit into the stack buffer
+select json_objectagg(cast(unhex(repeat('41', 2000)) as char), b) =
+       concat('{"', repeat('A', 2000), '":10}') as j from t1 where a=1;
+drop table t1;
 
 --echo # End of 10.11 Test

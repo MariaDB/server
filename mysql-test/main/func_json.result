@@ -1836,6 +1836,7 @@ json_arrayagg(c order by c)
 Warnings:
 Warning	1260	Row 3 was cut by JSON_ARRAYAGG()
 drop temporary table t;
+set group_concat_max_len= default;
 # End of 10.6 tests
 SELECT json_extract(t.j, '$')
 FROM (SELECT json_extract('["a",1]', '$') AS j) AS t;
@@ -3450,4 +3451,18 @@ v
 {}
 SET NAMES default;
 DROP TABLE t1, t2;
+#
+# MDEV-40546 ASAN : stack-use-after-return in strings/ctype-latin1.c | my_mb_wc_latin1 | json_escape
+#
+create table t1 (a int, b int);
+insert into t1 values (1,10),(null,20),(3,30);
+select json_objectagg(cast(a as char), b) as j from t1;
+j
+{"1":10, "3":30}
+# the key does not fit into the stack buffer
+select json_objectagg(cast(unhex(repeat('41', 2000)) as char), b) =
+concat('{"', repeat('A', 2000), '":10}') as j from t1 where a=1;
+j
+1
+drop table t1;
 # End of 10.11 Test
