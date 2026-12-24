@@ -2184,7 +2184,13 @@ static struct my_option my_options[] =
    &disable_log_bin, &disable_log_bin, 0, GET_BOOL,
    NO_ARG, 0, 0, 0, 0, 0, 0},
   {"convert-engine-binlog", 0,
-   "Convert InnoDB based engine binlog files to legacy binlog files.",
+   "Convert InnoDB based engine binlog files to legacy binlog files. "
+   "Supported options: --result-file and --max-binlog-size. "
+   "These options are ignored with a warning: --base64-output, "
+   "--binlog-row-event-max-size, --force-if-open, --local-load, "
+   "--print-table-metadata, --short-form, --stop-never, --to-last-log, "
+   "--verbose and --verify-binlog-checksum. "
+   "Options that select or change events are rejected with an error.",
    &opt_convert_engine_binlog, &opt_convert_engine_binlog, 0,
    GET_BOOL, NO_ARG, 0, 0, 0, 0, 0, 0},
   {"max-binlog-size", 0,
@@ -2804,11 +2810,45 @@ int parse_gtid_filter_option(
   return err;
 }
 
+/* Options that have no effect with --convert-engine-binlog */
+static struct
+{
+  const char *name;
+  bool given;
+} convert_ignored_options[]=
+{
+  {"base64-output", false},
+  {"binlog-row-event-max-size", false},
+  {"force-if-open", false},
+  {"local-load", false},
+  {"print-table-metadata", false},
+  {"short-form", false},
+  {"stop-never", false},
+  {"to-last-log", false},
+  {"verbose", false},
+  {"verify-binlog-checksum", false}
+};
+
+
 extern "C" my_bool
 get_one_option(const struct my_option *opt, const char *argument,
                const char *filename)
 {
   bool tty_password=0;
+
+  /*
+    Only remember the option here. The warning must wait until main(),
+    because --convert-engine-binlog may come later on the command line.
+    An empty filename means that the option is not from a config file.
+  */
+  if (filename[0] == '\0')
+  {
+    for (size_t i= 0; i < array_elements(convert_ignored_options); i++)
+    {
+      if (!strcmp(opt->name, convert_ignored_options[i].name))
+        convert_ignored_options[i].given= true;
+    }
+  }
 
   switch (opt->id) {
 #ifndef DBUG_OFF
@@ -4324,6 +4364,12 @@ int main(int argc, char** argv)
       error("The --convert-engine-binlog option does not support GTID values "
             "for --start-position or --stop-position");
       die(1);
+    }
+    for (size_t i= 0; i < array_elements(convert_ignored_options); i++)
+    {
+      if (convert_ignored_options[i].given)
+        warning("The --%s option is ignored with --convert-engine-binlog",
+                convert_ignored_options[i].name);
     }
   }
   else if (opt_raw_mode)

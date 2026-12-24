@@ -39,4 +39,5 @@ ERROR: The --convert-engine-binlog option cannot be combined with --start-positi
 *** GTID --stop-position is unsupported
 ERROR: The --convert-engine-binlog option does not support GTID values for --start-position or --stop-position
 *** Legacy binlog input is unsupported
+WARNING: The --local-load option is ignored with --convert-engine-binlog
 ERROR: The --convert-engine-binlog option requires InnoDB-engine binlog input files

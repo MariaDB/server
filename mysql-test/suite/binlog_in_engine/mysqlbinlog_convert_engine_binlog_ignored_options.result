@@ -1,0 +1,51 @@
+include/reset_master.inc
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1), (2), (3);
+FLUSH BINARY LOGS;
+*** Only --local-load, added by mtr
+WARNING: The --local-load option is ignored with --convert-engine-binlog
+Generated output file: TMP/ref/conv.000001
+*** Ignored option 1: --verbose
+WARNING: The --local-load option is ignored with --convert-engine-binlog
+WARNING: The --verbose option is ignored with --convert-engine-binlog
+Generated output file: TMP/new/conv.000001
+*** Ignored option 2: --short-form
+WARNING: The --local-load option is ignored with --convert-engine-binlog
+WARNING: The --short-form option is ignored with --convert-engine-binlog
+Generated output file: TMP/new/conv.000001
+*** Ignored option 3: --base64-output=never
+WARNING: The --base64-output option is ignored with --convert-engine-binlog
+WARNING: The --local-load option is ignored with --convert-engine-binlog
+Generated output file: TMP/new/conv.000001
+*** Ignored option 4: --print-table-metadata
+WARNING: The --local-load option is ignored with --convert-engine-binlog
+WARNING: The --print-table-metadata option is ignored with --convert-engine-binlog
+Generated output file: TMP/new/conv.000001
+*** Ignored option 5: --stop-never
+WARNING: The --local-load option is ignored with --convert-engine-binlog
+WARNING: The --stop-never option is ignored with --convert-engine-binlog
+Generated output file: TMP/new/conv.000001
+*** Ignored option 6: --to-last-log
+WARNING: The --local-load option is ignored with --convert-engine-binlog
+WARNING: The --to-last-log option is ignored with --convert-engine-binlog
+Generated output file: TMP/new/conv.000001
+*** Ignored option 7: --force-if-open
+WARNING: The --force-if-open option is ignored with --convert-engine-binlog
+WARNING: The --local-load option is ignored with --convert-engine-binlog
+Generated output file: TMP/new/conv.000001
+*** Ignored option 8: --verify-binlog-checksum
+WARNING: The --local-load option is ignored with --convert-engine-binlog
+WARNING: The --verify-binlog-checksum option is ignored with --convert-engine-binlog
+Generated output file: TMP/new/conv.000001
+*** Ignored option 9: --binlog-row-event-max-size=1024
+WARNING: The --binlog-row-event-max-size option is ignored with --convert-engine-binlog
+WARNING: The --local-load option is ignored with --convert-engine-binlog
+Generated output file: TMP/new/conv.000001
+*** Two ignored options, given after --convert-engine-binlog
+WARNING: The --local-load option is ignored with --convert-engine-binlog
+WARNING: The --stop-never option is ignored with --convert-engine-binlog
+WARNING: The --verbose option is ignored with --convert-engine-binlog
+Generated output file: TMP/new/conv.000001
+*** Without --convert-engine-binlog: no warning
+NOT FOUND /is ignored with/ in plain.txt
+DROP TABLE t1;
