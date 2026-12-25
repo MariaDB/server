@@ -1,0 +1,63 @@
+--source include/not_embedded.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/no_protocol.inc
+
+--echo #
+--echo # MDEV-44180 Search for a package while another connection creates it
+--echo #
+
+CREATE DATABASE shop;
+CREATE FUNCTION shop.f1() RETURNS VARCHAR(20) RETURN 'schema';
+
+--echo # con1 has written the package and changed the version, but holds the lock
+connect (con1,localhost,root,,test);
+SET debug_sync='sp_create_routine_after_invalidate SIGNAL written WAIT_FOR go';
+DELIMITER $$;
+send CREATE PACKAGE shop FUNCTION f1() RETURNS VARCHAR(20); END;
+$$
+DELIMITER ;$$
+
+connection default;
+SET debug_sync='now WAIT_FOR written';
+let $id= `SELECT CONNECTION_ID()`;
+send SELECT shop.f1();
+
+connect (con2,localhost,root,,test);
+let $wait_condition= SELECT COUNT(*)=1 FROM information_schema.processlist
+  WHERE id=$id AND state LIKE 'Waiting for%lock%';
+--source include/wait_condition.inc
+SET debug_sync='now SIGNAL go';
+
+connection con1;
+reap;
+connection default;
+--echo # The package has no body, so the call must fail
+--error ER_SP_DOES_NOT_EXIST
+reap;
+--echo # And also later
+--error ER_SP_DOES_NOT_EXIST
+SELECT shop.f1();
+
+disconnect con1;
+disconnect con2;
+SET debug_sync='RESET';
+DROP PACKAGE shop;
+
+--echo #
+--echo # A failed read does not mean that the package does not exist
+--echo #
+DELIMITER $$;
+CREATE PACKAGE shop FUNCTION f1() RETURNS VARCHAR(20); END;
+$$
+CREATE PACKAGE BODY shop FUNCTION f1() RETURNS VARCHAR(20) RETURN 'package'; END;
+$$
+DELIMITER ;$$
+SET @old_debug= @@debug_dbug;
+SET debug_dbug='+d,sp_find_read_aborted';
+--error ER_SP_DOES_NOT_EXIST
+SELECT shop.f1();
+SET debug_dbug= @old_debug;
+SELECT shop.f1();
+DROP PACKAGE shop;
+DROP DATABASE shop;

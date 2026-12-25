@@ -26,6 +26,7 @@
 
 class sp_head;
 class sp_cache;
+class sp_missing_cache;
 class Database_qualified_name;
 
 /*
@@ -58,5 +59,16 @@ void sp_cache_invalidate();
 void sp_cache_remove(sp_cache **cp, sp_head **sp);
 ulong sp_cache_version();
 void sp_cache_enforce_limit(sp_cache *cp, ulong upper_limit_for_elements);
+
+/*
+  Per-connection cache of names known not to exist in mysql.proc.
+  See class sp_missing_cache.
+*/
+bool sp_missing_cache_lookup(const sp_missing_cache *c,
+                             const Database_qualified_name *name);
+void sp_missing_cache_insert(sp_missing_cache **cp,
+                             const Database_qualified_name *name,
+                             ulong version, ulong upper_limit_for_elements);
+void sp_missing_cache_clear(sp_missing_cache **cp);
 
 #endif /* _SP_CACHE_H_ */
