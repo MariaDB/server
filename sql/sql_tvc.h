@@ -46,12 +46,18 @@ public:
 
   Explain_select *explain;
   ulonglong select_options;
-  
+
+  /*
+    The rows were written as ROW(...), as in VALUES ROW(1,2), ROW(3,4).
+    The columns are then called column_0, column_1, ..., like in MySQL.
+  */
+  bool row_syntax;
+
   table_value_constr(List<List_item> tvc_values, SELECT_LEX *sl,
-		     ulonglong select_options_arg) :
+		     ulonglong select_options_arg, bool row_syntax_arg) :
     lists_of_values(tvc_values), result(0), select_lex(sl), type_holders(0),
     have_query_plan(QEP_NOT_PRESENT_YET), explain(0),
-    select_options(select_options_arg)
+    select_options(select_options_arg), row_syntax(row_syntax_arg)
   { };
 
   ha_rows get_records() { return lists_of_values.elements; }
