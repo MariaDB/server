@@ -78,7 +78,7 @@ public:
   Term_string(const String &str) :
     m_ptr(static_cast<const uchar*>(static_cast<const void*>(str.ptr()))),
     m_length(str.length()),
-    m_initial_byte((uchar) (str.length() ? str.ptr()[0] : INT_MAX))
+    m_initial_byte(str.length() ? static_cast<uchar>(str.ptr()[0]) : INT_MAX)
   { }
   void set(const uchar *str, uint length, int initial_byte)
   {
