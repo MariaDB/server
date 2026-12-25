@@ -1,0 +1,127 @@
+#
+# MDEV-38122: Assertion `!orig_thd->mdl_context.has_transactional_locks()'
+# failed in Wsrep_replayer_service::Wsrep_replayer_service(THD*, THD*)
+#
+# CREATE TABLE ... SELECT is certified, then BF aborted by a remote write
+# set with a lower seqno, so it must be replayed. The replay must start
+# after the statement has released its metadata locks (autocommit=0), and
+# must apply the write set as one transaction (autocommit=0 and 1).
+# With autocommit=0 the statement is also run from a stored procedure and
+# as a prepared statement, which replay from their own after statement
+# hooks.
+#
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_debug_sync.inc
+--source include/galera_have_debug_sync.inc
+
+--connection node_1
+CREATE TABLE t2 (f1 INTEGER PRIMARY KEY, f2 INTEGER) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1, 1), (2, 2);
+
+--connect node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1
+SET SESSION wsrep_sync_wait= 0;
+#
+# Use 2 applier threads, a paused applier cannot process the periodic
+# COMMIT_CUT action, and local certification would wait for it (MDEV-42383)
+#
+--let $wsrep_slave_threads_orig = `SELECT @@wsrep_slave_threads`
+SET GLOBAL wsrep_slave_threads= 2;
+
+--connection node_1
+CREATE PROCEDURE p1() CREATE OR REPLACE TABLE t1 ENGINE=InnoDB SELECT * FROM t2;
+PREPARE stmt1 FROM 'CREATE OR REPLACE TABLE t1 ENGINE=InnoDB SELECT * FROM t2';
+
+--let $case= 0
+while ($case < 4)
+{
+  --let $autocommit= 0
+  --let $ctas= CREATE OR REPLACE TABLE t1 ENGINE=InnoDB SELECT * FROM t2
+  if ($case == 1)
+  {
+    --let $autocommit= 1
+  }
+  if ($case == 2)
+  {
+    --let $ctas= CALL p1()
+  }
+  if ($case == 3)
+  {
+    --let $ctas= EXECUTE stmt1
+  }
+  --echo # autocommit=$autocommit, $ctas
+  --connection node_1
+  --let $wsrep_local_replays_old = `SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_replays'`
+  --eval SET SESSION autocommit= $autocommit
+
+  # Block the applier on node_1 and issue a conflicting update on node_2
+  --connection node_1a
+  --let $galera_sync_point = apply_monitor_slave_enter_sync
+  --source include/galera_set_sync_point.inc
+
+  --connection node_2
+  UPDATE t2 SET f2 = f2 + 10 WHERE f1 = 1;
+
+  --connection node_1a
+  --source include/galera_wait_sync_point.inc
+  --source include/galera_clear_sync_point.inc
+
+  # CREATE TABLE ... SELECT locks the rows of t2, is certified and waits
+  # in the commit monitor
+  --let $galera_sync_point = commit_monitor_master_enter_sync
+  --source include/galera_set_sync_point.inc
+
+  --connection node_1
+  --send_eval $ctas
+
+  --connection node_1a
+  --let $galera_sync_point = apply_monitor_slave_enter_sync commit_monitor_master_enter_sync
+  --source include/galera_wait_sync_point.inc
+  --source include/galera_clear_sync_point.inc
+
+  # The remote UPDATE BF aborts CREATE TABLE ... SELECT
+  --let $galera_sync_point = abort_trx_end
+  --source include/galera_set_sync_point.inc
+  --let $galera_sync_point = apply_monitor_slave_enter_sync
+  --source include/galera_signal_sync_point.inc
+  --let $galera_sync_point = abort_trx_end commit_monitor_master_enter_sync
+  --source include/galera_wait_sync_point.inc
+
+  --source include/galera_clear_sync_point.inc
+  --let $galera_sync_point = abort_trx_end
+  --source include/galera_signal_sync_point.inc
+  --let $galera_sync_point = commit_monitor_master_enter_sync
+  --source include/galera_signal_sync_point.inc
+
+  # CREATE TABLE ... SELECT is replayed and succeeds
+  --connection node_1
+  --reap
+  COMMIT;
+  SET SESSION autocommit= 1;
+  SELECT * FROM t1 ORDER BY f1;
+  SELECT * FROM t2 ORDER BY f1;
+
+  --let $wsrep_local_replays_new = `SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_replays'`
+  --disable_query_log
+  --eval SELECT $wsrep_local_replays_new - $wsrep_local_replays_old = 1 AS wsrep_local_replays
+  --enable_query_log
+
+  --connection node_2
+  SELECT * FROM t1 ORDER BY f1;
+  SELECT * FROM t2 ORDER BY f1;
+
+  --inc $case
+}
+
+--connection node_1a
+--disable_query_log
+--eval SET GLOBAL wsrep_slave_threads = $wsrep_slave_threads_orig
+--enable_query_log
+--disconnect node_1a
+
+--connection node_1
+DEALLOCATE PREPARE stmt1;
+DROP PROCEDURE p1;
+DROP TABLE t1, t2;
+
+--echo # End of 10.11 tests
