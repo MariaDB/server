@@ -1,0 +1,68 @@
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # MDEV-42930 heap-use-after-free in free_tmp_table() on 2nd PS
+--echo # execution after setting tmp_memory_table_size=0
+--echo #
+--echo # GROUP BY on a TEXT column, re-executed by a prepared statement or a
+--echo # stored procedure. The first execution groups in a MEMORY tmp table,
+--echo # which builds a key field for the GROUP BY column. The second
+--echo # execution groups in an Aria tmp table with a unique constraint,
+--echo # which builds no key field. Created_tmp_disk_tables shows which
+--echo # engine each execution used.
+--echo #
+
+CREATE TABLE t1 (c TEXT) ENGINE=InnoDB;
+
+--echo # Prepared statement, empty table
+PREPARE s FROM 'SELECT c FROM t1 GROUP BY c';
+FLUSH STATUS;
+--sorted_result
+EXECUTE s;
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+SET SESSION tmp_memory_table_size=0;
+--sorted_result
+EXECUTE s;
+SET SESSION tmp_memory_table_size=DEFAULT;
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+--sorted_result
+EXECUTE s;
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+DEALLOCATE PREPARE s;
+
+INSERT INTO t1 SELECT CONCAT('v', seq MOD 3) FROM seq_1_to_10;
+
+--echo # Prepared statement, non-empty table
+PREPARE s FROM 'SELECT c, COUNT(*) FROM t1 GROUP BY c';
+FLUSH STATUS;
+--sorted_result
+EXECUTE s;
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+SET SESSION tmp_memory_table_size=0;
+--sorted_result
+EXECUTE s;
+SET SESSION tmp_memory_table_size=DEFAULT;
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+--sorted_result
+EXECUTE s;
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+DEALLOCATE PREPARE s;
+
+--echo # Stored procedure
+CREATE PROCEDURE p1() SELECT c, COUNT(*) FROM t1 GROUP BY c;
+FLUSH STATUS;
+--sorted_result
+CALL p1();
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+SET SESSION tmp_memory_table_size=0;
+--sorted_result
+CALL p1();
+SET SESSION tmp_memory_table_size=DEFAULT;
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+--sorted_result
+CALL p1();
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+DROP PROCEDURE p1;
+
+DROP TABLE t1;
