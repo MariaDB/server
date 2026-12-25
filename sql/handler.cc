@@ -1481,6 +1481,14 @@ int ha_prepare(THD *thd)
   Ha_trx_info *ha_info= trans->ha_list;
   DBUG_ENTER("ha_prepare");
 
+  /*
+    A deferred MDL_BACKUP_COMMIT is taken in the binlog group commit, which
+    runs before any engine prepares.
+  */
+  DBUG_ASSERT(thd->backup_commit_lock &&
+              (thd->backup_commit_lock->ticket ||
+               (ha_info && ha_info->ht() == binlog_hton)));
+
   if (ha_info)
   {
     for (; ha_info; ha_info= ha_info->next())
@@ -1505,6 +1513,13 @@ int ha_prepare(THD *thd)
       }
     }
 
+#ifdef ENABLED_DEBUG_SYNC
+    DBUG_EXECUTE_IF("hold_slave_xa_prepare", {
+        if (thd->rgi_slave)
+          debug_sync_set_action(thd, STRING_WITH_LEN(
+                                "now SIGNAL xap_prepared WAIT_FOR xap_go"));
+      });
+#endif
     DEBUG_SYNC(thd, "at_unlog_xa_prepare");
 
     if (tc_log->unlog_xa_prepare(thd, all))
@@ -1693,6 +1708,8 @@ static bool wsrep_have_no2pc_rw_ha(Ha_trx_info* ha_list)
     stored functions or triggers. So we simply do nothing now.
     TODO: This should be fixed in later ( >= 5.1) releases.
 */
+inline Ha_trx_info* get_binlog_hton(Ha_trx_info *ha_info);
+
 int ha_commit_trans(THD *thd, bool all)
 {
   int error= 0, cookie;
@@ -1815,14 +1832,28 @@ int ha_commit_trans(THD *thd, bool all)
 
     if (!WSREP(thd))
     {
-      if (thd->mdl_context.acquire_lock(&mdl_backup,
-                                        thd->variables.lock_wait_timeout))
+      /*
+        A transaction of a parallel slave worker only publishes the request
+        here. When binlogged, the binlog group commit leader takes
+        MDL_BACKUP_COMMIT and gives each such member a copy of its ticket,
+        see MYSQL_BIN_LOG::trx_group_commit_backup_lock().
+        Otherwise the worker takes it before its engine commit, after the wait
+        for the prior commit where it has one.
+        Any other transaction takes the lock here, before the prepare.
+      */
+      if (rw_trans && thd->rgi_slave && thd->rgi_slave->is_parallel_exec)
+        thd->backup_commit_lock= &mdl_backup;     // not acquired yet
+      else
       {
-        my_error(ER_ERROR_DURING_COMMIT, MYF(0), 1);
-        ha_rollback_trans(thd, all);
-        DBUG_RETURN(1);
+        if (thd->mdl_context.acquire_lock(&mdl_backup,
+                                          thd->variables.lock_wait_timeout))
+        {
+          my_error(ER_ERROR_DURING_COMMIT, MYF(0), 1);
+          ha_rollback_trans(thd, all);
+          DBUG_RETURN(1);
+        }
+        thd->backup_commit_lock= &mdl_backup;
       }
-      thd->backup_commit_lock= &mdl_backup;
     }
     DEBUG_SYNC(thd, "ha_commit_trans_after_acquire_commit_lock");
   }
@@ -2202,13 +2233,27 @@ commit_one_phase_2(THD *thd, bool all, THD_TRANS *trans, bool is_real_trans)
       branches when afterward a duplicate GTID error out of binlog_commit()
       is generated.
     */
-    for (int binlog_err= error=
-           run_binlog_first(thd, all, trans, is_real_trans, true);
-         ha_info; ha_info= ha_info_next)
+    if ((error= run_binlog_first(thd, all, trans, is_real_trans, true)))
+      goto err;
+    /*
+      A parallel slave worker not given MDL_BACKUP_COMMIT by the binlog group
+      commit takes it now, after its wait for the prior commit.
+    */
+    if (is_real_trans && thd->backup_commit_lock &&
+        !thd->backup_commit_lock->ticket)
     {
-      if (binlog_err)
+      DBUG_ASSERT(thd->rgi_slave && thd->rgi_slave->is_parallel_exec);
+      if (thd->mdl_context.acquire_lock(thd->backup_commit_lock,
+                                        thd->variables.lock_wait_timeout))
+      {
+        my_error(ER_ERROR_DURING_COMMIT, MYF(0), 1);
+        error= 1;
         goto err;
+      }
+    }
 
+    for (; ha_info; ha_info= ha_info_next)
+    {
       handlerton *ht= ha_info->ht();
       if ((err= ht->commit(ht, thd, all)))
       {

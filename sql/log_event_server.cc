@@ -4446,6 +4446,17 @@ bool slave_execute_deferred_events(THD *thd)
 
 #if defined(HAVE_REPLICATION)
 
+/*
+  Release MDL_BACKUP_COMMIT that XA PREPARE kept until its GTID is recorded,
+  so a backup has the prepared transaction and its GTID state together.
+*/
+static void release_xa_prepare_backup_lock(THD *thd)
+{
+  if (thd->rgi_slave &&
+      thd->backup_commit_lock == &thd->rgi_slave->xa_prepare_backup_lock)
+    xa_release_backup_lock(thd);
+}
+
 int Xid_apply_log_event::do_record_gtid(THD *thd, rpl_group_info *rgi,
                                         bool in_trans, void **out_hton,
                                         bool force_err)
@@ -4580,11 +4591,15 @@ int Xid_apply_log_event::do_apply_event(rpl_group_info *rgi)
     }
 
     if ((err= do_record_gtid(thd, rgi, false, &hton, true)))
+    {
+      release_xa_prepare_backup_lock(thd);
       return err;
+    }
   }
 
   if (sub_id && (!res || wsrep_must_replay(thd)))
     rpl_global_gtid_slave_state->update_state_hash(sub_id, &gtid, hton, rgi);
+  release_xa_prepare_backup_lock(thd);
   /*
     Increment the global status commit count variable
   */
@@ -4690,7 +4705,9 @@ int XA_prepare_log_event::do_commit()
       return res;
 
     thd->lex->sql_command= SQLCOM_XA_PREPARE;
-    res= trans_xa_prepare(thd);
+    /* Keep MDL_BACKUP_COMMIT until the GTID is recorded */
+    res= trans_xa_prepare(thd, thd->rgi_slave ?
+                          &thd->rgi_slave->xa_prepare_backup_lock : NULL);
   }
   else
     res= trans_xa_commit(thd);

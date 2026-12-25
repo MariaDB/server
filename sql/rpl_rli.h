@@ -844,6 +844,11 @@ struct rpl_group_info
   /* Copy of flags3 from GTID event. */
   uint16 gtid_ev_flags_extra;
   uint64 gtid_ev_sa_seq_no;
+  /*
+    MDL_BACKUP_COMMIT request of XA PREPARE, held until its GTID is recorded,
+    see Xid_apply_log_event::do_apply_event().
+  */
+  MDL_request xa_prepare_backup_lock;
   enum {
     GTID_DUPLICATE_NULL=0,
     GTID_DUPLICATE_IGNORE=1,

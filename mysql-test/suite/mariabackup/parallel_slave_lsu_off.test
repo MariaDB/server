@@ -1,0 +1,118 @@
+--source include/have_innodb.inc
+--source include/have_binlog_format_mixed.inc
+--source include/master-slave.inc
+
+#
+# MDEV-42515: a backup taken with locks on a parallel slave that does not
+# binlog its updates (--log-slave-updates=0).
+#
+# Not binlogging, a worker gets no MDL_BACKUP_COMMIT from the binlog group
+# commit: it takes the lock itself after its wait for the prior commit, in
+# commit_one_phase_2(). Before the MDEV fixes it took the lock in
+# ha_commit_trans() and released it while it waited. The test passes either
+# way.
+#
+# A worker transaction of a single engine commits in one phase there, so it
+# is never prepared. T2 waits for its prior commit T1, which a local
+# transaction locks out, holding no MDL_BACKUP_COMMIT, so mariadb-backup
+# --backup completes. The image has T2 neither prepared nor committed: a
+# second slave server starts on it without --tc-heuristic-recover, and its
+# GTID state equals the donor's and the one recorded in the backup.
+#
+
+--connection master
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE = innodb;
+--sync_slave_with_master
+
+--source include/stop_slave.inc
+# The slave GTID state must roll back with T2
+--let $old_gtid_engine= `SELECT ENGINE FROM information_schema.tables WHERE table_schema = 'mysql' AND table_name = 'gtid_slave_pos'`
+SET STATEMENT sql_log_bin= 0 FOR ALTER TABLE mysql.gtid_slave_pos ENGINE=InnoDB;
+SET @@global.slave_parallel_threads= 2;
+SET @@global.slave_parallel_mode   = 'optimistic';
+
+--connection master
+INSERT INTO t1 VALUES (1);
+INSERT INTO t1 VALUES (2);
+--save_master_pos
+
+--echo # A local transaction locks out T1
+--connect (aux_t1,127.0.0.1,root,,test,$SLAVE_MYPORT,)
+BEGIN;
+INSERT INTO t1 VALUES (1);
+
+--connection slave
+--source include/start_slave.inc
+
+--echo # T2 waits for T1 to commit
+--let $wait_condition= SELECT count(*) = 1 FROM information_schema.processlist WHERE state = "Waiting for prior transaction to commit"
+--source include/wait_condition.inc
+
+--echo # Backup of the slave, with BACKUP STAGE locks
+--let $targetdir= $MYSQLTEST_VARDIR/tmp/backup
+--disable_result_log
+--exec $XTRABACKUP --defaults-file=$MYSQLTEST_VARDIR/my.cnf --defaults-group-suffix=.2 --backup --target-dir=$targetdir
+--enable_result_log
+# Nothing commits on the donor until T1 is released
+--let $donor_gtid= `SELECT @@global.gtid_slave_pos`
+# LOAD_FILE() needs a file readable by all
+--chmod 0644 $targetdir/xtrabackup_binlog_info
+--let $backup_gtid= `SELECT SUBSTRING_INDEX(TRIM(TRAILING CHAR(10) FROM LOAD_FILE('$targetdir/xtrabackup_binlog_info')), CHAR(9), -1)`
+
+--echo # Release T1
+--connection aux_t1
+ROLLBACK;
+--disconnect aux_t1
+
+--connection slave
+--sync_with_master
+
+--echo # Install the backup on the slave, as on a new one
+--disable_result_log
+--exec $XTRABACKUP --prepare --target-dir=$targetdir
+--enable_result_log
+--source include/stop_slave.inc
+--let $datadir_slave= `SELECT @@datadir`
+--let $rpl_server_number= 2
+--source include/rpl_stop_server.inc
+--rmdir $datadir_slave
+--disable_result_log
+--exec $XTRABACKUP --defaults-file=$MYSQLTEST_VARDIR/my.cnf --defaults-group-suffix=.2 --copy-back --datadir=$datadir_slave --target-dir=$targetdir
+--enable_result_log
+--rmdir $targetdir
+
+--echo # Nothing is prepared in it: the server starts as it is
+--source include/rpl_start_server.inc
+--source include/wait_until_connected_again.inc
+--connection slave
+SELECT * FROM t1 ORDER BY a;
+
+--echo # Its GTID state equals the donor's and the one in the backup
+--let $recipient_gtid= `SELECT @@global.gtid_slave_pos`
+--echo # donor: $donor_gtid, backup: $backup_gtid, recipient: $recipient_gtid
+if (`SELECT '$donor_gtid' <> '$backup_gtid' OR '$donor_gtid' <> '$recipient_gtid'`)
+{
+  --die The GTID states of the donor, the backup and the recipient differ
+}
+
+--echo # Replicating from that state, it gets T1 and T2
+--replace_result $MASTER_MYPORT ###
+--eval CHANGE MASTER TO MASTER_USER='root', MASTER_HOST='127.0.0.1', MASTER_PORT=$MASTER_MYPORT, MASTER_CONNECT_RETRY=1, MASTER_USE_GTID=slave_pos
+--source include/start_slave.inc
+--connection master
+--sync_slave_with_master
+--let $diff_tables= master:t1,slave:t1
+--source include/diff_tables.inc
+
+--echo # Clean up.
+--source include/stop_slave.inc
+--disable_query_log
+--eval SET STATEMENT sql_log_bin= 0 FOR ALTER TABLE mysql.gtid_slave_pos ENGINE=$old_gtid_engine
+--enable_query_log
+--source include/start_slave.inc
+
+--connection master
+DROP TABLE t1;
+--sync_slave_with_master
+
+--source include/rpl_end.inc
