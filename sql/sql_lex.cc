@@ -3524,7 +3524,35 @@ void st_select_lex_unit::exclude_level()
 
 
 /*
-  st_select_lex_node::mark_as_dependent mark all st_select_lex struct from 
+  This SELECT is uncacheable, so its unit runs again each time the
+  enclosing query evaluates it.  A SELECT of the unit whose uncacheable
+  value is 0 gets full cleanup at the end of its execution.
+  UNCACHEABLE_UNITED is the cause for a SELECT that is uncacheable
+  because another SELECT of its union is.  The other causes are set
+  because of the SELECT's own contents, such as a column of an outer
+  query for UNCACHEABLE_DEPENDENT_GENERATED or a function with a random
+  result for UNCACHEABLE_RAND.  EXPLAIN reports a later SELECT of a
+  union with UNCACHEABLE_DEPENDENT as DEPENDENT UNION and one with
+  UNCACHEABLE_UNITED as UNCACHEABLE UNION.  UNCACHEABLE_UNITED makes
+  each other SELECT keep its join buffer until the end of the
+  statement, for each execution of the unit to read.
+*/
+
+void st_select_lex::mark_siblings_uncacheable()
+{
+  for (st_select_lex *sl= master_unit()->first_select(); sl;
+       sl= sl->next_select())
+  {
+    if (sl != this &&
+        !(sl->uncacheable & (UNCACHEABLE_DEPENDENT_GENERATED |
+                             UNCACHEABLE_UNITED)))
+      sl->uncacheable|= UNCACHEABLE_UNITED;
+  }
+}
+
+
+/*
+  st_select_lex_node::mark_as_dependent mark all st_select_lex struct from
   this to 'last' as dependent
 
   SYNOPSIS
@@ -3560,13 +3588,7 @@ bool st_select_lex::mark_as_dependent(THD *thd, st_select_lex *last,
       SELECT_LEX_UNIT *munit= s->master_unit();
       munit->uncacheable= (munit->uncacheable & ~UNCACHEABLE_UNITED) |
                        UNCACHEABLE_DEPENDENT_GENERATED;
-      for (SELECT_LEX *sl= munit->first_select(); sl ; sl= sl->next_select())
-      {
-        if (sl != s &&
-            !(sl->uncacheable & (UNCACHEABLE_DEPENDENT_GENERATED |
-                                 UNCACHEABLE_UNITED)))
-          sl->uncacheable|= UNCACHEABLE_UNITED;
-      }
+      s->mark_siblings_uncacheable();
     }
 
     Item_subselect *subquery_expr= s->master_unit()->item;
@@ -5171,17 +5193,27 @@ bool st_select_lex::optimize_unflattened_subqueries(bool const_only)
         subquery_predicate->no_rows_in_result();
 
       /*
-        If any one SELECT in the subquery has UNCACHEABLE_RAND, then all
-        SELECTs should be marked as uncacheable.
+        The enclosing query evaluates this subquery for each of its
+        rows or groups.  A unit whose uncacheable value is 0 executes
+        once, and the subquery item returns the stored result for each
+        later row or group.  UNCACHEABLE_RAND or UNCACHEABLE_SIDEEFFECT
+        on the unit makes the unit execute again for each row or group.
+        A SELECT of the unit whose uncacheable value is 0 frees its join
+        buffer at the end of the first execution, before the unit's next
+        execution reads it.  The first SELECT with UNCACHEABLE_RAND or
+        UNCACHEABLE_SIDEEFFECT keeps its buffer because of that bit.
+        mark_siblings_uncacheable() on that SELECT sets
+        UNCACHEABLE_UNITED on each other SELECT lacking
+        UNCACHEABLE_DEPENDENT_GENERATED.  Every SELECT of the unit
+        then keeps its buffer, so the loop stops after that call.
       */
-      bool has_rand= false;
-      for (SELECT_LEX *sl= un->first_select(); sl && !has_rand;
-           sl= sl->next_select())
-        has_rand= sl->uncacheable & UNCACHEABLE_RAND;
-      if (has_rand)
+      for (SELECT_LEX *sl= un->first_select(); sl; sl= sl->next_select())
       {
-        for (SELECT_LEX *sl= un->first_select(); sl; sl= sl->next_select())
-          sl->uncacheable |= UNCACHEABLE_UNITED;
+        if (sl->uncacheable & (UNCACHEABLE_RAND | UNCACHEABLE_SIDEEFFECT))
+        {
+          sl->mark_siblings_uncacheable();
+          break;
+        }
       }
 
       if (is_correlated_unit)
