@@ -16,6 +16,7 @@
 
 
 #include "mariadb.h"
+#include <cmath>   /* std::isfinite */
 #include <my_sys.h>
 #include <m_string.h>
 
@@ -857,6 +858,9 @@ void Gcalc_heap::free_point_info(Gcalc_heap::Info *i,
 Gcalc_heap::Info *Gcalc_heap::new_point_info(double x, double y,
                                              gcalc_shape_info shape)
 {
+  /* e.g. a NaN coordinate in a stored GEOMETRY value */
+  if (!std::isfinite(x) || !std::isfinite(y))
+    return NULL;
   Info *result= (Info *)new_item();
   if (!result)
     return NULL;
