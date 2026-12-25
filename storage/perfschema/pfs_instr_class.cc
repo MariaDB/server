@@ -1981,9 +1981,39 @@ PFS_table_share *sanitize_table_share(PFS_table_share *unsafe)
   return global_table_share_container.sanitize(unsafe);
 }
 
+static void reset_mutex_class_waits(void)
+{
+  PFS_mutex_class *pfs= mutex_class_array;
+  PFS_mutex_class *pfs_last= mutex_class_array + mutex_class_max;
+
+  for ( ; pfs < pfs_last; pfs++)
+    pfs->m_mutex_stat.reset();
+}
+
+static void reset_rwlock_class_waits(void)
+{
+  PFS_rwlock_class *pfs= rwlock_class_array;
+  PFS_rwlock_class *pfs_last= rwlock_class_array + rwlock_class_max;
+
+  for ( ; pfs < pfs_last; pfs++)
+    pfs->m_rwlock_stat.reset();
+}
+
+static void reset_cond_class_waits(void)
+{
+  PFS_cond_class *pfs= cond_class_array;
+  PFS_cond_class *pfs_last= cond_class_array + cond_class_max;
+
+  for ( ; pfs < pfs_last; pfs++)
+    pfs->m_cond_stat.reset();
+}
+
 /** Reset the wait statistics per instrument class. */
 void reset_events_waits_by_class()
 {
+  reset_mutex_class_waits();
+  reset_rwlock_class_waits();
+  reset_cond_class_waits();
   reset_file_class_io();
   reset_socket_class_io();
   global_idle_stat.reset();

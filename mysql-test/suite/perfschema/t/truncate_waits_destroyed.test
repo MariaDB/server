@@ -1,0 +1,38 @@
+--source include/not_embedded.inc
+--source include/have_perfschema.inc
+
+--echo #
+--echo # MDEV-43967 TRUNCATE of events_waits_summary_global_by_event_name does
+--echo #            not reset counts of destroyed mutexes, rwlocks and conditions
+--echo #
+
+CREATE TABLE t1 (a INT, KEY(a)) ENGINE=Aria;
+INSERT INTO t1 VALUES (1),(2);
+DROP TABLE t1;
+DO SLEEP(0.01);
+
+UPDATE performance_schema.setup_instruments SET enabled='NO', timed='NO'
+WHERE name LIKE 'wait/synch/%';
+
+--echo # Counts of destroyed instances
+SELECT event_name, count_star >
+       (SELECT IFNULL(SUM(i.count_star), 0)
+        FROM performance_schema.events_waits_summary_by_instance i
+        WHERE i.event_name = g.event_name) AS has_destroyed
+FROM performance_schema.events_waits_summary_global_by_event_name g
+WHERE event_name IN ('wait/synch/mutex/aria/SHARE::intern_lock',
+                     'wait/synch/rwlock/aria/KEYINFO::root_lock',
+                     'wait/synch/cond/sql/Item_func_sleep::cond')
+ORDER BY event_name;
+
+TRUNCATE TABLE performance_schema.events_waits_summary_global_by_event_name;
+
+SELECT event_name, count_star, sum_timer_wait, min_timer_wait, max_timer_wait
+FROM performance_schema.events_waits_summary_global_by_event_name
+WHERE event_name IN ('wait/synch/mutex/aria/SHARE::intern_lock',
+                     'wait/synch/rwlock/aria/KEYINFO::root_lock',
+                     'wait/synch/cond/sql/Item_func_sleep::cond')
+ORDER BY event_name;
+
+UPDATE performance_schema.setup_instruments SET enabled='YES', timed='YES'
+WHERE name LIKE 'wait/synch/%';
