@@ -1008,7 +1008,7 @@ String *Item_func_spatial_collection::val_str(String *str)
 	n_points= uint4korr(data);
 	data+= 4;
 
-        if (n_points < 2 || len < 4 + n_points * POINT_DATA_SIZE)
+        if (n_points < 2 || len < 4 + (ulonglong) n_points * POINT_DATA_SIZE)
           goto err;
         
 	float8get(x1, data);
