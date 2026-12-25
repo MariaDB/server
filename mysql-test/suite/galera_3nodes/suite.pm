@@ -1,5 +1,7 @@
 package My::Suite::GALERA_3NODES;
 
+use IO::Socket::INET;
+
 use lib 'suite';
 use wsrep::common;
 
@@ -71,10 +73,26 @@ push @::global_suppressions,
 
 sub which($) { return `sh -c "command -v $_[0]"` }
 
+# Empty string if a TCP socket can listen on the address, else the reason
+sub bind_error($)
+{
+  my $addr= shift;
+  my $sock= IO::Socket::INET->new(LocalAddr => $addr, LocalPort => 0,
+                                  Proto => 'tcp', Listen => 1);
+  return "$addr: $!" unless $sock;
+  close($sock);
+  return '';
+}
+
 sub skip_combinations {
   my %skip = ();
   $skip{'include/have_mariabackup.inc'} = 'Need socket statistics utility'
             unless which("lsof") || which("sockstat") || which("ss");
+  # The nodes listen on 127.0.0.2 and 127.0.0.3, which are loopback
+  # addresses only where all of 127.0.0.0/8 is, as on Linux, not FreeBSD
+  my $bind_error= bind_error('127.0.0.2') || bind_error('127.0.0.3');
+  $skip{'t/galera_allowlist.test'} = "Needs loopback address $bind_error"
+            if $bind_error;
   %skip;
 }
 
