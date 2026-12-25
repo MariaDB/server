@@ -1,0 +1,59 @@
+#
+# MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+# the page once for every waiting lock on the page, and a few hundred
+# lock waits on one page stop all updates of that page
+#
+# A deadlock was formed while innodb_deadlock_detect=OFF. The value ON
+# must not be visible before all waiting locks have been marked.
+# Otherwise, the release of a lock on another record of the page could
+# miss the deadlock although the value is ON.
+#
+SET @save_detect= @@GLOBAL.innodb_deadlock_detect;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO t VALUES (1,0),(2,0),(3,0),(4,0);
+SET GLOBAL innodb_deadlock_detect= OFF;
+connect  a,localhost,root,,;
+BEGIN;
+UPDATE t SET v= v + 1 WHERE id = 1;
+connect  b,localhost,root,,;
+BEGIN;
+UPDATE t SET v= v + 10 WHERE id = 3;
+UPDATE t SET v= v + 10 WHERE id = 2;
+connection a;
+UPDATE t SET v= v + 1 WHERE id = 2;
+connection default;
+connection b;
+UPDATE t SET v= v + 10 WHERE id = 1;
+connection default;
+connect  s,localhost,root,,;
+SET DEBUG_SYNC= 'innodb_deadlock_detect_enable SIGNAL enabling WAIT_FOR go';
+SET GLOBAL innodb_deadlock_detect= ON;
+connection default;
+SET DEBUG_SYNC= 'now WAIT_FOR enabling';
+SELECT @@GLOBAL.innodb_deadlock_detect;
+@@GLOBAL.innodb_deadlock_detect
+0
+UPDATE t SET v= v + 100 WHERE id = 4;
+SET DEBUG_SYNC= 'now SIGNAL go';
+connection s;
+SELECT @@GLOBAL.innodb_deadlock_detect;
+@@GLOBAL.innodb_deadlock_detect
+1
+UPDATE t SET v= v + 100 WHERE id = 4;
+connection a;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+connection b;
+COMMIT;
+connection default;
+SELECT * FROM t;
+id	v
+1	10
+2	10
+3	10
+4	200
+disconnect a;
+disconnect b;
+disconnect s;
+SET DEBUG_SYNC= 'RESET';
+DROP TABLE t;
+SET GLOBAL innodb_deadlock_detect= @save_detect;

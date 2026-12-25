@@ -1,0 +1,80 @@
+--source include/have_innodb.inc
+--source include/count_sessions.inc
+
+--echo #
+--echo # MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+--echo # the page once for every waiting lock on the page, and a few hundred
+--echo # lock waits on one page stop all updates of that page
+--echo #
+--echo # XA PREPARE of a releases a lock and makes w wait for b, which closes
+--echo # a cycle. Cancelling the wait of c, which is also waiting for b, must
+--echo # not prevent the deadlock from being reported.
+--echo #
+
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO t VALUES (1,0),(2,0),(3,0);
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO u VALUES (1,0),(2,0);
+CREATE TABLE v (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO v VALUES (1,0),(2,0);
+
+connect (a,localhost,root,,);
+XA START 'a';
+UPDATE v SET v= v + 1 WHERE id = 2;
+SELECT id FROM t WHERE id = 1 LOCK IN SHARE MODE;
+connect (b,localhost,root,,);
+BEGIN;
+SELECT id FROM t WHERE id = 1 LOCK IN SHARE MODE;
+SELECT id FROM v WHERE id = 1 FOR UPDATE;
+
+--echo # w waits for a, c waits for b, and b waits for w.
+connect (w,localhost,root,,);
+BEGIN;
+UPDATE u SET v= v + 1;
+send UPDATE t SET v= v + 1 WHERE id = 1;
+connect (c,localhost,root,,);
+let $c_id= `SELECT CONNECTION_ID()`;
+send UPDATE v SET v= v + 1 WHERE id = 1;
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 2 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+connection b;
+send UPDATE u SET v= v + 1 WHERE id = 1;
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 3 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+
+connection a;
+XA END 'a';
+XA PREPARE 'a';
+connection default;
+--replace_result $c_id C_ID
+eval KILL QUERY $c_id;
+connection c;
+--error ER_QUERY_INTERRUPTED
+reap;
+connection default;
+--echo # Release a lock on another record of the page.
+UPDATE t SET v= v + 1 WHERE id = 3;
+
+connection b;
+--error ER_LOCK_DEADLOCK
+reap;
+connection w;
+reap;
+COMMIT;
+connection a;
+XA COMMIT 'a';
+
+connection default;
+SELECT * FROM t;
+SELECT * FROM u;
+SELECT * FROM v;
+disconnect a;
+disconnect b;
+disconnect c;
+disconnect w;
+DROP TABLE t, u, v;
+--source include/wait_until_count_sessions.inc

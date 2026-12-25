@@ -74,23 +74,11 @@ lock_rec_set_nth_bit(
 	lock_t*	lock,	/*!< in: record lock */
 	ulint	i)	/*!< in: index of the bit */
 {
-	ulint	byte_index;
-	ulint	bit_index;
-
 	ut_ad(!lock->is_table());
 	ut_ad(i < lock->un_member.rec_lock.n_bits);
 
-	byte_index = i / 8;
-	bit_index = i % 8;
-
-#if defined __GNUC__ && !defined __clang__ && __GNUC__ < 8
-# pragma GCC diagnostic push
-# pragma GCC diagnostic ignored "-Wconversion" /* GCC 4 and 5 need this here */
-#endif
-	((byte*) &lock[1])[byte_index] |= static_cast<byte>(1 << bit_index);
-#if defined __GNUC__ && !defined __clang__ && __GNUC__ < 8
-# pragma GCC diagnostic pop
-#endif
+	reinterpret_cast<size_t*>(&lock[1])[i / lock_rec_t::WORD_BITS]
+		|= size_t{1} << (i % lock_rec_t::WORD_BITS);
 #ifdef SUX_LOCK_GENERIC
 	ut_ad(lock_sys.is_writer() || lock->trx->mutex_is_owner());
 #else
@@ -153,8 +141,6 @@ lock_rec_get_nth_bit(
 	const lock_t*	lock,	/*!< in: record lock */
 	ulint		i)	/*!< in: index of the bit */
 {
-	const byte*     b;
-
 	ut_ad(!lock->is_table());
 
 	if (i >= lock->un_member.rec_lock.n_bits) {
@@ -162,9 +148,10 @@ lock_rec_get_nth_bit(
 		return(FALSE);
 	}
 
-	b = ((const byte*) &lock[1]) + (i / 8);
+	const size_t*	b = reinterpret_cast<const size_t*>(&lock[1])
+		+ i / lock_rec_t::WORD_BITS;
 
-	return(1 & *b >> (i % 8));
+	return(1 & *b >> (i % lock_rec_t::WORD_BITS));
 }
 
 /*********************************************************************//**

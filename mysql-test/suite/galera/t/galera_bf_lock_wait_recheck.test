@@ -1,0 +1,98 @@
+#
+# MDEV-43271 Releasing an InnoDB record lock walks the lock list of the page
+# once for every waiting lock on the page, and a few hundred lock waits on one
+# page stop all updates of that page
+#
+# Whether an applier has to wait for a lock depends on the state of the
+# transaction that holds the lock, and can change while the lock queue does
+# not. Every release of a lock on another record of the page must therefore
+# check the waiting lock of the applier. Innodb_lock_rec_grant_checks (debug
+# builds only) counts the waiting locks that were checked.
+#
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+
+--connection node_1
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO t VALUES (1,0),(2,0),(3,0);
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO u VALUES (1,0),(2,0);
+
+# The lock wait of a local transaction does not depend on the state of other
+# transactions, and is not checked when a lock on another record is released.
+--connect node_1_victim, 127.0.0.1, root, , test, $NODE_MYPORT_1
+BEGIN;
+UPDATE t SET v = v + 1 WHERE id = 1;
+--connect node_1_local, 127.0.0.1, root, , test, $NODE_MYPORT_1
+BEGIN;
+--send UPDATE t SET v = v + 1 WHERE id = 1
+--connection node_1
+SET SESSION wsrep_sync_wait = 0;
+--let $wait_condition = SELECT VARIABLE_VALUE = 1 FROM information_schema.GLOBAL_STATUS WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS'
+--source include/wait_condition.inc
+BEGIN;
+SELECT * FROM t WHERE id = 3 FOR UPDATE;
+--let $c0 = query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_lock_rec_grant_checks', Value, 1)
+ROLLBACK;
+--let $c1 = query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_lock_rec_grant_checks', Value, 1)
+--let $checks = `SELECT $c1 - $c0`
+--echo local transaction, waiting locks checked: $checks
+--connection node_1_victim
+ROLLBACK;
+--connection node_1_local
+--reap
+ROLLBACK;
+
+# The victim holds a lock on row 1 of t and will stop twice: before it
+# requests a lock on u, so that it can be aborted by the applier, and in its
+# rollback, before it releases its locks.
+--connection node_1_victim
+BEGIN;
+UPDATE t SET v = v + 1 WHERE id = 1;
+SET DEBUG_SYNC = 'row_search_before_rec_lock SIGNAL victim_at_lock WAIT_FOR victim_cont';
+SET DEBUG_SYNC = 'trx_t_release_locks_enter SIGNAL victim_at_release WAIT_FOR victim_release';
+--send UPDATE u SET v = v + 1 WHERE id > 0
+
+--connection node_1
+SET DEBUG_SYNC = 'now WAIT_FOR victim_at_lock';
+--let $bf_before = `SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_bf_aborts'`
+
+--connection node_2
+UPDATE t SET v = v + 100 WHERE id = 1;
+
+--connection node_1
+--let $wait_condition = SELECT VARIABLE_VALUE > $bf_before FROM information_schema.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_bf_aborts'
+--source include/wait_condition.inc
+--let $wait_condition = SELECT VARIABLE_VALUE = 1 FROM information_schema.GLOBAL_STATUS WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS'
+--source include/wait_condition.inc
+SET DEBUG_SYNC = 'now SIGNAL victim_cont';
+SET DEBUG_SYNC = 'now WAIT_FOR victim_at_release';
+
+# The applier is waiting for row 1. Each rollback releases a lock on row 3.
+--let $i = 1
+while ($i <= 3)
+{
+  BEGIN;
+  SELECT * FROM t WHERE id = 3 FOR UPDATE;
+  --let $c0 = query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_lock_rec_grant_checks', Value, 1)
+  ROLLBACK;
+  --let $c1 = query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_lock_rec_grant_checks', Value, 1)
+  --let $checks = `SELECT $c1 - $c0`
+  --echo release $i, waiting locks checked: $checks
+  --inc $i
+}
+SET DEBUG_SYNC = 'now SIGNAL victim_release';
+
+--connection node_1_victim
+--error ER_LOCK_DEADLOCK
+--reap
+
+--connection node_1
+SET DEBUG_SYNC = 'RESET';
+SET SESSION wsrep_sync_wait = DEFAULT;
+SELECT * FROM t;
+DROP TABLE t, u;
+--disconnect node_1_victim
+--disconnect node_1_local

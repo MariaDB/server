@@ -1,0 +1,70 @@
+connection node_2;
+connection node_1;
+connection node_1;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO t VALUES (1,0),(2,0),(3,0);
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO u VALUES (1,0),(2,0);
+connect node_1_victim, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+BEGIN;
+UPDATE t SET v = v + 1 WHERE id = 1;
+connect node_1_local, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+BEGIN;
+UPDATE t SET v = v + 1 WHERE id = 1;
+connection node_1;
+SET SESSION wsrep_sync_wait = 0;
+BEGIN;
+SELECT * FROM t WHERE id = 3 FOR UPDATE;
+id	v
+3	0
+ROLLBACK;
+local transaction, waiting locks checked: 0
+connection node_1_victim;
+ROLLBACK;
+connection node_1_local;
+ROLLBACK;
+connection node_1_victim;
+BEGIN;
+UPDATE t SET v = v + 1 WHERE id = 1;
+SET DEBUG_SYNC = 'row_search_before_rec_lock SIGNAL victim_at_lock WAIT_FOR victim_cont';
+SET DEBUG_SYNC = 'trx_t_release_locks_enter SIGNAL victim_at_release WAIT_FOR victim_release';
+UPDATE u SET v = v + 1 WHERE id > 0;
+connection node_1;
+SET DEBUG_SYNC = 'now WAIT_FOR victim_at_lock';
+connection node_2;
+UPDATE t SET v = v + 100 WHERE id = 1;
+connection node_1;
+SET DEBUG_SYNC = 'now SIGNAL victim_cont';
+SET DEBUG_SYNC = 'now WAIT_FOR victim_at_release';
+BEGIN;
+SELECT * FROM t WHERE id = 3 FOR UPDATE;
+id	v
+3	0
+ROLLBACK;
+release 1, waiting locks checked: 1
+BEGIN;
+SELECT * FROM t WHERE id = 3 FOR UPDATE;
+id	v
+3	0
+ROLLBACK;
+release 2, waiting locks checked: 1
+BEGIN;
+SELECT * FROM t WHERE id = 3 FOR UPDATE;
+id	v
+3	0
+ROLLBACK;
+release 3, waiting locks checked: 1
+SET DEBUG_SYNC = 'now SIGNAL victim_release';
+connection node_1_victim;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+connection node_1;
+SET DEBUG_SYNC = 'RESET';
+SET SESSION wsrep_sync_wait = DEFAULT;
+SELECT * FROM t;
+id	v
+1	100
+2	0
+3	0
+DROP TABLE t, u;
+disconnect node_1_victim;
+disconnect node_1_local;

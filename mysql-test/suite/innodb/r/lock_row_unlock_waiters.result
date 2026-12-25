@@ -1,0 +1,194 @@
+#
+# MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+# the page once for every waiting lock on the page, and a few hundred
+# lock waits on one page stop all updates of that page
+#
+# A READ COMMITTED scan unlocks a row that does not match while other
+# transactions are waiting for the row, or an insert of the row is
+# rolled back. The scan stops in GET_LOCK() while it holds a lock on
+# row 1.
+#
+SET @save_detect= @@GLOBAL.innodb_deadlock_detect;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO t VALUES (1,0),(2,0),(3,0),(4,0);
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO u VALUES (1,0),(2,0);
+connect  a,localhost,root,,;
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;
+connect  b,localhost,root,,;
+connect  w1,localhost,root,,;
+connect  w2,localhost,root,,;
+connection default;
+#
+# No other lock: the waiting lock is granted by the unlock.
+#
+SELECT GET_LOCK('scan', 0);
+GET_LOCK('scan', 0)
+1
+connection a;
+BEGIN;
+SELECT id FROM t WHERE id < 3 AND GET_LOCK('scan', 600) = 0
+LOCK IN SHARE MODE;
+connection default;
+connection w1;
+UPDATE t SET v= v + 1 WHERE id = 1;
+connection default;
+SELECT RELEASE_LOCK('scan');
+RELEASE_LOCK('scan')
+1
+connection w1;
+connection a;
+id
+COMMIT;
+DO RELEASE_ALL_LOCKS();
+#
+# b holds a lock too, and is not waiting: w1 is granted when b commits.
+#
+connection default;
+SELECT GET_LOCK('scan', 0);
+GET_LOCK('scan', 0)
+1
+connection a;
+BEGIN;
+SELECT id FROM t WHERE id < 3 AND GET_LOCK('scan', 600) = 0
+LOCK IN SHARE MODE;
+connection default;
+connection b;
+BEGIN;
+SELECT id FROM t WHERE id = 1 LOCK IN SHARE MODE;
+id
+1
+connection w1;
+UPDATE t SET v= v + 1 WHERE id = 1;
+connection default;
+SELECT RELEASE_LOCK('scan');
+RELEASE_LOCK('scan')
+1
+connection a;
+id
+COMMIT;
+DO RELEASE_ALL_LOCKS();
+SHOW GLOBAL STATUS LIKE 'Innodb_row_lock_current_waits';
+Variable_name	Value
+Innodb_row_lock_current_waits	1
+connection b;
+COMMIT;
+connection w1;
+#
+# w1 and w2 wait for a, and then for b, which waits for w1. The
+# deadlock is found, but not while innodb_deadlock_detect=OFF.
+#
+connection default;
+SET GLOBAL innodb_deadlock_detect= 1;
+SELECT GET_LOCK('scan', 0);
+GET_LOCK('scan', 0)
+1
+connection a;
+BEGIN;
+SELECT id FROM t WHERE id < 3 AND GET_LOCK('scan', 600) = 0
+LOCK IN SHARE MODE;
+connection default;
+connection b;
+BEGIN;
+SELECT id FROM t WHERE id = 1 LOCK IN SHARE MODE;
+id
+1
+connection w1;
+BEGIN;
+UPDATE u SET v= v + 1;
+UPDATE t SET v= v + 1 WHERE id = 1;
+connection default;
+connection w2;
+UPDATE t SET v= v + 1 WHERE id = 1;
+connection default;
+connection b;
+UPDATE u SET v= v + 1 WHERE id = 1;
+connection default;
+SELECT RELEASE_LOCK('scan');
+RELEASE_LOCK('scan')
+1
+connection a;
+id
+COMMIT;
+DO RELEASE_ALL_LOCKS();
+UPDATE t SET v= v + 1 WHERE id = 4;
+connection b;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+connection w1;
+COMMIT;
+connection w2;
+connection default;
+SET GLOBAL innodb_deadlock_detect= 0;
+SELECT GET_LOCK('scan', 0);
+GET_LOCK('scan', 0)
+1
+connection a;
+BEGIN;
+SELECT id FROM t WHERE id < 3 AND GET_LOCK('scan', 600) = 0
+LOCK IN SHARE MODE;
+connection default;
+connection b;
+BEGIN;
+SELECT id FROM t WHERE id = 1 LOCK IN SHARE MODE;
+id
+1
+connection w1;
+BEGIN;
+UPDATE u SET v= v + 1;
+UPDATE t SET v= v + 1 WHERE id = 1;
+connection default;
+connection w2;
+UPDATE t SET v= v + 1 WHERE id = 1;
+connection default;
+connection b;
+UPDATE u SET v= v + 1 WHERE id = 1;
+connection default;
+SELECT RELEASE_LOCK('scan');
+RELEASE_LOCK('scan')
+1
+connection a;
+id
+COMMIT;
+DO RELEASE_ALL_LOCKS();
+UPDATE t SET v= v + 1 WHERE id = 4;
+deadlocks while OFF: 0
+SET GLOBAL innodb_deadlock_detect= ON;
+UPDATE t SET v= v + 1 WHERE id = 4;
+connection b;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+connection w1;
+COMMIT;
+connection w2;
+#
+# An insert is rolled back while w1 and w2 are waiting for the row.
+#
+connection b;
+BEGIN;
+INSERT INTO t VALUES (10,0);
+connection w1;
+UPDATE t SET v= v + 1 WHERE id = 10;
+connection w2;
+SELECT * FROM t WHERE id = 10 LOCK IN SHARE MODE;
+connection default;
+connection b;
+ROLLBACK;
+connection w1;
+connection w2;
+id	v
+connection default;
+SELECT * FROM t;
+id	v
+1	6
+2	0
+3	0
+4	3
+SELECT * FROM u;
+id	v
+1	2
+2	2
+disconnect a;
+disconnect b;
+disconnect w1;
+disconnect w2;
+DROP TABLE t, u;
+SET GLOBAL innodb_deadlock_detect= @save_detect;

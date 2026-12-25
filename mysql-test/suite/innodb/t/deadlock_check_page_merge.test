@@ -1,0 +1,85 @@
+--source include/have_innodb.inc
+--source include/have_innodb_16k.inc
+--source include/count_sessions.inc
+
+--echo #
+--echo # MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+--echo # the page once for every waiting lock on the page, and a few hundred
+--echo # lock waits on one page stop all updates of that page
+--echo #
+--echo # When a page is merged to its left sibling, a lock is merged into
+--echo # an earlier lock object that its transaction has on that page. If w
+--echo # now waits for b instead of a, that must be noticed, because it can
+--echo # close a cycle.
+--echo #
+
+CREATE TABLE t (id INT PRIMARY KEY, f VARCHAR(4000)) ENGINE=InnoDB
+CHARACTER SET latin1 STATS_PERSISTENT=0;
+INSERT INTO t VALUES (10,REPEAT('a',3000)),(20,REPEAT('a',3000)),
+  (30,REPEAT('a',3000)),(40,REPEAT('a',3000));
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO u VALUES (1,0),(2,0),(3,0),(4,0),(5,0);
+
+--echo # The second insert splits the page. 10 is on the left page, and 40
+--echo # is on the right page.
+SET GLOBAL innodb_monitor_enable= 'index_page_merge_successful';
+BEGIN;
+SELECT id FROM t WHERE id = 10 FOR UPDATE;
+INSERT INTO t VALUES (22,REPEAT('b',3000));
+INSERT INTO t VALUES (24,REPEAT('b',3000));
+
+--echo # b locks a gap on the left page, and a and b lock the gap before 40.
+connect (b,localhost,root,,);
+BEGIN;
+SELECT id FROM t WHERE id = 15 FOR UPDATE;
+connect (a,localhost,root,,);
+BEGIN;
+SELECT id FROM t WHERE id = 35 FOR UPDATE;
+connection b;
+SELECT id FROM t WHERE id = 35 FOR UPDATE;
+
+--echo # w waits for a, and b waits for w.
+connect (w,localhost,root,,);
+BEGIN;
+UPDATE u SET v= v + 1;
+send INSERT INTO t VALUES (36,'');
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 1 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+connection b;
+send UPDATE u SET v= v + 1 WHERE id = 1;
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 2 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+
+--echo # The rollback of the inserts merges the pages.
+ROLLBACK;
+SELECT COUNT > 0 FROM information_schema.INNODB_METRICS
+WHERE NAME = 'index_page_merge_successful';
+
+connection b;
+--error ER_LOCK_DEADLOCK
+reap;
+connection a;
+COMMIT;
+connection w;
+reap;
+COMMIT;
+
+connection default;
+SELECT id, LENGTH(f) FROM t;
+SELECT * FROM u;
+disconnect a;
+disconnect b;
+disconnect w;
+DROP TABLE t, u;
+SET GLOBAL innodb_monitor_disable= 'index_page_merge_successful';
+SET GLOBAL innodb_monitor_reset_all= 'index_page_merge_successful';
+--disable_warnings
+SET GLOBAL innodb_monitor_enable= default;
+SET GLOBAL innodb_monitor_disable= default;
+SET GLOBAL innodb_monitor_reset_all= default;
+--enable_warnings
+--source include/wait_until_count_sessions.inc

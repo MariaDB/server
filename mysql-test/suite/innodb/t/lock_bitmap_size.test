@@ -1,0 +1,141 @@
+--source include/have_innodb.inc
+--source include/have_innodb_16k.inc
+--source include/have_sequence.inc
+--source include/count_sessions.inc
+
+--echo #
+--echo # MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+--echo # the page once for every waiting lock on the page, and a few hundred
+--echo # lock waits on one page stop all updates of that page
+--echo #
+--echo # The number of records that a lock object can cover is the number of
+--echo # records on the page when the object is created, rounded up to entire
+--echo # bytes, plus 64. It determines the number of lock objects of a
+--echo # transaction, which is part of its weight in a deadlock.
+--echo #
+
+--echo # The first 8 record locks of a transaction can be in a pool, where the
+--echo # size of the bitmap depends on the size of a cache line of the processor,
+--echo # and not on the page. Table p has 2 records on each page: a transaction
+--echo # that locks every second record has used up the pool.
+CREATE TABLE p (id INT PRIMARY KEY, f VARCHAR(8000)) ENGINE=InnoDB
+CHARACTER SET latin1 STATS_PERSISTENT=0;
+INSERT INTO p SELECT seq, REPEAT('a',8000) FROM seq_1_to_16;
+let $use_pool= SELECT id FROM p FORCE INDEX (PRIMARY)
+WHERE id IN (1, 3, 5, 7, 9, 11, 13, 15) FOR UPDATE;
+
+CREATE TABLE t (id INT PRIMARY KEY) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO t SELECT seq FROM seq_1_to_330;
+
+--echo # 332 records with infimum and supremum: heap numbers 0 to 399
+connect (a,localhost,root,,);
+BEGIN;
+eval $use_pool;
+SELECT id FROM t WHERE id = 1 FOR UPDATE;
+
+connection default;
+INSERT INTO t SELECT seq FROM seq_331_to_420;
+
+connection a;
+let $id= `SELECT CONNECTION_ID()`;
+--echo # heap number 399: the same lock object
+SELECT id FROM t WHERE id = 398 FOR UPDATE;
+let $wait_condition= SELECT trx_rows_locked = 10 FROM information_schema.INNODB_TRX
+  WHERE trx_mysql_thread_id = $id;
+--source include/wait_condition.inc
+SELECT trx_lock_structs, trx_rows_locked FROM information_schema.INNODB_TRX
+WHERE trx_mysql_thread_id = CONNECTION_ID();
+--echo # heap number 400: another lock object
+SELECT id FROM t WHERE id = 399 FOR UPDATE;
+let $wait_condition= SELECT trx_rows_locked = 11 FROM information_schema.INNODB_TRX
+  WHERE trx_mysql_thread_id = $id;
+--source include/wait_condition.inc
+SELECT trx_lock_structs, trx_rows_locked FROM information_schema.INNODB_TRX
+WHERE trx_mysql_thread_id = CONNECTION_ID();
+COMMIT;
+disconnect a;
+
+connection default;
+DROP TABLE t;
+
+--echo #
+--echo # MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+--echo # the page once for every waiting lock on the page, and a few hundred
+--echo # lock waits on one page stop all updates of that page
+--echo #
+--echo # A page is reorganized while a lock object covers heap number 399,
+--echo # which is in the last, incomplete word of its bitmap. The record must
+--echo # remain locked.
+--echo #
+CREATE TABLE t (id INT PRIMARY KEY, f VARCHAR(4000)) ENGINE=InnoDB
+CHARACTER SET latin1 STATS_PERSISTENT=0;
+INSERT INTO t SELECT seq, IF(seq = 2, REPEAT('a',3000), '') FROM seq_1_to_330;
+connect (a,localhost,root,,);
+BEGIN;
+eval $use_pool;
+SELECT id FROM t WHERE id = 1 FOR UPDATE;
+connection default;
+INSERT INTO t SELECT seq, '' FROM seq_331_to_420;
+connection a;
+SELECT id FROM t WHERE id = 398 FOR UPDATE;
+connection default;
+SET GLOBAL innodb_monitor_enable= 'index_page_reorg_successful';
+SET GLOBAL innodb_monitor_enable= 'index_page_splits';
+UPDATE t SET f= '' WHERE id = 2;
+INSERT INTO t VALUES (1000, REPEAT('b',4000));
+SELECT name, count FROM information_schema.INNODB_METRICS
+WHERE name IN ('index_page_reorg_successful', 'index_page_splits') ORDER BY name;
+--error ER_LOCK_WAIT_TIMEOUT
+SELECT id FROM t WHERE id = 398 FOR UPDATE NOWAIT;
+SELECT id FROM t WHERE id = 397 FOR UPDATE NOWAIT;
+connection a;
+COMMIT;
+connection default;
+SET GLOBAL innodb_monitor_disable= 'index_page_reorg_successful';
+SET GLOBAL innodb_monitor_disable= 'index_page_splits';
+SET GLOBAL innodb_monitor_reset_all= 'index_page_reorg_successful';
+SET GLOBAL innodb_monitor_reset_all= 'index_page_splits';
+--disable_warnings
+SET GLOBAL innodb_monitor_enable= DEFAULT;
+SET GLOBAL innodb_monitor_disable= DEFAULT;
+SET GLOBAL innodb_monitor_reset_all= DEFAULT;
+--enable_warnings
+
+--echo #
+--echo # MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+--echo # the page once for every waiting lock on the page, and a few hundred
+--echo # lock waits on one page stop all updates of that page
+--echo #
+--echo # The next transaction of a connection reuses the memory of the lock
+--echo # objects. A lock on heap number 410 of a page with 423 records must not
+--echo # leave a bit in the last word of the 400 bits of the next lock, which
+--echo # is a waiting lock on a page with 332 records. Debug builds
+--echo # check that a waiting lock is on exactly one record.
+--echo #
+CREATE TABLE s (id INT PRIMARY KEY) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO s SELECT seq FROM seq_1_to_330;
+connect (h,localhost,root,,);
+BEGIN;
+SELECT id FROM s WHERE id = 1 FOR UPDATE;
+connection a;
+BEGIN;
+eval $use_pool;
+SELECT id FROM t WHERE id = 409 FOR UPDATE;
+COMMIT;
+BEGIN;
+eval $use_pool;
+send SELECT id FROM s WHERE id = 1 FOR UPDATE;
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 1 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+connection h;
+COMMIT;
+connection a;
+reap;
+COMMIT;
+connection default;
+disconnect a;
+disconnect h;
+DROP TABLE s, t, p;
+--source include/wait_until_count_sessions.inc

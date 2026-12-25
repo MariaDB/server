@@ -1,0 +1,166 @@
+#
+# MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+# the page once for every waiting lock on the page, and a few hundred
+# lock waits on one page stop all updates of that page
+#
+# Releasing a record lock checks for a grant only the waiting locks
+# on the records that the released lock covers. Waiting locks on the
+# other records of the page are not checked. Innodb_lock_rec_grant_checks
+# (debug builds only) counts the waiting locks that were checked.
+#
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0);
+#
+# Commit: h1 holds row 1, h2 holds rows 2 to 5, one waiter per row.
+#
+connect  h1,localhost,root,,;
+BEGIN;
+UPDATE t SET v= v + 1 WHERE id= 1;
+connect  h2,localhost,root,,;
+BEGIN;
+UPDATE t SET v= v + 1 WHERE id= 2;
+UPDATE t SET v= v + 1 WHERE id= 3;
+UPDATE t SET v= v + 1 WHERE id= 4;
+UPDATE t SET v= v + 1 WHERE id= 5;
+connect  w$i,localhost,root,,;
+UPDATE t SET v= v + 1 WHERE id= 1;
+connect  w$i,localhost,root,,;
+UPDATE t SET v= v + 1 WHERE id= 2;
+connect  w$i,localhost,root,,;
+UPDATE t SET v= v + 1 WHERE id= 3;
+connect  w$i,localhost,root,,;
+UPDATE t SET v= v + 1 WHERE id= 4;
+connect  w$i,localhost,root,,;
+UPDATE t SET v= v + 1 WHERE id= 5;
+connection default;
+# The commit of h1 checks only the waiter on row 1, and the commit
+# of that waiter checks no waiting lock.
+connection h1;
+COMMIT;
+connection w1;
+connection default;
+waiting locks checked: 1
+# The commit of h2 checks and grants the 4 waiters on rows 2 to 5.
+connection h2;
+COMMIT;
+connection w2;
+connection w3;
+connection w4;
+connection w5;
+connection default;
+waiting locks checked: 4
+SELECT * FROM t;
+id	v
+1	2
+2	2
+3	2
+4	2
+5	2
+6	0
+7	0
+8	0
+#
+# Cancel: h1 holds a shared lock on row 7 and an exclusive lock on
+# row 8. wa waits for an exclusive lock on row 7, wb waits behind wa
+# for a shared lock on row 7, and wc waits for row 8.
+#
+connection h1;
+BEGIN;
+SELECT v FROM t WHERE id= 7 LOCK IN SHARE MODE;
+v
+0
+UPDATE t SET v= v + 1 WHERE id= 8;
+connect  wa,localhost,root,,;
+UPDATE t SET v= v + 1 WHERE id= 7;
+connection default;
+connect  wb,localhost,root,,;
+SELECT v FROM t WHERE id= 7 LOCK IN SHARE MODE;
+connect  wc,localhost,root,,;
+UPDATE t SET v= v + 1 WHERE id= 8;
+connection default;
+# Cancelling the lock wait of wa checks and grants wb, whose shared
+# lock is compatible with the one of h1. The waiter on row 8 is not
+# checked.
+KILL QUERY $wa_id;
+connection wa;
+ERROR 70100: Query execution was interrupted
+connection wb;
+v
+0
+connection default;
+waiting locks checked: 1
+# The commit of h1 checks and grants the waiter on row 8.
+connection h1;
+COMMIT;
+connection wc;
+connection default;
+waiting locks checked: 1
+SELECT * FROM t;
+id	v
+1	2
+2	2
+3	2
+4	2
+5	2
+6	0
+7	0
+8	2
+#
+# Large page: h1 holds rows 100 and 364, h2 holds rows 36, 101 and
+# 108, one waiter per row. The positions of these rows in the lock
+# bitmap differ by multiples of 8 and 64.
+#
+INSERT INTO t SELECT seq, 0 FROM seq_9_to_400;
+connection h1;
+BEGIN;
+UPDATE t SET v= 10 WHERE id= 100;
+UPDATE t SET v= 10 WHERE id= 364;
+connection h2;
+BEGIN;
+UPDATE t SET v= 10 WHERE id= 36;
+UPDATE t SET v= 10 WHERE id= 101;
+UPDATE t SET v= 10 WHERE id= 108;
+connection w1;
+UPDATE t SET v= v + 1 WHERE id= 36;
+connection w2;
+UPDATE t SET v= v + 1 WHERE id= 100;
+connection w3;
+UPDATE t SET v= v + 1 WHERE id= 101;
+connection w4;
+UPDATE t SET v= v + 1 WHERE id= 108;
+connection w5;
+UPDATE t SET v= v + 1 WHERE id= 364;
+connection default;
+# The commit of h1 checks and grants the waiters on rows 100 and 364.
+connection h1;
+COMMIT;
+connection w2;
+connection w5;
+connection default;
+waiting locks checked: 2
+# The commit of h2 checks and grants the other 3 waiters.
+connection h2;
+COMMIT;
+connection w1;
+connection w3;
+connection w4;
+connection default;
+waiting locks checked: 3
+SELECT * FROM t WHERE v >= 10;
+id	v
+36	11
+100	11
+101	11
+108	11
+364	11
+disconnect h1;
+disconnect h2;
+disconnect w1;
+disconnect w2;
+disconnect w3;
+disconnect w4;
+disconnect w5;
+disconnect wa;
+disconnect wb;
+disconnect wc;
+DROP TABLE t;

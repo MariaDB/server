@@ -1,0 +1,51 @@
+--source include/have_innodb.inc
+--source include/have_debug.inc
+--source include/count_sessions.inc
+
+--echo #
+--echo # MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+--echo # the page once for every waiting lock on the page, and a few hundred
+--echo # lock waits on one page stop all updates of that page
+--echo #
+--echo # When an insert has to wait for a lock on the supremum, the conflict
+--echo # check of the new request can differ from the later ones in parallel
+--echo # replication. The next release of a lock on another record of the page
+--echo # must therefore check the waiting insert once.
+--echo # Innodb_lock_rec_grant_checks (debug builds only) counts the waiting
+--echo # locks that were checked.
+--echo #
+
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO t VALUES (1,0),(2,0),(3,0);
+
+connect (h,localhost,root,,);
+BEGIN;
+SELECT id FROM t WHERE id > 3 FOR UPDATE;
+connect (w,localhost,root,,);
+send INSERT INTO t VALUES (4,0);
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 1 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+
+let $i= 1;
+while ($i <= 2)
+{
+  let $c0= query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_lock_rec_grant_checks', Value, 1);
+  UPDATE t SET v= v + 1 WHERE id = 1;
+  let $c1= query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_lock_rec_grant_checks', Value, 1);
+  let $checks= `SELECT $c1 - $c0`;
+  --echo release $i, waiting locks checked: $checks
+  inc $i;
+}
+
+connection h;
+COMMIT;
+connection w;
+reap;
+connection default;
+SELECT * FROM t;
+disconnect h;
+disconnect w;
+DROP TABLE t;
+--source include/wait_until_count_sessions.inc

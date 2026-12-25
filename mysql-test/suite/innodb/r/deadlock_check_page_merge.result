@@ -1,0 +1,82 @@
+#
+# MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+# the page once for every waiting lock on the page, and a few hundred
+# lock waits on one page stop all updates of that page
+#
+# When a page is merged to its left sibling, a lock is merged into
+# an earlier lock object that its transaction has on that page. If w
+# now waits for b instead of a, that must be noticed, because it can
+# close a cycle.
+#
+CREATE TABLE t (id INT PRIMARY KEY, f VARCHAR(4000)) ENGINE=InnoDB
+CHARACTER SET latin1 STATS_PERSISTENT=0;
+INSERT INTO t VALUES (10,REPEAT('a',3000)),(20,REPEAT('a',3000)),
+(30,REPEAT('a',3000)),(40,REPEAT('a',3000));
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO u VALUES (1,0),(2,0),(3,0),(4,0),(5,0);
+# The second insert splits the page. 10 is on the left page, and 40
+# is on the right page.
+SET GLOBAL innodb_monitor_enable= 'index_page_merge_successful';
+BEGIN;
+SELECT id FROM t WHERE id = 10 FOR UPDATE;
+id
+10
+INSERT INTO t VALUES (22,REPEAT('b',3000));
+INSERT INTO t VALUES (24,REPEAT('b',3000));
+# b locks a gap on the left page, and a and b lock the gap before 40.
+connect  b,localhost,root,,;
+BEGIN;
+SELECT id FROM t WHERE id = 15 FOR UPDATE;
+id
+connect  a,localhost,root,,;
+BEGIN;
+SELECT id FROM t WHERE id = 35 FOR UPDATE;
+id
+connection b;
+SELECT id FROM t WHERE id = 35 FOR UPDATE;
+id
+# w waits for a, and b waits for w.
+connect  w,localhost,root,,;
+BEGIN;
+UPDATE u SET v= v + 1;
+INSERT INTO t VALUES (36,'');
+connection default;
+connection b;
+UPDATE u SET v= v + 1 WHERE id = 1;
+connection default;
+# The rollback of the inserts merges the pages.
+ROLLBACK;
+SELECT COUNT > 0 FROM information_schema.INNODB_METRICS
+WHERE NAME = 'index_page_merge_successful';
+COUNT > 0
+1
+connection b;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+connection a;
+COMMIT;
+connection w;
+COMMIT;
+connection default;
+SELECT id, LENGTH(f) FROM t;
+id	LENGTH(f)
+10	3000
+20	3000
+30	3000
+36	0
+40	3000
+SELECT * FROM u;
+id	v
+1	1
+2	1
+3	1
+4	1
+5	1
+disconnect a;
+disconnect b;
+disconnect w;
+DROP TABLE t, u;
+SET GLOBAL innodb_monitor_disable= 'index_page_merge_successful';
+SET GLOBAL innodb_monitor_reset_all= 'index_page_merge_successful';
+SET GLOBAL innodb_monitor_enable= default;
+SET GLOBAL innodb_monitor_disable= default;
+SET GLOBAL innodb_monitor_reset_all= default;
