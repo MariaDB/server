@@ -12072,21 +12072,21 @@ void run_bind_stmt(struct st_connection *cn, struct st_command *command,
 
   int i=0;
   char *c;
-  long *l;
+  longlong *l;
   double *d;
 
   char *p= strtok((char*)command->first_argument, " ");
   while (p != nullptr)
   {
-    (void)strtol(p, &c, 10);
+    const longlong value= strtoll(p, &c, 10);
     if (!*c)
     {
-      ps_params[i].buffer_type= MYSQL_TYPE_LONG;
-      l= (long*)my_malloc(PSI_NOT_INSTRUMENTED, sizeof(long),
-                          MYF(MY_WME|MY_FAE));
-      *l= strtol(p, &c, 10);
-      ps_params[i].buffer= (void*)l;
-      ps_params[i].buffer_length= 8;
+      ps_params[i].buffer_type= MYSQL_TYPE_LONGLONG;
+      l= (longlong*)my_malloc(PSI_NOT_INSTRUMENTED, sizeof(*l),
+                              MYF(MY_WME|MY_FAE));
+      *l= value;
+      ps_params[i].buffer= l;
+      ps_params[i].buffer_length= sizeof(*l);
     }
     else
     {
