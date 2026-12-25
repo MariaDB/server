@@ -2435,6 +2435,9 @@ void Query_cache::invalidate_by_MyISAM_filename(const char *filename)
   char key[MAX_DBKEY_LENGTH];
   uint32 db_length;
   uint key_length= filename_2_table_key(key, filename, &db_length);
+  /* Tables of the mysql database are never cached, see alloc_table_share() */
+  if (MYSQL_SCHEMA_NAME.streq(Lex_cstring_strlen(key)))
+    DBUG_VOID_RETURN;
   THD *thd= current_thd;
   invalidate_table(thd,(uchar *)key, key_length);
   DBUG_VOID_RETURN;
@@ -3297,6 +3300,8 @@ void Query_cache::invalidate_table(THD *thd, TABLE_LIST *table_list)
 
 void Query_cache::invalidate_table(THD *thd, TABLE *table)
 {
+  if (table->s->not_usable_by_query_cache)
+    return;
   invalidate_table(thd, (uchar*) table->s->table_cache_key.str,
                    table->s->table_cache_key.length);
 }
