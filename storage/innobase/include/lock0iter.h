@@ -18,7 +18,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 
 /**************************************************//**
 @file include/lock0iter.h
-Lock queue iterator type and function prototypes.
+The locks ahead of waiting locks in their lock queues.
 
 Created July 16, 2007 Vasil Dimov
 *******************************************************/
@@ -27,40 +27,52 @@ Created July 16, 2007 Vasil Dimov
 #define lock0iter_h
 
 #include "lock0types.h"
+#include <unordered_map>
+#include <vector>
 
-struct lock_queue_iterator_t {
-	const lock_t*	current_lock;
-	/* In case this is a record lock queue (not table lock queue)
-	then bit_no is the record number within the heap in which the
-	record is stored. */
-	ulint		bit_no;
+/** The locks ahead of waiting locks in their lock queues.
+The queue of a record consists of the locks in the lock list of its page
+that have the bit of the record set. The first time that the queue of a
+waiting lock on a page is requested, the queues of all records that locks
+on the page wait for are built in two passes over the lock list of the
+page.
+An object must not be used after lock_sys.latch has been released,
+because it refers to locks. */
+class lock_queues_ahead
+{
+public:
+  /** @param max_mem  the most memory, in bytes, that the queues of all
+                      walked pages may take */
+  explicit lock_queues_ahead(size_t max_mem) : max_mem(max_mem) {}
+
+  /** Get the locks ahead of a waiting lock in its queue.
+  The locks between begin and end are valid until the next call.
+  @param wait_lock  a waiting table lock or record lock
+  @param begin      the first lock in the queue
+  @param end        the end of the locks ahead of wait_lock
+  @return whether the queues fit in max_mem; if not, begin and end are
+  not set, and the object must not be used any more */
+  bool get(const lock_t *wait_lock,
+           const lock_t *const *&begin, const lock_t *const *&end);
+private:
+  /** Build the queues of the page of a waiting record lock.
+  @param wait_lock  a waiting record lock
+  @return whether the queues fit in max_mem */
+  bool walk_page(const lock_t *wait_lock);
+
+  /** the most memory that queues and waits may take, in bytes */
+  const size_t max_mem;
+  /** the memory taken by queues and waits, counted by their entries,
+  in bytes */
+  size_t mem= 0;
+
+  /** the queue of each record that a lock on a walked page waits for */
+  std::vector<std::vector<const lock_t*>> queues;
+  /** waiting record locks on the walked pages: the index of the queue
+  in queues, and the position of the lock in the queue */
+  std::unordered_map<const lock_t*, std::pair<size_t, size_t>> waits;
+  /** the locks ahead of a waiting table lock */
+  std::vector<const lock_t*> table_queue;
 };
-
-/*******************************************************************//**
-Initialize lock queue iterator so that it starts to iterate from
-"lock". bit_no specifies the record number within the heap where the
-record is stored. It can be undefined (ULINT_UNDEFINED) in two cases:
-1. If the lock is a table lock, thus we have a table lock queue;
-2. If the lock is a record lock and it is a wait lock. In this case
-   bit_no is calculated in this function by using
-   lock_rec_find_set_bit(). There is exactly one bit set in the bitmap
-   of a wait lock. */
-void
-lock_queue_iterator_reset(
-/*======================*/
-	lock_queue_iterator_t*	iter,	/*!< out: iterator */
-	const lock_t*		lock,	/*!< in: lock to start from */
-	ulint			bit_no);/*!< in: record number in the
-					heap */
-
-/*******************************************************************//**
-Gets the previous lock in the lock queue, returns NULL if there are no
-more locks (i.e. the current lock is the first one). The iterator is
-receded (if not-NULL is returned).
-@return previous lock or NULL */
-const lock_t*
-lock_queue_iterator_get_prev(
-/*=========================*/
-	lock_queue_iterator_t*	iter);	/*!< in/out: iterator */
 
 #endif /* lock0iter_h */

@@ -19,8 +19,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
 
 /**************************************************//**
 @file lock/lock0iter.cc
-Lock queue iterator. Can iterate over table and record
-lock queues.
+The locks ahead of waiting locks in their lock queues.
 
 Created July 16, 2007 Vasil Dimov
 *******************************************************/
@@ -31,58 +30,97 @@ Created July 16, 2007 Vasil Dimov
 #include "lock0iter.h"
 #include "lock0lock.h"
 #include "lock0priv.h"
+#include <algorithm>
 
-/*******************************************************************//**
-Initialize lock queue iterator so that it starts to iterate from
-"lock". bit_no specifies the record number within the heap where the
-record is stored. It can be undefined (ULINT_UNDEFINED) in two cases:
-1. If the lock is a table lock, thus we have a table lock queue;
-2. If the lock is a record lock and it is a wait lock. In this case
-   bit_no is calculated in this function by using
-   lock_rec_find_set_bit(). There is exactly one bit set in the bitmap
-   of a wait lock. */
-void
-lock_queue_iterator_reset(
-/*======================*/
-	lock_queue_iterator_t*	iter,	/*!< out: iterator */
-	const lock_t*		lock,	/*!< in: lock to start from */
-	ulint			bit_no)	/*!< in: record number in the
-					heap */
+bool lock_queues_ahead::walk_page(const lock_t *wait_lock)
 {
-  lock_sys.assert_locked(*lock);
+  const page_id_t id{wait_lock->un_member.rec_lock.page_id};
+  const hash_cell_t &cell=
+    *lock_sys.hash_get(wait_lock->type_mode).cell_get(id.fold());
 
-  iter->current_lock = lock;
+  /* Find the records that the locks on the page wait for. A waiting
+  record lock has exactly one bit set. */
+  std::vector<ulint> waiting;
+  for (const lock_t *lock= lock_sys_t::get_first(cell, id); lock;
+       lock= lock_rec_get_next_on_page_const(lock))
+    if (lock->is_waiting())
+      waiting.push_back(lock_rec_find_set_bit(lock));
+  std::vector<ulint> heap_nos{waiting};
+  std::sort(heap_nos.begin(), heap_nos.end());
+  heap_nos.erase(std::unique(heap_nos.begin(), heap_nos.end()),
+                 heap_nos.end());
 
-  if (bit_no != ULINT_UNDEFINED);
-  else if (lock->is_table())
-    bit_no= ULINT_UNDEFINED;
-  else
+  const size_t first= queues.size();
+  queues.resize(first + heap_nos.size());
+  mem+= heap_nos.size() * sizeof *queues.data();
+
+  /* Append each lock to the queues of those records whose bits it has */
+  auto w= waiting.cbegin();
+  for (const lock_t *lock= lock_sys_t::get_first(cell, id); lock;
+       lock= lock_rec_get_next_on_page_const(lock))
   {
-    bit_no= lock_rec_find_set_bit(lock);
-    ut_ad(bit_no != ULINT_UNDEFINED);
+    size_t i= 0, n= heap_nos.size();
+    if (lock->is_waiting())
+    {
+      /* The record is known; do not test the bits of the others */
+      i= size_t(std::lower_bound(heap_nos.cbegin(), heap_nos.cend(), *w++) -
+                heap_nos.cbegin());
+      n= i + 1;
+    }
+    for (; i < n; i++)
+    {
+      if (!lock_rec_get_nth_bit(lock, heap_nos[i]))
+        continue;
+      std::vector<const lock_t*> &queue= queues[first + i];
+      mem+= sizeof *queue.data();
+      if (lock->is_waiting())
+      {
+        /* a node of waits: its value and the link to the next node */
+        mem+= sizeof(decltype(waits)::value_type) + sizeof(void*);
+        waits.emplace(lock, std::make_pair(first + i, queue.size()));
+      }
+      if (mem > max_mem)
+        return false;
+      queue.push_back(lock);
+    }
   }
-
-  iter->bit_no= bit_no;
+  return true;
 }
 
-/*******************************************************************//**
-Gets the previous lock in the lock queue, returns NULL if there are no
-more locks (i.e. the current lock is the first one). The iterator is
-receded (if not-NULL is returned).
-@return previous lock or NULL */
-const lock_t*
-lock_queue_iterator_get_prev(
-/*=========================*/
-	lock_queue_iterator_t*	iter)	/*!< in/out: iterator */
+bool lock_queues_ahead::get(const lock_t *wait_lock,
+                            const lock_t *const *&begin,
+                            const lock_t *const *&end)
 {
-  lock_sys.assert_locked(*iter->current_lock);
+  lock_sys.assert_locked(*wait_lock);
+  ut_ad(wait_lock->is_waiting());
 
-  const lock_t *prev_lock= !iter->current_lock->is_table()
-    ? lock_rec_get_prev(iter->current_lock, iter->bit_no)
-    : UT_LIST_GET_PREV(un_member.tab_lock.locks, iter->current_lock);
+  if (wait_lock->is_table())
+  {
+    table_queue.clear();
+    for (const lock_t *lock=
+           UT_LIST_GET_FIRST(wait_lock->un_member.tab_lock.table->locks);
+         lock != wait_lock; lock= UT_LIST_GET_NEXT(un_member.tab_lock.locks,
+                                                  lock))
+      table_queue.push_back(lock);
+    begin= table_queue.data();
+    end= begin + table_queue.size();
+    return true;
+  }
 
-  if (prev_lock)
-    iter->current_lock= prev_lock;
-
-  return prev_lock;
+  auto w= waits.find(wait_lock);
+  if (w == waits.end())
+  {
+    if (!walk_page(wait_lock))
+      return false;
+    w= waits.find(wait_lock);
+    ut_ad(w != waits.end());
+    if (w == waits.end())
+    {
+      begin= end= nullptr;
+      return true;
+    }
+  }
+  begin= queues[w->second.first].data();
+  end= begin + w->second.second;
+  return true;
 }

@@ -408,15 +408,6 @@ static const ulint      lock_types = UT_ARR_SIZE(lock_compatibility_matrix);
 #endif /* UNIV_DEBUG */
 
 /*********************************************************************//**
-Gets the previous record lock set on a record.
-@return previous lock on the same record, NULL if none exists */
-const lock_t*
-lock_rec_get_prev(
-/*==============*/
-	const lock_t*	in_lock,/*!< in: record lock */
-	ulint		heap_no);/*!< in: heap number of the record */
-
-/*********************************************************************//**
 Checks if some transaction has an implicit x-lock on a record in a clustered
 index.
 @return transaction id of the transaction which has the x-lock, or 0 */
