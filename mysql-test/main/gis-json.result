@@ -294,4 +294,64 @@ a
 NULL
 Warnings:
 Warning	4048	Incorrect GeoJSON format specified for st_geomfromgeojson function.
+#
+# MDEV-42668 ST_GeomFromGeoJSON returns a non-NULL value for input that is not JSON
+#
+SELECT ST_GEOMFROMGEOJSON('x') IS NULL AS a, HEX(ST_GEOMFROMGEOJSON('x')) AS b;
+a	b
+1	NULL
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 1
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 1
+SELECT ST_GEOMFROMGEOJSON('') IS NULL AS a;
+a
+1
+Warnings:
+Warning	4037	Unexpected end of JSON text in argument 1 to function 'st_geomfromgeojson'
+SELECT ST_GEOMFROMGEOJSON('  ') IS NULL AS a;
+a
+1
+Warnings:
+Warning	4037	Unexpected end of JSON text in argument 1 to function 'st_geomfromgeojson'
+SELECT ST_GEOMFROMGEOJSON('x', 1) IS NULL AS a;
+a
+1
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 1
+SELECT ST_GEOMFROMGEOJSON('x', 2, 4326) IS NULL AS a;
+a
+1
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 1
+# Controls: malformed JSON and a JSON scalar were NULL already
+SELECT ST_GEOMFROMGEOJSON('{') IS NULL AS a;
+a
+1
+Warnings:
+Warning	4037	Unexpected end of JSON text in argument 1 to function 'st_geomfromgeojson'
+SELECT ST_GEOMFROMGEOJSON('"abc"') IS NULL AS a;
+a
+1
+Warnings:
+Warning	4048	Incorrect GeoJSON format specified for st_geomfromgeojson function.
+# A bad row between valid rows must not affect them
+CREATE TABLE t1 (id INT, j TEXT);
+INSERT INTO t1 VALUES
+(1, '{"type":"Point","coordinates":[1,2]}'),
+(2, 'x'),
+(3, '{"type":"Point","coordinates":[3,4]}'),
+(4, '');
+SELECT id, ST_ASTEXT(ST_GEOMFROMGEOJSON(j)) AS g,
+ST_GEOMFROMGEOJSON(j) IS NULL AS n FROM t1 ORDER BY id;
+id	g	n
+1	POINT(1 2)	0
+2	NULL	1
+3	POINT(3 4)	0
+4	NULL	1
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 1
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 1
+Warning	4037	Unexpected end of JSON text in argument 1 to function 'st_geomfromgeojson'
+Warning	4037	Unexpected end of JSON text in argument 1 to function 'st_geomfromgeojson'
+DROP TABLE t1;
 # End of 10.11 tests
