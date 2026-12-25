@@ -717,6 +717,8 @@ int MHNSW_Trx::do_commit(THD *thd, bool all)
         {
           mysql_rwlock_wrlock(&ctx->commit_lock);
           ctx->version++;
+          set_if_bigger(ctx->ef_power, trx->ef_power.load());
+          set_if_bigger(ctx->diameter, trx->diameter.load());
           if (trx->list_of_nodes_is_lost)
             ctx->reset(share);
           else
@@ -761,6 +763,13 @@ MHNSW_Trx *MHNSW_Trx::get_from_thd(TABLE *table, bool for_update)
   if (!trx)
   {
     trx= new (&thd->transaction->mem_root) MHNSW_Trx(table);
+    // start from what earlier searches learned about the graph
+    if (MHNSW_Share *shared= MHNSW_Share::get_from_share(table->s, table))
+    {
+      trx->ef_power= shared->ef_power;
+      trx->diameter= shared->diameter;
+      shared->release(false, table->s);
+    }
     trx->next= static_cast<MHNSW_Trx*>(thd_get_ha_data(thd, &tp));
     thd_set_ha_data(thd, &tp, trx);
     if (!trx->next)
