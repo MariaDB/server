@@ -1732,8 +1732,8 @@ static bool multi_update_check_table_access(THD *thd, TABLE_LIST *table,
                            FALSE, 1, FALSE))
       return true;
     *updated_arg|= updated;
-    /* We only need SELECT privilege for columns in the values list. */
-    table->grant.want_privilege= SELECT_ACL & ~table->grant.privilege;
+    table->grant.want_privilege= updated ?
+      (UPDATE_ACL & ~table->grant.privilege) : NO_ACL;
   }
   else
   {
@@ -1743,16 +1743,66 @@ static bool multi_update_check_table_access(THD *thd, TABLE_LIST *table,
                            FALSE, 1, FALSE))
       return true;
     *updated_arg|= updated;
-    /* We only need SELECT privilege for columns in the values list. */
     if (!table->derived)
-    {
-      table->grant.want_privilege= SELECT_ACL & ~table->grant.privilege;
-      table->table->grant.want_privilege= (SELECT_ACL &
-                                           ~table->table->grant.privilege);
-    }
+      table->grant.want_privilege= updated ?
+        (UPDATE_ACL & ~table->grant.privilege) : NO_ACL;
   }
   return false;
 }
+
+
+static void multi_update_reset_want_privilege(TABLE_LIST *table)
+{
+  if (table->view)
+  {
+    for (TABLE_LIST *tbl= table->merge_underlying_list; tbl;
+         tbl= tbl->next_local)
+      multi_update_reset_want_privilege(tbl);
+    /* We only need SELECT privilege for columns in the values list. */
+    table->grant.want_privilege= SELECT_ACL & ~table->grant.privilege;
+  }
+  else if (!table->is_derived() && !table->derived)
+  {
+    /* We only need SELECT privilege for columns in the values list. */
+    table->grant.want_privilege= SELECT_ACL & ~table->grant.privilege;
+    table->table->grant.want_privilege= (SELECT_ACL &
+                                         ~table->table->grant.privilege);
+  }
+}
+
+#ifndef NO_EMBEDDED_ACCESS_CHECKS
+struct Multi_update_view_col_edge
+{
+  TABLE_LIST *view;
+  LEX_CSTRING view_col;
+  LEX_CSTRING child_col;
+};
+
+static void snapshot_view_field_translations(
+    TABLE_LIST *table, Dynamic_array<Multi_update_view_col_edge> *edges)
+{
+  if (!table->view)
+    return;
+  if (table->field_translation)
+  {
+    for (Field_translator *tr= table->field_translation;
+         tr < table->field_translation_end; tr++)
+    {
+      if (tr->item && (tr->item->type() == Item::FIELD_ITEM ||
+                       tr->item->type() == Item::REF_ITEM))
+      {
+        Multi_update_view_col_edge edge= {
+          table, tr->name, static_cast<Item_ident*>(tr->item)->field_name
+        };
+        edges->append(edge);
+      }
+    }
+  }
+  for (TABLE_LIST *tbl= table->merge_underlying_list; tbl;
+       tbl= tbl->next_local)
+    snapshot_view_field_translations(tbl, edges);
+}
+#endif
 
 
 class Multiupdate_prelocking_strategy : public DML_prelocking_strategy
@@ -1805,6 +1855,26 @@ bool Multiupdate_prelocking_strategy::handle_end(THD *thd)
     DBUG_RETURN(1);
 
   List<Item> *fields= &lex->first_select_lex()->item_list;
+#ifndef NO_EMBEDDED_ACCESS_CHECKS
+  Dynamic_array<LEX_CSTRING> orig_field_names(PSI_INSTRUMENT_MEM,
+                                              fields->elements);
+  Dynamic_array<Multi_update_view_col_edge> view_col_edges(PSI_INSTRUMENT_MEM,
+                                                           16);
+  {
+    List_iterator_fast<Item> fi(*fields);
+    Item *item;
+    while ((item= fi++))
+    {
+      LEX_CSTRING col= { NULL, 0 };
+      if (item->type() == Item::FIELD_ITEM || item->type() == Item::REF_ITEM)
+        col= static_cast<Item_ident*>(item)->field_name;
+      orig_field_names.append(col);
+    }
+    for (tl= table_list; tl; tl= tl->next_local)
+      if (tl->view)
+        snapshot_view_field_translations(tl, &view_col_edges);
+  }
+#endif
   if (setup_fields_with_no_wrap(thd, Ref_ptr_array(), *fields,
                                 MARK_COLUMNS_WRITE, 0, 0, THD_WHERE::SET_LIST))
     DBUG_RETURN(1);
@@ -1893,6 +1963,106 @@ bool Multiupdate_prelocking_strategy::handle_end(THD *thd)
       continue;
     if (multi_update_check_table_access(thd, tl, tables_for_update, &not_used))
       DBUG_RETURN(TRUE);
+  }
+
+#ifndef NO_EMBEDDED_ACCESS_CHECKS
+  /*
+    Verify column-level UPDATE privileges on every assigned target column
+    across all ancestor views and the underlying base table before resetting
+    want_privilege to SELECT_ACL for VALUES/WHERE/ON resolution.
+  */
+  {
+    List_iterator_fast<Item> fi(*fields);
+    Item *item;
+    for (size_t idx= 0; (item= fi++); idx++)
+    {
+      Item_field *item_field= item->field_for_view_update();
+      if (!item_field || !item_field->field)
+        continue;
+
+      TABLE_LIST *leaf= item_field->cached_table;
+      if (!leaf)
+      {
+        List_iterator_fast<TABLE_LIST> li(select_lex->leaf_tables);
+        TABLE_LIST *cand;
+        while ((cand= li++))
+        {
+          if (!cand->is_jtbm() && cand->table == item_field->field->table)
+          {
+            leaf= cand;
+            break;
+          }
+        }
+      }
+      if (!leaf || leaf->is_derived())
+        continue;
+
+      if (leaf->grant.want_privilege)
+      {
+        Security_context *sctx= leaf->security_ctx ?
+          leaf->security_ctx : thd->security_ctx;
+        if (check_grant_column(thd, &leaf->grant,
+                               leaf->get_db_name().str,
+                               leaf->get_table_name().str,
+                               item_field->field->field_name.str,
+                               item_field->field->field_name.length, sctx))
+        {
+          if (leaf->belong_to_view)
+            leaf->replace_view_error_with_generic(thd);
+          DBUG_RETURN(TRUE);
+        }
+      }
+
+      if (leaf->referencing_view)
+      {
+        Dynamic_array<TABLE_LIST*> view_chain(PSI_INSTRUMENT_MEM, 4);
+        for (TABLE_LIST *v= leaf->referencing_view; v; v= v->referencing_view)
+          view_chain.append(v);
+
+        LEX_CSTRING cur_col= idx < orig_field_names.elements() ?
+          orig_field_names.at(idx) : item_field->field->field_name;
+        if (!cur_col.str)
+          cur_col= item_field->field->field_name;
+
+        for (size_t vi= view_chain.elements(); vi-- > 0; )
+        {
+          TABLE_LIST *v= view_chain.at(vi);
+          if (v->grant.want_privilege)
+          {
+            Security_context *sctx= v->security_ctx ?
+              v->security_ctx : thd->security_ctx;
+            if (check_grant_column(thd, &v->grant,
+                                   v->get_db_name().str,
+                                   v->get_table_name().str,
+                                   cur_col.str, cur_col.length, sctx))
+            {
+              if (v->belong_to_view)
+                v->replace_view_error_with_generic(thd);
+              DBUG_RETURN(TRUE);
+            }
+          }
+          for (size_t ei= 0; ei < view_col_edges.elements(); ei++)
+          {
+            const Multi_update_view_col_edge &e= view_col_edges.at(ei);
+            if (e.view == v && e.view_col.str && cur_col.str &&
+                my_strcasecmp(system_charset_info, e.view_col.str,
+                              cur_col.str) == 0)
+            {
+              cur_col= e.child_col;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+#endif
+
+  for (tl= table_list; tl; tl= tl->next_local)
+  {
+    if (tl->is_jtbm())
+      continue;
+    multi_update_reset_want_privilege(tl);
   }
 
   /* check single table update for view compound from several tables */

@@ -2396,6 +2396,120 @@ drop view v1;
 drop table t1;
 drop user test@localhost;
 
+--echo #
+--echo # MDEV-43949: Multi-table UPDATE through view skips column UPDATE privileges
+--echo #
+
+create database db_mdev43949;
+use db_mdev43949;
+
+create table t1 (id int primary key, allowed int, secret int);
+insert into t1 values (1, 10, 100);
+create table t2 (id int primary key, v int);
+insert into t2 values (1, 20);
+
+create user u_inv@localhost;
+create user u_def@localhost;
+create user u_caller@localhost;
+create user u_inter@localhost;
+
+create sql security invoker view v_inv as
+  select id, allowed, secret from t1;
+create sql security invoker view v_nested as
+  select id, allowed as a_alias, secret as s_alias from v_inv;
+create sql security invoker view v_ro as
+  select id, allowed + 1 as expr_col from t1;
+create definer=u_def@localhost sql security definer view v_def as
+  select id, allowed, secret from t1;
+
+grant select, update on db_mdev43949.v_inv to u_inv@localhost;
+grant select, update on db_mdev43949.v_nested to u_inv@localhost;
+grant select, update on db_mdev43949.v_ro to u_inv@localhost;
+grant select, update(allowed) on db_mdev43949.t1 to u_inv@localhost;
+grant select, update on db_mdev43949.t2 to u_inv@localhost;
+
+grant select, update(allowed) on db_mdev43949.t1 to u_def@localhost;
+grant select, update on db_mdev43949.v_def to u_caller@localhost;
+grant select on db_mdev43949.t2 to u_caller@localhost;
+
+grant select, update(allowed) on db_mdev43949.v_inv to u_inter@localhost;
+grant select, update on db_mdev43949.v_nested to u_inter@localhost;
+grant select, update on db_mdev43949.t1 to u_inter@localhost;
+grant select on db_mdev43949.t2 to u_inter@localhost;
+
+--echo # INVOKER view, nested aliased view, second-table view, and non-updatable column
+connect (con_inv, localhost, u_inv,, db_mdev43949);
+
+update v_inv join t2 on v_inv.id = t2.id set v_inv.allowed = 11;
+--error ER_VIEW_INVALID
+update v_inv join t2 on v_inv.id = t2.id set v_inv.secret = 666;
+--error ER_VIEW_INVALID
+update t2 join v_inv on t2.id = v_inv.id set v_inv.secret = 667;
+
+update v_nested join t2 on v_nested.id = t2.id set v_nested.a_alias = 12;
+--error ER_VIEW_INVALID
+update v_nested join t2 on v_nested.id = t2.id set v_nested.s_alias = 777;
+
+--echo # Read-only joined view when updating the other table must still succeed
+update v_inv join t2 on v_inv.id = t2.id set t2.v = 21;
+
+--echo # Non-updatable view expression must still return ER_NONUPDATEABLE_COLUMN
+--error ER_NONUPDATEABLE_COLUMN
+update v_ro join t2 on v_ro.id = t2.id set v_ro.expr_col = 1;
+
+--echo # Prepared statement re-execution checks column UPDATE privilege on every EXECUTE
+prepare ps_upd from 'update v_nested join t2 on v_nested.id = t2.id set v_nested.a_alias = 13';
+execute ps_upd;
+
+connection default;
+revoke update(allowed) on db_mdev43949.t1 from u_inv@localhost;
+grant update(id) on db_mdev43949.t1 to u_inv@localhost;
+
+connection con_inv;
+--error ER_VIEW_INVALID
+execute ps_upd;
+--error ER_VIEW_INVALID
+execute ps_upd;
+deallocate prepare ps_upd;
+disconnect con_inv;
+
+--echo # DEFINER view enforces definer's column UPDATE privilege
+connect (con_caller, localhost, u_caller,, db_mdev43949);
+update v_def join t2 on v_def.id = t2.id set v_def.allowed = 14;
+--error ER_VIEW_INVALID
+update v_def join t2 on v_def.id = t2.id set v_def.secret = 999;
+disconnect con_caller;
+
+--echo # Intermediate view column-level UPDATE privilege enforced through outer view
+connect (con_inter, localhost, u_inter,, db_mdev43949);
+update v_nested join t2 on v_nested.id = t2.id set v_nested.a_alias = 15;
+--error ER_VIEW_INVALID
+update v_nested join t2 on v_nested.id = t2.id set v_nested.s_alias = 888;
+
+--echo # Intermediate view column-level UPDATE privilege re-checked on PS re-execution
+prepare ps_inter from 'update v_nested join t2 on v_nested.id = t2.id set v_nested.a_alias = 16';
+execute ps_inter;
+
+connection default;
+revoke update(allowed) on db_mdev43949.v_inv from u_inter@localhost;
+grant update(id) on db_mdev43949.v_inv to u_inter@localhost;
+
+connection con_inter;
+--error ER_VIEW_INVALID
+execute ps_inter;
+deallocate prepare ps_inter;
+disconnect con_inter;
+
+connection default;
+select * from t1;
+select * from t2;
+
+--disable_warnings
+drop user u_inv@localhost, u_def@localhost, u_caller@localhost, u_inter@localhost;
+--enable_warnings
+drop database db_mdev43949;
+use test;
+
 --echo # End of 10.11 tests
 
 # Wait till we reached the initial number of concurrent sessions
