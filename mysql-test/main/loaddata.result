@@ -722,7 +722,6 @@ ST_AsText(p)	chr
 POINT(37.646944 -75.761111)	їєі
 drop table t1, t2;
 # End of 10.5 tests
-
 #
 # MDEV 43968 Empty load terminator sentinel
 #
