@@ -55,6 +55,7 @@ class Item_sum_variance;
 class Item_func_hex;
 class Item_hybrid_func;
 class Item_func_min_max;
+class Item_sum_min_max;
 class Item_func_hybrid_field_type;
 class Item_bool_func2;
 class Item_bool_rowready_func2;
@@ -4377,6 +4378,8 @@ public:
   virtual
   String *Item_func_min_max_val_str(Item_func_min_max *, String *) const= 0;
   virtual
+  String *Item_sum_min_max_val_str(Item_sum_min_max *, String *) const;
+  virtual
   double Item_func_min_max_val_real(Item_func_min_max *) const= 0;
   virtual
   longlong Item_func_min_max_val_int(Item_func_min_max *) const= 0;
@@ -6098,6 +6101,8 @@ public:
                                    const Bit_addr &bit,
                                    const Column_definition_attributes *attr,
                                    uint32 flags) const override;
+  String
+  *Item_sum_min_max_val_str(Item_sum_min_max *, String *) const override;
 };
 
 
