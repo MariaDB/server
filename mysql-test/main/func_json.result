@@ -6473,4 +6473,90 @@ select nextval(s1);
 nextval(s1)
 3
 drop sequence s1;
+#
+# MDEV-42608 JSON_SCHEMA_VALID rejects the JSON Schema type "integer"
+#
+SET @int= '{"type":"integer"}';
+# Integers, in any notation
+WITH t(doc) AS
+(VALUES ('1'),('-1'),('0'),('1.0'),('-1.0'),('0.0'),('0e-5'),('1e2'),('1E+2'),
+('10e-1'),('100e-2'),('1.5e1'),('1234567890123456789012345'),
+('1e400'),('1e99999999999999999999'))
+SELECT doc, JSON_SCHEMA_VALID(@int, doc) AS valid FROM t;
+doc	valid
+1	1
+-1	1
+0	1
+1.0	1
+-1.0	1
+0.0	1
+0e-5	1
+1e2	1
+1E+2	1
+10e-1	1
+100e-2	1
+1.5e1	1
+1234567890123456789012345	1
+1e400	1
+1e99999999999999999999	1
+# Numbers that are not integers
+WITH t(doc) AS
+(VALUES ('1.5'),('-1.5'),('1e-1'),('15e-1'),('10e-2'),('1.25e1'),
+('10000000000000000.5'),('1.0000000000000000000001'),
+('1e-400'),('1e-99999999999999999999'))
+SELECT doc, JSON_SCHEMA_VALID(@int, doc) AS valid FROM t;
+doc	valid
+1.5	0
+-1.5	0
+1e-1	0
+15e-1	0
+10e-2	0
+1.25e1	0
+10000000000000000.5	0
+1.0000000000000000000001	0
+1e-400	0
+1e-99999999999999999999	0
+# Values that are not numbers
+WITH t(doc) AS
+(VALUES ('"1"'),('true'),('null'),('[1]'),('{"a":1}'))
+SELECT doc, JSON_SCHEMA_VALID(@int, doc) AS valid FROM t;
+doc	valid
+"1"	0
+true	0
+null	0
+[1]	0
+{"a":1}	0
+# "integer" in a list of types
+SET @s= '{"type":["integer","null"]}';
+SELECT JSON_SCHEMA_VALID(@s, 'null') AS a, JSON_SCHEMA_VALID(@s, '2') AS b,
+JSON_SCHEMA_VALID(@s, '2.5') AS c;
+a	b	c
+1	1	0
+SET @s= '{"type":["integer","number"]}';
+SELECT JSON_SCHEMA_VALID(@s, '1.5') AS a;
+a
+1
+SET @s= '{"type":["number","integer"]}';
+SELECT JSON_SCHEMA_VALID(@s, '1.5') AS a;
+a
+1
+# "integer" in a nested schema
+SET @s= '{"properties":{"a":{"type":"integer"}}}';
+SELECT JSON_SCHEMA_VALID(@s, '{"a":1}') AS a,
+JSON_SCHEMA_VALID(@s, '{"a":1.5}') AS b;
+a	b
+1	0
+SET @s= '{"items":{"type":"integer"}}';
+SELECT JSON_SCHEMA_VALID(@s, '[1,2.0,3e1]') AS a,
+JSON_SCHEMA_VALID(@s, '[1,2.5]') AS b;
+a	b
+1	0
+# A multi-byte character set
+SELECT JSON_SCHEMA_VALID(@int, CONVERT('1.0' USING ucs2)) AS a,
+JSON_SCHEMA_VALID(@int, CONVERT('1.5' USING ucs2)) AS b;
+a	b
+1	0
+# An unknown type name is still an error
+SELECT JSON_SCHEMA_VALID('{"type":"int"}', '1');
+ERROR HY000: Invalid value for keyword type
 # End of 11.4 tests
