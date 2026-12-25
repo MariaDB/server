@@ -418,4 +418,72 @@ disconnect u;
 connection default;
 drop user u@localhost;
 drop database db1;
+#
+# MDEV-43962: REFERENTIAL_CONSTRAINTS referenced table privilege check
+#
+create database db_mdev43962_parent;
+create database db_mdev43962_child;
+create table db_mdev43962_parent.author (
+id int primary key
+) engine=InnoDB;
+create table db_mdev43962_child.book (
+id int primary key,
+author_id int,
+constraint fk_mdev43962
+foreign key (author_id) references db_mdev43962_parent.author (id)
+) engine=InnoDB;
+create user u_mdev43962_col@localhost;
+grant select on *.* to u_mdev43962_col@localhost;
+grant references on db_mdev43962_child.book to u_mdev43962_col@localhost;
+grant references (id) on db_mdev43962_parent.author to u_mdev43962_col@localhost;
+connect  con_mdev43962_col, localhost, u_mdev43962_col,,;
+select constraint_schema, table_name, referenced_table_name
+from information_schema.referential_constraints
+where constraint_name = 'fk_mdev43962';
+constraint_schema	table_name	referenced_table_name
+db_mdev43962_child	book	author
+select table_schema, table_name, constraint_name, constraint_type
+from information_schema.table_constraints
+where constraint_name = 'fk_mdev43962';
+table_schema	table_name	constraint_name	constraint_type
+db_mdev43962_child	book	fk_mdev43962	FOREIGN KEY
+disconnect con_mdev43962_col;
+connection default;
+create user u_mdev43962_db@localhost;
+grant select on *.* to u_mdev43962_db@localhost;
+grant references on db_mdev43962_child.book to u_mdev43962_db@localhost;
+grant references on db_mdev43962_parent.* to u_mdev43962_db@localhost;
+connect  con_mdev43962_db, localhost, u_mdev43962_db,,;
+select constraint_schema, table_name, referenced_table_name
+from information_schema.referential_constraints
+where constraint_name = 'fk_mdev43962';
+constraint_schema	table_name	referenced_table_name
+db_mdev43962_child	book	author
+disconnect con_mdev43962_db;
+connection default;
+create user u_mdev43962_leak@localhost;
+grant select, references on db_mdev43962_child.* to u_mdev43962_leak@localhost;
+connect  con_mdev43962_leak, localhost, u_mdev43962_leak,,;
+select constraint_schema, table_name, referenced_table_name
+from information_schema.referential_constraints
+where constraint_name = 'fk_mdev43962';
+constraint_schema	table_name	referenced_table_name
+db_mdev43962_child	book	NULL
+disconnect con_mdev43962_leak;
+connection default;
+create user u_mdev43962_sel@localhost;
+grant references on db_mdev43962_child.book to u_mdev43962_sel@localhost;
+grant select on db_mdev43962_parent.author to u_mdev43962_sel@localhost;
+connect  con_mdev43962_sel, localhost, u_mdev43962_sel,,;
+select constraint_schema, table_name, referenced_table_name
+from information_schema.referential_constraints
+where constraint_name = 'fk_mdev43962';
+constraint_schema	table_name	referenced_table_name
+db_mdev43962_child	book	NULL
+disconnect con_mdev43962_sel;
+connection default;
+drop user u_mdev43962_col@localhost, u_mdev43962_db@localhost,
+u_mdev43962_leak@localhost, u_mdev43962_sel@localhost;
+drop database db_mdev43962_child;
+drop database db_mdev43962_parent;
 # End of 10.11 tests
