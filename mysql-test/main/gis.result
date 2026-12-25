@@ -331,8 +331,8 @@ fid	IsClosed(g)
 116	0
 SELECT fid, AsText(Centroid(g)) FROM gis_multi_polygon;
 fid	AsText(Centroid(g))
-117	POINT(57.98031067576927 17.854754130800433)
-118	POINT(57.98031067576927 17.854754130800433)
+117	POINT(57.980310675 17.854754130)
+118	POINT(57.980310675 17.854754130)
 119	POINT(2 2)
 SELECT fid, Area(g) FROM gis_multi_polygon;
 fid	Area(g)
@@ -680,11 +680,11 @@ insert into t1 values ('85984',GeomFromText('MULTIPOLYGON(((-115.006363
 select object_id, geometrytype(geo), ISSIMPLE(GEO), ASTEXT(centroid(geo)) from
 t1 where object_id=85998;
 object_id	geometrytype(geo)	ISSIMPLE(GEO)	ASTEXT(centroid(geo))
-85998	MULTIPOLYGON	1	POINT(115.2970604672862 -36.23335610879993)
+85998	MULTIPOLYGON	1	POINT(-115.297060486 36.233356114)
 select object_id, geometrytype(geo), ISSIMPLE(GEO), ASTEXT(centroid(geo)) from
 t1 where object_id=85984;
 object_id	geometrytype(geo)	ISSIMPLE(GEO)	ASTEXT(centroid(geo))
-85984	MULTIPOLYGON	1	POINT(-114.86854472054372 36.34725218253213)
+85984	MULTIPOLYGON	1	POINT(-114.868544715 36.347252180)
 drop table t1;
 create table t1 (fl geometry not null);
 insert into t1 values (1);
@@ -5748,4 +5748,35 @@ short_dist
 SELECT ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(0 0, 500 0)'),
 ST_GeomFromText('MULTIPOINT(1 0)'));
 ERROR HY000: Out of range error: Longitude should be [-180,180] in function ST_Distance_Sphere.
+#
+# MDEV-43301 ST_Centroid of a polygon with two or more holes gives a wrong point, which changes with the order of the holes
+#
+CREATE TABLE t1 (id INT, descr VARCHAR(40), g GEOMETRY);
+INSERT INTO t1 VALUES
+(1, 'one hole', ST_GeomFromText('POLYGON((0 0,12 0,12 12,0 12,0 0),(1 1,1 5,5 5,5 1,1 1))')),
+(2, 'two holes', ST_GeomFromText('POLYGON((0 0,12 0,12 12,0 12,0 0),(1 1,1 5,5 5,5 1,1 1),(7 1,7 5,11 5,11 1,7 1))')),
+(3, 'two holes, other order', ST_GeomFromText('POLYGON((0 0,12 0,12 12,0 12,0 0),(7 1,7 5,11 5,11 1,7 1),(1 1,1 5,5 5,5 1,1 1))')),
+(4, 'three holes', ST_GeomFromText('POLYGON((0 0,12 0,12 12,0 12,0 0),(1 1,1 5,5 5,5 1,1 1),(7 1,7 5,11 5,11 1,7 1),(1 7,1 11,5 11,5 7,1 7))')),
+(5, 'multipolygon', ST_GeomFromText('MULTIPOLYGON(((0 0,12 0,12 12,0 12,0 0),(1 1,1 5,5 5,5 1,1 1),(7 1,7 5,11 5,11 1,7 1)),((20 0,21 0,21 1,20 1,20 0)))')),
+(6, 'holes cover everything', ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0),(0 0,4 0,4 4,0 4,0 0))')),
+(7, 'hole larger than the outer ring', ST_GeomFromText('POLYGON((10 10,12 10,12 12,10 12,10 10),(9 9,15 9,15 15,9 15,9 9))'));
+SELECT id, descr, ROUND(ST_X(ST_Centroid(g)), 9) AS x, ROUND(ST_Y(ST_Centroid(g)), 9) AS y FROM t1 ORDER BY id;
+id	descr	x	y
+1	one hole	6.375000000	6.375000000
+2	two holes	6.000000000	6.857142857
+3	two holes, other order	6.000000000	6.857142857
+4	three holes	6.500000000	6.500000000
+5	multipolygon	6.128318584	6.800884956
+6	holes cover everything	2.000000000	2.000000000
+7	hole larger than the outer ring	12.125000000	12.125000000
+DROP TABLE t1;
+# Far from (0,0), see also MDEV-25132
+SET @p= ST_GeomFromText('POLYGON((10000000000 10000000000,10000000001 10000000000,10000000001 10000000001,10000000000 10000000001,10000000000 10000000000))');
+SELECT ROUND(ST_X(ST_Centroid(@p)), 3) AS x, ROUND(ST_Y(ST_Centroid(@p)), 3) AS y;
+x	y
+10000000000.500	10000000000.500
+SET @m= ST_GeomFromText('MULTIPOLYGON(((10000000000 10000000000,10000000001 10000000000,10000000001 10000000001,10000000000 10000000001,10000000000 10000000000)),((10000000010 10000000000,10000000013 10000000000,10000000013 10000000001,10000000010 10000000001,10000000010 10000000000)))');
+SELECT ROUND(ST_X(ST_Centroid(@m)), 3) AS x, ROUND(ST_Y(ST_Centroid(@m)), 3) AS y;
+x	y
+10000000008.750	10000000000.500
 # End of 10.11 tests
