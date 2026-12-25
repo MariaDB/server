@@ -4824,4 +4824,54 @@ drop sequence s1;
 --enable_cursor_protocol
 --enable_ps2_protocol
 
+--echo #
+--echo # MDEV-42608 JSON_SCHEMA_VALID rejects the JSON Schema type "integer"
+--echo #
+
+SET @int= '{"type":"integer"}';
+
+--echo # Integers, in any notation
+WITH t(doc) AS
+(VALUES ('1'),('-1'),('0'),('1.0'),('-1.0'),('0.0'),('0e-5'),('1e2'),('1E+2'),
+        ('10e-1'),('100e-2'),('1.5e1'),('1234567890123456789012345'),
+        ('1e400'),('1e99999999999999999999'))
+SELECT doc, JSON_SCHEMA_VALID(@int, doc) AS valid FROM t;
+
+--echo # Numbers that are not integers
+WITH t(doc) AS
+(VALUES ('1.5'),('-1.5'),('1e-1'),('15e-1'),('10e-2'),('1.25e1'),
+        ('10000000000000000.5'),('1.0000000000000000000001'),
+        ('1e-400'),('1e-99999999999999999999'))
+SELECT doc, JSON_SCHEMA_VALID(@int, doc) AS valid FROM t;
+
+--echo # Values that are not numbers
+WITH t(doc) AS
+(VALUES ('"1"'),('true'),('null'),('[1]'),('{"a":1}'))
+SELECT doc, JSON_SCHEMA_VALID(@int, doc) AS valid FROM t;
+
+--echo # "integer" in a list of types
+SET @s= '{"type":["integer","null"]}';
+SELECT JSON_SCHEMA_VALID(@s, 'null') AS a, JSON_SCHEMA_VALID(@s, '2') AS b,
+       JSON_SCHEMA_VALID(@s, '2.5') AS c;
+SET @s= '{"type":["integer","number"]}';
+SELECT JSON_SCHEMA_VALID(@s, '1.5') AS a;
+SET @s= '{"type":["number","integer"]}';
+SELECT JSON_SCHEMA_VALID(@s, '1.5') AS a;
+
+--echo # "integer" in a nested schema
+SET @s= '{"properties":{"a":{"type":"integer"}}}';
+SELECT JSON_SCHEMA_VALID(@s, '{"a":1}') AS a,
+       JSON_SCHEMA_VALID(@s, '{"a":1.5}') AS b;
+SET @s= '{"items":{"type":"integer"}}';
+SELECT JSON_SCHEMA_VALID(@s, '[1,2.0,3e1]') AS a,
+       JSON_SCHEMA_VALID(@s, '[1,2.5]') AS b;
+
+--echo # A multi-byte character set
+SELECT JSON_SCHEMA_VALID(@int, CONVERT('1.0' USING ucs2)) AS a,
+       JSON_SCHEMA_VALID(@int, CONVERT('1.5' USING ucs2)) AS b;
+
+--echo # An unknown type name is still an error
+--error ER_JSON_INVALID_VALUE_FOR_KEYWORD
+SELECT JSON_SCHEMA_VALID('{"type":"int"}', '1');
+
 --echo # End of 11.4 tests

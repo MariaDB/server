@@ -20,6 +20,13 @@
 #include <m_string.h>
 #include "json_schema.h"
 
+/*
+  Bit for the JSON Schema type "integer" in the mask of allowed types.
+  The other bits are (1 << enum json_value_types). The JSON parser has no
+  separate type for integers, so this one is placed above all of them.
+*/
+#define JSON_SCHEMA_TYPE_INTEGER (1U << (JSON_VALUE_NULL + 1))
+
 bool json_key_equals(const char* key,  LEX_CSTRING val, int key_len);
 
 bool json_assign_type(uint *curr_type, json_engine_t *je);

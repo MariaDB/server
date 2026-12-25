@@ -375,11 +375,78 @@ bool Json_schema_format::handle_keyword(THD *thd, json_engine_t *je,
   return false;
 }
 
+/*
+  Check whether a JSON number has an integer value. JSON Schema defines
+  "integer" by the value, not by the notation: 1.0, 1e2 and 10e-1 are
+  integers, while 1.5 and 1e-1 are not.
+
+  The digits are examined directly, because converting to a double would
+  round values such as 10000000000000000.5 to an integer.
+*/
+static bool json_number_is_integer(const json_engine_t *je)
+{
+  /* Larger than the number of digits any JSON document can hold. */
+  const longlong max_exponent= 10000000000LL;
+  longlong exponent= 0, fraction_digits= 0, trailing_zeros= 0;
+  bool in_fraction= false, in_exponent= false, negative_exponent= false;
+  bool is_zero= true;
+  json_string_t num;
+
+  json_string_set_cs(&num, je->s.cs);
+  json_string_set_str(&num, je->value, je->value + je->value_len);
+
+  while (json_read_string_const_chr(&num) == 0)
+  {
+    my_wc_t chr= num.c_next;
+
+    if (chr >= '0' && chr <= '9')
+    {
+      if (in_exponent)
+      {
+        if (exponent < max_exponent)
+          exponent= exponent * 10 + (chr - '0');
+        continue;
+      }
+      if (in_fraction)
+        fraction_digits++;
+      if (chr == '0')
+        trailing_zeros++;
+      else
+      {
+        trailing_zeros= 0;
+        is_zero= false;
+      }
+    }
+    else if (chr == '.')
+      in_fraction= true;
+    else if (chr == 'e' || chr == 'E')
+      in_exponent= true;
+    else if (chr == '-' && in_exponent)
+      negative_exponent= true;
+  }
+
+  if (negative_exponent)
+    exponent= -exponent;
+
+  /*
+    The value is (digits without trailing zeros) multiplied by
+    10 ^ (exponent - fraction_digits + trailing_zeros).
+  */
+  return is_zero || exponent - fraction_digits + trailing_zeros >= 0;
+}
+
 bool Json_schema_type::validate(const json_engine_t *je,
                                 const uchar *k_start,
                                 const uchar* k_end)
 {
-  return !((1 << je->value_type) & type);
+  if ((1 << je->value_type) & type)
+    return false;
+
+  if (je->value_type == JSON_VALUE_NUMBER &&
+      (type & JSON_SCHEMA_TYPE_INTEGER))
+    return !json_number_is_integer(je);
+
+  return true;
 }
 
 bool Json_schema_type::handle_keyword(THD *thd, json_engine_t *je,   

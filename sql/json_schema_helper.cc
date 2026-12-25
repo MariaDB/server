@@ -33,6 +33,8 @@ bool json_assign_type(uint *curr_type, json_engine_t *je)
 
   if (json_key_equals(curr_value, { STRING_WITH_LEN("number") }, len))
       *curr_type|= (1 << JSON_VALUE_NUMBER);
+  else if (json_key_equals(curr_value, { STRING_WITH_LEN("integer") }, len))
+      *curr_type|= JSON_SCHEMA_TYPE_INTEGER;
   else if(json_key_equals(curr_value, { STRING_WITH_LEN("string") }, len))
       *curr_type|= (1 << JSON_VALUE_STRING);
   else if(json_key_equals(curr_value, { STRING_WITH_LEN("array") }, len))
