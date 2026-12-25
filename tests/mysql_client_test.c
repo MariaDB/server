@@ -24782,7 +24782,7 @@ static int mdev16670_dbug_trace_start(MYSQL *conn, char *path, size_t path_size)
   my_delete(path, MYF(0));
 
   my_snprintf(cmd, sizeof(cmd),
-             "SET SESSION debug_dbug='+d,mdev16670_fused,prep_query:O,%s'", path);
+             "SET SESSION debug_dbug='+d,direct_exec_fused,prep_query:O,%s'", path);
   rc= mysql_query(conn, cmd);
   if (rc)
   {
@@ -24804,6 +24804,14 @@ static void mdev16670_dbug_trace_stop(MYSQL *conn)
   DIE_UNLESS(rc == 0);
 }
 
+/*
+  Set once any test in this run has actually seen the fused path enter -
+  lets test_mdev_16670_fused_path_confirmed() skip its own redundant probe
+  (and the small flake risk that comes with yet another direct-exec round
+  trip) once an earlier test has already proven the mechanism works.
+*/
+static my_bool mdev16670_fused_confirmed_anywhere= FALSE;
+
 static my_bool mdev16670_trace_contains(const char *path, const char *marker)
 {
   FILE *f;
@@ -24821,6 +24829,8 @@ static my_bool mdev16670_trace_contains(const char *path, const char *marker)
     }
   }
   fclose(f);
+  if (found && !strcmp(marker, "entered"))
+    mdev16670_fused_confirmed_anywhere= TRUE;
   return found;
 }
 
@@ -25786,6 +25796,62 @@ static void test_mdev_16670_kill_during_fallback()
 }
 
 /*
+  MDEV-16670 regression test: on a debug server, confirm the fused path is
+  actually exercised at all. Every other MDEV-16670 test that uses the DBUG
+  trace treats "could not confirm the fused path ran" as something to
+  gracefully tolerate, because their own substantive assertions either hold
+  either way or would otherwise flake on a slow connection - so none of them
+  would turn red if direct_execution()'s peek silently stopped ever matching
+  the pipelined packet. This test exists solely to catch that: a plain
+  direct-exec'd query, with nothing in it that could trigger a demotion, on
+  a debug server where the trace mechanism itself is known to work (confirmed
+  by mdev16670_dbug_trace_start() succeeding) must show up as fused - if it
+  does not, this fails outright instead of just printing a note.
+
+  Registered last among the MDEV-16670 tests (see my_tests[] below), so by
+  the time this runs, mdev16670_fused_confirmed_anywhere is already set if
+  any earlier test's own probe already saw the fused path enter - the peek
+  is a generic transport-level detection, not specific to any one query, so
+  that earlier confirmation is just as good as running this test's own
+  SELECT 1 probe, without the redundant round trip's own small flake risk.
+*/
+static void test_mdev_16670_fused_path_confirmed()
+{
+  MYSQL_STMT *stmt;
+  int rc;
+  char trace_path[FN_REFLEN];
+
+  myheader("test_mdev_16670_fused_path_confirmed");
+
+  if (mdev16670_fused_confirmed_anywhere)
+  {
+    if (!opt_silent)
+      fprintf(stdout, "Already confirmed fused by an earlier test in this "
+              "run, skipping its own probe\n");
+    return;
+  }
+
+  if (mdev16670_dbug_trace_start(mysql, trace_path, sizeof(trace_path)))
+  {
+    if (!opt_silent)
+      fprintf(stdout, "Not a debug server, skipping "
+              "test_mdev_16670_fused_path_confirmed\n");
+    return;
+  }
+
+  stmt= mysql_stmt_init(mysql);
+  check_stmt(stmt);
+  rc= mariadb_stmt_execute_direct(stmt, "SELECT 1", -1);
+  check_execute(stmt, rc);
+  mdev16670_fetch_one_int(stmt, 1);
+  mysql_stmt_close(stmt);
+
+  mdev16670_dbug_trace_stop(mysql);
+
+  DIE_UNLESS(mdev16670_trace_contains(trace_path, "entered"));
+}
+
+/*
   Verifies that a trigger body's own resolution is correctly treated as a
   first resolution, not skipped as if it were a cached re-execution.
   skip_direct_exec_optimization() cannot see a table's triggers at parse
@@ -26333,6 +26399,7 @@ static struct my_tests_st my_tests[]= {
   {"test_mdev_16670_prebind_direct", test_mdev_16670_prebind_direct},
   {"test_mdev_16670_demoted_function_call", test_mdev_16670_demoted_function_call},
   { "test_mdev_16670_kill_during_fallback", test_mdev_16670_kill_during_fallback },
+  { "test_mdev_16670_fused_path_confirmed", test_mdev_16670_fused_path_confirmed },
 #endif
   { 0, 0 }
 };

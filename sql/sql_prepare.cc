@@ -4100,11 +4100,11 @@ bool mysqld_stmt_direct_execute(THD *thd, const char *packet,
   DBUG_ENTER("mysqld_stmt_direct_execute");
   DBUG_PRINT("prep_query", ("%s", packet));
   /*
-    Marks that direct_execution() routed here, even if later demoted - see
-    mdev16670_dbug_trace_start()'s doc comment in mysql_client_test.c for why
-    this is a DBUG_PRINT and not a warning.
+    This is used by tests to detect if fused path has been taken and
+    catch possible regression in direct execution detection.
+    (look mdev16670_dbug_trace_start()'s comment in mysql_client_test.c) 
   */
-  DBUG_PRINT("mdev16670_fused", ("entered"));
+  DBUG_PRINT("direct_exec_fused", ("entered"));
 
   /* First of all clear possible warnings from the previous command */
   thd->reset_for_next_command();
@@ -5230,7 +5230,7 @@ bool Prepared_statement::prepare(const char *packet, uint packet_len)
 
   if (is_direct_exec() && skip_direct_exec_optimization(lex))
   {
-    DBUG_PRINT("mdev16670_fused", ("demoted"));
+    DBUG_PRINT("direct_exec_fused", ("demoted"));
     reset_direct_exec();
   }
 
