@@ -23,3 +23,8 @@ Illegal utf8mb3 byte sequence at position 7
 aaa
 xxx???xxx
 bbb
+#
+# MDEV-44066 mariadb-conv: off-by-one out-of-bounds access in Delimiter::m_delimiter for 0x7F
+#
+a@007fb
+a_b

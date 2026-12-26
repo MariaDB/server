@@ -166,7 +166,7 @@ bool File_buffer::load_binary_file_by_name(const char *filename)
 class Delimiter
 {
 protected:
-  bool m_delimiter[127];
+  bool m_delimiter[128];
   bool m_has_delimiter_cached;
   bool has_delimiter_slow() const
   {

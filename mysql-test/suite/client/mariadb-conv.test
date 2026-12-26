@@ -37,3 +37,10 @@
 --error 1
 --exec $MARIADB_CONV -f utf8 -t latin1    < $MYSQL_TEST_DIR/std_data/mariadb-conv/file02.latin1.txt 2>&1
 --exec $MARIADB_CONV -f utf8 -t latin1 -c < $MYSQL_TEST_DIR/std_data/mariadb-conv/file02.latin1.txt 2>&1
+
+--echo #
+--echo # MDEV-44066 mariadb-conv: off-by-one out-of-bounds access in Delimiter::m_delimiter for 0x7F
+--echo #
+--exec printf 'a\177b\n' | $MARIADB_CONV -f latin1 -t filename --delimiter="\n"
+--exec printf 'a\177b' | $MARIADB_CONV -f latin1 -t filename --delimiter="$(printf '\177')" | tr '\177' '_'
+--echo
