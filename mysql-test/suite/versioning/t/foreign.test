@@ -621,4 +621,59 @@ drop table t1;
 
 --echo # End of 10.5 tests
 
+--echo #
+--echo # MDEV-38348 Assertion `error != DB_FOREIGN_DUPLICATE_KEY' failed
+--echo # in ha_innobase::delete_row
+--echo #
+create table t (y int unique, r int, f int, key(r),
+  foreign key(f) references t (r) on delete set null)
+engine=innodb with system versioning;
+set timestamp= unix_timestamp('2013-01-31 09:00:00');
+insert into t values (1,0,0),(2,0,0),(3,0,0);
+delete from t;
+insert into t values (1,0,0),(2,0,0),(3,0,0);
+--error ER_FOREIGN_DUPLICATE_KEY_WITH_CHILD_INFO
+delete from t;
+set timestamp= default;
+select y, r, f from t;
+drop table t;
+
+--echo # Two ON DELETE SET NULL actions change the same row in one statement
+create table t1 (id int primary key) engine=innodb;
+--replace_result $sys_datatype_expl SYS_DATATYPE
+eval create table t2 (id int primary key, a int, b int,
+  row_start $sys_datatype_expl as row start invisible,
+  row_end $sys_datatype_expl as row end invisible,
+  period for system_time(row_start, row_end),
+  foreign key (a) references t1 (id) on delete set null,
+  foreign key (b) references t1 (id) on delete set null)
+engine=innodb with system versioning;
+insert into t1 values (1), (2);
+insert into t2 values (1, 1, 2);
+--error ER_FOREIGN_DUPLICATE_KEY_WITH_CHILD_INFO
+delete from t1;
+select * from t1;
+select * from t2 for system_time all;
+drop table t2, t1;
+
+--echo # The same with a system-versioned parent
+create table t1 (id int primary key) engine=innodb with system versioning;
+--replace_result $sys_datatype_expl SYS_DATATYPE
+eval create table t2 (id int primary key, a int, b int,
+  row_start $sys_datatype_expl as row start invisible,
+  row_end $sys_datatype_expl as row end invisible,
+  period for system_time(row_start, row_end),
+  foreign key (a) references t1 (id) on delete set null,
+  foreign key (b) references t1 (id) on delete set null)
+engine=innodb with system versioning;
+insert into t1 values (1), (2);
+insert into t2 values (1, 1, 2);
+--error ER_FOREIGN_DUPLICATE_KEY_WITH_CHILD_INFO
+delete from t1;
+select * from t1 for system_time all;
+select * from t2 for system_time all;
+drop table t2, t1;
+
+--echo # End of 11.4 tests
+
 --source suite/versioning/common_finish.inc

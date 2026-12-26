@@ -8924,7 +8924,10 @@ ha_innobase::delete_row(
 	error = row_update_for_mysql(m_prebuilt);
 
 	ut_ad(error != DB_DUPLICATE_KEY);
-	ut_ad(error != DB_FOREIGN_DUPLICATE_KEY);
+	/* A FOREIGN KEY action of this DELETE can hit a duplicate key, for
+	example in a unique index on a virtual column or with a history row
+	of a system-versioned table. row_ins_check_foreign_constraint()
+	reports that as DB_FOREIGN_DUPLICATE_KEY. */
 
 #ifdef WITH_WSREP
 	if (error == DB_SUCCESS && trx->is_wsrep()
