@@ -8182,6 +8182,14 @@ Item *get_field_item_for_having(THD *thd, Item *item, st_select_lex *sel)
 }
 
 
+static Item *find_producing_item(Item *item, st_select_lex *sel);
+
+static inline bool is_rand_producing_item(Item *item, st_select_lex *sel)
+{
+  Item *producing_item= find_producing_item(item, sel);
+  return producing_item && (producing_item->used_tables() & RAND_TABLE_BIT);
+}
+
 Item *Item_field::derived_field_transformer_for_having(THD *thd, uchar *arg)
 {
   st_select_lex *sel= (st_select_lex *)arg;
@@ -8190,6 +8198,8 @@ Item *Item_field::derived_field_transformer_for_having(THD *thd, uchar *arg)
     return this;
   if (!item_equal && used_tables() != tab_map)
     return this;
+  if (is_rand_producing_item(this, sel))
+    return NULL;
   Item *item= get_field_item_for_having(thd, this, sel);
   if (item)
     item->marker|= MARKER_SUBSTITUTION;
@@ -8211,6 +8221,8 @@ Item *Item_direct_view_ref::derived_field_transformer_for_having(THD *thd,
   if ((item_equal && !(item_equal->used_tables() & tab_map)) ||
       !item_equal)
     return this;
+  if (is_rand_producing_item(this, sel))
+    return NULL;
   return get_field_item_for_having(thd, this, sel);
 }
 
@@ -8273,6 +8285,8 @@ Item *Item_field::derived_field_transformer_for_where(THD *thd, uchar *arg)
   Item *producing_item= find_producing_item(this, sel);
   if (producing_item)
   {
+    if (producing_item->used_tables() & RAND_TABLE_BIT)
+      return NULL;
     Item *producing_clone= producing_item->deep_copy_with_checks(thd);
     if (producing_clone)
       producing_clone->marker|= MARKER_SUBSTITUTION;
@@ -8301,6 +8315,8 @@ Item *Item_direct_view_ref::derived_field_transformer_for_where(THD *thd,
     st_select_lex *sel= (st_select_lex *)arg;
     Item *producing_item= find_producing_item(this, sel);
     DBUG_ASSERT (producing_item != NULL);
+    if (producing_item->used_tables() & RAND_TABLE_BIT)
+      return NULL;
     return producing_item->deep_copy_with_checks(thd);
   }
   return (*ref);

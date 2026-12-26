@@ -21816,4 +21816,33 @@ select * from (select a, b from t1 group by a, b) d where interval(d.a, 3, 7) = 
 a	b
 5	20
 drop table t1;
+#
+# MDEV-23066: RAND() evaluated and filtered twice with subquery
+#
+with recursive one_hundred (n) as (
+select 1
+union all
+select n + 1 from one_hundred where n < 100
+),
+randomized (random_value) as (
+select rand(1) from one_hundred
+)
+select count(*) from randomized where random_value <= 0.5;
+count(*)
+51
+with recursive one_hundred (n) as (
+select 1
+union all
+select n + 1 from one_hundred where n < 100
+),
+randomized (random_value) as (
+select rand(1) from one_hundred
+)
+select count(*) from randomized where random_value <= 0.5 and random_value >= 0.0;
+count(*)
+51
+select count(*) from (select rand(1) as r from seq_1_to_100 group by seq) d
+where d.r <= 0.5 and d.r >= 0.0;
+count(*)
+51
 # End of 10.11 tests
