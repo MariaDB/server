@@ -1052,6 +1052,12 @@ public:
   {
     decimals = 10;  // TODO-cvicentiu find out how many decimals the standard
                     // requires.
+    /*
+      The result is a value of the ORDER BY expression, so its magnitude has
+      nothing to do with args[0], which is the fraction. Use the widest
+      length that is still valid in a DOUBLE(M,D) column definition.
+    */
+    max_length= MAX_FIELD_CHARLENGTH;
     return FALSE;
   }
 
