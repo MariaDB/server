@@ -3782,7 +3782,8 @@ int main(int argc, char** argv)
       stop_datetime > last_processed_ev.datetime)
     warning("Did not reach stop datetime '%s' before end of input",
             stop_datetime_str);
-  if ((static_cast<longlong>(stop_position) != stop_position_default) &&
+  if (!opt_raw_mode &&
+      (static_cast<longlong>(stop_position) != stop_position_default) &&
       stop_position > last_processed_ev.position)
     warning("Did not reach stop position %llu before end of input",
             stop_position);
