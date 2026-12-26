@@ -177,7 +177,7 @@ PBVAL BDOC::ParseJson(PGLOBAL g, char* js, size_t lng)
     GetMsg(g);
     bvp = NULL;
   } catch (const char* msg) {
-    strcpy(g->Message, msg);
+    strmake(g->Message, msg, sizeof(g->Message) - 1);
     bvp = NULL;
   } // end catch
 
@@ -654,7 +654,7 @@ PSZ BDOC::Serialize(PGLOBAL g, PBVAL bvp, char* fn, int pretty)
     GetMsg(g);
     str = NULL;
   } catch (const char* msg) {
-    strcpy(g->Message, msg);
+    strmake(g->Message, msg, sizeof(g->Message) - 1);
     str = NULL;
   } // end catch
 

@@ -75,6 +75,23 @@
 #include "tabdos.h"      // TDBDOS and DOSCOL class dcls
 #include "tabmul.h"      // TDBMUL and MULCOL classes dcls
 
+#if !defined(_WIN32)
+/***********************************************************************/
+/*  Make the path of a directory entry and stat it. path has room for  */
+/*  _MAX_PATH bytes and for one more '/' on success.                   */
+/***********************************************************************/
+static int FileStat(char *path, const char *dir, const char *name,
+                    struct stat *info)
+  {
+  if (snprintf(path, _MAX_PATH, "%s%s", dir, name) >= _MAX_PATH - 1) {
+    errno = ENAMETOOLONG;
+    return -1;
+    } // endif too long
+
+  return lstat(path, info);
+  } // end of FileStat
+#endif  // !_WIN32
+
 /* ------------------------- Class TDBMUL ---------------------------- */
 
 /***********************************************************************/
@@ -229,6 +246,11 @@ bool TDBMUL::InitFileNames(PGLOBAL g)
         break;
         } // endif fgets
 
+      if (!*filename) {     // Not a text file
+        fclose(stream);
+        break;
+        } // endif filename
+
       p = filename + strlen(filename) - 1;
 
 
@@ -258,7 +280,7 @@ bool TDBMUL::InitFileNames(PGLOBAL g)
   } // endif Mul
 
   if (n) {
-    Filenames = (char**)PlugSubAlloc(g, NULL, n * sizeof(char*));
+    Filenames = (char**)PlugSubAlloc(g, NULL, MulSize(n, sizeof(char*)));
 
     for (int i = 0; i < n; i++, first = first->Next)
       Filenames[i] = first->Name;
@@ -497,7 +519,9 @@ int TDBMUL::ReadDB(PGLOBAL g)
         } // endif iFile
 
     } else if (rc == RC_FX)
-      strcat(strcat(strcat(g->Message, " ("), Tdbp->GetFile(g)), ")");
+      snprintf(g->Message + strlen(g->Message),
+               sizeof(g->Message) - strlen(g->Message), " (%s)",
+               Tdbp->GetFile(g));
 
   } // endif To_Kindex
 
@@ -789,9 +813,7 @@ int TDBDIR::GetMaxSize(PGLOBAL g)
       } // endif dir
 
     while ((Entry = readdir(Dir))) {
-      snprintf(Fpath, sizeof(Fpath), "%s%s", Direc, Entry->d_name);
-
-      if (lstat(Fpath, &Fileinfo) < 0) {
+      if (FileStat(Fpath, Direc, Entry->d_name, &Fileinfo) < 0) {
         snprintf(g->Message, sizeof(g->Message), "%s: %s", Fpath, strerror(errno));
         return -1;
       } else if (S_ISREG(Fileinfo.st_mode))
@@ -887,9 +909,7 @@ int TDBDIR::ReadDB(PGLOBAL g)
   while (rc == RC_NF)
     if ((Entry = readdir(Dir))) {
       // We need the Fileinfo structure to get info about the file
-      snprintf(Fpath, sizeof(Fpath), "%s%s", Direc, Entry->d_name);
-
-      if (lstat(Fpath, &Fileinfo) < 0) {
+      if (FileStat(Fpath, Direc, Entry->d_name, &Fileinfo) < 0) {
         snprintf(g->Message, sizeof(g->Message), "%s: %s", Fpath, strerror(errno));
         rc = RC_FX;
       } else if (S_ISREG(Fileinfo.st_mode))
@@ -1193,9 +1213,7 @@ int TDBSDR::FindInDir(PGLOBAL g)
     } // endif dir
 
   while ((Entry = readdir(dir))) {
-    snprintf(Fpath, sizeof(Fpath), "%s%s", Direc, Entry->d_name);
-
-    if (lstat(Fpath, &Fileinfo) < 0) {
+    if (FileStat(Fpath, Direc, Entry->d_name, &Fileinfo) < 0) {
       snprintf(g->Message, sizeof(g->Message), "%s: %s", Fpath, strerror(errno));
       closedir(dir);
       return -1;
@@ -1326,9 +1344,7 @@ int TDBSDR::ReadDB(PGLOBAL g)
   while (rc == RC_NF)
     if ((Entry = readdir(Sub->D))) {
       // We need the Fileinfo structure to get info about the file
-      snprintf(Fpath, sizeof(Fpath), "%s%s", Direc, Entry->d_name);
-
-      if (lstat(Fpath, &Fileinfo) < 0) {
+      if (FileStat(Fpath, Direc, Entry->d_name, &Fileinfo) < 0) {
         snprintf(g->Message, sizeof(g->Message), "%s: %s", Fpath, strerror(errno));
         rc = RC_FX;
       } else if (S_ISDIR(Fileinfo.st_mode) && strcmp(Entry->d_name, ".")

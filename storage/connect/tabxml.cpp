@@ -1517,6 +1517,7 @@ bool XMLCOL::ParseXpath(PGLOBAL g, bool mode)
 
   len += ((Tdbp->Colname) ? strlen(Tdbp->Colname) : 0);
   len += ((Xname) ? strlen(Xname) : 0);
+  len += 12;                            // For the rank replacing %d
   pbuf = (char*)PlugSubAlloc(g, NULL, len + 3);
   *pbuf = '\0';
 
@@ -1744,7 +1745,7 @@ void XMLCOL::ReadColumn(PGLOBAL g)
 /***********************************************************************/
 void XMLCOL::WriteColumn(PGLOBAL g)
   {
-  char  *p, buf[16];
+  char  *p, buf[32];
   int    done = 0;
   int   i, n, k = 0;
   PXNODE TopNode = NULL;
@@ -1935,7 +1936,7 @@ void XMULCOL::ReadColumn(PGLOBAL g)
 				} // endif type
 
         // Get the Xname value from the XML file
-        switch (ValNode->GetContent(g, p, (b ? Long : len))) {
+        switch (ValNode->GetContent(g, p, (b ? Long : len) + 1)) {
           case RC_OK:
             break;
           case RC_INFO:
@@ -1984,7 +1985,7 @@ void XMULCOL::ReadColumn(PGLOBAL g)
 /***********************************************************************/
 void XMULCOL::WriteColumn(PGLOBAL g)
   {
-  char  *p, buf[16];
+  char  *p, buf[32];
   int    done = 0;
   int   i, n, len, k = 0;
   PXNODE TopNode = NULL;
@@ -2207,7 +2208,7 @@ void XPOSCOL::ReadColumn(PGLOBAL g)
 /***********************************************************************/
 void XPOSCOL::WriteColumn(PGLOBAL g)
   {
-  char          *p, buf[16];
+  char          *p, buf[32];
   int           i, k, n;
 
   if (trace(1))

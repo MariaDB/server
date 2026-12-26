@@ -27,7 +27,7 @@
 #if defined(connect_EXPORTS)
 #define PUSH_WARNING(M) push_warning(current_thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR, M)
 #else
-#define PUSH_WARNING(M) htrc(M)
+#define PUSH_WARNING(M) htrc("%s\n", M)
 #endif
 #define M 6
 
@@ -4810,10 +4810,12 @@ char *bfile_bjson(UDF_INIT *initid, UDF_ARGS *args, char *result,
 		else if (!(fout = global_fopen(g, msgid, ofn, "wb")))
 			str = g->Message;
 		else if ((buf = (char*)malloc(lrecl))) {
+			JsonMemSave(g);               // Keep the file names
+
 			try {
 				do {
 					loop = false;
-					PlugSubSet(g->Sarea, g->Sarea_Size);
+					JsonSubSet(g);
 
 					if (!fgets(buf, lrecl, fin)) {
 						if (!feof(fin)) {

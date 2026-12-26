@@ -94,6 +94,10 @@ PQRYRES OEMColumns(PGLOBAL g, PTOS topt, char* tab, char* db, bool info)
 		safe_strcpy(g->Message, sizeof(g->Message), "Module cannot contain a path");
 		return NULL;
 	}
+	else if (strlen(module) >= _MAX_FNAME) {
+		safe_strcpy(g->Message, sizeof(g->Message), "Module name too long");
+		return NULL;
+	}
 	else if (strlen(subtype)+1+3 >= sizeof(getname)) {
 		safe_strcpy(g->Message, sizeof(g->Message), "Subtype string too long");
 		return NULL;
@@ -244,7 +248,7 @@ int RELDEF::GetCharCatInfo(PCSZ what, PCSZ sdef, char *buf, int size)
   {
   PCSZ s= Hc->GetStringOption(what);
 
-  strncpy(buf, ((s) ? s : sdef), size);
+  strmake(buf, ((s) ? s : sdef), size - 1);
   return size;
   } // end of GetCharCatInfo
 
@@ -625,6 +629,10 @@ PTABDEF OEMDEF::GetXdef(PGLOBAL g)
   if (check_valid_path(Module, strlen(Module))) {
     safe_strcpy(g->Message, sizeof(g->Message), "Module cannot contain a path");
     return NULL;
+	}
+	else if (strlen(Module) >= _MAX_FNAME) {
+		safe_strcpy(g->Message, sizeof(g->Message), "Module name too long");
+		return NULL;
 	}
 	else if (strlen(Subtype)+1+3 >= sizeof(getname)) {
 		safe_strcpy(g->Message, sizeof(g->Message), "Subtype string too long");

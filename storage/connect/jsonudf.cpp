@@ -26,7 +26,7 @@
 #if defined(connect_EXPORTS)
 #define PUSH_WARNING(M) push_warning(current_thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR, M)
 #else
-#define PUSH_WARNING(M) htrc(M)
+#define PUSH_WARNING(M) htrc("%s\n", M)
 #endif
 #define M 9
 
@@ -1369,7 +1369,7 @@ my_bool JsonInit(UDF_INIT *initid, UDF_ARGS *args, char *message, my_bool mbn,
     strcpy(message, "Allocation error");
     return true;
   } else if (g->Sarea_Size == 0) {
-		strcpy(message, g->Message);
+		snprintf(message, MYSQL_ERRMSG_SIZE, "%s", g->Message);
 		g = PlugExit(g);
 		return true;
   } // endif g

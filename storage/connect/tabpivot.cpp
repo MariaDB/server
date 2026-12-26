@@ -87,7 +87,21 @@ PIVAID::PIVAID(const char *tab,   const char *src,   const char *picol,
   Skcol = (char*)skcol;
   Rblkp = NULL;
   Port = (port) ? port : GetDefaultPort();
+  Gp = NULL;
   } // end of PIVAID constructor
+
+/***********************************************************************/
+/*  A PIVAID is a local object: its sort blocks must not stay in the   */
+/*  chain of blocks to free at the end of the statement.               */
+/***********************************************************************/
+PIVAID::~PIVAID(void)
+  {
+  if (Gp) {
+    PlgDBunlink(Gp, Index);
+    PlgDBunlink(Gp, Offset);
+    } // endif Gp
+
+  } // end of PIVAID destructor
 
 /***********************************************************************/
 /*  Skip columns that are in the skipped column list.                  */
@@ -219,6 +233,7 @@ PQRYRES PIVAID::MakePivotColumns(PGLOBAL g)
 
 			// Before calling sort, initialize all
 			nblin = Qryp->Nblin;
+			Gp = g;
 
 			Index.Size = nblin * sizeof(int);
 			Index.Sub = TRUE;                  // Should be small enough
@@ -485,37 +500,36 @@ bool TDBPIVOT::GetSourceTable(PGLOBAL g)
       if (FindDefaultColumns(g))
         return true;
   
-      // Locate the suballocated colist (size is not known yet)
-      *(colist = (char*)PlugSubAlloc(g, NULL, 0)) = 0;
-  
+      // Calculate the size of the column list
+      size_t n = strlen(Picol) + 1, m;
+
+      for (cdp = To_Def->GetCols(); cdp; cdp = cdp->GetNext())
+        if (!cdp->GetOffset())
+          n += strlen(cdp->GetName()) + 2;
+
       // Make the column list
+      *(colist = (char*)PlugSubAlloc(g, NULL, n)) = 0;
+
       for (cdp = To_Def->GetCols(); cdp; cdp = cdp->GetNext())
         if (!cdp->GetOffset())
           strcat(strcat(colist, cdp->GetName()), ", ");
-  
+
       // Add the Pivot column at the end of the list
       strcat(colist, Picol);
-  
-      // Now we know how much was suballocated
-      PlugSubAlloc(g, NULL, strlen(colist) + 1);
-  
-      // Locate the source string (size is not known yet)
-      Tabsrc = (char*)PlugSubAlloc(g, NULL, 0);
-  
-      // Start making the definition
-      strcat(strcat(strcpy(Tabsrc, "SELECT "), colist), ", ");
-  
-      // Make it suitable for Pivot by doing the group by
-      strcat(strcat(Tabsrc, Function), "(");
-      strcat(strcat(strcat(Tabsrc, Fncol), ") "), Fncol);
-      strcat(strcat(Tabsrc, " FROM "), Tabname);
-      strcat(strcat(Tabsrc, " GROUP BY "), colist);
-  
-      if (Tdbp->IsView())     // Until MariaDB bug is fixed
-        strcat(strcat(Tabsrc, " ORDER BY "), colist);
 
-      // Now we know how much was suballocated
-      PlugSubAlloc(g, NULL, strlen(Tabsrc) + 1);
+      // Make the definition, suitable for Pivot by doing the group by
+      m = AddSize(MulSize(n, 3), strlen(Function) + 2 * strlen(Fncol)
+                                 + strlen(Tabname) + 48);
+      Tabsrc = (char*)PlugSubAlloc(g, NULL, m);
+      snprintf((char*)Tabsrc, m, "SELECT %s, %s(%s) %s FROM %s GROUP BY %s",
+               colist, Function, Fncol, Fncol, Tabname, colist);
+
+      if (Tdbp->IsView()) {   // Until MariaDB bug is fixed
+        size_t l = strlen(Tabsrc);
+
+        snprintf((char*)Tabsrc + l, m - l, " ORDER BY %s", colist);
+        } // endif IsView
+
       } // endif !GBdone
 
   } else if (!Tabsrc) {
@@ -704,7 +718,17 @@ bool TDBPIVOT::OpenDB(PGLOBAL g)
   /*********************************************************************/
   /*  Make all required pivot columns for object views.                */
   /*********************************************************************/
-  return MakeViewColumns(g);
+  try {
+    if (!MakeViewColumns(g))
+      return false;
+
+  } catch (...) {
+    Tdbp->CloseDB(g);
+    throw;
+  } // end catch
+
+  Tdbp->CloseDB(g);
+  return true;
   } // end of OpenDB
 
 /***********************************************************************/

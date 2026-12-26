@@ -499,7 +499,8 @@ int TDBODBC::Cardinality(PGLOBAL g)
 
   if (Cardinal < 0 && Mode == MODE_ANY && !Srcdef && ExactInfo()) {
     // Info command, we must return the exact table row number
-    char     qry[96], tbn[64];
+    char    *qry, tbn[NAM_LEN * 3];
+    size_t   len;
     ODBConn *ocp = new(g) ODBConn(g, this);
 
     if (ocp->Open(Connect, &Ops, Options) < 1)
@@ -507,12 +508,10 @@ int TDBODBC::Cardinality(PGLOBAL g)
 
     // Table name can be encoded in UTF-8
     Decode(TableName, tbn, sizeof(tbn));
-    strcpy(qry, "SELECT COUNT(*) FROM ");
-
-    if (Quote)
-      strcat(strcat(strcat(qry, Quote), tbn), Quote);
-    else
-      strcat(qry, tbn);
+    len = strlen(tbn) + 32;
+    qry = (char*)PlugSubAlloc(g, NULL, len);
+    snprintf(qry, len, "SELECT COUNT(*) FROM %s%s%s", (Quote) ? Quote : "",
+             tbn, (Quote) ? Quote : "");
 
     // Allocate a Count(*) column (must not use the default constructor)
     Cnp = new(g) ODBCCOL;
@@ -738,6 +737,7 @@ bool TDBODBC::ReadKey(PGLOBAL g, OPVAL op, const key_range *kr)
 				To_CondFil->Idx = hc->active_index;
 				To_CondFil->Body= (char*)PlugSubAlloc(g, NULL, 0);
 				*To_CondFil->Body= 0;
+				To_CondFil->Blen= PlugSubAllocLeft(g, NULL);
 
 				if ((To_CondFil = hc->CheckCond(g, To_CondFil, Cond)))
 					PlugSubAlloc(g, NULL, strlen(To_CondFil->Body) + 1);

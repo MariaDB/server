@@ -180,7 +180,7 @@ PGLOBAL PlugInit(LPCSTR Language, size_t worksize)
 	if (worksize && AllocSarea(g, worksize)) {
 		char errmsg[MAX_STR];
 		snprintf(errmsg, sizeof(errmsg) - 1, MSG(WORK_AREA), g->Message);
-		strcpy(g->Message, errmsg);
+		strmake(g->Message, errmsg, sizeof(g->Message) - 1);
 	} // endif Sarea
 
 	g->jump_level = -1;   /* New setting to allow recursive call of Plug */
@@ -291,10 +291,13 @@ LPCSTR PlugSetPath(LPSTR pBuff, LPCSTR prefix, LPCSTR FileName, LPCSTR defpath)
 	if (trace(2))
 		htrc("prefix=%-.256s fn=%-.256s path=%-.256s\n", prefix, FileName, defpath);
 
-	if (strlen(FileName) >= _MAX_PATH)
+	// A path that does not fit is left empty, so that opening it fails.
+	// An empty name stays empty, it does not become the directory
+	if (!*FileName || strlen(FileName) >= _MAX_PATH ||
+	    (defpath && strlen(defpath) >= _MAX_PATH - 1))
 	{
-		*pBuff= 0; /* Hope this is treated as error of some kind*/
-		return FileName;
+		*pBuff= 0;
+		return pBuff;
 	}
 
   if (!strncmp(FileName, "//", 2) || !strncmp(FileName, "\\\\", 2) ||
@@ -330,7 +333,7 @@ LPCSTR PlugSetPath(LPSTR pBuff, LPCSTR prefix, LPCSTR FileName, LPCSTR defpath)
 
   if (len >= (int)sizeof(newname)) {
     *pBuff = '\0';
-    return FileName;
+    return pBuff;
   } // endif len
 
   if (trace(2))
@@ -340,7 +343,7 @@ LPCSTR PlugSetPath(LPSTR pBuff, LPCSTR prefix, LPCSTR FileName, LPCSTR defpath)
     strcpy(pBuff, newname);
   else if (!_fullpath(pBuff, newname, _MAX_PATH)) {
     *pBuff = '\0';
-    return FileName;     // Error, return unchanged name
+    return pBuff;
   } // endif's
 
   if (trace(2))
@@ -348,6 +351,53 @@ LPCSTR PlugSetPath(LPSTR pBuff, LPCSTR prefix, LPCSTR FileName, LPCSTR defpath)
 
   return pBuff;
 } // end of PlugSetPath
+
+/***********************************************************************/
+/*  Make the name of a file going with the file ofn: its type becomes  */
+/*  ftype, after appending _part to its name when part is not NULL.    */
+/*  fn has room for _MAX_PATH bytes. Returns true if it cannot fit.   */
+/***********************************************************************/
+bool PlugMakeName(PGLOBAL g, char *fn, const char *ofn, const char *part,
+                  const char *ftype, const char *path)
+{
+  // The path goes first: a dot file has no name to keep once its type is off
+  char full[_MAX_PATH];
+
+  *fn= *full= 0;
+
+  if (ofn)
+    PlugSetPath(full, ofn, path);             // left empty if it does not fit
+
+  if (*full) {
+    if (part) {
+#if defined(_WIN32)
+      char drive[_MAX_DRIVE];
+#else
+      char *drive = NULL;
+#endif
+      char direc[_MAX_DIR], fname[_MAX_FNAME];
+
+      _splitpath(full, drive, direc, fname, NULL);
+
+      if ((*fname || *direc) && !safe_strcat(fname, sizeof(fname), "_") &&
+          !safe_strcat(fname, sizeof(fname), part))
+        _makepath(fn, drive, direc, fname, ftype);
+
+    } else {
+      PlugRemoveType(fn, full);
+
+      if (*fn && safe_strcat(fn, _MAX_PATH, ftype))
+        *fn= 0;
+
+    } // endif part
+
+  } // endif full
+
+  if (!*fn)
+    snprintf(g->Message, sizeof(g->Message), "File name too long");
+
+  return !*fn;
+} // end of PlugMakeName
 
 #if defined(XMSG)
 /***********************************************************************/

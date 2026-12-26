@@ -1,0 +1,28 @@
+# MDEV-43378 CONNECT: one byte written past an XML column buffer
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='x.xml';
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `n` varchar(511) NOT NULL
+) ENGINE=CONNECT DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci `TABLE_TYPE`='XML' `FILE_NAME`='x.xml'
+ALTER TABLE t1 MODIFY n CHAR(8) NOT NULL;
+Warnings:
+Warning	1105	This is an outward table, table data were not modified.
+SELECT * FROM t1;
+n
+AAAAAAAA
+Warnings:
+Warning	1105	Truncated n content
+DROP TABLE t1;
+# MDEV-43466 CONNECT: read past an unterminated option value in XML tables
+CREATE TABLE t1 (a INT) ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='x.xml' OPTION_LIST='Coltype=ZZZZZZZZZZZZZZZZZZZZ';
+SELECT * FROM t1;
+ERROR HY000: Invalid column type ZZZZZZZZZ
+DROP TABLE t1;
+# MDEV-44221 Stack overflow writing a long number to a CONNECT XML table
+CREATE TABLE t1 (a BIGINT NOT NULL) ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='t1.xml' OPTION_LIST='Rownode=r';
+INSERT INTO t1 VALUES (-9223372036854775808);
+SELECT * FROM t1;
+a
+-9223372036854775808
+DROP TABLE t1;

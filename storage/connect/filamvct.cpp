@@ -135,7 +135,8 @@ VCTFAM::VCTFAM(PVCTFAM txfp) : FIXFAM(txfp)
 
 /***********************************************************************/
 /*  Make the name of a column file (n is 1 based) from a pattern made  */
-/*  by MakeFnPattern. The size of filename must be _MAX_PATH.          */
+/*  by MakeFnPattern. The size of filename must be _MAX_PATH. It is    */
+/*  left empty if the name is too long.                                */
 /***********************************************************************/
 void VCTFAM::MakeColumnFn(char *filename, PCSZ pattern, int n)
   {
@@ -143,8 +144,11 @@ void VCTFAM::MakeColumnFn(char *filename, PCSZ pattern, int n)
 
   for (int m = Ncol; m /= 10; width++) ;
 
-  snprintf(filename, _MAX_PATH, "%s%0*d%s", pattern, width, n,
-           pattern + strlen(pattern) + 1);
+  if (!*pattern ||
+      snprintf(filename, _MAX_PATH, "%s%0*d%s", pattern, width, n,
+               pattern + strlen(pattern) + 1) >= _MAX_PATH)
+    *filename = '\0';
+
   } // end of MakeColumnFn
 
 /***********************************************************************/

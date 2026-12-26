@@ -240,7 +240,7 @@ PQRYRES DBFColumns(PGLOBAL g, PCSZ dp, PCSZ fn, PTOS topt, bool info)
   XFLD fldtyp[] = {FLD_NAME, FLD_TYPE,   FLD_TYPENAME,
                    FLD_PREC, FLD_LENGTH, FLD_SCALE};
   unsigned int length[] = {11, 6, 8, 10, 10, 6};
-  char       buf[2], filename[_MAX_PATH];
+  char       buf[2], filename[_MAX_PATH], fname[12];
   int        ncol = sizeof(buftyp) / sizeof(int);
   int        rc, type, len, field, fields;
   bool       bad, mul;
@@ -251,6 +251,8 @@ PQRYRES DBFColumns(PGLOBAL g, PCSZ dp, PCSZ fn, PTOS topt, bool info)
 	UNZIPUTL  *zutp = NULL;
   PQRYRES    qrp;
   PCOLRES    crp;
+
+  buf[1] = 0;
 
   if (trace(1))
     htrc("DBFColumns: File %s\n", SVP(fn));
@@ -359,13 +361,16 @@ PQRYRES DBFColumns(PGLOBAL g, PCSZ dp, PCSZ fn, PTOS topt, bool info)
     len = tfp->Length;
 
     if (trace(1))
-      htrc("%-11s %c  %6ld  %3d   %2d  %3d  %3d\n",
+      htrc("%-11.11s %c  %6ld  %3d   %2d  %3d  %3d\n",
            tfp->Name, tfp->Type, tfp->Offset, len,
            tfp->Decimals, tfp->Setfield, tfp->Mdxfield);
 
     /************************************************************************/
     /*  Now get the results into blocks.                                    */
     /************************************************************************/
+    // A name can fill all the 11 bytes, leaving no terminating null
+    strmake(fname, tfp->Name, sizeof(tfp->Name));
+
     switch (tfp->Type) {
       case 'C':                      // Characters
       case 'L':                      // Logical 'T' or 'F' or space
@@ -394,7 +399,7 @@ PQRYRES DBFColumns(PGLOBAL g, PCSZ dp, PCSZ fn, PTOS topt, bool info)
       default:
         if (!info) {
           snprintf(g->Message, sizeof(g->Message), MSG(BAD_DBF_TYPE), tfp->Type
-                                               , tfp->Name);
+                                               , fname);
           goto err;
           } // endif info
 
@@ -403,7 +408,7 @@ PQRYRES DBFColumns(PGLOBAL g, PCSZ dp, PCSZ fn, PTOS topt, bool info)
       } // endswitch Type
 
     crp = qrp->Colresp;                    // Column Name
-    crp->Kdata->SetValue(tfp->Name, field);
+    crp->Kdata->SetValue(fname, field);
     crp = crp->Next;                       // Data Type
     crp->Kdata->SetValue((int)type, field);
     crp = crp->Next;                       // Type Name

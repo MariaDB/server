@@ -409,10 +409,14 @@ template <class TYPE>
 void TYPBLK<TYPE>::SetValue(PCSZ sp, uint len, int n)
   {
   PGLOBAL& g = Global;
-  PSZ spz = (PSZ)PlugSubAlloc(g, NULL, 0);    // Temporary
+  char buf[64];
+  PSZ  spz = (len < sizeof(buf)) ? buf : (PSZ)PlugSubAlloc(g, NULL,
+                                                         AddSize(len, 1));
 
   if (sp)
     memcpy(spz, sp, len);
+  else
+    len = 0;
 
   spz[len] = 0;
   SetValue(spz, n);

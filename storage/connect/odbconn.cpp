@@ -285,7 +285,7 @@ static CATPARM *AllocCatInfo(PGLOBAL g, CATINFO fid, PCSZ db,
 		htrc("Exception %d: %s\n", n, g->Message);
 		cap = NULL;
 	} catch (const char *msg) {
-		htrc(g->Message, msg);
+		htrc("%s\n", msg);
 		printf("%s\n", g->Message);
 		cap = NULL;
 	} // end catch
@@ -1620,7 +1620,7 @@ int ODBConn::ExecDirectSQL(char *sql, ODBCCOL *tocols)
   } catch(DBX *x) {
     if (trace(1))
       for (int i = 0; i < MAX_NUM_OF_MSG && x->m_ErrMsg[i]; i++)
-        htrc(x->m_ErrMsg[i]);
+        htrc("%s\n", x->m_ErrMsg[i]);
 
     snprintf(m_G->Message, sizeof(m_G->Message), "%s: %s", x->m_Msg, x->GetErrorMessage(0));
 
@@ -1662,11 +1662,11 @@ int ODBConn::GetResultSize(char *sql, ODBCCOL *colp)
       } // endfor n
 
   } catch(DBX *x) {
-    strcpy(m_G->Message, x->GetErrorMessage(0));
+    snprintf(m_G->Message, sizeof(m_G->Message), "%s", x->GetErrorMessage(0));
     
     if (trace(1))
       for (int i = 0; i < MAX_NUM_OF_MSG && x->m_ErrMsg[i]; i++)
-        htrc(x->m_ErrMsg[i]);
+        htrc("%s\n", x->m_ErrMsg[i]);
 
     SQLCancel(m_hstmt);
     n = -2;
@@ -1723,7 +1723,7 @@ int ODBConn::Fetch(int pos)
   } catch(DBX *x) {
     if (trace(1))
       for (int i = 0; i < MAX_NUM_OF_MSG && x->m_ErrMsg[i]; i++)
-        htrc(x->m_ErrMsg[i]);
+        htrc("%s\n", x->m_ErrMsg[i]);
 
     snprintf(g->Message, sizeof(g->Message), "%s: %s", x->m_Msg, x->GetErrorMessage(0));
     irc = -1;
@@ -1759,7 +1759,7 @@ int ODBConn::PrepareSQL(char *sql)
     } catch(DBX *x) {
       if (trace(1))
         for (int i = 0; i < MAX_NUM_OF_MSG && x->m_ErrMsg[i]; i++)
-          htrc(x->m_ErrMsg[i]);
+          htrc("%s\n", x->m_ErrMsg[i]);
 
     snprintf(g->Message, sizeof(g->Message), "%s: %s", x->m_Msg, x->GetErrorMessage(0));
     } // end try/catch
@@ -1805,7 +1805,7 @@ int ODBConn::PrepareSQL(char *sql)
   } catch(DBX *x) {
     if (trace(1))
       for (int i = 0; i < MAX_NUM_OF_MSG && x->m_ErrMsg[i]; i++)
-        htrc(x->m_ErrMsg[i]);
+        htrc("%s\n", x->m_ErrMsg[i]);
 
     snprintf(g->Message, sizeof(g->Message), "%s: %s", x->m_Msg, x->GetErrorMessage(0));
 
@@ -1919,7 +1919,7 @@ bool ODBConn::BindParam(ODBCCOL *colp)
       ThrowDBX(rc, "SQLBindParameter", m_hstmt);
 
   } catch(DBX *x) {
-    strcpy(m_G->Message, x->GetErrorMessage(0));
+    snprintf(m_G->Message, sizeof(m_G->Message), "%s", x->GetErrorMessage(0));
     SQLCancel(m_hstmt);
     rc = SQLFreeStmt(m_hstmt, SQL_DROP);
     m_hstmt = NULL;
@@ -2005,7 +2005,7 @@ bool ODBConn::ExecSQLcommand(char *sql)
   } catch(DBX *x) {
 		if (trace(1))
 			for (int i = 0; i < MAX_NUM_OF_MSG && x->m_ErrMsg[i]; i++)
-				htrc(x->m_ErrMsg[i]);
+				htrc("%s\n", x->m_ErrMsg[i]);
 
     snprintf(g->Message, sizeof(g->Message), "Remote %s: %s", x->m_Msg, x->GetErrorMessage(0));
 
@@ -2564,7 +2564,7 @@ int ODBConn::GetCatInfo(CATPARM *cap)
   } catch(DBX *x) {
     if (trace(1))
       for (int i = 0; i < MAX_NUM_OF_MSG && x->m_ErrMsg[i]; i++)
-        htrc(x->m_ErrMsg[i]);
+        htrc("%s\n", x->m_ErrMsg[i]);
 
     snprintf(g->Message, sizeof(g->Message), "%s: %s", x->m_Msg, x->GetErrorMessage(0));
     irc = -1;

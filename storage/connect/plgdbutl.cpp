@@ -39,6 +39,7 @@
 /*  Include relevant MariaDB header file.                              */
 /***********************************************************************/
 #include "my_global.h"
+#include "m_string.h"
 #include "my_pthread.h"
 #if defined(_WIN32)
 #include <io.h>
@@ -298,7 +299,7 @@ PQRYRES PlgAllocResult(PGLOBAL g, int ncol, int maxres, int ids,
   	htrc("Exception %d: %s\n", n, g->Message);
 	  qrp = NULL;
   } catch (const char *msg) {
-  	strcpy(g->Message, msg);
+  	strmake(g->Message, msg, sizeof(g->Message) - 1);
 	  htrc("%s\n", g->Message);
 	  qrp = NULL;
   } // end catch
@@ -440,7 +441,9 @@ static bool PlugCheckPattern(PGLOBAL g, LPCSTR string, LPCSTR pat)
     LPSTR name = g->Message + MAX_STR / 2;
 
     strlwr(strcpy(name, string));
-    strlwr(strcpy(g->Message, pat));         // Can be modified by Eval
+    // Can be modified by Eval
+    strmake(g->Message, pat, sizeof(g->Message) - 1);
+    strlwr(g->Message);
     return EvalLikePattern(name, g->Message);
   } else
     return true;
@@ -1381,6 +1384,27 @@ void PlgDBfree(MBLOCK& mp)
   mp.Sub = false;
   mp.Size = 0;
   } // end of PlgDBfree
+
+/***********************************************************************/
+/*  Free a block and remove it from the chain, for blocks that do not  */
+/*  live as long as the statement.                                     */
+/***********************************************************************/
+void PlgDBunlink(PGLOBAL g, MBLOCK& mp)
+  {
+  if (mp.Inlist) {
+    PDBUSER dbuserp = (PDBUSER)g->Activityp->Aptr;
+
+    for (PMBLOCK *p = &dbuserp->Memlist; *p; p = &(*p)->Next)
+      if (*p == &mp) {
+        *p = mp.Next;
+        mp.Inlist = false;
+        break;
+        } // endif p
+
+    } // endif Inlist
+
+  PlgDBfree(mp);
+  } // end of PlgDBunlink
 
 /***********************************************************************/
 /*  Program for sub-allocating one item in a storage area.             */

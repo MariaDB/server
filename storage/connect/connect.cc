@@ -253,7 +253,7 @@ PTDB CntGetTDB(PGLOBAL g, LPCSTR name, MODE mode, PHC h)
 		if (trace(1))
 			htrc("Exception %d: %s\n", n, g->Message);
   } catch (const char *msg) {
-		strcpy(g->Message, msg);
+		strmake(g->Message, msg, sizeof(g->Message) - 1);
 	}	// end catch
 
   if (trace(1))
@@ -397,7 +397,7 @@ bool CntOpenTable(PGLOBAL g, PTDB tdbp, MODE mode, char *c1, char *c2,
 		if (trace(1))
 			htrc("Exception %d: %s\n", n, g->Message);
 	} catch (const char *msg) {
-		strcpy(g->Message, msg);
+		strmake(g->Message, msg, sizeof(g->Message) - 1);
 	} // end catch
 
   return rcop;
@@ -444,7 +444,7 @@ RCODE EvalColumns(PGLOBAL g, PTDB tdbp, bool reset, bool mrr)
 
 		rc = RC_FX;
 	} catch (const char *msg) {
-		strcpy(g->Message, msg);
+		strmake(g->Message, msg, sizeof(g->Message) - 1);
 		rc = RC_NF;
 	} // end catch
 
@@ -488,7 +488,7 @@ RCODE CntReadNext(PGLOBAL g, PTDB tdbp)
 	} catch (int) {
 	  rc = RC_FX;
   } catch (const char *msg) {
-	  strcpy(g->Message, msg);
+	  strmake(g->Message, msg, sizeof(g->Message) - 1);
 		rc = RC_FX;
   } // end catch
 
@@ -524,7 +524,7 @@ RCODE  CntWriteRow(PGLOBAL g, PTDB tdbp)
 		printf("Exception %d: %s\n", n, g->Message);
 		rc = RC_FX;
 	} catch (const char *msg) {
-		strcpy(g->Message, msg);
+		strmake(g->Message, msg, sizeof(g->Message) - 1);
 		rc = RC_FX;
 	} // end catch
 
@@ -589,7 +589,7 @@ static void DropStaleIndex(PGLOBAL g, PDOSDEF defp)
 		htrc("Cannot delete the index files of %s\n", defp->GetName());
 	} // end catch
 
-	strcpy(g->Message, msg);
+	strmake(g->Message, msg, sizeof(g->Message) - 1);
 } // end of DropStaleIndex
 
 /***********************************************************************/

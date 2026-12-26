@@ -199,21 +199,17 @@ STRING::STRING(PGLOBAL g, uint n, PCSZ str)
   G = g;
   Length = (str) ? strlen(str) : 0;
 
-  if ((Strp = (PSZ)PlgDBSubAlloc(g, NULL, MY_MAX(n, Length) + 1))) {
-    if (str)
-      strcpy(Strp, str);
-    else
-      *Strp = 0;
+  // Throws when the work area is full: a STRING always has a buffer
+  Strp = (PSZ)PlugSubAlloc(g, NULL, AddSize(MY_MAX(n, Length), 1));
 
-    Next = GetNext();
-    Size = (int)(Next - Strp);
-		Trc = false;
-  } else {
-    // This should normally never happen
-    Next = NULL;
-    Size = 0;
-		Trc = true;
-  } // endif Strp
+  if (str)
+    strcpy(Strp, str);
+  else
+    *Strp = 0;
+
+  Next = GetNext();
+  Size = (int)(Next - Strp);
+  Trc = false;
 
 } // end of STRING constructor
 
@@ -303,7 +299,7 @@ bool STRING::Append(const char *s, uint ln, bool nq)
   if (!s)
     return false;
 
-  uint i, len = Length + ln + 1;
+  uint i, len = Length + (nq ? 2 * ln : ln) + 1;
 
   if (len > Size) {
     char *p = Realloc(len);
@@ -311,7 +307,7 @@ bool STRING::Append(const char *s, uint ln, bool nq)
     if (!p)
       return true;
     else if (p != Strp) {
-      strcpy(p, Strp);
+      memmove(p, Strp, Length + 1);
       Strp = p;
       } // endif p
 
@@ -333,6 +329,7 @@ bool STRING::Append(const char *s, uint ln, bool nq)
 		for (i = 0; i < ln && s[i]; i++)
 			Strp[Length++] = s[i];
 
+  DBUG_ASSERT(Length < Size);
   Strp[Length] = 0;
   return false;
 } // end of Append
@@ -353,13 +350,14 @@ bool STRING::Append(PCSZ s)
     if (!p)
       return true;
     else if (p != Strp) {
-      strcpy(p, Strp);
+      memmove(p, Strp, Length + 1);
       Strp = p;
       } // endif p
 
     } // endif n
 
-  strcpy(Strp + Length, s);
+  // s may be a string built at the free tail of the work area
+  memmove(Strp + Length, s, len - Length);
   Length = len - 1;
   return false;
 } // end of Append
@@ -383,7 +381,7 @@ bool STRING::Append(char c)
     if (!p)
       return true;
     else if (p != Strp) {
-      strcpy(p, Strp);
+      memmove(p, Strp, Length + 1);
       Strp = p;
       } // endif p
 
@@ -436,6 +434,7 @@ bool STRING::Resize(uint newsize)
     pp->To_Free -= diff;
     pp->FreeBlk += diff;
     Size = nsz;
+    Next = GetNext();
     return false;
   } else
     return newsize > Size;

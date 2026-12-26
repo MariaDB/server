@@ -2226,7 +2226,7 @@ int ha_connect::HandleException(void)
   } else
     tdbp= NULL;                   // Belongs to a previous query
 
-  strcpy(g->Message, msg);
+  strmake(g->Message, msg, sizeof(g->Message) - 1);
   return HA_ERR_INTERNAL_ERROR;
 } // end of HandleException
 
@@ -4788,14 +4788,16 @@ static bool checkPrivileges(THD *thd, TABTYPE type, PTOS options,
 				if (!quick) {
 					char path[FN_REFLEN], dbpath[FN_REFLEN];
 
- 					strcpy(dbpath, mysql_real_data_home);
-
-					if (db)
+					if ((size_t)snprintf(dbpath, sizeof(dbpath), "%s%s%s",
+							mysql_real_data_home, db ? db : "",
 #if defined(_WIN32)
-						strcat(strcat(dbpath, db), "\\");
+							db ? "\\" : "") >= sizeof(dbpath)) {
 #else   // !_WIN32
-						strcat(strcat(dbpath, db), "/");
+							db ? "/" : "") >= sizeof(dbpath)) {
 #endif  // !_WIN32
+						my_message(ER_UNKNOWN_ERROR, "Database name too long", MYF(0));
+						return true;
+					} // endif too long
 
 					(void)fn_format(path, fn, dbpath, "",
 						MY_RELATIVE_PATH | MY_UNPACK_FILENAME);
@@ -7390,6 +7392,12 @@ bool ha_connect::FileExists(const char *fn, bool bf)
 #else   // !_WIN32
     s= "/";
 #endif  // !_WIN32
+    if (strlen(fn) >= sizeof(tfn)) {
+      push_warning(table->in_use, Sql_condition::WARN_LEVEL_WARN,
+                   ER_UNKNOWN_ERROR, "File name too long");
+      return true;                 // Cannot be used
+    } // endif too long
+
     if (IsPartitioned()) {
       if (const char *p= strstr(fn, "%s")) {
         snprintf(tfn, sizeof(tfn), "%.*s%s%s", (int) (p - fn), fn,

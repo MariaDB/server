@@ -41,7 +41,7 @@
 #if defined(connect_EXPORTS)
 #define PUSH_WARNING(M) push_warning(current_thd, Sql_condition::WARN_LEVEL_NOTE, ER_UNKNOWN_ERROR, M)
 #else
-#define PUSH_WARNING(M) htrc(M)
+#define PUSH_WARNING(M) htrc("%s\n", M)
 #endif
 
 static XGETREST getRestFnc = NULL;
@@ -208,15 +208,17 @@ PQRYRES RESTColumns(PGLOBAL g, PTOS tp, PCSZ name, char *tab, char *db,
 	} // endif ftype
 
 	if (!fn) {
-		int n, m = strlen(ftype) + 1;
-
 		// The same name as when the table is read, TABNAME is not used there
-		strcat(strcpy(filename, name), ".");
-		n = strlen(filename);
+		int n = snprintf(filename, sizeof(filename), "%s.%s", name, ftype);
+
+		if (n < 0 || n >= (int)sizeof(filename)) {
+			snprintf(g->Message, sizeof(g->Message), "File name too long");
+			return NULL;
+		}	// endif n
 
 		// Fold ftype to lower case
-		for (int i = 0; i < m; i++)
-			filename[n + i] = tolower(ftype[i]);
+		for (int i = strlen(name) + 1; i < n; i++)
+			filename[i] = tolower(filename[i]);
 
 		fn = filename;
 		tp->subtype = PlugDup(g, fn);

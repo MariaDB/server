@@ -448,7 +448,8 @@ PVAL AllocateValue(PGLOBAL g, PVAL valp, int newtype, int uns)
 
   switch (newtype) {
     case TYPE_STRING:
-      p = (PSZ)PlugSubAlloc(g, NULL, 1 + valp->GetValLen());
+      // GetCharString can write 32 bytes to a numeric value buffer
+      p = (PSZ)PlugSubAlloc(g, NULL, AddSize(MY_MAX(valp->GetValLen(), 31), 1));
 
       if ((sp = valp->GetCharString(p)) != p && sp)
         strcpy(p, sp);

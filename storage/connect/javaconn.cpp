@@ -517,7 +517,7 @@ bool JAVAConn::Open(PGLOBAL g)
 			rc = env->CallStaticIntMethod(jdi, alp, path);
 
 			if ((msg = Check(rc))) {
-				snprintf(g->Message, sizeof(g->Message), msg);
+				snprintf(g->Message, sizeof(g->Message), "%s", msg);
 				env->DeleteLocalRef(path);
 				return RC_FX;
 			} else switch (rc) {

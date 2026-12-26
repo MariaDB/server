@@ -205,9 +205,7 @@ bool DOSDEF::GetOptFileName(PGLOBAL g, char *filename)
       return true;
     } // endswitch Ftype
 
-  PlugSetPath(filename, Ofn, GetPath());
-  safe_strcat(PlugRemoveType(filename, filename), _MAX_PATH, ftype);
-  return false;
+  return PlugMakeName(g, filename, Ofn, NULL, ftype, GetPath());
   } // end of GetOptFileName
 
 /***********************************************************************/
@@ -281,24 +279,15 @@ bool DOSDEF::DeleteIndexFile(PGLOBAL g, PIXDEF pxdf)
   /*********************************************************************/
   if (sep) {
     // Indexes are save in separate files
-#if defined(_WIN32)
-    char drive[_MAX_DRIVE];
-#else
-    char *drive = NULL;
-#endif
-    char direc[_MAX_DIR];
-    char fname[_MAX_FNAME];
     bool all = !pxdf;
-    
+
     if (all)
       pxdf = To_Indx;
 
     for (; pxdf; pxdf = pxdf->GetNext()) {
-      _splitpath(Ofn, drive, direc, fname, NULL);
-      safe_strcat(fname, sizeof(fname), "_");
-      safe_strcat(fname, sizeof(fname), pxdf->GetName());
-      _makepath(filename, drive, direc, fname, ftype);
-      PlugSetPath(filename, filename, GetPath());
+      if (PlugMakeName(g, filename, Ofn, pxdf->GetName(), ftype, GetPath()))
+        return true;
+
 #if defined(_WIN32)
       if (!DeleteFile(filename))
         rc |= (GetLastError() != ERROR_FILE_NOT_FOUND);
@@ -314,8 +303,9 @@ bool DOSDEF::DeleteIndexFile(PGLOBAL g, PIXDEF pxdf)
 
   } else {  // !sep
     // Drop all indexes, delete the common file
-    PlugSetPath(filename, Ofn, GetPath());
-    safe_strcat(PlugRemoveType(filename, filename), sizeof(filename), ftype);
+    if (PlugMakeName(g, filename, Ofn, NULL, ftype, GetPath()))
+      return true;
+
 #if defined(_WIN32)
     if (!DeleteFile(filename))
       rc = (GetLastError() != ERROR_FILE_NOT_FOUND);
@@ -2517,7 +2507,8 @@ bool DOSCOL::SetBuffer(PGLOBAL g, PVAL value, bool ok, bool check)
 
   // Allocate the buffer used in WriteColumn for numeric columns
 	if (!Buf && IsTypeNum(Buf_Type))
-		Buf = (char*)PlugSubAlloc(g, NULL, MY_MAX(64, Long + 1));
+		// A decimal printed without its point needs Long + 2
+		Buf = (char*)PlugSubAlloc(g, NULL, MY_MAX(64, AddSize(Long, 2)));
 	else // Text columns do not need additional buffer
 		Buf = (char*)Value->GetTo_Val();
 

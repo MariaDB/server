@@ -848,27 +848,16 @@ bool XINDEX::SaveIndex(PGLOBAL g, PIXDEF sxp)
       return true;
     } // endswitch Ftype
 
-  if ((sep = defp->GetBoolCatInfo("SepIndex", false))) {
-    // Index is saved in a separate file
-#if defined(_WIN32)
-    char drive[_MAX_DRIVE];
-#else
-    char *drive = NULL;
-#endif
-    char direc[_MAX_DIR];
-    char fname[_MAX_FNAME];
+  sep = defp->GetBoolCatInfo("SepIndex", false);
 
-    _splitpath(defp->GetOfn(), drive, direc, fname, NULL);
-    safe_strcat(fname, sizeof(fname), "_");
-    safe_strcat(fname, sizeof(fname), Xdp->GetName());
-    _makepath(fn, drive, direc, fname, ftype);
+  if (sep)
     sxp = NULL;
-  } else {
+  else
     id = ID;
-    safe_strcat(PlugRemoveType(fn, defp->GetOfn()), sizeof(fn), ftype);
-  } // endif sep
 
-  PlugSetPath(fn, fn, Tdbp->GetPath());
+  if (PlugMakeName(g, fn, defp->GetOfn(), (sep) ? Xdp->GetName() : NULL,
+                   ftype, Tdbp->GetPath()))
+    return true;
 
   if (X->Open(g, fn, id, (sxp) ? MODE_INSERT : MODE_WRITE)) {
     printf("%s\n", g->Message);
@@ -1003,26 +992,12 @@ bool XINDEX::Init(PGLOBAL g)
       return true;
     } // endswitch Ftype
 
-  if (defp->SepIndex()) {
-    // Index was saved in a separate file
-#if defined(_WIN32)
-    char drive[_MAX_DRIVE];
-#else
-    char *drive = NULL;
-#endif
-    char direc[_MAX_DIR];
-    char fname[_MAX_FNAME];
-
-    _splitpath(defp->GetOfn(), drive, direc, fname, NULL);
-    safe_strcat(fname, sizeof(fname), "_");
-    safe_strcat(fname, sizeof(fname), Xdp->GetName());
-    _makepath(fn, drive, direc, fname, ftype);
-  } else {
+  if (!defp->SepIndex())
     id = ID;
-    safe_strcat(PlugRemoveType(fn, defp->GetOfn()), sizeof(fn), ftype);
-  } // endif sep
 
-  PlugSetPath(fn, fn, Tdbp->GetPath());
+  if (PlugMakeName(g, fn, defp->GetOfn(), (defp->SepIndex()) ? Xdp->GetName() : NULL,
+                   ftype, Tdbp->GetPath()))
+    return true;
 
   if (trace(1))
     htrc("Index %s file: %s\n", Xdp->GetName(), fn);
@@ -1257,26 +1232,12 @@ bool XINDEX::MapInit(PGLOBAL g)
       return true;
     } // endswitch Ftype
 
-  if (defp->SepIndex()) {
-    // Index was save in a separate file
-#if defined(_WIN32)
-    char drive[_MAX_DRIVE];
-#else
-    char *drive = NULL;
-#endif
-    char direc[_MAX_DIR];
-    char fname[_MAX_FNAME];
-
-    _splitpath(defp->GetOfn(), drive, direc, fname, NULL);
-    safe_strcat(fname, sizeof(fname), "_");
-    safe_strcat(fname, sizeof(fname), Xdp->GetName());
-    _makepath(fn, drive, direc, fname, ftype);
-  } else {
+  if (!defp->SepIndex())
     id = ID;
-    safe_strcat(PlugRemoveType(fn, defp->GetOfn()), sizeof(fn), ftype);
-  } // endif SepIndex
 
-  PlugSetPath(fn, fn, Tdbp->GetPath());
+  if (PlugMakeName(g, fn, defp->GetOfn(), (defp->SepIndex()) ? Xdp->GetName() : NULL,
+                   ftype, Tdbp->GetPath()))
+    return true;
 
   if (trace(1))
     htrc("Index %s file: %s\n", Xdp->GetName(), fn);
@@ -1473,26 +1434,12 @@ bool XINDEX::GetAllSizes(PGLOBAL g,/* int &ndif,*/ int &numk)
       return true;
     } // endswitch Ftype
 
-  if (defp->SepIndex()) {
-    // Index was saved in a separate file
-#if defined(_WIN32)
-    char drive[_MAX_DRIVE];
-#else
-    char *drive = NULL;
-#endif
-    char direc[_MAX_DIR];
-    char fname[_MAX_FNAME];
-
-    _splitpath(defp->GetOfn(), drive, direc, fname, NULL);
-    safe_strcat(fname, sizeof(fname), "_");
-    safe_strcat(fname, sizeof(fname), Xdp->GetName());
-    _makepath(fn, drive, direc, fname, ftype);
-  } else {
+  if (!defp->SepIndex())
     id = ID;
-    safe_strcat(PlugRemoveType(fn, defp->GetOfn()), sizeof(fn), ftype);
-  } // endif sep
 
-  PlugSetPath(fn, fn, Tdbp->GetPath());
+  if (PlugMakeName(g, fn, defp->GetOfn(), (defp->SepIndex()) ? Xdp->GetName() : NULL,
+                   ftype, Tdbp->GetPath()))
+    return true;
 
   if (trace(1))
     htrc("Index %s file: %s\n", Xdp->GetName(), fn);
@@ -2565,7 +2512,7 @@ bool XHUGE::Open(PGLOBAL g, char *filename, int id, MODE mode)
     snprintf(g->Message, sizeof(g->Message), MSG(OPEN_ERROR), rc, mode, filename);
     FormatMessage(FORMAT_MESSAGE_FLAGS, NULL, rc, 0,
                   (LPTSTR)filename, sizeof(filename), NULL);
-    strcat(g->Message, filename);
+    safe_strcat(g->Message, sizeof(g->Message), filename);
     return true;
     } // endif Hfile
 

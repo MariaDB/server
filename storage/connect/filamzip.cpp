@@ -215,7 +215,8 @@ static bool ZipFiles(PGLOBAL g, ZIPUTIL *zutp, PCSZ pat, char *buf)
 
 #else   // !_WIN32
 	struct stat fileinfo;
-	char   fn[_MAX_PATH], direc[_MAX_DIR], pattern[_MAX_FNAME], ftype[_MAX_EXT];
+	char   fn[_MAX_PATH], direc[_MAX_DIR], ftype[_MAX_EXT];
+	char   pattern[_MAX_FNAME + _MAX_EXT];
 	DIR   *dir;
 	struct dirent *entry;
 
@@ -229,9 +230,13 @@ static bool ZipFiles(PGLOBAL g, ZIPUTIL *zutp, PCSZ pat, char *buf)
 	} // endif dir
 
 	while ((entry = readdir(dir))) {
-		snprintf(fn, sizeof(fn), "%s%s", direc, entry->d_name);
-
-		if (lstat(fn, &fileinfo) < 0) {
+		if ((size_t)snprintf(fn, sizeof(fn), "%s%s", direc, entry->d_name)
+		    >= sizeof(fn)) {
+			snprintf(g->Message, sizeof(g->Message), "Path too long: %s",
+			         entry->d_name);
+			closedir(dir);
+			return true;
+		} else if (lstat(fn, &fileinfo) < 0) {
 			snprintf(g->Message, sizeof(g->Message), "%s: %s", fn, strerror(errno));
 			closedir(dir);
 			return true;

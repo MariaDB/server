@@ -219,6 +219,8 @@ DllExport void    PlugCleanSarea(PGLOBAL);  // Zero the work area
 DllExport PGLOBAL PlugExit(PGLOBAL);        // Plug global termination
 DllExport LPSTR   PlugRemoveType(LPSTR, LPCSTR);
 DllExport LPCSTR  PlugSetPath(LPSTR to, LPCSTR prefix, LPCSTR name, LPCSTR dir);
+DllExport bool    PlugMakeName(PGLOBAL g, char *fn, const char *ofn,
+                  const char *part, const char *ftype, const char *path);
 DllExport BOOL    PlugIsAbsolutePath(LPCSTR path);
 DllExport bool    AllocSarea(PGLOBAL, size_t);
 DllExport void    FreeSarea(PGLOBAL);
@@ -239,6 +241,23 @@ DllExport size_t  MakeOff(void* memp, void* ptr);
 
 #if defined(__cplusplus)
 } // extern "C"
+
+/***********************************************************************/
+/*  Checked size arithmetic. The size_t functions return SIZE_T_MAX on */
+/*  overflow or for a negative argument, which no allocator accepts.   */
+/***********************************************************************/
+inline size_t MulSize(longlong a, longlong b)
+{
+  if (a < 0 || b < 0 || (b && (ulonglong)a > SIZE_T_MAX / (ulonglong)b))
+    return SIZE_T_MAX;
+
+  return (size_t)a * (size_t)b;
+} // end of MulSize
+
+inline size_t AddSize(size_t a, size_t b)
+{
+  return (b > SIZE_T_MAX - a) ? SIZE_T_MAX : a + b;
+} // end of AddSize
 #endif
 
 /*-------------------------- End of Global.H --------------------------*/

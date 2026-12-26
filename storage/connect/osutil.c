@@ -136,7 +136,7 @@ char *_fullpath(char *absPath, const char *relPath, size_t maxLength)
   } else if (*relPath == '~') {
     // get the path to the home directory
     struct passwd *pw = getpwuid(getuid());
-    const char    *homedir = pw->pw_dir;
+    const char    *homedir = pw ? pw->pw_dir : NULL;
 
     if (homedir)
       len = snprintf(absPath, maxLength, "%s%s", homedir, relPath + 1);

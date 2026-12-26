@@ -547,7 +547,9 @@ int TDBTBL::ReadDB(PGLOBAL g)
         } // endif iFile
 
     } else if (rc == RC_FX)
-      strcat(strcat(strcat(g->Message, " ("), Tdbp->GetName()), ")");
+      snprintf(g->Message + strlen(g->Message),
+               sizeof(g->Message) - strlen(g->Message), " (%s)",
+               Tdbp->GetName());
 
   } // endif To_Kindex
 
@@ -817,7 +819,9 @@ int TDBTBM::ReadDB(PGLOBAL g)
       goto retry;
 
   } else if (rc == RC_FX)
-    strcat(strcat(strcat(g->Message, " ("), Tdbp->GetName()), ")");
+    snprintf(g->Message + strlen(g->Message),
+               sizeof(g->Message) - strlen(g->Message), " (%s)",
+               Tdbp->GetName());
 
   return rc;
   } // end of ReadDB

@@ -61,6 +61,9 @@ class DllItem MYSQLC {
   // Construction
  public:
   MYSQLC(void);
+  // Closes the connection of a local object left by an exception
+  ~MYSQLC(void) {if (m_DB) Close();}
+  MYSQLC(const MYSQLC&) = delete;   // A copy would close the connection
 
   // Implementation
   int    GetRows(void) {return m_Rows;}
