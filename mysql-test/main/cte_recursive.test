@@ -4251,4 +4251,25 @@ WITH RECURSIVE x AS (
     SELECT  1 > ( WITH cte AS ( SELECT 1 FROM x )  SELECT 1 FROM cte ) )
   SELECT 1 FROM x;
 
+--echo #
+--echo # MDEV-43880: Tmp_space_used leaks and Assertion fails in THD::free_connection after failed WITH RECURSIVE query
+--echo #
+SHOW SESSION STATUS LIKE 'Tmp_space_used';
+
+--error ER_SUBQUERY_NO_1_ROW,ER_OPERAND_COLUMNS
+WITH RECURSIVE v0 (v1) AS (
+  SELECT * FROM v0 WHERE 1 + (SELECT 2 UNION SELECT ROW_NUMBER() OVER (ORDER BY v1))
+  UNION SELECT NULLIF(@a, 'x')
+)
+SELECT v1 FROM v0
+GROUP BY EXISTS (
+  SELECT 1 FROM v0
+  WHERE ((SELECT v1 FROM (SELECT DISTINCT v1 FROM v0) AS x LIMIT 1), v1) IN (
+    SELECT v1 FROM (SELECT v1 FROM v0) AS c
+    GROUP BY v1 IN (SELECT v1 FROM v0 GROUP BY EXISTS (SELECT 1 FROM v0))
+  ) > 0 AND v1 = (SELECT 1 UNION SELECT 2)
+);
+
+SHOW SESSION STATUS LIKE 'Tmp_space_used';
+
 --echo # End of 10.11 tests
