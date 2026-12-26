@@ -1768,6 +1768,50 @@ bool is_locked_view(THD *thd, TABLE_LIST *t)
 
 #ifdef WITH_PARTITION_STORAGE_ENGINE
 /**
+  Check if the session may write history rows into the table: it must have
+  UPDATE or DELETE privilege. A table is opened for write also by statements
+  that need only SELECT privilege, such as SELECT ... FOR UPDATE.
+
+  The table is checked with the privileges of the session, or of the
+  definer or invoker of the view it is in. Each view above it is checked
+  the same way. GRANT_INFO is restored for the checks of columns, and the
+  stage of the thread is restored too.
+
+  Row events and tables of foreign keys need no privileges. Tables that
+  functions and triggers open in advance for the statement are not checked
+  (MDEV-43895).
+
+  @retval true   History rows may be written, or the table is not checked
+  @retval false  UPDATE and DELETE privileges are missing on the table or
+                 on a view above it
+*/
+static bool vers_may_write_history(THD *thd, TABLE_LIST *table_list)
+{
+#ifndef NO_EMBEDDED_ACCESS_CHECKS
+  if (thd->lex->is_stmt_row_injection() || table_list->prelocking_placeholder)
+    return true;
+
+  PSI_stage_info org_stage;
+  thd->backup_stage(&org_stage);
+  const char *func= __func__;
+  SCOPE_EXIT([thd, &org_stage, func]() {
+    thd->enter_stage(&org_stage, func, __FILE__, __LINE__);
+  });
+  for (TABLE_LIST *tl= table_list; tl; tl= tl->referencing_view)
+  {
+    Switch_to_definer_security_ctx backup_ctx(thd, tl);
+    SCOPE_VALUE(tl->grant);
+    if (check_some_access(thd, UPDATE_ACL | DELETE_ACL, tl))
+      return false;
+  }
+  return true;
+#else
+  return true;
+#endif
+}
+
+
+/**
   Switch part_info->hist_part and request partition creation if needed.
 
   @retval true  Error or partition creation was requested.
@@ -1848,6 +1892,16 @@ bool TABLE::vers_switch_partition(THD *thd, TABLE_LIST *table_list,
     my_error(ER_VERS_NOT_ALLOWED, MYF(0), s->db.str, s->table_name.str);
     return true;
   }
+
+  /*
+    A session that may not write history rows must not add history
+    partitions. It writes no history rows, so the history partition is not
+    switched for it either. Without AUTO the switch adds no partitions, so
+    only AUTO tables are checked.
+  */
+  if (part_info->vers_info->auto_hist &&
+      !vers_may_write_history(thd, table_list))
+    return false;
 
   TABLE *table= this;
 

@@ -277,6 +277,11 @@ bool verify_data_with_partition(TABLE *table, TABLE *part_table,
                                 uint32 part_id);
 bool compare_partition_options(HA_CREATE_INFO *table_create_info,
                                partition_element *part_elem);
+bool check_exchange_partition(TABLE *table, TABLE *part_table);
+bool check_partition_referenced(THD *thd, TABLE *table,
+                                Alter_info *alter_info, bool any_reference);
+bool check_dropped_table_partition_referenced(THD *thd, TABLE_LIST *table_list,
+                                              const LEX_CSTRING *engine_name);
 bool compare_table_with_partition(THD *thd, TABLE *table,
                                   TABLE *part_table,
                                   partition_element *part_elem,

@@ -1336,3 +1336,114 @@ id	t	fmt	g
 1	10:20:30	%H	10
 DROP TABLE t1, t2;
 # End of 11.4 tests
+#
+# MDEV-42653 EXCHANGE PARTITION accepts system-versioned table whose
+#            last columns differ from partition, causing heap
+#            corruption in InnoDB
+#
+create table t1 (a int, b int, c int) engine=innodb partition by hash (a);
+create table t2 (a int) engine=innodb with system versioning;
+alter table t1 exchange partition p0 with table t2;
+ERROR HY000: Tables have different definitions
+select * from t2;
+a
+drop tables t1, t2;
+create table t1 (a int, b int, c binary(255), d binary(255)) engine=innodb
+partition by list (a) (partition p0 values in (1));
+insert into t1 values (1, 1, repeat('x', 255), repeat('y', 255));
+create table t2 (a int, b int) engine=innodb with system versioning;
+alter table t1 exchange partition p0 with table t2;
+ERROR HY000: Tables have different definitions
+select * from t2;
+a	b
+flush tables;
+select a, b from t1;
+a	b
+1	1
+drop tables t1, t2;
+# Columns of partition have names and types of row_start, row_end
+create table t1 (a int, row_start timestamp(6) not null,
+row_end timestamp(6) not null)
+engine=innodb partition by hash (a);
+create table t2 (a int) engine=innodb with system versioning;
+alter table t1 exchange partition p0 with table t2;
+ERROR HY000: Tables have different definitions
+select * from t2;
+a
+create or replace table t2 (
+a int, row_start timestamp(6) as row start, row_end timestamp(6) as row end,
+period for system_time (row_start, row_end))
+engine=innodb with system versioning;
+alter table t1 exchange partition p0 with table t2;
+ERROR HY000: Tables have different definitions
+select a from t2;
+a
+drop tables t1, t2;
+# Versioned partition and non-versioned table
+create table t1 (a int) engine=innodb with system versioning
+partition by hash (a);
+create table t2 (a int, row_start timestamp(6) not null,
+row_end timestamp(6) not null) engine=innodb;
+alter table t1 exchange partition p0 with table t2;
+ERROR HY000: Tables have different definitions
+select * from t1;
+a
+select * from t2;
+a	row_start	row_end
+# Both versioned
+create or replace table t2 (a int) engine=innodb with system versioning;
+insert into t2 values (1);
+alter table t1 exchange partition p0 with table t2;
+select * from t1;
+a
+1
+select * from t2;
+a
+create or replace table t2 (
+a int, row_start timestamp(6) as row start, row_end timestamp(6) as row end,
+period for system_time (row_start, row_end))
+engine=innodb with system versioning;
+alter table t1 exchange partition p0 with table t2;
+select * from t1;
+a
+select a from t2;
+a
+1
+drop tables t1, t2;
+# Versioned tables with long unique key
+create table t1 (a int, b text, unique (b), unique (a, b)) engine=innodb
+with system versioning partition by list (a) (partition p0 values in (1, 2));
+create table t2 (a int, b text, unique (b), unique (a, b)) engine=innodb
+with system versioning;
+insert into t2 values (1, 'x');
+alter table t1 exchange partition p0 with table t2;
+select a, b from t1;
+a	b
+1	x
+select a, b from t2;
+a	b
+drop tables t1, t2;
+# Row start and row end swapped
+create table t1 (
+a int, s timestamp(6) as row start, e timestamp(6) as row end,
+period for system_time (s, e))
+engine=innodb with system versioning partition by hash (a);
+create table t2 (
+a int, s timestamp(6) as row end, e timestamp(6) as row start,
+period for system_time (e, s))
+engine=innodb with system versioning;
+alter table t1 exchange partition p0 with table t2;
+ERROR HY000: Tables have different definitions
+drop tables t1, t2;
+# CONVERT TABLE
+create table t1 (a int, b int, c int) engine=innodb
+partition by range (a) (partition p0 values less than (10));
+create table t2 (a int) engine=innodb with system versioning;
+alter table t1 convert table t2 to partition p1 values less than (20);
+ERROR HY000: Tables have different definitions
+select * from t1;
+a	b	c
+select * from t2;
+a
+drop tables t1, t2;
+# End of 10.11 tests

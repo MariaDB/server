@@ -29,6 +29,7 @@
 #include "sql_show.h"    //append_identifier()
 #include "sql_select.h"
 #include "sql_delete.h"
+#include "sql_partition.h" // check_partition_referenced()
 
 /**
   Append a list of field names to a string.
@@ -231,12 +232,22 @@ Sql_cmd_truncate_table::handler_truncate(THD *thd, TABLE_LIST *table_ref,
   if (open_and_lock_tables(thd, table_ref, FALSE, flags))
     DBUG_RETURN(TRUNCATE_FAILED_SKIP_BINLOG);
 
+  table= table_ref->table;
+
   /* Whether to truncate regardless of foreign keys. */
   if (! (thd->variables.option_bits & OPTION_NO_FOREIGN_KEY_CHECKS))
-    if (fk_truncate_illegal_if_parent(thd, table_ref->table))
+  {
+    if (fk_truncate_illegal_if_parent(thd, table))
       DBUG_RETURN(TRUNCATE_FAILED_SKIP_BINLOG);
-
-  table= table_ref->table;
+#ifdef WITH_PARTITION_STORAGE_ENGINE
+    /*
+      ha_partition does not report foreign keys, so the check above does
+      not see a partition that is referenced by a foreign key.
+    */
+    if (check_partition_referenced(thd, table, NULL, false))
+      DBUG_RETURN(TRUNCATE_FAILED_SKIP_BINLOG);
+#endif
+  }
 
   if ((table->file->ht->flags & HTON_TRUNCATE_REQUIRES_EXCLUSIVE_USE) &&
       !is_tmp_table)

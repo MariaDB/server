@@ -1740,8 +1740,14 @@ handlerton *ha_default_tmp_handlerton(THD *thd);
 #define HTON_SUPPORTS_EXTENDED_KEYS  (1 <<10) //supports extended keys
 #define HTON_NATIVE_SYS_VERSIONING (1 << 11) //Engine supports System Versioning
 
-// MySQL compatibility. Unused.
-#define HTON_SUPPORTS_FOREIGN_KEYS   (1 << 0) //Foreign key constraint supported.
+/*
+  The engine supports foreign keys. The flag shares its bit with
+  HTON_CLOSE_CURSORS_AT_COMMIT, which is not used in the server and is kept
+  for the engines outside it that may still name it. An engine that sets
+  either of them is taken as one with foreign keys, so DROP TABLE opens its
+  partitioned tables, see check_dropped_table_partition_referenced().
+*/
+#define HTON_SUPPORTS_FOREIGN_KEYS   (1 << 0)
 
 #define HTON_CAN_MERGE               (1 <<11) //Merge type table
 // Engine needs to access the main connect string in partitions

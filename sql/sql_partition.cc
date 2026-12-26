@@ -4889,6 +4889,252 @@ static bool check_name_in_fields(const Field * const *fields, const char *name)
 }
 
 
+/**
+  Check if the table of a partition is referenced by a foreign key.
+
+  @param thd            Thread object
+  @param file           Handler of the partition
+  @param any_reference  true to count any reference; false to leave out
+                        the references the engine can drop or truncate the
+                        table with: a reference of the table to itself,
+                        and in DROP DATABASE a reference from a table of
+                        the same database
+
+  @retval 0   Not referenced
+  @retval 1   Referenced
+  @retval -1  Error, it is reported
+*/
+
+static int partition_handler_is_referenced(THD *thd, handler *file,
+                                           bool any_reference)
+{
+  if (!file->referenced_by_foreign_key())
+    return 0;
+  if (any_reference)
+    return 1;
+
+  const bool drop_db= thd->lex->sql_command == SQLCOM_DROP_DB;
+  /*
+    DROP TABLE of several tables goes on after an error, so an error can be
+    set already.
+  */
+  const bool had_error= thd->is_error();
+  List<FOREIGN_KEY_INFO> fk_list;
+  file->get_parent_foreign_key_list(thd, &fk_list);
+  /* Out of memory when building the list */
+  if (!had_error && thd->is_error())
+    return -1;
+
+  /* The names are compared as the engine does it, with case. */
+  List_iterator_fast<FOREIGN_KEY_INFO> it(fk_list);
+  while (FOREIGN_KEY_INFO *fk= it++)
+  {
+    if (!cmp(fk->foreign_db, fk->referenced_db) &&
+        (drop_db || !cmp(fk->foreign_table, fk->referenced_table)))
+      continue;
+    return 1;
+  }
+  return 0;
+}
+
+
+/**
+  Check if a partition of the table is referenced by a foreign key.
+
+  Partitioned tables do not support foreign keys, but CONVERT TABLE ... TO
+  PARTITION accepted a referenced table before MDEV-42472. Statements that
+  drop, truncate or replace the table of such partition fail in the engine
+  after they have changed the partitioned table, or break its foreign keys.
+
+  @param thd            Thread object
+  @param table          Table object
+  @param alter_info     ALTER TABLE info with the names of the partitions
+                        to check, or with ALTER_PARTITION_ALL, or NULL to
+                        check all partitions
+  @param any_reference  See partition_handler_is_referenced()
+
+  @retval 0   No such partition is referenced
+  @retval 1   Such partition is referenced
+  @retval -1  Error, it is reported
+*/
+
+static int partition_is_referenced(THD *thd, TABLE *table,
+                                   Alter_info *alter_info,
+                                   bool any_reference)
+{
+  partition_info *part_info= table->part_info;
+  DBUG_ASSERT(table->file->ht == partition_hton);
+  handler **file= static_cast<ha_partition*>(table->file)->get_child_handlers();
+  const bool all= !alter_info ||
+                  (alter_info->partition_flags & ALTER_PARTITION_ALL);
+  DBUG_ASSERT(all || alter_info->partition_names.elements);
+  const uint num_subparts= part_info->is_sub_partitioned() ?
+                           part_info->num_subparts : 1;
+  List_iterator<partition_element> part_it(part_info->partitions);
+  partition_element *part_elem;
+
+  for (; (part_elem= part_it++); file+= num_subparts)
+  {
+    const bool part_named= all ||
+      is_name_in_list(part_elem->partition_name, alter_info->partition_names);
+    List_iterator<partition_element> sub_it(part_elem->subpartitions);
+
+    for (uint i= 0; i < num_subparts; i++)
+    {
+      /*
+        There is a child handler for every subpartition, or for every
+        partition if the table is not subpartitioned.
+      */
+      DBUG_ASSERT(file[i]);
+      partition_element *sub_elem= sub_it++;
+      if (!part_named &&
+          !(sub_elem && is_name_in_list(sub_elem->partition_name,
+                                        alter_info->partition_names)))
+        continue;
+      if (!file[i]->is_open())
+      {
+        /*
+          Only an open handler can be asked. A table locked through a view
+          that names partitions has only those open, so the check is done
+          in another instance of the table, which has them all open.
+        */
+        TABLE tmp_table;
+        if (open_table_from_share(thd, table->s, &empty_clex_str,
+                                  HA_OPEN_KEYFILE | HA_TRY_READ_ONLY,
+                                  EXTRA_RECORD, thd->open_options, &tmp_table,
+                                  false))
+          return -1;
+        int res= partition_is_referenced(thd, &tmp_table, alter_info,
+                                         any_reference);
+        closefrm(&tmp_table);
+        return res;
+      }
+      if (int res= partition_handler_is_referenced(thd, file[i],
+                                                   any_reference))
+        return res;
+    }
+  }
+  /*
+    The child handlers go in the order of partitions and their
+    subpartitions, so the end of their array must be reached here.
+  */
+  DBUG_ASSERT(!*file);
+  return 0;
+}
+
+
+/**
+  Refuse the statement if a partition it changes is referenced by a foreign
+  key.
+
+  @param thd            Thread object
+  @param table          Table object. A table that is not partitioned is
+                        not checked.
+  @param alter_info     ALTER TABLE info with the names of the partitions to
+                        check, or with ALTER_PARTITION_ALL, or NULL to check
+                        all partitions
+  @param any_reference  false for the statements that drop or truncate the
+                        table of the partition: they are not refused where
+                        the engine can drop or truncate a referenced table,
+                        that is with foreign_key_checks=0 and for the
+                        references that partition_handler_is_referenced()
+                        does not count. true for REBUILD PARTITION and
+                        REORGANIZE PARTITION, which drop the table of the
+                        partition and rename a new table to its name: the
+                        foreign keys that reference the dropped table can
+                        be lost or stop matching its rows, so any
+                        reference refuses them.
+
+  A partition whose handler is not open in this instance of the table is
+  checked in another instance, and an error of its open refuses the
+  statement too.
+
+  @return true if the statement is refused, the error is reported
+*/
+
+bool check_partition_referenced(THD *thd, TABLE *table,
+                                Alter_info *alter_info, bool any_reference)
+{
+  if (!table->part_info)
+    return false;
+  if (!any_reference &&
+      (thd->variables.option_bits & OPTION_NO_FOREIGN_KEY_CHECKS))
+    return false;
+  int res= partition_is_referenced(thd, table, alter_info, any_reference);
+  if (res > 0)
+    my_error(ER_ROW_IS_REFERENCED, MYF(0));
+  return res;
+}
+
+
+/**
+  Refuse DROP TABLE if a partition of the table is referenced by a foreign
+  key. This is also for the tables dropped by DROP DATABASE and by CREATE
+  OR REPLACE TABLE.
+
+  The engine refuses to drop such partition, and that is after the .par
+  file and other partitions of the table were deleted. The table is not
+  open at DROP TABLE, so it is opened here. Under LOCK TABLES it is open,
+  but not always with all its partitions (a table locked through a view
+  that names partitions), so it is opened here as well. This makes DROP
+  TABLE of every partitioned table open the table once, when its partitions
+  are of an engine with foreign keys. There is no cheaper way to ask the
+  engine about foreign keys of a table that is not open.
+
+  @param thd          Thread object
+  @param table_list   Table to be dropped
+  @param engine_name  Engine of the partitions
+
+  @return true if DROP TABLE is refused, the error is reported. false if no
+          partition is referenced, if foreign_key_checks=0, or if the engine
+          of the partitions has no foreign keys. Also false if the table
+          cannot be opened: DROP TABLE has to go on then. The errors of the
+          failed open are not reported to the client, but the engine can
+          write its own to the error log, as InnoDB does for a partition it
+          does not have.
+*/
+
+bool check_dropped_table_partition_referenced(THD *thd, TABLE_LIST *table_list,
+                                              const LEX_CSTRING *engine_name)
+{
+  /* Do not open the table when the check will not be done anyway. */
+  if (thd->variables.option_bits & OPTION_NO_FOREIGN_KEY_CHECKS)
+    return false;
+
+  plugin_ref plugin= ha_resolve_by_name(thd, engine_name, false);
+  if (!plugin || !(plugin_hton(plugin)->flags & HTON_SUPPORTS_FOREIGN_KEYS))
+    return false;
+
+  /*
+    DROP TABLE of several tables goes on after an error, and the open of a
+    table with a decimal or float literal in an expression fails while an
+    error is set: the parser stops on it. So the open does not see that
+    error.
+  */
+  Diagnostics_area tmp_da(true);
+  Diagnostics_area *save_da= thd->get_stmt_da();
+  thd->set_stmt_da(&tmp_da);
+  Dummy_error_handler error_handler;
+  thd->push_internal_handler(&error_handler);
+  TABLE table;
+  TABLE_SHARE *share= tdc_acquire_share(thd, table_list, GTS_TABLE);
+  const bool opened= share &&
+    !open_table_from_share(thd, share, &empty_clex_str,
+                           HA_OPEN_KEYFILE | HA_TRY_READ_ONLY, EXTRA_RECORD,
+                           thd->open_options, &table, false);
+  thd->pop_internal_handler();
+  thd->set_stmt_da(save_da);
+
+  const bool refused= opened &&
+                      check_partition_referenced(thd, &table, NULL, false);
+  if (opened)
+    closefrm(&table);
+  if (share)
+    tdc_release_share(share);
+  return refused;
+}
+
+
 /*
   Prepare for ALTER TABLE of partition structure
 
@@ -5594,11 +5840,9 @@ that are reorganised.
         my_error(ER_PARTITION_DOES_NOT_EXIST, MYF(0));
         goto err;
       }
-      if (table->file->is_fk_defined_on_table_or_index(MAX_KEY))
-      {
-        my_error(ER_ROW_IS_REFERENCED, MYF(0));
+      if (!(alter_info->partition_flags & ALTER_PARTITION_CONVERT_OUT) &&
+          check_partition_referenced(thd, table, alter_info, false))
         goto err;
-      }
       DBUG_ASSERT(!(alter_info->partition_flags & ALTER_PARTITION_CONVERT_OUT) ||
                   num_parts_dropped == 1);
       /* NOTE: num_parts is used in generate_partition_syntax() */
@@ -5625,6 +5869,8 @@ that are reorganised.
         table->file->print_error(HA_ERR_WRONG_COMMAND, MYF(0));
         goto err;
       }
+      if (check_partition_referenced(thd, table, alter_info, true))
+        goto err;
     }
     else if (alter_info->partition_flags & ALTER_PARTITION_COALESCE)
     {
@@ -5747,6 +5993,8 @@ state of p1.
       uint num_parts_new= thd->work_part_info->partitions.elements;
       uint check_total_partitions;
 
+      if (check_partition_referenced(thd, table, alter_info, true))
+        goto err;
       tab_part_info->is_auto_partitioned= FALSE;
       if (num_parts_reorged > tab_part_info->num_parts)
       {
@@ -7116,6 +7364,39 @@ static void release_log_entries(DDL_LOG_STATE *log_state)
 }
 
 
+/**
+  Reopen the tables of LOCK TABLES that ALTER TABLE of partitions has
+  closed.
+
+  The reopen can fail while an error is set, so after a failed statement it
+  gets a temporary Diagnostics_area. The statement fails with its own error
+  then, and the error of the reopen is not reported. When a table is not
+  reopened, a warning is written to the error log.
+
+  @return true if a table was not reopened
+*/
+
+static bool alter_partition_reopen_tables(THD *thd)
+{
+  if (!thd->locked_tables_mode)
+    return false;
+
+  Diagnostics_area *stmt_da= NULL;
+  Diagnostics_area tmp_stmt_da(true);
+  if (thd->is_error())
+  {
+    stmt_da= thd->get_stmt_da();
+    thd->set_stmt_da(&tmp_stmt_da);
+  }
+  const bool error= thd->locked_tables_list.reopen_tables(thd, false);
+  if (stmt_da)
+    thd->set_stmt_da(stmt_da);
+  if (error)
+    sql_print_warning("We failed to reacquire LOCKs in ALTER TABLE");
+  return error;
+}
+
+
 /*
   Final part of partition changes to handle things when under
   LOCK TABLES.
@@ -7138,10 +7419,7 @@ static bool alter_partition_lock_handling(ALTER_PARTITION_PARAM_TYPE *lpt)
   }
   lpt->table= 0;
   lpt->table_list->table= 0;
-  if (thd->locked_tables_mode)
-    return thd->locked_tables_list.reopen_tables(thd, false);
-
-  return false;
+  return alter_partition_reopen_tables(thd);
 }
 
 
@@ -7349,26 +7627,11 @@ static void handle_alter_part_error(ALTER_PARTITION_PARAM_TYPE *lpt,
     }
   }
 
-  if (thd->locked_tables_mode)
-  {
-    Diagnostics_area *stmt_da= NULL;
-    Diagnostics_area tmp_stmt_da(true);
-
-    if (unlikely(thd->is_error()))
-    {
-      /* reopen might fail if we have a previous error, use a temporary da. */
-      stmt_da= thd->get_stmt_da();
-      thd->set_stmt_da(&tmp_stmt_da);
-    }
-
-    /* NB: error status is not needed here, the statement fails with
-       the original error. */
-    if (unlikely(thd->locked_tables_list.reopen_tables(thd, false)))
-      sql_print_warning("We failed to reacquire LOCKs in ALTER TABLE");
-
-    if (stmt_da)
-      thd->set_stmt_da(stmt_da);
-  }
+  /*
+    NB: error status is not needed here, the statement fails with
+    the original error.
+  */
+  (void) alter_partition_reopen_tables(thd);
 
   DBUG_VOID_RETURN;
 }
@@ -7473,6 +7736,54 @@ static bool check_table_data(ALTER_PARTITION_PARAM_TYPE *lpt)
 
 
 /**
+  Write ALTER TABLE statement of partitions to the binary log.
+
+  @return false on success, true on error
+*/
+
+static bool write_bin_log_alter_part(THD *thd)
+{
+  return !thd->lex->no_write_to_binlog &&
+         write_bin_log(thd, false, thd->query(), thd->query_length());
+}
+
+
+/**
+  Write CONVERT PARTITION / CONVERT TABLE statement to the binary log.
+
+  The XID is stored in the DDL log first, so that DDL recovery can tell
+  whether the statement has reached the binary log.
+
+  @param[in]  lpt           Struct containing parameters
+  @param[out] binlog_error  true if writing to the binary log failed, false
+                            otherwise. The statement may have reached the
+                            binary log nevertheless, so the conversion must
+                            not be reverted then.
+
+  @return false if the conversion can be completed, true if the XID was not
+          stored and the conversion must be reverted
+*/
+
+static bool write_bin_log_convert(ALTER_PARTITION_PARAM_TYPE *lpt,
+                                  bool *binlog_error)
+{
+  THD *thd= lpt->thd;
+
+  *binlog_error= false;
+  if (thd->lex->no_write_to_binlog)
+    return false;
+
+  thd->binlog_xid= thd->query_id;
+  bool error= ddl_log_update_xid(lpt->part_info, thd->binlog_xid);
+  if (!error)
+    *binlog_error= write_bin_log(thd, false, thd->query(),
+                                 thd->query_length());
+  thd->binlog_xid= 0;
+  return error;
+}
+
+
+/**
   Actually perform the change requested by ALTER TABLE of partitions
   previously prepared.
 
@@ -7517,6 +7828,11 @@ uint fast_alter_partition_table(THD *thd, TABLE *table,
   ALTER_PARTITION_PARAM_TYPE lpt_obj, *lpt= &lpt_obj;
   bool action_completed= FALSE;
   bool frm_install= FALSE;
+  /*
+    Writing to the binary log failed. The change is not reverted then,
+    because the statement may have reached the binary log nevertheless.
+  */
+  bool binlog_error= false;
   MDL_ticket *mdl_ticket= table->mdl_ticket;
   /* option_bits is used to mark if we should log the query with IF EXISTS */
   ulonglong save_option_bits= thd->variables.option_bits;
@@ -7675,15 +7991,13 @@ uint fast_alter_partition_table(THD *thd, TABLE *table,
         mysql_drop_partitions(lpt) ||
         ERROR_INJECT("drop_partition_8") ||
         (write_log_completed(lpt->part_info, FALSE), FALSE) ||
-        ((!thd->lex->no_write_to_binlog) &&
-         (write_bin_log(thd, FALSE,
-                        thd->query(), thd->query_length()), FALSE)) ||
+        (binlog_error= write_bin_log_alter_part(thd), false) ||
         ERROR_INJECT("drop_partition_9"))
     {
       handle_alter_part_error(lpt, action_completed, TRUE, frm_install, true);
       goto err;
     }
-    if (alter_partition_lock_handling(lpt))
+    if (alter_partition_lock_handling(lpt) || binlog_error)
       goto err;
   }
   else if (alter_info->partition_flags & ALTER_PARTITION_CONVERT_OUT)
@@ -7709,25 +8023,21 @@ uint fast_alter_partition_table(THD *thd, TABLE *table,
         mysql_write_frm(lpt, WFRM_INSTALL_SHADOW|WFRM_BACKUP_ORIGINAL) ||
         log_partition_alter_to_ddl_log(lpt) ||
         ERROR_INJECT("convert_partition_8") ||
-        ((!thd->lex->no_write_to_binlog) &&
-          ((thd->binlog_xid= thd->query_id),
-           ddl_log_update_xid(lpt->part_info, thd->binlog_xid),
-           write_bin_log(thd, false, thd->query(), thd->query_length()),
-           (thd->binlog_xid= 0))) ||
+        write_bin_log_convert(lpt, &binlog_error) ||
         ERROR_INJECT("convert_partition_9"))
     {
       DDL_LOG_STATE main_state= *lpt->part_info;
       handle_alter_part_error(lpt, true, true, false, false);
       ddl_log_complete(&chain_drop_backup);
       (void) ddl_log_revert(thd, &main_state);
-      if (thd->locked_tables_mode)
-        thd->locked_tables_list.reopen_tables(thd, false);
+      (void) alter_partition_reopen_tables(thd);
       goto err;
     }
     ddl_log_complete(lpt->part_info);
     ERROR_INJECT("convert_partition_10");
     (void) ddl_log_revert(thd, &chain_drop_backup);
     if (alter_partition_lock_handling(lpt) ||
+        binlog_error ||
         ERROR_INJECT("convert_partition_11"))
       goto err;
   }
@@ -7738,15 +8048,16 @@ uint fast_alter_partition_table(THD *thd, TABLE *table,
     TABLE *table_from= table_list->next_local->table;
 
     /*
-      A temporary table has no metadata lock to upgrade, and partitions
-      cannot be temporary. Reject it as EXCHANGE PARTITION does.
+      Reject the tables that check_exchange_partition() rejects for
+      EXCHANGE PARTITION. One of them is a temporary table, which has no
+      metadata lock to upgrade, so the check must precede
+      wait_while_table_is_used(). The debug keyword lets tests make
+      a partition with foreign keys, as CONVERT TABLE accepted it before
+      MDEV-42472.
     */
-    if (unlikely(table_from->s->tmp_table != NO_TMP_TABLE))
-    {
-      my_error(ER_PARTITION_EXCHANGE_TEMP_TABLE, MYF(0),
-               table_from->s->table_name.str);
+    if (!DBUG_IF("convert_table_skip_check") &&
+        check_exchange_partition(table_from, table))
       goto err;
-    }
 
     if (wait_while_table_is_used(thd, table, HA_EXTRA_NOT_USED) ||
         wait_while_table_is_used(thd, table_from, HA_EXTRA_PREPARE_FOR_RENAME) ||
@@ -7772,25 +8083,21 @@ uint fast_alter_partition_table(THD *thd, TABLE *table,
         log_partition_alter_to_ddl_log(lpt) ||
         (frm_install= false, false) ||
         ERROR_INJECT("convert_partition_8") ||
-        ((!thd->lex->no_write_to_binlog) &&
-          ((thd->binlog_xid= thd->query_id),
-           ddl_log_update_xid(lpt->part_info, thd->binlog_xid),
-           write_bin_log(thd, false, thd->query(), thd->query_length()),
-           (thd->binlog_xid= 0))) ||
+        write_bin_log_convert(lpt, &binlog_error) ||
         ERROR_INJECT("convert_partition_9"))
     {
       DDL_LOG_STATE main_state= *lpt->part_info;
       handle_alter_part_error(lpt, true, true, false, false);
       ddl_log_complete(&chain_drop_backup);
       (void) ddl_log_revert(thd, &main_state);
-      if (thd->locked_tables_mode)
-        thd->locked_tables_list.reopen_tables(thd, false);
+      (void) alter_partition_reopen_tables(thd);
       goto err;
     }
     ddl_log_complete(lpt->part_info);
     ERROR_INJECT("convert_partition_10");
     (void) ddl_log_revert(thd, &chain_drop_backup);
     if (alter_partition_lock_handling(lpt) ||
+        binlog_error ||
         ERROR_INJECT("convert_partition_11"))
       goto err;
   }
@@ -7856,15 +8163,13 @@ uint fast_alter_partition_table(THD *thd, TABLE *table,
         (frm_install= FALSE, FALSE) ||
         ERROR_INJECT("add_partition_9") ||
         (write_log_completed(lpt->part_info, FALSE), FALSE) ||
-        ((!thd->lex->no_write_to_binlog) &&
-         (write_bin_log(thd, FALSE,
-                        thd->query(), thd->query_length()), FALSE)) ||
+        (binlog_error= write_bin_log_alter_part(thd), false) ||
         ERROR_INJECT("add_partition_10"))
     {
       handle_alter_part_error(lpt, action_completed, FALSE, frm_install, true);
       goto err;
     }
-    if (alter_partition_lock_handling(lpt))
+    if (alter_partition_lock_handling(lpt) || binlog_error)
       goto err;
   }
   else
@@ -7949,15 +8254,13 @@ uint fast_alter_partition_table(THD *thd, TABLE *table,
         mysql_rename_partitions(lpt) ||
         ERROR_INJECT("change_partition_11") ||
         (write_log_completed(lpt->part_info, FALSE), FALSE) ||
-        ((!thd->lex->no_write_to_binlog) &&
-         (write_bin_log(thd, FALSE,
-                        thd->query(), thd->query_length()), FALSE)) ||
+        (binlog_error= write_bin_log_alter_part(thd), false) ||
         ERROR_INJECT("change_partition_12"))
     {
       handle_alter_part_error(lpt, action_completed, FALSE, frm_install, true);
       goto err;
     }
-    if (alter_partition_lock_handling(lpt))
+    if (alter_partition_lock_handling(lpt) || binlog_error)
       goto err;
   }
   thd->variables.option_bits= save_option_bits;
