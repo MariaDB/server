@@ -4824,4 +4824,10 @@ drop sequence s1;
 --enable_cursor_protocol
 --enable_ps2_protocol
 
+--echo # MDEV-25694 JSON_UNQUOTE inserts spaces.
+SELECT JSON_UNQUOTE(JSON_COMPACT(JSON_EXTRACT('{"a":{"b": 1}}', '$.a'))) AS obj;
+SELECT JSON_UNQUOTE(JSON_LOOSE('[1,2]')) AS arr;
+SELECT JSON_UNQUOTE(JSON_COMPACT('"a b"')) AS str;
+SELECT JSON_UNQUOTE(JSON_DETAILED('[1]', NULL)) IS NULL AS null_indent;
+
 --echo # End of 11.4 tests

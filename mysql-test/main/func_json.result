@@ -6473,4 +6473,17 @@ select nextval(s1);
 nextval(s1)
 3
 drop sequence s1;
+# MDEV-25694 JSON_UNQUOTE inserts spaces.
+SELECT JSON_UNQUOTE(JSON_COMPACT(JSON_EXTRACT('{"a":{"b": 1}}', '$.a'))) AS obj;
+obj
+{"b":1}
+SELECT JSON_UNQUOTE(JSON_LOOSE('[1,2]')) AS arr;
+arr
+[1, 2]
+SELECT JSON_UNQUOTE(JSON_COMPACT('"a b"')) AS str;
+str
+a b
+SELECT JSON_UNQUOTE(JSON_DETAILED('[1]', NULL)) IS NULL AS null_indent;
+null_indent
+1
 # End of 11.4 tests
