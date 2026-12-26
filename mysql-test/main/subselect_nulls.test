@@ -170,5 +170,198 @@ select (select null, 2) in (select * from t3) from t1;
 drop table t1, t2, t3;
 
 --echo #
+--echo # MDEV-44032: Quantified IS UNKNOWN/IS NULL folds to FALSE for NOT NULL operands
+--echo #
+
+CREATE TABLE t1 (c1 DOUBLE NOT NULL PRIMARY KEY, c2 DOUBLE);
+INSERT INTO t1 VALUES (5, 4), (3, NULL);
+
+--echo # Raw predicate evaluates to NULL for c1=5, so IS UNKNOWN / IS NULL must return 1
+SELECT (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) AS raw_pred
+  FROM t1 WHERE t1.c1 = 5;
+SELECT (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN AS is_unk
+  FROM t1 WHERE t1.c1 = 5;
+SELECT (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS NULL AS is_n
+  FROM t1 WHERE t1.c1 = 5;
+
+--echo # WHERE clause must not fold IS UNKNOWN / IS NULL to FALSE
+SELECT t1.c1 FROM t1
+  WHERE (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN;
+SELECT t1.c1 FROM t1
+  WHERE (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS NULL;
+
+--echo # Per-row projection
+SELECT t1.c1, (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN AS u
+  FROM t1 ORDER BY t1.c1;
+
+--echo # Negated forms (NOT, IS NOT UNKNOWN, IS NOT NULL, NOT (... IS UNKNOWN))
+SELECT t1.c1,
+       NOT (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) AS neg_raw,
+       (NOT (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1))) IS UNKNOWN AS neg_unk,
+       (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS NOT UNKNOWN AS is_not_unk,
+       (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS NOT NULL AS is_not_null
+  FROM t1 ORDER BY t1.c1;
+SELECT t1.c1,
+       (NOT (t1.c1 > ALL (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1))) IS UNKNOWN AS neg_gt_all_unk,
+       (t1.c1 > ALL (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS NOT UNKNOWN AS gt_all_is_not_unk
+  FROM t1 ORDER BY t1.c1;
+
+SELECT t1.c1 FROM t1
+  WHERE (NOT (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1))) IS UNKNOWN;
+SELECT t1.c1 FROM t1
+  WHERE (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS NOT UNKNOWN;
+SELECT t1.c1 FROM t1
+  WHERE (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS NOT NULL;
+SELECT t1.c1 FROM t1
+  WHERE NOT ((t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN);
+SELECT t1.c1 FROM t1
+  WHERE NOT ((t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS NOT UNKNOWN);
+SELECT t1.c1 FROM t1
+  WHERE (NOT (t1.c1 > ALL (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1))) IS UNKNOWN;
+SELECT t1.c1 FROM t1
+  WHERE (t1.c1 > ALL (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS NOT UNKNOWN;
+
+--echo # Top-level MIN/MAX rewrite paths (unwrapped and negated)
+SELECT t1.c1 FROM t1
+  WHERE t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1);
+SELECT t1.c1 FROM t1
+  WHERE NOT (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1));
+SELECT t1.c1 FROM t1
+  WHERE t1.c1 > ALL (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1);
+SELECT t1.c1 FROM t1
+  WHERE NOT (t1.c1 > ALL (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1));
+
+--echo # Optimizer strategy coverage (IN-to-EXISTS, materialization, semijoin, subquery_cache)
+SET @saved_opt_switch_mdev44032= @@optimizer_switch;
+
+SET optimizer_switch='in_to_exists=on,materialization=off,semijoin=off,subquery_cache=off';
+SELECT t1.c1,
+       (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN AS is_unk,
+       (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS NOT UNKNOWN AS is_not_unk,
+       (NOT (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1))) IS UNKNOWN AS neg_unk
+  FROM t1 ORDER BY t1.c1;
+SELECT t1.c1 FROM t1
+  WHERE (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN
+  ORDER BY t1.c1;
+SELECT t1.c1 FROM t1
+  WHERE (t1.c1 = ANY (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN
+  ORDER BY t1.c1;
+SELECT t1.c1 FROM t1
+  WHERE (t1.c1 <> ALL (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN
+  ORDER BY t1.c1;
+SELECT t1.c1 FROM t1
+  WHERE t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1);
+SELECT t1.c1 FROM t1
+  WHERE NOT (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1));
+
+SET optimizer_switch='in_to_exists=off,materialization=on,semijoin=off,subquery_cache=off';
+SELECT t1.c1,
+       (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN AS is_unk,
+       (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS NOT UNKNOWN AS is_not_unk,
+       (NOT (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1))) IS UNKNOWN AS neg_unk
+  FROM t1 ORDER BY t1.c1;
+SELECT t1.c1 FROM t1
+  WHERE (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN
+  ORDER BY t1.c1;
+SELECT t1.c1 FROM t1
+  WHERE (t1.c1 = ANY (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN
+  ORDER BY t1.c1;
+SELECT t1.c1 FROM t1
+  WHERE (t1.c1 <> ALL (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN
+  ORDER BY t1.c1;
+SELECT t1.c1 FROM t1
+  WHERE t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1);
+SELECT t1.c1 FROM t1
+  WHERE NOT (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1));
+
+SET optimizer_switch='semijoin=on,materialization=on,in_to_exists=on,subquery_cache=on';
+SELECT t1.c1,
+       (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN AS is_unk,
+       (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS NOT UNKNOWN AS is_not_unk,
+       (NOT (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1))) IS UNKNOWN AS neg_unk
+  FROM t1 ORDER BY t1.c1;
+SELECT t1.c1 FROM t1
+  WHERE (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN
+  ORDER BY t1.c1;
+SELECT t1.c1 FROM t1
+  WHERE (t1.c1 = ANY (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN
+  ORDER BY t1.c1;
+SELECT t1.c1 FROM t1
+  WHERE (t1.c1 <> ALL (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN
+  ORDER BY t1.c1;
+SELECT t1.c1 FROM t1
+  WHERE t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1);
+SELECT t1.c1 FROM t1
+  WHERE NOT (t1.c1 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1));
+
+SET optimizer_switch= @saved_opt_switch_mdev44032;
+
+--echo # Constant outer operand and other quantified comparisons
+SELECT (5 < SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN AS const_lt_some;
+SELECT (5 > ALL (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN AS const_gt_all;
+SELECT (t1.c1 > SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN AS gt_some
+  FROM t1 WHERE t1.c1 = 3;
+SELECT (t1.c1 >= SOME (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN AS ge_some
+  FROM t1 WHERE t1.c1 = 3;
+SELECT (t1.c1 > ALL (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN AS gt_all
+  FROM t1 WHERE t1.c1 = 5;
+SELECT (t1.c1 <= ALL (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN AS le_all
+  FROM t1 WHERE t1.c1 = 3;
+SELECT (t1.c1 = ANY (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN AS eq_any
+  FROM t1 WHERE t1.c1 = 5;
+SELECT (t1.c1 <> ALL (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN AS ne_all
+  FROM t1 WHERE t1.c1 = 5;
+
+--echo # <> ANY and = ALL also use Item_allany_subselect
+INSERT INTO t1 VALUES (4, 4);
+SELECT (t1.c1 <> ANY (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN AS ne_any
+  FROM t1 WHERE t1.c1 = 4;
+SELECT (t1.c1 = ALL (SELECT t2.c2 FROM t1 t2 WHERE t2.c1 > 1)) IS UNKNOWN AS eq_all
+  FROM t1 WHERE t1.c1 = 4;
+
+--echo # Non-indexed NOT NULL column and negative case (NOT NULL on both sides)
+CREATE TABLE t2 (c1 INT NOT NULL, c2 INT);
+INSERT INTO t2 VALUES (5, 4), (3, NULL);
+SELECT t2.c1 FROM t2
+  WHERE (t2.c1 < SOME (SELECT s.c2 FROM t2 s)) IS UNKNOWN;
+SELECT t2.c1,
+       (t2.c1 < SOME (SELECT s.c1 FROM t2 s)) AS raw_pred,
+       (t2.c1 < SOME (SELECT s.c1 FROM t2 s)) IS UNKNOWN AS is_unk,
+       (t2.c1 < SOME (SELECT s.c1 FROM t2 s)) IS NULL AS is_n,
+       (t2.c1 < SOME (SELECT s.c1 FROM t2 s)) IS NOT UNKNOWN AS is_not_unk
+  FROM t2 ORDER BY t2.c1;
+SELECT t2.c1 FROM t2
+  WHERE (t2.c1 < SOME (SELECT s.c1 FROM t2 s)) IS UNKNOWN;
+SELECT (5 < SOME (SELECT s.c1 FROM t2 s)) IS UNKNOWN AS const_both_notnull;
+SELECT t2.c1 FROM t2
+  WHERE t2.c1 > ALL (SELECT s.c1 FROM t2 s);
+SELECT t2.c1 FROM t2
+  WHERE NOT (t2.c1 > ALL (SELECT s.c1 FROM t2 s)) ORDER BY t2.c1;
+
+--echo # Subquery with UNION SELECT NULL (subquery result column is nullable)
+SELECT (t2.c1 < SOME (SELECT s.c1 FROM t2 s WHERE s.c1 < 5 UNION SELECT NULL)) IS UNKNOWN AS u_union
+  FROM t2 WHERE t2.c1 = 5;
+
+--echo # Subquery with GROUP BY ... WITH ROLLUP over NOT NULL column (NULL comes from ROLLUP)
+SELECT (t2.c1 < SOME (SELECT s.c1 FROM t2 s WHERE s.c1 < 5 GROUP BY s.c1 WITH ROLLUP HAVING 1)) IS UNKNOWN AS u_rollup
+  FROM t2 WHERE t2.c1 = 5;
+
+--echo # Temporary table / CREATE TABLE ... SELECT preserves NULLability
+CREATE TABLE t3 AS
+  SELECT (t2.c1 < SOME (SELECT s.c2 FROM t2 s)) AS q FROM t2 WHERE t2.c1 = 5;
+SHOW CREATE TABLE t3;
+SELECT * FROM t3;
+DROP TABLE t3;
+
+--echo # Prepared statement re-execution
+PREPARE stmt FROM
+  "SELECT t2.c1, (t2.c1 < SOME (SELECT s.c2 FROM t2 s)) IS UNKNOWN AS u FROM t2 ORDER BY t2.c1";
+EXECUTE stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+DROP TABLE t1, t2;
+
+--echo #
 --echo # End of 10.11 tests
 --echo #

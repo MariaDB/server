@@ -632,7 +632,10 @@ public:
     in_strategy(SUBS_NOT_TRANSFORMED), materialization_tracker(NULL),
     pushed_cond_guards(NULL), func(NULL), do_not_convert_to_sj(FALSE),
     is_jtbm_merged(FALSE), is_jtbm_const_tab(FALSE), upper_item(0),
-    converted_from_in_predicate(FALSE) {}
+    converted_from_in_predicate(FALSE)
+  {
+    set_maybe_null();
+  }
   void cleanup() override;
   subs_type substype() override { return IN_SUBS; }
   void reset() override
