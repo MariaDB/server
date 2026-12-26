@@ -293,6 +293,12 @@ bool table_value_constr::prepare(THD *thd, SELECT_LEX *sl,
                         Item_type_holder(thd, item, holders[pos].type_handler(),
                                          &holders[pos]/*Type_all_attributes*/,
                                          holders[pos].get_maybe_null());
+      if (new_holder && row_syntax)
+      {
+        char buff[NAME_LEN];
+        size_t length= my_snprintf(buff, sizeof(buff), "column_%u", pos);
+        new_holder->set_name(thd, buff, length, system_charset_info);
+      }
       sl->item_list.push_back(new_holder);
     }
     if (arena)
@@ -545,6 +551,8 @@ void table_value_constr::print(THD *thd, String *str,
     else
       str->append(',');
 
+    if (row_syntax)
+      str->append(STRING_WITH_LEN("row"));
     print_list_item(str, list, query_type);
   }
   if (select_lex->order_list.elements)
@@ -1051,7 +1059,7 @@ Item *Item_func_in::in_predicate_to_in_subs_transformer(THD *thd,
           new (thd->mem_root)
 	    table_value_constr(values,
                                tvc_select,
-                               tvc_select->options)))
+                               tvc_select->options, false)))
     goto err;
 
   lex->current_select= sq_select;

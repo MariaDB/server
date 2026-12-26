@@ -12337,11 +12337,22 @@ bool LEX::parsed_TVC_start()
 }
 
 
-SELECT_LEX *LEX::parsed_TVC_end()
+/**
+  Finish parsing of a table value constructor
+
+  @param row_syntax  true for VALUES ROW(1), ROW(2),
+                     false for VALUES (1), (2)
+
+  @retval The SELECT_LEX of the table value constructor
+  @retval NULL Out of memory
+*/
+
+SELECT_LEX *LEX::parsed_TVC_end(bool row_syntax)
 {
   SELECT_LEX *res= pop_select(); // above TVC select
   if (!(res->tvc=
-        new (thd->mem_root) table_value_constr(many_values, res, res->options)))
+        new (thd->mem_root) table_value_constr(many_values, res, res->options,
+                                             row_syntax)))
     return NULL;
   restore_values_list_state();
   return res;
