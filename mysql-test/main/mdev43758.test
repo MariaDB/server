@@ -1,0 +1,19 @@
+--echo #
+--echo # MDEV-43758 COUNT() incorrectly includes NULL results of row comparisons
+--echo #
+CREATE TABLE t1 (a INT, b INT);
+INSERT INTO t1 VALUES (0, 0), (0, 2), (0, NULL);
+SELECT a, b, (a,b) < (0,1) AS lt, (a,b) = (0,1) AS eq FROM t1;
+SELECT COUNT(*), COUNT((a,b) < (0,1)), COUNT((a,b) <= (0,1)),
+       COUNT((a,b) > (0,1)), COUNT((a,b) >= (0,1)), COUNT((a,b) = (0,1)),
+       COUNT((a,b) <> (0,1)), COUNT((a,b) <=> (0,1)) FROM t1;
+SELECT COUNT(CASE WHEN (a,b) < (0,1) THEN 1 END) AS true_count,
+       COUNT(CASE WHEN NOT ((a,b) < (0,1)) THEN 1 END) AS false_count FROM t1;
+--echo # Scalar comparison is unchanged
+SELECT COUNT(b < 1), COUNT(b <=> 1) FROM t1;
+DROP TABLE t1;
+CREATE TEMPORARY TABLE t1 (a INT, b INT);
+INSERT INTO t1 VALUES (0, NULL);
+SELECT COUNT(*), COUNT((a,b) < (0,1)) FROM t1;
+DROP TEMPORARY TABLE t1;
+--echo # End of tests
