@@ -1,0 +1,12 @@
+SET @saved_binlog_format= @@session.binlog_format;
+INSTALL SONAME 'ha_example';
+SET SESSION binlog_format=MIXED;
+CREATE TABLE t1 (v VARCHAR(64)) ENGINE=EXAMPLE;
+INSERT INTO t1 VALUES (UUID());
+ERROR HY000: Cannot execute statement: impossible to write to binary log since statement is unsafe, storage engine is limited to statement-based logging, and BINLOG_FORMAT = MIXED. Statement is unsafe because it uses a system function that may return a different value on the slave
+SHOW WARNINGS;
+Level	Code	Message
+Error	1663	Cannot execute statement: impossible to write to binary log since statement is unsafe, storage engine is limited to statement-based logging, and BINLOG_FORMAT = MIXED. Statement is unsafe because it uses a system function that may return a different value on the slave
+DROP TABLE t1;
+UNINSTALL SONAME 'ha_example';
+SET SESSION binlog_format=@saved_binlog_format;

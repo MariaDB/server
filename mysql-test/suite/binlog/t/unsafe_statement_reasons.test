@@ -1,0 +1,28 @@
+--source include/have_log_bin.inc
+--source include/have_innodb.inc
+
+SET @saved_binlog_format= @@session.binlog_format;
+SET SESSION binlog_format=STATEMENT;
+
+--echo # CREATE TABLE SELECT with an auto increment column
+CREATE TABLE t1 (i INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1),(2);
+CREATE TABLE t2 (id INT AUTO_INCREMENT PRIMARY KEY)
+  ENGINE=InnoDB SELECT i FROM t1;
+SHOW WARNINGS;
+
+--echo # A deterministic declaration does not make UUID safe
+CREATE TABLE t3 (v VARCHAR(64)) ENGINE=InnoDB;
+CREATE FUNCTION f_unsafe() RETURNS VARCHAR(64) DETERMINISTIC
+  RETURN UUID();
+INSERT INTO t3 VALUES (f_unsafe());
+SHOW WARNINGS;
+
+--echo # SKIP LOCKED is unsafe in statement format
+CREATE TABLE t4 (i INT) ENGINE=InnoDB;
+INSERT INTO t4 SELECT i FROM t1 LOCK IN SHARE MODE SKIP LOCKED;
+SHOW WARNINGS;
+
+DROP FUNCTION f_unsafe;
+DROP TABLE t1,t2,t3,t4;
+SET SESSION binlog_format=@saved_binlog_format;
