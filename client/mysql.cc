@@ -2112,6 +2112,9 @@ get_one_option(const struct my_option *opt, const char *argument,
   case 'N':
     column_names= 0;
     break;
+  case 'L':
+    line_numbers= 0;
+    break;
   case 'e':
     status.batch= 1;
     status.add_to_history= 0;

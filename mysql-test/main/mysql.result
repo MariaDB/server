@@ -709,3 +709,22 @@ MYSQL --ssl-verify-server-cert --disable-ssl -e "\s"
 SSL:			Not in use
 
 
+#
+# MDEV-44558 mariadb --skip-line-numbers (-L) has no effect
+#
+--------------
+select nosuch
+--------------
+
+ERROR 1054 (42S22) at line 1: Unknown column 'nosuch' in 'SELECT'
+--------------
+select nosuch
+--------------
+
+ERROR 1054 (42S22): Unknown column 'nosuch' in 'SELECT'
+--------------
+select nosuch
+--------------
+
+ERROR 1054 (42S22): Unknown column 'nosuch' in 'SELECT'
+# End of 11.4 tests

@@ -804,3 +804,15 @@ drop user ser@localhost;
 --echo MYSQL --ssl-verify-server-cert --disable-ssl -e "\\s"
 --replace_regex /^.[^S].*//
 --exec $MYSQL --ssl-verify-server-cert --disable-ssl -e "\\s"
+
+--echo #
+--echo # MDEV-44558 mariadb --skip-line-numbers (-L) has no effect
+--echo #
+--error 1
+--exec echo "select nosuch;" | $MYSQL test 2>&1
+--error 1
+--exec echo "select nosuch;" | $MYSQL --skip-line-numbers test 2>&1
+--error 1
+--exec echo "select nosuch;" | $MYSQL -L test 2>&1
+
+--echo # End of 11.4 tests
