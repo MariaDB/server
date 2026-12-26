@@ -2447,7 +2447,7 @@ class Frame_positional_cursor : public Frame_cursor
   Frame_positional_cursor(const Frame_cursor &position_cursor) :
     position_cursor(position_cursor), top_bound(NULL),
     bottom_bound(NULL), offset(NULL), overflowed(false),
-    negative_offset(false)
+    negative_offset(false), func_with_default(NULL)
   {
     seq_cursor= &cursor;
   }
@@ -2456,10 +2456,11 @@ class Frame_positional_cursor : public Frame_cursor
                           const Frame_cursor &top_bound,
                           const Frame_cursor &bottom_bound,
                           Item &offset,
-                          bool negative_offset) :
+                          bool negative_offset,
+                          Item_sum_lead_lag *func_with_default= NULL) :
     position_cursor(position_cursor), top_bound(&top_bound),
     bottom_bound(&bottom_bound), offset(&offset),
-    negative_offset(negative_offset)
+    negative_offset(negative_offset), func_with_default(func_with_default)
   {
     seq_cursor= &cursor;
   }
@@ -2474,6 +2475,7 @@ class Frame_positional_cursor : public Frame_cursor
     /* The offset is dependant on the current row values. We can only get
      * it here accurately. When fetching other rows, it changes. */
     save_offset_value();
+    save_default_value();
   }
 
   void next_partition(ha_rows rownum) override
@@ -2486,6 +2488,7 @@ class Frame_positional_cursor : public Frame_cursor
     /* The offset is dependant on the current row values. We can only get
      * it here accurately. When fetching other rows, it changes. */
     save_offset_value();
+    save_default_value();
   }
 
   void next_row() override
@@ -2555,11 +2558,23 @@ private:
       offset_value= 0;
   }
 
+  /* Like the offset, the default of LEAD() and LAG() can use the current row */
+  void save_default_value()
+  {
+    if (func_with_default)
+      func_with_default->save_default();
+  }
+
   void save_positional_value()
   {
     get_current_position();
     if (!position_is_within_bounds())
-      clear_sum_functions();
+    {
+      if (func_with_default)
+        func_with_default->set_to_default();
+      else
+        clear_sum_functions();
+    }
     else
     {
       cursor.move_to(position);
@@ -2578,6 +2593,9 @@ private:
   bool overflowed;
 
   bool negative_offset;
+
+  /* LEAD() or LAG() if it has a default value, otherwise NULL */
+  Item_sum_lead_lag *func_with_default;
 };
 
 
@@ -2736,10 +2754,12 @@ bool add_special_frame_cursors(THD *thd, Cursor_manager *cursor_manager,
       cursor_manager->add_cursor(current_row_pos);
       DBUG_ASSERT(item_sum->fixed());
       bool negative_offset= item_sum->sum_func() == Item_sum::LAG_FUNC;
+      Item_sum_lead_lag *func= static_cast<Item_sum_lead_lag*>(item_sum);
       fc= new Frame_positional_cursor(*current_row_pos,
                                       *top_bound, *bottom_bound,
                                       *item_sum->get_arg(1),
-                                      negative_offset);
+                                      negative_offset,
+                                      func->has_default() ? func : NULL);
       fc->add_sum_func(item_sum);
       cursor_manager->add_cursor(fc);
       break;

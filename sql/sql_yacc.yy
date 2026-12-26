@@ -12117,6 +12117,18 @@ simple_window_func:
               MYSQL_YYABORT;
           }
         |
+          LEAD_SYM '(' expr ',' expr ',' expr ')'
+          {
+            List<Item> list;
+            if (unlikely(list.push_back($3, thd->mem_root) ||
+                         list.push_back($5, thd->mem_root) ||
+                         list.push_back($7, thd->mem_root)))
+              MYSQL_YYABORT;
+            $$= new (thd->mem_root) Item_sum_lead(thd, list);
+            if (unlikely($$ == NULL))
+              MYSQL_YYABORT;
+          }
+        |
           LAG_SYM '(' expr ')'
           {
             /* No second argument defaults to 1. */
@@ -12131,6 +12143,18 @@ simple_window_func:
           LAG_SYM '(' expr ',' expr ')'
           {
             $$= new (thd->mem_root) Item_sum_lag(thd, $3, $5);
+            if (unlikely($$ == NULL))
+              MYSQL_YYABORT;
+          }
+        |
+          LAG_SYM '(' expr ',' expr ',' expr ')'
+          {
+            List<Item> list;
+            if (unlikely(list.push_back($3, thd->mem_root) ||
+                         list.push_back($5, thd->mem_root) ||
+                         list.push_back($7, thd->mem_root)))
+              MYSQL_YYABORT;
+            $$= new (thd->mem_root) Item_sum_lag(thd, list);
             if (unlikely($$ == NULL))
               MYSQL_YYABORT;
           }
