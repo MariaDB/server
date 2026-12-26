@@ -671,6 +671,47 @@ CHECK TABLE t1;
 DROP TABLE t1;
 
 SET GLOBAL innodb_stats_persistent = @save_stats_persistent;
+
+--echo #
+--echo # MDEV-39709 Rollback of instant DROP COLUMN after ADD COLUMN fails
+--echo #
+# The failed ALTER TABLE are rolled back here, and the tables are
+# checked after the server restart of the MDEV-41494 test below.
+CREATE TABLE t2(id INT PRIMARY KEY, c1 INT) ENGINE=InnoDB;
+CREATE TABLE t3 LIKE t2;
+CREATE TABLE t4 LIKE t2;
+CREATE TABLE t5 LIKE t2;
+INSERT INTO t2 VALUES(1, 100);
+INSERT INTO t3 VALUES(1, 100);
+INSERT INTO t4 VALUES(1, 100);
+INSERT INTO t5 VALUES(1, 100);
+ALTER TABLE t2 ADD COLUMN c2 VARCHAR(100) DEFAULT 'default_value', ALGORITHM=INSTANT;
+ALTER TABLE t3 ADD COLUMN c2 VARCHAR(100) DEFAULT 'default_value' FIRST, ALGORITHM=INSTANT;
+ALTER TABLE t4 ADD COLUMN c2 VARCHAR(100) DEFAULT 'default_value', ALGORITHM=INSTANT;
+ALTER TABLE t5 ADD COLUMN c2 VARCHAR(100) DEFAULT 'default_value', ALGORITHM=INSTANT;
+INSERT INTO t2 VALUES(2, 200, 'two');
+INSERT INTO t3 VALUES('two', 2, 200);
+INSERT INTO t4 VALUES(2, 200, 'two');
+INSERT INTO t5 VALUES(2, 200, 'two');
+
+# Convert an instant ADD COLUMN metadata record to an instant ALTER
+# metadata record, without adding columns
+--error ER_RECORD_FILE_FULL
+SET STATEMENT DEBUG_DBUG="+d,btr_page_alloc_fail" FOR
+ALTER TABLE t2 DROP COLUMN c2, ALGORITHM=INSTANT;
+# Update an instant ALTER metadata record, without adding columns
+--error ER_RECORD_FILE_FULL
+SET STATEMENT DEBUG_DBUG="+d,btr_page_alloc_fail" FOR
+ALTER TABLE t3 DROP COLUMN c2, ALGORITHM=INSTANT;
+# Fail after the metadata record was converted, without adding columns
+--error ER_INTERNAL_ERROR
+SET STATEMENT DEBUG_DBUG="+d,ib_commit_inplace_fail_1" FOR
+ALTER TABLE t4 DROP COLUMN c1, ALGORITHM=INSTANT;
+# Fail after the metadata record was converted, adding columns
+--error ER_INTERNAL_ERROR
+SET STATEMENT DEBUG_DBUG="+d,ib_commit_inplace_fail_1" FOR
+ALTER TABLE t5 DROP COLUMN c2, ADD COLUMN c3 INT DEFAULT 42, ALGORITHM=INSTANT;
+
 --echo # End of 10.6 tests
 
 --echo #
@@ -679,7 +720,7 @@ SET GLOBAL innodb_stats_persistent = @save_stats_persistent;
 --echo #
 call mtr.add_suppression("InnoDB: Table `test`.`t1` contains unrecognizable instant ALTER metadata");
 call mtr.add_suppression("mariadbd: Table `test`.`t1` is corrupted. Please drop the table and recreate.");
-call mtr.add_suppression("DDL_LOG: Got error 1877 when trying to execute action for entry 2 of type 'alter table'");
+call mtr.add_suppression("DDL_LOG: Got error 1877 when trying to execute action for entry [0-9]+ of type 'alter table'");
 call mtr.add_suppression("Table `test`.`t1` is corrupted. Please drop the table and recreate.");
 
 CREATE TABLE t1 (a INT PRIMARY KEY, b INT, c INT) ENGINE=InnoDB;
@@ -708,3 +749,20 @@ SELECT * FROM t1;
 --let $restart_parameters=
 --source include/restart_mysqld.inc
 DROP TABLE t1;
+
+--echo # MDEV-39709: Check the tables after the restart
+SELECT * FROM t2;
+SELECT * FROM t3;
+SELECT * FROM t4;
+SELECT * FROM t5;
+CHECK TABLE t2, t3, t4, t5;
+ALTER TABLE t2 DROP COLUMN c2, ALGORITHM=INSTANT;
+ALTER TABLE t3 DROP COLUMN c2, ALGORITHM=INSTANT;
+ALTER TABLE t4 DROP COLUMN c1, ALGORITHM=INSTANT;
+ALTER TABLE t5 DROP COLUMN c2, ADD COLUMN c3 INT DEFAULT 42, ALGORITHM=INSTANT;
+SELECT * FROM t2;
+SELECT * FROM t3;
+SELECT * FROM t4;
+SELECT * FROM t5;
+CHECK TABLE t2, t3, t4, t5;
+DROP TABLE t2, t3, t4, t5;
