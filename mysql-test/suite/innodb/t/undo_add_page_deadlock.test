@@ -1,0 +1,104 @@
+--source include/have_innodb.inc
+--source include/have_innodb_16k.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+# The embedded server does not support restarting.
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-37467 trx_undo_report_row_operation() must not invoke
+--echo # trx_undo_add_page() in the mini-transaction that created the undo log
+--echo #
+
+# The update undo log record of UPDATE t1 SET k=1 comprises the prefixes
+# of the indexed off-page columns b1..b6 (3072*5+625 bytes). It does not
+# fit on the undo log header page, which has about 200 bytes less space
+# than other undo log pages, but it fits on the next page.
+CREATE TABLE t1(pk INT PRIMARY KEY, k INT, KEY(k),
+b1 BLOB, b2 BLOB, b3 BLOB, b4 BLOB, b5 BLOB, b6 BLOB,
+KEY(b1(3072)), KEY(b2(3072)), KEY(b3(3072)), KEY(b4(3072)), KEY(b5(3072)),
+KEY(b6(625)))
+ENGINE=InnoDB ROW_FORMAT=DYNAMIC CHARSET=latin1 STATS_PERSISTENT=0;
+INSERT INTO t1 VALUES(1, 0, REPEAT('1', 10000), REPEAT('2', 10000),
+REPEAT('3', 10000), REPEAT('4', 10000), REPEAT('5', 10000), REPEAT('6', 10000));
+CREATE TABLE t2(a INT PRIMARY KEY) ENGINE=InnoDB STATS_PERSISTENT=0;
+
+# Purging all history frees the cached undo logs, so that
+# trx_undo_assign_low() will create undo logs instead of reusing them.
+SET GLOBAL innodb_max_purge_lag_wait=0;
+SET @save_dbug= @@GLOBAL.debug_dbug;
+SET GLOBAL debug_dbug='+d,assign_same_rseg';
+
+--connect con_commit,localhost,root
+BEGIN;
+INSERT INTO t2 VALUES(1);
+
+--connect con_update,localhost,root
+# This is the first undo log record of the transaction. The undo log is
+# created in the mini-transaction, which acquires the rollback segment
+# header page and page allocation metadata while holding rseg->latch.
+SET DEBUG_SYNC='trx_undo_report_add_page SIGNAL parked WAIT_FOR go';
+--send UPDATE t1 SET k=1
+
+--connection default
+SET DEBUG_SYNC='now WAIT_FOR parked';
+SET GLOBAL debug_dbug= @save_dbug;
+
+--connection con_commit
+# trx_write_serialisation_history() acquires rseg->latch, then
+# the rollback segment header page.
+--send COMMIT
+
+--connection default
+--disable_query_log
+let $busy= 1;
+let $n= 50;
+while ($n)
+{
+  let $busy= `SELECT COUNT(*) FROM information_schema.processlist
+  WHERE info='COMMIT'`;
+  if (!$busy) { let $n= 0; }
+  if ($busy) { real_sleep 0.1; dec $n; }
+}
+# If the COMMIT is still waiting for the rollback segment header page
+# while holding rseg->latch, trx_undo_add_page() will wait for rseg->latch.
+SET DEBUG_SYNC='now SIGNAL go';
+let $n= 50;
+while ($n)
+{
+  let $busy= `SELECT COUNT(*) FROM information_schema.processlist
+  WHERE info IN ('COMMIT', 'UPDATE t1 SET k=1')`;
+  if (!$busy) { let $n= 0; }
+  if ($busy) { real_sleep 0.1; dec $n; }
+}
+--enable_query_log
+
+if ($busy)
+{
+  --echo # Deadlock: COMMIT holds rseg->latch and waits for the rollback
+  --echo # segment header page; UPDATE holds the page and waits for rseg->latch
+  --disable_query_log
+  SELECT info FROM information_schema.processlist
+  WHERE info IN ('COMMIT', 'UPDATE t1 SET k=1') ORDER BY info;
+  --enable_query_log
+  --source include/kill_mysqld.inc
+  --disconnect con_commit
+  --disconnect con_update
+  --source include/start_mysqld.inc
+}
+
+if (!$busy)
+{
+  --connection con_commit
+  --reap
+  --disconnect con_commit
+  --connection con_update
+  --reap
+  --disconnect con_update
+  --connection default
+}
+
+SET DEBUG_SYNC='RESET';
+SELECT k FROM t1;
+SELECT * FROM t2;
+DROP TABLE t1, t2;

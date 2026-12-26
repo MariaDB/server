@@ -1,0 +1,40 @@
+#
+# MDEV-37467 trx_undo_report_row_operation() must not invoke
+# trx_undo_add_page() in the mini-transaction that created the undo log
+#
+CREATE TABLE t1(pk INT PRIMARY KEY, k INT, KEY(k),
+b1 BLOB, b2 BLOB, b3 BLOB, b4 BLOB, b5 BLOB, b6 BLOB,
+KEY(b1(3072)), KEY(b2(3072)), KEY(b3(3072)), KEY(b4(3072)), KEY(b5(3072)),
+KEY(b6(625)))
+ENGINE=InnoDB ROW_FORMAT=DYNAMIC CHARSET=latin1 STATS_PERSISTENT=0;
+INSERT INTO t1 VALUES(1, 0, REPEAT('1', 10000), REPEAT('2', 10000),
+REPEAT('3', 10000), REPEAT('4', 10000), REPEAT('5', 10000), REPEAT('6', 10000));
+CREATE TABLE t2(a INT PRIMARY KEY) ENGINE=InnoDB STATS_PERSISTENT=0;
+SET GLOBAL innodb_max_purge_lag_wait=0;
+SET @save_dbug= @@GLOBAL.debug_dbug;
+SET GLOBAL debug_dbug='+d,assign_same_rseg';
+connect con_commit,localhost,root;
+BEGIN;
+INSERT INTO t2 VALUES(1);
+connect con_update,localhost,root;
+SET DEBUG_SYNC='trx_undo_report_add_page SIGNAL parked WAIT_FOR go';
+UPDATE t1 SET k=1;
+connection default;
+SET DEBUG_SYNC='now WAIT_FOR parked';
+SET GLOBAL debug_dbug= @save_dbug;
+connection con_commit;
+COMMIT;
+connection default;
+connection con_commit;
+disconnect con_commit;
+connection con_update;
+disconnect con_update;
+connection default;
+SET DEBUG_SYNC='RESET';
+SELECT k FROM t1;
+k
+1
+SELECT * FROM t2;
+a
+1
+DROP TABLE t1, t2;
