@@ -1,0 +1,52 @@
+--echo #
+--echo # MDEV-42602: Empty_queries is not incremented for a SELECT with an
+--echo # IN subquery executed via materialization
+--echo #
+
+# ps2 protocol runs every SELECT twice, so Empty_queries would be
+# incremented twice (same as MDEV-31721 in show.test).
+--disable_ps2_protocol
+
+CREATE TABLE t1(a INT);
+INSERT INTO t1 VALUES (1),(2);
+CREATE TABLE t2(a INT);
+INSERT INTO t2 VALUES (3),(4);
+
+--echo #
+--echo # Materialization: the subquery returns rows, but the outer query
+--echo # returns none. Empty_queries must be incremented.
+--echo #
+SET SESSION optimizer_switch='semijoin=off,materialization=on,in_to_exists=off';
+FLUSH STATUS;
+SELECT a FROM t1 WHERE a IN (SELECT a FROM t2);
+SHOW SESSION STATUS LIKE 'Empty_queries';
+
+--echo #
+--echo # Control: the same query with in_to_exists increments Empty_queries.
+--echo #
+SET SESSION optimizer_switch='semijoin=off,materialization=off,in_to_exists=on';
+FLUSH STATUS;
+SELECT a FROM t1 WHERE a IN (SELECT a FROM t2);
+SHOW SESSION STATUS LIKE 'Empty_queries';
+
+--echo #
+--echo # Materialization: the subquery itself is empty, so the outer query
+--echo # returns none. Empty_queries must be incremented.
+--echo #
+SET SESSION optimizer_switch='semijoin=off,materialization=on,in_to_exists=off';
+FLUSH STATUS;
+SELECT a FROM t1 WHERE a IN (SELECT a FROM t2 WHERE a=99);
+SHOW SESSION STATUS LIKE 'Empty_queries';
+
+--echo #
+--echo # Materialization: a non-empty result must not increment Empty_queries.
+--echo #
+FLUSH STATUS;
+SELECT a FROM t1 WHERE a IN (SELECT a FROM t1);
+SHOW SESSION STATUS LIKE 'Empty_queries';
+
+DROP TABLE t1, t2;
+
+--enable_ps2_protocol
+
+--echo # End of 11.4 tests

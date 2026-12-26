@@ -4628,7 +4628,11 @@ int select_materialize_with_stats::send_data(List<Item> &items)
     return 0;
 
   ++count_rows;
-  thd->server_status|= SERVER_STATUS_RETURNED_ROW;
+  /*
+    Do not set SERVER_STATUS_RETURNED_ROW here: these rows go to an internal
+    temp table, not to the client, so they must not suppress Empty_queries
+    accounting (MDEV-42602).
+  */
 
   while ((cur_item= item_it++))
   {
