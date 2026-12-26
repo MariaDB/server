@@ -9119,6 +9119,12 @@ void TABLE_LIST::reinit_before_use(THD *thd)
     linked_table= nullptr;
   /* Reset is_schema_table_processed value(needed for I_S tables */
   schema_table_state= NOT_PROCESSED;
+  /*
+    Reset want_privilege and cached grant pointers: a previous
+    prepare/execute may have left stale state (e.g. from a prior role).
+  */
+  grant.want_privilege= NO_ACL;
+  grant.reset_cache();
 
   TABLE_LIST *embedded; /* The table at the current level of nesting. */
   TABLE_LIST *parent_embedding= this; /* The parent nested table reference. */
