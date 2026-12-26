@@ -762,7 +762,6 @@ sub collect_one_test_case {
   }
   if (defined $disable)
   {
-    $tinfo->{comment}= $disable;
     if ( $enable_disabled )
     {
       # User has selected to run all disabled tests
@@ -773,6 +772,7 @@ sub collect_one_test_case {
     {
       $tinfo->{'skip'}= 1;
       $tinfo->{'disable'}= 1;   # Sub type of 'skip'
+      $tinfo->{comment}= $disable;
 
       # we can stop test file processing early if the test if disabled, but
       # only if we're not in the overlay.  for overlays we want to know exactly
