@@ -675,7 +675,8 @@ bool BDOC::SerializeArray(OFFSET arp, bool b)
     if (jp->Prty()) {
       if (jp->WriteChr('['))
         return true;
-      else if (jp->Prty() == 1 && (jp->WriteStr(EL) || jp->WriteChr('\t')))
+      else if (jp->Prty() == 1 && vp &&
+               (jp->WriteStr(EL) || jp->WriteChr('\t')))
         return true;
 
     } // endif Prty

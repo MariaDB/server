@@ -943,7 +943,8 @@ bool JDOC::SerializeArray(PJAR jarp, bool b)
     if (js->Prty()) {
       if (js->WriteChr('['))
         return true;
-      else if (js->Prty() == 1 && (js->WriteStr(EL) || js->WriteChr('\t')))
+      else if (js->Prty() == 1 && jarp->size() &&
+               (js->WriteStr(EL) || js->WriteChr('\t')))
         return true;
 
     } // endif Prty
