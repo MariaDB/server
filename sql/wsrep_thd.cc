@@ -249,9 +249,10 @@ static void wsrep_rollback_local(THD *thd, THD *rollbacker)
      client to continue. */
   thd->event_scheduler.data= saved_esd;
   thd->thread_stack= orig_thread_stack;
-  thd->wsrep_cs().sync_rollback_complete();
   WSREP_DEBUG("rollbacker aborted thd: (%llu %lu)",
               thd->thread_id, thd->real_id);
+  /* The client thread can free thd once it is signalled. */
+  thd->wsrep_cs().sync_rollback_complete();
 }
 
 static void wsrep_rollback_process(THD *rollbacker,
