@@ -71,8 +71,13 @@ IF(NOT CMAKE_CROSSCOMPILING AND NOT WITH_ASAN AND TARGET mariadbd)
 
   SET(populate_plugin_dir)
   SET(plugin_load)
+  IF(CMAKE_VERSION VERSION_LESS 3.17)
+    SET(remove_dir_cmd remove_directory)
+  ELSE()
+    SET(remove_dir_cmd rm -rf)
+  ENDIF()
   LIST(APPEND populate_plugin_dir
-    COMMAND ${CMAKE_COMMAND} -E rm -rf "${my_plugin_dir}"
+    COMMAND ${CMAKE_COMMAND} -E ${remove_dir_cmd} "${my_plugin_dir}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${my_plugin_dir}"
   )
 
