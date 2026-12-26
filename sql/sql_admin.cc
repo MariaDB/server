@@ -1493,6 +1493,28 @@ err:
    TRUE  error
 */
 
+static bool check_keycache_access(THD *thd, TABLE_LIST *tables,
+                                  const char *command)
+{
+#ifndef NO_EMBEDDED_ACCESS_CHECKS
+  for (TABLE_LIST *table= tables; table; table= table->next_local)
+  {
+    if (check_some_access(thd, TABLE_ACLS, table) ||
+        (table->grant.privilege & TABLE_ACLS) == NO_ACL)
+    {
+      status_var_increment(thd->status_var.access_denied_errors);
+      my_error(ER_TABLEACCESS_DENIED_ERROR, MYF(0), command,
+               thd->security_ctx->priv_user,
+               thd->security_ctx->host_or_ip,
+               table->db.str, table->table_name.str);
+      return true;
+    }
+  }
+#endif
+  return false;
+}
+
+
 bool mysql_assign_to_keycache(THD* thd, TABLE_LIST* tables,
 			     const LEX_CSTRING *key_cache_name)
 {
@@ -1500,14 +1522,8 @@ bool mysql_assign_to_keycache(THD* thd, TABLE_LIST* tables,
   KEY_CACHE *key_cache;
   DBUG_ENTER("mysql_assign_to_keycache");
 
-  if (check_some_access(thd, TABLE_ACLS, tables))
-  {
-    my_error(ER_TABLEACCESS_DENIED_ERROR, MYF(0), "CACHE INDEX",
-             thd->security_ctx->priv_user,
-             thd->security_ctx->host_or_ip,
-             tables->db.str, tables->table_name.str);
+  if (check_keycache_access(thd, tables, "CACHE INDEX"))
     DBUG_RETURN(TRUE);
-  }
 
   THD_STAGE_INFO(thd, stage_finding_key_cache);
   check_opt.init();
@@ -1549,14 +1565,8 @@ bool mysql_preload_keys(THD* thd, TABLE_LIST* tables)
 {
   DBUG_ENTER("mysql_preload_keys");
 
-  if (check_some_access(thd, TABLE_ACLS, tables))
-  {
-    my_error(ER_TABLEACCESS_DENIED_ERROR, MYF(0), "LOAD INDEX INTO CACHE",
-             thd->security_ctx->priv_user,
-             thd->security_ctx->host_or_ip,
-             tables->db.str, tables->table_name.str);
+  if (check_keycache_access(thd, tables, "LOAD INDEX INTO CACHE"))
     DBUG_RETURN(TRUE);
-  }
 
   /*
     We cannot allow concurrent inserts. The storage engine reads
