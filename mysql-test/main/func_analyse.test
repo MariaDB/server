@@ -350,3 +350,47 @@ DROP TABLE t;
 SET sql_mode=DEFAULT;
 
 --echo # End of 10.11 tests
+
+--echo #
+--echo # MDEV-39586 PROCEDURE ANALYSE truncates values in cursors
+--echo #
+
+CREATE TABLE t1 (a MEDIUMTEXT);
+INSERT INTO t1 VALUES (REPEAT('a', 2048));
+--replace_regex /a{2048}/<2048 bytes>/
+SELECT * FROM t1 PROCEDURE ANALYSE();
+
+# Exercise the cursor even without --cursor-protocol. Escaping each quote
+# doubles the length of the value in the suggested ENUM definition.
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (REPEAT(CHAR(39), 66000));
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE rec ROW(Field_name TEXT, Min_value MEDIUMTEXT, Max_value MEDIUMTEXT,
+                  Min_length INT, Max_length INT, Empties_or_zeros INT,
+                  Nulls INT, Avg_value_or_avg_length TEXT, Std TEXT,
+                  Optimal_fieldtype MEDIUMTEXT);
+  DECLARE c CURSOR FOR SELECT * FROM t1 PROCEDURE ANALYSE(256, 70000);
+  DECLARE n CURSOR FOR SELECT seq FROM seq_1000000_to_1006999
+                       PROCEDURE ANALYSE(30000, 0);
+  DECLARE r CURSOR FOR SELECT ROUND(1e300, 0) PROCEDURE ANALYSE();
+  OPEN c;
+  FETCH c INTO rec;
+  CLOSE c;
+  SELECT OCTET_LENGTH(rec.Min_value) AS min_bytes,
+         OCTET_LENGTH(rec.Max_value) AS max_bytes,
+         OCTET_LENGTH(rec.Optimal_fieldtype) AS type_bytes;
+  OPEN n;
+  FETCH n INTO rec;
+  CLOSE n;
+  SELECT OCTET_LENGTH(rec.Optimal_fieldtype) AS numeric_type_bytes;
+  OPEN r;
+  FETCH r INTO rec;
+  CLOSE r;
+  SELECT OCTET_LENGTH(rec.Min_value) AS min_bytes,
+         OCTET_LENGTH(rec.Max_value) AS max_bytes,
+         OCTET_LENGTH(rec.Avg_value_or_avg_length) AS avg_bytes;
+END;
+$$
+DELIMITER ;$$
+DROP TABLE t1;

@@ -334,13 +334,12 @@ protected:
   List<Item>   fields, result_fields;
   field_info   **f_info, **f_end;
   ha_rows      rows;
-  uint	       output_str_length;
 
 public:
   uint max_tree_elements, max_treemem;
 
   analyse(select_result *res) :Procedure(res, PROC_NO_SORT), f_info(0),
-    rows(0), output_str_length(0) {}
+    rows(0) {}
 
   ~analyse()
   {

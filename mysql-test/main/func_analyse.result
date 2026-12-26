@@ -359,3 +359,47 @@ test.t.f	1	20030000000000	1	14	0	0	1430714285715.2144	5158513717681.4360	ENUM('1
 DROP TABLE t;
 SET sql_mode=DEFAULT;
 # End of 10.11 tests
+#
+# MDEV-39586 PROCEDURE ANALYSE truncates values in cursors
+#
+CREATE TABLE t1 (a MEDIUMTEXT);
+INSERT INTO t1 VALUES (REPEAT('a', 2048));
+SELECT * FROM t1 PROCEDURE ANALYSE();
+Field_name	Min_value	Max_value	Min_length	Max_length	Empties_or_zeros	Nulls	Avg_value_or_avg_length	Std	Optimal_fieldtype
+test.t1.a	<2048 bytes>	<2048 bytes>	2048	2048	0	0	2048.0000	NULL	ENUM('<2048 bytes>') NOT NULL
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (REPEAT(CHAR(39), 66000));
+BEGIN NOT ATOMIC
+DECLARE rec ROW(Field_name TEXT, Min_value MEDIUMTEXT, Max_value MEDIUMTEXT,
+Min_length INT, Max_length INT, Empties_or_zeros INT,
+Nulls INT, Avg_value_or_avg_length TEXT, Std TEXT,
+Optimal_fieldtype MEDIUMTEXT);
+DECLARE c CURSOR FOR SELECT * FROM t1 PROCEDURE ANALYSE(256, 70000);
+DECLARE n CURSOR FOR SELECT seq FROM seq_1000000_to_1006999
+PROCEDURE ANALYSE(30000, 0);
+DECLARE r CURSOR FOR SELECT ROUND(1e300, 0) PROCEDURE ANALYSE();
+OPEN c;
+FETCH c INTO rec;
+CLOSE c;
+SELECT OCTET_LENGTH(rec.Min_value) AS min_bytes,
+OCTET_LENGTH(rec.Max_value) AS max_bytes,
+OCTET_LENGTH(rec.Optimal_fieldtype) AS type_bytes;
+OPEN n;
+FETCH n INTO rec;
+CLOSE n;
+SELECT OCTET_LENGTH(rec.Optimal_fieldtype) AS numeric_type_bytes;
+OPEN r;
+FETCH r INTO rec;
+CLOSE r;
+SELECT OCTET_LENGTH(rec.Min_value) AS min_bytes,
+OCTET_LENGTH(rec.Max_value) AS max_bytes,
+OCTET_LENGTH(rec.Avg_value_or_avg_length) AS avg_bytes;
+END;
+$$
+min_bytes	max_bytes	type_bytes
+66000	66000	132017
+numeric_type_bytes
+70014
+min_bytes	max_bytes	avg_bytes
+301	301	301
+DROP TABLE t1;
