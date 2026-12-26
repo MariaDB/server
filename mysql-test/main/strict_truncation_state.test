@@ -1,0 +1,18 @@
+CREATE TABLE t_strict_state (n BIGINT, e ENUM('a','b'));
+SET sql_mode='';
+INSERT INTO t_strict_state VALUES ('12abc','a');
+SHOW WARNINGS;
+GET DIAGNOSTICS CONDITION 1 @state = RETURNED_SQLSTATE;
+SELECT @state;
+SET sql_mode='STRICT_ALL_TABLES';
+--error WARN_DATA_TRUNCATED
+INSERT INTO t_strict_state VALUES ('12abc','a');
+GET DIAGNOSTICS CONDITION 1 @state = RETURNED_SQLSTATE;
+SELECT @state;
+--error WARN_DATA_TRUNCATED
+INSERT INTO t_strict_state VALUES (1,'x');
+GET DIAGNOSTICS CONDITION 1 @state = RETURNED_SQLSTATE;
+SELECT @state;
+SELECT * FROM t_strict_state;
+DROP TABLE t_strict_state;
+SET sql_mode=DEFAULT;

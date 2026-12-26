@@ -1176,7 +1176,9 @@ Sql_condition* THD::raise_condition(const Sql_condition *cond)
 
   if ((level == Sql_condition::WARN_LEVEL_WARN) && really_abort_on_warning())
   {
-    /* FIXME: push_warning and strict SQL_MODE case. */
+    /* Data truncation promoted to an error belongs to the data exception class. */
+    if (sql_errno == WARN_DATA_TRUNCATED && strcmp(sqlstate, "01000") == 0)
+      sqlstate= "22000";
     level= Sql_condition::WARN_LEVEL_ERROR;
   }
 
