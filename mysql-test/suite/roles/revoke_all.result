@@ -181,3 +181,50 @@ Grants for r1
 GRANT USAGE ON *.* TO `r1`
 drop role r1, r2, r3, r4;
 drop user u1;
+#
+# MDEV-43960: REVOKE ALL PRIVILEGES, GRANT OPTION FROM role with purely
+# inherited DB/table/column privileges must succeed
+#
+create database db_mdev43960_ra;
+create table db_mdev43960_ra.t1 (a int, b int);
+create table db_mdev43960_ra.t2 (a int);
+create procedure db_mdev43960_ra.p1() select 1;
+create function db_mdev43960_ra.f1() returns int deterministic return 1;
+create role r_ra_parent, r_ra_child;
+grant select on db_mdev43960_ra.* to r_ra_parent;
+grant insert on db_mdev43960_ra.t1 to r_ra_parent;
+grant update(a) on db_mdev43960_ra.t2 to r_ra_parent;
+grant execute on procedure db_mdev43960_ra.p1 to r_ra_parent;
+grant execute on function db_mdev43960_ra.f1 to r_ra_parent;
+grant r_ra_parent to r_ra_child;
+revoke all privileges, grant option from r_ra_child;
+show grants for r_ra_child;
+Grants for r_ra_child
+GRANT USAGE ON *.* TO `r_ra_child`
+show grants for r_ra_parent;
+Grants for r_ra_parent
+GRANT EXECUTE ON FUNCTION `db_mdev43960_ra`.`f1` TO `r_ra_parent`
+GRANT EXECUTE ON PROCEDURE `db_mdev43960_ra`.`p1` TO `r_ra_parent`
+GRANT INSERT ON `db_mdev43960_ra`.`t1` TO `r_ra_parent`
+GRANT SELECT ON `db_mdev43960_ra`.* TO `r_ra_parent`
+GRANT UPDATE (`a`) ON `db_mdev43960_ra`.`t2` TO `r_ra_parent`
+GRANT USAGE ON *.* TO `r_ra_parent`
+create user u_mdev43960_ra@localhost;
+grant r_ra_child to u_mdev43960_ra@localhost;
+set default role r_ra_child for u_mdev43960_ra@localhost;
+connect  con_mdev43960_ra, localhost, u_mdev43960_ra,,;
+select * from db_mdev43960_ra.t1;
+ERROR 42000: SELECT command denied to user 'u_mdev43960_ra'@'localhost' for table `db_mdev43960_ra`.`t1`
+insert into db_mdev43960_ra.t1 values (1, 2);
+ERROR 42000: INSERT command denied to user 'u_mdev43960_ra'@'localhost' for table `db_mdev43960_ra`.`t1`
+update db_mdev43960_ra.t2 set a = 1;
+ERROR 42000: UPDATE command denied to user 'u_mdev43960_ra'@'localhost' for table `db_mdev43960_ra`.`t2`
+call db_mdev43960_ra.p1();
+ERROR 42000: execute command denied to user 'u_mdev43960_ra'@'localhost' for routine 'db_mdev43960_ra.p1'
+select db_mdev43960_ra.f1();
+ERROR 42000: execute command denied to user 'u_mdev43960_ra'@'localhost' for routine 'db_mdev43960_ra.f1'
+disconnect con_mdev43960_ra;
+connection default;
+drop user u_mdev43960_ra@localhost;
+drop role r_ra_parent, r_ra_child;
+drop database db_mdev43960_ra;
