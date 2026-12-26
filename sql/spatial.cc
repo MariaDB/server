@@ -1101,7 +1101,8 @@ bool Gis_point::get_data_as_wkt(String *txt, const char **end) const
 bool Gis_point::get_data_as_json(String *txt, uint max_dec_digits,
                                  const char **end) const
 {
-  if (txt->reserve(MAX_DIGITS_IN_DOUBLE * 2 + 4))
+  if (no_data(m_data, POINT_DATA_SIZE) ||
+      txt->reserve(MAX_DIGITS_IN_DOUBLE * 2 + 4))
     return 1;
   append_json_point(txt, max_dec_digits, m_data);
   *end= m_data+ POINT_DATA_SIZE;
