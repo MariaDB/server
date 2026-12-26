@@ -4061,7 +4061,7 @@ String *Item_func_weight_string::val_str(String *str)
 
   frm_length= cs->strnxfrm((char*) str->ptr(), tmp_length,
                            nweights ? nweights : (uint) tmp_length,
-                           res->ptr(), res->length(),
+                           res->is_empty() ? "" : res->ptr(), res->length(),
                            weigth_flags);
   DBUG_ASSERT(frm_length <= tmp_length);
 
