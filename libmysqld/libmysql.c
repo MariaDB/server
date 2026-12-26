@@ -219,7 +219,12 @@ void STDCALL mysql_server_end()
   /* If library called my_init(), free memory allocated by it */
   if (!org_my_init_done)
   {
+#ifdef EMBEDDED_LIBRARY
+    /* keep my_once_alloc() memory: the server may be started again */
+    my_end(MY_KEEP_ONCE_ALLOC);
+#else
     my_end(0);
+#endif
   }
 #ifdef NOT_NEEDED
   /*

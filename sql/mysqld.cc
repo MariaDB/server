@@ -9043,6 +9043,12 @@ static int get_options(int *argc_ptr, char ***argv_ptr)
     opt_specialflag|= SPECIAL_SHORT_LOG_FORMAT;
 
 #ifdef EMBEDDED_LIBRARY
+  /*
+    clean_up() sets thread_scheduler to 0 when the embedded server is ended:
+    restore it so that the embedded server can be started again in the same
+    process (mysql_library_end() followed by mysql_library_init()).
+  */
+  thread_scheduler= &thread_scheduler_struct;
   one_thread_scheduler(thread_scheduler, &connection_count);
   /*
     It looks like extra_connection_count should be passed here but
