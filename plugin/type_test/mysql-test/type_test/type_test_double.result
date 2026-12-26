@@ -681,7 +681,7 @@ SHOW CREATE TABLE t2;
 Table	Create Table
 t2	CREATE TABLE `t2` (
   `a` test_double DEFAULT NULL,
-  `CAST(a AS CHAR)` varchar(22) DEFAULT NULL,
+  `CAST(a AS CHAR)` varchar(34) DEFAULT NULL,
   `CAST(a AS DECIMAL)` decimal(10,0) DEFAULT NULL,
   `CAST(a AS DOUBLE)` double DEFAULT NULL,
   `CAST(a AS SIGNED)` bigint(20) DEFAULT NULL,

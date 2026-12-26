@@ -3294,11 +3294,73 @@ public:
 static Item_char_typecast_func_handler item_char_typecast_func_handler;
 
 
+static Item_field *real_field_item(Item *item)
+{
+  switch (item->type()) {
+  case Item::FIELD_ITEM:
+  case Item::DEFAULT_VALUE_ITEM:
+  case Item::INSERT_VALUE_ITEM:
+  case Item::TRIGGER_FIELD_ITEM:
+    return static_cast<Item_field *>(item);
+  default:
+    return NULL;
+  }
+}
+
+
+/*
+  Field_float and Field_double use my_gcvt() unless a scale was specified.
+  Keep the declared width as a lower bound for ZEROFILL.
+*/
+static uint32 real_field_string_length(Item_field *item)
+{
+  DBUG_ASSERT(dynamic_cast<const Field_real *>(item->field));
+  const Field_real *field= static_cast<const Field_real *>(item->field);
+  bool is_float= field->type_handler() == &type_handler_float;
+  uint32 length;
+  if (item->decimals >= FLOATING_POINT_DECIMALS)
+  {
+    // my_gcvt() limits FLOAT to FLT_DIG digits after up to 14 leading zeros.
+    length= is_float ? FLT_DIG + 2 + MAX_DECPT_FOR_F_FORMAT :
+                       MY_GCVT_MAX_FIELD_WIDTH;
+  }
+  else
+  {
+    /*
+      M counts digits, not the sign or decimal point. Allow a leading zero
+      for M=D, or a carry when the upper bound rounds to a power of ten.
+      Temporary fields without a range check can use the full integer part.
+    */
+    uint32 digits= item->max_length;
+    if (field->has_unbounded_range)
+      digits= item->type_handler()->Item_decimal_notation_int_digits(item) +
+              item->decimals;
+    else if (digits == item->decimals ||
+             digits > (uint32) (is_float ? FLT_DIG : DBL_DIG))
+      digits++;
+    length= digits + !item->unsigned_flag + (item->decimals != 0);
+  }
+  return MY_MAX(length, item->max_length);
+}
+
+
 void Item_char_typecast::fix_length_and_dec_numeric()
 {
   fix_length_and_dec_internal(from_cs= cast_cs->mbminlen == 1 ?
                                        cast_cs :
                                        &my_charset_latin1);
+  if (!has_explicit_length() && args[0]->result_type() == REAL_RESULT)
+  {
+    Item *arg= args[0]->real_item()->this_item()->real_item();
+    uint32 length;
+    if (Item_field *field_item= real_field_item(arg))
+      length= real_field_string_length(field_item);
+    else if (dynamic_cast<const Item_param *>(arg))
+      length= MY_GCVT_MAX_FIELD_WIDTH;
+    else
+      length= max_char_length_for_string(arg);
+    set_if_bigger(max_length, length * cast_cs->mbmaxlen);
+  }
   set_func_handler(&item_char_typecast_func_handler);
 }
 

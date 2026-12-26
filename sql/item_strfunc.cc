@@ -54,6 +54,7 @@ C_MODE_END
 #include "sql_show.h"                           // append_identifier
 #include <sql_repl.h>
 #include "sql_statistics.h"
+#include "strfunc.h"
 
 /* fmtlib include (https://fmt.dev/). */
 #define FMT_HEADER_ONLY 1
@@ -757,7 +758,7 @@ bool Item_func_concat::fix_length_and_dec(THD *thd)
     return TRUE;
 
   for (uint i=0 ; i < arg_count ; i++)
-    char_length+= args[i]->max_char_length();
+    char_length+= max_char_length_for_string(args[i]);
 
   fix_char_length_ulonglong(char_length);
   return FALSE;
@@ -1215,7 +1216,7 @@ bool Item_func_reverse::fix_length_and_dec(THD *thd)
   if (agg_arg_charsets_for_string_result(collation, args, 1))
     return TRUE;
   DBUG_ASSERT(collation.collation != NULL);
-  fix_char_length(args[0]->max_char_length());
+  fix_char_length(max_char_length_for_string(args[0]));
   return FALSE;
 }
 
@@ -3873,7 +3874,7 @@ String *Item_func_conv_charset::val_str(String *str)
 bool Item_func_conv_charset::fix_length_and_dec(THD *thd)
 {
   DBUG_ASSERT(collation.derivation == DERIVATION_IMPLICIT);
-  fix_char_length(args[0]->max_char_length());
+  fix_char_length(max_char_length_for_string(args[0]));
   return FALSE;
 }
 
