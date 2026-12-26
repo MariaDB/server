@@ -1,0 +1,15 @@
+--source include/have_debug.inc
+--source include/have_innodb.inc
+
+CREATE TABLE t1 (a INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1), (2), (3);
+
+SET SESSION debug_dbug="+d,fail_rnd_end";
+--error ER_GET_ERRNO
+UPDATE t1 SET a = a + 1 LIMIT 2;
+SET SESSION debug_dbug="-d,fail_rnd_end";
+
+# Verify the transaction rolled back and rows are still 1, 2, 3
+SELECT * FROM t1;
+
+DROP TABLE t1;

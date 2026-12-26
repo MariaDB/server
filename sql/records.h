@@ -30,7 +30,7 @@ class SORT_INFO;
 
 struct READ_RECORD;
 
-void end_read_record(READ_RECORD *info);
+int end_read_record(READ_RECORD *info);
 void free_cache(READ_RECORD *info);
 
 /**
