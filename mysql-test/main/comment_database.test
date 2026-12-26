@@ -137,4 +137,52 @@ set names default;
 
 set session sql_mode=default;
 
+--echo #
+--echo # MDEV-42101 FLUSH TABLES truncates a schema comment at an embedded
+--echo # newline
+--echo #
+
+SET NAMES utf8mb3;
+CREATE DATABASE db1 COMMENT 'alpha\nbeta';
+CREATE DATABASE db2 COMMENT 'trailing spaces and newline  \n';
+CREATE DATABASE db3 COMMENT 'voilà';
+CREATE DATABASE db4 CHARACTER SET utf8mb4
+COMMENT 'x\ndefault-collation=latin1_bin';
+CREATE DATABASE db5 COMMENT 'old comment';
+ALTER DATABASE db5 COMMENT 'a\0b';
+CREATE DATABASE db6 CHARACTER SET latin1 COMMENT '';
+SET NAMES default;
+
+--echo # Comments from the cache
+SELECT schema_name, HEX(schema_comment) FROM information_schema.schemata
+WHERE schema_name LIKE 'db_' ORDER BY schema_name;
+
+--echo # Comments from db.opt must be the same
+FLUSH TABLES;
+SELECT schema_name, HEX(schema_comment) FROM information_schema.schemata
+WHERE schema_name LIKE 'db_' ORDER BY schema_name;
+
+--echo # A comment must not change the database collation
+SELECT default_collation_name FROM information_schema.schemata
+WHERE schema_name='db4';
+
+--echo # An empty comment is not shown, from db.opt or from the cache
+FLUSH TABLES;
+SHOW CREATE DATABASE db6;
+SHOW CREATE DATABASE db6;
+
+--echo # ALTER DATABASE without COMMENT must keep the whole comment
+FLUSH TABLES;
+ALTER DATABASE db1 CHARACTER SET latin1;
+--source include/restart_mysqld.inc
+SELECT HEX(schema_comment) FROM information_schema.schemata
+WHERE schema_name='db1';
+
+DROP DATABASE db1;
+DROP DATABASE db2;
+DROP DATABASE db3;
+DROP DATABASE db4;
+DROP DATABASE db5;
+DROP DATABASE db6;
+
 --echo # End of 10.11 tests

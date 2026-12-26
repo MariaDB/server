@@ -150,4 +150,66 @@ char_length(table_comment)	octet_length(table_comment)
 drop table test.t1;
 set names default;
 set session sql_mode=default;
+#
+# MDEV-42101 FLUSH TABLES truncates a schema comment at an embedded
+# newline
+#
+SET NAMES utf8mb3;
+CREATE DATABASE db1 COMMENT 'alpha\nbeta';
+CREATE DATABASE db2 COMMENT 'trailing spaces and newline  \n';
+CREATE DATABASE db3 COMMENT 'voilà';
+CREATE DATABASE db4 CHARACTER SET utf8mb4
+COMMENT 'x\ndefault-collation=latin1_bin';
+CREATE DATABASE db5 COMMENT 'old comment';
+ALTER DATABASE db5 COMMENT 'a\0b';
+CREATE DATABASE db6 CHARACTER SET latin1 COMMENT '';
+SET NAMES default;
+# Comments from the cache
+SELECT schema_name, HEX(schema_comment) FROM information_schema.schemata
+WHERE schema_name LIKE 'db_' ORDER BY schema_name;
+schema_name	HEX(schema_comment)
+db1	616C7068610A62657461
+db2	747261696C696E672073706163657320616E64206E65776C696E6520200A
+db3	766F696CC3A0
+db4	780A64656661756C742D636F6C6C6174696F6E3D6C6174696E315F62696E
+db5	610062
+db6	
+# Comments from db.opt must be the same
+FLUSH TABLES;
+SELECT schema_name, HEX(schema_comment) FROM information_schema.schemata
+WHERE schema_name LIKE 'db_' ORDER BY schema_name;
+schema_name	HEX(schema_comment)
+db1	616C7068610A62657461
+db2	747261696C696E672073706163657320616E64206E65776C696E6520200A
+db3	766F696CC3A0
+db4	780A64656661756C742D636F6C6C6174696F6E3D6C6174696E315F62696E
+db5	610062
+db6	
+# A comment must not change the database collation
+SELECT default_collation_name FROM information_schema.schemata
+WHERE schema_name='db4';
+default_collation_name
+utf8mb4_general_ci
+# An empty comment is not shown, from db.opt or from the cache
+FLUSH TABLES;
+SHOW CREATE DATABASE db6;
+Database	Create Database
+db6	CREATE DATABASE `db6` /*!40100 DEFAULT CHARACTER SET latin1 COLLATE latin1_swedish_ci */
+SHOW CREATE DATABASE db6;
+Database	Create Database
+db6	CREATE DATABASE `db6` /*!40100 DEFAULT CHARACTER SET latin1 COLLATE latin1_swedish_ci */
+# ALTER DATABASE without COMMENT must keep the whole comment
+FLUSH TABLES;
+ALTER DATABASE db1 CHARACTER SET latin1;
+# restart
+SELECT HEX(schema_comment) FROM information_schema.schemata
+WHERE schema_name='db1';
+HEX(schema_comment)
+616C7068610A62657461
+DROP DATABASE db1;
+DROP DATABASE db2;
+DROP DATABASE db3;
+DROP DATABASE db4;
+DROP DATABASE db5;
+DROP DATABASE db6;
 # End of 10.11 tests

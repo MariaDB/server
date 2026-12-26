@@ -429,8 +429,8 @@ static my_bool put_dbopt(const char *dbname, Schema_specification_st *create)
   if (create->schema_comment)
   {
     DBUG_ASSERT(create->schema_comment->length <= DATABASE_COMMENT_MAXLEN);
-    strmake(opt->comment.str, create->schema_comment->str,
-            create->schema_comment->length);
+    memcpy(opt->comment.str, create->schema_comment->str,
+           create->schema_comment->length);
     opt->comment.length= create->schema_comment->length;
   }
 
@@ -525,8 +525,8 @@ static bool write_db_opt(THD *thd, const char *path,
     {
       DBUG_ASSERT(create->schema_comment->length <= DATABASE_COMMENT_MAXLEN);
       char *pos= strmov(buf+length, "comment=");
-      pos= strmake(pos, create->schema_comment->str,
-                   create->schema_comment->length);
+      memcpy(pos, create->schema_comment->str, create->schema_comment->length);
+      pos+= create->schema_comment->length;
       *pos++= '\n';
       length= (ulong) (pos - buf);
     }
@@ -599,12 +599,43 @@ int load_db_opt(THD *thd, const char *path, Schema_specification_st *create)
 
   while ((int) (nbytes= my_b_gets(&cache, (char*) buf, sizeof(buf))) > 0)
   {
+    if (!strncmp(buf, STRING_WITH_LEN("comment=")))
+    {
+      /*
+        The comment is the last option and is stored as is. It can contain
+        newlines, so read it up to the end of the file.
+      */
+      size_t len;
+      while ((len= my_b_gets(&cache, buf + nbytes, sizeof(buf) - nbytes)))
+        nbytes+= len;
+
+      const size_t key_len= sizeof("comment=") - 1;
+      const LEX_CSTRING raw_comment= {buf + key_len, nbytes - key_len - 1};
+      const size_t byte_len= MY_MIN(raw_comment.length,
+                                    (size_t) DATABASE_COMMENT_MAXLEN);
+      const size_t comment_len=
+        Well_formed_prefix(system_charset_info, raw_comment.str,
+                           byte_len).length();
+      if (comment_len < raw_comment.length)
+      {
+        push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                            ER_TOO_LONG_DATABASE_COMMENT,
+                            "Comment in database options file '%-.256s' "
+                            "is too long (max = %u), truncated",
+                            path, (uint) DATABASE_COMMENT_MAXLEN);
+      }
+      /* An empty comment means no comment, same as in get_dbopt() */
+      if (comment_len)
+        create->schema_comment= thd->make_clex_string(raw_comment.str,
+                                                      comment_len);
+      break;
+    }
+
     char *pos= buf+nbytes-1;
     /* Remove end space and control characters */
     while (pos > buf && !my_isgraph(&my_charset_latin1, pos[-1]))
       pos--;
     *pos=0;
-    char const *line_end= pos;
     if ((pos= strchr(buf, '=')))
     {
       if (!strncmp(buf,"default-character-set", (pos-buf)))
@@ -634,26 +665,6 @@ int load_db_opt(THD *thd, const char *path, Schema_specification_st *create)
           sql_print_error(ER_THD(thd, ER_UNKNOWN_COLLATION),pos+1);
           create->default_table_charset= default_charset_info;
         }
-      }
-      else if (!strncmp(buf, "comment", (pos-buf)))
-      {
-        const LEX_CSTRING raw_comment= {pos + 1,
-                                        (size_t) (line_end - (pos + 1))};
-        const size_t byte_len= MY_MIN(raw_comment.length,
-                                      (size_t) DATABASE_COMMENT_MAXLEN);
-        const size_t comment_len=
-          Well_formed_prefix(system_charset_info, raw_comment.str,
-                             byte_len).length();
-        if (comment_len < raw_comment.length)
-        {
-          push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
-                              ER_TOO_LONG_DATABASE_COMMENT,
-                              "Comment in database options file '%-.256s' "
-                              "is too long (max = %u), truncated",
-                              path, (uint) DATABASE_COMMENT_MAXLEN);
-        }
-        create->schema_comment= thd->make_clex_string(raw_comment.str,
-                                                       comment_len);
       }
     }
   }
