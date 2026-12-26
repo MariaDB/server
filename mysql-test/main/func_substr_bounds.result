@@ -1,0 +1,15 @@
+#
+# MDEV-41438 MDEV-43791 SUBSTR position boundaries
+#
+SELECT HEX(SUBSTR('a', -2147483648)) AS negative_boundary,
+       HEX(SUBSTR('a', 2147483648)) AS positive_boundary,
+       HEX(SUBSTR('abc', -2)) AS negative_position,
+       HEX(SUBSTR('abc', 2)) AS positive_position,
+       HEX(SUBSTR('abc', 0)) AS zero_position;
+negative_boundary	positive_boundary	negative_position	positive_position	zero_position
+		6263	6263	
+SELECT HEX(SUBSTR('abc', -9223372036854775808)) AS signed_minimum,
+       HEX(SUBSTR('abc', 18446744073709551615)) AS unsigned_maximum,
+       SUBSTR('abc', NULL) IS NULL AS null_position;
+signed_minimum	unsigned_maximum	null_position
+		1
