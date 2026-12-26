@@ -1,0 +1,12 @@
+# MDEV-5209: --tab with --no-create-info writes SQL only for triggers
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1);
+CREATE TABLE t2 (a INT);
+CREATE TRIGGER tr2 BEFORE INSERT ON t2 FOR EACH ROW SET NEW.a = NEW.a + 1;
+1
+DROP TRIGGER tr2;
+INSERT INTO t2 VALUES (2);
+SELECT a FROM t2;
+a
+3
+DROP TABLE t1, t2;

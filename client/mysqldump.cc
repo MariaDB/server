@@ -3881,8 +3881,9 @@ static int dump_triggers_for_table(char *table_name, char *db_name)
   char       query_buff[QUERY_LENGTH];
   uint       old_opt_compatible_mode= opt_compatible_mode;
   MYSQL_RES  *show_triggers_rs= NULL;
+  bool       has_triggers;
   MYSQL_ROW  row;
-  FILE      *sql_file= md_result_file;
+  FILE      *sql_file= path ? NULL : md_result_file;
 
   char       db_cl_name[MY_CS_COLLATION_NAME_SIZE];
   int        ret= TRUE;
@@ -3891,10 +3892,6 @@ static int dump_triggers_for_table(char *table_name, char *db_name)
 
   DBUG_ENTER("dump_triggers_for_table");
   DBUG_PRINT("enter", ("db: %s, table_name: %s", db_name, table_name));
-
-  if (path &&
-      !(sql_file= open_sql_file_for_table(table_name, O_WRONLY | O_APPEND)))
-    DBUG_RETURN(1);
 
   /* Do not use ANSI_QUOTES on triggers in dump */
   opt_compatible_mode&= ~MASK_ANSI_QUOTES;
@@ -3924,7 +3921,13 @@ static int dump_triggers_for_table(char *table_name, char *db_name)
 
   /* Dump triggers. */
 
-  if (! mysql_num_rows(show_triggers_rs))
+  has_triggers= mysql_num_rows(show_triggers_rs) != 0;
+  // Only a data-only dump can omit the .sql file when there are no triggers.
+  if (path && (!opt_no_create_info || has_triggers) &&
+      !(sql_file= open_sql_file_for_table(table_name, O_WRONLY | O_APPEND)))
+    goto restore;
+
+  if (!has_triggers)
     goto skip;
 
   if (opt_xml)
@@ -3964,19 +3967,15 @@ static int dump_triggers_for_table(char *table_name, char *db_name)
   }
 
 skip:
-  if (switch_character_set_results(mysql, default_charset))
-    goto done;
-
-  /*
-    make sure to set back opt_compatible mode to
-    original value
-  */
-  opt_compatible_mode=old_opt_compatible_mode;
-
   ret= FALSE;
 
+restore:
+  if (switch_character_set_results(mysql, default_charset))
+    ret= TRUE;
+  opt_compatible_mode= old_opt_compatible_mode;
+
 done:
-  if (path)
+  if (path && sql_file)
     my_fclose(sql_file, MYF(0));
   mysql_free_result(show_triggers_rs);
   DBUG_RETURN(ret);
