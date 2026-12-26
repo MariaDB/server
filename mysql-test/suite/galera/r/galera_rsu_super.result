@@ -1,0 +1,79 @@
+connection node_2;
+connection node_1;
+connection node_1;
+CREATE USER unpriv@localhost;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+GRANT ALL ON test.* TO unpriv@localhost;
+#
+# An unprivileged user can not switch its session to RSU, in any
+# spelling.
+#
+connect  unpriv, 127.0.0.1, unpriv, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_OSU_method= RSU;
+ERROR 42000: Access denied; you need (at least one of) the SUPER privilege(s) for this operation
+SET wsrep_OSU_method= RSU;
+ERROR 42000: Access denied; you need (at least one of) the SUPER privilege(s) for this operation
+SET @@session.wsrep_OSU_method= 1;
+ERROR 42000: Access denied; you need (at least one of) the SUPER privilege(s) for this operation
+SET STATEMENT wsrep_OSU_method= RSU FOR ALTER TABLE t1 ADD COLUMN b INT;
+ERROR 42000: Access denied; you need (at least one of) the SUPER privilege(s) for this operation
+SELECT @@session.wsrep_OSU_method;
+@@session.wsrep_OSU_method
+TOI
+#
+# Nor can it change the global value.
+#
+SET GLOBAL wsrep_OSU_method= RSU;
+ERROR 42000: Access denied; you need (at least one of) the SUPER privilege(s) for this operation
+#
+# TOI and DEFAULT stay available, and the ALTER is replicated.
+#
+SET SESSION wsrep_OSU_method= TOI;
+SET SESSION wsrep_OSU_method= DEFAULT;
+ALTER TABLE t1 ADD COLUMN c INT;
+SELECT @@session.wsrep_OSU_method;
+@@session.wsrep_OSU_method
+TOI
+connection node_2;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` int(11) NOT NULL,
+  `c` int(11) DEFAULT NULL,
+  PRIMARY KEY (`a`)
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+#
+# A SUPER user can still use RSU.
+#
+connection node_1;
+SET SESSION wsrep_OSU_method= RSU;
+SELECT @@session.wsrep_OSU_method;
+@@session.wsrep_OSU_method
+RSU
+ALTER TABLE t1 ADD COLUMN d INT;
+SET SESSION wsrep_OSU_method= TOI;
+connection node_2;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` int(11) NOT NULL,
+  `c` int(11) DEFAULT NULL,
+  PRIMARY KEY (`a`)
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+#
+# DEFAULT in an unprivileged session follows the global value that a
+# SUPER user has set.
+#
+connection node_1;
+SET GLOBAL wsrep_OSU_method= RSU;
+connect  unpriv2, 127.0.0.1, unpriv, , test, $NODE_MYPORT_1;
+SELECT @@session.wsrep_OSU_method;
+@@session.wsrep_OSU_method
+RSU
+connection node_1;
+SET GLOBAL wsrep_OSU_method= TOI;
+connection node_1;
+disconnect unpriv;
+disconnect unpriv2;
+DROP USER unpriv@localhost;
+DROP TABLE t1;

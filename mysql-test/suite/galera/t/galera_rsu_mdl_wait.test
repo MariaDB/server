@@ -1,0 +1,108 @@
+#
+# MDEV-43216: an RSU statement drains local clients from the table, and
+# waits for their metadata locks, before it desyncs and pauses the node.
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+--connection node_1
+call mtr.add_suppression("WSREP: ALTER TABLE isolation failure");
+--connection node_1
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE victim (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1);
+
+--echo #
+--echo # A transaction holds a metadata lock on t1.
+--echo #
+--connect (holder, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+BEGIN;
+SELECT COUNT(*) FROM t1;
+
+--echo #
+--echo # An RSU ALTER of t1 has to wait for it.
+--echo #
+--connect (rsu, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_OSU_method= RSU;
+--send ALTER TABLE t1 ADD COLUMN c INT
+
+# Observers on node_1 must not use wsrep_sync_wait: a causal wait would
+# itself block on a paused node and hide where the block happens.
+--connection node_1
+SET SESSION wsrep_sync_wait= 0;
+--let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE STATE = 'Waiting for table metadata lock' AND INFO LIKE 'ALTER TABLE t1 ADD COLUMN%'
+--source include/wait_condition.inc
+
+--echo #
+--echo # node_1 has not been desynced or paused.
+--echo #
+SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_state_comment';
+
+--echo #
+--echo # New statements on t1 queue behind the ALTER.
+--echo #
+--connect (late, 127.0.0.1, root, , test, $NODE_MYPORT_1)
+SET SESSION wsrep_sync_wait= 0;
+--send SELECT COUNT(*) FROM t1
+
+--connection node_1
+--let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE STATE = 'Waiting for table metadata lock' AND INFO = 'SELECT COUNT(*) FROM t1'
+--source include/wait_condition.inc
+
+--echo #
+--echo # node_1 keeps applying what node_2 commits, and commits local writes
+--echo # to other tables.
+--echo #
+--connection node_2
+INSERT INTO victim VALUES (100);
+
+--connection node_1
+--let $wait_condition= SELECT COUNT(*) = 1 FROM victim
+--source include/wait_condition.inc
+INSERT INTO victim VALUES (200);
+SELECT COUNT(*) FROM victim;
+
+--echo #
+--echo # The holder ends its transaction. The ALTER and the queued SELECT
+--echo # complete.
+--echo #
+--connection holder
+COMMIT;
+--connection rsu
+--reap
+--connection late
+--reap
+
+--connection node_1
+--let $wait_condition= SELECT VARIABLE_VALUE = 'Synced' FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_state_comment'
+--source include/wait_condition.inc
+SELECT COUNT(*) = 2 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't1';
+
+--echo #
+--echo # The RSU ALTER was not replicated.
+--echo #
+--connection node_2
+SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't1';
+
+--echo #
+--echo # With lock_wait_timeout exceeded the ALTER fails, and the node was
+--echo # never paused.
+--echo #
+--connection holder
+BEGIN;
+SELECT COUNT(*) FROM t1;
+--connection rsu
+SET SESSION lock_wait_timeout= 1;
+--error ER_LOCK_WAIT_TIMEOUT
+ALTER TABLE t1 ADD COLUMN d INT;
+--connection node_1
+SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_state_comment';
+--connection holder
+COMMIT;
+
+--connection node_1
+--disconnect holder
+--disconnect rsu
+--disconnect late
+DROP TABLE t1, victim;
