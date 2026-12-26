@@ -25,4 +25,51 @@ CREATE USER nosuchuser IDENTIFIED WITH named_pipe;
 connect(pipe_con,localhost,nosuchuser,,,,,PIPE);
 --enable_query_log
 DROP USER nosuchuser;
+--echo #
+--echo # MDEV-42584 authentication string
+--echo #
+
+call mtr.add_suppression("named_pipe: ");
+
+--echo # Full name of the user, as DOMAIN\user
+--replace_result $USERDOMAIN DOMAIN $USERNAME USERNAME
+eval CREATE USER usr1 IDENTIFIED VIA named_pipe USING '$USERDOMAIN\\\\$USERNAME';
+connect(pipe_con,localhost,usr1,,,,,PIPE);
+SELECT USER(),CURRENT_USER();
+disconnect pipe_con;
+connection default;
+DROP USER usr1;
+
+--echo # User name without the domain
+--replace_result $USERNAME USERNAME
+eval CREATE USER usr1 IDENTIFIED VIA named_pipe USING '$USERNAME';
+connect(pipe_con,localhost,usr1,,,,,PIPE);
+SELECT USER(),CURRENT_USER();
+disconnect pipe_con;
+connection default;
+DROP USER usr1;
+
+--echo # A group never matches the connecting user
+CREATE USER usr1 IDENTIFIED VIA named_pipe USING 'BUILTIN\\Administrators';
+--disable_query_log
+--error ER_ACCESS_DENIED_NO_PASSWORD_ERROR
+connect(pipe_con,localhost,usr1,,,,,PIPE);
+--enable_query_log
+DROP USER usr1;
+
+--echo # No such account
+CREATE USER usr1 IDENTIFIED VIA named_pipe USING 'NOT_THIS_MACHINE\\nosuchuser';
+--disable_query_log
+--error ER_ACCESS_DENIED_NO_PASSWORD_ERROR
+connect(pipe_con,localhost,usr1,,,,,PIPE);
+--enable_query_log
+DROP USER usr1;
+
+--echo # The failed lookup is in the error log
+let SEARCH_FILE= $MYSQLTEST_VARDIR/log/mysqld.1.err;
+let SEARCH_PATTERN= named_pipe: LookupAccountName\('NOT_THIS_MACHINE\\\\nosuchuser'\) failed, error 1332;
+source include/search_pattern_in_file.inc;
+
 UNINSTALL SONAME 'auth_named_pipe';
+
+--echo # End of 10.11 tests

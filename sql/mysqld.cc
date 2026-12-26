@@ -450,6 +450,7 @@ void clear_opt_noacl()
 my_bool opt_skip_slave_start = 0; ///< If set, slave is not autostarted
 my_bool opt_reckless_slave = 0;
 READ_ONLY_SYSVAR my_bool opt_enable_named_pipe= 0;
+READ_ONLY_SYSVAR my_bool opt_named_pipe_remote_access= 0;
 my_bool opt_local_infile, opt_slave_compressed_protocol;
 my_bool opt_safe_user_create = 0;
 my_bool opt_show_slave_auth_info;

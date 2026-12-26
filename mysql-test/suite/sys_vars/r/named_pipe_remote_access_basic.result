@@ -1,0 +1,21 @@
+select @@global.named_pipe_remote_access;
+@@global.named_pipe_remote_access
+0
+select @@session.named_pipe_remote_access;
+ERROR HY000: Variable 'named_pipe_remote_access' is a GLOBAL variable
+show global variables like 'named_pipe_remote_access';
+Variable_name	Value
+named_pipe_remote_access	OFF
+show session variables like 'named_pipe_remote_access';
+Variable_name	Value
+named_pipe_remote_access	OFF
+select * from information_schema.global_variables where variable_name='named_pipe_remote_access';
+VARIABLE_NAME	VARIABLE_VALUE
+NAMED_PIPE_REMOTE_ACCESS	OFF
+select * from information_schema.session_variables where variable_name='named_pipe_remote_access';
+VARIABLE_NAME	VARIABLE_VALUE
+NAMED_PIPE_REMOTE_ACCESS	OFF
+set global named_pipe_remote_access=1;
+ERROR HY000: Variable 'named_pipe_remote_access' is a read only variable
+set session named_pipe_remote_access=1;
+ERROR HY000: Variable 'named_pipe_remote_access' is a read only variable

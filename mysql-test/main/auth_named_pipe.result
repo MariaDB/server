@@ -10,4 +10,37 @@ DROP USER 'USERNAME';
 CREATE USER nosuchuser IDENTIFIED WITH named_pipe;
 ERROR 28000: Access denied for user 'nosuchuser'@'localhost'
 DROP USER nosuchuser;
+#
+# MDEV-42584 authentication string
+#
+call mtr.add_suppression("named_pipe: ");
+# Full name of the user, as DOMAIN\user
+CREATE USER usr1 IDENTIFIED VIA named_pipe USING 'DOMAIN\\USERNAME';
+connect pipe_con,localhost,usr1,,,,,PIPE;
+SELECT USER(),CURRENT_USER();
+USER()	CURRENT_USER()
+usr1@localhost	usr1@%
+disconnect pipe_con;
+connection default;
+DROP USER usr1;
+# User name without the domain
+CREATE USER usr1 IDENTIFIED VIA named_pipe USING 'USERNAME';
+connect pipe_con,localhost,usr1,,,,,PIPE;
+SELECT USER(),CURRENT_USER();
+USER()	CURRENT_USER()
+usr1@localhost	usr1@%
+disconnect pipe_con;
+connection default;
+DROP USER usr1;
+# A group never matches the connecting user
+CREATE USER usr1 IDENTIFIED VIA named_pipe USING 'BUILTIN\\Administrators';
+ERROR 28000: Access denied for user 'usr1'@'localhost'
+DROP USER usr1;
+# No such account
+CREATE USER usr1 IDENTIFIED VIA named_pipe USING 'NOT_THIS_MACHINE\\nosuchuser';
+ERROR 28000: Access denied for user 'usr1'@'localhost'
+DROP USER usr1;
+# The failed lookup is in the error log
+FOUND 1 /named_pipe: LookupAccountName\('NOT_THIS_MACHINE\\nosuchuser'\) failed, error 1332/ in mysqld.1.err
 UNINSTALL SONAME 'auth_named_pipe';
+# End of 10.11 tests
