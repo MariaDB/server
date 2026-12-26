@@ -11,6 +11,15 @@
 # On 10.4 the local root was additionally given an empty password,
 # to avoid using unix_socket.
 
+# Older dumps have genuinely narrower privilege tables than this server
+# expects, and dropping Delete_history_priv further below also shrinks
+# mysql.db by one column - FLUSH PRIVILEGES during the upgrade will
+# correctly log both message shapes for each, which
+# Table_check_intact/System_tables_out_of_date are designed to catch,
+# not something gone wrong.
+call mtr.add_suppression("is wrong. Expected");
+call mtr.add_suppression("Incorrect definition of table");
+
 # Backup the existing mysql schema, to restore it later
 --exec $MYSQL_DUMP mysql > $MYSQL_TMP_DIR/mysql_database_backup
 
