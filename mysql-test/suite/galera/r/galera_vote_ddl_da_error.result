@@ -1,0 +1,45 @@
+connection node_2;
+connection node_1;
+connection node_1;
+SET GLOBAL wsrep_debug = 1;
+SET SESSION sql_mode = '';
+CREATE TABLE t_mec (c VARCHAR(16)) ENGINE=InnoDB;
+INSERT INTO t_mec VALUES ('bad1'), ('0');
+CREATE TABLE t_mec2 (c VARCHAR(16)) ENGINE=InnoDB;
+INSERT INTO t_mec2 VALUES ('bad1'), ('bad2');
+CREATE TABLE t_zero (c VARCHAR(16)) ENGINE=InnoDB;
+INSERT INTO t_zero VALUES ('0'), ('0');
+CREATE TABLE t_oob (c VARCHAR(16)) ENGINE=InnoDB;
+connection node_2;
+connection node_1;
+SET SESSION max_error_count = 1;
+ALTER TABLE t_mec MODIFY c INT NOT NULL, ADD UNIQUE (c);
+ERROR 23000: Duplicate entry '0' for key 'c'
+FOUND 1 /Error buffer \(DA\).*, 37 bytes: ' Error_code: 1292; Error_code: 1062;'/ in mysqld.1.err
+SET SESSION max_error_count = 64;
+ALTER TABLE t_mec2 MODIFY c INT NOT NULL, ADD UNIQUE (c);
+ERROR 23000: Duplicate entry '0' for key 'c'
+FOUND 1 /Error buffer \(DA\).*, 55 bytes: ' Error_code: 1292; Error_code: 1292; Error_code: 1062;'/ in mysqld.1.err
+SET SESSION max_error_count = 0;
+ALTER TABLE t_zero MODIFY c INT NOT NULL, ADD UNIQUE (c);
+ERROR 23000: Duplicate entry '0' for key 'c'
+FOUND 1 /Error buffer \(DA\).*, 19 bytes: ' Error_code: 1062;'/ in mysqld.1.err
+SET SESSION max_error_count = 500;
+ALTER TABLE t_oob MODIFY c INT NOT NULL, ADD UNIQUE (c);
+ERROR 23000: Duplicate entry '1' for key 'c'
+FOUND 1 /Error buffer \(DA\).*, 2048 bytes:/ in mysqld.1.err
+SELECT VARIABLE_VALUE AS cluster_size FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+cluster_size
+2
+connection node_2;
+SELECT VARIABLE_VALUE AS cluster_size FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+cluster_size
+2
+connection node_1;
+DROP TABLE t_mec, t_mec2, t_zero, t_oob;
+SET GLOBAL wsrep_debug = DEFAULT;
+SET SESSION sql_mode = DEFAULT;
+SET SESSION max_error_count = DEFAULT;
+CALL mtr.add_suppression("Slave SQL: Error 'Duplicate entry");
+connection node_2;
+CALL mtr.add_suppression("Slave SQL: Error 'Duplicate entry");
