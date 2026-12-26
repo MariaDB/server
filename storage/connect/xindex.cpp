@@ -350,7 +350,7 @@ bool XINDEX::Make(PGLOBAL g, PIXDEF sxp)
     htrc("XINDEX Make: n=%d\n", n);
 
   // File position must be stored
-  Record.Size = n * sizeof(int);
+  Record.Size = MulSize(n, sizeof(int));
 
   if (!PlgDBalloc(g, NULL, Record)) {
     snprintf(g->Message, sizeof(g->Message), MSG(MEM_ALLOC_ERR), "index", n);
@@ -518,7 +518,7 @@ bool XINDEX::Make(PGLOBAL g, PIXDEF sxp)
   /* Record the Index size and eventually resize memory allocation.    */
   /*********************************************************************/
   if ((Num_K = nkey) < n) {
-    PlgDBrealloc(g, NULL, Record, Num_K * sizeof(int));
+    PlgDBrealloc(g, NULL, Record, MulSize(Num_K, sizeof(int)));
 
     for (kcp = To_KeyCol; kcp; kcp = kcp->Next)
       kcp->ReAlloc(g, Num_K);
@@ -533,14 +533,14 @@ bool XINDEX::Make(PGLOBAL g, PIXDEF sxp)
   /*  For all indexes, an offset array is made so we can check the     */
   /*  uniqueness of unique indexes.                                    */
   /*********************************************************************/
-  Index.Size = Num_K * sizeof(int);
+  Index.Size = MulSize(Num_K, sizeof(int));
 
   if (!PlgDBalloc(g, NULL, Index)) {
     snprintf(g->Message, sizeof(g->Message), MSG(MEM_ALLOC_ERR), "index", Num_K);
     goto err;    // Error
     } // endif alloc
 
-  Offset.Size = (Num_K + 1) * sizeof(int);
+  Offset.Size = MulSize((longlong)Num_K + 1, sizeof(int));
 
   if (!PlgDBalloc(g, NULL, Offset)) {
     snprintf(g->Message, sizeof(g->Message), MSG(MEM_ALLOC_ERR), "offset", Num_K + 1);
@@ -578,7 +578,7 @@ bool XINDEX::Make(PGLOBAL g, PIXDEF sxp)
 
   if (Ndif < Num_K) {
     // Resize the offset array
-    PlgDBrealloc(g, NULL, Offset, (Ndif + 1) * sizeof(int));
+    PlgDBrealloc(g, NULL, Offset, MulSize((longlong)Ndif + 1, sizeof(int)));
 
     // Initial value of MaxSame
     MaxSame = Pof[1] - Pof[0];
@@ -675,7 +675,7 @@ bool XINDEX::Make(PGLOBAL g, PIXDEF sxp)
   /*********************************************************************/
   if (Nk == 1 && ndf >= 65536) {
     // Implement a two-tier find algorithm
-    for (Sblk = 256; (Sblk * Sblk * 4) < ndf; Sblk *= 2) ;
+    for (Sblk = 256; ((longlong)Sblk * Sblk * 4) < ndf; Sblk *= 2) ;
 
     Nblk = (ndf -1) / Sblk + 1;
 
@@ -1042,7 +1042,7 @@ bool XINDEX::Init(PGLOBAL g)
     Ndif = nv[2];
 
     // Allocate the storage that will contain the offset array
-    Offset.Size = Ndif * sizeof(int);
+    Offset.Size = MulSize(Ndif, sizeof(int));
 
     if (!PlgDBalloc(g, NULL, Offset)) {
       snprintf(g->Message, sizeof(g->Message), MSG(MEM_ALLOC_ERR), "offset", Ndif);
@@ -1075,7 +1075,7 @@ bool XINDEX::Init(PGLOBAL g)
     /*******************************************************************/
     /*  Allocate the storage that will contain the file positions.     */
     /*******************************************************************/
-    Record.Size = Num_K * sizeof(int);
+    Record.Size = MulSize(Num_K, sizeof(int));
 
     if (!PlgDBalloc(g, NULL, Record)) {
       snprintf(g->Message, sizeof(g->Message), MSG(MEM_ALLOC_ERR), "index", Num_K);
@@ -1289,7 +1289,7 @@ bool XINDEX::MapInit(PGLOBAL g)
   if (nv[2]) {
     // Set the offset array memory block
     Offset.Memp = mbase;
-    Offset.Size = nv[2] * sizeof(int);
+    Offset.Size = MulSize(nv[2], sizeof(int));
     Offset.Sub = true;
     Mul = true;
     Ndif = nv[2] - 1;
@@ -1316,7 +1316,7 @@ bool XINDEX::MapInit(PGLOBAL g)
     /*******************************************************************/
     /*  Point to the storage that contains the file positions.         */
     /*******************************************************************/
-    Record.Size = Num_K * sizeof(int);
+    Record.Size = MulSize(Num_K, sizeof(int));
     Record.Memp = mbase;
     Record.Sub = true;
     mbase += Record.Size;
@@ -2689,7 +2689,7 @@ bool XHUGE::Read(PGLOBAL g, void *buf, int n, int size)
 
 #if defined(_WIN32)
   bool    brc;
-  DWORD   nbr, count = (DWORD)(n * size);
+  DWORD   nbr, count = (DWORD)n * (DWORD)size;
 
   brc = ReadFile(Hfile, buf, count, &nbr, NULL);
 
@@ -2709,12 +2709,14 @@ bool XHUGE::Read(PGLOBAL g, void *buf, int n, int size)
     rc = true;
   } // endif brc
 #else    // UNIX
-  ssize_t count = (ssize_t)(n * size);
+  size_t  count = MulSize(n, size);
 
   if (trace(1))
-    htrc("Hfile=%d n=%d size=%d count=%d\n", Hfile, n, size, count);
+    htrc("Hfile=%d n=%d size=%d count=%zu\n", Hfile, n, size, count);
 
-  if (read(Hfile, buf, count) != count) {
+  ssize_t nbr = read(Hfile, buf, count);
+
+  if (nbr < 0 || (size_t)nbr != count) {
     snprintf(g->Message, sizeof(g->Message), MSG(READ_ERROR), "Index file", strerror(errno));
 
     if (trace(1))
@@ -2993,7 +2995,7 @@ bool KXYCOL::Init(PGLOBAL g, PCOL colp, int n, bool sm, int kln)
     return true;
 
   Klen = Valp->GetClen();
-  Keys.Size = (size_t)n * (size_t)Klen;
+  Keys.Size = MulSize(n, Klen);
 
   if (!PlgDBalloc(g, NULL, Keys)) {
     snprintf(g->Message, sizeof(g->Message), MSG(KEY_ALLOC_ERROR), Klen, n);
@@ -3045,7 +3047,7 @@ BYTE* KXYCOL::MapInit(PGLOBAL g, PCOL colp, int *n, BYTE *m)
   Klen = Valp->GetClen();
 
   if (n[2]) {
-    Bkeys.Size = n[2] * Klen;
+    Bkeys.Size = MulSize(n[2], Klen);
     Bkeys.Memp = m;
     Bkeys.Sub = true;
 
@@ -3053,7 +3055,7 @@ BYTE* KXYCOL::MapInit(PGLOBAL g, PCOL colp, int *n, BYTE *m)
     Blkp = AllocValBlock(g, To_Bkeys, Type, n[2], len, prec, true, true, un);
     } // endif nb
 
-  Keys.Size = n[0] * Klen;
+  Keys.Size = MulSize(n[0], Klen);
   Keys.Memp = m + Bkeys.Size;
   Keys.Sub = true;
 
@@ -3064,7 +3066,7 @@ BYTE* KXYCOL::MapInit(PGLOBAL g, PCOL colp, int *n, BYTE *m)
   Kblp = AllocValBlock(g, To_Keys, Type, n[0], len, prec, !Prefix, true, un);
 
   if (n[1]) {
-    Koff.Size = n[1] * sizeof(int);
+    Koff.Size = MulSize(n[1], sizeof(int));
     Koff.Memp = m + Bkeys.Size + Keys.Size;
     Koff.Sub = true;
     } // endif n[1]
@@ -3084,7 +3086,7 @@ int *KXYCOL::MakeOffset(PGLOBAL g, int n)
   {
   if (!Kof) {
     // Calculate the initial size of the offset
-    Koff.Size = (n + 1) * sizeof(int);
+    Koff.Size = MulSize((longlong)n + 1, sizeof(int));
 
     // Allocate the required memory
     if (!PlgDBalloc(g, NULL, Koff)) {
@@ -3094,7 +3096,7 @@ int *KXYCOL::MakeOffset(PGLOBAL g, int n)
 
   } else if (n) {
     // This is a reallocation call
-    PlgDBrealloc(g, NULL, Koff, (n + 1) * sizeof(int));
+    PlgDBrealloc(g, NULL, Koff, MulSize((longlong)n + 1, sizeof(int)));
   } else
     PlgDBfree(Koff);
 
@@ -3110,7 +3112,7 @@ bool KXYCOL::MakeBlockArray(PGLOBAL g, int nb, int size)
   int i, k;
 
   // Calculate the size of the block array in the index
-  Bkeys.Size = nb * Klen;
+  Bkeys.Size = MulSize(nb, Klen);
 
   // Allocate the required memory
   if (!PlgDBalloc(g, NULL, Bkeys)) {
@@ -3234,7 +3236,7 @@ int KXYCOL::CompBval(int i)
 /***********************************************************************/
 void KXYCOL::ReAlloc(PGLOBAL g, int n)
   {
-  PlgDBrealloc(g, NULL, Keys, n * Klen);
+  PlgDBrealloc(g, NULL, Keys, MulSize(n, Klen));
   Kblp->ReAlloc(To_Keys, n);
   Ndf = n;
   } // end of ReAlloc

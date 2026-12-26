@@ -281,10 +281,11 @@ PQRYRES PlgAllocResult(PGLOBAL g, int ncol, int maxres, int ids,
 				crp->Fld = FLD_NO;
 
 			// Allocate the Value Block that will contain data
-			if (crp->Length || nonull)
-				crp->Kdata = AllocValBlock(g, NULL, crp->Type, maxres,
-					crp->Length, 0, true, blank, false);
-			else
+			if (crp->Length || nonull) {
+				if (!(crp->Kdata = AllocValBlock(g, NULL, crp->Type, maxres,
+					crp->Length, 0, true, blank, false)))
+					throw 1;    // g->Message is already set
+			} else
 				crp->Kdata = NULL;
 
 			if (trace(1))
@@ -635,7 +636,7 @@ char *MakeEscape(PGLOBAL g, char* str, char q)
   if (!n)
     return str;
   else
-    bufp = (char*)PlugSubAlloc(g, NULL, len + n + 1);
+    bufp = (char*)PlugSubAlloc(g, NULL, MulInt((longlong)len + n + 1, 1));
 
   for (i = k = 0; i < len; i++) {
     if (str[i] == q || str[i] == '\\')
@@ -1071,7 +1072,7 @@ DllExport PSZ GetIniString(PGLOBAL g, void *mp, LPCSTR sec, LPCSTR key,
     if (buf != buff)
       delete [] buf;
 
-    m *= 2;
+    m = MulInt(m, 2);
     buf = new char[m];
     goto again;
     } // endif n
@@ -1269,7 +1270,7 @@ void *PlgDBalloc(PGLOBAL g, void *area, MBLOCK& mp)
 			mp.Memp = VirtualAlloc(NULL, mp.Size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 		} else
 #endif
-      mp.Memp = malloc(mp.Size);
+      mp.Memp = (mp.Size > SIZE_T_MAX / 2) ? NULL : malloc(mp.Size);
 
 		if (trace(8))
 			htrc("PlgDBalloc: %s(%zd) at %p\n", v, mp.Size, mp.Memp);

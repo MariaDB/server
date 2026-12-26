@@ -706,12 +706,12 @@ bool ARRAY::Sort(PGLOBAL g)
       } // endif Xsize
 
     // Prepare non conservative sort with offet values
-    Index.Size = Nval * sizeof(int);
+    Index.Size = MulSize(Nval, sizeof(int));
 
     if (!PlgDBalloc(g, NULL, Index))
       goto error;
 
-    Offset.Size = (Nval + 1) * sizeof(int);
+    Offset.Size = MulSize((longlong)Nval + 1, sizeof(int));
 
     if (!PlgDBalloc(g, NULL, Offset))
       goto error;
@@ -792,12 +792,12 @@ bool ARRAY::Sort(PGLOBAL g)
 void *ARRAY::GetSortIndex(PGLOBAL g)
   {
   // Prepare non conservative sort with offet values
-  Index.Size = Nval * sizeof(int);
+  Index.Size = MulSize(Nval, sizeof(int));
 
   if (!PlgDBalloc(g, NULL, Index))
     goto error;
 
-  Offset.Size = (Nval + 1) * sizeof(int);
+  Offset.Size = MulSize((longlong)Nval + 1, sizeof(int));
 
   if (!PlgDBalloc(g, NULL, Offset))
     goto error;
@@ -1072,12 +1072,12 @@ bool MULAR::Sort(PGLOBAL g)
       } // endif nval
 
   // Prepare non conservative sort with offet values
-  Index.Size = nval * sizeof(int);
+  Index.Size = MulSize(nval, sizeof(int));
 
   if (!PlgDBalloc(g, NULL, Index))
     goto error;
 
-  Offset.Size = (nval + 1) * sizeof(int);
+  Offset.Size = MulSize((longlong)nval + 1, sizeof(int));
 
   if (!PlgDBalloc(g, NULL, Offset))
     goto error;

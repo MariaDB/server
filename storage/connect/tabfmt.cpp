@@ -636,12 +636,12 @@ TDBCSV::TDBCSV(PGLOBAL g, PTDBCSV tdbp) : TDBDOS(g, tdbp)
 
   if (Fields) {
     if (tdbp->Offset)
-      Offset = (int*)PlugSubAlloc(g, NULL, sizeof(int) * Fields);
+      Offset = (int*)PlugSubAlloc(g, NULL, MulSize(sizeof(int), Fields));
 
     if (tdbp->Fldlen)
-      Fldlen = (int*)PlugSubAlloc(g, NULL, sizeof(int) * Fields);
+      Fldlen = (int*)PlugSubAlloc(g, NULL, MulSize(sizeof(int), Fields));
 
-    Field = (PSZ *)PlugSubAlloc(g, NULL, sizeof(PSZ) * Fields);
+    Field = (PSZ *)PlugSubAlloc(g, NULL, MulSize(sizeof(PSZ), Fields));
 
     for (int i = 0; i < Fields; i++) {
       if (Offset)
@@ -766,12 +766,12 @@ bool TDBCSV::OpenDB(PGLOBAL g)
             Fields++;
     }
 
-    Offset = (int*)PlugSubAlloc(g, NULL, sizeof(int) * Fields);
-    Fldlen = (int*)PlugSubAlloc(g, NULL, sizeof(int) * Fields);
+    Offset = (int*)PlugSubAlloc(g, NULL, MulSize(sizeof(int), Fields));
+    Fldlen = (int*)PlugSubAlloc(g, NULL, MulSize(sizeof(int), Fields));
 
     if (Mode == MODE_INSERT || Mode == MODE_UPDATE) {
-      Field = (PSZ*)PlugSubAlloc(g, NULL, sizeof(PSZ) * Fields);
-      Fldtyp = (bool*)PlugSubAlloc(g, NULL, sizeof(bool) * Fields);
+      Field = (PSZ*)PlugSubAlloc(g, NULL, MulSize(sizeof(PSZ), Fields));
+      Fldtyp = (bool*)PlugSubAlloc(g, NULL, MulSize(sizeof(bool), Fields));
       } // endif Mode
 
     for (i = 0; i < Fields; i++) {
@@ -1333,9 +1333,9 @@ bool TDBFMT::OpenDB(PGLOBAL g)
     if (Columns)
       Fields++;                // Fldnum was 0 based
 
-    FldFormat = (PSZ*)PlugSubAlloc(g, NULL, sizeof(PSZ) * Fields);
+    FldFormat = (PSZ*)PlugSubAlloc(g, NULL, MulSize(sizeof(PSZ), Fields));
     memset(FldFormat, 0, sizeof(PSZ) * Fields);
-    FmtTest = (int*)PlugSubAlloc(g, NULL, sizeof(int) * Fields);
+    FmtTest = (int*)PlugSubAlloc(g, NULL, MulSize(sizeof(int), Fields));
     memset(FmtTest, 0, sizeof(int) * Fields);
 
     // Get the column formats

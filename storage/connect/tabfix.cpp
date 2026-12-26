@@ -186,11 +186,11 @@ void TDBFIX::RestoreNrec(void)
   if (!Txfp->Padded) {
     Txfp->Nrec = (To_Def && To_Def->GetElemt()) ? To_Def->GetElemt()
                                                 : DOS_BUFF_LEN;
-    Txfp->Blksize = Txfp->Nrec * Txfp->Lrecl;
+    Txfp->Blksize = MulInt(Txfp->Nrec, Txfp->Lrecl);
 
     if (Cardinal >= 0)
       Txfp->Block = (Cardinal > 0) 
-                  ? (Cardinal + Txfp->Nrec - 1) / Txfp->Nrec : 0;
+                  ? (int)(((longlong)Cardinal + Txfp->Nrec - 1) / Txfp->Nrec) : 0;
 
     } // endif Padded
 

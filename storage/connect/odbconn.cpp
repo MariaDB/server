@@ -277,9 +277,9 @@ static CATPARM *AllocCatInfo(PGLOBAL g, CATINFO fid, PCSZ db,
 		cap->Vlen = (SQLLEN* *)PlugSubAlloc(g, NULL, n * sizeof(SQLLEN *));
 
 		for (i = 0; i < n; i++)
-			cap->Vlen[i] = (SQLLEN *)PlugSubAlloc(g, NULL, m * sizeof(SQLLEN));
+			cap->Vlen[i] = (SQLLEN *)PlugSubAlloc(g, NULL, MulSize(m, sizeof(SQLLEN)));
 
-		cap->Status = (UWORD *)PlugSubAlloc(g, NULL, m * sizeof(UWORD));
+		cap->Status = (UWORD *)PlugSubAlloc(g, NULL, MulSize(m, sizeof(UWORD)));
 
 	} catch (int n) {
 		htrc("Exception %d: %s\n", n, g->Message);

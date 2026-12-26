@@ -518,6 +518,9 @@ bool AllocSarea(PGLOBAL g, size_t size)
   if (size < sizeof(POOLHEADER))
     size = sizeof(POOLHEADER);        // An empty but valid area
 
+	if (size > SIZE_T_MAX / 2)				 // A saturated size, see MulSize
+		g->Sarea = NULL;
+	else
 #if defined(_WIN32)
 	if (size >= 1048576)			 // 1M
 		g->Sarea = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);

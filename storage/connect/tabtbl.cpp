@@ -326,7 +326,7 @@ bool TDBTBL::TestFil(PGLOBAL g, PCFIL filp, PTABLE tabp)
 
     return !stricmp(tn, tabp->GetName());
   } else if (!strcmp(op, "IN")) {
-    char *p, *tnl = (char*)PlugSubAlloc(g, NULL, strlen(fil) - 10);
+    char *p, *tnl = (char*)PlugSubAlloc(g, NULL, strlen(fil) + 1);
     int   n;
 
     if (neg)
@@ -376,7 +376,7 @@ int TDBTBL::Cardinality(PGLOBAL g)
         return tsz;
         } // endif mxsz
 
-      Cardinal += tsz;
+      Cardinal = (int)MY_MIN((longlong)Cardinal + tsz, INT_MAX32);
       } // endfor i
 
     } // endif Cardinal
@@ -403,7 +403,7 @@ int TDBTBL::GetMaxSize(PGLOBAL g)
         return mxsz;
         } // endif mxsz
 
-      MaxSize += mxsz;
+      MaxSize = (int)MY_MIN((longlong)MaxSize + mxsz, INT_MAX32);
       } // endfor i
 
     } // endif MaxSize

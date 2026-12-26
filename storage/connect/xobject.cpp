@@ -286,7 +286,8 @@ bool STRING::Set(char *s, uint n)
 
     } // endif n
 
- 	strncpy(Strp, s, n);
+  memcpy(Strp, s, len - 1);    // strncpy would pad up to n bytes
+  Strp[len - 1] = 0;
   Length = len - 1;
   return false;
 } // end of Set

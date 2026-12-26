@@ -232,10 +232,10 @@ int RELDEF::GetSizeCatInfo(PCSZ what, PCSZ sdef)
   if ((i= sscanf(s, " %d %c ", &n, &c)) == 2)
     switch (toupper(c)) {
       case 'M':
-        n *= 1024;
+        n = MulInt(n, 1024);
         // fall through
       case 'K':
-        n *= 1024;
+        n = MulInt(n, 1024);
       } // endswitch c
 
   return n;
@@ -424,6 +424,14 @@ int TABDEF::GetColCatInfo(PGLOBAL g)
 #endif  // !_WIN32
 
   while (true) {
+    // The next offset and the record length must fit in an int
+    if (trf >= RECFM_VAR && trf <= RECFM_VCT &&
+        ((longlong)loff + MY_MAX(nof, 1) > INT_MAX32 ||
+         (longlong)nlg + nof > INT_MAX32)) {
+      snprintf(g->Message, sizeof(g->Message), "Record length is too big");
+      return -1;
+      } // endif trf
+
     // Default Offset depends on table format
     switch (trf ) {
       case RECFM_VAR:
@@ -494,9 +502,15 @@ int TABDEF::GetColCatInfo(PGLOBAL g)
             for (i = 0; cdp->Fmt[i]; i++) {
               c = toupper(cdp->Fmt[i]);
 
-              if (isdigit(c))
+              if (isdigit(c)) {
+                if (n > (INT_MAX32 - 9) / 10) {
+                  snprintf(g->Message, sizeof(g->Message), "Invalid format %s",
+                           cdp->Fmt);
+                  return -1;
+                  } // endif n
+
                 n = (n * 10 + (c - '0'));
-              else if (c == 'L' || c == 'B' || c == 'H')
+              } else if (c == 'L' || c == 'B' || c == 'H')
                 eds = c;
               else
                 fty = c;
@@ -548,7 +562,8 @@ int TABDEF::GetColCatInfo(PGLOBAL g)
     SetDegree(i);
 
   if (GetDefType() == TYPE_AM_DOS) {
-    int     ending, recln= 0;
+    int      ending;
+    longlong recln= 0;
 
 		ending = Hc->GetIntegerOption("Ending");
 
@@ -556,7 +571,7 @@ int TABDEF::GetColCatInfo(PGLOBAL g)
     switch (trf ) {
       case RECFM_FIX:
       case RECFM_BIN:
-        recln= nlg + ending;     // + length of line ending
+        recln= (longlong)nlg + ending;  // + length of line ending
         break;
       case RECFM_VCT:
         recln= nlg;
@@ -575,22 +590,27 @@ int TABDEF::GetColCatInfo(PGLOBAL g)
       case RECFM_FMT:
         // The number of separators (assuming an extra one can exist)
 //      recln= poff * ((qotd) ? 3 : 1);  to be investigated
-        recln= nlg + poff * 3;     // To be safe
+        recln= nlg + (longlong)poff * 3;  // To be safe
       default:
         break;
       } // endswitch trf 
 
+    if (recln > INT_MAX32) {
+      snprintf(g->Message, sizeof(g->Message), "Record length is too big");
+      return -1;
+      } // endif recln
+
     // lrecl must be at least recln to avoid buffer overflow
     if (trace(1))
       htrc("Lrecl: Calculated=%d defined=%d\n",
-        recln, Hc->GetIntegerOption("Lrecl"));
+        (int)recln, Hc->GetIntegerOption("Lrecl"));
 
-    recln = MY_MAX(recln, Hc->GetIntegerOption("Lrecl"));
-    Hc->SetIntegerOption("Lrecl", recln);
-    ((PDOSDEF)this)->SetLrecl(recln);
+    recln = MY_MAX(recln, (longlong)Hc->GetIntegerOption("Lrecl"));
+    Hc->SetIntegerOption("Lrecl", (int)recln);
+    ((PDOSDEF)this)->SetLrecl((int)recln);
 
     if (trace(1))
-      htrc("Lrecl set to %d\n", recln);
+      htrc("Lrecl set to %d\n", (int)recln);
 
     } // endif TYPE
 

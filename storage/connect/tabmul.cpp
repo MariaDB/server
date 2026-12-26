@@ -356,7 +356,7 @@ int TDBMUL::Cardinality(PGLOBAL g)
       return -1;
       } // endif n
 
-    card += n;
+    card = (int)MY_MIN((longlong)card + n, INT_MAX32);
     } // endfor i
 
   return card;
@@ -392,7 +392,7 @@ int TDBMUL::GetMaxSize(PGLOBAL g)
         return mxsz;
         } // endif mxsz
 
-      MaxSize += mxsz;
+      MaxSize = (int)MY_MIN((longlong)MaxSize + mxsz, INT_MAX32);
       } // endfor i
 
     } // endif MaxSize

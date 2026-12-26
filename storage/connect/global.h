@@ -258,6 +258,15 @@ inline size_t AddSize(size_t a, size_t b)
 {
   return (b > SIZE_T_MAX - a) ? SIZE_T_MAX : a + b;
 } // end of AddSize
+
+// For block sizes and file offsets kept in an int
+inline int MulInt(longlong a, longlong b)
+{
+  if (a < 0 || b < 0 || (b && a > INT_MAX32 / b))
+    throw "Table block or record size is too big";
+
+  return (int)(a * b);
+} // end of MulInt
 #endif
 
 /*-------------------------- End of Global.H --------------------------*/

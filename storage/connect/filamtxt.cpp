@@ -260,7 +260,7 @@ int TXTFAM::Cardinality(PGLOBAL g)
       card = 0;
 
     // Set number of blocks for later use
-    Block = (card > 0) ? (card + Nrec - 1) / Nrec : 0;
+    Block = (card > 0) ? (card - 1) / Nrec + 1 : 0;
     return card;
   } else
     return 1;
@@ -661,7 +661,7 @@ bool DOSFAM::AllocateBuffer(PGLOBAL g)
   MODE mode = Tdbp->Mode;
 
   // Lrecl does not include line ending
-  Buflen = Lrecl + Ending + ((Bin) ? 1 : 0) + 1;     // Sergei
+  Buflen = MulInt((longlong)Lrecl + Ending + ((Bin) ? 1 : 0) + 1, 1); // Sergei
 
   if (trace(1))
     htrc("SubAllocating a buffer of %d bytes\n", Buflen);
@@ -670,7 +670,7 @@ bool DOSFAM::AllocateBuffer(PGLOBAL g)
 
   if (UseTemp || mode == MODE_DELETE) {
     // Have a big buffer to move lines
-    Dbflen = Buflen * DOS_BUFF_LEN;
+    Dbflen = MulInt(Buflen, DOS_BUFF_LEN);
     DelBuf = PlugSubAlloc(g, NULL, Dbflen);
   } else if (mode == MODE_INSERT) {
     /*******************************************************************/
@@ -1317,7 +1317,8 @@ void BLKFAM::Reset(void)
 /***********************************************************************/
 int BLKFAM::Cardinality(PGLOBAL g)
   {
-  return (g) ? ((Block > 0) ? (int)((Block - 1) * Nrec + Last) : 0) : 1;
+  return (g) ? ((Block > 0)
+    ? (int)MY_MIN((longlong)(Block - 1) * Nrec + Last, INT_MAX32) : 0) : 1;
   } // end of Cardinality
 
 /***********************************************************************/
@@ -1352,11 +1353,11 @@ bool BLKFAM::AllocateBuffer(PGLOBAL g)
 
   // Make room for a CR-LF ending whatever Ending is, so that a full block
   // of a variable length file, whose Lrecl excludes the ending, fits.
-  len = Lrecl + 2;
-  Buflen = len * Nrec;
+  len = MulInt((longlong)Lrecl + MY_MAX(Ending, 2), 1);
+  Buflen = MulInt(len, Nrec);
 
   // WriteBuffer terminates each line it adds with a NUL
-  CurLine = To_Buf = (char*)PlugSubAlloc(g, NULL, Buflen + 1);
+  CurLine = To_Buf = (char*)PlugSubAlloc(g, NULL, (size_t)Buflen + 1);
 
   if (UseTemp || mode == MODE_DELETE) {
     if (mode == MODE_UPDATE)
@@ -1799,7 +1800,7 @@ bool BINFAM::AllocateBuffer(PGLOBAL g)
     To_Buf = (char*)PlugSubAlloc(g, NULL, Buflen);
   } else if (UseTemp || mode == MODE_DELETE) {
     // Have a big buffer to move lines
-    Dbflen = Buflen * DOS_BUFF_LEN;
+    Dbflen = MulInt(Buflen, DOS_BUFF_LEN);
     DelBuf = PlugSubAlloc(g, NULL, Dbflen);
   } // endif mode
 

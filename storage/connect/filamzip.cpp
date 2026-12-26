@@ -757,6 +757,13 @@ bool UNZIPUTL::openEntry(PGLOBAL g)
 		return true;
 	}	// endif rc
 
+	// The size is read from the zip file and is kept in an int later
+	if (finfo.uncompressed_size >= INT_MAX32) {
+		snprintf(g->Message, sizeof(g->Message), "Entry %s is too big", fn);
+		unzCloseCurrentFile(zipfile);
+		return true;
+	}	// endif size
+
 	size = finfo.uncompressed_size;
 
 	try {
@@ -826,8 +833,14 @@ UNZFAM::UNZFAM(PUNZFAM txfp) : MAPFAM(txfp)
 /***********************************************************************/
 int UNZFAM::GetFileLength(PGLOBAL g)
 {
-	int len = (zutp && zutp->entryopen) ? (int)(Top - Memory)
-		                                  : TXTFAM::GetFileLength(g) * 3;
+	int len;
+
+	if (zutp && zutp->entryopen)
+		len = (int)(Top - Memory);
+	else {
+		len = TXTFAM::GetFileLength(g);
+		len = (len > INT_MAX32 / 3) ? INT_MAX32 : len * 3;
+	}	// endif zutp
 
 	if (trace(1))
 		htrc("Zipped file length=%d\n", len);
@@ -848,7 +861,8 @@ int UNZFAM::Cardinality(PGLOBAL g)
 
 	if (len) {
 		// Estimated ???
-		card = (len / (int)Lrecl) * 2;
+		card = len / (int)Lrecl;
+		card = (card > INT_MAX32 / 2) ? INT_MAX32 : card * 2;
 		card = card ? card : 10;				// Lrecl can be too big 
 	} else
 		card = 0;
@@ -1027,7 +1041,7 @@ int UZXFAM::Cardinality(PGLOBAL g)
 		snprintf(g->Message, sizeof(g->Message), MSG(NOT_FIXED_LEN), zutp->fn, len, Lrecl);
 
 	// Set number of blocks for later use
-	Block = (card > 0) ? (card + Nrec - 1) / Nrec : 0;
+	Block = (card > 0) ? (int)(((longlong)card + Nrec - 1) / Nrec) : 0;
 	return card;
 } // end of Cardinality
 
@@ -1215,7 +1229,7 @@ int UZDFAM::Cardinality(PGLOBAL g)
 	card = Records;
 
 	// Set number of blocks for later use
-	Block = (card > 0) ? (card + Nrec - 1) / Nrec : 0;
+	Block = (card > 0) ? (int)(((longlong)card + Nrec - 1) / Nrec) : 0;
 	return card;
 } // end of Cardinality
 

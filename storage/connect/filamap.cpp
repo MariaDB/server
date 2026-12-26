@@ -180,7 +180,7 @@ bool MAPFAM::OpenTableFile(PGLOBAL g)
 		len = (size_t)mm.lenL;
 		
 		if (mm.lenH)
-			len += ((size_t)mm.lenH * 0x000000001LL);
+			len += (size_t)((ulonglong)mm.lenH << 32);
 
     Memory = (char *)mm.memory;
 
@@ -408,7 +408,7 @@ int MAPFAM::WriteBuffer(PGLOBAL g __attribute__((unused)))
 /***********************************************************************/
 int MAPFAM::DeleteRecords(PGLOBAL g, int irc)
   {
-  int    n;
+  ptrdiff_t n;
 
   if (trace(1))
     htrc("MAP DeleteDB: irc=%d mempos=%p tobuf=%p Tpos=%p Spos=%p\n",
@@ -431,7 +431,7 @@ int MAPFAM::DeleteRecords(PGLOBAL g, int irc)
     /*  not required here, just setting of future Spos and Tpos.       */
     /*******************************************************************/
     Tpos = Spos = Fpos;
-  } else if ((n = (int)(Fpos - Spos)) > 0) {
+  } else if ((n = Fpos - Spos) > 0) {
     /*******************************************************************/
     /*  Non consecutive line to delete. Move intermediate lines.       */
     /*******************************************************************/
@@ -439,7 +439,7 @@ int MAPFAM::DeleteRecords(PGLOBAL g, int irc)
     Tpos += n;
 
     if (trace(1))
-      htrc("move %d bytes\n", n);
+      htrc("move %lld bytes\n", (longlong)n);
 
   } // endif n
 
@@ -464,12 +464,13 @@ int MAPFAM::DeleteRecords(PGLOBAL g, int irc)
       /*****************************************************************/
       /*  Remove extra records.                                        */
       /*****************************************************************/
-      n = (int)(Tpos - Memory);
+      n = Tpos - Memory;
 
 #if defined(_WIN32)
-      DWORD drc = SetFilePointer(fp->Handle, n, NULL, FILE_BEGIN);
+      LONG  high = (LONG)((longlong)n >> 32);
+      DWORD drc = SetFilePointer(fp->Handle, (LONG)n, &high, FILE_BEGIN);
 
-      if (drc == 0xFFFFFFFF) {
+      if (drc == 0xFFFFFFFF && GetLastError() != NO_ERROR) {
         snprintf(g->Message, sizeof(g->Message), MSG(FUNCTION_ERROR),
                             "SetFilePointer", GetLastError());
         CloseHandle(fp->Handle);
@@ -477,7 +478,7 @@ int MAPFAM::DeleteRecords(PGLOBAL g, int irc)
         } // endif
 
       if (trace(1))
-       htrc("done, Tpos=%p newsize=%d drc=%d\n", Tpos, n, drc);
+       htrc("done, Tpos=%p newsize=%lld drc=%d\n", Tpos, (longlong)n, drc);
 
       if (!SetEndOfFile(fp->Handle)) {
         snprintf(g->Message, sizeof(g->Message), MSG(FUNCTION_ERROR),
@@ -663,7 +664,7 @@ MPXFAM::MPXFAM(PDOSDEF tdp) : MBKFAM(tdp)
     Nrec = Blksize / Lrecl;
   else {
     Nrec = (tdp->GetElemt()) ? tdp->GetElemt() : DOS_BUFF_LEN;
-    Blksize = Nrec * Lrecl;
+    Blksize = MulInt(Nrec, Lrecl);
     Padded = false;
     } // endelse
 
@@ -700,7 +701,7 @@ bool MPXFAM::SetPos(PGLOBAL g, int pos)
 
   CurBlk = pos / Nrec;
   CurNum = pos % Nrec;
-  Fpos = Mempos = Memory + Headlen + pos * Lrecl;
+  Fpos = Mempos = Memory + Headlen + (ptrdiff_t)pos * Lrecl;
 
   // Indicate the table position was externally set
   Placed = true;
@@ -759,7 +760,7 @@ int MPXFAM::ReadBuffer(PGLOBAL g)
         goto next;
       } // endswitch rc
 
-    Fpos = Mempos = Headlen + Memory + CurBlk * Blksize;
+    Fpos = Mempos = Headlen + Memory + (ptrdiff_t)CurBlk * Blksize;
   } // endif's
 
   Tdbp->SetLine(Mempos);

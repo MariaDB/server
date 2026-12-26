@@ -235,13 +235,13 @@ PQRYRES PIVAID::MakePivotColumns(PGLOBAL g)
 			nblin = Qryp->Nblin;
 			Gp = g;
 
-			Index.Size = nblin * sizeof(int);
+			Index.Size = MulSize(nblin, sizeof(int));
 			Index.Sub = TRUE;                  // Should be small enough
 
 			if (!PlgDBalloc(g, NULL, Index))
 				goto err;
 
-			Offset.Size = (nblin + 1) * sizeof(int);
+			Offset.Size = MulSize((longlong)nblin + 1, sizeof(int));
 			Offset.Sub = TRUE;                 // Should be small enough
 
 			if (!PlgDBalloc(g, NULL, Offset))
@@ -259,9 +259,8 @@ PQRYRES PIVAID::MakePivotColumns(PGLOBAL g)
 	    //    goto err;
 
 			size_t query_size = strlen(Picol) + strlen(Tabname) + 30;
-			query = (char*)PlugSubAlloc(g, NULL, 0);
+			query = (char*)PlugSubAlloc(g, NULL, query_size);
 			snprintf(query, query_size, "SELECT DISTINCT `%s` FROM `%s`", Picol, Tabname);
-			PlugSubAlloc(g, NULL, strlen(query) + 1);
 			Myc.FreeResult();
 
 			// Send the source command to MySQL

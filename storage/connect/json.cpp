@@ -1323,7 +1323,7 @@ void JARRAY::InitArray(PGLOBAL g)
 
   if (Size > Alloc) {
     // No need to realloc after deleting values
-    Mvals = (PJVAL*)PlugSubAlloc(g, NULL, Size * sizeof(PJVAL));
+    Mvals = (PJVAL*)PlugSubAlloc(g, NULL, MulSize(Size, sizeof(PJVAL)));
     Alloc = Size;
   } // endif Size
 

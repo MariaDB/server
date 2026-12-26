@@ -1019,7 +1019,7 @@ void ODBCCOL::AllocateBuffers(PGLOBAL g, int rows)
     return;
 
   if (Buf_Type == TYPE_DATE)
-    Bufp = PlugSubAlloc(g, NULL, rows * sizeof(TIMESTAMP_STRUCT));
+    Bufp = PlugSubAlloc(g, NULL, MulSize(rows, sizeof(TIMESTAMP_STRUCT)));
   else {
     Blkp = AllocValBlock(g, NULL, Buf_Type, rows, GetBuflen(), 
                                   GetScale(), true, false, false);
@@ -1027,7 +1027,7 @@ void ODBCCOL::AllocateBuffers(PGLOBAL g, int rows)
   } // endelse
 
   if (rows > 1)
-    StrLen = (SQLLEN *)PlugSubAlloc(g, NULL, rows * sizeof(SQLLEN));
+    StrLen = (SQLLEN *)PlugSubAlloc(g, NULL, MulSize(rows, sizeof(SQLLEN)));
 
 } // end of AllocateBuffers
 

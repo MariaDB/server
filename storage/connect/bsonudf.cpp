@@ -1218,7 +1218,7 @@ PSZ BJNX::LocateAll(PGLOBAL g, PBVAL jsp, PBVAL bvp, int mx)
 	} // endif jsp
 
 	try {
-		jnp = (PJPN)PlugSubAlloc(g, NULL, sizeof(JPN) * mx);
+		jnp = (PJPN)PlugSubAlloc(g, NULL, MulSize(mx, sizeof(JPN)));
 		memset(jnp, 0, sizeof(JPN) * mx);
 		g->Message[0] = 0;
 
@@ -1924,7 +1924,7 @@ int IsArgJson(UDF_ARGS *args, uint i)
 		n = 2;					   //	arg is a json file name
 #if 0
 	} else if (args->lengths[i]) {
-		PGLOBAL g = PlugInit(NULL, (size_t)args->lengths[i] * M + 1024);
+		PGLOBAL g = PlugInit(NULL, AddSize(MulSize(args->lengths[i], M), 1024));
 		char   *sap = MakePSZ(g, args, i);
 
 		if (ParseJson(g, sap, strlen(sap)))
@@ -2904,8 +2904,8 @@ my_bool bson_array_grp_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 	} else
 		CalcLen(args, false, reslen, memlen);
 
-	reslen *= n;
-	memlen += ((memlen - MEMFIX) * (n - 1));
+	reslen = (ulong)MY_MIN(MulSize(reslen, n), (size_t)ULONG_MAX);
+	memlen = (ulong)MY_MIN(AddSize(memlen, MulSize(memlen - MEMFIX, n - 1)), (size_t)ULONG_MAX);
 
 	if (JsonInit(initid, args, message, false, reslen, memlen))
 		return true;
@@ -2977,8 +2977,8 @@ my_bool bson_object_grp_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 	} else
 		CalcLen(args, true, reslen, memlen);
 
-	reslen *= n;
-	memlen += ((memlen - MEMFIX) * (n - 1));
+	reslen = (ulong)MY_MIN(MulSize(reslen, n), (size_t)ULONG_MAX);
+	memlen = (ulong)MY_MIN(AddSize(memlen, MulSize(memlen - MEMFIX, n - 1)), (size_t)ULONG_MAX);
 
 	if (JsonInit(initid, args, message, false, reslen, memlen))
 		return true;
@@ -3396,7 +3396,7 @@ my_bool bson_contains_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 		return true;
 	} else if (args->arg_count > 3) {
 		if (args->arg_type[3] == INT_RESULT && args->args[3])
-			more += (unsigned long)*(long long*)args->args[3];
+			more = (ulong)MY_MIN(AddSize(more, MY_MAX(*(longlong*)args->args[3], 0)), (size_t)ULONG_MAX);
 		else
 			strcpy(message, "Fourth argument is not an integer (memory)");
 
@@ -3406,7 +3406,7 @@ my_bool bson_contains_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 	//memlen += more;
 
 	// TODO: calculate this
-	more += (IsArgJson(args, 0) != 3 ? 1000 : 0);
+	more = (ulong)MY_MIN(AddSize(more, IsArgJson(args, 0) != 3 ? 1000 : 0), (size_t)ULONG_MAX);
 
 	return JsonInit(initid, args, message, false, reslen, memlen, more);
 } // end of bson contains_init
@@ -3446,7 +3446,7 @@ my_bool bsoncontains_path_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 		return true;
 	} else if (args->arg_count > 2) {
 		if (args->arg_type[2] == INT_RESULT && args->args[2])
-			more += (unsigned long)*(long long*)args->args[2];
+			more = (ulong)MY_MIN(AddSize(more, MY_MAX(*(longlong*)args->args[2], 0)), (size_t)ULONG_MAX);
 		else
 			strcpy(message, "Third argument is not an integer (memory)");
 
@@ -3456,7 +3456,7 @@ my_bool bsoncontains_path_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 	//memlen += more;
 
 	// TODO: calculate this
-	more += (IsArgJson(args, 0) != 3 ? 1000 : 0);
+	more = (ulong)MY_MIN(AddSize(more, IsArgJson(args, 0) != 3 ? 1000 : 0), (size_t)ULONG_MAX);
 
 	return JsonInit(initid, args, message, true, reslen, memlen, more);
 } // end of bsoncontains_path_init
@@ -3670,9 +3670,9 @@ my_bool bson_get_item_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 		CalcLen(args, false, reslen, memlen);
 
 	if (n == 2 && args->args[0]) {
-		more = GetFileLength(args->args[0]) * 3;
+		more = (ulong)MY_MIN(MulSize(GetFileLength(args->args[0]), 3), (size_t)ULONG_MAX);
 	} else if (n != 3) {
-		more = args->lengths[0] * 3;
+		more = (ulong)MY_MIN(MulSize(args->lengths[0], 3), (size_t)ULONG_MAX);
 	} else
 		more = 0;
 
@@ -3764,7 +3764,7 @@ my_bool bsonget_string_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 		return true;
 	} else if (args->arg_count > 2) {
 		if (args->arg_type[2] == INT_RESULT && args->args[2])
-			more += (unsigned long)*(long long*)args->args[2];
+			more = (ulong)MY_MIN(AddSize(more, MY_MAX(*(longlong*)args->args[2], 0)), (size_t)ULONG_MAX);
 		else
 			strcpy(message, "Third argument is not an integer (memory)");
 
@@ -3774,9 +3774,9 @@ my_bool bsonget_string_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 	//memlen += more;
 
 	if (n == 2 && args->args[0]) {
-		more += GetFileLength(args->args[0]) * 3;
+		more = (ulong)MY_MIN(AddSize(more, MulSize(GetFileLength(args->args[0]), 3)), (size_t)ULONG_MAX);
 	} else if (n != 3)
-		more += args->lengths[0] * 3;
+		more = (ulong)MY_MIN(AddSize(more, MulSize(args->lengths[0], 3)), (size_t)ULONG_MAX);
 
 	return JsonInit(initid, args, message, true, reslen, memlen, more);
 } // end of bsonget_string_init
@@ -4339,9 +4339,9 @@ my_bool bson_set_item_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 		CalcLen(args, false, reslen, memlen);
 
 	if (n == 2 && args->args[0]) {
-		more += GetFileLength(args->args[0]) * 3;
+		more = (ulong)MY_MIN(AddSize(more, MulSize(GetFileLength(args->args[0]), 3)), (size_t)ULONG_MAX);
 	} else if (n != 3)
-		more += args->lengths[0] * 3;
+		more = (ulong)MY_MIN(AddSize(more, MulSize(args->lengths[0], 3)), (size_t)ULONG_MAX);
 
 	if (!JsonInit(initid, args, message, true, reslen, memlen, more)) {
 		PGLOBAL g = (PGLOBAL)initid->ptr;
@@ -4435,7 +4435,7 @@ my_bool bson_file_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 
 			// Take care of eventual memory argument
 		if (args->arg_type[i] == INT_RESULT && args->args[i])
-			more += (ulong)*(longlong*)args->args[i];
+			more = (ulong)MY_MIN(AddSize(more, MY_MAX(*(longlong*)args->args[i], 0)), (size_t)ULONG_MAX);
 
 	} // endfor i
 
@@ -4447,15 +4447,15 @@ my_bool bson_file_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 	else
 		fl = 100;		 // What can be done here?
 
-	reslen += fl;
+	reslen = (ulong)MY_MIN(AddSize(reslen, fl), (size_t)ULONG_MAX);
 
 	if (initid->const_item)
-		more += fl;
+		more = (ulong)MY_MIN(AddSize(more, fl), (size_t)ULONG_MAX);
 
 	if (args->arg_count > 1) 
-		more += fl * M;
+		more = (ulong)MY_MIN(AddSize(more, MulSize(fl, M)), (size_t)ULONG_MAX);
 
-	memlen += more;
+	memlen = (ulong)MY_MIN(AddSize(memlen, more), (size_t)ULONG_MAX);
 	return JsonInit(initid, args, message, true, reslen, memlen);
 } // end of bson_file_init
 
@@ -4558,7 +4558,7 @@ my_bool bfile_make_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 	}	// endif
 
 	CalcLen(args, false, reslen, memlen);
-	memlen = memlen + 5000;	 // To take care of not pretty files 
+	memlen = (ulong)MY_MIN(AddSize(memlen, 5000), (size_t)ULONG_MAX);	 // To take care of not pretty files
 	return JsonInit(initid, args, message, true, reslen, memlen);
 } // end of bfile_make_init
 
@@ -4759,8 +4759,8 @@ my_bool bfile_bjson_init(UDF_INIT* initid, UDF_ARGS* args, char* message) {
 		} // endif args
 
 	CalcLen(args, false, reslen, memlen);
-	memlen = memlen * M;
-	memlen += (args->arg_count == 3 && args->args[2]) ? (ulong)*(longlong*)args->args[2] : 1024;
+	memlen = (ulong)MY_MIN(AddSize(MulSize(memlen, M),
+		(args->arg_count == 3 && args->args[2]) ? MY_MAX(*(longlong*)args->args[2], 0) : 1024), (size_t)ULONG_MAX);
 	if (JsonInit(initid, args, message, true, reslen, memlen))
 		return true;
 

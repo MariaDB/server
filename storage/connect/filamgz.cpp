@@ -201,7 +201,7 @@ bool GZFAM::AllocateBuffer(PGLOBAL g)
   {
   MODE mode = Tdbp->GetMode();
 
-  Buflen = Lrecl + 2;                     // Lrecl does not include CRLF
+  Buflen = MulInt((longlong)Lrecl + 2, 1);  // Lrecl does not include CRLF
 //Buflen *= ((Mode == MODE_DELETE) ? DOS_BUFF_LEN : 1);    NIY
 
   if (trace(1))
@@ -465,7 +465,7 @@ int ZBKFAM::Cardinality(PGLOBAL g)
 /***********************************************************************/
 bool ZBKFAM::AllocateBuffer(PGLOBAL g)
   {
-  Buflen = Nrec * (Lrecl + 2);
+  Buflen = MulInt(Nrec, (longlong)Lrecl + 2);
   CurLine = To_Buf = (char*)PlugSubAlloc(g, NULL, Buflen);
 
   if (Tdbp->GetMode() == MODE_INSERT) {
@@ -737,7 +737,7 @@ GZXFAM::GZXFAM(PDOSDEF tdp) : ZBKFAM(tdp)
 //Block = tdp->GetBlock();
 //Last = tdp->GetLast();
   Nrec = (tdp->GetElemt()) ? tdp->GetElemt() : DOS_BUFF_LEN;
-  Blksize = Nrec * Lrecl;
+  Blksize = MulInt(Nrec, Lrecl);
   } // end of GZXFAM standard constructor
 
 /***********************************************************************/
@@ -917,7 +917,7 @@ int ZLBFAM::GetFileLength(PGLOBAL g)
 
   if (len > 0)
     // Estimate size reduction to a max of 5
-    len *= 5;
+    len = (len > INT_MAX32 / 5) ? INT_MAX32 : len * 5;
 
   return len;
   } // end of GetFileLength
@@ -929,7 +929,7 @@ int ZLBFAM::GetFileLength(PGLOBAL g)
 bool ZLBFAM::AllocateBuffer(PGLOBAL g)
   {
   PCSZ msg;
-  int  n, zrc;
+  int  zrc;
 
 #if 0
   if (!Optimized && Tdbp->NeedIndexing(g)) {
@@ -950,8 +950,8 @@ bool ZLBFAM::AllocateBuffer(PGLOBAL g)
 //Rbuf = Nrec;
 
   // Allocate the compressed buffer
-  n = Buflen + 16;             // ?????????????????????????????????
-  Zlenp = (int*)PlugSubAlloc(g, NULL, n);
+  // The length word precedes up to Buflen + 16 compressed bytes
+  Zlenp = (int*)PlugSubAlloc(g, NULL, AddSize(Buflen, 16 + sizeof(int)));
   Zbuffer = (Byte*)(Zlenp + 1);
 
   // Allocate and initialize the Z stream
@@ -1117,7 +1117,7 @@ int ZLBFAM::ReadBuffer(PGLOBAL g)
       n = len;
     } else {
       NxtLine += Lrecl;
-      n = Lrecl - ((Tdbp->GetFtype() == RECFM_BIN) ? 0 : Ending);
+      n = MY_MAX(Lrecl - ((Tdbp->GetFtype() == RECFM_BIN) ? 0 : Ending), 0);
     } // endif Ftype
 
     // Set caller line buffer
@@ -1213,7 +1213,7 @@ int ZLBFAM::ReadBuffer(PGLOBAL g)
   } else {
     CurLine = To_Buf + CurNum * Lrecl;
     NxtLine = CurLine + Lrecl;
-    n = Lrecl - ((Tdbp->GetFtype() == RECFM_BIN) ? 0 : Ending);
+    n = MY_MAX(Lrecl - ((Tdbp->GetFtype() == RECFM_BIN) ? 0 : Ending), 0);
   } // endif Ftype
 
   memcpy(Tdbp->GetLine(), CurLine, n);
@@ -1237,11 +1237,11 @@ int ZLBFAM::ReadBuffer(PGLOBAL g)
 /***********************************************************************/
 int ZLBFAM::ReadCompressedBuffer(PGLOBAL g, void *rdbuf)
   {
-  // rdbuf is Zlenp or Zbuffer, both inside the Buflen + 16 allocation at
-  // Zlenp. Bound the read by what is left from rdbuf to the end of it.
-  size_t cap = (char*)Zlenp + Buflen + 16 - (char*)rdbuf;
+  // BlkLen comes from the file or from the optimization file
+  size_t room = AddSize(Buflen, 16 + sizeof(int))
+              - (size_t)((char*)rdbuf - (char*)Zlenp);
 
-  if (BlkLen < 0 || (size_t)BlkLen > cap) {
+  if (BlkLen < 0 || (size_t)BlkLen > room) {
     snprintf(g->Message, sizeof(g->Message), MSG(BAD_BLK_SIZE), CurBlk + 1);
     return RC_NF;
     } // endif BlkLen

@@ -5722,7 +5722,7 @@ bool CheckSelf(PGLOBAL g, TABLE_SHARE *s, PCSZ host,
 */
 static char *encode(PGLOBAL g, const char *cnm)
   {
-  char  *buf= (char*)PlugSubAlloc(g, NULL, strlen(cnm) * 3);
+  char  *buf= (char*)PlugSubAlloc(g, NULL, strlen(cnm) * 3 + 1);
   uint   dummy_errors;
   uint32 len= copy_and_convert(buf, strlen(cnm) * 3,
                                &my_charset_utf8mb3_general_ci,
@@ -6750,7 +6750,7 @@ char *ha_connect::GetDBfromName(const char *name)
 
   if (*dbname) {
     assert(xp && xp->g);
-    db= (char*)PlugSubAlloc(xp->g, NULL, strlen(dbname + 1));
+    db= (char*)PlugSubAlloc(xp->g, NULL, strlen(dbname) + 1);
     strcpy(db, dbname);
   } else
     db= NULL;

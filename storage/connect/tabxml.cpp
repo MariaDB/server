@@ -1116,7 +1116,8 @@ int TDBXML::GetMaxSize(PGLOBAL g)
   {
   if (MaxSize < 0) {
     if (!Multiple)
-      MaxSize = Cardinality(g) * ((Xpand) ? Limit : 1);
+      MaxSize = (int)MY_MIN((longlong)Cardinality(g) * ((Xpand) ? Limit : 1),
+                            INT_MAX32);
     else
       MaxSize = 10;
 
@@ -1618,7 +1619,7 @@ bool XMLCOL::ParseXpath(PGLOBAL g, bool mode)
     Long = oLong;
     } // endif Inod
 
-  Valbuf = (char*)PlugSubAlloc(g, NULL, n * (Long + 1));
+  Valbuf = (char*)PlugSubAlloc(g, NULL, MulInt(n, (longlong)Long + 1));
 
   for (i = 0; i < n; i++)
     Valbuf[Long + (i * (Long + 1))] = '\0';
