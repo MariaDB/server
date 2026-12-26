@@ -439,6 +439,7 @@ class Master_info_index
 private:
   IO_CACHE index_file;
   char index_file_name[FN_REFLEN];
+  bool freeing;
 
 public:
   Master_info_index();

@@ -672,21 +672,24 @@ int init_slave()
   init_slave_psi_keys();
 #endif
 
-  if (start_slave_deadlock_handler_thread())
+  if (likely(!abort_loop) && start_slave_deadlock_handler_thread())
     return 1;
 
   if (global_rpl_thread_pool.init(opt_slave_parallel_threads))
     return 1;
 
-  slave_background_thread_gtid_loaded= false;
-  mysql_manager_submit(bg_rpl_load_gtid_slave_state, NULL);
+  if (likely(!abort_loop))
+  {
+    slave_background_thread_gtid_loaded= false;
+    mysql_manager_submit(bg_rpl_load_gtid_slave_state, NULL);
 
-  // hijacking global_rpl_thread_pool cond here - it's only once on startup
-  mysql_mutex_lock(&global_rpl_thread_pool.LOCK_rpl_thread_pool);
-  while (!slave_background_thread_gtid_loaded)
-    mysql_cond_wait(&global_rpl_thread_pool.COND_rpl_thread_pool,
-                    &global_rpl_thread_pool.LOCK_rpl_thread_pool);
-  mysql_mutex_unlock(&global_rpl_thread_pool.LOCK_rpl_thread_pool);
+    // hijacking global_rpl_thread_pool cond here - it's only once on startup
+    mysql_mutex_lock(&global_rpl_thread_pool.LOCK_rpl_thread_pool);
+    while (!slave_background_thread_gtid_loaded)
+      mysql_cond_wait(&global_rpl_thread_pool.COND_rpl_thread_pool,
+                      &global_rpl_thread_pool.LOCK_rpl_thread_pool);
+    mysql_mutex_unlock(&global_rpl_thread_pool.LOCK_rpl_thread_pool);
+  }
 
   /*
     This is called when mysqld starts. Before client connections are
@@ -713,12 +716,24 @@ int init_slave()
     goto err;
   }
 
+#ifndef _WIN32
+  DBUG_EXECUTE_IF("sigterm_before_add_master_info",
+                  {
+                    kill(getpid(), SIGTERM);
+                    while (!abort_loop)
+                      my_sleep(1000);
+                  });
+#endif
+
   if (master_info_index->add_master_info(active_mi, FALSE))
   {
     delete active_mi;
     active_mi= 0;
     goto err;
   }
+
+  if (unlikely(abort_loop))
+    goto end;
 
   /*
     If master_host is not specified, try to read it from the master_info file.
@@ -735,7 +750,7 @@ int init_slave()
 
   /* If server id is not set, start_slave_thread() will say it */
 
-  if (active_mi->host[0] && !opt_skip_slave_start)
+  if (active_mi->host[0] && !opt_skip_slave_start && !abort_loop)
   {
     int error;
     THD *thd= new THD(next_thread_id());
@@ -1422,7 +1437,8 @@ int start_slave_threads(THD *thd,
 void slave_prepare_for_shutdown()
 {
   mysql_mutex_lock(&LOCK_active_mi);
-  master_info_index->free_connections();
+  if (master_info_index)
+    master_info_index->free_connections();
   mysql_mutex_unlock(&LOCK_active_mi);
   stop_slave_deadlock_handler_thread();
   // It's safe to destruct worker pool now when

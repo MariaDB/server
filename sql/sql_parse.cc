@@ -4296,7 +4296,7 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
       into master_info_index
     */
     mysql_mutex_lock(&LOCK_active_mi);
-    if (!master_info_index)
+    if (unlikely(!master_info_index || abort_loop))
     {
       mysql_mutex_unlock(&LOCK_active_mi);
       my_error(ER_SERVER_SHUTDOWN, MYF(0));
