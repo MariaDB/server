@@ -1,0 +1,49 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-44457 With binlog in engine sending a large event can take
+# quadratic time and stall replication
+#
+connection slave;
+include/stop_slave.inc
+include/rpl_restart_server.inc [server_number=1 parameters: --performance-schema=on]
+connection slave;
+include/start_slave.inc
+connection master;
+CREATE TABLE t1 (a INT PRIMARY KEY, b LONGBLOB) ENGINE=InnoDB;
+connection slave;
+# A large event must not need one allocation for each chunk read
+connection master;
+INSERT INTO t1 VALUES (1, REPEAT('x', 8*1024*1024));
+connection slave;
+connection master;
+counted	few_allocations
+1	1
+# Several large events in one transaction, with small ones in between
+BEGIN;
+INSERT INTO t1 VALUES (2, REPEAT('a', 1024*1024));
+INSERT INTO t1 VALUES (3, 'small');
+INSERT INTO t1 VALUES (4, REPEAT('b', 4*1024*1024 + 1));
+INSERT INTO t1 VALUES (5, 'small');
+COMMIT;
+SELECT a, LENGTH(b), MD5(b) FROM t1 ORDER BY a;
+a	LENGTH(b)	MD5(b)
+1	8388608	2058fb53f643fcd58a8d83a05542392b
+2	1048576	7202826a7791073fe2787f0c94603278
+3	5	eb5c1399a871211c7e7ed732d15e3a8b
+4	4194305	30abffb3352ddfd22ccc9373a3f4871d
+5	5	eb5c1399a871211c7e7ed732d15e3a8b
+connection slave;
+SELECT a, LENGTH(b), MD5(b) FROM t1 ORDER BY a;
+a	LENGTH(b)	MD5(b)
+1	8388608	2058fb53f643fcd58a8d83a05542392b
+2	1048576	7202826a7791073fe2787f0c94603278
+3	5	eb5c1399a871211c7e7ed732d15e3a8b
+4	4194305	30abffb3352ddfd22ccc9373a3f4871d
+5	5	eb5c1399a871211c7e7ed732d15e3a8b
+# SHOW BINLOG EVENTS reads large events through the same function.
+# It lists one file at a time, so read every file.
+connection master;
+DROP TABLE t1;
+connection slave;
+include/rpl_end.inc
