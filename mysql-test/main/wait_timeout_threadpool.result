@@ -1,0 +1,9 @@
+#
+# MDEV-43092 Windows thread pool: wait_timeout not enforced after a long statement
+#
+connect  con1,localhost,root;
+SET SESSION wait_timeout= 1;
+SELECT SLEEP(2.1) AS sleep_result;
+sleep_result
+0
+connection default;
