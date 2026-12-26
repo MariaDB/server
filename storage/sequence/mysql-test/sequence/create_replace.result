@@ -1,0 +1,7 @@
+CREATE OR REPLACE TABLE seq_1_to_3 (a INT);
+ERROR 42000: This version of MariaDB doesn't yet support 'CREATE OR REPLACE TABLE'
+SELECT * FROM seq_1_to_3;
+seq
+1
+2
+3

@@ -75,6 +75,8 @@ public:
 
   int open(const char *name, int mode, uint test_if_locked) override;
   int close(void) override;
+  int rename_table(const char *, const char *) override
+  { return HA_ERR_WRONG_COMMAND; }
   int delete_table(const char *name) override
   {
     return 0;
