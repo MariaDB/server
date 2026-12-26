@@ -1,0 +1,1159 @@
+#
+# MDEV-40874 Wrong UPDATE change count for NULL fields on Aria
+#
+# A row that is already NULL and is assigned NULL is not changed. Aria
+# returned other data bytes for a NULL column than the SQL layer stores
+# in it, and the rows looked different.
+#
+# Assigning NULL to a column that is NULL: the second UPDATE changes
+# nothing
+create table t1 (c decimal(8,3)) engine=aria;
+insert into t1 values (5);
+update t1 set c= null;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+drop table t1;
+#
+# Every type that Aria does not store when the column is NULL, in every
+# row format. Each case runs four UPDATEs: NULL to NULL, NULL to the
+# default, the default to NULL and NULL to NULL again. The first and the
+# last change nothing. The two in the middle change the rows only when
+# the default is not NULL.
+#
+# decimal(8,3) , row_format=page
+create table t1 (id int, a int not null, c decimal(8,3) null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# time , row_format=page
+create table t1 (id int, a int not null, c time null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# datetime , row_format=page
+create table t1 (id int, a int not null, c datetime null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# binary(5) , row_format=page
+create table t1 (id int, a int not null, c binary(5) null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# char(5) , row_format=page
+create table t1 (id int, a int not null, c char(5) null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# varchar(8) , row_format=page
+create table t1 (id int, a int not null, c varchar(8) null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# blob , row_format=page
+create table t1 (id int, a int not null, c blob null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# int , row_format=page
+create table t1 (id int, a int not null, c int null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# decimal(8,3) , row_format=dynamic
+create table t1 (id int, a int not null, c decimal(8,3) null )
+engine=aria row_format=dynamic;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# time , row_format=dynamic
+create table t1 (id int, a int not null, c time null )
+engine=aria row_format=dynamic;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# datetime , row_format=dynamic
+create table t1 (id int, a int not null, c datetime null )
+engine=aria row_format=dynamic;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# binary(5) , row_format=dynamic
+create table t1 (id int, a int not null, c binary(5) null )
+engine=aria row_format=dynamic;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# decimal(8,3) , row_format=fixed
+create table t1 (id int, a int not null, c decimal(8,3) null )
+engine=aria row_format=fixed;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# time , row_format=fixed
+create table t1 (id int, a int not null, c time null )
+engine=aria row_format=fixed;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# datetime , row_format=fixed
+create table t1 (id int, a int not null, c datetime null )
+engine=aria row_format=fixed;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# binary(5) , row_format=fixed
+create table t1 (id int, a int not null, c binary(5) null )
+engine=aria row_format=fixed;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+#
+# Other precisions of the types, in the page row format: fractional
+# seconds, DECIMAL with more than one group of digits, and BINARY(n)
+# with n <= 3, which Aria does not fill with spaces. First without a
+# default, then with a default that is not NULL
+#
+# time(6) , row_format=page
+create table t1 (id int, a int not null, c time(6) null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# datetime(6) , row_format=page
+create table t1 (id int, a int not null, c datetime(6) null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# decimal(1,0) , row_format=page
+create table t1 (id int, a int not null, c decimal(1,0) null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# decimal(5,2) , row_format=page
+create table t1 (id int, a int not null, c decimal(5,2) null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# decimal(18,9) , row_format=page
+create table t1 (id int, a int not null, c decimal(18,9) null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# decimal(30,10) , row_format=page
+create table t1 (id int, a int not null, c decimal(30,10) null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# decimal(65,30) , row_format=page
+create table t1 (id int, a int not null, c decimal(65,30) null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# binary(1) , row_format=page
+create table t1 (id int, a int not null, c binary(1) null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# binary(2) , row_format=page
+create table t1 (id int, a int not null, c binary(2) null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# binary(3) , row_format=page
+create table t1 (id int, a int not null, c binary(3) null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# time(6) default '01:02:03.123456' , row_format=page
+create table t1 (id int, a int not null, c time(6) default '01:02:03.123456' null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# datetime(6) default '2020-01-01 10:00:00.123456' , row_format=page
+create table t1 (id int, a int not null, c datetime(6) default '2020-01-01 10:00:00.123456' null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# decimal(1,0) default 5 , row_format=page
+create table t1 (id int, a int not null, c decimal(1,0) default 5 null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# decimal(5,2) default 5 , row_format=page
+create table t1 (id int, a int not null, c decimal(5,2) default 5 null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# decimal(18,9) default 5 , row_format=page
+create table t1 (id int, a int not null, c decimal(18,9) default 5 null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# decimal(30,10) default 5 , row_format=page
+create table t1 (id int, a int not null, c decimal(30,10) default 5 null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# decimal(65,30) default 5 , row_format=page
+create table t1 (id int, a int not null, c decimal(65,30) default 5 null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# binary(1) default 'x' , row_format=page
+create table t1 (id int, a int not null, c binary(1) default 'x' null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# binary(2) default 'xy' , row_format=page
+create table t1 (id int, a int not null, c binary(2) default 'xy' null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# binary(3) default 'xyz' , row_format=page
+create table t1 (id int, a int not null, c binary(3) default 'xyz' null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+#
+# The same with a default that is not NULL, in every row format
+#
+# decimal(10,2) default 5 , row_format=page
+create table t1 (id int, a int not null, c decimal(10,2) default 5 null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# time default '01:02:03' , row_format=page
+create table t1 (id int, a int not null, c time default '01:02:03' null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# datetime default '2020-01-01 10:00:00' , row_format=page
+create table t1 (id int, a int not null, c datetime default '2020-01-01 10:00:00' null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# binary(5) default 'xy' , row_format=page
+create table t1 (id int, a int not null, c binary(5) default 'xy' null )
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# decimal(10,2) default 5 , row_format=dynamic
+create table t1 (id int, a int not null, c decimal(10,2) default 5 null )
+engine=aria row_format=dynamic;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# time default '01:02:03' , row_format=dynamic
+create table t1 (id int, a int not null, c time default '01:02:03' null )
+engine=aria row_format=dynamic;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# datetime default '2020-01-01 10:00:00' , row_format=dynamic
+create table t1 (id int, a int not null, c datetime default '2020-01-01 10:00:00' null )
+engine=aria row_format=dynamic;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# binary(5) default 'xy' , row_format=dynamic
+create table t1 (id int, a int not null, c binary(5) default 'xy' null )
+engine=aria row_format=dynamic;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# decimal(10,2) default 5 , row_format=fixed
+create table t1 (id int, a int not null, c decimal(10,2) default 5 null )
+engine=aria row_format=fixed;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# time default '01:02:03' , row_format=fixed
+create table t1 (id int, a int not null, c time default '01:02:03' null )
+engine=aria row_format=fixed;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# datetime default '2020-01-01 10:00:00' , row_format=fixed
+create table t1 (id int, a int not null, c datetime default '2020-01-01 10:00:00' null )
+engine=aria row_format=fixed;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# binary(5) default 'xy' , row_format=fixed
+create table t1 (id int, a int not null, c binary(5) default 'xy' null )
+engine=aria row_format=fixed;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+#
+# A column with a default that is not zero: the bytes of the default are
+# not what the SQL layer stores in a NULL column
+#
+create table t1 (id int, c decimal(10,2) null default 5,
+d time null default '01:02:03',
+e datetime null default '2020-01-01 10:00:00');
+alter table t1 engine=aria;
+insert into t1 values (1, null, null, null);
+update t1 set c= null, d= null, e= null;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+drop table t1;
+#
+# A table with a generated column: the columns that are not stored are
+# last in the record of the SQL layer
+#
+# time , k int as (a + 1) virtual, row_format=page
+create table t1 (id int, a int not null, c time null , k int as (a + 1) virtual)
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# decimal(8,3) , k int as (a + 1) virtual, row_format=page
+create table t1 (id int, a int not null, c decimal(8,3) null , k int as (a + 1) virtual)
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# time , k int as (a + 1) persistent, row_format=page
+create table t1 (id int, a int not null, c time null , k int as (a + 1) persistent)
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+# decimal(8,3) , k int as (a + 1) persistent, row_format=page
+create table t1 (id int, a int not null, c decimal(8,3) null , k int as (a + 1) persistent)
+engine=aria row_format=page;
+insert into t1 (id, a, c) values (1, 1, null), (2, 2, null);
+# NULL to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+update t1 set c= default;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+drop table t1;
+#
+# A change is still counted: only row 2 changes in the first UPDATE
+#
+create table t1 (id int, c decimal(8,3) null) engine=aria;
+insert into t1 values (1, null), (2, 5);
+update t1 set c= null;
+affected rows: 1
+info: Rows matched: 2  Changed: 1  Warnings: 0
+update t1 set c= 5 where id= 2;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+update t1 set c= 5 where id= 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+drop table t1;
+# End of 10.11 tests

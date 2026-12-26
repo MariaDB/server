@@ -11,8 +11,10 @@
 --echo # is NULL in both rows only when it compares the fields one by one for an
 --echo # engine that does not read whole rows (InnoDB, HA_PARTIAL_COLUMN_READ)
 --echo # or for a table with an ON UPDATE column. The other ways to compare do
---echo # not skip it: they pass on MyISAM, Aria and MEMORY because both records
---echo # hold zeros in a NULL field.
+--echo # not skip it: they pass because the engine returns the same data bytes
+--echo # for a NULL field as the SQL layer stores in it. MyISAM and MEMORY return
+--echo # the bytes that were written, and Aria fills the NULL columns from a
+--echo # record that the SQL layer makes (MARIA_SHARE::null_record).
 --echo # Three tables take the three ways to compare the old and the new row.
 --echo # Engines that read whole rows (MyISAM, Aria, MEMORY): in t1, which has
 --echo # only fixed length columns, the whole record is compared; in t2, which
@@ -59,5 +61,84 @@ SELECT * FROM t1;
 SELECT * FROM t2;
 SELECT a, n, v FROM t3;
 DROP TABLE t1, t2, t3;
+
+--echo #
+--echo # MDEV-40874 Wrong UPDATE change count for NULL fields on Aria
+--echo #
+--echo # UPDATE of a NULL field to NULL on a table with one column of each type.
+--echo # The data bytes of a NULL field are not stored by every engine, and
+--echo # some types do not have zero bytes in a NULL field. A table with only
+--echo # fixed length columns is compared as a whole record, and the table with
+--echo # a VARCHAR column is compared field by field.
+--echo # The procedure updates the rows that were inserted as NULL to NULL
+--echo # (from_insert), sets the column to its default (to_default), to NULL
+--echo # (to_null) and to NULL again (again). The columns with a default that is
+--echo # not NULL change in to_default and to_null, the others do not. The
+--echo # updates from_insert and again change nothing.
+--echo #
+
+DELIMITER $$;
+CREATE PROCEDURE p1(type TEXT)
+BEGIN
+  EXECUTE IMMEDIATE CONCAT('CREATE TABLE t1 (id INT, c ', type, ' NULL)');
+  INSERT INTO t1 VALUES (1, NULL), (2, NULL);
+  UPDATE t1 SET c= NULL;
+  SET @from_insert= ROW_COUNT();
+  UPDATE t1 SET c= DEFAULT;
+  SET @to_default= ROW_COUNT();
+  UPDATE t1 SET c= NULL;
+  SET @to_null= ROW_COUNT();
+  UPDATE t1 SET c= NULL;
+  SELECT type AS `type`, @from_insert AS `from_insert`,
+         @to_default AS `to_default`, @to_null AS `to_null`,
+         ROW_COUNT() AS `again`;
+  DROP TABLE t1;
+END;
+$$
+DELIMITER ;$$
+
+CALL p1("DECIMAL(8,3)");
+CALL p1("DECIMAL(10,2) DEFAULT 5");
+CALL p1("TIME");
+CALL p1("TIME DEFAULT '01:02:03'");
+CALL p1("DATETIME");
+CALL p1("DATETIME DEFAULT '2020-01-01 10:00:00'");
+CALL p1("TIMESTAMP NULL");
+CALL p1("DATE");
+CALL p1("YEAR");
+CALL p1("BINARY(5)");
+CALL p1("BINARY(5) DEFAULT 'xy'");
+CALL p1("CHAR(5)");
+CALL p1("VARCHAR(8)");
+CALL p1("VARBINARY(8)");
+CALL p1("TINYINT");
+CALL p1("BIGINT");
+CALL p1("FLOAT");
+CALL p1("DOUBLE");
+CALL p1("BIT(8)");
+CALL p1("ENUM('a','b')");
+CALL p1("SET('a','b')");
+CALL p1("TIME(6)");
+CALL p1("DATETIME(6)");
+CALL p1("DECIMAL(1,0)");
+CALL p1("DECIMAL(5,2)");
+CALL p1("DECIMAL(18,9)");
+CALL p1("DECIMAL(30,10)");
+CALL p1("DECIMAL(65,30)");
+CALL p1("BINARY(1)");
+CALL p1("BINARY(2)");
+CALL p1("BINARY(3)");
+CALL p1("TIME(6) DEFAULT '01:02:03.123456'");
+CALL p1("DATETIME(6) DEFAULT '2020-01-01 10:00:00.123456'");
+CALL p1("DECIMAL(1,0) DEFAULT 5");
+CALL p1("DECIMAL(5,2) DEFAULT 5");
+CALL p1("DECIMAL(18,9) DEFAULT 5");
+CALL p1("DECIMAL(30,10) DEFAULT 5");
+CALL p1("DECIMAL(65,30) DEFAULT 5");
+CALL p1("BINARY(1) DEFAULT 'x'");
+CALL p1("BINARY(2) DEFAULT 'xy'");
+CALL p1("BINARY(3) DEFAULT 'xyz'");
+
+DROP PROCEDURE p1;
 
 --echo # End of 10.11 tests

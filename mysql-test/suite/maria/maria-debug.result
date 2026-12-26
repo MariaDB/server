@@ -1,0 +1,27 @@
+#
+# MDEV-40874 Wrong UPDATE change count for NULL fields on Aria
+#
+# ha_maria::open() fails when the record with the NULL columns cannot be
+# allocated. The table can be opened and used when the memory is there.
+#
+create table t1 (id int, c decimal(8,3) null) engine=aria;
+insert into t1 values (1, null), (2, null);
+flush tables;
+set @@debug_dbug="+d,maria_null_record_oom";
+select * from t1;
+ERROR HY000: Got error 12 "Cannot allocate memory" from storage engine Aria
+update t1 set c= null;
+ERROR HY000: Got error 12 "Cannot allocate memory" from storage engine Aria
+set @@debug_dbug="";
+select * from t1;
+id	c
+1	NULL
+2	NULL
+update t1 set c= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+check table t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+drop table t1;
+# End of 10.11 tests

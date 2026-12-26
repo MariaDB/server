@@ -1,0 +1,196 @@
+--source include/have_maria.inc
+
+--echo #
+--echo # MDEV-40874 Wrong UPDATE change count for NULL fields on Aria
+--echo #
+--echo # A row that is already NULL and is assigned NULL is not changed. Aria
+--echo # returned other data bytes for a NULL column than the SQL layer stores
+--echo # in it, and the rows looked different.
+--echo #
+
+--echo # Assigning NULL to a column that is NULL: the second UPDATE changes
+--echo # nothing
+create table t1 (c decimal(8,3)) engine=aria;
+insert into t1 values (5);
+--enable_info
+update t1 set c= null;
+update t1 set c= null;
+--disable_info
+drop table t1;
+
+--echo #
+--echo # Every type that Aria does not store when the column is NULL, in every
+--echo # row format. Each case runs four UPDATEs: NULL to NULL, NULL to the
+--echo # default, the default to NULL and NULL to NULL again. The first and the
+--echo # last change nothing. The two in the middle change the rows only when
+--echo # the default is not NULL.
+--echo #
+
+--let $extra=
+--let $row_format= page
+--let $type= decimal(8,3)
+--source suite/maria/update_null_unchanged.inc
+--let $type= time
+--source suite/maria/update_null_unchanged.inc
+--let $type= datetime
+--source suite/maria/update_null_unchanged.inc
+--let $type= binary(5)
+--source suite/maria/update_null_unchanged.inc
+--let $type= char(5)
+--source suite/maria/update_null_unchanged.inc
+--let $type= varchar(8)
+--source suite/maria/update_null_unchanged.inc
+--let $type= blob
+--source suite/maria/update_null_unchanged.inc
+--let $type= int
+--source suite/maria/update_null_unchanged.inc
+
+--let $row_format= dynamic
+--let $type= decimal(8,3)
+--source suite/maria/update_null_unchanged.inc
+--let $type= time
+--source suite/maria/update_null_unchanged.inc
+--let $type= datetime
+--source suite/maria/update_null_unchanged.inc
+--let $type= binary(5)
+--source suite/maria/update_null_unchanged.inc
+
+--let $row_format= fixed
+--let $type= decimal(8,3)
+--source suite/maria/update_null_unchanged.inc
+--let $type= time
+--source suite/maria/update_null_unchanged.inc
+--let $type= datetime
+--source suite/maria/update_null_unchanged.inc
+--let $type= binary(5)
+--source suite/maria/update_null_unchanged.inc
+
+--echo #
+--echo # Other precisions of the types, in the page row format: fractional
+--echo # seconds, DECIMAL with more than one group of digits, and BINARY(n)
+--echo # with n <= 3, which Aria does not fill with spaces. First without a
+--echo # default, then with a default that is not NULL
+--echo #
+
+--let $extra=
+--let $row_format= page
+--let $type= time(6)
+--source suite/maria/update_null_unchanged.inc
+--let $type= datetime(6)
+--source suite/maria/update_null_unchanged.inc
+--let $type= decimal(1,0)
+--source suite/maria/update_null_unchanged.inc
+--let $type= decimal(5,2)
+--source suite/maria/update_null_unchanged.inc
+--let $type= decimal(18,9)
+--source suite/maria/update_null_unchanged.inc
+--let $type= decimal(30,10)
+--source suite/maria/update_null_unchanged.inc
+--let $type= decimal(65,30)
+--source suite/maria/update_null_unchanged.inc
+--let $type= binary(1)
+--source suite/maria/update_null_unchanged.inc
+--let $type= binary(2)
+--source suite/maria/update_null_unchanged.inc
+--let $type= binary(3)
+--source suite/maria/update_null_unchanged.inc
+
+--let $type= time(6) default '01:02:03.123456'
+--source suite/maria/update_null_unchanged.inc
+--let $type= datetime(6) default '2020-01-01 10:00:00.123456'
+--source suite/maria/update_null_unchanged.inc
+--let $type= decimal(1,0) default 5
+--source suite/maria/update_null_unchanged.inc
+--let $type= decimal(5,2) default 5
+--source suite/maria/update_null_unchanged.inc
+--let $type= decimal(18,9) default 5
+--source suite/maria/update_null_unchanged.inc
+--let $type= decimal(30,10) default 5
+--source suite/maria/update_null_unchanged.inc
+--let $type= decimal(65,30) default 5
+--source suite/maria/update_null_unchanged.inc
+--let $type= binary(1) default 'x'
+--source suite/maria/update_null_unchanged.inc
+--let $type= binary(2) default 'xy'
+--source suite/maria/update_null_unchanged.inc
+--let $type= binary(3) default 'xyz'
+--source suite/maria/update_null_unchanged.inc
+
+--echo #
+--echo # The same with a default that is not NULL, in every row format
+--echo #
+
+--let $extra=
+--let $row_format= page
+--let $type= decimal(10,2) default 5
+--source suite/maria/update_null_unchanged.inc
+--let $type= time default '01:02:03'
+--source suite/maria/update_null_unchanged.inc
+--let $type= datetime default '2020-01-01 10:00:00'
+--source suite/maria/update_null_unchanged.inc
+--let $type= binary(5) default 'xy'
+--source suite/maria/update_null_unchanged.inc
+
+--let $row_format= dynamic
+--let $type= decimal(10,2) default 5
+--source suite/maria/update_null_unchanged.inc
+--let $type= time default '01:02:03'
+--source suite/maria/update_null_unchanged.inc
+--let $type= datetime default '2020-01-01 10:00:00'
+--source suite/maria/update_null_unchanged.inc
+--let $type= binary(5) default 'xy'
+--source suite/maria/update_null_unchanged.inc
+
+--let $row_format= fixed
+--let $type= decimal(10,2) default 5
+--source suite/maria/update_null_unchanged.inc
+--let $type= time default '01:02:03'
+--source suite/maria/update_null_unchanged.inc
+--let $type= datetime default '2020-01-01 10:00:00'
+--source suite/maria/update_null_unchanged.inc
+--let $type= binary(5) default 'xy'
+--source suite/maria/update_null_unchanged.inc
+
+--echo #
+--echo # A column with a default that is not zero: the bytes of the default are
+--echo # not what the SQL layer stores in a NULL column
+--echo #
+create table t1 (id int, c decimal(10,2) null default 5,
+                 d time null default '01:02:03',
+                 e datetime null default '2020-01-01 10:00:00');
+alter table t1 engine=aria;
+insert into t1 values (1, null, null, null);
+--enable_info
+update t1 set c= null, d= null, e= null;
+--disable_info
+drop table t1;
+
+--echo #
+--echo # A table with a generated column: the columns that are not stored are
+--echo # last in the record of the SQL layer
+--echo #
+--let $row_format= page
+--let $type= time
+--let $extra= , k int as (a + 1) virtual
+--source suite/maria/update_null_unchanged.inc
+--let $type= decimal(8,3)
+--source suite/maria/update_null_unchanged.inc
+--let $extra= , k int as (a + 1) persistent
+--let $type= time
+--source suite/maria/update_null_unchanged.inc
+--let $type= decimal(8,3)
+--source suite/maria/update_null_unchanged.inc
+
+--echo #
+--echo # A change is still counted: only row 2 changes in the first UPDATE
+--echo #
+create table t1 (id int, c decimal(8,3) null) engine=aria;
+insert into t1 values (1, null), (2, 5);
+--enable_info
+update t1 set c= null;
+update t1 set c= 5 where id= 2;
+update t1 set c= 5 where id= 1;
+--disable_info
+drop table t1;
+
+--echo # End of 10.11 tests

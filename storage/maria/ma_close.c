@@ -288,6 +288,7 @@ void free_maria_share(MARIA_SHARE *share)
       mysql_mutex_unlock(&share->intern_lock);
     ma_crypt_free(share);
     my_free(share->s3_path);
+    my_free(share->null_record);
     (void) mysql_mutex_destroy(&share->intern_lock);
     (void) mysql_mutex_destroy(&share->close_lock);
     (void) mysql_cond_destroy(&share->key_del_cond);

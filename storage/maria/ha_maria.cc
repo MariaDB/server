@@ -1114,6 +1114,63 @@ uint ha_maria::max_supported_key_length() const
 
 /* Name is here without an extension */
 
+/**
+  Build MARIA_SHARE::null_record for a table with NULLable columns.
+
+  The record is made by TABLE::make_null_record(). A row that is read back
+  then has the same bytes in its NULL fields as the row that the SQL layer
+  assigned NULL to, so comparing the two records binary does not report a row
+  that did not change as changed.
+
+  The record is shared by all handlers of the table. It is built once, by the
+  first handler that opens the table, and freed together with the share.
+
+  @retval false  The record is available, or the table needs none
+  @retval true   Out of memory, the error is reported
+*/
+
+static bool make_null_record(TABLE *table, MARIA_SHARE *share)
+{
+  DBUG_ASSERT(maria_needs_null_record(share));
+  bool error= false;
+
+  /*
+    The columns that are not stored are last in the record of the SQL layer:
+    the stored part is the record of the table. A table can have another
+    record length, for example an INFORMATION_SCHEMA temporary table that has
+    only some of the columns of the table definition. Its rows are read as
+    they are stored.
+  */
+  if (table->s->stored_rec_length != share->base.reclength)
+    return false;
+
+  /*
+    The record is built under the lock, so that only one of the handlers that
+    open the table at the same time builds it. It is made visible to the
+    readers when it is complete.
+  */
+  mysql_mutex_lock(&share->intern_lock);
+  if (!share->null_record)
+  {
+    uchar *buff= NULL;
+    if (DBUG_IF("maria_null_record_oom"))
+      my_errno= ENOMEM;
+    else
+      buff= (uchar*) my_malloc(PSI_INSTRUMENT_ME, table->s->reclength,
+                               MYF(MY_WME));
+    if (buff)
+    {
+      table->make_null_record(buff);
+      share->null_record= buff;
+    }
+    else
+      error= true;
+  }
+  mysql_mutex_unlock(&share->intern_lock);
+  return error;
+}
+
+
 int ha_maria::open(const char *name, int mode, uint test_if_locked)
 {
   uint i;
@@ -1162,6 +1219,13 @@ int ha_maria::open(const char *name, int mode, uint test_if_locked)
     file->s->options|= HA_OPTION_READ_ONLY_DATA;
 
   file->s->chst_invalidator= query_cache_invalidate_by_MyISAM_filename_ref;
+  if (maria_needs_null_record(file->s) && make_null_record(table, file->s))
+  {
+    int error= my_errno ? my_errno : HA_ERR_OUT_OF_MEM;
+    maria_close(file);
+    file= 0;
+    return error;
+  }
   /* Set external_ref, mainly for temporary tables */
   file->external_ref= (void*) table;            // For ma_killed()
 

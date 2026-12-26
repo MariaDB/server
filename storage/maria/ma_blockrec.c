@@ -4705,6 +4705,37 @@ static inline my_bool read_long_data(MARIA_HA *info, uchar *to, ulong length,
 }
 
 
+/**
+  Set the data of an empty or NULL column of a row that is read, when there is
+  no data to take it from: zero filled, or space filled for CHAR.
+*/
+
+static void fill_empty_column(const MARIA_COLUMNDEF *column, uchar *record)
+{
+  bfill(record + column->offset, column->fill_length,
+        column->type == FIELD_SKIP_ENDSPACE ? ' ' : 0);
+}
+
+
+/**
+  Set the data of a NULL column of a row that is read.
+
+  The data is what the SQL layer stores in a NULL field, when the SQL layer
+  has provided it in MARIA_SHARE::null_record. Otherwise the column is filled
+  as an empty column.
+*/
+
+static void fill_null_column(const MARIA_SHARE *share,
+                             const MARIA_COLUMNDEF *column, uchar *record)
+{
+  if (share->null_record)
+    memcpy(record + column->offset, share->null_record + column->offset,
+           column->fill_length);
+  else
+    fill_empty_column(column, record);
+}
+
+
 /*
   Read a record from page (helper function for _ma_read_block_record())
 
@@ -4880,12 +4911,21 @@ int _ma_read_block_record2(MARIA_HA *info, uchar *record,
     enum en_fieldtype type= column->type;
     uchar *field_pos= record + column->offset;
     /* First check if field is present in record */
-    if ((record[column->null_pos] & column->null_bit) ||
-        (column->empty_bit &&
-         (cur_row->empty_bits[column->empty_pos] & column->empty_bit)))
+    if (record[column->null_pos] & column->null_bit)
     {
-      bfill(record + column->offset, column->fill_length,
-            type == FIELD_SKIP_ENDSPACE ? ' ' : 0);
+      /* The value is NULL: the row stores no data for the column */
+      fill_null_column(share, column, record);
+      continue;
+    }
+    if (column->empty_bit &&
+        (cur_row->empty_bits[column->empty_pos] & column->empty_bit))
+    {
+      /*
+        The value is not NULL, but the row stores no data for it: a number
+        with all bytes zero, a CHAR with only spaces, or an empty VARCHAR or
+        BLOB
+      */
+      fill_empty_column(column, record);
       continue;
     }
     switch (type) {

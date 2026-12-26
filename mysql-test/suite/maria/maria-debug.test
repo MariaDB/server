@@ -1,0 +1,29 @@
+--source include/have_debug.inc
+--source include/have_maria.inc
+
+--echo #
+--echo # MDEV-40874 Wrong UPDATE change count for NULL fields on Aria
+--echo #
+--echo # ha_maria::open() fails when the record with the NULL columns cannot be
+--echo # allocated. The table can be opened and used when the memory is there.
+--echo #
+
+create table t1 (id int, c decimal(8,3) null) engine=aria;
+insert into t1 values (1, null), (2, null);
+flush tables;
+
+set @@debug_dbug="+d,maria_null_record_oom";
+--error ER_GET_ERRNO
+select * from t1;
+--error ER_GET_ERRNO
+update t1 set c= null;
+set @@debug_dbug="";
+
+select * from t1;
+--enable_info
+update t1 set c= null;
+--disable_info
+check table t1;
+drop table t1;
+
+--echo # End of 10.11 tests

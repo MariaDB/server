@@ -9,8 +9,10 @@
 # is NULL in both rows only when it compares the fields one by one for an
 # engine that does not read whole rows (InnoDB, HA_PARTIAL_COLUMN_READ)
 # or for a table with an ON UPDATE column. The other ways to compare do
-# not skip it: they pass on MyISAM, Aria and MEMORY because both records
-# hold zeros in a NULL field.
+# not skip it: they pass because the engine returns the same data bytes
+# for a NULL field as the SQL layer stores in it. MyISAM and MEMORY return
+# the bytes that were written, and Aria fills the NULL columns from a
+# record that the SQL layer makes (MARIA_SHARE::null_record).
 # Three tables take the three ways to compare the old and the new row.
 # Engines that read whole rows (MyISAM, Aria, MEMORY): in t1, which has
 # only fixed length columns, the whole record is compared; in t2, which
@@ -90,4 +92,159 @@ SELECT a, n, v FROM t3;
 a	n	v
 1	NULL	2
 DROP TABLE t1, t2, t3;
+#
+# MDEV-40874 Wrong UPDATE change count for NULL fields on Aria
+#
+# UPDATE of a NULL field to NULL on a table with one column of each type.
+# The data bytes of a NULL field are not stored by every engine, and
+# some types do not have zero bytes in a NULL field. A table with only
+# fixed length columns is compared as a whole record, and the table with
+# a VARCHAR column is compared field by field.
+# The procedure updates the rows that were inserted as NULL to NULL
+# (from_insert), sets the column to its default (to_default), to NULL
+# (to_null) and to NULL again (again). The columns with a default that is
+# not NULL change in to_default and to_null, the others do not. The
+# updates from_insert and again change nothing.
+#
+CREATE PROCEDURE p1(type TEXT)
+BEGIN
+EXECUTE IMMEDIATE CONCAT('CREATE TABLE t1 (id INT, c ', type, ' NULL)');
+INSERT INTO t1 VALUES (1, NULL), (2, NULL);
+UPDATE t1 SET c= NULL;
+SET @from_insert= ROW_COUNT();
+UPDATE t1 SET c= DEFAULT;
+SET @to_default= ROW_COUNT();
+UPDATE t1 SET c= NULL;
+SET @to_null= ROW_COUNT();
+UPDATE t1 SET c= NULL;
+SELECT type AS `type`, @from_insert AS `from_insert`,
+@to_default AS `to_default`, @to_null AS `to_null`,
+ROW_COUNT() AS `again`;
+DROP TABLE t1;
+END;
+$$
+CALL p1("DECIMAL(8,3)");
+type	from_insert	to_default	to_null	again
+DECIMAL(8,3)	0	0	0	0
+CALL p1("DECIMAL(10,2) DEFAULT 5");
+type	from_insert	to_default	to_null	again
+DECIMAL(10,2) DEFAULT 5	0	2	2	0
+CALL p1("TIME");
+type	from_insert	to_default	to_null	again
+TIME	0	0	0	0
+CALL p1("TIME DEFAULT '01:02:03'");
+type	from_insert	to_default	to_null	again
+TIME DEFAULT '01:02:03'	0	2	2	0
+CALL p1("DATETIME");
+type	from_insert	to_default	to_null	again
+DATETIME	0	0	0	0
+CALL p1("DATETIME DEFAULT '2020-01-01 10:00:00'");
+type	from_insert	to_default	to_null	again
+DATETIME DEFAULT '2020-01-01 10:00:00'	0	2	2	0
+CALL p1("TIMESTAMP NULL");
+type	from_insert	to_default	to_null	again
+TIMESTAMP NULL	0	0	0	0
+CALL p1("DATE");
+type	from_insert	to_default	to_null	again
+DATE	0	0	0	0
+CALL p1("YEAR");
+type	from_insert	to_default	to_null	again
+YEAR	0	0	0	0
+CALL p1("BINARY(5)");
+type	from_insert	to_default	to_null	again
+BINARY(5)	0	0	0	0
+CALL p1("BINARY(5) DEFAULT 'xy'");
+type	from_insert	to_default	to_null	again
+BINARY(5) DEFAULT 'xy'	0	2	2	0
+CALL p1("CHAR(5)");
+type	from_insert	to_default	to_null	again
+CHAR(5)	0	0	0	0
+CALL p1("VARCHAR(8)");
+type	from_insert	to_default	to_null	again
+VARCHAR(8)	0	0	0	0
+CALL p1("VARBINARY(8)");
+type	from_insert	to_default	to_null	again
+VARBINARY(8)	0	0	0	0
+CALL p1("TINYINT");
+type	from_insert	to_default	to_null	again
+TINYINT	0	0	0	0
+CALL p1("BIGINT");
+type	from_insert	to_default	to_null	again
+BIGINT	0	0	0	0
+CALL p1("FLOAT");
+type	from_insert	to_default	to_null	again
+FLOAT	0	0	0	0
+CALL p1("DOUBLE");
+type	from_insert	to_default	to_null	again
+DOUBLE	0	0	0	0
+CALL p1("BIT(8)");
+type	from_insert	to_default	to_null	again
+BIT(8)	0	0	0	0
+CALL p1("ENUM('a','b')");
+type	from_insert	to_default	to_null	again
+ENUM('a','b')	0	0	0	0
+CALL p1("SET('a','b')");
+type	from_insert	to_default	to_null	again
+SET('a','b')	0	0	0	0
+CALL p1("TIME(6)");
+type	from_insert	to_default	to_null	again
+TIME(6)	0	0	0	0
+CALL p1("DATETIME(6)");
+type	from_insert	to_default	to_null	again
+DATETIME(6)	0	0	0	0
+CALL p1("DECIMAL(1,0)");
+type	from_insert	to_default	to_null	again
+DECIMAL(1,0)	0	0	0	0
+CALL p1("DECIMAL(5,2)");
+type	from_insert	to_default	to_null	again
+DECIMAL(5,2)	0	0	0	0
+CALL p1("DECIMAL(18,9)");
+type	from_insert	to_default	to_null	again
+DECIMAL(18,9)	0	0	0	0
+CALL p1("DECIMAL(30,10)");
+type	from_insert	to_default	to_null	again
+DECIMAL(30,10)	0	0	0	0
+CALL p1("DECIMAL(65,30)");
+type	from_insert	to_default	to_null	again
+DECIMAL(65,30)	0	0	0	0
+CALL p1("BINARY(1)");
+type	from_insert	to_default	to_null	again
+BINARY(1)	0	0	0	0
+CALL p1("BINARY(2)");
+type	from_insert	to_default	to_null	again
+BINARY(2)	0	0	0	0
+CALL p1("BINARY(3)");
+type	from_insert	to_default	to_null	again
+BINARY(3)	0	0	0	0
+CALL p1("TIME(6) DEFAULT '01:02:03.123456'");
+type	from_insert	to_default	to_null	again
+TIME(6) DEFAULT '01:02:03.123456'	0	2	2	0
+CALL p1("DATETIME(6) DEFAULT '2020-01-01 10:00:00.123456'");
+type	from_insert	to_default	to_null	again
+DATETIME(6) DEFAULT '2020-01-01 10:00:00.123456'	0	2	2	0
+CALL p1("DECIMAL(1,0) DEFAULT 5");
+type	from_insert	to_default	to_null	again
+DECIMAL(1,0) DEFAULT 5	0	2	2	0
+CALL p1("DECIMAL(5,2) DEFAULT 5");
+type	from_insert	to_default	to_null	again
+DECIMAL(5,2) DEFAULT 5	0	2	2	0
+CALL p1("DECIMAL(18,9) DEFAULT 5");
+type	from_insert	to_default	to_null	again
+DECIMAL(18,9) DEFAULT 5	0	2	2	0
+CALL p1("DECIMAL(30,10) DEFAULT 5");
+type	from_insert	to_default	to_null	again
+DECIMAL(30,10) DEFAULT 5	0	2	2	0
+CALL p1("DECIMAL(65,30) DEFAULT 5");
+type	from_insert	to_default	to_null	again
+DECIMAL(65,30) DEFAULT 5	0	2	2	0
+CALL p1("BINARY(1) DEFAULT 'x'");
+type	from_insert	to_default	to_null	again
+BINARY(1) DEFAULT 'x'	0	2	2	0
+CALL p1("BINARY(2) DEFAULT 'xy'");
+type	from_insert	to_default	to_null	again
+BINARY(2) DEFAULT 'xy'	0	2	2	0
+CALL p1("BINARY(3) DEFAULT 'xyz'");
+type	from_insert	to_default	to_null	again
+BINARY(3) DEFAULT 'xyz'	0	2	2	0
+DROP PROCEDURE p1;
 # End of 10.11 tests

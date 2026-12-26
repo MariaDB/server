@@ -787,6 +787,15 @@ typedef struct st_maria_share
   my_bool has_null_fields;
   my_bool has_varchar_fields;           /* If table has varchar fields */
   /*
+    A record in the layout of the table's rows, where every NULLable column
+    holds the bytes that the SQL layer stores in a NULL field (Field::reset()).
+    _ma_read_block_record2() copies the bytes of a NULL column from it, so a
+    row that was read back is binary identical to the row that was written.
+    NULL if the SQL layer did not provide it (aria_chk, recovery); NULL
+    columns are then zero filled.
+  */
+  uchar *null_record;
+  /*
     Set to 1 if open_count was wrong at open. Set to avoid asserts for
     wrong open count on close.
   */
@@ -848,6 +857,18 @@ typedef struct st_maria_share
   uint last_insert_page;
   pgcache_page_no_t last_insert_bitmap;
 } MARIA_SHARE;
+
+/**
+  Whether the table keeps MARIA_SHARE::null_record: only the page (block)
+  format drops the data of NULL columns when it stores a row and fills it in
+  again when the row is read.
+*/
+
+static inline my_bool maria_needs_null_record(const MARIA_SHARE *share)
+{
+  return share->has_null_fields && share->data_file_type == BLOCK_RECORD;
+}
+
 
 
 typedef uchar MARIA_BITMAP_BUFFER;
