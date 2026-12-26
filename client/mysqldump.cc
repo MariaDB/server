@@ -239,6 +239,7 @@ TYPELIB compatible_mode_typelib= CREATE_TYPELIB_FOR(compatible_mode_names);
 #define MED_ENGINES "MRG_MyISAM, MRG_ISAM, CONNECT, OQGRAPH, SPIDER, VP, FEDERATED"
 
 static HASH ignore_table, ignore_data;
+static my_bool ignore_general_log= 0, ignore_slow_log= 0;
 
 static HASH ignore_database;
 
@@ -981,8 +982,17 @@ get_one_option(const struct my_option *opt,
       fprintf(stderr, "Illegal use of option --ignore-table=<database>.<table>\n");
       exit(1);
     }
-    if (my_hash_insert(&ignore_table,
-                    (uchar*)my_strdup(PSI_NOT_INSTRUMENTED, argument, MYF(0))))
+    /*
+      The log tables are already in ignore_table to skip locking and data.
+      An explicit --ignore-table also excludes their definitions.
+    */
+    if (!my_strcasecmp(charset_info, argument, "mysql.general_log"))
+      ignore_general_log= 1;
+    else if (!my_strcasecmp(charset_info, argument, "mysql.slow_log"))
+      ignore_slow_log= 1;
+    else if (my_hash_insert(&ignore_table,
+                            (uchar*) my_strdup(PSI_NOT_INSTRUMENTED,
+                                               argument, MYF(0))))
       exit(EX_EOM);
     break;
   }
@@ -5575,15 +5585,17 @@ static void dump_first_mysql_tables(char *database)
   char ignore_flag;
   DBUG_ENTER("dump_first_mysql_tables");
 
-  if (!get_table_structure((char *) "general_log",
-                           database, table_type, &ignore_flag, NULL) )
+  if (!ignore_general_log &&
+      !get_table_structure("general_log", database, table_type,
+                           &ignore_flag, NULL))
     verbose_msg("-- Warning: get_table_structure() failed with some internal "
                 "error for 'general_log' table\n");
-  if (!get_table_structure((char *) "slow_log",
-                           database, table_type, &ignore_flag, NULL) )
+  if (!ignore_slow_log &&
+      !get_table_structure("slow_log", database, table_type,
+                           &ignore_flag, NULL))
     verbose_msg("-- Warning: get_table_structure() failed with some internal "
                 "error for 'slow_log' table\n");
-  /* general and slow query logs exist now */
+  // Restore log output even when both log tables were excluded.
   if (opt_drop_database)
     fprintf(md_result_file,
             "\n/*!50106 SET GLOBAL LOG_OUTPUT=@save_log_output*/;\n\n");
