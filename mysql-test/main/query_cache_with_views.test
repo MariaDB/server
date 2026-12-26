@@ -159,6 +159,33 @@ DROP TABLE t2;
 DROP VIEW t1_view;
 SET AUTOCOMMIT=DEFAULT;
 
+--echo #
+--echo # MDEV-42660 Server-wide hang: deadlock between CREATE USER and
+--echo # a query cache hit
+--echo #
+
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1);
+CREATE VIEW mysql.v1 AS SELECT a FROM test.t1;
+USE mysql;
+
+--echo # A view in the mysql database is cached and must be invalidated
+--disable_ps2_protocol
+--disable_cursor_protocol
+SELECT * FROM v1;
+SHOW STATUS LIKE 'Qcache_queries_in_cache';
+CREATE OR REPLACE VIEW v1 AS SELECT a + 1 AS a FROM test.t1;
+SHOW STATUS LIKE 'Qcache_queries_in_cache';
+SELECT * FROM v1;
+--enable_cursor_protocol
+--enable_ps2_protocol
+
+DROP VIEW v1;
+USE test;
+DROP TABLE t1;
+
+--echo # End of 10.11 tests
+
 # Reset default environment.
 set GLOBAL query_cache_size=@save_query_cache_size;
 set GLOBAL query_cache_type=@save_query_cache_type;
