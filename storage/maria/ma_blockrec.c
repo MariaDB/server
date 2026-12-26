@@ -4705,6 +4705,56 @@ static inline my_bool read_long_data(MARIA_HA *info, uchar *to, ulong length,
 }
 
 
+/**
+  Set the data of an empty or NULL column of a row that is read, when there is
+  no data to take it from: zero filled, or space filled for FIELD_SKIP_ENDSPACE
+  (a CHAR or BINARY column longer than 3 bytes).
+*/
+
+static void fill_empty_column(const MARIA_COLUMNDEF *column, uchar *record)
+{
+  bfill(record + column->offset, column->fill_length,
+        column->type == FIELD_SKIP_ENDSPACE ? ' ' : 0);
+}
+
+
+/**
+  Set the data of a NULL column of a row that is read.
+
+  The data is what the SQL layer stores in a NULL field, when the SQL layer
+  has provided it in MARIA_SHARE::null_record. Otherwise the column is filled
+  as an empty column.
+
+  @param null_record  MARIA_SHARE::null_record
+*/
+
+static inline void fill_null_column(const uchar *null_record,
+                                    const MARIA_COLUMNDEF *column,
+                                    uchar *record)
+{
+  if (null_record)
+  {
+    size_t length= column->fill_length;
+    if (length > MY_MEMCPY_SHORT_MAX)
+    {
+      /*
+        Too long for my_memcpy_short(). Most such columns are one byte
+        repeated, which memset() writes without reading null_record.
+      */
+      if (column->null_fill_is_uniform)
+        memset(record + column->offset, column->null_fill_byte, length);
+      else
+        memcpy(record + column->offset, null_record + column->offset, length);
+    }
+    else
+      my_memcpy_short(record + column->offset, null_record + column->offset,
+                      length);
+  }
+  else
+    fill_empty_column(column, record);
+}
+
+
 /*
   Read a record from page (helper function for _ma_read_block_record())
 
@@ -4737,6 +4787,7 @@ int _ma_read_block_record2(MARIA_HA *info, uchar *record,
                            uchar *data, uchar *end_of_data)
 {
   MARIA_SHARE *share= info->s;
+  const uchar *null_record= share->null_record;
   uchar *field_length_data= 0, *UNINIT_VAR(blob_buffer), *start_of_data;
   uint flag, null_bytes, cur_null_bytes, row_extents, field_lengths;
   my_bool found_blob= 0;
@@ -4880,12 +4931,22 @@ int _ma_read_block_record2(MARIA_HA *info, uchar *record,
     enum en_fieldtype type= column->type;
     uchar *field_pos= record + column->offset;
     /* First check if field is present in record */
-    if ((record[column->null_pos] & column->null_bit) ||
-        (column->empty_bit &&
-         (cur_row->empty_bits[column->empty_pos] & column->empty_bit)))
+    if (record[column->null_pos] & column->null_bit)
     {
-      bfill(record + column->offset, column->fill_length,
-            type == FIELD_SKIP_ENDSPACE ? ' ' : 0);
+      /* The value is NULL: the row stores no data for the column */
+      fill_null_column(null_record, column, record);
+      continue;
+    }
+    if (column->empty_bit &&
+        (cur_row->empty_bits[column->empty_pos] & column->empty_bit))
+    {
+      /*
+        The value is not NULL, but the row stores no data for it: a
+        FIELD_SKIP_ZERO column whose bytes are all zero, a FIELD_SKIP_ENDSPACE
+        column (a CHAR or BINARY column longer than 3 bytes) with only spaces,
+        or an empty VARCHAR or BLOB
+      */
+      fill_empty_column(column, record);
       continue;
     }
     switch (type) {
@@ -7202,8 +7263,7 @@ my_bool _ma_apply_undo_row_delete(MARIA_HA *info, LSN undo_lsn,
       else
         *blob_lengths++= 0;
       if (share->calc_checksum)
-        bfill(record + column->offset, column->fill_length,
-              column->type == FIELD_SKIP_ENDSPACE ? ' ' : 0);
+        fill_empty_column(column, record);
       continue;
     }
     switch (column->type) {
@@ -7428,8 +7488,7 @@ my_bool _ma_apply_undo_row_update(MARIA_HA *info, LSN undo_lsn,
       if (!(field_length= ma_get_length(&field_length_data)))
       {
         /* Null field or empty field */
-        bfill(orig_field_pos, column->fill_length,
-              column->type == FIELD_SKIP_ENDSPACE ? ' ' : 0);
+        fill_empty_column(column, orig_record);
         continue;
       }
     }

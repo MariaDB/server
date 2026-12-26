@@ -30,6 +30,7 @@
 #include <myisampack.h>				/* packing of keys */
 #include <my_tree.h>
 #include <my_bitmap.h>
+#include <my_memcpy_short.h>
 #include <my_pthread.h>
 #include <thr_lock.h>
 #include <hash.h>
@@ -787,6 +788,25 @@ typedef struct st_maria_share
   my_bool has_null_fields;
   my_bool has_varchar_fields;           /* If table has varchar fields */
   /*
+    A record in the SQL layer's record layout, TABLE_SHARE::reclength bytes
+    long. It includes the columns that Aria does not store, which are last
+    in the record: only the first MARIA_SHARE::base.reclength bytes match
+    the Aria row. Every column holds the bytes of Field::reset() (the
+    bytes of a field that is assigned NULL: zeros for most types, spaces
+    for CHAR, a packed zero for DECIMAL):
+    - a NULLable column: _ma_read_block_record2() copies these bytes into
+      the row when the column is NULL;
+    - a NOT NULL column: the same bytes, and they are never used.
+    A column longer than MY_MEMCPY_SHORT_MAX whose data is one byte
+    repeated has MARIA_COLUMNDEF::null_fill_is_uniform set, and is filled
+    with that byte.
+    NULL if the table needs none (see ha_maria::needs_null_record()) or if
+    the SQL layer did not provide it (aria_chk, recovery). A NULL column is
+    then filled as an empty column: with zeros, or with spaces for
+    FIELD_SKIP_ENDSPACE.
+  */
+  uchar *null_record;
+  /*
     Set to 1 if open_count was wrong at open. Set to avoid asserts for
     wrong open count on close.
   */
@@ -848,6 +868,18 @@ typedef struct st_maria_share
   uint last_insert_page;
   pgcache_page_no_t last_insert_bitmap;
 } MARIA_SHARE;
+
+/**
+  Whether the row format drops the data of NULL columns: only the page (block)
+  format does. It does not store them when it writes a row and fills them in
+  again when the row is read.
+*/
+
+static inline my_bool maria_share_drops_null_data(const MARIA_SHARE *share)
+{
+  return share->has_null_fields && share->data_file_type == BLOCK_RECORD;
+}
+
 
 
 typedef uchar MARIA_BITMAP_BUFFER;

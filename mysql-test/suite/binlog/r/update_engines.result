@@ -63,4 +63,36 @@ affected rows: 0
 info: Rows matched: 1  Changed: 0  Warnings: 0
 # Nothing is logged
 drop table t1;
+#
+# MDEV-40874 Wrong UPDATE change count for NULL fields on Aria
+#
+# UPDATE of a NULL field to NULL on a table that has only
+# fixed-length fields, so that whole records are compared. Aria
+# returned other bytes for a NULL DECIMAL, TIME, DATETIME and
+# BINARY(n) field than the server has in a new record, and
+# counted the row as changed and logged a row event.
+#
+create table t1 (id int,
+d decimal(8,3) null, d2 decimal(65,30) null,
+t time null, t6 time(6) null,
+dt datetime null, dt6 datetime(6) null,
+b binary(5) null);
+insert into t1 (id) values (1),(2);
+# NULL to NULL: no row event is logged
+update t1 set d= null, d2= null, t= null, t6= null,
+dt= null, dt6= null, b= null;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# Nothing is logged
+# A real change is logged
+update t1 set d= 1 where id= 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+# Logged: update t1 set d= 1 where id= 1
+# The changed field is set to NULL again: it is a change
+update t1 set d= null;
+affected rows: 1
+info: Rows matched: 2  Changed: 1  Warnings: 0
+# Logged: update t1 set d= null
+drop table t1;
 # End of 10.11 tests

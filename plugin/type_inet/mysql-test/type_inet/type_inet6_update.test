@@ -1,0 +1,39 @@
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-40874 Wrong UPDATE change count for NULL fields on Aria
+--echo #
+--echo # UPDATE of a NULL INET6 field to NULL does not change the row, in
+--echo # every engine that reads whole rows (Aria, MyISAM, MEMORY) and in
+--echo # InnoDB. The sequence is: NULL to NULL, NULL to a value, the value to
+--echo # NULL, NULL to NULL again. The first and the last change nothing.
+--echo #
+
+DELIMITER $$;
+CREATE PROCEDURE p1(engine TEXT)
+BEGIN
+  EXECUTE IMMEDIATE CONCAT('CREATE TABLE t1 (id INT, c INET6 NULL) ENGINE=',
+                           engine);
+  INSERT INTO t1 VALUES (1, NULL), (2, NULL);
+  UPDATE t1 SET c= NULL;
+  SET @from_insert= ROW_COUNT();
+  UPDATE t1 SET c= '::1';
+  SET @to_value= ROW_COUNT();
+  UPDATE t1 SET c= NULL;
+  SET @to_null= ROW_COUNT();
+  UPDATE t1 SET c= NULL;
+  SELECT engine AS `engine`, @from_insert AS `from_insert`,
+         @to_value AS `to_value`, @to_null AS `to_null`,
+         ROW_COUNT() AS `again`;
+  DROP TABLE t1;
+END;
+$$
+DELIMITER ;$$
+
+CALL p1("Aria");
+CALL p1("MyISAM");
+CALL p1("MEMORY");
+CALL p1("InnoDB");
+DROP PROCEDURE p1;
+
+--echo # End of 10.11 tests

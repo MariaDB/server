@@ -1,0 +1,486 @@
+--source include/have_maria.inc
+
+--echo #
+--echo # MDEV-40874 Wrong UPDATE change count for NULL fields on Aria
+--echo #
+--echo # A row that is already NULL and is assigned NULL is not changed. Aria
+--echo # returned other data bytes for a NULL column than the SQL layer stores
+--echo # in it, and the rows looked different.
+--echo #
+
+--echo # Assigning NULL to a column that is NULL: the second UPDATE changes
+--echo # nothing
+CREATE TABLE t1 (c DECIMAL(8,3)) ENGINE=Aria;
+INSERT INTO t1 VALUES (5);
+--enable_info
+UPDATE t1 SET c= NULL;
+UPDATE t1 SET c= NULL;
+--disable_info
+DROP TABLE t1;
+
+--echo #
+--echo # NULL columns of several types in every row format. Only the page row
+--echo # format does not store the data of a NULL column. The dynamic and the
+--echo # fixed formats store it, so they are controls. So are the types that
+--echo # the page format fills with the same bytes as the SQL layer.
+--echo # Each case runs four UPDATEs: NULL to NULL, NULL to the default, the
+--echo # default to NULL and NULL to NULL again. The first and the last change
+--echo # nothing. The two in the middle change the rows only when the default
+--echo # is not NULL.
+--echo #
+
+--let $extra=
+--let $row_format= PAGE
+--let $type= DECIMAL(8,3)
+--source suite/maria/update_null_unchanged.inc
+--let $type= TIME
+--source suite/maria/update_null_unchanged.inc
+--let $type= DATETIME
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(5)
+--source suite/maria/update_null_unchanged.inc
+--let $type= CHAR(5)
+--source suite/maria/update_null_unchanged.inc
+--let $type= VARCHAR(8)
+--source suite/maria/update_null_unchanged.inc
+--let $type= BLOB
+--source suite/maria/update_null_unchanged.inc
+--let $type= INT
+--source suite/maria/update_null_unchanged.inc
+
+--let $row_format= DYNAMIC
+--let $type= DECIMAL(8,3)
+--source suite/maria/update_null_unchanged.inc
+--let $type= TIME
+--source suite/maria/update_null_unchanged.inc
+--let $type= DATETIME
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(5)
+--source suite/maria/update_null_unchanged.inc
+
+--let $row_format= FIXED
+--let $type= DECIMAL(8,3)
+--source suite/maria/update_null_unchanged.inc
+--let $type= TIME
+--source suite/maria/update_null_unchanged.inc
+--let $type= DATETIME
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(5)
+--source suite/maria/update_null_unchanged.inc
+
+--echo #
+--echo # Other precisions of the types, in the page row format: fractional
+--echo # seconds, DECIMAL with more than one group of digits, and BINARY(n)
+--echo # with n <= 3, which Aria does not fill with spaces. First without a
+--echo # default, then with a default that is not NULL
+--echo #
+
+--let $extra=
+--let $row_format= PAGE
+--let $type= TIME(6)
+--source suite/maria/update_null_unchanged.inc
+--let $type= DATETIME(6)
+--source suite/maria/update_null_unchanged.inc
+--let $type= DECIMAL(1,0)
+--source suite/maria/update_null_unchanged.inc
+--let $type= DECIMAL(5,2)
+--source suite/maria/update_null_unchanged.inc
+--let $type= DECIMAL(18,9)
+--source suite/maria/update_null_unchanged.inc
+--let $type= DECIMAL(30,10)
+--source suite/maria/update_null_unchanged.inc
+--let $type= DECIMAL(65,30)
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(1)
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(2)
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(3)
+--source suite/maria/update_null_unchanged.inc
+
+--let $type= TIME(6) DEFAULT '01:02:03.123456'
+--source suite/maria/update_null_unchanged.inc
+--let $type= DATETIME(6) DEFAULT '2020-01-01 10:00:00.123456'
+--source suite/maria/update_null_unchanged.inc
+--let $type= DECIMAL(1,0) DEFAULT 5
+--source suite/maria/update_null_unchanged.inc
+--let $type= DECIMAL(5,2) DEFAULT 5
+--source suite/maria/update_null_unchanged.inc
+--let $type= DECIMAL(18,9) DEFAULT 5
+--source suite/maria/update_null_unchanged.inc
+--let $type= DECIMAL(30,10) DEFAULT 5
+--source suite/maria/update_null_unchanged.inc
+--let $type= DECIMAL(65,30) DEFAULT 5
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(1) DEFAULT 'x'
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(2) DEFAULT 'xy'
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(3) DEFAULT 'xyz'
+--source suite/maria/update_null_unchanged.inc
+
+--echo #
+--echo # Columns of more than 32 bytes. A NULL value of such a column is one
+--echo # byte repeated, except for a ucs2 CHAR: its space is two bytes
+--echo #
+
+--let $extra=
+--let $row_format= PAGE
+--let $type= BINARY(33)
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(255)
+--source suite/maria/update_null_unchanged.inc
+--let $type= CHAR(33)
+--source suite/maria/update_null_unchanged.inc
+--let $type= CHAR(255) CHARACTER SET utf8mb4
+--source suite/maria/update_null_unchanged.inc
+--let $type= CHAR(40) CHARACTER SET ucs2
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(33) DEFAULT 'x'
+--source suite/maria/update_null_unchanged.inc
+--let $type= CHAR(40) CHARACTER SET ucs2 DEFAULT 'xy'
+--source suite/maria/update_null_unchanged.inc
+
+--echo #
+--echo # Columns of 4 to 32 bytes, around the sizes at which the copy of the
+--echo # NULL value changes (4, 8, 17 and 32 bytes). A NULL value of the ucs2
+--echo # CHAR is not one byte repeated, so a wrong part of it is found
+--echo #
+
+--let $extra=
+--let $row_format= PAGE
+--let $type= BINARY(4)
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(7)
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(8)
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(16)
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(17)
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(32)
+--source suite/maria/update_null_unchanged.inc
+--let $type= CHAR(2) CHARACTER SET ucs2
+--source suite/maria/update_null_unchanged.inc
+--let $type= CHAR(3) CHARACTER SET ucs2
+--source suite/maria/update_null_unchanged.inc
+--let $type= CHAR(4) CHARACTER SET ucs2
+--source suite/maria/update_null_unchanged.inc
+--let $type= CHAR(8) CHARACTER SET ucs2
+--source suite/maria/update_null_unchanged.inc
+--let $type= CHAR(9) CHARACTER SET ucs2
+--source suite/maria/update_null_unchanged.inc
+--let $type= CHAR(16) CHARACTER SET ucs2
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(17) DEFAULT 'abcdefghijklmnopq'
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(32) DEFAULT 'abcdefghijklmnopqrstuvwxyz012345'
+--source suite/maria/update_null_unchanged.inc
+--let $type= CHAR(9) CHARACTER SET ucs2 DEFAULT 'abcdefghi'
+--source suite/maria/update_null_unchanged.inc
+--let $type= CHAR(16) CHARACTER SET ucs2 DEFAULT 'abcdefghijklmnop'
+--source suite/maria/update_null_unchanged.inc
+
+--echo #
+--echo # Columns of more than 32 bytes in one record with short columns. A
+--echo # wrong column or a wrong offset in the NULL record would change the
+--echo # data of a neighbouring column or count a change
+--echo #
+
+CREATE TABLE t1 (
+  id INT NOT NULL,
+  d DECIMAL(8,3) NULL,
+  b33 BINARY(33) NULL,
+  u CHAR(40) CHARACTER SET ucs2 NULL,
+  t TIME NULL,
+  c33 CHAR(33) NULL,
+  m CHAR(255) CHARACTER SET utf8mb4 NULL,
+  dt DATETIME NULL,
+  b255 BINARY(255) NULL
+) ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 VALUES
+  (1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+  (2, 1.5, 'b', 'u', '01:02:03', 'c', 'm', '2020-01-01 10:00:00', 'B'),
+  (3, NULL, 'b', NULL, '01:02:03', NULL, 'm', NULL, 'B'),
+  (4, 1.5, NULL, 'u', NULL, 'c', NULL, '2020-01-01 10:00:00', NULL);
+--enable_info
+--echo # NULL to NULL, and a value to the same value: nothing changes
+UPDATE t1 SET d= d, b33= b33, u= u, t= t, c33= c33, m= m, dt= dt, b255= b255;
+UPDATE t1 SET b33= NULL WHERE id= 1;
+UPDATE t1 SET u= NULL, c33= NULL WHERE id IN (1, 3);
+--echo # A change of one column is counted, and the other columns keep data
+UPDATE t1 SET b33= 'x' WHERE id= 1;
+UPDATE t1 SET u= 'y' WHERE id= 1;
+UPDATE t1 SET c33= 'z' WHERE id= 3;
+UPDATE t1 SET m= NULL WHERE id= 2;
+UPDATE t1 SET b255= NULL WHERE id= 4;
+--disable_info
+SELECT id, d, HEX(b33), HEX(u), t, HEX(c33), HEX(m), dt, LEFT(HEX(b255), 6)
+FROM t1 ORDER BY id;
+--enable_info
+--echo # Back to the same NULLs: only the changed columns count
+UPDATE t1 SET b33= NULL, u= NULL, c33= NULL WHERE id IN (1, 3);
+UPDATE t1 SET b33= NULL, u= NULL, c33= NULL WHERE id IN (1, 3);
+--disable_info
+SELECT id, d, HEX(b33), HEX(u), t, HEX(c33), HEX(m), dt, LEFT(HEX(b255), 6)
+FROM t1 ORDER BY id;
+DROP TABLE t1;
+
+--echo #
+--echo # The same with a default that is not NULL, in every row format
+--echo #
+
+--let $extra=
+--let $row_format= PAGE
+--let $type= DECIMAL(10,2) DEFAULT 5
+--source suite/maria/update_null_unchanged.inc
+--let $type= TIME DEFAULT '01:02:03'
+--source suite/maria/update_null_unchanged.inc
+--let $type= DATETIME DEFAULT '2020-01-01 10:00:00'
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(5) DEFAULT 'xy'
+--source suite/maria/update_null_unchanged.inc
+
+--let $row_format= DYNAMIC
+--let $type= DECIMAL(10,2) DEFAULT 5
+--source suite/maria/update_null_unchanged.inc
+--let $type= TIME DEFAULT '01:02:03'
+--source suite/maria/update_null_unchanged.inc
+--let $type= DATETIME DEFAULT '2020-01-01 10:00:00'
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(5) DEFAULT 'xy'
+--source suite/maria/update_null_unchanged.inc
+
+--let $row_format= FIXED
+--let $type= DECIMAL(10,2) DEFAULT 5
+--source suite/maria/update_null_unchanged.inc
+--let $type= TIME DEFAULT '01:02:03'
+--source suite/maria/update_null_unchanged.inc
+--let $type= DATETIME DEFAULT '2020-01-01 10:00:00'
+--source suite/maria/update_null_unchanged.inc
+--let $type= BINARY(5) DEFAULT 'xy'
+--source suite/maria/update_null_unchanged.inc
+
+--echo #
+--echo # A column with a default that is not zero: the bytes of the default are
+--echo # not what the SQL layer stores in a NULL column.
+--echo # This table has three such columns of different types in one record,
+--echo # and it becomes an Aria table by ALTER TABLE, which creates the Aria
+--echo # table from an existing definition. The other cases use one column in
+--echo # a table that CREATE TABLE creates as Aria.
+--echo #
+CREATE TABLE t1 (id INT, c DECIMAL(10,2) NULL DEFAULT 5,
+                 d TIME NULL DEFAULT '01:02:03',
+                 e DATETIME NULL DEFAULT '2020-01-01 10:00:00');
+ALTER TABLE t1 ENGINE=Aria;
+INSERT INTO t1 VALUES (1, NULL, NULL, NULL);
+--enable_info
+UPDATE t1 SET c= NULL, d= NULL, e= NULL;
+--disable_info
+DROP TABLE t1;
+
+--echo #
+--echo # A table with a generated column: the columns that are not stored are
+--echo # last in the record of the SQL layer
+--echo #
+--let $row_format= PAGE
+--let $type= TIME
+--let $extra= , k INT AS (a + 1) VIRTUAL
+--source suite/maria/update_null_unchanged.inc
+--let $type= DECIMAL(8,3)
+--source suite/maria/update_null_unchanged.inc
+--let $extra= , k INT AS (a + 1) PERSISTENT
+--let $type= TIME
+--source suite/maria/update_null_unchanged.inc
+--let $type= DECIMAL(8,3)
+--source suite/maria/update_null_unchanged.inc
+
+--echo #
+--echo # A change is still counted: only row 2 changes in the first UPDATE
+--echo #
+CREATE TABLE t1 (id INT, c DECIMAL(8,3) NULL) ENGINE=Aria;
+INSERT INTO t1 VALUES (1, NULL), (2, 5);
+--enable_info
+UPDATE t1 SET c= NULL;
+UPDATE t1 SET c= 5 WHERE id= 2;
+UPDATE t1 SET c= 5 WHERE id= 1;
+--disable_info
+DROP TABLE t1;
+
+--echo #
+--echo # A page table that is not transactional
+--echo #
+CREATE TABLE t1 (id INT, d DECIMAL(8,3) NULL, t TIME NULL, dt DATETIME NULL,
+                 b BINARY(5) NULL)
+  ENGINE=Aria ROW_FORMAT=PAGE TRANSACTIONAL=0;
+--source suite/maria/update_null_unchanged_table.inc
+DROP TABLE t1;
+
+--echo #
+--echo # A temporary table
+--echo #
+CREATE TEMPORARY TABLE t1 (id INT, d DECIMAL(8,3) NULL, t TIME NULL,
+                           dt DATETIME NULL, b BINARY(5) NULL)
+  ENGINE=Aria ROW_FORMAT=PAGE;
+--source suite/maria/update_null_unchanged_table.inc
+DROP TEMPORARY TABLE t1;
+
+--echo #
+--echo # A row that does not fit into one page: it is stored in a head page and
+--echo # extents, and read from them
+--echo #
+--let $cols=
+--let $i= 1
+while ($i <= 36)
+{
+  --let $cols= $cols, c$i BINARY(250) NOT NULL DEFAULT 'x'
+  --inc $i
+}
+--disable_query_log
+eval CREATE TABLE t1 (id INT $cols, d DECIMAL(8,3) NULL, t TIME NULL,
+                      dt DATETIME NULL, b BINARY(5) NULL)
+  ENGINE=Aria ROW_FORMAT=PAGE;
+--enable_query_log
+--source suite/maria/update_null_unchanged_table.inc
+SELECT id, LENGTH(CONCAT(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12,
+                         c13, c14, c15, c16, c17, c18, c19, c20, c21, c22,
+                         c23, c24, c25, c26, c27, c28, c29, c30, c31, c32,
+                         c33, c34, c35, c36)) AS data_length, d, t, dt, b
+  FROM t1;
+CHECK TABLE t1 EXTENDED;
+DROP TABLE t1;
+
+--echo #
+--echo # Multi-table UPDATE compares the records too. A NULL field that is set
+--echo # to NULL is not a change.
+--echo #
+CREATE TABLE t1 (id INT PRIMARY KEY, d DECIMAL(8,3) NULL, t TIME NULL,
+                 dt DATETIME NULL, b BINARY(5) NULL) ENGINE=Aria;
+CREATE TABLE t2 LIKE t1;
+INSERT INTO t1 (id) VALUES (1), (2);
+INSERT INTO t2 (id) VALUES (1), (2);
+--enable_info
+UPDATE t1, t2 SET t1.d= NULL, t1.t= NULL, t1.dt= NULL, t1.b= NULL,
+                  t2.d= NULL, t2.t= NULL, t2.dt= NULL, t2.b= NULL
+  WHERE t1.id= t2.id;
+--echo # A change is counted
+UPDATE t1, t2 SET t1.d= 1, t2.d= 1 WHERE t1.id= t2.id AND t1.id= 1;
+--disable_info
+DROP TABLE t1, t2;
+
+--echo #
+--echo # INSERT ... ON DUPLICATE KEY UPDATE compares the records too. A NULL
+--echo # field that is set to NULL is not a change.
+--echo #
+CREATE TABLE t1 (id INT PRIMARY KEY, d DECIMAL(8,3) NULL, t TIME NULL,
+                 dt DATETIME NULL, b BINARY(5) NULL) ENGINE=Aria;
+INSERT INTO t1 (id) VALUES (1), (2);
+--enable_info
+INSERT INTO t1 (id) VALUES (1), (2)
+  ON DUPLICATE KEY UPDATE d= NULL, t= NULL, dt= NULL, b= NULL;
+--echo # A change is counted
+UPDATE t1 SET d= 1 WHERE id= 1;
+--echo # Only row 1 changes
+INSERT INTO t1 (id) VALUES (1), (2)
+  ON DUPLICATE KEY UPDATE d= NULL;
+--disable_info
+SELECT id, d FROM t1;
+DROP TABLE t1;
+
+--echo #
+--echo # A table with a row checksum. REPAIR TABLE and OPTIMIZE TABLE read the
+--echo # rows and write them to a new data file. The checksum does not change,
+--echo # because it does not include the data of NULL columns.
+--echo #
+CREATE TABLE t1 (id INT, d DECIMAL(8,3) NULL, t TIME NULL, dt DATETIME NULL,
+                 b BINARY(5) NULL, c CHAR(2) NULL, bl BLOB NULL,
+                 e ENUM('a','b') NULL)
+  ENGINE=Aria ROW_FORMAT=PAGE CHECKSUM=1;
+INSERT INTO t1 (id) VALUES (1), (2);
+UPDATE t1 SET d= 5, b= 'x' WHERE id= 1;
+--let $checksum= query_get_value(CHECKSUM TABLE t1 EXTENDED, Checksum, 1)
+CHECK TABLE t1 EXTENDED;
+REPAIR TABLE t1;
+OPTIMIZE TABLE t1;
+CHECK TABLE t1 EXTENDED;
+--let $checksum_after= query_get_value(CHECKSUM TABLE t1 EXTENDED, Checksum, 1)
+if ($checksum != $checksum_after)
+{
+  --echo # The checksum changed from $checksum to $checksum_after
+}
+--echo # A NULL field that is set to NULL is not a change
+--enable_info
+UPDATE t1 SET d= NULL, t= NULL, dt= NULL, b= NULL, c= NULL, bl= NULL, e= NULL
+  WHERE id= 2;
+--disable_info
+
+--echo #
+--echo # ALTER TABLE that changes only the table definition: the share is
+--echo # opened again and MARIA_SHARE::null_record is built again
+--echo #
+ALTER TABLE t1 ALTER COLUMN d SET DEFAULT 7;
+ALTER TABLE t1 MODIFY e ENUM('a','b','c') NULL;
+--enable_info
+UPDATE t1 SET d= NULL, t= NULL, dt= NULL, b= NULL, c= NULL, bl= NULL, e= NULL
+  WHERE id= 2;
+--disable_info
+CHECK TABLE t1 EXTENDED;
+DROP TABLE t1;
+
+--echo #
+--echo # MDEV-40874 Wrong UPDATE change count for NULL fields on Aria
+--echo #
+--echo # aria_chk has no record from the SQL layer for the data of the NULL
+--echo # columns. It fills them as empty columns, with zeros or spaces. The
+--echo # row checksum does not depend on the data of a NULL column, so it
+--echo # accepts a table that the server wrote, and repairs it without
+--echo # changing the rows or the checksum.
+--echo #
+
+--let $datadir= `SELECT @@datadir`
+
+CREATE TABLE t1 (
+  id INT NOT NULL,
+  d DECIMAL(8,3) NULL,
+  t TIME NULL,
+  dt DATETIME(6) NULL,
+  b5 BINARY(5) NULL,
+  b33 BINARY(33) NULL,
+  u CHAR(40) CHARACTER SET ucs2 NULL,
+  c3 CHAR(3) NULL
+) ENGINE=Aria ROW_FORMAT=PAGE TRANSACTIONAL=0 CHECKSUM=1;
+INSERT INTO t1 VALUES
+  (1, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+  (2, 1.5, '01:02:03', '2020-01-01 10:00:00.5', 'abcde', 'b', 'u', 'c'),
+  (3, NULL, '04:05:06', NULL, 'fghij', NULL, 'v', NULL),
+  (4, 2.5, NULL, '2021-02-02 11:00:00', NULL, 'x', NULL, 'z');
+UPDATE t1 SET d= NULL, t= NULL, b5= NULL WHERE id= 2;
+UPDATE t1 SET dt= NULL, u= NULL WHERE id= 4;
+DELETE FROM t1 WHERE id= 3;
+INSERT INTO t1 VALUES (5, NULL, '07:08:09', NULL, NULL, 'y', NULL, NULL);
+
+--let $sum_before= query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+FLUSH TABLES;
+
+--echo # aria_chk checks the table without errors
+--exec $MARIA_CHK -e --ignore-control-file $datadir/test/t1 > /dev/null
+
+--echo # aria_chk repairs the table, and the server reads the same rows
+--exec $MARIA_CHK -r --ignore-control-file $datadir/test/t1 > /dev/null
+--exec $MARIA_CHK -e --ignore-control-file $datadir/test/t1 > /dev/null
+
+CHECK TABLE t1 EXTENDED;
+--let $sum_after= query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+if ($sum_before != $sum_after)
+{
+  --echo # The checksum of the table changed: $sum_before, $sum_after
+}
+SELECT id, d, t, dt, HEX(b5), HEX(b33), HEX(u), HEX(c3) FROM t1 ORDER BY id;
+--echo # A NULL to NULL UPDATE still changes no row
+--enable_info
+UPDATE t1 SET d= NULL, b5= NULL, u= NULL WHERE id IN (1, 5);
+--disable_info
+DROP TABLE t1;
+
+--echo # End of 10.11 tests

@@ -1,0 +1,172 @@
+CALL mtr.add_suppression("Out of memory \\(Needed [0-9]+ bytes\\)");
+#
+# MDEV-40874 Wrong UPDATE change count for NULL fields on Aria
+#
+# ha_maria::open() fails when the record with the NULL columns cannot be
+# allocated. The table can be opened and used when the memory is there.
+#
+CREATE TABLE t1 (id INT, c DECIMAL(8,3) NULL) ENGINE=Aria;
+INSERT INTO t1 VALUES (1, NULL), (2, NULL);
+FLUSH TABLES;
+SET @@debug_dbug="+d,maria_null_record_oom";
+SELECT * FROM t1;
+ERROR HY000: Out of memory (Needed N bytes)
+UPDATE t1 SET c= NULL;
+ERROR HY000: Out of memory (Needed N bytes)
+SET @@debug_dbug="";
+SELECT * FROM t1;
+id	c
+1	NULL
+2	NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+#
+# MARIA_SHARE::null_record is built once for a MARIA_SHARE. Another
+# handler of the share does not allocate it again, so it opens when the
+# allocation would fail.
+#
+CREATE TABLE t1 (id INT, c DECIMAL(8,3) NULL) ENGINE=Aria;
+INSERT INTO t1 VALUES (1, NULL), (2, NULL);
+SELECT * FROM t1;
+id	c
+1	NULL
+2	NULL
+SET @@debug_dbug="+d,maria_null_record_oom";
+SELECT COUNT(*) FROM t1 a, t1 b;
+COUNT(*)
+4
+SET @@debug_dbug="";
+DROP TABLE t1;
+#
+# An INFORMATION_SCHEMA table is read through an Aria temporary table
+# that has only the columns that the query reads, so its record
+# MARIA_SHARE::base.reclength is shorter than the
+# TABLE_SHARE::stored_rec_length of the table definition. Such a table
+# does not need the record with the NULL columns, so it opens when that
+# record cannot be allocated. This covers ha_maria::needs_null_record()
+# returning false for this difference. The keyword
+# maria_null_record_length_differs makes a table fail to open when it
+# reaches that case: the same query fails with it, so the query
+# without it reached that case too
+#
+CREATE TABLE t1 (id INT, c DECIMAL(8,3) NULL) ENGINE=Aria;
+INSERT INTO t1 VALUES (1, NULL);
+SET @@debug_dbug="+d,maria_null_record_oom";
+SELECT column_name, column_default
+FROM information_schema.columns
+WHERE table_schema= 'test' AND table_name= 't1';
+column_name	column_default
+id	NULL
+c	NULL
+SET @@debug_dbug="+d,maria_null_record_length_differs";
+SELECT column_name, column_default
+FROM information_schema.columns
+WHERE table_schema= 'test' AND table_name= 't1';
+ERROR HY000: Got error 122 "Internal (unspecified) error in handler" from storage engine Aria
+SET @@debug_dbug="";
+DROP TABLE t1;
+#
+# An internal temporary table that has a BLOB and a NULL column is an
+# Aria table in the block record format. When it cannot be opened, the
+# error reaches the user and the temporary table is dropped.
+#
+CREATE TABLE t1 (id INT, c DECIMAL(8,3) NULL, b BLOB) ENGINE=Aria;
+INSERT INTO t1 VALUES (1, NULL, 'x'), (2, NULL, 'y');
+SELECT * FROM t1;
+id	c	b
+1	NULL	x
+2	NULL	y
+SET @@debug_dbug="+d,maria_null_record_oom";
+SELECT c, GROUP_CONCAT(b) FROM t1 GROUP BY c;
+ERROR HY000: Out of memory (Needed N bytes)
+SET @@debug_dbug="";
+SELECT c, GROUP_CONCAT(b ORDER BY id) FROM t1 GROUP BY c;
+c	GROUP_CONCAT(b ORDER BY id)
+NULL	x,y
+DROP TABLE t1;
+#
+# The Aria table that ALTER TABLE or CREATE TEMPORARY TABLE creates is
+# opened to be filled or used. When it cannot be opened, the statement
+# fails, the original table is intact and no file of the new table is
+# left
+#
+# A database of its own, so that the files of other tests are not listed
+CREATE DATABASE db1;
+USE db1;
+CREATE TABLE t1 (id INT, c DECIMAL(8,3) NULL) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1, NULL), (2, 5);
+SET @@debug_dbug="+d,maria_null_record_oom";
+# A copy ALTER TABLE to Aria
+ALTER TABLE t1 ENGINE=Aria, ALGORITHM=COPY;
+ERROR HY000: Out of memory (Needed N bytes)
+SET @@debug_dbug="";
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int(11) DEFAULT NULL,
+  `c` decimal(8,3) DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+SELECT * FROM t1;
+id	c
+1	NULL
+2	5.000
+db.opt
+t1.MYD
+t1.MYI
+t1.frm
+CREATE TABLE t2 (id INT, c DECIMAL(8,3) NULL) ENGINE=Aria;
+INSERT INTO t2 VALUES (1, NULL), (2, 5);
+FLUSH TABLES;
+SET @@debug_dbug="+d,maria_null_record_oom";
+# A copy ALTER TABLE that adds a column to an Aria table
+ALTER TABLE t2 ADD COLUMN d INT, ALGORITHM=COPY;
+ERROR HY000: Out of memory (Needed N bytes)
+# A copy ALTER TABLE of an Aria table to another engine
+ALTER TABLE t2 ENGINE=MyISAM, ALGORITHM=COPY;
+ERROR HY000: Out of memory (Needed N bytes)
+SET @@debug_dbug="";
+SHOW CREATE TABLE t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `id` int(11) DEFAULT NULL,
+  `c` decimal(8,3) DEFAULT NULL
+) ENGINE=Aria DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci PAGE_CHECKSUM=1
+SELECT * FROM t2;
+id	c
+1	NULL
+2	5.000
+db.opt
+t1.MYD
+t1.MYI
+t1.frm
+t2.MAD
+t2.MAI
+t2.frm
+DROP TABLE t1, t2;
+# CREATE TEMPORARY TABLE
+CREATE TABLE t1 (id INT, c DECIMAL(8,3) NULL) ENGINE=MyISAM;
+SET @@debug_dbug="+d,maria_null_record_oom";
+CREATE TEMPORARY TABLE t2 (id INT, c DECIMAL(8,3) NULL) ENGINE=Aria;
+ERROR HY000: Out of memory (Needed N bytes)
+SET @@debug_dbug="";
+SELECT * FROM t2;
+ERROR 42S02: Table 'db1.t2' doesn't exist
+db.opt
+t1.MYD
+t1.MYI
+t1.frm
+CREATE TEMPORARY TABLE t2 (id INT, c DECIMAL(8,3) NULL) ENGINE=Aria;
+INSERT INTO t2 VALUES (1, NULL);
+SELECT * FROM t2;
+id	c
+1	NULL
+DROP TEMPORARY TABLE t2;
+DROP TABLE t1;
+DROP DATABASE db1;
+USE test;
+# End of 10.11 tests

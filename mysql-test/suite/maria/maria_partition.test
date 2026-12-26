@@ -71,6 +71,19 @@ SELECT * FROM t1;
 drop table t1;
 drop view v1;
 
+--echo #
+--echo # MDEV-40874 Wrong UPDATE change count for NULL fields on Aria
+--echo #
+--echo # Every partition has its own table share. A NULL field that is set to
+--echo # NULL is not a change in any of them.
+--echo #
+
+CREATE TABLE t1 (id INT, d DECIMAL(8,3) NULL, t TIME NULL, dt DATETIME NULL,
+                 b BINARY(5) NULL)
+  ENGINE=Aria PARTITION BY HASH(id) PARTITIONS 3;
+--source suite/maria/update_null_unchanged_table.inc
+DROP TABLE t1;
+
 # Set defaults back
 --disable_result_log
 --disable_query_log
@@ -78,3 +91,5 @@ eval set global default_storage_engine=$default_engine, aria_page_checksum=$defa
 set global aria_log_file_size=default;
 --enable_result_log
 --enable_query_log
+
+--echo # End of 10.11 tests

@@ -1,0 +1,1934 @@
+#
+# MDEV-40874 Wrong UPDATE change count for NULL fields on Aria
+#
+# A row that is already NULL and is assigned NULL is not changed. Aria
+# returned other data bytes for a NULL column than the SQL layer stores
+# in it, and the rows looked different.
+#
+# Assigning NULL to a column that is NULL: the second UPDATE changes
+# nothing
+CREATE TABLE t1 (c DECIMAL(8,3)) ENGINE=Aria;
+INSERT INTO t1 VALUES (5);
+UPDATE t1 SET c= NULL;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+DROP TABLE t1;
+#
+# NULL columns of several types in every row format. Only the page row
+# format does not store the data of a NULL column. The dynamic and the
+# fixed formats store it, so they are controls. So are the types that
+# the page format fills with the same bytes as the SQL layer.
+# Each case runs four UPDATEs: NULL to NULL, NULL to the default, the
+# default to NULL and NULL to NULL again. The first and the last change
+# nothing. The two in the middle change the rows only when the default
+# is not NULL.
+#
+# DECIMAL(8,3) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DECIMAL(8,3) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# TIME , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c TIME NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DATETIME , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DATETIME NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(5) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(5) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# CHAR(5) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c CHAR(5) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# VARCHAR(8) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c VARCHAR(8) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BLOB , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BLOB NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# INT , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c INT NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DECIMAL(8,3) , row_format=DYNAMIC
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DECIMAL(8,3) NULL )
+ENGINE=Aria ROW_FORMAT=DYNAMIC;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# TIME , row_format=DYNAMIC
+CREATE TABLE t1 (id INT, a INT NOT NULL, c TIME NULL )
+ENGINE=Aria ROW_FORMAT=DYNAMIC;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DATETIME , row_format=DYNAMIC
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DATETIME NULL )
+ENGINE=Aria ROW_FORMAT=DYNAMIC;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(5) , row_format=DYNAMIC
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(5) NULL )
+ENGINE=Aria ROW_FORMAT=DYNAMIC;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DECIMAL(8,3) , row_format=FIXED
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DECIMAL(8,3) NULL )
+ENGINE=Aria ROW_FORMAT=FIXED;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# TIME , row_format=FIXED
+CREATE TABLE t1 (id INT, a INT NOT NULL, c TIME NULL )
+ENGINE=Aria ROW_FORMAT=FIXED;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DATETIME , row_format=FIXED
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DATETIME NULL )
+ENGINE=Aria ROW_FORMAT=FIXED;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(5) , row_format=FIXED
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(5) NULL )
+ENGINE=Aria ROW_FORMAT=FIXED;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+#
+# Other precisions of the types, in the page row format: fractional
+# seconds, DECIMAL with more than one group of digits, and BINARY(n)
+# with n <= 3, which Aria does not fill with spaces. First without a
+# default, then with a default that is not NULL
+#
+# TIME(6) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c TIME(6) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DATETIME(6) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DATETIME(6) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DECIMAL(1,0) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DECIMAL(1,0) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DECIMAL(5,2) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DECIMAL(5,2) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DECIMAL(18,9) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DECIMAL(18,9) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DECIMAL(30,10) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DECIMAL(30,10) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DECIMAL(65,30) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DECIMAL(65,30) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(1) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(1) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(2) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(2) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(3) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(3) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# TIME(6) DEFAULT '01:02:03.123456' , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c TIME(6) DEFAULT '01:02:03.123456' NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DATETIME(6) DEFAULT '2020-01-01 10:00:00.123456' , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DATETIME(6) DEFAULT '2020-01-01 10:00:00.123456' NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DECIMAL(1,0) DEFAULT 5 , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DECIMAL(1,0) DEFAULT 5 NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DECIMAL(5,2) DEFAULT 5 , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DECIMAL(5,2) DEFAULT 5 NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DECIMAL(18,9) DEFAULT 5 , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DECIMAL(18,9) DEFAULT 5 NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DECIMAL(30,10) DEFAULT 5 , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DECIMAL(30,10) DEFAULT 5 NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DECIMAL(65,30) DEFAULT 5 , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DECIMAL(65,30) DEFAULT 5 NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(1) DEFAULT 'x' , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(1) DEFAULT 'x' NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(2) DEFAULT 'xy' , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(2) DEFAULT 'xy' NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(3) DEFAULT 'xyz' , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(3) DEFAULT 'xyz' NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+#
+# Columns of more than 32 bytes. A NULL value of such a column is one
+# byte repeated, except for a ucs2 CHAR: its space is two bytes
+#
+# BINARY(33) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(33) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(255) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(255) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# CHAR(33) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c CHAR(33) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# CHAR(255) CHARACTER SET utf8mb4 , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c CHAR(255) CHARACTER SET utf8mb4 NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# CHAR(40) CHARACTER SET ucs2 , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c CHAR(40) CHARACTER SET ucs2 NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(33) DEFAULT 'x' , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(33) DEFAULT 'x' NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# CHAR(40) CHARACTER SET ucs2 DEFAULT 'xy' , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c CHAR(40) CHARACTER SET ucs2 DEFAULT 'xy' NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+#
+# Columns of 4 to 32 bytes, around the sizes at which the copy of the
+# NULL value changes (4, 8, 17 and 32 bytes). A NULL value of the ucs2
+# CHAR is not one byte repeated, so a wrong part of it is found
+#
+# BINARY(4) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(4) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(7) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(7) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(8) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(8) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(16) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(16) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(17) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(17) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(32) , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(32) NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# CHAR(2) CHARACTER SET ucs2 , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c CHAR(2) CHARACTER SET ucs2 NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# CHAR(3) CHARACTER SET ucs2 , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c CHAR(3) CHARACTER SET ucs2 NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# CHAR(4) CHARACTER SET ucs2 , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c CHAR(4) CHARACTER SET ucs2 NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# CHAR(8) CHARACTER SET ucs2 , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c CHAR(8) CHARACTER SET ucs2 NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# CHAR(9) CHARACTER SET ucs2 , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c CHAR(9) CHARACTER SET ucs2 NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# CHAR(16) CHARACTER SET ucs2 , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c CHAR(16) CHARACTER SET ucs2 NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(17) DEFAULT 'abcdefghijklmnopq' , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(17) DEFAULT 'abcdefghijklmnopq' NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(32) DEFAULT 'abcdefghijklmnopqrstuvwxyz012345' , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(32) DEFAULT 'abcdefghijklmnopqrstuvwxyz012345' NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# CHAR(9) CHARACTER SET ucs2 DEFAULT 'abcdefghi' , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c CHAR(9) CHARACTER SET ucs2 DEFAULT 'abcdefghi' NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# CHAR(16) CHARACTER SET ucs2 DEFAULT 'abcdefghijklmnop' , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c CHAR(16) CHARACTER SET ucs2 DEFAULT 'abcdefghijklmnop' NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+#
+# Columns of more than 32 bytes in one record with short columns. A
+# wrong column or a wrong offset in the NULL record would change the
+# data of a neighbouring column or count a change
+#
+CREATE TABLE t1 (
+id INT NOT NULL,
+d DECIMAL(8,3) NULL,
+b33 BINARY(33) NULL,
+u CHAR(40) CHARACTER SET ucs2 NULL,
+t TIME NULL,
+c33 CHAR(33) NULL,
+m CHAR(255) CHARACTER SET utf8mb4 NULL,
+dt DATETIME NULL,
+b255 BINARY(255) NULL
+) ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 VALUES
+(1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+(2, 1.5, 'b', 'u', '01:02:03', 'c', 'm', '2020-01-01 10:00:00', 'B'),
+(3, NULL, 'b', NULL, '01:02:03', NULL, 'm', NULL, 'B'),
+(4, 1.5, NULL, 'u', NULL, 'c', NULL, '2020-01-01 10:00:00', NULL);
+# NULL to NULL, and a value to the same value: nothing changes
+UPDATE t1 SET d= d, b33= b33, u= u, t= t, c33= c33, m= m, dt= dt, b255= b255;
+affected rows: 0
+info: Rows matched: 4  Changed: 0  Warnings: 0
+UPDATE t1 SET b33= NULL WHERE id= 1;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+UPDATE t1 SET u= NULL, c33= NULL WHERE id IN (1, 3);
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# A change of one column is counted, and the other columns keep data
+UPDATE t1 SET b33= 'x' WHERE id= 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t1 SET u= 'y' WHERE id= 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t1 SET c33= 'z' WHERE id= 3;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t1 SET m= NULL WHERE id= 2;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t1 SET b255= NULL WHERE id= 4;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+SELECT id, d, HEX(b33), HEX(u), t, HEX(c33), HEX(m), dt, LEFT(HEX(b255), 6)
+FROM t1 ORDER BY id;
+id	d	HEX(b33)	HEX(u)	t	HEX(c33)	HEX(m)	dt	LEFT(HEX(b255), 6)
+1	NULL	780000000000000000000000000000000000000000000000000000000000000000	0079	NULL	NULL	NULL	NULL	NULL
+2	1.500	620000000000000000000000000000000000000000000000000000000000000000	0075	01:02:03	63	NULL	2020-01-01 10:00:00	420000
+3	NULL	620000000000000000000000000000000000000000000000000000000000000000	NULL	01:02:03	7A	6D	NULL	420000
+4	1.500	NULL	0075	NULL	63	NULL	2020-01-01 10:00:00	NULL
+# Back to the same NULLs: only the changed columns count
+UPDATE t1 SET b33= NULL, u= NULL, c33= NULL WHERE id IN (1, 3);
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+UPDATE t1 SET b33= NULL, u= NULL, c33= NULL WHERE id IN (1, 3);
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+SELECT id, d, HEX(b33), HEX(u), t, HEX(c33), HEX(m), dt, LEFT(HEX(b255), 6)
+FROM t1 ORDER BY id;
+id	d	HEX(b33)	HEX(u)	t	HEX(c33)	HEX(m)	dt	LEFT(HEX(b255), 6)
+1	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+2	1.500	620000000000000000000000000000000000000000000000000000000000000000	0075	01:02:03	63	NULL	2020-01-01 10:00:00	420000
+3	NULL	NULL	NULL	01:02:03	NULL	6D	NULL	420000
+4	1.500	NULL	0075	NULL	63	NULL	2020-01-01 10:00:00	NULL
+DROP TABLE t1;
+#
+# The same with a default that is not NULL, in every row format
+#
+# DECIMAL(10,2) DEFAULT 5 , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DECIMAL(10,2) DEFAULT 5 NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# TIME DEFAULT '01:02:03' , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c TIME DEFAULT '01:02:03' NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DATETIME DEFAULT '2020-01-01 10:00:00' , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DATETIME DEFAULT '2020-01-01 10:00:00' NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(5) DEFAULT 'xy' , row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(5) DEFAULT 'xy' NULL )
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DECIMAL(10,2) DEFAULT 5 , row_format=DYNAMIC
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DECIMAL(10,2) DEFAULT 5 NULL )
+ENGINE=Aria ROW_FORMAT=DYNAMIC;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# TIME DEFAULT '01:02:03' , row_format=DYNAMIC
+CREATE TABLE t1 (id INT, a INT NOT NULL, c TIME DEFAULT '01:02:03' NULL )
+ENGINE=Aria ROW_FORMAT=DYNAMIC;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DATETIME DEFAULT '2020-01-01 10:00:00' , row_format=DYNAMIC
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DATETIME DEFAULT '2020-01-01 10:00:00' NULL )
+ENGINE=Aria ROW_FORMAT=DYNAMIC;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(5) DEFAULT 'xy' , row_format=DYNAMIC
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(5) DEFAULT 'xy' NULL )
+ENGINE=Aria ROW_FORMAT=DYNAMIC;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DECIMAL(10,2) DEFAULT 5 , row_format=FIXED
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DECIMAL(10,2) DEFAULT 5 NULL )
+ENGINE=Aria ROW_FORMAT=FIXED;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# TIME DEFAULT '01:02:03' , row_format=FIXED
+CREATE TABLE t1 (id INT, a INT NOT NULL, c TIME DEFAULT '01:02:03' NULL )
+ENGINE=Aria ROW_FORMAT=FIXED;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DATETIME DEFAULT '2020-01-01 10:00:00' , row_format=FIXED
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DATETIME DEFAULT '2020-01-01 10:00:00' NULL )
+ENGINE=Aria ROW_FORMAT=FIXED;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# BINARY(5) DEFAULT 'xy' , row_format=FIXED
+CREATE TABLE t1 (id INT, a INT NOT NULL, c BINARY(5) DEFAULT 'xy' NULL )
+ENGINE=Aria ROW_FORMAT=FIXED;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+#
+# A column with a default that is not zero: the bytes of the default are
+# not what the SQL layer stores in a NULL column.
+# This table has three such columns of different types in one record,
+# and it becomes an Aria table by ALTER TABLE, which creates the Aria
+# table from an existing definition. The other cases use one column in
+# a table that CREATE TABLE creates as Aria.
+#
+CREATE TABLE t1 (id INT, c DECIMAL(10,2) NULL DEFAULT 5,
+d TIME NULL DEFAULT '01:02:03',
+e DATETIME NULL DEFAULT '2020-01-01 10:00:00');
+ALTER TABLE t1 ENGINE=Aria;
+INSERT INTO t1 VALUES (1, NULL, NULL, NULL);
+UPDATE t1 SET c= NULL, d= NULL, e= NULL;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+DROP TABLE t1;
+#
+# A table with a generated column: the columns that are not stored are
+# last in the record of the SQL layer
+#
+# TIME , k INT AS (a + 1) VIRTUAL, row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c TIME NULL , k INT AS (a + 1) VIRTUAL)
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DECIMAL(8,3) , k INT AS (a + 1) VIRTUAL, row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DECIMAL(8,3) NULL , k INT AS (a + 1) VIRTUAL)
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# TIME , k INT AS (a + 1) PERSISTENT, row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c TIME NULL , k INT AS (a + 1) PERSISTENT)
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# DECIMAL(8,3) , k INT AS (a + 1) PERSISTENT, row_format=PAGE
+CREATE TABLE t1 (id INT, a INT NOT NULL, c DECIMAL(8,3) NULL , k INT AS (a + 1) PERSISTENT)
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id, a, c) VALUES (1, 1, NULL), (2, 2, NULL);
+# NULL to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to the default of the column
+UPDATE t1 SET c= DEFAULT;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# The default to NULL
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# NULL to NULL again
+UPDATE t1 SET c= NULL;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+#
+# A change is still counted: only row 2 changes in the first UPDATE
+#
+CREATE TABLE t1 (id INT, c DECIMAL(8,3) NULL) ENGINE=Aria;
+INSERT INTO t1 VALUES (1, NULL), (2, 5);
+UPDATE t1 SET c= NULL;
+affected rows: 1
+info: Rows matched: 2  Changed: 1  Warnings: 0
+UPDATE t1 SET c= 5 WHERE id= 2;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+UPDATE t1 SET c= 5 WHERE id= 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+DROP TABLE t1;
+#
+# A page table that is not transactional
+#
+CREATE TABLE t1 (id INT, d DECIMAL(8,3) NULL, t TIME NULL, dt DATETIME NULL,
+b BINARY(5) NULL)
+ENGINE=Aria ROW_FORMAT=PAGE TRANSACTIONAL=0;
+INSERT INTO t1 (id) VALUES (1), (2), (3), (4), (5), (6);
+UPDATE t1 SET d= NULL, t= NULL, dt= NULL, b= NULL;
+affected rows: 0
+info: Rows matched: 6  Changed: 0  Warnings: 0
+# A change is counted
+UPDATE t1 SET d= 1 WHERE id <= 3;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+UPDATE t1 SET d= NULL;
+affected rows: 3
+info: Rows matched: 6  Changed: 3  Warnings: 0
+UPDATE t1 SET d= NULL;
+affected rows: 0
+info: Rows matched: 6  Changed: 0  Warnings: 0
+DROP TABLE t1;
+#
+# A temporary table
+#
+CREATE TEMPORARY TABLE t1 (id INT, d DECIMAL(8,3) NULL, t TIME NULL,
+dt DATETIME NULL, b BINARY(5) NULL)
+ENGINE=Aria ROW_FORMAT=PAGE;
+INSERT INTO t1 (id) VALUES (1), (2), (3), (4), (5), (6);
+UPDATE t1 SET d= NULL, t= NULL, dt= NULL, b= NULL;
+affected rows: 0
+info: Rows matched: 6  Changed: 0  Warnings: 0
+# A change is counted
+UPDATE t1 SET d= 1 WHERE id <= 3;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+UPDATE t1 SET d= NULL;
+affected rows: 3
+info: Rows matched: 6  Changed: 3  Warnings: 0
+UPDATE t1 SET d= NULL;
+affected rows: 0
+info: Rows matched: 6  Changed: 0  Warnings: 0
+DROP TEMPORARY TABLE t1;
+#
+# A row that does not fit into one page: it is stored in a head page and
+# extents, and read from them
+#
+INSERT INTO t1 (id) VALUES (1), (2), (3), (4), (5), (6);
+UPDATE t1 SET d= NULL, t= NULL, dt= NULL, b= NULL;
+affected rows: 0
+info: Rows matched: 6  Changed: 0  Warnings: 0
+# A change is counted
+UPDATE t1 SET d= 1 WHERE id <= 3;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+UPDATE t1 SET d= NULL;
+affected rows: 3
+info: Rows matched: 6  Changed: 3  Warnings: 0
+UPDATE t1 SET d= NULL;
+affected rows: 0
+info: Rows matched: 6  Changed: 0  Warnings: 0
+SELECT id, LENGTH(CONCAT(c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12,
+c13, c14, c15, c16, c17, c18, c19, c20, c21, c22,
+c23, c24, c25, c26, c27, c28, c29, c30, c31, c32,
+c33, c34, c35, c36)) AS data_length, d, t, dt, b
+FROM t1;
+id	data_length	d	t	dt	b
+1	9000	NULL	NULL	NULL	NULL
+2	9000	NULL	NULL	NULL	NULL
+3	9000	NULL	NULL	NULL	NULL
+4	9000	NULL	NULL	NULL	NULL
+5	9000	NULL	NULL	NULL	NULL
+6	9000	NULL	NULL	NULL	NULL
+CHECK TABLE t1 EXTENDED;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+#
+# Multi-table UPDATE compares the records too. A NULL field that is set
+# to NULL is not a change.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, d DECIMAL(8,3) NULL, t TIME NULL,
+dt DATETIME NULL, b BINARY(5) NULL) ENGINE=Aria;
+CREATE TABLE t2 LIKE t1;
+INSERT INTO t1 (id) VALUES (1), (2);
+INSERT INTO t2 (id) VALUES (1), (2);
+UPDATE t1, t2 SET t1.d= NULL, t1.t= NULL, t1.dt= NULL, t1.b= NULL,
+t2.d= NULL, t2.t= NULL, t2.dt= NULL, t2.b= NULL
+WHERE t1.id= t2.id;
+affected rows: 0
+info: Rows matched: 4  Changed: 0  Warnings: 0
+# A change is counted
+UPDATE t1, t2 SET t1.d= 1, t2.d= 1 WHERE t1.id= t2.id AND t1.id= 1;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Warnings: 0
+DROP TABLE t1, t2;
+#
+# INSERT ... ON DUPLICATE KEY UPDATE compares the records too. A NULL
+# field that is set to NULL is not a change.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, d DECIMAL(8,3) NULL, t TIME NULL,
+dt DATETIME NULL, b BINARY(5) NULL) ENGINE=Aria;
+INSERT INTO t1 (id) VALUES (1), (2);
+INSERT INTO t1 (id) VALUES (1), (2)
+ON DUPLICATE KEY UPDATE d= NULL, t= NULL, dt= NULL, b= NULL;
+affected rows: 0
+info: Records: 2  Duplicates: 0  Warnings: 0
+# A change is counted
+UPDATE t1 SET d= 1 WHERE id= 1;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+# Only row 1 changes
+INSERT INTO t1 (id) VALUES (1), (2)
+ON DUPLICATE KEY UPDATE d= NULL;
+affected rows: 2
+info: Records: 2  Duplicates: 1  Warnings: 0
+SELECT id, d FROM t1;
+id	d
+1	NULL
+2	NULL
+DROP TABLE t1;
+#
+# A table with a row checksum. REPAIR TABLE and OPTIMIZE TABLE read the
+# rows and write them to a new data file. The checksum does not change,
+# because it does not include the data of NULL columns.
+#
+CREATE TABLE t1 (id INT, d DECIMAL(8,3) NULL, t TIME NULL, dt DATETIME NULL,
+b BINARY(5) NULL, c CHAR(2) NULL, bl BLOB NULL,
+e ENUM('a','b') NULL)
+ENGINE=Aria ROW_FORMAT=PAGE CHECKSUM=1;
+INSERT INTO t1 (id) VALUES (1), (2);
+UPDATE t1 SET d= 5, b= 'x' WHERE id= 1;
+CHECK TABLE t1 EXTENDED;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+REPAIR TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	repair	status	OK
+OPTIMIZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	optimize	status	OK
+CHECK TABLE t1 EXTENDED;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+# A NULL field that is set to NULL is not a change
+UPDATE t1 SET d= NULL, t= NULL, dt= NULL, b= NULL, c= NULL, bl= NULL, e= NULL
+WHERE id= 2;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+#
+# ALTER TABLE that changes only the table definition: the share is
+# opened again and MARIA_SHARE::null_record is built again
+#
+ALTER TABLE t1 ALTER COLUMN d SET DEFAULT 7;
+ALTER TABLE t1 MODIFY e ENUM('a','b','c') NULL;
+UPDATE t1 SET d= NULL, t= NULL, dt= NULL, b= NULL, c= NULL, bl= NULL, e= NULL
+WHERE id= 2;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+CHECK TABLE t1 EXTENDED;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+#
+# MDEV-40874 Wrong UPDATE change count for NULL fields on Aria
+#
+# aria_chk has no record from the SQL layer for the data of the NULL
+# columns. It fills them as empty columns, with zeros or spaces. The
+# row checksum does not depend on the data of a NULL column, so it
+# accepts a table that the server wrote, and repairs it without
+# changing the rows or the checksum.
+#
+CREATE TABLE t1 (
+id INT NOT NULL,
+d DECIMAL(8,3) NULL,
+t TIME NULL,
+dt DATETIME(6) NULL,
+b5 BINARY(5) NULL,
+b33 BINARY(33) NULL,
+u CHAR(40) CHARACTER SET ucs2 NULL,
+c3 CHAR(3) NULL
+) ENGINE=Aria ROW_FORMAT=PAGE TRANSACTIONAL=0 CHECKSUM=1;
+INSERT INTO t1 VALUES
+(1, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+(2, 1.5, '01:02:03', '2020-01-01 10:00:00.5', 'abcde', 'b', 'u', 'c'),
+(3, NULL, '04:05:06', NULL, 'fghij', NULL, 'v', NULL),
+(4, 2.5, NULL, '2021-02-02 11:00:00', NULL, 'x', NULL, 'z');
+UPDATE t1 SET d= NULL, t= NULL, b5= NULL WHERE id= 2;
+UPDATE t1 SET dt= NULL, u= NULL WHERE id= 4;
+DELETE FROM t1 WHERE id= 3;
+INSERT INTO t1 VALUES (5, NULL, '07:08:09', NULL, NULL, 'y', NULL, NULL);
+FLUSH TABLES;
+# aria_chk checks the table without errors
+# aria_chk repairs the table, and the server reads the same rows
+CHECK TABLE t1 EXTENDED;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SELECT id, d, t, dt, HEX(b5), HEX(b33), HEX(u), HEX(c3) FROM t1 ORDER BY id;
+id	d	t	dt	HEX(b5)	HEX(b33)	HEX(u)	HEX(c3)
+1	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+2	NULL	NULL	2020-01-01 10:00:00.500000	NULL	620000000000000000000000000000000000000000000000000000000000000000	0075	63
+4	2.500	NULL	NULL	NULL	780000000000000000000000000000000000000000000000000000000000000000	NULL	7A
+5	NULL	07:08:09	NULL	NULL	790000000000000000000000000000000000000000000000000000000000000000	NULL	NULL
+# A NULL to NULL UPDATE still changes no row
+UPDATE t1 SET d= NULL, b5= NULL, u= NULL WHERE id IN (1, 5);
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# End of 10.11 tests

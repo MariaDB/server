@@ -961,6 +961,8 @@ MARIA_HA *maria_open(const char *name, int mode, uint open_flags,
       disk_pos=_ma_columndef_read(disk_pos,&share->columndef[i]);
       share->columndef[i].pack_type=0;
       share->columndef[i].huff_tree=0;
+      share->columndef[i].null_fill_is_uniform= 0;
+      share->columndef[i].null_fill_byte= 0;
       if (share->columndef[i].type == FIELD_BLOB)
       {
 	share->blobs[j].pack_length=

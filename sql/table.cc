@@ -8570,6 +8570,42 @@ bool TABLE::vers_timestamp_record_is_changed()
 
 
 /**
+  Make a record in which every column has the value that Field::reset() gives
+  it, and every NULLable column is also marked NULL.
+
+  The data bytes of a NULL column are the ones that set_field_to_null() leaves
+  in a field that is assigned NULL: Field::reset() applied to the field. An
+  engine that returns these bytes for a NULL column that it reads back gives
+  the column the same data bytes as the field that was assigned NULL.
+  The bytes of the record that belong to no column, such as the unused bits
+  of the NULL bytes, are zero.
+
+  The method is const because the table has the same fields afterwards. It
+  moves every field to the buffer "to" and back, so the fields must point into
+  record[0], and the table must not be used by another thread meanwhile.
+
+  @param to  a buffer of s->reclength bytes, it is overwritten
+*/
+
+void TABLE::make_null_record(uchar *to) const
+{
+  my_ptrdiff_t diff= to - record[0];
+
+  bzero(to, s->reclength);
+  for (Field **ptr= field; *ptr; ptr++)
+  {
+    Field *fld= *ptr;
+    DBUG_ASSERT(fld->ptr >= record[0] && fld->ptr <= record[0] + s->reclength);
+    fld->move_field_offset(diff);
+    if (fld->real_maybe_null())
+      fld->set_null();
+    fld->reset();
+    fld->move_field_offset(-diff);
+  }
+}
+
+
+/**
   Find if the row of UPDATE, multi-table UPDATE or INSERT ... ON DUPLICATE
   KEY UPDATE is changed, before the engine is asked to update it.
 

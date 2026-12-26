@@ -1,0 +1,153 @@
+--source include/have_debug.inc
+--source include/have_maria.inc
+
+CALL mtr.add_suppression("Out of memory \\(Needed [0-9]+ bytes\\)");
+
+--echo #
+--echo # MDEV-40874 Wrong UPDATE change count for NULL fields on Aria
+--echo #
+--echo # ha_maria::open() fails when the record with the NULL columns cannot be
+--echo # allocated. The table can be opened and used when the memory is there.
+--echo #
+
+CREATE TABLE t1 (id INT, c DECIMAL(8,3) NULL) ENGINE=Aria;
+INSERT INTO t1 VALUES (1, NULL), (2, NULL);
+FLUSH TABLES;
+
+SET @@debug_dbug="+d,maria_null_record_oom";
+# 5 is EE_OUTOFMEMORY, an error of mysys that mysqltest has no name for
+--replace_regex /Needed [0-9]+ bytes/Needed N bytes/
+--error 5
+SELECT * FROM t1;
+--replace_regex /Needed [0-9]+ bytes/Needed N bytes/
+--error 5
+UPDATE t1 SET c= NULL;
+SET @@debug_dbug="";
+
+SELECT * FROM t1;
+--enable_info
+UPDATE t1 SET c= NULL;
+--disable_info
+CHECK TABLE t1;
+DROP TABLE t1;
+
+--echo #
+--echo # MARIA_SHARE::null_record is built once for a MARIA_SHARE. Another
+--echo # handler of the share does not allocate it again, so it opens when the
+--echo # allocation would fail.
+--echo #
+
+CREATE TABLE t1 (id INT, c DECIMAL(8,3) NULL) ENGINE=Aria;
+INSERT INTO t1 VALUES (1, NULL), (2, NULL);
+SELECT * FROM t1;
+SET @@debug_dbug="+d,maria_null_record_oom";
+SELECT COUNT(*) FROM t1 a, t1 b;
+SET @@debug_dbug="";
+DROP TABLE t1;
+
+--echo #
+--echo # An INFORMATION_SCHEMA table is read through an Aria temporary table
+--echo # that has only the columns that the query reads, so its record
+--echo # MARIA_SHARE::base.reclength is shorter than the
+--echo # TABLE_SHARE::stored_rec_length of the table definition. Such a table
+--echo # does not need the record with the NULL columns, so it opens when that
+--echo # record cannot be allocated. This covers ha_maria::needs_null_record()
+--echo # returning false for this difference. The keyword
+--echo # maria_null_record_length_differs makes a table fail to open when it
+--echo # reaches that case: the same query fails with it, so the query
+--echo # without it reached that case too
+--echo #
+
+CREATE TABLE t1 (id INT, c DECIMAL(8,3) NULL) ENGINE=Aria;
+INSERT INTO t1 VALUES (1, NULL);
+SET @@debug_dbug="+d,maria_null_record_oom";
+SELECT column_name, column_default
+  FROM information_schema.columns
+  WHERE table_schema= 'test' AND table_name= 't1';
+SET @@debug_dbug="+d,maria_null_record_length_differs";
+--error ER_GET_ERRNO
+SELECT column_name, column_default
+  FROM information_schema.columns
+  WHERE table_schema= 'test' AND table_name= 't1';
+SET @@debug_dbug="";
+DROP TABLE t1;
+
+--echo #
+--echo # An internal temporary table that has a BLOB and a NULL column is an
+--echo # Aria table in the block record format. When it cannot be opened, the
+--echo # error reaches the user and the temporary table is dropped.
+--echo #
+
+CREATE TABLE t1 (id INT, c DECIMAL(8,3) NULL, b BLOB) ENGINE=Aria;
+INSERT INTO t1 VALUES (1, NULL, 'x'), (2, NULL, 'y');
+SELECT * FROM t1;
+SET @@debug_dbug="+d,maria_null_record_oom";
+--replace_regex /Needed [0-9]+ bytes/Needed N bytes/
+--error 5
+SELECT c, GROUP_CONCAT(b) FROM t1 GROUP BY c;
+SET @@debug_dbug="";
+SELECT c, GROUP_CONCAT(b ORDER BY id) FROM t1 GROUP BY c;
+DROP TABLE t1;
+
+--echo #
+--echo # The Aria table that ALTER TABLE or CREATE TEMPORARY TABLE creates is
+--echo # opened to be filled or used. When it cannot be opened, the statement
+--echo # fails, the original table is intact and no file of the new table is
+--echo # left
+--echo #
+
+--let $datadir= `SELECT @@datadir`
+
+--echo # A database of its own, so that the files of other tests are not listed
+CREATE DATABASE db1;
+USE db1;
+
+CREATE TABLE t1 (id INT, c DECIMAL(8,3) NULL) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1, NULL), (2, 5);
+SET @@debug_dbug="+d,maria_null_record_oom";
+--echo # A copy ALTER TABLE to Aria
+--replace_regex /Needed [0-9]+ bytes/Needed N bytes/
+--error 5
+ALTER TABLE t1 ENGINE=Aria, ALGORITHM=COPY;
+SET @@debug_dbug="";
+SHOW CREATE TABLE t1;
+SELECT * FROM t1;
+--list_files $datadir/db1
+
+CREATE TABLE t2 (id INT, c DECIMAL(8,3) NULL) ENGINE=Aria;
+INSERT INTO t2 VALUES (1, NULL), (2, 5);
+FLUSH TABLES;
+SET @@debug_dbug="+d,maria_null_record_oom";
+--echo # A copy ALTER TABLE that adds a column to an Aria table
+--replace_regex /Needed [0-9]+ bytes/Needed N bytes/
+--error 5
+ALTER TABLE t2 ADD COLUMN d INT, ALGORITHM=COPY;
+--echo # A copy ALTER TABLE of an Aria table to another engine
+--replace_regex /Needed [0-9]+ bytes/Needed N bytes/
+--error 5
+ALTER TABLE t2 ENGINE=MyISAM, ALGORITHM=COPY;
+SET @@debug_dbug="";
+SHOW CREATE TABLE t2;
+SELECT * FROM t2;
+--list_files $datadir/db1
+DROP TABLE t1, t2;
+
+--echo # CREATE TEMPORARY TABLE
+CREATE TABLE t1 (id INT, c DECIMAL(8,3) NULL) ENGINE=MyISAM;
+SET @@debug_dbug="+d,maria_null_record_oom";
+--replace_regex /Needed [0-9]+ bytes/Needed N bytes/
+--error 5
+CREATE TEMPORARY TABLE t2 (id INT, c DECIMAL(8,3) NULL) ENGINE=Aria;
+SET @@debug_dbug="";
+--error ER_NO_SUCH_TABLE
+SELECT * FROM t2;
+--list_files $datadir/db1
+CREATE TEMPORARY TABLE t2 (id INT, c DECIMAL(8,3) NULL) ENGINE=Aria;
+INSERT INTO t2 VALUES (1, NULL);
+SELECT * FROM t2;
+DROP TEMPORARY TABLE t2;
+DROP TABLE t1;
+DROP DATABASE db1;
+USE test;
+
+--echo # End of 10.11 tests

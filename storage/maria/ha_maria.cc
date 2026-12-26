@@ -26,6 +26,7 @@
 #include <my_dir.h>
 #include <myisampack.h>
 #include <my_bit.h>
+#include <mysys_err.h>
 #include "ha_maria.h"
 #include "trnman_public.h"
 #include "trnman.h"
@@ -1112,6 +1113,159 @@ uint ha_maria::max_supported_key_length() const
   return maria_max_key_length();
 }
 
+/**
+  Whether the table keeps MARIA_SHARE::null_record: the row format drops the
+  data of NULL columns, and the table has the record of the table definition.
+
+  The columns that are not stored are last in the record of the SQL layer:
+  the stored part is the record of the table. A table can have another record
+  length, for example an INFORMATION_SCHEMA temporary table that has only some
+  of the columns of the table definition. It has no null_record, and its NULL
+  columns are filled as empty columns: with zeros, or with spaces for
+  FIELD_SKIP_ENDSPACE.
+*/
+
+bool ha_maria::needs_null_record() const
+{
+  return maria_share_drops_null_data(file->s) &&
+         table->s->stored_rec_length == file->s->base.reclength;
+}
+
+
+#ifndef DBUG_OFF
+/**
+  Check what needs_null_record() takes for granted: a record that has the
+  same length as the Aria row also has its columns at the same places. Every
+  NULLable column definition of the share must be the column of the table
+  that has the same NULL bit, at the same offset in the record.
+*/
+
+static bool
+table_and_maria_share_have_equal_null_column_offsets(const TABLE *table,
+                                                     const MARIA_SHARE *share)
+{
+  const MARIA_COLUMNDEF *column= share->columndef;
+  const MARIA_COLUMNDEF *end= column + share->base.fields;
+  for ( ; column < end; column++)
+  {
+    if (!column->null_bit)
+      continue;
+    for (Field **ptr= table->field; *ptr; ptr++)
+    {
+      const Field *fld= *ptr;
+      if (fld->null_ptr &&
+          static_cast<uint>(fld->null_ptr - table->record[0]) ==
+          column->null_pos &&
+          fld->null_bit == column->null_bit)
+      {
+        if (static_cast<uint>(fld->ptr - table->record[0]) != column->offset)
+          return false;
+        break;
+      }
+    }
+  }
+  return true;
+}
+#endif
+
+
+/**
+  Mark the NULL columns longer than MY_MEMCPY_SHORT_MAX whose data is
+  one byte repeated.
+  _ma_read_block_record2() fills such a column with that byte instead of
+  copying the data from MARIA_SHARE::null_record.
+
+  @param share  the table share, its intern_lock is locked
+  @param record the record made by TABLE::make_null_record()
+*/
+
+static void mark_null_fill_uniform(MARIA_SHARE *share, const uchar *record)
+{
+  MARIA_COLUMNDEF *column= share->columndef;
+  MARIA_COLUMNDEF *end= column + share->base.fields;
+  for ( ; column < end; column++)
+  {
+    /*
+      A column of up to MY_MEMCPY_SHORT_MAX bytes is copied from
+      null_record by my_memcpy_short(). It does not use
+      null_fill_is_uniform.
+    */
+    if (!column->null_bit || column->fill_length <= MY_MEMCPY_SHORT_MAX)
+      continue;
+    const uchar *pos= record + column->offset;
+    /*
+      Every byte is equal to the next one if and only if all the bytes are
+      equal to the first one.
+    */
+    column->null_fill_is_uniform= !memcmp(pos, pos + 1,
+                                          column->fill_length - 1);
+    column->null_fill_byte= *pos;
+  }
+}
+
+
+/**
+  Build MARIA_SHARE::null_record.
+
+  The record is made by TABLE::make_null_record(). A row that is read back
+  then has the same bytes in its NULL fields as the row that the SQL layer
+  assigned NULL to, so comparing the two records binary does not report a row
+  that did not change as changed.
+
+  The record is shared by all handlers of the share that need it. It is built
+  once, by the first of them that opens the table, and freed together with the
+  share.
+
+  @retval false  The record is available
+  @retval true   Out of memory, the error is reported
+*/
+
+bool ha_maria::init_share_null_record()
+{
+  DBUG_ASSERT(needs_null_record());
+  DBUG_ASSERT(table_and_maria_share_have_equal_null_column_offsets(table,
+                                                                   file->s));
+  MARIA_SHARE *share= file->s;
+  bool error= false;
+
+  /*
+    The record is built under the lock, so that only one of the handlers that
+    open the table at the same time builds it. A handler reads
+    share->null_record without the lock. That is safe because every handler
+    of the share for which needs_null_record() is true calls this function in
+    open(), and so takes the lock, before it reads a row. A handler for which
+    it is false (the record length of its table differs from the Aria row,
+    as for an INFORMATION_SCHEMA table) opens a share of its own that never
+    gets the record.
+  */
+  mysql_mutex_lock(&share->intern_lock);
+  if (!share->null_record)
+  {
+    uchar *buff= NULL;
+    if (DBUG_IF("maria_null_record_oom"))
+    {
+      /* The same as a failed my_malloc(MY_WME) does */
+      my_errno= ENOMEM;
+      my_error(EE_OUTOFMEMORY, MYF(ME_BELL + ME_ERROR_LOG + ME_FATAL),
+               static_cast<uint>(table->s->reclength));
+    }
+    else
+      buff= static_cast<uchar*>(my_malloc(PSI_INSTRUMENT_ME,
+                                          table->s->reclength, MYF(MY_WME)));
+    if (buff)
+    {
+      table->make_null_record(buff);
+      mark_null_fill_uniform(share, buff);
+      share->null_record= buff;
+    }
+    else
+      error= true;
+  }
+  mysql_mutex_unlock(&share->intern_lock);
+  return error;
+}
+
+
 /* Name is here without an extension */
 
 int ha_maria::open(const char *name, int mode, uint test_if_locked)
@@ -1162,6 +1316,27 @@ int ha_maria::open(const char *name, int mode, uint test_if_locked)
     file->s->options|= HA_OPTION_READ_ONLY_DATA;
 
   file->s->chst_invalidator= query_cache_invalidate_by_MyISAM_filename_ref;
+  if (needs_null_record())
+  {
+    if (init_share_null_record())
+    {
+      maria_close(file);
+      file= 0;
+      return HA_ERR_OUT_OF_MEM;
+    }
+  }
+  else if (maria_share_drops_null_data(file->s))
+  {
+    DBUG_PRINT("info", ("No null_record: the record length of the table "
+                        "differs from the table definition"));
+    /* Lets a test see that a table reaches this branch */
+    if (DBUG_IF("maria_null_record_length_differs"))
+    {
+      maria_close(file);
+      file= 0;
+      return HA_ERR_INTERNAL_ERROR;
+    }
+  }
   /* Set external_ref, mainly for temporary tables */
   file->external_ref= (void*) table;            // For ma_killed()
 
@@ -2858,7 +3033,8 @@ int ha_maria::delete_table(const char *name)
 void ha_maria::drop_table(const char *name)
 {
   DBUG_ASSERT(!file || file->s->temporary);
-  file->s->deleting= 1;                         // Do not flush data
+  if (file)
+    file->s->deleting= 1;                       // Do not flush data
   (void) ha_close();
   (void) maria_delete_table_files(name, 1, MY_WME);
 }

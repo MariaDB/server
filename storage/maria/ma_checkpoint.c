@@ -1120,6 +1120,8 @@ static int collect_tables(LEX_STRING *str, LSN checkpoint_start_log_horizon)
       mysql_mutex_unlock(&share->close_lock);
       mysql_mutex_destroy(&share->close_lock);
       ma_crypt_free(share);
+      my_free(share->s3_path);
+      my_free(share->null_record);
       my_free(share);
     }
     else

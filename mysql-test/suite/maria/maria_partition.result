@@ -48,3 +48,28 @@ pk
 1
 drop table t1;
 drop view v1;
+#
+# MDEV-40874 Wrong UPDATE change count for NULL fields on Aria
+#
+# Every partition has its own table share. A NULL field that is set to
+# NULL is not a change in any of them.
+#
+CREATE TABLE t1 (id INT, d DECIMAL(8,3) NULL, t TIME NULL, dt DATETIME NULL,
+b BINARY(5) NULL)
+ENGINE=Aria PARTITION BY HASH(id) PARTITIONS 3;
+INSERT INTO t1 (id) VALUES (1), (2), (3), (4), (5), (6);
+UPDATE t1 SET d= NULL, t= NULL, dt= NULL, b= NULL;
+affected rows: 0
+info: Rows matched: 6  Changed: 0  Warnings: 0
+# A change is counted
+UPDATE t1 SET d= 1 WHERE id <= 3;
+affected rows: 3
+info: Rows matched: 3  Changed: 3  Warnings: 0
+UPDATE t1 SET d= NULL;
+affected rows: 3
+info: Rows matched: 6  Changed: 3  Warnings: 0
+UPDATE t1 SET d= NULL;
+affected rows: 0
+info: Rows matched: 6  Changed: 0  Warnings: 0
+DROP TABLE t1;
+# End of 10.11 tests

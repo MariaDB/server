@@ -1813,6 +1813,7 @@ public:
   void restore_all_blob_values(String *blob_storage);
   void free_blob_values(String *blob_storage, bool with_stored);
   bool compare_record_fields() const;
+  void make_null_record(uchar *to) const;
 
   uint actual_n_key_parts(KEY *keyinfo);
   ulong actual_key_flags(KEY *keyinfo);

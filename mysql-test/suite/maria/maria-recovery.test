@@ -226,6 +226,35 @@ select count(*) from t2;
 check table t2;
 drop table t1,t2;
 
+--echo * TEST of recovery of rows with NULL columns whose data is not stored
+
+# MDEV-40874: the page format does not store the data of a NULL column.
+# Recovery reads and writes such rows without the record that the SQL
+# layer provides.
+let $mms_tables=1;
+CREATE TABLE t1 (a INT, d DECIMAL(8,3) NULL, t TIME NULL, dt DATETIME NULL,
+                 b BINARY(5) NULL) ENGINE=Aria;
+INSERT INTO t1 VALUES (1, NULL, NULL, NULL, NULL),
+                      (2, 1.5, '01:02:03', '2020-01-01 10:00:00', 'abcde'),
+                      (3, NULL, '04:05:06', NULL, 'fghij');
+UPDATE t1 SET d= NULL, t= NULL, dt= NULL, b= NULL WHERE a= 2;
+UPDATE t1 SET d= 5, b= 'x' WHERE a= 1;
+UPDATE t1 SET t= NULL WHERE a= 3;
+DELETE FROM t1 WHERE a= 1;
+INSERT INTO t1 VALUES (4, NULL, NULL, NULL, NULL);
+-- source include/maria_make_snapshot_for_comparison.inc
+let $mvr_restore_old_snapshot=0;
+let $mms_compare_physically=0;
+let $mvr_debug_option="+d,maria_flush_whole_log,maria_crash";
+let $mvr_crash_statement= set global aria_checkpoint_interval=1;
+-- source include/maria_verify_recovery.inc
+CHECK TABLE t1 EXTENDED;
+SELECT * FROM t1 ORDER BY a;
+--enable_info
+UPDATE t1 SET d= NULL, t= NULL, dt= NULL, b= NULL WHERE a IN (2, 4);
+--disable_info
+DROP TABLE t1;
+
 # clean up everything
 let $mms_purpose=feeding_recovery;
 eval drop database mysqltest_for_$mms_purpose;

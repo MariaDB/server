@@ -191,6 +191,8 @@ public:
   virtual void register_handler(MARIA_HA *file) {}
 
 private:
+  bool needs_null_record() const;
+  bool init_share_null_record();
   DsMrr_impl ds_mrr;
   friend check_result_t index_cond_func_maria(void *arg);
   friend void reset_thd_trn(THD *thd);
