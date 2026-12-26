@@ -134,7 +134,7 @@ json_detailed(priv)
     ],
     "password_last_changed": #
 }
-select password,plugin,authentication_string from mysql.user where user='mysqltest1';
+select Password,plugin,authentication_string from mysql.user where user='mysqltest1';
 Password	plugin	authentication_string
 *7D8C3DF236D9163B6C274A9D47704BC496988460	mysql_native_password	*7D8C3DF236D9163B6C274A9D47704BC496988460
 flush privileges;
