@@ -1149,7 +1149,8 @@ bool Item_func_json_unquote::fix_length_and_dec(THD *thd)
 
 String *Item_func_json_unquote::read_json(json_engine_t *je)
 {
-  String *js= args[0]->val_json(&tmp_s);
+  // Non-string JSON values retain their formatting, which val_json() skips.
+  String *js= args[0]->val_str(&tmp_s);
 
   if ((null_value= args[0]->null_value))
     return 0;
