@@ -1,0 +1,444 @@
+# MDEV-30281 - debugging options of a child mariadb-test-run.pl:
+#   * --tail-lines on the result of a failed test (suite/mtr/misc.tail)
+#   * --exec-<debugger> and where mysqltest puts MYSQLTEST_EXEC_WRAP
+#   * --terminal template checks
+#   * --exit-line stopping a test before a given line (mtr.single,
+#     suite/mtr/misc.leftover, and mysqltest on its own)
+#   * core files: the forms and the errors of --print-core, gdb that fails
+#     or does not tell the binary of the core, lldb that cannot load the
+#     core or is not found, the binary of a core whose path is truncated
+#     (also with a failing 'strings'), and a core of the bootstrap that
+#     cannot be compressed
+--source feat.inc
+
+# misc.tail has a result file, so mysqltest shows the last lines of the
+# result of the failed test; the last of them is the query that failed
+--echo #### --tail-lines (result of a failed test) ####
+
+--echo # --tail=2 sets it too
+--exec $CHILD --tail=2 mtr/misc.tail > $TAIL_OUT 2>&1 || true
+--exec sed -n "/just before the failure was/,/^select . from no_such/p" $TAIL_OUT
+
+--echo # --head=2 sets it to 0: the result is not shown
+--exec $CHILD --head=2 mtr/misc.tail > $TAIL_OUT 2>&1 || true
+--exec grep -c "just before the failure was" $TAIL_OUT || true
+--echo # the test was run
+--exec grep -c "misc.tail  *[[] fail " $TAIL_OUT || true
+
+--echo # a negative value: the whole result
+--exec $CHILD --tail-lines=-1 mtr/misc.tail > $TAIL_OUT 2>&1 || true
+--exec sed -n "/just before the failure was/,/^select . from no_such/p" $TAIL_OUT
+
+# --exec-rr / --exec-gdb set MYSQLTEST_EXEC_WRAP; a wrapper that prints
+# the command line shows where mysqltest puts it: after the leading
+# NAME=VALUE assignments, which may hold quotes and backslashes
+--echo #### MYSQLTEST_EXEC_WRAP ####
+--let MYSQLTEST_EXEC_WRAP= echo wrapped:
+--exec A='x y' B=\" C= printf ok
+--exec A="x \" y" printf ok
+--let MYSQLTEST_EXEC_WRAP=
+
+# misc.crash crashes the server with an --exec, which must run unwrapped
+--echo # MYSQLTEST_EXEC_WRAP from the environment is not used
+--exec $CHILD_ENV MYSQLTEST_EXEC_WRAP=echo $CHILD_CMD --no-defaults --nowarnings --omit-hints mtr/misc.crash > $TAIL_OUT 2>&1 || true
+--exec grep -c "Server log from this test" $TAIL_OUT
+--echo # the same run has --omit-hints alone: no line of a hint paragraph
+--exec grep -cE "$HINT_LINES" $TAIL_OUT || true
+--echo # but the resource limits are in the log
+--exec grep -c "^Resource Limits" $TAIL_OUT || true
+
+--echo # --exec-gdb takes no value
+--exec $CHILD --exec-gdb=foo --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # two exec debuggers
+--exec $CHILD --exec-gdb --exec-rr --do-test=no_such_test 2>&1 | grep -o "ERROR: Multiple exec debuggers specified.*"
+
+--write_file $CONF_DIR/execabbr.cnf
+[mtr]
+Exec-GD
+force
+EOF
+
+--echo # abbreviated in the [mtr] group, it does not need a value either
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/execabbr.cnf --suite=mtr --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+# misc.wrap fails with the value of MYSQLTEST_EXEC_WRAP in its message
+--echo # the wrapper that mysqltest gets
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/execabbr.cnf mtr/misc.wrap 2>&1 | grep -o "wrap=\[[^]]*\]"
+
+--echo #### --terminal ####
+
+--echo # no value
+--exec $CHILD --terminal --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # empty value
+--exec $CHILD --terminal= --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # unbalanced quote
+--exec $CHILD "--terminal=xterm -e '{command}" --gdb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # no {command}
+--exec $CHILD "--terminal=xterm -e" --exec-gdb --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # no {command}, terminal debugger of the server
+--exec $CHILD "--terminal=xterm -e" --gdb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # no {command}, from the MTR_TERM variable
+--exec $CHILD_ENV MTR_TERM="xterm -e" $CHILD_CMD --no-defaults --gdb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # --terminal takes precedence over the MTR_TERM variable
+--exec $CHILD_ENV MTR_TERM="xterm -e" $CHILD_CMD --no-defaults --terminal={command} --exec-gdb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # no {command}, terminal debugger of the client
+--exec $CHILD "--terminal=xterm -e" --client-gdb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # {command} alone
+--exec $CHILD "--terminal={command}" --exec-gdb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # {command} is not the last word
+--exec $CHILD "--terminal=xterm -e {command} -hold" --exec-gdb --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # the wrapper is made from the template
+--exec $CHILD "--terminal=myterm -T {title} -e {command}" --exec-gdb mtr/misc.wrap 2>&1 | grep -o "wrap=\[[^]]*\]"
+
+# mtr/t/single.test has its only command, "select 1", at line 5
+--echo #### --exit-line ####
+
+--echo # stop before line 5: nothing is executed
+--exec $CHILD --exit-line=5 mtr.single > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # no command at or after line 6: the whole test is run
+--exec $CHILD --exit-line=6 mtr.single > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+# --dry-run, so that a broken check cannot overwrite single.result
+--echo # --record would truncate the result file
+--exec $CHILD -l 5 --record --dry-run mtr.single > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+# misc.leftover leaves a table behind when it is stopped at line 5, which
+# the check of the test case would report
+--echo # the check of the test case is turned off
+--exec $CHILD --exit-line=5 mtr/misc.leftover > $TAIL_OUT 2>&1 || true
+--exec grep -c "misc.leftover  *[[] pass " $TAIL_OUT || true
+--exec grep -cE "check of the test case|Check of testcase failed" $TAIL_OUT || true
+
+--write_file $CONF_DIR/exit_if.test
+select 1 as before_if;
+if (0)
+{
+  select 2 as in_false_if;
+}
+select 3 as after_if;
+EOF
+
+--echo # the line is in a false if block: the test stops there
+--exec $MYSQL_TEST --exit-line=4 < $CONF_DIR/exit_if.test 2>&1 || true
+
+--write_file $CONF_DIR/exit_inc.inc
+# the command of this file is at line 4, which is after the exit line
+
+
+select 4 as in_source;
+EOF
+
+--write_file $CONF_DIR/exit_src.test
+select 1 as before_source;
+--source $MYSQLTEST_VARDIR/tmp/mtrconf/exit_inc.inc
+select 3 as after_source;
+EOF
+
+--echo # the lines of a sourced file are not counted
+--exec $MYSQL_TEST --exit-line=3 < $CONF_DIR/exit_src.test 2>&1 || true
+
+--write_file $CONF_DIR/exit_multi.test
+select 1 as one;
+select 2
+  as two;
+select 3 as three;
+EOF
+
+--echo # the line is inside a command: the test stops at the next one
+--exec $MYSQL_TEST --exit-line=3 < $CONF_DIR/exit_multi.test 2>&1 || true
+
+--write_file $CONF_DIR/exit_parse.test
+select 1 as before_disable_parsing;
+--disable_parsing
+select 2 as not_parsed;
+--enable_parsing
+select 5 as after_enable_parsing;
+EOF
+
+--echo # stop where the parsing is disabled
+--exec $MYSQL_TEST --exit-line=4 < $CONF_DIR/exit_parse.test 2>&1 || true
+
+--echo #### core files ####
+
+# misc.core leaves a file named core (its text is described there). A fake
+# gdb gives $FAKE_GDB_BINARY as the binary of the core (with $FAKE_GDB_NOCORE
+# it fails there), prints the binary it is run with as the backtrace, and the
+# gdb commands mtr gives it; with $FAKE_GDB_FAIL it fails. A fake strings
+# prints the core, which is a text file; with $FAKE_STRINGS_FAIL it fails:
+# before any output if that is "early", and after its output otherwise.
+--mkdir $CONF_DIR/bin6
+--write_file $CONF_DIR/bin6/gdb
+#!/bin/sh
+case "$1" in
+  --version) echo "GNU gdb (fake)"; exit 0;;
+  -c)
+    if [ -n "$FAKE_GDB_NOCORE" ]; then
+      echo "gdb (fake): not a core"
+      exit 1
+    fi
+    echo "Core was generated by \`$FAKE_GDB_BINARY'."; exit 0;;
+esac
+if [ -n "$FAKE_GDB_FAIL" ]; then
+  echo "gdb (fake): cannot read the core"
+  exit 1
+fi
+echo "backtrace of $1"
+while [ $# -gt 0 ]; do
+  [ "$1" = -x ] && sed 's/^/command: /' "$2"
+  shift
+done
+EOF
+--write_file $CONF_DIR/bin6/strings
+#!/bin/sh
+[ "$FAKE_STRINGS_FAIL" = early ] && exit 1
+cat "$1"
+[ -z "$FAKE_STRINGS_FAIL" ] || exit 1
+EOF
+--exec chmod +x $CONF_DIR/bin6/gdb $CONF_DIR/bin6/strings
+--let $CHILD_GDB= $CHILD_ENV PATH="$CONF_DIR/bin6:$PATH" FAKE_GDB_BINARY=/fake/sql/mariadbd
+--let $GDB_LINES= found 'core'|generated by|Undefined format|Output from gdb|^backtrace of|^command:|gdb failed|gdb \(fake\)|no stack trace
+--let $GDB_NORM= /'[^']*sql.mariadbd'/'MARIADBD'/ /backtrace of [[:graph:]]*sql.mariadbd/backtrace of MARIADBD/ /coredump [[:graph:]]*/coredump CORE/
+
+--echo # --print-core=custom:<code> runs the given gdb commands
+--exec $CHILD_GDB $CHILD_CMD --no-defaults "--print-core=custom:thread apply all bt" mtr/misc.core > $TAIL_OUT 2>&1 || true
+--replace_regex $GDB_NORM
+--exec grep -E "$GDB_LINES" $TAIL_OUT
+
+--echo # --print-core without a value is 'short', and the test name stays one
+--exec $CHILD_GDB $CHILD_CMD --no-defaults --print-core mtr/misc.core > $TAIL_OUT 2>&1 || true
+--replace_regex $GDB_NORM
+--exec grep -E "misc.core +[[]|$GDB_LINES" $TAIL_OUT
+
+--echo # -C without a value
+--exec $CHILD_GDB $CHILD_CMD --no-defaults -C mtr/misc.core > $TAIL_OUT 2>&1 || true
+--replace_regex $GDB_NORM
+--exec grep -E "misc.core +[[]|$GDB_LINES" $TAIL_OUT
+
+--echo # no --print-core: the format is 'medium', or the one of MTR_PRINT_CORE
+--exec $CHILD_GDB $CHILD_NOCORE --no-defaults mtr/misc.core > $TAIL_OUT 2>&1 || true
+--replace_regex $GDB_NORM
+--exec grep -E "$GDB_LINES" $TAIL_OUT
+--exec $CHILD_GDB MTR_PRINT_CORE="custom:info threads" $CHILD_NOCORE --no-defaults mtr/misc.core > $TAIL_OUT 2>&1 || true
+--replace_regex $GDB_NORM
+--exec grep -E "$GDB_LINES" $TAIL_OUT
+
+--echo # --print-core with the format as the next argument
+--exec $CHILD_GDB $CHILD_CMD --no-defaults --print-core detailed mtr/misc.core > $TAIL_OUT 2>&1 || true
+--replace_regex $GDB_NORM
+--exec grep -E "misc.core +[[]|$GDB_LINES" $TAIL_OUT
+
+--echo # custom without gdb commands (as --print-core=custom and as --print-core custom), and with a print method that is not gdb
+--exec $CHILD_GDB $CHILD_CMD --no-defaults --print-core=custom --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--exec grep -o "ERROR: --print-core.*" $TAIL_OUT
+--exec $CHILD_GDB $CHILD_CMD --no-defaults --print-core custom --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--exec grep -o "ERROR: --print-core.*" $TAIL_OUT
+--exec $CHILD_GDB $CHILD_CMD --no-defaults "--print-core=custom:bt" --print-method=lldb --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--exec grep -o "ERROR: --print-core.*" $TAIL_OUT
+
+--echo # gdb does not tell the binary of the core
+--exec $CHILD_GDB FAKE_GDB_BINARY= $CHILD_CMD --no-defaults --print-core=short --print-method=gdb mtr/misc.core > $TAIL_OUT 2>&1 || true
+--replace_regex /binary generated [[:graph:]]*/binary generated CORE/
+--exec grep -E "found 'core'|gdb cannot tell|Core was generated|no stack trace" $TAIL_OUT
+--exec $CHILD_GDB FAKE_GDB_NOCORE=1 $CHILD_CMD --no-defaults --print-core=short --print-method=gdb mtr/misc.core > $TAIL_OUT 2>&1 || true
+--replace_regex /binary generated [[:graph:]]*/binary generated CORE/
+--exec grep -E "found 'core'|gdb cannot tell|gdb failed|gdb \(fake\)|no stack trace" $TAIL_OUT
+
+--echo # a wrong MTR_PRINT_CORE value is ignored with a warning
+--exec $CHILD_ENV MTR_PRINT_CORE=bogus $CHILD_NOCORE --no-defaults --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--exec grep -o "WARNING: MTR_PRINT_CORE.*" $TAIL_OUT
+--exec $CHILD_ENV MTR_PRINT_CORE=custom $CHILD_NOCORE --no-defaults --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--exec grep -oE "(WARNING|ERROR): (MTR_PRINT_CORE|--print-core).*" $TAIL_OUT
+--exec $CHILD_ENV MTR_PRINT_CORE=custom:bt $CHILD_NOCORE --no-defaults --print-method=lldb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--exec grep -o "WARNING: MTR_PRINT_CORE.*" $TAIL_OUT
+
+--echo # an empty MTR_PRINT_CORE is the same as none
+--exec $CHILD_ENV MTR_PRINT_CORE= $CHILD_NOCORE --no-defaults --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--exec grep -oE "WARNING: MTR_PRINT_CORE.*|No tests to run.*" $TAIL_OUT
+
+--echo # gdb fails: its output and the reason are shown
+# With print method 'auto' the other debuggers would be tried on the core
+--exec $CHILD_GDB FAKE_GDB_FAIL=1 $CHILD_CMD --no-defaults --print-core=short --print-method=gdb mtr/misc.core > $TAIL_OUT 2>&1 || true
+--replace_regex $GDB_NORM
+--exec grep -E "$GDB_LINES" $TAIL_OUT
+
+--echo # --omit-hints leaves out the banner above the stack trace
+--exec $CHILD_GDB $CHILD_CMD --no-defaults --print-core=short --omit-hints mtr/misc.core > $TAIL_OUT 2>&1 || true
+--replace_regex $GDB_NORM
+--exec grep -E "$GDB_LINES" $TAIL_OUT
+
+# With print method 'auto' the other debuggers are tried after gdb. lldb that
+# cannot load the core waits for input, so mtr must give it none. The child
+# mtr gets an input that never ends, and a fake lldb says if it got any, and
+# if it is run without --batch. A fake dbx keeps a dbx of the host from being
+# run before lldb.
+--mkdir $CONF_DIR/bin8
+--write_file $CONF_DIR/bin8/lldb
+#!/bin/sh
+# The shell gives this status when it does not find lldb
+[ -n "$FAKE_LLDB_NOT_FOUND" ] && exit 127
+case " $* " in
+  *" --batch "*) ;;
+  *) echo "lldb (fake): no --batch";;
+esac
+if [ "$(head -c 1 | wc -c)" -eq 0 ]; then
+  echo "lldb (fake): cannot read the core"
+else
+  echo "lldb (fake): got input"
+fi
+exit 1
+EOF
+--write_file $CONF_DIR/bin8/dbx
+#!/bin/sh
+exit 1
+EOF
+--exec chmod +x $CONF_DIR/bin8/lldb $CONF_DIR/bin8/dbx
+
+--echo # gdb fails with print method 'auto': lldb is tried and gets no input
+--exec $CHILD_GDB FAKE_GDB_FAIL=1 PATH="$CONF_DIR/bin8:$CONF_DIR/bin6:$PATH" $CHILD_CMD --no-defaults --print-core=short mtr/misc.core < /dev/zero > $TAIL_OUT 2>&1 || true
+--replace_regex $GDB_NORM
+--exec grep -E "$GDB_LINES|Trying '|lldb failed|lldb \(fake\)" $TAIL_OUT
+
+--echo # lldb is not found
+--exec $CHILD_GDB FAKE_GDB_FAIL=1 FAKE_LLDB_NOT_FOUND=1 PATH="$CONF_DIR/bin8:$CONF_DIR/bin6:$PATH" $CHILD_CMD --no-defaults --print-core=short mtr/misc.core > $TAIL_OUT 2>&1 || true
+--replace_regex $GDB_NORM
+--exec grep -E "Trying 'lldb'|lldb failed|lldb not found|no stack trace" $TAIL_OUT
+
+# A core keeps the first 79 characters of the command line of its process.
+# The server is reached through a symlink with a long name, so in its core the
+# path would be truncated; the fake gdb gives the truncated path.
+# $OTHER_BINARY is another binary on a long path, and $OTHER_PATH is its
+# truncated path, which names an executable file too (if the directory of the
+# test files is not too long for that). $LONGER_BINARY is a binary whose
+# truncated path is the one of the server, and $NO_PATH is a truncated path of
+# no file.
+--perl
+# Makes an empty file with the given mode
+sub make_file
+{
+  my ($path, $mode)= @_;
+  open(my $t, '>', $path) or die "$path: $!";
+  close($t) or die "close $path: $!";
+  chmod($mode, $path) or die "chmod $path: $!";
+}
+my $long= "$ENV{MYSQLTEST_VARDIR}/tmp/mtrconf/". ('l' x 80);
+symlink($ENV{MYSQL_BINDIR}, $long) or die "symlink $long: $!";
+my $other= "$ENV{MYSQLTEST_VARDIR}/tmp/mtrconf/". ('o' x 80);
+mkdir($other) or die "mkdir $other: $!";
+make_file("$other/tool", 0755);
+# misc.core puts these into its core, around the path of the binary
+make_file("$other/tool.data", 0644);
+make_file("$other/tool-2", 0755);
+my $longer= "$ENV{MYSQLTEST_VARDIR}/tmp/mtrconf/". ('l' x 90);
+mkdir($longer) or die "mkdir $longer: $!";
+make_file("$longer/tool", 0755);
+my $cut= substr($other, 0, 79);
+make_file($cut, 0755)
+  if length($cut) > length("$ENV{MYSQLTEST_VARDIR}/tmp/mtrconf/");
+open(my $f, '>', "$ENV{MYSQLTEST_VARDIR}/tmp/mtrconf/long.inc")
+  or die "long.inc: $!";
+print $f "--let \$LONG_BINDIR= $long\n";
+print $f "--let \$TRUNCATED= ". substr($long, 0, 79). "\n";
+print $f "--let \$OTHER_BINARY= $other/tool\n";
+print $f "--let \$OTHER_PATH= ". substr($other, 0, 79). "\n";
+print $f "--let \$LONGER_BINARY= $longer/tool\n";
+print $f "--let \$NO_PATH= /x/". ('y' x 76). "\n";
+close($f) or die "close long.inc: $!";
+EOF
+--source $MYSQLTEST_VARDIR/tmp/mtrconf/long.inc
+--let $BIN_LINES= found 'core'|generated by|^backtrace of|^strings |'strings'
+--let $SERVER_NORM= /'[^']*.mariadbd'/'SERVER'/
+
+--echo # the path in the core is truncated: the server mtr ran is taken
+--exec $CHILD_GDB MTR_BINDIR="$LONG_BINDIR" FAKE_GDB_BINARY="$TRUNCATED" $CHILD_CMD --no-defaults --print-core=short mtr/misc.core > $TAIL_OUT 2>&1 || true
+--replace_regex /[^[:space:]']*l{80}[^[:space:]']*/LONG_MARIADBD/
+--exec grep -E "$BIN_LINES" $TAIL_OUT
+
+--echo # the server path starts with the truncated path of another binary: the full path in the core is taken
+--exec $CHILD_GDB MTR_BINDIR="$LONG_BINDIR" FAKE_GDB_BINARY="$TRUNCATED" CORE_TRUNCATED="$TRUNCATED" CORE_BINARY="$LONGER_BINARY" $CHILD_CMD --no-defaults --print-core=short mtr/misc.core > $TAIL_OUT 2>&1 || true
+--replace_regex /[^[:space:]']*l{90}/LONGER_DIR/
+--exec grep -E "$BIN_LINES" $TAIL_OUT
+
+# 'strings' fails after its output here, which is not reported as the path
+# is found
+--echo # the truncated path of another binary: its full path is found in the core
+--exec $CHILD_GDB FAKE_GDB_BINARY="$OTHER_PATH" CORE_TRUNCATED="$OTHER_PATH" CORE_BINARY="$OTHER_BINARY" FAKE_STRINGS_FAIL=late $CHILD_CMD --no-defaults --print-core=short mtr/misc.core > $TAIL_OUT 2>&1 || true
+--replace_regex /[^[:space:]']*o{80}/OTHER_DIR/
+--exec grep -E "$BIN_LINES" $TAIL_OUT
+
+--echo # no file in the core starts with the truncated path: the server mtr ran is the last resort
+--exec $CHILD_GDB FAKE_GDB_BINARY="$NO_PATH" CORE_TRUNCATED="$NO_PATH" $CHILD_CMD --no-defaults --print-core=short mtr/misc.core > $TAIL_OUT 2>&1 || true
+--replace_regex $SERVER_NORM
+--exec grep -E "generated by|^strings |'strings'" $TAIL_OUT
+
+--echo # 'strings' fails: it is reported, and the server mtr ran is the last resort
+--exec $CHILD_GDB FAKE_GDB_BINARY="$NO_PATH" FAKE_STRINGS_FAIL=early $CHILD_CMD --no-defaults --print-core=short mtr/misc.core > $TAIL_OUT 2>&1 || true
+--replace_regex $SERVER_NORM
+--exec grep -E "generated by|^strings |'strings'" $TAIL_OUT
+
+# A fake bootstrap leaves a file named core in the datadir and fails, and a
+# fake gzip fails. Without a test name the cores are compressed.
+--mkdir $CONF_DIR/bin7
+--write_file $CONF_DIR/bin7/gzip
+#!/bin/sh
+exit 1
+EOF
+--write_file $CONF_DIR/bin7/bootstrap
+#!/bin/sh
+for arg; do
+  case "$arg" in --datadir=*) datadir="${arg#--datadir=}";; esac
+done
+echo crash > "$datadir/core"
+exit 1
+EOF
+--exec chmod +x $CONF_DIR/bin7/gzip $CONF_DIR/bin7/bootstrap
+
+--echo # a core of the bootstrap that cannot be compressed
+--exec $CHILD_ENV PATH="$CONF_DIR/bin7:$PATH" MYSQLD_BOOTSTRAP=$CONF_DIR/bin7/bootstrap $CHILD_CMD --no-defaults --suite=mtr --do-test=single > $TAIL_OUT 2>&1 || true
+--replace_regex /[^ ]*tail_child/VARDIR/
+--exec grep -E "found 'core'|gzip failed|Compressed file|Error executing|Could not print the bootstrap core" $TAIL_OUT
+--file_exists $MYSQLTEST_VARDIR/tmp/tail_child/install.db/core
+
+--remove_file $TAIL_OUT
+--exec rm -rf $CONF_DIR $MYSQLTEST_VARDIR/tmp/tail_child

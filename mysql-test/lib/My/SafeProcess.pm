@@ -88,7 +88,9 @@ our @safe_process_cmd;
 my $safe_kill;
 my $bindir;
 
-if(defined $ENV{MTR_BINDIR})
+# An empty MTR_BINDIR is the same as none, as it is for $bindir of
+# mariadb-test-run.pl
+if ($ENV{MTR_BINDIR})
 {
   # This is an out-of-source build. Build directory
   # is given in MTR_BINDIR env.variable
