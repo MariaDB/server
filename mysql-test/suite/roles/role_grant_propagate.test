@@ -240,5 +240,45 @@ drop user user_1;
 drop role user_role_1, org_role_1, org_role_2, app_role_1, app_role_2;
 drop database mysqltest1;
 
+--echo #
+--echo # MDEV-43951 Role grants on mixed-case routines do not propagate
+--echo #
+
+create database db_mdev43951;
+create procedure db_mdev43951.MyMixedProc() select 'ok_proc';
+create function db_mdev43951.MyMixedFunc() returns int return 42;
+create role r_mdev43951_1;
+create role r_mdev43951_2;
+grant r_mdev43951_1 to r_mdev43951_2;
+create user u_mdev43951@localhost;
+grant r_mdev43951_2 to u_mdev43951@localhost;
+set default role r_mdev43951_2 for u_mdev43951@localhost;
+
+--echo # Mixed-case routine GRANT must propagate without FLUSH PRIVILEGES
+grant execute on procedure db_mdev43951.MyMixedProc to r_mdev43951_1;
+grant execute on function db_mdev43951.MyMixedFunc to r_mdev43951_1;
+
+connect (con_mdev43951, localhost, u_mdev43951,,);
+call db_mdev43951.MyMixedProc();
+select db_mdev43951.MyMixedFunc();
+
+--echo # Mixed-case routine REVOKE must propagate without FLUSH PRIVILEGES
+connection default;
+revoke execute on procedure db_mdev43951.MyMixedProc from r_mdev43951_1;
+revoke execute on function db_mdev43951.MyMixedFunc from r_mdev43951_1;
+
+connection con_mdev43951;
+--error ER_PROCACCESS_DENIED_ERROR
+call db_mdev43951.MyMixedProc();
+--error ER_PROCACCESS_DENIED_ERROR
+select db_mdev43951.MyMixedFunc();
+
+disconnect con_mdev43951;
+connection default;
+--disable_warnings
+drop user u_mdev43951@localhost;
+--enable_warnings
+drop role r_mdev43951_1, r_mdev43951_2;
+drop database db_mdev43951;
 
 --echo # End of 10.11 tests

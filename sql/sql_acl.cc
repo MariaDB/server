@@ -7862,6 +7862,8 @@ bool mysql_routine_grant(THD *thd, TABLE_LIST *table_list,
         continue;
       }
     }
+    const char *grant_db= grant_name->db;
+    const char *grant_routine= grant_name->tname;
 
     if (replace_routine_table(thd, grant_name, tables.procs_priv_table().table(),
           *Str, db_name, table_name, sph, rights, revoke_grant) != 0)
@@ -7872,7 +7874,7 @@ bool mysql_routine_grant(THD *thd, TABLE_LIST *table_list,
     if (Str->is_role())
       propagate_role_grants(find_acl_role(Str->user.str, true),
                             sp_privs_to_merge(sph->type()),
-                            db_name, table_name);
+                            grant_db, grant_routine);
   }
   thd->mem_root= old_root;
   mysql_mutex_unlock(&acl_cache->lock);
