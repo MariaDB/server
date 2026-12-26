@@ -3554,13 +3554,15 @@ Item_in_subselect::select_in_like_transformer(JOIN *join)
     trans_res= single_value_transformer(join);
   else
   {
-    /* we do not support row operation for ALL/ANY/SOME */
+    // Row comparisons are supported only when rewritten to IN or NOT IN.
     if (func != &eq_creator)
     {
-      if (arena)
-        thd->restore_active_arena(arena, &backup);
-      my_error(ER_OPERAND_COLUMNS, MYF(0), 1);
-      DBUG_RETURN(true);
+      if (left_expr->cols() == join->select_lex->item_list.elements)
+        my_error(ER_NOT_SUPPORTED_YET, MYF(0),
+                 "this row comparison with ALL/ANY/SOME");
+      else
+        my_error(ER_OPERAND_COLUMNS, MYF(0), 1);
+      goto out;
     }
     trans_res= row_value_transformer(join);
   }
