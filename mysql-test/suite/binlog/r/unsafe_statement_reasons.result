@@ -1,0 +1,35 @@
+SET @saved_binlog_format= @@session.binlog_format;
+SET SESSION binlog_format=STATEMENT;
+# CREATE TABLE SELECT with an auto increment column
+CREATE TABLE t1 (i INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1),(2);
+CREATE TABLE t2 (id INT AUTO_INCREMENT PRIMARY KEY)
+ENGINE=InnoDB SELECT i FROM t1;
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. Statements writing to a table with an auto-increment column after selecting from another table are unsafe because the order in which rows are retrieved determines what (if any) rows will be written. This order cannot be predicted and may differ on master and the slave
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. CREATE TABLE... SELECT...  on a table with an auto-increment column is unsafe because the order in which rows are retrieved by the SELECT determines which (if any) rows are inserted. This order cannot be predicted and may differ on master and the slave
+SHOW WARNINGS;
+Level	Code	Message
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. Statements writing to a table with an auto-increment column after selecting from another table are unsafe because the order in which rows are retrieved determines what (if any) rows will be written. This order cannot be predicted and may differ on master and the slave
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. CREATE TABLE... SELECT...  on a table with an auto-increment column is unsafe because the order in which rows are retrieved by the SELECT determines which (if any) rows are inserted. This order cannot be predicted and may differ on master and the slave
+# A deterministic declaration does not make UUID safe
+CREATE TABLE t3 (v VARCHAR(64)) ENGINE=InnoDB;
+CREATE FUNCTION f_unsafe() RETURNS VARCHAR(64) DETERMINISTIC
+RETURN UUID();
+INSERT INTO t3 VALUES (f_unsafe());
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. Statement is unsafe because it uses a system function that may return a different value on the slave
+SHOW WARNINGS;
+Level	Code	Message
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. Statement is unsafe because it uses a system function that may return a different value on the slave
+# SKIP LOCKED is unsafe in statement format
+CREATE TABLE t4 (i INT) ENGINE=InnoDB;
+INSERT INTO t4 SELECT i FROM t1 LOCK IN SHARE MODE SKIP LOCKED;
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. SKIP LOCKED makes this statement unsafe
+SHOW WARNINGS;
+Level	Code	Message
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. SKIP LOCKED makes this statement unsafe
+DROP FUNCTION f_unsafe;
+DROP TABLE t1,t2,t3,t4;
+SET SESSION binlog_format=@saved_binlog_format;
