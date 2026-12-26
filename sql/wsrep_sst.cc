@@ -2177,13 +2177,15 @@ int wsrep_sst_donate(const std::string& msg,
     if (!r_user.empty() &&
         wsrep_check_request_str(r_user.c_str(), wsrep_filename_char, true))
     {
-      WSREP_ERROR("Bad remote auth string. SST canceled.");
+      WSREP_ERROR("Bad remote auth string: invalid character in remote user / "
+                  "TLS certificate CN '%s'. SST canceled.", r_user.c_str());
       return WSREP_CB_FAILURE;
     }
     if (!r_pw.empty() &&
         wsrep_check_request_str(r_pw.c_str(), wsrep_filename_char, true))
     {
-      WSREP_ERROR("Bad remote auth string. SST canceled.");
+      WSREP_ERROR("Bad remote auth string: invalid character in remote secret. "
+                  "SST canceled.");
       return WSREP_CB_FAILURE;
     }
   }
