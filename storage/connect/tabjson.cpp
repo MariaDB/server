@@ -313,7 +313,9 @@ int JSONDISC::GetColumns(PGLOBAL g, PCSZ db, PCSZ dsn, PTOS topt)
     tjnp->SetMode(MODE_READ);
 
     // Allocate the parse work memory
-    G = PlugInit(NULL, (size_t)tdp->Lrecl * (tdp->Pretty >= 0 ? 10 : 2));
+    if (!(G = PlugNewArea(g, (size_t)tdp->Lrecl * (tdp->Pretty >= 0 ? 10 : 2))))
+      return 0;
+
     tjnp->SetG(G);
 
     if (tjnp->OpenDB(g))
@@ -765,7 +767,9 @@ PTDB JSONDEF::GetTable(PGLOBAL g, MODE m)
       G->jump_level = 0;
       ((TDBJSN*)tdbp)->G = G;
 #endif // 0
-      ((TDBJSN*)tdbp)->G = PlugInit(NULL, (size_t)Lrecl * (Pretty >= 0 ? 12 : 4));
+      if (!(((TDBJSN*)tdbp)->G = PlugNewArea(g, (size_t)Lrecl * (Pretty >= 0 ? 12 : 4))))
+        return NULL;
+
     } else {
       safe_strcpy(g->Message, sizeof(g->Message), "LRECL is not defined");
       return NULL;

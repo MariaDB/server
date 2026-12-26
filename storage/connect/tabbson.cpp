@@ -271,7 +271,9 @@ int BSONDISC::GetColumns(PGLOBAL g, PCSZ db, PCSZ dsn, PTOS topt)
     } // endif Lrecl
 
     // Allocate the parse work memory
-    tdp->G = PlugInit(NULL, (size_t)tdp->Lrecl * (tdp->Pretty >= 0 ? 4 : 2));
+    if (!(tdp->G = PlugNewArea(g, (size_t)tdp->Lrecl * (tdp->Pretty >= 0 ? 4 : 2))))
+      return 0;
+
     tdp->Ending = GetIntegerTableOption(g, topt, "Ending", CRLF);
 
     if (tdp->Zipped) {
@@ -1246,7 +1248,9 @@ PTDB BSONDEF::GetTable(PGLOBAL g, MODE m)
 
     if (Lrecl) {
       // Allocate the parse work memory
-      G = PlugInit(NULL, (size_t)Lrecl * (Pretty < 0 ? 3 : 5));
+      if (!(G = PlugNewArea(g, (size_t)Lrecl * (Pretty < 0 ? 3 : 5))))
+        return NULL;
+
     } else {
       safe_strcpy(g->Message, sizeof(g->Message), "LRECL is not defined");
       return NULL;

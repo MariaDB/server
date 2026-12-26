@@ -1563,10 +1563,12 @@ int IsJson(UDF_ARGS *args, uint i, bool b)
 		char   *sap;
 		PGLOBAL g = PlugInit(NULL, (size_t)args->lengths[i] * M + 1024);
 
-//	JsonSubSet(g);
-		sap = MakePSZ(g, args, i);
+		if (!g)
+			return n;
 
-		if (ParseJson(g, sap, strlen(sap)))
+//	JsonSubSet(g);
+		if (g->Sarea && (sap = MakePSZ(g, args, i)) &&
+			ParseJson(g, sap, strlen(sap)))
 			n = 4;
 
 		JsonFreeMem(g);
@@ -1756,9 +1758,7 @@ my_bool CheckMemory(PGLOBAL g, UDF_INIT *initid, UDF_ARGS *args, uint n,
 			ml += g->More;
 
 			if (ml > g->Sarea_Size) {
-				FreeSarea(g);
-
-				if (AllocSarea(g, ml)) {
+				if (ResizeSarea(g, ml)) {
 					char errmsg[MAX_STR];
 
 					snprintf(errmsg, sizeof(errmsg) - 1, MSG(WORK_AREA), g->Message);

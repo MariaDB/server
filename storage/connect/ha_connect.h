@@ -516,6 +516,7 @@ protected:
   bool check_privileges(THD *thd, PTOS options, const char *dbn, bool quick=false);
   MODE CheckMode(PGLOBAL g, THD *thd, MODE newmode, bool *chk, bool *cras);
 	int  check_stmt(PGLOBAL g, MODE newmode, bool cras);
+	int  HandleException(void);
 	char *GetDBfromName(const char *name);
 
   // Members

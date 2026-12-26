@@ -1391,6 +1391,7 @@ void PlgDBfree(MBLOCK& mp)
 void *PlgDBSubAlloc(PGLOBAL g, void *memp, size_t size)
   {
   PPOOLHEADER pph;                           // Points on area header.
+  size_t      req = size;
 
   if (!memp)
     /*******************************************************************/
@@ -1406,14 +1407,9 @@ void *PlgDBSubAlloc(PGLOBAL g, void *memp, size_t size)
     htrc("PlgDBSubAlloc: memp=%p size=%zd used=%zd free=%zd\n",
          memp, size, pph->To_Free, pph->FreeBlk);
 
-  if (size > pph->FreeBlk) {   /* Not enough memory left in pool */
-    snprintf(g->Message, sizeof(g->Message),
-    "Not enough memory in Work area for request of %zd (used=%zd free=%zd)",
-            size, pph->To_Free, pph->FreeBlk);
-
-    if (trace(1))
-      htrc("%s\n", g->Message);
-
+  /* size < req if rounding up wrapped around */
+  if (size > pph->FreeBlk || size < req) {   /* Not enough memory left in pool */
+    PlugAreaFull(g, (size < req) ? req : size, pph);
     return NULL;
     } // endif size
 

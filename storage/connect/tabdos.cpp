@@ -1819,12 +1819,7 @@ int TDBDOS::MakeIndex(PGLOBAL g, PIXDEF pxdf, bool add)
   return rc;
 
 err:
-  if (sxp)
-    sxp->SetNext(NULL);
-  else
-    dfp->SetIndx(NULL);
-
-  return RC_FX;
+  return RC_FX;       // Keep the index list, needed to delete the files
   } // end of MakeIndex
 
 /***********************************************************************/

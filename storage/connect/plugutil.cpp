@@ -161,6 +161,7 @@ PGLOBAL PlugInit(LPCSTR Language, size_t worksize)
 	} // end try/catch
 
 	g->Sarea = NULL;
+	g->Sarea_Size = 0;
 	g->Createas = false;
 	g->Alchecked = 0;
 	g->Mrr = 0;
@@ -170,6 +171,7 @@ PGLOBAL PlugInit(LPCSTR Language, size_t worksize)
 	g->More = 0;
 	g->Saved_Size = 0;
 	g->Serbuf = NULL;
+	g->Owner = NULL;
 	strcpy(g->Message, "");
 
 	/*******************************************************************/
@@ -184,6 +186,25 @@ PGLOBAL PlugInit(LPCSTR Language, size_t worksize)
 	g->jump_level = -1;   /* New setting to allow recursive call of Plug */
 	return(g);
 } /* end of PlugInit */
+
+/***********************************************************************/
+/*  Make a separate work area for g. If this fails, set the message in */
+/*  g and return NULL.                                                 */
+/***********************************************************************/
+PGLOBAL PlugNewArea(PGLOBAL g, size_t worksize)
+{
+	PGLOBAL ng = PlugInit(NULL, worksize);
+
+	if (!ng)
+		snprintf(g->Message, sizeof(g->Message), MSG(MALLOC_ERROR), "new");
+	else if (!ng->Sarea) {
+		snprintf(g->Message, sizeof(g->Message), "%s", ng->Message);
+		ng = PlugExit(ng);
+	} else
+		ng->Owner = g;
+
+	return ng;
+} // end of PlugNewArea
 
 /***********************************************************************/
 /*  PlugCleanSarea: zero the work area past its pool header, so that   */
@@ -444,6 +465,9 @@ bool AllocSarea(PGLOBAL g, size_t size)
   /*********************************************************************/
   /*  This is the allocation routine for the WIN32/UNIX/AIX version.   */
   /*********************************************************************/
+  if (size < sizeof(POOLHEADER))
+    size = sizeof(POOLHEADER);        // An empty but valid area
+
 #if defined(_WIN32)
 	if (size >= 1048576)			 // 1M
 		g->Sarea = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -504,18 +528,61 @@ void FreeSarea(PGLOBAL g)
 } // end of FreeSarea
 
 /***********************************************************************/
+/*  Replace the work area. If this fails the old one is kept.          */
+/***********************************************************************/
+bool ResizeSarea(PGLOBAL g, size_t size)
+{
+	void  *oldarea = g->Sarea, *newarea;
+	size_t oldsize = g->Sarea_Size, newsize;
+	bool   rc = AllocSarea(g, size);
+
+	newarea = g->Sarea;
+	newsize = g->Sarea_Size;
+	g->Sarea = oldarea;
+	g->Sarea_Size = oldsize;
+
+	if (!rc) {
+		FreeSarea(g);
+		g->Sarea = newarea;
+		g->Sarea_Size = newsize;
+	} // endif rc
+
+	return rc;
+} // end of ResizeSarea
+
+/***********************************************************************/
 /*  Program for SubSet initialization of memory pools.                 */
-/*  Here there should be some verification done such as validity of    */
-/*  the address and size not larger than memory size.                  */
+/*  Returns TRUE if there is no room for the pool header.              */
 /***********************************************************************/
 BOOL PlugSubSet(void *memp, size_t size)
 {
   PPOOLHEADER pph = (PPOOLHEADER)memp;
 
+  if (!pph || size < sizeof(POOLHEADER))
+    return TRUE;
+
   pph->To_Free = (size_t)sizeof(POOLHEADER);
   pph->FreeBlk = size - pph->To_Free;
   return FALSE;
 } /* end of PlugSubSet */
+
+/***********************************************************************/
+/*  Set the error message. For a separate area, g is not where the     */
+/*  handler looks for it.                                              */
+/***********************************************************************/
+void PlugAreaFull(PGLOBAL g, size_t size, PPOOLHEADER pph)
+{
+  snprintf(g->Message, sizeof(g->Message),
+    "Not enough memory in Work area for request of %zu (used=%zu free=%zu)",
+    size, pph->To_Free, pph->FreeBlk);
+
+  if (trace(1))
+    htrc("%s\n", g->Message);
+
+  if (g->Owner)
+    strcpy(g->Owner->Message, g->Message);
+
+} /* end of PlugAreaFull */
 
 /***********************************************************************/
 /*  Use it to export a function that do throwing.                      */
@@ -533,6 +600,7 @@ static void *DoThrow(int n)
 void *PlugSubAlloc(PGLOBAL g, void *memp, size_t size)
 {
 	PPOOLHEADER pph;                           /* Points on area header. */
+	size_t      req = size;
 
   if (!memp)
     /*******************************************************************/
@@ -547,16 +615,9 @@ void *PlugSubAlloc(PGLOBAL g, void *memp, size_t size)
     htrc("SubAlloc in %p size=%zd used=%zd free=%zd\n",
           memp, size, pph->To_Free, pph->FreeBlk);
 
-  if (size > pph->FreeBlk) {   /* Not enough memory left in pool */
-    PCSZ pname = "Work";
-
-    snprintf(g->Message, sizeof(g->Message),
-      "Not enough memory in %-.256s area for request of %zu (used=%zu free=%zu)",
-                          pname, size, pph->To_Free, pph->FreeBlk);
-
-    if (trace(1))
-      htrc("PlugSubAlloc: %-.256s\n", g->Message);
-
+  /* size < req if rounding up wrapped around */
+  if (size > pph->FreeBlk || size < req) {   /* Not enough memory left in pool */
+    PlugAreaFull(g, (size < req) ? req : size, pph);
     DoThrow(1234);
   } /* endif size OS32 code */
 

@@ -3174,9 +3174,10 @@ bool KXYCOL::MakeBlockArray(PGLOBAL g, int nb, int size)
   // Allocate the Valblk used to contains initial block key values
   Blkp = AllocValBlock(g, To_Bkeys, Type, nb, Klen, Kprec);
 
-  // Populate the array with values
-  for (i = k = 0; i < nb; i++, k += size)
-    Blkp->SetValue(Kblp, i, k);
+  // Populate the array with values, if size is 0 the caller does that
+  if (size)
+    for (i = k = 0; i < nb; i++, k += size)
+      Blkp->SetValue(Kblp, i, k);
 
   return false;
   } // end of MakeBlockArray

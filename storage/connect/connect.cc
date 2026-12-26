@@ -101,6 +101,28 @@ void CntEndDB(PGLOBAL g)
 } // end of CntEndDB
 
 /***********************************************************************/
+/*  Set g->Message from the exception being handled. To be called only */
+/*  from a catch block.                                                */
+/***********************************************************************/
+void CntException(PGLOBAL g)
+{
+	try {
+		throw;
+	} catch (int n) {                    // The message is already set
+		xtrc(1, "Exception %d: %s\n", n, g->Message);
+	} catch (const char *msg) {
+		if (msg != g->Message)
+			snprintf(g->Message, sizeof(g->Message), "%s", msg);
+
+	} catch (const std::exception& e) {
+		snprintf(g->Message, sizeof(g->Message), "%s", e.what());
+	} catch (...) {
+		snprintf(g->Message, sizeof(g->Message), "Unexpected exception");
+	} // end catch
+
+} // end of CntException
+
+/***********************************************************************/
 /*  CntCheckDB: Initialize a DB application session.                   */
 /*  Note: because MySQL does not call a storage handler when a user    */
 /*  executes a use db command, a check must be done before an SQL      */
@@ -389,8 +411,7 @@ bool CntRewindTable(PGLOBAL g, PTDB tdbp)
   if (!tdbp)
     return true;
 
-  tdbp->OpenDB(g);
-  return false;
+  return tdbp->OpenDB(g);
 } // end of CntRewindTable
 
 /***********************************************************************/
@@ -553,6 +574,25 @@ RCODE  CntDeleteRow(PGLOBAL g, PTDB tdbp, bool all)
   } // end of CntDeleteRow
 
 /***********************************************************************/
+/*  The table was changed but its indexes could not be remade. Without */
+/*  index file an index read fails, instead of using wrong positions.  */
+/***********************************************************************/
+static void DropStaleIndex(PGLOBAL g, PDOSDEF defp)
+{
+	char msg[sizeof(g->Message)];
+
+	strcpy(msg, g->Message);        // Keep the first error
+
+	try {
+		(void)defp->DeleteIndexFile(g, NULL);
+	} catch (...) {
+		htrc("Cannot delete the index files of %s\n", defp->GetName());
+	} // end catch
+
+	strcpy(g->Message, msg);
+} // end of DropStaleIndex
+
+/***********************************************************************/
 /*  CLOSETAB: Close a table.                                           */
 /***********************************************************************/
 int CntCloseTable(PGLOBAL g, PTDB tdbp, bool nox, bool abort)
@@ -564,8 +604,12 @@ int CntCloseTable(PGLOBAL g, PTDB tdbp, bool nox, bool abort)
 		return rc;                           // Nothing to do
 	else if (tdbp->GetUse() != USE_OPEN) {
 		if (tdbp->GetAmType() == TYPE_AM_XML ||
-			tdbp->GetAmType() == TYPE_AM_JSN)
+			tdbp->GetAmType() == TYPE_AM_JSN) try {
 			tdbp->CloseDB(g);                  // Opened by GetMaxSize
+		} catch (...) {
+			CntException(g);
+			rc = RC_FX;
+		} // end catch
 
 		return rc;
 	} // endif !USE_OPEN
@@ -574,15 +618,30 @@ int CntCloseTable(PGLOBAL g, PTDB tdbp, bool nox, bool abort)
 		printf("CntCloseTable: tdbp=%p mode=%d nox=%d abort=%d\n",
 			tdbp, tdbp->GetMode(), nox, abort);
 
-	if (tdbp->GetMode() == MODE_DELETE && tdbp->GetUse() == USE_OPEN) {
-		if (tdbp->IsIndexed())
-			rc = ((PTDBDOS)tdbp)->GetTxfp()->DeleteSortedRows(g);
+	// A TDBZIP is not a TDBDOS and a read mode TDB can be a catalog table
+	bool dos = tdbp->GetDef()->Indexable() == 1 &&
+	           tdbp->GetAmType() != TYPE_AM_ZIP;
+	bool temp = dos && (tdbp->GetMode() == MODE_UPDATE ||
+	                    tdbp->GetMode() == MODE_DELETE) &&
+	            ((PTDBDOS)tdbp)->GetTxfp()->GetUseTemp();
 
-		if (!rc)
-			rc = tdbp->DeleteDB(g, RC_EF);    // Specific A.M. delete routine
+	if (abort && (temp || tdbp->IsIndexed()))
+		nox = true;            // The stored changes are dropped, not applied
+	else try {
+		if (tdbp->GetMode() == MODE_DELETE) {
+			if (tdbp->IsIndexed())
+				rc = ((PTDBDOS)tdbp)->GetTxfp()->DeleteSortedRows(g);
 
-	} else if (tdbp->GetMode() == MODE_UPDATE && tdbp->IsIndexed())
-		rc = ((PTDBDOS)tdbp)->GetTxfp()->UpdateSortedRows(g);
+			if (!rc)
+				rc = tdbp->DeleteDB(g, RC_EF);  // Specific A.M. delete routine
+
+		} else if (tdbp->GetMode() == MODE_UPDATE && tdbp->IsIndexed())
+			rc = ((PTDBDOS)tdbp)->GetTxfp()->UpdateSortedRows(g);
+
+	} catch (...) {
+		CntException(g);
+		rc = RC_FX;
+	} // end catch
 
 	switch (rc) {
 		case RC_FX:
@@ -592,6 +651,9 @@ int CntCloseTable(PGLOBAL g, PTDB tdbp, bool nox, bool abort)
 			PushWarning(g, tdbp);
 			break;
 	} // endswitch rc
+
+	if (abort && temp)
+		nox = true;            // The temporary file is dropped
 
 	try {
 		//  This will close the table file(s) and also finalize write
@@ -612,15 +674,23 @@ int CntCloseTable(PGLOBAL g, PTDB tdbp, bool nox, bool abort)
 				PTDBASE tbxp = (PTDBASE)tdbp;
 				tbxp->ResetKindex(g, NULL);
 				tbxp->SetKey_Col(NULL);
-				rc = tbxp->ResetTableOpt(g, true, tbxp->GetDef()->Indexable() == 1);
+
+				try {
+					rc = tbxp->ResetTableOpt(g, true, dos);
+				} catch (...) {
+					CntException(g);
+					rc = RC_FX;
+				} // end catch
+
+				if (rc == RC_FX && dos)
+					DropStaleIndex(g, (PDOSDEF)tbxp->GetDef());
+
 			} // endif remote
 
 		} // endif nox
 
-	} catch (int) {
-		rc = RC_FX;
-	} catch (const char *msg) {
-		strcpy(g->Message, msg);
+	} catch (...) {
+		CntException(g);
 		rc = RC_FX;
 	} // end catch
 

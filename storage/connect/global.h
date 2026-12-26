@@ -193,6 +193,7 @@ typedef struct _global {            /* Global structure                */
 	size_t    Saved_Size;             /* Saved work area to_free         */
   char     *Serbuf;                 /* Serialized string not fitting   */
                                     /* in the work area                */
+	struct _global *Owner;            /* Of a separate area, or NULL     */
 	bool      Createas;               /* To pass multi to ext tables     */
   void     *Xchk;                   /* indexes in create/alter         */
   short     Alchecked;              /* Checked for ALTER               */
@@ -221,6 +222,9 @@ DllExport LPCSTR  PlugSetPath(LPSTR to, LPCSTR prefix, LPCSTR name, LPCSTR dir);
 DllExport BOOL    PlugIsAbsolutePath(LPCSTR path);
 DllExport bool    AllocSarea(PGLOBAL, size_t);
 DllExport void    FreeSarea(PGLOBAL);
+DllExport bool    ResizeSarea(PGLOBAL, size_t);
+DllExport PGLOBAL PlugNewArea(PGLOBAL, size_t);
+DllExport void    PlugAreaFull(PGLOBAL, size_t, PPOOLHEADER);
 DllExport BOOL    PlugSubSet(void *, size_t);
 DllExport void   *PlugSubAlloc(PGLOBAL, void *, size_t);
 DllExport size_t  PlugSubAllocLeft(PGLOBAL, void *);

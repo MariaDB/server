@@ -2,6 +2,7 @@
 /*  Name: VALUE.CPP  Version 2.9                                       */
 /*                                                                     */
 /*  (C) Copyright to the author Olivier BERTRAND          2001-2019    */
+/*  (C) Copyright MariaDB plc                             2026         */
 /*                                                                     */
 /*  This file contains the VALUE and derived classes family functions. */
 /*  These classes contain values of different types. They are used so  */
@@ -1250,11 +1251,8 @@ TYPVAL<PSZ>::TYPVAL(PGLOBAL g, PSZ s, int n, int c)
 
   if (!s) {
     if (g) {
-      if ((Strp = (char *)PlgDBSubAlloc(g, NULL, Len + 1)))
-        memset(Strp, 0, Len + 1);
-      else
-        Len = 0;
-
+      Strp = (char *)PlugSubAlloc(g, NULL, Len + 1);  // this throws on OOM
+      memset(Strp, 0, Len + 1);
     } else
       assert(false);
 

@@ -788,6 +788,7 @@ void* BJSON::BsonSubAlloc(size_t size)
 {
   PPOOLHEADER pph;                           /* Points on area header. */
   void* memp = G->Sarea;
+  size_t req = size;
 
   size = ((size + 3) / 4) * 4;       /* Round up size to multiple of 4 */
   pph = (PPOOLHEADER)memp;
@@ -795,11 +796,9 @@ void* BJSON::BsonSubAlloc(size_t size)
   xtrc(16, "SubAlloc in %p size=%zd used=%zd free=%zd\n",
     memp, size, pph->To_Free, pph->FreeBlk);
 
-  if (size > pph->FreeBlk) {   /* Not enough memory left in pool */
-    snprintf(G->Message, sizeof(G->Message),
-      "Not enough memory for request of %zd (used=%zd free=%zd)",
-      size, pph->To_Free, pph->FreeBlk);
-    xtrc(1, "BsonSubAlloc: %s\n", G->Message);
+  /* size < req if rounding up wrapped around */
+  if (size > pph->FreeBlk || size < req) {   /* Not enough memory left in pool */
+    PlugAreaFull(G, (size < req) ? req : size, pph);
 
     if (Throw)
       throw(1234);

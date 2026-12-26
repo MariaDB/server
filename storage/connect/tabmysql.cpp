@@ -108,13 +108,13 @@ bool MYSQLDEF::GetServerInfo(PGLOBAL g, const char *server_name)
   THD      *thd= current_thd;
   MEM_ROOT *mem= thd->mem_root;
   FOREIGN_SERVER *server, server_buffer;
-  DBUG_ENTER("GetServerInfo");
+  // No DBUG_ENTER: PlugDup can throw
   DBUG_PRINT("info", ("server_name %s", server_name));
 
   if (!server_name || !strlen(server_name)) {
     DBUG_PRINT("info", ("server_name not defined!"));
     snprintf(g->Message, sizeof(g->Message), "server_name not defined!");
-    DBUG_RETURN(true);
+    return true;
     } // endif server_name
 
   // get_server_by_name() clones the server if exists and allocates
@@ -123,7 +123,7 @@ bool MYSQLDEF::GetServerInfo(PGLOBAL g, const char *server_name)
     DBUG_PRINT("info", ("get_server_by_name returned > 0 error condition!"));
     /* need to come up with error handling */
     snprintf(g->Message, sizeof(g->Message), "get_server_by_name returned > 0 error condition!");
-    DBUG_RETURN(true);
+    return true;
     } // endif server
 
   DBUG_PRINT("info", ("get_server_by_name returned server at %p",
@@ -136,7 +136,7 @@ bool MYSQLDEF::GetServerInfo(PGLOBAL g, const char *server_name)
   Password = PlugDup(g, server->password);
   Portnumber = (server->port) ? server->port : GetDefaultPort();
 
-  DBUG_RETURN(false);
+  return false;
 } // end of GetServerInfo
 
 /***********************************************************************/
