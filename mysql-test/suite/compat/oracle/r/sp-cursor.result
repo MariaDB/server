@@ -1124,3 +1124,57 @@ $$
 call sp();
 drop procedure sp;
 # End of tests for MDEV-37086
+#
+# MDEV-43012 Heap overflow of SP cursor stack in sp_rcontext::push_cursor: EXIT handler skips inner block's cpop
+#
+# A leftover EXCEPTION handler must not catch a DECLARE error
+CREATE PROCEDURE p1 AS
+i INT := 0;
+BEGIN
+WHILE i < 2 LOOP
+i:= i + 1;
+DECLARE
+v INT := CASE WHEN i = 2 THEN (SELECT 1 UNION SELECT 2) ELSE 0 END;
+BEGIN
+BEGIN
+SIGNAL SQLSTATE '45000';
+EXCEPTION
+WHEN NO_DATA_FOUND THEN NULL;
+END;
+EXCEPTION
+WHEN OTHERS THEN NULL;
+END;
+END LOOP;
+END;
+$$
+CALL p1();
+ERROR 21000: Subquery returns more than 1 row
+DROP PROCEDURE p1;
+# GOTO out of an EXCEPTION handler
+CREATE PROCEDURE p1 AS
+i INT := 0;
+BEGIN
+<<again>>
+i:= i + 1;
+BEGIN
+DECLARE
+CURSOR c1 IS SELECT 1 FROM DUAL;
+BEGIN
+SIGNAL SQLSTATE '45000';
+END;
+EXCEPTION
+WHEN OTHERS THEN
+IF i < 3 THEN
+GOTO again;
+END IF;
+END;
+SELECT i FROM DUAL;
+END;
+$$
+CALL p1();
+i
+3
+DROP PROCEDURE p1;
+#
+# End of 10.11 tests
+#

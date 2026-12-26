@@ -466,6 +466,7 @@ void sp_rcontext::pop_cursors(THD *thd, size_t count)
 
 bool sp_rcontext::push_handler(sp_instr_hpush_jump *entry)
 {
+  entry->m_saved_ccount= m_ccount;
   return m_handlers.append(entry);
 }
 
@@ -599,6 +600,14 @@ bool sp_rcontext::handle_sql_condition(THD *thd,
   /* Reset error state. */
   thd->clear_error();
   thd->reset_killed();      // Some errors set thd->killed, (e.g. "bad data").
+
+  if (handler_entry->get_handler()->type == sp_handler::EXIT)
+  {
+    pop_cursors(thd, m_ccount - handler_entry->m_saved_ccount);
+    const sp_pcontext *block= handler_entry->m_ctx->parent_context();
+    while ((*m_handlers.back())->m_ctx->parent_context() != block)
+      m_handlers.pop();
+  }
 
   /* Add a frame to handler-call-stack. */
   Sql_condition_info *cond_info=
