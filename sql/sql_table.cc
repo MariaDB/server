@@ -6095,7 +6095,9 @@ mysql_rename_table(handlerton *base, const LEX_CSTRING *old_db,
   delete file;
 
   if (error == HA_ERR_WRONG_COMMAND)
-    my_error(ER_NOT_SUPPORTED_YET, MYF(0), "ALTER TABLE");
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0),
+             thd->lex->sql_command == SQLCOM_CREATE_TABLE &&
+             (flags & FN_TO_IS_TMP) ? "CREATE OR REPLACE TABLE" : "ALTER TABLE");
   else if (error ==  ENOTDIR)
     my_error(ER_BAD_DB_ERROR, MYF(0), new_db->str);
   else if (error)

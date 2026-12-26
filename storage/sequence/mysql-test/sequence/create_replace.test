@@ -1,0 +1,3 @@
+--error ER_NOT_SUPPORTED_YET
+CREATE OR REPLACE TABLE seq_1_to_3 (a INT);
+SELECT * FROM seq_1_to_3;
