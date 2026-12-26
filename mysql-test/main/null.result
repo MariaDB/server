@@ -1894,3 +1894,37 @@ DROP TABLE t1;
 #
 # End of 10.1 tests
 #
+#
+# MDEV-42984 not_null_range_scan=on ignores not_null_tables() == 0
+#            for CONCAT_WS()
+#
+CREATE TABLE t1 (a VARCHAR(10), b INT, KEY(a), KEY(b));
+INSERT INTO t1 VALUES ('y', 1), ('z', 2), (NULL, NULL);
+SET @save_optimizer_switch= @@optimizer_switch;
+SET optimizer_switch= 'not_null_range_scan=on';
+SELECT * FROM t1 WHERE CONCAT_WS('-', a, 'x') = 'x';
+a	b
+NULL	NULL
+SELECT * FROM t1 WHERE QUOTE(a) = 'NULL';
+a	b
+NULL	NULL
+SELECT * FROM t1 WHERE (b IS TRUE) = 0;
+a	b
+NULL	NULL
+SELECT * FROM t1 WHERE FALSE OR ((b IS FALSE) IS NOT NULL);
+a	b
+y	1
+z	2
+NULL	NULL
+# NOT NULL is still inferred for a null-rejecting function
+EXPLAIN SELECT * FROM t1 FORCE INDEX(b) WHERE ABS(b) = 1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	range	NULL	b	5	NULL	2	Using index condition
+SELECT * FROM t1 WHERE ABS(b) = 1;
+a	b
+y	1
+SET optimizer_switch= @save_optimizer_switch;
+DROP TABLE t1;
+#
+# End of 10.11 tests
+#

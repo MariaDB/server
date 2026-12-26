@@ -2382,4 +2382,92 @@ SELECT JSON_ARRAY() AS v UNION ALL SELECT JSON_OBJECT();
 SET NAMES default;
 DROP TABLE t1, t2;
 
+--echo #
+--echo # MDEV-44094 JSON_SET / JSON_INSERT / JSON_REPLACE treat value arguments
+--echo #            as null-rejecting in LEFT JOIN and not_null_range_scan
+--echo #
+
+CREATE TABLE t1 (id INT);
+CREATE TABLE t2 (id INT, a INT, doc VARCHAR(20), path VARCHAR(20));
+INSERT INTO t1 VALUES (1), (2);
+INSERT INTO t2 VALUES (1, NULL, '{}', '$.a'), (3, 3, '{}', '$.a');
+
+--echo # A NULL value does not make the result NULL: both rows are expected
+let $left_join= SELECT t1.id, t2.a FROM t1 LEFT JOIN t2 ON t1.id=t2.id;
+--sorted_result
+eval $left_join WHERE JSON_SET('{}', '\$.a', t2.a) IS NOT NULL;
+--sorted_result
+eval $left_join WHERE JSON_INSERT('{}', '\$.a', t2.a) IS NOT NULL;
+--sorted_result
+eval $left_join WHERE JSON_REPLACE('{"a":1}', '\$.a', t2.a) IS NOT NULL;
+--sorted_result
+eval $left_join WHERE JSON_ARRAY_APPEND('[]', '\$', t2.a) IS NOT NULL;
+--sorted_result
+eval $left_join WHERE JSON_ARRAY_INSERT('[]', '\$[0]', t2.a) IS NOT NULL;
+--sorted_result
+eval $left_join WHERE JSON_ARRAY(t2.a) IS NOT NULL;
+--sorted_result
+eval $left_join WHERE JSON_OBJECT('a', t2.a) IS NOT NULL;
+--sorted_result
+eval $left_join WHERE JSON_MERGE_PATCH(t2.a, '[1]') IS NOT NULL;
+
+--echo # The second value, a comparison, nested calls, a merged derived table
+--sorted_result
+eval $left_join WHERE JSON_SET('{}', '\$.a', 1, '\$.b', t2.a) IS NOT NULL;
+--sorted_result
+eval $left_join WHERE JSON_SET('{}', '\$.a', t2.a) = '{"a": null}';
+--sorted_result
+eval $left_join WHERE JSON_SET(JSON_SET('{}', '\$.a', t2.a), '\$.b', 1) IS NOT NULL;
+--sorted_result
+SELECT * FROM (SELECT t1.id, JSON_SET('{}', '$.a', t2.a) AS j
+               FROM t1 LEFT JOIN t2 ON t1.id=t2.id) dt WHERE j IS NOT NULL;
+
+--echo # Prepared statement
+eval PREPARE stmt FROM
+  "$left_join WHERE JSON_SET('{}', '\$.a', t2.a) IS NOT NULL ORDER BY t1.id";
+EXECUTE stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+--echo # A subquery converted to a semi-join
+SELECT id FROM t1 WHERE id IN
+  (SELECT t3.id FROM t1 t3 LEFT JOIN t2 ON t3.id=t2.id
+   WHERE JSON_SET('{}', '$.a', t2.a) IS NOT NULL) ORDER BY id;
+
+--echo # LEFT JOIN is preserved for a value
+eval EXPLAIN EXTENDED
+$left_join WHERE JSON_SET('{}', '\$.a', t2.a) IS NOT NULL;
+
+--echo # The document and the paths do reject NULL: converted to an inner join
+eval EXPLAIN EXTENDED
+$left_join WHERE JSON_SET(t2.doc, '\$.a', 1) IS NOT NULL;
+eval EXPLAIN EXTENDED
+$left_join WHERE JSON_SET('{}', '\$.a', 1, t2.path, 1) IS NOT NULL;
+eval EXPLAIN EXTENDED
+$left_join WHERE JSON_ARRAY_APPEND('[]', t2.path, 1) IS NOT NULL;
+eval EXPLAIN EXTENDED
+$left_join WHERE JSON_MERGE_PRESERVE(t2.doc, '{}') IS NOT NULL;
+DROP TABLE t1, t2;
+
+--echo # not_null_range_scan
+CREATE TABLE t1 (a INT, doc VARCHAR(20), KEY(a), KEY(doc));
+INSERT INTO t1 VALUES (1, '{}'), (NULL, NULL), (NULL, NULL), (NULL, NULL),
+  (NULL, NULL), (NULL, NULL), (NULL, NULL), (NULL, NULL), (NULL, NULL);
+SET @save_optimizer_switch= @@optimizer_switch;
+SET optimizer_switch= 'not_null_range_scan=on';
+SELECT COUNT(*) FROM t1 WHERE JSON_SET('{}', '$.a', a) IS NOT NULL;
+SELECT COUNT(*) FROM t1 WHERE JSON_INSERT('{}', '$.a', a) IS NOT NULL;
+SELECT COUNT(*) FROM t1 WHERE JSON_REPLACE('{"a":1}', '$.a', a) IS NOT NULL;
+SELECT COUNT(*) FROM t1 WHERE JSON_ARRAY_APPEND('[]', '$', a) IS NOT NULL;
+SELECT COUNT(*) FROM t1 WHERE JSON_ARRAY_INSERT('[]', '$[0]', a) IS NOT NULL;
+SELECT COUNT(*) FROM t1 WHERE JSON_ARRAY(a) IS NOT NULL;
+SELECT COUNT(*) FROM t1 WHERE JSON_OBJECT('a', a) IS NOT NULL;
+SELECT COUNT(*) FROM t1 WHERE JSON_MERGE_PATCH(a, '[1]') IS NOT NULL;
+
+--echo # NOT NULL is inferred for the document, but not for the value
+EXPLAIN SELECT * FROM t1 WHERE JSON_SET(doc, '$.a', a) IS NOT NULL;
+SELECT * FROM t1 WHERE JSON_SET(doc, '$.a', a) IS NOT NULL;
+SET optimizer_switch= @save_optimizer_switch;
+DROP TABLE t1;
+
 --echo # End of 10.11 Test
