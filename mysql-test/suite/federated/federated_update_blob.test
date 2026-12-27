@@ -237,6 +237,37 @@ DROP TABLE federated.t9;
 connection master;
 DROP TABLE federated.t9;
 
+--echo #
+--echo # The WITHOUT OVERLAPS check reads another row when the new values are
+--echo # already in record[0]. The new blob value must survive that.
+--echo #
+connection slave;
+CREATE TABLE federated.t1 (id INT, s DATE, e DATE, b BLOB,
+                           PERIOD FOR p(s,e), UNIQUE(id, p WITHOUT OVERLAPS));
+connection master;
+--replace_result $SLAVE_MYPORT SLAVE_PORT
+eval CREATE TABLE federated.t1 (id INT, s DATE, e DATE, b BLOB,
+                                PERIOD FOR p(s,e),
+                                UNIQUE(id, p WITHOUT OVERLAPS))
+  ENGINE=FEDERATED
+  CONNECTION='mysql://root@127.0.0.1:$SLAVE_MYPORT/federated/t1';
+INSERT INTO federated.t1 VALUES (1, '2020-01-01', '2021-01-01', 'old-1');
+--echo # the same length
+UPDATE federated.t1 SET s= '2010-01-01', e= '2011-01-01', b= 'new-2';
+SELECT * FROM federated.t1;
+--echo # the new value is longer
+UPDATE federated.t1 SET s= '2008-01-01', e= '2009-01-01', b= REPEAT('n', 60);
+SELECT * FROM federated.t1;
+--echo # the new value is shorter
+UPDATE federated.t1 SET b= REPEAT('L', 50000);
+UPDATE federated.t1 SET s= '2006-01-01', e= '2007-01-01', b= 'short';
+SELECT id, s, e, LEFT(b, 10), LENGTH(b) FROM federated.t1;
+connection slave;
+SELECT id, s, e, LEFT(b, 10), LENGTH(b) FROM federated.t1;
+DROP TABLE federated.t1;
+connection master;
+DROP TABLE federated.t1;
+
 --echo # End of 11.4 tests
 
 --source include/federated_cleanup.inc
