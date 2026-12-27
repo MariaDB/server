@@ -27295,6 +27295,72 @@ convert_heap_to_aria_update(JOIN *join, JOIN_TAB *join_tab,
 }
 
 
+static bool prepare_group_by_expr_cache(THD *thd, TABLE *table,
+                                        TMP_TABLE_PARAM *param)
+{
+  if (param->group_by_expr_cache)
+    return false;
+  if (!(param->group_by_expr_cache= thd->calloc<Item_cache *>(
+                                      param->group_parts)))
+    return true;
+  uint i= 0;
+  for (ORDER *group= table->group; group; group= group->next, i++)
+  {
+    Item *item= *group->item;
+    Item *real_item= item->real_item();
+    if (item->cols() == 1 &&
+        (real_item->type() == Item::FUNC_ITEM ||
+         real_item->real_type() == Item::SUBSELECT_ITEM ||
+         real_item->type() == Item::CACHE_ITEM ||
+         real_item->type() == Item::COND_ITEM))
+    {
+      Item_cache *cache= item->get_cache(thd);
+      if (!cache || cache->setup(thd, item))
+        return true;
+      param->group_by_expr_cache[i]= cache;
+    }
+  }
+  return false;
+}
+
+
+static bool copy_funcs_with_group_cache(Item **func_ptr, const THD *thd,
+                                        TABLE *table,
+                                        TMP_TABLE_PARAM *param)
+{
+  for (; *func_ptr; func_ptr++)
+  {
+    Item *func= *func_ptr;
+    if (func->type() == Item::FUNC_ITEM &&
+        ((Item_func *) func)->with_window_func())
+      continue;
+    bool copied= false;
+    uint i= 0;
+    for (ORDER *group= table->group; group; group= group->next, i++)
+    {
+      Item_cache *cache= param->group_by_expr_cache[i];
+      Item *item= *group->item;
+      if (cache && (func == item ||
+                    func->real_item() == item->real_item()))
+      {
+        Field *field= func->get_tmp_table_field();
+        if (field)
+        {
+          cache->save_in_field(field, 1);
+          copied= true;
+        }
+        break;
+      }
+    }
+    if (!copied)
+      func->save_in_result_field(1);
+    if (unlikely(thd->is_error()))
+      return true;
+  }
+  return false;
+}
+
+
 static enum_nested_loop_state
 end_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
 	   bool end_of_records)
@@ -27308,11 +27374,23 @@ end_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
     DBUG_RETURN(NESTED_LOOP_OK);
 
   join->found_records++;
+  if (prepare_group_by_expr_cache(join->thd, table,
+                                  join_tab->tmp_table_param))
+    DBUG_RETURN(NESTED_LOOP_ERROR);
   copy_fields(join_tab->tmp_table_param);	// Groups are copied twice.
   /* Make a key of group index */
+  uint group_idx= 0;
   for (group=table->group ; group ; group=group->next)
   {
     Item *item= *group->item;
+    Item_cache *cache=
+      join_tab->tmp_table_param->group_by_expr_cache[group_idx++];
+    Item *value_item= item;
+    if (cache)
+    {
+      cache->store(item);
+      value_item= cache;
+    }
     if (group->fast_field_copier_setup != group->field)
     {
       DBUG_PRINT("info", ("new setup %p -> %p",
@@ -27320,9 +27398,10 @@ end_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
                           group->field));
       group->fast_field_copier_setup= group->field;
       group->fast_field_copier_func=
-        item->setup_fast_field_copier(group->field);
+        value_item->setup_fast_field_copier(group->field);
     }
-    item->save_org_in_field(group->field, group->fast_field_copier_func);
+    value_item->save_org_in_field(group->field,
+                                  group->fast_field_copier_func);
     /* Store in the used key if the field was 0 */
     if (item->maybe_null())
       group->buff[-1]= (char) group->field->is_null();
@@ -27345,8 +27424,9 @@ end_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
   }
 
   init_tmptable_sum_functions(join->sum_funcs);
-  if (unlikely(copy_funcs(join_tab->tmp_table_param->items_to_copy,
-                          join->thd)))
+  if (unlikely(copy_funcs_with_group_cache(
+                 join_tab->tmp_table_param->items_to_copy, join->thd,
+                 table, join_tab->tmp_table_param)))
     DBUG_RETURN(NESTED_LOOP_ERROR);           /* purecov: inspected */
   if (unlikely((error= table->file->ha_write_tmp_row(table->record[0]))))
   {

@@ -1,0 +1,10 @@
+# MDEV-44582 reuse a hidden grouping expression for a new group
+COUNT(*)
+2
+2
+@calls
+4
+COUNT(*)
+4
+@calls
+4
