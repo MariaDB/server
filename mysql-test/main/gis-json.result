@@ -294,4 +294,38 @@ a
 NULL
 Warnings:
 Warning	4048	Incorrect GeoJSON format specified for st_geomfromgeojson function.
+#
+# MDEV-42615: ST_AsGeoJSON emits an inverted DBL_MAX bbox for an empty GeometryCollection
+#
+# An empty geometry has no bbox
+SELECT ST_AsGeoJSON(ST_GeomFromText('GEOMETRYCOLLECTION EMPTY'), 5, 1) AS a;
+a
+{"type": "GeometryCollection", "geometries": []}
+SELECT ST_AsGeoJSON(ST_GeomFromText('GEOMETRYCOLLECTION EMPTY'), 5, 5) AS a;
+a
+{"type": "GeometryCollection", "geometries": []}
+SELECT ST_AsGeoJSON(ST_DIFFERENCE(POINT(0,0), POINT(0,0)), 5, 1) AS a;
+a
+{"type": "GeometryCollection", "geometries": []}
+SELECT ST_AsGeoJSON(GEOMETRYCOLLECTION(ST_GeomFromText('GEOMETRYCOLLECTION EMPTY')), 5, 1) AS a;
+a
+{"type": "GeometryCollection", "geometries": [{"type": "GeometryCollection", "geometries": []}]}
+# The empty part doesn't change the bbox of the rest
+SELECT ST_AsGeoJSON(GEOMETRYCOLLECTION(ST_GeomFromText('GEOMETRYCOLLECTION EMPTY'), POINT(1,2), POINT(3,4)), 5, 1) AS a;
+a
+{"bbox": [1, 2, 3, 4], "type": "GeometryCollection", "geometries": [{"type": "GeometryCollection", "geometries": []}, {"type": "Point", "coordinates": [1, 2]}, {"type": "Point", "coordinates": [3, 4]}]}
+# Empty and non-empty geometries in one table
+CREATE TABLE t1 (id INT PRIMARY KEY, g GEOMETRY);
+INSERT INTO t1 VALUES
+(1, POINT(10,11)),
+(2, ST_GeomFromText('GEOMETRYCOLLECTION EMPTY')),
+(3, ST_GeomFromText('LINESTRING(1 2,3 4)')),
+(4, NULL);
+SELECT id, ST_AsGeoJSON(g, 5, 1) AS a, JSON_VALID(ST_AsGeoJSON(g, 5, 1)) AS v FROM t1 ORDER BY id;
+id	a	v
+1	{"bbox": [10, 11, 10, 11], "type": "Point", "coordinates": [10, 11]}	1
+2	{"type": "GeometryCollection", "geometries": []}	1
+3	{"bbox": [1, 2, 3, 4], "type": "LineString", "coordinates": [[1, 2], [3, 4]]}	1
+4	NULL	NULL
+DROP TABLE t1;
 # End of 10.11 tests

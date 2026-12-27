@@ -297,7 +297,7 @@ String *Item_func_as_geojson::val_str_ascii(String *str)
 
   if (options & 1)
   {
-    if (geom->bbox_as_json(str) || str->append(", ", 2))
+    if (geom->bbox_as_json(str))
       goto error;
   }
 
