@@ -1,0 +1,18 @@
+--source include/have_sequence.inc
+--echo #
+--echo # MDEV-44378 Preserve index hint scope in views
+--echo #
+CREATE TABLE t1 (a INT, b INT, KEY k(a)) ENGINE=MyISAM;
+INSERT INTO t1 SELECT seq, seq FROM seq_1_to_1000;
+CREATE VIEW v1 AS SELECT b FROM t1 IGNORE INDEX FOR ORDER BY (k) WHERE a=1;
+CREATE VIEW v2 AS SELECT b FROM t1 USE INDEX FOR JOIN (k) WHERE a=1;
+CREATE VIEW v3 AS SELECT b FROM t1 FORCE INDEX FOR GROUP BY (k) WHERE a=1;
+SHOW CREATE VIEW v1;
+SHOW CREATE VIEW v2;
+SHOW CREATE VIEW v3;
+--replace_column 10 #
+EXPLAIN SELECT b FROM t1 IGNORE INDEX FOR ORDER BY (k) WHERE a=1;
+--replace_column 10 #
+EXPLAIN SELECT * FROM v1;
+DROP VIEW v1,v2,v3;
+DROP TABLE t1;

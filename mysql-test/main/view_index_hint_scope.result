@@ -1,0 +1,25 @@
+#
+# MDEV-44378 Preserve index hint scope in views
+#
+CREATE TABLE t1 (a INT, b INT, KEY k(a)) ENGINE=MyISAM;
+INSERT INTO t1 SELECT seq, seq FROM seq_1_to_1000;
+CREATE VIEW v1 AS SELECT b FROM t1 IGNORE INDEX FOR ORDER BY (k) WHERE a=1;
+CREATE VIEW v2 AS SELECT b FROM t1 USE INDEX FOR JOIN (k) WHERE a=1;
+CREATE VIEW v3 AS SELECT b FROM t1 FORCE INDEX FOR GROUP BY (k) WHERE a=1;
+SHOW CREATE VIEW v1;
+View	Create View	character_set_client	collation_connection
+v1	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v1` AS select `t1`.`b` AS `b` from `t1` IGNORE INDEX FOR ORDER BY (`k`) where `t1`.`a` = 1	latin1	latin1_swedish_ci
+SHOW CREATE VIEW v2;
+View	Create View	character_set_client	collation_connection
+v2	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v2` AS select `t1`.`b` AS `b` from `t1` USE INDEX FOR JOIN (`k`) where `t1`.`a` = 1	latin1	latin1_swedish_ci
+SHOW CREATE VIEW v3;
+View	Create View	character_set_client	collation_connection
+v3	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v3` AS select `t1`.`b` AS `b` from `t1` FORCE INDEX FOR GROUP BY (`k`) where `t1`.`a` = 1	latin1	latin1_swedish_ci
+EXPLAIN SELECT b FROM t1 IGNORE INDEX FOR ORDER BY (k) WHERE a=1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ref	k	k	5	const	1	#
+EXPLAIN SELECT * FROM v1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ref	k	k	5	const	1	#
+DROP VIEW v1,v2,v3;
+DROP TABLE t1;
