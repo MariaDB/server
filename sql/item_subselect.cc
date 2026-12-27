@@ -3765,7 +3765,7 @@ bool Item_in_subselect::init_left_expr_cache()
   for (uint i= 0; i < left_expr->cols(); i++)
   {
     Cached_item *cur_item_cache= new_Cached_item(thd,
-                                                 left_expr->element_index(i),
+                                                 (*optimizer->get_cache())->element_index(i),
                                                  FALSE);
     if (!cur_item_cache || left_expr_cache->push_front(cur_item_cache,
                                                        thd->mem_root))
@@ -5459,7 +5459,7 @@ bool subselect_hash_sj_engine::make_semi_join_conds()
 
     if (!right_col_item ||
         !(eq_cond= new (thd->mem_root)
-          Item_func_eq(thd, item_in->left_expr->element_index(i),
+          Item_func_eq(thd, (*item_in->optimizer->get_cache())->element_index(i),
                        right_col_item)) ||
         (((Item_cond_and*)semi_join_conds)->add(eq_cond, thd->mem_root)))
     {
@@ -5490,7 +5490,7 @@ subselect_uniquesubquery_engine*
 subselect_hash_sj_engine::make_unique_engine()
 {
   Item_in_subselect *item_in= item->get_IN_subquery();
-  Item_iterator_row it(item_in->left_expr);
+  Item_iterator_row it(*item_in->optimizer->get_cache());
   /* The only index on the temporary table. */
   KEY *tmp_key= tmp_table->key_info;
   JOIN_TAB *tab;
