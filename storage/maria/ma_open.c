@@ -891,11 +891,28 @@ MARIA_HA *maria_open(const char *name, int mode, uint open_flags,
           Was repaired with maria_chk, maybe later maria_pack-ed. Some sort of
           import into the server. It starts its existence (from the point of
           view of the server, including server's recovery) now.
+          If the import cannot be logged, the LSNs stay
+          LSN_NEEDS_NEW_STATE_LSNS and Recovery would apply old log records
+          to the table, so the open must fail. The LSNs in share->state are
+          set only after the log write, so a failed header write is ignored.
+          With aria_readonly (--help, aria_read_log -d) nothing is logged or
+          applied, so the table is not imported.
         */
-        if (((open_flags & HA_OPEN_FROM_SQL_LAYER) &&
-             (share->state.changed & STATE_NOT_MOVABLE)) || maria_in_recovery)
-          _ma_update_state_lsns_sub(share, LSN_IMPOSSIBLE,
-                                    trnman_get_min_safe_trid(), TRUE, TRUE);
+        if ((((open_flags & HA_OPEN_FROM_SQL_LAYER) &&
+              (share->state.changed & STATE_NOT_MOVABLE)) ||
+             maria_in_recovery) && !aria_readonly)
+        {
+          my_errno= 0;
+          if (_ma_update_state_lsns_sub(share, LSN_IMPOSSIBLE,
+                                        trnman_get_min_safe_trid(),
+                                        TRUE, TRUE) &&
+              share->state.create_rename_lsn == LSN_NEEDS_NEW_STATE_LSNS)
+          {
+            if (!my_errno)
+              my_errno= HA_ERR_GENERIC;   /* Write protected log */
+            goto err;
+          }
+        }
       }
       else if ((!LSN_VALID(share->state.create_rename_lsn) ||
                 !LSN_VALID(share->state.is_of_horizon) ||
