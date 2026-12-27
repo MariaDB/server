@@ -786,6 +786,34 @@ static my_bool create_database_if_not_exists(const char *name)
 
 
 
+/**
+   @brief Tells if the index file or the data file of a table is missing
+
+   The DDL hooks below open the table to compare its create_rename_lsn
+   with the LSN of the record. If that fails, the record may only be
+   applied when the table is absent, or half created or renamed. A table
+   whose files exist but cannot be opened (no encryption key, unreadable
+   header...) may be more recent than the record. my_errno is not checked,
+   as maria_open() does not set it on all errors.
+
+   @param  name            table name, without extension
+
+   @return 1 if a file does not exist, 0 otherwise
+*/
+
+static my_bool table_file_missing(const char *name)
+{
+  char file_name[FN_REFLEN];
+  fn_format(file_name, name, "", MARIA_NAME_IEXT,
+            MY_UNPACK_FILENAME | MY_APPEND_EXT);
+  if (access(file_name, F_OK) && errno == ENOENT)
+    return 1;
+  fn_format(file_name, name, "", MARIA_NAME_DEXT,
+            MY_UNPACK_FILENAME | MY_APPEND_EXT);
+  return access(file_name, F_OK) && errno == ENOENT;
+}
+
+
 prototype_redo_exec_hook(REDO_CREATE_TABLE)
 {
   File dfile= -1, kfile= -1;
@@ -872,6 +900,13 @@ prototype_redo_exec_hook(REDO_CREATE_TABLE)
   else
   {
     /* one or two files absent, or header corrupted... */
+    if (!table_file_missing(name))
+    {
+      eprint(tracef, "Table '%s' can't be opened (Error: %d), "
+             "can't recreate it", name, my_errno);
+      ALERT_USER();
+      goto end;
+    }
     tprint(tracef, "Table '%s' can't be opened (Error: %d)\n",
            name, my_errno);
   }
@@ -1051,6 +1086,12 @@ prototype_redo_exec_hook(REDO_RENAME_TABLE)
   }
   else /* one or two files absent, or header corrupted... */
   {
+    if (!table_file_missing(old_name))
+    {
+      tprint(tracef, "can't be opened (Error: %d), can't rename it", my_errno);
+      ALERT_USER();
+      goto end;
+    }
     tprint(tracef, ", can't be opened, probably does not exist");
     error= 0;
     goto end;
@@ -1116,7 +1157,15 @@ prototype_redo_exec_hook(REDO_RENAME_TABLE)
     goto end;
   }
   else /* one or two files absent, or header corrupted... */
+  {
+    if (!table_file_missing(new_name))
+    {
+      tprint(tracef, "can't be opened (Error: %d), can't rename it", my_errno);
+      ALERT_USER();
+      goto end;
+    }
     tprint(tracef, "can't be opened, probably does not exist");
+  }
 
   if (from_table_is_crashed)
   {
@@ -1298,7 +1347,16 @@ prototype_redo_exec_hook(REDO_DROP_TABLE)
     }
   }
   else /* one or two files absent, or header corrupted... */
+  {
+    if (!table_file_missing(name))
+    {
+      tprint(tracef, ", can't be opened (Error: %d), can't drop it",
+             my_errno);
+      ALERT_USER();
+      goto end;
+    }
     tprint(tracef,", can't be opened, probably does not exist");
+  }
   error= 0;
 end:
   tprint(tracef, "\n");
