@@ -401,18 +401,33 @@ int Geometry::as_json(String *wkt, uint max_dec_digits, const char **end)
 }
 
 
+/**
+  Append the "bbox" member and the ", " after it.
+
+  Nothing is appended if the geometry has no points, because then it has
+  no bounding box.
+
+  @param[in,out] wkt  The JSON text to append to.
+
+  @retval 0  Success
+  @retval 1  Out of memory or bad geometry data
+*/
+
 int Geometry::bbox_as_json(String *wkt)
 {
   MBR mbr;
   const char *end;
+
+  if (get_mbr(&mbr, &end))
+    return 1;
+  if (!mbr.valid())
+    return 0;
+
   if (wkt->reserve(5 + bbox_keyname_len + (FLOATING_POINT_DECIMALS+2)*4, 512))
     return 1;
   wkt->qs_append('"');
   wkt->qs_append((const char *) bbox_keyname, bbox_keyname_len);
   wkt->qs_append("\": [", 4);
-
-  if (get_mbr(&mbr, &end))
-    return 1;
 
   wkt->qs_append(mbr.xmin);
   wkt->qs_append(", ", 2);
@@ -423,7 +438,7 @@ int Geometry::bbox_as_json(String *wkt)
   wkt->qs_append(mbr.ymax);
   wkt->qs_append(']');
 
-  return 0;
+  return wkt->append(", ", 2);
 }
 
 
