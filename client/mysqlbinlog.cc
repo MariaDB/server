@@ -1652,7 +1652,7 @@ static struct my_option my_options[] =
    "(you should probably use quotes for your shell to set it properly).",
    &stop_datetime_str, &stop_datetime_str,
    0, GET_STR_ALLOC, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
-  {"stop-never", 0, "Wait for more data from the server "
+  {"stop-never", 0, "Requires -R. Wait for more data from the server "
    "instead of stopping at the end of the last log. Implies --to-last-log.",
    &opt_stop_never, &opt_stop_never, 0,
    GET_BOOL, NO_ARG, 0, 0, 0, 0, 0, 0},
@@ -3366,7 +3366,15 @@ int main(int argc, char** argv)
                           sizeof(Rows_log_event*), 1024, 1024, MYF(0));
   }
   if (opt_stop_never)
+  {
+    if (!remote_opt)
+    {
+      error("The --stop-never option only works with "
+            "--read-from-remote-server");
+      die(1);
+    }
     to_last_remote_log= TRUE;
+  }
 
   if (opt_raw_mode)
   {

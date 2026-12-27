@@ -14,3 +14,7 @@ set @@SESSION.SQL_LOG_BIN = 1;
 # kill the dump thread serving the mysqlbinlog --stop-never process
 include/stop_dump_threads.inc
 DROP TABLE t1;
+#
+# MDEV-33569 mysqlbinlog --stop-never not working
+#
+ERROR: The --stop-never option only works with --read-from-remote-server

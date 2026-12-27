@@ -59,3 +59,10 @@ source include/wait_until_rows_count.inc;
 --source include/stop_dump_threads.inc
 
 DROP TABLE t1;
+
+--echo #
+--echo # MDEV-33569 mysqlbinlog --stop-never not working
+--echo #
+# --stop-never on a local file used to be ignored silently
+--error 1
+--exec $MYSQL_BINLOG --stop-never $MYSQLTEST_VARDIR/std_data/binlog_transaction.000001 2>&1
