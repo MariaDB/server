@@ -967,7 +967,7 @@ end:
 prototype_redo_exec_hook(REDO_RENAME_TABLE)
 {
   char *old_name, *new_name;
-  int error= 1;
+  int error= 1, close_error;
   MARIA_HA *info= NULL;
   my_bool from_table_is_crashed= 0;
   DBUG_ENTER("exec_REDO_LOGREC_REDO_RENAME_TABLE");
@@ -1042,10 +1042,12 @@ prototype_redo_exec_hook(REDO_RENAME_TABLE)
       tprint(tracef, "is crashed, can't be used for rename ; new-name table ");
       from_table_is_crashed= 1;
     }
-    if (close_one_table(info->s->open_file_name.str, rec->lsn) ||
-        maria_close(info))
+    if (close_one_table(info->s->open_file_name.str, rec->lsn))
       goto end;
-    info= NULL;
+    close_error= maria_close(info);
+    info= NULL;                         /* freed also on error */
+    if (close_error)
+      goto end;
     if (!from_table_is_crashed)
       tprint(tracef, "is ok for renaming; new-name table ");
   }
@@ -1108,9 +1110,10 @@ prototype_redo_exec_hook(REDO_RENAME_TABLE)
       ALERT_USER();
       goto end;
     }
-    if (maria_close(info))
+    close_error= maria_close(info);
+    info= NULL;                         /* freed also on error */
+    if (close_error)
       goto end;
-    info= NULL;
     /* abnormal situation */
     tprint(tracef, "exists but is older than record, can't rename it");
     goto end;
@@ -1140,9 +1143,10 @@ prototype_redo_exec_hook(REDO_RENAME_TABLE)
   if (_ma_update_state_lsns(info->s, rec->lsn, info->s->state.create_trid,
                             TRUE, TRUE))
     goto end;
-  if (maria_close(info))
+  close_error= maria_close(info);
+  info= NULL;                           /* freed also on error */
+  if (close_error)
     goto end;
-  info= NULL;
   error= 0;
   goto end;
 drop:
@@ -1242,7 +1246,7 @@ end:
 prototype_redo_exec_hook(REDO_DROP_TABLE)
 {
   char *name;
-  int error= 1;
+  int error= 1, close_error;
   MARIA_HA *info;
   if (skip_DDLs)
   {
@@ -1285,10 +1289,12 @@ prototype_redo_exec_hook(REDO_DROP_TABLE)
       ALERT_USER();
       goto end;
     }
-    if (close_one_table(info->s->open_file_name.str, rec->lsn) ||
-        maria_close(info))
+    if (close_one_table(info->s->open_file_name.str, rec->lsn))
       goto end;
-    info= NULL;
+    close_error= maria_close(info);
+    info= NULL;                         /* freed also on error */
+    if (close_error)
+      goto end;
     /* if it is older, or its header is corrupted, drop it */
     tprint(tracef, ", dropping '%s'", name);
     if (maria_delete_table(name))
