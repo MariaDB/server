@@ -259,6 +259,9 @@ int maria_close(register MARIA_HA *info)
 #endif /* WITH_S3_STORAGE_ENGINE */
   my_free(info);
 
+  /* Simulate an error in one of the flushes, syncs or closes above */
+  DBUG_EXECUTE_IF("maria_close_fail_once",
+                  { DBUG_SET("-d,maria_close_fail_once"); error= EIO; });
   if (error)
   {
     DBUG_PRINT("error", ("Got error on close: %d", my_errno));

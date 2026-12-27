@@ -2940,14 +2940,17 @@ int maria_repair(HA_CHECK *param, register MARIA_HA *info,
     if (sort_info.new_info != sort_info.info)
     {
       MARIA_STATE_INFO save_state= sort_info.new_info->s->state;
-      if (maria_close(sort_info.new_info))
+      /* maria_close() frees new_info and closes new_file, also on error */
+      int close_error= maria_close(sort_info.new_info);
+      new_file= -1;
+      sort_info.new_info= info;
+      if (close_error)
       {
         _ma_check_print_error(param, "Got error %d on close", my_errno);
+        mysql_file_delete(key_file_tmp, param->temp_filename, MYF(MY_WME));
         goto err;
       }
       copy_data_file_state(&share->state, &save_state);
-      new_file= -1;
-      sort_info.new_info= info;
     }
     share->state.version=(ulong) time((time_t*) 0);	/* Force reopen */
 
@@ -4113,14 +4116,17 @@ int maria_repair_by_sort(HA_CHECK *param, register MARIA_HA *info,
       if (sort_info.new_info != sort_info.info)
       {
         MARIA_STATE_INFO save_state= sort_info.new_info->s->state;
-        if (maria_close(sort_info.new_info))
+        /* maria_close() frees new_info and closes new_file, also on error */
+        int close_error= maria_close(sort_info.new_info);
+        new_file= -1;
+        sort_info.new_info= info;
+        if (close_error)
         {
           _ma_check_print_error(param, "Got error %d on close", my_errno);
+          mysql_file_delete(key_file_tmp, param->temp_filename, MYF(MY_WME));
           goto err;
         }
         copy_data_file_state(&share->state, &save_state);
-        new_file= -1;
-        sort_info.new_info= info;
         info->rec_cache.file= info->dfile.file;
       }
 
