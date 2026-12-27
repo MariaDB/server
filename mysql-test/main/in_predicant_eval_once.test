@@ -1,0 +1,26 @@
+--echo # MDEV-44580 evaluate mixed type comparison predicants once
+--disable_query_log
+
+SET @calls= 0;
+SELECT AES_DECRYPT(AES_ENCRYPT('00000020','demo-key-only',UNHEX('00000000000000000000000000000000')),
+                   'demo-key-only',
+                   UNHEX(IF(@calls:=@calls+1,'00000000000000000000000000000000','')),
+                   'aes-128-cbc') IN ('00000001', 2);
+SELECT @calls;
+
+SET @calls= 0;
+SELECT CASE AES_DECRYPT(AES_ENCRYPT('00000020','demo-key-only',UNHEX('00000000000000000000000000000000')),
+                        'demo-key-only',
+                        UNHEX(IF(@calls:=@calls+1,'00000000000000000000000000000000','')),
+                        'aes-128-cbc')
+         WHEN '00000001' THEN 1 WHEN 2 THEN 2 ELSE 0 END;
+SELECT @calls;
+
+SET @calls= 0;
+SELECT AES_DECRYPT(AES_ENCRYPT('00000001','demo-key-only',UNHEX('00000000000000000000000000000000')),
+                   'demo-key-only',
+                   UNHEX(IF(@calls:=@calls+1,'00000000000000000000000000000000','')),
+                   'aes-128-cbc') IN ('00000001', 2);
+SELECT @calls;
+
+--enable_query_log

@@ -2263,7 +2263,7 @@ class Predicant_to_list_comparator
       the predicant value representation used by this handler.
     */
     if (m_comparators[i].m_handler_index == i)
-      in_item->store_value(args->arguments()[m_predicant_index]);
+      in_item->store_value(m_predicant_cache);
     /*
       If the predicant item has null_value==true then:
       - In case of scalar expression we can returns UNKNOWN immediately.
@@ -2285,7 +2285,7 @@ class Predicant_to_list_comparator
       &m_comparators[m_comparators[i].m_handler_index];
     cmp_item *in_item= cmp->m_cmp_item;
     DBUG_ASSERT(in_item);
-    Item *predicant= args->arguments()[m_predicant_index];
+    Item *predicant= m_predicant_cache;
     Item *arg= args->arguments()[m_comparators[i].m_arg_index];
     ValueBuffer<MAX_FIELD_WIDTH> val;
     if (m_comparators[i].m_handler_index == i)
@@ -2316,6 +2316,7 @@ class Predicant_to_list_comparator
   };
 
   Predicant_to_value_comparator *m_comparators; // The comparator array
+  Item *m_predicant_cache;
   uint m_comparator_count;// The number of elements in m_comparators[]
   uint m_predicant_index; // The position of the predicant in its argument list,
                           // e.g. for Item_func_in m_predicant_index is 0,
@@ -2325,7 +2326,8 @@ class Predicant_to_list_comparator
 
 public:
   Predicant_to_list_comparator(THD *thd, uint nvalues)
-   :m_comparator_count(0),
+   :m_predicant_cache(0),
+    m_comparator_count(0),
     m_predicant_index(0)
   {
     alloc_comparators(thd, nvalues);
@@ -2364,13 +2366,8 @@ public:
   }
 #endif
 
-  void add_predicant(Item_args *args, uint predicant_index)
-  {
-    DBUG_ASSERT(m_comparator_count == 0); // Set in constructor
-    DBUG_ASSERT(m_predicant_index == 0);  // Set in constructor
-    DBUG_ASSERT(predicant_index < args->argument_count());
-    m_predicant_index= predicant_index;
-  }
+  bool add_predicant(THD *thd, Item_args *args, uint predicant_index);
+  void store_predicant(Item_args *args);
   /**
     Add a new element into m_comparators[], using a {pred,valueN} pair.
 
@@ -2423,6 +2420,7 @@ public:
     memset(m_comparators, 0, sizeof(m_comparators[0]) * m_comparator_count);
     m_comparator_count= 0;
     m_predicant_index= 0;
+    m_predicant_cache= 0;
   }
   bool init_clone(THD *thd, uint nvalues)
   {
@@ -2444,6 +2442,7 @@ public:
   */
   bool cmp(Item_args *args, uint *idx, bool *found_unknown_values)
   {
+    store_predicant(args);
     for (uint i= 0 ; i < m_comparator_count ; i++)
     {
       DBUG_ASSERT(m_comparators[i].m_handler != NULL);
@@ -2463,6 +2462,7 @@ public:
   */
   bool cmp_nulls_equal(THD *thd, Item_args *args, uint *idx)
   {
+    store_predicant(args);
     for (uint i= 0 ; i < m_comparator_count ; i++)
     {
       DBUG_ASSERT(m_comparators[i].m_handler != NULL);
