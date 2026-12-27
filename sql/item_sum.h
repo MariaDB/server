@@ -793,11 +793,7 @@ public:
   Item_sum_int(THD *thd, Item *item_par): Item_sum_num(thd, item_par) {}
   Item_sum_int(THD *thd, List<Item> &list): Item_sum_num(thd, list) {}
   Item_sum_int(THD *thd, Item_sum_int *item) :Item_sum_num(thd, item) {}
-  double val_real() override
-  {
-    DBUG_ASSERT(fixed());
-    return ulonglong2double(to_longlong_hybrid().val_int_unsigned().value());
-  }
+  double val_real() override { DBUG_ASSERT(fixed()); return (double)val_int(); }
   String *val_str(String*str) override;
   my_decimal *val_decimal(my_decimal *) override;
   bool get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t fuzzydate) override
@@ -1272,6 +1268,12 @@ public:
   enum Sumfunctype sum_func () const override { return SUM_BIT_FUNC;}
   void clear() override;
   longlong val_int() override;
+  double val_real() override
+  {
+    DBUG_ASSERT(fixed());
+    DBUG_ASSERT(unsigned_flag);
+    return (double)(ulonglong)val_int();
+  }
   void reset_field() override;
   void update_field() override;
   const Type_handler *type_handler() const override
