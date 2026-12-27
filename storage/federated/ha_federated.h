@@ -1,4 +1,5 @@
 /* Copyright (c) 2004, 2013, Oracle and/or its affiliates.
+   Copyright (c) 2010, 2026, MariaDB plc.
 
   This program is free software; you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -95,14 +96,21 @@ class ha_federated: public handler
   bool ignore_duplicates, replace_duplicates;
   bool insert_dup_update;
   DYNAMIC_STRING bulk_insert;
+  /**
+    BLOB data of the row that was read last, same order as in
+    TABLE_SHARE::blob_field. Field_blob::value cannot store it, it belongs to
+    the SQL layer and can have the new value for record[0].
+  */
+  String *blob_buf;
 
 private:
+  void swap_blobs();
   /*
       return 0 on success
       return errorcode otherwise
   */
-  uint convert_row_to_internal_format(uchar *buf, MYSQL_ROW row,
-                                      MYSQL_RES *result);
+  int convert_row_to_internal_format(uchar *buf, MYSQL_ROW row,
+                                     MYSQL_RES *result);
   bool create_where_from_key(String *to, KEY *key_info, 
                              const key_range *start_key,
                              const key_range *end_key,

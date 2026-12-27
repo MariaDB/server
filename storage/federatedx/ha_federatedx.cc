@@ -1,6 +1,6 @@
 /*
 Copyright (c) 2008-2009, Patrick Galbraith & Antony Curtis
-Copyright (c) 2020, 2022, MariaDB Corporation.
+Copyright (c) 2020, 2026, MariaDB plc.
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
@@ -860,9 +860,19 @@ error:
 ha_federatedx::ha_federatedx(handlerton *hton,
                            TABLE_SHARE *table_arg)
   :handler(hton, table_arg),
-   txn(0), io(0), stored_result(0)
+   txn(0), io(0), stored_result(0), blob_buf(NULL)
 {
   bzero(&bulk_insert, sizeof(bulk_insert));
+}
+
+
+/* Exchange Field_blob::value of all blob fields with blob_buf */
+
+void ha_federatedx::swap_blobs()
+{
+  for (uint i= 0; i < table->s->blob_fields; i++)
+    static_cast<Field_blob*>(table->field[table->s->blob_field[i]])->
+      swap(blob_buf[i], false);
 }
 
 
@@ -884,15 +894,17 @@ ha_federatedx::ha_federatedx(handlerton *hton,
 
   RETURN VALUE
     0   After fields have had field values stored from record
+    HA_ERR_OUT_OF_MEM
 */
 
-uint ha_federatedx::convert_row_to_internal_format(uchar *record,
-                                                  FEDERATEDX_IO_ROW *row,
-                                                  FEDERATEDX_IO_RESULT *result)
+int ha_federatedx::convert_row_to_internal_format(uchar *record,
+                                                 FEDERATEDX_IO_ROW *row,
+                                                 FEDERATEDX_IO_RESULT *result)
 {
   ulong *lengths;
   Field **field;
   int column= 0;
+  int error= 0;
   MY_BITMAP *old_map= dbug_tmp_use_all_columns(table, &table->write_set);
   Time_zone *saved_time_zone= table->in_use->variables.time_zone;
   DBUG_ENTER("ha_federatedx::convert_row_to_internal_format");
@@ -900,7 +912,8 @@ uint ha_federatedx::convert_row_to_internal_format(uchar *record,
   table->in_use->variables.time_zone= UTC;
   lengths= io->fetch_lengths(result);
 
-  for (field= table->field; *field; field++, column++)
+  swap_blobs();
+  for (field= table->field; *field && !error; field++, column++)
   {
     /*
       index variable to move us through the row at the
@@ -916,15 +929,18 @@ uint ha_federatedx::convert_row_to_internal_format(uchar *record,
       if (bitmap_is_set(table->read_set, (*field)->field_index))
       {
         (*field)->set_notnull();
-        (*field)->store_text(io->get_column_data(row, column), lengths[column],
-                             &my_charset_bin);
+        /* negative is an out of memory error, positive is a warning */
+        if ((*field)->store_text(io->get_column_data(row, column),
+                                 lengths[column], &my_charset_bin) < 0)
+          error= HA_ERR_OUT_OF_MEM;
       }
     }
     (*field)->move_field_offset(-old_ptr);
   }
+  swap_blobs();
   table->in_use->variables.time_zone= saved_time_zone;
   dbug_tmp_restore_column_map(&table->write_set, old_map);
-  DBUG_RETURN(0);
+  DBUG_RETURN(error);
 }
 
 static bool emit_key_part_name(String *to, KEY_PART_INFO *part)
@@ -1839,6 +1855,13 @@ int ha_federatedx::open(const char *name, int mode, uint test_if_locked)
 
   reset();
 
+  if (DBUG_IF("simulate_field_buffers_oom") ||
+      !(blob_buf= ::new (std::nothrow) String[table->s->blob_fields]))
+  {
+    close();
+    DBUG_RETURN(HA_ERR_OUT_OF_MEM);
+  }
+
   DBUG_RETURN(0);
 }
 
@@ -1878,6 +1901,8 @@ int ha_federatedx::close(void)
   reset();
 
   delete_dynamic(&results);
+  ::delete[] blob_buf;
+  blob_buf= NULL;
 
   /* Disconnect from mysql */
   if (!thd || !(txn= get_txn(thd, true)))
@@ -3221,6 +3246,11 @@ int ha_federatedx::reset(void)
 {
   THD *thd= ha_thd();
   int error = 0;
+
+  /* like free_field_buffers_larger_than() for Field_blob::value */
+  for (uint i= 0; blob_buf && i < table->s->blob_fields; i++)
+    if (blob_buf[i].alloced_length() > MAX_TDC_BLOB_SIZE)
+      blob_buf[i].free();
 
   table_will_be_deleted= false;
 

@@ -1,5 +1,5 @@
 /* Copyright (c) 2004, 2015, Oracle and/or its affiliates.
-   Copyright (c) 2017, 2020, MariaDB Corporation.
+   Copyright (c) 2017, 2026, MariaDB plc.
 
   This program is free software; you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -918,10 +918,19 @@ error:
 ha_federated::ha_federated(handlerton *hton,
                            TABLE_SHARE *table_arg)
   :handler(hton, table_arg),
-  mysql(0), stored_result(0)
+  mysql(0), stored_result(0), blob_buf(NULL)
 {
   trx_next= 0;
   bzero(&bulk_insert, sizeof(bulk_insert));
+}
+
+/* Exchange Field_blob::value of all blob fields with blob_buf */
+
+void ha_federated::swap_blobs()
+{
+  for (uint i= 0; i < table->s->blob_fields; i++)
+    static_cast<Field_blob*>(table->field[table->s->blob_field[i]])->
+      swap(blob_buf[i], false);
 }
 
 /*
@@ -942,20 +951,23 @@ ha_federated::ha_federated(handlerton *hton,
 
   RETURN VALUE
     0   After fields have had field values stored from record
+    HA_ERR_OUT_OF_MEM
 */
 
-uint ha_federated::convert_row_to_internal_format(uchar *record,
-                                                  MYSQL_ROW row,
-                                                  MYSQL_RES *result)
+int ha_federated::convert_row_to_internal_format(uchar *record,
+                                                 MYSQL_ROW row,
+                                                 MYSQL_RES *result)
 {
   ulong *lengths;
   Field **field;
+  int error= 0;
   MY_BITMAP *old_map= dbug_tmp_use_all_columns(table, &table->write_set);
   DBUG_ENTER("ha_federated::convert_row_to_internal_format");
 
   lengths= mysql_fetch_lengths(result);
 
-  for (field= table->field; *field; field++, row++, lengths++)
+  swap_blobs();
+  for (field= table->field; *field && !error; field++, row++, lengths++)
   {
     /*
       index variable to move us through the row at the
@@ -974,13 +986,16 @@ uint ha_federated::convert_row_to_internal_format(uchar *record,
       if (bitmap_is_set(table->read_set, (*field)->field_index))
       {
         (*field)->set_notnull();
-        (*field)->store_text(*row, *lengths, &my_charset_bin);
+        /* negative is an out of memory error, positive is a warning */
+        if ((*field)->store_text(*row, *lengths, &my_charset_bin) < 0)
+          error= HA_ERR_OUT_OF_MEM;
       }
     }
     (*field)->move_field_offset(-old_ptr);
   }
+  swap_blobs();
   dbug_tmp_restore_column_map(&table->write_set, old_map);
-  DBUG_RETURN(0);
+  DBUG_RETURN(error);
 }
 
 static bool emit_key_part_name(String *to, KEY_PART_INFO *part)
@@ -1666,6 +1681,13 @@ int ha_federated::open(const char *name, int mode, uint test_if_locked)
   my_init_dynamic_array(PSI_INSTRUMENT_ME, &results, sizeof(MYSQL_RES *), 4, 4, MYF(0));
   reset();
 
+  if (DBUG_IF("simulate_field_buffers_oom") ||
+      !(blob_buf= ::new (std::nothrow) String[table->s->blob_fields]))
+  {
+    close();
+    DBUG_RETURN(HA_ERR_OUT_OF_MEM);
+  }
+
   DBUG_RETURN(0);
 }
 
@@ -1699,9 +1721,11 @@ int ha_federated::close(void)
 {
   DBUG_ENTER("ha_federated::close");
 
-  free_result();
+  reset();
 
   delete_dynamic(&results);
+  ::delete[] blob_buf;
+  blob_buf= NULL;
 
   /* Disconnect from mysql */
   THD *thd= ha_thd();
@@ -2986,6 +3010,11 @@ int ha_federated::extra(ha_extra_function operation)
 
 int ha_federated::reset(void)
 {
+  /* like free_field_buffers_larger_than() for Field_blob::value */
+  for (uint i= 0; blob_buf && i < table->s->blob_fields; i++)
+    if (blob_buf[i].alloced_length() > MAX_TDC_BLOB_SIZE)
+      blob_buf[i].free();
+
   table_will_be_deleted= false;
 
   insert_dup_update= FALSE;

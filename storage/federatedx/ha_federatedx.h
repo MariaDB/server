@@ -2,6 +2,7 @@
 #define HA_FEDERATEDX_INCLUDED
 /*
 Copyright (c) 2008, Patrick Galbraith
+Copyright (c) 2009, 2026, MariaDB plc.
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
@@ -280,14 +281,21 @@ class ha_federatedx final : public handler
   bool ignore_duplicates, replace_duplicates;
   bool insert_dup_update, table_will_be_deleted;
   DYNAMIC_STRING bulk_insert;
+  /**
+    BLOB data of the row that was read last, same order as in
+    TABLE_SHARE::blob_field. Field_blob::value cannot store it, it belongs to
+    the SQL layer and can have the new value for record[0].
+  */
+  String *blob_buf;
 
 private:
+  void swap_blobs();
   /*
       return 0 on success
       return errorcode otherwise
   */
-  uint convert_row_to_internal_format(uchar *buf, FEDERATEDX_IO_ROW *row,
-                                      FEDERATEDX_IO_RESULT *result);
+  int convert_row_to_internal_format(uchar *buf, FEDERATEDX_IO_ROW *row,
+                                     FEDERATEDX_IO_RESULT *result);
   bool create_where_from_key(String *to, KEY *key_info,
                              const key_range *start_key,
                              const key_range *end_key, bool eq_range);
