@@ -30707,14 +30707,11 @@ static void print_join(THD *thd,
 /**
   @brief Print an index hint
 
-  @details Prints out the USE|FORCE|IGNORE index hint.
+  @details Prints out the USE|FORCE|IGNORE index hint, including the
+  FOR JOIN|ORDER BY|GROUP BY clause if the hint is limited to one of them.
 
   @param      thd         the current thread
   @param[out] str         appends the index hint here
-  @param      hint        what the hint is (as string : "USE INDEX"|
-                          "FORCE INDEX"|"IGNORE INDEX")
-  @param      hint_length the length of the string in 'hint'
-  @param      indexes     a list of index names for the hint
 */
 
 void 
@@ -30725,6 +30722,20 @@ Index_hint::print(THD *thd, String *str)
     case INDEX_HINT_IGNORE: str->append(STRING_WITH_LEN("IGNORE INDEX")); break;
     case INDEX_HINT_USE:    str->append(STRING_WITH_LEN("USE INDEX")); break;
     case INDEX_HINT_FORCE:  str->append(STRING_WITH_LEN("FORCE INDEX")); break;
+  }
+  switch (clause)
+  {
+    case INDEX_HINT_MASK_JOIN:
+      str->append(STRING_WITH_LEN(" FOR JOIN"));
+      break;
+    case INDEX_HINT_MASK_ORDER:
+      str->append(STRING_WITH_LEN(" FOR ORDER BY"));
+      break;
+    case INDEX_HINT_MASK_GROUP:
+      str->append(STRING_WITH_LEN(" FOR GROUP BY"));
+      break;
+    default:
+      DBUG_ASSERT(clause == INDEX_HINT_MASK_ALL);
   }
   str->append(STRING_WITH_LEN(" ("));
   if (key_name.length)

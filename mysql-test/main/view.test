@@ -3,6 +3,7 @@
 --source include/count_sessions.inc
 --source include/default_optimizer_switch.inc
 --source include/have_innodb.inc
+--source include/have_sequence.inc
 
 SET optimizer_switch='outer_join_with_cache=off';
 
@@ -6638,5 +6639,54 @@ CAll p;
 
 drop procedure p;
 drop view v;
+
+--echo #
+--echo # MDEV-44378 A view loses the FOR JOIN, FOR ORDER BY or FOR GROUP BY clause
+--echo #            of an index hint, the hint then applies to the whole query
+--echo #
+create table t1 (a int, b int, key k(a), key k2(b)) engine=myisam;
+insert into t1 select seq, seq from seq_1_to_1000;
+
+--echo # The view must use the same plan as the query it was created from
+explain select b from t1 ignore index for order by (k) where a=1;
+create view v1 as select b from t1 ignore index for order by (k) where a=1;
+show create view v1;
+explain select * from v1;
+explain extended select b from t1 ignore index for order by (k) where a=1;
+drop view v1;
+
+explain select a from t1 ignore index for join (k) order by a limit 1;
+create view v1 as select a from t1 ignore index for join (k) order by a limit 1;
+show create view v1;
+explain select * from v1;
+drop view v1;
+
+explain select a, count(*) from t1 ignore index for group by (k) group by a;
+create view v1 as
+  select a, count(*) from t1 ignore index for group by (k) group by a;
+show create view v1;
+explain select * from v1;
+drop view v1;
+
+--echo # Several hints, several indexes and an empty list
+create view v1 as
+  select x.a from t1 x use index for join (k, k2) use index for order by ()
+                       ignore index for group by (k2);
+show create view v1;
+drop view v1;
+
+--echo # A hint without the FOR clause applies everywhere
+create view v1 as select a from t1 force index (k);
+show create view v1;
+drop view v1;
+
+--echo # Unless it was limited to joins by old_mode, the view must remember that
+set old_mode='IGNORE_INDEX_ONLY_FOR_JOIN';
+create view v1 as select a from t1 ignore index (k) order by a limit 1;
+set old_mode=default;
+show create view v1;
+explain select * from v1;
+drop view v1;
+drop table t1;
 
 --echo # End of 10.11 test
