@@ -1,0 +1,31 @@
+CREATE DATABASE d;
+CREATE USER u1@localhost;
+GRANT CREATE,SELECT,ALTER,DROP ON d.* TO u1@localhost;
+# MDEV-42050 CONNECT engine - no privilege check on the ODBC connection string
+connect  c1,localhost,u1,,d;
+CREATE TABLE o1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC CONNECTION='DRIVER=/nonexistent/d.so';
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+CREATE TABLE o1 ENGINE=CONNECT TABLE_TYPE=ODBC CONNECTION='driver = {/nonexistent/d.so}' TABNAME='t';
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+CREATE TABLE o1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC OPTION_LIST='Connect=DRIVER=/nonexistent/d.so';
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+CREATE TABLE o1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC CONNECTION='FILEDSN=/nonexistent/d.dsn';
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+CREATE TABLE o1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC CONNECTION='DSN=x;SAVEFILE=saved';
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+CREATE TABLE o1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC CONNECTION='DRIVER=%s'
+  PARTITION BY LIST(a) (PARTITION `/nonexistent/d.so` VALUES IN (1));
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+CREATE TABLE o2 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC CONNECTION='DSN=no_such_dsn';
+CREATE TABLE o3 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC CONNECTION='DRIVER={No Such Driver};Database=/tmp/x';
+ALTER TABLE o3 CONNECTION='DRIVER=/nonexistent/d.so';
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+DROP TABLE o2, o3;
+# a partition name, also of a partition added later, can name the driver
+CREATE TABLE o4 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC CONNECTION='DSN=%s'
+  PARTITION BY LIST(a) (PARTITION p1 VALUES IN (1));
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+disconnect c1;
+connection default;
+DROP DATABASE d;
+DROP USER u1@localhost;

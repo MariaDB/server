@@ -1,0 +1,80 @@
+--source include/not_embedded.inc
+--source include/not_windows.inc
+--source include/have_partition.inc
+
+let $datadir= `SELECT @@datadir`;
+
+CREATE DATABASE fa_v;
+CREATE USER fa_low@localhost;
+GRANT CREATE, ALTER, SELECT, INSERT, DROP ON test.* TO fa_low@localhost;
+
+--echo # MDEV-43190 CONNECT: REST file name built from TABNAME, Type and DBNAME
+--write_file $datadir/fa_v/planted.json
+keep
+EOF
+--write_file $datadir/test/fa_keep.opt
+keep
+EOF
+--error ER_UNKNOWN_ERROR
+CREATE TABLE t1 ENGINE=CONNECT HTTP='http://127.0.0.1:1/x' TABNAME='planted' DBNAME='fa_v';
+--file_exists $datadir/fa_v/planted.json
+--error ER_UNKNOWN_ERROR
+CREATE TABLE t1 ENGINE=CONNECT HTTP='http://127.0.0.1:1/x' TABNAME='fa_keep' OPTION_LIST='Type=opt';
+--file_exists $datadir/test/fa_keep.opt
+--error ER_UNKNOWN_ERROR
+CREATE TABLE t1 ENGINE=CONNECT HTTP='http://127.0.0.1:1/x' TABNAME='../fa_v/planted';
+--file_exists $datadir/fa_v/planted.json
+--remove_file $datadir/fa_v/planted.json
+--remove_file $datadir/test/fa_keep.opt
+
+--connect (low,localhost,fa_low,,test)
+
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+CREATE TABLE t1 (a CHAR(10)) ENGINE=CONNECT HTTP='http://127.0.0.1:1/x' FILE_NAME='fa.json';
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+CREATE TABLE t1 (a CHAR(10)) ENGINE=CONNECT TABLE_TYPE=CSV HTTP='http://127.0.0.1:1/x' MULTIPLE=2;
+
+--echo # a REST table without a file name is a remote table, it does not need FILE
+--write_file $datadir/test/fa_other.json
+keep
+EOF
+--error ER_UNKNOWN_ERROR
+CREATE TABLE t1 ENGINE=CONNECT HTTP='http://127.0.0.1:1/x' TABNAME='fa_other';
+--file_exists $datadir/test/fa_other.json
+--remove_file $datadir/test/fa_other.json
+CREATE TABLE t1 (a CHAR(10)) ENGINE=CONNECT HTTP='http://127.0.0.1:1/x';
+--error ER_UNKNOWN_ERROR
+SELECT * FROM t1;
+DROP TABLE t1;
+--echo # MDEV-44170 CONNECT: MULTIPLE without a file name reads files without the FILE privilege
+CREATE TABLE t1 (c CHAR(200) NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS;
+INSERT INTO t1 VALUES ('/etc/hostname');
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+ALTER TABLE t1 MULTIPLE=2;
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+ALTER TABLE t1 MULTIPLE=1;
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+CREATE TABLE t2 (c CHAR(200)) ENGINE=CONNECT TABLE_TYPE=DOS MULTIPLE=2;
+SELECT COUNT(*) FROM t1;
+DROP TABLE t1;
+--disconnect low
+--connection default
+
+--echo # a partition name in the file name of a table without FILE_NAME
+CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS TABNAME='x'
+PARTITION BY LIST(a) (PARTITION `../../fa_part` VALUES IN (1));
+INSERT INTO t1 VALUES (1);
+SELECT * FROM t1;
+--list_files $datadir/.. fa_part*
+--list_files $datadir/test t1*
+DROP TABLE t1;
+--echo # REST and MULTIPLE tables without a file name can be renamed and dropped without FILE
+CREATE TABLE t1 (c CHAR(200) NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS MULTIPLE=2;
+CREATE TABLE t2 (c CHAR(20)) ENGINE=CONNECT HTTP='http://127.0.0.1:1/x';
+--connect (low,localhost,fa_low,,test)
+RENAME TABLE t1 TO t3, t2 TO t4;
+DROP TABLE t3, t4;
+--disconnect low
+--connection default
+DROP USER fa_low@localhost;
+DROP DATABASE fa_v;

@@ -1,0 +1,17 @@
+CREATE DATABASE d;
+CREATE USER u1@localhost;
+GRANT CREATE,SELECT,DROP ON d.* TO u1@localhost;
+connect  c1,localhost,u1,,d;
+# MDEV-42050 CONNECT: naming a Java class needs FILE
+CREATE TABLE j1 (a INT) ENGINE=CONNECT TABLE_TYPE=JDBC CONNECTION='jdbc:x://y' OPTION_LIST='Driver=d.A';
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+CREATE TABLE j1 ENGINE=CONNECT TABLE_TYPE=JDBC CONNECTION='jdbc:x://y' OPTION_LIST='Wrapper=d/A';
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+CREATE TABLE j1 (a INT) ENGINE=CONNECT TABLE_TYPE=JSON CONNECTION='mongodb://y' TABNAME=t OPTION_LIST='Driver=Java,Wrapper=d/A';
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+CREATE TABLE j1 (a INT) ENGINE=CONNECT TABLE_TYPE=JDBC CONNECTION='jdbc:x://y';
+DROP TABLE j1;
+disconnect c1;
+connection default;
+DROP DATABASE d;
+DROP USER u1@localhost;

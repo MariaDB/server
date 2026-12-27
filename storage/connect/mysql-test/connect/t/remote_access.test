@@ -1,0 +1,38 @@
+--source include/not_embedded.inc
+--source include/have_partition.inc
+--source have_odbc.inc
+
+CREATE DATABASE d;
+CREATE USER u1@localhost;
+GRANT CREATE,SELECT,ALTER,DROP ON d.* TO u1@localhost;
+
+--echo # MDEV-42050 CONNECT engine - no privilege check on the ODBC connection string
+connect (c1,localhost,u1,,d);
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+CREATE TABLE o1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC CONNECTION='DRIVER=/nonexistent/d.so';
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+CREATE TABLE o1 ENGINE=CONNECT TABLE_TYPE=ODBC CONNECTION='driver = {/nonexistent/d.so}' TABNAME='t';
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+CREATE TABLE o1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC OPTION_LIST='Connect=DRIVER=/nonexistent/d.so';
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+CREATE TABLE o1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC CONNECTION='FILEDSN=/nonexistent/d.dsn';
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+CREATE TABLE o1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC CONNECTION='DSN=x;SAVEFILE=saved';
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+CREATE TABLE o1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC CONNECTION='DRIVER=%s'
+  PARTITION BY LIST(a) (PARTITION `/nonexistent/d.so` VALUES IN (1));
+# A DSN or a driver known to the driver manager by name is configured by the administrator
+CREATE TABLE o2 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC CONNECTION='DSN=no_such_dsn';
+CREATE TABLE o3 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC CONNECTION='DRIVER={No Such Driver};Database=/tmp/x';
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+ALTER TABLE o3 CONNECTION='DRIVER=/nonexistent/d.so';
+DROP TABLE o2, o3;
+--echo # a partition name, also of a partition added later, can name the driver
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+CREATE TABLE o4 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC CONNECTION='DSN=%s'
+  PARTITION BY LIST(a) (PARTITION p1 VALUES IN (1));
+
+disconnect c1;
+connection default;
+DROP DATABASE d;
+DROP USER u1@localhost;

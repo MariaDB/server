@@ -1,6 +1,7 @@
 /*************** TabRest H Declares Source Code File (.H) **************/
 /*  Name: tabrest.h   Version 1.0                                      */
 /*  (C) Copyright to the author Olivier BERTRAND          2019         */
+/*  (C) Copyright MariaDB plc                             2026         */
 /*  This file contains the common tabrest classes declares.            */
 /***********************************************************************/
 #pragma once
@@ -20,7 +21,8 @@ XGETREST GetRestFunction(PGLOBAL g);
 extern "C" int restGetFile(char* m, bool xt, PCSZ http, PCSZ uri, PCSZ fn);
 #endif   // REST_SOURCE
 #if defined(MARIADB)
-PQRYRES RESTColumns(PGLOBAL g, PTOS tp, char* tab, char* db, bool info);
+PQRYRES RESTColumns(PGLOBAL g, PTOS tp, PCSZ name, char* tab, char* db,
+                    bool info);
 #endif  // !MARIADB
 
 

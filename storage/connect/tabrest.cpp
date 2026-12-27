@@ -1,6 +1,7 @@
 /************** tabrest C++ Program Source Code File (.CPP) ************/
 /* PROGRAM NAME: tabrest   Version 2.1                                 */
 /*  (C) Copyright to the author Olivier BERTRAND          2018 - 2021  */
+/*  (C) Copyright MariaDB plc                             2026         */
 /*  This program is the REST Web API support for MariaDB.              */
 /*  The way Connect handles NOSQL data returned by REST queries is     */
 /*  just by retrieving it as a file and then leave the existing data   */
@@ -178,7 +179,8 @@ XGETREST GetRestFunction(PGLOBAL g)
 /***********************************************************************/
 /*  Return the columns definition to MariaDB.                          */
 /***********************************************************************/
-PQRYRES RESTColumns(PGLOBAL g, PTOS tp, char *tab, char *db, bool info)
+PQRYRES RESTColumns(PGLOBAL g, PTOS tp, PCSZ name, char *tab, char *db,
+                    bool info)
 {
   PQRYRES  qrp= NULL;
   char     filename[_MAX_PATH + 1];  // MAX PATH ???
@@ -195,10 +197,21 @@ PQRYRES RESTColumns(PGLOBAL g, PTOS tp, char *tab, char *db, bool info)
   ftype = GetStringTableOption(g, tp, "Type", "JSON");
 	fn = GetStringTableOption(g, tp, "Filename", NULL);
 
+	// Before anything is removed or written
+	if (stricmp(ftype, "JSON") && stricmp(ftype, "CSV")
+#if defined(XML_SUPPORT)
+	    && stricmp(ftype, "XML")
+#endif   // XML_SUPPORT
+	   ) {
+		snprintf(g->Message, sizeof(g->Message), "Usupported file type %s", ftype);
+		return NULL;
+	} // endif ftype
+
 	if (!fn) {
 		int n, m = strlen(ftype) + 1;
 
-		strcat(strcpy(filename, tab), ".");
+		// The same name as when the table is read, TABNAME is not used there
+		strcat(strcpy(filename, name), ".");
 		n = strlen(filename);
 
 		// Fold ftype to lower case
@@ -212,7 +225,12 @@ PQRYRES RESTColumns(PGLOBAL g, PTOS tp, char *tab, char *db, bool info)
 	}	// endif fn
 
   //  We used the file name relative to recorded datapath
-	PlugSetPath(filename, fn, db);
+	PCSZ dp = SetPath(g, db);
+
+	if (!dp)
+		return NULL;
+
+	PlugSetPath(filename, fn, dp);
 	remove(filename);
 
   // Retrieve the file from the web and copy it locally
@@ -227,13 +245,11 @@ PQRYRES RESTColumns(PGLOBAL g, PTOS tp, char *tab, char *db, bool info)
 	} else if (!stricmp(ftype, "JSON"))
     qrp = JSONColumns(g, db, NULL, tp, info);
   else if (!stricmp(ftype, "CSV"))
-    qrp = CSVColumns(g, NULL, tp, info);
+    qrp = CSVColumns(g, dp, tp, info);
 #if defined(XML_SUPPORT)
 	else if (!stricmp(ftype, "XML"))
 		qrp = XMLColumns(g, db, tab, tp, info);
 #endif   // XML_SUPPORT
-	else
-    snprintf(g->Message, sizeof(g->Message), "Usupported file type %s", ftype);
 
   return qrp;
 } // end of RESTColumns

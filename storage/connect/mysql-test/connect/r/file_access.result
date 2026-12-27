@@ -1,0 +1,68 @@
+CREATE DATABASE fa_v;
+CREATE USER fa_low@localhost;
+GRANT CREATE, ALTER, SELECT, INSERT, DROP ON test.* TO fa_low@localhost;
+# MDEV-43190 CONNECT: REST file name built from TABNAME, Type and DBNAME
+CREATE TABLE t1 ENGINE=CONNECT HTTP='http://127.0.0.1:1/x' TABNAME='planted' DBNAME='fa_v';
+ERROR HY000: Failed to execute curl or casablanca
+CREATE TABLE t1 ENGINE=CONNECT HTTP='http://127.0.0.1:1/x' TABNAME='fa_keep' OPTION_LIST='Type=opt';
+ERROR HY000: Usupported file type opt
+CREATE TABLE t1 ENGINE=CONNECT HTTP='http://127.0.0.1:1/x' TABNAME='../fa_v/planted';
+ERROR HY000: Failed to execute curl or casablanca
+connect  low,localhost,fa_low,,test;
+CREATE TABLE t1 (a CHAR(10)) ENGINE=CONNECT HTTP='http://127.0.0.1:1/x' FILE_NAME='fa.json';
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+CREATE TABLE t1 (a CHAR(10)) ENGINE=CONNECT TABLE_TYPE=CSV HTTP='http://127.0.0.1:1/x' MULTIPLE=2;
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+# a REST table without a file name is a remote table, it does not need FILE
+CREATE TABLE t1 ENGINE=CONNECT HTTP='http://127.0.0.1:1/x' TABNAME='fa_other';
+ERROR HY000: Failed to execute curl or casablanca
+CREATE TABLE t1 (a CHAR(10)) ENGINE=CONNECT HTTP='http://127.0.0.1:1/x';
+Warnings:
+Warning	1105	No table_type. Will be set to JSON
+Warning	1105	No file name. Table will use t1.json
+SELECT * FROM t1;
+ERROR HY000: spawn curl failed
+DROP TABLE t1;
+# MDEV-44170 CONNECT: MULTIPLE without a file name reads files without the FILE privilege
+CREATE TABLE t1 (c CHAR(200) NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS;
+Warnings:
+Warning	1105	No file name. Table will use t1.dos
+INSERT INTO t1 VALUES ('/etc/hostname');
+ALTER TABLE t1 MULTIPLE=2;
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+ALTER TABLE t1 MULTIPLE=1;
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+CREATE TABLE t2 (c CHAR(200)) ENGINE=CONNECT TABLE_TYPE=DOS MULTIPLE=2;
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+1
+DROP TABLE t1;
+disconnect low;
+connection default;
+# a partition name in the file name of a table without FILE_NAME
+CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS TABNAME='x'
+PARTITION BY LIST(a) (PARTITION `../../fa_part` VALUES IN (1));
+INSERT INTO t1 VALUES (1);
+SELECT * FROM t1;
+a
+1
+t1#P#@002e@002e@002f@002e@002e@002ffa_part.dos
+t1.frm
+t1.par
+DROP TABLE t1;
+# REST and MULTIPLE tables without a file name can be renamed and dropped without FILE
+CREATE TABLE t1 (c CHAR(200) NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS MULTIPLE=2;
+Warnings:
+Warning	1105	No file name. Table will use t1.dos
+CREATE TABLE t2 (c CHAR(20)) ENGINE=CONNECT HTTP='http://127.0.0.1:1/x';
+Warnings:
+Warning	1105	No table_type. Will be set to JSON
+Warning	1105	No file name. Table will use t2.json
+connect  low,localhost,fa_low,,test;
+RENAME TABLE t1 TO t3, t2 TO t4;
+DROP TABLE t3, t4;
+disconnect low;
+connection default;
+DROP USER fa_low@localhost;
+DROP DATABASE fa_v;

@@ -236,7 +236,8 @@ PQRYRES BSONColumns(PGLOBAL g, PCSZ db, PCSZ dsn, PTOS topt, bool info);
 #endif // BSON_SUPPORT
 PQRYRES XMLColumns(PGLOBAL g, char *db, char *tab, PTOS topt, bool info);
 #if defined(REST_SUPPORT)
-PQRYRES RESTColumns(PGLOBAL g, PTOS topt, char *tab, char *db, bool info);
+PQRYRES RESTColumns(PGLOBAL g, PTOS topt, PCSZ name, char *tab, char *db,
+                    bool info);
 #endif // REST_SUPPORT
 #if defined(JAVA_SUPPORT)
 PQRYRES MGOColumns(PGLOBAL g, PCSZ db, PCSZ url, PTOS topt, bool info);
@@ -3686,12 +3687,22 @@ int ha_connect::open(const char *name, int mode, uint test_if_locked)
 
 #if defined(WITH_PARTITION_STORAGE_ENGINE)
     if (table->part_info) {
-      if (GetStringOption("Filename") || GetStringOption("Tabname")
-                                      || GetStringOption("Connect")) {
+      bool decoded= GetStringOption("Filename") || GetStringOption("Tabname")
+                                               || GetStringOption("Connect");
+
+      if (decoded) {
         strncpy(partname, decode(g, strrchr(name, '#') + 1), sizeof(partname) - 1);
 //      strcpy(partname, table->part_info->curr_part_elem->partition_name);
 //      part_id= &table->part_info->full_part_field_set;
-      } else       // Inward table
+
+        // Without a file name it names the data file: no path in it
+        if (!GetStringOption("Filename") && IsFileType(GetRealType()) &&
+            (strchr(partname, '/') || strchr(partname, '\\')))
+          decoded= false;
+
+      } // endif decoded
+
+      if (!decoded)    // Inward table
         strncpy(partname, strrchr(name, slash) + 1, sizeof(partname) - 1);
 
       part_id= &table->part_info->full_part_field_set; // Temporary
@@ -4730,6 +4741,66 @@ int ha_connect::delete_all_rows()
 } // end of delete_all_rows
 
 
+static bool NoFileAccess(THD *thd, TABLE *table)
+{
+  if (table && table->pos_in_table_list) {
+    Switch_to_definer_security_ctx backup_ctx(thd, table->pos_in_table_list);
+    return check_global_access(thd, FILE_ACL);
+  } // endif table
+
+  return check_global_access(thd, FILE_ACL);
+} // end of NoFileAccess
+
+// True if a DRIVER is given as a path, or the driver manager is told to use a
+// file, or can be by the partition name that replaces %s
+static bool NamesOdbcFile(const char *p)
+{
+  for (; p && *p; p++)
+    if (!strnicmp(p, "FILEDSN", 7) || !strnicmp(p, "SAVEFILE", 8) ||
+        !strncmp(p, "%s", 2))
+      return true;
+    else if (!strnicmp(p, "DRIVER", 6)) {
+      const char *v= p + 6 + strspn(p + 6, " \t");
+
+      if (*v != '=')
+        continue;
+
+      v+= 1 + strspn(v + 1, " \t");
+
+      for (const char *stop= (*v == '{') ? "}" : ";"; *v && *v != *stop; v++)
+        if (*v == '/' || *v == '\\')
+          return true;
+
+    } // endif DRIVER
+
+  return false;
+} // end of NamesOdbcFile
+
+// True if the table makes the server load a library or class that it names
+static bool NamesCode(TABTYPE type, PTOS options, const LEX_CSTRING &cnc)
+{
+  char buf[256];
+
+  if (GetTableOptionNoAlloc(options, "Wrapper", NULL, buf))
+    return true;
+  else if (type == TAB_JDBC)
+    return GetTableOptionNoAlloc(options, "Driver", NULL, buf) != NULL;
+  else if (type != TAB_ODBC)
+    return false;
+
+  return NamesOdbcFile(cnc.str) || NamesOdbcFile(options->oplist);
+} // end of NamesCode
+
+/*
+  FILE is needed to define a table that names code to load. Reading such a
+  table does not need it.
+*/
+static bool CheckNewDefinition(THD *thd, TABTYPE type, PTOS options,
+                               const LEX_CSTRING &cnc, TABLE *table)
+{
+  return NamesCode(type, options, cnc) && NoFileAccess(thd, table);
+} // end of CheckNewDefinition
+
 static bool checkPrivileges(THD *thd, TABTYPE type, PTOS options, 
                             const char *db, TABLE *table, bool quick)
 {
@@ -4796,7 +4867,9 @@ static bool checkPrivileges(THD *thd, TABTYPE type, PTOS options,
 
       } // endfor fn
 
-      if (!any)
+      // Without a file name the data file is in the database directory,
+      // unless MULTIPLE reads the files listed in it
+      if (!any && !options->multiple)
         return false;
     }
 			// Fall through
@@ -5571,7 +5644,14 @@ int ha_connect::delete_or_rename_table(const char *name, const char *to)
     if (!got_error) {
       // Now we can work
       if ((pos= share->option_struct)) {
-        if (check_privileges(thd, pos, db))
+        char lbuf[256], obuf[256];
+        PCSZ fn= GetTableOptionNoAlloc(pos, "Filename", pos->filename, lbuf);
+        PCSZ xfn= GetTableOptionNoAlloc(pos, "Optname", pos->optname, obuf);
+        // MULTIPLE tables without file names must stay droppable
+        bool own= IsFileType(GetRealType(pos)) && !(fn && *fn) &&
+                  !(xfn && *xfn);
+
+        if (!own && check_privileges(thd, pos, db))
           rc= HA_ERR_INTERNAL_ERROR;         // ???
         else
           if (IsFileType(GetRealType(pos)) && !pos->filename)
@@ -6057,6 +6137,12 @@ static int connect_assisted_discovery(handlerton *, THD* thd,
 #endif   // REST_SUPPORT
 		} // endif ttp
 
+    // Discovery can load code before create() checks anything
+    if (CheckNewDefinition(thd, ttp, topt, create_info->connect_string, NULL)) {
+      rc= HA_ERR_INTERNAL_ERROR;
+      goto err;
+    } // endif CheckNewDefinition
+
     switch (ttp) {
       case TAB_CSV:
       case TAB_FMT:
@@ -6069,7 +6155,9 @@ static int connect_assisted_discovery(handlerton *, THD* thd,
 #if defined(BSON_SUPPORT)
       case TAB_BSON:
 #endif   // BSON_SUPPORT
-        if (checkPrivileges(thd, ttp, topt, db)) {
+        // A REST file is under the database of the table, not under DBNAME
+        if (checkPrivileges(thd, ttp, topt,
+                            ttp == TAB_REST ? table_s->db.str : db)) {
           snprintf(g->Message, sizeof(g->Message), "This operation requires the FILE privilege");
           rc= HA_ERR_INTERNAL_ERROR;
           goto err;
@@ -6445,7 +6533,9 @@ static int connect_assisted_discovery(handlerton *, THD* thd,
 #endif   // LIBXML2_SUPPORT  ||         DOMDOC_SUPPORT
 #if defined(REST_SUPPORT)
          case TAB_REST:
-           qrp= RESTColumns(g, topt, tab, (char *)db, fnc == FNC_COL);
+           qrp= RESTColumns(g, topt, strrchr(table_s->path.str, slash) + 1,
+                            tab, (char *)table_s->db.str,
+                            fnc == FNC_COL);
            break;
 #endif   // REST_SUPPORT
         case TAB_OEM:
@@ -6831,8 +6921,20 @@ int ha_connect::create(const char *name, TABLE *table_arg,
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
   } // endif ttp
 
-  if (check_privileges(thd, options, GetDBfromName(name)))
+  if (check_privileges(thd, options, GetDBfromName(name)) ||
+      CheckNewDefinition(thd, type, options, table_arg->s->connect_string, table))
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+
+#if defined(WITH_PARTITION_STORAGE_ENGINE)
+  // The partitions are not passed the CONNECTION of the table
+  if (part_info) {
+    const LEX_CSTRING &tcnc= thd->lex->create_info.connect_string;
+
+    if (CheckNewDefinition(thd, type, options, tcnc, table))
+      DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+
+    } // endif part_info
+#endif   // WITH_PARTITION_STORAGE_ENGINE
 
   inward= IsFileType(type) && !options->filename &&
 		     ((type != TAB_JSON && type != TAB_BSON) || !cnc.length);
@@ -7533,7 +7635,9 @@ ha_connect::check_if_supported_inplace_alter(TABLE *altered_table,
   newopt= altered_table->s->option_struct;
   oldopt= table->s->option_struct;
 
-  if (check_privileges(thd, newopt, table->s->db.str))
+  if (check_privileges(thd, newopt, table->s->db.str) ||
+      CheckNewDefinition(thd, GetRealType(newopt), newopt,
+                         altered_table->s->connect_string, table))
     DBUG_RETURN(HA_ALTER_ERROR);
 
   // If this is the start of a new query, cleanup the previous one
