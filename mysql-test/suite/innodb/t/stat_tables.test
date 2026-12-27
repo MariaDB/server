@@ -133,3 +133,27 @@ DROP TABLE test_1.t1;
 DROP DATABASE test_1;
 SET GLOBAL innodb_stats_persistent=@old_stats;
 SET GLOBAL innodb_flush_log_at_trx_commit=@flush_log_at_commit;
+
+--echo #
+--echo # MDEV-43856 Failed CREATE OR REPLACE loses InnoDB statistics
+--echo #
+SET @old_stats=@@global.innodb_stats_persistent;
+SET GLOBAL innodb_stats_persistent=1;
+CREATE TABLE t (a INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1),(2);
+ANALYZE TABLE t;
+--replace_column 3 #
+SELECT * FROM mysql.innodb_table_stats WHERE table_name='t';
+--error ER_DUP_ENTRY
+CREATE OR REPLACE TABLE t (b INT PRIMARY KEY) ENGINE=InnoDB
+SELECT 1 b UNION ALL SELECT 1;
+--replace_column 3 #
+SELECT * FROM mysql.innodb_table_stats WHERE table_name='t';
+CREATE OR REPLACE TABLE t (c INT) ENGINE=InnoDB;
+--replace_column 3 #
+SELECT * FROM mysql.innodb_table_stats WHERE table_name='t';
+SELECT table_name FROM mysql.innodb_table_stats WHERE table_name LIKE '#sql%';
+DROP TABLE t;
+SET GLOBAL innodb_stats_persistent=@old_stats;
+
+--echo # End of 13.2 tests
