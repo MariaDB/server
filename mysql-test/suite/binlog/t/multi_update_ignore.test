@@ -1,0 +1,21 @@
+--source include/have_log_bin.inc
+--source include/have_innodb.inc
+SET @saved_format=@@session.binlog_format;
+SET SESSION binlog_format=STATEMENT;
+CREATE TABLE t1 (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+CREATE TABLE t2 (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,10),(2,20);
+INSERT INTO t2 VALUES (1,30),(2,40);
+UPDATE IGNORE t1 JOIN t2 USING(id) SET t1.v=t1.v+1,t2.v=t2.v+1;
+SHOW WARNINGS;
+UPDATE t1 JOIN t2 USING(id) SET t1.v=t1.v+1,t2.v=t2.v+1;
+SHOW WARNINGS;
+UPDATE IGNORE t1 SET v=v+1;
+SHOW WARNINGS;
+SET SESSION binlog_format=MIXED;
+UPDATE IGNORE t1 JOIN t2 USING(id) SET t1.v=t1.v+1,t2.v=t2.v+1;
+SHOW WARNINGS;
+SELECT * FROM t1 ORDER BY id;
+SELECT * FROM t2 ORDER BY id;
+DROP TABLE t1,t2;
+SET SESSION binlog_format=@saved_format;

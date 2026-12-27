@@ -3228,11 +3228,8 @@ bool Sql_cmd_update::prepare_inner(THD *thd)
       multitable = true;
   }
 
-  if (!multitable)
-  {
-    if (lex->ignore)
-      lex->set_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_UPDATE_IGNORE);
-  }
+  if (lex->ignore)
+    lex->set_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_UPDATE_IGNORE);
 
   if (!(result= new (thd->mem_root) multi_update(thd, table_list,
                                                  &select_lex->leaf_tables,
