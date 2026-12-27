@@ -1,0 +1,30 @@
+--source include/have_file_key_management.inc
+
+--echo #
+--echo # MDEV-43165 Aria: DROP TABLE fails with "Got error 22" for an
+--echo # encrypted table with a damaged crypt header
+--echo #
+
+call mtr.add_suppression("Unsupported crypt scheme type: 2 iv_length: 20");
+
+CREATE TABLE t1 (a INT) ENGINE=Aria;
+
+# The crypt block (type, iv_length, space, iv) is the last 22 bytes of
+# the .MAI header. Change the type from 1 to 2.
+--let MYSQLD_DATADIR= `SELECT @@datadir`
+--perl
+my $file= "$ENV{MYSQLD_DATADIR}/test/t1.MAI";
+open(my $fh, '+<:raw', $file) or die "open $file: $!";
+read($fh, my $head, 8) == 8 or die "read $file: $!";
+my $pos= unpack('n', substr($head, 6, 2)) - 22;
+seek($fh, $pos, 0) and read($fh, my $type, 1) == 1 or die "read $file: $!";
+ord($type) == 1 or die "crypt type is " . ord($type) . ", expected 1";
+seek($fh, $pos, 0) and print $fh chr(2) or die "write $file: $!";
+close($fh) or die "close $file: $!";
+EOF
+
+DROP TABLE t1;
+# No t1 files are left, not even t1.frm
+--list_files $MYSQLD_DATADIR/test t1.*
+
+--echo # End of 10.11 tests

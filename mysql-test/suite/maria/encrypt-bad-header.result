@@ -1,0 +1,11 @@
+#
+# MDEV-43165 Aria: DROP TABLE fails with "Got error 22" for an
+# encrypted table with a damaged crypt header
+#
+call mtr.add_suppression("Unsupported crypt scheme type: 2 iv_length: 20");
+CREATE TABLE t1 (a INT) ENGINE=Aria;
+DROP TABLE t1;
+Warnings:
+Warning	138	Unsupported crypt scheme type: 2 iv_length: 20
+Warning	1112	Table 't1' uses an extension that doesn't exist in this MariaDB version
+# End of 10.11 tests
