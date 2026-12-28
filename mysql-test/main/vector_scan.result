@@ -1,0 +1,44 @@
+#
+# rows that were inserted after the read view was opened are skipped
+#
+create table t1 (id int primary key, v vector(2) not null, vector index (v)) engine=innodb;
+insert t1 select seq, vec_fromtext(concat('[', seq, ',0]')) from seq_1_to_100;
+start transaction with consistent snapshot;
+connect con1,localhost,root;
+insert t1 values (1000, vec_fromtext('[1.5,0]'));
+select id from t1 order by vec_distance_euclidean(v, vec_fromtext('[1,0]')) limit 5;
+id
+1
+1000
+2
+3
+4
+connection default;
+select id from t1 order by vec_distance_euclidean(v, vec_fromtext('[1,0]')) limit 5;
+id
+1
+2
+3
+4
+5
+commit;
+#
+# MDEV-43305 SELECT ... FOR UPDATE SKIP LOCKED via a VECTOR INDEX stops at the first locked candidate and omits unlocked neighbors
+#
+connection con1;
+begin;
+select id from t1 where id = 1 for update;
+id
+1
+connection default;
+begin;
+select id from t1 order by vec_distance_euclidean(v, vec_fromtext('[1,0]')) limit 5 for update skip locked;
+id
+1000
+2
+3
+4
+5
+commit;
+disconnect con1;
+drop table t1;
