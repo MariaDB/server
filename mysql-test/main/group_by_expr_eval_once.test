@@ -1,4 +1,5 @@
 --echo # MDEV-44582 reuse a hidden grouping expression for a new group
+--disable_ps2_protocol
 --disable_query_log
 
 CREATE TABLE t1(p VARBINARY(8), iv BINARY(16), c VARBINARY(16));
@@ -28,3 +29,4 @@ SELECT @calls;
 DROP TABLE t1;
 
 --enable_query_log
+--enable_ps2_protocol
