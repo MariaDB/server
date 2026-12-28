@@ -7471,7 +7471,7 @@ struct my_option my_long_options[]=
 #endif
   {"path", 0, "Comma-separated list of schema names that defines the search "
    "order for stored routines", &opt_path, &opt_path, 0,
-   GET_STR, REQUIRED_ARG, (longlong)(intptr)"CURRENT_SCHEMA", 0, 0, 0, 0, 0 },
+   GET_STR, REQUIRED_ARG, (longlong)(intptr)"CURRENT_SCHEMA,sys", 0, 0, 0, 0, 0 },
 };
 
 static int show_queries(THD *thd, SHOW_VAR *var, void *,

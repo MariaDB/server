@@ -136,7 +136,7 @@ bool Sql_path::resolve(THD *thd, sp_head *caller, sp_name *name,
     Lex_ident_db schema;
     if (is_cur_schema(i))
     {
-      // If PATH contains only CURRENT_SCHEMA (default), skip PATH resolution
+      // If PATH contains only CURRENT_SCHEMA, skip PATH resolution
       // to avoid extra table operations that affect performance
       if (m_count== 1 && !name->m_explicit_name)
       {
@@ -240,8 +240,15 @@ void Sql_path::free()
 bool Sql_path::init()
 {
   free();
-  char *buf= my_strndup(key_memory_Sys_var_charptr_value, "", 1, MYF(MY_WME));
+  static constexpr char default_schemas[]= "\0sys";
+  char *buf= static_cast<char *>(my_memdup(key_memory_Sys_var_charptr_value,
+                                           default_schemas,
+                                           sizeof(default_schemas),
+                                           MYF(MY_WME)));
+  if (!buf)
+    return true;
   m_schemas[m_count++]= {buf, 0};
+  m_schemas[m_count++]= {buf + 1, 3};
   return false;
 }
 

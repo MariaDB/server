@@ -1,0 +1,18 @@
+--echo # MDEV-43993 include sys in the default routine path
+SELECT @@global.path, @@session.path;
+SET PATH 'CURRENT_SCHEMA';
+--error ER_SP_DOES_NOT_EXIST
+SELECT version_major();
+SET SESSION path= DEFAULT;
+CREATE VIEW v1 AS SELECT version_major() AS ver;
+SELECT ver = sys.version_major() AS same_version FROM v1;
+DROP VIEW v1;
+SELECT version_major() = sys.version_major() AS same_version;
+CREATE FUNCTION version_major() RETURNS INT DETERMINISTIC RETURN 123;
+SELECT version_major() AS current_schema_first;
+DROP FUNCTION version_major;
+SET GLOBAL path= 'CURRENT_SCHEMA';
+SET GLOBAL path= DEFAULT;
+SET SESSION path= DEFAULT;
+SELECT @@global.path, @@session.path;
+SELECT version_major() = sys.version_major() AS same_version;
