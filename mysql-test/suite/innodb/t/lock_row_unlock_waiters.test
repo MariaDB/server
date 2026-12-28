@@ -1,0 +1,177 @@
+--source include/have_innodb.inc
+--source include/count_sessions.inc
+
+--echo #
+--echo # MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+--echo # the page once for every waiting lock on the page, and a few hundred
+--echo # lock waits on one page stop all updates of that page
+--echo #
+--echo # A READ COMMITTED scan unlocks a row that does not match while other
+--echo # transactions are waiting for the row, or an insert of the row is
+--echo # rolled back. The scan stops in GET_LOCK() while it holds a lock on
+--echo # row 1.
+--echo #
+
+SET @save_detect= @@GLOBAL.innodb_deadlock_detect;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO t VALUES (1,0),(2,0),(3,0),(4,0);
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO u VALUES (1,0),(2,0);
+connect (a,localhost,root,,);
+SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;
+connect (b,localhost,root,,);
+connect (w1,localhost,root,,);
+connect (w2,localhost,root,,);
+connection default;
+let $scan= SELECT id FROM t WHERE id < 3 AND GET_LOCK('scan', 600) = 0
+LOCK IN SHARE MODE;
+let $scan_stopped= SELECT COUNT(*) = 1 FROM information_schema.PROCESSLIST
+  WHERE state = 'User lock';
+let $waits= SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+
+--echo #
+--echo # No other lock: the waiting lock is granted by the unlock.
+--echo #
+SELECT GET_LOCK('scan', 0);
+connection a;
+BEGIN;
+send_eval $scan;
+connection default;
+let $wait_condition= $scan_stopped;
+--source include/wait_condition.inc
+connection w1;
+send UPDATE t SET v= v + 1 WHERE id = 1;
+connection default;
+let $wait_condition= SELECT ($waits) = 1;
+--source include/wait_condition.inc
+SELECT RELEASE_LOCK('scan');
+connection w1;
+reap;
+connection a;
+reap;
+COMMIT;
+DO RELEASE_ALL_LOCKS();
+
+--echo #
+--echo # b holds a lock too, and is not waiting: w1 is granted when b commits.
+--echo #
+connection default;
+SELECT GET_LOCK('scan', 0);
+connection a;
+BEGIN;
+send_eval $scan;
+connection default;
+let $wait_condition= $scan_stopped;
+--source include/wait_condition.inc
+connection b;
+BEGIN;
+SELECT id FROM t WHERE id = 1 LOCK IN SHARE MODE;
+connection w1;
+send UPDATE t SET v= v + 1 WHERE id = 1;
+connection default;
+let $wait_condition= SELECT ($waits) = 1;
+--source include/wait_condition.inc
+SELECT RELEASE_LOCK('scan');
+connection a;
+reap;
+COMMIT;
+DO RELEASE_ALL_LOCKS();
+SHOW GLOBAL STATUS LIKE 'Innodb_row_lock_current_waits';
+connection b;
+COMMIT;
+connection w1;
+reap;
+
+--echo #
+--echo # w1 and w2 wait for a, and then for b, which waits for w1. The
+--echo # deadlock is found, but not while innodb_deadlock_detect=OFF.
+--echo #
+let $detect= 1;
+while ($detect >= 0)
+{
+  connection default;
+  eval SET GLOBAL innodb_deadlock_detect= $detect;
+  let $d0= query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_deadlocks', Value, 1);
+  SELECT GET_LOCK('scan', 0);
+  connection a;
+  BEGIN;
+  send_eval $scan;
+  connection default;
+  let $wait_condition= $scan_stopped;
+  --source include/wait_condition.inc
+  connection b;
+  BEGIN;
+  SELECT id FROM t WHERE id = 1 LOCK IN SHARE MODE;
+  connection w1;
+  BEGIN;
+  UPDATE u SET v= v + 1;
+  send UPDATE t SET v= v + 1 WHERE id = 1;
+  connection default;
+  let $wait_condition= SELECT ($waits) = 1;
+  --source include/wait_condition.inc
+  connection w2;
+  send UPDATE t SET v= v + 1 WHERE id = 1;
+  connection default;
+  let $wait_condition= SELECT ($waits) = 2;
+  --source include/wait_condition.inc
+  connection b;
+  send UPDATE u SET v= v + 1 WHERE id = 1;
+  connection default;
+  let $wait_condition= SELECT ($waits) = 3;
+  --source include/wait_condition.inc
+  SELECT RELEASE_LOCK('scan');
+  connection a;
+  reap;
+  COMMIT;
+  DO RELEASE_ALL_LOCKS();
+  if (!$detect)
+  {
+    UPDATE t SET v= v + 1 WHERE id = 4;
+    let $d1= query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_deadlocks', Value, 1);
+    let $deadlocks= `SELECT $d1 - $d0`;
+    --echo deadlocks while OFF: $deadlocks
+    SET GLOBAL innodb_deadlock_detect= ON;
+  }
+  UPDATE t SET v= v + 1 WHERE id = 4;
+  connection b;
+  --error ER_LOCK_DEADLOCK
+  reap;
+  connection w1;
+  reap;
+  COMMIT;
+  connection w2;
+  reap;
+  dec $detect;
+}
+
+--echo #
+--echo # An insert is rolled back while w1 and w2 are waiting for the row.
+--echo #
+connection b;
+BEGIN;
+INSERT INTO t VALUES (10,0);
+connection w1;
+send UPDATE t SET v= v + 1 WHERE id = 10;
+connection w2;
+send SELECT * FROM t WHERE id = 10 LOCK IN SHARE MODE;
+connection default;
+let $wait_condition= SELECT ($waits) = 2;
+--source include/wait_condition.inc
+connection b;
+ROLLBACK;
+connection w1;
+reap;
+connection w2;
+reap;
+
+connection default;
+SELECT * FROM t;
+SELECT * FROM u;
+disconnect a;
+disconnect b;
+disconnect w1;
+disconnect w2;
+DROP TABLE t, u;
+SET GLOBAL innodb_deadlock_detect= @save_detect;
+--source include/wait_until_count_sessions.inc

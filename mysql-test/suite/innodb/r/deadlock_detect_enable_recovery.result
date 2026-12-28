@@ -1,0 +1,48 @@
+#
+# MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+# the page once for every waiting lock on the page, and a few hundred
+# lock waits on one page stop all updates of that page
+#
+# Locking reads are possible with innodb_force_recovery=5. A deadlock
+# that was formed while innodb_deadlock_detect=OFF must be found by the
+# release of a lock on another record of the page after the value has
+# been set to ON.
+#
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO t VALUES (1,0),(2,0),(3,0),(4,0);
+# restart: --innodb-force-recovery=5
+SET GLOBAL innodb_deadlock_detect= OFF;
+connect  a,localhost,root,,;
+BEGIN;
+SELECT * FROM t WHERE id = 1 FOR UPDATE;
+id	v
+1	0
+connect  b,localhost,root,,;
+BEGIN;
+SELECT * FROM t WHERE id = 3 FOR UPDATE;
+id	v
+3	0
+SELECT * FROM t WHERE id = 2 FOR UPDATE;
+id	v
+2	0
+connection a;
+SELECT * FROM t WHERE id = 2 FOR UPDATE;
+connection default;
+connection b;
+SELECT * FROM t WHERE id = 1 FOR UPDATE;
+connection default;
+SET GLOBAL innodb_deadlock_detect= ON;
+SELECT * FROM t WHERE id = 4 FOR UPDATE;
+id	v
+4	0
+connection a;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+connection b;
+id	v
+1	0
+COMMIT;
+connection default;
+disconnect a;
+disconnect b;
+# restart
+DROP TABLE t;

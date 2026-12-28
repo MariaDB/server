@@ -470,7 +470,7 @@ lock_rec_set_nth_bit(
 @param[in,out] lock record lock
 @param[in] i index of the bit that will be reset
 @return previous value of the bit */
-inline byte lock_rec_reset_nth_bit(lock_t* lock, ulint i)
+inline bool lock_rec_reset_nth_bit(lock_t* lock, ulint i)
 {
 	ut_ad(!lock->is_table());
 #ifdef SUX_LOCK_GENERIC
@@ -483,10 +483,11 @@ inline byte lock_rec_reset_nth_bit(lock_t* lock, ulint i)
 #endif
 	ut_ad(i < lock->un_member.rec_lock.n_bits);
 
-	byte*	b = reinterpret_cast<byte*>(&lock[1]) + (i >> 3);
-	byte	mask = byte(1U << (i & 7));
-	byte	bit = *b & mask;
-	*b &= byte(~mask);
+	size_t*		b = reinterpret_cast<size_t*>(&lock[1])
+		+ i / lock_rec_t::WORD_BITS;
+	const size_t	mask = size_t{1} << (i % lock_rec_t::WORD_BITS);
+	const bool	bit = *b & mask;
+	*b &= ~mask;
 
 	if (bit != 0) {
 		ut_d(auto n=)

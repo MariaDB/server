@@ -66,16 +66,28 @@ struct lock_table_t {
 struct lock_rec_t {
 	/** page identifier */
 	page_id_t	page_id;
-	ib_uint32_t	n_bits;		/*!< number of bits in the lock
+	uint16_t	n_bits;		/*!< number of bits in the lock
 					bitmap; NOTE: the lock bitmap is
+					an array of size_t that is
 					placed immediately after the
 					lock struct */
+	/** Whether lock_rec_dequeue_from_page() must check this waiting
+	lock when any lock on the page is released, because
+	trx->lock.wait_trx may be out of date or a deadlock check may be
+	needed. Protected by lock_sys.latch and the hash table latch. */
+	bool		recheck;
+
+	/** Number of bits in each element of the lock bitmap */
+	static constexpr size_t WORD_BITS = 8 * sizeof(size_t);
 
 	/** Print the record lock into the given output stream
 	@param[in,out]	out	the output stream
 	@return the given output stream. */
 	std::ostream& print(std::ostream& out) const;
 };
+
+static_assert(offsetof(lock_rec_t, recheck) < sizeof(page_id_t) + 4,
+	      "recheck must not increase the size of lock_t on any platform");
 
 /** Print the record lock into the given output stream
 @param[in,out]	out	the output stream

@@ -1,0 +1,98 @@
+#
+# MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+# the page once for every waiting lock on the page, and a few hundred
+# lock waits on one page stop all updates of that page
+#
+# Resizing the lock hash table with the buffer pool changes the order
+# of the granted locks. A deadlock must be found both through a, which
+# was the first transaction that w was waiting for, and through b,
+# which is the first one after the resize.
+#
+SET @save_size= @@GLOBAL.innodb_buffer_pool_size;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO t VALUES (1,0),(2,0);
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO u VALUES (1,0),(2,0);
+connect  a,localhost,root,,;
+BEGIN;
+SELECT * FROM t WHERE id = 1 LOCK IN SHARE MODE;
+id	v
+1	0
+connect  b,localhost,root,,;
+BEGIN;
+SELECT * FROM t WHERE id = 1 LOCK IN SHARE MODE;
+id	v
+1	0
+connect  w,localhost,root,,;
+BEGIN;
+UPDATE u SET v= v + 1;
+UPDATE t SET v= v + 1 WHERE id = 1;
+connection default;
+# b waits for w.
+connection b;
+UPDATE u SET v= v + 1 WHERE id = 1;
+connection default;
+SET GLOBAL innodb_buffer_pool_size= @save_size * 4;
+# The release of the lock on another record finds the deadlock of b
+# and w.
+UPDATE t SET v= v + 1 WHERE id = 2;
+connection b;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+connection a;
+COMMIT;
+connection w;
+COMMIT;
+connection default;
+SELECT * FROM t;
+id	v
+1	1
+2	1
+SELECT * FROM u;
+id	v
+1	1
+2	1
+disconnect a;
+disconnect b;
+disconnect w;
+DROP TABLE t, u;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO t VALUES (1,0),(2,0);
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO u VALUES (1,0),(2,0);
+connect  a,localhost,root,,;
+BEGIN;
+SELECT * FROM t WHERE id = 1 LOCK IN SHARE MODE;
+id	v
+1	0
+connect  b,localhost,root,,;
+BEGIN;
+SELECT * FROM t WHERE id = 1 LOCK IN SHARE MODE;
+id	v
+1	0
+connect  w,localhost,root,,;
+BEGIN;
+UPDATE u SET v= v + 1;
+UPDATE t SET v= v + 1 WHERE id = 1;
+connection default;
+SET GLOBAL innodb_buffer_pool_size= @save_size;
+# The lock request of a finds the deadlock of a and w.
+connection a;
+UPDATE u SET v= v + 1 WHERE id = 1;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+connection b;
+COMMIT;
+connection w;
+COMMIT;
+connection default;
+SELECT * FROM t;
+id	v
+1	1
+2	0
+SELECT * FROM u;
+id	v
+1	1
+2	1
+disconnect a;
+disconnect b;
+disconnect w;
+DROP TABLE t, u;

@@ -1,0 +1,38 @@
+#
+# MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+# the page once for every waiting lock on the page, and a few hundred
+# lock waits on one page stop all updates of that page
+#
+# When an insert has to wait for a lock on the supremum, the conflict
+# check of the new request can differ from the later ones in parallel
+# replication. The next release of a lock on another record of the page
+# must therefore check the waiting insert once.
+# Innodb_lock_rec_grant_checks (debug builds only) counts the waiting
+# locks that were checked.
+#
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO t VALUES (1,0),(2,0),(3,0);
+connect  h,localhost,root,,;
+BEGIN;
+SELECT id FROM t WHERE id > 3 FOR UPDATE;
+id
+connect  w,localhost,root,,;
+INSERT INTO t VALUES (4,0);
+connection default;
+UPDATE t SET v= v + 1 WHERE id = 1;
+release 1, waiting locks checked: 1
+UPDATE t SET v= v + 1 WHERE id = 1;
+release 2, waiting locks checked: 0
+connection h;
+COMMIT;
+connection w;
+connection default;
+SELECT * FROM t;
+id	v
+1	2
+2	0
+3	0
+4	0
+disconnect h;
+disconnect w;
+DROP TABLE t;

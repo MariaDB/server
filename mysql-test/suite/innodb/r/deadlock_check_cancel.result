@@ -1,0 +1,75 @@
+#
+# MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+# the page once for every waiting lock on the page, and a few hundred
+# lock waits on one page stop all updates of that page
+#
+# XA PREPARE of a releases a lock and makes w wait for b, which closes
+# a cycle. Cancelling the wait of c, which is also waiting for b, must
+# not prevent the deadlock from being reported.
+#
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO t VALUES (1,0),(2,0),(3,0);
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO u VALUES (1,0),(2,0);
+CREATE TABLE v (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO v VALUES (1,0),(2,0);
+connect  a,localhost,root,,;
+XA START 'a';
+UPDATE v SET v= v + 1 WHERE id = 2;
+SELECT id FROM t WHERE id = 1 LOCK IN SHARE MODE;
+id
+1
+connect  b,localhost,root,,;
+BEGIN;
+SELECT id FROM t WHERE id = 1 LOCK IN SHARE MODE;
+id
+1
+SELECT id FROM v WHERE id = 1 FOR UPDATE;
+id
+1
+# w waits for a, c waits for b, and b waits for w.
+connect  w,localhost,root,,;
+BEGIN;
+UPDATE u SET v= v + 1;
+UPDATE t SET v= v + 1 WHERE id = 1;
+connect  c,localhost,root,,;
+UPDATE v SET v= v + 1 WHERE id = 1;
+connection default;
+connection b;
+UPDATE u SET v= v + 1 WHERE id = 1;
+connection default;
+connection a;
+XA END 'a';
+XA PREPARE 'a';
+connection default;
+KILL QUERY C_ID;
+connection c;
+ERROR 70100: Query execution was interrupted
+connection default;
+# Release a lock on another record of the page.
+UPDATE t SET v= v + 1 WHERE id = 3;
+connection b;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+connection w;
+COMMIT;
+connection a;
+XA COMMIT 'a';
+connection default;
+SELECT * FROM t;
+id	v
+1	1
+2	0
+3	1
+SELECT * FROM u;
+id	v
+1	1
+2	1
+SELECT * FROM v;
+id	v
+1	0
+2	1
+disconnect a;
+disconnect b;
+disconnect c;
+disconnect w;
+DROP TABLE t, u, v;

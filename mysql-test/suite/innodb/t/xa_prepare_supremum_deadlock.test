@@ -1,0 +1,85 @@
+--source include/have_innodb.inc
+--source include/count_sessions.inc
+
+--echo #
+--echo # MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+--echo # the page once for every waiting lock on the page, and a few hundred
+--echo # lock waits on one page stop all updates of that page
+--echo #
+--echo # XA PREPARE releases the supremum lock of a transaction. The waiting
+--echo # insert behind it now waits for another transaction, which waits for
+--echo # the insert. The next transaction that releases its locks finds the
+--echo # deadlock, and the transaction that did not modify anything is rolled
+--echo # back.
+--echo #
+
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0);
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO u VALUES (1,0),(2,0),(3,0);
+
+let $d0= query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_deadlocks', Value, 1);
+
+--echo # a locks row 8 and the supremum. XA PREPARE releases the supremum
+--echo # lock only if the transaction modified something.
+connect (a,localhost,root,,);
+XA START 'a';
+UPDATE t SET v= v + 1 WHERE id= 7;
+SELECT id FROM t WHERE id >= 8 FOR UPDATE;
+
+--echo # b locks the supremum after a.
+connect (b,localhost,root,,);
+BEGIN;
+SELECT id FROM t WHERE id > 8 FOR UPDATE;
+
+--echo # w locks a row of u, and its insert waits for a.
+connect (w,localhost,root,,);
+BEGIN;
+UPDATE u SET v= v + 1 WHERE id= 1;
+send INSERT INTO t VALUES (9,0);
+
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 1 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+
+--echo # b waits for w.
+connection b;
+send UPDATE u SET v= v + 1 WHERE id= 1;
+
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 2 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+
+--echo # XA PREPARE makes the insert of w wait for b. No lock on t is released
+--echo # until the deadlock has been found.
+connection a;
+XA END 'a';
+XA PREPARE 'a';
+connection default;
+UPDATE u SET v= v + 1 WHERE id= 3;
+
+connection b;
+--error ER_LOCK_DEADLOCK
+reap;
+connection a;
+XA COMMIT 'a';
+connection w;
+reap;
+COMMIT;
+
+connection default;
+let $d1= query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_deadlocks', Value, 1);
+let $deadlocks= `SELECT $d1 - $d0`;
+--echo deadlocks: $deadlocks
+
+SELECT * FROM t;
+SELECT * FROM u;
+
+disconnect a;
+disconnect b;
+disconnect w;
+
+DROP TABLE t, u;
+--source include/wait_until_count_sessions.inc

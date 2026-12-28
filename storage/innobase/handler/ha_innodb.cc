@@ -232,6 +232,22 @@ static my_bool innodb_read_only_compressed;
 /** A dummy variable */
 static uint innodb_max_purge_lag_wait;
 
+/** Update innodb_deadlock_detect. */
+static void innodb_deadlock_detect_update(THD *thd, st_mysql_sys_var *, void *,
+                                          const void *save)
+{
+  const my_bool detect= *static_cast<const my_bool*>(save);
+  if (!detect || innodb_deadlock_detect)
+  {
+    innodb_deadlock_detect= detect;
+    return;
+  }
+  mysql_mutex_unlock(&LOCK_global_system_variables);
+  DEBUG_SYNC(thd, "innodb_deadlock_detect_enable");
+  lock_sys.enable_deadlock_detect();
+  mysql_mutex_lock(&LOCK_global_system_variables);
+}
+
 /** Wait for trx_sys.history_size() to be below a limit. */
 static void innodb_max_purge_lag_wait_update(THD *thd, st_mysql_sys_var *,
                                              void *, const void *limit)
@@ -999,6 +1015,9 @@ static SHOW_VAR innodb_status_variables[]= {
   {"dblwr_pages_written", &export_vars.innodb_dblwr_pages_written,SHOW_SIZE_T},
   {"dblwr_writes", &export_vars.innodb_dblwr_writes, SHOW_SIZE_T},
   {"deadlocks", &lock_sys.deadlocks, SHOW_SIZE_T},
+#ifdef UNIV_DEBUG
+  {"lock_rec_grant_checks", &lock_sys.rec_grant_checks, SHOW_SIZE_T},
+#endif /* UNIV_DEBUG */
   {"history_list_length", &export_vars.innodb_history_list_length,SHOW_SIZE_T},
   {"ibuf_discarded_delete_marks", &ibuf.n_discarded_ops[IBUF_OP_DELETE_MARK],
    SHOW_SIZE_T},
@@ -19760,7 +19779,7 @@ static MYSQL_SYSVAR_BOOL(deadlock_detect, innodb_deadlock_detect,
   "Enable/disable InnoDB deadlock detector (default ON)."
   " if set to OFF, deadlock detection is skipped,"
   " and we rely on innodb_lock_wait_timeout in case of deadlock.",
-  NULL, NULL, TRUE);
+  NULL, innodb_deadlock_detect_update, TRUE);
 
 static MYSQL_SYSVAR_ENUM(deadlock_report, innodb_deadlock_report,
   PLUGIN_VAR_RQCMDARG,

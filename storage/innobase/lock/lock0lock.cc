@@ -132,6 +132,9 @@ void lock_sys_t::hash_table::resize(ulint n)
                                   new_n_cells) + new_array;
         lock_t *next= lock->hash;
         lock->hash= nullptr;
+        /* The order of the granted locks may change below. The first lock
+        that a waiting lock conflicts with may be another one after that. */
+        lock->un_member.rec_lock.recheck= lock->is_waiting();
         if (!c->node)
           c->node= lock;
         else if (!lock->is_waiting())
@@ -291,7 +294,8 @@ namespace Deadlock
 {
   /** Whether to_check may be nonempty */
   static Atomic_relaxed<bool> to_be_checked;
-  /** Transactions to check for deadlock. Protected by lock_sys.wait_mutex. */
+  /** Transactions to check for deadlock. All of them are waiting for a lock.
+  Protected by lock_sys.wait_mutex. */
   static std::set<trx_t*> to_check;
 
   MY_ATTRIBUTE((nonnull, warn_unused_result))
@@ -482,6 +486,23 @@ void lock_sys_t::resize(ulint n_cells)
   rec_hash.resize(n_cells);
   prdt_hash.resize(n_cells);
   prdt_page_hash.resize(n_cells);
+}
+
+/** Set innodb_deadlock_detect=ON, and let the next release of any lock on
+the page of a waiting record lock check that lock, also if the released lock
+is on other records. This finds the deadlocks that were formed while it was
+OFF. */
+void lock_sys_t::enable_deadlock_detect()
+{
+  LockMutexGuard g{SRW_LOCK_CALL};
+  /* While we are holding exclusive latch, no transaction can start
+  or stop waiting for a lock, and no lock can be released. */
+  innodb_deadlock_detect= TRUE;
+  trx_sys.trx_list.for_each([](trx_t &trx) {
+    if (lock_t *lock= trx.lock.wait_lock)
+      if (!lock->is_table())
+        lock->un_member.rec_lock.recheck= true;
+  });
 }
 
 /** Closes the lock system at database shutdown. */
@@ -900,27 +921,64 @@ lock_has_to_wait(
 		lock_rec_get_nth_bit(lock1, PAGE_HEAP_NO_SUPREMUM));
 }
 
+/** @return whether a waiting transaction is a Galera high priority
+transaction. The locks that it has to wait for depend on the state of the
+other transactions, and can change while the lock queue does not. */
+static inline bool lock_wait_is_wsrep_BF(const trx_t &trx)
+{
+  return IF_WSREP(trx.is_wsrep() && wsrep_thd_is_BF(trx.mysql_thd, false),
+                  false);
+}
+
 /*============== RECORD LOCK BASIC FUNCTIONS ============================*/
+
+/** @return the size of the bitmap of a record lock in bytes, rounded up
+to entire words */
+static inline size_t lock_rec_get_bitmap_size(const lock_t *lock)
+{
+  return ut_calc_align<size_t>(lock_rec_get_n_bits(lock),
+                               lock_rec_t::WORD_BITS) / 8;
+}
 
 /**********************************************************************//**
 Looks for a set bit in a record lock bitmap. Returns ULINT_UNDEFINED,
 if none found.
 @return bit index == heap number of the record, or ULINT_UNDEFINED if
 none found */
-ulint
+size_t
 lock_rec_find_set_bit(
 /*==================*/
 	const lock_t*	lock)	/*!< in: record lock with at least one bit set */
 {
-	for (ulint i = 0; i < lock_rec_get_n_bits(lock); ++i) {
+	const size_t*	b = reinterpret_cast<const size_t*>(&lock[1]);
+	const size_t	n_bits = lock_rec_get_n_bits(lock);
 
-		if (lock_rec_get_nth_bit(lock, i)) {
-
-			return(i);
+	/* Test a word at a time. lock_rec_dequeue_from_page() calls this
+	for every waiting lock on the page, and the set bit can be far
+	into the bitmap. */
+	for (size_t i = 0; i < n_bits; i += lock_rec_t::WORD_BITS) {
+		if (const size_t w = *b++) {
+			return(i + my_find_first_bit(w));
 		}
 	}
 
 	return(ULINT_UNDEFINED);
+}
+
+/** Find the only set bit in the bitmap of a record lock.
+@param lock  record lock that covers exactly one record, such as any
+             waiting record lock
+@return heap number of the record */
+static size_t lock_rec_find_only_bit(const lock_t *lock)
+{
+#ifdef UNIV_DEBUG
+  const size_t *b= reinterpret_cast<const size_t*>(&lock[1]);
+  size_t n_set= 0;
+  for (size_t i= 0; i < lock_rec_get_n_bits(lock); i+= lock_rec_t::WORD_BITS)
+    n_set+= my_count_bits(*b++);
+  ut_ad(n_set == 1);
+#endif /* UNIV_DEBUG */
+  return lock_rec_find_set_bit(lock);
 }
 
 /*********************************************************************//**
@@ -940,7 +998,7 @@ lock_rec_bitmap_reset(
 	/* Reset to zero the bitmap which resides immediately after the lock
 	struct */
 
-	n_bytes = lock_rec_get_n_bits(lock) / 8;
+	n_bytes = lock_rec_get_bitmap_size(lock);
 
 	ut_ad((lock_rec_get_n_bits(lock) % 8) == 0);
 
@@ -961,7 +1019,7 @@ lock_rec_copy(
 
 	ut_ad(!lock->is_table());
 
-	size = sizeof(lock_t) + lock_rec_get_n_bits(lock) / 8;
+	size = sizeof(lock_t) + lock_rec_get_bitmap_size(lock);
 
 	return(static_cast<lock_t*>(mem_heap_dup(heap, lock, size)));
 }
@@ -1308,8 +1366,10 @@ static void lock_reset_lock_and_trx_wait(lock_t *lock)
   trx_t *trx= lock->trx;
   ut_ad(lock->is_waiting());
   ut_ad(!trx->lock.wait_lock || trx->lock.wait_lock == lock);
-  if (trx_t *wait_trx= trx->lock.wait_trx)
-    Deadlock::to_check.erase(wait_trx);
+  /* Only a waiting transaction can be part of a deadlock. The
+  transaction that trx was waiting for must stay in the set, because
+  other transactions may be waiting for it. */
+  Deadlock::to_check.erase(trx);
   trx->lock.wait_lock= nullptr;
   trx->lock.wait_trx= nullptr;
   lock->type_mode&= ~LOCK_WAIT;
@@ -1360,12 +1420,25 @@ lock_rec_create_low(
 	ut_ad(trx->state != TRX_STATE_NOT_STARTED);
 	ut_ad(!trx->is_autocommit_non_locking());
 
+	/* A waiting lock without c_lock is an existing lock request that is
+	being moved. Moving the locks can change their order, because granted
+	locks may be moved before waiting locks (lock_move_reorganize_page())
+	or merged into an earlier lock object of the same transaction. The
+	first lock that a waiting lock conflicts with may now belong to
+	another transaction than trx->lock.wait_trx. */
+	bool recheck = (type_mode & LOCK_WAIT)
+		&& (!c_lock || lock_wait_is_wsrep_BF(*trx));
+
 	/* If rec is the supremum record, then we reset the gap and
 	LOCK_REC_NOT_GAP bits, as all locks on the supremum are
 	automatically of the gap type */
 
 	if (UNIV_UNLIKELY(heap_no == PAGE_HEAP_NO_SUPREMUM)) {
 		ut_ad(!(type_mode & LOCK_REC_NOT_GAP));
+		/* c_lock was found with LOCK_GAP set. Without it, a
+		transaction in parallel replication may have to wait for an
+		earlier lock; see lock_rec_has_to_wait(). */
+		recheck = type_mode & LOCK_WAIT;
 		type_mode = type_mode & ~(LOCK_GAP | LOCK_REC_NOT_GAP);
 	}
 
@@ -1404,14 +1477,18 @@ lock_rec_create_low(
 	ut_ad(trx->mutex_is_owner());
 	ut_ad(trx->state != TRX_STATE_NOT_STARTED);
 
-	auto cached_bytes = sizeof *trx->lock.rec_pool - sizeof *lock;
+	const auto cached_bytes = sizeof *trx->lock.rec_pool - sizeof *lock;
+	static_assert(cached_bytes % sizeof(size_t) == 0,
+		      "the bitmap must consist of entire words");
 
 	if (trx->lock.rec_cached >= UT_ARR_SIZE(trx->lock.rec_pool)
 	    || n_bytes > cached_bytes) {
 		n_bytes += LOCK_PAGE_DEFAULT_BITMAP_SIZE;
 		lock = static_cast<lock_t*>(
 			mem_heap_alloc(trx->lock.lock_heap,
-				       sizeof *lock + n_bytes));
+				       sizeof *lock
+				       + ut_calc_align<ulint>(
+					       n_bytes, sizeof(size_t))));
 	} else {
 		lock = &trx->lock.rec_pool[trx->lock.rec_cached++].lock;
 		/* Use all the extra bytes for lock bitmap. */
@@ -1423,9 +1500,10 @@ lock_rec_create_low(
 	lock->type_mode = type_mode;
 	lock->index = index;
 	lock->un_member.rec_lock.page_id = page_id;
+	lock->un_member.rec_lock.recheck = recheck;
 
 	if (UNIV_LIKELY(!(type_mode & (LOCK_PREDICATE | LOCK_PRDT_PAGE)))) {
-		lock->un_member.rec_lock.n_bits = uint32_t(n_bytes * 8);
+		lock->un_member.rec_lock.n_bits = uint16_t(n_bytes * 8);
 	} else {
 		/* Predicate lock always on INFIMUM (0) */
 		lock->un_member.rec_lock.n_bits = 8;
@@ -1888,29 +1966,32 @@ lock_rec_lock(
 
 /*********************************************************************//**
 Checks if a waiting record lock request still has to wait in a queue.
+@param cell       lock_sys.rec_hash or lock_sys.prdt_hash cell of the lock
+@param wait_lock  waiting record lock
+@param heap_no    the only bit that is set in wait_lock
 @return lock that is causing the wait */
 static
 const lock_t*
-lock_rec_has_to_wait_in_queue(const hash_cell_t &cell, const lock_t *wait_lock)
+lock_rec_has_to_wait_in_queue(const hash_cell_t &cell, const lock_t *wait_lock,
+			      ulint heap_no)
 {
 	const lock_t*	lock;
-	ulint		heap_no;
 	ulint		bit_mask;
 	ulint		bit_offset;
 
 	ut_ad(wait_lock->is_waiting());
 	ut_ad(!wait_lock->is_table());
 
-	heap_no = lock_rec_find_set_bit(wait_lock);
+	ut_ad(heap_no == lock_rec_find_only_bit(wait_lock));
 
-	bit_offset = heap_no / 8;
-	bit_mask = static_cast<ulint>(1) << (heap_no % 8);
+	bit_offset = heap_no / lock_rec_t::WORD_BITS;
+	bit_mask = static_cast<ulint>(1) << (heap_no % lock_rec_t::WORD_BITS);
 
 	for (lock = lock_sys_t::get_first(
 		     cell, wait_lock->un_member.rec_lock.page_id);
 	     lock != wait_lock;
 	     lock = lock_rec_get_next_on_page_const(lock)) {
-		const byte*	p = (const byte*) &lock[1];
+		const size_t*	p = reinterpret_cast<const size_t*>(&lock[1]);
 
 		if (heap_no < lock_rec_get_n_bits(lock)
 		    && (p[bit_offset] & bit_mask)
@@ -2356,7 +2437,7 @@ static void lock_rec_cancel(lock_t *lock)
   ut_d(lock_sys.hash_get(lock->type_mode).
        assert_locked(lock->un_member.rec_lock.page_id));
   /* Reset the bit (there can be only one set bit) in the lock bitmap */
-  lock_rec_reset_nth_bit(lock, lock_rec_find_set_bit(lock));
+  lock_rec_reset_nth_bit(lock, lock_rec_find_only_bit(lock));
 
   /* Reset the wait flag and the back pointer to lock in trx */
   lock_reset_lock_and_trx_wait(lock);
@@ -2410,6 +2491,19 @@ static void lock_rec_dequeue_from_page(lock_t *in_lock, bool owns_wait_mutex)
 			continue;
 		}
 
+		/* A waiting lock is on one record. Removing in_lock can
+		only change the queues of the records that in_lock covers.
+		A waiting lock on any other record still has to wait for the
+		same transaction, unless the lock has been marked; see
+		lock_rec_t::recheck.
+		All predicate locks of a page are in the same queue. */
+		const ulint heap_no = lock_rec_find_only_bit(lock);
+		if (!(in_lock->type_mode & (LOCK_PREDICATE | LOCK_PRDT_PAGE))
+		    && !lock->un_member.rec_lock.recheck
+		    && !lock_rec_get_nth_bit(in_lock, heap_no)) {
+			continue;
+		}
+
 		if (!owns_wait_mutex) {
 			mysql_mutex_lock(&lock_sys.wait_mutex);
 			acquired = owns_wait_mutex = true;
@@ -2417,9 +2511,15 @@ static void lock_rec_dequeue_from_page(lock_t *in_lock, bool owns_wait_mutex)
 
 		ut_ad(lock->trx->lock.wait_trx);
 		ut_ad(lock->trx->lock.wait_lock);
+		ut_d(lock_sys.rec_grant_checks++);
+		/* Avoid writing to the cache line of each waiting lock. */
+		if (lock->un_member.rec_lock.recheck) {
+			lock->un_member.rec_lock.recheck
+				= lock_wait_is_wsrep_BF(*lock->trx);
+		}
 
 		if (const lock_t* c = lock_rec_has_to_wait_in_queue(
-			    cell, lock)) {
+			    cell, lock, heap_no)) {
 			trx_t* c_trx = c->trx;
 			lock->trx->lock.wait_trx = c_trx;
 			if (c_trx->lock.wait_trx
@@ -4254,8 +4354,16 @@ static void lock_rec_rebuild_waiting_queue(
     ut_ad(lock->trx->lock.wait_trx);
     ut_ad(lock->trx->lock.wait_lock);
 
-    if (const lock_t *c= lock_rec_has_to_wait_in_queue(cell, lock))
-      lock->trx->lock.wait_trx= c->trx;
+    if (const lock_t *c= lock_rec_has_to_wait_in_queue(cell, lock, heap_no))
+    {
+      trx_t *c_trx= c->trx;
+      lock->trx->lock.wait_trx= c_trx;
+      /* This may have closed a cycle, which can include waiting locks on
+      other pages. Let the next lock_release() check for it. */
+      if (c_trx->lock.wait_trx && innodb_deadlock_detect &&
+          Deadlock::to_check.emplace(c_trx).second)
+        Deadlock::to_be_checked= true;
+    }
     else
     {
       /* Grant the lock */
@@ -5436,7 +5544,8 @@ lock_rec_queue_validate(
 			ut_ad(trx_state_eq(lock->trx,
 					   TRX_STATE_COMMITTED_IN_MEMORY)
 			      || !lock->is_waiting()
-			      || lock_rec_has_to_wait_in_queue(cell, lock));
+			      || lock_rec_has_to_wait_in_queue(
+				      cell, lock, heap_no));
 			lock->trx->mutex_unlock();
 		}
 
@@ -5530,7 +5639,8 @@ func_exit:
 
 		if (lock->is_waiting()) {
 			ut_a(lock->is_gap()
-			     || lock_rec_has_to_wait_in_queue(cell, lock));
+			     || lock_rec_has_to_wait_in_queue(
+				      cell, lock, heap_no));
 		} else if (!lock->is_gap()) {
 			const lock_mode	mode = lock->mode() == LOCK_S
 				? LOCK_X : LOCK_S;

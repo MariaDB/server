@@ -1,0 +1,102 @@
+--source include/have_innodb.inc
+--source include/have_innodb_16k.inc
+--source include/count_sessions.inc
+
+--echo #
+--echo # MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+--echo # the page once for every waiting lock on the page, and a few hundred
+--echo # lock waits on one page stop all updates of that page
+--echo #
+--echo # Page reorganization moves the granted locks before the waiting
+--echo # locks. This changes the order of the locks of a and b that w is
+--echo # waiting for. A deadlock must be found both through a, which was the
+--echo # first one before that, and through b, which is the first one after
+--echo # it.
+--echo #
+
+let $round= 1;
+while ($round <= 2)
+{
+CREATE TABLE t (id INT PRIMARY KEY, f VARCHAR(4000)) ENGINE=InnoDB
+CHARACTER SET latin1 STATS_PERSISTENT=0;
+INSERT INTO t VALUES (1,REPEAT('a',3000)),(2,REPEAT('a',3000)),
+  (10,''),(20,''),(30,'');
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO u VALUES (1,0),(2,0),(3,0),(4,0),(5,0);
+
+--echo # Gap locks before 30 (b) and before 20 (a); w waits for a.
+connect (b,localhost,root,,);
+BEGIN;
+SELECT id FROM t WHERE id = 25 FOR UPDATE;
+connect (a,localhost,root,,);
+BEGIN;
+SELECT id FROM t WHERE id = 15 FOR UPDATE;
+connect (w,localhost,root,,);
+BEGIN;
+UPDATE u SET v= v + 1;
+send INSERT INTO t VALUES (16,'');
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 1 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+
+--echo # b locks the gap before 20 after w has started to wait.
+connection b;
+SELECT id FROM t WHERE id = 17 FOR UPDATE;
+if ($round == 1)
+{
+--echo # b waits for w.
+send UPDATE u SET v= v + 1 WHERE id = 1;
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 2 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+}
+
+--echo # Each update needs more space than the freed record has. When the
+--echo # page is full, it is reorganized. No lock is released.
+connection default;
+BEGIN;
+let $i= 4;
+while ($i)
+{
+  UPDATE t SET f= CONCAT(f, 'a') WHERE id = 1;
+  UPDATE t SET f= CONCAT(f, 'a') WHERE id = 2;
+  dec $i;
+}
+
+if ($round == 1)
+{
+--echo # The release of the locks on 1 and 2 finds the deadlock of b and w.
+COMMIT;
+connection b;
+--error ER_LOCK_DEADLOCK
+reap;
+connection a;
+COMMIT;
+}
+if ($round == 2)
+{
+--echo # The lock request of a finds the deadlock of a and w.
+connection a;
+--error ER_LOCK_DEADLOCK
+UPDATE u SET v= v + 1 WHERE id = 1;
+connection default;
+COMMIT;
+connection b;
+COMMIT;
+}
+connection w;
+reap;
+COMMIT;
+
+connection default;
+SELECT id, LENGTH(f) FROM t;
+SELECT * FROM u;
+disconnect a;
+disconnect b;
+disconnect w;
+DROP TABLE t, u;
+inc $round;
+}
+--source include/wait_until_count_sessions.inc
