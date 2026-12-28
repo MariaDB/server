@@ -1342,6 +1342,7 @@ Item_sum_sp::Item_sum_sp(THD *thd, Name_resolution_context *context_arg,
   set_maybe_null();
   quick_group= 0;
   m_sp= sp;
+  m_started= false;
 }
 
 Item_sum_sp::Item_sum_sp(THD *thd, Name_resolution_context *context_arg,
@@ -1351,6 +1352,7 @@ Item_sum_sp::Item_sum_sp(THD *thd, Name_resolution_context *context_arg,
   set_maybe_null();
   quick_group= 0;
   m_sp= sp;
+  m_started= false;
 }
 
 Item_sum_sp::Item_sum_sp(THD *thd, Item_sum_sp *item):
@@ -1358,6 +1360,7 @@ Item_sum_sp::Item_sum_sp(THD *thd, Item_sum_sp *item):
 {
   base_flags|= (item->base_flags & item_base_t::MAYBE_NULL);
   quick_group= item->quick_group;
+  m_started= false;
 }
 
 bool
@@ -1428,6 +1431,10 @@ Item_sum_sp::execute()
   bool res;
   uint old_server_status= thd->server_status;
 
+  /* The function already returned */
+  if (!func_ctx && m_started)
+    return (null_value= sp_result_field->is_null());
+
   /*
     We set server status so we can send a signal to exit from the
     function with the return value.
@@ -1450,6 +1457,7 @@ Item_sum_sp::execute()
 bool
 Item_sum_sp::add()
 {
+  m_started= true;
   return execute_impl(current_thd, args, arg_count);
 }
 
@@ -1457,6 +1465,7 @@ Item_sum_sp::add()
 void
 Item_sum_sp::clear()
 {
+  m_started= false;
   free_call_ctx();
 }
 
@@ -1473,6 +1482,7 @@ const Type_handler *Item_sum_sp::type_handler() const
 void
 Item_sum_sp::cleanup()
 {
+  m_started= false;
   Item_sp::cleanup();
   Item_sum::cleanup();
 }
