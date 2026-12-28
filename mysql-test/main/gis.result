@@ -5748,4 +5748,23 @@ short_dist
 SELECT ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(0 0, 500 0)'),
 ST_GeomFromText('MULTIPOINT(1 0)'));
 ERROR HY000: Out of range error: Longitude should be [-180,180] in function ST_Distance_Sphere.
+# MDEV-43818: WHERE ST_ISEMPTY(NULL) is folded to WHERE 1
+#
+CREATE TABLE t0(c0 INT);
+INSERT INTO t0 VALUES (1), (2);
+SELECT ST_ISEMPTY(NULL), ST_ISEMPTY(NULL) IS TRUE;
+ST_ISEMPTY(NULL)	ST_ISEMPTY(NULL) IS TRUE
+NULL	0
+SELECT * FROM t0 WHERE ST_ISEMPTY(NULL);
+c0
+EXPLAIN EXTENDED SELECT * FROM t0 WHERE ST_ISEMPTY(NULL);
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	Impossible WHERE
+Warnings:
+Note	1003	select `test`.`t0`.`c0` AS `c0` from `test`.`t0` where 0
+SELECT * FROM t0 WHERE NOT ST_ISEMPTY(ST_GeomFromText('POINT(0 0)'));
+c0
+1
+2
+DROP TABLE t0;
 # End of 10.11 tests
