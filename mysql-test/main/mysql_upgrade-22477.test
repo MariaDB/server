@@ -1,0 +1,35 @@
+--source include/mysql_upgrade_preparation.inc
+--source include/have_innodb.inc
+
+let $MYSQLD_DATADIR= `select @@datadir`;
+
+--echo #
+--echo # Start of 10.11 tests
+--echo #
+
+--echo #
+--echo # MDEV-22477 mysql_upgrade fails with sql_notes=OFF
+--echo #
+
+SET @old_sql_notes= @@global.sql_notes;
+SET GLOBAL sql_notes= 0;
+--exec $MYSQL_UPGRADE --force --silent 2>&1
+--remove_file $MYSQLD_DATADIR/mysql_upgrade_info
+
+--echo # The upgrade must not change the global value
+SELECT @@global.sql_notes;
+SET GLOBAL sql_notes= @old_sql_notes;
+
+--echo # The same with an empty note_verbosity
+SET @old_note_verbosity= @@global.note_verbosity;
+SET GLOBAL note_verbosity= '';
+--exec $MYSQL_UPGRADE --force --silent 2>&1
+--remove_file $MYSQLD_DATADIR/mysql_upgrade_info
+
+--echo # The upgrade must not change the global value
+SELECT @@global.note_verbosity;
+SET GLOBAL note_verbosity= @old_note_verbosity;
+
+--echo #
+--echo # End of 10.11 tests
+--echo #
