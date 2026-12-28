@@ -311,3 +311,20 @@ SET SESSION debug_dbug = '';
 SET GLOBAL binlog_row_metadata = NO_LOG;
 DROP TABLE t1;
 RESET MASTER;
+#
+# MDEV-44599: Compressed columns are printed correctly and do not
+# shift the types of the columns after them
+#
+SET GLOBAL binlog_row_metadata = FULL;
+CREATE TABLE t1(id INT, a VARCHAR(300) COMPRESSED, b VARCHAR(50),
+c DECIMAL(10,2), d TEXT COMPRESSED, e INT);
+INSERT INTO t1 VALUES(1, 'x', 'y', 1.5, 'z', 2);
+# Columns(`id` INT,
+#         `a` VARCHAR(300) COMPRESSED CHARSET latin1 COLLATE latin1_swedish_ci,
+#         `b` VARCHAR(50) CHARSET latin1 COLLATE latin1_swedish_ci,
+#         `c` DECIMAL(10,2),
+#         `d` TEXT COMPRESSED CHARSET latin1 COLLATE latin1_swedish_ci,
+#         `e` INT)
+DROP TABLE t1;
+RESET MASTER;
+SET GLOBAL binlog_row_metadata = NO_LOG;
