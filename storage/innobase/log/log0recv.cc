@@ -6169,7 +6169,8 @@ read_only_recovery:
 	}
 	recv_sys.apply_log_recs = true;
 
-	if (log_sys.is_recoverable() && !srv_read_only_mode) {
+	if (log_sys.is_recoverable() && !srv_read_only_mode
+	    && srv_operation <= SRV_OPERATION_EXPORT_RESTORED) {
 		log_sys.set_recovered();
 		if (UNIV_LIKELY(!recv_sys.was_archive)) {
 			ut_ad(!log_sys.archive
