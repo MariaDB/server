@@ -1,4 +1,5 @@
 --echo # MDEV-44580 evaluate mixed type comparison predicants once
+--disable_ps2_protocol
 --disable_query_log
 
 SET @calls= 0;
@@ -24,3 +25,4 @@ SELECT AES_DECRYPT(AES_ENCRYPT('00000001','demo-key-only',UNHEX('000000000000000
 SELECT @calls;
 
 --enable_query_log
+--enable_ps2_protocol
