@@ -4210,17 +4210,47 @@ bool Predicant_to_list_comparator::add_predicant(THD *thd, Item_args *args,
   DBUG_ASSERT(predicant_index < args->argument_count());
   m_predicant_index= predicant_index;
   Item *predicant= args->arguments()[predicant_index];
-  Item_cache *cache= predicant->get_cache(thd);
-  if (!cache || cache->setup(thd, predicant))
-    return true;
-  m_predicant_cache= cache;
+  /* Field, temporal and reference items can have type specific conversions. */
+  if (predicant->type() == Item::FUNC_ITEM &&
+      static_cast<Item_func *>(predicant)->functype() == Item_func::UNKNOWN_FUNC &&
+      predicant->cmp_type() == STRING_RESULT &&
+      predicant->collation.collation == &my_charset_bin &&
+      !predicant->with_sum_func() && !predicant->with_window_func())
+  {
+    Item_cache *cache= predicant->get_cache(thd);
+    if (!cache || cache->setup(thd, predicant))
+      return true;
+    m_predicant_cache= cache;
+  }
   return false;
 }
 
 
-void Predicant_to_list_comparator::store_predicant(Item_args *args)
+Item *Predicant_to_list_comparator::store_predicant(Item_args *args)
 {
-  ((Item_cache *) m_predicant_cache)->store(args->arguments()[m_predicant_index]);
+  Item *predicant= args->arguments()[m_predicant_index];
+  Item_cache *cache= static_cast<Item_cache *>(m_predicant_cache);
+  if (!cache || cache->get_example() != predicant)
+    return predicant;
+  bool mixed= false;
+  for (uint i= 0; i < m_comparator_count; i++)
+  {
+    switch (m_comparators[i].m_handler->cmp_type())
+    {
+    case STRING_RESULT:
+    case DECIMAL_RESULT:
+    case REAL_RESULT:
+    case INT_RESULT:
+      break;
+    default:
+      return predicant;
+    }
+    mixed|= m_comparators[i].m_handler != m_comparators[0].m_handler;
+  }
+  if (!mixed)
+    return predicant;
+  cache->store(predicant);
+  return cache;
 }
 
 
