@@ -6482,8 +6482,17 @@ SELECT_LEX *LEX::wrap_select_chain_into_derived(SELECT_LEX *sel)
   if (push_select(dummy_select)) // for Items & TABLE_LIST
     DBUG_RETURN(NULL);
 
-  /* add SELECT list*/
-  if (sel->item_list.elements)
+  /*
+    Add SELECT list. The wrapper selects the first SELECT's columns by
+    name where it can: inside EXISTS a "*" is replaced with one constant,
+    and the names keep the column count of the group. The names are known
+    only when the first SELECT has items and no wildcard. A VALUES operand
+    gets its items only at prepare. A wildcard like t1.* is expanded
+    later, and its item name is just "*": copied next to other items, it
+    would select all columns of the derived table and then those items
+    again.
+  */
+  if (sel->item_list.elements && !sel->with_wild)
   {
     List_iterator<Item> li(sel->item_list);
     while ((sel_item= li++))
@@ -6493,7 +6502,6 @@ SELECT_LEX *LEX::wrap_select_chain_into_derived(SELECT_LEX *sel)
           add_item_to_list(thd, item))
         goto err;
     }
-    dummy_select->with_wild= sel->with_wild;
   }
   else
   {
