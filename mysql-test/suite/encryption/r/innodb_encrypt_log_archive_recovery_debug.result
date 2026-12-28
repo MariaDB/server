@@ -24,8 +24,11 @@ SET @save_dbug= @@GLOBAL.debug_dbug;
 SET GLOBAL innodb_log_archive=ON;
 # Measure the size of a checkpoint that contains FILE_MODIFY
 SET debug_dbug='+d,skip_page_checksum';
+SET @save_dbug=@@GLOBAL.debug_dbug;
+SET GLOBAL debug_dbug='+d,ib_log_checkpoint_avoid';
 SET GLOBAL innodb_saved_page_number_debug=0;
 SET GLOBAL innodb_fil_make_page_dirty_debug=@space;
+SET GLOBAL debug_dbug=@save_dbug;
 SET GLOBAL innodb_log_checkpoint_now=ON;
 # Make the checkpoint end at a multiple of 4096 bytes in the log file
 SET GLOBAL debug_dbug='+d,ib_log_checkpoint_avoid';

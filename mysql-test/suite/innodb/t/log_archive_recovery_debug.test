@@ -77,10 +77,13 @@ SET GLOBAL innodb_log_archive=ON;
 
 --echo # Measure the size of a checkpoint that contains FILE_MODIFY
 SET debug_dbug='+d,skip_page_checksum';
+SET @save_dbug=@@GLOBAL.debug_dbug;
+SET GLOBAL debug_dbug='+d,ib_log_checkpoint_avoid';
 SET GLOBAL innodb_saved_page_number_debug=0;
 # name t2, so that the next checkpoint will write FILE_MODIFY for it
 SET GLOBAL innodb_fil_make_page_dirty_debug=@space;
 --let $lsn0= query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_lsn_current', Value, 1)
+SET GLOBAL debug_dbug=@save_dbug;
 # This writes two checkpoints: FILE_MODIFY+FILE_CHECKPOINT, then FILE_CHECKPOINT
 SET GLOBAL innodb_log_checkpoint_now=ON;
 --let $lsn= query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_lsn_current', Value, 1)
