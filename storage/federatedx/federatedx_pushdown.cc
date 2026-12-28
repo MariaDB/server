@@ -1,5 +1,5 @@
 /*
-   Copyright (c) 2019, 2020, MariaDB
+   Copyright (c) 2019, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -220,10 +220,6 @@ int ha_federatedx_derived_handler::end_scan()
   free_share(txn, share);
 
   DBUG_RETURN(0);
-}
-
-void ha_federatedx_derived_handler::print_error(int, unsigned long)
-{
 }
 
 
