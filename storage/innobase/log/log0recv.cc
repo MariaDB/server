@@ -1922,7 +1922,7 @@ dberr_t recv_sys_t::find_checkpoint()
            i != start; )
       {
         --i;
-        if (got_checkpoint() &&
+        if (uint16_t(~last_checkpoint_no) &&
             recovery_start && i != found_recovery_start)
         {
           log_sys.unstash_archive_file();
@@ -1940,7 +1940,7 @@ dberr_t recv_sys_t::find_checkpoint()
         }
         read_only= bool(i->second.access);
         ut_ad(log_t::log_access(read_only) == i->second.access);
-        read_only|= got_checkpoint();
+        read_only|= !!uint16_t(~last_checkpoint_no);
         const bool open_read_only{read_only || rpo || srv_read_only_mode};
         file=
           os_file_create_func(log_sys.append_archive_name(path, i->first).
@@ -1960,7 +1960,7 @@ dberr_t recv_sys_t::find_checkpoint()
         }
         const dberr_t err=
           find_checkpoint_archived(i->first, !read_only && i != start);
-        if (!got_checkpoint())
+        if (!uint16_t(~last_checkpoint_no))
         {
           /* Determine the end of checkpoints in the last log file. */
           if (err == DB_SUCCESS)
