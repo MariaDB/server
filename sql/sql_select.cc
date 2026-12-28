@@ -27307,17 +27307,26 @@ static bool prepare_group_by_expr_cache(THD *thd, TABLE *table,
   for (ORDER *group= table->group; group; group= group->next, i++)
   {
     Item *item= *group->item;
-    Item *real_item= item->real_item();
-    if (item->cols() == 1 &&
-        (real_item->type() == Item::FUNC_ITEM ||
-         real_item->real_type() == Item::SUBSELECT_ITEM ||
-         real_item->type() == Item::CACHE_ITEM ||
-         real_item->type() == Item::COND_ITEM))
+    /* Only hidden scalar functions are eligible. Other group items can
+       have special result field, assignment or subquery semantics. */
+    if (group->in_field_list || item->type() != Item::FUNC_ITEM ||
+        static_cast<Item_func *>(item)->functype() != Item_func::UNKNOWN_FUNC ||
+        item->cols() != 1 || item->with_sum_func() ||
+        item->with_window_func())
+      continue;
+    if (item->cmp_type() != STRING_RESULT && item->cmp_type() != INT_RESULT)
+      continue;
+    /* Reuse makes sense only when the original expression is also copied
+       into the new temporary row. */
+    for (Item **func= param->items_to_copy; *func; func++)
     {
+      if (*func != item || !item->get_tmp_table_field())
+        continue;
       Item_cache *cache= item->get_cache(thd);
       if (!cache || cache->setup(thd, item))
         return true;
       param->group_by_expr_cache[i]= cache;
+      break;
     }
   }
   return false;
@@ -27340,8 +27349,7 @@ static bool copy_funcs_with_group_cache(Item **func_ptr, const THD *thd,
     {
       Item_cache *cache= param->group_by_expr_cache[i];
       Item *item= *group->item;
-      if (cache && (func == item ||
-                    func->real_item() == item->real_item()))
+      if (cache && func == item)
       {
         Field *field= func->get_tmp_table_field();
         if (field)
