@@ -2133,11 +2133,11 @@ int Gis_polygon::store_shapes(Gcalc_shape_transporter *trn) const
     data+= POINT_DATA_SIZE;
 
 single_point_ring:
-    trn->complete_ring();
+    if (trn->complete_ring())
+      return 1;
   }
 
-  trn->complete_poly();
-  return 0;
+  return trn->complete_poly();
 }
 
 
