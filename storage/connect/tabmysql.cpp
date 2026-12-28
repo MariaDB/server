@@ -6,6 +6,7 @@
 /* AUTHOR:                                                              */
 /* -------                                                              */
 /*  Olivier BERTRAND                                      2007-2017     */
+/*  Copyright (c) 2026, MariaDB plc.                                    */
 /*                                                                      */
 /* WHAT THIS PROGRAM DOES:                                              */
 /* -----------------------                                              */
@@ -1408,6 +1409,13 @@ void MYSQLCOL::ReadColumn(PGLOBAL g)
 		} else
       tdbp->Fetched = true;
   }
+
+  if (Rank < 0 || Rank >= tdbp->Myc.m_Fields) {
+    snprintf(g->Message, sizeof(g->Message),
+             "Column %s not in result set", Name);
+    throw 11;
+  } // endif Rank
+
   if ((buf = ((PTDBMY)To_Tdb)->Myc.GetCharField(Rank))) {
     if (trace(2))
       htrc("MySQL ReadColumn: name=%s buf=%s\n", Name, buf);
