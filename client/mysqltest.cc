@@ -109,10 +109,9 @@ enum {
 
 static int record= 0, opt_sleep= -1;
 static char *opt_db= 0, *opt_pass= 0;
-const char *opt_user= 0, *opt_host= 0, *unix_sock= 0, *opt_basedir= "./";
+const char *opt_basedir= "./";
 const char *opt_logdir= "";
 const char *opt_prologue= 0, *opt_charsets_dir;
-static int opt_port= 0;
 static int opt_max_connect_retries;
 static int opt_result_format_version;
 static int opt_max_connections= DEFAULT_MAX_CONN;
@@ -269,7 +268,6 @@ static ulonglong timer_now(void);
 
 static ulong connection_retry_sleep= 100000; /* Microseconds */
 
-static const char *opt_plugin_dir;
 static const char *opt_suite_dir, *opt_overlay_dir;
 static size_t suite_dir_len, overlay_dir_len;
 
@@ -290,10 +288,10 @@ static int replace(DYNAMIC_STRING *ds_str,
                    const char *search_str, size_t search_len,
                    const char *replace_str, size_t replace_len);
 
-static uint opt_protocol=0;
-
 DYNAMIC_ARRAY q_lines;
 
+#define COMMON_CLI_NO_INIT_COMMAND
+#include "common-cli-vars.h"
 #include "sslopt-vars.h"
 
 #if defined(HAVE_OPENSSL) && !defined(EMBEDDED_LIBRARY)
@@ -1967,6 +1965,7 @@ ATTRIBUTE_NORETURN static void cleanup_and_exit(int exit_code,
 #endif
 
   free_used_memory();
+  free_common_cli_vars();
 
   /* Only call mysql_server_end if mysql_server_init has been called */
   if (server_initialized)
@@ -9125,7 +9124,7 @@ enum use_ssl
 void do_connect(struct st_command *command)
 {
   uint protocol= opt_protocol;
-  int con_port= opt_port;
+  int con_port= (int)opt_mysql_port;
   char *con_options;
   char *ssl_cipher __attribute__((unused))= 0;
   enum use_ssl con_ssl __attribute__((unused))= USE_SSL_IF_POSSIBLE;
@@ -9192,7 +9191,7 @@ void do_connect(struct st_command *command)
   else
   {
     /* No socket specified, use default */
-    dynstr_set(&ds_sock, unix_sock);
+    dynstr_set(&ds_sock, opt_mysql_unix_port);
   }
   DBUG_PRINT("info", ("socket: %s", ds_sock.str));
 
@@ -9310,6 +9309,7 @@ void do_connect(struct st_command *command)
                                 con_ssl == USE_SSL_REQUIRED ? 1 : opt_use_ssl,
                                 ssl_cipher ? ssl_cipher : opt_ssl_cipher);
 #endif
+  set_common_cli_net_addr_type(con_slot->mysql);
 
   if (protocol)
     mysql_options(con_slot->mysql, MYSQL_OPT_PROTOCOL, (char*) &protocol);
@@ -9341,8 +9341,8 @@ void do_connect(struct st_command *command)
   else
     default_db= 0;
 
-  if (opt_plugin_dir && *opt_plugin_dir)
-    mysql_options(con_slot->mysql, MYSQL_PLUGIN_DIR, opt_plugin_dir);
+  if (opt_client_plugin_dir && *opt_client_plugin_dir)
+    mysql_options(con_slot->mysql, MYSQL_PLUGIN_DIR, opt_client_plugin_dir);
 
   if (ds_default_auth.length)
     mysql_options(con_slot->mysql, MYSQL_DEFAULT_AUTH, ds_default_auth.str);
@@ -10410,8 +10410,7 @@ static struct my_option my_long_options[] =
   {"debug-info", 0, "Print some debug info at exit.",
    &debug_info_flag, &debug_info_flag,
    0, GET_BOOL, NO_ARG, 0, 0, 0, 0, 0, 0},
-  {"host", 'h', "Connect to host.", &opt_host, &opt_host, 0,
-   GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
+#include "common-cli-longopts.h"
   {"prologue", 0, "Include SQL before each test case.", &opt_prologue,
    &opt_prologue, 0, GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
   {"logdir", OPT_LOG_DIR, "Directory for log files", &opt_logdir,
@@ -10430,15 +10429,6 @@ static struct my_option my_long_options[] =
    GET_INT, REQUIRED_ARG, DEFAULT_MAX_CONN, 8, 5120, 0, 0, 0},
   {"password", 'p', "Password to use when connecting to server.",
    0, 0, 0, GET_STR, OPT_ARG, 0, 0, 0, 0, 0, 0},
-  {"protocol", OPT_MYSQL_PROTOCOL, "The protocol of connection (tcp,socket,pipe).",
-   0, 0, 0, GET_STR,  REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
-  {"port", 'P', "Port number to use for connection or 0 for default to, in "
-   "order of preference, my.cnf, $MYSQL_TCP_PORT, "
-#if MYSQL_PORT_DEFAULT == 0
-   "/etc/services, "
-#endif
-   "built-in default (" STRINGIFY_ARG(MYSQL_PORT) ").",
-   &opt_port, &opt_port, 0, GET_INT, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
   {"ps-protocol", 0, 
    "Use prepared-statement protocol for communication.",
    &ps_protocol, &ps_protocol, 0,
@@ -10468,9 +10458,6 @@ static struct my_option my_long_options[] =
   {"sleep", 'T', "Always sleep this many seconds on sleep commands.",
    &opt_sleep, &opt_sleep, 0, GET_INT, REQUIRED_ARG, -1, -1, 0,
    0, 0, 0},
-  {"socket", 'S', "The socket file to use for connection.",
-   &unix_sock, &unix_sock, 0, GET_STR, REQUIRED_ARG, 0, 0, 0,
-   0, 0, 0},
   {"sp-protocol", 0, "Use stored procedures for select.",
    &sp_protocol, &sp_protocol, 0,
    GET_BOOL, NO_ARG, 0, 0, 0, 0, 0, 0},
@@ -10485,8 +10472,6 @@ static struct my_option my_long_options[] =
    0, 0, 0, GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
   {"tmpdir", 't', "Temporary directory where sockets are put.",
    0, 0, 0, GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
-  {"user", 'u', "User for login.", &opt_user, &opt_user, 0,
-   GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
   {"verbose", 'v', "Write more.", &verbose, &verbose, 0,
    GET_BOOL, NO_ARG, 0, 0, 0, 0, 0, 0},
   {"version", 'V', "Output version information and exit.",
@@ -10502,9 +10487,6 @@ static struct my_option my_long_options[] =
    "Number of seconds to wait for master_pos_wait",
    &opt_wait_for_pos_timeout, &opt_wait_for_pos_timeout, 0, GET_UINT,
    REQUIRED_ARG, default_wait_for_pos_timeout, 0, 3600 * 12, 0, 0, 0},
-  {"plugin_dir", 0, "Directory for client-side plugins.",
-    &opt_plugin_dir, &opt_plugin_dir, 0,
-   GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
   {"overlay-dir", 0, "Overlay directory.", &opt_overlay_dir,
     &opt_overlay_dir, 0, GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
   {"suite-dir", 0, "Suite directory.", &opt_suite_dir,
@@ -10634,6 +10616,7 @@ get_one_option(const struct my_option *opt, const char *argument, const char *)
     else
       tty_password= 1;
     break;
+#include <common-cli-case.h>
 #include <sslopt-case.h>
   case 't':
     strnmov(TMPDIR, argument, sizeof(TMPDIR));
@@ -13453,12 +13436,7 @@ int main(int argc, char **argv)
     mysql_options(con->mysql, MYSQL_SET_CHARSET_DIR,
                   opt_charsets_dir);
 
-  if (opt_protocol)
-    mysql_options(con->mysql,MYSQL_OPT_PROTOCOL,(char*)&opt_protocol);
-
-  if (opt_plugin_dir && *opt_plugin_dir)
-    mysql_options(con->mysql, MYSQL_PLUGIN_DIR, opt_plugin_dir);
-
+  set_common_cli_vars(con->mysql);
   SET_SSL_OPTS(con->mysql);
 
   if (!(con->name = my_strdup(PSI_NOT_INSTRUMENTED, "default", MYF(MY_WME))))
@@ -13466,7 +13444,7 @@ int main(int argc, char **argv)
   mysql_options(con->mysql, MYSQL_OPT_NONBLOCK, 0);
 
   safe_connect(con->mysql, con->name, opt_host, opt_user, opt_pass,
-               opt_db, opt_port, unix_sock);
+               opt_db, (int)opt_mysql_port, opt_mysql_unix_port);
 
   /* Use all time until exit if no explicit 'start_timer' */
   timer_start= timer_now();

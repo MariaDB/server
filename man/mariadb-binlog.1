@@ -655,6 +655,56 @@ Get the binary log from the MariaDB server on the given host\&.
 .sp -1
 .IP \(bu 2.3
 .\}
+.\" mariadb-binlog: init-command option
+.\" init-command option: mariadb-binlog
+\fB\-\-init\-command=\fR\fB\fIstmt\fR\fR
+.sp
+SQL command to execute when connecting to MariaDB server\&.
+Will automatically be re\-executed when reconnecting\&.
+.RE
+.sp
+.RS 4
+.ie n \{\
+\h'-04'\(bu\h'+03'\c
+.\}
+.el \{\
+.sp -1
+.IP \(bu 2.3
+.\}
+.\" mariadb-binlog: ipv4 option
+.\" ipv4 option: mariadb-binlog
+\fB\-\-ipv4\fR,
+\fB\-4\fR
+.sp
+Resolve the host name to IPv4 addresses only\&.
+The \fB\-\-ipv4\fR and \fB\-\-ipv6\fR options are mutually exclusive\&.
+.RE
+.sp
+.RS 4
+.ie n \{\
+\h'-04'\(bu\h'+03'\c
+.\}
+.el \{\
+.sp -1
+.IP \(bu 2.3
+.\}
+.\" mariadb-binlog: ipv6 option
+.\" ipv6 option: mariadb-binlog
+\fB\-\-ipv6\fR,
+\fB\-6\fR
+.sp
+Resolve the host name to IPv6 addresses only\&.
+The \fB\-\-ipv4\fR and \fB\-\-ipv6\fR options are mutually exclusive\&.
+.RE
+.sp
+.RS 4
+.ie n \{\
+\h'-04'\(bu\h'+03'\c
+.\}
+.el \{\
+.sp -1
+.IP \(bu 2.3
+.\}
 .\" mariadb-binlog: local-load option
 .\" local-load option: mariadb-binlog
 \fB\-\-local\-load=\fR\fB\fIpath\fR\fR,
