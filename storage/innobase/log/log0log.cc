@@ -967,15 +967,22 @@ void log_t::set_archive(my_bool archive, THD *thd) noexcept
       wait_lsn= end_lsn;
       goto retry_after_checkpoint;
     }
-    else if (wait_lsn - checkpoint >= max_checkpoint_age)
+    else
     {
-      /*
-        log_close() allows the checkpoint age to grow up to
-        checkpoint_age_max(). Ensure that we will be below the
-        stricter innodb_log_archive=OFF limit before the switch.
-      */
-      wait_lsn-= max_modified_age_async;
-      goto retry_after_checkpoint;
+      lsn_t smallest_capacity{file_size - START_OFFSET};
+      smallest_capacity-= smallest_capacity / 10;
+      lsn_t margin{smallest_capacity - (48 << srv_page_size_shift)};
+      margin-= margin / 10;
+      if (wait_lsn - checkpoint >= margin)
+      {
+        /*
+          log_close() allows the checkpoint age to grow up to
+          checkpoint_age_max(). Ensure that we will be below the
+          stricter innodb_log_archive=OFF limit before the switch.
+        */
+        wait_lsn-= margin - margin / 8;
+        goto retry_after_checkpoint;
+      }
     }
 
 #ifdef HAVE_PMEM
