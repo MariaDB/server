@@ -453,6 +453,22 @@ public:
   Item_sum(THD *thd, Item_sum *item);
   enum Type type() const override { return SUM_FUNC_ITEM; }
   virtual enum Sumfunctype sum_func () const=0;
+  /*
+    Check if this item is a part of comparison that can be used for HAVING
+    shortcut optimization.
+
+    The item meets the criteria if:
+    - One can compute its value for partial GROUP BY group (and then
+      continue adding values)
+    - It is a part of "this_item cmp_op const_expr" expression, where
+      const_expr is a non-NULL numeric (not string) constant.
+    - If computing that expression returns FALSE, it is guaranteed to return
+      FALSE whatever rows are added to the group.
+    See opt_having_shortcut.cc for further details.
+  */
+  virtual bool is_having_shortcut_cmp(scalar_comparison_op cmp_op,
+                                      Item *const_expr) const
+  { return false; }
   bool is_aggr_sum_func()
   {
     switch (sum_func()) {
@@ -1030,6 +1046,21 @@ public:
   bool supports_removal() const override
   {
     return true;
+  }
+  bool is_having_shortcut_cmp(scalar_comparison_op cmp_op, Item *const_expr)
+    const override
+  {
+    if (has_with_distinct())    // Can't shortcut distinct aggregates
+      return false;
+    switch (cmp_op) {
+    case SCALAR_CMP_LT:         // The count never decreases
+    case SCALAR_CMP_LE:
+      return true;
+    case SCALAR_CMP_EQ:    // COUNT(..) = 0 is false as soon as count > 0
+      return !const_expr->val_real() && !const_expr->null_value;
+    default:
+      return false;
+    }
   }
 
 protected:
