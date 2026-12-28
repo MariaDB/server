@@ -1710,4 +1710,61 @@ ERROR HY000: Out of range error: max_length parameter should be an integer in th
 SELECT ST_GEOHASH(1,1,b) FROM t1;
 ERROR HY000: Out of range error: max_length parameter should be an integer in the range [1, 100] in function ST_GeoHash.
 DROP TABLE t1;
+#
+# MDEV-44604 ST_GEOHASH() returns NULL for all rows after a row with NULL
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, lon DOUBLE, lat DOUBLE, len INT,
+hash VARCHAR(20), srid INT);
+INSERT INTO t1 VALUES
+(1,1,1,5,'s00tw',0),
+(2,NULL,1,5,NULL,0),
+(3,1,1,5,'s00tw',0),
+(4,1,NULL,NULL,'s00tw',NULL),
+(5,1,1,5,'s00tw',0);
+SELECT id, ST_GEOHASH(lon,lat,5) AS c1, ST_GEOHASH(1,1,len) AS c2,
+ST_GEOHASH(POINT(lon,lat),len) AS c3 FROM t1 ORDER BY id;
+id	c1	c2	c3
+1	s00tw	s00tw	s00tw
+2	NULL	s00tw	NULL
+3	s00tw	s00tw	s00tw
+4	NULL	NULL	NULL
+5	s00tw	s00tw	s00tw
+SELECT id FROM t1 WHERE ST_GEOHASH(lon,lat,5)='s00tw' ORDER BY id;
+id
+1
+3
+5
+SELECT id, ST_LATFROMGEOHASH(hash) AS c1, ST_LONGFROMGEOHASH(hash) AS c2,
+ST_ASTEXT(ST_POINTFROMGEOHASH(hash,0)) AS c3,
+ST_ASTEXT(ST_POINTFROMGEOHASH('s00tw',srid)) AS c4,
+ST_ASTEXT(ST_POINTFROMGEOHASH(hash,srid)) AS c5 FROM t1 ORDER BY id;
+id	c1	c2	c3	c4	c5
+1	1	1	POINT(1 1)	POINT(1 1)	POINT(1 1)
+2	NULL	NULL	NULL	POINT(1 1)	NULL
+3	1	1	POINT(1 1)	POINT(1 1)	POINT(1 1)
+4	1	1	POINT(1 1)	NULL	NULL
+5	1	1	POINT(1 1)	POINT(1 1)	POINT(1 1)
+DROP TABLE t1;
+SELECT ST_GEOHASH(NULL,1,5) AS c1, ST_GEOHASH(1,NULL,5) AS c2,
+ST_POINTFROMGEOHASH(NULL,0) AS c3, ST_POINTFROMGEOHASH('s00tw',NULL) AS c4,
+ST_POINTFROMGEOHASH('',NULL) AS c5;
+c1	c2	c3	c4	c5
+NULL	NULL	NULL	NULL	NULL
+# An unset variable is NULL, although its data type is not valid for SRID
+SELECT ST_POINTFROMGEOHASH('s00tw',@not_set) AS c1,
+ST_POINTFROMGEOHASH(NULL,1.5) AS c2;
+c1	c2
+NULL	NULL
+# The SRID must fit in 32 bits, it is not cut
+SELECT ST_SRID(ST_POINTFROMGEOHASH('s00tw',0)) AS c1,
+ST_SRID(ST_POINTFROMGEOHASH('s00tw','4326')) AS c2,
+LEFT(HEX(ST_POINTFROMGEOHASH('s00tw',4294967295)),8) AS c3;
+c1	c2	c3
+0	4326	FFFFFFFF
+SELECT ST_POINTFROMGEOHASH('s00tw',4294967296);
+ERROR 22003: SRID value is out of range in 'st_pointfromgeohash'
+SELECT ST_POINTFROMGEOHASH('s00tw',-1);
+ERROR 22003: SRID value is out of range in 'st_pointfromgeohash'
+SELECT ST_POINTFROMGEOHASH('s00tw',18446744073709551615);
+ERROR 22003: SRID value is out of range in 'st_pointfromgeohash'
 # End of 12.3 tests
