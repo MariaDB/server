@@ -1,0 +1,95 @@
+MDEV-37607: WSREP Binlog Transaction Coordinator
+================================================
+
+9. IMPLEMENTATION PLAN (PHASES)
+===============================
+
+Three phases. Each leaves the server working and is verified with the Galera cluster suites, with
+and without the binlog, before the next starts.
+
+Phase 1: the server owns the order
+----------------------------------
+
+Goal. One component in the server holds the chain, the release and the abort logic; group commit has
+no provider names.
+What changes. The tail pointer and the helpers move into Commit_order_manager. A provider adapter
+replaces the provider tests. The inline block in binlog group commit becomes one generic release
+call with named result fields.
+What stays. The Galera library and its commit monitor. Behavior is identical.
+Exit. Suites show only the failures of the unmodified base.
+
+Phase 2: tickets and the wait move to the server
+------------------------------------------------
+
+Goal. The library reports the order, the server waits.
+What changes. The commit order service is added. The library registers a ticket per certified seqno,
+in order, for every kind of write set (commits, fragments, dummy write sets, DDL, non-blocking
+operations, views). Commits wait in the server and bind the ticket. The manager gets the seqno list,
+the tracker, abort, interrupt, the blocker report and stuck escalation.
+What stays. The commit monitor still exists for what is not yet ticketed (IST, no binlog).
+Exit. Commit order in the binlogs of all nodes is identical under load, with DDL, streaming
+replication and replay; no ticket is left over.
+
+Phase 3: the library stops ordering commits
+-------------------------------------------
+
+Goal. With the commit order service, nothing in the library orders commits.
+What changes. The library uses CommitOrder::BYPASS when the service is present. IST write sets and
+views get tickets. Tickets are registered without a binlog too and released at the ordered commit
+stage. DDL waits for every earlier seqno through the service.
+What stays. The commit monitor, its statistics and its parameter stay for a server without the
+service (FR-18, FR-19). The service is optional. The monitor's other jobs (donor drain, resync,
+replay wait, pause, state transfer reset) must be checked in BYPASS mode (open item 1 below).
+Exit. Suites with the debug and release libraries pass, with the service on and off; the benchmark
+shows no regression without a binlog.
+
+Known limitation (Raft provider)
+--------------------------------
+
+When a commit order wait exceeds max_commit_order_wait_time, the manager escalates. The Raft
+provider has no stuck handler, so the fallback runs interrupt_all(1) and unireg_abort(1) on the
+waiting session thread. In a debug build that thread still holds its transaction and hits an InnoDB
+assertion (trx_t::free, tables in use). The test galera_commit_order_stuck_waiter is skipped under
+Raft. Planned, not done: a stuck handler for the Raft provider, or aborting from a thread that holds
+no transaction. A release build was not checked.
+
+10. TEST PLAN
+=============
+
+Built-in check. The debug hook commit_order_selftest runs Commit_order_manager::selftest() at
+replication start: 16 checks (FR-2e, FR-11b, FR-11c, FR-12a, FR-20, every ticket kind, ordered
+versus finished, a skipped seqno, a reset with an unowned ticket).
+
+Both ordering modes. Every commit order test runs with the service on (combination galera) and off
+(combination monitor, wsrep-commit-order-service=OFF). Tests that need the service skip with
+have_wsrep_commit_order_service.inc. Debug-only tests skip on release builds.
+
+Compatibility combinations (FR-18, FR-19):
+1. New server, library without wsrep_init_commit_order_service_v1: starts with the existing commit
+   order and logs a notice; commits are ordered as before. Covered by galera_commit_order_service_missing
+   (debug hook wsrep_no_commit_order_service), including the kept parameter and the moving statistics.
+2. New server with wsrep_commit_order_service=OFF: same behavior (galera_commit_order_service_off).
+3. Old server with the new library: the library finds no service and uses its commit monitor. Manual
+   check, not in MTR (needs an old server build).
+4. New server, new library: the default; the whole suite.
+
+Coverage notes.
+- FR-5c (two concurrent DDLs get a dummy ticket) cannot be reached from MTR: both are applied in
+  total order and neither fails certification. The dummy path is covered by
+  galera_commit_order_ist_conflict and galera_commit_order_multimaster.
+- FR-10a is tested by galera_commit_order_bf_abort_ordered (the outcome, not that the library
+  refused the abort). FR-10b is covered by galera_sr.galera_sr_bf_abort.
+- FR-11 (node failure) needs the node to stay up after the escalation; a debug hook for that is
+  planned, no test yet. The escalation with an ALTER waiting for the committed position is shown by
+  galera_commit_order_stuck.
+- A KILL of a waiting commit has no effect and the commit finishes (galera_commit_order_kill_waiter).
+- Deadlock detection (galera_commit_order_deadlock): an earlier applier that waits for a row lock of
+  a waiting transaction aborts it; the order is the same on both nodes and no ticket is left.
+- No ticket is left at the end of a test (include galera_commit_order_no_tickets.inc, FR-21a/b).
+- Not covered yet: FR-2a, FR-6d, FR-14b, FR-15c, FR-21c.
+
+Open items.
+1. Check how BYPASS handles the other jobs of the commit monitor: DDL barrier, view drain, IST,
+   resync, replay, pause.
+2. Raft stuck escalation (see above).
+3. NFR-6 throughput benchmark without a binlog is not done.
