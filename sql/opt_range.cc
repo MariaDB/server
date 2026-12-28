@@ -16931,6 +16931,12 @@ static void trace_ranges(Json_writer_array *range_trace,
   KEY *keyinfo= param->table->key_info + param->real_keynr[idx];
   uint n_key_parts= param->table->actual_n_key_parts(keyinfo);
   DBUG_ASSERT(range_trace->trace_started());
+  /*
+    Only a KEY_RANGE tree has ranges. A MAYBE_KEY tree, e.g. for
+    "key= RAND()", is a placeholder whose links and bounds are not set.
+  */
+  if (keypart->type != SEL_ARG::KEY_RANGE)
+    return;
   seq.keyno= idx;
   seq.key_parts= param->key[idx];
   seq.real_keyno= param->real_keynr[idx];
