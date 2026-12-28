@@ -27295,70 +27295,42 @@ convert_heap_to_aria_update(JOIN *join, JOIN_TAB *join_tab,
 }
 
 
-static bool prepare_group_by_expr_cache(THD *thd, TABLE *table,
-                                        TMP_TABLE_PARAM *param)
-{
-  if (param->group_by_expr_cache)
-    return false;
-  if (!(param->group_by_expr_cache= thd->calloc<Item_cache *>(
-                                      param->group_parts)))
-    return true;
-  uint i= 0;
-  for (ORDER *group= table->group; group; group= group->next, i++)
-  {
-    Item *item= *group->item;
-    /* Only hidden scalar functions are eligible. Other group items can
-       have special result field, assignment or subquery semantics. */
-    if (group->in_field_list || item->type() != Item::FUNC_ITEM ||
-        static_cast<Item_func *>(item)->functype() != Item_func::UNKNOWN_FUNC ||
-        item->cols() != 1 || item->with_sum_func() ||
-        item->with_window_func())
-      continue;
-    if (item->cmp_type() != STRING_RESULT && item->cmp_type() != INT_RESULT)
-      continue;
-    /* Reuse makes sense only when the original expression is also copied
-       into the new temporary row. */
-    for (Item **func= param->items_to_copy; *func; func++)
-    {
-      if (*func != item || !item->get_tmp_table_field())
-        continue;
-      Item_cache *cache= item->get_cache(thd);
-      if (!cache || cache->setup(thd, item))
-        return true;
-      param->group_by_expr_cache[i]= cache;
-      break;
-    }
-  }
-  return false;
-}
-
-
-static bool copy_funcs_with_group_cache(Item **func_ptr, const THD *thd,
-                                        TABLE *table,
-                                        TMP_TABLE_PARAM *param)
+/* Copy hidden grouping expressions from the lookup key when its field
+   representation is lossless. Keep the usual evaluation for all other items. */
+static bool copy_funcs_with_group_key(Item **func_ptr, const THD *thd,
+                                     TABLE *table)
 {
   for (; *func_ptr; func_ptr++)
   {
     Item *func= *func_ptr;
     if (func->type() == Item::FUNC_ITEM &&
-        ((Item_func *) func)->with_window_func())
+        static_cast<Item_func *>(func)->with_window_func())
       continue;
     bool copied= false;
-    uint i= 0;
-    for (ORDER *group= table->group; group; group= group->next, i++)
+    for (ORDER *group= table->group; group; group= group->next)
     {
-      Item_cache *cache= param->group_by_expr_cache[i];
-      Item *item= *group->item;
-      if (cache && func == item)
+      if (group->in_field_list || *group->item != func ||
+          func->type() != Item::FUNC_ITEM ||
+          static_cast<Item_func *>(func)->functype() != Item_func::UNKNOWN_FUNC ||
+          func->with_sum_func() || func->with_window_func())
+        continue;
+      Field *to= func->get_tmp_table_field();
+      Field *from= group->field;
+      if (!to || !from || to->table != table ||
+          to->type() != from->type() || to->field_length != from->field_length ||
+          (to->flags & BLOB_FLAG) || (from->flags & BLOB_FLAG) ||
+          (func->cmp_type() != INT_RESULT &&
+           !(func->cmp_type() == STRING_RESULT && to->binary())))
+        continue;
+      if (from->is_null())
+        set_field_to_null_with_conversions(to, true);
+      else
       {
-        Field *field= func->get_tmp_table_field();
-        if (field)
-        {
-          cache->save_in_field(field, 1);
-          copied= true;
-        }
-        break;
+        to->set_notnull();
+        field_conv(to, from);
       }
+      copied= true;
+      break;
     }
     if (!copied)
       func->save_in_result_field(1);
@@ -27382,23 +27354,11 @@ end_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
     DBUG_RETURN(NESTED_LOOP_OK);
 
   join->found_records++;
-  if (prepare_group_by_expr_cache(join->thd, table,
-                                  join_tab->tmp_table_param))
-    DBUG_RETURN(NESTED_LOOP_ERROR);
   copy_fields(join_tab->tmp_table_param);	// Groups are copied twice.
   /* Make a key of group index */
-  uint group_idx= 0;
   for (group=table->group ; group ; group=group->next)
   {
     Item *item= *group->item;
-    Item_cache *cache=
-      join_tab->tmp_table_param->group_by_expr_cache[group_idx++];
-    Item *value_item= item;
-    if (cache)
-    {
-      cache->store(item);
-      value_item= cache;
-    }
     if (group->fast_field_copier_setup != group->field)
     {
       DBUG_PRINT("info", ("new setup %p -> %p",
@@ -27406,10 +27366,9 @@ end_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
                           group->field));
       group->fast_field_copier_setup= group->field;
       group->fast_field_copier_func=
-        value_item->setup_fast_field_copier(group->field);
+        item->setup_fast_field_copier(group->field);
     }
-    value_item->save_org_in_field(group->field,
-                                  group->fast_field_copier_func);
+    item->save_org_in_field(group->field, group->fast_field_copier_func);
     /* Store in the used key if the field was 0 */
     if (item->maybe_null())
       group->buff[-1]= (char) group->field->is_null();
@@ -27432,9 +27391,8 @@ end_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
   }
 
   init_tmptable_sum_functions(join->sum_funcs);
-  if (unlikely(copy_funcs_with_group_cache(
-                 join_tab->tmp_table_param->items_to_copy, join->thd,
-                 table, join_tab->tmp_table_param)))
+  if (unlikely(copy_funcs_with_group_key(
+                 join_tab->tmp_table_param->items_to_copy, join->thd, table)))
     DBUG_RETURN(NESTED_LOOP_ERROR);           /* purecov: inspected */
   if (unlikely((error= table->file->ha_write_tmp_row(table->record[0]))))
   {

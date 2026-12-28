@@ -7086,7 +7086,6 @@ class TMP_TABLE_PARAM :public Sql_alloc
 public:
   List<Item> copy_funcs;
   Copy_field *copy_field, *copy_field_end;
-  Item_cache **group_by_expr_cache;
   uchar	    *group_buff;
   const char *tmp_name;
   Item	    **items_to_copy;			/* Fields in tmp table */
@@ -7163,7 +7162,7 @@ public:
   bool skip_create_table;
 
   TMP_TABLE_PARAM()
-    :copy_field(0), group_by_expr_cache(0), group_parts(0),
+    :copy_field(0), group_parts(0),
      group_length(0), group_null_parts(0),
      using_outer_summary_function(0),
      schema_table(0), force_not_null_cols(0),
