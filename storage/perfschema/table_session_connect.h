@@ -70,6 +70,8 @@ public:
 
 protected:
   void make_row(PFS_thread *pfs, uint ordinal) override;
+  void fill_row(const char *attrs, uint attrs_length, const CHARSET_INFO *cs,
+                ulong process_id, uint ordinal) override;
   virtual bool thread_fits(PFS_thread *thread);
   int read_row_values(TABLE *table, unsigned char *buf,
                       Field **fields, bool read_all) override;

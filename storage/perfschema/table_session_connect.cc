@@ -218,23 +218,30 @@ void table_session_connect::make_row(PFS_thread *pfs, uint ordinal)
     that will not change while parsing it
   */
 
-  /* populate the row */
-  if (read_nth_attr(m_copy_session_connect_attrs,
-                    m_copy_session_connect_attrs_length,
-                    cs,
-                    ordinal,
+  /* we don't expect internal threads to have connection attributes */
+  if (pfs->m_processlist_id == 0)
+    return;
+
+  fill_row(m_copy_session_connect_attrs, m_copy_session_connect_attrs_length,
+           cs, pfs->m_processlist_id, ordinal);
+}
+
+/**
+  Populate the row with the n-th attribute of a safe copy
+  of the session connection attributes.
+*/
+void table_session_connect::fill_row(const char *attrs, uint attrs_length,
+                                     const CHARSET_INFO *cs,
+                                     ulong process_id, uint ordinal)
+{
+  if (read_nth_attr(attrs, attrs_length, cs, ordinal,
                     m_row.m_attr_name, (uint) sizeof(m_row.m_attr_name),
                     &m_row.m_attr_name_length,
                     m_row.m_attr_value, (uint) sizeof(m_row.m_attr_value),
                     &m_row.m_attr_value_length))
   {
-    /* we don't expect internal threads to have connection attributes */
-    if (pfs->m_processlist_id == 0)
-	return;
-
     m_row.m_ordinal_position= ordinal;
-    m_row.m_process_id= pfs->m_processlist_id;
-
+    m_row.m_process_id= process_id;
     m_row_exists= true;
   }
 }

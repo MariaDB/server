@@ -4332,6 +4332,14 @@ static int init_common_variables()
     buffered_logs.flush();
     exit(opt_err);
   }
+#if defined(WITH_PERFSCHEMA_STORAGE_ENGINE) && !defined(EMBEDDED_LIBRARY)
+  /*
+    With performance_schema=OFF, initialize it with zero sizing,
+    so that the inexpensive (perpetual) tables still work.
+  */
+  if (!pfs_param.m_enabled && !opt_abort && !opt_bootstrap)
+    initialize_performance_schema(&pfs_param);
+#endif
   if (IS_SYSVAR_AUTOSIZE(&server_version_ptr))
     set_server_version(server_version, sizeof(server_version));
 

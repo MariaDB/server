@@ -1,0 +1,15 @@
+--echo #
+--echo # MDEV-35862 Enable "inexpensive" PERFORMANCE_SCHEMA tables even when
+--echo # "performance_schema=OFF"
+--echo #
+
+SELECT @@performance_schema;
+
+--source suite/perfschema/t/connect_attrs.test
+
+# Rows read back by position (filesort)
+SELECT ATTR_NAME FROM performance_schema.session_account_connect_attrs
+WHERE PROCESSLIST_ID = CONNECTION_ID()
+AND ATTR_NAME IN ('_os', '_client_name', '_pid',
+'_client_version', '_platform', 'program_name')
+ORDER BY ATTR_NAME;

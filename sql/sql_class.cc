@@ -1689,6 +1689,44 @@ bool THD::set_db(const LEX_CSTRING *new_db)
   return result;
 }
 
+/**
+  Keep a copy of the connection attributes, for the performance schema
+  tables when the thread is not instrumented (MDEV-35862).
+*/
+void THD::set_connect_attrs(const char *attrs, uint length, uint cs_number)
+{
+  char *tmp= (char*) my_memdup(PSI_INSTRUMENT_ME, attrs, length, MYF(0));
+  mysql_mutex_lock(&LOCK_thd_data);
+  char *old= connect_attrs.attrs;
+  connect_attrs.attrs= tmp;
+  connect_attrs.attrs_length= tmp ? length : 0;
+  connect_attrs.cs_number= cs_number;
+  mysql_mutex_unlock(&LOCK_thd_data);
+  my_free(old);
+}
+
+
+/** Same as set_connect_attrs(), for the account of the session. */
+void THD::set_connect_account(const char *user, uint user_length,
+                              const char *host, uint host_length)
+{
+  char *tmp= (char*) my_malloc(PSI_INSTRUMENT_ME, user_length + host_length,
+                               MYF(0));
+  if (tmp)
+  {
+    if (user_length)
+      memcpy(tmp, user, user_length);
+    memcpy(tmp + user_length, host, host_length);
+  }
+  mysql_mutex_lock(&LOCK_thd_data);
+  char *old= connect_attrs.account;
+  connect_attrs.account= tmp;
+  connect_attrs.user_length= tmp ? user_length : 0;
+  connect_attrs.host_length= tmp ? host_length : 0;
+  mysql_mutex_unlock(&LOCK_thd_data);
+  my_free(old);
+}
+
 
 /**
    Set the current database
@@ -1821,6 +1859,9 @@ void THD::free_connection()
   DBUG_ASSERT(free_connection_done == 0);
   my_free(const_cast<char*>(db.str));
   db= null_clex_str;
+  my_free(connect_attrs.attrs);
+  my_free(connect_attrs.account);
+  connect_attrs= {};
 #ifndef EMBEDDED_LIBRARY
   if (net.vio)
     vio_delete(net.vio);

@@ -22,6 +22,7 @@
 
 #include <my_global.h>
 #include "table_session_account_connect_attrs.h"
+#include "sql_class.h"
 
 THR_LOCK table_session_account_connect_attrs::m_table_lock;
 
@@ -47,7 +48,7 @@ table_session_account_connect_attrs::m_share=
                       "ATTR_VALUE VARCHAR(1024) comment 'Attribute value.',"
                       "ORDINAL_POSITION INT comment 'Order in which attribute was added to the connection attributes.'"
                       ") CHARACTER SET utf8 COLLATE utf8_bin") },
-  false, /* m_perpetual */
+  true, /* m_perpetual */
   false, /* m_optional */
   &m_share_state
 };
@@ -86,4 +87,20 @@ table_session_account_connect_attrs::thread_fits(PFS_thread *thread)
     return false;
 
   return true;
+}
+
+bool
+table_session_account_connect_attrs::thd_fits(THD *thd)
+{
+  const THD::Connect_attrs &mine= current_thd->connect_attrs;
+  const THD::Connect_attrs &other= thd->connect_attrs;
+
+  /* Sessions that are not authenticated yet have no account */
+  if (mine.account == NULL || other.account == NULL)
+    return false;
+
+  return mine.user_length == other.user_length &&
+         mine.host_length == other.host_length &&
+         !memcmp(mine.account, other.account,
+                 mine.user_length + mine.host_length);
 }

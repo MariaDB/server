@@ -68,7 +68,7 @@ table_replication_applier_status_by_coordinator::m_share=
   "LAST_ERROR_TIMESTAMP TIMESTAMP(0) not null comment 'Timestamp that shows when the most recent SQL/coordinator error occurred.',"
   "LAST_SEEN_TRANSACTION CHAR(57) not null comment 'The transaction the worker has last seen.',"
   "LAST_TRANS_RETRY_COUNT INTEGER not null comment 'Total number of retries attempted by last transaction.')") },
-  false, /* m_perpetual */
+  true, /* m_perpetual */
   false, /* m_optional */
   &m_share_state
 };

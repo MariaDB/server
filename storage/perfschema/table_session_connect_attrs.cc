@@ -47,7 +47,7 @@ table_session_connect_attrs::m_share=
                       "ATTR_VALUE VARCHAR(1024) comment 'Attribute value.',"
                       "ORDINAL_POSITION INT comment 'Order in which attribute was added to the connection attributes.'"
                       ") CHARACTER SET utf8 COLLATE utf8_bin") },
-  false, /* m_perpetual */
+  true, /* m_perpetual */
   false, /* m_optional */
   &m_share_state
 };

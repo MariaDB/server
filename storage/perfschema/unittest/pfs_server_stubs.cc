@@ -61,3 +61,16 @@ enum sys_var::where get_sys_var_value_origin(void *ptr)
 }
 
 MY_TIMER_INFO sys_timer_info;
+
+MYSQL_THD _current_thd()
+{
+  return NULL;
+}
+
+void THD::set_connect_attrs(const char *, uint, uint)
+{
+}
+
+void THD::set_connect_account(const char *, uint, const char *, uint)
+{
+}

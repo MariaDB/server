@@ -305,7 +305,10 @@ void pfs_automated_sizing(PFS_global_param *param)
     SYSVAR_AUTOSIZE(param->m_prepared_stmt_sizing, 0);
     SYSVAR_AUTOSIZE(param->m_events_transactions_history_sizing, 0);
     SYSVAR_AUTOSIZE(param->m_events_transactions_history_long_sizing, 0);
-    SYSVAR_AUTOSIZE(param->m_session_connect_attrs_sizing, 0);
+    /* Connection attributes are still kept, in THD (MDEV-35862) */
+    if (param->m_session_connect_attrs_sizing < 0)
+      SYSVAR_AUTOSIZE(param->m_session_connect_attrs_sizing,
+                      small_data.m_session_connect_attrs_sizing);
     SYSVAR_AUTOSIZE(param->m_statement_stack_sizing, 0);
     SYSVAR_AUTOSIZE(param->m_memory_class_sizing, 0);
     SYSVAR_AUTOSIZE(param->m_metadata_lock_sizing, 0);

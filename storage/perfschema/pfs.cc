@@ -2409,7 +2409,14 @@ void pfs_set_thread_account_v1(const char *user, int user_len,
   host_len= MY_MIN(host_len, static_cast<int>(sizeof(pfs->m_hostname)));
 
   if (unlikely(pfs == NULL))
+  {
+    /* performance_schema=OFF: keep it in THD (MDEV-35862) */
+    THD *thd;
+    if (!pfs_enabled && session_connect_attrs_size_per_thread > 0 &&
+        (thd= current_thd))
+      thd->set_connect_account(user, user_len, host, host_len);
     return;
+  }
 
   pfs->m_session_lock.allocated_to_dirty(& dirty_state);
 
@@ -6461,27 +6468,35 @@ int pfs_set_thread_connect_attrs_v1(const char *buffer, uint length,
 
   assert(buffer != NULL);
 
-  if (likely(thd != NULL) && session_connect_attrs_size_per_thread > 0)
+  if (session_connect_attrs_size_per_thread == 0 ||
+      (thd == NULL && pfs_enabled))
+    return 0;
+
+  const CHARSET_INFO *cs = static_cast<const CHARSET_INFO *> (from_cs);
+
+  /* copy from the input buffer as much as we can fit */
+  uint copy_size= (uint)(length < session_connect_attrs_size_per_thread ?
+                         length : session_connect_attrs_size_per_thread);
+  if (likely(thd != NULL))
   {
     pfs_dirty_state dirty_state;
-    const CHARSET_INFO *cs = static_cast<const CHARSET_INFO *> (from_cs);
-
-    /* copy from the input buffer as much as we can fit */
-    uint copy_size= (uint)(length < session_connect_attrs_size_per_thread ?
-                           length : session_connect_attrs_size_per_thread);
     thd->m_session_lock.allocated_to_dirty(& dirty_state);
     memcpy(thd->m_session_connect_attrs, buffer, copy_size);
     thd->m_session_connect_attrs_length= copy_size;
     thd->m_session_connect_attrs_cs_number= cs->number;
     thd->m_session_lock.dirty_to_allocated(& dirty_state);
-
-    if (copy_size == length)
-      return 0;
-
-    session_connect_attrs_lost++;
-    return 1;
   }
-  return 0;
+  else if (THD *server_thd= current_thd)
+  {
+    /* performance_schema=OFF: keep them in THD (MDEV-35862) */
+    server_thd->set_connect_attrs(buffer, copy_size, cs->number);
+  }
+
+  if (copy_size == length)
+    return 0;
+
+  session_connect_attrs_lost++;
+  return 1;
 }
 
 void pfs_register_memory_v1(const char *category,

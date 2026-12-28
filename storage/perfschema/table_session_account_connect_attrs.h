@@ -47,6 +47,7 @@ public:
 
 protected:
   bool thread_fits(PFS_thread *thread) override;
+  bool thd_fits(THD *thd) override;
 
 private:
   /** Table share lock. */
