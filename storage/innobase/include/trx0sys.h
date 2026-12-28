@@ -933,6 +933,12 @@ public:
   This covers the case that no recovered transaction acquired any. */
   ATTRIBUTE_COLD void recovery_prune() noexcept;
 
+  /** Copy the metadata locks of a transaction in the XA PREPARED state
+  whose connection is going away, to protect the tables until the
+  transaction is completed.
+  @param trx  transaction that is still attached to its connection */
+  ATTRIBUTE_COLD void recovery_acquire(const trx_t &trx) noexcept;
+
   /** Release the metadata locks that were acquired for a transaction
   that was recovered. Does nothing for any other transaction, or if no
   recovered transaction holds metadata locks.

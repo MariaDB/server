@@ -13,13 +13,9 @@ SET GLOBAL innodb_fast_shutdown = 0;
 # restart
 SET GLOBAL innodb_max_dirty_pages_pct_lwm=0,innodb_max_dirty_pages_pct=0;
 SET GLOBAL innodb_max_dirty_pages_pct=99;
-connect  dml,localhost,root,,;
-XA START 'x';
+begin;
 insert into t1 values(6, repeat('%', @@innodb_page_size/2));
-XA END 'x';
-XA PREPARE 'x';
-disconnect dml;
-connection default;
+rollback;
 flush table t1 for export;
 # Kill the server
 # restart
@@ -37,7 +33,9 @@ f1	f2
 5	............
 SET GLOBAL innodb_max_dirty_pages_pct_lwm=0,innodb_max_dirty_pages_pct=0;
 SET GLOBAL innodb_max_dirty_pages_pct=99;
-XA ROLLBACK 'x';
+begin;
+insert into t1 values(6, repeat('%', @@innodb_page_size/2));
+rollback;
 FLUSH TABLE t1 FOR EXPORT;
 # Kill the server
 # restart
