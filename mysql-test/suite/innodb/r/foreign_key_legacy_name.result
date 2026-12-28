@@ -1,0 +1,37 @@
+# MDEV-44585 Duplicate foreign key name after upgrade
+CREATE TABLE parent (id INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE child (id INT PRIMARY KEY, fk INT, KEY (fk)) ENGINE=InnoDB;
+SET foreign_key_checks=0;
+SET debug_dbug='+d,innodb_legacy_foreign_id';
+ALTER TABLE child ADD CONSTRAINT my_fk FOREIGN KEY (fk) REFERENCES parent(id),
+ALGORITHM=INPLACE;
+SET debug_dbug='-d,innodb_legacy_foreign_id';
+ALTER TABLE child ADD CONSTRAINT my_fk FOREIGN KEY (fk) REFERENCES parent(id),
+ALGORITHM=INPLACE;
+ERROR HY000: Duplicate FOREIGN KEY constraint name 'my_fk'
+SET foreign_key_checks=1;
+ALTER TABLE child ADD CONSTRAINT my_fk FOREIGN KEY (fk) REFERENCES parent(id);
+ERROR HY000: Duplicate FOREIGN KEY constraint name 'my_fk'
+ALTER TABLE child ADD CONSTRAINT my_fk FOREIGN KEY (fk) REFERENCES parent(id),
+ALGORITHM=COPY;
+ERROR HY000: Duplicate FOREIGN KEY constraint name 'my_fk'
+SELECT COUNT(*) AS constraint_count
+FROM information_schema.REFERENTIAL_CONSTRAINTS
+WHERE CONSTRAINT_SCHEMA=DATABASE() AND TABLE_NAME='child'
+AND CONSTRAINT_NAME='my_fk';
+constraint_count
+1
+ALTER TABLE child ADD CONSTRAINT other_fk FOREIGN KEY (fk) REFERENCES parent(id);
+CREATE TABLE child2 (id INT PRIMARY KEY, fk INT) ENGINE=InnoDB;
+ALTER TABLE child2 ADD CONSTRAINT my_fk FOREIGN KEY (fk) REFERENCES parent(id);
+ALTER TABLE child DROP FOREIGN KEY my_fk,
+ADD CONSTRAINT my_fk FOREIGN KEY (fk) REFERENCES parent(id), ALGORITHM=COPY;
+SELECT TABLE_NAME, CONSTRAINT_NAME
+FROM information_schema.REFERENTIAL_CONSTRAINTS
+WHERE CONSTRAINT_SCHEMA=DATABASE() AND TABLE_NAME IN ('child','child2')
+ORDER BY TABLE_NAME, CONSTRAINT_NAME;
+TABLE_NAME	CONSTRAINT_NAME
+child	my_fk
+child	other_fk
+child2	my_fk
+DROP TABLE child2, child, parent;

@@ -2904,13 +2904,17 @@ innobase_init_foreign(
 			mem_heap_alloc(foreign->heap, s));
 		snprintf(foreign->id, s, "%s\377%s",
 			 table->name.m_name, constraint_name);
+		DBUG_EXECUTE_IF("innodb_legacy_foreign_id",
+			snprintf(foreign->id, s, "%.*s/%s",
+				 int(table->name.dblen()), table->name.m_name,
+				 constraint_name););
 
-		/* Check if any existing foreign key has the same id,
-		this is needed only if user supplies the constraint name */
-
-		if (table->foreign_set.find(foreign)
-		    != table->foreign_set.end()) {
-			return(false);
+		/* Compare SQL constraint names because dictionary ids created
+		before MariaDB 12.1 have a different prefix. */
+		for (const dict_foreign_t* existing : table->foreign_set) {
+			if (!strcmp(existing->sql_id(), constraint_name)) {
+				return false;
+			}
 		}
         }
 
