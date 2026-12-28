@@ -397,6 +397,10 @@ public:
       resize_write_low<mmap>(lsn, end, len, seq);
   }
 
+  /** Note that a LOG_ARCHIVE_NAME is actually in circular format
+  (ib_logfile0). */
+  inline void archive_circular_recovery() noexcept;
+
   /** SET GLOBAL innodb_log_archive
   @param archive  the new value of innodb_log_archive
   @param thd      SQL connection */

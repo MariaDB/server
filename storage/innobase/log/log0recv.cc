@@ -1760,6 +1760,26 @@ ATTRIBUTE_COLD static bool log_file_is_zero() noexcept
     !memcmp_aligned<512>(log_sys.buf, field_ref_zero, size);
 }
 
+inline void log_t::archive_circular_recovery() noexcept
+{
+  archive= false;
+  if (is_mmap_writeable())
+  {
+    log.close();
+    mtr_t::finisher_update();
+  }
+  if (resize_log.is_opened())
+  {
+    resize_log.close();
+    ut_ad(!is_mmap() == !resize_buf);
+    if (resize_buf)
+    {
+      my_munmap(resize_buf, size_t(resize_target));
+      resize_buf= nullptr;
+    }
+  }
+}
+
 dberr_t recv_sys_t::find_checkpoint()
 {
   byte *buf;
@@ -1996,16 +2016,7 @@ dberr_t recv_sys_t::find_checkpoint()
             if (recv_check_log_block(buf))
             {
               was_archive= true;
-#ifdef HAVE_PMEM
-              if (log_sys.is_mmap_writeable())
-              {
-                log_sys.log.close();
-                log_sys.archive= false;
-                mtr_t::finisher_update();
-              }
-              else
-#endif
-                log_sys.archive= false;
+              log_sys.archive_circular_recovery();
               file= OS_FILE_CLOSED;
               goto circular_log_recovery;
             }
@@ -5715,10 +5726,32 @@ ATTRIBUTE_COLD bool log_t::archive_rename() noexcept
     return true;
   const lsn_t cap{capacity()};
   const lsn_t lsn= first_lsn + ((recv_sys.lsn - first_lsn) / cap) * cap;
-  const std::string old_name{get_archive_path(lsn)};
+  std::string old_name{get_archive_path(lsn)};
   sql_print_warning("InnoDB: Renaming %.*s to ib_logfile0",
                     int(old_name.size()), old_name.data());
-  return !rename(old_name);
+  if (rename(old_name))
+    return false;
+
+  /* Delete any spare archive log file. */
+  recv_sys_t::archive_map::const_iterator i=
+    recv_sys.log_archive.find(log_sys.get_first_lsn());
+  size_t n{0};
+  for (; i != recv_sys.log_archive.cend(); i++)
+    n++;
+  switch (n) {
+  case 0:
+  case 1:
+    return true;
+  default:
+    sql_print_warning("InnoDB: Found %zu ib_*.log files", n);
+    return false;
+  case 2:
+    i--;
+    old_name= get_archive_path(i->first);
+    const char *name= old_name.c_str();
+    sql_print_warning("InnoDB: Deleting %s", name);
+    return IF_WIN(DeleteFile(name), !unlink(name));
+  }
 }
 
 inline bool recv_sys_t::validate_checkpoint() const noexcept

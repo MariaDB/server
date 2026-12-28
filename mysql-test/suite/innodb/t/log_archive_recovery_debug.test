@@ -85,9 +85,17 @@ SET GLOBAL innodb_fil_make_page_dirty_debug=@space;
 SET GLOBAL innodb_log_checkpoint_now=ON;
 --let $lsn= query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_lsn_current', Value, 1)
 --let $cp=`SELECT $lsn - $lsn0 - $fc`
+
 if (`SELECT $cp <= $fc`)
 {
-  --die Test setup failed: no FILE_MODIFY in the checkpoint
+  DROP TABLE t1, t2;
+  SET GLOBAL innodb_log_archive=OFF;
+  if ($MARIADB_UPGRADE_EXE) {
+    --exec attrib -r $MARIADB_DATADIR/ib_*.log
+  }
+  --remove_files_wildcard $MARIADB_DATADIR ib_*.log
+  evalp SET GLOBAL innodb_log_archive=$archive;
+  --skip Test setup failed: no FILE_MODIFY in the checkpoint $cp <= $fc
 }
 
 --echo # Make the checkpoint end at a multiple of 4096 bytes in the log file
@@ -158,6 +166,9 @@ if ($lsn != $end)
   SET DEBUG_SYNC='now SIGNAL go';
   DROP TABLE t1, t2;
   SET GLOBAL innodb_log_archive=OFF;
+  if ($MARIADB_UPGRADE_EXE) {
+    --exec attrib -r $MARIADB_DATADIR/ib_*.log
+  }
   --remove_files_wildcard $MARIADB_DATADIR ib_*.log
   evalp SET GLOBAL innodb_log_archive=$archive;
   --skip Test setup failed: the log ends at LSN $lsn instead of $end
@@ -183,6 +194,9 @@ if (`SELECT @@innodb_encrypt_log`) {
 }
 --let $restart_noprint=0
 SET GLOBAL innodb_log_archive=OFF;
+if ($MARIADB_UPGRADE_EXE) {
+  --exec attrib -r $MARIADB_DATADIR/ib_*.log
+}
 --remove_files_wildcard $MARIADB_DATADIR ib_*.log
 DROP TABLE t1, t2;
 
@@ -193,6 +207,7 @@ DROP TABLE t1, t2;
 
 call mtr.add_suppression("InnoDB: Did not find any checkpoint after LSN=");
 call mtr.add_suppression("InnoDB: Renaming ib_.*\\.log to ib_logfile0");
+call mtr.add_suppression("InnoDB: Deleting ib_.*\\.log");
 
 SET GLOBAL innodb_log_archive=OFF, innodb_log_file_size=4194304;
 CREATE TABLE t1 (a INT PRIMARY KEY, b VARCHAR(255)) ENGINE=InnoDB
@@ -220,7 +235,7 @@ DROP TABLE t1;
 
 call mtr.add_suppression("InnoDB: Adjusting innodb_log_file_size=");
 
-CREATE TABLE t1 (a SERIAL, b VARCHAR(255)) ENGINE=InnoDB;
+CREATE TABLE t1 (a SERIAL, b LONGBLOB) ENGINE=InnoDB STATS_PERSISTENT=0;
 SET GLOBAL innodb_log_archive=ON;
 --connect con1,localhost,root
 DELIMITER $$;
@@ -252,6 +267,22 @@ INSERT INTO t1 (b) SELECT REPEAT('b', 200) FROM seq_1_to_1000;
 --source include/restart_mysqld.inc
 --let $restart_noprint=0
 evalp SELECT COUNT(*)-$c `expect 0` FROM t1;
+
+TRUNCATE t1;
+INSERT INTO t1 SET b=REPEAT('a', @@innodb_log_file_size);
+SET GLOBAL innodb_log_checkpoint_now=ON;
+
+--connect con1,localhost,root
+SET DEBUG_SYNC='innodb_log_header_rewritten SIGNAL blocked WAIT_FOR ever';
+send SET GLOBAL innodb_log_archive=OFF;
+--connection default
+SET DEBUG_SYNC='now WAIT_FOR blocked';
+--source include/kill_mysqld.inc
+--disconnect con1
+--let $restart_parameters=--skip-innodb-log-archive
+--source include/start_mysqld.inc
+SELECT COUNT(*) FROM t1;
+
 SET GLOBAL innodb_log_archive=OFF;
 if ($MARIADB_UPGRADE_EXE) {
 --exec attrib -r $MARIADB_DATADIR/ib_*.log

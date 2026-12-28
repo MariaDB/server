@@ -1027,6 +1027,7 @@ void log_t::set_archive(my_bool archive, THD *thd) noexcept
       ut_ad(get_sequence_bit(checkpoint));
       ut_ad(get_sequence_bit(get_lsn()));
       header_rewrite(0);
+      DEBUG_SYNC_C("innodb_log_header_rewritten");
       srv_log_file_size= file_size;
       set_capacity();
       IF_WIN(DeleteFile(spare.c_str()), unlink(spare.c_str()));
