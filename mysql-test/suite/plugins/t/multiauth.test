@@ -153,7 +153,7 @@ create user mysqltest1 identified via ed25519 as password("good") OR unix_socket
 show grants for mysqltest1;
 --replace_regex $REGEX_GLOBAL_PRIV
 select json_detailed(priv) from mysql.global_priv where user='mysqltest1';
-select password,plugin,authentication_string from mysql.user where user='mysqltest1';
+select Password,plugin,authentication_string from mysql.user where user='mysqltest1';
 flush privileges;
 show create user mysqltest1;
 set password for mysqltest1 = password('foobar');
