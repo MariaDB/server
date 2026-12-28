@@ -1165,7 +1165,7 @@ static const char *embedded_server_groups[]=
 #ifdef HAVE_READLINE
 static int not_in_history(const char *line);
 static void initialize_readline ();
-static void fix_history(String *final_command);
+static void fix_history(String *final_command, uint server_status);
 #endif
 
 static COMMANDS *find_command(char *name);
@@ -2633,6 +2633,12 @@ static COMMANDS *find_command(char *name)
   DBUG_RETURN((COMMANDS *) 0);
 }
 
+static bool backslash_escapes(char quote, uint server_status)
+{
+  return quote != '`' &&
+         !(quote == '"' && (server_status & SERVER_STATUS_ANSI_QUOTES)) &&
+         !(server_status & SERVER_STATUS_NO_BACKSLASH_ESCAPES);
+}
 
 static bool add_line(String &buffer, char *line, size_t line_length,
                      char *in_string, bool *ml_comment,
@@ -2680,11 +2686,8 @@ static bool add_line(String &buffer, char *line, size_t line_length,
       continue;
     }
 #endif
-    if (!*ml_comment && inchar == '\\' && *in_string != '`' &&
-        !(*in_string == '"' &&
-          (mysql.server_status & SERVER_STATUS_ANSI_QUOTES)) &&
-        !(*in_string &&
-          (mysql.server_status & SERVER_STATUS_NO_BACKSLASH_ESCAPES)))
+    if (!*ml_comment && inchar == '\\' &&
+        (!*in_string || backslash_escapes(*in_string, mysql.server_status)))
     {
       // Found possible one character command like \c
 
@@ -2912,8 +2915,8 @@ static bool add_line(String &buffer, char *line, size_t line_length,
   {
     uint length=(uint) (out-line);
 
-    if (!truncated && (!is_delimiter_command(line, length) ||
-                       (*in_string || *ml_comment)))
+    if (!truncated && (!is_delimiter_command(line, length) || *in_string ||
+                       *ml_comment || *ss_comment == SSC_HINT))
     {
       /* 
         Don't add a new line in case there's a DELIMITER command to be 
@@ -2965,8 +2968,31 @@ extern "C" char *no_completion()
   return 0;					/* No filename completion */
 }
 
+/* Joining lines can extend a hint comment or change a quoted name. */
+static bool hint_needs_newlines(const char *p, const char *end)
+{
+  char quote= 0;
+  for (; p < end; p+= charset_info->charlen_fix(p, end))
+  {
+    if (quote)
+    {
+      if (*p == quote)
+        quote= 0;
+      else if (*p == '\n')
+        return true;
+    }
+    else if (*p == '`' || *p == '"')
+      quote= *p;
+    else if (end - p >= 3 && p[0] == '-' && p[1] == '-' &&
+             (my_isspace(charset_info, p[2]) ||
+              my_iscntrl(charset_info, p[2])))
+      return true;
+  }
+  return false;
+}
+
 /*	glues pieces of history back together if in pieces   */
-static void fix_history(String *final_command) 
+static void fix_history(String *final_command, uint server_status)
 {
   int total_lines = 1;
   char *ptr = final_command->c_ptr();
@@ -2976,6 +3002,25 @@ static void fix_history(String *final_command)
   /* find out how many lines we have and remove newlines */
   while (*ptr != '\0') 
   {
+    /* Quotes in ordinary comments and hints do not affect SQL quoting.
+       Executable comments still contain SQL. */
+    if (!str_char && ptr[0] == '/' && ptr[1] == '*' && ptr[2] != '!' &&
+        !(ptr[2] == 'M' && ptr[3] == '!'))
+    {
+      const char *end= strstr(ptr + 2, "*/");
+      if (!end)
+        end= ptr + strlen(ptr);
+      bool keep_newlines= ptr[2] == '+' && hint_needs_newlines(ptr + 3, end);
+      if (*end)
+        end+= 2;
+      for (; ptr < end; ptr++)
+      {
+        if (*ptr == '\n')
+          total_lines++;
+        fixed_buffer.append(*ptr == '\n' && !keep_newlines ? ' ' : *ptr);
+      }
+      continue;
+    }
     switch (*ptr) {
       /* string character */
     case '"':
@@ -2997,20 +3042,22 @@ static void fix_history(String *final_command)
       break;
     case '\\':
       fixed_buffer.append('\\');
-      /* need to see if the backslash is escaping anything */
-      if (str_char) 
-      {
-	ptr++;
-	/* special characters that need escaping */
-	if (*ptr == '\'' || *ptr == '"' || *ptr == '\\')
-	  fixed_buffer.append(ptr,1);
-	else
-	  ptr--;
-      }
+      /* Like add_line(), escape one byte. Count newlines above. */
+      if (str_char && backslash_escapes(str_char, server_status) && ptr[1] &&
+          ptr[1] != '\n')
+        fixed_buffer.append(*++ptr);
       break;
-      
+
     default:
-      fixed_buffer.append(ptr,1);
+      /* A multibyte character can contain a quote or backslash byte. */
+      if ((uchar) *ptr >= 0x80)
+      {
+        uint len= charset_info->charlen_fix(ptr, final_command->end());
+        fixed_buffer.append(ptr, len);
+        ptr+= len;
+        continue;
+      }
+      fixed_buffer.append(ptr, 1);
     }
     ptr++;
   }
@@ -3573,7 +3620,7 @@ static int com_clear(String *buffer,char *)
 {
 #ifdef HAVE_READLINE
   if (status.add_to_history)
-    fix_history(buffer);
+    fix_history(buffer, mysql.server_status);
 #endif
   buffer->length(0);
   return 0;
@@ -3671,6 +3718,10 @@ static int com_go(String *buffer, char *)
     return 0;
   }
 
+#ifdef HAVE_READLINE
+  /* The statement itself may change sql_mode. */
+  const uint server_status= mysql.server_status;
+#endif
   timer= microsecond_interval_timer();
   executing_query= 1;
   error= mysql_real_query_for_lazy(buffer->ptr(),buffer->length());
@@ -3681,7 +3732,7 @@ static int com_go(String *buffer, char *)
     const char *delim= output_plain ? "\\S" : vertical ? "\\G" : delimiter;
     buffer->append(delim, strlen(delim));
     /* Append final command onto history */
-    fix_history(buffer);
+    fix_history(buffer, server_status);
   }
 #endif
 

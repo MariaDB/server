@@ -78,3 +78,75 @@ id	data
 trig	12
 set global sql_mode=default;
 End of 5.0 tests
+#
+# MDEV-41606 Client handling of line comments in optimizer hints
+#
+CREATE TABLE t1 (a INT, KEY(a));
+INSERT INTO t1 VALUES (1),(2),(3);
+--------------
+EXPLAIN EXTENDED SELECT /*+ NO_INDEX(t1) -- note */ a FROM t1
+--------------
+
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	3	100.00	
+Note (Code 1003): select /*+ NO_INDEX(`t1`@`select#1`) */ `test`.`t1`.`a` AS `a` from `test`.`t1`
+--------------
+SELECT 2
+--------------
+
+2
+--------------
+EXPLAIN EXTENDED SELECT /*+-- don't split; keep this line
+  NO_INDEX(
+delimiter-- table name
+a) */ a FROM t1 AS delimiter WHERE a= 2
+--------------
+
+1	SIMPLE	delimiter	ALL	NULL	NULL	NULL	NULL	3	100.00	Using where
+Note (Code 1003): select /*+ NO_INDEX(`delimiter`@`select#1` `a`) */ `test`.`delimiter`.`a` AS `a` from `test`.`t1` `delimiter` where `test`.`delimiter`.`a` = 2
+--------------
+EXPLAIN EXTENDED SELECT /*+ NO_INDEX(t1) -- note */ a FROM t1
+--------------
+
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	3	100.00	
+Note (Code 1003): select /*+ NO_INDEX(`t1`@`select#1`) */ `test`.`t1`.`a` AS `a` from `test`.`t1`
+--------------
+SELECT 2
+--------------
+
+2
+--------------
+EXPLAIN EXTENDED SELECT /*+-- don't split; keep this line
+  NO_INDEX(
+delimiter-- table name
+a) */ a FROM t1 AS delimiter WHERE a= 2
+--------------
+
+1	SIMPLE	delimiter	ALL	NULL	NULL	NULL	NULL	3	100.00	Using where
+Note (Code 1003): select /*+ NO_INDEX(`delimiter`@`select#1` `a`) */ `test`.`delimiter`.`a` AS `a` from `test`.`t1` `delimiter` where `test`.`delimiter`.`a` = 2
+--------------
+EXPLAIN EXTENDED SELECT /*+ QB_NAME("a""-- kept")--<SOH>
+  NO_INDEX(t1) */ a FROM t1 WHERE a= 2
+--------------
+
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	3	100.00	Using where
+Note (Code 1003): select /*+ QB_NAME(`a"-- kept`) NO_INDEX(`t1`@`a"-- kept`) */ `test`.`t1`.`a` AS `a` from `test`.`t1` where `test`.`t1`.`a` = 2
+--------------
+EXPLAIN EXTENDED SELECT /*+ QB_NAME(`a``-- kept`)--
+  NO_INDEX(t1) */ a FROM t1 WHERE a= 2
+--------------
+
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	3	100.00	Using where
+Note (Code 1003): select /*+ QB_NAME(`a``-- kept`) NO_INDEX(`t1`@`a``-- kept`) */ `test`.`t1`.`a` AS `a` from `test`.`t1` where `test`.`t1`.`a` = 2
+1
+Warning (Code 1064): Optimizer hint syntax error near '--x */ 1' at line 1
+2
+Warning (Code 1064): Optimizer hint syntax error near '--*/ 2' at line 1
+3
+Warning (Code 1064): Optimizer hint syntax error near '- */ 3' at line 1
+4
+Warning (Code 1064): Optimizer hint syntax error near ''bad-- comment */ 4' at line 1
+1
+Warning (Code 1064): Optimizer hint syntax error near '" */ 1' at line 1
+3
+DROP TABLE t1;
+# End of 13.3 tests
