@@ -1,5 +1,5 @@
 /* Copyright (C) 2008-2020 Kentoku Shiba
-   Copyright (C) 2019, 2022, MariaDB Corporation.
+   Copyright (C) 2019, 2026, MariaDB plc.
 
   This program is free software; you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -803,6 +803,8 @@ public:
   virtual void first() = 0;
   /* Move to the next field result. */
   virtual void next() = 0;
+  /* True after the last field of the row */
+  virtual bool is_end() = 0;
   virtual bool is_null() = 0;
   virtual int val_int() = 0;
   virtual double val_real() = 0;

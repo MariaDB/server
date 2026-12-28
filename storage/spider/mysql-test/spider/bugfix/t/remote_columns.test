@@ -1,0 +1,42 @@
+--source include/have_debug.inc
+--echo #
+--echo # MDEV-44590 ASAN heap-buffer-overflow in remote engines when a result set of a remote query has fewer columns than the local table
+--echo #
+--disable_query_log
+--disable_result_log
+--source ../../t/test_init.inc
+--enable_result_log
+--enable_query_log
+set spider_same_server_link=1;
+evalp create server srv foreign data wrapper mysql options (socket "$MASTER_1_MYSOCK", database 'test', user 'root');
+create table t1 (a int primary key, b varchar(100), c text);
+insert t1 values (1,'foo','bar'),(2,'abc','def');
+create table t2 (a int primary key, b varchar(100), c text) engine=spider comment='wrapper "mysql", srv "srv", table "t1"';
+select * from t2;
+
+# this connection uses its own debug settings, not the global ones
+set debug_dbug='';
+set @old_dbug=@@global.debug_dbug;
+set global debug_dbug='+d,send_one_column';
+--error 12710
+select * from t2;
+--error 12710
+select * from t2 where a=1;
+--error 12710
+select * from t2 order by c;
+--error 12710
+select min(a), max(b) from t2;
+set spider_quick_mode=3;
+--error 12710
+select * from t2;
+set global debug_dbug=@old_dbug;
+select * from t2;
+
+drop table t2, t1;
+drop server srv;
+--disable_query_log
+--disable_result_log
+--source ../../t/test_deinit.inc
+--enable_result_log
+--enable_query_log
+--echo # End of 10.11 tests

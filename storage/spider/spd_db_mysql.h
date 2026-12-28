@@ -1,4 +1,5 @@
 /* Copyright (C) 2012-2018 Kentoku Shiba
+   Copyright (c) 2026, MariaDB plc.
 
   This program is free software; you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -257,6 +258,7 @@ public:
   ) override;
   void first() override;
   void next() override;
+  bool is_end() override;
   bool is_null() override;
   int val_int() override;
   double val_real() override;
