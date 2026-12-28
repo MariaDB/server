@@ -188,6 +188,9 @@ int ha_federatedx_derived_handler::next_row()
   if ((rc= txn->acquire(share, table->in_use, TRUE, iop)))
     DBUG_RETURN(rc);
 
+  if ((*iop)->get_num_fields(stored_result) != table->s->fields)
+    DBUG_RETURN(HA_FEDERATEDX_ERROR_WITH_REMOTE_SYSTEM);
+
   if (!(row= (*iop)->fetch_row(stored_result)))
     DBUG_RETURN(HA_ERR_END_OF_FILE);
 
@@ -331,6 +334,9 @@ int ha_federatedx_select_handler::next_row()
 
   if ((rc= txn->acquire(share, table->in_use, TRUE, iop)))
     DBUG_RETURN(rc);
+
+  if ((*iop)->get_num_fields(stored_result) != table->s->fields)
+    DBUG_RETURN(HA_FEDERATEDX_ERROR_WITH_REMOTE_SYSTEM);
 
   if (!(row= (*iop)->fetch_row(stored_result)))
     DBUG_RETURN(HA_ERR_END_OF_FILE);
