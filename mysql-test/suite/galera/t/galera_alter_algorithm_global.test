@@ -1,0 +1,31 @@
+#
+# MDEV-44447 Galera - an ALTER TABLE that a node refuses because of
+# alter_algorithm=INSTANT is carried out on the other nodes, and the next
+# INSERT makes a node leave the cluster
+#
+# Node 2 starts with alter_algorithm=INSTANT. It must run a replicated
+# statement with the value of the session that issued it, not with its own
+# global value.
+#
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+--connection node_2
+SELECT @@global.alter_algorithm;
+
+--echo # Node 1 allows the statements, and node 2 runs them
+--connection node_1
+SELECT @@global.alter_algorithm;
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+ALTER TABLE t1 MODIFY b BIGINT;
+CREATE INDEX kb ON t1 (b);
+INSERT INTO t1 VALUES (1, 5000000000);
+
+--connection node_2
+SHOW STATUS LIKE 'wsrep_cluster_size';
+SHOW CREATE TABLE t1;
+SELECT * FROM t1;
+
+--connection node_1
+DROP TABLE t1;
+--source include/galera_end.inc

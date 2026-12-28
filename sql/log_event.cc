@@ -1430,6 +1430,7 @@ code_name(int code)
   case Q_XID: return "XID";
   case Q_GTID_FLAGS3: return "Q_GTID_FLAGS3";
   case Q_WSREP_INVOKER: return "Q_WSREP_INVOKER";
+  case Q_WSREP_ALTER_ALGORITHM: return "Q_WSREP_ALTER_ALGORITHM";
   }
   snprintf(buf, sizeof(buf), "CODE#%d", code);
   return buf;
@@ -1708,6 +1709,11 @@ Query_log_event::Query_log_event(const uchar *buf, size_t event_len,
       wsrep_invoker= true;
       break;
     }
+    case Q_WSREP_ALTER_ALGORITHM:
+      CHECK_SPACE(pos, end, 1);
+      wsrep_alter_algorithm= *pos++;
+      wsrep_alter_algorithm_inited= true;
+      break;
     default:
       /* That's why you must write status vars in growing order of code */
       DBUG_PRINT("info",("Query_log_event has unknown status vars (first has\

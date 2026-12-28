@@ -2671,6 +2671,16 @@ int wsrep_to_buf_helper(
     ev.wsrep_host= { ctx->priv_host, strlen(ctx->priv_host) };
     ev.wsrep_role= { ctx->priv_role, strlen(ctx->priv_role) };
   }
+  else
+  {
+    /*
+      A statement that alters a table is sent before mysql_alter_table()
+      checks the algorithm. The applier must do the check with the value of
+      this session. Other statements do not use the value.
+    */
+    ev.wsrep_alter_algorithm_inited= true;
+    ev.wsrep_alter_algorithm= uint8(thd->variables.alter_algorithm);
+  }
   if (!ret && writer.write(&ev)) ret= 1;
   if (!ret && wsrep_write_cache_buf(&tmp_io_cache, buf, buf_len)) ret= 1;
   close_cached_file(&tmp_io_cache);
