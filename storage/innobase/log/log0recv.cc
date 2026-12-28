@@ -3904,6 +3904,7 @@ void log_t::archived_mmap_switch_recovery_complete(bool discard) noexcept
   {
     if (discard)
     {
+    discard:
       my_munmap(resize_buf, size_t(resize_target));
       resize_buf= nullptr;
       resize_log.close();
@@ -3918,6 +3919,9 @@ void log_t::archived_mmap_switch_recovery_complete(bool discard) noexcept
   }
   else
   {
+    if (const lsn_t start{recv_sys.recovery_start})
+      if (start == last_checkpoint_lsn)
+        goto discard;
     std::swap(buf, resize_buf);
     std::swap(log, resize_log);
   }
@@ -3950,7 +3954,7 @@ recv_sys_t::parse_mtr_result recv_sys_t::parse_mmap(bool if_exists)
       return GOT_EOF;
     }
     recv_warp s{&log_sys.buf[recv_sys.offset]};
-    auto r= recv_sys.parse<recv_warp,storing,format>(s,if_exists);
+    r= recv_sys.parse<recv_warp,storing,format>(s, if_exists);
     if (UNIV_LIKELY(r != GOT_OOM))
       /* Ignore the next file if the log ends within the current one. */
       log_sys.archived_mmap_switch_recovery_complete
@@ -5226,8 +5230,9 @@ recv_scan_log(const bool last_phase, const recv_sys_t::parser *parser) noexcept
 
           if (log_sys.archive)
           {
-            if (archive_switch && uint16_t(~log_sys.next_checkpoint_no))
-              log_sys.archived_switch_recovery_complete(false);
+            if (archive_switch)
+              log_sys.archived_switch_recovery_complete
+                (!uint16_t(~log_sys.next_checkpoint_no));
           }
           else
           {
