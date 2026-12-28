@@ -551,4 +551,52 @@ drop user foo@localhost;
 drop database db;
 drop table t1;
 
+--echo #
+--echo # MDEV-44593 CREATE TABLE ... VALUES doesn't require the SELECT privilege for tables used in subqueries
+--echo #
+create table t1 (a int, b int);
+insert t1 values (1,10),(2,20);
+create database db1;
+create user foo@localhost;
+grant all on db1.* to foo@localhost;
+
+connect foo,localhost,foo,,db1;
+--error ER_TABLEACCESS_DENIED_ERROR
+create table t2 as select (select max(a) from test.t1);
+--error ER_TABLEACCESS_DENIED_ERROR
+create table t2 as values ((select max(a) from test.t1));
+--error ER_TABLEACCESS_DENIED_ERROR
+create temporary table t2 as values ((select max(a) from test.t1));
+--error ER_TABLEACCESS_DENIED_ERROR
+create table t2 as values (0) union select count(*) from test.t1;
+--error ER_TABLEACCESS_DENIED_ERROR
+create table t2 as with x as (select a from test.t1) values ((select max(a) from x));
+--error ER_TABLEACCESS_DENIED_ERROR
+execute immediate 'create table t2 as values ((select max(a) from test.t1))';
+create table t2 as values (1),(2);
+create table t3 as values ((select max(`1`) from t2));
+drop table t2, t3;
+
+connection default;
+grant select (a) on t1 to foo@localhost;
+connection foo;
+create table t2 as values ((select max(a) from test.t1));
+drop table t2;
+--error ER_COLUMNACCESS_DENIED_ERROR
+create table t2 as values ((select max(b) from test.t1));
+create procedure p1() create or replace table t2 as values ((select max(a) from test.t1));
+call p1();
+call p1();
+select * from t2;
+connection default;
+revoke select (a) on t1 from foo@localhost;
+connection foo;
+--error ER_TABLEACCESS_DENIED_ERROR
+call p1();
+disconnect foo;
+connection default;
+drop user foo@localhost;
+drop database db1;
+drop table t1;
+
 --echo # End of 10.11 tests

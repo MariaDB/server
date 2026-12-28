@@ -10246,9 +10246,9 @@ bool create_table_precheck(THD *thd, TABLE_LIST *tables,
       check_grant(thd, want_priv, create_table, FALSE, 1, FALSE))
     goto err;
 
-  if (select_lex->item_list.elements)
+  if (select_lex->item_list.elements || select_lex->tvc)
   {
-    /* Check permissions for used tables in CREATE TABLE ... SELECT */
+    /* Check permissions for used tables in CREATE TABLE ... SELECT or VALUES */
     if (tables && check_table_access(thd, SELECT_ACL, tables, FALSE,
                                      UINT_MAX, FALSE))
       goto err;
