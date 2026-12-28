@@ -714,6 +714,10 @@ public:
     next_checkpoint_no= number;
   }
 
+  /** @return whether a checkpoint has been found in recovery */
+  bool got_checkpoint() const noexcept
+  { return bool(uint16_t(~next_checkpoint_no)); }
+
   /** Determine the sequence bit at a log sequence number */
   byte get_sequence_bit(lsn_t lsn) const noexcept
   {

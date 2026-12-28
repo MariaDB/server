@@ -1922,7 +1922,7 @@ dberr_t recv_sys_t::find_checkpoint()
            i != start; )
       {
         --i;
-        if (uint16_t(~last_checkpoint_no) &&
+        if (got_checkpoint() &&
             recovery_start && i != found_recovery_start)
         {
           log_sys.unstash_archive_file();
@@ -1940,7 +1940,7 @@ dberr_t recv_sys_t::find_checkpoint()
         }
         read_only= bool(i->second.access);
         ut_ad(log_t::log_access(read_only) == i->second.access);
-        read_only|= !!uint16_t(~last_checkpoint_no);
+        read_only|= got_checkpoint();
         const bool open_read_only{read_only || rpo || srv_read_only_mode};
         file=
           os_file_create_func(log_sys.append_archive_name(path, i->first).
@@ -1960,7 +1960,7 @@ dberr_t recv_sys_t::find_checkpoint()
         }
         const dberr_t err=
           find_checkpoint_archived(i->first, !read_only && i != start);
-        if (!uint16_t(~last_checkpoint_no))
+        if (!got_checkpoint())
         {
           /* Determine the end of checkpoints in the last log file. */
           if (err == DB_SUCCESS)
@@ -3900,7 +3900,7 @@ void log_t::archived_mmap_switch_recovery_complete(bool discard) noexcept
   ut_ad(buf);
   ut_ad(!checkpoint_buf);
 
-  if (uint16_t(~next_checkpoint_no))
+  if (got_checkpoint())
   {
     if (discard)
     {
@@ -5070,7 +5070,7 @@ ATTRIBUTE_COLD void log_t::recovery_rewind(lsn_t lsn) noexcept
 {
   mysql_mutex_assert_owner(&recv_sys.mutex);
   ut_ad(latch_have_wr());
-  ut_ad(uint16_t(~next_checkpoint_no) || !archive);
+  ut_ad(got_checkpoint() || !archive);
   ut_ad(!resize_in_progress());
   ut_ad(!resize_flush_buf);
   ut_ad(recv_sys.file_checkpoint);
@@ -5232,7 +5232,7 @@ recv_scan_log(const bool last_phase, const recv_sys_t::parser *parser) noexcept
           {
             if (archive_switch)
               log_sys.archived_switch_recovery_complete
-                (!uint16_t(~log_sys.next_checkpoint_no));
+                (!log_sys.got_checkpoint());
           }
           else
           {
@@ -5757,7 +5757,7 @@ dberr_t recv_sys_t::find_checkpoint_archived(lsn_t first_lsn, bool silent)
 {
   ut_ad(log_sys.archive);
   ut_ad(!log_sys.checkpoint_buf == log_sys.is_mmap());
-  ut_ad(!uint16_t(~log_sys.next_checkpoint_no));
+  ut_ad(!log_sys.got_checkpoint());
   const byte *buf;
   if (byte *c= log_sys.checkpoint_buf)
   {
@@ -5855,7 +5855,7 @@ dberr_t recv_sys_t::find_checkpoint_archived(lsn_t first_lsn, bool silent)
       log_t::archived_switch_recovery() switched log_sys.log to point
       to the second file, or log_t::archived_mmap_switch_recovery_complete()
       switched both log_sys.log and log_sys.buf. */
-      ut_ad(!uint16_t(~log_sys.next_checkpoint_no));
+      ut_ad(!log_sys.got_checkpoint());
       log_sys.archived_switch_recovery_complete(true);
       break;
     }
