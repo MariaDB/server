@@ -1,0 +1,158 @@
+connection node_2;
+connection node_1;
+connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3;
+connection node_1;
+# mysql.gtid_slave_pos uses InnoDB
+connection node_1;
+SELECT @@GLOBAL.gtid_strict_mode, @@GLOBAL.wsrep_slave_threads;
+@@GLOBAL.gtid_strict_mode	@@GLOBAL.wsrep_slave_threads
+1	8
+CREATE TABLE t2 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+CREATE TABLE t3 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+CREATE PROCEDURE p_insert(tab CHAR(2), trx INT, rows_in_trx INT, first INT)
+BEGIN
+DECLARE i INT DEFAULT 0;
+DECLARE j INT;
+WHILE i < trx DO
+SET j = 0;
+START TRANSACTION;
+WHILE j < rows_in_trx DO
+IF tab = 't2' THEN
+INSERT INTO t2 VALUES (first + i * rows_in_trx + j, i);
+ELSE
+INSERT INTO t3 VALUES (first + i * rows_in_trx + j, i);
+END IF;
+SET j = j + 1;
+END WHILE;
+COMMIT;
+SET i = i + 1;
+END WHILE;
+END|
+connection node_2;
+SELECT @@GLOBAL.gtid_strict_mode, @@GLOBAL.wsrep_slave_threads;
+@@GLOBAL.gtid_strict_mode	@@GLOBAL.wsrep_slave_threads
+1	8
+SET GLOBAL wsrep_trx_fragment_unit = 'rows';
+SET GLOBAL wsrep_trx_fragment_size = 1;
+START SLAVE;
+connection node_3;
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+connection node_1;
+# Transactions of the cluster, with and without streaming replication
+connect node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+CALL p_insert('t2', 100, 2, 0);
+connect node_1b, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_trx_fragment_unit = 'rows';
+SET SESSION wsrep_trx_fragment_size = 5;
+CALL p_insert('t2', 3, 200, 10000);
+connect node_2a, 127.0.0.1, root, , test, $NODE_MYPORT_2;
+SET SESSION wsrep_trx_fragment_size = 0;
+CALL p_insert('t3', 100, 2, 0);
+connect node_2b, 127.0.0.1, root, , test, $NODE_MYPORT_2;
+SET SESSION wsrep_trx_fragment_size = 1;
+CALL p_insert('t3', 50, 3, 10000);
+# Transactions of node 3 with one row and with ten rows
+connection node_3;
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+550
+connection node_1a;
+connection node_1b;
+connection node_2a;
+connection node_2b;
+connection node_1;
+# node_1: t1 has 550 rows
+# node_2: t1 has 550 rows
+# node_3: t1 has 550 rows
+# node_1: t2 has 800 rows
+# node_2: t2 has 800 rows
+# node_1: t3 has 350 rows
+# node_2: t3 has 350 rows
+nodes_have_same_gtids
+1
+# node_1: gtid_slave_pos is 0-3-101
+# node_2: gtid_slave_pos is 0-3-101
+# Restart node 1
+disconnect node_1a;
+disconnect node_1b;
+position_is_correct
+1
+# node_1: t1 has 550 rows
+# node_2: t1 has 550 rows
+# node_3: t1 has 550 rows
+# node_1: t2 has 800 rows
+# node_2: t2 has 800 rows
+# node_1: t3 has 350 rows
+# node_2: t3 has 350 rows
+nodes_have_same_gtids
+1
+# node_1: gtid_slave_pos is 0-3-101
+# node_2: gtid_slave_pos is 0-3-101
+# Restart node 2, its slave continues
+connection node_2;
+STOP SLAVE;
+disconnect node_2a;
+disconnect node_2b;
+STOP SLAVE;
+SET GLOBAL wsrep_trx_fragment_unit = 'rows';
+SET GLOBAL wsrep_trx_fragment_size = 1;
+position_is_correct
+1
+START SLAVE;
+connection node_3;
+INSERT INTO t1 VALUES (1, 2), (2, 2), (3, 2);
+connection node_2;
+# node_1: t1 has 553 rows
+# node_2: t1 has 553 rows
+# node_3: t1 has 553 rows
+nodes_have_same_gtids
+1
+# node_1: gtid_slave_pos is 0-3-102
+# node_2: gtid_slave_pos is 0-3-102
+STOP SLAVE;
+# Move the slave to node 1
+connection node_1;
+START SLAVE;
+connection node_3;
+INSERT INTO t1 VALUES (4, 3), (5, 3), (6, 3);
+connection node_1;
+connection node_2;
+# node_1: t1 has 556 rows
+# node_2: t1 has 556 rows
+# node_3: t1 has 556 rows
+# node_1: t2 has 800 rows
+# node_2: t2 has 800 rows
+# node_1: t3 has 350 rows
+# node_2: t3 has 350 rows
+nodes_have_same_gtids
+1
+# node_1: gtid_slave_pos is 0-3-103
+# node_2: gtid_slave_pos is 0-3-103
+# Cleanup
+connection node_3;
+DROP TABLE t1;
+connection node_2;
+DROP PROCEDURE p_insert;
+DROP TABLE t2, t3;
+SET GLOBAL wsrep_trx_fragment_unit = DEFAULT;
+SET GLOBAL wsrep_trx_fragment_size = DEFAULT;
+connection node_1;
+STOP SLAVE;
+RESET SLAVE ALL;
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+SET GLOBAL gtid_slave_pos = '';
+connection node_2;
+RESET SLAVE ALL;
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+SET GLOBAL gtid_slave_pos = '';
+# mysql.gtid_slave_pos uses Aria
+connection node_3;
+RESET MASTER;
+disconnect node_3;
+connection node_1;
+disconnect node_2;
+disconnect node_1;

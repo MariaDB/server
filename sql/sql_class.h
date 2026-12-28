@@ -5719,6 +5719,24 @@ public:
   bool                      wsrep_trx_locking_read_done;
   uint64                    wsrep_last_written_gtid_seqno;
   uint64                    wsrep_current_gtid_seqno;
+  /**
+    GTID of the transaction that this applier or replayer executes, to
+    be stored in the slave position when the transaction commits. seq_no
+    is 0 if there is none.
+  */
+  rpl_gtid                  wsrep_slave_pos_gtid;
+  /**
+    true if the transaction entered the commit order before the prepare,
+    see wsrep_enter_commit_order_early(). The commit hooks then do not
+    enter it. wsrep_before_commit() resets it.
+  */
+  bool                      wsrep_commit_order_entered;
+  /**
+    GTID event that the write set of the current local transaction
+    starts with, empty if it has none. A streaming transaction stores it
+    with its first fragment.
+  */
+  wsrep::mutable_buffer     wsrep_gtid_event;
   ulong                     wsrep_affected_rows;
   bool                      wsrep_has_ignored_error;
   /* true if wsrep_on was ON in last wsrep_on_update */

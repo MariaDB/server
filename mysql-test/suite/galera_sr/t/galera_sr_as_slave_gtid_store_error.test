@@ -1,0 +1,148 @@
+#
+# MDEV-44490 Galera - with streaming replication the nodes give a
+# transaction of an async master different GTIDs, and a slave that moves
+# to another node then applies it again
+#
+# Node 2 of the cluster is a slave of node 3, which is not a Galera
+# node. Node 1 cannot write to mysql.gtid_slave_pos, because the table
+# has a wrong definition. Node 1 must still commit the transactions of
+# node 3, with and without streaming replication, and must stay in the
+# cluster.
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_log_bin.inc
+
+--connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3
+
+--connection node_1
+--let $gtid_pos_engine = InnoDB
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+
+--connection node_2
+SET @fragment_unit_orig = @@GLOBAL.wsrep_trx_fragment_unit;
+SET @fragment_size_orig = @@GLOBAL.wsrep_trx_fragment_size;
+SET GLOBAL wsrep_trx_fragment_unit = 'rows';
+--disable_query_log
+eval CHANGE MASTER TO
+  MASTER_HOST='127.0.0.1',
+  MASTER_USER='root',
+  MASTER_PORT=$NODE_MYPORT_3,
+  MASTER_SSL_VERIFY_SERVER_CERT=0,
+  MASTER_USE_GTID=slave_pos;
+--enable_query_log
+START SLAVE;
+
+--connection node_3
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+
+--connection node_1
+let $wait_condition =
+  SELECT COUNT(*) = 1 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name = 't1';
+--source include/wait_condition.inc
+SET SESSION wsrep_on = OFF;
+SET SESSION sql_log_bin = OFF;
+CALL mtr.add_suppression("WSREP: Failed to store GTID");
+CALL mtr.add_suppression("Column count of mysql.gtid_slave_pos is wrong");
+ALTER TABLE mysql.gtid_slave_pos ADD COLUMN extra INT;
+SET SESSION sql_log_bin = ON;
+SET SESSION wsrep_on = ON;
+
+--echo # Without streaming replication
+--connection node_3
+INSERT INTO t1 VALUES (1), (2), (3);
+
+--connection node_1
+--let $wait_condition = SELECT COUNT(*) = 3 FROM t1
+--source include/wait_condition.inc
+
+--echo # With streaming replication
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 3 FROM t1
+--source include/wait_condition.inc
+STOP SLAVE;
+SET GLOBAL wsrep_trx_fragment_size = 1;
+START SLAVE;
+
+--connection node_3
+INSERT INTO t1 VALUES (4), (5), (6);
+
+--connection node_1
+--let $wait_condition = SELECT COUNT(*) = 6 FROM t1
+--source include/wait_condition.inc
+SELECT @@GLOBAL.gtid_slave_pos;
+SHOW STATUS LIKE 'wsrep_cluster_size';
+--let $check_table = t1
+--let $check_rows = 6
+--let $check_async_rows = 6
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--let $check_no_slave_pos = 1
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+--let SEARCH_FILE = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let SEARCH_PATTERN = Failed to store GTID 0-3-3 in the slave position: 1, Failed to open mysql.gtid_slave_pos. If the transaction commits, a slave that starts on this node may apply it again
+--source include/search_pattern_in_file.inc
+
+--echo # Node 1 stores the slave position again when the table is correct
+SET SESSION wsrep_on = OFF;
+SET SESSION sql_log_bin = OFF;
+ALTER TABLE mysql.gtid_slave_pos DROP COLUMN extra;
+SET SESSION sql_log_bin = ON;
+SET SESSION wsrep_on = ON;
+
+--connection node_3
+INSERT INTO t1 VALUES (7), (8), (9);
+SELECT @@GLOBAL.gtid_binlog_state;
+
+--connection node_1
+--let $wait_condition = SELECT COUNT(*) = 9 FROM t1
+--source include/wait_condition.inc
+--let $wait_condition = SELECT @@GLOBAL.gtid_slave_pos = '0-3-4'
+--source include/wait_condition.inc
+SELECT @@GLOBAL.gtid_slave_pos;
+SELECT @@GLOBAL.gtid_binlog_state;
+--let $check_table = t1
+--let $check_rows = 9
+--let $check_async_rows = 9
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+
+--echo # Cleanup
+--connection node_3
+DROP TABLE t1;
+
+--connection node_1
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name = 't1';
+--source include/wait_condition.inc
+
+--connection node_2
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name = 't1';
+--source include/wait_condition.inc
+STOP SLAVE;
+RESET SLAVE ALL;
+SET GLOBAL gtid_slave_pos = '';
+SET GLOBAL wsrep_trx_fragment_unit = @fragment_unit_orig;
+SET GLOBAL wsrep_trx_fragment_size = @fragment_size_orig;
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+
+--connection node_1
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+SET GLOBAL gtid_slave_pos = '';
+
+--let $gtid_pos_engine = Aria
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+
+--connection node_3
+RESET MASTER;
+--disconnect node_3
+
+--source include/galera_end.inc

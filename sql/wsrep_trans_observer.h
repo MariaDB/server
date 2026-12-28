@@ -254,6 +254,45 @@ static inline bool wsrep_run_commit_hook(THD* thd, bool all)
   DBUG_RETURN(ret);
 }
 
+/**
+  Enter the commit order before the transaction is prepared, for an
+  applier that must write to the transaction in commit order. The commit
+  hooks that follow then do not enter the commit order again.
+
+  wsrep_before_commit() resets THD::wsrep_commit_order_entered. The
+  caller resets it if the commit did not get that far.
+
+  @param thd  THD of an applier or replayer that is ready to commit
+
+  @return Zero on success, non-zero on failure
+*/
+static inline int wsrep_enter_commit_order_early(THD* thd)
+{
+  DBUG_ENTER("wsrep_enter_commit_order_early");
+  DBUG_ASSERT(thd->wsrep_cs().mode() ==
+              wsrep::client_state::m_high_priority);
+  DBUG_ASSERT(!thd->wsrep_commit_order_entered);
+  int const ret= thd->wsrep_cs().before_commit();
+  thd->wsrep_commit_order_entered= ret == 0;
+  DBUG_RETURN(ret);
+}
+
+/**
+  Check if a transaction still holds the commit order that it entered in
+  wsrep_enter_commit_order_early(). A rollback must then not change the
+  state of the wsrep transaction, because the caller of
+  wsrep_enter_commit_order_early() must first leave the commit order.
+
+  @param thd  THD that executes the transaction
+
+  @return true if the transaction holds the commit order
+*/
+static inline bool wsrep_holds_commit_order(THD* thd)
+{
+  return thd->wsrep_commit_order_entered &&
+    thd->wsrep_trx().state() == wsrep::transaction::s_committing;
+}
+
 /*
   Called before the transaction is prepared.
 
@@ -270,13 +309,16 @@ static inline int wsrep_before_prepare(THD* thd, bool all)
     DBUG_RETURN(ret);
   }
 
-  if ((ret= thd->wsrep_cs().before_prepare()) == 0)
+  if (thd->wsrep_commit_order_entered ||
+      (ret= thd->wsrep_cs().before_prepare()) == 0)
   {
     DBUG_ASSERT(!thd->wsrep_trx().ws_meta().gtid().is_undefined());
     /* Here we init xid with UUID and wsrep seqno. GTID is
        set to undefined because commit order is decided later
        in wsrep_before_commit(). wsrep_before_prepare() is
-       executed out of order. */
+       executed out of order. With wsrep_commit_order_entered it is
+       executed in commit order, but the GTID is still decided in
+       wsrep_before_commit(). */
     wsrep_xid_init(&thd->wsrep_xid,
                    thd->wsrep_trx().ws_meta().gtid(),
                    wsrep_gtid_server.undefined());
@@ -299,6 +341,8 @@ static inline int wsrep_after_prepare(THD* thd, bool all)
   DBUG_ENTER("wsrep_after_prepare");
   WSREP_DEBUG("wsrep_after_prepare: %d", wsrep_is_real(thd, all));
   DBUG_ASSERT(wsrep_run_commit_hook(thd, all));
+  if (thd->wsrep_commit_order_entered)
+    DBUG_RETURN(0);
   int ret= thd->wsrep_cs().after_prepare();
   DBUG_ASSERT(ret == 0 || thd->wsrep_cs().current_error() ||
               thd->wsrep_cs().transaction().state() == wsrep::transaction::s_must_replay);
@@ -323,7 +367,13 @@ static inline int wsrep_before_commit(THD* thd, bool all)
   int ret= 0;
   DBUG_ASSERT(wsrep_run_commit_hook(thd, all));
 
-  if ((ret= thd->wsrep_cs().before_commit()) == 0)
+  /* From here on the commit is the same as without the early entry. */
+  if (thd->wsrep_commit_order_entered)
+    thd->wsrep_commit_order_entered= false;
+  else
+    ret= thd->wsrep_cs().before_commit();
+
+  if (ret == 0)
   {
     DBUG_ASSERT(!thd->wsrep_trx().ws_meta().gtid().is_undefined());
     if (!thd->variables.gtid_seq_no &&
@@ -420,7 +470,7 @@ static inline int wsrep_before_rollback(THD* thd, bool all)
 {
   DBUG_ENTER("wsrep_before_rollback");
   int ret= 0;
-  if (wsrep_is_active(thd))
+  if (wsrep_is_active(thd) && !(all && wsrep_holds_commit_order(thd)))
   {
     if (!all && thd->in_active_multi_stmt_transaction())
     {
@@ -466,6 +516,7 @@ static inline int wsrep_after_rollback(THD* thd, bool all)
 {
   DBUG_ENTER("wsrep_after_rollback");
   DBUG_RETURN((wsrep_is_real(thd, all) && wsrep_is_active(thd) &&
+               !(all && wsrep_holds_commit_order(thd)) &&
                thd->wsrep_cs().transaction().state() !=
                wsrep::transaction::s_aborted) ?
               thd->wsrep_cs().after_rollback() : 0);

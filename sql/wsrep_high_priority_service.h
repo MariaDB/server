@@ -76,6 +76,28 @@ protected:
     longlong       row_count_func;
     bool           wsrep_applier;
   } m_shadow;
+
+private:
+  /**
+    Delete the fragments of a streaming transaction that rolled back in
+    commit order from mysql.wsrep_streaming_log. A restart would
+    otherwise restore the transaction.
+  */
+  void remove_fragments_after_rollback();
+
+  /**
+    Leave the commit order after the transaction rolled back while it
+    held the commit order, before wsrep_before_commit(). The provider
+    gets the error, so the node leaves the cluster unless the other
+    nodes have the same error. A replay always fails, because its client
+    must not get OK for a transaction that rolled back.
+
+    @param ws_meta Meta data of the write set of the transaction
+
+    @return Zero if the node can continue, non-zero if it must leave the
+            cluster
+  */
+  int leave_commit_order_after_rollback(const wsrep::ws_meta& ws_meta);
 };
 
 class Wsrep_applier_service : public Wsrep_high_priority_service

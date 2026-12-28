@@ -1,0 +1,85 @@
+connection node_2;
+connection node_1;
+connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3;
+connection node_1;
+# mysql.gtid_slave_pos uses InnoDB
+connect node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+connection node_1;
+SET @fragment_unit_orig = @@GLOBAL.wsrep_trx_fragment_unit;
+SET @fragment_size_orig = @@GLOBAL.wsrep_trx_fragment_size;
+SET GLOBAL wsrep_trx_fragment_unit = 'rows';
+SET GLOBAL wsrep_trx_fragment_size = 1;
+START SLAVE;
+connection node_3;
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 1), (10, 1);
+connection node_1;
+# Stop the slave thread between the first and the second row
+connection node_1a;
+BEGIN;
+SELECT * FROM t1 WHERE a = 10 FOR UPDATE;
+a	b
+10	1
+connection node_3;
+BEGIN;
+UPDATE t1 SET b = 2 WHERE a = 1;
+UPDATE t1 SET b = 2 WHERE a = 10;
+COMMIT;
+connection node_2;
+SET SESSION wsrep_sync_wait = 0;
+# Restart node 2
+# restart
+SET SESSION wsrep_sync_wait = 0;
+SELECT COUNT(*) AS EXPECT_1 FROM mysql.wsrep_streaming_log;
+EXPECT_1
+1
+# Let the slave thread continue
+connection node_1a;
+ROLLBACK;
+connection node_3;
+SELECT @@GLOBAL.gtid_binlog_state;
+@@GLOBAL.gtid_binlog_state
+0-3-3
+connection node_1;
+SELECT @@GLOBAL.gtid_binlog_state;
+@@GLOBAL.gtid_binlog_state
+0-3-3
+connection node_2;
+SELECT @@GLOBAL.gtid_binlog_state;
+@@GLOBAL.gtid_binlog_state
+0-3-3
+SELECT @@GLOBAL.gtid_slave_pos;
+@@GLOBAL.gtid_slave_pos
+0-3-3
+# node_1: t1 has 2 rows
+# node_2: t1 has 2 rows
+# node_3: t1 has 2 rows
+nodes_have_same_gtids
+1
+# node_1: gtid_slave_pos is 0-3-3
+# node_2: gtid_slave_pos is 0-3-3
+# Cleanup
+connection node_3;
+DROP TABLE t1;
+connection node_2;
+connection node_1;
+STOP SLAVE;
+RESET SLAVE ALL;
+SET GLOBAL gtid_slave_pos = '';
+SET GLOBAL wsrep_trx_fragment_unit = @fragment_unit_orig;
+SET GLOBAL wsrep_trx_fragment_size = @fragment_size_orig;
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+connection node_2;
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+SET GLOBAL gtid_slave_pos = '';
+# mysql.gtid_slave_pos uses Aria
+connection node_3;
+RESET MASTER;
+disconnect node_3;
+disconnect node_1a;
+disconnect node_2;
+disconnect node_1;

@@ -1,0 +1,134 @@
+#
+# MDEV-44490 Galera - with streaming replication the nodes give a
+# transaction of an async master different GTIDs, and a slave that moves
+# to another node then applies it again
+#
+# Node 1 of the cluster is a slave of node 3, which is not a Galera
+# node. Node 2 restarts after it got the first fragment of a transaction
+# of node 3. It reads that fragment from mysql.wsrep_streaming_log when
+# it starts, and gets the rest of the transaction from node 1. Node 2
+# must log the transaction with the GTID from the first fragment.
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_log_bin.inc
+
+--connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3
+
+--connection node_1
+--let $gtid_pos_engine = InnoDB
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+--connect node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1
+
+--connection node_1
+SET @fragment_unit_orig = @@GLOBAL.wsrep_trx_fragment_unit;
+SET @fragment_size_orig = @@GLOBAL.wsrep_trx_fragment_size;
+SET GLOBAL wsrep_trx_fragment_unit = 'rows';
+SET GLOBAL wsrep_trx_fragment_size = 1;
+--disable_query_log
+eval CHANGE MASTER TO
+  MASTER_HOST='127.0.0.1',
+  MASTER_USER='root',
+  MASTER_PORT=$NODE_MYPORT_3,
+  MASTER_SSL_VERIFY_SERVER_CERT=0,
+  MASTER_USE_GTID=slave_pos;
+--enable_query_log
+START SLAVE;
+
+--connection node_3
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 1), (10, 1);
+
+--connection node_1
+--let $wait_condition = SELECT COUNT(*) = 2 FROM t1
+--source include/wait_condition.inc
+
+--echo # Stop the slave thread between the first and the second row
+--connection node_1a
+BEGIN;
+SELECT * FROM t1 WHERE a = 10 FOR UPDATE;
+
+--connection node_3
+BEGIN;
+UPDATE t1 SET b = 2 WHERE a = 1;
+UPDATE t1 SET b = 2 WHERE a = 10;
+COMMIT;
+
+--connection node_2
+SET SESSION wsrep_sync_wait = 0;
+let $wait_condition =
+  SELECT COUNT(*) = 1 FROM mysql.wsrep_streaming_log;
+--source include/wait_condition.inc
+
+--echo # Restart node 2
+--source include/restart_mysqld.inc
+--source include/galera_wait_ready.inc
+SET SESSION wsrep_sync_wait = 0;
+SELECT COUNT(*) AS EXPECT_1 FROM mysql.wsrep_streaming_log;
+
+--echo # Let the slave thread continue
+--connection node_1a
+ROLLBACK;
+
+--connection node_3
+SELECT @@GLOBAL.gtid_binlog_state;
+--let $pos = `SELECT @@GLOBAL.gtid_binlog_pos`
+
+--connection node_1
+--let $wait_condition = SELECT COUNT(*) = 2 FROM t1 WHERE b = 2
+--source include/wait_condition.inc
+SELECT @@GLOBAL.gtid_binlog_state;
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 2 FROM t1 WHERE b = 2
+--source include/wait_condition.inc
+SELECT @@GLOBAL.gtid_binlog_state;
+--let $wait_condition = SELECT @@GLOBAL.gtid_slave_pos = '$pos'
+--source include/wait_condition.inc
+SELECT @@GLOBAL.gtid_slave_pos;
+--let $check_table = t1
+--let $check_rows = 2
+--let $check_async_rows = 2
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+
+--echo # Cleanup
+--connection node_3
+DROP TABLE t1;
+
+--connection node_2
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name = 't1';
+--source include/wait_condition.inc
+
+--connection node_1
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name = 't1';
+--source include/wait_condition.inc
+STOP SLAVE;
+RESET SLAVE ALL;
+SET GLOBAL gtid_slave_pos = '';
+SET GLOBAL wsrep_trx_fragment_unit = @fragment_unit_orig;
+SET GLOBAL wsrep_trx_fragment_size = @fragment_size_orig;
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+
+--connection node_2
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+SET GLOBAL gtid_slave_pos = '';
+
+--let $gtid_pos_engine = Aria
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+
+--connection node_3
+RESET MASTER;
+--disconnect node_3
+--disconnect node_1a
+
+--source include/galera_end.inc

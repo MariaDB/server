@@ -1,0 +1,189 @@
+#
+# MDEV-44490 Galera - with streaming replication the nodes give a
+# transaction of an async master different GTIDs, and a slave that moves
+# to another node then applies it again
+#
+# Node 2 of the cluster is a slave of node 3, which is not a Galera
+# node, and uses streaming replication. Node 4 is not a Galera node
+# either. It is a slave of the cluster, and changes its master from node
+# 1 to node 2 and back. Node 4 must get each transaction exactly once,
+# both those of node 3 and those of the cluster. Table t2 has no primary
+# key, so a transaction that is applied twice gives no error there.
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_log_bin.inc
+
+--connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3
+--connect node_4, 127.0.0.1, root, , test, $NODE_MYPORT_4
+
+--connection node_1
+--let $gtid_pos_engine = InnoDB
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+
+--connection node_2
+SET @fragment_unit_orig = @@GLOBAL.wsrep_trx_fragment_unit;
+SET @fragment_size_orig = @@GLOBAL.wsrep_trx_fragment_size;
+SET GLOBAL wsrep_trx_fragment_unit = 'rows';
+SET GLOBAL wsrep_trx_fragment_size = 1;
+--disable_query_log
+eval CHANGE MASTER TO
+  MASTER_HOST='127.0.0.1',
+  MASTER_USER='root',
+  MASTER_PORT=$NODE_MYPORT_3,
+  MASTER_SSL_VERIFY_SERVER_CERT=0,
+  MASTER_USE_GTID=slave_pos;
+--enable_query_log
+START SLAVE;
+
+--connection node_4
+--disable_query_log
+eval CHANGE MASTER TO
+  MASTER_HOST='127.0.0.1',
+  MASTER_USER='root',
+  MASTER_PORT=$NODE_MYPORT_1,
+  MASTER_SSL_VERIFY_SERVER_CERT=0,
+  MASTER_USE_GTID=slave_pos;
+--enable_query_log
+START SLAVE;
+
+--connection node_3
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE t2 (a INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1), (2), (3);
+INSERT INTO t2 VALUES (1), (2), (3);
+
+--connection node_1
+let $wait_condition =
+  SELECT COUNT(*) = 2 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name IN ('t1', 't2');
+--source include/wait_condition.inc
+--let $check_table = t1
+--let $check_rows = 3
+--let $check_async_rows = 3
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--let $check_table = t2
+--let $check_rows = 3
+--let $check_async_rows = 3
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+--source ../galera_sr/include/galera_sr_check_cluster_slave.inc
+
+--echo #
+--echo # 1. The slave of the cluster moves to node 2
+--echo #
+--connection node_4
+STOP SLAVE;
+--disable_query_log
+eval CHANGE MASTER TO
+  MASTER_HOST='127.0.0.1',
+  MASTER_USER='root',
+  MASTER_PORT=$NODE_MYPORT_2,
+  MASTER_SSL_VERIFY_SERVER_CERT=0,
+  MASTER_USE_GTID=slave_pos;
+--enable_query_log
+START SLAVE;
+
+--connection node_3
+INSERT INTO t1 VALUES (4), (5);
+INSERT INTO t2 VALUES (4), (5);
+
+--connection node_2
+INSERT INTO t1 VALUES (101);
+--let $check_table = t1
+--let $check_rows = 6
+--let $check_async_rows = 5
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--let $check_table = t2
+--let $check_rows = 5
+--let $check_async_rows = 5
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+--source ../galera_sr/include/galera_sr_check_cluster_slave.inc
+
+--echo #
+--echo # 2. The slave of the cluster moves to node 1
+--echo #
+--connection node_4
+STOP SLAVE;
+--disable_query_log
+eval CHANGE MASTER TO
+  MASTER_HOST='127.0.0.1',
+  MASTER_USER='root',
+  MASTER_PORT=$NODE_MYPORT_1,
+  MASTER_SSL_VERIFY_SERVER_CERT=0,
+  MASTER_USE_GTID=slave_pos;
+--enable_query_log
+START SLAVE;
+
+--connection node_3
+INSERT INTO t1 VALUES (6), (7);
+INSERT INTO t2 VALUES (6), (7);
+
+--connection node_1
+INSERT INTO t1 VALUES (102);
+--let $check_table = t1
+--let $check_rows = 9
+--let $check_async_rows = 7
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--let $check_table = t2
+--let $check_rows = 7
+--let $check_async_rows = 7
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+--source ../galera_sr/include/galera_sr_check_cluster_slave.inc
+
+--connection node_4
+SELECT * FROM t1;
+SELECT * FROM t2 ORDER BY a;
+
+--echo # Cleanup
+--connection node_3
+DROP TABLE t1, t2;
+
+--connection node_4
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name IN ('t1', 't2');
+--source include/wait_condition.inc
+STOP SLAVE;
+RESET SLAVE ALL;
+SET GLOBAL gtid_slave_pos = '';
+RESET MASTER;
+--disconnect node_4
+
+--connection node_1
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name IN ('t1', 't2');
+--source include/wait_condition.inc
+
+--connection node_2
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name IN ('t1', 't2');
+--source include/wait_condition.inc
+STOP SLAVE;
+RESET SLAVE ALL;
+SET GLOBAL wsrep_trx_fragment_unit = @fragment_unit_orig;
+SET GLOBAL wsrep_trx_fragment_size = @fragment_size_orig;
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+SET GLOBAL gtid_slave_pos = '';
+
+--connection node_1
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+SET GLOBAL gtid_slave_pos = '';
+
+--let $gtid_pos_engine = Aria
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+
+--connection node_3
+RESET MASTER;
+--disconnect node_3
+
+--source include/galera_end.inc

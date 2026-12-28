@@ -1,0 +1,268 @@
+#
+# MDEV-44490 Galera - with streaming replication the nodes give a
+# transaction of an async master different GTIDs, and a slave that moves
+# to another node then applies it again
+#
+# Both cluster nodes have gtid_strict_mode and eight applier threads.
+# Node 2 is a slave of node 3, which is not a Galera node, and uses
+# streaming replication. While the transactions of node 3 arrive, both
+# cluster nodes also run their own transactions, with and without
+# streaming replication. Both nodes must log all transactions with the
+# same GTIDs. After a restart of each node the slave must continue from
+# the correct position.
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_log_bin.inc
+--source include/have_sequence.inc
+
+--connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3
+
+--connection node_1
+--let $gtid_pos_engine = InnoDB
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+
+--connection node_1
+SELECT @@GLOBAL.gtid_strict_mode, @@GLOBAL.wsrep_slave_threads;
+CREATE TABLE t2 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+CREATE TABLE t3 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+--delimiter |
+CREATE PROCEDURE p_insert(tab CHAR(2), trx INT, rows_in_trx INT, first INT)
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  DECLARE j INT;
+  WHILE i < trx DO
+    SET j = 0;
+    START TRANSACTION;
+    WHILE j < rows_in_trx DO
+      IF tab = 't2' THEN
+        INSERT INTO t2 VALUES (first + i * rows_in_trx + j, i);
+      ELSE
+        INSERT INTO t3 VALUES (first + i * rows_in_trx + j, i);
+      END IF;
+      SET j = j + 1;
+    END WHILE;
+    COMMIT;
+    SET i = i + 1;
+  END WHILE;
+END|
+--delimiter ;
+
+--connection node_2
+let $wait_condition =
+  SELECT COUNT(*) = 1 FROM information_schema.routines WHERE
+  routine_schema = 'test' AND routine_name = 'p_insert';
+--source include/wait_condition.inc
+SELECT @@GLOBAL.gtid_strict_mode, @@GLOBAL.wsrep_slave_threads;
+--let $address_2 = `SELECT @@GLOBAL.wsrep_node_address`
+SET GLOBAL wsrep_trx_fragment_unit = 'rows';
+SET GLOBAL wsrep_trx_fragment_size = 1;
+--disable_query_log
+eval CHANGE MASTER TO
+  MASTER_HOST='127.0.0.1',
+  MASTER_USER='root',
+  MASTER_PORT=$NODE_MYPORT_3,
+  MASTER_SSL_VERIFY_SERVER_CERT=0,
+  MASTER_USE_GTID=slave_pos;
+--enable_query_log
+START SLAVE;
+
+--connection node_3
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+
+--connection node_1
+let $wait_condition =
+  SELECT COUNT(*) = 1 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name = 't1';
+--source include/wait_condition.inc
+
+--echo # Transactions of the cluster, with and without streaming replication
+--connect node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1
+--send CALL p_insert('t2', 100, 2, 0)
+--connect node_1b, 127.0.0.1, root, , test, $NODE_MYPORT_1
+SET SESSION wsrep_trx_fragment_unit = 'rows';
+SET SESSION wsrep_trx_fragment_size = 5;
+--send CALL p_insert('t2', 3, 200, 10000)
+--connect node_2a, 127.0.0.1, root, , test, $NODE_MYPORT_2
+SET SESSION wsrep_trx_fragment_size = 0;
+--send CALL p_insert('t3', 100, 2, 0)
+--connect node_2b, 127.0.0.1, root, , test, $NODE_MYPORT_2
+SET SESSION wsrep_trx_fragment_size = 1;
+--send CALL p_insert('t3', 50, 3, 10000)
+
+--echo # Transactions of node 3 with one row and with ten rows
+--connection node_3
+--disable_query_log
+--let $i = 50
+while ($i)
+{
+  --eval INSERT INTO t1 SELECT 100 * $i + seq, 1 FROM seq_1_to_10
+  --eval INSERT INTO t1 VALUES (100 * $i, 1)
+  --dec $i
+}
+--enable_query_log
+--let $pos = `SELECT @@GLOBAL.gtid_binlog_pos`
+SELECT COUNT(*) FROM t1;
+
+--connection node_1a
+--reap
+--connection node_1b
+--reap
+--connection node_2a
+--reap
+--connection node_2b
+--reap
+
+--connection node_1
+--let $check_table = t1
+--let $check_rows = 550
+--let $check_async_rows = 550
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--let $check_table = t2
+--let $check_rows = 800
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--let $check_table = t3
+--let $check_rows = 350
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+
+--echo # Restart node 1
+--disconnect node_1a
+--disconnect node_1b
+--let $restart_parameters = --wsrep_cluster_address=gcomm://$address_2
+--let $restart_noprint = 2
+--source include/restart_mysqld.inc
+--let $restart_parameters =
+--source include/galera_wait_ready.inc
+--disable_query_log
+--eval SELECT @@GLOBAL.gtid_slave_pos = '$pos' AS position_is_correct
+--enable_query_log
+
+--let $check_table = t1
+--let $check_rows = 550
+--let $check_async_rows = 550
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--let $check_table = t2
+--let $check_rows = 800
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--let $check_table = t3
+--let $check_rows = 350
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+
+--echo # Restart node 2, its slave continues
+--connection node_2
+STOP SLAVE;
+--disconnect node_2a
+--disconnect node_2b
+--source include/restart_mysqld.inc
+--source include/galera_wait_ready.inc
+STOP SLAVE;
+SET GLOBAL wsrep_trx_fragment_unit = 'rows';
+SET GLOBAL wsrep_trx_fragment_size = 1;
+--disable_query_log
+--eval SELECT @@GLOBAL.gtid_slave_pos = '$pos' AS position_is_correct
+--enable_query_log
+START SLAVE;
+
+--connection node_3
+INSERT INTO t1 VALUES (1, 2), (2, 2), (3, 2);
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 3 FROM t1 WHERE b = 2
+--source include/wait_condition.inc
+--let $check_table = t1
+--let $check_rows = 553
+--let $check_async_rows = 553
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+STOP SLAVE;
+
+--echo # Move the slave to node 1
+--connection node_1
+--let $wait_condition = SELECT COUNT(*) = 3 FROM t1 WHERE b = 2
+--source include/wait_condition.inc
+--disable_query_log
+eval CHANGE MASTER TO
+  MASTER_HOST='127.0.0.1',
+  MASTER_USER='root',
+  MASTER_PORT=$NODE_MYPORT_3,
+  MASTER_SSL_VERIFY_SERVER_CERT=0,
+  MASTER_USE_GTID=slave_pos;
+--enable_query_log
+START SLAVE;
+
+--connection node_3
+INSERT INTO t1 VALUES (4, 3), (5, 3), (6, 3);
+
+--connection node_1
+--let $wait_condition = SELECT COUNT(*) = 3 FROM t1 WHERE b = 3
+--source include/wait_condition.inc
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 3 FROM t1 WHERE b = 3
+--source include/wait_condition.inc
+--let $check_table = t1
+--let $check_rows = 556
+--let $check_async_rows = 556
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--let $check_table = t2
+--let $check_rows = 800
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--let $check_table = t3
+--let $check_rows = 350
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+
+--echo # Cleanup
+--connection node_3
+DROP TABLE t1;
+
+--connection node_2
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name = 't1';
+--source include/wait_condition.inc
+DROP PROCEDURE p_insert;
+DROP TABLE t2, t3;
+SET GLOBAL wsrep_trx_fragment_unit = DEFAULT;
+SET GLOBAL wsrep_trx_fragment_size = DEFAULT;
+
+--connection node_1
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test';
+--source include/wait_condition.inc
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.routines WHERE
+  routine_schema = 'test';
+--source include/wait_condition.inc
+STOP SLAVE;
+RESET SLAVE ALL;
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+SET GLOBAL gtid_slave_pos = '';
+
+--connection node_2
+RESET SLAVE ALL;
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+SET GLOBAL gtid_slave_pos = '';
+
+--let $gtid_pos_engine = Aria
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+
+--connection node_3
+RESET MASTER;
+--disconnect node_3
+
+# Node 1 was restarted with another wsrep_cluster_address. If mtr
+# restarts only node 1 after the test, node 1 starts a new cluster
+# without node 2.
+--connection node_1
+--source include/force_restart.inc
+
+--source include/galera_end.inc

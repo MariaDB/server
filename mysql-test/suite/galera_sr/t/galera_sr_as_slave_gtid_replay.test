@@ -1,0 +1,174 @@
+#
+# MDEV-44490 Galera - with streaming replication the nodes give a
+# transaction of an async master different GTIDs, and a slave that moves
+# to another node then applies it again
+#
+# Node 2 of the cluster is a slave of node 3, which is not a Galera
+# node. An insert from node 1 goes into a gap that a transaction of node
+# 3 has locked on node 2, while that transaction commits its last
+# fragment. Node 2 rolls the transaction back and replays it from its
+# fragments. All nodes must log the transaction with the GTID of node 3.
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_log_bin.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/galera_have_debug_sync.inc
+
+--connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3
+
+--connection node_1
+--let $gtid_pos_engine = InnoDB
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+--connect node_2a, 127.0.0.1, root, , test, $NODE_MYPORT_2
+--connect node_2b, 127.0.0.1, root, , test, $NODE_MYPORT_2
+SET SESSION wsrep_sync_wait = 0;
+
+--connection node_2
+SET SESSION wsrep_sync_wait = 0;
+SET @fragment_unit_orig = @@GLOBAL.wsrep_trx_fragment_unit;
+SET @fragment_size_orig = @@GLOBAL.wsrep_trx_fragment_size;
+SET @slave_threads_orig = @@GLOBAL.wsrep_slave_threads;
+SET GLOBAL wsrep_trx_fragment_unit = 'rows';
+# The row in mysql.gtid_slave_pos counts too. The first fragment has the
+# rows 3, 5 and 7, and the last one has row 10 and the slave position.
+SET GLOBAL wsrep_trx_fragment_size = 3;
+# A paused applier cannot process the periodic COMMIT_CUT action, and
+# local certification would wait for it.
+SET GLOBAL wsrep_slave_threads = 2;
+--disable_query_log
+eval CHANGE MASTER TO
+  MASTER_HOST='127.0.0.1',
+  MASTER_USER='root',
+  MASTER_PORT=$NODE_MYPORT_3,
+  MASTER_SSL_VERIFY_SERVER_CERT=0,
+  MASTER_USE_GTID=slave_pos;
+--enable_query_log
+START SLAVE;
+
+--connection node_3
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 1), (3, 1), (5, 1), (7, 1), (10, 1);
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 5 FROM t1
+--source include/wait_condition.inc
+--let $replays_old = query_get_value(SHOW GLOBAL STATUS LIKE 'wsrep_local_replays', Value, 1)
+
+--echo # Stop the slave thread after the first fragment, before row 10
+--connection node_2a
+BEGIN;
+SELECT * FROM t1 WHERE a = 10 FOR UPDATE;
+
+--connection node_3
+# With the statement format the slave locks the gap before row 3.
+SET SESSION binlog_format = STATEMENT;
+BEGIN;
+UPDATE t1 SET b = 2 WHERE a > 1 AND a < 10;
+UPDATE t1 SET b = 2 WHERE a = 10;
+COMMIT;
+
+--connection node_1
+SET SESSION wsrep_sync_wait = 0;
+let $wait_condition =
+  SELECT COUNT(*) = 1 FROM mysql.wsrep_streaming_log;
+--source include/wait_condition.inc
+
+--echo # Stop the insert of node 1 on node 2 before it is applied
+--connection node_2b
+SET @debug_dbug_orig = @@GLOBAL.debug_dbug;
+SET GLOBAL debug_dbug = '+d,sync.wsrep_apply_cb';
+
+--connection node_1
+INSERT INTO t1 VALUES (2, 3);
+
+--connection node_2b
+SET DEBUG_SYNC = 'now WAIT_FOR sync.wsrep_apply_cb_reached';
+
+--echo # Let the slave thread continue until it commits
+--let $galera_sync_point = commit_monitor_master_enter_sync
+--source include/galera_set_sync_point.inc
+
+--connection node_2a
+ROLLBACK;
+
+--connection node_2b
+--source include/galera_wait_sync_point.inc
+
+--echo # Let the insert abort the transaction of the slave thread
+SET GLOBAL debug_dbug = @debug_dbug_orig;
+SET DEBUG_SYNC = 'now SIGNAL signal.wsrep_apply_cb';
+--source include/galera_clear_sync_point.inc
+--source include/galera_signal_sync_point.inc
+
+--connection node_3
+SELECT @@GLOBAL.gtid_binlog_state;
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 4 FROM t1 WHERE b = 2
+--source include/wait_condition.inc
+--let $replays_new = query_get_value(SHOW GLOBAL STATUS LIKE 'wsrep_local_replays', Value, 1)
+--disable_query_log
+--eval SELECT $replays_new - $replays_old AS replays
+--enable_query_log
+--replace_regex /1-1-[0-9]+/1-1-N/
+SELECT @@GLOBAL.gtid_binlog_state;
+SELECT @@GLOBAL.gtid_slave_pos;
+SELECT domain_id, server_id, MAX(seq_no) FROM mysql.gtid_slave_pos GROUP BY domain_id, server_id;
+SELECT * FROM t1;
+
+--connection node_1
+--let $wait_condition = SELECT COUNT(*) = 4 FROM t1 WHERE b = 2
+--source include/wait_condition.inc
+--replace_regex /1-1-[0-9]+/1-1-N/
+SELECT @@GLOBAL.gtid_binlog_state;
+SELECT * FROM t1;
+--let $check_table = t1
+--let $check_rows = 6
+--let $check_async_rows = 5
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+
+--echo # Cleanup
+--connection node_3
+DROP TABLE t1;
+
+--connection node_1
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name = 't1';
+--source include/wait_condition.inc
+
+--connection node_2
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name = 't1';
+--source include/wait_condition.inc
+SET DEBUG_SYNC = 'RESET';
+STOP SLAVE;
+RESET SLAVE ALL;
+SET GLOBAL gtid_slave_pos = '';
+SET GLOBAL wsrep_slave_threads = @slave_threads_orig;
+SET GLOBAL wsrep_trx_fragment_unit = @fragment_unit_orig;
+SET GLOBAL wsrep_trx_fragment_size = @fragment_size_orig;
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+
+--connection node_1
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+
+--let $gtid_pos_engine = Aria
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+
+--connection node_3
+RESET MASTER;
+--disconnect node_3
+--disconnect node_2a
+--disconnect node_2b
+
+--source include/galera_end.inc

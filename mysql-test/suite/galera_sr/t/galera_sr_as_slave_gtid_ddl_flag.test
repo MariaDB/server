@@ -1,0 +1,195 @@
+#
+# MDEV-44490 Galera - with streaming replication the nodes give a
+# transaction of an async master different GTIDs, and a slave that moves
+# to another node then applies it again
+#
+# Node 2 of the cluster is a slave of node 3, which is not a Galera
+# node. The GTID event of a transaction has the DDL flag if the
+# transaction creates a temporary table, and for CREATE TABLE ...
+# SELECT. Node 1 must store the slave position of such a transaction
+# when it commits, and not when it applies the GTID event. The
+# transaction can still roll back, and a separate commit in the middle
+# of the transaction is not allowed.
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_log_bin.inc
+
+--connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3
+
+--connection node_1
+--let $gtid_pos_engine = InnoDB
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+
+--connection node_2
+--let $cluster_address_orig = `SELECT @@GLOBAL.wsrep_cluster_address`
+SET @fragment_unit_orig = @@GLOBAL.wsrep_trx_fragment_unit;
+SET @fragment_size_orig = @@GLOBAL.wsrep_trx_fragment_size;
+SET GLOBAL wsrep_trx_fragment_unit = 'rows';
+SET GLOBAL wsrep_trx_fragment_size = 1;
+--disable_query_log
+eval CHANGE MASTER TO
+  MASTER_HOST='127.0.0.1',
+  MASTER_USER='root',
+  MASTER_PORT=$NODE_MYPORT_3,
+  MASTER_SSL_VERIFY_SERVER_CERT=0,
+  MASTER_USE_GTID=slave_pos;
+--enable_query_log
+START SLAVE;
+
+--connection node_3
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 1), (10, 1);
+SELECT @@GLOBAL.gtid_binlog_pos;
+--let $pos = `SELECT @@GLOBAL.gtid_binlog_pos`
+
+--connection node_2
+SET SESSION wsrep_sync_wait = 0;
+--let $wait_condition = SELECT @@GLOBAL.gtid_slave_pos = '$pos'
+--source include/wait_condition.inc
+
+--echo # Stop the slave thread between the first and the second row
+--connect node_2a, 127.0.0.1, root, , test, $NODE_MYPORT_2
+BEGIN;
+SELECT * FROM t1 WHERE a = 10 FOR UPDATE;
+
+--connection node_3
+BEGIN;
+UPDATE t1 SET b = 2 WHERE a = 1;
+CREATE TEMPORARY TABLE tmp1 (a INT) ENGINE=InnoDB;
+INSERT INTO tmp1 VALUES (1);
+UPDATE t1 SET b = 2 WHERE a = 10;
+COMMIT;
+DROP TEMPORARY TABLE tmp1;
+
+--connection node_1
+SET SESSION wsrep_sync_wait = 0;
+let $wait_condition =
+  SELECT COUNT(*) = 1 FROM mysql.wsrep_streaming_log;
+--source include/wait_condition.inc
+
+--echo # Node 2 leaves the cluster, so the transaction rolls back
+--connection node_2
+SET GLOBAL wsrep_cluster_address = '';
+--disconnect node_2a
+
+--connection node_1
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM mysql.wsrep_streaming_log;
+--source include/wait_condition.inc
+SELECT @@GLOBAL.gtid_slave_pos;
+SELECT * FROM t1;
+
+--echo # Node 2 joins again, and its slave gets the transaction again
+--connection node_2
+SET SESSION wsrep_on = OFF;
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.processlist WHERE
+  command = 'Slave_SQL';
+--source include/wait_condition.inc
+STOP SLAVE;
+SET SESSION wsrep_on = ON;
+--disable_query_log
+--eval SET GLOBAL wsrep_cluster_address = '$cluster_address_orig'
+--enable_query_log
+--source include/galera_wait_ready.inc
+START SLAVE;
+
+--connection node_1
+--let $wait_condition = SELECT COUNT(*) = 2 FROM t1 WHERE b = 2
+--source include/wait_condition.inc
+--let $check_table = t1
+--let $check_rows = 2
+--let $check_async_rows = 2
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+
+# The slave thread reads the relay log to see if rows follow CREATE
+# TABLE. Start it only after the relay log has the whole transaction, so
+# that it always finds them.
+
+--echo # CREATE TABLE ... SELECT with streaming replication
+--connection node_2
+STOP SLAVE SQL_THREAD;
+
+--connection node_3
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=InnoDB AS SELECT a FROM t1;
+--let $pos = `SELECT @@GLOBAL.gtid_binlog_pos`
+
+--connection node_2
+--let $slave_param = Gtid_IO_Pos
+--let $slave_param_value = $pos
+--source include/wait_for_slave_param.inc
+START SLAVE SQL_THREAD;
+--let $check_table = t2
+--let $check_rows = 2
+--let $check_async_rows = 2
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+
+--echo # CREATE TABLE ... SELECT without streaming replication, with rows
+--echo # and without rows
+--connection node_2
+STOP SLAVE;
+SET GLOBAL wsrep_trx_fragment_size = 0;
+START SLAVE IO_THREAD;
+
+--connection node_3
+CREATE TABLE t3 (a INT PRIMARY KEY) ENGINE=InnoDB AS SELECT a FROM t1;
+CREATE TABLE t4 (a INT PRIMARY KEY) ENGINE=InnoDB
+  AS SELECT a FROM t1 WHERE a > 10;
+--let $pos = `SELECT @@GLOBAL.gtid_binlog_pos`
+
+--connection node_2
+--let $slave_param = Gtid_IO_Pos
+--let $slave_param_value = $pos
+--source include/wait_for_slave_param.inc
+START SLAVE SQL_THREAD;
+--let $check_table = t3
+--let $check_rows = 2
+--let $check_async_rows = 2
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--let $check_table = t4
+--let $check_rows = 0
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+
+--echo # Cleanup
+--connection node_3
+DROP TABLE t1, t2, t3, t4;
+
+--connection node_1
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name IN ('t1', 't2', 't3', 't4');
+--source include/wait_condition.inc
+
+--connection node_2
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name IN ('t1', 't2', 't3', 't4');
+--source include/wait_condition.inc
+STOP SLAVE;
+RESET SLAVE ALL;
+SET GLOBAL wsrep_trx_fragment_unit = @fragment_unit_orig;
+SET GLOBAL wsrep_trx_fragment_size = @fragment_size_orig;
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+SET GLOBAL gtid_slave_pos = '';
+
+--connection node_1
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+SET GLOBAL gtid_slave_pos = '';
+
+--let $gtid_pos_engine = Aria
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+
+--connection node_3
+RESET MASTER;
+--disconnect node_3
+
+--source include/galera_end.inc

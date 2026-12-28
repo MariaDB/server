@@ -1,0 +1,145 @@
+#
+# MDEV-44490 Galera - with streaming replication the nodes give a
+# transaction of an async master different GTIDs, and a slave that moves
+# to another node then applies it again
+#
+# Node 2 of the cluster is a slave of node 3, which is not a Galera
+# node. The slave uses streaming replication, so a transaction of node 3
+# goes to node 1 in more than one fragment. Only the first fragment
+# carries the GTID of the transaction. Node 1 must log the transaction
+# with that GTID.
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_log_bin.inc
+
+--connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3
+
+--connection node_1
+--let $gtid_pos_engine = InnoDB
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+
+--connection node_2
+SET @fragment_unit_orig = @@GLOBAL.wsrep_trx_fragment_unit;
+SET @fragment_size_orig = @@GLOBAL.wsrep_trx_fragment_size;
+SET GLOBAL wsrep_trx_fragment_unit = 'rows';
+SET GLOBAL wsrep_trx_fragment_size = 1;
+--disable_query_log
+eval CHANGE MASTER TO
+  MASTER_HOST='127.0.0.1',
+  MASTER_USER='root',
+  MASTER_PORT=$NODE_MYPORT_3,
+  MASTER_SSL_VERIFY_SERVER_CERT=0,
+  MASTER_USE_GTID=slave_pos;
+--enable_query_log
+START SLAVE;
+
+--echo # One statement, and one transaction with many statements
+--connection node_3
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 1), (2, 1), (3, 1);
+BEGIN;
+INSERT INTO t1 VALUES (4, 1);
+UPDATE t1 SET b = 2;
+DELETE FROM t1 WHERE a = 2;
+INSERT INTO t1 VALUES (5, 1);
+COMMIT;
+SELECT @@GLOBAL.gtid_binlog_state;
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 1 FROM t1 WHERE a = 5
+--source include/wait_condition.inc
+SELECT @@GLOBAL.gtid_binlog_state;
+
+--connection node_1
+--let $wait_condition = SELECT COUNT(*) = 1 FROM t1 WHERE a = 5
+--source include/wait_condition.inc
+SELECT @@GLOBAL.gtid_binlog_state;
+SELECT * FROM t1;
+--let $check_table = t1
+--let $check_rows = 4
+--let $check_async_rows = 4
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+
+--echo # Transactions of the cluster get the next GTID of the cluster
+INSERT INTO t1 VALUES (11, 1);
+
+--connection node_2
+SET SESSION wsrep_trx_fragment_size = 1;
+INSERT INTO t1 VALUES (12, 1), (13, 1), (14, 1);
+--replace_regex /1-1-[0-9]+/1-1-N/
+SELECT @@GLOBAL.gtid_binlog_state;
+
+--connection node_1
+--let $wait_condition = SELECT COUNT(*) = 1 FROM t1 WHERE a = 14
+--source include/wait_condition.inc
+--replace_regex /1-1-[0-9]+/1-1-N/
+SELECT @@GLOBAL.gtid_binlog_state;
+--let $check_table = t1
+--let $check_rows = 8
+--let $check_async_rows = 4
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+
+--echo # The async master is not affected by the transactions of the cluster
+--connection node_3
+INSERT INTO t1 VALUES (6, 1), (7, 1);
+SELECT @@GLOBAL.gtid_binlog_state;
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 1 FROM t1 WHERE a = 7
+--source include/wait_condition.inc
+--replace_regex /1-1-[0-9]+/1-1-N/
+SELECT @@GLOBAL.gtid_binlog_state;
+
+--connection node_1
+--let $wait_condition = SELECT COUNT(*) = 1 FROM t1 WHERE a = 7
+--source include/wait_condition.inc
+--replace_regex /1-1-[0-9]+/1-1-N/
+SELECT @@GLOBAL.gtid_binlog_state;
+--let $check_table = t1
+--let $check_rows = 10
+--let $check_async_rows = 6
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+
+--echo # Cleanup
+--connection node_3
+DROP TABLE t1;
+
+--connection node_1
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name = 't1';
+--source include/wait_condition.inc
+
+--connection node_2
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name = 't1';
+--source include/wait_condition.inc
+STOP SLAVE;
+RESET SLAVE ALL;
+SET GLOBAL gtid_slave_pos = '';
+SET GLOBAL wsrep_trx_fragment_unit = @fragment_unit_orig;
+SET GLOBAL wsrep_trx_fragment_size = @fragment_size_orig;
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+
+--connection node_1
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+SET GLOBAL gtid_slave_pos = '';
+
+--let $gtid_pos_engine = Aria
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+
+--connection node_3
+RESET MASTER;
+--disconnect node_3
+
+--source include/galera_end.inc

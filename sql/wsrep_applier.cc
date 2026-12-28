@@ -218,11 +218,21 @@ int wsrep_apply_events(THD*        thd,
   if (!buf_len) WSREP_DEBUG("empty rbr buffer to apply: %lld",
                             (long long) wsrep_thd_trx_seqno(thd));
 
-  thd->variables.gtid_seq_no= 0;
-  if (wsrep_gtid_mode)
-    thd->variables.gtid_domain_id= wsrep_gtid_server.domain_id;
-  else
-    thd->variables.gtid_domain_id= global_system_variables.gtid_domain_id;
+  /*
+    Forget the GTID of the previous transaction. With streaming
+    replication only the first fragment has a GTID event, so a GTID that
+    an earlier fragment of the same transaction set must stay until the
+    transaction commits.
+  */
+  if (!thd->wsrep_trx().is_streaming() || !thd->variables.gtid_seq_no)
+  {
+    thd->variables.gtid_seq_no= 0;
+    if (wsrep_gtid_mode)
+      thd->variables.gtid_domain_id= wsrep_gtid_server.domain_id;
+    else
+      thd->variables.gtid_domain_id=
+        global_system_variables.gtid_domain_id;
+  }
 
   while (buf_len)
   {

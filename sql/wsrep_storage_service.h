@@ -18,6 +18,7 @@
 
 #include "wsrep/storage_service.hpp"
 #include "wsrep/client_state.hpp"
+#include "wsrep/buffer.hpp"
 
 class THD;
 class Wsrep_server_service;
@@ -44,6 +45,8 @@ public:
 private:
   friend class Wsrep_server_service;
   THD* m_thd;
+  /** GTID event to store in front of the fragment, empty if none. */
+  wsrep::mutable_buffer m_gtid_event;
 };
 
 #endif /* WSREP_STORAGE_SERVICE_H */

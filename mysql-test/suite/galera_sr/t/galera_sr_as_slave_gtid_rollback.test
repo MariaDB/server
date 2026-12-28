@@ -1,0 +1,191 @@
+#
+# MDEV-44490 Galera - with streaming replication the nodes give a
+# transaction of an async master different GTIDs, and a slave that moves
+# to another node then applies it again
+#
+# Node 2 of the cluster is a slave of node 3, which is not a Galera
+# node. Node 2 leaves the cluster while a transaction of node 3 is only
+# partly replicated, so both nodes roll that transaction back. The slave
+# position of both nodes must not include the transaction. The slave
+# must get it again, on node 2 after it joins the cluster again, and on
+# node 1 if the slave moves there.
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_log_bin.inc
+
+--connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3
+
+--connection node_1
+--let $gtid_pos_engine = InnoDB
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+
+--connection node_2
+SET @fragment_unit_orig = @@GLOBAL.wsrep_trx_fragment_unit;
+SET @fragment_size_orig = @@GLOBAL.wsrep_trx_fragment_size;
+--let $cluster_address_orig = `SELECT @@GLOBAL.wsrep_cluster_address`
+SET GLOBAL wsrep_trx_fragment_unit = 'rows';
+SET GLOBAL wsrep_trx_fragment_size = 1;
+--disable_query_log
+eval CHANGE MASTER TO
+  MASTER_HOST='127.0.0.1',
+  MASTER_USER='root',
+  MASTER_PORT=$NODE_MYPORT_3,
+  MASTER_SSL_VERIFY_SERVER_CERT=0,
+  MASTER_USE_GTID=slave_pos;
+--enable_query_log
+START SLAVE;
+
+--connection node_3
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 1), (10, 1);
+
+--let $value = 2
+while ($value < 4)
+{
+  if ($value == 2)
+  {
+    --echo #
+    --echo # 1. The slave continues on node 2 after node 2 joins again
+    --echo #
+  }
+  if ($value == 3)
+  {
+    --echo #
+    --echo # 2. The slave moves to node 1
+    --echo #
+  }
+  --connection node_3
+  --let $pos = `SELECT @@GLOBAL.gtid_binlog_pos`
+
+  --connection node_2
+  SET SESSION wsrep_sync_wait = 0;
+  --let $wait_condition = SELECT @@GLOBAL.gtid_slave_pos = '$pos'
+  --source include/wait_condition.inc
+
+  --echo # Stop the slave thread between the first and the second row
+  --connect node_2a, 127.0.0.1, root, , test, $NODE_MYPORT_2
+  BEGIN;
+  SELECT * FROM t1 WHERE a = 10 FOR UPDATE;
+
+  --connection node_3
+  BEGIN;
+  --eval UPDATE t1 SET b = $value WHERE a = 1
+  --eval UPDATE t1 SET b = $value WHERE a = 10
+  COMMIT;
+
+  --connection node_1
+  SET SESSION wsrep_sync_wait = 0;
+  let $wait_condition =
+    SELECT COUNT(*) = 1 FROM mysql.wsrep_streaming_log;
+  --source include/wait_condition.inc
+
+  --echo # Node 2 leaves the cluster
+  --connection node_2
+  SET GLOBAL wsrep_cluster_address = '';
+  --disconnect node_2a
+
+  --connection node_1
+  let $wait_condition =
+    SELECT COUNT(*) = 0 FROM mysql.wsrep_streaming_log;
+  --source include/wait_condition.inc
+  --disable_query_log
+  --eval SELECT @@GLOBAL.gtid_slave_pos = '$pos' AS position_without_transaction
+  --enable_query_log
+
+  --connection node_2
+  SET SESSION wsrep_on = OFF;
+  let $wait_condition =
+    SELECT COUNT(*) = 0 FROM information_schema.processlist WHERE
+    command = 'Slave_SQL';
+  --source include/wait_condition.inc
+  STOP SLAVE;
+  SET SESSION wsrep_on = ON;
+
+  if ($value == 3)
+  {
+    --echo # Start the slave on node 1
+    --connection node_1
+    --disable_query_log
+    eval CHANGE MASTER TO
+      MASTER_HOST='127.0.0.1',
+      MASTER_USER='root',
+      MASTER_PORT=$NODE_MYPORT_3,
+      MASTER_SSL_VERIFY_SERVER_CERT=0,
+      MASTER_USE_GTID=slave_pos;
+    --enable_query_log
+    START SLAVE;
+    --let $wait_condition = SELECT COUNT(*) = 2 FROM t1 WHERE b = $value
+    --source include/wait_condition.inc
+  }
+
+  --echo # Node 2 joins the cluster again
+  --connection node_2
+  --disable_query_log
+  --eval SET GLOBAL wsrep_cluster_address = '$cluster_address_orig'
+  --enable_query_log
+  --source include/galera_wait_ready.inc
+  if ($value == 2)
+  {
+    --disable_query_log
+    --eval SELECT @@GLOBAL.gtid_slave_pos = '$pos' AS position_without_transaction
+    --enable_query_log
+    START SLAVE;
+  }
+  --let $wait_condition = SELECT COUNT(*) = 2 FROM t1 WHERE b = $value
+  --source include/wait_condition.inc
+  SELECT * FROM t1;
+
+  --connection node_1
+  --let $wait_condition = SELECT COUNT(*) = 2 FROM t1 WHERE b = $value
+  --source include/wait_condition.inc
+  SELECT * FROM t1;
+  --let $check_table = t1
+  --let $check_rows = 2
+  --let $check_async_rows = 2
+  --source ../galera_sr/include/galera_sr_check_rows.inc
+  --source ../galera_sr/include/galera_sr_check_gtid.inc
+
+  --inc $value
+}
+
+--echo # Cleanup
+--connection node_3
+DROP TABLE t1;
+
+--connection node_2
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name = 't1';
+--source include/wait_condition.inc
+RESET SLAVE ALL;
+SET GLOBAL wsrep_trx_fragment_unit = @fragment_unit_orig;
+SET GLOBAL wsrep_trx_fragment_size = @fragment_size_orig;
+
+--connection node_1
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name = 't1';
+--source include/wait_condition.inc
+STOP SLAVE;
+RESET SLAVE ALL;
+SET GLOBAL gtid_slave_pos = '';
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+
+--connection node_2
+SET GLOBAL gtid_slave_pos = '';
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+
+--let $gtid_pos_engine = Aria
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+
+--connection node_3
+RESET MASTER;
+--disconnect node_3
+
+--source include/galera_end.inc
