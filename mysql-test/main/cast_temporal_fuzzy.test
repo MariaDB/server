@@ -1,0 +1,61 @@
+--echo #
+--echo # MDEV-42714 NULL from a failed constant CAST-to-DATETIME is treated
+--echo # as non-NULL in WHERE and JOIN ON when combined with a column reference
+--echo #
+
+CREATE TABLE t (c1 BIGINT, c2 VARCHAR(10));
+INSERT INTO t VALUES (1, 'x'), (2, 'y');
+
+--echo # The number of warnings depends on how many times a constant is
+--echo # evaluated (e.g. CREATE VIEW in --view-protocol evaluates it once more),
+--echo # so only the results are checked here.
+--disable_warnings
+
+--echo # A constant failed CAST is wrapped into <cache>() in WHERE and ON
+EXPLAIN EXTENDED
+SELECT * FROM t WHERE CONCAT(CAST('x' AS DATETIME), c1) IS NULL;
+SELECT COUNT(*) FROM t WHERE CONCAT(CAST('x' AS DATETIME), c1) IS NULL;
+SELECT CONCAT(CAST('x' AS DATETIME), c1) AS v FROM t
+  WHERE CONCAT(CAST('x' AS DATETIME), c1) IS NOT NULL;
+SELECT COUNT(*) FROM t WHERE CAST('x' AS DATETIME) + c1 IS NULL;
+SELECT COUNT(*) FROM t INNER JOIN t AS ta1
+  ON CONCAT(CAST('x' AS DATETIME), t.c1) IS NULL;
+SELECT COUNT(*) FROM t WHERE CONCAT(CAST('x' AS DATE), c1) IS NULL;
+SELECT COUNT(*) FROM t WHERE CONCAT(CAST('x' AS TIME), c1) IS NULL;
+SELECT COUNT(*) FROM t WHERE CONCAT(CAST('2020-02-30' AS DATETIME), c1) IS NULL;
+SELECT COUNT(*) FROM t WHERE c1 NOT REGEXP CAST('x' AS DATETIME);
+SELECT COUNT(*) FROM t
+  WHERE CONCAT((SELECT CAST('x' AS DATETIME)), c1) IS NULL;
+
+--echo # Condition pushdown into a derived table
+SELECT COUNT(*) FROM (SELECT c1 FROM t GROUP BY c1) AS d
+  WHERE CONCAT(CAST('x' AS DATETIME), d.c1) IS NULL;
+
+--echo # Prepared statement, executed twice
+PREPARE s FROM
+  'SELECT COUNT(*) FROM t WHERE CONCAT(CAST(? AS DATETIME), c1) IS NULL';
+SET @a='x';
+EXECUTE s USING @a;
+EXECUTE s USING @a;
+SET @a='2001-01-01';
+EXECUTE s USING @a;
+DEALLOCATE PREPARE s;
+
+--echo # Comparison treats a bad value as a zero date (MDEV-17634),
+--echo # this must be the same with and without the cache
+SELECT TIME(0)=TIME('z'), FALSE = CAST('x' AS DATETIME),
+       CAST(c2 AS DATETIME) = 0 FROM t;
+SELECT COUNT(*) FROM t WHERE TIME(c1-1)=TIME('z');
+SELECT COUNT(*) FROM t WHERE FALSE = CAST('x' AS DATETIME);
+SELECT COUNT(*) FROM t JOIN t AS t2 ON FALSE = CAST('x' AS DATETIME);
+
+--echo # Valid values and sql_mode are still honoured
+SELECT COUNT(*) FROM t WHERE CONCAT(CAST('2020-01-01' AS DATE), c1) IS NULL;
+SET sql_mode='ALLOW_INVALID_DATES';
+SELECT COUNT(*) FROM t WHERE CONCAT(CAST('2020-02-30' AS DATE), c1) IS NULL;
+SET sql_mode=DEFAULT;
+
+--enable_warnings
+DROP TABLE t;
+
+--echo # End of 10.11 tests
