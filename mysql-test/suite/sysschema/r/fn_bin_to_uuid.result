@@ -1,0 +1,76 @@
+#
+# MDEV-15854 sys.bin_to_uuid()
+#
+SELECT sys.bin_to_uuid(NULL);
+sys.bin_to_uuid(NULL)
+NULL
+SELECT sys.bin_to_uuid(NULL, 1);
+sys.bin_to_uuid(NULL, 1)
+NULL
+SELECT sys.bin_to_uuid(UNHEX('6CCD780CBABA102695645B8C656024DB'));
+sys.bin_to_uuid(UNHEX('6CCD780CBABA102695645B8C656024DB'))
+6ccd780c-baba-1026-9564-5b8c656024db
+SELECT sys.bin_to_uuid(UNHEX('6CCD780CBABA102695645B8C656024DB'), 0);
+sys.bin_to_uuid(UNHEX('6CCD780CBABA102695645B8C656024DB'), 0)
+6ccd780c-baba-1026-9564-5b8c656024db
+SELECT sys.bin_to_uuid(UNHEX('1026BABA6CCD780C95645B8C656024DB'), 1);
+sys.bin_to_uuid(UNHEX('1026BABA6CCD780C95645B8C656024DB'), 1)
+6ccd780c-baba-1026-9564-5b8c656024db
+SELECT sys.bin_to_uuid(UNHEX('00000000000000000000000000000000'));
+sys.bin_to_uuid(UNHEX('00000000000000000000000000000000'))
+00000000-0000-0000-0000-000000000000
+SELECT sys.bin_to_uuid(UNHEX('FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF'), 1);
+sys.bin_to_uuid(UNHEX('FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF'), 1)
+ffffffff-ffff-ffff-ffff-ffffffffffff
+SET @u= UUID();
+SELECT sys.bin_to_uuid(sys.uuid_to_bin(@u)) = @u;
+sys.bin_to_uuid(sys.uuid_to_bin(@u)) = @u
+1
+SELECT sys.bin_to_uuid(sys.uuid_to_bin(@u, 1), 1) = @u;
+sys.bin_to_uuid(sys.uuid_to_bin(@u, 1), 1) = @u
+1
+SELECT sys.is_uuid(sys.bin_to_uuid(sys.uuid_to_bin(@u)));
+sys.is_uuid(sys.bin_to_uuid(sys.uuid_to_bin(@u)))
+1
+CREATE TABLE t1 (b BINARY(16));
+INSERT INTO t1 VALUES (sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db', 1));
+SELECT sys.bin_to_uuid(b, 1) FROM t1;
+sys.bin_to_uuid(b, 1)
+6ccd780c-baba-1026-9564-5b8c656024db
+DROP TABLE t1;
+CREATE TABLE t1 AS SELECT sys.bin_to_uuid(UNHEX('6CCD780CBABA102695645B8C656024DB')) AS u;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `u` uuid DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+DROP TABLE t1;
+SELECT sys.bin_to_uuid(UNHEX('6CCD780CBABA102695645B8C656024DB')) AS u;
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def				u	u	254 (type=uuid)	36	36	Y	160	0	8
+u
+6ccd780c-baba-1026-9564-5b8c656024db
+SELECT sys.bin_to_uuid(UNHEX('6CCD780CBABA802615645B8C656024DB'));
+sys.bin_to_uuid(UNHEX('6CCD780CBABA802615645B8C656024DB'))
+NULL
+Warnings:
+Warning	1292	Incorrect uuid value: '6CCD780CBABA802615645B8C656024DB'
+SELECT sys.bin_to_uuid(UNHEX('1234'));
+ERROR HY000: Incorrect string value: '0x1234' for function bin_to_uuid
+SELECT sys.bin_to_uuid('');
+ERROR HY000: Incorrect string value: '0x' for function bin_to_uuid
+SELECT sys.bin_to_uuid(UNHEX('6CCD780CBABA102695645B8C656024'));
+ERROR HY000: Incorrect string value: '0x6CCD780CBABA102695645B8C656024' for function bin_to_uuid
+SELECT sys.bin_to_uuid(UNHEX('6CCD780CBABA102695645B8C656024DB00'));
+ERROR HY000: Incorrect string value: '0x6CCD780CBABA102695645B8C656024DB00' for function bin_to_uuid
+SELECT sys.bin_to_uuid(UNHEX('1026BABA6CCD780C95645B8C656024DB00'), 1);
+ERROR HY000: Incorrect string value: '0x1026BABA6CCD780C95645B8C656024DB00' for function bin_to_uuid
+SET sql_mode= '';
+SELECT sys.bin_to_uuid(UNHEX('6CCD780CBABA102695645B8C656024'));
+ERROR HY000: Incorrect string value: '0x6CCD780CBABA102695645B8C656024' for function bin_to_uuid
+SELECT sys.bin_to_uuid(UNHEX('6CCD780CBABA102695645B8C656024DB00'));
+ERROR HY000: Incorrect string value: '0x6CCD780CBABA102695645B8C656024DB00' for function bin_to_uuid
+SELECT sys.bin_to_uuid(UNHEX('1026BABA6CCD780C95645B8C656024DB00'), 1);
+ERROR HY000: Incorrect string value: '0x1026BABA6CCD780C95645B8C656024DB00' for function bin_to_uuid
+SET sql_mode= '';
+SET sql_mode= DEFAULT;

@@ -8,10 +8,12 @@ ${CMAKE_CURRENT_SOURCE_DIR}/triggers/sys_config_insert_set_user.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/triggers/sys_config_update_set_user.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/functions/extract_schema_from_file_name.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/functions/extract_table_from_file_name.sql
+${CMAKE_CURRENT_SOURCE_DIR}/functions/bin_to_uuid.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/functions/format_bytes.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/functions/format_path_57.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/functions/format_statement.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/functions/format_time.sql
+${CMAKE_CURRENT_SOURCE_DIR}/functions/is_uuid.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/functions/list_add.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/functions/list_drop.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/functions/ps_is_account_enabled.sql
@@ -25,6 +27,7 @@ ${CMAKE_CURRENT_SOURCE_DIR}/functions/ps_thread_stack.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/functions/ps_thread_trx_info.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/functions/quote_identifier.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/functions/sys_get_config.sql
+${CMAKE_CURRENT_SOURCE_DIR}/functions/uuid_to_bin.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/functions/version_major.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/functions/version_minor.sql
 ${CMAKE_CURRENT_SOURCE_DIR}/functions/version_patch.sql

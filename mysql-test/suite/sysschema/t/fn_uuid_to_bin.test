@@ -1,0 +1,48 @@
+-- source include/not_embedded.inc
+# Various protocols display ER_NATIVE_FCT_NAME_COLLISION very differently.
+# Disable all of them.
+
+--disable_ps_protocol
+--disable_cursor_protocol
+--disable_view_protocol
+
+--echo #
+--echo # MDEV-15854 sys.uuid_to_bin()
+--echo #
+
+SELECT sys.uuid_to_bin(NULL);
+SELECT sys.uuid_to_bin(NULL, 1);
+
+# Example from the MySQL manual
+SELECT HEX(sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db'));
+SELECT HEX(sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db', 0));
+SELECT HEX(sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db', 1));
+SELECT HEX(sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db', 7));
+
+# All accepted text forms give the same bytes
+SELECT HEX(sys.uuid_to_bin('6CCD780CBABA102695645B8C656024DB', 1));
+SELECT HEX(sys.uuid_to_bin('{6ccd780c-baba-1026-9564-5b8c656024db}', 1));
+
+SELECT LENGTH(sys.uuid_to_bin(UUID()));
+
+# Round trip
+SELECT sys.bin_to_uuid(sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db', 1), 1);
+
+# Swapped time-based UUIDs sort in creation order
+CREATE TABLE t1 (id INT, u CHAR(36));
+INSERT INTO t1 VALUES
+  (1, '00000001-0000-11ef-8000-000000000000'),
+  (2, '00000000-0001-11ef-8000-000000000000'),
+  (3, '00000000-0000-11f0-8000-000000000000');
+SELECT id FROM t1 ORDER BY sys.uuid_to_bin(u, 1);
+DROP TABLE t1;
+
+# Invalid input is an error
+--error ER_WRONG_VALUE_FOR_TYPE
+SELECT sys.uuid_to_bin('nope');
+--error ER_WRONG_VALUE_FOR_TYPE
+SELECT sys.uuid_to_bin('');
+--error ER_WRONG_VALUE_FOR_TYPE
+SELECT sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024dg', 1);
+--error ER_WRONG_VALUE_FOR_TYPE
+SELECT sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db\n');
