@@ -24,6 +24,7 @@
 #include "sql_select.h"                         // For select_describe
 #include "sql_base.h"                       // close_tables_for_reopen
 #include "create_options.h"
+#include "sql_type_vector.h"
 #include "sql_show.h"
 #include "sql_table.h"                        // filename_to_tablename,
                                               // primary_key_name,
@@ -1965,10 +1966,12 @@ static bool get_param_default_value(Item *item, String *default_value)
   @param opt             list of options
   @param check_options   print all used options
   @param rules           list of known options
+  @param vector_column   also recognize VECTOR metadata options
 */
 
-void append_create_options(THD *thd, String *packet, engine_option_value *opt,
-                           bool check_options, ha_create_table_option *rules)
+static void append_options(THD *thd, String *packet, engine_option_value *opt,
+                           bool check_options, ha_create_table_option *rules,
+                           bool vector_column)
 {
   bool in_comment= false;
   for(; opt; opt= opt->next)
@@ -1977,7 +1980,8 @@ void append_create_options(THD *thd, String *packet, engine_option_value *opt,
       continue;
     if (check_options)
     {
-      if (is_engine_option_known(opt, rules))
+      if (is_engine_option_known(opt, rules) ||
+          (vector_column && Type_handler_vector::is_embedding_option(opt->name)))
       {
         if (in_comment)
           packet->append(STRING_WITH_LEN(" */"));
@@ -1998,6 +2002,12 @@ void append_create_options(THD *thd, String *packet, engine_option_value *opt,
   }
   if (in_comment)
     packet->append(STRING_WITH_LEN(" */"));
+}
+
+void append_create_options(THD *thd, String *packet, engine_option_value *opt,
+                           bool check_options, ha_create_table_option *rules)
+{
+  append_options(thd, packet, opt, check_options, rules, false);
 }
 
 /**
@@ -2440,8 +2450,9 @@ int show_create_table_ex(THD *thd, TABLE_LIST *table_list, const char *force_db,
       {
         if (field->invisible == INVISIBLE_USER)
           packet->append(STRING_WITH_LEN(" INVISIBLE"));
-        append_create_options(thd, packet, field->option_list, check_options,
-                              hton->field_options);
+        append_options(thd, packet, field->option_list, check_options,
+                       hton->field_options,
+                       field->type_handler() == &type_handler_vector);
       }
     }
 

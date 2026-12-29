@@ -47,6 +47,7 @@
 #include <myisam.h>
 #include <my_dir.h>
 #include "create_options.h"
+#include "sql_type_vector.h"
 #include "sp_head.h"
 #include "sp.h"
 #include "sql_trigger.h"
@@ -3528,6 +3529,10 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
     sql_field->offset= record_offset;
     if (MTYP_TYPENR(sql_field->unireg_check) == Field::NEXT_NUMBER)
       auto_increment++;
+    if (sql_field->option_list &&
+        sql_field->type_handler() == &type_handler_vector &&
+        Type_handler_vector::check_embedding_options(sql_field->option_list))
+      DBUG_RETURN(TRUE);
     extend_option_list(thd, create_info->db_type, !sql_field->field,
                        &sql_field->option_list,
                        file->partition_ht()->field_options);

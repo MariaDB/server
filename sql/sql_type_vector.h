@@ -22,6 +22,8 @@ class Type_handler_vector: public Type_handler_varchar
 {
 public:
   virtual ~Type_handler_vector() {}
+  static bool is_embedding_option(const Lex_ident_ci &name);
+  static bool check_embedding_options(engine_option_value *options);
   const Type_collection *type_collection() const override;
   uint get_column_attributes() const override { return ATTR_LENGTH; }
   const Type_handler *type_handler_for_comparison() const override;
