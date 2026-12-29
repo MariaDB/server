@@ -1665,6 +1665,32 @@ public:
   table_map eq_ref_tables;
 
   table_map allowed_top_level_tables;
+
+  /*
+    A top-level conjunct of WHERE that contains subqueries executed for the
+    rows of this join
+  */
+  struct Subquery_where_cond_cost
+  {
+    Item *cond;             // The conjunct
+    table_map used_tables;  // Tables of this join read before it is checked
+    double cost;            // Cost of evaluating its subqueries once
+  };
+  Mem_root_array<Subquery_where_cond_cost, true> subquery_where_cond_costs;
+
+  /*
+    A top-level conjunct of an outer join's ON condition that contains
+    subqueries executed for the rows of this join
+  */
+  struct Subquery_on_cond_cost
+  {
+    Item *cond;             // The conjunct
+    table_map used_tables;  // Tables of this join read before it is checked
+    table_map inner_tables; // Inner tables of the outer join
+    double cost;            // Cost of evaluating its subqueries once
+  };
+  Mem_root_array<Subquery_on_cond_cost, true> subquery_on_cond_costs;
+
   ha_rows  send_records,found_records, accepted_rows;
 
   /*
@@ -2002,7 +2028,8 @@ public:
 
   JOIN(THD *thd_arg, List<Item> &fields_arg, ulonglong select_options_arg,
        select_result *result_arg)
-    :fields_list(fields_arg)
+    :subquery_where_cond_costs(thd_arg->mem_root),
+     subquery_on_cond_costs(thd_arg->mem_root), fields_list(fields_arg)
   {
     init(thd_arg, fields_arg, select_options_arg, result_arg);
   }
@@ -2530,6 +2557,7 @@ void best_access_path(JOIN *join, JOIN_TAB *s,
                       const POSITION *join_positions, uint idx,
                       bool disable_jbuf, double record_count,
                       POSITION *pos, POSITION *loose_scan_pos);
+double apply_selectivity_for_table(JOIN_TAB *s, uint use_cond_selectivity);
 bool cp_buffer_from_ref(THD *thd, TABLE *table, TABLE_REF *ref);
 bool error_if_full_join(JOIN *join);
 int report_error(TABLE *table, int error);
