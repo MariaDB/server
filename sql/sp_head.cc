@@ -1986,6 +1986,10 @@ sp_head::execute_function(THD *thd, Item **argp, uint argcount,
              m_pcont->context_var_count(), argcount);
     DBUG_RETURN(TRUE);
   }
+  /* Resumed for the group result, keep the parameters of the last call */
+  bool bind_args= !*func_ctx || agg_type() != GROUP_AGGREGATE ||
+                  !(thd->server_status & SERVER_STATUS_LAST_ROW_SENT);
+
   /*
     Prepare arena and memroot for objects which lifetime is whole
     duration of function call (sp_rcontext, it's tables and items,
@@ -2018,7 +2022,7 @@ sp_head::execute_function(THD *thd, Item **argp, uint argcount,
   }
 
   /* Pass arguments. */
-  for (arg_no= 0; arg_no < argcount; arg_no++)
+  for (arg_no= 0; bind_args && arg_no < argcount; arg_no++)
   {
     /* Arguments must be fixed in Item_func_sp::fix_fields */
     DBUG_ASSERT(argp[arg_no]->fixed());

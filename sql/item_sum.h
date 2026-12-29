@@ -1455,6 +1455,7 @@ class Item_sum_sp :public Item_sum,
 {
  private:
   bool execute();
+  bool m_started;
 
 public:
   Item_sum_sp(THD *thd, Name_resolution_context *context_arg, sp_name *name,

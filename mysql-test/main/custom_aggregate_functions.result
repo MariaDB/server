@@ -1290,3 +1290,141 @@ drop procedure p;
 drop function agg_cnt;
 drop table t1;
 # End of 10.11 tests
+#
+# MDEV-42788 Stored aggregate function raises "Division by 0" when the
+# last row of a group comes from an unmatched LEFT JOIN
+#
+create table t1 (k int primary key, v decimal(6,2) not null);
+insert into t1 values (1, 10), (2, 20);
+create table t2 (g int, v int, key(g, v));
+insert into t2 values (1, 10), (1, 11), (2, 20), (2, 21);
+create aggregate function agg_count(x double) returns int
+begin
+declare n int default 0;
+declare continue handler for not found return n;
+loop
+fetch group next row;
+if x is not null then set n= n + 1; end if;
+end loop;
+end|
+create aggregate function agg_last(x double) returns double
+begin
+fetch group next row;
+return x;
+end|
+create aggregate function agg_handler_x(x int) returns int
+begin
+declare continue handler for not found return x;
+loop
+fetch group next row;
+end loop;
+end|
+create aggregate function agg_assign(x int) returns int
+begin
+declare continue handler for not found return x;
+loop
+fetch group next row;
+set x= x * 10;
+end loop;
+end|
+create aggregate function agg_coalesce(x int) returns int
+begin
+fetch group next row;
+return coalesce(x, -1);
+end|
+select count(b.v / c.v) from t1 b left join t1 c on c.k = b.k + 1;
+count(b.v / c.v)
+1
+select agg_count(b.v / c.v) from t1 b left join t1 c on c.k = b.k + 1;
+agg_count(b.v / c.v)
+1
+select count(b.v / coalesce(c.v, 1)),
+agg_count(b.v / coalesce(c.v, 1))
+from t1 b left join t1 c on c.k = b.k + 1;
+count(b.v / coalesce(c.v, 1))	agg_count(b.v / coalesce(c.v, 1))
+2	2
+select agg_count(if(c.v is null, null, b.v / c.v))
+from t1 b left join t1 c on c.k = b.k + 1;
+agg_count(if(c.v is null, null, b.v / c.v))
+1
+select b.k, agg_count(b.v / c.v) from t1 b left join t1 c on c.k = b.k + 1
+group by b.k;
+k	agg_count(b.v / c.v)
+1	1
+2	0
+select agg_last(b.v / c.v) from t1 b left join t1 c on c.k = b.k + 1;
+agg_last(b.v / c.v)
+NULL
+select agg_last(v) from t1 where v < 15;
+agg_last(v)
+10
+select agg_count(100 / (v - 20)) from t1 where v < 15;
+agg_count(100 / (v - 20))
+1
+# The argument is evaluated once per row
+set @n= 0;
+select count(@n:= @n + 1) from t1;
+count(@n:= @n + 1)
+2
+select @n;
+@n
+2
+set @n= 0;
+select agg_count(@n:= @n + 1) from t1;
+agg_count(@n:= @n + 1)
+2
+select @n;
+@n
+2
+set @n= 0;
+select agg_last(@n:= @n + 1) from t1;
+agg_last(@n:= @n + 1)
+2
+select @n;
+@n
+2
+# Each group gets its own result
+select g, agg_last(v) from t2 group by g with rollup;
+g	agg_last(v)
+1	11
+2	21
+NULL	21
+select g, agg_handler_x(v) from t2 group by g;
+g	agg_handler_x(v)
+1	11
+2	21
+select g, agg_assign(v) from t2 group by g;
+g	agg_assign(v)
+1	110
+2	210
+select o.k, (select agg_last(i.v) from t1 i where i.k = o.k + 1) from t1 o;
+k	(select agg_last(i.v) from t1 i where i.k = o.k + 1)
+1	20
+2	NULL
+# A second read of the result
+select agg_count(v) as c from t1 having c > 0 and c < 10;
+c
+2
+# A constant subquery table, executed twice
+create table t3 (b int);
+insert into t3 values (5);
+create table t4 (a int);
+insert into t4 values (2), (1);
+prepare stmt from
+"select a, (select agg_coalesce(b) from t3 where t4.a = 1) from t4";
+execute stmt;
+a	(select agg_coalesce(b) from t3 where t4.a = 1)
+2	-1
+1	5
+execute stmt;
+a	(select agg_coalesce(b) from t3 where t4.a = 1)
+2	-1
+1	5
+deallocate prepare stmt;
+drop function agg_count;
+drop function agg_last;
+drop function agg_handler_x;
+drop function agg_assign;
+drop function agg_coalesce;
+drop table t1, t2, t3, t4;
+# End of 11.4 tests
