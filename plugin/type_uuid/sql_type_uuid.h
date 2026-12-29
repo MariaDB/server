@@ -84,8 +84,14 @@ public:
       - Hyphen is not allowed on the first and the last position.
       - Otherwise, hyphens are allowed on any (odd and even) position,
         with any amount.
+      - The value can be in curly braces: {xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}
     */
-    if (str_length < 32)
+    if (str_length >= 2 && str[0] == '{' && end[-1] == '}')
+    {
+      str++;
+      end--;
+    }
+    if (end - str < 32)
       goto err;
 
     for (uint oidx= 0; oidx < binary_length(); oidx++)

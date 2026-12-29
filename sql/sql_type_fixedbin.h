@@ -66,11 +66,15 @@ public:
     {
       if (cs->state & MY_CS_NONASCII)
       {
-        char tmp[FbtImpl::max_char_length()+1];
-        String_copier copier;
-        uint length= copier.well_formed_copy(&my_charset_latin1, tmp, sizeof(tmp),
-                                             cs, str, str_length);
-        return FbtImpl::ascii_to_fbt(tmp, length);
+        /*
+          A valid value can be longer than max_char_length(),
+          e.g. a UUID in curly braces or with extra hyphens.
+        */
+        StringBuffer<FbtImpl::max_char_length()+64> tmp;
+        uint errors;
+        if (tmp.copy(str, str_length, cs, &my_charset_latin1, &errors))
+          return true;
+        return FbtImpl::ascii_to_fbt(tmp.ptr(), tmp.length());
       }
       return FbtImpl::ascii_to_fbt(str, str_length);
     }
