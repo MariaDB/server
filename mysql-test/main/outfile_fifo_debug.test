@@ -1,0 +1,115 @@
+--source include/not_windows.inc
+--source include/not_embedded.inc
+--source include/have_debug_sync.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # MDEV-32061 INTO OUTFILE should work with named pipes
+--echo #
+
+connect (con1,localhost,root,,);
+--let $con1_id= `SELECT CONNECTION_ID()`
+
+--echo # A FIFO that is replaced by a regular file after it was checked
+--echo # must not be written to
+--let $path= $MYSQLTEST_VARDIR/tmp/mdev32061_race
+--exec mkfifo $path
+SET DEBUG_SYNC='select_into_fifo_checked SIGNAL checked WAIT_FOR go';
+--replace_result $MYSQLTEST_VARDIR VARDIR
+--send_eval SELECT 'new' INTO OUTFILE '$path'
+connection default;
+SET DEBUG_SYNC='now WAIT_FOR checked';
+--remove_file $path
+--write_file $path
+old contents
+EOF
+SET DEBUG_SYNC='now SIGNAL go';
+connection con1;
+--replace_result $MYSQLTEST_VARDIR VARDIR
+--error ER_FILE_EXISTS_ERROR
+--reap
+--echo # The regular file is unchanged
+--cat_file $path
+--remove_file $path
+
+--echo # Start a reader that opens the FIFO, but never reads from it
+--let $fifo= $MYSQLTEST_VARDIR/tmp/mdev32061_full.fifo
+--let $hold= $MYSQLTEST_VARDIR/tmp/mdev32061.hold
+--write_file $hold
+EOF
+--exec mkfifo $fifo
+--exec sh -c 'exec 3< $fifo; while test -e $hold; do sleep 0.1; done' > /dev/null 2>&1 &
+--perl
+use Fcntl;
+my $f= "$ENV{MYSQLTEST_VARDIR}/tmp/mdev32061_full.fifo";
+my $ok;
+for (1..600)
+{
+  if (sysopen(my $fh, $f, O_WRONLY | O_NONBLOCK)) { close($fh); $ok= 1; last; }
+  select(undef, undef, undef, 0.1);
+}
+die "no reader\n" unless $ok;
+EOF
+
+--echo # KILL QUERY while a row is written to the full pipe
+SET DEBUG_SYNC='select_into_fifo_full SIGNAL full';
+--replace_result $MYSQLTEST_VARDIR VARDIR
+--send_eval SELECT REPEAT('x', 4000000) INTO DUMPFILE '$fifo'
+connection default;
+SET DEBUG_SYNC='now WAIT_FOR full';
+--replace_result $con1_id CON1_ID
+eval KILL QUERY $con1_id;
+connection con1;
+--error ER_QUERY_INTERRUPTED
+--reap
+
+--echo # The pipe is still full. A small result is written at the end of the
+--echo # statement: KILL QUERY must not be reported as success there
+SET DEBUG_SYNC='select_into_fifo_full SIGNAL full';
+--replace_result $MYSQLTEST_VARDIR VARDIR
+--send_eval SELECT 1 INTO OUTFILE '$fifo'
+connection default;
+SET DEBUG_SYNC='now WAIT_FOR full';
+--replace_result $con1_id CON1_ID
+eval KILL QUERY $con1_id;
+connection con1;
+--error ER_QUERY_INTERRUPTED
+--reap
+
+--echo # The same after LIMIT ROWS EXAMINED has stopped the query
+SET DEBUG_SYNC='select_into_fifo_full SIGNAL full';
+--replace_result $MYSQLTEST_VARDIR VARDIR
+--send_eval SELECT seq FROM seq_1_to_1000 LIMIT ROWS EXAMINED 10 INTO OUTFILE '$fifo'
+connection default;
+SET DEBUG_SYNC='now WAIT_FOR full';
+--replace_result $con1_id CON1_ID
+eval KILL QUERY $con1_id;
+connection con1;
+--error ER_QUERY_INTERRUPTED
+--reap
+SHOW WARNINGS;
+
+--echo # A statement that has failed does not wait for the reader
+--replace_result $MYSQLTEST_VARDIR VARDIR
+--error ER_TOO_MANY_ROWS
+eval SELECT seq FROM seq_1_to_3 INTO DUMPFILE '$fifo';
+
+--echo # The reader goes away
+SET DEBUG_SYNC='select_into_fifo_full SIGNAL full';
+--replace_result $MYSQLTEST_VARDIR VARDIR
+--send_eval SELECT 1 INTO OUTFILE '$fifo'
+connection default;
+SET DEBUG_SYNC='now WAIT_FOR full';
+--remove_file $hold
+connection con1;
+--replace_result $MYSQLTEST_VARDIR VARDIR
+--replace_regex /Errcode: 32 .*/Errcode: EPIPE)/
+--error 3
+--reap
+disconnect con1;
+
+connection default;
+--remove_file $fifo
+SET DEBUG_SYNC='RESET';
+
+--echo # End of 13.3 tests

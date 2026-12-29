@@ -3618,6 +3618,121 @@ select_export::~select_export()
 }
 
 
+#ifndef _WIN32
+#ifndef PIPE_BUF
+#define PIPE_BUF _POSIX_PIPE_BUF
+#endif
+
+/*
+  IO_CACHE::write_function for SELECT ... INTO OUTFILE/DUMPFILE to a FIFO
+
+  The FIFO is non-blocking. When it is full, wait for the reader in short
+  intervals, so that the statement can be killed while it waits.
+
+  At most PIPE_BUF bytes are written at a time. Such a write is never
+  partial: it either writes everything or fails with EAGAIN.
+
+  RETURN
+    0   OK
+    -1  Error (already reported)
+*/
+
+static int write_to_fifo(IO_CACHE *info, const uchar *buffer, size_t count)
+{
+  THD *thd= current_thd;
+
+  if (info->error)
+    return -1;                                  /* An earlier write failed */
+
+  while (count)
+  {
+    size_t length= MY_MIN(count, (size_t) PIPE_BUF);
+    if (mysql_file_write(info->file, buffer, length, MYF(0)) == length)
+    {
+      buffer+= length;
+      count-= length;
+      info->pos_in_file+= length;
+      continue;
+    }
+    if (my_errno != EAGAIN)
+    {
+      my_error(EE_WRITE, MYF(0), my_filename(info->file), my_errno);
+      return info->error= -1;
+    }
+    if (thd->is_error())
+      return info->error= -1;                   /* Already failed: don't wait */
+    if (thd->check_killed(true))
+    {
+      if (thd->send_kill_message())
+        return info->error= -1;
+      /*
+        LIMIT ROWS EXAMINED was reached (ABORT_QUERY), the rows found so far
+        must still be written. KILL QUERY does not replace ABORT_QUERY, but
+        it sets mysys_var->abort (except for system threads).
+      */
+      if (thd->mysys_var->abort)
+      {
+        my_error(ER_QUERY_INTERRUPTED, MYF(0));
+        return info->error= -1;
+      }
+    }
+    DEBUG_SYNC(thd, "select_into_fifo_full");
+
+    struct pollfd pfd= { info->file, POLLOUT, 0 };
+    (void) poll(&pfd, 1, 100);
+  }
+  return 0;
+}
+
+
+/*
+  Open an existing FIFO for SELECT ... INTO OUTFILE/DUMPFILE
+
+  A blocking open() would wait for a reader and could not be killed. With
+  O_NONBLOCK it fails with ENXIO if there is no reader.
+
+  RETURN
+    >= 0  File descriptor
+    -1    Error (already reported)
+*/
+
+static File open_fifo(THD *thd, const char *path, const char *file_name,
+                      IO_CACHE *cache)
+{
+  File file;
+  MY_STAT stat_info;
+
+  DEBUG_SYNC(thd, "select_into_fifo_checked");
+
+  /* O_NOFOLLOW: a symlink could point outside of secure_file_priv */
+  if ((file= mysql_file_open(key_select_to_file, path,
+                             O_WRONLY | O_NONBLOCK | O_NOFOLLOW,
+                             MYF(0))) < 0)
+  {
+    my_error(ER_CANT_OPEN_FILE, MYF(0), file_name, my_errno);
+    return -1;
+  }
+
+  /* The FIFO could have been replaced after create_file() checked it */
+  if (mysql_file_fstat(file, &stat_info, MYF(0)) ||
+      !MY_S_ISFIFO(stat_info.st_mode))
+  {
+    mysql_file_close(file, MYF(0));
+    my_error(ER_FILE_EXISTS_ERROR, MYF(0), file_name);
+    return -1;
+  }
+
+  if (init_io_cache(cache, file, 0L, WRITE_CACHE, 0L, 1, MYF(MY_WME)))
+  {
+    mysql_file_close(file, MYF(0));
+    return -1;
+  }
+  cache->write_function= write_to_fifo;
+  return file;
+}
+#endif /* !_WIN32 */
+
+
 /*
   Create file with IO cache
 
@@ -3661,6 +3776,14 @@ static File create_file(THD *thd, char *path, sql_exchange *exchange,
 
   if (!access(path, F_OK))
   {
+#ifndef _WIN32
+    /* Not for slave threads: STOP SLAVE could not interrupt the wait */
+    MY_STAT stat_info;
+    if (!thd->slave_thread &&
+        mysql_file_stat(key_select_to_file, path, &stat_info, MYF(0)) &&
+        MY_S_ISFIFO(stat_info.st_mode))
+      return open_fifo(thd, path, exchange->file_name, cache);
+#endif
     my_error(ER_FILE_EXISTS_ERROR, MYF(0), exchange->file_name);
     return -1;
   }

@@ -1,0 +1,77 @@
+--source include/not_windows.inc
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-32061 INTO OUTFILE should work with named pipes
+--echo #
+
+--let $fifo= $MYSQLTEST_VARDIR/tmp/mdev32061.fifo
+--let $out= $MYSQLTEST_VARDIR/tmp/mdev32061.out
+--exec mkfifo $fifo
+
+--echo # No reader: the statement fails right away instead of waiting
+--replace_result $MYSQLTEST_VARDIR VARDIR
+--replace_regex /errno: 6 .*/errno: ENXIO)/
+--error ER_CANT_OPEN_FILE
+eval SELECT 1 INTO OUTFILE '$fifo';
+
+--echo # A reader is waiting: the rows go through the pipe
+--exec cat $fifo > $out 2> /dev/null &
+--echo # (retried until the reader has opened the pipe)
+--disable_query_log
+let $tries= 600;
+while ($tries)
+{
+  --error 0,ER_CANT_OPEN_FILE
+  eval SELECT 'a', 1 UNION SELECT 'b', 2 INTO OUTFILE '$fifo';
+  if (!$mysql_errno)
+  {
+    let $tries= 0;
+  }
+  if ($mysql_errno)
+  {
+    dec $tries;
+    sleep 0.1;
+  }
+}
+--enable_query_log
+--perl
+my $f= "$ENV{MYSQLTEST_VARDIR}/tmp/mdev32061.out";
+for (1..600) { last if -s $f >= 8; select(undef, undef, undef, 0.1); }
+EOF
+--cat_file $out
+--remove_file $out
+
+--echo # The FIFO is still there and is not reported as an existing file
+--file_exists $fifo
+
+--echo # A large result and a slow reader: nothing is lost or repeated
+--exec sh -c 'exec 3< $fifo; sleep 0.5; cat <&3 > $out' > /dev/null 2>&1 &
+--disable_query_log
+let $tries= 600;
+while ($tries)
+{
+  --error 0,ER_CANT_OPEN_FILE
+  eval SELECT REPEAT('0123456789', 400000) INTO DUMPFILE '$fifo';
+  if (!$mysql_errno)
+  {
+    let $tries= 0;
+  }
+  if ($mysql_errno)
+  {
+    dec $tries;
+    sleep 0.1;
+  }
+}
+--enable_query_log
+--perl
+my $f= "$ENV{MYSQLTEST_VARDIR}/tmp/mdev32061.out";
+for (1..600) { last if -s $f >= 4000000; select(undef, undef, undef, 0.1); }
+open(my $fh, '<', $f) or die;
+local $/;
+print <$fh> eq '0123456789' x 400000 ? "ok\n" : "wrong data\n";
+EOF
+--remove_file $out
+--remove_file $fifo
+
+--echo # End of 13.3 tests
