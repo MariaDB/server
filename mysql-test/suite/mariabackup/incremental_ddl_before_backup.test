@@ -49,3 +49,45 @@ drop table t1, t2, t7, t3;
 # Cleanup
 rmdir $basedir;
 rmdir $incremental_dir;
+
+--echo #
+--echo #  MDEV-44217 mariadb-backup: a table rebuilt while a backup
+--echo #	runs is lost in the next incremental backup
+--echo #
+
+CREATE TABLE t1 (a INT PRIMARY KEY, b VARCHAR(200)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES(1, REPEAT('x',200));
+FLUSH TABLE t1;
+
+# pauses the ALTER in its copy phase, which a backup does not wait for
+--connect (con2,localhost,root)
+SET DEBUG_SYNC= 'copy_data_between_tables_before_reset_backup_lock SIGNAL copied WAIT_FOR go';
+--send ALTER TABLE t1 FORCE, ALGORITHM=COPY
+--connection default
+SET DEBUG_SYNC= 'now WAIT_FOR copied';
+SET GLOBAL innodb_log_checkpoint_now= 1;
+
+--disable_result_log
+--exec $XTRABACKUP --defaults-file=$MYSQLTEST_VARDIR/my.cnf --backup --target-dir=$basedir
+--enable_result_log
+
+SET DEBUG_SYNC= 'now SIGNAL go';
+--connection con2
+--reap
+--disconnect con2
+--connection default
+
+--disable_result_log
+--exec $XTRABACKUP --defaults-file=$MYSQLTEST_VARDIR/my.cnf --backup --target-dir=$incremental_dir --incremental-basedir=$basedir
+
+--exec $XTRABACKUP --prepare --target-dir=$basedir
+--exec $XTRABACKUP --prepare --target-dir=$basedir --incremental-dir=$incremental_dir
+--let $targetdir= $basedir
+--source suite/mariabackup/include/restart_and_restore.inc
+--enable_result_log
+
+SELECT COUNT(*) FROM t1;
+DROP TABLE t1;
+SET DEBUG_SYNC='RESET';
+--rmdir $basedir
+--rmdir $incremental_dir
