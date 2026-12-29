@@ -5203,6 +5203,11 @@ int create_table_impl(THD *thd,
       }
       if (options.or_replace())
       {
+        if (db_type->flags & HTON_NO_CREATE_OR_REPLACE)
+        {
+          my_error(ER_NOT_SUPPORTED_YET, MYF(0), "CREATE OR REPLACE TABLE");
+          goto err;
+        }
         bool use_drop_table= (db_type == view_pseudo_hton ||
                               (db_type->flags & HTON_EXPENSIVE_RENAME) ||
                               thd->slave_thread || !ddl_log_state_create ||
@@ -6095,9 +6100,7 @@ mysql_rename_table(handlerton *base, const LEX_CSTRING *old_db,
   delete file;
 
   if (error == HA_ERR_WRONG_COMMAND)
-    my_error(ER_NOT_SUPPORTED_YET, MYF(0),
-             thd->lex->sql_command == SQLCOM_CREATE_TABLE &&
-             (flags & FN_TO_IS_TMP) ? "CREATE OR REPLACE TABLE" : "ALTER TABLE");
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0), "ALTER TABLE");
   else if (error ==  ENOTDIR)
     my_error(ER_BAD_DB_ERROR, MYF(0), new_db->str);
   else if (error)

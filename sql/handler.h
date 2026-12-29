@@ -2081,6 +2081,9 @@ handlerton *ha_default_tmp_handlerton(THD *thd);
 */
 #define HTON_EXPENSIVE_RENAME (1 << 21)
 
+/* The engine exposes tables that cannot be replaced by CREATE OR REPLACE. */
+#define HTON_NO_CREATE_OR_REPLACE (1 << 22)
+
 class Ha_trx_info;
 
 struct THD_TRANS

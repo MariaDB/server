@@ -75,8 +75,6 @@ public:
 
   int open(const char *name, int mode, uint test_if_locked) override;
   int close(void) override;
-  int rename_table(const char *, const char *) override
-  { return HA_ERR_WRONG_COMMAND; }
   int delete_table(const char *name) override
   {
     return 0;
@@ -530,6 +528,7 @@ static int init(void *p)
 {
   handlerton *hton= (handlerton *)p;
   sequence_hton= hton;
+  hton->flags|= HTON_NO_CREATE_OR_REPLACE;
   hton->create= create_handler;
   hton->drop_table= drop_table;
   hton->discover_table= discover_table;

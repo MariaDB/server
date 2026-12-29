@@ -1,3 +1,10 @@
+SET @saved_drop_before_replace= @@drop_before_create_or_replace;
+SET drop_before_create_or_replace=0;
 --error ER_NOT_SUPPORTED_YET
 CREATE OR REPLACE TABLE seq_1_to_3 (a INT);
 SELECT * FROM seq_1_to_3;
+SET drop_before_create_or_replace=1;
+--error ER_NOT_SUPPORTED_YET
+CREATE OR REPLACE TABLE seq_1_to_3 (a INT);
+SELECT * FROM seq_1_to_3;
+SET drop_before_create_or_replace=@saved_drop_before_replace;
