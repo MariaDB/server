@@ -3394,7 +3394,8 @@ bool Item_func_case_simple::prepare_predicant_and_values(THD *thd,
   uint type_cnt;
   Type_handler_hybrid_field_type tmp;
   uint ncases= when_count();
-  add_predicant(this, 0);
+  if (add_predicant(thd, this, 0))
+    return true;
   for (uint i= 0 ; i < ncases; i++)
   {
     static LEX_CSTRING case_when= { STRING_WITH_LEN("case..when") };
@@ -4201,6 +4202,58 @@ bool Predicant_to_list_comparator::alloc_comparators(THD *thd, uint nargs)
 }
 
 
+bool Predicant_to_list_comparator::add_predicant(THD *thd, Item_args *args,
+                                                 uint predicant_index)
+{
+  DBUG_ASSERT(m_comparator_count == 0); // Set in constructor
+  DBUG_ASSERT(m_predicant_index == 0);  // Set in constructor
+  DBUG_ASSERT(predicant_index < args->argument_count());
+  m_predicant_index= predicant_index;
+  Item *predicant= args->arguments()[predicant_index];
+  /* Field, temporal and reference items can have type specific conversions. */
+  if (predicant->type() == Item::FUNC_ITEM &&
+      static_cast<Item_func *>(predicant)->functype() == Item_func::UNKNOWN_FUNC &&
+      predicant->cmp_type() == STRING_RESULT &&
+      predicant->collation.collation == &my_charset_bin &&
+      !predicant->with_sum_func() && !predicant->with_window_func())
+  {
+    Item_cache *cache= predicant->get_cache(thd);
+    if (!cache || cache->setup(thd, predicant))
+      return true;
+    m_predicant_cache= cache;
+  }
+  return false;
+}
+
+
+Item *Predicant_to_list_comparator::store_predicant(Item_args *args)
+{
+  Item *predicant= args->arguments()[m_predicant_index];
+  Item_cache *cache= static_cast<Item_cache *>(m_predicant_cache);
+  if (!cache || cache->get_example() != predicant)
+    return predicant;
+  bool mixed= false;
+  for (uint i= 0; i < m_comparator_count; i++)
+  {
+    switch (m_comparators[i].m_handler->cmp_type())
+    {
+    case STRING_RESULT:
+    case DECIMAL_RESULT:
+    case REAL_RESULT:
+    case INT_RESULT:
+      break;
+    default:
+      return predicant;
+    }
+    mixed|= m_comparators[i].m_handler != m_comparators[0].m_handler;
+  }
+  if (!mixed)
+    return predicant;
+  cache->store(predicant);
+  return cache;
+}
+
+
 bool Predicant_to_list_comparator::add_value(const LEX_CSTRING &funcname,
                                              Item_args *args,
                                              uint value_index)
@@ -4700,7 +4753,8 @@ bool Item_func_in::prepare_predicant_and_values(THD *thd, uint *found_types)
   uint type_cnt;
   have_null= false;
 
-  add_predicant(this, 0);
+  if (add_predicant(thd, this, 0))
+    return true;
   for (uint i= 1 ; i < arg_count; i++)
   {
     if (add_value_skip_null(Item_func_in::func_name_cstring(), this, i,
