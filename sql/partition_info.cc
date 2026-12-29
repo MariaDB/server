@@ -907,14 +907,24 @@ bool alter_add_partitions(
 {
   TABLE *table= tl->table;
   bool partition_changed= false;
-  bool fast_alter_partition= false;
-  if (prep_alter_part_table(thd, table, &alter_info, &create_info,
-                            &partition_changed, &fast_alter_partition))
+
+  create_info.vers_check_native();
+  if (create_info.vers_info.fix_alter_info(thd, &alter_info, &create_info,
+                                           table))
   {
     my_error(error, MYF(ME_WARNING), tl->db.str, tl->table_name.str);
     return TRUE;
   }
-  if (!fast_alter_partition)
+  if (create_info.row_type == ROW_TYPE_NOT_USED)
+    create_info.row_type= table->s->row_type;
+
+  if (prep_alter_part_table(thd, table, &alter_info, &create_info,
+                            &partition_changed, &alter_ctx.fast_alter_partition))
+  {
+    my_error(error, MYF(ME_WARNING), tl->db.str, tl->table_name.str);
+    return TRUE;
+  }
+  if (!alter_ctx.fast_alter_partition)
   {
     my_error(error, MYF(ME_WARNING), tl->db.str, tl->table_name.str);
     return TRUE;
@@ -979,11 +989,7 @@ bool vers_create_partitions(THD *thd, TABLE_LIST* tl, uint num_parts)
       goto exit;
 
     create_info.db_type= table->s->db_type();
-    create_info.options|= HA_VERSIONED_TABLE;
     DBUG_ASSERT(create_info.db_type);
-
-    create_info.vers_info.set_start(table->s->vers_start_field()->field_name);
-    create_info.vers_info.set_end(table->s->vers_end_field()->field_name);
 
     partition_info *part_info= new partition_info();
     if (unlikely(!part_info))

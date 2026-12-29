@@ -1108,3 +1108,34 @@ INTERVAL (1 + 1) DAY
 (PARTITION p0 VALUES LESS THAN ('2000-01-01'));
 SHOW CREATE TABLE t1;
 DROP TABLE t1;
+
+--echo #
+--echo # System-versioned table with RANGE COLUMNS ... INTERVAL auto-partitioning
+--echo # must preserve WITH SYSTEM VERSIONING and PRIMARY KEY.
+--echo #
+SET timestamp= unix_timestamp('2026-04-19 12:00:00');
+CREATE TABLE t1 (c DATE, x INT, PRIMARY KEY(x,c))
+WITH SYSTEM VERSIONING ENGINE=MyISAM
+PARTITION BY RANGE COLUMNS(c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2026-04-20'));
+
+CREATE TABLE t2 (c DATE, x INT, PRIMARY KEY(x,c))
+WITH SYSTEM VERSIONING ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS(c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2026-04-20'));
+
+SET timestamp= unix_timestamp('2026-04-25 12:00:00');
+INSERT INTO t1 (c,x) VALUES ('2026-04-24',1);
+SELECT * FROM t1;
+SELECT COUNT(*) FROM information_schema.statistics
+  WHERE table_schema=DATABASE() AND table_name='t1';
+SHOW CREATE TABLE t1;
+
+INSERT INTO t2 (c,x) VALUES ('2026-04-24',1);
+SELECT * FROM t2;
+SELECT COUNT(*) FROM information_schema.statistics
+  WHERE table_schema=DATABASE() AND table_name='t2';
+SHOW CREATE TABLE t2;
+
+DROP TABLE t1, t2;
+SET timestamp=DEFAULT;
