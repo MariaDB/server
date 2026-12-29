@@ -147,10 +147,45 @@ SELECT REGEXP_LIKE('abc', 'b', NULL);   # NULL (match_type is NULL)
 
 
 --echo #
---echo # 17. Column match_type: dynamic path (currently ignored; result
+--echo # 16. Column match_type: dynamic path (currently ignored; result
 --echo #     will change when step 3 lands)
 --echo #
 CREATE TABLE t_flagged (a VARCHAR(20), f VARCHAR(10));
 INSERT INTO t_flagged VALUES ('ABC', 'c'), ('abc', 'i');
 SELECT a, REGEXP_LIKE(a, 'b', f) FROM t_flagged ORDER BY BINARY a;
 DROP TABLE t_flagged;
+
+
+--echo #
+--echo # 17. u flag: Unix-only line endings
+--echo #     u is accepted and combines with c/i/m/n; the m vs mu anchor
+--echo #     pairs below show the difference when observable. On builds
+--echo #     whose PCRE2 default newline is LF (the common Linux case),
+--echo #     m and mu return the same; on builds with ANY/CR/CRLF default,
+--echo #     m returns 1 and mu returns 0.
+--echo #
+SELECT REGEXP_LIKE('abc', 'b', 'u');                  # 1
+SELECT REGEXP_LIKE('ABC', 'b', 'iu');                 # 1 (i forces CI)
+SELECT REGEXP_LIKE('ABC', 'b', 'cu');                 # 0 (c forces CS)
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), '^b', 'mu');   # 1 (LF newline)
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), '^b', 'm');    # 1 (parity)
+
+--echo #
+--echo # 17b. u vs default newline: anchor after bare CR and before CRLF
+--echo #      The dollar anchor after 'a' must match only if the character
+--echo #      after 'a' is a line boundary. LF-only: on 'a<CR><LF>b' the CR
+--echo #      sits between 'a' and LF, so the anchor does not match (0); on
+--echo #      'a<CR>b' the CR is not LF, so it does not match (0). With a
+--echo #      CR or ANY default, the anchor matches in both cases (1). mu
+--echo #      forces LF, so it is always 0. CHAR(36) builds the dollar for
+--echo #      the pattern because mysqltest treats a literal dollar in SQL
+--echo #      as a variable reference.
+--echo #
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(13), CHAR(10), 'b'),
+                   CONCAT('a', CHAR(36)), 'm');
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(13), CHAR(10), 'b'),
+                   CONCAT('a', CHAR(36)), 'mu');
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(13), 'b'),
+                   CONCAT('a', CHAR(36)), 'm');
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(13), 'b'),
+                   CONCAT('a', CHAR(36)), 'mu');

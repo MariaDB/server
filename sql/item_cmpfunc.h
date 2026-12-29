@@ -3229,6 +3229,9 @@ class Regexp_processor_pcre
   int m_base_library_flags;   // snapshot from init(), never touched by set_compile_flags
   CHARSET_INFO *m_library_charset;
   String m_prev_pattern;
+  int  m_last_compiled_flags = 0;
+  bool m_last_compiled_newline_lf = false;
+  bool m_newline_lf = false;
   int m_pcre_exec_rc;
   PCRE2_SIZE *m_SubStrVec;
   void pcre_exec_warn(int rc) const;
@@ -3256,6 +3259,7 @@ public:
   int base_library_flags() const { return m_base_library_flags; }
   uint compile_flags() const { return (uint)m_library_flags; }
   void set_compile_flags(uint flags) { m_library_flags = (int)flags; }
+  void set_newline_lf(bool v) { m_newline_lf = v; }
   bool recompile(Item *item)
   {
     return !m_is_const && compile(item, false);

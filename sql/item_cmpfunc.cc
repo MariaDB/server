@@ -6418,13 +6418,17 @@ bool Regexp_processor_pcre::compile(String *pattern, bool send_error)
   int pcreErrorNumber;
   PCRE2_SIZE pcreErrorOffset;
 
-  if (is_compiled())
+   if (is_compiled())
   {
-    if (!stringcmp(pattern, &m_prev_pattern))
+    if (!stringcmp(pattern, &m_prev_pattern)
+        && m_last_compiled_flags == m_library_flags
+        && m_last_compiled_newline_lf == m_newline_lf)
       return false;
     cleanup();
   }
   m_prev_pattern.copy(*pattern);
+  m_last_compiled_flags = m_library_flags;
+  m_last_compiled_newline_lf = m_newline_lf;
 
   if (!(pattern= convert_if_needed(pattern, &pattern_converter)))
     return true;
@@ -6437,6 +6441,14 @@ bool Regexp_processor_pcre::compile(String *pattern, bool send_error)
     { return available_stack_size(&cur, end) < STACK_MIN_SIZE; },
     current_thd->mysys_var->stack_ends_here);
 #endif
+
+  if (m_newline_lf)
+  {
+    if (!cctx)
+      cctx= pcre2_compile_context_create(NULL);
+    pcre2_set_newline(cctx, PCRE2_NEWLINE_LF);
+  }
+
   m_pcre= pcre2_compile((PCRE2_SPTR8) pattern->ptr(), pattern->length(),
                         m_library_flags,
                         &pcreErrorNumber, &pcreErrorOffset, cctx);
@@ -6729,6 +6741,7 @@ Item_func_regexp_like::apply_flags(const MatchFlags &mf)
   if (mf.dotall)
     opts |= (uint)PCRE2_DOTALL;
   re.set_compile_flags(opts);
+  re.set_newline_lf(mf.newline_lf);
 }
 
 
