@@ -1,5 +1,9 @@
 --source include/have_log_bin.inc
 --source include/have_innodb.inc
+
+--disable_query_log
+CALL mtr.add_suppression("Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT");
+--enable_query_log
 SET @saved_format=@@session.binlog_format;
 SET SESSION binlog_format=STATEMENT;
 CREATE TABLE t1 (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
