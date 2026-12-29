@@ -262,6 +262,13 @@ SHOW BINARY LOGS;
 SET GLOBAL max_binlog_size= @old_max_size;
 
 
+-- echo *** MDEV-44416: BACKUP STAGE BLOCK_COMMIT accesses invalid filehandle
+BACKUP STAGE START;
+# The bug was that this would try to sync the legacy binlog file.
+BACKUP STAGE BLOCK_COMMIT;
+BACKUP STAGE END;
+
+
 DROP TABLE t1;
 
 # No need to restore @@GLOBAL.slave_connections_needed_for_purge, as we

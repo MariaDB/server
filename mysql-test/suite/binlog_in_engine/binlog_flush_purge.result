@@ -177,4 +177,8 @@ binlog-000033.ibb	32768
 binlog-000034.ibb	262144
 binlog-000035.ibb	1048576
 SET GLOBAL max_binlog_size= @old_max_size;
+*** MDEV-44416: BACKUP STAGE BLOCK_COMMIT accesses invalid filehandle
+BACKUP STAGE START;
+BACKUP STAGE BLOCK_COMMIT;
+BACKUP STAGE END;
 DROP TABLE t1;

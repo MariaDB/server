@@ -1176,7 +1176,14 @@ public:
   inline char* get_log_fname() { return log_file_name; }
   using MYSQL_LOG::get_log_lock;
   inline mysql_cond_t* get_bin_log_cond() { return &COND_bin_log_updated; }
-  inline IO_CACHE* get_log_file() override { return &log_file; }
+  inline IO_CACHE* get_log_file() override {
+    /*
+      Mustn't try to access the legacy binlog file when using
+      --binlog-storage-engine.
+    */
+    DBUG_ASSERT(!(!is_relay_log && opt_binlog_engine_hton));
+    return &log_file;
+  }
   inline uint64 get_reset_master_count() { return reset_master_count; }
 
   inline void lock_index() { mysql_mutex_lock(&LOCK_index);}

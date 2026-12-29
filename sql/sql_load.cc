@@ -842,7 +842,8 @@ int mysql_load(THD *thd, const sql_exchange *ex, TABLE_LIST *table_list,
         may result in error (for instance, because the max_binlog_size has been 
         reached, and rotation of the binary log failed).
       */
-      error= error || mysql_bin_log.get_log_file()->error;
+      error= error ||
+        (!opt_binlog_engine_hton && mysql_bin_log.get_log_file()->error);
     }
     if (unlikely(error))
       goto err;
