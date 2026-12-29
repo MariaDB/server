@@ -4886,6 +4886,23 @@ public:
   inline my_time_t query_start() { return start_time; }
   inline ulong query_start_sec_part()
   { used|= QUERY_START_SEC_PART_USED; return start_time_sec_part; }
+  /**
+    Query start time for the system versioning row_start and row_end.
+
+    The pre-11.5 current-row marker (row_end at
+    TIMESTAMP_OLD_MAX_VALUE.999999) is still taken for a current row, so a
+    history row_end must not get this value. A statement at that exact
+    microsecond uses the one before it, for row_start too, so that the
+    history stays continuous.
+  */
+  my_timeval vers_query_start()
+  {
+    my_timeval tv= { query_start(), query_start_sec_part() };
+    if (tv.tv_sec == TIMESTAMP_OLD_MAX_VALUE &&
+        tv.tv_usec == TIME_MAX_SECOND_PART)
+      tv.tv_usec--;
+    return tv;
+  }
   MYSQL_TIME query_start_TIME();
   time_round_mode_t temporal_round_mode() const
   {
@@ -8889,6 +8906,43 @@ public:
   }
 };
 
+
+/**
+  Format a Timestamp in the session time zone for an error or warning.
+
+  Holds the value and formats it when the message is built. It formats into
+  the fixed ErrBuff buffer without allocation, so it cannot fail.
+*/
+class ErrConvTimestamp : public ErrConv
+{
+  THD *thd;
+  Timestamp ts;
+  uint dec;
+public:
+  /**
+    @param thd_arg  Current thread (for the session time zone).
+    @param ts_arg   Value to format.
+    @param dec_arg  Number of fractional second digits (0-6).
+  */
+  ErrConvTimestamp(THD *thd_arg, const Timestamp &ts_arg, uint dec_arg)
+    : ErrConv(), thd(thd_arg), ts(ts_arg), dec(dec_arg)
+  {
+    DBUG_ASSERT(dec <= TIME_SECOND_PART_DIGITS);
+  }
+  /**
+    @param thd_arg  Current thread (for the session time zone).
+    @param sec      Value to format, in whole seconds.
+  */
+  ErrConvTimestamp(THD *thd_arg, my_time_t sec)
+    : ErrConvTimestamp(thd_arg, Timestamp(sec, 0), 0)
+  { }
+  LEX_CSTRING lex_cstring() const override
+  {
+    MYSQL_TIME ltime;
+    ts.to_TIME(thd, &ltime, date_mode_t(0));
+    return set_mysql_time(&ltime, dec);
+  }
+};
 
 /**
   Make a new string allocated on THD's mem-root.

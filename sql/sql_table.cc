@@ -11081,6 +11081,14 @@ const char *online_alter_check_supported(THD *thd,
   if (!*online)
     return "DROP SYSTEM VERSIONING";
 
+  /*
+    The history partitions are sized from the history read before the copy
+    (prep_alter_part_table()): DML must stay blocked until the end.
+  */
+  *online= !alter_info->vers_history_read;
+  if (!*online)
+    return Alter_info::vers_history_read_reason;
+
   *online= !thd->lex->ignore;
   if (!*online)
     return "ALTER IGNORE TABLE";
@@ -11939,8 +11947,7 @@ do_continue:;
     if (alter_info->algorithm_is_nocopy(thd) &&
         !(require_copy_algorithm && alter_info->algorithm_not_specified()))
     {
-      my_error(ER_ALTER_OPERATION_NOT_SUPPORTED, MYF(0),
-               alter_info->algorithm_clause(thd), "ALGORITHM=COPY");
+      alter_info->report_algorithm_unsupported(thd);
       DBUG_RETURN(true);
     }
 
@@ -12093,8 +12100,7 @@ do_continue:;
     {
       if (alter_info->algorithm_is_nocopy(thd))
       {
-        my_error(ER_ALTER_OPERATION_NOT_SUPPORTED, MYF(0),
-                 alter_info->algorithm_clause(thd), "ALGORITHM=COPY");
+        alter_info->report_algorithm_unsupported(thd);
         goto err_new_table_cleanup;
       }
       goto alter_copy;
@@ -12338,8 +12344,7 @@ alter_copy:
         alter_info->requested_lock == Alter_info::ALTER_TABLE_LOCK_NONE)
     {
       DBUG_ASSERT(!online);
-      my_error(ER_ALTER_OPERATION_NOT_SUPPORTED_REASON, MYF(0),
-               "LOCK=NONE", reason, "LOCK=SHARED");
+      Alter_info::report_lock_none_unsupported(reason);
       goto err_new_table_cleanup;
     }
   }

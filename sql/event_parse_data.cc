@@ -319,25 +319,30 @@ Event_parse_data::init_interval(THD *thd)
   case INTERVAL_SECOND:
     expression= interval_tmp.second;
     break;
+  /*
+    The year, month, day and hour parts are capped at UINT_MAX32
+    (get_interval_value()). Combine them in 64 bits, so that they do not
+    wrap to a small interval where ulong has 32 bits.
+  */
   case INTERVAL_YEAR_MONTH:                     // Allow YEAR-MONTH YYYYYMM
-    expression= interval_tmp.year* 12 + interval_tmp.month;
+    expression= ulonglong(interval_tmp.year) * 12 + interval_tmp.month;
     break;
   case INTERVAL_DAY_HOUR:
-    expression= interval_tmp.day* 24 + interval_tmp.hour;
+    expression= ulonglong(interval_tmp.day) * 24 + interval_tmp.hour;
     break;
   case INTERVAL_DAY_MINUTE:
-    expression= (interval_tmp.day* 24 + interval_tmp.hour) * 60 +
+    expression= (ulonglong(interval_tmp.day) * 24 + interval_tmp.hour) * 60 +
                 interval_tmp.minute;
     break;
   case INTERVAL_HOUR_SECOND: /* day is anyway 0 */
   case INTERVAL_DAY_SECOND:
     /* DAY_SECOND having problems because of leap seconds? */
-    expression= ((interval_tmp.day* 24 + interval_tmp.hour) * 60 +
+    expression= ((ulonglong(interval_tmp.day) * 24 + interval_tmp.hour) * 60 +
                   interval_tmp.minute)*60
                  + interval_tmp.second;
     break;
   case INTERVAL_HOUR_MINUTE:
-    expression= interval_tmp.hour * 60 + interval_tmp.minute;
+    expression= ulonglong(interval_tmp.hour) * 60 + interval_tmp.minute;
     break;
   case INTERVAL_MINUTE_SECOND:
     expression= interval_tmp.minute * 60 + interval_tmp.second;

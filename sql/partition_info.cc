@@ -452,7 +452,13 @@ bool partition_info::set_up_default_partitions(THD *thd, handler *file,
       }
     }
     else
+    {
+      /*
+        new and push_back() allocate on the active arena (thd->mem_root),
+        which has already reported the failure.
+      */
       goto end;
+    }
   } while (++i < num_parts);
   result= FALSE;
 end:
@@ -794,6 +800,45 @@ bool partition_info::has_unique_name(partition_element *element)
 
 
 /**
+  Check that the table can get new_parts more history partitions: it will
+  have num_parts + new_parts partitions, times the subpartitions of each,
+  which must not exceed MAX_PARTITIONS.
+
+  @retval false  The partitions fit.
+  @retval true   They do not; the error is reported.
+*/
+bool partition_info::vers_too_many_parts(uint new_parts)
+{
+  return vers_too_many_total_parts(ulonglong(num_parts) + new_parts,
+                                   num_subparts, table->s);
+}
+
+
+/**
+  Check that a table can have parts partitions in total: times the
+  subpartitions of each, they must not exceed MAX_PARTITIONS.
+
+  @param parts     Total number of partitions
+  @param subparts  Number of subpartitions of each; 0 (not subpartitioned,
+                   or not known yet) counts as 1
+  @param s         Table share, to name the table in the error
+
+  @retval false  The partitions fit.
+  @retval true   They do not; the error is reported.
+*/
+bool partition_info::vers_too_many_total_parts(ulonglong parts,
+                                               uint subparts,
+                                               const TABLE_SHARE *s)
+{
+  if (parts * MY_MAX(subparts, 1) <= MAX_PARTITIONS)
+    return false;
+  my_error(ER_TOO_MANY_PARTITIONS_ERROR, MYF(ME_WARNING));
+  my_error(ER_VERS_HIST_PART_FAILED, MYF(0), s->db.str, s->table_name.str);
+  return true;
+}
+
+
+/**
   @brief Switch history partition according limit or interval
 
   @note
@@ -827,7 +872,11 @@ bool partition_info::vers_set_hist_part(THD *thd, uint *create_count)
       if (next == vers_info->now_part)
       {
         if (auto_hist)
+        {
+          if (vers_too_many_parts(1))
+            return true;
           *create_count= 1;
+        }
       }
       else
         vers_info->hist_part= next;
@@ -859,29 +908,13 @@ bool partition_info::vers_set_hist_part(THD *thd, uint *create_count)
     {
       if (auto_hist)
       {
-        *create_count= 0;
         const my_time_t hist_end= (my_time_t) vers_info->hist_part->range_value;
         DBUG_ASSERT(thd->query_start() >= hist_end);
-        MYSQL_TIME h0, q0;
-        my_tz_OFFSET0->gmt_sec_to_TIME(&h0, hist_end);
-        my_tz_OFFSET0->gmt_sec_to_TIME(&q0, thd->query_start());
-        longlong q= pack_time(&q0);
-        longlong h= pack_time(&h0);
-        while (h <= q)
-        {
-          if (date_add_interval(thd, &h0, vers_info->interval.type,
-                                vers_info->interval.step))
-            return true;
-          h= pack_time(&h0);
-          ++*create_count;
-          if (*create_count == MAX_PARTITIONS - 2)
-          {
-            my_error(ER_TOO_MANY_PARTITIONS_ERROR, MYF(ME_WARNING));
-            my_error(ER_VERS_HIST_PART_FAILED, MYF(0),
-                     table->s->db.str, table->s->table_name.str);
-            return true;
-          }
-        }
+        /* The new partitions are added to the existing ones */
+        return vers_calc_hist_parts(thd, hist_end, thd->query_start(),
+                                    vers_info->interval,
+                                    num_subparts, num_parts,
+                                    create_count, table->s);
       }
       else
       {
@@ -2845,6 +2878,7 @@ bool partition_info::vers_set_interval(THD* thd, Item* interval,
   /* 2. assign STARTS to interval.start */
   if (starts)
   {
+    vers_info->starts_clause= true;
     if (starts->fix_fields_if_needed_for_scalar(thd, &starts))
       return true;
     switch (starts->result_type())
@@ -2871,33 +2905,17 @@ bool partition_info::vers_set_interval(THD* thd, Item* interval,
       default:
         goto interval_starts_error;
     }
-    if (!table)
-    {
-      if (thd->query_start() < vers_info->interval.start) {
-        push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
-                            ER_PART_STARTS_BEYOND_INTERVAL,
-                            ER_THD(thd, ER_PART_STARTS_BEYOND_INTERVAL),
-                            table_name);
-      }
-    }
+    /*
+      ALTER .. AUTO may re-align STARTS to the history range in
+      prep_alter_part_table(), which does the check after that.
+    */
+    if (!table && !(auto_hist && thd->lex->sql_command == SQLCOM_ALTER_TABLE))
+      vers_warn_starts_beyond_query(thd, table_name);
   }
   else // calculate default STARTS depending on INTERVAL
   {
-    thd->variables.time_zone->gmt_sec_to_TIME(&ltime, thd->query_start());
-    if (vers_info->interval.step.second)
-      goto interval_set_starts;
-    ltime.second= 0;
-    if (vers_info->interval.step.minute)
-      goto interval_set_starts;
-    ltime.minute= 0;
-    if (vers_info->interval.step.hour)
-      goto interval_set_starts;
-    ltime.hour= 0;
-
-interval_set_starts:
-    vers_info->interval.start= TIME_to_timestamp(thd, &ltime, &err);
-    if (err)
-      goto interval_starts_error;
+    if (vers_set_starts(thd, thd->query_start(), table_name))
+      return true;
   }
 
   return false;
@@ -2905,6 +2923,83 @@ interval_set_starts:
 interval_starts_error:
   my_error(ER_PART_WRONG_VALUE, MYF(0), table_name, "STARTS");
   return true;
+}
+
+
+/**
+  Warn if STARTS is later than the query time.
+
+  @param thd         Current thread.
+  @param table_name  Table name, for the warning message.
+*/
+void partition_info::vers_warn_starts_beyond_query(THD *thd,
+                                                   const char *table_name)
+  const
+{
+  if (thd->query_start() < vers_info->interval.start)
+  {
+    ErrConvTimestamp str_interval(thd, vers_info->interval.start);
+    ErrConvTimestamp str_query(thd, thd->query_start());
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                        WARN_VERS_STARTS_BEYOND_INTERVAL,
+                        ER_THD(thd, WARN_VERS_STARTS_BEYOND_INTERVAL),
+                        table_name, str_interval.ptr(), str_query.ptr());
+  }
+}
+
+
+/**
+  Set STARTS to @p ts with the time-of-day parts below the finest time unit
+  of the INTERVAL cleared.
+
+  Converts @p ts to broken-down local time in the current session time zone,
+  then clears time components in order (second, then minute, then hour),
+  stopping at the finest (smallest) non-zero unit present in
+  @c vers_info->interval.step. Day, month and year are never cleared, so
+  this is not a multiple of the interval: INTERVAL 2 HOUR keeps an odd hour
+  and a month interval keeps the day. If the truncated local time falls into
+  a DST gap, the start of the gap is used; if it falls before the TIMESTAMP
+  range, @p ts itself is used. The result is stored in
+  @c vers_info->interval.start.
+
+  @param thd         Current thread.
+  @param ts          Timestamp to align.
+  @param table_name  Table name, for the ER_PART_WRONG_VALUE message.
+
+  @retval false  Success.
+  @retval true   Error, reported as ER_PART_WRONG_VALUE.
+*/
+bool partition_info::vers_set_starts(THD *thd, my_time_t ts,
+                                     const char *table_name)
+{
+  MYSQL_TIME ltime;
+  uint err;
+  thd->variables.time_zone->gmt_sec_to_TIME(&ltime, ts);
+  if (vers_info->interval.step.second)
+    goto interval_set_starts;
+  ltime.second= 0;
+  if (vers_info->interval.step.minute)
+    goto interval_set_starts;
+  ltime.minute= 0;
+  if (vers_info->interval.step.hour)
+    goto interval_set_starts;
+  ltime.hour= 0;
+
+interval_set_starts:
+  vers_info->interval.start= TIME_to_timestamp(thd, &ltime, &err);
+  /* Truncated below the TIMESTAMP range (e.g. local midnight before 1970) */
+  if (err == ER_WARN_DATA_OUT_OF_RANGE)
+  {
+    vers_info->interval.start= ts;
+    err= 0;
+  }
+  /* In a DST gap TIME_to_timestamp() returns the start of the gap */
+  if (err && err != ER_WARN_INVALID_TIMESTAMP)
+  {
+    my_error(ER_PART_WRONG_VALUE, MYF(0), table_name, "STARTS");
+    return true;
+  }
+  return false;
 }
 
 

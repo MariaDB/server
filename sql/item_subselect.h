@@ -302,6 +302,13 @@ class Item_singlerow_subselect :public Item_subselect,
 {
 protected:
   Item_cache *value, **row;
+  /*
+    Execute the subquery unless it is a forced constant. Return true when
+    the accessor reads value: the subquery is a forced constant (value may
+    be NULL), or it returned a row with a value that is not NULL. Otherwise
+    reset the item to NULL and return false.
+  */
+  bool value_to_read();
 public:
   Item_singlerow_subselect(THD *thd_arg, st_select_lex *select_lex);
   Item_singlerow_subselect(THD *thd_arg): Item_subselect(thd_arg), value(0), row (0)

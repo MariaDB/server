@@ -291,6 +291,16 @@ create event root23 on schedule every -100 year do select 1;
 ERROR HY000: INTERVAL is either not positive or too big
 create event root23 on schedule every 222222222222222222222 year do select 1;
 ERROR HY000: INTERVAL is either not positive or too big
+# MDEV-41644 768614336404564651 days are 2^64 + 8 hours, not 8 hours
+create event root23 on schedule every '768614336404564651 0' day_hour do select 1;
+ERROR HY000: INTERVAL is either not positive or too big
+# MDEV-41644 The capped day and year parts do not wrap where ulong has
+#            32 bits: 4294967296 days and 25 hours are not 1 hour, and
+#            4294967296 years and 13 months are not 1 month
+create event root23 on schedule every '4294967296 25' day_hour do select 1;
+ERROR HY000: INTERVAL is either not positive or too big
+create event root23 on schedule every '4294967296-13' year_month do select 1;
+ERROR HY000: INTERVAL is either not positive or too big
 drop event root6;
 drop event root7;
 drop event root8;

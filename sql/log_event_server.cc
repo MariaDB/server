@@ -8662,11 +8662,27 @@ int Delete_rows_log_event::do_exec_row(rpl_group_info *rgi)
     {
       if (m_vers_from_plain && m_table->versioned(VERS_TIMESTAMP))
       {
-        Field *end= m_table->vers_end_field();
         store_record(m_table, record[1]);
-        end->set_time();
-        error= m_table->file->ha_update_row(m_table->record[1],
-                                            m_table->record[0]);
+        /*
+          vers_update_end() computes generated blobs into
+          Field_blob::value, which holds the generated blobs of the old
+          row in record[1]: keep them for ha_update_row(), as
+          TABLE::delete_row() does.
+        */
+        String *blob_storage= NULL;
+        if (m_table->vfield)
+        {
+          blob_storage= (String *) alloca(sizeof(String) *
+                                          m_table->s->virtual_fields);
+          m_table->remember_blob_values(blob_storage, true);
+        }
+        if (m_table->vers_update_end())
+          error= HA_ERR_GENERIC;
+        else
+          error= m_table->file->ha_update_row(m_table->record[1],
+                                              m_table->record[0]);
+        if (blob_storage)
+          m_table->free_blob_values(blob_storage, true);
       }
       else
       {

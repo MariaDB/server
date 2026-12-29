@@ -81,6 +81,11 @@ enum enum_conv_type
 
 /* Old 32 bit timestamp */
 extern const uchar timestamp_old_bytes[7];
+/*
+  Seconds of the row_end that marks a current row in system-versioned
+  tables written before 11.5 (with TIME_MAX_SECOND_PART microseconds)
+*/
+static constexpr my_time_t TIMESTAMP_OLD_MAX_VALUE= INT_MAX32;
 
 class Conv_param
 {

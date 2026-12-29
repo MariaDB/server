@@ -24,8 +24,6 @@
 #include <m_ctype.h>
 
 
-#define MAX_DAY_NUMBER 3652424L
-
 	/* Some functions to calculate dates */
 
 /*
@@ -576,15 +574,15 @@ const char *get_date_time_format_str(KNOWN_DATE_TIME_FORMAT *format,
 
 /**
   Convert TIME/DATE/DATETIME value to String.
-  @param l_time   DATE value
+  @param ltime    TIME, DATE or DATETIME value
   @param OUT str  String to convert to
   @param dec      Number of fractional digits.
+  @return true on out of memory (already reported)
 */
 bool my_TIME_to_str(const MYSQL_TIME *ltime, String *str, uint dec)
 {
-  if (str->alloc(MAX_DATE_STRING_REP_LENGTH))
+  if (Temporal::to_string_alloc(str))
     return true;
-  str->set_charset(&my_charset_numeric);
   str->length(my_TIME_to_str(ltime, const_cast<char*>(str->ptr()), dec));
   return false;
 }
@@ -604,11 +602,6 @@ void make_truncated_value_warning(THD *thd,
 }
 
 
-/* Daynumber from year 0 to 9999-12-31 */
-#define COMBINE(X)                                                      \
-               (((((X)->day * 24LL + (X)->hour) * 60LL +                \
-                   (X)->minute) * 60LL + (X)->second)*1000000LL +       \
-                   (X)->second_part)
 #define GET_PART(X, N) X % N ## LL; X/= N ## LL
 
 bool date_add_interval(THD *thd, MYSQL_TIME *ltime, interval_type int_type,
@@ -617,6 +610,14 @@ bool date_add_interval(THD *thd, MYSQL_TIME *ltime, interval_type int_type,
   long sign;
 
   sign= (interval.neg == (bool)ltime->neg ? 1 : -1);
+
+  /*
+    Years are 0..9999, so no interval of 10000 years or more, or of
+    120000 months or more, gives a valid date. Check it before the
+    signed arithmetic below, which can overflow.
+  */
+  if (interval.year >= 10000L || interval.month >= 120000L)
+    goto invalid_date;
 
   switch (int_type) {
   case INTERVAL_SECOND:
@@ -639,16 +640,13 @@ bool date_add_interval(THD *thd, MYSQL_TIME *ltime, interval_type int_type,
     my_bool neg= 0;
     enum enum_mysql_timestamp_type time_type= ltime->time_type;
 
-    if (((ulonglong) interval.day +
-         (ulonglong) interval.hour / 24 +
-         (ulonglong) interval.minute / 24 / 60 +
-         (ulonglong) interval.second / 24 / 60 / 60) > MAX_DAY_NUMBER)
+    if (interval_days_out_of_range(&interval))
       goto invalid_date;
 
     if (time_type != MYSQL_TIMESTAMP_TIME)
       ltime->day+= calc_daynr(ltime->year, ltime->month, 1) - 1;
 
-    usec= COMBINE(ltime) + sign*COMBINE(&interval);
+    usec= interval2usec(ltime) + sign * interval2usec(&interval);
 
     if (usec < 0)
     {

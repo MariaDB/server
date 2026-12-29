@@ -8728,8 +8728,8 @@ static inline bool is_remembered_blob(const Field *field, bool with_stored)
   overwrite the buffers that a saved record points to.
 
   Used by InnoDB when it computes virtual fields for its internal records,
-  by handler::check_duplicate_long_entry_key(), TABLE::delete_row() and
-  vers_insert_history_row().
+  by handler::check_duplicate_long_entry_key(), TABLE::delete_row(),
+  vers_insert_history_row() and Delete_rows_log_event::do_exec_row().
 
   @param with_stored  Also move the values of stored generated blob fields.
                       blob_storage must hold s->virtual_fields values, else
@@ -10052,7 +10052,8 @@ bool TABLE::vers_update_fields()
   bool res= false;
   if (versioned(VERS_TIMESTAMP) && !vers_start_field()->has_explicit_value())
   {
-    if (vers_start_field()->set_time())
+    if (vers_start_field()->store_timestamp_dec(in_use->vers_query_start(),
+                                                TIME_SECOND_PART_DIGITS))
       DBUG_ASSERT(0);
   }
 
@@ -10083,13 +10084,23 @@ int TABLE::vers_update_fields_vcols()
 }
 
 
-void TABLE::vers_update_end()
+/**
+  Set row_end of a history row to the query start time and compute the
+  virtual fields, which may depend on it.
+
+  @see THD::vers_query_start()
+
+  @retval 0      Success
+  @retval other  Error from update_virtual_fields(VCOL_UPDATE_FOR_WRITE)
+*/
+int TABLE::vers_update_end()
 {
-  if (vers_end_field()->store_timestamp(in_use->query_start(),
-                                        in_use->query_start_sec_part()))
+  if (vers_end_field()->store_timestamp_dec(in_use->vers_query_start(),
+                                            TIME_SECOND_PART_DIGITS))
     DBUG_ASSERT(0);
   if (vfield)
-    update_virtual_fields(file, VCOL_UPDATE_FOR_WRITE);
+    return update_virtual_fields(file, VCOL_UPDATE_FOR_WRITE);
+  return 0;
 }
 
 

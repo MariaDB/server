@@ -141,13 +141,14 @@ private:
 
   void append_histogram_params()
   {
-    char buf[128];
-    String str(buf, sizeof(buf), system_charset_info);
+    char buf[MAX_DATE_STRING_REP_LENGTH];
     THD *thd= current_thd;
+    const Datetime dt= Timestamp(thd->query_start(), 0).to_datetime(thd);
 
-    Timestamp(thd->query_start(), 0).to_datetime(thd).to_string(&str, 0);
+    /* Formatting into buf needs no allocation, so it cannot fail. */
+    my_datetime_to_str(dt.get_mysql_time(), buf, 0);
     writer.add_member("target_histogram_size").add_ull(hist_width);
-    writer.add_member("collected_at").add_str(str.ptr());
+    writer.add_member("collected_at").add_str(buf);
     writer.add_member("collected_by").add_str(server_version);
   }
   /*

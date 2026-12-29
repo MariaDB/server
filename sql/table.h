@@ -2159,6 +2159,9 @@ public:
                              Open_table_context *ot_ctx);
   bool range_interval_check_partition(THD *thd, TABLE_LIST *table_list,
                                       Open_table_context *ot_ctx);
+  uint vers_end_best_idx() const;
+  bool vers_get_history_range(THD *thd, Timestamp &min_ts,
+                              Timestamp &max_ts, bool &has_history);
 #endif
   bool vers_implicit() const;
 
@@ -2176,8 +2179,11 @@ public:
   int vers_update_fields_vcols();
   /* Used in majority of DML (called from fill_record()) */
   bool vers_update_fields();
-  /* Used in DELETE, DUP REPLACE and insert history row */
-  void vers_update_end();
+  /*
+    Used in DELETE, DUP REPLACE, insert history row and the replicated
+    DELETE of a row from an unversioned master
+  */
+  int vers_update_end();
 #ifdef HAVE_REPLICATION
   void vers_fix_old_timestamp(rpl_group_info *rgi);
 #endif
