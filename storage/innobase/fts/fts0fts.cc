@@ -1692,7 +1692,8 @@ static dberr_t fts_drop_common_tables(trx_t *trx, fts_table_t *fts_table,
 
     if (dberr_t err= fts_drop_table(trx, table_name, rename))
     {
-      if (trx->state != TRX_STATE_ACTIVE)
+      if (trx->state != TRX_STATE_ACTIVE ||
+          trx->error_state != DB_SUCCESS)
         return err;
       /* We only return the status of the last error. */
       if (err != DB_FAIL)
@@ -1723,6 +1724,11 @@ dberr_t fts_drop_index_tables(trx_t *trx, const dict_index_t &index)
 
 		err = fts_drop_table(trx, table_name, false);
 
+		if (trx->state != TRX_STATE_ACTIVE
+		    || trx->error_state != DB_SUCCESS) {
+			return err;
+		}
+
 		/* We only return the status of the last error. */
 		if (err != DB_SUCCESS && err != DB_FAIL) {
 			error = err;
@@ -1749,10 +1755,15 @@ fts_drop_all_index_tables(
     return DB_SUCCESS;
 
   for (ulint i= 0; i < ib_vector_size(indexes); ++i)
+  {
     if (dberr_t err= fts_drop_index_tables(trx,
                                            *static_cast<const dict_index_t*>
                                            (ib_vector_getp(indexes, i))))
       error= err;
+    if (trx->state != TRX_STATE_ACTIVE ||
+        trx->error_state != DB_SUCCESS)
+      break;
+  }
   return error;
 }
 
