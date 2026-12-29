@@ -1,0 +1,133 @@
+--echo #
+--echo # MDEV-36641 Oracle Compatibility - INITCAP function
+--echo #
+
+SET NAMES utf8mb4;
+SET sql_mode=ORACLE;
+
+SELECT INITCAP('the soap') AS c1, INITCAP('123hello') AS c2,
+       INITCAP('don''t') AS c3, INITCAP('über straße') AS c4;
+SELECT INITCAP('hello' || ' ' || 'world') AS c1,
+       INITCAP('a' || NULL || 'b') AS c2, INITCAP(NULL || NULL) AS c3;
+SELECT INITCAP(SUBSTR('xx hello', 4)) AS c1, INITCAP(CHR(97)) AS c2,
+       LENGTH(INITCAP('ab cd')) AS c3,
+       DECODE(INITCAP('ab'), 'Ab', 'match', 'no match') AS c4;
+SELECT '[' || INITCAP(TO_CHAR(TO_DATE('2024-01-15', 'YYYY-MM-DD'),
+                              'DAY MONTH')) || ']' AS c1;
+
+--echo #
+--echo # Empty string: Oracle returns NULL, MariaDB returns ''
+--echo # unless sql_mode has EMPTY_STRING_IS_NULL
+--echo #
+
+SELECT INITCAP('') AS c1, INITCAP('') IS NULL AS c2, INITCAP(NULL) AS c3,
+       NVL(INITCAP(''), 'empty') AS c4, NVL2(INITCAP('x'), 'y', 'n') AS c5;
+SET sql_mode='ORACLE,EMPTY_STRING_IS_NULL';
+SELECT INITCAP('') AS c1, INITCAP('') IS NULL AS c2,
+       NVL(INITCAP(''), 'empty') AS c3;
+SET sql_mode=ORACLE;
+
+SELECT oracle_schema.initcap('ab cd') AS c1,
+       mariadb_schema.initcap('ab cd') AS c2;
+
+--echo #
+--echo # Data types
+--echo #
+
+CREATE TABLE t1 (
+  a VARCHAR2(10), c CHAR(10), cl CLOB, r RAW(10), b BLOB,
+  num NUMBER(5,2), d DATE
+);
+INSERT INTO t1 VALUES ('ab cd', 'ab cd', 'ab cd', 'ab cd', 'ab cd', 1.5,
+                       TO_DATE('2024-01-15', 'YYYY-MM-DD'));
+--echo # CHAR: Oracle keeps the trailing spaces, MariaDB removes them
+--echo # unless sql_mode has PAD_CHAR_TO_FULL_LENGTH
+--echo # RAW and BLOB: Oracle converts RAW to a hexadecimal string,
+--echo # MariaDB returns binary strings as is
+SELECT INITCAP(a) AS a, '[' || INITCAP(c) || ']' AS c, INITCAP(cl) AS cl,
+       HEX(INITCAP(r)) AS r, HEX(INITCAP(b)) AS b,
+       INITCAP(num) AS num, INITCAP(d) AS d
+FROM t1;
+SET sql_mode='ORACLE,PAD_CHAR_TO_FULL_LENGTH';
+SELECT '[' || INITCAP(c) || ']' AS c FROM t1;
+SET sql_mode=ORACLE;
+CREATE TABLE t2 AS SELECT
+  INITCAP(a) AS a, INITCAP(c) AS c, INITCAP(cl) AS cl, INITCAP(r) AS r,
+  INITCAP(b) AS b, INITCAP(num) AS num, INITCAP(d) AS d
+FROM t1;
+SHOW CREATE TABLE t2;
+DROP TABLE t1, t2;
+
+--echo #
+--echo # Views
+--echo #
+
+CREATE TABLE t1 (a VARCHAR2(30));
+INSERT INTO t1 VALUES ('hello world');
+INSERT INTO t1 VALUES ('o''neil');
+CREATE VIEW v1 AS SELECT INITCAP(a) AS c, INITCAP(a || ' x') AS c2 FROM t1;
+SHOW CREATE VIEW v1;
+SELECT * FROM v1 ORDER BY c;
+SET sql_mode=DEFAULT;
+SHOW CREATE VIEW v1;
+SELECT * FROM v1 ORDER BY c;
+SET sql_mode=ORACLE;
+DROP VIEW v1;
+
+--echo #
+--echo # Stored routines
+--echo #
+
+DELIMITER $$;
+CREATE PROCEDURE p1(a VARCHAR2)
+AS
+  v t1.a%TYPE;
+BEGIN
+  v:= INITCAP(a);
+  SELECT v;
+END;
+$$
+CREATE FUNCTION f1(a VARCHAR2) RETURN VARCHAR2
+AS
+BEGIN
+  RETURN INITCAP(a);
+END;
+$$
+CREATE PROCEDURE p2
+AS
+  CURSOR cur IS SELECT a FROM t1 ORDER BY a;
+BEGIN
+  FOR rec IN cur
+  LOOP
+    SELECT rec.a, INITCAP(rec.a) AS c;
+  END LOOP;
+END;
+$$
+CREATE PACKAGE pkg AS
+  FUNCTION full_name(a VARCHAR2) RETURN VARCHAR2;
+END;
+$$
+CREATE PACKAGE BODY pkg AS
+  FUNCTION full_name(a VARCHAR2) RETURN VARCHAR2
+  AS
+  BEGIN
+    RETURN INITCAP(TRIM(a));
+  END;
+END;
+$$
+DELIMITER ;$$
+CALL p1('mY nAME');
+SELECT f1('ab cd') AS c1, f1(NULL) AS c2;
+CALL p2;
+SELECT pkg.full_name('  jOHN sMITH  ') AS c1;
+DROP PACKAGE pkg;
+DROP PROCEDURE p2;
+DROP FUNCTION f1;
+DROP PROCEDURE p1;
+DROP TABLE t1;
+
+SET sql_mode=DEFAULT;
+
+--echo #
+--echo # End of 13.3 tests
+--echo #

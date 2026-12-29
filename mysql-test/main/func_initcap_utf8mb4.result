@@ -1,0 +1,735 @@
+#
+# MDEV-36641 Oracle Compatibility - INITCAP function
+#
+SET NAMES utf8mb4;
+#
+# Oracle results (Oracle 23, AL32UTF8, NLS_SORT=BINARY)
+#
+CREATE TABLE t1 (
+id INT PRIMARY KEY,
+cat VARCHAR(10),
+s VARCHAR(64),
+oracle VARCHAR(64),
+printable BOOL
+) CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_ci;
+INSERT INTO t1 VALUES
+(101,'basic','the soap','The Soap',1),
+(102,'basic','THE SOAP','The Soap',1),
+(103,'basic','hELLO wORLD','Hello World',1),
+(104,'basic','hello','Hello',1),
+(105,'basic','HELLO','Hello',1),
+(106,'basic','a','A',1),
+(107,'basic','Z','Z',1),
+(108,'basic','ab cd ef','Ab Cd Ef',1),
+(109,'basic','x y z','X Y Z',1),
+(110,'basic','mIxEd CaSe WoRdS','Mixed Case Words',1),
+(111,'basic','already Title Case','Already Title Case',1),
+(201,'digit','123hello','123hello',1),
+(202,'digit','123 hello','123 Hello',1),
+(203,'digit','hello123','Hello123',1),
+(204,'digit','hello123world','Hello123world',1),
+(205,'digit','abc1def','Abc1def',1),
+(206,'digit','a1b2c3','A1b2c3',1),
+(207,'digit','1st 2nd 3rd 4th','1st 2nd 3rd 4th',1),
+(208,'digit','9to5','9to5',1),
+(209,'digit','3.14abc','3.14abc',1),
+(210,'digit','12-ab','12-Ab',1),
+(211,'digit','ab12CD34ef','Ab12cd34ef',1),
+(212,'digit','007bond','007bond',1),
+(213,'digit','2024-01-15t10:30z','2024-01-15t10:30z',1),
+(214,'digit','0x1fab','0x1fab',1),
+(215,'digit','1A 1a','1a 1a',1),
+(301,'quote','don''t','Don''T',1),
+(302,'quote','o''neil','O''Neil',1),
+(303,'quote','rock''n''roll','Rock''N''Roll',1),
+(304,'quote','''quoted''','''Quoted''',1),
+(305,'quote','"double quoted"','"Double Quoted"',1),
+(306,'quote','`back`tick','`Back`Tick',1),
+(307,'quote','it’s','It’S',1),
+(308,'quote','“smart” quotes','“Smart” Quotes',1),
+(401,'punct','jean-luc picard','Jean-Luc Picard',1),
+(402,'punct','mary-ann smith-jones','Mary-Ann Smith-Jones',1),
+(403,'punct','a_b','A_B',1),
+(404,'punct','snake_case_name','Snake_Case_Name',1),
+(405,'punct','e-mail','E-Mail',1),
+(406,'punct','a.b.c','A.B.C',1),
+(407,'punct','x/y\\z','X/Y\\Z',1),
+(408,'punct','a@b.com','A@B.Com',1),
+(409,'punct','www.example.com','Www.Example.Com',1),
+(410,'punct','c++ c# f#','C++ C# F#',1),
+(411,'punct','a,b;c:d','A,B;C:D',1),
+(412,'punct','a!b?c','A!B?C',1),
+(413,'punct','a(b)c','A(B)C',1),
+(414,'punct','[a]{b}<c>','[A]{B}<C>',1),
+(415,'punct','a+b=c','A+B=C',1),
+(416,'punct','a*b&c','A*B&C',1),
+(417,'punct','a%b$c#d','A%B$C#D',1),
+(418,'punct','a~b^c|d','A~B^C|D',1),
+(419,'punct','50%off','50%Off',1),
+(420,'punct','#hashtag','#Hashtag',1),
+(421,'punct','@mention','@Mention',1),
+(422,'punct','$price','$Price',1),
+(423,'punct','-leading dash','-Leading Dash',1),
+(424,'punct','...dots','...Dots',1),
+(425,'punct','(hello)','(Hello)',1),
+(426,'punct','trailing.','Trailing.',1),
+(501,'space','two  spaces','Two  Spaces',1),
+(502,'space',X'610962',X'410942',0),
+(503,'space',X'610A62',X'410A42',0),
+(504,'space',X'610D62',X'410D42',0),
+(505,'space',X'610D0A62',X'410D0A42',0),
+(506,'space',X'610B62',X'410B42',0),
+(507,'space',X'610C62',X'410C42',0),
+(508,'space',X'610062',X'410042',0),
+(509,'space',X'617F62',X'417F42',0),
+(510,'space',X'611B62',X'411B42',0),
+(511,'space',X'2020206C656164696E67',X'2020204C656164696E67',0),
+(512,'space',X'747261696C696E67202020',X'547261696C696E67202020',0),
+(513,'space',X'202020',X'202020',0),
+(514,'space',X'090A',X'090A',0),
+(601,'uspace',X'61C2A062',X'41C2A042',0),
+(602,'uspace',X'61E2808262',X'41E2808242',0),
+(603,'uspace',X'61E2808362',X'41E2808342',0),
+(604,'uspace',X'61E3808062',X'41E3808042',0),
+(605,'uspace',X'61E2808B62',X'41E2808B42',0),
+(606,'uspace',X'61E2808D62',X'41E2808D42',0),
+(607,'uspace',X'61C2AD62',X'41C2AD42',0),
+(608,'uspace',X'EFBBBF6162',X'EFBBBF4162',0),
+(609,'uspace',X'61E280A862',X'41E280A842',0),
+(610,'uspace',X'61C28562',X'41C28542',0),
+(701,'latin','élan vital','Élan Vital',1),
+(702,'latin','ÉLAN VITAL','Élan Vital',1),
+(703,'latin','çà et là','Çà Et Là',1),
+(704,'latin','ñandú','Ñandú',1),
+(705,'latin','ÆSIR øre','Æsir Øre',1),
+(706,'latin','ÿes','Ÿes',1),
+(707,'latin','µm','Μm',1),
+(708,'latin','ðe þorn','Ðe Þorn',1),
+(709,'latin','garçon','Garçon',1),
+(710,'latin','über straße','Über Straße',1),
+(711,'latin','ÀÁÂÃÄÅ','Àáâãäå',1),
+(712,'latin','xÉY','Xéy',1),
+(713,'latin','łódź','Łódź',1),
+(714,'latin','œuvre','Œuvre',1),
+(715,'latin','ªa ºb','ªA ºB',1),
+(801,'special','ßa','ßa',1),
+(802,'special','aß','Aß',1),
+(803,'special','ẞA','ẞa',1),
+(804,'special','ǆemal','Ǆemal',1),
+(805,'special','ǅemal','Ǆemal',1),
+(806,'special','ǄEMAL','Ǆemal',1),
+(807,'special','aǅb','Aǆb',1),
+(808,'special','ǉubljana','Ǉubljana',1),
+(809,'special','ǌoka','Ǌoka',1),
+(810,'special','ǳungla','Ǳungla',1),
+(811,'special','ŉa','ŉa',1),
+(812,'special','ﬁsh','ﬁsh',1),
+(813,'special','ﬀect','ﬀect',1),
+(814,'special','ǰa','ǰa',1),
+(815,'special','ſa','Sa',1),
+(816,'special','aK','Ak',1),
+(817,'special','Ångstrom','Ångstrom',1),
+(818,'special','ıstanbul','Istanbul',1),
+(819,'special','İSTANBUL','İstanbul',1),
+(820,'special','istanbul','Istanbul',1),
+(821,'special','iıIİ','Iıii',1),
+(822,'special','ISTANBUL','Istanbul',1),
+(823,'special','ijsland','Ijsland',1),
+(824,'special','ĳsland','Ĳsland',1),
+(825,'special','ẖa','ẖa',1),
+(826,'special','ևa','ևa',1),
+(901,'greek','ΟΔΟΣ ΟΔΟΣ','Οδοσ Οδοσ',1),
+(902,'greek','οδος οδοσ','Οδος Οδοσ',1),
+(903,'greek','Σίσυφος','Σίσυφος',1),
+(904,'greek','ΆΈΉ','Άέή',1),
+(905,'greek','ᾳa','ᾼa',1),
+(906,'greek','ᾀa','ᾈa',1),
+(907,'greek','ΐa','ΐa',1),
+(908,'greek','ςa','Σa',1),
+(909,'greek','ϐa','Βa',1),
+(910,'greek','ͅa','Ιa',1),
+(1001,'cased','привет мир','Привет Мир',1),
+(1002,'cased','ПРИВЕТ МИР','Привет Мир',1),
+(1003,'cased','ёлка','Ёлка',1),
+(1004,'cased','բարեւ','Բարեւ',1),
+(1005,'cased','ქართული','Ქართული',1),
+(1006,'cased','ᲕᲐᲠ','Ვარ',1),
+(1007,'cased','ႠႡ','Ⴀⴁ',1),
+(1008,'cased','ꭰꭱ','Ꭰꭱ',1),
+(1009,'cased','ᎠᎡ','Ꭰꭱ',1),
+(1010,'cased','ⰰⰱ','Ⰰⰱ',1),
+(1011,'cased','ⲁⲃ','Ⲁⲃ',1),
+(1012,'cased','աբ ԱԲ','Աբ Աբ',1),
+(1013,'cased','ꙁꙃ','Ꙁꙃ',1),
+(1014,'cased','Ḁḁ','Ḁḁ',1),
+(1015,'cased','ɐa','ɐa',1),
+(1016,'cased','ɪa','ɪa',1),
+(1017,'cased','ᲀa','Вa',1),
+(1018,'cased','ꟑa','Ꟑa',1),
+(1101,'caseless','中文 abc','中文 Abc',1),
+(1102,'caseless','中a','中A',1),
+(1103,'caseless','aの b','Aの B',1),
+(1104,'caseless','שלום a','שלום A',1),
+(1105,'caseless','שa','שA',1),
+(1106,'caseless','مرحبا a','مرحبا A',1),
+(1107,'caseless','مa','مA',1),
+(1108,'caseless','สa','สA',1),
+(1109,'caseless','नमस्तेa','नमस्तेA',1),
+(1110,'caseless','한a','한A',1),
+(1111,'caseless','ひa','ひA',1),
+(1112,'caseless','オa','オA',1),
+(1113,'caseless','ʰa','ʰA',1),
+(1114,'caseless','ƻa','ƻA',1),
+(1115,'caseless','々a','々A',1),
+(1201,'combining','éa','ÉA',1),
+(1202,'combining','äbc','ÄBc',1),
+(1203,'combining','ño','ÑO',1),
+(1204,'combining','́abc','́Abc',1),
+(1205,'combining','i̇a','İA',1),
+(1301,'number','٣abc','٣abc',1),
+(1302,'number','۳abc','۳abc',1),
+(1303,'number','३abc','३abc',1),
+(1304,'number','１abc','１abc',1),
+(1305,'number','²abc','²Abc',1),
+(1306,'number','½abc','½Abc',1),
+(1307,'number','Ⅷabc','Ⅷabc',1),
+(1308,'number','ⅷabc','Ⅷabc',1),
+(1309,'number','aⅷb','Aⅷb',1),
+(1310,'number','①abc','①Abc',1),
+(1311,'number','〇abc','〇abc',1),
+(1401,'symbol','ａｂｃ ｄｅｆ','Ａｂｃ Ｄｅｆ',1),
+(1402,'symbol','ＡＢＣ','Ａｂｃ',1),
+(1403,'symbol','ⓐbc','Ⓐbc',1),
+(1404,'symbol','aⓐb','Aⓐb',1),
+(1405,'symbol','ⒶBC','Ⓐbc',1),
+(1406,'symbol','©abc','©Abc',1),
+(1407,'symbol','€abc','€Abc',1),
+(1408,'symbol','—abc','—Abc',1),
+(1409,'symbol','¿qué?','¿Qué?',1),
+(1410,'symbol','«a»','«A»',1),
+(1501,'supp','𐐨𐐨 𐐨','𐐀𐐨 𐐀',1),
+(1502,'supp','𐐀𐐀','𐐀𐐨',1),
+(1503,'supp','𐐨a','𐐀a',1),
+(1504,'supp','a𐐨b','A𐐨b',1),
+(1505,'supp','𐓘a','𐒰a',1),
+(1506,'supp','𞤢a','𞤀a',1),
+(1507,'supp','𝐚bc','𝐚bc',1),
+(1508,'supp','😀abc','😀Abc',1),
+(1509,'supp','a😀b','A😀B',1),
+(1510,'supp','𠀀a','𠀀A',1),
+(1601,'edge','',NULL,1),
+(1602,'edge',NULL,NULL,1),
+(1603,'edge',X'20',X'20',0),
+(1604,'edge','-','-',1),
+(1605,'edge','1','1',1),
+(1606,'edge','x','X',1),
+(1607,'edge','X','X',1),
+(1608,'edge',X'207820',X'205820',0);
+SELECT id, cat, s, INITCAP(s) FROM t1 WHERE printable ORDER BY id;
+id	cat	s	INITCAP(s)
+101	basic	the soap	The Soap
+102	basic	THE SOAP	The Soap
+103	basic	hELLO wORLD	Hello World
+104	basic	hello	Hello
+105	basic	HELLO	Hello
+106	basic	a	A
+107	basic	Z	Z
+108	basic	ab cd ef	Ab Cd Ef
+109	basic	x y z	X Y Z
+110	basic	mIxEd CaSe WoRdS	Mixed Case Words
+111	basic	already Title Case	Already Title Case
+201	digit	123hello	123hello
+202	digit	123 hello	123 Hello
+203	digit	hello123	Hello123
+204	digit	hello123world	Hello123world
+205	digit	abc1def	Abc1def
+206	digit	a1b2c3	A1b2c3
+207	digit	1st 2nd 3rd 4th	1st 2nd 3rd 4th
+208	digit	9to5	9to5
+209	digit	3.14abc	3.14abc
+210	digit	12-ab	12-Ab
+211	digit	ab12CD34ef	Ab12cd34ef
+212	digit	007bond	007bond
+213	digit	2024-01-15t10:30z	2024-01-15t10:30z
+214	digit	0x1fab	0x1fab
+215	digit	1A 1a	1a 1a
+301	quote	don't	Don'T
+302	quote	o'neil	O'Neil
+303	quote	rock'n'roll	Rock'N'Roll
+304	quote	'quoted'	'Quoted'
+305	quote	"double quoted"	"Double Quoted"
+306	quote	`back`tick	`Back`Tick
+307	quote	it’s	It’S
+308	quote	“smart” quotes	“Smart” Quotes
+401	punct	jean-luc picard	Jean-Luc Picard
+402	punct	mary-ann smith-jones	Mary-Ann Smith-Jones
+403	punct	a_b	A_B
+404	punct	snake_case_name	Snake_Case_Name
+405	punct	e-mail	E-Mail
+406	punct	a.b.c	A.B.C
+407	punct	x/y\z	X/Y\Z
+408	punct	a@b.com	A@B.Com
+409	punct	www.example.com	Www.Example.Com
+410	punct	c++ c# f#	C++ C# F#
+411	punct	a,b;c:d	A,B;C:D
+412	punct	a!b?c	A!B?C
+413	punct	a(b)c	A(B)C
+414	punct	[a]{b}<c>	[A]{B}<C>
+415	punct	a+b=c	A+B=C
+416	punct	a*b&c	A*B&C
+417	punct	a%b$c#d	A%B$C#D
+418	punct	a~b^c|d	A~B^C|D
+419	punct	50%off	50%Off
+420	punct	#hashtag	#Hashtag
+421	punct	@mention	@Mention
+422	punct	$price	$Price
+423	punct	-leading dash	-Leading Dash
+424	punct	...dots	...Dots
+425	punct	(hello)	(Hello)
+426	punct	trailing.	Trailing.
+501	space	two  spaces	Two  Spaces
+701	latin	élan vital	Élan Vital
+702	latin	ÉLAN VITAL	Élan Vital
+703	latin	çà et là	Çà Et Là
+704	latin	ñandú	Ñandú
+705	latin	ÆSIR øre	Æsir Øre
+706	latin	ÿes	Ÿes
+707	latin	µm	Μm
+708	latin	ðe þorn	Ðe Þorn
+709	latin	garçon	Garçon
+710	latin	über straße	Über Straße
+711	latin	ÀÁÂÃÄÅ	Àáâãäå
+712	latin	xÉY	Xéy
+713	latin	łódź	Łódź
+714	latin	œuvre	Œuvre
+715	latin	ªa ºb	ªA ºB
+801	special	ßa	ßa
+802	special	aß	Aß
+803	special	ẞA	ẞa
+804	special	ǆemal	Ǆemal
+805	special	ǅemal	Ǆemal
+806	special	ǄEMAL	Ǆemal
+807	special	aǅb	Aǆb
+808	special	ǉubljana	Ǉubljana
+809	special	ǌoka	Ǌoka
+810	special	ǳungla	Ǳungla
+811	special	ŉa	ŉa
+812	special	ﬁsh	ﬁsh
+813	special	ﬀect	ﬀect
+814	special	ǰa	ǰa
+815	special	ſa	Sa
+816	special	aK	Ak
+817	special	Ångstrom	Ångstrom
+818	special	ıstanbul	Istanbul
+819	special	İSTANBUL	İstanbul
+820	special	istanbul	Istanbul
+821	special	iıIİ	Iıii
+822	special	ISTANBUL	Istanbul
+823	special	ijsland	Ijsland
+824	special	ĳsland	Ĳsland
+825	special	ẖa	ẖa
+826	special	ևa	ևa
+901	greek	ΟΔΟΣ ΟΔΟΣ	Οδοσ Οδοσ
+902	greek	οδος οδοσ	Οδος Οδοσ
+903	greek	Σίσυφος	Σίσυφος
+904	greek	ΆΈΉ	Άέή
+905	greek	ᾳa	ᾼa
+906	greek	ᾀa	ᾈa
+907	greek	ΐa	ΐa
+908	greek	ςa	Σa
+909	greek	ϐa	Βa
+910	greek	ͅa	Ιa
+1001	cased	привет мир	Привет Мир
+1002	cased	ПРИВЕТ МИР	Привет Мир
+1003	cased	ёлка	Ёлка
+1004	cased	բարեւ	Բարեւ
+1005	cased	ქართული	Ქართული
+1006	cased	ᲕᲐᲠ	Ვარ
+1007	cased	ႠႡ	Ⴀⴁ
+1008	cased	ꭰꭱ	Ꭰꭱ
+1009	cased	ᎠᎡ	Ꭰꭱ
+1010	cased	ⰰⰱ	Ⰰⰱ
+1011	cased	ⲁⲃ	Ⲁⲃ
+1012	cased	աբ ԱԲ	Աբ Աբ
+1013	cased	ꙁꙃ	Ꙁꙃ
+1014	cased	Ḁḁ	Ḁḁ
+1015	cased	ɐa	Ɐa
+1016	cased	ɪa	Ɪa
+1017	cased	ᲀa	Вa
+1018	cased	ꟑa	Ꟑa
+1101	caseless	中文 abc	中文 Abc
+1102	caseless	中a	中A
+1103	caseless	aの b	Aの B
+1104	caseless	שלום a	שלום A
+1105	caseless	שa	שA
+1106	caseless	مرحبا a	مرحبا A
+1107	caseless	مa	مA
+1108	caseless	สa	สA
+1109	caseless	नमस्तेa	नमस्तेA
+1110	caseless	한a	한A
+1111	caseless	ひa	ひA
+1112	caseless	オa	オA
+1113	caseless	ʰa	ʰA
+1114	caseless	ƻa	ƻA
+1115	caseless	々a	々A
+1201	combining	éa	ÉA
+1202	combining	äbc	ÄBc
+1203	combining	ño	ÑO
+1204	combining	́abc	́Abc
+1205	combining	i̇a	İA
+1301	number	٣abc	٣abc
+1302	number	۳abc	۳abc
+1303	number	३abc	३abc
+1304	number	１abc	１abc
+1305	number	²abc	²Abc
+1306	number	½abc	½Abc
+1307	number	Ⅷabc	Ⅷabc
+1308	number	ⅷabc	Ⅷabc
+1309	number	aⅷb	Aⅷb
+1310	number	①abc	①Abc
+1311	number	〇abc	〇abc
+1401	symbol	ａｂｃ ｄｅｆ	Ａｂｃ Ｄｅｆ
+1402	symbol	ＡＢＣ	Ａｂｃ
+1403	symbol	ⓐbc	Ⓐbc
+1404	symbol	aⓐb	Aⓐb
+1405	symbol	ⒶBC	Ⓐbc
+1406	symbol	©abc	©Abc
+1407	symbol	€abc	€Abc
+1408	symbol	—abc	—Abc
+1409	symbol	¿qué?	¿Qué?
+1410	symbol	«a»	«A»
+1501	supp	𐐨𐐨 𐐨	𐐀𐐨 𐐀
+1502	supp	𐐀𐐀	𐐀𐐨
+1503	supp	𐐨a	𐐀a
+1504	supp	a𐐨b	A𐐨b
+1505	supp	𐓘a	𐒰a
+1506	supp	𞤢a	𞤀a
+1507	supp	𝐚bc	𝐚bc
+1508	supp	😀abc	😀Abc
+1509	supp	a😀b	A😀B
+1510	supp	𠀀a	𠀀A
+1601	edge		
+1602	edge	NULL	NULL
+1604	edge	-	-
+1605	edge	1	1
+1606	edge	x	X
+1607	edge	X	X
+SELECT id, cat, HEX(s), HEX(INITCAP(s)) FROM t1 WHERE NOT printable ORDER BY id;
+id	cat	HEX(s)	HEX(INITCAP(s))
+502	space	610962	410942
+503	space	610A62	410A42
+504	space	610D62	410D42
+505	space	610D0A62	410D0A42
+506	space	610B62	410B42
+507	space	610C62	410C42
+508	space	610062	410042
+509	space	617F62	417F42
+510	space	611B62	411B42
+511	space	2020206C656164696E67	2020204C656164696E67
+512	space	747261696C696E67202020	547261696C696E67202020
+513	space	202020	202020
+514	space	090A	090A
+601	uspace	61C2A062	41C2A042
+602	uspace	61E2808262	41E2808242
+603	uspace	61E2808362	41E2808342
+604	uspace	61E3808062	41E3808042
+605	uspace	61E2808B62	41E2808B42
+606	uspace	61E2808D62	41E2808D42
+607	uspace	61C2AD62	41C2AD42
+608	uspace	EFBBBF6162	EFBBBF4162
+609	uspace	61E280A862	41E280A842
+610	uspace	61C28562	41C28542
+1603	edge	20	20
+1608	edge	207820	205820
+# Differences from Oracle
+SELECT id, cat, s, INITCAP(s), oracle FROM t1
+WHERE NOT BINARY INITCAP(s) <=> BINARY oracle ORDER BY id;
+id	cat	s	INITCAP(s)	oracle
+1015	cased	ɐa	Ɐa	ɐa
+1016	cased	ɪa	Ɪa	ɪa
+1601	edge			NULL
+# The number of differences from Oracle for each case conversion table
+SELECT
+SUM(NOT BINARY INITCAP(s COLLATE utf8mb4_uca1400_ai_ci)
+<=> BINARY oracle) AS uca1400,
+SUM(NOT BINARY INITCAP(s COLLATE utf8mb4_uca1400_turkish_ai_ci)
+<=> BINARY oracle) AS uca1400_turkish,
+SUM(NOT BINARY INITCAP(s COLLATE utf8mb4_unicode_520_ci)
+<=> BINARY oracle) AS unicode_520,
+SUM(NOT BINARY INITCAP(s COLLATE utf8mb4_general_ci)
+<=> BINARY oracle) AS general,
+SUM(NOT BINARY INITCAP(s COLLATE utf8mb4_turkish_ci)
+<=> BINARY oracle) AS turkish
+FROM t1 WHERE s<>'';
+uca1400	uca1400_turkish	unicode_520	general	turkish
+2	10	9	15	23
+# INITCAP(INITCAP(s)) is equal to INITCAP(s) (expect 0)
+SELECT
+SUM(NOT BINARY INITCAP(INITCAP(s COLLATE utf8mb4_uca1400_ai_ci))
+<=> BINARY INITCAP(s COLLATE utf8mb4_uca1400_ai_ci)) AS uca1400,
+SUM(NOT BINARY INITCAP(INITCAP(s COLLATE utf8mb4_uca1400_turkish_ai_ci))
+<=> BINARY INITCAP(s COLLATE utf8mb4_uca1400_turkish_ai_ci))
+AS uca1400_turkish,
+SUM(NOT BINARY INITCAP(INITCAP(s COLLATE utf8mb4_unicode_520_ci))
+<=> BINARY INITCAP(s COLLATE utf8mb4_unicode_520_ci)) AS unicode_520,
+SUM(NOT BINARY INITCAP(INITCAP(s COLLATE utf8mb4_general_ci))
+<=> BINARY INITCAP(s COLLATE utf8mb4_general_ci)) AS general,
+SUM(NOT BINARY INITCAP(INITCAP(s COLLATE utf8mb4_turkish_ci))
+<=> BINARY INITCAP(s COLLATE utf8mb4_turkish_ci)) AS turkish
+FROM t1;
+uca1400	uca1400_turkish	unicode_520	general	turkish
+0	0	0	0	0
+DROP TABLE t1;
+#
+# Word characters are taken from Unicode 14.0 and do not depend
+# on the collation. The Oracle 23 data differs for a few characters:
+# - U+0295 is a lower case letter in Unicode, but not a word character
+#   in Oracle: INITCAP('aʕa') returns 'AʕA' in Oracle
+# - U+207F is a modifier letter in Unicode, but a word character
+#   in Oracle: INITCAP('aⁿa') returns 'Aⁿa' in Oracle
+# - U+A7CB is not in Unicode 14.0, Oracle already treats it
+#   as a word character
+#
+CREATE TABLE t1 (code INT, c VARCHAR(1) CHARACTER SET utf8mb4);
+INSERT INTO t1 (code) VALUES
+(0x0295), (0x207F), (0xA7C0), (0xA7CB),
+(0x10428), (0x16E60), (0x1E922), (0x1D400), (0x1FFFF),
+(0x20000), (0xE0041), (0xF0000), (0x10FFFF),
+(0x00AD), (0x200B), (0x200D), (0xFEFF),
+(0x0378), (0xE000), (0xFFFE), (0xFFFF);
+UPDATE t1 SET c=CONVERT(CHAR(code USING utf32) USING utf8mb4);
+SELECT HEX(code) AS hex_code, CONCAT('a', c, 'a') AS s,
+INITCAP(CONCAT('a', c, 'a')) AS initcap,
+HEX(INITCAP(CONCAT('a', c, 'a'))) AS hex_initcap
+FROM t1 ORDER BY code;
+hex_code	s	initcap	hex_initcap
+AD	a­a	A­A	41C2AD41
+295	aʕa	Aʕa	41CA9561
+378	a͸a	A͸A	41CDB841
+200B	a​a	A​A	41E2808B41
+200D	a‍a	A‍A	41E2808D41
+207F	aⁿa	AⁿA	41E281BF41
+A7C0	aꟀa	Aꟁa	41EA9F8161
+A7CB	aꟋa	AꟋA	41EA9F8B41
+E000	aa	AA	41EE808041
+FEFF	a﻿a	A﻿A	41EFBBBF41
+FFFE	a￾a	A￾A	41EFBFBE41
+FFFF	a￿a	A￿A	41EFBFBF41
+10428	a𐐨a	A𐐨a	41F09090A861
+16E60	a𖹠a	A𖹠a	41F096B9A061
+1D400	a𝐀a	A𝐀a	41F09D908061
+1E922	a𞤢a	A𞤢a	41F09EA4A261
+1FFFF	a🿿a	A🿿A	41F09FBFBF41
+20000	a𠀀a	A𠀀A	41F0A0808041
+E0041	a󠁁a	A󠁁A	41F3A0818141
+F0000	a󰀀a	A󰀀A	41F3B0808041
+10FFFF	a􏿿a	A􏿿A	41F48FBFBF41
+DROP TABLE t1;
+#
+# Case conversion follows the collation, like in UPPER() and LOWER()
+#
+CREATE TABLE t1 (s VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin);
+INSERT INTO t1 VALUES
+('istanbul ılık IŞIK'),('mIxEd CaSe'),('İa ıa iİ Iı'),('ɐa ⱥb aȺ ẞx'),
+('ǆemal ǅemal Ǆemal'),('ſa µa ﬁa ßa'),('ΟΔΟΣ ΣΟΦΙΑ'),('𐐨𐐨 𐐨'),
+('ქართული ᲕᲐᲠ'),('ꭰꭱ ᎠᎡ'),('ⓐⓑ ⅷⅰ');
+SELECT s,
+INITCAP(s COLLATE utf8mb4_uca1400_ai_ci) AS uca1400,
+INITCAP(s COLLATE utf8mb4_uca1400_turkish_ai_ci) AS uca1400_turkish,
+INITCAP(s COLLATE utf8mb4_unicode_520_ci) AS unicode_520,
+INITCAP(s COLLATE utf8mb4_general_ci) AS general,
+INITCAP(s COLLATE utf8mb4_turkish_ci) AS turkish
+FROM t1;
+s	uca1400	uca1400_turkish	unicode_520	general	turkish
+istanbul ılık IŞIK	Istanbul Ilık Işik	İstanbul Ilık Işık	Istanbul Ilık Işik	Istanbul Ilık Işik	İstanbul Ilık Işık
+mIxEd CaSe	Mixed Case	Mıxed Case	Mixed Case	Mixed Case	Mıxed Case
+İa ıa iİ Iı	İa Ia Ii Iı	İa Ia İi Iı	İa Ia Ii Iı	İa Ia Ii Iı	İa Ia İi Iı
+ɐa ⱥb aȺ ẞx	Ɐa Ⱥb Aⱥ ẞx	Ɐa Ⱥb Aⱥ ẞx	Ɐa Ⱥb Aⱥ ẞx	ɐa ⱥb AȺ ẞx	ɐa ⱥb AȺ ẞx
+ǆemal ǅemal Ǆemal	Ǆemal Ǆemal Ǆemal	Ǆemal Ǆemal Ǆemal	Ǆemal Ǆemal Ǆemal	Ǆemal Ǆemal Ǆemal	Ǆemal Ǆemal Ǆemal
+ſa µa ﬁa ßa	Sa Μa ﬁa ßa	Sa Μa ﬁa ßa	Sa Μa ﬁa ßa	Sa Μa ﬁa ßa	Sa Μa ﬁa ßa
+ΟΔΟΣ ΣΟΦΙΑ	Οδοσ Σοφια	Οδοσ Σοφια	Οδοσ Σοφια	Οδοσ Σοφια	Οδοσ Σοφια
+𐐨𐐨 𐐨	𐐀𐐨 𐐀	𐐀𐐨 𐐀	𐐀𐐨 𐐀	𐐨𐐨 𐐨	𐐨𐐨 𐐨
+ქართული ᲕᲐᲠ	Ქართული Ვარ	Ქართული Ვარ	ქართული ᲕᲐᲠ	ქართული ᲕᲐᲠ	ქართული ᲕᲐᲠ
+ꭰꭱ ᎠᎡ	Ꭰꭱ Ꭰꭱ	Ꭰꭱ Ꭰꭱ	ꭰꭱ ᎠᎡ	ꭰꭱ ᎠᎡ	ꭰꭱ ᎠᎡ
+ⓐⓑ ⅷⅰ	Ⓐⓑ Ⅷⅰ	Ⓐⓑ Ⅷⅰ	Ⓐⓑ Ⅷⅰ	Ⓐⓑ Ⅷⅰ	Ⓐⓑ Ⅷⅰ
+DROP TABLE t1;
+#
+# Characters with a different byte length in upper and lower case
+#
+SELECT HEX(INITCAP('ɐ ɐ' COLLATE utf8mb4_uca1400_ai_ci)) AS c1,
+HEX(INITCAP('ⱥ ⱥ' COLLATE utf8mb4_uca1400_ai_ci)) AS c2,
+HEX(INITCAP('aȺȺ' COLLATE utf8mb4_uca1400_ai_ci)) AS c3;
+c1	c2	c3
+E2B1AF20E2B1AF	C8BA20C8BA	41E2B1A5E2B1A5
+SELECT LENGTH(INITCAP(REPEAT('ɐ ', 1000) COLLATE utf8mb4_uca1400_ai_ci)) AS c1;
+c1
+4000
+#
+# Data types
+#
+CREATE TABLE t1 (
+c_uca1400 VARCHAR(10) COLLATE utf8mb4_uca1400_ai_ci,
+c_uca1400_tr VARCHAR(10) COLLATE utf8mb4_uca1400_turkish_ai_ci,
+c_unicode_520 VARCHAR(10) COLLATE utf8mb4_unicode_520_ci,
+c_general VARCHAR(10) COLLATE utf8mb4_general_ci,
+c_turkish VARCHAR(10) COLLATE utf8mb4_turkish_ci,
+c_bin VARCHAR(10) COLLATE utf8mb4_bin,
+c_utf8mb3 VARCHAR(10) CHARACTER SET utf8mb3,
+c_char CHAR(10) COLLATE utf8mb4_uca1400_ai_ci,
+c_text TEXT COLLATE utf8mb4_uca1400_ai_ci
+);
+CREATE TABLE t2 AS SELECT
+INITCAP(c_uca1400) AS c_uca1400, INITCAP(c_uca1400_tr) AS c_uca1400_tr,
+INITCAP(c_unicode_520) AS c_unicode_520, INITCAP(c_general) AS c_general,
+INITCAP(c_turkish) AS c_turkish, INITCAP(c_bin) AS c_bin,
+INITCAP(c_utf8mb3) AS c_utf8mb3, INITCAP(c_char) AS c_char,
+INITCAP(c_text) AS c_text
+FROM t1;
+SHOW CREATE TABLE t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `c_uca1400` varchar(20) DEFAULT NULL,
+  `c_uca1400_tr` varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_turkish_ai_ci DEFAULT NULL,
+  `c_unicode_520` varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci DEFAULT NULL,
+  `c_general` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL,
+  `c_turkish` varchar(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_turkish_ci DEFAULT NULL,
+  `c_bin` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
+  `c_utf8mb3` varchar(20) CHARACTER SET utf8mb3 COLLATE utf8mb3_uca1400_ai_ci DEFAULT NULL,
+  `c_char` varchar(20) DEFAULT NULL,
+  `c_text` mediumtext DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+DROP TABLE t1, t2;
+#
+# All characters U+0000..U+1FFFF, one at a time:
+# - a word character is converted to UPPER() at the start of a word
+#   and to LOWER() inside a word
+# - a non-word character is not changed
+# The set of word characters does not depend on the collation.
+#
+CREATE TABLE t1 (code INT PRIMARY KEY, c VARCHAR(1) CHARACTER SET utf32);
+INSERT INTO t1 SELECT seq, CHAR(seq USING utf32) FROM seq_0_to_131071
+WHERE seq NOT BETWEEN 0xD800 AND 0xDFFF;
+# utf8mb4_uca1400_ai_ci
+CREATE TABLE t2 AS SELECT code,
+HEX(c) AS c,
+HEX(INITCAP(c)) AS c_initcap,
+HEX(UPPER(c)) AS c_upper,
+HEX(LOWER(c)) AS c_lower,
+HEX(INITCAP(CONCAT('a', c, 'a'))) AS c_inner
+FROM (SELECT code, CONVERT(c USING utf8mb4) COLLATE utf8mb4_uca1400_ai_ci AS c FROM t1) d;
+SELECT
+COUNT(*) AS chars,
+SUM(RIGHT(c_inner,2)='61') AS word_chars,
+MD5(GROUP_CONCAT(IF(RIGHT(c_inner,2)='61',code,NULL) ORDER BY code))
+AS word_chars_md5,
+SUM(RIGHT(c_inner,2)='61' AND c_initcap<>c_upper) AS err_start,
+SUM(RIGHT(c_inner,2)='61' AND c_inner<>CONCAT('41',c_lower,'61'))
+AS err_inner,
+SUM(RIGHT(c_inner,2)='41' AND c_initcap<>c) AS err_delim,
+SUM(RIGHT(c_inner,2)='41' AND c_inner<>CONCAT('41',c,'41'))
+AS err_delim_inner,
+SUM(RIGHT(c_inner,2) NOT IN ('41','61')) AS err_other
+FROM t2;
+chars	word_chars	word_chars_md5	err_start	err_inner	err_delim	err_delim_inner	err_other
+129024	5038	e75efbe9d3229e7043b8952a84f5f053	0	0	0	0	0
+DROP TABLE t2;
+# utf8mb4_uca1400_turkish_ai_ci
+CREATE TABLE t2 AS SELECT code,
+HEX(c) AS c,
+HEX(INITCAP(c)) AS c_initcap,
+HEX(UPPER(c)) AS c_upper,
+HEX(LOWER(c)) AS c_lower,
+HEX(INITCAP(CONCAT('a', c, 'a'))) AS c_inner
+FROM (SELECT code, CONVERT(c USING utf8mb4) COLLATE utf8mb4_uca1400_turkish_ai_ci AS c FROM t1) d;
+SELECT
+COUNT(*) AS chars,
+SUM(RIGHT(c_inner,2)='61') AS word_chars,
+MD5(GROUP_CONCAT(IF(RIGHT(c_inner,2)='61',code,NULL) ORDER BY code))
+AS word_chars_md5,
+SUM(RIGHT(c_inner,2)='61' AND c_initcap<>c_upper) AS err_start,
+SUM(RIGHT(c_inner,2)='61' AND c_inner<>CONCAT('41',c_lower,'61'))
+AS err_inner,
+SUM(RIGHT(c_inner,2)='41' AND c_initcap<>c) AS err_delim,
+SUM(RIGHT(c_inner,2)='41' AND c_inner<>CONCAT('41',c,'41'))
+AS err_delim_inner,
+SUM(RIGHT(c_inner,2) NOT IN ('41','61')) AS err_other
+FROM t2;
+chars	word_chars	word_chars_md5	err_start	err_inner	err_delim	err_delim_inner	err_other
+129024	5038	e75efbe9d3229e7043b8952a84f5f053	0	0	0	0	0
+DROP TABLE t2;
+# utf8mb4_unicode_520_ci
+CREATE TABLE t2 AS SELECT code,
+HEX(c) AS c,
+HEX(INITCAP(c)) AS c_initcap,
+HEX(UPPER(c)) AS c_upper,
+HEX(LOWER(c)) AS c_lower,
+HEX(INITCAP(CONCAT('a', c, 'a'))) AS c_inner
+FROM (SELECT code, CONVERT(c USING utf8mb4) COLLATE utf8mb4_unicode_520_ci AS c FROM t1) d;
+SELECT
+COUNT(*) AS chars,
+SUM(RIGHT(c_inner,2)='61') AS word_chars,
+MD5(GROUP_CONCAT(IF(RIGHT(c_inner,2)='61',code,NULL) ORDER BY code))
+AS word_chars_md5,
+SUM(RIGHT(c_inner,2)='61' AND c_initcap<>c_upper) AS err_start,
+SUM(RIGHT(c_inner,2)='61' AND c_inner<>CONCAT('41',c_lower,'61'))
+AS err_inner,
+SUM(RIGHT(c_inner,2)='41' AND c_initcap<>c) AS err_delim,
+SUM(RIGHT(c_inner,2)='41' AND c_inner<>CONCAT('41',c,'41'))
+AS err_delim_inner,
+SUM(RIGHT(c_inner,2) NOT IN ('41','61')) AS err_other
+FROM t2;
+chars	word_chars	word_chars_md5	err_start	err_inner	err_delim	err_delim_inner	err_other
+129024	5038	e75efbe9d3229e7043b8952a84f5f053	0	0	0	0	0
+DROP TABLE t2;
+# utf8mb4_general_ci
+CREATE TABLE t2 AS SELECT code,
+HEX(c) AS c,
+HEX(INITCAP(c)) AS c_initcap,
+HEX(UPPER(c)) AS c_upper,
+HEX(LOWER(c)) AS c_lower,
+HEX(INITCAP(CONCAT('a', c, 'a'))) AS c_inner
+FROM (SELECT code, CONVERT(c USING utf8mb4) COLLATE utf8mb4_general_ci AS c FROM t1) d;
+SELECT
+COUNT(*) AS chars,
+SUM(RIGHT(c_inner,2)='61') AS word_chars,
+MD5(GROUP_CONCAT(IF(RIGHT(c_inner,2)='61',code,NULL) ORDER BY code))
+AS word_chars_md5,
+SUM(RIGHT(c_inner,2)='61' AND c_initcap<>c_upper) AS err_start,
+SUM(RIGHT(c_inner,2)='61' AND c_inner<>CONCAT('41',c_lower,'61'))
+AS err_inner,
+SUM(RIGHT(c_inner,2)='41' AND c_initcap<>c) AS err_delim,
+SUM(RIGHT(c_inner,2)='41' AND c_inner<>CONCAT('41',c,'41'))
+AS err_delim_inner,
+SUM(RIGHT(c_inner,2) NOT IN ('41','61')) AS err_other
+FROM t2;
+chars	word_chars	word_chars_md5	err_start	err_inner	err_delim	err_delim_inner	err_other
+129024	5038	e75efbe9d3229e7043b8952a84f5f053	0	0	0	0	0
+DROP TABLE t2;
+# utf8mb4_turkish_ci
+CREATE TABLE t2 AS SELECT code,
+HEX(c) AS c,
+HEX(INITCAP(c)) AS c_initcap,
+HEX(UPPER(c)) AS c_upper,
+HEX(LOWER(c)) AS c_lower,
+HEX(INITCAP(CONCAT('a', c, 'a'))) AS c_inner
+FROM (SELECT code, CONVERT(c USING utf8mb4) COLLATE utf8mb4_turkish_ci AS c FROM t1) d;
+SELECT
+COUNT(*) AS chars,
+SUM(RIGHT(c_inner,2)='61') AS word_chars,
+MD5(GROUP_CONCAT(IF(RIGHT(c_inner,2)='61',code,NULL) ORDER BY code))
+AS word_chars_md5,
+SUM(RIGHT(c_inner,2)='61' AND c_initcap<>c_upper) AS err_start,
+SUM(RIGHT(c_inner,2)='61' AND c_inner<>CONCAT('41',c_lower,'61'))
+AS err_inner,
+SUM(RIGHT(c_inner,2)='41' AND c_initcap<>c) AS err_delim,
+SUM(RIGHT(c_inner,2)='41' AND c_inner<>CONCAT('41',c,'41'))
+AS err_delim_inner,
+SUM(RIGHT(c_inner,2) NOT IN ('41','61')) AS err_other
+FROM t2;
+chars	word_chars	word_chars_md5	err_start	err_inner	err_delim	err_delim_inner	err_other
+129024	5038	e75efbe9d3229e7043b8952a84f5f053	0	0	0	0	0
+DROP TABLE t2;
+DROP TABLE t1;
+#
+# End of 13.3 tests
+#

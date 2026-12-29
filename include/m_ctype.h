@@ -262,6 +262,8 @@ struct uni_ctype_st
 
 extern MY_UNI_CTYPE my_uni_ctype[256];
 
+my_bool my_uni_is_initcap_word_char(my_wc_t wc);
+
 /* wm_wc and wc_mb return codes */
 #define MY_CS_ILSEQ	0     /* Wrong by sequence: wb_wc                   */
 #define MY_CS_ILUNI	0     /* Cannot encode Unicode to charset: wc_mb    */

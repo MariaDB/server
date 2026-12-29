@@ -1,0 +1,351 @@
+--source include/have_sequence.inc
+--source include/have_ucs2.inc
+--source include/have_utf16.inc
+--source include/have_utf32.inc
+--source include/have_sjis.inc
+--source include/have_ujis.inc
+--source include/have_euckr.inc
+--source include/have_gbk.inc
+--source include/have_big5.inc
+--source include/have_cp932.inc
+--source include/have_eucjpms.inc
+--source include/have_gb2312.inc
+--source include/have_tis620.inc
+--source include/have_cp1250_ch.inc
+--source include/have_cp1251.inc
+
+--echo #
+--echo # MDEV-36641 Oracle Compatibility - INITCAP function
+--echo #
+
+SET NAMES utf8mb4;
+
+--echo #
+--echo # Examples in various character sets
+--echo #
+
+SELECT INITCAP(CONVERT('élan VITAL ÿb µx ßa ªa ºb' USING latin1)) AS latin1;
+SELECT HEX(INITCAP(CONVERT('ÿb' USING latin1))) AS latin1_y_has_no_upper;
+SELECT INITCAP(CONVERT('źdźbło ŁÓDŹ żółw' USING latin2)) AS latin2;
+SELECT INITCAP(CONVERT('istanbul ılık IŞIK' USING latin5)) AS latin5_turkish;
+SELECT INITCAP(CONVERT('мОСКВА привет' USING cp1251)) AS cp1251,
+       INITCAP(CONVERT('мОСКВА привет' USING koi8r)) AS koi8r;
+SELECT INITCAP(CONVERT('ΑΘΗΝΑ γεια' USING greek)) AS greek;
+SELECT INITCAP(CONVERT('שלום world' USING hebrew)) AS hebrew,
+       INITCAP(CONVERT('สวัสดี world' USING tis620)) AS tis620;
+SELECT INITCAP(CONVERT('hELLO wORLD ǆemal ΟΔΟΣ' USING utf8mb3)) AS utf8mb3;
+SELECT CONVERT(INITCAP(CONVERT('hELLO wORLD ǆemal ΟΔΟΣ' USING ucs2))
+               USING utf8mb4) AS ucs2;
+SELECT CONVERT(INITCAP(CONVERT('hELLO wORLD ǆemal 𐐨𐐨 𐐨' USING utf16))
+               USING utf8mb4) AS utf16;
+--echo # utf16le_general_ci does not convert supplementary characters,
+--echo # the same as UPPER() and LOWER()
+SELECT CONVERT(INITCAP(CONVERT('hELLO wORLD ǆemal 𐐨𐐨 𐐨' USING utf16le))
+               USING utf8mb4) AS utf16le;
+SELECT CONVERT(INITCAP(CONVERT('hELLO wORLD ǆemal 𐐨𐐨 𐐨' USING utf32))
+               USING utf8mb4) AS utf32;
+SELECT CONVERT(INITCAP(CONVERT('tokyo 東京abc ａｂｃ ｄＥＦ αβγ АБВ' USING sjis))
+               USING utf8mb4) AS sjis;
+SELECT CONVERT(INITCAP(CONVERT('tokyo 東京abc ａｂｃ ｄＥＦ αβγ АБВ' USING cp932))
+               USING utf8mb4) AS cp932;
+SELECT CONVERT(INITCAP(CONVERT('tokyo 東京abc ａｂｃ ｄＥＦ αβγ АБВ' USING ujis))
+               USING utf8mb4) AS ujis;
+SELECT CONVERT(INITCAP(CONVERT('tokyo 東京abc ａｂｃ ｄＥＦ αβγ АБВ' USING eucjpms))
+               USING utf8mb4) AS eucjpms;
+SELECT CONVERT(INITCAP(CONVERT('seoul 서울abc ａｂｃ αβγ АБВ' USING euckr))
+               USING utf8mb4) AS euckr;
+SELECT CONVERT(INITCAP(CONVERT('beijing 北京abc ａｂｃ αβγ АБВ' USING gbk))
+               USING utf8mb4) AS gbk;
+SELECT CONVERT(INITCAP(CONVERT('beijing 北京abc ａｂｃ αβγ АБВ' USING gb2312))
+               USING utf8mb4) AS gb2312;
+SELECT CONVERT(INITCAP(CONVERT('taipei 台北abc ａｂｃ αβγ' USING big5))
+               USING utf8mb4) AS big5;
+
+--echo # Bytes which are not mapped to Unicode are not changed
+--echo # and start a new word
+SELECT HEX(INITCAP(_cp1250 x'618162')) AS c1,
+       HEX(INITCAP(_cp1250 x'6181816162')) AS c2,
+       HEX(INITCAP(_cp1250 x'81')) AS c3;
+--echo # So are multi-byte characters which are not mapped to Unicode
+SELECT HEX(INITCAP(_big5 x'C86162')) AS big5,
+       HEX(INITCAP(_sjis x'EB6162')) AS sjis,
+       HEX(INITCAP(_cp932 x'EB6162')) AS cp932,
+       HEX(INITCAP(_gbk x'FE6162')) AS gbk,
+       HEX(INITCAP(_euckr x'A5AB6162')) AS euckr;
+SELECT HEX(INITCAP(_ujis x'8FA3E16162')) AS ujis,
+       HEX(INITCAP(_eucjpms x'8FA3E16162')) AS eucjpms,
+       HEX(INITCAP(_gb2312 x'A2A1A3E162')) AS gb2312;
+
+--echo #
+--echo # INITCAP() can convert ASCII letters to non-ASCII ones in Turkish
+--echo # collations (i -> dotted I, I -> dotless i), so its result is not
+--echo # ASCII-only and is converted to latin5 when mixed with a latin1
+--echo # string, rather than the other way round (as for UPPER() and LOWER())
+--echo #
+
+SELECT HEX(INITCAP(_latin5'i')) AS c1, INITCAP(_latin5'i') = _latin1'I' AS c2;
+SELECT HEX(INITCAP(_latin5'istanbul')) AS c1,
+       INITCAP(_latin5'istanbul') = _latin1'Istanbul' AS c2,
+       _latin1'Istanbul' = INITCAP(_latin5'istanbul') AS c3;
+SELECT HEX(INITCAP(_latin5'IZMIR')) AS c1,
+       INITCAP(_latin5'IZMIR') = _latin1'Izmir' AS c2;
+SELECT HEX(UPPER(_latin5'i')) AS c1, UPPER(_latin5'i') = _latin1'I' AS c2;
+
+--echo #
+--echo # Every byte of every 8-bit character set:
+--echo # - word characters are the same as in utf8mb4
+--echo # - a word character is converted to UPPER() at the start of a word
+--echo #   and to LOWER() inside a word, other characters are not changed
+--echo # - bytes not mapped to Unicode are not word characters
+--echo #
+
+CREATE TABLE t1 (
+  cs VARCHAR(32) PRIMARY KEY, chars INT, unmapped INT, words INT,
+  err_class INT, err_start INT, err_inner INT, err_delim INT,
+  err_unmapped INT
+);
+CREATE TEMPORARY TABLE cs8 (cs VARCHAR(32));
+INSERT INTO cs8 VALUES
+  ('armscii8'), ('ascii'), ('cp1250'), ('cp1251'), ('cp1256'), ('cp1257'),
+  ('cp850'), ('cp852'), ('cp866'), ('dec8'), ('geostd8'), ('greek'),
+  ('hebrew'), ('hp8'), ('keybcs2'), ('koi8r'), ('koi8u'), ('latin1'),
+  ('latin2'), ('latin5'), ('latin7'), ('macce'), ('macroman'), ('swe7'),
+  ('tis620');
+--let $count= `SELECT COUNT(*) FROM cs8`
+--let $i= 0
+--disable_query_log
+--disable_warnings
+while ($i < $count)
+{
+  --let $cs= `SELECT cs FROM cs8 ORDER BY cs LIMIT $i,1`
+  eval SELECT
+    SUM(mapped), SUM(NOT mapped), SUM(word),
+    SUM(mapped AND word<>word_utf8mb4),
+    SUM(word AND HEX(INITCAP(c))<>HEX(UPPER(c))),
+    SUM(word AND HEX(INITCAP(CONCAT('a',c,'a')))<>
+                 CONCAT('41',HEX(LOWER(c)),'61')),
+    SUM(NOT word AND (HEX(INITCAP(c))<>HEX(c) OR
+                      HEX(INITCAP(CONCAT('a',c,'a')))<>
+                      CONCAT('41',HEX(c),'41'))),
+    SUM(NOT mapped AND word)
+  INTO @c1, @c2, @c3, @c4, @c5, @c6, @c7, @c8
+  FROM (
+    SELECT c,
+      RIGHT(HEX(INITCAP(CONCAT('a',c,'a'))),2)='61' AS word,
+      RIGHT(HEX(INITCAP(CONCAT('a',CONVERT(c USING utf8mb4),'a'))),2)='61'
+        AS word_utf8mb4,
+      NOT (HEX(CONVERT(c USING utf8mb4))='3F' AND HEX(c)<>'3F') AS mapped
+    FROM (SELECT CONVERT(CHAR(seq) USING $cs) AS c FROM seq_0_to_255) d1
+  ) d2;
+  eval INSERT INTO t1 VALUES ('$cs', @c1, @c2, @c3, @c4, @c5, @c6, @c7, @c8);
+  --inc $i
+}
+--enable_warnings
+--enable_query_log
+DROP TEMPORARY TABLE cs8;
+SELECT * FROM t1 ORDER BY cs;
+DROP TABLE t1;
+
+--echo #
+--echo # Every character U+0000..U+FFFF (utf8mb3, ucs2)
+--echo # and U+0000..U+1FFFF (utf16, utf16le, utf32), checked as above
+--echo #
+
+CREATE TABLE t1 (code INT PRIMARY KEY, c VARCHAR(1) CHARACTER SET utf32);
+INSERT INTO t1 SELECT seq, CHAR(seq USING utf32) FROM seq_0_to_131071
+  WHERE seq NOT BETWEEN 0xD800 AND 0xDFFF;
+CREATE TABLE t2 (
+  cs VARCHAR(32) PRIMARY KEY, chars INT, words INT, words_md5 VARCHAR(32),
+  err_class INT, err_start INT, err_inner INT, err_delim INT
+);
+--disable_query_log
+--let $i= 5
+while ($i)
+{
+  --let $cs= `SELECT ELT($i, 'utf8mb3', 'ucs2', 'utf16', 'utf16le', 'utf32')`
+  --let $max= `SELECT ELT($i, 65535, 65535, 131071, 131071, 131071)`
+  eval SELECT
+    COUNT(*), SUM(word), MD5(GROUP_CONCAT(IF(word,code,NULL) ORDER BY code)),
+    SUM(word<>word_utf8mb4),
+    SUM(word AND HEX(INITCAP(c))<>HEX(UPPER(c))),
+    SUM(word AND HEX(INITCAP(CONCAT('a',c,'a')))<>
+                 CONCAT(HEX(CONVERT('A' USING $cs)),HEX(LOWER(c)),
+                        HEX(CONVERT('a' USING $cs)))),
+    SUM(NOT word AND (HEX(INITCAP(c))<>HEX(c) OR
+                      HEX(INITCAP(CONCAT('a',c,'a')))<>
+                      CONCAT(HEX(CONVERT('A' USING $cs)),HEX(c),
+                             HEX(CONVERT('A' USING $cs)))))
+  INTO @c1, @c2, @c3, @c4, @c5, @c6, @c7
+  FROM (
+    SELECT code, c,
+      HEX(INITCAP(CONCAT('a',c,'a'))) LIKE
+        CONCAT('%', HEX(CONVERT('a' USING $cs))) AS word,
+      RIGHT(HEX(INITCAP(CONCAT('a',CONVERT(c USING utf8mb4),'a'))),2)='61'
+        AS word_utf8mb4
+    FROM (SELECT code, CONVERT(c USING $cs) AS c FROM t1
+          WHERE code <= $max) d1
+  ) d2;
+  eval INSERT INTO t2 VALUES ('$cs', @c1, @c2, @c3, @c4, @c5, @c6, @c7);
+  --dec $i
+}
+--enable_query_log
+SELECT * FROM t2 ORDER BY cs;
+DROP TABLE t2;
+
+--echo #
+--echo # Multi-byte Asian character sets: all characters of the blocks
+--echo # U+0000..U+04FF, U+1E00..U+1FFF, U+2100..U+24FF, U+3000..U+30FF,
+--echo # U+4E00..U+4EFF, U+FF00..U+FFEF which exist in the character set,
+--echo # checked as above
+--echo #
+
+CREATE TABLE t2 (
+  cs VARCHAR(32) PRIMARY KEY, chars INT, words INT,
+  err_class INT, err_start INT, err_inner INT, err_delim INT
+);
+CREATE TEMPORARY TABLE csmb (id INT, cs VARCHAR(32));
+INSERT INTO csmb VALUES (1,'big5'), (2,'cp932'), (3,'eucjpms'), (4,'euckr'),
+                        (5,'gb2312'), (6,'gbk'), (7,'sjis'), (8,'ujis');
+--disable_query_log
+--disable_warnings
+--let $i= 8
+while ($i)
+{
+  --let $cs= `SELECT cs FROM csmb WHERE id=$i`
+  eval SELECT
+    COUNT(*), SUM(word), SUM(word<>word_utf8mb4),
+    SUM(word AND HEX(INITCAP(c))<>HEX(UPPER(c))),
+    SUM(word AND HEX(INITCAP(CONCAT('a',c,'a')))<>
+                 CONCAT('41',HEX(LOWER(c)),'61')),
+    SUM(NOT word AND (HEX(INITCAP(c))<>HEX(c) OR
+                      HEX(INITCAP(CONCAT('a',c,'a')))<>
+                      CONCAT('41',HEX(c),'41')))
+  INTO @c1, @c2, @c3, @c4, @c5, @c6
+  FROM (
+    SELECT c,
+      RIGHT(HEX(INITCAP(CONCAT('a',c,'a'))),2)='61' AS word,
+      RIGHT(HEX(INITCAP(CONCAT('a',CONVERT(c USING utf8mb4),'a'))),2)='61'
+        AS word_utf8mb4
+    FROM (SELECT CONVERT(c USING $cs) AS c, c AS orig FROM t1
+          WHERE code BETWEEN 0x0000 AND 0x04FF OR
+                code BETWEEN 0x1E00 AND 0x1FFF OR
+                code BETWEEN 0x2100 AND 0x24FF OR
+                code BETWEEN 0x3000 AND 0x30FF OR
+                code BETWEEN 0x4E00 AND 0x4EFF OR
+                code BETWEEN 0xFF00 AND 0xFFEF) d1
+    WHERE HEX(CONVERT(c USING utf32))=HEX(orig)
+  ) d2;
+  eval INSERT INTO t2 VALUES ('$cs', @c1, @c2, @c3, @c4, @c5, @c6);
+  --dec $i
+}
+--enable_warnings
+--enable_query_log
+DROP TEMPORARY TABLE csmb;
+SELECT * FROM t2 ORDER BY cs;
+DROP TABLE t1, t2;
+
+--echo #
+--echo # Multi-byte Asian character sets: every 2-byte code 0x8100..0xFFFF
+--echo # (and every 3-byte code 0x8FA1A1..0x8FFEFE in ujis and eucjpms)
+--echo # which is a correct character, but is not mapped to Unicode,
+--echo # is not changed and starts a new word
+--echo #
+
+CREATE TABLE t1 (
+  cs VARCHAR(32), bytes INT, chars INT, unmapped INT, err_unmapped INT,
+  PRIMARY KEY (cs, bytes)
+);
+CREATE TEMPORARY TABLE csmb (id INT, cs VARCHAR(32), bytes INT);
+INSERT INTO csmb VALUES (1,'big5',2), (2,'cp932',2), (3,'eucjpms',2),
+                        (4,'euckr',2), (5,'gb2312',2), (6,'gbk',2),
+                        (7,'sjis',2), (8,'ujis',2),
+                        (9,'eucjpms',3), (10,'ujis',3);
+--disable_query_log
+--disable_warnings
+--let $i= 10
+while ($i)
+{
+  --let $cs= `SELECT cs FROM csmb WHERE id=$i`
+  --let $bytes= `SELECT bytes FROM csmb WHERE id=$i`
+  --let $seq= seq_33024_to_65535
+  if ($bytes == 3)
+  {
+    --let $seq= seq_9413025_to_9436926
+  }
+  # s2 is U+FF41 FULLWIDTH LATIN SMALL LETTER A followed by 'b'
+  eval SELECT
+    COUNT(*), SUM(unmapped),
+    SUM(unmapped AND
+        (HEX(INITCAP(c))<>HEX(c) OR
+         HEX(INITCAP(CONCAT(s1,c,s1)))<>
+           CONCAT(HEX(INITCAP(s1)),HEX(c),HEX(INITCAP(s1))) OR
+         HEX(INITCAP(CONCAT(s2,c,s2)))<>
+           CONCAT(HEX(INITCAP(s2)),HEX(c),HEX(INITCAP(s2)))))
+  INTO @c1, @c2, @c3
+  FROM (
+    SELECT c, HEX(CONVERT(c USING utf8mb4))='3F' AS unmapped,
+      CONVERT('ab' USING $cs) AS s1,
+      CONVERT(_utf8mb4 x'EFBD8162' USING $cs) AS s2
+    FROM (SELECT seq, CONVERT(CHAR(seq) USING $cs) AS c FROM $seq) d1
+    WHERE HEX(c)=HEX(CHAR(seq))
+  ) d2;
+  eval INSERT INTO t1 VALUES ('$cs', $bytes, @c1, @c2, @c3);
+  --dec $i
+}
+--enable_warnings
+--enable_query_log
+DROP TEMPORARY TABLE csmb;
+SELECT * FROM t1 ORDER BY cs, bytes;
+DROP TABLE t1;
+
+--echo #
+--echo # Data types
+--echo #
+
+CREATE TABLE t1 (
+  c_latin5 VARCHAR(10) CHARACTER SET latin5,
+  c_ucs2 VARCHAR(10) CHARACTER SET ucs2,
+  c_utf16 VARCHAR(10) CHARACTER SET utf16,
+  c_utf16le VARCHAR(10) CHARACTER SET utf16le,
+  c_utf32 VARCHAR(10) CHARACTER SET utf32,
+  c_sjis VARCHAR(10) CHARACTER SET sjis,
+  c_ujis VARCHAR(10) CHARACTER SET ujis,
+  c_eucjpms VARCHAR(10) CHARACTER SET eucjpms
+);
+CREATE TABLE t2 AS SELECT
+  INITCAP(c_latin5) AS c_latin5, INITCAP(c_ucs2) AS c_ucs2,
+  INITCAP(c_utf16) AS c_utf16, INITCAP(c_utf16le) AS c_utf16le,
+  INITCAP(c_utf32) AS c_utf32, INITCAP(c_sjis) AS c_sjis,
+  INITCAP(c_ujis) AS c_ujis, INITCAP(c_eucjpms) AS c_eucjpms
+FROM t1;
+SHOW CREATE TABLE t2;
+--echo # ujis and eucjpms: the result length is the length of LOWER(),
+--echo # which is longer than the length of UPPER()
+CREATE TABLE t3 AS SELECT
+  UPPER(c_ujis) AS upper_ujis, LOWER(c_ujis) AS lower_ujis,
+  UPPER(c_eucjpms) AS upper_eucjpms, LOWER(c_eucjpms) AS lower_eucjpms
+FROM t1;
+SHOW CREATE TABLE t3;
+DROP TABLE t1, t2, t3;
+
+--echo #
+--echo # Numbers and temporal values with a ucs2 connection: the result is
+--echo # in the connection character set, like for UPPER() and LOWER()
+--echo #
+
+# A temporary table: --sp-protocol does not wrap CREATE TEMPORARY TABLE,
+# so the statement uses the connection character set set here
+SET character_set_connection=ucs2, collation_connection=ucs2_general_ci;
+CREATE TEMPORARY TABLE t1 AS SELECT
+  INITCAP(123) AS c1, UPPER(123) AS c2, INITCAP(-1.5) AS c3,
+  INITCAP(1.5e0) AS c4, INITCAP(DATE'2024-01-15') AS c5,
+  INITCAP(TIME'10:20:30') AS c6, INITCAP(TIMESTAMP'2024-01-15 10:20:30') AS c7;
+SET NAMES utf8mb4;
+SHOW CREATE TABLE t1;
+SELECT HEX(c1), HEX(c2), HEX(c3), HEX(c4) FROM t1;
+SELECT HEX(c5), HEX(c6), HEX(c7) FROM t1;
+DROP TEMPORARY TABLE t1;
+
+--echo #
+--echo # End of 13.3 tests
+--echo #

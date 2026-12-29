@@ -33,6 +33,7 @@
 #include "ctype-unicode520-casefold.h"
 #include "ctype-unicode1400-casefold.h"
 #include "ctype-unicode1400-casefold-tr.h"
+#include "ctype-unicode1400-initcap.h"
 
 
 
@@ -101,3 +102,19 @@ MY_CASEFOLD_INFO my_casefold_unicode1400tr=
   NULL,
   TRUE
 };
+
+
+/*
+  Check if a character is a part of a word for INITCAP().
+  Word characters are letters with case, decimal digits, letter numbers
+  and other characters with a simple case mapping, see unidata-dump.c.
+*/
+
+my_bool my_uni_is_initcap_word_char(my_wc_t wc)
+{
+  MY_UNI_CTYPE *page;
+  if ((wc >> 8) >= array_elements(my_u1400_initcap_word_index))
+    return FALSE;
+  page= &my_u1400_initcap_word_index[wc >> 8];
+  return (my_bool) (page->ctype ? page->ctype[wc & 0xFF] : page->pctype);
+}

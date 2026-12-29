@@ -362,6 +362,38 @@ static UNIDATA_OPT opt_ctype=
 };
 
 
+/*
+  Word characters for INITCAP(), printed as ctype 1 (word) or 0 (not word).
+  See set_initcap_word() for the definition.
+*/
+static UNIDATA_OPT opt_initcap=
+{
+  0x10FFFF, /* max_char */
+  0x7FF,    /* dummy_pages_codepoint_max == utf8 mb2 range */
+  NULL,     /*filename*/
+  {
+    "initcap", /* mode name */
+    1,        /* print_ctype */
+    0,        /* print_toupper */
+    0,        /* print_tolower */
+    0,        /* print_noaccent */
+    0,        /* print_noaccent_tolower */
+    0,        /* print_noaccent_toupper */
+    0,        /* print_curly_brackets_in_items */
+    1,        /* print_curly_brackets_in_index */
+    16,       /* chars_per_line */
+    0,        /* single_array */
+    1,        /* pages_per_line_in_index */
+    1,        /* const_data */
+    "unsigned char",           /* page_data_type_name */
+    "initcap_word_page",       /* page_name */
+    NULL,                      /* page_name_derived */
+    "MY_UNI_CTYPE",            /* index_data_type_name */
+    "my_uni_initcap_word"      /* index_name */
+  }
+};
+
+
 int opt_set_mode(UNIDATA_OPT *to, const char *name_and_value, const char *value)
 {
   if (!strcmp(value, "casefold"))
@@ -392,6 +424,11 @@ int opt_set_mode(UNIDATA_OPT *to, const char *name_and_value, const char *value)
   else if (!strcmp(value, "ctype"))
   {
     to->mode= opt_ctype.mode;
+    return 0;
+  }
+  else if (!strcmp(value, "initcap"))
+  {
+    to->mode= opt_initcap.mode;
     return 0;
   }
   fprintf(stderr, "Bad option: %s\n", name_and_value);
@@ -436,6 +473,7 @@ typedef struct
   int  decomp_type;
   int  decomp[MAX_DECOMP];
   int  to_be_decomposed;
+  int  initcap_word_category;
 } UNIDATA_CHAR;
 
 
@@ -529,7 +567,36 @@ fill_cjk(UNIDATA_CHAR *code)
 }
 
 
+/*
+  Set the INITCAP() word flag for all characters:
+  letters which have case (Lu, Ll, Lt), decimal digits (Nd),
+  letter numbers (Nl), and any other character with a simple
+  upper or lower case mapping (e.g. circled letters).
+  Letters without case (Lo, Lm) are not word characters.
+*/
+
+static void
+set_initcap_word(const UNIDATA_OPT *opt, UNIDATA_CHAR *code)
+{
+  my_wchar_t i;
+  for (i= 0; i <= opt->max_char; i++)
+  {
+    code[i].ctype= code[i].initcap_word_category ||
+                   code[i].toupper != (int) i ||
+                   code[i].tolower != (int) i;
+  }
+}
+
+
 /************* Loading functions ***************/
+
+
+static int is_initcap_word_category(const char *tok)
+{
+  return !strncmp(tok, "Lu", 2) || !strncmp(tok, "Ll", 2) ||
+         !strncmp(tok, "Lt", 2) || !strncmp(tok, "Nd", 2) ||
+         !strncmp(tok, "Nl", 2);
+}
 
 
 static void handle_general_category(const UNIDATA_OPT *opt,
@@ -551,6 +618,7 @@ static void handle_general_category(const UNIDATA_OPT *opt,
                                  (my_wchar_t) codepoint);
     ch->to_be_decomposed= ct->to_be_decomposed;
   }
+  ch->initcap_word_category= is_initcap_word_category(tok);
 }
 
 
@@ -810,7 +878,7 @@ static void print_page_index(const UNIDATA_OPT *opt,
   int printing_ctype= !strcmp(opt->mode.index_data_type_name, "MY_UNI_CTYPE");
 
   printf("%s%s %s[%d]={\n",
-         opt->mode.const_data ? "const " : "",
+         opt->mode.const_data && !printing_ctype ? "const " : "",
          opt->mode.index_data_type_name, opt->mode.index_name,
          (unsigned int) npages);
 
@@ -1099,6 +1167,9 @@ int main(int ac,char **av)
     code[0x69].toupper= 0x0130;
     pstat[0].page_overridden= 1;
   }
+
+  if (!strcmp(opt.mode.mode_name, "initcap"))
+    set_initcap_word(&opt, code);
 
   calc_page_parameters(&opt, code, pstat);
 

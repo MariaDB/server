@@ -1844,6 +1844,87 @@ bool Item_func_ucase::fix_length_and_dec(THD *thd)
 }
 
 
+/*
+  INITCAP(): upper case the first character of each word, lower case the rest.
+  Word characters are defined by my_uni_is_initcap_word_char(),
+  case conversion is done by the collation, like in UPPER() and LOWER().
+*/
+String *Item_func_initcap::val_str(String *str)
+{
+  DBUG_ASSERT(fixed());
+  String *res= args[0]->val_str(&tmp_value);
+
+  if (!res)
+  {
+  err:
+    null_value= true;
+    return nullptr;
+  }
+
+  null_value= false;
+  /* An empty string is a special case as the string pointer may be null */
+  if (!res->length())
+    return make_empty_result(str);
+
+  CHARSET_INFO *cs= collation.collation;
+  size_t alloced_length= (size_t) res->length() * multiply;
+
+  if (str->alloc(alloced_length))
+    goto err;
+
+  const char *src= res->ptr(), *src_end= src + res->length();
+  char *dst= (char *) str->ptr(), *dst_end= dst + alloced_length;
+  bool new_word= true;
+  while (src < src_end)
+  {
+    my_wc_t wc;
+    int chlen= cs->mb_wc(&wc, (const uchar *) src, (const uchar *) src_end);
+    if (chlen <= 0 || !my_uni_is_initcap_word_char(wc))
+    {
+      /*
+        A delimiter, a character that is not mapped to Unicode, or a broken
+        byte sequence: copy as is. See my_convert_using_func() for the
+        return values of mb_wc().
+      */
+      size_t len;
+      if (chlen > 0)
+        len= (size_t) chlen;
+      else if (chlen < 0 && chlen > MY_CS_TOOSMALL)
+        len= (size_t) -chlen;                 // Not mapped to Unicode
+      else
+        len= MY_MIN((size_t) cs->mbminlen, (size_t) (src_end - src));
+      DBUG_ASSERT(len > 0 && len <= (size_t) (src_end - src));
+      memcpy(dst, src, len);
+      dst+= len;
+      src+= len;
+      new_word= true;
+      continue;
+    }
+    dst+= new_word ? cs->caseup(src, chlen, dst, dst_end - dst) :
+                     cs->casedn(src, chlen, dst, dst_end - dst);
+    src+= chlen;
+    new_word= false;
+  }
+  DBUG_ASSERT(dst <= dst_end);
+  str->set_charset(cs);
+  str->length(dst - str->ptr());
+  return str;
+}
+
+
+bool Item_func_initcap::fix_length_and_dec(THD *thd)
+{
+  if (agg_arg_charsets_for_string_result(collation, args, 1))
+    return TRUE;
+  DBUG_ASSERT(collation.collation != NULL);
+  multiply= MY_MAX(collation.collation->caseup_multiply(),
+                   collation.collation->casedn_multiply());
+  collation.fix_repertoire_for_case_conversion();
+  fix_char_length_ulonglong((ulonglong) args[0]->max_char_length() * multiply);
+  return FALSE;
+}
+
+
 bool Item_func_left::hash_not_null(Hasher *hasher)
 {
   StringBuffer<STRING_BUFFER_USUAL_SIZE> buf;
