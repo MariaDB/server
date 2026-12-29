@@ -12,6 +12,7 @@ DROP TABLE t;
 DROP SEQUENCE seq2;
 DROP SEQUENCE seq1;
 SET SESSION wsrep_OSU_method='TOI';
+SET AUTOCOMMIT=1;
 connection node_1;
 SET GLOBAL wsrep_OSU_method='TOI';
 CREATE TABLE t (i int primary key, j int) ENGINE=InnoDB;

@@ -25,9 +25,15 @@ CREATE TABLE child (
         REFERENCES parent(id)
 ) ENGINE=InnoDB;
 
+# Wait until node_2 has applied the CREATE TABLEs above. Otherwise the sync
+# point below is hit by CREATE TABLE child instead of the ALTER, and the ALTER
+# and the INSERT then do not get the applier threads the test expects.
+--let $last_committed = `SELECT VARIABLE_VALUE FROM information_schema.global_status WHERE VARIABLE_NAME = 'wsrep_last_committed'`
+--connection node_2
+--let $wait_condition = SELECT VARIABLE_VALUE >= $last_committed FROM information_schema.global_status WHERE VARIABLE_NAME = 'wsrep_last_committed'
+--source include/wait_condition.inc
 
 # Set up sync point for TOI applying in node 2
---connection node_2
 SET SESSION wsrep_sync_wait = 0;
 SET GLOBAL wsrep_slave_threads=2;
 
@@ -53,12 +59,21 @@ SET DEBUG_SYNC = "now WAIT_FOR sync.wsrep_apply_toi_reached";
 --connection node_1
 # note, the FK column will have NULL value
 INSERT INTO child(id) values (1);
+--let $last_committed = `SELECT VARIABLE_VALUE FROM information_schema.global_status WHERE VARIABLE_NAME = 'wsrep_last_committed'`
 
 # check that the INSERT depends on ALTER and waits for ALTER to complete first
 --connection node_2
 --let $wait_condition = SELECT VARIABLE_VALUE = $expected_apply_waits FROM information_schema.global_status WHERE VARIABLE_NAME = 'wsrep_apply_waits'
 --source include/wait_condition.inc
 SET DEBUG_SYNC = "now SIGNAL signal.wsrep_apply_toi";
+
+# Do not RESET the sync signals before the applier has woken up and
+# consumed the signal. RESET clears the global signal set, and an applier
+# that has not run yet would then miss the signal and stay in the sync point,
+# holding up everything that follows.
+--let $wait_condition = SELECT VARIABLE_VALUE >= $last_committed FROM information_schema.global_status WHERE VARIABLE_NAME = 'wsrep_last_committed'
+--source include/wait_condition.inc
+
 SET SESSION wsrep_sync_wait = DEFAULT;
 
 SET DEBUG_SYNC = "RESET";

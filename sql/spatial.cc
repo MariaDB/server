@@ -2166,10 +2166,22 @@ bool Gis_multi_point::init_from_wkt(Gis_read_stream *trs, String *wkb)
   uint32 n_points= 0;
   uint32 np_pos= wkb->length();
   Gis_point p;
+  char next_sym;
 
   if (wkb->reserve(4, 512))
     return 1;
   wkb->length(wkb->length()+4);			// Reserve space for points
+
+  /*
+    The OGC WKT grammar puts each point of a MULTIPOINT in its own
+    parentheses, as in MULTIPOINT((0 0),(1 1)), but ST_AsText writes
+    MULTIPOINT(0 0,1 1).  The form of the first point applies to every
+    point in the list, and a list mixing the two forms, such as
+    MULTIPOINT((0 0),1 1), is an error.
+  */
+  if (!(next_sym= trs->next_symbol()))
+    return 1;
+  const bool bracketed= next_sym == '(';
 
   for (;;)
   {
@@ -2177,7 +2189,9 @@ bool Gis_multi_point::init_from_wkt(Gis_read_stream *trs, String *wkb)
       return 1;
     wkb->q_append((char) wkb_ndr);
     wkb->q_append((uint32) wkb_point);
-    if (p.init_from_wkt(trs, wkb))
+    if ((bracketed && trs->check_next_symbol('(')) ||
+        p.init_from_wkt(trs, wkb) ||
+        (bracketed && trs->check_next_symbol(')')))
       return 1;
     n_points++;
     if (trs->skip_char(','))			// Didn't find ','

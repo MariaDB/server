@@ -1,0 +1,8 @@
+[wsrep_gtid_mode_off]
+
+[wsrep_gtid_mode_on]
+wsrep_gtid_mode=1
+
+[parallel_slave]
+wsrep_gtid_mode=1
+slave_parallel_threads=4

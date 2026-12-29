@@ -19,6 +19,7 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
 #include <my_sys.h>
+#include <new>                                  /* placement new */
 
 /**
    A wrapper class which provides array bounds checking.
@@ -102,6 +103,88 @@ public:
 private:
   Element_type *m_array= nullptr;
   size_t        m_size= 0;
+};
+
+/**
+  A fixed-size array of objects, owned by the array, allocated with
+  my_malloc() under a PSI memory key. The size is set by alloc(), which
+  can be called again: it destroys the previous elements.
+
+  It differs from the other arrays of the server:
+  - Dynamic_array does not construct and destroy its elements, and moves
+    them with memcpy. This array constructs and destroys them.
+  - Mem_root_array is allocated on a MEM_ROOT and freed only with it. A
+    handler cannot use it for per-open data: a clone made by
+    handler::clone() is opened and closed during a statement, but the
+    MEM_ROOT of the TABLE lives longer. This array is freed by free() or
+    by the destructor.
+  - Bounds_checked_array is a view over memory that something else
+    allocates and frees. This array allocates and frees its block.
+
+  Elem can be an Sql_alloc, whose operator new[] allocates on the THD
+  MEM_ROOT (freed at the end of the statement) and operator delete[] frees
+  nothing. That is why "new Elem[]" and std::unique_ptr must not be used,
+  and the elements are constructed and destroyed explicitly.
+
+  @param Elem  The type of the elements, with a default constructor.
+*/
+template <class Elem> class Malloc_array
+{
+  Elem *m_array= nullptr;
+  size_t m_elements= 0;
+  PSI_memory_key m_psi_key;
+public:
+  explicit Malloc_array(PSI_memory_key psi_key) : m_psi_key(psi_key) {}
+  Malloc_array(const Malloc_array&) = delete;
+  Malloc_array &operator=(const Malloc_array&) = delete;
+  ~Malloc_array() { free(); }
+  /**
+    Allocate an array of the given number of elements. The previous array,
+    if any, is freed. Zero elements just free the array.
+    @retval false  Success
+    @retval true   Out of memory
+  */
+  bool alloc(size_t elements)
+  {
+    free();
+    if (!elements)
+      return false;
+    if (elements > SIZE_T_MAX / sizeof(Elem))
+      return true;
+    /*
+      No MY_WME: the caller reports the error, e.g. a handler returns
+      HA_ERR_OUT_OF_MEM from open().
+    */
+    if (!(m_array= static_cast<Elem*>
+                   (my_malloc(m_psi_key, elements * sizeof(Elem), MYF(0)))))
+      return true;
+    for (size_t i= 0; i < elements; i++)
+    {
+      // "::new": Elem can be an Sql_alloc, which hides the placement operator
+      ::new (&m_array[i]) Elem;
+    }
+    m_elements= elements;
+    return false;
+  }
+  void free()
+  {
+    for (size_t i= 0; i < m_elements; i++)
+      m_array[i].~Elem();
+    my_free(m_array);
+    m_array= nullptr;
+    m_elements= 0;
+  }
+  size_t size() const { return m_elements; }
+  Elem &operator[](size_t i)
+  {
+    DBUG_ASSERT(i < m_elements);
+    return m_array[i];
+  }
+  const Elem &operator[](size_t i) const
+  {
+    DBUG_ASSERT(i < m_elements);
+    return m_array[i];
+  }
 };
 
 /*

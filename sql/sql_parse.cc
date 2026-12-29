@@ -1294,6 +1294,29 @@ dispatch_command_return do_command(THD *thd, bool blocking)
 		       net->error,
 		       vio_description(net->vio)));
 
+    DEBUG_SYNC(thd, "do_command_net_read_error");
+
+#ifdef WITH_WSREP
+    /*
+      A BF abort may have handed this idle THD to the background
+      rollbacker, which resets the diagnostics area and the thread
+      globals of the THD. Wait for the rollback to complete and take
+      the THD back before it is used, as wsrep_before_command() does
+      after a successful read. The rollback may have cleared the read
+      error, so set it again.
+    */
+    bool wsrep_owned= false;
+    if (unlikely(wsrep_service_started) &&
+        thd->wsrep_cs().state() == wsrep::client_state::s_idle)
+    {
+      thd->wsrep_cs().wait_rollback_complete_and_acquire_ownership();
+      wsrep_owned= true;
+      wsrep_store_threadvars(thd);
+      if (!thd->is_error())
+        my_error(net->last_errno, MYF(0));
+    }
+#endif /* WITH_WSREP */
+
     /* Instrument this broken statement as "statement/com/error" */
     thd->m_statement_psi= MYSQL_REFINE_STATEMENT(thd->m_statement_psi,
                                                  com_statement_info[COM_END].
@@ -1310,6 +1333,20 @@ dispatch_command_return do_command(THD *thd, bool blocking)
     MYSQL_END_STATEMENT(thd->m_statement_psi, thd->get_stmt_da());
     thd->m_statement_psi= NULL;
     thd->m_digest= NULL;
+
+#ifdef WITH_WSREP
+    /*
+      Make the THD idle again, as after a command. If the connection
+      stays open, a BF abort before the next command is then handled
+      by the background rollbacker. If it closes, it closes from the
+      same state as when no rollback was waited for.
+    */
+    if (wsrep_owned)
+    {
+      wsrep_after_command_before_result(thd);
+      wsrep_after_command_after_result(thd);
+    }
+#endif /* WITH_WSREP */
 
     if (net->error != 3)
     {
@@ -4271,7 +4308,19 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
     create_info.row_type= ROW_TYPE_NOT_USED;
     create_info.alter_info= &alter_info;
 
+#ifdef WITH_WSREP
+    {
+      const int vers_check= wsrep_vers_alter_check(thd, first_table,
+                                                   &alter_info);
+      if (vers_check < 0)
+        goto error;
+      if (!vers_check)
+        WSREP_TO_ISOLATION_BEGIN(first_table->db.str,
+                                 first_table->table_name.str, NULL);
+    }
+#else
     WSREP_TO_ISOLATION_BEGIN(first_table->db.str, first_table->table_name.str, NULL);
+#endif /* WITH_WSREP */
 
     Recreate_info recreate_info;
     res= mysql_alter_table(thd, &first_table->db, &first_table->table_name,
@@ -7246,7 +7295,8 @@ bool check_global_access(THD *thd, privilege_t want_access, bool no_errors)
                                 temporary table flag)
   @param alter_info    [in]     Initial list of columns and indexes for the
                                 table to be created
-  @param create_db     [in]     Database of the created table
+  @param create_db     [in]     Database of the created table, also used
+                                for a parent table given without a database
 
   @retval
    false  ok.
@@ -7293,21 +7343,16 @@ bool check_fk_parent_table_access(THD *thd,
       }
       else
       {
-        if (!thd->db.str)
-        {
-          DBUG_ASSERT(create_db.str);
-          if (Lex_ident_fs(create_db).check_db_name_with_error() ||
-              !(db_name= thd->make_ident_opt_casedn(create_db,
-                                                 lower_case_table_names)).str)
-            return true;
-        }
-        else
-        {
-          if (thd->lex->copy_db_to(&db_name) ||
-              (lower_case_table_names &&
-               !(db_name= thd->make_ident_casedn(db_name)).str))
-            return true;
-        }
+        /*
+          A parent table given without a database is in the database of
+          the child table, as the storage engine and the MDL lock on the
+          parent table resolve it. Do not use the current database.
+        */
+        DBUG_ASSERT(create_db.str);
+        if (Lex_ident_fs(create_db).check_db_name_with_error() ||
+            !(db_name= thd->make_ident_opt_casedn(create_db,
+                                                  lower_case_table_names)).str)
+          return true;
       }
 
       parent_table.init_one_table(&db_name, &table_name, 0, TL_IGNORE);

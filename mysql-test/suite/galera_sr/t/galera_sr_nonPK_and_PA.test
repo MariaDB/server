@@ -37,8 +37,17 @@ INSERT INTO t1  VALUES (2,0);
 INSERT INTO t2  VALUES (1,0);
 INSERT INTO t2  VALUES (2,0);
 
+# remember last committed seqno, to be able to tell when the first fragment
+# below has been applied and committed on node_2
+--let $last_committed = `SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_last_committed'`
+
 --connection node_2
 --let $wait_condition = SELECT COUNT(*)=2 FROM t2;
+--source include/wait_condition.inc
+
+# Wait until node_2 has committed everything above. The row count above is
+# not enough, wsrep_last_committed is updated slightly after the commit.
+--let $wait_condition = SELECT VARIABLE_VALUE >= $last_committed FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_last_committed'
 --source include/wait_condition.inc
 
 # remember status for received replication counter and certification dependency distance
@@ -51,6 +60,14 @@ START TRANSACTION;
 UPDATE t1 SET f2=1 where f1=1;
 
 --connection node_2
+# Wait until node_2 has applied and committed the first fragment. If it is
+# still in progress when the sync points below are set, it gets caught by
+# commit_monitor_slave_enter_sync instead of the update of t2 and holds up
+# both applier threads, so the SR fragment that is expected to reach
+# apply_monitor_slave_enter_sync below never gets an applier thread.
+--let $wait_condition = SELECT VARIABLE_VALUE > $last_committed FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_last_committed'
+--source include/wait_condition.inc
+
 # verify that certification dependency distance has dropped
 --disable_query_log
 --eval  SELECT  VARIABLE_VALUE < $cert_deps_distance as 'distance' FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cert_deps_distance'

@@ -41,6 +41,10 @@ UPDATE t1 SET f1=f1+1 WHERE id=1;
 # galera_MDEV-38999.test. A tolerant assertion here couldn't tell a working
 # reset_error() from a broken one on this specific (autocommit=0) path.
 ROLLBACK;
+# Back to autocommit, otherwise the SELECTs of wait_condition.inc below run
+# in one long REPEATABLE READ transaction and keep the snapshot taken by the
+# first of them, which may predate the applier committing row 3.
+SET autocommit=1;
 
 --source include/galera_mdev38999_resume_applier.inc
 

@@ -888,9 +888,14 @@ bool Item_nodeset_func_elementbyindex::val_native(THD *thd, Native *nodeset)
     nodeset_func->context_cache.length(0);
     MY_XPATH_FLT(flt->num, flt->pos, size).
       append_to(&nodeset_func->context_cache);
-    int index= (int) (args[1]->val_int()) - 1;
-    if (index >= 0 &&
-        (flt->pos == (uint) index ||
+    /*
+      Compare the whole 64-bit value: an (int) cast would take the position
+      modulo 2^32. A position of 0 or less, or a value too large for a
+      signed longlong (an unsigned one, seen as negative), never matches.
+    */
+    longlong num= args[1]->val_int();
+    if (num > 0 &&
+        ((ulonglong) num - 1 == flt->pos ||
          (args[1]->type_handler()->is_bool_type())))
       MY_XPATH_FLT(flt->num, pos++).append_to(nodeset);
   }

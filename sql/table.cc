@@ -6040,6 +6040,7 @@ void TABLE::init(THD *thd, TABLE_LIST *tl)
   null_row= 0;
   maybe_null= 0;
   force_index= 0;
+  force_index_join= 0;
   force_index_order= 0;
   force_index_group= 0;
   status= STATUS_NO_RECORD;

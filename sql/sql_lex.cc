@@ -11332,11 +11332,31 @@ bool LEX::new_sp_instr_stmt(THD *thd,
                                              spcont, this, qbuff)))
     return true;
 
-  return sphead->add_instr(i);
+  if (sphead->add_instr(i))
+    return true;
+
+  /*
+    The positions of the SP variables were counted from the statement text,
+    which is after the prefix in the text of the instruction, e.g. "CALL ",
+    "SET " or "SET GLOBAL ". A re-parsed instruction counts from the prefix,
+    so it needs no shift.
+  */
+  if (prefix.length)
+    i->rewritable_params_add_query_prefix_offset(prefix.length);
+  return false;
 }
 
 
-bool LEX::sp_proc_stmt_statement_finalize_buf(THD *thd, const LEX_CSTRING &qbuf)
+/**
+  @param call_without_keyword  true if the statement is a procedure call
+                               without the CALL keyword, e.g. in Oracle style:
+                                 proc(1, 2);
+                               The statement text of an SP instruction is
+                               parsed again if the instruction is re-prepared,
+                               and a call needs the CALL keyword then.
+*/
+bool LEX::sp_proc_stmt_statement_finalize_buf(THD *thd, const LEX_CSTRING &qbuf,
+                                              bool call_without_keyword)
 {
   sphead->m_flags|= sp_get_flags_for_command(this);
   /* "USE db" doesn't work in a procedure */
@@ -11352,18 +11372,24 @@ bool LEX::sp_proc_stmt_statement_finalize_buf(THD *thd, const LEX_CSTRING &qbuf)
   */
   DBUG_ASSERT(sql_command != SQLCOM_SET_OPTION || var_list.is_empty());
   if (sql_command != SQLCOM_SET_OPTION)
-    return new_sp_instr_stmt(thd, empty_clex_str, qbuf);
+  {
+    static const LEX_CSTRING call_prefix= {STRING_WITH_LEN("CALL ")};
+    return new_sp_instr_stmt(thd, call_without_keyword ? call_prefix :
+                                                         empty_clex_str, qbuf);
+  }
   return false;
 }
 
 
-bool LEX::sp_proc_stmt_statement_finalize(THD *thd, bool no_lookahead)
+bool LEX::sp_proc_stmt_statement_finalize(THD *thd, bool no_lookahead,
+                                          bool call_without_keyword)
 {
   // Extract the query statement from the tokenizer
   Lex_input_stream *lip= &thd->m_parser_state->m_lip;
   Lex_cstring qbuf(sphead->m_tmp_query, no_lookahead ? lip->get_ptr() :
                                                        lip->get_tok_start());
-  return LEX::sp_proc_stmt_statement_finalize_buf(thd, qbuf);
+  return LEX::sp_proc_stmt_statement_finalize_buf(thd, qbuf,
+                                                  call_without_keyword);
 }
 
 

@@ -4002,8 +4002,10 @@ public:
 
   bool new_sp_instr_stmt(THD *, const LEX_CSTRING &prefix,
                          const LEX_CSTRING &suffix);
-  bool sp_proc_stmt_statement_finalize_buf(THD *, const LEX_CSTRING &qbuf);
-  bool sp_proc_stmt_statement_finalize(THD *, bool no_lookahead);
+  bool sp_proc_stmt_statement_finalize_buf(THD *, const LEX_CSTRING &qbuf,
+                                           bool call_without_keyword);
+  bool sp_proc_stmt_statement_finalize(THD *, bool no_lookahead,
+                                       bool call_without_keyword);
 
   sp_variable *sp_param_init(LEX_CSTRING *name);
   bool sp_param_fill_definition(sp_variable *spvar,

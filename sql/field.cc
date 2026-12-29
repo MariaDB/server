@@ -8578,6 +8578,8 @@ int Field_longstr::compress(char *to, uint to_length,
   uint buf_length;
   int rc= 0;
 
+  DBUG_EXECUTE_IF("simulate_compress_oom", { *out_length= 0; return -1; });
+
   if (String::needs_conversion_on_storage(length, cs, field_charset()) ||
       max_length < length)
   {
@@ -8875,6 +8877,7 @@ int Field_blob::store(const char *from,size_t length,CHARSET_INFO *cs)
   }
 
   new_length= MY_MIN(max_data_length(), mbmaxlen() * length);
+  DBUG_EXECUTE_IF("simulate_blob_oom", goto oom_error;);
   if (value.alloc(new_length))
     goto oom_error;
   tmp= const_cast<char*>(value.ptr());

@@ -119,6 +119,7 @@ SET SESSION DEBUG_SYNC = "now WAIT_FOR sync.wsrep_sst_donor_after_donation_reach
 --echo Server 1 got SST request from server 4
 SET SESSION DEBUG_SYNC = "now SIGNAL signal.wsrep_sst_donor_after_donation_continue";
 SET GLOBAL debug = "";
+--source include/galera_debug_sync_wait_resumed.inc
 SET DEBUG_SYNC='RESET';
 #
 # After this point node #4 shall proceed to IST and bail out
