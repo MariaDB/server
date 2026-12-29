@@ -1,0 +1,17 @@
+#
+# MDEV-33763 Buffered error logging for Server error log
+#
+call mtr.add_suppression("Access denied for user");
+SELECT @@global.log_error_file_buffer_size;
+@@global.log_error_file_buffer_size
+10240
+SET @old_log_warnings= @@global.log_warnings;
+SET GLOBAL log_warnings= 2;
+connection default;
+SET GLOBAL log_warnings= @old_log_warnings;
+# The last message is in the buffer, not in the file
+NOT FOUND /\[Warning\] Access denied for user 'no_such_user_39'/ in mysqld.1.err
+# Shutdown writes the buffer to the file
+# restart
+FOUND 1 /\[Warning\] Access denied for user 'no_such_user_39'/ in mysqld.1.err
+# End of 13.3 tests

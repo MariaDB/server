@@ -1,0 +1,61 @@
+--source include/not_embedded.inc
+--source include/not_windows.inc
+--source include/have_debug.inc
+
+--echo #
+--echo # MDEV-43170 Buffered error log: lines are duplicated after a
+--echo # temporary write error
+--echo #
+
+--echo # The buffered messages cannot be written at FLUSH ERROR LOGS, and the
+--echo # log cannot be opened again. Shutdown writes them to stderr, which is
+--echo # still the old file.
+--let $dir= $MYSQLTEST_VARDIR/tmp/cf_dir
+--mkdir $dir
+--let $restart_parameters= --log-error=$dir/err.log --log-error-file-buffer-size=1M --log-warnings=2
+--source include/restart_mysqld.inc
+--disable_query_log
+--disable_result_log
+--error ER_ACCESS_DENIED_ERROR
+--connect (bad,localhost,cf_user,wrong,test)
+--connection default
+--enable_result_log
+--enable_query_log
+--let CFDIR= $dir
+--perl
+rename($ENV{CFDIR}, "$ENV{CFDIR}_moved") or die;
+EOF
+SET @save_dbug= @@debug_dbug;
+SET debug_dbug= '+d,simulate_file_write_error';
+--replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
+--error ER_CANT_CREATE_FILE
+FLUSH ERROR LOGS;
+SET debug_dbug= @save_dbug;
+--echo # A message while the log cannot be opened goes to stderr after the
+--echo # buffered messages
+--disable_query_log
+--disable_result_log
+--error ER_ACCESS_DENIED_ERROR
+--connect (bad,localhost,cf_user2,wrong,test)
+--connection default
+--enable_result_log
+--enable_query_log
+--source include/shutdown_mysqld.inc
+--perl
+open(my $fh, '<', "$ENV{CFDIR}_moved/err.log") or die; my @l= <$fh>; close($fh);
+my ($n, $first, $second)= (0, 0, 0);
+for (@l) {
+  $n++;
+  $first= $n if /Access denied for user 'cf_user'/;
+  $second= $n if /Access denied for user 'cf_user2'/;
+}
+print "the buffered message is in the old file: ", ($first ? 1 : 0), "\n";
+print "the later message is in the old file after it: ", ($first && $second > $first ? 1 : 0), "\n";
+print "messages counted as lost: ", scalar(grep { /error log messages could not be written/ } @l), "\n";
+EOF
+--let $restart_parameters=
+--source include/start_mysqld.inc
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp/cf_dir_moved *
+--rmdir $MYSQLTEST_VARDIR/tmp/cf_dir_moved
+
+--echo # End of 13.3 tests

@@ -1,0 +1,8 @@
+#
+# MDEV-43162 Buffered error log: a failed rotation is silent, stops
+# rotation and puts start-up messages after "Shutdown complete"
+#
+the failed rotation is logged once: 1
+Could not rotate the error log 'LOG' (errno: 21). Writing goes on to the same file, and the rotation is tried again later.
+"Shutdown complete" is the last line: 1
+# End of 13.3 tests

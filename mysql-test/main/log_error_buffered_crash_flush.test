@@ -1,0 +1,40 @@
+--source include/not_embedded.inc
+--source include/linux.inc
+--source include/have_debug.inc
+
+--echo #
+--echo # MDEV-43173 Buffered error log: a crash during a log flush or rotation
+--echo # duplicates messages and loses the crash report
+--echo #
+
+call mtr.add_suppression("Access denied for user");
+call mtr.add_suppression("got signal");
+call mtr.add_suppression("Attempting backtrace");
+--let LOGF= $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let PIDF= `SELECT @@pid_file`
+# skip where no fatal signal handler is installed for SIGSEGV
+--let HCHK= $MYSQLTEST_VARDIR/tmp/has_handler.inc
+--perl
+open(my $fh, '<', $ENV{PIDF}) or die; my $pid= <$fh>; close($fh); chomp $pid;
+open(my $st, '<', "/proc/$pid/status") or die; my ($cgt)= map { /^SigCgt:\s*(\S+)/ ? $1 : () } <$st>; close($st);
+open(my $o, '>', $ENV{HCHK}) or die; print $o "--let \$has_handler= ", ((hex($cgt) >> 10) & 1), "\n"; close($o);
+EOF
+--source $HCHK
+--remove_file $HCHK
+if (!$has_handler)
+{
+  --skip Needs a build with the fatal signal handler installed
+}
+--let OFFF= $MYSQLTEST_VARDIR/tmp/dup.offset
+--let $_expect_file_name= `select regexp_replace(@@tmpdir, '^.*/','')`
+--let $_expect_file_name= $MYSQLTEST_VARDIR/tmp/$_expect_file_name.expect
+
+--echo # The thread that writes the buffer crashes
+--let $crash_point= logger_crash_after_write
+--source log_error_buffered_crash_flush.inc
+
+--echo # Another thread crashes while the buffer is written
+--let $crash_point= logger_crash_in_other_thread_after_write
+--source log_error_buffered_crash_flush.inc
+
+--echo # End of 13.3 tests

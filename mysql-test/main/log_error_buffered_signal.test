@@ -1,0 +1,58 @@
+--source include/not_embedded.inc
+--source include/not_windows.inc
+
+--echo #
+--echo # MDEV-43167 Buffered error log: all buffered messages are lost when
+--echo # the server is killed by SIGUSR1 or a similar signal
+--echo #
+
+--let $log= $MYSQLTEST_VARDIR/tmp/us.err
+--let SBDATA= `SELECT @@datadir`
+--let $restart_parameters= --log-error=$log --log-error-file-buffer-size=65536 --log-warnings=2
+--source include/restart_mysqld.inc
+--let $signal= USR1
+--source log_error_buffered_signal.inc
+
+--echo # A crash with no stack trace and no core file
+--let $restart_parameters= --log-error=$log --log-error-file-buffer-size=65536 --log-warnings=2 --skip-stack-trace --skip-core-file
+--source include/start_mysqld.inc
+--let $signal= SEGV
+--source log_error_buffered_signal.inc
+
+--echo # The server ends by the signal, which is raised again with its default
+--echo # action, and logs it. A signal that the parent ignores stays ignored.
+--let SBLOG= $log
+--let SBMARK= $MYSQLTEST_VARDIR/tmp/us_mark
+--perl
+use POSIX ();
+my @cmd= (split(' ', $ENV{MYSQLD_BOOTSTRAP_CMD}), "--datadir=$ENV{SBDATA}",
+          "--tmpdir=$ENV{MYSQL_TMP_DIR}", "--log-error=$ENV{SBLOG}",
+          "--log-error-file-buffer-size=65536", "--log-warnings=2");
+for my $ignore (0, 1)
+{
+  local $SIG{USR1}= $ignore ? 'IGNORE' : 'DEFAULT';
+  unlink $ENV{SBMARK}, $ENV{SBLOG};
+  my $pid= open(my $in, '|-', @cmd) or die "@cmd: $!";
+  $in->autoflush(1);
+  # The file is written when the server reads statements
+  print $in "SELECT 1 INTO OUTFILE '$ENV{SBMARK}';\n";
+  for (1 .. 600) { last if -e $ENV{SBMARK}; select(undef, undef, undef, 0.1); }
+  kill('USR1', $pid);
+  # When the signal is ignored, the server reads this statement and ends
+  print $in "SELECT 1;\n" if $ignore;
+  close($in);
+  my $status= $?;
+  my $how= ($status & 127) == POSIX::SIGUSR1() ? "ended by SIGUSR1" :
+           ($status & 127) ? "ended by signal " . ($status & 127) :
+           "exit " . ($status >> 8);
+  open(my $fh, '<', $ENV{SBLOG}) or die "$ENV{SBLOG}: $!"; my @l= <$fh>; close($fh);
+  print(($ignore ? "SIGUSR1 ignored by the parent: " : "SIGUSR1: "), $how,
+        ", lines that name the signal: ", scalar(grep { /got signal/ } @l), "\n");
+}
+unlink $ENV{SBMARK}, $ENV{SBLOG};
+EOF
+
+--let $restart_parameters=
+--source include/start_mysqld.inc
+
+--echo # End of 13.3 tests

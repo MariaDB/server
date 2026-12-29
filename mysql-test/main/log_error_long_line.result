@@ -1,0 +1,6 @@
+#
+# MDEV-33763 Buffered error logging for Server error log
+#
+FOUND 1 /Unknown/unsupported storage engine: a{5000}/ in log_error_long_line.err
+FOUND 1 /Unknown/unsupported storage engine: a{5000}/ in log_error_long_line.err
+# End of 13.3 tests

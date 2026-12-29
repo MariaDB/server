@@ -1,0 +1,10 @@
+#
+# MDEV-43161 Buffered error log: text written directly to stderr/stdout
+# bypasses the buffer, so the log is out of order and lines are split
+#
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/io.err --log-error-file-buffer-size=1M --init-file=MYSQLTEST_VARDIR/tmp/init_order.sql
+init-file error is in the log: 1
+"Starting MariaDB" comes before the init-file error: 1
+joined lines: 0
+# restart
+# End of 13.3 tests

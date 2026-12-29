@@ -1,0 +1,11 @@
+#
+# MDEV-43146 Buffered error log crashes on a library thread
+#
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=RocksDB;
+INSERT INTO t1 VALUES (1),(2);
+SET GLOBAL rocksdb_force_flush_memtable_now= 1;
+DROP TABLE t1;
+messages of RocksDB flush jobs: 1
+files with a flush job message and another line: 0
+crash reports: 0
+# End of 13.3 tests

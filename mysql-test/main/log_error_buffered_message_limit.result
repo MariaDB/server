@@ -1,0 +1,13 @@
+#
+# MDEV-43146 Buffered error log crashes on a library thread
+#
+SET @saved_dbug= @@SESSION.debug_dbug;
+SET debug_dbug='+d,error_log_message_over_limit,error_log_buf_grow_fail';
+FLUSH ERROR LOGS;
+SET debug_dbug='-d,error_log_buf_grow_fail';
+FLUSH ERROR LOGS;
+SET debug_dbug= @saved_dbug;
+the buffer cannot grow: message shorter than 4096 bytes: 1, ends in ...: 1
+MAX_LOG_MESSAGE_SIZE: message bytes: 1048575, ends in ...: 1
+messages: 2
+# End of 13.3 tests

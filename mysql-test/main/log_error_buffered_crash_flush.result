@@ -1,0 +1,34 @@
+#
+# MDEV-43173 Buffered error log: a crash during a log flush or rotation
+# duplicates messages and loses the crash report
+#
+call mtr.add_suppression("Access denied for user");
+call mtr.add_suppression("got signal");
+call mtr.add_suppression("Attempting backtrace");
+# The thread that writes the buffer crashes
+connect  con1,localhost,root,,;
+FLUSH ERROR LOGS;
+connection default;
+connection con1;
+Got one of the listed errors
+disconnect con1;
+connection default;
+missing messages: 0
+messages written twice or more: no
+crash report for signal 11 written: yes
+AddressSanitizer report in the log: no
+# restart
+# Another thread crashes while the buffer is written
+connect  con1,localhost,root,,;
+FLUSH ERROR LOGS;
+connection default;
+connection con1;
+Got one of the listed errors
+disconnect con1;
+connection default;
+missing messages: 0
+messages written twice or more: no
+crash report for signal 11 written: yes
+AddressSanitizer report in the log: no
+# restart
+# End of 13.3 tests

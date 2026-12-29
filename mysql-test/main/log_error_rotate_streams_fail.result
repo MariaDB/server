@@ -1,0 +1,9 @@
+#
+# MDEV-43162 Buffered error log: a failed rotation is silent, stops
+# rotation and puts start-up messages after "Shutdown complete"
+#
+# stdout and stderr cannot be pointed at the new file after rotation
+the log rotated: 1
+the failed reopen of the streams is logged once: 1
+Could not point stdout and stderr at the error log 'LOG' after rotation (errno: 24). Text written to them directly can be lost until the next rotation.
+# End of 13.3 tests

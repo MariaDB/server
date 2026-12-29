@@ -1,0 +1,7 @@
+#
+# MDEV-43170 Buffered error log: lines are duplicated after a
+# temporary write error
+#
+buffer 10240: server alive during the write failure: yes, exit 0/0, messages after the failure in the log: 3 of 3, lines written twice: 0
+buffer 10240: joined lines: 0, every message during the failure is in the log or counted as lost: yes
+# End of 13.3 tests

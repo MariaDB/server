@@ -1,0 +1,54 @@
+--source include/not_embedded.inc
+--source include/linux.inc
+--source include/have_debug.inc
+
+--source log_error_buffered_glibc.inc
+
+--echo #
+--echo # MDEV-43161 Buffered error log: text written directly to stderr/stdout
+--echo # bypasses the buffer, so the log is out of order and lines are split
+--echo #
+
+--let $log= $MYSQLTEST_VARDIR/tmp/stdio_partial.err
+--let $restart_parameters= --log-error=$log --log-error-file-buffer-size=1M
+--source include/restart_mysqld.inc
+
+--echo # One stderr write with a line end and more than 4096 bytes after it
+SET @save_dbug= @@debug_dbug;
+SET debug_dbug= '+d,error_log_stderr_long_write';
+FLUSH ERROR LOGS;
+SET debug_dbug= @save_dbug;
+--echo # A message while the start of a line waits, then a line with no end
+SET debug_dbug= '+d,error_log_stderr_partial_line';
+FLUSH ERROR LOGS;
+SET debug_dbug= '+d,error_log_stderr_no_line_end';
+FLUSH ERROR LOGS;
+SET debug_dbug= @save_dbug;
+
+--source include/shutdown_mysqld.inc
+--let LOGF= $log
+--perl
+open(my $fh, '<', $ENV{LOGF}) or die "$ENV{LOGF}: $!";
+my ($x, $y, $other, $n, $msg, $line, $noend)= (0, 0, 0, 0, 0, 0, 0);
+while (my $l= <$fh>) {
+  chomp $l;
+  $n++;
+  $msg= $n if $l =~ /\[Note\] MDEV-43161 message between$/;
+  $line= $n if $l eq 'MDEV-43161 start of a line, end of the line';
+  $noend++ if $l eq 'MDEV-43161 no line end';
+  if ($l eq 'x' x 4097) { $x++ }
+  elsif ($l eq 'y' x 15000) { $y++ }
+  elsif ($l =~ /^[xy]{100}/) { $other++ }
+}
+close($fh);
+print "line of 4097 bytes: $x\n";
+print "line of 15000 bytes: $y\n";
+print "other lines of the write: $other\n";
+print "the waiting line is whole, after the message: ", ($msg && $line > $msg ? 1 : 0), "\n";
+print "the line with no end is whole: $noend\n";
+EOF
+--let $restart_parameters=
+--source include/start_mysqld.inc
+--remove_file $log
+
+--echo # End of 13.3 tests

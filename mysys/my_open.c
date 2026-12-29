@@ -65,6 +65,43 @@ File my_open(const char *FileName, int Flags, myf MyFlags)
 
 
 /*
+  Open a file like my_open(), without waiting for a reader when the file
+  is a named pipe: with no reader the open fails with ENXIO. Reads and
+  writes on the returned file wait, as after my_open(). On Windows it
+  calls my_open() only.
+
+  The file is opened with O_NONBLOCK, which is then cleared. When
+  fcntl() fails, the function closes the file and returns -1. It does
+  not report the fcntl() error with my_error().
+
+  @param FileName  The name of the file to open
+  @param Flags     The open() flags, for example O_WRONLY | O_APPEND
+  @param MyFlags   The flags for my_open(), for example MY_WME
+
+  @return the file, or -1 with my_errno set
+*/
+
+File my_open_nowait(const char *FileName, int Flags, myf MyFlags)
+{
+#ifdef _WIN32
+  return my_open(FileName, Flags, MyFlags);
+#else
+  File fd= my_open(FileName, Flags | O_NONBLOCK, MyFlags);
+  int fd_flags;
+  if (fd >= 0 && ((fd_flags= fcntl(fd, F_GETFL)) == -1 ||
+                  fcntl(fd, F_SETFL, fd_flags & ~O_NONBLOCK) == -1))
+  {
+    int error= errno;
+    (void) my_close(fd, MYF(0));
+    my_errno= errno= error;
+    return -1;
+  }
+  return fd;
+#endif
+}
+
+
+/*
   Close a file
 
   SYNOPSIS

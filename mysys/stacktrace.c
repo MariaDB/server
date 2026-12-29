@@ -18,6 +18,20 @@
 #include "mysys_priv.h"
 #include <my_stacktrace.h>
 
+/*
+  Give the file descriptor that my_write_stderr(), my_safe_printf_stderr()
+  and the stack trace write to: the descriptor of my_stderr_fd_stream
+  when it is set, else the descriptor of stderr. The signal handlers call
+  it through these functions.
+
+  @return the file descriptor, or -1 when the stream has none
+*/
+static int my_stderr_fd(void)
+{
+  FILE *stream= my_stderr_fd_stream;
+  return fileno(stream ? stream : stderr);
+}
+
 #ifndef _WIN32
 #include <signal.h>
 #include <m_string.h>
@@ -127,7 +141,7 @@ void my_print_stacktrace(uchar* stack_bottom __attribute__((unused)),
                          ulong thread_stack __attribute__((unused)),
                          my_bool silent)
 {
-  if (printstack(fileno(stderr)) == -1)
+  if (printstack(my_stderr_fd()) == -1)
     my_safe_printf_stderr("%s",
       "Error when traversing the stack, stack appears corrupt.\n");
   else if (!silent)
@@ -198,7 +212,7 @@ static int print_with_addr_resolve(void **addrs, int n)
   {
     my_addr_loc loc;
     if (my_addr_resolve(addrs[i], &loc))
-      backtrace_symbols_fd(addrs+i, 1, fileno(stderr));
+      backtrace_symbols_fd(addrs+i, 1, my_stderr_fd());
     else
       my_safe_printf_stderr("%s:%u(%s)[%p]\n",
               loc.file, loc.line, loc.func, addrs[i]);
@@ -228,7 +242,7 @@ void my_print_stacktrace(uchar* stack_bottom, ulong thread_stack,
   }
 #endif
 #if HAVE_BACKTRACE_SYMBOLS_FD
-  backtrace_symbols_fd(addrs, n, fileno(stderr));
+  backtrace_symbols_fd(addrs, n, my_stderr_fd());
 #endif
 }
 
@@ -720,9 +734,11 @@ int my_safe_print_str(const char *val, size_t len)
 #endif /*_WIN32*/
 
 
+FILE *my_stderr_fd_stream= NULL;
+
 size_t my_write_stderr(const void *buf, size_t count)
 {
-  return (size_t) write(fileno(stderr), buf, (uint)count);
+  return (size_t) write(my_stderr_fd(), buf, (uint)count);
 }
 
 

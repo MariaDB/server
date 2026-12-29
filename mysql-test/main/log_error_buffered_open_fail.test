@@ -1,0 +1,40 @@
+--source include/not_embedded.inc
+--source include/not_windows.inc
+
+--echo #
+--echo # MDEV-33763 Buffered error logging for Server error log
+--echo #
+
+--echo # A failed open of the buffered writer is reported with the
+--echo # error text. A log file path of 510 bytes fits in the server, but
+--echo # not with the rotation suffix ".999".
+--let $base= $MYSQLTEST_VARDIR/tmp/log_error_buffered_open_fail
+--mkdir $base
+--let LOG_BASE= $base
+perl;
+  my $base= $ENV{LOG_BASE};
+  my $dir= $base . "/" . ("d" x 200);
+  mkdir $dir or die "mkdir $dir: $!";
+  my $len= 510 - length($dir) - 1;
+  die "base dir too long" if $len < 10 || $len > 250;
+  open(F, ">", "$base/name.inc") or die;
+  print F "--let \$dir= $dir\n";
+  print F "--let \$log= $dir/" . ("e" x ($len - 4)) . ".err\n";
+  close(F);
+EOF
+--source $base/name.inc
+
+--error 1
+--exec $MYSQLD --no-defaults --datadir=$base --skip-networking --socket=$base/s.sock --loose-skip-innodb --default-storage-engine=no_such_engine --log-error=$log --log-error-file-buffer-size=10240 --log-error-file-rotations=999 --log-error-file-rotate-size=1M
+
+--copy_file $log $base/open_fail.err
+--let SEARCH_FILE= $base/open_fail.err
+--let SEARCH_PATTERN= \[Warning\] Could not open the error log '.*' for buffered writing \(errno: 36 "File name too long"\)\. Writing without buffer\.
+--source include/search_pattern_in_file.inc
+
+--remove_files_wildcard $dir *
+--rmdir $dir
+--remove_files_wildcard $base *
+--rmdir $base
+
+--echo # End of 13.3 tests

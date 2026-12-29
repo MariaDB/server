@@ -1,0 +1,6 @@
+#
+# MDEV-43146 Buffered error log crashes on a library thread
+#
+# A failed allocation of the error log buffer is reported
+FOUND 1 /\[ERROR\] Could not allocate the error log buffer/ in log_error_buffered_init_fail.out
+# End of 13.3 tests

@@ -1,0 +1,8 @@
+#
+# MDEV-43172 Buffered error log: --validate-config and --help print a
+# false error log warning
+#
+Configuration is valid.
+# Warnings about the buffered error log in --help:
+0
+# End of 13.3 tests

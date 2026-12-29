@@ -1,0 +1,47 @@
+--source include/have_debug.inc
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-33763 Buffered error logging for Server error log
+--echo #
+
+# A write error of the error log is logged while the error log is
+# locked
+
+call mtr.add_suppression("Access denied for user");
+
+# With log_warnings >= 11 a mysys write error is logged
+SELECT @@global.log_warnings, @@global.log_error_file_buffer_size;
+
+# A message that stays in the buffer of the error log
+--disable_query_log
+--disable_result_log
+--error ER_ACCESS_DENIED_ERROR
+--connect (con1,localhost,no_such_user,wrong_password,test)
+--enable_result_log
+--enable_query_log
+--connection default
+
+# Writing the buffer fails while LOCK_error_log is held.
+# The general log is off, so that only the error log write fails.
+SET GLOBAL general_log= 0;
+SET @saved_dbug= @@SESSION.debug_dbug;
+SET debug_dbug='+d,simulate_file_write_error';
+--replace_regex /'.*'/'error-log-file'/ /(errno: [0-9]+) .*\)/\1)/
+--error ER_ERROR_ON_WRITE
+FLUSH ERROR LOGS;
+
+# Closing the error log fails while LOCK_error_log is held. my_close()
+# logs the error, which goes to stderr, the same file.
+SET debug_dbug='+d,my_close_fail';
+--replace_regex /'.*'/'error-log-file'/ /(errno: [0-9]+) .*\)/\1)/
+--error ER_ERROR_ON_WRITE
+FLUSH ERROR LOGS;
+SET debug_dbug= @saved_dbug;
+SET GLOBAL general_log= 1;
+
+--let SEARCH_FILE= $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let SEARCH_PATTERN= Error on close of
+--source include/search_pattern_in_file.inc
+
+--echo # End of 13.3 tests

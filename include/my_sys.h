@@ -719,6 +719,7 @@ extern void my_once_free(void);
 extern char *my_once_strdup(const char *src,myf myflags);
 extern void *my_once_memdup(const void *src, size_t len, myf myflags);
 extern File my_open(const char *FileName,int Flags,myf MyFlags);
+extern File my_open_nowait(const char *FileName, int Flags, myf MyFlags);
 extern File my_register_filename(File fd, const char *FileName,
 				 enum file_type type_of_file,
 				 uint error_message_number, myf MyFlags);
@@ -800,6 +801,44 @@ extern FILE *my_fopen(const char *FileName,int Flags,myf MyFlags);
 extern FILE *my_fdopen(File Filedes,const char *name, int Flags,myf MyFlags);
 extern FILE *my_freopen(const char *path, const char *mode, FILE *stream);
 extern int my_fclose(FILE *fd,myf MyFlags);
+
+/*
+  File logger functions for the server error log (mysys/file_logger.c).
+  They are not part of the logger service for plugins.
+*/
+struct logger_handle_st;
+extern void logger_set_std_streams(struct logger_handle_st *log,
+                                   FILE *out, FILE *err);
+extern int logger_reopen(struct logger_handle_st *log);
+extern void logger_write_buffer_on_crash(struct logger_handle_st *log);
+/* The step of a log rotation that failed, from logger_rotate_error() */
+enum logger_rotate_step
+{
+  /* No failure */
+  LOGGER_ROTATE_NONE= 0,
+  /*
+    A rename, or the resolution of the log file name before it, failed.
+    Nothing is lost: the log file is opened again by name, or, when it
+    cannot be opened, the next write opens it
+  */
+  LOGGER_ROTATE_RENAME,
+  /* The buffer could not be written. The data stays in the buffer */
+  LOGGER_ROTATE_WRITE,
+  /* The rename worked, but the new file could not be opened */
+  LOGGER_ROTATE_OPEN,
+  /*
+    The new file is in use, but the registered streams could not be
+    pointed at it
+  */
+  LOGGER_ROTATE_STREAMS
+};
+extern void logger_report_rotate_errors(struct logger_handle_st *log);
+extern enum logger_rotate_step
+logger_rotate_error(struct logger_handle_st *log, int *error);
+extern int logger_write_buffer_to_err_stream(struct logger_handle_st *log);
+extern size_t logger_buffer_size(struct logger_handle_st *log);
+extern my_bool logger_is_regular_file(struct logger_handle_st *log);
+
 extern int my_vfprintf(FILE *stream, const char* format, va_list args)
   ATTRIBUTE_FORMAT(printf, 2, 0);
 extern const char* my_strerror(char *buf, size_t len, int nr);

@@ -1,0 +1,11 @@
+#
+# MDEV-43157 Buffered error log: FLUSH ERROR LOGS asserts in
+# Protocol::end_statement() when the buffered messages cannot be
+# written
+#
+FLUSH ERROR LOGS;
+ERROR HY000: Error writing file 'log-file' (errno: 28)
+SELECT 1;
+1
+1
+# End of 13.3 tests
