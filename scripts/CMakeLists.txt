@@ -225,6 +225,11 @@ IF(UNIX AND NOT WITHOUT_SERVER)
     DESTINATION ${INSTALL_SCRIPTDIR}
     COMPONENT Server)
 
+  INSTALL_SCRIPT(
+    mariadb-pre-freeze mariadb-post-thaw
+    DESTINATION ${INSTALL_SCRIPTDIR}
+    COMPONENT Server)
+
   INSTALL_LINK(mariadb-install-db mysql_install_db ${INSTALL_SCRIPTDIR} ServerSymlinks)
 
   IF(WITH_WSREP)
