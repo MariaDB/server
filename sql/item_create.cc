@@ -2073,6 +2073,57 @@ protected:
 };
 
 
+class Create_func_regexp_like : public Create_func
+{
+public:
+  Item *create_func(THD *thd, const LEX_CSTRING *name,
+                    List<Item> *item_list) override;
+
+  static Create_func_regexp_like s_singleton;
+
+protected:
+  Create_func_regexp_like() = default;
+  ~Create_func_regexp_like() override = default;
+};
+
+Create_func_regexp_like Create_func_regexp_like::s_singleton;
+
+Item *Create_func_regexp_like::create_func(THD *thd, const LEX_CSTRING *name,
+                                           List<Item> *item_list)
+{
+  int arg_count= item_list ? item_list->elements : 0;
+
+  if (unlikely(arg_count < 2 || arg_count > 3))
+  {
+    my_error(ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT, MYF(0), name->str);
+    return NULL;
+  }
+
+  Item *param_1= item_list->pop();
+  Item *param_2= item_list->pop();
+
+  if (unlikely(param_1->is_explicit_name() ||
+               param_2->is_explicit_name()))
+  {
+    my_error(ER_WRONG_PARAMETERS_TO_NATIVE_FCT, MYF(0), name->str);
+    return NULL;
+  }
+
+  if (arg_count == 2)
+    return new (thd->mem_root) Item_func_regexp_like(thd, param_1, param_2);
+
+  Item *param_3= item_list->pop();
+  if (unlikely(param_3->is_explicit_name()))
+  {
+    my_error(ER_WRONG_PARAMETERS_TO_NATIVE_FCT, MYF(0), name->str);
+    return NULL;
+  }
+
+  return new (thd->mem_root) Item_func_regexp_like(thd, param_1, param_2,
+                                                  param_3);
+}
+
+
 class Create_func_regexp_replace : public Create_func_arg3
 {
 public:
@@ -6518,6 +6569,7 @@ const Native_func_registry func_array[] =
   { { STRING_WITH_LEN("QUOTE") }, BUILDER(Create_func_quote)},
   { { STRING_WITH_LEN("RANDOM_BYTES")}, BUILDER(Create_func_random_bytes)},
   { { STRING_WITH_LEN("REGEXP_INSTR") }, BUILDER(Create_func_regexp_instr)},
+  { { STRING_WITH_LEN("REGEXP_LIKE") }, BUILDER(Create_func_regexp_like)},
   { { STRING_WITH_LEN("REGEXP_REPLACE") }, BUILDER(Create_func_regexp_replace)},
   { { STRING_WITH_LEN("REGEXP_SUBSTR") }, BUILDER(Create_func_regexp_substr)},
   { { STRING_WITH_LEN("RADIANS") }, BUILDER(Create_func_radians)},

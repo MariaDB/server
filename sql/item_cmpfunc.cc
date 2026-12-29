@@ -6639,6 +6639,29 @@ bool Item_func_regex::val_bool()
 
 
 bool
+Item_func_regexp_like::fix_length_and_dec(THD *thd)
+{
+  if (Item_bool_func::fix_length_and_dec(thd) ||
+      agg_arg_charsets_for_comparison(cmp_collation, args, 2))
+    return TRUE;
+
+  re.init(cmp_collation.collation, 0);
+  return re.fix_owner(this, args[0], args[1]);
+}
+
+bool Item_func_regexp_like::val_bool()
+{
+  DBUG_ASSERT(fixed());
+  if ((null_value= re.recompile(args[1])))
+    return 0;
+
+  if ((null_value= re.exec(args[0], 0, 0)))
+    return 0;
+
+  return re.match();
+}
+
+bool
 Item_func_regexp_instr::fix_length_and_dec(THD *thd)
 {
   if (agg_arg_charsets_for_comparison(cmp_collation, args, 2))

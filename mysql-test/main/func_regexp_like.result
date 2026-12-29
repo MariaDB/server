@@ -1,0 +1,105 @@
+#
+# MDEV-16599: Add REGEXP_LIKE function (initial skeleton)
+#
+#
+# 1. Basic matching - 2-argument form
+#
+SELECT REGEXP_LIKE('abc', 'b');
+REGEXP_LIKE('abc', 'b')
+1
+SELECT REGEXP_LIKE('abc', '^b');
+REGEXP_LIKE('abc', '^b')
+0
+SELECT REGEXP_LIKE('abc', 'abc');
+REGEXP_LIKE('abc', 'abc')
+1
+SELECT REGEXP_LIKE('abc', 'x');
+REGEXP_LIKE('abc', 'x')
+0
+SELECT REGEXP_LIKE('abc', '');
+REGEXP_LIKE('abc', '')
+1
+#
+# 2. Case sensitivity (default mtr connection is case-insensitive)
+#
+SELECT REGEXP_LIKE('ABC', 'b');
+REGEXP_LIKE('ABC', 'b')
+1
+SELECT REGEXP_LIKE('ABC', 'B');
+REGEXP_LIKE('ABC', 'B')
+1
+#
+# 3. NULL handling
+#
+SELECT REGEXP_LIKE(NULL, 'b');
+REGEXP_LIKE(NULL, 'b')
+NULL
+SELECT REGEXP_LIKE('abc', NULL);
+REGEXP_LIKE('abc', NULL)
+NULL
+SELECT REGEXP_LIKE(NULL, NULL);
+REGEXP_LIKE(NULL, NULL)
+NULL
+#
+# 4. Wrong argument count -> error
+#
+SELECT REGEXP_LIKE('abc');
+ERROR 42000: Incorrect parameter count in the call to native function 'REGEXP_LIKE'
+SELECT REGEXP_LIKE('abc', 'b', 'i', 'x');
+ERROR 42000: Incorrect parameter count in the call to native function 'REGEXP_LIKE'
+#
+# 5. Third argument is ACCEPTED but currently IGNORED
+#
+SELECT REGEXP_LIKE('abc', 'b', 'i');
+REGEXP_LIKE('abc', 'b', 'i')
+1
+SELECT REGEXP_LIKE('abc', 'B', 'i');
+REGEXP_LIKE('abc', 'B', 'i')
+1
+SELECT REGEXP_LIKE('abc', 'B', 'c');
+REGEXP_LIKE('abc', 'B', 'c')
+1
+#
+# 6. Equivalence with the REGEXP operator
+#
+SELECT 'abc' REGEXP 'b', REGEXP_LIKE('abc', 'b');
+'abc' REGEXP 'b'	REGEXP_LIKE('abc', 'b')
+1	1
+SELECT 'abc' NOT REGEXP 'b', NOT REGEXP_LIKE('abc', 'b');
+'abc' NOT REGEXP 'b'	NOT REGEXP_LIKE('abc', 'b')
+0	0
+#
+# 7. Works inside a VIEW
+#
+CREATE TABLE t1 (a VARCHAR(20));
+INSERT INTO t1 VALUES ('abc'), ('xyz');
+CREATE VIEW v1 AS SELECT a FROM t1 WHERE REGEXP_LIKE(a, 'b');
+SELECT * FROM v1 ORDER BY BINARY a;
+a
+abc
+DROP VIEW v1;
+DROP TABLE t1;
+#
+# 8. CHECK constraint
+#
+CREATE TABLE t2 (a VARCHAR(20), CHECK (REGEXP_LIKE(a, '^[a-z]+$')));
+SHOW CREATE TABLE t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `a` varchar(20) DEFAULT NULL,
+  CONSTRAINT `CONSTRAINT_1` CHECK (regexp_like(`a`,'^[a-z]+$'))
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+INSERT INTO t2 VALUES ('abc');
+INSERT INTO t2 VALUES ('123');
+ERROR 23000: CONSTRAINT `CONSTRAINT_1` failed for `test`.`t2`
+DROP TABLE t2;
+#
+# 9. Generated column
+#
+CREATE TABLE t3 (a VARCHAR(20), b INT AS (REGEXP_LIKE(a, '^a')) STORED);
+INSERT INTO t3 (a) VALUES ('abc'), ('xyz');
+SELECT a, b FROM t3 ORDER BY a;
+a	b
+abc	1
+xyz	0
+DROP TABLE t3;

@@ -1,0 +1,74 @@
+--echo #
+--echo # MDEV-16599: Add REGEXP_LIKE function (initial skeleton)
+--echo #
+
+--echo #
+--echo # 1. Basic matching - 2-argument form
+--echo #
+SELECT REGEXP_LIKE('abc', 'b');       # 1
+SELECT REGEXP_LIKE('abc', '^b');      # 0
+SELECT REGEXP_LIKE('abc', 'abc');     # 1
+SELECT REGEXP_LIKE('abc', 'x');       # 0
+SELECT REGEXP_LIKE('abc', '');        # 1
+
+--echo #
+--echo # 2. Case sensitivity (default mtr connection is case-insensitive)
+--echo #
+SELECT REGEXP_LIKE('ABC', 'b');       # 1 (ci collation)
+SELECT REGEXP_LIKE('ABC', 'B');       # 1
+
+--echo #
+--echo # 3. NULL handling
+--echo #
+SELECT REGEXP_LIKE(NULL, 'b');        # NULL
+SELECT REGEXP_LIKE('abc', NULL);      # NULL
+SELECT REGEXP_LIKE(NULL, NULL);       # NULL
+
+--echo #
+--echo # 4. Wrong argument count -> error
+--echo #
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+SELECT REGEXP_LIKE('abc');
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+SELECT REGEXP_LIKE('abc', 'b', 'i', 'x');
+
+--echo #
+--echo # 5. Third argument is ACCEPTED but currently IGNORED
+--echo #
+SELECT REGEXP_LIKE('abc', 'b', 'i');  # 1
+SELECT REGEXP_LIKE('abc', 'B', 'i');  # 1 (i ignored but B matches b under ci)
+SELECT REGEXP_LIKE('abc', 'B', 'c');  # 1 (c ignored -> still ci -> matches; SHOULD become 0 once 'c' is implemented)
+
+--echo #
+--echo # 6. Equivalence with the REGEXP operator
+--echo #
+SELECT 'abc' REGEXP 'b', REGEXP_LIKE('abc', 'b');
+SELECT 'abc' NOT REGEXP 'b', NOT REGEXP_LIKE('abc', 'b');
+
+--echo #
+--echo # 7. Works inside a VIEW
+--echo #
+CREATE TABLE t1 (a VARCHAR(20));
+INSERT INTO t1 VALUES ('abc'), ('xyz');
+CREATE VIEW v1 AS SELECT a FROM t1 WHERE REGEXP_LIKE(a, 'b');
+SELECT * FROM v1 ORDER BY BINARY a;
+DROP VIEW v1;
+DROP TABLE t1;
+
+--echo #
+--echo # 8. CHECK constraint
+--echo #
+CREATE TABLE t2 (a VARCHAR(20), CHECK (REGEXP_LIKE(a, '^[a-z]+$')));
+SHOW CREATE TABLE t2;
+INSERT INTO t2 VALUES ('abc');       # must succeed
+--error ER_CONSTRAINT_FAILED
+INSERT INTO t2 VALUES ('123');       # must fail
+DROP TABLE t2;
+
+--echo #
+--echo # 9. Generated column
+--echo #
+CREATE TABLE t3 (a VARCHAR(20), b INT AS (REGEXP_LIKE(a, '^a')) STORED);
+INSERT INTO t3 (a) VALUES ('abc'), ('xyz');
+SELECT a, b FROM t3 ORDER BY a;
+DROP TABLE t3;

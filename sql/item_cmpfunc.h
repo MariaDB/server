@@ -3322,6 +3322,36 @@ protected:
   Item *shallow_copy(THD *thd) const override { return nullptr; }
 };
 
+class Item_func_regexp_like :public Item_bool_func
+{
+  bool check_arguments() const override
+  { return check_argument_types_can_return_str(0, arg_count); }
+  Regexp_processor_pcre re;
+  DTCollation cmp_collation;
+public:
+  Item_func_regexp_like(THD *thd, Item *a, Item *b)
+    :Item_bool_func(thd, a, b) {}
+  Item_func_regexp_like(THD *thd, Item *a, Item *b, Item *c)
+    :Item_bool_func(thd, a, b, c) {}
+  void cleanup() override
+  {
+    DBUG_ENTER("Item_func_regexp_like::cleanup");
+    Item_bool_func::cleanup();
+    re.cleanup();
+    DBUG_VOID_RETURN;
+  }
+  bool val_bool() override;
+  bool fix_length_and_dec(THD *thd) override;
+  LEX_CSTRING func_name_cstring() const override
+  {
+    static LEX_CSTRING name= {STRING_WITH_LEN("regexp_like") };
+    return name;
+  }
+  CHARSET_INFO *compare_collation() const override
+  { return cmp_collation.collation; }
+protected:
+  Item *shallow_copy(THD *thd) const override { return nullptr; }
+};
 
 /*
   In the corner case REGEXP_INSTR could return (2^32 + 1),
