@@ -782,6 +782,14 @@ sp_rcontext::set_variable_composite_field_by_key(THD *thd,
   if (!elem)
     DBUG_RETURN(1);
 
+  // A scalar element, e.g. of TABLE OF INT, has no members
+  if (!elem->type_handler()->to_composite())
+  {
+    my_error(ER_BAD_FIELD_ERROR, MYF(0), field_name.str,
+             composite->field->field_name.str);
+    DBUG_RETURN(1);
+  }
+
   elem= handler->prepare_for_set(elem);
   DBUG_ASSERT(elem);
 

@@ -3136,4 +3136,90 @@ END;
 $$
 c1
 10
+#
+# MDEV-44653 Assigning to a member of a scalar associative array element
+# crashes mariadbd in Oracle mode
+#
+SET sql_mode=ORACLE;
+DECLARE
+TYPE assoc_t IS TABLE OF INT INDEX BY INT;
+a assoc_t;
+BEGIN
+a(1):= 5;
+a(1).x:= 7;
+END;
+$$
+ERROR 42S22: Unknown column 'x' in 'a'
+CREATE PROCEDURE p1 AS
+TYPE assoc_t IS TABLE OF VARCHAR2(10) INDEX BY VARCHAR2(10);
+a assoc_t;
+BEGIN
+a('k'):= 'v';
+a('k').x:= 'w';
+END;
+$$
+CREATE PACKAGE pkg AS
+PROCEDURE p1;
+END;
+$$
+CREATE PACKAGE BODY pkg AS
+TYPE assoc_t IS TABLE OF INT INDEX BY INT;
+a assoc_t;
+PROCEDURE p1 AS
+BEGIN
+a(1):= 5;
+a(1).x:= 7;
+END;
+END;
+$$
+CALL p1;
+ERROR 42S22: Unknown column 'x' in 'a'
+CALL pkg.p1;
+ERROR 42S22: Unknown column 'x' in 'a'
+DROP PROCEDURE p1;
+DROP PACKAGE pkg;
+# A routine with such an assignment runs if the assignment is skipped
+CREATE PROCEDURE p1(do_assign INT) AS
+TYPE assoc_t IS TABLE OF INT INDEX BY INT;
+a assoc_t;
+BEGIN
+a(1):= 5;
+IF do_assign = 1 THEN
+a(1).x:= 7;
+END IF;
+SELECT a(1);
+END;
+$$
+CALL p1(0);
+a(1)
+5
+CALL p1(1);
+ERROR 42S22: Unknown column 'x' in 'a'
+DROP PROCEDURE p1;
+# An element type anchored to a scalar column
+CREATE TABLE t1 (c INT, d VARCHAR(10));
+CREATE PROCEDURE p1 AS
+TYPE assoc_t IS TABLE OF t1.c%TYPE INDEX BY INT;
+a assoc_t;
+BEGIN
+a(1):= 5;
+a(1).x:= 7;
+END;
+$$
+CALL p1;
+ERROR 42S22: Unknown column 'x' in 'a'
+DROP PROCEDURE p1;
+# Assigning a member of a TABLE OF t1%ROWTYPE element works
+DECLARE
+TYPE assoc_t IS TABLE OF t1%ROWTYPE INDEX BY INT;
+a assoc_t;
+BEGIN
+a(1):= ROW(1, 'x');
+a(1).d:= 'y';
+SELECT a(1).c, a(1).d;
+END;
+$$
+a(1).c	a(1).d
+1	y
+DROP TABLE t1;
 # End of 12.3 tests
