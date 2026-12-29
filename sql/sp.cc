@@ -32,6 +32,7 @@
 #include "sp_cache.h"
 #include "transaction.h"
 #include "lock.h"                               // lock_object_name
+#include "debug_sync.h"
 
 #include <my_user.h>
 #include "mysql/psi/mysql_sp.h"
@@ -567,6 +568,9 @@ static TABLE *open_proc_table_for_update(THD *thd)
   @param thd    Thread context
   @param name   Name of routine
   @param table  TABLE object for open mysql.proc table.
+  @param[out] read_error  If not NULL, set to the handler error of the read,
+                          or to 0. SP_KEY_NOT_FOUND is returned for any
+                          handler error, this tells them apart.
 
   @retval
     SP_OK             Routine found
@@ -577,9 +581,10 @@ static TABLE *open_proc_table_for_update(THD *thd)
 int
 Sp_handler::db_find_routine_aux(THD *thd,
                                 const Database_qualified_name *name,
-                                TABLE *table) const
+                                TABLE *table, int *read_error) const
 {
   uchar key[MAX_KEY_LENGTH];	// db, name, optional key length type
+  int error;
   DBUG_ENTER("db_find_routine_aux");
   DBUG_PRINT("enter", ("type: %s  name: %.*s",
 		       type_str(),
@@ -592,6 +597,8 @@ Sp_handler::db_find_routine_aux(THD *thd,
     'db', 'name' and 'type' and the first key is the primary key over the
     same fields.
   */
+  if (read_error)
+    *read_error= 0;
   if (name->m_name.length > table->field[1]->field_length)
     DBUG_RETURN(SP_KEY_NOT_FOUND);
   table->field[0]->store(name->m_db, &my_charset_bin);
@@ -600,12 +607,13 @@ Sp_handler::db_find_routine_aux(THD *thd,
   key_copy(key, table->record[0], table->key_info,
            table->key_info->key_length);
 
-  if (table->file->ha_index_read_idx_map(table->record[0], 0, key,
-                                         HA_WHOLE_KEY,
-                                         HA_READ_KEY_EXACT))
-    DBUG_RETURN(SP_KEY_NOT_FOUND);
-
-  DBUG_RETURN(SP_OK);
+  error= table->file->ha_index_read_idx_map(table->record[0], 0, key,
+                                            HA_WHOLE_KEY,
+                                            HA_READ_KEY_EXACT);
+  DBUG_EXECUTE_IF("sp_find_read_aborted", error= HA_ERR_ABORTED_BY_USER;);
+  if (read_error)
+    *read_error= error;
+  DBUG_RETURN(error ? SP_KEY_NOT_FOUND : SP_OK);
 }
 
 
@@ -713,6 +721,9 @@ Sp_handler::db_find_routine(THD *thd, const Database_qualified_name *name,
   Sql_path sql_path;
   THD::used_t saved_time_zone_used= thd->used & THD::TIME_ZONE_USED;
   bool trans_commited= 0;
+  int read_error;
+  /* This must be read before mysql.proc, see sp_missing_cache_insert() */
+  const ulong version= sp_cache_version();
   sql_mode_t sql_mode;
   Stored_program_creation_ctx *creation_ctx;
   StringBuffer<MAX_FIELD_WIDTH> sql_path_str;
@@ -733,8 +744,15 @@ Sp_handler::db_find_routine(THD *thd, const Database_qualified_name *name,
     goto done;
   }
 
-  if ((ret= db_find_routine_aux(thd, name, table)) != SP_OK)
+  if ((ret= db_find_routine_aux(thd, name, table, &read_error)) != SP_OK)
+  {
+    if (type() == SP_TYPE_PACKAGE &&
+        (read_error == HA_ERR_KEY_NOT_FOUND ||
+         read_error == HA_ERR_END_OF_FILE))
+      sp_missing_cache_insert(&thd->sp_package_spec_missing_cache, name,
+                              version, stored_program_cache_size);
     goto done;
+  }
 
   if (table->s->fields < MYSQL_PROC_FIELD_COUNT)
   {
@@ -1559,6 +1577,7 @@ Sp_handler::sp_create_routine(THD *thd, const sp_head *sp) const
     table->file->extra(HA_EXTRA_FLUSH);
 
     sp_cache_invalidate();
+    DEBUG_SYNC(thd, "sp_create_routine_after_invalidate");
   }
 
 log:
@@ -3034,6 +3053,10 @@ int Sp_handler::sp_cache_routine(THD *thd, const Database_qualified_name *name,
     else
       DBUG_RETURN(SP_OK);
   }
+
+  if (type() == SP_TYPE_PACKAGE &&
+      sp_missing_cache_lookup(thd->sp_package_spec_missing_cache, name))
+    DBUG_RETURN(SP_OK);
 
   switch ((ret= db_find_and_cache_routine(thd, name, sp)))
   {

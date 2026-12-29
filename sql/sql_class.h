@@ -104,6 +104,7 @@ class Query_log_event;
 class Log_event_writer;
 class sp_rcontext;
 class sp_cache;
+class sp_missing_cache;
 class Lex_input_stream;
 class Parser_state;
 class Rows_log_event;
@@ -3101,9 +3102,12 @@ public:
   sp_cache *sp_func_cache;
   sp_cache *sp_package_spec_cache;
   sp_cache *sp_package_body_cache;
+  /* Names of packages that do not exist */
+  sp_missing_cache *sp_package_spec_missing_cache;
   Sp_caches()
    :m_sp_cache_version(0), sp_proc_cache(NULL), sp_func_cache(NULL),
-    sp_package_spec_cache(NULL), sp_package_body_cache(NULL)
+    sp_package_spec_cache(NULL), sp_package_body_cache(NULL),
+    sp_package_spec_missing_cache(NULL)
   { }
   ~Sp_caches()
   {
@@ -3112,6 +3116,7 @@ public:
     DBUG_ASSERT(sp_func_cache == NULL);
     DBUG_ASSERT(sp_package_spec_cache == NULL);
     DBUG_ASSERT(sp_package_body_cache == NULL);
+    DBUG_ASSERT(sp_package_spec_missing_cache == NULL);
   }
   void sp_caches_clear();
   /**
