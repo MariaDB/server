@@ -1,0 +1,81 @@
+#
+# MDEV-43249 Galera - RENAME TABLE of a temporary table renames the base
+# table of that name on the other nodes
+#
+# A pair of names of RENAME TABLE that refers to a temporary table of the
+# session must not be replicated: the other nodes have no such table and
+# would rename the base table of that name.
+#
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+--connection node_1
+CREATE DATABASE db1;
+CREATE DATABASE db2;
+CREATE TABLE db2.t2 (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO db2.t2 VALUES (1);
+CREATE USER u1@localhost;
+GRANT SELECT, CREATE TEMPORARY TABLES ON db1.* TO u1@localhost;
+
+--echo # Only temporary tables: nothing is replicated
+--connect con1,localhost,u1,,db1,$NODE_MYPORT_1
+CREATE TEMPORARY TABLE tmp (a INT);
+INSERT INTO tmp VALUES (10);
+RENAME TABLE tmp TO db2.t2;
+RENAME TABLE db2.t2 TO db1.t3;
+SELECT * FROM db1.t3;
+
+--connection node_2
+--echo # The base table db2.t2 is where it was
+SHOW TABLES IN db1;
+SELECT * FROM db2.t2;
+
+--connection node_1
+SHOW TABLES IN db1;
+SELECT * FROM db2.t2;
+
+--connection con1
+DROP TEMPORARY TABLE db1.t3;
+
+--connection node_1
+--echo # A statement that names a temporary and a base table
+CREATE TABLE db2.t4 (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO db2.t4 VALUES (4);
+CREATE TEMPORARY TABLE t5 (a INT);
+RENAME TABLE t5 TO t6, db2.t4 TO db2.t7;
+SHOW TABLES IN db2;
+SELECT * FROM t6;
+
+--connection node_2
+SHOW TABLES IN db2;
+SELECT * FROM db2.t7;
+
+--connection node_1
+--echo # The same with IF EXISTS
+RENAME TABLE IF EXISTS t6 TO t8, db2.t7 TO db2.t9;
+SHOW TABLES IN db2;
+SELECT * FROM t8;
+
+--connection node_2
+SHOW TABLES IN db2;
+SELECT * FROM db2.t9;
+
+--connection node_1
+--echo # A base table with the name of a temporary table is not renamed
+CREATE TABLE db2.t10 (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TEMPORARY TABLE db2.t10 (a INT);
+RENAME TABLE db2.t10 TO db2.t11;
+SHOW TABLES IN db2;
+
+--connection node_2
+SHOW TABLES IN db2;
+
+--connection node_1
+DROP TEMPORARY TABLE db2.t11;
+DROP TEMPORARY TABLE t8;
+DROP TABLE db2.t2, db2.t9, db2.t10;
+DROP DATABASE db1;
+DROP DATABASE db2;
+DROP USER u1@localhost;
+--disconnect con1
+--source include/galera_end.inc
