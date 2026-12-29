@@ -1340,7 +1340,7 @@ bool Query_log_event::write()
   }
 
 #ifdef WITH_WSREP
-  /* Keep last: older nodes skip an unknown status variable and the rest */
+  /* Keep these last: older nodes skip an unknown variable and the rest */
   if (wsrep_invoker)
   {
     *start++= Q_WSREP_INVOKER;
@@ -1352,6 +1352,11 @@ bool Query_log_event::write()
       memcpy(start, f->str, len);
       start+= len;
     }
+  }
+  if (wsrep_alter_algorithm_inited)
+  {
+    *start++= Q_WSREP_ALTER_ALGORITHM;
+    *start++= wsrep_alter_algorithm;
   }
 #endif
 
@@ -1948,6 +1953,9 @@ int Query_log_event::do_apply_event(rpl_group_info *rgi,
   Rpl_filter *rpl_filter= rli->mi->rpl_filter;
   bool current_stmt_is_commit;
   bool skip_error_check= false;
+#ifdef WITH_WSREP
+  const ulong saved_alter_algorithm= thd->variables.alter_algorithm;
+#endif
   DBUG_ENTER("Query_log_event::do_apply_event");
 
   /*
@@ -2203,6 +2211,18 @@ int Query_log_event::do_apply_event(rpl_group_info *rgi,
           { thd->strmake(wsrep_host.str, wsrep_host.length), wsrep_host.length };
         thd->wsrep_invoker_role=
           { thd->strmake(wsrep_role.str, wsrep_role.length), wsrep_role.length };
+      }
+      /*
+        Every node must refuse or run a statement that alters a table in the
+        same way as the node where it was issued.
+      */
+      if (thd->wsrep_applier && wsrep_alter_algorithm_inited)
+      {
+        if (wsrep_alter_algorithm < Alter_info::ALTER_TABLE_ALGORITHM_NONE)
+          thd->variables.alter_algorithm= wsrep_alter_algorithm;
+        else
+          WSREP_WARN("Ignoring unknown alter_algorithm value %u in a "
+                     "replicated statement", uint(wsrep_alter_algorithm));
       }
 #endif
       /*
@@ -2462,6 +2482,8 @@ end:
     thd->wsrep_invoker_enforced= false;
     thd->wsrep_invoker_user= thd->wsrep_invoker_host=
       thd->wsrep_invoker_role= none;
+    /* The same holds for alter_algorithm */
+    thd->variables.alter_algorithm= saved_alter_algorithm;
   }
 #endif
   if (unlikely(sub_id && !thd->is_slave_error))
@@ -8983,9 +9005,8 @@ Update_rows_log_event::do_exec_row(rpl_group_info *rgi)
     error= 0;
   if (!error && m_vers_from_plain && m_table->versioned(VERS_TIMESTAMP))
   {
-    store_record(m_table, record[2]);
-    error= vers_insert_history_row(m_table);
-    restore_record(m_table, record[2]);
+    // The replica does not count the history rows, hence NULL
+    error= m_table->vers_timestamp_insert_history_row(NULL);
   }
 
   if (invoke_triggers && likely(!error) &&

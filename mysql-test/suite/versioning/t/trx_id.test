@@ -665,4 +665,137 @@ select * from t where row_end > current_time();
 
 drop table t;
 
+--echo #
+--echo # MDEV-43946 UPDATE and INSERT ... ON DUPLICATE KEY UPDATE with
+--echo # unchanged values count rows as changed on versioned tables
+--echo #
+--echo # TRX_ID versioning: a row that has the same values is not changed.
+--echo # No history row is created for it.
+--echo #
+
+create table t1 (a int primary key, u int without system versioning, v int,
+  row_start bigint unsigned generated always as row start,
+  row_end bigint unsigned generated always as row end,
+  period for system_time(row_start, row_end)) engine=InnoDB
+  with system versioning;
+insert into t1 (a, u, v) values (1, 1, 1);
+
+--enable_info
+--echo # UPDATE of a WITHOUT SYSTEM VERSIONING column to the same value:
+--echo # not changed, no history row
+update t1 set u= u;
+--disable_info
+select count(*) from t1 for system_time all;
+
+--enable_info
+--echo # UPDATE of a WITHOUT SYSTEM VERSIONING column to another value:
+--echo # changed, no history row
+update t1 set u= u + 1;
+--disable_info
+select count(*) from t1 for system_time all;
+
+--echo # INSERT ... ON DUPLICATE KEY UPDATE of a WITHOUT SYSTEM VERSIONING
+--echo # column to another value: changed. A history row is written, which
+--echo # UPDATE does not do (will be fixed by MDEV-30701)
+insert into t1 (a, u, v) values (1, 5, 5) on duplicate key update u= 5;
+--disable_ps_protocol
+select row_count();
+--enable_ps_protocol
+select count(*) from t1 for system_time all;
+
+--echo # The same row and the same values: not changed, no history row
+insert into t1 (a, u, v) values (1, 5, 5) on duplicate key update u= 5;
+--disable_ps_protocol
+select row_count();
+--enable_ps_protocol
+select count(*) from t1 for system_time all;
+select a, u, v from t1 for system_time all order by a, row_start;
+drop table t1;
+
+--echo #
+--echo # A versioned column is changed twice in one transaction. InnoDB writes
+--echo # a history row for the first change only, as the row is already
+--echo # versioned by the transaction afterwards. The server counts a history
+--echo # row for every change: the second ROW_COUNT() is 3 until MDEV-44157
+--echo # (ODKU on a TRX_ID table reports a history row in ROW_COUNT() every
+--echo # time) is fixed. It should be 2.
+--echo #
+create table t1 (a int primary key, u int without system versioning, v int,
+  row_start bigint unsigned generated always as row start,
+  row_end bigint unsigned generated always as row end,
+  period for system_time(row_start, row_end)) engine=InnoDB
+  with system versioning;
+insert into t1 (a, u, v) values (1, 1, 1);
+begin;
+insert into t1 (a, u, v) values (1, 1, 2) on duplicate key update v= 2;
+--disable_ps_protocol
+select row_count();
+--enable_ps_protocol
+insert into t1 (a, u, v) values (1, 1, 3) on duplicate key update v= 3;
+--disable_ps_protocol
+select row_count();
+--enable_ps_protocol
+commit;
+select count(*) from t1 for system_time all;
+select a, u, v from t1 for system_time all order by a, v;
+drop table t1;
+
+--echo #
+--echo # Multi-table UPDATE of a TRX_ID versioned table: a WITHOUT SYSTEM
+--echo # VERSIONING column that has the same value is not changed. A versioned
+--echo # column is versioned by every transaction that updates it, also to the
+--echo # same value, as each transaction has its own ROW_START.
+--echo #
+create table t1 (a int primary key, u int without system versioning, v int,
+  row_start bigint unsigned generated always as row start,
+  row_end bigint unsigned generated always as row end,
+  period for system_time(row_start, row_end)) engine=InnoDB
+  with system versioning;
+create table t2 (a int primary key, w int) engine=InnoDB;
+insert into t1 (a, u, v) values (1, 1, 1), (2, 2, 2);
+insert into t2 values (1, 0), (2, 0);
+
+--enable_info
+--echo # WITHOUT SYSTEM VERSIONING column to the same value: not changed
+update t1, t2 set t1.u= t1.u where t1.a= t2.a;
+--echo # WITHOUT SYSTEM VERSIONING column to another value: changed, no
+--echo # history row
+update t1, t2 set t1.u= t1.u + 1 where t1.a= t2.a;
+--disable_info
+select count(*) from t1 for system_time all;
+
+--enable_info
+--echo # Versioned column to the same value: changed, a history row for each
+--echo # row
+update t1, t2 set t1.v= t1.v where t1.a= t2.a;
+--disable_info
+select count(*) from t1 for system_time all;
+
+--enable_info
+--echo # Versioned column to another value: changed, a history row for each row
+update t1, t2 set t1.v= t1.v + 10 where t1.a= t2.a;
+--disable_info
+select count(*) from t1 for system_time all;
+select a, u, v from t1 for system_time all order by a, v;
+drop table t1, t2;
+
+--echo #
+--echo # INSERT ... ON DUPLICATE KEY UPDATE of several rows in one statement:
+--echo # a duplicate that changes a versioned column, a duplicate with the same
+--echo # value and a new row. The update list has a versioned column, so both
+--echo # duplicates get a history row, and the new row is not versioned.
+--echo #
+create table t1 (a int primary key, u int without system versioning, v int,
+  row_start bigint unsigned generated always as row start,
+  row_end bigint unsigned generated always as row end,
+  period for system_time(row_start, row_end)) engine=InnoDB
+  with system versioning;
+insert into t1 (a, u, v) values (1, 1, 1), (2, 2, 2);
+insert into t1 (a, u, v) values (1, 1, 5), (2, 2, 2), (3, 3, 3)
+  on duplicate key update v= values(v);
+select count(*) from t1 for system_time all;
+select a, u, v from t1 for system_time all order by a, v;
+select a, v from t1 order by a;
+drop table t1;
+
 --echo # End of 10.11 tests
