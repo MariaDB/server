@@ -3974,15 +3974,14 @@ static int innodb_init_params()
     DBUG_RETURN(HA_ERR_INITIALIZATION);
   }
 
-	if (innodb_binlog_state_interval == 0 ||
-	    innodb_binlog_state_interval !=
-		(ulonglong)1 << (63 - my_nlz(innodb_binlog_state_interval)) ||
-	    innodb_binlog_state_interval % (ulonglong)ibb_page_size) {
-		sql_print_error("InnoDB: innodb_binlog_state_interval must be "
-                                "a power-of-two multiple of the innodb binlog "
-                                "page size=%lu KiB", ibb_page_size >> 10);
-		DBUG_RETURN(HA_ERR_INITIALIZATION);
-	}
+  if (!ut_is_2pow(innodb_binlog_state_interval) ||
+      innodb_binlog_state_interval % ulonglong{ibb_page_size})
+  {
+    sql_print_error("InnoDB: innodb_binlog_state_interval must be "
+                    "a power-of-two multiple of the innodb binlog "
+                    "page size=%lu KiB", ibb_page_size >> 10);
+    DBUG_RETURN(HA_ERR_INITIALIZATION);
+  }
 
 #ifdef _WIN32
   if (!is_filename_allowed(srv_buf_dump_filename,
