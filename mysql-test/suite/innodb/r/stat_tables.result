@@ -124,3 +124,32 @@ DROP TABLE test_1.t1;
 DROP DATABASE test_1;
 SET GLOBAL innodb_stats_persistent=@old_stats;
 SET GLOBAL innodb_flush_log_at_trx_commit=@flush_log_at_commit;
+#
+# MDEV-43856 Failed CREATE OR REPLACE loses InnoDB statistics
+#
+SET @old_stats=@@global.innodb_stats_persistent;
+SET GLOBAL innodb_stats_persistent=1;
+CREATE TABLE t (a INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1),(2);
+ANALYZE TABLE t;
+Table	Op	Msg_type	Msg_text
+test.t	analyze	status	Engine-independent statistics collected
+test.t	analyze	status	OK
+SELECT * FROM mysql.innodb_table_stats WHERE table_name='t';
+database_name	table_name	last_update	n_rows	clustered_index_size	sum_of_other_index_sizes
+test	t	#	2	1	0
+CREATE OR REPLACE TABLE t (b INT PRIMARY KEY) ENGINE=InnoDB
+SELECT 1 b UNION ALL SELECT 1;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+SELECT * FROM mysql.innodb_table_stats WHERE table_name='t';
+database_name	table_name	last_update	n_rows	clustered_index_size	sum_of_other_index_sizes
+test	t	#	2	1	0
+CREATE OR REPLACE TABLE t (c INT) ENGINE=InnoDB;
+SELECT * FROM mysql.innodb_table_stats WHERE table_name='t';
+database_name	table_name	last_update	n_rows	clustered_index_size	sum_of_other_index_sizes
+test	t	#	0	1	0
+SELECT table_name FROM mysql.innodb_table_stats WHERE table_name LIKE '#sql%';
+table_name
+DROP TABLE t;
+SET GLOBAL innodb_stats_persistent=@old_stats;
+# End of 13.2 tests

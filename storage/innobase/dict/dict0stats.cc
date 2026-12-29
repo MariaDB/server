@@ -3724,8 +3724,10 @@ dberr_t dict_stats_rename_table(const char *old_name, const char *new_name,
   dict_fs2utf8(new_name, new_db, sizeof new_db, new_table, sizeof new_table);
 
   /* Delete the stats only if renaming the table from old table to
-  intermediate table during COPY algorithm */
-  if (dict_table_t::is_temporary_name(new_name))
+  intermediate table during COPY algorithm. CREATE OR REPLACE backup
+  names are excluded, because the old table is renamed back on failure */
+  if (dict_table_t::is_temporary_name(new_name) &&
+      !table_name_t::is_create_or_replace(new_name))
   {
     if (dberr_t e= dict_stats_delete_from_table_stats(old_db, old_table, trx))
       return e;
