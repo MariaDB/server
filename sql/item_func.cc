@@ -3315,6 +3315,228 @@ void Item_func_locate::print(String *str, enum_query_type query_type)
 }
 
 
+/**
+  Move to the next match of the substring.
+
+  The search starts at the given place, which can itself be the match.
+
+  @param str             the string to search in
+  @param sub             the substring to search for
+  @param[in,out] offset  byte offset in str: where to start the search,
+                         on success the start of the match
+  @param[in,out] pos     the same place, counted in characters from 0
+
+  @retval true   found, offset and pos are updated
+  @retval false  no more matches, offset and pos are unchanged
+*/
+
+bool Item_func_instr::find_match(const String *str, const String *sub,
+                                 uint32 *offset, ulonglong *pos) const
+{
+  my_match_t match;
+  if (!cmp_collation.collation->instr(str->ptr() + *offset,
+                                      str->length() - *offset,
+                                      sub->ptr(), sub->length(),
+                                      &match, 1))
+    return false;
+  /* match describes the text before the found substring */
+  *offset+= match.end;
+  *pos+= match.mb_len;
+  return true;
+}
+
+
+/**
+  Move one character to the right.
+
+  Used to continue the search after a match, so that overlapping matches
+  are found too.
+
+  @param str             the string to search in
+  @param[in,out] offset  byte offset in str
+  @param[in,out] pos     the same place, counted in characters from 0
+
+  @retval true   moved
+  @retval false  already at the end of the string
+*/
+
+bool Item_func_instr::skip_char(const String *str, uint32 *offset,
+                                ulonglong *pos) const
+{
+  if (*offset >= str->length())
+    return false;
+  *offset+= (uint32) cmp_collation.collation->charpos(str->ptr() + *offset,
+                                                      str->end(), 1);
+  (*pos)++;
+  return true;
+}
+
+
+/**
+  Find the n-th match, going from left to right.
+
+  @param str         the string to search in
+  @param sub         the substring to search for
+  @param start       the first character to search from, counted from 0
+  @param occurrence  which match to return, counted from 1
+
+  @retval 0   there is no such match
+  @retval >0  position of the match in characters, counted from 1
+*/
+
+ulonglong Item_func_instr::find_forward(const String *str, const String *sub,
+                                        ulonglong start,
+                                        ulonglong occurrence) const
+{
+  /* Every character has at least one byte */
+  if (start > str->length())
+    return 0;
+  size_t start_offset= cmp_collation.collation->charpos(str->ptr(), str->end(),
+                                                        (size_t) start);
+  if (start_offset > str->length())
+    return 0;
+
+  uint32 offset= (uint32) start_offset;
+  ulonglong pos= start;
+  do
+  {
+    if (!find_match(str, sub, &offset, &pos))
+      return 0;
+    if (!--occurrence)
+      return pos + 1;
+  } while (skip_char(str, &offset, &pos));
+  return 0;
+}
+
+
+/**
+  Find the n-th match, going from right to left.
+
+  The collation can only search from left to right. So go through the
+  matches from the left and remember the positions of the last
+  "occurrence" ones. When there are no more matches, the oldest remembered
+  position is the result.
+
+  distance is counted from the end, but the length is only known when the
+  end is reached. So also remember the matches that are too close to the
+  end, and drop them when the length is known. There are at most
+  "distance" of these.
+
+  If all of this does not fit into INSTR_WINDOW_SIZE, get the length first.
+  Then only the last "occurrence" matches are needed. If these do not fit
+  either, count the matches and find the right one in a second pass.
+
+  @param str         the string to search in
+  @param sub         the substring to search for
+  @param distance    the last character where a match can start, counted
+                     from the end of the string, 1 is the last character
+  @param occurrence  which match to return, counted from 1
+
+  @retval 0   there is no such match
+  @retval >0  position of the match in characters, counted from 1 from the
+              start of the string
+*/
+
+ulonglong Item_func_instr::find_backward(const String *str, const String *sub,
+                                         ulonglong distance,
+                                         ulonglong occurrence) const
+{
+  ulonglong window[INSTR_WINDOW_SIZE];
+  ulonglong count= 0, pos= 0;
+  uint32 offset= 0;
+
+  if (distance < INSTR_WINDOW_SIZE &&
+      occurrence <= INSTR_WINDOW_SIZE - distance)
+  {
+    while (find_match(str, sub, &offset, &pos))
+    {
+      window[count++ % INSTR_WINDOW_SIZE]= pos;
+      if (!skip_char(str, &offset, &pos))
+        break;
+    }
+    if (count < occurrence)
+      return 0;
+    /* pos characters are before offset, only the rest has to be counted */
+    ulonglong length= pos +
+      cmp_collation.collation->numchars(str->ptr() + offset, str->end());
+    while (count && window[(count - 1) % INSTR_WINDOW_SIZE] + distance > length)
+      count--;
+    if (count < occurrence)
+      return 0;
+    return window[(count - occurrence) % INSTR_WINDOW_SIZE] + 1;
+  }
+
+  ulonglong length= cmp_collation.collation->numchars(str->ptr(), str->end());
+  if (distance > length)
+    return 0;
+  ulonglong last_start= length - distance;
+  /* At most one match can start at each character */
+  if (occurrence > last_start + 1)
+    return 0;
+
+  bool use_window= occurrence <= INSTR_WINDOW_SIZE;
+  while (find_match(str, sub, &offset, &pos) && pos <= last_start)
+  {
+    /* The new position overwrites the oldest one */
+    if (use_window)
+      window[count % occurrence]= pos;
+    count++;
+    if (!skip_char(str, &offset, &pos))
+      break;
+  }
+  if (count < occurrence)
+    return 0;
+  if (use_window)
+    return window[count % occurrence] + 1;
+  return find_forward(str, sub, 0, count - occurrence + 1);
+}
+
+
+/**
+  INSTR(string, substring, position [, occurrence])
+
+  A positive position starts the search at that character and searches
+  forward. A negative position starts at that character counted from the
+  end and searches backward. Position 0 and an occurrence below 1 are
+  errors.
+
+  Characters are counted in the collation used for the comparison. So if
+  one of the strings is binary, all positions are in bytes, the same as
+  with two arguments.
+
+  @retval 0   not found, or null_value is set: an argument is NULL or
+              there was an error
+  @retval >0  position of the match in characters, counted from 1 from the
+              start of the string
+*/
+
+longlong Item_func_instr::val_int()
+{
+  DBUG_ASSERT(fixed());
+  String *str= args[0]->val_str(&value1);
+  String *sub= args[1]->val_str(&value2);
+  const Longlong_hybrid_null position= args[2]->to_longlong_hybrid_null();
+  const Longlong_hybrid_null occurrence= arg_count == 4 ?
+    args[3]->to_longlong_hybrid_null() :
+    Longlong_hybrid_null(Longlong_null(1), false);
+
+  if ((null_value= !str || !sub || position.is_null() ||
+                   occurrence.is_null()))
+    return 0;
+
+  if (position == 0 || occurrence == 0 || occurrence.neg())
+  {
+    my_error(ER_WRONG_PARAMETERS_TO_NATIVE_FCT, MYF(0), func_name());
+    null_value= 1;
+    return 0;
+  }
+
+  if (position.neg())
+    return find_backward(str, sub, position.abs(), occurrence.abs());
+  return find_forward(str, sub, position.abs() - 1, occurrence.abs());
+}
+
+
 longlong Item_func_field::val_int()
 {
   DBUG_ASSERT(fixed());

@@ -2833,6 +2833,51 @@ protected:
 };
 
 
+/*
+  INSTR(string, substring, position [, occurrence]).
+  The two argument form is built as Item_func_locate.
+*/
+class Item_func_instr :public Item_long_func
+{
+  bool check_arguments() const override
+  {
+    return check_argument_types_can_return_str(0, 2) ||
+           check_argument_types_can_return_int(2, arg_count);
+  }
+  String value1,value2;
+  DTCollation cmp_collation;
+  /* How many matches a backward search can remember */
+  static constexpr uint INSTR_WINDOW_SIZE= 64;
+  bool find_match(const String *str, const String *sub,
+                  uint32 *offset, ulonglong *pos) const;
+  bool skip_char(const String *str, uint32 *offset, ulonglong *pos) const;
+  ulonglong find_forward(const String *str, const String *sub,
+                         ulonglong start, ulonglong occurrence) const;
+  ulonglong find_backward(const String *str, const String *sub,
+                          ulonglong distance, ulonglong occurrence) const;
+public:
+  Item_func_instr(THD *thd, List<Item> &list)
+   :Item_long_func(thd, list) {}
+  LEX_CSTRING func_name_cstring() const override
+  {
+    static LEX_CSTRING name= {STRING_WITH_LEN("instr") };
+    return name;
+  }
+  longlong val_int() override;
+  bool fix_length_and_dec(THD *thd) override
+  {
+    max_length= MY_INT32_NUM_DECIMAL_DIGITS;
+    /* A wrong position or occurrence gives an error and NULL */
+    set_maybe_null();
+    return agg_arg_charsets_for_comparison(cmp_collation, args, 2);
+  }
+
+protected:
+  Item *shallow_copy(THD *thd) const override
+  { return get_item_copy<Item_func_instr>(thd, this); }
+};
+
+
 class Item_func_field :public Item_long_func
 {
   String value,tmp;

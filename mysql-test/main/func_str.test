@@ -2949,4 +2949,112 @@ drop table t1;
 --echo #
 --echo # End of 11.8 tests
 --echo #
+
+--echo #
+--echo # MDEV-12090 Make INSTR understand optional parameters for position and occurence
+--echo #
+
+--echo # Examples from the Oracle INSTR documentation
+SELECT INSTR('CORPORATE FLOOR','OR',3,2) AS forward, INSTR('CORPORATE FLOOR','OR',-3,2) AS backward;
+
+--echo # Forward search
+SELECT INSTR('banana','an',1) AS a, INSTR('banana','an',3) AS b, INSTR('banana','an',1,2) AS c,
+       INSTR('banana','an',1,3) AS d, INSTR('banana','an',6) AS e, INSTR('banana','an',7) AS f,
+       INSTR('banana','an',100) AS g, INSTR('banana','x',1) AS h;
+--echo # Overlapping matches are counted
+SELECT INSTR('banana','ana',1,2) AS a, INSTR('aaaa','aa',1,3) AS b, INSTR('aaaa','aa',1,4) AS c;
+
+--echo # Backward search from the end
+SELECT INSTR('banana','an',-1) AS a, INSTR('banana','an',-1,2) AS b, INSTR('banana','an',-1,3) AS c,
+       INSTR('banana','a',-1) AS d, INSTR('banana','a',-2) AS e, INSTR('banana','a',-2,3) AS f,
+       INSTR('banana','b',-6) AS g, INSTR('banana','b',-7) AS h, INSTR('aaaa','aa',-1,3) AS i;
+
+--echo # Positions are counted in characters
+SELECT INSTR(_utf8mb4 0xD0B0D0B0D0B1D0B1D0B0D0B0, _utf8mb4 0xD0B0D0B0, 2) AS a,
+       INSTR(_utf8mb4 0xD0B0D0B0D0B1D0B1D0B0D0B0, _utf8mb4 0xD0B0D0B0, -2) AS b,
+       INSTR(_utf8mb4 0xD0B0D0B0D0B1D0B1D0B0D0B0, _utf8mb4 0xD0B0, 1, 3) AS c;
+SELECT INSTR(CONVERT('banana' USING utf16), CONVERT('an' USING utf16), 1, 2) AS a,
+       INSTR(CONVERT('banana' USING utf16), CONVERT('an' USING utf16), -1, 2) AS b,
+       INSTR(CONVERT('banana' USING ucs2), CONVERT('ana' USING ucs2), 1, 2) AS c;
+--echo # The collation is used, as with two arguments
+SELECT INSTR('BANANA','an',1,2) AS ci, INSTR('BANANA',BINARY 'an',1,2) AS cs;
+
+--echo # With a binary argument positions are in bytes, as with two arguments
+SELECT INSTR(_utf8mb4 0xD0B0D0B1D0B0D0B1, BINARY _utf8mb4 0xD0B1) AS two,
+       INSTR(_utf8mb4 0xD0B0D0B1D0B0D0B1, BINARY _utf8mb4 0xD0B1, 1) AS a,
+       INSTR(_utf8mb4 0xD0B0D0B1D0B0D0B1, BINARY _utf8mb4 0xD0B1, 1, 2) AS b,
+       INSTR(_utf8mb4 0xD0B0D0B1D0B0D0B1, BINARY _utf8mb4 0xD0B1, 4) AS c,
+       INSTR(_utf8mb4 0xD0B0D0B1D0B0D0B1, BINARY _utf8mb4 0xD0B1, -1) AS d,
+       INSTR(_utf8mb4 0xD0B0D0B1D0B0D0B1, BINARY _utf8mb4 0xD0B1, -1, 2) AS e;
+
+--echo # NULL in any argument gives NULL
+SELECT INSTR(NULL,'a',1) AS a, INSTR('a',NULL,1) AS b, INSTR('a','a',NULL) AS c, INSTR('a','a',1,NULL) AS d;
+
+--echo # Values above LONGLONG_MAX are not reached
+SELECT INSTR('banana','an',CAST(18446744073709551615 AS UNSIGNED)) AS a,
+       INSTR('banana','an',1,CAST(18446744073709551615 AS UNSIGNED)) AS b,
+       INSTR('banana','an',-9223372036854775807-1) AS c;
+
+--echo # Backward search with more matches than the window of 64 holds
+SELECT INSTR(REPEAT('a',200),'a',-1,1) AS a, INSTR(REPEAT('a',200),'a',-1,63) AS b,
+       INSTR(REPEAT('a',200),'a',-1,64) AS c, INSTR(REPEAT('a',200),'a',-1,65) AS d,
+       INSTR(REPEAT('a',200),'a',-1,200) AS e, INSTR(REPEAT('a',200),'a',-1,201) AS f,
+       INSTR(REPEAT('a',200),'a',-101,64) AS g, INSTR(REPEAT('a',200),'a',-101,65) AS h;
+--echo # The window also holds the matches that are too close to the end
+SELECT INSTR(REPEAT('a',200),'a',-63,1) AS a, INSTR(REPEAT('a',200),'a',-64,1) AS b,
+       INSTR(REPEAT('a',200),'a',-32,32) AS c, INSTR(REPEAT('a',200),'a',-32,33) AS d,
+       INSTR('aaa','a',-3,1) AS e, INSTR('aaa','a',-3,2) AS f, INSTR('aaa','a',-4,1) AS g,
+       INSTR('abc','',-1) AS h, INSTR('abc','',-3) AS i, INSTR('abc','',-4) AS j;
+--echo # The same with two-byte characters
+SELECT INSTR(REPEAT(_utf8mb4 0xD0B0D0B1,100),_utf8mb4 0xD0B0,-1,64) AS a,
+       INSTR(REPEAT(_utf8mb4 0xD0B0D0B1,100),_utf8mb4 0xD0B0,-1,65) AS b;
+
+--echo # Position 0 and an occurrence below 1 are errors
+--error ER_WRONG_PARAMETERS_TO_NATIVE_FCT
+SELECT INSTR('banana','an',0);
+--error ER_WRONG_PARAMETERS_TO_NATIVE_FCT
+SELECT INSTR('banana','an',1,0);
+--error ER_WRONG_PARAMETERS_TO_NATIVE_FCT
+SELECT INSTR('banana','an',-1,-1);
+--error ER_WRONG_PARAMETERS_TO_NATIVE_FCT
+SELECT INSTR('banana','an',CAST(18446744073709551615 AS UNSIGNED),0);
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+SELECT INSTR('banana','an',1,1,1);
+
+--echo # Table columns, one bad row stops the statement
+CREATE TABLE t1 (s VARCHAR(20), sub VARCHAR(5), pos INT, occ INT);
+INSERT INTO t1 VALUES ('banana','an',1,2),('banana','an',-1,2),('aaaa','aa',2,1),(NULL,'a',1,1);
+SELECT s, sub, pos, occ, INSTR(s,sub,pos,occ) AS i FROM t1;
+--echo # Inside other expressions
+SELECT s, INSTR(s,sub,pos,occ)+0 AS plus, CAST(INSTR(s,sub,pos,occ) AS DOUBLE) AS dbl FROM t1 ORDER BY INSTR(s,sub,pos,occ), s;
+SELECT s, pos FROM t1 WHERE INSTR(s,sub,pos,occ) = 2 ORDER BY s, pos;
+SELECT INSTR(s,sub,pos,occ) AS i, COUNT(*) AS c FROM t1 GROUP BY i ORDER BY i;
+INSERT INTO t1 VALUES ('banana','an',0,1);
+--error ER_WRONG_PARAMETERS_TO_NATIVE_FCT
+SELECT INSTR(s,sub,pos,occ) FROM t1;
+DROP TABLE t1;
+
+--echo # With NOT NULL arguments, IS NULL must not hide the error
+CREATE TABLE t1 (s VARCHAR(20) NOT NULL, pos INT NOT NULL);
+INSERT INTO t1 VALUES ('a,b,c',1),('x,y',0);
+--error ER_WRONG_PARAMETERS_TO_NATIVE_FCT
+SELECT INSTR(s,',',pos) IS NULL AS a FROM t1;
+--error ER_WRONG_PARAMETERS_TO_NATIVE_FCT
+SELECT s FROM t1 WHERE INSTR(s,',',pos) IS NULL;
+SELECT INSTR(s,',',pos) IS NULL AS a FROM t1 WHERE pos > 0;
+DROP TABLE t1;
+
+--echo # View and prepared statement
+CREATE VIEW v1 AS SELECT INSTR('banana','an') AS a, INSTR('banana','an',-1) AS b, INSTR('banana','an',1,2) AS c;
+SHOW CREATE VIEW v1;
+SELECT * FROM v1;
+DROP VIEW v1;
+PREPARE stmt FROM 'SELECT INSTR(?,?,?,?)';
+EXECUTE stmt USING 'banana','an',-1,2;
+EXECUTE stmt USING 'banana','an',3,1;
+DEALLOCATE PREPARE stmt;
+
+--echo #
+--echo # End of 13.3 tests
+--echo #
 --source include/test_db_charset_restore.inc
