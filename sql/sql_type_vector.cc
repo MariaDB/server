@@ -17,9 +17,51 @@
 #include "sql_type_vector.h"
 #include "sql_class.h"
 #include "sql_lex.h"
+#include "create_options.h"
 
 Named_type_handler<Type_handler_vector> type_handler_vector("vector");
 Type_collection_vector type_collection_vector;
+
+static const Lex_cstring embedding_model(STRING_WITH_LEN("EMBEDDING_MODEL"));
+static const Lex_cstring embedding_version(STRING_WITH_LEN("EMBEDDING_VERSION"));
+
+bool Type_handler_vector::is_embedding_option(const Lex_ident_ci &name)
+{
+  return name.streq(embedding_model) || name.streq(embedding_version);
+}
+
+/*
+  Use the existing column option list for persistence. Consume only the
+  vector attributes here, leaving engine-specific options to the handler.
+*/
+bool Type_handler_vector::check_embedding_options(engine_option_value *options)
+{
+  bool model= false, version= false;
+  for (auto *opt= options; opt; opt= opt->next)
+  {
+    if (!is_embedding_option(opt->name))
+      continue;
+    opt->parsed= true;
+    if (!opt->value.str) // DEFAULT or an overridden option
+      continue;
+    if (!opt->value.length || opt->value.length > 255 ||
+        memchr(opt->value.str, 0, opt->value.length))
+    {
+      my_error(ER_BAD_OPTION_VALUE, MYF(0), opt->value.str, opt->name.str);
+      return true;
+    }
+    if (opt->name.streq(embedding_model))
+      model= true;
+    else
+      version= true;
+  }
+  if (version && !model)
+  {
+    my_error(ER_WRONG_USAGE, MYF(0), "EMBEDDING_VERSION", "missing EMBEDDING_MODEL");
+    return true;
+  }
+  return false;
+}
 
 const Type_collection *Type_handler_vector::type_collection() const
 {
