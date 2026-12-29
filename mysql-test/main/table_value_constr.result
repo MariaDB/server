@@ -3279,3 +3279,78 @@ drop table t1,t2;
 #
 # End of 10.4 tests
 #
+# MDEV-43084 ASAN heap-buffer-overflow in ha_heap::find_unique_row/select_unit::send_data
+create table t1 (a int);
+insert into t1 values (1),(2),(2);
+create table t2 (b int);
+insert into t2 values (2),(3);
+select b from t2 where b in (select a from t1 except all values (2));
+b
+2
+explain extended select b from t2 where b in (select a from t1 except all values (2));
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	PRIMARY	t2	ALL	NULL	NULL	NULL	NULL	2	100.00	Using where
+2	DEPENDENT SUBQUERY	t1	ALL	NULL	NULL	NULL	NULL	3	100.00	Using where
+4	EXCEPT	<derived3>	ref	key0	key0	4	func	2	100.00	
+3	DERIVED	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+NULL	EXCEPT RESULT	<except2,4>	ALL	NULL	NULL	NULL	NULL	NULL	NULL	
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t2`.`b` AS `b` from `test`.`t2` where <expr_cache><`test`.`t2`.`b`>(<in_optimizer>(`test`.`t2`.`b`,<exists>(/* select#2 */ select `test`.`t1`.`a` from `test`.`t1` where <cache>(`test`.`t2`.`b`) = `test`.`t1`.`a` except all /* select#4 */ select `tvc_0`.`2` from (values (2)) `tvc_0` where <cache>(`test`.`t2`.`b`) = `tvc_0`.`2`)))
+prepare stmt from "select b from t2 where b in (select a from t1 except all values (2))";
+execute stmt;
+b
+2
+execute stmt;
+b
+2
+deallocate prepare stmt;
+select (select 2 union all select 2 except all values (2)) as x;
+x
+2
+select (select 2 union all values (2) except all select 2) as x;
+x
+2
+select b from t2 where b in (select 3 union all values (2),(2) except all select 2);
+b
+2
+3
+select b from t2
+where b in (select a from t1 intersect all values (2),(2) except all values (2));
+b
+2
+select b from t2 where b in (values (2),(2) except all values (2));
+b
+2
+select exists (select a from t1 except all values (1),(2)) as e;
+e
+1
+set sql_mode=oracle;
+select b from t2
+where b in (select a from t1 union all select 3 except all values (2),(2));
+b
+3
+select b from t2 where b in (select a from t1 except all values (2));
+b
+2
+prepare stmt from 'select b from t2 where b in (select a from t1 except all values (2))';
+execute stmt;
+b
+2
+execute stmt;
+b
+2
+deallocate prepare stmt;
+select b from t2
+where b in (select a from t1 intersect all values (2),(2) except all values (2));
+b
+2
+select b from t2 where b in (values (2),(2) except all values (2));
+b
+2
+set sql_mode=default;
+delete from t2 where b not in (select a from t1 except all values (2));
+select b from t2;
+b
+2
+drop table t1,t2;
+# End of 10.11 tests

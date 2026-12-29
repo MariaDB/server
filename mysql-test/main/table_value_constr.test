@@ -1824,3 +1824,45 @@ drop table t1,t2;
 --echo #
 --echo # End of 10.4 tests
 --echo #
+
+--echo # MDEV-43084 ASAN heap-buffer-overflow in ha_heap::find_unique_row/select_unit::send_data
+
+create table t1 (a int);
+insert into t1 values (1),(2),(2);
+create table t2 (b int);
+insert into t2 values (2),(3);
+
+let $q= select b from t2 where b in (select a from t1 except all values (2));
+eval $q;
+eval explain extended $q;
+eval prepare stmt from "$q";
+execute stmt;
+execute stmt;
+deallocate prepare stmt;
+
+select (select 2 union all select 2 except all values (2)) as x;
+select (select 2 union all values (2) except all select 2) as x;
+select b from t2 where b in (select 3 union all values (2),(2) except all select 2);
+select b from t2
+  where b in (select a from t1 intersect all values (2),(2) except all values (2));
+select b from t2 where b in (values (2),(2) except all values (2));
+select exists (select a from t1 except all values (1),(2)) as e;
+set sql_mode=oracle;
+select b from t2
+  where b in (select a from t1 union all select 3 except all values (2),(2));
+eval $q;
+eval prepare stmt from '$q';
+execute stmt;
+execute stmt;
+deallocate prepare stmt;
+select b from t2
+  where b in (select a from t1 intersect all values (2),(2) except all values (2));
+select b from t2 where b in (values (2),(2) except all values (2));
+set sql_mode=default;
+
+delete from t2 where b not in (select a from t1 except all values (2));
+select b from t2;
+
+drop table t1,t2;
+
+--echo # End of 10.11 tests
