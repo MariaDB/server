@@ -1,0 +1,118 @@
+--echo #
+--echo # MDEV-12981 lead and lag don't support defaults
+--echo #
+
+CREATE TABLE t1 (id INT PRIMARY KEY, p INT, a INT, s VARCHAR(5));
+INSERT INTO t1 VALUES (1,1,10,'x'),(2,1,NULL,'y'),(3,1,30,NULL),(4,2,40,'z'),(5,2,50,'w');
+
+--echo # The default is used if there is no such row, not if its value is NULL
+SELECT id, LAG(a,1,0) OVER (ORDER BY id) AS lg, LEAD(a,1,-1) OVER (ORDER BY id) AS ld,
+       LAG(a,1,NULL) OVER (ORDER BY id) AS n, LAG(a,0,99) OVER (ORDER BY id) AS o0,
+       LAG(a,1) OVER (ORDER BY id) AS two FROM t1 ORDER BY id;
+
+--echo # The default comes from the current row, also in the next partitions
+SELECT id, p, LAG(a,1,id*100) OVER (PARTITION BY p ORDER BY id) AS lg,
+       LEAD(a,1,id*100) OVER (PARTITION BY p ORDER BY id) AS ld,
+       LAG(a,2,id*100) OVER (PARTITION BY p ORDER BY id) AS lg2,
+       LAG(a,7,id*100) OVER (ORDER BY id DESC) AS lg7 FROM t1 ORDER BY id;
+
+--echo # Next to other window functions
+SELECT id, LAG(a,1,id) OVER (ORDER BY id DESC) AS lg,
+       LEAD(a,1,-id) OVER (PARTITION BY p ORDER BY id) AS ld,
+       FIRST_VALUE(a) OVER (ORDER BY id) AS f, NTH_VALUE(a,4) OVER (ORDER BY id) AS nth,
+       SUM(a) OVER (PARTITION BY p ORDER BY id) AS s FROM t1 ORDER BY id;
+
+SET NAMES utf8mb4;
+--echo # The type is a common type of the value and the default
+CREATE TABLE t2 (id INT, i INT, u INT UNSIGNED, d DATE, dt DATETIME, t TIME, f DOUBLE,
+                 e ENUM('a','b'), vc VARCHAR(5) CHARACTER SET latin1);
+INSERT INTO t2 VALUES (1,1,4000000000,'2020-01-02','2020-01-02 03:04:05','10:11:12',1.5,'a',_latin1 0xE9),
+                      (2,2,2,'2021-01-02','2021-01-02 03:04:05','11:11:12',2.5,'b','abc');
+CREATE TABLE t3 AS SELECT id,
+       LAG(i,1,0) OVER w AS i_i, LAG(i,1,1.5) OVER w AS i_dec, LAG(i,1,'none') OVER w AS i_str,
+       LAG(u,1,-1) OVER w AS u_neg, LAG(vc,1,'longer default') OVER w AS s_long,
+       LAG(d,1,dt) OVER w AS d_dt, LAG(d,1,NULL) OVER w AS d_null, LAG(NULL,1,d) OVER w AS null_d,
+       LAG(f,1,0) OVER w AS f_i, LAG(t,1,t) OVER w AS t_t FROM t2 WINDOW w AS (ORDER BY id);
+SHOW CREATE TABLE t3;
+query_vertical SELECT * FROM t3 ORDER BY id;
+DROP TABLE t3;
+SELECT id, LAG(e,1,'none') OVER (ORDER BY id) AS e1, LAG(e,1,NULL) OVER (ORDER BY id) AS e2 FROM t2 ORDER BY id;
+
+--echo # Two character sets, in a prepared statement and a procedure executed twice
+PREPARE s FROM "SELECT id, HEX(LAG(vc,1,_utf8mb4 0xC3A9) OVER (ORDER BY id)) AS h FROM t2 ORDER BY id";
+EXECUTE s;
+EXECUTE s;
+DEALLOCATE PREPARE s;
+CREATE PROCEDURE p1() SELECT id, HEX(LAG(vc,1,_utf8mb4 0xC3A9) OVER (ORDER BY id)) AS h FROM t2 ORDER BY id;
+CALL p1();
+CALL p1();
+DROP PROCEDURE p1;
+SET NAMES DEFAULT;
+PREPARE s FROM 'SELECT id, LAG(i,1,?) OVER (ORDER BY id) AS l FROM t2 ORDER BY id';
+EXECUTE s USING 5;
+EXECUTE s USING 'abc';
+EXECUTE s USING 1.25;
+EXECUTE s USING NULL;
+DEALLOCATE PREPARE s;
+
+--echo # The value is converted to the character set of the default
+CREATE TABLE t4 (id INT, l VARCHAR(5) CHARACTER SET latin1, u VARCHAR(5) CHARACTER SET utf8mb4, i INT, uu UUID);
+INSERT INTO t4 VALUES (1,_latin1 0xE9,_utf8mb4 0xE4BDA0,1,'00000000-0000-0000-0000-000000000001'),
+                      (2,_latin1 0xFC,_utf8mb4 0xC39F,2,'00000000-0000-0000-0000-000000000002');
+let $q= SELECT id, HEX(LAG(l,1,u) OVER (ORDER BY id)) AS a, HEX(LEAD(u,1,l) OVER (ORDER BY id)) AS b FROM t4 ORDER BY id;
+eval $q;
+eval PREPARE s FROM "$q";
+EXECUTE s;
+EXECUTE s;
+DEALLOCATE PREPARE s;
+eval CREATE PROCEDURE p1() $q;
+CALL p1();
+CALL p1();
+DROP PROCEDURE p1;
+SET character_set_connection=utf16;
+# The view protocol uses another connection, which does not have this setting
+--disable_view_protocol
+SELECT id, HEX(LAG(i,1,'none') OVER (ORDER BY id)) AS a FROM t4 ORDER BY id;
+--enable_view_protocol
+SET NAMES DEFAULT;
+SELECT id, LAG(uu,1,'00000000-0000-0000-0000-0000000000ff') OVER (ORDER BY id) AS a FROM t4 ORDER BY id;
+
+--echo # The default is evaluated for every row, also if it is not used
+--error ER_SUBQUERY_NO_1_ROW
+SELECT id, LAG(i,1,(SELECT 5 FROM t4 AS x WHERE t4.id=2)) OVER (ORDER BY id) AS a FROM t4;
+DROP TABLE t4;
+
+--echo # Aggregates, a subquery, large offsets
+SELECT p, LAG(SUM(a),1,COUNT(*)) OVER (ORDER BY p) AS l FROM t1 GROUP BY p ORDER BY p;
+SELECT id, LAG(a,1,(SELECT MAX(i) FROM t2)) OVER (ORDER BY id) AS l FROM t1 ORDER BY id;
+SELECT id, LAG(a,1,(SELECT MAX(i)+t1.id FROM t2)) OVER (ORDER BY id) AS l FROM t1 ORDER BY id;
+SELECT id, LEAD(a,9223372036854775807,-5) OVER (ORDER BY id) AS l FROM t1 ORDER BY id;
+SELECT id, LAG(a,1,0) OVER (ORDER BY id)+1 AS l FROM t1 ORDER BY LAG(a,1,0) OVER (ORDER BY id), id;
+
+--echo # A view, as MySQL writes it in a dump
+CREATE VIEW v1 AS select `t1`.`id` AS `id`,lag(`t1`.`a`,1,0) OVER (ORDER BY `t1`.`id` )  AS `l1`,lead(`t1`.`a`,1,`t1`.`id`) OVER (ORDER BY `t1`.`id` )  AS `l2` from `t1`;
+SELECT * FROM v1 ORDER BY id;
+SELECT view_definition FROM information_schema.views WHERE table_schema='test' AND table_name='v1';
+DROP VIEW v1;
+
+--echo # The default is a parameter of a stored function
+CREATE FUNCTION f1(d INT) RETURNS INT
+  RETURN (SELECT SUM(x) FROM (SELECT LAG(id,1,d) OVER (ORDER BY id) AS x FROM t1) AS q);
+SELECT f1(1), f1(100), f1(NULL);
+DROP FUNCTION f1;
+
+--echo # Errors
+--error ER_PARSE_ERROR
+SELECT LAG(a,1,2,3) OVER (ORDER BY id) FROM t1;
+--error ER_OPERAND_COLUMNS
+SELECT LAG(a,1,(1,2)) OVER (ORDER BY id) FROM t1;
+--error ER_ILLEGAL_PARAMETER_DATA_TYPES2_FOR_OPERATION
+SELECT LAG(a,1,POINT(1,2)) OVER (ORDER BY id) FROM t1;
+--error ER_CANT_AGGREGATE_2COLLATIONS
+SELECT id, LAG(vc,1,_utf8mb4 0xE4BDA0) OVER (ORDER BY id) FROM t2;
+
+DROP TABLE t1, t2;
+
+--echo #
+--echo # End of 13.3 tests
+--echo #

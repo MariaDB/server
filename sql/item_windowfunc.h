@@ -320,10 +320,15 @@ class Item_sum_hybrid_simple : public Item_sum_hybrid
    value(NULL)
   { }
 
+  Item_sum_hybrid_simple(THD *thd, List<Item> &list):
+   Item_sum_hybrid(thd, list),
+   value(NULL)
+  { }
+
   bool add() override;
   bool fix_fields(THD *, Item **) override;
   bool fix_length_and_dec(THD *thd) override;
-  void setup_hybrid(THD *thd, Item *item);
+  virtual bool setup_hybrid(THD *thd, Item *item);
   double val_real() override;
   longlong val_int() override;
   my_decimal *val_decimal(my_decimal *) override;
@@ -342,7 +347,7 @@ class Item_sum_hybrid_simple : public Item_sum_hybrid
     null_value= 1;
   }
 
- private:
+ protected:
   Item_cache *value;
 };
 
@@ -425,11 +430,48 @@ protected:
 };
 
 
-class Item_sum_lead : public Item_sum_hybrid_simple
+/**
+  Common part of LEAD() and LAG()
+
+  The arguments are the expression, the offset, and optionally the default,
+  which is the result if there is no row at the offset. If the row exists and
+  its value is NULL, the result is NULL and not the default.
+*/
+class Item_sum_lead_lag : public Item_sum_hybrid_simple
+{
+  Item_cache *row_value;      // The expression, from the row at the offset
+  Item_cache *default_value;  // The default, from the current row
+
+  Item_cache *create_cache(THD *thd, Item *item);
+
+ public:
+  Item_sum_lead_lag(THD *thd, Item *arg_expr, Item *offset_expr) :
+    Item_sum_hybrid_simple(thd, arg_expr, offset_expr),
+    row_value(NULL), default_value(NULL)
+  {}
+
+  Item_sum_lead_lag(THD *thd, List<Item> &list) :
+    Item_sum_hybrid_simple(thd, list),
+    row_value(NULL), default_value(NULL)
+  {}
+
+  bool has_default() const { return arg_count > 2; }
+  bool fix_length_and_dec(THD *thd) override;
+  bool setup_hybrid(THD *thd, Item *item) override;
+  bool add() override;
+  void save_default();
+  void set_to_default();
+};
+
+
+class Item_sum_lead : public Item_sum_lead_lag
 {
  public:
   Item_sum_lead(THD *thd, Item *arg_expr, Item* offset_expr) :
-    Item_sum_hybrid_simple(thd, arg_expr, offset_expr) {}
+    Item_sum_lead_lag(thd, arg_expr, offset_expr) {}
+
+  Item_sum_lead(THD *thd, List<Item> &list) :
+    Item_sum_lead_lag(thd, list) {}
 
   enum Sumfunctype sum_func() const override
   {
@@ -448,11 +490,14 @@ protected:
 };
 
 
-class Item_sum_lag : public Item_sum_hybrid_simple
+class Item_sum_lag : public Item_sum_lead_lag
 {
  public:
   Item_sum_lag(THD *thd, Item *arg_expr, Item* offset_expr) :
-    Item_sum_hybrid_simple(thd, arg_expr, offset_expr) {}
+    Item_sum_lead_lag(thd, arg_expr, offset_expr) {}
+
+  Item_sum_lag(THD *thd, List<Item> &list) :
+    Item_sum_lead_lag(thd, list) {}
 
   enum Sumfunctype sum_func() const override
   {

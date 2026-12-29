@@ -360,7 +360,8 @@ bool Item_sum_hybrid_simple::fix_fields(THD *thd, Item **ref)
   if (fix_length_and_dec(thd))
     return TRUE;
 
-  setup_hybrid(thd, args[0]);
+  if (setup_hybrid(thd, args[0]))
+    return TRUE;
   result_field=0;
 
   if (check_sum_func(thd, ref))
@@ -389,16 +390,123 @@ bool Item_sum_hybrid_simple::add()
   return false;
 }
 
-void Item_sum_hybrid_simple::setup_hybrid(THD *thd, Item *item)
+bool Item_sum_hybrid_simple::setup_hybrid(THD *thd, Item *item)
 {
   if (!(value= item->get_cache(thd)))
-    return;
+    return true;
   value->setup(thd, item);
   value->store(item);
   if (!item->const_item())
     value->set_used_tables(RAND_TABLE_BIT);
   collation.set(item->collation);
+  return false;
 }
+
+/**
+  Set the result type of LEAD() and LAG()
+
+  With a default, the type is a common type of the expression and the default,
+  like in COALESCE().
+
+  @retval false  OK
+  @retval true   Error, for example the types cannot be mixed
+*/
+bool Item_sum_lead_lag::fix_length_and_dec(THD *thd)
+{
+  if (!has_default())
+    return Item_sum_hybrid_simple::fix_length_and_dec(thd);
+
+  set_maybe_null();
+  null_value= true;
+
+  Item *items[2]= { args[0], args[2] };
+  if (aggregate_for_result(func_name_cstring(), items, 2, true))
+    return true;
+  // ENUM and SET are returned as VARCHAR, like without a default
+  set_handler(type_handler()->type_handler_for_item_field());
+
+  if (type_handler()->cmp_type() == STRING_RESULT)
+  {
+    /*
+      A character set converter must be put into "args" and not into "items",
+      because its address is remembered to restore the original argument.
+    */
+    if (agg_arg_charsets_for_string_result(collation, args, 2, 2))
+      return true;
+    items[0]= args[0];
+    items[1]= args[2];
+  }
+  if (type_handler()->Item_hybrid_func_fix_attributes(thd, func_name_cstring(),
+                                                      this, this, items, 2))
+    return true;
+  DBUG_ASSERT(items[0] == args[0] && items[1] == args[2]);
+  return false;
+}
+
+
+/**
+  Create a cache which has the type of the result, not the type of the item
+
+  @param item  The expression or the default
+  @retval      The cache, or NULL if out of memory
+*/
+Item_cache *Item_sum_lead_lag::create_cache(THD *thd, Item *item)
+{
+  Item_cache *cache= type_handler()->Item_get_cache(thd, this);
+  if (!cache)
+    return NULL;
+  cache->setup(thd, item);
+  cache->Type_std_attributes::set(this);
+  if (!item->const_item())
+    cache->set_used_tables(RAND_TABLE_BIT);
+  return cache;
+}
+
+
+bool Item_sum_lead_lag::setup_hybrid(THD *thd, Item *item)
+{
+  if (!has_default())
+  {
+    if (Item_sum_hybrid_simple::setup_hybrid(thd, item))
+      return true;
+    row_value= value;
+    return false;
+  }
+  value= row_value= create_cache(thd, args[0]);
+  default_value= create_cache(thd, args[2]);
+  return !row_value || !default_value;
+}
+
+
+bool Item_sum_lead_lag::add()
+{
+  value= row_value;
+  return Item_sum_hybrid_simple::add();
+}
+
+
+/**
+  Evaluate the default
+
+  It can use columns of the current row, so this must be called before
+  the cursor reads the row at the offset.
+*/
+void Item_sum_lead_lag::save_default()
+{
+  DBUG_ASSERT(has_default());
+  default_value->store(args[2]);
+  default_value->cache_value();
+}
+
+
+/** There is no row at the offset: return the default of the current row */
+void Item_sum_lead_lag::set_to_default()
+{
+  DBUG_ASSERT(has_default());
+  value= default_value;
+  null_value= value->null_value;
+}
+
 
 double Item_sum_hybrid_simple::val_real()
 {

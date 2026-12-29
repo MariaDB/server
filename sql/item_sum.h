@@ -1225,6 +1225,10 @@ public:
     Item_sum(thd, a, b),
     Type_handler_hybrid_field_type(&type_handler_slonglong)
   { collation.set(&my_charset_bin); }
+  Item_sum_hybrid(THD *thd, List<Item> &list):
+    Item_sum(thd, list),
+    Type_handler_hybrid_field_type(&type_handler_slonglong)
+  { collation.set(&my_charset_bin); }
   Item_sum_hybrid(THD *thd, Item_sum_hybrid *item)
     :Item_sum(thd, item),
     Type_handler_hybrid_field_type(item)
