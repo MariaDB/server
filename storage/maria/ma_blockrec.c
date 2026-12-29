@@ -4706,6 +4706,20 @@ static inline my_bool read_long_data(MARIA_HA *info, uchar *to, ulong length,
 
 
 /**
+  Set length bytes to one value: my_memset_short() for a length of up to
+  MY_MEMSET_SHORT_MAX bytes, bfill() for a longer one.
+*/
+
+static inline void fill_bytes(uchar *to, size_t length, uchar byte)
+{
+  if (length <= MY_MEMSET_SHORT_MAX)
+    my_memset_short(to, byte, length);
+  else
+    bfill(to, length, byte);
+}
+
+
+/**
   Set the data of an empty or NULL column of a row that is read, when there is
   no data to take it from: zero filled, or space filled for FIELD_SKIP_ENDSPACE
   (a CHAR or BINARY column longer than 3 bytes).
@@ -4713,8 +4727,8 @@ static inline my_bool read_long_data(MARIA_HA *info, uchar *to, ulong length,
 
 static void fill_empty_column(const MARIA_COLUMNDEF *column, uchar *record)
 {
-  bfill(record + column->offset, column->fill_length,
-        column->type == FIELD_SKIP_ENDSPACE ? ' ' : 0);
+  fill_bytes(record + column->offset, column->fill_length,
+             column->type == FIELD_SKIP_ENDSPACE ? ' ' : 0);
 }
 
 
@@ -4735,17 +4749,16 @@ static inline void fill_null_column(const uchar *null_record,
   if (null_record)
   {
     size_t length= column->fill_length;
-    if (length > MY_MEMCPY_SHORT_MAX)
+    if (column->null_fill_is_uniform)
     {
       /*
-        Too long for my_memcpy_short(). Most such columns are one byte
-        repeated, which memset() writes without reading null_record.
+        The column is one byte repeated, such as a number that is zero or a
+        CHAR that is spaces. It is written without reading null_record.
       */
-      if (column->null_fill_is_uniform)
-        memset(record + column->offset, column->null_fill_byte, length);
-      else
-        memcpy(record + column->offset, null_record + column->offset, length);
+      fill_bytes(record + column->offset, length, column->null_fill_byte);
     }
+    else if (length > MY_MEMCPY_SHORT_MAX)
+      memcpy(record + column->offset, null_record + column->offset, length);
     else
       my_memcpy_short(record + column->offset, null_record + column->offset,
                       length);
@@ -4977,7 +4990,7 @@ int _ma_read_block_record2(MARIA_HA *info, uchar *record,
       if (read_long_data(info, field_pos, length, &extent, &data,
                          &end_of_data))
         DBUG_RETURN(my_errno);
-      bfill(field_pos + length, column->length - length, ' ');
+      fill_bytes(field_pos + length, column->length - length, ' ');
       break;
     }
     case FIELD_VARCHAR:

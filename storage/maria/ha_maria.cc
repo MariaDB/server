@@ -1170,8 +1170,7 @@ table_and_maria_share_have_equal_null_column_offsets(const TABLE *table,
 
 
 /**
-  Mark the NULL columns longer than MY_MEMCPY_SHORT_MAX whose data is
-  one byte repeated.
+  Mark the NULL columns whose data is one byte repeated.
   _ma_read_block_record2() fills such a column with that byte instead of
   copying the data from MARIA_SHARE::null_record.
 
@@ -1185,12 +1184,7 @@ static void mark_null_fill_uniform(MARIA_SHARE *share, const uchar *record)
   MARIA_COLUMNDEF *end= column + share->base.fields;
   for ( ; column < end; column++)
   {
-    /*
-      A column of up to MY_MEMCPY_SHORT_MAX bytes is copied from
-      null_record by my_memcpy_short(). It does not use
-      null_fill_is_uniform.
-    */
-    if (!column->null_bit || column->fill_length <= MY_MEMCPY_SHORT_MAX)
+    if (!column->null_bit || !column->fill_length)
       continue;
     const uchar *pos= record + column->offset;
     /*

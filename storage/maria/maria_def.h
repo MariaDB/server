@@ -31,6 +31,7 @@
 #include <my_tree.h>
 #include <my_bitmap.h>
 #include <my_memcpy_short.h>
+#include <my_memset_short.h>
 #include <my_pthread.h>
 #include <thr_lock.h>
 #include <hash.h>
@@ -797,9 +798,8 @@ typedef struct st_maria_share
     - a NULLable column: _ma_read_block_record2() copies these bytes into
       the row when the column is NULL;
     - a NOT NULL column: the same bytes, and they are never used.
-    A column longer than MY_MEMCPY_SHORT_MAX whose data is one byte
-    repeated has MARIA_COLUMNDEF::null_fill_is_uniform set, and is filled
-    with that byte.
+    A column whose data is one byte repeated has
+    MARIA_COLUMNDEF::null_fill_is_uniform set, and is filled with that byte.
     NULL if the table needs none (see ha_maria::needs_null_record()) or if
     the SQL layer did not provide it (aria_chk, recovery). A NULL column is
     then filled as an empty column: with zeros, or with spaces for

@@ -112,9 +112,8 @@ typedef struct st_maria_columndef		/* column information */
   /* Intern. Set if column should be zero packed (part of empty_bits) */
   uint8 empty_bit;
   /*
-    Intern. Set if the data of a NULL value of a column longer than
-    MY_MEMCPY_SHORT_MAX (see my_memcpy_short.h) is the byte null_fill_byte
-    repeated: see MARIA_SHARE::null_record. Not stored in the file. Both
+    Intern. Set if the data of a NULL value of a column is the byte
+    null_fill_byte repeated: see MARIA_SHARE::null_record. Not stored in the file. Both
     members are valid only while MARIA_SHARE::null_record is set, and
     null_fill_byte does not matter when null_fill_is_uniform is 0.
   */
