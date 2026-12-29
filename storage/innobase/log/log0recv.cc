@@ -5739,10 +5739,10 @@ inline void log_t::set_recovered() noexcept
   else if (const size_t offset= recv_sys.offset & ~size_t(write_size - 1))
     memmove_aligned<512>(buf, buf + offset, write_size);
 
-  if (!is_mmap() &&
-      buf_size > (archive ? file_size : srv_log_file_size) - START_OFFSET)
+  const lsn_t size{archive ? file_size : srv_log_file_size};
+  if (UNIV_UNLIKELY(buf_size > size - START_OFFSET) && !is_mmap())
   {
-    const unsigned bs{unsigned(capacity())};
+    const unsigned bs{unsigned(size)};
     ut_free_dodump(flush_buf, buf_size);
     flush_buf= static_cast<byte*>(ut_malloc_dontdump(bs, PSI_INSTRUMENT_ME));
     if (flush_buf)
