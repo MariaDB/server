@@ -4422,13 +4422,13 @@ so it employs technique that can help re-construct the rows that
 transaction is suppose to see.
 It also has optimization such as pre-caching the rows, using AHI, etc.
 
-@param[out]	buf		buffer for the fetched row in MySQL format
-@param[in]	mode		search mode PAGE_CUR_L
 @param[in,out]	prebuilt	prebuilt struct for the table handler;
 				this contains the info to search_tuple,
 				index; if search tuple contains 0 field then
 				we position the cursor at start or the end of
 				index, depending on 'mode'
+@param[out]	buf		buffer for the fetched row in MySQL format
+@param[in]	mode		search mode PAGE_CUR_L
 @param[in]	match_mode	0 or ROW_SEL_EXACT or ROW_SEL_EXACT_PREFIX
 @param[in]	direction	0 or ROW_SEL_NEXT or ROW_SEL_PREV;
 				Note: if this is != 0, then prebuilt must has a
@@ -4438,11 +4438,12 @@ It also has optimization such as pre-caching the rows, using AHI, etc.
 template<typename Callback>
 dberr_t
 row_search_mvcc(
+	row_prebuilt_t*	prebuilt,
 	byte*		buf,
 	page_cur_mode_t	mode,
-	row_prebuilt_t*	prebuilt,
 	ulint		match_mode,
-	ulint		direction)
+	ulint		direction,
+	btr_ra_batch* read_ahead)
 {
 	DBUG_ENTER("row_search_mvcc");
 	DBUG_ASSERT(prebuilt->index->table == prebuilt->table);
@@ -4915,7 +4916,7 @@ wait_table_again:
 				? BTR_SEARCH_LEAF : BTR_MODIFY_LEAF;
 			err = btr_pcur_open_with_no_init(search_tuple, mode,
 							 latch_mode,
-							 pcur, mtr);
+							 pcur, mtr, read_ahead);
 		}
 
 		if (err != DB_SUCCESS) {
@@ -4964,7 +4965,7 @@ page_corrupted:
 		btr_latch_mode latch_mode = Callback::manages_mtr
 			? BTR_SEARCH_LEAF : BTR_MODIFY_LEAF;
 		err = pcur->open_leaf(mode == PAGE_CUR_G, index,
-				      latch_mode, mtr);
+				      latch_mode, mtr, read_ahead);
 
 		if (err != DB_SUCCESS) {
 			if (err == DB_DECRYPTION_FAILED) {
@@ -6258,7 +6259,7 @@ row_count_rtree_recs(
 	ulint direction = 0;
 
 loop:
-	ret = row_search_mvcc(buf, PAGE_CUR_WITHIN, prebuilt, 0, direction);
+	ret = row_search_mvcc(prebuilt, buf, PAGE_CUR_WITHIN, 0, direction);
 	direction = ROW_SEL_NEXT;
 
 	switch (ret) {
@@ -7145,10 +7146,10 @@ next_rec:
 
 /* Explicit template instantiations for row_search_mvcc */
 template dberr_t row_search_mvcc<MySQLRowCallback>(
-  byte*, page_cur_mode_t, row_prebuilt_t*, ulint, ulint);
+  row_prebuilt_t*, byte*, page_cur_mode_t, ulint, ulint, btr_ra_batch*);
 
 template dberr_t row_search_mvcc<InnoDBReadPolicy>(
-  byte*, page_cur_mode_t, row_prebuilt_t*, ulint, ulint);
+  row_prebuilt_t*, byte*, page_cur_mode_t, ulint, ulint, btr_ra_batch*);
 
 template dberr_t row_search_mvcc<InnoDBDMLPolicy>(
-  byte*, page_cur_mode_t, row_prebuilt_t*, ulint, ulint);
+  row_prebuilt_t*, byte*, page_cur_mode_t, ulint, ulint, btr_ra_batch*);
