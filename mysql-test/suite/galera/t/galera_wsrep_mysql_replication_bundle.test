@@ -1,0 +1,43 @@
+# Needs a .cnf file with the name of this test, which holds: !include ../galera_2nodes_as_slave.cnf
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--connection node_2
+SET GLOBAL wsrep_mysql_replication_bundle= 2;
+--disable_query_log
+--eval CHANGE MASTER TO MASTER_HOST='127.0.0.1', MASTER_USER='root', MASTER_PORT=$NODE_MYPORT_3, MASTER_SSL_VERIFY_SERVER_CERT=0
+--enable_query_log
+START SLAVE;
+--connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1);
+INSERT INTO t1 VALUES (2);
+INSERT INTO t1 VALUES (3);
+INSERT INTO t1 VALUES (4);
+--connection node_2
+SET SESSION wsrep_sync_wait=0;
+--let $wait_condition = SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't1'
+--source include/wait_condition.inc
+--let $wait_condition = SELECT COUNT(*) = 4 FROM test.t1;
+--source include/wait_condition.inc
+SELECT * FROM t1;
+if ($mysql_errno)
+{
+  --die Node 2, the slave of the async master, crashed on the INSERTs with wsrep_mysql_replication_bundle=2
+}
+--let $n2= query_get_value(SELECT COUNT(*) AS c FROM t1, c, 1)
+--connection node_1
+--let $n1= query_get_value(SELECT COUNT(*) AS c FROM t1, c, 1)
+if ($n1 != 4)
+{
+  --die Of the 4 rows of the async master, node 2 has $n2 and node 1 has $n1, with no error on the slave
+}
+--connection node_2
+SET GLOBAL wsrep_mysql_replication_bundle= 0;
+--connection node_3
+DROP TABLE t1;
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 0 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't1'
+--source include/wait_condition.inc
+STOP SLAVE;
+RESET SLAVE ALL;
+--source include/galera_end.inc
