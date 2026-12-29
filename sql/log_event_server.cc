@@ -1328,7 +1328,7 @@ Query_log_event::Query_log_event(THD* thd_arg, const char* query_arg,
 {
   /* status_vars_len is set just before writing the event */
 
-  time_t end_time;
+  ulonglong end_time= microsecond_interval_timer();
 
 #ifdef WITH_WSREP
   /*
@@ -1348,8 +1348,14 @@ Query_log_event::Query_log_event(THD* thd_arg, const char* query_arg,
   memset(&host, 0, sizeof(host));
   error_code= errcode;
 
-  end_time= my_time(0);
-  exec_time = (ulong) (end_time  - thd_arg->start_time);
+  // floor-div to match my_time()
+  ulonglong time_diff= (end_time - thd_arg->start_utime) / 1000000;
+  /* Clamp maximum in case of
+    * actaully an absurd duration
+    * the interval timer gave `-1` for error
+    * a clock drift rewound the timer (when monotonic clock is unavailable)
+  */
+  exec_time= static_cast<ulong>MY_MIN(time_diff, UINT32_MAX);
   /**
     @todo this means that if we have no catalog, then it is replicated
     as an existing catalog of length zero. is that safe? /sven

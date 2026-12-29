@@ -1,0 +1,85 @@
+# MDEV-43107 Query events can have negative exec_time,
+#   which pins Seconds_Behind_Master at 0
+#
+# `@@timestamp` (set manually or piped from `mariadb-binlog` replay)
+# should not affect Query events' `exec_time` and, in turn,
+# the consistency of slaves' `Seconds_Behind_Master`.
+
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/have_binlog_format_statement.inc # or Mixed
+--source include/master-slave.inc
+
+--connection slave
+SET @save_dbug= @@GLOBAL.debug_dbug;
+SET @@GLOBAL.debug_dbug=
+  '+d,pause_sql_thread_on_next_event,negate_clock_diff_with_master';
+
+--connection master
+# Should not be "Present - Past = Large `exec_time`"
+SET @@SESSION.timestamp= UNIX_TIMESTAMP() - 1000;
+  CREATE TABLE poison(a INT);
+SET @@SESSION.timestamp= DEFAULT;
+# Should not be "Present - Future = Negative `exec_time`"
+SET @@SESSION.timestamp= UNIX_TIMESTAMP() + 1000;
+  INSERT INTO poison VALUES (0);
+SET @@SESSION.timestamp= DEFAULT;
+
+
+--echo # `exec_time`s shold not put the `1000`s into calculation.
+
+--let $MYSQLD_DATADIR= `SELECT @@datadir`
+--let $binlog_file= query_get_value(SHOW MASTER STATUS, File, 1)
+--let SEARCH_FILE= $MYSQLTEST_VARDIR/tmp/rpl_timestamp_exec_time.sql
+--let SEARCH_PATTERN= \\bexec_time=\\d{3,}
+--let SEARCH_OUTPUT= matches
+
+FLUSH BINARY LOGS; # close the current file
+--echo #MYSQL_BINLOG --result-file=#SEARCH_FILE #MYSQLD_DATADIR/#binlog_file
+--exec $MYSQL_BINLOG --result-file=$SEARCH_FILE $MYSQLD_DATADIR/$binlog_file
+--source include/search_pattern_in_file.inc
+
+
+--echo # `Seconds_Behind_Master` should consistently reflect `@@timestamp`s
+--connection slave
+# Note:
+# The sync point pauses the SQL thread *before* it the master timestamp for SBM.
+SET @@SESSION.debug_sync= 'now WAIT_FOR paused_on_event'; # DDL GTID
+
+# Present - Past = Large `Seconds_Behind_Master`
+--let $assert= [SHOW SLAVE STATUS, Seconds_Behind_Master, 1] >= 1000
+SET @@SESSION.debug_sync=
+  'now SIGNAL sql_thread_continue WAIT_FOR paused_on_event'; # CREATE TABLE
+--let $assert_cond= $assert
+--let $assert_text= $assert
+--source include/assert.inc
+SET @@SESSION.debug_sync=
+  'now SIGNAL sql_thread_continue WAIT_FOR paused_on_event'; # GTID BEGIN
+--let $assert_cond= $assert
+--let $assert_text= $assert
+--source include/assert.inc
+
+# Present - Future = Negative (clamped to 0) `Seconds_Behind_Master`
+--let $assert= [SHOW SLAVE STATUS, Seconds_Behind_Master, 1] <= 0
+SET @@SESSION.debug_sync=
+  'now SIGNAL sql_thread_continue WAIT_FOR paused_on_event'; # INSERT INTO
+--let $assert_cond= $assert
+--let $assert_text= $assert
+--source include/assert.inc
+SET @@SESSION.debug_sync=
+  'now SIGNAL sql_thread_continue WAIT_FOR paused_on_event'; # COMMIT
+--let $assert_cond= $assert
+--let $assert_text= $assert
+--source include/assert.inc
+
+
+# Cleanup
+SET @@GLOBAL.debug_dbug= @save_dbug;
+SET @@SESSION.debug_sync= 'now SIGNAL sql_thread_continue';
+--connection master
+  DROP TABLE poison;
+--sync_slave_with_master
+SET @@SESSION.debug_sync= 'RESET';
+
+--source include/rpl_end.inc
