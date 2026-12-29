@@ -163,4 +163,42 @@ select * from t1 order by a;
 drop view v1, v2, v3, v4, v5;
 drop table t1, t2;
 
+create table t1 (a int);
+insert into t1 values (1),(2),(3);
+create table t2 (b int);
+insert into t2 values (1),(2);
+
+--echo # EXISTS with the literal OFFSET 0 is converted to IN
+explain select a from t1
+where exists (select 1 from t2 where t2.b = t1.a offset 0 rows);
+--sorted_result
+select a from t1
+where exists (select 1 from t2 where t2.b = t1.a offset 0 rows);
+
+--echo # EXISTS with a placeholder in OFFSET remains a dependent subquery,
+--echo # because each execution can use another value
+prepare s from
+'explain select a from t1
+where exists (select 1 from t2 where t2.b = t1.a offset ? rows)';
+execute s using 0;
+prepare s from
+'select a from t1
+where exists (select 1 from t2 where t2.b = t1.a offset ? rows)';
+--sorted_result
+execute s using 0;
+execute s using 1;
+
+--echo # The same statement with a user variable in USING
+prepare s from
+'select a from t1
+where exists (select 1 from t2 where t2.b = t1.a offset ? rows)';
+set @o= 0;
+--sorted_result
+execute s using @o;
+set @o= 1;
+execute s using @o;
+deallocate prepare s;
+
+drop table t1, t2;
+
 --echo # End of 11.4 tests

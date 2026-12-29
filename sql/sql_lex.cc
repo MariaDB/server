@@ -4228,21 +4228,16 @@ bool st_select_lex_unit::can_be_merged()
   /* find non VIEW subqueries/unions */
   st_select_lex *fs= first_select();
 
-  const bool has_offset=
-    fs->limit_params.offset_limit &&
-    (!fs->limit_params.offset_limit->basic_const_item() ||
-     fs->limit_params.offset_limit->val_uint() != 0);
-
   if (fs->next_select() ||
       (fs->uncacheable & UNCACHEABLE_RAND) ||
       (fs->options & SELECT_DISTINCT) ||
       fs->group_list.elements || fs->having ||
       fs->with_sum_func ||
       fs->table_list.elements < 1 ||
-      fs->limit_params.select_limit ||
-      has_offset ||
+      fs->limit_params.has_limit() ||
+      fs->limit_params.has_offset() ||
       /*
-        has_offset is false for the literal OFFSET 0.  With ORDER BY, that
+        has_offset() is false for the literal OFFSET 0.  With ORDER BY, that
         SELECT must still be materialized, because after a merge an aggregate
         function or a UNION branch reads the rows unsorted.  Testing
         offset_limit keeps a SELECT with ORDER BY and no OFFSET mergeable.
@@ -10609,6 +10604,26 @@ bool LEX::main_select_push(bool service)
     DBUG_RETURN(TRUE);
   DBUG_RETURN(FALSE);
 }
+
+
+bool Lex_select_limit::limit_may_be_zero() const
+{
+  return has_limit() &&
+         (!select_limit->basic_const_item() || select_limit->val_uint() == 0);
+}
+
+
+bool Lex_select_limit::has_offset() const
+{
+  if (!offset_limit)
+    return false;
+
+  /* basic_const_item() is true for a placeholder during execution. */
+  const bool is_literal= offset_limit->basic_const_item() &&
+                         !offset_limit->with_param();
+  return !is_literal || offset_limit->val_uint() != 0;
+}
+
 
 void Lex_select_lock::set_to(SELECT_LEX *sel)
 {

@@ -989,6 +989,22 @@ public:
     select_limit= NULL;       // denotes the default limit = HA_POS_ERROR
     offset_limit= NULL;       // denotes the default offset = 0
   }
+
+  /* True if the SELECT has a LIMIT clause or a FETCH clause. */
+  bool has_limit() const { return select_limit != NULL; }
+
+  /*
+    True if the LIMIT may be 0, which makes the result empty.  Always true for
+    a stored routine variable, because the next CALL can use another value.
+  */
+  bool limit_may_be_zero() const;
+
+  /*
+    True if the OFFSET may skip rows.  The literal 0 keeps all rows.  Always
+    true for a placeholder or a stored routine variable, because the next
+    execution can use another value.
+  */
+  bool has_offset() const;
 };
 
 struct st_order;

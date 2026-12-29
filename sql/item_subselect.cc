@@ -3200,12 +3200,10 @@ bool Item_exists_subselect::exists2in_processor(void *opt_arg)
     Disallow exists-to-in conversion if
     (1). three is a LIMIT which is not a basic constant
     (1a)  or is a "LIMIT 0" (see MDEV-19429)
-    (2).  there is an OFFSET clause
+    (2).  there is an OFFSET clause other than a literal "OFFSET 0"
   */
-  if ((first_select->limit_params.select_limit &&                        // (1)
-       (!first_select->limit_params.select_limit->basic_const_item() ||  // (1)
-        first_select->limit_params.select_limit->val_uint() == 0)) ||    // (1a)
-      first_select->limit_params.offset_limit)                           // (2)
+  if (first_select->limit_params.limit_may_be_zero() ||         // (1), (1a)
+      first_select->limit_params.has_offset())                  // (2)
   {
     DBUG_RETURN(FALSE);
   }
@@ -3313,6 +3311,7 @@ bool Item_exists_subselect::exists2in_processor(void *opt_arg)
   set_exists_transformed();
 
   first_select->limit_params.select_limit= NULL;
+  first_select->limit_params.offset_limit= NULL;
   first_select->limit_params.explicit_limit= FALSE;
   if (!(in_subs= new (thd->mem_root) Item_in_subselect(thd, left_exp,
                                                          first_select)))
