@@ -1924,7 +1924,8 @@ err:
   @brief
     Optimize a sequence of set operations
 
-  @param first_sl first select of the level now under processing
+  @param is_outer_distinct  true if the operation that uses the result of
+                            this unit is DISTINCT
 
   @details
     The method optimizes with the following rules:
@@ -2079,10 +2080,19 @@ void st_select_lex_unit::optimize_bag_operation(bool is_outer_distinct)
   /* recursive call this function for whole lex tree */
   for(sl= first_select(); sl; sl= sl->next_select())
   {
-    if (sl->is_unit_nest() &&
-        sl->first_inner_unit() &&
-        !sl->first_inner_unit()->bag_set_op_optimized)
-      sl->first_inner_unit()->optimize_bag_operation(sl->distinct);
+    SELECT_LEX_UNIT *inner= sl->first_inner_unit();
+    if (sl->is_unit_nest() && inner && !inner->bag_set_op_optimized)
+    {
+      /* The first select has no operator of its own: use the next one's */
+      bool outer_distinct= sl != first_select() ? sl->distinct :
+                           sl->next_select() ? sl->next_select()->distinct :
+                           is_outer_distinct;
+      /* Removing duplicates would change which rows a LIMIT keeps */
+      if (sl->limit_params.explicit_limit ||
+          inner->global_parameters()->limit_params.explicit_limit)
+        outer_distinct= false;
+      inner->optimize_bag_operation(outer_distinct);
+    }
   }
 
   /* mark as optimized */
