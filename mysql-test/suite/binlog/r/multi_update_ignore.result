@@ -1,0 +1,35 @@
+SET @saved_format=@@session.binlog_format;
+SET SESSION binlog_format=STATEMENT;
+CREATE TABLE t1 (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+CREATE TABLE t2 (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,10),(2,20);
+INSERT INTO t2 VALUES (1,30),(2,40);
+UPDATE IGNORE t1 JOIN t2 USING(id) SET t1.v=t1.v+1,t2.v=t2.v+1;
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. UPDATE IGNORE is unsafe because the order in which rows are updated determines which (if any) rows are ignored. This order cannot be predicted and may differ on master and the slave
+SHOW WARNINGS;
+Level	Code	Message
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. UPDATE IGNORE is unsafe because the order in which rows are updated determines which (if any) rows are ignored. This order cannot be predicted and may differ on master and the slave
+UPDATE t1 JOIN t2 USING(id) SET t1.v=t1.v+1,t2.v=t2.v+1;
+SHOW WARNINGS;
+Level	Code	Message
+UPDATE IGNORE t1 SET v=v+1;
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. UPDATE IGNORE is unsafe because the order in which rows are updated determines which (if any) rows are ignored. This order cannot be predicted and may differ on master and the slave
+SHOW WARNINGS;
+Level	Code	Message
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. UPDATE IGNORE is unsafe because the order in which rows are updated determines which (if any) rows are ignored. This order cannot be predicted and may differ on master and the slave
+SET SESSION binlog_format=MIXED;
+UPDATE IGNORE t1 JOIN t2 USING(id) SET t1.v=t1.v+1,t2.v=t2.v+1;
+SHOW WARNINGS;
+Level	Code	Message
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	14
+2	24
+SELECT * FROM t2 ORDER BY id;
+id	v
+1	33
+2	43
+DROP TABLE t1,t2;
+SET SESSION binlog_format=@saved_format;
