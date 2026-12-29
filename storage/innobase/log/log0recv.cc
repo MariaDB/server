@@ -5739,7 +5739,8 @@ inline void log_t::set_recovered() noexcept
   else if (const size_t offset= recv_sys.offset & ~size_t(write_size - 1))
     memmove_aligned<512>(buf, buf + offset, write_size);
 
-  if (UNIV_UNLIKELY(buf_size > capacity()) && !is_mmap())
+  if (!is_mmap() &&
+      buf_size > (archive ? file_size : srv_log_file_size) - START_OFFSET)
   {
     const unsigned bs{unsigned(capacity())};
     ut_free_dodump(flush_buf, buf_size);
