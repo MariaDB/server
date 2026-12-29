@@ -1,0 +1,82 @@
+#
+# MDEV-7924 START SLAVE UNTIL SQL_BEFORE_TIMESTAMP / SQL_AFTER_TIMESTAMP
+# with parallel replication and MASTER_DELAY
+#
+--source include/have_innodb.inc
+--source include/have_binlog_format_row.inc
+--source include/master-slave.inc
+
+--connection master
+CREATE TABLE t1 (m INT, i INT, PRIMARY KEY (m, i)) ENGINE=InnoDB;
+--sync_slave_with_master
+--source include/stop_slave.inc
+SET @old_threads= @@GLOBAL.slave_parallel_threads;
+SET @old_mode= @@GLOBAL.slave_parallel_mode;
+SET GLOBAL slave_parallel_threads= 4;
+SET time_zone= '+00:00';
+
+--echo #
+--echo # The slave stops at the same transaction in every parallel mode.
+--echo # Transactions alternate between two domains, so they can run in
+--echo # parallel.
+--echo #
+--let $m= 1
+while ($m <= 3)
+{
+  --let $mode= `SELECT ELT($m, 'conservative', 'optimistic', 'aggressive')`
+  --connection master
+  --disable_query_log
+  --let $i= 1
+  while ($i <= 10)
+  {
+    eval SET gtid_domain_id= $i % 2;
+    eval SET TIMESTAMP= 1800000000 + $m * 100 + $i;
+    eval INSERT INTO t1 VALUES ($m, $i);
+    --inc $i
+  }
+  SET gtid_domain_id= DEFAULT;
+  SET TIMESTAMP= DEFAULT;
+  --enable_query_log
+
+  --connection slave
+  eval SET GLOBAL slave_parallel_mode= $mode;
+  --let $until= `SELECT FROM_UNIXTIME(1800000000 + $m * 100 + 6)`
+  --echo # slave_parallel_mode= $mode, stop before i = 6.
+  eval START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= '$until';
+  --source include/wait_for_slave_sql_to_stop.inc
+  SELECT m, COUNT(*), MAX(i) FROM t1 GROUP BY m ORDER BY m;
+  --source include/stop_slave_io.inc
+  --inc $m
+}
+
+--echo #
+--echo # With MASTER_DELAY, the slave stops at once instead of waiting out
+--echo # the delay for a transaction it will not apply.
+--echo #
+CHANGE MASTER TO MASTER_DELAY= 3600;
+--connection master
+INSERT INTO t1 VALUES (4, 1);
+
+--connection slave
+--let $threads= 4
+while ($threads >= 0)
+{
+  eval SET GLOBAL slave_parallel_threads= $threads;
+  START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= '2000-01-01 00:00:00';
+  --source include/wait_for_slave_sql_to_stop.inc
+  SELECT COUNT(*) FROM t1 WHERE m = 4;
+  --source include/stop_slave_io.inc
+  --let $threads= `SELECT $threads - 4`
+}
+
+CHANGE MASTER TO MASTER_DELAY= 0;
+SET GLOBAL slave_parallel_mode= @old_mode;
+SET GLOBAL slave_parallel_threads= @old_threads;
+--source include/start_slave.inc
+
+--connection master
+DROP TABLE t1;
+--sync_slave_with_master
+--source include/rpl_end.inc
+
+--echo # End of rpl_until_timestamp_parallel.test

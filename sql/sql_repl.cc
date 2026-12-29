@@ -32,6 +32,7 @@
 #include "semisync_slave.h"
 #include "mysys_err.h"
 #include "gtid_index.h"
+#include "tztime.h"                             // Time_zone
 
 
 enum enum_gtid_until_state {
@@ -4081,6 +4082,41 @@ err:
 
 
 /**
+  Convert the value of START SLAVE UNTIL SQL_{BEFORE,AFTER}_TIMESTAMP to
+  a unix timestamp, reading it in the session time zone.
+
+  Only a full date and time in whole seconds, inside the TIMESTAMP range,
+  is accepted.
+
+  @retval false OK, *ts is set
+  @retval true  The value is not valid
+*/
+static bool until_timestamp_to_gmt_sec(THD *thd, const LEX_CSTRING &str,
+                                       my_time_t *ts)
+{
+  MYSQL_TIME ltime;
+  MYSQL_TIME_STATUS status;
+  uint error_code= 0;
+
+  if (str_to_datetime_or_date(str.str, str.length, &ltime,
+                              C_TIME_NO_ZERO_IN_DATE | C_TIME_NO_ZERO_DATE,
+                              &status) ||
+      status.warnings ||
+      ltime.time_type != MYSQL_TIMESTAMP_DATETIME ||
+      ltime.second_part)
+    return true;
+
+  *ts= thd->variables.time_zone->TIME_to_gmt_sec(&ltime, &error_code);
+  /*
+    A time in a DST gap gives ER_WARN_INVALID_TIMESTAMP and is moved to
+    the end of the gap, like for TIMESTAMP columns. Only a value outside
+    the TIMESTAMP range is an error.
+  */
+  return error_code == ER_WARN_DATA_OUT_OF_RANGE;
+}
+
+
+/**
   Execute a START SLAVE statement.
 
   @param thd Pointer to THD object for the client thread executing the
@@ -4207,6 +4243,22 @@ int start_slave(THD* thd , Master_info* mi,  bool net_report)
           mi->rli.until_condition= Relay_log_info::UNTIL_GTID;
           mi->rli.is_until_before_gtids= thd->lex->mi.is_until_before_gtids;
         }
+        else if (thd->lex->mi.until_timestamp_str.str)
+        {
+          my_time_t ts;
+          if (until_timestamp_to_gmt_sec(thd, thd->lex->mi.until_timestamp_str,
+                                         &ts))
+          {
+            slave_errno= ER_BAD_SLAVE_UNTIL_COND;
+            mysql_mutex_unlock(&mi->rli.data_lock);
+            goto err;
+          }
+          mi->rli.until_condition= Relay_log_info::UNTIL_TIMESTAMP;
+          mi->rli.until_timestamp= ts;
+          mi->rli.is_until_before_timestamp=
+            thd->lex->mi.is_until_before_timestamp;
+          mi->rli.until_timestamp_gtid_seen= false;
+        }
         else
           mi->rli.clear_until_condition();
 
@@ -4247,7 +4299,8 @@ int start_slave(THD* thd , Master_info* mi,  bool net_report)
 
         mysql_mutex_unlock(&mi->rli.data_lock);
       }
-      else if (thd->lex->mi.pos || thd->lex->mi.relay_log_pos)
+      else if (thd->lex->mi.pos || thd->lex->mi.relay_log_pos ||
+               thd->lex->mi.until_timestamp_str.str)
         push_warning(thd,
                      Sql_condition::WARN_LEVEL_NOTE, ER_UNTIL_COND_IGNORED,
                      ER_THD(thd, ER_UNTIL_COND_IGNORED));

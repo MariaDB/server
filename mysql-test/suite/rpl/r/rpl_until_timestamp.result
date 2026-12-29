@@ -1,0 +1,132 @@
+include/master-slave.inc
+[connection master]
+connection master;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+connection slave;
+include/stop_slave.inc
+connection master;
+SET TIMESTAMP= 1800000000 - 1;
+# Logged with the master's time_zone, which the slave then uses to
+# apply it. The stop message must not use that time zone.
+SET time_zone= '+05:00';
+SET SESSION binlog_format= STATEMENT;
+INSERT INTO t1 VALUES (1 + 0 * UNIX_TIMESTAMP('2027-01-01 00:00:00'));
+SET SESSION binlog_format= ROW;
+SET time_zone= DEFAULT;
+SET TIMESTAMP= 1800000000;
+BEGIN;
+INSERT INTO t1 VALUES (2);
+COMMIT;
+SET TIMESTAMP= 1800000000 + 1;
+INSERT INTO t1 VALUES (3);
+# Timestamps are not always increasing.
+SET TIMESTAMP= 1800000000 - 10;
+INSERT INTO t1 VALUES (4);
+SET TIMESTAMP= 1800000000 + 5;
+INSERT INTO t1 VALUES (5);
+SET TIMESTAMP= DEFAULT;
+include/save_master_gtid.inc
+connection slave;
+SET @save_time_zone= @@session.time_zone;
+SET @save_global_time_zone= @@GLOBAL.time_zone;
+SET time_zone= '+00:00';
+SET GLOBAL time_zone= '+00:00';
+#
+# SQL_BEFORE_TIMESTAMP stops before the transaction at exactly that time.
+#
+START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= '2027-01-15 08:00:00';
+include/wait_for_slave_sql_to_stop.inc
+SELECT * FROM t1 ORDER BY a;
+a
+1
+SELECT Until_Condition, Until_Timestamp FROM information_schema.SLAVE_STATUS;
+Until_Condition	Until_Timestamp
+Timestamp	2027-01-15 08:00:00
+# Shown in the session time zone.
+SET time_zone= '+01:00';
+SELECT Until_Condition, Until_Timestamp FROM information_schema.SLAVE_STATUS;
+Until_Condition	Until_Timestamp
+Timestamp	2027-01-15 09:00:00
+SET time_zone= '+00:00';
+include/stop_slave_io.inc
+#
+# SQL_AFTER_TIMESTAMP also applies the transaction at exactly that time.
+#
+START SLAVE UNTIL SQL_AFTER_TIMESTAMP= '2027-01-15 08:00:00';
+include/wait_for_slave_sql_to_stop.inc
+SELECT * FROM t1 ORDER BY a;
+a
+1
+2
+include/stop_slave_io.inc
+#
+# The time is read in the session time zone. A transaction with an
+# earlier timestamp before the stop point is applied.
+#
+SET time_zone= '+01:00';
+START SLAVE UNTIL SQL_AFTER_TIMESTAMP= '2027-01-15 09:00:01';
+include/wait_for_slave_sql_to_stop.inc
+SELECT * FROM t1 ORDER BY a;
+a
+1
+2
+3
+4
+SET time_zone= '+00:00';
+include/stop_slave_io.inc
+#
+# Invalid values.
+#
+START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= 'not a time';
+ERROR HY000: Incorrect parameter or combination of parameters for START SLAVE UNTIL
+START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= '2027-01-15';
+ERROR HY000: Incorrect parameter or combination of parameters for START SLAVE UNTIL
+START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= '2027-01-15 08:00:00.5';
+ERROR HY000: Incorrect parameter or combination of parameters for START SLAVE UNTIL
+START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= '1969-12-31 23:59:59';
+ERROR HY000: Incorrect parameter or combination of parameters for START SLAVE UNTIL
+START SLAVE UNTIL SQL_AFTER_TIMESTAMP= '0000-00-00 00:00:00';
+ERROR HY000: Incorrect parameter or combination of parameters for START SLAVE UNTIL
+START SLAVE UNTIL SQL_AFTER_TIMESTAMP= '2027-02-30 08:00:00';
+ERROR HY000: Incorrect parameter or combination of parameters for START SLAVE UNTIL
+#
+# Ignored with a note if only the IO thread is started.
+#
+START SLAVE IO_THREAD UNTIL SQL_BEFORE_TIMESTAMP= '2027-01-15 08:00:00';
+Warnings:
+Note	1279	SQL thread is not to be started so UNTIL options are ignored
+include/wait_for_slave_io_to_start.inc
+include/stop_slave_io.inc
+#
+# The keywords are not reserved.
+#
+SET sql_log_bin= 0;
+CREATE TABLE t2 (sql_before_timestamp INT, sql_after_timestamp INT);
+DROP TABLE t2;
+SET sql_log_bin= 1;
+#
+# START SLAVE without UNTIL continues from where it stopped.
+#
+#
+# The error log shows the stop time in the global time_zone.
+#
+include/assert_grep.inc [Stop message for SQL_BEFORE_TIMESTAMP]
+include/assert_grep.inc [Stop message for SQL_AFTER_TIMESTAMP in another session time zone]
+SET GLOBAL time_zone= @save_global_time_zone;
+SET time_zone= @save_time_zone;
+include/start_slave.inc
+include/sync_with_master_gtid.inc
+SELECT * FROM t1 ORDER BY a;
+a
+1
+2
+3
+4
+5
+SELECT Until_Condition, Until_Timestamp FROM information_schema.SLAVE_STATUS;
+Until_Condition	Until_Timestamp
+None	NULL
+connection master;
+DROP TABLE t1;
+include/rpl_end.inc
+# End of rpl_until_timestamp.test

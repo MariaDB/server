@@ -1166,7 +1166,9 @@ bool my_yyoverflow(short **a, YYSTYPE **b, size_t *yystacksize);
 %token  <kwd>  SOUNDS_SYM
 %token  <kwd>  SOURCE_SYM
 %token  <kwd>  SQL_AFTER_GTIDS_SYM
+%token  <kwd>  SQL_AFTER_TIMESTAMP_SYM
 %token  <kwd>  SQL_BEFORE_GTIDS_SYM
+%token  <kwd>  SQL_BEFORE_TIMESTAMP_SYM
 %token  <kwd>  SQL_BUFFER_RESULT
 %token  <kwd>  SQL_CACHE_SYM
 %token  <kwd>  SQL_CALC_FOUND_ROWS
@@ -8691,6 +8693,16 @@ slave_until:
           {
             Lex->mi.gtid_pos_str = $4;
             Lex->mi.is_until_before_gtids= true;
+          }
+        | UNTIL_SYM SQL_AFTER_TIMESTAMP_SYM '=' TEXT_STRING_sys
+          {
+            Lex->mi.until_timestamp_str= $4;
+            Lex->mi.is_until_before_timestamp= false;
+          }
+        | UNTIL_SYM SQL_BEFORE_TIMESTAMP_SYM '=' TEXT_STRING_sys
+          {
+            Lex->mi.until_timestamp_str= $4;
+            Lex->mi.is_until_before_timestamp= true;
           }
         ;
 
@@ -17522,6 +17534,8 @@ keyword_func_sp_var_and_label:
         | SNAPSHOT_SYM
         | SOFT_SYM
         | SOURCE_SYM
+        | SQL_AFTER_TIMESTAMP_SYM
+        | SQL_BEFORE_TIMESTAMP_SYM
         | SQL_CACHE_SYM
         | SQL_BUFFER_RESULT
         | SQL_NO_CACHE_SYM

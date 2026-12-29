@@ -11396,7 +11396,7 @@ ST_FIELD_INFO slave_status_info[]=
   Column("Skip_Counter", ULong(10), NOT_NULL),
   Column("Exec_Master_Log_Pos", ULonglong(20), NOT_NULL),
   Column("Relay_Log_Space", ULonglong(20), NOT_NULL),
-  Column("Until_Condition", Varchar(6), NOT_NULL),
+  Column("Until_Condition", Varchar(9), NOT_NULL),
   Column("Until_Log_File", Varchar(FN_REFLEN), NULLABLE),
   Column("Until_Log_Pos", ULonglong(20), NOT_NULL),
   Column("Master_SSL_Allowed", Varchar(7), NULLABLE),
@@ -11438,6 +11438,7 @@ ST_FIELD_INFO slave_status_info[]=
   Column("Master_last_event_time", Datetime(0), NULLABLE),
   Column("Slave_last_event_time", Datetime(0), NULLABLE),
   Column("Master_Slave_time_diff", ULong(10), NULLABLE),
+  Column("Until_Timestamp", Datetime(0), NULLABLE),
   CEnd()
 };
 #endif
