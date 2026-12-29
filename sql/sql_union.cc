@@ -2643,7 +2643,8 @@ bool st_select_lex_unit::cleanup()
       with_element->rec_outer_references)
   {
     select_union_recursive *result= with_element->rec_result;
-    if (++result->cleanup_count == with_element->rec_outer_references)
+    if (++result->cleanup_count == with_element->rec_outer_references ||
+        thd->is_error())
     {
       /*
         Perform cleanup for with_element and for all with elements
