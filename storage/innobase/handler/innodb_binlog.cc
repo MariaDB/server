@@ -2344,6 +2344,7 @@ binlog_gtid_state(rpl_binlog_state_base *state, mtr_t *mtr,
   byte *buf, *alloced_buf;
   uint32_t block_page_no= ~(uint32_t)0;
   block= nullptr;
+  uint32_t num_pages= binlog_page_fifo->size_in_pages(file_no);
 
   ssize_t used_bytes= serialize_gtid_state(state, small_buf, sizeof(small_buf));
   if (used_bytes >= 0)
@@ -2368,6 +2369,43 @@ binlog_gtid_state(rpl_binlog_state_base *state, mtr_t *mtr,
     }
   }
 
+  if (UNIV_UNLIKELY((uint64_t)used_bytes >
+                    (uint64_t)num_pages << (ibb_page_size_shift - 2)))
+  {
+    /*
+      The GTID state becomes so big that it doesn't fit comfortably in the
+      binlog file. We need the state to fit (and leave room for any extra
+      stuff like completing a mini-transaction), so we cannot proceed here.
+
+      This is not something that will occur in reasonable configurations - it
+      would require both an unreasonably small --max-binlog-size _and_ an
+      unreasonably large amount of different domain_id/server_id. So we crash
+      the server, and inform the user to increase the binlog page size.
+
+      We ask the user to delete the too short binlog file. The too large
+      state can only occur at the start of the binlog file (there is not
+      room for sufficient GTID to make differential state exceed the file
+      size), so no data will be lost this way.
+    */
+    char filename1[BINLOG_NAME_MAX_LEN];
+    char filename2[BINLOG_NAME_MAX_LEN];
+    binlog_name_make_short(filename1, sizeof filename1, file_no);
+    binlog_name_make_short(filename2, sizeof filename2, file_no+1);
+    uint64_t min_binlog_size= (uint64_t)used_bytes;
+    /* Round up to page size, with some overhead. */
+    min_binlog_size= (min_binlog_size + 200 + ibb_page_size - 1);
+    min_binlog_size= min_binlog_size - (min_binlog_size & (ibb_page_size - 1));
+    /* Require at least 4 times the number of pages. */
+    min_binlog_size= min_binlog_size * 4;
+    sql_print_error("InnoDB: The value of max_binlog_size is too small to "
+                    "fit the amount of GTIDs in @@gtid_binlog_state. "
+                    "Increase the configured value of max_binlog_size to "
+                    "at least %" PRIu64 ", then delete the files %s "
+                    "and %s if they exist and restart the server.",
+                    min_binlog_size, filename1, filename2);
+    ut_a(0);
+  }
+
   const uint32_t page_size= (uint32_t)ibb_page_size;
   const uint32_t page_room= page_size - (BINLOG_PAGE_DATA + BINLOG_PAGE_DATA_END);
   uint32_t needed_pages= (uint32_t)((used_bytes + page_room - 1) / page_room);
@@ -2382,12 +2420,12 @@ binlog_gtid_state(rpl_binlog_state_base *state, mtr_t *mtr,
     afterwards. There is no point in using space to allow fast search to a
     point if there is no data to search for after that point.
   */
-  if (page_no + needed_pages < binlog_page_fifo->size_in_pages(file_no))
+  if (page_no + needed_pages < num_pages)
   {
     byte cont_flag= 0;
     while (used_bytes > 0)
     {
-      ut_ad(page_no < binlog_page_fifo->size_in_pages(file_no));
+      ut_ad(page_no < num_pages);
       if (block)
         binlog_page_fifo->release_page_mtr(block, mtr);
       block_page_no= page_no;

@@ -5,11 +5,15 @@
 --echo *** Test large gtid_state record, > 1 page.
 
 --connection master
+--let $orig_master_binlog_size= `SELECT @@GLOBAL.max_binlog_size`
+SET GLOBAL max_binlog_size= 1024*1024;
 CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
 INSERT INTO t1 VALUES (0, 0);
 --source include/save_master_gtid.inc
 
 --connection slave
+--let $orig_slave_binlog_size= `SELECT @@GLOBAL.max_binlog_size`
+SET GLOBAL max_binlog_size= 1024*1024;
 --source include/sync_with_master_gtid.inc
 --source include/stop_slave.inc
 
@@ -78,6 +82,10 @@ SELECT COUNT(*) FROM t1;
 
 
 # Cleanup.
+--connection slave
+evalp SET GLOBAL max_binlog_size= $orig_slave_binlog_size;
+
 --connection master
+evalp SET GLOBAL max_binlog_size= $orig_master_binlog_size;
 DROP TABLE t1;
 --source include/rpl_end.inc

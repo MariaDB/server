@@ -2,10 +2,12 @@ include/master-slave.inc
 [connection master]
 *** Test large gtid_state record, > 1 page.
 connection master;
+SET GLOBAL max_binlog_size= 1024*1024;
 CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
 INSERT INTO t1 VALUES (0, 0);
 include/save_master_gtid.inc
 connection slave;
+SET GLOBAL max_binlog_size= 1024*1024;
 include/sync_with_master_gtid.inc
 include/stop_slave.inc
 connection master;
@@ -37,6 +39,9 @@ include/sync_with_master_gtid.inc
 SELECT COUNT(*) FROM t1;
 COUNT(*)
 8003
+connection slave;
+SET GLOBAL max_binlog_size= $orig_slave_binlog_size;
 connection master;
+SET GLOBAL max_binlog_size= $orig_master_binlog_size;
 DROP TABLE t1;
 include/rpl_end.inc

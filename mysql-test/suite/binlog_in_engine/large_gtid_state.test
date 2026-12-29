@@ -1,0 +1,87 @@
+--source include/not_valgrind.inc
+--source include/have_binlog_format_mixed.inc
+--source include/have_innodb_binlog.inc
+
+--source include/reset_master.inc
+
+--echo *** Testing a huge gtid state that doesn't fit in an artificially
+--echo *** small max_binlog_size.
+
+SELECT @@GLOBAL.max_binlog_size;
+--let MYSQLD_DATADIR= `SELECT @@datadir`
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+
+--write_file $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+wait
+EOF
+
+--let $i= 2147483647
+--let $approx_amount= 0
+--disable_query_log
+while ($approx_amount < 131072) {
+  eval SET SESSION gtid_domain_id= $i;
+  --error 0,2006,2013
+  eval INSERT INTO t1 VALUES ($i);
+  if ($mysql_errno) {
+    --let $approx_amount= 999999999
+  }
+  if (!$mysql_errno) {
+    dec $i;
+    # A large 32-bit domain_id takes 5 bytes, and 2 more for server_id/seq_no.
+    --let $approx_amount= `SELECT $approx_amount + 7`
+  }
+}
+--enable_query_log
+if (!$mysql_errno) {
+  --die "The mariadbd server did not crash from too large gtid state"
+}
+
+--source include/wait_until_disconnected.inc
+
+# Find the message explaining the too small max_binlog_size, and extract
+# the suggested config value and the files to delete.
+--let ERROR_LOG= $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let EXPECT_FILE= $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+
+--perl
+my $name= $ENV{ERROR_LOG};
+my $datadir= $ENV{MYSQLD_DATADIR};
+open F, '<', $name
+  or die "Failed to open error log '$name': $!\n";
+my $match_amount= undef;
+my $match_file1= undef;
+my $match_file2= undef;
+while (<F>) {
+  if (m/^CURRENT_TEST/) {
+    $match_amount= undef;   # Forget match from earlier test run.
+    $match_file1= undef;
+    $match_file2= undef;
+  }
+  if (m/InnoDB: The value of max_binlog_size is too small.*at least ([0-9]+).*delete the files ([^ ]+) and ([^ ]+)/) {
+    $match_amount= $1;
+    $match_file1= $2;
+    $match_file2= $3;
+  }
+}
+close F;
+if (!defined($match_amount)) {
+  die "Failed to find message about too small max_binlog_size in server error log\n";
+}
+unlink "$datadir/$match_file1", "$datadir/$match_file2";
+open F2, '>>', $ENV{EXPECT_FILE}
+  or die "Failed to write to expect file '$ENV{EXPECT_FILE}': $!\n";
+print F2 "restart: --max-binlog-size=$match_amount\n";
+close F2;
+EOF
+
+--enable_reconnect
+--source include/wait_until_connected_again.inc
+
+INSERT INTO t1 VALUES (1);
+FLUSH BINARY LOGS;
+INSERT INTO t1 VALUES (2);
+FLUSH BINARY LOGS;
+INSERT INTO t1 VALUES (3);
+
+DROP TABLE t1;
+CALL mtr.add_suppression("InnoDB: The value of max_binlog_size is too small to fit the amount of GTIDs");
