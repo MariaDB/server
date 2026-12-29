@@ -5739,9 +5739,8 @@ inline void log_t::set_recovered() noexcept
   else if (const size_t offset= recv_sys.offset & ~size_t(write_size - 1))
     memmove_aligned<512>(buf, buf + offset, write_size);
 
-  if (UNIV_UNLIKELY(buf_size > capacity()))
+  if (UNIV_UNLIKELY(buf_size > capacity()) && !is_mmap())
   {
-    ut_ad(!is_mmap());
     const unsigned bs{unsigned(capacity())};
     ut_free_dodump(flush_buf, buf_size);
     flush_buf= static_cast<byte*>(ut_malloc_dontdump(bs, PSI_INSTRUMENT_ME));
