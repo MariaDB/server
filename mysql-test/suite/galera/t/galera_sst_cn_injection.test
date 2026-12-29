@@ -67,3 +67,5 @@ call mtr.add_suppression("WSREP: Illegal character in variable:");
 
 call mtr.add_suppression(".*WSREP.*Will never receive state. Need to abort.");
 call mtr.add_suppression("WSREP_SST:");
+
+--source include/galera_end.inc

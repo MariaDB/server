@@ -100,3 +100,5 @@ CALL mtr.add_suppression("No re-merged primary component found");
 CALL mtr.add_suppression("points to own listening address, blacklisting");
 CALL mtr.add_suppression("non weight changing install in S_PRIM");
 CALL mtr.add_suppression("No re-merged primary component found");
+
+--source include/galera_end.inc

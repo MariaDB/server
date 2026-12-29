@@ -125,6 +125,8 @@ drop table t1,t2;
 create temporary table t3 (f int);
 connection slave;
 connection master;
+disconnect con2;
+connection master;
 create temporary table t4 (f int);
 create table t5 (f int);
 connection slave;

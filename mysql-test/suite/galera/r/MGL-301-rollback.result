@@ -68,3 +68,5 @@ SET GLOBAL wsrep_provider_options='gcs.fc_limit=16';
 connection node_1;
 DROP PROCEDURE fill;
 DROP TABLE t1, t2;
+disconnect node_2;
+disconnect node_1;

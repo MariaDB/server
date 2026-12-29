@@ -53,6 +53,7 @@ SET DEBUG_SYNC = 'now SIGNAL go_ahead';
 connection default;
 reap;
 
+--sorted_result
 SELECT c FROM t;
 SHOW CREATE TABLE t;
 SELECT * FROM t;
@@ -141,6 +142,7 @@ UPDATE t SET b=b-1;
 
 SHOW CREATE TABLE t;
 
+--sorted_result
 SELECT c FROM t;
 
 DROP TABLE t;

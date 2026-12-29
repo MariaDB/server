@@ -21,3 +21,5 @@ SHOW TRIGGERS;
 Trigger	Event	Table	Statement	Timing	Created	sql_mode	Definer	character_set_client	collation_connection	Database Collation
 DROP TABLE t1;
 DROP TABLE t2;
+disconnect node_2;
+disconnect node_1;

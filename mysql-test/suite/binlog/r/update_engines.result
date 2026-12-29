@@ -1,0 +1,66 @@
+#
+# MDEV-43946 UPDATE and INSERT ... ON DUPLICATE KEY UPDATE with
+# unchanged values count rows as changed on versioned tables
+#
+# UPDATE of a system versioned table that sets only
+# WITHOUT SYSTEM VERSIONING columns
+#
+# No history row is created. A row that has the same values is not
+# changed: it is not counted as changed and no row event is logged,
+# as it is for a table which is not versioned.
+#
+create table t1 (a int, b int without system versioning) with system versioning;
+insert into t1 values (1,1),(2,2);
+# The same values
+update t1 set b=b;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Inserted: 0  Warnings: 0
+# Nothing is logged
+# Different values
+update t1 set b=b+10;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Inserted: 0  Warnings: 0
+# Logged: update t1 set b=b+10
+# A versioned column is set to the same value: a history row is created
+update t1 set a=a;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Inserted: 2  Warnings: 0
+# Logged: update t1 set a=a
+select count(*) from t1 for system_time all;
+count(*)
+4
+drop table t1;
+#
+# Multi-table UPDATE that sets only WITHOUT SYSTEM VERSIONING columns
+# to the same values: no row event is logged
+#
+create table t1 (a int primary key, u int without system versioning)
+with system versioning;
+create table t2 (a int primary key, u int without system versioning)
+with system versioning;
+insert into t1 values (1,1);
+insert into t2 values (1,1);
+update t1, t2 set t1.u= t1.u, t2.u= t2.u where t1.a= t2.a;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Warnings: 0
+# Nothing is logged
+drop table t1, t2;
+#
+# UPDATE of a NULL field to NULL on a table that is not system
+# versioned
+#
+# The row is not changed. The table has an ON UPDATE column, so the
+# fields are compared one by one for every engine, and the data of a
+# field that is NULL in both rows is not compared. No row event is
+# logged.
+#
+create table t1 (a int primary key, n int null default 5,
+ts timestamp not null default '2000-01-01 00:00:00'
+                    on update current_timestamp);
+insert into t1 (a, n) values (1, null);
+update t1 set n= null;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+# Nothing is logged
+drop table t1;
+# End of 10.11 tests

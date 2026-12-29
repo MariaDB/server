@@ -138,3 +138,5 @@ DROP TABLE t1;
 DROP TABLE t2;
 --connection node_2
 SET GLOBAL wsrep_slave_threads = DEFAULT;
+
+--source include/galera_end.inc

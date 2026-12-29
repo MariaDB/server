@@ -1,0 +1,9 @@
+[logs-on]
+log-bin
+log-slave-updates
+general-log=1
+slow-query-log=1
+
+[logs-off]
+general-log=0
+slow-query-log=0

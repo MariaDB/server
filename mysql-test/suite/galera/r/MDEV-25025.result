@@ -1,0 +1,11 @@
+connection node_2;
+connection node_1;
+CREATE TABLE t1(pk INT AUTO_INCREMENT PRIMARY KEY);
+SET GLOBAL wsrep_provider_options='repl.max_ws_size=512';
+DROP TABLE t1;
+ERROR HY000: Maximum writeset size exceeded
+DROP TABLE t1;
+CALL mtr.add_suppression("WSREP: Maximum writeset size exceeded by");
+CALL mtr.add_suppression("WSREP: TO isolation error");
+disconnect node_2;
+disconnect node_1;

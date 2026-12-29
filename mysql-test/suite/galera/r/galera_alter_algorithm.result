@@ -1,0 +1,83 @@
+connection node_2;
+connection node_1;
+connection node_2;
+CALL mtr.add_suppression("ALGORITHM=.* is not supported");
+CALL mtr.add_suppression("WSREP: Event .* Query apply failed");
+connection node_1;
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT, c INT, KEY kc (c)) ENGINE=InnoDB;
+# Every node refuses the statements that need another algorithm
+SET SESSION alter_algorithm= INSTANT;
+ALTER TABLE t1 MODIFY b BIGINT;
+ERROR 0A000: ALGORITHM=INSTANT is not supported. Reason: Cannot change column type. Try ALGORITHM=COPY
+CREATE INDEX kb ON t1 (b);
+ERROR 0A000: ALGORITHM=INSTANT is not supported. Reason: ADD INDEX. Try ALGORITHM=NOCOPY
+SET SESSION alter_algorithm= NOCOPY;
+ALTER TABLE t1 MODIFY b BIGINT;
+ERROR 0A000: ALGORITHM=NOCOPY is not supported. Reason: Cannot change column type. Try ALGORITHM=COPY
+SET SESSION alter_algorithm= INPLACE;
+ALTER TABLE t1 MODIFY b BIGINT;
+ERROR 0A000: ALGORITHM=INPLACE is not supported. Reason: Cannot change column type. Try ALGORITHM=COPY
+SET SESSION alter_algorithm= DEFAULT;
+SET STATEMENT alter_algorithm= INSTANT FOR ALTER TABLE t1 MODIFY b BIGINT;
+ERROR 0A000: ALGORITHM=INSTANT is not supported. Reason: Cannot change column type. Try ALGORITHM=COPY
+INSERT INTO t1 VALUES (1, 1, 1);
+connection node_2;
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` int(11) NOT NULL,
+  `b` int(11) DEFAULT NULL,
+  `c` int(11) DEFAULT NULL,
+  PRIMARY KEY (`a`),
+  KEY `kc` (`c`)
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+SELECT * FROM t1;
+a	b	c
+1	1	1
+# A clause in the statement has priority over the variable
+connection node_1;
+SET SESSION alter_algorithm= INSTANT;
+ALTER TABLE t1 MODIFY b BIGINT, ALGORITHM=COPY;
+# Every node runs the statements that the algorithm allows
+ALTER TABLE t1 ADD COLUMN d INT;
+SET SESSION alter_algorithm= NOCOPY;
+DROP INDEX kc ON t1;
+# OPTIMIZE TABLE rebuilds the table, which INSTANT does not allow
+SET SESSION alter_algorithm= INSTANT;
+OPTIMIZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	optimize	note	Table does not support optimize, doing recreate + analyze instead
+test.t1	optimize	error	ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=INPLACE
+test.t1	optimize	status	Operation failed
+Warnings:
+Error	1845	ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=INPLACE
+# A later statement uses the new value of the session
+SET SESSION alter_algorithm= DEFAULT;
+ALTER TABLE t1 MODIFY c BIGINT;
+CREATE INDEX kb ON t1 (b);
+INSERT INTO t1 VALUES (2, 5000000000, 5000000000, 2);
+connection node_2;
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` int(11) NOT NULL,
+  `b` bigint(20) DEFAULT NULL,
+  `c` bigint(20) DEFAULT NULL,
+  `d` int(11) DEFAULT NULL,
+  PRIMARY KEY (`a`),
+  KEY `kb` (`b`)
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+SELECT * FROM t1;
+a	b	c	d
+1	1	1	NULL
+2	5000000000	5000000000	2
+connection node_1;
+DROP TABLE t1;
+disconnect node_2;
+disconnect node_1;
