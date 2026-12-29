@@ -2956,7 +2956,7 @@ struct xarecover_complete_arg
   When both A,B do not hold - which is the semisync slave recovery
   case - the decision is to commit.
 
-  Returns  true  as commmit decision
+  Returns  true  as commit decision
            false as rollback one
 */
 static bool xarecover_decide_to_commit(xid_recovery_member* member,
@@ -4088,7 +4088,7 @@ int handler::ha_close(void)
 
   /* Detach from ANALYZE tracker */
   tracker= NULL;
-  /* We use ref as way to check that open succeded */
+  /* We use ref as way to check that open succeeded */
   ref= 0;
   
   DBUG_ASSERT(m_lock_type == F_UNLCK);
@@ -6268,7 +6268,7 @@ static my_bool delete_table_force(THD *thd, plugin_ref plugin, void *arg)
    Traverse all plugins to delete table when .frm file is missing.
 
    @return -1  Table was not found in any engine
-   @return 0  Table was found in some engine and delete succeded
+   @return 0  Table was found in some engine and delete succeeded
    @return #  Error from first engine that had a table but didn't succeed to
               delete the table
    @return HA_ERR_ROW_IS_REFERENCED if foreign key reference is encountered,
@@ -6291,13 +6291,13 @@ int ha_delete_table_force(THD *thd, const char *path, const LEX_CSTRING *db,
   thd->push_internal_handler(&no_such_table_handler);
   if (plugin_foreach(thd, delete_table_force, MYSQL_STORAGE_ENGINE_PLUGIN,
                      &param))
-    param.error= 0;                            // Delete succeded
+    param.error= 0;                            // Delete succeeded
   else
   {
     param.discovering= false;
     if (plugin_foreach(thd, delete_table_force, MYSQL_STORAGE_ENGINE_PLUGIN,
                        &param))
-      param.error= 0;                            // Delete succeded
+      param.error= 0;                            // Delete succeeded
   }
   thd->pop_internal_handler();
   DBUG_RETURN(param.error);

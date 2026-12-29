@@ -15,7 +15,7 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
 /*
-** example file of UDF (user definable functions) that are dynamicly loaded
+** example file of UDF (user definable functions) that are dynamically loaded
 ** into the standard mysqld core.
 **
 ** The functions name, type and shared library is saved in the new system
@@ -78,7 +78,7 @@
 ** On the end is a couple of functions that converts hostnames to ip and
 ** vice versa.
 **
-** A dynamicly loadable file should be compiled shared.
+** A dynamically loadable file should be compiled shared.
 ** (something like: gcc -shared -o my_func.so myfunc.cc).
 ** You can easily get all switches right by doing:
 ** cd sql ; make udf_example.o
@@ -628,7 +628,7 @@ longlong myfunc_int(UDF_INIT *initid __attribute__((unused)), UDF_ARGS *args,
     case INT_RESULT:			/* Add numbers */
       val += *((longlong*) args->args[i]);
       break;
-    case REAL_RESULT:			/* Add numers as longlong */
+    case REAL_RESULT:			/* Add numbers as longlong */
       val += (longlong) *((double*) args->args[i]);
       break;
     default:
@@ -697,7 +697,7 @@ longlong udf_sequence(UDF_INIT *initid __attribute__((unused)), UDF_ARGS *args,
 
 /****************************************************************************
 ** Some functions that handles IP and hostname conversions
-** The orignal function was from Zeev Suraski.
+** The original function was from Zeev Suraski.
 **
 ** CREATE FUNCTION lookup RETURNS STRING SONAME "udf_example.so";
 ** CREATE FUNCTION reverse_lookup RETURNS STRING SONAME "udf_example.so";

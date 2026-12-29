@@ -613,7 +613,7 @@ void handle_connections_win()
 
   // WaitForMultipleObjects can't wait on more than MAXIMUM_WAIT_OBJECTS
   // handles simultaneously. Since MAXIMUM_WAIT_OBJECTS is only 64, there is
-  // a theoretical possiblity of exceeding that limit on installations where
+  // a theoretical possibility of exceeding that limit on installations where
   // host name resolves to a lot of addresses.
   if (wait_events.size() > MAXIMUM_WAIT_OBJECTS)
   {

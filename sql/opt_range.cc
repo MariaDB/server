@@ -209,7 +209,7 @@ class SEL_IMERGE;
   satisfies the condition it is built from.
 
   The following transformations of tree t representing SEL_TREE formula T 
-  yield a new tree t1 thar represents an inference of T: T=>T1.  
+  yield a new tree t1 that represents an inference of T: T=>T1.
     (1) remove any of SEL_ARG tree from the range part of t
     (2) remove any imerge from the tree t 
     (3) remove any of SEL_ARG tree from any range tree contained
@@ -1126,7 +1126,7 @@ int imerge_list_or_tree(RANGE_OPT_PARAM *param,
       param           Context info for the operation
       merges   IN/OUT List of imerges to push the range part of 'tree' into
       tree            SEL_TREE whose range part is to be pushed into imerges
-      replace         if the pushdow operation for a imerge is a success
+      replace         if the pushdown operation for an imerge is a success
                       then the original imerge is replaced for the result
                       of the pushdown 
 
@@ -4582,7 +4582,7 @@ int find_used_partitions_imerge(PART_PRUNE_PARAM *ppar, SEL_IMERGE *imerge)
       * recursively walks the SEL_ARG* tree collecting partitioning "intervals"
       * finds the partitions one needs to use to get rows in these intervals
       * marks these partitions as used.
-    The next session desribes the process in greater detail.
+    The next session describes the process in greater detail.
  
   IMPLEMENTATION
     TYPES OF RESTRICTIONS THAT WE CAN OBTAIN PARTITIONS FOR    
@@ -5055,7 +5055,7 @@ pop_and_go_right:
     partitioning index description.
     
     We can't process GEOMETRY fields - for these fields singlepoint intervals
-    cant be generated, and non-singlepoint are "special" kinds of intervals
+    can't be generated, and non-singlepoint are "special" kinds of intervals
     to which our processing logic can't be applied.
 
     It is not known if we could process ENUM fields, so they are disabled to be
@@ -8846,7 +8846,7 @@ SEL_TREE *Item_func_in::get_func_row_mm_tree(RANGE_OPT_PARAM *param,
 
   NOTES
     If the WHERE condition contains a predicate (fi op c),
-    then not only SELL_TREE for this predicate is built, but
+    then not only SEL_TREE for this predicate is built, but
     the trees for the results of substitution of fi for
     each fj belonging to the same multiple equality as fi
     are built as well.
@@ -9886,7 +9886,7 @@ SEL_ARG *Field::stored_field_make_mm_leaf_bounded_int(RANGE_OPT_PARAM *param,
     (b) (unsigned_int [> | >=] negative_constant) == TRUE
     In case (a) the condition is false for all values, and in case (b) it
     is true for all values, so we can avoid unnecessary retrieval and condition
-    testing, and we also get correct comparison of unsinged integers with
+    testing, and we also get correct comparison of unsigned integers with
     negative integers (which otherwise fails because at query execution time
     negative integers are cast to unsigned if compared with unsigned).
    */
@@ -15140,7 +15140,7 @@ get_best_group_min_max(PARAM *param, SEL_TREE *tree, double read_time)
         key_part_nr= get_field_keypart(cur_index_info, item_field->field);
         /*
           Check if this attribute was already present in the select list.
-          If it was present, then its corresponding key part was alredy used.
+          If it was present, then its corresponding key part was already used.
         */
         if (used_key_parts_map.is_set(key_part_nr))
           continue;

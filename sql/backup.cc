@@ -112,7 +112,7 @@ bool run_backup_stage(THD *thd, backup_stages stage)
     }
     else
     {
-      /* Go trough all not used stages until we reach 'stage' */
+      /* Go through all not used stages until we reach 'stage' */
       next_stage= (backup_stages) ((uint) thd->current_backup_stage + 1);
     }
   }
@@ -303,7 +303,7 @@ public:
     This will probably require a callback from the InnoDB code.
 */
 
-/* Retry to get inital lock for 0.1 + 0.5 + 2.25 + 11.25 + 56.25 = 70.35 sec */
+/* Retry to get initial lock for 0.1 + 0.5 + 2.25 + 11.25 + 56.25 = 70.35 sec */
 #define MAX_RETRY_COUNT 5
 
 
@@ -693,7 +693,7 @@ static bool add_bool_to_buffer(String *str, bool value)
   Write to backup log
 
   Sets backup_log_error in case of error.  The backup thread could check this
-  to ensure that all logging had succeded
+  to ensure that all logging had succeeded
 */
 
 void backup_log_ddl(const backup_log_info *info)

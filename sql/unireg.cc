@@ -1065,7 +1065,7 @@ static bool pack_fields(uchar **buff_arg, List<Create_field> &create_fields,
   while ((field=it++))
   {
     uint recpos;
-    /* The +1 is here becasue the col offset in .frm file have offset 1 */
+    /* The +1 is here because the col offset in .frm file have offset 1 */
     recpos= field->offset+1 + (uint) data_offset;
     int3store(buff+5,recpos);
     buff[12]= (uchar) field->interval_id;

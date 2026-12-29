@@ -1901,7 +1901,7 @@ struct handlerton : public transaction_participant
      file.
 
      This is mainly used to verify in recovery to check if an inplace
-     ALTER TABLE succeded.
+     ALTER TABLE succeeded.
      Storage engines that does not support inplace alter table does not
      have to implement this function.
 
@@ -2911,7 +2911,7 @@ public:
   */
   const char *unsupported_reason= nullptr;
 
-  /* Alter operations involving parititons are strored here */
+  /* Alter operations involving partitions are stored here */
   ulong partition_flags;
 
   /**

@@ -707,7 +707,7 @@ public:
 
   sp_handler *add_handler(THD* thd, sp_handler::enum_type type);
 
-  /// This is an auxilary parsing-time function to check if an SQL-handler
+  /// This is an auxiliary parsing-time function to check if an SQL-handler
   /// exists in the current parsing context (current scope) for the given
   /// SQL-condition. This function is used to check for duplicates during
   /// the parsing phase.

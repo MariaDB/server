@@ -196,7 +196,7 @@ static intptr_t run_tool(int wait_flag, const char *program,...)
   }
   va_end(args);
   
-  /* Create output file if not alredy done */
+  /* Create output file if not already done */
   if (!logfile_handle)
   {
     char tmpdir[FN_REFLEN];
@@ -403,7 +403,7 @@ static void change_service_config()
   }
 
   /*
-    Remove basedir from defaults file, otherwise the service wont come up in 
+    Remove basedir from defaults file, otherwise the service won't come up in
     the new version, and will complain about mismatched message file.
   */
   WritePrivateProfileString("mysqld", "basedir",NULL, service_properties.inifile);

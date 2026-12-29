@@ -628,7 +628,7 @@ void wsrep_report_query_interrupted(const THD *thd, const char* file, const int 
  */
 const std::string wsrep_get_server_uuid();
 
-/** Return full wsrep strorage engine checkpoint.
+/** Return full wsrep storage engine checkpoint.
  */
 const std::string wsrep_get_checkpoint();
 

@@ -804,7 +804,7 @@ Field::Copy_func *Field_date_common::get_copy_func(const Field *from) const
 
 Field::Copy_func *Field_temporal::get_copy_func(const Field *from) const
 {
-  /* If types are not 100 % identical then convert trough get_date() */
+  /* If types are not 100 % identical then convert through get_date() */
   if (from->cmp_type() == REAL_RESULT)
     return do_field_string; // TODO: MDEV-9344
   if (from->type() == MYSQL_TYPE_YEAR)

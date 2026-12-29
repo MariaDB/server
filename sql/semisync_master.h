@@ -482,7 +482,7 @@ protected:
 
   /* Mutex that protects the following state variables and the active
    * transaction list.
-   * Under no cirumstances we can acquire mysql_bin_log.LOCK_log if we are
+   * Under no circumstances we can acquire mysql_bin_log.LOCK_log if we are
    * already holding m_LOCK_binlog because it can cause deadlocks.
    */
   mysql_mutex_t LOCK_binlog;

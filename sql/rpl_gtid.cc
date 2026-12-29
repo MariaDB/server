@@ -3866,7 +3866,7 @@ Domain_gtid_event_filter::find_or_create_window_filter_for_id(
   else
   {
     /*
-      We have an existing filter but it is not of window type so propogate NULL
+      We have an existing filter but it is not of window type so propagate NULL
       filter
     */
     sql_print_error("cannot subset domain id %d by position, another rule "

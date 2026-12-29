@@ -5983,7 +5983,7 @@ int MYSQL_BIN_LOG::update_log_index(LOG_INFO* log_info, bool need_update_threads
   @param need_mutex
   @param need_update_threads If we want to update the log coordinates of
                              all threads. False for relay logs, true otherwise.
-  @param reclaimeed_log_space If not null, increment this variable to
+  @param reclaimed_log_space If not null, increment this variable to
                               the amount of log space freed
 
   @note
@@ -7863,7 +7863,7 @@ void THD::binlog_prepare_for_row_logging()
 }
 
 /**
-   Write annnotated row event (the query) if needed
+   Write annotated row event (the query) if needed
 */
 
 bool THD::binlog_write_annotated_row(bool use_trans_cache)
@@ -14280,8 +14280,8 @@ int Recovery_context::next_binlog_or_round(int& round,
       truncate_reset_done= false;
       /*
         Restore the 1st round saved estimate if it was not refined in the 2nd.
-        That can only occur in multiple log files context when the inital file
-        has a truncation candidate (a `g`) and does not have any commited `G`,
+        That can only occur in multiple log files context when the initial file
+        has a truncation candidate (a `g`) and does not have any committed `G`,
         *and* other files (binlog-checkpoint one and so on) do not have any
         transaction-in-doubt.
       */
