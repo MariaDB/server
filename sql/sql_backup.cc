@@ -1078,22 +1078,39 @@ static bool backup_execute(THD *thd, const char *target, const char *command,
     /*
       Disallow path separators and the quote character.
     */
-    if (false ||
 #ifndef _WIN32
-        strchr(command, '\'') /* quote */ ||
+    /*
+      /bin/sh: Enclosing characters in single quotes preserves the
+      literal meaning of all the characters (except single quotes)
+    */
+    if (!strchr(command, '\'') && !strchr(command, '/'))
+      goto with_valid;
 #else
-        strchr(command, '"') /* quote */ ||
-        strchr(command, '\\') /* special inside quotes */ ||
+    /*
+      my_win_popen() will prepend "cmd.exe /c " to the invocation.
+      According to cmd.exe /?, double quotes are preserved if there are
+      no special characters between them.
+    */
+    const char *s{nullptr};
+    constexpr const char forbidden[]= {
+      '&', '<', '>', '(', ')', '@', '^', '|', /* cmd.exe special characters */
+      '%', /* %ENVIRONMENT_VARIABLE% expansion cannot be suppressed */
+      '"', /* quote */
+      '/', '\\' /* path separators */
+    };
+    for (int c : forbidden)
+      if ((s= strchr(command, c)))
+        break;
+    if (!s)
+      goto with_valid;
 #endif
-        strchr(command, '/') /* disallow path separator */)
-    {
-      my_error(ER_WRONG_ARGUMENTS, MYF(0), "BACKUP SERVER WITH");
-      return true;
-    }
+    my_error(ER_WRONG_ARGUMENTS, MYF(0), "BACKUP SERVER WITH");
+    return true;
   }
   else if (error_if_data_home_dir(target, "BACKUP SERVER TO"))
     return true;
 
+ with_valid:
   bool fail= plugin_foreach_with_mask(thd, backup_preparation,
                                       MYSQL_STORAGE_ENGINE_PLUGIN,
                                       PLUGIN_IS_DELETED|PLUGIN_IS_READY,
@@ -1155,9 +1172,10 @@ static bool backup_execute(THD *thd, const char *target, const char *command,
 #else
       /*
         my_win_popen() will prepend "cmd.exe /c ";
-        add double quotes around its first argument
+        add double double quotes around its first argument,
+        so that any "white space" will be treated literally
       */
-      constexpr const char cmd_fmt[]= "\"mariadb-backup-%s\" %d";
+      constexpr const char cmd_fmt[]= "\"\"mariadb-backup-%s\"\" %d";
 #endif
       if (size_t(snprintf(cmd, sizeof cmd, cmd_fmt, command, t)) >= sizeof cmd)
         goto oor;
