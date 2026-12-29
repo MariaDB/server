@@ -91,4 +91,139 @@ id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 1	PRIMARY	<derived2>	ALL	NULL	NULL	NULL	NULL	3	
 2	DERIVED	t2	ALL	NULL	NULL	NULL	NULL	3	Using filesort
 drop table t1, t2;
+#
+# MDEV-44626 Views and derived tables with literal OFFSET 0 ROWS are
+# materialized instead of merged
+#
+create table t1 (a int primary key, b int);
+insert into t1 values (1,1),(2,2),(3,3);
+# The merged derived table reads one row of t1 by primary key
+explain select * from (select a, b from t1 offset 0 rows) dt where a = 2;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	const	PRIMARY	PRIMARY	4	const	1	
+select * from (select a, b from t1 offset 0 rows) dt where a = 2;
+a	b
+2	2
+# A view with OFFSET 0 is materialized
+create view v1 as select a, b from t1 offset 0 rows;
+explain select * from v1 where a = 2;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PRIMARY	<derived2>	ALL	NULL	NULL	NULL	NULL	3	Using where
+2	DERIVED	t1	ALL	NULL	NULL	NULL	NULL	3	
+select * from v1 where a = 2;
+a	b
+2	2
+# A derived table with a placeholder in OFFSET is materialized, because
+# each execution can use another value
+prepare s from
+'explain select count(*) from (select a, b from t1 offset ? rows) dt';
+execute s using 0;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PRIMARY	<derived2>	ALL	NULL	NULL	NULL	NULL	3	
+2	DERIVED	t1	ALL	NULL	NULL	NULL	NULL	3	
+prepare s from
+'select count(*) from (select a, b from t1 offset ? rows) dt';
+execute s using 0;
+count(*)
+3
+execute s using 2;
+count(*)
+1
+execute s using 0;
+count(*)
+3
+deallocate prepare s;
+# A view with ORDER BY and OFFSET 0 is materialized, and ROWNUM() counts
+# its sorted rows
+create view v2 as select a, b from t1 order by a desc offset 0 rows;
+explain select * from v2 where rownum() <= 1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PRIMARY	<derived2>	ALL	NULL	NULL	NULL	NULL	3	Using where
+2	DERIVED	t1	ALL	NULL	NULL	NULL	NULL	3	Using filesort
+select * from v2 where rownum() <= 1;
+a	b
+3	3
+select a, rownum() from v2;
+a	rownum()
+3	1
+2	2
+1	3
+# The materialized view is not updatable
+update v2 set b= b + 50 where rownum() <= 1;
+ERROR HY000: The target table v2 of the UPDATE is not updatable
+delete from v2 where rownum() <= 1;
+ERROR HY000: The target table v2 of the DELETE is not updatable
+select * from t1 order by a;
+a	b
+1	1
+2	2
+3	3
+# An aggregate function and a UNION branch read the sorted rows
+select group_concat(a) from v2;
+group_concat(a)
+3,2,1
+select a from v2 union all select 0;
+a
+3
+2
+1
+0
+# A derived table with ORDER BY and OFFSET 0 is also materialized
+select group_concat(a)
+from (select a from t1 order by a desc offset 0 rows) dt;
+group_concat(a)
+3,2,1
+select (select a from (select a from t1 order by a desc offset 0 rows) dt
+limit 1) as x;
+x
+3
+# A view with OFFSET 0 is not updatable.  View v4 reads from a view with
+# ORDER BY, and view v5 reads from a view with OFFSET 0.
+create table t2 (a int, b int);
+insert into t2 values (1,1),(2,1),(3,2);
+create view v3 as select a, b from t1 order by a desc;
+create view v4 as select a, b from v3 offset 0 rows;
+create view v5 as select a, b from v1;
+update v1 set b= b + 10 where a = 3;
+ERROR HY000: The target table v1 of the UPDATE is not updatable
+insert into v1 (a) values (50);
+ERROR HY000: The target table v1 of the INSERT is not insertable-into
+delete from v1 where a = 1;
+ERROR HY000: The target table v1 of the DELETE is not updatable
+update v1, t2 set v1.b= 77 where v1.a = t2.a;
+ERROR HY000: The target table v1 of the UPDATE is not updatable
+delete v1 from v1 join t2 on v1.a = t2.a;
+ERROR HY000: The target table v1 of the DELETE is not updatable
+update v4 set b= b + 10 where a = 3;
+ERROR HY000: The target table v4 of the UPDATE is not updatable
+insert into v4 (a) values (50);
+ERROR HY000: The target table v4 of the INSERT is not insertable-into
+delete from v4 where a = 1;
+ERROR HY000: The target table v4 of the DELETE is not updatable
+update v4, t2 set v4.b= 77 where v4.a = t2.a;
+ERROR HY000: The target table v4 of the UPDATE is not updatable
+delete v4 from v4 join t2 on v4.a = t2.a;
+ERROR HY000: The target table v4 of the DELETE is not updatable
+update v5 set b= b + 10 where a = 3;
+ERROR HY000: The target table v5 of the UPDATE is not updatable
+select * from t1 order by a;
+a	b
+1	1
+2	2
+3	3
+select table_name, is_updatable from information_schema.views
+where table_schema = 'test' and table_name in ('v1', 'v4')
+order by table_name;
+table_name	is_updatable
+v1	NO
+v4	NO
+# A view with ORDER BY and no OFFSET is updatable
+update v3 set b= b + 10 where a = 3;
+select * from t1 order by a;
+a	b
+1	1
+2	2
+3	13
+drop view v1, v2, v3, v4, v5;
+drop table t1, t2;
 # End of 11.4 tests

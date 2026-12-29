@@ -4192,7 +4192,14 @@ LEX::LEX()
 
 bool LEX::can_be_merged()
 {
-  return unit.can_be_merged();
+  /*
+    Only views are tested here.  A view with OFFSET, including the literal
+    OFFSET 0, is not updatable, and materialization rejects all writes to it.
+    Clearing TABLE_LIST::updatable on a merged view is not enough, because a
+    multiple table UPDATE tests only the base table.
+  */
+  return !unit.first_select()->limit_params.offset_limit &&
+         unit.can_be_merged();
 }
 
 
@@ -4221,6 +4228,11 @@ bool st_select_lex_unit::can_be_merged()
   /* find non VIEW subqueries/unions */
   st_select_lex *fs= first_select();
 
+  const bool has_offset=
+    fs->limit_params.offset_limit &&
+    (!fs->limit_params.offset_limit->basic_const_item() ||
+     fs->limit_params.offset_limit->val_uint() != 0);
+
   if (fs->next_select() ||
       (fs->uncacheable & UNCACHEABLE_RAND) ||
       (fs->options & SELECT_DISTINCT) ||
@@ -4228,7 +4240,14 @@ bool st_select_lex_unit::can_be_merged()
       fs->with_sum_func ||
       fs->table_list.elements < 1 ||
       fs->limit_params.select_limit ||
-      fs->limit_params.offset_limit)
+      has_offset ||
+      /*
+        has_offset is false for the literal OFFSET 0.  With ORDER BY, that
+        SELECT must still be materialized, because after a merge an aggregate
+        function or a UNION branch reads the rows unsorted.  Testing
+        offset_limit keeps a SELECT with ORDER BY and no OFFSET mergeable.
+      */
+      (fs->limit_params.offset_limit && fs->order_list.elements))
     return false;
   for (SELECT_LEX_UNIT *tmp_unit= fs->first_inner_unit();
        tmp_unit;
