@@ -1813,7 +1813,12 @@ int ha_commit_trans(THD *thd, bool all)
     MDL_REQUEST_INIT(&mdl_backup, MDL_key::BACKUP, "", "", MDL_BACKUP_COMMIT,
                      MDL_EXPLICIT);
 
-    if (!WSREP(thd))
+    /*
+      A provider-ordered commit does not take this lock: it would hold the
+      lock while it waits in the provider order. The provider pause holds
+      it. See wsrep_backup.h.
+    */
+    if (!IF_WSREP(run_wsrep_hooks, false))
     {
       if (thd->mdl_context.acquire_lock(&mdl_backup,
                                         thd->variables.lock_wait_timeout))

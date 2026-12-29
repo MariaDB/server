@@ -1,0 +1,31 @@
+connection node_2;
+connection node_1;
+#
+# MDEV-42510 Galera: mariabackup and SST copy corrupt Aria tables
+#
+connection node_1;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+connect  node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_sync_wait= 0;
+connection node_1;
+BACKUP STAGE START;
+BACKUP STAGE FLUSH;
+BACKUP STAGE BLOCK_DDL;
+BACKUP STAGE BLOCK_COMMIT;
+SET DEBUG_SYNC= 'wsrep_backup_stage_after_resume_and_resync SIGNAL resumed WAIT_FOR go';
+BACKUP STAGE END;
+connection node_1a;
+SET DEBUG_SYNC= 'now WAIT_FOR resumed';
+connection node_2;
+ALTER TABLE t1 COMMENT 'end';
+connection node_1a;
+The applier waits for the backup lock of BACKUP STAGE END
+SET DEBUG_SYNC= 'now SIGNAL go';
+connection node_1;
+SELECT TABLE_COMMENT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't1';
+TABLE_COMMENT
+end
+disconnect node_1a;
+SET DEBUG_SYNC= 'RESET';
+DROP TABLE t1;
+# End of 10.11 tests

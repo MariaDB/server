@@ -21,6 +21,7 @@
 
 #include <atomic>
 #include <thread>
+#include "my_atomic_wrapper.h"
 #include "dur_prop.h"
 #include <waiting_threads.h>
 #include "sql_const.h"
@@ -3747,7 +3748,15 @@ public:
   enum enum_thread_type system_thread;
   enum backup_stages current_backup_stage;
 #ifdef WITH_WSREP
-  bool wsrep_desynced_backup_stage;
+  /*
+    The backup lock holder sets it before it pauses the provider, and
+    clears it after the resume or a failed pause.
+    wsrep_handle_mdl_conflict() reads it under the MDL_lock::m_rwlock that
+    the holder takes after it sets the flag. See wsrep_backup.h.
+  */
+  Atomic_relaxed<bool> wsrep_backup_paused;
+  /* Backup lock conflicted with a BF DDL or DML request: see wsrep_backup.h */
+  Atomic_relaxed<bool> wsrep_backup_conflict;
 #endif /* WITH_WSREP */
   /*
     Current or next transaction isolation level.
