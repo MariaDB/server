@@ -1,0 +1,3 @@
+# Inner test for --exec-<debugger>: show the wrapper that mtr gives to
+# mysqltest in the MYSQLTEST_EXEC_WRAP variable.
+--die wrap=[$MYSQLTEST_EXEC_WRAP]

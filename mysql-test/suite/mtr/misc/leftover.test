@@ -1,0 +1,5 @@
+# Inner test for --exit-line: run with --exit-line=5 it stops before the drop
+# table, so t1 is left behind. The check of the test case (--check-testcases)
+# would report it if --exit-line did not turn the check off.
+create table t1 (a int);
+drop table t1;

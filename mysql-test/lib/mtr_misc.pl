@@ -204,6 +204,8 @@ sub mtr_exe_exists (@) {
 #
 # Try to compress file using tools that might be available.
 # If zip/gzip is not available, just silently ignore.
+# When gzip fails it is a warning and the file is kept as is: an error would
+# end the whole run.
 #
 
 sub mtr_compress_file ($) {
@@ -229,7 +231,7 @@ sub mtr_compress_file ($) {
     my $gzres= system("gzip $filename");
     $did_compress= ! $gzres;
     if ($gzres && $gzres != -1) {
-      mtr_error ("Error: have gzip but it fails to compress core file");
+      mtr_warning("gzip failed to compress $filename, it is kept as is");
     }
   }
   mtr_print("Compressed file $filename") if $did_compress;

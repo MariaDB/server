@@ -1,0 +1,112 @@
+# MDEV-30281 - the reports of a child mariadb-test-run.pl:
+#   * --head-log / --tail-log / --omit-all on a crash report
+#     (suite/mtr/misc.crash)
+#   * --head-warnings / --tail-warnings on the shutdown-warnings report
+#     (suite/mtr/misc.warn)
+#   * server start: a <test>-master.sh that fails
+#     (suite/mtr/misc.mastersh), and --start-and-exit with a server that
+#     cannot start and with every test skipped
+#   * end of a run: no warning about the INT that mtr sends its workers
+--source feat.inc
+# misc.warn has a partitioned table
+--source include/have_partition.inc
+
+# --omit-limits --omit-backtrace: which rows the resource-limits table has
+# depends on the limits of the host, and the form of the backtrace frames
+# depends on the build; both would move the --tail-log window
+--echo #### --head-log / --tail-log (crash report) ####
+--exec $CHILD --nowarnings --omit-limits --omit-backtrace --head-log=15 --tail-log=15 mtr/misc.crash > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+--echo # lines of the head part, with the start line and the marker
+--exec sed -n "/SERVER LOG START/,/< snip/p" $TAIL_OUT | wc -l
+--echo # lines of the tail part, with the marker and the end line
+--exec sed -n "/< snip/,/SERVER LOG END/p" $TAIL_OUT | wc -l
+--echo # a hint paragraph in the tail part and one at the end of the report
+--exec grep -cE "^(The information page at|The log files in var/log may give you)" $TAIL_OUT || true
+
+--echo #### --head-log alone (crash report) ####
+--exec $CHILD --nowarnings --omit-limits --omit-backtrace --head-log=5 mtr/misc.crash > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+--echo # lines of the head part, with the start line and the marker
+--exec sed -n "/SERVER LOG START/,/< snip/p" $TAIL_OUT | wc -l
+
+--echo #### --omit-all (crash report) ####
+--exec $CHILD --nowarnings --omit-all mtr/misc.crash > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+--echo # no line of a hint paragraph
+--exec grep -cE "$HINT_LINES" $TAIL_OUT || true
+--echo # the server version is kept
+--exec grep -c "^Server version:" $TAIL_OUT || true
+
+--echo #### --tail-warnings (shutdown-warnings report) ####
+
+# $NORM hides the number of the cut lines; grep -o shows it (without the
+# brackets, as the replacement of $NORM is still in effect after grep.inc)
+--echo # --tail-warnings=0
+--exec $CHILD --tail-warnings=0 mtr/misc.warn > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+--exec grep -o "snip [0-9]* lines" $TAIL_OUT
+
+--echo # --tail-warnings=5
+--exec $CHILD --tail-warnings=5 mtr/misc.warn > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+--exec grep -o "snip [0-9]* lines" $TAIL_OUT
+
+--echo # --tail-warnings=-1
+--exec $CHILD --tail-warnings=-1 mtr/misc.warn > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # --head-warnings=2
+--exec $CHILD --head-warnings=2 mtr/misc.warn > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+--exec grep -o "snip [0-9]* lines" $TAIL_OUT
+
+--echo # --head=2 (the head-* options; the tail-* ones are 0, also one given before it)
+--exec $CHILD --tail-warnings=5 --head=2 mtr/misc.warn > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+--exec grep -o "snip [0-9]* lines" $TAIL_OUT
+
+--echo # --tail=1 (the tail-* options; the head-* ones are 0, also one given before it)
+--exec $CHILD --head-warnings=5 --tail=1 mtr/misc.warn > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+--exec grep -o "snip [0-9]* lines" $TAIL_OUT
+
+--echo #### server start ####
+
+# misc.mastersh has a <test>-master.sh that fails
+--echo # failed <test>-master.sh: the test fails at once
+--exec $CHILD mtr/misc.mastersh > $TAIL_OUT 2>&1 || true
+--replace_regex /'[^']*mastersh-master.sh'/'MASTER_SH'/
+--exec grep -E "misc.mastersh +[[]|Failed to execute|provided no output|Could not open test tool report" $TAIL_OUT
+
+--echo # <test>-master.sh that is killed by a signal
+--exec $CHILD_ENV MASTERSH_SIGNAL=1 HOME="$HOME" $CHILD_CMD --no-defaults mtr/misc.mastersh > $TAIL_OUT 2>&1 || true
+--replace_regex /'[^']*mastersh-master.sh'/'MASTER_SH'/
+--exec grep -E "misc.mastersh +[[]|Failed to execute|provided no output|Could not open test tool report" $TAIL_OUT
+
+--echo # --start-and-exit with a server that cannot start
+--exec $CHILD --start-and-exit --mysqld=--no-such-option mtr.single > $TAIL_OUT 2>&1 && echo "exit status: 0" || echo "exit status: not 0"
+--exec grep -E "^mtr.single +[[]|^Failed to start|provided no output|Could not open test tool report" $TAIL_OUT
+
+--echo # --start-and-exit with every test skipped
+--exec $CHILD --start-and-exit --skip-test=single mtr.single > $TAIL_OUT 2>&1 && echo "exit status: 0" || echo "exit status: not 0"
+--exec grep -o "ERROR: No servers were started.*" $TAIL_OUT
+
+--echo #### end of a run ####
+
+--echo # the INT that mtr sends its worker at the end is not a warning
+--exec $CHILD mtr.single > $TAIL_OUT 2>&1 || true
+--exec grep -oE "^mtr.single +[[] pass []]" $TAIL_OUT
+--exec grep -c "was killed by signal" $TAIL_OUT || true
+
+--remove_file $TAIL_OUT
+--exec rm -rf $CONF_DIR $MYSQLTEST_VARDIR/tmp/tail_child

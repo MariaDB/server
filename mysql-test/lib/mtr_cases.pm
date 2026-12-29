@@ -255,6 +255,27 @@ our %file_combinations;
 our %skip_combinations;
 our %file_in_overlay;
 
+# Cache of result-directory listings.  For each result dir we read it once and
+# index the .result/.rdiff files by their base test name (the leading run of
+# characters before the first '.' or ','), so collect_one_test_case can look up
+# a test's result files in memory instead of glob-scanning the whole directory
+# once per test (which is O(tests * dirsize)).
+my %resdir_index;
+sub resdir_files($) {
+  my ($dir)= @_;
+  return $resdir_index{$dir} if exists $resdir_index{$dir};
+  my %by_base;
+  if (opendir(my $dh, $dir)) {
+    while (defined(my $f= readdir $dh)) {
+      next unless $f =~ /\.(?:rdiff|result)$/;
+      my ($base)= $f =~ /^([^.,]+)/;
+      push @{$by_base{$base}}, $f if defined $base;
+    }
+    closedir $dh;
+  }
+  return $resdir_index{$dir}= \%by_base;
+}
+
 sub load_suite_object {
   my ($suitename, $suitedir) = @_;
   my $suite;
@@ -322,6 +343,39 @@ sub combinations_from_file($$)
     @combs = ({ skip => 'Requires: ' . basename($filename, '.combinations') }) unless @combs;
   }
   @combs;
+}
+
+#
+# --combination-select=N: keep only the Nth combination of a combination set.
+# A set is what one .combinations file gives to a test, joined with the
+# combinations of its overlay counterpart, so the selection is done here and
+# not when a file is read. N is 1-based, a negative N counts from the end (-1
+# is the last). Only the available combinations are counted: those skipped by
+# a suite.pm are not in the set. A set of one combination has nothing to
+# select from and is left as is. If N is out of range for a set, the test is
+# skipped.
+#
+sub select_combination
+{
+  my ($tinfo, $test_combs, @combs)= @_;
+  return @combs
+    unless defined $::opt_comb_sel and @combs > 1;
+  # A combination forced with test,combination or one whose options the
+  # test already has (from its .opt, suite.opt or --mysqld) is chosen by
+  # make_combinations(); leave the set to it
+  return @combs
+    if grep { $test_combs->{$_->{name}} or
+              (@{$_->{comb_opt}} and
+               My::Options::is_subset($tinfo->{master_opt}, $_->{comb_opt}) and
+               My::Options::is_subset($tinfo->{slave_opt}, $_->{comb_opt})) }
+            @combs;
+  my $n= $::opt_comb_sel;
+  my $i= $n > 0 ? $n - 1 : $n;
+  return ({ skip => "--combination-select=$n is out of range for the ".
+                    scalar(@combs)." combinations ".
+                    join(',', map { $_->{name} } @combs) })
+    if $i >= @combs or $i < -@combs;
+  return ($combs[$i]);
 }
 
 our %disabled;
@@ -412,6 +466,20 @@ sub collect_suite_name($$)
       for (@dirs) {
         m@^.*/(?:mysql-test/suite|$plugin_suitedir_regex)/(.*)$@o or confess $_;
         push @{$suites{$1}}, $_;
+      }
+      # A suite excluded with "!NAME" may be among those of a wildcard. A
+      # name without one is left alone: it may be the suite of a test that
+      # is named on the command line, which an exclusion does not affect.
+      if ($suitename =~ /[*?\[]/)
+      {
+        my @excluded= grep { $::opt_suite_exclude{$_} } keys %suites;
+        for (@excluded)
+        {
+          delete $suites{$_};
+          $::opt_suite_exclude{$_}= 2;
+        }
+        if (%suites)      { $::suite_wildcard_kept++; }
+        elsif (@excluded) { $::suite_wildcard_emptied++; }
       }
     }
   } else {
@@ -895,7 +963,11 @@ sub collect_one_test_case {
   my @cases = ($tinfo);
   for my $comb ($suite->{combinations}, @{$file_combinations{$filename}})
   {
-    @cases = map make_combinations($_, \%test_combs, @{$comb}), @cases;
+    # The selection is done for each case: a combination of an earlier set
+    # may have given it the options of one of this set
+    @cases = map make_combinations($_, \%test_combs,
+                                   select_combination($_, \%test_combs,
+                                                      @{$comb})), @cases;
   }
   my @no_combs = grep { $test_combs{$_} == 1 } keys %test_combs;
   if (@no_combs) {
@@ -953,20 +1025,25 @@ sub collect_one_test_case {
     if ($tinfo->{combinations}) {
       $re = '(?:' . join('|', @{$tinfo->{combinations}}) . ')';
     }
-    my $resdirglob = $suite->{rdir};
-    $resdirglob.= ',' . $suite->{parent}->{rdir} if $suite->{parent};
+    my @resdirs = ($suite->{rdir});
+    push @resdirs, $suite->{parent}->{rdir} if $suite->{parent};
 
     my %files;
-    for (<{$resdirglob}/$tname*.{rdiff,result}>) {
-      my ($path, $combs, $ext) =
-                  m@^(.*)/$tname((?:,$re)*)\.(rdiff|result)$@ or next;
-      my @combs = sort split /,/, $combs;
-      $files{$_} = join '~', (                # sort files by
-        99 - scalar(@combs),                  # number of combinations DESC
-        join(',', sort @combs),               # combination names ASC
-        $path eq $suite->{rdir} ? 1 : 2,      # overlay first
-        $ext eq 'result' ? 1 : 2              # result before rdiff
-      );
+    my ($tbase)= $tname =~ /^([^.,]+)/;   # same base the index is keyed on
+    for my $dir (@resdirs) {
+      my $index= resdir_files($dir);
+      for my $f (@{ $index->{$tbase} || [] }) {
+        my $file = "$dir/$f";
+        my ($path, $combs, $ext) =
+                    $file =~ m@^(.*)/$tname((?:,$re)*)\.(rdiff|result)$@ or next;
+        my @combs = sort split /,/, $combs;
+        $files{$file} = join '~', (           # sort files by
+          99 - scalar(@combs),                # number of combinations DESC
+          join(',', sort @combs),             # combination names ASC
+          $path eq $suite->{rdir} ? 1 : 2,    # overlay first
+          $ext eq 'result' ? 1 : 2            # result before rdiff
+        );
+      }
     }
     my @results = sort { $files{$a} cmp $files{$b} } keys %files;
 

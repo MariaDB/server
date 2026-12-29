@@ -74,7 +74,17 @@ sub searchd_start {
   my $sphinx_config= "$::opt_vardir/my_sphinx.conf";
   my $cmd= "\"$exe_sphinx_indexer\" --config \"$sphinx_config\" test1 > \"$sphinx_log\" 2>&1";
   &::mtr_verbose("cmd: $cmd");
-  system $cmd;
+  if (system $cmd)
+  {
+    # Without the index searchd would start, and the test would fail later
+    # on its queries. The log is moved away with the failed test, so its
+    # contents go into the report.
+    my $how= $? == -1 ? "cannot run it: $!" :
+             ($? & 127) ? "signal ". ($? & 127) : "exit status ". ($? >> 8);
+    $test->{comment}= "Failed to run the sphinx indexer ($how):\n".
+                      (&::mtr_grab_file($sphinx_log) // '');
+    return 1;
+  }
 
   # Then start the searchd daemon.
   my $args;
@@ -95,6 +105,7 @@ sub searchd_start {
      nocore       => 1,
     );
   &::mtr_verbose("Started $sphinx->{proc}");
+  return 0;
 }
 
 sub wait_exp_backoff {

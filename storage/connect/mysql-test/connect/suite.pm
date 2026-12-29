@@ -42,6 +42,7 @@ sub tiny_http_start {
      nocore       => 1,
     );
   &::mtr_verbose("Started $http->{proc}");
+  return 0;
 }
 
 sub tiny_http_wait {

@@ -1,0 +1,12 @@
+# Inner test for the crash report (--head-log, --tail-log, --omit-*): crash the
+# server so the parent mtr dumps the real server error log (a SIGSEGV
+# backtrace) in it.
+--source include/not_windows.inc
+
+--let $pidf=`SELECT @@global.pid_file`
+# mtr.debug runs this test with MYSQLTEST_EXEC_WRAP in the environment, which
+# must not wrap this --exec
+--exec kill -SEGV `cat $pidf`
+
+# wait until the connection is gone
+--source include/wait_until_disconnected.inc

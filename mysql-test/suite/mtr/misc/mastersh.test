@@ -1,0 +1,3 @@
+# Inner test for a failed <test>-master.sh: mastersh-master.sh fails, so mtr
+# must fail the test without starting the server or running this file.
+select 1;
