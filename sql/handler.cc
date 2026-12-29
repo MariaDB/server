@@ -7382,9 +7382,13 @@ int ha_create_or_replace_table_not_allowed(THD *thd, handlerton *hton,
   {
     if (!table_list->table)                      // False if locked
     {
+     /*
+       For a GTT, open the definition. Foreign keys reference the
+       definition, and the check must not create a GTT instance.
+     */
       Open_table_context ot_ctx{
         thd, MYSQL_OPEN_IGNORE_FLUSH | MYSQL_OPEN_HAS_MDL_LOCK |
-        MYSQL_LOCK_IGNORE_TIMEOUT
+        MYSQL_LOCK_IGNORE_TIMEOUT | MYSQL_OPEN_GTT_DEFINITION
       };
 
       /* Avoid reading sequence table values */

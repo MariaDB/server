@@ -7336,12 +7336,19 @@ bool check_global_access(THD *thd, privilege_t want_access, bool no_errors)
 /**
   Checks foreign key's parent table access.
 
+  Also checks that no parent table is a GTT definition. A GTT definition
+  never has any rows, so a foreign key to it can never be satisfied.
+  A metadata lock is taken on each parent table and kept to the end of
+  the transaction, so that the parent cannot be replaced by a GTT
+  before the table is created.
+
   @param thd	       [in]	Thread handler
   @param create_info   [in]     Create information (like MAX_ROWS, ENGINE or
                                 temporary table flag)
   @param alter_info    [in]     Initial list of columns and indexes for the
                                 table to be created
   @param create_db     [in]     Database of the created table
+  @param create_name   [in]     Name of the created table
 
   @retval
    false  ok.
@@ -7351,7 +7358,8 @@ bool check_global_access(THD *thd, privilege_t want_access, bool no_errors)
 bool check_fk_parent_table_access(THD *thd,
                                   HA_CREATE_INFO *create_info,
                                   Alter_info *alter_info,
-                                  const LEX_CSTRING &create_db)
+                                  const LEX_CSTRING &create_db,
+                                  const LEX_CSTRING &create_name)
 {
   Key *key;
   List_iterator<Key> key_iterator(alter_info->key_list);
@@ -7422,6 +7430,28 @@ bool check_fk_parent_table_access(THD *thd,
                 thd->security_ctx->priv_user,
                 thd->security_ctx->host_or_ip,
                 db_name.str, table_name.str);
+        return true;
+      }
+
+      if (Lex_ident_db(db_name).streq(create_db) &&
+          Lex_ident_table(table_name).streq(create_name))
+      {
+        /*
+          The foreign key references the table itself. The table that
+          will be referenced is the new table, not any old table with
+          the same name.
+        */
+        continue;
+      }
+      if (!thd->mdl_context.MDL_ACQUIRE_LOCK(MDL_key::TABLE,
+                                             db_name.str, table_name.str,
+                                             MDL_SHARED, MDL_TRANSACTION,
+                                             thd->variables.lock_wait_timeout))
+        return true;
+      if (ha_table_exists(thd, &db_name, &table_name) ==
+          TABLE_TYPE_GLOBAL_TEMPORARY)
+      {
+        my_error(ER_CANNOT_ADD_FOREIGN, MYF(0), table_name.str);
         return true;
       }
     }
@@ -10016,7 +10046,8 @@ bool create_table_precheck(THD *thd, TABLE_LIST *tables,
   }
 
   if (check_fk_parent_table_access(thd, &lex->create_info, &lex->alter_info,
-                                   create_table->db))
+                                   create_table->db,
+                                   create_table->table_name))
     goto err;
 
   error= FALSE;

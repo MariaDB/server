@@ -2392,3 +2392,176 @@ disconnect con1;
 connection default;
 drop view view_gtt;
 drop table tmp_gtt_preserve;
+#
+# A foreign key cannot reference a GTT
+#
+create global temporary table tmp_gtt_parent (id int primary key)
+engine=innodb on commit preserve rows;
+create table base_parent (id int primary key) engine=innodb;
+create table base_child (id int primary key, pid int,
+foreign key (pid) references tmp_gtt_parent (id)) engine=innodb;
+ERROR HY000: Cannot add foreign key constraint for `tmp_gtt_parent`
+create table base_child (id int primary key,
+pid int references tmp_gtt_parent (id)) engine=innodb;
+ERROR HY000: Cannot add foreign key constraint for `tmp_gtt_parent`
+create table base_child (id int primary key, pid int,
+foreign key (pid) references test.tmp_gtt_parent (id)) engine=innodb;
+ERROR HY000: Cannot add foreign key constraint for `tmp_gtt_parent`
+create table base_child (id int primary key, pid int, gtt_pid int,
+foreign key (pid) references base_parent (id),
+foreign key (gtt_pid) references tmp_gtt_parent (id)) engine=innodb;
+ERROR HY000: Cannot add foreign key constraint for `tmp_gtt_parent`
+create table base_child (id int primary key, pid int,
+foreign key (pid) references tmp_gtt_parent (id)) engine=innodb
+select 1 as id, 1 as pid;
+ERROR HY000: Cannot add foreign key constraint for `tmp_gtt_parent`
+create or replace table base_parent (id int primary key, pid int,
+foreign key (pid) references tmp_gtt_parent (id)) engine=innodb;
+ERROR HY000: Cannot add foreign key constraint for `tmp_gtt_parent`
+show create table base_parent;
+Table	Create Table
+base_parent	CREATE TABLE `base_parent` (
+  `id` int(11) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+set foreign_key_checks= 0;
+create table base_child (id int primary key, pid int,
+foreign key (pid) references tmp_gtt_parent (id)) engine=innodb;
+ERROR HY000: Cannot add foreign key constraint for `tmp_gtt_parent`
+# A parent that does not exist is allowed
+create table base_child (id int primary key, pid int,
+foreign key (pid) references base_no_such_parent (id)) engine=innodb;
+drop table base_child;
+set foreign_key_checks= 1;
+# ALTER TABLE ... ADD FOREIGN KEY
+create table base_child (id int primary key, pid int) engine=innodb;
+alter table base_child add foreign key (pid) references tmp_gtt_parent (id);
+ERROR HY000: Cannot add foreign key constraint for `tmp_gtt_parent`
+alter table base_child add foreign key (pid) references tmp_gtt_parent (id),
+algorithm=copy;
+ERROR HY000: Cannot add foreign key constraint for `tmp_gtt_parent`
+set foreign_key_checks= 0;
+alter table base_child add foreign key (pid) references tmp_gtt_parent (id),
+algorithm=inplace;
+ERROR HY000: Cannot add foreign key constraint for `tmp_gtt_parent`
+set foreign_key_checks= 1;
+alter table base_child add foreign key (pid) references base_parent (id);
+show create table base_child;
+Table	Create Table
+base_child	CREATE TABLE `base_child` (
+  `id` int(11) NOT NULL,
+  `pid` int(11) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `pid` (`pid`),
+  CONSTRAINT `1` FOREIGN KEY (`pid`) REFERENCES `base_parent` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+drop table base_child;
+# A table that references itself can replace a GTT
+create global temporary table base_self_ref (id int primary key)
+engine=innodb on commit preserve rows;
+create or replace table base_self_ref (id int primary key, pid int,
+foreign key (pid) references base_self_ref (id)) engine=innodb;
+show create table base_self_ref;
+Table	Create Table
+base_self_ref	CREATE TABLE `base_self_ref` (
+  `id` int(11) NOT NULL,
+  `pid` int(11) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `pid` (`pid`),
+  CONSTRAINT `1` FOREIGN KEY (`pid`) REFERENCES `base_self_ref` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+insert into base_self_ref values (1, null), (2, 1);
+insert into base_self_ref values (3, 4);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`base_self_ref`, CONSTRAINT `1` FOREIGN KEY (`pid`) REFERENCES `base_self_ref` (`id`))
+drop table base_self_ref;
+# A GTT cannot reference itself
+create global temporary table tmp_gtt_self_ref (id int primary key, pid int,
+foreign key (pid) references tmp_gtt_self_ref (id)) engine=innodb;
+ERROR HY000: Cannot add foreign key constraint for `GLOBAL TEMPORARY TABLE`
+# Prepared statement, the parent changes between executions
+prepare stmt from 'create table base_child (id int primary key, pid int,
+  foreign key (pid) references tmp_gtt_parent (id)) engine=innodb';
+ERROR HY000: Cannot add foreign key constraint for `tmp_gtt_parent`
+prepare stmt from 'create table base_child (id int primary key, pid int,
+  foreign key (pid) references base_parent (id)) engine=innodb';
+create or replace global temporary table base_parent (id int primary key)
+engine=innodb on commit preserve rows;
+execute stmt;
+ERROR HY000: Cannot add foreign key constraint for `base_parent`
+drop table if exists base_child;
+Warnings:
+Note	1051	Unknown table 'test.base_child'
+create or replace table base_parent (id int primary key) engine=innodb;
+execute stmt;
+show create table base_child;
+Table	Create Table
+base_child	CREATE TABLE `base_child` (
+  `id` int(11) NOT NULL,
+  `pid` int(11) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `pid` (`pid`),
+  CONSTRAINT `1` FOREIGN KEY (`pid`) REFERENCES `base_parent` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+drop table base_child;
+create or replace global temporary table base_parent (id int primary key)
+engine=innodb on commit preserve rows;
+execute stmt;
+ERROR HY000: Cannot add foreign key constraint for `base_parent`
+show tables like 'base_child';
+Tables_in_test (base_child)
+deallocate prepare stmt;
+create or replace table base_parent (id int primary key) engine=innodb;
+# A referenced base table cannot be replaced by a GTT
+create table base_child (id int primary key, pid int,
+foreign key (pid) references base_parent (id)) engine=innodb;
+create or replace global temporary table base_parent (id int primary key)
+engine=innodb on commit preserve rows;
+ERROR 42000: Cannot CREATE OR REPLACE a table referenced in a foreign key constraint (`test`.`base_child`, CONSTRAINT `1` FOREIGN KEY (`pid`) REFERENCES `test`.`base_parent` (`id`))
+set foreign_key_checks= 0;
+create or replace global temporary table base_parent (id int primary key)
+engine=innodb on commit preserve rows;
+ERROR 42000: Cannot CREATE OR REPLACE a table referenced in a foreign key constraint (`test`.`base_child`, CONSTRAINT `1` FOREIGN KEY (`pid`) REFERENCES `test`.`base_parent` (`id`))
+# With foreign_key_checks= 0 the parent can be dropped and a GTT
+# created with the same name. The child then cannot get any rows.
+drop table base_parent;
+create global temporary table base_parent (id int primary key)
+engine=innodb on commit preserve rows;
+set foreign_key_checks= 1;
+insert into base_parent values (1);
+insert into base_child values (1, 1);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`base_child`, CONSTRAINT `1` FOREIGN KEY (`pid`) REFERENCES `base_parent` (`id`))
+update base_parent set id= 2;
+delete from base_parent;
+select * from base_child;
+id	pid
+truncate table base_parent;
+drop table base_parent;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+#
+# CREATE OR REPLACE checks the foreign keys of the GTT definition,
+# both without and with an instance of the GTT
+#
+create or replace table base_parent (id int primary key) engine=innodb;
+ERROR 42000: Cannot CREATE OR REPLACE a table referenced in a foreign key constraint (`test`.`base_child`, CONSTRAINT `1` FOREIGN KEY (`pid`) REFERENCES `test`.`base_parent` (`id`))
+create or replace global temporary table base_parent (id int primary key)
+engine=innodb on commit preserve rows;
+ERROR 42000: Cannot CREATE OR REPLACE a table referenced in a foreign key constraint (`test`.`base_child`, CONSTRAINT `1` FOREIGN KEY (`pid`) REFERENCES `test`.`base_parent` (`id`))
+insert into base_parent values (1);
+create or replace table base_parent (id int primary key) engine=innodb;
+ERROR 42000: Cannot CREATE OR REPLACE a table referenced in a foreign key constraint (`test`.`base_child`, CONSTRAINT `1` FOREIGN KEY (`pid`) REFERENCES `test`.`base_parent` (`id`))
+set foreign_key_checks= 0;
+create or replace table base_parent (id int primary key) engine=innodb;
+ERROR 42000: Cannot CREATE OR REPLACE a table referenced in a foreign key constraint (`test`.`base_child`, CONSTRAINT `1` FOREIGN KEY (`pid`) REFERENCES `test`.`base_parent` (`id`))
+set foreign_key_checks= 1;
+select * from base_parent;
+id
+1
+show create table base_parent;
+Table	Create Table
+base_parent	CREATE GLOBAL TEMPORARY TABLE `base_parent` (
+  `id` int(11) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci ON COMMIT PRESERVE ROWS
+truncate table base_parent;
+drop table base_child;
+drop table base_parent, tmp_gtt_parent;
