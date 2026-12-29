@@ -254,6 +254,12 @@ static char *process_str_arg(CHARSET_INFO *cs, char *to, const char *end,
     }
   }
 
+  /*
+    The minimum field width is a lower bound on the printed length, not an
+    upper one, so it has to be capped at the space left in the buffer as well.
+  */
+  set_if_smaller(length, left_len - 1);
+
   plen= my_well_formed_length(cs, par, par + plen, width, &well_formed_error);
   if (escaped_arg)
   {
@@ -286,12 +292,13 @@ static char *process_str_arg(CHARSET_INFO *cs, char *to, const char *end,
 
 static char *process_bin_arg(char *to, char *end, size_t width, char *par)
 {
+  size_t to_length= (size_t) (end - to);
   DBUG_ASSERT(to <= end);
-  if (to + width + 1 > end)
-    width= end - to - 1;  /* sign doesn't matter */
+  if (!to_length)
+    return to;                                /* No room left in the buffer */
+  set_if_smaller(width, to_length - 1);
   memmove(to, par, width);
-  to+= width;
-  return to;
+  return to + width;
 }
 
 
@@ -302,17 +309,31 @@ static char *process_bin_arg(char *to, char *end, size_t width, char *par)
 static char *process_dbl_arg(char *to, char *end, size_t width,
                              double par, char arg_type)
 {
+  char buff[FLOATING_POINT_BUFFER];
+  size_t length, to_length= (size_t) (end - to);
+
+  if (!to_length)
+    return to;                                /* No room left in the buffer */
+
   if (width == MAX_WIDTH)
     width= FLT_DIG; /* width not set, use default */
   else if (width >= FLOATING_POINT_DECIMALS)
     width= FLOATING_POINT_DECIMALS - 1; /* max.precision for my_fcvt() */
-  width= MY_MIN(width, (size_t)(end-to) - 1);
-  
+
+  /*
+    my_fcvt() and my_gcvt() want FLOATING_POINT_BUFFER bytes and cannot be
+    told where the output buffer ends, so convert aside and copy back only
+    what fits.  For 'f' the width is a precision, not a bound on the length:
+    the integer part alone can be 309 digits.
+  */
   if (arg_type == 'f')
-    to+= my_fcvt(par, (int)width , to, NULL);
+    length= my_fcvt(par, (int) width, buff, NULL);
   else
-    to+= my_gcvt(par, MY_GCVT_ARG_DOUBLE, (int) width , to, NULL);
-  return to;
+    length= my_gcvt(par, MY_GCVT_ARG_DOUBLE, (int) width, buff, NULL);
+
+  set_if_smaller(length, to_length);
+  memcpy(to, buff, length);
+  return to + length;
 }
 
 

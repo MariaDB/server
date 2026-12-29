@@ -61,7 +61,7 @@ static void test_many(const char **res, const char *fmt, ...)
 
 int main(void)
 {
-  plan(45);
+  plan(48);
 
   test1("Constant string",
         "Constant string");
@@ -198,6 +198,14 @@ int main(void)
         "F with a width (ignored) and precision: <%10.5f>", 12.3456789);
   test1("G with a width (ignored) and precision: <12.35>",
         "G with a width (ignored) and precision: <%10.5g>", 12.3456789);
+
+  /* The size of the output buffer wins over the printed length */
+  test_w_len("        x",
+         10, "%20s", "x");
+  test_w_len("100000000",
+         10, "%f", 1e300);
+  test_w_len("123456789",
+         10, "123456789%.4sB", "wxyz");
 
   return exit_status();
 }
