@@ -1021,7 +1021,6 @@ void log_t::set_archive(my_bool archive, THD *thd) noexcept
     const char *new_name= arch_name.c_str();
     if (!archive)
     {
-      ut_ad(wait_lsn - checkpoint < max_checkpoint_age);
       std::swap(old_name, new_name);
       std::string spare{get_archive_path(first_lsn + capacity())};
       if (!get_sequence_bit(checkpoint))
