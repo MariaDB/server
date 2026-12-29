@@ -10658,10 +10658,7 @@ SELECT_LEX_UNIT *LEX::parsed_select_expr_cont(SELECT_LEX_UNIT *unit,
         wrapper. Only then can fix_distinct()/reset_distinct() scan the new
         outer chain instead of the pre-wrap selects that now belong to the
         derived table's inner unit. Otherwise union_distinct is left pointing
-        into the inner unit (stale, non-NULL). Since optimize_bag_operation()
-        is skipped in Oracle mode, that value survives to execution and makes
-        the outer result temp table de-duplicating (MY_TEST(union_distinct)),
-        dropping rows that a trailing UNION ALL must keep.
+        into the inner unit (stale, non-NULL).
       */
       unit->register_select_chain(last);
       unit->fix_distinct();
