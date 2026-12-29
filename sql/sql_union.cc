@@ -700,7 +700,7 @@ int select_unit_ext::send_data(List<Item> &values)
     /* set duplicate counter to 1 */
     duplicate_cnt->store((longlong) 1, 1);
     /* set the other counter to 0 */
-    if (curr_op_type == INTERSECT_ALL)
+    if (additional_cnt)
       additional_cnt->store((longlong) 0, 1);
   }
 
@@ -2183,6 +2183,41 @@ void st_select_lex_unit::optimize_bag_operation(bool is_outer_distinct)
 
 
 /**
+  Prepare the table with the result of the unit for the next execution: empty
+  it and enable its indexes if needed
+
+  @retval
+    true   on error, already reported
+    false  otherwise
+*/
+
+bool st_select_lex_unit::reset_union_table()
+{
+  /*
+    force_enable_index_if_needed() also sets is_index_enabled, so call it even
+    if the table is not created yet
+  */
+  bool enable_indexes= union_result->force_enable_index_if_needed() ||
+                       union_distinct;
+  if (!table->is_created())
+    return false;
+
+  int error= table->file->ha_delete_all_rows();
+  if (!error && enable_indexes)
+  {
+    error= table->file->ha_enable_indexes(key_map(table->s->keys), false);
+    table->no_keyread= 0;
+  }
+  if (unlikely(error))
+  {
+    table->file->print_error(error, MYF(0));
+    return true;
+  }
+  return false;
+}
+
+
+/**
   Run optimization phase.
 
   @return false unit successfully passed optimization phase.
@@ -2212,19 +2247,10 @@ bool st_select_lex_unit::optimize()
         item->assigned(0); // We will reinit & rexecute unit
         item->reset();
       }
+      if (reset_union_table())
+        DBUG_RETURN(TRUE);
       if (table->is_created())
-      {
-        table->file->ha_delete_all_rows();
         table->file->info(HA_STATUS_VARIABLE);
-      }
-      /* re-enabling indexes for next subselect iteration */
-      if ((union_result->force_enable_index_if_needed() || union_distinct))
-      {
-        if(table->file->ha_enable_indexes(key_map(table->s->keys), false))
-          DBUG_ASSERT(0);
-        else
-          table->no_keyread= 0;
-      }
     }
     for (SELECT_LEX *sl= select_cursor; sl; sl= sl->next_select())
     {
@@ -2351,10 +2377,11 @@ bool st_select_lex_unit::exec()
   {
     union_result->init();
     if (uncacheable & UNCACHEABLE_DEPENDENT &&
-        union_result->table && union_result->table->is_created())
+        union_result->table && union_result->table->is_created() &&
+        reset_union_table())
     {
-      union_result->table->file->ha_delete_all_rows();
-      union_result->table->file->ha_enable_indexes(key_map(table->s->keys), false);
+      saved_error= true;
+      DBUG_RETURN(true);
     }
   }
 

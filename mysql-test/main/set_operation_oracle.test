@@ -212,10 +212,12 @@ with recursive c as (select 1 as n from dual union all select * from (with c as 
 
 --echo # INTERSECT after the first recursive select has the higher priority
 let $q1= with recursive c(n) as (select 1 from dual union select n+1 from c where n < 3 intersect select 2 from dual) select n from c;
+let $q2= with recursive c(n) as (select 1 from dual union all select n+1 from c where n < 3 intersect all select 2 from dual) select n from c;
 let $q3= with recursive c(n) as (select 1 from dual union select n+1 from c where n < 3 intersect select 2 from dual union select n+1 from c where n < 4 intersect select 3 from dual) select n from c;
 eval $q1 order by n;
+eval $q2 order by n;
 eval $q3 order by n;
-eval prepare s from '$q1 order by n';
+eval prepare s from '$q2 order by n';
 execute s;
 execute s;
 eval prepare s from '$q3 order by n';
@@ -226,6 +228,7 @@ select n from v1 order by n;
 drop view v1;
 set sql_mode=default;
 eval $q1 order by n;
+eval $q2 order by n;
 eval $q3 order by n;
 set sql_mode=oracle;
 --echo # INTERSECT with the first recursive select as its second operand

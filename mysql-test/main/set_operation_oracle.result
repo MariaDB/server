@@ -423,12 +423,16 @@ with recursive c(n) as (select 1 from dual union select n+1 from c where n < 3 i
 n
 1
 2
+with recursive c(n) as (select 1 from dual union all select n+1 from c where n < 3 intersect all select 2 from dual) select n from c order by n;
+n
+1
+2
 with recursive c(n) as (select 1 from dual union select n+1 from c where n < 3 intersect select 2 from dual union select n+1 from c where n < 4 intersect select 3 from dual) select n from c order by n;
 n
 1
 2
 3
-prepare s from 'with recursive c(n) as (select 1 from dual union select n+1 from c where n < 3 intersect select 2 from dual) select n from c order by n';
+prepare s from 'with recursive c(n) as (select 1 from dual union all select n+1 from c where n < 3 intersect all select 2 from dual) select n from c order by n';
 execute s;
 n
 1
@@ -456,6 +460,10 @@ n
 drop view v1;
 set sql_mode=default;
 with recursive c(n) as (select 1 from dual union select n+1 from c where n < 3 intersect select 2 from dual) select n from c order by n;
+n
+1
+2
+with recursive c(n) as (select 1 from dual union all select n+1 from c where n < 3 intersect all select 2 from dual) select n from c order by n;
 n
 1
 2

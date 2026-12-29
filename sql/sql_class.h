@@ -6840,8 +6840,8 @@ public:
   The class used when processing rows produced by operands of query expressions
   containing INTERSECT ALL and/or EXCEPT all operations. One or two extra fields
   of the temporary to store the rows of the partial and final result can be employed.
-  Both of them contain counters. The second additional field is used only when
-  the processed query expression contains INTERSECT ALL.
+  One contains the duplicate counters. The other is used only when the processed
+  query expression contains INTERSECT, see additional_cnt.
 
   Consider how these extra fields are used.
 
@@ -6937,7 +6937,7 @@ class select_unit_ext :public select_unit
 public:
   select_unit_ext(THD *thd_arg):
     select_unit(thd_arg), increment(0), is_index_enabled(TRUE), 
-    curr_op_type(UNSPECIFIED)
+    curr_op_type(UNSPECIFIED), duplicate_cnt(NULL), additional_cnt(NULL)
   {
   };
   int send_data(List<Item> &items) override;
@@ -6967,8 +6967,9 @@ public:
   */ 
   Field *duplicate_cnt;
   /* 
-    Points to the extra field of the temporary table where additional
-    counters used only for INTERSECT ALL operations are stored
+    Points to the extra field of the temporary table where the counters of
+    INTERSECT ALL and the step numbers of INTERSECT DISTINCT are stored.
+    NULL if there is no INTERSECT.
   */
   Field *additional_cnt;
 };

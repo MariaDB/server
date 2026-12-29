@@ -1026,6 +1026,7 @@ public:
   bool prepare(TABLE_LIST *derived_arg, select_result *sel_result,
                ulonglong additional_options);
   bool optimize();
+  bool reset_union_table();
   void optimize_bag_operation(bool is_outer_distinct);
   bool exec();
   bool exec_recursive();

@@ -4251,4 +4251,40 @@ WITH RECURSIVE x AS (
     SELECT  1 > ( WITH cte AS ( SELECT 1 FROM x )  SELECT 1 FROM cte ) )
   SELECT 1 FROM x;
 
+--echo # MDEV-44684 Assertion in select_unit_ext::send_eof with INTERSECT ALL in a recursive CTE
+
+let $q= with recursive c as
+  (select 1 as n union select n+1 from c where n < 3 intersect all select 2)
+select * from c;
+eval $q;
+eval prepare s from "$q";
+execute s;
+execute s;
+deallocate prepare s;
+
+with recursive c as
+  (select 1 as n union
+   select * from (select n+1 from c where n < 5
+                  intersect all (select 2 union select 3)) t)
+select * from c;
+
+--echo # Duplicates are kept in each iteration
+with recursive c as
+  (select 1 as n, 1 as l union all select 1, 1 union all
+   select * from (select n, l+1 from c where l < 4 except all select 7, 7) t)
+select l, count(*) from c group by l;
+
+--echo # Counters of the previous execution must not be reused
+create table t1 (a int);
+insert into t1 values (1),(2),(3);
+with recursive c as
+  (select 0 as n union all
+   select * from (select n+1 from c where n < 3 intersect select a from t1
+                  intersect all select a from t1 except all select 9) t)
+select * from c;
+select a from t1
+  where exists (select t1.a intersect select t1.a from t1 t
+                intersect all select t1.a from t1 t except all select 9);
+drop table t1;
+
 --echo # End of 10.11 tests
