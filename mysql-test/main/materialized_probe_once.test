@@ -1,0 +1,13 @@
+--echo # MDEV-44581 reuse the evaluated materialized subquery probe
+--disable_ps2_protocol
+SET @saved_optimizer_switch= @@optimizer_switch;
+SET optimizer_switch='in_to_exists=off,materialization=on,subquery_cache=off';
+CREATE TABLE t1 (id INT PRIMARY KEY, p VARCHAR(8));
+INSERT INTO t1 VALUES (1,'a'),(2,'b'),(3,'c'),(4,NULL),(5,'a');
+SET @calls=0;
+SELECT COUNT(*) FROM t1 o WHERE CONCAT(o.p,IF(@calls:=@calls+1,'',''))
+  NOT IN (SELECT i.p FROM t1 i WHERE i.id=1);
+SELECT @calls;
+DROP TABLE t1;
+SET optimizer_switch= @saved_optimizer_switch;
+--enable_ps2_protocol
