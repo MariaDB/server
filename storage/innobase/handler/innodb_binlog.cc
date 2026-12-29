@@ -4966,6 +4966,7 @@ innodb_binlog_purge_low(handler_binlog_purge_info *purge_info,
   ut_ad(by_date || by_size || by_name);
   ut_a(limit_file_no <= active);
   ut_a(limit_file_no <= first_open_binlog_file_no);
+  ut_ad(limit_file_no != ~(uint64_t)0);
 
   mysql_mutex_assert_owner(&purge_binlog_mutex);
   size_t loc_total_size= total_binlog_used_size;
@@ -4987,6 +4988,8 @@ innodb_binlog_purge_low(handler_binlog_purge_info *purge_info,
       else
         sql_print_warning("InnoDB: Failed to stat() when trying to purge "
                           "binlog file '%s' (errno: %d)", filename, my_errno);
+      if (file_no >= limit_file_no)
+        break;
       continue;
     }
 
@@ -5054,6 +5057,15 @@ static void
 innodb_binlog_autopurge(uint64_t first_open_file_no, LF_PINS *pins)
 {
   handler_binlog_purge_info purge_info;
+  if (UNIV_UNLIKELY(first_open_file_no == ~(uint64_t)0))
+  {
+    /*
+      Don't attempt to purge anything when we haven't even opened any binlog
+      files yet (eg. just after RESET MASTER), or we might try to purge the
+      first pre-allocated empty file before even starting to use it.
+    */
+    return;
+  }
 #ifdef HAVE_REPLICATION
   extern bool ha_binlog_purge_info(handler_binlog_purge_info *out_info);
   bool can_purge= ha_binlog_purge_info(&purge_info);

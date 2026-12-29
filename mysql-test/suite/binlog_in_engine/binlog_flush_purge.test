@@ -269,6 +269,13 @@ BACKUP STAGE BLOCK_COMMIT;
 BACKUP STAGE END;
 
 
+--echo *** MDEV-44069: RESET MASTER hang with small max_binlog_total_size
+SET @old_max_size= @@GLOBAL.max_binlog_total_size;
+SET GLOBAL max_binlog_total_size= 1;
+RESET MASTER;
+SET GLOBAL max_binlog_total_size= @old_max_size;
+
+
 DROP TABLE t1;
 
 # No need to restore @@GLOBAL.slave_connections_needed_for_purge, as we
