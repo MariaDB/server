@@ -5739,4 +5739,101 @@ having insert(m, 1, 0, cast('x' as binary)) <> '' and char_length(m) = 1;
 h	m
 D0B4	д
 drop table t1;
+#
+# MDEV-42268 Preserve NULL and the character set of stored CHR() calls
+#
+SET NAMES latin1;
+SELECT CHR(NULL) AS c, CHR(NULL) IS NULL, CHAR(NULL) IS NULL;
+c	CHR(NULL) IS NULL	CHAR(NULL) IS NULL
+NULL	1	0
+CREATE VIEW v1 AS SELECT CHR(NULL) AS c;
+CREATE TABLE t1 (a INT, b VARCHAR(4) DEFAULT (CHR(NULL)),
+c VARBINARY(4) AS (CHR(a)), KEY (c),
+CHECK (CHR(a) IS NULL OR COALESCE(a, 0) > 0)) ENGINE=MyISAM;
+FLUSH TABLES;
+SELECT c, c IS NULL FROM v1;
+c	c IS NULL
+NULL	1
+SHOW CREATE VIEW v1;
+View	Create View	character_set_client	collation_connection
+v1	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v1` AS select oracle_schema.trim(both char(NULL using latin1) from char(NULL using latin1)) AS `c`	latin1	latin1_swedish_ci
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` int(11) DEFAULT NULL,
+  `b` varchar(4) DEFAULT trim_oracle(both char(NULL using latin1) from char(NULL using latin1)),
+  `c` varbinary(4) GENERATED ALWAYS AS (trim_oracle(both char(NULL using latin1) from char(`a` using latin1))) VIRTUAL,
+  KEY `c` (`c`),
+  CONSTRAINT `CONSTRAINT_1` CHECK (trim_oracle(both char(NULL using latin1) from char(`a` using latin1)) is null or coalesce(`a`,0) > 0)
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+INSERT INTO t1 (a) VALUES (NULL),(32),(65),(233);
+INSERT INTO t1 (a) VALUES (0);
+ERROR 23000: CONSTRAINT `CONSTRAINT_1` failed for `test`.`t1`
+SELECT a, b IS NULL, HEX(c), c IS NULL FROM t1 ORDER BY a;
+a	b IS NULL	HEX(c)	c IS NULL
+NULL	1	NULL	1
+32	1	20	0
+65	1	41	0
+233	1	E9	0
+CREATE DATABASE db_chr CHARACTER SET utf8mb4;
+USE db_chr;
+FLUSH TABLES;
+SELECT a, HEX(c) FROM test.t1 WHERE a=233;
+a	HEX(c)
+233	E9
+CHECK TABLE test.t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SET sql_mode='ORACLE';
+CREATE TABLE t1 (a INT, c VARBINARY(4) AS (CHR(a+0)));
+DROP TABLE t1;
+INSERT INTO t1(a) VALUES (NULL),(0),(255),(0x41FF),(0x01000000);
+SELECT a, HEX(c), HEX(CHR(a)) FROM t1 ORDER BY a;
+a	HEX(c)	HEX(CHR(a))
+NULL	NULL	NULL
+0	00	00
+255		
+16895	41	41
+16777216	01000000	01000000
+Warnings:
+Warning	1300	Invalid utf8mb4 character string: 'FF0000'
+Warning	1300	Invalid utf8mb4 character string: 'FF0000'
+Warning	1300	Invalid utf8mb4 character string: 'FF'
+Warning	1300	Invalid utf8mb4 character string: 'FF'
+DROP TABLE t1;
+SET sql_mode='';
+CREATE SEQUENCE s1 START WITH 255;
+CREATE VIEW v1 AS SELECT CHR(NEXT VALUE FOR s1) AS c;
+FLUSH TABLES;
+SELECT LENGTH(c) FROM v1;
+LENGTH(c)
+0
+Warnings:
+Warning	1300	Invalid utf8mb4 character string: 'FF0000'
+SELECT PREVIOUS VALUE FOR s1;
+PREVIOUS VALUE FOR s1
+255
+SELECT HEX(c) FROM v1;
+HEX(c)
+0100
+SELECT PREVIOUS VALUE FOR s1;
+PREVIOUS VALUE FOR s1
+256
+ALTER SEQUENCE s1 RESTART WITH 255;
+SET sql_mode='STRICT_ALL_TABLES';
+SELECT LENGTH(c) FROM v1;
+LENGTH(c)
+NULL
+Warnings:
+Warning	1300	Invalid utf8mb4 character string: 'FF0000'
+SELECT PREVIOUS VALUE FOR s1;
+PREVIOUS VALUE FOR s1
+255
+SET sql_mode=DEFAULT;
+DROP VIEW v1;
+DROP SEQUENCE s1;
+USE test;
+DROP DATABASE db_chr;
+DROP TABLE t1;
+DROP VIEW v1;
 # End of 10.11 tests

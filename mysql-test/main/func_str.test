@@ -2665,4 +2665,66 @@ select hex(max(c)) as h, max(c) as m from t1
   having insert(m, 1, 0, cast('x' as binary)) <> '' and char_length(m) = 1;
 drop table t1;
 
+--echo #
+--echo # MDEV-42268 Preserve NULL and the character set of stored CHR() calls
+--echo #
+SET NAMES latin1;
+SELECT CHR(NULL) AS c, CHR(NULL) IS NULL, CHAR(NULL) IS NULL;
+CREATE VIEW v1 AS SELECT CHR(NULL) AS c;
+CREATE TABLE t1 (a INT, b VARCHAR(4) DEFAULT (CHR(NULL)),
+                 c VARBINARY(4) AS (CHR(a)), KEY (c),
+                 CHECK (CHR(a) IS NULL OR COALESCE(a, 0) > 0)) ENGINE=MyISAM;
+FLUSH TABLES;
+SELECT c, c IS NULL FROM v1;
+SHOW CREATE VIEW v1;
+SHOW CREATE TABLE t1;
+INSERT INTO t1 (a) VALUES (NULL),(32),(65),(233);
+--error ER_CONSTRAINT_FAILED
+INSERT INTO t1 (a) VALUES (0);
+SELECT a, b IS NULL, HEX(c), c IS NULL FROM t1 ORDER BY a;
+CREATE DATABASE db_chr CHARACTER SET utf8mb4;
+# Keep mysqltest helper objects in the current database.
+--disable_service_connection
+USE db_chr;
+FLUSH TABLES;
+SELECT a, HEX(c) FROM test.t1 WHERE a=233;
+CHECK TABLE test.t1;
+SET sql_mode='ORACLE';
+CREATE TABLE t1 (a INT, c VARBINARY(4) AS (CHR(a+0)));
+# Replay the stored expression in Oracle mode.
+let $ddl= query_get_value(SHOW CREATE TABLE t1, Create Table, 1);
+DROP TABLE t1;
+--disable_query_log
+eval $ddl;
+--enable_query_log
+INSERT INTO t1(a) VALUES (NULL),(0),(255),(0x41FF),(0x01000000);
+# Compare the stored value with a direct CHR() call.
+--disable_view_protocol
+SELECT a, HEX(c), HEX(CHR(a)) FROM t1 ORDER BY a;
+--enable_view_protocol
+DROP TABLE t1;
+SET sql_mode='';
+CREATE SEQUENCE s1 START WITH 255;
+CREATE VIEW v1 AS SELECT CHR(NEXT VALUE FOR s1) AS c;
+FLUSH TABLES;
+# Each execution advances the sequence.
+--disable_ps2_protocol
+SELECT LENGTH(c) FROM v1;
+SELECT PREVIOUS VALUE FOR s1;
+SELECT HEX(c) FROM v1;
+SELECT PREVIOUS VALUE FOR s1;
+ALTER SEQUENCE s1 RESTART WITH 255;
+SET sql_mode='STRICT_ALL_TABLES';
+SELECT LENGTH(c) FROM v1;
+SELECT PREVIOUS VALUE FOR s1;
+--enable_ps2_protocol
+SET sql_mode=DEFAULT;
+DROP VIEW v1;
+DROP SEQUENCE s1;
+USE test;
+--enable_service_connection
+DROP DATABASE db_chr;
+DROP TABLE t1;
+DROP VIEW v1;
+
 --echo # End of 10.11 tests
