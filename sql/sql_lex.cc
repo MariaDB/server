@@ -6399,6 +6399,103 @@ SELECT_LEX::attach_selects_chain(SELECT_LEX *first_sel,
   DBUG_RETURN(unit);
 }
 
+/**
+  Wrap the selects from 'first' to 'last' of 'unit' into a derived table
+
+  @param prev  the select before 'first', NULL if there is none
+
+  @return the wrapper, NULL on error
+*/
+
+SELECT_LEX *LEX::wrap_selects_of_unit(SELECT_LEX_UNIT *unit, SELECT_LEX *prev,
+                                      SELECT_LEX *first, SELECT_LEX *last)
+{
+  SELECT_LEX *next= last->next_select();
+  last->cut_next();
+  SELECT_LEX *wrapper= create_priority_nest(first, prev);
+  if (!wrapper)
+    return NULL;
+  if (next)
+    wrapper->link_neighbour(next);
+  /*
+    Register the wrapper first: fix_distinct() scans the selects of the unit
+    and must not leave union_distinct pointing into the derived table.
+  */
+  if (!prev)
+    unit->register_select_chain(wrapper);
+  unit->fix_distinct();
+  return wrapper;
+}
+
+
+/** The same as wrap_selects_of_unit(), but after 'unit' has been parsed */
+
+SELECT_LEX *LEX::wrap_parsed_selects(SELECT_LEX_UNIT *unit, SELECT_LEX *prev,
+                                     SELECT_LEX *first, SELECT_LEX *last)
+{
+  SELECT_LEX *wrapper= wrap_selects_of_unit(unit, prev, first, last);
+  if (!wrapper)
+    return NULL;
+  /*
+    mysql_handle_derived() has to reach the query that uses a recursive CTE
+    before the specification: keep the wrapper next to the wrapped selects.
+  */
+  wrapper->exclude_from_global();
+  wrapper->include_global(last->link_prev);
+  return wrapper;
+}
+
+
+/**
+  Do the wraps that parsed_select_expr_cont() postponed because 'unit' could
+  be the specification of a recursive CTE. The selects from 'stop_at' on are
+  left as they are, NULL means the whole unit.
+*/
+
+bool LEX::wrap_postponed_prefixes(SELECT_LEX_UNIT *unit, SELECT_LEX *stop_at)
+{
+  if (unit->first_select() == stop_at)
+    return false;
+  SELECT_LEX *last= unit->first_select()->next_select();
+  while (last && last != stop_at && last->next_select())
+  {
+    SELECT_LEX *next= last->next_select();
+    if (next->get_linkage() != last->get_linkage() &&
+        !wrap_parsed_selects(unit, NULL, unit->first_select(), last))
+      return true;
+    last= next;
+  }
+  return false;
+}
+
+
+/**
+  Wrap each sequence of INTERSECT in 'unit' into a derived table, unless it is
+  the whole unit
+*/
+
+bool LEX::wrap_intersect_sequences(SELECT_LEX_UNIT *unit)
+{
+  SELECT_LEX *prev= NULL;
+  for (SELECT_LEX *sl= unit->first_select(); sl; sl= sl->next_select())
+  {
+    SELECT_LEX *last= sl;
+    while (last->next_select() &&
+           last->next_select()->get_linkage() == INTERSECT_TYPE)
+      last= last->next_select();
+    if (last != sl)
+    {
+      if (!prev && !last->next_select())
+        return false;
+      if (!(sl= wrap_parsed_selects(unit, prev, sl, last)))
+        return true;
+    }
+    prev= sl;
+  }
+  return false;
+}
+
+
 SELECT_LEX *
 LEX::wrap_unit_into_derived(SELECT_LEX_UNIT *unit)
 {
@@ -6406,6 +6503,11 @@ LEX::wrap_unit_into_derived(SELECT_LEX_UNIT *unit)
   Table_ident *ti;
   DBUG_ENTER("LEX::wrap_unit_into_derived");
 
+  /* 'unit' is not the top level of a specification: do its wraps here */
+  if ((thd->variables.sql_mode & IS_OR_WAS_ORACLE) &&
+      curr_with_clause && curr_with_clause->with_recursive &&
+      wrap_postponed_prefixes(unit, NULL))
+    DBUG_RETURN(NULL);
   if (!(wrapping_sel= alloc_select(TRUE)))
     DBUG_RETURN(NULL);
   Name_resolution_context *context= &wrapping_sel->context;
@@ -6568,6 +6670,10 @@ SELECT_LEX *LEX::create_priority_nest(SELECT_LEX *first_in_nest, SELECT_LEX *att
   DBUG_ASSERT(first_in_nest->first_nested);
   enum sub_select_type wr_unit_type= first_in_nest->get_linkage();
   bool wr_distinct= first_in_nest->distinct;
+  /* Keep the dependencies for With_element::is_anchor(), if already known */
+  table_map wr_with_dep= 0;
+  for (SELECT_LEX *sl= first_in_nest; sl; sl= sl->next_select())
+    wr_with_dep|= sl->with_dep;
   if (attach_to)
     attach_to->cut_next();
   SELECT_LEX *wrapper= wrap_select_chain_into_derived(first_in_nest);
@@ -6575,6 +6681,7 @@ SELECT_LEX *LEX::create_priority_nest(SELECT_LEX *first_in_nest, SELECT_LEX *att
   {
     first_in_nest->first_nested= NULL;
     wrapper->set_linkage_and_distinct(wr_unit_type, wr_distinct);
+    wrapper->with_dep= wr_with_dep;
     if (attach_to)
     {
       /* wraps whole prefix -> wrapper heads a fresh chain */
@@ -10643,25 +10750,15 @@ SELECT_LEX_UNIT *LEX::parsed_select_expr_cont(SELECT_LEX_UNIT *unit,
   int cmp;
   if (oracle)
   {
-    if (unit_type != last->get_linkage())
+    /*
+      Oracle: equal-priority, left-to-right. Wrap whole prefix on op change.
+      Under WITH RECURSIVE the wrap is postponed, see
+      With_element::do_postponed_wraps().
+    */
+    if (unit_type != last->get_linkage() && !must_postpone_oracle_wrap())
     {
-      /*
-        Oracle: equal-priority, left-to-right. Wrap whole prefix on op change.
-        Recursive CTEs use a single operator, so never wrap here (anchor kept).
-      */
-      SELECT_LEX *first_in_nest= unit->first_select();
-      last->cut_next();
-      if ((last= create_priority_nest(first_in_nest, NULL)) == NULL)
+      if (!(last= wrap_selects_of_unit(unit, NULL, unit->first_select(), last)))
         return NULL;
-      /*
-        Order matters: register_select_chain() re-points unit->slave at the
-        wrapper. Only then can fix_distinct()/reset_distinct() scan the new
-        outer chain instead of the pre-wrap selects that now belong to the
-        derived table's inner unit. Otherwise union_distinct is left pointing
-        into the inner unit (stale, non-NULL).
-      */
-      unit->register_select_chain(last);
-      unit->fix_distinct();
     }
     cmp= 0;
   }

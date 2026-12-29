@@ -1943,8 +1943,8 @@ err:
 
     Variable "union_distinct" will be updated in the end.
     A unit parsed in Oracle mode holds one operator type, for which Oracle and
-    default semantics agree. In either mode a nested unit gets the flag of the
-    operator that consumes it, or false if a LIMIT is applied to its rows.
+    default semantics agree (a recursive CTE can hold several, but it is
+    skipped here).
 */
 
 void st_select_lex_unit::optimize_bag_operation(bool is_outer_distinct)

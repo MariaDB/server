@@ -1412,6 +1412,10 @@ public:
 
   /* namp of nesting SELECT visibility (for aggregate functions check) */
   nesting_map name_visibility_map;
+  /*
+    The elements of the WITH clause that this select depends on. Set by
+    With_element::check_dependencies_in_spec() and create_priority_nest().
+  */
   table_map with_dep;
   index_clause_map current_index_hint_clause;
 
@@ -4807,6 +4811,13 @@ public:
   SELECT_LEX_UNIT *alloc_unit();
   SELECT_LEX *alloc_select(bool is_select);
   SELECT_LEX_UNIT *create_unit(SELECT_LEX*);
+  SELECT_LEX *wrap_selects_of_unit(SELECT_LEX_UNIT *unit, SELECT_LEX *prev,
+                                   SELECT_LEX *first, SELECT_LEX *last);
+  SELECT_LEX *wrap_parsed_selects(SELECT_LEX_UNIT *unit, SELECT_LEX *prev,
+                                  SELECT_LEX *first, SELECT_LEX *last);
+  bool wrap_postponed_prefixes(SELECT_LEX_UNIT *unit,
+                               SELECT_LEX *stop_at);
+  bool wrap_intersect_sequences(SELECT_LEX_UNIT *unit);
   SELECT_LEX *wrap_unit_into_derived(SELECT_LEX_UNIT *unit);
   SELECT_LEX *wrap_select_chain_into_derived(SELECT_LEX *sel);
   void init_select()
@@ -4996,6 +5007,7 @@ public:
                               DDL_options ddl_options);
 
   bool check_dependencies_in_with_clauses();
+  bool must_postpone_oracle_wrap();
   bool prepare_unreferenced_in_with_clauses();
   bool check_cte_dependencies_and_resolve_references();
   bool resolve_references_to_cte(TABLE_LIST *tables,

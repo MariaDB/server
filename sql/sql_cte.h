@@ -46,9 +46,11 @@ public:
     after the CTE definition has been parsed.
   */
   TABLE_CHAIN tables_pos;
+  /* LEX::select_stack_top at the start of the specification */
+  uint select_stack_top;
 
-  With_element_head(LEX_CSTRING *name)
-    : query_name(name)
+  With_element_head(LEX_CSTRING *name, uint stack_top)
+    : query_name(name), select_stack_top(stack_top)
   {
     tables_pos.set_start_pos(0);
     tables_pos.set_end_pos(0);
@@ -145,6 +147,12 @@ private:
   /* Return the map where 1 is set only in the position for this element */
   table_map get_elem_map() { return (table_map) 1 << number; }
  
+  /* Called only by With_clause::finish_specifications(), in this order */
+  bool do_postponed_wraps(LEX *lex);
+  void apply_cycle_list();
+
+  st_select_lex *find_first_recursive_select();
+
 public:
   /*
     Contains the name of the defined With element and the position of
@@ -319,7 +327,9 @@ public:
 
   void prepare_for_next_iteration();
 
-  void set_cycle_list(List<Lex_ident_sys> *cycle_list_arg);
+  /* Takes effect in With_clause::finish_specifications(), after the wraps */
+  void set_cycle_list(List<Lex_ident_sys> *cycle_list_arg)
+  { cycle_list= cycle_list_arg; }
 
   friend class With_clause;
 
@@ -366,6 +376,8 @@ private:
   With_clause *next_with_clause;
   /* Set to true if dependencies between with elements have been checked */
   bool dependencies_are_checked;
+  /* Set to true if finish_specifications() has been called */
+  bool specifications_are_finished;
   /* 
     The bitmap of all recursive with elements whose specifications
     are not complied with restrictions imposed by the SQL standards
@@ -387,12 +399,15 @@ private:
 public:
  /* If true the specifier RECURSIVE is present in the with clause */
   bool with_recursive;
+  /* Head of the last element that the parser has started */
+  With_element_head *parsed_head;
 
   With_clause(bool recursive_fl, With_clause *emb_with_clause)
     : owner(NULL), embedding_with_clause(emb_with_clause),
-      next_with_clause(NULL), dependencies_are_checked(false), unrestricted(0),
+      next_with_clause(NULL), dependencies_are_checked(false),
+      specifications_are_finished(false), unrestricted(0),
       with_prepared_anchor(0), cleaned(0), stabilized(0),
-      with_recursive(recursive_fl)
+      with_recursive(recursive_fl), parsed_head(NULL)
   { }
 
   bool add_with_element(With_element *elem);
@@ -427,6 +442,8 @@ public:
   With_clause *pop() { return embedding_with_clause; }
       
   bool check_dependencies();
+
+  bool finish_specifications(LEX *lex);
 
   bool check_anchors();
 

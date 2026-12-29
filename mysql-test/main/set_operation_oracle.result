@@ -208,7 +208,7 @@ set sql_mode='oracle';
 select 1 a union select 2 intersect select 2;
 a
 2
-# recursive CTE with set operator wraps nothing (anchor preserved)
+# recursive CTE with one set operator is not wrapped (anchor preserved)
 with recursive c(n) as
 (
 select 1 from dual
@@ -338,5 +338,227 @@ x
 set sql_mode=default;
 deallocate prepare s;
 drop view v1;
+drop table t1, t2;
+# MDEV-43083 Oracle mode: recursive CTE with UNION ALL followed by EXCEPT ALL runs until max_recursive_iterations
+create table t1 (x int);
+insert into t1 values (1),(1),(2);
+create table t2 (x int);
+insert into t2 values (1),(2);
+set sql_mode=oracle;
+# 9 is in the result: EXCEPT after the first recursive select works as UNION
+with recursive c(n) as (select 1 as n from dual union all select n+1 from c where n < 3 except all select 9 from dual) select count(*) from c;
+count(*)
+4
+with recursive c as (select 1 as n from dual union all select n+1 from c where n < 3 except all select 9 from dual) select count(*) from c;
+count(*)
+4
+with recursive c as ((select 1 as n from dual union all select n+1 from c where n < 3 except all select 9 from dual)) select count(*) from c;
+count(*)
+4
+with recursive c as (select 1 as n from dual union all select n+1 from (select n from c where n < 3) d except all select 9 from dual) select count(*) from c;
+count(*)
+4
+with recursive c(n) as (select 1 from dual union all select n+1 from c where n < 3 except select 9 from dual) select count(*) from c;
+ERROR 42000: This version of MariaDB doesn't yet support 'mix of ALL and DISTINCT UNION operations in recursive CTE spec'
+prepare s from 'with recursive c as (select 1 as n from dual union all select n+1 from c where n < 3 except all select 9 from dual) select count(*) from c';
+execute s;
+count(*)
+4
+execute s;
+count(*)
+4
+# A prefix without a recursive reference is evaluated left to right
+with recursive c as (select x as n from t1 except all select x from t2 union all select n+1 from c where n < 3) select n from c order by n;
+n
+1
+2
+3
+with recursive c as (select x from t1 union all select x from t2 intersect all select x from t1) select x from c order by x;
+x
+1
+1
+2
+# Two changes of the operator
+with recursive c as (select x from t1 union all select x from t2 except all select 1 from dual intersect all select x from t2) select x from c order by x;
+x
+1
+2
+with recursive c(n) as (select x from t1 union all select x from t2 except all select x from t1 union all select n+1 from c where n < 3) select n from c order by n;
+n
+1
+2
+2
+3
+3
+# A parenthesized operand and a derived table are wrapped as usual: the anchor is outside
+with recursive c as (select 1 as n from dual union (select n+1 from c where n < 3 union select 5 from dual intersect select 2 from dual)) select n from c order by n;
+n
+1
+2
+with recursive c as (select 1 as n from dual union all select n+1 from (select n from c union select 2 from dual intersect select 1 from dual) d where n < 3) select n from c order by n;
+n
+1
+2
+# Recursive through a CTE defined later
+with recursive a(n) as (select 1 from dual union all select n+1 from b where n < 3 except all select 9 from dual), b(n) as (select n from a) select n from a order by n;
+n
+1
+2
+3
+9
+create view v1 as with recursive a(n) as (select 1 from dual union all select n+1 from b where n < 3 except all select 9 from dual), b(n) as (select n from a) select n from a;
+select n from v1 order by n;
+n
+1
+2
+3
+9
+drop view v1;
+# Not recursive: the reference is to the CTE of the nested WITH
+with recursive c as (select 1 as n from dual union all select * from (with c as (select 2 as n from dual) select * from c) d intersect select 1 as n from dual) select * from c;
+n
+1
+# INTERSECT after the first recursive select has the higher priority
+with recursive c(n) as (select 1 from dual union select n+1 from c where n < 3 intersect select 2 from dual) select n from c order by n;
+n
+1
+2
+with recursive c(n) as (select 1 from dual union select n+1 from c where n < 3 intersect select 2 from dual union select n+1 from c where n < 4 intersect select 3 from dual) select n from c order by n;
+n
+1
+2
+3
+prepare s from 'with recursive c(n) as (select 1 from dual union select n+1 from c where n < 3 intersect select 2 from dual) select n from c order by n';
+execute s;
+n
+1
+2
+execute s;
+n
+1
+2
+prepare s from 'with recursive c(n) as (select 1 from dual union select n+1 from c where n < 3 intersect select 2 from dual union select n+1 from c where n < 4 intersect select 3 from dual) select n from c order by n';
+execute s;
+n
+1
+2
+3
+execute s;
+n
+1
+2
+3
+create view v1 as with recursive c(n) as (select 1 from dual union select n+1 from c where n < 3 intersect select 2 from dual) select n from c;
+select n from v1 order by n;
+n
+1
+2
+drop view v1;
+set sql_mode=default;
+with recursive c(n) as (select 1 from dual union select n+1 from c where n < 3 intersect select 2 from dual) select n from c order by n;
+n
+1
+2
+with recursive c(n) as (select 1 from dual union select n+1 from c where n < 3 intersect select 2 from dual union select n+1 from c where n < 4 intersect select 3 from dual) select n from c order by n;
+n
+1
+2
+3
+set sql_mode=oracle;
+# INTERSECT with the first recursive select as its second operand
+prepare s from 'with recursive c(n) as (select 2 from dual intersect select n+1 from c where n < 3 union select 1 from dual) select n from c order by n';
+execute s;
+n
+1
+2
+execute s;
+n
+1
+2
+# The recursive select is the first one
+with recursive c(n) as (select n+1 from c where n < 3 union all select 1 from dual intersect all select 1 from dual) select n from c order by n;
+n
+1
+2
+3
+# A sequence of INTERSECT alone is not wrapped
+with recursive c(n) as (select 1 from dual intersect select n+1 from c where n < 3 intersect all select n+1 from c where n < 4) select n from c;
+ERROR 42000: This version of MariaDB doesn't yet support 'mix of ALL and DISTINCT UNION operations in recursive CTE spec'
+# Statements that check the dependencies between CTEs twice
+create table t3 as with recursive c as (select 1 as n from dual union all select n+1 from c where n < 3 except all select 9 from dual) select n from c;
+select n from t3 order by n;
+n
+1
+2
+3
+9
+insert into t3 with recursive c as (select 1 as n from dual union all select n+1 from c where n < 3 except all select 9 from dual) select n from c;
+select n, count(*) from t3 group by n;
+n	count(*)
+1	2
+2	2
+3	2
+9	2
+delete from t3 where n not in (with recursive c as (select 1 as n from dual union all select n+1 from c where n < 3 except all select 9 from dual) select n from c where n < 3);
+select n, count(*) from t3 group by n;
+n	count(*)
+1	2
+2	2
+create view v1 as select 1 as n from dual;
+alter view v1 as with recursive c as (select 1 as n from dual union all select n+1 from c where n < 3 except all select 9 from dual) select n from c;
+select n from v1 order by n;
+n
+1
+2
+3
+9
+drop view v1;
+drop table t3;
+# CYCLE makes only the top level DISTINCT, not EXCEPT ALL before the recursive select
+with recursive c(n) as (select x from t1 except all select x from t2 union all select n+1 from c where n < 3) cycle n restrict select n from c order by n;
+n
+1
+2
+3
+create view v1 as with recursive c(n) as (select x from t1 except all select x from t2 union all select n+1 from c where n < 3) cycle n restrict select n from c;
+select n from v1 order by n;
+n
+1
+2
+3
+drop view v1;
+# View: the anchors are stored ahead of the recursive selects
+create view v1 as with recursive c as (select 1 as n from dual union all select n+1 from c where n < 3 except all select 9 from dual) select n from c;
+select n from v1 order by n;
+n
+1
+2
+3
+9
+select n from v1 order by n;
+n
+1
+2
+3
+9
+drop view v1;
+# View from default mode with a CTE that is not recursive: wrapped
+set sql_mode=default;
+create view v1 as with recursive c as (select x from t1 union all select x from t2 except select 1) select x from c;
+set sql_mode=oracle;
+select x from v1;
+x
+2
+explain select x from v1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PRIMARY	<derived6>	ALL	NULL	NULL	NULL	NULL	5	
+6	DERIVED	<derived2>	ALL	NULL	NULL	NULL	NULL	5	
+2	DERIVED	t1	ALL	NULL	NULL	NULL	NULL	3	
+3	UNION	t2	ALL	NULL	NULL	NULL	NULL	2	
+4	EXCEPT	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+NULL	EXCEPT RESULT	<except6,4>	ALL	NULL	NULL	NULL	NULL	NULL	
+drop view v1;
+set sql_mode=default;
+deallocate prepare s;
 drop table t1, t2;
 # End of 10.11 tests

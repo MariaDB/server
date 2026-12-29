@@ -15260,10 +15260,12 @@ with_element_head:
           {
             LEX_CSTRING *name=
               (LEX_CSTRING *) thd->memdup(&$1, sizeof(LEX_CSTRING));
-            $$= new (thd->mem_root) With_element_head(name);
+            $$= new (thd->mem_root)
+              With_element_head(name, Lex->select_stack_top);
             if (unlikely(name == NULL || $$ == NULL))
               MYSQL_YYABORT;
             $$->tables_pos.set_start_pos(Lex->query_tables_last);
+            Lex->curr_with_clause->parsed_head= $$;
           }
         ;
 

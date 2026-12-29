@@ -117,7 +117,7 @@ set sql_mode='oracle';
 select 1 a union select 2 intersect select 2;
 --enable_service_connection
 
---echo # recursive CTE with set operator wraps nothing (anchor preserved)
+--echo # recursive CTE with one set operator is not wrapped (anchor preserved)
 with recursive c(n) as
 (
   select 1 from dual
@@ -169,6 +169,109 @@ execute s;
 set sql_mode=default;
 deallocate prepare s;
 drop view v1;
+drop table t1, t2;
+
+--echo # MDEV-43083 Oracle mode: recursive CTE with UNION ALL followed by EXCEPT ALL runs until max_recursive_iterations
+create table t1 (x int);
+insert into t1 values (1),(1),(2);
+create table t2 (x int);
+insert into t2 values (1),(2);
+let $spec= select 1 as n from dual union all select n+1 from c where n < 3 except all select 9 from dual;
+set sql_mode=oracle;
+--echo # 9 is in the result: EXCEPT after the first recursive select works as UNION
+eval with recursive c(n) as ($spec) select count(*) from c;
+eval with recursive c as ($spec) select count(*) from c;
+eval with recursive c as (($spec)) select count(*) from c;
+with recursive c as (select 1 as n from dual union all select n+1 from (select n from c where n < 3) d except all select 9 from dual) select count(*) from c;
+--error ER_NOT_SUPPORTED_YET
+with recursive c(n) as (select 1 from dual union all select n+1 from c where n < 3 except select 9 from dual) select count(*) from c;
+eval prepare s from 'with recursive c as ($spec) select count(*) from c';
+execute s;
+execute s;
+
+--echo # A prefix without a recursive reference is evaluated left to right
+with recursive c as (select x as n from t1 except all select x from t2 union all select n+1 from c where n < 3) select n from c order by n;
+with recursive c as (select x from t1 union all select x from t2 intersect all select x from t1) select x from c order by x;
+--echo # Two changes of the operator
+with recursive c as (select x from t1 union all select x from t2 except all select 1 from dual intersect all select x from t2) select x from c order by x;
+with recursive c(n) as (select x from t1 union all select x from t2 except all select x from t1 union all select n+1 from c where n < 3) select n from c order by n;
+
+--echo # A parenthesized operand and a derived table are wrapped as usual: the anchor is outside
+with recursive c as (select 1 as n from dual union (select n+1 from c where n < 3 union select 5 from dual intersect select 2 from dual)) select n from c order by n;
+with recursive c as (select 1 as n from dual union all select n+1 from (select n from c union select 2 from dual intersect select 1 from dual) d where n < 3) select n from c order by n;
+
+--echo # Recursive through a CTE defined later
+let $mutual= with recursive a(n) as (select 1 from dual union all select n+1 from b where n < 3 except all select 9 from dual), b(n) as (select n from a) select n from a;
+eval $mutual order by n;
+eval create view v1 as $mutual;
+select n from v1 order by n;
+drop view v1;
+
+--echo # Not recursive: the reference is to the CTE of the nested WITH
+with recursive c as (select 1 as n from dual union all select * from (with c as (select 2 as n from dual) select * from c) d intersect select 1 as n from dual) select * from c;
+
+--echo # INTERSECT after the first recursive select has the higher priority
+let $q1= with recursive c(n) as (select 1 from dual union select n+1 from c where n < 3 intersect select 2 from dual) select n from c;
+let $q3= with recursive c(n) as (select 1 from dual union select n+1 from c where n < 3 intersect select 2 from dual union select n+1 from c where n < 4 intersect select 3 from dual) select n from c;
+eval $q1 order by n;
+eval $q3 order by n;
+eval prepare s from '$q1 order by n';
+execute s;
+execute s;
+eval prepare s from '$q3 order by n';
+execute s;
+execute s;
+eval create view v1 as $q1;
+select n from v1 order by n;
+drop view v1;
+set sql_mode=default;
+eval $q1 order by n;
+eval $q3 order by n;
+set sql_mode=oracle;
+--echo # INTERSECT with the first recursive select as its second operand
+prepare s from 'with recursive c(n) as (select 2 from dual intersect select n+1 from c where n < 3 union select 1 from dual) select n from c order by n';
+execute s;
+execute s;
+--echo # The recursive select is the first one
+with recursive c(n) as (select n+1 from c where n < 3 union all select 1 from dual intersect all select 1 from dual) select n from c order by n;
+--echo # A sequence of INTERSECT alone is not wrapped
+--error ER_NOT_SUPPORTED_YET
+with recursive c(n) as (select 1 from dual intersect select n+1 from c where n < 3 intersect all select n+1 from c where n < 4) select n from c;
+
+--echo # Statements that check the dependencies between CTEs twice
+eval create table t3 as with recursive c as ($spec) select n from c;
+select n from t3 order by n;
+eval insert into t3 with recursive c as ($spec) select n from c;
+select n, count(*) from t3 group by n;
+eval delete from t3 where n not in (with recursive c as ($spec) select n from c where n < 3);
+select n, count(*) from t3 group by n;
+create view v1 as select 1 as n from dual;
+eval alter view v1 as with recursive c as ($spec) select n from c;
+select n from v1 order by n;
+drop view v1;
+drop table t3;
+
+--echo # CYCLE makes only the top level DISTINCT, not EXCEPT ALL before the recursive select
+let $cycle= with recursive c(n) as (select x from t1 except all select x from t2 union all select n+1 from c where n < 3) cycle n restrict select n from c;
+eval $cycle order by n;
+eval create view v1 as $cycle;
+select n from v1 order by n;
+drop view v1;
+
+--echo # View: the anchors are stored ahead of the recursive selects
+eval create view v1 as with recursive c as ($spec) select n from c;
+select n from v1 order by n;
+select n from v1 order by n;
+drop view v1;
+--echo # View from default mode with a CTE that is not recursive: wrapped
+set sql_mode=default;
+create view v1 as with recursive c as (select x from t1 union all select x from t2 except select 1) select x from c;
+set sql_mode=oracle;
+select x from v1;
+explain select x from v1;
+drop view v1;
+set sql_mode=default;
+deallocate prepare s;
 drop table t1, t2;
 
 --echo # End of 10.11 tests

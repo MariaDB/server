@@ -76,8 +76,9 @@ void  st_select_lex_unit::set_with_clause(With_clause *with_cl)
     dependencies between tables defined in the clause by calling the
     method With_clause::checked_dependencies.
     Additionally, based on the info collected by this method the procedure
-    finds anchors for each recursive definition and moves them at the head
-    of the definition.
+    does the wraps postponed by the parser, finds anchors for each recursive
+    definition and moves them at the head of the definition. The wraps have
+    to know what is recursive, and they change what can be an anchor.
 
   @retval
     false   on success
@@ -91,6 +92,8 @@ bool LEX::check_dependencies_in_with_clauses()
        with_clause= with_clause->next_with_clause)
   {
     if (with_clause->check_dependencies())
+      return true;
+    if (with_clause->finish_specifications(this))
       return true;
     if (with_clause->check_anchors())
       return true;
@@ -110,6 +113,114 @@ bool LEX::prepare_unreferenced_in_with_clauses()
       return true;
   }
   return false;
+}
+
+
+/**
+  @brief
+    Check if the wrap on operator change in Oracle mode is to be postponed
+
+  @details
+    The wrap depends on whether the CTE is recursive. This is not known while
+    a specification from a WITH RECURSIVE clause is parsed: the CTE can also
+    be recursive through a CTE defined later in the clause.
+    See With_element::do_postponed_wraps().
+*/
+
+bool LEX::must_postpone_oracle_wrap()
+{
+  /*
+    Only the fake select of the specification, or of a parenthesized operand,
+    may be on the stack. For an operand wrap_unit_into_derived() does the wraps.
+  */
+  return curr_with_clause && curr_with_clause->with_recursive &&
+         select_stack_top ==
+           curr_with_clause->parsed_head->select_stack_top + 1;
+}
+
+
+/**
+  @brief
+    Finish the specifications once it is known which of them are recursive
+
+  @details
+    This is done only once: the dependencies of some statements are checked
+    twice, and the second time the anchors have been moved ahead already.
+
+  @retval
+    true   on error
+    false  otherwise
+*/
+
+bool With_clause::finish_specifications(LEX *lex)
+{
+  if (!with_recursive || specifications_are_finished)
+    return false;
+  DBUG_ASSERT(dependencies_are_checked);
+  specifications_are_finished= true;
+
+  for (With_element *elem= with_list.first; elem; elem= elem->next)
+  {
+    if (elem->do_postponed_wraps(lex))
+      return true;
+    /* CYCLE applies to the top level, which is known only after the wraps */
+    elem->apply_cycle_list();
+  }
+  return false;
+}
+
+
+/**
+  @brief
+    Do the wraps that LEX::must_postpone_oracle_wrap() has postponed
+
+  @details
+    The selects before the first recursive one are evaluated from left to right.
+    After that INTERSECT has the higher priority, as in the default sql_mode:
+    a wrap of the whole prefix would hide the anchor.
+
+  @retval
+    true   on error
+    false  otherwise
+*/
+
+bool With_element::do_postponed_wraps(LEX *lex)
+{
+  ulonglong mode= lex->thd->variables.sql_mode;
+  if (!(mode & IS_OR_WAS_ORACLE))
+    return false;
+
+  st_select_lex *first_rec= is_recursive ? find_first_recursive_select() : NULL;
+  int nest_level= spec->first_select()->nest_level;
+  /* In a view body (no MODE_ORACLE) a recursive CTE is wrapped already */
+  if (((mode & MODE_ORACLE) || !first_rec) &&
+      lex->wrap_postponed_prefixes(spec, first_rec))
+    return true;
+  if (first_rec && lex->wrap_intersect_sequences(spec))
+    return true;
+  /* The wraps put selects one level deeper */
+  return spec->set_nest_level(nest_level);
+}
+
+
+/*
+  Find the first select that depends on this element, directly or not, before
+  the postponed wraps. is_anchor() can't be used here, check_anchors() is
+  called later.
+*/
+
+st_select_lex *With_element::find_first_recursive_select()
+{
+  table_map rec_map= 0;
+  for (With_element *elem= owner->with_list.first; elem; elem= elem->next)
+  {
+    if (elem->derived_dep_map & get_elem_map())
+      rec_map|= elem->get_elem_map();
+  }
+  st_select_lex *sl= spec->first_select();
+  while (sl && !(sl->with_dep & rec_map))
+    sl= sl->next_select();
+  return sl;
 }
 
 
@@ -1749,9 +1860,10 @@ bool With_element::instantiate_tmp_tables()
   return false;
 }
 
-void With_element::set_cycle_list(List<Lex_ident_sys> *cycle_list_arg)
+void With_element::apply_cycle_list()
 {
-  cycle_list= cycle_list_arg;
+  if (!cycle_list)
+    return;
 
   /*
     If a CTE table with columns c1,...,cn is defined with a cycle
