@@ -413,3 +413,58 @@ DROP TABLE t1;
 --echo #
 --echo # End 10.11 tests
 --echo #
+
+--echo #
+--echo # MDEV-43889: GROUP BY + ORDER BY ... DESC LIMIT should consider
+--echo # reverse index/range scan instead of forcing GROUP_MIN_MAX + filesort
+--echo #
+CREATE TABLE t_mdev43889 (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  c INT NOT NULL,
+  b INT NOT NULL,
+  KEY idx_c_b (c, b)
+) ENGINE=InnoDB;
+
+SET SESSION max_recursive_iterations= 4000;
+INSERT INTO t_mdev43889 (c, b)
+WITH RECURSIVE seq(n) AS (
+  SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 3000
+)
+SELECT FLOOR((n - 1) / 5) + 1, (n % 100) FROM seq;
+ANALYZE TABLE t_mdev43889;
+
+# High-cardinality DESC LIMIT: should use reverse index scan, no filesort
+EXPLAIN SELECT c FROM t_mdev43889 GROUP BY c ORDER BY c DESC LIMIT 5;
+SELECT c FROM t_mdev43889 GROUP BY c ORDER BY c DESC LIMIT 5;
+
+# Bounded WHERE range + DESC LIMIT: should use reverse range scan, no filesort
+EXPLAIN SELECT c FROM t_mdev43889 WHERE c BETWEEN 1 AND 300 GROUP BY c ORDER BY c DESC LIMIT 5;
+SELECT c FROM t_mdev43889 WHERE c BETWEEN 1 AND 300 GROUP BY c ORDER BY c DESC LIMIT 5;
+
+# ASC LIMIT: should keep Using index for group-by
+EXPLAIN SELECT c FROM t_mdev43889 GROUP BY c ORDER BY c ASC LIMIT 5;
+
+# MIN/MAX correctness with reverse index scan
+EXPLAIN SELECT c, MIN(b), MAX(b) FROM t_mdev43889 GROUP BY c ORDER BY c DESC LIMIT 5;
+SELECT c, MIN(b), MAX(b) FROM t_mdev43889 GROUP BY c ORDER BY c DESC LIMIT 5;
+
+# Low-cardinality DESC: should keep GROUP_MIN_MAX + filesort
+CREATE TABLE t_mdev43889_low (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  c INT NOT NULL,
+  b INT NOT NULL,
+  KEY idx_c_b (c, b)
+) ENGINE=InnoDB;
+
+INSERT INTO t_mdev43889_low (c, b)
+WITH RECURSIVE seq(n) AS (
+  SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 3000
+)
+SELECT (n % 5) + 1, (n % 100) FROM seq;
+ANALYZE TABLE t_mdev43889_low;
+
+EXPLAIN SELECT c FROM t_mdev43889_low GROUP BY c ORDER BY c DESC LIMIT 2;
+SELECT c FROM t_mdev43889_low GROUP BY c ORDER BY c DESC LIMIT 2;
+
+SET SESSION max_recursive_iterations= DEFAULT;
+DROP TABLE t_mdev43889, t_mdev43889_low;

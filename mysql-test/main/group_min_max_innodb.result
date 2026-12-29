@@ -494,3 +494,80 @@ connection default;
 #
 # End 10.11 tests
 #
+#
+# MDEV-43889: GROUP BY + ORDER BY ... DESC LIMIT should consider
+# reverse index/range scan instead of forcing GROUP_MIN_MAX + filesort
+#
+CREATE TABLE t_mdev43889 (
+id INT AUTO_INCREMENT PRIMARY KEY,
+c INT NOT NULL,
+b INT NOT NULL,
+KEY idx_c_b (c, b)
+) ENGINE=InnoDB;
+SET SESSION max_recursive_iterations= 4000;
+INSERT INTO t_mdev43889 (c, b)
+WITH RECURSIVE seq(n) AS (
+SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 3000
+)
+SELECT FLOOR((n - 1) / 5) + 1, (n % 100) FROM seq;
+ANALYZE TABLE t_mdev43889;
+Table	Op	Msg_type	Msg_text
+test.t_mdev43889	analyze	status	Engine-independent statistics collected
+test.t_mdev43889	analyze	status	OK
+EXPLAIN SELECT c FROM t_mdev43889 GROUP BY c ORDER BY c DESC LIMIT 5;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t_mdev43889	index	idx_c_b	idx_c_b	8	NULL	124	Using index
+SELECT c FROM t_mdev43889 GROUP BY c ORDER BY c DESC LIMIT 5;
+c
+600
+599
+598
+597
+596
+EXPLAIN SELECT c FROM t_mdev43889 WHERE c BETWEEN 1 AND 300 GROUP BY c ORDER BY c DESC LIMIT 5;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t_mdev43889	range	idx_c_b	idx_c_b	4	NULL	1500	Using where; Using index
+SELECT c FROM t_mdev43889 WHERE c BETWEEN 1 AND 300 GROUP BY c ORDER BY c DESC LIMIT 5;
+c
+300
+299
+298
+297
+296
+EXPLAIN SELECT c FROM t_mdev43889 GROUP BY c ORDER BY c ASC LIMIT 5;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t_mdev43889	range	idx_c_b	idx_c_b	4	NULL	601	Using index for group-by
+EXPLAIN SELECT c, MIN(b), MAX(b) FROM t_mdev43889 GROUP BY c ORDER BY c DESC LIMIT 5;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t_mdev43889	index	idx_c_b	idx_c_b	8	NULL	124	Using index
+SELECT c, MIN(b), MAX(b) FROM t_mdev43889 GROUP BY c ORDER BY c DESC LIMIT 5;
+c	MIN(b)	MAX(b)
+600	0	99
+599	91	95
+598	86	90
+597	81	85
+596	76	80
+CREATE TABLE t_mdev43889_low (
+id INT AUTO_INCREMENT PRIMARY KEY,
+c INT NOT NULL,
+b INT NOT NULL,
+KEY idx_c_b (c, b)
+) ENGINE=InnoDB;
+INSERT INTO t_mdev43889_low (c, b)
+WITH RECURSIVE seq(n) AS (
+SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 3000
+)
+SELECT (n % 5) + 1, (n % 100) FROM seq;
+ANALYZE TABLE t_mdev43889_low;
+Table	Op	Msg_type	Msg_text
+test.t_mdev43889_low	analyze	status	Engine-independent statistics collected
+test.t_mdev43889_low	analyze	status	OK
+EXPLAIN SELECT c FROM t_mdev43889_low GROUP BY c ORDER BY c DESC LIMIT 2;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t_mdev43889_low	range	idx_c_b	idx_c_b	4	NULL	6	Using index for group-by; Using temporary; Using filesort
+SELECT c FROM t_mdev43889_low GROUP BY c ORDER BY c DESC LIMIT 2;
+c
+5
+4
+SET SESSION max_recursive_iterations= DEFAULT;
+DROP TABLE t_mdev43889, t_mdev43889_low;

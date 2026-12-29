@@ -26521,9 +26521,17 @@ test_if_skip_sort_order(JOIN_TAB *tab,ORDER *order,ha_rows select_limit,
     }
     /* Check if we get the rows in requested sorted order by using the key */
     if (usable_keys.is_set(ref_key) &&
-        (order_direction= test_if_order_by_key(tab->join, order,table,ref_key,
-					       &used_key_parts)))
-      goto check_reverse_order;
+        (order_direction= test_if_order_by_key(tab->join, order, table,
+                                               ref_key, &used_key_parts)))
+    {
+      /*Quick select doesn't allow reverse/descending order in GROUP_MIN_MAX
+      scan method test_if_cheaper_ordering can help deciding whether to use the
+      reverse index scan or filesort.*/
+      if (!(order_direction == -1 && select && select->quick &&
+            select->quick->get_type() ==
+                QUICK_SELECT_I::QS_TYPE_GROUP_MIN_MAX))
+        goto check_reverse_order;
+    }
   }
 
   /*
@@ -26557,8 +26565,14 @@ test_if_skip_sort_order(JOIN_TAB *tab,ORDER *order,ha_rows select_limit,
          !(table->file->index_flags(best_key, 0, 1) & HA_CLUSTERED_INDEX)))
       goto use_filesort;
 
+    bool is_group_min_max_desc=
+        (best_key == ref_key && best_key_direction == -1 && select &&
+         select->quick &&
+         select->quick->get_type() == QUICK_SELECT_I::QS_TYPE_GROUP_MIN_MAX);
+
     if (select && // psergey:  why doesn't this use a quick?
-        table->opt_range_keys.is_set(best_key) && best_key != ref_key)
+        table->opt_range_keys.is_set(best_key) &&
+        (best_key != ref_key || is_group_min_max_desc))
     {
       key_map tmp_map;
       tmp_map.clear_all();       // Force the creation of quick select
@@ -26581,12 +26595,12 @@ test_if_skip_sort_order(JOIN_TAB *tab,ORDER *order,ha_rows select_limit,
       }
 
       quick_select_return res;
-      res = select->test_quick_select(join->thd, tmp_map, 0,
-                                      join->select_options & OPTION_FOUND_ROWS ?
-                                      HA_POS_ERROR :
-                                      join->unit->lim.get_select_limit(),
-                                      TRUE, FALSE, FALSE, FALSE,
-                                      Item_func::BITMAP_ALL);
+      res= select->test_quick_select(join->thd, tmp_map, 0,
+                                     join->select_options & OPTION_FOUND_ROWS
+                                         ? HA_POS_ERROR
+                                         : join->unit->lim.get_select_limit(),
+                                     TRUE, FALSE, FALSE, is_group_min_max_desc,
+                                     Item_func::BITMAP_ALL);
       if (res == SQL_SELECT::ERROR)
       {
         *fatal_error= true;
@@ -26627,8 +26641,17 @@ check_reverse_order:
       if (quick_type == QUICK_SELECT_I::QS_TYPE_INDEX_MERGE ||
           quick_type == QUICK_SELECT_I::QS_TYPE_INDEX_INTERSECT ||
           quick_type == QUICK_SELECT_I::QS_TYPE_ROR_INTERSECT ||
-          quick_type == QUICK_SELECT_I::QS_TYPE_ROR_UNION ||
-          quick_type == QUICK_SELECT_I::QS_TYPE_GROUP_MIN_MAX)
+          quick_type == QUICK_SELECT_I::QS_TYPE_ROR_UNION)
+      {
+        tab->limit= 0;
+        goto use_filesort; // Use filesort
+      }
+
+      /*GROUP_MIN_MAX cannot be scanned in reverse; fall back to filesort
+        unless Step #4 chose a plain reverse index scan that will discard
+        the saved quick select below.*/
+      if (quick_type == QUICK_SELECT_I::QS_TYPE_GROUP_MIN_MAX &&
+          (best_key < 0 || select->quick != save_quick))
       {
         tab->limit= 0;
         goto use_filesort;               // Use filesort
@@ -31963,7 +31986,10 @@ test_if_cheaper_ordering(bool in_join_optimizer,
         key (where "ordering key" is a key that will return rows
         in the order required by ORDER BY).
       */
-      DBUG_ASSERT (ref_key != (int) nr);
+      DBUG_ASSERT(ref_key != (int) nr ||
+                  (direction == -1 && tab->select && tab->select->quick &&
+                   tab->select->quick->get_type() ==
+                       QUICK_SELECT_I::QS_TYPE_GROUP_MIN_MAX));
 
       possible_key.add("can_resolve_order", true);
       possible_key.add("direction", direction);
@@ -32283,7 +32309,11 @@ test_if_cheaper_ordering(bool in_join_optimizer,
     }
   }
 
-  if (best_key < 0 || best_key == ref_key)
+  if (best_key < 0 ||
+      (best_key == ref_key &&
+       !(best_key_direction == -1 && tab->select && tab->select->quick &&
+         tab->select->quick->get_type() ==
+             QUICK_SELECT_I::QS_TYPE_GROUP_MIN_MAX)))
     DBUG_RETURN(FALSE);
   
   *new_key= best_key;
