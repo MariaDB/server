@@ -79,6 +79,7 @@ let $q=
     UNION ALL
     select * from t1;
 
+--sorted_result
 eval $q;
 eval EXPLAIN EXTENDED $q;
 drop table t4;

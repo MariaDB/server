@@ -6809,6 +6809,7 @@ public:
   int send_data(List<Item> &items) override;
   int write_record();
   int update_counter(Field *counter, longlong value);
+  int find_row();
   int delete_record();
   bool send_eof() override;
   virtual bool flush();

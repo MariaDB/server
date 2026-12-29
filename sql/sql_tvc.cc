@@ -453,7 +453,12 @@ bool table_value_constr::exec(SELECT_LEX *sl)
     if (!rc)
       send_records++;
     else if (rc > 0)
+    {
+      /* LIMIT ROWS EXAMINED is not an error, see also do_select() */
+      if (cur_thd->killed == ABORT_QUERY && !cur_thd->is_error())
+        break;
       DBUG_RETURN(true);
+    }
   }
 
   if (result->send_eof())

@@ -140,9 +140,9 @@ select * from t3
 UNION ALL
 select * from t1;
 a	b
-2	2
-2	2
 1	1
+2	2
+2	2
 3	3
 3	3
 EXPLAIN EXTENDED select * from t1

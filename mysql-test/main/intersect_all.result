@@ -718,13 +718,13 @@ t4	CREATE TABLE `t4` (
 drop tables t4;
 (select a,b from t1) intersect all (select c,d from t2) intersect all (select e,f from t3) union all (select 4,4);
 a	b
+2	2
+2	2
 4	4
-2	2
-2	2
 (select a,b from t1) intersect all (select c,d from t2) intersect all (select e,f from t3) union all (select 4,4) except all (select 2,2);
 a	b
-4	4
 2	2
+4	4
 drop tables t1,t2,t3;
 create table t1 (a int, b int);
 create table t2 (c int, d int);
@@ -734,13 +734,13 @@ insert into t2 values (2,2),(3,3),(4,4),(2,2),(2,2),(2,2);
 insert into t3 values (1,1),(2,2),(5,5),(2,2),(5,5);
 (select a,b from t1) intersect all (select c,d from t2) intersect all (select e,f from t3) union all (select 4,4);
 a	b
+2	2
+2	2
 4	4
-2	2
-2	2
 (select a,b from t1) intersect all (select c,d from t2) intersect all (select e,f from t3) union all (select 4,4) except all (select 2,2);
 a	b
-4	4
 2	2
+4	4
 drop tables t1,t2,t3;
 #
 # INTERSECT precedence
@@ -779,9 +779,9 @@ insert into t3 values (3,3);
 e	f
 3	3
 3	3
+4	4
 5	5
 6	6
-4	4
 explain extended (select e,f from t3) intersect all (select c,d from t2) union all (select a,b from t1) union all (select 4,4);
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	PRIMARY	t3	ALL	NULL	NULL	NULL	NULL	3	100.00	
@@ -1505,4 +1505,117 @@ select x from t0;
 x
 1
 drop tables t0,t1,t2,t3;
+# MDEV-43061 Query with INTERSECT ALL and EXCEPT ALL never ends and ignores KILL
+create table t1 (x int);
+insert into t1 values (1),(1),(1),(2),(3),(3),(4);
+create table t2 (x int);
+insert into t2 values (1),(1),(3);
+create table t3 (x int);
+insert into t3 values (2),(2);
+create table t4 (x int);
+insert into t4 values (4),(5);
+select 2 as x intersect all select 1 except all select 2;
+x
+select x from t1 intersect all select x from t2 except all select x from t3;
+x
+1
+1
+3
+select x from t1 intersect all select x from t2 except all values (2),(2);
+x
+1
+1
+3
+select x from t1 where x in (select x from t1 intersect all select x from t2 except all select x from t3);
+x
+1
+1
+1
+3
+3
+# Value 2 is in neither t2 nor t4
+select x from t1 intersect all select x from t2 except all select 9 union select x from t4;
+x
+1
+3
+4
+5
+select x from t1 intersect all select x from t2 except all select 9 except select x from t4;
+x
+1
+3
+prepare s from "select x from t1 intersect all select x from t2 except all select x from t3 union select x from t4";
+execute s;
+x
+1
+3
+4
+5
+execute s;
+x
+1
+3
+4
+5
+deallocate prepare s;
+drop tables t1,t2,t3,t4;
+# LIMIT ROWS EXAMINED reached before or during the scan at the end of an operation
+select seq as x from seq_1_to_100 intersect all select 100 except all select seq from seq_1001_to_2000 limit rows examined 1000;
+x
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded LIMIT ROWS EXAMINED 1000. The query result may be incomplete
+select seq as x from seq_1_to_100 except all select 1 except all select seq from seq_1001_to_2000 order by x limit 2 rows examined 1000;
+x
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded LIMIT ROWS EXAMINED 1000. The query result may be incomplete
+create table t1 (x int);
+insert into t1 select 1 from seq_1_to_5000;
+set tmp_memory_table_size=16384;
+# t1 takes 10001 row accesses, so 10010 is reached during the scan
+select count(*) from (select x from t1 except all select 9) t limit rows examined 10010;
+count(*)
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded LIMIT ROWS EXAMINED 10010. The query result may be incomplete
+select x from t1 except all select 9 limit rows examined 10010;
+select found_rows();
+found_rows()
+5000
+set tmp_memory_table_size=default;
+truncate table t1;
+insert into t1 select 1 + seq % 10 from seq_1_to_2000;
+# 4005 is reached in the second operand, before the scan
+select x from t1 intersect select x from t1 limit rows examined 4005;
+x
+2
+3
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded LIMIT ROWS EXAMINED 4005. The query result may be incomplete
+drop table t1;
+# LIMIT ROWS EXAMINED reached before EXCEPT or INTERSECT is complete: no rows that are not in the full result
+select seq as x from seq_1_to_20 except select seq from seq_11_to_20 limit rows examined 30;
+x
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded LIMIT ROWS EXAMINED 30. The query result may be incomplete
+select seq as x from seq_1_to_20 except all select seq from seq_11_to_20 limit rows examined 30;
+x
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded LIMIT ROWS EXAMINED 30. The query result may be incomplete
+select seq as x from seq_1_to_20 intersect select seq from seq_11_to_20 limit rows examined 15;
+x
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded LIMIT ROWS EXAMINED 15. The query result may be incomplete
+select * from (select seq as x from seq_1_to_20 except select seq from seq_11_to_20) t limit rows examined 30;
+x
+Warnings:
+Warning	1931	Query execution was interrupted. The query exceeded LIMIT ROWS EXAMINED 30. The query result may be incomplete
+Warning	1931	Query execution was interrupted. The query exceeded LIMIT ROWS EXAMINED 30. The query result may be incomplete
+# LIMIT ROWS EXAMINED reached while a VALUES operand converts the temporary table to disk
+create table t1 (x varchar(200));
+insert into t1 values ('a'),('b');
+set tmp_memory_table_size=16384;
+show warnings;
+Level	Code	Message
+Warning	1931	Query execution was interrupted. The query exceeded LIMIT ROWS EXAMINED 150. The query result may be incomplete
+set tmp_memory_table_size=default;
+drop table t1;
 # End of 10.11 tests

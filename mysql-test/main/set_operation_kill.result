@@ -1,0 +1,101 @@
+# MDEV-43061 Query with INTERSECT ALL and EXCEPT ALL never ends and ignores KILL
+create table t1 (x int);
+insert into t1 select 1 from seq_1_to_100;
+connect con1,localhost,root;
+# KILL QUERY stops the writing of duplicate rows: only the first row is written
+connection default;
+flush status;
+set debug_sync= 'unfold_record signal unfold wait_for killed';
+select x from t1 except all select 2;
+connection con1;
+set debug_sync= 'now wait_for unfold';
+kill query ID;
+set debug_sync= 'now signal killed';
+connection default;
+ERROR 70100: Query execution was interrupted
+show status like 'Handler_tmp_write';
+Variable_name	Value
+Handler_tmp_write	1
+set debug_sync= 'reset';
+connection default;
+flush status;
+set debug_sync= 'unfold_record signal unfold wait_for killed';
+select x from t1 intersect all select x from t1;
+connection con1;
+set debug_sync= 'now wait_for unfold';
+kill query ID;
+set debug_sync= 'now signal killed';
+connection default;
+ERROR 70100: Query execution was interrupted
+show status like 'Handler_tmp_write';
+Variable_name	Value
+Handler_tmp_write	1
+set debug_sync= 'reset';
+# KILL QUERY after LIMIT ROWS EXAMINED is reached: not a partial result
+set debug_sync= 'limit_rows_examined_suspended signal scan wait_for killed';
+select x from t1 except all select 2 limit rows examined 150;
+connection con1;
+set debug_sync= 'now wait_for scan';
+kill query ID;
+set debug_sync= 'now signal killed';
+connection default;
+ERROR 70100: Query execution was interrupted
+set debug_sync= 'reset';
+disconnect con1;
+# max_statement_time is checked after the wait, which always takes the 5 seconds
+flush status;
+set debug_sync= 'unfold_record wait_for never timeout 5';
+set statement max_statement_time=2 for select x from t1 except all select 2;
+ERROR 70100: Query execution was interrupted (max_statement_time exceeded)
+show status like 'Handler_tmp_write';
+Variable_name	Value
+Handler_tmp_write	1
+set debug_sync= 'reset';
+# An error of the engine is reported
+call mtr.add_suppression("Index for table '.temporary.' is corrupt");
+create table t2 (x int);
+insert into t2 values (1),(2);
+set @old_dbug= @@debug_dbug;
+set debug_dbug= '+d,set_operation_find_error';
+select x from t2 except select 1;
+ERROR HY000: Index for table 'TABLE' is corrupt; try to repair it
+select x from t2 intersect values (1);
+ERROR HY000: Index for table 'TABLE' is corrupt; try to repair it
+select x from t2 union all select 1 except all select 2;
+ERROR HY000: Index for table 'TABLE' is corrupt; try to repair it
+select x from t2 except all select 1;
+ERROR HY000: Index for table 'TABLE' is corrupt; try to repair it
+select x from t2 intersect all values (1);
+ERROR HY000: Index for table 'TABLE' is corrupt; try to repair it
+select x from t2 except select 1 union all select 3;
+ERROR HY000: Index for table 'TABLE' is corrupt; try to repair it
+select x from t2 intersect select 1 union all select 3;
+ERROR HY000: Index for table 'TABLE' is corrupt; try to repair it
+set debug_dbug= @old_dbug;
+set debug_dbug= '+d,set_operation_delete_error';
+select x from t2 except values (1);
+ERROR HY000: Index for table 'TABLE' is corrupt; try to repair it
+select x from t2 except all select 1;
+ERROR HY000: Index for table 'TABLE' is corrupt; try to repair it
+select x from t2 except select 1 union all select 3;
+ERROR HY000: Index for table 'TABLE' is corrupt; try to repair it
+select x from t2 intersect select 1;
+ERROR HY000: Index for table 'TABLE' is corrupt; try to repair it
+select x from t2 intersect select 1 union all select 2;
+ERROR HY000: Index for table 'TABLE' is corrupt; try to repair it
+select x from t2 intersect all select 1;
+ERROR HY000: Index for table 'TABLE' is corrupt; try to repair it
+select x from t2 intersect all select 1 union all select 2;
+ERROR HY000: Index for table 'TABLE' is corrupt; try to repair it
+select x from t2 intersect all select 1 intersect all select 1;
+ERROR HY000: Index for table 'TABLE' is corrupt; try to repair it
+set debug_dbug= @old_dbug;
+# An error in VALUES stops a recursive CTE: only the subquery is read
+flush status;
+with recursive c(n) as (values ((select x from t2)) union all select n+1 from c where n < 3) select n from c;
+ERROR 21000: Subquery returns more than 1 row
+show status like 'Handler_read_rnd_next';
+Variable_name	Value
+Handler_read_rnd_next	2
+drop table t1, t2;
+# End of 10.11 tests

@@ -1,0 +1,130 @@
+--source include/not_embedded.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/have_sequence.inc
+--source include/not_valgrind.inc
+
+--echo # MDEV-43061 Query with INTERSECT ALL and EXCEPT ALL never ends and ignores KILL
+
+create table t1 (x int);
+insert into t1 select 1 from seq_1_to_100;
+let $con= `select connection_id()`;
+connect con1,localhost,root;
+
+--echo # KILL QUERY stops the writing of duplicate rows: only the first row is written
+let $op= 2;
+while ($op)
+{
+  connection default;
+  flush status;
+  set debug_sync= 'unfold_record signal unfold wait_for killed';
+  if ($op == 2)
+  {
+    send select x from t1 except all select 2;
+  }
+  if ($op == 1)
+  {
+    send select x from t1 intersect all select x from t1;
+  }
+
+  connection con1;
+  set debug_sync= 'now wait_for unfold';
+  --replace_result $con ID
+  eval kill query $con;
+  set debug_sync= 'now signal killed';
+
+  connection default;
+  --error ER_QUERY_INTERRUPTED
+  reap;
+  show status like 'Handler_tmp_write';
+  set debug_sync= 'reset';
+  dec $op;
+}
+
+--echo # KILL QUERY after LIMIT ROWS EXAMINED is reached: not a partial result
+set debug_sync= 'limit_rows_examined_suspended signal scan wait_for killed';
+send select x from t1 except all select 2 limit rows examined 150;
+
+connection con1;
+set debug_sync= 'now wait_for scan';
+--replace_result $con ID
+eval kill query $con;
+set debug_sync= 'now signal killed';
+
+connection default;
+--error ER_QUERY_INTERRUPTED
+reap;
+set debug_sync= 'reset';
+disconnect con1;
+
+--echo # max_statement_time is checked after the wait, which always takes the 5 seconds
+flush status;
+set debug_sync= 'unfold_record wait_for never timeout 5';
+--error ER_STATEMENT_TIMEOUT
+set statement max_statement_time=2 for select x from t1 except all select 2;
+show status like 'Handler_tmp_write';
+set debug_sync= 'reset';
+
+--echo # An error of the engine is reported
+call mtr.add_suppression("Index for table '.temporary.' is corrupt");
+create table t2 (x int);
+insert into t2 values (1),(2);
+set @old_dbug= @@debug_dbug;
+set debug_dbug= '+d,set_operation_find_error';
+--replace_regex /'.*'/'TABLE'/
+--error ER_NOT_KEYFILE
+select x from t2 except select 1;
+--replace_regex /'.*'/'TABLE'/
+--error ER_NOT_KEYFILE
+select x from t2 intersect values (1);
+--replace_regex /'.*'/'TABLE'/
+--error ER_NOT_KEYFILE
+select x from t2 union all select 1 except all select 2;
+--replace_regex /'.*'/'TABLE'/
+--error ER_NOT_KEYFILE
+select x from t2 except all select 1;
+--replace_regex /'.*'/'TABLE'/
+--error ER_NOT_KEYFILE
+select x from t2 intersect all values (1);
+--replace_regex /'.*'/'TABLE'/
+--error ER_NOT_KEYFILE
+select x from t2 except select 1 union all select 3;
+--replace_regex /'.*'/'TABLE'/
+--error ER_NOT_KEYFILE
+select x from t2 intersect select 1 union all select 3;
+set debug_dbug= @old_dbug;
+set debug_dbug= '+d,set_operation_delete_error';
+--replace_regex /'.*'/'TABLE'/
+--error ER_NOT_KEYFILE
+select x from t2 except values (1);
+--replace_regex /'.*'/'TABLE'/
+--error ER_NOT_KEYFILE
+select x from t2 except all select 1;
+--replace_regex /'.*'/'TABLE'/
+--error ER_NOT_KEYFILE
+select x from t2 except select 1 union all select 3;
+--replace_regex /'.*'/'TABLE'/
+--error ER_NOT_KEYFILE
+select x from t2 intersect select 1;
+--replace_regex /'.*'/'TABLE'/
+--error ER_NOT_KEYFILE
+select x from t2 intersect select 1 union all select 2;
+--replace_regex /'.*'/'TABLE'/
+--error ER_NOT_KEYFILE
+select x from t2 intersect all select 1;
+--replace_regex /'.*'/'TABLE'/
+--error ER_NOT_KEYFILE
+select x from t2 intersect all select 1 union all select 2;
+--replace_regex /'.*'/'TABLE'/
+--error ER_NOT_KEYFILE
+select x from t2 intersect all select 1 intersect all select 1;
+set debug_dbug= @old_dbug;
+
+--echo # An error in VALUES stops a recursive CTE: only the subquery is read
+flush status;
+--error ER_SUBQUERY_NO_1_ROW
+with recursive c(n) as (values ((select x from t2)) union all select n+1 from c where n < 3) select n from c;
+show status like 'Handler_read_rnd_next';
+drop table t1, t2;
+
+--echo # End of 10.11 tests

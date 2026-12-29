@@ -31,6 +31,7 @@
 #include "sql_view.h"
 #include "sql_cte.h"
 #include "item_windowfunc.h"
+#include "debug_sync.h"
 
 bool mysql_union(THD *thd, LEX *lex, select_result *result,
                  SELECT_LEX_UNIT *unit, ulonglong setup_tables_done_option)
@@ -106,7 +107,7 @@ INTERSECT:
 
   @retval  0 - OK
   @retval -1 - duplicate
-  @retval  1 - error
+  @retval >0 - error
 */
 int select_unit::send_data(List<Item> &values)
 {
@@ -150,7 +151,7 @@ int select_unit::send_data(List<Item> &values)
   }
 
   /* select_unit::change_select() change step & Co correctly for each SELECT */
-  int find_res;
+  int find_res= -1;
   switch (step)
   {
   case UNION_TYPE:
@@ -165,17 +166,15 @@ int select_unit::send_data(List<Item> &values)
       The temporary table uses very first index or constrain for
       checking unique constrain.
     */
-    if (!(find_res= table->file->find_unique_row(table->record[0], 0)))
-      rc= delete_record();
-    else
-      rc= not_reported_error= (find_res != 1);
+    if (!(find_res= find_row()))
+      rc= not_reported_error= delete_record();
     break;
   case INTERSECT_TYPE:
     /*
       The temporary table uses very first index or constrain for
       checking unique constrain.
     */
-    if (!(find_res= table->file->find_unique_row(table->record[0], 0)))
+    if (!(find_res= find_row()))
     {
       DBUG_ASSERT(!table->triggers);
       if (table->field[0]->val_int() == prev_step)
@@ -185,13 +184,13 @@ int select_unit::send_data(List<Item> &values)
         DBUG_ASSERT(rc != HA_ERR_RECORD_IS_THE_SAME);
       }
     }
-    else
-      rc= not_reported_error= (find_res != 1);
     break;
   default:
     DBUG_ASSERT(0);
   }
 
+  if (unlikely(find_res > 0))
+    rc= not_reported_error= find_res;
   if (unlikely(not_reported_error))
   {
     DBUG_ASSERT(rc);
@@ -199,6 +198,50 @@ int select_unit::send_data(List<Item> &values)
   }
   return rc;
 }
+
+/**
+  Suspend LIMIT ROWS EXAMINED while send_eof() scans the temporary table: if
+  the limit is reached, ha_rnd_next() fails on a deleted row without an error
+  message. A limit that is reached already is signalled again afterwards, for
+  st_select_lex_unit::exec().
+*/
+
+class Suspend_limit_rows_examined
+{
+  THD *thd;
+  bool was_reached, was_activated;
+public:
+  explicit Suspend_limit_rows_examined(THD *thd_arg)
+    : thd(thd_arg), was_reached(false),
+      was_activated(thd_arg->lex->deactivate_limit_rows_examined())
+  {
+    mysql_mutex_lock(&thd->LOCK_thd_kill);
+    if (thd->killed == ABORT_QUERY)
+    {
+      was_reached= true;
+      thd->killed= NOT_KILLED;
+    }
+    mysql_mutex_unlock(&thd->LOCK_thd_kill);
+    if (was_reached)
+      DEBUG_SYNC(thd, "limit_rows_examined_suspended");
+  }
+  Suspend_limit_rows_examined(const Suspend_limit_rows_examined &)= delete;
+  void operator=(const Suspend_limit_rows_examined &)= delete;
+  ~Suspend_limit_rows_examined()
+  {
+    if (was_activated)
+      thd->lex->set_limit_rows_examined();
+    if (was_reached)
+    {
+      /* Don't replace a KILL that came during the scan */
+      mysql_mutex_lock(&thd->LOCK_thd_kill);
+      if (likely(!thd->killed))
+        thd->set_killed_no_mutex(ABORT_QUERY);
+      mysql_mutex_unlock(&thd->LOCK_thd_kill);
+    }
+  }
+};
+
 
 bool select_unit::send_eof()
 {
@@ -222,6 +265,7 @@ bool select_unit::send_eof()
    'fake_select' WHERE condition
   */
   int error;
+  Suspend_limit_rows_examined suspend_limit(thd);
 
   if (table->file->ha_rnd_init_with_error(1))
     return 1;
@@ -454,9 +498,7 @@ int select_unit::write_record()
   @brief
     Update counter for a record
 
-  @retval
-    0   no error
-    -1  error occurred
+  @return 0 or a handler error, not reported yet
 */
 
 int select_unit::update_counter(Field* counter, longlong value)
@@ -509,6 +551,7 @@ bool select_unit_ext::disable_index_if_needed(SELECT_LEX *curr_sl)
   @retval
     0   no error
     -1  conversion happened
+    1   error or statement killed, already reported
 */
 
 int select_unit_ext::unfold_record(ha_rows cnt)
@@ -517,9 +560,14 @@ int select_unit_ext::unfold_record(ha_rows cnt)
   DBUG_ASSERT(cnt > 0);
   int error= 0;
   bool is_convertion_happened= false;
+  DEBUG_SYNC(thd, "unfold_record");
   while (--cnt)
   {
+    if (unlikely(thd->killed) && thd->send_kill_message())
+      return 1;
     error= write_record();
+    if (error == 1)
+      return 1;
     if (error == -2)
     {
       is_convertion_happened= true;
@@ -533,19 +581,36 @@ int select_unit_ext::unfold_record(ha_rows cnt)
 
 /*
   @brief
-    Delete a record
+    Find the row of the temporary table that is equal to record[0]
 
   @retval
-    0   no error
-    1   if an error is reported
+    0   found, read into record[0]
+    -1  not found
+    >0  handler error, not reported yet
+*/
+
+int select_unit::find_row()
+{
+  DBUG_EXECUTE_IF("set_operation_find_error", return HA_ERR_CRASHED;);
+  int res= table->file->find_unique_row(table->record[0], 0);
+  if (likely(res >= 0))
+    return res ? -1 : 0;
+  return my_errno ? my_errno : HA_ERR_CRASHED;
+}
+
+/*
+  @brief
+    Delete a record
+
+  @return 0 or a handler error, not reported yet
 */
 
 int select_unit::delete_record()
 {
   DBUG_ASSERT(!table->triggers);
+  DBUG_EXECUTE_IF("set_operation_delete_error", return HA_ERR_CRASHED;);
   table->status|= STATUS_DELETED;
-  int not_reported_error= table->file->ha_delete_tmp_row(table->record[0]);
-  return MY_TEST(not_reported_error);
+  return table->file->ha_delete_tmp_row(table->record[0]);
 }
 
 /**
@@ -623,7 +688,7 @@ int select_unit_ext::send_data(List<Item> &values)
 {
   int rc= 0;
   int not_reported_error= 0;
-  int find_res;
+  int find_res= -1;
 
   if (table->no_rows_with_nulls)
     table->null_catch_flags= CHECK_ROW_FOR_NULLS_TO_REJECT;
@@ -666,15 +731,16 @@ int select_unit_ext::send_data(List<Item> &values)
   switch(curr_op_type)
   {
   case UNION_ALL:
-    if (!is_index_enabled ||
-      (find_res= table->file->find_unique_row(table->record[0], 0)))
+    if (is_index_enabled)
+      find_res= find_row();
+    if (find_res < 0)
     {
       rc= write_record();
       /* no reaction with conversion */
       if (rc == -2)
         rc= 0;
     }
-    else
+    else if (!find_res)
     {
       longlong cnt= duplicate_cnt->val_int() + increment;
       not_reported_error= update_counter(duplicate_cnt, cnt);
@@ -684,11 +750,12 @@ int select_unit_ext::send_data(List<Item> &values)
     break;
 
   case EXCEPT_ALL:
-    if (!(find_res= table->file->find_unique_row(table->record[0], 0)))
+    if (!(find_res= find_row()))
     {
       longlong cnt= duplicate_cnt->val_int() + increment;
+      DBUG_ASSERT(cnt >= 0);
       if (cnt == 0)
-        rc= delete_record();
+        rc= not_reported_error= delete_record();
       else
       {
         not_reported_error= update_counter(duplicate_cnt, cnt);
@@ -699,7 +766,7 @@ int select_unit_ext::send_data(List<Item> &values)
     break;
 
   case INTERSECT_ALL:
-    if (!(find_res= table->file->find_unique_row(table->record[0], 0)))
+    if (!(find_res= find_row()))
     {
       longlong cnt= duplicate_cnt->val_int() + increment;
       if (cnt <= additional_cnt->val_int())
@@ -719,14 +786,12 @@ int select_unit_ext::send_data(List<Item> &values)
     break;
 
   case EXCEPT_DISTINCT:
-    if (!(find_res= table->file->find_unique_row(table->record[0], 0)))
-      rc= delete_record();
-    else
-      rc= not_reported_error= (find_res != 1);
+    if (!(find_res= find_row()))
+      rc= not_reported_error= delete_record();
     break;
 
   case INTERSECT_DISTINCT:
-    if (!(find_res= table->file->find_unique_row(table->record[0], 0)))
+    if (!(find_res= find_row()))
     {
       if (additional_cnt->val_int() == prev_step)
       {
@@ -735,16 +800,16 @@ int select_unit_ext::send_data(List<Item> &values)
         DBUG_ASSERT(rc != HA_ERR_RECORD_IS_THE_SAME);
       }
       else if (additional_cnt->val_int() != curr_step)
-        rc= delete_record();
+        rc= not_reported_error= delete_record();
     }
-    else
-      rc= not_reported_error= (find_res != 1);
     break;
 
   default:
     DBUG_ASSERT(0);
   }
 
+  if (unlikely(find_res > 0))
+    rc= not_reported_error= find_res;
   if (unlikely(not_reported_error))
   {
     DBUG_ASSERT(rc);
@@ -762,10 +827,11 @@ int select_unit_ext::send_data(List<Item> &values)
     We need to scan in these cases:
       - If this operation is DISTINCT and next is ALL,
         duplicate counter needs to be set to 1.
-      - If this operation is INTERSECT ALL and counter needs to be updated.
+      - If this operation is INTERSECT ALL, counter needs to be updated and
+        the records without a match deleted.
       - If next operation is INTERSECT ALL,
-        set up the second extra field (called "intersect_counter") to 0.
-        this extra field counts records in the second operand.
+        the duplicate counter is moved to the second extra field and set to 0,
+        then it counts records of the second operand.
 
     If this operation is equal to "union_distinct" or is the last operation,
     we'll disable index. Then if this operation is ALL we'll unfold records.
@@ -781,6 +847,8 @@ bool select_unit_ext::send_eof()
                         next_sl &&
                         next_sl->get_linkage() == INTERSECT_TYPE &&
                         !next_sl->distinct;
+  bool is_last_intersect= !(next_sl &&
+                            next_sl->get_linkage() == INTERSECT_TYPE);
   /*
     True at the last INTERSECT of an inline INTERSECT DISTINCT subsequence: the
     records that did not match every operand (their intersect counter differs
@@ -790,9 +858,16 @@ bool select_unit_ext::send_eof()
     filtering is done by select_unit::send_eof() instead.
   */
   bool filter_intersect= curr_op_type == INTERSECT_DISTINCT &&
-                         !(next_sl &&
-                           next_sl->get_linkage() == INTERSECT_TYPE);
+                         is_last_intersect;
+  /*
+    The same for INTERSECT ALL: a record without a match has counter 0.
+    After the last operation such records are dropped by the unfold.
+  */
+  bool filter_intersect_all= curr_op_type == INTERSECT_ALL && next_sl &&
+                             is_last_intersect;
   bool need_unfold= disable_index_if_needed(curr_sl);
+
+  Suspend_limit_rows_examined suspend_limit(thd);
 
   if (((curr_sl->distinct && !is_next_distinct) ||
       curr_op_type == INTERSECT_ALL ||
@@ -818,7 +893,8 @@ bool select_unit_ext::send_eof()
         }
         break;
       }
-      if (filter_intersect && additional_cnt->val_int() != curr_step)
+      if ((filter_intersect && additional_cnt->val_int() != curr_step) ||
+          (filter_intersect_all && duplicate_cnt->val_int() == 0))
       {
         /* drop a record that did not match every INTERSECT operand */
         if (unlikely(error= delete_record()))
@@ -910,7 +986,13 @@ bool select_unit_ext::send_eof()
       if (unlikely(error))
         break;
 
-      if (unfold_record(dup_cnt) == -1)
+      int res= unfold_record(dup_cnt);
+      if (unlikely(res > 0))
+      {
+        table->file->ha_index_or_rnd_end();
+        return 1;
+      }
+      if (res == -1)
       {
         /* restart the scan */
         if (unlikely(table->file->ha_rnd_init_with_error(1)))
@@ -2204,6 +2286,25 @@ bool st_select_lex_unit::optimize()
 }
 
 
+/*
+  Check if the temporary table can have rows that are not in the full result
+  when the execution stops at 'last': EXCEPT is not complete, or a later EXCEPT
+  or INTERSECT is not done. For INTERSECT at 'last' send_eof() drops such rows.
+*/
+
+static bool may_have_extra_rows(SELECT_LEX *last)
+{
+  if (last->get_linkage() == EXCEPT_TYPE)
+    return true;
+  while ((last= last->next_select()))
+  {
+    if (last->get_linkage() != UNION_TYPE)
+      return true;
+  }
+  return false;
+}
+
+
 bool st_select_lex_unit::exec()
 {
   SELECT_LEX *lex_select_save= thd->lex->current_select;
@@ -2314,7 +2415,7 @@ bool st_select_lex_unit::exec()
 
         /* select_unit::send_data() writes rows to (temporary) table */
 	if (sl->tvc)
-	  sl->tvc->exec(sl);
+	  saved_error= sl->tvc->exec(sl);
 	else
 	  sl->join->exec();
         /*
@@ -2381,7 +2482,7 @@ bool st_select_lex_unit::exec()
       {
         /*
           Stop execution of the remaining queries in the UNIONS, and produce
-          the current result.
+          the current result, or an empty one if it may have extra rows.
         */
         push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
                             ER_QUERY_RESULT_INCOMPLETE,
@@ -2389,6 +2490,17 @@ bool st_select_lex_unit::exec()
                             "LIMIT ROWS EXAMINED",
                             thd->lex->limit_rows_examined->val_uint());
         thd->reset_killed();
+        if (table && may_have_extra_rows(sl))
+        {
+          int error= table->file->ha_delete_all_rows();
+          if (!error)
+            error= table->file->info(HA_STATUS_VARIABLE);
+          if (unlikely(error))
+          {
+            table->file->print_error(error, MYF(0));
+            DBUG_RETURN(true);
+          }
+        }
         break;
       }
     }
@@ -2582,7 +2694,7 @@ bool st_select_lex_unit::exec_recursive()
     thd->lex->current_select= sl;
     set_limit(sl);
     if (sl->tvc)
-      sl->tvc->exec(sl);
+      saved_error= sl->tvc->exec(sl);
     else
     {
       sl->join->exec();
