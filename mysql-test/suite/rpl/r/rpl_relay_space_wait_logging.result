@@ -1,0 +1,24 @@
+#
+# MDEV-14028: Relay log space diagnostic logging
+#
+include/master-slave.inc
+[connection master]
+connection slave;
+include/stop_slave.inc
+connection master;
+CREATE TABLE t1(a INT);
+DROP TABLE t1;
+CREATE TABLE t1(a INT);
+DROP TABLE t1;
+connection slave;
+RESET SLAVE;
+START SLAVE IO_THREAD;
+include/wait_for_slave_param.inc [Slave_IO_State]
+FOUND 1 /Slave I/O thread waiting for relay log space: limit=10 bytes, used=[0-9]+ bytes/ in mysqld.2.err
+include/stop_slave_io.inc
+include/assert_grep.inc [IO thread reports waiting for relay log space]
+RESET SLAVE;
+include/start_slave.inc
+include/assert.inc [Assert that master_pos_wait does not timeout nor it returns NULL]
+include/rpl_end.inc
+# End of 11.4 tests

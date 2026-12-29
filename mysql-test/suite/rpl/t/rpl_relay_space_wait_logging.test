@@ -1,0 +1,61 @@
+--echo #
+--echo # MDEV-14028: Relay log space diagnostic logging
+--echo #
+
+# The slave is started with relay_log_space_limit=10 bytes,
+# to force the deadlock after one event.
+
+source include/master-slave.inc;
+--let $master_log_file= query_get_value(SHOW MASTER STATUS, File, 1)
+
+connection slave;
+--source include/stop_slave.inc
+
+connection master;
+# Generate binary log events exceeding the space limit.
+CREATE TABLE t1(a INT);
+DROP TABLE t1;
+CREATE TABLE t1(a INT);
+DROP TABLE t1;
+
+connection slave;
+RESET SLAVE;
+START SLAVE IO_THREAD;
+
+# Wait for the I/O thread to block.
+let $slave_param= Slave_IO_State;
+let $slave_param_value= Waiting for the slave SQL thread to free enough relay log space;
+source include/wait_for_slave_param.inc;
+
+# Verify that the diagnostic message appears while
+# the I/O thread is still waiting.
+--let SEARCH_FILE= $MYSQLTEST_VARDIR/log/mysqld.2.err
+--let SEARCH_PATTERN= Slave I/O thread waiting for relay log space: limit=10 bytes, used=[0-9]+ bytes
+--let SEARCH_WAIT= FOUND
+--let SEARCH_TIMEOUT= 10
+--source include/search_pattern_in_file.inc
+
+
+# A bug caused the I/O thread to refuse stopping.
+--source include/stop_slave_io.inc
+# MDEV-14028: Verify diagnostic logging when the
+# I/O thread waits for relay log space.
+--let $assert_text= IO thread reports waiting for relay log space
+--let $assert_file= $MYSQLTEST_VARDIR/log/mysqld.2.err
+--let $assert_select= Slave I/O thread waiting for relay log space: limit=10 bytes, used=[0-9]+ bytes
+--let $assert_count= 1
+--source include/assert_grep.inc
+
+RESET SLAVE;
+--source include/start_slave.inc
+
+# Verify that replication progresses without deadlock.
+--let $outcome= `SELECT MASTER_POS_WAIT('$master_log_file',200,300) AS mpw;`
+
+--let $assert_text= Assert that master_pos_wait does not timeout nor it returns NULL
+--let $assert_cond= $outcome IS NOT NULL AND $outcome <> -1
+--source include/assert.inc
+
+source include/rpl_end.inc;
+
+--echo # End of 11.4 tests
