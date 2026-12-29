@@ -118,3 +118,21 @@ R_UNPACK_OPS
 SET debug_dbug=@old_debug;
 drop table t1,t2,t3,t4;
 drop table t1_t2;
+#
+# MDEV-43755: Assertion 'm_psi_batch_mode == PSI_BATCH_MODE_NONE' failed in handler::ha_close()
+#
+CREATE TABLE t1 (c1 INT, c2 INT, c3 INT);
+INSERT INTO t1 (c1, c2, c3) WITH RECURSIVE seq (n) AS (SELECT 0 UNION ALL SELECT n+1 FROM seq WHERE n < 255) SELECT n, n % 5, 0 FROM seq;
+CREATE TABLE t2 (c1 INT, c2 INT);
+INSERT INTO t2 (c1, c2) WITH RECURSIVE seq (n) AS (SELECT 0 UNION ALL SELECT n+1 FROM seq WHERE n < 15) SELECT n, n % 5 FROM seq;
+CREATE TABLE t3 (c1 INT, c2 INT);
+INSERT INTO t3 (c1, c2) WITH RECURSIVE seq (n) AS (SELECT 0 UNION ALL SELECT n+1 FROM seq WHERE n < 15) SELECT n, n % 5 FROM seq;
+CREATE VIEW v1 AS SELECT t1.c1 AS a1, CAST(AVG(t1.c1) OVER (PARTITION BY t3.c1 ORDER BY t2.c2, t1.c2) AS DOUBLE) AS a2 FROM (t1 LEFT OUTER JOIN t2 ON (t2.c2 = t1.c2)) RIGHT OUTER JOIN t3 ON (t3.c2 = t1.c2);
+SET SESSION tmp_memory_table_size=16384, max_heap_table_size=16384;
+UPDATE t1 SET c3 = (SELECT COUNT(*) FROM v1 AS va CROSS JOIN v1 AS vb WHERE va.a1 < t1.c1) WHERE c1 = 1;
+SELECT c3 FROM t1 WHERE c1 = 1;
+c3
+42688
+SET SESSION tmp_memory_table_size=default, max_heap_table_size=default;
+DROP VIEW v1;
+DROP TABLE t1, t2, t3;
