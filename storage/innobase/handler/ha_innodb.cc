@@ -13734,6 +13734,16 @@ ha_innobase::discard_or_import_tablespace(
 			     | HA_STATUS_AUTO);
 
 			fil_crypt_add_imported_space(m_prebuilt->table->space);
+
+			/* MDEV-42785: .cfg is only needed for IMPORT.
+			Delete it after success (like UNLOCK TABLES after
+			FLUSH TABLES ... FOR EXPORT). Keep it on failure
+			so the user can fix the problem and retry. */
+			char	cfg_name[OS_FILE_MAX_PATH];
+			srv_get_meta_data_filename(
+				m_prebuilt->table, cfg_name, sizeof(cfg_name));
+			os_file_delete_if_exists(
+				innodb_data_file_key, cfg_name, NULL);
 		}
 	}
 

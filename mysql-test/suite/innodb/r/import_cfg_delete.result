@@ -1,0 +1,44 @@
+#
+# MDEV-42785 ALTER TABLE ... IMPORT TABLESPACE leaves the .cfg
+# file in the database directory
+#
+create database db_src;
+create database db_dst;
+create table db_src.t1 (a int primary key) engine=innodb;
+insert db_src.t1 values (1),(2);
+create table db_dst.t_discard (a int primary key) engine=innodb;
+alter table db_dst.t_discard discard tablespace;
+flush tables db_src.t1 for export;
+unlock tables;
+# .cfg files are present before import
+t_discard.cfg
+t_new.cfg
+alter table db_dst.t_discard import tablespace;
+alter table db_dst.t_new import tablespace;
+# .cfg files are deleted after successful import
+select * from db_dst.t_discard;
+a
+1
+2
+select * from db_dst.t_new;
+a
+1
+2
+# Rename must not leave an orphan .cfg behind
+rename table db_dst.t_new to db_dst.t_renamed;
+drop table db_dst.t_renamed;
+drop table db_dst.t_discard;
+drop database db_dst;
+# Failed import keeps the .cfg so the user can retry
+create database db_dst;
+create table db_dst.t_fail (a int primary key, b int) engine=innodb;
+alter table db_dst.t_fail discard tablespace;
+flush tables db_src.t1 for export;
+unlock tables;
+alter table db_dst.t_fail import tablespace;
+ERROR HY000: Schema mismatch (Column b not found in tablespace.)
+# .cfg still present after failed import
+t_fail.cfg
+drop table db_dst.t_fail;
+drop database db_dst;
+drop database db_src;
