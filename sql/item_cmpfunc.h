@@ -3226,6 +3226,7 @@ class Regexp_processor_pcre
   bool m_conversion_is_needed;
   bool m_is_const;
   int m_library_flags;
+  int m_base_library_flags;   // snapshot from init(), never touched by set_compile_flags
   CHARSET_INFO *m_library_charset;
   String m_prev_pattern;
   int m_pcre_exec_rc;
@@ -3244,6 +3245,7 @@ public:
     m_pcre(NULL), m_pcre_match_data(NULL),
     m_conversion_is_needed(true), m_is_const(0),
     m_library_flags(0),
+    m_base_library_flags(0),
     m_library_charset(&my_charset_utf8mb4_general_ci)
   {}
   int default_regex_flags();
@@ -3251,6 +3253,9 @@ public:
   bool fix_owner(Item_func *owner, Item *subject_arg, Item *pattern_arg);
   bool compile(String *pattern, bool send_error);
   bool compile(Item *item, bool send_error);
+  int base_library_flags() const { return m_base_library_flags; }
+  uint compile_flags() const { return (uint)m_library_flags; }
+  void set_compile_flags(uint flags) { m_library_flags = (int)flags; }
   bool recompile(Item *item)
   {
     return !m_is_const && compile(item, false);
@@ -3328,6 +3333,25 @@ class Item_func_regexp_like :public Item_bool_func
   { return check_argument_types_can_return_str(0, arg_count); }
   Regexp_processor_pcre re;
   DTCollation cmp_collation;
+ 
+// Three-state case mode: CS_DEFAULT follows the collation
+// (PCRE2_CASELESS set/unset by init()); CS_SENSITIVE forces case-sensitive
+// even under a CI collation; CS_INSENSITIVE forces case-insensitive even
+// under a binary collation. A single caseless bit cannot express this.
+  struct MatchFlags {
+    enum CaseMode { CS_DEFAULT, CS_SENSITIVE, CS_INSENSITIVE };
+    CaseMode case_mode = CS_DEFAULT;
+    bool multiline = false;
+    bool dotall = false;
+    bool newline_lf = false;
+  };
+
+  MatchFlags m_const_match_flags;
+  bool m_match_type_is_null = false;
+
+  bool parse_match_type(const char *str, size_t len, MatchFlags &out);
+  void apply_flags(const MatchFlags &mf);
+
 public:
   Item_func_regexp_like(THD *thd, Item *a, Item *b)
     :Item_bool_func(thd, a, b) {}

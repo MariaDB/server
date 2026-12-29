@@ -6373,6 +6373,8 @@ void Regexp_processor_pcre::init(CHARSET_INFO *data_charset, int extra_flags)
                   ((data_charset->state &
                     (MY_CS_BINSORT | MY_CS_CSSORT)) ? 0 : PCRE2_CASELESS);
 
+  m_base_library_flags = m_library_flags;                  
+  
   // Convert text data to utf-8.
   m_library_charset= data_charset == &my_charset_bin ?
                      &my_charset_bin : &my_charset_utf8mb4_general_ci;
@@ -6646,20 +6648,89 @@ Item_func_regexp_like::fix_length_and_dec(THD *thd)
     return TRUE;
 
   re.init(cmp_collation.collation, 0);
-  return re.fix_owner(this, args[0], args[1]);
+
+  if (arg_count == 3 && args[2]->const_item())
+  {
+    String buf;
+    String *s = args[2]->val_str(&buf);
+    if (!s)
+    {
+      if(thd->is_error())
+        return TRUE;
+      m_match_type_is_null = true;
+    }
+    else
+    {
+      if (!parse_match_type(s->ptr(), s->length(), m_const_match_flags))
+        return TRUE;
+      apply_flags(m_const_match_flags);
+    }
+  }
+
+  if (re.fix_owner(this, args[0], args[1]))
+    return TRUE;
+
+  return FALSE;
 }
 
-bool Item_func_regexp_like::val_bool()
+
+bool
+Item_func_regexp_like::val_bool()
 {
   DBUG_ASSERT(fixed());
-  if ((null_value= re.recompile(args[1])))
-    return 0;
-
-  if ((null_value= re.exec(args[0], 0, 0)))
-    return 0;
-
+  if ((null_value = re.recompile(args[1])))
+    return false;
+  if (m_match_type_is_null)
+  {
+    null_value = true;
+    return false;
+  }
+  if ((null_value = re.exec(args[0], 0, 0)))
+    return false;
   return re.match();
 }
+
+
+// Last-flag-wins semantics (MySQL documented behavior): 'ci' -> sensitive,
+// 'ic' -> insensitive. The CaseMode state variable encodes this naturally.
+bool
+Item_func_regexp_like::parse_match_type(const char *str, size_t len,
+                                        MatchFlags &out)
+{
+  out = MatchFlags();
+  for (size_t i = 0; i < len; i++)
+  {
+    switch (str[i])
+    {
+      case 'c': out.case_mode = MatchFlags::CS_SENSITIVE; break;
+      case 'i': out.case_mode = MatchFlags::CS_INSENSITIVE; break;
+      case 'm': out.multiline = true; break;
+      case 'n': out.dotall = true; break;
+      case 'u': out.newline_lf = true; break;
+      default:
+        my_error(ER_WRONG_ARGUMENTS, MYF(0), "regexp_like");
+        return false;
+    }
+  }
+  return true;
+}
+
+
+void
+Item_func_regexp_like::apply_flags(const MatchFlags &mf)
+{
+  uint opts = re.base_library_flags();
+  if (mf.case_mode == MatchFlags::CS_SENSITIVE)
+    opts &= ~(uint)PCRE2_CASELESS;
+  else if (mf.case_mode == MatchFlags::CS_INSENSITIVE)
+    opts |= (uint)PCRE2_CASELESS;
+  if (mf.multiline)
+    opts |= (uint)PCRE2_MULTILINE;
+  if (mf.dotall)
+    opts |= (uint)PCRE2_DOTALL;
+  re.set_compile_flags(opts);
+}
+
 
 bool
 Item_func_regexp_instr::fix_length_and_dec(THD *thd)

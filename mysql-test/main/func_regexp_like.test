@@ -1,3 +1,5 @@
+SET NAMES utf8mb4;
+
 --echo #
 --echo # MDEV-16599: Add REGEXP_LIKE function (initial skeleton)
 --echo #
@@ -72,3 +74,83 @@ CREATE TABLE t3 (a VARCHAR(20), b INT AS (REGEXP_LIKE(a, '^a')) STORED);
 INSERT INTO t3 (a) VALUES ('abc'), ('xyz');
 SELECT a, b FROM t3 ORDER BY a;
 DROP TABLE t3;
+
+--echo #
+--echo # 10. NULL semantics (must match RLIKE exactly)
+--echo #
+SELECT REGEXP_LIKE(NULL, 'b');        # NULL
+SELECT REGEXP_LIKE('abc', NULL);      # NULL
+SELECT REGEXP_LIKE(NULL, NULL);       # NULL
+
+--echo #
+--echo # 10b. Invalid pattern with NULL subject: error before NULL (matches RLIKE)
+--echo #
+--error ER_REGEXP_ERROR
+SELECT NULL RLIKE '[';                # RLIKE errors (parity baseline)
+--error ER_REGEXP_ERROR
+SELECT REGEXP_LIKE(NULL, '[');        # same as RLIKE: pattern compile fails first
+
+--echo #
+--echo # 10c. Valid pattern with NULL subject: NULL (parity baseline)
+--echo #
+SELECT NULL RLIKE 'a';                # NULL
+SELECT REGEXP_LIKE(NULL, 'a');        # NULL
+
+--echo #
+--echo # 11. Invalid pattern raises ER_REGEXP_ERROR (same as RLIKE)
+--echo #
+--error ER_REGEXP_ERROR
+SELECT 'abc' RLIKE '(abc';
+--error ER_REGEXP_ERROR
+SELECT REGEXP_LIKE('abc', '(abc');
+
+--echo #
+--echo # 12. BINARY subject forces case-sensitive match
+--echo #
+SELECT 'a' REGEXP 'A';                # 1 (ci default)
+SELECT 'a' REGEXP BINARY 'A';         # 0 (binary subject)
+SELECT REGEXP_LIKE('a', 'A');         # 1
+SELECT REGEXP_LIKE(BINARY 'a', 'A');  # 0
+
+--echo #
+--echo # 13. Case-sensitive collation on a column
+--echo #
+CREATE TABLE t_bin (a VARCHAR(20) COLLATE utf8mb4_bin);
+INSERT INTO t_bin VALUES ('ABC');
+SELECT REGEXP_LIKE(a, 'b') FROM t_bin;       # 0 (binary collation)
+SELECT 'ABC' COLLATE utf8mb4_bin RLIKE 'b';  # 0 (parity check)
+DROP TABLE t_bin;
+
+--echo #
+--echo # 14. Empty pattern
+--echo #
+SELECT REGEXP_LIKE('abc', '');        # 1
+SELECT '' REGEXP '';                  # 1 (parity check)
+
+
+--echo #
+--echo # 15. Constant match_type: fast path
+--echo #
+SELECT REGEXP_LIKE('abc', 'B', 'i');    # 1
+SELECT REGEXP_LIKE('abc', 'B', 'c');    # 0
+SELECT REGEXP_LIKE('ABC', 'b', 'ci');   # 1 (last wins: i)
+SELECT REGEXP_LIKE('ABC', 'b', 'ic');   # 0 (last wins: c)
+SELECT REGEXP_LIKE('abc', 'b', 'iii');  # 1 (duplicates fine)
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), '^b', 'm');   # 1
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), 'a.b', 'n');  # 1
+SELECT REGEXP_LIKE('abc', 'B', '');     # 1 (empty flag string, use collation default)
+
+--error ER_WRONG_ARGUMENTS
+SELECT REGEXP_LIKE('abc', 'b', 'z');    # invalid letter
+
+SELECT REGEXP_LIKE('abc', 'b', NULL);   # NULL (match_type is NULL)
+
+
+--echo #
+--echo # 17. Column match_type: dynamic path (currently ignored; result
+--echo #     will change when step 3 lands)
+--echo #
+CREATE TABLE t_flagged (a VARCHAR(20), f VARCHAR(10));
+INSERT INTO t_flagged VALUES ('ABC', 'c'), ('abc', 'i');
+SELECT a, REGEXP_LIKE(a, 'b', f) FROM t_flagged ORDER BY BINARY a;
+DROP TABLE t_flagged;
