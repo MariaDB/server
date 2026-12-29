@@ -60,16 +60,16 @@ source include/switch_to_mysql_user.inc;
 
 --replace_result $MASTER_MYSOCK MASTER_SOCKET $MASTER_MYPORT MASTER_PORT
 --error ER_ACCESS_DENIED_ERROR
-connect (fail_con,localhost,test,,test2,,,auth=mysql_old_password:mysql_native_password);
+connect (fail_con,localhost,test,,test2,,,auth=mysql_old_password:mysql_native_password:parsec);
 --replace_result $MASTER_MYSOCK MASTER_SOCKET $MASTER_MYPORT MASTER_PORT
 --error ER_ACCESS_DENIED_ERROR
-connect (fail_con,localhost,test,,,,,auth=mysql_old_password:mysql_native_password);
+connect (fail_con,localhost,test,,,,,auth=mysql_old_password:mysql_native_password:parsec);
 --replace_result $MASTER_MYSOCK MASTER_SOCKET $MASTER_MYPORT MASTER_PORT
 --error ER_ACCESS_DENIED_ERROR
-connect (fail_con,localhost,test,zorro,test2,,,auth=mysql_old_password:mysql_native_password);
+connect (fail_con,localhost,test,zorro,test2,,,auth=mysql_old_password:mysql_native_password:parsec);
 --replace_result $MASTER_MYSOCK MASTER_SOCKET $MASTER_MYPORT MASTER_PORT
 --error ER_ACCESS_DENIED_ERROR
-connect (fail_con,localhost,test,zorro,,,,auth=mysql_old_password:mysql_native_password);
+connect (fail_con,localhost,test,zorro,,,,auth=mysql_old_password:mysql_native_password:parsec);
 
 source include/switch_to_mysql_global_priv.inc;
 # remove user 'test' so that other tests which may use 'test'

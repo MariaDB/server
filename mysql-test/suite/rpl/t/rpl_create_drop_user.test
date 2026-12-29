@@ -1,7 +1,7 @@
 --source include/master-slave.inc
 
 connection master;
-CREATE USER u1@localhost IDENTIFIED BY 'abcdefghijk';
+CREATE USER u1@localhost IDENTIFIED WITH mysql_native_password USING PASSWORD('abcdefghijk');
 connect (user_a, localhost, u1,'abcdefghijk',);
 connection user_a;
 SELECT CURRENT_USER;
@@ -22,7 +22,7 @@ sync_slave_with_master;
 SELECT user,password,plugin,authentication_string FROM mysql.user WHERE user LIKE 'u%' ;
 
 connection master;
-CREATE OR REPLACE USER u1@localhost IDENTIFIED BY 'abcdefghijk2';
+CREATE OR REPLACE USER u1@localhost IDENTIFIED WITH mysql_native_password USING PASSWORD('abcdefghijk2');
 connect (user_a, localhost, u1,'abcdefghijk2',);
 connection user_a;
 SELECT CURRENT_USER;

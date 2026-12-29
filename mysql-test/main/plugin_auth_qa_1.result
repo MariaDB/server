@@ -1,4 +1,5 @@
 CREATE DATABASE test_user_db;
+set default_authentication=mysql_native_password;
 SELECT user,plugin,authentication_string FROM mysql.user WHERE user != 'root';
 User	plugin	authentication_string
 mariadb.sys	mysql_native_password	

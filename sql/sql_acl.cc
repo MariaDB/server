@@ -88,10 +88,6 @@ static Lex_ident_plugin native_password_plugin_name=
 static Lex_ident_plugin old_password_plugin_name=
   "mysql_old_password"_Lex_ident_plugin;
 
-
-/// @todo make it configurable
-LEX_CSTRING *default_auth_plugin_name= &native_password_plugin_name;
-
 /*
   Wildcard host, matches any hostname
 */
@@ -109,17 +105,14 @@ LEX_CSTRING current_user_and_current_role=
 LEX_CSTRING none= {STRING_WITH_LEN("NONE") };
 LEX_CSTRING public_name= {STRING_WITH_LEN("PUBLIC") };
 
-static plugin_ref old_password_plugin;
 static plugin_ref native_password_plugin;
 
 static plugin_ref get_auth_plugin(THD *thd, const LEX_CSTRING &name, bool *locked)
 {
   if (name.str == native_password_plugin_name.str)
     return native_password_plugin;
-  else if (name.str == old_password_plugin_name.str)
-    return old_password_plugin;
   *locked=true;
-  return my_plugin_lock_by_name(thd, &name, MYSQL_AUTHENTICATION_PLUGIN);
+  return plugin_lock_by_name(thd, &name, MYSQL_AUTHENTICATION_PLUGIN);
 }
 
 /* Classes */
@@ -772,7 +765,6 @@ static int traverse_role_graph_down(ACL_USER_BASE *, void *,
                              int (*) (ACL_USER_BASE *, void *),
                              int (*) (ACL_USER_BASE *, ACL_ROLE *, void *));
 
-
 HASH *Sp_handler_procedure::get_priv_hash() const
 {
   return &proc_priv_hash;
@@ -796,6 +788,102 @@ HASH *Sp_handler_package_body::get_priv_hash() const
   return &package_body_priv_hash;
 }
 
+
+/*
+  Statistics of what plugins are used for authentication.
+  This is used to select the plugin name for the server handshake packet.
+  Intentionally uses malloc/free, not acl_memroot to avoid taking
+  acl_cache->lock in acl_authenticate().
+  Note that the list is very short, there can be only few auth plugins.
+*/
+struct plugin_stat
+{
+  LEX_CSTRING name;
+  uint16 used= 0;
+  bool cannot_be_first= false;
+
+  plugin_stat(const LEX_CSTRING &name, bool cannot_be_first)
+    : name({my_strdup(PSI_INSTRUMENT_MEM, name.str, MYF(MY_WME)),
+           name.length}), cannot_be_first(cannot_be_first) {}
+  ~plugin_stat() { my_free(const_cast<char*>(name.str)); }
+  static constexpr uint16 compact= 2048;
+  static const uchar *get_key(const void *self_, size_t *len, my_bool)
+  {
+    auto self=static_cast<const plugin_stat*>(self_);
+    *len= self->name.length;
+    return (const uchar*)(self->name.str);
+  }
+  static void free(void* self_)
+  {
+    delete static_cast<const plugin_stat*>(self_);
+  }
+};
+
+static plugin_stat *most_used_plugin;
+static Hash_set<plugin_stat> *plugin_stats;
+
+/* returns NULL if the plugin is not loaded */
+static plugin_stat *get_plugin_stat(const LEX_CSTRING &name)
+{
+  mysql_mutex_assert_owner(&acl_cache->lock);
+  struct plugin_stat *plugin= plugin_stats->find(name.str, name.length);
+  if (!plugin)
+  {
+    if (plugin_ref ref= plugin_lock_by_name(0, &name, MYSQL_AUTHENTICATION_PLUGIN))
+    {
+      /* this happens at most once per plugin */
+      st_mysql_auth *info= (st_mysql_auth*)plugin_decl(ref)->info;
+      /*
+        don't put into the handshake packet a plugin if it's
+        - has no client plugin, like unix_socket. We don't need a roundtrip
+          to switch to it, so we don't save anything when it's first.
+        - doesn't hash passwords. Let's not ask a client by default
+          to send a plain-text password.
+      */
+      bool cannot_be_first= !info->client_auth_plugin ||
+                            !info->hash_password;
+      plugin_unlock(0, ref);
+      plugin= new plugin_stat(name, cannot_be_first);
+      plugin_stats->insert(plugin);
+    }
+  }
+  return plugin;
+}
+
+static void increment_plugin_stats(const LEX_CSTRING &name)
+{
+  struct plugin_stat *plugin= get_plugin_stat(name);
+  if (!plugin) // ER_PLUGIN_IS_NOT_LOADED will be thrown later
+    return;
+  if (plugin->cannot_be_first || ++plugin->used < most_used_plugin->used)
+    return;
+  most_used_plugin= plugin;
+  if (plugin->used >= plugin->compact)
+    for (auto &p: *plugin_stats)
+      p.used/= 2;
+}
+
+/*
+  Copies the name of the global default_authentication plugin into buf.
+  Must not be called under acl_cache->lock.
+*/
+static LEX_CSTRING default_auth_plugin_name(char *buf)
+{
+  mysql_mutex_lock(&LOCK_global_system_variables);
+  const LEX_CSTRING *name= plugin_name(global_system_variables.auth_plugin);
+  size_t length= strmake(buf, name->str, NAME_LEN) - buf;
+  mysql_mutex_unlock(&LOCK_global_system_variables);
+  return {buf, length};
+}
+
+static void reset_plugin_stats(const LEX_CSTRING &first)
+{
+  mysql_mutex_assert_owner(&acl_cache->lock);
+  for (auto &p: *plugin_stats) p.used= 0;
+  most_used_plugin= get_plugin_stat(first);
+  if (!most_used_plugin || most_used_plugin->cannot_be_first)
+    most_used_plugin= get_plugin_stat(native_password_plugin_name);
+}
 
 /*
  Enumeration of ACL/GRANT tables in the mysql database
@@ -838,11 +926,22 @@ static LEX_CSTRING MYSQL_TABLE_NAME_USER={STRING_WITH_LEN("user")};
   Choose from either native or old password plugins when assigning a password
 */
 
-static LEX_CSTRING &guess_auth_plugin(THD *thd, size_t password_len)
+static LEX_CSTRING &guess_legacy_auth_plugin(THD *thd, size_t password_len)
 {
-  if (thd->variables.old_passwords == 1 ||
-      password_len == SCRAMBLED_PASSWORD_CHAR_LENGTH_323)
+  if (password_len == SCRAMBLED_PASSWORD_CHAR_LENGTH_323)
     return old_password_plugin_name;
+  else
+    return native_password_plugin_name;
+}
+
+static LEX_CSTRING &guess_auth_plugin(THD *thd, USER_AUTH *auth)
+{
+  if (auth->auth_str.length == SCRAMBLED_PASSWORD_CHAR_LENGTH_323)
+    return old_password_plugin_name;
+  else if (auth->auth_str.length == SCRAMBLED_PASSWORD_CHAR_LENGTH)
+    return native_password_plugin_name;
+  else if (auth->auth_str.length || auth->pwtext.length)
+    return *plugin_name(thd->variables.auth_plugin);
   else
     return native_password_plugin_name;
 }
@@ -1553,7 +1652,7 @@ class User_table_tabular: public User_table
       const char *as= safe_str(::get_field(&acl_memroot, password()));
       u->auth->auth_string.str= as;
       u->auth->auth_string.length= strlen(as);
-      u->auth->plugin= guess_auth_plugin(thd, u->auth->auth_string.length);
+      u->auth->plugin= guess_legacy_auth_plugin(thd, u->auth->auth_string.length);
     }
     else
     {
@@ -3038,7 +3137,7 @@ static my_bool do_validate(THD *, plugin_ref plugin, void *arg)
     (st_mariadb_password_validation *)plugin_decl(plugin)->info;
   if (handler->validate_password(data->user, data->password, data->host))
   {
-    my_error(ER_NOT_VALID_PASSWORD, MYF(0), plugin_ref_to_int(plugin)->name.str);
+    my_error(ER_NOT_VALID_PASSWORD, MYF(0), plugin_name(plugin)->str);
     return true;
   }
   return false;
@@ -3294,16 +3393,25 @@ bool acl_init(bool dont_read_acl_tables)
                                       &my_charset_utf8mb3_bin);
 
   /*
-    cache built-in native authentication plugins,
+    cache built-in native authentication plugin,
     to avoid hash searches and a global mutex lock on every connect
   */
-  native_password_plugin= my_plugin_lock_by_name(0,
+  native_password_plugin= plugin_lock_by_name(0,
            &native_password_plugin_name, MYSQL_AUTHENTICATION_PLUGIN);
-  old_password_plugin= my_plugin_lock_by_name(0,
-           &old_password_plugin_name, MYSQL_AUTHENTICATION_PLUGIN);
 
-  if (!native_password_plugin || !old_password_plugin)
+  if (!native_password_plugin)
     DBUG_RETURN(1);
+
+  plugin_stats= new Hash_set<plugin_stat>(PSI_INSTRUMENT_MEM,
+                  &my_charset_latin1, 0, 0, 0, plugin_stat::get_key,
+                  plugin_stat::free, HASH_UNIQUE);
+  /*
+    With --skip-grant-tables the server accepts the first client reply without
+    running the plugin, some clients only support that for the native plugin.
+  */
+  mysql_mutex_lock(&acl_cache->lock);
+  reset_plugin_stats(native_password_plugin_name);
+  mysql_mutex_unlock(&acl_cache->lock);
 
   if (dont_read_acl_tables)
   {
@@ -3751,7 +3859,8 @@ void acl_free(bool end)
   else
   {
     plugin_unlock(0, native_password_plugin);
-    plugin_unlock(0, old_password_plugin);
+    delete plugin_stats;
+    plugin_stats= 0;
     delete acl_cache;
     acl_cache=0;
   }
@@ -3785,8 +3894,10 @@ bool acl_reload(THD *thd)
   ACL_ROLE *old_acl_public;
   MEM_ROOT old_mem;
   int result;
+  char first_plugin_buf[NAME_LEN + 1];
   DBUG_ENTER("acl_reload");
 
+  const LEX_CSTRING first_plugin= default_auth_plugin_name(first_plugin_buf);
 
   Grant_tables tables;
   /*
@@ -3857,6 +3968,7 @@ bool acl_reload(THD *thd)
     delete_dynamic(&old_acl_proxy_users);
     my_hash_free(&old_acl_roles_mappings);
   }
+  reset_plugin_stats(first_plugin);
   mysql_mutex_unlock(&acl_cache->lock);
 end:
   close_mysql_tables(thd);
@@ -5060,7 +5172,7 @@ bool change_password(THD *thd, LEX_USER *user)
        acl_user->auth[0].plugin.str == old_password_plugin_name.str))
   {
     /* historical hack of auto-changing the plugin */
-    acl_user->auth[0].plugin= guess_auth_plugin(thd, user->auth->auth_str.length);
+    acl_user->auth[0].plugin= guess_legacy_auth_plugin(thd, user->auth->auth_str.length);
   }
 
   for (uint i=0; i < acl_user->nauth; i++)
@@ -5718,7 +5830,6 @@ static bool test_if_create_new_users(THD *thd)
 /****************************************************************************
   Handle GRANT commands
 ****************************************************************************/
-static USER_AUTH auth_no_password;
 
 static int handle_grant_data(THD *thd, Grant_tables& tables, bool drop,
                              LEX_USER *user_from, LEX_USER *user_to,
@@ -5820,7 +5931,7 @@ static int replace_user_table(THD *thd, const User_table &user_table,
   if (!old_row_exists || cleanup_tables)
   {
     if (!combo->auth)
-      combo->auth= &auth_no_password;
+      combo->auth= new (thd->stmt_arena->mem_root) USER_AUTH;
 
     restore_record(table, s->default_values);
     user_table.set_host(combo->host.str, combo->host.length);
@@ -5839,7 +5950,7 @@ static int replace_user_table(THD *thd, const User_table &user_table,
       }
     }
     else
-      auth->plugin= guess_auth_plugin(thd, auth->auth_str.length);
+      auth->plugin= guess_auth_plugin(thd, auth);
   }
 
   /* Update table columns with new privileges */
@@ -14555,6 +14666,7 @@ static int show_database_grants(THD *thd, SHOW_VAR *var, void *buff,
   return 0;
 }
 
+#define most_used_plugin_name most_used_plugin->name
 #else
 static bool set_user_salt_if_needed(ACL_USER *, int, plugin_ref)
 { return 0; }
@@ -14569,7 +14681,17 @@ int acl_check_setrole(THD *, const LEX_CSTRING &, access_t *) { return 0; }
 int acl_setrole(THD *, const LEX_CSTRING &, const access_t&) { return 0; }
 LEX_CSTRING normalize_masked_host(THD *, const LEX_CSTRING &host)
 { return host; }
+#define most_used_plugin_name native_password_plugin_name
 #endif /*NO_EMBEDDED_ACCESS_CHECKS */
+
+int show_init_auth(THD *thd, SHOW_VAR *var, void *buff, system_status_var *,
+                   enum enum_var_type scope)
+{
+  var->type= SHOW_CHAR;
+  var->value= buff;
+  strmake((char*)buff, most_used_plugin_name.str, SHOW_VAR_FUNC_BUFF_SIZE-1);
+  return 0;
+}
 
 static int set_privs_on_login(THD *thd, const ACL_USER *acl_user)
 {
@@ -15920,7 +16042,6 @@ static bool send_server_handshake_packet(MPVIO_EXT *mpvio,
 
   THD *thd= mpvio->auth_info.thd;
   char *buff= (char *) my_alloca(1 + SERVER_VERSION_LENGTH + 1 + data_len + 64);
-  char scramble_buf[SCRAMBLE_LENGTH];
   char *end= buff;
   DBUG_ENTER("send_server_handshake_packet");
 
@@ -15946,31 +16067,21 @@ static bool send_server_handshake_packet(MPVIO_EXT *mpvio,
 
   if (data_len < SCRAMBLE_LENGTH)
   {
-    if (data_len)
-    {
-      /*
-        the first packet *must* have at least 20 bytes of a scramble.
-        if a plugin provided less, we pad it to 20 with zeros
-      */
-      memcpy(scramble_buf, data, data_len);
-      bzero(scramble_buf + data_len, SCRAMBLE_LENGTH - data_len);
-      data= scramble_buf;
-    }
-    else
-    {
-      /*
-        if the default plugin does not provide the data for the scramble at
-        all, we generate a scramble internally anyway, just in case the
-        user account (that will be known only later) uses a
-        native_password_plugin (which needs a scramble). If we don't send a
-        scramble now - wasting 20 bytes in the packet -
-        native_password_plugin will have to send it in a separate packet,
-        adding one more round trip.
-      */
-      thd_create_random_password(thd, thd->scramble, SCRAMBLE_LENGTH);
-      data= thd->scramble;
-    }
+    /*
+      the first packet *must* have at least 20 bytes of a scramble.
+      if a plugin provided less, we pad it to 20
+    */
+    thd_create_random_password(thd, thd->scramble, SCRAMBLE_LENGTH);
+    memcpy(thd->scramble, data, data_len);
+    thd->scramble[data_len]= 0;         // plugins expect zero-terminated
+    data= thd->scramble;
     data_len= SCRAMBLE_LENGTH;
+  }
+  else
+  {
+    if (data != thd->scramble)
+      memcpy(thd->scramble, data, SCRAMBLE_LENGTH);
+    thd->scramble[SCRAMBLE_LENGTH]= 0;
   }
 
   end= strnmov(end, server_version, SERVER_VERSION_LENGTH) + 1;
@@ -16174,7 +16285,11 @@ static bool find_mpvio_user(MPVIO_EXT *mpvio)
   ACL_USER *user= find_user_or_anon(sctx->host, sctx->user, sctx->ip);
 
   if (user && !user->dont_accept_new_connections())
+  {
+    if (user->nauth && user->auth[0].plugin.length)
+      increment_plugin_stats(user->auth[0].plugin);
     mpvio->acl_user= user->copy(mpvio->auth_info.thd->mem_root);
+  }
 
   mysql_mutex_unlock(&acl_cache->lock);
 
@@ -16321,8 +16436,7 @@ static bool parse_com_change_user_packet(MPVIO_EXT *mpvio, uint packet_length)
 
   if (passwd >= end)
   {
-    my_message(ER_UNKNOWN_COM_ERROR, ER_THD(thd, ER_UNKNOWN_COM_ERROR),
-               MYF(0));
+    my_error(ER_UNKNOWN_COM_ERROR, MYF(0));
     DBUG_RETURN (1);
   }
 
@@ -16346,12 +16460,10 @@ static bool parse_com_change_user_packet(MPVIO_EXT *mpvio, uint packet_length)
   {
     if (thd->client_capabilities & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA)
     {
-      ulonglong len= safe_net_field_length_ll((uchar**)&passwd,
-                                              end - passwd);
+      ulonglong len= safe_net_field_length_ll((uchar**)&passwd, end - passwd);
       if (!passwd || len > (ulonglong)(end - passwd))
       {
-        my_message(ER_UNKNOWN_COM_ERROR, ER_THD(thd, ER_UNKNOWN_COM_ERROR),
-                   MYF(0));
+        my_error(ER_UNKNOWN_COM_ERROR, MYF(0));
         DBUG_RETURN(1);
       }
       passwd_len= (size_t)len;
@@ -16360,8 +16472,7 @@ static bool parse_com_change_user_packet(MPVIO_EXT *mpvio, uint packet_length)
       passwd_len= (uchar)(*passwd++);
     if (passwd_len > (size_t)(end - passwd))
     {
-      my_message(ER_UNKNOWN_COM_ERROR, ER_THD(thd, ER_UNKNOWN_COM_ERROR),
-                 MYF(0));
+      my_error(ER_UNKNOWN_COM_ERROR, MYF(0));
       DBUG_RETURN(1);
     }
     db= passwd + passwd_len;
@@ -16372,8 +16483,7 @@ static bool parse_com_change_user_packet(MPVIO_EXT *mpvio, uint packet_length)
   */
   if (db >= end)
   {
-    my_message(ER_UNKNOWN_COM_ERROR, ER_THD(thd, ER_UNKNOWN_COM_ERROR),
-               MYF(0));
+    my_error(ER_UNKNOWN_COM_ERROR, MYF(0));
     DBUG_RETURN (1);
   }
 
@@ -16431,8 +16541,7 @@ static bool parse_com_change_user_packet(MPVIO_EXT *mpvio, uint packet_length)
   {
     if (next_field >= end)
     {
-      my_message(ER_UNKNOWN_COM_ERROR, ER_THD(thd, ER_UNKNOWN_COM_ERROR),
-                 MYF(0));
+      my_error(ER_UNKNOWN_COM_ERROR, MYF(0));
       DBUG_RETURN(1);
     }
     client_plugin= Lex_cstring_strlen(next_field);
@@ -16447,7 +16556,7 @@ static bool parse_com_change_user_packet(MPVIO_EXT *mpvio, uint packet_length)
       /*
         Normally old clients use old_password_plugin, but for
         a passwordless accounts we use native_password_plugin.
-        See guess_auth_plugin().
+        See guess_legacy_auth_plugin().
       */
       client_plugin= passwd_len ? old_password_plugin_name
                                 : native_password_plugin_name;
@@ -16457,8 +16566,7 @@ static bool parse_com_change_user_packet(MPVIO_EXT *mpvio, uint packet_length)
   if ((thd->client_capabilities & CLIENT_CONNECT_ATTRS) &&
       read_client_connect_attrs(&next_field, end, thd))
   {
-    my_message(ER_UNKNOWN_COM_ERROR, ER_THD(thd, ER_UNKNOWN_COM_ERROR),
-               MYF(0));
+    my_error(ER_UNKNOWN_COM_ERROR, MYF(0));
     DBUG_RETURN(1);
   }
 
@@ -16771,7 +16879,7 @@ static ulong parse_client_handshake_packet(MPVIO_EXT *mpvio,
       /*
         Normally old clients use old_password_plugin, but for
         a passwordless accounts we use native_password_plugin.
-        See guess_auth_plugin().
+        See guess_legacy_auth_plugin().
       */
       client_plugin= passwd_len ? old_password_plugin_name
                                 : native_password_plugin_name;
@@ -16885,7 +16993,7 @@ static int server_mpvio_read_packet(MYSQL_PLUGIN_VIO *param, uchar **buf)
   {
     const char *client_auth_plugin=
       ((st_mysql_auth *) (plugin_decl(mpvio->plugin)->info))->client_auth_plugin;
-    if (client_auth_plugin == 0)
+    if (client_auth_plugin == 0) // should never happen, really
     {
       mpvio->status= MPVIO_EXT::FAILURE;
       pkt_len= 0;
@@ -17192,6 +17300,13 @@ static int do_auth_once(THD *thd, const LEX_CSTRING *auth_plugin_name,
   bool unlock_plugin= false;
   plugin_ref plugin= get_auth_plugin(thd, *auth_plugin_name, &unlock_plugin);
 
+  /* if there's no user we use most_used_plugin, it can be uninstalled */
+  if (!plugin && !thd->security_ctx->user)
+  {
+    plugin= native_password_plugin;
+    unlock_plugin= false;
+  }
+
   mpvio->plugin= plugin;
   mpvio->auth_info.user_name= NULL;
 
@@ -17328,8 +17443,7 @@ bool acl_authenticate(THD *thd, uint com_change_user_pkt_len)
       with a user name, and performs the authentication if everyone has used
       the correct plugin.
     */
-
-    res= do_auth_once(thd, default_auth_plugin_name, &mpvio);
+    res= do_auth_once(thd, &most_used_plugin_name, &mpvio);
   }
 
   PSI_CALL_set_connection_type(vio_type(thd->net.vio));
@@ -17821,6 +17935,12 @@ static int old_password_make_scramble(const char *password,
 static int old_password_get_salt(const char *hash, size_t hash_length,
                                  unsigned char *out, size_t *out_length)
 {
+  if (hash_length == 0)
+  {
+    *out_length= 0;
+    return 0;
+  }
+
   DBUG_ASSERT(*out_length >= SALT_LENGTH_323);
 
   if (hash_length == 0)

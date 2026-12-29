@@ -152,6 +152,7 @@ extern char *default_tz_name;
 extern Time_zone *default_tz;
 extern char *my_bind_addr_str;
 extern const char *default_storage_engine, *default_tmp_storage_engine;
+extern const char *default_authentication;
 extern const char *enforced_storage_engine;
 extern char *gtid_pos_auto_engines;
 extern plugin_ref *opt_gtid_pos_auto_plugins;

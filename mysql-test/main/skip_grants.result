@@ -203,3 +203,13 @@ drop table mysql.host;
 select * from information_schema.users;
 USER	PASSWORD_ERRORS	PASSWORD_EXPIRATION_TIME
 # End of 11.8 tests
+#
+# MDEV-12320 change initial authentication plugin in the server
+#
+select @@default_authentication;
+@@default_authentication
+parsec
+show global status like 'connection_init_auth';
+Variable_name	Value
+Connection_init_auth	mysql_native_password
+# End of 13.3 tests

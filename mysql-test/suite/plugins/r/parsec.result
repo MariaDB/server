@@ -3,7 +3,7 @@ ERROR HY000: Wrong ext-salt format
 create user test1@'%' identified via parsec using PASSWORD('pwd');
 show grants for test1@'%';
 Grants for test1@%
-GRANT USAGE ON *.* TO `test1`@`%` IDENTIFIED VIA parsec USING 'P0:salt:password'
+GRANT USAGE ON *.* TO `test1`@`%` IDENTIFIED VIA parsec USING 'P8:salt:password'
 connect con1, localhost, test1, pwd;
 select 1, USER(), CURRENT_USER();
 1	USER()	CURRENT_USER()
@@ -16,7 +16,20 @@ select 2, USER(), CURRENT_USER();
 disconnect con2;
 connect(localhost,test1,wrong_pwd,test,MASTER_MYPORT,MASTER_MYSOCK);
 connect con3, localhost, test1, wrong_pwd;
-ERROR 28000: Access denied for user 'test1'@'localhost' (using password: NO)
+ERROR 28000: Access denied for user 'test1'@'localhost' (using password: YES)
+connect con4, localhost, root;
+select 4.1, USER(), CURRENT_USER();
+4.1	USER()	CURRENT_USER()
+4.1	root@localhost	root@localhost
+change_user test1,pwd,;
+select 4.2, USER(), CURRENT_USER();
+4.2	USER()	CURRENT_USER()
+4.2	test1@localhost	test1@%
+change_user root,,;
+select 4.3,USER(), CURRENT_USER();
+4.3	USER()	CURRENT_USER()
+4.3	root@localhost	root@localhost
+disconnect con4;
 connection default;
 create function have_ssl() returns char(3)
 return (select if(variable_value > '','yes','no') as 'have_ssl'
@@ -28,11 +41,13 @@ test.have_ssl()
 yes
 drop function have_ssl;
 drop user test1@'%';
+#
 # MDEV-34854 Parsec sends garbage when using an empty password
+#
 create user test2@'%' identified via parsec using PASSWORD('');
 show grants for test2@'%';
 Grants for test2@%
-GRANT USAGE ON *.* TO `test2`@`%` IDENTIFIED VIA parsec USING 'P0:salt:password'
+GRANT USAGE ON *.* TO `test2`@`%` IDENTIFIED VIA parsec
 connect con4, localhost, test2,;
 select 4, USER(), CURRENT_USER();
 4	USER()	CURRENT_USER()
@@ -40,7 +55,7 @@ select 4, USER(), CURRENT_USER();
 disconnect con4;
 connect(localhost,test2,wrong_pwd,test,MASTER_MYPORT,MASTER_MYSOCK);
 connect con5, localhost, test2, "wrong_pwd";
-ERROR 28000: Access denied for user 'test2'@'localhost' (using password: NO)
+ERROR 28000: Access denied for user 'test2'@'localhost' (using password: YES)
 connection default;
 drop user test2@'%';
 #
@@ -51,9 +66,12 @@ flush privileges;
 show create user u@localhost;
 CREATE USER for u@localhost
 CREATE USER `u`@`localhost` IDENTIFIED VIA parsec
-connect(localhost,u,,test,MASTER_MYPORT,MASTER_MYSOCK);
 connect u,localhost,u;
-ERROR HY000: Error in server handshake
+select 5, user(), current_user();
+5	user()	current_user()
+5	u@localhost	u@localhost
+disconnect u;
+connection default;
 drop user u@localhost;
 # End of 11.8 tests
 #
@@ -156,9 +174,9 @@ drop user test1@'%';
 select * from information_schema.system_variables where variable_name like 'parsec%';
 VARIABLE_NAME	PARSEC_ITERATIONS
 SESSION_VALUE	65536
-GLOBAL_VALUE	1024
+GLOBAL_VALUE	262144
 GLOBAL_VALUE_ORIGIN	SQL
-DEFAULT_VALUE	1024
+DEFAULT_VALUE	262144
 VARIABLE_SCOPE	SESSION
 VARIABLE_TYPE	INT UNSIGNED
 VARIABLE_COMMENT	Number of iterations to be used when generating the key corresponding to the password. Will be rounded up to a power of two

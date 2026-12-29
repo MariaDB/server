@@ -70,7 +70,7 @@ flush privileges;
 # Create users without the password column present.
 #
 create user foo;
-create user goo identified by "foo";
+create user goo identified with mysql_native_password using password("foo");
 select OLD_PASSWORD("ioo");
 OLD_PASSWORD("ioo")
 7a8f886d28473e85

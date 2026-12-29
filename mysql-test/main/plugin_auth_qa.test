@@ -6,6 +6,7 @@
 --source include/no_view_protocol.inc
 
 set sql_mode="";
+set default_authentication=mysql_native_password;
 
 CREATE DATABASE test_user_db;
 
