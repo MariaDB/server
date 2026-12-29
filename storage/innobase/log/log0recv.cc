@@ -5683,7 +5683,31 @@ inline void log_t::set_recovered() noexcept
   ut_ad(!resize_log.is_opened());
   ut_ad(!resize_buf);
   ut_ad(!resize_flush_buf);
-  ut_ad(!archive || !recv_sys.log_archive.empty());
+
+  if (archive)
+  {
+    ut_ad(!recv_sys.log_archive.empty());
+    if (!recv_sys.rpo)
+    {
+      recv_sys_t::archive_map::const_iterator i=
+        recv_sys.log_archive.find(first_lsn);
+      if (i == recv_sys.log_archive.cend() || int{i->second.access})
+      {
+        recv_sys.rpo= get_flushed_lsn();
+        std::string path{log_sys.get_archive_path()};
+        sql_print_warning("InnoDB: %.*s is not writable",
+                          int(path.size()), path.data());
+      }
+    }
+  }
+
+  if (recv_sys.rpo)
+  {
+    for (auto &s : fil_system.named_spaces)
+      s.max_lsn= 0;
+    fil_system.named_spaces.clear();
+  }
+
   /*
     Remember if a subsequent set_archive(false) must wait for a
     checkpoint, to guarantee that recovery with innodb_log_archive=OFF
