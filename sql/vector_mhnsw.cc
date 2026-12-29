@@ -1349,6 +1349,9 @@ static int search_layer(MHNSW_param *p, const FVector *target, float threshold,
     best.push(v);
   }
 
+  const size_t prefetch_offset= std::max<size_t>(
+      CPU_LEVEL1_DCACHE_LINESIZE,
+      sizeof(FVectorNode) + p->ctx->gref_len + p->ctx->tref_len);
   float furthest_best= best.is_empty() ? FLT_MAX
                        : lenient_furthest(best, p->acc.diameter, leniency);
   while (candidates.elements())
@@ -1367,16 +1370,16 @@ static int search_layer(MHNSW_param *p, const FVector *target, float threshold,
       if (res == 0xff)
         continue;
 
-      // A node and its vector share one allocation. Prefetch unseen nodes before
-      // computing distances so later loads can overlap with work on earlier ones.
+      // A node and its vector share one allocation. Prefetch the node and the
+      // vector area (or the next cache line for short primary keys) without
+      // reading *link.
       for (size_t i= 0; i < 8; i++)
       {
         FVectorNode *link= links[i];
         if (!(res & (1 << i)) && link)
         {
           my_prefetch(link);
-          my_prefetch(reinterpret_cast<const char*>(link)
-                      + CPU_LEVEL1_DCACHE_LINESIZE);
+          my_prefetch(reinterpret_cast<const char*>(link) + prefetch_offset);
         }
       }
 
