@@ -1,0 +1,32 @@
+--echo # MDEV-44582 reuse a hidden grouping expression for a new group
+--disable_ps2_protocol
+--disable_query_log
+
+CREATE TABLE t1(p VARBINARY(8), iv BINARY(16), c VARBINARY(16));
+INSERT INTO t1 VALUES
+  ('aa',UNHEX('00000000000000000000000000000000'),
+   AES_ENCRYPT('aa','demo-key-only',UNHEX('00000000000000000000000000000000'),'aes-128-cbc')),
+  ('aa',UNHEX('00000000000000000000000000000001'),
+   AES_ENCRYPT('aa','demo-key-only',UNHEX('00000000000000000000000000000001'),'aes-128-cbc')),
+  ('bb',UNHEX('00000000000000000000000000000002'),
+   AES_ENCRYPT('bb','demo-key-only',UNHEX('00000000000000000000000000000002'),'aes-128-cbc')),
+  ('bb',UNHEX('00000000000000000000000000000003'),
+   AES_ENCRYPT('bb','demo-key-only',UNHEX('00000000000000000000000000000003'),'aes-128-cbc'));
+
+SET @calls= 0;
+SELECT COUNT(*) FROM t1
+GROUP BY AES_DECRYPT(c,'demo-key-only',
+                     UNHEX(CONCAT(IF(@calls:=@calls+1,'',''),HEX(iv))),
+                     'aes-128-cbc');
+SELECT @calls;
+
+SET @calls= 0;
+SELECT COUNT(*) FROM t1
+GROUP BY LENGTH(AES_DECRYPT(c,'demo-key-only',
+                           UNHEX(CONCAT(IF(@calls:=@calls+1,'',''),HEX(iv))),
+                           'aes-128-cbc'));
+SELECT @calls;
+DROP TABLE t1;
+
+--enable_query_log
+--enable_ps2_protocol

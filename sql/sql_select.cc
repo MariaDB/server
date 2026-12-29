@@ -27295,6 +27295,52 @@ convert_heap_to_aria_update(JOIN *join, JOIN_TAB *join_tab,
 }
 
 
+/* Copy hidden grouping expressions from the lookup key when its field
+   representation is lossless. Keep the usual evaluation for all other items. */
+static bool copy_funcs_with_group_key(Item **func_ptr, const THD *thd,
+                                     TABLE *table)
+{
+  for (; *func_ptr; func_ptr++)
+  {
+    Item *func= *func_ptr;
+    if (func->type() == Item::FUNC_ITEM &&
+        static_cast<Item_func *>(func)->with_window_func())
+      continue;
+    bool copied= false;
+    for (ORDER *group= table->group; group; group= group->next)
+    {
+      if (group->in_field_list || *group->item != func ||
+          func->type() != Item::FUNC_ITEM ||
+          static_cast<Item_func *>(func)->functype() != Item_func::UNKNOWN_FUNC ||
+          func->with_sum_func() || func->with_window_func())
+        continue;
+      Field *to= func->get_tmp_table_field();
+      Field *from= group->field;
+      if (!to || !from || to->table != table ||
+          to->type() != from->type() || to->field_length != from->field_length ||
+          (to->flags & BLOB_FLAG) || (from->flags & BLOB_FLAG) ||
+          (func->cmp_type() != INT_RESULT &&
+           !(func->cmp_type() == STRING_RESULT && to->binary())))
+        continue;
+      if (from->is_null())
+        set_field_to_null_with_conversions(to, true);
+      else
+      {
+        to->set_notnull();
+        field_conv(to, from);
+      }
+      copied= true;
+      break;
+    }
+    if (!copied)
+      func->save_in_result_field(1);
+    if (unlikely(thd->is_error()))
+      return true;
+  }
+  return false;
+}
+
+
 static enum_nested_loop_state
 end_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
 	   bool end_of_records)
@@ -27345,8 +27391,8 @@ end_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
   }
 
   init_tmptable_sum_functions(join->sum_funcs);
-  if (unlikely(copy_funcs(join_tab->tmp_table_param->items_to_copy,
-                          join->thd)))
+  if (unlikely(copy_funcs_with_group_key(
+                 join_tab->tmp_table_param->items_to_copy, join->thd, table)))
     DBUG_RETURN(NESTED_LOOP_ERROR);           /* purecov: inspected */
   if (unlikely((error= table->file->ha_write_tmp_row(table->record[0]))))
   {
