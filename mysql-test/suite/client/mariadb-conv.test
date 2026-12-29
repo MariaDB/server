@@ -42,5 +42,6 @@
 --echo # MDEV-44066 mariadb-conv: off-by-one out-of-bounds access in Delimiter::m_delimiter for 0x7F
 --echo #
 --exec printf 'a\177b\n' | $MARIADB_CONV -f latin1 -t filename --delimiter="\n"
---exec printf 'a\177b' | $MARIADB_CONV -f latin1 -t filename --delimiter="$(printf '\177')" | tr '\177' '_'
+# Use shell backticks because mysqltest evaluates $(...) itself.
+--exec printf 'a\177b' | $MARIADB_CONV -f latin1 -t filename --delimiter="`printf '\177'`" | tr '\177' '_'
 --echo
