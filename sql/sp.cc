@@ -2310,6 +2310,14 @@ Sp_handler::sp_routine_exists(THD *thd,
   TABLE *table;
   int ret;
 
+  /*
+    Routine name resolution reads the system catalog. Its internal lookup
+    must not consume the caller's LIMIT ROWS EXAMINED budget.
+  */
+  const ulonglong saved_accessed_rows_and_keys= thd->accessed_rows_and_keys;
+  const ulonglong saved_limit= thd->lex->limit_rows_examined_cnt;
+  thd->lex->deactivate_limit_rows_examined();
+
   start_new_trans new_trans(thd);
 
   if (!(table= open_proc_table_for_read(thd)))
@@ -2324,6 +2332,8 @@ done:
     thd->commit_whole_transaction_and_close_tables();
   new_trans.restore_old_transaction();
 
+  thd->lex->limit_rows_examined_cnt= saved_limit;
+  thd->accessed_rows_and_keys= saved_accessed_rows_and_keys;
   thd->m_parser_state= oldps;
 
   DBUG_RETURN(ret);
