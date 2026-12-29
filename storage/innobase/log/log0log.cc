@@ -2130,7 +2130,6 @@ void log_t::clear_mmap() noexcept
 
       close_file(false);
       log_mmap= false;
-      buf_size= unsigned(std::min(uint64_t{buf_size}, capacity()));
       ut_a(attach(log, file_size, READ_WRITE));
       ut_ad(!is_mmap());
 

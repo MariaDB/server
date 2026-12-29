@@ -5738,6 +5738,30 @@ inline void log_t::set_recovered() noexcept
     clear_mmap();
   else if (const size_t offset= recv_sys.offset & ~size_t(write_size - 1))
     memmove_aligned<512>(buf, buf + offset, write_size);
+
+  if (UNIV_UNLIKELY(buf_size > capacity()))
+  {
+    ut_ad(!is_mmap());
+    const unsigned bs{unsigned(capacity())};
+    ut_free_dodump(flush_buf, buf_size);
+    flush_buf= static_cast<byte*>(ut_malloc_dontdump(bs, PSI_INSTRUMENT_ME));
+    if (flush_buf)
+      memcpy_aligned<512>(flush_buf, buf, write_size);
+    ut_free_dodump(buf, buf_size);
+    buf_size= bs;
+    buf= nullptr;
+    if (flush_buf)
+    {
+      buf= static_cast<byte*>(ut_malloc_dontdump(bs, PSI_INSTRUMENT_ME));
+      if (!buf)
+      {
+        ut_free_dodump(flush_buf, bs);
+        flush_buf= nullptr;
+      }
+      else
+        std::swap(buf, flush_buf);
+    }
+  }
 }
 
 /** During recovery, rename an archived log file to ib_logfile0. */
@@ -6196,6 +6220,11 @@ read_only_recovery:
 	if (log_sys.is_recoverable() && !srv_read_only_mode
 	    && srv_operation <= SRV_OPERATION_EXPORT_RESTORED) {
 		log_sys.set_recovered();
+		if (UNIV_UNLIKELY(!log_sys.buf)) {
+			sql_print_error("InnoDB: Cannot allocate memory;"
+					" too large innodb_log_buffer_size?");
+			goto err_exit;
+		}
 		if (UNIV_LIKELY(!recv_sys.was_archive)) {
 			ut_ad(!log_sys.archive
 			      || log_sys.next_checkpoint_no
