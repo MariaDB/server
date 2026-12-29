@@ -1618,4 +1618,55 @@ Level	Code	Message
 Warning	1931	Query execution was interrupted. The query exceeded LIMIT ROWS EXAMINED 150. The query result may be incomplete
 set tmp_memory_table_size=default;
 drop table t1;
+# MDEV-42478 tmp_table_size=0 changes the query result: an EXCEPT or INTERSECT subquery returns no row on its later executions
+create table t1 (a int);
+insert into t1 values (2),(3);
+create table t2 (b int);
+insert into t2 values (2),(4);
+create table t3 (b int);
+insert into t3 values (4),(2);
+set tmp_memory_table_size=0;
+select b from t2 where exists (select t2.b except select a from t1);
+b
+4
+select b from t2 where (select t2.b except select a from t1) = 4;
+b
+4
+select b from t2 where exists (select t2.b except all select a from t1);
+b
+4
+select b from t3 where exists (select t3.b intersect select a from t1);
+b
+2
+select b from t3 where b in (select b from t2 intersect all select a from t1);
+b
+2
+# Not correlated, but executed for each row
+set @v= 1;
+select b, (select @v:= @v + 1 except select 2) as e from t2;
+b	e
+2	NULL
+4	3
+prepare s from "select b from t2 where exists (select t2.b except select a from t1)";
+execute s;
+b
+4
+execute s;
+b
+4
+deallocate prepare s;
+with recursive c as
+(select 1 as n union all
+select * from (select n+1 from c where n < 4 intersect select a from t1) t)
+select * from c;
+n
+1
+2
+3
+delete from t3 where not exists (select t3.b intersect select a from t1);
+select b from t3;
+b
+2
+set tmp_memory_table_size=default;
+drop table t1,t2,t3;
 # End of 10.11 tests

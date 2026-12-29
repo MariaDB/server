@@ -2376,12 +2376,18 @@ bool st_select_lex_unit::exec()
   if (union_result)
   {
     union_result->init();
-    if (uncacheable & UNCACHEABLE_DEPENDENT &&
-        union_result->table && union_result->table->is_created() &&
-        reset_union_table())
+    if (union_result->table && union_result->table->is_created())
     {
-      saved_error= true;
-      DBUG_RETURN(true);
+      /*
+        The buffer can hold a deleted row of the previous execution. The mark
+        of a deleted Aria row must not get into the new rows.
+      */
+      restore_record(union_result->table, s->default_values);
+      if (uncacheable & UNCACHEABLE_DEPENDENT && reset_union_table())
+      {
+        saved_error= true;
+        DBUG_RETURN(true);
+      }
     }
   }
 
