@@ -1,0 +1,122 @@
+--echo #
+--echo # MDEV-33241 support explict ROW syntax in select * from (values row(2)) t;
+--echo #
+
+--echo # The columns are called column_0, column_1, ...
+VALUES ROW(1,2), ROW(3,4);
+SELECT * FROM (VALUES ROW(2)) t;
+SELECT t.column_1, column_0 FROM (VALUES ROW(1,'a'), ROW(2,'b')) t;
+SELECT * FROM (VALUES ROW(TRUE,NULL,1+1)) t;
+
+--echo # Without ROW the names do not change
+VALUES (1,2), (3,4);
+# A view does not keep these names (MDEV-20232)
+--disable_view_protocol
+SELECT * FROM (VALUES (TRUE,NULL,1+1)) t;
+--enable_view_protocol
+
+--echo # Other places
+SELECT * FROM (VALUES ROW(1,2)) AS d(p,q);
+WITH c AS (VALUES ROW(1), ROW(2)) SELECT column_0 FROM c;
+WITH c(a) AS (VALUES ROW(1), ROW(2)) SELECT a FROM c;
+SELECT 1 IN (VALUES ROW(1), ROW(2)) AS r;
+SELECT (1,2) IN (VALUES ROW(1,2), ROW(3,4)) AS r;
+SELECT (VALUES ROW(5)) AS r;
+VALUES ROW(1) UNION VALUES ROW(2);
+VALUES ROW(1) UNION VALUES (2);
+VALUES (1) UNION VALUES ROW(2);
+SELECT 1 AS a UNION ALL VALUES ROW(2);
+VALUES ROW(3), ROW(1) ORDER BY column_0 LIMIT 1;
+VALUES ROW(3), ROW(1) ORDER BY 1;
+CREATE TABLE t2 AS VALUES ROW(1,'a'), ROW(2,'bcd');
+SHOW CREATE TABLE t2;
+DROP TABLE t2;
+
+--echo # Views, as MySQL writes them in a dump
+CREATE VIEW v1 AS values row(1,2),row(3,4);
+CREATE VIEW v2 AS select `d`.`p` AS `p`,`d`.`q` AS `q` from (values row(1,'a')) `d` (`p`,`q`);
+CREATE VIEW v3 AS select `d`.`column_0` AS `column_0` from (values row(1,2)) `d`;
+CREATE VIEW v4 AS VALUES ROW(3), ROW(1) ORDER BY column_0 LIMIT 1;
+CREATE VIEW v5 AS VALUES (1,2);
+SELECT * FROM v1;
+SELECT column_1 FROM v1;
+SELECT * FROM v2;
+SELECT * FROM v3;
+SELECT * FROM v4;
+SELECT * FROM v5;
+SELECT table_name, view_definition FROM information_schema.views
+  WHERE table_schema='test' AND table_name LIKE 'v_' ORDER BY table_name;
+--echo # The printed definition gives the same view
+let $def= `SELECT view_definition FROM information_schema.views
+           WHERE table_schema='test' AND table_name='v3'`;
+eval CREATE OR REPLACE VIEW v3 AS $def;
+SELECT * FROM v3;
+DROP VIEW v1, v2, v3, v4, v5;
+
+--echo # INSERT and REPLACE
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT DEFAULT 5);
+INSERT INTO t1 VALUES ROW(1,2), ROW(3,4);
+INSERT INTO t1 (a) VALUES ROW(5);
+INSERT INTO t1 VALUES ROW(6,DEFAULT);
+REPLACE INTO t1 VALUES ROW(3,9);
+INSERT INTO t1 VALUES ROW(1,7) ON DUPLICATE KEY UPDATE b=VALUES(b);
+INSERT INTO t1 VALUES ROW(10,1) RETURNING a, b;
+INSERT INTO t1 VALUES ROW(11,1) UNION VALUES ROW(12,2);
+SELECT * FROM t1 ORDER BY a;
+--error ER_WRONG_VALUE_COUNT_ON_ROW
+INSERT INTO t1 VALUES ROW(20,1), ROW(21);
+CREATE TABLE t2 (a INT DEFAULT 7);
+INSERT INTO t2 VALUES ROW();
+SELECT * FROM t2;
+DROP TABLE t2;
+
+--echo # Stored routine, trigger and prepared statement, more than one execution
+DELIMITER $$;
+CREATE PROCEDURE p1(x INT)
+BEGIN
+  INSERT INTO t1 VALUES ROW(x,x+1);
+  SELECT column_0, column_1 FROM (VALUES ROW(x,x+1)) d;
+END;
+$$
+DELIMITER ;$$
+CALL p1(30);
+CALL p1(40);
+DROP PROCEDURE p1;
+CREATE TABLE t2 (a INT);
+CREATE TRIGGER tr1 AFTER INSERT ON t2 FOR EACH ROW INSERT INTO t1 VALUES ROW(NEW.a,0);
+INSERT INTO t2 VALUES (50), (51);
+SELECT * FROM t1 WHERE a >= 30 ORDER BY a;
+DROP TABLE t1, t2;
+PREPARE s FROM 'SELECT column_0, column_1 FROM (VALUES ROW(?,?), ROW(3,4)) d';
+EXECUTE s USING 1, 2;
+EXECUTE s USING 5, 6;
+DEALLOCATE PREPARE s;
+
+--echo # Errors, ROW is needed for all rows or for none
+--error ER_PARSE_ERROR
+VALUES ROW(1), (2);
+--error ER_PARSE_ERROR
+VALUES (1), ROW(2);
+--error ER_PARSE_ERROR
+VALUES ROW 1;
+--error ER_EMPTY_ROW_IN_TVC
+VALUES ROW();
+--error ER_WRONG_NUMBER_OF_VALUES_IN_TVC
+VALUES ROW(1), ROW(2,3);
+--error ER_NOT_ALLOWED_IN_THIS_CONTEXT
+VALUES (DEFAULT);
+--error ER_NOT_ALLOWED_IN_THIS_CONTEXT
+VALUES ROW(DEFAULT);
+
+--echo # sql_mode=ORACLE
+SET sql_mode=ORACLE;
+SELECT column_0 FROM (VALUES ROW(1), ROW(2)) d;
+SET sql_mode=DEFAULT;
+
+--echo # A row value inside VALUES is still an error or one operand
+--error ER_OPERAND_COLUMNS
+VALUES (ROW(1,2));
+
+--echo #
+--echo # End of 13.3 tests
+--echo #

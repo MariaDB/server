@@ -1,0 +1,208 @@
+#
+# MDEV-33241 support explict ROW syntax in select * from (values row(2)) t;
+#
+# The columns are called column_0, column_1, ...
+VALUES ROW(1,2), ROW(3,4);
+column_0	column_1
+1	2
+3	4
+SELECT * FROM (VALUES ROW(2)) t;
+column_0
+2
+SELECT t.column_1, column_0 FROM (VALUES ROW(1,'a'), ROW(2,'b')) t;
+column_1	column_0
+a	1
+b	2
+SELECT * FROM (VALUES ROW(TRUE,NULL,1+1)) t;
+column_0	column_1	column_2
+1	NULL	2
+# Without ROW the names do not change
+VALUES (1,2), (3,4);
+1	2
+1	2
+3	4
+SELECT * FROM (VALUES (TRUE,NULL,1+1)) t;
+TRUE	NULL	1+1
+1	NULL	2
+# Other places
+SELECT * FROM (VALUES ROW(1,2)) AS d(p,q);
+p	q
+1	2
+WITH c AS (VALUES ROW(1), ROW(2)) SELECT column_0 FROM c;
+column_0
+1
+2
+WITH c(a) AS (VALUES ROW(1), ROW(2)) SELECT a FROM c;
+a
+1
+2
+SELECT 1 IN (VALUES ROW(1), ROW(2)) AS r;
+r
+1
+SELECT (1,2) IN (VALUES ROW(1,2), ROW(3,4)) AS r;
+r
+1
+SELECT (VALUES ROW(5)) AS r;
+r
+5
+VALUES ROW(1) UNION VALUES ROW(2);
+column_0
+1
+2
+VALUES ROW(1) UNION VALUES (2);
+column_0
+1
+2
+VALUES (1) UNION VALUES ROW(2);
+1
+1
+2
+SELECT 1 AS a UNION ALL VALUES ROW(2);
+a
+1
+2
+VALUES ROW(3), ROW(1) ORDER BY column_0 LIMIT 1;
+column_0
+1
+VALUES ROW(3), ROW(1) ORDER BY 1;
+column_0
+1
+3
+CREATE TABLE t2 AS VALUES ROW(1,'a'), ROW(2,'bcd');
+SHOW CREATE TABLE t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `column_0` int(2) NOT NULL,
+  `column_1` varchar(3) CHARACTER SET latin1 COLLATE latin1_swedish_ci NOT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+DROP TABLE t2;
+# Views, as MySQL writes them in a dump
+CREATE VIEW v1 AS values row(1,2),row(3,4);
+CREATE VIEW v2 AS select `d`.`p` AS `p`,`d`.`q` AS `q` from (values row(1,'a')) `d` (`p`,`q`);
+CREATE VIEW v3 AS select `d`.`column_0` AS `column_0` from (values row(1,2)) `d`;
+CREATE VIEW v4 AS VALUES ROW(3), ROW(1) ORDER BY column_0 LIMIT 1;
+CREATE VIEW v5 AS VALUES (1,2);
+SELECT * FROM v1;
+column_0	column_1
+1	2
+3	4
+SELECT column_1 FROM v1;
+column_1
+2
+4
+SELECT * FROM v2;
+p	q
+1	a
+SELECT * FROM v3;
+column_0
+1
+SELECT * FROM v4;
+column_0
+1
+SELECT * FROM v5;
+1	2
+1	2
+SELECT table_name, view_definition FROM information_schema.views
+WHERE table_schema='test' AND table_name LIKE 'v_' ORDER BY table_name;
+table_name	view_definition
+v1	values row(1,2),row(3,4)
+v2	select `d`.`p` AS `p`,`d`.`q` AS `q` from (values row(1,'a')) `d`(`p`,`q`)
+v3	select `d`.`column_0` AS `column_0` from (values row(1,2)) `d`
+v4	values row(3),row(1) order by `column_0` limit 1
+v5	values (1,2)
+# The printed definition gives the same view
+CREATE OR REPLACE VIEW v3 AS select `d`.`column_0` AS `column_0` from (values row(1,2)) `d`;
+SELECT * FROM v3;
+column_0
+1
+DROP VIEW v1, v2, v3, v4, v5;
+# INSERT and REPLACE
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT DEFAULT 5);
+INSERT INTO t1 VALUES ROW(1,2), ROW(3,4);
+INSERT INTO t1 (a) VALUES ROW(5);
+INSERT INTO t1 VALUES ROW(6,DEFAULT);
+REPLACE INTO t1 VALUES ROW(3,9);
+INSERT INTO t1 VALUES ROW(1,7) ON DUPLICATE KEY UPDATE b=VALUES(b);
+INSERT INTO t1 VALUES ROW(10,1) RETURNING a, b;
+a	b
+10	1
+INSERT INTO t1 VALUES ROW(11,1) UNION VALUES ROW(12,2);
+SELECT * FROM t1 ORDER BY a;
+a	b
+1	7
+3	9
+5	5
+6	5
+10	1
+11	1
+12	2
+INSERT INTO t1 VALUES ROW(20,1), ROW(21);
+ERROR 21S01: Column count doesn't match value count at row 2
+CREATE TABLE t2 (a INT DEFAULT 7);
+INSERT INTO t2 VALUES ROW();
+SELECT * FROM t2;
+a
+7
+DROP TABLE t2;
+# Stored routine, trigger and prepared statement, more than one execution
+CREATE PROCEDURE p1(x INT)
+BEGIN
+INSERT INTO t1 VALUES ROW(x,x+1);
+SELECT column_0, column_1 FROM (VALUES ROW(x,x+1)) d;
+END;
+$$
+CALL p1(30);
+column_0	column_1
+30	31
+CALL p1(40);
+column_0	column_1
+40	41
+DROP PROCEDURE p1;
+CREATE TABLE t2 (a INT);
+CREATE TRIGGER tr1 AFTER INSERT ON t2 FOR EACH ROW INSERT INTO t1 VALUES ROW(NEW.a,0);
+INSERT INTO t2 VALUES (50), (51);
+SELECT * FROM t1 WHERE a >= 30 ORDER BY a;
+a	b
+30	31
+40	41
+50	0
+51	0
+DROP TABLE t1, t2;
+PREPARE s FROM 'SELECT column_0, column_1 FROM (VALUES ROW(?,?), ROW(3,4)) d';
+EXECUTE s USING 1, 2;
+column_0	column_1
+1	2
+3	4
+EXECUTE s USING 5, 6;
+column_0	column_1
+5	6
+3	4
+DEALLOCATE PREPARE s;
+# Errors, ROW is needed for all rows or for none
+VALUES ROW(1), (2);
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '(2)' at line 1
+VALUES (1), ROW(2);
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'ROW(2)' at line 1
+VALUES ROW 1;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '1' at line 1
+VALUES ROW();
+ERROR HY000: Row with no elements is not allowed in table value constructor in this context
+VALUES ROW(1), ROW(2,3);
+ERROR HY000: The used table value constructor has a different number of values
+VALUES (DEFAULT);
+ERROR HY000: 'default' is not allowed in this context
+VALUES ROW(DEFAULT);
+ERROR HY000: 'default' is not allowed in this context
+# sql_mode=ORACLE
+SET sql_mode=ORACLE;
+SELECT column_0 FROM (VALUES ROW(1), ROW(2)) d;
+column_0
+1
+2
+SET sql_mode=DEFAULT;
+# A row value inside VALUES is still an error or one operand
+VALUES (ROW(1,2));
+ERROR 21000: Operand should contain 1 column(s)
+#
+# End of 13.3 tests
+#

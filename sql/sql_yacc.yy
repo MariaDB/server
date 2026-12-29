@@ -1556,7 +1556,7 @@ bool my_yyoverflow(short **a, YYSTYPE **b, size_t *yystacksize);
         udf_type opt_local opt_no_write_to_binlog
         opt_temporary all_or_any opt_distinct opt_glimit_clause
         opt_ignore_leaves fulltext_options union_option
-        opt_not
+        opt_not values_list_or_rows
         transaction_access_mode_types
         opt_natural_language_mode opt_query_expansion
         opt_ev_status opt_ev_on_completion ev_on_completion opt_ev_comment
@@ -1912,7 +1912,7 @@ rule:
         keycache_list keycache_list_or_parts assign_to_keycache
         assign_to_keycache_parts
         preload_list preload_list_or_parts preload_keys preload_keys_parts
-        select_item_list select_item values_list no_braces
+        select_item_list select_item values_list row_values_list no_braces
         delete_limit_clause fields opt_values values
         no_braces_with_names opt_values_with_names values_with_names
         procedure_list procedure_list2 procedure_item
@@ -9309,9 +9309,9 @@ table_value_constructor:
             if (Lex->parsed_TVC_start())
               MYSQL_YYABORT;
 	  }
-	  values_list
+	  values_list_or_rows
 	  {
-            if (!($$= Lex->parsed_TVC_end()))
+            if (!($$= Lex->parsed_TVC_end($3)))
 	      MYSQL_YYABORT;
 	  }
 	;
@@ -14483,6 +14483,16 @@ fields:
 
 insert_values:
          create_select_query_expression {}
+        ;
+
+values_list_or_rows:
+          values_list     { $$= false; }
+        | row_values_list { $$= true; }
+        ;
+
+row_values_list:
+          row_values_list ',' ROW_SYM no_braces
+        | ROW_SYM no_braces
         ;
 
 values_list:

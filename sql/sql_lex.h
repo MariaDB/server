@@ -5300,7 +5300,7 @@ public:
   void save_values_list_state();
   void restore_values_list_state();
   bool parsed_TVC_start();
-  SELECT_LEX *parsed_TVC_end();
+  SELECT_LEX *parsed_TVC_end(bool row_syntax);
   TABLE_LIST *parsed_derived_table(SELECT_LEX_UNIT *unit,
                                    int for_system_time,
                                    LEX_CSTRING *alias,
