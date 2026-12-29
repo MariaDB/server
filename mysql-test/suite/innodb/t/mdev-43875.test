@@ -1,0 +1,175 @@
+--source include/have_innodb.inc
+--source include/have_innodb_16k.inc
+--source include/have_sequence.inc
+
+CREATE DATABASE mdev43875;
+USE mdev43875;
+
+CREATE TABLE t_target (
+  id INT PRIMARY KEY,
+  v VARBINARY(1200) NOT NULL
+) ENGINE=InnoDB STATS_PERSISTENT=0;
+
+CREATE TABLE t_pressure LIKE t_target;
+
+INSERT INTO t_target
+  SELECT seq, REPEAT(CHAR(65 + MOD(seq, 23)), 1200) FROM seq_1_to_40960;
+INSERT INTO t_pressure SELECT * FROM t_target;
+
+FLUSH TABLES t_target, t_pressure FOR EXPORT;
+UNLOCK TABLES;
+
+CREATE TEMPORARY TABLE tracked_pages (
+  page_number INT PRIMARY KEY
+) ENGINE=MEMORY;
+
+--disable_query_log
+SELECT SPACE INTO @target_space
+  FROM INFORMATION_SCHEMA.INNODB_SYS_TABLES
+  WHERE NAME = 'mdev43875/t_target';
+SELECT SPACE INTO @pressure_space
+  FROM INFORMATION_SCHEMA.INNODB_SYS_TABLES
+  WHERE NAME = 'mdev43875/t_pressure';
+SET @initial_threshold = @@GLOBAL.innodb_read_ahead_threshold;
+SET @initial_old_blocks_time = @@GLOBAL.innodb_old_blocks_time;
+--enable_query_log
+
+--echo # Case 1: unaccessed read-ahead pages evicted by background LRU cleanup
+--disable_query_log
+SET GLOBAL innodb_read_ahead_threshold = 0;
+SET GLOBAL innodb_old_blocks_time = 0;
+let $rounds= 5;
+let $resident= 1;
+while ($rounds)
+{
+  SELECT SQL_NO_CACHE SUM(ASCII(v)) INTO @dummy FROM t_pressure;
+  let $resident= `SELECT COUNT(*) FROM INFORMATION_SCHEMA.INNODB_BUFFER_PAGE WHERE SPACE = @target_space AND PAGE_TYPE = 'INDEX' AND INDEX_NAME = 'PRIMARY'`;
+  if (!$resident)
+  {
+    let $rounds= 0;
+  }
+  if ($resident)
+  {
+    dec $rounds;
+  }
+}
+SET GLOBAL innodb_old_blocks_time = @initial_old_blocks_time;
+SET GLOBAL innodb_read_ahead_threshold = 56;
+SELECT SQL_NO_CACHE SUM(ASCII(v)) INTO @dummy FROM t_target WHERE id BETWEEN 1 AND 1600;
+SELECT SQL_NO_CACHE SUM(ASCII(v)) INTO @dummy FROM t_target WHERE id BETWEEN 4097 AND 5696;
+SELECT SQL_NO_CACHE SUM(ASCII(v)) INTO @dummy FROM t_target WHERE id BETWEEN 8193 AND 9792;
+SELECT SQL_NO_CACHE SUM(ASCII(v)) INTO @dummy FROM t_target WHERE id BETWEEN 12289 AND 13888;
+--enable_query_log
+
+let $wait_condition=
+  SELECT COUNT(*) > 0 FROM INFORMATION_SCHEMA.INNODB_BUFFER_PAGE
+  WHERE SPACE = @target_space AND PAGE_TYPE = 'INDEX'
+    AND INDEX_NAME = 'PRIMARY' AND ACCESS_TIME = 0;
+--source include/wait_condition.inc
+
+--disable_query_log
+DELETE FROM tracked_pages;
+INSERT INTO tracked_pages
+  SELECT PAGE_NUMBER FROM INFORMATION_SCHEMA.INNODB_BUFFER_PAGE
+  WHERE SPACE = @target_space AND PAGE_TYPE = 'INDEX'
+    AND INDEX_NAME = 'PRIMARY' AND ACCESS_TIME = 0;
+let $tracked_count= `SELECT COUNT(*) FROM tracked_pages`;
+let $ra_evicted_before= `SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'INNODB_BUFFER_POOL_READ_AHEAD_EVICTED'`;
+let $lru_freed_before= `SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'INNODB_BUFFER_POOL_PAGES_LRU_FREED'`;
+
+let $rounds= 5;
+let $still_resident= 1;
+while ($rounds)
+{
+  SELECT SQL_NO_CACHE SUM(ASCII(v)) INTO @dummy FROM t_pressure;
+  let $still_resident= `SELECT COUNT(*) FROM INFORMATION_SCHEMA.INNODB_BUFFER_PAGE b JOIN tracked_pages t ON b.PAGE_NUMBER = t.page_number WHERE b.SPACE = @target_space`;
+  if (!$still_resident)
+  {
+    let $rounds= 0;
+  }
+  if ($still_resident)
+  {
+    dec $rounds;
+  }
+}
+--enable_query_log
+
+let $wait_condition=
+  SELECT VARIABLE_VALUE > $lru_freed_before
+  FROM INFORMATION_SCHEMA.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_BUFFER_POOL_PAGES_LRU_FREED';
+--source include/wait_condition.inc
+
+--disable_query_log
+let $ra_evicted_after= `SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'INNODB_BUFFER_POOL_READ_AHEAD_EVICTED'`;
+let $lru_freed_after= `SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'INNODB_BUFFER_POOL_PAGES_LRU_FREED'`;
+eval SELECT $tracked_count > 0 AS have_tracked_pages,
+            $still_resident = 0 AS all_tracked_evicted,
+            ($ra_evicted_after - $ra_evicted_before) >= $tracked_count AS ra_evicted_counted,
+            ($lru_freed_after - $lru_freed_before) > 0 AS bg_lru_evicted;
+--enable_query_log
+
+--echo # Case 2: accessed (consumed) read-ahead pages must not be counted as evicted
+--disable_query_log
+SET GLOBAL innodb_read_ahead_threshold = 0;
+SET GLOBAL innodb_old_blocks_time = 0;
+let $rounds= 5;
+let $leftover= 1;
+while ($rounds)
+{
+  SELECT SQL_NO_CACHE SUM(ASCII(v)) INTO @dummy FROM t_pressure;
+  let $leftover= `SELECT COUNT(*) FROM INFORMATION_SCHEMA.INNODB_BUFFER_PAGE WHERE (SPACE = @target_space AND PAGE_TYPE = 'INDEX' AND INDEX_NAME = 'PRIMARY') OR (SPACE = @pressure_space AND PAGE_TYPE = 'INDEX' AND INDEX_NAME = 'PRIMARY' AND ACCESS_TIME = 0)`;
+  if (!$leftover)
+  {
+    let $rounds= 0;
+  }
+  if ($leftover)
+  {
+    dec $rounds;
+  }
+}
+SET GLOBAL innodb_old_blocks_time = @initial_old_blocks_time;
+SET GLOBAL innodb_read_ahead_threshold = 56;
+SELECT SQL_NO_CACHE SUM(ASCII(v)) INTO @dummy FROM t_target WHERE id BETWEEN 1 AND 1600;
+SELECT SQL_NO_CACHE SUM(ASCII(v)) INTO @dummy FROM t_target WHERE id BETWEEN 4097 AND 5696;
+SELECT SQL_NO_CACHE SUM(ASCII(v)) INTO @dummy FROM t_target WHERE id BETWEEN 8193 AND 9792;
+SELECT SQL_NO_CACHE SUM(ASCII(v)) INTO @dummy FROM t_target WHERE id BETWEEN 12289 AND 13888;
+--enable_query_log
+
+let $wait_condition=
+  SELECT COUNT(*) > 0 FROM INFORMATION_SCHEMA.INNODB_BUFFER_PAGE
+  WHERE SPACE = @target_space AND PAGE_TYPE = 'INDEX'
+    AND INDEX_NAME = 'PRIMARY' AND ACCESS_TIME = 0;
+--source include/wait_condition.inc
+
+--disable_query_log
+SET GLOBAL innodb_read_ahead_threshold = 0;
+SELECT SQL_NO_CACHE SUM(ASCII(v)) INTO @dummy FROM t_target;
+let $unaccessed_after_scan= `SELECT COUNT(*) FROM INFORMATION_SCHEMA.INNODB_BUFFER_PAGE WHERE SPACE = @target_space AND PAGE_TYPE = 'INDEX' AND INDEX_NAME = 'PRIMARY' AND ACCESS_TIME = 0`;
+let $ra_evicted_before= `SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'INNODB_BUFFER_POOL_READ_AHEAD_EVICTED'`;
+
+SET GLOBAL innodb_old_blocks_time = 0;
+let $rounds= 5;
+let $still_resident= 1;
+while ($rounds)
+{
+  SELECT SQL_NO_CACHE SUM(ASCII(v)) INTO @dummy FROM t_pressure;
+  let $still_resident= `SELECT COUNT(*) FROM INFORMATION_SCHEMA.INNODB_BUFFER_PAGE WHERE SPACE = @target_space AND PAGE_TYPE = 'INDEX' AND INDEX_NAME = 'PRIMARY'`;
+  if (!$still_resident)
+  {
+    let $rounds= 0;
+  }
+  if ($still_resident)
+  {
+    dec $rounds;
+  }
+}
+let $ra_evicted_after= `SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'INNODB_BUFFER_POOL_READ_AHEAD_EVICTED'`;
+eval SELECT $unaccessed_after_scan = 0 AS all_prefetched_accessed,
+            $still_resident = 0 AS all_target_evicted,
+            ($ra_evicted_after - $ra_evicted_before) = 0 AS consumed_not_counted;
+SET GLOBAL innodb_old_blocks_time = @initial_old_blocks_time;
+SET GLOBAL innodb_read_ahead_threshold = @initial_threshold;
+--enable_query_log
+
+DROP DATABASE mdev43875;

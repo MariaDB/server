@@ -1,0 +1,22 @@
+CREATE DATABASE mdev43875;
+USE mdev43875;
+CREATE TABLE t_target (
+id INT PRIMARY KEY,
+v VARBINARY(1200) NOT NULL
+) ENGINE=InnoDB STATS_PERSISTENT=0;
+CREATE TABLE t_pressure LIKE t_target;
+INSERT INTO t_target
+SELECT seq, REPEAT(CHAR(65 + MOD(seq, 23)), 1200) FROM seq_1_to_40960;
+INSERT INTO t_pressure SELECT * FROM t_target;
+FLUSH TABLES t_target, t_pressure FOR EXPORT;
+UNLOCK TABLES;
+CREATE TEMPORARY TABLE tracked_pages (
+page_number INT PRIMARY KEY
+) ENGINE=MEMORY;
+# Case 1: unaccessed read-ahead pages evicted by background LRU cleanup
+have_tracked_pages	all_tracked_evicted	ra_evicted_counted	bg_lru_evicted
+1	1	1	1
+# Case 2: accessed (consumed) read-ahead pages must not be counted as evicted
+all_prefetched_accessed	all_target_evicted	consumed_not_counted
+1	1	1
+DROP DATABASE mdev43875;
