@@ -387,6 +387,14 @@ ENDIF()
 CHECK_FUNCTION_EXISTS (poll HAVE_POLL)
 CHECK_FUNCTION_EXISTS (posix_fallocate HAVE_POSIX_FALLOCATE)
 CHECK_FUNCTION_EXISTS (pread HAVE_PREAD)
+IF(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  CHECK_CXX_SOURCE_COMPILES("
+    #include \"${CMAKE_CURRENT_LIST_DIR}/tpool/aio_atomic.h\"
+    int main() {
+      return tpool::atomic_write_alignment(0, 16384) &&
+             tpool::atomic_pwrite(0, nullptr, 16384, 0) > 0;
+    }" HAVE_LINUX_ATOMIC_WRITE)
+ENDIF()
 CHECK_FUNCTION_EXISTS (pthread_attr_create HAVE_PTHREAD_ATTR_CREATE)
 CHECK_FUNCTION_EXISTS (pthread_attr_getstacksize HAVE_PTHREAD_ATTR_GETSTACKSIZE)
 CHECK_FUNCTION_EXISTS (pthread_attr_setscope HAVE_PTHREAD_ATTR_SETSCOPE)

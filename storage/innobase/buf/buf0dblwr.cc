@@ -305,7 +305,7 @@ func_exit:
       const ulint source_page_no= i < size
         ? block1.page_no() + i
         : block2.page_no() + i - size;
-      err= os_file_write(IORequestWrite, path, file, page,
+      err= os_file_write(IORequestWriteRecoveryPage, path, file, page,
                          source_page_no << srv_page_size_shift, srv_page_size);
       if (err != DB_SUCCESS)
       {

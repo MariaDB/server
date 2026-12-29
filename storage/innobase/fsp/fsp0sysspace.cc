@@ -460,7 +460,8 @@ SysTablespace::create_file(
 
 	case SRV_NOT_RAW:
 		err = file.open_or_create(
-			!m_ignore_read_only && srv_read_only_mode);
+			!m_ignore_read_only && srv_read_only_mode,
+			srv_use_rwf_atomic && space_id() == TRX_SYS_SPACE);
 		break;
 	}
 
@@ -521,7 +522,8 @@ SysTablespace::open_file(
 
 	case SRV_NOT_RAW:
 		err = file.open_or_create(
-			!m_ignore_read_only && srv_read_only_mode);
+			!m_ignore_read_only && srv_read_only_mode,
+			srv_use_rwf_atomic && space_id() == TRX_SYS_SPACE);
 
 		if (err != DB_SUCCESS) {
 			return(err);
@@ -574,7 +576,8 @@ inline dberr_t SysTablespace::read_lsn_and_check_flags()
 	if (it->m_handle == OS_FILE_CLOSED) {
 
 		err = it->open_or_create(
-			m_ignore_read_only ?  false : srv_read_only_mode);
+			m_ignore_read_only ? false : srv_read_only_mode,
+			srv_use_rwf_atomic && space_id() == TRX_SYS_SPACE);
 
 		if (err != DB_SUCCESS) {
 			return(err);

@@ -143,6 +143,7 @@ ulong	srv_linux_aio_method;
 my_bool	srv_numa_interleave;
 /** copy of innodb_use_atomic_writes; @see innodb_init_params() */
 my_bool	srv_use_atomic_writes;
+bool	srv_use_rwf_atomic;
 /** innodb_compression_algorithm; used with page compression */
 ulong	innodb_compression_algorithm;
 
@@ -857,6 +858,7 @@ srv_export_innodb_status(void)
 	export_vars.innodb_data_reads = os_n_file_reads;
 
 	export_vars.innodb_data_writes = os_n_file_writes;
+	export_vars.innodb_rwf_atomic_pages_written = srv_stats.rwf_atomic_pages_written;
 
 	buf_dblwr.lock();
 	ulint dblwr = buf_dblwr.written();

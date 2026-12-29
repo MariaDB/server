@@ -349,8 +349,9 @@ private:
 	/** Create/open a data file.
 	@param[in]	read_only_mode	if true, then readonly mode checks
 					are enforced.
+	@param[in]	require_atomic	check RWF_ATOMIC on this descriptor
 	@return DB_SUCCESS or error code */
-	dberr_t open_or_create(bool read_only_mode)
+	dberr_t open_or_create(bool read_only_mode, bool require_atomic = false)
 		MY_ATTRIBUTE((warn_unused_result));
 
 	/** Reads a few significant fields from the first page of the

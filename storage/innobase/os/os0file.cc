@@ -49,6 +49,9 @@ Created 10/21/1995 Heikki Tuuri
 #include "fil0fil.h"
 #include "fsp0fsp.h"
 #include "buf0dblwr.h"
+#ifdef HAVE_LINUX_ATOMIC_WRITE
+# include "aio_atomic.h"
+#endif
 
 #include <tpool_structs.h>
 
@@ -2622,6 +2625,18 @@ os_file_pwrite(
 	return(n_bytes);
 }
 
+#ifdef HAVE_LINUX_ATOMIC_WRITE
+static void rwf_atomic_complete(const char *file, os_offset_t offset,
+                                size_t bytes, int error) noexcept
+{
+  if (UNIV_UNLIKELY(error))
+    ib::fatal() << "RWF_ATOMIC page write to " << file << " at offset "
+                << offset << " failed (error " << error << ", " << bytes
+                << " bytes written); refusing a non-atomic retry";
+  srv_stats.rwf_atomic_pages_written.inc();
+}
+#endif
+
 /** NOTE! Use the corresponding macro os_file_write(), not directly
 Requests a synchronous write operation.
 @param[in]	type		IO flags
@@ -2644,6 +2659,17 @@ os_file_write_func(
 
 	ut_ad(n > 0);
 
+#ifdef HAVE_LINUX_ATOMIC_WRITE
+	if (srv_use_rwf_atomic &&
+	    (type.type == IORequest::WRITE_RECOVERY_PAGE ||
+	     (type.node && !type.node->space->is_temporary()))) {
+		++os_n_file_writes;
+		const ssize_t bytes = tpool::atomic_pwrite(file, buf, n, offset);
+		rwf_atomic_complete(name, offset, bytes < 0 ? 0 : size_t(bytes),
+				    bytes < 0 ? errno : size_t(bytes) != n ? EIO : 0);
+		return DB_SUCCESS;
+	}
+#endif
 	ssize_t	n_bytes = os_file_pwrite(type, file, (byte*)buf, n, offset, &err);
 
 	if ((ulint) n_bytes != n && !os_has_said_disk_full) {
@@ -3070,6 +3096,17 @@ static void write_io_callback(void *c)
   write_slots->release(cb);
 }
 
+#ifdef HAVE_LINUX_ATOMIC_WRITE
+static void rwf_atomic_write_callback(void *c)
+{
+  const auto *cb= static_cast<tpool::aiocb*>(c);
+  const auto *req= static_cast<const IORequest*>(
+    static_cast<const void*>(cb->m_userdata));
+  rwf_atomic_complete(req->node->name, cb->m_offset, cb->m_ret_len, cb->m_err);
+  write_io_callback(c);
+}
+#endif
+
 int os_aio_init() noexcept
 {
   int max_write_events= int(srv_n_write_io_threads *
@@ -3338,6 +3375,17 @@ func_exit:
 	cb->m_opcode = opcode;
 	new (cb->m_userdata) IORequest{type};
 
+#ifdef HAVE_LINUX_ATOMIC_WRITE
+	/* A write without a bpage in doublewrite=OFF mode only scrubs
+	freed space. Live pages (including page 0 and REINIT) have a bpage. */
+	if (srv_use_rwf_atomic && type.is_write() && type.bpage &&
+	    !type.node->space->is_temporary()) {
+		ut_a(!srv_use_native_aio && type.type == IORequest::WRITE_ASYNC);
+		cb->m_callback = rwf_atomic_write_callback;
+		tpool::submit_simulated_atomic_write(*srv_thread_pool, cb);
+		goto func_exit;
+	}
+#endif
 	if (srv_thread_pool->submit_io(cb)) {
 		slots->release(cb);
 		os_file_handle_error_no_exit(type.node->name, type.is_read()
@@ -3568,6 +3616,27 @@ static bool is_file_on_ssd(HANDLE handle, char *file_path)
 }
 
 #endif
+
+bool os_file_supports_rwf_atomic(const char *name, os_file_t file,
+                                 uint32_t space_flags) noexcept
+{
+  ut_ad(srv_use_rwf_atomic);
+  if (fil_space_t::is_compressed(space_flags) || fil_space_t::zip_size(space_flags))
+  {
+    ib::error() << "innodb_experimental_rwf_atomic does not support "
+                << "compressed tablespace " << name;
+    return false;
+  }
+#ifdef HAVE_LINUX_ATOMIC_WRITE
+  if (tpool::atomic_write_alignment(file, tpool::atomic_page_size))
+    return true;
+#else
+  (void) file;
+#endif
+  ib::error() << "innodb_experimental_rwf_atomic requires a writable "
+              << "O_DIRECT file advertising 16 KiB atomic writes: " << name;
+  return false;
+}
 
 void fil_node_t::find_metadata(IF_WIN(,bool create)) noexcept
 {

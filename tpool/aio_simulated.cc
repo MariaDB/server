@@ -18,6 +18,9 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02111 - 1301 USA*/
 #endif
 #include "tpool.h"
 #include "tpool_structs.h"
+#ifdef HAVE_LINUX_ATOMIC_WRITE
+#include "aio_atomic.h"
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -161,6 +164,35 @@ aio *create_simulated_aio(thread_pool *tp)
 {
   return new simulated_aio(tp);
 }
+
+#ifdef HAVE_LINUX_ATOMIC_WRITE
+static void write_atomic_page(void *arg)
+{
+  auto *cb= static_cast<aiocb*>(arg);
+  const ssize_t n= atomic_pwrite(cb->m_fh, cb->m_buffer, cb->m_len, cb->m_offset);
+
+  /* Do not pass a partial atomic write to the ordinary suffix retry. */
+  if (n < 0)
+  {
+    cb->m_err= errno;
+    cb->m_ret_len= 0;
+  }
+  else
+  {
+    cb->m_ret_len= static_cast<size_t>(n);
+    cb->m_err= cb->m_ret_len == cb->m_len ? 0 : EIO;
+  }
+  cb->m_callback(cb);
+}
+
+void submit_simulated_atomic_write(thread_pool &pool, aiocb *cb)
+{
+  cb->m_internal_task.m_func= write_atomic_page;
+  cb->m_internal_task.m_arg= cb;
+  cb->m_internal_task.m_group= cb->m_group;
+  pool.submit_task(&cb->m_internal_task);
+}
+#endif
 
 void aio::finish_synchronous(aiocb *cb)
 {

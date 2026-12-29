@@ -1,0 +1,56 @@
+--source include/have_innodb.inc
+--source include/not_embedded.inc
+--disable_query_log
+CREATE TABLE t1 (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,1);
+FLUSH TABLES t1 FOR EXPORT;
+UNLOCK TABLES;
+SELECT @@GLOBAL.innodb_doublewrite AS doublewrite_mode,
+       @@GLOBAL.innodb_experimental_rwf_atomic AS experiment,
+       VARIABLE_VALUE AS atomic_pages FROM information_schema.GLOBAL_STATUS
+       WHERE VARIABLE_NAME='Innodb_rwf_atomic_pages_written';
+SET GLOBAL innodb_doublewrite=ON;
+SET GLOBAL innodb_doublewrite=OFF;
+
+# Even with legacy device detection enabled, ON must not request RWF_ATOMIC.
+--let $restart_noprint=2
+--let $restart_parameters=--innodb-doublewrite=ON --innodb-experimental-rwf-atomic=ON
+--source include/restart_mysqld.inc
+--disable_query_log
+--disable_result_log
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET GLOBAL innodb_experimental_rwf_atomic=OFF;
+--error ER_WRONG_USAGE
+SET GLOBAL innodb_doublewrite=OFF;
+--enable_result_log
+UPDATE t1 SET v=2;
+FLUSH TABLES t1 FOR EXPORT;
+UNLOCK TABLES;
+SELECT @@GLOBAL.innodb_doublewrite AS doublewrite_mode,
+       VARIABLE_VALUE AS atomic_pages FROM information_schema.GLOBAL_STATUS
+       WHERE VARIABLE_NAME='Innodb_rwf_atomic_pages_written';
+SET GLOBAL innodb_doublewrite=fast;
+
+# Read-only startup changes the live doublewrite value to OFF internally.
+--let $restart_parameters=--innodb-doublewrite=ON --innodb-experimental-rwf-atomic=ON --innodb-read-only --innodb-log-recovery-start=0
+--source include/restart_mysqld.inc
+--disable_query_log
+SELECT @@GLOBAL.innodb_doublewrite AS internal_doublewrite,
+       v AS recovered_value FROM t1;
+
+# Disable the old device-specific bypass to exercise actual fast doublewrites.
+--let $restart_parameters=--innodb-doublewrite=fast --innodb-experimental-rwf-atomic=ON --innodb-use-atomic-writes=OFF --innodb-data-file-buffering=ON
+--source include/restart_mysqld.inc
+--disable_query_log
+SET @dblwr=(SELECT CAST(VARIABLE_VALUE AS UNSIGNED) FROM information_schema.GLOBAL_STATUS
+            WHERE VARIABLE_NAME='Innodb_dblwr_pages_written');
+UPDATE t1 SET v=3;
+FLUSH TABLES t1 FOR EXPORT;
+UNLOCK TABLES;
+SELECT @@GLOBAL.innodb_doublewrite AS doublewrite_mode,
+       CAST(VARIABLE_VALUE AS UNSIGNED)>@dblwr AS doublewritten FROM information_schema.GLOBAL_STATUS
+       WHERE VARIABLE_NAME='Innodb_dblwr_pages_written';
+SELECT VARIABLE_VALUE AS atomic_pages FROM information_schema.GLOBAL_STATUS
+       WHERE VARIABLE_NAME='Innodb_rwf_atomic_pages_written';
+DROP TABLE t1;
+--enable_query_log

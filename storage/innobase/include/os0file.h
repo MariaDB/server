@@ -204,6 +204,8 @@ public:
     PUNCH_DBL= PUNCH | 4,
     /** Zero out a range of bytes in fil_space_t::io() */
     PUNCH_RANGE= WRITE_SYNC | 32,
+    /** Recovery page written synchronously without a fil_node_t. */
+    WRITE_RECOVERY_PAGE= WRITE_SYNC | 64,
   };
 
   constexpr IORequest(buf_page_t *bpage, buf_tmp_buffer_t *slot,
@@ -266,6 +268,12 @@ public:
 constexpr IORequest IORequestRead(IORequest::READ_SYNC);
 constexpr IORequest IORequestReadPartial(IORequest::READ_MAYBE_PARTIAL);
 constexpr IORequest IORequestWrite(IORequest::WRITE_SYNC);
+constexpr IORequest IORequestWriteRecoveryPage(IORequest::WRITE_RECOVERY_PAGE);
+
+/** Check the actual open descriptor and tablespace format before admitting
+a writable file in experimental RWF_ATOMIC mode. Logs the reason on failure. */
+bool os_file_supports_rwf_atomic(const char *name, os_file_t file,
+                                 uint32_t space_flags= 0) noexcept;
 
 /** Sparse file size information. */
 struct os_file_size_t {
