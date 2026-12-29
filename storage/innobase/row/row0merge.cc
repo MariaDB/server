@@ -517,6 +517,52 @@ static ulint row_merge_bulk_buf_add(row_merge_buf_t* buf,
   return 1;
 }
 
+/** Replace a long DEFAULT value in a clustered index record with a
+reference, so that the record will fit in the sort buffer and in
+the records of the temporary merge file.
+row_build_w_add_vcol() copies the DEFAULT values of added columns
+from the defaults tuple, and the values of instantly added columns from
+dict_col_t::def_val, by pointer into each row. They remain valid until
+row_merge_insert_index_tuples() replaces the reference with the value
+(see row_merge_restore_defaults()). The reference looks like a BLOB
+pointer whose first 8 bytes are 0, followed by the address and the
+length of the value.
+@param field     column of the record
+@param ifield    index field
+@param defaults  default values of added columns, or nullptr
+@param old_table table before ALTER TABLE
+@param heap      memory heap for the reference
+@return whether the column was replaced */
+static bool row_merge_buf_refer_default(dfield_t *field,
+                                        const dict_field_t &ifield,
+                                        const dtuple_t *defaults,
+                                        const dict_table_t &old_table,
+                                        mem_heap_t *heap)
+{
+  if (dfield_is_null(field) || dfield_is_ext(field) || ifield.fixed_len ||
+      !DATA_BIG_COL(ifield.col) ||
+      field->len <= 2 * BTR_EXTERN_FIELD_REF_SIZE)
+    return false;
+
+  bool is_default= defaults &&
+    field->data == dtuple_get_nth_field(defaults, ifield.col->ind)->data;
+  if (UT_LIST_GET_FIRST(old_table.indexes)->is_instant())
+    for (unsigned i= 0; !is_default && i < old_table.n_cols; i++)
+      is_default= old_table.cols[i].is_added() &&
+        field->data == old_table.cols[i].def_val.data;
+  if (!is_default)
+    return false;
+
+  byte *ref= static_cast<byte*>(mem_heap_alloc(heap,
+                                               BTR_EXTERN_FIELD_REF_SIZE));
+  memset(ref, 0, 8);
+  mach_write_to_8(ref + 8, reinterpret_cast<uintptr_t>(field->data));
+  mach_write_to_4(ref + 16, field->len);
+  dfield_set_data(field, ref, BTR_EXTERN_FIELD_REF_SIZE);
+  dfield_set_ext(field);
+  return true;
+}
+
 /** Insert a data tuple into a sort buffer.
 @param[in,out]	buf		sort buffer
 @param[in]	fts_index	fts index to be created
@@ -537,6 +583,7 @@ static ulint row_merge_bulk_buf_add(row_merge_buf_t* buf,
 @param[in,out]	my_table	mysql table object
 @param[in]	trx		transaction object
 @param[in]	col_collate	columns whose collations changed, or nullptr
+@param[in]	defaults	default values of added columns, or nullptr
 @return number of rows added, 0 if out of space */
 static
 ulint
@@ -554,7 +601,8 @@ row_merge_buf_add(
 	mem_heap_t**		v_heap,
 	TABLE*			my_table,
 	trx_t*			trx,
-	const col_collations*	col_collate)
+	const col_collations*	col_collate,
+	const dtuple_t*		defaults)
 {
 	ulint			i;
 	const dict_index_t*	index;
@@ -810,6 +858,13 @@ error:
 				len,
 				static_cast<char*>(dfield_get_data(field)));
 			dfield_set_len(field, len);
+		} else if (index->is_primary()
+			   && i >= index->first_user_field()
+			   && row_merge_buf_refer_default(field, *ifield,
+							  defaults,
+							  *old_table,
+							  buf->heap)) {
+			len = BTR_EXTERN_FIELD_REF_SIZE;
 		}
 
 		ut_ad(len <= col->len
@@ -2550,7 +2605,7 @@ write_buffers:
 					psort_info, row, ext,
 					&doc_id, conv_heap, &err,
 					&v_heap, eval_table, trx,
-					col_collate)))) {
+					col_collate, defaults)))) {
 
 				/* If we are creating FTS index,
 				a single row can generate more
@@ -2882,7 +2937,8 @@ write_buffers:
 						new_table, psort_info,
 						row, ext, &doc_id,
 						conv_heap, &err, &v_heap,
-						eval_table, trx, col_collate)))) {
+						eval_table, trx, col_collate,
+						defaults)))) {
                                         /* An empty buffer should have enough
                                         room for at least one record. */
 					ut_ad(err == DB_COMPUTE_VALUE_FAILED
@@ -3599,6 +3655,28 @@ static dberr_t row_merge_copy_blob_from_file(dtuple_t *tuple,
   return DB_SUCCESS;
 }
 
+/** Replace the references that row_merge_buf_refer_default()
+created with the DEFAULT values.
+@param tuple  clustered index record */
+static void row_merge_restore_defaults(dtuple_t *tuple)
+{
+  for (ulint i= 0; i < tuple->n_fields; i++)
+  {
+    dfield_t *field= &tuple->fields[i];
+    if (!dfield_is_ext(field) || field->len != BTR_EXTERN_FIELD_REF_SIZE)
+      continue;
+    const byte *ref= static_cast<const byte*>(field->data);
+    /* In a BLOB pointer, the first 8 bytes are the tablespace
+    identifier and a page number, which is never 0 for a BLOB page. */
+    if (mach_read_from_8(ref))
+      continue;
+    const void *data= reinterpret_cast<const void*>(
+      static_cast<uintptr_t>(mach_read_from_8(ref + 8)));
+    ut_a(data);
+    dfield_set_data(field, data, mach_read_from_4(ref + 16));
+  }
+}
+
 /** Copy externally stored columns to the data tuple.
 @param[in]	mrec		record containing BLOB pointers,
 or NULL to use tuple instead
@@ -3835,10 +3913,13 @@ row_merge_insert_index_tuples(
 			Any modifications after the
 			row_merge_read_clustered_index() scan
 			will go through row_log_table_apply(). */
-			row_merge_copy_blobs(
-				mrec, offsets,
-				old_table->space->zip_size(),
-				dtuple, tuple_heap);
+			row_merge_restore_defaults(dtuple);
+			if (dtuple_get_n_ext(dtuple)) {
+				row_merge_copy_blobs(
+					mrec, offsets,
+					old_table->space->zip_size(),
+					dtuple, tuple_heap);
+			}
 		}
 
 		ut_ad(dtuple_validate(dtuple));
