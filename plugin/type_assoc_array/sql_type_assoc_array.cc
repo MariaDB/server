@@ -2331,6 +2331,10 @@ public:
   {
     const Spvar_definition &table_of= get_element_definition(thd);
 
+    // The field of an anchored element type is checked in set()
+    if (!table_of.is_explicit_data_type())
+      return select_list.elements != 1;
+
     auto row_defs= table_of.row_field_definitions();
     if (unlikely(!row_defs))
       return true;
@@ -2346,6 +2350,26 @@ public:
   }
   bool set(THD *thd, Item *item) override
   {
+    /*
+      make_outvar_lvalue_functor() checks the field of an explicit element
+      type. An anchored one, e.g. TABLE OF t1%ROWTYPE, is resolved when the
+      routine is executed, either to a ROW or to a scalar: check it here.
+    */
+    if (!get_element_definition(thd).is_explicit_data_type())
+    {
+      auto field= dynamic_cast<const Field_assoc_array*>
+                    (thd->get_variable(*this)->field);
+      DBUG_ASSERT(field);
+      const Virtual_tmp_table *row=
+        field->get_element_field()->virtual_tmp_table();
+      uint idx;
+      if (!row || row->sp_find_field_by_name(&idx, m_field_name))
+      {
+        my_error(ER_BAD_FIELD_ERROR, MYF(0), m_field_name.str, name.str);
+        return true;
+      }
+    }
+
     StringBufferKey buffer;
     const LEX_CSTRING key= Type_handler_assoc_array::singleton()->
         key_to_lex_cstring(thd, *this, &m_key, &buffer);
@@ -2913,19 +2937,27 @@ my_var *Type_handler_assoc_array::
   it++; // Skip the INDEX BY definition
   const Spvar_definition &table_of= *(it++); // The TABLE OF definition
 
-  uint field_offset= 0;
-  if (!table_of.row_field_definitions())
+  /*
+    The fields of an anchored element type, e.g. TABLE OF t1%ROWTYPE,
+    are not known yet: my_var_sp_assoc_array_element_field::set()
+    checks the field during execution.
+  */
+  if (table_of.is_explicit_data_type())
   {
-    table_of.type_handler()->
-      raise_bad_data_type_for_functor(Qualified_ident(name), field_name);
-    return nullptr;
-  }
+    uint field_offset= 0;
+    if (!table_of.row_field_definitions())
+    {
+      table_of.type_handler()->
+        raise_bad_data_type_for_functor(Qualified_ident(name), field_name);
+      return nullptr;
+    }
 
-  if (!table_of.row_field_definitions()->find_row_field_by_name(&field_name,
-                                                                &field_offset))
-  {
-    my_error(ER_BAD_FIELD_ERROR, MYF(0), field_name.str, name.str);
-    return nullptr;
+    if (!table_of.row_field_definitions()->
+           find_row_field_by_name(&field_name, &field_offset))
+    {
+      my_error(ER_BAD_FIELD_ERROR, MYF(0), field_name.str, name.str);
+      return nullptr;
+    }
   }
 
   if (validate_only)
