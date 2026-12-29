@@ -1527,7 +1527,7 @@ int sp_instr_set_default_param::execute(THD *thd, uint *nextp)
   DBUG_PRINT("info", ("offset: %u", m_offset));
 
   auto rctx= get_rcontext(thd);
-  if (m_offset < rctx->get_inited_param_count())
+  if (rctx->is_param_inited(m_offset))
   {
     // NOP
     *nextp= m_ip + 1;

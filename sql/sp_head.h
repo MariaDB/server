@@ -264,9 +264,11 @@ public:
     m_sp_cache_version= version_arg;
   }
 
-  sp_rcontext *rcontext_create(THD *thd, Field *retval, List<Item> *args);
+  sp_rcontext *rcontext_create(THD *thd, Field *retval, List<Item> *args,
+                               const uint *actual_to_formal);
   sp_rcontext *rcontext_create(THD *thd, Field *retval,
-                               Item **args, uint arg_count);
+                               Item **args, uint arg_count,
+                               const uint *actual_to_formal);
   sp_rcontext *rcontext_create(THD *thd, Field *retval,
                                Row_definition_list *list,
                                bool switch_security_ctx);
@@ -403,11 +405,19 @@ public:
                   GRANT_INFO *grant_info);
 
   bool
-  execute_function(THD *thd, Item **args, uint argcount, Field *return_fld,
+  execute_function(THD *thd, Item **args, uint argcount,
+                   const uint *actual_to_formal, Field *return_fld,
                    sp_rcontext **nctx, Query_arena *call_arena);
 
+  static bool collect_named_args(THD *thd, List<Item> *args, uint err,
+                                 const char *routine,
+                                 const Lex_ident_column **arg_names);
+  const uint *map_named_args(THD *thd, const Lex_ident_column *arg_names,
+                             uint arg_count) const;
+
   bool
-  execute_procedure(THD *thd, List<Item> *args);
+  execute_procedure(THD *thd, List<Item> *args,
+                    const Lex_ident_column *arg_names= nullptr);
 
   static void
   show_create_routine_get_fields(THD *thd, const Sp_handler *sph,

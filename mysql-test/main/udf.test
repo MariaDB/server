@@ -150,12 +150,16 @@ CREATE VIEW v1 AS SELECT a, fn(MIN(b)) as c FROM t1 GROUP BY a;
 
 SELECT myfunc_int(a AS attr_name) FROM t1;
 EXPLAIN EXTENDED SELECT myfunc_int(a AS attr_name) FROM t1;
+# name => expr names an attribute like expr AS name
+EXPLAIN EXTENDED SELECT myfunc_int(attr_name => a) FROM t1;
 EXPLAIN EXTENDED SELECT myfunc_int(a) FROM t1;
 SELECT a,c FROM v1;
 
---error ER_WRONG_PARAMETERS_TO_STORED_FCT
+# xx names an argument of the stored function fn, which has no such
+# parameter
+--error ER_SP_UNDECLARED_VAR
 SELECT a, fn(MIN(b) xx) as c FROM t1 GROUP BY a;
---error ER_WRONG_PARAMETERS_TO_STORED_FCT
+--error ER_SP_UNDECLARED_VAR
 SELECT myfunc_int(fn(MIN(b) xx)) as c FROM t1 GROUP BY a;
 --error ER_PARSE_ERROR
 SELECT myfunc_int(test.fn(MIN(b) xx)) as c FROM t1 GROUP BY a;

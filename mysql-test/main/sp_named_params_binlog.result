@@ -1,0 +1,78 @@
+#
+# MDEV-38329: Named Parameters in Invocation of Stored Routines
+#
+# A stored function that changes data, called from a statement that
+# is not written to the binary log, is logged as a function call
+# with the values of the passed parameters
+#
+CREATE TABLE t1 (a INT, b INT, c INT);
+CREATE FUNCTION f1(a INT, b INT DEFAULT a + 1, c INT DEFAULT 30) RETURNS INT
+BEGIN
+INSERT INTO t1 VALUES (a, b, c);
+RETURN 1;
+END;
+$$
+SELECT f1(1, 2, 3);
+f1(1, 2, 3)
+1
+SELECT f1(4);
+f1(4)
+1
+SELECT f1(c => 3, b => 2, a => 1);
+f1(c => 3, b => 2, a => 1)
+1
+SELECT f1(b => 5, a => 4);
+f1(b => 5, a => 4)
+1
+SELECT f1(a => 7);
+f1(a => 7)
+1
+SELECT f1(c => 9, a => 7);
+f1(c => 9, a => 7)
+1
+SELECT f1(7, c => 9);
+f1(7, c => 9)
+1
+SELECT * FROM t1;
+a	b	c
+1	2	3
+4	5	30
+1	2	3
+4	5	30
+7	8	30
+7	8	9
+7	8	9
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t1 (a INT, b INT, c INT)
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `f1`(a INT, b INT DEFAULT a + 1, c INT DEFAULT 30) RETURNS int(11)
+BEGIN
+INSERT INTO t1 VALUES (a, b, c);
+RETURN 1;
+END
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; SELECT `test`.`f1`(1,2,3)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; SELECT `test`.`f1`(4)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; SELECT `test`.`f1`(1,2,3)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; SELECT `test`.`f1`(4,5)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; SELECT `test`.`f1`(7)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; SELECT `test`.`f1`(7,`c` => 9)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; SELECT `test`.`f1`(7,`c` => 9)
+master-bin.000001	#	Query	#	#	COMMIT
+DROP FUNCTION f1;
+DROP TABLE t1;
+# End of 13.3 tests

@@ -1,0 +1,173 @@
+--echo #
+--echo # MDEV-38329: Named Parameters in Invocation of Stored Routines
+--echo #
+
+SET sql_mode=ORACLE;
+
+delimiter $$;
+CREATE PROCEDURE p1(a INT, b INT DEFAULT a + 1, c INT DEFAULT 30) AS
+BEGIN
+  SELECT a, b, c;
+END;
+$$
+CREATE FUNCTION f1(a INT, b INT DEFAULT a + 1, c INT DEFAULT 30) RETURN INT AS
+BEGIN
+  RETURN a * 10000 + b * 100 + c;
+END;
+$$
+
+--echo #
+--echo # Direct procedure call, without the CALL keyword
+--echo #
+BEGIN
+  p1(c => 3, a => 1);
+  p1(1, c => 3);
+  p1(b => 2, a => 1);
+  test.p1(c => 3, a => 1);
+END;
+$$
+--error ER_WRONG_PARAMETERS_TO_PROCEDURE
+BEGIN
+  p1(a => 1, 2);
+END;
+$$
+--error ER_SP_UNDECLARED_VAR
+BEGIN
+  p1(a => 1, x => 2);
+END;
+$$
+
+--echo #
+--echo # Function call in an assignment
+--echo #
+DECLARE
+  r INT;
+BEGIN
+  r:= f1(c => 3, a => 1);
+  SELECT r;
+  r:= test.f1(b => 2, a => 1);
+  SELECT r;
+END;
+$$
+
+--echo #
+--echo # Package routines
+--echo #
+CREATE PACKAGE pkg AS
+  PROCEDURE p1(a INT, b INT DEFAULT a + 1, c INT DEFAULT 30);
+  FUNCTION f1(a INT, b INT DEFAULT a + 1, c INT DEFAULT 30) RETURN INT;
+  PROCEDURE p2;
+END;
+$$
+CREATE PACKAGE BODY pkg AS
+  v INT;
+  PROCEDURE p1(a INT, b INT DEFAULT a + 1, c INT DEFAULT 30) AS
+  BEGIN
+    SELECT a, b, c, v;
+  END;
+  FUNCTION f1(a INT, b INT DEFAULT a + 1, c INT DEFAULT 30) RETURN INT AS
+  BEGIN
+    RETURN a * 10000 + b * 100 + c + v;
+  END;
+  PROCEDURE p2 AS
+  BEGIN
+    p1(c => 3, a => 1);
+    SELECT f1(c => 3, a => 1), pkg.f1(b => 2, a => 1);
+  END;
+BEGIN
+  v:= 0;
+END;
+$$
+delimiter ;$$
+
+CALL pkg.p1(c => 3, a => 1);
+CALL test.pkg.p1(1, c => 3);
+SELECT pkg.f1(c => 3, a => 1);
+SELECT pkg.f1(1, c => 3);
+SELECT test.pkg.f1(b => 2, a => 1);
+CALL pkg.p2();
+--error ER_SP_UNDECLARED_VAR
+SELECT pkg.f1(a => 1, x => 2);
+--error ER_WRONG_PARAMETERS_TO_STORED_FCT
+SELECT test.pkg.f1(a => 1, 2);
+--error ER_SP_WRONG_NO_OF_ARGS
+SELECT pkg.f1(b => 2);
+
+CREATE VIEW v1 AS SELECT pkg.f1(c => 3, a => 1) AS f1,
+                         test.pkg.f1(b => 2, a => 1) AS f2;
+SHOW CREATE VIEW v1;
+SELECT * FROM v1;
+DROP VIEW v1;
+
+DROP PACKAGE pkg;
+
+--echo #
+--echo # Only stored routines and UDFs have named arguments: the names are
+--echo # not silently ignored by constructors, associative arrays and methods
+--echo #
+delimiter $$;
+--error ER_WRONG_PARAMETERS_TO_NATIVE_FCT
+DECLARE
+  TYPE rec_t IS RECORD (a INT, b INT);
+  r rec_t;
+BEGIN
+  r:= rec_t(b => 2, a => 1);
+END;
+$$
+--error ER_WRONG_PARAMETERS_TO_NATIVE_FCT
+DECLARE
+  TYPE arr_t IS TABLE OF INT INDEX BY VARCHAR2(10);
+  arr arr_t;
+BEGIN
+  arr:= arr_t(abc => 1);
+END;
+$$
+--error ER_WRONG_PARAMETERS_TO_NATIVE_FCT
+DECLARE
+  TYPE arr_t IS TABLE OF INT INDEX BY VARCHAR2(10);
+  arr arr_t;
+BEGIN
+  arr(k => 'x'):= 1;
+END;
+$$
+--error ER_WRONG_PARAMETERS_TO_NATIVE_FCT
+DECLARE
+  TYPE arr_t IS TABLE OF INT INDEX BY VARCHAR2(10);
+  arr arr_t;
+BEGIN
+  SELECT arr(k => 'x');
+END;
+$$
+--error ER_WRONG_PARAMETERS_TO_NATIVE_FCT
+DECLARE
+  TYPE arr_t IS TABLE OF INT INDEX BY VARCHAR2(10);
+  arr arr_t;
+BEGIN
+  arr.delete(k => 'x');
+END;
+$$
+--error ER_WRONG_PARAMETERS_TO_NATIVE_FCT
+DECLARE
+  TYPE arr_t IS TABLE OF INT INDEX BY VARCHAR2(10);
+  arr arr_t;
+BEGIN
+  SELECT arr.exists(k => 'x');
+END;
+$$
+--echo # The associative array constructor still takes its keys
+DECLARE
+  TYPE arr_t IS TABLE OF INT INDEX BY VARCHAR2(10);
+  arr arr_t;
+BEGIN
+  arr:= arr_t('abc' => 1, 'def' => 2);
+  SELECT arr.count, arr.first, arr('def');
+  arr:= arr_t(3 AS 'ghi', 4 AS 'jkl');
+  SELECT arr.count, arr.first, arr('jkl');
+END;
+$$
+delimiter ;$$
+
+DROP PROCEDURE p1;
+DROP FUNCTION f1;
+
+--echo # End of 13.3 tests

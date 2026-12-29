@@ -1635,6 +1635,7 @@ bool my_yyoverflow(short **a, YYSTYPE **b, size_t *yystacksize);
         boolean_test
         predicate bit_expr parenthesized_expr
         table_wild simple_expr column_default_non_parenthesized_expr udf_expr
+        sp_cparam
         primary_expr primary_base_expr string_factor_expr mysql_concatenation_expr
         select_sublist_qualified_asterisk
         expr_or_ignore expr_or_ignore_or_default
@@ -1684,7 +1685,7 @@ bool my_yyoverflow(short **a, YYSTYPE **b, size_t *yystacksize);
         expr_list opt_udf_expr_list udf_expr_list when_list when_list_opt_else
         ident_list ident_list_arg opt_expr_list
         opt_udf_expr_list_or_join_operator
-        opt_expr_list_or_join_operator
+        opt_sf_cparams_or_join_operator sf_cparams
         execute_using
         execute_params
         opt_sp_cparam_list
@@ -3514,6 +3515,8 @@ opt_sp_cparam_list:
           thd->where_str= "CALL";
         } opt_sp_cparams ')'
         {
+          if (unlikely(Lex->check_call_args(thd, $3)))
+            MYSQL_YYABORT;
           $$= $3;
         }
         ;
@@ -3537,13 +3540,36 @@ opt_sp_cparams:
         ;
 
 sp_cparams:
-          sp_cparams ',' expr
+          sp_cparams ',' sp_cparam
           {
             ($$= $1)->push_back($3, thd->mem_root);
           }
-        | expr
+        | sp_cparam
           {
             ($$= &Lex->value_list)->push_back($1, thd->mem_root);
+          }
+        ;
+
+/*
+  An argument of a stored routine call: positional, or named as
+  name => expr or expr AS name. The order is checked when the argument
+  list is complete.
+*/
+sp_cparam:
+          expr
+        | ident ARROW_SYM expr
+          {
+            if (unlikely(Lex->add_named_arg(thd, $3, $1)))
+              MYSQL_YYABORT;
+            $3->set_named_argument();
+            $$= $3;
+          }
+        | expr AS ident
+          {
+            if (unlikely(Lex->add_named_arg(thd, $1, $3)))
+              MYSQL_YYABORT;
+            $1->set_named_argument();
+            $$= $1;
           }
         ;
 
@@ -11431,7 +11457,7 @@ function_call_conflict:
         ;
 
 function_call_qualified_filterable:
-          ident_cli '.' ident_cli '(' opt_expr_list_or_join_operator ')'
+          ident_cli '.' ident_cli '(' opt_sf_cparams_or_join_operator ')'
           {
             const Lex_ident_cli pos($1.pos(), $6.pos() - $1.pos() + 1);
             if (unlikely(!($$= Lex->make_item_func_or_method_call(thd, $1,
@@ -11440,7 +11466,7 @@ function_call_qualified_filterable:
               MYSQL_YYABORT;
           }
         | ident_cli '.' ident_cli '.' ident_cli
-            '(' opt_expr_list_or_join_operator ')'
+            '(' opt_sf_cparams_or_join_operator ')'
           {
             if (unlikely(!($$= Lex->make_item_func_call_generic(thd, &$1, &$3,
                                                                 &$5, $7))))
@@ -11500,6 +11526,7 @@ function_call_generic:
             sp_variable *spv= NULL;
             bool allow_field_accessor= false;
             bool native_item= false;
+            bool named_args= false;
 
             if ($<generic_function>3.aggregate)
               Select->in_sum_expr--;
@@ -11561,12 +11588,16 @@ function_call_generic:
             }
             else
             {
+              named_args= true; // A UDF or a stored function
 #ifdef HAVE_DLOPEN
               /* Retrieving the result of find_udf */
               udf_func *udf= $<generic_function>3.udf;
 
               if (udf)
+              {
+                Lex->set_udf_arg_names(thd, $5);
                 item= Create_udf_func::s_singleton.create(thd, udf, $5);
+              }
               else
 #endif
               {
@@ -11575,6 +11606,14 @@ function_call_generic:
                 item= builder->create_func(thd, &ident, $5);
               }
             }
+
+            /*
+              Only UDFs and stored functions have named arguments.
+              Constructors and functors would silently ignore the names.
+            */
+            if (item && !named_args &&
+                unlikely(Lex->reject_named_args($5, ident)))
+              MYSQL_YYABORT;
 
             Item_sum *sum_item= (item &&
                                  item->type() == Item::SUM_FUNC_ITEM) ?
@@ -11747,6 +11786,13 @@ udf_expr:
             */
             if ($4.str)
             {
+              /*
+                For a stored function the name is a parameter name, and
+                the argument gets its own name back,
+                see sp_head::collect_named_args().
+              */
+              if (unlikely(Lex->add_named_arg(thd, $2, $4)))
+                MYSQL_YYABORT;
               $2->base_flags|= item_base_t::IS_EXPLICIT_NAME;
               $2->set_name(thd, $4);
             }
@@ -11760,6 +11806,21 @@ udf_expr:
                      $2->type() != Item::REF_ITEM /* For HAVING */ )
               $2->set_name(thd, $1, (uint) ($3 - $1), thd->charset());
             $$= $2;
+          }
+        /*
+          Named argument: ident => expr. The leading remember_name is a
+          dummy here (its value is unused), but it must be present: both
+          alternatives have to start with the same empty rule, otherwise
+          Bison gets a shift/reduce conflict on every token that can start
+          an ident, as it would have to decide whether to reduce
+          remember_name before seeing if ARROW_SYM follows the ident.
+        */
+        | remember_name ident ARROW_SYM expr
+          {
+            if (unlikely(Lex->add_named_arg(thd, $4, $2)))
+              MYSQL_YYABORT;
+            $4->set_named_argument();
+            $$= $4;
           }
         ;
 
@@ -12402,12 +12463,30 @@ opt_expr_list:
         | expr_list { $$= $1;}
         ;
 
-opt_expr_list_or_join_operator:
-          opt_expr_list
+/*
+  Arguments of a qualified function call: db.func(...), pkg.func(...) or
+  db.pkg.func(...). If it is a stored function, the arguments can be named.
+*/
+opt_sf_cparams_or_join_operator:
+          /* empty */ { $$= NULL; }
+        | sf_cparams  { $$= $1; }
         | '+'
           {
             if (!($$= Item_join_operator_plus::make_as_item_list(thd)))
               MYSQL_YYABORT;
+          }
+        ;
+
+sf_cparams:
+          sp_cparam
+          {
+            if (unlikely(!($$= List<Item>::make(thd->mem_root, $1))))
+              MYSQL_YYABORT;
+          }
+        | sf_cparams ',' sp_cparam
+          {
+            $1->push_back($3, thd->mem_root);
+            $$= $1;
           }
         ;
 
@@ -20709,6 +20788,8 @@ named_expr:
           {
             if ($1.str)
             {
+              if (unlikely(Lex->add_named_arg(thd, $3, $1)))
+                MYSQL_YYABORT;
               $3->base_flags|= item_base_t::IS_EXPLICIT_NAME;
               $3->set_name(thd, $1);
             }

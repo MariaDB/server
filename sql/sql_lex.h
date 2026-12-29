@@ -3414,12 +3414,33 @@ class sp_lex_local;
 class sp_lex_cursor;
 
 /*
+  The name of a routine call argument: name => expr, or expr AS name.
+  It is not kept in Item::name, because a column reference is resolved
+  by its Item::name, see LEX::add_named_arg().
+*/
+struct Named_arg: public Sql_alloc
+{
+  Item *item;
+  Lex_ident_column name;      // The name, as written
+  Lex_ident_column item_name; // Item::name before expr AS name set it
+  Named_arg(Item *item_arg, const LEX_CSTRING &name_arg)
+   :item(item_arg), name(name_arg), item_name(item_arg->name)
+  {}
+};
+
+/*
   Members of LEX that are only used while the statement is being parsed
   (by the grammar and by the LEX::* helpers it calls). They carry no
   information needed after the parse has finished.
 */
 struct LEX_Parser_state
 {
+  /*
+    The names of the routine call arguments, from when an argument is
+    parsed until its call is built, see LEX::add_named_arg().
+  */
+  List<Named_arg> named_args;
+
   /* current with clause in parsing if any, otherwise 0*/
   With_clause *curr_with_clause;
   /*
@@ -4262,6 +4283,29 @@ public:
       assoc_array.delete - an SP variable procedure method call
   */
   bool direct_call(THD *thd, const Qualified_ident *ident, List<Item> *args);
+  /*
+    Check the argument list of a procedure call, with or without CALL:
+    the named arguments come after the positional ones. The names are
+    kept in Sql_cmd_call.
+  */
+  bool check_call_args(THD *thd, List<Item> *args);
+  /*
+    Raise an error if an argument is a named argument, see
+    Item::set_named_argument(). Only stored routines and UDFs have them.
+  */
+  bool reject_named_args(List<Item> *args, const LEX_CSTRING &callee) const;
+  /*
+    Remember the name of a call argument, name => expr or expr AS name.
+    Item::name keeps the name of the expression, e.g. of a column.
+  */
+  bool add_named_arg(THD *thd, Item *item, const LEX_CSTRING &name);
+  /* The name of a call argument, or NULL, see add_named_arg() */
+  const Named_arg *find_named_arg(const Item *item);
+  /*
+    A UDF call: name => expr names the attribute of the argument, like
+    expr AS name does, i.e. in Item::name.
+  */
+  void set_udf_arg_names(THD *thd, List<Item> *args);
 
   bool assoc_assign_start(THD *thd, Qualified_ident *ident);
   const sp_type_def *find_type_def(const Lex_ident_sys_st& name) const;
