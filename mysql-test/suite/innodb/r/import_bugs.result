@@ -102,3 +102,20 @@ ALTER TABLE t1 DISCARD TABLESPACE;
 ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
 DROP TABLE t2, t1;
 # End of 10.6 tests
+#
+# Stop on a buffer pool miss during tablespace import
+#
+CREATE TABLE t1 (a INT PRIMARY KEY, b VARCHAR(1000)) ENGINE=InnoDB;
+INSERT INTO t1 SELECT seq, REPEAT('x', 1000) FROM seq_1_to_500;
+CREATE TABLE t2 LIKE t1;
+INSERT INTO t2 VALUES (0, 'stale');
+ALTER TABLE t2 DISCARD TABLESPACE;
+FLUSH TABLES t1 FOR EXPORT;
+UNLOCK TABLES;
+ALTER TABLE t2 IMPORT TABLESPACE;
+SELECT COUNT(*), MIN(a), MAX(a) FROM t2;
+COUNT(*)	MIN(a)	MAX(a)
+500	1	500
+DROP TABLE t2, t1;
+NOT FOUND /InnoDB: trying to read page \[page id: space=[0-9]+, page number=[0-9]+\] in nonexisting or being-dropped tablespace/ in mysqld.1.err
+# End of 11.4 tests

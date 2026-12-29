@@ -115,3 +115,24 @@ ALTER TABLE t1 DISCARD TABLESPACE;
 DROP TABLE t2, t1;
 
 --echo # End of 10.6 tests
+
+--echo #
+--echo # Stop on a buffer pool miss during tablespace import
+--echo #
+CREATE TABLE t1 (a INT PRIMARY KEY, b VARCHAR(1000)) ENGINE=InnoDB;
+INSERT INTO t1 SELECT seq, REPEAT('x', 1000) FROM seq_1_to_500;
+CREATE TABLE t2 LIKE t1;
+INSERT INTO t2 VALUES (0, 'stale');
+ALTER TABLE t2 DISCARD TABLESPACE;
+FLUSH TABLES t1 FOR EXPORT;
+--copy_file $datadir/test/t1.ibd $datadir/test/t2.ibd
+--copy_file $datadir/test/t1.cfg $datadir/test/t2.cfg
+UNLOCK TABLES;
+ALTER TABLE t2 IMPORT TABLESPACE;
+SELECT COUNT(*), MIN(a), MAX(a) FROM t2;
+DROP TABLE t2, t1;
+let SEARCH_FILE= $MYSQLTEST_VARDIR/log/mysqld.1.err;
+let SEARCH_PATTERN= InnoDB: trying to read page \[page id: space=[0-9]+, page number=[0-9]+\] in nonexisting or being-dropped tablespace;
+--source include/search_pattern_in_file.inc
+
+--echo # End of 11.4 tests
