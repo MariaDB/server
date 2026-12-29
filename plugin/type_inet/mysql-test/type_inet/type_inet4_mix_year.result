@@ -239,7 +239,7 @@ INSERT INTO t3 VALUES
 (2,
 (SELECT source FROM t2 ORDER BY id LIMIT 1),
 (SELECT source FROM t2 ORDER BY id LIMIT 1));
-ERROR 01000: Data truncated for column 'target' at row 2
+ERROR 22000: Data truncated for column 'target' at row 2
 SELECT * FROM v3;
 id	target	source
 1	0000	0.0.0.0

@@ -210,171 +210,171 @@ ERROR 22007: Incorrect decimal value: '+' for column `test`.`t1`.`a` at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a FLOAT);
 INSERT INTO t1 VALUES ('1x');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a DOUBLE);
 INSERT INTO t1 VALUES ('1x');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a TINYINT);
 INSERT INTO t1 VALUES ('1x');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a SMALLINT);
 INSERT INTO t1 VALUES ('1x');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a INT);
 INSERT INTO t1 VALUES ('1x');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a BIGINT);
 INSERT INTO t1 VALUES ('1x');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a DECIMAL);
 INSERT INTO t1 VALUES ('1x');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a FLOAT);
 INSERT INTO t1 VALUES ('1e');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a DOUBLE);
 INSERT INTO t1 VALUES ('1e');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a TINYINT);
 INSERT INTO t1 VALUES ('1e');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a SMALLINT);
 INSERT INTO t1 VALUES ('1e');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a INT);
 INSERT INTO t1 VALUES ('1e');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a BIGINT);
 INSERT INTO t1 VALUES ('1e');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a DECIMAL);
 INSERT INTO t1 VALUES ('1e');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a FLOAT);
 INSERT INTO t1 VALUES ('1e+');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a DOUBLE);
 INSERT INTO t1 VALUES ('1e+');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a TINYINT);
 INSERT INTO t1 VALUES ('1e+');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a SMALLINT);
 INSERT INTO t1 VALUES ('1e+');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a INT);
 INSERT INTO t1 VALUES ('1e+');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a BIGINT);
 INSERT INTO t1 VALUES ('1e+');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a DECIMAL);
 INSERT INTO t1 VALUES ('1e+');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a FLOAT);
 INSERT INTO t1 VALUES ('1E-');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a DOUBLE);
 INSERT INTO t1 VALUES ('1E-');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a TINYINT);
 INSERT INTO t1 VALUES ('1E-');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a SMALLINT);
 INSERT INTO t1 VALUES ('1E-');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a INT);
 INSERT INTO t1 VALUES ('1E-');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a BIGINT);
 INSERT INTO t1 VALUES ('1E-');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a DECIMAL);
 INSERT INTO t1 VALUES ('1E-');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a FLOAT);
 INSERT INTO t1 VALUES ('1Ex');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a DOUBLE);
 INSERT INTO t1 VALUES ('1Ex');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a TINYINT);
 INSERT INTO t1 VALUES ('1Ex');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a SMALLINT);
 INSERT INTO t1 VALUES ('1Ex');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a INT);
 INSERT INTO t1 VALUES ('1Ex');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a BIGINT);
 INSERT INTO t1 VALUES ('1Ex');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a DECIMAL);
 INSERT INTO t1 VALUES ('1Ex');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a FLOAT);
 INSERT INTO t1 VALUES ('1e+x');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a DOUBLE);
 INSERT INTO t1 VALUES ('1e+x');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a TINYINT);
 INSERT INTO t1 VALUES ('1e+x');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a SMALLINT);
 INSERT INTO t1 VALUES ('1e+x');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a INT);
 INSERT INTO t1 VALUES ('1e+x');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a BIGINT);
 INSERT INTO t1 VALUES ('1e+x');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a DECIMAL);
 INSERT INTO t1 VALUES ('1e+x');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 DROP TABLE t1;
 CREATE TABLE t1 (a FLOAT);
 INSERT INTO t1 VALUES ('1e1000');

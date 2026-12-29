@@ -416,7 +416,7 @@ ERROR 22007: Incorrect integer value: '' for column `test`.`t1`.`col1` at row 1
 INSERT INTO t1 (col1) VALUES ('a59b');
 ERROR 22007: Incorrect integer value: 'a59b' for column `test`.`t1`.`col1` at row 1
 INSERT INTO t1 (col1) VALUES ('1a');
-ERROR 01000: Data truncated for column 'col1' at row 1
+ERROR 22000: Data truncated for column 'col1' at row 1
 INSERT IGNORE INTO t1 (col1) VALUES ('2a');
 Warnings:
 Warning	1265	Data truncated for column 'col1' at row 1
@@ -499,7 +499,7 @@ ERROR 22007: Incorrect integer value: '' for column `test`.`t1`.`col1` at row 1
 INSERT INTO t1 (col1) VALUES ('a59b');
 ERROR 22007: Incorrect integer value: 'a59b' for column `test`.`t1`.`col1` at row 1
 INSERT INTO t1 (col1) VALUES ('1a');
-ERROR 01000: Data truncated for column 'col1' at row 1
+ERROR 22000: Data truncated for column 'col1' at row 1
 INSERT IGNORE INTO t1 (col1) VALUES ('2a');
 Warnings:
 Warning	1265	Data truncated for column 'col1' at row 1
@@ -583,7 +583,7 @@ ERROR 22007: Incorrect integer value: '' for column `test`.`t1`.`col1` at row 1
 INSERT INTO t1 (col1) VALUES ('a59b');
 ERROR 22007: Incorrect integer value: 'a59b' for column `test`.`t1`.`col1` at row 1
 INSERT INTO t1 (col1) VALUES ('1a');
-ERROR 01000: Data truncated for column 'col1' at row 1
+ERROR 22000: Data truncated for column 'col1' at row 1
 INSERT IGNORE INTO t1 (col1) VALUES ('2a');
 Warnings:
 Warning	1265	Data truncated for column 'col1' at row 1
@@ -667,7 +667,7 @@ ERROR 22007: Incorrect integer value: '' for column `test`.`t1`.`col1` at row 1
 INSERT INTO t1 (col1) VALUES ('a59b');
 ERROR 22007: Incorrect integer value: 'a59b' for column `test`.`t1`.`col1` at row 1
 INSERT INTO t1 (col1) VALUES ('1a');
-ERROR 01000: Data truncated for column 'col1' at row 1
+ERROR 22000: Data truncated for column 'col1' at row 1
 INSERT IGNORE INTO t1 (col1) VALUES ('2a');
 Warnings:
 Warning	1265	Data truncated for column 'col1' at row 1
@@ -749,7 +749,7 @@ ERROR 22007: Incorrect integer value: '' for column `test`.`t1`.`col1` at row 1
 INSERT INTO t1 (col1) VALUES ('a59b');
 ERROR 22007: Incorrect integer value: 'a59b' for column `test`.`t1`.`col1` at row 1
 INSERT INTO t1 (col1) VALUES ('1a');
-ERROR 01000: Data truncated for column 'col1' at row 1
+ERROR 22000: Data truncated for column 'col1' at row 1
 INSERT IGNORE INTO t1 (col1) VALUES ('2a');
 Warnings:
 Warning	1265	Data truncated for column 'col1' at row 1
@@ -824,7 +824,7 @@ ERROR 22003: Out of range value for column 'col1' at row 1
 INSERT INTO t1 VALUES ('-100E+1');
 ERROR 22003: Out of range value for column 'col1' at row 1
 INSERT INTO t1 VALUES ('-100E');
-ERROR 01000: Data truncated for column 'col1' at row 1
+ERROR 22000: Data truncated for column 'col1' at row 1
 UPDATE t1 SET col1 =col1 * 50000 WHERE col1 =11;
 ERROR 22003: Out of range value for column 'col1' at row 6
 UPDATE t1 SET col1 =col1 / 0 WHERE col1 > 0;
@@ -836,7 +836,7 @@ ERROR 22007: Incorrect decimal value: '' for column `test`.`t1`.`col1` at row 1
 INSERT INTO t1 (col1) VALUES ('a59b');
 ERROR 22007: Incorrect decimal value: 'a59b' for column `test`.`t1`.`col1` at row 1
 INSERT INTO t1 (col1) VALUES ('1a');
-ERROR 01000: Data truncated for column 'col1' at row 1
+ERROR 22000: Data truncated for column 'col1' at row 1
 INSERT IGNORE INTO t1 (col1) VALUES ('2a');
 Warnings:
 Warning	1265	Data truncated for column 'col1' at row 1
@@ -903,7 +903,7 @@ ERROR 22007: Incorrect double value: '' for column `test`.`t1`.`col1` at row 1
 INSERT INTO t1 (col1) VALUES ('a59b');
 ERROR 22007: Incorrect double value: 'a59b' for column `test`.`t1`.`col1` at row 1
 INSERT INTO t1 (col1) VALUES ('1a');
-ERROR 01000: Data truncated for column 'col1' at row 1
+ERROR 22000: Data truncated for column 'col1' at row 1
 INSERT IGNORE INTO t1 (col1) VALUES ('2a');
 Warnings:
 Warning	1265	Data truncated for column 'col1' at row 1
@@ -953,7 +953,7 @@ ERROR 22007: Incorrect double value: '' for column `test`.`t1`.`col1` at row 1
 INSERT INTO t1 (col1) VALUES ('a59b');
 ERROR 22007: Incorrect double value: 'a59b' for column `test`.`t1`.`col1` at row 1
 INSERT INTO t1 (col1) VALUES ('1a');
-ERROR 01000: Data truncated for column 'col1' at row 1
+ERROR 22000: Data truncated for column 'col1' at row 1
 INSERT IGNORE INTO t1 (col1) VALUES ('2a');
 Warnings:
 Warning	1265	Data truncated for column 'col1' at row 1
@@ -1011,13 +1011,13 @@ DROP TABLE t1;
 CREATE TABLE t1 (col1 enum('red','blue','green'));
 INSERT INTO t1 VALUES ('red'),('blue'),('green');
 INSERT INTO t1 (col1) VALUES ('yellow');
-ERROR 01000: Data truncated for column 'col1' at row 1
+ERROR 22000: Data truncated for column 'col1' at row 1
 INSERT INTO t1 (col1) VALUES ('redd');
-ERROR 01000: Data truncated for column 'col1' at row 1
+ERROR 22000: Data truncated for column 'col1' at row 1
 INSERT INTO t1 VALUES ('');
-ERROR 01000: Data truncated for column 'col1' at row 1
+ERROR 22000: Data truncated for column 'col1' at row 1
 UPDATE t1 SET col1 ='yellow' WHERE col1 ='green';
-ERROR 01000: Data truncated for column 'col1' at row 3
+ERROR 22000: Data truncated for column 'col1' at row 3
 INSERT IGNORE INTO t1 VALUES ('yellow');
 Warnings:
 Warning	1265	Data truncated for column 'col1' at row 1
@@ -1532,9 +1532,9 @@ ERROR 22007: Incorrect integer value: '+' for column `test`.`t1`.`a` at row 1
 insert into t1 values ('');
 ERROR 22007: Incorrect integer value: '' for column `test`.`t1`.`a` at row 1
 insert into t1 values ('2000a');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 insert into t1 values ('2E3x');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 drop table t1;
 set sql_mode='traditional';
 create table t1 (f1 set('a','a'));

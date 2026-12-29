@@ -23,10 +23,10 @@ insert into performance_schema.setup_actors
 set user='%', host='%';
 insert into performance_schema.setup_actors
 values ('localhost', 'user1', '%', 'NO%', 'NO');
-ERROR 01000: Data truncated for column 'ENABLED' at row 1
+ERROR 22000: Data truncated for column 'ENABLED' at row 1
 insert into performance_schema.setup_actors
 values ('localhost', 'user1', '%', 'NO', 'KO');
-ERROR 01000: Data truncated for column 'HISTORY' at row 1
+ERROR 22000: Data truncated for column 'HISTORY' at row 1
 select * from performance_schema.setup_actors
 order by USER, HOST;
 HOST	USER	ROLE	ENABLED	HISTORY
@@ -49,22 +49,22 @@ update performance_schema.setup_actors
 set HISTORY='YES';
 update performance_schema.setup_actors
 set ENABLED='';
-ERROR 01000: Data truncated for column 'ENABLED' at row 1
+ERROR 22000: Data truncated for column 'ENABLED' at row 1
 update performance_schema.setup_actors
 set ENABLED='YESS';
-ERROR 01000: Data truncated for column 'ENABLED' at row 1
+ERROR 22000: Data truncated for column 'ENABLED' at row 1
 update performance_schema.setup_actors
 set ENABLED='NO%';
-ERROR 01000: Data truncated for column 'ENABLED' at row 1
+ERROR 22000: Data truncated for column 'ENABLED' at row 1
 update performance_schema.setup_actors
 set ENABLED=NULL;
 ERROR 23000: Column 'ENABLED' cannot be null
 update performance_schema.setup_actors
 set HISTORY='YESS';
-ERROR 01000: Data truncated for column 'HISTORY' at row 1
+ERROR 22000: Data truncated for column 'HISTORY' at row 1
 update performance_schema.setup_actors
 set HISTORY='NO%';
-ERROR 01000: Data truncated for column 'HISTORY' at row 1
+ERROR 22000: Data truncated for column 'HISTORY' at row 1
 update performance_schema.setup_actors
 set HISTORY=NULL;
 ERROR 23000: Column 'HISTORY' cannot be null
