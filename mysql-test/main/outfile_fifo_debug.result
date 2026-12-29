@@ -1,0 +1,59 @@
+#
+# MDEV-32061 INTO OUTFILE should work with named pipes
+#
+connect  con1,localhost,root,,;
+# A FIFO that is replaced by a regular file after it was checked
+# must not be written to
+SET DEBUG_SYNC='select_into_fifo_checked SIGNAL checked WAIT_FOR go';
+SELECT 'new' INTO OUTFILE 'VARDIR/tmp/mdev32061_race';
+connection default;
+SET DEBUG_SYNC='now WAIT_FOR checked';
+SET DEBUG_SYNC='now SIGNAL go';
+connection con1;
+ERROR HY000: File 'VARDIR/tmp/mdev32061_race' already exists
+# The regular file is unchanged
+old contents
+# Start a reader that opens the FIFO, but never reads from it
+# KILL QUERY while a row is written to the full pipe
+SET DEBUG_SYNC='select_into_fifo_full SIGNAL full';
+SELECT REPEAT('x', 4000000) INTO DUMPFILE 'VARDIR/tmp/mdev32061_full.fifo';
+connection default;
+SET DEBUG_SYNC='now WAIT_FOR full';
+KILL QUERY CON1_ID;
+connection con1;
+ERROR 70100: Query execution was interrupted
+# The pipe is still full. A small result is written at the end of the
+# statement: KILL QUERY must not be reported as success there
+SET DEBUG_SYNC='select_into_fifo_full SIGNAL full';
+SELECT 1 INTO OUTFILE 'VARDIR/tmp/mdev32061_full.fifo';
+connection default;
+SET DEBUG_SYNC='now WAIT_FOR full';
+KILL QUERY CON1_ID;
+connection con1;
+ERROR 70100: Query execution was interrupted
+# The same after LIMIT ROWS EXAMINED has stopped the query
+SET DEBUG_SYNC='select_into_fifo_full SIGNAL full';
+SELECT seq FROM seq_1_to_1000 LIMIT ROWS EXAMINED 10 INTO OUTFILE 'VARDIR/tmp/mdev32061_full.fifo';
+connection default;
+SET DEBUG_SYNC='now WAIT_FOR full';
+KILL QUERY CON1_ID;
+connection con1;
+ERROR 70100: Query execution was interrupted
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1931	Query execution was interrupted. The query exceeded LIMIT ROWS EXAMINED 10. The query result may be incomplete
+Error	1317	Query execution was interrupted
+# A statement that has failed does not wait for the reader
+SELECT seq FROM seq_1_to_3 INTO DUMPFILE 'VARDIR/tmp/mdev32061_full.fifo';
+ERROR 42000: Result consisted of more than one row
+# The reader goes away
+SET DEBUG_SYNC='select_into_fifo_full SIGNAL full';
+SELECT 1 INTO OUTFILE 'VARDIR/tmp/mdev32061_full.fifo';
+connection default;
+SET DEBUG_SYNC='now WAIT_FOR full';
+connection con1;
+ERROR HY000: Error writing file 'VARDIR/tmp/mdev32061_full.fifo' (Errcode: EPIPE)
+disconnect con1;
+connection default;
+SET DEBUG_SYNC='RESET';
+# End of 13.3 tests

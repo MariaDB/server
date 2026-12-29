@@ -1,0 +1,14 @@
+#
+# MDEV-32061 INTO OUTFILE should work with named pipes
+#
+# No reader: the statement fails right away instead of waiting
+SELECT 1 INTO OUTFILE 'VARDIR/tmp/mdev32061.fifo';
+ERROR HY000: Can't open file: 'VARDIR/tmp/mdev32061.fifo' (errno: ENXIO)
+# A reader is waiting: the rows go through the pipe
+# (retried until the reader has opened the pipe)
+a	1
+b	2
+# The FIFO is still there and is not reported as an existing file
+# A large result and a slow reader: nothing is lost or repeated
+ok
+# End of 13.3 tests
