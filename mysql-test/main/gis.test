@@ -3755,3 +3755,55 @@ SELECT ST_ISVALID(ST_GEOMFROMTEXT('POLYGON((0 0, 10 0, 10 10, 0 10, 0 0), (15 15
 --echo #
 --echo # End of 11.6 tests
 --echo #
+
+--echo #
+--echo # Start of 13.3 tests
+--echo #
+
+--echo #
+--echo # ST_SRID() returned a signed INT: SRIDs above 2147483647 came back
+--echo # negative in the binary protocol and did not fit CREATE TABLE ... SELECT
+--echo #
+SELECT ST_SRID(ST_GeomFromText('POINT(1 2)', 4294967295)) AS max_srid,
+       SRID(ST_GeomFromText('POINT(0 0)', 3000000000)) AS big_srid,
+       ST_SRID(ST_GeomFromText('POINT(0 0)', 2147483648)) AS int_max_plus_1,
+       ST_SRID(ST_GeomFromText('POINT(0 0)')) AS zero,
+       ST_SRID(NULL) AS null_srid;
+CREATE TABLE t1 AS
+  SELECT ST_SRID(ST_GeomFromText('POINT(1 2)', 4294967295)) AS a,
+         SRID(ST_GeomFromText('POINT(0 0)', 3000000000)) AS b;
+SHOW CREATE TABLE t1;
+SELECT * FROM t1;
+DROP TABLE t1;
+--echo # Several rows: SRIDs on both sides of 2^31, 0 and NULL
+CREATE TABLE t1 (id INT, g GEOMETRY);
+INSERT INTO t1 VALUES (1, ST_GeomFromText('POINT(0 0)', 4294967295)),
+                      (2, ST_GeomFromText('POINT(0 0)', 0)),
+                      (3, NULL),
+                      (4, ST_GeomFromText('POINT(0 0)', 2147483648)),
+                      (5, ST_GeomFromText('POINT(0 0)', 2147483647));
+SELECT id, ST_SRID(g) FROM t1 ORDER BY id;
+--echo # Different SRIDs must not be merged in a temporary table
+SELECT ST_SRID(g) AS s, COUNT(*) FROM t1 GROUP BY s ORDER BY s;
+CREATE VIEW v1 AS SELECT id, ST_SRID(g) AS s FROM t1;
+SELECT * FROM v1 ORDER BY id;
+PREPARE stmt FROM 'SELECT id, ST_SRID(g) FROM t1 WHERE id = ?';
+EXECUTE stmt USING 1;
+EXECUTE stmt USING 3;
+DEALLOCATE PREPARE stmt;
+ALTER TABLE t1 ADD s INT UNSIGNED AS (ST_SRID(g)) STORED;
+SELECT id, s FROM t1 ORDER BY id;
+DROP VIEW v1;
+DROP TABLE t1;
+--echo # The result is unsigned, so subtraction follows the usual
+--echo # BIGINT UNSIGNED rules, as for CRC32()
+--error ER_DATA_OUT_OF_RANGE
+SELECT ST_SRID(ST_GeomFromText('POINT(0 0)')) - 1;
+SET @save_sql_mode= @@sql_mode;
+SET sql_mode= CONCAT(@@sql_mode, ',NO_UNSIGNED_SUBTRACTION');
+SELECT ST_SRID(ST_GeomFromText('POINT(0 0)')) - 1 AS minus_one;
+SET sql_mode= @save_sql_mode;
+
+--echo #
+--echo # End of 13.3 tests
+--echo #

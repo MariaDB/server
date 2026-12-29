@@ -1320,7 +1320,13 @@ public:
     return name;
   }
   bool fix_length_and_dec(THD *thd) override
-  { max_length= 10; set_maybe_null(); return FALSE; }
+  {
+    // An SRID is stored as uint32
+    max_length= 10;
+    unsigned_flag= true;
+    set_maybe_null();
+    return FALSE;
+  }
 
 protected:
   Item *shallow_copy(THD *thd) const override
