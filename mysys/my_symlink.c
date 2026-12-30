@@ -242,7 +242,7 @@ const char *my_open_parent_dir_nosymlinks(const char *pathname, int *pdfd)
       e++;
     *e= 0;
 
-    if (!memcmp(s, ".", 2) || !memcmp(s, "..", 3))
+    if (!strcmp(s, ".") || !strcmp(s, ".."))
     {
       errno= ENOENT;
       goto err;

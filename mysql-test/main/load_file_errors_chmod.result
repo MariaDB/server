@@ -1,0 +1,9 @@
+#
+# MDEV-41000 LOAD_FILE fails to warn/error if insufficient permissions on file
+#
+SELECT LOAD_FILE('MYSQLTEST_VARDIR/tmp/mdev41000.txt') AS f;
+f
+NULL
+Warnings:
+Warning	29	File 'MYSQLTEST_VARDIR/tmp/mdev41000.txt' not found (Errcode: ##)
+# End of 11.4 tests

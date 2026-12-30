@@ -500,8 +500,12 @@ drop view v1;
 PREPARE stmt FROM "SELECT * FROM (SELECT * FROM JSON_TABLE(LOAD_FILE('x'), '$' COLUMNS (a FOR ORDINALITY)) AS t) AS sq";
 EXECUTE stmt;
 a
+Warnings:
+Warning	29	File 'x' not found (Errcode: ##)
 EXECUTE stmt;
 a
+Warnings:
+Warning	29	File 'x' not found (Errcode: ##)
 #
 # MDEV-JSON_TABLE: Server crashes in handler::print_error / hton_name upon ERROR ON EMPTY
 #

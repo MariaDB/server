@@ -25,6 +25,7 @@ eval select * into dumpfile "../../tmp/outfile-test.2" from t1;
 
 --error ER_FILE_EXISTS_ERROR
 eval select * into dumpfile "../../tmp/outfile-test.3" from t1;
+--replace_regex /\(Errcode: .*\)/(Errcode: ##)/
 select load_file('../../tmp/outfile-test.not-exist');
 --remove_file $MYSQLTEST_VARDIR/tmp/outfile-test.1
 --remove_file $MYSQLTEST_VARDIR/tmp/outfile-test.2

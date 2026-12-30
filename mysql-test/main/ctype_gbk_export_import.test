@@ -8,7 +8,7 @@
 
 --disable_query_log
 --exec locale -a > $MYSQLTEST_VARDIR/tmp/locale_a_gbk.output 2>/dev/null || true
-SET @file=REPLACE(LOAD_FILE('../../tmp/locale_a_gbk.output'), '-', '');
+eval SET @file=REPLACE(LOAD_FILE('$MYSQLTEST_VARDIR/tmp/locale_a_gbk.output'), '-', '');
 # Note, file content must be case sensitive. See mysql_locale_posix.test
 --remove_file $MYSQLTEST_VARDIR/tmp/locale_a_gbk.output
 if (`SELECT (IFNULL(@file,'') NOT LIKE '%\nzh_CN.gbk\n%')`)
