@@ -1,0 +1,26 @@
+RESET MASTER;
+SET @fde= LOAD_FILE('COPY');
+# WRITE, UPDATE and DELETE rows events, version 1: types 23-25
+SELECT ORD(SUBSTRING(@fde, 80+23, 1)) AS write_v1,
+ORD(SUBSTRING(@fde, 80+24, 1)) AS update_v1,
+ORD(SUBSTRING(@fde, 80+25, 1)) AS delete_v1;
+write_v1	update_v1	delete_v1
+8	8	8
+# Version 2: types 30-32
+SELECT ORD(SUBSTRING(@fde, 80+30, 1)) AS write_v2,
+ORD(SUBSTRING(@fde, 80+31, 1)) AS update_v2,
+ORD(SUBSTRING(@fde, 80+32, 1)) AS delete_v2;
+write_v2	update_v2	delete_v2
+10	10	10
+# Compressed, version 1: types 166-168
+SELECT ORD(SUBSTRING(@fde, 80+166, 1)) AS write_compressed_v1,
+ORD(SUBSTRING(@fde, 80+167, 1)) AS update_compressed_v1,
+ORD(SUBSTRING(@fde, 80+168, 1)) AS delete_compressed_v1;
+write_compressed_v1	update_compressed_v1	delete_compressed_v1
+8	8	8
+# Compressed, version 2: types 169-171
+SELECT ORD(SUBSTRING(@fde, 80+169, 1)) AS write_compressed_v2,
+ORD(SUBSTRING(@fde, 80+170, 1)) AS update_compressed_v2,
+ORD(SUBSTRING(@fde, 80+171, 1)) AS delete_compressed_v2;
+write_compressed_v2	update_compressed_v2	delete_compressed_v2
+10	10	10

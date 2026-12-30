@@ -2068,7 +2068,7 @@ uint8 Format_description_log_event::byte_data_for_post_header_len[256]= {
   0,                                            // ROWS_QUERY_LOG_EVENT
   ROWS_HEADER_LEN_V2,                           // WRITE_ROWS_EVENT
   ROWS_HEADER_LEN_V2,                           // UPDATE_ROWS_EVENT
-  WRITE_ROWS_EVENT,                             // DELETE_ROWS_EVENT
+  ROWS_HEADER_LEN_V2,                           // DELETE_ROWS_EVENT
   0,                                            // GTID_LOG_EVENT
   0,                                            // ANONYMOUS_GTID_LOG_EVENT
   0,                                            // PREVIOUS_GTIDS_LOG_EVENT

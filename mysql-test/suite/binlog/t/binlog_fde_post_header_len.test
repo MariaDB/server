@@ -1,0 +1,42 @@
+#
+# MDEV-43697 The format description event of each binary log gives 30, not 10,
+# as the post-header length of DELETE_ROWS_EVENT
+#
+--source include/have_log_bin.inc
+
+# Start a new binlog, so that LOAD_FILE() below reads a small file
+RESET MASTER;
+--let $datadir= `SELECT @@datadir`
+--let $binlog= query_get_value(SHOW MASTER STATUS, File, 1)
+--let $copy= $MYSQLTEST_VARDIR/tmp/mdev43697.bin
+--copy_file $datadir$binlog $copy
+--chmod 0644 $copy
+
+# The format description event is the first event of the file. Its array of
+# post-header lengths, one byte per event type starting from type 1, follows
+# the magic number (4 bytes), the common header (19), binlog_version (2),
+# server_version (50), created (4) and common_header_len (1).
+# So the byte for event type N is at position 80+N, counting from 1.
+--replace_result $copy COPY
+eval SET @fde= LOAD_FILE('$copy');
+--remove_file $copy
+
+--echo # WRITE, UPDATE and DELETE rows events, version 1: types 23-25
+SELECT ORD(SUBSTRING(@fde, 80+23, 1)) AS write_v1,
+       ORD(SUBSTRING(@fde, 80+24, 1)) AS update_v1,
+       ORD(SUBSTRING(@fde, 80+25, 1)) AS delete_v1;
+
+--echo # Version 2: types 30-32
+SELECT ORD(SUBSTRING(@fde, 80+30, 1)) AS write_v2,
+       ORD(SUBSTRING(@fde, 80+31, 1)) AS update_v2,
+       ORD(SUBSTRING(@fde, 80+32, 1)) AS delete_v2;
+
+--echo # Compressed, version 1: types 166-168
+SELECT ORD(SUBSTRING(@fde, 80+166, 1)) AS write_compressed_v1,
+       ORD(SUBSTRING(@fde, 80+167, 1)) AS update_compressed_v1,
+       ORD(SUBSTRING(@fde, 80+168, 1)) AS delete_compressed_v1;
+
+--echo # Compressed, version 2: types 169-171
+SELECT ORD(SUBSTRING(@fde, 80+169, 1)) AS write_compressed_v2,
+       ORD(SUBSTRING(@fde, 80+170, 1)) AS update_compressed_v2,
+       ORD(SUBSTRING(@fde, 80+171, 1)) AS delete_compressed_v2;
