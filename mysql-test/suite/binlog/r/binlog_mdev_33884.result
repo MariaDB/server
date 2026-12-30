@@ -1,0 +1,51 @@
+#
+# MDEV-33884 mysqlbinlog --print-table-metadata is missing LF after
+#            INVALID_TYPE
+#
+SET @save_format= @@GLOBAL.mysql56_temporal_format;
+SET GLOBAL mysql56_temporal_format= OFF;
+RESET MASTER;
+CREATE TABLE t1(c_datetime DATETIME, c_int INT, c_time TIME NOT NULL,
+c_timestamp TIMESTAMP NOT NULL DEFAULT '2001-01-01 10:10:10',
+c_varchar VARCHAR(10),
+c_datetime_f DATETIME(3) NOT NULL, c_time_f TIME(2),
+c_timestamp_f TIMESTAMP(6) NOT NULL DEFAULT '2001-01-01 10:10:10',
+c_last DATETIME NOT NULL) CHARSET=latin1;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `c_datetime` datetime /* mariadb-5.3 */ DEFAULT NULL,
+  `c_int` int(11) DEFAULT NULL,
+  `c_time` time /* mariadb-5.3 */ NOT NULL,
+  `c_timestamp` timestamp /* mariadb-5.3 */ NOT NULL DEFAULT '2001-01-01 10:10:10',
+  `c_varchar` varchar(10) DEFAULT NULL,
+  `c_datetime_f` datetime(3) /* mariadb-5.3 */ NOT NULL,
+  `c_time_f` time(2) /* mariadb-5.3 */ DEFAULT NULL,
+  `c_timestamp_f` timestamp(6) /* mariadb-5.3 */ NOT NULL DEFAULT '2001-01-01 10:10:10.000000',
+  `c_last` datetime /* mariadb-5.3 */ NOT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+INSERT INTO t1 (c_time, c_datetime_f, c_last)
+VALUES ('10:10:10', '2001-01-01 10:10:10.123', '2001-01-01 10:10:10');
+# Columns(DATETIME,
+#         INT,
+#         TIME NOT NULL,
+#         TIMESTAMP NOT NULL,
+#         VARBINARY(10),
+#         DATETIME NOT NULL,
+#         TIME,
+#         TIMESTAMP NOT NULL,
+#         DATETIME NOT NULL)
+DROP TABLE t1;
+#
+# A type that is still unknown to mysqlbinlog: the column separator and
+# NOT NULL must be printed after INVALID_TYPE too.
+#
+CREATE TABLE t1(c_compressed VARCHAR(10) COMPRESSED NOT NULL,
+c_int INT NOT NULL) CHARSET=latin1;
+RESET MASTER;
+INSERT INTO t1 VALUES ('a', 1);
+# Columns(INVALID_TYPE(141) NOT NULL,
+#         INT NOT NULL)
+DROP TABLE t1;
+RESET MASTER;
+SET GLOBAL mysql56_temporal_format= @save_format;
