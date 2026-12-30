@@ -1915,6 +1915,32 @@ bool Log_event::print_timestamp(IO_CACHE* file, time_t* ts)
 
 
 /**
+  Switch the client to utf8mb4 if a non-ASCII name is to be printed
+
+  Names in events are always in utf8, while the client reads its input in the
+  character set of the last printed query. In a multi-byte character set the
+  last byte of the name and the closing quote can be one character.
+  The next query event prints its own character set again.
+
+  @param[out] file              IO_CACHE where the name will be printed.
+  @param[in,out] print_event_info  the character set state is reset here.
+  @param[in] name               the name.
+  @param[in] len                length of the name.
+*/
+static bool print_charset_for_name(IO_CACHE *file,
+                                   PRINT_EVENT_INFO *print_event_info,
+                                   const char *name, size_t len)
+{
+  if (my_string_repertoire(&my_charset_utf8mb4_bin, name, len) ==
+      MY_REPERTOIRE_ASCII)
+    return 0;
+  print_event_info->charset_inited= 0;
+  return my_b_printf(file, "/*!\\C utf8mb4 */%s\n",
+                     print_event_info->delimiter);
+}
+
+
+/**
   Query_log_event::print().
 
   @todo
@@ -1950,7 +1976,8 @@ bool Query_log_event::print_query_header(IO_CACHE* file,
     if (different_db)
       memcpy(print_event_info->db, db, db_len + 1);
     if (db[0] && different_db) 
-      if (my_b_printf(file, "use %`s%s\n", db, print_event_info->delimiter))
+      if (print_charset_for_name(file, print_event_info, db, db_len) ||
+          my_b_printf(file, "use %`s%s\n", db, print_event_info->delimiter))
         goto err;
   }
 
@@ -2578,7 +2605,8 @@ bool User_var_log_event::print(FILE* file, PRINT_EVENT_INFO* print_event_info)
       goto err;
   }
 
-  if (my_b_write_string(&cache, "SET @") ||
+  if (print_charset_for_name(&cache, print_event_info, name, name_len) ||
+      my_b_write_string(&cache, "SET @") ||
       my_b_write_backtick_quote(&cache, name, name_len))
     goto err;
 
