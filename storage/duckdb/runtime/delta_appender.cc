@@ -104,6 +104,30 @@ static T get_duckdb_decimal(const my_decimal &from, int fixed_decimal)
   return res;
 }
 
+/*
+  A constraint violation, such as a FOREIGN KEY violation, is the user's error
+  and is reported to the client only. The Appender rethrows DuckDB errors as
+  the base duckdb::Exception, so the class cannot be matched in a catch; the
+  type is read from the error data. Returns the message to report.
+*/
+static std::string appender_error_message(const std::exception &ex,
+                                          const char *what_failed)
+{
+  /* Reporting must not replace the original error with another one. */
+  try
+  {
+    duckdb::ErrorData err(ex);
+    if (err.Type() != duckdb::ExceptionType::CONSTRAINT)
+      sql_print_error("DuckDB: %s: %s", what_failed, err.Message().c_str());
+    return err.Message();
+  }
+  catch (...)
+  {
+    sql_print_error("DuckDB: %s: %s", what_failed, ex.what());
+    return ex.what();
+  }
+}
+
 int DeltaAppender::append_row_insert(TABLE *table, ulonglong trx_no,
                                      const MY_BITMAP *blob_type_map)
 {
@@ -132,8 +156,9 @@ int DeltaAppender::append_row_insert(TABLE *table, ulonglong trx_no,
   }
   catch (std::exception &ex)
   {
-    sql_print_error("DuckDB: Appender error: %s", ex.what());
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR, ex.what(), "DuckDB Appender");
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR,
+             appender_error_message(ex, "Appender error").c_str(),
+             "DuckDB Appender");
     return HA_DUCKDB_APPEND_ERROR;
   }
 
@@ -206,8 +231,9 @@ int DeltaAppender::append_row_delete(TABLE *table, ulonglong trx_no,
   }
   catch (std::exception &ex)
   {
-    sql_print_error("DuckDB: Appender error: %s", ex.what());
-    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR, ex.what(), "DuckDB Appender");
+    my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR,
+             appender_error_message(ex, "Appender error").c_str(),
+             "DuckDB Appender");
     return HA_DUCKDB_APPEND_ERROR;
   }
 
@@ -517,6 +543,7 @@ void DeltaAppender::generateQuery(std::stringstream &ss, bool delete_flag)
 
 bool DeltaAppender::flush(bool idempotent_flag)
 {
+  m_last_error.clear();
   m_appender->Flush();
 
   if (m_use_tmp_table)
@@ -528,7 +555,10 @@ bool DeltaAppender::flush(bool idempotent_flag)
       generateQuery(ss, true);
       auto ret= myduck::duckdb_query(*m_con, ss.str());
       if (ret->HasError())
+      {
+        m_last_error= ret->GetError();
         return true;
+      }
     }
 
     if (m_has_insert)
@@ -536,14 +566,20 @@ bool DeltaAppender::flush(bool idempotent_flag)
       generateQuery(ss, false);
       auto ret= myduck::duckdb_query(*m_con, ss.str());
       if (ret->HasError())
+      {
+        m_last_error= ret->GetError();
         return true;
+      }
     }
 
     ss.str("");
     ss << "DROP TABLE main." << quote_duckdb_identifier(m_tmp_table_name);
     auto ret= myduck::duckdb_query(*m_con, ss.str());
     if (ret->HasError())
+    {
+      m_last_error= ret->GetError();
       return true;
+    }
   }
 
   return false;
@@ -593,15 +629,15 @@ bool DeltaAppenders::flush_all(bool idempotent_flag, std::string &error_msg)
       if (pair.second->flush(idempotent_flag))
       {
         error_msg= "DeltaAppender flush failed";
+        if (!pair.second->last_error().empty())
+          error_msg+= ": " + pair.second->last_error();
         return true;
       }
     }
   }
   catch (std::exception &ex)
   {
-    error_msg= ex.what();
-    sql_print_error("DuckDB: DeltaAppender flush error: %s",
-                    error_msg.c_str());
+    error_msg= appender_error_message(ex, "DeltaAppender flush error");
     return true;
   }
   m_append_infos.clear();

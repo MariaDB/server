@@ -1,0 +1,291 @@
+#
+# MDEV-40752 DuckDB: FOREIGN KEY is silently accepted but not enforced
+#
+# Creating a child adds the missing PRIMARY KEY to its parents in DuckDB
+CREATE TABLE students (id INT PRIMARY KEY, name VARCHAR(32)) ENGINE=DuckDB;
+CREATE TABLE subjects (id INT PRIMARY KEY, name VARCHAR(32)) ENGINE=DuckDB;
+CREATE TABLE exams (
+exam_id INT PRIMARY KEY,
+subject_id INT,
+student_id INT,
+grade INT,
+FOREIGN KEY (subject_id) REFERENCES subjects(id),
+CONSTRAINT fk_student FOREIGN KEY (student_id) REFERENCES students(id)
+) ENGINE=DuckDB;
+Warnings:
+Warning	1105	DuckDB: added PRIMARY KEY (id) to 'duckdb_foreign_key_test.subjects' in DuckDB, as required by the FOREIGN KEY on 'exams'
+Warning	1105	DuckDB: added PRIMARY KEY (id) to 'duckdb_foreign_key_test.students' in DuckDB, as required by the FOREIGN KEY on 'exams'
+Note	1105	DuckDB: the FOREIGN KEYs of 'exams' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+SHOW CREATE TABLE exams;
+Table	Create Table
+exams	CREATE TABLE `exams` (
+  `exam_id` int(11) NOT NULL,
+  `subject_id` int(11) DEFAULT NULL,
+  `student_id` int(11) DEFAULT NULL,
+  `grade` int(11) DEFAULT NULL,
+  PRIMARY KEY (`exam_id`),
+  KEY `subject_id` (`subject_id`),
+  KEY `fk_student` (`student_id`)
+) ENGINE=DUCKDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+INSERT INTO students VALUES (1, 'Student 1');
+INSERT INTO subjects VALUES (1, 'CS 101');
+INSERT INTO exams VALUES (1, 1, 1, 10);
+# Child row without a parent is rejected
+INSERT INTO exams VALUES (2, 1, 2, 10);
+ERROR HY000: Got error 168 'Constraint Error: Violates foreign key constraint' from DuckDB
+SELECT * FROM exams;
+exam_id	subject_id	student_id	grade
+1	1	1	10
+# Parent row referenced by a child cannot be deleted
+DELETE FROM students WHERE id = 1;
+ERROR HY000: Got error 168 'Constraint Error: Violates foreign key constraint' from DuckDB
+# Parent and column names are matched case-insensitively
+CREATE TABLE exams_case (id INT PRIMARY KEY, s INT,
+FOREIGN KEY (s) REFERENCES STUDENTS(ID)) ENGINE=DuckDB;
+Warnings:
+Note	1105	DuckDB: the FOREIGN KEYs of 'exams_case' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+DROP TABLE exams_case;
+# An FK violation inside a transaction makes COMMIT fail, the rows of the
+# transaction are not lost silently
+BEGIN;
+INSERT INTO students VALUES (2, 'Student 2');
+INSERT INTO exams VALUES (3, 1, 3, 10);
+ERROR HY000: Got error 168 'Constraint Error: Violates foreign key constraint' from DuckDB
+COMMIT;
+ERROR HY000: Got error 168 'Current transaction is aborted' from DuckDB
+SELECT * FROM students;
+id	name
+1	Student 1
+# A failed DuckDB statement alone does not stop InnoDB from committing
+CREATE TABLE inno_log (id INT PRIMARY KEY) ENGINE=InnoDB;
+BEGIN;
+INSERT INTO inno_log VALUES (1);
+INSERT INTO exams VALUES (3, 1, 3, 10);
+ERROR HY000: Got error 168 'Constraint Error: Violates foreign key constraint' from DuckDB
+COMMIT;
+SELECT * FROM inno_log;
+id
+1
+# With changes in DuckDB too, the COMMIT fails in prepare, before InnoDB
+# commits
+BEGIN;
+INSERT INTO inno_log VALUES (2);
+INSERT INTO students VALUES (2, 'Student 2');
+INSERT INTO exams VALUES (3, 1, 3, 10);
+ERROR HY000: Got error 168 'Constraint Error: Violates foreign key constraint' from DuckDB
+COMMIT;
+ERROR HY000: Got error 168 'Current transaction is aborted' from DuckDB
+SELECT * FROM inno_log;
+id
+1
+DROP TABLE inno_log;
+# The same under LOCK TABLES, where the server calls start_stmt()
+SET autocommit=0;
+LOCK TABLES students WRITE, exams WRITE;
+INSERT INTO students VALUES (2, 'Student 2');
+INSERT INTO exams VALUES (3, 1, 3, 10);
+ERROR HY000: Got error 168 'Constraint Error: Violates foreign key constraint' from DuckDB
+COMMIT;
+ERROR HY000: Got error 168 'Current transaction is aborted' from DuckDB
+UNLOCK TABLES;
+SET autocommit=1;
+SELECT * FROM students;
+id	name
+1	Student 1
+# Unsupported referential actions are rejected
+CREATE TABLE bad (id INT PRIMARY KEY, s INT,
+FOREIGN KEY (s) REFERENCES students(id) ON DELETE CASCADE) ENGINE=DuckDB;
+ERROR 0A000: DuckDB: FOREIGN KEY on 'bad' referencing 'students': ON DELETE CASCADE is not supported, only RESTRICT / NO ACTION and the default MATCH are
+# The other unsupported actions and MATCH options are rejected too
+CREATE TABLE bad (id INT PRIMARY KEY, s INT,
+FOREIGN KEY (s) REFERENCES students(id) ON UPDATE SET NULL) ENGINE=DuckDB;
+ERROR 0A000: DuckDB: FOREIGN KEY on 'bad' referencing 'students': ON UPDATE SET NULL is not supported, only RESTRICT / NO ACTION and the default MATCH are
+CREATE TABLE bad (id INT PRIMARY KEY, s INT,
+FOREIGN KEY (s) REFERENCES students(id) ON DELETE SET DEFAULT) ENGINE=DuckDB;
+ERROR 0A000: DuckDB: FOREIGN KEY on 'bad' referencing 'students': ON DELETE SET DEFAULT is not supported, only RESTRICT / NO ACTION and the default MATCH are
+CREATE TABLE bad (id INT PRIMARY KEY, s INT,
+FOREIGN KEY (s) REFERENCES students(id) MATCH FULL) ENGINE=DuckDB;
+ERROR 0A000: DuckDB: FOREIGN KEY on 'bad' referencing 'students': MATCH FULL is not supported, only RESTRICT / NO ACTION and the default MATCH are
+CREATE TABLE bad (id INT PRIMARY KEY, s INT,
+FOREIGN KEY (s) REFERENCES students(id) MATCH PARTIAL) ENGINE=DuckDB;
+ERROR 0A000: DuckDB: FOREIGN KEY on 'bad' referencing 'students': MATCH PARTIAL is not supported, only RESTRICT / NO ACTION and the default MATCH are
+# Two FKs cannot ask for different keys on the same parent
+CREATE TABLE keyless (id INT PRIMARY KEY, name VARCHAR(8)) ENGINE=DuckDB;
+CREATE TABLE bad (id INT PRIMARY KEY, a INT, b VARCHAR(8),
+FOREIGN KEY (a) REFERENCES keyless(id),
+FOREIGN KEY (b) REFERENCES keyless(name)) ENGINE=DuckDB;
+ERROR 0A000: DuckDB: FOREIGN KEY on 'bad' references (name) of 'duckdb_foreign_key_test.keyless', but another FOREIGN KEY of this statement needs a different PRIMARY KEY there
+DROP TABLE keyless;
+# A self-referencing FOREIGN KEY is rejected
+CREATE TABLE t_self (id INT PRIMARY KEY, p INT,
+FOREIGN KEY (p) REFERENCES t_self(id)) ENGINE=DuckDB;
+ERROR 0A000: DuckDB: self-referencing FOREIGN KEY on 't_self' is not supported
+# Adding a FOREIGN KEY by ALTER is not supported, whatever the algorithm
+CREATE TABLE c_child (id INT PRIMARY KEY, parent_id INT) ENGINE=DuckDB;
+ALTER TABLE c_child ADD CONSTRAINT fk_name FOREIGN KEY (id)
+REFERENCES students(id);
+ERROR 0A000: ALTER TABLE ADD FOREIGN KEY operation not supported
+ALTER TABLE c_child ADD CONSTRAINT fk_name FOREIGN KEY (id)
+REFERENCES students(id), ALGORITHM=COPY;
+ERROR 0A000: ALTER TABLE ADD FOREIGN KEY operation not supported
+# A table rebuild would drop the existing FOREIGN KEY, so it is rejected
+ALTER TABLE exams FORCE, ALGORITHM=COPY;
+ERROR 0A000: DuckDB: ALTER TABLE of 'exams' that takes part in a FOREIGN KEY needs a table rebuild, which would drop the constraint or fail on the dependency
+# The referenced parent cannot be rebuilt either
+ALTER TABLE students MODIFY name VARCHAR(64), ALGORITHM=COPY;
+ERROR 0A000: DuckDB: ALTER TABLE of 'students' that takes part in a FOREIGN KEY needs a table rebuild, which would drop the constraint or fail on the dependency
+# A table with a FOREIGN KEY cannot move to another engine
+ALTER TABLE exams ENGINE=InnoDB;
+ERROR 0A000: DuckDB: cannot change the engine of 'exams': it is the child or the referenced parent of a FOREIGN KEY
+# A FOREIGN KEY child cannot be renamed: the parent would keep the old name
+RENAME TABLE exams TO e2;
+ERROR 0A000: DuckDB: cannot rename 'exams': it is the child of a FOREIGN KEY
+ALTER TABLE exams RENAME TO e2;
+ERROR 0A000: DuckDB: cannot rename 'exams': it is the child of a FOREIGN KEY
+# A parent listed before its child in one DROP TABLE refuses the whole statement
+DROP TABLE students, exams;
+ERROR 0A000: DuckDB: cannot drop 'students': it is referenced by a FOREIGN KEY of a table not dropped before it
+SELECT count(*) > 0 AS exams_kept FROM exams;
+exams_kept
+1
+# A rename combined with an in-place change is refused before any change
+ALTER TABLE exams ADD COLUMN note INT, RENAME TO e2;
+ERROR 0A000: DuckDB: cannot rename 'exams': it takes part in a FOREIGN KEY
+# DuckDB still has the four columns: a row read back has four values
+INSERT INTO exams VALUES (9, 1, 1, 5);
+SELECT * FROM exams WHERE exam_id=9;
+exam_id	subject_id	student_id	grade
+9	1	1	5
+DELETE FROM exams WHERE exam_id=9;
+# A refused ALTER ... RENAME TO leaves nothing behind that skips a later rename
+CREATE TABLE rn_child (id INT PRIMARY KEY, s INT,
+FOREIGN KEY (s) REFERENCES students(id)) ENGINE=DuckDB;
+ALTER TABLE rn_child RENAME TO rn_x;
+ERROR 0A000: DuckDB: cannot rename 'rn_child': it is the child of a FOREIGN KEY
+CREATE TABLE rn_x (id INT PRIMARY KEY) ENGINE=DuckDB;
+DROP TABLE rn_child;
+RENAME TABLE rn_x TO rn_child;
+SELECT count(*) AS rn_rows FROM rn_child;
+rn_rows
+0
+DROP TABLE rn_child;
+# A referenced parent cannot be renamed
+RENAME TABLE students TO s2;
+ERROR 0A000: DuckDB: cannot rename 'students': it is referenced by a FOREIGN KEY
+SELECT count(*) > 0 AS students_kept FROM students;
+students_kept
+1
+# In a multi-pair RENAME the tables renamed before the refusal are undone
+CREATE TABLE rn_a (id INT PRIMARY KEY) ENGINE=DuckDB;
+# With autocommit=0 no statement rollback hides a skipped undo in DuckDB
+SET autocommit=0;
+RENAME TABLE rn_a TO rn_b, students TO s2;
+ERROR 0A000: DuckDB: cannot rename 'students': it is referenced by a FOREIGN KEY
+SELECT count(*) AS rn_a_rows FROM rn_a;
+rn_a_rows
+0
+COMMIT;
+SET autocommit=1;
+DROP TABLE rn_a;
+# A rename-only ALTER of a parent is refused too
+ALTER TABLE students RENAME TO s2;
+ERROR 0A000: DuckDB: cannot rename 'students': it is referenced by a FOREIGN KEY
+# An in-place change combined with a rename of a parent is refused up front
+ALTER TABLE students ADD COLUMN n INT, RENAME TO s2;
+ERROR 0A000: DuckDB: cannot rename 'students': it takes part in a FOREIGN KEY
+# Under LOCK TABLES the tables of a multi-table DROP are still all refused
+CREATE TABLE lt_x (id INT PRIMARY KEY) ENGINE=DuckDB;
+LOCK TABLES lt_x WRITE, students WRITE, exams WRITE;
+DROP TABLE lt_x, students, exams;
+ERROR 0A000: DuckDB: cannot drop 'students': it is referenced by a FOREIGN KEY of a table not dropped before it
+UNLOCK TABLES;
+SELECT count(*) AS lt_x_rows FROM lt_x;
+lt_x_rows
+0
+DROP TABLE lt_x;
+# A TEMPORARY table of the same name is dropped first and hides nothing
+CREATE TABLE tmp_keep (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TEMPORARY TABLE exams (id INT PRIMARY KEY) ENGINE=InnoDB;
+DROP TABLE exams, tmp_keep, students;
+ERROR 0A000: DuckDB: cannot drop 'students': it is referenced by a FOREIGN KEY of a table not dropped before it
+SELECT count(*) AS tmp_keep_kept FROM tmp_keep;
+tmp_keep_kept
+0
+DROP TABLE tmp_keep;
+# The parent must be in the same database
+CREATE TABLE c3 (id INT PRIMARY KEY, p INT,
+FOREIGN KEY (p) REFERENCES other_db.students(id)) ENGINE=DuckDB;
+ERROR 0A000: DuckDB: FOREIGN KEY on 'c3' references 'other_db.students', which is in another database; DuckDB does not support foreign keys across schemas
+# The parent must be a DuckDB table
+CREATE TABLE inno (id INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE c2 (id INT PRIMARY KEY, p INT,
+FOREIGN KEY (p) REFERENCES inno(id)) ENGINE=DuckDB;
+ERROR 0A000: DuckDB: FOREIGN KEY on 'c2' references 'duckdb_foreign_key_test.inno', which does not exist or is not a DuckDB table
+# DROP DATABASE works whatever the order of a parent and its child
+CREATE DATABASE duckdb_foreign_key_test2;
+CREATE TABLE duckdb_foreign_key_test2.p (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE duckdb_foreign_key_test2.c (id INT PRIMARY KEY, p INT,
+FOREIGN KEY (p) REFERENCES p(id)) ENGINE=DuckDB;
+Warnings:
+Warning	1105	DuckDB: added PRIMARY KEY (id) to 'duckdb_foreign_key_test2.p' in DuckDB, as required by the FOREIGN KEY on 'c'
+Note	1105	DuckDB: the FOREIGN KEYs of 'c' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+DROP DATABASE duckdb_foreign_key_test2;
+# The same with the names swapped, so that either order is dropped first
+CREATE DATABASE duckdb_foreign_key_test3;
+CREATE TABLE duckdb_foreign_key_test3.c (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE duckdb_foreign_key_test3.p (id INT PRIMARY KEY, c INT,
+FOREIGN KEY (c) REFERENCES c(id)) ENGINE=DuckDB;
+Warnings:
+Warning	1105	DuckDB: added PRIMARY KEY (id) to 'duckdb_foreign_key_test3.c' in DuckDB, as required by the FOREIGN KEY on 'p'
+Note	1105	DuckDB: the FOREIGN KEYs of 'p' are enforced by DuckDB, but SHOW CREATE TABLE, information_schema and mysqldump do not show them
+DROP DATABASE duckdb_foreign_key_test3;
+# A chain of three tables, and the AUTO_INCREMENT sequence of its first
+# table, are dropped whatever the order in which the tables are visited
+CREATE DATABASE duckdb_foreign_key_test4;
+USE duckdb_foreign_key_test4;
+CREATE TABLE a (id INT PRIMARY KEY AUTO_INCREMENT, v INT) ENGINE=DuckDB;
+CREATE TABLE b (id INT PRIMARY KEY, a INT,
+FOREIGN KEY (a) REFERENCES a(id)) ENGINE=DuckDB;
+CREATE TABLE c (id INT PRIMARY KEY, b INT,
+FOREIGN KEY (b) REFERENCES b(id)) ENGINE=DuckDB;
+INSERT INTO a (v) VALUES (10), (20);
+USE duckdb_foreign_key_test;
+DROP DATABASE duckdb_foreign_key_test4;
+CREATE DATABASE duckdb_foreign_key_test4;
+USE duckdb_foreign_key_test4;
+CREATE TABLE a (id INT PRIMARY KEY AUTO_INCREMENT, v INT) ENGINE=DuckDB;
+SELECT count(*) AS leftover_rows FROM a;
+leftover_rows
+0
+INSERT INTO a (v) VALUES (30);
+SELECT id FROM a;
+id
+1
+USE duckdb_foreign_key_test;
+DROP DATABASE duckdb_foreign_key_test4;
+# DROP DATABASE leaves a schema alone that still has an object of
+# DuckDB: dropping it would abort the transaction and undo the drops
+CREATE DATABASE duckdb_foreign_key_test5;
+CREATE TABLE duckdb_foreign_key_test5.t (id INT PRIMARY KEY) ENGINE=DuckDB;
+SELECT run_in_duckdb('CREATE TABLE duckdb_foreign_key_test5.extra (i INT)');
+SELECT run_in_duckdb('CREATE MACRO duckdb_foreign_key_test5.m(x) AS x+1');
+DROP DATABASE duckdb_foreign_key_test5;
+Warnings:
+Warning	1105	DuckDB: schema 'duckdb_foreign_key_test5' is not dropped, it still has: extra, m
+SELECT run_in_duckdb('DROP SCHEMA duckdb_foreign_key_test5 CASCADE');
+# A same-named table of another database does not count as dropped earlier
+CREATE DATABASE foreign_key_d2;
+CREATE TABLE foreign_key_d2.exams (id INT PRIMARY KEY) ENGINE=DuckDB;
+DROP TABLE foreign_key_d2.exams, students, exams;
+ERROR 0A000: DuckDB: cannot drop 'students': it is referenced by a FOREIGN KEY of a table not dropped before it
+# Qualified: after DDL in another database DuckDB keeps that schema as its current one
+SELECT count(*) > 0 AS exams_kept FROM duckdb_foreign_key_test.exams;
+exams_kept
+1
+SELECT count(*) AS d2_rows FROM foreign_key_d2.exams;
+d2_rows
+0
+DROP DATABASE foreign_key_d2;
+DROP TABLE inno, c_child, exams, students, subjects;
+DROP DATABASE duckdb_foreign_key_test;
+# End of 13.3 tests

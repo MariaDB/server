@@ -1,0 +1,296 @@
+--source ../include/have_duckdb.inc
+
+--echo #
+--echo # MDEV-40752 DuckDB: FOREIGN KEY is silently accepted but not enforced
+--echo #
+
+--disable_query_log
+CREATE DATABASE IF NOT EXISTS duckdb_foreign_key_test;
+USE duckdb_foreign_key_test;
+--enable_query_log
+
+--echo # Creating a child adds the missing PRIMARY KEY to its parents in DuckDB
+CREATE TABLE students (id INT PRIMARY KEY, name VARCHAR(32)) ENGINE=DuckDB;
+CREATE TABLE subjects (id INT PRIMARY KEY, name VARCHAR(32)) ENGINE=DuckDB;
+CREATE TABLE exams (
+  exam_id INT PRIMARY KEY,
+  subject_id INT,
+  student_id INT,
+  grade INT,
+  FOREIGN KEY (subject_id) REFERENCES subjects(id),
+  CONSTRAINT fk_student FOREIGN KEY (student_id) REFERENCES students(id)
+) ENGINE=DuckDB;
+SHOW CREATE TABLE exams;
+
+INSERT INTO students VALUES (1, 'Student 1');
+INSERT INTO subjects VALUES (1, 'CS 101');
+INSERT INTO exams VALUES (1, 1, 1, 10);
+
+--echo # Child row without a parent is rejected
+--replace_regex /Violates foreign key constraint .*' from DuckDB/Violates foreign key constraint' from DuckDB/
+--error ER_GET_ERRMSG
+INSERT INTO exams VALUES (2, 1, 2, 10);
+SELECT * FROM exams;
+
+--echo # Parent row referenced by a child cannot be deleted
+--replace_regex /Violates foreign key constraint .*' from DuckDB/Violates foreign key constraint' from DuckDB/
+--error ER_GET_ERRMSG
+DELETE FROM students WHERE id = 1;
+
+--echo # Parent and column names are matched case-insensitively
+CREATE TABLE exams_case (id INT PRIMARY KEY, s INT,
+  FOREIGN KEY (s) REFERENCES STUDENTS(ID)) ENGINE=DuckDB;
+DROP TABLE exams_case;
+
+--echo # An FK violation inside a transaction makes COMMIT fail, the rows of the
+--echo # transaction are not lost silently
+BEGIN;
+INSERT INTO students VALUES (2, 'Student 2');
+--replace_regex /Violates foreign key constraint .*' from DuckDB/Violates foreign key constraint' from DuckDB/
+--error ER_GET_ERRMSG
+INSERT INTO exams VALUES (3, 1, 3, 10);
+--replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
+--error ER_GET_ERRMSG
+COMMIT;
+SELECT * FROM students;
+
+--echo # A failed DuckDB statement alone does not stop InnoDB from committing
+CREATE TABLE inno_log (id INT PRIMARY KEY) ENGINE=InnoDB;
+BEGIN;
+INSERT INTO inno_log VALUES (1);
+--replace_regex /Violates foreign key constraint .*' from DuckDB/Violates foreign key constraint' from DuckDB/
+--error ER_GET_ERRMSG
+INSERT INTO exams VALUES (3, 1, 3, 10);
+COMMIT;
+SELECT * FROM inno_log;
+
+--echo # With changes in DuckDB too, the COMMIT fails in prepare, before InnoDB
+--echo # commits
+BEGIN;
+INSERT INTO inno_log VALUES (2);
+INSERT INTO students VALUES (2, 'Student 2');
+--replace_regex /Violates foreign key constraint .*' from DuckDB/Violates foreign key constraint' from DuckDB/
+--error ER_GET_ERRMSG
+INSERT INTO exams VALUES (3, 1, 3, 10);
+--replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
+--error ER_GET_ERRMSG
+COMMIT;
+SELECT * FROM inno_log;
+DROP TABLE inno_log;
+
+--echo # The same under LOCK TABLES, where the server calls start_stmt()
+SET autocommit=0;
+LOCK TABLES students WRITE, exams WRITE;
+INSERT INTO students VALUES (2, 'Student 2');
+--replace_regex /Violates foreign key constraint .*' from DuckDB/Violates foreign key constraint' from DuckDB/
+--error ER_GET_ERRMSG
+INSERT INTO exams VALUES (3, 1, 3, 10);
+--replace_regex /'.*(Current transaction is aborted).*' from DuckDB/'\1' from DuckDB/
+--error ER_GET_ERRMSG
+COMMIT;
+UNLOCK TABLES;
+SET autocommit=1;
+SELECT * FROM students;
+
+--echo # Unsupported referential actions are rejected
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+CREATE TABLE bad (id INT PRIMARY KEY, s INT,
+  FOREIGN KEY (s) REFERENCES students(id) ON DELETE CASCADE) ENGINE=DuckDB;
+
+--echo # The other unsupported actions and MATCH options are rejected too
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+CREATE TABLE bad (id INT PRIMARY KEY, s INT,
+  FOREIGN KEY (s) REFERENCES students(id) ON UPDATE SET NULL) ENGINE=DuckDB;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+CREATE TABLE bad (id INT PRIMARY KEY, s INT,
+  FOREIGN KEY (s) REFERENCES students(id) ON DELETE SET DEFAULT) ENGINE=DuckDB;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+CREATE TABLE bad (id INT PRIMARY KEY, s INT,
+  FOREIGN KEY (s) REFERENCES students(id) MATCH FULL) ENGINE=DuckDB;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+CREATE TABLE bad (id INT PRIMARY KEY, s INT,
+  FOREIGN KEY (s) REFERENCES students(id) MATCH PARTIAL) ENGINE=DuckDB;
+
+--echo # Two FKs cannot ask for different keys on the same parent
+CREATE TABLE keyless (id INT PRIMARY KEY, name VARCHAR(8)) ENGINE=DuckDB;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+CREATE TABLE bad (id INT PRIMARY KEY, a INT, b VARCHAR(8),
+  FOREIGN KEY (a) REFERENCES keyless(id),
+  FOREIGN KEY (b) REFERENCES keyless(name)) ENGINE=DuckDB;
+DROP TABLE keyless;
+
+--echo # A self-referencing FOREIGN KEY is rejected
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+CREATE TABLE t_self (id INT PRIMARY KEY, p INT,
+  FOREIGN KEY (p) REFERENCES t_self(id)) ENGINE=DuckDB;
+
+--echo # Adding a FOREIGN KEY by ALTER is not supported, whatever the algorithm
+CREATE TABLE c_child (id INT PRIMARY KEY, parent_id INT) ENGINE=DuckDB;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE c_child ADD CONSTRAINT fk_name FOREIGN KEY (id)
+REFERENCES students(id);
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE c_child ADD CONSTRAINT fk_name FOREIGN KEY (id)
+REFERENCES students(id), ALGORITHM=COPY;
+
+--echo # A table rebuild would drop the existing FOREIGN KEY, so it is rejected
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE exams FORCE, ALGORITHM=COPY;
+--echo # The referenced parent cannot be rebuilt either
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE students MODIFY name VARCHAR(64), ALGORITHM=COPY;
+
+--echo # A table with a FOREIGN KEY cannot move to another engine
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE exams ENGINE=InnoDB;
+
+--echo # A FOREIGN KEY child cannot be renamed: the parent would keep the old name
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+RENAME TABLE exams TO e2;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE exams RENAME TO e2;
+
+--echo # A parent listed before its child in one DROP TABLE refuses the whole statement
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+DROP TABLE students, exams;
+SELECT count(*) > 0 AS exams_kept FROM exams;
+
+--echo # A rename combined with an in-place change is refused before any change
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE exams ADD COLUMN note INT, RENAME TO e2;
+--echo # DuckDB still has the four columns: a row read back has four values
+INSERT INTO exams VALUES (9, 1, 1, 5);
+SELECT * FROM exams WHERE exam_id=9;
+DELETE FROM exams WHERE exam_id=9;
+
+--echo # A refused ALTER ... RENAME TO leaves nothing behind that skips a later rename
+--disable_warnings
+CREATE TABLE rn_child (id INT PRIMARY KEY, s INT,
+  FOREIGN KEY (s) REFERENCES students(id)) ENGINE=DuckDB;
+--enable_warnings
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE rn_child RENAME TO rn_x;
+CREATE TABLE rn_x (id INT PRIMARY KEY) ENGINE=DuckDB;
+DROP TABLE rn_child;
+RENAME TABLE rn_x TO rn_child;
+SELECT count(*) AS rn_rows FROM rn_child;
+DROP TABLE rn_child;
+
+--echo # A referenced parent cannot be renamed
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+RENAME TABLE students TO s2;
+SELECT count(*) > 0 AS students_kept FROM students;
+
+--echo # In a multi-pair RENAME the tables renamed before the refusal are undone
+CREATE TABLE rn_a (id INT PRIMARY KEY) ENGINE=DuckDB;
+--echo # With autocommit=0 no statement rollback hides a skipped undo in DuckDB
+SET autocommit=0;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+RENAME TABLE rn_a TO rn_b, students TO s2;
+SELECT count(*) AS rn_a_rows FROM rn_a;
+COMMIT;
+SET autocommit=1;
+DROP TABLE rn_a;
+
+--echo # A rename-only ALTER of a parent is refused too
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE students RENAME TO s2;
+--echo # An in-place change combined with a rename of a parent is refused up front
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+ALTER TABLE students ADD COLUMN n INT, RENAME TO s2;
+
+--echo # Under LOCK TABLES the tables of a multi-table DROP are still all refused
+CREATE TABLE lt_x (id INT PRIMARY KEY) ENGINE=DuckDB;
+LOCK TABLES lt_x WRITE, students WRITE, exams WRITE;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+DROP TABLE lt_x, students, exams;
+UNLOCK TABLES;
+SELECT count(*) AS lt_x_rows FROM lt_x;
+DROP TABLE lt_x;
+
+--echo # A TEMPORARY table of the same name is dropped first and hides nothing
+CREATE TABLE tmp_keep (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TEMPORARY TABLE exams (id INT PRIMARY KEY) ENGINE=InnoDB;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+DROP TABLE exams, tmp_keep, students;
+SELECT count(*) AS tmp_keep_kept FROM tmp_keep;
+DROP TABLE tmp_keep;
+
+--echo # The parent must be in the same database
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+CREATE TABLE c3 (id INT PRIMARY KEY, p INT,
+  FOREIGN KEY (p) REFERENCES other_db.students(id)) ENGINE=DuckDB;
+
+--echo # The parent must be a DuckDB table
+CREATE TABLE inno (id INT PRIMARY KEY) ENGINE=InnoDB;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+CREATE TABLE c2 (id INT PRIMARY KEY, p INT,
+  FOREIGN KEY (p) REFERENCES inno(id)) ENGINE=DuckDB;
+
+--echo # DROP DATABASE works whatever the order of a parent and its child
+CREATE DATABASE duckdb_foreign_key_test2;
+CREATE TABLE duckdb_foreign_key_test2.p (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE duckdb_foreign_key_test2.c (id INT PRIMARY KEY, p INT,
+  FOREIGN KEY (p) REFERENCES p(id)) ENGINE=DuckDB;
+DROP DATABASE duckdb_foreign_key_test2;
+
+--echo # The same with the names swapped, so that either order is dropped first
+CREATE DATABASE duckdb_foreign_key_test3;
+CREATE TABLE duckdb_foreign_key_test3.c (id INT PRIMARY KEY) ENGINE=DuckDB;
+CREATE TABLE duckdb_foreign_key_test3.p (id INT PRIMARY KEY, c INT,
+  FOREIGN KEY (c) REFERENCES c(id)) ENGINE=DuckDB;
+DROP DATABASE duckdb_foreign_key_test3;
+
+--echo # A chain of three tables, and the AUTO_INCREMENT sequence of its first
+--echo # table, are dropped whatever the order in which the tables are visited
+CREATE DATABASE duckdb_foreign_key_test4;
+USE duckdb_foreign_key_test4;
+--disable_warnings
+CREATE TABLE a (id INT PRIMARY KEY AUTO_INCREMENT, v INT) ENGINE=DuckDB;
+CREATE TABLE b (id INT PRIMARY KEY, a INT,
+  FOREIGN KEY (a) REFERENCES a(id)) ENGINE=DuckDB;
+CREATE TABLE c (id INT PRIMARY KEY, b INT,
+  FOREIGN KEY (b) REFERENCES b(id)) ENGINE=DuckDB;
+--enable_warnings
+INSERT INTO a (v) VALUES (10), (20);
+USE duckdb_foreign_key_test;
+DROP DATABASE duckdb_foreign_key_test4;
+CREATE DATABASE duckdb_foreign_key_test4;
+USE duckdb_foreign_key_test4;
+CREATE TABLE a (id INT PRIMARY KEY AUTO_INCREMENT, v INT) ENGINE=DuckDB;
+SELECT count(*) AS leftover_rows FROM a;
+INSERT INTO a (v) VALUES (30);
+SELECT id FROM a;
+USE duckdb_foreign_key_test;
+DROP DATABASE duckdb_foreign_key_test4;
+
+--echo # DROP DATABASE leaves a schema alone that still has an object of
+--echo # DuckDB: dropping it would abort the transaction and undo the drops
+--disable_query_log
+call mtr.add_suppression("DuckDB: schema 'duckdb_foreign_key_test5' is not dropped");
+--enable_query_log
+CREATE DATABASE duckdb_foreign_key_test5;
+CREATE TABLE duckdb_foreign_key_test5.t (id INT PRIMARY KEY) ENGINE=DuckDB;
+--disable_result_log
+SELECT run_in_duckdb('CREATE TABLE duckdb_foreign_key_test5.extra (i INT)');
+SELECT run_in_duckdb('CREATE MACRO duckdb_foreign_key_test5.m(x) AS x+1');
+--enable_result_log
+DROP DATABASE duckdb_foreign_key_test5;
+--disable_result_log
+SELECT run_in_duckdb('DROP SCHEMA duckdb_foreign_key_test5 CASCADE');
+--enable_result_log
+
+--echo # A same-named table of another database does not count as dropped earlier
+CREATE DATABASE foreign_key_d2;
+CREATE TABLE foreign_key_d2.exams (id INT PRIMARY KEY) ENGINE=DuckDB;
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+DROP TABLE foreign_key_d2.exams, students, exams;
+--echo # Qualified: after DDL in another database DuckDB keeps that schema as its current one
+SELECT count(*) > 0 AS exams_kept FROM duckdb_foreign_key_test.exams;
+SELECT count(*) AS d2_rows FROM foreign_key_d2.exams;
+DROP DATABASE foreign_key_d2;
+
+DROP TABLE inno, c_child, exams, students, subjects;
+DROP DATABASE duckdb_foreign_key_test;
+
+--echo # End of 13.3 tests

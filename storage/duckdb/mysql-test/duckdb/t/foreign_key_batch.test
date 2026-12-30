@@ -1,0 +1,57 @@
+--source ../include/have_duckdb.inc
+
+--echo #
+--echo # MDEV-40752 FOREIGN KEY tables are not batched with duckdb_dml_in_batch=ON
+--echo #
+
+--disable_query_log
+SET @saved_duckdb_dml_in_batch = @@GLOBAL.duckdb_dml_in_batch;
+SET GLOBAL duckdb_dml_in_batch = ON;
+CREATE DATABASE IF NOT EXISTS duckdb_foreign_key_batch;
+USE duckdb_foreign_key_batch;
+--disable_warnings
+CREATE TABLE students (id INT PRIMARY KEY, name VARCHAR(32)) ENGINE=DuckDB;
+CREATE TABLE exams (id INT PRIMARY KEY, student_id INT,
+  FOREIGN KEY (student_id) REFERENCES students(id)) ENGINE=DuckDB;
+--enable_warnings
+--enable_query_log
+
+--echo # A parent and its child in one transaction: buffered rows are flushed
+--echo # in table-name order, so exams would reach DuckDB before students
+BEGIN;
+INSERT INTO students VALUES (1, 'Student 1');
+INSERT INTO exams VALUES (1, 1);
+COMMIT;
+SELECT * FROM exams;
+
+--echo # An orphan row is rejected by its statement
+BEGIN;
+--replace_regex /Violates foreign key constraint .*' from DuckDB/Violates foreign key constraint' from DuckDB/
+--error ER_GET_ERRMSG
+INSERT INTO exams VALUES (2, 2);
+ROLLBACK;
+SELECT count(*) AS exams_rows FROM exams;
+
+--echo # A child is deleted before its parent, each in its own transaction
+DELETE FROM exams WHERE id = 1;
+DELETE FROM students WHERE id = 1;
+SELECT count(*) AS students_rows FROM students;
+
+--echo # The variable is switched OFF while a batching transaction is open
+--disable_query_log
+CREATE TABLE plain (id INT PRIMARY KEY) ENGINE=DuckDB;
+--enable_query_log
+BEGIN;
+INSERT INTO plain VALUES (1);
+SET GLOBAL duckdb_dml_in_batch = OFF;
+INSERT INTO students VALUES (2, 'Student 2');
+INSERT INTO exams VALUES (2, 2);
+COMMIT;
+SELECT * FROM exams;
+
+--disable_query_log
+DROP TABLE plain;
+DROP TABLE exams, students;
+DROP DATABASE duckdb_foreign_key_batch;
+SET GLOBAL duckdb_dml_in_batch = @saved_duckdb_dml_in_batch;
+--enable_query_log

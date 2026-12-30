@@ -154,6 +154,8 @@ public:
   int info(uint) override;
   int extra(enum ha_extra_function operation) override;
   int external_lock(THD *thd, int lock_type) override;
+  /** Under LOCK TABLES the server calls this instead of external_lock(). */
+  int start_stmt(THD *thd, thr_lock_type lock_type) override;
   int delete_all_rows(void) override;
   const COND *cond_push(const COND *cond) override;
   int direct_delete_rows_init() override;
@@ -173,6 +175,13 @@ public:
   uint lock_count(void) const override;
   THR_LOCK_DATA **store_lock(THD *thd, THR_LOCK_DATA **to,
                              enum thr_lock_type lock_type) override;
+
+  /**
+    Refuse to move a table that takes part in a FOREIGN KEY to another
+    engine: the other engine would create it without the constraint.
+    Reports its own error when it refuses, or when the DuckDB lookup fails.
+  */
+  bool can_switch_engines() override;
 
   enum_alter_inplace_result
   check_if_supported_inplace_alter(TABLE *altered_table,
