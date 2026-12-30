@@ -3189,5 +3189,18 @@ set global max_connections=300;
 set global max_connections=@save_max_connections;
 
 --echo #
+--echo # MDEV-24717 Respect --ignore-table for the general and slow query logs
+--echo #
+--let SEARCH_FILE=$MYSQLTEST_VARDIR/tmp/mdev24717.sql
+--let SEARCH_PATTERN=CREATE TABLE IF NOT EXISTS `(?:general_log|slow_log)`
+--let SEARCH_OUTPUT=matches
+--exec $MYSQL_DUMP --no-data --ignore-table=mysql.general_log --ignore-table-data=mysql.slow_log mysql > $SEARCH_FILE
+--source include/search_pattern_in_file.inc
+--exec $MYSQL_DUMP --no-data --ignore-table=mysql.slow_log --ignore-table-data=mysql.general_log mysql > $SEARCH_FILE
+--source include/search_pattern_in_file.inc
+--let SEARCH_OUTPUT=
+--remove_file $SEARCH_FILE
+
+--echo #
 --echo # End of 11.4 tests
 --echo #
