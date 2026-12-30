@@ -3480,7 +3480,7 @@ bool MYSQL_QUERY_LOG::write(THD *thd, time_t current_time,
   mysql_mutex_lock(&LOCK_log);
   if (is_open())
   {						// Safety against reopen
-    char buff[80], *end;
+    char buff[128], *end, *buff_end= buff + sizeof(buff);
     char query_time_buff[22+7], lock_time_buff[22+7];
     size_t buff_len;
     ulonglong log_slow_verbosity= thd->variables.log_slow_verbosity;
@@ -3626,20 +3626,18 @@ bool MYSQL_QUERY_LOG::write(THD *thd, time_t current_time,
     }
     if (thd->stmt_depends_on_first_successful_insert_id_in_prev_stmt)
     {
-      end=strmov(end, ",last_insert_id=");
-      end=longlong10_to_str((longlong)
-                            thd->first_successful_insert_id_in_prev_stmt_for_binlog,
-                            end, -10);
+      end+= my_snprintf(end, buff_end - end, ",last_insert_id=%lld",
+                        (longlong) thd->
+                        first_successful_insert_id_in_prev_stmt_for_binlog);
     }
     // Save value if we do an insert.
     if (thd->auto_inc_intervals_in_cur_stmt_for_binlog.nb_elements() > 0)
     {
       if (!(specialflag & SPECIAL_SHORT_LOG_FORMAT))
       {
-        end=strmov(end,",insert_id=");
-        end=longlong10_to_str((longlong)
-                              thd->auto_inc_intervals_in_cur_stmt_for_binlog.minimum(),
-                              end, -10);
+        end+= my_snprintf(end, buff_end - end, ",insert_id=%lld", (longlong)
+                          thd->auto_inc_intervals_in_cur_stmt_for_binlog.
+                          minimum());
       }
     }
     /*
@@ -3647,15 +3645,14 @@ bool MYSQL_QUERY_LOG::write(THD *thd, time_t current_time,
       checked the query start time or not. now we always write current
       timestamp to the slow log
     */
-    end= strmov(end, ",timestamp=");
-    end= int10_to_str((long) current_time, end, 10);
+    end+= my_snprintf(end, buff_end - end, ",timestamp=%lu",
+                      (ulong) current_time);
 
     if (end != buff)
     {
-      *end++=';';
-      *end='\n';
       if (my_b_write(&log_file, (uchar*) "SET ", 4) ||
-          my_b_write(&log_file, (uchar*) buff + 1, (uint) (end-buff)))
+          my_b_write(&log_file, (uchar*) buff + 1, end - buff - 1) ||
+          my_b_write(&log_file, (uchar*) ";\n", 2))
         goto err;
     }
     if (is_command)
