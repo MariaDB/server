@@ -736,4 +736,33 @@ xa rollback '1111111111111111111111111111111111111111111111111111111111111111', 
 -- ________
 
 set session session_track_transaction_info = default;
+#
+# MDEV-44035 XA COMMIT returns OK but commits nothing after
+# COM_RESET_CONNECTION or COM_CHANGE_USER; the server can also crash
+#
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+connect  con1,localhost,root;
+XA START 'x';
+INSERT INTO t1 VALUES (1);
+XA END 'x';
+XA PREPARE 'x';
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+COMMIT;
+connection default;
+XA COMMIT 'x';
+SELECT * FROM t1;
+a
+1
+connection con1;
+XA START 'x';
+INSERT INTO t1 VALUES (2);
+XA END 'x';
+XA PREPARE 'x';
+connection default;
+XA ROLLBACK 'x';
+SELECT * FROM t1;
+a
+1
+disconnect con1;
+DROP TABLE t1;
 # End of 10.11 tests

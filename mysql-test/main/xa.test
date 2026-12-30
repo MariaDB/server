@@ -851,4 +851,38 @@ eval xa rollback '$(repeat(1,64))', '$(repeat(2,64))', 1234567890;
 --disable_session_track_info
 set session session_track_transaction_info = default;
 
+--echo #
+--echo # MDEV-44035 XA COMMIT returns OK but commits nothing after
+--echo # COM_RESET_CONNECTION or COM_CHANGE_USER; the server can also crash
+--echo #
+
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+
+--connect (con1,localhost,root)
+XA START 'x';
+INSERT INTO t1 VALUES (1);
+XA END 'x';
+XA PREPARE 'x';
+--reset_connection
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+COMMIT;
+
+--connection default
+XA COMMIT 'x';
+SELECT * FROM t1;
+
+--connection con1
+XA START 'x';
+INSERT INTO t1 VALUES (2);
+XA END 'x';
+XA PREPARE 'x';
+--change_user root,,test
+
+--connection default
+XA ROLLBACK 'x';
+SELECT * FROM t1;
+
+--disconnect con1
+DROP TABLE t1;
+
 --echo # End of 10.11 tests
