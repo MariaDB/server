@@ -5895,7 +5895,7 @@ Table_map_log_event::Table_map_log_event(THD *thd, TABLE *tbl, ulonglong tid,
   }
 
   /*
-    Calculate a bitmap for the results of maybe_null() for all columns.
+    Record column nullability independently of any outer join.
     The bitmap is used to determine when there is a column from the master
     that is not on the slave and is null and thus not in the row data during
     replication.
@@ -5927,7 +5927,7 @@ Table_map_log_event::Table_map_log_event(THD *thd, TABLE *tbl, ulonglong tid,
 
   bzero(m_null_bits, num_null_bytes);
   for (unsigned int i= 0 ; i < m_table->s->fields ; ++i)
-    if (m_table->field[i]->maybe_null())
+    if (m_table->field[i]->real_maybe_null())
       m_null_bits[(i / 8)]+= 1 << (i % 8);
 
   init_metadata_fields();
