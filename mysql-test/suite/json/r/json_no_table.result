@@ -2878,7 +2878,7 @@ json_compact('{"abc": "foo"}')
 {"abc":"foo"}
 select json_unquote(json_compact('{"abc": "foo"}'));
 json_unquote(json_compact('{"abc": "foo"}'))
-{"abc": "foo"}
+{"abc":"foo"}
 select json_extract(json_compact('{"abc": "foo"}'), '$.abc');
 json_extract(json_compact('{"abc": "foo"}'), '$.abc')
 "foo"
@@ -2890,7 +2890,7 @@ json_unquote('["a", "b", "c"]')
 ["a", "b", "c"]
 select json_unquote(json_compact('["a", "b", "c"]'));
 json_unquote(json_compact('["a", "b", "c"]'))
-["a", "b", "c"]
+["a","b","c"]
 select charset(json_unquote('"abc"'));
 charset(json_unquote('"abc"'))
 utf8mb4
@@ -2921,7 +2921,9 @@ Warnings:
 Warning	4038	Syntax error in JSON text in argument 1 to function 'json_compact' at position 5
 select json_unquote(json_compact(cast('2015-01-15 23:24:25' as datetime)));
 json_unquote(json_compact(cast('2015-01-15 23:24:25' as datetime)))
-2015-01-15 23:24:25
+NULL
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'json_compact' at position 5
 select json_compact(st_geomfromtext('point(1 1)'));
 json_compact(st_geomfromtext('point(1 1)'))
 NULL
@@ -2929,7 +2931,9 @@ Warnings:
 Warning	4036	Character disallowed in JSON in argument 1 to function 'json_compact' at position 1
 select json_unquote(json_compact(st_geomfromtext('point(1 1)')));
 json_unquote(json_compact(st_geomfromtext('point(1 1)')))
-             ð?      ð?
+NULL
+Warnings:
+Warning	4036	Character disallowed in JSON in argument 1 to function 'json_compact' at position 1
 SELECT JSON_UNQUOTE( '"abc"' );
 JSON_UNQUOTE( '"abc"' )
 abc
