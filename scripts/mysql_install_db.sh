@@ -150,8 +150,10 @@ parse_arguments()
     shift
   fi
 
-  for arg
+  while test $# -gt 0
   do
+    arg="$1"
+    shift
     case "$arg" in
       --force) force=1 ;;
       --basedir=*) basedir=`parse_arg "$arg"` ;;
@@ -166,6 +168,14 @@ parse_arguments()
         # as 'user' (crucial e.g. if log-bin=/some_other_path/
         # where a chown of datadir won't help)
       --user=*) user=`parse_arg "$arg"` ;;
+      --group)
+        case "$1" in
+          ""|-*)
+            echo "Option --group requires an argument." >&2
+            exit 1 ;;
+        esac
+        group="$1"
+        shift ;;
       --group=*) group=`parse_arg "$arg"` ;;
       --skip-name-resolve) ip_only=1 ;;
       --verbose) verbose=1 ; silent_startup="" ;;
