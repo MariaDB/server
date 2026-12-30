@@ -10,6 +10,8 @@ sub PUSHED
   open($copyfh, '>', "$::opt_vardir/log/stdout.log")
     or die "open(>$::opt_vardir/log/stdout.log): $!"
       unless $copyfh;
+  # Workers share the log, but each process has its own output buffer.
+  $copyfh->autoflush(1);
   bless { }, shift;
 }
 
