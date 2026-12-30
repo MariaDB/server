@@ -1,0 +1,264 @@
+--source include/have_innodb.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/count_sessions.inc
+
+--echo #
+--echo # MDEV-35154 dict_sys_t::load_table() is holding exclusive dict_sys.latch for unnecessarily long time
+--echo #
+
+call mtr.add_suppression("InnoDB: Load table `test`.`t1` failed, the table has missing foreign key indexes");
+call mtr.add_suppression("InnoDB: DROP DATABASE: cannot DROP TABLE `db1`\\.`t1` due to");
+call mtr.add_suppression("InnoDB: DROP DATABASE db1: Generic error");
+
+# A table definition is loaded without holding dict_sys.latch during
+# the I/O. Other openers of the same table wait for the load, while
+# other tables can be opened concurrently.
+
+# Background threads must not load the evicted tables. Purge could load
+# a table by the name of an older dropped table, so let it finish, and
+# then block it with the read view of purge_control. STATS_PERSISTENT=0
+# keeps the statistics thread away.
+SET GLOBAL innodb_max_purge_lag_wait=0;
+connect purge_control,localhost,root,,;
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+connection default;
+
+CREATE TABLE t1(a INT PRIMARY KEY) STATS_PERSISTENT=0 ENGINE=InnoDB;
+CREATE TABLE t2(a INT PRIMARY KEY) STATS_PERSISTENT=0 ENGINE=InnoDB;
+INSERT INTO t1 VALUES(1);
+INSERT INTO t2 VALUES(2);
+
+# XA COMMIT evicts the modified tables if no handles are open, which
+# FLUSH TABLES ensures. A session with a prepared XA transaction
+# refuses other statements, so FLUSH TABLES runs in con1.
+SET @save_evict= @@GLOBAL.innodb_evict_tables_on_commit_debug;
+SET GLOBAL innodb_evict_tables_on_commit_debug=ON;
+XA START 'x';
+INSERT INTO t1 VALUES(2);
+INSERT INTO t2 VALUES(3);
+XA END 'x';
+XA PREPARE 'x';
+
+connect con1,localhost,root,,;
+FLUSH TABLES;
+
+connection default;
+XA COMMIT 'x';
+SET GLOBAL innodb_evict_tables_on_commit_debug=@save_evict;
+
+connection con1;
+SET DEBUG_SYNC = 'dict_load_table_one_no_latch SIGNAL loading WAIT_FOR go TIMEOUT 30';
+send SELECT * FROM t1;
+
+connection default;
+SET DEBUG_SYNC = 'now WAIT_FOR loading TIMEOUT 30';
+
+# con1 is loading t1 without holding dict_sys.latch, so t2 can be
+# loaded meanwhile.
+SELECT * FROM t2;
+
+connect con2,localhost,root,,;
+send SELECT * FROM t1;
+
+connection default;
+# con2 waits for the load of t1 by con1.
+let $wait_condition=
+  SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE state = 'Opening tables' AND info = 'SELECT * FROM t1';
+--source include/wait_condition.inc
+
+SET DEBUG_SYNC = 'now SIGNAL go';
+
+connection con1;
+reap;
+connection con2;
+reap;
+connection default;
+SET DEBUG_SYNC = RESET;
+DROP TABLE t1, t2;
+
+#
+# A table must not become visible while a table related to it by a
+# FOREIGN KEY is still being loaded, or the constraint would be missing.
+#
+CREATE TABLE parent(a INT PRIMARY KEY) STATS_PERSISTENT=0 ENGINE=InnoDB;
+CREATE TABLE child(a INT PRIMARY KEY,
+                   FOREIGN KEY(a) REFERENCES parent(a))
+STATS_PERSISTENT=0 ENGINE=InnoDB;
+INSERT INTO parent VALUES(1);
+INSERT INTO child VALUES(1);
+
+SET GLOBAL innodb_evict_tables_on_commit_debug=ON;
+XA START 'y';
+INSERT INTO parent VALUES(2);
+INSERT INTO child VALUES(2);
+XA END 'y';
+XA PREPARE 'y';
+
+connection con1;
+FLUSH TABLES;
+
+connection default;
+XA COMMIT 'y';
+SET GLOBAL innodb_evict_tables_on_commit_debug=@save_evict;
+
+connection con1;
+SET DEBUG_SYNC = 'dict_load_table_one_no_latch SIGNAL child_loading WAIT_FOR child_go TIMEOUT 30';
+send SELECT * FROM child;
+
+connection con2;
+SET DEBUG_SYNC = 'now WAIT_FOR child_loading TIMEOUT 30';
+# The load of parent waits for the load of child, so that the
+# constraint can be linked.
+send SELECT * FROM parent;
+
+connection default;
+let $wait_condition=
+  SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE state = 'Opening tables' AND info = 'SELECT * FROM parent';
+--source include/wait_condition.inc
+
+SET DEBUG_SYNC = 'now SIGNAL child_go';
+
+connection con1;
+reap;
+connection con2;
+reap;
+
+connection default;
+--error ER_ROW_IS_REFERENCED_2
+DELETE FROM parent WHERE a=1;
+
+disconnect con1;
+disconnect con2;
+SET DEBUG_SYNC = RESET;
+DROP TABLE child, parent;
+
+#
+# A failed load must not deadlock with a thread that waits for it.
+#
+# t1 has no index for the FOREIGN KEY of t2, so loading t1 for the
+# FOREIGN KEY check of INSERT INTO t2 fails.
+SET foreign_key_checks=0;
+CREATE TABLE t2 (b INT, KEY(b), FOREIGN KEY (b) REFERENCES t1(a))
+STATS_PERSISTENT=0 ENGINE=InnoDB;
+CREATE TABLE t1 (a INT) STATS_PERSISTENT=0 ENGINE=InnoDB;
+SET foreign_key_checks=1;
+
+SET GLOBAL innodb_evict_tables_on_commit_debug=ON;
+XA START 'z';
+INSERT INTO t1 VALUES (1);
+XA END 'z';
+XA PREPARE 'z';
+connect con1,localhost,root,,;
+FLUSH TABLES;
+connection default;
+XA COMMIT 'z';
+SET GLOBAL innodb_evict_tables_on_commit_debug=@save_evict;
+
+connection con1;
+SET DEBUG_SYNC = 'dict_load_table_one_no_latch SIGNAL loading WAIT_FOR go TIMEOUT 30';
+send INSERT INTO t2 VALUES (1);
+
+connection default;
+SET DEBUG_SYNC = 'now WAIT_FOR loading TIMEOUT 30';
+connect con2,localhost,root,,;
+send SELECT * FROM t1;
+
+connection default;
+let $wait_condition=
+  SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE state = 'Opening tables' AND info = 'SELECT * FROM t1';
+--source include/wait_condition.inc
+sleep 1;
+SET DEBUG_SYNC = 'now SIGNAL go';
+# The load by con1 fails while con2 waits for it. CREATE TABLE needs
+# dict_sys.latch, which a deadlock would never release, and the server
+# would abort after innodb_fatal_semaphore_wait_threshold.
+CREATE TABLE t3 (a INT) ENGINE=InnoDB;
+DROP TABLE t3;
+
+# Only the absence of a hang is tested, not the results.
+connection con1;
+--disable_result_log
+--error 0,ER_NO_REFERENCED_ROW_2
+reap;
+--enable_result_log
+disconnect con1;
+connection con2;
+--disable_result_log
+reap;
+--enable_result_log
+disconnect con2;
+connection default;
+SET DEBUG_SYNC = RESET;
+DROP TABLE t2, t1;
+
+#
+# DROP DATABASE must not wait for a loading table while holding
+# dict_sys.latch.
+#
+CREATE DATABASE db1;
+CREATE TABLE db1.t1 (a INT PRIMARY KEY) STATS_PERSISTENT=0 ENGINE=InnoDB;
+INSERT INTO db1.t1 VALUES (1);
+CREATE TABLE t2 (b INT, FOREIGN KEY (b) REFERENCES db1.t1(a))
+STATS_PERSISTENT=0 ENGINE=InnoDB;
+
+SET GLOBAL innodb_evict_tables_on_commit_debug=ON;
+XA START 'w';
+INSERT INTO db1.t1 VALUES (2);
+XA END 'w';
+XA PREPARE 'w';
+connect con1,localhost,root,,;
+FLUSH TABLES;
+connection default;
+XA COMMIT 'w';
+SET GLOBAL innodb_evict_tables_on_commit_debug=@save_evict;
+# Without the .frm file, DROP DATABASE leaves db1.t1 to
+# innodb_drop_database().
+let $datadir= `SELECT @@datadir`;
+--remove_file $datadir/db1/t1.frm
+
+connection con1;
+SET DEBUG_SYNC = 'dict_load_table_one_no_latch SIGNAL loading WAIT_FOR go TIMEOUT 30';
+send INSERT INTO t2 VALUES (1);
+
+connection default;
+SET DEBUG_SYNC = 'now WAIT_FOR loading TIMEOUT 30';
+connect con2,localhost,root,,;
+send DROP DATABASE db1;
+
+connection default;
+let $wait_condition=
+  SELECT COUNT(*) = 1 FROM information_schema.processlist
+  WHERE info = 'DROP DATABASE db1';
+--source include/wait_condition.inc
+sleep 1;
+# The loader needs dict_sys.latch to finish. If DROP DATABASE waited
+# for the load while holding it, the server would abort after
+# innodb_fatal_semaphore_wait_threshold.
+SET DEBUG_SYNC = 'now SIGNAL go';
+
+# Only the absence of a hang is tested, not the results.
+connection con1;
+--disable_result_log
+--error 0,ER_NO_REFERENCED_ROW_2
+reap;
+--enable_result_log
+disconnect con1;
+connection con2;
+--disable_result_log
+--error 0,ER_DB_DROP_RMDIR
+reap;
+--enable_result_log
+disconnect con2;
+disconnect purge_control;
+connection default;
+SET DEBUG_SYNC = RESET;
+DROP TABLE t2;
+# db1 may already have been dropped by con2.
+--disable_warnings
+DROP DATABASE IF EXISTS db1;
+--enable_warnings
+--source include/wait_until_count_sessions.inc
