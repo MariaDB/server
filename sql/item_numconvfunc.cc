@@ -3265,8 +3265,16 @@ public:
     const auto level= Sql_condition::WARN_LEVEL_ERROR;
     // Evaluate the format and cache its value in m_format_buffer.
     String *fmt= args[1]->val_str(&m_format_buffer);
-    if (!fmt || copy_or_convert_to_mb1_maybe_self(&m_format_buffer, *fmt))
-      return null_value= true;// SQL NULL or EOM
+    if (!fmt)
+    {
+      if (thd->is_error())
+        return null_value= true;
+      // A NULL format returns NULL through the per-row evaluation handler.
+      set_func_handler(&Ha_double_with_format_per_row::s_singleton);
+      return false;
+    }
+    if (copy_or_convert_to_mb1_maybe_self(&m_format_buffer, *fmt))
+      return null_value= true;// EOM
     // Parse the format and validate it
     m_parser= Parser(thd, func_name_cstring(),
                      m_format_buffer.charset(),
