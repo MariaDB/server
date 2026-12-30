@@ -2181,12 +2181,11 @@ ATTRIBUTE_COLD void log_t::checkpoint_margin() noexcept
 
     const lsn_t last{last_checkpoint_lsn};
     const lsn_t max_age{checkpoint_age_max()};
-    lsn_t lsn{first_lsn};
+    lsn_t lsn{get_lsn()};
 
     if (last < lsn);
     else if (!archive)
     {
-      lsn= get_lsn();
       if (lsn - last <= max_age || DBUG_IF("ib_log_checkpoint_avoid_hard"))
       {
       done:
@@ -2196,7 +2195,8 @@ ATTRIBUTE_COLD void log_t::checkpoint_margin() noexcept
       lsn-= max_age;
     }
     else if (resize_log.is_opened() && resize_log.m_file != log.m_file)
-      lsn+= capacity();
+      /* buf_flush_archive_create() may have created a "future" spare file */
+      lsn= std::min(lsn, first_lsn + capacity());
     else
       goto done;
 
