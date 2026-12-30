@@ -756,9 +756,10 @@ void Item_param::setup_conversion_blob(THD *thd)
 }
 
 
-void Item_param::setup_conversion_string(THD *thd, CHARSET_INFO *fromcs)
+void Item_param::setup_conversion_string(THD *thd, CHARSET_INFO *fromcs,
+                                         bool only_if_superset)
 {
-  value.cs_info.set(thd, fromcs);
+  value.cs_info.set(thd, fromcs, only_if_superset);
   m_empty_string_is_null= thd->variables.sql_mode & MODE_EMPTY_STRING_IS_NULL;
   /*
     Exact value of max_length is not known unless data is converted to
