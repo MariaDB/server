@@ -1,0 +1,36 @@
+--echo #
+--echo # MDEV-42240 Case conversion of empty BINLOG_GTID_POS() results
+--echo #
+
+--source include/have_binlog_format_mixed.inc
+
+RESET MASTER;
+--let $binlog_file= query_get_value(SHOW MASTER STATUS, File, 1)
+
+--replace_result $binlog_file BINLOG_FILE
+eval SELECT OCTET_LENGTH(LOWER(BINLOG_GTID_POS('$binlog_file', 4)))
+              AS lower_empty,
+            OCTET_LENGTH(UPPER(BINLOG_GTID_POS('$binlog_file', 4)))
+              AS upper_empty,
+            COLLATION(LOWER(BINLOG_GTID_POS('$binlog_file', 4))) AS gtid_coll,
+            OCTET_LENGTH(LOWER(BINLOG_GTID_POS('', 4))) AS empty_name_lower;
+
+CREATE TABLE t1 (id INT, pos INT);
+--let $binlog_pos= query_get_value(SHOW MASTER STATUS, Position, 1)
+--replace_result $binlog_pos BINLOG_POS
+eval INSERT INTO t1
+       VALUES (1, $binlog_pos), (2, 4), (3, NULL), (4, $binlog_pos);
+
+--replace_result $binlog_file BINLOG_FILE
+eval SELECT id,
+            OCTET_LENGTH(LOWER(BINLOG_GTID_POS('$binlog_file', pos))) > 0
+              AS non_empty,
+            QUOTE(LOWER(BINLOG_GTID_POS('$binlog_file', pos))) =
+              QUOTE(BINLOG_GTID_POS('$binlog_file', pos)) AS matches_gtid,
+            OCTET_LENGTH(UPPER(BINLOG_GTID_POS('$binlog_file', pos))) = 0
+              AS is_empty
+       FROM t1 ORDER BY id;
+
+DROP TABLE t1;
+
+--echo # End of 11.4 tests
