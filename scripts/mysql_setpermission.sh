@@ -472,7 +472,7 @@ sub newpass
   print "Would you like to set a password for $user [y/n]: ";
   $yes = <STDIN>;
   chomp($yes);
-  if ($yes =~ /y/)
+  if ($yes =~ /y/i)
   {
     system "stty -echo";
     print "What password do you want to specify for $user: ";
