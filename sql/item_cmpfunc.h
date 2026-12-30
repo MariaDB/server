@@ -3262,7 +3262,15 @@ public:
   void set_newline_lf(bool v) { m_newline_lf = v; }
   bool recompile(Item *item)
   {
-    return !m_is_const && compile(item, false);
+    if (!m_is_const)
+      return compile(item, false);
+    // m_is_const: pattern is already compiled at fix_time, but flags may
+    // have changed since (dynamic match_type). Recompile only when the
+    // flags differ from what the last compile used.
+    if (m_pcre && (m_last_compiled_flags != m_library_flags ||
+                   m_last_compiled_newline_lf != m_newline_lf))
+      return compile(item, false);
+    return false;
   }
   bool exec(const char *str, size_t length, size_t offset);
   bool exec(String *str, int offset, uint n_result_offsets_to_convert);
@@ -3352,6 +3360,7 @@ class Item_func_regexp_like :public Item_bool_func
 
   MatchFlags m_const_match_flags;
   bool m_match_type_is_null = false;
+  bool m_match_type_is_const = false;
 
   bool parse_match_type(const char *str, size_t len, MatchFlags &out);
   void apply_flags(const MatchFlags &mf);

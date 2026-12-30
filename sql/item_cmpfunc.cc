@@ -6661,21 +6661,28 @@ Item_func_regexp_like::fix_length_and_dec(THD *thd)
 
   re.init(cmp_collation.collation, 0);
 
-  if (arg_count == 3 && args[2]->const_item())
+  if (arg_count == 3)
   {
-    String buf;
-    String *s = args[2]->val_str(&buf);
-    if (!s)
+    // Cache the decision: const_item() is not stable across optimization
+    // (a single-row table can be promoted to const_table after fix), so
+    // val_bool must branch on this member rather than re-asking.
+    m_match_type_is_const = args[2]->const_item();
+    if (m_match_type_is_const)
     {
-      if(thd->is_error())
-        return TRUE;
-      m_match_type_is_null = true;
-    }
-    else
-    {
-      if (!parse_match_type(s->ptr(), s->length(), m_const_match_flags))
-        return TRUE;
-      apply_flags(m_const_match_flags);
+      String buf;
+      String *s = args[2]->val_str(&buf);
+      if (!s)
+      {
+        if (thd->is_error())
+          return TRUE;
+        m_match_type_is_null = true;
+      }
+      else
+      {
+        if (!parse_match_type(s->ptr(), s->length(), m_const_match_flags))
+          return TRUE;
+        apply_flags(m_const_match_flags);
+      }
     }
   }
 
@@ -6690,6 +6697,26 @@ bool
 Item_func_regexp_like::val_bool()
 {
   DBUG_ASSERT(fixed());
+
+  if (arg_count == 3 && !m_match_type_is_const)
+  {
+    String buf;
+    String *s = args[2]->val_str(&buf);
+    if (!s)
+    {
+      null_value = true;
+      return false;
+    }
+    MatchFlags mf;
+    if (!parse_match_type(s->ptr(), s->length(), mf))
+    {
+      // parse_match_type raised ER_WRONG_ARGUMENTS via my_error.
+      null_value = true;
+      return false;
+    }
+    apply_flags(mf);
+  }
+
   if ((null_value = re.recompile(args[1])))
     return false;
   if (m_match_type_is_null)
