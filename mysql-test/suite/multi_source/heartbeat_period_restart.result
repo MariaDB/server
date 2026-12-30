@@ -1,0 +1,24 @@
+CHANGE MASTER 'c1' TO MASTER_HOST='127.0.0.1', MASTER_USER='root', MASTER_HEARTBEAT_PERIOD=1.001;
+SHOW STATUS LIKE 'Slave_heartbeat_period';
+Variable_name	Value
+Slave_heartbeat_period	60.000
+SET @@default_master_connection='c1';
+SHOW STATUS LIKE 'Slave_heartbeat_period';
+Variable_name	Value
+Slave_heartbeat_period	1.001
+# restart: --skip-slave-start --master-heartbeat-period=1.001
+# Saved value, read back from master-c1.info
+SET @@default_master_connection='c1';
+SHOW STATUS LIKE 'Slave_heartbeat_period';
+Variable_name	Value
+Slave_heartbeat_period	1.001
+# DEFAULT value, taken from --master-heartbeat-period
+CHANGE MASTER 'c2' TO MASTER_HOST='127.0.0.2', MASTER_USER='root';
+SET @@default_master_connection='c2';
+SHOW STATUS LIKE 'Slave_heartbeat_period';
+Variable_name	Value
+Slave_heartbeat_period	1.001
+RESET SLAVE 'c1' ALL;
+RESET SLAVE 'c2' ALL;
+SET @@default_master_connection='';
+# restart

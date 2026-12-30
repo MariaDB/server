@@ -210,7 +210,7 @@ struct Master_info_file: Info_file
       if (::master_heartbeat_period_is_auto)
         return (uint32) MY_MIN((ulonglong) slave_net_timeout * 500,
                                  UINT_MAX32);
-      return (uint32) (::master_heartbeat_period * 1000);
+      return (uint32) (::master_heartbeat_period * 1000 + 0.5);
     }
     void operator=(uint32 new_value)
     { value= new_value; has_value= true; }

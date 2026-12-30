@@ -275,7 +275,8 @@ bool Master_info_file::Heartbeat_period_value::load_from(IO_CACHE *file)
     set_default();
     return true;
   }
-  value= (uint32) (seconds * 1000);
+  /* Round: the double nearest to e.g. 1.001 is slightly below it. */
+  value= (uint32) (seconds * 1000 + 0.5);
   has_value= true;
   return false;
 }
