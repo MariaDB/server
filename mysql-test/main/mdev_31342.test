@@ -231,7 +231,7 @@ CALL test_is_proc();
 DROP PROCEDURE test_is_proc;
 
 --echo #
---echo # Test: I_S query inside a merged view - still eligible for fast path
+--echo # Test: I_S query inside a merged view - should use fallback path
 --echo #
 CREATE VIEW test_is_view AS
   SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
@@ -553,3 +553,8 @@ TRUNCATE mysql.slow_log;
 DROP TABLE t1, t2, t3;
 
 --echo # End of 13.2 tests
+
+--echo # MDEV-44634: Only advertise the fast path for eligible queries
+EXPLAIN SELECT table_name FROM information_schema.tables;
+EXPLAIN SELECT table_name FROM information_schema.tables
+WHERE table_schema='mysql';

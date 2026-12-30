@@ -9927,8 +9927,9 @@ int make_schema_select(THD *thd, SELECT_LEX *sel,
     
 */
 
-static bool optimize_for_get_all_tables(THD *thd, TABLE_LIST *tables, COND *cond)
+static bool optimize_for_get_all_tables(JOIN *join, TABLE_LIST *tables, COND *cond)
 {
+  THD *thd= join->thd;
   SELECT_LEX *lsel= tables->schema_select_lex;
   ST_SCHEMA_TABLE *schema_table= tables->schema_table;
   enum enum_schema_tables schema_table_idx;
@@ -9985,8 +9986,11 @@ static bool optimize_for_get_all_tables(THD *thd, TABLE_LIST *tables, COND *cond
     }
   }
 
-  /* Mark simple queries for fast path */
-  if (is_simple_is_query(thd) &&
+  /* EXPLAIN and execution share the same structural fast path checks. */
+  if (join->table_count == 1 &&
+      thd->lex->query_tables == tables && !tables->next_global &&
+      plan->has_db_lookup_value() &&
+      is_simple_is_query(thd) &&
       get_schema_table_idx(schema_table) == SCH_TABLES &&
       tables->table_open_method == SKIP_OPEN_TABLE)
   {
@@ -10158,7 +10162,7 @@ bool optimize_schema_tables_reads(JOIN *join)
         */
         cond= tab->cache_select->cond;
       }
-      if (optimize_for_get_all_tables(thd, table_list, cond))
+      if (optimize_for_get_all_tables(join, table_list, cond))
         DBUG_RETURN(1);   // Handle OOM
     }
   }
@@ -10308,10 +10312,8 @@ bool get_schema_tables_result(JOIN *join,
 
       IS_table_read_plan *plan= table_list->is_table_read_plan;
       /*
-        Structural eligibility (SCH_TABLES, SKIP_OPEN_TABLE, simple query
-        shape) was already verified in optimize_for_get_all_tables() and
-        encoded in plan->is_optimized_query. Here we check only runtime
-        conditions that cannot be determined at optimization time.
+        optimize_for_get_all_tables() checked structural eligibility.
+        Check the execution context before streaming rows.
       */
       bool use_fast_path= (plan && plan->is_optimized_query &&
                            !thd->bootstrap && !thd->spcont &&
@@ -10326,11 +10328,7 @@ bool get_schema_tables_result(JOIN *join,
                            !(join->select_options &
                              (SELECT_DESCRIBE | OPTION_BUFFER_RESULT)) &&
                            thd->protocol->type() != Protocol::PROTOCOL_DISCARD &&
-                           join->table_count == 1 &&
-                           thd->lex->query_tables == table_list &&
-                           !table_list->next_global &&
                            !table_list->schema_table_state &&
-                           plan->has_db_lookup_value() &&
                            plan->fp_state ==
                              IS_table_read_plan::FP_INACTIVE);
 
