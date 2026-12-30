@@ -27,11 +27,20 @@
 #endif
 
 
+/**
+  Print src on one line, with line breaks and other special characters
+  escaped.
+
+  @param[out] cache  IO_CACHE where the string will be printed.
+  @param[in] str  the string will be printed.
+  @param[in] len  length of the string.
+  @param[in] quote  "`" for an identifier, "'" for a string, 0 for no quotes.
+*/
 static bool pretty_print_str(IO_CACHE* cache, const char* str,
-                              size_t len, bool identifier)
+                              size_t len, char quote)
 {
   const char* end = str + len;
-  if (my_b_write_byte(cache, identifier ? '`' : '\''))
+  if (quote && my_b_write_byte(cache, quote))
     goto err;
 
   while (str < end)
@@ -45,8 +54,22 @@ static bool pretty_print_str(IO_CACHE* cache, const char* str,
     case '\\': error= my_b_write(cache, (uchar*)"\\\\", 2); break;
     case '\b': error= my_b_write(cache, (uchar*)"\\b", 2); break;
     case '\t': error= my_b_write(cache, (uchar*)"\\t", 2); break;
-    case '\'': error= my_b_write(cache, (uchar*)"\\'", 2); break;
     case 0   : error= my_b_write(cache, (uchar*)"\\0", 2); break;
+    case '\'':
+    case '`':
+      /*
+        A quote character is escaped only if it is also the character
+        that str is enclosed with, as it would then look like the end
+        of str. E.g. the identifier a`b is printed as `a``b`, but a'b
+        is printed as `a'b`.
+      */
+      if (c != quote)
+        error= my_b_write_byte(cache, c);
+      else if (c == '`')
+        error= my_b_write(cache, (uchar*)"``", 2);
+      else
+        error= my_b_write(cache, (uchar*)"\\'", 2);
+      break;
     default:
       error= my_b_write_byte(cache, c);
       break;
@@ -54,7 +77,9 @@ static bool pretty_print_str(IO_CACHE* cache, const char* str,
     if (unlikely(error))
       goto err;
   }
-  return my_b_write_byte(cache, identifier ? '`' : '\'');
+  if (quote && my_b_write_byte(cache, quote))
+    goto err;
+  return 0;
 
 err:
   return 1;
@@ -70,7 +95,7 @@ err:
 static inline bool pretty_print_str(IO_CACHE* cache, const char* str,
                                     size_t len)
 {
-  return pretty_print_str(cache, str, len, false);
+  return pretty_print_str(cache, str, len, '\'');
 }
 
 /**
@@ -83,7 +108,68 @@ static inline bool pretty_print_str(IO_CACHE* cache, const char* str,
 static inline bool pretty_print_identifier(IO_CACHE* cache, const char* str,
                                            size_t len)
 {
-  return pretty_print_str(cache, str, len, true);
+  return pretty_print_str(cache, str, len, '`');
+}
+
+
+/**
+  Print the database and table name of a table map event as identifiers
+
+  @param[out] cache  IO_CACHE where the name will be printed.
+  @param[in] map  the table map event.
+*/
+static bool pretty_print_table_name(IO_CACHE* cache,
+                                    const Table_map_log_event* map)
+{
+  const char* db= map->get_db_name();
+  const char* table= map->get_table_name();
+
+  if (pretty_print_identifier(cache, db, strlen(db)) ||
+      my_b_write_byte(cache, '.') ||
+      pretty_print_identifier(cache, table, strlen(table)))
+    goto err;
+  return 0;
+
+err:
+  return 1;
+}
+
+/**
+  Print a query as a comment, with a prefix on each of its lines
+
+  @param[out] cache  IO_CACHE where the query will be printed.
+  @param[in] prefix  the prefix, which starts with "#".
+  @param[in] query  text of the query.
+  @param[in] len  length of the query.
+*/
+static bool print_query_as_comment(IO_CACHE* cache, const char* prefix,
+                                   const char* query, size_t len)
+{
+  const char* pbeg;   // beginning of the next line
+  const char* pend;   // end of the next line
+  const char* qend= query + len;
+
+  for (pbeg= query; pbeg < qend; pbeg= pend)
+  {
+    // skip all \r's and \n's at the beginning of the next line
+    for (; pbeg < qend && (*pbeg == '\r' || *pbeg == '\n'); pbeg++)
+      ;
+
+    // find end of the next line
+    for (pend= pbeg + 1; pend < qend && *pend != '\r' && *pend != '\n'; pend++)
+      ;
+
+    // print next line
+    if (pbeg < qend &&
+        (my_b_write(cache, (const uchar*) prefix, strlen(prefix)) ||
+         my_b_write(cache, (const uchar*) pbeg, pend - pbeg) ||
+         my_b_write(cache, (const uchar*) "\n", 1)))
+      goto err;
+  }
+  return 0;
+
+err:
+  return 1;
 }
 
 
@@ -1532,8 +1618,9 @@ bool Rows_log_event::print_verbose(IO_CACHE *file,
   if (((general_type_code == WRITE_ROWS_EVENT) && (m_rows_buf==m_rows_end)))
   {
     print_event_info->row_events++;
-    if (my_b_printf(file, "### INSERT INTO %`s.%`s VALUES ()\n",
-                    map->get_db_name(), map->get_table_name()))
+    if (my_b_printf(file, "### INSERT INTO ") ||
+        pretty_print_table_name(file, map) ||
+        my_b_printf(file, " VALUES ()\n"))
       goto err;
     goto end;
   }
@@ -1543,9 +1630,9 @@ bool Rows_log_event::print_verbose(IO_CACHE *file,
     size_t length;
     print_event_info->row_events++;
 
-    if (my_b_printf(file, "### %s %`s.%`s\n",
-                    sql_command,
-                    map->get_db_name(), map->get_table_name()))
+    if (my_b_printf(file, "### %s ", sql_command) ||
+        pretty_print_table_name(file, map) ||
+        my_b_printf(file, "\n"))
       goto err;
 #ifdef WHEN_FLASHBACK_REVIEW_READY
     if (need_flashback_review)
@@ -2044,16 +2131,7 @@ err:
 
 bool Query_log_event::print_verbose(IO_CACHE* cache, PRINT_EVENT_INFO* print_event_info)
 {
-  if (my_b_printf(cache, "### ") ||
-      my_b_write(cache, (uchar *) query, q_len) ||
-      my_b_printf(cache, "\n"))
-  {
-    goto err;
-  }
-  return 0;
-
-err:
-  return 1;
+  return print_query_as_comment(cache, "### ", query, q_len);
 }
 
 bool Query_log_event::print(FILE* file, PRINT_EVENT_INFO* print_event_info)
@@ -3122,10 +3200,6 @@ err:
 
 bool Annotate_rows_log_event::print(FILE *file, PRINT_EVENT_INFO *pinfo)
 {
-  char *pbeg;   // beginning of the next line
-  char *pend;   // end of the next line
-  char *qend= m_query_txt + m_query_len;
-
   if (!pinfo->short_form)
   {
     if (print_header(&pinfo->head_cache, pinfo, TRUE) ||
@@ -3135,23 +3209,9 @@ bool Annotate_rows_log_event::print(FILE *file, PRINT_EVENT_INFO *pinfo)
   else if (my_b_printf(&pinfo->head_cache, "# Annotate_rows:\n"))
     goto err;
 
-  for (pbeg= m_query_txt; pbeg < qend; pbeg= pend)
-  {
-    // skip all \r's and \n's at the beginning of the next line
-    for (; pbeg < qend && (*pbeg == '\r' || *pbeg == '\n'); pbeg++)
-      ;
-
-    // find end of the next line
-    for (pend= pbeg + 1; pend < qend && *pend != '\r' && *pend != '\n'; pend++)
-      ;
-
-    // print next line
-    if (pbeg < qend &&
-        (my_b_write(&pinfo->head_cache, (const uchar*) "#Q> ", 4) ||
-         my_b_write(&pinfo->head_cache, (const uchar*) pbeg, pend - pbeg) ||
-         my_b_write(&pinfo->head_cache, (const uchar*) "\n", 1)))
-      goto err;
-  }
+  if (print_query_as_comment(&pinfo->head_cache, "#Q> ",
+                             m_query_txt, m_query_len))
+    goto err;
 
   return 0;
 err:
@@ -3268,9 +3328,11 @@ bool Table_map_log_event::print(FILE *file, PRINT_EVENT_INFO *print_event_info)
     char llbuff[22];
 
     print_header(&print_event_info->head_cache, print_event_info, TRUE);
-    if (my_b_printf(&print_event_info->head_cache,
-                    "\tTable_map: %`s.%`s mapped to number %s%s\n",
-                    m_dbnam, m_tblnam, ullstr(m_table_id, llbuff),
+    if (my_b_printf(&print_event_info->head_cache, "\tTable_map: ") ||
+        pretty_print_table_name(&print_event_info->head_cache, this) ||
+        my_b_printf(&print_event_info->head_cache,
+                    " mapped to number %s%s\n",
+                    ullstr(m_table_id, llbuff),
                     ((m_flags & TM_BIT_HAS_TRIGGERS_F) ?
                      " (has triggers)" : "")))
       goto err;
@@ -3683,7 +3745,8 @@ void Table_map_log_event::print_primary_key
       if (it->first >= fields.m_column_name.size())
         my_b_printf(file, "%u", it->first);
       else
-        my_b_printf(file, "%s", fields.m_column_name[it->first].c_str());
+        pretty_print_str(file, fields.m_column_name[it->first].c_str(),
+                         fields.m_column_name[it->first].size(), 0);
 
       // Print prefix length
       if (it->second != 0)

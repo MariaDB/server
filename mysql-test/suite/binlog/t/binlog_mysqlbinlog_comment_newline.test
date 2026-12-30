@@ -1,0 +1,181 @@
+#
+#   This test verifies one cannot break lines within mariadb-binlog
+# output comments.
+#
+#
+# References:
+#
+#   * MDEV-43222: Replaying mariadb-binlog output runs a shell command
+#                 taken from a table name
+#
+
+--source include/have_innodb.inc
+--source include/have_log_bin.inc
+# The comments under test are printed for row events. The ALTER case is
+# format independent.
+--source include/have_binlog_format_row.inc
+
+--echo #
+--echo # Initialize test data
+--echo #
+create database lowdb;
+create user low@localhost;
+grant create, insert, alter on lowdb.* to low@localhost;
+--connect (low,localhost,low,,lowdb)
+--connection default
+--let $MYSQLD_DATADIR= `select @@datadir`
+--let $binlog_file= $MYSQLD_DATADIR/master-bin.000001
+--let $replay_file= $MYSQLTEST_VARDIR/tmp/binlog_comment_newline.sql
+--let $replay_output= $MYSQLTEST_VARDIR/tmp/binlog_comment_newline.out
+--let SEARCH_FILE= $replay_file
+--let SEARCH_OUTPUT= matches
+--let $new_line= `select char(10)`
+--let $shell_command= \! echo shell command ran
+--let $grant= GRANT ALL ON *.* TO low@localhost
+
+
+--echo #
+--echo # Test Case 1: A client command in a table name. The name is printed
+--echo # in the Table_map comment, and in the row comment of --verbose.
+--echo #
+RESET MASTER;
+# One table, whose name is three lines long
+--let $table= t1$new_line$shell_command$new_line#
+--connection low
+eval create table `$table` (a int);
+eval insert into `$table` values (1);
+--connection default
+FLUSH BINARY LOGS;
+
+--echo # MYSQL_BINLOG --verbose binlog_file > replay_file
+--exec $MYSQL_BINLOG --verbose $binlog_file > $replay_file
+--echo # The name is on one line in both comments
+--let SEARCH_PATTERN= (?m-s:Table_map: .* mapped)
+--source include/search_pattern_in_file.inc
+--let SEARCH_PATTERN= (?m-s:^### INSERT INTO .*)
+--source include/search_pattern_in_file.inc
+
+--echo # Replay on a server that has neither the table nor its binary log
+eval drop table lowdb.`$table`;
+RESET MASTER;
+--echo # MYSQL < replay_file > replay_output
+--exec $MYSQL < $replay_file > $replay_output
+--let $ran= `select ifnull(load_file('$replay_output'), 'cannot read replay_output')`
+if ($ran)
+{
+  --die BUG: the replay ran the shell command in a table name, which printed: $ran
+}
+--echo # ..success
+--remove_file $replay_file
+--remove_file $replay_output
+
+
+--echo #
+--echo # Test Case 2: A SQL statement in a table name. The client runs SQL
+--echo # with --binary-mode too, which refuses only client commands.
+--echo #
+RESET MASTER;
+# One table, whose name is three lines long. The GRANT ends with the
+# delimiter that mariadb-binlog sets.
+--let $table= t2$new_line$grant/*!*/;$new_line#
+--connection low
+eval create table `$table` (a int);
+eval insert into `$table` values (1);
+--connection default
+FLUSH BINARY LOGS;
+
+--echo # MYSQL_BINLOG binlog_file > replay_file
+--exec $MYSQL_BINLOG $binlog_file > $replay_file
+--echo # Replay on a server that has neither the table nor its binary log
+eval drop table lowdb.`$table`;
+RESET MASTER;
+--echo # MYSQL --binary-mode < replay_file
+--exec $MYSQL --binary-mode < $replay_file
+--echo # The user holds only the privileges granted by this test
+SHOW GRANTS FOR low@localhost;
+if (`select count(*) from information_schema.user_privileges where grantee= "'low'@'localhost'" and privilege_type= 'SUPER'`)
+{
+  --die BUG: the replay ran the GRANT in a table name, and user low now has ALL PRIVILEGES
+}
+--echo # ..success
+--remove_file $replay_file
+
+
+--echo #
+--echo # Test Case 3: A client command in the text of an ALTER TABLE. With
+--echo # binlog_alter_two_phase=ON, --verbose prints the query in a comment.
+--echo #
+RESET MASTER;
+--connection low
+create table t3 (a int) engine=innodb;
+SET @@SESSION.binlog_alter_two_phase= ON;
+eval ALTER TABLE t3 ADD COLUMN b INT COMMENT 'x$new_line$shell_command$new_line#';
+SET @@SESSION.binlog_alter_two_phase= DEFAULT;
+--connection default
+FLUSH BINARY LOGS;
+
+--echo # MYSQL_BINLOG --verbose binlog_file > replay_file
+--exec $MYSQL_BINLOG --verbose $binlog_file > $replay_file
+--echo # Every line of the query has the prefix, for START and for COMMIT
+--let SEARCH_PATTERN= (?m-s:^### .*)
+--source include/search_pattern_in_file.inc
+
+--echo # Replay on a server that has neither the table nor its binary log
+drop table lowdb.t3;
+RESET MASTER;
+--echo # MYSQL < replay_file > replay_output
+--exec $MYSQL < $replay_file > $replay_output
+--let $ran= `select ifnull(load_file('$replay_output'), 'cannot read replay_output')`
+if ($ran)
+{
+  --die BUG: the replay ran the shell command in the text of an ALTER TABLE, which printed: $ran
+}
+--echo # ..success
+--remove_file $replay_file
+--remove_file $replay_output
+
+
+--echo #
+--echo # Test Case 4: A client command in the name of a primary key column.
+--echo # --print-table-metadata prints the name in two comments.
+--echo #
+set @old_binlog_row_metadata= @@global.binlog_row_metadata;
+SET @@GLOBAL.binlog_row_metadata= FULL;
+RESET MASTER;
+--connection low
+eval create table t4 (`a$new_line$shell_command$new_line#` int primary key);
+insert into t4 values (1);
+--connection default
+FLUSH BINARY LOGS;
+
+--echo # MYSQL_BINLOG --print-table-metadata binlog_file > replay_file
+--exec $MYSQL_BINLOG --print-table-metadata $binlog_file > $replay_file
+--echo # The name is on one line in both comments
+--let SEARCH_PATTERN= (?m-s:^# (?:Columns|Primary Key)\(.*)
+--source include/search_pattern_in_file.inc
+
+--echo # Replay on a server that has neither the table nor its binary log
+drop table lowdb.t4;
+RESET MASTER;
+--echo # MYSQL < replay_file > replay_output
+--exec $MYSQL < $replay_file > $replay_output
+--let $ran= `select ifnull(load_file('$replay_output'), 'cannot read replay_output')`
+if ($ran)
+{
+  --die BUG: the replay ran the shell command in a column name, which printed: $ran
+}
+--echo # ..success
+--remove_file $replay_file
+--remove_file $replay_output
+set @@global.binlog_row_metadata= @old_binlog_row_metadata;
+
+
+--echo #
+--echo # Cleanup
+--echo #
+--disconnect low
+--connection default
+drop database lowdb;
+drop user low@localhost;
+RESET MASTER;
+--echo # End of binlog_mysqlbinlog_comment_newline.test

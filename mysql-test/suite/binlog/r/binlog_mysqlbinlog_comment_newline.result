@@ -1,0 +1,120 @@
+#
+# Initialize test data
+#
+create database lowdb;
+create user low@localhost;
+grant create, insert, alter on lowdb.* to low@localhost;
+connect  low,localhost,low,,lowdb;
+connection default;
+#
+# Test Case 1: A client command in a table name. The name is printed
+# in the Table_map comment, and in the row comment of --verbose.
+#
+RESET MASTER;
+connection low;
+create table `t1
+\! echo shell command ran
+#` (a int);
+insert into `t1
+\! echo shell command ran
+#` values (1);
+connection default;
+FLUSH BINARY LOGS;
+# MYSQL_BINLOG --verbose binlog_file > replay_file
+# The name is on one line in both comments
+Table_map: `lowdb`.`t1\n\\! echo shell command ran\n#` mapped
+### INSERT INTO `lowdb`.`t1\n\\! echo shell command ran\n#`
+# Replay on a server that has neither the table nor its binary log
+drop table lowdb.`t1
+\! echo shell command ran
+#`;
+RESET MASTER;
+# MYSQL < replay_file > replay_output
+# ..success
+#
+# Test Case 2: A SQL statement in a table name. The client runs SQL
+# with --binary-mode too, which refuses only client commands.
+#
+RESET MASTER;
+connection low;
+create table `t2
+GRANT ALL ON *.* TO low@localhost/*!*/;
+#` (a int);
+insert into `t2
+GRANT ALL ON *.* TO low@localhost/*!*/;
+#` values (1);
+connection default;
+FLUSH BINARY LOGS;
+# MYSQL_BINLOG binlog_file > replay_file
+# Replay on a server that has neither the table nor its binary log
+drop table lowdb.`t2
+GRANT ALL ON *.* TO low@localhost/*!*/;
+#`;
+RESET MASTER;
+# MYSQL --binary-mode < replay_file
+# The user holds only the privileges granted by this test
+SHOW GRANTS FOR low@localhost;
+Grants for low@localhost
+GRANT USAGE ON *.* TO `low`@`localhost`
+GRANT INSERT, CREATE, ALTER ON `lowdb`.* TO `low`@`localhost`
+# ..success
+#
+# Test Case 3: A client command in the text of an ALTER TABLE. With
+# binlog_alter_two_phase=ON, --verbose prints the query in a comment.
+#
+RESET MASTER;
+connection low;
+create table t3 (a int) engine=innodb;
+SET @@SESSION.binlog_alter_two_phase= ON;
+ALTER TABLE t3 ADD COLUMN b INT COMMENT 'x
+\! echo shell command ran
+#';
+SET @@SESSION.binlog_alter_two_phase= DEFAULT;
+connection default;
+FLUSH BINARY LOGS;
+# MYSQL_BINLOG --verbose binlog_file > replay_file
+# Every line of the query has the prefix, for START and for COMMIT
+### ALTER TABLE t3 ADD COLUMN b INT COMMENT 'x
+### \! echo shell command ran
+### #'
+### ALTER TABLE t3 ADD COLUMN b INT COMMENT 'x
+### \! echo shell command ran
+### #'
+# Replay on a server that has neither the table nor its binary log
+drop table lowdb.t3;
+RESET MASTER;
+# MYSQL < replay_file > replay_output
+# ..success
+#
+# Test Case 4: A client command in the name of a primary key column.
+# --print-table-metadata prints the name in two comments.
+#
+set @old_binlog_row_metadata= @@global.binlog_row_metadata;
+SET @@GLOBAL.binlog_row_metadata= FULL;
+RESET MASTER;
+connection low;
+create table t4 (`a
+\! echo shell command ran
+#` int primary key);
+insert into t4 values (1);
+connection default;
+FLUSH BINARY LOGS;
+# MYSQL_BINLOG --print-table-metadata binlog_file > replay_file
+# The name is on one line in both comments
+# Columns(`a\n\\! echo shell command ran\n#` INT NOT NULL)
+# Primary Key(a\n\\! echo shell command ran\n#)
+# Replay on a server that has neither the table nor its binary log
+drop table lowdb.t4;
+RESET MASTER;
+# MYSQL < replay_file > replay_output
+# ..success
+set @@global.binlog_row_metadata= @old_binlog_row_metadata;
+#
+# Cleanup
+#
+disconnect low;
+connection default;
+drop database lowdb;
+drop user low@localhost;
+RESET MASTER;
+# End of binlog_mysqlbinlog_comment_newline.test
