@@ -220,6 +220,10 @@ dict_mem_table_free(
 
 	UT_DELETE(table->s_cols);
 
+	if (table->instant_heap) {
+		mem_heap_free(table->instant_heap);
+	}
+
 	mem_heap_free(table->heap);
 }
 

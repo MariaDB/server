@@ -1267,7 +1267,7 @@ public:
 
 	/** Adjust index metadata for instant ADD/DROP/reorder COLUMN.
 	@param[in]	clustered index definition after instant ALTER TABLE */
-	inline void instant_add_field(const dict_index_t& instant);
+	inline void instant_add_field(const dict_index_t& instant, mem_heap_t* heap);
 	/** Remove instant ADD COLUMN metadata. */
 	inline void clear_instant_add();
 	/** Remove instant ALTER TABLE metadata. */
@@ -2038,7 +2038,7 @@ struct dict_table_t {
 	@param[in]	col_map	mapping from cols[] and v_cols[] to table
 	@return		whether the metadata record must be updated */
 	inline bool instant_column(const dict_table_t& table,
-				   const ulint* col_map);
+				   const ulint* col_map, mem_heap_t* heap);
 
 	/** Roll back instant_column().
 	@param[in]	old_n_cols		original n_cols
@@ -2051,6 +2051,7 @@ struct dict_table_t {
 	@param[in]	old_n_v_cols		original n_v_cols
 	@param[in]	old_v_cols		original v_cols
 	@param[in]	old_v_col_names		original v_col_names
+	@param[in]	old_instant_heap	original instant heap
 	@param[in]	col_map			column map */
 	inline void rollback_instant(
 		unsigned	old_n_cols,
@@ -2063,6 +2064,7 @@ struct dict_table_t {
 		unsigned	old_n_v_cols,
 		dict_v_col_t*	old_v_cols,
 		const char*	old_v_col_names,
+		mem_heap_t*	old_instant_heap,
 		const ulint*	col_map);
 
 	/** Add the table definition to the data dictionary cache */
@@ -2155,8 +2157,9 @@ struct dict_table_t {
   bool can_bulk_insert(const trx_t &trx) const noexcept;
 private:
 	/** Initialize instant->field_map.
-	@param[in]	table	table definition to copy from */
-	inline void init_instant(const dict_table_t& table);
+	@param[in]	table	table definition to copy from
+	@param[in, out]	new_heap	heap to allocate from */
+	inline void init_instant(const dict_table_t& table, mem_heap_t* heap);
 public:
 	/** Id of the table. */
 	table_id_t				id;
@@ -2169,6 +2172,9 @@ public:
 
 	/** Memory heap */
 	mem_heap_t*				heap;
+
+	/** Memory heap for metadata replaced by instant ALTER TABLE */
+	mem_heap_t*				instant_heap;
 
 	/** NULL or the directory path specified by DATA DIRECTORY. */
 	char*					data_dir_path;

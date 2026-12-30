@@ -1,0 +1,50 @@
+#
+# MDEV-43896: Memory leak in dict_table_t::instant_column()
+#
+CREATE TABLE parent (id INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE PROCEDURE mk(IN n VARCHAR(20), IN fk TEXT) BEGIN
+SET SESSION group_concat_max_len=1000000;
+SELECT GROUP_CONCAT('c', seq, ' INT' ORDER BY seq) INTO @cols FROM seq_1_to_300;
+EXECUTE IMMEDIATE CONCAT('CREATE TABLE ', n, ' (id INT PRIMARY KEY, parent_id INT, ', @cols, fk, ') ENGINE=InnoDB');
+END//
+CREATE PROCEDURE churn(IN n VARCHAR(20), IN pairs INT) BEGIN
+DECLARE i INT DEFAULT 0;
+WHILE i < pairs DO
+EXECUTE IMMEDIATE CONCAT('ALTER TABLE ', n, ' ADD COLUMN x INT, ALGORITHM=INSTANT');
+EXECUTE IMMEDIATE CONCAT('ALTER TABLE ', n, ' DROP COLUMN x, ALGORITHM=INSTANT');
+SET i = i + 1;
+END WHILE;
+END//
+CALL mk('child', ', FOREIGN KEY (parent_id) REFERENCES parent (id)');
+INSERT INTO parent VALUES (1);
+INSERT INTO child (id, parent_id, c1) VALUES (1, 1, 42);
+ALTER TABLE child ADD COLUMN def_col VARCHAR(32) NOT NULL DEFAULT 'instant_default', ALGORITHM=INSTANT;
+CALL churn('child', 5);
+SELECT CURRENT_NUMBER_OF_BYTES_USED INTO @mem_after_warmup
+FROM performance_schema.memory_summary_global_by_event_name
+WHERE EVENT_NAME='memory/innodb/mem0mem';
+CALL churn('child', 100);
+SELECT CURRENT_NUMBER_OF_BYTES_USED INTO @mem_after_200
+FROM performance_schema.memory_summary_global_by_event_name
+WHERE EVENT_NAME='memory/innodb/mem0mem';
+CALL churn('child', 100);
+SELECT CURRENT_NUMBER_OF_BYTES_USED INTO @mem_after_400
+FROM performance_schema.memory_summary_global_by_event_name
+WHERE EVENT_NAME='memory/innodb/mem0mem';
+SELECT (@mem_after_400 - @mem_after_warmup) < 262144 AS memory_bounded;
+memory_bounded
+1
+SELECT (@mem_after_400 - @mem_after_200) < 262144 AS memory_flat;
+memory_flat
+1
+SELECT id, parent_id, c1, def_col FROM child;
+id	parent_id	c1	def_col
+1	1	42	instant_default
+FLUSH TABLES;
+ALTER TABLE child FORCE;
+SELECT id, parent_id, c1, def_col FROM child;
+id	parent_id	c1	def_col
+1	1	42	instant_default
+DROP TABLE child, parent;
+DROP PROCEDURE mk;
+DROP PROCEDURE churn;
