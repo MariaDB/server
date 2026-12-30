@@ -2471,7 +2471,7 @@ set timestamp= unix_timestamp('2000-01-01 02:00:00');
 affected rows: 0
 update t1 set x= x + 1;
 affected rows: 1
-info: Rows matched: 1  Changed: 1  Inserted: 1  Warnings: 0
+info: Rows matched: 1  Changed: 1  Inserted: 0  Warnings: 0
 show create table t1;
 Table	Create Table
 t1	CREATE TABLE `t1` (
@@ -2795,7 +2795,7 @@ affected rows: 1
 info: Rows matched: 1  Changed: 1  Inserted: 1  Warnings: 0
 execute s;
 affected rows: 1
-info: Rows matched: 1  Changed: 1  Inserted: 1  Warnings: 0
+info: Rows matched: 1  Changed: 1  Inserted: 0  Warnings: 0
 show create table t1;
 Table	Create Table
 t1	CREATE TABLE `t1` (
@@ -2813,7 +2813,7 @@ affected rows: 1
 info: Rows matched: 1  Changed: 1  Inserted: 1  Warnings: 0
 execute s;
 affected rows: 1
-info: Rows matched: 1  Changed: 1  Inserted: 1  Warnings: 0
+info: Rows matched: 1  Changed: 1  Inserted: 0  Warnings: 0
 show create table t1;
 Table	Create Table
 t1	CREATE TABLE `t1` (

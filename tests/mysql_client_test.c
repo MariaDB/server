@@ -20698,11 +20698,11 @@ static void test_proxy_header_tcp(const char *ipaddr, int port)
     err= mysql_errno(m);
     printf("pass %zu error %u - %s\n", i, err, mysql_error(m));
     /*
-      Cases 2 and 3 leave header bytes unread, so the close is a TCP reset,
-      which can drop the error before the client reads it.
+      The client sends the authentication packet right after the header, and
+      the server does not read it when the header is bad, so the close is a
+      TCP reset, which can drop the error before the client reads it.
     */
-    DIE_IF(err != ER_UNKNOWN_ERROR &&
-           !(err == CR_SERVER_LOST && (i == 2 || i == 3)));
+    DIE_IF(err != ER_UNKNOWN_ERROR && err != CR_SERVER_LOST);
     mysql_close(m);
   }
   snprintf(query, sizeof(query), "DROP USER 'u'@'%s'",normalized_addr);

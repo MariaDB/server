@@ -1,0 +1,34 @@
+connection node_2;
+connection node_1;
+connection node_1;
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 1);
+connect node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET DEBUG_SYNC = 'do_command_net_read_error SIGNAL victim_read_error WAIT_FOR victim_continue';
+BEGIN;
+UPDATE t1 SET b = 2 WHERE a = 1;
+connection node_1;
+SET SESSION wsrep_sync_wait = 0;
+# Close the socket without COM_QUIT. The worker thread gets a read
+# error while it owns the client session.
+disconnect node_1a;
+SET DEBUG_SYNC = 'now WAIT_FOR victim_read_error';
+# A conflicting write from node_2 BF aborts the transaction.
+connection node_2;
+UPDATE t1 SET b = 3 WHERE a = 1;
+connection node_1;
+# Let the worker thread close the connection.
+SET DEBUG_SYNC = 'now SIGNAL victim_continue';
+SET SESSION wsrep_sync_wait = DEFAULT;
+SELECT * FROM t1;
+a	b
+1	3
+connection node_2;
+SELECT * FROM t1;
+a	b
+1	3
+connection node_1;
+SET DEBUG_SYNC = 'RESET';
+DROP TABLE t1;
+disconnect node_2;
+disconnect node_1;
