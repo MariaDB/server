@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2000, 2018, Oracle and/or its affiliates.
-   Copyright (c) 2010, 2022, MariaDB Corporation.
+   Copyright (c) 2010, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -1733,10 +1733,20 @@ String *Item_sp_variable::val_str(String *sp)
     Item_param class contain some more details on the topic.
   */
 
-  if (res != &str_value)
+  if (res == &str_value)
+    res->mark_as_const();
+  else if (!m_thd->lex->uses_stored_routines())
     str_value.set(res->ptr(), res->length(), res->charset());
   else
-    res->mark_as_const();
+  {
+    /*
+      A stored function in the same statement can assign to the variable
+      while the caller still uses the returned value.
+    */
+    if ((null_value= str_value.copy(*res)))
+      return NULL;
+    str_value.mark_as_const();
+  }
 
   return &str_value;
 }
