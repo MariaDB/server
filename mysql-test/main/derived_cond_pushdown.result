@@ -25369,4 +25369,44 @@ id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 deallocate prepare s;
 drop table t1;
 set names default;
+#
+# MDEV-43815 Condition pushdown past a global LIMIT on UNION ALL
+#
+select count(*) from (select 1 as id union all select 2 limit 1) d where id=1
+union all
+select count(*) from (select 1 as id union all select 2 limit 1) d where id=2;
+count(*)
+0
+1
+select count(*) from
+(select 1 as id union all select 2 limit 1 offset 1) d where id=1
+union all
+select count(*) from
+(select 1 as id union all select 2 limit 1 offset 1) d where id=2;
+count(*)
+0
+1
+create table t1 (id int);
+insert into t1 values (1),(2);
+# A global OFFSET prevents pushdown into either branch
+explain extended
+select * from (select id from t1 union all select id from t1 offset 1 rows) d
+where id=2;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	PRIMARY	<derived2>	ALL	NULL	NULL	NULL	NULL	#	#	Using where
+2	DERIVED	t1	ALL	NULL	NULL	NULL	NULL	#	#	
+3	UNION	t1	ALL	NULL	NULL	NULL	NULL	#	#	
+Warnings:
+Note	1003	/* select#1 */ select `d`.`id` AS `id` from (/* select#2 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` union all /* select#3 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` offset 1 rows) `d` where `d`.`id` = 2
+# A local LIMIT still allows pushdown into the other branch
+explain extended
+select * from ((select id from t1 limit 1) union all select id from t1) d
+where id=2;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	PRIMARY	<derived2>	ALL	NULL	NULL	NULL	NULL	#	#	Using where
+2	DERIVED	t1	ALL	NULL	NULL	NULL	NULL	#	#	
+3	UNION	t1	ALL	NULL	NULL	NULL	NULL	#	#	Using where
+Warnings:
+Note	1003	/* select#1 */ select `d`.`id` AS `id` from ((/* select#2 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` limit 1) union all /* select#3 */ select `test`.`t1`.`id` AS `id` from `test`.`t1` where `test`.`t1`.`id` = 2) `d` where `d`.`id` = 2
+drop table t1;
 # End of 11.4 tests

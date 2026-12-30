@@ -4883,4 +4883,38 @@ deallocate prepare s;
 drop table t1;
 set names default;
 
+--echo #
+--echo # MDEV-43815 Condition pushdown past a global LIMIT on UNION ALL
+--echo #
+
+# Exactly one predicate matches, whichever row the UNION ALL returns.
+--sorted_result
+select count(*) from (select 1 as id union all select 2 limit 1) d where id=1
+union all
+select count(*) from (select 1 as id union all select 2 limit 1) d where id=2;
+
+--sorted_result
+select count(*) from
+  (select 1 as id union all select 2 limit 1 offset 1) d where id=1
+union all
+select count(*) from
+  (select 1 as id union all select 2 limit 1 offset 1) d where id=2;
+
+create table t1 (id int);
+insert into t1 values (1),(2);
+
+--echo # A global OFFSET prevents pushdown into either branch
+--replace_column 9 # 10 #
+explain extended
+select * from (select id from t1 union all select id from t1 offset 1 rows) d
+where id=2;
+
+--echo # A local LIMIT still allows pushdown into the other branch
+--replace_column 9 # 10 #
+explain extended
+select * from ((select id from t1 limit 1) union all select id from t1) d
+where id=2;
+
+drop table t1;
+
 --echo # End of 11.4 tests
