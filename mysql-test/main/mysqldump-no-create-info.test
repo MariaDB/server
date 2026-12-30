@@ -1,0 +1,33 @@
+--source include/not_embedded.inc
+
+--echo # MDEV-5209: --tab with --no-create-info writes SQL only for triggers
+--let $dir= $MYSQLTEST_VARDIR/tmp/mdev5209
+--mkdir $dir
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1);
+CREATE TABLE t2 (a INT);
+CREATE TRIGGER tr2 BEFORE INSERT ON t2 FOR EACH ROW SET NEW.a = NEW.a + 1;
+
+--exec $MYSQL_DUMP --no-create-db --no-create-info --tab=$dir test t1 t2
+--error 1
+--file_exists $dir/t1.sql
+--cat_file $dir/t1.txt
+
+DROP TRIGGER tr2;
+--exec $MYSQL test < $dir/t2.sql
+INSERT INTO t2 VALUES (2);
+SELECT a FROM t2;
+
+--remove_file $dir/t1.txt
+--remove_file $dir/t2.txt
+--remove_file $dir/t2.sql
+
+# A normal tab dump must still report failure if it cannot create the schema.
+--mkdir $dir/t1.sql
+--disable_result_log
+--error 2
+--exec $MYSQL_DUMP --tab=$dir test t1 2>&1
+--enable_result_log
+--rmdir $dir/t1.sql
+--rmdir $dir
+DROP TABLE t1, t2;
