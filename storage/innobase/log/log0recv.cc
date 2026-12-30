@@ -5855,6 +5855,7 @@ dberr_t recv_sys_t::find_checkpoint_archived(lsn_t first_lsn, bool silent)
   }
   else
     buf= log_sys.buf;
+  const lsn_t last_lsn{first_lsn + log_sys.capacity()};
   uint16_t n_checkpoint= 0;
   {
     const uint64_t format{my_betoh64(*reinterpret_cast<const uint64_t*>(buf))};
@@ -5926,17 +5927,11 @@ dberr_t recv_sys_t::find_checkpoint_archived(lsn_t first_lsn, bool silent)
     if (end_lsn == recovery_start)
       recovery_start_checkpoint= checkpoint;
     ut_ad(lsn >= log_sys.get_first_lsn());
+    ut_ad(first_lsn <= log_sys.get_first_lsn());
     ut_d(found_checkpoint_end= lsn);
-    if (UNIV_LIKELY(lsn != log_sys.get_first_lsn()))
-      n_checkpoint++;
-    else
-    {
-      n_checkpoint= 4 * log_sys.is_encrypted();
-      if (byte *b= log_sys.checkpoint_buf)
-        memset(b + 32, 0, log_sys.write_size - 32);
-    }
+    n_checkpoint++;
 
-    if (first_lsn != log_sys.get_first_lsn())
+    if (lsn >= last_lsn)
     {
       /* This checkpoint spanned two files, and it therefore should be
       the last valid checkpoint in the file. Either
@@ -5944,7 +5939,11 @@ dberr_t recv_sys_t::find_checkpoint_archived(lsn_t first_lsn, bool silent)
       to the second file, or log_t::archived_mmap_switch_recovery_complete()
       switched both log_sys.log and log_sys.buf. */
       ut_ad(!log_sys.got_checkpoint());
-      log_sys.archived_switch_recovery_complete(true);
+      if (last_lsn == log_sys.get_first_lsn())
+        log_sys.archived_switch_recovery_complete(true);
+      n_checkpoint= 4 * log_sys.is_encrypted();
+      if (byte *b= log_sys.checkpoint_buf)
+        memset(b + 32, 0, log_sys.write_size - 32);
       break;
     }
 
@@ -5971,7 +5970,7 @@ dberr_t recv_sys_t::find_checkpoint_archived(lsn_t first_lsn, bool silent)
     return DB_CORRUPTION;
   }
 
-  if (recovery_start < log_sys.get_first_lsn());
+  if (recovery_start < first_lsn);
   else if (recovery_start_checkpoint)
     checkpoint= recovery_start_checkpoint, end_lsn= recovery_start;
   else

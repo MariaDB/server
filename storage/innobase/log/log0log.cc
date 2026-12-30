@@ -2183,7 +2183,7 @@ ATTRIBUTE_COLD void log_t::checkpoint_margin() noexcept
     const lsn_t max_age{checkpoint_age_max()};
     lsn_t lsn{get_lsn()};
 
-    if (last < lsn);
+    if (last + SIZE_OF_FILE_CHECKPOINT + 8 * is_encrypted() < lsn);
     else if (!archive)
     {
       if (lsn - last <= max_age || DBUG_IF("ib_log_checkpoint_avoid_hard"))
