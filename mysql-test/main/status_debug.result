@@ -105,6 +105,8 @@ a
 show status like '%rows%';
 Variable_name	Value
 Not_flushed_delayed_rows	0
+Partial_result_cache_rows_cached	0
+Partial_result_cache_rows_replayed	0
 Rows_read	8
 Rows_sent	5
 Rows_tmp_read	0

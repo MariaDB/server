@@ -980,7 +980,7 @@ The following specify which files/extra groups are read (specified before remain
  extended_keys, exists_to_in, orderby_uses_equalities, condition_pushdown_for_derived,
  split_materialized, condition_pushdown_for_subquery, rowid_filter,
  condition_pushdown_from_having, not_null_range_scan, hash_join_cardinality,
- cset_narrowing, sargable_casefold, reorder_outer_joins
+ cset_narrowing, sargable_casefold, reorder_outer_joins, partial_result_cache
  --optimizer-trace=name 
  Controls tracing of the Optimizer:
  optimizer_trace=option=val[,option=val...], where option
@@ -1232,6 +1232,18 @@ The following specify which files/extra groups are read (specified before remain
  --range-alloc-block-size=# 
  Allocation block size for storing ranges during
  optimization
+ --rds-partial-result-cache-cost-threshold=# 
+ Minimum estimated duplicate-key ratio for choosing the
+ experimental partial result cache unless forced
+ --rds-partial-result-cache-hit-ratio-frequency=# 
+ Miss-count interval for checking the experimental partial
+ result cache runtime hit ratio
+ --rds-partial-result-cache-max-mem-size=# 
+ Maximum memory in bytes available to the experimental
+ per-statement partial result cache
+ --rds-partial-result-cache-min-hit-ratio=# 
+ Minimum runtime hit ratio before the experimental partial
+ result cache switches to bypass mode
  --read-binlog-speed-limit=# 
  Maximum speed(KB/s) to read binlog from master (0 = no
  limit)
@@ -2070,6 +2082,10 @@ query-cache-type OFF
 query-cache-wlock-invalidate FALSE
 query-prealloc-size 32768
 range-alloc-block-size 4096
+rds-partial-result-cache-cost-threshold 0.5
+rds-partial-result-cache-hit-ratio-frequency 200
+rds-partial-result-cache-max-mem-size 16777216
+rds-partial-result-cache-min-hit-ratio 0.2
 read-binlog-speed-limit 0
 read-buffer-size 131072
 read-only OFF
