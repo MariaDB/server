@@ -15,6 +15,7 @@
 
 #include "my_global.h"
 #include "my_json_writer.h"
+#include <cmath>
 
 #if !defined(NDEBUG) || defined(JSON_WRITER_UNIT_TEST)
 
@@ -230,6 +231,16 @@ void Json_writer::add_size(longlong val)
 
 void Json_writer::add_double(double val)
 {
+  if (std::isnan(val))
+  {
+    add_str("NaN");
+    return;
+  }
+  if (std::isinf(val))
+  {
+    add_str(val > 0 ? "Infinity" : "-Infinity");
+    return;
+  }
   char buf[64];
   size_t len= my_snprintf(buf, sizeof(buf), "%-.11lg", val);
   add_unquoted_str(buf, len);
