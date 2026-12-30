@@ -1988,12 +1988,15 @@ dberr_t recv_sys_t::find_checkpoint()
           {
             last_checkpoint_no= log_sys.next_checkpoint_no;
             ut_ad(last_checkpoint_no >= uint16_t(4 * log_sys.is_encrypted()));
-            ut_ad(last_checkpoint_no <= uint16_t{log_t::START_OFFSET});
+            ut_ad(last_checkpoint_no <= uint16_t{log_t::START_OFFSET / 8});
             ut_ad((last_checkpoint_no == uint64_t(4 * log_sys.is_encrypted()))
                   == (found_checkpoint_end ==
                       log_sys.get_first_lsn() + log_sys.capacity()));
             if (!recovery_start || i == found_recovery_start)
               return DB_SUCCESS;
+            if (last_checkpoint_no == log_t::START_OFFSET / 8)
+              /* Any further checkpoints will overwrite the last slot. */
+              last_checkpoint_no= log_t::START_OFFSET / 8 - 1;
             log_sys.next_checkpoint_no= UINT16_MAX;
             if (buf)
             {
