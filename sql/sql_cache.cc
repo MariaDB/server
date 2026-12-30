@@ -346,6 +346,7 @@ TODO list:
 #include "probes_mysql.h"
 #include "transaction.h"
 #include "strfunc.h"
+#include "set_var.h"                            // Sys_last_query_stats_ptr
 #ifdef WITH_WSREP
 #include "wsrep_mysqld.h"
 #endif
@@ -1399,6 +1400,12 @@ void Query_cache::store_query(THD *thd, TABLE_LIST *tables_used)
     DBUG_PRINT("qcache", ("Do not work with transaction tracking"));
     DBUG_VOID_RETURN;
   }
+  /* The cached OK packet would have the statistics of the first run */
+  if (thd->session_tracker.sysvars.last_query_stats_tracked(thd))
+  {
+    DBUG_PRINT("qcache", ("Do not work with last_query_stats tracking"));
+    DBUG_VOID_RETURN;
+  }
 #endif //EMBEDDED_LIBRARY
 
 
@@ -1748,9 +1755,11 @@ Query_cache::send_result_to_client(THD *thd, char *org_sql, uint query_length)
     was added to the cache before tracking was turned on.
   */
 #ifndef EMBEDDED_LIBRARY
-  if (thd->variables.session_track_transaction_info != TX_TRACK_NONE)
+  if (thd->variables.session_track_transaction_info != TX_TRACK_NONE ||
+      thd->session_tracker.sysvars.last_query_stats_tracked(thd))
   {
-    DBUG_PRINT("qcache", ("Do not work with transaction tracking"));
+    DBUG_PRINT("qcache", ("Do not work with transaction or "
+                          "last_query_stats tracking"));
     goto err;
   }
 #endif //EMBEDDED_LIBRARY

@@ -8588,6 +8588,35 @@ void THD::set_last_commit_gtid(rpl_gtid &gtid)
 #endif
 }
 
+
+/*
+  Remember what the statement that is ending cost, for @@last_query_stats.
+  This is only done while the variable is named in
+  session_track_system_variables. Returns true if it was, so the
+  statistics go in this OK packet.
+*/
+bool THD::save_last_query_stats()
+{
+#ifndef EMBEDDED_LIBRARY
+  if (likely(!session_tracker.sysvars.last_query_stats_tracked(this)))
+    return false;
+  last_query_stats.query_time= microsecond_interval_timer() - start_utime;
+  last_query_stats.lock_time= utime_after_lock > start_utime ?
+                              utime_after_lock - start_utime : 0;
+  last_query_stats.rows_sent= get_sent_row_count();
+  last_query_stats.rows_examined= get_examined_row_count();
+  last_query_stats.tmp_tables= tmp_tables_used;
+  last_query_stats.tmp_disk_tables= tmp_tables_disk_used;
+  last_query_stats.query_plan_flags= query_plan_flags;
+  DBUG_EXECUTE_IF("last_query_stats_no_time",
+                  last_query_stats.query_time= last_query_stats.lock_time= 0;);
+  return session_tracker.sysvars.mark_as_changed(this,
+                                                 Sys_last_query_stats_ptr);
+#else
+  return false;
+#endif
+}
+
 void
 wait_for_commit::reinit()
 {

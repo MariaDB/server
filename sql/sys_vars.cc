@@ -2425,6 +2425,44 @@ static Sys_var_last_gtid Sys_last_gtid(
 
 export sys_var *Sys_last_gtid_ptr= &Sys_last_gtid; // for check changing
 
+static Sys_var_last_query_stats Sys_last_query_stats(
+       "last_query_stats", "Execution statistics of the last statement, "
+       "as a JSON object. Only filled while it is named in "
+       "session_track_system_variables, then it is sent in every OK "
+       "packet. It is not included by '*'",
+       READ_ONLY sys_var::ONLY_SESSION, NO_CMD_LINE);
+
+export sys_var *Sys_last_query_stats_ptr= &Sys_last_query_stats;
+
+const uchar *
+Sys_var_last_query_stats::session_value_ptr(THD *thd,
+                                            const LEX_CSTRING *base) const
+{
+  const THD::Last_query_stats &s= thd->last_query_stats;
+  char buf[512];
+  char *p;
+  int len= snprintf(buf, sizeof(buf),
+                    "{\"query_time\": %.6f, \"lock_time\": %.6f, "
+                    "\"rows_sent\": %llu, \"rows_examined\": %llu, "
+                    "\"tmp_tables\": %lu, \"tmp_disk_tables\": %lu, "
+                    "\"full_scan\": %s, \"full_join\": %s, "
+                    "\"filesort\": %s, \"filesort_on_disk\": %s}",
+                    ulonglong2double(s.query_time) / 1000000.0,
+                    ulonglong2double(s.lock_time) / 1000000.0,
+                    (ulonglong) s.rows_sent, (ulonglong) s.rows_examined,
+                    s.tmp_tables, s.tmp_disk_tables,
+                    s.query_plan_flags & QPLAN_FULL_SCAN ? "true" : "false",
+                    s.query_plan_flags & QPLAN_FULL_JOIN ? "true" : "false",
+                    s.query_plan_flags & QPLAN_FILESORT ? "true" : "false",
+                    s.query_plan_flags & QPLAN_FILESORT_DISK ? "true" : "false");
+  if (!(p= thd->strmake(buf, len)))
+  {
+    my_error(ER_OUT_OF_RESOURCES, MYF(0));
+    return NULL;
+  }
+  return (uchar *) p;
+}
+
 
 const uchar *
 Sys_var_last_gtid::session_value_ptr(THD *thd, const LEX_CSTRING *base) const
