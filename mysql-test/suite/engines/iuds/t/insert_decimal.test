@@ -715,9 +715,10 @@ SELECT count(*) as total_rows, min(c2) as min_value, max(c2) as max_value, sum(c
 SELECT count(*) as total_rows, min(c3) as min_value, max(c3) as max_value, sum(c3) as sum, avg(c3) as avg FROM t1;
 SELECT count(*) as total_rows, min(c1) as min_value, max(c1) as max_value, sum(c1) as sum, avg(c1) as avg FROM t2;
 SELECT count(*) as total_rows, min(c2) as min_value, max(c2) as max_value, sum(c2) as sum, avg(c2) as avg FROM t2;
-#SELECT below outputs 'inf' and 'infinity' for Linux/SunOS respectively
---replace_column 4 inf 5 inf
-SELECT count(*) as total_rows, min(c3) as min_value, max(c3) as max_value, sum(c3) as sum, avg(c3) as avg FROM t2;
+# SUM() over DOUBLE raises on overflow since MDEV-42747
+SELECT count(*) as total_rows, min(c3) as min_value, max(c3) as max_value FROM t2;
+--error ER_DATA_OUT_OF_RANGE
+SELECT sum(c3) as sum, avg(c3) as avg FROM t2;
 
 # Select using various access methods
 ## Full table scan ##
