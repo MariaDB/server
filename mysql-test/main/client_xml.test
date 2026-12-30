@@ -31,6 +31,26 @@ insert into t1 values (1, 2, 'a&b a<b a>b');
 --exec $MYSQL --xml test -e "select 1 limit 0"
 --exec $MYSQL --xml test -vv -e "select 1 limit 0"
 
+
+--echo # MDEV-25374: the XML declaration matches the result bytes
+--exec $MYSQL --default-character-set=utf8mb4 --xml test -e "SELECT _utf8mb4 0xE282AC AS currency" > $MYSQLTEST_VARDIR/tmp/client_xml_utf8.xml
+--exec $MYSQL --default-character-set=latin1 --xml test -e "SELECT _utf8mb4 0xE282AC AS currency" > $MYSQLTEST_VARDIR/tmp/client_xml_latin1.xml
+perl;
+  for my $charset (qw(utf8 latin1)) {
+    my $path = "$ENV{MYSQLTEST_VARDIR}/tmp/client_xml_${charset}.xml";
+    open my $file, '<:raw', $path or die "$path: $!";
+    my $declaration = <$file>;
+    my ($encoding) = $declaration =~ /encoding="([^"]+)"/;
+    while (my $line = <$file>) {
+      if (my ($value) = $line =~ /<field name="currency">([^<]+)<\/field>/) {
+        print "$charset ", ($encoding // "undeclared"), " ", unpack("H*", $value), "\n";
+      }
+    }
+  }
+EOF
+--remove_file $MYSQLTEST_VARDIR/tmp/client_xml_utf8.xml
+--remove_file $MYSQLTEST_VARDIR/tmp/client_xml_latin1.xml
+
 drop table t1;
 
 # Restore global concurrent_insert value

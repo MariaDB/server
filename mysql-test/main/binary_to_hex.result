@@ -79,7 +79,7 @@ c9: 0x000000000101000000000000000000F03F000000000000F03F
 
 #Print the table contents in xml format
 
-<?xml version="1.0"?>
+<?xml version="1.0" encoding="windows-1252"?>
 
 <resultset statement="SELECT * FROM t1" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <row>
@@ -94,7 +94,7 @@ c9: 0x000000000101000000000000000000F03F000000000000F03F
 	<field name="c9">0x000000000101000000000000000000F03F000000000000F03F</field>
   </row>
 </resultset>
-<?xml version="1.0"?>
+<?xml version="1.0" encoding="windows-1252"?>
 
 <resultset statement="SELECT * FROM t2" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <row>
