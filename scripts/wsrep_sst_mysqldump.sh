@@ -153,11 +153,12 @@ if [ ${SERVER_VERSION%%.*} -gt 5 ]; then
     fi
 fi
 
-# NOTE: we don't use --routines here because we're dumping mysql.proc table
+# Dump user routine definitions explicitly; retain local routines in system databases.
 MYSQLDUMP="$MYSQLDUMP$WSREP_SST_OPT_CONF_UNQUOTED $AUTH -S$WSREP_SST_OPT_SOCKET \
 --add-drop-database --add-drop-table --skip-add-locks --create-options \
 --disable-keys --extended-insert --skip-lock-tables --quick --set-charset \
---skip-comments --flush-privileges --all-databases --events"
+--skip-comments --flush-privileges --all-databases --events --dump-history \
+--routines --ignore-routine-database=mysql --ignore-routine-database=mtr"
 
 if [ $WSREP_SST_OPT_BYPASS -eq 0 ]
 then
