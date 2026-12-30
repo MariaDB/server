@@ -1,3 +1,5 @@
+--source inc.inc
+
 SET @saved_drop_before_replace= @@drop_before_create_or_replace;
 SET drop_before_create_or_replace=0;
 --error ER_NOT_SUPPORTED_YET
