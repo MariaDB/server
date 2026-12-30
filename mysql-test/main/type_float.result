@@ -92,7 +92,7 @@ show create table t2;
 Table	Create Table
 t2	CREATE TABLE `t2` (
   `col1` double DEFAULT NULL,
-  `col2` double(22,5) DEFAULT NULL,
+  `col2` double(316,5) DEFAULT NULL,
   `col3` double DEFAULT NULL,
   `col4` double DEFAULT NULL
 ) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
@@ -803,7 +803,7 @@ create or replace table t1 as select truncate(10.000000000001e1, 30) as t;
 show create table t1;
 Table	Create Table
 t1	CREATE TABLE `t1` (
-  `t` double(47,30) NOT NULL
+  `t` double(341,30) NOT NULL
 ) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
 create or replace table t1 as select truncate(10.000000000001e1, 31) as t;
 show create table t1;
@@ -1841,4 +1841,63 @@ d
 DROP TABLE t1;
 #
 # End of 10.11 tests
+#
+#
+# MDEV-43589 Out of range error in CREATE TABLE .. SELECT ROUND(double_col, N)
+#
+CREATE TABLE t1 (c1 DOUBLE, c2 DOUBLE UNSIGNED, c3 FLOAT);
+INSERT INTO t1 VALUES (1e308, 1.7e308, 3e38), (-1e308, 0, -3e38),(1.98765432, 19.8765432, 198.087654321);
+CREATE TABLE t2 SELECT
+ROUND(c1, 5) AS r_d5,
+ROUND(c1, 30) AS r_d30, 
+ROUND(c1, 31) AS r_d31,
+ROUND(c1, 32) As r_d32,
+ROUND(c1, 0) AS r_d0,
+TRUNCATE(c1, 5) AS t_d5,
+TRUNCATE(c1, 30) AS t_d30,
+TRUNCATE(c1, 31) AS t_d31,
+TRUNCATE(c1, 32) AS t_d32,
+ROUND(c2, 5) AS r_du5,
+ROUND(c2, 0) AS r_du0,
+ROUND(c3, 5) AS r_f5
+FROM t1;
+SHOW CREATE TABLE t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `r_d5` double(316,5) DEFAULT NULL,
+  `r_d30` double(341,30) DEFAULT NULL,
+  `r_d31` double DEFAULT NULL,
+  `r_d32` double DEFAULT NULL,
+  `r_d0` double(310,0) DEFAULT NULL,
+  `t_d5` double(316,5) DEFAULT NULL,
+  `t_d30` double(341,30) DEFAULT NULL,
+  `t_d31` double DEFAULT NULL,
+  `t_d32` double DEFAULT NULL,
+  `r_du5` double(315,5) unsigned DEFAULT NULL,
+  `r_du0` double(309,0) unsigned DEFAULT NULL,
+  `r_f5` double(46,5) DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+SELECT r_d5 + 0e0, r_d30 + 0e0, r_d31 + 0e0, r_d32 + 0e0, r_d0 + 0e0, t_d5 + 0e0, r_du5 + 0e0, r_du0 + 0e0, r_f5 + 0e0 FROM t2;
+r_d5 + 0e0	r_d30 + 0e0	r_d31 + 0e0	r_d32 + 0e0	r_d0 + 0e0	t_d5 + 0e0	r_du5 + 0e0	r_du0 + 0e0	r_f5 + 0e0
+1e308	1e308	1e308	1e308	1e308	1e308	1.7e308	1.7e308	3.0000000054977558e38
+-1e308	-1e308	-1e308	-1e308	-1e308	-1e308	0	0	-3.0000000054977558e38
+1.98765	1.9876543200000003	1.98765432	1.9876543199999999	2	1.98765	19.87654	20	198.08766
+SELECT * FROM t2 LIMIT 0;
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def	test	t2	t2	r_d5	r_d5	5	316	0	Y	32768	5	63
+def	test	t2	t2	r_d30	r_d30	5	341	0	Y	32768	30	63
+def	test	t2	t2	r_d31	r_d31	5	23	0	Y	32768	31	63
+def	test	t2	t2	r_d32	r_d32	5	23	0	Y	32768	31	63
+def	test	t2	t2	r_d0	r_d0	5	310	0	Y	32768	0	63
+def	test	t2	t2	t_d5	t_d5	5	316	0	Y	32768	5	63
+def	test	t2	t2	t_d30	t_d30	5	341	0	Y	32768	30	63
+def	test	t2	t2	t_d31	t_d31	5	23	0	Y	32768	31	63
+def	test	t2	t2	t_d32	t_d32	5	23	0	Y	32768	31	63
+def	test	t2	t2	r_du5	r_du5	5	315	0	Y	32800	5	63
+def	test	t2	t2	r_du0	r_du0	5	309	0	Y	32800	0	63
+def	test	t2	t2	r_f5	r_f5	5	46	0	Y	32768	5	63
+r_d5	r_d30	r_d31	r_d32	r_d0	t_d5	t_d30	t_d31	t_d32	r_du5	r_du0	r_f5
+DROP TABLE t1, t2;
+# 
+# End of 11.4 tests
 #
