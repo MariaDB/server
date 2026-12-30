@@ -84,6 +84,17 @@
 #define FLAGSTR(V,F) ((V)&(F)?#F" ":"")
 
 LOGGER logger;
+ulong log_message_counts[INFORMATION_LEVEL + 1];
+
+SHOW_VAR log_statistics[]= {
+  {"errors",   (char*) &log_message_counts[ERROR_LEVEL],       SHOW_LONG},
+  {"notes",    (char*) &log_message_counts[INFORMATION_LEVEL], SHOW_LONG},
+  {"warnings", (char*) &log_message_counts[WARNING_LEVEL],     SHOW_LONG},
+  {NullS, NullS, SHOW_LONG}
+};
+static_assert(array_elements(log_statistics) ==
+              array_elements(log_message_counts) + 1,
+              "one status variable for each log level");
 
 READ_ONLY_SYSVAR const char *log_bin_index= 0;
 READ_ONLY_SYSVAR const char *log_bin_basename= 0;
@@ -12055,6 +12066,9 @@ static void print_buffer_to_file(enum loglevel level, const char *buffer,
   }
 
   mysql_mutex_lock(&LOCK_error_log);
+
+  DBUG_ASSERT(level <= INFORMATION_LEVEL);
+  log_message_counts[level]++;
 
   skr= my_time(0);
   localtime_r(&skr, &tm_tmp);

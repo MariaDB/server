@@ -1,0 +1,68 @@
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-5194 Adding status Log_errors / Log_warnings
+--echo #
+
+SET @save_log_warnings= @@global.log_warnings;
+FLUSH GLOBAL STATUS;
+SHOW GLOBAL STATUS LIKE 'Log\_%';
+
+--echo # log_warnings=2: failed login is written to the error log and counted
+SET GLOBAL log_warnings= 2;
+--replace_result $MASTER_MYSOCK MASTER_SOCKET $MASTER_MYPORT MASTER_PORT
+--error ER_ACCESS_DENIED_ERROR
+--connect(con1,localhost,no_such_user,wrong,)
+--connection default
+SHOW GLOBAL STATUS LIKE 'Log\_%';
+
+--echo # log_warnings=1: failed login is not written, so not counted
+SET GLOBAL log_warnings= 1;
+--replace_result $MASTER_MYSOCK MASTER_SOCKET $MASTER_MYPORT MASTER_PORT
+--error ER_ACCESS_DENIED_ERROR
+--connect(con1,localhost,no_such_user,wrong,)
+--connection default
+SHOW GLOBAL STATUS LIKE 'Log\_%';
+
+--echo # FLUSH GLOBAL STATUS resets the counters
+FLUSH GLOBAL STATUS;
+SHOW GLOBAL STATUS LIKE 'Log\_%';
+
+SET GLOBAL log_warnings= @save_log_warnings;
+
+--echo # A failing event writes an [ERROR] and [Note] lines
+SET @save_event_scheduler= @@global.event_scheduler;
+CREATE TEMPORARY TABLE before_log
+  SELECT variable_name, variable_value FROM information_schema.global_status
+  WHERE variable_name LIKE 'LOG\_%';
+
+CREATE EVENT e_mdev5194 ON SCHEDULE AT CURRENT_TIMESTAMP
+  ON COMPLETION PRESERVE DISABLE ON SLAVE
+  DO SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT= 'mdev5194 event failure';
+ALTER EVENT e_mdev5194 ENABLE;
+SET GLOBAL event_scheduler= ON;
+let $wait_condition= SELECT COUNT(*) = 0 FROM information_schema.events
+  WHERE event_name='e_mdev5194' AND last_executed IS NULL;
+--source include/wait_condition.inc
+SET GLOBAL event_scheduler= OFF;
+
+let SEARCH_FILE= $MYSQLTEST_VARDIR/log/mysqld.1.err;
+let SEARCH_PATTERN= \[ERROR\] Event Scheduler: \[root@localhost\]\[test.e_mdev5194\] mdev5194 event failure;
+--source include/search_pattern_in_file.inc
+let SEARCH_PATTERN= \[Note\] Event Scheduler: \[root@localhost\]\[test.e_mdev5194\] At line 1;
+--source include/search_pattern_in_file.inc
+
+SELECT g.variable_name, g.variable_value - b.variable_value AS delta
+  FROM information_schema.global_status g JOIN before_log b USING (variable_name)
+  WHERE g.variable_name IN ('LOG_ERRORS','LOG_WARNINGS')
+  ORDER BY 1;
+SELECT g.variable_value - b.variable_value >= 2 AS notes_counted
+  FROM information_schema.global_status g JOIN before_log b USING (variable_name)
+  WHERE g.variable_name='LOG_NOTES';
+
+DROP EVENT e_mdev5194;
+DROP TEMPORARY TABLE before_log;
+SET GLOBAL event_scheduler= @save_event_scheduler;
+call mtr.add_suppression("mdev5194 event failure");
+
+--echo # End of 13.3 tests
