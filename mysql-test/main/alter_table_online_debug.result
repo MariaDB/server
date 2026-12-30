@@ -652,7 +652,7 @@ connection default;
 insert into t1 values (null),(null);
 set debug_sync= 'now signal goforit';
 connection con2;
-ERROR 01000: Data truncated for column 'a' at row 4
+ERROR 22000: Data truncated for column 'a' at row 4
 show create table t1;
 Table	Create Table
 t1	CREATE TABLE `t1` (

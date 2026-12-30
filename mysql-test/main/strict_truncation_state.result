@@ -1,0 +1,30 @@
+CREATE TABLE t_strict_state (n BIGINT, e ENUM('a','b'));
+SET sql_mode='';
+INSERT INTO t_strict_state VALUES ('12abc','a');
+Warnings:
+Warning	1265	Data truncated for column 'n' at row 1
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1265	Data truncated for column 'n' at row 1
+GET DIAGNOSTICS CONDITION 1 @state = RETURNED_SQLSTATE;
+SELECT @state;
+@state
+01000
+SET sql_mode='STRICT_ALL_TABLES';
+INSERT INTO t_strict_state VALUES ('12abc','a');
+ERROR 22000: Data truncated for column 'n' at row 1
+GET DIAGNOSTICS CONDITION 1 @state = RETURNED_SQLSTATE;
+SELECT @state;
+@state
+22000
+INSERT INTO t_strict_state VALUES (1,'x');
+ERROR 22000: Data truncated for column 'e' at row 1
+GET DIAGNOSTICS CONDITION 1 @state = RETURNED_SQLSTATE;
+SELECT @state;
+@state
+22000
+SELECT * FROM t_strict_state;
+n	e
+12	a
+DROP TABLE t_strict_state;
+SET sql_mode=DEFAULT;

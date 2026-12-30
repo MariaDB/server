@@ -175,11 +175,11 @@ INSERT INTO t1 SET c=NULL;
 INSERT INTO t2 SET c=NULL;
 INSERT INTO t3 SET c=NULL;
 ALTER TABLE t1 MODIFY c INT NOT NULL;
-ERROR 01000: Data truncated for column 'c' at row 1
+ERROR 22000: Data truncated for column 'c' at row 1
 ALTER TABLE t2 MODIFY c INT NOT NULL;
-ERROR 01000: Data truncated for column 'c' at row 1
+ERROR 22000: Data truncated for column 'c' at row 1
 ALTER TABLE t3 MODIFY c INT NOT NULL;
-ERROR 01000: Data truncated for column 'c' at row 1
+ERROR 22000: Data truncated for column 'c' at row 1
 UPDATE t1 SET c=0;
 UPDATE t2 SET c=0;
 UPDATE t3 SET c=0;

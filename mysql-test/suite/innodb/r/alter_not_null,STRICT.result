@@ -7,7 +7,7 @@ SELECT * FROM t1;
 f1
 NULL
 ALTER TABLE t1 CHANGE f1 f1 INT NOT NULL, ALGORITHM=COPY;
-ERROR 01000: Data truncated for column 'f1' at row 1
+ERROR 22000: Data truncated for column 'f1' at row 1
 SELECT * FROM t1;
 f1
 NULL
@@ -18,7 +18,7 @@ SELECT * FROM t1;
 f1
 NULL
 ALTER TABLE t1 CHANGE f1 f1 CHAR(10) NOT NULL, ALGORITHM=COPY;
-ERROR 01000: Data truncated for column 'f1' at row 1
+ERROR 22000: Data truncated for column 'f1' at row 1
 SELECT * FROM t1;
 f1
 NULL
@@ -29,7 +29,7 @@ SELECT * FROM t1;
 f1
 NULL
 ALTER TABLE t1 CHANGE f1 f1 VARCHAR(20) NOT NULL, ALGORITHM=COPY;
-ERROR 01000: Data truncated for column 'f1' at row 1
+ERROR 22000: Data truncated for column 'f1' at row 1
 SELECT * FROM t1;
 f1
 NULL
@@ -40,7 +40,7 @@ SELECT * FROM t1;
 f1
 NULL
 ALTER TABLE t1 CHANGE f1 f1 TEXT NOT NULL DEFAULT 'abc', ALGORITHM=COPY;
-ERROR 01000: Data truncated for column 'f1' at row 1
+ERROR 22000: Data truncated for column 'f1' at row 1
 SELECT * FROM t1;
 f1
 NULL
@@ -51,7 +51,7 @@ SELECT * FROM t1;
 f1	f2	f3
 2	2	NULL
 ALTER TABLE t1 CHANGE f3 f3 INT NOT NULL DEFAULT (f1 + f2), ALGORITHM=COPY;
-ERROR 01000: Data truncated for column 'f3' at row 1
+ERROR 22000: Data truncated for column 'f3' at row 1
 SELECT * FROM t1;
 f1	f2	f3
 2	2	NULL
@@ -62,7 +62,7 @@ SELECT * FROM t1;
 f1	b
 10	NULL
 ALTER TABLE t1 CHANGE b b TINYINT NOT NULL DEFAULT if(unix_timestamp()>1,1000,0), ALGORITHM=COPY;
-ERROR 01000: Data truncated for column 'b' at row 1
+ERROR 22000: Data truncated for column 'b' at row 1
 SELECT * FROM t1;
 f1	b
 10	NULL
@@ -106,7 +106,7 @@ SELECT * FROM t1;
 f1
 NULL
 ALTER TABLE t1 CHANGE f1 f1 INT NOT NULL, ALGORITHM=INPLACE;
-ERROR 01000: Data truncated for column 'f1' at row 1
+ERROR 22000: Data truncated for column 'f1' at row 1
 SELECT * FROM t1;
 f1
 NULL
@@ -117,7 +117,7 @@ SELECT * FROM t1;
 f1
 NULL
 ALTER TABLE t1 CHANGE f1 f1 CHAR(10) NOT NULL, ALGORITHM=INPLACE;
-ERROR 01000: Data truncated for column 'f1' at row 1
+ERROR 22000: Data truncated for column 'f1' at row 1
 SELECT * FROM t1;
 f1
 NULL
@@ -128,7 +128,7 @@ SELECT * FROM t1;
 f1
 NULL
 ALTER TABLE t1 CHANGE f1 f1 VARCHAR(20) NOT NULL, ALGORITHM=INPLACE;
-ERROR 01000: Data truncated for column 'f1' at row 1
+ERROR 22000: Data truncated for column 'f1' at row 1
 SELECT * FROM t1;
 f1
 NULL
@@ -139,7 +139,7 @@ SELECT * FROM t1;
 f1
 NULL
 ALTER TABLE t1 CHANGE f1 f1 TEXT NOT NULL DEFAULT 'abc', ALGORITHM=INPLACE;
-ERROR 01000: Data truncated for column 'f1' at row 1
+ERROR 22000: Data truncated for column 'f1' at row 1
 SELECT * FROM t1;
 f1
 NULL
@@ -150,7 +150,7 @@ SELECT * FROM t1;
 f1	f2	f3
 2	2	NULL
 ALTER TABLE t1 CHANGE f3 f3 INT NOT NULL DEFAULT (f1 + f2), ALGORITHM=INPLACE;
-ERROR 01000: Data truncated for column 'f3' at row 1
+ERROR 22000: Data truncated for column 'f3' at row 1
 SELECT * FROM t1;
 f1	f2	f3
 2	2	NULL
@@ -161,7 +161,7 @@ SELECT * FROM t1;
 f1	b
 10	NULL
 ALTER TABLE t1 CHANGE b b TINYINT NOT NULL DEFAULT if(unix_timestamp()>1,1000,0), ALGORITHM=INPLACE;
-ERROR 01000: Data truncated for column 'b' at row 1
+ERROR 22000: Data truncated for column 'b' at row 1
 SELECT * FROM t1;
 f1	b
 10	NULL

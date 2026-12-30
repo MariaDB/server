@@ -1754,7 +1754,7 @@ DROP PROCEDURE resignal_syntax;
 CREATE TABLE t1 (a VARCHAR(64)) ENGINE=InnoDB;
 INSERT INTO t1 VALUES ('foo'),(null);
 ALTER TABLE t1 ADD PRIMARY KEY(a), ALGORITHM=INPLACE;
-ERROR 01000: Data truncated for column 'a' at row 2
+ERROR 22000: Data truncated for column 'a' at row 2
 GET DIAGNOSTICS CONDITION 1 @n= ROW_NUMBER, @m= MESSAGE_TEXT;
 SELECT @n, @m;
 @n	@m

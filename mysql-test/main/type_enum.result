@@ -2617,9 +2617,9 @@ set sql_mode=default;
 set sql_mode=STRICT_ALL_TABLES;
 create table t1 (a enum('Value1', 'Value2') NOT NULL DEFAULT 'Value1');
 insert into t1 values ('0');
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 insert into t1 values (0);
-ERROR 01000: Data truncated for column 'a' at row 1
+ERROR 22000: Data truncated for column 'a' at row 1
 select * from t1;
 a
 drop table t1;
