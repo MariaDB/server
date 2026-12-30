@@ -3607,11 +3607,9 @@ void Table_map_log_event::print_columns(IO_CACHE *file,
                   TYPE_NAME_LEN, geometry_type);
 
     if (type_name[0] == '\0')
-    {
       my_b_printf(file, "INVALID_TYPE(%d)", real_type);
-      continue;
-    }
-    my_b_printf(file, "%s", type_name);
+    else
+      my_b_printf(file, "%s", type_name);
 
     // Print UNSIGNED for numeric column
     if (is_numeric_type(real_type) &&
