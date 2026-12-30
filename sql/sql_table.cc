@@ -13233,26 +13233,22 @@ copy_data_between_tables(THD *thd, TABLE *from, TABLE *to,
   else
   {
     /*
-      to->default_field was modified in-place, so we need to check to manually
-      add back missing fields.
+      to->default_field was modified in-place, so it only holds the new fields
+      with a DEFAULT. Rebuild the whole list from scratch, in field order.
+
+      The order matters: update_default_fields() evaluates the list from the
+      beginning, and a DEFAULT expression can refer to a field defined before
+      it, e.g. c INT DEFAULT (b + 1). If the new field c came first, it would
+      be evaluated before b and see b as NULL.
+
+      Include the same fields that parse_vcol_defs() puts in the list: fields
+      with a DEFAULT expression and fields with only an ON UPDATE default.
+      The list can't overflow, as it is rebuilt from the same set of fields.
     */
-    it.rewind();
+    dfield_ptr= to->default_field;
     for (Field **ptr= to->field; *ptr; ptr++)
     {
-      def= it++;
-
-      /*
-        New fields with a default_value already exist in to->default_field.
-        Here add the rest back: existing fields with any default, and new
-        fields with only ON UPDATE.
-      */
-      const bool is_new_field= def->field == nullptr;
-      const bool has_default= (*ptr)->default_value;
-      const bool has_update_default= (*ptr)->has_update_default_function();
-      const bool should_append= is_new_field
-                                    ? (!has_default && has_update_default)
-                                    : (has_default || has_update_default);
-      if (should_append)
+      if ((*ptr)->default_value || (*ptr)->has_update_default_function())
         *(dfield_ptr++)= *ptr;
     }
 
