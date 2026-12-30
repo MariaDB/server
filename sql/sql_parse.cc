@@ -1493,7 +1493,10 @@ static bool deny_updates_if_read_only_option(THD *thd, TABLE_LIST *all_tables)
   DBUG_ENTER("deny_updates_if_read_only_option");
   DBUG_ASSERT(!thd->slave_thread);              // Checked by caller
 
-  if (!opt_readonly)
+  const bool wsrep_applier= IF_WSREP(thd->wsrep_applier, 0);
+
+  /* Ignore read-only for wsrep applier threads also. */
+  if (!opt_readonly || wsrep_applier)
     DBUG_RETURN(FALSE);
 
   LEX *lex= thd->lex;
@@ -3681,7 +3684,8 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
 #endif /* HAVE_REPLICATION */
     /*
       When option readonly is set deny operations which change non-temporary
-      tables. Except for the replication thread and the 'super' users.
+      tables. Except for the replication thread, wsrep applier thread
+      and the 'super' users.
     */
     if (deny_updates_if_read_only_option(thd, all_tables))
     {

@@ -172,7 +172,8 @@ bool trans_begin(THD *thd, uint flags)
       Implicitly starting a RW transaction is allowed for backward
       compatibility.
     */
-    if (opt_readonly)
+    const bool wsrep_applier= IF_WSREP(thd->wsrep_applier, 0);
+    if (opt_readonly && !wsrep_applier)
     {
       if (!(thd->security_ctx->master_access & PRIV_IGNORE_READ_ONLY) ||
           opt_readonly == READONLY_NO_LOCK_NO_ADMIN)

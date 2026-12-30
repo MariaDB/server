@@ -3776,8 +3776,9 @@ public:
     This should happen only if all of the following is true
     - binlog format is either BINLOG_FORMAT_STMT or BINLOG_FORMAT_MIXED
       and the corresponding bit is set in binlog_format_for_create_temporary.
-    - The server is not in readonly mode or this is a slave thread.
-      - Slave threads are not affected by readonly in this case.
+    - The server is not in readonly mode or this is a slave or wsrep applier
+      thread.
+      - Slave and wsrep applier threads are not affected by readonly here.
 
     Note that CREATE TEMPORARY is always logged in STATEMENT from as
     temporary tables does not support ROW logging.
@@ -3789,7 +3790,7 @@ public:
   {
     return (((1ULL << variables.binlog_format) &
              variables.create_temporary_table_binlog_formats) &&
-            (!opt_readonly || slave_thread));
+            (!opt_readonly || slave_thread || IF_WSREP(wsrep_applier, 0)));
   }
   /**
     Determine if binlogging is disabled for this session
@@ -3840,7 +3841,9 @@ public:
   */
   inline bool check_read_only_with_error()
   {
+    const bool is_wsrep_applier= IF_WSREP(wsrep_applier, 0);
     if (likely(!opt_readonly) || slave_thread ||
+        is_wsrep_applier ||
         ((security_ctx->master_access & PRIV_IGNORE_READ_ONLY) &&
          opt_readonly != READONLY_NO_LOCK_NO_ADMIN))
       return false;
