@@ -1285,20 +1285,19 @@ bool mysql_derived_fill(THD *thd, LEX *lex, TABLE_LIST *derived)
   if (unit->executed && !derived_is_recursive &&
       (unit->uncacheable & UNCACHEABLE_DEPENDENT))
   {
-    if ((res= derived->table->file->ha_delete_all_rows()))
+    int error;
+    if (unlikely(error= derived->table->file->ha_delete_all_rows()))
+    {
+      derived->table->file->print_error(error, MYF(0));
+      res= TRUE;
       goto err;
-    JOIN *join= unit->first_select()->join;
-    join->first_record= false;
-    if (join->zero_result_cause)
+    }
+    /* st_select_lex_unit::optimize() resets the operands of a set operation */
+    if (!unit->is_unit_op() && unit->first_select()->join->reinit())
+    {
+      res= TRUE;
       goto err;
-
-    for (uint i= join->top_join_tab_count;
-         i < join->top_join_tab_count + join->aggr_tables;
-         i++)
-    { 
-      if ((res= join->join_tab[i].table->file->ha_delete_all_rows()))
-        goto err;
-    }   
+    }
   }
   
   if (derived_is_recursive)

@@ -4642,7 +4642,12 @@ JOIN::reinit()
       if (!tmp_table->is_created())
         continue;
       tmp_table->file->extra(HA_EXTRA_RESET_STATE);
-      tmp_table->file->ha_delete_all_rows();
+      int tmp_error= tmp_table->file->ha_delete_all_rows();
+      if (unlikely(tmp_error))
+      {
+        tmp_table->file->print_error(tmp_error, MYF(0));
+        DBUG_RETURN(1);
+      }
     }
   }
   clear_sj_tmp_tables(this);

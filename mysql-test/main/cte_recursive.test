@@ -4287,4 +4287,66 @@ select a from t1
                 intersect all select t1.a from t1 t except all select 9);
 drop table t1;
 
+--echo # MDEV-44765 Recursive CTE loses rows if the first SELECT of a UNION in a derived table reads an empty MyISAM table
+
+create table t1 (a int) engine=MyISAM;
+let $q= with recursive c(n) as
+  (select 1 union all
+   select * from (select a from t1 union all
+                  select n+1 from c where n < 4) t)
+select * from c;
+eval $q;
+eval prepare s from "$q";
+execute s;
+execute s;
+deallocate prepare s;
+drop table t1;
+
+with recursive c(n) as
+  (select 1 union all
+   select * from (select n+1 from c where 1=0 union all
+                  select n+1 from c where n < 4) t)
+select * from c;
+
+--echo # VALUES as the first operand
+with recursive c(n) as
+  (select 1 union
+   select * from (values (2) union all select n+1 from c where n < 4) t)
+select * from c;
+
+--echo # First operand with count(*), then with GROUP BY and a temporary table
+create table t1 (a int);
+insert into t1 values (1),(2);
+set standard_compliant_cte=0;
+with recursive c(n) as
+  (select 1 union
+   select * from (select count(*) from c where 1=0 union all
+                  select n+1 from c where n < 4) t)
+select * from c;
+with recursive c(n) as
+  (select 1 union all
+   select * from (select n+1 from c, t1 where n < 4 group by n+1, a*0 union all
+                  select a from t1 where a > 2) t)
+select * from c;
+
+--echo # A single SELECT: an aggregate over no rows returns a row in each iteration
+with recursive c(n) as
+  (select 1 union
+   select c.n+1 from c, (select count(*) as x from c where n > 100) t
+     where c.n < 4)
+select * from c;
+with recursive c(n) as
+  (select 1 union
+   select c.n+1+t.x from c left join
+     (select count(*) as x from c where 1=0) t on c.n > 0 where c.n < 4)
+select * from c;
+--echo # A derived table without a recursive reference is filled once
+with recursive c(n) as
+  (select 1 union
+   select c.n+1 from c, (select a from t1 where a < 2 group by a) t
+     where c.n < 4)
+select * from c;
+set standard_compliant_cte=default;
+drop table t1;
+
 --echo # End of 10.11 tests

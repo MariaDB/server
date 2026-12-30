@@ -566,6 +566,14 @@ id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 4	EXCEPT	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
 NULL	EXCEPT RESULT	<except6,4>	ALL	NULL	NULL	NULL	NULL	NULL	
 drop view v1;
+# The wrapped operand starts with VALUES and is filled in each iteration
+with recursive c(n) as (select 1 from dual union all select n+1 from c where n < 3 union all values (2) intersect all select n+1 from c where n < 3) select * from c;
+n
+1
+2
+2
+3
+3
 set sql_mode=default;
 deallocate prepare s;
 drop table t1, t2;

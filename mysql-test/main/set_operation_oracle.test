@@ -273,6 +273,9 @@ set sql_mode=oracle;
 select x from v1;
 explain select x from v1;
 drop view v1;
+--echo # The wrapped operand starts with VALUES and is filled in each iteration
+--sorted_result
+with recursive c(n) as (select 1 from dual union all select n+1 from c where n < 3 union all values (2) intersect all select n+1 from c where n < 3) select * from c;
 set sql_mode=default;
 deallocate prepare s;
 drop table t1, t2;
