@@ -2265,17 +2265,19 @@ ERROR 21000: Operand should contain 1 column(s)
 SELECT a FROM t1 WHERE a > ANY (SELECT a,2 FROM t1 WHERE b = 2);
 ERROR 21000: Operand should contain 1 column(s)
 SELECT a FROM t1 WHERE (1,2) > ANY (SELECT a,2 FROM t1 WHERE b = 2);
-ERROR 21000: Operand should contain 1 column(s)
+ERROR 42000: This version of MariaDB doesn't yet support 'this row comparison with ALL/ANY/SOME'
 SELECT a FROM t1 WHERE (1,2) > ALL (SELECT a FROM t1 WHERE b = 2);
 ERROR 21000: Operand should contain 1 column(s)
 SELECT a FROM t1 WHERE a > ALL (SELECT a,2 FROM t1 WHERE b = 2);
 ERROR 21000: Operand should contain 1 column(s)
 SELECT a FROM t1 WHERE (1,2) > ALL (SELECT a,2 FROM t1 WHERE b = 2);
-ERROR 21000: Operand should contain 1 column(s)
+ERROR 42000: This version of MariaDB doesn't yet support 'this row comparison with ALL/ANY/SOME'
 SELECT a FROM t1 WHERE (1,2) = ALL (SELECT a,2 FROM t1 WHERE b = 2);
-ERROR 21000: Operand should contain 1 column(s)
+ERROR 42000: This version of MariaDB doesn't yet support 'this row comparison with ALL/ANY/SOME'
 SELECT a FROM t1 WHERE (1,2) <> ANY (SELECT a,2 FROM t1 WHERE b = 2);
-ERROR 21000: Operand should contain 1 column(s)
+ERROR 42000: This version of MariaDB doesn't yet support 'this row comparison with ALL/ANY/SOME'
+SELECT (1,1) < SOME (SELECT 1,1);
+ERROR 42000: This version of MariaDB doesn't yet support 'this row comparison with ALL/ANY/SOME'
 SELECT a FROM t1 WHERE (1,2) = ANY (SELECT a FROM t1 WHERE b = 2);
 ERROR 21000: Operand should contain 2 column(s)
 SELECT a FROM t1 WHERE a = ANY (SELECT a,2 FROM t1 WHERE b = 2);
