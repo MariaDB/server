@@ -19,7 +19,7 @@ c1	_id
 3	3
 SET sql_mode="STRICT_ALL_TABLES";
 UPDATE t1 SET _id = 11 WHERE c1 = 1;
-ERROR 01000: Data truncated for column '_id' at row 1
+ERROR 22000: Data truncated for column '_id' at row 1
 SELECT * FROM t1;
 c1	_id
 1	1
