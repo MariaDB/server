@@ -28,3 +28,7 @@ CURRENT_SCHEMA,`sys`	CURRENT_SCHEMA,`sys`
 SELECT version_major() = sys.version_major() AS same_version;
 same_version
 1
+SELECT non_existent();
+ERROR 42000: FUNCTION test.non_existent does not exist
+EXECUTE IMMEDIATE non_existent();
+ERROR 42000: EXECUTE IMMEDIATE does not support subqueries or stored functions

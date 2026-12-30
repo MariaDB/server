@@ -168,6 +168,16 @@ bool Sql_path::resolve(THD *thd, sp_head *caller, sp_name *name,
       return false;
   }
 
+  /*
+    Keep the current schema as the unresolved routine's name when using
+    the default path. This preserves its diagnostics and routine tracking
+    after both default schemas have been searched.
+  */
+  if (!name->m_explicit_name && !name->m_db.str && m_count == 2 &&
+      is_cur_schema(0) && m_schemas[1].streq(Lex_ident_db("sys", 3)) &&
+      thd->db.str)
+    name->m_db= thd->copy_db_normalized();
+
   return false;
 }
 

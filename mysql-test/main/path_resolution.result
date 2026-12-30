@@ -30,7 +30,7 @@ SET @@path = DEFAULT;
 #
 USE test2;
 SELECT func();
-ERROR 42000: FUNCTION func does not exist
+ERROR 42000: FUNCTION test2.func does not exist
 #
 # type 1.4
 # sql_mode: DEFAULT | function | is unqualified
@@ -650,7 +650,7 @@ SET @@path = DEFAULT;
 #
 USE test2;
 CALL proc;
-ERROR 42000: PROCEDURE proc does not exist
+ERROR 42000: PROCEDURE test2.proc does not exist
 #
 # type 3.4
 # sql_mode: DEFAULT | procedure | is unqualified
@@ -1277,7 +1277,7 @@ SET @@path = DEFAULT;
 #
 USE test2;
 SELECT func();
-ERROR 42000: FUNCTION func does not exist
+ERROR 42000: FUNCTION test2.func does not exist
 #
 # type 5.4
 # sql_mode: ORACLE | function | is unqualified
@@ -2039,7 +2039,7 @@ SET @@path = DEFAULT;
 #
 USE test2;
 CALL proc;
-ERROR 42000: PROCEDURE proc does not exist
+ERROR 42000: PROCEDURE test2.proc does not exist
 #
 # type 7.4
 # sql_mode: ORACLE | procedure | is unqualified
@@ -2784,7 +2784,7 @@ USE `a,b`;
 CREATE FUNCTION func() RETURNS TEXT RETURN 'Invoke from Db: \"a,b\", Rt: func';
 USE test;
 SELECT func();
-ERROR 42000: FUNCTION func does not exist
+ERROR 42000: FUNCTION test.func does not exist
 SET PATH '`a,b`';
 SELECT func();
 func()

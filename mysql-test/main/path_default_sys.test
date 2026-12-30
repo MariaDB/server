@@ -16,3 +16,7 @@ SET GLOBAL path= DEFAULT;
 SET SESSION path= DEFAULT;
 SELECT @@global.path, @@session.path;
 SELECT version_major() = sys.version_major() AS same_version;
+--error ER_SP_DOES_NOT_EXIST
+SELECT non_existent();
+--error ER_SUBQUERIES_NOT_SUPPORTED
+EXECUTE IMMEDIATE non_existent();
