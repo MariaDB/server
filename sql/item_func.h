@@ -2737,7 +2737,8 @@ public:
     return name;
   }
   bool fix_length_and_dec(THD *thd) override;
-
+  table_map not_null_tables() const override { return 0; }
+  
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_field>(thd, this); }
