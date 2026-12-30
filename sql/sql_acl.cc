@@ -17177,9 +17177,28 @@ static void make_ssl_info(THD *thd, LEX_CSTRING salt, char *info)
 
   DBUG_ASSERT(thd->scramble[SCRAMBLE_LENGTH] == 0);
 
-  LEX_CUSTRING fp= ssl_acceptor_fingerprint();
-  my_sha256_multi(digest, salt.str, salt.length, thd->scramble,
-                  (size_t)SCRAMBLE_LENGTH, fp.str, fp.length, NULL);
+  /*
+    Sign with the digest of the certificate that was actually used for
+    this connection. With multiple certificates (see --ssl-cert-add) the
+    client can be served any of them, and it validates this signature
+    against the certificate it received, see sql-common/client.c.
+  */
+  {
+    uchar fp[256/8]= {0};
+    uint fplen= 0;
+    if (thd->vio_ok() && thd->net.vio->ssl_arg)
+    {
+      SSL *ssl= (SSL *) thd->net.vio->ssl_arg;
+      X509 *cert= SSL_get_certificate(ssl);
+      if (cert)
+      {
+        fplen= sizeof(fp);
+        X509_digest(cert, EVP_sha256(), fp, &fplen);
+      }
+    }
+    my_sha256_multi(digest, salt.str, salt.length, thd->scramble,
+                    (size_t)SCRAMBLE_LENGTH, fp, fplen, NULL);
+  }
   octet2hex(info, digest, sizeof(digest));
 
 #endif

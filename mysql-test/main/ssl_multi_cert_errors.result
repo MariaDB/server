@@ -1,0 +1,114 @@
+#
+# Test 1: --ssl-cert-add with nonexistent file
+#
+FOUND 1 /\[ERROR\] SSL error: Unable to get certificate/ in ssl_multi_cert_errors.err
+#
+# Test 2: --ssl-key-add with nonexistent file
+#
+FOUND 1 /\[ERROR\] SSL error: Unable to get private key/ in ssl_multi_cert_errors.err
+#
+# Test 3: --ssl-cert-add without --ssl-key-add (count mismatch)
+#
+FOUND 1 /Mismatched --ssl-cert-add/--ssl-key-add/ in ssl_multi_cert_errors.err
+#
+# Test 4: --ssl-key-add without --ssl-cert-add (count mismatch)
+#
+FOUND 1 /Mismatched --ssl-cert-add/--ssl-key-add/ in ssl_multi_cert_errors.err
+#
+# Test 5: too many certificates (SSL_MAX_CERTS exceeded)
+#
+FOUND 1 /Too many certificates specified \(max 3\)/ in ssl_multi_cert_errors.err
+#
+# Test 6: same cert type added twice, the last one wins
+# (server-new-cert has a different notAfter than server-cert)
+#
+# restart: --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-key.pem --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-new-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-new-key.pem
+connect  con1,localhost,root,,,,,SSL-CIPHER=ECDHE-RSA-AES128-GCM-SHA256;
+SHOW STATUS LIKE 'Ssl_server_not_after';
+Variable_name	Value
+Ssl_server_not_after	Apr 18 18:06:08 2046 GMT
+disconnect con1;
+connection default;
+#
+# Test 7: one valid cert-add + one invalid cert-add
+#
+FOUND 1 /\[ERROR\] SSL error: Unable to get certificate/ in ssl_multi_cert_errors.err
+#
+# Test 8: valid cert-add paired with a valid key that does not match it
+#
+FOUND 1 /\[ERROR\] SSL error: Private key does not match the certificate public key/ in ssl_multi_cert_errors.err
+#
+# Test 9: add an ECDSA pair alongside the default RSA one
+#
+# restart: --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	RSA, ECDSA
+#
+# Test 10: FLUSH SSL picks up certificate files changed on disk
+# (the added pair is copied into vardir, then replaced by an ECDSA pair)
+#
+# restart: --ssl-cert-add=MYSQLTEST_VARDIR/tmp-cert.pem --ssl-key-add=MYSQLTEST_VARDIR/tmp-key.pem
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	RSA
+FLUSH SSL;
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	RSA, ECDSA
+#
+# Test 11: --ssl-cert override + --ssl-cert-add (no interference)
+#
+# restart: --ssl-cert=MYSQL_TEST_DIR/std_data/server-cert.pem --ssl-key=MYSQL_TEST_DIR/std_data/server-key.pem --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	RSA, ECDSA
+#
+# Test 12: --ssl-cert-add then --ssl-cert resets the added certs
+# (like --plugin-load resets --plugin-load-add)
+#
+# restart: --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem --ssl-cert=MYSQL_TEST_DIR/std_data/server-cert.pem --ssl-key=MYSQL_TEST_DIR/std_data/server-key.pem
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	RSA
+#
+# Test 13: --ssl-cert=/--ssl-key= (empty) + adds, the first add
+# becomes the primary
+#
+# restart: --ssl-cert= --ssl-key= --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	ECDSA
+#
+# Test 14: all --ssl-cert-add before all --ssl-key-add
+# (only the position within each list matters, not the interleaving)
+#
+# restart: --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-new-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-new-key.pem
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	RSA, ECDSA
+#
+# Test 15: --ssl-cert-add/--ssl-key-add imply --ssl, like the other
+# ssl options, so they override an earlier --skip-ssl
+#
+# restart: --skip-ssl --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	RSA, ECDSA
+SHOW VARIABLES LIKE 'have_ssl';
+Variable_name	Value
+have_ssl	YES
+#
+# Test 16: an explicit --skip-ssl after the adds still disables SSL
+#
+# restart: --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem --skip-ssl
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	
+SHOW VARIABLES LIKE 'have_ssl';
+Variable_name	Value
+have_ssl	DISABLED
+#
+# Cleanup
+#
+# restart

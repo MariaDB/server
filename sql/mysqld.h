@@ -686,7 +686,6 @@ extern pthread_t signal_thread;
 
 #ifdef HAVE_OPENSSL
 extern struct st_VioSSLFd * ssl_acceptor_fd;
-extern LEX_CUSTRING ssl_acceptor_fingerprint();
 #endif /* HAVE_OPENSSL */
 
 /*
@@ -809,10 +808,12 @@ enum options_mysqld
   OPT_SSL_CA,
   OPT_SSL_CAPATH,
   OPT_SSL_CERT,
+  OPT_SSL_CERT_ADD,
   OPT_SSL_CIPHER,
   OPT_SSL_CRL,
   OPT_SSL_CRLPATH,
   OPT_SSL_KEY,
+  OPT_SSL_KEY_ADD,
   OPT_WANT_CORE,
   OPT_MYSQL_COMPATIBILITY,
   OPT_TLS_VERSION,

@@ -79,6 +79,14 @@ sub skip_combinations {
   $skip{'main/tlsv13.test'} = 'does not work with OpenSSL <= 1.1.1'
     unless $ssl_lib =~ /WolfSSL/ or $openssl_ver ge "3.0.0";
 
+  # --ssl-cert-add/--ssl-key-add are only available with OpenSSL
+  $skip{'main/ssl_multi_cert.test'} =
+  $skip{'main/ssl_multi_cert_tlsv13.test'} =
+  $skip{'main/ssl_multi_cert_chain.test'} =
+  $skip{'main/ssl_multi_cert_selfsigned.test'} =
+  $skip{'main/ssl_multi_cert_errors.test'} = 'Requires OpenSSL'
+    unless $openssl_ver;
+
   sub utf8_command_line_ok() {
    if (IS_WINDOWS) {
      # Can use UTF8 on command line since Windows 10 1903 (10.0.18362)
