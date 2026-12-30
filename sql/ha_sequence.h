@@ -144,10 +144,6 @@ public:
   { return file->delete_table(name); }
   int rename_table(const char *from, const char *to) override
   { return file->rename_table(from, to); }
-  void unbind_psi() override
-  { file->unbind_psi(); }
-  void rebind_psi() override
-  { file->rebind_psi(); }
   int discard_or_import_tablespace(my_bool discard) override;
   bool auto_repair(int error) const override
   { return file->auto_repair(error); }
