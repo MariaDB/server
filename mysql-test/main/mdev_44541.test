@@ -1,0 +1,15 @@
+--echo #
+--echo # MDEV-44541: Item_cache_int::val_real() must preserve unsigned_flag
+--echo #
+CREATE TABLE t1 (c1 INT NOT NULL, PRIMARY KEY (c1));
+INSERT INTO t1 VALUES (5);
+
+SELECT NOT ((~ EXISTS (SELECT 1 FROM t1))
+            BETWEEN (('06' - INTERVAL '1' SECOND) / c1) AND 9) AS sel_val
+FROM t1;
+
+SELECT COUNT(*) AS cnt FROM t1
+WHERE NOT ((~ EXISTS (SELECT 1 FROM t1))
+           BETWEEN (('06' - INTERVAL '1' SECOND) / c1) AND 9);
+
+DROP TABLE t1;
