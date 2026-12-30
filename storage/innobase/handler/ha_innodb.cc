@@ -16289,7 +16289,10 @@ ha_innobase::extra(
 		m_prebuilt->table->skip_alter_undo =
 			dict_table_t::NORMAL_UNDO;
 
-		if (dberr_t err= trx->bulk_insert_apply<TRX_DDL_BULK>()) {
+		dberr_t err = trx->bulk_insert_apply<TRX_DDL_BULK>();
+		DBUG_EXECUTE_IF("ddl_end_copy_fail",
+				err = DB_OUT_OF_FILE_SPACE;);
+		if (err) {
 			trx->rollback();
 			return convert_error_code_to_mysql(
 				 err, m_prebuilt->table->flags,

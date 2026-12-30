@@ -83,4 +83,18 @@ SHOW CREATE TABLE t1;
 SELECT * FROM t1;
 drop table t1;
 --list_files $MYSQLD_DATADIR/test
+
+--echo #
+--echo #  MDEV-44086 Rows are lost when REBUILD, ADD, COALESCE or
+--echo #    REORGANIZE PARTITION is interrupted
+--echo #
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB PARTITION BY
+                HASH(a) PARTITIONS 2;
+INSERT INTO t1 VALUES (1),(2),(3),(4);
+--error ER_RECORD_FILE_FULL
+SET STATEMENT debug_dbug='+d,ddl_end_copy_fail' FOR
+ALTER TABLE t1 REBUILD PARTITION p0, p1;
+SELECT COUNT(*) FROM t1;
+CHECK TABLE t1;
+DROP TABLE t1;
 SET DEBUG_SYNC = 'RESET';
