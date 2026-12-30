@@ -1243,3 +1243,21 @@ bool wsrep_max_ws_rows_check(sys_var *self, THD* thd, set_var* var)
   }
   return false;
 }
+
+extern ulonglong opt_read_binlog_speed_limit;
+
+bool wsrep_check_read_binlog_speed_limit(sys_var *self, THD* thd, set_var* var)
+{
+  ulonglong new_speed_limit= var->save_result.ulonglong_value;
+
+  if (new_speed_limit && WSREP(thd))
+  {
+    var->save_result.ulonglong_value = 0ULL;
+    opt_read_binlog_speed_limit = 0ULL;
+    push_warning(thd, Sql_condition::WARN_LEVEL_WARN,
+                 ER_WRONG_VALUE_FOR_VAR,
+                 "Setting 'read_binlog_speed_limit' has no effect because "
+                 "wsrep is on");
+  }
+  return false;
+}

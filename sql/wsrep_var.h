@@ -114,6 +114,7 @@ extern bool wsrep_gtid_domain_id_update      UPDATE_ARGS;
 
 extern bool wsrep_mode_check                 CHECK_ARGS;
 extern bool wsrep_forced_binlog_format_check CHECK_ARGS;
+extern bool wsrep_check_read_binlog_speed_limit CHECK_ARGS;
 #else  /* WITH_WSREP */
 
 #define wsrep_provider_init(X)
