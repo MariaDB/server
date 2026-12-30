@@ -8418,6 +8418,266 @@ err:
 }
 
 
+TABLE *find_fk_open_table(THD *thd, const char *db, size_t db_len,
+                          const char *table, size_t table_len);
+
+struct Fk_hlindex_ref
+{
+  TABLE *table;
+  uchar *ref;
+};
+
+static bool find_fk_child_index(TABLE *child, List<LEX_CSTRING> &fk_fields,
+                                uint *idx_out)
+{
+  const uint n_fields= fk_fields.elements;
+  for (uint k= 0; k < child->s->keys; k++)
+  {
+    const KEY &key= child->key_info[k];
+    if (key.user_defined_key_parts < n_fields)
+      continue;
+    List_iterator_fast<LEX_CSTRING> it(fk_fields);
+    bool match= true;
+    for (uint i= 0; i < n_fields; i++)
+    {
+      const LEX_CSTRING *fname= it++;
+      if (!system_charset_info->streq(key.key_part[i].field->field_name,
+                                      *fname))
+      {
+        match= false;
+        break;
+      }
+    }
+    if (match)
+    {
+      *idx_out= k;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool prepare_fk_child_key(TABLE *parent, const uchar *parent_buf,
+                                 TABLE *child, FOREIGN_KEY_INFO *fk,
+                                 uint fk_idx, uchar *key_buf)
+{
+  const my_ptrdiff_t parent_off= parent_buf - parent->record[0];
+  MY_BITMAP *old_p_read= dbug_tmp_use_all_columns(parent, &parent->read_set);
+  MY_BITMAP *old_c_write= dbug_tmp_use_all_columns(child, &child->write_set);
+
+  List_iterator_fast<LEX_CSTRING> ref_it(fk->referenced_fields);
+  List_iterator_fast<LEX_CSTRING> fk_it(fk->foreign_fields);
+  const LEX_CSTRING *rname, *fname;
+  bool ok= true;
+
+  while ((rname= ref_it++) && (fname= fk_it++))
+  {
+    Field *rf= parent->find_field_by_name(rname);
+    Field *cf= child->find_field_by_name(fname);
+    if (!rf || !cf)
+    {
+      ok= false;
+      break;
+    }
+    rf->move_field_offset(parent_off);
+    const bool is_null= rf->is_null();
+    if (!is_null)
+      field_conv(cf, rf);
+    rf->move_field_offset(-parent_off);
+    if (is_null)
+    {
+      ok= false;
+      break;
+    }
+    cf->set_notnull();
+  }
+
+  dbug_tmp_restore_column_map(&child->write_set, old_c_write);
+  dbug_tmp_restore_column_map(&parent->read_set, old_p_read);
+
+  if (ok)
+  {
+    const KEY &key= child->key_info[fk_idx];
+    uint key_len= 0;
+    const uint n_fields= fk->foreign_fields.elements;
+    for (uint i= 0; i < n_fields; i++)
+      key_len+= key.key_part[i].store_length;
+    key_copy(key_buf, child->record[0], &key, key_len);
+  }
+  return ok;
+}
+
+static uint fk_prefix_key_length(const KEY &key, uint n_fields)
+{
+  uint len= 0;
+  for (uint i= 0; i < n_fields; i++)
+    len+= key.key_part[i].store_length;
+  return len;
+}
+
+int collect_fk_cascade_hlindex_refs(THD *thd, TABLE *parent,
+                                    const uchar *parent_buf,
+                                    bool is_delete,
+                                    Dynamic_array<Fk_hlindex_ref> &refs)
+{
+  if (!parent->file->referenced_by_foreign_key())
+    return 0;
+
+  List<FOREIGN_KEY_INFO> fk_list;
+  parent->file->get_parent_foreign_key_list(thd, &fk_list);
+  if (unlikely(thd->is_error()))
+    return 1;
+
+  List_iterator_fast<FOREIGN_KEY_INFO> it(fk_list);
+  FOREIGN_KEY_INFO *fk;
+  while ((fk= it++))
+  {
+    const enum_fk_option opt= is_delete ? fk->delete_method : fk->update_method;
+    if (opt != FK_OPTION_CASCADE)
+      continue;
+
+    TABLE *child= find_fk_open_table(thd, fk->foreign_db->str,
+                                     fk->foreign_db->length,
+                                     fk->foreign_table->str,
+                                     fk->foreign_table->length);
+    if (!child || (!child->s->hlindexes() &&
+                   !child->file->referenced_by_foreign_key()))
+      continue;
+
+    uint fk_idx= 0;
+    if (!find_fk_child_index(child, fk->foreign_fields, &fk_idx))
+      continue;
+
+    const uint n_fields= fk->foreign_fields.elements;
+    const uint key_len= fk_prefix_key_length(child->key_info[fk_idx], n_fields);
+    uchar *key_buf= reinterpret_cast<uchar *>(thd->alloc(key_len));
+    if (!key_buf)
+      return 1;
+
+    if (!prepare_fk_child_key(parent, parent_buf, child, fk, fk_idx, key_buf))
+      continue;
+
+    handler *h= child->file;
+    if (child == parent || h->inited != handler::NONE)
+    {
+      if (h->lookup_handler == h && h->create_lookup_handler())
+        return 1;
+      h= h->lookup_handler;
+    }
+
+    if (h->ha_index_init(fk_idx, false))
+      return 1;
+
+    int res= h->ha_index_read_map(child->record[0], key_buf,
+                                  make_prev_keypart_map(n_fields),
+                                  HA_READ_KEY_EXACT);
+    while (!res)
+    {
+      if (child->file->referenced_by_foreign_key() &&
+          collect_fk_cascade_hlindex_refs(thd, child, child->record[0],
+                                          is_delete, refs))
+      {
+        h->ha_index_end();
+        return 1;
+      }
+      if (child->s->hlindexes())
+      {
+        h->position(child->record[0]);
+        uchar *ref_copy= static_cast<uchar *>(thd->memdup(h->ref, h->ref_length));
+        if (!ref_copy)
+        {
+          h->ha_index_end();
+          return 1;
+        }
+        refs.append(Fk_hlindex_ref{child, ref_copy});
+      }
+      res= h->ha_index_next_same(child->record[0], key_buf, key_len);
+    }
+    h->ha_index_end();
+    if (res != HA_ERR_KEY_NOT_FOUND && res != HA_ERR_END_OF_FILE)
+      return 1;
+  }
+  return 0;
+}
+
+int apply_fk_cascade_hlindex_updates(THD *thd, TABLE *parent,
+                                     const uchar *new_buf)
+{
+  if (!parent->file->referenced_by_foreign_key())
+    return 0;
+
+  List<FOREIGN_KEY_INFO> fk_list;
+  parent->file->get_parent_foreign_key_list(thd, &fk_list);
+  if (unlikely(thd->is_error()))
+    return 1;
+
+  List_iterator_fast<FOREIGN_KEY_INFO> it(fk_list);
+  FOREIGN_KEY_INFO *fk;
+  while ((fk= it++))
+  {
+    if (fk->update_method != FK_OPTION_CASCADE)
+      continue;
+
+    TABLE *child= find_fk_open_table(thd, fk->foreign_db->str,
+                                     fk->foreign_db->length,
+                                     fk->foreign_table->str,
+                                     fk->foreign_table->length);
+    if (!child || (!child->s->hlindexes() &&
+                   !child->file->referenced_by_foreign_key()))
+      continue;
+
+    uint fk_idx= 0;
+    if (!find_fk_child_index(child, fk->foreign_fields, &fk_idx))
+      continue;
+
+    const uint n_fields= fk->foreign_fields.elements;
+    const uint key_len= fk_prefix_key_length(child->key_info[fk_idx], n_fields);
+    uchar *key_buf= reinterpret_cast<uchar *>(thd->alloc(key_len));
+    if (!key_buf)
+      return 1;
+
+    if (!prepare_fk_child_key(parent, new_buf, child, fk, fk_idx, key_buf))
+      continue;
+
+    handler *h= child->file;
+    if (child == parent || h->inited != handler::NONE)
+    {
+      if (h->lookup_handler == h && h->create_lookup_handler())
+        return 1;
+      h= h->lookup_handler;
+    }
+
+    if (h->ha_index_init(fk_idx, false))
+      return 1;
+
+    int res= h->ha_index_read_map(child->record[0], key_buf,
+                                  make_prev_keypart_map(n_fields),
+                                  HA_READ_KEY_EXACT);
+    while (!res)
+    {
+      if (child->s->hlindexes())
+      {
+        if (child->open_hlindexes_for_write() || child->hlindexes_on_insert())
+        {
+          h->ha_index_end();
+          return 1;
+        }
+      }
+      if (child->file->referenced_by_foreign_key() &&
+          apply_fk_cascade_hlindex_updates(thd, child, child->record[0]))
+      {
+        h->ha_index_end();
+        return 1;
+      }
+      res= h->ha_index_next_same(child->record[0], key_buf, key_len);
+    }
+    h->ha_index_end();
+    if (res != HA_ERR_KEY_NOT_FOUND && res != HA_ERR_END_OF_FILE)
+      return 1;
+  }
+  return 0;
+}
+
 int handler::ha_update_row(const uchar *old_data, const uchar *new_data)
 {
   int error;
@@ -8431,6 +8691,13 @@ int handler::ha_update_row(const uchar *old_data, const uchar *new_data)
 
   if (!(ha_table_flags() & HA_CHECK_UNIQUE_AFTER_WRITE) &&
       (error= ha_check_inserver_constraints(old_data, new_data)))
+    return error;
+
+  Dynamic_array<Fk_hlindex_ref> fk_refs(ha_thd()->mem_root);
+  if (unlikely(table->file->referenced_by_foreign_key()) &&
+      !(ha_thd()->variables.option_bits & OPTION_NO_FOREIGN_KEY_CHECKS) &&
+      (error= collect_fk_cascade_hlindex_refs(ha_thd(), table, old_data,
+                                              false, fk_refs)))
     return error;
 
   MYSQL_UPDATE_ROW_START(table_share->db.str, table_share->table_name.str);
@@ -8464,6 +8731,17 @@ int handler::ha_update_row(const uchar *old_data, const uchar *new_data)
   }
 
   if ((error= table->hlindexes_on_update()))
+    return error;
+
+  for (size_t i= 0; i < fk_refs.elements(); i++)
+  {
+    Fk_hlindex_ref &r= fk_refs.at(i);
+    if ((error= r.table->open_hlindexes_for_write()) ||
+        (error= r.table->hlindexes_on_delete_ref(r.ref)))
+      return error;
+  }
+  if (fk_refs.elements() &&
+      (error= apply_fk_cascade_hlindex_updates(ha_thd(), table, new_data)))
     return error;
 
   rows_stats.updated++;
@@ -8531,6 +8809,13 @@ int handler::ha_delete_row(const uchar *buf)
   */
   DBUG_ASSERT(buf == table->record[0] || buf == table->record[1]);
 
+  Dynamic_array<Fk_hlindex_ref> fk_refs(ha_thd()->mem_root);
+  if (unlikely(table->file->referenced_by_foreign_key()) &&
+      !(ha_thd()->variables.option_bits & OPTION_NO_FOREIGN_KEY_CHECKS) &&
+      (error= collect_fk_cascade_hlindex_refs(ha_thd(), table, buf,
+                                              true, fk_refs)))
+    return error;
+
   MYSQL_DELETE_ROW_START(table_share->db.str, table_share->table_name.str);
   mark_trx_read_write();
   increment_statistics(&SSV::ha_delete_count);
@@ -8542,6 +8827,13 @@ int handler::ha_delete_row(const uchar *buf)
   MYSQL_DELETE_ROW_DONE(error);
   if (likely(!error) && !(error= table->hlindexes_on_delete(buf)))
   {
+    for (size_t i= 0; i < fk_refs.elements(); i++)
+    {
+      Fk_hlindex_ref &r= fk_refs.at(i);
+      if ((error= r.table->open_hlindexes_for_write()) ||
+          (error= r.table->hlindexes_on_delete_ref(r.ref)))
+        return error;
+    }
     rows_stats.deleted++;
     error= binlog_log_row(buf, 0,
                           Delete_rows_log_event::binlog_row_logging_function);

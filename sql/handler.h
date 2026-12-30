@@ -5211,6 +5211,8 @@ private:
   bool check_table_binlog_row_based_internal();
 
   int create_lookup_handler();
+  friend int collect_fk_cascade_hlindex_refs(THD *, TABLE *, const uchar *, bool, Dynamic_array<struct Fk_hlindex_ref> &);
+  friend int apply_fk_cascade_hlindex_updates(THD *, TABLE *, const uchar *);
   void alloc_lookup_buffer();
   int check_duplicate_long_entry_key(const uchar *new_rec, uint key_no);
   /** PRIMARY KEY/UNIQUE WITHOUT OVERLAPS check */
