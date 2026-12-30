@@ -306,3 +306,34 @@ INSERT INTO t1 (c1) VALUES (1);
 SELECT c1 FROM t1 WHERE c1 NOT LIKE c1;
 SELECT c1 FROM t1 WHERE c1 LIKE c1;
 DROP TABLE t1;
+
+--echo #
+--echo # MDEV-43820 LIKE and NOT LIKE compared as identical expressions
+--echo #
+CREATE TABLE t1 (a INT, b INT NOT NULL);
+INSERT INTO t1 VALUES (1,1), (2,2), (NULL,3);
+SELECT a FROM t1 WHERE (a NOT LIKE a) <> (a LIKE a) ORDER BY a;
+SELECT a FROM t1 WHERE (a NOT LIKE a) < (a LIKE a) ORDER BY a;
+SELECT b FROM t1 WHERE (b NOT LIKE b) = (b LIKE b);
+DROP TABLE t1;
+
+SET NAMES latin1;
+CREATE TABLE t1 (s VARCHAR(8));
+INSERT INTO t1 VALUES ('x_'), ('x!_'), (NULL);
+SELECT s FROM t1 WHERE (s NOT LIKE 'x%') <=> (s LIKE 'x%');
+SELECT s FROM t1
+  WHERE (s NOT LIKE 'x!_' ESCAPE '!') > (s LIKE 'x!_' ESCAPE '!');
+
+# Different escape characters, including the default escape.
+SELECT s FROM t1
+  WHERE (s LIKE 'x!_' ESCAPE '!') <> (s LIKE 'x!_' ESCAPE '#')
+  ORDER BY BINARY s;
+SELECT s FROM t1
+  WHERE (s LIKE 'x!_' ESCAPE '!') <> (s LIKE 'x!_')
+  ORDER BY BINARY s;
+
+# Identical escape expressions must still match before GROUP BY is fixed.
+SET STATEMENT sql_mode='ONLY_FULL_GROUP_BY' FOR
+SELECT s LIKE 'xa_' ESCAPE CONCAT('a') AS matched
+  FROM t1 GROUP BY s LIKE 'xa_' ESCAPE CONCAT('a') ORDER BY matched;
+DROP TABLE t1;

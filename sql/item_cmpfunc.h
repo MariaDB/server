@@ -2989,6 +2989,7 @@ public:
 
   Sql_mode_dependency value_depends_on_sql_mode() const override;
   bool val_bool() override;
+  bool eq(const Item *item, const Eq_config &config) const override;
   enum Functype functype() const override { return LIKE_FUNC; }
   void print(String *str, enum_query_type query_type) override;
   CHARSET_INFO *compare_collation() const override
