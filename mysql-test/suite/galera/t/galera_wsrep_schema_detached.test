@@ -4,11 +4,6 @@
 --let $galera_version=26.4.29
 source ../wsrep/include/check_galera_version.inc;
 
-# Save original auto_increment_offset values.
---let $node_1=node_1
---let $node_2=node_2
---source include/auto_increment_offset_save.inc
-
 --connection node_1
 
 call mtr.add_suppression("WSREP: async IST sender failed to serve");
@@ -39,6 +34,9 @@ SELECT 1;
 DELETE FROM mysql.wsrep_allowlist;
 
 --connection node_2
+# Wait until node_2 has rejoined and is synced, so that it is not killed
+# while a state transfer to it is in progress.
+--source include/galera_wait_ready.inc
 --source include/kill_galera.inc
 
 --connection node_1
@@ -49,6 +47,12 @@ SELECT COUNT(*) AS EXPECT_1 FROM mysql.wsrep_cluster;
 SELECT COUNT(*) AS EXPECT_1 FROM mysql.wsrep_cluster_members;
 
 --connection node_2
+# node_2 was killed, so it restarts with an unknown position and needs
+# a full SST. On a loaded machine the restart does not reach the synced
+# state within the default 60 seconds. mysql-test-run.pl still limits
+# the SST itself, which runs before the server writes its pid file, to
+# its server start timeout (180 seconds by default).
+--let $galera_wait_ready_timeout=300
 --source include/start_mysqld.inc
 
 --connection node_1
@@ -65,5 +69,4 @@ SELECT COUNT(*) AS EXPECT_0 FROM mysql.wsrep_streaming_log;
 SELECT COUNT(*) AS EXPECT_1 FROM mysql.wsrep_cluster;
 SELECT COUNT(*) AS EXPECT_2 FROM mysql.wsrep_cluster_members;
 
-# Cleanup
---source include/auto_increment_offset_restore.inc
+--source include/galera_end.inc

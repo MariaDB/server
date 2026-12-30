@@ -34,3 +34,5 @@ SET GLOBAL wsrep_slave_threads = DEFAULT;
 connection node_1a;
 SET GLOBAL DEBUG_DBUG=NULL;
 SET DEBUG_SYNC = "RESET";
+disconnect node_2;
+disconnect node_1;

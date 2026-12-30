@@ -245,3 +245,5 @@ f1	f2
 29	1
 DROP TABLE t1;
 DROP SEQUENCE s;
+disconnect node_2;
+disconnect node_1;

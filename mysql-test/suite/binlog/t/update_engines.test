@@ -1,0 +1,77 @@
+--source include/have_log_bin.inc
+--source include/have_innodb.inc
+--source include/have_binlog_format_row.inc
+
+--echo #
+--echo # MDEV-43946 UPDATE and INSERT ... ON DUPLICATE KEY UPDATE with
+--echo # unchanged values count rows as changed on versioned tables
+--echo #
+--echo # UPDATE of a system versioned table that sets only
+--echo # WITHOUT SYSTEM VERSIONING columns
+--echo #
+--echo # No history row is created. A row that has the same values is not
+--echo # changed: it is not counted as changed and no row event is logged,
+--echo # as it is for a table which is not versioned.
+--echo #
+
+create table t1 (a int, b int without system versioning) with system versioning;
+insert into t1 values (1,1),(2,2);
+--enable_info
+--echo # The same values
+--let $pos= query_get_value(SHOW MASTER STATUS, Position, 1)
+update t1 set b=b;
+--source include/show_logged_row_statements.inc
+
+--echo # Different values
+--let $pos= query_get_value(SHOW MASTER STATUS, Position, 1)
+update t1 set b=b+10;
+--source include/show_logged_row_statements.inc
+
+--echo # A versioned column is set to the same value: a history row is created
+--let $pos= query_get_value(SHOW MASTER STATUS, Position, 1)
+update t1 set a=a;
+--source include/show_logged_row_statements.inc
+--disable_info
+select count(*) from t1 for system_time all;
+drop table t1;
+
+--echo #
+--echo # Multi-table UPDATE that sets only WITHOUT SYSTEM VERSIONING columns
+--echo # to the same values: no row event is logged
+--echo #
+
+create table t1 (a int primary key, u int without system versioning)
+  with system versioning;
+create table t2 (a int primary key, u int without system versioning)
+  with system versioning;
+insert into t1 values (1,1);
+insert into t2 values (1,1);
+--enable_info
+--let $pos= query_get_value(SHOW MASTER STATUS, Position, 1)
+update t1, t2 set t1.u= t1.u, t2.u= t2.u where t1.a= t2.a;
+--disable_info
+--source include/show_logged_row_statements.inc
+drop table t1, t2;
+
+--echo #
+--echo # UPDATE of a NULL field to NULL on a table that is not system
+--echo # versioned
+--echo #
+--echo # The row is not changed. The table has an ON UPDATE column, so the
+--echo # fields are compared one by one for every engine, and the data of a
+--echo # field that is NULL in both rows is not compared. No row event is
+--echo # logged.
+--echo #
+
+create table t1 (a int primary key, n int null default 5,
+                 ts timestamp not null default '2000-01-01 00:00:00'
+                    on update current_timestamp);
+insert into t1 (a, n) values (1, null);
+--enable_info
+--let $pos= query_get_value(SHOW MASTER STATUS, Position, 1)
+update t1 set n= null;
+--disable_info
+--source include/show_logged_row_statements.inc
+drop table t1;
+
+--echo # End of 10.11 tests

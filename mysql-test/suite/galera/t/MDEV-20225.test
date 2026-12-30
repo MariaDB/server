@@ -52,3 +52,5 @@ SHOW TRIGGERS;
 
 DROP TABLE t1;
 DROP TABLE t2;
+
+--source include/galera_end.inc

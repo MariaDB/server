@@ -33,3 +33,6 @@ SET GLOBAL wsrep_slave_threads = DEFAULT;
 DROP TABLE t1;
 connection node_1;
 SET DEBUG_SYNC= 'RESET';
+disconnect node_3;
+disconnect node_2;
+disconnect node_1;

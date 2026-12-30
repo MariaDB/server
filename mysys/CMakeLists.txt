@@ -61,11 +61,32 @@ IF (WIN32)
     my_win_popen.cc)
 ENDIF()
 
+# Darwin reports arm64. The existing AArch64 probe requires sys/auxv.h.
+# Use the target compiler's defaults and leave universal builds alone.
+IF(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND
+   (CMAKE_OSX_ARCHITECTURES STREQUAL "arm64" OR
+    (NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR STREQUAL "arm64")))
+  INCLUDE(CheckCSourceCompiles)
+  CHECK_C_SOURCE_COMPILES("
+    #include <arm_acle.h>
+    #include <arm_neon.h>
+    int main(void) {
+      return __crc32cd(0, (uint64_t) vmull_p64(1, 2));
+    }" HAVE_DARWIN_ARM_CRC_PMULL)
+ELSE()
+  SET(HAVE_DARWIN_ARM_CRC_PMULL FALSE)
+ENDIF()
+
 IF(MSVC_INTEL)
   SET(MYSYS_SOURCES ${MYSYS_SOURCES} crc32/crc32_x86.c crc32/crc32c_x86.cc)
   IF(CMAKE_SIZEOF_VOID_P EQUAL 8)
     SET (MYSYS_SOURCES ${MYSYS_SOURCES} crc32/crc32c_amd64.cc)
   ENDIF()
+ELSEIF(HAVE_DARWIN_ARM_CRC_PMULL)
+  # Keep crc32ieee.cc on the optimized system zlib for CRC32.
+  SET(MYSYS_SOURCES ${MYSYS_SOURCES} crc32/crc32_arm64.c)
+  SET_PROPERTY(SOURCE crc32/crc32c.cc crc32/crc32_arm64.c APPEND PROPERTY
+    COMPILE_DEFINITIONS HAVE_ARMV8_CRC HAVE_ARMV8_CRC_CRYPTO_INTRINSICS HAVE_ARMV8_CRYPTO)
 ELSEIF(MSVC_ARM64)
   SET (MYSYS_SOURCES ${MYSYS_SOURCES} crc32/crc32_arm64.c)
   ADD_DEFINITIONS(-DHAVE_ARMV8_CRC -DHAVE_ARMV8_CRC_CRYPTO_INTRINSICS -DHAVE_ARMV8_CRYPTO)

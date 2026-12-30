@@ -38,3 +38,5 @@ SET SESSION wsrep_sync_wait = 0;
 --connection node_2
 --let $_expect_file_name= $MYSQLTEST_VARDIR/tmp/mysqld.2.expect
 --source include/start_mysqld.inc
+
+--source include/galera_end.inc

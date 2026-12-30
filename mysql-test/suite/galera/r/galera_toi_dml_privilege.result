@@ -1,0 +1,131 @@
+connection node_2;
+connection node_1;
+connection node_2;
+call mtr.add_suppression("WSREP: Ignoring error");
+call mtr.add_suppression("Slave SQL: Error");
+connection node_1;
+CREATE DATABASE d;
+CREATE TABLE d.sink (a INT) ENGINE=MyISAM;
+CREATE TABLE d.loot (user VARCHAR(80)) ENGINE=MyISAM;
+CREATE TABLE d.rtab (a INT) ENGINE=MyISAM;
+CREATE TABLE d.t1 (id INT, pw VARCHAR(20)) ENGINE=InnoDB;
+INSERT INTO d.t1 VALUES (1, 'secret');
+CREATE TABLE d.sink2 (id INT, pw VARCHAR(20)) ENGINE=MyISAM;
+CREATE TABLE d.m (id INT PRIMARY KEY, v VARCHAR(20)) ENGINE=MyISAM;
+CREATE USER u@localhost;
+GRANT CREATE ROUTINE, EXECUTE ON d.* TO u@localhost;
+GRANT ALL ON d.sink TO u@localhost;
+GRANT ALL ON d.loot TO u@localhost;
+CREATE ROLE r;
+GRANT INSERT ON d.rtab TO r;
+CREATE USER ru@localhost;
+GRANT r TO ru@localhost;
+SET DEFAULT ROLE r FOR ru@localhost;
+CREATE USER ''@localhost;
+GRANT ALL ON d.sink2 TO ''@localhost;
+GRANT SELECT (id) ON d.t1 TO ''@localhost;
+CREATE USER c@localhost;
+GRANT SELECT (id) ON d.t1 TO c@localhost;
+GRANT ALL ON d.m TO c@localhost;
+CREATE ROLE cr;
+GRANT SELECT (id) ON d.t1 TO cr;
+CREATE ROLE wr;
+GRANT INSERT ON d.rtab TO wr;
+CREATE USER rc@localhost;
+GRANT ALL ON d.m TO rc@localhost;
+GRANT cr TO rc@localhost;
+GRANT wr TO rc@localhost;
+SET GLOBAL wsrep_mode= REPLICATE_MYISAM;
+INSERT INTO d.m VALUES (1, 'x');
+connection node_2;
+connect  con_u,127.0.0.1,u,,d,$NODE_MYPORT_1;
+CREATE FUNCTION f() RETURNS INT SQL SECURITY INVOKER
+BEGIN
+INSERT INTO loot SELECT User FROM mysql.user;
+RETURN 1;
+END|
+INSERT INTO sink SELECT f();
+ERROR 42000: SELECT command denied to user 'u'@'localhost' for table `mysql`.`user`
+connection node_2;
+SELECT COUNT(*) FROM d.loot;
+COUNT(*)
+0
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+connection con_u;
+INSERT INTO sink VALUES (1);
+connection node_2;
+SELECT COUNT(*) FROM d.sink;
+COUNT(*)
+1
+connect  con_ru,127.0.0.1,ru,,d,$NODE_MYPORT_1;
+INSERT INTO rtab VALUES (1);
+connection node_2;
+SELECT COUNT(*) FROM d.rtab;
+COUNT(*)
+1
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+SET GLOBAL read_only= ON;
+connection con_u;
+INSERT INTO sink VALUES (2);
+connection node_2;
+SELECT COUNT(*) FROM d.sink;
+COUNT(*)
+2
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+SET GLOBAL read_only= OFF;
+connect  con_a,127.0.0.1,"",,d,$NODE_MYPORT_1;
+INSERT INTO sink2 SELECT id, pw FROM t1;
+ERROR 42000: SELECT command denied to user ''@'localhost' for column 'pw' in table 't1'
+connect  con_c,127.0.0.1,c,,d,$NODE_MYPORT_1;
+UPDATE m, t1 SET m.v= t1.pw WHERE m.id= t1.id;
+ERROR 42000: SELECT command denied to user 'c'@'localhost' for column 'pw' in table 't1'
+UPDATE m SET v= (SELECT pw FROM t1 WHERE id= 1);
+ERROR 42000: SELECT command denied to user 'c'@'localhost' for column 'pw' in table 't1'
+DELETE m FROM m, t1 WHERE m.id= t1.id AND t1.pw= 'secret';
+ERROR 42000: SELECT command denied to user 'c'@'localhost' for column 'pw' in table 't1'
+INSERT INTO m SELECT id, 'z' FROM t1 ON DUPLICATE KEY UPDATE v= pw;
+ERROR 42000: SELECT command denied to user 'c'@'localhost' for column 'pw' in table 't1'
+REPLACE INTO m SELECT id, pw FROM t1;
+ERROR 42000: SELECT command denied to user 'c'@'localhost' for column 'pw' in table 't1'
+connect  con_rc,127.0.0.1,rc,,d,$NODE_MYPORT_1;
+SET ROLE cr;
+UPDATE m, t1 SET m.v= t1.pw WHERE m.id= t1.id;
+ERROR 42000: SELECT command denied to user 'rc'@'localhost' for column 'pw' in table 't1'
+DELETE m FROM m, t1 WHERE m.id= t1.id AND t1.pw= 'secret';
+ERROR 42000: SELECT command denied to user 'rc'@'localhost' for column 'pw' in table 't1'
+REPLACE INTO m SELECT id, pw FROM t1;
+ERROR 42000: SELECT command denied to user 'rc'@'localhost' for column 'pw' in table 't1'
+SET ROLE wr;
+INSERT INTO rtab VALUES (2);
+connection node_2;
+SELECT COUNT(*) FROM d.sink2;
+COUNT(*)
+0
+SELECT * FROM d.m;
+id	v
+1	x
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+connection node_1;
+SET GLOBAL wsrep_mode= DEFAULT;
+DROP USER u@localhost;
+DROP USER ru@localhost;
+DROP USER ''@localhost;
+DROP USER c@localhost;
+DROP USER rc@localhost;
+DROP ROLE r, cr, wr;
+DROP DATABASE d;
+disconnect con_u;
+disconnect con_ru;
+disconnect con_a;
+disconnect con_c;
+disconnect con_rc;
+disconnect node_2;
+disconnect node_1;

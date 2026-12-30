@@ -28,6 +28,11 @@
 
 # Setup
 
+# Reset wsrep_cert_deps_distance, so that it is the average over the
+# write sets of this test only.
+--connection node_2
+FLUSH STATUS;
+--connection node_1
 CREATE TABLE t1 (f1 VARCHAR(32) NOT NULL) ENGINE=InnoDB;
 INSERT INTO t1 (f1) VALUES ('0e66c5227a8a');
 INSERT INTO t1 (f1) VALUES ('c6c112992c9');
@@ -165,3 +170,5 @@ DROP TABLE t2;
 
 --connection node_2
 SET GLOBAL wsrep_slave_threads = DEFAULT;
+
+--source include/galera_end.inc

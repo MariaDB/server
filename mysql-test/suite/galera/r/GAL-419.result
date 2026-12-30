@@ -14,3 +14,5 @@ SET SESSION wsrep_sync_wait = 0;
 Killing server ...
 connection node_1;
 connection node_2;
+disconnect node_2;
+disconnect node_1;

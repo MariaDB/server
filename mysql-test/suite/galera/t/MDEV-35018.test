@@ -79,3 +79,5 @@ SET DEBUG_SYNC = 'RESET';
 SET GLOBAL DEBUG_DBUG = '';
 SET GLOBAL wsrep_slave_threads = DEFAULT;
 DROP TABLE t1;
+
+--source include/galera_end.inc

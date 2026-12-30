@@ -10,6 +10,7 @@
 call mtr.add_suppression("Table 'general_log' is marked as crashed and should be repaired");
 
 --disable_ps_protocol
+TRUNCATE TABLE mysql.general_log;
 SET GLOBAL log_output="TABLE";
 CREATE TABLE t (a INT);
 --disable_ps_protocol

@@ -136,7 +136,6 @@ insert into t1 values (4);
 insert into t1 set x= 5, row_start= '1980-01-01 00:00:00', row_end= '1980-01-01 00:00:01';
 --error ER_WRONG_VALUE
 insert into t1(x, row_start, row_end) values (6, '1980-01-01 00:00:01', '1980-01-01 00:00:00');
---error ER_WRONG_VALUE
 insert into t1(x, row_start, row_end) values (7, '1980-01-01 00:00:11', '1980-01-01 00:00:11');
 insert into t1(x, row_start) values (8, '1980-01-01 00:00:22');
 --replace_regex /'202\d-\d\d-\d\d .*'/'now'/
@@ -263,5 +262,34 @@ select a,row_start,row_end from t1 for system_time all;
 --remove_file $datadir/test/mdev29813.txt
 drop table t1;
 set sql_mode=default;
+
+--echo #
+--echo # MDEV-42981 History row with row_start = row_end can be inserted
+--echo #
+--echo # The server restarts above reset the time zone set by common.inc
+set @@session.time_zone='+00:00';
+set sql_mode='';
+set @@system_versioning_insert_history= 1;
+create table t1 (x int) with system versioning;
+insert into t1 (x, row_start, row_end)
+values (1, '2020-01-01 00:00:00.000001', '2020-01-01 00:00:00.000001');
+--echo # The current row must still have row_start < row_end
+--error ER_WRONG_VALUE
+eval insert into t1 (x, row_start, row_end)
+values (2, $MAX_TIMESTAMP, $MAX_TIMESTAMP);
+--echo # Negative lifetime is still refused
+--error ER_WRONG_VALUE
+insert into t1 (x, row_start, row_end)
+values (3, '2020-01-01 00:00:00.000002', '2020-01-01 00:00:00.000001');
+--echo # Zero row_start is still refused
+--error ER_WRONG_VALUE
+insert into t1 (x, row_start, row_end) values (4, 0, 0);
+select x, row_start, row_end from t1 for system_time all;
+drop table t1;
+set @@system_versioning_insert_history= 0;
+set sql_mode=default;
+set @@session.time_zone=default;
+
+--echo # End of 10.11 tests
 
 -- source suite/versioning/common_finish.inc

@@ -234,3 +234,5 @@ SELECT * from t1;
 SELECT * FROM t1;
 DROP TABLE t1;
 DROP SEQUENCE s;
+
+--source include/galera_end.inc

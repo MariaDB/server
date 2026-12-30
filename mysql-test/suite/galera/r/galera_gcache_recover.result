@@ -23,3 +23,5 @@ CALL mtr.add_suppression("Skipped GCache ring buffer recovery");
 connection node_2;
 CALL mtr.add_suppression("Skipped GCache ring buffer recovery");
 DROP TABLE t1;
+disconnect node_2;
+disconnect node_1;
