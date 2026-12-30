@@ -143,8 +143,7 @@ EXPLAIN
                     "cost": 0.01423506,
                     "attached_condition": "information_schema.`TABLES`.TABLE_SCHEMA = 'mysql'",
                     "skip_open_table": true,
-                    "scanned_databases": 1,
-                    "is_fast_path": true
+                    "scanned_databases": 1
                   }
                 }
               ]
@@ -632,7 +631,7 @@ TABLE_NAME
 user
 DROP PROCEDURE test_is_proc;
 #
-# Test: I_S query inside a merged view - still eligible for fast path
+# Test: I_S query inside a merged view - should use fallback path
 #
 CREATE VIEW test_is_view AS
 SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
@@ -653,8 +652,7 @@ EXPLAIN
           "cost": 0.01423506,
           "attached_condition": "information_schema.`TABLES`.`TABLE_NAME` = 'user' and information_schema.`TABLES`.TABLE_SCHEMA = 'mysql'",
           "skip_open_table": true,
-          "scanned_databases": 0,
-          "is_fast_path": true
+          "scanned_databases": 0
         }
       }
     ]
@@ -1164,3 +1162,11 @@ SET GLOBAL log_output=@save_log_output;
 TRUNCATE mysql.slow_log;
 DROP TABLE t1, t2, t3;
 # End of 13.2 tests
+# MDEV-44634: Only advertise the fast path for eligible queries
+EXPLAIN SELECT table_name FROM information_schema.tables;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	tables	ALL	NULL	NULL	NULL	NULL	NULL	Skip_open_table; Scanned all databases
+EXPLAIN SELECT table_name FROM information_schema.tables
+WHERE table_schema='mysql';
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	tables	ALL	NULL	TABLE_SCHEMA	NULL	NULL	NULL	Using where; Skip_open_table; Scanned 1 database; I_S fast path
