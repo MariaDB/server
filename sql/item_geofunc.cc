@@ -297,7 +297,7 @@ String *Item_func_as_geojson::val_str_ascii(String *str)
 
   if (options & 1)
   {
-    if (geom->bbox_as_json(str) || str->append(", ", 2))
+    if (geom->bbox_as_json(str))
       goto error;
   }
 
@@ -1008,7 +1008,7 @@ String *Item_func_spatial_collection::val_str(String *str)
 	n_points= uint4korr(data);
 	data+= 4;
 
-        if (n_points < 2 || len < 4 + n_points * POINT_DATA_SIZE)
+        if (n_points < 2 || len < 4 + (ulonglong) n_points * POINT_DATA_SIZE)
           goto err;
         
 	float8get(x1, data);

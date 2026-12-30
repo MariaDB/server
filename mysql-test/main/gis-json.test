@@ -204,4 +204,27 @@ SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Point","coordinates":[]}',4)) as a
 SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Point","coordinates":[1]}',4)) as a;
 SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"LineString","coordinates":[[1,2],[]]}')) as a;
 
+--echo #
+--echo # MDEV-42615: ST_AsGeoJSON emits an inverted DBL_MAX bbox for an empty GeometryCollection
+--echo #
+
+--echo # An empty geometry has no bbox
+SELECT ST_AsGeoJSON(ST_GeomFromText('GEOMETRYCOLLECTION EMPTY'), 5, 1) AS a;
+SELECT ST_AsGeoJSON(ST_GeomFromText('GEOMETRYCOLLECTION EMPTY'), 5, 5) AS a;
+SELECT ST_AsGeoJSON(ST_DIFFERENCE(POINT(0,0), POINT(0,0)), 5, 1) AS a;
+SELECT ST_AsGeoJSON(GEOMETRYCOLLECTION(ST_GeomFromText('GEOMETRYCOLLECTION EMPTY')), 5, 1) AS a;
+
+--echo # The empty part doesn't change the bbox of the rest
+SELECT ST_AsGeoJSON(GEOMETRYCOLLECTION(ST_GeomFromText('GEOMETRYCOLLECTION EMPTY'), POINT(1,2), POINT(3,4)), 5, 1) AS a;
+
+--echo # Empty and non-empty geometries in one table
+CREATE TABLE t1 (id INT PRIMARY KEY, g GEOMETRY);
+INSERT INTO t1 VALUES
+  (1, POINT(10,11)),
+  (2, ST_GeomFromText('GEOMETRYCOLLECTION EMPTY')),
+  (3, ST_GeomFromText('LINESTRING(1 2,3 4)')),
+  (4, NULL);
+SELECT id, ST_AsGeoJSON(g, 5, 1) AS a, JSON_VALID(ST_AsGeoJSON(g, 5, 1)) AS v FROM t1 ORDER BY id;
+DROP TABLE t1;
+
 --echo # End of 10.11 tests

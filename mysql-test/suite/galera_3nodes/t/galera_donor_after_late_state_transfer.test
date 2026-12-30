@@ -1,0 +1,135 @@
+#
+# MDEV-43335, MDEV-36621: a node whose state transfer is served after a
+# later configuration change sends the next joiner an IST that misses
+# that configuration change.
+#
+# node_2 joins the cluster and holds its state transfer request. node_3
+# joins the cluster after it and also holds its request, so node_2 gets
+# its state after the configuration change in which node_3 joined. When
+# node_2 is synced, node_3 sends its request with node_2 as its only
+# donor. Galera does not retry a request to a donor that is not synced,
+# so node_3 must not send it earlier. Without the Galera fix (MGL-375),
+# node_2 sends a cert index preload range that ends at its own join
+# ("Cert index preload: 4 -> 9"), and node_3 fails with "IST didn't
+# contain all write sets, expected last: 10 last received: 9" and does
+# not become ready. With the fix the range is "4 -> 10".
+#
+# Both joiners start with an empty data directory and get a full SST,
+# as the nodes do when MTR starts a cluster.
+#
+
+--source include/galera_cluster.inc
+# MDEV-43335: a joiner can fail with "IST didn't contain all write sets"
+# when its donor got its own state after a later configuration change.
+# Galera 26.4.30 has the fix (MGL-375).
+--let $galera_version=26.4.30
+source ../wsrep/include/check_galera_version.inc;
+--source include/have_debug.inc
+
+--let $galera_connection_name = node_3
+--let $galera_server_number = 3
+--source include/galera_connect.inc
+
+--let $node_1 = node_1
+--let $node_2 = node_2
+--let $node_3 = node_3
+--source ../galera/include/auto_increment_offset_save.inc
+
+--connection node_1
+CREATE TABLE t1 (f1 INTEGER PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1);
+
+--echo # Stop node_3 and node_2, and remove their saved state
+--connection node_3
+--let $datadir_3 = `SELECT @@datadir`
+--let $tmpdir_3 = `SELECT @@tmpdir`
+--source include/shutdown_mysqld.inc
+--let $expect_file_3 = $_expect_file_name
+--remove_file $datadir_3/grastate.dat
+
+--connection node_2
+--let $datadir_2 = `SELECT @@datadir`
+--let $tmpdir_2 = `SELECT @@tmpdir`
+--source include/shutdown_mysqld.inc
+--let $expect_file_2 = $_expect_file_name
+--remove_file $datadir_2/grastate.dat
+
+--connection node_1
+--let $wait_condition = SELECT VARIABLE_VALUE = 1 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size'
+--source include/wait_condition.inc
+if (!$success)
+{
+  --die node_2 and node_3 did not leave the cluster
+}
+INSERT INTO t1 VALUES (2);
+
+--echo # Start node_2, which holds its state transfer request
+--write_line "restart: --debug-dbug=+d,wsrep_sst_joiner_wait" $expect_file_2
+--let SEARCH_FILE = $MYSQLTEST_VARDIR/log/mysqld.2.err
+--let SEARCH_PATTERN = Waiting for .*wsrep_sst_joiner_continue before the state transfer request
+--let SEARCH_WAIT = FOUND
+--source include/search_pattern_in_file.inc
+
+--connection node_1
+--let $wait_condition = SELECT VARIABLE_VALUE = 2 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size'
+--source include/wait_condition.inc
+if (!$success)
+{
+  --die node_2 did not join the cluster
+}
+
+--echo # Start node_3, which holds its state transfer request
+--write_line "restart: --debug-dbug=+d,wsrep_sst_joiner_wait --wsrep_sst_donor=node2" $expect_file_3
+--let SEARCH_FILE = $MYSQLTEST_VARDIR/log/mysqld.3.err
+--source include/search_pattern_in_file.inc
+
+--connection node_1
+--let $wait_condition = SELECT VARIABLE_VALUE = 3 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size'
+--source include/wait_condition.inc
+if (!$success)
+{
+  --die node_3 did not join the cluster
+}
+
+--echo # Release the state transfer request of node_2
+--write_line continue $tmpdir_2/wsrep_sst_joiner_continue
+
+# The SST takes longer than the default limit of the wait for READY in
+# wait_until_connected_again.inc.
+--let $galera_wait_ready_timeout = 180
+--connection node_2
+--enable_reconnect
+--source include/wait_until_connected_again.inc
+--disable_reconnect
+--error 1
+--file_exists $tmpdir_2/wsrep_sst_joiner_continue
+
+--echo # Release the state transfer request of node_3
+--write_line continue $tmpdir_3/wsrep_sst_joiner_continue
+
+--connection node_3
+--enable_reconnect
+--source include/wait_until_connected_again.inc
+--disable_reconnect
+--let $galera_wait_ready_timeout =
+--error 1
+--file_exists $tmpdir_3/wsrep_sst_joiner_continue
+
+--echo # node_2 was the donor of node_3
+--let SEARCH_PATTERN = \(node3\) requested state transfer from 'node2'\. Selected [0-9.]+ \(node2\)\(SYNCED\) as donor
+--let SEARCH_WAIT =
+--source include/search_pattern_in_file.inc
+
+--connection node_1
+SELECT VARIABLE_VALUE AS expect_3 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+--connection node_2
+SELECT COUNT(*) AS expect_2 FROM t1;
+--connection node_3
+SELECT COUNT(*) AS expect_2 FROM t1;
+
+--connection node_1
+DROP TABLE t1;
+
+--source ../galera/include/auto_increment_offset_restore.inc
+--disconnect node_3
+--source include/galera_end.inc

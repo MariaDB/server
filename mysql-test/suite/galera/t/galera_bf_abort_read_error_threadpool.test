@@ -1,0 +1,58 @@
+#
+# MDEV-43175 Galera: assertion in end_connection() after a BF abort of
+# a client that closes its connection
+#
+# With the thread pool, a worker thread takes the client session before
+# it reads from the socket. When the read gives an error, the worker
+# closes the connection. A BF abort in between does not use the
+# background rollbacker, so end_connection() rolls the transaction back.
+# That sets a deadlock error, which must not fail an assertion.
+#
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_debug_sync.inc
+
+--connection node_1
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 1);
+
+--connect node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1
+--let $victim_id = `SELECT CONNECTION_ID()`
+SET DEBUG_SYNC = 'do_command_net_read_error SIGNAL victim_read_error WAIT_FOR victim_continue';
+BEGIN;
+UPDATE t1 SET b = 2 WHERE a = 1;
+
+--connection node_1
+# The applier waits for the row lock of the client until the rollback
+# completes, so queries here must not wait for the applier.
+SET SESSION wsrep_sync_wait = 0;
+--let $bf_aborts = `SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_bf_aborts'`
+
+--echo # Close the socket without COM_QUIT. The worker thread gets a read
+--echo # error while it owns the client session.
+--dirty_close node_1a
+SET DEBUG_SYNC = 'now WAIT_FOR victim_read_error';
+
+--echo # A conflicting write from node_2 BF aborts the transaction.
+--connection node_2
+UPDATE t1 SET b = 3 WHERE a = 1;
+
+--connection node_1
+--let $wait_condition = SELECT VARIABLE_VALUE = $bf_aborts + 1 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_bf_aborts'
+--source include/wait_condition.inc
+
+--echo # Let the worker thread close the connection.
+SET DEBUG_SYNC = 'now SIGNAL victim_continue';
+--let $wait_condition = SELECT COUNT(*) = 0 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE ID = $victim_id
+--source include/wait_condition.inc
+SET SESSION wsrep_sync_wait = DEFAULT;
+
+SELECT * FROM t1;
+
+--connection node_2
+SELECT * FROM t1;
+
+--connection node_1
+SET DEBUG_SYNC = 'RESET';
+DROP TABLE t1;
+--source include/galera_end.inc

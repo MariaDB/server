@@ -276,7 +276,7 @@ Group=mysql
 LimitNOFILE=32768
 @SYSTEMD_LIMIT@
 # Maximium core size. previously [mysqld_safe] core-file-size
-# LimitCore=
+# LimitCORE=
 
 # Nice priority. previously [mysqld_safe] nice
 # Nice=-5

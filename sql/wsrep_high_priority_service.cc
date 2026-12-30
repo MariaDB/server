@@ -117,6 +117,31 @@ static void wsrep_setup_uk_and_fk_checks(THD* thd)
   thd->variables.option_bits&= ~OPTION_NO_FOREIGN_KEY_CHECKS;
 }
 
+/*
+  Apply the events of a write set as one transaction. A write set has no
+  BEGIN event, and an event such as the CREATE TABLE of CREATE TABLE ...
+  SELECT ends the current transaction. OPTION_NOT_AUTOCOMMIT keeps the
+  following events in a transaction, and OPTION_GTID_BEGIN prevents an
+  implicit commit at the end of a statement (MDEV-27806). The transaction
+  commits only when the write set is committed.
+*/
+static void wsrep_begin_apply_write_set(THD* thd)
+{
+  thd->variables.option_bits|= OPTION_BEGIN;
+  thd->variables.option_bits|= OPTION_GTID_BEGIN;
+  thd->variables.option_bits|= OPTION_NOT_AUTOCOMMIT;
+}
+
+/*
+  End applying the events of a write set. Clear OPTION_GTID_BEGIN, because
+  ha_commit_trans() does not treat a commit with it set as a real commit,
+  and the commit of the write set follows.
+*/
+static void wsrep_end_apply_write_set(THD* thd)
+{
+  thd->variables.option_bits&= ~OPTION_GTID_BEGIN;
+}
+
 static int apply_events(THD*                       thd,
                         Relay_log_info*            rli,
                         const wsrep::const_buffer& data,
@@ -597,9 +622,7 @@ int Wsrep_applier_service::apply_write_set(const wsrep::ws_meta& ws_meta,
   DBUG_ENTER("Wsrep_applier_service::apply_write_set");
   THD* thd= m_thd;
 
-  thd->variables.option_bits |= OPTION_BEGIN;
-  thd->variables.option_bits |= OPTION_GTID_BEGIN;
-  thd->variables.option_bits |= OPTION_NOT_AUTOCOMMIT;
+  wsrep_begin_apply_write_set(thd);
   DBUG_ASSERT(thd->wsrep_trx().active());
   DBUG_ASSERT(thd->wsrep_trx().state() == wsrep::transaction::s_executing);
 
@@ -631,7 +654,7 @@ int Wsrep_applier_service::apply_write_set(const wsrep::ws_meta& ws_meta,
   }
   thd_proc_info(thd, "wsrep applied write set");
 
-  thd->variables.option_bits &= ~OPTION_GTID_BEGIN;
+  wsrep_end_apply_write_set(thd);
   DBUG_RETURN(ret);
 }
 
@@ -843,6 +866,7 @@ int Wsrep_replayer_service::apply_write_set(const wsrep::ws_meta& ws_meta,
 #endif
 
   wsrep_setup_uk_and_fk_checks(thd);
+  wsrep_begin_apply_write_set(thd);
 
   int ret= 0;
   if (!wsrep::starts_transaction(ws_meta.flags()))
@@ -861,5 +885,7 @@ int Wsrep_replayer_service::apply_write_set(const wsrep::ws_meta& ws_meta,
   }
 
   thd_proc_info(thd, "wsrep replayed write set");
+
+  wsrep_end_apply_write_set(thd);
   DBUG_RETURN(ret);
 }
