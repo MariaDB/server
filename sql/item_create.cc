@@ -2463,6 +2463,19 @@ protected:
 };
 
 
+class Create_func_split_part : public Create_func_arg3
+{
+public:
+  Item *create_3_arg(THD *thd, Item *arg1, Item *arg2, Item *arg3) override;
+
+  static Create_func_split_part s_singleton;
+
+protected:
+  Create_func_split_part() = default;
+  ~Create_func_split_part() override = default;
+};
+
+
 class Create_func_substr_oracle : public Create_native_func
 {
 public:
@@ -5846,6 +5859,15 @@ Create_func_substr_index::create_3_arg(THD *thd, Item *arg1, Item *arg2, Item *a
 }
 
 
+Create_func_split_part Create_func_split_part::s_singleton;
+
+Item*
+Create_func_split_part::create_3_arg(THD *thd, Item *arg1, Item *arg2, Item *arg3)
+{
+  return new (thd->mem_root) Item_func_split_part(thd, arg1, arg2, arg3);
+}
+
+
 Create_func_substr_oracle Create_func_substr_oracle::s_singleton;
 
 Item*
@@ -6546,6 +6568,7 @@ const Native_func_registry func_array[] =
   { { STRING_WITH_LEN("SLEEP") }, BUILDER(Create_func_sleep)},
   { { STRING_WITH_LEN("SOUNDEX") }, BUILDER(Create_func_soundex)},
   { { STRING_WITH_LEN("SPACE") }, BUILDER(Create_func_space)},
+  { { STRING_WITH_LEN("SPLIT_PART") }, BUILDER(Create_func_split_part)},
   { { STRING_WITH_LEN("SQRT") }, BUILDER(Create_func_sqrt)},
   { { STRING_WITH_LEN("STRCMP") }, BUILDER(Create_func_strcmp)},
   { { STRING_WITH_LEN("STR_TO_DATE") }, BUILDER(Create_func_str_to_date)},
