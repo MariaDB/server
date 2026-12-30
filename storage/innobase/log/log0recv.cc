@@ -1982,6 +1982,7 @@ dberr_t recv_sys_t::find_checkpoint()
           find_checkpoint_archived(i->first, !read_only && i != start);
         if (!uint16_t(~last_checkpoint_no))
         {
+          const byte *buf= log_sys.checkpoint_buf;
           /* Determine the end of checkpoints in the last log file. */
           if (err == DB_SUCCESS)
           {
@@ -1994,20 +1995,19 @@ dberr_t recv_sys_t::find_checkpoint()
             if (!recovery_start || i == found_recovery_start)
               return DB_SUCCESS;
             log_sys.next_checkpoint_no= UINT16_MAX;
-            if (const byte *checkpoint_buf= log_sys.checkpoint_buf)
+            if (buf)
             {
               /* Clear any garbage that may have been left behind by a
               crash during log_t::write_checkpoint() or log_t::set_archive().
               See also log_t::clear_mmap() and log_t::attach(). */
               const size_t bs{log_sys.write_size};
-              memcpy(last_checkpoint_buf, checkpoint_buf, bs);
+              memcpy(last_checkpoint_buf, buf, bs);
               const size_t tail= (last_checkpoint_no * 8) & (bs - 1);
               memset(last_checkpoint_buf + tail, 0, bs - tail);
             }
             goto next;
           }
 
-          const byte *buf= log_sys.checkpoint_buf;
           if (!buf)
             buf= log_sys.buf;
           switch (my_betoh32(*reinterpret_cast<const uint32_t*>(buf))) {
@@ -3910,10 +3910,12 @@ void log_t::archived_mmap_switch_recovery_complete(bool discard) noexcept
   ut_ad(archived_mmap_switch());
   ut_ad(buf);
   ut_ad(!checkpoint_buf);
+  const size_t jump= size_t(capacity());
+  const lsn_t last_lsn{first_lsn + jump};
 
   if (got_checkpoint())
   {
-    if (discard)
+    if (discard && recv_sys.lsn < last_lsn)
     {
     discard:
       my_munmap(resize_buf, size_t(resize_target));
@@ -3931,13 +3933,17 @@ void log_t::archived_mmap_switch_recovery_complete(bool discard) noexcept
   else
   {
     if (const lsn_t start{recv_sys.recovery_start})
-      if (start == last_checkpoint_lsn)
+    {
+      const lsn_t last_cp{last_checkpoint_lsn};
+      if (start == last_cp)
         goto discard;
+      else if (start > last_cp && start < last_lsn && discard)
+        goto discard;
+    }
     std::swap(buf, resize_buf);
     std::swap(log, resize_log);
   }
 
-  const size_t jump= size_t(capacity());
   ut_ad(recv_sys.offset > jump);
   recv_sys.offset-= jump;
   first_lsn+= jump;
@@ -3968,9 +3974,7 @@ recv_sys_t::parse_mtr_result recv_sys_t::parse_mmap(bool if_exists)
     r= recv_sys.parse<recv_warp,storing,format>(s, if_exists);
     if (UNIV_LIKELY(r != GOT_OOM))
       /* Ignore the next file if the log ends within the current one. */
-      log_sys.archived_mmap_switch_recovery_complete
-        (r == GOT_EOF &&
-         recv_sys.lsn < (log_sys.get_first_lsn() + log_sys.capacity()));
+      log_sys.archived_mmap_switch_recovery_complete(r == GOT_EOF);
     else
       /* rewind() must have closed the next file when invoking
       log_sys.set_recovered_lsn(start_lsn) */
