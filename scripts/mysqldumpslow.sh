@@ -178,7 +178,7 @@ foreach (keys %stmt) {
 }
 
 my @sorted = sort { $stmt{$b}->{$opt{s}} <=> $stmt{$a}->{$opt{s}} } keys %stmt;
-@sorted = @sorted[0 .. $opt{t}-1] if $opt{t};
+@sorted = @sorted[0 .. $opt{t}-1] if $opt{t} && $opt{t} < @sorted;
 @sorted = reverse @sorted         if $opt{r};
 
 foreach (@sorted) {
