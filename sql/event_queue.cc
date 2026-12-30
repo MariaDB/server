@@ -78,7 +78,7 @@ int event_queue_element_compare_q(void *, const void *a, const void *b)
     return right->status != Event_parse_data::DISABLED;
 
   if (right->status == Event_parse_data::DISABLED)
-    return 1;
+    return -1;
 
   return (lhs < rhs ? -1 : (lhs > rhs ? 1 : 0));
 }

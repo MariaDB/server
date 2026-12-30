@@ -91,4 +91,45 @@ select * from t1;
 drop event e1;
 drop table t1;
 
+--echo #
+--echo # MDEV-24686 SIGSEGV in Event_queue::drop_matching_events, Event_queue::get_top_for_execution_if_time and others
+--echo #
+
+SET @save_debug_dbug= @@global.debug_dbug;
+
+# Create the events two days ago. At that time "late" is the first to
+# execute, then "soon", then "expired". When the scheduler starts and
+# calculates the execution times again, "late" is due in 8 days, "soon" is
+# due in a day and "expired" is after its ENDS.
+--let $now= `SELECT UNIX_TIMESTAMP()`
+--disable_query_log
+--eval SET timestamp= $now - 2*24*3600
+--enable_query_log
+--disable_warnings
+CREATE EVENT late ON SCHEDULE EVERY 10 DAY DO SET @a= 1;
+CREATE EVENT soon ON SCHEDULE EVERY 3 DAY STARTS NOW() + INTERVAL 1 HOUR
+  DO SET @a= 1;
+CREATE EVENT expired ON SCHEDULE EVERY 15 MINUTE
+  STARTS NOW() + INTERVAL 90 MINUTE ENDS NOW() + INTERVAL 2 HOUR
+  DO SET @a= 1;
+--enable_warnings
+SET timestamp= DEFAULT;
+
+--echo # Stop the scheduler after it has calculated the execution times
+SET GLOBAL debug_dbug= '+d,event_scheduler_pause_after_recalculate';
+SET GLOBAL event_scheduler= ON;
+SET DEBUG_SYNC= 'now WAIT_FOR event_queue_recalculated';
+SET GLOBAL debug_dbug= @save_debug_dbug;
+
+--echo # With the wrong order of the queue DROP EVENT soon leaves a freed
+--echo # element in the queue and the next statement reads it
+DROP EVENT soon;
+DROP EVENT late;
+DROP EVENT expired;
+
+SET DEBUG_SYNC= 'now SIGNAL event_scheduler_continue';
+SET GLOBAL event_scheduler= OFF;
+--source include/check_events_off.inc
+SET DEBUG_SYNC= 'RESET';
+
 --echo # End of 10.11 tests

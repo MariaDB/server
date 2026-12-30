@@ -21,6 +21,7 @@
 #include "events.h"
 #include "event_data_objects.h"
 #include "event_queue.h"
+#include "debug_sync.h"
 #include "event_db_repository.h"
 #include "sql_connect.h"         // init_new_connection_handler_thread
 #include "sql_class.h"
@@ -494,6 +495,11 @@ Event_scheduler::run(THD *thd)
     in executions of the scheduler and some times could have passed by.
   */
   queue->recalculate_activation_times(thd);
+
+  DBUG_EXECUTE_IF("event_scheduler_pause_after_recalculate",
+                  DBUG_ASSERT(!debug_sync_set_action(thd, STRING_WITH_LEN(
+                    "now SIGNAL event_queue_recalculated "
+                    "WAIT_FOR event_scheduler_continue"))););
 
   while (is_running())
   {

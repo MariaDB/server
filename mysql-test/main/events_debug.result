@@ -64,4 +64,28 @@ select * from t1;
 a
 drop event e1;
 drop table t1;
+#
+# MDEV-24686 SIGSEGV in Event_queue::drop_matching_events, Event_queue::get_top_for_execution_if_time and others
+#
+SET @save_debug_dbug= @@global.debug_dbug;
+CREATE EVENT late ON SCHEDULE EVERY 10 DAY DO SET @a= 1;
+CREATE EVENT soon ON SCHEDULE EVERY 3 DAY STARTS NOW() + INTERVAL 1 HOUR
+DO SET @a= 1;
+CREATE EVENT expired ON SCHEDULE EVERY 15 MINUTE
+STARTS NOW() + INTERVAL 90 MINUTE ENDS NOW() + INTERVAL 2 HOUR
+DO SET @a= 1;
+SET timestamp= DEFAULT;
+# Stop the scheduler after it has calculated the execution times
+SET GLOBAL debug_dbug= '+d,event_scheduler_pause_after_recalculate';
+SET GLOBAL event_scheduler= ON;
+SET DEBUG_SYNC= 'now WAIT_FOR event_queue_recalculated';
+SET GLOBAL debug_dbug= @save_debug_dbug;
+# With the wrong order of the queue DROP EVENT soon leaves a freed
+# element in the queue and the next statement reads it
+DROP EVENT soon;
+DROP EVENT late;
+DROP EVENT expired;
+SET DEBUG_SYNC= 'now SIGNAL event_scheduler_continue';
+SET GLOBAL event_scheduler= OFF;
+SET DEBUG_SYNC= 'RESET';
 # End of 10.11 tests
