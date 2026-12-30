@@ -74,7 +74,7 @@ static void pmem_cvac(const void* buf, size_t size)
          end= uintptr_t(buf) + size;
        u < end; u+= CPU_LEVEL1_DCACHE_LINESIZE)
     __asm__ __volatile__("dc cvac, %0" :: "r"(u) : "memory");
-  __asm__ __volatile__("dmb ishst" ::: "memory");
+  __asm__ __volatile__("dsb sy" ::: "memory");
 }
 
 static void pmem_cvap(const void* buf, size_t size)
@@ -85,7 +85,7 @@ static void pmem_cvap(const void* buf, size_t size)
     __asm__ __volatile__(/* dc cvap, %0 */ "sys #3, c7, c12, 1, %0" ::
                          "r"(u) : "memory");
 
-  __asm__ __volatile__("dmb ishst" ::: "memory");
+  __asm__ __volatile__("dsb sy" ::: "memory");
 }
 
 #  include <sys/auxv.h>
@@ -163,7 +163,7 @@ const pmem_control pmem;
 void pmem_persist(const void *buf, size_t size)
 {
 # if defined __riscv && __riscv_xlen == 64
-  __asm__ __volatile__("fence w,w" ::: "memory");
+  __asm__ __volatile__("fence w,ow" ::: "memory");
 # elif defined __loongarch64
   __asm__ __volatile__("dbar 0" ::: "memory");
 # else
