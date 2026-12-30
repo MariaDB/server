@@ -8,6 +8,15 @@ CREATE TABLE t1 ENGINE=CONNECT HTTP='http://127.0.0.1:1/x' TABNAME='fa_keep' OPT
 ERROR HY000: Usupported file type opt
 CREATE TABLE t1 ENGINE=CONNECT HTTP='http://127.0.0.1:1/x' TABNAME='../fa_v/planted';
 ERROR HY000: Failed to execute curl or casablanca
+# MDEV-44188 CONNECT: discovery checks the path under DBNAME and opens it under the database
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=CSV FILE_NAME='../../../../fa_x' DBNAME='SUB';
+ERROR HY000: The MariaDB server is running with the --secure-file-priv option so it cannot execute this statement
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=FMT FILE_NAME='../../../../fa_x' DBNAME='SUB';
+ERROR HY000: The MariaDB server is running with the --secure-file-priv option so it cannot execute this statement
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=DBF FILE_NAME='../../../../fa_x' DBNAME='SUB';
+ERROR HY000: The MariaDB server is running with the --secure-file-priv option so it cannot execute this statement
+CREATE TABLE t1 ENGINE=CONNECT HTTP="http://127.0.0.1:1/x" FILE_NAME='../../../../fa_x' DBNAME='SUB';
+ERROR HY000: The MariaDB server is running with the --secure-file-priv option so it cannot execute this statement
 connect  low,localhost,fa_low,,test;
 CREATE TABLE t1 (a CHAR(10)) ENGINE=CONNECT HTTP='http://127.0.0.1:1/x' FILE_NAME='fa.json';
 ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation

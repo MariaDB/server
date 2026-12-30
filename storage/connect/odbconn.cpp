@@ -2,6 +2,7 @@
 /*  Name: ODBCONN.CPP  Version 2.4                                     */
 /*                                                                     */
 /*  (C) Copyright to the author Olivier BERTRAND          1998-2021    */
+/*  (C) Copyright MariaDB plc                             2026         */
 /*                                                                     */
 /*  This file contains the ODBC connection classes functions.          */
 /***********************************************************************/
@@ -1158,6 +1159,11 @@ int ODBConn::Open(PCSZ ConnectString, POPARM sop, DWORD options)
     /*ver = GetStringInfo(SQL_ODBC_VER);*/
 
     if (!m_UseCnc) {
+      if (CheckConnectString()) {
+        Close();
+        return -1;
+        } // endif Check
+
       if (DriverConnect(options)) {
         snprintf(g->Message, sizeof(g->Message), MSG(CONNECT_CANCEL));
         return 0;
@@ -1280,6 +1286,72 @@ void ODBConn::Connect(void)
     ThrowDBX(rc, "SQLConnect");
 
   } // end of Connect
+
+/***********************************************************************/
+/*  True if an ODBC driver is registered under this name. unixODBC     */
+/*  takes any other name for the one of a library and loads that.      */
+/***********************************************************************/
+bool ODBConn::IsRegistered(PCSZ name, size_t len)
+  {
+  UCHAR des[256], att[1024];
+  SWORD n1, n2;
+  UWORD dir = SQL_FETCH_FIRST;
+
+  while (SQL_SUCCEEDED(SQLDrivers(m_henv, dir, des, sizeof(des), &n1,
+                                  att, sizeof(att), &n2))) {
+    if ((size_t)n1 == len && len < sizeof(des) &&
+        !strnicmp((char*)des, name, len))
+      return true;
+
+    dir = SQL_FETCH_NEXT;
+    } // endwhile
+
+  return false;
+  } // end of IsRegistered
+
+/***********************************************************************/
+/*  True if the connection string names a library to load, or a file   */
+/*  that can name it. Any DRIVER can be the one used when there are    */
+/*  many, so all of them are checked.                                  */
+/***********************************************************************/
+bool ODBConn::CheckConnectString(void)
+  {
+  for (PCSZ p = m_Connect; p && *p; p++) {
+    size_t n = !strnicmp(p, "DRIVER", 6)   ? 6 :
+               !strnicmp(p, "FILEDSN", 7)  ? 7 :
+               !strnicmp(p, "SAVEFILE", 8) ? 8 : 0;
+
+    // Not the end of a longer keyword
+    if (!n || (p > m_Connect && (isalnum((uchar)p[-1]) || p[-1] == '_')))
+      continue;
+
+    PCSZ v = p + n + strspn(p + n, " \t\r\n");
+
+    if (*v++ != '=')
+      continue;
+    else if (n > 6) {
+      snprintf(m_G->Message, sizeof(m_G->Message),
+               "%.*s cannot be used in an ODBC connection string", (int)n, p);
+      return true;
+      } // endif n
+
+    bool braced = *v == '{';
+
+    v += braced;
+
+    size_t len = strcspn(v, braced ? "}" : ";");
+
+    if ((braced && (!v[len] || (v[len + 1] && v[len + 1] != ';'))) ||
+        !IsRegistered(v, len)) {
+      snprintf(m_G->Message, sizeof(m_G->Message),
+               "'%.*s' is not a registered ODBC driver", MY_MIN((int)len, 256), v);
+      return true;
+      } // endif braced
+
+    } // endfor p
+
+  return false;
+  } // end of CheckConnectString
 
 /***********************************************************************/
 /*  Connect to data source using SQLDriverConnect.                     */
