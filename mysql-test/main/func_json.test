@@ -2394,4 +2394,29 @@ select json_objectagg(cast(unhex(repeat('41', 2000)) as char), b) =
        concat('{"', repeat('A', 2000), '":10}') as j from t1 where a=1;
 drop table t1;
 
+--echo #
+--echo # MDEV-40668 JSON functions read freed memory when another argument reassigns the document argument's SP variable
+--echo #
+delimiter $$;
+create function f1(inout p longtext, r varchar(100)) returns varchar(100)
+begin
+  set p= repeat('Y', 8192);
+  return r;
+end$$
+create procedure p1()
+begin
+  declare doc longtext default concat('{"a":"', repeat('x', 50), '","c":1}');
+  declare t, r longtext;
+  set t= doc; set r= json_insert(t, '$.b', f1(t, 'v')); select r;
+  set t= doc; set r= json_remove(t, f1(t, '$.c')); select r;
+  set t= doc; set r= json_value(t, f1(t, '$.a')); select r;
+  set t= doc; set r= json_search(t, 'one', f1(t, 'x%')); select r;
+  set t= doc; set r= json_length(t, f1(t, '$')); select r;
+  set t= doc; set r= json_contains(t, f1(t, '1'), '$.c'); select r;
+end$$
+delimiter ;$$
+call p1();
+drop procedure p1;
+drop function f1;
+
 --echo # End of 10.11 Test
