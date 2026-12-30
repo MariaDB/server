@@ -466,6 +466,71 @@ NULL
 83.7602082514146
 31.8700305354552
 19.7074618731612
+#
+# MDEV-44651 ST_LATFROMGEOHASH('') IS NULL returns 0 instead of an error
+#
+SELECT ST_LATFROMGEOHASH('') IS NULL;
+ERROR HY000: Incorrect geohash value: '' for function st_latfromgeohash
+SELECT ST_LONGFROMGEOHASH('') IS NULL;
+ERROR HY000: Incorrect geohash value: '' for function st_longfromgeohash
+CREATE TABLE t1 (id INT, hash VARCHAR(10) NOT NULL, num INT NOT NULL);
+INSERT INTO t1 VALUES (1,'s00tw',1), (2,'',2), (3,'u4pru',3);
+SELECT id FROM t1 WHERE ST_LATFROMGEOHASH(hash) IS NULL;
+ERROR HY000: Incorrect geohash value: '' for function st_latfromgeohash
+SELECT id FROM t1 WHERE ST_LONGFROMGEOHASH(hash) IS NULL;
+ERROR HY000: Incorrect geohash value: '' for function st_longfromgeohash
+SELECT ST_LATFROMGEOHASH(num) IS NULL FROM t1;
+ERROR 22023: Invalid GIS data provided to function ST_LatFromGeohash.
+SELECT ST_POINTFROMGEOHASH(hash,0) IS NULL FROM t1;
+ERROR HY000: Incorrect geohash value: '' for function st_pointfromgeohash
+CREATE TABLE t2 (id INT, hash VARCHAR(10));
+INSERT INTO t2 VALUES (1,'s00tw'), (2,NULL), (3,'u4pru');
+SELECT id, ST_LATFROMGEOHASH(hash) IS NULL lat,
+ST_LONGFROMGEOHASH(hash) IS NULL lon FROM t2;
+id	lat	lon
+1	0	0
+2	1	1
+3	0	0
+DROP TABLE t1,t2;
+CREATE TABLE t1 AS SELECT ST_LATFROMGEOHASH('s00tw') lat,
+ST_LONGFROMGEOHASH('s00tw') lon;
+SHOW COLUMNS FROM t1;
+Field	Type	Null	Key	Default	Extra
+lat	double	YES		NULL	
+lon	double	YES		NULL	
+DROP TABLE t1;
+SET sql_mode='';
+SELECT ST_GEOHASH('', 20) IS NULL;
+ERROR 22023: Invalid GIS data provided to function ST_GeoHash.
+SELECT ST_GEOHASH(200, 0, 5) IS NULL;
+ERROR HY000: Out of range error: Longitude should be [-180,180] in function ST_GeoHash.
+SELECT ST_GEOHASH(0, 100, 5) IS NULL;
+ERROR HY000: Out of range error: Latitude should be [-90,90] in function ST_GeoHash.
+SELECT ST_GEOHASH(0, 0, 200) IS NULL;
+ERROR HY000: Out of range error: max_length parameter should be an integer in the range [1, 100] in function ST_GeoHash.
+SELECT ST_LATFROMGEOHASH('') IS NULL;
+ERROR HY000: Incorrect geohash value: '' for function st_latfromgeohash
+SELECT ST_LONGFROMGEOHASH('') IS NULL;
+ERROR HY000: Incorrect geohash value: '' for function st_longfromgeohash
+SELECT ST_POINTFROMGEOHASH('',0) IS NULL;
+ERROR HY000: Incorrect geohash value: '' for function st_pointfromgeohash
+CREATE TABLE t1 (a INT NOT NULL);
+INSERT INTO t1 VALUES (1), (2);
+SELECT ST_GEOHASH(a, 20) AS x FROM t1 ORDER BY x;
+ERROR 22023: Invalid GIS data provided to function ST_GeoHash.
+SELECT ST_GEOHASH(a, 0, 200) AS x FROM t1 ORDER BY x;
+ERROR HY000: Out of range error: max_length parameter should be an integer in the range [1, 100] in function ST_GeoHash.
+SELECT ST_GEOHASH(a, 0, 5) AS x FROM t1 ORDER BY x;
+x
+s008n
+s012j
+DROP TABLE t1;
+CREATE TABLE t1 AS SELECT ST_GEOHASH(0, 0, 5) hash;
+SHOW COLUMNS FROM t1;
+Field	Type	Null	Key	Default	Extra
+hash	longtext	YES		NULL	
+DROP TABLE t1;
+SET sql_mode=DEFAULT;
 # valid characters
 SELECT ST_ASTEXT(ST_POINTFROMGEOHASH("0", 0));
 ST_ASTEXT(ST_POINTFROMGEOHASH("0", 0))
