@@ -5203,6 +5203,12 @@ int create_table_impl(THD *thd,
       }
       if (options.or_replace())
       {
+        if (db_type && db_type != view_pseudo_hton &&
+            (db_type->flags & HTON_NO_CREATE_OR_REPLACE))
+        {
+          my_error(ER_NOT_SUPPORTED_YET, MYF(0), "CREATE OR REPLACE TABLE");
+          goto err;
+        }
         bool use_drop_table= (db_type == view_pseudo_hton ||
                               (db_type->flags & HTON_EXPENSIVE_RENAME) ||
                               thd->slave_thread || !ddl_log_state_create ||

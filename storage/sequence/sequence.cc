@@ -528,6 +528,7 @@ static int init(void *p)
 {
   handlerton *hton= (handlerton *)p;
   sequence_hton= hton;
+  hton->flags|= HTON_NO_CREATE_OR_REPLACE;
   hton->create= create_handler;
   hton->drop_table= drop_table;
   hton->discover_table= discover_table;
