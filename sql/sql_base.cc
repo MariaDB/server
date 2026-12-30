@@ -10274,6 +10274,15 @@ int TABLE::hlindexes_on_delete(const uchar *buf)
   return 0;
 }
 
+int TABLE::hlindexes_on_delete_ref(const uchar *ref)
+{
+  DBUG_ASSERT(s->hlindexes() == (hlindex != NULL));
+  if (hlindex && hlindex->in_use)
+    if (int err= mhnsw_invalidate_by_ref(this, ref, key_info + s->keys))
+      return err;
+  return 0;
+}
+
 int TABLE::hlindexes_on_delete_all(bool truncate)
 {
   DBUG_ASSERT(s->hlindexes() == (hlindex != NULL));

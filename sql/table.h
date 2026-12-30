@@ -1924,6 +1924,7 @@ public:
   int hlindexes_on_insert();
   int hlindexes_on_update();
   int hlindexes_on_delete(const uchar *buf);
+  int hlindexes_on_delete_ref(const uchar *ref);
   int hlindexes_on_delete_all(bool truncate);
   int unlock_hlindexes();
 

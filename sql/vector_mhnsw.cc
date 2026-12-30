@@ -1496,7 +1496,7 @@ void mhnsw_free(TABLE_SHARE *share)
   graph_share->hlindex_data= 0;
 }
 
-int mhnsw_invalidate(TABLE *table, const uchar *rec, KEY *keyinfo)
+int mhnsw_invalidate_by_ref(TABLE *table, const uchar *ref, KEY *keyinfo)
 {
   TABLE *graph= table->hlindex;
   handler *h= table->file;
@@ -1514,9 +1514,8 @@ int mhnsw_invalidate(TABLE *table, const uchar *rec, KEY *keyinfo)
   DBUG_ASSERT(h->ref_length <= graph->field[FIELD_TREF]->field_length);
 
   // target record:
-  h->position(rec);
   graph->field[FIELD_TREF]->set_notnull();
-  graph->field[FIELD_TREF]->store_binary(h->ref, h->ref_length);
+  graph->field[FIELD_TREF]->store_binary(ref, h->ref_length);
 
   uchar *key= (uchar*)alloca(graph->key_info[IDX_TREF].key_length);
   key_copy(key, graph->record[0], &graph->key_info[IDX_TREF],
@@ -1536,6 +1535,12 @@ int mhnsw_invalidate(TABLE *table, const uchar *rec, KEY *keyinfo)
   node->deleted= true;
 
   return 0;
+}
+
+int mhnsw_invalidate(TABLE *table, const uchar *rec, KEY *keyinfo)
+{
+  table->file->position(rec);
+  return mhnsw_invalidate_by_ref(table, table->file->ref, keyinfo);
 }
 
 int mhnsw_delete_all(TABLE *table, KEY *keyinfo, bool truncate)
