@@ -762,7 +762,6 @@ int analyse::end_of_records()
 
       if (!(*f)->nulls)
 	tmp_str.append(STRING_WITH_LEN(" NOT NULL"));
-      output_str_length = tmp_str.length();
       func_items[9]->set(tmp_str.ptr(), tmp_str.length(), tmp_str.charset());
       if (result->send_data(result_fields) > 0)
 	return -1;
@@ -1182,27 +1181,58 @@ int collect_ulonglong(void *element_, element_count, void *info_)
 bool analyse::change_columns(THD *thd, List<Item> &field_list)
 {
   MEM_ROOT *mem_root= thd->mem_root;
+  /*
+    Cursors materialize these columns before end_of_records() computes
+    the actual values. Use the widest input and the ENUM limits instead.
+  */
+  uint32 value_length= 255, stats_length= 255;
+  ulonglong type_length= 1024;
+  for (field_info **f= f_info; f != f_end; f++)
+  {
+    Item *item= (*f)->item;
+    if (item->result_type() == STRING_RESULT)
+    {
+      set_if_bigger(value_length, item->max_length);
+      /* Quoting can double the unescaped ENUM size allowed by max_treemem. */
+      set_if_bigger(type_length, 2ULL * max_treemem + strlen(" NOT NULL"));
+    }
+    else
+    {
+      /*
+        end_of_records() counts each number as one byte plus two quotes
+        and a comma. Allow for the actual printed width of each number.
+      */
+      ulonglong width= MAX_BIGINT_WIDTH;
+      if (item->result_type() == REAL_RESULT)
+      {
+        // Fixed-point formatting may use more digits than the input width.
+        width= FLOATING_POINT_BUFFER;
+        stats_length= FLOATING_POINT_BUFFER;
+      }
+      else if (item->result_type() == DECIMAL_RESULT)
+        width= DECIMAL_MAX_STR_LENGTH;
+      set_if_bigger(type_length, (max_tree_elements / 4) * (width + 3) +
+                                 strlen("ENUM() NOT NULL"));
+    }
+  }
+  set_if_bigger(value_length, stats_length);
   field_list.empty();
 
   func_items[0]= new (mem_root) Item_proc_string(thd, "Field_name", 255);
-  func_items[1]= new (mem_root) Item_proc_string(thd, "Min_value", 255);
+  func_items[1]= new (mem_root) Item_proc_string(thd, "Min_value", value_length);
   func_items[1]->set_maybe_null();
-  func_items[2]= new (mem_root) Item_proc_string(thd, "Max_value", 255);
+  func_items[2]= new (mem_root) Item_proc_string(thd, "Max_value", value_length);
   func_items[2]->set_maybe_null();
   func_items[3]= new (mem_root) Item_proc_int(thd, "Min_length");
   func_items[4]= new (mem_root) Item_proc_int(thd, "Max_length");
   func_items[5]= new (mem_root) Item_proc_int(thd, "Empties_or_zeros");
   func_items[6]= new (mem_root) Item_proc_int(thd, "Nulls");
-  func_items[7]= new (mem_root) Item_proc_string(thd, "Avg_value_or_avg_length", 255);
-  func_items[8]= new (mem_root) Item_proc_string(thd, "Std", 255);
+  func_items[7]= new (mem_root) Item_proc_string(thd, "Avg_value_or_avg_length",
+                                                stats_length);
+  func_items[8]= new (mem_root) Item_proc_string(thd, "Std", stats_length);
   func_items[8]->set_maybe_null();
-  /*
-   * TODO MDEV-39586 need to set output_str_length for cursor retrieval
-   * earlier because currently its always 0.
-   */
   func_items[9]= new (mem_root) Item_proc_string(thd, "Optimal_fieldtype",
-                                                  MY_MAX(1024,
-                                                         output_str_length));
+                              (uint) MY_MIN(type_length, UINT_MAX32));
 
   for (uint i = 0; i < array_elements(func_items); i++)
     field_list.push_back(func_items[i], thd->mem_root);
