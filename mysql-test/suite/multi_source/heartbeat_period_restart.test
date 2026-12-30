@@ -1,0 +1,28 @@
+#
+# MDEV-44510: MASTER_HEARTBEAT_PERIOD=1.001 becomes 1.000 after a restart
+#
+--source include/not_embedded.inc
+
+CHANGE MASTER 'c1' TO MASTER_HOST='127.0.0.1', MASTER_USER='root', MASTER_HEARTBEAT_PERIOD=1.001;
+SHOW STATUS LIKE 'Slave_heartbeat_period';
+SET @@default_master_connection='c1';
+SHOW STATUS LIKE 'Slave_heartbeat_period';
+
+--let $restart_parameters= --skip-slave-start --master-heartbeat-period=1.001
+--source include/restart_mysqld.inc
+
+--echo # Saved value, read back from master-c1.info
+SET @@default_master_connection='c1';
+SHOW STATUS LIKE 'Slave_heartbeat_period';
+
+--echo # DEFAULT value, taken from --master-heartbeat-period
+CHANGE MASTER 'c2' TO MASTER_HOST='127.0.0.2', MASTER_USER='root';
+SET @@default_master_connection='c2';
+SHOW STATUS LIKE 'Slave_heartbeat_period';
+
+RESET SLAVE 'c1' ALL;
+RESET SLAVE 'c2' ALL;
+SET @@default_master_connection='';
+
+--let $restart_parameters=
+--source include/restart_mysqld.inc
