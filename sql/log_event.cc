@@ -1445,6 +1445,11 @@ int handler_binlog_reader::read_log_event(String *packet, uint32_t ev_offset,
           after having read the first part.
         */
         DBUG_ASSERT(LOG_EVENT_MINIMAL_HEADER_LEN > EVENT_LEN_OFFSET+4);
+        if (unlikely(packet->realloc_with_extra_if_needed(target_size)))
+        {
+          res= LOG_READ_MEM;
+          goto err;
+        }
       }
     }
   }

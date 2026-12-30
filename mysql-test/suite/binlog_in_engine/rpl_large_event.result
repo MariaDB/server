@@ -1,0 +1,28 @@
+include/master-slave.inc
+[connection master]
+*** MDEV-44457: Large event takes quadratic time to read
+connection slave;
+include/stop_slave.inc
+SET @old_slave_max= @@global.max_allowed_packet;
+SET GLOBAL max_allowed_packet= 1024*1024*1024;
+include/start_slave.inc
+connection master;
+SET @old_master_max= @@global.max_allowed_packet;
+SET GLOBAL max_allowed_packet= 1024*1024*1024;
+connect  con1,localhost,root,,;
+CREATE TABLE t1 (a INT PRIMARY KEY, b LONGBLOB) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, REPEAT('x', 64*1024*1024));
+disconnect con1;
+connection slave;
+SELECT MASTER_GTID_WAIT('$gtid', 20);
+MASTER_GTID_WAIT('0-1-2', 20)
+0
+SELECT LENGTH(b) FROM t1;
+LENGTH(b)
+67108864
+connection master;
+DROP TABLE t1;
+SET GLOBAL max_allowed_packet= @old_master_max;
+connection slave;
+SET GLOBAL max_allowed_packet= @old_slave_max;
+include/rpl_end.inc
