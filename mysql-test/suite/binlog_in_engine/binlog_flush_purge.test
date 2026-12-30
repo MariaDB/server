@@ -270,10 +270,32 @@ BACKUP STAGE END;
 
 
 --echo *** MDEV-44069: RESET MASTER hang with small max_binlog_total_size
-SET @old_max_size= @@GLOBAL.max_binlog_total_size;
+SET @old_max_total= @@GLOBAL.max_binlog_total_size;
 SET GLOBAL max_binlog_total_size= 1;
 RESET MASTER;
-SET GLOBAL max_binlog_total_size= @old_max_size;
+SET GLOBAL max_binlog_total_size= @old_max_total;
+
+
+--echo *** Test correct accounting of binlog size when FLUSH BINARY LOGS.
+SET GLOBAL max_binlog_size= 10485760;
+# Room for last two pre-allocated plus 10 FLUSHed with a few pages in them.
+SET GLOBAL max_binlog_total_size= 2*10485760 + 10*4*16384;
+RESET MASTER;
+CREATE TABLE t2 (a INT PRIMARY KEY, b LONGBLOB) ENGINE=InnoDB;
+--let $i= 0
+while ($i < 10) {
+  eval INSERT INTO t2 VALUES ($i, REPEAT("a", 2*16384));
+  FLUSH BINARY LOGS;
+  inc $i;
+}
+--let $binlog_name= binlog-000011.ibb
+--let $binlog_size= 10485760
+--source include/wait_for_engine_binlog.inc
+--echo *** Should show binlogs 0-11, no binlogs should be purged.
+SHOW BINARY LOGS;
+SET GLOBAL max_binlog_size= @old_max_size;
+SET GLOBAL max_binlog_total_size= @old_max_total;
+DROP TABLE t2;
 
 
 DROP TABLE t1;

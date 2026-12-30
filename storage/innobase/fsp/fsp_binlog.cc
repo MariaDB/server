@@ -1808,6 +1808,7 @@ fsp_binlog_flush()
   mysql_mutex_lock(&purge_binlog_mutex);
 
   binlog_page_fifo->lock_wait_for_idle();
+  uint32_t orig_size_in_pages= binlog_page_fifo->size_in_pages(file_no);
   File fh= binlog_page_fifo->get_fh(file_no);
   if (fh == (File)-1)
   {
@@ -1850,10 +1851,10 @@ fsp_binlog_flush()
     mtr.commit();
   }
 
-  if (page_no + 1 < binlog_page_fifo->size_in_pages(file_no))
+  if (page_no + 1 < orig_size_in_pages)
   {
     binlog_page_fifo->truncate_file_size(file_no, page_no + 1);
-    size_t reclaimed= (binlog_page_fifo->size_in_pages(file_no) - (page_no + 1))
+    size_t reclaimed= (orig_size_in_pages - (page_no + 1))
       << ibb_page_size_shift;
     if (UNIV_LIKELY(total_binlog_used_size >= reclaimed))
       total_binlog_used_size-= reclaimed;

@@ -182,10 +182,53 @@ BACKUP STAGE START;
 BACKUP STAGE BLOCK_COMMIT;
 BACKUP STAGE END;
 *** MDEV-44069: RESET MASTER hang with small max_binlog_total_size
-SET @old_max_size= @@GLOBAL.max_binlog_total_size;
+SET @old_max_total= @@GLOBAL.max_binlog_total_size;
 SET GLOBAL max_binlog_total_size= 1;
 Warnings:
 Note	1375	Binary log 'binlog-000034.ibb' is not purged because the binlog file is in active use
 RESET MASTER;
-SET GLOBAL max_binlog_total_size= @old_max_size;
+SET GLOBAL max_binlog_total_size= @old_max_total;
+*** Test correct accounting of binlog size when FLUSH BINARY LOGS.
+SET GLOBAL max_binlog_size= 10485760;
+SET GLOBAL max_binlog_total_size= 2*10485760 + 10*4*16384;
+RESET MASTER;
+CREATE TABLE t2 (a INT PRIMARY KEY, b LONGBLOB) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (0, REPEAT("a", 2*16384));
+FLUSH BINARY LOGS;
+INSERT INTO t2 VALUES (1, REPEAT("a", 2*16384));
+FLUSH BINARY LOGS;
+INSERT INTO t2 VALUES (2, REPEAT("a", 2*16384));
+FLUSH BINARY LOGS;
+INSERT INTO t2 VALUES (3, REPEAT("a", 2*16384));
+FLUSH BINARY LOGS;
+INSERT INTO t2 VALUES (4, REPEAT("a", 2*16384));
+FLUSH BINARY LOGS;
+INSERT INTO t2 VALUES (5, REPEAT("a", 2*16384));
+FLUSH BINARY LOGS;
+INSERT INTO t2 VALUES (6, REPEAT("a", 2*16384));
+FLUSH BINARY LOGS;
+INSERT INTO t2 VALUES (7, REPEAT("a", 2*16384));
+FLUSH BINARY LOGS;
+INSERT INTO t2 VALUES (8, REPEAT("a", 2*16384));
+FLUSH BINARY LOGS;
+INSERT INTO t2 VALUES (9, REPEAT("a", 2*16384));
+FLUSH BINARY LOGS;
+*** Should show binlogs 0-11, no binlogs should be purged.
+SHOW BINARY LOGS;
+Log_name	File_size
+binlog-000000.ibb	65536
+binlog-000001.ibb	65536
+binlog-000002.ibb	65536
+binlog-000003.ibb	65536
+binlog-000004.ibb	65536
+binlog-000005.ibb	65536
+binlog-000006.ibb	65536
+binlog-000007.ibb	65536
+binlog-000008.ibb	65536
+binlog-000009.ibb	65536
+binlog-000010.ibb	10485760
+binlog-000011.ibb	10485760
+SET GLOBAL max_binlog_size= @old_max_size;
+SET GLOBAL max_binlog_total_size= @old_max_total;
+DROP TABLE t2;
 DROP TABLE t1;
