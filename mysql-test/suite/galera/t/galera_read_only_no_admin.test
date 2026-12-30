@@ -1,0 +1,83 @@
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+#
+# MDEV-44532: Galera appliers must not be affected by read_only on a replica.
+#
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT NOT NULL DEFAULT 0) ENGINE=InnoDB;
+--connection node_2
+# We want table to replicate before setting read only option
+--let $wait_condition = SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't1'
+--source include/wait_condition.inc
+SET GLOBAL read_only=NO_LOCK_NO_ADMIN;
+# Ordinary clients must still be denied writes.
+--error ER_OPTION_PREVENTS_STATEMENT
+INSERT INTO t1 VALUES (99, 0);
+--connection node_1
+INSERT INTO t1 (a) VALUES (1);
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 1 FROM t1
+--source include/wait_condition.inc
+if (!$success)
+{
+  --die With read_only=NO_LOCK_NO_ADMIN node 2 refuses the INSERT that comes from node 1, and leaves the cluster
+}
+SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_status';
+
+--connection node_1
+START TRANSACTION READ WRITE;
+INSERT INTO t1 (a) VALUES (2);
+COMMIT;
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 2 FROM t1
+--source include/wait_condition.inc
+if (!$success)
+{
+  --die With read_only=NO_LOCK_NO_ADMIN node 2 refuses the INSERT that comes from node 1, and leaves the cluster
+}
+SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_status';
+--connection node_1
+UPDATE t1 SET b=1 WHERE a=1;
+DELETE FROM t1 WHERE a=2;
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 1 AND SUM(b) = 1 FROM t1
+--source include/wait_condition.inc
+
+--connection node_1
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=InnoDB;
+ALTER TABLE t1 ADD COLUMN c INT;
+CREATE TRIGGER tr1 BEFORE INSERT ON t1 FOR EACH ROW
+  SET NEW.b=COALESCE(NEW.b, 0);
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't2'
+--source include/wait_condition.inc
+--let $wait_condition= SELECT COUNT(*) = 3 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 't1'
+--source include/wait_condition.inc
+--let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_NAME = 'tr1'
+--source include/wait_condition.inc
+SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_status';
+
+# Galera rejects XA START (see MENT-1047), so it cannot produce an XA write set
+# for an applier.
+SET GLOBAL read_only=ON;
+--connection node_1
+INSERT INTO t1 (a) VALUES (3);
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 2 FROM t1
+--source include/wait_condition.inc
+SET GLOBAL read_only=NO_LOCK;
+--connection node_1
+UPDATE t1 SET b=2 WHERE a=3;
+DELETE FROM t1 WHERE a=1;
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 1 AND SUM(b) = 2 FROM t1
+--source include/wait_condition.inc
+--connection node_1
+DROP TRIGGER tr1;
+DROP TABLE t2;
+DROP TABLE t1;
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 0 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME IN ('t1', 't2')
+--source include/wait_condition.inc
+SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_status';
+SET GLOBAL read_only=OFF;
