@@ -1,0 +1,44 @@
+# Table options and arguments whose product does not fit the size of a buffer
+--source include/have_sequence.inc
+--source include/platform.inc
+
+if (!$HA_CONNECT_SO)
+{
+  --skip Needs a dynamically built ha_connect.so
+}
+
+--echo # MDEV-44274 ASAN heap-buffer-overflow in PlugSubSet: bson_array_grp() with a large group size wraps the work area size
+--replace_result $HA_CONNECT_SO HA_CONNECT_SO
+--eval CREATE FUNCTION bsonset_grp_size RETURNS INTEGER SONAME '$HA_CONNECT_SO'
+--replace_result $HA_CONNECT_SO HA_CONNECT_SO
+--eval CREATE AGGREGATE FUNCTION bson_array_grp RETURNS STRING SONAME '$HA_CONNECT_SO'
+CREATE TABLE t1 (a LONGBLOB);
+SELECT bsonset_grp_size(3127997386);
+# unsigned long is 32-bit on Windows, the size is capped at 4G and can be allocated
+--disable_abort_on_error
+--replace_regex /'bson_array_grp'; .*/'bson_array_grp'/
+SELECT bson_array_grp(LEFT(a, 1965767138)) FROM t1;
+--enable_abort_on_error
+SELECT bsonset_grp_size(10);
+DROP TABLE t1;
+DROP FUNCTION bsonset_grp_size;
+DROP FUNCTION bson_array_grp;
+
+--echo # MDEV-41189 Server crashes in CHRBLK::SetValue after insert in Connect table
+# The block size in bytes is 16 modulo 2^32
+SET connect_work_size=4194304;
+let $i= 1;
+while ($i <= 3)
+{
+  let $opt= `SELECT ELT($i, 'FIX BLOCK_SIZE=252645136', 'BIN BLOCK_SIZE=268435457', 'VEC BLOCK_SIZE=268435457 FILE_NAME="t1.vec"')`;
+  --disable_warnings
+  eval CREATE TABLE t1 (a CHAR(16) NOT NULL) ENGINE=CONNECT CHARSET=latin1 TABLE_TYPE=$opt;
+  --enable_warnings
+  --error ER_GET_ERRMSG
+  INSERT INTO t1 SELECT REPEAT('Z',16) FROM seq_1_to_400000;
+  --error ER_UNKNOWN_ERROR
+  SELECT COUNT(*) FROM t1;
+  DROP TABLE t1;
+  inc $i;
+}
+SET connect_work_size=DEFAULT;
