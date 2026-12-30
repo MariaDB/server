@@ -1,0 +1,53 @@
+#
+# MDEV-44444 Crash recovery drops a table created by CREATE TABLE ...
+# SELECT in row format although the statement is in the binary log
+#
+call mtr.add_suppression("InnoDB: .* does not exist in the InnoDB internal");
+CREATE TABLE src (a INT) ENGINE=InnoDB;
+INSERT INTO src VALUES (1),(2);
+SET binlog_format=ROW;
+# CREATE TABLE ... SELECT, crash after the binary log write
+RESET MASTER;
+SET @@debug_dbug="+d,ddl_log_create_after_binlog", @debug_crash_counter=1;
+CREATE TABLE t1 ENGINE=InnoDB SELECT * FROM src;
+Got one of the listed errors
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE `t1` (
+  `a` int(11) DEFAULT NULL
+) ENGINE=InnoDB
+master-bin.000001	#	Annotate_rows	#	#	CREATE TABLE t1 ENGINE=InnoDB SELECT * FROM src
+master-bin.000001	#	Table_map	#	#	table_id: # (test.t1)
+master-bin.000001	#	Write_rows_v1	#	#	table_id: # flags: STMT_END_F
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+include/show_binlog_events.inc
+SELECT * FROM t1 ORDER BY a;
+a
+1
+2
+DROP TABLE t1;
+# CREATE OR REPLACE TABLE ... SELECT, crash after the binary log write
+SET binlog_format=ROW;
+CREATE TABLE t1 (old INT) ENGINE=InnoDB;
+RESET MASTER;
+SET @@debug_dbug="+d,ddl_log_create_after_binlog", @debug_crash_counter=1;
+CREATE OR REPLACE TABLE t1 ENGINE=InnoDB SELECT * FROM src;
+Got one of the listed errors
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE OR REPLACE TABLE `t1` (
+  `a` int(11) DEFAULT NULL
+) ENGINE=InnoDB
+master-bin.000001	#	Annotate_rows	#	#	CREATE OR REPLACE TABLE t1 ENGINE=InnoDB SELECT * FROM src
+master-bin.000001	#	Table_map	#	#	table_id: # (test.t1)
+master-bin.000001	#	Write_rows_v1	#	#	table_id: # flags: STMT_END_F
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+include/show_binlog_events.inc
+SELECT * FROM t1 ORDER BY a;
+a
+1
+2
+DROP TABLE t1;
+DROP TABLE src;

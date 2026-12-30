@@ -12344,6 +12344,15 @@ int TC_LOG_BINLOG::recover(LOG_INFO *linfo, const char *last_log_name,
         if (ctx.decide_or_assess(member, round, fdle, linfo, end_pos))
           goto err2;
 #endif
+        /*
+          CREATE TABLE ... SELECT in row format is committed by an Xid event,
+          which then holds the xid of its DDL log entry.
+        */
+        uchar *x= (uchar *) memdup_root(&mem_root,
+                                        &static_cast<Xid_log_event*>(ev)->xid,
+                                        sizeof(my_xid));
+        if (!x || my_hash_insert(&ddl_log_ids, x))
+          goto err2;
       }
       break;
       case QUERY_EVENT:

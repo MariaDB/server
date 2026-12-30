@@ -1,0 +1,49 @@
+--source include/have_debug.inc
+--source include/have_innodb.inc
+--source include/have_log_bin.inc
+--source include/not_valgrind.inc
+
+--echo #
+--echo # MDEV-44444 Crash recovery drops a table created by CREATE TABLE ...
+--echo # SELECT in row format although the statement is in the binary log
+--echo #
+
+call mtr.add_suppression("InnoDB: .* does not exist in the InnoDB internal");
+CREATE TABLE src (a INT) ENGINE=InnoDB;
+INSERT INTO src VALUES (1),(2);
+SET binlog_format=ROW;
+
+--echo # CREATE TABLE ... SELECT, crash after the binary log write
+RESET MASTER;
+--exec echo "restart" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--disable_reconnect
+SET @@debug_dbug="+d,ddl_log_create_after_binlog", @debug_crash_counter=1;
+--error 2013,2026
+CREATE TABLE t1 ENGINE=InnoDB SELECT * FROM src;
+--enable_reconnect
+--source include/wait_until_connected_again.inc
+--let $binlog_file= master-bin.000001
+--source include/show_binlog_events.inc
+--let $binlog_file= master-bin.000002
+--source include/show_binlog_events.inc
+SELECT * FROM t1 ORDER BY a;
+DROP TABLE t1;
+
+--echo # CREATE OR REPLACE TABLE ... SELECT, crash after the binary log write
+SET binlog_format=ROW;
+CREATE TABLE t1 (old INT) ENGINE=InnoDB;
+RESET MASTER;
+--exec echo "restart" > $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+--disable_reconnect
+SET @@debug_dbug="+d,ddl_log_create_after_binlog", @debug_crash_counter=1;
+--error 2013,2026
+CREATE OR REPLACE TABLE t1 ENGINE=InnoDB SELECT * FROM src;
+--enable_reconnect
+--source include/wait_until_connected_again.inc
+--let $binlog_file= master-bin.000001
+--source include/show_binlog_events.inc
+--let $binlog_file= master-bin.000002
+--source include/show_binlog_events.inc
+SELECT * FROM t1 ORDER BY a;
+DROP TABLE t1;
+DROP TABLE src;
