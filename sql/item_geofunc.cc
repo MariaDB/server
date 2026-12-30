@@ -2855,7 +2855,6 @@ String *Item_func_geohash::val_str_ascii(String *str)
 {
   DBUG_ASSERT(fixed());
   double latitude, longitude;
-  int geohash_length;
   Item* length_field;
   null_value= 1;
 
@@ -2924,13 +2923,13 @@ String *Item_func_geohash::val_str_ascii(String *str)
     return 0;
   }
 
-  geohash_length= static_cast<uint>(length_field->val_int());
-  if (length_field->null_value)
-  {
-    null_value= 1;
+  const Longlong_hybrid_null max_length=
+    length_field->to_longlong_hybrid_null();
+  if (max_length.is_null())
     return 0;
-  }
 
+  // Negative values become 0, too large ones MAX_GEOHASH_LENGTH + 1
+  const uint geohash_length= max_length.to_uint(MAX_GEOHASH_LENGTH + 1);
   if (geohash_length <= MIN_GEOHASH_LENGTH ||
       geohash_length > MAX_GEOHASH_LENGTH)
   {
