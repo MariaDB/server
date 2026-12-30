@@ -469,7 +469,7 @@ my_bool opt_skip_slave_start = 0; ///< If set, slave is not autostarted
 my_bool opt_reckless_slave = 0;
 READ_ONLY_SYSVAR my_bool opt_enable_named_pipe= 0;
 my_bool opt_local_infile, opt_slave_compressed_protocol;
-my_bool opt_safe_user_create = 0;
+READ_ONLY_SYSVAR my_bool opt_safe_user_create = 0;
 READ_ONLY_SYSVAR my_bool opt_show_slave_auth_info;
 READ_ONLY_SYSVAR my_bool opt_log_slave_updates;
 READ_ONLY_SYSVAR my_bool opt_replicate_annotate_row_events;
@@ -7356,10 +7356,6 @@ struct my_option my_long_options[]=
    0, 0, 0, GET_STR | GET_ASK_ADDR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
   {"safe-mode", OPT_SAFE, "Skip some optimize stages (for testing)",
    0, 0, 0, GET_NO_ARG, NO_ARG, 0, 0, 0, "", 0, 0},
-  {"safe-user-create", 0,
-   "Don't allow new user creation by the user who has no write privileges to the mysql.user table",
-   &opt_safe_user_create, &opt_safe_user_create, 0, GET_BOOL,
-   NO_ARG, 0, 0, 0, 0, 0, 0},
   {"silent-startup", OPT_SILENT, "Don't print [Note] or failed plugin_loads "
    "to the error log during startup",
    &opt_silent_startup, &opt_silent_startup, 0,

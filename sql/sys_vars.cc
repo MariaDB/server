@@ -2977,6 +2977,13 @@ static Sys_var_mybool Sys_skip_grant_tables(
        CMD_LINE(OPT_ARG), DEFAULT(FALSE));
 #endif
 
+static Sys_var_mybool Sys_safe_user_create(
+       "safe_user_create",
+       "Don't allow new user creation by the user who has no write "
+       "privileges to the mysql.user table",
+       READ_ONLY GLOBAL_VAR(opt_safe_user_create),
+       CMD_LINE(OPT_ARG), DEFAULT(FALSE));
+
 static const char *alter_algorithm_modes[]= {"DEFAULT", "COPY", "INPLACE",
 "NOCOPY", "INSTANT", NULL};
 
