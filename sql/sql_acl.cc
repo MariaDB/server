@@ -14825,21 +14825,30 @@ static void server_mpvio_info(MYSQL_PLUGIN_VIO *vio,
 #ifdef HAVE_OPENSSL
 /*
   Whether the linked library's X509_NAME_oneline() backslash-escapes a
-  literal '/' or '+' inside an RDN value. True for OpenSSL >= 3.0.0.
-  False for OpenSSL < 3.0 and WolfSSL, which never escapes (reported
-  upstream: wolfSSL/wolfssl#11392).
+  literal '/' or '+' inside an RDN value. True for OpenSSL >= 3.0.0 and
+  WolfSSL (since 5.9.6), false for OpenSSL < 3.0.
 */
-#if !defined(HAVE_WOLFSSL) && OPENSSL_VERSION_NUMBER >= 0x30000000L
+#if defined(HAVE_WOLFSSL) || OPENSSL_VERSION_NUMBER >= 0x30000000L
 #define X509_LIB_ESCAPES_SEPARATORS 1
 #else
 #define X509_LIB_ESCAPES_SEPARATORS 0
 #endif
 
+/* Whether a backslash before c is an escape. WolfSSL also escapes '\\' */
+static inline bool x509_is_escapable(char c)
+{
+#ifdef HAVE_WOLFSSL
+  if (c == '\\')
+    return true;
+#endif
+  return c == '/' || c == '+';
+}
+
 /**
   Compare two X509_NAME_oneline() strings where only one side may carry
-  a backslash-escape before a literal '/' or '+'.
+  backslash-escapes, see x509_is_escapable().
 
-  @param escaped  name that may contain a backslash before '/' or '+'
+  @param escaped  name that may contain backslash-escapes
   @param raw      name that never does
 
   @return same sign convention as strcmp()
@@ -14848,7 +14857,7 @@ static int x509_cmp_escaped_raw(const char *escaped, const char *raw)
 {
   for (;;)
   {
-    if (*escaped == '\\' && (escaped[1] == '/' || escaped[1] == '+'))
+    if (*escaped == '\\' && x509_is_escapable(escaped[1]))
       escaped++;
     if (*escaped != *raw)
       return (unsigned char) *escaped - (unsigned char) *raw;
