@@ -4568,4 +4568,228 @@ a
 3
 DROP VIEW v2, v1;
 DROP TABLE t1, t2, t3, t4;
+#
+# MDEV-43979: Wrong result on second EXECUTE of a prepared statement
+#             with nested EXISTS and derived tables
+#
+CREATE TABLE t1 (k INT PRIMARY KEY);
+INSERT INTO t1 VALUES (1),(2);
+PREPARE stmt FROM 'SELECT o.k FROM t1 o WHERE EXISTS
+  (SELECT 1 FROM
+    (SELECT b.k FROM (SELECT x.k FROM t1 x JOIN t1 r ON r.k=x.k) b
+     WHERE EXISTS (SELECT 1 FROM (SELECT k%2 k FROM t1 GROUP BY 1) y
+                   WHERE y.k=b.k)) d
+   WHERE d.k=o.k)';
+EXECUTE stmt;
+k
+1
+EXECUTE stmt;
+k
+1
+DEALLOCATE PREPARE stmt;
+CREATE PROCEDURE p1()
+SELECT o.k FROM t1 o WHERE EXISTS
+(SELECT 1 FROM
+(SELECT b.k FROM (SELECT x.k FROM t1 x JOIN t1 r ON r.k=x.k) b
+WHERE EXISTS (SELECT 1 FROM t1 c WHERE c.k%2=b.k)) d
+WHERE d.k=o.k);
+CALL p1();
+k
+1
+CALL p1();
+k
+1
+DROP PROCEDURE p1;
+CREATE VIEW v1 AS SELECT x.k FROM t1 x JOIN t1 r ON r.k=x.k;
+PREPARE stmt FROM 'SELECT o.k FROM t1 o WHERE EXISTS
+  (SELECT 1 FROM
+    (SELECT b.k FROM v1 b
+     WHERE EXISTS (SELECT 1 FROM t1 c WHERE c.k%2=b.k)) d
+   WHERE d.k=o.k)';
+EXECUTE stmt;
+k
+1
+EXECUTE stmt;
+k
+1
+DEALLOCATE PREPARE stmt;
+DROP VIEW v1;
+INSERT INTO t1 VALUES (3);
+PREPARE stmt FROM 'SELECT k FROM t1 o WHERE EXISTS
+  (SELECT 1 FROM
+    (SELECT k FROM (SELECT k FROM t1 x JOIN t1 y USING(k)) b
+     WHERE EXISTS (SELECT 1 FROM t1 c WHERE IF(c.k=1,0,c.k)=b.k)) d
+   WHERE d.k=o.k)';
+EXECUTE stmt;
+k
+2
+3
+EXECUTE stmt;
+k
+2
+3
+DEALLOCATE PREPARE stmt;
+#
+# Derived table in an IN subquery converted to a semi-join
+#
+PREPARE stmt FROM 'SELECT p.k FROM t1 p WHERE p.k <=
+  (SELECT COUNT(*) FROM t1 o WHERE o.k IN
+    (SELECT d.k FROM
+      (SELECT b.k FROM (SELECT x.k FROM t1 x JOIN t1 r ON r.k=x.k) b
+       WHERE EXISTS (SELECT 1 FROM (SELECT k%2 k FROM t1 GROUP BY 1) y
+                     WHERE y.k=b.k)) d))';
+EXECUTE stmt;
+k
+1
+EXECUTE stmt;
+k
+1
+DEALLOCATE PREPARE stmt;
+#
+# Derived table in an EXISTS subquery converted to a semi-join,
+# the second EXECUTE crashed
+#
+PREPARE stmt FROM 'SELECT o.k FROM t1 o WHERE EXISTS
+  (SELECT 1 FROM (SELECT x.k FROM t1 x JOIN t1 r ON r.k=x.k) b
+   WHERE b.k=o.k AND
+         EXISTS (SELECT 1 FROM (SELECT k%2 k FROM t1 GROUP BY 1) y
+                 WHERE y.k=b.k))';
+EXECUTE stmt;
+k
+1
+EXECUTE stmt;
+k
+1
+DEALLOCATE PREPARE stmt;
+DROP TABLE t1;
+#
+# DELETE with an IN subquery over a materialized view of nested
+# views, the second EXECUTE crashed
+#
+CREATE TABLE t1 (a INT);
+CREATE TABLE t2 (b INT);
+INSERT INTO t2 VALUES (1),(2);
+CREATE TABLE t3 (c INT);
+INSERT INTO t3 VALUES (1),(2);
+CREATE VIEW v1 AS SELECT b FROM t2;
+CREATE VIEW v2 AS SELECT b FROM v1;
+CREATE VIEW v3 AS SELECT b FROM v2 GROUP BY b;
+CREATE VIEW v4 AS SELECT v3.b FROM v3 JOIN t3 ON t3.c=v3.b;
+PREPARE stmt FROM 'DELETE FROM t1 WHERE a IN (SELECT b FROM v3)';
+INSERT INTO t1 VALUES (1),(2),(3);
+EXECUTE stmt;
+SELECT * FROM t1;
+a
+3
+INSERT INTO t1 VALUES (1),(2);
+EXECUTE stmt;
+SELECT * FROM t1;
+a
+3
+DEALLOCATE PREPARE stmt;
+#
+# UPDATE with the same subquery, the second EXECUTE crashed
+#
+PREPARE stmt FROM 'UPDATE t1 SET a=a+10 WHERE a IN (SELECT b FROM v3)';
+INSERT INTO t1 VALUES (1),(2);
+EXECUTE stmt;
+SELECT * FROM t1 ORDER BY a;
+a
+3
+11
+12
+DELETE FROM t1;
+INSERT INTO t1 VALUES (1),(2),(3);
+EXECUTE stmt;
+SELECT * FROM t1 ORDER BY a;
+a
+3
+11
+12
+DELETE FROM t1;
+DEALLOCATE PREPARE stmt;
+#
+# DELETE with an IN subquery over a join view of the materialized
+# view
+#
+PREPARE stmt FROM 'DELETE FROM t1 WHERE a IN (SELECT b FROM v4)';
+INSERT INTO t1 VALUES (1),(2),(3);
+EXECUTE stmt;
+SELECT * FROM t1;
+a
+3
+INSERT INTO t1 VALUES (1),(2);
+EXECUTE stmt;
+SELECT * FROM t1;
+a
+3
+DEALLOCATE PREPARE stmt;
+DROP VIEW v4, v3, v2, v1;
+DROP TABLE t1, t2, t3;
+#
+# Subquery in an ON clause of an IN subquery that is in the ON
+# clause of a derived table, the second EXECUTE crashed
+#
+CREATE TABLE t1 (k INT PRIMARY KEY);
+INSERT INTO t1 VALUES (1),(2),(3);
+PREPARE stmt FROM 'SELECT d.k FROM
+  (SELECT t.k FROM t1 t JOIN t1 u ON u.k=t.k AND t.k IN
+    (SELECT b.k FROM (SELECT x.k FROM t1 x JOIN t1 r ON r.k=x.k) b
+       JOIN t1 z ON z.k=b.k AND
+                    (SELECT COUNT(*) FROM t1 c WHERE c.k%2=z.k) > 0)) d';
+EXECUTE stmt;
+k
+1
+EXECUTE stmt;
+k
+1
+DEALLOCATE PREPARE stmt;
+#
+# The same with the outer reference to the derived table
+#
+PREPARE stmt FROM 'SELECT d.k FROM
+  (SELECT t.k FROM t1 t JOIN t1 u ON u.k=t.k AND t.k IN
+    (SELECT b.k FROM (SELECT x.k FROM t1 x JOIN t1 r ON r.k=x.k) b
+       JOIN t1 z ON z.k=b.k AND
+                    (SELECT COUNT(*) FROM t1 c WHERE c.k%2=b.k) > 0)) d';
+EXECUTE stmt;
+k
+1
+EXECUTE stmt;
+k
+1
+DEALLOCATE PREPARE stmt;
+#
+# The same inside an IN subquery
+#
+PREPARE stmt FROM 'SELECT o.k FROM t1 o WHERE o.k IN
+  (SELECT d.k FROM
+    (SELECT t.k FROM t1 t JOIN t1 u ON u.k=t.k AND t.k IN
+      (SELECT b.k FROM (SELECT x.k FROM t1 x JOIN t1 r ON r.k=x.k) b
+         JOIN t1 z ON z.k=b.k AND
+                      (SELECT COUNT(*) FROM t1 c WHERE c.k%2=b.k) > 0)) d)';
+EXECUTE stmt;
+k
+1
+EXECUTE stmt;
+k
+1
+DEALLOCATE PREPARE stmt;
+#
+# The same inside one more derived table
+#
+PREPARE stmt FROM 'SELECT e.k FROM
+  (SELECT d.k FROM
+    (SELECT t.k FROM t1 t JOIN t1 u ON u.k=t.k AND t.k IN
+      (SELECT b.k FROM (SELECT x.k FROM t1 x JOIN t1 r ON r.k=x.k) b
+         JOIN t1 z ON z.k=b.k AND
+                      (SELECT COUNT(*) FROM t1 c WHERE c.k%2=b.k) > 0)) d) e';
+EXECUTE stmt;
+k
+1
+EXECUTE stmt;
+k
+1
+DEALLOCATE PREPARE stmt;
+DROP TABLE t1;
 # End of 11.4 tests

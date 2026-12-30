@@ -116,10 +116,15 @@ mysql_handle_derived(LEX *lex, uint phases)
         DT_MERGE_FOR_INSERT is not needed for views/derived tables inside
         subqueries. Views and derived tables of subqueries should be
         processed normally.
+        The views of a subquery converted to a semi-join have the
+        select_lex of the first SELECT, so also check for the semi-join
+        nest. Check the top view, because the embedding chain of a view
+        inside a materialized view does not reach that nest.
       */
       if (phases == DT_MERGE_FOR_INSERT &&
           cursor && (cursor->top_table()->select_lex !=
-                     lex->first_select_lex()))
+                     lex->first_select_lex() ||
+                     is_semijoin_inner_table(cursor->top_table())))
         continue;
       for (;
 	   cursor && !res;

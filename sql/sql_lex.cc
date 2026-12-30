@@ -5373,10 +5373,17 @@ void st_select_lex::remap_tables(TABLE_LIST *derived, table_map map,
     }
     SELECT_LEX *old_sl= tl->select_lex;
     tl->select_lex= parent_lex;
+    /*
+      Join nests have no select_lex, and a merged derived table can be
+      above one, so walk past them.
+    */
     for(TABLE_LIST *emb= tl->embedding;
-        emb && emb->select_lex == old_sl;
+        emb && (!emb->select_lex || emb->select_lex == old_sl);
         emb= emb->embedding)
-      emb->select_lex= parent_lex;
+    {
+      if (emb->select_lex)
+        emb->select_lex= parent_lex;
+    }
 
     if (tl->table_function)
       has_table_function= TRUE;

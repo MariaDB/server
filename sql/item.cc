@@ -5677,13 +5677,25 @@ void mark_select_range_as_dependent(THD *thd, SELECT_LEX *last_select,
     resolving)
   */
   SELECT_LEX *previous_select= current_sel;
-  for (; previous_select->context.outer_select() != last_select;
-       previous_select= previous_select->context.outer_select())
+  for (;;)
   {
+    /*
+      For a subquery in an ON clause the chain can still go through the
+      SELECT of a merged derived table, so compare with the SELECT it was
+      merged into, and go on from there. A subquery converted to a
+      semi-join has no merged_into, so it is passed through its own
+      outer context.
+    */
+    SELECT_LEX *outer= previous_select->context.outer_select();
+    while (outer && outer->merged_into)
+      outer= outer->merged_into;
+    if (outer == last_select)
+      break;
     Item_subselect *prev_subselect_item=
       previous_select->master_unit()->item;
     prev_subselect_item->used_tables_cache|= OUTER_REF_TABLE_BIT;
     prev_subselect_item->const_item_cache= 0;
+    previous_select= outer;
   }
 
   Item_subselect *prev_subselect_item=
