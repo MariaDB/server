@@ -3046,5 +3046,41 @@ SELECT * FROM t1 WHERE a IN (SELECT b FROM t2 JOIN t1);
 DROP TABLE t1, t2;
 set optimizer_search_depth= @tmp_28871;
 
+--echo #
+--echo # MDEV-41701: Wrong result for an IN subquery that calls a NOT DETERMINISTIC function
+--echo #
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1), (2);
+CREATE TABLE t2 (b INT);
+INSERT INTO t2 WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 80) SELECT 1 FROM seq;
+
+DELIMITER |;
+CREATE FUNCTION f1() RETURNS INT NOT DETERMINISTIC NO SQL
+BEGIN
+  SET @calls = @calls + 1;
+  RETURN @calls;
+END|
+CREATE FUNCTION f2() RETURNS INT NOT DETERMINISTIC
+BEGIN
+  SET @calls = @calls + 1;
+  RETURN @calls;
+END|
+DELIMITER ;|
+
+SET @calls = 0;
+SELECT t1.a FROM t1 WHERE t1.a IN (SELECT b FROM t2 WHERE f1() > 75);
+
+SET optimizer_switch = 'firstmatch=off,loosescan=off';
+SET @calls = 0;
+SELECT t1.a FROM t1 WHERE t1.a IN (SELECT b FROM t2 WHERE f1() > 75);
+
+SET @calls = 0;
+SELECT t1.a FROM t1 WHERE t1.a IN (SELECT b FROM t2 WHERE f2() > 75);
+
+SET optimizer_switch = DEFAULT;
+DROP FUNCTION f1;
+DROP FUNCTION f2;
+DROP TABLE t1, t2;
+
 # The following command must be the last one the file 
 set optimizer_switch=@subselect_sj_tmp;
