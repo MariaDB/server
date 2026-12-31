@@ -31,7 +31,8 @@
 #include "pfs_column_types.h"
 #include "pfs_stat.h"
 
-#define PROGRAM_HASH_KEY_LENGTH sizeof(enum_object_type) + COL_OBJECT_NAME_SIZE + 1 + COL_OBJECT_SCHEMA_SIZE + 1
+/* A name is keyed by up to 2 bytes of weights per byte */
+#define PROGRAM_HASH_KEY_LENGTH (sizeof(enum_object_type) + COL_OBJECT_NAME_SIZE * 2 + 1 + COL_OBJECT_SCHEMA_SIZE)
 
 extern LF_HASH program_hash;
 
@@ -43,7 +44,8 @@ struct PFS_program_key
   /**
     Hash search key.
     This has to be a string for LF_HASH,
-    the format is "<object_type><0x00><object_name><0x00><schema_name><0x00>"
+    the format is "<object_type><schema_name><0x00><object_name>",
+    see set_program_key()
   */
   char m_hash_key[PROGRAM_HASH_KEY_LENGTH];
   uint m_key_length;
@@ -64,6 +66,9 @@ struct PFS_ALIGNED PFS_program : public PFS_instr
 
   /** Hash key */
   PFS_program_key m_key;
+
+  /** Buffer of m_object_name, the key can hold weights instead */
+  char m_object_name_buf[COL_OBJECT_NAME_SIZE];
 
   /** Sub statement stat. */
   PFS_statement_stat m_stmt_stat;

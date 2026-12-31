@@ -319,3 +319,87 @@ SET default_storage_engine = performance_schema;
 CREATE TEMPORARY TABLE t1 (t int);
 
 SET @@default_storage_engine = @default_storage_engine_old;
+
+--echo #
+--echo # MDEV-43550 Performance schema keeps one row per spelling of a stored routine name, and DROP leaves the rows of other spellings
+--echo #
+
+SET NAMES utf8mb4;
+CREATE DATABASE mdev43550;
+USE mdev43550;
+CREATE PROCEDURE café() SELECT 1 AS a;
+CALL café();
+CALL cafe();
+connect con1, localhost, root,, mdev43550;
+SET NAMES utf8mb4;
+CALL CAFE();
+disconnect con1;
+connection default;
+SELECT object_type, object_name, count_star
+  FROM performance_schema.events_statements_summary_by_program
+  WHERE object_schema='mdev43550' AND object_name LIKE 'caf%';
+DROP PROCEDURE cafe;
+SELECT object_type, object_name, count_star
+  FROM performance_schema.events_statements_summary_by_program
+  WHERE object_schema='mdev43550' AND object_name LIKE 'caf%';
+
+# 128 bytes of weights, the names differ only in the last character
+let $name1= `SELECT CONCAT(REPEAT('a', 63), 'b')`;
+let $name2= `SELECT CONCAT(REPEAT('a', 63), 'c')`;
+let $name1_upper= `SELECT UPPER('$name1')`;
+eval CREATE PROCEDURE $name1() SELECT 1 AS a;
+eval CREATE PROCEDURE $name2() SELECT 1 AS a;
+eval CALL $name1();
+eval CALL $name2();
+eval CALL $name1_upper();
+SELECT object_type, object_name, count_star
+  FROM performance_schema.events_statements_summary_by_program
+  WHERE object_schema='mdev43550' AND object_name LIKE 'aaa%'
+  ORDER BY object_name;
+eval DROP PROCEDURE $name1_upper;
+SELECT object_type, object_name, count_star
+  FROM performance_schema.events_statements_summary_by_program
+  WHERE object_schema='mdev43550' AND object_name LIKE 'aaa%';
+
+SET sql_mode=ORACLE;
+DELIMITER $$;
+CREATE PACKAGE sp AS PROCEDURE p; END;
+$$
+CREATE PACKAGE BODY sp AS PROCEDURE p AS BEGIN NULL; END; END;
+$$
+DELIMITER ;$$
+CALL sp.p;
+CALL ſp.p;
+DROP PACKAGE ſp;
+SET sql_mode=DEFAULT;
+SELECT COUNT(*) AS package_rows
+  FROM performance_schema.events_statements_summary_by_program
+  WHERE object_schema='mdev43550' AND object_name='sp';
+# Failed an assertion with a PACKAGE row left
+SELECT object_type, object_name
+  FROM performance_schema.objects_summary_global_by_type
+  WHERE object_schema='mdev43550' AND object_name='sp';
+
+SET @event_scheduler_old= @@global.event_scheduler;
+SET GLOBAL event_scheduler= ON;
+CREATE EVENT evé ON SCHEDULE AT CURRENT_TIMESTAMP ON COMPLETION PRESERVE DO SET @a= 1;
+let $wait_timeout= 60;
+let $wait_condition=
+  SELECT COUNT(*) = 1
+  FROM performance_schema.events_statements_summary_by_program
+  WHERE object_schema='mdev43550' AND object_type='EVENT' AND count_star = 1;
+--source include/wait_condition.inc
+SELECT object_type, object_name, count_star
+  FROM performance_schema.events_statements_summary_by_program
+  WHERE object_schema='mdev43550' AND object_type='EVENT';
+DROP EVENT eve;
+SELECT object_type, object_name, count_star
+  FROM performance_schema.events_statements_summary_by_program
+  WHERE object_schema='mdev43550' AND object_type='EVENT';
+SET GLOBAL event_scheduler= @event_scheduler_old;
+
+USE test;
+DROP DATABASE mdev43550;
+SET NAMES DEFAULT;
+
+--echo # End of 11.4 tests

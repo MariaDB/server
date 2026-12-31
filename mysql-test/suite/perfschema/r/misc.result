@@ -187,3 +187,93 @@ SET default_storage_engine = performance_schema;
 CREATE TEMPORARY TABLE t1 (t int);
 ERROR HY000: Table storage engine 'PERFORMANCE_SCHEMA' does not support the create option 'TEMPORARY'
 SET @@default_storage_engine = @default_storage_engine_old;
+#
+# MDEV-43550 Performance schema keeps one row per spelling of a stored routine name, and DROP leaves the rows of other spellings
+#
+SET NAMES utf8mb4;
+CREATE DATABASE mdev43550;
+USE mdev43550;
+CREATE PROCEDURE café() SELECT 1 AS a;
+CALL café();
+a
+1
+CALL cafe();
+a
+1
+connect con1, localhost, root,, mdev43550;
+SET NAMES utf8mb4;
+CALL CAFE();
+a
+1
+disconnect con1;
+connection default;
+SELECT object_type, object_name, count_star
+FROM performance_schema.events_statements_summary_by_program
+WHERE object_schema='mdev43550' AND object_name LIKE 'caf%';
+object_type	object_name	count_star
+PROCEDURE	café	3
+DROP PROCEDURE cafe;
+SELECT object_type, object_name, count_star
+FROM performance_schema.events_statements_summary_by_program
+WHERE object_schema='mdev43550' AND object_name LIKE 'caf%';
+object_type	object_name	count_star
+CREATE PROCEDURE aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab() SELECT 1 AS a;
+CREATE PROCEDURE aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac() SELECT 1 AS a;
+CALL aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab();
+a
+1
+CALL aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac();
+a
+1
+CALL AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB();
+a
+1
+SELECT object_type, object_name, count_star
+FROM performance_schema.events_statements_summary_by_program
+WHERE object_schema='mdev43550' AND object_name LIKE 'aaa%'
+  ORDER BY object_name;
+object_type	object_name	count_star
+PROCEDURE	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab	2
+PROCEDURE	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac	1
+DROP PROCEDURE AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB;
+SELECT object_type, object_name, count_star
+FROM performance_schema.events_statements_summary_by_program
+WHERE object_schema='mdev43550' AND object_name LIKE 'aaa%';
+object_type	object_name	count_star
+PROCEDURE	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac	1
+SET sql_mode=ORACLE;
+CREATE PACKAGE sp AS PROCEDURE p; END;
+$$
+CREATE PACKAGE BODY sp AS PROCEDURE p AS BEGIN NULL; END; END;
+$$
+CALL sp.p;
+CALL ſp.p;
+DROP PACKAGE ſp;
+SET sql_mode=DEFAULT;
+SELECT COUNT(*) AS package_rows
+FROM performance_schema.events_statements_summary_by_program
+WHERE object_schema='mdev43550' AND object_name='sp';
+package_rows
+0
+SELECT object_type, object_name
+FROM performance_schema.objects_summary_global_by_type
+WHERE object_schema='mdev43550' AND object_name='sp';
+object_type	object_name
+SET @event_scheduler_old= @@global.event_scheduler;
+SET GLOBAL event_scheduler= ON;
+CREATE EVENT evé ON SCHEDULE AT CURRENT_TIMESTAMP ON COMPLETION PRESERVE DO SET @a= 1;
+SELECT object_type, object_name, count_star
+FROM performance_schema.events_statements_summary_by_program
+WHERE object_schema='mdev43550' AND object_type='EVENT';
+object_type	object_name	count_star
+EVENT	evé	1
+DROP EVENT eve;
+SELECT object_type, object_name, count_star
+FROM performance_schema.events_statements_summary_by_program
+WHERE object_schema='mdev43550' AND object_type='EVENT';
+object_type	object_name	count_star
+SET GLOBAL event_scheduler= @event_scheduler_old;
+USE test;
+DROP DATABASE mdev43550;
+SET NAMES DEFAULT;
+# End of 11.4 tests
