@@ -127,4 +127,202 @@ with recursive c(n) as
 select * from c;
 set sql_mode=default;
 
+--echo #
+--echo # MDEV-39756 Duplicate column error on 11.4.11
+--echo #
+set sql_mode='oracle';
+create table t1 (id int, a varchar(50));
+insert into t1 values (1,'a'),(2,'b'),(3,'c');
+create table t2 (id int, b int);
+insert into t2 values (1,10),(2,20);
+
+--echo # reported query: one operator, not wrapped since MDEV-39522
+select f.*, t2.b from t1 f
+left join t2 on (f.id = t2.id)
+union all
+select f.*, nullif(0,0) b from t1 f;
+
+--disable_service_connection
+--echo # qualified wildcard and column, wrapped on operator change
+select f.*, t2.b from t1 f
+left join t2 on (f.id = t2.id)
+union all
+select f.*, nullif(0,0) b from t1 f
+minus
+select f.*, 10 from t1 f;
+
+--echo # unqualified wildcard and column
+select *, 5 c from t1
+union all
+select 1, 'x', 5 from dual
+intersect
+select 1, 'x', 5 from dual;
+
+--echo # wildcard only
+select * from t1
+union
+select 9, 'x' from dual
+except
+select 1, 'a' from dual;
+
+--echo # two wildcards
+select f.*, g.* from t1 f, (select b from t2 where id = 1) g
+union all
+select 9, 'x', 0 from dual
+minus
+select 1, 'a', 10 from dual;
+
+--echo # two wildcards with same column names: derived table rejects them
+--error ER_DUP_FIELDNAME
+select f.*, g.* from t1 f, t1 g
+union all
+select 9, 'x', 9, 'x' from dual
+minus
+select 1, 'a', 1, 'a' from dual;
+
+--echo # wildcard and column give no extra column: 4-column operand is rejected
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+select t1.*, 5 c from t1
+union all
+select 9, 'x', 5 from dual
+minus
+select 1, 'a', 5, 5 from dual;
+
+--echo # two operator changes: wrapper wrapped again
+select t1.*, 5 c from t1
+union all
+select 9, 'x', 5 from dual
+minus
+select 1, 'a', 5 from dual
+union all
+select 7, 'y', 5 from dual;
+
+--echo # re-execution
+prepare stmt from
+'select f.*, t2.b from t1 f
+left join t2 on (f.id = t2.id)
+union all
+select f.*, nullif(0,0) b from t1 f
+minus
+select f.*, 10 from t1 f';
+execute stmt;
+execute stmt;
+deallocate prepare stmt;
+
+--delimiter $$
+create procedure p as
+begin
+  select f.*, t2.b from t1 f
+  left join t2 on (f.id = t2.id)
+  union all
+  select f.*, nullif(0,0) b from t1 f
+  minus
+  select f.*, 10 from t1 f;
+end;
+$$
+--delimiter ;
+call p;
+call p;
+drop procedure p;
+
+--echo # EXISTS over wrapper with column names
+select exists (select id, a from t1
+               union all
+               select 9, 'x' from dual
+               minus
+               select 1, 'a' from dual) e
+from dual;
+
+--echo # derived table columns of wildcard wrapper referenced by name
+select d.a, d.c from
+(
+  select t1.*, 5 c from t1
+  union all
+  select 9, 'x', 5 from dual
+  minus
+  select 1, 'a', 5 from dual
+) d;
+
+--echo # CTE column list over wildcard wrapper, re-executed
+prepare stmt from
+'with w(x, y, z) as
+(
+  select t1.*, 5 c from t1
+  union all
+  select 9, ''x'', 5 from dual
+  minus
+  select 1, ''a'', 5 from dual
+)
+select y, z from w';
+execute stmt;
+execute stmt;
+deallocate prepare stmt;
+--enable_service_connection
+
+--echo # view with wildcard in first select
+create view v as
+select t1.*, 5 c from t1
+union all
+select 9, 'x', 5 from dual
+minus
+select 1, 'a', 5 from dual;
+show create view v;
+select * from v;
+select a, c from v;
+set sql_mode=default;
+select a, c from v;
+drop view v;
+
+--echo # view created in default mode, wrapped when opened in Oracle mode
+create view v as
+select t1.*, 5 c from t1
+union all
+select 9, 'x', 5 from dual
+except
+select 1, 'a', 5 from dual;
+show create view v;
+set sql_mode=oracle;
+--disable_service_connection
+select a, c from v;
+--enable_service_connection
+set sql_mode=default;
+drop view v;
+
+--echo # default mode: INTERSECT nest starting with wildcard and column
+select 1 id, 'x' a, 5 c from dual
+union
+select t1.*, 5 from t1
+intersect
+select 1, 'a', 5 from dual;
+
+--echo # default mode: INTERSECT nest ended by a following operator
+select 1 id, 'a' a, 5 c from dual
+except
+select t1.*, 5 from t1
+intersect
+select 1, 'a', 5 from dual
+union
+select 7, 'y', 5 from dual;
+
+--echo # default mode: re-execution
+prepare stmt from
+'select 1 id, ''x'' a, 5 c from dual
+union
+select t1.*, 5 from t1
+intersect
+select 1, ''a'', 5 from dual';
+execute stmt;
+execute stmt;
+deallocate prepare stmt;
+drop table t1, t2;
+
+--echo #
+--echo # MDEV-41928 Mixed UNION/INTERSECT query with an explicit expression and
+--echo #            wildcard fails with ER 1222
+--echo #
+create table t1 (a int, b int);
+insert into t1 values (10,20);
+select 0 as x, t1.* from t1 union select 0 as x, t1.* from t1 intersect select 0 as x, t1.* from t1;
+drop table t1;
+
 --echo # End of 10.11 tests
