@@ -86,12 +86,12 @@ MULTIPOLYGON(((0 0,10 0,10 10,0 10,0 0),(1 1,1 2,2 2,2 1,1 1)))
 SELECT ST_ASTEXT(ST_VALIDATE(ST_GEOMFROMTEXT('GEOMETRYCOLLECTION(POLYGON((0 0, 10 0, 10 10, 0 10, 0 0),(1 1, 2 1, 2 2, 1 2, 1 1)))'))) c;
 c
 GEOMETRYCOLLECTION(POLYGON((0 0,10 0,10 10,0 10,0 0),(1 1,1 2,2 2,2 1,1 1)))
-# ST_VALIDATE raises an error if longitude is out of range
-SELECT ST_VALIDATE(ST_GEOMFROMTEXT('POINT(0 270)', 4326));
-ERROR HY000: Longitude 270.000000 is out of range in function st_validate. It must be within (-180.000000, 180.000000].
 # ST_VALIDATE raises an error if latitude is out of range
-SELECT ST_VALIDATE(ST_GEOMFROMTEXT('POINT(270 0)', 4326));
+SELECT ST_VALIDATE(ST_GEOMFROMTEXT('POINT(0 270)', 4326));
 ERROR HY000: Latitude 270.000000 is out of range in function st_validate. It must be within [-90.000000, 90.000000].
+# ST_VALIDATE raises an error if longitude is out of range
+SELECT ST_VALIDATE(ST_GEOMFROMTEXT('POINT(270 0)', 4326));
+ERROR HY000: Longitude 270.000000 is out of range in function st_validate. It must be within (-180.000000, 180.000000].
 # ST_VALIDATE returns the same geometry as it was given when it is valid
 SELECT ST_ASTEXT(ST_VALIDATE( ST_GEOMFROMTEXT('POLYGON((0 0, 1 0, 1 1, 0 1, 0
 0),( 0.25 0.25, 0.25 0.75, 0.75 0.75, 0.75 0.25, 0.25 0.25))'))) AS

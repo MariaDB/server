@@ -2137,11 +2137,11 @@ String *Item_func_validate::val_str(String *str_value)
 
     if (x > MAX_LONGITUDE || x <= MIN_LONGITUDE)
     {
-      my_error(ER_LATITUDE_OUT_OF_RANGE, MYF(0), x, "st_validate");
+      my_error(ER_LONGITUDE_OUT_OF_RANGE, MYF(0), x, "st_validate");
       DBUG_RETURN(str_value);
     }
     else if(y > MAX_LATITUDE || y < MIN_LATITUDE) {
-      my_error(ER_LONGITUDE_OUT_OF_RANGE, MYF(0), y,"st_validate");
+      my_error(ER_LATITUDE_OUT_OF_RANGE, MYF(0), y,"st_validate");
       DBUG_RETURN(str_value);
     }
 
