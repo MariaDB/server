@@ -2880,9 +2880,6 @@ String *Item_func_geohash::val_str_ascii(String *str)
   }
   else
   {
-    if (args[0]->null_value || args[1]->null_value)
-      return 0;
-
     if (is_invalid_longitude_field(args[0]->field_type()) ||
         is_invalid_latitude_field(args[1]->field_type()))
     {
@@ -2893,8 +2890,7 @@ String *Item_func_geohash::val_str_ascii(String *str)
     longitude= args[0]->val_real();
     latitude= args[1]->val_real();
 
-    // We need to check again because the val_real calls may set the null
-    // bit, depending on their implementation.
+    // null_value is valid only after the val_real() calls
     if (args[0]->null_value || args[1]->null_value)
       return 0;
 
@@ -2971,6 +2967,7 @@ bool Item_func_geohash::is_invalid_longitude_field(enum_field_types field_type)
 {
   switch (field_type)
   {
+    case MYSQL_TYPE_NULL:
     case MYSQL_TYPE_LONG:
     case MYSQL_TYPE_VARCHAR:
     case MYSQL_TYPE_NEWDECIMAL:
@@ -3239,9 +3236,6 @@ double Item_func_latlongfromgeohash::val_real()
   null_value= 1;
   String *input_value;
 
-  if (args[0]->null_value)
-    return 0.0;
-
   if (is_invalid_geohash_field(args[0]->field_type()))
   {
     my_error(ER_GIS_INVALID_DATA, MYF(0), decode_longitude ?
@@ -3252,10 +3246,7 @@ double Item_func_latlongfromgeohash::val_real()
 
   input_value= args[0]->val_str(&buf);
   if (args[0]->null_value)
-  {
-    args[0]->null_value= 0;
     return 0.0;
-  }
 
   if (input_value->is_empty())
   {
@@ -3297,10 +3288,10 @@ String *Item_func_pointfromgeohash::val_str(String *str)
 {
   DBUG_ASSERT(fixed());
   null_value= 1;
-  String *input_value;
-  uint32 srid;
 
-  if (args[0]->null_value || args[1]->null_value)
+  String *input_value= args[0]->val_str(&buf);
+  const Longlong_hybrid_null srid= args[1]->to_longlong_hybrid_null();
+  if (args[0]->null_value || srid.is_null())
     return NULL;
 
   if (is_invalid_SRID_field(args[1]->field_type()) ||
@@ -3312,10 +3303,10 @@ String *Item_func_pointfromgeohash::val_str(String *str)
     return NULL;
   }
 
-  input_value= args[0]->val_str(&buf);
-  if (args[0]->null_value)
+  // Check the 64-bit value, before it is converted to uint32
+  if (srid.neg() || srid.abs() > UINT_MAX32)
   {
-    args[0]->null_value= 0;
+    my_error(ER_DATA_OUT_OF_RANGE, MYF(0), "SRID", func_name());
     return NULL;
   }
 
@@ -3323,14 +3314,6 @@ String *Item_func_pointfromgeohash::val_str(String *str)
   {
     my_error(ER_WRONG_VALUE_FOR_TYPE, MYF(0), "geohash",
             input_value->c_ptr_safe(), func_name());
-    return NULL;
-  }
-
-  srid= static_cast<uint32>(args[1]->val_uint());
-  if (args[1]->null_value)
-  {
-    my_error(ER_WRONG_VALUE_FOR_TYPE, MYF(0), "geohash",
-        input_value->c_ptr_safe(), func_name());
     return NULL;
   }
 
@@ -3346,7 +3329,7 @@ String *Item_func_pointfromgeohash::val_str(String *str)
   if (str->reserve(SRID_SIZE + WKB_HEADER_SIZE + POINT_DATA_SIZE))
     return NULL;
 
-  str->q_append((uint32) srid);
+  str->q_append(static_cast<uint32>(srid.abs()));
   str->q_append((char) Geometry::wkb_ndr);
   str->q_append((uint32) Geometry::wkb_point);
   str->q_append(longitude);
