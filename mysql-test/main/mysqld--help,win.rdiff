@@ -8,6 +8,14 @@
   --create-tmp-table-binlog-formats=name 
   The binary logging formats under which the master will
   log CREATE TEMPORARY statments to the binary log. If
+@@ -802,7 +803,6 @@
+  --max-write-lock-count=# 
+  After this many write locks, allow some read locks to run
+  in between
+- --memlock           Lock mariadbd process in memory
+  --metadata-locks-cache-size=# 
+  Unused. Deprecated, will be removed in a future release.
+  --metadata-locks-hash-instances=# 
 @@ -846,6 +847,7 @@
   Use MySQL-5.6 (instead of MariaDB-5.3) format for TIME,
   DATETIME, TIMESTAMP columns
@@ -69,6 +77,14 @@
   --transaction-alloc-block-size=# 
   Allocation block size for transactions to be stored in
   binary log
+@@ -1955,7 +1966,6 @@
+ max-tmp-total-space-usage 1099511627776
+ max-user-connections 0
+ max-write-lock-count 18446744073709551615
+-memlock FALSE
+ metadata-locks-cache-size 1024
+ metadata-locks-hash-instances 8
+ metadata-locks-instances 8
 @@ -1959,6 +1971,7 @@
  myisam-stats-method NULLS_UNEQUAL
  myisam-use-mmap FALSE

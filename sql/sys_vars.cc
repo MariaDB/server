@@ -1620,8 +1620,9 @@ static Sys_var_ulong Sys_lock_wait_timeout(
 #ifdef HAVE_MLOCKALL
 static Sys_var_mybool Sys_locked_in_memory(
        "locked_in_memory",
-       "Whether mariadbd process was locked in memory with --memlock",
-       READ_ONLY GLOBAL_VAR(locked_in_memory), NO_CMD_LINE, DEFAULT(FALSE));
+       "Lock mariadbd process in memory",
+       READ_ONLY GLOBAL_VAR(locked_in_memory),
+       CMD_LINE(OPT_ARG, 0, "memlock"), DEFAULT(FALSE));
 #endif
 
 /* this says NO_CMD_LINE, as command-line option takes a string, not a bool */

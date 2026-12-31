@@ -131,7 +131,7 @@ class Sys_var_on_access_session: public BASE
 
 
 /**
-  A small wrapper class to pass getopt arguments as a pair
+  A small wrapper class to pass getopt arguments
   to the Sys_var_* constructors. It improves type safety and helps
   to catch errors in the argument order.
 */
@@ -139,8 +139,10 @@ struct CMD_LINE
 {
   int id;
   enum get_opt_arg_type arg_type;
-  CMD_LINE(enum get_opt_arg_type getopt_arg_type, int getopt_id=0)
-    : id(getopt_id), arg_type(getopt_arg_type) {}
+  const char *name; /* optional command-line option name override */
+  CMD_LINE(enum get_opt_arg_type getopt_arg_type, int getopt_id=0,
+           const char *getopt_name=nullptr)
+    : id(getopt_id), arg_type(getopt_arg_type), name(getopt_name) {}
 };
 
 /**
@@ -169,7 +171,7 @@ public:
           const char *substitute=0)
     : sys_var(&all_sys_vars, name_arg, comment, flag_args, off, getopt.id,
               getopt.arg_type, SHOWT, def_val, lock, binlog_status_arg,
-              on_check_func, on_update_func, substitute)
+              on_check_func, on_update_func, substitute, getopt.name)
   {
     option.var_type|= ARGT;
     option.min_value= min_val;
@@ -309,7 +311,7 @@ public:
     : sys_var(&all_sys_vars, name_arg, comment, flag_args, off, getopt.id,
               getopt.arg_type, show_val_type_arg, def_val, lock,
               binlog_status_arg, on_check_func,
-              on_update_func, substitute)
+              on_update_func, substitute, getopt.name)
   {
     for (typelib.count= 0; values[typelib.count]; typelib.count++) /*no-op */;
     typelib.name="";
@@ -508,7 +510,7 @@ public:
     : sys_var(&all_sys_vars, name_arg, comment, flag_args, off, getopt.id,
               getopt.arg_type, SHOW_CHAR_PTR, (intptr)def_val,
               lock, binlog_status_arg, on_check_func, on_update_func,
-              substitute)
+              substitute, getopt.name)
   {
     /*
      use GET_STR_ALLOC - if ALLOCATED it must be *always* allocated,
@@ -694,7 +696,7 @@ public:
     : sys_var(&all_sys_vars, name_arg, comment,
               sys_var::READONLY+sys_var::ONLY_SESSION, 0, NO_GETOPT,
               NO_ARG, SHOW_CHAR, 0, NULL, VARIABLE_NOT_IN_BINLOG,
-              NULL, NULL, NULL)
+              NULL, NULL, NULL, nullptr)
   {
     option.var_type|= GET_STR;
   }
@@ -751,7 +753,7 @@ public:
                      privilege_t access_global)
     : sys_var(&all_sys_vars, name, comment, sys_var::GLOBAL, 0, NO_GETOPT,
               NO_ARG, SHOW_CHAR, 0, NULL, VARIABLE_NOT_IN_BINLOG,
-              NULL, NULL, NULL), opt_id(getopt_id),
+              NULL, NULL, NULL, nullptr), opt_id(getopt_id),
       m_access_global(access_global)
   {
     option.var_type|= GET_STR | GET_ASK_ADDR;
@@ -801,7 +803,7 @@ public:
                      privilege_t access_global)
     : sys_var(&all_sys_vars, name, comment, sys_var::READONLY+sys_var::GLOBAL, 0, NO_GETOPT,
               NO_ARG, SHOW_CHAR, 0, NULL, VARIABLE_NOT_IN_BINLOG,
-              NULL, NULL, NULL), opt_id(getopt_id),
+              NULL, NULL, NULL, nullptr), opt_id(getopt_id),
       m_access_global(access_global)
   {
     option.var_type|= GET_STR;
@@ -923,7 +925,7 @@ public:
               (char*)&current_dbug_option-(char*)&global_system_variables, getopt.id,
               getopt.arg_type, SHOW_CHAR, (intptr)def_val,
               lock, binlog_status_arg, on_check_func, on_update_func,
-              substitute)
+              substitute, getopt.name)
   { option.var_type|= GET_STR; }
   bool do_check(THD *thd, set_var *var) override
   {
@@ -1166,7 +1168,7 @@ public:
               getopt.arg_type, SHOW_DOUBLE,
               (longlong) getopt_double2ulonglong(def_val),
               lock, binlog_status_arg, on_check_func, on_update_func,
-              substitute)
+              substitute, getopt.name)
   {
     option.var_type|= GET_DOUBLE;
     option.min_value= (longlong) getopt_double2ulonglong(min_val);
@@ -1644,7 +1646,7 @@ public:
     : sys_var(&all_sys_vars, name_arg, comment, flag_args, off, getopt.id,
               getopt.arg_type, SHOW_CHAR, (intptr)def_val,
               lock, binlog_status_arg, on_check_func, on_update_func,
-              substitute),
+              substitute, getopt.name),
     plugin_type(plugin_type_arg)
   {
     option.var_type|= GET_STR;
@@ -1781,7 +1783,7 @@ public:
     : sys_var(&all_sys_vars, name_arg, comment, flag_args, off, getopt.id,
               getopt.arg_type, SHOW_CHAR, (intptr)def_val,
               lock, binlog_status_arg, on_check_func, on_update_func,
-              substitute)
+              substitute, getopt.name)
   {
     option.var_type|= GET_STR;
     SYSVAR_ASSERT(size == sizeof(plugin_ref));
@@ -1872,7 +1874,7 @@ public:
     : sys_var(&all_sys_vars, name_arg, comment, flag_args, 0, getopt.id,
               getopt.arg_type, SHOW_CHAR, (intptr)def_val,
               lock, binlog_status_arg, on_check_func, on_update_func,
-              substitute)
+              substitute, getopt.name)
   {
     SYSVAR_ASSERT(scope() == ONLY_SESSION);
     option.var_type|= GET_STR;
@@ -2174,7 +2176,7 @@ public:
     : sys_var(&all_sys_vars, name_arg, comment, flag_args, off, getopt.id,
               getopt.arg_type, SHOW_CHAR, 0,
               lock, binlog_status_arg, on_check_func, on_update_func,
-              substitute)
+              substitute, getopt.name)
   {
     SYSVAR_ASSERT(scope() == GLOBAL);
     SYSVAR_ASSERT(getopt.id < 0);
@@ -2242,7 +2244,7 @@ public:
     : sys_var(&all_sys_vars, name_arg, comment, flag_args, off, getopt.id,
               getopt.arg_type, SHOW_CHAR, (intptr)def_val,
               lock, binlog_status_arg, on_check_func, on_update_func,
-              substitute),
+              substitute, getopt.name),
       name_offset(name_off)
   {
     option.var_type|= GET_ENUM; // because we accept INT and STRING here
@@ -2335,7 +2337,7 @@ public:
     : sys_var(&all_sys_vars, name_arg, comment, flag_args, off, getopt.id,
               getopt.arg_type, SHOW_CHAR, (intptr)def_val,
               lock, binlog_status_arg, on_check_func, on_update_func,
-              substitute)
+              substitute, getopt.name)
   {
     SYSVAR_ASSERT(getopt.id < 0);
     SYSVAR_ASSERT(size == sizeof(Time_zone *));
@@ -2596,7 +2598,7 @@ public:
           CMD_LINE getopt)
     : sys_var(&all_sys_vars, name_arg, comment, flag_args, off, getopt.id,
               getopt.arg_type, SHOW_CHAR, 0, NULL, VARIABLE_NOT_IN_BINLOG,
-              NULL, NULL, NULL)
+              NULL, NULL, NULL, getopt.name)
   {
     SYSVAR_ASSERT(getopt.id < 0);
     SYSVAR_ASSERT(is_readonly());
@@ -2646,7 +2648,7 @@ public:
           CMD_LINE getopt)
     : sys_var(&all_sys_vars, name_arg, comment, flag_args, off, getopt.id,
               getopt.arg_type, SHOW_CHAR, 0, NULL, VARIABLE_NOT_IN_BINLOG,
-              NULL, NULL, NULL)
+              NULL, NULL, NULL, getopt.name)
   {
     SYSVAR_ASSERT(getopt.id < 0);
     SYSVAR_ASSERT(is_readonly());
@@ -2695,7 +2697,7 @@ public:
           CMD_LINE getopt)
     : sys_var(&all_sys_vars, name_arg, comment, flag_args, off, getopt.id,
               getopt.arg_type, SHOW_CHAR, 0, NULL, VARIABLE_NOT_IN_BINLOG,
-              NULL, NULL, NULL)
+              NULL, NULL, NULL, getopt.name)
   {
     option.var_type|= GET_STR;
   }
@@ -2741,7 +2743,7 @@ public:
           CMD_LINE getopt)
     : sys_var(&all_sys_vars, name_arg, comment, flag_args, off, getopt.id,
               getopt.arg_type, SHOW_CHAR, 0, NULL, VARIABLE_NOT_IN_BINLOG,
-              NULL, NULL, NULL)
+              NULL, NULL, NULL, getopt.name)
   {
     option.var_type|= GET_STR;
   }
@@ -2787,7 +2789,7 @@ public:
           const char *comment, int flag_args, CMD_LINE getopt)
     : sys_var(&all_sys_vars, name_arg, comment, flag_args, 0, getopt.id,
               getopt.arg_type, SHOW_CHAR, 0, NULL, VARIABLE_NOT_IN_BINLOG,
-              NULL, NULL, NULL)
+              NULL, NULL, NULL, getopt.name)
   {
     SYSVAR_ASSERT(getopt.id < 0);
     SYSVAR_ASSERT(is_readonly());
@@ -2860,7 +2862,8 @@ public:
           const char *substitute= NULL)
     : sys_var(&all_sys_vars, name_arg, comment, flag_args, off,
               getopt.id, getopt.arg_type, SHOW_CHAR, def_val, lock,
-              binlog_status_arg, on_check_func, on_update_func, substitute)
+              binlog_status_arg, on_check_func, on_update_func, substitute,
+              getopt.name)
   {
     option.var_type= GET_STR;
   }
@@ -2978,7 +2981,7 @@ public:
             flag_args, off, getopt.id, getopt.arg_type,
             SHOW_CHAR,
             DEFAULT(0), nullptr, binlog_status_arg,
-            nullptr, nullptr, nullptr)
+            nullptr, nullptr, nullptr, getopt.name)
   {
     option.var_type|= GET_STR;
   }
@@ -3075,7 +3078,7 @@ public:
                enum binlog_status_enum binlog_status_arg)
    :sys_var(&all_sys_vars, name_arg, comment, flag_args, off, getopt.id,
             getopt.arg_type, SHOW_CHAR, DEFAULT(0), nullptr, binlog_status_arg,
-            nullptr, nullptr, nullptr)
+            nullptr, nullptr, nullptr, getopt.name)
   {
     option.var_type|= GET_STR;
     SYSVAR_ASSERT(getopt.id < 0); // force NO_CMD_LINE
