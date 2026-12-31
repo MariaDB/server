@@ -418,39 +418,36 @@ enum row_sel_match_mode {
 
 #ifdef UNIV_DEBUG
 /** Convert a non-SQL-NULL field from Innobase format to MySQL format. */
-# define row_sel_field_store_in_mysql_format(dest,templ,idx,field,src,len) \
-        row_sel_field_store_in_mysql_format_func(dest,templ,idx,field,src,len)
+# define row_sel_field_store_in_mariadb_format(dest,templ,idx,field,src,len) \
+        row_sel_field_store_in_mariadb_format_func(dest,templ,idx,field,src,len)
 #else /* UNIV_DEBUG */
 /** Convert a non-SQL-NULL field from Innobase format to MySQL format. */
-# define row_sel_field_store_in_mysql_format(dest,templ,idx,field,src,len) \
-        row_sel_field_store_in_mysql_format_func(dest,templ,src,len)
+# define row_sel_field_store_in_mariadb_format(dest,templ,idx,field,src,len) \
+        row_sel_field_store_in_mariadb_format_func(dest,templ,src,len)
 #endif /* UNIV_DEBUG */
 
-/**************************************************************//**
-Stores a non-SQL-NULL field in the MySQL format. The counterpart of this
-function is row_mysql_store_col_in_innobase_format() in row0mysql.cc. */
-
-void
-row_sel_field_store_in_mysql_format_func(
-/*=====================================*/
-        byte*           dest,   /*!< in/out: buffer where to store; NOTE
-                                that BLOBs are not in themselves
-                                stored here: the caller must allocate
-                                and copy the BLOB into buffer before,
-                                and pass the pointer to the BLOB in
-                                'data' */
-        const mysql_row_templ_t* templ,
-                                /*!< in: MySQL column template.
-                                Its following fields are referenced:
-                                type, is_unsigned, mysql_col_len,
-                                mbminlen, mbmaxlen */
+/** Stores a non-SQL-NULL field in the MySQL format. The counterpart of this
+function is row_mysql_store_col_in_innobase_format() in row0mysql.cc.
+@param dest	buffer where to store; NOTE that BLOBs are not in themselves
+		stored here: the caller must allocate and copy the BLOB into
+		buffer before, and pass the pointer to the BLOB in 'data'
+@param templ	MySQL column template. Its following fields are referenced:
+		type, is_unsigned, mysql_col_len, mbminlen, mbmaxlen
+@param index	InnoDB index
+@param field_no	templ->rec_field_no or templ->clust_rec_field_no or
+		templ->icp_rec_field_no
+@param data	data to store
+@param len	length of the data
+@retval DB_CORRUPTION when the record is corrupted
+@retval DB_SUCCESS once it saves the innodb record into MySQL format */
+MY_ATTRIBUTE((warn_unused_result))
+dberr_t
+row_sel_field_store_in_mariadb_format_func(
+	byte* dest,
+	const mysql_row_templ_t* templ,
 #ifdef UNIV_DEBUG
-        const dict_index_t* index,
-                                /*!< in: InnoDB index */
-        ulint           field_no,
-                                /*!< in: templ->rec_field_no or
-                                templ->clust_rec_field_no or
-                                templ->icp_rec_field_no */
+	const dict_index_t* index,
+	ulint           field_no,
 #endif /* UNIV_DEBUG */
-        const byte*     data,   /*!< in: data to store */
-        ulint           len);    /*!< in: length of the data */
+	const byte*     data,
+	ulint           len) noexcept;

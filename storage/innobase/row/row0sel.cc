@@ -2781,11 +2781,84 @@ row_sel_convert_mysql_key_to_innobase(
 	dtuple_set_n_fields(tuple, n_fields);
 }
 
-/**************************************************************//**
-Stores a non-SQL-NULL field in the MySQL format. The counterpart of this
-function is row_mysql_store_col_in_innobase_format() in row0mysql.cc. */
-void
-row_sel_field_store_in_mysql_format_func(
+/** Report a field whose length in the InnoDB record does not fit in the
+destination column of the MySQL row buffer.
+@param templ	MySQL column template
+@param index	InnoDB index (UNIV_DEBUG only)
+@param field_no	field number in the index (UNIV_DEBUG only)
+@param len	length of the field in the InnoDB record
+@return DB_CORRUPTION */
+ATTRIBUTE_COLD static dberr_t
+row_sel_field_corrupted_func(const mysql_row_templ_t *templ,
+#ifdef UNIV_DEBUG
+                             const dict_index_t *index, ulint field_no,
+#endif /* UNIV_DEBUG */
+                             ulint len) noexcept
+{
+#ifdef UNIV_DEBUG
+  sql_print_warning("InnoDB: Corrupted field: Index %s column %s record claims "
+                    "%zu bytes, but the column only holds %zu",
+                    index->name,
+                    templ->is_virtual ? "(virtual)"
+                    : index->fields[field_no].name,
+                    size_t(len),
+                    size_t(templ->mysql_col_len - templ->mysql_length_bytes));
+#else
+  sql_print_warning("InnoDB: Corrupted field: record claims %zu bytes, "
+                    "but the column only holds %zu",
+                    size_t(len),
+                    size_t(templ->mysql_col_len - templ->mysql_length_bytes));
+#endif /* UNIV_DEBUG */
+  return DB_CORRUPTION;
+}
+
+#ifdef UNIV_DEBUG
+# define row_sel_field_corrupted(templ,index,field_no,len) \
+         row_sel_field_corrupted_func(templ,index,field_no,len)
+#else
+# define row_sel_field_corrupted(templ,index,field_no,len) \
+         row_sel_field_corrupted_func(templ,len)
+#endif
+
+/** Store a true VARCHAR column in MySQL format.
+@param dest	destination in the MySQL row buffer
+@param templ	MySQL column template
+@param index	InnoDB index (UNIV_DEBUG only)
+@param field_no	field number in the index (UNIV_DEBUG only)
+@param data	column data in the InnoDB record
+@param len	length of the data
+@return DB_SUCCESS or DB_CORRUPTION */
+static ATTRIBUTE_NOINLINE dberr_t
+row_sel_field_store_varchar_func(byte *dest, const mysql_row_templ_t *templ,
+#ifdef UNIV_DEBUG
+                                 const dict_index_t *index, ulint field_no,
+#endif /* UNIV_DEBUG */
+                                 const byte *data, ulint len) noexcept
+{
+  /* This is a >= 5.0.3 type true VARCHAR. Store the length of the
+  data to the first byte or the first two bytes of dest, followed
+  by the data. Leave the rest of the buffer uninitialized. */
+  ut_ad(templ->type == DATA_VARCHAR || templ->type == DATA_VARMYSQL ||
+        templ->type == DATA_BINARY);
+  if (UNIV_UNLIKELY(len + templ->mysql_length_bytes
+                    > templ->mysql_col_len))
+    return row_sel_field_corrupted(templ, index, field_no, len);
+
+  dest= row_mysql_store_true_var_len(dest, len, templ->mysql_length_bytes);
+  memcpy(dest, data, len);
+  return DB_SUCCESS;
+}
+
+#ifdef UNIV_DEBUG
+# define row_sel_field_store_varchar(dest,templ,index,field_no,data,len) \
+  row_sel_field_store_varchar_func(dest,templ,index,field_no,data,len)
+#else
+# define row_sel_field_store_varchar(dest,templ,index,field_no,data,len) \
+  row_sel_field_store_varchar_func(dest,templ,data,len)
+#endif
+
+dberr_t
+row_sel_field_store_in_mariadb_format_func(
 	byte*		dest,
 	const mysql_row_templ_t* templ,
 #ifdef UNIV_DEBUG
@@ -2793,7 +2866,7 @@ row_sel_field_store_in_mysql_format_func(
 	ulint		field_no,
 #endif /* UNIV_DEBUG */
 	const byte*	data,
-	ulint		len)
+	ulint		len) noexcept
 {
 #ifdef UNIV_DEBUG
 	const dict_field_t*	field
@@ -2806,30 +2879,51 @@ row_sel_field_store_in_mysql_format_func(
 	MEM_CHECK_ADDRESSABLE(dest, templ->mysql_col_len);
 	MEM_UNDEFINED(dest, templ->mysql_col_len);
 
+	switch (templ->type) {
+	case DATA_BLOB:
+		/* Store a pointer to the BLOB buffer to dest: the BLOB was
+		already copied to the buffer in row_sel_store_mysql_rec.
+		Here, len is the length of the BLOB, and mysql_col_len is
+		only the size of the reference. */
+		row_mysql_store_blob_ref(dest, templ->mysql_col_len, data,
+					 len);
+		return DB_SUCCESS;
+	case DATA_GEOMETRY:
+		/* We store all geometry data as BLOB data at server layer. */
+		row_mysql_store_geometry(dest, templ->mysql_col_len, data, len);
+		return DB_SUCCESS;
+	}
+
+	/* The length that was decoded from the InnoDB record must fit
+	in the destination column. If it does not, the record is corrupted.
+	We must not copy or pad anything in that case. */
+	if (UNIV_UNLIKELY(templ->mysql_col_len < len)) {
+		return row_sel_field_corrupted(templ, index, field_no, len);
+	}
+
+	if (templ->mysql_type == DATA_MYSQL_TRUE_VARCHAR) {
+		return row_sel_field_store_varchar(dest, templ, index,
+						   field_no, data, len);
+	}
+
 	byte* pad = dest + len;
 
 	switch (templ->type) {
 		const byte*	field_end;
+	case DATA_INT:
+		/* Convert InnoDB big-endian integer to little-endian
+		format, sign bit restored to 2's complement form */
+		DBUG_ASSERT(templ->mysql_col_len == len);
+
+		do *--pad = *data++; while (pad != dest);
+		if (!templ->is_unsigned) {
+			dest[len - 1] ^= 0x80;
+		}
+		return DB_SUCCESS;
 	case DATA_VARCHAR:
 	case DATA_VARMYSQL:
 	case DATA_BINARY:
 		field_end = dest + templ->mysql_col_len;
-
-		if (templ->mysql_type == DATA_MYSQL_TRUE_VARCHAR) {
-			/* This is a >= 5.0.3 type true VARCHAR. Store the
-			length of the data to the first byte or the first
-			two bytes of dest. */
-
-			dest = row_mysql_store_true_var_len(
-				dest, len, templ->mysql_length_bytes);
-			/* Copy the actual data. Leave the rest of the
-			buffer uninitialized. */
-			memcpy(dest, data, len);
-			break;
-		}
-
-		/* Copy the actual data */
-		memcpy(dest, data, len);
 
 		/* Pad with trailing spaces. */
 
@@ -2869,22 +2963,7 @@ row_sel_field_store_in_mysql_format_func(
 				  ulint(field_end - pad));
 		break;
 
-	case DATA_BLOB:
-		/* Store a pointer to the BLOB buffer to dest: the BLOB was
-		already copied to the buffer in row_sel_store_mysql_rec */
-
-		row_mysql_store_blob_ref(dest, templ->mysql_col_len, data,
-					 len);
-		break;
-
-	case DATA_GEOMETRY:
-		/* We store all geometry data as BLOB data at server layer. */
-		row_mysql_store_geometry(dest, templ->mysql_col_len, data, len);
-		break;
-
 	case DATA_MYSQL:
-		memcpy(dest, data, len);
-
 		ut_ad(templ->mysql_col_len >= len);
 		ut_ad(templ->mbmaxlen >= templ->mbminlen);
 
@@ -2939,20 +3018,11 @@ row_sel_field_store_in_mysql_format_func(
 		      || (field && field->prefix_len
 				? field->prefix_len == len
 				: templ->mysql_col_len == len));
-		memcpy(dest, data, len);
-		break;
-
-	case DATA_INT:
-		/* Convert InnoDB big-endian integer to little-endian
-		format, sign bit restored to 2's complement form */
-		DBUG_ASSERT(templ->mysql_col_len == len);
-
-		byte* ptr = pad;
-		do *--ptr = *data++; while (ptr != dest);
-		if (!templ->is_unsigned) {
-			pad[-1] ^= 0x80;
-		}
 	}
+
+	/* Copy the actual data */
+	memcpy(dest, data, len);
+	return DB_SUCCESS;
 }
 
 /** Convert a field in the Innobase format to a field in the MySQL format.
@@ -2966,9 +3036,13 @@ row_sel_field_store_in_mysql_format_func(
 					templ->clust_rec_field_no
 					or templ->icp_rec_field_no
 @param[in]	templ			row template
-*/
+@retval DB_SUCCESS on success
+@retval DB_SUCCESS_LOCKED_REC if an externally stored column is
+incomplete (a fresh insert that is not yet visible); the record
+is to be skipped
+@retval DB_CORRUPTION if the record is corrupted */
 static MY_ATTRIBUTE((warn_unused_result))
-ibool
+dberr_t
 row_sel_store_mysql_field(
 	byte*			mysql_rec,
 	row_prebuilt_t*		prebuilt,
@@ -2982,6 +3056,7 @@ row_sel_store_mysql_field(
 
 	const byte*	data;
 	ulint		len;
+	dberr_t		err = DB_SUCCESS;
 
 	ut_ad(prebuilt->default_rec);
 	ut_ad(templ);
@@ -3030,12 +3105,12 @@ row_sel_store_mysql_field(
 
 			ut_a(prebuilt->trx->isolation_level
 			     == TRX_ISO_READ_UNCOMMITTED);
-			DBUG_RETURN(FALSE);
+			DBUG_RETURN(DB_SUCCESS_LOCKED_REC);
 		}
 
 		ut_a(len != UNIV_SQL_NULL);
 
-		row_sel_field_store_in_mysql_format(
+		err = row_sel_field_store_in_mariadb_format(
 			mysql_rec + templ->mysql_col_offset,
 			templ, index, field_no, data, len);
 
@@ -3068,7 +3143,7 @@ row_sel_store_mysql_field(
 			       (const byte*) prebuilt->default_rec
 			       + templ->mysql_col_offset,
 			       templ->mysql_col_len);
-			DBUG_RETURN(TRUE);
+			DBUG_RETURN(DB_SUCCESS);
 		}
 
 		if (DATA_LARGE_MTYPE(templ->type)
@@ -3077,7 +3152,7 @@ row_sel_store_mysql_field(
 			/* It is a BLOB field locally stored in the
 			InnoDB record: we MUST copy its contents to
 			prebuilt->blob_heap here because
-			row_sel_field_store_in_mysql_format() stores a
+			row_sel_field_store_in_mariadb_format() stores a
 			pointer to the data, and the data passed to us
 			will be invalid as soon as the
 			mini-transaction is committed and the page
@@ -3095,9 +3170,13 @@ row_sel_store_mysql_field(
 				mem_heap_dup(prebuilt->blob_heap, data, len));
 		}
 
-		row_sel_field_store_in_mysql_format(
+		err = row_sel_field_store_in_mariadb_format(
 			mysql_rec + templ->mysql_col_offset,
 			templ, index, field_no, data, len);
+	}
+
+	if (err) {
+		DBUG_RETURN(err);
 	}
 
 	ut_ad(len != UNIV_SQL_NULL);
@@ -3109,7 +3188,7 @@ row_sel_store_mysql_field(
 			&= static_cast<byte>(~templ->mysql_null_bit_mask);
 	}
 
-	DBUG_RETURN(TRUE);
+	DBUG_RETURN(DB_SUCCESS);
 }
 
 /** Convert a row in the Innobase format to a row in the MySQL format.
@@ -3126,10 +3205,11 @@ be needed in the query.
 @param[in]	rec_clust	whether index must be the clustered index
 @param[in]	index		index of rec
 @param[in]	offsets		array returned by rec_get_offsets(rec)
-@retval true on success
-@retval false if not all columns could be retrieved */
+@return DB_SUCCESS on success
+@retval DB_SUCCESS_LOCKED_REC if an incomplete externally stored column
+@retval DB_CORRUPTION if a column length in the record is invalid */
 MY_ATTRIBUTE((warn_unused_result))
-static bool row_sel_store_mysql_rec(
+static dberr_t row_sel_store_mysql_rec(
 	byte*		mysql_rec,
 	row_prebuilt_t*	prebuilt,
 	const rec_t*	rec,
@@ -3139,6 +3219,7 @@ static bool row_sel_store_mysql_rec(
 	const rec_offs*	offsets)
 {
 	DBUG_ENTER("row_sel_store_mysql_rec");
+	dberr_t err = DB_SUCCESS;
 
 	ut_ad(rec_clust || index == prebuilt->index);
 	ut_ad(!rec_clust || dict_index_is_clust(index));
@@ -3213,10 +3294,15 @@ static bool row_sel_store_mysql_rec(
 				+ templ->mysql_col_offset,
 				templ->mysql_col_len);
 			} else {
-				row_sel_field_store_in_mysql_format(
+				err = row_sel_field_store_in_mariadb_format(
 				mysql_rec + templ->mysql_col_offset,
 				templ, index, templ->clust_rec_field_no,
 				(const byte*)dfield->data, dfield->len);
+
+				if (err) {
+					DBUG_RETURN(err);
+				}
+
 				if (templ->mysql_null_bit_mask) {
 					mysql_rec[
 						templ->mysql_null_byte_offset]
@@ -3243,11 +3329,11 @@ static bool row_sel_store_mysql_rec(
 
 		...so we disable this assert. */
 
-		if (!row_sel_store_mysql_field(mysql_rec, prebuilt,
+		err = row_sel_store_mysql_field(mysql_rec, prebuilt,
 					       rec, index, offsets,
-					       field_no, templ)) {
-
-			DBUG_RETURN(false);
+					       field_no, templ);
+		if (err != DB_SUCCESS) {
+			DBUG_RETURN(err);
 		}
 	}
 
@@ -3264,7 +3350,7 @@ static bool row_sel_store_mysql_rec(
 		}
 	}
 
-	DBUG_RETURN(true);
+	DBUG_RETURN(DB_SUCCESS);
 }
 
 static void row_sel_reset_old_vers_heap(row_prebuilt_t *prebuilt)
@@ -4031,21 +4117,28 @@ row_sel_try_search_shortcut_for_mysql(
 }
 #endif /* BTR_CUR_HASH_ADAPT */
 
-/*********************************************************************//**
-Check a pushed-down index condition.
-@return CHECK_ABORTED_BY_USER, CHECK_NEG, CHECK_POS, or CHECK_OUT_OF_RANGE */
-static
+/** Check a pushed-down index condition.
+@param[out]	mysql_rec	record in MySQL format (invalid unless
+				prebuilt->idx_cond!=NULL and we return
+				CHECK_POS)
+@param[in,out]	prebuilt	prebuilt struct for the table handle
+@param[in]	rec		InnoDB record
+@param[in]	offsets		rec_get_offsets()
+@retval CHECK_POS if the condition matches
+@retval CHECK_NEG if the condition does not match, or if the record
+is to be skipped because it is incomplete (see DB_SUCCESS_LOCKED_REC)
+@retval CHECK_OUT_OF_RANGE if the record is out of the range
+@retval CHECK_ABORTED_BY_USER if the statement was interrupted
+@retval CHECK_ERROR if the record is corrupted. The pushed-down condition
+and the rowid filter never return CHECK_ERROR , so this value can only
+originate from InnoDB itself. */
+static MY_ATTRIBUTE((warn_unused_result))
 check_result_t
 row_search_idx_cond_check(
-/*======================*/
-	byte*			mysql_rec,	/*!< out: record
-						in MySQL format (invalid unless
-						prebuilt->idx_cond!=NULL and
-						we return ICP_MATCH) */
-	row_prebuilt_t*		prebuilt,	/*!< in/out: prebuilt struct
-						for the table handle */
-	const rec_t*		rec,		/*!< in: InnoDB record */
-	const rec_offs*		offsets)	/*!< in: rec_get_offsets() */
+	byte*			mysql_rec,
+	row_prebuilt_t*		prebuilt,
+	const rec_t*		rec,
+	const rec_offs*		offsets)
 {
 	ulint		i;
 
@@ -4074,11 +4167,17 @@ row_search_idx_cond_check(
 			continue;
 		}
 
-		if (!row_sel_store_mysql_field(mysql_rec, prebuilt,
-					       rec, prebuilt->index, offsets,
-					       templ->icp_rec_field_no,
-					       templ)) {
+		switch (row_sel_store_mysql_field(mysql_rec, prebuilt,
+						  rec, prebuilt->index,
+						  offsets,
+						  templ->icp_rec_field_no,
+						  templ)) {
+		case DB_SUCCESS:
+			break;
+		case DB_SUCCESS_LOCKED_REC:
 			return(CHECK_NEG);
+		default:
+			return(CHECK_ERROR);
 		}
 	}
 
@@ -4127,11 +4226,16 @@ row_search_idx_cond_check(
 		this until we have fetched the clustered index record. */
 		if (!prebuilt->need_to_access_clustered
 		    || dict_index_is_clust(prebuilt->index)) {
-			if (!row_sel_store_mysql_rec(
-				    mysql_rec, prebuilt, rec, NULL, false,
-				    prebuilt->index, offsets)) {
+			switch (row_sel_store_mysql_rec(
+					mysql_rec, prebuilt, rec, NULL, false,
+					prebuilt->index, offsets)) {
+			case DB_SUCCESS:
+				break;
+			case DB_SUCCESS_LOCKED_REC:
 				ut_ad(dict_index_is_clust(prebuilt->index));
 				return(CHECK_NEG);
+			default:
+				return(CHECK_ERROR);
 			}
 		}
 		MONITOR_INC(MONITOR_ICP_MATCH);
@@ -4379,6 +4483,7 @@ row_search_mvcc(
 	ibool		table_lock_waited		= FALSE;
 	byte*		next_buf			= 0;
 	bool		spatial_search			= false;
+	dberr_t		err = DB_SUCCESS;
 
 	ut_ad(index && pcur && search_tuple);
 	ut_a(prebuilt->magic_n == ROW_PREBUILT_ALLOCATED);
@@ -4565,7 +4670,6 @@ early_not_found:
 			let us try a search shortcut through the hash
 			index. */
 
-			dberr_t err = DB_SUCCESS;
 			switch (row_sel_try_search_shortcut_for_mysql(
 					&rec, prebuilt, &offsets, &heap,
 					&mtr)) {
@@ -4583,9 +4687,11 @@ early_not_found:
 							rec, offsets)) {
 					case CHECK_ABORTED_BY_USER:
 						goto aborted;
+					case CHECK_ERROR:
+						err = DB_CORRUPTION;
+						goto shortcut_done;
 					case CHECK_NEG:
 					case CHECK_OUT_OF_RANGE:
-                                        case CHECK_ERROR:
 						err = DB_RECORD_NOT_FOUND;
 						goto shortcut_done;
 					case CHECK_POS:
@@ -4598,10 +4704,17 @@ aborted:
 					goto shortcut_done;
 				}
 
-				if (!row_sel_store_mysql_rec(
+				err = row_sel_store_mysql_rec(
 					    buf, prebuilt,
 					    rec, NULL, false, index,
-					    offsets)) {
+					    offsets);
+
+				if (err == DB_CORRUPTION) {
+					goto shortcut_done;
+				}
+
+				if (err == DB_SUCCESS_LOCKED_REC) {
+					err = DB_SUCCESS;
 					/* Only fresh inserts may contain
 					incomplete externally stored
 					columns. Pretend that such
@@ -4617,6 +4730,7 @@ aborted:
 					break;
 				}
 
+				err = DB_SUCCESS;
 				goto shortcut_done;
 
 			case SEL_EXHAUSTED:
@@ -4701,8 +4815,6 @@ aborted:
 	thr = que_fork_get_first_thr(prebuilt->sel_graph);
 
 	clust_index = dict_table_get_first_index(prebuilt->table);
-
-	dberr_t err = DB_SUCCESS;
 
 	/* Do some start-of-statement preparations */
 
@@ -5448,8 +5560,10 @@ no_gap_lock:
                                 case CHECK_ABORTED_BY_USER:
 					err = DB_INTERRUPTED;
 					goto idx_cond_failed;
-				case CHECK_OUT_OF_RANGE:
 				case CHECK_ERROR:
+					err = DB_CORRUPTION;
+					goto lock_wait_or_error;
+				case CHECK_OUT_OF_RANGE:
 					err = DB_RECORD_NOT_FOUND;
 					goto idx_cond_failed;
 				case CHECK_POS:
@@ -5510,8 +5624,10 @@ locks_ok_del_marked:
         case CHECK_ABORTED_BY_USER:
 		err = DB_INTERRUPTED;
 		goto idx_cond_failed;
+	case CHECK_ERROR:
+		err = DB_CORRUPTION;
+		goto lock_wait_or_error;
 	case CHECK_OUT_OF_RANGE:
-        case CHECK_ERROR:
 		err = DB_RECORD_NOT_FOUND;
 		goto idx_cond_failed;
 	case CHECK_POS:
@@ -5618,11 +5734,19 @@ requires_clust_rec:
 			index may be in the wrong case, and the
 			authoritative case is in result_rec, the
 			appropriate version of the clustered index record. */
-			if (!row_sel_store_mysql_rec(
-				    buf, prebuilt, result_rec, vrow,
-				    true, clust_index, offsets)) {
+			err = row_sel_store_mysql_rec(
+				buf, prebuilt, result_rec, vrow,
+				true, clust_index, offsets);
+
+			if (err == DB_CORRUPTION) {
+				goto lock_wait_or_error;
+			}
+
+			if (err != DB_SUCCESS) {
+				err = DB_SUCCESS;
 				goto next_rec;
 			}
+
 		}
 	} else {
 use_covering_index:
@@ -5681,17 +5805,22 @@ use_covering_index:
 			next_buf = next_buf
 				 ? row_sel_fetch_last_buf(prebuilt) : buf;
 
-			if (!row_sel_store_mysql_rec(
+			err = row_sel_store_mysql_rec(
 				next_buf, prebuilt, result_rec, vrow,
 				result_rec != rec,
 				result_rec != rec ? clust_index : index,
-				offsets)) {
-
+				offsets);
+			if (err != DB_SUCCESS) {
 				if (next_buf == buf) {
 					ut_a(prebuilt->n_fetch_cached == 0);
 					next_buf = 0;
 				}
 
+				if (err == DB_CORRUPTION) {
+					goto lock_wait_or_error;
+				}
+
+				err = DB_SUCCESS;
 				/* Only fresh inserts may contain incomplete
 				externally stored columns. Pretend that such
 				records do not exist. Such records may only be
@@ -5716,11 +5845,17 @@ use_covering_index:
 	} else {
 		if (!prebuilt->pk_filter && !prebuilt->idx_cond) {
 			/* The record was not yet converted to MySQL format. */
-			if (!row_sel_store_mysql_rec(
-				    buf, prebuilt, result_rec, vrow,
-				    result_rec != rec,
-				    result_rec != rec ? clust_index : index,
-				    offsets)) {
+			err = row_sel_store_mysql_rec(
+				buf, prebuilt, result_rec, vrow,
+				result_rec != rec,
+				result_rec != rec ? clust_index : index,
+				offsets);
+			if (err == DB_CORRUPTION) {
+				goto lock_wait_or_error;
+			}
+
+			if (err != DB_SUCCESS) {
+				err = DB_SUCCESS;
 				/* Only fresh inserts may contain
 				incomplete externally stored
 				columns. Pretend that such records do

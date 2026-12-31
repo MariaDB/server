@@ -126,7 +126,7 @@ row_mysql_pad_col(
 
 /**************************************************************//**
 Stores a non-SQL-NULL field given in the MySQL format in the InnoDB format.
-The counterpart of this function is row_sel_field_store_in_mysql_format() in
+The counterpart of this function is row_sel_field_store_in_mariadb_format() in
 row0sel.cc.
 @return up to which byte we used buf in the conversion */
 byte*

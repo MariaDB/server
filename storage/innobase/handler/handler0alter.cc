@@ -3446,7 +3446,7 @@ err_exit:
 
 /*************************************************************//**
 Copies an InnoDB column to a MySQL field.  This function is
-adapted from row_sel_field_store_in_mysql_format(). */
+adapted from row_sel_field_store_in_mariadb_format(). */
 static
 void
 innobase_col_to_mysql(
