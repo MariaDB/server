@@ -280,6 +280,11 @@ partition by system_time interval 6 day limit 98;
 create or replace table t1 (pk int) with system versioning
 partition by system_time interval 10 year partitions 4;
 
+--echo # MDEV-41644 An interval of 2^32 + 5 years is out of range, not 5 years
+--error ER_DATA_OUT_OF_RANGE
+create or replace table t1 (pk int) with system versioning
+partition by system_time interval 4294967301 year;
+
 --echo # INTERVAL and ALTER TABLE
 create or replace table t1 (i int) with system versioning
 partition by system_time interval 1 hour;
@@ -2993,6 +2998,49 @@ alter table t1 optimize partition p0;
 select a from t1 for system_time all order by a;
 drop table t1;
 set system_versioning_alter_history= keep;
+
+--echo #
+--echo # MDEV-41645 Auto-create of SYSTEM_TIME history partitions checks the
+--echo #            partition limit without existing partitions and
+--echo #            subpartitions
+--echo #
+--echo # 4368 new partitions plus 2 existing, times 2 subpartitions, is over
+--echo # the limit
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+create or replace table t1 (x int) with system versioning
+partition by system_time interval 1 hour auto
+subpartition by key (x) subpartitions 2;
+set timestamp= unix_timestamp('2000-07-01 00:00:00');
+--error ER_VERS_HIST_PART_FAILED
+update t1 set x= x + 1;
+show warnings;
+--echo # 12 existing partitions push 4091 new ones, times 2 subpartitions,
+--echo # over the limit, while 4091 * 2 alone is not over it
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+create or replace table t1 (x int) with system versioning
+partition by system_time interval 1 hour auto partitions 12
+subpartition by key (x) subpartitions 2;
+set timestamp= unix_timestamp('2000-06-19 21:00:00');
+--error ER_VERS_HIST_PART_FAILED
+update t1 set x= x + 1;
+show warnings;
+set timestamp= default;
+drop table t1;
+--echo # LIMIT ... AUTO with 2048 subpartitions: the third and the fourth
+--echo # partition fit (4 * 2048 is the limit), the fifth does not
+create table t1 (x int) engine=memory with system versioning
+partition by system_time limit 1 auto
+subpartition by key (x) subpartitions 2048;
+insert into t1 values (1);
+update t1 set x= 2;
+update t1 set x= 3;
+update t1 set x= 4;
+select count(distinct partition_name) as parts
+  from information_schema.partitions where table_name= 't1';
+--error ER_VERS_HIST_PART_FAILED
+update t1 set x= 5;
+show warnings;
+drop table t1;
 
 --echo # End of 10.11 tests
 

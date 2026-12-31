@@ -316,6 +316,10 @@ ERROR 42000: You have an error in your SQL syntax; check the manual that corresp
 create or replace table t1 (pk int) with system versioning
 partition by system_time interval 10 year partitions 4;
 ERROR 22003: TIMESTAMP value is out of range in 'INTERVAL'
+# MDEV-41644 An interval of 2^32 + 5 years is out of range, not 5 years
+create or replace table t1 (pk int) with system versioning
+partition by system_time interval 4294967301 year;
+ERROR 22003: TIMESTAMP value is out of range in 'INTERVAL'
 # INTERVAL and ALTER TABLE
 create or replace table t1 (i int) with system versioning
 partition by system_time interval 1 hour;
@@ -3807,5 +3811,58 @@ a
 12
 drop table t1;
 set system_versioning_alter_history= keep;
+#
+# MDEV-41645 Auto-create of SYSTEM_TIME history partitions checks the
+#            partition limit without existing partitions and
+#            subpartitions
+#
+# 4368 new partitions plus 2 existing, times 2 subpartitions, is over
+# the limit
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+create or replace table t1 (x int) with system versioning
+partition by system_time interval 1 hour auto
+subpartition by key (x) subpartitions 2;
+set timestamp= unix_timestamp('2000-07-01 00:00:00');
+update t1 set x= x + 1;
+ERROR HY000: Versioned table `test`.`t1`: adding HISTORY partition(s) failed
+show warnings;
+Level	Code	Message
+Warning	1499	Too many partitions (including subpartitions) were defined
+Error	4189	Versioned table `test`.`t1`: adding HISTORY partition(s) failed
+# 12 existing partitions push 4091 new ones, times 2 subpartitions,
+# over the limit, while 4091 * 2 alone is not over it
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+create or replace table t1 (x int) with system versioning
+partition by system_time interval 1 hour auto partitions 12
+subpartition by key (x) subpartitions 2;
+set timestamp= unix_timestamp('2000-06-19 21:00:00');
+update t1 set x= x + 1;
+ERROR HY000: Versioned table `test`.`t1`: adding HISTORY partition(s) failed
+show warnings;
+Level	Code	Message
+Warning	1499	Too many partitions (including subpartitions) were defined
+Error	4189	Versioned table `test`.`t1`: adding HISTORY partition(s) failed
+set timestamp= default;
+drop table t1;
+# LIMIT ... AUTO with 2048 subpartitions: the third and the fourth
+# partition fit (4 * 2048 is the limit), the fifth does not
+create table t1 (x int) engine=memory with system versioning
+partition by system_time limit 1 auto
+subpartition by key (x) subpartitions 2048;
+insert into t1 values (1);
+update t1 set x= 2;
+update t1 set x= 3;
+update t1 set x= 4;
+select count(distinct partition_name) as parts
+from information_schema.partitions where table_name= 't1';
+parts
+4
+update t1 set x= 5;
+ERROR HY000: Versioned table `test`.`t1`: adding HISTORY partition(s) failed
+show warnings;
+Level	Code	Message
+Warning	1499	Too many partitions (including subpartitions) were defined
+Error	4189	Versioned table `test`.`t1`: adding HISTORY partition(s) failed
+drop table t1;
 # End of 10.11 tests
 set global innodb_stats_persistent= @save_persistent;

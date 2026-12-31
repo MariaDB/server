@@ -964,6 +964,23 @@ public:
   };
 
 public:
+  /*
+    Set the numeric charset on str and allocate MAX_DATE_STRING_REP_LENGTH
+    bytes. Return true on out of memory, which is already reported.
+  */
+  static bool to_string_alloc(String *str)
+  {
+    str->set_charset(&my_charset_numeric);
+#ifndef DBUG_OFF
+    return to_string_alloc_debug(str);
+#else
+    return str->alloc(MAX_DATE_STRING_REP_LENGTH);
+#endif
+  }
+#ifndef DBUG_OFF
+  /* The alloc() of to_string_alloc() with the temporal_to_string_oom hook */
+  static bool to_string_alloc_debug(String *str);
+#endif
   static date_conv_mode_t sql_mode_for_dates(THD *thd);
   static time_round_mode_t default_round_mode(THD *thd);
   class Options: public date_mode_t
@@ -1345,11 +1362,9 @@ public:
   }
   String *to_string(String *str, uint dec) const
   {
-    if (!is_valid_temporal())
+    if (!is_valid_temporal() || to_string_alloc(str))
       return NULL;
-    str->set_charset(&my_charset_numeric);
-    if (!str->alloc(MAX_DATE_STRING_REP_LENGTH))
-      str->length(my_TIME_to_str(this, const_cast<char*>(str->ptr()), dec));
+    str->length(my_TIME_to_str(this, const_cast<char*>(str->ptr()), dec));
     return str;
   }
   const MYSQL_TIME *get_mysql_time() const
@@ -1546,13 +1561,11 @@ public:
   }
   String *to_string(String *str, uint dec) const
   {
-    if (!is_valid_interval_DDhhmmssff())
+    if (!is_valid_interval_DDhhmmssff() || to_string_alloc(str))
       return NULL;
-    str->set_charset(&my_charset_numeric);
-    if (!str->alloc(MAX_DATE_STRING_REP_LENGTH))
-      str->length(my_interval_DDhhmmssff_to_str(this,
-                                                const_cast<char*>(str->ptr()),
-                                                dec));
+    str->length(my_interval_DDhhmmssff_to_str(this,
+                                              const_cast<char*>(str->ptr()),
+                                              dec));
     return str;
   }
 };
@@ -1984,11 +1997,9 @@ public:
   bool to_native(Native *to, uint decimals) const;
   String *to_string(String *str, uint dec) const
   {
-    if (!is_valid_time())
+    if (!is_valid_time() || to_string_alloc(str))
       return NULL;
-    str->set_charset(&my_charset_numeric);
-    if (!str->alloc(MAX_DATE_STRING_REP_LENGTH))
-      str->length(my_time_to_str(this, const_cast<char*>(str->ptr()), dec));
+    str->length(my_time_to_str(this, const_cast<char*>(str->ptr()), dec));
     return str;
   }
   my_decimal *to_decimal(my_decimal *to)
@@ -2343,11 +2354,9 @@ public:
   }
   String *to_string(String *str) const
   {
-    if (!is_valid_date())
+    if (!is_valid_date() || to_string_alloc(str))
       return NULL;
-    str->set_charset(&my_charset_numeric);
-    if (!str->alloc(MAX_DATE_STRING_REP_LENGTH))
-      str->length(my_date_to_str(this, const_cast<char*>(str->ptr())));
+    str->length(my_date_to_str(this, const_cast<char*>(str->ptr())));
     return str;
   }
   my_decimal *to_decimal(my_decimal *to)
@@ -2655,11 +2664,9 @@ public:
   }
   String *to_string(String *str, uint dec) const
   {
-    if (!is_valid_datetime())
+    if (!is_valid_datetime() || to_string_alloc(str))
       return NULL;
-    str->set_charset(&my_charset_numeric);
-    if (!str->alloc(MAX_DATE_STRING_REP_LENGTH))
-      str->length(my_datetime_to_str(this, const_cast<char*>(str->ptr()), dec));
+    str->length(my_datetime_to_str(this, const_cast<char*>(str->ptr()), dec));
     return str;
   }
   my_decimal *to_decimal(my_decimal *to)
