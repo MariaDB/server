@@ -1258,4 +1258,19 @@ SET NAMES utf8mb4;
 SET NAMES utf8mb3, character_set_connection=utf32;
 SELECT CONV('-AzL8n0Y58m8', -62, -10);
 
+--echo #
+--echo # MDEV-44376 Constant UNHEX() mixed with a utf8mb4 or utf16 string in IF(), COALESCE(), CONCAT() is not checked for invalid characters
+--echo #
+
+SET NAMES utf8mb4;
+--error ER_INVALID_CHARACTER_STRING
+SELECT HEX(IF(1, UNHEX('00110000'), CONVERT('' USING utf32)));
+--error ER_INVALID_CHARACTER_STRING
+SELECT HEX(COALESCE(UNHEX('00110000'), CONVERT('' USING utf32)));
+--error ER_INVALID_CHARACTER_STRING
+SELECT HEX(CONCAT(UNHEX('00110000'), CONVERT('' USING utf32)));
+SELECT HEX(IF(1, UNHEX('0001F60E'), CONVERT('' USING utf32))) AS c;
+--echo # An incomplete character is still padded with leading zeros
+SELECT HEX(IF(1, UNHEX('61'), CONVERT('' USING utf32))) AS c;
+
 --echo # End of 11.4 tests

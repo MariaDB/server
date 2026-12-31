@@ -4397,3 +4397,73 @@ DROP TABLE t1;
 #
 # End of 10.11 tests
 #
+#
+# Start of 11.4 tests
+#
+#
+# MDEV-44376 Constant UNHEX() mixed with a utf8mb4 or utf16 string in IF(), COALESCE(), CONCAT() is not checked for invalid characters
+#
+SET NAMES utf8mb4;
+CREATE TABLE t1 (a VARCHAR(10) CHARACTER SET utf8mb4, h VARCHAR(10));
+INSERT INTO t1 VALUES ('a?', '61FF');
+# Bad bytes in a constant binary function are rejected, like in a literal
+SELECT a FROM t1 WHERE a = x'61FF';
+ERROR HY000: Invalid utf8mb4 character string: 'FF'
+SELECT a FROM t1 WHERE a = UNHEX('61FF');
+ERROR HY000: Invalid utf8mb4 character string: 'FF'
+SELECT a FROM t1 WHERE a IN ('b', UNHEX('61FF'));
+ERROR HY000: Invalid utf8mb4 character string: 'FF'
+SELECT HEX(IF(1, UNHEX('61FF'), CONVERT('' USING utf8mb4)));
+ERROR HY000: Invalid utf8mb4 character string: 'FF'
+SELECT HEX(COALESCE(UNHEX('61FF'), CONVERT('' USING utf8mb4)));
+ERROR HY000: Invalid utf8mb4 character string: 'FF'
+SELECT HEX(CONCAT(a, UNHEX('61FF'))) FROM t1;
+ERROR HY000: Invalid utf8mb4 character string: 'FF'
+# User variables: "binary" wins over a column, but not over a COLLATE clause
+SET @v= UNHEX('61FF');
+SELECT HEX(CONCAT(a, @v)) AS c, CHARSET(CONCAT(a, @v)) AS cs FROM t1;
+c	cs
+613F61FF	binary
+SELECT HEX(CONCAT(a COLLATE utf8mb4_bin, @v)) FROM t1;
+ERROR HY000: Invalid utf8mb4 character string: 'FF'
+SET @v= UNHEX('C3A9');
+SELECT HEX(CONCAT(a COLLATE utf8mb4_bin, @v)) AS c FROM t1;
+c
+613FC3A9
+# Prepared statements
+PREPARE stmt FROM 'SELECT HEX(CONCAT(a, UNHEX(?))) AS c FROM t1';
+EXECUTE stmt USING '61FF';
+ERROR HY000: Invalid utf8mb4 character string: 'FF'
+EXECUTE stmt USING 'C3A9';
+c
+613FC3A9
+EXECUTE stmt USING '61FF';
+ERROR HY000: Invalid utf8mb4 character string: 'FF'
+DEALLOCATE PREPARE stmt;
+# Table definitions
+CREATE TABLE t2 (a VARCHAR(10) CHARACTER SET utf8mb4, CHECK (a <> UNHEX('61FF')));
+ERROR HY000: Invalid utf8mb4 character string: 'FF'
+# Well-formed values and NULL are accepted
+SELECT HEX(IF(1, UNHEX('C3A9'), CONVERT('' USING utf8mb4))) AS c;
+c
+C3A9
+SELECT HEX(IF(1, UNHEX(''), CONVERT('' USING utf8mb4))) AS c;
+c
+
+SELECT HEX(IF(1, UNHEX(NULL), CONVERT('' USING utf8mb4))) AS c;
+c
+NULL
+# Any byte is valid in an 8-bit character set
+SELECT HEX(IF(1, UNHEX('61FF'), CONVERT('' USING latin1))) AS c;
+c
+61FF
+# Non-constant arguments: bad bytes are replaced to '?' with a warning
+SELECT HEX(IF(1, UNHEX(h), CONVERT('' USING utf8mb4))) AS c FROM t1;
+c
+613F
+Warnings:
+Warning	1300	Invalid utf8mb4 character string: '\xFF'
+DROP TABLE t1;
+#
+# End of 11.4 tests
+#

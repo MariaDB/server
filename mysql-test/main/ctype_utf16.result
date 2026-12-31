@@ -2921,3 +2921,25 @@ SET NAMES utf8mb3;
 #
 # End of 10.5 tests
 #
+#
+# Start of 11.4 tests
+#
+#
+# MDEV-44376 Constant UNHEX() mixed with a utf8mb4 or utf16 string in IF(), COALESCE(), CONCAT() is not checked for invalid characters
+#
+SELECT HEX(IF(1, UNHEX('DC00'), CONVERT('' USING utf16)));
+ERROR HY000: Invalid utf16 character string: 'DC00'
+SELECT HEX(COALESCE(UNHEX('DC00'), CONVERT('' USING utf16)));
+ERROR HY000: Invalid utf16 character string: 'DC00'
+SELECT HEX(CONCAT(UNHEX('DC00'), CONVERT('' USING utf16)));
+ERROR HY000: Invalid utf16 character string: 'DC00'
+SELECT HEX(IF(1, UNHEX('D83DDE0E'), CONVERT('' USING utf16))) AS c;
+c
+D83DDE0E
+# An incomplete character is still padded with leading zeros
+SELECT HEX(IF(1, UNHEX('61'), CONVERT('' USING utf16))) AS c;
+c
+0061
+#
+# End of 11.4 tests
+#

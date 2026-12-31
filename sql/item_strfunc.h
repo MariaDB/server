@@ -2055,6 +2055,15 @@ public:
       if (!str || str_value.copy(str->ptr(), str->length(),
                                  str->charset(), cs, &errors))
         null_value= 1;
+      else if (str->charset() == &my_charset_bin && cs != &my_charset_bin &&
+               !check_well_formed_result(&str_value, true))
+      {
+        /*
+          String::copy() does not validate a "binary" source, it only changes
+          the character set. Reject bad bytes, like const_charset_converter().
+        */
+        errors= 1;
+      }
       use_cached_value= 1;
       str_value.mark_as_const();
       safe= (errors == 0);

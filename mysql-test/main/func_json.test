@@ -458,6 +458,10 @@ DROP TABLE t1;
 --echo # MDEV-16054 simple json functions flatline cpu on garbage input.
 --echo #
 
+# MDEV-44376: garbage in a constant argument is now rejected.
+# The compressed bytes depend on the zlib version.
+--replace_regex /string: '.*'/string: 'XXX'/
+--error ER_INVALID_CHARACTER_STRING
 select json_array(1,user(),compress(5.140264e+307));
 
 --echo #
