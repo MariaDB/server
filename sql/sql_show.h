@@ -238,11 +238,14 @@ class IS_table_read_plan : public Sql_alloc
 {
 public:
   IS_table_read_plan() : no_rows(false), trivial_show_command(FALSE),
-                         is_optimized_query(false), is_single_row(false),
-                         abort_scan(false), fp_state(FP_INACTIVE),
+                         is_optimized_query(false),
+                         abort_scan(false), stream_error(false),
+                         fp_state(FP_INACTIVE),
                          projection_fields(NULL), partial_cond(NULL),
-                         full_cond(NULL), max_rows(HA_POS_ERROR),
-                         sent_rows(0) {}
+                         full_cond(NULL), having_cond(NULL),
+                         max_rows(HA_POS_ERROR), offset_rows(0),
+                         sent_rows(0), rows_skipped(0), matching_rows(0),
+                         calc_found_rows(false) {}
 
   bool no_rows;
   /*
@@ -255,8 +258,13 @@ public:
   bool trivial_show_command;
   /* Flags for I_S fast-path optimization */
   bool is_optimized_query;  /* Can this query bypass temp table? */
-  bool is_single_row;       /* Does it only need 1 row? */
   bool abort_scan;          /* Stop I_S scan after a sent-row limit */
+  /*
+    Sending a row on the fast path failed (an error in WHERE, HAVING or
+    the SELECT list, or a network error). The error must reach the client:
+    it is not cleared and the row is not retried by opening the table.
+  */
+  bool stream_error;
   enum fp_state_t {
     FP_INACTIVE=0,   /* fast path not engaged           */
     FP_ACTIVE,       /* fast path on, metadata pending  */
@@ -266,9 +274,25 @@ public:
 
   LOOKUP_FIELD_VALUES lookup_field_vals;
   Item *partial_cond;
-  Item *full_cond;  /* complete original WHERE/HAVING, for fast-path row filtering */
-  ha_rows max_rows;         /* LIMIT / @@sql_select_limit cap */
-  ha_rows sent_rows;        /* Matching rows streamed on the fast path */
+  Item *full_cond;  /* complete original WHERE, for fast-path row filtering */
+  Item *having_cond; /* HAVING without GROUP BY, evaluated per row */
+  ha_rows max_rows;         /* Rows to send after OFFSET; HA_POS_ERROR= all */
+  ha_rows offset_rows;      /* OFFSET: matching rows to skip before sending */
+  ha_rows sent_rows;        /* Rows streamed on the fast path */
+  ha_rows rows_skipped;     /* Matching rows skipped for OFFSET */
+  ha_rows matching_rows;    /* Rows passing filters (for SQL_CALC_FOUND_ROWS) */
+  bool calc_found_rows;     /* SQL_CALC_FOUND_ROWS: count rows past LIMIT */
+
+  /* Forget the fast-path state of the previous execution */
+  void reset_fast_path()
+  {
+    fp_state= FP_INACTIVE;
+    abort_scan= false;
+    stream_error= false;
+    sent_rows= 0;
+    rows_skipped= 0;
+    matching_rows= 0;
+  }
 
   bool has_db_lookup_value()
   {

@@ -266,7 +266,7 @@ WHERE TABLE_SCHEMA = 'mysql';
 TABLE_SCHEMA
 mysql
 #
-# Test 8: HAVING clause - should use fallback path
+# Test 8: HAVING without GROUP BY - fast path
 #
 EXPLAIN FORMAT=JSON SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'mysql'
@@ -287,7 +287,8 @@ EXPLAIN
           "cost": 0.01423506,
           "attached_condition": "information_schema.`TABLES`.TABLE_SCHEMA = 'mysql'",
           "skip_open_table": true,
-          "scanned_databases": 1
+          "scanned_databases": 1,
+          "is_fast_path": true
         }
       }
     ]
@@ -329,8 +330,9 @@ SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'mysql' AND TABLE_CATALOG = 'nope';
 TABLE_NAME
 #
-# Test 10: LIMIT n > 1 without ORDER BY - not the single-row early-exit
-# case, so is_simple_is_query() rejects it -> fallback path
+# Test 10: LIMIT n > 1 without ORDER BY - fast path.
+# The rows that LIMIT picks depend on the order of the tables in the
+# directory, so only count them here. See MDEV-42161 below.
 #
 EXPLAIN FORMAT=JSON SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'mysql' LIMIT 3;
@@ -349,7 +351,8 @@ EXPLAIN
           "cost": 0.01423506,
           "attached_condition": "information_schema.`TABLES`.TABLE_SCHEMA = 'mysql'",
           "skip_open_table": true,
-          "scanned_databases": 1
+          "scanned_databases": 1,
+          "is_fast_path": true
         }
       }
     ]
@@ -361,7 +364,7 @@ WHERE TABLE_SCHEMA = 'mysql' LIMIT 3
 ) t;
 COUNT(*)
 3
-# Test 11: LIMIT 1 OFFSET 1 - offset_limit set -> fallback path
+# Test 11: LIMIT 1 OFFSET 1 - fast path
 # (regression coverage: fast path must not skip the offset row)
 #
 EXPLAIN FORMAT=JSON SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
@@ -381,7 +384,8 @@ EXPLAIN
           "cost": 0.01423506,
           "attached_condition": "information_schema.`TABLES`.TABLE_SCHEMA = 'mysql'",
           "skip_open_table": true,
-          "scanned_databases": 1
+          "scanned_databases": 1,
+          "is_fast_path": true
         }
       }
     ]
@@ -393,7 +397,7 @@ WHERE TABLE_SCHEMA = 'mysql' LIMIT 1 OFFSET 1
 ) t;
 COUNT(*)
 1
-# Test 12: SQL_CALC_FOUND_ROWS - OPTION_FOUND_ROWS set -> fallback path
+# Test 12: SQL_CALC_FOUND_ROWS - fast path
 # (regression coverage: fast path must not short-circuit the full scan
 # needed for an accurate FOUND_ROWS() count)
 #
@@ -415,7 +419,8 @@ EXPLAIN
           "cost": 0.01423506,
           "attached_condition": "information_schema.`TABLES`.TABLE_SCHEMA = 'mysql'",
           "skip_open_table": true,
-          "scanned_databases": 1
+          "scanned_databases": 1,
+          "is_fast_path": true
         }
       }
     ]
@@ -427,7 +432,8 @@ SELECT FOUND_ROWS();
 FOUND_ROWS()
 31
 #
-# Test 13: SELECT * - non-field item shape rejected -> fallback path
+# Test 13: SELECT * - some columns need the table to be opened
+# (open_full_table), so this is still the fallback path
 #
 EXPLAIN FORMAT=JSON SELECT * FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME = 'user';
@@ -1164,3 +1170,338 @@ SET GLOBAL log_output=@save_log_output;
 TRUNCATE mysql.slow_log;
 DROP TABLE t1, t2, t3;
 # End of 13.2 tests
+#
+# MDEV-42161: remove limitations from I_S streaming optimization
+#
+CREATE DATABASE mdev42161;
+CREATE TABLE mdev42161.t1(a INT);
+CREATE TABLE mdev42161.t2(a INT);
+CREATE TABLE mdev42161.t3(a INT);
+CREATE TABLE mdev42161.t4(a INT);
+CREATE TABLE mdev42161.t5(a INT);
+# Constants, expressions and function calls in the SELECT list
+EXPLAIN FORMAT=JSON
+SELECT TABLE_NAME, 'x' AS tag, UPPER(TABLE_NAME), CHAR_LENGTH(TABLE_SCHEMA) + 1
+FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't1';
+EXPLAIN
+{
+  "query_block": {
+    "select_id": 1,
+    "cost": "COST_REPLACED",
+    "nested_loop": [
+      {
+        "table": {
+          "table_name": "TABLES",
+          "access_type": "ALL",
+          "key": "TABLE_SCHEMA,TABLE_NAME",
+          "loops": 1,
+          "cost": "COST_REPLACED",
+          "attached_condition": "information_schema.`TABLES`.TABLE_SCHEMA = 'mdev42161' and information_schema.`TABLES`.`TABLE_NAME` = 't1'",
+          "skip_open_table": true,
+          "scanned_databases": 0,
+          "is_fast_path": true
+        }
+      }
+    ]
+  }
+}
+FLUSH STATUS;
+SELECT TABLE_NAME, 'x' AS tag, UPPER(TABLE_NAME), CHAR_LENGTH(TABLE_SCHEMA) + 1
+FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't1';
+TABLE_NAME	tag	UPPER(TABLE_NAME)	CHAR_LENGTH(TABLE_SCHEMA) + 1
+t1	x	T1	10
+SHOW SESSION STATUS LIKE 'Handler_tmp_write';
+Variable_name	Value
+Handler_tmp_write	0
+# A user variable in the SELECT list is evaluated once per row
+SET @n= 0;
+SELECT @n:= @n + 1 AS n FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't1';
+n
+1
+SELECT @n;
+@n
+1
+SET @n= 0;
+SELECT TABLE_SCHEMA, @n:= @n + 1 AS n FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161';
+TABLE_SCHEMA	n
+mdev42161	1
+mdev42161	2
+mdev42161	3
+mdev42161	4
+mdev42161	5
+SELECT @n;
+@n
+5
+# LIMIT
+FLUSH STATUS;
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 3;
+TABLE_SCHEMA
+mdev42161
+mdev42161
+mdev42161
+SELECT FOUND_ROWS();
+FOUND_ROWS()
+3
+SHOW SESSION STATUS LIKE 'Handler_tmp_write';
+Variable_name	Value
+Handler_tmp_write	0
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 0;
+TABLE_SCHEMA
+SELECT FOUND_ROWS();
+FOUND_ROWS()
+0
+# LIMIT with OFFSET: FOUND_ROWS() also counts the skipped rows
+FLUSH STATUS;
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 2 OFFSET 1;
+TABLE_SCHEMA
+mdev42161
+mdev42161
+SELECT FOUND_ROWS();
+FOUND_ROWS()
+3
+SHOW SESSION STATUS LIKE 'Handler_tmp_write';
+Variable_name	Value
+Handler_tmp_write	0
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 10 OFFSET 4;
+TABLE_SCHEMA
+mdev42161
+SELECT FOUND_ROWS();
+FOUND_ROWS()
+5
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 10 OFFSET 7;
+TABLE_SCHEMA
+SELECT FOUND_ROWS();
+FOUND_ROWS()
+5
+# The same on the fallback path
+FLUSH STATUS;
+SELECT SQL_BUFFER_RESULT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 2 OFFSET 1;
+TABLE_SCHEMA
+mdev42161
+mdev42161
+SELECT FOUND_ROWS();
+FOUND_ROWS()
+3
+SHOW SESSION STATUS LIKE 'Handler_tmp_write';
+Variable_name	Value
+Handler_tmp_write	ROWS
+# OFFSET picks different rows: all five names are seen exactly once
+CREATE TABLE test.seen(name VARCHAR(64) PRIMARY KEY);
+SELECT name FROM test.seen ORDER BY name;
+name
+t1
+t2
+t3
+t4
+t5
+DROP TABLE test.seen;
+# SQL_CALC_FOUND_ROWS with LIMIT and OFFSET
+FLUSH STATUS;
+SELECT SQL_CALC_FOUND_ROWS TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 1;
+TABLE_SCHEMA
+mdev42161
+SELECT FOUND_ROWS();
+FOUND_ROWS()
+5
+SHOW SESSION STATUS LIKE 'Handler_tmp_write';
+Variable_name	Value
+Handler_tmp_write	0
+SELECT SQL_CALC_FOUND_ROWS TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 2 OFFSET 1;
+TABLE_SCHEMA
+mdev42161
+mdev42161
+SELECT FOUND_ROWS();
+FOUND_ROWS()
+5
+SELECT SQL_CALC_FOUND_ROWS TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME <> 't3' LIMIT 1 OFFSET 10;
+TABLE_SCHEMA
+SELECT FOUND_ROWS();
+FOUND_ROWS()
+4
+# HAVING without GROUP BY, also with LIMIT and OFFSET
+EXPLAIN FORMAT=JSON SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' HAVING TABLE_NAME = 't2';
+EXPLAIN
+{
+  "query_block": {
+    "select_id": 1,
+    "cost": "COST_REPLACED",
+    "having_condition": "information_schema.`TABLES`.`TABLE_NAME` = 't2'",
+    "nested_loop": [
+      {
+        "table": {
+          "table_name": "TABLES",
+          "access_type": "ALL",
+          "key": "TABLE_SCHEMA",
+          "loops": 1,
+          "cost": "COST_REPLACED",
+          "attached_condition": "information_schema.`TABLES`.TABLE_SCHEMA = 'mdev42161'",
+          "skip_open_table": true,
+          "scanned_databases": 1,
+          "is_fast_path": true
+        }
+      }
+    ]
+  }
+}
+FLUSH STATUS;
+SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' HAVING TABLE_NAME = 't2';
+TABLE_NAME
+t2
+SHOW SESSION STATUS LIKE 'Handler_tmp_write';
+Variable_name	Value
+Handler_tmp_write	0
+SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' HAVING TABLE_NAME IN ('t2', 't4', 'nope');
+TABLE_NAME
+t2
+t4
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' HAVING TABLE_SCHEMA LIKE 'mdev%' LIMIT 2;
+TABLE_SCHEMA
+mdev42161
+mdev42161
+SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' HAVING TABLE_NAME = 't2' LIMIT 1 OFFSET 1;
+TABLE_NAME
+SELECT SQL_CALC_FOUND_ROWS TABLE_SCHEMA, TABLE_NAME <> 't3' AS x
+FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' HAVING x LIMIT 2 OFFSET 1;
+TABLE_SCHEMA	x
+mdev42161	1
+mdev42161	1
+SELECT FOUND_ROWS();
+FOUND_ROWS()
+4
+# An error in HAVING, in WHERE or in the SELECT list is not lost,
+# also when the table is found by its name
+SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't1'
+HAVING CHAR_LENGTH(TABLE_NAME) + 9223372036854775807 > 0;
+ERROR 22003: BIGINT value is out of range in 'char_length(`information_schema`.`TABLES`.`TABLE_NAME`) + 9223372036854775807'
+SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161'
+HAVING CHAR_LENGTH(TABLE_NAME) + 9223372036854775807 > 0;
+ERROR 22003: BIGINT value is out of range in 'char_length(`information_schema`.`TABLES`.`TABLE_NAME`) + 9223372036854775807'
+SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't1'
+  AND CHAR_LENGTH(TABLE_CATALOG) + 9223372036854775807 > 0;
+ERROR 22003: BIGINT value is out of range in 'char_length(`information_schema`.`TABLES`.`TABLE_CATALOG`) + 9223372036854775807'
+SET @n= 0;
+SELECT @n:= @n + 1, CHAR_LENGTH(TABLE_NAME) + 9223372036854775807
+FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't1';
+ERROR 22003: BIGINT value is out of range in 'char_length(`information_schema`.`TABLES`.`TABLE_NAME`) + 9223372036854775807'
+# The row was not evaluated a second time
+SELECT @n;
+@n
+1
+# The same error on the fallback path
+SELECT SQL_BUFFER_RESULT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't1'
+HAVING CHAR_LENGTH(TABLE_NAME) + 9223372036854775807 > 0;
+ERROR 22003: BIGINT value is out of range in 'char_length(`information_schema`.`TABLES`.`TABLE_NAME`) + 9223372036854775807'
+# Temporary tables are listed first; LIMIT and errors apply to them
+CREATE TEMPORARY TABLE mdev42161.tmp1(a INT);
+FLUSH STATUS;
+SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 1;
+TABLE_NAME
+tmp1
+SHOW SESSION STATUS LIKE 'Handler_tmp_write';
+Variable_name	Value
+Handler_tmp_write	0
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 10 OFFSET 1;
+TABLE_SCHEMA
+mdev42161
+mdev42161
+mdev42161
+mdev42161
+mdev42161
+SELECT CHAR_LENGTH(TABLE_NAME) + 9223372036854775807
+FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 'tmp1';
+ERROR 22003: BIGINT value is out of range in 'char_length(`information_schema`.`TABLES`.`TABLE_NAME`) + 9223372036854775807'
+DROP TEMPORARY TABLE mdev42161.tmp1;
+# Prepared statement with LIMIT ?, ?
+PREPARE stmt FROM 'SELECT SQL_CALC_FOUND_ROWS TABLE_SCHEMA
+  FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? LIMIT ?, ?';
+SET @db= 'mdev42161', @off= 1, @lim= 2;
+EXECUTE stmt USING @db, @off, @lim;
+TABLE_SCHEMA
+mdev42161
+mdev42161
+SELECT FOUND_ROWS();
+FOUND_ROWS()
+5
+SET @off= 3, @lim= 10;
+FLUSH STATUS;
+EXECUTE stmt USING @db, @off, @lim;
+TABLE_SCHEMA
+mdev42161
+mdev42161
+SELECT FOUND_ROWS();
+FOUND_ROWS()
+5
+SHOW SESSION STATUS LIKE 'Handler_tmp_write';
+Variable_name	Value
+Handler_tmp_write	0
+SET @off= 0, @lim= 0;
+EXECUTE stmt USING @db, @off, @lim;
+TABLE_SCHEMA
+SELECT FOUND_ROWS();
+FOUND_ROWS()
+5
+DEALLOCATE PREPARE stmt;
+# @@sql_select_limit with OFFSET-less query and HAVING
+SET @@session.sql_select_limit= 2;
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' HAVING TABLE_SCHEMA <> 'x';
+TABLE_SCHEMA
+mdev42161
+mdev42161
+SET @@session.sql_select_limit= DEFAULT;
+# These still use the fallback path, as they need the whole result
+# or another result sink: UNION ALL, window functions, SELECT ... INTO
+FLUSH STATUS;
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't1'
+UNION ALL
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't2';
+TABLE_SCHEMA
+mdev42161
+mdev42161
+SELECT TABLE_SCHEMA, ROW_NUMBER() OVER () AS rn FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161';
+TABLE_SCHEMA	rn
+mdev42161	1
+mdev42161	2
+mdev42161	3
+mdev42161	4
+mdev42161	5
+SELECT TABLE_NAME INTO @name FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't1';
+SELECT @name;
+@name
+t1
+SHOW SESSION STATUS LIKE 'Handler_tmp_write';
+Variable_name	Value
+Handler_tmp_write	ROWS
+DROP DATABASE mdev42161;
+# End of 13.3 tests

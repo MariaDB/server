@@ -173,7 +173,7 @@ static const LEX_CSTRING *view_algorithm(TABLE_LIST *table);
 
 bool get_lookup_field_values(THD *, COND *, bool, TABLE_LIST *,
                              LOOKUP_FIELD_VALUES *);
-void process_i_s_table_temporary_tables(THD *thd, TABLE * table, TABLE *tmp_tbl);
+bool process_i_s_table_temporary_tables(THD *thd, TABLE * table, TABLE *tmp_tbl);
 
 /**
   Try to lock a mutex, but give up after a short while to not cause deadlocks
@@ -4180,14 +4180,28 @@ extern ST_SCHEMA_TABLE schema_tables[];
 
 /**
   Detect if an I_S query can bypass temp table materialization.
-  Qualifies if: no ORDER BY, no GROUP BY, no DISTINCT, no aggregates.
+
+  On the fast path every row that the I_S scan produces is filtered and
+  sent to the client at once, in schema_table_store_record(). So the query
+  qualifies only if nothing has to see the whole result first: no ORDER BY,
+  no GROUP BY, no DISTINCT, no aggregates, and the rows go to the client
+  and not into another result sink.
+
+  HAVING without GROUP BY, LIMIT, OFFSET, SQL_CALC_FOUND_ROWS and any
+  expression in the SELECT list are evaluated per row and are allowed.
+  SELECT * is not rejected here, but the caller only uses the fast path
+  if no selected column needs the table to be opened (SKIP_OPEN_TABLE).
 */
 static bool is_simple_is_query(THD *thd)
 {
   SELECT_LEX *sel= thd->lex->current_select;
   if (!sel)
     return false;
-  /* Reject UNION queries */
+  /*
+    Reject UNION, also UNION ALL: the rows of all SELECTs go through
+    select_unit, and the result set metadata is that of the whole UNION,
+    not of this SELECT.
+  */
   if (sel->master_unit()->first_select()->next_select())
   {
     DBUG_PRINT("info", ("has UNION, using fallback path"));
@@ -4209,11 +4223,11 @@ static bool is_simple_is_query(THD *thd)
     DBUG_PRINT("info", ("has GROUP BY, using fallback path"));
     return false;
   }
-  if (sel->having)
-  {
-    DBUG_PRINT("info", ("has HAVING, using fallback path"));
-    return false;
-  }
+  /*
+    HAVING is not rejected: GROUP BY and aggregates use the fallback path,
+    so a HAVING that gets here is a plain per-row filter. It is evaluated
+    for each row in schema_table_store_record(), after the WHERE.
+  */
   if (sel->options & SELECT_DISTINCT)
   {
     DBUG_PRINT("info", ("has DISTINCT, using fallback path"));
@@ -4224,29 +4238,11 @@ static bool is_simple_is_query(THD *thd)
     DBUG_PRINT("info", ("has aggregates, using fallback path"));
     return false;
   }
-  /* Reject SELECT * (wildcard expansion not yet validated) */
-  if (sel->with_wild)
+  /* Window functions are computed over the whole result in a tmp table. */
+  if (sel->have_window_funcs())
   {
-    DBUG_PRINT("info", ("has SELECT *, using fallback path"));
+    DBUG_PRINT("info", ("has window functions, using fallback path"));
     return false;
-  }
-  /*
-    Only allow plain column references in the SELECT list (no
-    constants, expressions, or function calls), since those are the
-    only shapes validated against the fast path so far.
-  */
-  {
-    List_iterator_fast<Item> it(sel->item_list);
-    Item *item;
-    while ((item= it++))
-    {
-      if (item->real_item()->type() != Item::FIELD_ITEM)
-      {
-        DBUG_PRINT("info", ("non-field item in SELECT list, "
-                             "using fallback path"));
-        return false;
-      }
-    }
   }
   /*
     ANALYZE SELECT also executes the query, then sends EXPLAIN via a
@@ -4280,9 +4276,10 @@ static bool is_simple_is_query(THD *thd)
     return false;
   }
   /*
-    A subquery in WHERE is evaluated from schema_table_store_record()
-    while get_all_tables() may be using a temporary MEM_ROOT. Freeing
-    that root leaves the subquery JOIN dangling.
+    A subquery in WHERE, HAVING or the SELECT list is evaluated from
+    schema_table_store_record() while get_all_tables() may be using a
+    temporary MEM_ROOT. Freeing that root leaves the subquery JOIN
+    dangling. first_inner_unit() covers all three clauses.
   */
   if (sel->first_inner_unit() ||
       (sel->where && sel->where->with_subquery()))
@@ -4298,29 +4295,6 @@ static bool is_simple_is_query(THD *thd)
   if (thd->lex->uses_stored_routines())
   {
     DBUG_PRINT("info", ("stored routine, using fallback path"));
-    return false;
-  }
-  /*
-    Only allow no LIMIT, or LIMIT 1 exactly. Any other explicit LIMIT n
-    is rejected until a general LIMIT implementation is validated.
-    Implicit @@sql_select_limit is applied later via plan->max_rows.
-  */
-  if (sel->limit_params.explicit_limit &&
-      sel->limit_params.select_limit &&
-      (!sel->limit_params.select_limit->const_item() ||
-       sel->limit_params.select_limit->val_int() != 1))
-  {
-    DBUG_PRINT("info", ("has LIMIT != 1, using fallback path"));
-    return false;
-  }
-  if (sel->limit_params.offset_limit)
-  {
-    DBUG_PRINT("info", ("has OFFSET, using fallback path"));
-    return false;
-  }
-  if (sel->options & OPTION_FOUND_ROWS)
-  {
-    DBUG_PRINT("info", ("has SQL_CALC_FOUND_ROWS, using fallback path"));
     return false;
   }
   /* ROWNUM() counts rows of the join, not of the streamed result. */
@@ -4352,7 +4326,7 @@ static bool is_simple_is_query(THD *thd)
     1	                  error
 */
 
-bool schema_table_store_record(THD *thd, TABLE *table)
+static bool schema_table_store_record_low(THD *thd, TABLE *table)
 {
   int error;
 
@@ -4420,11 +4394,48 @@ bool schema_table_store_record(THD *thd, TABLE *table)
       */
       thd->inc_examined_row_count(1);
       if (plan->full_cond && !plan->full_cond->val_bool())
-        return 0;
-      /* Honour LIMIT / @@sql_select_limit; do not count filtered rows. */
-      if (plan->sent_rows >= plan->max_rows)
       {
-        plan->abort_scan= true;
+        /* A false WHERE drops the row, an error in it ends the statement */
+        return thd->is_error();
+      }
+      /*
+        HAVING without GROUP BY is one more per-row filter. It is checked
+        after the WHERE, as the join would do, and an error in it must not
+        be mistaken for a row that did not match.
+      */
+      if (plan->having_cond && !plan->having_cond->val_bool())
+        return thd->is_error();
+      /* A condition can also fail and still evaluate to true */
+      if (thd->is_error())
+        return 1;
+
+      /*
+        SQL_CALC_FOUND_ROWS: FOUND_ROWS() is the number of rows that passed
+        WHERE and HAVING, including those that OFFSET and LIMIT cut off.
+      */
+      if (plan->calc_found_rows)
+        plan->matching_rows++;
+
+      /* OFFSET: skip the first offset_rows matching rows, do not send them */
+      if (plan->offset_rows > plan->rows_skipped)
+      {
+        plan->rows_skipped++;
+        return 0;
+      }
+
+      /*
+        LIMIT (or @@sql_select_limit) is already reached: do not send the
+        row. This is where LIMIT 0 ends, and every row past the limit when
+        the scan goes on for SQL_CALC_FOUND_ROWS.
+      */
+      if (plan->max_rows != HA_POS_ERROR && plan->sent_rows >= plan->max_rows)
+      {
+        /*
+          Stop the scan, unless SQL_CALC_FOUND_ROWS needs the remaining
+          rows to be counted in matching_rows.
+        */
+        if (!plan->calc_found_rows)
+          plan->abort_scan= true;
         return 0;
       }
       if (proj)
@@ -4453,7 +4464,13 @@ bool schema_table_store_record(THD *thd, TABLE *table)
       }
       plan->sent_rows++;
       thd->inc_sent_row_count(1);
-      if (plan->sent_rows >= plan->max_rows)
+      /*
+        This was the last row that LIMIT allows: tell get_all_tables() to
+        stop reading tables. With SQL_CALC_FOUND_ROWS the scan has to go
+        on, to count the rows that are not sent.
+      */
+      if (plan->max_rows != HA_POS_ERROR && plan->sent_rows >= plan->max_rows &&
+          !plan->calc_found_rows)
         plan->abort_scan= true;
       return 0;
     }
@@ -4472,6 +4489,34 @@ bool schema_table_store_record(THD *thd, TABLE *table)
       return 1;
   }
   return 0;
+}
+
+
+/**
+  Store a record to an I_S table, or send it to the client at once if the
+  I_S fast path is active for the table.
+
+  @param thd    thread handler
+  @param table  Information schema table to be updated
+
+  @retval 0  success
+  @retval 1  error
+*/
+
+bool schema_table_store_record(THD *thd, TABLE *table)
+{
+  bool res= schema_table_store_record_low(thd, table);
+  if (unlikely(res))
+  {
+    /*
+      On the fast path the row was not stored but evaluated and sent, so
+      a failure is an error of the statement (see stream_error).
+    */
+    IS_table_read_plan *plan= table->pos_in_table_list->is_table_read_plan;
+    if (plan && plan->fp_state != IS_table_read_plan::FP_INACTIVE)
+      plan->stream_error= true;
+  }
+  return res;
 }
 
 
@@ -5679,7 +5724,13 @@ end:
     i_s_arena.free_items();
   }
 
-  if (!thd->is_fatal_error)
+  /*
+    An error from opening the table is cleared: the caller then tries
+    fill_schema_table_by_open(). An error raised while the row was sent on
+    the I_S fast path is an error of the statement and has to stay.
+  */
+  IS_table_read_plan *plan= table->pos_in_table_list->is_table_read_plan;
+  if (!thd->is_fatal_error && !(plan && plan->stream_error))
     thd->clear_error();
   return res;
 }
@@ -5890,7 +5941,16 @@ int get_all_tables(THD *thd, TABLE_LIST *tables, COND *cond)
         schema_table_store_record(thd, table);
       }
       else /* SCH_TABLES */
-        process_i_s_table_temporary_tables(thd, table, tmp_tbl);
+      {
+        if (process_i_s_table_temporary_tables(thd, table, tmp_tbl))
+          goto err;
+        /* LIMIT of the fast path was reached by temporary tables alone */
+        if (plan->abort_scan)
+        {
+          error= 0;
+          goto err;
+        }
+      }
     }
   }
 
@@ -5994,6 +6054,12 @@ int get_all_tables(THD *thd, TABLE_LIST *tables, COND *cond)
                                               &open_tables_state_backup,
                                               can_deadlock))
                 continue;
+              /*
+                The row was already evaluated on the fast path and that
+                failed. Do not open the table to evaluate it again.
+              */
+              if (plan->stream_error)
+                goto err;
             }
 
             if (thd->killed == ABORT_QUERY)
@@ -6520,13 +6586,13 @@ err:
    @retval        0   - success
    @retval        1   - failure
 */
-void process_i_s_table_temporary_tables(THD *thd, TABLE * table, TABLE *tmp_tbl)
+bool process_i_s_table_temporary_tables(THD *thd, TABLE * table, TABLE *tmp_tbl)
 {
   TABLE_LIST table_list;
   bzero((char*) &table_list, sizeof(TABLE_LIST));
   table_list.table= tmp_tbl;
-  get_schema_tables_record(thd, &table_list, table,
-                           0, &tmp_tbl->s->db, &tmp_tbl->s->table_name);
+  return get_schema_tables_record(thd, &table_list, table,
+                                  0, &tmp_tbl->s->db, &tmp_tbl->s->table_name);
 }
 
 
@@ -9990,17 +10056,10 @@ static bool optimize_for_get_all_tables(THD *thd, TABLE_LIST *tables, COND *cond
   {
     DBUG_PRINT("info", ("simple query qualifies for I_S fast path"));
     plan->is_optimized_query= true;
-    SELECT_LEX *sel= thd->lex->current_select;
-    if (sel && sel->limit_params.select_limit &&
-        sel->limit_params.select_limit->const_item())
-    {
-      longlong lim= sel->limit_params.select_limit->val_int();
-      if (lim < 0)
-        plan->max_rows= HA_POS_ERROR;
-      else
-        plan->max_rows= (ha_rows) lim;
-    }
-    plan->is_single_row= (plan->max_rows == 1);
+    /*
+      LIMIT, OFFSET, SQL_CALC_FOUND_ROWS and HAVING are picked up when the
+      fast path is started, see setup_is_fast_path().
+    */
   }
 
   plan->full_cond= cond;
@@ -10164,6 +10223,48 @@ bool optimize_schema_tables_reads(JOIN *join)
 }
 
 
+/**
+  Start the I_S fast path for one execution of the query.
+
+  Takes from the JOIN what schema_table_store_record() needs to filter,
+  count and send the rows by itself: the SELECT list, HAVING, LIMIT, OFFSET
+  and SQL_CALC_FOUND_ROWS.
+
+  @param join  the JOIN of the I_S query
+  @param plan  the read plan of its INFORMATION_SCHEMA table
+*/
+
+static void setup_is_fast_path(JOIN *join, IS_table_read_plan *plan)
+{
+  /*
+    LIMIT and OFFSET were evaluated by st_select_lex_unit::set_limit(),
+    which also handles @@sql_select_limit and LIMIT ?, ? of a prepared
+    statement. The join code uses the same counters.
+  */
+  const Select_limit_counters &lim= join->unit->lim;
+
+  plan->fp_state= IS_table_read_plan::FP_ACTIVE;
+  plan->projection_fields= join->fields;
+  plan->offset_rows= lim.get_offset_limit();
+  /*
+    get_select_limit() is LIMIT + OFFSET, the number of rows the join
+    would have to produce. max_rows counts only the rows that are sent.
+  */
+  if (lim.is_unlimited())
+    plan->max_rows= HA_POS_ERROR;                // No LIMIT: send all rows
+  else
+    plan->max_rows= lim.get_select_limit() - plan->offset_rows;
+  /* With SQL_CALC_FOUND_ROWS the scan goes on after LIMIT is reached */
+  plan->calc_found_rows= MY_TEST(join->select_options & OPTION_FOUND_ROWS);
+  /*
+    GROUP BY uses the fallback path (see is_simple_is_query()), so HAVING
+    is a filter on single rows here. join->having is the optimized HAVING;
+    a HAVING that is always false never gets here (zero_result_cause).
+  */
+  plan->having_cond= join->having;
+}
+
+
 /*
   Fill temporary schema tables before SELECT
 
@@ -10270,21 +10371,13 @@ bool get_schema_tables_result(JOIN *join,
         table_list->table->null_row= 0;
         /* Reset fast-path state for re-execution */
         if (IS_table_read_plan *p= table_list->is_table_read_plan)
-        {
-          p->fp_state= IS_table_read_plan::FP_INACTIVE;
-          p->sent_rows= 0;
-          p->abort_scan= false;
-        }
+          p->reset_fast_path();
       }
       else
       {
         table_list->table->file->stats.records= 0;
         if (IS_table_read_plan *p= table_list->is_table_read_plan)
-        {
-          p->fp_state= IS_table_read_plan::FP_INACTIVE;
-          p->sent_rows= 0;
-          p->abort_scan= false;
-        }
+          p->reset_fast_path();
       }
 
       Item *cond= tab->select_cond;
@@ -10333,10 +10426,7 @@ bool get_schema_tables_result(JOIN *join,
                              IS_table_read_plan::FP_INACTIVE);
 
       if (use_fast_path)
-      {
-        plan->fp_state= IS_table_read_plan::FP_ACTIVE;
-        plan->projection_fields= join->fields;
-      }
+        setup_is_fast_path(join, plan);
 
       if (table_list->schema_table->fill_table(thd, table_list, cond))
       {
@@ -10383,8 +10473,13 @@ bool get_schema_tables_result(JOIN *join,
           }
           plan->fp_state= IS_table_read_plan::FP_STREAMING;
         }
-        /* FOUND_ROWS() without SQL_CALC_FOUND_ROWS is rows sent. */
-        thd->limit_found_rows= plan->sent_rows;
+        /*
+          FOUND_ROWS() with SQL_CALC_FOUND_ROWS is the number of rows that
+          matched, as if there was no LIMIT. Without it, it is the rows
+          sent plus the rows skipped by OFFSET, as in end_send().
+        */
+        thd->limit_found_rows= plan->calc_found_rows ?
+          plan->matching_rows : plan->rows_skipped + plan->sent_rows;
         DEBUG_SYNC(thd, "i_s_fast_path_before_eof");
         /* Evaluating the WHERE (KILL, timeout) can have set an error */
         if (thd->killed && !thd->is_error())
