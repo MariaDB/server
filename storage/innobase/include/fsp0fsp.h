@@ -451,6 +451,23 @@ fseg_free_page(
 	bool		have_latch = false)
 	MY_ATTRIBUTE((nonnull, warn_unused_result));
 
+/** Free pages of a file segment, or do nothing if any of them cannot be freed.
+
+Unlike in a sequence of fseg_free_page() calls, all page allocation
+metadata is validated before any page is modified or any log is written
+to the mini-transaction. If an error is returned, only some latches may
+have been acquired in the mini-transaction.
+@param seg_header  file segment header
+@param space       tablespace
+@param pages       page numbers
+@param n           number of pages; recv_sys_t::MTR_SIZE_MAX must not be
+                   exceeded by the log that is written for freeing them
+@param mtr         mini-transaction
+@return error code */
+dberr_t fseg_free_pages(const fseg_header_t *seg_header, fil_space_t *space,
+                        const uint32_t *pages, size_t n, mtr_t *mtr)
+  MY_ATTRIBUTE((nonnull, warn_unused_result));
+
 /** Determine whether a page is allocated.
 @param space       tablespace
 @param page        page number

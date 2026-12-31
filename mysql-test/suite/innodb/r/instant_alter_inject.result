@@ -64,3 +64,37 @@ t2	CREATE TABLE `t2` (
   KEY `a` (`a`)
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
 DROP TABLE t2;
+#
+# MDEV-37467 InnoDB Instant ALTER TABLE is not crash safe
+#
+call mtr.add_suppression("InnoDB: File '.*test.t3\\.ibd' is corrupted");
+CREATE TABLE t3(a INT PRIMARY KEY) ENGINE=InnoDB ROW_FORMAT=DYNAMIC
+STATS_PERSISTENT=1 STATS_AUTO_RECALC=0;
+INSERT INTO t3 VALUES (1);
+SET STATEMENT debug_dbug='+d,btr_store_big_rec_extern' FOR
+ALTER TABLE t3 ADD COLUMN b LONGBLOB DEFAULT (REPEAT('b', 12000000)),
+ALGORITHM=INSTANT;
+ERROR HY000: The table 't3' is full
+ANALYZE TABLE t3;
+SELECT clustered_index_size FROM mysql.innodb_table_stats
+WHERE database_name='test' AND table_name='t3';
+clustered_index_size
+1
+SET STATEMENT debug_dbug='+d,btr_store_big_rec_extern,btr_free_metadata_twice' FOR
+ALTER TABLE t3 ADD COLUMN b LONGBLOB DEFAULT (REPEAT('b', LEN)),
+ALGORITHM=INSTANT;
+ERROR HY000: Index for table 't3' is corrupt; try to repair it
+ANALYZE TABLE t3;
+SELECT clustered_index_size FROM mysql.innodb_table_stats
+WHERE database_name='test' AND table_name='t3';
+clustered_index_size
+4
+ALTER TABLE t3 ADD COLUMN b LONGBLOB DEFAULT (REPEAT('b', LEN)),
+ALGORITHM=INSTANT;
+SELECT a, LENGTH(b) / @@innodb_page_size FROM t3;
+a	LENGTH(b) / @@innodb_page_size
+1	2.0000
+CHECK TABLE t3;
+Table	Op	Msg_type	Msg_text
+test.t3	check	status	OK
+DROP TABLE t3;

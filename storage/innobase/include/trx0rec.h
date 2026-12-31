@@ -122,35 +122,95 @@ trx_undo_update_rec_get_update(
 @return	DB_SUCCESS or error code */
 dberr_t trx_undo_report_rename(trx_t* trx, const dict_table_t* table)
 	MY_ATTRIBUTE((nonnull, warn_unused_result));
-/***********************************************************************//**
-Writes information to an undo log about an insert, update, or a delete marking
+/** The change to a clustered index record that is being reported to the
+undo log. Which fields are set depends on the operation: clust_entry for
+an insert, rec and offsets for an update or a delete marking, and update
+and cmpl_info only for an update. */
+struct trx_undo_row_op
+{
+	/** in the case of an insert, the index entry to insert into the
+	clustered index; in updates, may contain a clustered index record
+	tuple that also contains virtual columns of the table; otherwise
+	nullptr */
+	const dtuple_t*	clust_entry;
+	/** in the case of an update, the update vector, otherwise nullptr */
+	const upd_t*	update;
+	/** compiler info on secondary index updates */
+	ulint		cmpl_info;
+	/** in the case of an update or delete marking, the record in the
+	clustered index; nullptr if insert */
+	const rec_t*	rec;
+	/** rec_get_offsets(rec) */
+	const rec_offs*	offsets;
+};
+
+/** An undo log record that was constructed in memory, before any undo log
+page is assigned or allocated for it. The pointers to the next and the
+previous undo log record are not included. */
+class trx_undo_urec
+{
+  /** buffer for the record */
+  byte *buf= nullptr;
+public:
+  /** length of the record, in bytes */
+  size_t len= 0;
+  /** whether the operation affects system-versioned columns */
+  bool versioned= false;
+
+  trx_undo_urec()= default;
+  trx_undo_urec(const trx_undo_urec&)= delete;
+  trx_undo_urec &operator=(const trx_undo_urec&)= delete;
+  ~trx_undo_urec() { free(buf); }
+
+  /** Allocate a buffer that is large enough for any undo log record.
+  @return the buffer
+  @retval nullptr if out of memory */
+  byte *alloc()
+  {
+    ut_ad(!buf);
+    return buf= static_cast<byte*>(malloc(srv_page_size));
+  }
+  /** @return the record, starting with the type */
+  const byte *data() const { return buf; }
+  /** @return whether there is no record to be written */
+  bool empty() const { return !len; }
+};
+
+/** Construct an undo log record about an insert, update, or a delete marking
 of a clustered index record. This information is used in a rollback of the
 transaction and in consistent reads that must look to the history of this
-transaction.
-@return DB_SUCCESS or error code */
-dberr_t
-trx_undo_report_row_operation(
-/*==========================*/
-	que_thr_t*	thr,		/*!< in: query thread */
-	dict_index_t*	index,		/*!< in: clustered index */
-	const dtuple_t*	clust_entry,	/*!< in: in the case of an insert,
-					index entry to insert into the
-					clustered index; in updates,
-					may contain a clustered index
-					record tuple that also contains
-					virtual columns of the table;
-					otherwise, NULL */
-	const upd_t*	update,		/*!< in: in the case of an update,
-					the update vector, otherwise NULL */
-	ulint		cmpl_info,	/*!< in: compiler info on secondary
-					index updates */
-	const rec_t*	rec,		/*!< in: case of an update or delete
-					marking, the record in the clustered
-					index; NULL if insert */
-	const rec_offs*	offsets,	/*!< in: rec_get_offsets(rec) */
-	roll_ptr_t*	roll_ptr)	/*!< out: DB_ROLL_PTR to the
-					undo log record */
-	MY_ATTRIBUTE((nonnull(1,2), warn_unused_result));
+transaction. No undo log is assigned or modified here.
+@param thr    query thread
+@param index  clustered index
+@param op     the row change
+@param urec   the undo log record, to be passed to
+              trx_undo_report_row_operation(); empty if the operation is
+              covered by a TRX_UNDO_EMPTY record that was already written
+@return error code
+@retval DB_UNDO_RECORD_TOO_BIG if the record would not fit on an empty page */
+dberr_t trx_undo_build_row_operation(que_thr_t *thr, dict_index_t *index,
+                                     const trx_undo_row_op &op,
+                                     trx_undo_urec *urec)
+  MY_ATTRIBUTE((nonnull, warn_unused_result));
+
+/** Write an undo log record about an insert, update, or a delete marking
+of a clustered index record.
+@param trx       transaction
+@param table     table that is being modified
+@param urec      undo log record that was constructed by
+                 trx_undo_build_row_operation()
+@param roll_ptr  DB_ROLL_PTR to the undo log record; not assigned for
+                 TRX_UNDO_EMPTY
+@param mtr       mini-transaction that was started by the caller, and that
+                 the caller will commit. If it is holding anything, it is
+                 the mini-transaction that is going to modify the instant
+                 ALTER TABLE metadata record, so that a crash cannot
+                 separate the undo log record from that modification.
+@return error code */
+dberr_t trx_undo_report_row_operation(trx_t *trx, dict_table_t *table,
+                                      const trx_undo_urec &urec,
+                                      roll_ptr_t *roll_ptr, mtr_t &mtr)
+  MY_ATTRIBUTE((nonnull(1,2), warn_unused_result));
 
 /** status bit used for trx_undo_prev_version_build() */
 

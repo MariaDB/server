@@ -1,0 +1,144 @@
+--source include/have_innodb.inc
+--source include/have_innodb_16k.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+
+--echo #
+--echo # MDEV-37467 COMMIT must not deadlock with the creation of an undo log
+--echo #
+
+# The update undo log record of UPDATE t1 SET k=1 comprises the prefixes
+# of the indexed off-page columns b1..b6 (3072*5+625 bytes). It does not
+# fit on the undo log header page, which has about 200 bytes less space
+# than other undo log pages, but it fits on the next page.
+CREATE TABLE t1(pk INT PRIMARY KEY, k INT, KEY(k),
+b1 BLOB, b2 BLOB, b3 BLOB, b4 BLOB, b5 BLOB, b6 BLOB,
+KEY(b1(3072)), KEY(b2(3072)), KEY(b3(3072)), KEY(b4(3072)), KEY(b5(3072)),
+KEY(b6(625)))
+ENGINE=InnoDB ROW_FORMAT=DYNAMIC CHARSET=latin1 STATS_PERSISTENT=0;
+INSERT INTO t1 VALUES(1, 0, REPEAT('1', 10000), REPEAT('2', 10000),
+REPEAT('3', 10000), REPEAT('4', 10000), REPEAT('5', 10000), REPEAT('6', 10000));
+CREATE TABLE t2(a INT PRIMARY KEY) ENGINE=InnoDB STATS_PERSISTENT=0;
+
+# Purging all history frees the cached undo logs, so that
+# trx_undo_assign_low() will create undo logs instead of reusing them.
+SET GLOBAL innodb_max_purge_lag_wait=0;
+SET @save_dbug= @@GLOBAL.debug_dbug;
+SET GLOBAL debug_dbug='+d,assign_same_rseg';
+
+--connect (con_commit,localhost,root)
+BEGIN;
+INSERT INTO t2 VALUES(1);
+
+--connect (con_update,localhost,root)
+# This is the first undo log record of the transaction. The undo log is
+# created in the mini-transaction, which acquires the rollback segment
+# header page and page allocation metadata while holding rseg->latch.
+# Because the record does not fit on the undo log header page,
+# trx_undo_assign_low() allocates another page before releasing
+# rseg->latch.
+SET DEBUG_SYNC='trx_undo_assign_add_page SIGNAL parked WAIT_FOR go';
+--send UPDATE t1 SET k=1
+
+--connection default
+SET DEBUG_SYNC='now WAIT_FOR parked';
+SET GLOBAL debug_dbug= @save_dbug;
+
+--connection con_commit
+--send COMMIT
+
+--connection default
+let $wait_condition= SELECT COUNT(*)=1 FROM information_schema.processlist
+WHERE info='COMMIT';
+--source include/wait_condition.inc
+# Let the COMMIT wait for rseg->latch in
+# trx_t::write_serialisation_history(). If UPDATE were not holding
+# rseg->latch, the COMMIT would acquire it and wait for the rollback
+# segment header page, while the UPDATE would wait for rseg->latch.
+--sleep 0.5
+SET DEBUG_SYNC='now SIGNAL go';
+
+--connection con_commit
+--reap
+--disconnect con_commit
+--connection con_update
+--reap
+--disconnect con_update
+--connection default
+
+SET DEBUG_SYNC='RESET';
+SELECT k FROM t1;
+SELECT * FROM t2;
+
+--echo #
+--echo # MDEV-37467 Purge must not deadlock with adding a page to an undo log
+--echo #
+
+SET GLOBAL innodb_max_purge_lag_wait=0;
+# Keep the following transactions in the history list.
+--connect (stop_purge,localhost,root)
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+
+--connection default
+SET GLOBAL debug_dbug='+d,assign_same_rseg';
+
+--connect (con_update,localhost,root)
+UPDATE t2 SET a=2;
+# This transaction reuses the undo log page of the previous one.
+BEGIN;
+UPDATE t2 SET a=3;
+# The next undo log record does not fit on that page.
+SET DEBUG_SYNC='trx_undo_add_page SIGNAL parked WAIT_FOR go';
+--send UPDATE t1 SET k=2
+
+--connection default
+SET DEBUG_SYNC='now WAIT_FOR parked';
+SET GLOBAL debug_dbug= @save_dbug;
+
+--connect (con_purge,localhost,root)
+--send SET GLOBAL innodb_max_purge_lag_wait=0
+
+--connection default
+# Let purge_sys_t::iterator::free_history_rseg() access the undo log page
+# while holding rseg->latch. If UPDATE were still holding the page, purge
+# would wait for it, while the UPDATE would wait for rseg->latch.
+--sleep 0.5
+SET DEBUG_SYNC='now SIGNAL go';
+
+--connection con_update
+--reap
+COMMIT;
+--disconnect con_update
+--disconnect stop_purge
+--connection con_purge
+--reap
+--disconnect con_purge
+--connection default
+
+SET DEBUG_SYNC='RESET';
+SELECT k FROM t1;
+SELECT * FROM t2;
+DROP TABLE t1, t2;
+
+--echo #
+--echo # MDEV-37467 ALTER IGNORE TABLE must be able to replace an undo log
+--echo # record with one that does not fit on the same page
+--echo #
+
+# The undo log record of inserting a row includes the indexed virtual
+# columns. If n=2700, it does not fit on the undo log header page.
+CREATE TABLE t1(pk INT PRIMARY KEY, k INT, n INT,
+v1 VARCHAR(3072) AS (REPEAT('1', n)), v2 VARCHAR(3072) AS (REPEAT('2', n)),
+v3 VARCHAR(3072) AS (REPEAT('3', n)), v4 VARCHAR(3072) AS (REPEAT('4', n)),
+v5 VARCHAR(3072) AS (REPEAT('5', n)), v6 VARCHAR(3072) AS (REPEAT('6', n)),
+KEY(v1), KEY(v2), KEY(v3), KEY(v4), KEY(v5), KEY(v6))
+ENGINE=InnoDB CHARSET=latin1 STATS_PERSISTENT=0;
+INSERT INTO t1(pk,k,n)
+VALUES(1,1,1),(2,2,2700),(3,2,2700),(4,4,1),(5,5,2700),(6,5,1);
+# Only the undo log record of the latest row is kept. If the record of
+# pk=1 or pk=4 were not discarded when a page is added for the next row,
+# that row would be rolled back together with the duplicate pk=3 or pk=6.
+ALTER IGNORE TABLE t1 ADD UNIQUE INDEX(k), ALGORITHM=COPY;
+SELECT pk, k, n FROM t1 ORDER BY pk;
+CHECK TABLE t1;
+DROP TABLE t1;

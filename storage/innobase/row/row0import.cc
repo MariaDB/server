@@ -4700,7 +4700,7 @@ row_import_for_mysql(
 	{
 		mtr_t mtr;
 		mtr.start();
-		trx_undo_assign(trx, &err, &mtr);
+		trx_undo_assign(trx, &err, &mtr, 0);
 		mtr.commit();
 	}
 

@@ -2669,6 +2669,346 @@ dberr_t fseg_free_page(fseg_header_t *seg_header, fil_space_t *space,
   return err;
 }
 
+/** Changes to page allocation metadata, buffered in private copies of pages.
+
+A mini-transaction cannot be rolled back. If we noticed an inconsistency
+after some pages had already been modified, we would have made the
+corruption worse. Therefore, all changes are first made in private copies
+of the pages, while validating everything that the changes depend on.
+Only if no error was encountered will apply() modify the actual pages. */
+class fsp_buffered_changes
+{
+  /** A private copy of a page */
+  struct page_copy
+  {
+    /** the page, latched by mtr */
+    const buf_block_t *block;
+    /** copy of block->page.frame that includes the buffered changes */
+    byte *frame;
+  };
+
+  /** tablespace, latched by mtr */
+  fil_space_t &space;
+  /** mini-transaction */
+  mtr_t &mtr;
+  /** private copies of all pages that were accessed */
+  std::vector<page_copy> pages;
+  /** tablespace header, in a private copy */
+  byte *header= nullptr;
+  /** segment inode, in a private copy */
+  fseg_inode_t *inode= nullptr;
+  /** number of extents that were added to FSP_FREE */
+  uint32_t n_free= 0;
+
+  /** Look up the private copy of a page, or latch the page and copy it.
+  @param page_no  page number
+  @param err      error code
+  @return private copy of the page
+  @retval nullptr on error */
+  byte *get(uint32_t page_no, dberr_t *err)
+  {
+    for (const page_copy &p : pages)
+      if (p.block->page.id().page_no() == page_no)
+        return p.frame;
+
+    const buf_block_t *block=
+      buf_page_get_gen(page_id_t{space.id, page_no}, space.zip_size(),
+                       RW_SX_LATCH, nullptr, BUF_GET_POSSIBLY_FREED, &mtr,
+                       err);
+    if (!block)
+      return nullptr;
+    byte *frame=
+      static_cast<byte*>(aligned_malloc(srv_page_size, srv_page_size));
+    if (!frame)
+      *err= DB_OUT_OF_MEMORY;
+    else
+    {
+      memcpy_aligned<UNIV_PAGE_SIZE_MIN>(frame, block->page.frame,
+                                         srv_page_size);
+      pages.emplace_back(page_copy{block, frame});
+    }
+    return frame;
+  }
+
+  /** Determine which list an extent belongs to, based on its descriptor.
+  @param descr  extent descriptor
+  @return list base node
+  @retval nullptr if the descriptor is corrupted, or the extent belongs to
+  another segment */
+  flst_base_node_t *get_list(const xdes_t *descr) const
+  {
+    const uint32_t n_used= xdes_get_n_used(descr);
+    const bool full= n_used == FSP_EXTENT_SIZE;
+
+    switch (mach_read_from_4(descr + XDES_STATE)) {
+    case XDES_FREE:
+      return n_used ? nullptr : header + FSP_FREE;
+    case XDES_FREE_FRAG:
+      return !n_used || full ? nullptr : header + FSP_FREE_FRAG;
+    case XDES_FULL_FRAG:
+      return full ? header + FSP_FULL_FRAG : nullptr;
+    case XDES_FSEG:
+      if (!memcmp(descr + XDES_ID, inode + FSEG_ID, 8))
+        return inode +
+          (full ? FSEG_FULL : n_used ? FSEG_NOT_FULL : FSEG_FREE);
+    }
+    return nullptr;
+  }
+
+  /** Access the list node of an extent descriptor.
+  @param addr  file address of the list node
+  @param list  the list that the extent must belong to
+  @param err   error code
+  @return list node
+  @retval nullptr on error */
+  flst_node_t *get_node(fil_addr_t addr, const flst_base_node_t *list,
+                        dberr_t *err)
+  {
+    const ulint size= space.physical_size();
+    const ulint offset= addr.boffset - ulint{XDES_ARR_OFFSET + XDES_FLST_NODE};
+    const ulint i= offset / XDES_SIZE;
+    if (!(offset % XDES_SIZE) && i < size / FSP_EXTENT_SIZE &&
+        !(addr.page % size) &&
+        addr.page + i * FSP_EXTENT_SIZE < space.free_limit)
+    {
+      byte *frame= get(addr.page, err);
+      if (!frame)
+        return nullptr;
+      if (get_list(frame + addr.boffset - XDES_FLST_NODE) == list)
+        return frame + addr.boffset;
+    }
+    *err= DB_CORRUPTION;
+    return nullptr;
+  }
+
+  /** Move an extent to the end of another list.
+  @param node  list node of the extent
+  @param addr  file address of node
+  @param from  list that the extent is in
+  @param to    list that the extent will be appended to
+  @return error code */
+  dberr_t move(flst_node_t *node, fil_addr_t addr,
+               flst_base_node_t *from, flst_base_node_t *to)
+  {
+    static const byte null_addr[FIL_ADDR_SIZE]= {0xff, 0xff, 0xff, 0xff, 0, 0};
+    byte node_addr[FIL_ADDR_SIZE];
+    mach_write_to_4(node_addr + FIL_ADDR_PAGE, addr.page);
+    mach_write_to_2(node_addr + FIL_ADDR_BYTE, addr.boffset);
+
+    /* Find the pointers that must be pointing to the node. */
+    dberr_t err;
+    byte *prev_next= from + FLST_FIRST, *next_prev= from + FLST_LAST;
+    const fil_addr_t prev= flst_get_prev_addr(node);
+    const fil_addr_t next= flst_get_next_addr(node);
+    if (prev.page != FIL_NULL)
+    {
+      flst_node_t *n= get_node(prev, from, &err);
+      if (!n)
+        return err;
+      prev_next= n + FLST_NEXT;
+    }
+    if (next.page != FIL_NULL)
+    {
+      flst_node_t *n= get_node(next, from, &err);
+      if (!n)
+        return err;
+      next_prev= n + FLST_PREV;
+    }
+
+    const uint32_t from_len= flst_get_len(from);
+    if (!from_len ||
+        (from_len == 1) != (prev.page == FIL_NULL && next.page == FIL_NULL) ||
+        memcmp(prev_next, node_addr, FIL_ADDR_SIZE) ||
+        memcmp(next_prev, node_addr, FIL_ADDR_SIZE))
+      return DB_CORRUPTION;
+
+    memcpy(prev_next, node + FLST_NEXT, FIL_ADDR_SIZE);
+    memcpy(next_prev, node + FLST_PREV, FIL_ADDR_SIZE);
+    mach_write_to_4(from + FLST_LEN, from_len - 1);
+
+    /* Find the pointer that will be pointing to the node. */
+    byte *last_next= to + FLST_FIRST;
+    const uint32_t to_len= flst_get_len(to);
+    if (to_len)
+    {
+      flst_node_t *last= get_node(flst_get_last(to), to, &err);
+      if (!last)
+        return err;
+      if (last == node || flst_get_next_addr(last).page != FIL_NULL)
+        return DB_CORRUPTION;
+      last_next= last + FLST_NEXT;
+    }
+
+    memcpy(node + FLST_PREV, to_len ? to + FLST_LAST : null_addr,
+           FIL_ADDR_SIZE);
+    memcpy(node + FLST_NEXT, null_addr, FIL_ADDR_SIZE);
+    memcpy(last_next, node_addr, FIL_ADDR_SIZE);
+    memcpy(to + FLST_LAST, node_addr, FIL_ADDR_SIZE);
+    mach_write_to_4(to + FLST_LEN, to_len + 1);
+    return DB_SUCCESS;
+  }
+
+public:
+  fsp_buffered_changes(fil_space_t &space, mtr_t &mtr)
+    : space(space), mtr(mtr) {}
+  ~fsp_buffered_changes()
+  {
+    for (const page_copy &p : pages)
+      aligned_free(p.frame);
+  }
+  fsp_buffered_changes(const fsp_buffered_changes&)= delete;
+  fsp_buffered_changes &operator=(const fsp_buffered_changes&)= delete;
+
+  /** Access the tablespace header and a segment inode.
+  @param seg_header  file segment header
+  @return error code */
+  dberr_t open(const fseg_header_t *seg_header)
+  {
+    dberr_t err;
+    if (!fsp_get_header(&space, &mtr, &err) || !(header= get(0, &err)))
+      return err;
+    header+= FSP_HEADER_OFFSET;
+    if (mach_read_from_4(header + FSP_SIZE) != space.size_in_header ||
+        mach_read_from_4(header + FSP_FREE_LIMIT) != space.free_limit)
+      return DB_CORRUPTION;
+
+    buf_block_t *iblock;
+    inode= fseg_inode_try_get(seg_header, space.id, space.zip_size(), &mtr,
+                              &iblock, &err);
+    if (!inode)
+      return err;
+    const uint16_t offset= page_offset(inode);
+    ut_ad(!((offset - FSEG_ARR_OFFSET) % FSEG_INODE_SIZE));
+    inode= get(iblock->page.id().page_no(), &err);
+    if (!inode)
+      return err;
+    inode+= offset;
+    return DB_SUCCESS;
+  }
+
+  /** Free a page of the segment.
+  @param page_no  page number
+  @return error code; on failure, this object must not be used any more */
+  dberr_t free_page(uint32_t page_no)
+  {
+    if (page_no >= space.free_limit || page_no >= space.size_in_header)
+      return DB_CORRUPTION;
+
+    const ulint zip_size= space.zip_size();
+    const fil_addr_t addr
+    {
+      xdes_calc_descriptor_page(zip_size, page_no),
+      static_cast<uint16_t>(XDES_ARR_OFFSET + XDES_FLST_NODE + XDES_SIZE *
+                            xdes_calc_descriptor_index(zip_size, page_no))
+    };
+    dberr_t err;
+    byte *const frame= get(addr.page, &err);
+    if (!frame)
+      return err;
+    flst_node_t *const node= frame + addr.boffset;
+    xdes_t *const descr= node - XDES_FLST_NODE;
+    flst_base_node_t *const from= get_list(descr);
+    if (!from || xdes_is_free(descr, page_no % FSP_EXTENT_SIZE))
+      return DB_CORRUPTION;
+
+    /* Number of used pages in the extents that are not full */
+    byte *not_full_n_used= inode + FSEG_NOT_FULL_N_USED;
+    const uint32_t state= mach_read_from_4(descr + XDES_STATE);
+    if (state != XDES_FSEG)
+    {
+      /* This must be one of the fragment pages of the segment. */
+      ulint i= 0;
+      while (page_no != mach_read_from_4(inode + FSEG_FRAG_ARR +
+                                         i * FSEG_FRAG_SLOT_SIZE))
+        if (++i == FSEG_FRAG_ARR_N_SLOTS)
+          return DB_CORRUPTION;
+      mach_write_to_4(inode + FSEG_FRAG_ARR + i * FSEG_FRAG_SLOT_SIZE,
+                      FIL_NULL);
+      not_full_n_used= header + FSP_FRAG_N_USED;
+    }
+
+    const uint32_t n_used= xdes_get_n_used(descr);
+    uint32_t n= mach_read_from_4(not_full_n_used);
+    if (n_used == FSP_EXTENT_SIZE)
+      n+= FSP_EXTENT_SIZE;
+    else if (n < n_used)
+      return DB_CORRUPTION;
+    mach_write_to_4(not_full_n_used, n - 1);
+
+    if (n_used == 1)
+    {
+      /* Return the extent to the tablespace, like fsp_free_extent(). */
+      memset(descr + XDES_BITMAP, 0xff, XDES_SIZE - XDES_BITMAP);
+      mach_write_to_4(descr + XDES_STATE, XDES_FREE);
+      n_free++;
+    }
+    else
+    {
+      const ulint i= XDES_FREE_BIT +
+        XDES_BITS_PER_PAGE * (page_no % FSP_EXTENT_SIZE);
+      byte *b= &descr[XDES_BITMAP + (i >> 3)];
+      *b= static_cast<byte>(*b | 1 << (i & 7));
+      if (state == XDES_FULL_FRAG)
+        mach_write_to_4(descr + XDES_STATE, XDES_FREE_FRAG);
+    }
+
+    flst_base_node_t *const to= get_list(descr);
+    return from == to ? DB_SUCCESS : move(node, addr, from, to);
+  }
+
+  /** Write the buffered changes to the actual pages. This cannot fail. */
+  void apply()
+  {
+    const ulint size= space.physical_size();
+    for (const page_copy &p : pages)
+    {
+      byte *const frame= p.block->page.frame;
+      for (ulint i= 0; i < size; i++)
+      {
+        const ulint start= i;
+        while (i < size && frame[i] != p.frame[i])
+          i++;
+        if (i != start)
+          mtr.memcpy(*p.block, frame + start, p.frame + start, i - start);
+      }
+    }
+    space.free_len+= n_free;
+  }
+};
+
+dberr_t fseg_free_pages(const fseg_header_t *seg_header, fil_space_t *space,
+                        const uint32_t *pages, size_t n, mtr_t *mtr)
+{
+  mtr->x_lock_space(space);
+  ut_d(space->modify_check(*mtr));
+
+  {
+    fsp_buffered_changes changes{*space, *mtr};
+    dberr_t err= changes.open(seg_header);
+    for (size_t i= 0; i < n && err == DB_SUCCESS; i++)
+      err= changes.free_page(pages[i]);
+
+    if (UNIV_UNLIKELY(err != DB_SUCCESS))
+    {
+      if (err == DB_CORRUPTION)
+        space->set_corrupted();
+      return err;
+    }
+
+    changes.apply();
+  }
+
+  /* mtr_t::free() will traverse all latches that mtr is holding, and
+  buf_page_free() will acquire a latch on each page that is in the buffer
+  pool. Avoid quadratic complexity by not invoking them in the same loop. */
+  for (size_t i= 0; i < n; i++)
+    mtr->free(*space, pages[i]);
+  for (size_t i= 0; i < n; i++)
+    buf_page_free(space, pages[i], mtr);
+
+  return DB_SUCCESS;
+}
+
 /** Determine whether a page is allocated.
 @param space       tablespace
 @param page        page number

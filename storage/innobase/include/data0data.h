@@ -667,6 +667,9 @@ struct big_rec_t {
 	const ulint	capacity;	/*!< fields array size */
 	ulint		n_fields;	/*!< number of stored fields */
 	big_rec_field_t*fields;		/*!< stored fields */
+	ulint		n_pages;	/*!< number of elements in pages */
+	uint32_t*	pages;		/*!< page numbers that were allocated
+					by btr_store_big_rec_metadata() */
 
 	/** Constructor.
 	@param[in]	max	the capacity of the array of fields. */
@@ -674,7 +677,9 @@ struct big_rec_t {
 		: heap(0),
 		  capacity(max),
 		  n_fields(0),
-		  fields(0)
+		  fields(0),
+		  n_pages(0),
+		  pages(nullptr)
 	{}
 
 	/** Append one big_rec_field_t object to the end of array of fields */
