@@ -12,6 +12,7 @@
 SET GLOBAL innodb_max_purge_lag_wait=0, innodb_log_archive=OFF;
 # A previous test may have shrunk the log file.
 --disable_query_log
+--let $log_file_size=`SELECT @@innodb_log_file_size`
 SET GLOBAL innodb_log_file_size=16777216;
 --enable_query_log
 SELECT @@GLOBAL.innodb_encrypt_log `OFF`;

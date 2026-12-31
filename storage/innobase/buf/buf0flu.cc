@@ -1887,6 +1887,7 @@ inline lsn_t log_t::write_checkpoint(lsn_t checkpoint, lsn_t end_lsn) noexcept
   ut_ad(!recv_sys.rpo);
   ut_ad(archive || checkpoint >= first_lsn);
   ut_ad(end_lsn >= checkpoint);
+  ut_ad(end_lsn >= first_lsn);
   const lsn_t current_lsn{get_lsn()};
   ut_ad(write_lsn <= current_lsn);
   ut_ad(end_lsn <= current_lsn);
@@ -1905,6 +1906,9 @@ inline lsn_t log_t::write_checkpoint(lsn_t checkpoint, lsn_t end_lsn) noexcept
   lsn_t resizing{resize_lsn.load(std::memory_order_relaxed)};
   byte *c= checkpoint_buf;
   lsn_t archive_header_was_reset{0};
+#ifdef _WIN32
+  const lsn_t old_first_lsn{first_lsn};
+#endif
 
   if (archive)
   {
@@ -1961,7 +1965,8 @@ inline lsn_t log_t::write_checkpoint(lsn_t checkpoint, lsn_t end_lsn) noexcept
 #endif
         {
           ut_ad(resize_target == os_file_get_size(log.m_file));
-          ut_ad(write_lsn <= first_lsn + resize_target);
+          ut_ad(write_lsn >= first_lsn);
+          ut_ad(write_lsn - first_lsn <= resize_target);
 
           memset_aligned<512>(c, 0, write_size);
 
@@ -2128,8 +2133,7 @@ inline lsn_t log_t::write_checkpoint(lsn_t checkpoint, lsn_t end_lsn) noexcept
     ut_ad(resize_log.m_file != log.m_file);
     /* Make the previous archived log file read-only */
 #ifdef _WIN32
-    resize_log.close();
-    SetFileAttributesA(get_archive_path().c_str(),
+    SetFileAttributesA(get_archive_path(old_first_lsn).c_str(),
                        FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_ARCHIVE);
 #else
     struct stat st;
@@ -2140,8 +2144,8 @@ inline lsn_t log_t::write_checkpoint(lsn_t checkpoint, lsn_t end_lsn) noexcept
     if (fchmod(resize_log.m_file, st.st_mode))
       my_error(ER_ERROR_ON_CLOSE, MYF(ME_ERROR_LOG),
                get_archive_path().c_str(), errno);
-    resize_log.close();
 #endif
+    resize_log.close();
   }
   else
     goto checkpoint_completed;
@@ -2258,24 +2262,28 @@ static lsn_t log_checkpoint_low(lsn_t oldest_lsn, lsn_t end_lsn) noexcept
   ut_ad(!recv_no_log_write);
   ut_ad(log_sys.latch_have_wr());
   ut_ad(oldest_lsn <= end_lsn);
+  ut_ad(oldest_lsn >= log_sys.get_first_lsn() || log_sys.archive);
+  ut_ad(oldest_lsn >= log_sys.last_checkpoint_lsn);
   ut_ad(end_lsn == log_sys.get_lsn());
 
-  if (oldest_lsn == log_sys.last_checkpoint_lsn ||
-      (oldest_lsn == end_lsn &&
-       !log_sys.resize_in_progress() &&
-       (!log_sys.archive || !log_sys.circular_recovery_from_0()) &&
-       oldest_lsn == log_sys.last_checkpoint_lsn +
-       log_sys.is_encrypted() * 8 + SIZE_OF_FILE_CHECKPOINT))
-    if (oldest_lsn != log_sys.get_first_lsn())
-    {
-      /* Do nothing, because nothing was logged (other than a
-      FILE_CHECKPOINT record) since the previous checkpoint. */
-      log_sys.latch.wr_unlock();
-      return 0;
-    }
+  if (oldest_lsn == log_sys.get_first_lsn());
+  else if (oldest_lsn == log_sys.last_checkpoint_lsn)
+  {
+  skip_checkpoint:
+    /* Do nothing, because nothing was logged (other than a
+       FILE_CHECKPOINT record) since the previous checkpoint. */
+    log_sys.latch.wr_unlock();
+    return 0;
+  }
+  else if (oldest_lsn == end_lsn &&
+           !log_sys.resize_in_progress() &&
+           oldest_lsn == log_sys.last_checkpoint_lsn +
+           log_sys.is_encrypted() * 8 + SIZE_OF_FILE_CHECKPOINT &&
+           (!log_sys.archive ||
+            (!log_sys.circular_recovery_from_0() &&
+             oldest_lsn < log_sys.get_first_lsn() + log_sys.capacity())))
+    goto skip_checkpoint;
 
-  ut_ad(oldest_lsn > log_sys.last_checkpoint_lsn ||
-        oldest_lsn == log_sys.get_first_lsn());
   /* Repeat the FILE_MODIFY records after the checkpoint, in case some
   log records between the checkpoint and log_sys.lsn need them.
   Finally, write a FILE_CHECKPOINT record. Redo log apply expects to
@@ -2874,7 +2882,7 @@ static void buf_flush_page_cleaner() noexcept
     }
 
     mysql_mutex_lock(&buf_pool.flush_list_mutex);
-    if (!buf_pool.need_LRU_eviction())
+    if (!buf_pool.need_LRU_eviction() && !log_sys.check_for_checkpoint())
     {
       if (UNIV_UNLIKELY(srv_shutdown_state >= SRV_SHUTDOWN_LAST_PHASE))
         break;

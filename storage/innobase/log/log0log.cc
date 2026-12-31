@@ -967,15 +967,22 @@ void log_t::set_archive(my_bool archive, THD *thd) noexcept
       wait_lsn= end_lsn;
       goto retry_after_checkpoint;
     }
-    else if (wait_lsn - checkpoint >= max_checkpoint_age)
+    else
     {
-      /*
-        log_close() allows the checkpoint age to grow up to
-        checkpoint_age_max(). Ensure that we will be below the
-        stricter innodb_log_archive=OFF limit before the switch.
-      */
-      wait_lsn-= max_modified_age_async;
-      goto retry_after_checkpoint;
+      lsn_t smallest_capacity{file_size - START_OFFSET};
+      smallest_capacity-= smallest_capacity / 10;
+      lsn_t margin{smallest_capacity - (48 << srv_page_size_shift)};
+      margin-= margin / 10;
+      if (wait_lsn - checkpoint >= margin)
+      {
+        /*
+          log_close() allows the checkpoint age to grow up to
+          checkpoint_age_max(). Ensure that we will be below the
+          stricter innodb_log_archive=OFF limit before the switch.
+        */
+        wait_lsn-= margin - margin / 8;
+        goto retry_after_checkpoint;
+      }
     }
 
 #ifdef HAVE_PMEM
@@ -1026,6 +1033,7 @@ void log_t::set_archive(my_bool archive, THD *thd) noexcept
       ut_ad(get_sequence_bit(checkpoint));
       ut_ad(get_sequence_bit(get_lsn()));
       header_rewrite(0);
+      DEBUG_SYNC_C("innodb_log_header_rewritten");
       srv_log_file_size= file_size;
       set_capacity();
       IF_WIN(DeleteFile(spare.c_str()), unlink(spare.c_str()));
@@ -1047,23 +1055,7 @@ void log_t::set_archive(my_bool archive, THD *thd) noexcept
     }
 #endif
 
-#ifdef _WIN32
-    /* On Microsoft Windows, there must be no open file handles to a
-    file that is being renamed. */
-    if (const dberr_t err= log.close())
-      log_close_failed(err);
-#endif
-    int fail= my_rename(old_name, new_name, MY_SYNC_DIR);
-#ifdef _WIN32
-    {
-      bool success;
-      log.m_file= os_file_create_func(fail ? old_name : new_name,
-                                      OS_FILE_OPEN, OS_LOG_FILE,
-                                      false, &success);
-      ut_a(log.m_file != OS_FILE_CLOSED);
-    }
-#endif
-    if (fail)
+    if (my_rename(old_name, new_name, MY_SYNC_DIR))
     {
       my_error(ER_ERROR_ON_RENAME, MYF(0), old_name, new_name, my_errno);
       first_lsn= old_first_lsn;
@@ -1081,7 +1073,6 @@ void log_t::set_archive(my_bool archive, THD *thd) noexcept
       ut_ad(wait_lsn == get_lsn());
       /* apply similar logic as log_close() */
       const lsn_t checkpoint_age{wait_lsn - checkpoint};
-      ut_ad(checkpoint_age < max_checkpoint_age);
       if (checkpoint_age < max_modified_age_async)
         wait_lsn= 0;
       else
@@ -1385,18 +1376,25 @@ ATTRIBUTE_COLD void log_t::archive_new_write(const byte *buf, size_t length,
     return;
   }
 
-  if (const size_t first{size_t(file_size - offset)})
-  {
-    log.write(offset, {buf, first});
-    length-= first;
-    buf+= first;
-  }
-
   ut_a(offset + length + START_OFFSET <= file_size + resize_target);
 
-  archive_create(first_lsn + capacity(), true);
-  if (length)
-    log.write(START_OFFSET, {buf, length});
+  const lsn_t cap{capacity()};
+  if ((get_lsn() - first_lsn) >= cap)
+  {
+    DEBUG_SYNC_C("archive_new_write_create");
+    archive_create(first_lsn + cap, true);
+    if (const size_t first{size_t(file_size - offset)})
+    {
+      resize_log.write(offset, {buf, first});
+      length-= first;
+      if (!length)
+        return;
+      buf+= first;
+    }
+    offset= START_OFFSET;
+  }
+
+  log.write(offset, {buf, length});
 }
 
 ATTRIBUTE_COLD void log_t::archive_create(lsn_t lsn, bool ex) noexcept
@@ -1612,15 +1610,15 @@ void log_t::archived_mmap_switch_prepare(bool late, bool ex) noexcept
   ut_ad(is_mmap());
   ut_ad(is_mmap_writeable());
   ut_ad(log.is_opened());
-  ut_ad(!resize_log.is_opened());
   ut_ad(!resize_buf);
-  ut_ad(!checkpoint_buf);
   ut_ad(!resize_in_progress());
   ut_ad(resize_target >= 4U << 20);
   ut_ad(is_latest());
 
   if (UNIV_LIKELY(!ex))
   {
+    if (UNIV_LIKELY_NULL(checkpoint_buf))
+      set_check_for_checkpoint(true);
     latch.rd_unlock();
     if (!late)
     {
@@ -1654,6 +1652,8 @@ void log_t::archived_mmap_switch_prepare(bool late, bool ex) noexcept
   }
   else
   {
+    ut_ad(!resize_log.is_opened());
+    ut_ad(!checkpoint_buf);
   got_ex:
     const uint64_t l= write_lsn_offset.load(std::memory_order_relaxed);
     const lsn_t lsn= base_lsn.load(std::memory_order_relaxed) +
@@ -1675,7 +1675,10 @@ void log_t::archived_mmap_switch_prepare(bool late, bool ex) noexcept
       but write_checkpoint() did not clean up yet. */
       ut_ad(last_checkpoint_lsn < first_lsn);
     else
+    {
+      DEBUG_SYNC_C("archive_new_write_create");
       archive_create(first_lsn + capacity(), true);
+    }
 
     ut_ad(lsn - get_flushed_lsn(std::memory_order_relaxed) < capacity());
     persist(lsn);
@@ -1883,8 +1886,12 @@ lsn_t log_t::write_buf() noexcept
     DBUG_PRINT("ib_log", ("write " LSN_PF " to " LSN_PF " at " LSN_PF,
                           write_lsn, lsn, offset));
 
-    if (resizing != RESIZING && archive && offset + length > file_size)
+    if (resizing != RESIZING && archive && offset + length >= file_size)
     {
+      /*
+        A successful recovery of a write that ends exactly at
+        file_size requires the next archive file to be created.
+      */
       archive_new_write(write_buf, length, offset);
       if (resizing != RETAIN_LATCH)
         latch.wr_unlock();
@@ -2123,7 +2130,6 @@ void log_t::clear_mmap() noexcept
 
       close_file(false);
       log_mmap= false;
-      buf_size= unsigned(std::min(uint64_t{buf_size}, capacity()));
       ut_a(attach(log, file_size, READ_WRITE));
       ut_ad(!is_mmap());
 
@@ -2173,26 +2179,28 @@ ATTRIBUTE_COLD void log_t::checkpoint_margin() noexcept
       break;
     }
 
-    const lsn_t last{last_checkpoint_lsn};
-    const lsn_t max_age{checkpoint_age_max()};
-    lsn_t lsn{first_lsn};
+    lsn_t lsn{get_lsn()};
 
-    if (last < lsn);
-    else if (!archive)
+    if (DBUG_IF("ib_log_checkpoint_avoid_hard"))
+      goto done;
+
+    if (archive)
     {
-      lsn= get_lsn();
-      if (lsn - last <= max_age || DBUG_IF("ib_log_checkpoint_avoid_hard"))
+      const lsn_t next_first_lsn{first_lsn + capacity()};
+      if (lsn < next_first_lsn)
+        goto done;
+      lsn= next_first_lsn;
+    }
+    else
+    {
+      if (lsn - last_checkpoint_lsn <= max_checkpoint_age)
       {
       done:
         set_check_for_checkpoint(false);
         goto func_exit;
       }
-      lsn-= max_age;
+      lsn-= max_checkpoint_age;
     }
-    else if (resize_log.is_opened() && resize_log.m_file != log.m_file)
-      lsn+= capacity();
-    else
-      goto done;
 
     ut_ad(lsn <= get_lsn());
     mysql_mutex_lock(&buf_pool.flush_list_mutex);

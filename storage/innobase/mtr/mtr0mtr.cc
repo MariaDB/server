@@ -987,7 +987,7 @@ log_t::append_prepare<log_t::ARCHIVED_MMAP>(size_t size, bool ex) noexcept
                         (WRITE_TO_BUF - 1)) +
                        (lsn= base_lsn.load(std::memory_order_relaxed)) +
                        size + START_OFFSET >= first_lsn + file_size) &&
-         !resize_buf && !checkpoint_buf)
+         !resize_buf)
   {
     /* The following is inlined here instead of being part of
     archive_mmap_switch_prepare() below, in order to increase the

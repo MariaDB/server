@@ -6,6 +6,7 @@ call mtr.add_suppression("InnoDB: cannot fulfil innodb_log_recovery_target=18446
 call mtr.add_suppression("InnoDB: innodb_log_archive=ON but .*ib_logfile0 exists");
 call mtr.add_suppression("InnoDB: Renaming ib_ffffffffff803000\\.log to ib_logfile0");
 call mtr.add_suppression("InnoDB: ignoring .*ib_ffffffffffc00000\\.log");
+call mtr.add_suppression("InnoDB: .*ib_ffffffffff803000\\.log is not writable");
 call mtr.add_suppression("InnoDB: Plugin initialization aborted");
 call mtr.add_suppression("Plugin 'InnoDB' registration as a STORAGE ENGINE failed");
 # restart: --innodb-read-only --innodb-log-recovery-start=12288
@@ -89,6 +90,16 @@ INNODB_LSN_FLUSHED	18446744073705357295
 INNODB_LSN_LAST_CHECKPOINT	18446744073705357279
 INNODB_LSN_ARCHIVED	18446744073705357279
 End:fa0000ffffffffffbfffdf017c35ff49307e00007e696e636f6d706c6574652e2e
+# restart: --innodb-log-recovery-start=0 --innodb-log-buffer-size=5m
+SELECT variable_name, variable_value FROM information_schema.global_status
+WHERE variable_name LIKE 'INNODB_LSN%';
+variable_name	variable_value
+INNODB_LSN_CURRENT	18446744073705357310
+INNODB_LSN_FLUSHED	18446744073705357310
+INNODB_LSN_LAST_CHECKPOINT	18446744073705357279
+INNODB_LSN_ARCHIVED	18446744073705357279
+FOUND 1 /InnoDB: .*ib_ffffffffff803000\.log is not writable/ in mysqld.1.err
+ib_ffffffffff803000.log
 # restart: --innodb-log-recovery-start=0 --innodb-log-buffer-size=5m
 SELECT variable_name, variable_value FROM information_schema.global_status
 WHERE variable_name LIKE 'INNODB_LSN%';

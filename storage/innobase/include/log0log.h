@@ -397,6 +397,10 @@ public:
       resize_write_low<mmap>(lsn, end, len, seq);
   }
 
+  /** Note that a LOG_ARCHIVE_NAME is actually in circular format
+  (ib_logfile0). */
+  inline void archive_circular_recovery() noexcept;
+
   /** SET GLOBAL innodb_log_archive
   @param archive  the new value of innodb_log_archive
   @param thd      SQL connection */
@@ -615,18 +619,20 @@ public:
 
   /** Prepare for multi-file memory-mapped log recovery. */
   ATTRIBUTE_COLD void archived_mmap_switch_recovery_prepare() noexcept;
-  /** Finish archived_mmap_switch_recovery_prepare(). */
-  ATTRIBUTE_COLD void archived_mmap_switch_recovery_complete() noexcept;
+  /** Finish archived_mmap_switch_recovery_prepare().
+  @param discard  whether to ignore the last log file */
+  ATTRIBUTE_COLD void archived_mmap_switch_recovery_complete(bool discard)
+    noexcept;
   /** Prepare to switch archive log files on recovery.
   @param lsn   first sequence number of the file
   @return whether a spare log file was opened */
   bool archived_switch_recovery_prepare(lsn_t lsn) noexcept;
   /** Try to switch archive log files on recovery.
   @return whether the log file was switched */
-  bool archived_switch_recovery() noexcept;
-  /** Undo archived_switch_recovery()
-  in recv_sys_t::find_checkpoint_archived() */
-  inline void archived_switch_recovery_rewind_checkpoint() noexcept;
+  ATTRIBUTE_COLD bool archived_switch_recovery() noexcept;
+  /** Complete archived_switch_recovery()
+  @param rewind   whether to unconditionally rewind */
+  ATTRIBUTE_COLD void archived_switch_recovery_complete(bool rewind) noexcept;
   /** Rewind the log during recovery.
   @param lsn  log sequence number to rewind to */
   ATTRIBUTE_COLD void recovery_rewind(lsn_t lsn) noexcept;
@@ -711,6 +717,10 @@ public:
     this->end_lsn= end_lsn;
     next_checkpoint_no= number;
   }
+
+  /** @return whether a checkpoint has been found in recovery */
+  bool got_checkpoint() const noexcept
+  { return bool(uint16_t(~next_checkpoint_no)); }
 
   /** Determine the sequence bit at a log sequence number */
   byte get_sequence_bit(lsn_t lsn) const noexcept
