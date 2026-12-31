@@ -1572,6 +1572,7 @@ bool Item_func_spatial_precise_rel::val_bool()
       func.repeat_expression(shape_b);
       break;
     case SP_COVEREDBY_FUNC:
+      g2.mbr.buffer(2e-5);
       if (!g1.mbr.coveredby(&g2.mbr))
         goto exit;
       func.add_operation(Gcalc_function::v_find_f |
