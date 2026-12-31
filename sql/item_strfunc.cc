@@ -1471,11 +1471,11 @@ String *Item_func_sformat::val_str(String *res)
     case INT_RESULT:
     {
       Longlong_hybrid nr= args[carg]->to_longlong_hybrid();
-      Longlong_null snr= nr.val_int_signed();
-      if (snr.is_null())   // unsigned value above LONGLONG_MAX
-        arg_store.push_back((ulonglong) nr.value());
+      /* fmt doesn't allow sign specifiers, like {:+}, for unsigned arguments */
+      if (nr.is_unsigned_outside_of_signed_range())
+        arg_store.push_back(nr.abs());
       else
-        arg_store.push_back(snr.value());
+        arg_store.push_back(nr.value());
       break;
     }
     case DECIMAL_RESULT: // TODO
