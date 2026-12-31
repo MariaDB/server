@@ -6456,6 +6456,9 @@ DROP FUNCTION f1;
 
 set @old_mode= @@sql_mode;
 set @@sql_mode= cast(pow(2,32)-1 as unsigned integer);
+Warnings:
+Warning	1287	'MYSQL323' is deprecated and will be removed in a future release
+Warning	1287	'MYSQL40' is deprecated and will be removed in a future release
 select @@sql_mode into @full_mode;
 create procedure p() as begin end;
 call p();
