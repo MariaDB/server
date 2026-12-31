@@ -1479,3 +1479,17 @@ DROP TABLE t1;
 --echo #
 --echo # End of 10.10 tests
 --echo #
+
+--echo #
+--echo # MDEV-42359 DECODE_ORACLE with two TIMESTAMPs fails in cmp_not_null()
+--echo # A string that is not a valid INET4 converts to NULL, so DECODE_ORACLE()
+--echo # does not find it equal to a INET4 value
+--echo #
+CREATE TABLE t1 (id INT, s VARCHAR(40), i INET4);
+INSERT INTO t1 VALUES (1, 'garbage', '0.0.0.0'), (2, '0.0.0.0', '0.0.0.0'), (3, NULL, NULL), (4, 'garbage', NULL);
+SELECT id, DECODE_ORACLE(s, i, 'same', 'diff') AS d FROM t1 ORDER BY id;
+DROP TABLE t1;
+
+--echo #
+--echo # End of 10.11 tests
+--echo #
