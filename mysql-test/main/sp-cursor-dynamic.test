@@ -1091,3 +1091,62 @@ $$
 DELIMITER ;$$
 CALL p1;
 DROP PROCEDURE p1;
+
+--echo #
+--echo # MDEV-40532 Cursors on prepared statements: OPEN ... USING does not
+--echo # normalize parameter collation
+--echo #
+
+SET @orig_sql_mode= @@sql_mode;
+SET NAMES utf8mb4;
+SET @v1= _latin1 0xE9;
+SET @v2= _koi8r 0xE9;
+PREPARE stmt2 FROM 'SELECT (? = ?) AS cmp_result';
+EXECUTE stmt2 USING @v1, @v2;
+
+DELIMITER $$;
+CREATE PROCEDURE p3()
+BEGIN
+  DECLARE v_cmp INT;
+  DECLARE c CURSOR FOR stmt2;
+  OPEN c USING @v1, @v2;
+  FETCH c INTO v_cmp;
+  CLOSE c;
+  SELECT v_cmp;
+END;
+$$
+DELIMITER ;$$
+CALL p3;
+DROP PROCEDURE p3;
+DEALLOCATE PREPARE stmt2;
+
+PREPARE s1 FROM 'SELECT ?';
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE v VARCHAR(10);
+  DECLARE c CURSOR FOR s1;
+  OPEN c USING 'lit';
+  FETCH c INTO v;
+  CLOSE c;
+  SELECT 'cursor on PS' AS form, v, LENGTH(v);
+END;
+$$
+DELIMITER ;$$
+
+SET sql_mode= ORACLE;
+DELIMITER $$;
+DECLARE
+  c SYS_REFCURSOR;
+  v VARCHAR(10);
+BEGIN
+  OPEN c FOR 'SELECT ?' USING 'lit';
+  FETCH c INTO v;
+  CLOSE c;
+  SELECT 'OPEN FOR string' AS form, v, LENGTH(v);
+END;
+$$
+DELIMITER ;$$
+SET sql_mode= @orig_sql_mode;
+EXECUTE s1 USING 'lit';
+DEALLOCATE PREPARE s1;
+SET NAMES default;
