@@ -2,13 +2,13 @@
 # Dropping tables must make room for new ones after
 # performance_schema_max_table_instances was reached
 #
-flush status;
+flush global status;
 # The limit was reached
 select variable_value > 0 from information_schema.global_status
 where variable_name = 'PERFORMANCE_SCHEMA_TABLE_INSTANCES_LOST';
 variable_value > 0
 1
-flush status;
+flush global status;
 create table t_new (a int);
 insert into t_new values (1);
 # The new table is instrumented
@@ -22,5 +22,5 @@ where variable_name = 'PERFORMANCE_SCHEMA_TABLE_INSTANCES_LOST';
 variable_value
 0
 drop table t_new;
-flush status;
+flush global status;
 # End of 10.11 tests

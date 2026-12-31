@@ -6,7 +6,7 @@
 --echo # performance_schema_max_table_instances was reached
 --echo #
 
-flush status;
+flush global status;
 
 --disable_query_log
 let $i= 200;
@@ -30,7 +30,7 @@ while ($i)
 }
 --enable_query_log
 
-flush status;
+flush global status;
 
 create table t_new (a int);
 insert into t_new values (1);
@@ -43,6 +43,6 @@ select variable_value from information_schema.global_status
   where variable_name = 'PERFORMANCE_SCHEMA_TABLE_INSTANCES_LOST';
 
 drop table t_new;
-flush status;
+flush global status;
 
 --echo # End of 10.11 tests
