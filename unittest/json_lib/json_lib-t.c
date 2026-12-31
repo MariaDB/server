@@ -142,17 +142,15 @@ static const uchar *fp0= (const uchar *) "$[*].k1";
 static void
 test_search(MEM_ROOT_DYNAMIC_ARRAY* array_counters, json_engine_t *je, json_path_t *p)
 {
-  MEM_ROOT_DYNAMIC_ARRAY *cur_step;
   int n_matches, scal_values;
-  json_path_step_t *tmp_ptr= NULL;
+  const json_path_step_t *tmp_ptr;
 
   if (json_scan_start(je, ci, s_e(fj0)) ||
       json_path_setup(p, ci, s_e(fp0)))
     goto end;
 
-  cur_step= &p->steps;
   n_matches= scal_values= 0;
-  tmp_ptr= (json_path_step_t*)(cur_step->buffer);
+  tmp_ptr= (const json_path_step_t*) p->steps.buffer;
   while (json_find_path(je, p, &tmp_ptr, array_counters) == 0)
   {
     n_matches++;

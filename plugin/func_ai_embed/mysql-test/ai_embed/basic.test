@@ -1,0 +1,86 @@
+source mock_servers.inc;
+
+# The default server is a session variable, initially NULL.
+select @@session.ai_embed_default_server;
+select variable_scope, read_only, command_line_argument
+  from information_schema.system_variables
+  where variable_name='AI_EMBED_DEFAULT_SERVER';
+
+# Available APIs are global, read-only and have no command-line option.
+select @@ai_embed_apis;
+select variable_scope, read_only, command_line_argument
+  from information_schema.system_variables where variable_name='AI_EMBED_APIS';
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+set global ai_embed_apis='[]';
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+set session ai_embed_apis='[]';
+
+# Gemini uses the OpenAI-compatible protocol.
+evalp CREATE SERVER gemini FOREIGN DATA WRAPPER 'gemini-openai' OPTIONS
+  (model 'text-embedding-ada-002', api_key 'Az09-._~+/==',
+   url 'http://127.0.0.1:$AI_EMBED_MOCK_PORT/openai');
+select hex(ai_embed('a', 'gemini'));
+DROP SERVER gemini;
+
+# Check that special characters in the source text and model name are escaped.
+evalp CREATE SERVER `escaped` FOREIGN DATA WRAPPER openai OPTIONS
+  (model 'model", "input": "abc',
+   url 'http://127.0.0.1:$AI_EMBED_MOCK_PORT/openai');
+select hex(ai_embed(_utf8mb4 0xc3a9225c0a0900f09f9880, 'escaped'));
+DROP SERVER `escaped`;
+
+# Convert source and server names from other character sets.
+let $server_name= `SELECT 0xe9`;
+evalp CREATE SERVER '$server_name' FOREIGN DATA WRAPPER openai OPTIONS
+  (model '$server_name',
+   url 'http://127.0.0.1:$AI_EMBED_MOCK_PORT/openai');
+select hex(ai_embed(_latin1 0xe9, _latin1 0xe9));
+select hex(ai_embed(_utf16 0x00e90022005c000a00090000d83dde00,
+                    _utf16 0x00e9)) as embedding;
+evalp DROP SERVER '$server_name';
+
+# Empty model, zero source limit and NULL source.
+evalp CREATE SERVER empty FOREIGN DATA WRAPPER openai OPTIONS
+  (model '', max_source_size '0',
+   url 'http://127.0.0.1:$AI_EMBED_MOCK_PORT/openai');
+select hex(ai_embed('', 'empty'));
+select ai_embed(NULL, 'empty') is null as is_null;
+DROP SERVER empty;
+
+# Evaluate each argument once.
+set @source_evaluations=0, @server_evaluations=0;
+--disable_ps2_protocol ONCE
+select hex(ai_embed(if((@source_evaluations:=@source_evaluations+1)=1, 'a', 'abc'),
+                    if((@server_evaluations:=@server_evaluations+1)=1, 'mock/ada', 'missing')));
+select @source_evaluations, @server_evaluations;
+
+select hex(ai_embed('abc', 'mock/ada'));
+
+# Greek source charset.
+select hex(ai_embed(convert(_utf8mb4 'Με τον όρο βάση δεδομένων εννοείται μια συλλογή από συστηματικά μορφοποιημένα δεδομένα στα οποία είναι δυνατή η ανάκτηση δεδομένων μέσω αναζήτησης κατ απαίτηση.' using greek), 'mock/ada')) as embedding;
+
+# Exercise shallow_copy() through condition pushdown.
+create table t1 (doc text);
+insert t1 values ('abc'), ('abc');
+set statement optimizer_switch='derived_merge=off,condition_pushdown_for_derived=on'
+for select count(*) as rows_found from (select doc from t1) as d
+where ai_embed(d.doc, 'mock/ada') is not null;
+drop table t1;
+
+# An unmatched LEFT JOIN row uses the default server.
+set session ai_embed_default_server='mock/ada';
+create table t1 (id int primary key, server_name varchar(20));
+insert t1 values (1, 'mock/ada'), (3, NULL);
+create table t2 (id int primary key);
+insert t2 values (1), (5);
+select t2.id from t2 left join t1 on t1.id=t2.id
+  where ai_embed('a', t1.server_name) is not null order by t2.id;
+
+# Range analysis must also allow NULL server names.
+set statement optimizer_switch='not_null_range_scan=on' for
+  select id from t1 where server_name is null
+    and ai_embed('a', server_name) is not null;
+drop table t1, t2;
+set session ai_embed_default_server=default;
+
+source drop_servers.inc;

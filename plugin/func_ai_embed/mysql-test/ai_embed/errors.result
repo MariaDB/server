@@ -1,0 +1,96 @@
+CREATE SERVER `mock/error` FOREIGN DATA WRAPPER openai OPTIONS
+(model 'wrong-model-name',
+url 'http://127.0.0.1:$AI_EMBED_MOCK_PORT/openai');
+CREATE SERVER `mock/error-response` FOREIGN DATA WRAPPER openai OPTIONS
+(model 'error-response',
+url 'http://127.0.0.1:$AI_EMBED_MOCK_PORT/openai');
+# service_request
+select ai_embed(_swe7 X'E1E2E3', 'mock/ada');
+ERROR HY000: AI_EMBED: Failed to convert source data from swe7 to UTF-8
+select ai_embed('abc', _swe7 X'E1E2E3');
+ERROR HY000: AI_EMBED: Failed to convert server name from swe7 to UTF-8
+# find_json_value
+select ai_embed('malformed_json', 'mock/ada');
+ERROR HY000: AI_EMBED: Embedding service response contains malformed JSON
+select ai_embed('missing_embedding', 'mock/ada');
+ERROR HY000: AI_EMBED: Embedding service response does not contain a value at the expected JSON path
+select ai_embed('malformed_embedding_value', 'mock/ada');
+ERROR HY000: AI_EMBED: Embedding service response contains a malformed value at the expected JSON path
+# float_embedding_to_vector
+select ai_embed('embedding_not_array', 'mock/ada');
+ERROR HY000: AI_EMBED: Embedding service returned an embedding that is not an array
+select ai_embed('malformed_embedding_array', 'mock/ada');
+ERROR HY000: AI_EMBED: Embedding service returned a malformed embedding array
+select ai_embed('malformed_embedding_element', 'mock/ada');
+ERROR HY000: AI_EMBED: Embedding service returned a malformed embedding element
+select ai_embed('non_numeric_embedding_element', 'mock/ada');
+ERROR HY000: AI_EMBED: Embedding service returned a non-numeric embedding element
+select ai_embed('double_overflow', 'mock/ada');
+ERROR HY000: AI_EMBED: Embedding service returned an invalid numeric embedding element
+select ai_embed('partially_parsed_embedding_element', 'mock/ada');
+ERROR HY000: AI_EMBED: Embedding service returned an invalid numeric embedding element
+select ai_embed('float_below_lowest', 'mock/ada');
+ERROR HY000: AI_EMBED: Embedding service returned an invalid numeric embedding element
+select ai_embed('invalid_numeric_embedding_element', 'mock/ada');
+ERROR HY000: AI_EMBED: Embedding service returned an invalid numeric embedding element
+# val_str
+select ai_embed('empty_embedding', 'mock/ada');
+ERROR HY000: AI_EMBED: Embedding service returned an empty embedding vector
+select ai_embed('invalid_embedding_vector', 'mock/ada');
+ERROR HY000: AI_EMBED: Embedding service returned an invalid embedding vector
+select ai_embed();
+ERROR 42000: Incorrect parameter count in the call to native function 'ai_embed'
+select ai_embed(1, 2, 3);
+ERROR 42000: Incorrect parameter count in the call to native function 'ai_embed'
+# HTTP service errors
+select ai_embed('http_error_without_message', 'mock/ada');
+ERROR HY000: AI_EMBED: Embedding service returned an error (HTTP status 400)
+select ai_embed('abc', 'mock/error');
+ERROR HY000: AI_EMBED: Embedding service returned an error (HTTP status 404) - The model `wrong-model-name` does not exist or you do not have access to it.
+create table t1 (doc text, server_name varchar(100));
+insert t1 values('abc', 'mock/error');
+select ai_embed(doc, server_name) from t1;
+ERROR HY000: AI_EMBED: Embedding service returned an error (HTTP status 404) - The model `wrong-model-name` does not exist or you do not have access to it.
+drop table t1;
+ALTER SERVER `mock/error` OPTIONS (max_response_size '30');
+select ai_embed('a', 'mock/error');
+ERROR HY000: AI_EMBED: Embedding service response reached the size limit of 30 bytes
+# HTTP error messages
+set @saved_service_character_set_results=@@character_set_results;
+set character_set_results=utf8mb4;
+select ai_embed('error_message_escapes', 'mock/error-response');
+ERROR HY000: AI_EMBED: Embedding service returned an error (HTTP status 400) - line 1<LF>line 2<CR><LF><TAB>\0000\0001 "quoted" \tail é ? suffix
+select ai_embed('error_message_unicode', 'mock/error-response');
+ERROR HY000: AI_EMBED: Embedding service returned an error (HTTP status 400) - é Ω ? suffix
+select ai_embed('error_message_trailing_newline', 'mock/error-response');
+ERROR HY000: AI_EMBED: Embedding service returned an error (HTTP status 400) - failed
+select ai_embed('error_message_empty', 'mock/error-response');
+ERROR HY000: AI_EMBED: Embedding service returned an error (HTTP status 400) - <empty message>
+select ai_embed('error_message_long', 'mock/error-response');
+ERROR HY000: AI_EMBED: Embedding service returned an error (HTTP status 400) - <truncated message>
+get diagnostics condition 1 @message= MESSAGE_TEXT;
+select octet_length(@message) as message_length,
+locate('AI_EMBED: Embedding service returned an error (HTTP status 400) - begin ', @message)=1 as has_prefix,
+locate(' tail', @message)=0 as tail_truncated;
+message_length	has_prefix	tail_truncated
+511	1	1
+select ai_embed('error_message_not_string', 'mock/error-response');
+ERROR HY000: AI_EMBED: Embedding service returned an error (HTTP status 400)
+select ai_embed('error_message_control', 'mock/error-response');
+ERROR HY000: AI_EMBED: Embedding service returned an error (HTTP status 400)
+select ai_embed('error_message_invalid_utf8', 'mock/error-response');
+ERROR HY000: AI_EMBED: Embedding service returned an error (HTTP status 400)
+select ai_embed('error_message_html', 'mock/error-response');
+ERROR HY000: AI_EMBED: Embedding service returned an error (HTTP status 400)
+set character_set_results=@saved_service_character_set_results;
+# http_request
+ALTER SERVER `mock/error` OPTIONS
+(model 'text-embedding-ada-002', max_response_size '2147483647',
+url 'http://127.0.0.1:65536/');
+select ai_embed('abc', 'mock/error');
+ERROR HY000: AI_EMBED: HTTP request to embedding service failed (curl error 3) - <libcurl diagnostic>
+ALTER SERVER `mock/error` OPTIONS (url 'file:///ai_embed');
+select ai_embed('a', 'mock/error');
+ERROR HY000: AI_EMBED: HTTP request to embedding service failed (curl error 1) - <libcurl diagnostic>
+DROP SERVER `mock/error`;
+DROP SERVER `mock/error-response`;

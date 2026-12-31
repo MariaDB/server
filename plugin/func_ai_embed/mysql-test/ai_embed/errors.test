@@ -1,0 +1,158 @@
+source mock_servers.inc;
+
+evalp CREATE SERVER `mock/error` FOREIGN DATA WRAPPER openai OPTIONS
+  (model 'wrong-model-name',
+   url 'http://127.0.0.1:$AI_EMBED_MOCK_PORT/openai');
+evalp CREATE SERVER `mock/error-response` FOREIGN DATA WRAPPER openai OPTIONS
+  (model 'error-response',
+   url 'http://127.0.0.1:$AI_EMBED_MOCK_PORT/openai');
+
+# Cover plugin diagnostics.
+
+--echo # service_request
+--error ER_UNKNOWN_ERROR
+select ai_embed(_swe7 X'E1E2E3', 'mock/ada');
+
+--error ER_UNKNOWN_ERROR
+select ai_embed('abc', _swe7 X'E1E2E3');
+
+
+--echo # find_json_value
+--error ER_UNKNOWN_ERROR
+select ai_embed('malformed_json', 'mock/ada');
+
+--error ER_UNKNOWN_ERROR
+select ai_embed('missing_embedding', 'mock/ada');
+
+--error ER_UNKNOWN_ERROR
+select ai_embed('malformed_embedding_value', 'mock/ada');
+
+
+--echo # float_embedding_to_vector
+--error ER_UNKNOWN_ERROR
+select ai_embed('embedding_not_array', 'mock/ada');
+
+--error ER_UNKNOWN_ERROR
+select ai_embed('malformed_embedding_array', 'mock/ada');
+
+--error ER_UNKNOWN_ERROR
+select ai_embed('malformed_embedding_element', 'mock/ada');
+
+--error ER_UNKNOWN_ERROR
+select ai_embed('non_numeric_embedding_element', 'mock/ada');
+
+# strntod reports overflow.
+--error ER_UNKNOWN_ERROR
+select ai_embed('double_overflow', 'mock/ada');
+
+# json_lib accepts 1e++2 as a number, but strntod stops at the exponent.
+--error ER_UNKNOWN_ERROR
+select ai_embed('partially_parsed_embedding_element', 'mock/ada');
+
+# Finite double below float::lowest().
+--error ER_UNKNOWN_ERROR
+select ai_embed('float_below_lowest', 'mock/ada');
+
+# Finite double above float::max().
+--error ER_UNKNOWN_ERROR
+select ai_embed('invalid_numeric_embedding_element', 'mock/ada');
+
+
+--echo # val_str
+--error ER_UNKNOWN_ERROR
+select ai_embed('empty_embedding', 'mock/ada');
+
+# Finite float32 component, but its squared norm overflows.
+--error ER_UNKNOWN_ERROR
+select ai_embed('invalid_embedding_vector', 'mock/ada');
+
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+select ai_embed();
+
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+select ai_embed(1, 2, 3);
+
+
+--echo # HTTP service errors
+--error ER_UNKNOWN_ERROR
+select ai_embed('http_error_without_message', 'mock/ada');
+
+--error ER_UNKNOWN_ERROR
+select ai_embed('abc', 'mock/error');
+
+# Test for non const server name
+create table t1 (doc text, server_name varchar(100));
+insert t1 values('abc', 'mock/error');
+--error ER_UNKNOWN_ERROR
+select ai_embed(doc, server_name) from t1;
+drop table t1;
+
+# Preserve the response limit diagnostic even for an HTTP error.
+ALTER SERVER `mock/error` OPTIONS (max_response_size '30');
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', 'mock/error');
+
+
+--echo # HTTP error messages
+set @saved_service_character_set_results=@@character_set_results;
+set character_set_results=utf8mb4;
+
+# Decode JSON escapes and preserve the text after NUL.
+--replace_regex /\r/<CR>/ /\n/<LF>/ /\t/<TAB>/
+--error ER_UNKNOWN_ERROR
+select ai_embed('error_message_escapes', 'mock/error-response');
+
+--error ER_UNKNOWN_ERROR
+select ai_embed('error_message_unicode', 'mock/error-response');
+
+# Strip trailing line endings before reporting the error.
+--error ER_UNKNOWN_ERROR
+select ai_embed('error_message_trailing_newline', 'mock/error-response');
+
+--replace_regex /\(HTTP status 400\) - $/(HTTP status 400) - <empty message>/
+--error ER_UNKNOWN_ERROR
+select ai_embed('error_message_empty', 'mock/error-response');
+
+# Long messages are truncated by the SQL diagnostic buffer.
+--replace_regex /\(HTTP status 400\) - begin x+/(HTTP status 400) - <truncated message>/
+--error ER_UNKNOWN_ERROR
+select ai_embed('error_message_long', 'mock/error-response');
+get diagnostics condition 1 @message= MESSAGE_TEXT;
+select octet_length(@message) as message_length,
+       locate('AI_EMBED: Embedding service returned an error (HTTP status 400) - begin ', @message)=1 as has_prefix,
+       locate(' tail', @message)=0 as tail_truncated;
+
+# Unusable messages fall back to the HTTP status.
+--error ER_UNKNOWN_ERROR
+select ai_embed('error_message_not_string', 'mock/error-response');
+
+--error ER_UNKNOWN_ERROR
+select ai_embed('error_message_control', 'mock/error-response');
+
+--error ER_UNKNOWN_ERROR
+select ai_embed('error_message_invalid_utf8', 'mock/error-response');
+
+--error ER_UNKNOWN_ERROR
+select ai_embed('error_message_html', 'mock/error-response');
+
+set character_set_results=@saved_service_character_set_results;
+
+
+--echo # http_request
+# An out-of-range port fails during URL parsing.
+ALTER SERVER `mock/error` OPTIONS
+  (model 'text-embedding-ada-002', max_response_size '2147483647',
+   url 'http://127.0.0.1:65536/');
+--replace_regex /\(curl error 3\) - .*/(curl error 3) - <libcurl diagnostic>/
+--error ER_UNKNOWN_ERROR
+select ai_embed('abc', 'mock/error');
+
+# Reject non-HTTP protocols before accessing the URL.
+ALTER SERVER `mock/error` OPTIONS (url 'file:///ai_embed');
+--replace_regex /\(curl error 1\) - .*/(curl error 1) - <libcurl diagnostic>/
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', 'mock/error');
+
+DROP SERVER `mock/error`;
+DROP SERVER `mock/error-response`;
+source drop_servers.inc;

@@ -1,0 +1,236 @@
+source mock_servers.inc;
+
+# STORED columns are recomputed only when their dependencies are updated.
+# Test one embedding at a time so missing and extra calls cannot cancel out.
+# Check calls before and after SELECT to detect recomputation on reads.
+
+--echo # Parent and child functions.
+create table t1 (idx int, a text, b text, profile text,
+                 embedding vector(2) as (coalesce(ai_embed(concat(a,b), profile), NULL)) stored,
+                 v int as (idx+1), s text as (concat(a,idx)) stored);
+
+--echo # AI_EMBED without parent or child functions.
+create table t2 (idx int, a text, b text, profile text,
+                 embedding vector(2) as (ai_embed(a, profile)) stored,
+                 v int as (idx+1), s text as (concat(a,idx)) stored);
+
+--echo # A child function without a parent function.
+create table t3 (idx int, a text, b text, profile text,
+                 embedding vector(2) as (ai_embed(concat(a,b), profile)) stored,
+                 v int as (idx+1), s text as (concat(a,idx)) stored);
+
+--echo # A parent function without a child function.
+create table t4 (idx int, a text, b text, profile text,
+                 embedding vector(2) as (coalesce(ai_embed(a, profile), NULL)) stored,
+                 v int as (idx+1), s text as (concat(a,idx)) stored);
+
+--echo # A VIRTUAL column dependency.
+create table t5 (idx int, a text, b text, profile text,
+                 doc text as (concat(a,b)),
+                 embedding vector(2) as (ai_embed(doc, profile)) stored,
+                 v int as (idx+1), s text as (concat(a,idx)) stored);
+
+--echo # A STORED column dependency.
+create table t6 (idx int, a text, b text, profile text,
+                 doc text as (concat(a,b)) stored,
+                 embedding vector(2) as (ai_embed(doc, profile)) stored,
+                 v int as (idx+1), s text as (concat(a,idx)) stored);
+
+--echo # A chain of VIRTUAL column dependencies.
+create table t7 (idx int, a text, b text, profile text,
+                 c text as (concat(a,"")), d text as (concat(b,"")),
+                 doc text as (concat(c,d)),
+                 embedding vector(2) as (ai_embed(doc, profile)) stored,
+                 v int as (idx+1), s text as (concat(a,idx)) stored);
+
+--echo # A chain of STORED and VIRTUAL column dependencies.
+create table t8 (idx int, a text, b text, profile text,
+                 c text as (concat(a,"")) stored, d text as (concat(b,"")),
+                 doc text as (concat(c,d)),
+                 embedding vector(2) as (ai_embed(doc, profile)) stored,
+                 v int as (idx+1), s text as (concat(a,idx)) stored);
+
+let $i= 1;
+while ($i <= 8)
+{
+  let $extra_columns=;
+  if ($i > 4)
+  {
+    let $extra_columns=, doc;
+  }
+  if ($i > 6)
+  {
+    let $extra_columns=, c, d, doc;
+  }
+
+  set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+  eval insert into t$i (idx, a, b, profile) values (1, "a", "bc", "mock/ada");
+  select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+  eval select idx, a, b, profile, hex(embedding), v, s$extra_columns from t$i;
+  select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+  # Updating dependencies to the same values still recomputes the embedding.
+  eval update t$i set a = "a", b = "bc";
+  select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+  eval select idx, a, b, profile, hex(embedding), v, s$extra_columns from t$i;
+  select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+  # Changing both source columns while keeping CONCAT unchanged.
+  eval update t$i set a = "abc", b = "";
+  select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+  eval select idx, a, b, profile, hex(embedding), v, s$extra_columns from t$i;
+  select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+  # Updating the first source column recomputes the embedding.
+  eval update t$i set a = "ab";
+  select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+  eval select idx, a, b, profile, hex(embedding), v, s$extra_columns from t$i;
+  select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+  # Updating only the second source column follows its dependencies.
+  eval update t$i set b = "bc";
+  select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+  eval select idx, a, b, profile, hex(embedding), v, s$extra_columns from t$i;
+  select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+  # Updating a while b is unchanged and nonempty.
+  eval update t$i set a = "a";
+  select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+  eval select idx, a, b, profile, hex(embedding), v, s$extra_columns from t$i;
+  select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+  # Changing the profile recomputes the embedding.
+  eval update t$i set profile="mock/small";
+  select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+  eval select idx, a, b, profile, hex(embedding), v, s$extra_columns from t$i;
+  select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+  # Updating other VIRTUAL and STORED columns preserves the embedding.
+  eval update t$i set idx = 2;
+  select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+  eval select idx, a, b, profile, hex(embedding), v, s$extra_columns from t$i;
+  select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+  eval drop table t$i;
+  inc $i;
+}
+
+--echo # Generated columns use the current server configuration.
+create table t1 (id int primary key, doc varchar(10),
+                 embedding vector(2) as (ai_embed(doc, 'mock/ada')) stored);
+insert t1 (id, doc) values (1, 'a');
+
+# Changes to the server are visible without flushing the cached TABLE.
+alter server `mock/ada` options (max_source_size '0');
+--error ER_UNKNOWN_ERROR
+insert t1 (id, doc) values (2, 'a');
+alter server `mock/ada` options (max_source_size '1');
+insert t1 (id, doc) values (2, 'a');
+alter server `mock/ada` options (model 'text-embedding-3-small');
+insert t1 (id, doc) values (3, 'a');
+
+# A cached TABLE must not retain a dropped server's configuration.
+drop server `mock/ada`;
+--error ER_UNKNOWN_ERROR
+insert t1 (id, doc) values (4, 'a');
+source mock_servers.inc;
+insert t1 (id, doc) values (4, 'a');
+select id, hex(embedding) from t1 order by id;
+drop table t1;
+
+source mock_servers.inc;
+
+--echo # ALTER TABLE with a direct STORED embedding.
+create table t1 (doc text,
+                 embedding vector(2) as (ai_embed(doc, "mock/ada")) stored)
+  engine=MyISAM;
+
+set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+insert into t1 (doc) values ("abc");
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+# Adding an unrelated column preserves the embedding.
+alter table t1 add x int;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select doc, x, hex(embedding) from t1;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+drop table t1;
+
+--echo # ALTER TABLE with a VIRTUAL column dependency.
+create table t1 (c text, d text,
+                 b text as (concat(c,d)),
+                 embedding vector(2) as (ai_embed(b, "mock/ada")) stored)
+  engine=MyISAM;
+
+set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+insert into t1 (c,d) values ("ab", "bc");
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+# Adding an unrelated column preserves the embedding.
+alter table t1 add x int;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select c, d, b, hex(embedding) from t1;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+# Changing a source column's type recomputes the embedding.
+alter table t1 modify c varchar(50);
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select c, d, b, hex(embedding) from t1;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+# Changing the embedding's dimensions recomputes it and rejects a mismatch.
+--replace_regex /Incorrect vector value: '.*' for column/Incorrect vector value: '<vector>' for column/
+--error ER_TRUNCATED_WRONG_VALUE
+alter table t1 modify embedding vector(5) as (ai_embed(b, "mock/ada")) stored;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select c, d, b, hex(embedding) from t1;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+# Changing a VIRTUAL dependency's type recomputes the embedding.
+alter table t1 modify b varchar(50) as (concat(c,d));
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select c, d, b, hex(embedding) from t1;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+# Changing the embedding expression recomputes it.
+alter table t1 modify embedding vector(2) as (ai_embed(b, "mock/small")) stored;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select c, d, b, hex(embedding) from t1;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+drop table t1;
+
+--echo # AI_EMBED supports indexed STORED, but not indexed VIRTUAL.
+--error ER_GENERATED_COLUMN_FUNCTION_IS_NOT_ALLOWED
+create table t1 (doc text,
+                 e vector(2) as (coalesce(ai_embed(doc, 'mock/ada'), NULL)) virtual,
+                 key(e));
+# RAND() triggers the early index check. The error should name AI_EMBED().
+--error ER_GENERATED_COLUMN_FUNCTION_IS_NOT_ALLOWED
+create table t1 (doc text,
+                 e vector(2) as (if(rand() < 0.5, ai_embed(doc, 'mock/ada'), NULL)) virtual,
+                 key(e));
+create table t1 (doc text,
+                 e vector(2) as (ai_embed(doc, 'mock/ada')) virtual);
+--error ER_GENERATED_COLUMN_FUNCTION_IS_NOT_ALLOWED
+alter table t1 add key(e);
+drop table t1;
+create table t1 (doc text,
+                 e vector(2) as (ai_embed(doc, 'mock/ada')) stored, key(e));
+drop table t1;
+
+--echo # SQL mode analysis must not evaluate expensive arguments.
+set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+create table t1 (doc text,
+                 c vector(2) as (trim(ai_embed(doc, 'p') from doc)) stored,
+                 rpad_len text as (rpad(doc, octet_length(ai_embed('', 'p')), ' ')) stored,
+                 rpad_pad text as (rpad(doc, 10, ai_embed('', 'p'))) stored,
+                 like_pattern int as (doc like ai_embed('', 'p')) stored);
+drop table t1;
+
+# Keep the padding dependency when the trim string cannot be evaluated.
+--error ER_GENERATED_COLUMN_FUNCTION_IS_NOT_ALLOWED
+create table t1 (doc char(5),
+                 c text as (trim(ai_embed('', 'p') from doc)) stored);
+show warnings limit 1, 1;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+source drop_servers.inc;

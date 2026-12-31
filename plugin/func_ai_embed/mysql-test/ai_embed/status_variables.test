@@ -1,0 +1,22 @@
+source mock_servers.inc;
+
+# Verify counter increments independently of previous tests.
+--disable_ps2_protocol
+set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+set @vectors_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_vectors_generated');
+
+select hex(ai_embed('a', 'mock/ada'));
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select variable_value-@vectors_before as vectors_generated from information_schema.session_status where variable_name='Ai_embed_vectors_generated';
+
+--error ER_UNKNOWN_ERROR
+select ai_embed('http_error_without_message', 'mock/ada');
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select variable_value-@vectors_before as vectors_generated from information_schema.session_status where variable_name='Ai_embed_vectors_generated';
+
+select ai_embed(NULL, 'mock/ada');
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select variable_value-@vectors_before as vectors_generated from information_schema.session_status where variable_name='Ai_embed_vectors_generated';
+--enable_ps2_protocol
+
+source drop_servers.inc;

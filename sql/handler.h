@@ -709,7 +709,7 @@ typedef bool Log_func(THD*, TABLE*, Event_log *, binlog_cache_data *, bool,
 #define ALTER_PARSER_ADD_COLUMN     (1ULL <<  0)
 // Set by parser for DROP [COLUMN]
 #define ALTER_PARSER_DROP_COLUMN    (1ULL <<  1)
-// Set for CHANGE [COLUMN] | MODIFY [CHANGE] & mysql_recreate_table
+// Set for CHANGE [COLUMN] | MODIFY [COLUMN]
 #define ALTER_CHANGE_COLUMN         (1ULL <<  2)
 // Set for ADD INDEX | ADD KEY | ADD PRIMARY KEY | ADD UNIQUE KEY |
 //         ADD UNIQUE INDEX | ALTER ADD [COLUMN]

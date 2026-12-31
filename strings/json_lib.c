@@ -1448,21 +1448,20 @@ int json_skip_key(json_engine_t *j)
   Now we should either stop the search or go to the next
   step of the path.
 */
-static int handle_match(json_engine_t *je, json_path_t *p,
-                        json_path_step_t **p_cur_step,
+static int handle_match(json_engine_t *je, const json_path_t *p,
+                        const json_path_step_t **p_cur_step,
                         MEM_ROOT_DYNAMIC_ARRAY *array_counters)
 {
-  json_path_step_t *initial_step=
-                      (json_path_step_t*)(p->steps.buffer),
-                   *next_step= NULL,
-                   *last_step=
-                       (json_path_step_t*)(p->steps.buffer) + p->last_step_idx;
+  const json_path_step_t
+    *initial_step= (const json_path_step_t*) (p->steps.buffer),
+    *next_step= NULL,
+    *last_step= (const json_path_step_t*) (p->steps.buffer) + p->last_step_idx;
   int value= 0;
   size_t idx= 0;
 
   idx= *p_cur_step - initial_step;
   next_step=
-         (json_path_step_t*)(p->steps.buffer)+(idx+1);
+         (const json_path_step_t*) (p->steps.buffer)+(idx+1);
 
   DBUG_ASSERT(*p_cur_step < last_step);
 
@@ -1550,7 +1549,7 @@ int json_key_matches(json_engine_t *je, json_string_t *k)
 
 
 int json_find_path(json_engine_t *je,
-                   json_path_t *p, json_path_step_t **p_cur_step,
+                   const json_path_t *p, const json_path_step_t **p_cur_step,
                    MEM_ROOT_DYNAMIC_ARRAY *array_counters)
 {
   json_string_t key_name;
@@ -1567,11 +1566,11 @@ int json_find_path(json_engine_t *je,
 
   do
   {
-    json_path_step_t *cur_step= *p_cur_step,
-                     *initial_step=
-                         (json_path_step_t*)(p->steps.buffer),
-                     *last_step=
-                         (json_path_step_t*)(p->steps.buffer) + p->last_step_idx;
+    const json_path_step_t
+      *cur_step= *p_cur_step,
+      *initial_step= (const json_path_step_t*) (p->steps.buffer),
+      *last_step= (const json_path_step_t*) (p->steps.buffer) + p->last_step_idx;
+
     switch (je->state)
     {
     case JST_KEY:
@@ -1620,7 +1619,7 @@ int json_find_path(json_engine_t *je,
     case JST_OBJ_END:
       do
       {
-        json_path_step_t *cur;
+        const json_path_step_t *cur;
         const int *value_ptr;
         int value;
         (*p_cur_step)--;

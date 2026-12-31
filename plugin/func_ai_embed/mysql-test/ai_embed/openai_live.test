@@ -1,0 +1,16 @@
+source openai_servers.inc;
+
+# Check success without comparing embedding values.
+select ai_embed('test', 'openai') is null as is_null;
+
+# Greek source charset.
+select ai_embed(convert(_utf8mb4 'Με τον όρο βάση δεδομένων εννοείται μια συλλογή από συστηματικά μορφοποιημένα δεδομένα στα οποία είναι δυνατή η ανάκτηση δεδομένων μέσω αναζήτησης κατ απαίτηση.' using greek), 'openai') is null as is_null;
+
+# Invalid credentials produce an HTTP 401 service error.
+alter server openai options (api_key 'wrong-api-key');
+
+--replace_regex /\(HTTP status 401\) - .*/(HTTP status 401) - <service diagnostic>/
+--error ER_UNKNOWN_ERROR
+select ai_embed('test', 'openai');
+
+source drop_servers.inc;

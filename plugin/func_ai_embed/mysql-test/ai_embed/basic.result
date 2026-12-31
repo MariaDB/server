@@ -1,0 +1,94 @@
+select @@session.ai_embed_default_server;
+@@session.ai_embed_default_server
+NULL
+select variable_scope, read_only, command_line_argument
+from information_schema.system_variables
+where variable_name='AI_EMBED_DEFAULT_SERVER';
+variable_scope	read_only	command_line_argument
+SESSION	NO	OPTIONAL
+select @@ai_embed_apis;
+@@ai_embed_apis
+["gemini-openai","openai"]
+select variable_scope, read_only, command_line_argument
+from information_schema.system_variables where variable_name='AI_EMBED_APIS';
+variable_scope	read_only	command_line_argument
+GLOBAL	YES	NULL
+set global ai_embed_apis='[]';
+ERROR HY000: Variable 'ai_embed_apis' is a read only variable
+set session ai_embed_apis='[]';
+ERROR HY000: Variable 'ai_embed_apis' is a read only variable
+CREATE SERVER gemini FOREIGN DATA WRAPPER 'gemini-openai' OPTIONS
+(model 'text-embedding-ada-002', api_key 'Az09-._~+/==',
+url 'http://127.0.0.1:$AI_EMBED_MOCK_PORT/openai');
+select hex(ai_embed('a', 'gemini'));
+hex(ai_embed('a', 'gemini'))
+00000040
+DROP SERVER gemini;
+CREATE SERVER `escaped` FOREIGN DATA WRAPPER openai OPTIONS
+(model 'model", "input": "abc',
+url 'http://127.0.0.1:$AI_EMBED_MOCK_PORT/openai');
+select hex(ai_embed(_utf8mb4 0xc3a9225c0a0900f09f9880, 'escaped'));
+hex(ai_embed(_utf8mb4 0xc3a9225c0a0900f09f9880, 'escaped'))
+0000A0400000803F
+DROP SERVER `escaped`;
+CREATE SERVER '$server_name' FOREIGN DATA WRAPPER openai OPTIONS
+(model '$server_name',
+url 'http://127.0.0.1:$AI_EMBED_MOCK_PORT/openai');
+select hex(ai_embed(_latin1 0xe9, _latin1 0xe9));
+hex(ai_embed(_latin1 0xe9, _latin1 0xe9))
+000080400000803F
+select hex(ai_embed(_utf16 0x00e90022005c000a00090000d83dde00,
+_utf16 0x00e9)) as embedding;
+embedding
+0000804000000040
+DROP SERVER '$server_name';
+CREATE SERVER empty FOREIGN DATA WRAPPER openai OPTIONS
+(model '', max_source_size '0',
+url 'http://127.0.0.1:$AI_EMBED_MOCK_PORT/openai');
+select hex(ai_embed('', 'empty'));
+hex(ai_embed('', 'empty'))
+000040400000803F
+select ai_embed(NULL, 'empty') is null as is_null;
+is_null
+1
+DROP SERVER empty;
+set @source_evaluations=0, @server_evaluations=0;
+select hex(ai_embed(if((@source_evaluations:=@source_evaluations+1)=1, 'a', 'abc'),
+if((@server_evaluations:=@server_evaluations+1)=1, 'mock/ada', 'missing')));
+hex(ai_embed(if((@source_evaluations:=@source_evaluations+1)=1, 'a', 'abc'),
+if((@server_evaluations:=@server_evaluations+1)=1, 'mock/ada', 'missing')))
+0000803F0000803F
+select @source_evaluations, @server_evaluations;
+@source_evaluations	@server_evaluations
+1	1
+select hex(ai_embed('abc', 'mock/ada'));
+hex(ai_embed('abc', 'mock/ada'))
+0000803F00004040
+select hex(ai_embed(convert(_utf8mb4 'Με τον όρο βάση δεδομένων εννοείται μια συλλογή από συστηματικά μορφοποιημένα δεδομένα στα οποία είναι δυνατή η ανάκτηση δεδομένων μέσω αναζήτησης κατ απαίτηση.' using greek), 'mock/ada')) as embedding;
+embedding
+5395A4BC0712653CFA7B40BCF0884CBD
+create table t1 (doc text);
+insert t1 values ('abc'), ('abc');
+set statement optimizer_switch='derived_merge=off,condition_pushdown_for_derived=on'
+for select count(*) as rows_found from (select doc from t1) as d
+where ai_embed(d.doc, 'mock/ada') is not null;
+rows_found
+2
+drop table t1;
+set session ai_embed_default_server='mock/ada';
+create table t1 (id int primary key, server_name varchar(20));
+insert t1 values (1, 'mock/ada'), (3, NULL);
+create table t2 (id int primary key);
+insert t2 values (1), (5);
+select t2.id from t2 left join t1 on t1.id=t2.id
+where ai_embed('a', t1.server_name) is not null order by t2.id;
+id
+1
+5
+set statement optimizer_switch='not_null_range_scan=on' for
+select id from t1 where server_name is null
+and ai_embed('a', server_name) is not null;
+id
+3
+drop table t1, t2;
+set session ai_embed_default_server=default;

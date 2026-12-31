@@ -5397,6 +5397,8 @@ int Rows_log_event::do_apply_event(rpl_group_info *rgi)
         bitmap_set_bit(table->write_set, table->s->vers.start_fieldno);
         bitmap_set_bit(table->read_set, table->s->vers.end_fieldno);
         bitmap_set_bit(table->write_set, table->s->vers.end_fieldno);
+        if (table->vfield)
+          table->mark_virtual_columns_for_write(false);
       }
 
       if ((error= rpl_table->check_wrong_column_usage(rgi, &m_cols)))

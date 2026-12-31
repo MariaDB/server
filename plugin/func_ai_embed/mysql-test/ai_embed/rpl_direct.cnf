@@ -1,0 +1,12 @@
+!include include/default_my.cnf
+
+[openai]
+
+[ENV]
+AI_EMBED_MOCK_PORT = @OPT.port
+
+[mysqld.2]
+
+[ENV]
+SERVER_MYPORT_2=     @mysqld.2.port
+SERVER_MYSOCK_2=     @mysqld.2.socket

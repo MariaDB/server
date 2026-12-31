@@ -1,0 +1,54 @@
+if ($SP_PROTOCOL)
+{
+  --skip sp-protocol interferes with replication setup
+}
+
+source include/master-slave.inc;
+let $statement_format= `select @@binlog_format = 'STATEMENT'`;
+source mock_servers.inc;
+if ($statement_format)
+{
+  call mtr.add_suppression('Unsafe statement written to the binary log using statement format.*system function');
+}
+set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+
+connection slave;
+if ($statement_format)
+{
+  # STATEMENT repeats the service requests using the slave's servers.
+  source include/stop_slave.inc;
+  source mock_servers.inc;
+  call mtr.add_suppression('Unsafe statement written to the binary log using statement format.*system function');
+  source include/start_slave.inc;
+}
+set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+
+connection master;
+create table t1 (id int primary key, embedding vector(2));
+insert into t1 values (1, ai_embed('abc', 'mock/ada'));
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select id, hex(embedding) from t1;
+
+sync_slave_with_master;
+select id, hex(embedding) from t1;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+connection master;
+update t1 set embedding=ai_embed('abbc', 'mock/ada') where id=1;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select id, hex(embedding) from t1;
+
+sync_slave_with_master;
+select id, hex(embedding) from t1;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+connection master;
+drop table t1;
+sync_slave_with_master;
+if ($statement_format)
+{
+  source drop_servers.inc;
+}
+connection master;
+source drop_servers.inc;
+source include/rpl_end.inc;
