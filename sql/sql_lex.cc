@@ -3160,6 +3160,7 @@ void st_select_lex::init_query()
   is_correlated= 0;
   first_natural_join_processing= 1;
   first_cond_optimization= 1;
+  rec_cte_refs_counted= false;
   first_rownum_optimization= true;
   leaf_tables_saved= false;
   no_wrap_view_item= 0;

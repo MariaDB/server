@@ -3067,6 +3067,7 @@ void reinit_stmt_before_use(THD *thd, LEX *lex)
     {
       SELECT_LEX_UNIT *unit= sl->master_unit();
       unit->unclean();
+      sl->rec_cte_refs_counted= false;
       unit->types.empty();
       /* for derived tables & PS (which can't be reset by Item_subselect) */
       unit->reinit_exec_mechanism();

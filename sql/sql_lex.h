@@ -1298,6 +1298,7 @@ public:
   bool is_correlated:1;
   bool first_natural_join_processing:1;
   bool first_cond_optimization:1;
+  bool rec_cte_refs_counted:1;
   /**
     The purpose of this flag is to run initialization phase for rownum
     only once. This flag is set on at st_select_lex::init_query and reset to

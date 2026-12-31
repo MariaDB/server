@@ -4255,3 +4255,213 @@ WITH RECURSIVE x AS (
   SELECT 1 FROM x;
 
 --echo # End of 10.11 tests
+
+--echo #
+--echo # MDEV-42481 Assertion `sl->join == 0' failed in reinit_stmt_before_use
+--echo # on the second call of a stored function with a recursive CTE in its
+--echo # RETURN, after the first call failed
+--echo #
+
+CREATE FUNCTION f1() RETURNS BIGINT
+  RETURN (SELECT nosuchf(1) IN (WITH RECURSIVE cte AS
+          (SELECT 1 UNION SELECT 1 FROM cte) SELECT 1 FROM cte));
+--error ER_SP_DOES_NOT_EXIST
+SELECT f1();
+--error ER_SP_DOES_NOT_EXIST
+SELECT f1();
+DROP FUNCTION f1;
+
+CREATE FUNCTION f1() RETURNS BIGINT
+  RETURN (SELECT nosuchcol IN (WITH RECURSIVE cte AS
+          (SELECT 1 UNION SELECT 1 FROM cte) SELECT 1 FROM cte));
+--error ER_BAD_FIELD_ERROR
+SELECT f1();
+--error ER_BAD_FIELD_ERROR
+SELECT f1();
+DROP FUNCTION f1;
+
+# Two references in the same select, references at two levels, and
+# mutually recursive CTEs
+CREATE FUNCTION f1() RETURNS BIGINT
+  RETURN (SELECT nosuchf(1) IN (WITH RECURSIVE cte AS
+          (SELECT 1 UNION SELECT 1 FROM cte) SELECT 1 FROM cte, cte AS c2));
+--error ER_SP_DOES_NOT_EXIST
+SELECT f1();
+--error ER_SP_DOES_NOT_EXIST
+SELECT f1();
+DROP FUNCTION f1;
+
+CREATE FUNCTION f1() RETURNS BIGINT
+  RETURN (SELECT nosuchf(1) IN (WITH RECURSIVE cte AS
+          (SELECT 1 UNION SELECT 1 FROM cte)
+          SELECT 1 FROM cte WHERE 1 IN (SELECT 1 FROM cte)));
+--error ER_SP_DOES_NOT_EXIST
+SELECT f1();
+--error ER_SP_DOES_NOT_EXIST
+SELECT f1();
+DROP FUNCTION f1;
+
+CREATE FUNCTION f1() RETURNS BIGINT
+  RETURN (SELECT nosuchf(1) IN (WITH RECURSIVE
+          a1 AS (SELECT 1 AS x UNION SELECT x FROM b1),
+          b1 AS (SELECT 1 AS x UNION SELECT x FROM a1) SELECT x FROM a1));
+--error ER_SP_DOES_NOT_EXIST
+SELECT f1();
+--error ER_SP_DOES_NOT_EXIST
+SELECT f1();
+DROP FUNCTION f1;
+
+# A recursive CTE whose definition fails after it prepared another one
+CREATE FUNCTION f1() RETURNS BIGINT
+  RETURN (SELECT 1 IN (WITH RECURSIVE
+          cte1 AS (SELECT 1 AS x UNION SELECT x FROM cte1),
+          cte2 AS (SELECT x FROM cte1, (SELECT nosuchcol) d
+                   UNION SELECT x FROM cte2)
+          SELECT x FROM cte2));
+--error ER_BAD_FIELD_ERROR
+SELECT f1();
+--error ER_BAD_FIELD_ERROR
+SELECT f1();
+DROP FUNCTION f1;
+
+# The same functions succeed, then fail, with no reparse in between. f2
+# reads the CTE through a derived table that its first call merges.
+SET @a= _latin1'a' COLLATE latin1_swedish_ci;
+SET @b= _latin1'a' COLLATE latin1_swedish_ci;
+CREATE FUNCTION f1() RETURNS BIGINT
+  RETURN (SELECT (@a = @b) IN (WITH RECURSIVE cte AS
+          (SELECT 1 AS x UNION SELECT x FROM cte) SELECT x FROM cte));
+CREATE FUNCTION f2() RETURNS BIGINT
+  RETURN (SELECT (@a = @b) IN (WITH RECURSIVE cte AS
+          (SELECT 1 AS x UNION SELECT x FROM cte)
+          SELECT x FROM (SELECT x FROM cte) dt));
+SELECT f1();
+SELECT f2();
+SET @b= _latin1'a' COLLATE latin1_german1_ci;
+--error ER_CANT_AGGREGATE_2COLLATIONS
+SELECT f1();
+--error ER_CANT_AGGREGATE_2COLLATIONS
+SELECT f1();
+--error ER_CANT_AGGREGATE_2COLLATIONS
+SELECT f2();
+--error ER_CANT_AGGREGATE_2COLLATIONS
+SELECT f2();
+DROP FUNCTION f1;
+DROP FUNCTION f2;
+
+# SET and IF in a procedure, and a loop that runs the failing instruction
+# again under a CONTINUE handler
+DELIMITER //;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE v INT;
+  SET v= (SELECT nosuchf(1) IN (WITH RECURSIVE cte AS
+          (SELECT 1 UNION SELECT 1 FROM cte) SELECT 1 FROM cte));
+END//
+CREATE PROCEDURE p2()
+BEGIN
+  IF (SELECT nosuchf(1) IN (WITH RECURSIVE cte AS
+      (SELECT 1 UNION SELECT 1 FROM cte) SELECT 1 FROM cte)) THEN
+    SELECT 1;
+  END IF;
+END//
+CREATE PROCEDURE p3()
+BEGIN
+  DECLARE v INT;
+  DECLARE i INT DEFAULT 0;
+  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END;
+  WHILE i < 3 DO
+    SET v= (SELECT nosuchf(1) IN (WITH RECURSIVE cte AS
+            (SELECT 1 UNION SELECT 1 FROM cte) SELECT 1 FROM cte));
+    SET i= i + 1;
+  END WHILE;
+  SELECT i, v;
+END//
+DELIMITER ;//
+--error ER_SP_DOES_NOT_EXIST
+CALL p1();
+--error ER_SP_DOES_NOT_EXIST
+CALL p1();
+--error ER_SP_DOES_NOT_EXIST
+CALL p2();
+--error ER_SP_DOES_NOT_EXIST
+CALL p2();
+CALL p3();
+DROP PROCEDURE p1;
+DROP PROCEDURE p2;
+DROP PROCEDURE p3;
+
+# DELETE and UPDATE in a procedure
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1),(2);
+CREATE PROCEDURE p1()
+  DELETE FROM t1 WHERE nosuchf(1) AND a IN (WITH RECURSIVE cte AS
+  (SELECT 1 UNION SELECT 1 FROM cte) SELECT 1 FROM cte);
+CREATE PROCEDURE p2()
+  UPDATE t1 SET a= a WHERE nosuchf(1) AND a IN (WITH RECURSIVE cte AS
+  (SELECT 1 UNION SELECT 1 FROM cte) SELECT 1 FROM cte);
+--error ER_SP_DOES_NOT_EXIST
+CALL p1();
+--error ER_SP_DOES_NOT_EXIST
+CALL p1();
+--error ER_SP_DOES_NOT_EXIST
+CALL p2();
+--error ER_SP_DOES_NOT_EXIST
+CALL p2();
+DROP PROCEDURE p1;
+DROP PROCEDURE p2;
+DROP TABLE t1;
+
+# INSERT and REPLACE ... SELECT in a procedure that fail in setup_tables()
+# or right after it, before the select gets a JOIN
+CREATE TABLE t1 (a INT);
+CREATE TABLE t2 (b INT);
+CREATE VIEW v1 AS SELECT a, b FROM t1, t2;
+CREATE PROCEDURE p1()
+  INSERT INTO t1 WITH RECURSIVE cte AS
+  (SELECT 1 AS x UNION SELECT x FROM cte) SELECT x FROM cte, t2 FORCE INDEX (nosuchidx);
+CREATE PROCEDURE p2()
+  REPLACE INTO t1 WITH RECURSIVE cte AS
+  (SELECT 1 AS x UNION SELECT x FROM cte) SELECT x FROM cte, t2 FORCE INDEX (nosuchidx);
+CREATE PROCEDURE p3()
+  INSERT INTO v1 WITH RECURSIVE cte AS
+  (SELECT 1 AS x UNION SELECT x FROM cte) SELECT x, x FROM cte;
+--error ER_KEY_DOES_NOT_EXISTS
+CALL p1();
+--error ER_KEY_DOES_NOT_EXISTS
+CALL p1();
+--error ER_KEY_DOES_NOT_EXISTS
+CALL p2();
+--error ER_KEY_DOES_NOT_EXISTS
+CALL p2();
+--error ER_VIEW_NO_INSERT_FIELD_LIST
+CALL p3();
+--error ER_VIEW_NO_INSERT_FIELD_LIST
+CALL p3();
+DROP PROCEDURE p1;
+DROP PROCEDURE p2;
+DROP PROCEDURE p3;
+DROP VIEW v1;
+DROP TABLE t1, t2;
+
+# A SELECT in a procedure: one reading select fails after setup_tables()
+# and the other is never prepared, and a derived table next to the CTE
+# fails before setup_tables()
+CREATE PROCEDURE p1()
+  WITH RECURSIVE cte AS (SELECT 1 AS x UNION SELECT x FROM cte)
+  SELECT 1 FROM cte WHERE nosuchf(1) IN (SELECT 1 FROM cte);
+CREATE PROCEDURE p2()
+  WITH RECURSIVE cte AS (SELECT 1 AS x UNION SELECT x FROM cte)
+  SELECT * FROM cte, (SELECT nosuchcol) d;
+--error ER_SP_DOES_NOT_EXIST
+CALL p1();
+--error ER_SP_DOES_NOT_EXIST
+CALL p1();
+--error ER_BAD_FIELD_ERROR
+CALL p2();
+--error ER_BAD_FIELD_ERROR
+CALL p2();
+DROP PROCEDURE p1;
+DROP PROCEDURE p2;
+
+--echo # End of 11.4 tests

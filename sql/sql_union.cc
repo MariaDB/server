@@ -2947,7 +2947,7 @@ bool st_select_lex::cleanup()
 
   cleanup_window_funcs(window_funcs);
 
-  if (join)
+  if (join || !leaf_tables.is_empty())
   {
     List_iterator<TABLE_LIST> ti(leaf_tables);
     TABLE_LIST *tbl;
@@ -2964,11 +2964,31 @@ bool st_select_lex::cleanup()
         error|= (bool) error | (uint) unit->cleanup();
       }
     }
-    DBUG_ASSERT((st_select_lex*)join->select_lex == this);
-    error= join->destroy();
-    delete join;
-    join= 0;
+    if (join)
+    {
+      DBUG_ASSERT((st_select_lex*)join->select_lex == this);
+      error= join->destroy();
+      delete join;
+      join= 0;
+    }
   }
+  if (!rec_cte_refs_counted && leaf_tables.is_empty())
+  {
+    /*
+      This select was not prepared, or its preparation stopped before
+      setup_tables(), but a recursive CTE it references may have been
+      prepared. Count the references so that the CTE gets cleaned.
+    */
+    List_iterator_fast<TABLE_LIST> li(leaf_tables_exec);
+    for (TABLE_LIST *tbl= leaf_tables_saved ? li++ : get_table_list(); tbl;
+         tbl= leaf_tables_saved ? li++ : tbl->next_local)
+    {
+      if (tbl->is_recursive_with_table() &&
+          !tbl->is_with_table_recursive_reference())
+        error|= tbl->with->spec->cleanup();
+    }
+  }
+  rec_cte_refs_counted= true;
   leaf_tables.empty();
   for (SELECT_LEX_UNIT *lex_unit= first_inner_unit(); lex_unit ;
        lex_unit= lex_unit->next_unit())
