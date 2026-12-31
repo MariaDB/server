@@ -1824,11 +1824,13 @@ bool wsrep_must_sync_wait (THD* thd, uint mask)
     mysql_mutex_lock(&thd->LOCK_thd_data);
     /*
       Once this transaction has generated its first write (appended
-      certification keys / written to the binlog cache) or executed a
-      locking read (SELECT ... FOR UPDATE / LOCK IN SHARE MODE, tracked via
-      wsrep_trx_locking_read_done since that takes row locks without
-      appending any certification key), it may already be holding row
-      locks. Waiting on the causal wait at that point risks a self-deadlock:
+      certification keys / written to the binlog cache) or executed any
+      other statement that can take row locks without necessarily
+      appending a certification key - an UPDATE/DELETE/INSERT/REPLACE, or
+      a SELECT ... FOR UPDATE / LOCK IN SHARE MODE / plain SELECT under
+      SERIALIZABLE (tracked via wsrep_trx_locking_read_done, set in
+      wsrep_sync_wait() below) - it may already be holding row locks.
+      Waiting on the causal wait at that point risks a self-deadlock:
       the local applier thread can be blocked trying to take one of those
       same locks to apply a write-set this wait is waiting for, and nothing
       resolves that except the wait eventually timing out. So, per the
@@ -1920,20 +1922,46 @@ bool wsrep_sync_wait (THD* thd, uint mask)
 
   /*
     The wait (if any) succeeded, or wasn't needed - this statement is about
-    to execute. If it's a locking read, record that for later statements in
-    this transaction; a real write is already covered by wsrep_has_changes().
-    A trailing FOR UPDATE/LOCK IN SHARE MODE on a UNION is attached only to
-    the unit's last SELECT_LEX (see SELECT_LEX_UNIT::set_lock_to_the_last_
-    select()), not the first, so walk to it the same way.
+    to execute. If it can take row locks, record that for later statements
+    in this transaction; an actual change is already covered by
+    wsrep_has_changes(), but plenty of row-locking statements make none: an
+    UPDATE/DELETE that matches nothing, or whose rows are already as
+    requested (ha_innobase::update_row() returns HA_ERR_RECORD_IS_THE_SAME
+    without appending a certification key), an INSERT ... SELECT that
+    inserts nothing, or a plain SELECT that InnoDB itself turns into a
+    locking read under SERIALIZABLE (ha_innobase::index_read() takes
+    LOCK_S there). Without this, such a statement leaves the gate open, and
+    the next statement's causal wait can race the local applier for the
+    very locks this transaction already holds - the same deadlock risk
+    wsrep_has_changes() exists to avoid for a real write, just reached via
+    a statement that happened not to change anything.
   */
-  if (mask == WSREP_SYNC_WAIT_BEFORE_READ &&
-      thd->lex->sql_command == SQLCOM_SELECT)
+  switch (mask)
   {
-    SELECT_LEX *sel= thd->lex->first_select_lex();
-    while (sel->next_select())
-      sel= sel->next_select();
-    if (sel->select_lock != SELECT_LEX::NONE)
-      thd->wsrep_trx_locking_read_done= true;
+  case WSREP_SYNC_WAIT_BEFORE_UPDATE_DELETE:
+  case WSREP_SYNC_WAIT_BEFORE_INSERT_REPLACE:
+    thd->wsrep_trx_locking_read_done= true;
+    break;
+  case WSREP_SYNC_WAIT_BEFORE_READ:
+    if (thd->lex->sql_command == SQLCOM_SELECT)
+    {
+      /*
+        A trailing FOR UPDATE/LOCK IN SHARE MODE on a UNION is attached
+        only to the unit's last SELECT_LEX (see SELECT_LEX_UNIT::
+        set_lock_to_the_last_select()), not the first, so walk to it the
+        same way.
+      */
+      SELECT_LEX *sel= thd->lex->first_select_lex();
+      while (sel->next_select())
+        sel= sel->next_select();
+      if (sel->select_lock != SELECT_LEX::NONE ||
+          (thd->tx_isolation == ISO_SERIALIZABLE &&
+           thd->in_active_multi_stmt_transaction()))
+        thd->wsrep_trx_locking_read_done= true;
+    }
+    break;
+  default:
+    break;
   }
 
   return false;
