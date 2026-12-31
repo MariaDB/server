@@ -1,5 +1,6 @@
 /* -*- C++ -*- */
 /* Copyright (c) 2002, 2010, Oracle and/or its affiliates. All rights reserved.
+   Copyright (c) 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -222,8 +223,6 @@ public:
   int set_variable_composite_by_name(THD *thd, uint var_idx,
                                      const LEX_CSTRING &name,
                                      Item **value);
-  int set_variable_composite_by_name(THD *thd, Item_field *composite,
-                                     const LEX_CSTRING &name, Item **value);
   int set_parameter(THD *thd, uint var_idx, Item **value)
   {
     DBUG_ASSERT(var_idx < argument_count());
