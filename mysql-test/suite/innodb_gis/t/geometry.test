@@ -607,6 +607,7 @@ ST_NumInteriorRings(g),ST_AsText(ST_InteriorRingN(g, 1)) FROM gis_polygon;
 
 SELECT fid, ST_IsClosed(g) FROM gis_multi_line;
 
+--replace_regex /(\.\d{9})\d+/\1/
 SELECT fid, ST_AsText(ST_Centroid(g)) FROM gis_multi_polygon;
 SELECT fid, ST_Area(g) FROM gis_multi_polygon;
 

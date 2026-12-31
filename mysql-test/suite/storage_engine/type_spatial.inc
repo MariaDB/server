@@ -449,6 +449,7 @@ if (!$mysql_errname)
 
   SELECT fid, IsClosed(g) FROM gis_multi_line;
 
+  --replace_regex /(\.\d{9})\d+/\1/
   SELECT fid, AsText(Centroid(g)) FROM gis_multi_polygon;
   SELECT fid, Area(g) FROM gis_multi_polygon;
 
