@@ -1692,6 +1692,22 @@ int mysql_rm_table_no_locks(THD *thd, TABLE_LIST *tables,
       }
 #endif /* WITH_WSREP */
 
+#ifdef WITH_PARTITION_STORAGE_ENGINE
+      /*
+        A partition that is referenced by a foreign key must be found
+        before the .par file or any partition of the table is deleted, see
+        check_dropped_table_partition_referenced(). The refusal goes on as
+        a refusal of the engine, with its error reported already.
+      */
+      if (partition_engine_name.length &&
+          check_dropped_table_partition_referenced(thd, table,
+                                                   &partition_engine_name))
+      {
+        error= HA_ERR_ROW_IS_REFERENCED;
+        goto report_error;
+      }
+#endif
+
       if (thd->locked_tables_mode == LTM_LOCK_TABLES ||
           thd->locked_tables_mode == LTM_PRELOCKED_UNDER_LOCK_TABLES)
       {
@@ -7615,13 +7631,21 @@ bool mysql_compare_tables(TABLE *table, Alter_info *alter_info,
   {
     Field *field= *f_ptr;
     /* Skip hidden generated field like long hash index. */
-    if (field->invisible >= INVISIBLE_SYSTEM)
+    if (field->invisible >= INVISIBLE_FULL)
       continue;
     Create_field *tmp_new_field= tmp_new_field_it++;
 
     /* Check that NULL behavior is the same. */
     if ((tmp_new_field->flags & NOT_NULL_FLAG) !=
 	(uint) (field->flags & NOT_NULL_FLAG))
+      DBUG_RETURN(false);
+
+    /*
+      Check that the field is row start in both tables, row end in both
+      tables, or neither. This also tells a versioned table from a
+      non-versioned one.
+    */
+    if ((tmp_new_field->flags ^ field->flags) & VERS_SYSTEM_FIELD)
       DBUG_RETURN(false);
 
     if (field->vcol_info)
@@ -10958,7 +10982,9 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
   }
 
   if ((create_info->db_type != table->s->db_type() ||
-       (alter_info->partition_flags & ALTER_PARTITION_INFO)) &&
+       (alter_info->partition_flags & ALTER_PARTITION_INFO) ||
+       ((alter_info->partition_flags & ALTER_PARTITION_REMOVE) &&
+        IF_PARTITIONING(table->part_info, 0))) &&
       !table->file->can_switch_engines())
   {
     my_error(ER_ROW_IS_REFERENCED, MYF(0));

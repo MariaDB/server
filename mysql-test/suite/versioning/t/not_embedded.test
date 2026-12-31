@@ -124,4 +124,213 @@ connection default;
 drop user mysqltest_1@localhost;
 drop database mysqltest;
 
+--echo #
+--echo # MDEV-42641 SELECT-only account adds SYSTEM_TIME AUTO history partitions
+--echo #            via SELECT ... FOR UPDATE or multi-table UPDATE
+--echo #
+create database mysqltest;
+use mysqltest;
+# The row event below has fixed time, so the time zone is fixed too
+set @save_time_zone= @@global.time_zone;
+set global time_zone= '+00:00';
+set time_zone= '+00:00';
+set timestamp= unix_timestamp('2026-01-01');
+create table t1 (x int) with system versioning
+partition by system_time interval 1 day auto;
+create table t2 (x int primary key);
+create view v1 as select * from t1;
+create table t3 (x int) with system versioning
+partition by system_time interval 1 hour auto;
+insert into t1 values (1);
+insert into t2 values (1);
+create user u1@localhost;
+grant select on mysqltest.t1 to u1@localhost;
+grant select on mysqltest.v1 to u1@localhost;
+grant select on mysqltest.t3 to u1@localhost;
+create sql security invoker view v2 as select * from t1;
+create definer=u1@localhost view v3 as select * from t1;
+grant select, update on mysqltest.v2 to u1@localhost;
+grant select, update on mysqltest.v3 to u1@localhost;
+create view v4 as select * from t1;
+create definer=u1@localhost view v5 as select * from v4;
+grant select on mysqltest.v4 to u1@localhost;
+grant select, update on mysqltest.v5 to u1@localhost;
+create view v6 as select * from v4;
+grant select, update on mysqltest.v6 to u1@localhost;
+grant all on mysqltest.t2 to u1@localhost;
+grant lock tables on mysqltest.* to u1@localhost;
+let $count_parts= select count(*) from information_schema.partitions
+                  where table_schema = 'mysqltest' and table_name = 't1';
+
+--connect con1,localhost,u1,,mysqltest
+set timestamp= unix_timestamp('2026-01-05');
+select * from t1 for update;
+select * from v1 for update;
+--error ER_TABLEACCESS_DENIED_ERROR
+update t1 a, t1 b set a.x= b.x;
+--error ER_TABLEACCESS_DENIED_ERROR
+update t1, t2 set t1.x= t2.x;
+--error ER_TABLEACCESS_DENIED_ERROR
+update v1, t2 set v1.x= t2.x;
+update t1, t2 set t2.x= t1.x + 1;
+replace t2 select * from t1 for update;
+insert t2 select * from t1 for update on duplicate key update t2.x= t2.x + 10;
+lock tables t1 write;
+unlock tables;
+lock tables v1 write;
+unlock tables;
+--echo # UPDATE privilege on view, but invoker or definer of view has only
+--echo # SELECT privilege on table
+--error ER_VIEW_INVALID
+update v2 set x= x + 1;
+--error ER_VIEW_INVALID
+update v3 set x= x + 1;
+--echo # Same with view over view: definer of outer view has only SELECT
+--echo # privilege on inner view
+--error ER_VIEW_INVALID
+update v5 set x= x + 1;
+--echo # No error about partitions that exceed the limit
+set timestamp= unix_timestamp('2028-01-01');
+select * from t3 for update;
+lock tables t3 write;
+unlock tables;
+set timestamp= unix_timestamp('2026-01-05');
+--connection default
+--echo # No partitions were added
+eval $count_parts;
+select count(*) from information_schema.partitions
+where table_schema = 'mysqltest' and table_name = 't3';
+
+--echo # Column UPDATE privilege
+grant update (x) on mysqltest.t1 to u1@localhost;
+--connection con1
+update t1 set x= x + 1;
+--connection default
+eval $count_parts;
+--echo # History row is in the partition of 2026-01-05
+select partition_name from information_schema.partitions
+where table_schema = 'mysqltest' and table_name = 't1' and table_rows > 0
+order by partition_ordinal_position;
+revoke update (x) on mysqltest.t1 from u1@localhost;
+
+--echo # UPDATE privilege on view
+grant update on mysqltest.v1 to u1@localhost;
+--connection con1
+set timestamp= unix_timestamp('2026-01-07');
+select * from t1 for update;
+--connection default
+eval $count_parts;
+--connection con1
+update v1 set x= x + 1;
+--connection default
+eval $count_parts;
+--echo # Same with view over view: definer of outer view has UPDATE
+--echo # privilege on inner view, the session has not
+--connection con1
+set timestamp= unix_timestamp('2026-01-08');
+update v6 set x= x + 1;
+--connection default
+eval $count_parts;
+
+--echo # DELETE privilege
+grant delete on mysqltest.t1 to u1@localhost;
+--connection con1
+set timestamp= unix_timestamp('2026-01-09');
+lock tables t1 write;
+unlock tables;
+--connection default
+eval $count_parts;
+--connection con1
+set timestamp= unix_timestamp('2026-01-11');
+select * from t1 for update;
+--connection default
+eval $count_parts;
+
+--echo # Table of trigger is not checked (MDEV-43895): partition is added,
+--echo # though trigger definer may not write the table
+revoke delete on mysqltest.t1 from u1@localhost;
+create definer=u1@localhost trigger tr1 after update on t2 for each row
+  update t1 set x= x + 1;
+--connection con1
+set timestamp= unix_timestamp('2026-01-12');
+--error ER_TABLEACCESS_DENIED_ERROR
+update t2 set x= x + 100;
+--connection default
+eval $count_parts;
+drop trigger tr1;
+
+--echo # Row events of BINLOG statement need no table privileges
+create user u2@localhost;
+grant binlog replay on *.* to u2@localhost;
+--connect con2,localhost,u2,,"*NO-ONE*"
+# Format description event
+BINLOG '
+0I5VaQ8BAAAA/AAAAAABAAAAAAQAMTAuMTEuMjEtTWFyaWFEQi1kZWJ1Zy1sb2cAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAADQjlVpEzgNAAgAEgAEBAQEEgAA5AAEGggAAAAICAgCAAAACgoeAAAAAAAA
+CgoKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAEEwQADQgICAoKCgE8WWvG
+';
+# insert into mysqltest.t1 values (5) at timestamp 2026-01-13
+BINLOG '
+AItlaRMBAAAANgAAANkBAAAAACAAAAAAAAEACW15c3FsdGVzdAACdDEAAwMREQIGBgEbTx3E
+AItlaRcBAAAANAAAAA0CAAAAACAAAAAAAAEAAwf4BQAAAGlliwAAAAB/////D0I/rf+whQ==
+';
+--connection default
+--disconnect con2
+eval $count_parts;
+select x from t1 order by x;
+drop user u2@localhost;
+
+--echo # Column privileges are checked as before
+set timestamp= unix_timestamp('2026-01-01');
+create table t4 (x int, y int) with system versioning
+partition by system_time interval 1 day auto;
+insert into t4 values (1, 2);
+create view v7 as select x, y from t4;
+grant select (x) on mysqltest.t4 to u1@localhost;
+grant select (x) on mysqltest.v7 to u1@localhost;
+let $count_parts4= select count(*) from information_schema.partitions
+                   where table_schema = 'mysqltest' and table_name = 't4';
+--connection con1
+set timestamp= unix_timestamp('2026-01-20');
+select x from t4 for update;
+--error ER_COLUMNACCESS_DENIED_ERROR
+select y from t4 for update;
+--error ER_COLUMNACCESS_DENIED_ERROR
+insert t2 select y from t4 for update on duplicate key update x= t2.x + 1;
+select x from v7 for update;
+--error ER_COLUMNACCESS_DENIED_ERROR
+select y from v7 for update;
+--connection default
+eval $count_parts4;
+grant delete on mysqltest.t4 to u1@localhost;
+--connection con1
+--error ER_COLUMNACCESS_DENIED_ERROR
+delete from t4 where y = 2;
+# No count of partitions here, it depends on the protocol: without
+# --ps-protocol the partitions are added when the table is opened, before
+# the column is denied; with it PREPARE is denied and adds none.
+delete from t4 where x = 1;
+--connection default
+eval $count_parts4;
+
+--echo # Table without AUTO is not checked
+call mtr.add_suppression("need more HISTORY partitions");
+create table t5 (x int) with system versioning
+partition by system_time interval 1 day (
+  partition p0 history, partition pn current);
+grant select on mysqltest.t5 to u1@localhost;
+--connection con1
+select * from t5 for update;
+--connection default
+
+--disconnect con1
+drop user u1@localhost;
+drop database mysqltest;
+use test;
+set timestamp= default;
+set time_zone= default;
+set global time_zone= @save_time_zone;
+
 --echo # End of 10.11 tests

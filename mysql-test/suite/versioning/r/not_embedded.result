@@ -110,4 +110,250 @@ disconnect user1;
 connection default;
 drop user mysqltest_1@localhost;
 drop database mysqltest;
+#
+# MDEV-42641 SELECT-only account adds SYSTEM_TIME AUTO history partitions
+#            via SELECT ... FOR UPDATE or multi-table UPDATE
+#
+create database mysqltest;
+use mysqltest;
+set @save_time_zone= @@global.time_zone;
+set global time_zone= '+00:00';
+set time_zone= '+00:00';
+set timestamp= unix_timestamp('2026-01-01');
+create table t1 (x int) with system versioning
+partition by system_time interval 1 day auto;
+create table t2 (x int primary key);
+create view v1 as select * from t1;
+create table t3 (x int) with system versioning
+partition by system_time interval 1 hour auto;
+insert into t1 values (1);
+insert into t2 values (1);
+create user u1@localhost;
+grant select on mysqltest.t1 to u1@localhost;
+grant select on mysqltest.v1 to u1@localhost;
+grant select on mysqltest.t3 to u1@localhost;
+create sql security invoker view v2 as select * from t1;
+create definer=u1@localhost view v3 as select * from t1;
+grant select, update on mysqltest.v2 to u1@localhost;
+grant select, update on mysqltest.v3 to u1@localhost;
+create view v4 as select * from t1;
+create definer=u1@localhost view v5 as select * from v4;
+grant select on mysqltest.v4 to u1@localhost;
+grant select, update on mysqltest.v5 to u1@localhost;
+create view v6 as select * from v4;
+grant select, update on mysqltest.v6 to u1@localhost;
+grant all on mysqltest.t2 to u1@localhost;
+grant lock tables on mysqltest.* to u1@localhost;
+connect con1,localhost,u1,,mysqltest;
+set timestamp= unix_timestamp('2026-01-05');
+select * from t1 for update;
+x
+1
+select * from v1 for update;
+x
+1
+update t1 a, t1 b set a.x= b.x;
+ERROR 42000: UPDATE command denied to user 'u1'@'localhost' for table `mysqltest`.`t1`
+update t1, t2 set t1.x= t2.x;
+ERROR 42000: UPDATE command denied to user 'u1'@'localhost' for table `mysqltest`.`t1`
+update v1, t2 set v1.x= t2.x;
+ERROR 42000: UPDATE command denied to user 'u1'@'localhost' for table `mysqltest`.`v1`
+update t1, t2 set t2.x= t1.x + 1;
+replace t2 select * from t1 for update;
+insert t2 select * from t1 for update on duplicate key update t2.x= t2.x + 10;
+lock tables t1 write;
+unlock tables;
+lock tables v1 write;
+unlock tables;
+# UPDATE privilege on view, but invoker or definer of view has only
+# SELECT privilege on table
+update v2 set x= x + 1;
+ERROR HY000: View 'mysqltest.v2' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them
+update v3 set x= x + 1;
+ERROR HY000: View 'mysqltest.v3' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them
+# Same with view over view: definer of outer view has only SELECT
+# privilege on inner view
+update v5 set x= x + 1;
+ERROR HY000: View 'mysqltest.v5' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them
+# No error about partitions that exceed the limit
+set timestamp= unix_timestamp('2028-01-01');
+select * from t3 for update;
+x
+lock tables t3 write;
+unlock tables;
+set timestamp= unix_timestamp('2026-01-05');
+connection default;
+# No partitions were added
+select count(*) from information_schema.partitions
+where table_schema = 'mysqltest' and table_name = 't1';
+count(*)
+2
+select count(*) from information_schema.partitions
+where table_schema = 'mysqltest' and table_name = 't3';
+count(*)
+2
+# Column UPDATE privilege
+grant update (x) on mysqltest.t1 to u1@localhost;
+connection con1;
+update t1 set x= x + 1;
+connection default;
+select count(*) from information_schema.partitions
+where table_schema = 'mysqltest' and table_name = 't1';
+count(*)
+6
+# History row is in the partition of 2026-01-05
+select partition_name from information_schema.partitions
+where table_schema = 'mysqltest' and table_name = 't1' and table_rows > 0
+order by partition_ordinal_position;
+partition_name
+p4
+pn
+revoke update (x) on mysqltest.t1 from u1@localhost;
+# UPDATE privilege on view
+grant update on mysqltest.v1 to u1@localhost;
+connection con1;
+set timestamp= unix_timestamp('2026-01-07');
+select * from t1 for update;
+x
+2
+connection default;
+select count(*) from information_schema.partitions
+where table_schema = 'mysqltest' and table_name = 't1';
+count(*)
+6
+connection con1;
+update v1 set x= x + 1;
+connection default;
+select count(*) from information_schema.partitions
+where table_schema = 'mysqltest' and table_name = 't1';
+count(*)
+8
+# Same with view over view: definer of outer view has UPDATE
+# privilege on inner view, the session has not
+connection con1;
+set timestamp= unix_timestamp('2026-01-08');
+update v6 set x= x + 1;
+connection default;
+select count(*) from information_schema.partitions
+where table_schema = 'mysqltest' and table_name = 't1';
+count(*)
+9
+# DELETE privilege
+grant delete on mysqltest.t1 to u1@localhost;
+connection con1;
+set timestamp= unix_timestamp('2026-01-09');
+lock tables t1 write;
+unlock tables;
+connection default;
+select count(*) from information_schema.partitions
+where table_schema = 'mysqltest' and table_name = 't1';
+count(*)
+10
+connection con1;
+set timestamp= unix_timestamp('2026-01-11');
+select * from t1 for update;
+x
+4
+connection default;
+select count(*) from information_schema.partitions
+where table_schema = 'mysqltest' and table_name = 't1';
+count(*)
+12
+# Table of trigger is not checked (MDEV-43895): partition is added,
+# though trigger definer may not write the table
+revoke delete on mysqltest.t1 from u1@localhost;
+create definer=u1@localhost trigger tr1 after update on t2 for each row
+update t1 set x= x + 1;
+connection con1;
+set timestamp= unix_timestamp('2026-01-12');
+update t2 set x= x + 100;
+ERROR 42000: UPDATE command denied to user 'u1'@'localhost' for table `mysqltest`.`t1`
+connection default;
+select count(*) from information_schema.partitions
+where table_schema = 'mysqltest' and table_name = 't1';
+count(*)
+13
+drop trigger tr1;
+# Row events of BINLOG statement need no table privileges
+create user u2@localhost;
+grant binlog replay on *.* to u2@localhost;
+connect con2,localhost,u2,,"*NO-ONE*";
+BINLOG '
+0I5VaQ8BAAAA/AAAAAABAAAAAAQAMTAuMTEuMjEtTWFyaWFEQi1kZWJ1Zy1sb2cAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAADQjlVpEzgNAAgAEgAEBAQEEgAA5AAEGggAAAAICAgCAAAACgoeAAAAAAAA
+CgoKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAEEwQADQgICAoKCgE8WWvG
+';
+BINLOG '
+AItlaRMBAAAANgAAANkBAAAAACAAAAAAAAEACW15c3FsdGVzdAACdDEAAwMREQIGBgEbTx3E
+AItlaRcBAAAANAAAAA0CAAAAACAAAAAAAAEAAwf4BQAAAGlliwAAAAB/////D0I/rf+whQ==
+';
+connection default;
+disconnect con2;
+select count(*) from information_schema.partitions
+where table_schema = 'mysqltest' and table_name = 't1';
+count(*)
+14
+select x from t1 order by x;
+x
+4
+5
+drop user u2@localhost;
+# Column privileges are checked as before
+set timestamp= unix_timestamp('2026-01-01');
+create table t4 (x int, y int) with system versioning
+partition by system_time interval 1 day auto;
+insert into t4 values (1, 2);
+create view v7 as select x, y from t4;
+grant select (x) on mysqltest.t4 to u1@localhost;
+grant select (x) on mysqltest.v7 to u1@localhost;
+connection con1;
+set timestamp= unix_timestamp('2026-01-20');
+select x from t4 for update;
+x
+1
+select y from t4 for update;
+ERROR 42000: SELECT command denied to user 'u1'@'localhost' for column 'y' in table 't4'
+insert t2 select y from t4 for update on duplicate key update x= t2.x + 1;
+ERROR 42000: SELECT command denied to user 'u1'@'localhost' for column 'y' in table 't4'
+select x from v7 for update;
+x
+1
+select y from v7 for update;
+ERROR 42000: SELECT command denied to user 'u1'@'localhost' for column 'y' in table 'v7'
+connection default;
+select count(*) from information_schema.partitions
+where table_schema = 'mysqltest' and table_name = 't4';
+count(*)
+2
+grant delete on mysqltest.t4 to u1@localhost;
+connection con1;
+delete from t4 where y = 2;
+ERROR 42000: SELECT command denied to user 'u1'@'localhost' for column 'y' in table 't4'
+delete from t4 where x = 1;
+connection default;
+select count(*) from information_schema.partitions
+where table_schema = 'mysqltest' and table_name = 't4';
+count(*)
+21
+# Table without AUTO is not checked
+call mtr.add_suppression("need more HISTORY partitions");
+create table t5 (x int) with system versioning
+partition by system_time interval 1 day (
+partition p0 history, partition pn current);
+grant select on mysqltest.t5 to u1@localhost;
+connection con1;
+select * from t5 for update;
+x
+Warnings:
+Warning	4114	Versioned table `mysqltest`.`t5`: last HISTORY partition (`p0`) is out of INTERVAL, need more HISTORY partitions
+connection default;
+disconnect con1;
+drop user u1@localhost;
+drop database mysqltest;
+use test;
+set timestamp= default;
+set time_zone= default;
+set global time_zone= @save_time_zone;
 # End of 10.11 tests

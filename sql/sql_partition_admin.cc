@@ -118,14 +118,15 @@ bool Sql_cmd_alter_table_exchange_partition::execute(THD *thd)
 
 
 /**
-  @brief Checks that the tables will be able to be used for EXCHANGE PARTITION.
+  @brief Checks that the tables will be able to be used for EXCHANGE PARTITION
+  or CONVERT TABLE ... TO PARTITION.
   @param table      Non partitioned table.
   @param part_table Partitioned table.
 
   @retval FALSE if OK, otherwise error is reported and TRUE is returned.
 */
 
-static bool check_exchange_partition(TABLE *table, TABLE *part_table)
+bool check_exchange_partition(TABLE *table, TABLE *part_table)
 {
   DBUG_ENTER("check_exchange_partition");
 
@@ -942,6 +943,14 @@ bool Sql_cmd_alter_table_truncate_partition::execute(THD *thd)
     DBUG_RETURN(true);
 
   if (lock_tables(thd, first_table, table_counter, 0))
+    DBUG_RETURN(true);
+
+  /*
+    This is after lock_tables(), which under LOCK TABLES refuses a table
+    that is not locked for write: such table can have the named partitions
+    closed.
+  */
+  if (check_partition_referenced(thd, first_table->table, alter_info, false))
     DBUG_RETURN(true);
 
   /*

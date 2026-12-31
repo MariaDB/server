@@ -500,4 +500,105 @@ a
 15
 drop temporary table t2;
 drop table t1;
+#
+# MDEV-42472 CONVERT TABLE ... TO PARTITION accepts table with foreign
+#            keys, and failed DROP PARTITION then still removes
+#            partition and its rows
+#
+# Table referenced by foreign key
+create table t1 (id int primary key) engine=innodb
+partition by range (id) (partition p0 values less than (10));
+create table t2 (id int primary key) engine=innodb;
+create table t3 (id int, key (id), foreign key (id) references t2 (id))
+engine=innodb;
+insert t2 values (15);
+insert t3 values (15);
+alter table t1 exchange partition p0 with table t2;
+ERROR HY000: Table to exchange with partition has foreign key references: 't2'
+alter table t1 convert table t2 to partition p1 values less than (20);
+ERROR HY000: Table to exchange with partition has foreign key references: 't2'
+set foreign_key_checks= 0;
+alter table t1 convert table t2 to partition p1 values less than (20);
+ERROR HY000: Table to exchange with partition has foreign key references: 't2'
+set foreign_key_checks= default;
+lock tables t1 write, t2 write;
+alter table t1 convert table t2 to partition p1 values less than (20);
+ERROR HY000: Table to exchange with partition has foreign key references: 't2'
+unlock tables;
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int(11) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+ PARTITION BY RANGE (`id`)
+(PARTITION `p0` VALUES LESS THAN (10) ENGINE = InnoDB)
+select * from t2;
+id
+15
+delete from t2;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`test`.`t3`, CONSTRAINT `t3_ibfk_1` FOREIGN KEY (`id`) REFERENCES `t2` (`id`))
+# Table with foreign key
+create table t4 (id int, key (id)) engine=innodb
+partition by range (id) (partition p0 values less than (10));
+alter table t4 convert table t3 to partition p1 values less than (20);
+ERROR HY000: Table to exchange with partition has foreign key references: 't3'
+show create table t4;
+Table	Create Table
+t4	CREATE TABLE `t4` (
+  `id` int(11) DEFAULT NULL,
+  KEY `id` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+ PARTITION BY RANGE (`id`)
+(PARTITION `p0` VALUES LESS THAN (10) ENGINE = InnoDB)
+select * from t3;
+id
+15
+# Without foreign key the tables are converted
+alter table t3 drop foreign key t3_ibfk_1;
+alter table t4 convert table t3 to partition p1 values less than (20);
+alter table t1 convert table t2 to partition p1 values less than (20);
+select * from t1;
+id
+15
+select * from t4;
+id
+15
+drop tables t1, t4;
+# Table of another engine
+create table t1 (a int) engine=innodb
+partition by range (a) (partition p0 values less than (10));
+create table t2 (a int) engine=myisam;
+alter table t1 exchange partition p0 with table t2;
+ERROR HY000: The mix of handlers in the partitions is not allowed in this version of MariaDB
+alter table t1 convert table t2 to partition p1 values less than (20);
+ERROR HY000: The mix of handlers in the partitions is not allowed in this version of MariaDB
+create or replace table t2 (a int) engine=aria;
+alter table t1 convert table t2 to partition p1 values less than (20);
+ERROR HY000: The mix of handlers in the partitions is not allowed in this version of MariaDB
+create or replace table t1 (a int) engine=myisam
+partition by range (a) (partition p0 values less than (10));
+create or replace table t2 (a int) engine=innodb;
+alter table t1 convert table t2 to partition p1 values less than (20);
+ERROR HY000: The mix of handlers in the partitions is not allowed in this version of MariaDB
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` int(11) DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+ PARTITION BY RANGE (`a`)
+(PARTITION `p0` VALUES LESS THAN (10) ENGINE = MyISAM)
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `a` int(11) DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+drop tables t1, t2;
+# Partitioned table
+create table t1 (a int)
+partition by range (a) (partition p0 values less than (10));
+create table t2 (a int) partition by hash (a) partitions 2;
+alter table t1 convert table t2 to partition p1 values less than (20);
+ERROR HY000: Table to exchange with partition is partitioned: 't2'
+drop tables t1, t2;
 # End of 10.11 tests

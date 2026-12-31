@@ -85,3 +85,352 @@ let $crash_statement= ALTER TABLE t1 EXCHANGE PARTITION p0 WITH TABLE t2;
 --source suite/parts/inc/partition_crash_exchange.inc
 let $fail_statement= $crash_statement;
 --source suite/parts/inc/partition_fail_exchange.inc
+
+--echo #
+--echo # MDEV-42472 CONVERT TABLE ... TO PARTITION accepts table with foreign
+--echo #            keys, and failed DROP PARTITION then still removes
+--echo #            partition and its rows
+--echo #
+--echo # Partition referenced by foreign key, as it was accepted before the fix
+create table t1 (id int primary key) engine=innodb
+partition by range (id) (partition p0 values less than (10));
+create table t2 (id int primary key) engine=innodb;
+create table t3 (id int, key (id), foreign key (id) references t2 (id))
+engine=innodb;
+insert t1 values (5);
+insert t2 values (15);
+insert t3 values (15);
+set @save_dbug= @@debug_dbug;
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t1 convert table t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+alter table t1 add partition (partition p2 values less than (30));
+--error ER_ROW_IS_REFERENCED
+alter table t1 drop partition p1;
+--error ER_ROW_IS_REFERENCED
+alter table t1 drop partition p1, p2;
+--error ER_ROW_IS_REFERENCED
+alter table t1 truncate partition p1;
+--error ER_ROW_IS_REFERENCED
+alter table t1 truncate partition all;
+--error ER_ROW_IS_REFERENCED
+alter table t1 rebuild partition p1;
+--error ER_ROW_IS_REFERENCED
+alter table t1 rebuild partition all;
+--error ER_ROW_IS_REFERENCED
+alter table t1 reorganize partition p1 into (
+  partition p1 values less than (15),
+  partition p1a values less than (20));
+--error ER_ROW_IS_REFERENCED
+alter table t1 reorganize partition p1, p2 into (
+  partition p1 values less than (30));
+--error ER_ROW_IS_REFERENCED
+alter table t1 remove partitioning;
+--error ER_ROW_IS_REFERENCED
+alter table t1 partition by hash (id);
+--error ER_PARTITION_MGMT_ON_NONPARTITIONED
+alter table t3 remove partitioning;
+--error ER_ROW_IS_REFERENCED
+truncate table t1;
+--error ER_ROW_IS_REFERENCED
+drop table t1;
+--error ER_ROW_IS_REFERENCED
+drop table if exists t1;
+--error ER_ROW_IS_REFERENCED
+create or replace table t1 (id int) engine=innodb;
+--echo # Statements that rebuild the whole table keep the foreign key
+alter table t1 force;
+alter table t1 add column c int, algorithm=copy;
+alter table t1 drop column c, algorithm=copy;
+optimize table t1;
+--echo # ENGINE clause is refused: for a partitioned table it is a change of
+--echo # engine, which a table with foreign keys does not allow
+--error ER_ROW_IS_REFERENCED
+alter table t1 engine=innodb;
+--error ER_ROW_IS_REFERENCED_2
+delete from t1;
+lock tables t1 write;
+--error ER_ROW_IS_REFERENCED
+alter table t1 drop partition p1;
+--error ER_ROW_IS_REFERENCED
+alter table t1 truncate partition p1;
+--error ER_ROW_IS_REFERENCED
+alter table t1 rebuild partition p1;
+--error ER_ROW_IS_REFERENCED
+alter table t1 reorganize partition p1 into (
+  partition p1 values less than (15),
+  partition p1a values less than (20));
+--error ER_ROW_IS_REFERENCED
+truncate table t1;
+--error ER_ROW_IS_REFERENCED
+drop table t1;
+unlock tables;
+show create table t1;
+select * from t1;
+--echo # Other partitions are truncated, rebuilt, reorganized and dropped
+insert t1 values (25);
+alter table t1 truncate partition p2;
+alter table t1 rebuild partition p0;
+alter table t1 reorganize partition p2 into (
+  partition p2 values less than (25),
+  partition p3 values less than (30));
+select * from t1;
+alter table t1 drop partition p2, p3;
+--echo # The partition is converted back to table
+alter table t1 convert partition p1 to table t2;
+show create table t1;
+select * from t1;
+select * from t2;
+--error ER_ROW_IS_REFERENCED_2
+delete from t2;
+--echo # EXCHANGE PARTITION takes the partition out with the foreign key
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t1 convert table t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+create table t4 (id int primary key) engine=innodb;
+insert t4 values (16);
+alter table t1 exchange partition p1 with table t4;
+show create table t3;
+select * from t1;
+select * from t4;
+--error ER_ROW_IS_REFERENCED_2
+delete from t4;
+alter table t1 drop partition p1;
+rename table t4 to t2;
+
+--echo # Without foreign key checks the engine truncates and drops
+--echo # the partition, the rest is still refused
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t1 convert table t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+set foreign_key_checks= 0;
+--error ER_ROW_IS_REFERENCED
+alter table t1 rebuild partition p1;
+--error ER_ROW_IS_REFERENCED
+alter table t1 reorganize partition p1 into (
+  partition p1 values less than (15),
+  partition p1a values less than (20));
+--error ER_ROW_IS_REFERENCED
+alter table t1 remove partitioning;
+--error ER_ROW_IS_REFERENCED
+alter table t1 partition by hash (id);
+alter table t1 truncate partition p1;
+select * from t1;
+insert t1 values (15);
+truncate table t1;
+select * from t1;
+insert t1 values (5), (15);
+alter table t1 drop partition p1;
+select * from t1;
+create table t2 (id int primary key) engine=innodb;
+insert t2 values (15);
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t1 convert table t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+drop table t1;
+set foreign_key_checks= default;
+--replace_result #p# #P#
+select name from information_schema.innodb_sys_tables
+where name like 'test/t1%';
+drop table t3;
+
+--echo # DROP DATABASE is refused when referenced from another database
+create database db1;
+create table db1.t1 (id int primary key) engine=innodb
+partition by range (id) (partition p0 values less than (10));
+create table db1.t2 (id int primary key) engine=innodb;
+create table t3 (id int, key (id), foreign key (id) references db1.t2 (id))
+engine=innodb;
+insert db1.t2 values (15);
+set debug_dbug= '+d,convert_table_skip_check';
+alter table db1.t1 convert table db1.t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+--error ER_ROW_IS_REFERENCED
+drop database db1;
+select * from db1.t1;
+drop table t3;
+drop database db1;
+
+--echo # DROP DATABASE drops table referenced from the same database
+create database db1;
+create table db1.t1 (id int primary key) engine=innodb
+partition by range (id) (partition p0 values less than (10));
+create table db1.t2 (id int primary key) engine=innodb;
+create table db1.t3 (id int, key (id), foreign key (id) references t2 (id))
+engine=innodb;
+set debug_dbug= '+d,convert_table_skip_check';
+alter table db1.t1 convert table db1.t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+drop database db1;
+--replace_result #p# #P#
+select name from information_schema.innodb_sys_tables where name like 'db1/%';
+
+--echo # Partition that references itself is truncated and dropped
+create table t1 (id int primary key, pid int, key (pid)) engine=innodb
+partition by range (id) (partition p0 values less than (10));
+create table t2 (id int primary key, pid int, key (pid),
+                 foreign key (pid) references t2 (id)) engine=innodb;
+insert t2 values (15, 15);
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t1 convert table t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+--error ER_ROW_IS_REFERENCED
+alter table t1 rebuild partition p1;
+alter table t1 truncate partition p1;
+insert t1 values (15, 15);
+truncate table t1;
+alter table t1 drop partition p1;
+--replace_result #p# #P#
+select name from information_schema.innodb_sys_tables
+where name like 'test/t1%';
+--echo # Partition that references itself and is referenced by another
+--echo # table is not truncated or dropped
+create table t2 (id int primary key, pid int, key (pid),
+                 foreign key (pid) references t2 (id)) engine=innodb;
+create table t3 (id int, key (id), foreign key (id) references t2 (id))
+engine=innodb;
+insert t2 values (15, 15);
+insert t3 values (15);
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t1 convert table t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+--error ER_ROW_IS_REFERENCED
+alter table t1 truncate partition p1;
+--error ER_ROW_IS_REFERENCED
+alter table t1 drop partition p1;
+--echo # The error of the open of another instance of the table refuses
+--echo # the statement
+create view v1 as select * from t1 partition (p0);
+flush tables;
+lock tables v1 write;
+--move_file $DATADIR/test/t1.par $DATADIR/test/t1.par.bak
+--error ER_FAILED_READ_FROM_PAR_FILE
+alter table t1 drop partition p1;
+--move_file $DATADIR/test/t1.par.bak $DATADIR/test/t1.par
+unlock tables;
+drop view v1;
+select * from t1;
+alter table t1 convert partition p1 to table t2;
+drop tables t3, t2;
+create table t2 (id int primary key, pid int, key (pid),
+                 foreign key (pid) references t2 (id)) engine=innodb;
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t1 convert table t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+--echo # Table with partition that references itself is dropped also after
+--echo # another table of DROP TABLE was refused
+create table t2 (id int primary key) engine=innodb;
+create table t3 (id int, key (id), foreign key (id) references t2 (id))
+engine=innodb;
+--error ER_ROW_IS_REFERENCED_2
+drop table t2, t1;
+--replace_result #p# #P#
+select name from information_schema.innodb_sys_tables
+where name like 'test/t1%';
+drop tables t3, t2;
+--echo # DROP TABLE of table with referenced partition is refused also after
+--echo # another table of DROP TABLE was refused, when the open of the table
+--echo # parses a decimal literal in an expression
+create table t1 (id int primary key, check (id > 0.5)) engine=innodb
+partition by range (id) (partition p0 values less than (10));
+create table t2 (id int primary key, check (id > 0.5)) engine=innodb;
+create table t3 (id int, key (id), foreign key (id) references t2 (id))
+engine=innodb;
+insert t2 values (15);
+insert t3 values (15);
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t1 convert table t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+create table t4 (id int primary key) engine=innodb;
+create table t5 (id int, key (id), foreign key (id) references t4 (id))
+engine=innodb;
+--error ER_ROW_IS_REFERENCED_2
+drop table t4, t1;
+show warnings;
+select * from t1;
+--echo # DROP TABLE of table with referenced partition is refused also under
+--echo # LOCK TABLES of a view that names another partition
+insert t1 values (5);
+create view v1 as select * from t1 partition (p0);
+flush tables;
+lock tables v1 write;
+--error ER_ROW_IS_REFERENCED
+drop table t1;
+--echo # The partition that the view names is truncated
+alter table t1 truncate partition p0;
+--echo # The partition that the view does not name is not dropped
+--error ER_ROW_IS_REFERENCED
+alter table t1 drop partition p1;
+unlock tables;
+select * from t1;
+--echo # A partition that the view does not name, the view locked for read
+flush tables;
+lock tables v1 read, t1 as x write;
+--error ER_TABLE_NOT_LOCKED_FOR_WRITE
+alter table t1 truncate partition p1;
+unlock tables;
+drop view v1;
+alter table t1 convert partition p1 to table t2;
+drop tables t5, t4, t3, t2, t1;
+--echo # A partition that the view does not name and that is not
+--echo # referenced: the statement goes on to its own error
+create table t1 (id int primary key) engine=innodb
+partition by range (id) (
+  partition p0 values less than (10),
+  partition p1 values less than (20));
+create view v1 as select * from t1 partition (p0);
+flush tables;
+lock tables v1 write;
+--error ER_SAME_NAME_PARTITION
+alter table t1 reorganize partition p1 into (
+  partition p0 values less than (20));
+unlock tables;
+drop view v1;
+drop table t1;
+
+--echo # DROP TABLE goes on when the table cannot be opened for the check
+call mtr.add_suppression("Failed to open table test/t1#[Pp]#p0");
+create table t1 (id int primary key) engine=innodb
+partition by range (id) (partition p0 values less than (10));
+--copy_file $DATADIR/test/t1.frm $DATADIR/test/t1.frm.bak
+--copy_file $DATADIR/test/t1.par $DATADIR/test/t1.par.bak
+drop table t1;
+--move_file $DATADIR/test/t1.frm.bak $DATADIR/test/t1.frm
+--move_file $DATADIR/test/t1.par.bak $DATADIR/test/t1.par
+drop table t1;
+--list_files $DATADIR/test t1*
+
+--echo # Partition with foreign key is dropped
+create table t1 (id int primary key) engine=innodb;
+insert into t1 values (15);
+create table t2 (id int, key (id)) engine=innodb
+partition by range (id) (partition p0 values less than (10));
+create table t3 (id int, key (id), foreign key (id) references t1 (id))
+engine=innodb;
+insert into t3 values (15);
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t2 convert table t3 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+--error ER_ROW_IS_REFERENCED_2
+delete from t1;
+--error ER_ROW_IS_REFERENCED
+alter table t2 remove partitioning;
+alter table t2 drop partition p1;
+delete from t1;
+--echo # EXCHANGE PARTITION takes the foreign key out with the partition
+insert into t1 values (15);
+create table t3 (id int, key (id), foreign key (id) references t1 (id))
+engine=innodb;
+insert into t3 values (15);
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t2 convert table t3 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+create table t3 (id int, key (id)) engine=innodb;
+alter table t2 exchange partition p1 with table t3;
+show create table t3;
+--error ER_ROW_IS_REFERENCED_2
+delete from t1;
+alter table t2 drop partition p1;
+drop tables t3, t2, t1;
+
+--echo # End of 10.11 tests

@@ -1858,3 +1858,402 @@ a	b
 4	Original from partition p0
 DROP TABLE t2;
 SET SESSION debug_dbug=@save_dbug;
+#
+# MDEV-42472 CONVERT TABLE ... TO PARTITION accepts table with foreign
+#            keys, and failed DROP PARTITION then still removes
+#            partition and its rows
+#
+# Partition referenced by foreign key, as it was accepted before the fix
+create table t1 (id int primary key) engine=innodb
+partition by range (id) (partition p0 values less than (10));
+create table t2 (id int primary key) engine=innodb;
+create table t3 (id int, key (id), foreign key (id) references t2 (id))
+engine=innodb;
+insert t1 values (5);
+insert t2 values (15);
+insert t3 values (15);
+set @save_dbug= @@debug_dbug;
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t1 convert table t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+alter table t1 add partition (partition p2 values less than (30));
+alter table t1 drop partition p1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t1 drop partition p1, p2;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t1 truncate partition p1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t1 truncate partition all;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t1 rebuild partition p1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t1 rebuild partition all;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t1 reorganize partition p1 into (
+partition p1 values less than (15),
+partition p1a values less than (20));
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t1 reorganize partition p1, p2 into (
+partition p1 values less than (30));
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t1 remove partitioning;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t1 partition by hash (id);
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t3 remove partitioning;
+ERROR HY000: Partition management on a not partitioned table is not possible
+truncate table t1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+drop table t1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+drop table if exists t1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+create or replace table t1 (id int) engine=innodb;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+# Statements that rebuild the whole table keep the foreign key
+alter table t1 force;
+alter table t1 add column c int, algorithm=copy;
+alter table t1 drop column c, algorithm=copy;
+optimize table t1;
+Table	Op	Msg_type	Msg_text
+test.t1	optimize	note	Table does not support optimize, doing recreate + analyze instead
+test.t1	optimize	status	OK
+# ENGINE clause is refused: for a partitioned table it is a change of
+# engine, which a table with foreign keys does not allow
+alter table t1 engine=innodb;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+delete from t1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`test`.`t3`, CONSTRAINT `t3_ibfk_1` FOREIGN KEY (`id`) REFERENCES `t1` /* Partition `p1` */ (`id`))
+lock tables t1 write;
+alter table t1 drop partition p1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t1 truncate partition p1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t1 rebuild partition p1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t1 reorganize partition p1 into (
+partition p1 values less than (15),
+partition p1a values less than (20));
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+truncate table t1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+drop table t1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+unlock tables;
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int(11) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+ PARTITION BY RANGE (`id`)
+(PARTITION `p0` VALUES LESS THAN (10) ENGINE = InnoDB,
+ PARTITION `p1` VALUES LESS THAN (20) ENGINE = InnoDB,
+ PARTITION `p2` VALUES LESS THAN (30) ENGINE = InnoDB)
+select * from t1;
+id
+5
+15
+# Other partitions are truncated, rebuilt, reorganized and dropped
+insert t1 values (25);
+alter table t1 truncate partition p2;
+alter table t1 rebuild partition p0;
+alter table t1 reorganize partition p2 into (
+partition p2 values less than (25),
+partition p3 values less than (30));
+select * from t1;
+id
+5
+15
+alter table t1 drop partition p2, p3;
+# The partition is converted back to table
+alter table t1 convert partition p1 to table t2;
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int(11) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+ PARTITION BY RANGE (`id`)
+(PARTITION `p0` VALUES LESS THAN (10) ENGINE = InnoDB)
+select * from t1;
+id
+5
+select * from t2;
+id
+15
+delete from t2;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`test`.`t3`, CONSTRAINT `t3_ibfk_1` FOREIGN KEY (`id`) REFERENCES `t2` (`id`))
+# EXCHANGE PARTITION takes the partition out with the foreign key
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t1 convert table t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+create table t4 (id int primary key) engine=innodb;
+insert t4 values (16);
+alter table t1 exchange partition p1 with table t4;
+show create table t3;
+Table	Create Table
+t3	CREATE TABLE `t3` (
+  `id` int(11) DEFAULT NULL,
+  KEY `id` (`id`),
+  CONSTRAINT `t3_ibfk_1` FOREIGN KEY (`id`) REFERENCES `t4` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+select * from t1;
+id
+5
+16
+select * from t4;
+id
+15
+delete from t4;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`test`.`t3`, CONSTRAINT `t3_ibfk_1` FOREIGN KEY (`id`) REFERENCES `t4` (`id`))
+alter table t1 drop partition p1;
+rename table t4 to t2;
+# Without foreign key checks the engine truncates and drops
+# the partition, the rest is still refused
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t1 convert table t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+set foreign_key_checks= 0;
+alter table t1 rebuild partition p1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t1 reorganize partition p1 into (
+partition p1 values less than (15),
+partition p1a values less than (20));
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t1 remove partitioning;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t1 partition by hash (id);
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t1 truncate partition p1;
+select * from t1;
+id
+5
+insert t1 values (15);
+truncate table t1;
+select * from t1;
+id
+insert t1 values (5), (15);
+alter table t1 drop partition p1;
+select * from t1;
+id
+5
+create table t2 (id int primary key) engine=innodb;
+insert t2 values (15);
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t1 convert table t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+drop table t1;
+set foreign_key_checks= default;
+select name from information_schema.innodb_sys_tables
+where name like 'test/t1%';
+name
+drop table t3;
+# DROP DATABASE is refused when referenced from another database
+create database db1;
+create table db1.t1 (id int primary key) engine=innodb
+partition by range (id) (partition p0 values less than (10));
+create table db1.t2 (id int primary key) engine=innodb;
+create table t3 (id int, key (id), foreign key (id) references db1.t2 (id))
+engine=innodb;
+insert db1.t2 values (15);
+set debug_dbug= '+d,convert_table_skip_check';
+alter table db1.t1 convert table db1.t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+drop database db1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+select * from db1.t1;
+id
+15
+drop table t3;
+drop database db1;
+# DROP DATABASE drops table referenced from the same database
+create database db1;
+create table db1.t1 (id int primary key) engine=innodb
+partition by range (id) (partition p0 values less than (10));
+create table db1.t2 (id int primary key) engine=innodb;
+create table db1.t3 (id int, key (id), foreign key (id) references t2 (id))
+engine=innodb;
+set debug_dbug= '+d,convert_table_skip_check';
+alter table db1.t1 convert table db1.t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+drop database db1;
+select name from information_schema.innodb_sys_tables where name like 'db1/%';
+name
+# Partition that references itself is truncated and dropped
+create table t1 (id int primary key, pid int, key (pid)) engine=innodb
+partition by range (id) (partition p0 values less than (10));
+create table t2 (id int primary key, pid int, key (pid),
+foreign key (pid) references t2 (id)) engine=innodb;
+insert t2 values (15, 15);
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t1 convert table t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+alter table t1 rebuild partition p1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t1 truncate partition p1;
+insert t1 values (15, 15);
+truncate table t1;
+alter table t1 drop partition p1;
+select name from information_schema.innodb_sys_tables
+where name like 'test/t1%';
+name
+test/t1#P#p0
+# Partition that references itself and is referenced by another
+# table is not truncated or dropped
+create table t2 (id int primary key, pid int, key (pid),
+foreign key (pid) references t2 (id)) engine=innodb;
+create table t3 (id int, key (id), foreign key (id) references t2 (id))
+engine=innodb;
+insert t2 values (15, 15);
+insert t3 values (15);
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t1 convert table t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+alter table t1 truncate partition p1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t1 drop partition p1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+# The error of the open of another instance of the table refuses
+# the statement
+create view v1 as select * from t1 partition (p0);
+flush tables;
+lock tables v1 write;
+alter table t1 drop partition p1;
+ERROR HY000: Failed to read from the .par file
+unlock tables;
+drop view v1;
+select * from t1;
+id	pid
+15	15
+alter table t1 convert partition p1 to table t2;
+drop tables t3, t2;
+create table t2 (id int primary key, pid int, key (pid),
+foreign key (pid) references t2 (id)) engine=innodb;
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t1 convert table t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+# Table with partition that references itself is dropped also after
+# another table of DROP TABLE was refused
+create table t2 (id int primary key) engine=innodb;
+create table t3 (id int, key (id), foreign key (id) references t2 (id))
+engine=innodb;
+drop table t2, t1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+select name from information_schema.innodb_sys_tables
+where name like 'test/t1%';
+name
+drop tables t3, t2;
+# DROP TABLE of table with referenced partition is refused also after
+# another table of DROP TABLE was refused, when the open of the table
+# parses a decimal literal in an expression
+create table t1 (id int primary key, check (id > 0.5)) engine=innodb
+partition by range (id) (partition p0 values less than (10));
+create table t2 (id int primary key, check (id > 0.5)) engine=innodb;
+create table t3 (id int, key (id), foreign key (id) references t2 (id))
+engine=innodb;
+insert t2 values (15);
+insert t3 values (15);
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t1 convert table t2 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+create table t4 (id int primary key) engine=innodb;
+create table t5 (id int, key (id), foreign key (id) references t4 (id))
+engine=innodb;
+drop table t4, t1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+show warnings;
+Level	Code	Message
+Error	1451	Cannot delete or update a parent row: a foreign key constraint fails
+Error	1217	Cannot delete or update a parent row: a foreign key constraint fails
+select * from t1;
+id
+15
+# DROP TABLE of table with referenced partition is refused also under
+# LOCK TABLES of a view that names another partition
+insert t1 values (5);
+create view v1 as select * from t1 partition (p0);
+flush tables;
+lock tables v1 write;
+drop table t1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+# The partition that the view names is truncated
+alter table t1 truncate partition p0;
+# The partition that the view does not name is not dropped
+alter table t1 drop partition p1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+unlock tables;
+select * from t1;
+id
+15
+# A partition that the view does not name, the view locked for read
+flush tables;
+lock tables v1 read, t1 as x write;
+alter table t1 truncate partition p1;
+ERROR HY000: Table 't1' was locked with a READ lock and can't be updated
+unlock tables;
+drop view v1;
+alter table t1 convert partition p1 to table t2;
+drop tables t5, t4, t3, t2, t1;
+# A partition that the view does not name and that is not
+# referenced: the statement goes on to its own error
+create table t1 (id int primary key) engine=innodb
+partition by range (id) (
+partition p0 values less than (10),
+partition p1 values less than (20));
+create view v1 as select * from t1 partition (p0);
+flush tables;
+lock tables v1 write;
+alter table t1 reorganize partition p1 into (
+partition p0 values less than (20));
+ERROR HY000: Duplicate partition name p0
+unlock tables;
+drop view v1;
+drop table t1;
+# DROP TABLE goes on when the table cannot be opened for the check
+call mtr.add_suppression("Failed to open table test/t1#[Pp]#p0");
+create table t1 (id int primary key) engine=innodb
+partition by range (id) (partition p0 values less than (10));
+drop table t1;
+drop table t1;
+Warnings:
+Warning	1932	Table 'test.t1' doesn't exist in engine
+# Partition with foreign key is dropped
+create table t1 (id int primary key) engine=innodb;
+insert into t1 values (15);
+create table t2 (id int, key (id)) engine=innodb
+partition by range (id) (partition p0 values less than (10));
+create table t3 (id int, key (id), foreign key (id) references t1 (id))
+engine=innodb;
+insert into t3 values (15);
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t2 convert table t3 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+delete from t1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`test`.`t2` /* Partition `p1` */, CONSTRAINT `t2#P#p1_ibfk_1` FOREIGN KEY (`id`) REFERENCES `t1` (`id`))
+alter table t2 remove partitioning;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails
+alter table t2 drop partition p1;
+delete from t1;
+# EXCHANGE PARTITION takes the foreign key out with the partition
+insert into t1 values (15);
+create table t3 (id int, key (id), foreign key (id) references t1 (id))
+engine=innodb;
+insert into t3 values (15);
+set debug_dbug= '+d,convert_table_skip_check';
+alter table t2 convert table t3 to partition p1 values less than (20);
+set debug_dbug= @save_dbug;
+create table t3 (id int, key (id)) engine=innodb;
+alter table t2 exchange partition p1 with table t3;
+show create table t3;
+Table	Create Table
+t3	CREATE TABLE `t3` (
+  `id` int(11) DEFAULT NULL,
+  KEY `id` (`id`),
+  CONSTRAINT `t3_ibfk_1` FOREIGN KEY (`id`) REFERENCES `t1` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+delete from t1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`test`.`t3`, CONSTRAINT `t3_ibfk_1` FOREIGN KEY (`id`) REFERENCES `t1` (`id`))
+alter table t2 drop partition p1;
+drop tables t3, t2, t1;
+# End of 10.11 tests

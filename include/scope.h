@@ -105,6 +105,12 @@ public:
     variable= scope_value;
   }
 
+  // Only saves the value, the variable is not changed.
+  explicit Scope_value(T &variable)
+      : variable_(&variable), saved_value_(variable)
+  {
+  }
+
   Scope_value(Scope_value &&rhs)
       : variable_(rhs.variable_), saved_value_(rhs.saved_value_)
   {
@@ -143,6 +149,20 @@ inline
 ::detail::Scope_value<T> make_scope_value(T &variable, T scope_value)
 {
   return ::detail::Scope_value<T>(variable, scope_value);
+}
+
+/*
+  Version that only saves the value and restores it at the end of scope.
+  The code in the scope is free to change the variable:
+
+    auto _= make_scope_value(var);
+*/
+
+template <typename T>
+inline
+::detail::Scope_value<T> make_scope_value(T &variable)
+{
+  return ::detail::Scope_value<T>(variable);
 }
 
 /*
