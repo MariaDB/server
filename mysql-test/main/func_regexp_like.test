@@ -1,0 +1,326 @@
+SET NAMES utf8mb4;
+
+--echo #
+--echo # MDEV-16599: Add REGEXP_LIKE function (initial skeleton)
+--echo #
+
+--echo #
+--echo # 1. Basic matching - 2-argument form
+--echo #
+SELECT REGEXP_LIKE('abc', 'b');       # 1
+SELECT REGEXP_LIKE('abc', '^b');      # 0
+SELECT REGEXP_LIKE('abc', 'abc');     # 1
+SELECT REGEXP_LIKE('abc', 'x');       # 0
+SELECT REGEXP_LIKE('abc', '');        # 1
+
+--echo #
+--echo # 2. Case sensitivity (default mtr connection is case-insensitive)
+--echo #
+SELECT REGEXP_LIKE('ABC', 'b');       # 1 (ci collation)
+SELECT REGEXP_LIKE('ABC', 'B');       # 1
+
+--echo #
+--echo # 3. NULL handling
+--echo #
+SELECT REGEXP_LIKE(NULL, 'b');        # NULL
+SELECT REGEXP_LIKE('abc', NULL);      # NULL
+SELECT REGEXP_LIKE(NULL, NULL);       # NULL
+
+--echo #
+--echo # 4. Wrong argument count -> error
+--echo #
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+SELECT REGEXP_LIKE('abc');
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+SELECT REGEXP_LIKE('abc', 'b', 'i', 'x');
+
+--echo #
+--echo # 5. Equivalence with the REGEXP operator
+--echo #
+SELECT 'abc' REGEXP 'b', REGEXP_LIKE('abc', 'b');
+SELECT 'abc' NOT REGEXP 'b', NOT REGEXP_LIKE('abc', 'b');
+
+--echo #
+--echo # 6. Works inside a VIEW
+--echo #
+CREATE TABLE t1 (a VARCHAR(20));
+INSERT INTO t1 VALUES ('abc'), ('xyz');
+CREATE VIEW v1 AS SELECT a FROM t1 WHERE REGEXP_LIKE(a, 'b');
+SELECT * FROM v1 ORDER BY BINARY a;
+CREATE VIEW v2 AS SELECT a FROM t1 WHERE NOT REGEXP_LIKE(a, 'b');
+SELECT * FROM v2 ORDER BY BINARY a;
+DROP VIEW v1;
+DROP VIEW v2;
+DROP TABLE t1;
+
+--echo #
+--echo # 7. CHECK constraint
+--echo #
+CREATE TABLE t2 (a VARCHAR(20), CHECK (REGEXP_LIKE(a, '^[a-z]+$')));
+SHOW CREATE TABLE t2;
+INSERT INTO t2 VALUES ('abc');       # must succeed
+--error ER_CONSTRAINT_FAILED
+INSERT INTO t2 VALUES ('123');       # must fail
+DROP TABLE t2;
+
+--echo #
+--echo # 8. Generated column
+--echo #
+CREATE TABLE t3 (a VARCHAR(20), b INT AS (REGEXP_LIKE(a, '^a')) STORED);
+INSERT INTO t3 (a) VALUES ('abc'), ('xyz');
+SELECT a, b FROM t3 ORDER BY a;
+DROP TABLE t3;
+
+
+--echo #
+--echo # 9. Invalid pattern with NULL subject: error before NULL (matches RLIKE)
+--echo #
+--error ER_REGEXP_ERROR
+SELECT NULL RLIKE '[';                # RLIKE errors (parity baseline)
+--error ER_REGEXP_ERROR
+SELECT REGEXP_LIKE(NULL, '[');        # same as RLIKE: pattern compile fails first
+
+--echo #
+--echo # 10. Valid pattern with NULL subject: NULL (parity baseline)
+--echo #
+SELECT NULL RLIKE 'a';                # NULL
+SELECT REGEXP_LIKE(NULL, 'a');        # NULL
+
+--echo #
+--echo # 11. Invalid pattern raises ER_REGEXP_ERROR (same as RLIKE)
+--echo #
+--error ER_REGEXP_ERROR
+SELECT 'abc' RLIKE '(abc';
+--error ER_REGEXP_ERROR
+SELECT REGEXP_LIKE('abc', '(abc');
+
+--echo #
+--echo # 12. BINARY subject forces case-sensitive match
+--echo #
+SELECT 'a' REGEXP 'A';                # 1 (ci default)
+SELECT 'a' REGEXP BINARY 'A';         # 0 (binary subject)
+SELECT REGEXP_LIKE('a', 'A');         # 1
+SELECT REGEXP_LIKE(BINARY 'a', 'A');  # 0
+
+--echo #
+--echo # 13. Case-sensitive collation on a column
+--echo #
+CREATE TABLE t_bin (a VARCHAR(20) COLLATE utf8mb4_bin);
+INSERT INTO t_bin VALUES ('ABC');
+SELECT REGEXP_LIKE(a, 'b') FROM t_bin;       # 0 (binary collation)
+SELECT 'ABC' COLLATE utf8mb4_bin RLIKE 'b';  # 0 (parity check)
+DROP TABLE t_bin;
+
+--echo #
+--echo # 14. Empty pattern
+--echo #
+SELECT REGEXP_LIKE('abc', '');        # 1
+SELECT '' REGEXP '';                  # 1 (parity check)
+
+
+--echo #
+--echo # 15. Constant match_type: fast path
+--echo #
+SELECT REGEXP_LIKE('abc', 'B', 'i');    # 1
+SELECT REGEXP_LIKE('abc', 'B', 'c');    # 0
+SELECT REGEXP_LIKE('ABC', 'b', 'ci');   # 1 (last wins: i)
+SELECT REGEXP_LIKE('ABC', 'b', 'ic');   # 0 (last wins: c)
+SELECT REGEXP_LIKE('abc', 'b', 'iii');  # 1 (duplicates fine)
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), '^b', 'm');   # 1
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), 'a.b', 'n');  # 1
+SELECT REGEXP_LIKE('abc', 'B', '');     # 1 (empty flag string, use collation default)
+
+--error ER_WRONG_ARGUMENTS
+SELECT REGEXP_LIKE('abc', 'b', 'z');    # invalid letter
+
+SELECT REGEXP_LIKE('abc', 'b', NULL);   # NULL (match_type is NULL)
+
+
+--echo #
+--echo # 16. Column match_type: dynamic path 
+--echo #
+CREATE TABLE t_flagged (a VARCHAR(20), f VARCHAR(10));
+INSERT INTO t_flagged VALUES ('ABC', 'c'), ('abc', 'i');
+SELECT a, REGEXP_LIKE(a, 'b', f) FROM t_flagged ORDER BY BINARY a;
+DROP TABLE t_flagged;
+
+--echo #
+--echo # 16b. Column match_type: NULL and empty values
+--echo #
+CREATE TABLE t_flagged (a VARCHAR(20), f VARCHAR(10));
+INSERT INTO t_flagged VALUES ('ABC', NULL), ('ABC', '');
+SELECT a, f, REGEXP_LIKE(a, 'b', f) FROM t_flagged ORDER BY f;
+DROP TABLE t_flagged;
+
+--echo #
+--echo # 16c. Column match_type: invalid letter raises ER_WRONG_ARGUMENTS
+--echo #
+CREATE TABLE t_flagged (a VARCHAR(20), f VARCHAR(10));
+INSERT INTO t_flagged VALUES ('abc', 'z');
+--error ER_WRONG_ARGUMENTS
+SELECT REGEXP_LIKE(a, 'b', f) FROM t_flagged;
+DROP TABLE t_flagged;
+
+--echo #
+--echo # 16d. Column match_type: alternating flags between rows
+--echo #      (cache key comparison must rebuild between rows)
+--echo #
+CREATE TABLE t_flagged (id INT, a VARCHAR(20), f VARCHAR(10));
+INSERT INTO t_flagged VALUES (1, 'ABC', 'c'), (2, 'ABC', 'i'),
+                             (3, 'ABC', 'c'), (4, 'ABC', 'i');
+SELECT id, f, REGEXP_LIKE(a, 'b', f) FROM t_flagged ORDER BY id;
+DROP TABLE t_flagged;
+
+--echo #
+--echo # 16e. Column match_type: m flag dynamic
+--echo #
+CREATE TABLE t_flagged (id INT, a VARCHAR(20), f VARCHAR(10));
+INSERT INTO t_flagged VALUES (1, CONCAT('a', CHAR(10), 'b'), 'm'),
+                             (2, CONCAT('a', CHAR(10), 'b'), '');
+SELECT id, REGEXP_LIKE(a, '^b', f) FROM t_flagged ORDER BY id;
+DROP TABLE t_flagged;
+
+--echo #
+--echo # 16f. Column match_type: invalid row aborts the statement
+--echo #      Two rows, one valid and one invalid. The statement must
+--echo #      abort with ER_WRONG_ARGUMENTS rather than quietly finish.
+--echo #
+CREATE TABLE t_flagged (id INT, a VARCHAR(20), f VARCHAR(10));
+INSERT INTO t_flagged VALUES (1, 'abc', 'c'), (2, 'abc', 'z');
+--error ER_WRONG_ARGUMENTS
+SELECT id, REGEXP_LIKE(a, 'b', f) FROM t_flagged ORDER BY id;
+DROP TABLE t_flagged;
+
+--echo #
+--echo # 17. u flag: Unix-only line endings
+--echo #     u is accepted and combines with c/i/m/n; the m vs mu anchor
+--echo #     pairs below show the difference when observable. On builds
+--echo #     whose PCRE2 default newline is LF (the common Linux case),
+--echo #     m and mu return the same; on builds with ANY/CR/CRLF default,
+--echo #     m returns 1 and mu returns 0.
+--echo #
+SELECT REGEXP_LIKE('abc', 'b', 'u');                  # 1
+SELECT REGEXP_LIKE('ABC', 'b', 'iu');                 # 1 (i forces CI)
+SELECT REGEXP_LIKE('ABC', 'b', 'cu');                 # 0 (c forces CS)
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), '^b', 'mu');   # 1 (LF newline)
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), '^b', 'm');    # 1 (parity)
+
+--echo #
+--echo # 17b. u vs default newline: anchor after bare CR and before CRLF
+--echo #      The dollar anchor after 'a' must match only if the character
+--echo #      after 'a' is a line boundary. LF-only: on 'a<CR><LF>b' the CR
+--echo #      sits between 'a' and LF, so the anchor does not match (0); on
+--echo #      'a<CR>b' the CR is not LF, so it does not match (0). With a
+--echo #      CR or ANY default, the anchor matches in both cases (1). mu
+--echo #      forces LF, so it is always 0. CHAR(36) builds the dollar for
+--echo #      the pattern because mysqltest treats a literal dollar in SQL
+--echo #      as a variable reference.
+--echo #
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(13), CHAR(10), 'b'), CONCAT('a', CHAR(36)), 'm') AS crlf_m;
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(13), CHAR(10), 'b'), CONCAT('a', CHAR(36)), 'mu') AS crlf_mu;
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(13), 'b'), CONCAT('a', CHAR(36)), 'm') AS cr_m;
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(13), 'b'), CONCAT('a', CHAR(36)), 'mu') AS cr_mu;
+
+--echo #
+--echo # 18. Prepared statement: match_type changes between executions
+--echo #     Exercises fix_length_and_dec running more than once, which
+--echo #     is what the base-flags snapshot in Regexp_processor_pcre
+--echo #     exists for. Without the snapshot, a previous 'c' would
+--echo #     carry forward as the new base and the 'i' run would be wrong.
+--echo #
+PREPARE stmt FROM 'SELECT REGEXP_LIKE(?, ?, ?)';
+SET @a= 'ABC', @p= 'b', @f= 'c';
+EXECUTE stmt USING @a, @p, @f;
+SET @f= 'i';
+EXECUTE stmt USING @a, @p, @f;
+DEALLOCATE PREPARE stmt;
+
+--echo #
+--echo # 18b. Constant match_type in generated column (dump-restore case)
+--echo #
+CREATE TABLE t_gen (a VARCHAR(20), b INT AS (REGEXP_LIKE(a, 'B', 'c')) STORED);
+INSERT INTO t_gen (a) VALUES ('abc'), ('aBc');
+SELECT a, b FROM t_gen ORDER BY a;
+DROP TABLE t_gen;
+
+--echo #
+--echo # 18c. Constant match_type in CHECK constraint (dump-restore case)
+--echo #
+CREATE TABLE t_chk (a VARCHAR(20), CHECK (REGEXP_LIKE(a, '^a', 'c')));
+INSERT INTO t_chk VALUES ('abc');
+--error ER_CONSTRAINT_FAILED
+INSERT INTO t_chk VALUES ('ABC');
+DROP TABLE t_chk;
+
+--echo #
+--echo # 18d. REGEXP_LIKE in WHERE with column match_type
+--echo #      Filters take a different path through the row loop.
+--echo #
+CREATE TABLE t_where (a VARCHAR(20), f VARCHAR(10));
+INSERT INTO t_where VALUES ('ABC', 'c'), ('ABC', 'i'), ('abc', 'c'), ('abc', 'i');
+SELECT a, f FROM t_where WHERE REGEXP_LIKE(a, 'b', f) ORDER BY a, f;
+DROP TABLE t_where;
+
+--echo #
+--echo # 18e. Column pattern with constant match_type
+--echo #      recompile() must reuse the constant flags on every row.
+--echo #
+CREATE TABLE t_colpat (a VARCHAR(20), p VARCHAR(10));
+INSERT INTO t_colpat VALUES ('ABC', 'B'), ('abc', 'B');
+SELECT a, REGEXP_LIKE(a, p, 'c') FROM t_colpat ORDER BY a;
+SELECT a, REGEXP_LIKE(a, p, 'i') FROM t_colpat ORDER BY a;
+DROP TABLE t_colpat;
+
+--echo #
+--echo # 18f. u flag from a column (dynamic newline path)
+--echo #      On Linux PCRE2's default newline is LF, so mu and m give
+--echo #      the same result; the test exercises the u-from-column path
+--echo #      and confirms no regression.
+--echo #
+CREATE TABLE t_u (id INT, a VARCHAR(20), f VARCHAR(10));
+INSERT INTO t_u VALUES
+  (1, CONCAT('a', CHAR(13), CHAR(10), 'b'), 'm'),
+  (2, CONCAT('a', CHAR(13), CHAR(10), 'b'), 'mu');
+SELECT id, REGEXP_LIKE(a, CONCAT('a', CHAR(36)), f) FROM t_u ORDER BY id;
+DROP TABLE t_u;
+
+
+--echo #
+--echo # 19. RLIKE with a non-constant pattern that fails to compile
+--echo #      RLIKE returns NULL here (no DA error, statement does not
+--echo #      abort) — the recompile() path uses send_error=false. This
+--echo #      is the precedent the open question about ER_WRONG_ARGUMENTS
+--echo #      for a non-constant match_type refers to.
+--echo #
+CREATE TABLE t(a VARCHAR(10), p VARCHAR(10));
+INSERT INTO t VALUES ('abc', '(abc');
+SELECT a RLIKE p FROM t;
+DROP TABLE t;
+
+--echo #
+--echo # 20. Column match_type inside a generated column
+--echo #      MySQL 8 accepts a column as the match_type argument in a
+--echo #      generated column. This is the dump-restore case from
+--echo #      MDEV-16599.
+--echo #
+CREATE TABLE t_gen_flag (a VARCHAR(20), f VARCHAR(10),
+                        b INT AS (REGEXP_LIKE(a, 'b', f)) STORED);
+INSERT INTO t_gen_flag (a, f) VALUES ('ABC', 'c'), ('ABC', 'i'),
+                                     ('abc', 'c'), ('abc', 'i');
+SELECT a, f, b FROM t_gen_flag ORDER BY a, f;
+DROP TABLE t_gen_flag;
+
+--echo #
+--echo # 21. default_regex_flags affects REGEXP_LIKE the same as RLIKE
+--echo #
+SET default_regex_flags='MULTILINE';
+SELECT CONCAT('a', CHAR(10), 'b') REGEXP '^b',
+       REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), '^b');
+
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), '^b', 'c');
+SET default_regex_flags=DEFAULT;
+
+SET default_regex_flags='DOTALL';
+SELECT CONCAT('a', CHAR(10), 'b') REGEXP 'a.b',
+       REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), 'a.b');
+SET default_regex_flags=DEFAULT;

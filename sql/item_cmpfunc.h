@@ -3226,8 +3226,12 @@ class Regexp_processor_pcre
   bool m_conversion_is_needed;
   bool m_is_const;
   int m_library_flags;
+  int m_base_library_flags;   // snapshot from init(), never touched by set_compile_flags
   CHARSET_INFO *m_library_charset;
   String m_prev_pattern;
+  int  m_last_compiled_flags = 0;
+  bool m_last_compiled_newline_lf = false;
+  bool m_newline_lf = false;
   int m_pcre_exec_rc;
   PCRE2_SIZE *m_SubStrVec;
   void pcre_exec_warn(int rc) const;
@@ -3244,6 +3248,7 @@ public:
     m_pcre(NULL), m_pcre_match_data(NULL),
     m_conversion_is_needed(true), m_is_const(0),
     m_library_flags(0),
+    m_base_library_flags(0),
     m_library_charset(&my_charset_utf8mb4_general_ci)
   {}
   int default_regex_flags();
@@ -3251,9 +3256,21 @@ public:
   bool fix_owner(Item_func *owner, Item *subject_arg, Item *pattern_arg);
   bool compile(String *pattern, bool send_error);
   bool compile(Item *item, bool send_error);
+  int base_library_flags() const { return m_base_library_flags; }
+  uint compile_flags() const { return (uint)m_library_flags; }
+  void set_compile_flags(uint flags) { m_library_flags = (int)flags; }
+  void set_newline_lf(bool v) { m_newline_lf = v; }
   bool recompile(Item *item)
   {
-    return !m_is_const && compile(item, false);
+    if (!m_is_const)
+      return compile(item, false);
+    // m_is_const: pattern is already compiled at fix_time, but flags may
+    // have changed since (dynamic match_type). Recompile only when the
+    // flags differ from what the last compile used.
+    if (m_pcre && (m_last_compiled_flags != m_library_flags ||
+                   m_last_compiled_newline_lf != m_newline_lf))
+      return compile(item, false);
+    return false;
   }
   bool exec(const char *str, size_t length, size_t offset);
   bool exec(String *str, int offset, uint n_result_offsets_to_convert);
@@ -3322,6 +3339,56 @@ protected:
   Item *shallow_copy(THD *thd) const override { return nullptr; }
 };
 
+class Item_func_regexp_like :public Item_bool_func
+{
+  bool check_arguments() const override
+  { return check_argument_types_can_return_str(0, arg_count); }
+  Regexp_processor_pcre re;
+  DTCollation cmp_collation;
+ 
+// Three-state case mode: CS_DEFAULT follows the collation
+// (PCRE2_CASELESS set/unset by init()); CS_SENSITIVE forces case-sensitive
+// even under a CI collation; CS_INSENSITIVE forces case-insensitive even
+// under a binary collation. A single caseless bit cannot express this.
+  struct MatchFlags {
+    enum CaseMode { CS_DEFAULT, CS_SENSITIVE, CS_INSENSITIVE };
+    CaseMode case_mode = CS_DEFAULT;
+    bool multiline = false;
+    bool dotall = false;
+    bool newline_lf = false;
+  };
+
+  MatchFlags m_const_match_flags;
+  bool m_match_type_is_null = false;
+  bool m_match_type_is_const = false;
+
+  bool parse_match_type(const char *str, size_t len, MatchFlags &out);
+  void apply_flags(const MatchFlags &mf);
+
+public:
+  Item_func_regexp_like(THD *thd, Item *a, Item *b)
+    :Item_bool_func(thd, a, b) {}
+  Item_func_regexp_like(THD *thd, Item *a, Item *b, Item *c)
+    :Item_bool_func(thd, a, b, c) {}
+  void cleanup() override
+  {
+    DBUG_ENTER("Item_func_regexp_like::cleanup");
+    Item_bool_func::cleanup();
+    re.cleanup();
+    DBUG_VOID_RETURN;
+  }
+  bool val_bool() override;
+  bool fix_length_and_dec(THD *thd) override;
+  LEX_CSTRING func_name_cstring() const override
+  {
+    static LEX_CSTRING name= {STRING_WITH_LEN("regexp_like") };
+    return name;
+  }
+  CHARSET_INFO *compare_collation() const override
+  { return cmp_collation.collation; }
+protected:
+  Item *shallow_copy(THD *thd) const override { return nullptr; }
+};
 
 /*
   In the corner case REGEXP_INSTR could return (2^32 + 1),

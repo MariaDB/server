@@ -1,0 +1,424 @@
+SET NAMES utf8mb4;
+#
+# MDEV-16599: Add REGEXP_LIKE function (initial skeleton)
+#
+#
+# 1. Basic matching - 2-argument form
+#
+SELECT REGEXP_LIKE('abc', 'b');
+REGEXP_LIKE('abc', 'b')
+1
+SELECT REGEXP_LIKE('abc', '^b');
+REGEXP_LIKE('abc', '^b')
+0
+SELECT REGEXP_LIKE('abc', 'abc');
+REGEXP_LIKE('abc', 'abc')
+1
+SELECT REGEXP_LIKE('abc', 'x');
+REGEXP_LIKE('abc', 'x')
+0
+SELECT REGEXP_LIKE('abc', '');
+REGEXP_LIKE('abc', '')
+1
+#
+# 2. Case sensitivity (default mtr connection is case-insensitive)
+#
+SELECT REGEXP_LIKE('ABC', 'b');
+REGEXP_LIKE('ABC', 'b')
+1
+SELECT REGEXP_LIKE('ABC', 'B');
+REGEXP_LIKE('ABC', 'B')
+1
+#
+# 3. NULL handling
+#
+SELECT REGEXP_LIKE(NULL, 'b');
+REGEXP_LIKE(NULL, 'b')
+NULL
+SELECT REGEXP_LIKE('abc', NULL);
+REGEXP_LIKE('abc', NULL)
+NULL
+SELECT REGEXP_LIKE(NULL, NULL);
+REGEXP_LIKE(NULL, NULL)
+NULL
+#
+# 4. Wrong argument count -> error
+#
+SELECT REGEXP_LIKE('abc');
+ERROR 42000: Incorrect parameter count in the call to native function 'REGEXP_LIKE'
+SELECT REGEXP_LIKE('abc', 'b', 'i', 'x');
+ERROR 42000: Incorrect parameter count in the call to native function 'REGEXP_LIKE'
+#
+# 5. Equivalence with the REGEXP operator
+#
+SELECT 'abc' REGEXP 'b', REGEXP_LIKE('abc', 'b');
+'abc' REGEXP 'b'	REGEXP_LIKE('abc', 'b')
+1	1
+SELECT 'abc' NOT REGEXP 'b', NOT REGEXP_LIKE('abc', 'b');
+'abc' NOT REGEXP 'b'	NOT REGEXP_LIKE('abc', 'b')
+0	0
+#
+# 6. Works inside a VIEW
+#
+CREATE TABLE t1 (a VARCHAR(20));
+INSERT INTO t1 VALUES ('abc'), ('xyz');
+CREATE VIEW v1 AS SELECT a FROM t1 WHERE REGEXP_LIKE(a, 'b');
+SELECT * FROM v1 ORDER BY BINARY a;
+a
+abc
+CREATE VIEW v2 AS SELECT a FROM t1 WHERE NOT REGEXP_LIKE(a, 'b');
+SELECT * FROM v2 ORDER BY BINARY a;
+a
+xyz
+DROP VIEW v1;
+DROP VIEW v2;
+DROP TABLE t1;
+#
+# 7. CHECK constraint
+#
+CREATE TABLE t2 (a VARCHAR(20), CHECK (REGEXP_LIKE(a, '^[a-z]+$')));
+SHOW CREATE TABLE t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `a` varchar(20) DEFAULT NULL,
+  CONSTRAINT `CONSTRAINT_1` CHECK (regexp_like(`a`,'^[a-z]+$'))
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+INSERT INTO t2 VALUES ('abc');
+INSERT INTO t2 VALUES ('123');
+ERROR 23000: CONSTRAINT `CONSTRAINT_1` failed for `test`.`t2`
+DROP TABLE t2;
+#
+# 8. Generated column
+#
+CREATE TABLE t3 (a VARCHAR(20), b INT AS (REGEXP_LIKE(a, '^a')) STORED);
+INSERT INTO t3 (a) VALUES ('abc'), ('xyz');
+SELECT a, b FROM t3 ORDER BY a;
+a	b
+abc	1
+xyz	0
+DROP TABLE t3;
+#
+# 9. Invalid pattern with NULL subject: error before NULL (matches RLIKE)
+#
+SELECT NULL RLIKE '[';
+ERROR 42000: Regex error 'missing terminating ] for character class at offset 1'
+SELECT REGEXP_LIKE(NULL, '[');
+ERROR 42000: Regex error 'missing terminating ] for character class at offset 1'
+#
+# 10. Valid pattern with NULL subject: NULL (parity baseline)
+#
+SELECT NULL RLIKE 'a';
+NULL RLIKE 'a'
+NULL
+SELECT REGEXP_LIKE(NULL, 'a');
+REGEXP_LIKE(NULL, 'a')
+NULL
+#
+# 11. Invalid pattern raises ER_REGEXP_ERROR (same as RLIKE)
+#
+SELECT 'abc' RLIKE '(abc';
+ERROR 42000: Regex error 'missing closing parenthesis at offset 4'
+SELECT REGEXP_LIKE('abc', '(abc');
+ERROR 42000: Regex error 'missing closing parenthesis at offset 4'
+#
+# 12. BINARY subject forces case-sensitive match
+#
+SELECT 'a' REGEXP 'A';
+'a' REGEXP 'A'
+1
+SELECT 'a' REGEXP BINARY 'A';
+'a' REGEXP BINARY 'A'
+0
+SELECT REGEXP_LIKE('a', 'A');
+REGEXP_LIKE('a', 'A')
+1
+SELECT REGEXP_LIKE(BINARY 'a', 'A');
+REGEXP_LIKE(BINARY 'a', 'A')
+0
+#
+# 13. Case-sensitive collation on a column
+#
+CREATE TABLE t_bin (a VARCHAR(20) COLLATE utf8mb4_bin);
+INSERT INTO t_bin VALUES ('ABC');
+SELECT REGEXP_LIKE(a, 'b') FROM t_bin;
+REGEXP_LIKE(a, 'b')
+0
+SELECT 'ABC' COLLATE utf8mb4_bin RLIKE 'b';
+'ABC' COLLATE utf8mb4_bin RLIKE 'b'
+0
+DROP TABLE t_bin;
+#
+# 14. Empty pattern
+#
+SELECT REGEXP_LIKE('abc', '');
+REGEXP_LIKE('abc', '')
+1
+SELECT '' REGEXP '';
+'' REGEXP ''
+1
+#
+# 15. Constant match_type: fast path
+#
+SELECT REGEXP_LIKE('abc', 'B', 'i');
+REGEXP_LIKE('abc', 'B', 'i')
+1
+SELECT REGEXP_LIKE('abc', 'B', 'c');
+REGEXP_LIKE('abc', 'B', 'c')
+0
+SELECT REGEXP_LIKE('ABC', 'b', 'ci');
+REGEXP_LIKE('ABC', 'b', 'ci')
+1
+SELECT REGEXP_LIKE('ABC', 'b', 'ic');
+REGEXP_LIKE('ABC', 'b', 'ic')
+0
+SELECT REGEXP_LIKE('abc', 'b', 'iii');
+REGEXP_LIKE('abc', 'b', 'iii')
+1
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), '^b', 'm');
+REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), '^b', 'm')
+1
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), 'a.b', 'n');
+REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), 'a.b', 'n')
+1
+SELECT REGEXP_LIKE('abc', 'B', '');
+REGEXP_LIKE('abc', 'B', '')
+1
+SELECT REGEXP_LIKE('abc', 'b', 'z');
+ERROR HY000: Incorrect arguments to regexp_like
+SELECT REGEXP_LIKE('abc', 'b', NULL);
+REGEXP_LIKE('abc', 'b', NULL)
+NULL
+#
+# 16. Column match_type: dynamic path 
+#
+CREATE TABLE t_flagged (a VARCHAR(20), f VARCHAR(10));
+INSERT INTO t_flagged VALUES ('ABC', 'c'), ('abc', 'i');
+SELECT a, REGEXP_LIKE(a, 'b', f) FROM t_flagged ORDER BY BINARY a;
+a	REGEXP_LIKE(a, 'b', f)
+ABC	0
+abc	1
+DROP TABLE t_flagged;
+#
+# 16b. Column match_type: NULL and empty values
+#
+CREATE TABLE t_flagged (a VARCHAR(20), f VARCHAR(10));
+INSERT INTO t_flagged VALUES ('ABC', NULL), ('ABC', '');
+SELECT a, f, REGEXP_LIKE(a, 'b', f) FROM t_flagged ORDER BY f;
+a	f	REGEXP_LIKE(a, 'b', f)
+ABC	NULL	NULL
+ABC		1
+DROP TABLE t_flagged;
+#
+# 16c. Column match_type: invalid letter raises ER_WRONG_ARGUMENTS
+#
+CREATE TABLE t_flagged (a VARCHAR(20), f VARCHAR(10));
+INSERT INTO t_flagged VALUES ('abc', 'z');
+SELECT REGEXP_LIKE(a, 'b', f) FROM t_flagged;
+ERROR HY000: Incorrect arguments to regexp_like
+DROP TABLE t_flagged;
+#
+# 16d. Column match_type: alternating flags between rows
+#      (cache key comparison must rebuild between rows)
+#
+CREATE TABLE t_flagged (id INT, a VARCHAR(20), f VARCHAR(10));
+INSERT INTO t_flagged VALUES (1, 'ABC', 'c'), (2, 'ABC', 'i'),
+(3, 'ABC', 'c'), (4, 'ABC', 'i');
+SELECT id, f, REGEXP_LIKE(a, 'b', f) FROM t_flagged ORDER BY id;
+id	f	REGEXP_LIKE(a, 'b', f)
+1	c	0
+2	i	1
+3	c	0
+4	i	1
+DROP TABLE t_flagged;
+#
+# 16e. Column match_type: m flag dynamic
+#
+CREATE TABLE t_flagged (id INT, a VARCHAR(20), f VARCHAR(10));
+INSERT INTO t_flagged VALUES (1, CONCAT('a', CHAR(10), 'b'), 'm'),
+(2, CONCAT('a', CHAR(10), 'b'), '');
+SELECT id, REGEXP_LIKE(a, '^b', f) FROM t_flagged ORDER BY id;
+id	REGEXP_LIKE(a, '^b', f)
+1	1
+2	0
+DROP TABLE t_flagged;
+#
+# 16f. Column match_type: invalid row aborts the statement
+#      Two rows, one valid and one invalid. The statement must
+#      abort with ER_WRONG_ARGUMENTS rather than quietly finish.
+#
+CREATE TABLE t_flagged (id INT, a VARCHAR(20), f VARCHAR(10));
+INSERT INTO t_flagged VALUES (1, 'abc', 'c'), (2, 'abc', 'z');
+SELECT id, REGEXP_LIKE(a, 'b', f) FROM t_flagged ORDER BY id;
+ERROR HY000: Incorrect arguments to regexp_like
+DROP TABLE t_flagged;
+#
+# 17. u flag: Unix-only line endings
+#     u is accepted and combines with c/i/m/n; the m vs mu anchor
+#     pairs below show the difference when observable. On builds
+#     whose PCRE2 default newline is LF (the common Linux case),
+#     m and mu return the same; on builds with ANY/CR/CRLF default,
+#     m returns 1 and mu returns 0.
+#
+SELECT REGEXP_LIKE('abc', 'b', 'u');
+REGEXP_LIKE('abc', 'b', 'u')
+1
+SELECT REGEXP_LIKE('ABC', 'b', 'iu');
+REGEXP_LIKE('ABC', 'b', 'iu')
+1
+SELECT REGEXP_LIKE('ABC', 'b', 'cu');
+REGEXP_LIKE('ABC', 'b', 'cu')
+0
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), '^b', 'mu');
+REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), '^b', 'mu')
+1
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), '^b', 'm');
+REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), '^b', 'm')
+1
+#
+# 17b. u vs default newline: anchor after bare CR and before CRLF
+#      The dollar anchor after 'a' must match only if the character
+#      after 'a' is a line boundary. LF-only: on 'a<CR><LF>b' the CR
+#      sits between 'a' and LF, so the anchor does not match (0); on
+#      'a<CR>b' the CR is not LF, so it does not match (0). With a
+#      CR or ANY default, the anchor matches in both cases (1). mu
+#      forces LF, so it is always 0. CHAR(36) builds the dollar for
+#      the pattern because mysqltest treats a literal dollar in SQL
+#      as a variable reference.
+#
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(13), CHAR(10), 'b'), CONCAT('a', CHAR(36)), 'm') AS crlf_m;
+crlf_m
+0
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(13), CHAR(10), 'b'), CONCAT('a', CHAR(36)), 'mu') AS crlf_mu;
+crlf_mu
+0
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(13), 'b'), CONCAT('a', CHAR(36)), 'm') AS cr_m;
+cr_m
+0
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(13), 'b'), CONCAT('a', CHAR(36)), 'mu') AS cr_mu;
+cr_mu
+0
+#
+# 18. Prepared statement: match_type changes between executions
+#     Exercises fix_length_and_dec running more than once, which
+#     is what the base-flags snapshot in Regexp_processor_pcre
+#     exists for. Without the snapshot, a previous 'c' would
+#     carry forward as the new base and the 'i' run would be wrong.
+#
+PREPARE stmt FROM 'SELECT REGEXP_LIKE(?, ?, ?)';
+SET @a= 'ABC', @p= 'b', @f= 'c';
+EXECUTE stmt USING @a, @p, @f;
+REGEXP_LIKE(?, ?, ?)
+0
+SET @f= 'i';
+EXECUTE stmt USING @a, @p, @f;
+REGEXP_LIKE(?, ?, ?)
+1
+DEALLOCATE PREPARE stmt;
+#
+# 18b. Constant match_type in generated column (dump-restore case)
+#
+CREATE TABLE t_gen (a VARCHAR(20), b INT AS (REGEXP_LIKE(a, 'B', 'c')) STORED);
+INSERT INTO t_gen (a) VALUES ('abc'), ('aBc');
+SELECT a, b FROM t_gen ORDER BY a;
+a	b
+abc	0
+aBc	1
+DROP TABLE t_gen;
+#
+# 18c. Constant match_type in CHECK constraint (dump-restore case)
+#
+CREATE TABLE t_chk (a VARCHAR(20), CHECK (REGEXP_LIKE(a, '^a', 'c')));
+INSERT INTO t_chk VALUES ('abc');
+INSERT INTO t_chk VALUES ('ABC');
+ERROR 23000: CONSTRAINT `CONSTRAINT_1` failed for `test`.`t_chk`
+DROP TABLE t_chk;
+#
+# 18d. REGEXP_LIKE in WHERE with column match_type
+#      Filters take a different path through the row loop.
+#
+CREATE TABLE t_where (a VARCHAR(20), f VARCHAR(10));
+INSERT INTO t_where VALUES ('ABC', 'c'), ('ABC', 'i'), ('abc', 'c'), ('abc', 'i');
+SELECT a, f FROM t_where WHERE REGEXP_LIKE(a, 'b', f) ORDER BY a, f;
+a	f
+abc	c
+ABC	i
+abc	i
+DROP TABLE t_where;
+#
+# 18e. Column pattern with constant match_type
+#      recompile() must reuse the constant flags on every row.
+#
+CREATE TABLE t_colpat (a VARCHAR(20), p VARCHAR(10));
+INSERT INTO t_colpat VALUES ('ABC', 'B'), ('abc', 'B');
+SELECT a, REGEXP_LIKE(a, p, 'c') FROM t_colpat ORDER BY a;
+a	REGEXP_LIKE(a, p, 'c')
+ABC	1
+abc	0
+SELECT a, REGEXP_LIKE(a, p, 'i') FROM t_colpat ORDER BY a;
+a	REGEXP_LIKE(a, p, 'i')
+ABC	1
+abc	1
+DROP TABLE t_colpat;
+#
+# 18f. u flag from a column (dynamic newline path)
+#      On Linux PCRE2's default newline is LF, so mu and m give
+#      the same result; the test exercises the u-from-column path
+#      and confirms no regression.
+#
+CREATE TABLE t_u (id INT, a VARCHAR(20), f VARCHAR(10));
+INSERT INTO t_u VALUES
+(1, CONCAT('a', CHAR(13), CHAR(10), 'b'), 'm'),
+(2, CONCAT('a', CHAR(13), CHAR(10), 'b'), 'mu');
+SELECT id, REGEXP_LIKE(a, CONCAT('a', CHAR(36)), f) FROM t_u ORDER BY id;
+id	REGEXP_LIKE(a, CONCAT('a', CHAR(36)), f)
+1	0
+2	0
+DROP TABLE t_u;
+#
+# 19. RLIKE with a non-constant pattern that fails to compile
+#      RLIKE returns NULL here (no DA error, statement does not
+#      abort) — the recompile() path uses send_error=false. This
+#      is the precedent the open question about ER_WRONG_ARGUMENTS
+#      for a non-constant match_type refers to.
+#
+CREATE TABLE t(a VARCHAR(10), p VARCHAR(10));
+INSERT INTO t VALUES ('abc', '(abc');
+SELECT a RLIKE p FROM t;
+a RLIKE p
+NULL
+DROP TABLE t;
+#
+# 20. Column match_type inside a generated column
+#      MySQL 8 accepts a column as the match_type argument in a
+#      generated column. This is the dump-restore case from
+#      MDEV-16599.
+#
+CREATE TABLE t_gen_flag (a VARCHAR(20), f VARCHAR(10),
+b INT AS (REGEXP_LIKE(a, 'b', f)) STORED);
+INSERT INTO t_gen_flag (a, f) VALUES ('ABC', 'c'), ('ABC', 'i'),
+('abc', 'c'), ('abc', 'i');
+SELECT a, f, b FROM t_gen_flag ORDER BY a, f;
+a	f	b
+ABC	c	0
+abc	c	1
+ABC	i	1
+abc	i	1
+DROP TABLE t_gen_flag;
+#
+# 21. default_regex_flags affects REGEXP_LIKE the same as RLIKE
+#
+SET default_regex_flags='MULTILINE';
+SELECT CONCAT('a', CHAR(10), 'b') REGEXP '^b',
+REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), '^b');
+CONCAT('a', CHAR(10), 'b') REGEXP '^b'	REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), '^b')
+1	1
+SELECT REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), '^b', 'c');
+REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), '^b', 'c')
+1
+SET default_regex_flags=DEFAULT;
+SET default_regex_flags='DOTALL';
+SELECT CONCAT('a', CHAR(10), 'b') REGEXP 'a.b',
+REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), 'a.b');
+CONCAT('a', CHAR(10), 'b') REGEXP 'a.b'	REGEXP_LIKE(CONCAT('a', CHAR(10), 'b'), 'a.b')
+1	1
+SET default_regex_flags=DEFAULT;
