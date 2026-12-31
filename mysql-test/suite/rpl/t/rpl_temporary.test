@@ -237,7 +237,10 @@ drop table t1,t2;
 create temporary table t3 (f int);
 sync_slave_with_master;
 
-# The server will now close done
+# Disconnect con2 so it cleans up its temporary tables before
+# future tests run
+--connection master
+--disconnect con2
 
 #
 # Bug#17284 erroneous temp table cleanup on slave

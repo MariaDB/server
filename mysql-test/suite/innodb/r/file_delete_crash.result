@@ -1,0 +1,65 @@
+#
+# MDEV-42485 Recovery fails to apply a FILE_DELETE record
+#
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+SET GLOBAL innodb_log_checkpoint_now=ON;
+SET debug_dbug='+d,crash_after_log_write_upto';
+DROP TABLE t1;
+ERROR HY000: Lost connection to server during query
+# restart
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+DROP TABLE t1;
+SET GLOBAL innodb_log_checkpoint_now=ON;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+SET debug_dbug='+d,crash_after_log_write_upto';
+DROP TABLE t1;
+ERROR HY000: Lost connection to server during query
+# restart
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+DROP TABLE t1;
+SET GLOBAL innodb_log_checkpoint_now=ON;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+DROP TABLE t1;
+CREATE TABLE t1 (a INT PRIMARY KEY, b VARCHAR(20)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,'one'),(2,'two'),(3,'three');
+# restart
+SELECT * FROM t1;
+a	b
+1	one
+2	two
+3	three
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+SET GLOBAL innodb_log_checkpoint_now=ON;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+DROP TABLE t1;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1);
+SET debug_dbug='+d,crash_after_log_write_upto';
+RENAME TABLE t1 TO t2;
+ERROR HY000: Lost connection to server during query
+# restart
+t1.ibd
+# restart
+SELECT * FROM t1;
+a
+1
+DROP TABLE t1;
+CREATE TABLE t1 (a INT PRIMARY KEY, b VARCHAR(20)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,'one'),(2,'two'),(3,'three');
+FLUSH TABLES t1 FOR EXPORT;
+UNLOCK TABLES;
+ALTER TABLE t1 DISCARD TABLESPACE;
+ALTER TABLE t1 IMPORT TABLESPACE;
+# restart
+SELECT * FROM t1;
+a	b
+1	one
+2	two
+3	three
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;

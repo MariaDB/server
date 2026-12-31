@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2000, 2019, Oracle and/or its affiliates.
-   Copyright (c) 2010, 2022, MariaDB
+   Copyright (c) 2010, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -889,9 +889,9 @@ bool mysql_write_frm(ALTER_PARTITION_PARAM_TYPE *lpt, uint flags)
       goto end;
     }
 
-    int error= writefile(shadow_frm_name, lpt->alter_info->db.str,
-                         lpt->alter_info->table_name.str,
-                         lpt->create_info->tmp_table(), frm.str, frm.length);
+    error= writefile(shadow_frm_name, lpt->alter_info->db.str,
+                     lpt->alter_info->table_name.str,
+                     lpt->create_info->tmp_table(), frm.str, frm.length);
     my_free(const_cast<uchar*>(frm.str));
 
     if (unlikely(error) ||
@@ -4897,11 +4897,6 @@ int create_table_impl(THD *thd,
   }
   else
   {
-    if (ddl_log_state_create)
-      ddl_log_create_table(ddl_log_state_create, create_info->db_type,
-                           &path, &db, &table_name, frm_only);
-    debug_crash_here("ddl_log_create_before_create_frm");
-
     alter_info->db= orig_db;
     alter_info->table_name= orig_table_name;
     file= mysql_create_frm_image(thd, create_info, alter_info,
@@ -4917,6 +4912,15 @@ int create_table_impl(THD *thd,
         deletefrm(path.str);
       goto err;
     }
+
+    /*
+      Must be after mysql_create_frm_image() which may set
+      create_info->db_type to partition_hton (MDEV-41809).
+    */
+    if (ddl_log_state_create)
+      ddl_log_create_table(ddl_log_state_create, create_info->db_type,
+                           &path, &db, &table_name, frm_only);
+    debug_crash_here("ddl_log_create_before_create_frm");
 
     if (thd->variables.keep_files_on_create)
       create_info->options|= HA_CREATE_KEEP_FILES;
@@ -11114,18 +11118,6 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
     my_error(ER_ROW_IS_REFERENCED, MYF(0));
     DBUG_RETURN(true);
   }
-
-  /*
-   If foreign key is added then check permission to access parent table.
-
-   In function "check_fk_parent_table_access", create_info->db_type is used
-   to identify whether engine supports FK constraint or not. Since
-   create_info->db_type is set here, check to parent table access is delayed
-   till this point for the alter operation.
-  */
-  if ((alter_info->flags & ALTER_ADD_FOREIGN_KEY) &&
-      check_fk_parent_table_access(thd, create_info, alter_info, *new_db))
-    DBUG_RETURN(true);
 
   /*
     If this is an ALTER TABLE and no explicit row type specified reuse

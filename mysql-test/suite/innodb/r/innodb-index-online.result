@@ -569,6 +569,58 @@ SELECT f3, f5 FROM t1 USE INDEX(v2);
 f3	f5
 4	1
 DROP TABLE t1;
+#
+# MDEV-37685 BtrBulk compression level changes during bulk load cause index inconsistency
+#
+SET @save_level = @@GLOBAL.innodb_compression_level;
+SET GLOBAL innodb_compression_level = 9;
+CREATE TABLE t1 (a INT PRIMARY KEY, b VARCHAR(100))
+ENGINE=InnoDB CHARSET=latin1 ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=1;
+INSERT INTO t1 SELECT seq, REPEAT('x', 100) FROM seq_1_to_20;
+connect  con1,localhost,root,,;
+SET DEBUG_SYNC = 'btr_bulk_finish_before_root SIGNAL top_done WAIT_FOR go';
+ALTER TABLE t1 ADD INDEX (b), ALGORITHM=INPLACE;
+connection default;
+SET DEBUG_SYNC = 'now WAIT_FOR top_done';
+SET GLOBAL innodb_compression_level = 0;
+SET DEBUG_SYNC = 'now SIGNAL go';
+connection con1;
+disconnect con1;
+connection default;
+SET GLOBAL innodb_compression_level = @save_level;
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
 SET DEBUG_SYNC = 'RESET';
+#
+# MDEV-38252 Fail online ALTER TABLE when DML cannot read a page of the table
+#
+CREATE TABLE t1 (id INT PRIMARY KEY AUTO_INCREMENT, c CHAR(1)) ENGINE=InnoDB;
+INSERT INTO t1 (c) VALUES ('a'),('b');
+connect  con_alter,localhost,root,,;
+SET DEBUG_SYNC='row_merge_after_scan SIGNAL scanned WAIT_FOR go';
+ALTER TABLE t1 ADD INDEX(c), ALGORITHM=INPLACE;
+connection default;
+SET DEBUG_SYNC='now WAIT_FOR scanned';
+SET @save_dbug=@@GLOBAL.debug_dbug;
+SET GLOBAL debug_dbug='+d,row_log_get_old_rec_fail';
+INSERT INTO t1 (c) VALUES ('t');
+SET GLOBAL debug_dbug=@save_dbug;
+SET DEBUG_SYNC='now SIGNAL go';
+connection con_alter;
+ERROR HY000: Index c is corrupted
+disconnect con_alter;
+connection default;
+SET DEBUG_SYNC='RESET';
+SELECT * FROM t1;
+id	c
+1	a
+2	b
+3	t
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
 SET GLOBAL innodb_monitor_enable  = default;
 SET GLOBAL innodb_monitor_disable = default;

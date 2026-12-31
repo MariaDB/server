@@ -3277,3 +3277,67 @@ drop table t1,t2;
 #
 # End of 10.4 tests
 #
+#
+# MDEV-42329 Assertion `(mem_root->flags & 4) == 0' failed in
+#            mysql_insert_select_prepare() on the second execution
+#            of INSERT ... VALUES ... UNION VALUES
+#
+CREATE TABLE t1 (id INT, c VARCHAR(10));
+CREATE TABLE t2 (id INT, c VARCHAR(10));
+INSERT INTO t2 VALUES (9, 'z');
+PREPARE s FROM 'INSERT INTO t1 (id, c) VALUES (2, ''a'') UNION VALUES (3, ''b'')';
+EXECUTE s;
+EXECUTE s;
+EXECUTE s;
+PREPARE s FROM 'INSERT INTO t1 VALUES (2, ''a'') UNION ALL VALUES (3, ''b'')';
+EXECUTE s;
+EXECUTE s;
+PREPARE s FROM 'INSERT INTO t1 VALUES (2, ''a'') UNION SELECT * FROM t2';
+EXECUTE s;
+EXECUTE s;
+PREPARE s FROM 'INSERT INTO t1 VALUES (9, ''z''), (4, ''d'') EXCEPT SELECT * FROM t2';
+EXECUTE s;
+EXECUTE s;
+PREPARE s FROM 'INSERT INTO t1 VALUES (9, ''z''), (4, ''d'') INTERSECT SELECT * FROM t2';
+EXECUTE s;
+EXECUTE s;
+PREPARE s FROM 'REPLACE INTO t1 VALUES (5, ''e'') UNION VALUES (6, ''f'')';
+EXECUTE s;
+EXECUTE s;
+DEALLOCATE PREPARE s;
+CREATE PROCEDURE p() INSERT INTO t1 VALUES (7, 'g') UNION VALUES (8, 'h')|
+CALL p();
+CALL p();
+DROP PROCEDURE p;
+SELECT * FROM t1 ORDER BY id;
+id	c
+2	a
+2	a
+2	a
+2	a
+2	a
+2	a
+2	a
+3	b
+3	b
+3	b
+3	b
+3	b
+4	d
+4	d
+5	e
+5	e
+6	f
+6	f
+7	g
+7	g
+8	h
+8	h
+9	z
+9	z
+9	z
+9	z
+DROP TABLE t1, t2;
+#
+# End of 11.4 tests
+#

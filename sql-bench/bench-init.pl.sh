@@ -60,7 +60,9 @@ $log_prog_args=join(" ", skip_arguments(\@ARGV,"comments","cmp","server",
 					"use-old-results","skip-test",
 					"optimization","hw",
 					"machine", "dir", "suffix", "log"));
-GetOptions("skip-test=s","comments=s","cmp=s","server=s","user=s","host=s","database=s","password=s","loop-count=i","row-count=i","skip-create","skip-delete","verbose","fast-insert","lock-tables","debug","fast","force","field-count=i","regions=i","groups=i","time-limit=i","log","use-old-results","machine=s","dir=s","suffix=s","help","odbc","small-test","small-tables","small-key-tables","stage=i","threads=i","random","old-headers","die-on-errors","create-options=s","hires","tcpip","silent","optimization=s","hw=s","socket=s","connect-options=s","connect-command=s","only-missing-tests","temporary-tables") || usage();
+GetOptions("skip-test=s","comments=s","cmp=s","server=s","user=s","host=s","database=s","password=s","loop-count=i","row-count=i","skip-create","skip-delete|skip-drop","verbose","fast-insert","lock-tables","debug","fast","force","field-count=i","regions=i","groups=i","time-limit=i","log","use-old-results","machine=s","dir=s","suffix=s","help","odbc","small-test","small-tables","small-key-tables","stage=i","threads=i","random","old-headers","die-on-errors","create-options=s","hires","tcpip","silent","optimization=s","hw=s","socket=s","connect-options=s","connect-command=s","only-missing-tests","temporary-tables",
+           "json-sizes=s","json-types=s","json-tests=s","max-rows=i",
+           "max-table-size=s") || usage();
 
 usage() if ($opt_help);
 $server=get_server($opt_server,$opt_host,$opt_database,$opt_odbc,
@@ -76,7 +78,7 @@ if ($opt_threads != -1)
 
 if ($opt_hires)
 {
-  eval "use Time::HiRes;";
+  eval "use Time::HiRes; use Benchmark ':hireswallclock';";
 }
 
 {
@@ -542,12 +544,30 @@ All benchmarks takes the following options:
 --silent
   Don't print info about the server when starting test.
 
---skip-delete
+--skip-delete, --skip-drop
   This is a test specific option that is only used when debugging a test.
   This will keep the test tables after the test is run.
 
 --skip-test=test1[,test2,...]
   For run-all-programs;  Don\'t execute the named tests.
+
+--json-sizes=size[,size...]   (test-json)
+  Only use JSON tables of the given sizes: 1K,4K,16K,64K,128K,1M,2M and
+  32M. In the tags and table names they are 00001K ... 32000K, which can
+  also be used here. 'all' uses all sizes. The default is 1K,128K,1M,32M.
+
+--json-tests=regexp   (test-json)
+  Only run the tests whose tag matches the regexp.
+
+--json-types=type[,type...]   (test-json)
+  Only use JSON tables of the given types: 1,2,5 (depth) and array.
+  'all' uses all types. The default is 1,5,array.
+
+--max-rows=#   (test-json)
+  Max number of rows in a JSON test table.
+
+--max-table-size=#   (test-json)
+  Max size of the JSON data in a test table. Can use K, M and G.
 
 --small-test
   This runs some tests with smaller limits to get a faster test.

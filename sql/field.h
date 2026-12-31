@@ -4661,6 +4661,33 @@ public:
     memcpy(ptr+packlength, &tmp, sizeof(char*));
     return 0;
   }
+  /**
+     Move the blob data of the current row out of Field_blob::value, by
+     exchanging "value" with the buffer "to" (no copy).
+
+     A storage engine can call it after store_text(). Otherwise the next
+     store() into the field reallocates or overwrites "value", and a copy
+     of the row (e.g. record[1] for UPDATE) points to freed or changed
+     memory (MDEV-29459). The data stays valid in "to" until the engine
+     reads the next row. Nothing is exchanged if the data of the field is
+     not in "value", e.g. an empty value, which store() does not put there.
+
+     @note Binary_string::swap() does not exchange "thread_specific", and
+     my_realloc() asserts that it matches the buffer. This is safe as long
+     as neither "value" nor "to" uses set_thread_specific().
+
+     @param to    A buffer owned by the caller, for this column
+  */
+  void swap_value_with(Binary_string *to)
+  {
+    DBUG_ASSERT(to);
+    const uchar *data= get_ptr();
+    if (data && data == reinterpret_cast<const uchar*>(value.ptr()))
+    {
+      DBUG_ASSERT(value.is_thread_specific() == to->is_thread_specific());
+      value.Binary_string::swap(*to);
+    }
+  }
   void swap(String &inout, bool set_read_value)
   {
     if (set_read_value)
@@ -4707,6 +4734,11 @@ public:
     TABLE::restore_blob_values() (or drops the moved buffers with
     TABLE::free_blob_values()). With with_stored this also covers stored
     generated blobs.
+
+    TABLE::remember_all_blob_values() and TABLE::restore_all_blob_values()
+    do the same for all blob fields, normal and generated. They are used
+    when a BEFORE INSERT trigger can assign any blob while a saved record
+    points into 'value'.
 
     handler::check_duplicate_long_entry_key() reads rows in between, and
     each read swaps, so it swaps back after each read: 'read_value' keeps
@@ -4761,6 +4793,8 @@ public:
                                            bool with_stored);
   friend void TABLE::restore_blob_values(String *blob_storage,
                                           bool with_stored);
+  friend void TABLE::remember_all_blob_values(String *blob_storage);
+  friend void TABLE::restore_all_blob_values(String *blob_storage);
 };
 
 

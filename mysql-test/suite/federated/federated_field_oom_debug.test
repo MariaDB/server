@@ -1,0 +1,60 @@
+--source include/have_debug.inc
+--source include/federated.inc
+
+--echo #
+--echo # MDEV-29459 FEDERATED reads a row with a field that cannot store its value
+--echo #
+--echo # Field_varstring_compressed::store() and Field_blob::store() return -1
+--echo # and leave the field empty when they cannot allocate memory. The engine
+--echo # must fail the statement instead of returning a row with an empty value.
+--echo # open() must fail if the buffers of the handler cannot be allocated.
+--echo #
+
+connection slave;
+CREATE TABLE federated.t1 (i INT PRIMARY KEY, v VARCHAR(100) COMPRESSED, b BLOB);
+INSERT INTO federated.t1 VALUES (1, 'one', 'x'), (2, 'two', 'y');
+
+connection master;
+--replace_result $SLAVE_MYPORT SLAVE_PORT
+eval CREATE TABLE federated.t1 (i INT PRIMARY KEY, v VARCHAR(100) COMPRESSED, b BLOB)
+  ENGINE=FEDERATED
+  CONNECTION='mysql://root@127.0.0.1:$SLAVE_MYPORT/federated/t1';
+
+SET debug_dbug='+d,simulate_compress_oom';
+--error ER_OUT_OF_RESOURCES
+SELECT * FROM federated.t1;
+--error ER_OUT_OF_RESOURCES
+SELECT * FROM federated.t1 WHERE i=1;
+--error ER_OUT_OF_RESOURCES
+UPDATE federated.t1 SET b= CONCAT(b, v) ORDER BY i;
+SET debug_dbug='-d,simulate_compress_oom';
+
+--echo # The same for a BLOB column
+SET debug_dbug='+d,simulate_blob_oom';
+--error ER_OUT_OF_RESOURCES
+SELECT * FROM federated.t1;
+--error ER_OUT_OF_RESOURCES
+SELECT * FROM federated.t1 WHERE i=1;
+--error ER_OUT_OF_RESOURCES
+UPDATE federated.t1 SET v= CONCAT(v, b) ORDER BY i;
+SET debug_dbug='-d,simulate_blob_oom';
+
+--echo # The same when the buffers cannot be allocated in open()
+FLUSH TABLES;
+SET debug_dbug='+d,simulate_field_buffers_oom';
+--error ER_OUT_OF_RESOURCES
+SELECT * FROM federated.t1;
+--error ER_OUT_OF_RESOURCES
+UPDATE federated.t1 SET b= 'z';
+SET debug_dbug='-d,simulate_field_buffers_oom';
+
+--echo # The failed statements changed nothing, later statements work
+SELECT * FROM federated.t1 ORDER BY i;
+UPDATE federated.t1 SET b= CONCAT(b, '!');
+SELECT * FROM federated.t1 ORDER BY i;
+
+connection slave;
+DROP TABLE federated.t1;
+connection master;
+DROP TABLE federated.t1;
+--source include/federated_cleanup.inc

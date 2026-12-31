@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2017, Oracle and/or its affiliates.
-   Copyright (c) 2008, 2022, MariaDB
+   Copyright (c) 2008, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -40,6 +40,7 @@
 #include "discover.h"
 #include "mdl.h"                 // MDL_wait_for_graph_visitor
 #include "sql_view.h"
+#include "sql_insert.h"         // vers_insert_history_row
 #include "rpl_filter.h"
 #include "sql_cte.h"
 #include "ha_sequence.h"
@@ -645,7 +646,7 @@ enum open_frm_error open_table_def(THD *thd, TABLE_SHARE *share, uint flags)
   File file;
   uchar *buf;
   uchar head[FRM_HEADER_SIZE];
-  char	path[FN_REFLEN];
+  char	path[FN_REFLEN + 1];
   size_t frmlen, read_length;
   uint length;
   DBUG_ENTER("open_table_def");
@@ -654,21 +655,30 @@ enum open_frm_error open_table_def(THD *thd, TABLE_SHARE *share, uint flags)
 
   share->error= OPEN_FRM_OPEN_ERROR;
 
-  length=(uint) (strxmov(path, share->normalized_path.str, reg_ext, NullS) -
-                 path);
-  if (flags & GTS_FORCE_DISCOVERY)
+  if (share->normalized_path.length + reg_ext_length > FN_REFLEN)
   {
-    const char *path2= share->normalized_path.str;
-    DBUG_ASSERT(flags & GTS_TABLE);
-    DBUG_ASSERT(flags & GTS_USE_DISCOVERY);
-    /* Delete .frm and .par files */
-    mysql_file_delete_with_symlink(key_file_frm, path2, reg_ext, MYF(0));
-    mysql_file_delete_with_symlink(key_file_partition_ddl_log, path2, PAR_EXT,
-                                   MYF(0));
+    /* CREATE TABLE refuses such paths, the frm cannot exist */
+    my_errno= ENOENT;
     file= -1;
   }
   else
-    file= mysql_file_open(key_file_frm, path, O_RDONLY | O_SHARE, MYF(0));
+  {
+    length=(uint) (strxmov(path, share->normalized_path.str, reg_ext, NullS) -
+                   path);
+    if (flags & GTS_FORCE_DISCOVERY)
+    {
+      const char *path2= share->normalized_path.str;
+      DBUG_ASSERT(flags & GTS_TABLE);
+      DBUG_ASSERT(flags & GTS_USE_DISCOVERY);
+      /* Delete .frm and .par files */
+      mysql_file_delete_with_symlink(key_file_frm, path2, reg_ext, MYF(0));
+      mysql_file_delete_with_symlink(key_file_partition_ddl_log, path2,
+                                     PAR_EXT, MYF(0));
+      file= -1;
+    }
+    else
+      file= mysql_file_open(key_file_frm, path, O_RDONLY | O_SHARE, MYF(0));
+  }
 
   if (file < 0)
   {
@@ -3792,9 +3802,13 @@ ret:
   thd->variables.character_set_client= old_cs;
   if (unlikely(thd->is_error() || error))
   {
-    thd->clear_error();
-    my_error(ER_SQL_DISCOVER_ERROR, MYF(0), hton_name(hton)->str,
-             db.str, table_name.str, sql_copy);
+    /* Keep the kill error, the table definition is not broken. */
+    if (!parser_state.m_lip.stopped_on_kill)
+    {
+      thd->clear_error();
+      my_error(ER_SQL_DISCOVER_ERROR, MYF(0), hton_name(hton)->str,
+               db.str, table_name.str, sql_copy);
+    }
     DBUG_RETURN(HA_ERR_GENERIC);
   }
   /* Treat the table as normal table from binary logging point of view */
@@ -4160,7 +4174,12 @@ unpack_vcol_info_from_frm(THD *thd, TABLE *table,
 
   error= parse_sql(thd, &parser_state, NULL);
   if (unlikely(error))
+  {
+    /* The kill error is reported, the .frm is not corrupted. */
+    if (parser_state.m_lip.stopped_on_kill)
+      *error_reported= true;
     goto end;
+  }
 
   if ((sequence= lex.current_select->table_list.first[0].next_global))
   {
@@ -4668,6 +4687,16 @@ partititon_err:
         */
         error_reported= TRUE;
       }
+      else if (thd->is_error() &&
+               thd->get_stmt_da()->sql_errno() == uint(thd->killed_errno()))
+      {
+        /*
+          The kill error is reported, the .frm is not corrupted.
+          mysql_unpack_partition() does not return stopped_on_kill, so the
+          reported error is checked.
+        */
+        error_reported= true;
+      }
       goto err;
     }
   }
@@ -4995,7 +5024,7 @@ void free_field_buffers_larger_than(TABLE *table, uint32 size)
 void open_table_error(TABLE_SHARE *share, enum open_frm_error error,
                       int db_errno)
 {
-  char buff[FN_REFLEN];
+  char buff[FN_REFLEN + 1];
   const myf errortype= ME_ERROR_LOG;  // Write fatals error to log
   DBUG_ENTER("open_table_error");
   DBUG_PRINT("info", ("error: %d  db_errno: %d", error, db_errno));
@@ -5010,7 +5039,8 @@ void open_table_error(TABLE_SHARE *share, enum open_frm_error error,
       my_error(ER_NO_SUCH_TABLE, MYF(0), share->db.str, share->table_name.str);
     else
     {
-      strxmov(buff, share->normalized_path.str, reg_ext, NullS);
+      strxnmov(buff, sizeof(buff)-1, share->normalized_path.str, reg_ext,
+               NullS);
       my_error((db_errno == EMFILE) ? ER_CANT_OPEN_FILE : ER_FILE_NOT_FOUND,
                errortype, buff, db_errno);
     }
@@ -5032,11 +5062,13 @@ void open_table_error(TABLE_SHARE *share, enum open_frm_error error,
     DBUG_ASSERT(0); // open_table_error() is never called for this one
     break;
   case OPEN_FRM_CORRUPTED:
-    strxmov(buff, share->normalized_path.str, reg_ext, NullS);
+    strxnmov(buff, sizeof(buff)-1, share->normalized_path.str, reg_ext,
+             NullS);
     my_error(ER_NOT_FORM_FILE, errortype, buff);
     break;
   case OPEN_FRM_READ_ERROR:
-    strxmov(buff, share->normalized_path.str, reg_ext, NullS);
+    strxnmov(buff, sizeof(buff)-1, share->normalized_path.str, reg_ext,
+             NullS);
     my_error(ER_ERROR_ON_READ, errortype, buff, db_errno);
     break;
   case OPEN_FRM_NEEDS_REBUILD:
@@ -6009,6 +6041,7 @@ void TABLE::init(THD *thd, TABLE_LIST *tl)
   null_row= 0;
   maybe_null= 0;
   force_index= 0;
+  force_index_join= 0;
   force_index_order= 0;
   force_index_group= 0;
   status= STATUS_NO_RECORD;
@@ -8569,8 +8602,8 @@ static inline bool is_remembered_blob(const Field *field, bool with_stored)
   overwrite the buffers that a saved record points to.
 
   Used by InnoDB when it computes virtual fields for its internal records,
-  by handler::check_duplicate_long_entry_key(), TABLE::delete_row(),
-  vers_insert_history_row() and TABLE::period_make_insert().
+  by handler::check_duplicate_long_entry_key(), TABLE::delete_row() and
+  vers_insert_history_row().
 
   @param with_stored  Also move the values of stored generated blob fields.
                       blob_storage must hold s->virtual_fields values, else
@@ -8611,6 +8644,196 @@ void TABLE::restore_blob_values(String *blob_storage, bool with_stored)
       blob->value.free();
       memcpy((void*) &blob->value, (void*) blob_storage, sizeof(blob->value));
       blob_storage++;
+    }
+  }
+}
+
+
+/**
+  Find if UPDATE, multi-table UPDATE or INSERT ... ON DUPLICATE KEY UPDATE
+  changes the current row of a TIMESTAMP versioned table.
+
+  The row is the same if it already has the ROW_START of the statement
+  (e.g. an earlier statement with a fixed @@timestamp) and the assigned
+  columns have the same values. Some engines find it too and
+  ha_update_row() returns HA_ERR_RECORD_IS_THE_SAME, but others do not.
+
+  ROW_START of record[0] is changed for the comparison and restored.
+
+  @retval true   the row changes
+  @retval false  the row is the same
+*/
+
+bool TABLE::vers_timestamp_record_is_changed()
+{
+  DBUG_ASSERT(versioned_write(VERS_TIMESTAMP));
+  Field *row_start= vers_start_field();
+  /*
+    ROW_START has an explicit value if the statement assigns it, which a
+    multi-table UPDATE does not reject: the value is stored (MDEV-44415).
+    The engine decides if the row is changed.
+  */
+  if (row_start->has_explicit_value() || compare_record_fields())
+    return true;
+  /*
+    The new ROW_START is the time of the statement. It is not always in the
+    record yet: multi_update::do_updates() sets the system fields after the
+    comparison. Put it into the record to compare with the old value, and
+    restore the record.
+  */
+  uchar *new_ptr= row_start->ptr;
+  uchar *old_ptr= new_ptr + s->rec_buff_length;
+  uchar saved[STRING_BUFFER_TIMESTAMP_BINARY_SIZE];
+  DBUG_ASSERT(row_start->pack_length() <= sizeof(saved));
+  memcpy(saved, new_ptr, row_start->pack_length());
+  if (row_start->set_time())
+    DBUG_ASSERT(0);
+  bool changed= memcmp(new_ptr, old_ptr, row_start->pack_length()) != 0;
+  memcpy(new_ptr, saved, row_start->pack_length());
+  return changed;
+}
+
+
+/**
+  Find if the row of UPDATE, multi-table UPDATE or INSERT ... ON DUPLICATE
+  KEY UPDATE is changed, before the engine is asked to update it.
+
+  A row that has not changed is not updated: the records are compared if
+  they are comparable, and the row of a TIMESTAMP versioned table is found
+  to be the same by vers_timestamp_record_is_changed(). Otherwise the row
+  is assumed to be changed. Some engines find an unchanged row themselves
+  and ha_update_row() returns HA_ERR_RECORD_IS_THE_SAME; others update it.
+
+  @param can_compare_record  the result of records_are_comparable(): the
+                             records can be compared
+
+  @retval true   the row changes
+  @retval false  the row is the same
+*/
+
+bool TABLE::record_is_changed(bool can_compare_record)
+{
+  if (can_compare_record)
+    return compare_record_fields();
+  if (versioned_write(VERS_TIMESTAMP))
+    return vers_timestamp_record_is_changed();
+  return true;
+}
+
+
+/**
+  Inserts the history row of a TIMESTAMP versioned table, if it has a
+  lifetime (ROW_START < ROW_END): saves the new row (record[0]) into
+  record[2], calls vers_insert_history_row() and restores the new row.
+
+  @param inserted  if not NULL, it is increased if the history row is written
+
+  @return the error of ha_write_row(), or 0
+*/
+
+int TABLE::vers_timestamp_insert_history_row(ha_rows *inserted)
+{
+  bool written;
+  store_record(this, record[2]);
+  int error= ::vers_insert_history_row(this, &written);
+  restore_record(this, record[2]);
+  if (!error && written && inserted)
+    ++*inserted;
+  return error;
+}
+
+
+/**
+  Adds the history row of an updated row of a versioned table to counter.
+
+  With TIMESTAMP versioning the server inserts the history row, and counts it
+  if it is written (see vers_timestamp_insert_history_row()).
+
+  With TRX_ID versioning the engine writes the history row by itself and does
+  not report it. It does not write it if the transaction has versioned the
+  row already, so the row is counted also when no history row is written
+  (MDEV-44157).
+
+  @param counter  increased by the history row
+
+  @return the error of ha_write_row(), or 0
+*/
+
+int TABLE::vers_count_insert_history_row(ha_rows *counter)
+{
+  if (versioned(VERS_TIMESTAMP))
+    return vers_timestamp_insert_history_row(counter);
+  DBUG_ASSERT(versioned(VERS_TRX_ID));
+  ++*counter;
+  return 0;
+}
+
+
+/*
+  Move Field_blob::value of all blob fields, normal and generated (virtual
+  and stored), into blob_storage, leaving value empty. Unlike
+  remember_blob_values(), this also covers normal blob fields.
+
+  Used by TABLE::period_make_insert(): a row saved with store_record()
+  points to the blob buffers of Field_blob::value, and a BEFORE INSERT
+  trigger that assigns a blob frees the buffer that the saved row uses.
+
+  A table with BEFORE triggers has a copy of every NOT NULL field in
+  Table_triggers_list::nullable_fields() (it can be set to NULL by
+  a trigger). The assignments of the UPDATE and of the triggers are done
+  through the copy, and the copy has its own Field_blob::value. So the values
+  of these copies are moved too.
+
+  @param blob_storage  must hold 2 * s->blob_fields values
+*/
+
+void TABLE::remember_all_blob_values(String *blob_storage)
+{
+  for (uint i= 0; i < s->blob_fields; i++)
+  {
+    Field_blob *blob= (Field_blob*) field[s->blob_field[i]];
+    memcpy((void*) &blob_storage[i], (void*) &blob->value,
+           sizeof(blob->value));
+    blob->value.release();
+
+    /* The value of the copy, or an empty value if there is no copy */
+    Field_blob *copy= blob;
+    if (triggers && triggers->nullable_fields())
+      copy= (Field_blob*) triggers->nullable_fields()[s->blob_field[i]];
+    String *saved= &blob_storage[s->blob_fields + i];
+    if (copy != blob)
+    {
+      memcpy((void*) saved, (void*) &copy->value, sizeof(copy->value));
+      copy->value.release();
+    }
+    else
+      bzero((void*) saved, sizeof(*saved));
+  }
+}
+
+
+/*
+  Free what was put into Field_blob::value since remember_all_blob_values()
+  and move the stored values back
+*/
+
+void TABLE::restore_all_blob_values(String *blob_storage)
+{
+  for (uint i= 0; i < s->blob_fields; i++)
+  {
+    Field_blob *blob= (Field_blob*) field[s->blob_field[i]];
+    blob->value.free();
+    memcpy((void*) &blob->value, (void*) &blob_storage[i],
+           sizeof(blob->value));
+
+    Field_blob *copy= blob;
+    if (triggers && triggers->nullable_fields())
+      copy= (Field_blob*) triggers->nullable_fields()[s->blob_field[i]];
+    if (copy != blob)
+    {
+      copy->value.free();
+      memcpy((void*) &copy->value, (void*) &blob_storage[s->blob_fields + i],
+             sizeof(copy->value));
     }
   }
 }
@@ -9037,6 +9260,28 @@ void TABLE_LIST::reinit_before_use(THD *thd)
     were closed in the end of previous prepare or execute call.
   */
   table= 0;
+  /*
+    linked_table points into the owner's internal_tables list, built the
+    last time the owner was opened.
+
+    That list lives on the owner's TABLE object. Once the owner is
+    closed, that TABLE object is freed, and so is the list. linked_table
+    then points to freed memory.
+
+    relink_internal_tables() (sql_base.cc) fixes linked_table up again,
+    but only while processing the owner itself, earlier in this same
+    execution. If the owner's open is skipped this round, it never runs,
+    and linked_table stays stale.
+
+    open_table() writes through linked_table whenever it is not NULL.
+    A stale linked_table there is a write to freed memory.
+
+    So: clear it here, before the owner is processed again. Either
+    relink_internal_tables() sets it to the new list this round, or it
+    stays NULL and open_table() skips the write.
+  */
+  if (linked_table_owner)
+    linked_table= nullptr;
   /* Reset is_schema_table_processed value(needed for I_S tables */
   schema_table_state= NOT_PROCESSED;
 
@@ -9678,18 +9923,26 @@ int TABLE::period_make_insert(Item *src, Field *dst)
 
   ulonglong prev_insert_id= file->next_insert_id;
   String *blob_storage= NULL;
+  /*
+    The storage for the saved blob values: two Strings for every blob
+    (see remember_all_blob_values()). It can be big (a table can have
+    thousands of blob columns), so it is allocated on the stack only if it
+    is small. It must be released with the same size.
+  */
+  const size_t blob_storage_size= sizeof(String) * 2 * s->blob_fields;
+  if (s->blob_fields &&
+      !(blob_storage= (String *) my_safe_alloca(blob_storage_size)))
+    return 1;
   store_record(this, record[1]);
   /*
     update_generated_fields() computes generated blobs into
-    Field_blob::value, which may hold the generated blobs of the row saved by
-    the caller (the new row of UPDATE FOR PORTION OF in record[2]). Keep them
-    while the inserted row is in record[0].
+    Field_blob::value, and a BEFORE INSERT trigger may assign any blob. Both
+    can overwrite the buffers that the row saved by the caller (the new row
+    of UPDATE FOR PORTION OF in record[2]) points to. Keep the values of all
+    blobs while the inserted row is in record[0].
   */
-  if (vfield)
-  {
-    blob_storage= (String *) alloca(sizeof(String) * s->virtual_fields);
-    remember_blob_values(blob_storage, true);
-  }
+  if (blob_storage)
+    remember_all_blob_values(blob_storage);
   int res= src->save_in_field(dst, true);
 
   if (likely(!res))
@@ -9699,8 +9952,20 @@ int TABLE::period_make_insert(Item *src, Field *dst)
   }
 
   if (likely(!res) && triggers)
+  {
     res= triggers->process_triggers(thd, TRG_EVENT_INSERT,
                                     TRG_ACTION_BEFORE, true);
+    /*
+      Re-calculate virtual fields to cater for cases when base columns are
+      updated by the trigger, like fill_record_n_invoke_before_triggers()
+      does for a plain INSERT.
+
+      Merge note: in newer versions, do this after the trg_skip_row
+      early return.
+    */
+    if (likely(!res) && vfield)
+      res= update_virtual_fields(file, VCOL_UPDATE_FOR_WRITE);
+  }
 
   if (likely(!res))
     res = file->ha_write_row(record[0]);
@@ -9709,8 +9974,18 @@ int TABLE::period_make_insert(Item *src, Field *dst)
     res= triggers->process_triggers(thd, TRG_EVENT_INSERT,
                                     TRG_ACTION_AFTER, true);
 
+  /*
+    Merge note: newer versions have trg_skip_row (a BEFORE INSERT trigger
+    skips the row). Do not return early: add !trg_skip_row to the conditions
+    of the steps above that must not run for a skipped row, so that the
+    cleanup below (restore_all_blob_values(), my_safe_afree()) is the only
+    exit and is done for a skipped row too.
+  */
   if (blob_storage)
-    restore_blob_values(blob_storage, true);
+  {
+    restore_all_blob_values(blob_storage);
+    my_safe_afree(blob_storage, blob_storage_size);
+  }
   restore_record(this, record[1]);
   if (res)
     file->restore_auto_increment(prev_insert_id);

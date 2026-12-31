@@ -100,7 +100,6 @@ SET GLOBAL innodb_max_dirty_pages_pct=0.0;
 
 SET SESSION debug_sync = "now SIGNAL signal.wsrep_donor_state";
 SET GLOBAL debug_dbug = "";
-SET debug_sync='RESET';
 
 --connection node_1
 
@@ -118,6 +117,7 @@ SET debug_sync='RESET';
 --connection node_1
 --let $wait_condition = SELECT VARIABLE_VALUE = 2 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size'
 --source include/wait_condition.inc
+SET debug_sync='RESET';
 
 --connection node_2
 

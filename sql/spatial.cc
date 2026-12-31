@@ -1024,6 +1024,8 @@ static int read_point_from_json(json_engine_t *je, bool er_on_3D,
 
   if (je->s.error != 0)
     return 1;
+  if (n_coord < 2)     // a position needs x and y
+    goto bad_coordinates;
   if (n_coord <= 2 || !er_on_3D)
     return 0;
   je->s.error= Geometry::GEOJ_DIMENSION_NOT_SUPPORTED;
@@ -1211,8 +1213,7 @@ int Gis_point::spherical_distance_multipoints(Geometry *g, const double r,
                                               double *result, int *err)
 {  
   uint32 num_of_points2;
-    // To find the minimum radius it cannot be greater than Earth radius
-  double res= 6370986.0;
+  double res= DBL_MAX;
   double temp_res= 0.0;
   const uint32 len= 4 + WKB_HEADER_SIZE + POINT_DATA_SIZE + 1;
   char s[len];
@@ -2164,10 +2165,22 @@ bool Gis_multi_point::init_from_wkt(Gis_read_stream *trs, String *wkb)
   uint32 n_points= 0;
   uint32 np_pos= wkb->length();
   Gis_point p;
+  char next_sym;
 
   if (wkb->reserve(4, 512))
     return 1;
   wkb->length(wkb->length()+4);			// Reserve space for points
+
+  /*
+    The OGC WKT grammar puts each point of a MULTIPOINT in its own
+    parentheses, as in MULTIPOINT((0 0),(1 1)), but ST_AsText writes
+    MULTIPOINT(0 0,1 1).  The form of the first point applies to every
+    point in the list, and a list mixing the two forms, such as
+    MULTIPOINT((0 0),1 1), is an error.
+  */
+  if (!(next_sym= trs->next_symbol()))
+    return 1;
+  const bool bracketed= next_sym == '(';
 
   for (;;)
   {
@@ -2175,7 +2188,9 @@ bool Gis_multi_point::init_from_wkt(Gis_read_stream *trs, String *wkb)
       return 1;
     wkb->q_append((char) wkb_ndr);
     wkb->q_append((uint32) wkb_point);
-    if (p.init_from_wkt(trs, wkb))
+    if ((bracketed && trs->check_next_symbol('(')) ||
+        p.init_from_wkt(trs, wkb) ||
+        (bracketed && trs->check_next_symbol(')')))
       return 1;
     n_points++;
     if (trs->skip_char(','))			// Didn't find ','
@@ -2419,8 +2434,7 @@ int Gis_multi_point::spherical_distance_multipoints(Geometry *g, const double r,
   const uint32 len= 4 + WKB_HEADER_SIZE + POINT_DATA_SIZE + 1;
   // Check how many points are stored in Multipoints
   uint32 num_of_points1, num_of_points2;
-  // To find the minimum radius it cannot be greater than Earth radius
-  double res= 6370986.0;
+  double res= DBL_MAX;
 
   /* From Item_func_sphere_distance::spherical_distance_points,
      we are sure that there will be multiple points and we have to construct
@@ -2450,12 +2464,6 @@ int Gis_multi_point::spherical_distance_multipoints(Geometry *g, const double r,
     temp= Geometry::construct(&buff_temp, s, len);
     if (!temp)
       return 1;
-    // Optimization for single Multipoint
-    if (num_of_points2 == 1)
-    {
-      *result= static_cast<Gis_point *>(temp)->calculate_haversine(g, r, err);
-      return 0;
-    }
     for (uint32 j=1; j<= num_of_points2; j++)
     {
       Geometry_buffer buff_temp2;

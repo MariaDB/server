@@ -91,6 +91,25 @@ use if $^O eq "MSWin32", "threads::shared";
 
 my $win32_spawn_lock :shared;
 
+#
+# Read the last line of a file while no process can be spawned.
+# On Windows the mtr workers are threads of one process, and a handle
+# open in one worker is inherited by a process spawned by another
+# worker, which keeps the file from being deleted until it exits.
+#
+sub read_last_line {
+  my ($file)= @_;
+  lock($win32_spawn_lock);
+  open(my $fh, "<:raw", $file) or return undef;
+  # One read, the file can be rewritten concurrently
+  my $n= sysread($fh, my $buf, 65536);
+  close $fh;
+  return undef unless $n;
+  croak("$file is too large") if $n >= 65536;
+  $buf =~ s/\r\n/\n/g;
+  my @lines= split(/^/, $buf);
+  return $lines[-1];
+}
 
 #
 # Create a new process

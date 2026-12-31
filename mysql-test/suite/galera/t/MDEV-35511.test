@@ -19,12 +19,19 @@ INSERT INTO t1 VALUES (1);
 --let $wait_condition = SELECT COUNT(*) = 1 FROM test.t1;
 --source include/wait_condition.inc
 
+# The audit plugin logs a query only after the result has been sent to the
+# client, so the last statement can still be missing from the log when the
+# client already has the result. A connection does not start the next
+# statement before it is done with the previous one. Turn the logging off,
+# this statement is still logged. The query after it is not, because the
+# logging is already off when it starts, and when it starts the log has
+# everything that is expected.
+SET GLOBAL server_audit_logging=DEFAULT;
+--let $barrier = `SELECT 1`
+
 --echo # Now checking the audit log
 --replace_regex /[0-9]* [0-9][0-9]:[0-9][0-9]:[0-9][0-9]\,[^,]*\,/TIME,HOSTNAME,/ /\,[1-9][0-9]*\,/,1,/ /\,[1-9][0-9]*/,ID/
 cat_file $MYSQLD_DATADIR/server_audit.log;
-
---echo # resetting the test state
-SET GLOBAL server_audit_logging=DEFAULT;
 
 --connection node_1
 DROP TABLE t1;

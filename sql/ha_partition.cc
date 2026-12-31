@@ -7216,6 +7216,24 @@ void ha_partition::swap_blobs(uchar * rec_buf, Ordered_blob_storage ** storage, 
 {
   uint *ptr, *end;
   uint blob_n= 0;
+  if (keyread_enabled())
+  {
+    /*
+      keyread fills only index columns, and a blob is never one of them
+      (BLOB and long unique hash keys never get part_of_key, see table.cc).
+      Mark the blobs as unset, so MSAN or Valgrind reports any read of them.
+    */
+#ifdef HAVE_MEM_CHECK
+    for (ptr= table->s->blob_field, end= ptr + table->s->blob_fields;
+         ptr != end; ++ptr)
+    {
+      Field *blob= table->field[*ptr];
+      MEM_UNDEFINED(rec_buf + blob->offset(table->record[0]),
+                    blob->pack_length());
+    }
+#endif
+    return;
+  }
   table->move_fields(table->field, rec_buf, table->record[0]);
   for (ptr= table->s->blob_field, end= ptr + table->s->blob_fields;
        ptr != end; ++ptr, ++blob_n)
@@ -9418,35 +9436,19 @@ int ha_partition::extra(enum ha_extra_function operation)
     m_extra_cache_part_id= NO_CURRENT_PART_ID;
     DBUG_RETURN(ret);
   }
+  case HA_EXTRA_IGNORE_NO_KEY:
+  case HA_EXTRA_NO_IGNORE_NO_KEY:
+    break;
   case HA_EXTRA_WRITE_CACHE:
-  {
     m_extra_cache= FALSE;
     m_extra_cache_size= 0;
     m_extra_prepare_for_update= FALSE;
     m_extra_cache_part_id= NO_CURRENT_PART_ID;
-    DBUG_RETURN(loop_partitions(extra_cb, &operation));
-  }
-  case HA_EXTRA_IGNORE_NO_KEY:
-  case HA_EXTRA_NO_IGNORE_NO_KEY:
-  {
-    /*
-      Ignore as these are specific to NDB for handling
-      idempotency
-     */
-    break;
-  }
+    /* fall through */
   case HA_EXTRA_WRITE_CAN_REPLACE:
   case HA_EXTRA_WRITE_CANNOT_REPLACE:
-  {
-    /*
-      Informs handler that write_row() can replace rows which conflict
-      with row being inserted by PK/unique key without reporting error
-      to the SQL-layer.
-
-      At this time, this is safe by limitation of ha_partition
-    */
-    DBUG_RETURN(loop_partitions(extra_cb, &operation));
-  }
+  case HA_EXTRA_WRITE_IS_REPLACE:
+  case HA_EXTRA_FLUSH_BULK_INSERT:
     /* Category 7), used by federated handlers */
   case HA_EXTRA_INSERT_WITH_UPDATE:
     DBUG_RETURN(loop_partitions(extra_cb, &operation));

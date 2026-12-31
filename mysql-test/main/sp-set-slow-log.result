@@ -1,0 +1,76 @@
+#
+# A SET statement which assigns to a user or system variable, and uses
+# a routine variable, shows garbled text in the slow log
+#
+# The text of the instruction of such a statement is saved with the
+# prefix "SET ", or "SET GLOBAL ", but the positions of the routine
+# variables in the text were counted without the prefix. So the
+# replacement by NAME_CONST() was done in the wrong place, e.g.
+#   SET  NAME_CONST('c',5)a= c
+# instead of
+#   SET @a=  NAME_CONST('c',5)
+# The text is also re-parsed after a change of a table which
+# the statement depends on: the positions are counted from the start
+# of the text with the prefix then.
+#
+# MDEV-42710 gives the instruction of a procedure call without the
+# CALL keyword the prefix "CALL " in the same way, so that its text can
+# be parsed again. The positions of the routine variables are moved by
+# the length of the prefix for all the prefixes, see the test
+# compat/oracle.sp_call_without_keyword_slow_log for the call.
+#
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (10);
+CREATE PROCEDURE p1(c INT)
+BEGIN
+SET @a1= 1;
+SET @a2= c;
+SET @a3= 1 + c;
+SET @a4= c, @a5= c + 1;
+SET SESSION max_heap_table_size= c + 1000000;
+SET GLOBAL max_connections= @@global.max_connections + c * 0;
+SET sql_mode= CONCAT(@@sql_mode, IF(c > 0, '', ''));
+SET @a6= (SELECT MAX(a) FROM t1) + c;
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+END;
+$$
+SET @old_output= @@global.log_output, @old_slow= @@global.slow_query_log;
+SET GLOBAL log_output='TABLE', GLOBAL slow_query_log=1;
+SET long_query_time=0, log_slow_disabled_statements='';
+CALL p1(5);
+# The metadata of t1 has changed: the instruction is re-prepared
+ALTER TABLE t1 ADD COLUMN b INT;
+CALL p1(6);
+SET long_query_time=DEFAULT, log_slow_disabled_statements=DEFAULT;
+SET GLOBAL slow_query_log= @old_slow;
+SELECT sql_text FROM mysql.slow_log
+WHERE sql_text LIKE 'SET @a%' OR sql_text LIKE 'SET %max\_%' OR
+sql_text LIKE 'SET sql\_mode%' OR sql_text LIKE 'SET TRANSACTION%'
+  ORDER BY sql_text;
+sql_text
+SET @a1= 1
+SET @a1= 1
+SET @a2=  NAME_CONST('c',5)
+SET @a2=  NAME_CONST('c',6)
+SET @a3= 1 +  NAME_CONST('c',5)
+SET @a3= 1 +  NAME_CONST('c',6)
+SET @a4=  NAME_CONST('c',5)
+SET @a4=  NAME_CONST('c',6)
+SET @a5=  NAME_CONST('c',5) + 1
+SET @a5=  NAME_CONST('c',6) + 1
+SET @a6= (SELECT MAX(a) FROM t1) +  NAME_CONST('c',5)
+SET @a6= (SELECT MAX(a) FROM t1) +  NAME_CONST('c',6)
+SET GLOBAL max_connections= @@global.max_connections +  NAME_CONST('c',5) * 0
+SET GLOBAL max_connections= @@global.max_connections +  NAME_CONST('c',6) * 0
+SET max_heap_table_size=  NAME_CONST('c',5) + 1000000
+SET max_heap_table_size=  NAME_CONST('c',6) + 1000000
+SET sql_mode= CONCAT(@@sql_mode, IF( NAME_CONST('c',5) > 0, '', ''))
+SET sql_mode= CONCAT(@@sql_mode, IF( NAME_CONST('c',6) > 0, '', ''))
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED
+SET GLOBAL log_output= @old_output;
+TRUNCATE mysql.slow_log;
+SET SESSION max_heap_table_size= DEFAULT;
+DROP PROCEDURE p1;
+DROP TABLE t1;
+# End of 11.4 tests

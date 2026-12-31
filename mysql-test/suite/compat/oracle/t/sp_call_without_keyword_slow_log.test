@@ -1,0 +1,56 @@
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-42710 A procedure call without the CALL keyword
+--echo # (sql_mode=ORACLE) fails with ER_PARSE_ERROR when its SP instruction
+--echo # is re-prepared
+--echo #
+--echo # The text of such a call in the slow log and in SHOW PROCESSLIST must be
+--echo # correct when it uses a routine variable.
+--echo #
+--echo # The fix of MDEV-42710 gives the instruction of such a call the prefix
+--echo # "CALL ", so that the text can be parsed again.
+--echo # The positions of the routine variables in the text must be moved by
+--echo # the length of the prefix, to be replaced by NAME_CONST() in the right
+--echo # place. The text is also re-parsed after a change of a table which
+--echo # the statement depends on: the positions are counted from the start
+--echo # of the text with the prefix then.
+--echo # The SET statements have the same problem, with the prefixes "SET " and
+--echo # "SET GLOBAL ": see the test main.sp-set-slow-log.
+--echo #
+
+SET sql_mode=ORACLE;
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (10);
+DELIMITER $$;
+CREATE PROCEDURE p1(a INT) AS BEGIN NULL; END;
+$$
+CREATE PROCEDURE p2(c INT) AS
+BEGIN
+  p1(c);
+  CALL p1(c);
+  p1(c + 1);
+  p1(1 + c);
+  p1((SELECT MAX(a) FROM t1) + c);
+END;
+$$
+DELIMITER ;$$
+
+SET @old_output= @@global.log_output, @old_slow= @@global.slow_query_log;
+SET GLOBAL log_output='TABLE', GLOBAL slow_query_log=1;
+SET long_query_time=0, log_slow_disabled_statements='';
+CALL p2(5);
+ALTER TABLE t1 ADD COLUMN b INT;
+CALL p2(6);
+SET long_query_time=DEFAULT, log_slow_disabled_statements=DEFAULT;
+SET GLOBAL slow_query_log= @old_slow;
+SELECT sql_text FROM mysql.slow_log WHERE sql_text LIKE '%p1(%'
+  ORDER BY sql_text;
+SET GLOBAL log_output= @old_output;
+TRUNCATE mysql.slow_log;
+
+DROP PROCEDURE p2;
+DROP PROCEDURE p1;
+DROP TABLE t1;
+
+--echo # End of 11.4 tests

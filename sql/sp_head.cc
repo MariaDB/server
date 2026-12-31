@@ -564,6 +564,7 @@ sp_head::sp_head(MEM_ROOT *mem_root_arg, sp_package *parent,
      an assert when this is done.
    */
    m_qname(null_clex_str),
+   m_cache_key(null_clex_str),
    m_params(null_clex_str),
    m_body(null_clex_str),
    m_body_utf8(null_clex_str),
@@ -655,6 +656,13 @@ sp_package::~sp_package()
   if (m_current_routine)
     sp_head::destroy(m_current_routine->sphead);
   delete m_rcontext;
+}
+
+
+bool sp_head::init_qname()
+{
+  return !(m_qname= make_qname(&main_mem_root, true)).str ||
+         !(m_cache_key= sp_cache_make_key(&main_mem_root, this)).str;
 }
 
 
@@ -3865,6 +3873,26 @@ sp_head::add_used_tables_to_table_list(THD *thd,
 
   DBUG_RETURN(result);
 }
+
+
+#ifdef WITH_WSREP
+bool sp_head::wsrep_for_each_table(wsrep_table_fn fn, void *arg) const
+{
+  for (uint i= 0; i < m_sptabs.records; i++)
+  {
+    const SP_TABLE *stab= (const SP_TABLE*) my_hash_element(
+                            const_cast<HASH*>(&m_sptabs), i);
+    if (stab->temp)
+      continue;
+    LEX_CSTRING db= { stab->qname.str, stab->db_length };
+    LEX_CSTRING table= { stab->qname.str + stab->db_length + 1,
+                         stab->table_name_length };
+    if (fn(arg, &db, &table, stab->lock_type >= TL_FIRST_WRITE))
+      return true;
+  }
+  return false;
+}
+#endif
 
 
 /**

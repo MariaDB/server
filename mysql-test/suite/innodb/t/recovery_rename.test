@@ -128,3 +128,93 @@ RENAME TABLE tc TO td;
 SELECT * FROM tb;
 SELECT * FROM td;
 DROP TABLE tb, td;
+
+--echo #
+--echo # MDEV-42713 InnoDB: Cannot replay rename because the target file exists
+--echo #
+--echo # Table t1 is renamed t1->t3->t1, and then t2 takes the name t3.
+--echo # The rename t1->t3 was already executed and then reverted,
+--echo # and its target t3 is occupied by t2 at the
+--echo # time of the crash.
+--echo #
+
+--echo # All 3 renames are done on disk
+CREATE TABLE t1 (a INT) ENGINE=InnoDB;
+CREATE TABLE t2 (a INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES(1);
+INSERT INTO t2 VALUES(2);
+SET GLOBAL innodb_log_checkpoint_now=ON;
+RENAME TABLE t1 TO t3, t3 TO t1, t2 TO t3;
+
+--source include/kill_mysqld.inc
+--source include/start_mysqld.inc
+
+SELECT * FROM t1;
+SELECT * FROM t3;
+DROP TABLE t1, t3;
+
+--echo # The last rename (t2->t3) is not done on disk
+CREATE TABLE t1 (a INT) ENGINE=InnoDB;
+CREATE TABLE t2 (a INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES(1);
+INSERT INTO t2 VALUES(2);
+SET GLOBAL innodb_log_checkpoint_now=ON;
+RENAME TABLE t1 TO t3, t3 TO t1, t2 TO t3;
+
+--source include/kill_mysqld.inc
+--move_file $MARIADB_DATADIR/test/t3.ibd $MARIADB_DATADIR/test/t2.ibd
+--source include/start_mysqld.inc
+SELECT * FROM t1;
+SELECT * FROM t3;
+DROP TABLE t1, t3;
+
+--echo # Only the first rename (t1->t3) is done on disk
+CREATE TABLE t1 (a INT) ENGINE=InnoDB;
+CREATE TABLE t2 (a INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES(1);
+INSERT INTO t2 VALUES(2);
+SET GLOBAL innodb_log_checkpoint_now=ON;
+RENAME TABLE t1 TO t3, t3 TO t1, t2 TO t3;
+
+--source include/kill_mysqld.inc
+--move_file $MARIADB_DATADIR/test/t3.ibd $MARIADB_DATADIR/test/t2.ibd
+--move_file $MARIADB_DATADIR/test/t1.ibd $MARIADB_DATADIR/test/t3.ibd
+--source include/start_mysqld.inc
+
+SELECT * FROM t1;
+SELECT * FROM t3;
+DROP TABLE t1, t3;
+
+--echo #
+--echo # A tablespace that is renamed away and back, while a table
+--echo # that is created later takes one of the names in between.
+--echo #
+CREATE TABLE t1 (a INT) ENGINE=InnoDB;
+CREATE TABLE t2 (a INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES(1);
+INSERT INTO t2 VALUES(2);
+SET GLOBAL innodb_log_checkpoint_now=ON;
+RENAME TABLE t1 TO t3, t2 TO t1, t3 TO t2;
+RENAME TABLE t1 TO t4, t2 TO t1, t4 TO t2;
+CREATE TABLE t4 (a INT) ENGINE=InnoDB;
+let $shutdown_timeout=0;
+--source include/restart_mysqld.inc
+SELECT * FROM t1;
+SELECT * FROM t2;
+DROP TABLE t1, t2, t4;
+
+CREATE TABLE t1 (a INT) ENGINE=InnoDB;
+CREATE TABLE t2 (a INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES(1);
+INSERT INTO t2 VALUES(2);
+SET GLOBAL innodb_log_checkpoint_now=ON;
+RENAME TABLE t1 TO t3, t2 TO t1, t3 TO t2;
+
+--source include/kill_mysqld.inc
+--move_file $MARIADB_DATADIR/test/t1.ibd $MARIADB_DATADIR/test/t3.ibd
+--move_file $MARIADB_DATADIR/test/t2.ibd $MARIADB_DATADIR/test/t1.ibd
+--move_file $MARIADB_DATADIR/test/t3.ibd $MARIADB_DATADIR/test/t2.ibd
+--source include/start_mysqld.inc
+SELECT * FROM t1;
+SELECT * FROM t2;
+DROP TABLE t1, t2;

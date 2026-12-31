@@ -1,0 +1,71 @@
+#
+# MDEV-42710 A procedure call without the CALL keyword
+# (sql_mode=ORACLE) fails with ER_PARSE_ERROR when its SP instruction
+# is re-prepared, and aborts the server inside a package routine
+#
+# The text of the instruction is parsed again on re-prepare,
+# so it needs the CALL keyword.
+#
+SET sql_mode=ORACLE;
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1);
+CREATE PROCEDURE p0(x INT) AS
+BEGIN
+INSERT INTO t1 (a) VALUES (x);
+END;
+$$
+CREATE PROCEDURE q1() AS
+BEGIN
+p0((SELECT MAX(a) FROM t1) + 1);
+END;
+$$
+CREATE PROCEDURE q2() AS
+BEGIN
+CALL p0((SELECT MAX(a) FROM t1) + 1);
+END;
+$$
+# Without the CALL keyword
+CALL q1();
+# The metadata of t1 has changed: the instruction is re-prepared
+ALTER TABLE t1 ADD COLUMN b INT;
+CALL q1();
+CALL q1();
+# With the CALL keyword
+CALL q2();
+ALTER TABLE t1 ADD COLUMN c INT;
+CALL q2();
+CALL q2();
+# A package routine
+CREATE PACKAGE pk AS
+PROCEDURE run;
+END;
+$$
+CREATE PACKAGE BODY pk AS
+PROCEDURE run AS
+BEGIN
+p0((SELECT MAX(a) FROM t1) + 1);
+END;
+END;
+$$
+CALL pk.run();
+ALTER TABLE t1 ADD COLUMN d INT;
+CALL pk.run();
+CALL pk.run();
+SELECT a FROM t1 ORDER BY a;
+a
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+DROP PACKAGE pk;
+DROP PROCEDURE q1;
+DROP PROCEDURE q2;
+DROP PROCEDURE p0;
+DROP TABLE t1;
+# End of 11.4 tests

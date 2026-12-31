@@ -217,6 +217,9 @@ public:
   sql_mode_t m_sql_mode;		///< For SHOW CREATE and execution
   bool       m_explicit_name;                   /**< Prepend the db name? */
   LEX_CSTRING m_qname;		///< db.name
+  LEX_CSTRING m_cache_key;	///< Key in sp_cache, see sp_cache_make_key()
+  /* Set m_qname and m_cache_key. Both must be set for a cached routine. */
+  bool init_qname();
   LEX_CSTRING m_params;
   LEX_CSTRING m_body;
   LEX_CSTRING m_body_utf8;
@@ -814,6 +817,12 @@ private:
   int add_instr_core(sp_instr *instr);
 
 public:
+#ifdef WITH_WSREP
+  /* Galera: call fn for each persistent table the routine uses; stop on true */
+  typedef bool (*wsrep_table_fn)(void *arg, const LEX_CSTRING *db,
+                                 const LEX_CSTRING *table, bool write);
+  bool wsrep_for_each_table(wsrep_table_fn fn, void *arg) const;
+#endif
   bool spvar_fill_row(THD *thd, sp_variable *spvar, Row_definition_list *def);
   bool spvar_fill_type_reference(THD *thd, sp_variable *spvar,
                                  const LEX_CSTRING &table,

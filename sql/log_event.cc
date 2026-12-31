@@ -522,10 +522,11 @@ row_log_event_uncompress(bool contain_checksum, const uchar *src, ulong src_len,
       (type - WRITE_ROWS_COMPRESSED_EVENT_V1 + WRITE_ROWS_EVENT_V1);
   }
 
-  ulong width= (ulong)safe_net_field_length_ll((uchar **)&tmp, end - tmp);
-  if (unlikely(!tmp || width > src_len /* overflow guard */))
+  ulonglong width= safe_net_field_length_ll((uchar **)&tmp, end - tmp);
+  /* Avoid overflow in bm_size and 2*bm_size below */
+  if (unlikely(!tmp || width > 8ULL * (ulonglong) (end - tmp)))
     return ER_BINLOG_UNCOMPRESS_ERROR;
-  size_t bm_size= (width + 7) / 8;
+  size_t bm_size= (size_t) ((width + 7) / 8);
   if (type == UPDATE_ROWS_EVENT_V1 || type == UPDATE_ROWS_EVENT)
   {
     if (unlikely(2*bm_size >= (size_t)(end - tmp)))
@@ -1405,6 +1406,8 @@ code_name(int code)
   case Q_XID: return "XID";
   case Q_GTID_FLAGS3: return "Q_GTID_FLAGS3";
   case Q_CHARACTER_SET_COLLATIONS: return "Q_CHARACTER_SET_COLLATIONS";
+  case Q_WSREP_INVOKER: return "Q_WSREP_INVOKER";
+  case Q_WSREP_ALTER_ALGORITHM: return "Q_WSREP_ALTER_ALGORITHM";
   }
   snprintf(buf, sizeof(buf), "CODE#%d", code);
   return buf;
@@ -1502,7 +1505,9 @@ Query_log_event::Query_log_event(const uchar *buf, size_t event_len,
     be even bigger, but this will suffice to catch most corruption
     errors that can lead to a crash.
   */
-  if (unlikely(status_vars_len > MY_MIN(data_len, MAX_SIZE_LOG_EVENT_STATUS)))
+  if (unlikely(status_vars_len >
+               MY_MIN(data_len, MAX_SIZE_LOG_EVENT_STATUS +
+                                MAX_SIZE_LOG_EVENT_STATUS_WSREP)))
   {
     DBUG_PRINT("info", ("status_vars_len (%u) > data_len (%lzu); query= 0",
                         status_vars_len, data_len));
@@ -1662,6 +1667,25 @@ Query_log_event::Query_log_event(const uchar *buf, size_t event_len,
       }
       break;
     }
+    case Q_WSREP_INVOKER:
+    {
+      LEX_CSTRING *fields[]= { &wsrep_user, &wsrep_host, &wsrep_role };
+      for (LEX_CSTRING *f : fields)
+      {
+        CHECK_SPACE(pos, end, 1);
+        f->length= *pos++;
+        CHECK_SPACE(pos, end, f->length);
+        f->str= (char *) pos;
+        pos+= f->length;
+      }
+      wsrep_invoker= true;
+      break;
+    }
+    case Q_WSREP_ALTER_ALGORITHM:
+      CHECK_SPACE(pos, end, 1);
+      wsrep_alter_algorithm= *pos++;
+      wsrep_alter_algorithm_inited= true;
+      break;
     default:
       /* That's why you must write status vars in growing order of code */
       DBUG_PRINT("info",("Query_log_event has unknown status vars (first has\
@@ -2755,8 +2779,7 @@ XA_prepare_log_event(const uchar *buf, size_t event_len)
   if (unlikely(event_len < needed_len))
     return;
   buf+= header_len;
-  static_assert(sizeof(bool) == 1, "Code assumes sizeof(bool)==1");
-  one_phase= * (bool *) buf;
+  one_phase= (bool)*buf;
   buf+= 1;
   long loc_formatID= uint4korr(buf);
   buf+= 4;

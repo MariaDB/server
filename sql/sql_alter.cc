@@ -1,5 +1,5 @@
 /* Copyright (c) 2010, Oracle and/or its affiliates. All rights reserved.
-   Copyright (c) 2016, 2020, MariaDB Corporation
+   Copyright (c) 2016, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -20,6 +20,7 @@
                                              // mysql_exchange_partition
 #include "sql_statistics.h"                  // delete_statistics_for_column
 #include "sql_alter.h"
+#include "sql_base.h"                        // No_such_table_error_handler
 #include "rpl_mi.h"
 #include "slave.h"
 #include "debug_sync.h"
@@ -228,7 +229,37 @@ bool Alter_info::supports_lock(THD *thd, bool online,
 
 bool Alter_info::vers_prohibited(THD *thd) const
 {
+  /*
+    OPTIMIZE TABLE, REPAIR TABLE, ALTER TABLE ... OPTIMIZE PARTITION and
+    ALTER TABLE ... REPAIR PARTITION can rebuild the table with
+    mysql_recreate_table(). Like ALTER TABLE ... FORCE, the rebuild changes
+    no column and keeps the history, so it is not refused.
+
+    These statements are recognized from thd->lex, not from this
+    Alter_info. mysql_recreate_table() runs the rebuild with a local
+    Alter_info that has ALTER_CHANGE_COLUMN set and no partition flags.
+    For the PARTITION forms, the check therefore depends on
+    thd->lex->alter_info.partition_flags still having ALTER_PARTITION_ADMIN
+    during the rebuild. mysql_admin_table() clears that flag only after
+    admin_recreate_table() returns.
+
+    A replicated ALTER TABLE or CREATE INDEX is run on every node, whatever
+    the system_versioning_alter_history value of the thread that runs it in
+    total order isolation. The node where the statement was issued checks
+    the value before replication: the primary before it writes the binary
+    log, and a Galera node before total order isolation, in
+    wsrep_vers_alter_check(). Only the statements whose caller runs
+    wsrep_vers_alter_check() are listed. DROP INDEX is never refused.
+  */
   if (thd->slave_thread ||
+      thd->lex->sql_command == SQLCOM_OPTIMIZE ||
+      thd->lex->sql_command == SQLCOM_REPAIR ||
+      (thd->lex->alter_info.partition_flags & ALTER_PARTITION_ADMIN) ||
+#ifdef WITH_WSREP
+      (wsrep_thd_is_toi(thd) &&
+       (thd->lex->sql_command == SQLCOM_ALTER_TABLE ||
+        thd->lex->sql_command == SQLCOM_CREATE_INDEX)) ||
+#endif /* WITH_WSREP */
       thd->variables.vers_alter_history != VERS_ALTER_HISTORY_ERROR)
   {
     return false;
@@ -253,6 +284,88 @@ bool Alter_info::vers_prohibited(THD *thd) const
   }
   return false;
 }
+
+#ifdef WITH_WSREP
+/**
+  Check system_versioning_alter_history before Galera replicates
+  ALTER TABLE, CREATE INDEX or DROP INDEX.
+
+  Galera replicates the statement in total order isolation before
+  mysql_alter_table() opens the table, and every node then runs it
+  (see Alter_info::vers_prohibited()). A statement that this node refuses
+  must therefore not be replicated. It runs only on the node where it was
+  issued, and mysql_alter_table() gives the error there. When the result
+  is 1, the metadata lock is kept to the end of the statement, so that the
+  table stays system-versioned and mysql_alter_table() refuses the
+  statement.
+
+  If another statement makes the table system-versioned after this check
+  and before the replication, the statement runs on every node. Refusing
+  it only on this node would leave the nodes with different tables.
+
+  Alter_info::vers_prohibited() never refuses DROP INDEX, so for DROP
+  INDEX this function returns 0 before it takes a lock.
+
+  @param thd         thread
+  @param table_list  the table to alter
+  @param alter_info  the changes to the table
+
+  @retval  0  no objection, the caller replicates as usual
+  @retval  1  run the statement on this node only, where it is refused
+  @retval -1  error, the error is set
+*/
+int wsrep_vers_alter_check(THD *thd, TABLE_LIST *table_list,
+                           const Alter_info *alter_info)
+{
+  if (!WSREP(thd) || !wsrep_thd_is_local(thd) ||
+      !alter_info->vers_prohibited(thd))
+    return 0;
+
+  /*
+    The statement alters a temporary table, which cannot be
+    system-versioned.
+  */
+  if (thd->find_temporary_table(table_list))
+    return 0;
+
+  if (thd->locked_tables_mode)
+  {
+    /*
+      Under LOCK TABLES no other connection can change a locked table, so
+      no metadata lock is taken. mysql_alter_table() reports a table that
+      is not locked.
+    */
+    TABLE *table= find_locked_table(thd->open_tables, table_list->db.str,
+                                    table_list->table_name.str);
+    return !table || table->versioned();
+  }
+
+  const MDL_savepoint mdl_savepoint= thd->mdl_context.mdl_savepoint();
+  MDL_request mdl_request;
+  MDL_REQUEST_INIT(&mdl_request, MDL_key::TABLE, table_list->db.str,
+                   table_list->table_name.str, MDL_SHARED_HIGH_PRIO,
+                   MDL_STATEMENT);
+  if (thd->mdl_context.acquire_lock(&mdl_request,
+                                    thd->variables.lock_wait_timeout))
+    return -1;
+
+  /* A missing table is reported by mysql_alter_table(). */
+  No_such_table_error_handler no_such_table;
+  thd->push_internal_handler(&no_such_table);
+  TABLE_SHARE *share= tdc_acquire_share(thd, table_list,
+                                        GTS_TABLE | GTS_VIEW);
+  thd->pop_internal_handler();
+
+  const int ret= share ? share->versioned != VERS_UNDEFINED
+                       : no_such_table.safely_trapped_errors() ? 0 : -1;
+  if (share)
+    tdc_release_share(share);
+
+  if (ret != 1)
+    thd->mdl_context.rollback_to_savepoint(mdl_savepoint);
+  return ret;
+}
+#endif /* WITH_WSREP */
 
 Alter_info::enum_alter_table_algorithm
 Alter_info::algorithm(const THD *thd) const
@@ -585,11 +698,16 @@ bool Sql_cmd_alter_table::execute(THD *thd)
                    0, 0))
     DBUG_RETURN(TRUE);                  /* purecov: inspected */
 
+  /*
+    CONVERT TABLE ... TO PARTITION removes the table it moves in,
+    check_grant() below verifies priv_needed on it too
+  */
   if ((alter_info.partition_flags & ALTER_PARTITION_CONVERT_IN))
   {
     TABLE_LIST *tl= first_table->next_local;
-    tl->grant.privilege= first_table->grant.privilege;
-    tl->grant.m_internal= first_table->grant.m_internal;
+    if (check_access(thd, priv_needed, tl->db.str, &tl->grant.privilege,
+                     &tl->grant.m_internal, 0, 0))
+      DBUG_RETURN(TRUE);
   }
 
 
@@ -639,8 +757,39 @@ bool Sql_cmd_alter_table::execute(THD *thd)
   if (check_grant(thd, priv_needed, first_table, FALSE, UINT_MAX, FALSE))
     DBUG_RETURN(TRUE);                  /* purecov: inspected */
 
+  /*
+    If a foreign key is added, check the privileges on the parent table.
+    Do it before TOI begins (MDEV-43086): the other nodes apply a replicated
+    statement with all privileges, so a refusal after TOI has begun would
+    leave the cluster inconsistent.
+  */
+  if ((alter_info.flags & ALTER_ADD_FOREIGN_KEY) &&
+      check_fk_parent_table_access(thd, &create_info, &alter_info,
+                                   select_lex->db))
+    DBUG_RETURN(TRUE);
+
+  /*
+    Check INSERT, CREATE on the new name before TOI begins (MDEV-42677):
+    other nodes apply a replicated statement with all privileges, so a
+    refusal after TOI has begun leaves the nodes inconsistent.
+  */
+  if (lex->name.str && !test_all_bits(priv, INSERT_ACL | CREATE_ACL))
+  {
+    // Rename of table
+    TABLE_LIST tmp_table;
+    tmp_table.init_one_table(&select_lex->db, &lex->name, 0, TL_IGNORE);
+    tmp_table.grant.privilege= priv;
+    if (check_grant(thd, INSERT_ACL | CREATE_ACL, &tmp_table, FALSE,
+                    UINT_MAX, FALSE))
+      DBUG_RETURN(TRUE);                  /* purecov: inspected */
+  }
+
 #ifdef WITH_WSREP
-  if (WSREP(thd) && wsrep_thd_is_local(thd) &&
+  const int vers_check= wsrep_vers_alter_check(thd, first_table, &alter_info);
+  if (vers_check < 0)
+    DBUG_RETURN(TRUE);
+
+  if (!vers_check && WSREP(thd) && wsrep_thd_is_local(thd) &&
       (!thd->is_current_stmt_binlog_format_row() ||
        !thd->find_temporary_table(first_table)))
   {
@@ -674,17 +823,6 @@ bool Sql_cmd_alter_table::execute(THD *thd)
     DEBUG_SYNC(thd, "wsrep_alter_table_after_toi");
   }
 #endif
-
-  if (lex->name.str && !test_all_bits(priv, INSERT_ACL | CREATE_ACL))
-  {
-    // Rename of table
-    TABLE_LIST tmp_table;
-    tmp_table.init_one_table(&select_lex->db, &lex->name, 0, TL_IGNORE);
-    tmp_table.grant.privilege= priv;
-    if (check_grant(thd, INSERT_ACL | CREATE_ACL, &tmp_table, FALSE,
-                    UINT_MAX, FALSE))
-      DBUG_RETURN(TRUE);                  /* purecov: inspected */
-  }
 
   /* Don't yet allow changing of symlinks with ALTER TABLE */
   if (create_info.data_file_name)

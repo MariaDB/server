@@ -42,6 +42,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <my_global.h>
 #include <thr_lock.h>
 #include "handler.h"
+#include "ha_field_buffers.h"
 
 class federatedx_io;
 
@@ -280,14 +281,20 @@ class ha_federatedx final : public handler
   bool ignore_duplicates, replace_duplicates;
   bool insert_dup_update, table_will_be_deleted;
   DYNAMIC_STRING bulk_insert;
+  /**
+    Buffers for the BLOB/TEXT data of the row that was read last, so the data
+    does not stay in Field_blob::value, see Handler_field_buffers and
+    convert_row_to_internal_format(). Allocated in open().
+  */
+  Handler_field_buffers field_buff;
 
 private:
   /*
       return 0 on success
       return errorcode otherwise
   */
-  uint convert_row_to_internal_format(uchar *buf, FEDERATEDX_IO_ROW *row,
-                                      FEDERATEDX_IO_RESULT *result);
+  int convert_row_to_internal_format(uchar *buf, FEDERATEDX_IO_ROW *row,
+                                     FEDERATEDX_IO_RESULT *result);
   bool create_where_from_key(String *to, KEY *key_info,
                              const key_range *start_key,
                              const key_range *end_key, bool eq_range);

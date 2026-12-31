@@ -300,6 +300,7 @@ extern struct my_option my_long_options[];
 int handle_early_options();
 extern int MYSQL_PLUGIN_IMPORT mysqld_server_started;
 extern int mysqld_server_initialized;
+extern my_bool plugins_are_initialized;
 extern "C" MYSQL_PLUGIN_IMPORT int orig_argc;
 extern "C" MYSQL_PLUGIN_IMPORT char **orig_argv;
 extern pthread_attr_t connection_attrib;
@@ -412,7 +413,7 @@ extern PSI_file_key key_file_binlog, key_file_binlog_cache,
   key_file_fileparser, key_file_frm, key_file_global_ddl_log, key_file_load,
   key_file_loadfile, key_file_log_event_data, key_file_log_event_info,
   key_file_master_info, key_file_misc, key_file_partition_ddl_log,
-  key_file_pid, key_file_relay_log_info, key_file_send_file, key_file_tclog,
+  key_file_pid, key_file_relay_log_info, key_file_tclog,
   key_file_trg, key_file_trn, key_file_init, key_file_log_ddl;
 extern PSI_file_key key_file_query_log, key_file_slow_log;
 extern PSI_file_key key_file_relaylog, key_file_relaylog_index,

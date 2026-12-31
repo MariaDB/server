@@ -1,0 +1,158 @@
+#
+# DML TOI that relies on checks done after TOI: warning, or refused with
+# wsrep_mode=STRICT_DML_PRIVILEGES
+#
+# STEPS:
+# 1. User with column-level SELECT only runs MyISAM DML reading the column
+#    privileged table: it replicates with a warning
+# 2. Same user calls an INVOKER function over that table: warning
+# 3. User with table-level privileges and a DEFINER function: no warning
+# 4. With STRICT_DML_PRIVILEGES the column-level user is refused for INSERT ...
+#    SELECT, UPDATE, DELETE, multi-table UPDATE, INSERT ... ON DUPLICATE KEY
+#    UPDATE and the INVOKER function, nothing is replicated
+# 5. In strict mode statements covered by table-level privileges replicate
+# 6. Table-level INSERT, UPDATE and DELETE only: statements that read no column
+#    replicate in strict mode, those that read one are refused
+# 7. Consistency check comment: column-level user is honored, an INVOKER
+#    function is refused in strict mode before anything is replicated
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+--connection node_2
+call mtr.add_suppression("WSREP: Ignoring error");
+call mtr.add_suppression("Slave SQL: Error");
+
+--connection node_1
+CREATE DATABASE d;
+CREATE TABLE d.t1 (id INT PRIMARY KEY, name VARCHAR(20), pw VARCHAR(20))
+  ENGINE=InnoDB;
+INSERT INTO d.t1 VALUES (1,'alice','p1'),(2,'bob','p2');
+CREATE TABLE d.m (id INT PRIMARY KEY, v VARCHAR(20)) ENGINE=MyISAM;
+CREATE TABLE d.i (id INT PRIMARY KEY, v VARCHAR(20)) ENGINE=InnoDB;
+CREATE FUNCTION d.cnt() RETURNS INT SQL SECURITY INVOKER READS SQL DATA
+  RETURN (SELECT COUNT(*) FROM d.t1);
+CREATE FUNCTION d.cnt_def() RETURNS INT SQL SECURITY DEFINER READS SQL DATA
+  RETURN (SELECT COUNT(*) FROM d.t1);
+CREATE USER c@localhost;
+GRANT SELECT (id, name) ON d.t1 TO c@localhost;
+GRANT ALL ON d.m TO c@localhost;
+GRANT ALL ON d.i TO c@localhost;
+GRANT EXECUTE ON d.* TO c@localhost;
+CREATE USER t@localhost;
+GRANT SELECT ON d.t1 TO t@localhost;
+GRANT ALL ON d.m TO t@localhost;
+GRANT EXECUTE ON d.* TO t@localhost;
+CREATE USER u@localhost;
+GRANT INSERT, UPDATE, DELETE ON d.m TO u@localhost;
+GRANT SELECT ON d.t1 TO u@localhost;
+SET GLOBAL wsrep_mode= REPLICATE_MYISAM;
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 1 FROM mysql.tables_priv WHERE User = 'u' AND Table_name = 'm'
+--source include/wait_condition.inc
+
+--connect (con_c,127.0.0.1,c,,d,$NODE_MYPORT_1)
+--connect (con_t,127.0.0.1,t,,d,$NODE_MYPORT_1)
+--connect (con_u,127.0.0.1,u,,d,$NODE_MYPORT_1)
+
+--connection con_c
+--enable_warnings
+INSERT INTO m SELECT id, name FROM t1;
+INSERT INTO m VALUES (10, cnt());
+--disable_warnings
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 3 FROM d.m
+--source include/wait_condition.inc
+SELECT * FROM d.m ORDER BY id;
+
+--connection con_t
+--enable_warnings
+INSERT INTO m VALUES (11, cnt());
+INSERT INTO m VALUES (12, cnt_def());
+--disable_warnings
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 5 FROM d.m
+--source include/wait_condition.inc
+
+--connection node_1
+SET GLOBAL wsrep_mode= 'REPLICATE_MYISAM,STRICT_DML_PRIVILEGES';
+--let $seqno= `SELECT VARIABLE_VALUE FROM information_schema.global_status WHERE VARIABLE_NAME = 'wsrep_last_committed'`
+
+--connection con_c
+--error ER_NOT_SUPPORTED_YET
+INSERT INTO m SELECT id + 100, name FROM t1;
+--error ER_NOT_SUPPORTED_YET
+UPDATE m SET v= (SELECT name FROM t1 WHERE id= 1) WHERE id= 1;
+--error ER_NOT_SUPPORTED_YET
+UPDATE m, t1 SET m.v= t1.name WHERE m.id= t1.id;
+--error ER_NOT_SUPPORTED_YET
+DELETE FROM m WHERE id IN (SELECT id FROM t1);
+--error ER_NOT_SUPPORTED_YET
+INSERT INTO m SELECT id, name FROM t1 ON DUPLICATE KEY UPDATE v= name;
+--error ER_NOT_SUPPORTED_YET
+INSERT INTO m VALUES (13, cnt());
+--disable_query_log
+--eval SELECT VARIABLE_VALUE = $seqno AS nothing_replicated FROM information_schema.global_status WHERE VARIABLE_NAME = 'wsrep_last_committed'
+--enable_query_log
+
+# Table-level privileges on every table: no warning, no refusal
+UPDATE m SET v= 'u' WHERE id= 1;
+--connection con_t
+INSERT INTO m SELECT id + 100, name FROM t1;
+INSERT INTO m VALUES (14, cnt());
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 8 FROM d.m
+--source include/wait_condition.inc
+SELECT * FROM d.m ORDER BY id;
+
+--connection con_u
+UPDATE m SET v= 'z';
+INSERT INTO m VALUES (1, 'a') ON DUPLICATE KEY UPDATE v= 'z';
+DELETE FROM m WHERE 1 = 0;
+INSERT INTO m SELECT id, name FROM t1 WHERE id > 0 ORDER BY id ON DUPLICATE KEY UPDATE v= 'z';
+--let $seqno= `SELECT VARIABLE_VALUE FROM information_schema.global_status WHERE VARIABLE_NAME = 'wsrep_last_committed'`
+--error ER_NOT_SUPPORTED_YET
+INSERT INTO m SELECT id, name FROM t1 ON DUPLICATE KEY UPDATE v= CONCAT(v, 'x');
+--error ER_NOT_SUPPORTED_YET
+DELETE FROM m WHERE id= 1;
+--error ER_NOT_SUPPORTED_YET
+UPDATE m SET v= CONCAT(v, 'x');
+--error ER_NOT_SUPPORTED_YET
+UPDATE m SET v= 'x' WHERE id= 1;
+--error ER_NOT_SUPPORTED_YET
+INSERT INTO m VALUES (1, 'a') ON DUPLICATE KEY UPDATE v= CONCAT(v, 'x');
+--disable_query_log
+--eval SELECT VARIABLE_VALUE = $seqno AS nothing_replicated FROM information_schema.global_status WHERE VARIABLE_NAME = 'wsrep_last_committed'
+--enable_query_log
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 8 FROM d.m WHERE v = 'z'
+--source include/wait_condition.inc
+
+--connection con_c
+INSERT INTO i /*!99997 */ SELECT id, name FROM t1;
+--let $seqno= `SELECT VARIABLE_VALUE FROM information_schema.global_status WHERE VARIABLE_NAME = 'wsrep_last_committed'`
+--error ER_NOT_SUPPORTED_YET
+INSERT INTO i /*!99997 */ SELECT id + 10, 'x' FROM t1 WHERE cnt() > 0;
+--disable_query_log
+--eval SELECT VARIABLE_VALUE = $seqno AS nothing_replicated FROM information_schema.global_status WHERE VARIABLE_NAME = 'wsrep_last_committed'
+--enable_query_log
+
+--connection node_2
+SELECT * FROM d.i ORDER BY id;
+SHOW STATUS LIKE 'wsrep_cluster_size';
+
+--connection node_1
+SET GLOBAL wsrep_mode= DEFAULT;
+DROP USER c@localhost, t@localhost, u@localhost;
+DROP DATABASE d;
+--disconnect con_c
+--disconnect con_t
+--disconnect con_u
+
+--source include/galera_end.inc

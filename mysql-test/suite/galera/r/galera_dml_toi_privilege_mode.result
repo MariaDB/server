@@ -1,0 +1,123 @@
+connection node_2;
+connection node_1;
+connection node_2;
+call mtr.add_suppression("WSREP: Ignoring error");
+call mtr.add_suppression("Slave SQL: Error");
+connection node_1;
+CREATE DATABASE d;
+CREATE TABLE d.t1 (id INT PRIMARY KEY, name VARCHAR(20), pw VARCHAR(20))
+ENGINE=InnoDB;
+INSERT INTO d.t1 VALUES (1,'alice','p1'),(2,'bob','p2');
+CREATE TABLE d.m (id INT PRIMARY KEY, v VARCHAR(20)) ENGINE=MyISAM;
+CREATE TABLE d.i (id INT PRIMARY KEY, v VARCHAR(20)) ENGINE=InnoDB;
+CREATE FUNCTION d.cnt() RETURNS INT SQL SECURITY INVOKER READS SQL DATA
+RETURN (SELECT COUNT(*) FROM d.t1);
+CREATE FUNCTION d.cnt_def() RETURNS INT SQL SECURITY DEFINER READS SQL DATA
+RETURN (SELECT COUNT(*) FROM d.t1);
+CREATE USER c@localhost;
+GRANT SELECT (id, name) ON d.t1 TO c@localhost;
+GRANT ALL ON d.m TO c@localhost;
+GRANT ALL ON d.i TO c@localhost;
+GRANT EXECUTE ON d.* TO c@localhost;
+CREATE USER t@localhost;
+GRANT SELECT ON d.t1 TO t@localhost;
+GRANT ALL ON d.m TO t@localhost;
+GRANT EXECUTE ON d.* TO t@localhost;
+CREATE USER u@localhost;
+GRANT INSERT, UPDATE, DELETE ON d.m TO u@localhost;
+GRANT SELECT ON d.t1 TO u@localhost;
+SET GLOBAL wsrep_mode= REPLICATE_MYISAM;
+connection node_2;
+connect  con_c,127.0.0.1,c,,d,$NODE_MYPORT_1;
+connect  con_t,127.0.0.1,t,,d,$NODE_MYPORT_1;
+connect  con_u,127.0.0.1,u,,d,$NODE_MYPORT_1;
+connection con_c;
+INSERT INTO m SELECT id, name FROM t1;
+Warnings:
+Warning	1235	This version of MariaDB doesn't yet support 'table-level privileges needed on table d.t1 in a Galera cluster'
+INSERT INTO m VALUES (10, cnt());
+Warnings:
+Warning	1235	This version of MariaDB doesn't yet support 'table-level privileges needed by function d.cnt on table d.t1 in a Galera cluster'
+connection node_2;
+SELECT * FROM d.m ORDER BY id;
+id	v
+1	alice
+2	bob
+10	2
+connection con_t;
+INSERT INTO m VALUES (11, cnt());
+INSERT INTO m VALUES (12, cnt_def());
+connection node_2;
+connection node_1;
+SET GLOBAL wsrep_mode= 'REPLICATE_MYISAM,STRICT_DML_PRIVILEGES';
+connection con_c;
+INSERT INTO m SELECT id + 100, name FROM t1;
+ERROR 42000: This version of MariaDB doesn't yet support 'table-level privileges needed on table d.t1 in a Galera cluster'
+UPDATE m SET v= (SELECT name FROM t1 WHERE id= 1) WHERE id= 1;
+ERROR 42000: This version of MariaDB doesn't yet support 'table-level privileges needed on table d.t1 in a Galera cluster'
+UPDATE m, t1 SET m.v= t1.name WHERE m.id= t1.id;
+ERROR 42000: This version of MariaDB doesn't yet support 'table-level privileges needed on table d.t1 in a Galera cluster'
+DELETE FROM m WHERE id IN (SELECT id FROM t1);
+ERROR 42000: This version of MariaDB doesn't yet support 'table-level privileges needed on table d.t1 in a Galera cluster'
+INSERT INTO m SELECT id, name FROM t1 ON DUPLICATE KEY UPDATE v= name;
+ERROR 42000: This version of MariaDB doesn't yet support 'table-level privileges needed on table d.t1 in a Galera cluster'
+INSERT INTO m VALUES (13, cnt());
+ERROR 42000: This version of MariaDB doesn't yet support 'table-level privileges needed by function d.cnt on table d.t1 in a Galera cluster'
+nothing_replicated
+1
+UPDATE m SET v= 'u' WHERE id= 1;
+connection con_t;
+INSERT INTO m SELECT id + 100, name FROM t1;
+INSERT INTO m VALUES (14, cnt());
+connection node_2;
+SELECT * FROM d.m ORDER BY id;
+id	v
+1	u
+2	bob
+10	2
+11	2
+12	2
+14	2
+101	alice
+102	bob
+connection con_u;
+UPDATE m SET v= 'z';
+INSERT INTO m VALUES (1, 'a') ON DUPLICATE KEY UPDATE v= 'z';
+DELETE FROM m WHERE 1 = 0;
+INSERT INTO m SELECT id, name FROM t1 WHERE id > 0 ORDER BY id ON DUPLICATE KEY UPDATE v= 'z';
+INSERT INTO m SELECT id, name FROM t1 ON DUPLICATE KEY UPDATE v= CONCAT(v, 'x');
+ERROR 42000: This version of MariaDB doesn't yet support 'table-level privileges needed on table d.m in a Galera cluster'
+DELETE FROM m WHERE id= 1;
+ERROR 42000: This version of MariaDB doesn't yet support 'table-level privileges needed on table d.m in a Galera cluster'
+UPDATE m SET v= CONCAT(v, 'x');
+ERROR 42000: This version of MariaDB doesn't yet support 'table-level privileges needed on table d.m in a Galera cluster'
+UPDATE m SET v= 'x' WHERE id= 1;
+ERROR 42000: This version of MariaDB doesn't yet support 'table-level privileges needed on table d.m in a Galera cluster'
+INSERT INTO m VALUES (1, 'a') ON DUPLICATE KEY UPDATE v= CONCAT(v, 'x');
+ERROR 42000: This version of MariaDB doesn't yet support 'table-level privileges needed on table d.m in a Galera cluster'
+nothing_replicated
+1
+connection node_2;
+connection con_c;
+INSERT INTO i /*!99997 */ SELECT id, name FROM t1;
+INSERT INTO i /*!99997 */ SELECT id + 10, 'x' FROM t1 WHERE cnt() > 0;
+ERROR 42000: This version of MariaDB doesn't yet support 'table-level privileges needed by function d.cnt on table d.t1 in a Galera cluster'
+nothing_replicated
+1
+connection node_2;
+SELECT * FROM d.i ORDER BY id;
+id	v
+1	alice
+2	bob
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+connection node_1;
+SET GLOBAL wsrep_mode= DEFAULT;
+DROP USER c@localhost, t@localhost, u@localhost;
+DROP DATABASE d;
+disconnect con_c;
+disconnect con_t;
+disconnect con_u;
+disconnect node_2;
+disconnect node_1;

@@ -627,6 +627,11 @@ static bool wsrep_BF_has_to_wait(const lock_t *lock, const trx_t *trx,
   if (wsrep_thd_is_SR(granted_thd))
     return false;
 
+  /* Earlier-ordered requester must not wait for a later-ordered
+     holder: it is the holder that will be BF aborted/replayed. */
+  if (wsrep_thd_order_before(request_thd, granted_thd))
+    return false;
+
 #ifdef UNIV_DEBUG
   if (report_bf_bf_wait)
     wsrep_report_error(lock, trx);
@@ -6588,8 +6593,9 @@ lock_clust_rec_read_check_and_lock(
 	trx_id_t trx_id = 0;
 
 	if (heap_no > PAGE_HEAP_NO_SUPREMUM && gap_mode != LOCK_GAP
+	    && trx->read_view.is_open()
 	    && trx->snapshot_isolation
-	    && trx->read_view.is_open()) {
+	    && trx->isolation_level >= TRX_ISO_REPEATABLE_READ) {
 		trx_id = trx_read_trx_id(rec + row_trx_id_offset(rec, index));
 		if (!trx->read_view.changes_visible(trx_id)
 		    && IF_WSREP(!(trx->is_wsrep()

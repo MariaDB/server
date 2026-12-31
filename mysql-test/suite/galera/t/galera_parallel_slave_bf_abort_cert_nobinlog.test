@@ -1,0 +1,32 @@
+#
+# MDEV-41658: a cluster write set BF aborts a parallel slave worker of a
+# cluster node without binary log. The worker waits before certification.
+# The commit has one phase, so certification is in wsrep_before_commit().
+# The worker has applied the group-ending event, and its write set is not
+# sent. The worker must not call mark_start_commit() before it enters the
+# commit order. Else the rollback fails an assertion in ha_rollback_trans()
+# in debug builds.
+#
+# The worker rolls back and retries. Both nodes end with the value of the
+# async master.
+#
+# Node 3 is a native MariaDB server and the async master. Node 2 is a
+# cluster node and the slave, without binary log, with
+# slave_parallel_threads=2.
+#
+
+--source include/have_innodb.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/force_restart.inc
+
+--connect node_2a, 127.0.0.1, root, , test, $NODE_MYPORT_2
+
+--connection node_2a
+--source include/galera_cluster.inc
+
+--connection node_2a
+SELECT @@log_bin;
+
+--connection node_1
+--source galera_parallel_slave_bf_abort_cert.inc

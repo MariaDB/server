@@ -990,7 +990,8 @@ static void store_str_with_code_and_len(uchar **dst, const char *src,
 
 bool Query_log_event::write(Log_event_writer *writer)
 {
-  uchar buf[QUERY_HEADER_LEN + MAX_SIZE_LOG_EVENT_STATUS];
+  uchar buf[QUERY_HEADER_LEN + MAX_SIZE_LOG_EVENT_STATUS +
+            MAX_SIZE_LOG_EVENT_STATUS_WSREP];
   uchar *start, *start_of_status;
   ulong event_length;
 
@@ -1210,6 +1211,26 @@ bool Query_log_event::write(Log_event_writer *writer)
     }
   }
 
+#ifdef WITH_WSREP
+  /* Keep these last: older nodes skip an unknown variable and the rest */
+  if (wsrep_invoker)
+  {
+    *start++= Q_WSREP_INVOKER;
+    for (const LEX_CSTRING *f : { &wsrep_user, &wsrep_host, &wsrep_role })
+    {
+      /* Too long to send: the applier will not find the account */
+      uchar len= (uchar) MY_MIN(f->length, 255);
+      *start++= len;
+      memcpy(start, f->str, len);
+      start+= len;
+    }
+  }
+  if (wsrep_alter_algorithm_inited)
+  {
+    *start++= Q_WSREP_ALTER_ALGORITHM;
+    *start++= wsrep_alter_algorithm;
+  }
+#endif
 
   /*
     NOTE: When adding new status vars, please don't forget to update
@@ -1227,7 +1248,8 @@ bool Query_log_event::write(Log_event_writer *writer)
   
   /* Store length of status variables */
   status_vars_len= (uint) (start-start_of_status);
-  DBUG_ASSERT(status_vars_len <= MAX_SIZE_LOG_EVENT_STATUS);
+  DBUG_ASSERT(status_vars_len <= MAX_SIZE_LOG_EVENT_STATUS +
+                                 MAX_SIZE_LOG_EVENT_STATUS_WSREP);
   int2store(buf + Q_STATUS_VARS_LEN_OFFSET, status_vars_len);
 
   /*
@@ -1498,6 +1520,22 @@ Query_compressed_log_event::Query_compressed_log_event(THD* thd_arg, const char*
 
 
 #if defined(HAVE_REPLICATION)
+
+/**
+  Return the query text to be written to the error log by the apply code.
+
+  When the query is applied by a wsrep applier, sensitive statements
+  (passwords etc.) must be masked in the log. This is only possible after the
+  query has been parsed.
+*/
+static inline const char *query_for_log(THD *thd, const char *query)
+{
+#ifdef WITH_WSREP
+  if (WSREP(thd))
+    return wsrep_thd_query(thd);
+#endif
+  return query;
+}
 
 int Query_log_event::do_apply_event(rpl_group_info *rgi)
 {
@@ -1786,6 +1824,9 @@ int Query_log_event::do_apply_event(rpl_group_info *rgi,
   Rpl_filter *rpl_filter= rli->mi->rpl_filter;
   bool current_stmt_is_commit;
   bool skip_error_check= false;
+#ifdef WITH_WSREP
+  const ulong saved_alter_algorithm= thd->variables.alter_algorithm;
+#endif
   DBUG_ENTER("Query_log_event::do_apply_event");
 
   /*
@@ -1856,8 +1897,13 @@ int Query_log_event::do_apply_event(rpl_group_info *rgi,
 #ifdef WITH_WSREP
     if (WSREP(thd))
     {
-      WSREP_DEBUG("Query_log_event thread=%llu for query=%s",
-		  thd_get_thread_id(thd), wsrep_thd_query(thd));
+      /*
+        The query can't be logged here: it has not been parsed yet, so it
+        is not known whether it contains sensitive details that must be
+        masked. It is logged (masked) by mysql_execute_command().
+      */
+      WSREP_DEBUG("Query_log_event thread=%llu",
+                  thd_get_thread_id(thd));
     }
 #endif
 
@@ -2036,6 +2082,31 @@ int Query_log_event::do_apply_event(rpl_group_info *rgi,
 
       thd->table_map_for_update= (table_map)table_map_for_update;
       thd->set_invoker(&user, &host);
+#ifdef WITH_WSREP
+      if (thd->wsrep_applier && wsrep_invoker)
+      {
+        /* The status variable strings are not NUL terminated */
+        thd->wsrep_invoker_enforced= true;
+        thd->wsrep_invoker_user=
+          { thd->strmake(wsrep_user.str, wsrep_user.length), wsrep_user.length };
+        thd->wsrep_invoker_host=
+          { thd->strmake(wsrep_host.str, wsrep_host.length), wsrep_host.length };
+        thd->wsrep_invoker_role=
+          { thd->strmake(wsrep_role.str, wsrep_role.length), wsrep_role.length };
+      }
+      /*
+        Every node must refuse or run a statement that alters a table in the
+        same way as the node where it was issued.
+      */
+      if (thd->wsrep_applier && wsrep_alter_algorithm_inited)
+      {
+        if (wsrep_alter_algorithm < Alter_info::ALTER_TABLE_ALGORITHM_NONE)
+          thd->variables.alter_algorithm= wsrep_alter_algorithm;
+        else
+          WSREP_WARN("Ignoring unknown alter_algorithm value %u in a "
+                     "replicated statement", uint(wsrep_alter_algorithm));
+      }
+#endif
       /*
         Flag if we need to rollback the statement transaction on
         slave if it by chance succeeds.
@@ -2133,7 +2204,8 @@ Query partially completed on the master (error on master: %d) \
 and was aborted. There is a chance that your master is inconsistent at this \
 point. If you are sure that your master is ok, run this query manually on the \
 slave and then restart the slave with SET GLOBAL SQL_SLAVE_SKIP_COUNTER=1; \
-START SLAVE; . Query: '%s'", expected_error, thd->query());
+START SLAVE; . Query: '%s'", expected_error,
+                    query_for_log(thd, thd->query()));
         thd->is_slave_error= 1;
       }
       goto end;
@@ -2195,7 +2267,7 @@ compare_errors:
                   expected_error,
                   actual_error ? thd->get_stmt_da()->message() : "no error",
                   actual_error,
-                  safe_str(db), query_arg);
+                  safe_str(db), query_for_log(thd, query_arg));
       thd->is_slave_error= 1;
     }
     /*
@@ -2232,7 +2304,7 @@ compare_errors:
                     "Error '%s' on query. Default database: '%s'. Query: '%s'",
                     (actual_error ? thd->get_stmt_da()->message() :
                      "unexpected success or fatal error"),
-                    thd->get_db(), query_arg);
+                    thd->get_db(), query_for_log(thd, query_arg));
       thd->is_slave_error= 1;
 #ifdef WITH_WSREP
       if (wsrep_thd_is_toi(thd) && wsrep_must_ignore_error(thd))
@@ -2283,6 +2355,19 @@ compare_errors:
   }
 
 end:
+#ifdef WITH_WSREP
+  if (thd->wsrep_applier)
+  {
+    /* Invoker applies to this event only, not later internal SQL */
+    const LEX_CSTRING none= { NULL, 0 };
+    thd->set_invoker(&none, &none);
+    thd->wsrep_invoker_enforced= false;
+    thd->wsrep_invoker_user= thd->wsrep_invoker_host=
+      thd->wsrep_invoker_role= none;
+    /* The same holds for alter_algorithm */
+    thd->variables.alter_algorithm= saved_alter_algorithm;
+  }
+#endif
   if (unlikely(sub_id && !thd->is_slave_error))
     rpl_global_gtid_slave_state->update_state_hash(sub_id, &gtid, hton, rgi);
 
@@ -5111,9 +5196,21 @@ int Rows_log_event::do_apply_event(rpl_group_info *rgi)
     */
     if (!(WSREP(thd) && wsrep_thd_is_applying(thd)))
       query_cache.invalidate_locked_for_write(thd, rgi->tables_to_lock);
+    table= m_table= rgi->m_table_map.get_table(m_table_id);
   }
-
-  table= m_table= rgi->m_table_map.get_table(m_table_id);
+  else
+  {
+    table= m_table= rgi->m_table_map.get_table(m_table_id);
+    /*
+      This event continues a statement (REPLACE or INSERT..ON DUPLICATE
+      KEY UPDATE). It may look for a row which an earlier event of the
+      statement inserted. Let the storage engine make such rows visible.
+      This is skipped for the first event of a statement, where nothing
+      can be pending.
+    */
+    if (table)
+      table->file->extra(HA_EXTRA_FLUSH_BULK_INSERT);
+  }
 
   DBUG_PRINT("debug", ("m_table:%p, m_table_id: %llu%s",
                        m_table, m_table_id,
@@ -8035,9 +8132,8 @@ Update_rows_log_event::do_exec_row(rpl_group_info *rgi)
     error= 0;
   if (!error && m_vers_from_plain && m_table->versioned(VERS_TIMESTAMP))
   {
-    store_record(m_table, record[2]);
-    error= vers_insert_history_row(m_table);
-    restore_record(m_table, record[2]);
+    // The replica does not count the history rows, hence NULL
+    error= m_table->vers_timestamp_insert_history_row(NULL);
   }
 
   if (invoke_triggers && likely(!error) &&

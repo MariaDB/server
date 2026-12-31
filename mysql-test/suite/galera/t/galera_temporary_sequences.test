@@ -13,6 +13,9 @@ DROP TABLE t;
 DROP SEQUENCE seq2;
 DROP SEQUENCE seq1;
 SET SESSION wsrep_OSU_method='TOI';
+# The polls below must not run in one transaction: with REPEATABLE READ the
+# first poll would fix the snapshot, and later polls would not see new rows.
+SET AUTOCOMMIT=1;
 
 --connection node_1
 --let $wait_condition = SELECT VARIABLE_VALUE = 2 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size'
@@ -28,13 +31,18 @@ CREATE SEQUENCE seq2 NOCACHE ENGINE=InnoDB;
 COMMIT;
 
 --connection node_2
+--let $wsrep_sync_wait_orig = `SELECT @@wsrep_sync_wait`
 SET SESSION wsrep_sync_wait=0;
 --let $wait_condition = SELECT VARIABLE_VALUE = 2 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size'
 --source include/wait_condition.inc
---let $wait_condition = SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't'
+# With wsrep_sync_wait=0 nothing waits for node_2 to apply the changes from
+# node_1. CREATE SEQUENCE seq2 is ordered after CREATE TABLE t and both INSERTs,
+# so when seq2 exists, t and both rows are there.
+--let $wait_condition = SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 'seq2'
 --source include/wait_condition.inc
---let $wait_condition = SELECT COUNT(*) = 2 FROM t
---source include/wait_condition.inc
+--disable_query_log
+--eval SET SESSION wsrep_sync_wait = $wsrep_sync_wait_orig
+--enable_query_log
 
 SELECT * FROM t;
 --error ER_NO_SUCH_TABLE

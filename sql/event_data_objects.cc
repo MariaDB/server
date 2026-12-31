@@ -1433,14 +1433,18 @@ Event_job_data::execute(THD *thd, bool drop)
 
     thd->m_digest= NULL;
     thd->m_statement_psi= NULL;
+    DBUG_EXECUTE_IF("kill_before_event_parse", thd->set_killed(KILL_QUERY););
     res= parse_sql(thd, & parser_state, creation_ctx);
     thd->m_digest= parent_digest;
     thd->m_statement_psi= parent_locker;
 
     if (res)
     {
-      sql_print_error("Event Scheduler: %serror during compilation of %s.%s",
-                      thd->is_fatal_error ? "fatal " : "", dbname.str, name.str);
+      /* print_warnings() logs the kill error, the event is not broken. */
+      if (!parser_state.m_lip.stopped_on_kill)
+        sql_print_error("Event Scheduler: %serror during compilation of %s.%s",
+                        thd->is_fatal_error ? "fatal " : "",
+                        dbname.str, name.str);
       goto end;
     }
   }
@@ -1576,7 +1580,7 @@ end:
 bool
 event_basic_db_equal(const LEX_CSTRING *db, Event_basic *et)
 {
-  return !sortcmp_lex_string(&et->dbname, db, system_charset_info);
+  return Lex_ident_db(et->dbname).streq(*db);
 }
 
 
@@ -1598,8 +1602,21 @@ bool
 event_basic_identifier_equal(const LEX_CSTRING *db, const LEX_CSTRING *name,
                              Event_basic *b)
 {
-  return !sortcmp_lex_string(name, &b->name, system_charset_info) &&
-         !sortcmp_lex_string(db, &b->dbname, system_charset_info);
+  return event_identifier_equal(db, name, &b->dbname, &b->name);
+}
+
+
+/*
+  Compares two event identifiers: the schema as schema names are compared
+  (lower_case_table_names), the event name case-insensitively.
+*/
+
+bool
+event_identifier_equal(const LEX_CSTRING *db1, const LEX_CSTRING *name1,
+                       const LEX_CSTRING *db2, const LEX_CSTRING *name2)
+{
+  return Lex_ident_db(*db1).streq(*db2) &&
+         !sortcmp_lex_string(name1, name2, system_charset_info);
 }
 
 /**

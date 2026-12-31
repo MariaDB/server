@@ -1101,6 +1101,8 @@ Item_func_spatial_rel::get_mm_leaf(RANGE_OPT_PARAM *param,
     tree->max_flag= NO_MAX_RANGE;
     break;
   case SP_DISJOINT_FUNC:
+    if (!mbr_range_is_exact())
+      DBUG_RETURN(0);
     tree->min_flag= GEOM_FLAG | HA_READ_MBR_DISJOINT;// NEAR_MIN;//512;
     tree->max_flag= NO_MAX_RANGE;
     break;
@@ -2433,6 +2435,7 @@ double Item_func_distance::val_real()
       goto mem_error;
     ex= x2 - x1;
     ey= y2 - y1;
+    null_value= 0;
     DBUG_RETURN(sqrt(ex * ex + ey * ey));
   }
 
@@ -2452,6 +2455,7 @@ double Item_func_distance::val_real()
     null_value= 1;
     goto exit;
   }
+  null_value= 0;
 
 
   collector.prepare_operation();
@@ -2465,6 +2469,8 @@ double Item_func_distance::val_real()
     evpos= scan_it.get_event_position();
     ev= scan_it.get_events();
 
+    if (!ev)
+      continue;
     if (ev->simple_event())
     {
       cur_point= ev->pi;
@@ -2552,8 +2558,19 @@ exit:
   scan_it.reset();
   DBUG_RETURN(distance);
 mem_error:
+  collector.reset();
+  func.reset();
+  scan_it.reset();
   null_value= 1;
   DBUG_RETURN(0);
+}
+
+
+static bool is_empty_multipoint(Geometry *g)
+{
+  uint32 n_points;
+  return g->get_class_info()->m_type_id == Geometry::wkb_multipoint &&
+         !g->num_geometries(&n_points) && n_points == 0;
 }
 
 
@@ -2603,6 +2620,12 @@ double Item_func_sphere_distance::val_real()
   {
     // Generate error message in case of unexpected geometry.
     my_error(ER_GIS_UNSUPPORTED_ARGUMENT, MYF(0), func_name());
+    return 0;
+  }
+  /* The distance to an empty MultiPoint is undefined, as in ST_Distance() */
+  if (is_empty_multipoint(g1) || is_empty_multipoint(g2))
+  {
+    null_value= true;
     return 0;
   }
   distance= spherical_distance_points(g1, g2, sphere_radius);
