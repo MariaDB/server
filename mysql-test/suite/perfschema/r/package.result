@@ -1,0 +1,36 @@
+#
+# MDEV-31248 Performance schema incompatible with PL/SQL objects
+#
+set sql_mode=oracle;
+create package pkg is procedure sp; end//
+create package body pkg is procedure sp as begin end; end//
+select * from performance_schema.objects_summary_global_by_type;
+drop package pkg;
+set sql_mode=default;
+# The type of a package and a package body is shown
+create database pfs_package;
+use pfs_package;
+set sql_mode=oracle;
+create package pk as
+procedure p1;
+end//
+create package body pk as
+procedure p1 as
+begin
+select 1;
+end;
+end//
+call pk.p1;
+1
+1
+set sql_mode=default;
+select object_type, object_schema, object_name
+from performance_schema.objects_summary_global_by_type
+where object_schema = 'pfs_package';
+object_type	object_schema	object_name
+PACKAGE	pfs_package	pk
+PACKAGE BODY	pfs_package	pk
+PROCEDURE	pfs_package	pk.p1
+use test;
+drop database pfs_package;
+# End of 10.11 tests
