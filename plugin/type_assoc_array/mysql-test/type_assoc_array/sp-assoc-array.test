@@ -3579,4 +3579,100 @@ $$
 DELIMITER ;$$
 
 
+--echo #
+--echo # MDEV-44653 Assigning to a member of a scalar associative array element
+--echo # crashes mariadbd in Oracle mode
+--echo #
+
+SET sql_mode=ORACLE;
+DELIMITER $$;
+--error ER_BAD_FIELD_ERROR
+DECLARE
+  TYPE assoc_t IS TABLE OF INT INDEX BY INT;
+  a assoc_t;
+BEGIN
+  a(1):= 5;
+  a(1).x:= 7;
+END;
+$$
+CREATE PROCEDURE p1 AS
+  TYPE assoc_t IS TABLE OF VARCHAR2(10) INDEX BY VARCHAR2(10);
+  a assoc_t;
+BEGIN
+  a('k'):= 'v';
+  a('k').x:= 'w';
+END;
+$$
+CREATE PACKAGE pkg AS
+  PROCEDURE p1;
+END;
+$$
+CREATE PACKAGE BODY pkg AS
+  TYPE assoc_t IS TABLE OF INT INDEX BY INT;
+  a assoc_t;
+  PROCEDURE p1 AS
+  BEGIN
+    a(1):= 5;
+    a(1).x:= 7;
+  END;
+END;
+$$
+DELIMITER ;$$
+--error ER_BAD_FIELD_ERROR
+CALL p1;
+--error ER_BAD_FIELD_ERROR
+CALL pkg.p1;
+DROP PROCEDURE p1;
+DROP PACKAGE pkg;
+
+--echo # A routine with such an assignment runs if the assignment is skipped
+DELIMITER $$;
+CREATE PROCEDURE p1(do_assign INT) AS
+  TYPE assoc_t IS TABLE OF INT INDEX BY INT;
+  a assoc_t;
+BEGIN
+  a(1):= 5;
+  IF do_assign = 1 THEN
+    a(1).x:= 7;
+  END IF;
+  SELECT a(1);
+END;
+$$
+DELIMITER ;$$
+CALL p1(0);
+--error ER_BAD_FIELD_ERROR
+CALL p1(1);
+DROP PROCEDURE p1;
+
+--echo # An element type anchored to a scalar column
+CREATE TABLE t1 (c INT, d VARCHAR(10));
+DELIMITER $$;
+CREATE PROCEDURE p1 AS
+  TYPE assoc_t IS TABLE OF t1.c%TYPE INDEX BY INT;
+  a assoc_t;
+BEGIN
+  a(1):= 5;
+  a(1).x:= 7;
+END;
+$$
+DELIMITER ;$$
+--error ER_BAD_FIELD_ERROR
+CALL p1;
+DROP PROCEDURE p1;
+
+--echo # Assigning a member of a TABLE OF t1%ROWTYPE element works
+DELIMITER $$;
+DECLARE
+  TYPE assoc_t IS TABLE OF t1%ROWTYPE INDEX BY INT;
+  a assoc_t;
+BEGIN
+  a(1):= ROW(1, 'x');
+  a(1).d:= 'y';
+  SELECT a(1).c, a(1).d;
+END;
+$$
+DELIMITER ;$$
+DROP TABLE t1;
+
+
 --echo # End of 12.3 tests
