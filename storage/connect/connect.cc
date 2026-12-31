@@ -558,7 +558,7 @@ RCODE  CntDeleteRow(PGLOBAL g, PTDB tdbp, bool all)
 
   if (all) {
     if (tdbp->GetDef()->Indexable())
-      ((PTDBDOS)tdbp)->Cardinal= 0;
+      tdbp->Cardinal= 0;
 
     // Note: if all, this call will be done when closing the table
     rc= (RCODE)tdbp->DeleteDB(g, RC_FX);
