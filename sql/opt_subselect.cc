@@ -1915,10 +1915,17 @@ static bool convert_subq_to_sj(JOIN *parent_join, Item_in_subselect *subq_pred)
     }
     SELECT_LEX *old_sl= tl->select_lex;
     tl->select_lex= parent_join->select_lex; 
+    /*
+      Join nests have no select_lex, and a merged derived table can be
+      above one, so walk past them.
+    */
     for (TABLE_LIST *emb= tl->embedding;
-         emb && emb->select_lex == old_sl;
+         emb && (!emb->select_lex || emb->select_lex == old_sl);
          emb= emb->embedding)
-      emb->select_lex= parent_join->select_lex;
+    {
+      if (emb->select_lex)
+        emb->select_lex= parent_join->select_lex;
+    }
     table_no++;
   }
   parent_join->table_count += subq_lex->join->table_count;
