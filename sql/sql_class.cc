@@ -561,6 +561,13 @@ extern "C"
   MYSQL_THD get_current_thd() {
     return current_thd;
   }
+
+  void thd_request_statement_restart(MYSQL_THD thd, unsigned int max_restarts)
+  {
+    thd->backoff_requested= thd->is_error() &&
+                            thd->retry_count < max_restarts &&
+                            thd->backoff_dispatch_safe();
+  }
 }
 
 
@@ -747,6 +754,8 @@ THD::THD(my_thread_id id, bool is_wsrep_applier)
    failed_com_change_user(0),
    is_fatal_error(0),
    transaction_rollback_request(0),
+   backoff_requested(false),
+   retry_count(0),
    is_fatal_sub_stmt_error(false),
    in_lock_tables(0),
    bootstrap(0),
@@ -1996,6 +2005,26 @@ THD::~THD()
   update_global_memory_status(status_var.global_memory_used);
   set_current_thd(orig_thd == this ? 0 : orig_thd);
   DBUG_VOID_RETURN;
+}
+
+/**
+  Check that re-dispatching the current statement is possible:
+  * the command is re-dispatchable;
+  * there is a client connection, and it was neither killed nor broken;
+  * nothing was flushed to the client;
+  * only transactional tables are modified, and the transaction is not marked
+    for rollback;
+  * not a HANDLER READ that progressed: the retry would skip some rows.
+*/
+bool THD::backoff_dispatch_safe() const
+{
+  return !trans_has_updated_non_trans_table(this) &&
+        !transaction_rollback_request &&
+        !(lex->sql_command == SQLCOM_HA_READ && get_sent_row_count()) &&
+        !(sql_command_flags() & CF_FORBIDS_BACKOFF) &&
+        (server_command_flags[get_command()] & CF_ALLOWS_BACKOFF) &&
+        !killed && net.vio && status_var.bytes_sent == bytes_sent_old &&
+        !net.error;
 }
 
 
@@ -6835,6 +6864,8 @@ void THD::mark_transaction_to_rollback(bool all)
   if (in_sub_stmt)
     is_fatal_sub_stmt_error= true;
   transaction_rollback_request= all;
+  if (all)
+    backoff_requested= false;
 }
 
 

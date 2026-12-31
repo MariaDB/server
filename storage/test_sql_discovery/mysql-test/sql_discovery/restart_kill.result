@@ -1,0 +1,30 @@
+connect  con1,localhost,root,,test;
+# killed once the tables are closed: the restart stops on the kill
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+a
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+SET DEBUG_SYNC='execute_command_after_close_tables SIGNAL closed WAIT_FOR go';
+SELECT b FROM t1;
+connection default;
+SET DEBUG_SYNC='now WAIT_FOR closed';
+KILL QUERY CON1;
+connection con1;
+ERROR 70100: Query execution was interrupted
+DROP TABLE t1;
+# killed before the statement fails: refused
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+a
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+SET DEBUG_SYNC='after_lock_tables_takes_lock SIGNAL locked WAIT_FOR go';
+SELECT b FROM t1;
+connection default;
+SET DEBUG_SYNC='now WAIT_FOR locked';
+KILL QUERY CON1;
+connection con1;
+ERROR 42S22: Unknown column 'b' in 'SELECT'
+DROP TABLE t1;
+SET DEBUG_SYNC='RESET';
+disconnect con1;
+connection default;
