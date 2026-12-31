@@ -1,0 +1,101 @@
+--source include/have_innodb.inc
+--source include/have_partition.inc
+# Embedded server does not support restarting.
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-43030 Client disconnect wrongly releases MDL required by
+--echo # XA PREPARE transaction
+--echo #
+
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=InnoDB
+PARTITION BY HASH (a) PARTITIONS 2;
+
+connect (con1,localhost,root);
+XA START 'x';
+INSERT INTO t1 VALUES (1);
+INSERT INTO t2 VALUES (1), (2);
+XA END 'x';
+XA PREPARE 'x';
+
+connect (con2,localhost,root);
+XA START 'y';
+INSERT INTO t1 VALUES (2);
+XA END 'y';
+XA PREPARE 'y';
+
+--echo # The locks must be kept even if a conflicting request is waiting
+connect (con3,localhost,root);
+send CREATE TRIGGER tr1 BEFORE INSERT ON t1 FOR EACH ROW SET @a= 1;
+
+connection default;
+let $waiting= SELECT COUNT(*) = 1 FROM information_schema.processlist
+WHERE state = 'Waiting for table metadata lock';
+let $wait_condition= $waiting;
+--source include/wait_condition.inc
+disconnect con1;
+connection con2;
+change_user root,,test;
+
+connection default;
+let $wait_condition= SELECT COUNT(*) = 3 FROM information_schema.processlist
+WHERE user = 'root';
+--source include/wait_condition.inc
+eval $waiting;
+--error ER_LOCK_WAIT_TIMEOUT
+SET STATEMENT lock_wait_timeout=0 FOR
+CREATE TRIGGER tr2 BEFORE INSERT ON t2 FOR EACH ROW SET @a= 1;
+--error ER_LOCK_WAIT_TIMEOUT
+SET STATEMENT lock_wait_timeout=0 FOR FLUSH TABLES t2 FOR EXPORT;
+
+--echo # t1 is still protected by the other transaction
+XA COMMIT 'x';
+CREATE TRIGGER tr2 BEFORE INSERT ON t2 FOR EACH ROW SET @a= 1;
+eval $waiting;
+XA ROLLBACK 'y';
+
+connection con3;
+reap;
+disconnect con3;
+disconnect con2;
+
+connection default;
+SELECT * FROM t1;
+SELECT * FROM t2 ORDER BY a;
+DROP TRIGGER tr1;
+
+--echo # A disconnected transaction must not release the lock of a
+--echo # recovered one
+call mtr.add_suppression("Found 1 prepared XA transactions");
+connect (con1,localhost,root);
+XA START 'x';
+INSERT INTO t1 VALUES (3);
+XA END 'x';
+XA PREPARE 'x';
+
+connection default;
+--source include/restart_mysqld.inc
+disconnect con1;
+
+connect (con1,localhost,root);
+XA START 'y';
+INSERT INTO t1 VALUES (4);
+XA END 'y';
+XA PREPARE 'y';
+disconnect con1;
+
+connection default;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist
+WHERE user = 'root';
+--source include/wait_condition.inc
+XA COMMIT 'y';
+--error ER_LOCK_WAIT_TIMEOUT
+SET STATEMENT lock_wait_timeout=0 FOR
+CREATE TRIGGER tr1 BEFORE INSERT ON t1 FOR EACH ROW SET @a= 1;
+XA ROLLBACK 'x';
+SELECT * FROM t1;
+
+DROP TABLE t1, t2;
+
+--echo # End of 10.11 tests

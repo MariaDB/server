@@ -67,20 +67,22 @@ const byte timestamp_max_bytes[7] = {
 
 
 /** Metadata locks that trx_resurrect_table_locks() acquired for
-recovered transactions, together with the background
-connection that owns them.
+recovered transactions, or trx_sys_t::recovery_acquire() copied for
+transactions in the XA PREPARED state whose connection went away,
+together with the background connection that owns them.
 
 One metadata lock is acquired per table and shared by all recovered
 transactions that modified the table; it is released once the last of
 them has been completed, by rollback or, for a transaction that was
 recovered in the XA PREPARED state, by XA COMMIT or XA ROLLBACK.
 
-The locks are kept here and not in trx_t, because only a recovered
-transaction can ever hold any. The object is created by
-trx_lists_init_at_db_start() and published in trx_sys.recovery,
-and it is deleted as soon as the last recovered transaction
-has been freed, so that neither the locks nor the connection
-will outlive the recovered transactions. */
+The locks are kept here and not in trx_t, because only such
+transactions can ever hold any. The object is created by
+trx_lists_init_at_db_start() or trx_sys_t::recovery_acquire()
+and published in trx_sys.recovery, and it is deleted as soon as
+the last recovered transaction has been freed, so that neither
+the locks nor the connection will outlive the recovered
+transactions. */
 class recovery_mdl
 {
   /** A metadata lock on one table */
@@ -148,6 +150,19 @@ public:
       m_mdl.emplace(table_id, table_mdl{mdl, 1});
   }
 
+  /** Reference the metadata lock of a table for one more transaction,
+  copying the lock of its connection if none is held yet.
+  @param table_id  table identifier
+  @param request   request that found the ticket of the connection */
+  void reference(table_id_t table_id, MDL_request *request)
+  {
+    const iterator i= find(table_id);
+    if (i != end())
+      reference(i);
+    else if (request->ticket && !m_thd->mdl_context.clone_ticket(request))
+      add(table_id, request->ticket);
+  }
+
   /** Drop one reference on the metadata lock of a table, releasing
   the lock if this was the last reference.
   @param table_id  table identifier */
@@ -198,6 +213,40 @@ ATTRIBUTE_COLD void trx_sys_t::recovery_prune() noexcept
   recovery_mdl *r{recovery_prune_low()};
   recovery_mutex.wr_unlock();
   delete r;
+}
+
+ATTRIBUTE_COLD void trx_sys_t::recovery_acquire(const trx_t &trx) noexcept
+{
+  MDL_context &mdl_context= trx.mysql_thd->mdl_context;
+
+  for (const auto &p : trx.mod_tables)
+  {
+    char db[NAME_LEN + 1], tbl[NAME_LEN + 1];
+    size_t db_len, tbl_len;
+    /* This acquires dict_sys.latch, which must not be waited for while
+    holding recovery_mutex; see lock_release_on_rollback(). */
+    if (p.first->is_temporary() ||
+        !p.first->parse_name(db, tbl, &db_len, &tbl_len))
+      continue;
+
+    MDL_request request;
+    MDL_REQUEST_INIT(&request, MDL_key::TABLE, db, tbl, MDL_SHARED_WRITE,
+                     MDL_TRANSACTION);
+    /* The connection holds the lock already; get its ticket. */
+    if (mdl_context.try_acquire_lock(&request))
+      continue;
+    request.duration= MDL_EXPLICIT;
+
+    recovery_mutex.wr_lock();
+    recovery_mdl *r= recovery.load(std::memory_order_relaxed);
+    if (!r)
+    {
+      r= new recovery_mdl(innobase_create_background_thd("InnoDB recovery"));
+      recovery.store(r, std::memory_order_relaxed);
+    }
+    r->reference(p.first->id, &request);
+    recovery_mutex.wr_unlock();
+  }
 }
 
 ATTRIBUTE_COLD void trx_sys_t::recovery_release_low(const trx_t &trx)
@@ -720,6 +769,7 @@ void trx_t::disconnect_prepared() noexcept
   ut_ad(trx_state_eq(this, TRX_STATE_PREPARED));
   ut_ad(mysql_thd);
   ut_ad(!mysql_log_file_name);
+  trx_sys.recovery_acquire(*this);
   read_view.close();
   mutex_lock();
   is_recovered= true;

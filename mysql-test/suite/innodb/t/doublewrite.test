@@ -16,7 +16,6 @@ call mtr.add_suppression("Plugin 'InnoDB' (init function returned error|registra
 call mtr.add_suppression("InnoDB: A bad Space ID was found in datafile");
 call mtr.add_suppression("InnoDB: Checksum mismatch in datafile: ");
 call mtr.add_suppression("InnoDB: Inconsistent tablespace ID in .*t1\\.ibd");
-call mtr.add_suppression("\\[Warning\\] Found 1 prepared XA transactions");
 call mtr.add_suppression("InnoDB: Header page consists of zero bytes in datafile:");
 call mtr.add_suppression("InnoDB: Page \\[page id: space=[1-9][0-9]*, page number=3\\] log sequence number 18446744073709551615 is in the future!");
 call mtr.add_suppression("InnoDB: Your database may be corrupt or you may have copied the InnoDB tablespace but not the ib_logfile0");
@@ -50,20 +49,16 @@ WHERE variable_name = 'INNODB_BUFFER_POOL_PAGES_DIRTY';
 --source include/wait_condition.inc
 SET GLOBAL innodb_max_dirty_pages_pct=99;
 --source ../include/no_checkpoint_start.inc
-connect (dml,localhost,root,,);
-XA START 'x';
+begin;
 insert into t1 values(6, repeat('%', @@innodb_page_size/2));
-XA END 'x';
-XA PREPARE 'x';
-disconnect dml;
-connection default;
+rollback;
 
 flush table t1 for export;
 
 # If we are skipping the test at this point due to an unexpected
 # checkpoint then page cleaner could be active after reading the
 # initial checkpoint information
---let CLEANUP_IF_CHECKPOINT=XA COMMIT 'x'; drop table t1;
+--let CLEANUP_IF_CHECKPOINT=drop table t1;
 --source ../include/no_checkpoint_end.inc
 
 --copy_file $MYSQLD_DATADIR/ibdata1 $MYSQLD_DATADIR/ibdata1.bak
@@ -151,8 +146,6 @@ let SEARCH_PATTERN=InnoDB: Recovered page \\[page id: space=[1-9][0-9]*, page nu
 --source include/search_pattern_in_file.inc
 let SEARCH_PATTERN=InnoDB: The log was only scanned up to \\d+, while the current LSN at the time of the latest checkpoint \\d+ was 0 and the maximum LSN on a data page was 18446744073709551615!
 --source include/search_pattern_in_file.inc
---error ER_XAER_NOTA
-XA ROLLBACK 'x';
 let $shutdown_timeout=0;
 --source include/shutdown_mysqld.inc
 let $shutdown_timeout=;
@@ -186,7 +179,9 @@ WHERE variable_name = 'INNODB_BUFFER_POOL_PAGES_DIRTY';
 --source include/wait_condition.inc
 SET GLOBAL innodb_max_dirty_pages_pct=99;
 --source ../include/no_checkpoint_start.inc
-XA ROLLBACK 'x';
+begin;
+insert into t1 values(6, repeat('%', @@innodb_page_size/2));
+rollback;
 FLUSH TABLE t1 FOR EXPORT;
 
 # If we are skipping the test at this point due to an unexpected

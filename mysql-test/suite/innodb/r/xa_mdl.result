@@ -1,0 +1,83 @@
+#
+# MDEV-43030 Client disconnect wrongly releases MDL required by
+# XA PREPARE transaction
+#
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=InnoDB
+PARTITION BY HASH (a) PARTITIONS 2;
+connect  con1,localhost,root;
+XA START 'x';
+INSERT INTO t1 VALUES (1);
+INSERT INTO t2 VALUES (1), (2);
+XA END 'x';
+XA PREPARE 'x';
+connect  con2,localhost,root;
+XA START 'y';
+INSERT INTO t1 VALUES (2);
+XA END 'y';
+XA PREPARE 'y';
+# The locks must be kept even if a conflicting request is waiting
+connect  con3,localhost,root;
+CREATE TRIGGER tr1 BEFORE INSERT ON t1 FOR EACH ROW SET @a= 1;
+connection default;
+disconnect con1;
+connection con2;
+connection default;
+SELECT COUNT(*) = 1 FROM information_schema.processlist
+WHERE state = 'Waiting for table metadata lock';
+COUNT(*) = 1
+1
+SET STATEMENT lock_wait_timeout=0 FOR
+CREATE TRIGGER tr2 BEFORE INSERT ON t2 FOR EACH ROW SET @a= 1;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+SET STATEMENT lock_wait_timeout=0 FOR FLUSH TABLES t2 FOR EXPORT;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+# t1 is still protected by the other transaction
+XA COMMIT 'x';
+CREATE TRIGGER tr2 BEFORE INSERT ON t2 FOR EACH ROW SET @a= 1;
+SELECT COUNT(*) = 1 FROM information_schema.processlist
+WHERE state = 'Waiting for table metadata lock';
+COUNT(*) = 1
+1
+XA ROLLBACK 'y';
+connection con3;
+disconnect con3;
+disconnect con2;
+connection default;
+SELECT * FROM t1;
+a
+1
+SELECT * FROM t2 ORDER BY a;
+a
+1
+2
+DROP TRIGGER tr1;
+# A disconnected transaction must not release the lock of a
+# recovered one
+call mtr.add_suppression("Found 1 prepared XA transactions");
+connect  con1,localhost,root;
+XA START 'x';
+INSERT INTO t1 VALUES (3);
+XA END 'x';
+XA PREPARE 'x';
+connection default;
+# restart
+disconnect con1;
+connect  con1,localhost,root;
+XA START 'y';
+INSERT INTO t1 VALUES (4);
+XA END 'y';
+XA PREPARE 'y';
+disconnect con1;
+connection default;
+XA COMMIT 'y';
+SET STATEMENT lock_wait_timeout=0 FOR
+CREATE TRIGGER tr1 BEFORE INSERT ON t1 FOR EACH ROW SET @a= 1;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+XA ROLLBACK 'x';
+SELECT * FROM t1;
+a
+1
+4
+DROP TABLE t1, t2;
+# End of 10.11 tests
