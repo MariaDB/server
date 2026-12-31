@@ -1,0 +1,17 @@
+# MDEV-44601: ST_CoveredBy must include the boundary
+SET @p= ST_GeomFromText('POLYGON((0 0,10 0,10 10,0 10,0 0))');
+SELECT ST_CoveredBy(Point(1,1), Point(1,1)) AS identical_point;
+identical_point
+1
+SELECT ST_CoveredBy(@p, @p) AS identical_polygon;
+identical_polygon
+1
+SELECT ST_CoveredBy(ST_GeomFromText('LINESTRING(0 0,5 0)'), @p) AS boundary_line;
+boundary_line
+1
+SELECT ST_CoveredBy(Point(11,1), @p) AS outside_point;
+outside_point
+0
+SELECT ST_CoveredBy(Point(10.000001,5), @p) AS near_outside_point;
+near_outside_point
+0

@@ -947,7 +947,7 @@ a
 #
 SELECT ST_COVEREDBY (ST_GEOMFROMTEXT ('POINT(0 0)'),ST_GEOMFROMTEXT ('POLYGON ((0 0,0 0,0 0,0 0,0 0))')) a;
 a
-0
+1
 #
 # MDEV-31267 Server crash or assertion failure in get_n_sincos with nested ST_BUFFER.
 #
