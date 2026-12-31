@@ -607,7 +607,11 @@ page_corrupted:
         uint32_t s= mlog_decode_varint(l);
         ut_ad(slen != MLOG_DECODE_ERROR);
         if (s & 1)
+        {
+          if ((s >> 1) >= last_offset)
+            goto record_corrupted;
           s= last_offset - (s >> 1) - 1;
+        }
         else
           s= last_offset + (s >> 1) + 1;
         if (UNIV_LIKELY(s >= 8 && s + llen <= size))
@@ -3302,7 +3306,11 @@ restart:
         uint32_t s= mlog_decode_varint(ENC_10_8 ? cl : l);
         ut_ad(slen != MLOG_DECODE_ERROR);
         if (s & 1)
+        {
+          if ((s >> 1) >= last_offset)
+            goto record_corrupted;
           s= last_offset - (s >> 1) - 1;
+        }
         else
           s= last_offset + (s >> 1) + 1;
         if (UNIV_UNLIKELY(s < 8 || s + llen > srv_page_size))
