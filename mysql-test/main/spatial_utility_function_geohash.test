@@ -635,6 +635,103 @@ CREATE TABLE t1 AS SELECT ST_POINTFROMGEOHASH("0123", 4326);
 EXPLAIN t1;
 DROP TABLE t1;
 
+--echo #
+--echo # MDEV-44650 Geohash functions refuse common column types such as
+--echo #            FLOAT, TINYINT and TEXT
+--echo #
+# NULL is the last row for longitude and latitude because of MDEV-44604
+CREATE TABLE t1 (id INT, ti TINYINT, si SMALLINT, mi MEDIUMINT, bi BIGINT,
+                 f FLOAT, c CHAR(4), tt TINYTEXT, tx TEXT, mt MEDIUMTEXT,
+                 bl BLOB);
+INSERT INTO t1 VALUES (1,1,1,1,1,1,'1','1','1','1','1'),
+                      (2,2,2,2,2,2,'2','2','2','2','2'),
+                      (3,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL);
+--echo # longitude
+SELECT id, ST_GEOHASH(ti,0,5), ST_GEOHASH(si,0,5), ST_GEOHASH(mi,0,5),
+       ST_GEOHASH(bi,0,5), ST_GEOHASH(f,0,5) FROM t1;
+SELECT id, ST_GEOHASH(c,0,5), ST_GEOHASH(tt,0,5), ST_GEOHASH(tx,0,5),
+       ST_GEOHASH(mt,0,5), ST_GEOHASH(bl,0,5) FROM t1;
+--echo # latitude
+SELECT id, ST_GEOHASH(0,ti,5), ST_GEOHASH(0,si,5), ST_GEOHASH(0,mi,5),
+       ST_GEOHASH(0,bi,5), ST_GEOHASH(0,f,5) FROM t1;
+SELECT id, ST_GEOHASH(0,c,5), ST_GEOHASH(0,tt,5), ST_GEOHASH(0,tx,5),
+       ST_GEOHASH(0,mt,5), ST_GEOHASH(0,bl,5) FROM t1;
+--echo # integer expressions are BIGINT
+SELECT id, ST_GEOHASH(ti+0,CAST(f AS SIGNED),5) FROM t1 WHERE id < 3;
+DROP TABLE t1;
+
+CREATE TABLE t1 (id INT, ti TINYINT, si SMALLINT, mi MEDIUMINT, c CHAR(4),
+                 tt TINYTEXT, tx TEXT, mt MEDIUMTEXT, bl BLOB);
+INSERT INTO t1 VALUES (1,5,5,5,'5','5','5','5','5'),
+                      (2,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
+                      (3,6,6,6,'6','6','6','6','6');
+--echo # max_length
+SELECT id, ST_GEOHASH(1,1,ti), ST_GEOHASH(1,1,si), ST_GEOHASH(1,1,mi),
+       ST_GEOHASH(1,1,c) FROM t1;
+SELECT id, ST_GEOHASH(1,1,tt), ST_GEOHASH(1,1,tx), ST_GEOHASH(1,1,mt),
+       ST_GEOHASH(1,1,bl) FROM t1;
+SELECT id, ST_GEOHASH(POINT(1,1),ti), ST_GEOHASH(POINT(1,1),tx) FROM t1;
+DROP TABLE t1;
+
+CREATE TABLE t1 (id INT, ti TINYINT, si SMALLINT, mi MEDIUMINT, c CHAR(4),
+                 tt TINYTEXT, tx TEXT, mt MEDIUMTEXT, lt LONGTEXT, bl BLOB);
+INSERT INTO t1 VALUES (1,0,0,0,'0','0','0','0','0','0'),
+                      (2,100,100,100,'100','100','100','100','100','100');
+--echo # SRID
+SELECT id, ST_SRID(ST_POINTFROMGEOHASH('s00tw',ti)) ti,
+       ST_SRID(ST_POINTFROMGEOHASH('s00tw',si)) si,
+       ST_SRID(ST_POINTFROMGEOHASH('s00tw',mi)) mi,
+       ST_SRID(ST_POINTFROMGEOHASH('s00tw',c)) c FROM t1;
+SELECT id, ST_SRID(ST_POINTFROMGEOHASH('s00tw',tt)) tt,
+       ST_SRID(ST_POINTFROMGEOHASH('s00tw',tx)) tx,
+       ST_SRID(ST_POINTFROMGEOHASH('s00tw',mt)) mt,
+       ST_SRID(ST_POINTFROMGEOHASH('s00tw',lt)) lt,
+       ST_SRID(ST_POINTFROMGEOHASH('s00tw',bl)) bl FROM t1;
+DROP TABLE t1;
+
+CREATE TABLE t1 (id INT, tt TINYTEXT, tx TEXT, mt MEDIUMTEXT,
+                 tb TINYBLOB, bl BLOB, mb MEDIUMBLOB);
+INSERT INTO t1 VALUES
+  (1,'s00tw','s00tw','s00tw','s00tw','s00tw','s00tw'),
+  (2,NULL,NULL,NULL,NULL,NULL,NULL),
+  (3,'u4pru','u4pru','u4pru','u4pru','u4pru','u4pru');
+--echo # hash
+SELECT id, ST_LATFROMGEOHASH(tt), ST_LATFROMGEOHASH(tx),
+       ST_LATFROMGEOHASH(mt), ST_LATFROMGEOHASH(tb),
+       ST_LATFROMGEOHASH(bl), ST_LATFROMGEOHASH(mb) FROM t1;
+SELECT id, ST_LONGFROMGEOHASH(tt), ST_LONGFROMGEOHASH(tx),
+       ST_LONGFROMGEOHASH(mt), ST_LONGFROMGEOHASH(tb),
+       ST_LONGFROMGEOHASH(bl), ST_LONGFROMGEOHASH(mb) FROM t1;
+SELECT id, ST_ASTEXT(ST_POINTFROMGEOHASH(tt,0)) tt,
+       ST_ASTEXT(ST_POINTFROMGEOHASH(tx,0)) tx,
+       ST_ASTEXT(ST_POINTFROMGEOHASH(mt,0)) mt FROM t1;
+SELECT id, ST_ASTEXT(ST_POINTFROMGEOHASH(tb,0)) tb,
+       ST_ASTEXT(ST_POINTFROMGEOHASH(bl,0)) bl,
+       ST_ASTEXT(ST_POINTFROMGEOHASH(mb,0)) mb FROM t1;
+DROP TABLE t1;
+
+--echo # these stay errors
+CREATE TABLE t1 (d DATE, f FLOAT, i INET6, u UUID);
+INSERT INTO t1 VALUES ('2026-12-30',5,'::5',
+                       '00000000-0000-0000-0000-000000000005');
+--error ER_GIS_INVALID_DATA
+SELECT ST_GEOHASH(d,0,5) FROM t1;
+--error ER_STD_OUT_OF_RANGE_ERROR
+SELECT ST_GEOHASH(0,0,f) FROM t1;
+--error ER_GIS_INVALID_DATA
+SELECT ST_GEOHASH(i,0,5) FROM t1;
+--error ER_GIS_INVALID_DATA
+SELECT ST_GEOHASH(0,u,5) FROM t1;
+--error ER_STD_OUT_OF_RANGE_ERROR
+SELECT ST_GEOHASH(0,0,i) FROM t1;
+--error ER_GIS_INVALID_DATA
+SELECT ST_POINTFROMGEOHASH('s00tw',i) FROM t1;
+--error ER_GIS_INVALID_DATA
+SELECT ST_LATFROMGEOHASH(d) FROM t1;
+--error ER_GIS_INVALID_DATA
+SELECT ST_LONGFROMGEOHASH(d) FROM t1;
+DROP TABLE t1;
+
 #####################################################################
 # ST_GEOHASH()
 #####################################################################

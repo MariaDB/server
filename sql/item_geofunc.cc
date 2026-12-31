@@ -2883,8 +2883,8 @@ String *Item_func_geohash::val_str_ascii(String *str)
     if (args[0]->null_value || args[1]->null_value)
       return 0;
 
-    if (is_invalid_longitude_field(args[0]->field_type()) ||
-        is_invalid_latitude_field(args[1]->field_type()))
+    if (is_invalid_longitude_field(args[0]) ||
+        is_invalid_latitude_field(args[1]))
     {
       my_error(ER_GIS_INVALID_DATA, MYF(0), "ST_GeoHash");
       return 0;
@@ -2901,7 +2901,7 @@ String *Item_func_geohash::val_str_ascii(String *str)
     length_field= args[2];
   }
 
-  if (is_invalid_length_field(length_field->field_type()))
+  if (is_invalid_length_field(length_field))
   {
     my_error(ER_STD_OUT_OF_RANGE_ERROR, MYF(0),
              "max_length parameter should be an integer in the range [1, 100]",
@@ -2951,15 +2951,19 @@ String *Item_func_geohash::val_str_ascii(String *str)
 }
 
 
-bool Item_func_geohash::is_invalid_length_field(enum_field_types field_type)
+bool Item_func_geohash::is_invalid_length_field(const Item *item)
 {
-  switch (field_type)
+  // CHAR, VARCHAR, TEXT and BLOB, but not INET or UUID
+  if (item->type_handler()->is_general_purpose_string_type())
+    return false;
+
+  switch (item->field_type())
   {
+    case MYSQL_TYPE_TINY:
+    case MYSQL_TYPE_SHORT:
+    case MYSQL_TYPE_INT24:
     case MYSQL_TYPE_LONG:
-    case MYSQL_TYPE_NULL:
     case MYSQL_TYPE_LONGLONG:
-    case MYSQL_TYPE_VARCHAR:
-    case MYSQL_TYPE_LONG_BLOB:
       return false;
     default:
       return true;
@@ -2967,16 +2971,22 @@ bool Item_func_geohash::is_invalid_length_field(enum_field_types field_type)
 }
 
 
-bool Item_func_geohash::is_invalid_longitude_field(enum_field_types field_type)
+bool Item_func_geohash::is_invalid_longitude_field(const Item *item)
 {
-  switch (field_type)
+  if (item->type_handler()->is_general_purpose_string_type())
+    return false;
+
+  switch (item->field_type())
   {
+    case MYSQL_TYPE_TINY:
+    case MYSQL_TYPE_SHORT:
+    case MYSQL_TYPE_INT24:
     case MYSQL_TYPE_LONG:
-    case MYSQL_TYPE_VARCHAR:
+    case MYSQL_TYPE_LONGLONG:
+    case MYSQL_TYPE_FLOAT:
+    case MYSQL_TYPE_DOUBLE:
     case MYSQL_TYPE_NEWDECIMAL:
     case MYSQL_TYPE_GEOMETRY:
-    case MYSQL_TYPE_DOUBLE:
-    case MYSQL_TYPE_LONG_BLOB:
       return false;
     default:
       return true;
@@ -2984,9 +2994,9 @@ bool Item_func_geohash::is_invalid_longitude_field(enum_field_types field_type)
 }
 
 
-bool Item_func_geohash::is_invalid_latitude_field(enum_field_types field_type)
+bool Item_func_geohash::is_invalid_latitude_field(const Item *item)
 {
-  return is_invalid_longitude_field(field_type);
+  return is_invalid_longitude_field(item);
 }
 
 
@@ -3216,14 +3226,13 @@ double Item_func_latlongfromgeohash::round_latlongitude(double latlongitude,
 }
 
 
-bool Item_func_latlongfromgeohash::is_invalid_geohash_field(
-      enum_field_types field_type)
+bool Item_func_latlongfromgeohash::is_invalid_geohash_field(const Item *item)
 {
-  switch (field_type)
+  if (item->type_handler()->is_general_purpose_string_type())
+    return false;
+
+  switch (item->field_type())
   {
-    case MYSQL_TYPE_NULL:
-    case MYSQL_TYPE_VARCHAR:
-    case MYSQL_TYPE_LONG_BLOB:
     case MYSQL_TYPE_GEOMETRY:
     case MYSQL_TYPE_STRING:
       return false;
@@ -3242,10 +3251,10 @@ double Item_func_latlongfromgeohash::val_real()
   if (args[0]->null_value)
     return 0.0;
 
-  if (is_invalid_geohash_field(args[0]->field_type()))
+  if (is_invalid_geohash_field(args[0]))
   {
     my_error(ER_GIS_INVALID_DATA, MYF(0), decode_longitude ?
-                                          "ST_LongFromGeoHas" :
+                                          "ST_LongFromGeoHash" :
                                           "ST_LatFromGeohash");
     return 0.0;
   }
@@ -3277,14 +3286,17 @@ double Item_func_latlongfromgeohash::val_real()
 }
 
 
-bool Item_func_pointfromgeohash::is_invalid_SRID_field
-                                  (enum_field_types field_type)
+bool Item_func_pointfromgeohash::is_invalid_SRID_field(const Item *item)
 {
-  switch (field_type)
+  if (item->type_handler()->is_general_purpose_string_type())
+    return false;
+
+  switch (item->field_type())
   {
-    case MYSQL_TYPE_NULL:
+    case MYSQL_TYPE_TINY:
+    case MYSQL_TYPE_SHORT:
+    case MYSQL_TYPE_INT24:
     case MYSQL_TYPE_LONG:
-    case MYSQL_TYPE_VARCHAR:
     case MYSQL_TYPE_LONGLONG:
       return false;
     default:
@@ -3303,10 +3315,8 @@ String *Item_func_pointfromgeohash::val_str(String *str)
   if (args[0]->null_value || args[1]->null_value)
     return NULL;
 
-  if (is_invalid_SRID_field(args[1]->field_type()) ||
-      Item_func_latlongfromgeohash::is_invalid_geohash_field(
-        args[0]->field_type()
-      ))
+  if (is_invalid_SRID_field(args[1]) ||
+      Item_func_latlongfromgeohash::is_invalid_geohash_field(args[0]))
   {
     my_error(ER_GIS_INVALID_DATA, MYF(0), "ST_PointFromGeoHash");
     return NULL;

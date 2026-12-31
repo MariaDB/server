@@ -1377,9 +1377,9 @@ class Item_func_geohash: public Item_str_ascii_checksum_func
                       uint length);
   void set_bit(double &max_value, double &min_value, const double &target_value,
                std::bitset<5> &base_set, const uint &bit_index);
-  bool is_invalid_length_field(enum_field_types field_type);
-  bool is_invalid_longitude_field(enum_field_types field_type);
-  bool is_invalid_latitude_field(enum_field_types field_type);
+  bool is_invalid_length_field(const Item *item);
+  bool is_invalid_longitude_field(const Item *item);
+  bool is_invalid_latitude_field(const Item *item);
 
 public:
   Item_func_geohash(THD *thd, Item *point, Item *max_length):
@@ -1416,7 +1416,7 @@ public:
       : Item_real_func(thd, a),
         decode_longitude(start_on_even_bit_arg) {}
   double val_real() override;
-  static bool is_invalid_geohash_field(const enum_field_types field_type);
+  static bool is_invalid_geohash_field(const Item *item);
   static bool decode_geohash(String *geohash, double *result_latitude,
                              double *result_longitude);
   static double round_latlongitude(double latlongitude, double error_range,
@@ -1458,7 +1458,7 @@ class Item_func_pointfromgeohash: public Item_geometry_func
 {
 private:
   String buf;
-  static bool is_invalid_SRID_field(const enum_field_types field_type);
+  static bool is_invalid_SRID_field(const Item *item);
 
 public:
   Item_func_pointfromgeohash(THD *thd, Item *a, Item *b)
