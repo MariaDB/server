@@ -1,0 +1,6 @@
+include/reset_master.inc
+CREATE TABLE t1 (a INT PRIMARY KEY, b TEXT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, REPEAT('a', 16384));
+FLUSH BINARY LOGS;
+include/assert_grep.inc [Conversion reports the OS reason for an output failure]
+DROP TABLE t1;

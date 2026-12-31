@@ -1,0 +1,27 @@
+--source include/not_windows.inc
+--source include/have_binlog_format_row.inc
+--source include/have_innodb_binlog.inc
+
+--let $datadir= `SELECT @@datadir`
+--source include/reset_master.inc
+
+CREATE TABLE t1 (a INT PRIMARY KEY, b TEXT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, REPEAT('a', 16384));
+FLUSH BINARY LOGS;
+--let $binlog_name= binlog-000002.ibb
+--let $binlog_size= 262144
+--source include/wait_for_engine_binlog.inc
+
+# Limit only the converter's file writes. Ignore SIGXFSZ so stdio reports EFBIG.
+--let $out= $MYSQL_TMP_DIR/convert_io_error
+--error 1
+--exec sh -c "trap '' XFSZ; ulimit -f 1 || exit 2; export LC_ALL=C; exec $MYSQL_BINLOG --convert-engine-binlog --result-file=$out $datadir/binlog-000000.ibb" 2> $out.err
+--let $assert_text= Conversion reports the OS reason for an output failure
+--let $assert_file= $out.err
+--let $assert_select= ERROR: Could not write.*into converted binlog file .* [(]Errcode: [1-9][0-9]* "File too large"[)]
+--let $assert_count= 1
+--source include/assert_grep.inc
+
+--remove_file $out.err
+--remove_file $out.000001
+DROP TABLE t1;
