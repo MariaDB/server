@@ -2179,26 +2179,28 @@ ATTRIBUTE_COLD void log_t::checkpoint_margin() noexcept
       break;
     }
 
-    const lsn_t last{last_checkpoint_lsn};
-    const lsn_t max_age{checkpoint_age_max()};
     lsn_t lsn{get_lsn()};
 
-    if (last + SIZE_OF_FILE_CHECKPOINT + 8 * is_encrypted() < lsn);
-    else if (!archive)
+    if (DBUG_IF("ib_log_checkpoint_avoid_hard"))
+      goto done;
+
+    if (archive)
     {
-      if (lsn - last <= max_age || DBUG_IF("ib_log_checkpoint_avoid_hard"))
+      const lsn_t next_first_lsn{first_lsn + capacity()};
+      if (lsn < next_first_lsn)
+        goto done;
+      lsn= next_first_lsn;
+    }
+    else
+    {
+      if (lsn - last_checkpoint_lsn <= max_checkpoint_age)
       {
       done:
         set_check_for_checkpoint(false);
         goto func_exit;
       }
-      lsn-= max_age;
+      lsn-= max_checkpoint_age;
     }
-    else if (resize_log.is_opened() && resize_log.m_file != log.m_file)
-      /* buf_flush_archive_create() may have created a "future" spare file */
-      lsn= std::min(lsn, first_lsn + capacity());
-    else
-      goto done;
 
     ut_ad(lsn <= get_lsn());
     mysql_mutex_lock(&buf_pool.flush_list_mutex);
