@@ -79,6 +79,15 @@ typedef struct system_status_var STATUS_VAR;
 typedef enum { WITHOUT_DB_NAME, WITH_DB_NAME } enum_with_db_name;
 
 int get_all_tables(THD *thd, TABLE_LIST *tables, COND *cond);
+int fill_schema_schemata(THD *thd, TABLE_LIST *tables, COND *cond);
+
+enum enum_schema_db_list_method
+{
+  SCHEMA_DB_LIST_UNSET= 0,
+  SCHEMA_DB_LIST_ACL,
+  SCHEMA_DB_LIST_DIRECTORY_SCAN
+};
+
 privilege_t get_schema_privileges_for_show(THD *thd, TABLE_LIST *tables,
                             const privilege_t need, bool on_any_column);
 
@@ -242,7 +251,10 @@ public:
                          abort_scan(false), fp_state(FP_INACTIVE),
                          projection_fields(NULL), partial_cond(NULL),
                          full_cond(NULL), max_rows(HA_POS_ERROR),
-                         sent_rows(0) {}
+                         sent_rows(0),
+                         db_list_method(SCHEMA_DB_LIST_UNSET),
+                         acl_db_names(NULL), acl_db_count(0)
+                         {}
 
   bool no_rows;
   /*
@@ -269,6 +281,14 @@ public:
   Item *full_cond;  /* complete original WHERE/HAVING, for fast-path row filtering */
   ha_rows max_rows;         /* LIMIT / @@sql_select_limit cap */
   ha_rows sent_rows;        /* Matching rows streamed on the fast path */
+  /*
+    How make_db_list() builds the database list, as plan_acl_db_list()
+    decided. EXPLAIN shows it.
+  */
+  enum_schema_db_list_method db_list_method;
+  /* With SCHEMA_DB_LIST_ACL: the databases the grants name */
+  LEX_CSTRING *acl_db_names;
+  uint acl_db_count;
 
   bool has_db_lookup_value()
   {
