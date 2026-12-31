@@ -1,0 +1,73 @@
+--source include/have_perfschema.inc
+--source include/have_binlog_format_row.inc
+--source include/master-slave.inc
+--source include/have_innodb_binlog.inc
+
+--echo #
+--echo # MDEV-44457 With binlog in engine sending a large event can take
+--echo # quadratic time and stall replication
+--echo #
+
+# How long the dump takes depends on the platform's realloc(), so count the
+# String allocations made by the dump thread instead of measuring time.
+
+--connection slave
+--source include/stop_slave.inc
+
+--let $rpl_server_number= 1
+--let $rpl_server_parameters= --performance-schema=on
+--source include/rpl_restart_server.inc
+
+--connection slave
+--source include/start_slave.inc
+
+--connection master
+CREATE TABLE t1 (a INT PRIMARY KEY, b LONGBLOB) ENGINE=InnoDB;
+--sync_slave_with_master
+
+--echo # A large event must not need one allocation for each chunk read
+--connection master
+--let $allocs= SELECT SUM(m.COUNT_ALLOC) FROM performance_schema.memory_summary_by_thread_by_event_name m JOIN performance_schema.threads t USING (THREAD_ID) WHERE t.PROCESSLIST_COMMAND = 'Binlog Dump' AND m.EVENT_NAME = 'memory/sql/String::value'
+--let $before= `$allocs`
+INSERT INTO t1 VALUES (1, REPEAT('x', 8*1024*1024));
+--sync_slave_with_master
+
+--connection master
+--let $after= `$allocs`
+--let $delta= `SELECT $after - $before`
+--disable_query_log
+--eval SELECT $delta > 0 AS counted, $delta < 60 AS few_allocations
+--enable_query_log
+
+--echo # Several large events in one transaction, with small ones in between
+BEGIN;
+INSERT INTO t1 VALUES (2, REPEAT('a', 1024*1024));
+INSERT INTO t1 VALUES (3, 'small');
+INSERT INTO t1 VALUES (4, REPEAT('b', 4*1024*1024 + 1));
+INSERT INTO t1 VALUES (5, 'small');
+COMMIT;
+SELECT a, LENGTH(b), MD5(b) FROM t1 ORDER BY a;
+--sync_slave_with_master
+SELECT a, LENGTH(b), MD5(b) FROM t1 ORDER BY a;
+
+--echo # SHOW BINLOG EVENTS reads large events through the same function.
+--echo # It lists one file at a time, so read every file.
+--connection master
+--disable_query_log
+--disable_result_log
+# SHOW BINARY LOGS also lists preallocated files after the active one.
+--let $last_file= query_get_value(SHOW MASTER STATUS, File, 1)
+--let $i= 0
+--let $file= none
+while ($file != $last_file)
+{
+  --inc $i
+  --let $file= query_get_value(SHOW BINARY LOGS, Log_name, $i)
+  eval SHOW BINLOG EVENTS IN '$file';
+}
+--enable_result_log
+--enable_query_log
+
+DROP TABLE t1;
+--sync_slave_with_master
+--source include/rpl_end.inc

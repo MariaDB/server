@@ -1438,6 +1438,16 @@ int handler_binlog_reader::read_log_event(String *packet, uint32_t ev_offset,
           res= LOG_READ_TOO_LARGE;
           goto err;
         }
+        /*
+          Allocate room for the rest of the event at once. Growing the packet
+          by one chunk at a time can copy it on every append, which takes
+          quadratic time for large events.
+        */
+        if (packet->reserve(target_size - sofar))
+        {
+          res= LOG_READ_MEM;
+          goto err;
+        }
 	/*
           Note that here we rely on the fact that all valid events have more
           data after the length. This way we avoid conditional for the
