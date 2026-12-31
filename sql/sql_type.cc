@@ -6137,6 +6137,13 @@ String *Type_handler_string_result::
 }
 
 
+String *Type_handler::Item_sum_min_max_val_str(Item_sum_min_max *func,
+                                                String *str) const
+{
+  return func->sum_str(str);
+}
+
+
 String *Type_handler_time_common::
           Item_func_min_max_val_str(Item_func_min_max *func, String *str) const
 {
@@ -6171,6 +6178,36 @@ String *Type_handler_int_result::
           Item_func_min_max_val_str(Item_func_min_max *func, String *str) const
 {
   return func->val_string_from_int(str);
+}
+
+
+String *Type_handler_bit::Item_sum_min_max_val_str(Item_sum_min_max *func,
+                                                    String *str) const
+{
+  Item *arg= func->arg(0);
+  if (arg->real_item()->type() == Item::FIELD_ITEM)
+  {
+    Field *field= ((Item_field *) arg->real_item())->field;
+    if (field->type() == MYSQL_TYPE_BIT)
+    {
+      longlong v= func->val_int();
+      if (func->null_value)
+        return 0;
+      char buff[sizeof(longlong)];
+      mi_int8store(buff, v);
+      uint length= MY_MIN(field->pack_length(), (uint) sizeof(longlong));
+      if (str->alloc(length))
+      {
+        func->null_value= true;
+        return 0;
+      }
+      memcpy((char *) str->ptr(), buff + sizeof(longlong) - length, length);
+      str->length(length);
+      str->set_charset(&my_charset_bin);
+      return str;
+    }
+  }
+  return func->sum_str(str);
 }
 
 
