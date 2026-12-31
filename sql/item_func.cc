@@ -2694,10 +2694,30 @@ void Item_func_round::fix_arg_hex_hybrid()
     set_handler(type_handler_long_or_longlong());
 }
 
+/*
+  Return the double closest to n * 10^exp10.
+  n must be a finite non-zero whole number.
+*/
+static double scale_by_pow10(double n, int exp10)
+{
+  char buf[FLOATING_POINT_BUFFER + 8];      // digits + "e-308"
+  int error;
+  size_t len= my_fcvt(n, 0, buf, NULL);
+  len+= my_snprintf(buf + len, sizeof(buf) - len, "e%d", exp10);
+  char *end= buf + len;
+  double res= my_strtod(buf, &end, &error);
+  // my_strtod() returns +/-DBL_MAX on overflow, we need +/-infinity
+  return error ? n * HUGE_VAL : res;
+}
+
 
 double my_double_round(double value, longlong dec_value, bool dec_unsigned,
                        bool truncate)
 {
+  // 10^22 is the largest power of ten that a double stores exactly
+  const ulonglong max_exact_pow10= 22;
+  // From 2^53 up, a double has no digits left after the rounding position
+  const double max_exact_int= 9007199254740992.0;
   double tmp;
   const Longlong_hybrid dec(dec_value, dec_unsigned);
   const ulonglong abs_dec= dec.abs();
@@ -2723,16 +2743,21 @@ double my_double_round(double value, longlong dec_value, bool dec_unsigned,
 
   // Handle "dec" with a reasonably small absolute value
   if (!dec.neg() && std::isinf(value_mul_tmp))
-    tmp2= value;
-  else if (truncate)
-  {
-    if (value >= 0.0)
-      tmp2= dec.neg() ? floor(value_div_tmp) * tmp : floor(value_mul_tmp) / tmp;
-    else
-      tmp2= dec.neg() ? ceil(value_div_tmp) * tmp : ceil(value_mul_tmp) / tmp;
-  }
+    return value;
+
+  const double scaled= dec.neg() ? value_div_tmp : value_mul_tmp;
+  double n;
+  if (truncate)
+    n= value >= 0.0 ? floor(scaled) : ceil(scaled);
   else
-    tmp2=dec.neg() ? rint(value_div_tmp) * tmp : rint(value_mul_tmp) / tmp;
+    n= rint(scaled);
+
+  if (abs_dec <= max_exact_pow10 || n == 0.0 || !std::isfinite(n))
+    tmp2= dec.neg() ? n * tmp : n / tmp;
+  else if (fabs(n) >= max_exact_int)
+    tmp2= value;
+  else
+    tmp2= scale_by_pow10(n, dec.neg() ? (int) abs_dec : -(int) abs_dec);
 
   return tmp2;
 }
