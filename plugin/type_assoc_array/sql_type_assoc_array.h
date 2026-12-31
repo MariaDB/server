@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2025, Rakuten Securities
-   Copyright (c) 2025, MariaDB plc
+   Copyright (c) 2025, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or
    modify it under the terms of the GNU General Public License
@@ -225,12 +225,11 @@ public:
   Item_field *get_item(THD *thd,
                        const Item_field *item,
                        const LEX_CSTRING& name) const override;
-  Item_field *get_or_create_item(THD *thd,
-                                 Item_field *item,
-                                 const LEX_CSTRING& name) const override;
-
-  Item_field *prepare_for_set(Item_field *item) const override;
-  bool finalize_for_set(Item_field *item) const override;
+  bool set_item(THD *thd, Item_field *item, const LEX_CSTRING &name,
+                Item **value) const override;
+  bool set_item_field(THD *thd, Item_field *item, const LEX_CSTRING &name,
+                      const LEX_CSTRING &field_name,
+                      Item **value) const override;
 };
 
 
@@ -243,6 +242,8 @@ protected:
   Row_definition_list *m_def;
 
   Item_field_packable *m_item_pack;
+  // Holds the new value while an element is being assigned
+  Item_field_packable *m_item_assign;
   Item *m_item;
 
   // A helper method
@@ -289,6 +290,14 @@ public:
   Item **element_addr_by_key(THD *thd, String *key) override;
   bool delete_all_elements() override;
   bool delete_element_by_key(String *key) override;
+
+  // Evaluate *value and assign it to the element, creating it if needed
+  bool set_element(THD *thd, String *key, Item **value);
+  // The same for the member number field_idx of an existing element
+  bool set_element_field(THD *thd, String *key, uint field_idx, Item **value);
+  // Find an element by its key, raise an error if there is none
+  Item_field *existing_element_by_key(THD *thd, String *key) const;
+
   void expr_event_handler(THD *thd, expr_event_t event) override
   {
     if ((bool) (event & expr_event_t::DESTRUCT_ANY))

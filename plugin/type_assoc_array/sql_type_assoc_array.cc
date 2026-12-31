@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2025, Rakuten Securities
-   Copyright (c) 2025, MariaDB plc
+   Copyright (c) 2025, 2027, MariaDB plc.
 
    This program is free software; you can redistribute it and/or
    modify it under the terms of the GNU General Public License
@@ -46,30 +46,11 @@ class Item_field_packable
 protected:
   Binary_string *m_buffer;
   uint m_offset;
-  Item_field_packable *m_assign;
 public:
   Item_field_packable()
   : m_buffer(nullptr)
   , m_offset(0)
-  , m_assign(nullptr)
   {}
-
-  void set_assign(Item_field_packable *assign)
-  {
-    m_assign= assign;
-  }
-
-  /*
-    Get the assignment pair for LHS during assignment.
-    We need the pair during self-assignment to ensure that we pack and unpack
-    using the correct buffer.
-  */
-  Item_field_packable *get_assign() const
-  {
-    m_assign->set_buffer(m_buffer);
-    m_assign->set_offset(m_offset);
-    return m_assign;
-  }
 
   void set_buffer(Binary_string *buffer)
   {
@@ -86,6 +67,38 @@ public:
   virtual ~Item_field_packable()= default;
   virtual const uchar *unpack() const = 0;
   virtual bool pack() = 0;
+
+  /*
+    Evaluate *value, convert it to the data type of the field and pack
+    the result into "to".
+
+    *value can call a stored function that uses this object to assign to
+    another element. Everything that has to survive such a call is kept
+    in "to", not in the field.
+  */
+  virtual bool store_and_pack(THD *thd, Item **value, Binary_string *to) = 0;
+
+  void swap_buffer(Binary_string *with)
+  {
+    m_buffer->swap(*with);
+  }
+
+  /*
+    Pack the field into a new buffer, and replace the old one with it.
+    BLOB fields can point into the old buffer, so it is not reused.
+  */
+  bool repack()
+  {
+    Binary_string *element_buffer= m_buffer;
+    Binary_string new_buffer;
+    new_buffer.set_thread_specific();
+    m_buffer= &new_buffer;
+    bool error= pack();
+    m_buffer= element_buffer;
+    if (!error)
+      swap_buffer(&new_buffer);
+    return error;
+  }
 
   uchar *ptr() const
   {
@@ -162,6 +175,16 @@ public:
                       field->field_name.str,
                       ErrConvString(&type).ptr()););
     return false;
+  }
+
+  bool store_and_pack(THD *thd, Item **value, Binary_string *to) override
+  {
+    if (field->sp_prepare_and_store_item(thd, value))
+      return true;
+    set_buffer(to);
+    bool error= pack();
+    m_buffer= nullptr;
+    return error;
   }
 
   double val_real() override
@@ -392,6 +415,61 @@ public:
     }
 
     DBUG_ASSERT(offset <= length);
+
+    return false;
+  }
+
+  bool store_and_pack(THD *thd, Item **value, Binary_string *to) override
+  {
+    DBUG_ASSERT(field);
+    DBUG_ASSERT(field->virtual_tmp_table());
+
+    const Virtual_tmp_table &vtable= *field->virtual_tmp_table();
+    uint offset= 1 + vtable.s->null_bytes;
+
+    if (unlikely(to->realloc(offset)))
+      return true;
+    bzero(&(*to)[0], offset);
+
+    if (value[0]->type() == Item::NULL_ITEM)
+    {
+      (*to)[0]= true;
+      return false;
+    }
+
+    Item *src= thd->sp_fix_func_item(value);
+    if (!src || src->cmp_type() != ROW_RESULT ||
+        src->cols() != vtable.s->fields)
+    {
+      my_error(ER_OPERAND_COLUMNS, MYF(0), vtable.s->fields);
+      return true;
+    }
+    src->bring_value();
+
+    /*
+      Evaluating a member can overwrite the fields of the members before it.
+      Pack every member before evaluating the next one.
+    */
+    for (uint i= 0; i < vtable.s->fields; i++)
+    {
+      Field *member= vtable.field[i];
+      if (member->sp_prepare_and_store_item(thd, src->addr(i)))
+        return true;
+
+      if (member->is_null())
+      {
+        uchar *null_flags= reinterpret_cast<uchar *>(&(*to)[0]) + 1;
+        null_flags[member->null_ptr - vtable.null_flags]|= member->null_bit;
+        continue;
+      }
+
+      uint length= member->packed_col_length();
+      if (unlikely(to->realloc(offset + length)))
+        return true;
+      member->pack(reinterpret_cast<uchar *>(&(*to)[0]) + offset,
+                   member->ptr);
+      offset+= length;
+    }
 
     return false;
   }
@@ -1114,13 +1192,10 @@ bool Field_assoc_array::sp_prepare_and_store_item(THD *thd, Item **value)
       Item **src_elem= composite->element_addr_by_key(thd, NULL, &src_key);
       if (!src_elem)
         goto error;
-      
-      if (get_element_field()->sp_prepare_and_store_item(thd, src_elem))
-        goto error;
 
       Assoc_array_data data;
-      m_item_pack->set_buffer(&data.m_value);
-      m_item_pack->pack();
+      if (m_item_assign->store_and_pack(thd, src_elem, &data.m_value))
+        goto error;
 
       if (copy_and_convert_key(src_key, &data.m_key))
         goto error;
@@ -1227,6 +1302,74 @@ Item_field *Field_assoc_array::element_by_key(THD *thd, String *key) const
   m_item_pack->unpack();
 
   return dynamic_cast<Item_field *>(m_item_pack);
+}
+
+
+Item_field *Field_assoc_array::existing_element_by_key(THD *thd,
+                                                       String *key) const
+{
+  Item_field *elem= element_by_key(thd, key);
+  if (!elem)
+    my_error(ER_ASSOC_ARRAY_ELEM_NOT_FOUND, MYF(0), ErrConvString(key).ptr());
+  return elem;
+}
+
+
+bool Field_assoc_array::set_element(THD *thd, String *key, Item **value)
+{
+  Binary_string buffer;
+  buffer.set_thread_specific();
+  {
+    Sp_eval_expr_state state(thd);
+    if (m_item_assign->store_and_pack(thd, value, &buffer))
+      return true;
+  }
+
+  /*
+    Find or create the element after evaluating *value: a stored function
+    called from it can delete the element or make m_item_pack point to
+    another one.
+  */
+  if (!element_by_key(thd, key))
+    return true;
+
+  m_item_pack->swap_buffer(&buffer);
+  return false;
+}
+
+
+bool Field_assoc_array::set_element_field(THD *thd, String *key,
+                                          uint field_idx, Item **value)
+{
+  Field *src= m_table->field[2]->virtual_tmp_table()->field[field_idx];
+  Field *dst= get_element_field()->virtual_tmp_table()->field[field_idx];
+
+  if (thd->sp_eval_expr(src, value))
+    return true;
+
+  /*
+    A stored function called from *value can modify or delete the element.
+    Load its current value, and replace only one member. There is nothing
+    to load if it was deleted, this is an error.
+  */
+  if (!existing_element_by_key(thd, key))
+    return true;
+
+  if (src->is_null())
+    dst->set_null();
+  else
+  {
+    dst->set_notnull();
+    if (field_conv(dst, src))
+      return true;
+  }
+
+  /*
+    Assigning a member makes the record non-NULL; otherwise
+    pack() stores only the NULL flag.
+  */
+  get_element_field()->set_notnull();
+  return m_item_pack->repack();
 }
 
 
@@ -1554,11 +1697,9 @@ bool Field_assoc_array::init_element_base(THD *thd)
   m_item= dynamic_cast<Item *>(m_item_pack);
   DBUG_ASSERT(m_item);
 
-  auto item_pack_assign= create_packable(thd, m_table->field[2]);
-  if (unlikely(!item_pack_assign))
+  m_item_assign= create_packable(thd, m_table->field[2]);
+  if (unlikely(!m_item_assign))
     return true;
-
-  m_item_pack->set_assign(item_pack_assign);
 
   return false;
 }
@@ -2818,65 +2959,59 @@ Item_field *Type_handler_assoc_array::get_item(THD *thd,
   DBUG_ASSERT(name.length == Well_formed_prefix(key_cs, name).length());
 
   String key(name.str, name.length, key_cs);
-  auto elem= field->element_by_key(thd, &key);
-  if (!elem)
-  {
-    my_error(ER_ASSOC_ARRAY_ELEM_NOT_FOUND, MYF(0),
-             ErrConvString(&key).ptr());
-    return nullptr;
-  }
-
-  return elem;
+  return field->existing_element_by_key(thd, &key);
 }
 
 
-Item_field *
-Type_handler_assoc_array::get_or_create_item(THD *thd,
-                                             Item_field *item,
-                                             const LEX_CSTRING& name) const
+/*
+  Get the array field from its Item_field, and a copy of the element key.
+
+  The key passed in "name" must be in the character set explicitly or
+  implicitly specified in the INDEX BY clause. It can point into a buffer
+  of a variable, so it has to be copied before calling stored functions.
+*/
+static Field_assoc_array *get_array_and_key(Item_field *item,
+                                            const LEX_CSTRING &name,
+                                            String *key)
 {
-  DBUG_ASSERT(item);
-
-  auto item_assoc= dynamic_cast<Item_field_assoc_array *>(item);
-  if (!item_assoc)
-    return nullptr;
-
-  Field_assoc_array *field= dynamic_cast<Field_assoc_array*>
-                                         (item_assoc->field);
-  if (!field)
-    return nullptr;
-
-  /*
-    The key passed in "name" must be in the character set
-    explicitly or implicitly specified in the INDEX BY clause.
-  */
+  auto field= dynamic_cast<Field_assoc_array *>(item->field);
+  DBUG_ASSERT(field);
   CHARSET_INFO *key_cs= field->get_key_field()->charset();
   DBUG_ASSERT(name.length == Well_formed_prefix(key_cs, name).length());
 
-  String key(name.str, name.length, key_cs);
-  return field->element_by_key(thd, &key);
+  return key->copy(name.str, name.length, key_cs) ? nullptr : field;
 }
 
 
-Item_field* Type_handler_assoc_array::prepare_for_set(Item_field *item) const
+bool Type_handler_assoc_array::set_item(THD *thd, Item_field *item,
+                                        const LEX_CSTRING &name,
+                                        Item **value) const
 {
-  Item_field_packable *item_elem= dynamic_cast<Item_field_packable *>(item);
-  if (!item_elem)
-    return nullptr;
-
-  auto assign= item_elem->get_assign();
-  assign->unpack();
-  return dynamic_cast<Item_field*>(assign);
+  StringBufferKey key;
+  Field_assoc_array *field= get_array_and_key(item, name, &key);
+  return !field || field->set_element(thd, &key, value);
 }
 
 
-bool Type_handler_assoc_array::finalize_for_set(Item_field *item) const
+bool Type_handler_assoc_array::set_item_field(THD *thd, Item_field *item,
+                                              const LEX_CSTRING &name,
+                                              const LEX_CSTRING &field_name,
+                                              Item **value) const
 {
-  Item_field_packable *item_elem= dynamic_cast<Item_field_packable *>(item);
-  if (!item_elem)
-    return false;
+  StringBufferKey key;
+  Field_assoc_array *field= get_array_and_key(item, name, &key);
+  if (!field)
+    return true;
 
-  return item_elem->pack();
+  Item_field *elem= field->existing_element_by_key(thd, &key);
+  if (!elem)
+    return true;
+
+  uint field_idx;
+  auto handler= elem->type_handler()->to_composite();
+  DBUG_ASSERT(handler);
+  return handler->get_item_index(thd, elem, field_name, field_idx) ||
+         field->set_element_field(thd, &key, field_idx, value);
 }
 
 

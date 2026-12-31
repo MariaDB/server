@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2025, Rakuten Securities
-   Copyright (c) 2025, MariaDB plc
+   Copyright (c) 2025, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or
    modify it under the terms of the GNU General Public License
@@ -432,17 +432,31 @@ public:
                               const LEX_CSTRING& name, uint& idx) const = 0;
   virtual Item_field *get_item(THD *thd, const Item_field *item,
                                const LEX_CSTRING& name) const = 0;
-  virtual Item_field *get_or_create_item(THD *thd, Item_field *item,
-                                         const LEX_CSTRING& name) const = 0;
 
-  virtual Item_field *prepare_for_set(Item_field *item) const
+  /*
+    Evaluate *value and assign the result to the component "name" of
+    the composite variable "item".
+
+    *value can call a stored function that modifies the same variable.
+  */
+  virtual bool set_item(THD *thd, Item_field *item, const LEX_CSTRING &name,
+                        Item **value) const = 0;
+
+  /*
+    Evaluate *value and assign the result to the member "field_name" of
+    the component "name" of the composite variable "item".
+
+    *value can call a stored function that modifies the same variable.
+  */
+  virtual bool set_item_field(THD *thd, Item_field *item,
+                              const LEX_CSTRING &name,
+                              const LEX_CSTRING &field_name,
+                              Item **value) const
   {
-    return item;
+    DBUG_ASSERT(0);
+    return true;
   }
-  virtual bool finalize_for_set(Item_field *item) const
-  {
-    return false;
-  }
+
   bool is_supertype(const Type_std_attributes &dst_std_attr,
                     const Type_extra_attributes &dst_extra_attr,
                     const Type_handler *src_th,

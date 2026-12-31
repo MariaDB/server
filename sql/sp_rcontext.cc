@@ -1,4 +1,5 @@
 /* Copyright (c) 2002, 2010, Oracle and/or its affiliates. All rights reserved.
+   Copyright (c) 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -678,9 +679,7 @@ int sp_rcontext::set_variable(THD *thd, uint idx, Item **value)
   DBUG_ENTER("sp_rcontext::set_variable");
   DBUG_ASSERT(value);
 
-  auto handler= get_variable(idx)->type_handler()->to_composite();
-  DBUG_RETURN(thd->sp_eval_expr(m_var_table->field[idx], value) ||
-              (handler && handler->finalize_for_set(get_variable(idx))));
+  DBUG_RETURN(thd->sp_eval_expr(m_var_table->field[idx], value));
 }
 
 
@@ -736,29 +735,11 @@ int sp_rcontext::set_variable_composite_by_name(THD *thd, uint var_idx,
   DBUG_ASSERT(get_variable(var_idx)->type() == Item::FIELD_ITEM);
   DBUG_ASSERT(get_variable(var_idx)->cmp_type() == ROW_RESULT);
 
-  DBUG_RETURN(set_variable_composite_by_name(thd, get_variable(var_idx),
-                                             name, value));
-}
-
-
-int sp_rcontext::set_variable_composite_by_name(THD *thd, Item_field *composite,
-                                                const LEX_CSTRING &name,
-                                                Item **value)
-{
-  DBUG_ENTER("sp_rcontext::set_variable_composite_by_name");
-
+  auto composite= get_variable(var_idx);
   auto handler= composite->type_handler()->to_composite();
   DBUG_ASSERT(handler);
 
-  auto elem= handler->get_or_create_item(thd, composite, name);
-  if (!elem)
-    DBUG_RETURN(1);
-
-  elem= handler->prepare_for_set(elem);
-  DBUG_ASSERT(elem);
-
-  DBUG_RETURN(thd->sp_eval_expr(elem->field, value) ||
-              handler->finalize_for_set(elem));
+  DBUG_RETURN(handler->set_item(thd, composite, name, value));
 }
 
 
@@ -778,21 +759,8 @@ sp_rcontext::set_variable_composite_field_by_key(THD *thd,
   auto handler= composite->type_handler()->to_composite();
   DBUG_ASSERT(handler);
 
-  auto elem= handler->get_item(thd, composite, elem_name);
-  if (!elem)
-    DBUG_RETURN(1);
-
-  elem= handler->prepare_for_set(elem);
-  DBUG_ASSERT(elem);
-
-  if (set_variable_composite_by_name(thd, elem, field_name, value))
-    DBUG_RETURN(1);
-  /*
-    Assigning a member makes the record non-NULL; otherwise
-    finalize_for_set() packs only the NULL flag.
-  */
-  elem->field->set_notnull();
-  DBUG_RETURN(handler->finalize_for_set(elem));
+  DBUG_RETURN(handler->set_item_field(thd, composite, elem_name, field_name,
+                                      value));
 }
 
 
