@@ -183,13 +183,18 @@ int TP_connection_win::start_io()
 void TP_connection_win::set_io_timeout(int timeout_sec)
 {
   ulonglong old_timeout= timeout;
-  ulonglong new_timeout = now() + 10000000LL * timeout_sec;
+  ulonglong cur= now();
+  ulonglong new_timeout = cur + 10000000LL * timeout_sec;
 
-  if (new_timeout < old_timeout)
+  /*
+    A later deadline is normally handled by the pending timer. If the old
+    deadline has passed, the timer already fired (and did not re-arm itself,
+    as the connection was not idle), so it must be set again.
+  */
+  if (new_timeout < old_timeout || old_timeout <= cur)
   {
     SetThreadpoolTimer(timer, (PFILETIME)&new_timeout, 0, 1000);
   }
-  /*  new_timeout > old_timeout case is handled by expiring timer. */
   timeout = new_timeout;
 }
 
