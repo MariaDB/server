@@ -1967,6 +1967,8 @@ public:
   virtual enum Type type() const=0;
   virtual const char *name() const=0;
   virtual bool store_key_is_const() { return false; }
+  /* Pointer to the NULL byte of the key part, or NULL if not nullable */
+  const uchar *null_byte_ptr() const { return null_ptr; }
 
   /**
     @brief sets ignore truncation warnings mode and calls the real copy method
