@@ -3689,6 +3689,19 @@ bool Item_in_subselect::setup_mat_engine()
   @retval FALSE if success
 */
 
+/* A grouped aggregate is evaluated by Item_in_optimizer before lookup.
+   Its original item can refer to an earlier temporary table row. */
+static Item *aggregate_probe_value(Item_in_subselect *in)
+{
+  Item *expr= in->left_exp();
+  if (!in->is_jtbm_merged && in->optimizer &&
+      *in->optimizer->get_cache() && expr->cols() == 1 &&
+      expr->real_item()->type() == Item::SUM_FUNC_ITEM)
+    return *in->optimizer->get_cache();
+  return expr;
+}
+
+
 bool Item_in_subselect::init_left_expr_cache()
 {
   JOIN *outer_join;
@@ -3708,7 +3721,7 @@ bool Item_in_subselect::init_left_expr_cache()
   for (uint i= 0; i < left_expr->cols(); i++)
   {
     Cached_item *cur_item_cache= new_Cached_item(thd,
-                                                 left_expr->element_index(i),
+                                                 aggregate_probe_value(this)->element_index(i),
                                                  FALSE);
     if (!cur_item_cache || left_expr_cache->push_front(cur_item_cache,
                                                        thd->mem_root))
@@ -5401,7 +5414,7 @@ bool subselect_hash_sj_engine::make_semi_join_conds()
 
     if (!right_col_item ||
         !(eq_cond= new (thd->mem_root)
-          Item_func_eq(thd, item_in->left_expr->element_index(i),
+          Item_func_eq(thd, aggregate_probe_value(item_in)->element_index(i),
                        right_col_item)) ||
         (((Item_cond_and*)semi_join_conds)->add(eq_cond, thd->mem_root)))
     {
@@ -5432,7 +5445,7 @@ subselect_uniquesubquery_engine*
 subselect_hash_sj_engine::make_unique_engine()
 {
   Item_in_subselect *item_in= item->get_IN_subquery();
-  Item_iterator_row it(item_in->left_expr);
+  Item_iterator_row it(aggregate_probe_value(item_in));
   /* The only index on the temporary table. */
   KEY *tmp_key= tmp_table->key_info;
   JOIN_TAB *tab;

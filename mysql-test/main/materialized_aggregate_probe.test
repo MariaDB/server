@@ -1,0 +1,23 @@
+--echo # MDEV-44422 aggregate operands of materialized IN subqueries
+SET @saved_optimizer_switch= @@optimizer_switch;
+CREATE TABLE t1(c VARCHAR(14), n INT);
+INSERT INTO t1 VALUES ('a',1),('c',2),('b',3),('c',4),('b',5),('b',6),('x',7);
+SET optimizer_switch='in_to_exists=off,materialization=on';
+SELECT MIN(c) IN (SELECT c FROM t1) AS v FROM t1 GROUP BY c ORDER BY c;
+SELECT MAX(n) IN (SELECT n FROM t1) AS v FROM t1 GROUP BY n ORDER BY n;
+PREPARE stmt FROM 'SELECT MIN(c) IN (SELECT c FROM t1) AS v FROM t1 GROUP BY c ORDER BY c';
+EXECUTE stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+INSERT INTO t1 VALUES (NULL,NULL);
+SELECT MIN(c) IN (SELECT c FROM t1) AS v FROM t1 GROUP BY c ORDER BY c;
+DELETE FROM t1 WHERE c IS NULL;
+SET optimizer_switch='in_to_exists=on,materialization=off';
+# This control uses one execution because repeated execution with IN to EXISTS
+# has a separate wrong result issue. Materialization is tested twice above.
+--disable_ps2_protocol
+SELECT MIN(c) IN (SELECT c FROM t1) AS v FROM t1 GROUP BY c ORDER BY c;
+SELECT MAX(n) IN (SELECT n FROM t1) AS v FROM t1 GROUP BY n ORDER BY n;
+--enable_ps2_protocol
+DROP TABLE t1;
+SET optimizer_switch= @saved_optimizer_switch;
