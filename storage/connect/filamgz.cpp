@@ -201,7 +201,7 @@ bool GZFAM::AllocateBuffer(PGLOBAL g)
   {
   MODE mode = Tdbp->GetMode();
 
-  Buflen = Lrecl + 2;                     // Lrecl does not include CRLF
+  Buflen = MulInt((longlong)Lrecl + 2, 1);  // Lrecl does not include CRLF
 //Buflen *= ((Mode == MODE_DELETE) ? DOS_BUFF_LEN : 1);    NIY
 
   if (trace(1))
@@ -465,7 +465,7 @@ int ZBKFAM::Cardinality(PGLOBAL g)
 /***********************************************************************/
 bool ZBKFAM::AllocateBuffer(PGLOBAL g)
   {
-  Buflen = Nrec * (Lrecl + 2);
+  Buflen = MulInt(Nrec, (longlong)Lrecl + 2);
   CurLine = To_Buf = (char*)PlugSubAlloc(g, NULL, Buflen);
 
   if (Tdbp->GetMode() == MODE_INSERT) {
@@ -535,10 +535,10 @@ int ZBKFAM::ReadBuffer(PGLOBAL g)
     CurLine = NxtLine;
 
     // Get the position of the next line in the buffer
-    while (*NxtLine++ != '\n') ;
+    if ((n = NextLine(g, CurLine, To_Buf + BlkLen, &NxtLine)) < 0)
+      return RC_FX;
 
     // Set caller line buffer
-    n = (int)(NxtLine - CurLine - Ending);
     memcpy(Tdbp->GetLine(), CurLine, n);
     Tdbp->GetLine()[n] = '\0';
     return RC_OK;
@@ -579,17 +579,24 @@ int ZBKFAM::ReadBuffer(PGLOBAL g)
 
   BlkLen = BlkPos[CurBlk + 1] - BlkPos[CurBlk];
 
+  if (BlkLen < 0 || BlkLen > Buflen) {
+    snprintf(g->Message, sizeof(g->Message), MSG(BAD_BLK_SIZE), CurBlk + 1);
+    return RC_FX;
+    } // endif BlkLen
+
   if (!(n = gzread(Zfile, To_Buf, BlkLen))) {
     rc = RC_EF;
   } else if (n > 0) {
+    BlkLen = n;              // Length actually read
+
     // Get the position of the current line
     CurLine = To_Buf;
 
     // Now get the position of the next line
-    for (NxtLine = CurLine; *NxtLine++ != '\n';) ;
+    if ((n = NextLine(g, CurLine, To_Buf + BlkLen, &NxtLine)) < 0)
+      return RC_FX;
 
     // Set caller line buffer
-    n = (int)(NxtLine - CurLine - Ending);
     memcpy(Tdbp->GetLine(), CurLine, n);
     Tdbp->GetLine()[n] = '\0';
     Rbuf = (CurBlk == Block - 1) ? Last : Nrec;
@@ -730,7 +737,7 @@ GZXFAM::GZXFAM(PDOSDEF tdp) : ZBKFAM(tdp)
 //Block = tdp->GetBlock();
 //Last = tdp->GetLast();
   Nrec = (tdp->GetElemt()) ? tdp->GetElemt() : DOS_BUFF_LEN;
-  Blksize = Nrec * Lrecl;
+  Blksize = MulInt(Nrec, Lrecl);
   } // end of GZXFAM standard constructor
 
 /***********************************************************************/
@@ -910,7 +917,7 @@ int ZLBFAM::GetFileLength(PGLOBAL g)
 
   if (len > 0)
     // Estimate size reduction to a max of 5
-    len *= 5;
+    len = (len > INT_MAX32 / 5) ? INT_MAX32 : len * 5;
 
   return len;
   } // end of GetFileLength
@@ -922,7 +929,7 @@ int ZLBFAM::GetFileLength(PGLOBAL g)
 bool ZLBFAM::AllocateBuffer(PGLOBAL g)
   {
   PCSZ msg;
-  int  n, zrc;
+  int  zrc;
 
 #if 0
   if (!Optimized && Tdbp->NeedIndexing(g)) {
@@ -943,8 +950,8 @@ bool ZLBFAM::AllocateBuffer(PGLOBAL g)
 //Rbuf = Nrec;
 
   // Allocate the compressed buffer
-  n = Buflen + 16;             // ?????????????????????????????????
-  Zlenp = (int*)PlugSubAlloc(g, NULL, n);
+  // The length word precedes up to Buflen + 16 compressed bytes
+  Zlenp = (int*)PlugSubAlloc(g, NULL, AddSize(Buflen, 16 + sizeof(int)));
   Zbuffer = (Byte*)(Zlenp + 1);
 
   // Allocate and initialize the Z stream
@@ -1089,6 +1096,7 @@ bool ZLBFAM::SetPos(PGLOBAL g, int pos __attribute__((unused)))
 /***********************************************************************/
 int ZLBFAM::ReadBuffer(PGLOBAL g)
   {
+  int      len;
   size_t   n;
   void *rdbuf;
 
@@ -1101,13 +1109,18 @@ int ZLBFAM::ReadBuffer(PGLOBAL g)
     CurLine = NxtLine;
 
     // Get the position of the next line in the buffer
-    if (Tdbp->GetFtype() == RECFM_VAR)
-      while (*NxtLine++ != '\n') ;
-    else
+    if (Tdbp->GetFtype() == RECFM_VAR) {
+      if ((len = NextLine(g, CurLine, To_Buf + Buflen - Zstream->avail_out,
+                          &NxtLine)) < 0)
+        return RC_FX;
+
+      n = len;
+    } else {
       NxtLine += Lrecl;
+      n = MY_MAX(Lrecl - ((Tdbp->GetFtype() == RECFM_BIN) ? 0 : Ending), 0);
+    } // endif Ftype
 
     // Set caller line buffer
-    n = NxtLine - CurLine - ((Tdbp->GetFtype() == RECFM_BIN) ? 0 : Ending);
     memcpy(Tdbp->GetLine(), CurLine, n);
     Tdbp->GetLine()[n] = '\0';
     return RC_OK;
@@ -1183,21 +1196,24 @@ int ZLBFAM::ReadBuffer(PGLOBAL g)
 
  ok:
   if (Tdbp->GetFtype() == RECFM_VAR) {
-    int i;
+    int   i;
+    char *end = To_Buf + Buflen - Zstream->avail_out;
 
     // Get the position of the current line
     for (i = 0, CurLine = To_Buf; i < CurNum; i++)
-      while (*CurLine++ != '\n') ;      // What about Unix ???
+      if (NextLine(g, CurLine, end, &CurLine) < 0)
+        return RC_FX;
 
     // Now get the position of the next line
-    for (NxtLine = CurLine; *NxtLine++ != '\n';) ;
+    if ((len = NextLine(g, CurLine, end, &NxtLine)) < 0)
+      return RC_FX;
 
     // Set caller line buffer
-    n = NxtLine - CurLine - Ending;
+    n = len;
   } else {
     CurLine = To_Buf + CurNum * Lrecl;
     NxtLine = CurLine + Lrecl;
-    n = Lrecl - ((Tdbp->GetFtype() == RECFM_BIN) ? 0 : Ending);
+    n = MY_MAX(Lrecl - ((Tdbp->GetFtype() == RECFM_BIN) ? 0 : Ending), 0);
   } // endif Ftype
 
   memcpy(Tdbp->GetLine(), CurLine, n);
@@ -1221,6 +1237,15 @@ int ZLBFAM::ReadBuffer(PGLOBAL g)
 /***********************************************************************/
 int ZLBFAM::ReadCompressedBuffer(PGLOBAL g, void *rdbuf)
   {
+  // BlkLen comes from the file or from the optimization file
+  size_t room = AddSize(Buflen, 16 + sizeof(int))
+              - (size_t)((char*)rdbuf - (char*)Zlenp);
+
+  if (BlkLen < 0 || (size_t)BlkLen > room) {
+    snprintf(g->Message, sizeof(g->Message), MSG(BAD_BLK_SIZE), CurBlk + 1);
+    return RC_NF;
+    } // endif BlkLen
+
   if (fread(rdbuf, 1, (size_t)BlkLen, Stream) == (unsigned)BlkLen) {
     int zrc;
 

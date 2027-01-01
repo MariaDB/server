@@ -414,14 +414,24 @@ char *yytext;
 #endif   /* UNIX */
 int yywrap(void);
 
+/*
+  strftime() flag to remove leading zeros on Windows. In glibc it swaps the
+  case, which does not affect numbers, other libraries may not support it.
+*/
+#if defined(_WIN32)
+#define NO_ZEROS "#"
+#else
+#define NO_ZEROS ""
+#endif
+
 static PDTP pp;
+static void AddIndex(int n);
 static void MakeParm(int n);
 static void MakeMMDD(int n);
 static void MakeAMPM(int n);
 static void MakeIn(const char *);
 static void MakeOut(const char *);
-static void Quotin(const char *);
-static void Quotout(const char *);
+static void MakeText(const char *, int);
 
 /* Macros after this point can all be overridden by user definitions in
  * section 1.
@@ -625,7 +635,7 @@ YY_USER_ACTION
   YY_BREAK
 case 4:
 YY_USER_ACTION
-{Quotin(yytext); Quotout(yytext);
+{MakeText(yytext, yyleng - 1);
 #ifdef DEBUG
                  fprintf(stderr, "In double quote yytext=>>%s<<\n", yytext);
 #endif
@@ -633,7 +643,7 @@ YY_USER_ACTION
   YY_BREAK
 case 5:
 YY_USER_ACTION
-{Quotin(yytext); Quotout(yytext);
+{MakeText(yytext, yyleng - 1);
 #ifdef DEBUG
                  fprintf(stderr, "In simple quote yytext=>>%s<<\n", yytext);
 #endif
@@ -673,7 +683,7 @@ YY_USER_ACTION
   YY_BREAK
 case 14:
 YY_USER_ACTION
-{MakeIn(yytext); MakeOut(yytext);
+{MakeText(yytext, yyleng);
 #ifdef DEBUG
                  fprintf(stderr, "No quote char=>>%s<<\n", yytext);
 #endif
@@ -1397,10 +1407,20 @@ void *ptr;
   }
 
 
+/* Elements over the limit are counted, but not stored */
+void AddIndex(int n)
+  {
+  if (pp->Num < DATE_MAX_ELEMS)
+    pp->Index[pp->Num] = n;
+
+  pp->Num++;
+  } /* end of AddIndex */
+
 void MakeMMDD(int n)
   {
   int  m = strlen(yytext) - 1;
   char c = yytext[m];
+  char fm[16];
 
   if ((c == 'M' && n == 1) || (c == 'D' && n == 2)) {
     m++;
@@ -1411,12 +1431,12 @@ void MakeMMDD(int n)
   fprintf(stderr, "MM: n=%d num=%d InFmt=%s OutFmt=%s;\n",
           n, pp->Num, pp->InFmt, pp->OutFmt);
 #endif
-  pp->Index[pp->Num++] = (m < 3) ? n : (-n);
+  AddIndex((m < 3) ? n : (-n));
 
   switch (m) {
     case 1:
       MakeIn("%2d");
-      MakeOut((n == 1) ? "%#m" : "%#d");
+      MakeOut((n == 1) ? "%" NO_ZEROS "m" : "%" NO_ZEROS "d");
       break;
     case 2:
       MakeIn("%2d");
@@ -1427,12 +1447,12 @@ void MakeMMDD(int n)
       MakeOut((n == 1) ? "%b" : "%a");
       break;
     default:
-      if (c && c != ' ') {
-        char fm[] = "%[^x]";
-        fm[3] = c;
-        MakeIn(fm);
-      } else
-        MakeIn("%s");
+      if (c && c != ' ')
+        snprintf(fm, sizeof(fm), "%%%d[^%c]", DATE_ELEM_SIZE - 1, c);
+      else
+        snprintf(fm, sizeof(fm), "%%%ds", DATE_ELEM_SIZE - 1);
+
+      MakeIn(fm);
 
       MakeOut((n == 1) ? "%B" : "%A");
     } /* endswitch m */
@@ -1450,13 +1470,13 @@ void MakeParm(int n)
   fprintf(stderr, "MP: n=%d num=%d InFmt=%s OutFmt=%s;\n",
           n, pp->Num, pp->InFmt, pp->OutFmt);
 #endif
-  pp->Index[pp->Num++] = n;
+  AddIndex(n);
 
   switch (m) {
     case 1:
       MakeIn("%2d");
-      MakeOut((n == 0) ? "%#y" : (n == 3) ? "%#H"
-                              : (n == 4) ? "%#M" : "%#S");
+      MakeOut((n == 0) ? "%" NO_ZEROS "y" : (n == 3) ? "%" NO_ZEROS "H"
+                              : (n == 4) ? "%" NO_ZEROS "M" : "%" NO_ZEROS "S");
       break;
     case 2:
       MakeIn("%2d");
@@ -1479,7 +1499,11 @@ void MakeAMPM(int n)
   fprintf(stderr, "AM: n=%d num=%d InFmt=%s OutFmt=%s;\n",
           n, pp->Num, pp->InFmt, pp->OutFmt);
 #endif
-  pp->Index[pp->Num++] = -n;
+  AddIndex(-n);
+
+  if (m > DATE_ELEM_SIZE - 1)
+    m = DATE_ELEM_SIZE - 1;
+
   snprintf(buf, sizeof(buf), "%%%ds", m);
   MakeIn(buf);
 
@@ -1511,23 +1535,20 @@ void MakeOut(const char *text)
   strncat(pp->OutFmt, text, (pp->Outsize - 1) - strlen(pp->OutFmt));
   } /* end of MakeOut */
 
-void Quotin(const char *text)
+/* Add a literal text to both formats, len is the length of the text */
+void MakeText(const char *text, int len)
   {
-  if (!pp->InFmt)
-    return;
+  int  i;
+  char buf[3];
 
-  MakeIn(text);
-  pp->InFmt[strlen(pp->InFmt)-1] = '\0';
-  } /* end of Quotin */
+  for (i = 0; i < len; i++) {
+    buf[0] = buf[1] = text[i];
+    buf[(text[i] == '%') ? 2 : 1] = '\0';
+    MakeIn(buf);
+    MakeOut(buf);
+    } /* endfor i */
 
-void Quotout(const char *text)
-  {
-  if (!pp->OutFmt)
-    return;
-
-  MakeOut(text);
-  pp->OutFmt[strlen(pp->OutFmt)-1] = '\0';
-  } /* end of Quotout */
+  } /* end of MakeText */
 
 int yywrap(void)
   {

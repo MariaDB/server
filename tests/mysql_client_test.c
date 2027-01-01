@@ -20698,11 +20698,11 @@ static void test_proxy_header_tcp(const char *ipaddr, int port)
     err= mysql_errno(m);
     printf("pass %zu error %u - %s\n", i, err, mysql_error(m));
     /*
-      Cases 2 and 3 leave header bytes unread, so the close is a TCP reset,
-      which can drop the error before the client reads it.
+      The client sends the authentication packet right after the header, and
+      the server does not read it when the header is bad, so the close is a
+      TCP reset, which can drop the error before the client reads it.
     */
-    DIE_IF(err != ER_UNKNOWN_ERROR &&
-           !(err == CR_SERVER_LOST && (i == 2 || i == 3)));
+    DIE_IF(err != ER_UNKNOWN_ERROR && err != CR_SERVER_LOST);
     mysql_close(m);
   }
   snprintf(query, sizeof(query), "DROP USER 'u'@'%s'",normalized_addr);
@@ -24246,6 +24246,69 @@ static void test_mdev_41504()
   myquery(rc);
 }
 
+/* COM_STMT_EXECUTE that ends before the parameter types */
+static void test_mdev_42024()
+{
+  MYSQL *con;
+  MYSQL_STMT *stmt;
+  static uchar buff[16382];
+  static char query[16384];
+  uint counts[]= { 1, 8184 };
+  uint i, j;
+  int rc;
+
+  myheader("test_mdev_42024");
+
+  con= mysql_client_init(NULL);
+  DIE_UNLESS(con);
+  if (!mysql_real_connect(con, opt_host, opt_user, opt_password, current_db,
+                          opt_port, opt_unix_socket, 0))
+  {
+    fprintf(stdout, "\n connection failed(%s)", mysql_error(con));
+    exit(1);
+  }
+
+  for (i= 0; i < array_elements(counts); i++)
+  {
+    uint null_bytes= (counts[i] + 7) / 8;
+    char *end= strmov(query, "DO ?");
+
+    for (j= 1; j < counts[i]; j++)
+      end= strmov(end, ",?");
+
+    stmt= mysql_stmt_init(con);
+    check_stmt(stmt);
+    rc= mysql_stmt_prepare(stmt, query, (ulong) (end - query));
+    check_execute(stmt, rc);
+    verify_param_count(stmt, counts[i]);
+
+    /* all parameters are NULL, types are sent, all types are 0 */
+    bzero(buff, sizeof(buff));
+    memset(buff + 9, 0xff, null_bytes);
+    buff[9 + null_bytes]= 1;
+    rc= simple_command(con, COM_PING, buff, sizeof(buff), 0);
+    DIE_UNLESS(rc == 0);
+
+    /* stmt_id, flags, iteration count, and a truncated null bitmap */
+    int4store(buff, stmt->stmt_id);
+    buff[4]= 0;
+    int4store(buff + 5, 1);
+    rc= simple_command(con, COM_STMT_EXECUTE, buff, 9 + null_bytes - 1, 0);
+    DIE_UNLESS(rc != 0);
+    DIE_UNLESS(mysql_errno(con) == ER_MALFORMED_PACKET);
+
+    /* the null bitmap is complete, but nothing after it */
+    rc= simple_command(con, COM_PING, buff, sizeof(buff), 0);
+    DIE_UNLESS(rc == 0);
+    rc= simple_command(con, COM_STMT_EXECUTE, buff, 9 + null_bytes, 0);
+    DIE_UNLESS(rc != 0);
+    DIE_UNLESS(mysql_errno(con) == ER_MALFORMED_PACKET);
+
+    mysql_stmt_close(stmt);
+  }
+  mysql_close(con);
+}
+
 #endif // EMBEDDED_LIBRARY
 
 /*
@@ -24989,6 +25052,7 @@ static struct my_tests_st my_tests[]= {
   { "test_mdev_23864", test_mdev_23864 },
   { "test_mdev_41502", test_mdev_41502 },
   { "test_mdev_41504", test_mdev_41504 },
+  { "test_mdev_42024", test_mdev_42024 },
 #endif
   { "test_mdev_10075", test_mdev_10075},
 #ifndef EMBEDDED_LIBRARY

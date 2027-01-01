@@ -1,4 +1,5 @@
 /* Copyright (c) 2000, 2011, Oracle and/or its affiliates. All rights reserved.
+   Copyright (c) 2013, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -30,6 +31,7 @@ char * fn_format(char * to, const char *name, const char *dir,
   const char *ext;
   reg1 size_t length;
   size_t dev_length;
+  my_bool truncated;
   DBUG_ENTER("fn_format");
   DBUG_ASSERT(name != NULL);
   DBUG_ASSERT(extension != NULL);
@@ -38,17 +40,31 @@ char * fn_format(char * to, const char *name, const char *dir,
 
   /* Copy and skip directory */
   name+=(length=dirname_part(dev, (startpos=(char *) name), &dev_length));
+  /*
+    convert_dirname() and strmake() silently truncate the directory.
+    convert_dirname() copies one-for-one and can only append FN_LIBCHAR,
+    so a result shorter than the source means it was truncated.
+  */
+  truncated= dev_length < length;
   if (length == 0 || (flag & MY_REPLACE_DIR))
   {
     /* Use given directory */
-    convert_dirname(dev,dir,NullS);		/* Fix to this OS */
+    pos=convert_dirname(dev,dir,NullS);		/* Fix to this OS */
+    truncated= (size_t) (pos - dev) < strlen(dir);
   }
   else if ((flag & MY_RELATIVE_PATH) && !test_if_hard_path(dev))
   {
     /* Put 'dir' before the given path */
     strmake_buf(buff, dev);
     pos=convert_dirname(dev,dir,NullS);
-    strmake(pos,buff,sizeof(buff)-1- (int) (pos-dev));
+    truncated|= (size_t) (pos - dev) < strlen(dir);
+    truncated|= (size_t) (strmake(pos,buff,sizeof(buff)-1- (int) (pos-dev)) -
+                          pos) < dev_length;
+  }
+  if (truncated && (flag & MY_SAFE_PATH))
+  {
+    my_errno= ENAMETOOLONG;
+    DBUG_RETURN(NullS);
   }
 
   if (flag & MY_PACK_FILENAME)

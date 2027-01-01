@@ -22,3 +22,5 @@ FOUND 1 /Bad remote auth string. SST canceled./ in mysqld.1.err
 # restart
 call mtr.add_suppression(".*WSREP.*Will never receive state. Need to abort.");
 call mtr.add_suppression("WSREP_SST:");
+disconnect node_2;
+disconnect node_1;

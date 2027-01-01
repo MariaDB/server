@@ -204,4 +204,39 @@ SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Point","coordinates":[]}',4)) as a
 SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Point","coordinates":[1]}',4)) as a;
 SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"LineString","coordinates":[[1,2],[]]}')) as a;
 
+--echo #
+--echo # MDEV-42615: ST_AsGeoJSON emits an inverted DBL_MAX bbox for an empty GeometryCollection
+--echo #
+
+--echo # An empty geometry has no bbox
+SELECT ST_AsGeoJSON(ST_GeomFromText('GEOMETRYCOLLECTION EMPTY'), 5, 1) AS a;
+SELECT ST_AsGeoJSON(ST_GeomFromText('GEOMETRYCOLLECTION EMPTY'), 5, 5) AS a;
+SELECT ST_AsGeoJSON(ST_DIFFERENCE(POINT(0,0), POINT(0,0)), 5, 1) AS a;
+SELECT ST_AsGeoJSON(GEOMETRYCOLLECTION(ST_GeomFromText('GEOMETRYCOLLECTION EMPTY')), 5, 1) AS a;
+
+--echo # The empty part doesn't change the bbox of the rest
+SELECT ST_AsGeoJSON(GEOMETRYCOLLECTION(ST_GeomFromText('GEOMETRYCOLLECTION EMPTY'), POINT(1,2), POINT(3,4)), 5, 1) AS a;
+
+--echo # Empty and non-empty geometries in one table
+CREATE TABLE t1 (id INT PRIMARY KEY, g GEOMETRY);
+INSERT INTO t1 VALUES
+  (1, POINT(10,11)),
+  (2, ST_GeomFromText('GEOMETRYCOLLECTION EMPTY')),
+  (3, ST_GeomFromText('LINESTRING(1 2,3 4)')),
+  (4, NULL);
+SELECT id, ST_AsGeoJSON(g, 5, 1) AS a, JSON_VALID(ST_AsGeoJSON(g, 5, 1)) AS v FROM t1 ORDER BY id;
+DROP TABLE t1;
+
+--echo #
+--echo # MDEV-41182 MariaDB Server use-after-poison when ST_AsGeoJSON parses malformed POINT geometry inside a stored procedure
+--echo #
+create table t1 (g varbinary(30), pad binary(16)) engine=memory;
+insert t1 values (x'000000000101000000', repeat('a', 16)),
+                 (x'000000000101000000000000000000F03F', repeat('a', 16)),
+                 (x'0000000001070000000100000001010000000000', repeat('a', 16)),
+                 (x'000000000101000000000000000000F03F0000000000000040', repeat('a', 16));
+select ST_AsText(g), ST_AsGeoJSON(g), ST_AsGeoJSON(g, 5, 1) from t1;
+drop table t1;
+select ST_AsGeoJSON(x'000000000101000000');
+
 --echo # End of 10.11 tests

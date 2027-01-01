@@ -2,6 +2,7 @@
 /*  Name: FILAMVCT.H    Version 1.5                                    */
 /*                                                                     */
 /*  (C) Copyright to the author Olivier BERTRAND          2005-2012    */
+/*  Copyright (c) 2013, 2026, MariaDB plc.                             */
 /*                                                                     */
 /*  This file contains the VCT file access method classes declares.    */
 /***********************************************************************/
@@ -69,6 +70,7 @@ class DllExport VCTFAM : public FIXFAM {
   virtual int  GetBlockInfo(PGLOBAL g);
   virtual bool SetBlockInfo(PGLOBAL g);
           bool ResetTableSize(PGLOBAL g, int block, int last);
+          void MakeColumnFn(char *filename, PCSZ pattern, int n);
 
   // Members
   char   *NewBlock;         // To block written on Insert

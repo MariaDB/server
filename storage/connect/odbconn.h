@@ -1,5 +1,6 @@
 /***********************************************************************/
 /*  ODBConn.h : header file for the ODBC connection classes.           */
+/*  (C) Copyright MariaDB plc                             2026         */
 /***********************************************************************/
 //nclude <windows.h>                           /* Windows include file */
 //nclude <windowsx.h>                          /* Message crackers     */
@@ -166,6 +167,8 @@ class ODBConn : public BLOCK {
   void ThrowDBX(PCSZ msg);
   void AllocConnect(DWORD dwOptions);
   void Connect(void);
+  bool IsRegistered(PCSZ name, size_t len);
+  bool CheckConnectString(void);
   bool DriverConnect(DWORD Options);
   void VerifyConnect(void);
   void GetConnectInfo(void);

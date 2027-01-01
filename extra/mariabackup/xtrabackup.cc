@@ -434,6 +434,13 @@ pthread_cond_t  scanned_lsn_cond;
 /** Store the deferred tablespace name during --backup */
 static std::set<std::string> defer_space_names;
 
+/** @return whether the table part of "db/table" is an intermediate
+(#sql-alter) table name, as created by ALTER TABLE ... ALGORITHM=COPY */
+static bool is_intermediate_space_name(const std::string &name) noexcept
+{
+  return strstr(name.c_str(), "/#sql-alter") != nullptr;
+}
+
 typedef decltype(fil_space_t::id) space_id_t;
 
 typedef std::map<space_id_t,std::string> space_id_to_name_t;
@@ -448,6 +455,12 @@ struct ddl_tracker_t {
 	/** Deferred tablespaces with their ID and name which was
 	found in redo log of DDL operations */
 	space_id_to_name_t deferred_tables;
+	/** Tablespaces that were renamed from an intermediate
+	(#sql-*) table name to a real name in the redo log.
+	Such a tablespace is not in the base backup of an
+	incremental backup, because the intermediate table was
+	not copied there. */
+	std::set<space_id_t> from_intermediate;
 
   /** Insert the deferred tablespace id with the name */
   void insert_defer_id(space_id_t space_id, std::string name)
@@ -483,6 +496,25 @@ struct ddl_tracker_t {
   {
     deferred_tables.erase(space_id);
     defer_space_names.erase(name);
+  }
+
+  /** Rename from alter statement */
+  void track_alter_rename(space_id_t space_id, std::string &old_name,
+                          std::string &new_name)
+  {
+    if (is_intermediate_space_name(old_name)
+        && !is_intermediate_space_name(new_name))
+      from_intermediate.insert(space_id);
+  }
+
+  /** @return whether an incremental backup has to copy the whole
+  tablespace: it was renamed from an intermediate (#sql-alter*)
+  table, so the base backup has no copy of it, and it was not
+  dropped */
+  bool needs_full_copy(space_id_t id) const
+  {
+    return xtrabackup_incremental && from_intermediate.count(id) &&
+           drops.find(id) == drops.end();
   }
 };
 
@@ -1139,6 +1171,8 @@ static void backup_file_op(uint32_t space_id, int type,
 		std::string old_space_name = filename_to_spacename(
 						name, len);
 		ddl_tracker.id_to_name[space_id] = new_space_name;
+		ddl_tracker.track_alter_rename(space_id, old_space_name,
+					       new_space_name);
 		ddl_tracker.rename_defer(space_id, old_space_name,
 					 new_space_name);
 		msg("DDL tracking : rename %" PRIu32 " \"%.*s\",\"%.*s\"",
@@ -5929,6 +5963,9 @@ void CorruptedPages::backup_fix_ddl(ds_ctxt *ds_data, ds_ctxt *ds_meta)
 
 		if (ddl_tracker.tables_in_backup.find(id) != ddl_tracker.tables_in_backup.end()) {
 			/* already processed above */
+			if (ddl_tracker.needs_full_copy(id)) {
+				new_tables[id] = name;
+			}
 			continue;
 		}
 

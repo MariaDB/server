@@ -1,0 +1,77 @@
+--source include/have_sequence.inc
+
+--echo # MDEV-44230 ASAN heap-buffer-overflow in PlugSubSet: CONNECT JSON table with LRECL=1
+CREATE TABLE t1 (a CHAR(1)) ENGINE=CONNECT TABLE_TYPE=JSON LRECL=1 OPTION_LIST='Pretty=0';
+--replace_regex /request of .*\)/request/
+--error ER_GET_ERRMSG
+INSERT INTO t1 VALUES ('b');
+DROP TABLE t1;
+
+--echo # MDEV-44211 Abort (uncaught exception) in ha_connect::delete_row: DELETE by index from a CONNECT table when the work area is full
+CREATE TABLE t1 (a INT NOT NULL, KEY(a)) ENGINE=CONNECT TABLE_TYPE=DOS;
+INSERT INTO t1 SELECT seq FROM seq_1_to_200000;
+SET connect_work_size=4194304;
+--replace_regex /request of .*\)/request/
+--error ER_GET_ERRMSG
+DELETE FROM t1 WHERE a>0 ORDER BY a DESC;
+SET connect_work_size=DEFAULT;
+--echo # The failed DELETE is dropped as a whole, the index still matches the rows
+SELECT COUNT(*) FROM t1 IGNORE INDEX (a);
+SELECT * FROM t1 WHERE a=77777;
+DELETE FROM t1 WHERE a=77777;
+SELECT * FROM t1 WHERE a=77777;
+SELECT * FROM t1 WHERE a=77778;
+DROP TABLE t1;
+
+--echo # MDEV-44256 Abort (uncaught exception) in TDBDOS::Cardinality: SHOW TABLE STATUS on a CONNECT table with a large LRECL and connect_exact_info=ON
+CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS LRECL=5000000;
+INSERT INTO t1 VALUES (1);
+SET connect_exact_info=ON, connect_work_size=4194304;
+--replace_regex /request of .*\)/request/
+SELECT table_name, table_rows, table_comment FROM information_schema.tables WHERE table_schema='test';
+SET connect_exact_info=DEFAULT, connect_work_size=DEFAULT;
+SELECT * FROM t1;
+DROP TABLE t1;
+
+--echo # MDEV-44257 Abort (uncaught exception) in ha_connect::MakeRecord: SELECT of a DATE column from a CONNECT table when the work area is full
+CREATE TABLE t1 (a DATE NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS LRECL=4200000;
+INSERT INTO t1 VALUES ('2020-01-01');
+# One of these sizes has room for the line buffers but not for the DATE value
+--disable_query_log
+--disable_result_log
+--let $n= 8401000
+while ($n < 8403000)
+{
+  eval SET connect_work_size=$n;
+  --error 0,ER_GET_ERRMSG
+  SELECT * FROM t1;
+  --let $n= `SELECT $n+8`
+}
+SET connect_work_size=DEFAULT;
+--enable_result_log
+--enable_query_log
+SELECT * FROM t1;
+DROP TABLE t1;
+
+--echo # The info of a table failed and the info of the next one freed its work area
+--let $datadir= `SELECT @@datadir`
+--write_file $datadir/test/a1.txt
+abcdefg
+EOF
+CREATE TABLE a1 (a CHAR(5) NOT NULL) ENGINE=CONNECT TABLE_TYPE=FIX FILE_NAME='a1.txt';
+CREATE TABLE a3 LIKE a1;
+CREATE TABLE a4 LIKE a1;
+CREATE TABLE a2 (a CHAR(5) NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS FILE_NAME='a2.txt';
+--disable_warnings
+--let $i= 2
+while ($i)
+{
+  eval ALTER TABLE a2 ADD c$i CHAR(7) NOT NULL;
+  SELECT x.table_name, x.table_rows, y.table_rows FROM information_schema.tables x
+  JOIN information_schema.tables y ON x.table_name=y.table_name
+  WHERE x.table_schema='test' AND y.table_schema='test' ORDER BY 1;
+  --dec $i
+}
+--enable_warnings
+DROP TABLE a1, a2, a3, a4;
+--remove_file $datadir/test/a1.txt

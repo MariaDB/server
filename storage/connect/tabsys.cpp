@@ -391,7 +391,8 @@ INICOL::INICOL(INICOL *col1, PTDB tdbp) : COLBLK(col1, tdbp)
 void INICOL::AllocBuf(PGLOBAL g)
   {
   if (!Valbuf)
-    Valbuf = (char*)PlugSubAlloc(g, NULL, Long + 1);
+    // GetCharString can write 32 bytes whatever the column length is
+    Valbuf = (char*)PlugSubAlloc(g, NULL, MY_MAX((size_t)Long, 31) + 1);
 
   } // end of AllocBuf
 

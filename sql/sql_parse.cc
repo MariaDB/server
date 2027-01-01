@@ -3536,6 +3536,60 @@ bool run_set_statement_if_requested(THD *thd, LEX *lex)
 }
 
 
+#if defined(WITH_WSREP) && !defined(NO_EMBEDDED_ACCESS_CHECKS)
+/*
+  TOI applier: run a DML statement as the account that sent it, so the usual
+  privilege checks apply. An event without the sender comes from an older
+  node: no checks. The context is heap allocated, only on the applier path,
+  to keep the mysql_execute_command() frame small.
+*/
+class Wsrep_toi_user_context
+{
+  THD *m_thd;
+  Security_context *m_ctx= nullptr;
+  Security_context *m_backup= nullptr;
+  bool apply();
+public:
+  bool failed= false;
+  Wsrep_toi_user_context(THD *thd) : m_thd(thd)
+  {
+    if (thd->wsrep_applier && thd->wsrep_invoker_enforced &&
+        !thd->in_sub_stmt &&
+        (sql_command_flags[thd->lex->sql_command] & CF_WSREP_BASIC_DML))
+      failed= apply();
+  }
+  ~Wsrep_toi_user_context()
+  {
+    if (m_backup)
+      m_ctx->restore_security_context(m_thd, m_backup);
+    delete m_ctx;
+  }
+};
+
+bool Wsrep_toi_user_context::apply()
+{
+  if (!(m_ctx= new (std::nothrow) Security_context))
+    return true;
+  m_ctx->init();
+  LEX_CSTRING db= m_thd->db.str ? m_thd->db : empty_clex_str;
+  if (m_ctx->change_security_context(m_thd, &m_thd->wsrep_invoker_user,
+                                     &m_thd->wsrep_invoker_host, &db,
+                                     &m_backup))
+    return true;
+  if (m_thd->wsrep_invoker_role.length)
+  {
+    privilege_t access(NO_ACL);
+    /* Refuse if the role is gone or no longer granted on this node */
+    if (acl_check_setrole(m_thd, m_thd->wsrep_invoker_role, &access) ||
+        acl_setrole(m_thd, m_thd->wsrep_invoker_role, access))
+      return true;
+  }
+  /* The applier replays what a writable node accepted */
+  m_ctx->master_access|= PRIV_IGNORE_READ_ONLY;
+  return false;
+}
+#endif /* WITH_WSREP && !NO_EMBEDDED_ACCESS_CHECKS */
+
 /**
   Execute command saved in thd and lex->sql_command.
 
@@ -3568,6 +3622,12 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
   /* most outer SELECT_LEX_UNIT of query */
   SELECT_LEX_UNIT *unit= &lex->unit;
   DBUG_ENTER("mysql_execute_command");
+
+#if defined(WITH_WSREP) && !defined(NO_EMBEDDED_ACCESS_CHECKS)
+  Wsrep_toi_user_context wsrep_user_ctx(thd);
+  if (wsrep_user_ctx.failed)
+    DBUG_RETURN(1);
+#endif
 
   // check that we correctly marked first table for data insertion
   DBUG_ASSERT(!(sql_command_flags[lex->sql_command] & CF_INSERTS_DATA) ||
@@ -4622,15 +4682,7 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
       break;
 
 #ifdef WITH_WSREP
-    bool wsrep_toi= false;
     const bool wsrep= WSREP(thd);
-
-    if (wsrep && thd->wsrep_consistency_check == CONSISTENCY_CHECK_DECLARED)
-    {
-      thd->wsrep_consistency_check = CONSISTENCY_CHECK_RUNNING;
-      wsrep_toi= true;
-      WSREP_TO_ISOLATION_BEGIN(first_table->db.str, first_table->table_name.str, NULL);
-    }
 #endif /* WITH_WSREP */
 
     /*
@@ -4693,16 +4745,7 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
                                 " for InnoDB tables.");
             thd->wsrep_consistency_check= NO_CONSISTENCY_CHECK;
           }
-          // For !InnoDB we start TOI if it is not yet started and hope for the best
-          if (!wsrep_toi)
-          {
-            /* Currently we support TOI for MyISAM && Aria only. */
-            if ((db_type == DB_TYPE_MYISAM && wsrep_check_mode(WSREP_MODE_REPLICATE_MYISAM)) ||
-                (db_type == DB_TYPE_ARIA   && wsrep_check_mode(WSREP_MODE_REPLICATE_ARIA)))
-            {
-              WSREP_TO_ISOLATION_BEGIN(first_table->db.str, first_table->table_name.str, NULL);
-            }
-          }
+          /* MyISAM and Aria TOI started in lock_tables() */
         }
       }
 #endif /* WITH_WSREP */
@@ -6121,6 +6164,10 @@ finish:
 
 #ifdef WITH_WSREP
   thd->wsrep_consistency_check= NO_CONSISTENCY_CHECK;
+  /* A statement that ran must have started its TOI in lock_tables() */
+  DBUG_ASSERT(!thd->wsrep_toi_pending || thd->is_error() || thd->killed);
+  thd->wsrep_toi_pending= false;
+  thd->wsrep_toi_tables= NULL;
 
   if (wsrep_thd_is_toi(thd) || wsrep_thd_is_in_rsu(thd))
   {
@@ -7417,7 +7464,7 @@ bool
  */
 __attribute__((optimize("-O0")))
 #endif
-check_stack_overrun(THD *thd, long margin, uchar *buf __attribute__((unused)))
+check_stack_overrun(THD *thd, long margin, void *buf __attribute__((unused)))
 {
   long stack_used;
   DBUG_ASSERT(thd == current_thd);
@@ -9952,9 +9999,9 @@ bool create_table_precheck(THD *thd, TABLE_LIST *tables,
       check_grant(thd, want_priv, create_table, FALSE, 1, FALSE))
     goto err;
 
-  if (select_lex->item_list.elements)
+  if (select_lex->item_list.elements || select_lex->tvc)
   {
-    /* Check permissions for used tables in CREATE TABLE ... SELECT */
+    /* Check permissions for used tables in CREATE TABLE ... SELECT or VALUES */
     if (tables && check_table_access(thd, SELECT_ACL, tables, FALSE,
                                      UINT_MAX, FALSE))
       goto err;
@@ -10301,6 +10348,43 @@ int error_if_data_home_dir(const char *path, const char *what)
   return 0;
 }
 
+
+/*
+  In memory, account names are NUL-terminated and compared byte by byte,
+  while in privilege tables they are stored in CHAR columns, which drop
+  trailing spaces. A name with a NUL byte or a trailing space would refer
+  to different accounts in memory and in the table.
+*/
+
+static bool check_acl_name(const LEX_CSTRING *str, uint err_msg)
+{
+  if (!memchr(str->str, '\0', str->length) &&
+      system_charset_info->lengthsp(str->str, str->length) == str->length)
+    return FALSE;
+  ErrConvString err(str->str, str->length, &my_charset_bin);
+  my_error(ER_WRONG_VALUE, MYF(0), ER(err_msg), err.ptr());
+  return TRUE;
+}
+
+
+/**
+  Check that user or role name string is valid.
+
+  @param[in] str string to be checked
+
+  @return             Operation status
+    @retval  FALSE    user name is ok
+    @retval  TRUE     user name string is too long or has invalid symbols
+*/
+
+bool check_user_name(const LEX_CSTRING *str)
+{
+  return check_string_char_length(str, ER_USERNAME, username_char_length,
+                                  system_charset_info, 0) ||
+         check_acl_name(str, ER_USERNAME);
+}
+
+
 /**
   Check that host name string is valid.
 
@@ -10316,7 +10400,8 @@ bool check_host_name(LEX_CSTRING *str)
 {
   const char *name= str->str;
   const char *end= str->str + str->length;
-  if (check_string_byte_length(str, ER_HOSTNAME, HOSTNAME_LENGTH))
+  if (check_string_byte_length(str, ER_HOSTNAME, HOSTNAME_LENGTH) ||
+      check_acl_name(str, ER_HOSTNAME))
     return TRUE;
 
   while (name != end)

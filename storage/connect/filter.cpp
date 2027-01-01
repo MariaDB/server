@@ -386,7 +386,7 @@ int FILTER::CheckColumn(PGLOBAL g, PSQL sqlp, PXOB &p, int &ag)
     } // endfor i
 
   if (*errmsg) {
-    snprintf(g->Message, sizeof(g->Message), errmsg);
+    snprintf(g->Message, sizeof(g->Message), "%s", errmsg);
     return -1;
   } else
     return n;

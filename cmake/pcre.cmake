@@ -69,8 +69,8 @@ MACRO(BUNDLE_PCRE2)
   ExternalProject_Add(
     pcre2
     PREFIX   "${dir}"
-    URL "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.zip"
-    URL_MD5 11e0345ad037d7b3f9342aa3251ac4a7
+    URL "https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.50/pcre2-10.50.zip"
+    URL_MD5 1667720dadb8a66f9fb33e522398150d
     INSTALL_COMMAND ""
     CMAKE_ARGS
       "-DCMAKE_WARN_DEPRECATED=FALSE"

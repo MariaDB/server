@@ -191,6 +191,9 @@ typedef struct _global {            /* Global structure                */
   char      Message[MAX_STR];				/* Message (result, error, trace)  */
 	size_t    More;										/* Used by jsonudf                 */
 	size_t    Saved_Size;             /* Saved work area to_free         */
+  char     *Serbuf;                 /* Serialized string not fitting   */
+                                    /* in the work area                */
+	struct _global *Owner;            /* Of a separate area, or NULL     */
 	bool      Createas;               /* To pass multi to ext tables     */
   void     *Xchk;                   /* indexes in create/alter         */
   short     Alchecked;              /* Checked for ALTER               */
@@ -216,9 +219,14 @@ DllExport void    PlugCleanSarea(PGLOBAL);  // Zero the work area
 DllExport PGLOBAL PlugExit(PGLOBAL);        // Plug global termination
 DllExport LPSTR   PlugRemoveType(LPSTR, LPCSTR);
 DllExport LPCSTR  PlugSetPath(LPSTR to, LPCSTR prefix, LPCSTR name, LPCSTR dir);
+DllExport bool    PlugMakeName(PGLOBAL g, char *fn, const char *ofn,
+                  const char *part, const char *ftype, const char *path);
 DllExport BOOL    PlugIsAbsolutePath(LPCSTR path);
 DllExport bool    AllocSarea(PGLOBAL, size_t);
 DllExport void    FreeSarea(PGLOBAL);
+DllExport bool    ResizeSarea(PGLOBAL, size_t);
+DllExport PGLOBAL PlugNewArea(PGLOBAL, size_t);
+DllExport void    PlugAreaFull(PGLOBAL, size_t, PPOOLHEADER);
 DllExport BOOL    PlugSubSet(void *, size_t);
 DllExport void   *PlugSubAlloc(PGLOBAL, void *, size_t);
 DllExport size_t  PlugSubAllocLeft(PGLOBAL, void *);
@@ -233,6 +241,32 @@ DllExport size_t  MakeOff(void* memp, void* ptr);
 
 #if defined(__cplusplus)
 } // extern "C"
+
+/***********************************************************************/
+/*  Checked size arithmetic. The size_t functions return SIZE_T_MAX on */
+/*  overflow or for a negative argument, which no allocator accepts.   */
+/***********************************************************************/
+inline size_t MulSize(longlong a, longlong b)
+{
+  if (a < 0 || b < 0 || (b && (ulonglong)a > SIZE_T_MAX / (ulonglong)b))
+    return SIZE_T_MAX;
+
+  return (size_t)a * (size_t)b;
+} // end of MulSize
+
+inline size_t AddSize(size_t a, size_t b)
+{
+  return (b > SIZE_T_MAX - a) ? SIZE_T_MAX : a + b;
+} // end of AddSize
+
+// For block sizes and file offsets kept in an int
+inline int MulInt(longlong a, longlong b)
+{
+  if (a < 0 || b < 0 || (b && a > INT_MAX32 / b))
+    throw "Table block or record size is too big";
+
+  return (int)(a * b);
+} // end of MulInt
 #endif
 
 /*-------------------------- End of Global.H --------------------------*/

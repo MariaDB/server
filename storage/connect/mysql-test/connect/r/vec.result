@@ -136,3 +136,52 @@ DROP TABLE t1;
 # Clean up
 #
 DROP TABLE dir1;
+#
+# MDEV-43517 CONNECT split VEC table uses the Filename option as an snprintf format string: crash and stack/heap/library pointer leak
+#
+create table t1 (a int not null, b char(10) not null) engine=connect table_type=vec file_name='t%d%5s.v%c' option_list='split=1' max_rows=10;
+insert into t1 values (1,'foo'),(2,'bar'),(3,'baz'),(4,'qux');
+select * from t1;
+a	b
+1	foo
+2	bar
+3	baz
+4	qux
+update t1 set b='bar2' where a=2;
+delete from t1 where a=1;
+set connect_use_tempfile='FORCE';
+update t1 set b='baz2' where a=3;
+delete from t1 where a=4;
+set connect_use_tempfile=default;
+select * from t1;
+a	b
+2	bar2
+3	baz2
+t%d%5s1.v%c
+t%d%5s2.v%c
+drop table t1;
+# no files
+create table t1 (a int not null) engine=connect table_type=vec file_name='t%p%s%s%s%s%s%s.vec' option_list='split=1' max_rows=10;
+select * from t1;
+a
+Warnings:
+Warning	1105	Open(rb) error 2 on DATADIR/test/t%p%s%s%s%s%s%s1.vec: No such file or directory
+drop table t1;
+# more than 9 columns
+create table t1 (a int not null, b int not null, c int not null, d int not null, e int not null, f int not null, g int not null, h int not null, i int not null, j int not null) engine=connect table_type=vec file_name='t%d' option_list='split=1' max_rows=10;
+insert into t1 values (1,2,3,4,5,6,7,8,9,10);
+select * from t1;
+a	b	c	d	e	f	g	h	i	j
+1	2	3	4	5	6	7	8	9	10
+t%d01
+t%d02
+t%d03
+t%d04
+t%d05
+t%d06
+t%d07
+t%d08
+t%d09
+t%d10
+drop table t1;
+# End of 10.11 tests

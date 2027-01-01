@@ -260,7 +260,7 @@ int TXTFAM::Cardinality(PGLOBAL g)
       card = 0;
 
     // Set number of blocks for later use
-    Block = (card > 0) ? (card + Nrec - 1) / Nrec : 0;
+    Block = (card > 0) ? (card - 1) / Nrec + 1 : 0;
     return card;
   } else
     return 1;
@@ -458,6 +458,38 @@ int TXTFAM::InitDelete(PGLOBAL g, int, int)
   return RC_FX;
   } // end of InitDelete
 
+/***********************************************************************/
+/*  Get the line of a block buffer that starts at p, the block data    */
+/*  ending at end. Set *next to the start of the following line and    */
+/*  return the line length without its LF or CR-LF ending, or -1 if    */
+/*  there is no line at p or it is longer than Lrecl. The last line of */
+/*  the data may have no ending.                                       */
+/***********************************************************************/
+int TXTFAM::NextLine(PGLOBAL g, char *p, char *end, char **next)
+  {
+  char *e;
+
+  if (p >= end) {
+    snprintf(g->Message, sizeof(g->Message), MSG(BAD_BLK_SIZE), CurBlk + 1);
+    return -1;
+    } // endif p
+
+  if ((e = (char*)memchr(p, '\n', end - p)))
+    *next = e + 1;
+  else
+    *next = e = end;
+
+  if (e > p && e[-1] == '\r')
+    e--;
+
+  if (e - p > Lrecl) {
+    snprintf(g->Message, sizeof(g->Message), MSG(LINE_TOO_LONG));
+    return -1;
+    } // endif Lrecl
+
+  return (int)(e - p);
+  } // end of NextLine
+
 /* --------------------------- Class DOSFAM -------------------------- */
 
 /***********************************************************************/
@@ -629,7 +661,7 @@ bool DOSFAM::AllocateBuffer(PGLOBAL g)
   MODE mode = Tdbp->Mode;
 
   // Lrecl does not include line ending
-  Buflen = Lrecl + Ending + ((Bin) ? 1 : 0) + 1;     // Sergei
+  Buflen = MulInt((longlong)Lrecl + Ending + ((Bin) ? 1 : 0) + 1, 1); // Sergei
 
   if (trace(1))
     htrc("SubAllocating a buffer of %d bytes\n", Buflen);
@@ -638,7 +670,7 @@ bool DOSFAM::AllocateBuffer(PGLOBAL g)
 
   if (UseTemp || mode == MODE_DELETE) {
     // Have a big buffer to move lines
-    Dbflen = Buflen * DOS_BUFF_LEN;
+    Dbflen = MulInt(Buflen, DOS_BUFF_LEN);
     DelBuf = PlugSubAlloc(g, NULL, Dbflen);
   } else if (mode == MODE_INSERT) {
     /*******************************************************************/
@@ -1285,7 +1317,8 @@ void BLKFAM::Reset(void)
 /***********************************************************************/
 int BLKFAM::Cardinality(PGLOBAL g)
   {
-  return (g) ? ((Block > 0) ? (int)((Block - 1) * Nrec + Last) : 0) : 1;
+  return (g) ? ((Block > 0)
+    ? (int)MY_MIN((longlong)(Block - 1) * Nrec + Last, INT_MAX32) : 0) : 1;
   } // end of Cardinality
 
 /***********************************************************************/
@@ -1318,10 +1351,13 @@ bool BLKFAM::AllocateBuffer(PGLOBAL g)
   int  len;
   MODE mode = Tdbp->GetMode();
 
-  // For variable length files, Lrecl does not include CRLF
-  len = Lrecl + ((Tdbp->GetFtype()) ? 0 : Ending);
-  Buflen = len * Nrec;
-  CurLine = To_Buf = (char*)PlugSubAlloc(g, NULL, Buflen);
+  // Make room for a CR-LF ending whatever Ending is, so that a full block
+  // of a variable length file, whose Lrecl excludes the ending, fits.
+  len = MulInt((longlong)Lrecl + MY_MAX(Ending, 2), 1);
+  Buflen = MulInt(len, Nrec);
+
+  // WriteBuffer terminates each line it adds with a NUL
+  CurLine = To_Buf = (char*)PlugSubAlloc(g, NULL, (size_t)Buflen + 1);
 
   if (UseTemp || mode == MODE_DELETE) {
     if (mode == MODE_UPDATE)
@@ -1401,7 +1437,7 @@ int BLKFAM::SkipRecord(PGLOBAL, bool header)
 /***********************************************************************/
 int BLKFAM::ReadBuffer(PGLOBAL g)
   {
-  int i, rc = RC_OK;
+  int i, len, rc = RC_OK;
   size_t n;
 
   /*********************************************************************/
@@ -1413,12 +1449,12 @@ int BLKFAM::ReadBuffer(PGLOBAL g)
     CurLine = NxtLine;
 
     // Get the position of the next line in the buffer
-    while (*NxtLine++ != '\n') ;
+    if ((len = NextLine(g, CurLine, To_Buf + BlkLen, &NxtLine)) < 0)
+      return RC_FX;
 
     // Set caller line buffer
-    n = NxtLine - CurLine - Ending;
-    memcpy(Tdbp->GetLine(), CurLine, n);
-    Tdbp->GetLine()[n] = '\0';
+    memcpy(Tdbp->GetLine(), CurLine, len);
+    Tdbp->GetLine()[len] = '\0';
     goto fin;
   } else if (Rbuf < Nrec && CurBlk != -1) {
     return RC_EF;
@@ -1458,6 +1494,11 @@ int BLKFAM::ReadBuffer(PGLOBAL g)
   // Calculate the length of block to read
   BlkLen = BlkPos[CurBlk + 1] - BlkPos[CurBlk];
 
+  if (BlkLen < 0 || BlkLen > Buflen) {
+    snprintf(g->Message, sizeof(g->Message), MSG(BAD_BLK_SIZE), CurBlk + 1);
+    return RC_FX;
+    } // endif BlkLen
+
   if (trace(1))
     htrc("File position is now %d\n", ftell(Stream));
 
@@ -1474,15 +1515,16 @@ int BLKFAM::ReadBuffer(PGLOBAL g)
 
     // Get the position of the current line
     for (i = 0, CurLine = To_Buf; i < CurNum; i++)
-      while (*CurLine++ != '\n') ;      // What about Unix ???
+      if (NextLine(g, CurLine, To_Buf + BlkLen, &CurLine) < 0)
+        return RC_FX;
 
     // Now get the position of the next line
-    for (NxtLine = CurLine; *NxtLine++ != '\n';) ;
+    if ((len = NextLine(g, CurLine, To_Buf + BlkLen, &NxtLine)) < 0)
+      return RC_FX;
 
     // Set caller line buffer
-    n = NxtLine - CurLine - Ending;
-    memcpy(Tdbp->GetLine(), CurLine, n);
-    Tdbp->GetLine()[n] = '\0';
+    memcpy(Tdbp->GetLine(), CurLine, len);
+    Tdbp->GetLine()[len] = '\0';
   } else if (feof(Stream)) {
     rc = RC_EF;
   } else {
@@ -1758,7 +1800,7 @@ bool BINFAM::AllocateBuffer(PGLOBAL g)
     To_Buf = (char*)PlugSubAlloc(g, NULL, Buflen);
   } else if (UseTemp || mode == MODE_DELETE) {
     // Have a big buffer to move lines
-    Dbflen = Buflen * DOS_BUFF_LEN;
+    Dbflen = MulInt(Buflen, DOS_BUFF_LEN);
     DelBuf = PlugSubAlloc(g, NULL, Dbflen);
   } // endif mode
 

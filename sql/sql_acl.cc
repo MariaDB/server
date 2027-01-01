@@ -2660,6 +2660,42 @@ static LEX_STRING make_and_check_db_name(MEM_ROOT *mem_root,
 }
 
 
+/**
+  Validate the name columns of a privilege table row
+
+  Names are loaded into memory as NUL-terminated strings and compared
+  byte by byte, so a name with a NUL byte would be truncated and match
+  a different object, and a name with a trailing space would not match
+  the same name that the parser accepts and that CHAR columns store.
+
+  @param table     privilege table, current row in record[0]
+  @param n_fields  number of leading name columns (host, user, db, etc)
+
+  @retval true     the row is invalid, a warning was logged
+  @retval false    the row is ok
+*/
+
+static bool acl_row_is_invalid(TABLE *table, uint n_fields)
+{
+  for (uint i= 0; i < n_fields; i++)
+  {
+    StringBuffer<MAX_FIELD_WIDTH> str;
+    Field *field= table->field[i];
+    field->val_str(&str);
+    if (memchr(str.ptr(), '\0', str.length()) ||
+        field->charset()->lengthsp(str.ptr(), str.length()) != str.length())
+    {
+      ErrConvString err(str.ptr(), str.length(), &my_charset_bin);
+      sql_print_warning("'%s' entry with %s='%s' ignored: invalid name",
+                        table->s->table_name.str, field->field_name.str,
+                        err.ptr());
+      return true;
+    }
+  }
+  return false;
+}
+
+
 /*
   Initialize structures responsible for user/db-level privilege checking
   and load information about grants from open privilege tables.
@@ -2692,6 +2728,8 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
     while (!(read_record_info.read_record()))
     {
       ACL_HOST host;
+      if (acl_row_is_invalid(host_table.table(), 2))
+        continue;
       update_hostname(&host.host, get_field(&acl_memroot, host_table.host()));
       StringBuffer<SAFE_NAME_LEN> dbstr;
       host_table.db()->val_str(&dbstr);
@@ -2748,6 +2786,8 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
   {
     ACL_USER user;
     bool is_role= FALSE;
+    if (acl_row_is_invalid(user_table.table(), 2))
+      continue;
     update_hostname(&user.host, user_table.get_host(&acl_memroot));
     char *username= safe_str(user_table.get_user(&acl_memroot));
     user.user.str= username;
@@ -2838,6 +2878,8 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
   while (!(read_record_info.read_record()))
   {
     ACL_DB db;
+    if (acl_row_is_invalid(db_table.table(), 3))
+      continue;
     db.user=safe_str(get_field(&acl_memroot, db_table.user()));
     const char *hostname= get_field(&acl_memroot, db_table.host());
     if (!hostname && find_acl_role(Lex_cstring_strlen(db.user), true))
@@ -2902,6 +2944,8 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
     while (!(read_record_info.read_record()))
     {
       ACL_PROXY_USER proxy;
+      if (acl_row_is_invalid(proxies_priv_table.table(), 4))
+        continue;
       proxy.init(proxies_priv_table, &acl_memroot);
       if (proxy.check_validity())
         continue;
@@ -2930,6 +2974,8 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
     init_alloc_root(key_memory_acl_mem, &temp_root, ACL_ALLOC_BLOCK_SIZE, 0, MYF(0));
     while (!(read_record_info.read_record()))
     {
+      if (acl_row_is_invalid(roles_mapping_table.table(), 3))
+        continue;
       /*
         acl_find_user_by_name() called later in this code block (through other
         functions) needs a 0-terminated string. So does sql_print_error().
@@ -6664,7 +6710,7 @@ struct NODE_STATE
                             this error code
 */
 static int traverse_role_graph_impl(ACL_USER_BASE *user, void *context,
-       off_t offset,
+       my_ptrdiff_t offset,
        int (*on_node) (ACL_USER_BASE *role, void *context),
        int (*on_edge) (ACL_USER_BASE *current, ACL_ROLE *neighbour, void *context))
 {
@@ -8636,6 +8682,8 @@ static bool grant_load(THD *thd,
     do
     {
       GRANT_TABLE *mem_check;
+      if (acl_row_is_invalid(t_table, 4))
+        continue;
       /* TODO(cvicentiu) convert this to use tables_priv and columns_priv. */
       if (!(mem_check= new (&grant_memroot) GRANT_TABLE(t_table, c_table)))
       {
@@ -8681,6 +8729,8 @@ static bool grant_load(THD *thd,
       {
         GRANT_NAME *mem_check;
         HASH *hash;
+        if (acl_row_is_invalid(p_table, 4))
+          continue;
         if (!(mem_check= new (&grant_memroot) GRANT_NAME(p_table, TRUE)))
         {
           /* This could only happen if we are out memory */
@@ -9592,6 +9642,29 @@ privilege_t get_table_grant(THD *thd, TABLE_LIST *table)
   privilege_t privilege(table->grant.privilege);
   mysql_rwlock_unlock(&LOCK_grant);
   return privilege;
+}
+
+
+/*
+  Do the global, database and table grants of the current security context
+  cover 'want' on db.table? Column grants do not count. Read only, leaves
+  the grant state of the TABLE_LIST alone.
+*/
+
+bool table_level_access_covers(THD *thd, privilege_t want,
+                               const char *db, const char *table)
+{
+  privilege_t have(NO_ACL);
+  GRANT_INFO grant;
+
+  /* Fills 'have' with the global and database privileges */
+  (void) check_access(thd, want, db, &have, NULL, 0, true);
+
+  mysql_rwlock_rdlock(&LOCK_grant);
+  grant.read(thd->security_ctx, db, table);
+  have|= grant.aggregate_privs();
+  mysql_rwlock_unlock(&LOCK_grant);
+  return !(want & ~have);
 }
 
 
@@ -14999,21 +15072,30 @@ static void server_mpvio_info(MYSQL_PLUGIN_VIO *vio,
 #ifdef HAVE_OPENSSL
 /*
   Whether the linked library's X509_NAME_oneline() backslash-escapes a
-  literal '/' or '+' inside an RDN value. True for OpenSSL >= 3.0.0.
-  False for OpenSSL < 3.0 and WolfSSL, which never escapes (reported
-  upstream: wolfSSL/wolfssl#11392).
+  literal '/' or '+' inside an RDN value. True for OpenSSL >= 3.0.0 and
+  WolfSSL (since 5.9.6), false for OpenSSL < 3.0.
 */
-#if !defined(HAVE_WOLFSSL) && OPENSSL_VERSION_NUMBER >= 0x30000000L
+#if defined(HAVE_WOLFSSL) || OPENSSL_VERSION_NUMBER >= 0x30000000L
 #define X509_LIB_ESCAPES_SEPARATORS 1
 #else
 #define X509_LIB_ESCAPES_SEPARATORS 0
 #endif
 
+/* Whether a backslash before c is an escape. WolfSSL also escapes '\\' */
+static inline bool x509_is_escapable(char c)
+{
+#ifdef HAVE_WOLFSSL
+  if (c == '\\')
+    return true;
+#endif
+  return c == '/' || c == '+';
+}
+
 /**
   Compare two X509_NAME_oneline() strings where only one side may carry
-  a backslash-escape before a literal '/' or '+'.
+  backslash-escapes, see x509_is_escapable().
 
-  @param escaped  name that may contain a backslash before '/' or '+'
+  @param escaped  name that may contain backslash-escapes
   @param raw      name that never does
 
   @return same sign convention as strcmp()
@@ -15022,7 +15104,7 @@ static int x509_cmp_escaped_raw(const char *escaped, const char *raw)
 {
   for (;;)
   {
-    if (*escaped == '\\' && (escaped[1] == '/' || escaped[1] == '+'))
+    if (*escaped == '\\' && x509_is_escapable(escaped[1]))
       escaped++;
     if (*escaped != *raw)
       return (unsigned char) *escaped - (unsigned char) *raw;

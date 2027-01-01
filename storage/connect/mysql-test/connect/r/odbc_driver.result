@@ -1,0 +1,65 @@
+# MDEV-42050 CONNECT engine - no privilege check on the ODBC connection string
+# only registered drivers can be used
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DRIVER=/nonexistent/d.so';
+ERROR HY000: '/nonexistent/d.so' is not a registered ODBC driver
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='driver = {/nonexistent/d.so}';
+ERROR HY000: ' {/nonexistent/d.so}' is not a registered ODBC driver
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DRIVER=d.so';
+ERROR HY000: 'd.so' is not a registered ODBC driver
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DRIVER={d.so}';
+ERROR HY000: 'd.so' is not a registered ODBC driver
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DRIVER=';
+ERROR HY000: '' is not a registered ODBC driver
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DRIVER={Test Driver';
+ERROR HY000: 'Test Driver' is not a registered ODBC driver
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DRIVER={Test Driver}}d.so}';
+ERROR HY000: 'Test Driver' is not a registered ODBC driver
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DRIVER=Test Driver;DRIVER=d.so';
+ERROR HY000: 'd.so' is not a registered ODBC driver
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DSN=x;DRIVER=d.so';
+ERROR HY000: 'd.so' is not a registered ODBC driver
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DSN=x;PWD={a;DRIVER=d.so}';
+ERROR HY000: 'd.so}' is not a registered ODBC driver
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='FILEDSN=/nonexistent/d.dsn';
+ERROR HY000: FILEDSN cannot be used in an ODBC connection string
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DSN=x;SAVEFILE=saved';
+ERROR HY000: SAVEFILE cannot be used in an ODBC connection string
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DRIVER=Test Driver;SaveFile = saved';
+ERROR HY000: SaveFile cannot be used in an ODBC connection string
+# these get to the driver manager
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DRIVER=Test Driver';
+ERROR HY000: SQLDriverConnect: ERROR
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='driver={test driver};Database=/tmp/x';
+ERROR HY000: SQLDriverConnect: ERROR
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DRIVER={Test Driver};DRIVERODBCVER=03.51';
+ERROR HY000: SQLDriverConnect: ERROR
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DSN=no_such_dsn';
+ERROR HY000: SQLDriverConnect: ERROR
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DSN=no_such_dsn;MyDriver=d.so';
+ERROR HY000: SQLDriverConnect: ERROR
+# an existing table is checked when it is used
+CREATE TABLE t1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC CONNECTION='DRIVER=/nonexistent/d.so';
+SELECT * FROM t1;
+ERROR HY000: Got error 174 ''/nonexistent/d.so' is not a registered ODBC driver' from CONNECT
+INSERT INTO t1 VALUES (1);
+ERROR HY000: Got error 174 ''/nonexistent/d.so' is not a registered ODBC driver' from CONNECT
+DROP TABLE t1;
+CREATE TABLE t1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC OPTION_LIST='Connect=DRIVER=/nonexistent/d.so';
+SELECT * FROM t1;
+ERROR HY000: Got error 174 ''/nonexistent/d.so' is not a registered ODBC driver' from CONNECT
+DROP TABLE t1;
+# a partition name can be the name of the driver
+CREATE TABLE t1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DRIVER=%s'
+  PARTITION BY LIST(a) (PARTITION `/nonexistent/d.so` VALUES IN (1));
+Warnings:
+Warning	1105	Data repartition in /nonexistent/d.so is unchecked
+SELECT * FROM t1;
+ERROR HY000: Got error 174 ''/nonexistent/d.so' is not a registered ODBC driver' from CONNECT
+DROP TABLE t1;
+CREATE TABLE t1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DRIVER=%s'
+  PARTITION BY LIST(a) (PARTITION `Test Driver` VALUES IN (1));
+Warnings:
+Warning	1105	Data repartition in Test Driver is unchecked
+SELECT * FROM t1;
+ERROR HY000: Got error 174 'SQLDriverConnect: ERROR
+DROP TABLE t1;

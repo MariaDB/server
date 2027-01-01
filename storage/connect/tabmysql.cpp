@@ -6,6 +6,7 @@
 /* AUTHOR:                                                              */
 /* -------                                                              */
 /*  Olivier BERTRAND                                      2007-2017     */
+/*  Copyright (c) 2026, MariaDB plc.                                    */
 /*                                                                      */
 /* WHAT THIS PROGRAM DOES:                                              */
 /* -----------------------                                              */
@@ -107,13 +108,13 @@ bool MYSQLDEF::GetServerInfo(PGLOBAL g, const char *server_name)
   THD      *thd= current_thd;
   MEM_ROOT *mem= thd->mem_root;
   FOREIGN_SERVER *server, server_buffer;
-  DBUG_ENTER("GetServerInfo");
+  // No DBUG_ENTER: PlugDup can throw
   DBUG_PRINT("info", ("server_name %s", server_name));
 
   if (!server_name || !strlen(server_name)) {
     DBUG_PRINT("info", ("server_name not defined!"));
     snprintf(g->Message, sizeof(g->Message), "server_name not defined!");
-    DBUG_RETURN(true);
+    return true;
     } // endif server_name
 
   // get_server_by_name() clones the server if exists and allocates
@@ -122,7 +123,7 @@ bool MYSQLDEF::GetServerInfo(PGLOBAL g, const char *server_name)
     DBUG_PRINT("info", ("get_server_by_name returned > 0 error condition!"));
     /* need to come up with error handling */
     snprintf(g->Message, sizeof(g->Message), "get_server_by_name returned > 0 error condition!");
-    DBUG_RETURN(true);
+    return true;
     } // endif server
 
   DBUG_PRINT("info", ("get_server_by_name returned server at %p",
@@ -135,7 +136,7 @@ bool MYSQLDEF::GetServerInfo(PGLOBAL g, const char *server_name)
   Password = PlugDup(g, server->password);
   Portnumber = (server->port) ? server->port : GetDefaultPort();
 
-  DBUG_RETURN(false);
+  return false;
 } // end of GetServerInfo
 
 /***********************************************************************/
@@ -678,8 +679,10 @@ bool TDBMYSQL::MakeCommand(PGLOBAL g)
   Query = new(g) STRING(g, strlen(Qrystr) + 64);
 
   if (Quoted > 0 || stricmp(Name, TableName)) {
-    char *p, *qrystr, name[68];
+    char *p, *qrystr, *name;
     bool  qtd = Quoted > 0;
+
+    name = (char*)PlugSubAlloc(g, NULL, strlen(Name) + 3);
 
 
     // Make a lower case copy of the originale query
@@ -696,7 +699,7 @@ bool TDBMYSQL::MakeCommand(PGLOBAL g)
     if ((p = strstr(qrystr, name))) {
       Query->Set(Qrystr, (uint)(p - qrystr));
 
-      if (qtd && *(p-1) == ' ') {
+      if (qtd && p > qrystr && *(p-1) == ' ') {
         Query->Append('`');
         Query->Append(TableName);
         Query->Append('`');
@@ -708,8 +711,7 @@ bool TDBMYSQL::MakeCommand(PGLOBAL g)
       if (Query->IsTruncated()) {
         snprintf(g->Message, sizeof(g->Message), "MakeCommand: Out of memory");
         return true;
-      } else
-        strlwr(strcpy(qrystr, Query->GetStr()));
+        } // endif IsTruncated
 
     } else {
       snprintf(g->Message, sizeof(g->Message), "Cannot use this %s command",
@@ -717,8 +719,10 @@ bool TDBMYSQL::MakeCommand(PGLOBAL g)
       return true;
     } // endif p
 
-  } else
-    (void)Query->Set(Qrystr);
+  } else if (Query->Set(Qrystr)) {
+    snprintf(g->Message, sizeof(g->Message), "MakeCommand: Out of memory");
+    return true;
+  } // endif's
 
   return false;
   } // end of MakeCommand
@@ -793,18 +797,17 @@ int TDBMYSQL::Cardinality(PGLOBAL g)
 
   if (Cardinal < 0 && Mode == MODE_ANY && !Srcdef && ExactInfo()) {
     // Info command, we must return the exact table row number
-    char   query[96];
+    char  *query;
+    size_t len;
     MYSQLC myc;
 
     if (myc.Open(g, Host, Schema, User, Pwd, Port, csname))
       return -1;
 
-    strcpy(query, "SELECT COUNT(*) FROM ");
-
-    if (Quoted > 0)
-      strcat(strcat(strcat(query, "`"), TableName), "`");
-    else
-      strcat(query, TableName);
+    len = strlen(TableName) + 32;
+    query = (char*)PlugSubAlloc(g, NULL, len);
+    snprintf(query, len, (Quoted > 0) ? "SELECT COUNT(*) FROM `%s`"
+                                      : "SELECT COUNT(*) FROM %s", TableName);
 
     Cardinal = myc.GetTableSize(g, query);
     myc.Close();
@@ -899,6 +902,8 @@ bool TDBMYSQL::OpenDB(PGLOBAL g)
 
     } // endif Connected
 
+  // The table is not closed when opening it fails by exception
+  try {
   /*********************************************************************/
   /*  Take care of DATE columns.                                       */
   /*********************************************************************/
@@ -962,6 +967,11 @@ bool TDBMYSQL::OpenDB(PGLOBAL g)
     Myc.Close();
     return true;
     } // endif rc
+
+  } catch (...) {
+    Myc.Close();
+    throw;
+  } // end catch
 
   Use = USE_OPEN;
   return false;
@@ -1101,6 +1111,7 @@ bool TDBMYSQL::ReadKey(PGLOBAL g, OPVAL op, const key_range *kr)
 				To_CondFil->Idx = hc->active_index;
 				To_CondFil->Body= (char*)PlugSubAlloc(g, NULL, 0);
 				*To_CondFil->Body= 0;
+				To_CondFil->Blen= PlugSubAllocLeft(g, NULL);
 
 				if ((To_CondFil = hc->CheckCond(g, To_CondFil, Cond)))
 					PlugSubAlloc(g, NULL, strlen(To_CondFil->Body) + 1);
@@ -1302,7 +1313,7 @@ MYSQLCOL::MYSQLCOL(MYSQLCOL *col1, PTDB tdbp) : COLBLK(col1, tdbp)
 bool MYSQLCOL::FindRank(PGLOBAL g)
 {
   int    n;
-  MYSQLC myc = ((PTDBMY)To_Tdb)->Myc;
+  MYSQLC &myc = ((PTDBMY)To_Tdb)->Myc;
 
   for (n = 0; n < myc.m_Fields; n++)
     if (!stricmp(Name, myc.m_Res->fields[n].name)) {
@@ -1408,6 +1419,13 @@ void MYSQLCOL::ReadColumn(PGLOBAL g)
 		} else
       tdbp->Fetched = true;
   }
+
+  if (Rank < 0 || Rank >= tdbp->Myc.m_Fields) {
+    snprintf(g->Message, sizeof(g->Message),
+             "Column %s not in result set", Name);
+    throw 11;
+  } // endif Rank
+
   if ((buf = ((PTDBMY)To_Tdb)->Myc.GetCharField(Rank))) {
     if (trace(2))
       htrc("MySQL ReadColumn: name=%s buf=%s\n", Name, buf);

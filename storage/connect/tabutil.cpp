@@ -83,9 +83,15 @@ void Restore_tshp(PCATLG cat, TABLE_SHARE *s)
 TABLE_SHARE *GetTableShare(PGLOBAL g, THD *thd, const char *db, 
                                       const char *name, bool& mysql)
 {
-  char         key[256];
+  char         key[NAME_LEN * 2 + 3];
   uint         k;
   TABLE_SHARE *s;
+
+  // No table can exist with such a name, and it would not fit in the key
+  if (strlen(db) > NAME_LEN || strlen(name) > NAME_LEN) {
+    snprintf(g->Message, sizeof(g->Message), "Database or table name too long");
+    return NULL;
+    } // endif too long
 
 	k = snprintf(key, sizeof(key), "%s", db) + 1;
 	k += snprintf(key + k, sizeof(key) - k, "%s", name);
@@ -436,6 +442,8 @@ PTDB TDBPRX::GetSubTable(PGLOBAL g, PTABLE tabp, bool b)
     hc->get_table()->s->option_struct->srcdef = tabp->GetSrc();
   } // endif srcdef
 
+  // The share and the caller's columns must be restored on any exit
+  try {
   if (mysql) {
     // Access sub-table via MySQL API
     if (!(tdbp= cat->GetTable(g, tabp, Mode, "MYPRX"))) {
@@ -465,6 +473,18 @@ PTDB TDBPRX::GetSubTable(PGLOBAL g, PTABLE tabp, bool b)
     tabp->Next = To_Table;          // For loop checking
     tdbp = cat->GetTable(g, tabp, Mode);
   } // endif mysql
+  } catch (...) {
+    hc->tshp = NULL;
+
+    if (s)
+      free_table_share(s);
+    else if (b) {
+      hc->get_table()->field = fp;
+      hc->get_table()->s->option_struct->srcdef = sp;
+    } // endif s
+
+    throw;
+  } // end catch
 
   if (s) {
     if (s->is_view && !b)

@@ -2720,6 +2720,8 @@ public:
     return MY_TEST(is_expensive_cache);
   }
   String *check_well_formed_result(String *str, bool send_error= 0);
+  size_t well_formed_char_length(const String *s, size_t *byte_length,
+                                 bool warn) const;
   bool eq_by_collation(Item *item, bool binary_cmp, CHARSET_INFO *cs); 
   bool too_big_for_varchar() const
   { return max_char_length() > CONVERT_IF_BIGGER_TO_BLOB; }

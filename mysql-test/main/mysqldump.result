@@ -7177,6 +7177,54 @@ drop table t1;
 # MDEV-16733 mysqldump --tab and --xml options are conflicting
 #
 mariadb-dump: --xml can't be used with --tab or --dir.
+#
+# MDEV-42459 mariadb-dump --events fails on a database whose name
+# contains a quote
+#
+create database `a'b`;
+use `a'b`;
+create event e1 on schedule every 1 year starts '2030-01-01' do select 1;
+Warnings:
+Warning	1105	Event scheduler is switched off, use SET GLOBAL event_scheduler=ON to enable it.
+alter database `a'b` character set utf8mb4 collate utf8mb4_bin;
+/*M!999999\- enable the sandbox mode */ 
+
+CREATE DATABASE /*!32312 IF NOT EXISTS*/ `a'b` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin */;
+
+USE `a'b`;
+/*!50106 SET @save_time_zone= @@TIME_ZONE */ ;
+ALTER DATABASE `a'b` CHARACTER SET latin1 COLLATE latin1_swedish_ci ;
+/*!50003 SET @saved_cs_client      = @@character_set_client */ ;
+/*!50003 SET @saved_cs_results     = @@character_set_results */ ;
+/*!50003 SET @saved_col_connection = @@collation_connection */ ;
+/*!50003 SET character_set_client  = utf8mb3 */ ;
+/*!50003 SET character_set_results = utf8mb3 */ ;
+/*!50003 SET collation_connection  = utf8mb3_uca1400_ai_ci */ ;
+/*!50003 SET @saved_sql_mode       = @@sql_mode */ ;
+/*!50003 SET sql_mode              = '' */ ;
+/*!50003 SET @saved_time_zone      = @@time_zone */ ;
+/*!50003 SET time_zone             = 'SYSTEM' */ ;
+DELIMITER ;;
+/*!50106 CREATE*/ /*!50117 DEFINER=`root`@`localhost`*/ /*!50106 EVENT `e1` ON SCHEDULE EVERY 1 YEAR STARTS '2030-01-01 00:00:00' ON COMPLETION NOT PRESERVE ENABLE DO select 1 
+*/ ;;
+DELIMITER ;
+/*!50003 SET time_zone             = @saved_time_zone */ ;
+/*!50003 SET sql_mode              = @saved_sql_mode */ ;
+/*!50003 SET character_set_client  = @saved_cs_client */ ;
+/*!50003 SET character_set_results = @saved_cs_results */ ;
+/*!50003 SET collation_connection  = @saved_col_connection */ ;
+ALTER DATABASE `a'b` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin ;
+/*!50106 SET TIME_ZONE= @save_time_zone */ ;
+use test;
+drop database `a'b`;
+#
+# mariadb-dump --default-character-set=auto wrote SET NAMES auto
+#
+create database db1;
+use db1;
+create table t1 (a int);
+use test;
+drop database db1;
 # End of 10.11 tests
 select @@max_connections into @save_max_connections;
 set global max_connections=10;

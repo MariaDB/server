@@ -48,3 +48,5 @@ SET debug_sync='RESET';
 SELECT @@debug_sync;
 @@debug_sync
 ON - current signals: ''
+disconnect node_2;
+disconnect node_1;

@@ -1,11 +1,11 @@
 #
 # MDEV-41008 Parsing of forward slash '/' and plus '+' behaving
-# differently between OpenSSL 3 vs OpenSSL 1 vs WolfSSL
+# differently between OpenSSL 3 and WolfSSL vs OpenSSL 1
 #
 # Real certificate whose subject has a single RDN, value "a/b+c" (literal
 # '/' and '+' inside the value, not separators). A library that escapes
-# (OpenSSL >= 3.0) renders this as /CN=a\/b\+c. One that doesn't (WolfSSL,
-# OpenSSL < 3.0) renders it raw: /CN=a/b+c.
+# (OpenSSL >= 3.0, WolfSSL) renders this as /CN=a\/b\+c. One that doesn't
+# (OpenSSL < 3.0) renders it raw: /CN=a/b+c.
 #
 
 --source include/have_ssl_communication.inc

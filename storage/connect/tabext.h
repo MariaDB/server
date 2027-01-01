@@ -149,6 +149,7 @@ protected:
  //char   *Where;              // Points to local where clause
 	char   *Quote;              // The identifier quoting character
 	char   *MulConn;            // Used for multiple ODBC tables
+	int     MulOfs;             // Where the file name goes in MulConn
 	char   *DBQ;                // The address part of Connect string
 	char   *Qrystr;             // The original query
 	char    Sep;                // The decimal separator

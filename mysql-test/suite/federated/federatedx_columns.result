@@ -1,0 +1,77 @@
+connect  master,127.0.0.1,root,,test,$MASTER_MYPORT,;
+connect  slave,127.0.0.1,root,,test,$SLAVE_MYPORT,;
+connection master;
+CREATE DATABASE federated;
+connection slave;
+CREATE DATABASE federated;
+#
+# MDEV-44590 ASAN heap-buffer-overflow in remote engines when a result set of a remote query has fewer columns than the local table
+#
+connection slave;
+set @old_dbug=@@global.debug_dbug;
+create table federated.t1 (a int, b varchar(100), c varchar(100));
+insert federated.t1 values (1,'foo','bar');
+connection master;
+create table federated.t1 (a int, b varchar(100), c varchar(100)) engine=federated
+connection='mysql://root@127.0.0.1:SLAVE_PORT/federated/t1';
+set global federated_pushdown=1;
+explain select * from federated.t1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PUSHED SELECT	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+select * from federated.t1;
+a	b	c
+1	foo	bar
+connection slave;
+lock tables federated.t1 write;
+connection master;
+select * from federated.t1;
+connection slave;
+set global debug_dbug='+d,send_one_column';
+unlock tables;
+connection master;
+ERROR HY000: Got error 10000 "Unknown error 10000" from storage engine FEDERATED
+connection slave;
+set global debug_dbug=@old_dbug;
+connection master;
+explain select * from (select * from federated.t1 limit 5) dt, seq_1_to_2;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PRIMARY	<derived2>	ALL	NULL	NULL	NULL	NULL	2	
+1	PRIMARY	seq_1_to_2	index	NULL	PRIMARY	8	NULL	2	Using index; Using join buffer (flat, BNL join)
+2	PUSHED DERIVED	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+select * from (select * from federated.t1 limit 5) dt, seq_1_to_2;
+a	b	c	seq
+1	foo	bar	1
+1	foo	bar	2
+connection slave;
+lock tables federated.t1 write;
+connection master;
+select * from (select * from federated.t1 limit 5) dt, seq_1_to_2;
+connection slave;
+set global debug_dbug='+d,send_one_column';
+unlock tables;
+connection master;
+ERROR HY000: Got error 10000 "Unknown error 10000" from storage engine FEDERATED
+connection slave;
+set global debug_dbug=@old_dbug;
+connection master;
+# assisted discovery
+connection slave;
+set global debug_dbug='+d,send_one_column';
+connection master;
+create table federated.t2 engine=federated
+connection='mysql://root@127.0.0.1:SLAVE_PORT/federated/t1';
+ERROR HY000: Unable to connect to foreign data source: 
+connection slave;
+set global debug_dbug=@old_dbug;
+connection master;
+select * from federated.t1;
+a	b	c
+1	foo	bar
+set global federated_pushdown=default;
+connection master;
+DROP TABLE IF EXISTS federated.t1;
+DROP DATABASE IF EXISTS federated;
+connection slave;
+DROP TABLE IF EXISTS federated.t1;
+DROP DATABASE IF EXISTS federated;
+# End of 10.11 tests

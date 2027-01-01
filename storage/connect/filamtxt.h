@@ -79,6 +79,8 @@ class DllExport TXTFAM : public BLOCK {
           int   DeleteSortedRows(PGLOBAL g);
 
  protected:
+          int   NextLine(PGLOBAL g, char *p, char *end, char **next);
+
   // Members
   PTDBDOS Tdbp;              // To table class
   PCSZ    To_File;           // Points to table file name

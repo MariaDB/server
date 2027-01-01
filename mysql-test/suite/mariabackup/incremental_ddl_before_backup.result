@@ -30,3 +30,29 @@ select count(*) from t7;
 count(*)
 7168
 drop table t1, t2, t7, t3;
+#
+#  MDEV-44217 mariadb-backup: a table rebuilt while a backup
+#	runs is lost in the next incremental backup
+#
+CREATE TABLE t1 (a INT PRIMARY KEY, b VARCHAR(200)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES(1, REPEAT('x',200));
+FLUSH TABLE t1;
+connect  con2,localhost,root;
+SET DEBUG_SYNC= 'copy_data_between_tables_before_reset_backup_lock SIGNAL copied WAIT_FOR go';
+ALTER TABLE t1 FORCE, ALGORITHM=COPY;
+connection default;
+SET DEBUG_SYNC= 'now WAIT_FOR copied';
+SET GLOBAL innodb_log_checkpoint_now= 1;
+SET DEBUG_SYNC= 'now SIGNAL go';
+connection con2;
+disconnect con2;
+connection default;
+# shutdown server
+# remove datadir
+# xtrabackup move back
+# restart
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+1
+DROP TABLE t1;
+SET DEBUG_SYNC='RESET';

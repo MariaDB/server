@@ -2,6 +2,7 @@
 /*  Name: JAVAConn.CPP  Version 1.1                                    */
 /*                                                                     */
 /*  (C) Copyright to the author Olivier BERTRAND          2017 - 2021  */
+/*  (C) Copyright MariaDB plc                             2026         */
 /*                                                                     */
 /*  This file contains the JAVA connection classes functions.          */
 /***********************************************************************/
@@ -463,7 +464,9 @@ bool JAVAConn::Open(PGLOBAL g)
 		/*******************************************************************/
 		/*  Create a new jvm																							 */
 		/*******************************************************************/
-		PSTRG    jpop = new(g)STRING(g, 512, "-Djava.class.path=.");
+		// Users can write into the current directory, it is the data directory.
+		// An empty element of the class path means it too
+		PSTRG    jpop = new(g)STRING(g, 512, "-Djava.class.path=");
 		char    *cp = NULL;
 		char     sep;
 
@@ -477,22 +480,21 @@ bool JAVAConn::Open(PGLOBAL g)
 #define N 1
 #endif
 
-		// Add wrappers jar files 
-		AddJars(jpop, sep);
-
 		//================== prepare loading of Java VM ============================
 		JavaVMInitArgs vm_args;                        // Initialization arguments
 		JavaVMOption* options = new JavaVMOption[N];   // JVM invocation options
 
 		// where to find java .class
 		if (ClassPath && *ClassPath) {
-			jpop->Append(sep);
 			jpop->Append(ClassPath);
+			jpop->Append(sep);
 		}	// endif ClassPath
 
-		jpop->Append(sep);
 		jpop->Append(GetMessageDir());
 		jpop->Append("JdbcInterface.jar");
+
+		// Add wrappers jar files
+		AddJars(jpop, sep);
 
 #if defined(MONGO_SUPPORT)
 		jpop->Append(sep);
@@ -503,7 +505,7 @@ bool JAVAConn::Open(PGLOBAL g)
 		jpop->Append("Mongo2.jar");
 #endif   // MONGO_SUPPORT
 
-		if ((cp = getenv("CLASSPATH"))) {
+		if ((cp = getenv("CLASSPATH")) && *cp) {
 			jpop->Append(sep);
 			jpop->Append(cp);
 		} // endif cp
@@ -598,7 +600,7 @@ bool JAVAConn::Open(PGLOBAL g)
 			rc = env->CallStaticIntMethod(jdi, alp, path);
 
 			if ((msg = Check(rc))) {
-				snprintf(g->Message, sizeof(g->Message), msg);
+				snprintf(g->Message, sizeof(g->Message), "%s", msg);
 				env->DeleteLocalRef(path);
 				return RC_FX;
 			} else switch (rc) {

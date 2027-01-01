@@ -504,7 +504,8 @@ int LIBXMLDOC::DumpDoc(PGLOBAL g, char *ofn)
   // This function does not crash (
   if (xmlSaveFormatFileEnc((const char *)ofn, Docp, Encoding, 0) < 0) {
     const xmlError *err = xmlGetLastError();
-    strcpy(g->Message, (err) ? err->message : "Error saving XML doc");
+    snprintf(g->Message, sizeof(g->Message), "%s",
+             (err) ? err->message : "Error saving XML doc");
     xmlResetLastError();
     rc = -1;
     } // endif Save
@@ -648,8 +649,10 @@ xmlNodeSetPtr LIBXMLDOC::GetNodeList(PGLOBAL g, xmlNodePtr np, char *xp)
     } else
       xmlXPathFreeObject(Xop);            // Caused node not found
 
+    Xop = NULL;                           // Also if we return below
+
     if ((xerr = xmlGetLastError())) {
-      strcpy(g->Message, xerr->message);
+      snprintf(g->Message, sizeof(g->Message), "%s", xerr->message);
       xmlResetLastError();
       return NULL;
       } // endif xerr
@@ -829,7 +832,7 @@ RCODE XML2NODE::GetContent(PGLOBAL g, char *buf, int len)
 
     // Copy content eliminating extra characters
     for (; *p1; p1++)
-      if ((p2 - buf) < len) {
+      if ((p2 - buf) < len - 1) {       // len counts the terminating null
         if (strchr(" \t\r\n", *p1)) {
           if (b) {
             // This to have one blank between sub-nodes
@@ -842,7 +845,7 @@ RCODE XML2NODE::GetContent(PGLOBAL g, char *buf, int len)
           b = true;
         } // endif p1
 
-      } else {
+      } else if (!strchr(" \t\r\n", *p1)) {   // Only blanks can be lost
         snprintf(g->Message, sizeof(g->Message), "Truncated %-.256s content", Nodep->name);
         rc = RC_INFO;
       } // endif len

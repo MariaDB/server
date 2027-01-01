@@ -1404,6 +1404,8 @@ code_name(int code)
   case Q_XID: return "XID";
   case Q_GTID_FLAGS3: return "Q_GTID_FLAGS3";
   case Q_CHARACTER_SET_COLLATIONS: return "Q_CHARACTER_SET_COLLATIONS";
+  case Q_WSREP_INVOKER: return "Q_WSREP_INVOKER";
+  case Q_WSREP_ALTER_ALGORITHM: return "Q_WSREP_ALTER_ALGORITHM";
   }
   snprintf(buf, sizeof(buf), "CODE#%d", code);
   return buf;
@@ -1501,7 +1503,9 @@ Query_log_event::Query_log_event(const uchar *buf, size_t event_len,
     be even bigger, but this will suffice to catch most corruption
     errors that can lead to a crash.
   */
-  if (unlikely(status_vars_len > MY_MIN(data_len, MAX_SIZE_LOG_EVENT_STATUS)))
+  if (unlikely(status_vars_len >
+               MY_MIN(data_len, MAX_SIZE_LOG_EVENT_STATUS +
+                                MAX_SIZE_LOG_EVENT_STATUS_WSREP)))
   {
     DBUG_PRINT("info", ("status_vars_len (%u) > data_len (%zu); query= 0",
                         status_vars_len, data_len));
@@ -1661,6 +1665,24 @@ Query_log_event::Query_log_event(const uchar *buf, size_t event_len,
       }
       break;
     }
+    case Q_WSREP_INVOKER:
+    {
+      LEX_CSTRING *fields[]= { &wsrep_user, &wsrep_host, &wsrep_role };
+      for (LEX_CSTRING *f : fields)
+      {
+        CHECK_SPACE(pos, end, 1);
+        f->length= *pos++;
+        CHECK_SPACE(pos, end, f->length);
+        f->str= (char *) pos;
+        pos+= f->length;
+      }
+      wsrep_invoker= true;
+      break;
+    }
+    case Q_WSREP_ALTER_ALGORITHM:
+      CHECK_SPACE(pos, end, 1);
+      pos++;                          // alter_algorithm has no effect
+      break;
     case Q_DUMMY:
     {
       /*

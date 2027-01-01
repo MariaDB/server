@@ -27,7 +27,7 @@
 #if defined(connect_EXPORTS)
 #define PUSH_WARNING(M) push_warning(current_thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR, M)
 #else
-#define PUSH_WARNING(M) htrc(M)
+#define PUSH_WARNING(M) htrc("%s\n", M)
 #endif
 #define M 6
 
@@ -1125,11 +1125,8 @@ PSZ BJNX::Locate(PGLOBAL g, PBVAL jsp, PBVAL jvp, int k)
 			if (!g->Message[0])
 				snprintf(g->Message, sizeof(g->Message), "Invalid json tree");
 
-		} else if (Found) {
-			Jp->WriteChr('\0');
-			PlugSubAlloc(g, NULL, Jp->N);
-			str = Jp->Strp;
-		} // endif's
+		} else if (Found)
+			str = Jp->Finalize();
 
 	} catch (int n) {
 		xtrc(1, "Exception %d: %s\n", n, g->Message);
@@ -1221,7 +1218,7 @@ PSZ BJNX::LocateAll(PGLOBAL g, PBVAL jsp, PBVAL bvp, int mx)
 	} // endif jsp
 
 	try {
-		jnp = (PJPN)PlugSubAlloc(g, NULL, sizeof(JPN) * mx);
+		jnp = (PJPN)PlugSubAlloc(g, NULL, MulSize(mx, sizeof(JPN)));
 		memset(jnp, 0, sizeof(JPN) * mx);
 		g->Message[0] = 0;
 
@@ -1251,9 +1248,7 @@ PSZ BJNX::LocateAll(PGLOBAL g, PBVAL jsp, PBVAL bvp, int mx)
 				Jp->N--;
 
 			Jp->WriteChr(']');
-			Jp->WriteChr('\0');
-			PlugSubAlloc(g, NULL, Jp->N);
-			str = Jp->Strp;
+			str = Jp->Finalize();
 		} else if (!g->Message[0])
 			snprintf(g->Message, sizeof(g->Message), "Invalid json tree");
 
@@ -1929,7 +1924,7 @@ int IsArgJson(UDF_ARGS *args, uint i)
 		n = 2;					   //	arg is a json file name
 #if 0
 	} else if (args->lengths[i]) {
-		PGLOBAL g = PlugInit(NULL, (size_t)args->lengths[i] * M + 1024);
+		PGLOBAL g = PlugInit(NULL, AddSize(MulSize(args->lengths[i], M), 1024));
 		char   *sap = MakePSZ(g, args, i);
 
 		if (ParseJson(g, sap, strlen(sap)))
@@ -1996,10 +1991,10 @@ char* bsonvalue(UDF_INIT* initid, UDF_ARGS* args, char* result,
 			PBVAL bvp = bnx.MakeValue(args, 0, true);
 
 			if (!(str = bnx.Serialize(g, bvp, NULL, 0)))
-				str = strcpy(result, g->Message);
+				str = g->Message;
 
 		} else
-			str = strcpy(result, g->Message);
+			str = g->Message;
 
 		// Keep result of constant function
 		g->Xchk = (initid->const_item) ? str : NULL;
@@ -2044,10 +2039,10 @@ char* bson_make_array(UDF_INIT* initid, UDF_ARGS* args, char* result,
 			} // endfor i
 
 			if (!(str = bnx.Serialize(g, arp, NULL, 0)))
-				str = strcpy(result, g->Message);
+				str = g->Message;
 
 		} else
-			str = strcpy(result, g->Message);
+			str = g->Message;
 
 		// Keep result of constant function
 		g->Xchk = (initid->const_item) ? str : NULL;
@@ -2365,7 +2360,7 @@ char *bson_make_object(UDF_INIT *initid, UDF_ARGS *args, char *result,
 		} // endif CheckMemory
 
 		if (!str)
-			str = strcpy(result, g->Message);
+			str = g->Message;
 
 		// Keep result of constant function
 		g->Xchk = (initid->const_item) ? str : NULL;
@@ -2415,7 +2410,7 @@ char *bson_object_nonull(UDF_INIT *initid, UDF_ARGS *args, char *result,
 		} // endif CheckMemory
 
 		if (!str)
-			str = strcpy(result, g->Message);
+			str = g->Message;
 
 		// Keep result of constant function
 		g->Xchk = (initid->const_item) ? str : NULL;
@@ -2468,7 +2463,7 @@ char *bson_object_key(UDF_INIT *initid, UDF_ARGS *args, char *result,
 		} // endif CheckMemory
 
 		if (!str)
-			str = strcpy(result, g->Message);
+			str = g->Message;
 
 		// Keep result of constant function
 		g->Xchk = (initid->const_item) ? str : NULL;
@@ -2909,8 +2904,8 @@ my_bool bson_array_grp_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 	} else
 		CalcLen(args, false, reslen, memlen);
 
-	reslen *= n;
-	memlen += ((memlen - MEMFIX) * (n - 1));
+	reslen = (ulong)MY_MIN(MulSize(reslen, n), (size_t)ULONG_MAX);
+	memlen = (ulong)MY_MIN(AddSize(memlen, MulSize(memlen - MEMFIX, n - 1)), (size_t)ULONG_MAX);
 
 	if (JsonInit(initid, args, message, false, reslen, memlen))
 		return true;
@@ -2955,7 +2950,7 @@ char *bson_array_grp(UDF_INIT *initid, UDF_ARGS *, char *result,
 		PUSH_WARNING("Result truncated to json_grp_size values");
 
 	if (!arp || !(str = bxp->Serialize(g, arp, NULL, 0)))
-		str = strcpy(result, g->Message);
+		str = g->Message;
 
 	*res_length = strlen(str);
 	return str;
@@ -2982,8 +2977,8 @@ my_bool bson_object_grp_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 	} else
 		CalcLen(args, true, reslen, memlen);
 
-	reslen *= n;
-	memlen += ((memlen - MEMFIX) * (n - 1));
+	reslen = (ulong)MY_MIN(MulSize(reslen, n), (size_t)ULONG_MAX);
+	memlen = (ulong)MY_MIN(AddSize(memlen, MulSize(memlen - MEMFIX, n - 1)), (size_t)ULONG_MAX);
 
 	if (JsonInit(initid, args, message, false, reslen, memlen))
 		return true;
@@ -3028,7 +3023,7 @@ char *bson_object_grp(UDF_INIT *initid, UDF_ARGS *, char *result,
 		PUSH_WARNING("Result truncated to json_grp_size values");
 
 	if (!bop || !(str = bxp->Serialize(g, bop, NULL, 0)))
-		str = strcpy(result, g->Message);
+		str = g->Message;
 
 	*res_length = strlen(str);
 	return str;
@@ -3158,6 +3153,9 @@ my_bool bsonlocate_init(UDF_INIT* initid, UDF_ARGS* args, char* message) {
 	} // endifs args
 
 	CalcLen(args, false, reslen, memlen);
+
+	// The longest path to length ratio is for [0], 3 characters for 2 brackets
+	reslen = (ulong)MY_MIN(AddSize(reslen, reslen / 2 + 1), (size_t)ULONG_MAX);
 
 	// TODO: calculate this
 	if (IsArgJson(args, 0) == 3)
@@ -3398,7 +3396,7 @@ my_bool bson_contains_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 		return true;
 	} else if (args->arg_count > 3) {
 		if (args->arg_type[3] == INT_RESULT && args->args[3])
-			more += (unsigned long)*(long long*)args->args[3];
+			more = (ulong)MY_MIN(AddSize(more, MY_MAX(*(longlong*)args->args[3], 0)), (size_t)ULONG_MAX);
 		else
 			strcpy(message, "Fourth argument is not an integer (memory)");
 
@@ -3408,7 +3406,7 @@ my_bool bson_contains_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 	//memlen += more;
 
 	// TODO: calculate this
-	more += (IsArgJson(args, 0) != 3 ? 1000 : 0);
+	more = (ulong)MY_MIN(AddSize(more, IsArgJson(args, 0) != 3 ? 1000 : 0), (size_t)ULONG_MAX);
 
 	return JsonInit(initid, args, message, false, reslen, memlen, more);
 } // end of bson contains_init
@@ -3448,7 +3446,7 @@ my_bool bsoncontains_path_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 		return true;
 	} else if (args->arg_count > 2) {
 		if (args->arg_type[2] == INT_RESULT && args->args[2])
-			more += (unsigned long)*(long long*)args->args[2];
+			more = (ulong)MY_MIN(AddSize(more, MY_MAX(*(longlong*)args->args[2], 0)), (size_t)ULONG_MAX);
 		else
 			strcpy(message, "Third argument is not an integer (memory)");
 
@@ -3458,7 +3456,7 @@ my_bool bsoncontains_path_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 	//memlen += more;
 
 	// TODO: calculate this
-	more += (IsArgJson(args, 0) != 3 ? 1000 : 0);
+	more = (ulong)MY_MIN(AddSize(more, IsArgJson(args, 0) != 3 ? 1000 : 0), (size_t)ULONG_MAX);
 
 	return JsonInit(initid, args, message, true, reslen, memlen, more);
 } // end of bsoncontains_path_init
@@ -3672,9 +3670,9 @@ my_bool bson_get_item_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 		CalcLen(args, false, reslen, memlen);
 
 	if (n == 2 && args->args[0]) {
-		more = GetFileLength(args->args[0]) * 3;
+		more = (ulong)MY_MIN(MulSize(GetFileLength(args->args[0]), 3), (size_t)ULONG_MAX);
 	} else if (n != 3) {
-		more = args->lengths[0] * 3;
+		more = (ulong)MY_MIN(MulSize(args->lengths[0], 3), (size_t)ULONG_MAX);
 	} else
 		more = 0;
 
@@ -3766,7 +3764,7 @@ my_bool bsonget_string_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 		return true;
 	} else if (args->arg_count > 2) {
 		if (args->arg_type[2] == INT_RESULT && args->args[2])
-			more += (unsigned long)*(long long*)args->args[2];
+			more = (ulong)MY_MIN(AddSize(more, MY_MAX(*(longlong*)args->args[2], 0)), (size_t)ULONG_MAX);
 		else
 			strcpy(message, "Third argument is not an integer (memory)");
 
@@ -3776,9 +3774,9 @@ my_bool bsonget_string_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 	//memlen += more;
 
 	if (n == 2 && args->args[0]) {
-		more += GetFileLength(args->args[0]) * 3;
+		more = (ulong)MY_MIN(AddSize(more, MulSize(GetFileLength(args->args[0]), 3)), (size_t)ULONG_MAX);
 	} else if (n != 3)
-		more += args->lengths[0] * 3;
+		more = (ulong)MY_MIN(AddSize(more, MulSize(args->lengths[0], 3)), (size_t)ULONG_MAX);
 
 	return JsonInit(initid, args, message, true, reslen, memlen, more);
 } // end of bsonget_string_init
@@ -4341,9 +4339,9 @@ my_bool bson_set_item_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 		CalcLen(args, false, reslen, memlen);
 
 	if (n == 2 && args->args[0]) {
-		more += GetFileLength(args->args[0]) * 3;
+		more = (ulong)MY_MIN(AddSize(more, MulSize(GetFileLength(args->args[0]), 3)), (size_t)ULONG_MAX);
 	} else if (n != 3)
-		more += args->lengths[0] * 3;
+		more = (ulong)MY_MIN(AddSize(more, MulSize(args->lengths[0], 3)), (size_t)ULONG_MAX);
 
 	if (!JsonInit(initid, args, message, true, reslen, memlen, more)) {
 		PGLOBAL g = (PGLOBAL)initid->ptr;
@@ -4437,7 +4435,7 @@ my_bool bson_file_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 
 			// Take care of eventual memory argument
 		if (args->arg_type[i] == INT_RESULT && args->args[i])
-			more += (ulong)*(longlong*)args->args[i];
+			more = (ulong)MY_MIN(AddSize(more, MY_MAX(*(longlong*)args->args[i], 0)), (size_t)ULONG_MAX);
 
 	} // endfor i
 
@@ -4449,15 +4447,15 @@ my_bool bson_file_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 	else
 		fl = 100;		 // What can be done here?
 
-	reslen += fl;
+	reslen = (ulong)MY_MIN(AddSize(reslen, fl), (size_t)ULONG_MAX);
 
 	if (initid->const_item)
-		more += fl;
+		more = (ulong)MY_MIN(AddSize(more, fl), (size_t)ULONG_MAX);
 
 	if (args->arg_count > 1) 
-		more += fl * M;
+		more = (ulong)MY_MIN(AddSize(more, MulSize(fl, M)), (size_t)ULONG_MAX);
 
-	memlen += more;
+	memlen = (ulong)MY_MIN(AddSize(memlen, more), (size_t)ULONG_MAX);
 	return JsonInit(initid, args, message, true, reslen, memlen);
 } // end of bson_file_init
 
@@ -4560,7 +4558,7 @@ my_bool bfile_make_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 	}	// endif
 
 	CalcLen(args, false, reslen, memlen);
-	memlen = memlen + 5000;	 // To take care of not pretty files 
+	memlen = (ulong)MY_MIN(AddSize(memlen, 5000), (size_t)ULONG_MAX);	 // To take care of not pretty files
 	return JsonInit(initid, args, message, true, reslen, memlen);
 } // end of bfile_make_init
 
@@ -4732,7 +4730,6 @@ char *bfile_convert(UDF_INIT* initid, UDF_ARGS* args, char* result,
 		*error = 1;
 		*res_length = 0;
 	} else {
-		strcpy(result, str);
 		*res_length = strlen(str);
 	}	// endif str
 
@@ -4762,8 +4759,8 @@ my_bool bfile_bjson_init(UDF_INIT* initid, UDF_ARGS* args, char* message) {
 		} // endif args
 
 	CalcLen(args, false, reslen, memlen);
-	memlen = memlen * M;
-	memlen += (args->arg_count == 3 && args->args[2]) ? (ulong)*(longlong*)args->args[2] : 1024;
+	memlen = (ulong)MY_MIN(AddSize(MulSize(memlen, M),
+		(args->arg_count == 3 && args->args[2]) ? MY_MAX(*(longlong*)args->args[2], 0) : 1024), (size_t)ULONG_MAX);
 	if (JsonInit(initid, args, message, true, reslen, memlen))
 		return true;
 
@@ -4809,22 +4806,24 @@ char *bfile_bjson(UDF_INIT *initid, UDF_ARGS *args, char *result,
 		FILE *fin;
 
 		if (!(fin = global_fopen(g, msgid, fn, "rt")))
-			str = strcpy(result, g->Message);
+			str = g->Message;
 		else if (!(fout = global_fopen(g, msgid, ofn, "wb")))
-			str = strcpy(result, g->Message);
+			str = g->Message;
 		else if ((buf = (char*)malloc(lrecl))) {
+			JsonMemSave(g);               // Keep the file names
+
 			try {
 				do {
 					loop = false;
-					PlugSubSet(g->Sarea, g->Sarea_Size);
+					JsonSubSet(g);
 
 					if (!fgets(buf, lrecl, fin)) {
 						if (!feof(fin)) {
 							snprintf(g->Message, sizeof(g->Message), "Error %d reading %zu bytes from %s",
 								errno, lrecl, fn);
-							str = strcpy(result, g->Message);
+							str = g->Message;
 						}	else
-							str = strcpy(result, ofn);
+							str = ofn;
 
 					} else if ((len = strlen(buf))) {
 						if ((jsp = doc.ParseJson(g, buf, len))) {
@@ -4834,16 +4833,16 @@ char *bfile_bjson(UDF_INIT *initid, UDF_ARGS *args, char *result,
 							if (fwrite(&binszp, sizeof(binszp), 1, fout) != 1) {
 								snprintf(g->Message, sizeof(g->Message), "Error %d writing %zu bytes to %s",
 									errno, sizeof(binszp), ofn);
-								str = strcpy(result, g->Message);
+								str = g->Message;
 							} else if (fwrite(jsp, binszp, 1, fout) != 1) {
 								snprintf(g->Message, sizeof(g->Message), "Error %d writing %zu bytes to %s",
 									errno, binszp, ofn);
-								str = strcpy(result, g->Message);
+								str = g->Message;
 							} else
 								loop = true;
 
 						} else {
-							str = strcpy(result, g->Message);
+							str = g->Message;
 						}	// endif jsp
 
 					} else
@@ -4852,9 +4851,9 @@ char *bfile_bjson(UDF_INIT *initid, UDF_ARGS *args, char *result,
 				} while (loop);
 
 			} catch (int) {
-				str = strcpy(result, g->Message);
+				str = g->Message;
 			} catch (const char* msg) {
-				str = strcpy(result, msg);
+				str = (char*) msg;
 			} // end catch
 
 			free(buf);
@@ -4869,7 +4868,7 @@ char *bfile_bjson(UDF_INIT *initid, UDF_ARGS *args, char *result,
 
 	if (!str) {
 		if (g->Message[0] != '\0')
-			str = strcpy(result, g->Message);
+			str = g->Message;
 		else
 			str = strcpy(result, "Unexpected error");
 
@@ -4913,7 +4912,7 @@ char *bson_serialize(UDF_INIT *initid, UDF_ARGS *args, char *result,
 
 //		if (!(str = bnx.Serialize(g, bvp, bsp->Filename, bsp->Pretty)))
 			if (!(str = bnx.Serialize(g, bvp, NULL, 0)))
-				str = strcpy(result, g->Message);
+				str = g->Message;
 
 			// Keep result of constant function
 			g->Xchk = (initid->const_item) ? str : NULL;

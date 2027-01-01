@@ -228,7 +228,8 @@ PQRYRES BSONColumns(PGLOBAL g, PCSZ db, PCSZ dsn, PTOS topt, bool info);
 #endif // BSON_SUPPORT
 PQRYRES XMLColumns(PGLOBAL g, char *db, char *tab, PTOS topt, bool info);
 #if defined(REST_SUPPORT)
-PQRYRES RESTColumns(PGLOBAL g, PTOS topt, char *tab, char *db, bool info);
+PQRYRES RESTColumns(PGLOBAL g, PTOS topt, PCSZ name, char *tab, char *db,
+                    bool info);
 #endif // REST_SUPPORT
 #if defined(JAVA_SUPPORT)
 PQRYRES MGOColumns(PGLOBAL g, PCSZ db, PCSZ url, PTOS topt, bool info);
@@ -1173,16 +1174,16 @@ ulonglong ha_connect::table_flags() const
 } // end of table_flags
 
 /****************************************************************************/
-/*  Return the value of an option specified in an option list.              */
+/*  Find an option in an option list and copy its value into val.          */
+/*  Return true if the option was found.                                    */
 /****************************************************************************/
-PCSZ GetListOption(PGLOBAL g, PCSZ opname, PCSZ oplist, PCSZ def)
+static bool FindListOption(PCSZ opname, PCSZ oplist, char (&val)[256])
 {
   if (!oplist)
-    return (char*)def;
+    return false;
 
-	char  key[16], val[256];
+	char  key[16];
 	char *pv, *pn, *pk= (char*)oplist;
-	PCSZ  opval= def;
 	int   n;
 
 	while (*pk == ' ')
@@ -1221,16 +1222,25 @@ PCSZ GetListOption(PGLOBAL g, PCSZ opname, PCSZ oplist, PCSZ def)
 			val[0]= 0;
 		} // endif pv
 
-		if (!stricmp(opname, key)) {
-			opval= PlugDup(g, val);
-			break;
-		} else if (!pn)
+		if (!stricmp(opname, key))
+			return true;
+		else if (!pn)
 			break;
 
 		while (*(++pn) == ' ');
 	} // endfor pk
 
-  return opval;
+  return false;
+} // end of FindListOption
+
+/****************************************************************************/
+/*  Return the value of an option specified in an option list.              */
+/****************************************************************************/
+PCSZ GetListOption(PGLOBAL g, PCSZ opname, PCSZ oplist, PCSZ def)
+{
+	char val[256];
+
+	return FindListOption(opname, oplist, val) ? PlugDup(g, val) : def;
 } // end of GetListOption
 
 /****************************************************************************/
@@ -1283,6 +1293,20 @@ PCSZ GetStringTableOption(PGLOBAL g, PTOS options, PCSZ opname, PCSZ sdef)
 
   return opval ? (char*)opval : sdef;
 } // end of GetStringTableOption
+
+/****************************************************************************/
+/*  Return opval, the value of a structured table option, or, if it is not  */
+/*  set, the value of opname from the option list copied into buf. This is  */
+/*  the precedence of GetStringTableOption(), without a PGLOBAL.            */
+/****************************************************************************/
+static PCSZ GetTableOptionNoAlloc(PTOS options, PCSZ opname, PCSZ opval,
+                                  char (&buf)[256])
+{
+  if (!opval && FindListOption(opname, options->oplist, buf))
+    opval= buf;
+
+  return opval;
+} // end of GetTableOptionNoAlloc
 
 /****************************************************************************/
 /*  Return the value of a Boolean option or bdef if not specified.          */
@@ -2158,6 +2182,45 @@ int ha_connect::CloseTable(PGLOBAL g)
 } // end of CloseTable
 
 
+/****************************************************************************/
+/*  Called from the catch blocks of the handler methods. The table may be   */
+/*  only partly opened or positioned: close it, dropping deferred changes.  */
+/****************************************************************************/
+int ha_connect::HandleException(void)
+{
+  PGLOBAL g= xp->g;
+  char    msg[sizeof(g->Message)];
+
+  CntException(g);
+  strcpy(msg, g->Message);        // CloseTable can change it
+  tshp= NULL;                     // Can be the share of a failed ALTER
+  htrc("CONNECT exception: %s\n", msg);
+
+  if (tdbp && !xp->CheckQuery(valid_query_id)) {
+    abort= true;
+    CloseTable(g);
+  } else
+    tdbp= NULL;                   // Belongs to a previous query
+
+  strmake(g->Message, msg, sizeof(g->Message) - 1);
+  return HA_ERR_INTERNAL_ERROR;
+} // end of HandleException
+
+
+/****************************************************************************/
+/*  Make all columns usable, until leaving the scope by return or throw.    */
+/****************************************************************************/
+class Use_all_columns
+{
+  MY_BITMAP **map, *org;
+
+public:
+  Use_all_columns(TABLE *table, MY_BITMAP **m)
+    : map(m), org(dbug_tmp_use_all_columns(table, m)) {}
+  ~Use_all_columns() {dbug_tmp_restore_column_map(map, org);}
+}; // end of class Use_all_columns
+
+
 /***********************************************************************/
 /*  Make a pseudo record from current row values. Specific to MySQL.   */
 /***********************************************************************/
@@ -2173,7 +2236,7 @@ int ha_connect::MakeRecord(char *buf)
   MY_BITMAP     *map;
   PVAL           value;
   PCOL           colp= NULL;
-  DBUG_ENTER("ha_connect::MakeRecord");
+  // No DBUG_ENTER: this can throw
 
   if (trace(2))
     htrc("Maps: read=%08X write=%08X defr=%08X defw=%08X\n",
@@ -2181,7 +2244,7 @@ int ha_connect::MakeRecord(char *buf)
             *table->def_read_set.bitmap, *table->def_write_set.bitmap);
 
   // Avoid asserts in field::store() for columns that are not updated
-  MY_BITMAP *org_bitmap= dbug_tmp_use_all_columns(table, &table->write_set);
+  Use_all_columns all_columns(table, &table->write_set);
 
   // This is for variable_length rows
   memset(buf, 0, table->s->null_bytes);
@@ -2208,8 +2271,7 @@ int ha_connect::MakeRecord(char *buf)
           continue;
 
         htrc("Column %s not found\n", fp->field_name.str);
-        dbug_tmp_restore_column_map(&table->write_set, org_bitmap);
-        DBUG_RETURN(HA_ERR_WRONG_IN_RECORD);
+        return HA_ERR_WRONG_IN_RECORD;
         } // endif colp
 
       value= colp->GetValue();
@@ -2290,9 +2352,7 @@ int ha_connect::MakeRecord(char *buf)
   if (buf != (char*)table->record[0])
     memcpy(buf, table->record[0], table->s->stored_rec_length);
 
-  // This is copied from ha_tina and is necessary to avoid asserts
-  dbug_tmp_restore_column_map(&table->write_set, org_bitmap);
-  DBUG_RETURN(rc);
+  return rc;
 } // end of MakeRecord
 
 
@@ -2311,7 +2371,7 @@ int ha_connect::ScanRecord(PGLOBAL g, const uchar *)
 //PTDBASE tp= (PTDBASE)tdbp;
   String  attribute(attr_buffer, sizeof(attr_buffer),
                     table->s->table_charset);
-  MY_BITMAP *bmap= dbug_tmp_use_all_columns(table, &table->read_set);
+  Use_all_columns all_columns(table, &table->read_set);
   const CHARSET_INFO *charset= tdbp->data_charset();
   String  data_charset_value(data_buffer, sizeof(data_buffer),  charset);
 
@@ -2433,7 +2493,6 @@ int ha_connect::ScanRecord(PGLOBAL g, const uchar *)
     } // endfor field
 
  err:
-  dbug_tmp_restore_column_map(&table->read_set, bmap);
   return rc;
 } // end of ScanRecord
 
@@ -3454,10 +3513,11 @@ ha_rows ha_connect::records()
 
 int ha_connect::check(THD* thd, HA_CHECK_OPT* check_opt)
 {
+	DBUG_ENTER("ha_connect::check");
+	try {
 	int     rc= HA_ADMIN_OK;
 	PGLOBAL g= ((table && table->in_use) ? GetPlug(table->in_use, xp) :
 		(xp) ? xp->g : NULL);
-	DBUG_ENTER("ha_connect::check");
 
 	if (!g || !table || xmod != MODE_READ)
 		DBUG_RETURN(HA_ADMIN_INTERNAL_ERROR);
@@ -3501,6 +3561,11 @@ int ha_connect::check(THD* thd, HA_CHECK_OPT* check_opt)
 		PushWarning(g, thd, 1);
 
 	DBUG_RETURN(rc);
+	} catch (...) {
+		HandleException();
+		PushWarning(xp->g, thd, 1);
+		DBUG_RETURN(HA_ADMIN_CORRUPT);
+	}
 }	// end of check
 
 
@@ -3571,6 +3636,7 @@ int ha_connect::open(const char *name, int mode, uint test_if_locked)
 {
   int rc= 0;
   DBUG_ENTER("ha_connect::open");
+  try {
 
   if (trace(1))
      htrc("open: name=%s mode=%d test=%u\n", name, mode, test_if_locked);
@@ -3597,12 +3663,24 @@ int ha_connect::open(const char *name, int mode, uint test_if_locked)
 
 #if defined(WITH_PARTITION_STORAGE_ENGINE)
     if (table->part_info) {
-      if (GetStringOption("Filename") || GetStringOption("Tabname")
-                                      || GetStringOption("Connect")) {
+      bool decoded= GetStringOption("Filename") || GetStringOption("Tabname")
+                                               || GetStringOption("Connect");
+
+      if (decoded) {
         strncpy(partname, decode(g, strrchr(name, '#') + 1), sizeof(partname) - 1);
 //      strcpy(partname, table->part_info->curr_part_elem->partition_name);
 //      part_id= &table->part_info->full_part_field_set;
-      } else       // Inward table
+
+        // Without a file name it names the data file. It should be encoded then,
+        // as file names are everywhere else in the server, but for backward
+        // compatibility it is not, unless it has a path in it
+        if (!GetStringOption("Filename") && IsFileType(GetRealType()) &&
+            (strchr(partname, '/') || strchr(partname, '\\')))
+          decoded= false;
+
+      } // endif decoded
+
+      if (!decoded)    // Inward table
         strncpy(partname, strrchr(name, slash) + 1, sizeof(partname) - 1);
 
       part_id= &table->part_info->full_part_field_set; // Temporary
@@ -3612,6 +3690,9 @@ int ha_connect::open(const char *name, int mode, uint test_if_locked)
     rc= HA_ERR_INTERNAL_ERROR;
 
   DBUG_RETURN(rc);
+  } catch (...) {
+    DBUG_RETURN(HandleException());
+  }
 } // end of open
 
 /**
@@ -3723,6 +3804,7 @@ int ha_connect::write_row(const uchar *buf)
   int      rc= 0;
   PGLOBAL& g= xp->g;
   DBUG_ENTER("ha_connect::write_row");
+  try {
 
   // This is not tested yet
   if (xmod == MODE_ALTER) {
@@ -3767,6 +3849,9 @@ int ha_connect::write_row(const uchar *buf)
     nox= false;         // Indexes to be remade
 
   DBUG_RETURN(rc);
+  } catch (...) {
+    DBUG_RETURN(HandleException());
+  }
 } // end of write_row
 
 
@@ -3797,9 +3882,13 @@ int ha_connect::update_row(const uchar *old_data, const uchar *new_data)
   int      rc= 0;
   PGLOBAL& g= xp->g;
   DBUG_ENTER("ha_connect::update_row");
+  try {
 
   if (trace(2))
     htrc("update_row: old=%s new=%s\n", old_data, new_data);
+
+  if (!tdbp)
+    DBUG_RETURN(HA_ERR_INTERNAL_ERROR);    // Closed after an error
 
   // Check values for possible change in indexed column
   if ((rc= CheckRecord(g, old_data, new_data)))
@@ -3813,6 +3902,9 @@ int ha_connect::update_row(const uchar *old_data, const uchar *new_data)
     nox= false;               // Table is modified
 
   DBUG_RETURN(rc);
+  } catch (...) {
+    DBUG_RETURN(HandleException());
+  }
 } // end of update_row
 
 
@@ -3839,6 +3931,7 @@ int ha_connect::delete_row(const uchar *)
 {
   int rc= 0;
   DBUG_ENTER("ha_connect::delete_row");
+  try {
 
   if (CntDeleteRow(xp->g, tdbp, false)) {
     rc= HA_ERR_INTERNAL_ERROR;
@@ -3847,6 +3940,9 @@ int ha_connect::delete_row(const uchar *)
     nox= false;             // To remake indexes
 
   DBUG_RETURN(rc);
+  } catch (...) {
+    DBUG_RETURN(HandleException());
+  }
 } // end of delete_row
 
 
@@ -3858,6 +3954,7 @@ int ha_connect::index_init(uint idx, bool sorted)
   int rc;
   PGLOBAL& g= xp->g;
   DBUG_ENTER("index_init");
+  try {
 
   if (trace(1))
     htrc("index_init: this=%p idx=%u sorted=%d\n", this, idx, sorted);
@@ -3917,6 +4014,9 @@ int ha_connect::index_init(uint idx, bool sorted)
             rc, indexing, active_index);
 
   DBUG_RETURN(rc);
+  } catch (...) {
+    DBUG_RETURN(HandleException());
+  }
 } // end of index_init
 
 /****************************************************************************/
@@ -3994,6 +4094,7 @@ int ha_connect::index_read(uchar * buf, const uchar * key, uint key_len,
   int rc;
   OPVAL op= OP_XX;
   DBUG_ENTER("ha_connect::index_read");
+  try {
 
   switch(find_flag) {
     case HA_READ_KEY_EXACT:   op= OP_EQ; break;
@@ -4022,6 +4123,9 @@ int ha_connect::index_read(uchar * buf, const uchar * key, uint key_len,
     rc= HA_ERR_INTERNAL_ERROR;  // HA_ERR_KEY_NOT_FOUND ?
 
   DBUG_RETURN(rc);
+  } catch (...) {
+    DBUG_RETURN(HandleException());
+  }
 } // end of index_read
 
 
@@ -4033,6 +4137,7 @@ int ha_connect::index_next(uchar *buf)
 {
   int rc;
   DBUG_ENTER("ha_connect::index_next");
+  try {
   //statistic_increment(ha_read_next_count, &LOCK_status);
 
   if (indexing > 0)
@@ -4043,6 +4148,9 @@ int ha_connect::index_next(uchar *buf)
     rc= HA_ERR_INTERNAL_ERROR;
 
   DBUG_RETURN(rc);
+  } catch (...) {
+    DBUG_RETURN(HandleException());
+  }
 } // end of index_next
 
 
@@ -4053,6 +4161,7 @@ int ha_connect::index_next(uchar *buf)
 int ha_connect::index_prev(uchar *buf)
 {
   DBUG_ENTER("ha_connect::index_prev");
+  try {
   int rc;
 
   if (indexing > 0) {
@@ -4061,6 +4170,9 @@ int ha_connect::index_prev(uchar *buf)
     rc= HA_ERR_WRONG_COMMAND;
 
   DBUG_RETURN(rc);
+  } catch (...) {
+    DBUG_RETURN(HandleException());
+  }
 } // end of index_prev
 
 
@@ -4078,6 +4190,7 @@ int ha_connect::index_first(uchar *buf)
 {
   int rc;
   DBUG_ENTER("ha_connect::index_first");
+  try {
 
   if (indexing > 0)
     rc= ReadIndexed(buf, OP_FIRST);
@@ -4090,6 +4203,9 @@ int ha_connect::index_first(uchar *buf)
     rc= rnd_next(buf);
 
   DBUG_RETURN(rc);
+  } catch (...) {
+    DBUG_RETURN(HandleException());
+  }
 } // end of index_first
 
 
@@ -4106,6 +4222,7 @@ int ha_connect::index_first(uchar *buf)
 int ha_connect::index_last(uchar *buf)
 {
   DBUG_ENTER("ha_connect::index_last");
+  try {
   int rc;
 
   if (indexing <= 0) {
@@ -4114,6 +4231,9 @@ int ha_connect::index_last(uchar *buf)
     rc= ReadIndexed(buf, OP_LAST);
 
   DBUG_RETURN(rc);
+  } catch (...) {
+    DBUG_RETURN(HandleException());
+  }
 }
 
 
@@ -4125,6 +4245,7 @@ int ha_connect::index_next_same(uchar *buf, const uchar *, uint)
 {
   int rc;
   DBUG_ENTER("ha_connect::index_next_same");
+  try {
 //statistic_increment(ha_read_next_count, &LOCK_status);
 
   if (!indexing)
@@ -4135,6 +4256,9 @@ int ha_connect::index_next_same(uchar *buf, const uchar *, uint)
     rc= HA_ERR_INTERNAL_ERROR;
 
   DBUG_RETURN(rc);
+  } catch (...) {
+    DBUG_RETURN(HandleException());
+  }
 } // end of index_next_same
 
 
@@ -4156,9 +4280,10 @@ int ha_connect::index_next_same(uchar *buf, const uchar *, uint)
 */
 int ha_connect::rnd_init(bool scan)
 {
+  DBUG_ENTER("ha_connect::rnd_init");
+  try {
   PGLOBAL g= ((table && table->in_use) ? GetPlug(table->in_use, xp) :
               (xp) ? xp->g : NULL);
-  DBUG_ENTER("ha_connect::rnd_init");
 
   // This is not tested yet
   if (xmod == MODE_ALTER) {
@@ -4199,6 +4324,9 @@ int ha_connect::rnd_init(bool scan)
   xp->nrd= xp->fnd= xp->nfd= 0;
   xp->tb1= my_interval_timer();
   DBUG_RETURN(0);
+  } catch (...) {
+    DBUG_RETURN(HandleException());
+  }
 } // end of rnd_init
 
 /**
@@ -4244,7 +4372,11 @@ int ha_connect::rnd_next(uchar *buf)
 {
   int rc;
   DBUG_ENTER("ha_connect::rnd_next");
+  try {
 //statistic_increment(ha_read_rnd_next_count, &LOCK_status);
+
+  if (!tdbp)
+    DBUG_RETURN(HA_ERR_INTERNAL_ERROR);    // Closed after an error
 
   if (tdbp->GetMode() == MODE_ANY) {
     // We will stop on next read
@@ -4287,6 +4419,9 @@ int ha_connect::rnd_next(uchar *buf)
 
   table->status= (!rc) ? 0 : STATUS_NOT_FOUND;
   DBUG_RETURN(rc);
+  } catch (...) {
+    DBUG_RETURN(HandleException());
+  }
 } // end of rnd_next
 
 
@@ -4314,6 +4449,12 @@ int ha_connect::rnd_next(uchar *buf)
 void ha_connect::position(const uchar *)
 {
   DBUG_ENTER("ha_connect::position");
+
+  if (!tdbp) {                    // Closed after an error
+    bzero(ref, ref_length);
+    DBUG_VOID_RETURN;
+    } // endif tdbp
+
   my_store_ptr(ref, ref_length, (my_off_t)tdbp->GetRecpos());
 
   if (trace(2))
@@ -4344,6 +4485,10 @@ int ha_connect::rnd_pos(uchar *buf, uchar *pos)
   int     rc;
 //PTDBASE tp= (PTDBASE)tdbp;
   DBUG_ENTER("ha_connect::rnd_pos");
+  try {
+
+  if (!tdbp)
+    DBUG_RETURN(HA_ERR_INTERNAL_ERROR);    // Closed after an error
 
   if (!tdbp->SetRecpos(xp->g, (int)my_get_ptr(pos, ref_length))) {
     if (trace(1))
@@ -4359,6 +4504,9 @@ int ha_connect::rnd_pos(uchar *buf, uchar *pos)
 	}	// endif SetRecpos
 
   DBUG_RETURN(rc);
+  } catch (...) {
+    DBUG_RETURN(HandleException());
+  }
 } // end of rnd_pos
 
 
@@ -4402,10 +4550,10 @@ int ha_connect::rnd_pos(uchar *buf, uchar *pos)
 */
 int ha_connect::info(uint flag)
 {
+  DBUG_ENTER("ha_connect::info");
+  try {
   bool    pure= false;
   PGLOBAL g= GetPlug((table) ? table->in_use : NULL, xp);
-
-  DBUG_ENTER("ha_connect::info");
 
 	if (!g) {
 		my_message(ER_UNKNOWN_ERROR, "Cannot get g pointer", MYF(0));
@@ -4445,8 +4593,12 @@ int ha_connect::info(uint flag)
   if (!valid_info) {
     valid_info= CntInfo(g, tdbp, &xinfo);
 
-    if (((signed)xinfo.records) < 0)
+    if (((signed)xinfo.records) < 0) {
+      if (pure)
+        CloseTable(g);
+
       DBUG_RETURN(HA_ERR_INITIALIZATION);  // Error in Cardinality
+      } // endif records
 
     } // endif valid_info
 
@@ -4491,6 +4643,12 @@ int ha_connect::info(uint flag)
     CloseTable(g);        // Not used anymore
 
   DBUG_RETURN(0);
+  } catch (...) {
+    int rc= HandleException();
+
+    my_message(ER_UNKNOWN_ERROR, xp->g->Message, MYF(0));
+    DBUG_RETURN(rc);
+  }
 } // end of info
 
 
@@ -4537,6 +4695,7 @@ int ha_connect::delete_all_rows()
   int     rc= 0;
   PGLOBAL g= xp->g;
   DBUG_ENTER("ha_connect::delete_all_rows");
+  try {
 
   if (tdbp && tdbp->GetUse() == USE_OPEN &&
       tdbp->GetAmType() != TYPE_AM_XML &&
@@ -4554,6 +4713,9 @@ int ha_connect::delete_all_rows()
     } // endif rc
 
   DBUG_RETURN(rc);
+  } catch (...) {
+    DBUG_RETURN(HandleException());
+  }
 } // end of delete_all_rows
 
 
@@ -4585,20 +4747,35 @@ static bool checkPrivileges(THD *thd, TABTYPE type, PTOS options,
 #if defined(BSON_SUPPORT)
     case TAB_BSON:
 #endif   // BSON_SUPPORT
-      if (options->filename && *options->filename) {
+    {
+      char lbuf[256], obuf[256];
+      PCSZ files[]= {
+        GetTableOptionNoAlloc(options, "Filename", options->filename, lbuf),
+        GetTableOptionNoAlloc(options, "Optname", options->optname, obuf)
+      };
+      bool  any= false;
+
+      for (PCSZ fn : files) {
+        if (!fn || !*fn)
+          continue;
+
+        any= true;
+
 				if (!quick) {
 					char path[FN_REFLEN], dbpath[FN_REFLEN];
 
- 					strcpy(dbpath, mysql_real_data_home);
-
-					if (db)
+					if ((size_t)snprintf(dbpath, sizeof(dbpath), "%s%s%s",
+							mysql_real_data_home, db ? db : "",
 #if defined(_WIN32)
-						strcat(strcat(dbpath, db), "\\");
+							db ? "\\" : "") >= sizeof(dbpath)) {
 #else   // !_WIN32
-						strcat(strcat(dbpath, db), "/");
+							db ? "/" : "") >= sizeof(dbpath)) {
 #endif  // !_WIN32
+						my_message(ER_UNKNOWN_ERROR, "Database name too long", MYF(0));
+						return true;
+					} // endif too long
 
-					(void)fn_format(path, options->filename, dbpath, "",
+					(void)fn_format(path, fn, dbpath, "",
 						MY_RELATIVE_PATH | MY_UNPACK_FILENAME);
 
 					if (!is_secure_file_path(path)) {
@@ -4608,9 +4785,13 @@ static bool checkPrivileges(THD *thd, TABTYPE type, PTOS options,
 
 				}	// endif !quick
 
-			} else
-        return false;
+      } // endfor fn
 
+      // Without a file name the data file is in the database directory,
+      // unless MULTIPLE reads the files listed in it
+      if (!any && !options->multiple)
+        return false;
+    }
 			// Fall through
 		case TAB_MYSQL:
 		case TAB_DIR:
@@ -4863,11 +5044,12 @@ MODE ha_connect::CheckMode(PGLOBAL g, THD *thd,
 
 int ha_connect::start_stmt(THD *thd, thr_lock_type lock_type)
 {
+  DBUG_ENTER("ha_connect::start_stmt");
+  try {
   int     rc= 0;
   bool    chk=false, cras= false;
   MODE    newmode;
   PGLOBAL g= GetPlug(thd, xp);
-  DBUG_ENTER("ha_connect::start_stmt");
 
   if (check_privileges(thd, GetTableOptionStruct(), table->s->db.str, true))
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
@@ -4913,7 +5095,11 @@ int ha_connect::start_stmt(THD *thd, thr_lock_type lock_type)
 	if (newmode == MODE_ERROR)
 		DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
 
-	DBUG_RETURN(check_stmt(g, newmode, cras));
+	rc= check_stmt(g, newmode, cras);
+	DBUG_RETURN(rc);
+  } catch (...) {
+    DBUG_RETURN(HandleException());
+  }
 } // end of start_stmt
 
 /**
@@ -4941,12 +5127,13 @@ int ha_connect::start_stmt(THD *thd, thr_lock_type lock_type)
 */
 int ha_connect::external_lock(THD *thd, int lock_type)
 {
+  DBUG_ENTER("ha_connect::external_lock");
+  try {
   int     rc= 0;
   bool    xcheck=false, cras= false;
   MODE    newmode;
   PTOS    options= GetTableOptionStruct();
   PGLOBAL g= GetPlug(thd, xp);
-  DBUG_ENTER("ha_connect::external_lock");
 
   DBUG_ASSERT(thd == current_thd);
 
@@ -5116,14 +5303,36 @@ int ha_connect::external_lock(THD *thd, int lock_type)
   if (newmode == MODE_ERROR)
     DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
 
-	DBUG_RETURN(check_stmt(g, newmode, cras));
+	rc= check_stmt(g, newmode, cras);
+	DBUG_RETURN(rc);
+  } catch (...) {
+    int rc= HandleException();
+
+    if (lock_type == F_UNLCK) {
+      locked= 0;
+      xmod= MODE_ANY;              // For info commands
+
+      if (xp->g->Xchk) {
+        // The new indexes were not made
+        my_message(ER_TOO_MANY_KEYS, xp->g->Message, MYF(0));
+        rc= HA_ERR_INDEX_CORRUPT;
+      } else {
+        // Make it a warning to avoid crash
+        push_warning(thd, Sql_condition::WARN_LEVEL_WARN, ER_UNKNOWN_ERROR, xp->g->Message);
+        rc= 0;
+      } // endif Xchk
+
+      } // endif lock_type
+
+    DBUG_RETURN(rc);
+  }
 } // end of external_lock
 
 
 int ha_connect::check_stmt(PGLOBAL g, MODE newmode, bool cras)
 {
 	int rc= 0;
-	DBUG_ENTER("ha_connect::check_stmt");
+	// No DBUG_ENTER: this can throw
 
 	// If this is the start of a new query, cleanup the previous one
   if (xp->CheckCleanup()) {
@@ -5162,7 +5371,7 @@ int ha_connect::check_stmt(PGLOBAL g, MODE newmode, bool cras)
   if (trace(1))
 		htrc("check_stmt: rc=%d\n", rc);
 
-  DBUG_RETURN(rc);
+  return rc;
 } // end of check_stmt
 
 
@@ -5355,7 +5564,14 @@ int ha_connect::delete_or_rename_table(const char *name, const char *to)
     if (!got_error) {
       // Now we can work
       if ((pos= share->option_struct)) {
-        if (check_privileges(thd, pos, db))
+        char lbuf[256], obuf[256];
+        PCSZ fn= GetTableOptionNoAlloc(pos, "Filename", pos->filename, lbuf);
+        PCSZ xfn= GetTableOptionNoAlloc(pos, "Optname", pos->optname, obuf);
+        // MULTIPLE tables without file names must stay droppable
+        bool own= IsFileType(GetRealType(pos)) && !(fn && *fn) &&
+                  !(xfn && *xfn);
+
+        if (!own && check_privileges(thd, pos, db))
           rc= HA_ERR_INTERNAL_ERROR;         // ???
         else
           if (IsFileType(GetRealType(pos)) && !pos->filename)
@@ -5413,6 +5629,7 @@ ha_rows ha_connect::records_in_range(uint inx,
 {
   ha_rows rows;
   DBUG_ENTER("ha_connect::records_in_range");
+  try {
 
   if (indexing < 0 || inx != active_index)
     if (index_init(inx, false))
@@ -5451,6 +5668,10 @@ ha_rows ha_connect::records_in_range(uint inx,
     htrc("records_in_range: rows=%llu\n", rows);
 
   DBUG_RETURN(rows);
+  } catch (...) {
+    HandleException();
+    DBUG_RETURN(HA_POS_ERROR);
+  }
 } // end of records_in_range
 
 // Used to check whether a MYSQL table is created on itself
@@ -5477,7 +5698,7 @@ bool CheckSelf(PGLOBAL g, TABLE_SHARE *s, PCSZ host,
 */
 static char *encode(PGLOBAL g, const char *cnm)
   {
-  char  *buf= (char*)PlugSubAlloc(g, NULL, strlen(cnm) * 3);
+  char  *buf= (char*)PlugSubAlloc(g, NULL, strlen(cnm) * 3 + 1);
   uint   dummy_errors;
   uint32 len= copy_and_convert(buf, strlen(cnm) * 3,
                                &my_charset_utf8mb3_general_ci,
@@ -5731,9 +5952,12 @@ static int connect_assisted_discovery(handlerton *, THD* thd,
   PCONNECT xp= NULL;
   PGLOBAL  g= GetPlug(thd, xp);
 
-  if (!g)
+  if (!g) {
+    my_message(ER_UNKNOWN_ERROR, "Cannot allocate the CONNECT work area", MYF(0));
     return HA_ERR_INTERNAL_ERROR;
+    } // endif g
 
+  try {
   PTOS     topt= table_s->option_struct;
   char     buf[1024];
   String   sql(buf, sizeof(buf), system_charset_info);
@@ -5799,7 +6023,6 @@ static int connect_assisted_discovery(handlerton *, THD* thd,
   if (!(shm= (char*)db))
     db= table_s->db.str;                   // Default value
 
-	try {
 		// Check table type
 		if (ttp == TAB_UNDEF && !topt->http) {
 			topt->type= (src) ? "MYSQL" : (tab) ? "PROXY" : "DOS";
@@ -5834,29 +6057,32 @@ static int connect_assisted_discovery(handlerton *, THD* thd,
 #endif   // REST_SUPPORT
 		} // endif ttp
 
-    if (fn && *fn)
-      switch (ttp) {
-        case TAB_CSV:
-        case TAB_FMT:
-        case TAB_DBF:
-        case TAB_XML:
-        case TAB_INI:
-        case TAB_VEC:
-        case TAB_REST:
-        case TAB_JSON:
+    switch (ttp) {
+      case TAB_CSV:
+      case TAB_FMT:
+      case TAB_DBF:
+      case TAB_XML:
+      case TAB_INI:
+      case TAB_VEC:
+      case TAB_REST:
+      case TAB_JSON:
 #if defined(BSON_SUPPORT)
-        case TAB_BSON:
+      case TAB_BSON:
 #endif   // BSON_SUPPORT
-          if (checkPrivileges(thd, ttp, topt, db)) {
-            snprintf(g->Message, sizeof(g->Message), "This operation requires the FILE privilege");
-            rc= HA_ERR_INTERNAL_ERROR;
-            goto err;
-          } // endif check_privileges
+        // The file is in the directory of the database of the table, but JSON,
+        // BSON and XML look for it in DBNAME to get the columns
+        if (checkPrivileges(thd, ttp, topt,
+                            ttp == TAB_JSON || ttp == TAB_BSON || ttp == TAB_XML
+                            ? db : table_s->db.str)) {
+          snprintf(g->Message, sizeof(g->Message), "This operation requires the FILE privilege");
+          rc= HA_ERR_INTERNAL_ERROR;
+          goto err;
+        } // endif check_privileges
 
-          break;
-        default:
-          break;
-      } // endswitch ttp
+        break;
+      default:
+        break;
+    } // endswitch ttp
 
 		if (!tab) {
 			if (ttp == TAB_TBL) {
@@ -6223,7 +6449,9 @@ static int connect_assisted_discovery(handlerton *, THD* thd,
 #endif   // LIBXML2_SUPPORT  ||         DOMDOC_SUPPORT
 #if defined(REST_SUPPORT)
          case TAB_REST:
-           qrp= RESTColumns(g, topt, tab, (char *)db, fnc == FNC_COL);
+           qrp= RESTColumns(g, topt, strrchr(table_s->path.str, slash) + 1,
+                            tab, (char *)table_s->db.str,
+                            fnc == FNC_COL);
            break;
 #endif   // REST_SUPPORT
         case TAB_OEM:
@@ -6469,12 +6697,8 @@ static int connect_assisted_discovery(handlerton *, THD* thd,
 			rc= HA_ERR_UNSUPPORTED;
 		} // endif ok
 
-	} catch (int n) {
-		if (trace(1))
-			htrc("Exception %d: %s\n", n, g->Message);
-		rc= HA_ERR_INTERNAL_ERROR;
-	} catch (const char *msg) {
-		snprintf(g->Message, sizeof(g->Message), "%s", msg);
+	} catch (...) {
+		CntException(g);
 		rc= HA_ERR_INTERNAL_ERROR;
 	} // end catch
 
@@ -6502,7 +6726,7 @@ char *ha_connect::GetDBfromName(const char *name)
 
   if (*dbname) {
     assert(xp && xp->g);
-    db= (char*)PlugSubAlloc(xp->g, NULL, strlen(dbname + 1));
+    db= (char*)PlugSubAlloc(xp->g, NULL, strlen(dbname) + 1);
     strcpy(db, dbname);
   } else
     db= NULL;
@@ -6542,12 +6766,14 @@ PRAGMA_DISABLE_CHECK_STACK_FRAME
 int ha_connect::create(const char *name, TABLE *table_arg,
                        HA_CREATE_INFO *create_info)
 {
+  TABLE  *st= table;                       // Probably unuseful
+  DBUG_ENTER("ha_connect::create");
+  try {
   int     rc= RC_OK;
   bool    dbf, inward;
   Field* *field;
   Field  *fp;
   TABTYPE type;
-  TABLE  *st= table;                       // Probably unuseful
   THD    *thd= ha_thd();
   LEX_CSTRING cnc= table_arg->s->connect_string;
   myf utf8_flag= thd->get_utf8_flag();
@@ -6556,10 +6782,12 @@ int ha_connect::create(const char *name, TABLE *table_arg,
 #else		// !WITH_PARTITION_STORAGE_ENGINE
 #define part_info 0
 #endif  // !WITH_PARTITION_STORAGE_ENGINE
-  xp= GetUser(thd, xp);
-  PGLOBAL g= xp->g;
+  PGLOBAL g= GetPlug(thd, xp);
 
-  DBUG_ENTER("ha_connect::create");
+  if (!g) {
+    my_message(ER_UNKNOWN_ERROR, "Cannot allocate the CONNECT work area", MYF(0));
+    DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+    } // endif g
 
   if (table_arg->versioned())
   {
@@ -6934,13 +7162,15 @@ int ha_connect::create(const char *name, TABLE *table_arg,
         lwt[i]= tolower(options->type[i]);
 
     if (part_info) {
-      char *p;
+      const char *p= strrchr(name, slash) + 1;
 
-      strcpy(dbpath, name);
-      p= strrchr(dbpath, slash);
-      strncpy(partname, ++p, sizeof(partname) - 1);
-      strcat(strcat(strcpy(buf, p), "."), lwt);
-      *p= 0;
+      strncpy(partname, p, sizeof(partname) - 1);
+
+      // With an empty file name PlugSetPath makes an empty path
+      if (snprintf(buf, sizeof(buf), "%s.%s", p, lwt) >= (int) sizeof(buf) ||
+          snprintf(dbpath, sizeof(dbpath), "%.*s", (int) (p - name),
+                   name) >= (int) sizeof(dbpath))
+        *buf= 0;
     } else {
       strcat(strcat(strcpy(buf, GetTableName()), "."), lwt);
       snprintf(g->Message, sizeof(g->Message), "No file name. Table will use %s", buf);
@@ -6985,9 +7215,20 @@ int ha_connect::create(const char *name, TABLE *table_arg,
 			PCSZ m= GetListOption(g, "Mulentries", options->oplist, "NO");
 			bool mul= *m == '1' || *m == 'Y' || *m == 'y' || !stricmp(m, "ON");
 
+			if (!IsFileType(type) || !options->filename) {
+				my_message(ER_UNKNOWN_ERROR,
+					"Load needs a file based table with a specified file name", MYF(0));
+				DBUG_RETURN(HA_ERR_UNSUPPORTED);
+			}	// endif type
+
 			strcat(strcat(strcpy(dbpath, "./"), table->s->db.str), "/");
 			PlugSetPath(zbuf, options->filename, dbpath);
 			PlugSetPath(buf, fn, dbpath);
+
+			if (!is_secure_file_path(buf)) {
+				my_error(ER_OPTION_PREVENTS_STATEMENT, MYF(0), "--secure-file-priv");
+				DBUG_RETURN(HA_ERR_INTERNAL_ERROR);
+			}	// endif buf
 
 			if (ZipLoadFile(g, zbuf, buf, entry, append, mul)) {
 				my_message(ER_UNKNOWN_ERROR, g->Message, MYF(0));
@@ -7091,6 +7332,13 @@ int ha_connect::create(const char *name, TABLE *table_arg,
 
   table= st;
   DBUG_RETURN(rc);
+  } catch (...) {
+    int rc= HandleException();
+
+    table= st;
+    my_message(ER_UNKNOWN_ERROR, xp->g->Message, MYF(0));
+    DBUG_RETURN(rc);
+  }
 } // end of create
 PRAGMA_REENABLE_CHECK_STACK_FRAME
 
@@ -7120,22 +7368,27 @@ bool ha_connect::FileExists(const char *fn, bool bf)
 #else   // !_WIN32
     s= "/";
 #endif  // !_WIN32
+    if (strlen(fn) >= sizeof(tfn)) {
+      push_warning(table->in_use, Sql_condition::WARN_LEVEL_WARN,
+                   ER_UNKNOWN_ERROR, "File name too long");
+      return true;                 // Cannot be used
+    } // endif too long
+
     if (IsPartitioned()) {
-      if (const char *p= strstr(fn, "%s"))
+      if (const char *p= strstr(fn, "%s")) {
         snprintf(tfn, sizeof(tfn), "%.*s%s%s", (int) (p - fn), fn,
                  GetPartName(), p + 2);
-      else
-        snprintf(tfn, sizeof(tfn), "%s", fn);
+        fn= tfn;
+      } // endif p
 
       // This is to avoid an initialization error raised by the
       // test on check_table_flags made in ha_partition::open
       // that can fail if some partition files are empty.
       b= true;
-    } else
-      strcpy(tfn, fn);
+    } // endif IsPartitioned
 
     strcat(strcat(strcat(strcpy(path, "."), s), table->s->db.str), s);
-    PlugSetPath(filename, tfn, path);
+    PlugSetPath(filename, fn, path);
     n= stat(filename, &info);
 
     if (n < 0) {
@@ -7274,6 +7527,7 @@ ha_connect::check_if_supported_inplace_alter(TABLE *altered_table,
                                 Alter_inplace_info *ha_alter_info)
 {
   DBUG_ENTER("check_if_supported_alter");
+  try {
 
   bool            idx= false, outward= false;
   THD            *thd= ha_thd();
@@ -7281,8 +7535,7 @@ ha_connect::check_if_supported_inplace_alter(TABLE *altered_table,
   TABTYPE         newtyp, type= TAB_UNDEF;
   HA_CREATE_INFO *create_info= ha_alter_info->create_info;
   PTOS            newopt, oldopt;
-  xp= GetUser(thd, xp);
-  PGLOBAL         g= xp->g;
+  PGLOBAL         g= GetPlug(thd, xp);
 
   if (!g || !table) {
     my_message(ER_UNKNOWN_ERROR, "Cannot check ALTER operations", MYF(0));
@@ -7291,6 +7544,9 @@ ha_connect::check_if_supported_inplace_alter(TABLE *altered_table,
 
   newopt= altered_table->s->option_struct;
   oldopt= table->s->option_struct;
+
+  if (check_privileges(thd, newopt, table->s->db.str))
+    DBUG_RETURN(HA_ALTER_ERROR);
 
   // If this is the start of a new query, cleanup the previous one
   if (xp->CheckCleanup()) {
@@ -7452,6 +7708,12 @@ fin:
   } else
     DBUG_RETURN(HA_ALTER_INPLACE_NOT_SUPPORTED);
 
+  } catch (...) {
+    HandleException();
+    xp->g->Xchk= NULL;              // No index change to do at unlock
+    my_message(ER_UNKNOWN_ERROR, xp->g->Message, MYF(0));
+    DBUG_RETURN(HA_ALTER_ERROR);
+  }
 } // end of check_if_supported_inplace_alter
 
 

@@ -176,3 +176,50 @@ END//
 DELIMITER ;//
 SHOW PROCEDURE CODE p1;
 DROP PROCEDURE p1;
+
+--echo #
+--echo # MDEV-44340 Heap overflow in sp_rcontext::push_cursor on GOTO out of a block w/ CURSOR
+--echo #
+
+DELIMITER //;
+CREATE PROCEDURE p1(a INT) IS
+BEGIN
+  <<blk>>
+  DECLARE
+    CURSOR c1 IS SELECT 1;
+    EXIT HANDLER FOR SQLEXCEPTION SELECT 'h1';
+  BEGIN
+    LOOP
+      DECLARE
+        CURSOR c2 IS SELECT 2;
+        EXIT HANDLER FOR SQLEXCEPTION SELECT 'h2';
+      BEGIN
+        DECLARE
+          CURSOR c3 IS SELECT 3;
+          EXIT HANDLER FOR SQLEXCEPTION SELECT 'h3';
+        BEGIN
+          IF a = 1 THEN
+            GOTO in_loop;
+          END IF;
+          GOTO in_blk;
+        END;
+      END;
+      <<in_loop>>
+      SELECT 'in_loop';
+    END LOOP;
+    <<in_blk>>
+    SELECT 'in_blk';
+    IF a = 2 THEN
+      DECLARE
+        CURSOR c4 IS SELECT 4;
+      BEGIN
+        GOTO in_blk;
+      END;
+    END IF;
+  END;
+END//
+DELIMITER ;//
+SHOW PROCEDURE CODE p1;
+DROP PROCEDURE p1;
+
+--echo # End of 10.11 tests

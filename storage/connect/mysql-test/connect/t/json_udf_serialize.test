@@ -1,0 +1,22 @@
+--source json_udf.inc
+--source bson_udf.inc
+
+--echo #
+--echo # MDEV-42514 CONNECT: json/bson udfs return unterminated serialized string
+--echo #
+# The work area is sized from the argument length. Deep nesting uses more
+# of it than estimated, so the serialized document does not fit into what
+# is left of it. Trailing spaces only enlarge the work area, with about 5
+# the document fills the remaining space exactly.
+set @json_x= concat(repeat('[', 58), '"AAA"', repeat(']', 58), repeat(' ', 4));
+select jsonvalue(@json_x), bsonvalue(@json_x);
+set @json_x= concat(repeat('[', 58), '"AAA"', repeat(']', 58), repeat(' ', 5));
+select jsonvalue(@json_x), bsonvalue(@json_x);
+set @json_x= concat(repeat('[', 58), '"AAA"', repeat(']', 58), repeat(' ', 6));
+select jsonvalue(@json_x), bsonvalue(@json_x);
+select jsonlocate(@json_x, 'AAA'), bsonlocate(@json_x, 'AAA');
+
+--source json_udf2.inc
+--source bson_udf2.inc
+
+--echo # End of 10.11 tests

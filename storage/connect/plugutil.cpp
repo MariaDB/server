@@ -75,6 +75,7 @@
 /***********************************************************************/
 #define STORAGE                     /* Initialize global variables     */
 
+#include "my_sys.h"
 #include "m_string.h"
 #include "osutil.h"
 #include "global.h"
@@ -160,6 +161,7 @@ PGLOBAL PlugInit(LPCSTR Language, size_t worksize)
 	} // end try/catch
 
 	g->Sarea = NULL;
+	g->Sarea_Size = 0;
 	g->Createas = false;
 	g->Alchecked = 0;
 	g->Mrr = 0;
@@ -168,6 +170,8 @@ PGLOBAL PlugInit(LPCSTR Language, size_t worksize)
 	g->N = 0;
 	g->More = 0;
 	g->Saved_Size = 0;
+	g->Serbuf = NULL;
+	g->Owner = NULL;
 	strcpy(g->Message, "");
 
 	/*******************************************************************/
@@ -176,12 +180,31 @@ PGLOBAL PlugInit(LPCSTR Language, size_t worksize)
 	if (worksize && AllocSarea(g, worksize)) {
 		char errmsg[MAX_STR];
 		snprintf(errmsg, sizeof(errmsg) - 1, MSG(WORK_AREA), g->Message);
-		strcpy(g->Message, errmsg);
+		strmake(g->Message, errmsg, sizeof(g->Message) - 1);
 	} // endif Sarea
 
 	g->jump_level = -1;   /* New setting to allow recursive call of Plug */
 	return(g);
 } /* end of PlugInit */
+
+/***********************************************************************/
+/*  Make a separate work area for g. If this fails, set the message in */
+/*  g and return NULL.                                                 */
+/***********************************************************************/
+PGLOBAL PlugNewArea(PGLOBAL g, size_t worksize)
+{
+	PGLOBAL ng = PlugInit(NULL, worksize);
+
+	if (!ng)
+		snprintf(g->Message, sizeof(g->Message), MSG(MALLOC_ERROR), "new");
+	else if (!ng->Sarea) {
+		snprintf(g->Message, sizeof(g->Message), "%s", ng->Message);
+		ng = PlugExit(ng);
+	} else
+		ng->Owner = g;
+
+	return ng;
+} // end of PlugNewArea
 
 /***********************************************************************/
 /*  PlugCleanSarea: zero the work area past its pool header, so that   */
@@ -214,28 +237,15 @@ PGLOBAL PlugExit(PGLOBAL g)
 
 /***********************************************************************/
 /*  Remove the file type from a file name.                             */
-/*  Note: this routine is not really implemented for Unix.             */
+/*  The size of pBuff must be _MAX_PATH, it can be the same as FileName.*/
 /***********************************************************************/
 LPSTR PlugRemoveType(LPSTR pBuff, LPCSTR FileName)
 {
-#if defined(_WIN32)
-  char drive[_MAX_DRIVE];
-#else
-  char *drive = NULL;
-#endif
-  char direc[_MAX_DIR];
-  char fname[_MAX_FNAME];
-  char ftype[_MAX_EXT];
+  size_t len = fn_ext2(FileName) - FileName;
 
-  _splitpath(FileName, drive, direc, fname, ftype);
-
-  if (trace(2)) {
-    htrc("after _splitpath: FileName=%-.256s\n", FileName);
-    htrc("drive=%-.256s dir=%-.256s fname=%-.256s ext=%-.256s\n",
-          SVP(drive), direc, fname, ftype);
-    } // endif trace
-
-  _makepath(pBuff, drive, direc, fname, "");
+  set_if_smaller(len, _MAX_PATH - 1);
+  memmove(pBuff, FileName, len);
+  pBuff[len] = '\0';
 
   if (trace(2))
     htrc("buff='%-.256s'\n", pBuff);
@@ -254,119 +264,140 @@ BOOL PlugIsAbsolutePath(LPCSTR path)
 }
 
 /***********************************************************************/
+/*  Check whether the directory part of a file name starts with a      */
+/*  slash. On Unix it is a backslash, that _fullpath converts, because */
+/*  names that start with a slash are absolute paths.                  */
+/***********************************************************************/
+static bool IsRootedPath(LPCSTR path)
+{
+#if defined(_WIN32)
+  return *path == '/' || *path == '\\';
+#else
+  return *path == '\\' && strchr(path, '/');
+#endif
+} // end of IsRootedPath
+
+/***********************************************************************/
 /*  Set the full path of a file relatively to a given path.            */
-/*  Note: this routine is not really implemented for Unix.             */
+/*  The size of pBuff must be _MAX_PATH, it can be the same buffer as  */
+/*  FileName. pBuff is set to an empty string if the path is too long. */
 /***********************************************************************/
 LPCSTR PlugSetPath(LPSTR pBuff, LPCSTR prefix, LPCSTR FileName, LPCSTR defpath)
 {
   char newname[_MAX_PATH];
-  char direc[_MAX_DIR], defdir[_MAX_DIR], tmpdir[_MAX_DIR];
-  char fname[_MAX_FNAME];
-  char ftype[_MAX_EXT];
-#if defined(_WIN32)
-  char drive[_MAX_DRIVE], defdrv[_MAX_DRIVE];
-#else
-  char *drive = NULL, *defdrv = NULL;
-#endif
+  int  len;
+  bool full = true;
 
 	if (trace(2))
 		htrc("prefix=%-.256s fn=%-.256s path=%-.256s\n", prefix, FileName, defpath);
 
-	if (strlen(FileName) >= _MAX_PATH)
+	// A path that does not fit is left empty, so that opening it fails.
+	// An empty name stays empty, it does not become the directory
+	if (!*FileName || strlen(FileName) >= _MAX_PATH ||
+	    (defpath && strlen(defpath) >= _MAX_PATH - 1))
 	{
-		*pBuff= 0; /* Hope this is treated as error of some kind*/
-		return FileName;
+		*pBuff= 0;
+		return pBuff;
 	}
 
-  if (!strncmp(FileName, "//", 2) || !strncmp(FileName, "\\\\", 2)) {
-    strcpy(pBuff, FileName);       // Remote file
-    return pBuff;
-    } // endif
-
-  if (PlugIsAbsolutePath(FileName))
+  if (!strncmp(FileName, "//", 2) || !strncmp(FileName, "\\\\", 2) ||
+      PlugIsAbsolutePath(FileName))
   {
-    strcpy(pBuff, FileName); // FileName includes absolute path
+    if (pBuff != FileName)
+      strcpy(pBuff, FileName);       // Remote file or absolute path
     return pBuff;
   } // endif
-  
+
 #if !defined(_WIN32)
-  if (*FileName == '~') {
-    if (_fullpath(pBuff, FileName, _MAX_PATH)) {
-      if (trace(2))
-        htrc("pbuff='%-.256s'\n", pBuff);
-
-     return pBuff;
-    } else
-      return FileName;     // Error, return unchanged name
-      
-    } // endif FileName  
+  if (*FileName == '~')
+    len = snprintf(newname, sizeof(newname), "%s", FileName);
+  else
 #endif   // !_WIN32
-  
-  if (prefix && strcmp(prefix, ".") && !PlugIsAbsolutePath(defpath))
-  {
-    char tmp[_MAX_PATH];
-    int len= snprintf(tmp, sizeof(tmp) - 1, "%s%s%s",
-                      prefix, defpath, FileName);
-    memcpy(pBuff, tmp, (size_t) len);
-    pBuff[len]= '\0';
+  if (prefix && strcmp(prefix, ".") && !PlugIsAbsolutePath(defpath)) {
+    len = snprintf(newname, sizeof(newname), "%s%s%s",
+                   prefix, defpath, FileName);
+    full = false;
+  } else if (IsRootedPath(FileName)) {
+    // Only the drive is taken from defpath
+    bool drive = IF_WIN(defpath && PlugIsAbsolutePath(defpath), false);
+
+    len = snprintf(newname, sizeof(newname), "%.*s%s",
+                   (drive) ? 2 : 0, (drive) ? defpath : "", FileName);
+  } else {
+    const char *dir = (defpath && *defpath) ? defpath : "./";
+    char c = dir[strlen(dir) - 1];
+
+    len = snprintf(newname, sizeof(newname), "%s%s%s",
+                   dir, (c != '/' && c != '\\') ? "/" : "", FileName);
+  } // endif's
+
+  if (len >= (int)sizeof(newname)) {
+    *pBuff = '\0';
     return pBuff;
-  }
-
-  _splitpath(FileName, drive, direc, fname, ftype);
-
-  if (defpath) {
-    char c = defpath[strlen(defpath) - 1];
-
-    strcpy(tmpdir, defpath);
-
-    if (c != '/' && c != '\\')
-      strcat(tmpdir, "/");
-
-  } else
-    strcpy(tmpdir, "./");
-
-  _splitpath(tmpdir, defdrv, defdir, NULL, NULL);
-
-  if (trace(2)) {
-    htrc("after _splitpath: FileName=%-.256s\n", FileName);
-#if defined(_WIN32)
-    htrc("drive=%-.256s dir=%-.256s fname=%-.256s ext=%-.256s\n", drive, direc, fname, ftype);
-    htrc("defdrv=%-.256s defdir=%-.256s\n", defdrv, defdir);
-#else
-    htrc("dir=%-.256s fname=%-.256s ext=%-.256s\n", direc, fname, ftype);
-#endif
-    } // endif trace
-
-  if (drive && !*drive)
-    strcpy(drive, defdrv);
-
-  switch (*direc) {
-    case '\0':
-      snprintf(direc, sizeof(direc), "%s", defdir);
-      break;
-    case '\\':
-    case '/':
-      break;
-    default:
-      // This supposes that defdir ends with a SLASH
-      safe_strcat(defdir, sizeof(defdir), direc);
-      snprintf(direc, sizeof(direc), "%s", defdir);
-    } // endswitch
-
-  _makepath(newname, drive, direc, fname, ftype);
+  } // endif len
 
   if (trace(2))
     htrc("newname='%-.256s'\n", newname);
 
-  if (_fullpath(pBuff, newname, _MAX_PATH)) {
-    if (trace(2))
-      htrc("pbuff='%-.256s'\n", pBuff);
-
+  if (!full)
+    strcpy(pBuff, newname);
+  else if (!_fullpath(pBuff, newname, _MAX_PATH)) {
+    *pBuff = '\0';
     return pBuff;
-  } else
-    return FileName;     // Error, return unchanged name
+  } // endif's
 
+  if (trace(2))
+    htrc("pbuff='%-.256s'\n", pBuff);
+
+  return pBuff;
 } // end of PlugSetPath
+
+/***********************************************************************/
+/*  Make the name of a file going with the file ofn: its type becomes  */
+/*  ftype, after appending _part to its name when part is not NULL.    */
+/*  fn has room for _MAX_PATH bytes. Returns true if it cannot fit.   */
+/***********************************************************************/
+bool PlugMakeName(PGLOBAL g, char *fn, const char *ofn, const char *part,
+                  const char *ftype, const char *path)
+{
+  // The path goes first: a dot file has no name to keep once its type is off
+  char full[_MAX_PATH];
+
+  *fn= *full= 0;
+
+  if (ofn)
+    PlugSetPath(full, ofn, path);             // left empty if it does not fit
+
+  if (*full) {
+    if (part) {
+#if defined(_WIN32)
+      char drive[_MAX_DRIVE];
+#else
+      char *drive = NULL;
+#endif
+      char direc[_MAX_DIR], fname[_MAX_FNAME];
+
+      _splitpath(full, drive, direc, fname, NULL);
+
+      if ((*fname || *direc) && !safe_strcat(fname, sizeof(fname), "_") &&
+          !safe_strcat(fname, sizeof(fname), part))
+        _makepath(fn, drive, direc, fname, ftype);
+
+    } else {
+      PlugRemoveType(fn, full);
+
+      if (*fn && safe_strcat(fn, _MAX_PATH, ftype))
+        *fn= 0;
+
+    } // endif part
+
+  } // endif full
+
+  if (!*fn)
+    snprintf(g->Message, sizeof(g->Message), "File name too long");
+
+  return !*fn;
+} // end of PlugMakeName
 
 #if defined(XMSG)
 /***********************************************************************/
@@ -484,6 +515,12 @@ bool AllocSarea(PGLOBAL g, size_t size)
   /*********************************************************************/
   /*  This is the allocation routine for the WIN32/UNIX/AIX version.   */
   /*********************************************************************/
+  if (size < sizeof(POOLHEADER))
+    size = sizeof(POOLHEADER);        // An empty but valid area
+
+	if (size > SIZE_T_MAX / 2)				 // A saturated size, see MulSize
+		g->Sarea = NULL;
+	else
 #if defined(_WIN32)
 	if (size >= 1048576)			 // 1M
 		g->Sarea = VirtualAlloc(NULL, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -538,22 +575,67 @@ void FreeSarea(PGLOBAL g)
 		g->Sarea_Size = 0;
 	} // endif Sarea
 
+	free(g->Serbuf);
+	g->Serbuf = NULL;
 	return;
 } // end of FreeSarea
 
 /***********************************************************************/
+/*  Replace the work area. If this fails the old one is kept.          */
+/***********************************************************************/
+bool ResizeSarea(PGLOBAL g, size_t size)
+{
+	void  *oldarea = g->Sarea, *newarea;
+	size_t oldsize = g->Sarea_Size, newsize;
+	bool   rc = AllocSarea(g, size);
+
+	newarea = g->Sarea;
+	newsize = g->Sarea_Size;
+	g->Sarea = oldarea;
+	g->Sarea_Size = oldsize;
+
+	if (!rc) {
+		FreeSarea(g);
+		g->Sarea = newarea;
+		g->Sarea_Size = newsize;
+	} // endif rc
+
+	return rc;
+} // end of ResizeSarea
+
+/***********************************************************************/
 /*  Program for SubSet initialization of memory pools.                 */
-/*  Here there should be some verification done such as validity of    */
-/*  the address and size not larger than memory size.                  */
+/*  Returns TRUE if there is no room for the pool header.              */
 /***********************************************************************/
 BOOL PlugSubSet(void *memp, size_t size)
 {
   PPOOLHEADER pph = (PPOOLHEADER)memp;
 
+  if (!pph || size < sizeof(POOLHEADER))
+    return TRUE;
+
   pph->To_Free = (size_t)sizeof(POOLHEADER);
   pph->FreeBlk = size - pph->To_Free;
   return FALSE;
 } /* end of PlugSubSet */
+
+/***********************************************************************/
+/*  Set the error message. For a separate area, g is not where the     */
+/*  handler looks for it.                                              */
+/***********************************************************************/
+void PlugAreaFull(PGLOBAL g, size_t size, PPOOLHEADER pph)
+{
+  snprintf(g->Message, sizeof(g->Message),
+    "Not enough memory in Work area for request of %zu (used=%zu free=%zu)",
+    size, pph->To_Free, pph->FreeBlk);
+
+  if (trace(1))
+    htrc("%s\n", g->Message);
+
+  if (g->Owner)
+    strcpy(g->Owner->Message, g->Message);
+
+} /* end of PlugAreaFull */
 
 /***********************************************************************/
 /*  Use it to export a function that do throwing.                      */
@@ -571,6 +653,7 @@ static void *DoThrow(int n)
 void *PlugSubAlloc(PGLOBAL g, void *memp, size_t size)
 {
 	PPOOLHEADER pph;                           /* Points on area header. */
+	size_t      req = size;
 
   if (!memp)
     /*******************************************************************/
@@ -585,16 +668,9 @@ void *PlugSubAlloc(PGLOBAL g, void *memp, size_t size)
     htrc("SubAlloc in %p size=%zd used=%zd free=%zd\n",
           memp, size, pph->To_Free, pph->FreeBlk);
 
-  if (size > pph->FreeBlk) {   /* Not enough memory left in pool */
-    PCSZ pname = "Work";
-
-    snprintf(g->Message, sizeof(g->Message),
-      "Not enough memory in %-.256s area for request of %zu (used=%zu free=%zu)",
-                          pname, size, pph->To_Free, pph->FreeBlk);
-
-    if (trace(1))
-      htrc("PlugSubAlloc: %-.256s\n", g->Message);
-
+  /* size < req if rounding up wrapped around */
+  if (size > pph->FreeBlk || size < req) {   /* Not enough memory left in pool */
+    PlugAreaFull(g, (size < req) ? req : size, pph);
     DoThrow(1234);
   } /* endif size OS32 code */
 

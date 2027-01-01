@@ -1249,6 +1249,7 @@ create temporary table t (c varchar(20) character set latin1);
 insert into t values ('ab'), ('cd'), ('ef');
 select json_arrayagg(c order by c) from t;
 drop temporary table t;
+set group_concat_max_len= default;
 
 --echo # End of 10.6 tests
 
@@ -2396,6 +2397,75 @@ select json_set('[10,20,30]','$[4294967297]',99) as s,
 --echo # Test cases from MDEV-40986
 select json_array_insert('[10,20,30]','$[4294967297]',99) as ai,
        json_insert('[10,20,30]','$[4294967299]',99) as i;
+
+--echo #
+--echo # MDEV-43244 JSON_ARRAY() and JSON_OBJECT() with no arguments: a derived
+--echo # table, UNION and the subquery cache give an empty string in place of
+--echo # [] and {} with utf8mb4
+--echo #
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1), (2);
+CREATE TABLE t2 (a INT);
+INSERT INTO t2 VALUES (1), (1), (1);
+
+SET NAMES utf8mb4;
+SELECT JSON_ARRAY(), JSON_OBJECT();
+SELECT * FROM (SELECT DISTINCT JSON_ARRAY() AS v, JSON_OBJECT() AS w FROM t1) AS d;
+SELECT JSON_ARRAY() AS v UNION ALL SELECT JSON_OBJECT();
+SELECT JSON_ARRAY() AS v UNION SELECT JSON_OBJECT();
+SELECT (SELECT JSON_ARRAY() FROM t1 WHERE t1.a = t2.a) AS v FROM t2;
+SELECT (SELECT JSON_OBJECT() FROM t1 WHERE t1.a = t2.a) AS v FROM t2;
+CREATE TABLE t3 AS SELECT JSON_ARRAY() AS v, JSON_OBJECT() AS w;
+SHOW CREATE TABLE t3;
+SELECT * FROM t3;
+DROP TABLE t3;
+
+SET NAMES utf8mb3;
+SELECT * FROM (SELECT DISTINCT JSON_ARRAY() AS v, JSON_OBJECT() AS w FROM t1) AS d;
+SELECT JSON_ARRAY() AS v UNION ALL SELECT JSON_OBJECT();
+
+SET NAMES latin1;
+SELECT * FROM (SELECT DISTINCT JSON_ARRAY() AS v, JSON_OBJECT() AS w FROM t1) AS d;
+SELECT JSON_ARRAY() AS v UNION ALL SELECT JSON_OBJECT();
+
+SET NAMES default;
+DROP TABLE t1, t2;
+
+--echo #
+--echo # MDEV-40546 ASAN : stack-use-after-return in strings/ctype-latin1.c | my_mb_wc_latin1 | json_escape
+--echo #
+create table t1 (a int, b int);
+insert into t1 values (1,10),(null,20),(3,30);
+select json_objectagg(cast(a as char), b) as j from t1;
+--echo # the key does not fit into the stack buffer
+select json_objectagg(cast(unhex(repeat('41', 2000)) as char), b) =
+       concat('{"', repeat('A', 2000), '":10}') as j from t1 where a=1;
+drop table t1;
+
+--echo #
+--echo # MDEV-40668 JSON functions read freed memory when another argument reassigns the document argument's SP variable
+--echo #
+delimiter $$;
+create function f1(inout p longtext, r varchar(100)) returns varchar(100)
+begin
+  set p= repeat('Y', 8192);
+  return r;
+end$$
+create procedure p1()
+begin
+  declare doc longtext default concat('{"a":"', repeat('x', 50), '","c":1}');
+  declare t, r longtext;
+  set t= doc; set r= json_insert(t, '$.b', f1(t, 'v')); select r;
+  set t= doc; set r= json_remove(t, f1(t, '$.c')); select r;
+  set t= doc; set r= json_value(t, f1(t, '$.a')); select r;
+  set t= doc; set r= json_search(t, 'one', f1(t, 'x%')); select r;
+  set t= doc; set r= json_length(t, f1(t, '$')); select r;
+  set t= doc; set r= json_contains(t, f1(t, '1'), '$.c'); select r;
+end$$
+delimiter ;$$
+call p1();
+drop procedure p1;
+drop function f1;
 
 --echo # End of 10.11 Test
 

@@ -1,4 +1,4 @@
-/* Copyright (C) 2019, 2021 MariaDB Corporation Ab
+/* Copyright (C) 2019, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -880,6 +880,7 @@ static int s3_discover_table_names(handlerton *hton __attribute__((unused)),
   S3_INFO s3_info;
   ms3_st *s3_client;
   ms3_list_st *list, *org_list= 0;
+  size_t prefix_length;
   int error;
   DBUG_ENTER("s3_discover_table_names");
 
@@ -892,19 +893,28 @@ static int s3_discover_table_names(handlerton *hton __attribute__((unused)),
   if (!(s3_client= s3_open_connection(&s3_info)))
     DBUG_RETURN(0);
 
-  strxnmov(aws_path, sizeof(aws_path)-1, db->str, "/", NullS);
+  prefix_length= strxnmov(aws_path, sizeof(aws_path)-1, db->str, "/",
+                          NullS) - aws_path;
 
   if ((error= ms3_list_dir(s3_client, s3_info.bucket.str, aws_path, &org_list)))
     goto end;
 
+  /*
+    A table is listed as "database/table/". The list comes from the
+    S3 server, skip everything that does not have this form.
+  */
   for (list= org_list ; list ; list= list->next)
   {
-    const char *name= list->key + db->length + 1;   // Skip database and '/'
+    const char *key= list->key, *name;
+    size_t key_length;
+    if (!key || strncmp(key, aws_path, prefix_length))
+      continue;
+    key_length= strlen(key);
+    if (key_length < prefix_length + 2 || key[key_length - 1] != '/')
+      continue;
+    name= key + prefix_length;
     if (!strstr(name, "#P#"))
-    {
-      size_t name_length= strlen(name)-1;             // Remove end '/'
-      result->add_table(name, name_length);
-    }
+      result->add_table(name, key_length - prefix_length - 1);
   }
   if (org_list)
     ms3_list_free(org_list);

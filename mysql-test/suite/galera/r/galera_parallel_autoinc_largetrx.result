@@ -38,3 +38,5 @@ EXPECT_30000
 connection default;
 DROP TABLE t1;
 DROP TABLE ten;
+disconnect node_2;
+disconnect node_1;

@@ -48,4 +48,6 @@ NULL
 
 # restore the initial value
 SET @@global.wsrep_slave_threads = @wsrep_slave_threads_global_saved;
+disconnect node_2;
+disconnect node_1;
 # End of test

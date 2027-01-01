@@ -1,0 +1,27 @@
+# Embedded server does not support external clients
+--source include/not_embedded.inc
+--source include/have_big5.inc
+
+--echo #
+--echo # MDEV-42465 mariadb-dump mangled identifiers in big5, cp932, gbk and sjis
+--echo #
+# the second byte of a big5 character can be a backquote (0xA460),
+# a backslash (0xA45C) or an underscore (0xA45F)
+set names big5;
+--let $db=`select _big5 0xA45C`
+--let $tb=`select _big5 0xA460`
+--let $co=`select _big5 0xA45F`
+eval create database `$db`;
+eval use `$db`;
+eval create table `$tb` (`$co` int);
+eval insert into `$tb` values (1);
+--exec $MYSQL_DUMP --default-character-set=big5 --all-databases --ignore-database=mysql --ignore-database=mtr > $MYSQLTEST_VARDIR/tmp/big5.sql
+use test;
+eval drop database `$db`;
+--exec $MYSQL --default-character-set=big5 < $MYSQLTEST_VARDIR/tmp/big5.sql
+eval select * from `$db`.`$tb`;
+eval drop database `$db`;
+--remove_file $MYSQLTEST_VARDIR/tmp/big5.sql
+set names default;
+
+--echo # End of 10.11 tests

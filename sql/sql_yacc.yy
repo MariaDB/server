@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2000, 2015, Oracle and/or its affiliates.
-   Copyright (c) 2010, 2023, MariaDB
+   Copyright (c) 2010, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -1855,6 +1855,7 @@ rule:
 %type <NONE> call sp_proc_stmts sp_proc_stmts1 sp_proc_stmt
 %type <NONE> sp_if_then_statements sp_case_then_statements
 %type <NONE> sp_proc_stmt_statement sp_proc_stmt_return
+%type <num> sp_statement
 %type <NONE> sp_proc_stmt_compound_ok
 %type <NONE> sp_proc_stmt_if
 %type <NONE> sp_labeled_control sp_unlabeled_control
@@ -4068,7 +4069,8 @@ sp_proc_stmt_statement:
           }
           sp_statement
           {
-            if (Lex->sp_proc_stmt_statement_finalize(thd, yychar == YYEMPTY) ||
+            if (Lex->sp_proc_stmt_statement_finalize(thd, yychar == YYEMPTY,
+                                                     $2) ||
                 Lex->sphead->restore_lex(thd))
               MYSQL_YYABORT;
           }
@@ -16121,9 +16123,7 @@ user_maybe_role:
               MYSQL_YYABORT;
             $$->user = $1;
 
-            if (unlikely(check_string_char_length(&$$->user, ER_USERNAME,
-                                                  username_char_length,
-                                                  system_charset_info, 0)))
+            if (check_user_name(&$$->user))
               MYSQL_YYABORT;
           }
         | ident_or_text '@' ident_or_text
@@ -16132,9 +16132,7 @@ user_maybe_role:
               MYSQL_YYABORT;
             $$->user = $1; $$->host=$3;
 
-            if (unlikely(check_string_char_length(&$$->user, ER_USERNAME,
-                                                  username_char_length,
-                                                 system_charset_info, 0)) ||
+            if (check_user_name(&$$->user) ||
                 unlikely(check_host_name(&$$->host)))
               MYSQL_YYABORT;
             if ($$->host.str[0])
@@ -17899,8 +17897,7 @@ role_name: ident_or_text
                $$->user= none;
              else if (lex_string_eq(&$1, &public_name))
                $$->user= public_name;
-             else if (check_string_char_length(&($$->user= $1), ER_USERNAME,
-                                               username_char_length, cs, 0))
+             else if (check_user_name(&($$->user= $1)))
                MYSQL_YYABORT;
              $$->host= empty_clex_str;
            }
@@ -18815,7 +18812,7 @@ statement:
         ;
 
 sp_statement:
-          statement
+          statement { $$= 0; }
         ;
 
 sp_if_then_statements:
@@ -19293,7 +19290,7 @@ statement:
         ;
 
 sp_statement:
-          statement
+          statement { $$= 0; }
         | ident_cli_directly_assignable
           {
             // Direct procedure call (without the CALL keyword)
@@ -19306,6 +19303,7 @@ sp_statement:
           {
             if (Lex->check_cte_dependencies_and_resolve_references())
               MYSQL_YYABORT;
+            $$= 1; // A call without the CALL keyword
           }
         | ident_cli_directly_assignable '.' ident
           {
@@ -19318,6 +19316,7 @@ sp_statement:
           {
             if (Lex->check_cte_dependencies_and_resolve_references())
               MYSQL_YYABORT;
+            $$= 1; // A call without the CALL keyword
           }
         | ident_cli_directly_assignable '.' ident '.' ident
           {
@@ -19329,6 +19328,7 @@ sp_statement:
           {
             if (Lex->check_cte_dependencies_and_resolve_references())
               MYSQL_YYABORT;
+            $$= 1; // A call without the CALL keyword
           }
         ;
 

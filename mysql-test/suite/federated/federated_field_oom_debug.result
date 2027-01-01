@@ -1,0 +1,66 @@
+connect  master,127.0.0.1,root,,test,$MASTER_MYPORT,;
+connect  slave,127.0.0.1,root,,test,$SLAVE_MYPORT,;
+connection master;
+CREATE DATABASE federated;
+connection slave;
+CREATE DATABASE federated;
+#
+# MDEV-29459 FEDERATED reads a row with a field that cannot store its value
+#
+# Field_varstring_compressed::store() and Field_blob::store() return -1
+# and leave the field empty when they cannot allocate memory. The engine
+# must fail the statement instead of returning a row with an empty value.
+# open() must fail if the buffers of the handler cannot be allocated.
+#
+connection slave;
+CREATE TABLE federated.t1 (i INT PRIMARY KEY, v VARCHAR(100) COMPRESSED, b BLOB);
+INSERT INTO federated.t1 VALUES (1, 'one', 'x'), (2, 'two', 'y');
+connection master;
+CREATE TABLE federated.t1 (i INT PRIMARY KEY, v VARCHAR(100) COMPRESSED, b BLOB)
+ENGINE=FEDERATED
+CONNECTION='mysql://root@127.0.0.1:SLAVE_PORT/federated/t1';
+SET debug_dbug='+d,simulate_compress_oom';
+SELECT * FROM federated.t1;
+ERROR HY000: Out of memory.
+SELECT * FROM federated.t1 WHERE i=1;
+ERROR HY000: Out of memory.
+UPDATE federated.t1 SET b= CONCAT(b, v) ORDER BY i;
+ERROR HY000: Out of memory.
+SET debug_dbug='-d,simulate_compress_oom';
+# The same for a BLOB column
+SET debug_dbug='+d,simulate_blob_oom';
+SELECT * FROM federated.t1;
+ERROR HY000: Out of memory.
+SELECT * FROM federated.t1 WHERE i=1;
+ERROR HY000: Out of memory.
+UPDATE federated.t1 SET v= CONCAT(v, b) ORDER BY i;
+ERROR HY000: Out of memory.
+SET debug_dbug='-d,simulate_blob_oom';
+# The same when the buffers cannot be allocated in open()
+FLUSH TABLES;
+SET debug_dbug='+d,simulate_field_buffers_oom';
+SELECT * FROM federated.t1;
+ERROR HY000: Out of memory.
+UPDATE federated.t1 SET b= 'z';
+ERROR HY000: Out of memory.
+SET debug_dbug='-d,simulate_field_buffers_oom';
+# The failed statements changed nothing, later statements work
+SELECT * FROM federated.t1 ORDER BY i;
+i	v	b
+1	one	x
+2	two	y
+UPDATE federated.t1 SET b= CONCAT(b, '!');
+SELECT * FROM federated.t1 ORDER BY i;
+i	v	b
+1	one	x!
+2	two	y!
+connection slave;
+DROP TABLE federated.t1;
+connection master;
+DROP TABLE federated.t1;
+connection master;
+DROP TABLE IF EXISTS federated.t1;
+DROP DATABASE IF EXISTS federated;
+connection slave;
+DROP TABLE IF EXISTS federated.t1;
+DROP DATABASE IF EXISTS federated;

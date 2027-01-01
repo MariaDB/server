@@ -6,6 +6,7 @@
 /* COPYRIGHT:                                                           */
 /* ----------                                                           */
 /*  (C) Copyright to the author Olivier BERTRAND          2007-2017     */
+/*  Copyright (c) 2026, MariaDB plc.                                    */
 /*                                                                      */
 /* WHAT THIS PROGRAM DOES:                                              */
 /* -----------------------                                              */
@@ -189,6 +190,14 @@ PQRYRES MyColumns(PGLOBAL g, THD *thd, const char *host, const char *db,
       myc.Close();
       return NULL;
       } // endif n
+
+    if (myc.m_Fields < 9) {
+      snprintf(g->Message, sizeof(g->Message),
+               "Wrong number of columns in SHOW FULL COLUMNS: %d",
+               myc.m_Fields);
+      myc.Close();
+      return NULL;
+      } // endif m_Fields
 
     /********************************************************************/
     /*  Get the size of the name and default columns.                   */
@@ -853,7 +862,7 @@ int MYSQLC::Fetch(PGLOBAL g, int pos)
 /***********************************************************************/
 char *MYSQLC::GetCharField(int i)
   {
-  if (m_Res && m_Row) {
+  if (m_Res && m_Row && i >= 0 && i < m_Fields) {
 #if defined(_DEBUG)
 //  MYSQL_FIELD *fld = mysql_fetch_field_direct(m_Res, i);
 #endif   // _DEBUG

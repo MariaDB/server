@@ -1,0 +1,29 @@
+# DELETE from a ZIP table
+CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS FILE_NAME='t1.zip' OPTION_LIST='ENTRY=t1.dos' ZIPPED=1;
+INSERT INTO t1 VALUES (1);
+CREATE TABLE t2 (fn VARCHAR(256) NOT NULL) ENGINE=CONNECT TABLE_TYPE=ZIP FILE_NAME='t1.zip';
+DELETE FROM t2;
+ERROR HY000: Got error 122 'Delete not enabled for ZIP tables' from CONNECT
+SELECT * FROM t2;
+fn
+t1.dos
+SELECT * FROM t1;
+a
+1
+DROP TABLE t1, t2;
+# An index that cannot be remade must not be used with its old positions
+CREATE TABLE t1 (a INT NOT NULL, b INT NOT NULL, UNIQUE KEY(a)) ENGINE=CONNECT TABLE_TYPE=FIX;
+Warnings:
+Warning	1105	No file name. Table will use t1.fix
+INSERT INTO t1 VALUES (1,1),(2,2),(3,3);
+UPDATE t1 IGNORE INDEX (a) SET a=1 WHERE b=3;
+Warnings:
+Warning	1105	Index is not unique
+SELECT * FROM t1 IGNORE INDEX (a);
+a	b
+1	1
+2	2
+1	3
+SELECT * FROM t1 FORCE INDEX (a) WHERE a=3;
+ERROR HY000: Got error 122 'Open error 2 in mode rb on MYSQLTEST_VARDIR/mysqld.1/data/test/t1.fnx: No such file or directory' from CONNECT
+DROP TABLE t1;

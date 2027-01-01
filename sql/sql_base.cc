@@ -1988,7 +1988,7 @@ bool open_table(THD *thd, TABLE_LIST *table_list, Open_table_context *ot_ctx)
   DBUG_ASSERT(!table_list->table);
 
   /* an open table operation needs a lot of the stack space */
-  if (check_stack_overrun(thd, STACK_MIN_SIZE_FOR_OPEN, (uchar *)&alias))
+  if (check_stack_overrun(thd, STACK_MIN_SIZE_FOR_OPEN, &table))
     DBUG_RETURN(TRUE);
 
   if (!(flags & MYSQL_OPEN_IGNORE_KILLED) && thd->killed)
@@ -5885,6 +5885,10 @@ bool open_and_lock_tables(THD *thd, const DDL_options_st &options,
                   my_sleep(6000000);
                   thd->proc_info= old_proc_info;});
 
+  /* Galera DML TOI: all tables are open, none is locked yet */
+  if (WSREP_START_PENDING_TOI(thd, tables))
+    goto err;
+
   if (lock_tables(thd, tables, counter, flags))
     goto err;
 
@@ -9237,10 +9241,14 @@ static bool vers_update_or_validate_fields(TABLE *table)
   MYSQL_TIME ltime;
 
   /*
-     Inserting the history row directly, check ROW_START < ROW_END and
-     ROW_START is non-zero.
+     Inserting the history row directly, check ROW_START <= ROW_END and
+     ROW_START is non-zero. The server itself keeps history rows with
+     ROW_START = ROW_END (e.g. DELETE at the timestamp of the INSERT), so
+     they must be accepted to load a dump back. The current row must still
+     have ROW_START < ROW_END.
   */
-  if ((row_start->cmp(row_start->ptr, row_end->ptr) < 0) &&
+  int cmp= row_start->cmp(row_start->ptr, row_end->ptr);
+  if ((cmp < 0 || (cmp == 0 && !row_end->is_max())) &&
       !row_start->get_date(&ltime, Datetime::Options(
          TIME_NO_ZERO_DATE, time_round_mode_t(time_round_mode_t::FRAC_NONE))))
     return 0;

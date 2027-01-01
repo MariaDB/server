@@ -40,6 +40,7 @@
 #include "discover.h"
 #include "mdl.h"                 // MDL_wait_for_graph_visitor
 #include "sql_view.h"
+#include "sql_insert.h"         // vers_insert_history_row
 #include "rpl_filter.h"
 #include "sql_cte.h"
 #include "ha_sequence.h"
@@ -6094,6 +6095,7 @@ void TABLE::init(THD *thd, TABLE_LIST *tl)
   null_row= 0;
   maybe_null= 0;
   force_index= 0;
+  force_index_join= 0;
   force_index_order= 0;
   force_index_group= 0;
   status= STATUS_NO_RECORD;
@@ -8706,6 +8708,126 @@ void TABLE::restore_blob_values(String *blob_storage, bool with_stored)
 }
 
 
+/**
+  Find if UPDATE, multi-table UPDATE or INSERT ... ON DUPLICATE KEY UPDATE
+  changes the current row of a TIMESTAMP versioned table.
+
+  The row is the same if it already has the ROW_START of the statement
+  (e.g. an earlier statement with a fixed @@timestamp) and the assigned
+  columns have the same values. Some engines find it too and
+  ha_update_row() returns HA_ERR_RECORD_IS_THE_SAME, but others do not.
+
+  ROW_START of record[0] is changed for the comparison and restored.
+
+  @retval true   the row changes
+  @retval false  the row is the same
+*/
+
+bool TABLE::vers_timestamp_record_is_changed()
+{
+  DBUG_ASSERT(versioned_write(VERS_TIMESTAMP));
+  Field *row_start= vers_start_field();
+  /*
+    ROW_START has an explicit value if the statement assigns it, which a
+    multi-table UPDATE does not reject: the value is stored (MDEV-44415).
+    The engine decides if the row is changed.
+  */
+  if (row_start->has_explicit_value() || compare_record_fields())
+    return true;
+  /*
+    The new ROW_START is the time of the statement. It is not always in the
+    record yet: multi_update::do_updates() sets the system fields after the
+    comparison. Put it into the record to compare with the old value, and
+    restore the record.
+  */
+  uchar *new_ptr= row_start->ptr;
+  uchar *old_ptr= new_ptr + s->rec_buff_length;
+  uchar saved[STRING_BUFFER_TIMESTAMP_BINARY_SIZE];
+  DBUG_ASSERT(row_start->pack_length() <= sizeof(saved));
+  memcpy(saved, new_ptr, row_start->pack_length());
+  if (row_start->set_time())
+    DBUG_ASSERT(0);
+  bool changed= memcmp(new_ptr, old_ptr, row_start->pack_length()) != 0;
+  memcpy(new_ptr, saved, row_start->pack_length());
+  return changed;
+}
+
+
+/**
+  Find if the row of UPDATE, multi-table UPDATE or INSERT ... ON DUPLICATE
+  KEY UPDATE is changed, before the engine is asked to update it.
+
+  A row that has not changed is not updated: the records are compared if
+  they are comparable, and the row of a TIMESTAMP versioned table is found
+  to be the same by vers_timestamp_record_is_changed(). Otherwise the row
+  is assumed to be changed. Some engines find an unchanged row themselves
+  and ha_update_row() returns HA_ERR_RECORD_IS_THE_SAME; others update it.
+
+  @param can_compare_record  the result of records_are_comparable(): the
+                             records can be compared
+
+  @retval true   the row changes
+  @retval false  the row is the same
+*/
+
+bool TABLE::record_is_changed(bool can_compare_record)
+{
+  if (can_compare_record)
+    return compare_record_fields();
+  if (versioned_write(VERS_TIMESTAMP))
+    return vers_timestamp_record_is_changed();
+  return true;
+}
+
+
+/**
+  Inserts the history row of a TIMESTAMP versioned table, if it has a
+  lifetime (ROW_START < ROW_END): saves the new row (record[0]) into
+  record[2], calls vers_insert_history_row() and restores the new row.
+
+  @param inserted  if not NULL, it is increased if the history row is written
+
+  @return the error of ha_write_row(), or 0
+*/
+
+int TABLE::vers_timestamp_insert_history_row(ha_rows *inserted)
+{
+  bool written;
+  store_record(this, record[2]);
+  int error= ::vers_insert_history_row(this, &written);
+  restore_record(this, record[2]);
+  if (!error && written && inserted)
+    ++*inserted;
+  return error;
+}
+
+
+/**
+  Adds the history row of an updated row of a versioned table to counter.
+
+  With TIMESTAMP versioning the server inserts the history row, and counts it
+  if it is written (see vers_timestamp_insert_history_row()).
+
+  With TRX_ID versioning the engine writes the history row by itself and does
+  not report it. It does not write it if the transaction has versioned the
+  row already, so the row is counted also when no history row is written
+  (MDEV-44157).
+
+  @param counter  increased by the history row
+
+  @return the error of ha_write_row(), or 0
+*/
+
+int TABLE::vers_count_insert_history_row(ha_rows *counter)
+{
+  if (versioned(VERS_TIMESTAMP))
+    return vers_timestamp_insert_history_row(counter);
+  DBUG_ASSERT(versioned(VERS_TRX_ID));
+  ++*counter;
+  return 0;
+}
+
+
 /*
   Move Field_blob::value of all blob fields, normal and generated (virtual
   and stored), into blob_storage, leaving value empty. Unlike
@@ -9894,29 +10016,18 @@ int TABLE::period_make_insert(Item *src, Field *dst)
     res= triggers->process_triggers(thd, TRG_EVENT_INSERT,
                                     TRG_ACTION_BEFORE, true, &trg_skip_row);
 
-  if (trg_skip_row)
-  {
-    if (blob_storage)
-    {
-      restore_all_blob_values(blob_storage);
-      my_safe_afree(blob_storage, blob_storage_size);
-    }
-    restore_record(this, record[1]);
-    return false;
-  }
-
   /*
     Re-calculate virtual fields to cater for cases when base columns are
     updated by the trigger, like fill_record_n_invoke_before_triggers()
     does for a plain INSERT.
   */
-  if (likely(!res) && triggers && vfield)
+  if (likely(!res) && !trg_skip_row && triggers && vfield)
     res= update_virtual_fields(file, VCOL_UPDATE_FOR_WRITE);
 
-  if (likely(!res))
+  if (likely(!res) && !trg_skip_row)
     res = file->ha_write_row(record[0]);
 
-  if (likely(!res) && triggers)
+  if (likely(!res) && !trg_skip_row && triggers)
     res= triggers->process_triggers(thd, TRG_EVENT_INSERT,
                                     TRG_ACTION_AFTER, true, nullptr);
 
@@ -10702,7 +10813,7 @@ bool TABLE_LIST::change_refs_to_fields()
 
 void TABLE_LIST::set_lock_type(THD *thd, enum thr_lock_type lock)
 {
-  if (check_stack_overrun(thd, STACK_MIN_SIZE, (uchar *)&lock))
+  if (check_stack_overrun(thd, STACK_MIN_SIZE, &lock))
     return;
   /* we call it only when table is opened and it is "leaf" table*/
   DBUG_ASSERT(table);

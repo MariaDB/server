@@ -6,6 +6,7 @@
 /* COPYRIGHT:                                                          */
 /* ----------                                                          */
 /*  (C) Copyright to the author Olivier BERTRAND          2016-2020    */
+/*  Copyright (c) 2013, 2026, MariaDB plc.                             */
 /*                                                                     */
 /* WHAT THIS PROGRAM DOES:                                             */
 /* -----------------------                                             */
@@ -214,7 +215,8 @@ static bool ZipFiles(PGLOBAL g, ZIPUTIL *zutp, PCSZ pat, char *buf)
 
 #else   // !_WIN32
 	struct stat fileinfo;
-	char   fn[FN_REFLEN], direc[FN_REFLEN], pattern[FN_HEADLEN], ftype[FN_EXTLEN];
+	char   fn[_MAX_PATH], direc[_MAX_DIR], ftype[_MAX_EXT];
+	char   pattern[_MAX_FNAME + _MAX_EXT];
 	DIR   *dir;
 	struct dirent *entry;
 
@@ -228,9 +230,13 @@ static bool ZipFiles(PGLOBAL g, ZIPUTIL *zutp, PCSZ pat, char *buf)
 	} // endif dir
 
 	while ((entry = readdir(dir))) {
-		snprintf(fn, sizeof(fn), "%s%s", direc, entry->d_name);
-
-		if (lstat(fn, &fileinfo) < 0) {
+		if ((size_t)snprintf(fn, sizeof(fn), "%s%s", direc, entry->d_name)
+		    >= sizeof(fn)) {
+			snprintf(g->Message, sizeof(g->Message), "Path too long: %s",
+			         entry->d_name);
+			closedir(dir);
+			return true;
+		} else if (lstat(fn, &fileinfo) < 0) {
 			snprintf(g->Message, sizeof(g->Message), "%s: %s", fn, strerror(errno));
 			closedir(dir);
 			return true;
@@ -751,6 +757,13 @@ bool UNZIPUTL::openEntry(PGLOBAL g)
 		return true;
 	}	// endif rc
 
+	// The size is read from the zip file and is kept in an int later
+	if (finfo.uncompressed_size >= INT_MAX32) {
+		snprintf(g->Message, sizeof(g->Message), "Entry %s is too big", fn);
+		unzCloseCurrentFile(zipfile);
+		return true;
+	}	// endif size
+
 	size = finfo.uncompressed_size;
 
 	try {
@@ -820,8 +833,14 @@ UNZFAM::UNZFAM(PUNZFAM txfp) : MAPFAM(txfp)
 /***********************************************************************/
 int UNZFAM::GetFileLength(PGLOBAL g)
 {
-	int len = (zutp && zutp->entryopen) ? (int)(Top - Memory)
-		                                  : TXTFAM::GetFileLength(g) * 3;
+	int len;
+
+	if (zutp && zutp->entryopen)
+		len = (int)(Top - Memory);
+	else {
+		len = TXTFAM::GetFileLength(g);
+		len = (len > INT_MAX32 / 3) ? INT_MAX32 : len * 3;
+	}	// endif zutp
 
 	if (trace(1))
 		htrc("Zipped file length=%d\n", len);
@@ -842,7 +861,8 @@ int UNZFAM::Cardinality(PGLOBAL g)
 
 	if (len) {
 		// Estimated ???
-		card = (len / (int)Lrecl) * 2;
+		card = len / (int)Lrecl;
+		card = (card > INT_MAX32 / 2) ? INT_MAX32 : card * 2;
 		card = card ? card : 10;				// Lrecl can be too big 
 	} else
 		card = 0;
@@ -900,14 +920,14 @@ int UNZFAM::ReadBuffer(PGLOBAL g)
 {
 	int rc, len;
 
-	// Are we at the end of the memory
-	if (Mempos >= Top) {
+	// Are we at the end of the memory, skip empty entries
+	while (Mempos >= Top) {
 		if ((rc = zutp->nextEntry(g)) != RC_OK)
 			return rc;
 
 		Mempos = Memory = zutp->memory;
 		Top = Memory + zutp->size;
-	}	// endif Mempos
+	}	// endwhile Mempos
 
 #if 0
 	if (!Placed) {
@@ -945,15 +965,10 @@ int UNZFAM::ReadBuffer(PGLOBAL g)
 #endif
 
 	// Immediately calculate next position (Used by DeleteDB)
-	while (*Mempos++ != '\n');        // What about Unix ???
+	if ((len = NextLine(g, Fpos, Top, &Mempos)) < 0)
+		return RC_FX;
 
 	// Set caller line buffer
-	len = (Mempos - Fpos) - 1;
-
-	// Don't rely on ENDING setting
-	if (len > 0 && *(Mempos - 2) == '\r')
-		len--;             // Line ends by CRLF
-
 	memcpy(Tdbp->GetLine(), Fpos, len);
 	Tdbp->GetLine()[len] = '\0';
 	return RC_OK;
@@ -1026,7 +1041,7 @@ int UZXFAM::Cardinality(PGLOBAL g)
 		snprintf(g->Message, sizeof(g->Message), MSG(NOT_FIXED_LEN), zutp->fn, len, Lrecl);
 
 	// Set number of blocks for later use
-	Block = (card > 0) ? (card + Nrec - 1) / Nrec : 0;
+	Block = (card > 0) ? (int)(((longlong)card + Nrec - 1) / Nrec) : 0;
 	return card;
 } // end of Cardinality
 
@@ -1214,7 +1229,7 @@ int UZDFAM::Cardinality(PGLOBAL g)
 	card = Records;
 
 	// Set number of blocks for later use
-	Block = (card > 0) ? (card + Nrec - 1) / Nrec : 0;
+	Block = (card > 0) ? (int)(((longlong)card + Nrec - 1) / Nrec) : 0;
 	return card;
 } // end of Cardinality
 

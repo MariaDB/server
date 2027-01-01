@@ -2,6 +2,7 @@
 /*  Name: TABLE.H    Version 2.4                                       */
 /*                                                                     */
 /*  (C) Copyright to the author Olivier BERTRAND          1999-2017    */
+/*  Copyright (c) 2013, 2026, MariaDB plc.                             */
 /*                                                                     */
 /*  This file contains the TBX, OPJOIN and TDB class definitions.      */
 /***********************************************************************/
@@ -42,6 +43,7 @@ typedef class CATCOL *PCATCOL;
 /*  Definition of class TDB with all its method functions.             */
 /***********************************************************************/
 class DllExport TDB: public BLOCK {     // Table Descriptor Block.
+  friend RCODE CntDeleteRow(PGLOBAL, PTDB, bool);
  public:
   // Constructors
   TDB(PTABDEF tdp = NULL);

@@ -2,6 +2,7 @@
 /*  Name: bson.cpp   Version 1.0                                       */
 /*                                                                     */
 /*  (C) Copyright to the author Olivier BERTRAND          2020         */
+/*  (C) Copyright MariaDB plc                             2026         */
 /*                                                                     */
 /*  This file contains the BJSON classes functions.                    */
 /***********************************************************************/
@@ -176,7 +177,7 @@ PBVAL BDOC::ParseJson(PGLOBAL g, char* js, size_t lng)
     GetMsg(g);
     bvp = NULL;
   } catch (const char* msg) {
-    strcpy(g->Message, msg);
+    strmake(g->Message, msg, sizeof(g->Message) - 1);
     bvp = NULL;
   } // end catch
 
@@ -641,9 +642,7 @@ PSZ BDOC::Serialize(PGLOBAL g, PBVAL bvp, char* fn, int pretty)
       fclose(fs);
       str = (err) ? NULL : strcpy(g->Message, "Ok");
     } else if (!err) {
-      str = ((JOUTSTR*)jp)->Strp;
-      jp->WriteChr('\0');
-      PlugSubAlloc(g, NULL, ((JOUTSTR*)jp)->N);
+      str = ((JOUTSTR*)jp)->Finalize();
     } else if (G->Message[0])
         strcpy(g->Message, "Error in Serialize");
       else
@@ -655,7 +654,7 @@ PSZ BDOC::Serialize(PGLOBAL g, PBVAL bvp, char* fn, int pretty)
     GetMsg(g);
     str = NULL;
   } catch (const char* msg) {
-    strcpy(g->Message, msg);
+    strmake(g->Message, msg, sizeof(g->Message) - 1);
     str = NULL;
   } // end catch
 
@@ -789,6 +788,7 @@ void* BJSON::BsonSubAlloc(size_t size)
 {
   PPOOLHEADER pph;                           /* Points on area header. */
   void* memp = G->Sarea;
+  size_t req = size;
 
   size = ((size + 3) / 4) * 4;       /* Round up size to multiple of 4 */
   pph = (PPOOLHEADER)memp;
@@ -796,11 +796,9 @@ void* BJSON::BsonSubAlloc(size_t size)
   xtrc(16, "SubAlloc in %p size=%zd used=%zd free=%zd\n",
     memp, size, pph->To_Free, pph->FreeBlk);
 
-  if (size > pph->FreeBlk) {   /* Not enough memory left in pool */
-    snprintf(G->Message, sizeof(G->Message),
-      "Not enough memory for request of %zd (used=%zd free=%zd)",
-      size, pph->To_Free, pph->FreeBlk);
-    xtrc(1, "BsonSubAlloc: %s\n", G->Message);
+  /* size < req if rounding up wrapped around */
+  if (size > pph->FreeBlk || size < req) {   /* Not enough memory left in pool */
+    PlugAreaFull(G, (size < req) ? req : size, pph);
 
     if (Throw)
       throw(1234);

@@ -1,0 +1,44 @@
+--source have_federatedx.inc
+--source include/have_debug.inc
+--source include/have_sequence.inc
+--source include/federated.inc
+
+--echo #
+--echo # MDEV-44590 ASAN heap-buffer-overflow in remote engines when a result set of a remote query has fewer columns than the local table
+--echo #
+connection slave;
+set @old_dbug=@@global.debug_dbug;
+create table federated.t1 (a int, b varchar(100), c varchar(100));
+insert federated.t1 values (1,'foo','bar');
+connection master;
+--replace_result $SLAVE_MYPORT SLAVE_PORT
+eval create table federated.t1 (a int, b varchar(100), c varchar(100)) engine=federated
+  connection='mysql://root@127.0.0.1:$SLAVE_MYPORT/federated/t1';
+set global federated_pushdown=1;
+let $error= ER_GET_ERRNO;
+
+let $query= select * from federated.t1;
+eval explain $query;
+eval $query;
+--source include/one_column.inc
+
+let $query= select * from (select * from federated.t1 limit 5) dt, seq_1_to_2;
+eval explain $query;
+eval $query;
+--source include/one_column.inc
+
+--echo # assisted discovery
+connection slave;
+set global debug_dbug='+d,send_one_column';
+connection master;
+--replace_result $SLAVE_MYPORT SLAVE_PORT
+--error ER_CONNECT_TO_FOREIGN_DATA_SOURCE
+eval create table federated.t2 engine=federated
+  connection='mysql://root@127.0.0.1:$SLAVE_MYPORT/federated/t1';
+connection slave;
+set global debug_dbug=@old_dbug;
+connection master;
+select * from federated.t1;
+set global federated_pushdown=default;
+--source include/federated_cleanup.inc
+--echo # End of 10.11 tests
