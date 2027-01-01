@@ -1324,3 +1324,21 @@ ADD UNIQUE INDEX(f3);
 drop table t1, t2;
 
 --echo # End of 10.11 tests
+
+--echo #
+--echo # MDEV-38348 Assertion `error != DB_FOREIGN_DUPLICATE_KEY' failed
+--echo # in ha_innobase::delete_row
+--echo #
+CREATE TABLE t1 (id INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE t2 (id INT PRIMARY KEY, f INT, v INT AS (IFNULL(f, 0)) VIRTUAL,
+  UNIQUE (v), FOREIGN KEY (f) REFERENCES t1 (id) ON DELETE SET NULL)
+ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1);
+INSERT INTO t2 (id, f) VALUES (1, 1), (2, NULL);
+--error ER_FOREIGN_DUPLICATE_KEY_WITH_CHILD_INFO
+DELETE FROM t1;
+SELECT * FROM t1;
+SELECT * FROM t2;
+DROP TABLE t2, t1;
+
+--echo # End of 11.4 tests

@@ -566,3 +566,66 @@ foreign key (sys_end) references t1(id)
 ERROR HY000: Can't create table `test`.`t2` (errno: 150 "Foreign key constraint is incorrectly formed")
 drop table t1;
 # End of 10.5 tests
+#
+# MDEV-38348 Assertion `error != DB_FOREIGN_DUPLICATE_KEY' failed
+# in ha_innobase::delete_row
+#
+create table t (y int unique, r int, f int, key(r),
+foreign key(f) references t (r) on delete set null)
+engine=innodb with system versioning;
+set timestamp= unix_timestamp('2013-01-31 09:00:00');
+insert into t values (1,0,0),(2,0,0),(3,0,0);
+delete from t;
+insert into t values (1,0,0),(2,0,0),(3,0,0);
+delete from t;
+ERROR 23000: Foreign key constraint for table 't', record '1' would lead to a duplicate entry in table 't', key 'y'
+set timestamp= default;
+select y, r, f from t;
+y	r	f
+1	0	0
+2	0	0
+3	0	0
+drop table t;
+# Two ON DELETE SET NULL actions change the same row in one statement
+create table t1 (id int primary key) engine=innodb;
+create table t2 (id int primary key, a int, b int,
+row_start SYS_DATATYPE as row start invisible,
+row_end SYS_DATATYPE as row end invisible,
+period for system_time(row_start, row_end),
+foreign key (a) references t1 (id) on delete set null,
+foreign key (b) references t1 (id) on delete set null)
+engine=innodb with system versioning;
+insert into t1 values (1), (2);
+insert into t2 values (1, 1, 2);
+delete from t1;
+ERROR 23000: Foreign key constraint for table 't1', record '2' would lead to a duplicate entry in table 't2', key 'PRIMARY'
+select * from t1;
+id
+1
+2
+select * from t2 for system_time all;
+id	a	b
+1	1	2
+drop table t2, t1;
+# The same with a system-versioned parent
+create table t1 (id int primary key) engine=innodb with system versioning;
+create table t2 (id int primary key, a int, b int,
+row_start SYS_DATATYPE as row start invisible,
+row_end SYS_DATATYPE as row end invisible,
+period for system_time(row_start, row_end),
+foreign key (a) references t1 (id) on delete set null,
+foreign key (b) references t1 (id) on delete set null)
+engine=innodb with system versioning;
+insert into t1 values (1), (2);
+insert into t2 values (1, 1, 2);
+delete from t1;
+ERROR 23000: Foreign key constraint for table 't1', record '2' would lead to a duplicate entry in table 't2', key 'PRIMARY'
+select * from t1 for system_time all;
+id
+1
+2
+select * from t2 for system_time all;
+id	a	b
+1	1	2
+drop table t2, t1;
+# End of 11.4 tests

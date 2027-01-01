@@ -1253,3 +1253,24 @@ ADD UNIQUE INDEX(f3);
 ERROR HY000: Cannot delete rows from table which is parent in a foreign key constraint 't1_ibfk_1' of table 't1'
 drop table t1, t2;
 # End of 10.11 tests
+#
+# MDEV-38348 Assertion `error != DB_FOREIGN_DUPLICATE_KEY' failed
+# in ha_innobase::delete_row
+#
+CREATE TABLE t1 (id INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE t2 (id INT PRIMARY KEY, f INT, v INT AS (IFNULL(f, 0)) VIRTUAL,
+UNIQUE (v), FOREIGN KEY (f) REFERENCES t1 (id) ON DELETE SET NULL)
+ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1);
+INSERT INTO t2 (id, f) VALUES (1, 1), (2, NULL);
+DELETE FROM t1;
+ERROR 23000: Foreign key constraint for table 't1', record '1' would lead to a duplicate entry in table 't2', key 'v'
+SELECT * FROM t1;
+id
+1
+SELECT * FROM t2;
+id	f	v
+1	1	1
+2	NULL	0
+DROP TABLE t2, t1;
+# End of 11.4 tests
