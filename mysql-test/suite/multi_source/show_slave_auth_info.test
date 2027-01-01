@@ -57,6 +57,7 @@ while ($rpl_server_number)
 }
 
 # MDEV-20601 Make REPLICA a synonym for SLAVE in SQL statements
+--sorted_result
 --replace_result $SERVER_MYPORT_3 SERVER_MYPORT_3 $SERVER_MYPORT_4 SERVER_MYPORT_4
 SHOW REPLICA HOSTS;
 
