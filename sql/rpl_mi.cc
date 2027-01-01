@@ -1059,6 +1059,7 @@ Master_info_index::Master_info_index()
 
   bzero((char*) &index_file, sizeof(index_file));
   index_file.file= -1;
+  freeing= false;
 }
 
 
@@ -1073,6 +1074,7 @@ Master_info_index::Master_info_index()
 void Master_info_index::free_connections()
 {
   mysql_mutex_assert_owner(&LOCK_active_mi);
+  freeing= true;
   my_hash_reset(&master_info_hash);
 }
 
@@ -1083,6 +1085,7 @@ void Master_info_index::free_connections()
 
 Master_info_index::~Master_info_index()
 {
+  freeing= true;
   my_hash_free(&master_info_hash);
   end_io_cache(&index_file);
   if (index_file.file >= 0)
@@ -1146,6 +1149,9 @@ bool Master_info_index::init_all_master_info()
     char buf_master_info_file[FN_REFLEN];
     char buf_relay_log_info_file[FN_REFLEN];
 
+    if (unlikely(abort_loop))
+      break;
+
     connection_name.str=    sign;
     connection_name.length= strlen(sign);
     if (!(mi= new Master_info(&connection_name, relay_log_recovery)) ||
@@ -1181,7 +1187,13 @@ bool Master_info_index::init_all_master_info()
       {
         /* Master_info is not in HASH; Add it */
         if (master_info_index->add_master_info(mi, FALSE))
+        {
+          end_master_info(mi);
+          end_relay_log_info(&mi->rli);
+          mi->unlock_slave_threads();
+          delete mi;
           goto error;
+        }
         succ_num++;
         mi->unlock_slave_threads();
       }
@@ -1218,10 +1230,16 @@ bool Master_info_index::init_all_master_info()
 
       /* Master_info was not registered; add it */
       if (master_info_index->add_master_info(mi, FALSE))
+      {
+        end_master_info(mi);
+        end_relay_log_info(&mi->rli);
+        mi->unlock_slave_threads();
+        delete mi;
         goto error;
+      }
       succ_num++;
 
-      if (!opt_skip_slave_start)
+      if (!opt_skip_slave_start && !abort_loop)
       {
         if (start_slave_threads(current_thd,
                                 1 /* need mutex */,
@@ -1442,11 +1460,18 @@ bool Master_info_index::check_duplicate_master_info(LEX_CSTRING *name_arg,
 bool Master_info_index::add_master_info(Master_info *mi, bool write_to_file)
 {
   /*
-    We have to protect against shutdown to ensure we are not calling
-    my_hash_insert() while my_hash_free() is in progress
+    Protect against calling my_hash_insert() while my_hash_reset() or
+    my_hash_free() is in progress (free_key_master_info() temporarily
+    releases LOCK_active_mi), or for runtime CHANGE MASTER once shutdown
+    has begun. Return an error instead of pretending the entry was
+    inserted. During startup (write_to_file == FALSE, !freeing), entries
+    must still be inserted even if abort_loop is set so active_mi != NULL
+    holds and shutdown frees them cleanly.
   */
-  if (unlikely(abort_loop) ||
-      !my_hash_insert(&master_info_hash, (uchar*) mi))
+  if (unlikely(freeing || (write_to_file && abort_loop)))
+    return TRUE;
+
+  if (!my_hash_insert(&master_info_hash, (uchar*) mi))
   {
     if (global_system_variables.log_warnings > 2)
       sql_print_information("Added new Master_info '%.*s' to hash table",

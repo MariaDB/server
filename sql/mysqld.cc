@@ -6128,6 +6128,15 @@ int mysqld_main(int argc, char **argv)
   /* Copy default global rpl_filter to global_rpl_filter */
   copy_filter_setting(global_rpl_filter, get_or_create_rpl_filter("", 0));
 
+#ifndef _WIN32
+  DBUG_EXECUTE_IF("sigterm_before_init_slave",
+                  {
+                    kill(getpid(), SIGTERM);
+                    while (!abort_loop)
+                      my_sleep(1000);
+                  });
+#endif
+
   /*
     init_slave() must be called after the thread keys are created.
     Some parts of the code (e.g. SHOW STATUS LIKE 'slave_running' and other
@@ -6138,6 +6147,9 @@ int mysqld_main(int argc, char **argv)
   {
     unireg_abort(1);
   }
+
+  if (unlikely(abort_loop))
+    goto shutdown;
 
   if (opt_init_file && *opt_init_file)
   {
@@ -6196,6 +6208,8 @@ int mysqld_main(int argc, char **argv)
 
   run_main_loop();
 
+shutdown:
+  disable_log_notes= 0;
   /* Shutdown requested */
   {
     char *user= shutdown_user.load(std::memory_order_relaxed);

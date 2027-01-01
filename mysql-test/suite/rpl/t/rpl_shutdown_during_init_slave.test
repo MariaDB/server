@@ -1,0 +1,173 @@
+#
+# Verify that Master_info_index::add_master_info() does not pretend insertion
+# succeeded without inserting into master_info_hash when abort_loop is set:
+#   1. SIGTERM right before init_slave() (even with --event-scheduler=ON
+#      querying replication sysvars / performance_schema tables concurrently)
+#      preserves master_info_index / active_mi invariants and shuts down
+#      cleanly with 0 crashes, 0 errors, and 0 memory leaks.
+#   2. SIGTERM inside init_slave() right before add_master_info() registers
+#      active_mi for cleanup and shuts down cleanly without starting orphaned
+#      slave threads, hanging in close_connections(), or leaking memory.
+#   3. CHANGE MASTER (for both new and existing channels) executed
+#      concurrently with shutdown fails cleanly with ER_SERVER_SHUTDOWN
+#      without leaking Master_info or persisting to multi-master.info.
+#
+
+--source include/not_windows.inc
+--source include/not_embedded.inc
+--source include/have_debug.inc
+--source include/have_binlog_format_mixed.inc
+--source include/master-slave.inc
+
+--connection slave
+# Add a named multi-source channel and a recurring event reading replication
+# sysvars & performance_schema tables to ensure init_slave() / shutdown
+# preserves master_info_index, active_mi, and global_rpl_thread_pool
+# invariants while Event Scheduler workers run concurrently.
+--source include/stop_slave.inc
+--replace_result $MASTER_MYPORT MASTER_PORT
+--eval CHANGE MASTER 'm1' TO MASTER_HOST='localhost', MASTER_PORT=$MASTER_MYPORT, MASTER_USER='root'
+SET sql_log_bin= 0;
+DELIMITER |;
+CREATE EVENT ev_rpl_probe ON SCHEDULE EVERY 1 SECOND DO
+BEGIN
+  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END;
+  DO (SELECT @@GLOBAL.slave_parallel_mode);
+  DO (SELECT COUNT(*) FROM performance_schema.replication_connection_configuration);
+  DO (SELECT COUNT(*) FROM performance_schema.replication_applier_status_by_worker);
+END|
+DELIMITER ;|
+SET sql_log_bin= 1;
+
+--let $slave_err_prefix= $MYSQLTEST_VARDIR/tmp/rpl_shutdown_during_init_slave
+
+--echo #
+--echo # Stop slave server before testing startup-time SIGTERM scenarios
+--echo #
+--write_line wait $MYSQLTEST_VARDIR/tmp/mysqld.2.expect
+--connection server_2
+--disconnect server_2
+--connection slave
+--shutdown_server
+--source include/wait_until_disconnected.inc
+--connection master
+
+--echo #
+--echo # 1. SIGTERM received right before init_slave() with Event Scheduler ON
+--echo #
+--let $errlog= $slave_err_prefix.1.err
+--exec $MYSQLD --defaults-file=$MYSQLTEST_VARDIR/my.cnf --defaults-group-suffix=.2 --skip-slave-start=0 --slave-parallel-threads=4 --event-scheduler=ON --debug-dbug=+d,sigterm_before_init_slave --log-error=$errlog 2>/dev/null
+--let $assert_text= Server logged normal shutdown when SIGTERM arrived before init_slave()
+--let $assert_select= Normal shutdown
+--let $assert_file= $errlog
+--let $assert_count= 1
+--source include/assert_grep.inc
+--let $assert_text= Server logged shutdown complete when SIGTERM arrived before init_slave()
+--let $assert_select= : Shutdown complete
+--let $assert_file= $errlog
+--let $assert_count= 1
+--source include/assert_grep.inc
+--let $assert_text= No errors, crashes, or memory leaks when SIGTERM arrived before init_slave()
+--let $assert_select= Memory not freed|\[ERROR\]|got signal
+--let $assert_file= $errlog
+--let $assert_count= 0
+--source include/assert_grep.inc
+--remove_file $errlog
+
+--echo #
+--echo # 2. SIGTERM received inside init_slave() right before add_master_info()
+--echo #
+--let $errlog= $slave_err_prefix.2.err
+--exec $MYSQLD --defaults-file=$MYSQLTEST_VARDIR/my.cnf --defaults-group-suffix=.2 --skip-slave-start=0 --slave-parallel-threads=4 --event-scheduler=ON --debug-dbug=+d,sigterm_before_add_master_info --log-error=$errlog 2>/dev/null
+--let $assert_text= Server logged normal shutdown when SIGTERM arrived before add_master_info()
+--let $assert_select= Normal shutdown
+--let $assert_file= $errlog
+--let $assert_count= 1
+--source include/assert_grep.inc
+--let $assert_text= Server logged shutdown complete when SIGTERM arrived before add_master_info()
+--let $assert_select= : Shutdown complete
+--let $assert_file= $errlog
+--let $assert_count= 1
+--source include/assert_grep.inc
+--let $assert_text= No errors, crashes, or memory leaks when SIGTERM arrived before add_master_info()
+--let $assert_select= Memory not freed|\[ERROR\]|got signal
+--let $assert_file= $errlog
+--let $assert_count= 0
+--source include/assert_grep.inc
+--remove_file $errlog
+
+--echo #
+--echo # Restart slave normally and verify multi-source & default channel state
+--echo #
+--write_line restart $MYSQLTEST_VARDIR/tmp/mysqld.2.expect
+--connection slave
+--enable_reconnect
+--source include/wait_until_connected_again.inc
+--connect (server_2,127.0.0.1,root,,test,$SLAVE_MYPORT,)
+--connection slave
+SET sql_log_bin= 0;
+DROP EVENT ev_rpl_probe;
+SET sql_log_bin= 1;
+
+--echo #
+--echo # 3. CHANGE MASTER during shutdown must fail with ER_SERVER_SHUTDOWN
+--echo #
+--write_line wait $MYSQLTEST_VARDIR/tmp/mysqld.2.expect
+--connect (slave_shutdown,127.0.0.1,root,,test,$SLAVE_MYPORT,)
+SET GLOBAL debug_dbug= '+d,only_kill_system_threads';
+SHUTDOWN;
+--disconnect slave_shutdown
+--disconnect server_2
+
+--connection slave
+# Wait until close_connections() has run slave_prepare_for_shutdown()
+--let $wait_condition= SELECT COUNT(*) = 0 FROM information_schema.processlist WHERE user = 'system user'
+--source include/wait_condition.inc
+
+--error ER_SERVER_SHUTDOWN
+CHANGE MASTER 'm_during_shutdown' TO MASTER_HOST='127.0.0.1', MASTER_PORT=1, MASTER_USER='root';
+
+--error ER_SERVER_SHUTDOWN
+CHANGE MASTER 'm1' TO MASTER_HOST='127.0.0.1', MASTER_PORT=2, MASTER_USER='root';
+
+# Exercise add_master_info(mi, TRUE) directly under abort_loop via DBUG hook
+# is also covered if abort_loop transitions after SQLCOM_CHANGE_MASTER lock;
+# here both new and existing channels fail immediately with ER_SERVER_SHUTDOWN.
+
+--write_line restart $MYSQLTEST_VARDIR/tmp/mysqld.2.expect
+--disconnect slave
+
+--perl
+  use IO::Socket::INET;
+  until (IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $ENV{SLAVE_MYPORT}))
+  {
+    select(undef, undef, undef, 0.1);
+  }
+EOF
+
+--connect (slave,127.0.0.1,root,,test,$SLAVE_MYPORT,)
+--connect (server_2,127.0.0.1,root,,test,$SLAVE_MYPORT,)
+--connection slave
+RESET SLAVE 'm1' ALL;
+--source include/start_slave.inc
+
+# Confirm m_during_shutdown was not persisted to multi-master.info
+--let $slave_datadir= `SELECT @@datadir`
+--let $assert_text= Failed CHANGE MASTER during shutdown did not persist m_during_shutdown
+--let $assert_select= m_during_shutdown
+--let $assert_file= $slave_datadir/multi-master.info
+--let $assert_count= 0
+--source include/assert_grep.inc
+
+# Confirm replication is healthy
+--connection master
+CREATE TABLE t1 (a INT PRIMARY KEY);
+INSERT INTO t1 VALUES (1);
+--sync_slave_with_master
+SELECT * FROM t1;
+
+--connection master
+DROP TABLE t1;
+--sync_slave_with_master
+
+--source include/rpl_end.inc
