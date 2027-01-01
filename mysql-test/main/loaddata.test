@@ -808,3 +808,22 @@ select ST_AsText(p), chr from t2;
 drop table t1, t2;
 
 --echo # End of 10.5 tests
+
+--echo #
+--echo # MDEV 43968 Empty load terminator sentinel
+--echo #
+--disable_query_log
+CREATE TABLE load_byte_bounds (id INT AUTO_INCREMENT PRIMARY KEY, c VARBINARY(20));
+eval SELECT X'61FF620A' INTO DUMPFILE '$MYSQLTEST_VARDIR/tmp/load_byte_bounds_1';
+eval SELECT X'61FF62' INTO DUMPFILE '$MYSQLTEST_VARDIR/tmp/load_byte_bounds_2';
+eval LOAD DATA INFILE '$MYSQLTEST_VARDIR/tmp/load_byte_bounds_1' INTO TABLE load_byte_bounds CHARACTER SET binary FIELDS TERMINATED BY '' ENCLOSED BY '"' (c);
+eval LOAD DATA INFILE '$MYSQLTEST_VARDIR/tmp/load_byte_bounds_2' INTO TABLE load_byte_bounds CHARACTER SET binary FIELDS TERMINATED BY ',' LINES TERMINATED BY '' (c);
+--enable_query_log
+SELECT id, HEX(c), LENGTH(c) FROM load_byte_bounds ORDER BY id;
+--disable_query_log
+DROP TABLE load_byte_bounds;
+remove_file $MYSQLTEST_VARDIR/tmp/load_byte_bounds_1;
+remove_file $MYSQLTEST_VARDIR/tmp/load_byte_bounds_2;
+--enable_query_log
+
+--echo # End of 10.11 tests
