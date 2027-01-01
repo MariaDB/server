@@ -80,4 +80,109 @@ DROP USER mysqltest_1@localhost;
 DROP VIEW v1;
 DROP TABLE t1;
 
+--echo #
+--echo # MDEV-43957: Enforce SELECT privileges in DML RETURNING on views and tables
+--echo #
+CREATE DATABASE db_mdev43957;
+CREATE TABLE db_mdev43957.t1 (
+  id INT PRIMARY KEY AUTO_INCREMENT,
+  name VARCHAR(32),
+  secret VARCHAR(32) DEFAULT 'S'
+);
+INSERT INTO db_mdev43957.t1 (id, name, secret) VALUES (1, 'alice', 'topsecret');
+
+CREATE SQL SECURITY DEFINER VIEW db_mdev43957.v_def AS
+  SELECT id, name, secret FROM db_mdev43957.t1;
+CREATE SQL SECURITY INVOKER VIEW db_mdev43957.v_inv AS
+  SELECT id, name, secret FROM db_mdev43957.t1;
+
+CREATE USER u_mdev43957@localhost;
+GRANT INSERT, DELETE ON db_mdev43957.v_def TO u_mdev43957@localhost;
+GRANT INSERT, DELETE ON db_mdev43957.v_inv TO u_mdev43957@localhost;
+GRANT SELECT, INSERT, DELETE ON db_mdev43957.t1 TO u_mdev43957@localhost;
+
+connect (con_mdev43957, localhost, u_mdev43957,,);
+--error ER_COLUMNACCESS_DENIED_ERROR
+INSERT INTO db_mdev43957.v_def (id, name) VALUES (2, 'bob') RETURNING *;
+--error ER_COLUMNACCESS_DENIED_ERROR
+INSERT INTO db_mdev43957.v_def (id, name) VALUES (2, 'bob') RETURNING secret;
+--error ER_COLUMNACCESS_DENIED_ERROR
+REPLACE INTO db_mdev43957.v_def (id, name) VALUES (2, 'bob') RETURNING *;
+--error ER_COLUMNACCESS_DENIED_ERROR
+DELETE FROM db_mdev43957.v_def RETURNING *;
+--error ER_COLUMNACCESS_DENIED_ERROR
+DELETE FROM db_mdev43957.v_def RETURNING secret;
+--error ER_COLUMNACCESS_DENIED_ERROR
+INSERT INTO db_mdev43957.v_inv (id, name) VALUES (3, 'carol') RETURNING *;
+--error ER_COLUMNACCESS_DENIED_ERROR
+DELETE FROM db_mdev43957.v_inv RETURNING *;
+
+# Prepared statement re-execution after REVOKE SELECT on view
+connection root;
+GRANT SELECT ON db_mdev43957.v_def TO u_mdev43957@localhost;
+
+connection con_mdev43957;
+PREPARE ps_ret FROM 'INSERT INTO db_mdev43957.v_def (id, name) VALUES (?, ?) RETURNING *';
+PREPARE ps_expr FROM 'INSERT INTO db_mdev43957.v_def (id, name) VALUES (?, ?) RETURNING CONCAT(secret, ''!'')';
+PREPARE ps_cond FROM 'INSERT INTO db_mdev43957.v_def (id, name) VALUES (?, ?) RETURNING (secret = ''S'' AND id > 0)';
+PREPARE ps_subq FROM 'INSERT INTO db_mdev43957.v_def (id, name) VALUES (?, ?) RETURNING (SELECT secret)';
+SET @p_id= 10, @p_name= 'dave';
+EXECUTE ps_ret USING @p_id, @p_name;
+SET @p_id= 12, @p_name= 'dave2';
+EXECUTE ps_expr USING @p_id, @p_name;
+SET @p_id= 13, @p_name= 'dave3';
+EXECUTE ps_cond USING @p_id, @p_name;
+SET @p_id= 14, @p_name= 'dave4';
+EXECUTE ps_subq USING @p_id, @p_name;
+
+connection root;
+REVOKE SELECT ON db_mdev43957.v_def FROM u_mdev43957@localhost;
+
+connection con_mdev43957;
+SET @p_id= 11, @p_name= 'eve';
+--error ER_COLUMNACCESS_DENIED_ERROR
+EXECUTE ps_ret USING @p_id, @p_name;
+--error ER_COLUMNACCESS_DENIED_ERROR
+EXECUTE ps_expr USING @p_id, @p_name;
+--error ER_COLUMNACCESS_DENIED_ERROR
+EXECUTE ps_cond USING @p_id, @p_name;
+--error ER_COLUMNACCESS_DENIED_ERROR
+EXECUTE ps_subq USING @p_id, @p_name;
+
+# Partial column SELECT(id) must still deny secret in expressions and RETURNING *
+connection root;
+GRANT SELECT(id) ON db_mdev43957.v_def TO u_mdev43957@localhost;
+
+connection con_mdev43957;
+--error ER_COLUMNACCESS_DENIED_ERROR
+EXECUTE ps_ret USING @p_id, @p_name;
+--error ER_COLUMNACCESS_DENIED_ERROR
+EXECUTE ps_expr USING @p_id, @p_name;
+INSERT INTO db_mdev43957.v_def (id, name) VALUES (15, 'eve_ok') RETURNING CONCAT(id, '!');
+
+DEALLOCATE PREPARE ps_ret;
+DEALLOCATE PREPARE ps_expr;
+DEALLOCATE PREPARE ps_cond;
+DEALLOCATE PREPARE ps_subq;
+disconnect con_mdev43957;
+
+# Column-scoped base table INSERT ... RETURNING
+connection root;
+CREATE USER u_mdev43957_col@localhost;
+GRANT INSERT(name), SELECT(id) ON db_mdev43957.t1 TO u_mdev43957_col@localhost;
+
+connect (con_mdev43957_col, localhost, u_mdev43957_col,,);
+INSERT INTO db_mdev43957.t1 (name) VALUES ('frank') RETURNING id;
+--error ER_COLUMNACCESS_DENIED_ERROR
+INSERT INTO db_mdev43957.t1 (name) VALUES ('grace') RETURNING secret;
+--error ER_TABLEACCESS_DENIED_ERROR
+INSERT INTO db_mdev43957.t1 (name) VALUES ('heidi') RETURNING *;
+disconnect con_mdev43957_col;
+
+connection root;
+--disable_warnings
+DROP USER u_mdev43957@localhost, u_mdev43957_col@localhost;
+--enable_warnings
+DROP DATABASE db_mdev43957;
+
 set GLOBAL sql_mode=default;
