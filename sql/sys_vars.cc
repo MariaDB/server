@@ -67,6 +67,7 @@
 #include <ssl_compat.h>
 #ifdef WITH_WSREP
 #include "wsrep_mysqld.h"
+#include "wsrep_var.h"
 #endif
 
 #define PCRE2_STATIC 1             /* Important on Windows */
@@ -5882,7 +5883,13 @@ Sys_read_binlog_speed_limit(
        "read_binlog_speed_limit", "Maximum speed(KB/s) to read binlog from"
        " master (0 = no limit)",
        GLOBAL_VAR(opt_read_binlog_speed_limit), CMD_LINE(REQUIRED_ARG),
-       VALID_RANGE(0, ULONG_MAX), DEFAULT(0), BLOCK_SIZE(1));
+       VALID_RANGE(0, ULONG_MAX), DEFAULT(0), BLOCK_SIZE(1)
+#ifdef WITH_WSREP
+       ,NO_MUTEX_GUARD, NOT_IN_BINLOG,
+       ON_CHECK(wsrep_check_read_binlog_speed_limit),
+       ON_UPDATE(0)
+#endif
+       );
 
 static Sys_var_charptr Sys_slave_transaction_retry_errors(
        "slave_transaction_retry_errors", "Tells the slave thread to retry "

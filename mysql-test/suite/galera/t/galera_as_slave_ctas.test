@@ -79,3 +79,52 @@ call mtr.add_suppression("WSREP: unexpected async replication event: 0");
 
 --connection node_3
 RESET MASTER;
+
+#
+# MDEV-44531 : Galera - a node leaves the cluster after a CREATE TABLE ... SELECT of
+# an async master, when the link to the master is slow
+#
+
+--connection node_2
+SET GLOBAL read_binlog_speed_limit= 1;
+--disable_query_log
+--eval CHANGE MASTER TO MASTER_HOST='127.0.0.1', MASTER_USER='root', MASTER_PORT=$NODE_MYPORT_3, MASTER_SSL_VERIFY_SERVER_CERT=0
+--enable_query_log
+START SLAVE;
+--connection node_3
+CREATE TABLE t1 (a INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1), (2), (3);
+CREATE TABLE t2 ENGINE=InnoDB SELECT REPEAT('a', 3000) AS b FROM t1;
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't1';
+--source include/wait_condition.inc
+--let $wait_condition = SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't2';
+--source include/wait_condition.inc
+--let $wait_condition = SELECT COUNT(*) = 3 FROM t2;
+--source include/wait_condition.inc
+
+--let $n= query_get_value(SHOW STATUS LIKE 'wsrep_cluster_size', Value, 1)
+if ($n != 2)
+{
+  --die Node 1 left the cluster after a CREATE TABLE ... SELECT of the async master, which node 2 reads at 1 KB per second
+}
+SET GLOBAL read_binlog_speed_limit= DEFAULT;
+
+--connection node_3
+DROP TABLE t1, t2;
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 0 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't1';
+--source include/wait_condition.inc
+--let $wait_condition = SELECT COUNT(*) = 0 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't2';
+--source include/wait_condition.inc
+--connection node_1
+--let $wait_condition = SELECT COUNT(*) = 0 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't1';
+--source include/wait_condition.inc
+--let $wait_condition = SELECT COUNT(*) = 0 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't2';
+--source include/wait_condition.inc
+
+--connection node_2
+STOP SLAVE;
+RESET SLAVE ALL;
+--source include/galera_end.inc
