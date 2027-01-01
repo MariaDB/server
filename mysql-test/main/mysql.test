@@ -825,3 +825,48 @@ drop user ser@localhost;
 --echo MYSQL --ssl-verify-server-cert --disable-ssl -e "\\s"
 --replace_regex /^.[^S].*//
 --exec $MYSQL --ssl-verify-server-cert --disable-ssl -e "\\s"
+
+--echo #
+--echo # MDEV-39295 Wrong result with C style comment, 12.3 part
+--echo #
+
+--write_file $MYSQLTEST_VARDIR/tmp/hint_comments.sql
+select /*+ ' */ 1 as x;
+select /*+ " */ 2 as x;
+select /*+ ` */ 3 as x;
+select /*+ ; */ 4 as x;
+select /*+ # */ 5 as x;
+select /*+ -- */ 6 as x;
+select /*+ \! echo foo */ 7 as x;
+select /*+ \g \c \z */ 8 as x;
+select /*+ \C latin1 */ 9 as x, 2 as y;
+select /*+/ */ 10 as x;
+select /*+ */* from (select 11 as x) t;
+select /*+ /* */ 12 as x, '*/ \! echo bar # ' as y;
+select /*+ /*! */ 13 as x, '*/ \! echo bar # ' as y;
+select /*+ /*M! */ 14 as x, '*/ \! echo bar # ' as y;
+select /*+ /*+ */ 15 as x, '*/ \! echo bar # ' as y;
+select /*+ /*/ 16 as x, '*/ \! echo bar # ' as y;
+select /* /*+ ' */ 17 as x, '*/ \! echo bar # ' as y;
+select '/*+' as x, 18 as y, "/*+ ; */" as z;
+select 19 /*! + 1 /*+ ; */ + 1 */ as x;
+select 20 /*M! + 1 /*+ ' */ + 1 */ as x;
+select 21 /*!99999 + 1 /*+ x */ + 1 */ as x;
+select 22 /*! + 1 /*+ x */ \C latin1 */ as x, 2 as y;
+select 23 /*! + 1 /*+ ' */*/* 2 as x;
+select /*+
+' ;
+# x
+-- x
+\! echo foo
+quit
+*/ 24 as x;
+/*+
+quit
+*/ select 25 as x;
+EOF
+--exec $MYSQL --named-commands --disable-comments test 2>&1 < $MYSQLTEST_VARDIR/tmp/hint_comments.sql
+--exec $MYSQL --named-commands --enable-comments test 2>&1 < $MYSQLTEST_VARDIR/tmp/hint_comments.sql
+--remove_file $MYSQLTEST_VARDIR/tmp/hint_comments.sql
+
+--echo # End of 12.3 tests
