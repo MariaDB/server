@@ -21,6 +21,7 @@ class PIVAID : public CSORT {
   PIVAID(const char *tab,   const char *src,   const char *picol,
          const char *fncol, const char *skcol, const char *host, 
          const char *db,    const char *user,  const char *pwd,  int port);
+  ~PIVAID(void) override;
 
   // Methods
   PQRYRES MakePivotColumns(PGLOBAL g);
@@ -44,6 +45,7 @@ class PIVAID : public CSORT {
 	PCSZ    Skcol;                    // Skipped columns
   PVBLK   Rblkp;                    // The value block of the pivot column
   int     Port;                     // MySQL port number
+  PGLOBAL Gp;                       // Set when blocks may be allocated
   }; // end of class PIVAID
 
 /* -------------------------- PIVOT classes -------------------------- */

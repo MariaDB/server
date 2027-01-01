@@ -238,3 +238,32 @@ SELECT fn,uncsize,method FROM t4;
 fn	uncsize	method
 bios.json	6848	8
 DROP TABLE t1,t2,t3,t4;
+#
+# CONNECT: MAPFAM and UNZFAM overflow the line buffer
+#
+create table t1 (a varchar(200)) engine=connect table_type=dos file_name='long.zip' option_list='ENTRY=long.txt' zipped=1;
+insert into t1 values ('a'),(repeat('x', 200)),('b');
+select length(a) from t1;
+length(a)
+1
+200
+1
+drop table t1;
+create table t1 (a char(10)) engine=connect table_type=dos file_name='long.zip' option_list='ENTRY=long.txt' zipped=1;
+select * from t1;
+ERROR HY000: Got error 122 'New line is too long' from CONNECT
+drop table t1;
+#
+# MDEV-43471 CONNECT ZIPPED table OPTION_LIST Load= reads any server-readable file, ignoring secure_file_priv
+#
+create table t1 (a varchar(100) not null) engine=connect table_type=dos file_name='t1.zip' zipped=1 option_list='Load=SUITE_DIR/std_data/bios.json';
+ERROR HY000: The MariaDB server is running with the --secure-file-priv option so it cannot execute this statement
+create table t1 (a varchar(100) not null) engine=connect table_type=dos file_name='t1.zip' zipped=1 option_list='Load=SUITE_DIR/std_data/*.json,Mulentries=1';
+ERROR HY000: The MariaDB server is running with the --secure-file-priv option so it cannot execute this statement
+create table t1 (a int not null) engine=connect table_type=tbl table_list='t2' file_name='t1.zip' zipped=1 option_list='Load=bios.json';
+ERROR HY000: Load needs a file based table with a specified file name
+create table t1 (a int not null) engine=connect table_type=json connection='foo' zipped=1 option_list='Load=bios.json';
+ERROR HY000: Load needs a file based table with a specified file name
+create table t1 (a varchar(100) not null) engine=connect table_type=dos file_name='t1.zip' zipped=1 option_list='Load=..\\..\\..\\..\\..\\..\\foo';
+ERROR HY000: The MariaDB server is running with the --secure-file-priv option so it cannot execute this statement
+# End of 10.11 tests

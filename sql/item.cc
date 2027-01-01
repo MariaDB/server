@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2000, 2018, Oracle and/or its affiliates.
-   Copyright (c) 2010, 2022, MariaDB Corporation.
+   Copyright (c) 2010, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -1791,10 +1791,20 @@ String *Item_sp_variable::val_str(String *sp)
     Item_param class contain some more details on the topic.
   */
 
-  if (res != &str_value)
+  if (res == &str_value)
+    res->mark_as_const();
+  else if (!m_thd->lex->uses_stored_routines())
     str_value.set(res->ptr(), res->length(), res->charset());
   else
-    res->mark_as_const();
+  {
+    /*
+      A stored function in the same statement can assign to the variable
+      while the caller still uses the returned value.
+    */
+    if ((null_value= str_value.copy(*res)))
+      return NULL;
+    str_value.mark_as_const();
+  }
 
   return &str_value;
 }
@@ -3161,6 +3171,9 @@ Item_sp::free_call_ctx()
 void
 Item_sp::cleanup()
 {
+  delete sp_result_field;
+  sp_result_field= NULL;
+  sp_result_field_items= Item_args();
   m_sp= NULL;
   free_call_ctx();
   dummy_table->alias.free();
@@ -3326,6 +3339,7 @@ Item_sp::init_result_field(THD *thd, uint max_length, uint maybe_null,
   DBUG_ENTER("Item_sp::init_result_field");
 
   DBUG_ASSERT(m_sp != NULL);
+  DBUG_ASSERT(sp_result_field == NULL);
 
   /*
      A Field needs to be attached to a Table.
@@ -3338,30 +3352,6 @@ Item_sp::init_result_field(THD *thd, uint max_length, uint maybe_null,
   dummy_table->s->table_cache_key= empty_clex_str;
   dummy_table->s->table_name= Lex_ident_table(empty_clex_str);
   dummy_table->maybe_null= maybe_null;
-
-  if (sp_result_field) // Non-first execution
-  {
-    if (Field_row *field_row= dynamic_cast<Field_row*>(sp_result_field))
-    {
-      /*
-        At the end of the previous execution cleanup() was called for
-        all Item_field instances in sp_result_field_items, which set their
-        Item_field::field to nullptr. We need to restore them to pointers
-        to the Fields in the virtual table.
-      */
-      Virtual_tmp_table *tbl= field_row->virtual_tmp_table();
-      DBUG_ASSERT(tbl->s->fields == sp_result_field_items.argument_count());
-      for (uint i= 0; i < tbl->s->fields; i++)
-      {
-        Item *item= sp_result_field_items.arguments()[i];
-        Item_field *item_field= dynamic_cast<Item_field*>(item);
-        DBUG_ASSERT(item_field);
-        item_field->reset_field(tbl->field[i]);
-      }
-    }
-    DBUG_RETURN(FALSE);
-  }
-
 
   if (m_sp->m_return_field_def.is_column_type_ref())
   {
@@ -7404,6 +7394,39 @@ String *Item::check_well_formed_result(String *str, bool send_error)
                         hexbuf);
   }
   return str;
+}
+
+
+/**
+  Verifies that the input string value is well-formed according to
+  Item's character set.
+
+  Returns the length of the well-formed prefix in characters and
+  sets byte_length to the length of the well-formed prefix in bytes.
+
+  Optionally warns if the string is not well-formed
+
+  @param[in]  s            argument value, in collation.collation
+  @param[out] byte_length  byte length of the well-formed prefix
+  @param[in]  warn         whether to warn about ill-formed bytes
+*/
+size_t Item::well_formed_char_length(const String *s, size_t *byte_length,
+                                     bool warn) const
+{
+  CHARSET_INFO *cs= collation.collation;
+  Well_formed_prefix prefix(cs, s->ptr(), s->length());
+  *byte_length= prefix.length();
+  const char *pos= prefix.well_formed_error_pos();
+  if (pos && warn)
+  {
+    THD *thd= current_thd;
+    ErrConvString err(pos, (size_t) (s->end() - pos), &my_charset_bin);
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                        ER_INVALID_CHARACTER_STRING,
+                        ER_THD(thd, ER_INVALID_CHARACTER_STRING),
+                        cs->cs_name.str, err.ptr());
+  }
+  return prefix.char_length();
 }
 
 

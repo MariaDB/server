@@ -1,0 +1,79 @@
+# MDEV-44230 ASAN heap-buffer-overflow in PlugSubSet: CONNECT JSON table with LRECL=1
+CREATE TABLE t1 (a CHAR(1)) ENGINE=CONNECT TABLE_TYPE=JSON LRECL=1 OPTION_LIST='Pretty=0';
+Warnings:
+Warning	1105	No file name. Table will use t1.json
+INSERT INTO t1 VALUES ('b');
+ERROR HY000: Got error 122 'Not enough memory in Work area for request' from CONNECT
+DROP TABLE t1;
+# MDEV-44211 Abort (uncaught exception) in ha_connect::delete_row: DELETE by index from a CONNECT table when the work area is full
+CREATE TABLE t1 (a INT NOT NULL, KEY(a)) ENGINE=CONNECT TABLE_TYPE=DOS;
+Warnings:
+Warning	1105	No file name. Table will use t1.dos
+INSERT INTO t1 SELECT seq FROM seq_1_to_200000;
+SET connect_work_size=4194304;
+DELETE FROM t1 WHERE a>0 ORDER BY a DESC;
+ERROR HY000: Got error 122 'Not enough memory in Work area for request' from CONNECT
+SET connect_work_size=DEFAULT;
+# The failed DELETE is dropped as a whole, the index still matches the rows
+SELECT COUNT(*) FROM t1 IGNORE INDEX (a);
+COUNT(*)
+200000
+SELECT * FROM t1 WHERE a=77777;
+a
+77777
+DELETE FROM t1 WHERE a=77777;
+SELECT * FROM t1 WHERE a=77777;
+a
+SELECT * FROM t1 WHERE a=77778;
+a
+77778
+DROP TABLE t1;
+# MDEV-44256 Abort (uncaught exception) in TDBDOS::Cardinality: SHOW TABLE STATUS on a CONNECT table with a large LRECL and connect_exact_info=ON
+CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS LRECL=5000000;
+Warnings:
+Warning	1105	No file name. Table will use t1.dos
+INSERT INTO t1 VALUES (1);
+SET connect_exact_info=ON, connect_work_size=4194304;
+SELECT table_name, table_rows, table_comment FROM information_schema.tables WHERE table_schema='test';
+table_name	table_rows	table_comment
+t1	NULL	Got error 174 'Not enough memory in Work area for request' from CONNECT
+Warnings:
+Warning	1296	Got error 174 'Not enough memory in Work area for request' from CONNECT
+SET connect_exact_info=DEFAULT, connect_work_size=DEFAULT;
+SELECT * FROM t1;
+a
+1
+DROP TABLE t1;
+# MDEV-44257 Abort (uncaught exception) in ha_connect::MakeRecord: SELECT of a DATE column from a CONNECT table when the work area is full
+CREATE TABLE t1 (a DATE NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS LRECL=4200000;
+Warnings:
+Warning	1105	No file name. Table will use t1.dos
+INSERT INTO t1 VALUES ('2020-01-01');
+SELECT * FROM t1;
+a
+2020-01-01
+DROP TABLE t1;
+# The info of a table failed and the info of the next one freed its work area
+CREATE TABLE a1 (a CHAR(5) NOT NULL) ENGINE=CONNECT TABLE_TYPE=FIX FILE_NAME='a1.txt';
+CREATE TABLE a3 LIKE a1;
+CREATE TABLE a4 LIKE a1;
+CREATE TABLE a2 (a CHAR(5) NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS FILE_NAME='a2.txt';
+ALTER TABLE a2 ADD c2 CHAR(7) NOT NULL;
+SELECT x.table_name, x.table_rows, y.table_rows FROM information_schema.tables x
+JOIN information_schema.tables y ON x.table_name=y.table_name
+WHERE x.table_schema='test' AND y.table_schema='test' ORDER BY 1;
+table_name	table_rows	table_rows
+a1	NULL	NULL
+a2	0	0
+a3	NULL	NULL
+a4	NULL	NULL
+ALTER TABLE a2 ADD c1 CHAR(7) NOT NULL;
+SELECT x.table_name, x.table_rows, y.table_rows FROM information_schema.tables x
+JOIN information_schema.tables y ON x.table_name=y.table_name
+WHERE x.table_schema='test' AND y.table_schema='test' ORDER BY 1;
+table_name	table_rows	table_rows
+a1	NULL	NULL
+a2	0	0
+a3	NULL	NULL
+a4	NULL	NULL
+DROP TABLE a1, a2, a3, a4;

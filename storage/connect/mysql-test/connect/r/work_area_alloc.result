@@ -1,0 +1,29 @@
+# MDEV-44209 ASAN heap-buffer-overflow in PlugSubSet when CONNECT cannot allocate the new connect_work_size
+CREATE TABLE t1 (a INT) ENGINE=CONNECT TABLE_TYPE=DOS;
+Warnings:
+Warning	1105	No file name. Table will use t1.dos
+INSERT INTO t1 VALUES (1);
+SET connect_work_size=$max;
+SELECT * FROM t1;
+a
+1
+Warnings:
+Warning	1105	Work size too big, try setting a smaller value
+INSERT INTO t1 SELECT 2;
+Warnings:
+Warning	1105	Work size too big, try setting a smaller value
+SELECT * FROM t1;
+a
+1
+2
+Warnings:
+Warning	1105	Work size too big, try setting a smaller value
+SET connect_work_size=DEFAULT;
+DROP TABLE t1;
+# MDEV-44255 SIGSEGV in ha_connect::create when the CONNECT work area cannot be allocated
+connect  con1,localhost,root;
+SET connect_work_size=$max;
+CREATE TABLE t1 (a INT) ENGINE=CONNECT TABLE_TYPE=DOS;
+ERROR HY000: Cannot allocate the CONNECT work area
+disconnect con1;
+connection default;

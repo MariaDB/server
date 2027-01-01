@@ -1,0 +1,38 @@
+--source include/not_windows.inc
+let $MYSQLD_DATADIR= `select @@datadir`;
+
+--echo #
+--echo # MDEV-41277 ASAN stack-buffer-overflow _splitpath/PlugSetPath after Create table.. engine=Connect
+--echo #
+let $n= `select repeat('a', 254)`;
+eval create table t1 (a int not null) engine=connect table_type=dos file_name='$n';
+insert into t1 values (1),(2);
+select * from t1;
+alter table t1 comment='reopen';
+select * from t1;
+drop table t1;
+--remove_file $MYSQLD_DATADIR/test/$n
+
+--echo # long extension, index file
+let $n= `select repeat('b', 200)`;
+eval create table t1 (a int not null, key(a)) engine=connect table_type=fix file_name='t1.$n';
+insert into t1 values (1),(2);
+select * from t1 where a=2;
+drop table t1;
+--remove_file $MYSQLD_DATADIR/test/t1.$n
+
+--echo # absolute path, index file
+let $n= `select repeat('c', 240)`;
+evalp create table t1 (a int not null, key(a)) engine=connect table_type=fix file_name='$MYSQLD_DATADIR/test/$n.txt';
+insert into t1 values (1),(2);
+select * from t1 where a=2;
+drop table t1;
+--remove_file $MYSQLD_DATADIR/test/$n.txt
+
+--echo # directory listing
+let $n= `select repeat('d', 300)`;
+eval create table t1 (fname varchar(256) not null) engine=connect table_type=dir file_name='*$n';
+select * from t1;
+drop table t1;
+
+--echo # End of 10.11 tests

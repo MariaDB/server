@@ -39,6 +39,7 @@ SET GLOBAL DEBUG_DBUG = "-d,wsrep_async_slave_node_dropped_error";
 SET DEBUG_SYNC = "now SIGNAL sql_thread_continue";
 
 # Cleanup before restart
+--source include/galera_debug_sync_wait_resumed.inc
 SET DEBUG_SYNC = "RESET";
 SET GLOBAL DEBUG_DBUG = "";
 STOP SLAVE;

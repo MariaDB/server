@@ -1,0 +1,16 @@
+#
+# MDEV-42465 mariadb-dump mangled identifiers in big5, cp932, gbk and sjis
+#
+set names big5;
+create database `¤\`;
+use `¤\`;
+create table `¤`` (`¤_` int);
+insert into `¤`` values (1);
+use test;
+drop database `¤\`;
+select * from `¤\`.`¤``;
+¤_
+1
+drop database `¤\`;
+set names default;
+# End of 10.11 tests

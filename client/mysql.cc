@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2000, 2018, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2024, MariaDB Corporation.
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -2857,8 +2857,7 @@ static bool add_line(String &buffer, char *line, size_t line_length,
         out=line;
       }
     }
-    else if (*ml_comment && *ss_comment == SSC_NONE &&
-             inchar == '*' && *(pos + 1) == '/')
+    else if (*ml_comment && inchar == '*' && *(pos + 1) == '/')
     {
       if (preserve_comments)
       {
@@ -2879,9 +2878,10 @@ static bool add_line(String &buffer, char *line, size_t line_length,
     }      
     else
     {						// Add found char to buffer
-      if (!*in_string && inchar == '/' && pos[1] == '*')
+      if (!*ml_comment && *ss_comment != SSC_HINT && !*in_string &&
+          inchar == '/' && pos[1] == '*')
       {
-        if (pos[2] == '!')
+        if (pos[2] == '!' || (pos[2] == 'M' && pos[3] == '!'))
           *ss_comment= SSC_CONDITIONAL;
         else if (pos[2] == '+')
           *ss_comment= SSC_HINT;

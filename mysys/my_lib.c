@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2013, Oracle and/or its affiliates. All rights reserved.
-   Copyright (c) 2008, 2022, MariaDB Corporation.
+   Copyright (c) 2008, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -122,6 +122,11 @@ MY_DIR	*my_dir(const char *path, myf MyFlags)
   DBUG_ENTER("my_dir");
   DBUG_PRINT("my",("path: '%s' MyFlags: %lu",path,MyFlags));
 
+  if (strlen(path) > FN_REFLEN)
+  {
+    my_errno= ENAMETOOLONG;
+    goto err_open;
+  }
   tmp_file= directory_file_name(tmp_path, path);
 
   if (!(dirp= opendir(tmp_path)))
@@ -163,6 +168,12 @@ MY_DIR	*my_dir(const char *path, myf MyFlags)
 
     if (MyFlags & MY_WANT_STAT)
     {
+      if ((size_t) (tmp_file - tmp_path) + strlen(dp->d_name) >=
+          sizeof(tmp_path))
+      {
+        my_errno= ENAMETOOLONG;
+        goto error;
+      }
       mystat= &statbuf;
       bzero(mystat, sizeof(*mystat));
       (void) strmov(tmp_file, dp->d_name);
@@ -227,6 +238,13 @@ MY_DIR	*my_dir(const char *path, myf MyFlags)
 #endif
   DBUG_ENTER("my_dir");
   DBUG_PRINT("my",("path: '%s' MyFlags: %d",path,(int)MyFlags));
+
+  /* room for ".", FN_LIBCHAR, "*.*" and '\0' */
+  if (strlen(path) > FN_REFLEN - 6)
+  {
+    errno= ENAMETOOLONG;
+    goto error;
+  }
 
   /* Put LIB-CHAR as last path-character if not there */
   tmp_file=tmp_path;

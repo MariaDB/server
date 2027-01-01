@@ -873,6 +873,280 @@ DELIMITER ;$$
 --echo # End of 10.8 tests
 --echo #
 
+--echo #
+--echo # MDEV-43012 Heap overflow of SP cursor stack in sp_rcontext::push_cursor: EXIT handler skips inner block's cpop
+--echo #
+
+--echo # Cursor of an inner block, EXIT handler of the outer block, in a loop
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  WHILE i < 100 DO
+    BEGIN
+      DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN END;
+      SET i= i + 1;
+      BEGIN
+        DECLARE c1 CURSOR FOR SELECT 2;
+        SIGNAL SQLSTATE '45000';
+      END;
+    END;
+  END WHILE;
+  SELECT i;
+END;
+$$
+DELIMITER ;$$
+CALL p1();
+DROP PROCEDURE p1;
+
+--echo # Implicit cursor of a FOR loop
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  WHILE i < 3 DO
+    BEGIN
+      DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN END;
+      SET i= i + 1;
+      FOR r IN (SELECT 1 AS x) DO
+        SIGNAL SQLSTATE '45000';
+      END FOR;
+    END;
+  END WHILE;
+  SELECT i;
+END;
+$$
+DELIMITER ;$$
+CALL p1();
+DROP PROCEDURE p1;
+
+--echo # Cursors and handlers of several nested blocks
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE v VARCHAR(10);
+  BEGIN
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN END;
+    BEGIN
+      DECLARE a CURSOR FOR SELECT 'stale_a';
+      DECLARE CONTINUE HANDLER FOR SQLSTATE '01000' BEGIN END;
+      BEGIN
+        DECLARE b CURSOR FOR SELECT 'stale_b';
+        DECLARE CONTINUE HANDLER FOR SQLSTATE '01001' BEGIN END;
+        SIGNAL SQLSTATE '45000';
+      END;
+    END;
+  END;
+  BEGIN
+    DECLARE c2 CURSOR FOR SELECT 'ok';
+    OPEN c2;
+    FETCH c2 INTO v;
+  END;
+  SELECT v;
+END;
+$$
+DELIMITER ;$$
+CALL p1();
+DROP PROCEDURE p1;
+
+--echo # A leftover EXIT handler must not catch an error before its DECLARE
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  WHILE i < 2 DO
+    SET i= i + 1;
+    BEGIN
+      DECLARE v INT DEFAULT IF(i = 2, (SELECT 1 UNION SELECT 2), 0);
+      DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN END;
+      BEGIN
+        DECLARE CONTINUE HANDLER FOR SQLSTATE '01000' BEGIN END;
+        SIGNAL SQLSTATE '45000';
+      END;
+    END;
+  END WHILE;
+END;
+$$
+DELIMITER ;$$
+--error ER_SUBQUERY_NO_1_ROW
+CALL p1();
+DROP PROCEDURE p1;
+
+--echo # Two EXIT handlers in one block, the first one fires
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE v VARCHAR(10);
+  BEGIN
+    DECLARE EXIT HANDLER FOR SQLSTATE '45000' BEGIN END;
+    DECLARE EXIT HANDLER FOR SQLSTATE '45001' BEGIN END;
+    BEGIN
+      DECLARE c1 CURSOR FOR SELECT 'stale';
+      DECLARE CONTINUE HANDLER FOR SQLSTATE '01000' BEGIN END;
+      SIGNAL SQLSTATE '45000';
+    END;
+  END;
+  BEGIN
+    DECLARE c2 CURSOR FOR SELECT 'ok';
+    OPEN c2;
+    FETCH c2 INTO v;
+  END;
+  SELECT v;
+END;
+$$
+DELIMITER ;$$
+CALL p1();
+DROP PROCEDURE p1;
+
+--echo # EXIT handler inside a CONTINUE handler body keeps the cursor
+--echo # and the handler of the interrupted block
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE v INT;
+  DECLARE CONTINUE HANDLER FOR SQLSTATE '45000'
+  BEGIN
+    DECLARE EXIT HANDLER FOR SQLSTATE '45001' BEGIN END;
+    SIGNAL SQLSTATE '45001';
+  END;
+  BEGIN
+    DECLARE c1 CURSOR FOR SELECT 1;
+    DECLARE EXIT HANDLER FOR SQLSTATE '45002' BEGIN END;
+    OPEN c1;
+    SIGNAL SQLSTATE '45000';
+    FETCH c1 INTO v;
+    SIGNAL SQLSTATE '45002';
+  END;
+  SELECT v;
+END;
+$$
+DELIMITER ;$$
+CALL p1();
+DROP PROCEDURE p1;
+
+--echo # A cursor declared in the EXIT handler body reads its own query
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE v VARCHAR(10);
+  DECLARE EXIT HANDLER FOR SQLEXCEPTION
+  BEGIN
+    DECLARE c2 CURSOR FOR SELECT 'ok';
+    OPEN c2;
+    FETCH c2 INTO v;
+    SELECT v;
+  END;
+  BEGIN
+    DECLARE c1 CURSOR FOR SELECT 'stale';
+    SIGNAL SQLSTATE '45000';
+  END;
+END;
+$$
+DELIMITER ;$$
+CALL p1();
+DROP PROCEDURE p1;
+
+--echo # An error in a CONTINUE handler body, caught by an outer EXIT handler,
+--echo # pops the cursors of the inner block and of the handler body
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE v VARCHAR(10);
+  BEGIN
+    DECLARE EXIT HANDLER FOR SQLSTATE '45001' BEGIN END;
+    BEGIN
+      DECLARE c1 CURSOR FOR SELECT 'stale';
+      DECLARE CONTINUE HANDLER FOR SQLSTATE '45000'
+      BEGIN
+        DECLARE ch CURSOR FOR SELECT 'stale_h';
+        SIGNAL SQLSTATE '45001';
+      END;
+      SIGNAL SQLSTATE '45000';
+    END;
+  END;
+  BEGIN
+    DECLARE c2 CURSOR FOR SELECT 'ok';
+    OPEN c2;
+    FETCH c2 INTO v;
+  END;
+  SELECT v;
+END;
+$$
+DELIMITER ;$$
+CALL p1();
+DROP PROCEDURE p1;
+
+--echo # A handler of an outer block still fires after the unwind
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE r VARCHAR(10) DEFAULT 'lost';
+  DECLARE CONTINUE HANDLER FOR SQLSTATE '45009' SET r= 'outer';
+  BEGIN
+    DECLARE EXIT HANDLER FOR SQLSTATE '45000' BEGIN END;
+    BEGIN
+      DECLARE c1 CURSOR FOR SELECT 1;
+      DECLARE CONTINUE HANDLER FOR SQLSTATE '01000' BEGIN END;
+      SIGNAL SQLSTATE '45000';
+    END;
+  END;
+  SIGNAL SQLSTATE '45009';
+  SELECT r;
+END;
+$$
+DELIMITER ;$$
+CALL p1();
+DROP PROCEDURE p1;
+
+--echo # RESIGNAL outside a handler fails after an EXIT handler caught
+--echo # an error of a CONTINUE handler body
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  BEGIN
+    DECLARE EXIT HANDLER FOR SQLSTATE '45001' BEGIN END;
+    BEGIN
+      DECLARE CONTINUE HANDLER FOR SQLSTATE '45000' SIGNAL SQLSTATE '45001';
+      SIGNAL SQLSTATE '45000';
+    END;
+  END;
+  RESIGNAL;
+END;
+$$
+DELIMITER ;$$
+--error ER_RESIGNAL_WITHOUT_ACTIVE_HANDLER
+CALL p1();
+DROP PROCEDURE p1;
+
+--echo # EXIT handler inside a CONTINUE handler body keeps the frame
+--echo # of the CONTINUE handler for RESIGNAL
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE r VARCHAR(20) DEFAULT '';
+  DECLARE CONTINUE HANDLER FOR SQLSTATE '45000'
+  BEGIN
+    BEGIN
+      DECLARE EXIT HANDLER FOR SQLSTATE '45001' SET r= 'exit';
+      SIGNAL SQLSTATE '45001';
+    END;
+    BEGIN
+      DECLARE EXIT HANDLER FOR SQLSTATE '45000' SET r= CONCAT(r, ' resignal');
+      RESIGNAL;
+    END;
+  END;
+  SIGNAL SQLSTATE '45000';
+  SELECT r;
+END;
+$$
+DELIMITER ;$$
+CALL p1();
+DROP PROCEDURE p1;
+
+--echo #
+--echo # End of 10.11 tests
+--echo #
+
 --echo # Start of 11.4 tests
 
 --echo #

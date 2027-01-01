@@ -30,7 +30,8 @@ startup script in %{_sysconfdir}/init.d/.
     error_text="$error_text
 Upgrading directly from MariaDB or MySQL $old_family
 to MariaDB $new_family may not be safe in all cases.
-A manual dump and restore using mariadb-dump (or mysqldump) is recommended.
+A manual dump and restore using mariadb-dump (or mysqldump),
+or a physical backup using mariabackup, is recommended.
 It is important to review the MariaDB manual's Upgrading section for
 version-specific incompatibilities.
 "

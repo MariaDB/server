@@ -37,6 +37,7 @@
                                  // mysql_unlock_read_tables
 #include "sql_show.h"            // append_identifier
 #include "sql_base.h"            // setup_wild, setup_fields, fill_record
+#include "wsrep_mysqld.h"        // WSREP_START_PENDING_TOI
 #include "sql_parse.h"                          // check_stack_overrun
 #include "sql_partition.h"       // make_used_partitions_str
 #include "sql_test.h"            // print_where, print_keyuse_array,
@@ -35110,8 +35111,10 @@ bool Sql_cmd_dml::prepare(THD *thd)
 
   lex->context_analysis_only|= CONTEXT_ANALYSIS_ONLY_DERIVED;
 
+  /* Galera DML TOI starts when all tables are open and none is locked */
   if (open_tables_for_query(thd, lex->query_tables, &table_count, 0,
-                            get_dml_prelocking_strategy()))
+                            get_dml_prelocking_strategy()) ||
+      WSREP_START_PENDING_TOI(thd, lex->query_tables))
   {
     if (thd->is_error())
       goto err;
@@ -35185,7 +35188,8 @@ bool Sql_cmd_dml::execute(THD *thd)
     MYSQL_DML_START(thd);
 
     if (open_tables_for_query(thd, lex->query_tables, &table_count, 0,
-                              get_dml_prelocking_strategy()))
+                              get_dml_prelocking_strategy()) ||
+        WSREP_START_PENDING_TOI(thd, lex->query_tables))
       goto err;
   }
 

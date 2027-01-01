@@ -1,4 +1,5 @@
 # Copyright (c) 2009, 2015, Oracle and/or its affiliates.
+# Copyright (c) 2015, 2027, MariaDB plc.
 # 
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -107,12 +108,8 @@ IF(NOT GIT_EXECUTABLE)
   )
 ENDIF()
 
-# DuckDB uses these symbolic links only to test globbing behavior. They cause
-# source package extraction failures with tar on Windows.
-FILE(REMOVE
-  "${PACKAGE_DIR}/storage/duckdb/third_parties/duckdb/data/csv/glob/crawl/.symbolic_link/link_to_file"
-  "${PACKAGE_DIR}/storage/duckdb/third_parties/duckdb/data/csv/glob/crawl/.symbolic_link/mydir/link_to_upper_dir"
-)
+# DuckDB is disabled in the server and is built from its own sources
+FILE(REMOVE_RECURSE ${PACKAGE_DIR}/storage/duckdb)
 
 # Copy bison output
 CONFIGURE_FILE(${CMAKE_BINARY_DIR}/sql/yy_mariadb.hh

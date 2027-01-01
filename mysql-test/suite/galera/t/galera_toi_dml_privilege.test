@@ -1,0 +1,160 @@
+#
+# Replicated MyISAM DML is applied on other nodes with the sender's privileges
+#
+# STEPS:
+# 1. User creates an INVOKER function reading mysql.user and uses it in a
+#    MyISAM insert with wsrep_mode=REPLICATE_MYISAM, node_1 refuses it
+# 2. Check node_2 has no rows and the cluster size is still 2
+# 3. User with table-level privileges inserts into the MyISAM table, it replicates
+# 4. User whose privilege comes from a default role inserts, it replicates
+# 5. A read_only node_2 still applies the statement
+# 6. Anonymous account sends a statement reading a column it cannot read,
+#    nothing reaches node_2
+# 7. User with a column-level SELECT only sends multi-table UPDATE and DELETE,
+#    UPDATE with a subquery, INSERT ... ON DUPLICATE KEY UPDATE and
+#    REPLACE ... SELECT reading the other columns, node_2 data is unchanged
+# 8. User with an active role granting a column-level SELECT only sends the
+#    same kind of statements, node_2 data is unchanged
+# 9. User with an active role granting the needed privilege inserts, it
+#    replicates
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+--connection node_2
+call mtr.add_suppression("WSREP: Ignoring error");
+call mtr.add_suppression("Slave SQL: Error");
+
+--connection node_1
+CREATE DATABASE d;
+CREATE TABLE d.sink (a INT) ENGINE=MyISAM;
+CREATE TABLE d.loot (user VARCHAR(80)) ENGINE=MyISAM;
+CREATE TABLE d.rtab (a INT) ENGINE=MyISAM;
+CREATE TABLE d.t1 (id INT, pw VARCHAR(20)) ENGINE=InnoDB;
+INSERT INTO d.t1 VALUES (1, 'secret');
+CREATE TABLE d.sink2 (id INT, pw VARCHAR(20)) ENGINE=MyISAM;
+CREATE TABLE d.m (id INT PRIMARY KEY, v VARCHAR(20)) ENGINE=MyISAM;
+CREATE USER u@localhost;
+GRANT CREATE ROUTINE, EXECUTE ON d.* TO u@localhost;
+GRANT ALL ON d.sink TO u@localhost;
+GRANT ALL ON d.loot TO u@localhost;
+CREATE ROLE r;
+GRANT INSERT ON d.rtab TO r;
+CREATE USER ru@localhost;
+GRANT r TO ru@localhost;
+SET DEFAULT ROLE r FOR ru@localhost;
+CREATE USER ''@localhost;
+GRANT ALL ON d.sink2 TO ''@localhost;
+GRANT SELECT (id) ON d.t1 TO ''@localhost;
+CREATE USER c@localhost;
+GRANT SELECT (id) ON d.t1 TO c@localhost;
+GRANT ALL ON d.m TO c@localhost;
+CREATE ROLE cr;
+GRANT SELECT (id) ON d.t1 TO cr;
+CREATE ROLE wr;
+GRANT INSERT ON d.rtab TO wr;
+CREATE USER rc@localhost;
+GRANT ALL ON d.m TO rc@localhost;
+GRANT cr TO rc@localhost;
+GRANT wr TO rc@localhost;
+SET GLOBAL wsrep_mode= REPLICATE_MYISAM;
+INSERT INTO d.m VALUES (1, 'x');
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 1 FROM mysql.tables_priv WHERE User = 'c' AND Table_name = 'm'
+--source include/wait_condition.inc
+--let $wait_condition= SELECT COUNT(*) = 1 FROM d.m
+--source include/wait_condition.inc
+
+--connect (con_u,127.0.0.1,u,,d,$NODE_MYPORT_1)
+--delimiter |
+CREATE FUNCTION f() RETURNS INT SQL SECURITY INVOKER
+BEGIN
+  INSERT INTO loot SELECT User FROM mysql.user;
+  RETURN 1;
+END|
+--delimiter ;
+--error ER_TABLEACCESS_DENIED_ERROR
+INSERT INTO sink SELECT f();
+
+--connection node_2
+SELECT COUNT(*) FROM d.loot;
+SHOW STATUS LIKE 'wsrep_cluster_size';
+
+--connection con_u
+INSERT INTO sink VALUES (1);
+
+--connection node_2
+SELECT COUNT(*) FROM d.sink;
+
+--connect (con_ru,127.0.0.1,ru,,d,$NODE_MYPORT_1)
+INSERT INTO rtab VALUES (1);
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 1 FROM d.rtab
+--source include/wait_condition.inc
+SELECT COUNT(*) FROM d.rtab;
+SHOW STATUS LIKE 'wsrep_cluster_size';
+
+SET GLOBAL read_only= ON;
+--connection con_u
+INSERT INTO sink VALUES (2);
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 2 FROM d.sink
+--source include/wait_condition.inc
+SELECT COUNT(*) FROM d.sink;
+SHOW STATUS LIKE 'wsrep_cluster_size';
+SET GLOBAL read_only= OFF;
+
+--connect (con_a,127.0.0.1,"",,d,$NODE_MYPORT_1)
+--error ER_COLUMNACCESS_DENIED_ERROR
+INSERT INTO sink2 SELECT id, pw FROM t1;
+
+--connect (con_c,127.0.0.1,c,,d,$NODE_MYPORT_1)
+--error ER_COLUMNACCESS_DENIED_ERROR
+UPDATE m, t1 SET m.v= t1.pw WHERE m.id= t1.id;
+--error ER_COLUMNACCESS_DENIED_ERROR
+UPDATE m SET v= (SELECT pw FROM t1 WHERE id= 1);
+--error ER_COLUMNACCESS_DENIED_ERROR
+DELETE m FROM m, t1 WHERE m.id= t1.id AND t1.pw= 'secret';
+--error ER_COLUMNACCESS_DENIED_ERROR
+INSERT INTO m SELECT id, 'z' FROM t1 ON DUPLICATE KEY UPDATE v= pw;
+--error ER_COLUMNACCESS_DENIED_ERROR
+REPLACE INTO m SELECT id, pw FROM t1;
+
+--connect (con_rc,127.0.0.1,rc,,d,$NODE_MYPORT_1)
+SET ROLE cr;
+--error ER_COLUMNACCESS_DENIED_ERROR
+UPDATE m, t1 SET m.v= t1.pw WHERE m.id= t1.id;
+--error ER_COLUMNACCESS_DENIED_ERROR
+DELETE m FROM m, t1 WHERE m.id= t1.id AND t1.pw= 'secret';
+--error ER_COLUMNACCESS_DENIED_ERROR
+REPLACE INTO m SELECT id, pw FROM t1;
+SET ROLE wr;
+INSERT INTO rtab VALUES (2);
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 2 FROM d.rtab
+--source include/wait_condition.inc
+SELECT COUNT(*) FROM d.sink2;
+SELECT * FROM d.m;
+SHOW STATUS LIKE 'wsrep_cluster_size';
+
+--connection node_1
+SET GLOBAL wsrep_mode= DEFAULT;
+DROP USER u@localhost;
+DROP USER ru@localhost;
+DROP USER ''@localhost;
+DROP USER c@localhost;
+DROP USER rc@localhost;
+DROP ROLE r, cr, wr;
+DROP DATABASE d;
+--disconnect con_u
+--disconnect con_ru
+--disconnect con_a
+--disconnect con_c
+--disconnect con_rc
+
+--source include/galera_end.inc

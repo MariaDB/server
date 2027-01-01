@@ -1,6 +1,7 @@
 /************** tabrest C++ Program Source Code File (.CPP) ************/
 /* PROGRAM NAME: tabrest   Version 2.1                                 */
 /*  (C) Copyright to the author Olivier BERTRAND          2018 - 2021  */
+/*  (C) Copyright MariaDB plc                             2026         */
 /*  This program is the REST Web API support for MariaDB.              */
 /*  The way Connect handles NOSQL data returned by REST queries is     */
 /*  just by retrieving it as a file and then leave the existing data   */
@@ -40,7 +41,7 @@
 #if defined(connect_EXPORTS)
 #define PUSH_WARNING(M) push_warning(current_thd, Sql_condition::WARN_LEVEL_NOTE, ER_UNKNOWN_ERROR, M)
 #else
-#define PUSH_WARNING(M) htrc(M)
+#define PUSH_WARNING(M) htrc("%s\n", M)
 #endif
 
 static XGETREST getRestFnc = NULL;
@@ -178,7 +179,8 @@ XGETREST GetRestFunction(PGLOBAL g)
 /***********************************************************************/
 /*  Return the columns definition to MariaDB.                          */
 /***********************************************************************/
-PQRYRES RESTColumns(PGLOBAL g, PTOS tp, char *tab, char *db, bool info)
+PQRYRES RESTColumns(PGLOBAL g, PTOS tp, PCSZ name, char *tab, char *db,
+                    bool info)
 {
   PQRYRES  qrp= NULL;
   char     filename[_MAX_PATH + 1];  // MAX PATH ???
@@ -195,15 +197,28 @@ PQRYRES RESTColumns(PGLOBAL g, PTOS tp, char *tab, char *db, bool info)
   ftype = GetStringTableOption(g, tp, "Type", "JSON");
 	fn = GetStringTableOption(g, tp, "Filename", NULL);
 
-	if (!fn) {
-		int n, m = strlen(ftype) + 1;
+	// Before anything is removed or written
+	if (stricmp(ftype, "JSON") && stricmp(ftype, "CSV")
+#if defined(XML_SUPPORT)
+	    && stricmp(ftype, "XML")
+#endif   // XML_SUPPORT
+	   ) {
+		snprintf(g->Message, sizeof(g->Message), "Usupported file type %s", ftype);
+		return NULL;
+	} // endif ftype
 
-		strcat(strcpy(filename, tab), ".");
-		n = strlen(filename);
+	if (!fn) {
+		// The same name as when the table is read, TABNAME is not used there
+		int n = snprintf(filename, sizeof(filename), "%s.%s", name, ftype);
+
+		if (n < 0 || n >= (int)sizeof(filename)) {
+			snprintf(g->Message, sizeof(g->Message), "File name too long");
+			return NULL;
+		}	// endif n
 
 		// Fold ftype to lower case
-		for (int i = 0; i < m; i++)
-			filename[n + i] = tolower(ftype[i]);
+		for (int i = strlen(name) + 1; i < n; i++)
+			filename[i] = tolower(filename[i]);
 
 		fn = filename;
 		tp->subtype = PlugDup(g, fn);
@@ -212,7 +227,12 @@ PQRYRES RESTColumns(PGLOBAL g, PTOS tp, char *tab, char *db, bool info)
 	}	// endif fn
 
   //  We used the file name relative to recorded datapath
-	PlugSetPath(filename, fn, db);
+	PCSZ dp = SetPath(g, db);
+
+	if (!dp)
+		return NULL;
+
+	PlugSetPath(filename, fn, dp);
 	remove(filename);
 
   // Retrieve the file from the web and copy it locally
@@ -227,13 +247,11 @@ PQRYRES RESTColumns(PGLOBAL g, PTOS tp, char *tab, char *db, bool info)
 	} else if (!stricmp(ftype, "JSON"))
     qrp = JSONColumns(g, db, NULL, tp, info);
   else if (!stricmp(ftype, "CSV"))
-    qrp = CSVColumns(g, NULL, tp, info);
+    qrp = CSVColumns(g, dp, tp, info);
 #if defined(XML_SUPPORT)
 	else if (!stricmp(ftype, "XML"))
 		qrp = XMLColumns(g, db, tab, tp, info);
 #endif   // XML_SUPPORT
-	else
-    snprintf(g->Message, sizeof(g->Message), "Usupported file type %s", ftype);
 
   return qrp;
 } // end of RESTColumns

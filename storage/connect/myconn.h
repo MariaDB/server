@@ -1,5 +1,6 @@
 /***********************************************************************/
 /*  MYCONN.H     Olivier Bertrand    2007-2013                         */
+/*  Copyright (c) 2026, MariaDB plc.                                   */
 /*                                                                     */
 /*  This is the declaration file for the MySQL connection class and    */
 /*  a few utility functions used to communicate with MySQL.            */
@@ -54,9 +55,15 @@ class DllItem MYSQLC {
   friend class TDBMYSQL;
   friend class MYSQLCOL;
   friend class TDBMYEXC;
+  friend PQRYRES MyColumns(PGLOBAL, THD *, const char *, const char *,
+                           const char *, const char *,
+                           const char *, const char *, int, bool);
   // Construction
  public:
   MYSQLC(void);
+  // Closes the connection of a local object left by an exception
+  ~MYSQLC(void) {if (m_DB) Close();}
+  MYSQLC(const MYSQLC&) = delete;   // A copy would close the connection
 
   // Implementation
   int    GetRows(void) {return m_Rows;}

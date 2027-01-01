@@ -61,4 +61,9 @@
 #
 error: Wrong option definition in config file: MYSQLTEST_VARDIR/tmp/tmp1.cnf at line 2
 Fatal error in defaults handling. Program aborted
+#
+# MDEV-42513 MY_SAFE_PATH in fn_format() does not catch truncated directories
+#
+Can't read dir of '...'
+Fatal error in defaults handling. Program aborted
 # End of 10.11 test

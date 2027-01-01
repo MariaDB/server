@@ -1,0 +1,14 @@
+--- size_overflow.result
++++ size_overflow.reject
+@@ -6,7 +6,10 @@
+ bsonset_grp_size(3127997386)
+ 3127997386
+ SELECT bson_array_grp(LEFT(a, 1965767138)) FROM t1;
+-ERROR HY000: Can't initialize function 'bson_array_grp'
++bson_array_grp(LEFT(a, 1965767138))
++[]
++Warnings:
++Warning	1105	Result truncated to json_grp_size values
+ SELECT bsonset_grp_size(10);
+ bsonset_grp_size(10)
+ 10

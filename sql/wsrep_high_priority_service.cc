@@ -122,6 +122,31 @@ static void wsrep_setup_uk_and_fk_checks(THD* thd)
     thd->variables.option_bits&= ~OPTION_NO_FOREIGN_KEY_CHECKS;
 }
 
+/*
+  Apply the events of a write set as one transaction. A write set has no
+  BEGIN event, and an event such as the CREATE TABLE of CREATE TABLE ...
+  SELECT ends the current transaction. OPTION_NOT_AUTOCOMMIT keeps the
+  following events in a transaction, and OPTION_GTID_BEGIN prevents an
+  implicit commit at the end of a statement (MDEV-27806). The transaction
+  commits only when the write set is committed.
+*/
+static void wsrep_begin_apply_write_set(THD* thd)
+{
+  thd->variables.option_bits|= OPTION_BEGIN;
+  thd->variables.option_bits|= OPTION_GTID_BEGIN;
+  thd->variables.option_bits|= OPTION_NOT_AUTOCOMMIT;
+}
+
+/*
+  End applying the events of a write set. Clear OPTION_GTID_BEGIN, because
+  ha_commit_trans() does not treat a commit with it set as a real commit,
+  and the commit of the write set follows.
+*/
+static void wsrep_end_apply_write_set(THD* thd)
+{
+  thd->variables.option_bits&= ~OPTION_GTID_BEGIN;
+}
+
 
 /****************************************************************************
                          High priority service
@@ -354,6 +379,12 @@ int Wsrep_high_priority_service::commit(const wsrep::ws_handle& ws_handle,
   free_root(thd->mem_root, MYF(MY_KEEP_PREALLOC));
 
   must_exit_= check_exit_status();
+  /* Test-only: simulate Galera routing this thread one more write set
+     to apply before it honors an exit already decided on, by calling
+     check_exit_status() again right here instead of waiting for a
+     second real commit. */
+  DBUG_EXECUTE_IF("wsrep_applier_recheck_exit_status",
+                  if (must_exit_) check_exit_status(););
   DBUG_RETURN(ret);
 }
 
@@ -579,9 +610,7 @@ int Wsrep_applier_service::apply_write_set(const wsrep::ws_meta& ws_meta,
   DBUG_ENTER("Wsrep_applier_service::apply_write_set");
   THD* thd= m_thd;
 
-  thd->variables.option_bits |= OPTION_BEGIN;
-  thd->variables.option_bits |= OPTION_GTID_BEGIN;
-  thd->variables.option_bits |= OPTION_NOT_AUTOCOMMIT;
+  wsrep_begin_apply_write_set(thd);
   DBUG_ASSERT(thd->wsrep_trx().active());
   DBUG_ASSERT(thd->wsrep_trx().state() == wsrep::transaction::s_executing);
 
@@ -613,7 +642,7 @@ int Wsrep_applier_service::apply_write_set(const wsrep::ws_meta& ws_meta,
   }
   thd_proc_info(thd, "wsrep applied write set");
 
-  thd->variables.option_bits &= ~OPTION_GTID_BEGIN;
+  wsrep_end_apply_write_set(thd);
   DBUG_RETURN(ret);
 }
 
@@ -651,8 +680,22 @@ bool Wsrep_applier_service::check_exit_status() const
   }
 
   bool ret= false;
+  bool newly_decided= false;
   mysql_mutex_lock(&LOCK_wsrep_slave_threads);
-  if (wsrep_slave_count_change < 0)
+  if (m_thd->wsrep_applier_is_exiting)
+  {
+    /* A previous call already consumed a pending reduction for this
+       thread and decremented wsrep_running_applier_threads. Galera can
+       still route this thread one more write-set to apply (exit_loop
+       is only checked between batches, not before each one), reaching
+       this function again before the thread's own OS-level exit runs.
+       Without this guard, a second call here would see
+       wsrep_slave_count_change still negative (e.g. several reductions
+       pending at once) and decrement the counter a second time for a
+       single thread's single eventual exit, underflowing it later. */
+    ret= true;
+  }
+  else if (wsrep_slave_count_change < 0)
   {
     ++wsrep_slave_count_change;
     /* This thread will not reach the end of the applier thread exit
@@ -668,6 +711,7 @@ bool Wsrep_applier_service::check_exit_status() const
     --wsrep_running_applier_threads;
     m_thd->wsrep_applier_is_exiting= true;
     ret= true;
+    newly_decided= true;
   }
   mysql_mutex_unlock(&LOCK_wsrep_slave_threads);
 #ifdef ENABLED_DEBUG_SYNC
@@ -677,8 +721,12 @@ bool Wsrep_applier_service::check_exit_status() const
      can set from any session. Must run here, right after committing to
      exit: by the time this thread unwinds back through its generic
      wsrep_mysqld.cc wrapper, thd->killed is already set, and
-     DEBUG_SYNC's wait loop will not block an already-killed thread. */
-  if (ret)
+     DEBUG_SYNC's wait loop will not block an already-killed thread.
+     Only the call that makes the exit decision arms this: a later,
+     already-exiting call that only confirms the decision (above) must
+     not re-arm it, or a test that signals the wait only once would
+     leave this thread blocked here a second time. */
+  if (newly_decided)
     DBUG_EXECUTE_IF("wsrep_applier_thread_exiting_notify_and_wait",
        debug_sync_set_action(m_thd,
        STRING_WITH_LEN("now SIGNAL wsrep_applier_thread_exiting"
@@ -806,6 +854,7 @@ int Wsrep_replayer_service::apply_write_set(const wsrep::ws_meta& ws_meta,
 #endif
 
   wsrep_setup_uk_and_fk_checks(thd);
+  wsrep_begin_apply_write_set(thd);
 
   int ret= 0;
   if (!wsrep::starts_transaction(ws_meta.flags()))
@@ -824,5 +873,7 @@ int Wsrep_replayer_service::apply_write_set(const wsrep::ws_meta& ws_meta,
   }
 
   thd_proc_info(thd, "wsrep replayed write set");
+
+  wsrep_end_apply_write_set(thd);
   DBUG_RETURN(ret);
 }

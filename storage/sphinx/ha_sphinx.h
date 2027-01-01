@@ -135,7 +135,8 @@ private:
 	char *			UnpackString ();
 	bool			UnpackSchema ();
 	bool			UnpackStats ( CSphSEStats * pStats );
-	bool			CheckResponcePtr ( int iLen );
+	bool			CheckResponcePtr ( size_t uLen );
+	void			SkipResponse ( size_t uLen );
 
 	CSphSEThreadTable *	GetTls ();
 };

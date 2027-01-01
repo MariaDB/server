@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2012, Oracle and/or its affiliates.
-   Copyright (c) 2008, 2020, MariaDB Corporation.
+   Copyright (c) 2008, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -1200,6 +1200,7 @@ bool Protocol::send_result_set_metadata(List<Item> *list, uint flags)
   DBUG_ENTER("Protocol::send_result_set_metadata");
 
   bool send_column_info= should_send_column_info(thd, list, flags);
+  size_t columns= DBUG_IF("send_one_column") ? 1 : list->elements;
 
   if (flags & SEND_NUM_ROWS)
   {
@@ -1210,7 +1211,7 @@ bool Protocol::send_result_set_metadata(List<Item> *list, uint flags)
       MARIADB_CLIENT_CACHE_METADATA client capability is set.
     */
     uchar buff[MAX_INT_WIDTH+1];
-    uchar *pos= net_store_length(buff, list->elements);
+    uchar *pos= net_store_length(buff, columns);
     if (thd->client_capabilities & MARIADB_CLIENT_CACHE_METADATA)
       *pos++= (uchar)send_column_info;
 
@@ -1233,14 +1234,16 @@ bool Protocol::send_result_set_metadata(List<Item> *list, uint flags)
 
     for (uint pos= 0; (item= it++); pos++)
     {
+#ifndef DBUG_OFF
+      field_handlers[pos]= item->type_handler();
+      if (pos >= columns)
+        continue;
+#endif
       prot.prepare_for_resend();
       if (prot.store_item_metadata(thd, item, pos))
         goto err;
       if (prot.write())
         DBUG_RETURN(1);
-#ifndef DBUG_OFF
-      field_handlers[pos]= item->type_handler();
-#endif
     }
   }
 

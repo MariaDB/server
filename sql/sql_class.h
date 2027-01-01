@@ -6256,6 +6256,11 @@ public:
   bool                      wsrep_applier_closing; /* applier marked to close */
   bool                      wsrep_applier_in_rollback; /* applier is rolling
                                                           back a transaction */
+  /* TOI event carried the sender's account: check privileges as that user */
+  bool                      wsrep_invoker_enforced= false;
+  LEX_CSTRING               wsrep_invoker_user= { NULL, 0 };
+  LEX_CSTRING               wsrep_invoker_host= { NULL, 0 };
+  LEX_CSTRING               wsrep_invoker_role= { NULL, 0 };
   bool                      wsrep_client_thread; /* to identify client threads*/
   query_id_t                wsrep_last_query_id;
   XID                       wsrep_xid;
@@ -6280,6 +6285,9 @@ public:
   enum enum_server_command  wsrep_retry_command;
   enum wsrep_consistency_check_mode 
                             wsrep_consistency_check;
+  /* DML TOI waits for lock_tables() of this table list: checks come first */
+  bool                      wsrep_toi_pending;
+  TABLE_LIST               *wsrep_toi_tables;
   std::vector<wsrep::provider::status_variable> wsrep_status_vars;
   int                       wsrep_mysql_replicated;
   const char*               wsrep_TOI_pre_query; /* a query to apply before 
@@ -6359,6 +6367,12 @@ public:
     If node is async slave and have parallel execution, wait for prior commits.
    */
   bool wsrep_parallel_slave_wait_for_prior_commit();
+  /*
+    If node is async slave with parallel execution, mark the event group's
+    commit as started now that the commit order has been entered. No-op if
+    mark_start_commit_unless_wsrep() already marked it.
+   */
+  void wsrep_parallel_slave_mark_start_commit();
 private:
   wsrep_trx_id_t m_wsrep_next_trx_id; /* cast from query_id_t */
   /* wsrep-lib */
@@ -7952,7 +7966,13 @@ class multi_update :public select_result_interceptor
   /* Need this to protect against multiple prepare() calls */
   bool prepared;
 
-  // For System Versioning (may need to insert new fields to a table).
+  /*
+    For System Versioning: the number of history rows of a multi-table
+    UPDATE. With TRX_ID versioning the engine writes the history row and
+    does not report it, so every updated row with versioned fields is
+    counted, also a row that the engine has not versioned. It is internal
+    bookkeeping and is not reported: the info has no Inserted count.
+  */
   ha_rows updated_sys_ver;
 
   bool has_vers_fields;

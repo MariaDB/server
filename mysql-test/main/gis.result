@@ -5650,6 +5650,196 @@ NULL
 SELECT ST_GEOMFROMWKB (0x0104000000010000008201000000000000000000000000000000000000000000000000) as multipoint_bad_inner_bo;
 multipoint_bad_inner_bo
 NULL
+#
+# MDEV-42667 ST_Distance() returns NULL for all rows after a NULL row
+#
+SELECT id, ST_Distance(a, b) FROM (SELECT 1 id, NULL a, POINT(0,0) b UNION ALL SELECT 2, POINT(0,0), POINT(3,4)) t ORDER BY id;
+id	ST_Distance(a, b)
+1	NULL
+2	5
+# Empty geometry sets NULL too, later rows must still get a distance
+SELECT id, ST_Distance(a, b) FROM (SELECT 1 id, ST_GeomFromText('GEOMETRYCOLLECTION EMPTY') a, POINT(0,0) b UNION ALL SELECT 2, POINT(0,0), POINT(3,4) UNION ALL SELECT 3, LINESTRING(POINT(0,0),POINT(2,0)), POINT(1,1)) t ORDER BY id;
+id	ST_Distance(a, b)
+1	NULL
+2	5
+3	1
+# Non-point shapes after a NULL row and after an empty row
+SELECT id, ST_Distance(a, b) FROM (SELECT 1 id, NULL a, POINT(0,0) b UNION ALL SELECT 2, LINESTRING(POINT(0,0),POINT(2,0)), POINT(1,1) UNION ALL SELECT 3, ST_GeomFromText('GEOMETRYCOLLECTION EMPTY'), POINT(0,0) UNION ALL SELECT 4, POLYGON(LINESTRING(POINT(0,0),POINT(2,0),POINT(2,2),POINT(0,0))), POINT(1,0)) t ORDER BY id;
+id	ST_Distance(a, b)
+1	NULL
+2	1
+3	NULL
+4	0
+CREATE TABLE t1 (id INT, a GEOMETRY, b GEOMETRY);
+INSERT INTO t1 VALUES (1, NULL, POINT(0,0)), (2, POINT(0,0), POINT(3,4)), (3, POINT(1,1), NULL), (4, POINT(0,0), POINT(6,8));
+SELECT id, ST_Distance(a, b) d, ST_Distance(a, b) IS NULL n FROM t1 ORDER BY id;
+id	d	n
+1	NULL	1
+2	5	0
+3	NULL	1
+4	10	0
+DROP TABLE t1;
+#
+# MDEV-43910: Server crash (SIGSEGV) in Item_func_distance::val_real on derived table
+#
+SELECT 1 FROM (
+SELECT ST_GeomFromText('LINESTRING(0 0, 1 1, 2 0)') AS a,
+ST_GeomFromText('LINESTRING(10 10, 11 11, 12 10)') AS b
+) AS t
+WHERE ST_Distance(a, b) > 0;
+1
+1
+#
+# MDEV-42451 ST_Distance_Sphere assertion failure on empty MultiPoint operand
+#
+SET @p= ST_GeomFromText('POINT(0 0)');
+SET @empty= ST_GeomFromWKB(0x010400000000000000);
+SELECT ST_NumGeometries(@empty);
+ST_NumGeometries(@empty)
+0
+SELECT ST_Distance_Sphere(@p, @empty);
+ST_Distance_Sphere(@p, @empty)
+NULL
+SELECT ST_Distance_Sphere(@empty, @p);
+ST_Distance_Sphere(@empty, @p)
+NULL
+SELECT ST_Distance_Sphere(@empty, @empty);
+ST_Distance_Sphere(@empty, @empty)
+NULL
+SELECT ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(1 1,2 2)'), @empty);
+ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(1 1,2 2)'), @empty)
+NULL
+SELECT ST_Distance_Sphere(@p, @empty, 10);
+ST_Distance_Sphere(@p, @empty, 10)
+NULL
+SELECT ST_Distance_Sphere(@p, ST_GeomFromText('MULTIPOINT(0 0,1 1)'));
+ST_Distance_Sphere(@p, ST_GeomFromText('MULTIPOINT(0 0,1 1)'))
+0
+#
+# MDEV-43912 ST_Distance_Sphere() returns a wrong minimum distance for MultiPoint arguments
+#
+SET @p= ST_GeomFromText('POINT(0 0)');
+# Distances above the Earth radius were capped at 6370986
+SELECT ROUND(ST_Distance_Sphere(@p, ST_GeomFromText('POINT(90 0)')), 6) AS p_p,
+ROUND(ST_Distance_Sphere(@p, ST_GeomFromText('MULTIPOINT(90 0, 100 0)')), 6) AS p_mp,
+ROUND(ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(90 0, 100 0)'), @p), 6) AS mp_p,
+ROUND(ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(0 0, 1 1)'),
+ST_GeomFromText('MULTIPOINT(90 0, 100 0)')), 6) AS mp_mp;
+p_p	p_mp	mp_p	mp_mp
+10007521.406862	10007521.406862	10007521.406862	9896343.661771
+SELECT ROUND(ST_Distance_Sphere(@p, ST_GeomFromText('MULTIPOINT(179 0, 178 0)'), 1e9), 6) AS big_radius;
+big_radius
+3106686068.549910
+# Only the first point was used when the second MultiPoint had one point
+SELECT ROUND(ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(0 0, 50 0)'),
+ST_GeomFromText('MULTIPOINT(51 0)')), 6) AS mp_mp1,
+ROUND(ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(51 0)'),
+ST_GeomFromText('MULTIPOINT(0 0, 50 0)')), 6) AS mp1_mp;
+mp_mp1	mp1_mp
+111194.682298	111194.682298
+# Short distances are unchanged
+SELECT ROUND(ST_Distance_Sphere(@p, ST_GeomFromText('MULTIPOINT(1 1, 2 2)')), 6) AS short_dist;
+short_dist
+157249.035723
+# Every point is checked, whatever the argument order
+SELECT ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(0 0, 500 0)'),
+ST_GeomFromText('MULTIPOINT(1 0)'));
+ERROR HY000: Out of range error: Longitude should be [-180,180] in function ST_Distance_Sphere.
+#
+# MDEV-42574 ST_AsText() returns unbalanced WKT such as `POLYGON)`
+# for geometries with no members
+#
+# No members: NAME EMPTY; an empty ring or member: EMPTY in its place
+SELECT ST_AsText(x'00000000010300000000000000') AS pg,
+ST_AsText(x'00000000010400000000000000') AS mp,
+ST_AsText(x'00000000010500000000000000') AS mls,
+ST_AsText(x'00000000010600000000000000') AS mpg;
+pg	mp	mls	mpg
+POLYGON EMPTY	MULTIPOINT EMPTY	MULTILINESTRING EMPTY	MULTIPOLYGON EMPTY
+SELECT ST_AsText(x'0000000001030000000100000000000000') AS pg_empty_ring,
+ST_AsText(x'00000000010500000001000000010200000000000000') AS mls_empty_ls,
+ST_AsText(x'00000000010600000001000000010300000000000000') AS mpg_no_ring,
+ST_AsText(x'0000000001060000000100000001030000000100000000000000') AS mpg_empty_ring,
+ST_AsText(x'0000000001050000000200000001020000000100000000000000000000000000000000000000010200000000000000') AS mls_second_empty,
+ST_AsText(x'000000000103000000020000000400000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F0000000000000000000000000000000000000000') AS pg_second_empty_ring;
+pg_empty_ring	mls_empty_ls	mpg_no_ring	mpg_empty_ring	mls_second_empty	pg_second_empty_ring
+POLYGON(EMPTY)	MULTILINESTRING(EMPTY)	MULTIPOLYGON(EMPTY)	MULTIPOLYGON((EMPTY))	MULTILINESTRING((0 0),EMPTY)	POLYGON((0 0,1 0,1 1,0 0),EMPTY)
+# Empty and non-empty members together
+SELECT ST_AsText(x'0000000001050000000200000001020000000000000001020000000200000000000000000000000000000000000000000000000000F03F000000000000F03F') AS mls_mixed,
+ST_AsText(x'000000000106000000020000000103000000000000000103000000010000000400000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F00000000000000000000000000000000') AS mpg_mixed,
+ST_AsText(x'00000000010300000002000000000000000400000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F00000000000000000000000000000000') AS pg_first_empty_ring,
+ST_AsText(x'00000000010600000001000000010300000002000000000000000400000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F00000000000000000000000000000000') AS mpg_first_empty_ring;
+mls_mixed	mpg_mixed	pg_first_empty_ring	mpg_first_empty_ring
+MULTILINESTRING(EMPTY,(0 0,1 1))	MULTIPOLYGON(EMPTY,((0 0,1 0,1 1,0 0)))	POLYGON(EMPTY,(0 0,1 0,1 1,0 0))	MULTIPOLYGON((EMPTY,(0 0,1 0,1 1,0 0)))
+# An empty member inside a collection
+SELECT ST_AsText(x'0000000001070000000100000001030000000000000000') AS gc_empty_pg;
+gc_empty_pg
+GEOMETRYCOLLECTION(POLYGON EMPTY)
+# Empty members followed by another member
+SELECT ST_AsText(x'000000000107000000040000000103000000000000000102000000000000000104000000000000000101000000000000000000F03F0000000000000040') AS gc_empties_then_point;
+gc_empties_then_point
+GEOMETRYCOLLECTION(POLYGON EMPTY,LINESTRING EMPTY,MULTIPOINT EMPTY,POINT(1 2))
+# A LINESTRING with no points
+SELECT ST_AsText(x'00000000010200000000000000') AS ls;
+ls
+LINESTRING EMPTY
+# Non-empty values and GEOMETRYCOLLECTION EMPTY are unchanged
+SELECT ST_AsText(ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 0),(0.1 0.1,0.2 0.1,0.2 0.2,0.1 0.1))')) AS pg,
+ST_AsText(ST_GeomFromText('MULTIPOINT(0 0,1 1)')) AS mp,
+ST_AsText(ST_GeomFromText('MULTILINESTRING((0 0,1 1),(2 2,3 3))')) AS mls,
+ST_AsText(ST_GeomFromText('MULTIPOLYGON(((0 0,1 0,1 1,0 0)),((2 2,3 2,3 3,2 2)))')) AS mpg,
+ST_AsText(ST_GeomFromText('GEOMETRYCOLLECTION EMPTY')) AS gc;
+pg	mp	mls	mpg	gc
+POLYGON((0 0,1 0,1 1,0 0),(0.1 0.1,0.2 0.1,0.2 0.2,0.1 0.1))	MULTIPOINT(0 0,1 1)	MULTILINESTRING((0 0,1 1),(2 2,3 3))	MULTIPOLYGON(((0 0,1 0,1 1,0 0)),((2 2,3 2,3 3,2 2)))	GEOMETRYCOLLECTION EMPTY
+# A stored value
+CREATE TABLE t1 (id INT, g GEOMETRY);
+INSERT INTO t1 VALUES (1, x'00000000010300000000000000'),
+(2, ST_GeomFromText('POINT(1 2)')),
+(3, x'00000000010400000000000000');
+SELECT id, ST_AsText(g) FROM t1 ORDER BY id;
+id	ST_AsText(g)
+1	POLYGON EMPTY
+2	POINT(1 2)
+3	MULTIPOINT EMPTY
+DROP TABLE t1;
+# Wrong type for a typed column: the error prints valid WKT
+CREATE TABLE t1 (p POINT);
+INSERT INTO t1 VALUES (x'00000000010300000000000000');
+ERROR 22007: Incorrect POINT value: 'POLYGON EMPTY' for column `test`.`t1`.`p` at row 1
+INSERT INTO t1 VALUES (x'00000000010200000000000000');
+ERROR 22007: Incorrect POINT value: 'LINESTRING EMPTY' for column `test`.`t1`.`p` at row 1
+INSERT INTO t1 VALUES (ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 0))'));
+ERROR 22007: Incorrect POINT value: 'POLYGON((0 0,1 0,1 1,0 0))' for column `test`.`t1`.`p` at row 1
+DROP TABLE t1;
+#
+# MDEV-43185 ASAN unknown-crash (wild out-of-bounds read) in
+# Item_func_spatial_collection::val_str on POLYGON() with 0x10000000 point count
+#
+CREATE TABLE t1 (b BLOB);
+INSERT INTO t1 VALUES (0x00000000010200000000000010);
+INSERT INTO t1 VALUES (0x000000000102000000ffffffff);
+INSERT INTO t1 VALUES
+(CONCAT(0x00000000010200000001000010, REPEAT(0x00, 16)));
+INSERT INTO t1 VALUES
+(CONCAT(0x00000000010200000004000000, REPEAT(0x00, 16)));
+INSERT INTO t1 VALUES (ST_GeomFromText('LINESTRING(0 0,1 0,1 1,0 0)'));
+SELECT ST_AsText((SELECT POLYGON(t1.b))) AS p FROM t1 GROUP BY t1.b;
+p
+NULL
+NULL
+NULL
+POLYGON((0 0,1 0,1 1,0 0))
+NULL
+SELECT ST_AsText((SELECT POLYGON(
+ST_GeomFromText('LINESTRING(0 0,2 0,2 2,0 0)'), t1.b))) AS p
+FROM t1 GROUP BY t1.b;
+p
+NULL
+NULL
+NULL
+POLYGON((0 0,2 0,2 2,0 0),(0 0,1 0,1 1,0 0))
+NULL
+DROP TABLE t1;
 # End of 10.11 tests
 #
 # MDEV-38643 ST_GeomFromText marks its SELECT with UNCACHEABLE_RAND
@@ -5697,6 +5887,63 @@ EXPLAIN SELECT (SELECT ST_AsGeoJSON(POINT(1,1)) FROM t1 LIMIT 1) FROM t1;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 1	PRIMARY	t1	ALL	NULL	NULL	NULL	NULL	2	
 2	SUBQUERY	t1	ALL	NULL	NULL	NULL	NULL	2	
+DROP TABLE t1;
+#
+# MDEV-36166 support for notation with brackets inside MULTIPOINT
+#
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT((0 0))')) AS one_bracketed;
+one_bracketed
+MULTIPOINT(0 0)
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT((0 0),(1 1))')) AS bracketed;
+bracketed
+MULTIPOINT(0 0,1 1)
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT(0 0,1 1)')) AS bare;
+bare
+MULTIPOINT(0 0,1 1)
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT ( ( 0 0 ) , ( 1 1 ) )')) AS spaced;
+spaced
+MULTIPOINT(0 0,1 1)
+SELECT ST_NUMGEOMETRIES(ST_GEOMFROMTEXT('MULTIPOINT((0 0),(1 1),(2 2))')) AS n;
+n
+3
+# The two spellings may not be mixed within one MULTIPOINT.
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT((0 0),1 1)')) AS mixed_open;
+mixed_open
+NULL
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT(0 0,(1 1))')) AS mixed_close;
+mixed_close
+NULL
+# An opened bracket must be closed after the point it opened.
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT((0 0,1 1))')) AS unclosed;
+unclosed
+NULL
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT((0 0),(1 1)')) AS truncated;
+truncated
+NULL
+# The text may end where the first point would decide the spelling.
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT(')) AS ends_at_decision;
+ends_at_decision
+NULL
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT()')) AS empty_list;
+empty_list
+NULL
+# Brackets around a point are a MULTIPOINT spelling only.
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('LINESTRING((0 0),(1 1))')) AS linestring;
+linestring
+NULL
+# Both spellings reach the same reader through the other WKT entries.
+SELECT ST_ASTEXT(ST_MPOINTFROMTEXT('MULTIPOINT((0 0),(1 1))')) AS mpointfromtext;
+mpointfromtext
+MULTIPOINT(0 0,1 1)
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT(
+'GEOMETRYCOLLECTION(MULTIPOINT((1 1),(2 2)))')) AS in_collection;
+in_collection
+GEOMETRYCOLLECTION(MULTIPOINT(1 1,2 2))
+CREATE TABLE t1 (g GEOMETRY);
+INSERT INTO t1 VALUES(ST_GEOMFROMTEXT('MULTIPOINT((1 1),(2 2))'));
+SELECT ST_ASTEXT(g) FROM t1;
+ST_ASTEXT(g)
+MULTIPOINT(1 1,2 2)
 DROP TABLE t1;
 # End of 11.4 tests
 #

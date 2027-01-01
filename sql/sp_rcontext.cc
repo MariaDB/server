@@ -507,7 +507,8 @@ void sp_rcontext::pop_cursors(THD *thd, size_t count)
 
 bool sp_rcontext::push_handler(sp_instr_hpush_jump *entry)
 {
-  return m_handlers.append(entry);
+  Handler_entry e= {entry, m_ccount, (uint) m_handler_call_stack.elements()};
+  return m_handlers.append(e);
 }
 
 
@@ -597,13 +598,17 @@ bool sp_rcontext::handle_sql_condition(THD *thd,
   DBUG_ASSERT(found_condition);
 
   sp_instr_hpush_jump *handler_entry= NULL;
+  uint handler_cursor_count= 0;
+  uint handler_frame_count= 0;
   for (size_t i= 0; i < m_handlers.elements(); ++i)
   {
-    sp_instr_hpush_jump *h= m_handlers.at(i);
+    const Handler_entry &h= m_handlers.at(i);
 
-    if (h->get_handler() == found_handler)
+    if (h.hpush->get_handler() == found_handler)
     {
-      handler_entry= h;
+      handler_entry= h.hpush;
+      handler_cursor_count= h.cursor_count;
+      handler_frame_count= h.frame_count;
       break;
     }
   }
@@ -640,6 +645,20 @@ bool sp_rcontext::handle_sql_condition(THD *thd,
   /* Reset error state. */
   thd->clear_error();
   thd->reset_killed();      // Some errors set thd->killed, (e.g. "bad data").
+
+  if (handler_entry->get_handler()->type == sp_handler::EXIT)
+  {
+    pop_cursors(thd, m_ccount - handler_cursor_count);
+    const sp_pcontext *block= handler_entry->m_ctx->parent_context();
+    while (m_handlers.back()->hpush->m_ctx->parent_context() != block)
+    {
+      m_handlers.pop();
+      DBUG_ASSERT(m_handlers.elements());
+    }
+    DBUG_ASSERT(m_handler_call_stack.elements() >= handler_frame_count);
+    while (m_handler_call_stack.elements() > handler_frame_count)
+      m_handler_call_stack.pop();
+  }
 
   /* Add a frame to handler-call-stack. */
   Sql_condition_info *cond_info=

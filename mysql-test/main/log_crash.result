@@ -3,6 +3,7 @@
 # table after crash recovery
 #
 call mtr.add_suppression("Table 'general_log' is marked as crashed and should be repaired");
+TRUNCATE TABLE mysql.general_log;
 SET GLOBAL log_output="TABLE";
 CREATE TABLE t (a INT);
 # restart

@@ -1,0 +1,70 @@
+--source include/not_embedded.inc
+--source include/not_windows.inc
+--source include/have_partition.inc
+--source have_odbc.inc
+
+--echo # MDEV-42050 CONNECT engine - no privilege check on the ODBC connection string
+
+--echo # only registered drivers can be used
+let $i= 1;
+while ($i <= 13)
+{
+  let $cnc= `SELECT ELT($i,
+    'DRIVER=/nonexistent/d.so',
+    'driver = {/nonexistent/d.so}',
+    'DRIVER=d.so',
+    'DRIVER={d.so}',
+    'DRIVER=',
+    'DRIVER={Test Driver',
+    'DRIVER={Test Driver}}d.so}',
+    'DRIVER=Test Driver;DRIVER=d.so',
+    'DSN=x;DRIVER=d.so',
+    'DSN=x;PWD={a;DRIVER=d.so}',
+    'FILEDSN=/nonexistent/d.dsn',
+    'DSN=x;SAVEFILE=saved',
+    'DRIVER=Test Driver;SaveFile = saved')`;
+  --error ER_UNKNOWN_ERROR
+  eval CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='$cnc';
+  inc $i;
+}
+
+--echo # these get to the driver manager
+let $i= 1;
+while ($i <= 5)
+{
+  let $cnc= `SELECT ELT($i,
+    'DRIVER=Test Driver',
+    'driver={test driver};Database=/tmp/x',
+    'DRIVER={Test Driver};DRIVERODBCVER=03.51',
+    'DSN=no_such_dsn',
+    'DSN=no_such_dsn;MyDriver=d.so')`;
+  --replace_regex /(SQLDriverConnect: ).*/\1ERROR/
+  --error ER_UNKNOWN_ERROR
+  eval CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='$cnc';
+  inc $i;
+}
+
+--echo # an existing table is checked when it is used
+CREATE TABLE t1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC CONNECTION='DRIVER=/nonexistent/d.so';
+--error ER_GET_ERRMSG
+SELECT * FROM t1;
+--error ER_GET_ERRMSG
+INSERT INTO t1 VALUES (1);
+DROP TABLE t1;
+CREATE TABLE t1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC OPTION_LIST='Connect=DRIVER=/nonexistent/d.so';
+--error ER_GET_ERRMSG
+SELECT * FROM t1;
+DROP TABLE t1;
+
+--echo # a partition name can be the name of the driver
+CREATE TABLE t1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DRIVER=%s'
+  PARTITION BY LIST(a) (PARTITION `/nonexistent/d.so` VALUES IN (1));
+--error ER_GET_ERRMSG
+SELECT * FROM t1;
+DROP TABLE t1;
+CREATE TABLE t1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC TABNAME='t' CONNECTION='DRIVER=%s'
+  PARTITION BY LIST(a) (PARTITION `Test Driver` VALUES IN (1));
+--replace_regex /(SQLDriverConnect: ).*/\1ERROR/
+--error ER_GET_ERRMSG
+SELECT * FROM t1;
+DROP TABLE t1;

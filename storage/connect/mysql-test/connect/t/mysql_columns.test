@@ -1,0 +1,29 @@
+--source include/have_debug.inc
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-44590 ASAN heap-buffer-overflow in remote engines when a result set of a remote query has fewer columns than the local table
+--echo #
+let $connection= connection='mysql://root@127.0.0.1:$MASTER_MYPORT/test/t1';
+create table t1 (a int not null primary key, b varchar(100), c varchar(100));
+insert t1 values (1,'foo','bar'),(2,'abc','def');
+--replace_result $MASTER_MYPORT MASTER_PORT
+eval create table t2 (a int not null primary key, b varchar(100), c varchar(100)) engine=connect table_type=mysql
+  $connection;
+select * from t2;
+
+# this connection uses its own debug settings, not the global ones
+set debug_dbug='';
+set @old_dbug=@@global.debug_dbug;
+set global debug_dbug='+d,send_one_column';
+--error ER_GET_ERRMSG
+select * from t2;
+--error ER_GET_ERRMSG
+select c from t2 where a=1;
+--replace_result $MASTER_MYPORT MASTER_PORT
+--error ER_UNKNOWN_ERROR
+eval create table t3 engine=connect table_type=mysql $connection;
+set global debug_dbug=@old_dbug;
+select * from t2;
+drop table t2, t1;
+--echo # End of 10.11 tests

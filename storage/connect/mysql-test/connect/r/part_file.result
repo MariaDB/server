@@ -356,4 +356,13 @@ id
 P[%p-%d-%n-%%]-p1-%s.csv
 P[%p-%d-%n-%%]-p2-%s.csv
 DROP TABLE t1;
+#
+# MDEV-41277 ASAN stack-buffer-overflow _splitpath/PlugSetPath after Create table.. engine=Connect
+#
+set names utf8;
+create table t1 (a int not null) engine=connect table_type=dos partition by range(a) (partition `一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一一` values less than (10));
+Warnings:
+Warning	1105	Error N creating file FILE
+drop table t1;
+set names default;
 # End of 10.11 tests

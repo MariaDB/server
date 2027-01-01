@@ -433,6 +433,17 @@ int Geometry::as_wkt(String *wkt, const char **end)
   if (wkt->reserve(len + 2, 512))
     return 1;
   wkt->qs_append(get_class_info()->m_name.str, len);
+  /*
+    Every type but POINT starts with its number of members;
+    with no members it is written as NAME EMPTY
+  */
+  if (get_class_info() != &geometrycollection_class &&
+      get_class_info() != &point_class &&
+      !no_data(m_data, 4) && uint4korr(m_data) == 0)
+  {
+    *end= m_data + 4;
+    return wkt->append(STRING_WITH_LEN(" EMPTY"));
+  }
   if (get_class_info() != &geometrycollection_class)
     wkt->qs_append('(');
   if (get_data_as_wkt(wkt, end))
@@ -488,18 +499,33 @@ int Geometry::as_json(String *wkt, uint max_dec_digits, const char **end)
 }
 
 
+/**
+  Append the "bbox" member and the ", " after it.
+
+  Nothing is appended if the geometry has no points, because then it has
+  no bounding box.
+
+  @param[in,out] wkt  The JSON text to append to.
+
+  @retval 0  Success
+  @retval 1  Out of memory or bad geometry data
+*/
+
 int Geometry::bbox_as_json(String *wkt)
 {
   MBR mbr;
   const char *end;
+
+  if (get_mbr(&mbr, &end))
+    return 1;
+  if (!mbr.valid())
+    return 0;
+
   if (wkt->reserve(5 + bbox_keyname_len + (FLOATING_POINT_DECIMALS+2)*4, 512))
     return 1;
   wkt->qs_append('"');
   wkt->qs_append((const char *) bbox_keyname, bbox_keyname_len);
   wkt->qs_append("\": [", 4);
-
-  if (get_mbr(&mbr, &end))
-    return 1;
 
   wkt->qs_append(mbr.xmin);
   wkt->qs_append(", ", 2);
@@ -510,7 +536,7 @@ int Geometry::bbox_as_json(String *wkt)
   wkt->qs_append(mbr.ymax);
   wkt->qs_append(']');
 
-  return 0;
+  return wkt->append(", ", 2);
 }
 
 
@@ -1238,7 +1264,8 @@ bool Gis_point::get_data_as_wkt(String *txt, const char **end) const
 bool Gis_point::get_data_as_json(String *txt, uint max_dec_digits,
                                  const char **end) const
 {
-  if (txt->reserve(MAX_DIGITS_IN_DOUBLE * 2 + 4))
+  if (no_data(m_data, POINT_DATA_SIZE) ||
+      txt->reserve(MAX_DIGITS_IN_DOUBLE * 2 + 4))
     return 1;
   append_json_point(txt, max_dec_digits, m_data);
   *end= m_data+ POINT_DATA_SIZE;
@@ -1387,8 +1414,7 @@ int Gis_point::spherical_distance_multipoints(Geometry *g, const double r,
                                               double *result, int *err)
 {  
   uint32 num_of_points2;
-    // To find the minimum radius it cannot be greater than Earth radius
-  double res= 6370986.0;
+  double res= DBL_MAX;
   double temp_res= 0.0;
   const uint32 len= 4 + WKB_HEADER_SIZE + POINT_DATA_SIZE + 1;
   char s[len];
@@ -1548,6 +1574,7 @@ bool Gis_line_string::get_data_as_wkt(String *txt, const char **end) const
   n_points= uint4korr(data);
   data += 4;
 
+  /* as_wkt() already wrote LINESTRING EMPTY for zero points */
   if (n_points < 1 ||
       not_enough_points(data, n_points) ||
       txt->reserve(((MAX_DIGITS_IN_DOUBLE + 1)*2 + 1) * n_points))
@@ -2108,6 +2135,12 @@ bool Gis_polygon::get_data_as_wkt(String *txt, const char **end) const
       return 1;
     n_points= uint4korr(data);
     data+= 4;
+    if (n_points == 0)
+    {
+      if (txt->append(STRING_WITH_LEN("EMPTY,"), 512))
+        return 1;
+      continue;
+    }
     if (not_enough_points(data, n_points) ||
 	txt->reserve(2 + ((MAX_DIGITS_IN_DOUBLE + 1) * 2 + 1) * n_points))
       return 1;
@@ -2825,10 +2858,22 @@ bool Gis_multi_point::init_from_wkt(Gis_read_stream *trs, String *wkb)
   uint32 n_points= 0;
   uint32 np_pos= wkb->length();
   Gis_point p;
+  char next_sym;
 
   if (wkb->reserve(4, 512))
     return 1;
   wkb->length(wkb->length()+4);			// Reserve space for points
+
+  /*
+    The OGC WKT grammar puts each point of a MULTIPOINT in its own
+    parentheses, as in MULTIPOINT((0 0),(1 1)), but ST_AsText writes
+    MULTIPOINT(0 0,1 1).  The form of the first point applies to every
+    point in the list, and a list mixing the two forms, such as
+    MULTIPOINT((0 0),1 1), is an error.
+  */
+  if (!(next_sym= trs->next_symbol()))
+    return 1;
+  const bool bracketed= next_sym == '(';
 
   for (;;)
   {
@@ -2836,7 +2881,9 @@ bool Gis_multi_point::init_from_wkt(Gis_read_stream *trs, String *wkb)
       return 1;
     wkb->q_append((char) wkb_ndr);
     wkb->q_append((uint32) wkb_point);
-    if (p.init_from_wkt(trs, wkb))
+    if ((bracketed && trs->check_next_symbol('(')) ||
+        p.init_from_wkt(trs, wkb) ||
+        (bracketed && trs->check_next_symbol(')')))
       return 1;
     n_points++;
     if (trs->skip_char(','))			// Didn't find ','
@@ -3095,8 +3142,7 @@ int Gis_multi_point::spherical_distance_multipoints(Geometry *g, const double r,
   const uint32 len= 4 + WKB_HEADER_SIZE + POINT_DATA_SIZE + 1;
   // Check how many points are stored in Multipoints
   uint32 num_of_points1, num_of_points2;
-  // To find the minimum radius it cannot be greater than Earth radius
-  double res= 6370986.0;
+  double res= DBL_MAX;
 
   /* From Item_func_sphere_distance::spherical_distance_points,
      we are sure that there will be multiple points and we have to construct
@@ -3126,12 +3172,6 @@ int Gis_multi_point::spherical_distance_multipoints(Geometry *g, const double r,
     temp= Geometry::construct(&buff_temp, s, len);
     if (!temp)
       return 1;
-    // Optimization for single Multipoint
-    if (num_of_points2 == 1)
-    {
-      *result= static_cast<Gis_point *>(temp)->calculate_haversine(g, r, err);
-      return 0;
-    }
     for (uint32 j=1; j<= num_of_points2; j++)
     {
       Geometry_buffer buff_temp2;
@@ -3360,6 +3400,12 @@ bool Gis_multi_line_string::get_data_as_wkt(String *txt,
       return 1;
     n_points= uint4korr(data + WKB_HEADER_SIZE);
     data+= WKB_HEADER_SIZE + 4;
+    if (n_points == 0)
+    {
+      if (txt->append(STRING_WITH_LEN("EMPTY,"), 512))
+        return 1;
+      continue;
+    }
     if (not_enough_points(data, n_points) ||
 	txt->reserve(2 + ((MAX_DIGITS_IN_DOUBLE + 1) * 2 + 1) * n_points))
       return 1;
@@ -3833,6 +3879,12 @@ bool Gis_multi_polygon::get_data_as_wkt(String *txt, const char **end) const
       return 1;
     n_linear_rings= uint4korr(data+WKB_HEADER_SIZE);
     data+= 4 + WKB_HEADER_SIZE;
+    if (n_linear_rings == 0)
+    {
+      if (txt->append(STRING_WITH_LEN("EMPTY,"), 512))
+        return 1;
+      continue;
+    }
     txt->q_append('(');
 
     while (n_linear_rings--)
@@ -3841,6 +3893,14 @@ bool Gis_multi_polygon::get_data_as_wkt(String *txt, const char **end) const
         return 1;
       uint32 n_points= uint4korr(data);
       data+= 4;
+      if (n_points == 0)
+      {
+        /* one more byte for the ',' after the last ring */
+        if (txt->reserve(7, 512))
+          return 1;
+        txt->qs_append(STRING_WITH_LEN("EMPTY,"));
+        continue;
+      }
       if (not_enough_points(data, n_points) ||
 	  txt->reserve(2 + ((MAX_DIGITS_IN_DOUBLE + 1) * 2 + 1) * n_points,
 		       512))
@@ -4379,7 +4439,7 @@ uint32 Gis_geometry_collection::get_data_size() const
   n_objects= uint4korr(data);
   data+= 4;
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &buffer))
     return GET_SIZE_ERROR;
 
   while (n_objects--)
@@ -4414,7 +4474,7 @@ bool Gis_geometry_collection::init_from_wkt(Gis_read_stream *trs, String *wkb)
     return 1;
   wkb->length(wkb->length()+4);			// Reserve space for points
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &buffer))
     return 1;
 
   if (!(next_sym= trs->next_symbol()))
@@ -4513,7 +4573,7 @@ uint Gis_geometry_collection::init_from_wkb(const char *wkb, uint len,
     return 0;
   n_geom= wkb_get_uint(wkb, bo);
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&wkb_orig))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &wkb_orig))
     return 0;
 
   if (res->reserve(4, 512))
@@ -4601,7 +4661,7 @@ bool Gis_geometry_collection::get_data_as_wkt(String *txt,
   n_objects= uint4korr(data);
   data+= 4;
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &buffer))
     return 1;
 
   if (n_objects == 0)
@@ -4648,7 +4708,7 @@ bool Gis_geometry_collection::get_data_as_json(String *txt, uint max_dec_digits,
   n_objects= uint4korr(data);
   data+= 4;
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &buffer))
     return 1;
 
   bool any_objects= false;
@@ -4730,7 +4790,7 @@ bool Gis_geometry_collection::get_mbr(MBR *mbr, const char **end) const
   if (n_objects == 0)
     goto exit;
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &buffer))
     return 1;
 
   while (n_objects--)
@@ -4771,7 +4831,7 @@ int Gis_geometry_collection::area(double *ar,  const char **end) const
   if (n_objects == 0)
     goto exit;
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &buffer))
     return 1;
 
   while (n_objects--)
@@ -4868,7 +4928,7 @@ int Gis_geometry_collection::geom_length(double *len, const char **end) const
   if (n_objects == 0)
     goto exit;
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &buffer))
     return 1;
 
   while (n_objects--)
@@ -4968,7 +5028,7 @@ bool Gis_geometry_collection::dimension(uint32 *res_dim, const char **end) const
   n_objects= uint4korr(data);
   data+= 4;
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &buffer))
     return 1;
 
   *res_dim= 0;
@@ -5017,7 +5077,7 @@ int Gis_geometry_collection::store_shapes(Gcalc_shape_transporter *trn) const
     return 0;
   }
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &buffer))
    return 1;
 
   if (trn->start_collection(n_objects))

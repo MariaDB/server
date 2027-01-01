@@ -45,3 +45,10 @@ t1	CREATE TABLE `t1` (
   `Remarks` char(255) DEFAULT NULL
 ) ENGINE=CONNECT DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci `TABLE_TYPE`='ODBC' `CONNECTION`='Not important' `CATFUNC`='Columns'
 DROP TABLE t1;
+#
+# MDEV-42324 CONNECTION of a MULTIPLE table is used as a format string
+#
+CREATE TABLE t1 (a INT) ENGINE=CONNECT TABLE_TYPE=ODBC MULTIPLE=1
+CONNECTION='DSN=%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s;DBQ=t1.frm;PWD=%s%s%s%s';
+SELECT * FROM t1;
+DROP TABLE t1;

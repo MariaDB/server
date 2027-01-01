@@ -89,3 +89,5 @@ CALL mtr.add_suppression("Skipped GCache ring buffer recovery");
 
 --connection node_2
 CALL mtr.add_suppression("Skipped GCache ring buffer recovery");
+
+--source include/galera_end.inc

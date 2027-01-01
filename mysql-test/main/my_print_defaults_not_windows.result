@@ -1,0 +1,6 @@
+#
+# MDEV-42513 MY_SAFE_PATH in fn_format() does not catch truncated directories
+#
+error: Too long path in config file: MYSQLTEST_VARDIR/tmp/long_name.cnf at line 1
+Fatal error in defaults handling. Program aborted
+# End of 10.11 tests

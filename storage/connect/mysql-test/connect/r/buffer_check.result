@@ -1,0 +1,166 @@
+ALTER DATABASE test CHARACTER SET latin1 COLLATE latin1_swedish_ci;
+# MDEV-44202 Stack overflow in checkPrivileges with a long CONNECT DBNAME
+EXECUTE IMMEDIATE CONCAT("CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=JSON FILE_NAME='x.json' DBNAME='", REPEAT('a',3000), "'");
+ERROR HY000: Database name too long
+# MDEV-44201 ASAN stack-buffer-overflow in ha_connect::FileExists with a long FILE_NAME
+CREATE TABLE t1 (a INT) ENGINE=CONNECT TABLE_TYPE=DOS;
+EXECUTE IMMEDIATE CONCAT("ALTER TABLE t1 FILE_NAME='", REPEAT('a',5000), "'");
+ERROR HY000: The MariaDB server is running with the --secure-file-priv option so it cannot execute this statement
+DROP TABLE t1;
+# MDEV-41277 Stack overflow in _splitpath/PlugSetPath on long CONNECT paths
+EXECUTE IMMEDIATE CONCAT("CREATE TABLE t1 (a CHAR(10) NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS FILE_NAME='z.zip' ZIPPED=1 OPTION_LIST='Mulentries=1,Load=x.", REPEAT('a',1000), "'");
+DROP TABLE t1;
+# MDEV-38013 UBSAN: pointer-overflow in PlugSetPath
+# MDEV-40859 ASAN stack-buffer-overflow in PlugSetPath with a long extension in a DIR table pattern
+EXECUTE IMMEDIATE CONCAT("CREATE TABLE t1 (a VARCHAR(256) NOT NULL FLAG=2) ENGINE=CONNECT TABLE_TYPE=DIR FILE_NAME='*.", REPEAT('a',300), "'");
+SELECT * FROM t1;
+a
+DROP TABLE t1;
+# MDEV-44290 SIGSEGV in EvalColumns: a file with a long extension in a DIR table
+CREATE TABLE t1 (a VARCHAR(256) NOT NULL FLAG=2, b VARCHAR(256) NOT NULL FLAG=3) ENGINE=CONNECT TABLE_TYPE=DIR FILE_NAME='DIR/d1/*';
+SELECT a, LENGTH(b) FROM t1;
+a	LENGTH(b)
+a	206
+DROP TABLE t1;
+# MDEV-44303 SIGSEGV in TDBSDR::ReadDB with a deep directory tree
+CREATE TABLE t1 (a VARCHAR(256) NOT NULL FLAG=2) ENGINE=CONNECT TABLE_TYPE=DIR FILE_NAME='DIR/d2/*.txt' OPTION_LIST='SubDir=1';
+SELECT * FROM t1;
+a
+f
+DROP TABLE t1;
+# MDEV-43511 More than 4096 files of a MULTIPLE table overflow a stack array
+CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=CSV FILE_NAME='one.csv';
+INSERT INTO t1 VALUES (1);
+CREATE TABLE t2 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=CSV FILE_NAME='list.txt' MULTIPLE=2;
+SELECT COUNT(*), SUM(a) FROM t2;
+COUNT(*)	SUM(a)
+5000	5000
+DROP TABLE t1, t2;
+# MDEV-43517 CONNECT split VEC table uses Filename as a format string
+CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=VEC FILE_NAME='f%s%n.vec' MAX_ROWS=10 OPTION_LIST='Split=1';
+INSERT INTO t1 VALUES (1);
+SELECT * FROM t1;
+a
+1
+DROP TABLE t1;
+f%s%n1.vec
+# A split VEC table with a too long file name
+INSERT INTO t1 VALUES (1,2);
+ERROR HY000: Got error 174 'Open(ab) error 2 on : No such file or directory' from CONNECT
+SELECT * FROM t1;
+a	b
+Warnings:
+Warning	1105	File name too long
+Warning	1105	Open(rb) error 2 on : No such file or directory
+Warning	1105	Open(rb) error 2 on : No such file or directory
+Warning	1105	File name too long
+DROP TABLE t1;
+# MDEV-44196 Stack overflow in XINDEX::SaveIndex with a long XFILE_NAME
+EXECUTE IMMEDIATE CONCAT("CREATE TABLE t1 (a INT NOT NULL, KEY(a)) ENGINE=CONNECT TABLE_TYPE=DOS FILE_NAME='t1.dos' XFILE_NAME='", REPEAT('a',6000), "'");
+ERROR HY000: The MariaDB server is running with the --secure-file-priv option so it cannot execute this statement
+# MDEV-43200 Stack overflow in RESTColumns with a long TABNAME
+EXECUTE IMMEDIATE CONCAT("CREATE TABLE t1 ENGINE=CONNECT HTTP='http://127.0.0.1:1/x' TABNAME='", REPEAT('a',5000), "'");
+ERROR HY000: Failed to execute curl or casablanca
+# MDEV-43465 CONNECT: stack overflow on an 11-byte DBF field name
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=DBF FILE_NAME='x.dbf';
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `AAAAAAAAAAA` char(9) NOT NULL
+) ENGINE=CONNECT DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci `TABLE_TYPE`='DBF' `FILE_NAME`='x.dbf'
+DROP TABLE t1;
+# MDEV-44275 CONNECT: bfile_bjson output file name overwritten
+CREATE FUNCTION bfile_bjson RETURNS STRING SONAME 'HA_CONNECT_SO';
+SELECT bfile_bjson('DATADIR//test/b.json', 'DATADIR//test/b.bjson', 8000) f;
+f
+DATADIR//test/b.bjson
+DROP FUNCTION bfile_bjson;
+# MDEV-41275 ASAN stack-buffer-overflow in GetTableShare with a long name in a PROXY table
+EXECUTE IMMEDIATE CONCAT("CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=PROXY DBNAME='", REPEAT('a',200), "' TABNAME='", REPEAT('b',200), "'");
+ERROR HY000: Database or table name too long
+# MDEV-43482 CONNECT: PIVOT query text written past the work area
+SET connect_work_size= 4194304;
+SELECT STRAIGHT_JOIN COUNT(*) FROM t2 a, t2 b, t2 c, t3 d, t4 e, t2 f$more;
+ERROR HY000: Got error 174 'Not enough memory in Work area for request' from CONNECT
+DROP TABLE t1, t2, t3, t4;
+# Tables reached through the server itself
+CREATE TABLE r1 (a INT NOT NULL, b VARCHAR(20) NOT NULL, KEY(a)) ENGINE=MyISAM;
+INSERT INTO r1 VALUES (1,'x'),(2,'y');
+CREATE TABLE r2 (a INT NOT NULL) ENGINE=MyISAM;
+INSERT INTO r2 VALUES (1),(2);
+SET connect_work_size=4194304;
+# MDEV-44213 Stack use after return creating a CONNECT PIVOT table
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=PIVOT SRCDEF="SELECT 'a' p, 1 v FROM seq_1_to_1000000" OPTION_LIST='user=root,host=127.0.0.1,port=PORT,PivotCol=p,Function=sum';
+DROP TABLE t1;
+# MDEV-44321 CONNECT MYSQL table: a failed CREATE TABLE leaves the connection open
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=MYSQL SRCDEF='(SELECT NULLIF(1,0) AS a, NULLIF(1,0) AS b, NULLIF(1,0) AS c, NULLIF(1,0) AS d, NULLIF(1,0) AS e, NULLIF(1,0) AS f, NULLIF(1,0) AS g FROM test.seq_1_to_600000)' OPTION_LIST='host=127.0.0.1,user=root,port=PORT';
+ERROR HY000: Not enough memory in Work area for request of 600000 (used=# free=#)
+SHOW STATUS LIKE 'Threads_connected';
+Variable_name	Value
+Threads_connected	1
+# MDEV-44307 SIGSEGV in MYSQLC::ExecSQLcmd with a small work area
+EXECUTE IMMEDIATE CONCAT('UPDATE t1 SET a=2 /* ', REPEAT('x',1450000), ' */');
+ERROR HY000: Got error 174 'Not enough memory in Work area for request' from CONNECT
+SELECT * FROM t1;
+a
+1
+2
+# MDEV-41274 ASAN stack-buffer-overflow in TDBMYSQL::MakeCommand after update
+UPDATE t1 SET a=2;
+ERROR HY000: Got error 122 'Remote: Incorrect table name 'a...'' from CONNECT
+# MDEV-43419 SHOW TABLE STATUS of a MYSQL table with a long TABNAME
+SHOW TABLE STATUS LIKE 't1';
+DROP TABLE t1;
+# MDEV-44276 ASAN heap-buffer-overflow in ha_connect::CheckCond on an indexed read of a MYSQL table
+SET @a=REPEAT('a',400000);
+EXECUTE IMMEDIATE 'SELECT STRAIGHT_JOIN t1.a FROM r2, t1 FORCE INDEX(a) WHERE t1.a=r2.a AND t1.b<>? AND t1.b<>? AND t1.b<>? AND t1.b<>?' USING @a, @a, @a, @a;
+a
+1
+2
+# MDEV-41276 ASAN strcpy-param-overlap in STRING::Append from ha_connect::MakeKeyWhere
+a	b
+1	x
+2	y
+DROP TABLE t1;
+# The query fits the buffer only until the key value is escaped
+SELECT a, LENGTH(b) FROM (SELECT STRAIGHT_JOIN t1.* FROM r3, t1 FORCE INDEX(b) WHERE t1.b=r3.b LIMIT 10) d ORDER BY a;
+a	LENGTH(b)
+1	1
+2	250
+3	250
+4	1
+DROP TABLE t1, r3;
+# MDEV-44204 ASAN heap-buffer-overflow in TDBTBL::ReadDB with a long name in TABLE_LIST
+SELECT * FROM t1;
+ERROR HY000: Got error 122 'Fetch: No Result Set (mysql://root@HOST:PORT/test/a...' from CONNECT
+DROP TABLE t1;
+DROP TABLE r1, r2;
+SET connect_work_size=DEFAULT;
+# A dot file name cannot have an index file
+CREATE TABLE t1 (a INT NOT NULL, KEY k(a)) ENGINE=CONNECT TABLE_TYPE=DOS FILE_NAME='.hid' SEPINDEX=1;
+INSERT INTO t1 VALUES (1),(2),(3);
+SELECT * FROM t1 FORCE INDEX(k) WHERE a=2;
+a
+2
+_k.dnx
+DROP TABLE t1;
+CREATE TABLE t1 (a INT NOT NULL, KEY k(a)) ENGINE=CONNECT TABLE_TYPE=DOS FILE_NAME='.hid' SEPINDEX=0;
+INSERT INTO t1 VALUES (1),(2),(3);
+SELECT * FROM t1 FORCE INDEX(k) WHERE a=2;
+a
+2
+.dnx
+DROP TABLE t1;
+# OPTIMIZE of a blocked table with a ~ path writes to a garbled file name
+CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS BLOCK_SIZE=2 FILE_NAME='TILDEFILE';
+INSERT INTO t1 VALUES (1),(2),(3),(4),(5);
+OPTIMIZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	optimize	status	OK
+SELECT * FROM t1 WHERE a=4;
+a
+4
+tilde.dop
+tilde.txt
+DROP TABLE t1;
+ALTER DATABASE test CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_ai_ci;

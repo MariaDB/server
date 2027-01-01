@@ -1,0 +1,45 @@
+--echo #
+--echo # MDEV-43511 ASAN stack-buffer-overflow in TDBMUL::InitFileNames: MULTIPLE=1 file list is written to pfn[4096] without a bound (ODBC table, no FILE)
+--echo #
+--perl
+my $dir= "$ENV{MARIADB_DATADIR}/test";
+open(L, ">", "$dir/list.txt") or die;
+for my $i (1..4300) {
+  open(F, ">", "$dir/m$i.mul") or die;
+  print F "$i\n";
+  close F;
+  print L "m$i.mul\n";
+}
+close L;
+EOF
+
+create table t1 (a int not null) engine=connect table_type=csv file_name='m*.mul' multiple=1;
+select count(*), sum(a) from t1;
+alter table t1 multiple=3;
+select count(*), sum(a) from t1;
+drop table t1;
+
+create table t1 (a int not null) engine=connect table_type=csv file_name='list.txt' multiple=2;
+select count(*), sum(a) from t1;
+drop table t1;
+
+--echo # the list of files doesn't fit into the work area
+--perl
+open(L, ">", "$ENV{MARIADB_DATADIR}/test/list.txt") or die;
+print L "x" x 200, "$_\n" for 1..30000;
+close L;
+EOF
+connect con1,localhost,root;
+set connect_work_size=4194304;
+create table t1 (a int not null) engine=connect table_type=csv file_name='list.txt' multiple=2;
+--replace_regex /request of .*\)/request/
+--error ER_GET_ERRMSG
+select count(*) from t1;
+drop table t1;
+disconnect con1;
+connection default;
+
+--remove_file $MARIADB_DATADIR/test/list.txt
+--remove_files_wildcard $MARIADB_DATADIR/test m*.mul
+
+--echo # End of 10.11 tests

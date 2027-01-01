@@ -966,3 +966,134 @@ END//
 DELIMITER ;//
 CALL p1;
 DROP PROCEDURE p1;
+
+--echo #
+--echo # MDEV-44340 Heap overflow in sp_rcontext::push_cursor on GOTO out of a block w/ CURSOR
+--echo #
+
+--echo # A label in the body of a loop
+DELIMITER //;
+CREATE PROCEDURE p1() IS
+  res VARCHAR(100):= '';
+BEGIN
+  FOR i IN 1..5 LOOP
+    DECLARE
+      v INT;
+      CURSOR c1 IS SELECT i * 10;
+    BEGIN
+      OPEN c1;
+      FETCH c1 INTO v;
+      res:= res || ' ' || v;
+      GOTO next_row;
+    END;
+    <<next_row>>
+    res:= res || ',';
+  END LOOP;
+  SELECT res;
+END//
+DELIMITER ;//
+CALL p1;
+DROP PROCEDURE p1;
+
+--echo # A cursor after the loop
+DELIMITER //;
+CREATE PROCEDURE p1() IS
+  v INT;
+BEGIN
+  LOOP
+    DECLARE
+      CURSOR c1 IS SELECT 1;
+    BEGIN
+      GOTO done;
+    END;
+    <<done>>
+    EXIT;
+  END LOOP;
+  DECLARE
+    CURSOR c2 IS SELECT 2;
+  BEGIN
+    OPEN c2;
+    FETCH c2 INTO v;
+    CLOSE c2;
+  END;
+  SELECT v;
+END//
+DELIMITER ;//
+CALL p1;
+DROP PROCEDURE p1;
+
+--echo # A label in a named block
+DELIMITER //;
+CREATE PROCEDURE p1() IS
+  v INT;
+BEGIN
+  <<blk>>
+  DECLARE
+    CURSOR c1 IS SELECT 1;
+  BEGIN
+    DECLARE
+      CURSOR c2 IS SELECT 2;
+    BEGIN
+      DECLARE
+        CURSOR c3 IS SELECT 3;
+      BEGIN
+        GOTO lab;
+      END;
+    END;
+    <<lab>>
+    OPEN c1;
+    FETCH c1 INTO v;
+    CLOSE c1;
+  END;
+  SELECT v;
+END//
+DELIMITER ;//
+CALL p1;
+DROP PROCEDURE p1;
+
+--echo # A jump back to a label that was the target of a jump forward
+DELIMITER //;
+CREATE PROCEDURE p1() IS
+  i INT:= 0;
+BEGIN
+  BEGIN
+    GOTO again;
+  END;
+  <<again>>
+  i:= i + 1;
+  IF i < 5 THEN
+    DECLARE
+      CURSOR c1 IS SELECT 1;
+    BEGIN
+      OPEN c1;
+      GOTO again;
+    END;
+  END IF;
+  SELECT i;
+END//
+DELIMITER ;//
+CALL p1;
+DROP PROCEDURE p1;
+
+--echo # The handler of a named block is active after the label in it
+DELIMITER //;
+CREATE PROCEDURE p1() IS
+BEGIN
+  <<blk>>
+  DECLARE
+    EXIT HANDLER FOR SQLEXCEPTION SELECT 'handler of blk';
+  BEGIN
+    DECLARE
+      EXIT HANDLER FOR SQLEXCEPTION SELECT 'handler of the inner block';
+    BEGIN
+      GOTO lab;
+    END;
+    <<lab>>
+    SIGNAL SQLSTATE '45000';
+  END;
+END//
+DELIMITER ;//
+CALL p1;
+DROP PROCEDURE p1;
+
+--echo # End of 10.11 tests

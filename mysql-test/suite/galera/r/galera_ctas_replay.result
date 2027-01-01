@@ -1,0 +1,206 @@
+connection node_2;
+connection node_1;
+connection node_1;
+CREATE TABLE t2 (f1 INTEGER PRIMARY KEY, f2 INTEGER) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1, 1), (2, 2);
+connect node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_sync_wait= 0;
+SET GLOBAL wsrep_slave_threads= 2;
+connection node_1;
+CREATE PROCEDURE p1() CREATE OR REPLACE TABLE t1 ENGINE=InnoDB SELECT * FROM t2;
+PREPARE stmt1 FROM 'CREATE OR REPLACE TABLE t1 ENGINE=InnoDB SELECT * FROM t2';
+# autocommit=0, CREATE OR REPLACE TABLE t1 ENGINE=InnoDB SELECT * FROM t2
+connection node_1;
+SET SESSION autocommit= 0;
+connection node_1a;
+SET GLOBAL wsrep_provider_options = 'dbug=d,apply_monitor_slave_enter_sync';
+connection node_2;
+UPDATE t2 SET f2 = f2 + 10 WHERE f1 = 1;
+connection node_1a;
+SET SESSION wsrep_on = 0;
+SET SESSION wsrep_on = 1;
+SET GLOBAL wsrep_provider_options = 'dbug=';
+SET GLOBAL wsrep_provider_options = 'dbug=d,commit_monitor_master_enter_sync';
+connection node_1;
+CREATE OR REPLACE TABLE t1 ENGINE=InnoDB SELECT * FROM t2;
+connection node_1a;
+SET SESSION wsrep_on = 0;
+SET SESSION wsrep_on = 1;
+SET GLOBAL wsrep_provider_options = 'dbug=';
+SET GLOBAL wsrep_provider_options = 'dbug=d,abort_trx_end';
+SET GLOBAL wsrep_provider_options = 'signal=apply_monitor_slave_enter_sync';
+SET SESSION wsrep_on = 0;
+SET SESSION wsrep_on = 1;
+SET GLOBAL wsrep_provider_options = 'dbug=';
+SET GLOBAL wsrep_provider_options = 'signal=abort_trx_end';
+SET GLOBAL wsrep_provider_options = 'signal=commit_monitor_master_enter_sync';
+connection node_1;
+COMMIT;
+SET SESSION autocommit= 1;
+SELECT * FROM t1 ORDER BY f1;
+f1	f2
+1	1
+2	2
+SELECT * FROM t2 ORDER BY f1;
+f1	f2
+1	11
+2	2
+wsrep_local_replays
+1
+connection node_2;
+SELECT * FROM t1 ORDER BY f1;
+f1	f2
+1	1
+2	2
+SELECT * FROM t2 ORDER BY f1;
+f1	f2
+1	11
+2	2
+# autocommit=1, CREATE OR REPLACE TABLE t1 ENGINE=InnoDB SELECT * FROM t2
+connection node_1;
+SET SESSION autocommit= 1;
+connection node_1a;
+SET GLOBAL wsrep_provider_options = 'dbug=d,apply_monitor_slave_enter_sync';
+connection node_2;
+UPDATE t2 SET f2 = f2 + 10 WHERE f1 = 1;
+connection node_1a;
+SET SESSION wsrep_on = 0;
+SET SESSION wsrep_on = 1;
+SET GLOBAL wsrep_provider_options = 'dbug=';
+SET GLOBAL wsrep_provider_options = 'dbug=d,commit_monitor_master_enter_sync';
+connection node_1;
+CREATE OR REPLACE TABLE t1 ENGINE=InnoDB SELECT * FROM t2;
+connection node_1a;
+SET SESSION wsrep_on = 0;
+SET SESSION wsrep_on = 1;
+SET GLOBAL wsrep_provider_options = 'dbug=';
+SET GLOBAL wsrep_provider_options = 'dbug=d,abort_trx_end';
+SET GLOBAL wsrep_provider_options = 'signal=apply_monitor_slave_enter_sync';
+SET SESSION wsrep_on = 0;
+SET SESSION wsrep_on = 1;
+SET GLOBAL wsrep_provider_options = 'dbug=';
+SET GLOBAL wsrep_provider_options = 'signal=abort_trx_end';
+SET GLOBAL wsrep_provider_options = 'signal=commit_monitor_master_enter_sync';
+connection node_1;
+COMMIT;
+SET SESSION autocommit= 1;
+SELECT * FROM t1 ORDER BY f1;
+f1	f2
+1	11
+2	2
+SELECT * FROM t2 ORDER BY f1;
+f1	f2
+1	21
+2	2
+wsrep_local_replays
+1
+connection node_2;
+SELECT * FROM t1 ORDER BY f1;
+f1	f2
+1	11
+2	2
+SELECT * FROM t2 ORDER BY f1;
+f1	f2
+1	21
+2	2
+# autocommit=0, CALL p1()
+connection node_1;
+SET SESSION autocommit= 0;
+connection node_1a;
+SET GLOBAL wsrep_provider_options = 'dbug=d,apply_monitor_slave_enter_sync';
+connection node_2;
+UPDATE t2 SET f2 = f2 + 10 WHERE f1 = 1;
+connection node_1a;
+SET SESSION wsrep_on = 0;
+SET SESSION wsrep_on = 1;
+SET GLOBAL wsrep_provider_options = 'dbug=';
+SET GLOBAL wsrep_provider_options = 'dbug=d,commit_monitor_master_enter_sync';
+connection node_1;
+CALL p1();
+connection node_1a;
+SET SESSION wsrep_on = 0;
+SET SESSION wsrep_on = 1;
+SET GLOBAL wsrep_provider_options = 'dbug=';
+SET GLOBAL wsrep_provider_options = 'dbug=d,abort_trx_end';
+SET GLOBAL wsrep_provider_options = 'signal=apply_monitor_slave_enter_sync';
+SET SESSION wsrep_on = 0;
+SET SESSION wsrep_on = 1;
+SET GLOBAL wsrep_provider_options = 'dbug=';
+SET GLOBAL wsrep_provider_options = 'signal=abort_trx_end';
+SET GLOBAL wsrep_provider_options = 'signal=commit_monitor_master_enter_sync';
+connection node_1;
+COMMIT;
+SET SESSION autocommit= 1;
+SELECT * FROM t1 ORDER BY f1;
+f1	f2
+1	21
+2	2
+SELECT * FROM t2 ORDER BY f1;
+f1	f2
+1	31
+2	2
+wsrep_local_replays
+1
+connection node_2;
+SELECT * FROM t1 ORDER BY f1;
+f1	f2
+1	21
+2	2
+SELECT * FROM t2 ORDER BY f1;
+f1	f2
+1	31
+2	2
+# autocommit=0, EXECUTE stmt1
+connection node_1;
+SET SESSION autocommit= 0;
+connection node_1a;
+SET GLOBAL wsrep_provider_options = 'dbug=d,apply_monitor_slave_enter_sync';
+connection node_2;
+UPDATE t2 SET f2 = f2 + 10 WHERE f1 = 1;
+connection node_1a;
+SET SESSION wsrep_on = 0;
+SET SESSION wsrep_on = 1;
+SET GLOBAL wsrep_provider_options = 'dbug=';
+SET GLOBAL wsrep_provider_options = 'dbug=d,commit_monitor_master_enter_sync';
+connection node_1;
+EXECUTE stmt1;
+connection node_1a;
+SET SESSION wsrep_on = 0;
+SET SESSION wsrep_on = 1;
+SET GLOBAL wsrep_provider_options = 'dbug=';
+SET GLOBAL wsrep_provider_options = 'dbug=d,abort_trx_end';
+SET GLOBAL wsrep_provider_options = 'signal=apply_monitor_slave_enter_sync';
+SET SESSION wsrep_on = 0;
+SET SESSION wsrep_on = 1;
+SET GLOBAL wsrep_provider_options = 'dbug=';
+SET GLOBAL wsrep_provider_options = 'signal=abort_trx_end';
+SET GLOBAL wsrep_provider_options = 'signal=commit_monitor_master_enter_sync';
+connection node_1;
+COMMIT;
+SET SESSION autocommit= 1;
+SELECT * FROM t1 ORDER BY f1;
+f1	f2
+1	31
+2	2
+SELECT * FROM t2 ORDER BY f1;
+f1	f2
+1	41
+2	2
+wsrep_local_replays
+1
+connection node_2;
+SELECT * FROM t1 ORDER BY f1;
+f1	f2
+1	31
+2	2
+SELECT * FROM t2 ORDER BY f1;
+f1	f2
+1	41
+2	2
+connection node_1a;
+disconnect node_1a;
+connection node_1;
+DEALLOCATE PREPARE stmt1;
+DROP PROCEDURE p1;
+DROP TABLE t1, t2;
+# End of 10.11 tests

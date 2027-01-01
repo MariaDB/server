@@ -1,0 +1,4 @@
+--innodb-buffer-pool-size=32m
+--innodb-log-file-size=10m
+--innodb-adaptive-flushing-lwm=10
+--innodb-max-dirty-pages-pct-lwm=0

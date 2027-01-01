@@ -35,3 +35,43 @@ SELECT hex(f1) FROM t1;
 DROP PROCEDURE p1;
 DROP TABLE t1;
 DROP TABLE t2;
+
+--echo #
+--echo # MDEV-44789 mariadb-binlog prints non-ASCII user variable and database names in utf8 when the client is in another character set
+--echo #
+--character_set utf8mb4
+RESET MASTER;
+SET NAMES utf8mb4;
+create database `中`;
+create table t1 (a varchar(10) character set utf8mb4, b int);
+
+SET NAMES gbk;
+insert into t1 values ('a', 1);
+SET NAMES utf8mb4;
+SET @`中`= 2;
+insert into t1 values ('b', @`中`);
+
+--echo # the query after the name is in gbk, C4A3 is one gbk character
+SET NAMES gbk;
+SET @`ģ`= 3;
+insert into t1 values ('ģ', @`ģ`);
+
+SET NAMES utf8mb4;
+USE `中`;
+create table t2 (a int);
+USE test;
+FLUSH BINARY LOGS;
+
+select hex(a), b from t1;
+drop table t1;
+drop database `中`;
+--replace_regex /TIMESTAMP=[0-9]+/TIMESTAMP=X/
+--exec $MYSQL_BINLOG --short-form $MYSQLD_DATADIR/master-bin.000001
+--exec $MYSQL_BINLOG --short-form $MYSQLD_DATADIR/master-bin.000001 | $MYSQL 2>&1
+select hex(a), b from t1;
+show tables from `中`;
+
+drop table t1;
+drop database `中`;
+
+--echo # End of 10.11 tests

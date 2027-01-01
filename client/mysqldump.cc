@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2000, 2013, Oracle and/or its affiliates.
-   Copyright (c) 2010, 2024, MariaDB Corporation.
+   Copyright (c) 2010, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -661,6 +661,7 @@ static int dump_all_servers();
 static int dump_all_stats();
 static int dump_all_timezones();
 static char *quote_name_sz(const char *, char *, my_bool, size_t);
+static char *quote_for_equal_sz(const char *, char *, size_t);
 char check_if_ignore_table(const char *table_name, char *table_type);
 static char *primary_key_fields(const char *table_name);
 static my_bool get_view_structure(char *table, char* db);
@@ -1406,8 +1407,9 @@ static int get_options(int *argc, char ***argv)
     return(EX_USAGE);
   }
 
-  if (strcmp(default_charset, MYSQL_AUTODETECT_CHARSET_NAME) &&
-      !(charset_info= get_charset_by_csname(default_charset, MY_CS_PRIMARY,
+  if (!strcmp(default_charset, MYSQL_AUTODETECT_CHARSET_NAME))
+    default_charset= (char*) my_default_csname();
+  if (!(charset_info= get_charset_by_csname(default_charset, MY_CS_PRIMARY,
                                             MYF(MY_UTF8_IS_UTF8MB3 | MY_WME))))
     exit(1);
   if (opt_order_by_size && (*argc > 1 && !opt_databases))
@@ -1510,6 +1512,7 @@ static void maybe_die(int error_num, const char* fmt_reason, ...)
     mysql_con       connection to use
     res             if non zero, result will be put there with
                     mysql_store_result()
+    min_fields      min number of result fields
     query           query to send to server
     no_parse_error  Do not print error message for parse errors
 
@@ -1520,7 +1523,7 @@ static void maybe_die(int error_num, const char* fmt_reason, ...)
 */
 
 static int mysql_query_with_error_report(MYSQL *mysql_con, MYSQL_RES **res,
-                                         const char *query,
+                                         uint min_fields, const char *query,
                                          bool no_parse_error = false)
 {
   DBUG_ASSERT(mysql_con);
@@ -1533,6 +1536,14 @@ static int mysql_query_with_error_report(MYSQL *mysql_con, MYSQL_RES **res,
               query, mysql_error(mysql_con), mysql_errno(mysql_con));
     return 1;
   }
+  if (min_fields && mysql_num_fields(*res) < min_fields)
+  {
+    maybe_die(EX_MYSQLERR, "Invalid reply to '%s': %u columns, expected %u",
+              query, mysql_num_fields(*res), min_fields);
+    mysql_free_result(*res);
+    *res= 0;
+    return 1;
+  }
   return 0;
 }
 
@@ -1542,11 +1553,14 @@ static int mysql_query_with_error_report(MYSQL *mysql_con, MYSQL_RES **res,
 */
 
 static int mysql_query_with_retry(MYSQL *mysql_con, MYSQL_RES **res,
+                                  uint min_fields,
                                   const char *query1, const char *query2)
 {
   int error;
-  if ((error= mysql_query_with_error_report(mysql_con, res, query1, 1)) == -1)
-    error= mysql_query_with_error_report(mysql_con, res, query2, 0);
+  if ((error= mysql_query_with_error_report(mysql_con, res, min_fields, query1,
+                                            1)) == -1)
+    error= mysql_query_with_error_report(mysql_con, res, min_fields, query2,
+                                         0);
   return error;
 }
 
@@ -1557,9 +1571,10 @@ static int mysql_query_with_retry(MYSQL *mysql_con, MYSQL_RES **res,
  multi_source should thus not be set when dumping from MySQL
 */
 
-static int show_slave_status(MYSQL *mysql_con, MYSQL_RES **res)
+static int show_slave_status(MYSQL *mysql_con, MYSQL_RES **res,
+                             uint min_fields)
 {
-  return (mysql_query_with_retry(mysql_con, res,
+  return (mysql_query_with_retry(mysql_con, res, min_fields,
                                  (multi_source ?
                                   "SHOW ALL REPLICAS STATUS" :
                                   "SHOW REPLICA STATUS"),
@@ -1582,7 +1597,7 @@ static int fetch_db_collation(const char *db_name,
     return 1;                   /* If --force */
   }
 
-  if (mysql_query_with_error_report(mysql, &db_cl_res,
+  if (mysql_query_with_error_report(mysql, &db_cl_res, 1,
                                     "select @@collation_database"))
     return 1;
 
@@ -1624,7 +1639,7 @@ check_consistent_binlog_pos(char *binlog_pos_file, char *binlog_pos_offset)
   MYSQL_ROW row;
   int found;
 
-  if (mysql_query_with_error_report(mysql, &res,
+  if (mysql_query_with_error_report(mysql, &res, 2,
                                     "SHOW STATUS LIKE 'binlog_snapshot_%'"))
     return 0;
 
@@ -1667,21 +1682,19 @@ get_binlog_gtid_pos(char *binlog_pos_file, char *binlog_pos_offset,
   MYSQL_RES *res;
   MYSQL_ROW row;
   int err;
-  char file_buf[FN_REFLEN*2+1], offset_buf[LONGLONG_LEN*2+1];
+  char file_buf[FN_REFLEN*2+3], offset_buf[LONGLONG_LEN*2+3];
   size_t len_pos_file= strlen(binlog_pos_file);
   size_t len_pos_offset= strlen(binlog_pos_offset);
 
   if (len_pos_file >= FN_REFLEN || len_pos_offset > LONGLONG_LEN)
     return 0;
-  mysql_real_escape_string(mysql, file_buf, binlog_pos_file, (ulong)len_pos_file);
-  mysql_real_escape_string(mysql, offset_buf, binlog_pos_offset, (ulong)len_pos_offset);
-  init_dynamic_string_checked(&query, "SELECT BINLOG_GTID_POS('", 256, 1024);
-  dynstr_append_checked(&query, file_buf);
-  dynstr_append_checked(&query, "', '");
-  dynstr_append_checked(&query, offset_buf);
-  dynstr_append_checked(&query, "')");
+  init_dynamic_string_checked(&query, "SELECT BINLOG_GTID_POS(", 256, 1024);
+  dynstr_append_checked(&query, quote_for_equal(binlog_pos_file, file_buf));
+  dynstr_append_checked(&query, ", ");
+  dynstr_append_checked(&query, quote_for_equal(binlog_pos_offset, offset_buf));
+  dynstr_append_checked(&query, ")");
 
-  err= mysql_query_with_error_report(mysql, &res, query.str);
+  err= mysql_query_with_error_report(mysql, &res, 1, query.str);
   dynstr_free(&query);
   if (err)
     return err;
@@ -1715,7 +1728,7 @@ get_gtid_pos(char *out_gtid_pos, int master)
   MYSQL_ROW row;
   int found;
 
-  if (mysql_query_with_error_report(mysql, &res,
+  if (mysql_query_with_error_report(mysql, &res, 1,
                                     (master ?
                                      "SELECT @@GLOBAL.gtid_binlog_pos" :
                                      "SELECT @@GLOBAL.gtid_slave_pos")))
@@ -1879,9 +1892,6 @@ static int switch_character_set_results(MYSQL *mysql, const char *cs_name)
 {
   char query_buffer[QUERY_LENGTH];
   size_t query_length;
-
-  if (!strcmp(cs_name, MYSQL_AUTODETECT_CHARSET_NAME))
-    cs_name= (char *)my_default_csname();
 
   /* Server lacks facility.  This is not an error, by arbitrary decision . */
   if (!server_supports_switching_charsets)
@@ -2146,7 +2156,7 @@ static MYSQL* connect_to_db(char *host, char *user,char *passwd)
   mysql_options(con, MYSQL_OPT_RECONNECT, &reconnect);
   my_snprintf(buff, sizeof(buff), "/*!40100 SET @@SQL_MODE='%s' */",
               compatible_mode_normal_str);
-  if (mysql_query_with_error_report(con, 0, buff))
+  if (mysql_query_with_error_report(con, 0, 0, buff))
     goto err;
   /*
     set time_zone to UTC to allow dumping date types between servers with
@@ -2154,7 +2164,7 @@ static MYSQL* connect_to_db(char *host, char *user,char *passwd)
   */
   if (opt_tz_utc)
   {
-    if (mysql_query_with_error_report(con, 0,
+    if (mysql_query_with_error_report(con, 0, 0,
                                     "/*!40103 SET TIME_ZONE='+00:00' */"))
       goto err;
   }
@@ -2162,11 +2172,11 @@ static MYSQL* connect_to_db(char *host, char *user,char *passwd)
   /* Set MAX_STATEMENT_TIME to 0 unless set in client */
   my_snprintf(buff, sizeof(buff), "/*M!100100 SET @@MAX_STATEMENT_TIME=%f */",
               opt_max_statement_time);
-  if (mysql_query_with_error_report(con, 0, buff))
+  if (mysql_query_with_error_report(con, 0, 0, buff))
     goto err;
 
   /* Set server side timeout between client commands to server compiled-in default */
-  if(mysql_query_with_error_report(con,0, "/*M!100100 SET WAIT_TIMEOUT=DEFAULT */"))
+  if(mysql_query_with_error_report(con, 0, 0, "/*M!100100 SET WAIT_TIMEOUT=DEFAULT */"))
     goto err;
 
   DBUG_RETURN(con);
@@ -2216,6 +2226,25 @@ static my_bool test_if_special_chars(const char *str)
 
 
 /*
+  Copy a multi-byte character as is, its second byte can look like
+  a quote or a backslash.
+
+  Returns 0 if it is not a multi-byte character.
+*/
+static int copy_mb_char(char **to, const char **name, const char *name_end)
+{
+  int len= my_ci_charlen(charset_info, (const uchar*) *name,
+                         (const uchar*) name_end);
+  if (len <= 1)
+    return 0;
+  memcpy(*to, *name, len);
+  *to+= len;
+  *name+= len;
+  return 1;
+}
+
+
+/*
   quote_name_sz(name, buff, force, buff_size)
 
   Quotes a string, if it requires quoting. To force quoting regardless
@@ -2238,13 +2267,16 @@ static char *quote_name_sz(const char *name, char *buff, my_bool force,
 {
   char *to= buff;
   char qtype= (opt_compatible_mode & MASK_ANSI_QUOTES) ? '\"' : '`';
-  const char *end= buff + buff_size - 4;
+  const char *end= buff + buff_size - 6;
+  const char *name_end= name + strlen(name);
 
   if (!force && !opt_quoted && !test_if_special_chars(name))
     return (char*) name;
   *to++= qtype;
   while (*name && to < end)
   {
+    if (copy_mb_char(&to, &name, name_end))
+      continue;
     if (*name == qtype)
       *to++= qtype;
     *to++= *name++;
@@ -2282,16 +2314,21 @@ static char *quote_for_like_sz(const char *name, char *buff, size_t buff_size)
 {
   char *to= buff;
   const char *end= buff + buff_size - 6;
+  const char *name_end= name + strlen(name);
   *to++= '\'';
   while (*name && to < end)
   {
+    if (copy_mb_char(&to, &name, name_end))
+      continue;
     if (*name == '\\')
     {
       *to++='\\';
       *to++='\\';
       *to++='\\';
     }
-    else if (*name == '\'' || *name == '_'  || *name == '%')
+    else if (*name == '\'')
+      *to++= '\'';
+    else if (*name == '_'  || *name == '%')
       *to++= '\\';
     *to++= *name++;
   }
@@ -2303,12 +2340,15 @@ static char *quote_for_like_sz(const char *name, char *buff, size_t buff_size)
 static char *quote_for_equal_sz(const char *name, char *buff, size_t buff_size)
 {
   char *to= buff;
-  const char *end= buff + buff_size - 4;
+  const char *end= buff + buff_size - 6;
+  const char *name_end= name + strlen(name);
   *to++= '\'';
   while (*name && to < end)
   {
+    if (copy_mb_char(&to, &name, name_end))
+      continue;
     if (*name == '\\')
-      *to++='\\';
+      *to++= '\\';
     else if (*name == '\'')
       *to++= '\'';
     *to++= *name++;
@@ -2316,7 +2356,6 @@ static char *quote_for_equal_sz(const char *name, char *buff, size_t buff_size)
   to[0]= '\'';
   to[1]= 0;
   return buff;
-
 }
 
 
@@ -2664,7 +2703,7 @@ static void print_comment(FILE *sql_file, my_bool is_error, const char *format,
 static uint dump_events_for_db(char *db)
 {
   char       query_buff[QUERY_LENGTH];
-  char       db_name_buff[NAME_LEN*2+3], name_buff[NAME_LEN*2+3];
+  char       name_buff[NAME_LEN*2+3];
   char       *event_name;
   FILE       *sql_file= md_result_file;
   MYSQL_RES  *event_res= NULL, *event_list_res= NULL;
@@ -2675,8 +2714,6 @@ static uint dump_events_for_db(char *db)
 
   DBUG_ENTER("dump_events_for_db");
   DBUG_PRINT("enter", ("db: '%s'", db));
-
-  mysql_real_escape_string(mysql, db_name_buff, db, (ulong)strlen(db));
 
   /* nice comments */
   print_comment(sql_file, 0,
@@ -2690,7 +2727,7 @@ static uint dump_events_for_db(char *db)
   if (lock_tables)
     mysql_query(mysql, "LOCK TABLES mysql.event READ");
 
-  if (mysql_query_with_error_report(mysql, &event_list_res, "show events"))
+  if (mysql_query_with_error_report(mysql, &event_list_res, 2, "show events"))
     DBUG_RETURN(0);
 
   if (mysql_num_rows(event_list_res) > 0)
@@ -2703,7 +2740,7 @@ static uint dump_events_for_db(char *db)
 
       /* Get database collation. */
 
-      if (fetch_db_collation(db_name_buff, db_cl_name, sizeof (db_cl_name)))
+      if (fetch_db_collation(db, db_cl_name, sizeof (db_cl_name)))
         goto err;
     }
 
@@ -2717,7 +2754,7 @@ static uint dump_events_for_db(char *db)
       my_snprintf(query_buff, sizeof(query_buff), "SHOW CREATE EVENT %s", 
           event_name);
 
-      if (mysql_query_with_error_report(mysql, &event_res, query_buff))
+      if (mysql_query_with_error_report(mysql, &event_res, 4, query_buff))
         goto err;
 
       while ((row= mysql_fetch_row(event_res)) != NULL)
@@ -2743,7 +2780,7 @@ static uint dump_events_for_db(char *db)
 
           if (mysql_num_fields(event_res) >= 7)
           {
-            if (switch_db_collation(sql_file, db_name_buff,
+            if (switch_db_collation(sql_file, db,
                                     db_cl_name, row[6], &db_cl_altered))
               goto err;
 
@@ -2794,7 +2831,7 @@ static uint dump_events_for_db(char *db)
 
             if (db_cl_altered)
             {
-              if (restore_db_collation(sql_file, db_name_buff, db_cl_name))
+              if (restore_db_collation(sql_file, db, db_cl_name))
                 goto err;
             }
           }
@@ -2820,7 +2857,7 @@ static uint dump_events_for_db(char *db)
   mysql_free_result(event_list_res);
 
   if (lock_tables)
-    (void) mysql_query_with_error_report(mysql, 0, "UNLOCK TABLES");
+    (void) mysql_query_with_error_report(mysql, 0, 0, "UNLOCK TABLES");
   DBUG_RETURN(0);
 
 err:
@@ -2828,7 +2865,7 @@ err:
   mysql_free_result(event_list_res);
   (void) switch_character_set_results(mysql, default_charset);
   if (lock_tables)
-    (void) mysql_query_with_error_report(mysql, 0, "UNLOCK TABLES");
+    (void) mysql_query_with_error_report(mysql, 0, 0, "UNLOCK TABLES");
   DBUG_RETURN(1);
 }
 
@@ -2887,13 +2924,17 @@ static uint dump_routines_for_db(char *db)
 
   char       db_cl_name[MY_CS_COLLATION_NAME_SIZE];
   int        db_cl_altered= FALSE;
-  // before 10.3 packages are not supported
-  uint upper_bound= mysql_get_server_version(mysql) >= 100300 ?
+  /*
+    Packages are a MariaDB feature, supported since 10.3. Check that the
+    server is MariaDB, as MySQL version numbers can be higher than 10.3.
+  */
+  uint upper_bound= mariadb_connection(mysql) &&
+                    mysql_get_server_version(mysql) >= 100300 ?
                     array_elements(routine_type) : 2;
   DBUG_ENTER("dump_routines_for_db");
   DBUG_PRINT("enter", ("db: '%s'", db));
 
-  mysql_real_escape_string(mysql, db_name_buff, db, (ulong)strlen(db));
+  quote_for_equal(db, db_name_buff);
 
   /* nice comments */
   print_comment(sql_file, 0,
@@ -2922,10 +2963,10 @@ static uint dump_routines_for_db(char *db)
   for (i= 0; i < upper_bound; i++)
   {
     my_snprintf(query_buff, sizeof(query_buff),
-                "SHOW %s STATUS WHERE Db = '%s'",
+                "SHOW %s STATUS WHERE Db = %s",
                 routine_type[i], db_name_buff);
 
-    if (mysql_query_with_error_report(mysql, &routine_list_res, query_buff))
+    if (mysql_query_with_error_report(mysql, &routine_list_res, 2, query_buff))
       DBUG_RETURN(1);
 
     if (mysql_num_rows(routine_list_res))
@@ -2939,7 +2980,7 @@ static uint dump_routines_for_db(char *db)
         my_snprintf(query_buff, sizeof(query_buff), "SHOW CREATE %s %s",
                     routine_type[i], routine_name);
 
-        if (mysql_query_with_error_report(mysql, &routine_res, query_buff))
+        if (mysql_query_with_error_report(mysql, &routine_res, 3, query_buff))
           continue;
 
         while ((row= mysql_fetch_row(routine_res)))
@@ -3057,7 +3098,7 @@ static uint dump_routines_for_db(char *db)
     DBUG_RETURN(1);
 
   if (lock_tables)
-    (void) mysql_query_with_error_report(mysql, 0, "UNLOCK TABLES");
+    (void) mysql_query_with_error_report(mysql, 0, 0, "UNLOCK TABLES");
   DBUG_RETURN(0);
 }
 
@@ -3098,7 +3139,7 @@ static void get_sequence_structure(const char *seq, const char *db)
   {
     char buff[20+FN_REFLEN];
     my_snprintf(buff, sizeof(buff), "SHOW CREATE SEQUENCE %s", result_seq);
-    if (mysql_query_with_error_report(mysql, &result, buff))
+    if (mysql_query_with_error_report(mysql, &result, 2, buff))
     {
       DBUG_VOID_RETURN;
     }
@@ -3118,7 +3159,7 @@ static void get_sequence_structure(const char *seq, const char *db)
 
     // Restore next not cached value from sequence
     my_snprintf(buff, sizeof(buff), "SELECT next_not_cached_value FROM %s", result_seq);
-    if (mysql_query_with_error_report(mysql, &result, buff))
+    if (mysql_query_with_error_report(mysql, &result, 1, buff))
     {
       DBUG_VOID_RETURN;
     }
@@ -3228,7 +3269,7 @@ static uint get_table_structure(const char *table, const char *db, char *table_t
                   " information_schema.tables where table_schema=database()"
                   " and table_name=%s and table_type='SYSTEM VERSIONED'",
                   quote_for_equal(table, table_buff));
-      if (!mysql_query_with_error_report(mysql, &result, query_buff))
+      if (!mysql_query_with_error_report(mysql, &result, 1, query_buff))
       {
         *versioned= result->row_count > 0;
         mysql_free_result(result);
@@ -3255,7 +3296,7 @@ static uint get_table_structure(const char *table, const char *db, char *table_t
   if (opt_order_by_primary)
     order_by= primary_key_fields(result_table);
 
-  if (!opt_xml && !mysql_query_with_error_report(mysql, 0, query_buff))
+  if (!opt_xml && !mysql_query_with_error_report(mysql, 0, 0, query_buff))
   {
     int vers_hidden= opt_dump_history && *versioned;
     /* using SHOW CREATE statement */
@@ -3268,7 +3309,7 @@ static uint get_table_structure(const char *table, const char *db, char *table_t
       my_snprintf(buff, sizeof(buff), "show create table %s", result_table);
 
       if (switch_character_set_results(mysql, "binary") ||
-          mysql_query_with_error_report(mysql, &result, buff) ||
+          mysql_query_with_error_report(mysql, &result, 2, buff) ||
           switch_character_set_results(mysql, default_charset))
       {
         my_free(order_by);
@@ -3337,7 +3378,7 @@ static uint get_table_structure(const char *table, const char *db, char *table_t
         my_snprintf(query_buff, sizeof(query_buff),
                     "SHOW FIELDS FROM %s", result_table);
         if (switch_character_set_results(mysql, "binary") ||
-            mysql_query_with_error_report(mysql, &result, query_buff) ||
+            mysql_query_with_error_report(mysql, &result, 1, query_buff) ||
             switch_character_set_results(mysql, default_charset))
         {
           /*
@@ -3460,7 +3501,7 @@ static uint get_table_structure(const char *table, const char *db, char *table_t
                 "from information_schema.columns where table_schema=database() "
                 "and table_name=%s order by ordinal_position",
                 quote_for_equal(table, temp_buff));
-    if (mysql_query_with_error_report(mysql, &result, query_buff))
+    if (mysql_query_with_error_report(mysql, &result, 4, query_buff))
     {
       if (multi_file_output)
         my_fclose(sql_file, MYF(MY_WME));
@@ -3583,7 +3624,7 @@ static uint get_table_structure(const char *table, const char *db, char *table_t
                 quote_for_equal(db, temp_buff),
                 quote_for_equal(table, temp_buff2));
 
-    if (mysql_query_with_error_report(mysql, &result, query_buff))
+    if (mysql_query_with_error_report(mysql, &result, 6, query_buff))
       DBUG_RETURN(0);
 
     /* Make an sql-file, if path was given iow. option -T was given */
@@ -3692,7 +3733,7 @@ static uint get_table_structure(const char *table, const char *db, char *table_t
       char buff[20+FN_REFLEN];
       uint keynr,primary_key;
       my_snprintf(buff, sizeof(buff), "show keys from %s", result_table);
-      if (mysql_query_with_error_report(mysql, &result, buff))
+      if (mysql_query_with_error_report(mysql, &result, 8, buff))
       {
         if (mysql_errno(mysql) == ER_WRONG_OBJECT)
         {
@@ -3774,7 +3815,7 @@ static uint get_table_structure(const char *table, const char *db, char *table_t
         my_snprintf(buff, sizeof(buff), "show table status like %s",
                     quote_for_like(table, show_name_buff));
 
-        if (mysql_query_with_error_report(mysql, &result, buff))
+        if (mysql_query_with_error_report(mysql, &result, 1, buff))
         {
           if (mysql_errno(mysql) != ER_PARSE_ERROR)
           {                                     /* If old MySQL version */
@@ -4030,7 +4071,9 @@ static int dump_triggers_for_table(char *table_name, char *db_name)
     my_snprintf(query_buff, sizeof(query_buff), "SHOW TRIGGERS LIKE %s",
                 quote_for_like(table_name, name_buff));
 
-  if (mysql_query_with_error_report(mysql, &show_triggers_rs, query_buff))
+  if (mysql_query_with_error_report(mysql, &show_triggers_rs,
+                                    use_show_create_trigger ? 1 : 7,
+                                    query_buff))
     goto done;
 
   /* Dump triggers. */
@@ -4051,7 +4094,7 @@ static int dump_triggers_for_table(char *table_name, char *db_name)
       my_snprintf(query_buff, sizeof (query_buff), "SHOW CREATE TRIGGER %s",
                   quote_name(row[0], name_buff, TRUE));
 
-      if (mysql_query_with_error_report(mysql, &show_create_trigger_rs,
+      if (mysql_query_with_error_report(mysql, &show_create_trigger_rs, 6,
                                         query_buff))
         goto done;
       else
@@ -4433,7 +4476,7 @@ static void dump_table(const char *table, const char *db, const uchar *hash_key,
       fputs("\n", md_result_file);
       check_io(md_result_file);
     }
-    if (mysql_query_with_error_report(mysql, 0, query_string.str))
+    if (mysql_query_with_error_report(mysql, 0, 0, query_string.str))
     {
       dynstr_free(&query_string);
       DB_error(mysql, "when retrieving data from server");
@@ -4798,7 +4841,7 @@ static char *getTableName(int reset, int want_sequences)
       } else {
         query = "SHOW FULL TABLES";
       }
-      if (mysql_query_with_error_report(mysql, 0, query))
+      if (mysql_query_with_error_report(mysql, 0, 0, query))
         return (NULL);
 
       if (!(get_table_name_result= mysql_store_result(mysql)))
@@ -4812,7 +4855,12 @@ static char *getTableName(int reset, int want_sequences)
   }
   if ((row= mysql_fetch_row(get_table_name_result)))
   {
-    if (want_sequences != DUMP_TABLE_ALL)
+    /*
+      mysql_list_tables() returns the name alone. Such a server has no
+      sequences, so every row is a table and there is nothing to filter out.
+    */
+    if (want_sequences != DUMP_TABLE_ALL &&
+        mysql_num_fields(get_table_name_result) > 1)
       while (row && MY_TEST(strcmp(row[1], "SEQUENCE")) == want_sequences)
         row= mysql_fetch_row(get_table_name_result);
 
@@ -4845,7 +4893,7 @@ static int dump_grants(const char *user_role)
   init_dynamic_string_checked(&sqlbuf, "SHOW GRANTS FOR ", 256, 1024);
   dynstr_append_checked(&sqlbuf, user_role);
 
-  if (mysql_query_with_error_report(mysql, &tableres, sqlbuf.str))
+  if (mysql_query_with_error_report(mysql, &tableres, 1, sqlbuf.str))
   {
     dynstr_free(&sqlbuf);
     return 1;
@@ -4875,7 +4923,7 @@ static int dump_create_user(const char *user)
   init_dynamic_string_checked(&sqlbuf, "SHOW CREATE USER ", 256, 1024);
   dynstr_append_checked(&sqlbuf, user);
 
-  if (mysql_query_with_error_report(mysql, &tableres, sqlbuf.str))
+  if (mysql_query_with_error_report(mysql, &tableres, 1, sqlbuf.str))
   {
     dynstr_free(&sqlbuf);
     return 1;
@@ -4905,7 +4953,7 @@ static int dump_all_users_roles_and_grants()
   my_bool maria_roles_exist= (mysql_get_server_version(mysql) >= 100005);
   my_bool mysql_roles_exist= (mysql_get_server_version(mysql) >= 80001) && !maria_roles_exist;
 
-  if (mysql_query_with_error_report(mysql, &tableres,
+  if (mysql_query_with_error_report(mysql, &tableres, 1,
                                     "SELECT CONCAT(QUOTE(u.user), '@', QUOTE(u.Host)) AS u "
                                     "FROM mysql.user u "
                                     " /*!80001 LEFT JOIN mysql.role_edges e "
@@ -4974,7 +5022,7 @@ static int dump_all_users_roles_and_grants()
         , md_result_file);
   /* No show create role yet, MDEV-22311 */
   /* Roles, with user admins first, then roles they administer, and recurse on that */
-  if (maria_roles_exist && mysql_query_with_error_report(mysql, &tableres,
+  if (maria_roles_exist && mysql_query_with_error_report(mysql, &tableres, 3,
       "WITH RECURSIVE create_role_order AS"
       "  (SELECT 1 as n, roles_mapping.*"
       "   FROM mysql.roles_mapping"
@@ -4996,7 +5044,7 @@ static int dump_all_users_roles_and_grants()
      TODO Mysql - misses roles that have no admin or role members.
      MySQL roles don't require an admin.
   */
-  if (mysql_roles_exist && mysql_query_with_error_report(mysql, &tableres,
+  if (mysql_roles_exist && mysql_query_with_error_report(mysql, &tableres, 3,
       "WITH RECURSIVE create_role_order AS"
       "  (SELECT 1 AS n,"
       "          re.*"
@@ -5042,12 +5090,12 @@ static int dump_all_users_roles_and_grants()
   mysql_free_result(tableres);
 
   /* users and their default role */
-  if (maria_roles_exist && mysql_query_with_error_report(mysql, &tableres,
+  if (maria_roles_exist && mysql_query_with_error_report(mysql, &tableres, 2,
       "select IF(default_role='', 'NONE', QUOTE(default_role)) as r,"
       "concat(QUOTE(User), '@', QUOTE(Host)) as u FROM mysql.user  "
       "/*M!100005 WHERE is_role='N' */"))
     return 1;
-  if (mysql_roles_exist && mysql_query_with_error_report(mysql, &tableres,
+  if (mysql_roles_exist && mysql_query_with_error_report(mysql, &tableres, 2,
       "SELECT IF(DEFAULT_ROLE_HOST IS NULL, 'NONE', CONCAT(QUOTE(DEFAULT_ROLE_USER),"
       "                                                    '@', QUOTE(DEFAULT_ROLE_HOST))) as r,"
       "  CONCAT(QUOTE(mu.USER),'@',QUOTE(mu.HOST)) as u "
@@ -5066,7 +5114,7 @@ static int dump_all_users_roles_and_grants()
   }
   mysql_free_result(tableres);
 
-  if (maria_roles_exist && mysql_query_with_error_report(mysql, &tableres,
+  if (maria_roles_exist && mysql_query_with_error_report(mysql, &tableres, 1,
       "SELECT DISTINCT QUOTE(m.role) AS r "
       "   FROM mysql.roles_mapping m"
       "   JOIN mysql.user u ON u.user = m.role"
@@ -5074,7 +5122,7 @@ static int dump_all_users_roles_and_grants()
       "     AND Admin_option='Y'"
       "   ORDER BY m.role"))
     return 1;
-  if (mysql_roles_exist && mysql_query_with_error_report(mysql, &tableres,
+  if (mysql_roles_exist && mysql_query_with_error_report(mysql, &tableres, 1,
       "SELECT DISTINCT CONCAT(QUOTE(FROM_USER),'@', QUOTE(FROM_HOST)) AS r "
       "FROM mysql.role_edges"))
     return 1;
@@ -5104,7 +5152,7 @@ static int dump_all_plugins()
   MYSQL_ROW row;
   MYSQL_RES *tableres;
 
-  if (mysql_query_with_error_report(mysql, &tableres, "SHOW PLUGINS"))
+  if (mysql_query_with_error_report(mysql, &tableres, 4, "SHOW PLUGINS"))
     return 1;
   /* Name, Status, Type, Library, License */
   while ((row= mysql_fetch_row(tableres)))
@@ -5145,7 +5193,8 @@ static int dump_all_udfs()
   MYSQL_RES *tableres;
   int retresult, result= 0;
 
-  if (mysql_query_with_error_report(mysql, &tableres, "SELECT * FROM mysql.func"))
+  if (mysql_query_with_error_report(mysql, &tableres, 4,
+                                    "SELECT * FROM mysql.func"))
     return 1;
   /* Name, ret, dl, type*/
   while ((row= mysql_fetch_row(tableres)))
@@ -5189,7 +5238,7 @@ static int dump_all_servers()
   MYSQL_ROW row;
   MYSQL_RES *tableres, *serverres;
 
-  if (mysql_query_with_error_report(mysql, &tableres,
+  if (mysql_query_with_error_report(mysql, &tableres, 1,
                                     "SELECT Server_name FROM mysql.servers"))
     return 1;
   while ((row= mysql_fetch_row(tableres)))
@@ -5199,12 +5248,12 @@ static int dump_all_servers()
     char name_buff[NAME_LEN*2+3];
     my_snprintf(buff, sizeof(buff), "show create server %s",
                quote_name(row[0], name_buff, 0));
-    if (mysql_query_with_error_report(mysql, &serverres, buff))
+    if (mysql_query_with_error_report(mysql, &serverres, 2, buff))
     {
       mysql_free_result(tableres);
       return 1;
     }
-    if (!(row= mysql_fetch_row(serverres)) || mysql_num_fields(serverres) < 2)
+    if (!(row= mysql_fetch_row(serverres)))
     {
       mysql_free_result(serverres);
       mysql_free_result(tableres);
@@ -5304,24 +5353,19 @@ static int dump_tablespaces_for_tables(char *db, char **table_names, int tables)
   int i;
   char name_buff[NAME_LEN*2+3];
 
-  mysql_real_escape_string(mysql, name_buff, db, (ulong)strlen(db));
-
   init_dynamic_string_checked(&dynamic_where, " AND TABLESPACE_NAME IN ("
                       "SELECT DISTINCT TABLESPACE_NAME FROM"
                       " INFORMATION_SCHEMA.PARTITIONS"
                       " WHERE"
-                      " TABLE_SCHEMA='", 256, 1024);
-  dynstr_append_checked(&dynamic_where, name_buff);
-  dynstr_append_checked(&dynamic_where, "' AND TABLE_NAME IN (");
+                      " TABLE_SCHEMA=", 256, 1024);
+  dynstr_append_checked(&dynamic_where, quote_for_equal(db, name_buff));
+  dynstr_append_checked(&dynamic_where, " AND TABLE_NAME IN (");
 
   for (i=0 ; i<tables ; i++)
   {
-    mysql_real_escape_string(mysql, name_buff,
-                             table_names[i], (ulong)strlen(table_names[i]));
-
-    dynstr_append_checked(&dynamic_where, "'");
-    dynstr_append_checked(&dynamic_where, name_buff);
-    dynstr_append_checked(&dynamic_where, "',");
+    dynstr_append_checked(&dynamic_where,
+                          quote_for_equal(table_names[i], name_buff));
+    dynstr_append_checked(&dynamic_where, ",");
   }
   dynstr_trunc(&dynamic_where, 1);
   dynstr_append_checked(&dynamic_where,"))");
@@ -5347,11 +5391,9 @@ static int dump_tablespaces_for_databases(char** databases)
   for (i=0 ; databases[i]!=NULL ; i++)
   {
     char db_name_buff[NAME_LEN*2+3];
-    mysql_real_escape_string(mysql, db_name_buff,
-                             databases[i], (ulong)strlen(databases[i]));
-    dynstr_append_checked(&dynamic_where, "'");
-    dynstr_append_checked(&dynamic_where, db_name_buff);
-    dynstr_append_checked(&dynamic_where, "',");
+    dynstr_append_checked(&dynamic_where,
+                          quote_for_equal(databases[i], db_name_buff));
+    dynstr_append_checked(&dynamic_where, ",");
   }
   dynstr_trunc(&dynamic_where, 1);
   dynstr_append_checked(&dynamic_where,"))");
@@ -5432,6 +5474,16 @@ static int dump_tablespaces(char* ts_where)
     DBUG_RETURN(1);
   }
 
+  if (mysql_num_fields(tableres) < 6)
+  {
+    fprintf(stderr, "%s: Error: Invalid reply to '%s': %u columns, "
+            "expected 6\n", my_progname_short, sqlbuf.str,
+            mysql_num_fields(tableres));
+    dynstr_free(&sqlbuf);
+    mysql_free_result(tableres);
+    DBUG_RETURN(1);
+  }
+
   buf[0]= 0;
   while ((row= mysql_fetch_row(tableres)))
   {
@@ -5455,7 +5507,7 @@ static int dump_tablespaces(char* ts_where)
             row[1]);
     if (first)
     {
-      ubs= strstr(row[5],extra_format);
+      ubs= row[5] ? strstr(row[5], extra_format) : 0;
       if(!ubs)
         break;
       ubs+= strlen(extra_format);
@@ -5496,7 +5548,7 @@ static int dump_tablespaces(char* ts_where)
 
   dynstr_append_checked(&sqlbuf, " ORDER BY TABLESPACE_NAME, LOGFILE_GROUP_NAME");
 
-  if (mysql_query_with_error_report(mysql, &tableres, sqlbuf.str))
+  if (mysql_query_with_error_report(mysql, &tableres, 6, sqlbuf.str))
   {
     dynstr_free(&sqlbuf);
     DBUG_RETURN(1);
@@ -5587,7 +5639,7 @@ static int dump_all_databases()
   MYSQL_RES *tableres;
   int result=0;
 
-  if (mysql_query_with_error_report(mysql, &tableres, "SHOW DATABASES"))
+  if (mysql_query_with_error_report(mysql, &tableres, 1, "SHOW DATABASES"))
     return 1;
   while ((row= mysql_fetch_row(tableres)))
   {
@@ -5601,13 +5653,8 @@ static int dump_all_databases()
   mysql_free_result(tableres);
   if (seen_views)
   {
-    if (mysql_query(mysql, "SHOW DATABASES") ||
-        !(tableres= mysql_store_result(mysql)))
-    {
-      fprintf(stderr, "%s: Error: Couldn't execute 'SHOW DATABASES': %s\n",
-                      my_progname_short, mysql_error(mysql));
+    if (mysql_query_with_error_report(mysql, &tableres, 1, "SHOW DATABASES"))
       return 1;
-    }
     while ((row= mysql_fetch_row(tableres)))
     {
       if (is_IS_or_PS(row[0]) || is_SyS(row[0]))
@@ -5739,30 +5786,24 @@ int init_dumping_tables(char *qdatabase)
                 "SHOW CREATE DATABASE IF NOT EXISTS %s",
                 qdatabase);
 
-    if (mysql_query(mysql, qbuf) || !(dbinfo = mysql_store_result(mysql)))
-    {
+    row= 0;
+    dbinfo= 0;
+    if (!mysql_query(mysql, qbuf) && (dbinfo= mysql_store_result(mysql)) &&
+        mysql_num_fields(dbinfo) >= 2)
+      row= mysql_fetch_row(dbinfo);
+
+    if (opt_drop_database)
+      fprintf(md_result_file,
+              "\n/*!40000 DROP DATABASE IF EXISTS %s*/;\n",
+              qdatabase);
+    if (row && row[1])
+      fprintf(md_result_file, "\n%s;\n", row[1]);
+    else
       /* Old server version, dump generic CREATE DATABASE */
-      if (opt_drop_database)
-        fprintf(md_result_file,
-                "\n/*!40000 DROP DATABASE IF EXISTS %s*/;\n",
-                qdatabase);
       fprintf(md_result_file,
               "\nCREATE DATABASE /*!32312 IF NOT EXISTS*/ %s;\n",
               qdatabase);
-    }
-    else
-    {
-      if (opt_drop_database)
-        fprintf(md_result_file,
-                "\n/*!40000 DROP DATABASE IF EXISTS %s*/;\n",
-                qdatabase);
-      row = mysql_fetch_row(dbinfo);
-      if (row[1])
-      {
-        fprintf(md_result_file,"\n%s;\n",row[1]);
-      }
-      mysql_free_result(dbinfo);
-    }
+    mysql_free_result(dbinfo);
   }
   DBUG_RETURN(0);
 } /* init_dumping_tables */
@@ -5871,7 +5912,7 @@ static int dump_all_tables_in_db(char *database)
   if (opt_single_transaction && mysql_get_server_version(mysql) >= 50500)
   {
     verbose_msg("-- Setting savepoint...\n");
-    if (mysql_query_with_error_report(mysql, 0, "SAVEPOINT sp"))
+    if (mysql_query_with_error_report(mysql, 0, 0, "SAVEPOINT sp"))
     {
       DBUG_RETURN(1);
     }
@@ -5919,7 +5960,7 @@ static int dump_all_tables_in_db(char *database)
       if (opt_single_transaction && mysql_get_server_version(mysql) >= 50500)
       {
         verbose_msg("-- Rolling back to savepoint sp...\n");
-        if (mysql_query_with_error_report(mysql, 0, "ROLLBACK TO SAVEPOINT sp"))
+        if (mysql_query_with_error_report(mysql, 0, 0, "ROLLBACK TO SAVEPOINT sp"))
           maybe_exit(EX_MYSQLERR);
       }
     }
@@ -5942,7 +5983,7 @@ static int dump_all_tables_in_db(char *database)
   if (opt_single_transaction && mysql_get_server_version(mysql) >= 50500)
   {
     verbose_msg("-- Releasing savepoint...\n");
-    if (mysql_query_with_error_report(mysql, 0, "RELEASE SAVEPOINT sp"))
+    if (mysql_query_with_error_report(mysql, 0, 0, "RELEASE SAVEPOINT sp"))
       DBUG_RETURN(1);
   }
 
@@ -5957,7 +5998,7 @@ static int dump_all_tables_in_db(char *database)
     dump_routines_for_db(database);
   }
   if (lock_tables)
-    (void) mysql_query_with_error_report(mysql, 0, "UNLOCK TABLES");
+    (void) mysql_query_with_error_report(mysql, 0, 0, "UNLOCK TABLES");
   if (using_mysql_db)
   {
     if (transaction_registry_table_exists)
@@ -6050,7 +6091,7 @@ static my_bool dump_all_views_in_db(char *database)
     check_io(md_result_file);
   }
   if (lock_tables)
-    (void) mysql_query_with_error_report(mysql, 0, "UNLOCK TABLES");
+    (void) mysql_query_with_error_report(mysql, 0, 0, "UNLOCK TABLES");
   return 0;
 } /* dump_all_tables_in_db */
 
@@ -6088,25 +6129,21 @@ static char *get_actual_table_name_helper(const char *old_table_name,
                 quote_for_like(old_table_name, show_name_buff));
   }
 
-  if (mysql_query_with_error_report(mysql, 0, query))
+  if (mysql_query_with_error_report(mysql, &table_res, 1, query))
     return NullS;
 
-  if ((table_res= mysql_store_result(mysql)))
+  if (mysql_num_rows(table_res) > 0)
   {
-    my_ulonglong num_rows= mysql_num_rows(table_res);
-    if (num_rows > 0)
-    {
-      ulong *lengths;
-      /*
-        Return first row
-        TODO: Return all matching rows
-      */
-      row= mysql_fetch_row(table_res);
-      lengths= mysql_fetch_lengths(table_res);
-      name= strmake_root(root, row[0], lengths[0]);
-    }
-    mysql_free_result(table_res);
+    ulong *lengths;
+    /*
+      Return first row
+      TODO: Return all matching rows
+    */
+    row= mysql_fetch_row(table_res);
+    lengths= mysql_fetch_lengths(table_res);
+    name= strmake_root(root, row[0], lengths[0]);
   }
+  mysql_free_result(table_res);
   DBUG_PRINT("exit", ("new_table_name: %s", name));
   DBUG_RETURN(name);
 }
@@ -6152,7 +6189,7 @@ static int get_sys_var_lower_case_table_names()
   MYSQL_RES  *table_res;
   MYSQL_ROW  row;
   const char *show_var_query = "SHOW VARIABLES LIKE 'lower_case_table_names'";
-  if (mysql_query_with_error_report(mysql, &table_res, show_var_query))
+  if (mysql_query_with_error_report(mysql, &table_res, 2, show_var_query))
     return 0; /* In case of error, assume default value of 0 */
 
   if ((row= mysql_fetch_row(table_res)))
@@ -6259,7 +6296,7 @@ static int dump_selected_tables(char *db, char **table_names, int tables)
   if (opt_single_transaction && mysql_get_server_version(mysql) >= 50500)
   {
     verbose_msg("-- Setting savepoint...\n");
-    if (mysql_query_with_error_report(mysql, 0, "SAVEPOINT sp"))
+    if (mysql_query_with_error_report(mysql, 0, 0, "SAVEPOINT sp"))
     {
       free_root(&glob_root, MYF(0));
       DBUG_RETURN(1);
@@ -6309,7 +6346,7 @@ static int dump_selected_tables(char *db, char **table_names, int tables)
     if (opt_single_transaction && mysql_get_server_version(mysql) >= 50500)
     {
       verbose_msg("-- Rolling back to savepoint sp...\n");
-      if (mysql_query_with_error_report(mysql, 0, "ROLLBACK TO SAVEPOINT sp"))
+      if (mysql_query_with_error_report(mysql, 0, 0, "ROLLBACK TO SAVEPOINT sp"))
       {
         if (!ignore_errors)
           free_root(&glob_root, MYF(0));
@@ -6321,7 +6358,7 @@ static int dump_selected_tables(char *db, char **table_names, int tables)
   if (opt_single_transaction && mysql_get_server_version(mysql) >= 50500)
   {
     verbose_msg("-- Releasing savepoint...\n");
-    if (mysql_query_with_error_report(mysql, 0, "RELEASE SAVEPOINT sp"))
+    if (mysql_query_with_error_report(mysql, 0, 0, "RELEASE SAVEPOINT sp"))
     {
       free_root(&glob_root, MYF(0));
       DBUG_RETURN(1);
@@ -6346,7 +6383,7 @@ static int dump_selected_tables(char *db, char **table_names, int tables)
     check_io(md_result_file);
   }
   if (lock_tables)
-    (void) mysql_query_with_error_report(mysql, 0, "UNLOCK TABLES");
+    (void) mysql_query_with_error_report(mysql, 0, 0, "UNLOCK TABLES");
   DBUG_RETURN(0);
 } /* dump_selected_tables */
 
@@ -6379,7 +6416,7 @@ static int do_show_master_status(MYSQL *mysql_con, int consistent_binlog_pos,
   }
   else
   {
-    if (mysql_query_with_retry(mysql_con, &master,
+    if (mysql_query_with_retry(mysql_con, &master, 2,
                                "SHOW MASTER STATUS",
                                "SHOW BINARY LOG STATUS"))
       return 1;
@@ -6468,7 +6505,7 @@ static int do_stop_slave_sql(MYSQL *mysql_con)
     !slave_status_res // do_stop_slave_sql() should only be called once
   );
 
-  if (show_slave_status(mysql_con, &slave_status_res))
+  if (show_slave_status(mysql_con, &slave_status_res, 12 + multi_source))
     return(1);
 
   /* Loop over all slaves */
@@ -6486,7 +6523,7 @@ static int do_stop_slave_sql(MYSQL *mysql_con)
         else
           strmov(query, "STOP SLAVE SQL_THREAD");
 
-        if (mysql_query_with_error_report(mysql_con, 0, query))
+        if (mysql_query_with_error_report(mysql_con, 0, 0, query))
         {
           return 1;
         }
@@ -6532,7 +6569,7 @@ static int do_show_slave_status(MYSQL *mysql_con, int have_mariadb_gtid,
   const char *nogtid_comment_prefix= (!use_gtid ? comment_prefix : "-- ");
   char name_buff[FN_REFLEN*2+3];
 
-  if (show_slave_status(mysql_con, &slave))
+  if (show_slave_status(mysql_con, &slave, 22 + multi_source))
   {
     if (!ignore_errors)
     {
@@ -6650,7 +6687,7 @@ static int do_start_slave_sql(MYSQL *mysql_con)
         else
           strmov(query, "START SLAVE SQL_THREAD");
 
-        if (mysql_query_with_error_report(mysql_con, 0, query))
+        if (mysql_query_with_error_report(mysql_con, 0, 0, query))
         {
           fprintf(stderr, "%s: Error: Unable to start slave '%s'\n",
                   my_progname_short, multi_source ? row[0] : "");
@@ -6678,16 +6715,16 @@ static int do_flush_tables_read_lock(MYSQL *mysql_con)
     other servers.
   */
   return
-    ( mysql_query_with_error_report(mysql_con, 0,
+    ( mysql_query_with_error_report(mysql_con, 0, 0,
                                     "FLUSH /*!40101 LOCAL */ TABLES") ||
-      mysql_query_with_error_report(mysql_con, 0,
+      mysql_query_with_error_report(mysql_con, 0, 0,
                                     "FLUSH TABLES WITH READ LOCK") );
 }
 
 
 static int do_unlock_tables(MYSQL *mysql_con)
 {
-  return mysql_query_with_error_report(mysql_con, 0, "UNLOCK TABLES");
+  return mysql_query_with_error_report(mysql_con, 0, 0, "UNLOCK TABLES");
 }
 
 static int get_bin_log_name(MYSQL *mysql_con,
@@ -6696,7 +6733,7 @@ static int get_bin_log_name(MYSQL *mysql_con,
   MYSQL_RES *res;
   MYSQL_ROW row;
 
-  if (mysql_query_with_retry(mysql_con, &res,
+  if (mysql_query_with_retry(mysql_con, &res, 1,
                              "SHOW MASTER STATUS",
                              "SHOW BINARY LOG STATUS"))
     return 1;
@@ -6723,7 +6760,7 @@ static int purge_bin_logs_to(MYSQL *mysql_con, char* log_name)
   init_dynamic_string_checked(&str, "PURGE BINARY LOGS TO '", 1024, 1024);
   dynstr_append_checked(&str, log_name);
   dynstr_append_checked(&str, "'");
-  err = mysql_query_with_error_report(mysql_con, 0, str.str);
+  err = mysql_query_with_error_report(mysql_con, 0, 0, str.str);
   dynstr_free(&str);
   return err;
 }
@@ -6753,10 +6790,10 @@ static int start_transaction(MYSQL *mysql_con)
       exit(EX_MYSQLERR);
   }
 
-  return (mysql_query_with_error_report(mysql_con, 0,
+  return (mysql_query_with_error_report(mysql_con, 0, 0,
                                         "SET SESSION TRANSACTION ISOLATION "
                                         "LEVEL REPEATABLE READ") ||
-          mysql_query_with_error_report(mysql_con, 0,
+          mysql_query_with_error_report(mysql_con, 0, 0,
                                         "START TRANSACTION "
                                         "/*!40100 WITH CONSISTENT SNAPSHOT */"));
 }
@@ -6870,14 +6907,11 @@ char check_if_ignore_table(const char *table_name, char *table_type)
               "SELECT engine, table_type FROM INFORMATION_SCHEMA.TABLES "
               "WHERE table_schema = DATABASE() AND table_name = %s",
               quote_for_equal(table_name, show_name_buff));
-  if (mysql_query_with_error_report(mysql, &res, buff))
+  if (mysql_query_with_error_report(mysql, &res, 2, buff))
   {
-    if (mysql_errno(mysql) != ER_PARSE_ERROR)
-    {                                   /* If old MySQL version */
-      verbose_msg("-- Warning: Couldn't get status information for "
-                  "table %s (%s)\n", table_name, mysql_error(mysql));
-      DBUG_RETURN(result);                       /* assume table is ok */
-    }
+    verbose_msg("-- Warning: Couldn't get status information for "
+                "table %s (%s)\n", table_name, mysql_error(mysql));
+    DBUG_RETURN(result);                         /* assume table is ok */
   }
   if (!(row= mysql_fetch_row(res)))
   {
@@ -6960,7 +6994,7 @@ static char *primary_key_fields(const char *table_name)
   my_snprintf(show_keys_buff, sizeof(show_keys_buff),
               "SHOW KEYS FROM %s", table_name);
   if (mysql_query(mysql, show_keys_buff) ||
-      !(res= mysql_store_result(mysql)))
+      !(res= mysql_store_result(mysql)) || mysql_num_fields(res) < 5)
   {
     fprintf(stderr, "Warning: Couldn't read keys from table %s;"
             " records are NOT sorted (%s)\n",
@@ -7094,7 +7128,7 @@ static my_bool get_view_structure(char *table, char* db)
 
   my_snprintf(query, sizeof(query), "SHOW CREATE TABLE %s", result_table);
 
-  if (mysql_query_with_error_report(mysql, &table_res, query))
+  if (mysql_query_with_error_report(mysql, &table_res, 2, query))
   {
     switch_character_set_results(mysql, default_charset);
     DBUG_RETURN(0);
@@ -7162,6 +7196,7 @@ static my_bool get_view_structure(char *table, char* db)
 
     /* Get the result from "select ... information_schema" */
     if (!(table_res= mysql_store_result(mysql)) ||
+        mysql_num_fields(table_res) < 5 ||
         !(row= mysql_fetch_row(table_res)))
     {
       if (table_res)
@@ -7498,7 +7533,7 @@ void dump_tables_for_database_wild(const char *db,
 
   my_snprintf(buff+len, buff_size-len, ") ORDER BY table_name");
 
-  if(mysql_query_with_error_report(mysql, &dbinfo, buff))
+  if(mysql_query_with_error_report(mysql, &dbinfo, 1, buff))
   {
     fprintf(stderr,
             "%s: Error: '%s' when trying to find tables satisfying pattern\n",
@@ -7556,7 +7591,7 @@ void dump_databases_wild(int n_patterns, char **db_patterns)
   for (i=1; i<n_patterns; i++)
     qwe_len+= my_snprintf(qwe_buff + qwe_len, qwe_buff_size-qwe_len,
                           " OR Database LIKE '%s'", db_patterns[i]);
-  if (mysql_query_with_error_report(mysql, &dbinfo, qwe_buff))
+  if (mysql_query_with_error_report(mysql, &dbinfo, 1, qwe_buff))
   {
     fprintf(stderr,
        "%s: Error: '%s' when trying to find databases satisfying pattern\n",
@@ -7884,7 +7919,7 @@ static int dump_galera_info(MYSQL *mysql_con)
   char *wsrep_on_val = NULL;
 
   // Galera information exists only if this node is part of cluster
-  if (mysql_query_with_error_report(mysql_con, &wsrep_on_res,
+  if (mysql_query_with_error_report(mysql_con, &wsrep_on_res, 2,
                                     "SHOW VARIABLES LIKE 'wsrep_on'"))
     return 1;
 
@@ -7899,7 +7934,7 @@ static int dump_galera_info(MYSQL *mysql_con)
     MYSQL_ROW wsrep_checkpoint_row;
     char *wsrep_checkpoint_val = NULL;
 
-    if (mysql_query_with_error_report(mysql_con, &wsrep_checkpoint_res,
+    if (mysql_query_with_error_report(mysql_con, &wsrep_checkpoint_res, 2,
                                       "SHOW STATUS LIKE 'wsrep_checkpoint_position'"))
       return 1;
 

@@ -1,5 +1,5 @@
 /* Copyright (C) 2008-2019 Kentoku Shiba
-   Copyright (C) 2019, 2022, MariaDB Corporation.
+   Copyright (C) 2019, 2026, MariaDB plc.
 
   This program is free software; you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -2013,6 +2013,19 @@ int spider_db_append_charset_name_before_string(
   DBUG_RETURN(0);
 }
 
+/**
+  Report that a row of a remote result set has fewer fields than expected.
+
+  @return Error number
+*/
+int spider_db_missing_field()
+{
+  DBUG_ENTER("spider_db_missing_field");
+  my_printf_error(ER_SPIDER_INVALID_REMOTE_TABLE_INFO_NUM,
+    "Wrong number of columns in the result of a remote query", MYF(0));
+  DBUG_RETURN(ER_SPIDER_INVALID_REMOTE_TABLE_INFO_NUM);
+}
+
 int spider_db_refetch_for_item_sum_funcs(
   ha_spider *spider
 ) {
@@ -2085,6 +2098,8 @@ int spider_db_fetch_for_item_sum_func(
   THD *thd = spider->wide_handler->trx->thd;
   DBUG_ENTER("spider_db_fetch_for_item_sum_func");
   DBUG_PRINT("info",("spider Sumfunctype = %d", item_sum->sum_func()));
+  if (row->is_end())
+    DBUG_RETURN(spider_db_missing_field());
   switch (item_sum->sum_func())
   {
     case Item_sum::COUNT_FUNC:

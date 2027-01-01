@@ -1,4 +1,5 @@
 /* Copyright (c) 2013, Oracle and/or its affiliates. All rights reserved.
+   Copyright (c) 2015, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -90,13 +91,45 @@ test_decimal2string()
   return 0;
 
 }
+
+static int
+test_decimal2string_intg()
+{
+  decimal_t d1;
+  decimal_digit_t buffer[DECIMAL_BUFF_LENGTH+2];
+  char *str_end;
+  char strnum[DECIMAL_MAX_PRECISION + 1];
+  char strbuff[80];
+  int len= 40;
+  int i, rc;
+
+  memset(strnum, '9', DECIMAL_MAX_PRECISION);
+  strnum[DECIMAL_MAX_PRECISION]= 0;
+  bzero(strbuff, sizeof(strbuff));
+  str_end= strnum + DECIMAL_MAX_PRECISION;
+
+  d1.len= DECIMAL_BUFF_LENGTH + 2;
+  d1.buf= buffer;
+
+  string2decimal(strnum, &d1, &str_end);
+  rc= decimal2string(&d1, strbuff, &len, 0, 0, 'X');
+
+  ok(rc == E_DEC_OVERFLOW, "Overflow");
+  ok(len == 39, "Length");
+  for (i= 39; i < 80 && strbuff[i] == 0; i++);
+  ok(i == 80, "No overrun");
+
+  return 0;
+}
+
 int main()
 {
-  plan(15);
+  plan(18);
   diag("Testing my_decimal constructor and assignment operators");
 
   test_copy_and_compare();
   test_decimal2string();
+  test_decimal2string_intg();
 
   return exit_status();
 }

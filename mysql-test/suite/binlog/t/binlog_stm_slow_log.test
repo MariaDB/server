@@ -1,0 +1,31 @@
+#
+# Slow query log and values that are collected for statement-based binlogging
+#
+source include/have_binlog_format_mixed_or_statement.inc;
+
+--echo #
+--echo # Bug#40089424 : Slow log buffer overflow for large IDs
+--echo #
+
+let SEARCH_FILE= $MYSQLTEST_VARDIR/tmp/binlog_stm_slow_log.log;
+create table t1 (a bigint unsigned auto_increment primary key, b bigint unsigned);
+create procedure p1() insert into t1 (b) values (last_insert_id());
+set @old_log_output=@@global.log_output, @old_file=@@global.slow_query_log_file;
+--replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
+eval set global log_output='file', slow_query_log_file='$SEARCH_FILE';
+set slow_query_log=1, long_query_time=0, log_slow_disabled_statements='';
+set timestamp=2147483647;
+set last_insert_id=9223372036854775808, insert_id=9223372036854775808;
+call p1();
+set timestamp=default, slow_query_log=default, long_query_time=default, log_slow_disabled_statements=default;
+set global log_output=@old_log_output, slow_query_log_file=@old_file;
+select * from t1;
+drop procedure p1;
+drop table t1;
+
+let SEARCH_PATTERN= SET last_insert_id=[-0-9]+,insert_id=[-0-9]+,timestamp=[0-9]+;
+let SEARCH_OUTPUT=matches;
+source include/search_pattern_in_file.inc;
+remove_file $SEARCH_FILE;
+
+--echo # End of 10.11 tests

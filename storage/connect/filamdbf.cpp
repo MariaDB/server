@@ -210,6 +210,11 @@ static int dbfields(PGLOBAL g, DBFHEADER* hdrp)
 	} else
 		strcpy(g->Message, MSG(DBASE_FILE));
 
+	if (hdrp->Headlen() <= dbc) {
+		strcpy(g->Message, MSG(BAD_HEAD_END));
+		return RC_FX;
+	} // endif Headlen
+
 	// Check last byte(s) of header
 	endmark = (char*)hdrp + hdrp->Headlen() - dbc;
 
@@ -240,7 +245,7 @@ PQRYRES DBFColumns(PGLOBAL g, PCSZ dp, PCSZ fn, PTOS topt, bool info)
   XFLD fldtyp[] = {FLD_NAME, FLD_TYPE,   FLD_TYPENAME,
                    FLD_PREC, FLD_LENGTH, FLD_SCALE};
   unsigned int length[] = {11, 6, 8, 10, 10, 6};
-  char       buf[2], filename[_MAX_PATH];
+  char       buf[2], filename[_MAX_PATH], fname[12];
   int        ncol = sizeof(buftyp) / sizeof(int);
   int        rc, type, len, field, fields;
   bool       bad, mul;
@@ -251,6 +256,8 @@ PQRYRES DBFColumns(PGLOBAL g, PCSZ dp, PCSZ fn, PTOS topt, bool info)
 	UNZIPUTL  *zutp = NULL;
   PQRYRES    qrp;
   PCOLRES    crp;
+
+  buf[1] = 0;
 
   if (trace(1))
     htrc("DBFColumns: File %s\n", SVP(fn));
@@ -288,6 +295,12 @@ PQRYRES DBFColumns(PGLOBAL g, PCSZ dp, PCSZ fn, PTOS topt, bool info)
 			/**********************************************************************/
 			/*  Set the table fields number.                                      */
 			/**********************************************************************/
+			if (zutp->size < HEADLEN || hp->Headlen() > zutp->size) {
+				strcpy(g->Message, MSG(BAD_HEAD_END));
+				zutp->close();
+				return NULL;
+			} // endif size
+
 			if ((rc = dbfields(g, hp)) == RC_FX) {
 				zutp->close();
 				return NULL;
@@ -359,13 +372,16 @@ PQRYRES DBFColumns(PGLOBAL g, PCSZ dp, PCSZ fn, PTOS topt, bool info)
     len = tfp->Length;
 
     if (trace(1))
-      htrc("%-11s %c  %6ld  %3d   %2d  %3d  %3d\n",
+      htrc("%-11.11s %c  %6ld  %3d   %2d  %3d  %3d\n",
            tfp->Name, tfp->Type, tfp->Offset, len,
            tfp->Decimals, tfp->Setfield, tfp->Mdxfield);
 
     /************************************************************************/
     /*  Now get the results into blocks.                                    */
     /************************************************************************/
+    // A name can fill all the 11 bytes, leaving no terminating null
+    strmake(fname, tfp->Name, sizeof(tfp->Name));
+
     switch (tfp->Type) {
       case 'C':                      // Characters
       case 'L':                      // Logical 'T' or 'F' or space
@@ -394,7 +410,7 @@ PQRYRES DBFColumns(PGLOBAL g, PCSZ dp, PCSZ fn, PTOS topt, bool info)
       default:
         if (!info) {
           snprintf(g->Message, sizeof(g->Message), MSG(BAD_DBF_TYPE), tfp->Type
-                                               , tfp->Name);
+                                               , fname);
           goto err;
           } // endif info
 
@@ -403,7 +419,7 @@ PQRYRES DBFColumns(PGLOBAL g, PCSZ dp, PCSZ fn, PTOS topt, bool info)
       } // endswitch Type
 
     crp = qrp->Colresp;                    // Column Name
-    crp->Kdata->SetValue(tfp->Name, field);
+    crp->Kdata->SetValue(fname, field);
     crp = crp->Next;                       // Data Type
     crp->Kdata->SetValue((int)type, field);
     crp = crp->Next;                       // Type Name
@@ -546,7 +562,7 @@ int DBFFAM::Cardinality(PGLOBAL g)
 
 			if (Accept) {
 				Lrecl = rln;
-				Blksize = Nrec * rln;
+				Blksize = MulInt(Nrec, rln);
 				PushWarning(g, Tdbp);
 			} else
 				return -1;
@@ -556,7 +572,7 @@ int DBFFAM::Cardinality(PGLOBAL g)
 	}	// endif Headlen
 
   // Set number of blocks for later use
-  Block = (Records > 0) ? (Records + Nrec - 1) / Nrec : 0;
+  Block = (Records > 0) ? (Records - 1) / Nrec + 1 : 0;
   return Records;
   } // end of Cardinality
 
@@ -670,7 +686,7 @@ bool DBFFAM::AllocateBuffer(PGLOBAL g)
       // Make the header for this DBF table file
       struct tm  *datm;
       int         hlen, n = 0;
-      ushort      reclen = 1;
+      int         reclen = 1;
       time_t      t;
       DBFHEADER  *header;
       DESCRIPTOR *descp;
@@ -684,12 +700,21 @@ bool DBFFAM::AllocateBuffer(PGLOBAL g)
           n++;
           } // endif Flags
 
+      if (reclen > 65535) {        // Does not fit in the header
+        snprintf(g->Message, sizeof(g->Message), MSG(BAD_LRECL), Lrecl, reclen);
+        return true;
+        } // endif reclen
+
       if (Lrecl != reclen) {
         snprintf(g->Message, sizeof(g->Message), MSG(BAD_LRECL), Lrecl, reclen);
 
 				if (Accept) {
 					Lrecl = reclen;
-					Blksize = Nrec * Lrecl;
+					Blksize = MulInt(Nrec, Lrecl);
+
+					if (Blksize > Buflen)
+						To_Buf = (char*)PlugSubAlloc(g, NULL, Buflen = Blksize);
+
 					PushWarning(g, Tdbp);
 				}	else
 					return true;
@@ -773,7 +798,18 @@ bool DBFFAM::AllocateBuffer(PGLOBAL g)
 
 				if (Accept) {
 					Lrecl = header.Reclen();
-					Blksize = Nrec * Lrecl;
+					Blksize = MulInt(Nrec, Lrecl);
+
+					if (Blksize > Buflen) {
+						To_Buf = (char*)PlugSubAlloc(g, NULL, Buflen = Blksize);
+
+						if (mode == MODE_INSERT)
+							memset(To_Buf, ' ', Buflen);
+						else if (DelBuf)
+							DelBuf = PlugSubAlloc(g, NULL, Blksize);
+
+					} // endif Blksize
+
 					PushWarning(g, Tdbp);
 				} else
 					return true;
@@ -1008,7 +1044,7 @@ void DBFFAM::CloseTableFile(PGLOBAL g, bool abort)
   } // endif's mode
 
   if (Tdbp->GetMode() == MODE_INSERT) {
-    int n = ftell(Stream) - Headlen - 1;
+    longlong n = (longlong)ftell(Stream) - Headlen - 1;
 
     if (n >= 0 && !(n % Lrecl)) {
       n /= Lrecl;                       // New number of lines
@@ -1016,12 +1052,12 @@ void DBFFAM::CloseTableFile(PGLOBAL g, bool abort)
       if (n > Records) {
         // Update the number of rows in the file header
         char nRecords[4];
-        int4store(nRecords, n);
+        int4store(nRecords, (uint)n);
 
         fseek(Stream, 4, SEEK_SET);     // Get header.Records position
         fwrite(nRecords, sizeof(nRecords), 1, Stream);
         Stream= NULL;
-        Records= n;                    // Update Records value
+        Records= (int)n;               // Update Records value
       } // endif n
 
     } // endif n
@@ -1064,7 +1100,7 @@ int DBMFAM::Cardinality(PGLOBAL g)
 
 			if (Accept) {
 				Lrecl = rln;
-				Blksize = Nrec * Lrecl;
+				Blksize = MulInt(Nrec, Lrecl);
 				PushWarning(g, Tdbp);
 			} else
 				return -1;
@@ -1074,7 +1110,7 @@ int DBMFAM::Cardinality(PGLOBAL g)
 	}	// endif Headlen
 
   // Set number of blocks for later use
-  Block = (Records > 0) ? (Records + Nrec - 1) / Nrec : 0;
+  Block = (Records > 0) ? (Records - 1) / Nrec + 1 : 0;
   return Records;
   } // end of Cardinality
 
@@ -1117,7 +1153,7 @@ bool DBMFAM::AllocateBuffer(PGLOBAL g)
 
 			if (Accept) {
 				Lrecl = hp->Reclen();
-				Blksize = Nrec * Lrecl;
+				Blksize = MulInt(Nrec, Lrecl);
 				PushWarning(g, Tdbp);
 			} else
 				return true;

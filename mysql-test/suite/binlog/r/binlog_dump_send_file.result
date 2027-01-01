@@ -1,0 +1,20 @@
+#
+# Initialize test data
+#
+reset master;
+# restart
+#
+# Dump the first binlog with a client that never answers an event.
+# The dump must send the Load event and end, and the client must
+# receive the file unchanged.
+#
+set @old_wait_timeout= @@global.wait_timeout;
+set @@global.wait_timeout= 5;
+# MYSQL_BINLOG --read-from-remote-server --raw --result-file=MYSQLTEST_VARDIR/tmp/ binlog_file
+# ..success
+#
+# Cleanup
+#
+set @@global.wait_timeout= @old_wait_timeout;
+reset master;
+# End of binlog_dump_send_file.test

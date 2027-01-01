@@ -2031,3 +2031,41 @@ DROP FUNCTION func;
 DROP PROCEDURE proc;
 DROP TABLE Persons;
 DROP TABLE PersonsLog;
+#
+# MDEV-44556 ASAN heap-use-after-free in Item_func_sformat::val_str when a later argument changes the variable of an earlier one
+#
+CREATE FUNCTION f1(INOUT p LONGTEXT) RETURNS INT
+BEGIN
+SET p= REPEAT('Y', 8192);
+RETURN 7;
+END;
+$$
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE t LONGTEXT DEFAULT REPEAT('x', 50);
+DECLARE r LONGTEXT;
+SET r= SFORMAT('{} {}', t, f1(t));
+SELECT r, LENGTH(t);
+SET t= REPEAT('x', 50);
+SET r= REPLACE(t, f1(t), 'z');
+SELECT r;
+SET t= REPEAT('x', 50);
+SET r= CONCAT_WS(' ', t, f1(t));
+SELECT r;
+SET t= REPEAT('x', 50);
+SET r= GREATEST(t, CAST(f1(t) AS CHAR));
+SELECT r;
+END;
+$$
+CALL p1();
+r	LENGTH(t)
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 7	8192
+r
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+r
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 7
+r
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+DROP PROCEDURE p1;
+DROP FUNCTION f1;
+# End of 10.11 tests

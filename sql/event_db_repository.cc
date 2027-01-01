@@ -1033,7 +1033,8 @@ Event_db_repository::drop_schema_events(THD *thd, const LEX_CSTRING *schema)
                           get_field(thd->mem_root,
                                     table->field[ET_FIELD_NAME])));
 
-      if (!sortcmp_lex_string(&et_field_lex, schema, system_charset_info))
+      /* Honor lower_case_table_names, db1 and Db1 differ when it is 0 */
+      if (Lex_ident_db(et_field_lex).streq(*schema))
       {
         DBUG_PRINT("info", ("Dropping"));
         if ((ret= table->file->ha_delete_row(table->record[0])))

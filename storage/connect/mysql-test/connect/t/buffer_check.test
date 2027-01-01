@@ -1,0 +1,262 @@
+# Long names, paths and texts must give an error or work, not overflow a buffer
+--source include/have_sequence.inc
+--source include/not_windows.inc
+
+if (!$HA_CONNECT_SO)
+{
+  --skip Needs a dynamically built ha_connect.so
+}
+
+--source include/test_db_charset_latin1.inc
+--let $datadir= `SELECT @@datadir`
+--let $dir= $MYSQLTEST_VARDIR/tmp
+
+--echo # MDEV-44202 Stack overflow in checkPrivileges with a long CONNECT DBNAME
+--error ER_UNKNOWN_ERROR
+EXECUTE IMMEDIATE CONCAT("CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=JSON FILE_NAME='x.json' DBNAME='", REPEAT('a',3000), "'");
+
+--echo # MDEV-44201 ASAN stack-buffer-overflow in ha_connect::FileExists with a long FILE_NAME
+--disable_warnings
+CREATE TABLE t1 (a INT) ENGINE=CONNECT TABLE_TYPE=DOS;
+--enable_warnings
+--error ER_OPTION_PREVENTS_STATEMENT
+EXECUTE IMMEDIATE CONCAT("ALTER TABLE t1 FILE_NAME='", REPEAT('a',5000), "'");
+DROP TABLE t1;
+
+--echo # MDEV-41277 Stack overflow in _splitpath/PlugSetPath on long CONNECT paths
+--disable_warnings
+EXECUTE IMMEDIATE CONCAT("CREATE TABLE t1 (a CHAR(10) NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS FILE_NAME='z.zip' ZIPPED=1 OPTION_LIST='Mulentries=1,Load=x.", REPEAT('a',1000), "'");
+--enable_warnings
+DROP TABLE t1;
+
+--echo # MDEV-38013 UBSAN: pointer-overflow in PlugSetPath
+--echo # MDEV-40859 ASAN stack-buffer-overflow in PlugSetPath with a long extension in a DIR table pattern
+EXECUTE IMMEDIATE CONCAT("CREATE TABLE t1 (a VARCHAR(256) NOT NULL FLAG=2) ENGINE=CONNECT TABLE_TYPE=DIR FILE_NAME='*.", REPEAT('a',300), "'");
+SELECT * FROM t1;
+DROP TABLE t1;
+
+--echo # MDEV-44290 SIGSEGV in EvalColumns: a file with a long extension in a DIR table
+--mkdir $dir/d1
+--write_file $dir/d1/a.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+EOF
+--replace_result $dir DIR
+--eval CREATE TABLE t1 (a VARCHAR(256) NOT NULL FLAG=2, b VARCHAR(256) NOT NULL FLAG=3) ENGINE=CONNECT TABLE_TYPE=DIR FILE_NAME='$dir/d1/*'
+SELECT a, LENGTH(b) FROM t1;
+DROP TABLE t1;
+
+--echo # MDEV-44303 SIGSEGV in TDBSDR::ReadDB with a deep directory tree
+perl;
+my $d= "$ENV{MYSQLTEST_VARDIR}/tmp/d2";
+mkdir $d or die;
+for (1..4) { $d.= "/" . "d" x 200; mkdir $d or die; }
+open my $f, ">", "$d/f.txt" or die;
+EOF
+--replace_result $dir DIR
+--eval CREATE TABLE t1 (a VARCHAR(256) NOT NULL FLAG=2) ENGINE=CONNECT TABLE_TYPE=DIR FILE_NAME='$dir/d2/*.txt' OPTION_LIST='SubDir=1'
+SELECT * FROM t1;
+DROP TABLE t1;
+
+perl;
+use File::Path 'remove_tree';
+remove_tree("$ENV{MYSQLTEST_VARDIR}/tmp/d1", "$ENV{MYSQLTEST_VARDIR}/tmp/d2");
+EOF
+
+--echo # MDEV-43511 More than 4096 files of a MULTIPLE table overflow a stack array
+CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=CSV FILE_NAME='one.csv';
+INSERT INTO t1 VALUES (1);
+--disable_query_log
+--eval SELECT REPEAT('one.csv\n', 5000) INTO DUMPFILE '$datadir/test/list.txt'
+--enable_query_log
+CREATE TABLE t2 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=CSV FILE_NAME='list.txt' MULTIPLE=2;
+SELECT COUNT(*), SUM(a) FROM t2;
+DROP TABLE t1, t2;
+--remove_file $datadir/test/one.csv
+--remove_file $datadir/test/list.txt
+
+--echo # MDEV-43517 CONNECT split VEC table uses Filename as a format string
+CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=VEC FILE_NAME='f%s%n.vec' MAX_ROWS=10 OPTION_LIST='Split=1';
+INSERT INTO t1 VALUES (1);
+SELECT * FROM t1;
+DROP TABLE t1;
+--list_files $datadir/test f*
+--remove_file $datadir/test/f%s%n1.vec
+
+--echo # A split VEC table with a too long file name
+--disable_query_log
+--disable_warnings
+EXECUTE IMMEDIATE CONCAT("CREATE TABLE t1 (a INT NOT NULL, b INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=VEC FILE_NAME='", REPEAT('./',2060), "v.vec' MAX_ROWS=10 OPTION_LIST='Split=1'");
+--enable_warnings
+--enable_query_log
+--error ER_GET_ERRMSG
+INSERT INTO t1 VALUES (1,2);
+SELECT * FROM t1;
+DROP TABLE t1;
+
+--echo # MDEV-44196 Stack overflow in XINDEX::SaveIndex with a long XFILE_NAME
+--error ER_OPTION_PREVENTS_STATEMENT
+EXECUTE IMMEDIATE CONCAT("CREATE TABLE t1 (a INT NOT NULL, KEY(a)) ENGINE=CONNECT TABLE_TYPE=DOS FILE_NAME='t1.dos' XFILE_NAME='", REPEAT('a',6000), "'");
+
+--echo # MDEV-43200 Stack overflow in RESTColumns with a long TABNAME
+--replace_regex /Table will use .*/Table will use .../
+--error ER_UNKNOWN_ERROR
+EXECUTE IMMEDIATE CONCAT("CREATE TABLE t1 ENGINE=CONNECT HTTP='http://127.0.0.1:1/x' TABNAME='", REPEAT('a',5000), "'");
+
+--echo # MDEV-43465 CONNECT: stack overflow on an 11-byte DBF field name
+perl;
+my $hdr= chr(3) . "\0\0\0" . pack('V', 0) . pack('v', 65) . pack('v', 10) . ("\0" x 20);
+my $desc= ('A' x 11) . 'C' . "\0" x 4 . chr(9) . "\0" x 15;
+open(my $f, '>', "$ENV{MYSQLTEST_VARDIR}/mysqld.1/data/test/x.dbf") or die;
+binmode($f); print $f $hdr, $desc, "\x0d";
+EOF
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=DBF FILE_NAME='x.dbf';
+SHOW CREATE TABLE t1;
+DROP TABLE t1;
+--remove_file $datadir/test/x.dbf
+
+--echo # MDEV-44275 CONNECT: bfile_bjson output file name overwritten
+--replace_result $HA_CONNECT_SO HA_CONNECT_SO
+--eval CREATE FUNCTION bfile_bjson RETURNS STRING SONAME '$HA_CONNECT_SO'
+--disable_query_log
+--eval SELECT CONCAT('{"a":"', REPEAT('A',3000), '"}') INTO DUMPFILE '$datadir/test/b.json'
+--enable_query_log
+--replace_result $datadir DATADIR/
+--eval SELECT bfile_bjson('$datadir/test/b.json', '$datadir/test/b.bjson', 8000) f
+DROP FUNCTION bfile_bjson;
+--remove_file $datadir/test/b.json
+--remove_file $datadir/test/b.bjson
+
+--echo # MDEV-41275 ASAN stack-buffer-overflow in GetTableShare with a long name in a PROXY table
+--error ER_UNKNOWN_ERROR
+EXECUTE IMMEDIATE CONCAT("CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=PROXY DBNAME='", REPEAT('a',200), "' TABNAME='", REPEAT('b',200), "'");
+
+--echo # MDEV-43482 CONNECT: PIVOT query text written past the work area
+perl;
+my @c= map { sprintf("g%04d", $_) . ('x' x 59) } 1..700;
+sub cols { return join(",", map {"$_ CHAR(1) NOT NULL"} @c[0..$_[0]-1]); }
+sub pvt { return "CREATE TABLE $_[0] (" . cols($_[1]) . ", a INT FLAG=1, b INT FLAG=1) ENGINE=CONNECT TABLE_TYPE=PIVOT TABNAME='t1' OPTION_LIST='PivotCol=pc,FncCol=amt';\n"; }
+open(F, '>', "$ENV{MYSQLTEST_VARDIR}/tmp/pivsrc_ddl.inc") or die;
+print F "CREATE TABLE t1 (" . cols(700) . ", pc CHAR(4) NOT NULL, amt INT NOT NULL) ENGINE=MyISAM;\n";
+print F "INSERT INTO t1 VALUES (" . join(",", map {"'x'"} @c) . ",'a',1);\n";
+print F pvt("t2", 700), pvt("t3", 440), pvt("t4", 20);
+EOF
+--disable_query_log
+--source $dir/pivsrc_ddl.inc
+--enable_query_log
+SET connect_work_size= 4194304;
+# On 64-bit the area gets full in the text of a PIVOT query, 32-bit needs less memory per table
+if (`SELECT @@version_compile_machine NOT LIKE '%64%'`)
+{
+  let $more= , t2 g, t2 h, t2 i, t2 j, t2 k, t2 l;
+}
+# The amounts depend on the size of the table objects
+--replace_regex /request of .*\)/request/
+--error ER_GET_ERRMSG
+evalp SELECT STRAIGHT_JOIN COUNT(*) FROM t2 a, t2 b, t2 c, t3 d, t4 e, t2 f$more;
+DROP TABLE t1, t2, t3, t4;
+--remove_file $dir/pivsrc_ddl.inc
+
+--echo # Tables reached through the server itself
+CREATE TABLE r1 (a INT NOT NULL, b VARCHAR(20) NOT NULL, KEY(a)) ENGINE=MyISAM;
+INSERT INTO r1 VALUES (1,'x'),(2,'y');
+CREATE TABLE r2 (a INT NOT NULL) ENGINE=MyISAM;
+INSERT INTO r2 VALUES (1),(2);
+SET connect_work_size=4194304;
+
+--echo # MDEV-44213 Stack use after return creating a CONNECT PIVOT table
+--replace_result $MASTER_MYPORT PORT
+--replace_regex /request of .*\)/request/
+--eval CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=PIVOT SRCDEF="SELECT 'a' p, 1 v FROM seq_1_to_1000000" OPTION_LIST='user=root,host=127.0.0.1,port=$MASTER_MYPORT,PivotCol=p,Function=sum'
+DROP TABLE t1;
+
+--echo # MDEV-44321 CONNECT MYSQL table: a failed CREATE TABLE leaves the connection open
+--replace_result $MASTER_MYPORT PORT
+--replace_regex /used=[0-9]+ free=[0-9]+/used=# free=#/
+--error ER_UNKNOWN_ERROR
+--eval CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=MYSQL SRCDEF='(SELECT NULLIF(1,0) AS a, NULLIF(1,0) AS b, NULLIF(1,0) AS c, NULLIF(1,0) AS d, NULLIF(1,0) AS e, NULLIF(1,0) AS f, NULLIF(1,0) AS g FROM test.seq_1_to_600000)' OPTION_LIST='host=127.0.0.1,user=root,port=$MASTER_MYPORT'
+let $wait_condition= SELECT VARIABLE_VALUE=1 FROM information_schema.global_status WHERE VARIABLE_NAME='Threads_connected';
+--source include/wait_condition.inc
+SHOW STATUS LIKE 'Threads_connected';
+
+--echo # MDEV-44307 SIGSEGV in MYSQLC::ExecSQLcmd with a small work area
+--disable_query_log
+--eval CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=MYSQL CONNECTION='mysql://root@127.0.0.1:$MASTER_MYPORT/test/r2'
+--enable_query_log
+--replace_regex /request of .*\)/request/
+--error ER_GET_ERRMSG
+EXECUTE IMMEDIATE CONCAT('UPDATE t1 SET a=2 /* ', REPEAT('x',1450000), ' */');
+SELECT * FROM t1;
+
+--echo # MDEV-41274 ASAN stack-buffer-overflow in TDBMYSQL::MakeCommand after update
+--disable_query_log
+--eval ALTER TABLE t1 CONNECTION='mysql://root@127.0.0.1:$MASTER_MYPORT/test'
+EXECUTE IMMEDIATE CONCAT("ALTER TABLE t1 TABNAME='", REPEAT('a',2000), "'");
+--enable_query_log
+--replace_regex /aaaa+/a.../
+--error ER_GET_ERRMSG
+UPDATE t1 SET a=2;
+--echo # MDEV-43419 SHOW TABLE STATUS of a MYSQL table with a long TABNAME
+--disable_result_log
+SHOW TABLE STATUS LIKE 't1';
+--enable_result_log
+DROP TABLE t1;
+
+--echo # MDEV-44276 ASAN heap-buffer-overflow in ha_connect::CheckCond on an indexed read of a MYSQL table
+--disable_query_log
+--eval CREATE TABLE t1 (a INT NOT NULL, b VARCHAR(20) NOT NULL, KEY(a)) ENGINE=CONNECT TABLE_TYPE=MYSQL CONNECTION='mysql://root@127.0.0.1:$MASTER_MYPORT/test/r1'
+--enable_query_log
+SET @a=REPEAT('a',400000);
+EXECUTE IMMEDIATE 'SELECT STRAIGHT_JOIN t1.a FROM r2, t1 FORCE INDEX(a) WHERE t1.a=r2.a AND t1.b<>? AND t1.b<>? AND t1.b<>? AND t1.b<>?' USING @a, @a, @a, @a;
+
+--echo # MDEV-41276 ASAN strcpy-param-overlap in STRING::Append from ha_connect::MakeKeyWhere
+--disable_query_log
+EXECUTE IMMEDIATE CONCAT("SELECT STRAIGHT_JOIN t1.* FROM r2, t1 FORCE INDEX(a) WHERE t1.a=r2.a AND t1.b IN ('x','y','", REPEAT('z',10000), "')");
+--enable_query_log
+DROP TABLE t1;
+
+--echo # The query fits the buffer only until the key value is escaped
+--let $cols= `SELECT GROUP_CONCAT(REPEAT(CHAR(96+seq), 60), ' INT NOT NULL DEFAULT 5' SEPARATOR ', ') FROM seq_3_to_11`
+--disable_query_log
+--eval CREATE TABLE r3 (a INT NOT NULL, b VARCHAR(250) NOT NULL, $cols, KEY(b)) ENGINE=MyISAM CHARSET=latin1
+INSERT INTO r3 (a,b) VALUES (1,'x'),(2,REPEAT("'",250)),(3,REPEAT('\\',250)),(4,'y');
+--eval CREATE TABLE t1 (a INT NOT NULL, b VARCHAR(250) NOT NULL, $cols, KEY(b)) ENGINE=CONNECT CHARSET=latin1 TABLE_TYPE=MYSQL CONNECTION='mysql://root@127.0.0.1:$MASTER_MYPORT/test/r3'
+--enable_query_log
+SELECT a, LENGTH(b) FROM (SELECT STRAIGHT_JOIN t1.* FROM r3, t1 FORCE INDEX(b) WHERE t1.b=r3.b LIMIT 10) d ORDER BY a;
+DROP TABLE t1, r3;
+
+--echo # MDEV-44204 ASAN heap-buffer-overflow in TDBTBL::ReadDB with a long name in TABLE_LIST
+--disable_query_log
+EXECUTE IMMEDIATE CONCAT("CREATE TABLE t1 (a INT) ENGINE=CONNECT TABLE_TYPE=TBL SRCDEF='DO 1' TABLE_LIST='mysql://root@2130706433:", @@port, "/test/", REPEAT('a',20000), "'");
+--enable_query_log
+--replace_regex /aaaa+/a.../ /2130706433:[0-9]+/HOST:PORT/
+--error ER_GET_ERRMSG
+SELECT * FROM t1;
+DROP TABLE t1;
+DROP TABLE r1, r2;
+SET connect_work_size=DEFAULT;
+
+--echo # A dot file name cannot have an index file
+let $n=2;
+while ($n)
+{
+dec $n;
+eval CREATE TABLE t1 (a INT NOT NULL, KEY k(a)) ENGINE=CONNECT TABLE_TYPE=DOS FILE_NAME='.hid' SEPINDEX=$n;
+INSERT INTO t1 VALUES (1),(2),(3);
+SELECT * FROM t1 FORCE INDEX(k) WHERE a=2;
+--list_files $datadir/test *.dnx
+DROP TABLE t1;
+--remove_files_wildcard $datadir/test .hid
+--remove_files_wildcard $datadir/test *.dnx
+}
+
+--echo # OPTIMIZE of a blocked table with a ~ path writes to a garbled file name
+--let $file= `SELECT CONCAT('~/../../../../../..', '$dir', '/tilde.txt')`
+--replace_result $file TILDEFILE
+eval CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS BLOCK_SIZE=2 FILE_NAME='$file';
+INSERT INTO t1 VALUES (1),(2),(3),(4),(5);
+--replace_result $dir TMPDIR
+OPTIMIZE TABLE t1;
+SELECT * FROM t1 WHERE a=4;
+--list_files $dir tilde*
+DROP TABLE t1;
+--remove_files_wildcard $dir tilde*
+--source include/test_db_charset_restore.inc

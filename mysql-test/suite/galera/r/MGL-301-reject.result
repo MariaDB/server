@@ -41,3 +41,5 @@ INSERT INTO t1 VALUES (1, 0);
 connection node_1;
 DROP PROCEDURE fill;
 DROP TABLE t1, t2;
+disconnect node_2;
+disconnect node_1;

@@ -36,3 +36,5 @@ expect_20
 20
 DROP TABLE t1;
 DROP TABLE t2;
+disconnect node_2;
+disconnect node_1;

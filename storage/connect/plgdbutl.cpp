@@ -6,6 +6,7 @@
 /* COPYRIGHT:                                                          */
 /* ----------                                                          */
 /*  (C) Copyright to the author Olivier BERTRAND          1998-2020    */
+/*  Copyright (c) 2013, 2026, MariaDB plc.                             */
 /*                                                                     */
 /* WHAT THIS PROGRAM DOES:                                             */
 /* -----------------------                                             */
@@ -38,6 +39,7 @@
 /*  Include relevant MariaDB header file.                              */
 /***********************************************************************/
 #include "my_global.h"
+#include "m_string.h"
 #include "my_pthread.h"
 #if defined(_WIN32)
 #include <io.h>
@@ -279,10 +281,11 @@ PQRYRES PlgAllocResult(PGLOBAL g, int ncol, int maxres, int ids,
 				crp->Fld = FLD_NO;
 
 			// Allocate the Value Block that will contain data
-			if (crp->Length || nonull)
-				crp->Kdata = AllocValBlock(g, NULL, crp->Type, maxres,
-					crp->Length, 0, true, blank, false);
-			else
+			if (crp->Length || nonull) {
+				if (!(crp->Kdata = AllocValBlock(g, NULL, crp->Type, maxres,
+					crp->Length, 0, true, blank, false)))
+					throw 1;    // g->Message is already set
+			} else
 				crp->Kdata = NULL;
 
 			if (trace(1))
@@ -297,7 +300,7 @@ PQRYRES PlgAllocResult(PGLOBAL g, int ncol, int maxres, int ids,
   	htrc("Exception %d: %s\n", n, g->Message);
 	  qrp = NULL;
   } catch (const char *msg) {
-  	strcpy(g->Message, msg);
+  	strmake(g->Message, msg, sizeof(g->Message) - 1);
 	  htrc("%s\n", g->Message);
 	  qrp = NULL;
   } // end catch
@@ -439,7 +442,9 @@ static bool PlugCheckPattern(PGLOBAL g, LPCSTR string, LPCSTR pat)
     LPSTR name = g->Message + MAX_STR / 2;
 
     strlwr(strcpy(name, string));
-    strlwr(strcpy(g->Message, pat));         // Can be modified by Eval
+    // Can be modified by Eval
+    strmake(g->Message, pat, sizeof(g->Message) - 1);
+    strlwr(g->Message);
     return EvalLikePattern(name, g->Message);
   } else
     return true;
@@ -631,7 +636,7 @@ char *MakeEscape(PGLOBAL g, char* str, char q)
   if (!n)
     return str;
   else
-    bufp = (char*)PlugSubAlloc(g, NULL, len + n + 1);
+    bufp = (char*)PlugSubAlloc(g, NULL, MulInt((longlong)len + n + 1, 1));
 
   for (i = k = 0; i < len; i++) {
     if (str[i] == q || str[i] == '\\')
@@ -674,7 +679,8 @@ PDTP MakeDateFormat(PGLOBAL g, PCSZ dfmt, bool in, bool out, int flag)
 
   memset(pdp, 0, sizeof(DATPAR));
   pdp->Format = pdp->Curp = PlugDup(g, dfmt);
-  pdp->Outsize = 2 * strlen(dfmt) + 1;
+  // One character of dfmt makes at most 3 characters ("D" -> "%2d")
+  pdp->Outsize = 3 * strlen(dfmt) + 1;
 
   if (in)
     pdp->InFmt = (char*)PlugSubAlloc(g, NULL, pdp->Outsize);
@@ -695,6 +701,12 @@ PDTP MakeDateFormat(PGLOBAL g, PCSZ dfmt, bool in, bool out, int flag)
   if (trace(1))
     htrc("Done: in=%s out=%s rc=%d\n", SVP(pdp->InFmt), SVP(pdp->OutFmt), rc);
 
+  if (pdp->Num > DATE_MAX_ELEMS) {
+    snprintf(g->Message, sizeof(g->Message),
+             "Too many elements in the date format '%s'", dfmt);
+    throw 1;
+    } // endif Num
+
   return pdp;
 } // end of MakeDateFormat
 
@@ -704,7 +716,7 @@ PDTP MakeDateFormat(PGLOBAL g, PCSZ dfmt, bool in, bool out, int flag)
 int ExtractDate(char *dts, PDTP pdp, int defy, int val[6])
   {
 	PCSZ fmt;
-	char c, d, e, W[8][12];
+	char c, d, e, W[DATE_MAX_ELEMS][DATE_ELEM_SIZE];
   int  i, k, m, numval;
   int  n, y = 30;
   bool b = true;           // true for null dates
@@ -1060,7 +1072,7 @@ DllExport PSZ GetIniString(PGLOBAL g, void *mp, LPCSTR sec, LPCSTR key,
     if (buf != buff)
       delete [] buf;
 
-    m *= 2;
+    m = MulInt(m, 2);
     buf = new char[m];
     goto again;
     } // endif n
@@ -1258,7 +1270,7 @@ void *PlgDBalloc(PGLOBAL g, void *area, MBLOCK& mp)
 			mp.Memp = VirtualAlloc(NULL, mp.Size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 		} else
 #endif
-      mp.Memp = malloc(mp.Size);
+      mp.Memp = (mp.Size > SIZE_T_MAX / 2) ? NULL : malloc(mp.Size);
 
 		if (trace(8))
 			htrc("PlgDBalloc: %s(%zd) at %p\n", v, mp.Size, mp.Memp);
@@ -1375,6 +1387,27 @@ void PlgDBfree(MBLOCK& mp)
   } // end of PlgDBfree
 
 /***********************************************************************/
+/*  Free a block and remove it from the chain, for blocks that do not  */
+/*  live as long as the statement.                                     */
+/***********************************************************************/
+void PlgDBunlink(PGLOBAL g, MBLOCK& mp)
+  {
+  if (mp.Inlist) {
+    PDBUSER dbuserp = (PDBUSER)g->Activityp->Aptr;
+
+    for (PMBLOCK *p = &dbuserp->Memlist; *p; p = &(*p)->Next)
+      if (*p == &mp) {
+        *p = mp.Next;
+        mp.Inlist = false;
+        break;
+        } // endif p
+
+    } // endif Inlist
+
+  PlgDBfree(mp);
+  } // end of PlgDBunlink
+
+/***********************************************************************/
 /*  Program for sub-allocating one item in a storage area.             */
 /*  Note: This function is equivalent to PlugSubAlloc except that in   */
 /*  case of insufficient memory, it returns NULL instead of doing a    */
@@ -1383,6 +1416,7 @@ void PlgDBfree(MBLOCK& mp)
 void *PlgDBSubAlloc(PGLOBAL g, void *memp, size_t size)
   {
   PPOOLHEADER pph;                           // Points on area header.
+  size_t      req = size;
 
   if (!memp)
     /*******************************************************************/
@@ -1398,14 +1432,9 @@ void *PlgDBSubAlloc(PGLOBAL g, void *memp, size_t size)
     htrc("PlgDBSubAlloc: memp=%p size=%zd used=%zd free=%zd\n",
          memp, size, pph->To_Free, pph->FreeBlk);
 
-  if (size > pph->FreeBlk) {   /* Not enough memory left in pool */
-    snprintf(g->Message, sizeof(g->Message),
-    "Not enough memory in Work area for request of %zd (used=%zd free=%zd)",
-            size, pph->To_Free, pph->FreeBlk);
-
-    if (trace(1))
-      htrc("%s\n", g->Message);
-
+  /* size < req if rounding up wrapped around */
+  if (size > pph->FreeBlk || size < req) {   /* Not enough memory left in pool */
+    PlugAreaFull(g, (size < req) ? req : size, pph);
     return NULL;
     } // endif size
 
