@@ -1420,7 +1420,7 @@ public:
                                  const st_value *val) const override
   {
     param->unsigned_flag= false;
-    param->setup_conversion_string(thd, attr->collation.collation);
+    param->setup_conversion_string(thd, attr->collation.collation, true);
     /*
       Exact value of max_length is not known unless fbt is converted to
       charset of connection, so we have to set it later.

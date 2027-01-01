@@ -6058,4 +6058,87 @@ ALTER TABLE t FORCE;
 EXECUTE stmt USING DEFAULT;
 ERROR HY000: Default/ignore value is not supported for such parameter usage
 DROP TABLE t;
+#
+# MDEV-44134 Under SET NAMES latin1, EXECUTE ... USING a utf8mb4 user
+# variable stores a question mark for a character that latin1 lacks,
+# with no warning, where INSERT ... VALUES (@a) stores the character
+#
+SET @orig_sql_mode= @@sql_mode;
+SET NAMES latin1;
+CREATE TABLE t1 (id INT, a VARCHAR(10) CHARACTER SET utf8mb4);
+SET @a= _utf8mb4 0xE4B8AD;
+INSERT INTO t1 VALUES (1, @a);
+PREPARE s FROM 'INSERT INTO t1 VALUES (2, ?)';
+EXECUTE s USING @a;
+DEALLOCATE PREPARE s;
+EXECUTE IMMEDIATE 'INSERT INTO t1 VALUES (3, ?)' USING @a;
+EXECUTE IMMEDIATE 'INSERT INTO t1 VALUES (4, ?)' USING _utf8mb4 0xE4B8AD;
+SELECT id, HEX(a) FROM t1 ORDER BY id;
+id	HEX(a)
+1	E4B8AD
+2	E4B8AD
+3	E4B8AD
+4	E4B8AD
+DROP TABLE t1;
+CREATE TABLE t2 (id INT, a VARCHAR(10) CHARACTER SET latin1);
+SET sql_mode= 'STRICT_TRANS_TABLES';
+INSERT INTO t2 VALUES (1, @a);
+ERROR 22007: Incorrect string value: '\xE4\xB8\xAD' for column `test`.`t2`.`a` at row 1
+PREPARE s FROM 'INSERT INTO t2 VALUES (2, ?)';
+EXECUTE s USING @a;
+ERROR 22007: Incorrect string value: '\xE4\xB8\xAD' for column `test`.`t2`.`a` at row 1
+DEALLOCATE PREPARE s;
+SET sql_mode= '';
+INSERT INTO t2 VALUES (3, @a);
+Warnings:
+Warning	1366	Incorrect string value: '\xE4\xB8\xAD' for column `test`.`t2`.`a` at row 1
+PREPARE s FROM 'INSERT INTO t2 VALUES (4, ?)';
+EXECUTE s USING @a;
+Warnings:
+Warning	1366	Incorrect string value: '\xE4\xB8\xAD' for column `test`.`t2`.`a` at row 1
+DEALLOCATE PREPARE s;
+SELECT id, HEX(a) FROM t2 ORDER BY id;
+id	HEX(a)
+3	3F
+4	3F
+DROP TABLE t2;
+SET sql_mode= @orig_sql_mode;
+SET NAMES utf8mb3;
+CREATE TABLE t3 (id INT, a VARCHAR(10) CHARACTER SET utf8mb4);
+SET @e= _utf8mb4 0xF09F9880;
+INSERT INTO t3 VALUES (1, @e);
+PREPARE s FROM 'INSERT INTO t3 VALUES (2, ?)';
+EXECUTE s USING @e;
+DEALLOCATE PREPARE s;
+SELECT id, HEX(a) FROM t3 ORDER BY id;
+id	HEX(a)
+1	F09F9880
+2	F09F9880
+DROP TABLE t3;
+SET NAMES utf8mb4;
+SET @v1= _latin1 0xE9;
+SET @v2= _koi8r 0xE9;
+PREPARE s FROM 'SELECT (? = ?) AS cmp_result';
+EXECUTE s USING @v1, @v2;
+cmp_result
+0
+DEALLOCATE PREPARE s;
+SET NAMES latin1;
+SET @a= _utf8mb4 'a';
+SET @b= _latin1 'a';
+SET @w= _latin1 'a' COLLATE latin1_bin;
+SET @bin= _binary 0xFF;
+EXECUTE IMMEDIATE 'SELECT COLLATION(?) AS param_coll' USING @a;
+param_coll
+utf8mb4_general_ci
+EXECUTE IMMEDIATE 'SELECT (? = ?) AS utf8mb4_eq_latin1' USING @a, @b;
+utf8mb4_eq_latin1
+1
+EXECUTE IMMEDIATE 'SELECT (? = ''A'') AS latin1_bin_cmp' USING @w;
+latin1_bin_cmp
+0
+EXECUTE IMMEDIATE 'SELECT HEX(?) AS bin_hex' USING @bin;
+bin_hex
+FF
+SET NAMES default;
 # End of 10.11 test

@@ -4488,7 +4488,17 @@ bool Item_param::set_longdata(const char *str, ulong length)
 }
 
 
-void Item_param::CONVERSION_INFO::set(THD *thd, CHARSET_INFO *fromcs)
+static bool is_lossless_unicode_superset(const CHARSET_INFO *tocs,
+                                         const CHARSET_INFO *fromcs)
+{
+  return (tocs->state & MY_CS_UNICODE) &&
+         (!(fromcs->state & MY_CS_UNICODE_SUPPLEMENT) ||
+          (tocs->state & MY_CS_UNICODE_SUPPLEMENT));
+}
+
+
+void Item_param::CONVERSION_INFO::set(THD *thd, CHARSET_INFO *fromcs,
+                                      bool only_if_superset)
 {
   CHARSET_INFO *tocs= thd->variables.collation_connection;
 
@@ -4498,10 +4508,14 @@ void Item_param::CONVERSION_INFO::set(THD *thd, CHARSET_INFO *fromcs)
     Setup source and destination character sets so that they
     are different only if conversion is necessary: this will
     make later checks easier.
+    For SQL-level parameters (EXECUTE ... USING), avoid downcasting to a
+    connection character set that cannot represent all of fromcs (MDEV-44134),
+    while still allowing lossless upgrades to Unicode (MDEV-40532).
   */
   uint32 dummy_offset;
   final_character_set_of_str_value=
-    String::needs_conversion(0, fromcs, tocs, &dummy_offset) ?
+    String::needs_conversion(0, fromcs, tocs, &dummy_offset) &&
+    (!only_if_superset || is_lossless_unicode_superset(tocs, fromcs)) ?
     tocs : fromcs;
 }
 

@@ -7690,7 +7690,7 @@ bool Type_handler_string_result::
                             const st_value *val) const
 {
   param->unsigned_flag= false;
-  param->setup_conversion_string(thd, attr->collation.collation);
+  param->setup_conversion_string(thd, attr->collation.collation, true);
   /*
     Exact value of max_length is not known unless data is converted to
     charset of connection, so we have to set it later.

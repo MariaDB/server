@@ -4180,7 +4180,7 @@ class Item_param :public Item_basic_value,
     }
     bool convert(THD *thd, String *str);
   public:
-    void set(THD *thd, CHARSET_INFO *cs);
+    void set(THD *thd, CHARSET_INFO *cs, bool only_if_superset= false);
     bool convert_if_needed(THD *thd, String *str)
     {
       /*
@@ -4426,7 +4426,8 @@ public:
 
   void setup_conversion(THD *thd, uchar param_type);
   void setup_conversion_blob(THD *thd);
-  void setup_conversion_string(THD *thd, CHARSET_INFO *fromcs);
+  void setup_conversion_string(THD *thd, CHARSET_INFO *fromcs,
+                               bool only_if_superset= false);
 
   /*
     Assign placeholder value from bind data.

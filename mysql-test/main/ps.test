@@ -5514,4 +5514,68 @@ EXECUTE stmt USING DEFAULT;
 
 DROP TABLE t;
 
+--echo #
+--echo # MDEV-44134 Under SET NAMES latin1, EXECUTE ... USING a utf8mb4 user
+--echo # variable stores a question mark for a character that latin1 lacks,
+--echo # with no warning, where INSERT ... VALUES (@a) stores the character
+--echo #
+
+SET @orig_sql_mode= @@sql_mode;
+SET NAMES latin1;
+CREATE TABLE t1 (id INT, a VARCHAR(10) CHARACTER SET utf8mb4);
+SET @a= _utf8mb4 0xE4B8AD;
+INSERT INTO t1 VALUES (1, @a);
+PREPARE s FROM 'INSERT INTO t1 VALUES (2, ?)';
+EXECUTE s USING @a;
+DEALLOCATE PREPARE s;
+EXECUTE IMMEDIATE 'INSERT INTO t1 VALUES (3, ?)' USING @a;
+EXECUTE IMMEDIATE 'INSERT INTO t1 VALUES (4, ?)' USING _utf8mb4 0xE4B8AD;
+SELECT id, HEX(a) FROM t1 ORDER BY id;
+DROP TABLE t1;
+
+CREATE TABLE t2 (id INT, a VARCHAR(10) CHARACTER SET latin1);
+SET sql_mode= 'STRICT_TRANS_TABLES';
+--error ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
+INSERT INTO t2 VALUES (1, @a);
+PREPARE s FROM 'INSERT INTO t2 VALUES (2, ?)';
+--error ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
+EXECUTE s USING @a;
+DEALLOCATE PREPARE s;
+SET sql_mode= '';
+INSERT INTO t2 VALUES (3, @a);
+PREPARE s FROM 'INSERT INTO t2 VALUES (4, ?)';
+EXECUTE s USING @a;
+DEALLOCATE PREPARE s;
+SELECT id, HEX(a) FROM t2 ORDER BY id;
+DROP TABLE t2;
+SET sql_mode= @orig_sql_mode;
+
+SET NAMES utf8mb3;
+CREATE TABLE t3 (id INT, a VARCHAR(10) CHARACTER SET utf8mb4);
+SET @e= _utf8mb4 0xF09F9880;
+INSERT INTO t3 VALUES (1, @e);
+PREPARE s FROM 'INSERT INTO t3 VALUES (2, ?)';
+EXECUTE s USING @e;
+DEALLOCATE PREPARE s;
+SELECT id, HEX(a) FROM t3 ORDER BY id;
+DROP TABLE t3;
+
+SET NAMES utf8mb4;
+SET @v1= _latin1 0xE9;
+SET @v2= _koi8r 0xE9;
+PREPARE s FROM 'SELECT (? = ?) AS cmp_result';
+EXECUTE s USING @v1, @v2;
+DEALLOCATE PREPARE s;
+
+SET NAMES latin1;
+SET @a= _utf8mb4 'a';
+SET @b= _latin1 'a';
+SET @w= _latin1 'a' COLLATE latin1_bin;
+SET @bin= _binary 0xFF;
+EXECUTE IMMEDIATE 'SELECT COLLATION(?) AS param_coll' USING @a;
+EXECUTE IMMEDIATE 'SELECT (? = ?) AS utf8mb4_eq_latin1' USING @a, @b;
+EXECUTE IMMEDIATE 'SELECT (? = ''A'') AS latin1_bin_cmp' USING @w;
+EXECUTE IMMEDIATE 'SELECT HEX(?) AS bin_hex' USING @bin;
+SET NAMES default;
+
 --echo # End of 10.11 test
