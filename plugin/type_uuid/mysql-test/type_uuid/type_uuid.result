@@ -3220,5 +3220,92 @@ Warning	1292	Incorrect uuid value: 'garbage'
 Warning	1292	Incorrect uuid value: 'garbage'
 DROP TABLE t1;
 #
+# MDEV-42360 Assertion `!tmp.is_null()' failed in cmp_item_fbt::cmp_not_null()
+# on DECODE_ORACLE comparing a UUID value with a SET column
+#
+CREATE TABLE t1 (a UUID, s SET('x','y','z','00000000-0000-0000-0000-000000000001'));
+INSERT INTO t1 VALUES
+('00000000-0000-0000-0000-000000000001', 'x,z'),
+('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000001'),
+('00000000-0000-0000-0000-000000000001', NULL),
+('00000000-0000-0000-0000-000000000001', ''),
+(NULL, 'x,z'),
+(NULL, ''),
+(NULL, NULL);
+SELECT a, s, DECODE_ORACLE(a, s, 'one', 'other') FROM t1;
+a	s	DECODE_ORACLE(a, s, 'one', 'other')
+00000000-0000-0000-0000-000000000001	x,z	other
+00000000-0000-0000-0000-000000000001	00000000-0000-0000-0000-000000000001	one
+00000000-0000-0000-0000-000000000001	NULL	other
+00000000-0000-0000-0000-000000000001		other
+NULL	x,z	one
+NULL		one
+NULL	NULL	one
+Warnings:
+Warning	1292	Incorrect uuid value: 'x,z'
+Warning	1292	Incorrect uuid value: ''
+Warning	1292	Incorrect uuid value: 'x,z'
+Warning	1292	Incorrect uuid value: ''
+SELECT a, s, DECODE_ORACLE(a, s, 'one',
+CAST('00000000-0000-0000-0000-000000000001' AS UUID),
+'later', 'other') AS decoded FROM t1;
+a	s	decoded
+00000000-0000-0000-0000-000000000001	x,z	later
+00000000-0000-0000-0000-000000000001	00000000-0000-0000-0000-000000000001	one
+00000000-0000-0000-0000-000000000001	NULL	later
+00000000-0000-0000-0000-000000000001		later
+NULL	x,z	one
+NULL		one
+NULL	NULL	one
+Warnings:
+Warning	1292	Incorrect uuid value: 'x,z'
+Warning	1292	Incorrect uuid value: ''
+Warning	1292	Incorrect uuid value: 'x,z'
+Warning	1292	Incorrect uuid value: ''
+DROP TABLE t1;
+# Not only SET: any item whose val_str() returns the buffer it was
+# given, such as LOWER() or CONCAT(), is checked too
+# (literal_x is a control: a literal was already checked)
+SELECT DECODE_ORACLE(CAST('00000000-0000-0000-0000-000000000000' AS UUID), LOWER('X'), 'match', 'other') AS lower_x,
+DECODE_ORACLE(CAST('00000000-0000-0000-0000-000000000000' AS UUID), CONCAT('x','y'), 'match', 'other') AS concat_xy,
+DECODE_ORACLE(CAST('00000000-0000-0000-0000-000000000000' AS UUID), 'x', 'match', 'other') AS literal_x;
+lower_x	concat_xy	literal_x
+other	other	other
+Warnings:
+Warning	1292	Incorrect uuid value: 'x'
+Warning	1292	Incorrect uuid value: 'xy'
+Warning	1292	Incorrect uuid value: 'x'
+# A UUID that is valid in binary but not as text (version >= 8,
+# variant 0, e.g. stored by an older server) is compared natively
+SELECT DECODE_ORACLE(NULL, CAST(X'0320123455668777088899AABBCCDDEE' AS UUID), 'same', 'diff') AS null_vs_u,
+DECODE_ORACLE(CAST(X'0320123455668777088899AABBCCDDEE' AS UUID),
+CAST(X'0320123455668777088899AABBCCDDEE' AS UUID), 'same', 'diff') AS u_vs_u;
+null_vs_u	u_vs_u
+diff	same
+# Control: parameters (Item_save_in_value()) keep such a value
+EXECUTE IMMEDIATE 'SELECT ?' USING CAST(X'0320123455668777088899AABBCCDDEE' AS UUID);
+?
+03201234-5566-8777-0888-99aabbccddee
+# A binary string is converted as by "=": 16 bytes are a UUID,
+# other lengths (e.g. UUID text cast to BINARY) are invalid
+SELECT CAST('00000000-0000-0000-0000-000000000001' AS UUID) =
+CAST('00000000-0000-0000-0000-000000000001' AS BINARY) AS eq_bin_text,
+DECODE_ORACLE(CAST('00000000-0000-0000-0000-000000000001' AS UUID),
+CAST('00000000-0000-0000-0000-000000000001' AS BINARY),
+'match', 'other') AS decode_bin_text;
+eq_bin_text	decode_bin_text
+NULL	other
+Warnings:
+Warning	1292	Incorrect uuid value: '00000000-0000-0000-0000-000000000001'
+Warning	1292	Incorrect uuid value: '00000000-0000-0000-0000-000000000001'
+SELECT CAST('00000000-0000-0000-0000-000000000001' AS UUID) =
+UNHEX('00000000000000000000000000000001') AS eq,
+DECODE_ORACLE(CAST('00000000-0000-0000-0000-000000000001' AS UUID),
+UNHEX('00000000000000000000000000000001'), 'match', 'other') AS decode_unhex,
+DECODE_ORACLE(CAST('00000000-0000-0000-0000-000000000001' AS UUID),
+X'00000000000000000000000000000001', 'match', 'other') AS decode_hex_literal;
+eq	decode_unhex	decode_hex_literal
+1	match	match
+#
 # End of 10.11 tests
 #

@@ -1709,5 +1709,54 @@ SELECT id, DECODE_ORACLE(s, i, 'same', 'diff') AS d FROM t1 ORDER BY id;
 DROP TABLE t1;
 
 --echo #
+--echo # MDEV-42360 Assertion `!tmp.is_null()' failed in cmp_item_fbt::cmp_not_null()
+--echo # on DECODE_ORACLE comparing a UUID value with a SET column
+--echo #
+
+CREATE TABLE t1 (a UUID, s SET('x','y','z','00000000-0000-0000-0000-000000000001'));
+INSERT INTO t1 VALUES
+  ('00000000-0000-0000-0000-000000000001', 'x,z'),
+  ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000001'),
+  ('00000000-0000-0000-0000-000000000001', NULL),
+  ('00000000-0000-0000-0000-000000000001', ''),
+  (NULL, 'x,z'),
+  (NULL, ''),
+  (NULL, NULL);
+SELECT a, s, DECODE_ORACLE(a, s, 'one', 'other') FROM t1;
+SELECT a, s, DECODE_ORACLE(a, s, 'one',
+                         CAST('00000000-0000-0000-0000-000000000001' AS UUID),
+                         'later', 'other') AS decoded FROM t1;
+DROP TABLE t1;
+
+--echo # Not only SET: any item whose val_str() returns the buffer it was
+--echo # given, such as LOWER() or CONCAT(), is checked too
+--echo # (literal_x is a control: a literal was already checked)
+SELECT DECODE_ORACLE(CAST('00000000-0000-0000-0000-000000000000' AS UUID), LOWER('X'), 'match', 'other') AS lower_x,
+       DECODE_ORACLE(CAST('00000000-0000-0000-0000-000000000000' AS UUID), CONCAT('x','y'), 'match', 'other') AS concat_xy,
+       DECODE_ORACLE(CAST('00000000-0000-0000-0000-000000000000' AS UUID), 'x', 'match', 'other') AS literal_x;
+
+--echo # A UUID that is valid in binary but not as text (version >= 8,
+--echo # variant 0, e.g. stored by an older server) is compared natively
+SELECT DECODE_ORACLE(NULL, CAST(X'0320123455668777088899AABBCCDDEE' AS UUID), 'same', 'diff') AS null_vs_u,
+       DECODE_ORACLE(CAST(X'0320123455668777088899AABBCCDDEE' AS UUID),
+                     CAST(X'0320123455668777088899AABBCCDDEE' AS UUID), 'same', 'diff') AS u_vs_u;
+--echo # Control: parameters (Item_save_in_value()) keep such a value
+EXECUTE IMMEDIATE 'SELECT ?' USING CAST(X'0320123455668777088899AABBCCDDEE' AS UUID);
+
+--echo # A binary string is converted as by "=": 16 bytes are a UUID,
+--echo # other lengths (e.g. UUID text cast to BINARY) are invalid
+SELECT CAST('00000000-0000-0000-0000-000000000001' AS UUID) =
+         CAST('00000000-0000-0000-0000-000000000001' AS BINARY) AS eq_bin_text,
+       DECODE_ORACLE(CAST('00000000-0000-0000-0000-000000000001' AS UUID),
+                     CAST('00000000-0000-0000-0000-000000000001' AS BINARY),
+                     'match', 'other') AS decode_bin_text;
+SELECT CAST('00000000-0000-0000-0000-000000000001' AS UUID) =
+         UNHEX('00000000000000000000000000000001') AS eq,
+       DECODE_ORACLE(CAST('00000000-0000-0000-0000-000000000001' AS UUID),
+                     UNHEX('00000000000000000000000000000001'), 'match', 'other') AS decode_unhex,
+       DECODE_ORACLE(CAST('00000000-0000-0000-0000-000000000001' AS UUID),
+                     X'00000000000000000000000000000001', 'match', 'other') AS decode_hex_literal;
+
+--echo #
 --echo # End of 10.11 tests
 --echo #

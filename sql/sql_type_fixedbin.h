@@ -762,6 +762,10 @@ public:
     {
       m_native= Fbt(item, &m_null_value);
     }
+    /*
+      Not used: its only caller, cmp_item_scalar::cmp_nulls_equal(),
+      is overridden below.
+    */
     int cmp_not_null(const Value *val) override
     {
       DBUG_ASSERT(!val->is_null());
@@ -774,6 +778,21 @@ public:
     {
       Fbt_null tmp(arg);
       return m_null_value || tmp.is_null() ? UNKNOWN : m_native.cmp(tmp) != 0;
+    }
+    /*
+      Convert "arg" directly, like cmp() does, rather than through
+      Item_save_in_value(): that one does not check a value that "arg"
+      returned in the buffer it was given (a SET column, LOWER(), CONCAT()),
+      and its text round trip rejects some values that are valid in binary.
+    */
+    int cmp_nulls_equal(THD *thd, const Type_handler *h, Item *arg) override
+    {
+      Fbt_null tmp(arg);
+      if (m_null_value && tmp.is_null())
+        return FALSE; // Two nulls are equal
+      if (m_null_value || tmp.is_null())
+        return UNKNOWN;
+      return m_native.cmp(tmp) != 0;
     }
     int compare(const cmp_item *ci) const override
     {
