@@ -1,0 +1,81 @@
+--source include/not_embedded.inc
+--source include/not_valgrind.inc
+--source include/not_windows.inc
+# Debug builds only: the unpatched code trips a DBUG_ASSERT, and a release
+# build would silently overrun the buffers instead.
+--source include/have_debug.inc
+--source include/have_maria.inc
+
+--echo #
+--echo # MDEV-40924: KEY_OP_ADD_SUFFIX in an Aria REDO_INDEX log record must
+--echo # not be applied when its insert_length does not fit in the log record
+--echo # or in the key page.
+--echo #
+--echo # A clean log never has such a record, so the log of a killed server
+--echo # is edited before recovery runs. Recovery has to fail with an error
+--echo # instead of crashing or writing outside of the key page.
+--echo #
+
+let $datadir= `select @@datadir`;
+let ARIA_DATADIR= $datadir;
+let $errlog= $MYSQLTEST_VARDIR/tmp/aria_recovery.err;
+
+let $case= 1;
+while ($case <= 2)
+{
+  if ($case == 1)
+  {
+    --echo # Case 1: insert_length is larger than the key page
+  }
+  if ($case == 2)
+  {
+    --echo # Case 2: insert_length runs past the end of the log record
+  }
+  create table t1 (a varchar(60) not null primary key, b int)
+    engine=aria transactional=1 pack_keys=0;
+  insert into t1 values ("MARKERaaaaaaaaaaaaaaaaaaaaaa", 1);
+  # The second key is appended to the root page. That is logged as
+  # a KEY_OP_ADD_SUFFIX.
+  insert into t1 values ("MARKERbbbbbbbbbbbbbbbbbbbbbb", 2);
+
+  # The committed log is on disk, the index pages are not
+  --source include/kill_mysqld.inc
+
+  --echo # Corrupt the insert_length of the KEY_OP_ADD_SUFFIX in the Aria log
+  let ARIA_CASE= $case;
+  perl;
+    my $f= "$ENV{ARIA_DATADIR}/aria_log.00000001";
+    open(my $fh, "+<:raw", $f) or die "open $f: $!";
+    local $/;
+    my $log= <$fh>;
+    # KEY_OP_ADD_SUFFIX (6), 2 byte insert_length, then the key data:
+    # 1 byte key length, the 28 byte key and the row id
+    $log =~ /\x06(..)\x1cMARKERbbbbbbbbbbbbbbbbbbbbbb/s
+      or die "KEY_OP_ADD_SUFFIX record not found in the log";
+    my ($pos, $orig)= ($-[1], unpack("v", $1));
+    die "unexpected insert_length $orig" unless $orig < 100;
+    # Case 1 does not fit in the key page. Case 2 fits in the page, but
+    # reads past the end of the log record.
+    my $new= $ENV{ARIA_CASE} == 1 ? 0xFFF0 : $orig + 1000;
+    seek($fh, $pos, 0);
+    print $fh pack("v", $new);
+    close $fh;
+EOF
+
+  --echo # Recovery has to fail with an error, not crash
+  --error 0,1
+  --remove_file $errlog
+  --error 1
+  --exec $MYSQLD_LAST_CMD --log-error=$errlog > /dev/null 2>&1
+  let SEARCH_FILE= $errlog;
+  let SEARCH_PATTERN= Aria engine: Redo phase failed;
+  --source include/search_pattern_in_file.inc
+
+  # Remove the damaged table and logs and start from scratch
+  --remove_files_wildcard $datadir/test t1.*
+  --remove_file $datadir/aria_log_control
+  --remove_files_wildcard $datadir aria_log.*
+  --source include/start_mysqld.inc
+  --remove_file $errlog
+  inc $case;
+}

@@ -1,0 +1,29 @@
+#
+# MDEV-40924: KEY_OP_ADD_SUFFIX in an Aria REDO_INDEX log record must
+# not be applied when its insert_length does not fit in the log record
+# or in the key page.
+#
+# A clean log never has such a record, so the log of a killed server
+# is edited before recovery runs. Recovery has to fail with an error
+# instead of crashing or writing outside of the key page.
+#
+# Case 1: insert_length is larger than the key page
+create table t1 (a varchar(60) not null primary key, b int)
+engine=aria transactional=1 pack_keys=0;
+insert into t1 values ("MARKERaaaaaaaaaaaaaaaaaaaaaa", 1);
+insert into t1 values ("MARKERbbbbbbbbbbbbbbbbbbbbbb", 2);
+# Kill the server
+# Corrupt the insert_length of the KEY_OP_ADD_SUFFIX in the Aria log
+# Recovery has to fail with an error, not crash
+FOUND 1 /Aria engine: Redo phase failed/ in aria_recovery.err
+# restart
+# Case 2: insert_length runs past the end of the log record
+create table t1 (a varchar(60) not null primary key, b int)
+engine=aria transactional=1 pack_keys=0;
+insert into t1 values ("MARKERaaaaaaaaaaaaaaaaaaaaaa", 1);
+insert into t1 values ("MARKERbbbbbbbbbbbbbbbbbbbbbb", 2);
+# Kill the server
+# Corrupt the insert_length of the KEY_OP_ADD_SUFFIX in the Aria log
+# Recovery has to fail with an error, not crash
+FOUND 1 /Aria engine: Redo phase failed/ in aria_recovery.err
+# restart
