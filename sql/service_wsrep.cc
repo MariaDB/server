@@ -94,7 +94,8 @@ extern "C" const char *wsrep_thd_query(const THD *thd)
       /* fallthrough */
     default:
     {
-      return (thd->query() ? thd->query() : "NULL");
+      const char *query= thd->query_for_log().str;
+      return (query ? query : "NULL");
     }
   }
   return "NULL";

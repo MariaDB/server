@@ -1549,7 +1549,8 @@ Query_compressed_log_event::Query_compressed_log_event(THD* thd_arg, const char*
 
   When the query is applied by a wsrep applier, sensitive statements
   (passwords etc.) must be masked in the log. This is only possible after the
-  query has been parsed.
+  query has been parsed. Otherwise the current query is shown with its
+  passwords masked.
 */
 static inline const char *query_for_log(THD *thd, const char *query)
 {
@@ -1557,7 +1558,7 @@ static inline const char *query_for_log(THD *thd, const char *query)
   if (WSREP(thd))
     return wsrep_thd_query(thd);
 #endif
-  return query;
+  return thd->query() == query ? thd->query_for_log().str : query;
 }
 
 int Query_log_event::do_apply_event(rpl_group_info *rgi)
@@ -2209,7 +2210,10 @@ START SLAVE; . Query: '%s'", expected_error,
     /* If the query was not ignored, it is printed to the general log */
     if (likely(!thd->is_error()) ||
         thd->get_stmt_da()->sql_errno() != ER_SLAVE_IGNORED_TABLE)
-      general_log_write(thd, COM_QUERY, thd->query(), thd->query_length());
+    {
+      LEX_CSTRING log= thd->query_for_log();
+      general_log_write(thd, COM_QUERY, log.str, log.length);
+    }
     else
     {
       /*

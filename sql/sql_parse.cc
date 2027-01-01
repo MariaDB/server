@@ -1873,7 +1873,10 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
                       &thd->security_ctx->priv_user[0],
                       (char *) thd->security_ctx->host_or_ip);
     char *packet_end= thd->query() + thd->query_length();
-    general_log_write(thd, command, thd->query(), thd->query_length());
+    /* Read once, log_raw can change while the packet runs */
+    const bool log_raw= opt_log_raw;
+    if (log_raw)
+      general_log_write(thd, command, thd->query(), thd->query_length());
     DBUG_PRINT("query",("query_id=%lld, %.*s", thd->query_id, thd->query_length(), thd->query()));
 #if defined(ENABLED_PROFILING)
     thd->profiling.set_query_source(thd->query(), thd->query_length());
@@ -1884,6 +1887,7 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
     Parser_state parser_state;
     if (unlikely(parser_state.init(thd, thd->query(), thd->query_length())))
       break;
+    parser_state.m_write_general_log= !log_raw;
 
 #ifdef WITH_WSREP
     if (WSREP(thd))
@@ -1982,6 +1986,7 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
         thd->set_time(); /* Reset the query start time. */
 
       parser_state.reset(beginning_of_next_stmt, length);
+      parser_state.m_write_general_log= !log_raw;
 
 #ifdef WITH_WSREP
       if (WSREP(thd))
@@ -2615,8 +2620,8 @@ void log_slow_statement(THD *thd)
       goto end;
 
     THD_STAGE_INFO(thd, stage_logging_slow_query);
-    slow_log_print(thd, thd->query(), thd->query_length(), 
-                   thd->utime_after_query);
+    LEX_CSTRING query= thd->query_for_log();
+    slow_log_print(thd, query.str, (uint) query.length, thd->utime_after_query);
   }
 
 end:
@@ -7934,6 +7939,95 @@ static bool wsrep_mysql_parse(THD *thd, char *rawbuf, uint length,
 
 
 /*
+  Set the text that the logs and the replica error reports print for the
+  statement. Returns true if the statement must not be logged.
+*/
+static bool mask_query_for_log(THD *thd, Lex_input_stream *lip, char *rawbuf,
+                               LEX_CSTRING *log, bool err)
+{
+  static const LEX_CSTRING hidden= { STRING_WITH_LEN(SECRET_PLACEHOLDER) };
+  LEX_CSTRING masked;
+
+  DBUG_ASSERT(rawbuf == thd->query());
+  thd->reset_query_for_log();
+  /* A password after the parse error is not found */
+  if (err)
+  {
+    thd->set_query_for_log(hidden);
+    return true;
+  }
+  if (!lip->has_secrets())
+    return false;
+  /*
+    Guard: a query cache hit is logged without parsing, so a statement
+    with a password must not be cached. Only SELECTs are cached today.
+  */
+  thd->lex->safe_to_cache_query= 0;
+  if (mask_secrets(thd->mem_root, log->str, log->length, lip->m_secrets,
+                   &masked))
+  {
+    thd->set_query_for_log(hidden);
+    return true;
+  }
+  if (masked.str)
+  {
+    thd->set_query_for_log(masked);
+    *log= masked;
+  }
+  return false;
+}
+
+
+static void mask_and_log_query(THD *thd, Parser_state *parser_state,
+                               char *rawbuf, size_t length, bool err)
+{
+  Lex_input_stream *lip= &parser_state->m_lip;
+  LEX_CSTRING log= { rawbuf, length };
+
+  /* After a parse error, found_semicolon may point into the statement */
+  if (lip->found_semicolon && !err)
+    log.length= lip->found_semicolon - rawbuf - 1;
+  const bool no_log= mask_query_for_log(thd, lip, rawbuf, &log, err);
+  /* performance_schema got the statement text before parsing */
+  if (thd->query_string.masked().str)
+    MYSQL_SET_STATEMENT_TEXT(thd->m_statement_psi,
+                             thd->query_string.masked().str,
+                             (uint) thd->query_string.masked().length);
+  if (no_log)
+  {
+    thd->enable_slow_log= false;
+    parser_state->m_write_general_log= false;
+    return;
+  }
+  const bool write_log= parser_state->m_write_general_log;
+  parser_state->m_write_general_log= false;
+
+  if (lip->m_prepare_source &&
+      (thd->lex->sql_command == SQLCOM_PREPARE ||
+       thd->lex->sql_command == SQLCOM_EXECUTE_IMMEDIATE))
+  {
+    LEX_CSTRING row= hide_prepare_source(thd, rawbuf, lip->m_prepare_source);
+    DBUG_EXECUTE_IF("prepare_hidden_row_fail",
+                    my_error(ER_OUT_OF_RESOURCES, MYF(0));
+                    row= null_clex_str;);
+    if (row.str)
+    {
+      /* Deferred also without a row, the slow log needs the hidden copy */
+      thd->m_deferred_log= write_log ? log : null_clex_str;
+      thd->m_deferred_log_hidden= row;
+      thd->m_deferred_log_pending= true;
+      return;
+    }
+    /* The source may hold a password, so the row is not written */
+    thd->enable_slow_log= false;
+    return;
+  }
+  if (write_log)
+    general_log_write(thd, COM_QUERY, log.str, log.length);
+}
+
+
+/*
   When you modify mysql_parse(), you may need to modify
   mysql_test_parse_for_slave() in this same file.
 */
@@ -7978,12 +8072,36 @@ void mysql_parse(THD *thd, char *rawbuf, uint length,
 
     bool err= parse_sql(thd, parser_state, NULL, true);
 
+    mask_and_log_query(thd, parser_state, rawbuf, length, err);
+
     if (likely(!err))
     {
       thd->m_statement_psi=
         MYSQL_REFINE_STATEMENT(thd->m_statement_psi,
                                sql_statement_info[thd->lex->sql_command].
                                m_key);
+      const char *found_semicolon= parser_state->m_lip.found_semicolon;
+      /*
+        Binlog logs a string starting from thd->query and having length
+        thd->query_length; so we set thd->query_length correctly (to not
+        log several statements in one event, when we executed only first).
+        We set it to not see the ';' (otherwise it would get into binlog
+        and Query_log_event::print() would give ';;' output).
+        This also helps display only the current query in SHOW
+        PROCESSLIST and performance_schema, also when the query limit
+        stops it.
+      */
+      if (found_semicolon && (ulong) (found_semicolon - thd->query()))
+      {
+        CSET_STRING first(thd->query(),
+                          (uint32) (found_semicolon - thd->query() - 1),
+                          thd->charset());
+        first.set_masked(thd->query_string.masked());
+        thd->set_query(first);
+        MYSQL_SET_STATEMENT_TEXT(thd->m_statement_psi,
+                                 thd->query_for_log().str,
+                                 (uint) thd->query_for_log().length);
+      }
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
       if (mqh_used && thd->user_connect &&
 	  check_mqh(thd, lex->sql_command))
@@ -7995,20 +8113,6 @@ void mysql_parse(THD *thd, char *rawbuf, uint length,
       {
 	if (likely(! thd->is_error()))
 	{
-          const char *found_semicolon= parser_state->m_lip.found_semicolon;
-          /*
-            Binlog logs a string starting from thd->query and having length
-            thd->query_length; so we set thd->query_length correctly (to not
-            log several statements in one event, when we executed only first).
-            We set it to not see the ';' (otherwise it would get into binlog
-            and Query_log_event::print() would give ';;' output).
-            This also helps display only the current query in SHOW
-            PROCESSLIST.
-          */
-          if (found_semicolon && (ulong) (found_semicolon - thd->query()))
-            thd->set_query(thd->query(),
-                           (uint32) (found_semicolon - thd->query() - 1),
-                           thd->charset());
           /* Actually execute the query */
           if (found_semicolon)
           {
@@ -8041,6 +8145,8 @@ void mysql_parse(THD *thd, char *rawbuf, uint length,
 
       query_cache_abort(thd, &thd->query_cache_tls);
     }
+    thd->write_deferred_general_log(true);
+    thd->attach_deferred_query_for_log();
     THD_STAGE_INFO(thd, stage_freeing_items);
     sp_cache_enforce_limit(thd->sp_proc_cache, stored_program_cache_size);
     sp_cache_enforce_limit(thd->sp_func_cache, stored_program_cache_size);
@@ -8052,6 +8158,10 @@ void mysql_parse(THD *thd, char *rawbuf, uint length,
   }
   else
   {
+    /* Queries with passwords are not cached, see mask_query_for_log() */
+    if (parser_state->m_write_general_log)
+      general_log_write(thd, COM_QUERY, rawbuf, length);
+    parser_state->m_write_general_log= false;
     /* Update statistics for getting the query from the cache */
     thd->lex->sql_command= SQLCOM_SELECT;
     thd->m_statement_psi=
@@ -8093,7 +8203,10 @@ bool mysql_test_parse_for_slave(THD *thd, char *rawbuf, uint length)
     lex_start(thd);
     thd->reset_for_next_command();
 
-    if (!parse_sql(thd, & parser_state, NULL, true) &&
+    bool err= parse_sql(thd, & parser_state, NULL, true);
+    LEX_CSTRING log= { rawbuf, length };
+    mask_query_for_log(thd, &parser_state.m_lip, rawbuf, &log, err);
+    if (!err &&
         all_tables_not_ok(thd, lex->first_select_lex()->table_list.first))
       error= 1;                  /* Ignore question */
     thd->end_statement();

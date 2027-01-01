@@ -6820,6 +6820,34 @@ bool THD::check_slave_ignored_db_with_error(const Lex_ident_db &db) const
 }
 
 
+void THD::write_deferred_general_log(bool hide_source)
+{
+  if (!m_deferred_log_pending)
+    return;
+  /* No row with log_raw, which wrote it before parsing */
+  if (m_deferred_log.str)
+  {
+    LEX_CSTRING log= hide_source ? m_deferred_log_hidden : m_deferred_log;
+    general_log_write(this, COM_QUERY, log.str, log.length);
+  }
+  m_deferred_log= null_clex_str;
+  m_deferred_log_pending= false;
+  if (!hide_source)
+    m_deferred_log_hidden= null_clex_str;
+}
+
+
+void THD::attach_deferred_query_for_log()
+{
+  if (m_deferred_log_pending || !m_deferred_log_hidden.str)
+    return;
+  set_query_for_log(m_deferred_log_hidden);
+  MYSQL_SET_STATEMENT_TEXT(m_statement_psi, m_deferred_log_hidden.str,
+                           (uint) m_deferred_log_hidden.length);
+  m_deferred_log_hidden= null_clex_str;
+}
+
+
 /**
   Mark transaction to rollback and mark error as fatal to a sub-statement.
 
@@ -8196,7 +8224,7 @@ static void reset_binlog_unsafe_suppression(ulonglong now)
   Auxiliary function to print warning in the error log.
 */
 static void print_unsafe_warning_to_log(THD *thd, int unsafe_type, char* buf,
-                                        size_t buf_size, char* query)
+                                        size_t buf_size, const char* query)
 {
   DBUG_ENTER("print_unsafe_warning_in_log");
   snprintf(buf, buf_size, ER_THD(thd, ER_BINLOG_UNSAFE_STATEMENT),
@@ -8343,7 +8371,7 @@ void THD::issue_unsafe_warnings()
       if (global_system_variables.log_warnings > 0 &&
           !protect_against_unsafe_warning_flood(unsafe_type))
         print_unsafe_warning_to_log(this, unsafe_type, buf,
-                                    sizeof(buf), query());
+                                    sizeof(buf), query_for_log().str);
     }
   }
   DBUG_VOID_RETURN;
