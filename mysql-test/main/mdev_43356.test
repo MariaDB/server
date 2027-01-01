@@ -1,0 +1,41 @@
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-43356: Prepared statement loses covering index scan
+--echo #
+
+CREATE TABLE t1 (a INT, b INT, KEY(a)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,1),(2,2);
+
+PREPARE s FROM 'EXPLAIN SELECT a FROM t1';
+--replace_column 9 #
+EXECUTE s;
+--sorted_result
+SELECT b FROM t1;
+--replace_column 9 #
+EXECUTE s;
+DEALLOCATE PREPARE s;
+
+PREPARE s FROM 'EXPLAIN SELECT a FROM t1 IGNORE INDEX(a)';
+--replace_column 9 #
+EXECUTE s;
+--sorted_result
+SELECT a FROM t1;
+--replace_column 9 #
+EXECUTE s;
+DEALLOCATE PREPARE s;
+
+PREPARE s FROM 'EXPLAIN SELECT a,b FROM t1';
+--replace_column 9 #
+EXECUTE s;
+--sorted_result
+SELECT a FROM t1;
+--replace_column 9 #
+EXECUTE s;
+DEALLOCATE PREPARE s;
+
+DROP TABLE t1;
+
+--echo #
+--echo # End of MDEV-43356 test
+--echo #
