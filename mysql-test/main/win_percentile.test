@@ -233,3 +233,56 @@ SELECT name, PERCENTILE_DISC(1)
   WITHIN GROUP (ORDER BY star_rating)
   OVER (PARTITION BY name) AS pc FROM t1;
 DROP TABLE t1;
+
+--echo #
+--echo # MDEV-44469 MEDIAN() and PERCENTILE_CONT() silently cap large values
+--echo #
+
+CREATE TABLE t1 (grp INT, i BIGINT, dc DECIMAL(20,2), db DOUBLE);
+INSERT INTO t1 VALUES
+(1,  150000000,  150000000.50,  1e200),
+(1,  250000000,  250000000.50,  2e200),
+(1,  350000000,  350000000.50,  3e200),
+(2, -150000000, -150000000.50, -1e200),
+(2, -250000000, -250000000.50, -2e200),
+(2, -350000000, -350000000.50, -3e200),
+(3,          1,          1.25,  0.125),
+(3,          2,          2.50,  0.25);
+
+--sorted_result
+SELECT DISTINCT grp,
+  MEDIAN(i) OVER (PARTITION BY grp) AS m_i,
+  MEDIAN(dc) OVER (PARTITION BY grp) AS m_dc
+FROM t1;
+
+--echo # The cap depended on the number of decimals in the argument
+--sorted_result
+SELECT DISTINCT grp,
+  PERCENTILE_CONT(0) WITHIN GROUP (ORDER BY i) OVER (PARTITION BY grp) AS p0,
+  PERCENTILE_CONT(0.25) WITHIN GROUP (ORDER BY i) OVER (PARTITION BY grp) AS p25,
+  PERCENTILE_CONT(1) WITHIN GROUP (ORDER BY i) OVER (PARTITION BY grp) AS p100
+FROM t1;
+
+--echo # Very large DOUBLE values
+--sorted_result
+SELECT grp, m = IF(grp=1, 2e200, -2e200) AS ok FROM
+  (SELECT DISTINCT grp, MEDIAN(db) OVER (PARTITION BY grp) AS m
+   FROM t1 WHERE grp < 3) dt;
+
+--echo # The result column must be wide enough, and its definition must be valid
+CREATE TABLE t2 AS SELECT DISTINCT grp,
+  MEDIAN(i) OVER (PARTITION BY grp) AS m,
+  PERCENTILE_CONT(1) WITHIN GROUP (ORDER BY i) OVER (PARTITION BY grp) AS p
+FROM t1;
+SHOW CREATE TABLE t2;
+SELECT * FROM t2 ORDER BY grp;
+let $ddl= query_get_value(SHOW CREATE TABLE t2, Create Table, 1);
+DROP TABLE t2;
+--disable_query_log
+eval $ddl;
+--enable_query_log
+DROP TABLE t1, t2;
+
+--echo #
+--echo # End of 10.11 tests
+--echo #
