@@ -231,3 +231,53 @@ DROP TABLE t1;
 CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=CSV HEADER=1 FILE_NAME='t201.csv';
 ERROR HY000: Too many fields line 1 of t201.csv
 # End of 10.11 tests
+#
+# MDEV-44239 CONNECT CSV: INSERT of a line of exactly LRECL characters
+#            loses the last one without an error
+#
+CREATE TABLE t1 (a CHAR(10) NOT NULL, b INT NOT NULL)
+ENGINE=CONNECT TABLE_TYPE=CSV QUOTED=1 LRECL=30 CHARSET=latin1;
+Warnings:
+Warning	1105	No file name. Table will use t1.csv
+# Exactly LRECL characters
+INSERT INTO t1 VALUES (REPEAT('"',10),1234567);
+SELECT * FROM t1;
+a	b
+""""""""""	1234567
+# One character too long
+INSERT INTO t1 VALUES (REPEAT('"',10),12345678);
+ERROR HY000: Got error 122 'New line is too long' from CONNECT
+SELECT * FROM t1;
+a	b
+""""""""""	1234567
+# Update in place, the line length does not change
+SET connect_use_tempfile=NO;
+UPDATE t1 SET b=7654321;
+SELECT * FROM t1;
+a	b
+""""""""""	7654321
+SET connect_use_tempfile=DEFAULT;
+DROP TABLE t1;
+# Update using a temporary file, the line grows to LRECL characters
+CREATE TABLE t1 (a CHAR(10) NOT NULL, b INT NOT NULL)
+ENGINE=CONNECT TABLE_TYPE=CSV QUOTED=1 LRECL=30 CHARSET=latin1;
+Warnings:
+Warning	1105	No file name. Table will use t1.csv
+INSERT INTO t1 VALUES (REPEAT('"',10),1);
+UPDATE t1 SET b=1234567;
+SELECT * FROM t1;
+a	b
+""""""""""	1234567
+DROP TABLE t1;
+# The last character is the closing quote
+CREATE TABLE t1 (a INT NOT NULL, b CHAR(10) NOT NULL)
+ENGINE=CONNECT TABLE_TYPE=CSV QUOTED=1 LRECL=14 CHARSET=latin1;
+Warnings:
+Warning	1105	No file name. Table will use t1.csv
+INSERT INTO t1 VALUES (1,'abcdefghij'),(2,'klmnopqrst');
+SELECT * FROM t1;
+a	b
+1	abcdefghij
+2	klmnopqrst
+DROP TABLE t1;
+# End of 11.4 tests

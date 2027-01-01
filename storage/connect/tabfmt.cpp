@@ -1050,6 +1050,10 @@ bool TDBCSV::PrepareWriting(PGLOBAL g)
   if ((nlen = CheckWrite(g)) < 0)
     return true;
 
+  // CheckWrite made sure that To_Line can hold nlen characters and the
+  // terminating zero. Note that nlen can be equal to Lrecl.
+  const size_t linesz = (size_t)nlen + 1;
+
   // Before writing the line we must make it
   sep[0] = Sep;
   sep[1] = '\0';
@@ -1059,15 +1063,15 @@ bool TDBCSV::PrepareWriting(PGLOBAL g)
 
   for (i = 0; i < Fields; i++) {
     if (i)
-      safe_strcat(To_Line, Lrecl, sep);
+      safe_strcat(To_Line, linesz, sep);
 
     if (Field[i]) {
       if (!strlen(Field[i])) {
         // Generally null fields are not quoted
         if (Quoted > 2) {
           // Except if explicitly required
-          safe_strcat(To_Line, Lrecl, qot);
-          safe_strcat(To_Line, Lrecl, qot);
+          safe_strcat(To_Line, linesz, qot);
+          safe_strcat(To_Line, linesz, qot);
         }
 
       } else if (Qot && (strchr(Field[i], Sep) || *Field[i] == Qot
@@ -1088,20 +1092,18 @@ bool TDBCSV::PrepareWriting(PGLOBAL g)
           To_Line[k++] = Qot;
           To_Line[k] = '\0';
         } else {
-          safe_strcat(To_Line, Lrecl, qot);
-          safe_strcat(To_Line, Lrecl, Field[i]);
-          safe_strcat(To_Line, Lrecl, qot);
+          safe_strcat(To_Line, linesz, qot);
+          safe_strcat(To_Line, linesz, Field[i]);
+          safe_strcat(To_Line, linesz, qot);
         }
       }
 
       else
-        safe_strcat(To_Line, Lrecl, Field[i]);
+        safe_strcat(To_Line, linesz, Field[i]);
     }
   } // endfor i
 
-#if defined(_DEBUG)
-  assert ((unsigned)nlen == strlen(To_Line));
-#endif
+  DBUG_ASSERT((size_t)nlen == strlen(To_Line));
 
   if (Mode == MODE_UPDATE && nlen < oldlen
                           && !((PDOSFAM)Txfp)->GetUseTemp()) {
