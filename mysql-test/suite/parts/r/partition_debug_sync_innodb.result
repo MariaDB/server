@@ -101,4 +101,21 @@ a
 33
 drop table t1;
 db.opt
+#
+#  MDEV-44086 Rows are lost when REBUILD, ADD, COALESCE or
+#    REORGANIZE PARTITION is interrupted
+#
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB PARTITION BY
+HASH(a) PARTITIONS 2;
+INSERT INTO t1 VALUES (1),(2),(3),(4);
+SET STATEMENT debug_dbug='+d,ddl_end_copy_fail' FOR
+ALTER TABLE t1 REBUILD PARTITION p0, p1;
+ERROR HY000: The table 't1' is full
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+4
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
 SET DEBUG_SYNC = 'RESET';

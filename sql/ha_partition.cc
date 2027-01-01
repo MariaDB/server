@@ -2149,10 +2149,17 @@ int ha_partition::change_partitions(HA_CREATE_INFO *create_info,
   for (i= 0; i < part_count; i++)
     m_added_file[i]->extra(HA_EXTRA_BEGIN_COPY);
   error= copy_partitions(copied, deleted);
-  for (i= 0; i < part_count; i++)
-    m_added_file[i]->extra(error
-                           ? HA_EXTRA_ABORT_COPY
-                           : HA_EXTRA_END_COPY);
+  /*
+    HA_EXTRA_END_COPY may write buffered rows and can fail.
+    After the first failure the new partitions will be discarded,
+    so only abort the remaining ones.
+  */
+  for (i= 0; !error && i < part_count; i++)
+    error= m_added_file[i]->extra(HA_EXTRA_END_COPY);
+  if (error)
+    for (; i < part_count; i++)
+      m_added_file[i]->extra(HA_EXTRA_ABORT_COPY);
+
   if (unlikely(error))
   {
     /*

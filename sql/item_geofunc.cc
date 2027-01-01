@@ -566,7 +566,8 @@ String *Item_func_convexhull::val_str(String *str_value)
        !(geom= Geometry::construct(&buffer, swkb->ptr(), swkb->length()))))
     DBUG_RETURN(0);
   
-  geom->get_mbr(&mbr, &c_end);
+  if ((null_value= geom->get_mbr(&mbr, &c_end)))
+    DBUG_RETURN(0);
   collector.set_extent(mbr.xmin, mbr.xmax, mbr.ymin, mbr.ymax);
   if ((null_value= geom->store_shapes(&trn)))
   {
@@ -675,7 +676,8 @@ String *Item_func_convexhull::val_str(String *str_value)
        !(geom= Geometry::construct(&buffer, swkb->ptr(), swkb->length()))))
     DBUG_RETURN(0);
   
-  geom->get_mbr(&mbr, &c_end);
+  if ((null_value= geom->get_mbr(&mbr, &c_end)))
+    DBUG_RETURN(0);
   collector.set_extent(mbr.xmin, mbr.xmax, mbr.ymin, mbr.ymax);
   if ((null_value= geom->store_shapes(&trn)))
   {
@@ -1022,7 +1024,7 @@ String *Item_func_spatial_collection::val_str(String *str)
 	n_points= uint4korr(data);
 	data+= 4;
 
-        if (n_points < 2 || len < 4 + n_points * POINT_DATA_SIZE)
+        if (n_points < 2 || len < 4 + (ulonglong) n_points * POINT_DATA_SIZE)
           goto err;
         
 	float8get(x1, data);

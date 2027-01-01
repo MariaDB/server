@@ -1770,6 +1770,15 @@ public:
   */
   virtual int cmp(Item *item)= 0;
   virtual int cmp_not_null(const Value *value)= 0;
+  /**
+     Same as cmp(), but two NULLs are equal, e.g. as in DECODE_ORACLE().
+     Must be called after store_value().
+     @param h         the data type handler of the comparison
+     @param arg       the item to compare to
+     @returns result (TRUE, FALSE or UNKNOWN) of
+     "stored value <> arg's value"
+  */
+  virtual int cmp_nulls_equal(THD *thd, const Type_handler *h, Item *arg)= 0;
   // for optimized IN with row
   virtual int compare(const cmp_item *item) const= 0;
   virtual cmp_item *make_same(THD *thd)= 0;
@@ -1792,6 +1801,22 @@ protected:
   {
     store_value(item);
     return m_null_value;
+  }
+public:
+  /*
+    m_null_value, not the predicant's null_value: store_value() also sets
+    it when the value cannot be converted to the comparison type (e.g. an
+    invalid string compared as INET6 or UUID).
+  */
+  int cmp_nulls_equal(THD *thd, const Type_handler *h, Item *arg) override
+  {
+    ValueBuffer<MAX_FIELD_WIDTH> val;
+    h->Item_save_in_value(thd, arg, &val);
+    if (m_null_value && val.is_null())
+      return FALSE; // Two nulls are equal
+    if (m_null_value || val.is_null())
+      return UNKNOWN;
+    return cmp_not_null(&val);
   }
 };
 
@@ -1946,6 +1971,7 @@ public:
   void store_value(Item *item) override;
   int cmp_not_null(const Value *val) override;
   int cmp(Item *arg) override;
+  int cmp_nulls_equal(THD *thd, const Type_handler *h, Item *arg) override;
   int compare(const cmp_item *ci) const override;
   cmp_item *make_same(THD *thd) override;
 };
@@ -2190,15 +2216,9 @@ class Predicant_to_list_comparator
     DBUG_ASSERT(in_item);
     Item *predicant= args->arguments()[m_predicant_index];
     Item *arg= args->arguments()[m_comparators[i].m_arg_index];
-    ValueBuffer<MAX_FIELD_WIDTH> val;
     if (m_comparators[i].m_handler_index == i)
       in_item->store_value(predicant);
-    m_comparators[i].m_handler->Item_save_in_value(thd, arg, &val);
-    if (predicant->null_value && val.is_null())
-      return FALSE; // Two nulls are equal
-    if (predicant->null_value || val.is_null())
-      return UNKNOWN;
-    return in_item->cmp_not_null(&val);
+    return in_item->cmp_nulls_equal(thd, m_comparators[i].m_handler, arg);
   }
   /**
     Predicant_to_value_comparator - a comparator for one pair (pred,valueN).
@@ -2755,6 +2775,12 @@ public:
   {
     DBUG_ASSERT(false);
     return TRUE;
+  }
+  /* DECODE_ORACLE() does not support ROW arguments */
+  int cmp_nulls_equal(THD *, const Type_handler *, Item *) override
+  {
+    DBUG_ASSERT(false);
+    return UNKNOWN;
   }
   int compare(const cmp_item *arg) const override;
   cmp_item *make_same(THD *thd) override;
