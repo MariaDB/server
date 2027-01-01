@@ -1194,7 +1194,16 @@ bool TABLE_LIST::fill_recursive(THD *thd)
 {
   bool rc= false;
   st_select_lex_unit *unit= get_unit();
-  rc= with->instantiate_tmp_tables();
+  /*
+    An iteration step for any with element of the mutually recursive group
+    copies its new rows into all recursive references to it, including
+    references whose tables have not been opened by their selects yet.
+    So create the tables for the recursive references of the whole group.
+  */
+  With_element *elem= with;
+  do
+    rc= elem->instantiate_tmp_tables();
+  while (!rc && (elem= elem->get_next_mutually_recursive()) != with);
   while (!rc && !with->all_are_stabilized())
   {
     if (with->level > thd->variables.max_recursive_iterations)
