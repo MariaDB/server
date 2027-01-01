@@ -2049,5 +2049,53 @@ SELECT a, MAX(b) FROM t1 WHERE b IS NULL GROUP BY a;
 DROP TABLE t1;
 
 --echo #
+--echo # MDEV-42863 Loose index scan loses the group for MAX(b) with
+--echo # (b > 4) IS FALSE and for MIN(b) with (b < 4) IS FALSE
+--echo #
+
+CREATE TABLE t1 (a INT, b INT, KEY (a, b));
+INSERT INTO t1 SELECT 1, seq FROM seq_1_to_100;
+INSERT INTO t1 SELECT 2, seq FROM seq_1_to_3;
+INSERT INTO t1 SELECT 3, seq FROM seq_50_to_60;
+INSERT INTO t1 VALUES (4, NULL), (4, 2), (4, 9);
+ANALYZE TABLE t1;
+
+--echo # A range condition on b nested in another function is not a range
+--echo # condition on b: the loose index scan must not be used
+EXPLAIN SELECT a, MAX(b) FROM t1 WHERE (b > 4) IS FALSE GROUP BY a;
+SELECT a, MAX(b) FROM t1 WHERE (b > 4) IS FALSE GROUP BY a;
+SELECT a, MAX(b) FROM t1 IGNORE INDEX (a) WHERE (b > 4) IS FALSE GROUP BY a;
+EXPLAIN SELECT a, MIN(b) FROM t1 WHERE (b < 4) IS FALSE GROUP BY a;
+SELECT a, MIN(b) FROM t1 WHERE (b < 4) IS FALSE GROUP BY a;
+SELECT a, MIN(b) FROM t1 IGNORE INDEX (a) WHERE (b < 4) IS FALSE GROUP BY a;
+
+SELECT a, MAX(b) FROM t1 WHERE (b > 4) IS NOT TRUE GROUP BY a;
+SELECT a, MAX(b) FROM t1 WHERE (b > 4) IS UNKNOWN GROUP BY a;
+SELECT a, MAX(b) FROM t1 WHERE (b > 4) = 0 GROUP BY a;
+SELECT a, MAX(b) FROM t1 WHERE IF(b > 4, 0, 1) GROUP BY a;
+SELECT a, MAX(b) FROM t1 WHERE COALESCE(b > 4, 1) = 0 GROUP BY a;
+SELECT a, MAX(b) FROM t1 WHERE NOT (b <=> 100) GROUP BY a;
+SELECT a, MIN(b) FROM t1 WHERE (b BETWEEN 1 AND 3) IS FALSE GROUP BY a;
+SELECT a, MIN(b) FROM t1 WHERE (b IS NULL) = 0 GROUP BY a;
+SELECT a, MIN(b), MAX(b) FROM t1 WHERE (b > 4) IS FALSE AND a < 4 GROUP BY a;
+
+PREPARE stmt FROM
+  'SELECT a, MAX(b) FROM t1 WHERE (b > ?) IS FALSE GROUP BY a';
+EXECUTE stmt USING 4;
+EXECUTE stmt USING 55;
+DEALLOCATE PREPARE stmt;
+
+--echo # Range conditions on b that are not nested still use the scan
+EXPLAIN SELECT a, MAX(b) FROM t1 WHERE b <= 4 GROUP BY a;
+SELECT a, MAX(b) FROM t1 WHERE b <= 4 GROUP BY a;
+EXPLAIN SELECT a, MAX(b) FROM t1 WHERE NOT (b > 4) GROUP BY a;
+SELECT a, MAX(b) FROM t1 WHERE NOT (b > 4) GROUP BY a;
+--echo # A function over other columns only does not prevent the scan
+EXPLAIN SELECT a, MAX(b) FROM t1 WHERE (a > 2) IS FALSE GROUP BY a;
+SELECT a, MAX(b) FROM t1 WHERE (a > 2) IS FALSE GROUP BY a;
+
+DROP TABLE t1;
+
+--echo #
 --echo # End of 10.11 tests
 --echo #
