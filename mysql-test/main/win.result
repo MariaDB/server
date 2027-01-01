@@ -4794,5 +4794,54 @@ c1	c2
 2	2
 DROP TABLE t1;
 #
+# MDEV-42467: A window function in the PARTITION BY list of
+#             another window function
+#
+CREATE TABLE t1 (g INT, v INT, s VARCHAR(8));
+INSERT INTO t1 VALUES (1,1,'a'),(1,2,'b'),(2,3,'c'),(2,4,'d');
+SELECT COUNT(v) OVER (PARTITION BY @g, COUNT(v) OVER (PARTITION BY @g))
+FROM t1 GROUP BY g;
+ERROR HY000: Window function is allowed only in SELECT list and ORDER BY clause
+SELECT COUNT(v) OVER (PARTITION BY g, MAX(s) OVER (PARTITION BY g))
+FROM t1 GROUP BY g;
+ERROR HY000: Window function is allowed only in SELECT list and ORDER BY clause
+SELECT COUNT(v) OVER (PARTITION BY g+0, SUM(v) OVER (PARTITION BY g))
+FROM t1 GROUP BY g;
+ERROR HY000: Window function is allowed only in SELECT list and ORDER BY clause
+SELECT COUNT(v) OVER (PARTITION BY g, LEAD(v) OVER (PARTITION BY g))
+FROM t1 GROUP BY g;
+ERROR HY000: Window function is allowed only in SELECT list and ORDER BY clause
+SELECT COUNT(v) OVER (PARTITION BY g, SUM(@x:=1) OVER (PARTITION BY g))
+FROM t1 GROUP BY g;
+ERROR HY000: Window function is allowed only in SELECT list and ORDER BY clause
+# The same without GROUP BY, with ORDER BY and with a named window
+SELECT COUNT(v) OVER (PARTITION BY g, COUNT(v) OVER (PARTITION BY g))
+FROM t1;
+ERROR HY000: Window function is allowed only in SELECT list and ORDER BY clause
+SELECT COUNT(v) OVER (PARTITION BY g, COUNT(v) OVER (PARTITION BY g))
+FROM t1 ORDER BY v;
+ERROR HY000: Window function is allowed only in SELECT list and ORDER BY clause
+SELECT COUNT(*) OVER w FROM t1 GROUP BY g
+WINDOW w AS (PARTITION BY g, COUNT(*) OVER (PARTITION BY g));
+ERROR HY000: Window function is allowed only in SELECT list and ORDER BY clause
+# A window function in the ORDER BY list of a window
+# that has a PARTITION BY list
+SELECT COUNT(*) OVER (PARTITION BY g ORDER BY COUNT(*) OVER (PARTITION BY g))
+FROM t1 GROUP BY g;
+ERROR HY000: Window function is allowed only in SELECT list and ORDER BY clause
+# MEDIAN and PERCENTILE_CONT keep their argument in the ORDER BY list
+SELECT MEDIAN(v) OVER (PARTITION BY g, COUNT(v) OVER (PARTITION BY g))
+FROM t1 ORDER BY g;
+ERROR HY000: Window function is allowed only in SELECT list and ORDER BY clause
+SELECT PERCENTILE_CONT(0.5) WITHIN GROUP
+(ORDER BY COUNT(v) OVER (PARTITION BY g)) OVER (PARTITION BY g)
+FROM t1 ORDER BY g;
+ERROR HY000: Window function is allowed only in SELECT list and ORDER BY clause
+PREPARE stmt FROM
+"SELECT COUNT(v) OVER (PARTITION BY g, COUNT(v) OVER (PARTITION BY g))
+ FROM t1 GROUP BY g";
+ERROR HY000: Window function is allowed only in SELECT list and ORDER BY clause
+DROP TABLE t1;
+#
 # End of 10.11 tests
 #

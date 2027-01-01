@@ -11071,7 +11071,10 @@ inverse_distribution_function:
 
 percentile_function:
           inverse_distribution_function_def  WITHIN GROUP_SYM '('
-           { Select->prepare_add_window_spec(thd); }
+           {
+             if (unlikely(Select->prepare_add_window_spec(thd)))
+               MYSQL_YYABORT;
+           }
            order_by_single_element_list ')'
            {
              $$= $1;
@@ -11082,7 +11085,8 @@ percentile_function:
                                                    thd->charset());
             if (unlikely(args == NULL) || unlikely(thd->is_error()))
               MYSQL_YYABORT;
-            Select->prepare_add_window_spec(thd);
+            if (unlikely(Select->prepare_add_window_spec(thd)))
+              MYSQL_YYABORT;
             if (unlikely(add_order_to_list(thd, $3,FALSE)))
               MYSQL_YYABORT;
 
@@ -12156,7 +12160,10 @@ window_def:
 
 window_spec:
           '(' 
-          { Select->prepare_add_window_spec(thd); }
+          {
+            if (unlikely(Select->prepare_add_window_spec(thd)))
+              MYSQL_YYABORT;
+          }
           opt_window_ref opt_window_partition_clause
           opt_window_order_clause opt_window_frame_clause
           ')'

@@ -9096,17 +9096,35 @@ TABLE_LIST *st_select_lex::convert_right_join()
 }
 
 
-void st_select_lex::prepare_add_window_spec(THD *thd)
+bool st_select_lex::prepare_add_window_spec(THD *thd)
 {
   LEX *lex= thd->lex;
-  save_group_list= group_list;
-  save_order_list= order_list;
+  Win_spec_saved_lists *saved= new (thd->mem_root) Win_spec_saved_lists;
+  if (!saved || win_spec_saved_lists.push_front(saved, thd->mem_root))
+    return true;
+  saved->group_list= group_list;
+  saved->order_list= order_list;
   lex->win_ref= NULL;
   lex->win_frame= NULL;
   lex->frame_top_bound= NULL;
   lex->frame_bottom_bound= NULL;
   group_list.empty();
   order_list.empty();
+  return false;
+}
+
+
+/*
+  Give group_list and order_list back the contents they had before the
+  matching call of prepare_add_window_spec().
+*/
+
+void st_select_lex::restore_lists_after_window_spec()
+{
+  Win_spec_saved_lists *saved= win_spec_saved_lists.pop();
+  DBUG_ASSERT(saved);
+  group_list= saved->group_list;
+  order_list= saved->order_list;
 }
 
 bool st_select_lex::add_window_def(THD *thd,
@@ -9127,8 +9145,7 @@ bool st_select_lex::add_window_def(THD *thd,
                                                       win_part_list_ptr,
                                                       win_order_list_ptr,
                                                       win_frame);
-  group_list= save_group_list;
-  order_list= save_order_list;
+  restore_lists_after_window_spec();
   if (parsing_place != SELECT_LIST)
   {
     fields_in_window_functions+= win_part_list_ptr->elements +
@@ -9154,8 +9171,7 @@ bool st_select_lex::add_window_spec(THD *thd,
                                                          win_part_list_ptr,
                                                          win_order_list_ptr,
                                                          win_frame);
-  group_list= save_group_list;
-  order_list= save_order_list;
+  restore_lists_after_window_spec();
   if (parsing_place != SELECT_LIST)
   {
     fields_in_window_functions+= win_part_list_ptr->elements +
