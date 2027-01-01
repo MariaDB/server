@@ -39,6 +39,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/numeric_utils.hpp"
 #include <cerrno>
+#include <cmath>
 #include <cstdlib>
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
@@ -1319,6 +1320,86 @@ static void weekday_ts_func(duckdb::DataChunk &args,
 }
 
 /* ================================================================
+   LOG() / LN() / LOG2() / LOG10() / SQRT() / ACOS() / ASIN()
+   DuckDB log(x) is the base-10 logarithm, MariaDB LOG(x) is the
+   natural one.  For an argument outside the domain DuckDB raises an
+   error, MariaDB returns NULL.  The overloads below replace the
+   DuckDB builtins with the MariaDB semantics (see Item_func_log and
+   friends in sql/item_func.cc).
+   ================================================================ */
+
+struct MariadbLn
+{
+  static bool in_domain(double x) { return x > 0.0; }
+  static double apply(double x) { return std::log(x); }
+};
+
+struct MariadbLog2
+{
+  static bool in_domain(double x) { return x > 0.0; }
+  /* Not std::log2(): Item_func_log2 computes log(x) / M_LN2 */
+  static double apply(double x) { return std::log(x) / M_LN2; }
+};
+
+struct MariadbLog10
+{
+  static bool in_domain(double x) { return x > 0.0; }
+  static double apply(double x) { return std::log10(x); }
+};
+
+struct MariadbSqrt
+{
+  static bool in_domain(double x) { return x >= 0.0; }
+  static double apply(double x) { return std::sqrt(x); }
+};
+
+struct MariadbAcos
+{
+  static bool in_domain(double x) { return x >= -1.0 && x <= 1.0; }
+  static double apply(double x) { return std::acos(x); }
+};
+
+struct MariadbAsin
+{
+  static bool in_domain(double x) { return x >= -1.0 && x <= 1.0; }
+  static double apply(double x) { return std::asin(x); }
+};
+
+/* The comparisons are written so that NaN is outside every domain. */
+template <class OP>
+static void math_null_outside_domain_func(duckdb::DataChunk &args,
+                                          duckdb::ExpressionState &,
+                                          duckdb::Vector &result)
+{
+  duckdb::UnaryExecutor::ExecuteWithNulls<double, double>(
+      args.data[0], result, args.size(),
+      [](double x, duckdb::ValidityMask &mask, duckdb::idx_t idx) {
+        if (!OP::in_domain(x))
+        {
+          mask.SetInvalid(idx);
+          return 0.0;
+        }
+        return OP::apply(x);
+      });
+}
+
+/* LOG(B, X): NULL unless B > 0, B <> 1 and X > 0 */
+static void log_base_func(duckdb::DataChunk &args, duckdb::ExpressionState &,
+                          duckdb::Vector &result)
+{
+  duckdb::BinaryExecutor::ExecuteWithNulls<double, double, double>(
+      args.data[0], args.data[1], result, args.size(),
+      [](double base, double x, duckdb::ValidityMask &mask, duckdb::idx_t idx) {
+        if (!(base > 0.0) || base == 1.0 || !(x > 0.0))
+        {
+          mask.SetInvalid(idx);
+          return 0.0;
+        }
+        return std::log(x) / std::log(base);
+      });
+}
+
+/* ================================================================
    Registration
    ================================================================ */
 
@@ -1832,6 +1913,45 @@ static void register_dow_functions(duckdb::Catalog &catalog,
   }
 }
 
+template <class OP>
+static void register_unary_math_function(duckdb::Catalog &catalog,
+                                         duckdb::CatalogTransaction transaction,
+                                         const char *name)
+{
+  duckdb::ScalarFunctionSet set(name);
+  set.AddFunction(duckdb::ScalarFunction(
+      {duckdb::LogicalType::DOUBLE}, duckdb::LogicalType::DOUBLE,
+      math_null_outside_domain_func<OP>));
+  duckdb::CreateScalarFunctionInfo info(std::move(set));
+  info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+  catalog.CreateFunction(transaction, info);
+}
+
+static void register_math_functions(duckdb::Catalog &catalog,
+                                    duckdb::CatalogTransaction transaction)
+{
+  /* log(DOUBLE) is ln(), log(DOUBLE, DOUBLE) takes the base first */
+  {
+    duckdb::ScalarFunctionSet set("log");
+    set.AddFunction(duckdb::ScalarFunction(
+        {duckdb::LogicalType::DOUBLE}, duckdb::LogicalType::DOUBLE,
+        math_null_outside_domain_func<MariadbLn>));
+    set.AddFunction(duckdb::ScalarFunction(
+        {duckdb::LogicalType::DOUBLE, duckdb::LogicalType::DOUBLE},
+        duckdb::LogicalType::DOUBLE, log_base_func));
+    duckdb::CreateScalarFunctionInfo info(std::move(set));
+    info.on_conflict= duckdb::OnCreateConflict::ALTER_ON_CONFLICT;
+    catalog.CreateFunction(transaction, info);
+  }
+
+  register_unary_math_function<MariadbLn>(catalog, transaction, "ln");
+  register_unary_math_function<MariadbLog2>(catalog, transaction, "log2");
+  register_unary_math_function<MariadbLog10>(catalog, transaction, "log10");
+  register_unary_math_function<MariadbSqrt>(catalog, transaction, "sqrt");
+  register_unary_math_function<MariadbAcos>(catalog, transaction, "acos");
+  register_unary_math_function<MariadbAsin>(catalog, transaction, "asin");
+}
+
 void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
 {
   auto &catalog= duckdb::Catalog::GetSystemCatalog(db);
@@ -1848,13 +1968,14 @@ void register_mariadb_compat_functions(duckdb::DatabaseInstance &db)
   register_trim_functions(catalog, transaction);
   register_week_functions(catalog, transaction);
   register_dow_functions(catalog, transaction);
+  register_math_functions(catalog, transaction);
 
   sql_print_information(
       "DuckDB: registered MariaDB-compatible function overloads "
       "(octet_length, length, ascii, ord, hex, oct, bin, locate, mid, "
       "rtrim, ltrim, regexp_instr, regexp_replace, regexp_substr, "
       "json_unquote, json_contains, week, yearweek, to_days, dayofweek, "
-      "weekday)");
+      "weekday, log, ln, log2, log10, sqrt, acos, asin)");
 }
 
 } /* namespace myduck */

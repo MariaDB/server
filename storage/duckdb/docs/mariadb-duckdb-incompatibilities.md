@@ -51,6 +51,9 @@ MariaDB function semantics differ from DuckDB in several areas. These are handle
 | `to_days(DATE/VARCHAR)` | DuckDB `to_days(BIGINT)` builds an INTERVAL; no date/string overload | Added DATE/VARCHAR→BIGINT overloads returning MariaDB day number (epoch_days + 719528) |
 | `dayofweek(DATE/TIMESTAMP)` | DuckDB is 0=Sunday..6=Saturday | Overloads returning MariaDB 1=Sunday..7=Saturday |
 | `weekday(DATE/TIMESTAMP)` | Not in DuckDB with MariaDB semantics | Overloads returning MariaDB 0=Monday..6=Sunday |
+| `log(DOUBLE)` | DuckDB one-argument `log()` is base 10; MariaDB `LOG(x)` is the natural logarithm | Overridden to `ln(x)` |
+| `log(DOUBLE, DOUBLE)` | DuckDB raises an error for a base or value out of range | Overridden: `ln(x) / ln(b)`, NULL unless `b > 0`, `b <> 1` and `x > 0` |
+| `ln()`, `log2()`, `log10()`, `sqrt()`, `acos()`, `asin()` | DuckDB raises an error for an argument outside the domain; MariaDB returns NULL | Overridden to return NULL outside the domain |
 
 ### Compatible aliases (already work in DuckDB)
 
