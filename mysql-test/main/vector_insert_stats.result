@@ -1,0 +1,54 @@
+#
+# MDEV-42375 MHNSW: search misses rows when the graph is larger than mhnsw_max_cache_size
+#
+# A transaction must search the graph as widely as other searches do, or
+# rows that are written one per transaction get worse links.
+#
+create table t1 (
+id int unsigned auto_increment primary key,
+v vector(128) not null,
+vector index (v) m=6 distance=cosine
+) engine=innodb;
+create table t2 (id int unsigned auto_increment primary key, v vector(128) not null) engine=innodb;
+set rand_seed1=1234567890, rand_seed2=3;
+insert t1 (v) select vec_fromtext(json_arrayagg((d.seq % 128 = r.seq % 128) + rand()/2 order by d.seq))
+from seq_1_to_128 d, seq_1_to_2000 r group by r.seq;
+insert t2 (v) select vec_fromtext(json_arrayagg((d.seq % 128 = r.seq % 128) + rand()/2 order by d.seq))
+from seq_1_to_128 d, seq_1_to_50 r group by r.seq;
+create procedure insert_and_rollback(out nodes_read int)
+begin
+declare i int default 50;
+set rand_seed1=5, rand_seed2=6;
+select variable_value into nodes_read from information_schema.session_status
+where variable_name='handler_read_rnd';
+while i > 0 do
+start transaction;
+insert t1 (v) select v from t2 where id = i;
+rollback;
+set i= i - 1;
+end while;
+select variable_value - nodes_read into nodes_read from information_schema.session_status
+where variable_name='handler_read_rnd';
+end//
+create procedure search()
+begin
+declare i int default 100;
+declare found int;
+while i > 0 do
+select count(*) into found from (
+select id from t1
+order by vec_distance_cosine(v, (select v from t1 where id = i)) limit 20) x;
+set i= i - 1;
+end while;
+end//
+flush tables t1;
+call insert_and_rollback(@before);
+call search();
+call insert_and_rollback(@after);
+select if(@after > @before * 1.06, 'more nodes', concat(@after, ' after ', @before)) as inserts_read;
+inserts_read
+more nodes
+drop procedure insert_and_rollback;
+drop procedure search;
+drop table t1, t2;
+# End of 11.8 tests

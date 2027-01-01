@@ -1,0 +1,41 @@
+#
+# MDEV-42375 MHNSW: search misses rows when the graph is larger than mhnsw_max_cache_size
+#
+# A graph larger than mhnsw_max_cache_size resets its cache after almost
+# every search. The searches must not miss more rows because of that.
+#
+create table t1 (
+id int unsigned auto_increment primary key,
+v vector(64) not null,
+vector index (v) m=6 distance=cosine
+) engine=innodb;
+set rand_seed1=1234567890, rand_seed2=3;
+insert t1 (v) select vec_fromtext(json_arrayagg((d.seq % 64 = r.seq % 64) + rand()/2 order by d.seq))
+from seq_1_to_64 d, seq_1_to_3000 r group by r.seq;
+create procedure search_all(out missed int)
+begin
+declare i int default 3000;
+declare found int;
+set missed= 0;
+while i > 0 do
+select count(*) into found from (
+select id from t1
+order by vec_distance_cosine(v, (select v from t1 where id = i)) limit 20) x
+where id = i;
+set missed= missed + (found = 0), i= i - 1;
+end while;
+end//
+set @cache_size= @@global.mhnsw_max_cache_size;
+set global mhnsw_max_cache_size= 1024*1024*1024;
+flush tables t1;
+call search_all(@large);
+set global mhnsw_max_cache_size= 1024*1024;
+flush tables t1;
+call search_all(@small);
+select if(@small < @large * 1.4, 'as many', concat(@small, ' instead of ', @large)) as rows_missed;
+rows_missed
+as many
+set global mhnsw_max_cache_size= @cache_size;
+drop procedure search_all;
+drop table t1;
+# End of 11.8 tests
