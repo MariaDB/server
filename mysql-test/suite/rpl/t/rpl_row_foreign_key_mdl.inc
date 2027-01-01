@@ -37,3 +37,8 @@ SET DEBUG_SYNC= 'RESET';
 set debug_sync='now SIGNAL continue_rows_ev';
 SET @@GLOBAL.debug_dbug = @saved_dbug;
 SET @@GLOBAL.slave_exec_mode = @saved_exec_mode;
+# Wait until the slave has applied the row event. Otherwise the next STOP
+# SLAVE can stop the SQL thread before the commit of the transaction, which is
+# then applied again after the restart and takes the signals of the next round
+--connection master
+--sync_slave_with_master

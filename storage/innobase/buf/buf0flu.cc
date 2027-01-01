@@ -995,14 +995,26 @@ uint32_t fil_space_t::flush_freed(bool writable) noexcept
   }
   else
   {
+    /*
+      Write synchronously, so that the zero writes have completed before
+      freed_range_mutex is released. Once the mutex is released,
+      buf_page_create() may reuse a freed page, and the write of the
+      reused page could race with a pending zero write and be
+      overwritten by it.
+    */
     for (const auto &range : freed)
     {
       written+= range.last - range.first + 1;
       for (os_offset_t i= range.first; i <= range.last; i++)
       {
         reacquire();
-        io(IORequest(IORequest::WRITE_ASYNC), i * physical, physical,
-           const_cast<byte*>(field_ref_zero));
+        const fil_io_t r= io(IORequest(IORequest::WRITE_SYNC), i * physical,
+                             physical, const_cast<byte*>(field_ref_zero));
+        if (r.err != DB_SUCCESS)
+          sql_print_error("InnoDB: Failed to scrub page " UINT32PF
+                          " of %s: %s", uint32_t(i),
+                          r.node ? r.node->name : chain.start->name,
+                          ut_strerr(r.err));
       }
     }
   }
