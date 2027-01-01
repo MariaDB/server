@@ -68,4 +68,17 @@ ALTER TABLE t1 DISCARD TABLESPACE;
 ALTER TABLE t1 IMPORT TABLESPACE;
 ERROR HY000: IO Read error: (0, Invalid argument) while reading .cfg table name length.
 DROP TABLE t1;
+#
+# MDEV-43832 ALTER TABLE ... IMPORT TABLESPACE aborts the
+#    server on unchecked .cfg/.ibd header values
+#
+call mtr.add_suppression("Index for table .t1. is corrupt");
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1);
+FLUSH TABLES t1 FOR EXPORT;
+UNLOCK TABLES;
+ALTER TABLE t1 DISCARD TABLESPACE;
+ALTER TABLE t1 IMPORT TABLESPACE;
+ERROR HY000: Schema mismatch (Invalid number of columns in the .cfg file: 0)
+DROP TABLE t1;
 # End of 10.11 tests
