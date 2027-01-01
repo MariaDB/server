@@ -117,7 +117,7 @@ t1	CREATE TABLE `t1` (
   `åäö表\a'``"` int(11) DEFAULT NULL
 ) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
 INSERT INTO t1 VALUES(1);
-# Columns(`åäö表\\a\'`"` INT)
+# Columns(`åäö表\\a'``"` INT)
 DROP TABLE t1;
 RESET MASTER;
 #

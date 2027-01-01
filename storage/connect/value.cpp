@@ -2,6 +2,7 @@
 /*  Name: VALUE.CPP  Version 2.9                                       */
 /*                                                                     */
 /*  (C) Copyright to the author Olivier BERTRAND          2001-2019    */
+/*  (C) Copyright MariaDB plc                             2026         */
 /*                                                                     */
 /*  This file contains the VALUE and derived classes family functions. */
 /*  These classes contain values of different types. They are used so  */
@@ -447,7 +448,8 @@ PVAL AllocateValue(PGLOBAL g, PVAL valp, int newtype, int uns)
 
   switch (newtype) {
     case TYPE_STRING:
-      p = (PSZ)PlugSubAlloc(g, NULL, 1 + valp->GetValLen());
+      // GetCharString can write 32 bytes to a numeric value buffer
+      p = (PSZ)PlugSubAlloc(g, NULL, AddSize(MY_MAX(valp->GetValLen(), 31), 1));
 
       if ((sp = valp->GetCharString(p)) != p && sp)
         strcpy(p, sp);
@@ -1250,11 +1252,8 @@ TYPVAL<PSZ>::TYPVAL(PGLOBAL g, PSZ s, int n, int c)
 
   if (!s) {
     if (g) {
-      if ((Strp = (char *)PlgDBSubAlloc(g, NULL, Len + 1)))
-        memset(Strp, 0, Len + 1);
-      else
-        Len = 0;
-
+      Strp = (char *)PlugSubAlloc(g, NULL, AddSize(Len, 1));  // this throws on OOM
+      memset(Strp, 0, AddSize(Len, 1));
     } else
       assert(false);
 
@@ -1877,8 +1876,8 @@ BINVAL::BINVAL(PGLOBAL g, void *p, int cl, int n) : VALUE(TYPE_BIN)
   assert(g);
 	Len = n;
 	Clen = cl;
-	Binp = PlugSubAlloc(g, NULL, Clen + 1);
-  memset(Binp, 0, Clen + 1);
+	Binp = PlugSubAlloc(g, NULL, AddSize(Clen, 1));
+  memset(Binp, 0, AddSize(Clen, 1));
 
   if (p)
     memcpy(Binp, p, MY_MIN(Len,Clen));
@@ -2293,9 +2292,9 @@ int BINVAL::ShowValue(char *buf, int len)
 char *BINVAL::GetCharString(char *)
 {
   if (!Chrp)
-    Chrp = (char*)PlugSubAlloc(Global, NULL, Clen * 2 + 1);
+    Chrp = (char*)PlugSubAlloc(Global, NULL, AddSize(MulSize(Clen, 2), 1));
 
-  snprintf(Chrp, Clen * 2 + 1, GetXfmt(), Len, Binp);
+  snprintf(Chrp, AddSize(MulSize(Clen, 2), 1), GetXfmt(), Len, Binp);
   return Chrp;
 } // end of GetCharString
 
@@ -2384,7 +2383,7 @@ DTVAL::DTVAL(int n) : TYPVAL<int>(n, TYPE_DATE)
 bool DTVAL::SetFormat(PGLOBAL g, PCSZ fmt, int len, int year)
 {
   Pdtp = MakeDateFormat(g, fmt, true, true, (year > 9999) ? 1 : 0);
-  Sdate = (char*)PlugSubAlloc(g, NULL, len + 1);
+  Sdate = (char*)PlugSubAlloc(g, NULL, AddSize(len, 1));
   DefYear = (int)((year > 9999) ? (year - 10000) : year);
   Len = len;
   return false;
@@ -2405,7 +2404,7 @@ bool DTVAL::SetFormat(PGLOBAL g, PVAL valp)
 
   Len = vp->Len;
   Pdtp = vp->Pdtp;
-  Sdate = (char*)PlugSubAlloc(g, NULL, Len + 1);
+  Sdate = (char*)PlugSubAlloc(g, NULL, AddSize(Len, 1));
   DefYear = vp->DefYear;
   return false;
 } // end of SetFormat

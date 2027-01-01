@@ -78,3 +78,34 @@ DROP TABLE t1;
 --echo # Clean up
 --echo #
 DROP TABLE dir1;
+
+--echo #
+--echo # MDEV-43517 CONNECT split VEC table uses the Filename option as an snprintf format string: crash and stack/heap/library pointer leak
+--echo #
+create table t1 (a int not null, b char(10) not null) engine=connect table_type=vec file_name='t%d%5s.v%c' option_list='split=1' max_rows=10;
+insert into t1 values (1,'foo'),(2,'bar'),(3,'baz'),(4,'qux');
+select * from t1;
+update t1 set b='bar2' where a=2;
+delete from t1 where a=1;
+set connect_use_tempfile='FORCE';
+update t1 set b='baz2' where a=3;
+delete from t1 where a=4;
+set connect_use_tempfile=default;
+select * from t1;
+--list_files $MYSQLD_DATADIR/test t%*
+drop table t1;
+--remove_files_wildcard $MYSQLD_DATADIR/test t%*
+--echo # no files
+create table t1 (a int not null) engine=connect table_type=vec file_name='t%p%s%s%s%s%s%s.vec' option_list='split=1' max_rows=10;
+--replace_regex /Open\(rb\) error 2 on .*\/test\//Open(rb) error 2 on DATADIR\/test\//
+select * from t1;
+drop table t1;
+--echo # more than 9 columns
+create table t1 (a int not null, b int not null, c int not null, d int not null, e int not null, f int not null, g int not null, h int not null, i int not null, j int not null) engine=connect table_type=vec file_name='t%d' option_list='split=1' max_rows=10;
+insert into t1 values (1,2,3,4,5,6,7,8,9,10);
+select * from t1;
+--list_files $MYSQLD_DATADIR/test t%*
+drop table t1;
+--remove_files_wildcard $MYSQLD_DATADIR/test t%*
+
+--echo # End of 10.11 tests

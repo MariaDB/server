@@ -1,0 +1,84 @@
+#
+# MDEV-42432 CONNECT: heap buffer overflow in BLKFAM::ReadBuffer
+#
+create table t1 (a char(10)) engine=connect table_type=dos file_name='blk.txt' block_size=2;
+insert into t1 values ('aaaaaaaaaa'),('bbbbbbbbbb'),('cccccccccc'),('dddddddddd');
+flush tables;
+select * from t1;
+a
+aaaaaaaaaa
+bbbbbbbbbb
+cccccccccc
+dddddddddd
+flush tables;
+select * from t1;
+ERROR HY000: Got error 122 'No match in block 1 size' from CONNECT
+flush tables;
+select * from t1;
+ERROR HY000: Got error 122 'New line is too long' from CONNECT
+drop table t1;
+create table t1 (a char(10)) engine=connect table_type=dos file_name='map.txt' block_size=2 mapped=yes;
+insert into t1 values ('aaaaaaaaaa'),('bbbbbbbbbb'),('cccccccccc'),('dddddddddd');
+flush tables;
+select * from t1;
+a
+aaaaaaaaaa
+bbbbbbbbbb
+cccccccccc
+dddddddddd
+flush tables;
+select * from t1;
+ERROR HY000: Got error 122 'New line is too long' from CONNECT
+flush tables;
+select * from t1;
+ERROR HY000: Got error 122 'No match in block 1 size' from CONNECT
+drop table t1;
+create table t1 (a char(10)) engine=connect table_type=dos file_name='crlf.txt' block_size=2;
+select * from t1;
+a
+aaaaaaaaaa
+bbbbbbbbbb
+cccccccccc
+dddddddddd
+drop table t1;
+create table t1 (a char(10)) engine=connect table_type=dos file_name='crlf.txt' block_size=2 mapped=yes;
+select * from t1;
+a
+aaaaaaaaaa
+bbbbbbbbbb
+cccccccccc
+dddddddddd
+drop table t1;
+select 'aaaa\n\ncccc' into dumpfile '$datadir/test/nl.txt';
+create table t1 (a char(10)) engine=connect table_type=dos file_name='nl.txt' block_size=2;
+optimize table t1;
+Table	Op	Msg_type	Msg_text
+test.t1	optimize	status	OK
+select * from t1;
+a
+aaaa
+NULL
+cccc
+drop table t1;
+create table t1 (a char(10)) engine=connect table_type=dos file_name='nl.txt' block_size=2 mapped=yes;
+select * from t1;
+a
+aaaa
+NULL
+cccc
+drop table t1;
+create table t1 (a char(10)) engine=connect table_type=dos file_name='nl.txt' block_size=2 ending=2;
+select * from t1;
+a
+aaaa
+NULL
+cccc
+drop table t1;
+#
+# CONNECT: MAPFAM and UNZFAM overflow the line buffer
+#
+create table t1 (a char(10)) engine=connect table_type=dos file_name='long.txt' mapped=yes;
+select * from t1;
+ERROR HY000: Got error 122 'New line is too long' from CONNECT
+drop table t1;
+# End of 10.11 tests

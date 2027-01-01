@@ -144,7 +144,7 @@ static bool sphRecv ( int iFd, char * pBuffer, int iSize, bool bReportErrors = f
 		if ( iResult > 0 )
 		{
 			iSize -= iResult;
-			pBuffer += iSize;
+			pBuffer += iResult;
 		} else if ( iResult==0 )
 		{
 			if ( bReportErrors )
@@ -497,16 +497,25 @@ struct CSphResponse
 {
 	char * m_pBuffer;
 	char * m_pBody;
+	DWORD m_uSize;
 
 	CSphResponse ()
 		: m_pBuffer ( NULL )
 		, m_pBody ( NULL )
+		, m_uSize ( 0 )
 	{}
 
 	explicit CSphResponse ( DWORD uSize )
 		: m_pBody ( NULL )
+		, m_uSize ( uSize )
 	{
 		m_pBuffer = new char[uSize];
+	}
+
+	/// bytes from m_pBody to the end of the received data
+	DWORD BodyLeft () const
+	{
+		return DWORD ( m_pBuffer + m_uSize - m_pBody );
 	}
 
 	~CSphResponse ()
@@ -531,7 +540,8 @@ CSphResponse::Read ( int iSocket, int iClientVersion )
 	if ( iVersion<iClientVersion )
 		return NULL;
 
-	if ( uLength<=SPHINXSE_MAX_ALLOC )
+	// every reply starts with a length or a count
+	if ( uLength>=sizeof(DWORD) && uLength<=SPHINXSE_MAX_ALLOC )
 	{
 		CSphResponse * pResponse = new CSphResponse ( uLength );
 		if ( !sphRecv ( iSocket, pResponse->m_pBuffer, uLength ) )
@@ -544,9 +554,16 @@ CSphResponse::Read ( int iSocket, int iClientVersion )
 		if ( iStatus!=SEARCHD_OK )
 		{
 			DWORD uSize = ntohl ( *(DWORD *)pResponse->m_pBuffer );
+			if ( uSize>uLength-sizeof(DWORD) )
+			{
+				my_error ( ER_QUERY_ON_FOREIGN_DATA_SOURCE, MYF(0), "bad searchd response" );
+				SafeDelete ( pResponse );
+				return NULL;
+			}
+
 			if ( iStatus==SEARCHD_WARNING )
 			{
-				pResponse->m_pBody += uSize; // fixme: report the warning somehow
+				pResponse->m_pBody += sizeof(DWORD) + uSize; // fixme: report the warning somehow
 			} else
 			{
 				char * sMessage = sphDup ( pResponse->m_pBuffer + sizeof(DWORD), uSize );
@@ -558,6 +575,7 @@ CSphResponse::Read ( int iSocket, int iClientVersion )
 		}
 		return pResponse;
 	}
+	my_error ( ER_QUERY_ON_FOREIGN_DATA_SOURCE, MYF(0), "bad searchd response length" );
 	return NULL;
 }
 
@@ -797,7 +815,16 @@ char * sphinx_snippets ( UDF_INIT * pUDF, UDF_ARGS * pArgs, char * sResult, unsi
 		if ( !pResponse ) break;
 
 		close ( iSocket );
+		iSocket = -1;
+		SafeDelete ( pOpts->m_pResponse );
 		pOpts->m_pResponse = pResponse;
+		if ( pResponse->BodyLeft()<sizeof(DWORD)
+			|| ntohl ( *(DWORD *)pResponse->m_pBody )>pResponse->BodyLeft()-sizeof(DWORD) )
+		{
+			my_error ( ER_QUERY_ON_FOREIGN_DATA_SOURCE, MYF(0), "bad searchd response" );
+			break;
+		}
+
 		*pLength = ntohl ( *(DWORD *)pResponse->m_pBody );
 		return pResponse->m_pBody + sizeof(DWORD);
 	}

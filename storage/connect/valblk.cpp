@@ -254,7 +254,7 @@ template <class TYPE>
 bool TYPBLK<TYPE>::Init(PGLOBAL g, bool check)
   {
   if (!Blkp)
-    if (AllocBuff(g, Nval * sizeof(TYPE)))
+    if (AllocBuff(g, MulSize(Nval, sizeof(TYPE))))
       return true;
 
   Check = check;
@@ -409,10 +409,14 @@ template <class TYPE>
 void TYPBLK<TYPE>::SetValue(PCSZ sp, uint len, int n)
   {
   PGLOBAL& g = Global;
-  PSZ spz = (PSZ)PlugSubAlloc(g, NULL, 0);    // Temporary
+  char buf[64];
+  PSZ  spz = (len < sizeof(buf)) ? buf : (PSZ)PlugSubAlloc(g, NULL,
+                                                         AddSize(len, 1));
 
   if (sp)
     memcpy(spz, sp, len);
+  else
+    len = 0;
 
   spz[len] = 0;
   SetValue(spz, n);
@@ -631,11 +635,11 @@ CHRBLK::CHRBLK(void *mp, int nval, int type, int len, int prec, bool blank)
 /***********************************************************************/
 bool CHRBLK::Init(PGLOBAL g, bool check)
   {
-  Valp = (char*)PlugSubAlloc(g, NULL, Long + 1);
+  Valp = (char*)PlugSubAlloc(g, NULL, AddSize(Long, 1));
   Valp[Long] = '\0';
 
   if (!Blkp)
-    if (AllocBuff(g, Nval * Long))
+    if (AllocBuff(g, MulSize(Nval, Long)))
       return true;
 
   Check = check;
@@ -649,9 +653,9 @@ bool CHRBLK::Init(PGLOBAL g, bool check)
 void CHRBLK::Reset(int n)
   {
   if (Blanks)
-    memset(Chrp + n * Long, ' ', Long);
+    memset(Chrp + (size_t)n * Long, ' ', Long);
   else
-    *(Chrp + n * Long) = '\0';
+    *(Chrp + (size_t)n * Long) = '\0';
 
   } // end of Reset
 
@@ -791,7 +795,7 @@ void CHRBLK::SetValue(PCSZ sp, int n)
 /***********************************************************************/
 void CHRBLK::SetValue(const char *sp, uint len, int n)
   {
-  char  *p = Chrp + n * Long;
+  char  *p = Chrp + (size_t)n * Long;
 
 #if defined(_DEBUG)
   if (Check && (signed)len > Long) {
@@ -829,7 +833,7 @@ void CHRBLK::SetValue(PVBLK pv, int n1, int n2)
 	} // endif Type
 
   if (!(b = pv->IsNull(n2)))
-    memcpy(Chrp + n1 * Long, ((CHRBLK*)pv)->Chrp + n2 * Long, Long);
+    memcpy(Chrp + (size_t)n1 * Long, ((CHRBLK*)pv)->Chrp + (size_t)n2 * Long, Long);
   else
     Reset(n1);
 
@@ -844,7 +848,7 @@ void CHRBLK::SetMin(PVAL valp, int n)
   CheckParms(valp, n)
   CheckBlanks
   char *vp = valp->GetCharValue();
-  char *bp = Chrp + n * Long;
+  char *bp = Chrp + (size_t)n * Long;
 
   if (((Ci) ? strnicmp(vp, bp, Long) : strncmp(vp, bp, Long)) < 0)
     memcpy(bp, vp, Long);
@@ -859,7 +863,7 @@ void CHRBLK::SetMax(PVAL valp, int n)
   CheckParms(valp, n)
   CheckBlanks
   char *vp = valp->GetCharValue();
-  char *bp = Chrp + n * Long;
+  char *bp = Chrp + (size_t)n * Long;
 
   if (((Ci) ? strnicmp(vp, bp, Long) : strncmp(vp, bp, Long)) > 0)
     memcpy(bp, vp, Long);
@@ -882,9 +886,9 @@ void CHRBLK::SetValues(PVBLK pv, int k, int n)
   char *p = ((CHRBLK*)pv)->Chrp;
 
   if (!k)
-    memcpy(Chrp, p, Long * n);
+    memcpy(Chrp, p, (size_t)Long * n);
   else
-    memcpy(Chrp + k * Long, p + k * Long, Long * (n - k));
+    memcpy(Chrp + (size_t)k * Long, p + (size_t)k * Long, (size_t)Long * (n - k));
 
   } // end of SetValues
 #endif // 0
@@ -895,7 +899,7 @@ void CHRBLK::SetValues(PVBLK pv, int k, int n)
 void CHRBLK::Move(int i, int j)
   {
   if (i != j) {
-    memcpy(Chrp + j * Long, Chrp + i * Long, Long);
+    memcpy(Chrp + (size_t)j * Long, Chrp + (size_t)i * Long, Long);
     MoveNull(i, j);
     } // endif i
 
@@ -921,8 +925,8 @@ int CHRBLK::CompVal(PVAL vp, int n)
 /***********************************************************************/
 int CHRBLK::CompVal(int i1, int i2)
   {
-  return (Ci) ? strnicmp(Chrp + i1 * Long, Chrp + i2 * Long, Long)
-              : strncmp(Chrp + i1 * Long, Chrp + i2 * Long, Long);
+  return (Ci) ? strnicmp(Chrp + (size_t)i1 * Long, Chrp + (size_t)i2 * Long, Long)
+              : strncmp(Chrp + (size_t)i1 * Long, Chrp + (size_t)i2 * Long, Long);
   } // end of CompVal
 
 /***********************************************************************/
@@ -931,7 +935,7 @@ int CHRBLK::CompVal(int i1, int i2)
 void *CHRBLK::GetValPtr(int n)
   {
   ChkIndx(n);
-  return Chrp + n * Long;
+  return Chrp + (size_t)n * Long;
   } // end of GetValPtr
 
 /***********************************************************************/
@@ -940,7 +944,7 @@ void *CHRBLK::GetValPtr(int n)
 void *CHRBLK::GetValPtrEx(int n)
   {
   ChkIndx(n);
-  memcpy(Valp, Chrp + n * Long, Long);
+  memcpy(Valp, Chrp + (size_t)n * Long, Long);
 
   if (IsNull(n))
     return const_cast<char *>("");
@@ -1024,7 +1028,7 @@ STRBLK::STRBLK(PGLOBAL g, void *mp, int nval, int type)
 bool STRBLK::Init(PGLOBAL g, bool check)
   {
   if (!Blkp)
-    if (AllocBuff(g, Nval * sizeof(PSZ)))
+    if (AllocBuff(g, MulSize(Nval, sizeof(PSZ))))
       return true;
 
   Check = check;
@@ -1377,7 +1381,7 @@ PVBLK MBVALS::Allocate(PGLOBAL g, int type, int len, int prec,
 																	int n, bool sub)
   {
   Mblk.Sub = sub;
-  Mblk.Size = n * GetTypeSize(type, len);
+  Mblk.Size = MulSize(n, GetTypeSize(type, len));
 
   if (!PlgDBalloc(g, NULL, Mblk)) {
     snprintf(g->Message, sizeof(g->Message), MSG(ALLOC_ERROR), "MBVALS::Allocate");
@@ -1394,7 +1398,7 @@ PVBLK MBVALS::Allocate(PGLOBAL g, int type, int len, int prec,
 /***********************************************************************/
 bool MBVALS::ReAllocate(PGLOBAL g, int n)
   {
-  if (!PlgDBrealloc(g, NULL, Mblk, n * Vblk->GetVlen())) {
+  if (!PlgDBrealloc(g, NULL, Mblk, MulSize(n, Vblk->GetVlen()))) {
     snprintf(g->Message, sizeof(g->Message), MSG(ALLOC_ERROR), "MBVALS::ReAllocate");
     return TRUE;
   } else

@@ -636,12 +636,12 @@ TDBCSV::TDBCSV(PGLOBAL g, PTDBCSV tdbp) : TDBDOS(g, tdbp)
 
   if (Fields) {
     if (tdbp->Offset)
-      Offset = (int*)PlugSubAlloc(g, NULL, sizeof(int) * Fields);
+      Offset = (int*)PlugSubAlloc(g, NULL, MulSize(sizeof(int), Fields));
 
     if (tdbp->Fldlen)
-      Fldlen = (int*)PlugSubAlloc(g, NULL, sizeof(int) * Fields);
+      Fldlen = (int*)PlugSubAlloc(g, NULL, MulSize(sizeof(int), Fields));
 
-    Field = (PSZ *)PlugSubAlloc(g, NULL, sizeof(PSZ) * Fields);
+    Field = (PSZ *)PlugSubAlloc(g, NULL, MulSize(sizeof(PSZ), Fields));
 
     for (int i = 0; i < Fields; i++) {
       if (Offset)
@@ -766,12 +766,12 @@ bool TDBCSV::OpenDB(PGLOBAL g)
             Fields++;
     }
 
-    Offset = (int*)PlugSubAlloc(g, NULL, sizeof(int) * Fields);
-    Fldlen = (int*)PlugSubAlloc(g, NULL, sizeof(int) * Fields);
+    Offset = (int*)PlugSubAlloc(g, NULL, MulSize(sizeof(int), Fields));
+    Fldlen = (int*)PlugSubAlloc(g, NULL, MulSize(sizeof(int), Fields));
 
     if (Mode == MODE_INSERT || Mode == MODE_UPDATE) {
-      Field = (PSZ*)PlugSubAlloc(g, NULL, sizeof(PSZ) * Fields);
-      Fldtyp = (bool*)PlugSubAlloc(g, NULL, sizeof(bool) * Fields);
+      Field = (PSZ*)PlugSubAlloc(g, NULL, MulSize(sizeof(PSZ), Fields));
+      Fldtyp = (bool*)PlugSubAlloc(g, NULL, MulSize(sizeof(bool), Fields));
       } // endif Mode
 
     for (i = 0; i < Fields; i++) {
@@ -1189,7 +1189,6 @@ int TDBCSV::CheckWrite(PGLOBAL g)
 TDBFMT::TDBFMT(PGLOBAL g, PTDBFMT tdbp) : TDBCSV(g, tdbp)
   {
   FldFormat = tdbp->FldFormat;
-  To_Fld = tdbp->To_Fld;
   FmtTest = tdbp->FmtTest;
   Linenum = tdbp->Linenum;
   } // end of TDBFMT copy constructor
@@ -1234,6 +1233,80 @@ int TDBFMT::EstimatedLength(void)
   } // end of EstimatedLength
 
 /***********************************************************************/
+/*  Make the sscanf format of a field from its FIELD_FORMAT. It must   */
+/*  have two %n, at the field start and at the field end. If it ends   */
+/*  with %m instead of the second %n, the field can be missing.        */
+/*  Only the field position is needed, so the assignment of all other  */
+/*  conversions is suppressed, and sscanf only stores int positions:   */
+/*  field start, field end and, if the returned value is 1, next field */
+/*  start.                                                             */
+/*  Every conversion is copied as a whole, because % inside of it (as  */
+/*  in %[^%] or %*%) does not start another conversion.                */
+/*  The size of the to buffer must be at least 2 * strlen(from) + 3.   */
+/*  Returns the FmtTest value or -1 if the format is wrong.            */
+/***********************************************************************/
+static int MakeFldFormat(char *to, PCSZ from, bool last)
+  {
+  int  n = 0;                           // Number of %n
+  bool optional = false;
+  PCSZ end, endmark = NULL;             // What follows the last %n
+
+  while (*from) {
+    if ((*to++ = *from++) != '%')
+      continue;
+
+    if (*from == '%') {
+      *to++ = *from++;
+      continue;
+      } // endif %%
+
+    if (*from == 'n' || !strcmp(from, "m")) {
+      optional = (*from++ == 'm');
+      *to++ = 'n';
+      endmark = from;
+      n++;
+      continue;
+      } // endif %n
+
+    if (*from != '*')
+      *to++ = '*';
+
+    end = from + strcspn(from, "%[diouxXaAeEfFgGpcCsSn");
+
+    if (*end == '[') {
+      if (*++end == '^')
+        end++;
+
+      if (*end == ']')
+        end++;
+
+      end += strcspn(end, "]");
+      } // endif set
+
+    if (!*end || *end == '%' || *end == 'n')
+      return -1;
+
+    while (from <= end)
+      *to++ = *from++;
+
+    } // endwhile from
+
+  *to = 0;
+
+  if (n != 2)
+    return -1;
+  else if (optional)
+    return 2;
+  else if (last || from == endmark)
+    return 0;
+
+  // There are trailing characters after the field contents
+  // add a marker for the next field start position.
+  strcpy(to, "%n");
+  return 1;
+  } // end of MakeFldFormat
+
+/***********************************************************************/
 /*  FMT Access Method opening routine.                                 */
 /***********************************************************************/
 bool TDBFMT::OpenDB(PGLOBAL g)
@@ -1248,7 +1321,7 @@ bool TDBFMT::OpenDB(PGLOBAL g)
   if (Use != USE_OPEN && Columns) {
     // Make the formats used to read records
     PSZ     pfm;
-    int     i, n;
+    int     i;
     PCSVCOL colp;
     PCOLDEF cdp;
     PDOSDEF tdp = (PDOSDEF)To_Def;
@@ -1260,10 +1333,9 @@ bool TDBFMT::OpenDB(PGLOBAL g)
     if (Columns)
       Fields++;                // Fldnum was 0 based
 
-    To_Fld = PlugSubAlloc(g, NULL, Lrecl + 1);
-    FldFormat = (PSZ*)PlugSubAlloc(g, NULL, sizeof(PSZ) * Fields);
+    FldFormat = (PSZ*)PlugSubAlloc(g, NULL, MulSize(sizeof(PSZ), Fields));
     memset(FldFormat, 0, sizeof(PSZ) * Fields);
-    FmtTest = (int*)PlugSubAlloc(g, NULL, sizeof(int) * Fields);
+    FmtTest = (int*)PlugSubAlloc(g, NULL, MulSize(sizeof(int), Fields));
     memset(FmtTest, 0, sizeof(int) * Fields);
 
     // Get the column formats
@@ -1275,26 +1347,13 @@ bool TDBFMT::OpenDB(PGLOBAL g)
           return true;
           } // endif pfm
 
-        // Roughly check the Fmt format
-        if ((n = strlen(pfm) - 2) < 4) {
+        FldFormat[i] = (PSZ)PlugSubAlloc(g, NULL, 2 * strlen(pfm) + 3);
+        FmtTest[i] = MakeFldFormat(FldFormat[i], pfm, i+1 == Fields);
+
+        if (FmtTest[i] < 0) {
           snprintf(g->Message, sizeof(g->Message), MSG(BAD_FLD_FORMAT), i + 1, Name);
           return true;
-          } // endif n
-
-        FldFormat[i] = (PSZ)PlugSubAlloc(g, NULL, n + 5);
-        safe_strcpy(FldFormat[i], n + 5, pfm);
-
-        if (!strcmp(pfm + n, "%m")) {
-          // This is a field that can be missing. Flag it so it can
-          // be handled with special processing.
-          FldFormat[i][n+1] = 'n';  // To have sscanf normal processing
-          FmtTest[i] = 2;
-        } else if (i+1 < Fields && strcmp(pfm + n, "%n")) {
-          // There are trailing characters after the field contents
-          // add a marker for the next field start position.
-          safe_strcat(FldFormat[i], n + 5, "%n");
-          FmtTest[i] = 1;
-        } // endif's
+          } // endif FmtTest
 
         } // endif i
 
@@ -1308,7 +1367,7 @@ bool TDBFMT::OpenDB(PGLOBAL g)
 /***********************************************************************/
 int TDBFMT::ReadBuffer(PGLOBAL g)
   {
-  int  i, len, n, deb, fin, nwp, pos = 0, rc;
+  int  i, len, deb, fin, nwp, pos = 0, rc;
   bool bad = false;
 
   if ((rc = Txfp->ReadBuffer(g)) != RC_OK || !Fields)
@@ -1322,31 +1381,26 @@ int TDBFMT::ReadBuffer(PGLOBAL g)
   // Find the offsets and lengths of the columns for this row
   for (i = 0; i < Fields; i++) {
     if (!bad) {
-      deb = fin = -1;
+      deb = fin = nwp = -1;
 
-      if (!FldFormat[i]) {
-        n = 0;
-      } else if (FmtTest[i] == 1) {
-        nwp = -1;
-        n = sscanf(To_Line + pos, FldFormat[i], &deb, To_Fld, &fin, &nwp);
-      } else {
-        n = sscanf(To_Line + pos, FldFormat[i], &deb, To_Fld, &fin);
+      if (FldFormat[i]) {
+        sscanf(To_Line + pos, FldFormat[i], &deb, &fin, &nwp);
 
-        if (n != 1 && (deb >= 0 || i == Fields - 1) && FmtTest[i] == 2) {
+        if (fin < 0 && (deb >= 0 || i == Fields - 1) && FmtTest[i] == 2) {
           // Missing optional field, not an error
-          n = 1;
-
           if (i == Fields - 1)
             fin = deb = 0;
           else
             fin = deb;
 
-          } // endif n
+          } // endif fin
 
-        nwp = fin;
-      } // endif i
+        if (FmtTest[i] != 1)
+          nwp = fin;
 
-      if (n != 1 || deb < 0 || fin < 0 || nwp < 0) {
+      } // endif FldFormat
+
+      if (deb < 0 || fin < 0 || nwp < 0) {
         // This is to avoid a very strange sscanf bug occuring
         // with fields that ends with a null character.
         // This bug causes subsequent sscanf to return in error,
@@ -1361,7 +1415,7 @@ int TDBFMT::ReadBuffer(PGLOBAL g)
         else
           return RC_NF;
 
-        } // endif n...
+        } // endif deb...
 
       } // endif !bad
 

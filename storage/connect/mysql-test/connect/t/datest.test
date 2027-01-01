@@ -26,3 +26,52 @@ SELECT * FROM t1 WHERE col1 >= '2015-02-01';
 SELECT * FROM t1 WHERE col1 < '2015-02-01';
 SELECT * FROM t1 WHERE col1 <= '2015-02-01';
 DROP TABLE t1;
+
+--echo #
+--echo # MDEV-43446 ASAN stack-buffer-overflow in ExtractDate/DTVAL::SetValue_char: CONNECT DATE_FORMAT with a month name scans an unbounded token
+--echo #
+let $MYSQLD_DATADIR= `select @@datadir`;
+let $long= `select repeat('a', 1500)`;
+let $tt= `select repeat('t', 120)`;
+write_line "$long/2020 $long" $MYSQLD_DATADIR/test/t1.csv;
+create table t1 (a date not null date_format='MMMM' field_length=4000) engine=connect table_type=csv file_name='t1.csv' lrecl=4000;
+select * from t1;
+drop table t1;
+create table t1 (a date not null date_format='MMMM/YYYY' field_length=4000) engine=connect table_type=csv file_name='t1.csv' lrecl=4000;
+select * from t1;
+drop table t1;
+create table t1 (a date not null date_format='DDDD' field_length=4000) engine=connect table_type=csv file_name='t1.csv' lrecl=4000;
+select * from t1;
+drop table t1;
+eval create table t1 (a date not null date_format='$tt' field_length=4000) engine=connect table_type=csv file_name='t1.csv' lrecl=4000;
+select * from t1;
+drop table t1;
+create table t1 (a date not null date_format='%[a-z]' field_length=4000) engine=connect table_type=csv file_name='t1.csv' lrecl=4000;
+select * from t1;
+drop table t1;
+--remove_file $MYSQLD_DATADIR/test/t1.csv
+--echo # too many elements
+create table t1 (a date not null date_format='YY YY YY YY YY YY YY YY tt YY YY YY YY') engine=connect table_type=csv;
+--error ER_GET_ERRMSG
+insert into t1 values ('2020-01-02');
+drop table t1;
+create table t1 (a date not null date_format='YY YY YY YY YY YY YY YY YY' field_length=40) engine=connect table_type=csv;
+--error ER_GET_ERRMSG
+insert into t1 values ('2020-01-02');
+drop table t1;
+--echo # valid formats
+# D/M/Y has no leading zeros on Windows, use a date without them
+create table t1 (
+  a datetime not null date_format='DDDD, DD MMMM YYYY hh:mm:ss tt' field_length=60,
+  b date not null date_format='D/M/Y',
+  c date not null date_format='"100%d" YYYY%MM%DD',
+  d date not null date_format="MMM'-'DD'-'YYYY",
+  e date not null date_format='DDDDMMMM"of"YYYY' field_length=60
+) engine=connect table_type=csv file_name='t1.csv' sep_char=';';
+insert into t1 values ('2020-10-23 13:14:15', '2020-10-23', '2020-10-23', '2020-10-23', '2020-10-23');
+--cat_file $MYSQLD_DATADIR/test/t1.csv
+select a, b, c, d from t1;
+drop table t1;
+--remove_file $MYSQLD_DATADIR/test/t1.csv
+
+--echo # End of 10.11 tests

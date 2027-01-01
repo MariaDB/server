@@ -7997,6 +7997,8 @@ bool LEX::sp_push_goto_label(THD *thd, const LEX_CSTRING *label_name)
       return true;
     }
     lab->ip= sphead->instructions();
+    // The label belongs to this block, not to the block of the forward GOTO
+    lab->ctx= spcont;
 
     sp_label *beginblocklabel= spcont->find_label(&empty_clex_str);
     sphead->backpatch_goto(thd, lab, beginblocklabel);

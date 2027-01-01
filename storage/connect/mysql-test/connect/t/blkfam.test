@@ -1,0 +1,134 @@
+--echo #
+--echo # MDEV-42432 CONNECT: heap buffer overflow in BLKFAM::ReadBuffer
+--echo #
+
+let $datadir= `select @@datadir`;
+
+# *.dop contains native integers: number of lines in the last block,
+# sizeof(int), block size, number of blocks, positions of the blocks
+perl;
+sub dop {
+  my $f= "$ENV{MYSQLTEST_VARDIR}/tmp/" . shift;
+  open(F, '>:raw', $f) or die "open(>$f): $!";
+  print F pack('i*', @_);
+  close(F);
+}
+dop('large_block.dop', 2, 4, 2, 1, 0, 200003);
+dop('long_line.dop', 1, 4, 2, 1, 0, 21);
+dop('bad_pos.dop', 2, 4, 2, 1, 100000, 100003);
+dop('crlf.dop', 2, 4, 2, 2, 0, 24, 48);
+EOF
+
+# a full block of maximum width lines must be read back correctly
+create table t1 (a char(10)) engine=connect table_type=dos file_name='blk.txt' block_size=2;
+insert into t1 values ('aaaaaaaaaa'),('bbbbbbbbbb'),('cccccccccc'),('dddddddddd');
+flush tables;
+select * from t1;
+
+# a block larger than the read buffer must be rejected, not overflow it
+--remove_file $datadir/test/blk.txt
+--remove_file $datadir/test/blk.dop
+--write_file $datadir/test/blk.txt EOF eval
+$(repeat("x", 200000))
+y
+EOF
+--copy_file $MYSQLTEST_VARDIR/tmp/large_block.dop $datadir/test/blk.dop
+flush tables;
+--error ER_GET_ERRMSG
+select * from t1;
+
+# a line longer than Lrecl must be rejected even if the block fits
+--remove_file $datadir/test/blk.txt
+--remove_file $datadir/test/blk.dop
+--write_file $datadir/test/blk.txt EOF eval
+$(repeat("x", 20))
+EOF
+--copy_file $MYSQLTEST_VARDIR/tmp/long_line.dop $datadir/test/blk.dop
+flush tables;
+--error ER_GET_ERRMSG
+select * from t1;
+drop table t1;
+--remove_file $datadir/test/blk.txt
+--remove_file $datadir/test/blk.dop
+
+# the same checks for a memory mapped blocked table
+create table t1 (a char(10)) engine=connect table_type=dos file_name='map.txt' block_size=2 mapped=yes;
+insert into t1 values ('aaaaaaaaaa'),('bbbbbbbbbb'),('cccccccccc'),('dddddddddd');
+flush tables;
+select * from t1;
+--remove_file $datadir/test/map.txt
+--remove_file $datadir/test/map.dop
+--write_file $datadir/test/map.txt EOF eval
+$(repeat("x", 200000))
+y
+EOF
+--copy_file $MYSQLTEST_VARDIR/tmp/large_block.dop $datadir/test/map.dop
+flush tables;
+--error ER_GET_ERRMSG
+select * from t1;
+
+# a block position outside the mapping must be rejected
+--remove_file $datadir/test/map.txt
+--remove_file $datadir/test/map.dop
+--write_file $datadir/test/map.txt EOF
+a
+b
+EOF
+--copy_file $MYSQLTEST_VARDIR/tmp/bad_pos.dop $datadir/test/map.dop
+flush tables;
+--error ER_GET_ERRMSG
+select * from t1;
+drop table t1;
+--remove_file $datadir/test/map.txt
+--remove_file $datadir/test/map.dop
+
+# a CR-LF data file read with the default ENDING must still work
+let $crlf= `select unhex('616161616161616161610d0a626262626262626262620d0a636363636363636363630d0a646464646464646464640d0a')`;
+--write_file $datadir/test/crlf.txt EOF eval
+$crlf
+EOF
+--copy_file $MYSQLTEST_VARDIR/tmp/crlf.dop $datadir/test/crlf.dop
+create table t1 (a char(10)) engine=connect table_type=dos file_name='crlf.txt' block_size=2;
+select * from t1;
+drop table t1;
+create table t1 (a char(10)) engine=connect table_type=dos file_name='crlf.txt' block_size=2 mapped=yes;
+select * from t1;
+drop table t1;
+--remove_file $datadir/test/crlf.txt
+--remove_file $datadir/test/crlf.dop
+--remove_file $MYSQLTEST_VARDIR/tmp/large_block.dop
+--remove_file $MYSQLTEST_VARDIR/tmp/long_line.dop
+--remove_file $MYSQLTEST_VARDIR/tmp/bad_pos.dop
+--remove_file $MYSQLTEST_VARDIR/tmp/crlf.dop
+
+# the last line may have no ending, an LF ending is accepted whatever
+# ENDING is
+evalp select 'aaaa\n\ncccc' into dumpfile '$datadir/test/nl.txt';
+create table t1 (a char(10)) engine=connect table_type=dos file_name='nl.txt' block_size=2;
+optimize table t1;
+select * from t1;
+drop table t1;
+create table t1 (a char(10)) engine=connect table_type=dos file_name='nl.txt' block_size=2 mapped=yes;
+select * from t1;
+drop table t1;
+create table t1 (a char(10)) engine=connect table_type=dos file_name='nl.txt' block_size=2 ending=2;
+select * from t1;
+drop table t1;
+--remove_file $datadir/test/nl.txt
+--remove_file $datadir/test/nl.dop
+
+--echo #
+--echo # CONNECT: MAPFAM and UNZFAM overflow the line buffer
+--echo #
+--write_file $datadir/test/long.txt EOF eval
+a
+$(repeat("x", 200000))
+b
+EOF
+create table t1 (a char(10)) engine=connect table_type=dos file_name='long.txt' mapped=yes;
+--error ER_GET_ERRMSG
+select * from t1;
+drop table t1;
+--remove_file $datadir/test/long.txt
+
+--echo # End of 10.11 tests

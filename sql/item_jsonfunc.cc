@@ -1,4 +1,4 @@
-/* Copyright (c) 2016, 2022, MariaDB Corporation.
+/* Copyright (c) 2016, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -4827,7 +4827,7 @@ bool Item_func_json_objectagg::add()
   String *key;
 
   key= args[0]->val_str(&buf);
-  if (args[0]->is_null())
+  if (args[0]->null_value)
     return 0;
 
   null_value= 0;

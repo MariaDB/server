@@ -1137,7 +1137,7 @@ sp_head::execute(THD *thd, bool merge_da_on_success)
   Warning_info sp_wi(da->warning_info_id(), false, true);
 
   /* this 7*STACK_MIN_SIZE is a complex matter with a long history (see it!) */
-  if (check_stack_overrun(thd, 7 * STACK_MIN_SIZE, (uchar*)&old_packet))
+  if (check_stack_overrun(thd, 7 * STACK_MIN_SIZE, &old_packet))
     DBUG_RETURN(TRUE);
 
   opt_trace_disable_if_no_security_context_access(thd);
@@ -2758,7 +2758,7 @@ sp_head::backpatch_goto(THD *thd, sp_label *lab,sp_label *lab_begin_block)
       }
       if (bp->instr_type == CPOP)
       {
-        uint n= bp->instr->m_ctx->diff_cursors(lab_begin_block->ctx, true);
+        uint n= bp->instr->m_ctx->diff_cursors(lab->ctx, false);
         if (n == 0)
         {
           // Remove cpop instr
@@ -2775,7 +2775,7 @@ sp_head::backpatch_goto(THD *thd, sp_label *lab,sp_label *lab_begin_block)
       }
       if (bp->instr_type == HPOP)
       {
-        uint n= bp->instr->m_ctx->diff_handlers(lab_begin_block->ctx, true);
+        uint n= bp->instr->m_ctx->diff_handlers(lab->ctx, false);
         if (n == 0)
         {
           // Remove hpop instr

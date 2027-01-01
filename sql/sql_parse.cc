@@ -7454,7 +7454,7 @@ bool
  */
 __attribute__((optimize("-O0")))
 #endif
-check_stack_overrun(THD *thd, long margin, uchar *buf __attribute__((unused)))
+check_stack_overrun(THD *thd, long margin, void *buf __attribute__((unused)))
 {
   long stack_used;
   DBUG_ASSERT(thd == current_thd);
@@ -9987,9 +9987,9 @@ bool create_table_precheck(THD *thd, TABLE_LIST *tables,
       check_grant(thd, want_priv, create_table, FALSE, 1, FALSE))
     goto err;
 
-  if (select_lex->item_list.elements)
+  if (select_lex->item_list.elements || select_lex->tvc)
   {
-    /* Check permissions for used tables in CREATE TABLE ... SELECT */
+    /* Check permissions for used tables in CREATE TABLE ... SELECT or VALUES */
     if (tables && check_table_access(thd, SELECT_ACL, tables, FALSE,
                                      UINT_MAX, FALSE))
       goto err;
@@ -10335,6 +10335,43 @@ int error_if_data_home_dir(const char *path, const char *what)
   return 0;
 }
 
+
+/*
+  In memory, account names are NUL-terminated and compared byte by byte,
+  while in privilege tables they are stored in CHAR columns, which drop
+  trailing spaces. A name with a NUL byte or a trailing space would refer
+  to different accounts in memory and in the table.
+*/
+
+static bool check_acl_name(const LEX_CSTRING *str, uint err_msg)
+{
+  if (!memchr(str->str, '\0', str->length) &&
+      system_charset_info->lengthsp(str->str, str->length) == str->length)
+    return FALSE;
+  ErrConvString err(str->str, str->length, &my_charset_bin);
+  my_error(ER_WRONG_VALUE, MYF(0), ER(err_msg), err.ptr());
+  return TRUE;
+}
+
+
+/**
+  Check that user or role name string is valid.
+
+  @param[in] str string to be checked
+
+  @return             Operation status
+    @retval  FALSE    user name is ok
+    @retval  TRUE     user name string is too long or has invalid symbols
+*/
+
+bool check_user_name(const LEX_CSTRING *str)
+{
+  return check_string_char_length(str, ER_USERNAME, username_char_length,
+                                  system_charset_info, 0) ||
+         check_acl_name(str, ER_USERNAME);
+}
+
+
 /**
   Check that host name string is valid.
 
@@ -10350,7 +10387,8 @@ bool check_host_name(LEX_CSTRING *str)
 {
   const char *name= str->str;
   const char *end= str->str + str->length;
-  if (check_string_byte_length(str, ER_HOSTNAME, HOSTNAME_LENGTH))
+  if (check_string_byte_length(str, ER_HOSTNAME, HOSTNAME_LENGTH) ||
+      check_acl_name(str, ER_HOSTNAME))
     return TRUE;
 
   while (name != end)

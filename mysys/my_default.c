@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2017, Oracle and/or its affiliates. All rights reserved.
-   Copyright (c) 2011, 2018, MariaDB Corporation
+   Copyright (c) 2011, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -733,8 +733,15 @@ static int search_default_file_with_ext(struct handle_option_ctx *ctx,
 
           if (*tmp_ext)
           {
-            fn_format(tmp, search_file->name, ptr, "",
-                      MY_UNPACK_FILENAME | MY_SAFE_PATH);
+            if (!fn_format(tmp, search_file->name, ptr, "",
+                           MY_UNPACK_FILENAME | MY_SAFE_PATH))
+            {
+              fprintf(stderr,
+                      "error: Too long path in config file: %s at line %d\n",
+                      name, line);
+              my_dirend(search_dir);
+              goto err;
+            }
 
             search_default_file_with_ext(ctx, "", "", tmp, recursion_level + 1);
           }

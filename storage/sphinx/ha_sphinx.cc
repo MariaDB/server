@@ -2497,9 +2497,9 @@ int ha_sphinx::index_end()
 }
 
 
-bool ha_sphinx::CheckResponcePtr ( int iLen )
+bool ha_sphinx::CheckResponcePtr ( size_t uLen )
 {
-	if ( m_pCur+iLen>m_pResponseEnd )
+	if ( uLen>(size_t)( m_pResponseEnd-m_pCur ) )
 	{
 		m_pCur = m_pResponseEnd;
 		m_bUnpackError = true;
@@ -2507,6 +2507,13 @@ bool ha_sphinx::CheckResponcePtr ( int iLen )
 	}
 
 	return true;
+}
+
+
+void ha_sphinx::SkipResponse ( size_t uLen )
+{
+	if ( CheckResponcePtr ( uLen ) )
+		m_pCur += uLen;
 }
 
 
@@ -2562,7 +2569,7 @@ bool ha_sphinx::UnpackSchema ()
 		CSphSEThreadTable * pTable = GetTls ();
 		if ( pTable )
 		{
-			strncpy ( pTable->m_tStats.m_sLastMessage, sMessage, sizeof pTable->m_tStats.m_sLastMessage - 1 );
+			strncpy ( pTable->m_tStats.m_sLastMessage, sMessage ? sMessage : "", sizeof pTable->m_tStats.m_sLastMessage - 1 );
 			pTable->m_tStats.m_sLastMessage[sizeof pTable->m_tStats.m_sLastMessage - 1] = '\0';
 			pTable->m_tStats.m_bLastError = ( uStatus==SEARCHD_ERROR );
 		}
@@ -2575,9 +2582,17 @@ bool ha_sphinx::UnpackSchema ()
 			SafeDeleteArray ( sMessage );
 			SPH_RET ( false );
 		}
+		SafeDeleteArray ( sMessage );
 	}
 
 	m_iFields = UnpackDword ();
+	// every field name takes at least 4 bytes
+	if ( m_iFields>(size_t)( m_pResponseEnd-m_pCur )/sizeof(uint32) )
+	{
+		m_iFields = 0;
+		my_error ( ER_QUERY_ON_FOREIGN_DATA_SOURCE, MYF(0), "INTERNAL ERROR: UnpackSchema() failed (unpack error)" );
+		SPH_RET(false);
+	}
 	m_dFields = new char * [ m_iFields ];
 	if ( !m_dFields )
 	{
@@ -2590,6 +2605,13 @@ bool ha_sphinx::UnpackSchema ()
 
 	SafeDeleteArray ( m_dAttrs );
 	m_iAttrs = UnpackDword ();
+	// every attribute takes at least 8 bytes, name length and type
+	if ( m_iAttrs>(size_t)( m_pResponseEnd-m_pCur )/( 2*sizeof(uint32) ) )
+	{
+		m_iAttrs = 0;
+		my_error ( ER_QUERY_ON_FOREIGN_DATA_SOURCE, MYF(0), "INTERNAL ERROR: UnpackSchema() failed (unpack error)" );
+		SPH_RET(false);
+	}
 	m_dAttrs = new CSphSEAttr [ m_iAttrs ];
 	if ( !m_dAttrs )
 	{
@@ -2608,6 +2630,9 @@ bool ha_sphinx::UnpackSchema ()
 			break;
 
 		m_dAttrs[i].m_iField = -1;
+		if ( !m_dAttrs[i].m_sName ) // empty name matches no column
+			continue;
+
 		for ( int j=SPHINXSE_SYSTEM_COLUMNS; j<m_pShare->m_iTableFields; j++ )
 		{
 			const char * sTableField = m_pShare->m_sTableField[j];
@@ -2673,22 +2698,22 @@ bool ha_sphinx::UnpackStats ( CSphSEStats * pStats )
 	assert ( pStats );
 
 	char * pCurSave = m_pCur;
-	for ( uint m=0; m<m_iMatchesTotal && m_pCur<m_pResponseEnd-sizeof(uint32); m++ ) // NOLINT
+	for ( uint m=0; m<m_iMatchesTotal && !m_bUnpackError; m++ ) // NOLINT
 	{
-		m_pCur += m_bId64 ? 12 : 8; // skip id+weight
-		for ( uint32 i=0; i<m_iAttrs && m_pCur<m_pResponseEnd-sizeof(uint32); i++ ) // NOLINT
+		SkipResponse ( m_bId64 ? 12 : 8 ); // skip id+weight
+		for ( uint32 i=0; i<m_iAttrs && !m_bUnpackError; i++ ) // NOLINT
 		{
 			if ( m_dAttrs[i].m_uType==SPH_ATTR_UINT32SET || m_dAttrs[i].m_uType==SPH_ATTR_UINT64SET )
 			{
 				// skip MVA list
 				uint32 uCount = UnpackDword ();
-				m_pCur += uCount*4;
+				SkipResponse ( (size_t)uCount*4 );
 			} else if ( m_dAttrs[i].m_uType==SPH_ATTR_STRING )
 			{
 				uint32 iLen = UnpackDword();
-				m_pCur += iLen;
+				SkipResponse ( iLen );
 			} else // skip normal value
-				m_pCur += m_dAttrs[i].m_uType==SPH_ATTR_BIGINT ? 8 : 4;
+				SkipResponse ( m_dAttrs[i].m_uType==SPH_ATTR_BIGINT ? 8 : 4 );
 		}
 	}
 
@@ -2950,7 +2975,7 @@ int ha_sphinx::index_read ( byte * buf, const byte * key, uint key_len, enum ha_
 	while ( iRecvLength<(int)uRespLength )
 	{
 		int iRecv = ::recv ( iSocket, m_pResponse+iRecvLength, uRespLength-iRecvLength, RECV_FLAGS );
-		if ( iRecv<0 )
+		if ( iRecv<=0 )
 			break;
 		iRecvLength += iRecv;
 	}
@@ -3695,7 +3720,7 @@ maria_declare_plugin(sphinx)
 	sphinx_status_vars,
 	NULL,
 	SPHINXSE_VERSION, // string version
-MariaDB_PLUGIN_MATURITY_GAMMA
+	MariaDB_PLUGIN_MATURITY_BETA
 }
 maria_declare_plugin_end;
 

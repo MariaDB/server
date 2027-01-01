@@ -1258,7 +1258,7 @@ Exit_status process_event(PRINT_EVENT_INFO *print_event_info, Log_event *ev,
             exit(1);
           }
           res = mysql_use_result(conn);
-          if ((row = mysql_fetch_row(res)) != NULL)  // only one row
+          if (res && (row= mysql_fetch_row(res)) && row[0])  // only one row
           {
             if (flashback_review_dbname)
             {
@@ -2549,7 +2549,7 @@ static Exit_status check_master_version()
     goto err;
   }
 
-  if (!(version = atoi(row[0])))
+  if (!row[0] || !(version = atoi(row[0])))
   {
     error("Could not find server version: "
           "Master reported NULL for the version.");

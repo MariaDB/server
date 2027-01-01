@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2000, 2018, Oracle and/or its affiliates.
-   Copyright (c) 2010, 2022, MariaDB Corporation.
+   Copyright (c) 2010, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -1731,10 +1731,20 @@ String *Item_sp_variable::val_str(String *sp)
     Item_param class contain some more details on the topic.
   */
 
-  if (res != &str_value)
+  if (res == &str_value)
+    res->mark_as_const();
+  else if (!m_thd->lex->uses_stored_routines())
     str_value.set(res->ptr(), res->length(), res->charset());
   else
-    res->mark_as_const();
+  {
+    /*
+      A stored function in the same statement can assign to the variable
+      while the caller still uses the returned value.
+    */
+    if ((null_value= str_value.copy(*res)))
+      return NULL;
+    str_value.mark_as_const();
+  }
 
   return &str_value;
 }
@@ -7020,6 +7030,39 @@ String *Item::check_well_formed_result(String *str, bool send_error)
                         hexbuf);
   }
   return str;
+}
+
+
+/**
+  Verifies that the input string value is well-formed according to
+  Item's character set.
+
+  Returns the length of the well-formed prefix in characters and
+  sets byte_length to the length of the well-formed prefix in bytes.
+
+  Optionally warns if the string is not well-formed
+
+  @param[in]  s            argument value, in collation.collation
+  @param[out] byte_length  byte length of the well-formed prefix
+  @param[in]  warn         whether to warn about ill-formed bytes
+*/
+size_t Item::well_formed_char_length(const String *s, size_t *byte_length,
+                                     bool warn) const
+{
+  CHARSET_INFO *cs= collation.collation;
+  Well_formed_prefix prefix(cs, s->ptr(), s->length());
+  *byte_length= prefix.length();
+  const char *pos= prefix.well_formed_error_pos();
+  if (pos && warn)
+  {
+    THD *thd= current_thd;
+    ErrConvString err(pos, (size_t) (s->end() - pos), &my_charset_bin);
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                        ER_INVALID_CHARACTER_STRING,
+                        ER_THD(thd, ER_INVALID_CHARACTER_STRING),
+                        cs->cs_name.str, err.ptr());
+  }
+  return prefix.char_length();
 }
 
 

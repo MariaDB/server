@@ -55,6 +55,10 @@
 #define INVALID_SET_FILE_POINTER  0xFFFFFFFF
 #endif
 
+#if defined(_WIN32)
+#define fseeko _fseeki64
+#endif
+
 extern int num_read, num_there, num_eq[2];               // Statistics
 
 /* --------------------------- Class FIXFAM -------------------------- */
@@ -71,7 +75,7 @@ FIXFAM::FIXFAM(PDOSDEF tdp) : BLKFAM(tdp)
     Nrec = Blksize / Lrecl;
   else {
     Nrec = (tdp->GetElemt()) ? tdp->GetElemt() : DOS_BUFF_LEN;
-    Blksize = Nrec * Lrecl;
+    Blksize = MulInt(Nrec, Lrecl);
     Padded = false;
     } // endelse
 
@@ -237,7 +241,7 @@ int FIXFAM::WriteModifiedBlock(PGLOBAL g)
     rc = RC_FX;
 
   // Fpos is last position, Headlen is DBF file header length
-  else if (!moved && fseek(Stream, Headlen + Fpos * Lrecl, SEEK_SET)) {
+  else if (!moved && fseeko(Stream, Headlen + (BIGINT)Fpos * Lrecl, SEEK_SET)) {
     snprintf(g->Message, sizeof(g->Message), MSG(FSETPOS_ERROR), 0);
     rc = RC_FX;
   } else if (fwrite(To_Buf, Lrecl, Rbuf, T_Stream) != (size_t)Rbuf) {
@@ -317,7 +321,7 @@ int FIXFAM::ReadBuffer(PGLOBAL g)
   // fseek is required only in non sequential reading
   if (CurBlk != OldBlk + 1)
     // Note: Headlen is for DBF tables
-    if (fseek(Stream, Headlen + Fpos * Lrecl, SEEK_SET)) {
+    if (fseeko(Stream, Headlen + (BIGINT)Fpos * Lrecl, SEEK_SET)) {
       snprintf(g->Message, sizeof(g->Message), MSG(FSETPOS_ERROR), Fpos);
       return RC_FX;
       } // endif fseek
@@ -483,7 +487,7 @@ int FIXFAM::DeleteRecords(PGLOBAL g, int irc)
     Spos = Fpos + 1;          // New start position is on next line
 
     if (moved) {
-      if (fseek(Stream, Spos * Lrecl, SEEK_SET)) {
+      if (fseeko(Stream, (BIGINT)Spos * Lrecl, SEEK_SET)) {
         snprintf(g->Message, sizeof(g->Message), MSG(FSETPOS_ERROR), 0);
         return RC_FX;
         } // endif fseek
@@ -525,13 +529,13 @@ int FIXFAM::DeleteRecords(PGLOBAL g, int irc)
       /*  Remove extra records.                                        */
       /*****************************************************************/
 #if defined(UNIX)
-      if (ftruncate(h, (off_t)(Tpos * Lrecl))) {
+      if (ftruncate(h, (off_t)((BIGINT)Tpos * Lrecl))) {
         snprintf(g->Message, sizeof(g->Message), MSG(TRUNCATE_ERROR), strerror(errno));
         close(h);
         return RC_FX;
         } // endif
 #else
-      if (chsize(h, Tpos * Lrecl)) {
+      if (_chsize_s(h, (BIGINT)Tpos * Lrecl)) {
         snprintf(g->Message, sizeof(g->Message), MSG(CHSIZE_ERROR), strerror(errno));
         close(h);
         return RC_FX;
@@ -564,7 +568,7 @@ bool FIXFAM::MoveIntermediateLines(PGLOBAL g, bool *b)
     /*  Non consecutive line to delete. Move intermediate lines.       */
     /*******************************************************************/
     if (!UseTemp || !*b)
-      if (fseek(Stream, Headlen + Spos * Lrecl, SEEK_SET)) {
+      if (fseeko(Stream, Headlen + (BIGINT)Spos * Lrecl, SEEK_SET)) {
         snprintf(g->Message, sizeof(g->Message), MSG(READ_SEEK_ERROR), strerror(errno));
         return true;
         } // endif
@@ -581,7 +585,7 @@ bool FIXFAM::MoveIntermediateLines(PGLOBAL g, bool *b)
       } // endif len
 
     if (!UseTemp)         // Delete mode, cannot be a DBF file
-      if (fseek(T_Stream, Tpos * Lrecl, SEEK_SET)) {
+      if (fseeko(T_Stream, (BIGINT)Tpos * Lrecl, SEEK_SET)) {
         snprintf(g->Message, sizeof(g->Message), MSG(WRITE_SEEK_ERR), strerror(errno));
         return true;
         } // endif
@@ -1052,6 +1056,8 @@ int BGXFAM::Cardinality(PGLOBAL g)
 
 #endif   // UNIX
 
+    BIGINT rows;
+
     // Check the real size of the file
     if (Padded && Blksize) {
       if (fsize % (BIGINT)Blksize) {
@@ -1059,20 +1065,26 @@ int BGXFAM::Cardinality(PGLOBAL g)
                             filename, (int)fsize, Lrecl);
         return -3;
       } else
-        card = (int)(fsize / (BIGINT)Blksize) * Nrec;
+        rows = (fsize / (BIGINT)Blksize) * Nrec;
 
     } else if (fsize % (BIGINT)Lrecl) {
       snprintf(g->Message, sizeof(g->Message), MSG(NOT_FIXED_LEN), filename, (int)fsize, Lrecl);
       return -3;
     } else
-      card = (int)(fsize / (BIGINT)Lrecl); // Fixed length file
+      rows = fsize / (BIGINT)Lrecl;        // Fixed length file
+
+    if (rows > INT_MAX32) {
+      snprintf(g->Message, sizeof(g->Message), "Too many rows in %s", filename);
+      return -4;
+    } else
+      card = (int)rows;
 
     if (trace(1))
       htrc(" Computed max_K=%d fsize=%lf lrecl=%d\n",
            card, (double)fsize, Lrecl);
 
     // Set number of blocks for later use
-    Block = (card + Nrec - 1) / Nrec;
+    Block = (int)(((BIGINT)card + Nrec - 1) / Nrec);
     return card;
   } else
     return -1;
@@ -1271,7 +1283,8 @@ int BGXFAM::DeleteRecords(PGLOBAL g, int irc)
     /*******************************************************************/
     /*  EOF: position Fpos at the end-of-file position.                */
     /*******************************************************************/
-    Fpos = Tdbp->Cardinality(g);
+    if ((Fpos = Tdbp->Cardinality(g)) < 0)
+      return RC_FX;
 
     if (trace(2))
       htrc("Fpos placed at file end=%d\n", Fpos);
@@ -1352,7 +1365,7 @@ int BGXFAM::DeleteRecords(PGLOBAL g, int irc)
         return RC_FX;
         } // endif error
 #else   // !_WIN32
-      if (ftruncate64(Hfile, (BIGINT)(Tpos * Lrecl))) {
+      if (ftruncate64(Hfile, (BIGINT)Tpos * Lrecl)) {
         snprintf(g->Message, sizeof(g->Message), MSG(TRUNCATE_ERROR), strerror(errno));
         return RC_FX;
         } // endif
@@ -1490,7 +1503,7 @@ void BGXFAM::CloseTableFile(PGLOBAL g, bool abort)
         bool b;
     
         Fpos = Tdbp->Cardinality(g);
-        Abort = MoveIntermediateLines(g, &b) != RC_OK;
+        Abort = Fpos < 0 || MoveIntermediateLines(g, &b) != RC_OK;
         } // endif Abort
 
       // Delete the old file and rename the new temp file.

@@ -1,0 +1,28 @@
+# Long texts in XML tables must give an error or work, not overflow a buffer
+--source have_libxml2.inc
+
+--let $datadir= `SELECT @@datadir`
+
+--echo # MDEV-43378 CONNECT: one byte written past an XML column buffer
+--disable_query_log
+--eval SELECT CONCAT('<r><row><n>', REPEAT('A',900), '</n></row></r>') INTO DUMPFILE '$datadir/test/x.xml'
+--enable_query_log
+CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='x.xml';
+SHOW CREATE TABLE t1;
+ALTER TABLE t1 MODIFY n CHAR(8) NOT NULL;
+SELECT * FROM t1;
+DROP TABLE t1;
+--remove_file $datadir/test/x.xml
+
+--echo # MDEV-43466 CONNECT: read past an unterminated option value in XML tables
+CREATE TABLE t1 (a INT) ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='x.xml' OPTION_LIST='Coltype=ZZZZZZZZZZZZZZZZZZZZ';
+--error ER_UNKNOWN_ERROR
+SELECT * FROM t1;
+DROP TABLE t1;
+
+--echo # MDEV-44221 Stack overflow writing a long number to a CONNECT XML table
+CREATE TABLE t1 (a BIGINT NOT NULL) ENGINE=CONNECT TABLE_TYPE=XML FILE_NAME='t1.xml' OPTION_LIST='Rownode=r';
+INSERT INTO t1 VALUES (-9223372036854775808);
+SELECT * FROM t1;
+DROP TABLE t1;
+--remove_file $datadir/test/t1.xml

@@ -218,7 +218,8 @@ public:
   // SQL-handlers.
   /////////////////////////////////////////////////////////////////////////
 
-  /// Push an sp_instr_hpush_jump instance to the handler call stack.
+  /// Push an sp_instr_hpush_jump instance to the handler call stack,
+  /// together with the current cursor count and handler call stack size.
   ///
   /// @param entry    The condition handler entry
   ///
@@ -243,6 +244,10 @@ public:
   ///
   /// This is the public-interface function to handle SQL conditions in
   /// stored routines.
+  ///
+  /// Activating an EXIT handler first pops the cursors, the handlers and
+  /// the handler call frames pushed after the handler, i.e. those of
+  /// the nested blocks that the handler leaves.
   ///
   /// @param thd            Thread handle.
   /// @param ip[out]        Instruction pointer to the first handler
@@ -391,8 +396,21 @@ private:
   /// Flag to tell if the runtime context is created for a sub-statement.
   bool m_in_sub_stmt;
 
+  /// An entry of the stack of visible handlers.
+  struct Handler_entry
+  {
+    /// The instruction that pushed the handler.
+    sp_instr_hpush_jump *hpush;
+    /// m_ccount when the handler was pushed. When an EXIT handler is
+    /// activated, the cursors pushed after it are popped.
+    uint cursor_count;
+    /// m_handler_call_stack size when the handler was pushed. When an EXIT
+    /// handler is activated, the frames pushed after it are popped.
+    uint frame_count;
+  };
+
   /// Stack of visible handlers.
-  Dynamic_array<sp_instr_hpush_jump *> m_handlers;
+  Dynamic_array<Handler_entry> m_handlers;
 
   /// Stack of caught SQL conditions.
   Dynamic_array<Handler_call_frame *> m_handler_call_stack;

@@ -6,6 +6,7 @@
 /* COPYRIGHT:                                                          */
 /* ----------                                                          */
 /*  (C) Copyright to the author Olivier BERTRAND          2005-2020    */
+/*  Copyright (c) 2013, 2026, MariaDB plc.                             */
 /*                                                                     */
 /* WHAT THIS PROGRAM DOES:                                             */
 /* -----------------------                                             */
@@ -62,6 +63,10 @@
 
 #ifndef INVALID_SET_FILE_POINTER
 #define INVALID_SET_FILE_POINTER  ((DWORD)-1)
+#endif
+
+#if defined(_WIN32)
+#define fseeko _fseeki64
 #endif
 
 extern int num_read, num_there;                          // Statistics
@@ -133,6 +138,24 @@ VCTFAM::VCTFAM(PVCTFAM txfp) : FIXFAM(txfp)
   } // end of VCTFAM copy constructor
 
 /***********************************************************************/
+/*  Make the name of a column file (n is 1 based) from a pattern made  */
+/*  by MakeFnPattern. The size of filename must be _MAX_PATH. It is    */
+/*  left empty if the name is too long.                                */
+/***********************************************************************/
+void VCTFAM::MakeColumnFn(char *filename, PCSZ pattern, int n)
+  {
+  int width = 1;
+
+  for (int m = Ncol; m /= 10; width++) ;
+
+  if (!*pattern ||
+      snprintf(filename, _MAX_PATH, "%s%0*d%s", pattern, width, n,
+               pattern + strlen(pattern) + 1) >= _MAX_PATH)
+    *filename = '\0';
+
+  } // end of MakeColumnFn
+
+/***********************************************************************/
 /*  VCT GetFileLength: returns file size in number of bytes.           */
 /*  This function is here to be accessible by VECFAM and VMPFAM.       */
 /***********************************************************************/
@@ -147,14 +170,14 @@ int VCTFAM::GetFileLength(PGLOBAL g)
     //  Initialize the array of file structures
     if (!Colfn) {
       // Prepare the column file name pattern and set Ncol
-      Colfn = (char*)PlugSubAlloc(g, NULL, _MAX_PATH);
+      Colfn = (char*)PlugSubAlloc(g, NULL, _MAX_PATH + 1);
       Ncol = ((PVCTDEF)Tdbp->GetDef())->MakeFnPattern(Colfn);
       } // endif Colfn
 
     To_File = filename;
 
     for (i = 0; i < Ncol; i++) {
-      snprintf(filename, _MAX_PATH, Colfn, i+1);
+      MakeColumnFn(filename, Colfn, i+1);
       len += TXTFAM::GetFileLength(g);
       } // endfor i
 
@@ -219,9 +242,13 @@ int VCTFAM::GetBlockInfo(PGLOBAL g)
     snprintf(g->Message, sizeof(g->Message), "MaxRec=%d doesn't match MaxBlk=%d Nrec=%d",
                         vh.MaxRec, MaxBlk, Nrec);
     n = -1;
+  } else if (vh.NumRec < 0 || vh.NumRec > (BIGINT)MaxBlk * Nrec) {
+    snprintf(g->Message, sizeof(g->Message), "Invalid NumRec=%d in header file %s",
+                        vh.NumRec, filename);
+    n = -1;
   } else {
-    Block = (vh.NumRec > 0) ? (vh.NumRec + Nrec - 1) / Nrec : 0;
-    Last  = (vh.NumRec + Nrec - 1) % Nrec + 1;
+    Block = (vh.NumRec > 0) ? (int)(((BIGINT)vh.NumRec + Nrec - 1) / Nrec) : 0;
+    Last  = (int)(((BIGINT)vh.NumRec + Nrec - 1) % Nrec) + 1;
   } // endif s
 
   close(h);
@@ -321,13 +348,13 @@ int VCTFAM::Cardinality(PGLOBAL g)
 
       if (!Colfn) {
         // Prepare the column file name pattern
-        Colfn = (char*)PlugSubAlloc(g, NULL, _MAX_PATH);
+        Colfn = (char*)PlugSubAlloc(g, NULL, _MAX_PATH + 1);
         Ncol = ((VCTDEF*)Tdbp->GetDef())->MakeFnPattern(Colfn);
         } // endif Colfn
 
       // Use the first column file to calculate the cardinality
       clen = cdp->GetClen();
-      snprintf(filename, _MAX_PATH, Colfn, 1);
+      MakeColumnFn(filename, Colfn, 1);
       To_File = filename;
       len = TXTFAM::GetFileLength(g);
       To_File = savfn;
@@ -345,8 +372,8 @@ int VCTFAM::Cardinality(PGLOBAL g)
         card = 0;
 
       // Set number of blocks for later use
-      Block = (card > 0) ? (card + Nrec - 1) / Nrec : 0;
-      Last = (card + Nrec - 1) % Nrec + 1;
+      Block = (card > 0) ? (int)(((BIGINT)card + Nrec - 1) / Nrec) : 0;
+      Last = (int)(((BIGINT)card + Nrec - 1) % Nrec) + 1;
       return card;
     } else {
       // Vector table having Block and Last info in a Header (file)
@@ -389,7 +416,11 @@ bool VCTFAM::MakeEmptyFile(PGLOBAL g, PCSZ fn)
 
   n = (Header == 1 || Header == 3) ? sizeof(VECHEADER) : 0;
 
-  if (lseek(h, n + MaxBlk * Nrec * Lrecl - 1, SEEK_SET) < 0)
+#if defined(_WIN32)
+  if (_lseeki64(h, n + (BIGINT)MaxBlk * Nrec * Lrecl - 1, SEEK_SET) < 0)
+#else   // !_WIN32
+  if (lseek(h, (off_t)(n + (BIGINT)MaxBlk * Nrec * Lrecl - 1), SEEK_SET) < 0)
+#endif  // !_WIN32
     goto err;
 
   // This actually fills the empty file
@@ -536,13 +567,13 @@ bool VCTFAM::AllocateBuffer(PGLOBAL g)
 
       for (cdp = defp->GetCols(); cdp; i++, cdp = cdp->GetNext()) {
         Clens[i] = cdp->GetClen();
-        Deplac[i] = Headlen + cdp->GetPoff() * n * Nrec;
+        Deplac[i] = MulInt(Headlen + (BIGINT)MulInt(cdp->GetPoff(), n) * Nrec, 1);
         Isnum[i] = IsTypeNum(cdp->GetType());
         Buflen = MY_MAX(Buflen, cdp->GetClen());
         } // endfor cdp
 
       if (!UseTemp || MaxBlk) {
-        Buflen *= Nrec;
+        Buflen = MulInt(Buflen, Nrec);
         To_Buf = (char*)PlugSubAlloc(g, NULL, Buflen);
       } else
         NewBlock = (char*)PlugSubAlloc(g, NULL, Blksize);
@@ -845,13 +876,13 @@ int VCTFAM::DeleteRecords(PGLOBAL g, int irc)
         /*  Remove extra blocks.                                       */
         /***************************************************************/
 #if defined(UNIX)
-        if (ftruncate(h, (off_t)(Headlen + Block * Blksize))) {
+        if (ftruncate(h, (off_t)(Headlen + (BIGINT)Block * Blksize))) {
           snprintf(g->Message, sizeof(g->Message), MSG(TRUNCATE_ERROR), strerror(errno));
           close(h);
           return RC_FX;
           } // endif
 #else
-        if (chsize(h, Headlen + Block * Blksize)) {
+        if (_chsize_s(h, Headlen + (BIGINT)Block * Blksize)) {
           snprintf(g->Message, sizeof(g->Message), MSG(CHSIZE_ERROR), strerror(errno));
           close(h);
           return RC_FX;
@@ -918,7 +949,8 @@ bool VCTFAM::OpenTempFile(PGLOBAL g)
 /***********************************************************************/
 bool VCTFAM::MoveIntermediateLines(PGLOBAL g, bool *b)
   {
-  int    i, dep, off;
+  int    i;
+  BIGINT dep, off;
   int    n;
   bool   eof = (b) ? *b : false;
   size_t req, len;
@@ -935,16 +967,16 @@ bool VCTFAM::MoveIntermediateLines(PGLOBAL g, bool *b)
     if (req) for (i = 0; i < Ncol; i++) {
       if (MaxBlk) {
         dep = Deplac[i];
-        off = Spos * Clens[i];
+        off = (BIGINT)Spos * Clens[i];
       } else {
         if (UseTemp)
           To_Buf = NewBlock + Deplac[i] + (Tpos % Nrec) * Clens[i];
 
-        dep = Deplac[i] + (Spos / Nrec) * Blksize;
+        dep = Deplac[i] + (BIGINT)(Spos / Nrec) * Blksize;
         off = (Spos % Nrec) * Clens[i];
       } // endif MaxBlk
 
-      if (fseek(Stream, dep + off, SEEK_SET)) {
+      if (fseeko(Stream, dep + off, SEEK_SET)) {
         snprintf(g->Message, sizeof(g->Message), MSG(READ_SEEK_ERROR), strerror(errno));
         return true;
         } // endif
@@ -962,13 +994,13 @@ bool VCTFAM::MoveIntermediateLines(PGLOBAL g, bool *b)
       if (!UseTemp || MaxBlk) {
         if (MaxBlk) {
           dep = Deplac[i];
-          off = Tpos * Clens[i];
+          off = (BIGINT)Tpos * Clens[i];
         } else {
-          dep = Deplac[i] + (Tpos / Nrec) * Blksize;
+          dep = Deplac[i] + (BIGINT)(Tpos / Nrec) * Blksize;
           off = (Tpos % Nrec) * Clens[i];
         } // endif MaxBlk
 
-        if (fseek(T_Stream, dep + off, SEEK_SET)) {
+        if (fseeko(T_Stream, dep + off, SEEK_SET)) {
           snprintf(g->Message, sizeof(g->Message), MSG(WRITE_SEEK_ERR), strerror(errno));
           return true;
           } // endif
@@ -1024,7 +1056,8 @@ bool VCTFAM::MoveIntermediateLines(PGLOBAL g, bool *b)
 /***********************************************************************/
 bool VCTFAM::CleanUnusedSpace(PGLOBAL g)
   {
-  int     i, dep;
+  int     i;
+  BIGINT  dep;
   int    n;
   size_t  req, len;
 
@@ -1037,13 +1070,13 @@ bool VCTFAM::CleanUnusedSpace(PGLOBAL g)
     if (!(n = Nrec - Last))
       return false;
 
-    dep = (Block - 1) * Blksize;
+    dep = (BIGINT)(Block - 1) * Blksize;
     req = (size_t)n;
 
     for (i = 0; i < Ncol; i++) {
       memset(To_Buf, (Isnum[i]) ? 0 : ' ', n * Clens[i]);
 
-      if (fseek(Stream, dep + Deplac[i] + Last * Clens[i], SEEK_SET)) {
+      if (fseeko(Stream, dep + Deplac[i] + Last * Clens[i], SEEK_SET)) {
         snprintf(g->Message, sizeof(g->Message), MSG(WRITE_SEEK_ERR), strerror(errno));
         return true;
         } // endif
@@ -1065,7 +1098,7 @@ bool VCTFAM::CleanUnusedSpace(PGLOBAL g)
     memset(To_Buf, 0, Buflen);
 
     for (i = 0; i < Ncol; i++) {
-      if (fseek(T_Stream, Deplac[i] + Tpos * Clens[i], SEEK_SET)) {
+      if (fseeko(T_Stream, Deplac[i] + (BIGINT)Tpos * Clens[i], SEEK_SET)) {
         snprintf(g->Message, sizeof(g->Message), MSG(WRITE_SEEK_ERR), strerror(errno));
         return true;
         } // endif
@@ -1209,22 +1242,23 @@ void VCTFAM::Rewind(void)
 /***********************************************************************/
 bool VCTFAM::ReadBlock(PGLOBAL g, PVCTCOL colp)
   {
-  int     len;
+  BIGINT  len;
   size_t  n;
 
   /*********************************************************************/
   /*  Calculate the offset and size of the block to read.              */
   /*********************************************************************/
   if (MaxBlk)                                 // True vector format
-    len = Headlen + Nrec * (colp->Deplac * MaxBlk + colp->Clen * CurBlk);
+    len = Headlen + Nrec * ((BIGINT)colp->Deplac * MaxBlk
+                          + (BIGINT)colp->Clen * CurBlk);
   else                                        // Blocked vector format
-    len = Nrec * (colp->Deplac + Lrecl * CurBlk);
+    len = Nrec * (colp->Deplac + (BIGINT)Lrecl * CurBlk);
 
   if (trace(1))
-    htrc("len=%d Nrec=%d Deplac=%d Lrecl=%d CurBlk=%d maxblk=%d\n",
+    htrc("len=%lld Nrec=%d Deplac=%d Lrecl=%d CurBlk=%d maxblk=%d\n",
           len, Nrec, colp->Deplac, Lrecl, CurBlk, MaxBlk);
 
-  if (fseek(Stream, len, SEEK_SET)) {
+  if (fseeko(Stream, len, SEEK_SET)) {
     snprintf(g->Message, sizeof(g->Message), MSG(FSEEK_ERROR), strerror(errno));
     return true;
     } // endif
@@ -1259,7 +1293,7 @@ bool VCTFAM::ReadBlock(PGLOBAL g, PVCTCOL colp)
 /***********************************************************************/
 bool VCTFAM::WriteBlock(PGLOBAL g, PVCTCOL colp)
   {
-  int   len;
+  BIGINT len;
   size_t n;
 
   /*********************************************************************/
@@ -1267,15 +1301,16 @@ bool VCTFAM::WriteBlock(PGLOBAL g, PVCTCOL colp)
   /*********************************************************************/
   if (MaxBlk)                               // File has Vector format
     len = Headlen
-        + Nrec * (colp->Deplac * MaxBlk + colp->Clen * colp->ColBlk);
+        + Nrec * ((BIGINT)colp->Deplac * MaxBlk
+                + (BIGINT)colp->Clen * colp->ColBlk);
   else                                      // Old VCT format
-    len = Nrec * (colp->Deplac + Lrecl * colp->ColBlk);
+    len = Nrec * (colp->Deplac + (BIGINT)Lrecl * colp->ColBlk);
 
   if (trace(1))
-    htrc("modif=%d len=%d Nrec=%d Deplac=%d Lrecl=%d colblk=%d\n",
+    htrc("modif=%d len=%lld Nrec=%d Deplac=%d Lrecl=%d colblk=%d\n",
           Modif, len, Nrec, colp->Deplac, Lrecl, colp->ColBlk);
 
-  if (fseek(T_Stream, len, SEEK_SET)) {
+  if (fseeko(T_Stream, len, SEEK_SET)) {
     snprintf(g->Message, sizeof(g->Message), MSG(FSEEK_ERROR), strerror(errno));
     return true;
     } // endif
@@ -1432,7 +1467,7 @@ bool VCMFAM::OpenTableFile(PGLOBAL g)
 		len = (size_t)mm.lenL;
 
 		if (mm.lenH)
-			len += ((size_t)mm.lenH * 0x000000001LL);
+			len += (size_t)((ulonglong)mm.lenH << 32);
 
 		Memory = (char *)mm.memory;
 
@@ -1517,7 +1552,7 @@ bool VCMFAM::AllocateBuffer(PGLOBAL g)
       Isnum[i] = IsTypeNum(cdp->GetType());
       } // endif b
 
-    Memcol[i] = Memory + Headlen + cdp->GetPoff() * m * Nrec;
+    Memcol[i] = Memory + Headlen + (ptrdiff_t)cdp->GetPoff() * m * Nrec;
     } // endfor cdp
 
   for (cp = (PVCTCOL)Tdbp->GetColumns(); cp; cp = (PVCTCOL)cp->Next)
@@ -1651,7 +1686,7 @@ int VCMFAM::DeleteRecords(PGLOBAL g, int irc)
     /*******************************************************************/
     /*  Last call after EOF has been reached.                          */
     /*******************************************************************/
-    int i, m, n;
+    int i, n;
 
     /*******************************************************************/
     /*  Reset the Block and Last values for TDBVCT::MakeBlockValues.   */
@@ -1663,7 +1698,7 @@ int VCMFAM::DeleteRecords(PGLOBAL g, int irc)
       PFBLOCK fp = To_Fb;
 
       // Clean the unused part of the last block
-      m = (Block - 1) * Blksize;
+      ptrdiff_t m = (ptrdiff_t)(Block - 1) * Blksize;
       n = Nrec - Last;
 
       for (i = 0; i < Ncol; i++)
@@ -1676,12 +1711,13 @@ int VCMFAM::DeleteRecords(PGLOBAL g, int irc)
       fp->Count = 0;                            // Avoid doing it twice
 
       // Remove extra blocks
-      n = Block * Blksize;
+      BIGINT size = (BIGINT)Block * Blksize;
 
 #if defined(_WIN32)
-      DWORD drc = SetFilePointer(fp->Handle, n, NULL, FILE_BEGIN);
+      LONG  high = (LONG)(size >> 32);
+      DWORD drc = SetFilePointer(fp->Handle, (LONG)size, &high, FILE_BEGIN);
 
-      if (drc == 0xFFFFFFFF) {
+      if (drc == 0xFFFFFFFF && GetLastError() != NO_ERROR) {
         snprintf(g->Message, sizeof(g->Message), MSG(FUNCTION_ERROR),
                             "SetFilePointer", GetLastError());
         CloseHandle(fp->Handle);
@@ -1689,7 +1725,7 @@ int VCMFAM::DeleteRecords(PGLOBAL g, int irc)
         } // endif
 
       if (trace(1))
-        htrc("done, Tpos=%p newsize=%d drc=%d\n", Tpos, n, drc);
+        htrc("done, Tpos=%p newsize=%lld drc=%d\n", Tpos, size, drc);
 
       if (!SetEndOfFile(fp->Handle)) {
         snprintf(g->Message, sizeof(g->Message), MSG(FUNCTION_ERROR),
@@ -1700,7 +1736,7 @@ int VCMFAM::DeleteRecords(PGLOBAL g, int irc)
 
       CloseHandle(fp->Handle);
 #else    // UNIX
-      if (ftruncate(fp->Handle, (off_t)n)) {
+      if (ftruncate(fp->Handle, (off_t)size)) {
         snprintf(g->Message, sizeof(g->Message), MSG(TRUNCATE_ERROR), strerror(errno));
         close(fp->Handle);
         return RC_FX;
@@ -1712,7 +1748,8 @@ int VCMFAM::DeleteRecords(PGLOBAL g, int irc)
       // True vector table, Table file size does not change.
       // Just clean the unused part of the file.
       for (n = Fpos - Tpos, i = 0; i < Ncol; i++)
-        memset(Memcol[i] + Tpos * Clens[i], 0, n * Clens[i]);
+        memset(Memcol[i] + (ptrdiff_t)Tpos * Clens[i], 0,
+               (size_t)n * Clens[i]);
 
     // Reset Last and Block values in the catalog
     PlugCloseFile(g, To_Fb);      // in case of Header
@@ -1744,8 +1781,8 @@ bool VCMFAM::MoveIntermediateLines(PGLOBAL, bool *)
         req = (size_t)MY_MIN(n, Nrec - MY_MAX(soff, toff));
 
         for (i = 0; i < Ncol; i++) {
-          ps = Memcol[i] + (Spos / Nrec) * Blksize + soff * Clens[i];
-          pt = Memcol[i] + (Tpos / Nrec) * Blksize + toff * Clens[i];
+          ps = Memcol[i] + (ptrdiff_t)(Spos / Nrec) * Blksize + soff * Clens[i];
+          pt = Memcol[i] + (ptrdiff_t)(Tpos / Nrec) * Blksize + toff * Clens[i];
           memmove(pt, ps, req * Clens[i]);
           } // endfor i
 
@@ -1757,7 +1794,8 @@ bool VCMFAM::MoveIntermediateLines(PGLOBAL, bool *)
       // True vector format, all is simple...
       for (i = 0; i < Ncol; i++) {
         m = Clens[i];
-        memmove(Memcol[i] + Tpos * m, Memcol[i] + Spos * m, n * m);
+        memmove(Memcol[i] + (ptrdiff_t)Tpos * m, Memcol[i] + (ptrdiff_t)Spos * m,
+                (size_t)n * m);
         } // endfor i
 
       Tpos += n;
@@ -1818,7 +1856,7 @@ bool VCMFAM::ReadBlock(PGLOBAL, PVCTCOL colp)
   /*********************************************************************/
   /*  Calculate the start position of the column block to read.        */
   /*********************************************************************/
-  mempos = Memcol[i] + n * CurBlk;
+  mempos = Memcol[i] + (ptrdiff_t)n * CurBlk;
 
   if (trace(1))
     htrc("mempos=%p i=%d Nrec=%d Clen=%d CurBlk=%d\n",
@@ -1849,7 +1887,7 @@ bool VCMFAM::WriteBlock(PGLOBAL, PVCTCOL colp __attribute__((unused)))
   /*********************************************************************/
   /*  Calculate the offset and size of the block to write.             */
   /*********************************************************************/
-  mempos = Memcol[i] + n * CurBlk;
+  mempos = Memcol[i] + (ptrdiff_t)n * CurBlk;
 
   if (trace(1))
     htrc("modif=%d mempos=%p i=%d Nrec=%d Clen=%d colblk=%d\n",
@@ -1945,7 +1983,7 @@ bool VECFAM::OpenTableFile(PGLOBAL g)
   /*********************************************************************/
   if (!Colfn) {
     // Prepare the column file name pattern and set Ncol
-    Colfn = (char*)PlugSubAlloc(g, NULL, _MAX_PATH);
+    Colfn = (char*)PlugSubAlloc(g, NULL, _MAX_PATH + 1);
     Ncol = ((VCTDEF*)Tdbp->GetDef())->MakeFnPattern(Colfn);
     } // endif Colfn
 
@@ -2013,7 +2051,7 @@ bool VECFAM::OpenColumnFile(PGLOBAL g, PCSZ opmode, int i)
   char    filename[_MAX_PATH];
   PDBUSER dup = PlgGetUser(g);
 
-  snprintf(filename, _MAX_PATH, Colfn, i+1);
+  MakeColumnFn(filename, Colfn, i+1);
 
   if (!(Streams[i] = PlugOpenFile(g, filename, opmode))) {
     if (trace(1))
@@ -2063,7 +2101,7 @@ bool VECFAM::AllocateBuffer(PGLOBAL g)
 
     for (i = 0; cdp && i < Ncol; i++, cdp = cdp->GetNext()) {
       Clens[i] = cdp->GetClen();
-      To_Bufs[i] = PlugSubAlloc(g, NULL, Nrec * Clens[i]);
+      To_Bufs[i] = PlugSubAlloc(g, NULL, MulInt(Nrec, Clens[i]));
 
       if (cdp->GetType() == TYPE_STRING)
         memset(To_Bufs[i], ' ', Nrec * Clens[i]);
@@ -2082,11 +2120,11 @@ bool VECFAM::AllocateBuffer(PGLOBAL g)
     if (UseTemp || mode == MODE_DELETE) {
       // Allocate all that is needed to move lines and make Temp
       if (UseTemp) {
-        Tempat = (char*)PlugSubAlloc(g, NULL, _MAX_PATH);
-        safe_strcpy(Tempat, _MAX_PATH, Colfn);
-        PlugSetPath(Tempat, Tempat, Tdbp->GetPath());
-        PlugRemoveType(Tempat, Tempat);
-        safe_strcat(Tempat, _MAX_PATH, ".t");
+        size_t len = strlen(Colfn) + 1;
+
+        Tempat = (char*)PlugSubAlloc(g, NULL, len + sizeof(".t"));
+        memcpy(Tempat, Colfn, len);
+        strcpy(Tempat + len, ".t");
         T_Fbs = (PFBLOCK *)PlugSubAlloc(g, NULL, Ncol * sizeof(PFBLOCK));
         } // endif UseTemp
 
@@ -2118,7 +2156,7 @@ bool VECFAM::AllocateBuffer(PGLOBAL g)
         InitUpdate = true;         // To be initialized
       } // endif mode
 
-      To_Buf = (char*)PlugSubAlloc(g, NULL, Buflen * Nrec);
+      To_Buf = (char*)PlugSubAlloc(g, NULL, MulInt(Buflen, Nrec));
       } // endif mode
 
     // Finally allocate column buffers for all modes
@@ -2279,7 +2317,7 @@ int VECFAM::DeleteRecords(PGLOBAL g, int irc)
       int  h;                            // File handle, return code
 
       for (int i = 0; i < Ncol; i++) {
-        snprintf(filename, _MAX_PATH, Colfn, i + 1);
+        MakeColumnFn(filename, Colfn, i + 1);
         /*rc =*/ PlugCloseFile(g, To_Fbs[i]);
 
         if ((h= global_open(g, MSGID_OPEN_STRERROR, filename, O_WRONLY)) <= 0)
@@ -2289,13 +2327,13 @@ int VECFAM::DeleteRecords(PGLOBAL g, int irc)
         /*  Remove extra records.                                      */
         /***************************************************************/
 #if defined(UNIX)
-        if (ftruncate(h, (off_t)(Tpos * Clens[i]))) {
+        if (ftruncate(h, (off_t)((BIGINT)Tpos * Clens[i]))) {
           snprintf(g->Message, sizeof(g->Message), MSG(TRUNCATE_ERROR), strerror(errno));
           close(h);
           return RC_FX;
           } // endif
 #else
-        if (chsize(h, Tpos * Clens[i])) {
+        if (_chsize_s(h, (BIGINT)Tpos * Clens[i])) {
           snprintf(g->Message, sizeof(g->Message), MSG(CHSIZE_ERROR), strerror(errno));
           close(h);
           return RC_FX;
@@ -2339,7 +2377,7 @@ bool VECFAM::OpenTempFile(PGLOBAL g)
       /*****************************************************************/
       /*  Open the temporary file, Spos is at the beginning of file.   */
       /*****************************************************************/
-      snprintf(tempname, _MAX_PATH, Tempat, i+1);
+      MakeColumnFn(tempname, Tempat, i+1);
 
       if (!(T_Streams[i] = PlugOpenFile(g, tempname, "wb"))) {
         if (trace(1))
@@ -2394,7 +2432,7 @@ bool VECFAM::MoveIntermediateLines(PGLOBAL g, bool *)
         continue;             // Non updated column
 
       if (!UseTemp || !b)
-        if (fseek(Streams[i], Spos * Clens[i], SEEK_SET)) {
+        if (fseeko(Streams[i], (BIGINT)Spos * Clens[i], SEEK_SET)) {
           snprintf(g->Message, sizeof(g->Message), MSG(READ_SEEK_ERROR), strerror(errno));
           return true;
           } // endif
@@ -2410,7 +2448,7 @@ bool VECFAM::MoveIntermediateLines(PGLOBAL g, bool *)
         } // endif len
 
       if (!UseTemp)
-        if (fseek(T_Streams[i], Tpos * Clens[i], SEEK_SET)) {
+        if (fseeko(T_Streams[i], (BIGINT)Tpos * Clens[i], SEEK_SET)) {
           snprintf(g->Message, sizeof(g->Message), MSG(WRITE_SEEK_ERR), strerror(errno));
           return true;
           } // endif
@@ -2458,7 +2496,7 @@ int VECFAM::RenameTempFile(PGLOBAL g)
     tempname = (char*)T_Fbs[i]->Fname;
 
     if (!Abort) {
-      snprintf(filename, _MAX_PATH, Colfn, i+1);
+      MakeColumnFn(filename, Colfn, i+1);
       PlugSetPath(filename, filename, Tdbp->GetPath());
       PlugRemoveType(filetemp, filename);
       safe_strcat(filetemp, sizeof(filetemp), ".ttt");
@@ -2562,20 +2600,21 @@ void VECFAM::CloseTableFile(PGLOBAL g, bool abort)
 /***********************************************************************/
 bool VECFAM::ReadBlock(PGLOBAL g, PVCTCOL colp)
   {
-  int     i, len;
+  int     i;
+  BIGINT  len;
   size_t  n;
 
   /*********************************************************************/
   /*  Calculate the offset and size of the block to read.              */
   /*********************************************************************/
-  len = Nrec * colp->Clen * CurBlk;
+  len = (BIGINT)Nrec * colp->Clen * CurBlk;
   i = colp->Index - 1;
 
   if (trace(1))
-    htrc("len=%d i=%d Nrec=%d Deplac=%d Lrecl=%d CurBlk=%d\n",
+    htrc("len=%lld i=%d Nrec=%d Deplac=%d Lrecl=%d CurBlk=%d\n",
           len, i, Nrec, colp->Deplac, Lrecl, CurBlk);
 
-  if (fseek(Streams[i], len, SEEK_SET)) {
+  if (fseeko(Streams[i], len, SEEK_SET)) {
     snprintf(g->Message, sizeof(g->Message), MSG(FSEEK_ERROR), strerror(errno));
     return true;
     } // endif
@@ -2586,7 +2625,7 @@ bool VECFAM::ReadBlock(PGLOBAL g, PVCTCOL colp)
   if (n != (size_t)Nrec && (CurBlk+1 != Block || n != (size_t)Last)) {
     char fn[_MAX_PATH];
 
-    snprintf(fn, _MAX_PATH, Colfn, colp->Index);
+    MakeColumnFn(fn, Colfn, colp->Index);
 #if defined(_WIN32)
     if (feof(Streams[i]))
 #else   // !_WIN32
@@ -2617,21 +2656,22 @@ bool VECFAM::ReadBlock(PGLOBAL g, PVCTCOL colp)
 /***********************************************************************/
 bool VECFAM::WriteBlock(PGLOBAL g, PVCTCOL colp)
   {
-  int   i, len;
+  int   i;
+  BIGINT len;
   size_t n;
 
   /*********************************************************************/
   /*  Calculate the offset and size of the block to write.             */
   /*********************************************************************/
-  len = Nrec * colp->Clen * colp->ColBlk;
+  len = (BIGINT)Nrec * colp->Clen * colp->ColBlk;
   i = colp->Index - 1;
 
   if (trace(1))
-    htrc("modif=%d len=%d i=%d Nrec=%d Deplac=%d Lrecl=%d colblk=%d\n",
+    htrc("modif=%d len=%lld i=%d Nrec=%d Deplac=%d Lrecl=%d colblk=%d\n",
           Modif, len, i, Nrec, colp->Deplac, Lrecl, colp->ColBlk);
 
   if (Tdbp->GetMode() == MODE_UPDATE && !UseTemp)
-    if (fseek(T_Streams[i], len, SEEK_SET)) {
+    if (fseeko(T_Streams[i], len, SEEK_SET)) {
       snprintf(g->Message, sizeof(g->Message), MSG(FSEEK_ERROR), strerror(errno));
       return true;
       } // endif
@@ -2646,7 +2686,7 @@ bool VECFAM::WriteBlock(PGLOBAL g, PVCTCOL colp)
                             (size_t)colp->Clen, n, T_Streams[i])) {
     char fn[_MAX_PATH];
 
-    snprintf(fn, _MAX_PATH, (UseTemp) ? Tempat : Colfn, colp->Index);
+    MakeColumnFn(fn, (UseTemp) ? Tempat : Colfn, colp->Index);
     snprintf(g->Message, sizeof(g->Message), MSG(WRITE_STRERROR), fn, strerror(errno));
 
     if (trace(1))
@@ -2708,7 +2748,7 @@ bool VMPFAM::OpenTableFile(PGLOBAL g)
   /*********************************************************************/
   if (!Colfn) {
     // Prepare the column file name pattern
-    Colfn = (char*)PlugSubAlloc(g, NULL, _MAX_PATH);
+    Colfn = (char*)PlugSubAlloc(g, NULL, _MAX_PATH + 1);
     Ncol = ((VCTDEF*)Tdbp->GetDef())->MakeFnPattern(Colfn);
     } // endif Colfn
 
@@ -2780,7 +2820,7 @@ bool VMPFAM::MapColumnFile(PGLOBAL g, MODE mode, int i)
   PFBLOCK fp;
   PDBUSER dup = PlgGetUser(g);
 
-  snprintf(filename, _MAX_PATH, Colfn, i+1);
+  MakeColumnFn(filename, Colfn, i+1);
 
   /*********************************************************************/
   /*  The whole file will be mapped so we can use it as                */
@@ -2831,7 +2871,7 @@ bool VMPFAM::MapColumnFile(PGLOBAL g, MODE mode, int i)
 		len = (size_t)mm.lenL;
 
 		if (mm.lenH)
-			len += ((size_t)mm.lenH * 0x000000001LL);
+			len += (size_t)((ulonglong)mm.lenH << 32);
 
 		Memcol[i] = (char *)mm.memory;
 
@@ -2947,7 +2987,8 @@ int VMPFAM::DeleteRecords(PGLOBAL g, int irc)
     /*******************************************************************/
     for (i = 0; i < Ncol; i++) {
       m = Clens[i];
-      memmove(Memcol[i] + Tpos * m, Memcol[i] + Spos * m, m * n);
+      memmove(Memcol[i] + (ptrdiff_t)Tpos * m, Memcol[i] + (ptrdiff_t)Spos * m,
+              (size_t)m * n);
       } // endif i
 
     Tpos += n;
@@ -2985,12 +3026,13 @@ int VMPFAM::DeleteRecords(PGLOBAL g, int irc)
       /*****************************************************************/
       /*  Remove extra records.                                        */
       /*****************************************************************/
-      n = Tpos * Clens[i];
+      BIGINT size = (BIGINT)Tpos * Clens[i];
 
 #if defined(_WIN32)
-      DWORD drc = SetFilePointer(fp->Handle, n, NULL, FILE_BEGIN);
+      LONG  high = (LONG)(size >> 32);
+      DWORD drc = SetFilePointer(fp->Handle, (LONG)size, &high, FILE_BEGIN);
 
-      if (drc == 0xFFFFFFFF) {
+      if (drc == 0xFFFFFFFF && GetLastError() != NO_ERROR) {
         snprintf(g->Message, sizeof(g->Message), MSG(FUNCTION_ERROR),
                             "SetFilePointer", GetLastError());
         CloseHandle(fp->Handle);
@@ -2998,7 +3040,7 @@ int VMPFAM::DeleteRecords(PGLOBAL g, int irc)
         } // endif
 
       if (trace(1))
-        htrc("done, Tpos=%p newsize=%d drc=%d\n", Tpos, n, drc);
+        htrc("done, Tpos=%p newsize=%lld drc=%d\n", Tpos, size, drc);
 
       if (!SetEndOfFile(fp->Handle)) {
         snprintf(g->Message, sizeof(g->Message), MSG(FUNCTION_ERROR),
@@ -3009,7 +3051,7 @@ int VMPFAM::DeleteRecords(PGLOBAL g, int irc)
 
       CloseHandle(fp->Handle);
 #else    // UNIX
-      if (ftruncate(fp->Handle, (off_t)n)) {
+      if (ftruncate(fp->Handle, (off_t)size)) {
         snprintf(g->Message, sizeof(g->Message), MSG(TRUNCATE_ERROR), strerror(errno));
         close(fp->Handle);
         return RC_FX;
@@ -3260,9 +3302,13 @@ int BGVFAM::GetBlockInfo(PGLOBAL g)
     snprintf(g->Message, sizeof(g->Message), "MaxRec=%d doesn't match MaxBlk=%d Nrec=%d",
                         vh.MaxRec, MaxBlk, Nrec);
     n = -1;
+  } else if (vh.NumRec < 0 || vh.NumRec > (BIGINT)MaxBlk * Nrec) {
+    snprintf(g->Message, sizeof(g->Message), "Invalid NumRec=%d in header file %s",
+                        vh.NumRec, filename);
+    n = -1;
   } else {
-    Block = (vh.NumRec > 0) ? (vh.NumRec + Nrec - 1) / Nrec : 0;
-    Last  = (vh.NumRec + Nrec - 1) % Nrec + 1;
+    Block = (vh.NumRec > 0) ? (int)(((BIGINT)vh.NumRec + Nrec - 1) / Nrec) : 0;
+    Last  = (int)(((BIGINT)vh.NumRec + Nrec - 1) % Nrec) + 1;
 
     if (trace(1))
       htrc("Block=%d Last=%d\n", Block, Last);
@@ -3714,9 +3760,9 @@ bool BGVFAM::AllocateBuffer(PGLOBAL g)
       for (cdp = defp->GetCols(); cdp; i++, cdp = cdp->GetNext()) {
         if (MaxBlk)
           BigDep[i] = (BIGINT)Headlen
-                    + (BIGINT)(cdp->GetPoff() * Nrec) * (BIGINT)MaxBlk;
+                    + (BIGINT)MulInt(cdp->GetPoff(), Nrec) * (BIGINT)MaxBlk;
         else
-          Deplac[i] = cdp->GetPoff() * Nrec;
+          Deplac[i] = MulInt(cdp->GetPoff(), Nrec);
 
         Clens[i] = cdp->GetClen();
         Isnum[i] = IsTypeNum(cdp->GetType());
@@ -3724,7 +3770,7 @@ bool BGVFAM::AllocateBuffer(PGLOBAL g)
         } // endfor cdp
 
       if (!UseTemp || MaxBlk) {
-        Buflen *= Nrec;
+        Buflen = MulInt(Buflen, Nrec);
         To_Buf = (char*)PlugSubAlloc(g, NULL, Buflen);
       } else
         NewBlock = (char*)PlugSubAlloc(g, NULL, Blksize);
@@ -3928,7 +3974,7 @@ int BGVFAM::DeleteRecords(PGLOBAL g, int irc)
           return RC_FX;
           } // endif error
 #else   // !_WIN32
-        if (ftruncate64(Hfile, (BIGINT)(Tpos * Lrecl))) {
+        if (ftruncate64(Hfile, (BIGINT)Tpos * Lrecl)) {
           snprintf(g->Message, sizeof(g->Message), MSG(TRUNCATE_ERROR), strerror(errno));
           return RC_FX;
           } // endif
@@ -4109,7 +4155,7 @@ bool BGVFAM::CleanUnusedSpace(PGLOBAL g)
     if (!(n = Nrec - Last))
       return false;
 
-    dep = (BIGINT)((Block - 1) * Blksize);
+    dep = (BIGINT)(Block - 1) * Blksize;
 
     for (i = 0; i < Ncol; i++) {
       memset(To_Buf, (Isnum[i]) ? 0 : ' ', n * Clens[i]);

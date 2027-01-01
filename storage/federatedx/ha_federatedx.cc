@@ -1,6 +1,6 @@
 /*
 Copyright (c) 2008-2009, Patrick Galbraith & Antony Curtis
-Copyright (c) 2020, 2022, MariaDB Corporation.
+Copyright (c) 2020, 2026, MariaDB plc.
 All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
@@ -2984,6 +2984,13 @@ int ha_federatedx::read_next(uchar *buf, FEDERATEDX_IO_RESULT *result)
   if ((retval= txn->acquire(share, ha_thd(), TRUE, &io)))
     DBUG_RETURN(retval);
 
+  if (io->get_num_fields(result) != table->s->fields)
+  {
+    remote_error_number= ER_TABLE_DEF_CHANGED;
+    strmake_buf(remote_error_buf, "Wrong number of columns in the result");
+    DBUG_RETURN(HA_FEDERATEDX_ERROR_WITH_REMOTE_SYSTEM);
+  }
+
   /* Fetch a row, insert it back in a row format. */
   if (!(row= io->fetch_row(result, &current)))
     DBUG_RETURN(HA_ERR_END_OF_FILE);
@@ -3711,7 +3718,8 @@ int ha_federatedx::discover_assisted(handlerton *hton, THD* thd,
   if (!((res= mysql_store_result(&mysql))))
     goto err1;
 
-  if (!(rdata= mysql_fetch_row(res)) || !((rlen= mysql_fetch_lengths(res))))
+  if (mysql_num_fields(res) < 2 ||
+      !(rdata= mysql_fetch_row(res)) || !((rlen= mysql_fetch_lengths(res))))
     goto err2;
 
   query.copy(rdata[1], rlen[1], cs);

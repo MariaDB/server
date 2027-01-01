@@ -1833,6 +1833,7 @@ json_arrayagg(c order by c)
 Warnings:
 Warning	1260	Row 3 was cut by JSON_ARRAYAGG()
 drop temporary table t;
+set group_concat_max_len= default;
 # End of 10.6 tests
 SELECT json_extract(t.j, '$')
 FROM (SELECT json_extract('["a",1]', '$') AS j) AS t;
@@ -3549,6 +3550,54 @@ v
 {}
 SET NAMES default;
 DROP TABLE t1, t2;
+#
+# MDEV-40546 ASAN : stack-use-after-return in strings/ctype-latin1.c | my_mb_wc_latin1 | json_escape
+#
+create table t1 (a int, b int);
+insert into t1 values (1,10),(null,20),(3,30);
+select json_objectagg(cast(a as char), b) as j from t1;
+j
+{"1":10, "3":30}
+# the key does not fit into the stack buffer
+select json_objectagg(cast(unhex(repeat('41', 2000)) as char), b) =
+concat('{"', repeat('A', 2000), '":10}') as j from t1 where a=1;
+j
+1
+drop table t1;
+#
+# MDEV-40668 JSON functions read freed memory when another argument reassigns the document argument's SP variable
+#
+create function f1(inout p longtext, r varchar(100)) returns varchar(100)
+begin
+set p= repeat('Y', 8192);
+return r;
+end$$
+create procedure p1()
+begin
+declare doc longtext default concat('{"a":"', repeat('x', 50), '","c":1}');
+declare t, r longtext;
+set t= doc; set r= json_insert(t, '$.b', f1(t, 'v')); select r;
+set t= doc; set r= json_remove(t, f1(t, '$.c')); select r;
+set t= doc; set r= json_value(t, f1(t, '$.a')); select r;
+set t= doc; set r= json_search(t, 'one', f1(t, 'x%')); select r;
+set t= doc; set r= json_length(t, f1(t, '$')); select r;
+set t= doc; set r= json_contains(t, f1(t, '1'), '$.c'); select r;
+end$$
+call p1();
+r
+{"a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "c": 1, "b": "v"}
+r
+{"a": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}
+r
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+r
+"$.a"
+r
+2
+r
+1
+drop procedure p1;
+drop function f1;
 # End of 10.11 Test
 #
 # MDEV-32007: JSON_VALUE and JSON_EXTRACT doesn't handle dash (-)

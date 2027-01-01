@@ -353,8 +353,8 @@ BLKFILMR2::BLKFILMR2(PGLOBAL g, PTDBDOS tdbp, int op, PXOB *xp)
          : BLKFILARI(g, tdbp, op, xp)
   {
   Nbm = Colp->GetNbm();
-  Bmp = (uint*)PlugSubAlloc(g, NULL, Nbm * sizeof(uint));
-  Bxp = (uint*)PlugSubAlloc(g, NULL, Nbm * sizeof(uint));
+  Bmp = (uint*)PlugSubAlloc(g, NULL, MulSize(Nbm, sizeof(uint)));
+  Bxp = (uint*)PlugSubAlloc(g, NULL, MulSize(Nbm, sizeof(uint)));
   MakeValueBitmap();
   } // end of BLKFILMR2 constructor
 
@@ -640,8 +640,8 @@ BLKFILIN2::BLKFILIN2(PGLOBAL g, PTDBDOS tdbp, int op, int opm, PXOB *xp)
   Nbm = Colp->GetNbm();
   Valp = AllocateValue(g, Colp->GetValue());
   Invert = (Opc == OP_NE || Opc == OP_GE || Opc ==OP_GT);
-  Bmp = (uint*)PlugSubAlloc(g, NULL, Nbm * sizeof(uint));
-  Bxp = (uint*)PlugSubAlloc(g, NULL, Nbm * sizeof(uint));
+  Bmp = (uint*)PlugSubAlloc(g, NULL, MulSize(Nbm, sizeof(uint)));
+  Bxp = (uint*)PlugSubAlloc(g, NULL, MulSize(Nbm, sizeof(uint)));
   MakeValueBitmap();
   } // end of BLKFILIN2 constructor
 
@@ -808,8 +808,8 @@ BLKFILIN2::BLKFILIN2(PGLOBAL g, PTDBDOS tdbp, int op, int opm, PXOB *xp)
 
   Nbm = Colp->GetNbm();
   N = -1;
-  Bmp = (PULONG)PlugSubAlloc(g, NULL, Nbm * sizeof(ULONG));
-  Bxp = (PULONG)PlugSubAlloc(g, NULL, Nbm * sizeof(ULONG));
+  Bmp = (PULONG)PlugSubAlloc(g, NULL, MulSize(Nbm, sizeof(ULONG)));
+  Bxp = (PULONG)PlugSubAlloc(g, NULL, MulSize(Nbm, sizeof(ULONG)));
 
   for (i = 0; i < Nbm; i++)
     Bmp[i] = Bxp[i] = 0;

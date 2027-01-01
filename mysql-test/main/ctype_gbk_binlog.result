@@ -25,3 +25,109 @@ hex(f1)
 DROP PROCEDURE p1;
 DROP TABLE t1;
 DROP TABLE t2;
+#
+# MDEV-44789 mariadb-binlog prints non-ASCII user variable and database names in utf8 when the client is in another character set
+#
+RESET MASTER;
+SET NAMES utf8mb4;
+create database `中`;
+create table t1 (a varchar(10) character set utf8mb4, b int);
+SET NAMES gbk;
+insert into t1 values ('a', 1);
+SET NAMES utf8mb4;
+SET @`中`= 2;
+insert into t1 values ('b', @`中`);
+# the query after the name is in gbk, C4A3 is one gbk character
+SET NAMES gbk;
+SET @`ģ`= 3;
+insert into t1 values ('ģ', @`ģ`);
+SET NAMES utf8mb4;
+USE `中`;
+create table t2 (a int);
+USE test;
+FLUSH BINARY LOGS;
+select hex(a), b from t1;
+hex(a)	b
+61	1
+62	2
+E6A8A1	3
+drop table t1;
+drop database `中`;
+/*!50530 SET @@SESSION.PSEUDO_SLAVE_MODE=1*/;
+/*!40019 SET @@session.max_delayed_threads=0*/;
+/*!50003 SET @OLD_COMPLETION_TYPE=@@COMPLETION_TYPE,COMPLETION_TYPE=0*/;
+DELIMITER /*!*/;
+ROLLBACK/*!*/;
+SET TIMESTAMP=X/*!*/;
+SET @@session.pseudo_thread_id=999999999/*!*/;
+SET @@session.foreign_key_checks=1, @@session.sql_auto_is_null=0, @@session.unique_checks=1, @@session.autocommit=1, @@session.check_constraint_checks=1, @@session.sql_if_exists=0, @@session.explicit_defaults_for_timestamp=1, @@session.system_versioning_insert_history=0/*!*/;
+SET @@session.sql_mode=1411383296/*!*/;
+SET @@session.auto_increment_increment=1, @@session.auto_increment_offset=1/*!*/;
+/*!\C utf8mb4 *//*!*/;
+SET @@session.character_set_client=utf8mb4,@@session.collation_connection=45,@@session.collation_server=8/*!*/;
+SET @@session.lc_time_names=0/*!*/;
+SET @@session.collation_database=DEFAULT/*!*/;
+create database `中`
+/*!*/;
+use `test`/*!*/;
+SET TIMESTAMP=X/*!*/;
+SET @@session.character_set_collations=''/*!*/;
+create table t1 (a varchar(10) character set utf8mb4, b int)
+/*!*/;
+START TRANSACTION
+/*!*/;
+SET TIMESTAMP=X/*!*/;
+/*!\C gbk *//*!*/;
+SET @@session.character_set_client=gbk,@@session.collation_connection=28,@@session.collation_server=8/*!*/;
+insert into t1 values ('a', 1)
+/*!*/;
+SET TIMESTAMP=X/*!*/;
+COMMIT
+/*!*/;
+START TRANSACTION
+/*!*/;
+/*!\C utf8mb4 *//*!*/;
+SET @`中`:=2/*!*/;
+SET TIMESTAMP=X/*!*/;
+/*!\C utf8mb4 *//*!*/;
+SET @@session.character_set_client=utf8mb4,@@session.collation_connection=45,@@session.collation_server=8/*!*/;
+insert into t1 values ('b', @`中`)
+/*!*/;
+SET TIMESTAMP=X/*!*/;
+COMMIT
+/*!*/;
+START TRANSACTION
+/*!*/;
+/*!\C utf8mb4 *//*!*/;
+SET @`模`:=3/*!*/;
+SET TIMESTAMP=X/*!*/;
+/*!\C gbk *//*!*/;
+SET @@session.character_set_client=gbk,@@session.collation_connection=28,@@session.collation_server=8/*!*/;
+insert into t1 values ('ģ', @`ģ`)
+/*!*/;
+SET TIMESTAMP=X/*!*/;
+COMMIT
+/*!*/;
+/*!\C utf8mb4 *//*!*/;
+use `中`/*!*/;
+SET TIMESTAMP=X/*!*/;
+/*!\C utf8mb4 *//*!*/;
+SET @@session.character_set_client=utf8mb4,@@session.collation_connection=45,@@session.collation_server=8/*!*/;
+create table t2 (a int)
+/*!*/;
+DELIMITER ;
+# End of log file
+ROLLBACK /* added by mysqlbinlog */;
+/*!50003 SET COMPLETION_TYPE=@OLD_COMPLETION_TYPE*/;
+/*!50530 SET @@SESSION.PSEUDO_SLAVE_MODE=0*/;
+select hex(a), b from t1;
+hex(a)	b
+61	1
+62	2
+E6A8A1	3
+show tables from `中`;
+Tables_in_中
+t2
+drop table t1;
+drop database `中`;
+# End of 10.11 tests

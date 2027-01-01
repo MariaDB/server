@@ -1,4 +1,4 @@
-/* Copyright (C) MariaDB Corporation Ab */
+/* Copyright (c) 2013, 2026, MariaDB plc. */
 #include "my_global.h"
 #include <stdlib.h>
 #include <string.h>
@@ -64,15 +64,15 @@ void _splitpath(LPCSTR name, LPSTR drive, LPSTR dir, LPSTR fn, LPSTR ft)
 
   if ((p2 = strrchr(p, '/'))) {
     p2++;
-    if (dir) strncat(dir, p, p2 - p);
+    if (dir) strmake(dir, p, MY_MIN(p2 - p, _MAX_DIR - 1));
     p = p2;
     } /* endif p2 */
 
   if ((p2 = strrchr(p, '.'))) {
-    if (fn) strncat(fn, p, p2 - p);
-    if (ft) strcpy(ft, p2);
+    if (fn) strmake(fn, p, MY_MIN(p2 - p, _MAX_FNAME - 1));
+    if (ft) strmake(ft, p2, _MAX_EXT - 1);
   } else
-    if (fn) strcpy(fn, p);
+    if (fn) strmake(fn, p, _MAX_FNAME - 1);
 
 #ifdef DEBTRACE
  htrc("SplitPath: name=%s drive=%s dir=%s filename=%s type=%s [%s(%d)]\n",
@@ -82,33 +82,20 @@ void _splitpath(LPCSTR name, LPSTR drive, LPSTR dir, LPSTR fn, LPSTR ft)
 
 /***********************************************************************/
 /*  Define the makepath function not existing in the UNIX library.     */
+/*  The result is empty if it is longer than _MAX_PATH - 1.            */
 /***********************************************************************/
 void _makepath(LPSTR name, LPCSTR drive __attribute__((unused)), LPCSTR dir, LPCSTR fn, LPCSTR ft)
   {
-  int n;
+  size_t n = (dir) ? strlen(dir) : 0;
 
   if (!name)
     return;
-  else
+
+  if (snprintf(name, _MAX_PATH, "%s%s%s%s%s", (n) ? dir : "",
+               (n && dir[n-1] != '/') ? "/" : "", (fn) ? fn : "",
+               (ft && *ft && *ft != '.') ? "." : "",
+               (ft) ? ft : "") >= _MAX_PATH)
     *name = '\0';
-
-  if (dir && (n = strlen(dir)) > 0) {
-    strcpy(name, dir);
-
-    if (name[n-1] != '/')
-      strcat(name, "/");
-
-    }  /* endif dir */
-
-  if (fn)
-    strcat(name, fn);
-
-  if (ft && strlen(ft)) {
-    if (*ft != '.')
-      strcat(name, ".");
-
-    strcat(name, ft);
-    } /* endif ft */
 
   } /* end of _makepath */
 
@@ -135,32 +122,37 @@ unsigned long _filelength(int fd)
   return st.st_size;
   }  /* end of _filelength */
 
+/***********************************************************************/
+/*  Returns NULL if the full path is longer than maxLength - 1.        */
+/***********************************************************************/
 char *_fullpath(char *absPath, const char *relPath, size_t maxLength)
   {
   // Fixme
-  char *p;
+  char  *p;
+  size_t len;
 
   if ( *relPath == '\\' || *relPath == '/' ) {
-    snprintf(absPath, maxLength, "%s", relPath);
+    len = snprintf(absPath, maxLength, "%s", relPath);
   } else if (*relPath == '~') {
     // get the path to the home directory
     struct passwd *pw = getpwuid(getuid());
-    const char    *homedir = pw->pw_dir;
+    const char    *homedir = pw ? pw->pw_dir : NULL;
 
     if (homedir)
-      snprintf(absPath, maxLength, "%s%s", homedir, relPath + 1);
+      len = snprintf(absPath, maxLength, "%s%s", homedir, relPath + 1);
     else
-      snprintf(absPath, maxLength, "%s", relPath);
+      len = snprintf(absPath, maxLength, "%s", relPath);
         
   } else {
-    char buff[2*_MAX_PATH];
+    char buff[_MAX_PATH];
 
     p= getcwd(buff, _MAX_PATH);
     assert(p);
-    safe_strcat(buff, sizeof(buff), "/");
-    safe_strcat(buff, sizeof(buff), relPath);
-    snprintf(absPath, maxLength, "%s", buff);
+    len = snprintf(absPath, maxLength, "%s/%s", buff, relPath);
   }  /* endif's relPath */
+
+  if (len >= maxLength)
+    return NULL;
 
   p = absPath;
 

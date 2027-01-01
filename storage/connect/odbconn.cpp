@@ -2,6 +2,7 @@
 /*  Name: ODBCONN.CPP  Version 2.4                                     */
 /*                                                                     */
 /*  (C) Copyright to the author Olivier BERTRAND          1998-2021    */
+/*  (C) Copyright MariaDB plc                             2026         */
 /*                                                                     */
 /*  This file contains the ODBC connection classes functions.          */
 /***********************************************************************/
@@ -276,15 +277,15 @@ static CATPARM *AllocCatInfo(PGLOBAL g, CATINFO fid, PCSZ db,
 		cap->Vlen = (SQLLEN* *)PlugSubAlloc(g, NULL, n * sizeof(SQLLEN *));
 
 		for (i = 0; i < n; i++)
-			cap->Vlen[i] = (SQLLEN *)PlugSubAlloc(g, NULL, m * sizeof(SQLLEN));
+			cap->Vlen[i] = (SQLLEN *)PlugSubAlloc(g, NULL, MulSize(m, sizeof(SQLLEN)));
 
-		cap->Status = (UWORD *)PlugSubAlloc(g, NULL, m * sizeof(UWORD));
+		cap->Status = (UWORD *)PlugSubAlloc(g, NULL, MulSize(m, sizeof(UWORD)));
 
 	} catch (int n) {
 		htrc("Exception %d: %s\n", n, g->Message);
 		cap = NULL;
 	} catch (const char *msg) {
-		htrc(g->Message, msg);
+		htrc("%s\n", msg);
 		printf("%s\n", g->Message);
 		cap = NULL;
 	} // end catch
@@ -1158,6 +1159,11 @@ int ODBConn::Open(PCSZ ConnectString, POPARM sop, DWORD options)
     /*ver = GetStringInfo(SQL_ODBC_VER);*/
 
     if (!m_UseCnc) {
+      if (CheckConnectString()) {
+        Close();
+        return -1;
+        } // endif Check
+
       if (DriverConnect(options)) {
         snprintf(g->Message, sizeof(g->Message), MSG(CONNECT_CANCEL));
         return 0;
@@ -1280,6 +1286,72 @@ void ODBConn::Connect(void)
     ThrowDBX(rc, "SQLConnect");
 
   } // end of Connect
+
+/***********************************************************************/
+/*  True if an ODBC driver is registered under this name. unixODBC     */
+/*  takes any other name for the one of a library and loads that.      */
+/***********************************************************************/
+bool ODBConn::IsRegistered(PCSZ name, size_t len)
+  {
+  UCHAR des[256], att[1024];
+  SWORD n1, n2;
+  UWORD dir = SQL_FETCH_FIRST;
+
+  while (SQL_SUCCEEDED(SQLDrivers(m_henv, dir, des, sizeof(des), &n1,
+                                  att, sizeof(att), &n2))) {
+    if ((size_t)n1 == len && len < sizeof(des) &&
+        !strnicmp((char*)des, name, len))
+      return true;
+
+    dir = SQL_FETCH_NEXT;
+    } // endwhile
+
+  return false;
+  } // end of IsRegistered
+
+/***********************************************************************/
+/*  True if the connection string names a library to load, or a file   */
+/*  that can name it. Any DRIVER can be the one used when there are    */
+/*  many, so all of them are checked.                                  */
+/***********************************************************************/
+bool ODBConn::CheckConnectString(void)
+  {
+  for (PCSZ p = m_Connect; p && *p; p++) {
+    size_t n = !strnicmp(p, "DRIVER", 6)   ? 6 :
+               !strnicmp(p, "FILEDSN", 7)  ? 7 :
+               !strnicmp(p, "SAVEFILE", 8) ? 8 : 0;
+
+    // Not the end of a longer keyword
+    if (!n || (p > m_Connect && (isalnum((uchar)p[-1]) || p[-1] == '_')))
+      continue;
+
+    PCSZ v = p + n + strspn(p + n, " \t\r\n");
+
+    if (*v++ != '=')
+      continue;
+    else if (n > 6) {
+      snprintf(m_G->Message, sizeof(m_G->Message),
+               "%.*s cannot be used in an ODBC connection string", (int)n, p);
+      return true;
+      } // endif n
+
+    bool braced = *v == '{';
+
+    v += braced;
+
+    size_t len = strcspn(v, braced ? "}" : ";");
+
+    if ((braced && (!v[len] || (v[len + 1] && v[len + 1] != ';'))) ||
+        !IsRegistered(v, len)) {
+      snprintf(m_G->Message, sizeof(m_G->Message),
+               "'%.*s' is not a registered ODBC driver", MY_MIN((int)len, 256), v);
+      return true;
+      } // endif braced
+
+    } // endfor p
+
+  return false;
+  } // end of CheckConnectString
 
 /***********************************************************************/
 /*  Connect to data source using SQLDriverConnect.                     */
@@ -1548,7 +1620,7 @@ int ODBConn::ExecDirectSQL(char *sql, ODBCCOL *tocols)
   } catch(DBX *x) {
     if (trace(1))
       for (int i = 0; i < MAX_NUM_OF_MSG && x->m_ErrMsg[i]; i++)
-        htrc(x->m_ErrMsg[i]);
+        htrc("%s\n", x->m_ErrMsg[i]);
 
     snprintf(m_G->Message, sizeof(m_G->Message), "%s: %s", x->m_Msg, x->GetErrorMessage(0));
 
@@ -1590,11 +1662,11 @@ int ODBConn::GetResultSize(char *sql, ODBCCOL *colp)
       } // endfor n
 
   } catch(DBX *x) {
-    strcpy(m_G->Message, x->GetErrorMessage(0));
+    snprintf(m_G->Message, sizeof(m_G->Message), "%s", x->GetErrorMessage(0));
     
     if (trace(1))
       for (int i = 0; i < MAX_NUM_OF_MSG && x->m_ErrMsg[i]; i++)
-        htrc(x->m_ErrMsg[i]);
+        htrc("%s\n", x->m_ErrMsg[i]);
 
     SQLCancel(m_hstmt);
     n = -2;
@@ -1651,7 +1723,7 @@ int ODBConn::Fetch(int pos)
   } catch(DBX *x) {
     if (trace(1))
       for (int i = 0; i < MAX_NUM_OF_MSG && x->m_ErrMsg[i]; i++)
-        htrc(x->m_ErrMsg[i]);
+        htrc("%s\n", x->m_ErrMsg[i]);
 
     snprintf(g->Message, sizeof(g->Message), "%s: %s", x->m_Msg, x->GetErrorMessage(0));
     irc = -1;
@@ -1687,7 +1759,7 @@ int ODBConn::PrepareSQL(char *sql)
     } catch(DBX *x) {
       if (trace(1))
         for (int i = 0; i < MAX_NUM_OF_MSG && x->m_ErrMsg[i]; i++)
-          htrc(x->m_ErrMsg[i]);
+          htrc("%s\n", x->m_ErrMsg[i]);
 
     snprintf(g->Message, sizeof(g->Message), "%s: %s", x->m_Msg, x->GetErrorMessage(0));
     } // end try/catch
@@ -1733,7 +1805,7 @@ int ODBConn::PrepareSQL(char *sql)
   } catch(DBX *x) {
     if (trace(1))
       for (int i = 0; i < MAX_NUM_OF_MSG && x->m_ErrMsg[i]; i++)
-        htrc(x->m_ErrMsg[i]);
+        htrc("%s\n", x->m_ErrMsg[i]);
 
     snprintf(g->Message, sizeof(g->Message), "%s: %s", x->m_Msg, x->GetErrorMessage(0));
 
@@ -1847,7 +1919,7 @@ bool ODBConn::BindParam(ODBCCOL *colp)
       ThrowDBX(rc, "SQLBindParameter", m_hstmt);
 
   } catch(DBX *x) {
-    strcpy(m_G->Message, x->GetErrorMessage(0));
+    snprintf(m_G->Message, sizeof(m_G->Message), "%s", x->GetErrorMessage(0));
     SQLCancel(m_hstmt);
     rc = SQLFreeStmt(m_hstmt, SQL_DROP);
     m_hstmt = NULL;
@@ -1933,7 +2005,7 @@ bool ODBConn::ExecSQLcommand(char *sql)
   } catch(DBX *x) {
 		if (trace(1))
 			for (int i = 0; i < MAX_NUM_OF_MSG && x->m_ErrMsg[i]; i++)
-				htrc(x->m_ErrMsg[i]);
+				htrc("%s\n", x->m_ErrMsg[i]);
 
     snprintf(g->Message, sizeof(g->Message), "Remote %s: %s", x->m_Msg, x->GetErrorMessage(0));
 
@@ -2492,7 +2564,7 @@ int ODBConn::GetCatInfo(CATPARM *cap)
   } catch(DBX *x) {
     if (trace(1))
       for (int i = 0; i < MAX_NUM_OF_MSG && x->m_ErrMsg[i]; i++)
-        htrc(x->m_ErrMsg[i]);
+        htrc("%s\n", x->m_ErrMsg[i]);
 
     snprintf(g->Message, sizeof(g->Message), "%s: %s", x->m_Msg, x->GetErrorMessage(0));
     irc = -1;

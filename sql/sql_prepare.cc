@@ -3247,6 +3247,7 @@ void mysqld_stmt_bulk_execute(THD *thd, char *packet_arg, uint packet_length)
   DBUG_VOID_RETURN;
 }
 
+#ifndef EMBEDDED_LIBRARY
 /**
   Additional packet checks for direct execution
 
@@ -3277,8 +3278,11 @@ stmt_execute_packet_sanity_check(Prepared_statement *stmt,
     uint min_len_for_param_count = null_bitmap_bytes
                                  + (bulk_op ? 0 : 1); /* sent types byte */
 
-    if (!bulk_op && packet_length >= min_len_for_param_count)
+    if (!bulk_op)
     {
+      if (packet_length < min_len_for_param_count)
+        return true;
+
       if ((read_types= packet[null_bitmap_bytes]))
       {
         /*
@@ -3326,6 +3330,7 @@ stmt_execute_packet_sanity_check(Prepared_statement *stmt,
   }
   return false;
 }
+#endif /*!EMBEDDED_LIBRARY*/
 
 
 /**
@@ -3376,6 +3381,7 @@ static void mysql_stmt_execute_common(THD *thd,
     DBUG_VOID_RETURN;
   }
 
+#ifndef EMBEDDED_LIBRARY
   /*
     In case of direct execution application decides how many parameters
     to send.
@@ -3395,6 +3401,7 @@ static void mysql_stmt_execute_common(THD *thd,
     thd->set_query_inner(stmt->query_string);
     DBUG_VOID_RETURN;
   }
+#endif /*!EMBEDDED_LIBRARY*/
 
   stmt->read_types= read_types;
 

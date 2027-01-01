@@ -1,5 +1,5 @@
 /* Copyright (c) 2003, 2013, Oracle and/or its affiliates
-   Copyright (c) 2009, 2020, MariaDB
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This library is free software; you can redistribute it and/or
    modify it under the terms of the GNU Library General Public
@@ -1308,7 +1308,7 @@ my_caseup_utf16(CHARSET_INFO *cs, const char *src, size_t srclen,
   my_charset_conv_wc_mb wc_mb= cs->cset->wc_mb;
   int res;
   const char *srcend= src + srclen;
-  char *dstend= dst + dstlen;
+  char *dstend= dst + dstlen, *dst0= dst;
   MY_CASEFOLD_INFO *uni_plane= cs->casefold;
   DBUG_ASSERT(src != NULL); /* Avoid UBSAN nullptr-with-offset */
   DBUG_ASSERT(srclen <= dstlen);
@@ -1322,7 +1322,7 @@ my_caseup_utf16(CHARSET_INFO *cs, const char *src, size_t srclen,
     src+= res;
     dst+= res;
   }
-  return srclen;
+  return (size_t) (dst - dst0);
 }
 
 
@@ -1369,7 +1369,7 @@ my_casedn_utf16(CHARSET_INFO *cs, const char *src, size_t srclen,
   my_charset_conv_wc_mb wc_mb= cs->cset->wc_mb;
   int res;
   const char *srcend= src + srclen;
-  char *dstend= dst + dstlen;
+  char *dstend= dst + dstlen, *dst0= dst;
   MY_CASEFOLD_INFO *uni_plane= cs->casefold;
   DBUG_ASSERT(src != NULL); /* Avoid UBSAN nullptr-with-offset */
   DBUG_ASSERT(srclen <= dstlen);
@@ -1383,7 +1383,7 @@ my_casedn_utf16(CHARSET_INFO *cs, const char *src, size_t srclen,
     src+= res;
     dst+= res;
   }
-  return srclen;
+  return (size_t) (dst - dst0);
 }
 
 
@@ -2192,7 +2192,7 @@ my_caseup_utf32(CHARSET_INFO *cs, const char *src, size_t srclen,
   my_wc_t wc;
   int res;
   const char *srcend= src + srclen;
-  char *dstend= dst + dstlen;
+  char *dstend= dst + dstlen, *dst0= dst;
   MY_CASEFOLD_INFO *uni_plane= cs->casefold;
   DBUG_ASSERT(src != NULL); /* Avoid UBSAN nullptr-with-offset */
   DBUG_ASSERT(srclen <= dstlen);
@@ -2206,7 +2206,7 @@ my_caseup_utf32(CHARSET_INFO *cs, const char *src, size_t srclen,
     src+= res;
     dst+= res;
   }
-  return srclen;
+  return (size_t) (dst - dst0);
 }
 
 
@@ -2252,7 +2252,7 @@ my_casedn_utf32(CHARSET_INFO *cs, const char *src, size_t srclen,
   my_wc_t wc;
   int res;
   const char *srcend= src + srclen;
-  char *dstend= dst + dstlen;
+  char *dstend= dst + dstlen, *dst0= dst;
   MY_CASEFOLD_INFO *uni_plane= cs->casefold;
   DBUG_ASSERT(src != NULL); /* Avoid UBSAN nullptr-with-offset */
   DBUG_ASSERT(srclen <= dstlen);
@@ -2265,7 +2265,7 @@ my_casedn_utf32(CHARSET_INFO *cs, const char *src, size_t srclen,
     src+= res;
     dst+= res;
   }
-  return srclen;
+  return (size_t) (dst - dst0);
 }
 
 
@@ -3068,7 +3068,7 @@ static size_t my_caseup_ucs2(CHARSET_INFO *cs, const char *src, size_t srclen,
   my_wc_t wc;
   int res;
   const char *srcend= src + srclen;
-  char *dstend= dst + dstlen;
+  char *dstend= dst + dstlen, *dst0= dst;
   MY_CASEFOLD_INFO *uni_plane= cs->casefold;
   DBUG_ASSERT(src != NULL); /* Avoid UBSAN nullptr-with-offset */
   DBUG_ASSERT(srclen <= dstlen);
@@ -3082,7 +3082,7 @@ static size_t my_caseup_ucs2(CHARSET_INFO *cs, const char *src, size_t srclen,
     src+= res;
     dst+= res;
   }
-  return srclen;
+  return (size_t) (dst - dst0);
 }
 
 
@@ -3122,7 +3122,7 @@ static size_t my_casedn_ucs2(CHARSET_INFO *cs, const char *src, size_t srclen,
   my_wc_t wc;
   int res;
   const char *srcend= src + srclen;
-  char *dstend= dst + dstlen;
+  char *dstend= dst + dstlen, *dst0= dst;
   MY_CASEFOLD_INFO *uni_plane= cs->casefold;
   DBUG_ASSERT(srclen <= dstlen);
   DBUG_ASSERT(src != NULL); /* Avoid UBSAN nullptr-with-offset */
@@ -3136,7 +3136,7 @@ static size_t my_casedn_ucs2(CHARSET_INFO *cs, const char *src, size_t srclen,
     src+= res;
     dst+= res;
   }
-  return srclen;
+  return (size_t) (dst - dst0);
 }
 
 

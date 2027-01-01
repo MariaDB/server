@@ -6,6 +6,7 @@
 /* COPYRIGHT:                                                          */
 /* ----------                                                          */
 /*  (C) Copyright to the author Olivier BERTRAND          2000-2018    */
+/*  Copyright (c) 2013, 2026, MariaDB plc.                             */
 /*                                                                     */
 /* WHAT THIS PROGRAM DOES:                                             */
 /* -----------------------                                             */
@@ -228,8 +229,8 @@ PCOL TDBODBC::MakeCol(PGLOBAL g, PCOLDEF cdp, PCOL cprec, int n)
 
 /***********************************************************************/
 /*  Extract the filename from connect string and return it.            */
-/*  This used for Multiple(1) tables. Also prepare a connect string    */
-/*  with a place holder to be used by SetFile.                         */
+/*  This used for Multiple(1) tables. Also save the parts of the       */
+/*  connect string around the file name to be used by SetFile.         */
 /***********************************************************************/
 PCSZ TDBODBC::GetFile(PGLOBAL g)
 {
@@ -258,11 +259,12 @@ PCSZ TDBODBC::GetFile(PGLOBAL g)
       memcpy(DBQ, p1, n);
       DBQ[n] = '\0';
 
-      // Make the Format used to re-generate Connect (3 = "%s" + 1)
+      // Save the parts of Connect around the file name as two strings,
+      // prefix and suffix, one after the other (3 = 2 * '\0' + ";")
       MulConn = (char*)PlugSubAlloc(g, NULL, strlen(Connect) - n + 3);
       memcpy(MulConn, Connect, p1 - Connect);
       MulConn[p1 - Connect] = '\0';
-      strcat(strcat(MulConn, "%s"), (p2) ? p2 : ";");
+      strcpy(MulConn + (p1 - Connect) + 1, (p2) ? p2 : ";");
     } // endif p1
 
   } // endif Connect
@@ -276,7 +278,9 @@ PCSZ TDBODBC::GetFile(PGLOBAL g)
 void TDBODBC::SetFile(PGLOBAL g, PCSZ fn)
 {
   if (MulConn) {
-    int n = strlen(MulConn) + strlen(fn) - 1;
+    int n0 = strlen(MulConn);
+    const char *suffix = MulConn + n0 + 1;
+    int n = n0 + strlen(fn) + strlen(suffix) + 1;
 
     if (n > BufSize) {
       // Allocate a buffer larger than needed so the chance
@@ -286,7 +290,7 @@ void TDBODBC::SetFile(PGLOBAL g, PCSZ fn)
     } // endif n
 
     // Make the complete connect string
-    snprintf(Connect, BufSize, MulConn, fn);
+    snprintf(Connect, BufSize, "%s%s%s", MulConn, fn, suffix);
   } // endif MultConn
 
   DBQ = PlugDup(g, fn);
@@ -495,7 +499,8 @@ int TDBODBC::Cardinality(PGLOBAL g)
 
   if (Cardinal < 0 && Mode == MODE_ANY && !Srcdef && ExactInfo()) {
     // Info command, we must return the exact table row number
-    char     qry[96], tbn[64];
+    char    *qry, tbn[NAM_LEN * 3];
+    size_t   len;
     ODBConn *ocp = new(g) ODBConn(g, this);
 
     if (ocp->Open(Connect, &Ops, Options) < 1)
@@ -503,12 +508,10 @@ int TDBODBC::Cardinality(PGLOBAL g)
 
     // Table name can be encoded in UTF-8
     Decode(TableName, tbn, sizeof(tbn));
-    strcpy(qry, "SELECT COUNT(*) FROM ");
-
-    if (Quote)
-      strcat(strcat(strcat(qry, Quote), tbn), Quote);
-    else
-      strcat(qry, tbn);
+    len = strlen(tbn) + 32;
+    qry = (char*)PlugSubAlloc(g, NULL, len);
+    snprintf(qry, len, "SELECT COUNT(*) FROM %s%s%s", (Quote) ? Quote : "",
+             tbn, (Quote) ? Quote : "");
 
     // Allocate a Count(*) column (must not use the default constructor)
     Cnp = new(g) ODBCCOL;
@@ -734,6 +737,7 @@ bool TDBODBC::ReadKey(PGLOBAL g, OPVAL op, const key_range *kr)
 				To_CondFil->Idx = hc->active_index;
 				To_CondFil->Body= (char*)PlugSubAlloc(g, NULL, 0);
 				*To_CondFil->Body= 0;
+				To_CondFil->Blen= PlugSubAllocLeft(g, NULL);
 
 				if ((To_CondFil = hc->CheckCond(g, To_CondFil, Cond)))
 					PlugSubAlloc(g, NULL, strlen(To_CondFil->Body) + 1);
@@ -1015,7 +1019,7 @@ void ODBCCOL::AllocateBuffers(PGLOBAL g, int rows)
     return;
 
   if (Buf_Type == TYPE_DATE)
-    Bufp = PlugSubAlloc(g, NULL, rows * sizeof(TIMESTAMP_STRUCT));
+    Bufp = PlugSubAlloc(g, NULL, MulSize(rows, sizeof(TIMESTAMP_STRUCT)));
   else {
     Blkp = AllocValBlock(g, NULL, Buf_Type, rows, GetBuflen(), 
                                   GetScale(), true, false, false);
@@ -1023,7 +1027,7 @@ void ODBCCOL::AllocateBuffers(PGLOBAL g, int rows)
   } // endelse
 
   if (rows > 1)
-    StrLen = (SQLLEN *)PlugSubAlloc(g, NULL, rows * sizeof(SQLLEN));
+    StrLen = (SQLLEN *)PlugSubAlloc(g, NULL, MulSize(rows, sizeof(SQLLEN)));
 
 } // end of AllocateBuffers
 

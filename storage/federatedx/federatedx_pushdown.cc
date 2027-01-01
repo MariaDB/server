@@ -1,5 +1,5 @@
 /*
-   Copyright (c) 2019, 2020, MariaDB
+   Copyright (c) 2019, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -368,6 +368,9 @@ int federatedx_handler_base::next_row_(TABLE *table)
 
   if ((rc= txn->acquire(share, table->in_use, TRUE, iop)))
     DBUG_RETURN(rc);
+
+  if ((*iop)->get_num_fields(stored_result) != table->s->fields)
+    DBUG_RETURN(HA_FEDERATEDX_ERROR_WITH_REMOTE_SYSTEM);
 
   if (!(row= (*iop)->fetch_row(stored_result)))
     DBUG_RETURN(HA_ERR_END_OF_FILE);

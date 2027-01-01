@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2000, 2014, Oracle and/or its affiliates.
-   Copyright (c) 2010, 2024, MariaDB
+   Copyright (c) 2010, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -907,6 +907,12 @@ static int execute_commands(MYSQL *mysql,int argc, char **argv)
 			mysql_error(mysql));
 	return -1;
       }
+      if (mysql_num_fields(res) < 2)		/* Variable_name, Value */
+      {
+	my_printf_error(0, "invalid reply to show status", error_flags);
+	mysql_free_result(res);
+	return -1;
+      }
 
       DBUG_ASSERT(mysql_num_rows(res) < MAX_MYSQL_VAR+100);
 
@@ -1103,12 +1109,12 @@ static int execute_commands(MYSQL *mysql,int argc, char **argv)
               ret = -1;
               goto password_done;
             }
-            if (!mysql_num_rows(res))
+            if (!mysql_num_rows(res) || mysql_num_fields(res) < 2)
               old= 1;
             else
             {
               MYSQL_ROW row= mysql_fetch_row(res);
-              old= !strncmp(row[1], "ON", 2);
+              old= row[1] && !strncmp(row[1], "ON", 2);
             }
             mysql_free_result(res);
           }
@@ -1483,6 +1489,7 @@ static void print_relative_row(MYSQL_RES *result, MYSQL_ROW cur, uint row)
 static my_bool get_pidfile(MYSQL *mysql, char *pidfile)
 {
   MYSQL_RES* result;
+  my_bool error= 1;
 
   if (mysql_query(mysql, "SHOW VARIABLES LIKE 'pid_file'"))
   {
@@ -1494,13 +1501,15 @@ static my_bool get_pidfile(MYSQL *mysql, char *pidfile)
   result = mysql_store_result(mysql);
   if (result)
   {
-    MYSQL_ROW row=mysql_fetch_row(result);
-    if (row)
+    MYSQL_ROW row= mysql_num_fields(result) >= 2 ? mysql_fetch_row(result) : 0;
+    if (row && row[1])
+    {
       strmake(pidfile, row[1], FN_REFLEN-1);
+      error= 0;
+    }
     mysql_free_result(result);
-    return row == 0;				/* Error if row = 0 */
   }
-  return 1;					/* Error */
+  return error;
 }
 
 /*

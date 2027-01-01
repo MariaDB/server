@@ -585,7 +585,7 @@ int CSORT::Qsortc(void)
   /*  If applicable, do a rough preliminary conservative quick sort.   */
   /*********************************************************************/
   if (Nitem >= Thresh) {
-    if (!(Swix = (int *)malloc(Nitem * sizeof(int))))
+    if (!(Swix = (int *)malloc(MulSize(Nitem, sizeof(int)))))
       return -1;
 
     Qstc(Pex, max);

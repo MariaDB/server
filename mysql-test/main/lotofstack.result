@@ -152,4 +152,23 @@ select * from v1;
 1
 1
 drop view v1;
+#
+# MDEV-42583 recursive CTE infinite recursion
+#
+set session standard_compliant_cte=off;
+with recursive x as (select 1 union select 1 > (select 1 from x)) select 1 from x;
+ERROR HY000: Thread stack overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed. Consider increasing the thread_stack system variable.
+create table t1 (a int);
+insert t1 values (1),(2);
+with recursive x as (select 1 a union select a from t1 where exists (select 1 from x)) select 1 from x;
+ERROR HY000: Thread stack overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed. Consider increasing the thread_stack system variable.
+drop table t1;
+set session standard_compliant_cte=default;
+#
+# MDEV-33843: Server crashes by stack-overflow with UPDATEXML
+#
+SELECT UPDATEXML(NULL, REPEAT('(', 100000), 1);
+ERROR HY000: Thread stack overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed. Consider increasing the thread_stack system variable.
+SELECT UPDATEXML(NULL, REPEAT('-', 100000), 1);
+ERROR HY000: Thread stack overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed. Consider increasing the thread_stack system variable.
 # End of 10.11 tests

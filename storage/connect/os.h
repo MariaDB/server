@@ -1,4 +1,4 @@
-/* Copyright (C) MariaDB Corporation Ab */
+/* Copyright (c) 2013, 2026, MariaDB plc. */
 #ifndef _OS_H_INCLUDED
 #define _OS_H_INCLUDED
 
@@ -60,9 +60,14 @@ typedef int   HANDLE;
 #define _MAX_PATH   FN_REFLEN
 #endif
 #define _MAX_DRIVE    3
-#define _MAX_DIR    FN_REFLEN
-#define _MAX_FNAME  FN_HEADLEN
-#define _MAX_EXT    FN_EXTLEN
+/*
+  Sizes of the _splitpath() buffers. The directory is never truncated if the
+  path is shorter than _MAX_PATH. The name and the extension are longer than
+  the file system limit, a truncated one cannot match an existing file.
+*/
+#define _MAX_DIR    _MAX_PATH
+#define _MAX_FNAME  FN_REFLEN
+#define _MAX_EXT    FN_REFLEN
 #define INVALID_HANDLE_VALUE  (-1)
 #define __stdcall
 #endif /* !_WIN32 */

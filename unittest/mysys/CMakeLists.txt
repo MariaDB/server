@@ -1,4 +1,5 @@
 # Copyright (c) 2006, 2013, Oracle and/or its affiliates. All rights reserved.
+# Copyright (c) 2011, 2026, MariaDB plc.
 # 
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -19,8 +20,10 @@ MY_ADD_TESTS(
   byte_order
   crc32
   dynstring
+  fn_format
   lf
   my_atomic
+  my_dir
   my_getopt
   my_malloc
   my_rdtsc

@@ -1638,11 +1638,11 @@ String *Item_func_sformat::val_str(String *res)
     case INT_RESULT:
     {
       Longlong_hybrid nr= args[carg]->to_longlong_hybrid();
-      Longlong_null snr= nr.val_int_signed();
-      if (snr.is_null())   // unsigned value above LONGLONG_MAX
-        arg_store.push_back((ulonglong) nr.value());
+      /* fmt doesn't allow sign specifiers, like {:+}, for unsigned arguments */
+      if (nr.is_unsigned_outside_of_signed_range())
+        arg_store.push_back(nr.abs());
       else
-        arg_store.push_back(snr.value());
+        arg_store.push_back(nr.value());
       break;
     }
     case DECIMAL_RESULT: // TODO
@@ -3710,23 +3710,37 @@ static String *default_pad_str(String *pad_str, CHARSET_INFO *collation)
   return pad_str;
 }
 
+
 bool Item_func_pad::fix_length_and_dec(THD *thd)
 {
+  size_t unused;
+  // Arguments are not converted to collation.collation in context analysis
+  bool check_args= !thd->lex->is_ps_or_view_context_analysis();
   if (arg_count == 3)
   {
-    String *str;
-    if (!args[2]->basic_const_item() || !(str= args[2]->val_str(&pad_str)) ||
-        !str->length())
-      set_maybe_null();
     // Handle character set for args[0] and args[2].
     if (agg_arg_charsets_for_string_result(collation, &args[0], 2, 2))
       return TRUE;
+
+    String *str;
+    if (!args[2]->can_eval_in_optimize() ||
+        !(str= args[2]->val_str(&pad_str)) || !str->length())
+      set_maybe_null();
+    else if (check_args)
+      well_formed_char_length(str, &unused, true);
   }
   else
   {
     if (agg_arg_charsets_for_string_result(collation, &args[0], 1, 1))
       return TRUE;
     default_pad_str(&pad_str, collation.collation);
+  }
+
+  if (check_args && args[0]->can_eval_in_optimize())
+  {
+    StringBuffer<STRING_BUFFER_USUAL_SIZE> buf;
+    if (String *s= args[0]->val_str(&buf))
+      well_formed_char_length(s, &unused, true);
   }
 
   DBUG_ASSERT(collation.collation->mbmaxlen > 0);
@@ -3804,7 +3818,8 @@ String *Item_func_rpad::val_str(String *str)
   if ((ulonglong) count > INT_MAX32)
     count= INT_MAX32;
 
-  res_char_length= cs->numchars(res->ptr(), res->end());
+  res_char_length= well_formed_char_length(res, &res_byte_length,
+                                           !args[0]->can_eval_in_optimize());
   if (count <= static_cast<longlong>(res_char_length))
   {                                             // String to pad is big enough
     size_t len= cs->charpos(res->ptr(), res->end(), (size_t) count);
@@ -3830,19 +3845,21 @@ String *Item_func_rpad::val_str(String *str)
   if (arg_count == 3)
   {
     if (args[2]->null_value ||
-        !(pad_char_length= cs->numchars(rpad->ptr(), rpad->end())))
+        !(pad_char_length= well_formed_char_length(rpad, &pad_byte_length,
+                                        !args[2]->can_eval_in_optimize())))
       goto err;
   }
   else
+  {
     pad_char_length= 1; // Implicit space
+    pad_byte_length= rpad->length();
+  }
 
-  res_byte_length= res->length();	/* Must be done before alloc_buffer */
   if (!(res= alloc_buffer(res,str,&tmp_value, (ulong) byte_count)))
     goto err;
 
   to= (char*) res->ptr()+res_byte_length;
   ptr_pad=rpad->ptr();
-  pad_byte_length= rpad->length();
   count-= res_char_length;
   for ( ; (uint32) count > pad_char_length; count-= pad_char_length)
   {
@@ -3868,7 +3885,7 @@ String *Item_func_rpad::val_str(String *str)
 String *Item_func_lpad::val_str(String *str)
 {
   DBUG_ASSERT(fixed());
-  size_t res_char_length,pad_char_length;
+  size_t res_byte_length,res_char_length,pad_char_length,pad_byte_length;
   /* must be longlong to avoid truncation */
   longlong count= args[1]->val_int();
   longlong byte_count;
@@ -3890,7 +3907,8 @@ String *Item_func_lpad::val_str(String *str)
   if ((ulonglong) count > INT_MAX32)
     count= INT_MAX32;
 
-  res_char_length= cs->numchars(res->ptr(), res->end());
+  res_char_length= well_formed_char_length(res, &res_byte_length,
+                                           !args[0]->can_eval_in_optimize());
   if (count <= static_cast<longlong>(res_char_length))
   {
     size_t len= cs->charpos(res->ptr(), res->end(), (size_t) count);
@@ -3919,25 +3937,29 @@ String *Item_func_lpad::val_str(String *str)
   if (arg_count == 3)
   {
     if (args[2]->null_value ||
-        !(pad_char_length= cs->numchars(pad->ptr(), pad->end())))
+        !(pad_char_length= well_formed_char_length(pad, &pad_byte_length,
+                                        !args[2]->can_eval_in_optimize())))
       goto err;
   }
   else
+  {
     pad_char_length= 1; // Implicit space
+    pad_byte_length= pad->length();
+  }
 
   str->length(0);
   str->set_charset(cs);
   count-= res_char_length;
   while (count >= static_cast<longlong>(pad_char_length))
   {
-    str->append(*pad);
+    str->append(pad->ptr(), pad_byte_length, cs);
     count-= pad_char_length;
   }
   if (count > 0)
     str->append(pad->ptr(), cs->charpos(pad->ptr(), pad->end(), (size_t) count),
                 cs);
 
-  str->append(*res);
+  str->append(res->ptr(), res_byte_length, cs);
   null_value= 0;
   return str;
 

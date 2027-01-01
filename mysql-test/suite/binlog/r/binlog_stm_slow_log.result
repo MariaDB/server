@@ -1,0 +1,20 @@
+#
+# Bug#40089424 : Slow log buffer overflow for large IDs
+#
+create table t1 (a bigint unsigned auto_increment primary key, b bigint unsigned);
+create procedure p1() insert into t1 (b) values (last_insert_id());
+set @old_log_output=@@global.log_output, @old_file=@@global.slow_query_log_file;
+set global log_output='file', slow_query_log_file='MYSQLTEST_VARDIR/tmp/binlog_stm_slow_log.log';
+set slow_query_log=1, long_query_time=0, log_slow_disabled_statements='';
+set timestamp=2147483647;
+set last_insert_id=9223372036854775808, insert_id=9223372036854775808;
+call p1();
+set timestamp=default, slow_query_log=default, long_query_time=default, log_slow_disabled_statements=default;
+set global log_output=@old_log_output, slow_query_log_file=@old_file;
+select * from t1;
+a	b
+9223372036854775808	9223372036854775808
+drop procedure p1;
+drop table t1;
+SET last_insert_id=-9223372036854775808,insert_id=-9223372036854775808,timestamp=2147483647
+# End of 10.11 tests

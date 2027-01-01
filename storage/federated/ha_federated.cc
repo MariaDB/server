@@ -1,5 +1,5 @@
 /* Copyright (c) 2004, 2015, Oracle and/or its affiliates.
-   Copyright (c) 2017, 2020, MariaDB Corporation.
+   Copyright (c) 2017, 2026, MariaDB plc.
 
   This program is free software; you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -2720,6 +2720,13 @@ int ha_federated::read_next(uchar *buf, MYSQL_RES *result)
   int retval;
   MYSQL_ROW row;
   DBUG_ENTER("ha_federated::read_next");
+
+  if (mysql_num_fields(result) != table->s->fields)
+  {
+    remote_error_number= ER_TABLE_DEF_CHANGED;
+    strmake_buf(remote_error_buf, "Wrong number of columns in the result");
+    DBUG_RETURN(HA_FEDERATED_ERROR_WITH_REMOTE_SYSTEM);
+  }
 
   /* Save current data cursor position. */
   current_position= result->data_cursor;

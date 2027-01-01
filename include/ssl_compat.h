@@ -69,9 +69,8 @@
 #define DH_set0_pqg(D,P,Q,G)            ((D)->p= (P), (D)->g= (G))
 #endif
 
-#define EVP_CIPHER_CTX_encrypting(ctx)  ((ctx)->encrypt)
-
 #ifndef HAVE_WOLFSSL
+#define EVP_CIPHER_CTX_encrypting(ctx)  ((ctx)->encrypt)
 #define OPENSSL_init_ssl(X,Y)           SSL_library_init()
 #define EVP_MD_CTX_reset(X) EVP_MD_CTX_cleanup(X)
 #define EVP_CIPHER_CTX_reset(X) EVP_CIPHER_CTX_cleanup(X)

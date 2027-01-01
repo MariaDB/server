@@ -3382,6 +3382,36 @@ DROP FUNCTION f1_deterministic;
 DROP FUNCTION f2_not_deterministic;
 DROP PACKAGE pkg1;
 #
+# MDEV-44556 ASAN heap-use-after-free in Item_func_sformat::val_str when a later argument changes the variable of an earlier one
+#
+CREATE PACKAGE pkg1 AS
+PROCEDURE p1;
+END;
+//
+CREATE PACKAGE BODY pkg1 AS
+a LONGTEXT;
+FUNCTION f1 RETURN INT AS
+BEGIN
+a:= REPEAT('Y', 8192);
+RETURN 7;
+END;
+PROCEDURE p1 AS
+BEGIN
+a:= REPEAT('x', 50);
+SELECT SFORMAT('{} {}', a, f1()) AS r;
+a:= REPEAT('x', 50);
+SELECT REPLACE(a, f1(), 'z') AS r;
+END;
+END;
+//
+CALL pkg1.p1;
+r
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx 7
+r
+xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+DROP PACKAGE pkg1;
+# End of 10.11 tests
+#
 # MDEV-38861 heap-use-after-free in Prepared_statement::execute()
 #
 SET sql_mode=ORACLE;

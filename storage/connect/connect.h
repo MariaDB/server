@@ -30,6 +30,7 @@ typedef class TDBDOX         *PTDBDOX;
 /****************************************************************************/
 /*  CONNECT functions called externally.                                    */
 /****************************************************************************/
+void  CntException(PGLOBAL g);
 bool  CntCheckDB(PGLOBAL g, PHC handler, const char *pathname);
 PTDB  CntGetTDB(PGLOBAL g, const char *name, MODE xmod, PHC);
 bool  CntOpenTable(PGLOBAL g, PTDB tdbp, MODE, char *, char *, bool, PHC);

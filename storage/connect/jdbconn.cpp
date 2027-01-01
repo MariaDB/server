@@ -1356,7 +1356,7 @@ bool JDBConn::SetParam(JDBCCOL *colp)
 			return true;
 
 		// Build the java string array
-		jobjectArray s = env->NewObjectArray(4 * qrp->Maxres,
+		jobjectArray s = env->NewObjectArray(MulInt(4, qrp->Maxres),
 			env->FindClass("java/lang/String"), NULL);
 
 		size = env->CallIntMethod(job, gdid, s, qrp->Maxres);

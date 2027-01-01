@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2012, Oracle and/or its affiliates.
-   Copyright (c) 1995, 2021, MariaDB Corporation.
+   Copyright (c) 1995, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -578,7 +578,8 @@ enum ha_base_keytype {
 #define NO_SUCH_KEY (~(uint)0)          /* used as a key no. */
 
 typedef uint32 key_part_map;
-#define MAX_REF_PARTS sizeof(key_part_map)*8	/* Max parts used as ref */
+/* Max parts used as ref */
+#define MAX_REF_PARTS ((uint) (sizeof(key_part_map)*8))
 #define HA_WHOLE_KEY  (~(key_part_map)0)
 
 	/* Intern constants in databases */
