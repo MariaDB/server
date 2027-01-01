@@ -586,6 +586,37 @@ Table	Op	Msg_type	Msg_text
 test.t1	check	status	OK
 DROP TABLE t1;
 SET GLOBAL innodb_stats_persistent = @save_stats_persistent;
+#
+# MDEV-39709 Rollback of instant DROP COLUMN after ADD COLUMN fails
+#
+CREATE TABLE t2(id INT PRIMARY KEY, c1 INT) ENGINE=InnoDB;
+CREATE TABLE t3 LIKE t2;
+CREATE TABLE t4 LIKE t2;
+CREATE TABLE t5 LIKE t2;
+INSERT INTO t2 VALUES(1, 100);
+INSERT INTO t3 VALUES(1, 100);
+INSERT INTO t4 VALUES(1, 100);
+INSERT INTO t5 VALUES(1, 100);
+ALTER TABLE t2 ADD COLUMN c2 VARCHAR(100) DEFAULT 'default_value', ALGORITHM=INSTANT;
+ALTER TABLE t3 ADD COLUMN c2 VARCHAR(100) DEFAULT 'default_value' FIRST, ALGORITHM=INSTANT;
+ALTER TABLE t4 ADD COLUMN c2 VARCHAR(100) DEFAULT 'default_value', ALGORITHM=INSTANT;
+ALTER TABLE t5 ADD COLUMN c2 VARCHAR(100) DEFAULT 'default_value', ALGORITHM=INSTANT;
+INSERT INTO t2 VALUES(2, 200, 'two');
+INSERT INTO t3 VALUES('two', 2, 200);
+INSERT INTO t4 VALUES(2, 200, 'two');
+INSERT INTO t5 VALUES(2, 200, 'two');
+SET STATEMENT DEBUG_DBUG="+d,btr_page_alloc_fail" FOR
+ALTER TABLE t2 DROP COLUMN c2, ALGORITHM=INSTANT;
+ERROR HY000: The table 't2' is full
+SET STATEMENT DEBUG_DBUG="+d,btr_page_alloc_fail" FOR
+ALTER TABLE t3 DROP COLUMN c2, ALGORITHM=INSTANT;
+ERROR HY000: The table 't3' is full
+SET STATEMENT DEBUG_DBUG="+d,ib_commit_inplace_fail_1" FOR
+ALTER TABLE t4 DROP COLUMN c1, ALGORITHM=INSTANT;
+ERROR HY000: Internal error: Injected error!
+SET STATEMENT DEBUG_DBUG="+d,ib_commit_inplace_fail_1" FOR
+ALTER TABLE t5 DROP COLUMN c2, ADD COLUMN c3 INT DEFAULT 42, ALGORITHM=INSTANT;
+ERROR HY000: Internal error: Injected error!
 # End of 10.6 tests
 #
 #  MDEV-41494 Server aborts on crash recovery after an
@@ -593,7 +624,7 @@ SET GLOBAL innodb_stats_persistent = @save_stats_persistent;
 #
 call mtr.add_suppression("InnoDB: Table `test`.`t1` contains unrecognizable instant ALTER metadata");
 call mtr.add_suppression("mariadbd: Table `test`.`t1` is corrupted. Please drop the table and recreate.");
-call mtr.add_suppression("DDL_LOG: Got error 1877 when trying to execute action for entry 2 of type 'alter table'");
+call mtr.add_suppression("DDL_LOG: Got error 1877 when trying to execute action for entry [0-9]+ of type 'alter table'");
 call mtr.add_suppression("Table `test`.`t1` is corrupted. Please drop the table and recreate.");
 CREATE TABLE t1 (a INT PRIMARY KEY, b INT, c INT) ENGINE=InnoDB;
 ALTER TABLE t1 MODIFY c INT FIRST, ALGORITHM=INSTANT;
@@ -615,3 +646,53 @@ SELECT * FROM t1;
 ERROR HY000: Table `test`.`t1` is corrupted. Please drop the table and recreate.
 # restart
 DROP TABLE t1;
+# MDEV-39709: Check the tables after the restart
+SELECT * FROM t2;
+id	c1	c2
+1	100	default_value
+2	200	two
+SELECT * FROM t3;
+c2	id	c1
+default_value	1	100
+two	2	200
+SELECT * FROM t4;
+id	c1	c2
+1	100	default_value
+2	200	two
+SELECT * FROM t5;
+id	c1	c2
+1	100	default_value
+2	200	two
+CHECK TABLE t2, t3, t4, t5;
+Table	Op	Msg_type	Msg_text
+test.t2	check	status	OK
+test.t3	check	status	OK
+test.t4	check	status	OK
+test.t5	check	status	OK
+ALTER TABLE t2 DROP COLUMN c2, ALGORITHM=INSTANT;
+ALTER TABLE t3 DROP COLUMN c2, ALGORITHM=INSTANT;
+ALTER TABLE t4 DROP COLUMN c1, ALGORITHM=INSTANT;
+ALTER TABLE t5 DROP COLUMN c2, ADD COLUMN c3 INT DEFAULT 42, ALGORITHM=INSTANT;
+SELECT * FROM t2;
+id	c1
+1	100
+2	200
+SELECT * FROM t3;
+id	c1
+1	100
+2	200
+SELECT * FROM t4;
+id	c2
+1	default_value
+2	two
+SELECT * FROM t5;
+id	c1	c3
+1	100	42
+2	200	42
+CHECK TABLE t2, t3, t4, t5;
+Table	Op	Msg_type	Msg_text
+test.t2	check	status	OK
+test.t3	check	status	OK
+test.t4	check	status	OK
+test.t5	check	status	OK
+DROP TABLE t2, t3, t4, t5;
