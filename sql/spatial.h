@@ -288,7 +288,10 @@ public:
                              String *res)=0;
   virtual uint init_from_opresult(String *bin,
                                   const char *opres, uint res_len)
-  { return init_from_wkb(opres + 4, UINT_MAX32, wkb_ndr, bin) + 4; }
+  {
+    uint len= init_from_wkb(opres + 4, UINT_MAX32, wkb_ndr, bin);
+    return len ? len + 4 : 0;
+  }
   virtual bool init_from_json(json_engine_t *je, bool er_on_3D, String *wkb)
   { return true; }
 

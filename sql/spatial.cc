@@ -16,6 +16,7 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
 #include "mariadb.h"
+#include <cmath>                                 /* std::isfinite */
 #include "sql_priv.h"
 #include "spatial.h"
 #include "gstream.h"                            // Gis_read_stream
@@ -1020,6 +1021,9 @@ uint Gis_point::init_from_wkb(const char *wkb, uint len,
     return 0;
   x= wkb_get_double(wkb, bo);
   y= wkb_get_double(wkb + SIZEOF_STORED_DOUBLE, bo);
+  /* NaN and infinity cannot be written in WKT; reject them in WKB too */
+  if (!std::isfinite(x) || !std::isfinite(y))
+    return 0;
   res->q_append(x);
   res->q_append(y);
   return POINT_DATA_SIZE;
