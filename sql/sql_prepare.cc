@@ -273,7 +273,12 @@ public:
       my_error(ER_WRONG_ARGUMENTS, MYF(0), "OPEN");
       return true;
     }
-    return item->save_in_param(thd, param_array[using_param_offset]);
+    Item_param *param= param_array[using_param_offset];
+    if (item->save_in_param(thd, param) ||
+        param->convert_str_value(thd))
+      return true;
+    param->sync_clones();
+    return false;
   }
 
   bool set_placeholders_from_instr(const InstrSlice &instrs_set_placehorder)
@@ -286,7 +291,8 @@ public:
           (thd->lex->sphead->get_instr(instrs_set_placehorder.offset() + i));
       DBUG_ASSERT(src);
       Item_param *param= param_array[src->using_clause_offset()];
-      if (src->save_in_param(thd, param))
+      if (src->save_in_param(thd, param) ||
+          param->convert_str_value(thd))
         DBUG_RETURN(true);
       /*
         OPEN does not get written to binary log. So the below
@@ -298,6 +304,7 @@ public:
         if (param->set_limit_clause_param(param->val_int()))
           DBUG_RETURN(true);
       }
+      param->sync_clones();
     }
     DBUG_RETURN(false);
   }
