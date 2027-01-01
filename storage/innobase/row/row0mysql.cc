@@ -2749,7 +2749,7 @@ row_rename_table_for_mysql(
 		if (err == DB_DUPLICATE_KEY) {
 			err = DB_FOREIGN_DUPLICATE_KEY;
 		}
-	} else if (n_constraints_to_drop > 0) {
+	} else if (fk == RENAME_ALTER_COPY && !old_is_tmp && new_is_tmp) {
 		/* Drop some constraints of tmp tables. */
 		for (auto i = n_constraints_to_drop; i--; ) {
 			err = row_delete_constraint(constraints_to_drop[i],
@@ -2758,6 +2758,35 @@ row_rename_table_for_mysql(
 			if (err != DB_SUCCESS) {
 				break;
 			}
+		}
+
+		/* Give retained legacy constraints their current table-qualified
+		ids before renaming the copy. A duplicate in the copy will then
+		be rejected by the dictionary unique key, just as for new ids. */
+		if (err == DB_SUCCESS) {
+			info = pars_info_create();
+			pars_info_add_str_literal(info, "old_name", old_name);
+			err = que_eval_sql(info,
+				"PROCEDURE UPGRADE_CONSTRAINT_IDS () IS\n"
+				"old CHAR; new CHAR; found INT; p INT;\n"
+				"BEGIN\n"
+				"found := 1;\n"
+				"WHILE found = 1 LOOP\n"
+				"  SELECT ID INTO old FROM SYS_FOREIGN\n"
+				"  WHERE FOR_NAME=:old_name\n"
+				"  AND TO_BINARY(FOR_NAME)=TO_BINARY(:old_name)\n"
+				"  AND INSTR(ID,'\377')=0 LOCK IN SHARE MODE;\n"
+				"  IF (SQL % NOTFOUND) THEN found := 0;\n"
+				"  ELSE\n"
+				"    p := INSTR(old,'/');\n"
+				"    new := CONCAT(:old_name,'\377',"
+				"                  SUBSTR(old,p,LENGTH(old)-1));\n"
+				"    UPDATE SYS_FOREIGN SET ID=new WHERE ID=old;\n"
+				"    UPDATE SYS_FOREIGN_COLS SET ID=new WHERE ID=old;\n"
+				"  END IF;\n"
+				"END LOOP; END;\n", trx);
+			if (err == DB_DUPLICATE_KEY)
+				err = DB_FOREIGN_DUPLICATE_KEY;
 		}
 	}
 
