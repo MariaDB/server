@@ -5392,6 +5392,8 @@ innobase_vcol_build_templ(
 	if (templ->mysql_type == DATA_MYSQL_TRUE_VARCHAR) {
 		templ->mysql_length_bytes = static_cast<ulint>(
 			((Field_varstring*) field)->length_bytes);
+	} else {
+		templ->mysql_length_bytes = 0;
 	}
 
         templ->charset = dtype_get_charset_coll(col->prtype);
@@ -20939,10 +20941,14 @@ innobase_get_computed_value(
                                templ->mysql_col_len);
                 } else {
 
-			row_sel_field_store_in_mysql_format(
+			dberr_t err = row_sel_field_store_in_mariadb_format(
 				mysql_rec + templ->mysql_col_offset,
 				templ, index, templ->clust_rec_field_no,
 				(const byte*)data, len);
+
+			if (err != DB_SUCCESS) {
+				DBUG_RETURN(NULL);
+			}
 
 			if (templ->mysql_null_bit_mask) {
 				/* It is a nullable column with a
