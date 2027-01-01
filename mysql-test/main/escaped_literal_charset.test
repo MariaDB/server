@@ -1,0 +1,44 @@
+--source include/have_cp932.inc
+--source include/have_utf8mb4.inc
+
+--echo #
+--echo # MDEV-44266 Escaped non-ASCII byte in a string literal is not converted
+--echo #
+
+# The literals are built with CHAR(), so this file has only ASCII characters.
+# '\\' is one backslash in the dynamic statement.
+
+SET sql_mode='';
+CREATE TABLE t1 (id INT, c VARCHAR(20) CHARACTER SET utf8mb4);
+
+--echo # One-byte character: 1 is escaped, 2 is not
+SET character_set_client=latin1, character_set_connection=utf8mb4;
+EXECUTE IMMEDIATE CONCAT('INSERT INTO t1 VALUES (1,''\\', CHAR(0xE9 USING latin1), ''')');
+EXECUTE IMMEDIATE CONCAT('INSERT INTO t1 VALUES (2,''',   CHAR(0xE9 USING latin1), ''')');
+SELECT id, HEX(c) FROM t1 ORDER BY id;
+TRUNCATE t1;
+
+--echo # Two-byte character with an ASCII second byte: 1 is escaped, 2 is not
+SET character_set_client=cp932, character_set_connection=utf8mb4;
+EXECUTE IMMEDIATE CONCAT('INSERT INTO t1 VALUES (1,''\\', CHAR(0x8341 USING cp932), ''')');
+EXECUTE IMMEDIATE CONCAT('INSERT INTO t1 VALUES (2,''',   CHAR(0x8341 USING cp932), ''')');
+SELECT id, HEX(c) FROM t1 ORDER BY id;
+TRUNCATE t1;
+
+--echo # Double quotes, and ASCII characters around the escaped one
+SET character_set_client=latin1, character_set_connection=utf8mb4;
+EXECUTE IMMEDIATE CONCAT('INSERT INTO t1 VALUES (1,"a\\', CHAR(0xE9 USING latin1), 'b\\n")');
+SELECT id, HEX(c) FROM t1 ORDER BY id;
+TRUNCATE t1;
+
+--echo # Escaped ASCII characters give the same result as before
+EXECUTE IMMEDIATE 'INSERT INTO t1 VALUES (1,''\\a\\''\\\\\\%'')';
+SELECT id, HEX(c) FROM t1 ORDER BY id;
+
+DROP TABLE t1;
+SET NAMES DEFAULT;
+SET sql_mode=DEFAULT;
+
+--echo #
+--echo # End of 10.11 tests
+--echo #

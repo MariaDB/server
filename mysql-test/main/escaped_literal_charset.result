@@ -1,0 +1,41 @@
+#
+# MDEV-44266 Escaped non-ASCII byte in a string literal is not converted
+#
+SET sql_mode='';
+CREATE TABLE t1 (id INT, c VARCHAR(20) CHARACTER SET utf8mb4);
+# One-byte character: 1 is escaped, 2 is not
+SET character_set_client=latin1, character_set_connection=utf8mb4;
+EXECUTE IMMEDIATE CONCAT('INSERT INTO t1 VALUES (1,''\\', CHAR(0xE9 USING latin1), ''')');
+EXECUTE IMMEDIATE CONCAT('INSERT INTO t1 VALUES (2,''',   CHAR(0xE9 USING latin1), ''')');
+SELECT id, HEX(c) FROM t1 ORDER BY id;
+id	HEX(c)
+1	C3A9
+2	C3A9
+TRUNCATE t1;
+# Two-byte character with an ASCII second byte: 1 is escaped, 2 is not
+SET character_set_client=cp932, character_set_connection=utf8mb4;
+EXECUTE IMMEDIATE CONCAT('INSERT INTO t1 VALUES (1,''\\', CHAR(0x8341 USING cp932), ''')');
+EXECUTE IMMEDIATE CONCAT('INSERT INTO t1 VALUES (2,''',   CHAR(0x8341 USING cp932), ''')');
+SELECT id, HEX(c) FROM t1 ORDER BY id;
+id	HEX(c)
+1	E382A2
+2	E382A2
+TRUNCATE t1;
+# Double quotes, and ASCII characters around the escaped one
+SET character_set_client=latin1, character_set_connection=utf8mb4;
+EXECUTE IMMEDIATE CONCAT('INSERT INTO t1 VALUES (1,"a\\', CHAR(0xE9 USING latin1), 'b\\n")');
+SELECT id, HEX(c) FROM t1 ORDER BY id;
+id	HEX(c)
+1	61C3A9620A
+TRUNCATE t1;
+# Escaped ASCII characters give the same result as before
+EXECUTE IMMEDIATE 'INSERT INTO t1 VALUES (1,''\\a\\''\\\\\\%'')';
+SELECT id, HEX(c) FROM t1 ORDER BY id;
+id	HEX(c)
+1	61275C5C25
+DROP TABLE t1;
+SET NAMES DEFAULT;
+SET sql_mode=DEFAULT;
+#
+# End of 10.11 tests
+#
