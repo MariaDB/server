@@ -2329,6 +2329,12 @@ protected:
   double get_double(const char *str, size_t length, CHARSET_INFO *cs, int *err);
 public:
   bool not_fixed;
+  /*
+    True if stored values are not bounded by field_length (M), e.g. floating
+    format or unbounded tmp fields created for aggregates like SUM().
+    Unlike not_fixed, preserved across Field_double::init_for_tmp_table().
+  */
+  bool has_unbounded_range;
 
   Field_real(uchar *ptr_arg, uint32 len_arg, uchar *null_ptr_arg,
              uchar null_bit_arg, utype unireg_check_arg,
@@ -2336,7 +2342,8 @@ public:
              decimal_digits_t dec_arg, bool zero_arg, bool unsigned_arg)
     :Field_num(ptr_arg, len_arg, null_ptr_arg, null_bit_arg, unireg_check_arg,
                field_name_arg, dec_arg, zero_arg, unsigned_arg),
-    not_fixed(dec_arg >= FLOATING_POINT_DECIMALS)
+    not_fixed(dec_arg >= FLOATING_POINT_DECIMALS),
+    has_unbounded_range(not_fixed)
     {}
   Copy_func *get_copy_func(const Field *from) const override
   {
@@ -2986,7 +2993,7 @@ public:
     :Field_real((uchar*) 0, len_arg, maybe_null_arg ? (uchar*) "" : 0, (uint) 0,
                 NONE, field_name_arg, fix_dec_arg(dec_arg), 0, 0)
     {
-      not_fixed= not_fixed_arg;
+      not_fixed= has_unbounded_range= not_fixed_arg;
     }
   void init_for_tmp_table(Field *org_field, TABLE *new_table) override
   {

@@ -757,7 +757,7 @@ bool Item_func_concat::fix_length_and_dec(THD *thd)
     return TRUE;
 
   for (uint i=0 ; i < arg_count ; i++)
-    char_length+= args[i]->max_char_length();
+    char_length+= args[i]->max_char_length_for_string();
 
   fix_char_length_ulonglong(char_length);
   return FALSE;
@@ -1152,9 +1152,10 @@ bool Item_func_concat_ws::fix_length_and_dec(THD *thd)
      it is done on parser level in sql_yacc.yy
      so, (arg_count - 2) is safe here.
   */
-  char_length= (ulonglong) args[0]->max_char_length() * (arg_count - 2);
+  char_length= (ulonglong) args[0]->max_char_length_for_string() *
+               (arg_count - 2);
   for (uint i=1 ; i < arg_count ; i++)
-    char_length+= args[i]->max_char_length();
+    char_length+= args[i]->max_char_length_for_string();
 
   fix_char_length_ulonglong(char_length);
   return FALSE;
@@ -1215,7 +1216,7 @@ bool Item_func_reverse::fix_length_and_dec(THD *thd)
   if (agg_arg_charsets_for_string_result(collation, args, 1))
     return TRUE;
   DBUG_ASSERT(collation.collation != NULL);
-  fix_char_length(args[0]->max_char_length());
+  fix_char_length(args[0]->max_char_length_for_string());
   return FALSE;
 }
 
@@ -1361,8 +1362,8 @@ null:
 
 bool Item_func_replace::fix_length_and_dec(THD *thd)
 {
-  ulonglong char_length= (ulonglong) args[0]->max_char_length();
-  int diff=(int) (args[2]->max_char_length() - 1);
+  ulonglong char_length= (ulonglong) args[0]->max_char_length_for_string();
+  int diff= (int) (args[2]->max_char_length_for_string() - 1);
   if (diff > 0)
   {						// Calculate of maxreplaces
     ulonglong max_substrs= char_length;
@@ -1740,7 +1741,7 @@ bool Item_func_regexp_substr::fix_length_and_dec(THD *thd)
 {
   if (agg_arg_charsets_for_string_result_with_comparison(collation, args, 2))
     return TRUE;
-  fix_char_length(args[0]->max_char_length());
+  fix_char_length(args[0]->max_char_length_for_string());
   re.init(collation.collation, 0);
   re.fix_owner(this, args[0], args[1]);
   return FALSE;
@@ -1847,11 +1848,11 @@ bool Item_func_insert::fix_length_and_dec(THD *thd)
   if (agg_arg_charsets_for_string_result(collation, args, 2, 3))
     return TRUE;
   if (collation.collation == &my_charset_bin)
-    char_length= (ulonglong) args[0]->max_length +
-                 (ulonglong) args[3]->max_length;
+    char_length= (ulonglong) args[0]->max_octet_length_for_string() +
+                 (ulonglong) args[3]->max_octet_length_for_string();
   else
-    char_length= ((ulonglong) args[0]->max_char_length() +
-                  (ulonglong) args[3]->max_char_length());
+    char_length= ((ulonglong) args[0]->max_char_length_for_string() +
+                  (ulonglong) args[3]->max_char_length_for_string());
   fix_char_length_ulonglong(char_length);
   return FALSE;
 }
@@ -1891,7 +1892,8 @@ bool Item_func_lcase::fix_length_and_dec(THD *thd)
   DBUG_ASSERT(collation.collation != NULL);
   multiply= collation.collation->casedn_multiply();
   converter= collation.collation->cset->casedn;
-  fix_char_length_ulonglong((ulonglong) args[0]->max_char_length() * multiply);
+  ulonglong length= args[0]->max_char_length_for_string();
+  fix_char_length_ulonglong(length * multiply);
   return FALSE;
 }
 
@@ -1902,7 +1904,8 @@ bool Item_func_ucase::fix_length_and_dec(THD *thd)
   DBUG_ASSERT(collation.collation != NULL);
   multiply= collation.collation->caseup_multiply();
   converter= collation.collation->cset->caseup;
-  fix_char_length_ulonglong((ulonglong) args[0]->max_char_length() * multiply);
+  ulonglong length= args[0]->max_char_length_for_string();
+  fix_char_length_ulonglong(length * multiply);
   return FALSE;
 }
 
@@ -1945,7 +1948,7 @@ String *Item_func_left::val_str(String *str)
 
 void Item_str_func::left_right_max_length()
 {
-  uint32 char_length= args[0]->max_char_length();
+  uint32 char_length= args[0]->max_char_length_for_string();
   if (args[1]->can_eval_in_optimize())
   {
     bool neg;
@@ -2051,7 +2054,7 @@ String *Item_func_substr::val_str(String *str)
 
 bool Item_func_substr::fix_length_and_dec(THD *thd)
 {
-  max_length=args[0]->max_length;
+  max_length= args[0]->max_octet_length_for_string();
 
   if (agg_arg_charsets_for_string_result(collation, args, 1))
     return TRUE;
@@ -2083,7 +2086,7 @@ bool Item_func_substr_index::fix_length_and_dec(THD *thd)
 {
   if (agg_arg_charsets_for_string_result_with_comparison(collation, args, 2))
     return TRUE;
-  fix_char_length(args[0]->max_char_length());
+  fix_char_length(args[0]->max_char_length_for_string());
   return FALSE;
 }
 
@@ -2442,7 +2445,7 @@ bool Item_func_trim::fix_length_and_dec(THD *thd)
                                                            &args[1], 2, -1))
       return TRUE;
   }
-  fix_char_length(args[0]->max_char_length());
+  fix_char_length(args[0]->max_char_length_for_string());
   return FALSE;
 }
 
@@ -3141,7 +3144,8 @@ bool Item_func_elt::fix_length_and_dec(THD *thd)
 
   for (uint i= 1 ; i < arg_count ; i++)
   {
-    set_if_bigger(char_length, args[i]->max_char_length());
+    uint32 length= args[i]->max_char_length_for_string();
+    set_if_bigger(char_length, length);
     set_if_bigger(decimals,args[i]->decimals);
   }
   fix_char_length(char_length);
@@ -3201,7 +3205,7 @@ bool Item_func_make_set::fix_length_and_dec(THD *thd)
     return TRUE;
   
   for (uint i=1 ; i < arg_count ; i++)
-    char_length+= args[i]->max_char_length();
+    char_length+= args[i]->max_char_length_for_string();
   fix_char_length(char_length);
   return FALSE;
 }
@@ -3365,8 +3369,8 @@ bool Item_func_repeat::fix_length_and_dec(THD *thd)
   {
     bool neg;
     uint32 length= max_length_for_string(args[1], &neg);
-    ulonglong char_length= (ulonglong) args[0]->max_char_length() * length;
-    fix_char_length_ulonglong(char_length);
+    ulonglong char_length= args[0]->max_char_length_for_string();
+    fix_char_length_ulonglong(char_length * length);
     return false;
   }
   max_length= MAX_BLOB_WIDTH;
@@ -3873,7 +3877,7 @@ String *Item_func_conv_charset::val_str(String *str)
 bool Item_func_conv_charset::fix_length_and_dec(THD *thd)
 {
   DBUG_ASSERT(collation.derivation == DERIVATION_IMPLICIT);
-  fix_char_length(args[0]->max_char_length());
+  fix_char_length(args[0]->max_char_length_for_string());
   return FALSE;
 }
 
@@ -3927,7 +3931,7 @@ bool Item_func_set_collation::fix_length_and_dec(THD *thd)
                                 with_param() &&
                                 thd->lex->is_ps_or_view_context_analysis()))
     return true;
-  ulonglong max_char_length= (ulonglong) args[0]->max_char_length();
+  ulonglong max_char_length= (ulonglong) args[0]->max_char_length_for_string();
   fix_char_length_ulonglong(max_char_length);
 
   return FALSE;

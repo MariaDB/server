@@ -1854,6 +1854,46 @@ static void test_ps_null_param()
 }
 
 
+/* MDEV-43674: A NULL binding still has a floating-point parameter type. */
+static void test_ps_null_real()
+{
+  MYSQL_STMT *stmt;
+  MYSQL_BIND bind[2];
+  MYSQL_RES *res;
+  MYSQL_FIELD *fields;
+  my_bool is_null= 1;
+  double d= 0;
+  float f= 0;
+  int rc;
+
+  myheader("test_ps_null_real");
+  stmt= mysql_simple_prepare(mysql,
+                             "CREATE TEMPORARY TABLE ps_null_real AS "
+                             "SELECT CAST(? AS BINARY) AS d, TRIM(?) AS f");
+  check_stmt(stmt);
+  bzero(bind, sizeof(bind));
+  bind[0].buffer_type= MYSQL_TYPE_DOUBLE;
+  bind[0].buffer= &d;
+  bind[1].buffer_type= MYSQL_TYPE_FLOAT;
+  bind[1].buffer= &f;
+  bind[0].is_null= bind[1].is_null= &is_null;
+  rc= mysql_stmt_bind_param(stmt, bind);
+  check_execute(stmt, rc);
+  rc= mysql_stmt_execute(stmt);
+  check_execute(stmt, rc);
+  mysql_stmt_close(stmt);
+
+  myquery(mysql_query(mysql, "SELECT * FROM ps_null_real"));
+  res= mysql_store_result(mysql);
+  DIE_UNLESS(res && mysql_num_fields(res) == 2);
+  fields= mysql_fetch_fields(res);
+  DIE_UNLESS(fields[0].length == MY_GCVT_MAX_FIELD_WIDTH);
+  DIE_UNLESS(fields[1].length == MY_GCVT_MAX_FIELD_WIDTH);
+  mysql_free_result(res);
+  myquery(mysql_query(mysql, "DROP TEMPORARY TABLE ps_null_real"));
+}
+
+
 /* Test fetch null */
 
 static void test_fetch_null()
@@ -24609,6 +24649,7 @@ static struct my_tests_st my_tests[]= {
   { "test_open_direct", test_open_direct },
   { "test_fetch_null", test_fetch_null },
   { "test_ps_null_param", test_ps_null_param },
+  { "test_ps_null_real", test_ps_null_real },
   { "test_fetch_date", test_fetch_date },
   { "test_fetch_str", test_fetch_str },
   { "test_fetch_long", test_fetch_long },

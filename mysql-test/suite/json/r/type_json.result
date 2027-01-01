@@ -1655,7 +1655,7 @@ def					COALESCE(t1.c0, t2.c6)	254	30	1	Y	0	39	8
 COALESCE(t1.c0, t2.c6)
 1
 Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
-def					COALESCE(t1.c0, t2.c7)	254	30	1	Y	0	39	8
+def					COALESCE(t1.c0, t2.c7)	254	34	1	Y	0	39	8
 COALESCE(t1.c0, t2.c7)
 1
 Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
@@ -1707,7 +1707,7 @@ def					COALESCE(t1.c1, t2.c6)	253	30	1	Y	0	39	8
 COALESCE(t1.c1, t2.c6)
 1
 Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
-def					COALESCE(t1.c1, t2.c7)	253	30	1	Y	0	39	8
+def					COALESCE(t1.c1, t2.c7)	253	34	1	Y	0	39	8
 COALESCE(t1.c1, t2.c7)
 1
 Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
@@ -2019,7 +2019,7 @@ def					COALESCE(t1.c7, t2.c6)	253	11	1	Y	0	39	8
 COALESCE(t1.c7, t2.c6)
 1
 Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
-def					COALESCE(t1.c7, t2.c7)	253	22	1	Y	0	39	8
+def					COALESCE(t1.c7, t2.c7)	253	34	1	Y	0	39	8
 COALESCE(t1.c7, t2.c7)
 1
 Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr

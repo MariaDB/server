@@ -1286,7 +1286,10 @@ uint32 Type_numeric_attributes::find_max_char_length(Item **item, uint nitems)
 {
   uint32 char_length= 0;
   for (uint i= 0; i < nitems ; i++)
-    set_if_bigger(char_length, item[i]->max_char_length());
+  {
+    uint32 length= item[i]->max_char_length_for_string();
+    set_if_bigger(char_length, length);
+  }
   return char_length;
 }
 
@@ -1295,7 +1298,12 @@ uint32 Type_numeric_attributes::find_max_octet_length(Item **item, uint nitems)
 {
   uint32 octet_length= 0;
   for (uint i= 0; i < nitems ; i++)
-    set_if_bigger(octet_length, item[i]->character_octet_length());
+  {
+    uint32 length= item[i]->result_type() == REAL_RESULT ?
+                   item[i]->real_string_length() :
+                   item[i]->character_octet_length();
+    set_if_bigger(octet_length, length);
+  }
   return octet_length;
 }
 
