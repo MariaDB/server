@@ -1,0 +1,60 @@
+--let $sst_method= rsync
+if ($MTR_COMBINATION_MARIABACKUP)
+{
+  --let $sst_method= mariabackup
+  --source include/have_mariabackup.inc
+}
+if ($MTR_COMBINATION_MYSQLDUMP)
+{
+  --let $sst_method= mysqldump
+}
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+call mtr.add_suppression("WSREP: wsrep_sst_method is set to 'mysqldump' yet mysqld bind_address is set to '127\\.0.0.1'");
+
+--connection node_1
+--let $wsrep_sst_auth_orig = `SELECT @@wsrep_sst_auth`
+CREATE USER 'sst';
+GRANT ALL PRIVILEGES ON *.* TO 'sst';
+SET GLOBAL wsrep_sst_auth = 'sst:';
+
+--connection node_2
+--let $wsrep_sst_method_orig = `SELECT @@wsrep_sst_method`
+--let $wsrep_sst_receive_address_orig = `SELECT @@wsrep_sst_receive_address`
+--disable_query_log
+--eval SET GLOBAL wsrep_sst_method = '$sst_method'
+if ($sst_method == 'mysqldump')
+{
+  --eval SET GLOBAL wsrep_sst_receive_address = '127.0.0.1:$NODE_MYPORT_2'
+}
+--enable_query_log
+
+--connection node_1
+CREATE TABLE t1 (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1);
+UPDATE t1 SET a=2;
+CREATE PROCEDURE p1() SELECT 1;
+CREATE FUNCTION f1() RETURNS INT RETURN 1;
+--connection node_2
+--source include/shutdown_mysqld.inc
+--remove_file $MYSQLTEST_VARDIR/mysqld.2/data/grastate.dat
+--let $start_mysqld_params= --wsrep_sst_auth=sst: --wsrep_sst_method=$sst_method
+if ($sst_method == 'mysqldump')
+{
+  --let $start_mysqld_params= --wsrep_sst_auth=sst: --wsrep_sst_method=$sst_method --wsrep-sst-receive-address=127.0.0.1:$NODE_MYPORT_2
+}
+--source include/start_mysqld.inc
+--let $n= query_get_value(SELECT COUNT(*) AS c FROM t1 FOR SYSTEM_TIME ALL, c, 1)
+--let $r= query_get_value(SELECT COUNT(*) AS c FROM information_schema.routines WHERE routine_schema='test', c, 1)
+--let $nr= $n$r
+if ($nr != 22)
+{
+  --die After a state transfer with $sst_method node 2 has $n of the 2 rows of t1 FOR SYSTEM_TIME ALL, and $r of the 2 stored routines
+}
+DROP TABLE t1;
+DROP PROCEDURE p1;
+DROP FUNCTION f1;
+--source suite/galera/include/galera_sst_restore.inc
+--source include/galera_end.inc

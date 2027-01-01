@@ -245,7 +245,8 @@ TYPELIB compatible_mode_typelib= {array_elements(compatible_mode_names) - 1,
 
 static HASH ignore_table, ignore_data;
 
-static HASH ignore_database;
+static HASH ignore_database, ignore_routine_database;
+static my_bool drop_database_for_current;
 
 static struct my_option my_long_options[] =
 {
@@ -416,6 +417,10 @@ static struct my_option my_long_options[] =
    "Do not dump the specified database. To specify more than one database to ignore, "
    "use the directive multiple times, once for each database. Only takes effect "
    "when used together with --all-databases|-A",
+   0, 0, 0, GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
+  {"ignore-routine-database", OPT_IGNORE_ROUTINE_DATABASE,
+   "Do not dump routines from the specified database. Tables are still dumped. "
+   "To ignore more than one database, use the directive multiple times.",
    0, 0, 0, GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
   {"ignore-table-data", OPT_IGNORE_DATA,
    "Do not dump the specified table data. To specify more than one table "
@@ -972,6 +977,11 @@ get_one_option(const struct my_option *opt,
                    (uchar*) my_strdup(PSI_NOT_INSTRUMENTED, argument, MYF(0))))
       exit(EX_EOM);
     break;
+  case (int) OPT_IGNORE_ROUTINE_DATABASE:
+    if (my_hash_insert(&ignore_routine_database,
+                   (uchar*) my_strdup(PSI_NOT_INSTRUMENTED, argument, MYF(0))))
+      exit(EX_EOM);
+    break;
   case (int) OPT_IGNORE_DATA:
   {
     if (!strchr(argument, '.'))
@@ -1100,6 +1110,9 @@ static int get_options(int *argc, char ***argv)
 
   if (my_hash_init(PSI_NOT_INSTRUMENTED, &ignore_database, charset_info, 16, 0,
                    0, get_table_key, my_free, 0))
+    return(EX_EOM);
+  if (my_hash_init(PSI_NOT_INSTRUMENTED, &ignore_routine_database,
+                   charset_info, 16, 0, 0, get_table_key, my_free, 0))
     return(EX_EOM);
   if (my_hash_init(PSI_NOT_INSTRUMENTED, &ignore_table, charset_info, 16, 0, 0,
                    get_table_key, my_free, 0))
@@ -1948,6 +1961,8 @@ static void free_resources()
   free_root(&glob_root, MYF(0));
   if (my_hash_inited(&ignore_database))
     my_hash_free(&ignore_database);
+  if (my_hash_inited(&ignore_routine_database))
+    my_hash_free(&ignore_routine_database);
   if (my_hash_inited(&ignore_table))
     my_hash_free(&ignore_table);
   if (my_hash_inited(&ignore_data))
@@ -5415,6 +5430,12 @@ static my_bool include_database(const char *hash_key)
   return !my_hash_search(&ignore_database, (uchar*) hash_key, strlen(hash_key));
 }
 
+static my_bool ignore_routines_for_database(const char *database)
+{
+  return my_hash_search(&ignore_routine_database, (uchar*) database,
+                        strlen(database)) != NULL;
+}
+
 
 static int dump_all_databases()
 {
@@ -5424,8 +5445,31 @@ static int dump_all_databases()
 
   if (mysql_query_with_error_report(mysql, &tableres, "SHOW DATABASES"))
     return 1;
+  if (opt_routines)
+  {
+    /*
+      Routines are restored through mysql.proc. Dump the mysql database
+      first, so that mysql.proc exists before routines from other databases
+      are recreated.
+    */
+    while ((row= mysql_fetch_row(tableres)))
+    {
+      if (!my_strcasecmp(&my_charset_latin1, row[0], "mysql"))
+      {
+        if (include_database(row[0]) &&
+            dump_all_tables_in_db(row[0]))
+          result= 1;
+        break;
+      }
+    }
+    mysql_data_seek(tableres, 0);
+  }
   while ((row= mysql_fetch_row(tableres)))
   {
+    if (opt_routines &&
+        !my_strcasecmp(&my_charset_latin1, row[0], "mysql"))
+      continue;
+
     if (mysql_get_server_version(mysql) >= FIRST_INFORMATION_SCHEMA_VERSION &&
         !my_strcasecmp(&my_charset_latin1, row[0], INFORMATION_SCHEMA_DB_NAME))
       continue;
@@ -5534,7 +5578,7 @@ static int init_dumping_mysql_tables(char *qdatabase)
 {
   DBUG_ENTER("init_dumping_mysql_tables");
 
-  if (opt_drop_database)
+  if (drop_database_for_current)
     fprintf(md_result_file,
             "\n/*!50106 SET @save_log_output=@@LOG_OUTPUT*/;\n"
             "/*M!100203 EXECUTE IMMEDIATE IF(@@LOG_OUTPUT='TABLE' AND (@@LOG_SLOW_QUERY=1 OR @@GENERAL_LOG=1),"
@@ -5559,7 +5603,7 @@ static void dump_first_mysql_tables(char *database)
     verbose_msg("-- Warning: get_table_structure() failed with some internal "
                 "error for 'slow_log' table\n");
   /* general and slow query logs exist now */
-  if (opt_drop_database)
+  if (drop_database_for_current)
     fprintf(md_result_file,
             "\n/*!50106 SET GLOBAL LOG_OUTPUT=@save_log_output*/;\n\n");
   DBUG_VOID_RETURN;
@@ -5595,7 +5639,7 @@ int init_dumping_tables(char *qdatabase)
     if (mysql_query(mysql, qbuf) || !(dbinfo = mysql_store_result(mysql)))
     {
       /* Old server version, dump generic CREATE DATABASE */
-      if (opt_drop_database)
+      if (drop_database_for_current)
         fprintf(md_result_file,
                 "\n/*!40000 DROP DATABASE IF EXISTS %s*/;\n",
                 qdatabase);
@@ -5605,7 +5649,7 @@ int init_dumping_tables(char *qdatabase)
     }
     else
     {
-      if (opt_drop_database)
+      if (drop_database_for_current)
         fprintf(md_result_file,
                 "\n/*!40000 DROP DATABASE IF EXISTS %s*/;\n",
                 qdatabase);
@@ -5623,6 +5667,9 @@ int init_dumping_tables(char *qdatabase)
 
 static int init_dumping(char *database, int init_func(char*))
 {
+  drop_database_for_current= opt_drop_database &&
+                             !ignore_routines_for_database(database);
+
   if (mysql_select_db(mysql, database))
   {
     DB_error(mysql, "when selecting the database");
@@ -5801,7 +5848,8 @@ static int dump_all_tables_in_db(char *database)
     DBUG_PRINT("info", ("Dumping events for database %s", database));
     dump_events_for_db(database);
   }
-  if (opt_routines && mysql_get_server_version(mysql) >= 50009)
+  if (opt_routines && mysql_get_server_version(mysql) >= 50009 &&
+      !ignore_routines_for_database(database))
   {
     DBUG_PRINT("info", ("Dumping routines for database %s", database));
     dump_routines_for_db(database);
@@ -6101,7 +6149,8 @@ static int dump_selected_tables(char *db, char **table_names, int tables)
 
 
   /* obtain dump of routines (procs/functions) */
-  if (opt_routines && mysql_get_server_version(mysql) >= 50009)
+  if (opt_routines && mysql_get_server_version(mysql) >= 50009 &&
+      !ignore_routines_for_database(db))
   {
     DBUG_PRINT("info", ("Dumping routines for database %s", db));
     dump_routines_for_db(db);

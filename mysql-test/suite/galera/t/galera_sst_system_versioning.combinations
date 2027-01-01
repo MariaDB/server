@@ -1,0 +1,10 @@
+[rsync]
+wsrep-sst-method=rsync
+
+[mariabackup]
+wsrep-sst-method=mariabackup
+
+[mysqldump]
+# Bootstrap the cluster with rsync; the test switches to mysqldump once the
+# SST account and receive address have been configured.
+wsrep-sst-method=rsync
