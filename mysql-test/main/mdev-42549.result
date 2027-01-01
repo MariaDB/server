@@ -1,0 +1,12 @@
+#
+# MDEV-42549 Windows: autosized thread_pool_max_threads is not applied
+#
+SELECT GET_LOCK('a', 0);
+GET_LOCK('a', 0)
+1
+# 501 sessions wait for the lock, each needs a thread of the pool
+# pool has more than 500 threads
+SELECT RELEASE_LOCK('a');
+RELEASE_LOCK('a')
+1
+# End of 10.11 tests
