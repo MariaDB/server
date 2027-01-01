@@ -344,6 +344,23 @@ public:
 };
 
 
+/**
+  Base for functions with arguments (json_doc, path, val[, path, val] ...).
+
+  The result is NULL if the document or any path is NULL, but an SQL NULL
+  value is stored as a JSON null. So the values are not null-rejecting.
+*/
+class Item_json_path_value_func: public Item_json_str_multipath
+{
+public:
+  Item_json_path_value_func(THD *thd, List<Item> &list):
+    Item_json_str_multipath(thd, list) {}
+  uint get_n_paths() const override { return arg_count/2; }
+  table_map not_null_tables() const override;
+  bool find_not_null_fields(table_map allowed) override;
+};
+
+
 class Item_func_json_extract: public Item_json_str_multipath
 {
 protected:
@@ -443,6 +460,7 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("json_array") };
     return name;
   }
+  table_map not_null_tables() const override { return 0; }
 
 protected:
   Item *shallow_copy(THD *thd) const override
@@ -450,17 +468,16 @@ protected:
 };
 
 
-class Item_func_json_array_append: public Item_json_str_multipath
+class Item_func_json_array_append: public Item_json_path_value_func
 {
 protected:
   String tmp_js;
   String tmp_val;
 public:
   Item_func_json_array_append(THD *thd, List<Item> &list):
-    Item_json_str_multipath(thd, list) {}
+    Item_json_path_value_func(thd, list) {}
   bool fix_length_and_dec(THD *thd) override;
   String *val_str(String *) override;
-  uint get_n_paths() const override { return arg_count/2; }
   LEX_CSTRING func_name_cstring() const override
   {
     static LEX_CSTRING name= {STRING_WITH_LEN("json_array_append") };
@@ -524,6 +541,8 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("json_merge_preserve") };
     return name;
   }
+  table_map not_null_tables() const override
+  { return Item_func::not_null_tables(); }
 
 protected:
   Item *shallow_copy(THD *thd) const override
@@ -541,6 +560,7 @@ public:
     return name;
   }
   String *val_str(String *) override;
+  table_map not_null_tables() const override { return 0; }
 
 protected:
   Item *shallow_copy(THD *thd) const override
@@ -641,7 +661,7 @@ protected:
 };
 
 
-class Item_func_json_insert: public Item_json_str_multipath
+class Item_func_json_insert: public Item_json_path_value_func
 {
 protected:
   String tmp_js;
@@ -649,11 +669,10 @@ protected:
   bool mode_insert, mode_replace;
 public:
   Item_func_json_insert(bool i_mode, bool r_mode, THD *thd, List<Item> &list):
-    Item_json_str_multipath(thd, list),
+    Item_json_path_value_func(thd, list),
       mode_insert(i_mode), mode_replace(r_mode) {}
   bool fix_length_and_dec(THD *thd) override;
   String *val_str(String *) override;
-  uint get_n_paths() const override { return arg_count/2; }
   LEX_CSTRING func_name_cstring() const override
   {
     static LEX_CSTRING json_set=    {STRING_WITH_LEN("json_set") };
