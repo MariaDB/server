@@ -2564,14 +2564,19 @@ Query_log_event::do_shall_skip(rpl_group_info *rgi)
     }
   }
 #ifdef WITH_WSREP
-  else if (WSREP(thd) && wsrep_mysql_replication_bundle &&
-           opt_slave_domain_parallel_threads == 0 &&
-           thd->wsrep_mysql_replicated > 0 &&
-           (is_begin() || is_commit()))
+  /* wsrep_mysql_replication_bundle determines the number of replication
+     events that are grouped together. Clear OPTION_BEGIN or
+     OPTION_GTID_BEGIN flags from event that is ignored. */
+  if (wsrep_mysql_replication_bundle && WSREP(thd) &&
+      opt_slave_domain_parallel_threads == 0 &&
+      thd->wsrep_mysql_replicated > 0 &&
+      (is_begin() || is_commit()))
   {
     if (++thd->wsrep_mysql_replicated < (int)wsrep_mysql_replication_bundle)
     {
-      WSREP_DEBUG("skipping wsrep commit %d", thd->wsrep_mysql_replicated);
+      WSREP_DEBUG("Query_log_event: skipping wsrep commit %d",
+                  thd->wsrep_mysql_replicated);
+      thd->variables.option_bits&= ~(OPTION_BEGIN | OPTION_GTID_BEGIN);
       DBUG_RETURN(Log_event::EVENT_SKIP_IGNORE);
     }
     else
@@ -4628,12 +4633,17 @@ Xid_apply_log_event::do_shall_skip(rpl_group_info *rgi)
     DBUG_RETURN(Log_event::EVENT_SKIP_COUNT);
   }
 #ifdef WITH_WSREP
-  else if (wsrep_mysql_replication_bundle && WSREP(thd) &&
-           opt_slave_domain_parallel_threads == 0)
+  /* wsrep_mysql_replication_bundle determines the number of replication
+     events that are grouped together. Clear OPTION_BEGIN or
+     OPTION_GTID_BEGIN flags from event that is ignored. */
+  if (wsrep_mysql_replication_bundle && WSREP(thd) &&
+      opt_slave_domain_parallel_threads == 0)
   {
     if (++thd->wsrep_mysql_replicated < (int)wsrep_mysql_replication_bundle)
     {
-      WSREP_DEBUG("skipping wsrep commit %d", thd->wsrep_mysql_replicated);
+      WSREP_DEBUG("Xid_apply_log_event: skipping wsrep commit %d",
+                  thd->wsrep_mysql_replicated);
+      thd->variables.option_bits&= ~(OPTION_BEGIN | OPTION_GTID_BEGIN);
       DBUG_RETURN(Log_event::EVENT_SKIP_IGNORE);
     }
     else
