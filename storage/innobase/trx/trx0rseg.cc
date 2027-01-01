@@ -428,10 +428,14 @@ static dberr_t trx_undo_lists_init(trx_rseg_t *rseg,
   bool is_undo_empty= true;
 
   for (ulint i= 0; i < TRX_RSEG_N_SLOTS; i++)
-  {
-    uint32_t page_no= trx_rsegf_get_nth_undo(rseg_header, i);
-    if (page_no != FIL_NULL)
-    {
+    switch (uint32_t page_no= trx_rsegf_get_nth_undo(rseg_header, i)) {
+    case FIL_NULL:
+      break;
+    case 0: /* tablespace header */
+    case 1: /* change buffer bitmap */
+    case 2: /* inode page */
+      return DB_CORRUPTION; /* invalid rollback segment header page number */
+    default:
       const trx_undo_t *undo=
         trx_undo_mem_create_at_db_start(rseg, i, page_no);
       if (!undo)
@@ -440,7 +444,6 @@ static dberr_t trx_undo_lists_init(trx_rseg_t *rseg,
         is_undo_empty= !undo->size || undo->state == TRX_UNDO_CACHED;
       rseg->curr_size+= undo->size;
     }
-  }
 
   trx_sys.set_undo_non_empty(!is_undo_empty);
   return DB_SUCCESS;

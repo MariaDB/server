@@ -19,6 +19,7 @@ call mtr.add_suppression("InnoDB: Obtaining redo log encryption key version 1 fa
 call mtr.add_suppression("InnoDB: Decrypting checkpoint failed");
 call mtr.add_suppression("InnoDB: Log file .*ib_logfile1 is of different size 2097152 bytes than other log files (1048576|4194304) bytes!");
 call mtr.add_suppression("InnoDB: The change buffer is corrupted");
+call mtr.add_suppression("InnoDB: Malformed log record at LSN 12317; set innodb_force_recovery=1 to ignore\\.");
 --enable_query_log
 
 let bugdir= $MYSQLTEST_VARDIR/tmp/log_corruption;
@@ -119,9 +120,40 @@ eval $check_no_innodb;
 
 let SEARCH_PATTERN=InnoDB: Upgrade after a crash is not supported. This redo log was created before MariaDB 10\\.2\\.2\\.;
 --source include/search_pattern_in_file.inc
+--move_file $bugdir/ib_logfile0 $bugdir/ib_logfile
+
+--echo # MDEV-43839 Crafted MEMMOVE record
+perl;
+do "$ENV{MTR_SUITE_DIR}/../innodb/include/crc32.pl";
+my $polynomial = 0x82f63b78; # CRC-32C
+
+die unless open OUT, ">", "$ENV{bugdir}/ib_logfile0";
+binmode OUT;
+
+# log header
+$_= "Phys" . pack("x[8]Nx[492]", 0x3000);
+print OUT $_, pack("N", mycrc32($_, 0, $polynomial)), chr(0) x 0xe00;
+$_= pack("N[4]x[44]", 0, 0x3000, 0, 0x3000);
+# checkpoint header
+print OUT $_, pack("N", mycrc32($_, 0, $polynomial)), chr(0) x 0x1fc0;
+
+# FILE_CHECKPOINT
+$_= pack("Cx[6]N", 0xfa, 0x3000);
+print OUT $_, pack("CN", 1, mycrc32($_, 0, $polynomial));
+
+$_= pack("H*", "5700006480148111"); # MEMMOVE
+print OUT $_, pack("CN", 1, mycrc32($_, 0, $polynomial));
+close OUT or die;
+EOF
+
+--source include/start_mysqld.inc
+eval $check_no_innodb;
+--source include/shutdown_mysqld.inc
+
+--let SEARCH_PATTERN=InnoDB: Malformed log record at LSN 12317; set innodb_force_recovery to ignore\\.
+--source include/search_pattern_in_file.inc
 
 --echo # redo log from before MariaDB 10.2.2, with corrupted log checkpoint
---move_file $bugdir/ib_logfile0 $bugdir/ib_logfile
 perl;
 # Create a dummy second redo log file
 die unless open OUT, ">", "$ENV{bugdir}/ib_logfile0";
