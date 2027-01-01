@@ -1834,12 +1834,23 @@ JOIN::prepare(TABLE_LIST *tables_init, COND *conds_init, uint og_num,
     opt_trace_print_expanded_query(thd, select_lex, &trace_wrapper);
   }
 
-  if (!procedure && result && result->prepare(fields_list, unit_arg))
+  /*
+    With ROLLUP, result->prepare() must see the nullability that rollup_init()
+    (called from prepare_stage2()) gives to the items depending on GROUP BY
+    columns. Otherwise CREATE TABLE ... SELECT creates NOT NULL columns which
+    cannot store the NULLs of the super-aggregate rows.
+  */
+  if (select_lex->olap != ROLLUP_TYPE &&
+      !procedure && result && result->prepare(fields_list, unit_arg))
     goto err;					/* purecov: inspected */
 
   unit= unit_arg;
   if (prepare_stage2())
     goto err;
+
+  if (select_lex->olap == ROLLUP_TYPE &&
+      !procedure && result && result->prepare(fields_list, unit_arg))
+    goto err;					/* purecov: inspected */
 
   DBUG_RETURN(0); // All OK
 
@@ -20534,7 +20545,12 @@ Item_field::create_tmp_field_from_item_field(MEM_ROOT *root, TABLE *new_table,
     If item have to be able to store NULLs but underlaid field can't do it,
     create_tmp_field_from_field() can't be used for tmp field creation.
   */
-  if (((maybe_null() && in_rollup()) ||
+  /*
+    CREATE TABLE ... SELECT takes only the column definition from the returned
+    field and drops NOT NULL itself for nullable items. Copy the source field
+    there, to keep its exact type (ENUM, SET, ZEROFILL, ...) and DEFAULT.
+  */
+  if (((maybe_null() && in_rollup() && !param->create_select()) ||
       (new_table->in_use->create_tmp_table_for_derived && /* for mat. view/dt */
        orig_item && orig_item->maybe_null())) &&
       !field->maybe_null())
