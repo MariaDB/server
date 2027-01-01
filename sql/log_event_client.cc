@@ -312,7 +312,9 @@ static inline bool is_character_type(uint type)
   case MYSQL_TYPE_STRING:
   case MYSQL_TYPE_VAR_STRING:
   case MYSQL_TYPE_VARCHAR:
+  case MYSQL_TYPE_VARCHAR_COMPRESSED:
   case MYSQL_TYPE_BLOB:
+  case MYSQL_TYPE_BLOB_COMPRESSED:
   // Base class is blob for geom type
   case MYSQL_TYPE_GEOMETRY:
     return true;
@@ -3508,6 +3510,17 @@ static void get_type_name(uint type, unsigned char** meta_ptr,
 
     (*meta_ptr)+= 2;
     break;
+
+  case MYSQL_TYPE_VARCHAR_COMPRESSED:
+    if (cs && cs->number != my_charset_bin.number)
+      my_snprintf(typestr, typestr_length, "VARCHAR(%d) COMPRESSED",
+                  (uint2korr(*meta_ptr)-1)/cs->mbmaxlen);
+    else
+      my_snprintf(typestr, typestr_length, "VARBINARY(%d) COMPRESSED",
+                  uint2korr(*meta_ptr)-1);
+    (*meta_ptr)+= 2;
+    break;
+
   case MYSQL_TYPE_STRING:
     {
       uint byte0= (*meta_ptr)[0];
@@ -3533,6 +3546,26 @@ static void get_type_name(uint type, unsigned char** meta_ptr,
       else
         my_snprintf(typestr, typestr_length, "INVALID_GEOMETRY_TYPE(%u)",
                     geometry_type);
+      (*meta_ptr)++;
+    }
+    break;
+  case MYSQL_TYPE_BLOB_COMPRESSED:
+    {
+      const char *type_name=
+        (cs && cs->number != my_charset_bin.number) ? "TEXT" : "BLOB";
+      const char *names[5]= {
+        NullS,
+        "TINY",
+        "",
+        "MEDIUM",
+        "LONG"
+      };
+      unsigned char size= **meta_ptr;
+
+      if (size == 0 || size > 4)
+        my_snprintf(typestr, typestr_length, "INVALID_%s(%d)", type_name, size);
+      else
+        my_snprintf(typestr, typestr_length, "%s%s COMPRESSED", names[size], type_name);
       (*meta_ptr)++;
     }
     break;
