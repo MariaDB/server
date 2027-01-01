@@ -1,0 +1,85 @@
+#
+# MDEV-44724 SELECT INTO rejects a field of an associative array element
+# declared with %ROWTYPE
+#
+SET sql_mode=ORACLE;
+CREATE TABLE t1 (dept_id INT, dept_name VARCHAR(30));
+INSERT INTO t1 VALUES (10, 'Sales');
+# SELECT INTO one field and into two fields of a t1%ROWTYPE element
+DECLARE
+TYPE arr_t IS TABLE OF t1%ROWTYPE INDEX BY INT;
+d arr_t;
+BEGIN
+d(1):= ROW(1, 'HR');
+SELECT 'Acc' INTO d(1).dept_name;
+SELECT d(1).dept_id, d(1).dept_name;
+SELECT 2, 'IT' INTO d(1).dept_id, d(1).dept_name;
+SELECT d(1).dept_id, d(1).dept_name;
+END;
+$$
+d(1).dept_id	d(1).dept_name
+1	Acc
+d(1).dept_id	d(1).dept_name
+2	IT
+# The same in a stored procedure, from a table
+CREATE PROCEDURE p1 AS
+TYPE arr_t IS TABLE OF t1%ROWTYPE INDEX BY INT;
+d arr_t;
+BEGIN
+d(1):= ROW(1, 'HR');
+SELECT dept_name INTO d(1).dept_name FROM t1;
+SELECT d(1).dept_id, d(1).dept_name;
+END;
+$$
+CALL p1;
+d(1).dept_id	d(1).dept_name
+1	Sales
+CALL p1;
+d(1).dept_id	d(1).dept_name
+1	Sales
+DROP PROCEDURE p1;
+# Anchored element types are checked during execution
+CREATE PROCEDURE p1 AS
+TYPE arr_t IS TABLE OF t1%ROWTYPE INDEX BY INT;
+d arr_t;
+BEGIN
+d(1):= ROW(1, 'HR');
+SELECT 'x' INTO d(1).nosuch;
+END;
+$$
+CREATE PROCEDURE p2 AS
+TYPE arr_t IS TABLE OF t1.dept_id%TYPE INDEX BY INT;
+a arr_t;
+BEGIN
+a(1):= 5;
+SELECT 9 INTO a(1).x;
+END;
+$$
+CALL p1;
+ERROR 42S22: Unknown column 'nosuch' in 'd'
+CALL p2;
+ERROR 42S22: Unknown column 'x' in 'a'
+DROP PROCEDURE p1;
+DROP PROCEDURE p2;
+# Explicit element types are checked during CREATE
+CREATE PROCEDURE p1 AS
+TYPE arr_t IS TABLE OF INT INDEX BY INT;
+a arr_t;
+BEGIN
+a(1):= 5;
+SELECT 9 INTO a(1).x;
+END;
+$$
+ERROR HY000: Illegal parameter data type int for operation '`a`(..).`x`'
+CREATE PROCEDURE p1 AS
+TYPE rec_t IS RECORD (dept_id INT, dept_name VARCHAR(30));
+TYPE arr_t IS TABLE OF rec_t INDEX BY INT;
+a arr_t;
+BEGIN
+a(1):= rec_t(1, 'HR');
+SELECT 'x' INTO a(1).nosuch;
+END;
+$$
+ERROR 42S22: Unknown column 'nosuch' in 'a'
+DROP TABLE t1;
+# End of 12.3 tests

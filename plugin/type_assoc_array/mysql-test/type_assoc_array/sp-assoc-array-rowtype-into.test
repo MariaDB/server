@@ -1,0 +1,93 @@
+--echo #
+--echo # MDEV-44724 SELECT INTO rejects a field of an associative array element
+--echo # declared with %ROWTYPE
+--echo #
+
+SET sql_mode=ORACLE;
+
+CREATE TABLE t1 (dept_id INT, dept_name VARCHAR(30));
+INSERT INTO t1 VALUES (10, 'Sales');
+
+--echo # SELECT INTO one field and into two fields of a t1%ROWTYPE element
+DELIMITER $$;
+DECLARE
+  TYPE arr_t IS TABLE OF t1%ROWTYPE INDEX BY INT;
+  d arr_t;
+BEGIN
+  d(1):= ROW(1, 'HR');
+  SELECT 'Acc' INTO d(1).dept_name;
+  SELECT d(1).dept_id, d(1).dept_name;
+  SELECT 2, 'IT' INTO d(1).dept_id, d(1).dept_name;
+  SELECT d(1).dept_id, d(1).dept_name;
+END;
+$$
+DELIMITER ;$$
+
+--echo # The same in a stored procedure, from a table
+DELIMITER $$;
+CREATE PROCEDURE p1 AS
+  TYPE arr_t IS TABLE OF t1%ROWTYPE INDEX BY INT;
+  d arr_t;
+BEGIN
+  d(1):= ROW(1, 'HR');
+  SELECT dept_name INTO d(1).dept_name FROM t1;
+  SELECT d(1).dept_id, d(1).dept_name;
+END;
+$$
+DELIMITER ;$$
+CALL p1;
+CALL p1;
+DROP PROCEDURE p1;
+
+--echo # Anchored element types are checked during execution
+DELIMITER $$;
+CREATE PROCEDURE p1 AS
+  TYPE arr_t IS TABLE OF t1%ROWTYPE INDEX BY INT;
+  d arr_t;
+BEGIN
+  d(1):= ROW(1, 'HR');
+  SELECT 'x' INTO d(1).nosuch;
+END;
+$$
+CREATE PROCEDURE p2 AS
+  TYPE arr_t IS TABLE OF t1.dept_id%TYPE INDEX BY INT;
+  a arr_t;
+BEGIN
+  a(1):= 5;
+  SELECT 9 INTO a(1).x;
+END;
+$$
+DELIMITER ;$$
+--error ER_BAD_FIELD_ERROR
+CALL p1;
+--error ER_BAD_FIELD_ERROR
+CALL p2;
+DROP PROCEDURE p1;
+DROP PROCEDURE p2;
+
+--echo # Explicit element types are checked during CREATE
+DELIMITER $$;
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+CREATE PROCEDURE p1 AS
+  TYPE arr_t IS TABLE OF INT INDEX BY INT;
+  a arr_t;
+BEGIN
+  a(1):= 5;
+  SELECT 9 INTO a(1).x;
+END;
+$$
+--error ER_BAD_FIELD_ERROR
+CREATE PROCEDURE p1 AS
+  TYPE rec_t IS RECORD (dept_id INT, dept_name VARCHAR(30));
+  TYPE arr_t IS TABLE OF rec_t INDEX BY INT;
+  a arr_t;
+BEGIN
+  a(1):= rec_t(1, 'HR');
+  SELECT 'x' INTO a(1).nosuch;
+END;
+$$
+DELIMITER ;$$
+
+DROP TABLE t1;
+
+--echo # End of 12.3 tests
