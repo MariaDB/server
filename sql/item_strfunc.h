@@ -51,6 +51,11 @@ protected:
     }
     return str;
   }
+  /*
+    A result longer than @@max_allowed_packet is NULL even if no argument is.
+    Declare that in every sql_mode, not only in the strict one.
+  */
+  void set_maybe_null_if_over_packet(THD *thd, ulonglong length);
 public:
   Item_str_func(THD *thd): Item_func(thd) { decimals=NOT_FIXED_DEC; }
   Item_str_func(THD *thd, Item *a): Item_func(thd, a) {decimals=NOT_FIXED_DEC; }
@@ -1768,6 +1773,7 @@ public:
     size_t char_length= (tn && !(tn->flags() & UNSIGNED_FLAG)) ?
                         (size_t) 16 : (size_t) args[0]->max_length * 2;
     fix_char_length(char_length);
+    set_maybe_null_if_over_packet(thd, max_length);
     return FALSE;
   }
 
@@ -1970,6 +1976,7 @@ public:
     if (args[0]->maybe_null())
       set_if_bigger(max_result_length, 4 * collation.collation->mbmaxlen);
     max_length= (uint32) MY_MIN(max_result_length, MAX_BLOB_WIDTH);
+    set_maybe_null_if_over_packet(thd, max_result_length);
     return FALSE;
   }
 

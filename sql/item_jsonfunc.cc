@@ -2185,6 +2185,11 @@ bool Item_func_json_array::fix_length_and_dec(THD *thd)
   }
 
   fix_char_length_ulonglong(char_length);
+  /*
+    max_length allows two characters for each character of a string argument,
+    while escaping can produce up to twelve.
+  */
+  set_maybe_null_if_over_packet(thd, (ulonglong) max_length * 6);
   tmp_val.set_charset(collation.collation);
   return FALSE;
 }
@@ -2195,6 +2200,7 @@ String *Item_func_json_array::val_str(String *str)
   DBUG_ASSERT(fixed());
   uint n_arg;
 
+  null_value= 0;
   str->length(0);
   str->set_charset(collation.collation);
 
@@ -2598,6 +2604,7 @@ String *Item_func_json_object::val_str(String *str)
   DBUG_ASSERT(fixed());
   uint n_arg;
 
+  null_value= 0;
   str->length(0);
   str->set_charset(collation.collation);
 
@@ -2842,6 +2849,16 @@ continue_j2:
   }
 
   return 0;
+}
+
+
+bool Item_func_json_merge::fix_length_and_dec(THD *thd)
+{
+  if (Item_func_json_array::fix_length_and_dec(thd))
+    return TRUE;
+  /* Invalid JSON in an argument makes the result NULL, however short it is */
+  set_maybe_null();
+  return FALSE;
 }
 
 

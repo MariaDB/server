@@ -2665,4 +2665,146 @@ select hex(max(c)) as h, max(c) as m from t1
   having insert(m, 1, 0, cast('x' as binary)) <> '' and char_length(m) = 1;
 drop table t1;
 
+--echo #
+--echo # MDEV-43010 String functions return NULL from a NOT NULL item if the
+--echo # result is larger than max_allowed_packet in non-strict mode
+--echo #
+
+set @save_max_allowed_packet=@@global.max_allowed_packet;
+set global max_allowed_packet=1024;
+connect (con1,localhost,root,,);
+set sql_mode='';
+
+create table t1 (a varchar(800) not null);
+insert into t1 values (repeat('\'',800)), (repeat('y',10));
+
+select length(a), concat(a,a) is null from t1;
+select length(a) from t1 where concat(a,a) is null;
+
+select length(a) from t1 order by concat(a,a);
+select length(a) from t1 order by concat_ws(',',a,a);
+select length(a) from t1 order by replace(a,'\'',a);
+select length(a) from t1 order by insert(a,1,0,a);
+select length(a) from t1 order by sformat('{}{}',a,a);
+select length(a) from t1 order by repeat(a,2);
+select length(a) from t1 order by hex(a);
+select length(a) from t1 order by quote(a);
+select length(a) from t1 order by to_base64(a);
+select length(a) from t1 order by export_set(3,a,a);
+select length(a) from t1 order by json_array(a,a);
+select length(a) from t1 order by json_object('k',a,'l',a);
+
+create table t2 as
+  select concat(a,a) c1, concat_ws(',',a,a) c2, replace(a,'\'',a) c3,
+         insert(a,1,0,a) c4, sformat('{}{}',a,a) c5, hex(a) c6, quote(a) c7,
+         to_base64(a) c8, export_set(3,a,a) c9, json_array(a,a) c10,
+         json_object('k',a,'l',a) c11
+  from t1;
+show create table t2;
+select length(c1), length(c2), length(c3), length(c4), length(c5) from t2;
+select length(c6), length(c7), length(c8), length(c9), length(c10),
+       length(c11) from t2;
+drop table t2;
+
+--echo # A constant length does not make these functions NOT NULL either
+create table t2 as
+  select repeat(a,200) c1, space(2000) c2, lpad(a,2000,'x') c3,
+         rpad(a,2000,'x') c4
+  from t1;
+show create table t2;
+select c1 is null, c2 is null, c3 is null, c4 is null from t2;
+drop table t2;
+
+--echo # A too long row must not turn the next row into NULL
+select length(a), json_array(a,a) is null, json_object('k',a) is null from t1;
+
+--echo # A result which always fits stays NOT NULL
+create table t2 (b varchar(10) not null);
+create table t3 as
+  select concat(b,b) c1, concat_ws(',',b,b) c2, replace(b,'y',b) c3,
+         insert(b,1,0,b) c4, hex(b) c5, quote(b) c6, to_base64(b) c7,
+         export_set(3,b,b) c8, repeat(b,2) c9, space(10) c10,
+         lpad(b,20,'x') c11
+  from t2;
+show create table t3;
+drop table t2, t3;
+
+--echo # The same NULL can come from invalid input
+select length(a) from t1 order by sformat('{',a), a;
+select length(a) from t1 order by json_merge_preserve(a,a), a;
+
+--echo # Escaping can make JSON much longer than its argument
+create table t2 (c varchar(180) not null);
+insert into t2 values (repeat(char(1),180));
+select length(c) from t2 order by json_array(c);
+select length(c) from t2 order by json_object('k',c);
+drop table t2;
+
+--echo # Invalid JSON gives NULL even if the arguments are short
+create table t2 (c varchar(10) not null);
+insert into t2 values ('x'), ('1');
+select c from t2 order by json_merge_preserve(c,c), c;
+select c from t2 order by json_merge_patch(c,c), c;
+drop table t2;
+
+# The view protocol would read || as OR
+--disable_view_protocol
+set sql_mode=ORACLE;
+select length(a) from t1 order by a || a;
+select length(a) from t1 order by replace(a,'\'',a);
+--enable_view_protocol
+
+set sql_mode=default;
+drop table t1;
+disconnect con1;
+connection default;
+set global max_allowed_packet=@save_max_allowed_packet;
+
+--echo #
+--echo # MDEV-43010 Nullability follows max_allowed_packet of the session which
+--echo # prepares or re-prepares the statement
+--echo #
+
+set sql_mode='';
+create table t1 (a varchar(800) not null, b varchar(10) not null);
+insert into t1 values (repeat('x',800), 'x'), ('y', 'y');
+create table t3 (i int);
+create table log (len int);
+create trigger tr before insert on t3 for each row
+  insert into log select length(a) from t1 order by concat(a,a), a;
+
+--echo # Prepared with the default max_allowed_packet: the result fits
+prepare s from 'create or replace table t2 as
+  select concat(a,a) c1, concat(b,b) c2, json_array(b) c3 from t1';
+execute s;
+show create table t2;
+insert into t3 values (1);
+
+set global max_allowed_packet=1024;
+connect (con1,localhost,root,,);
+set sql_mode='';
+--echo # Prepared and executed with a small max_allowed_packet
+prepare s from 'create or replace table t2 as
+  select concat(a,a) c1, concat(b,b) c2, json_array(b) c3 from t1';
+execute s;
+show create table t2;
+--echo # Re-prepared after a change of the table
+alter table t1 add column d int;
+execute s;
+show create table t2;
+--echo # The trigger, loaded by a session with a small max_allowed_packet
+delete from log;
+insert into t3 values (2);
+select * from log;
+disconnect con1;
+connection default;
+set global max_allowed_packet=@save_max_allowed_packet;
+
+--echo # Same statement, default max_allowed_packet again: the result fits
+create or replace table t2 as
+  select concat(a,a) c1, concat(b,b) c2, json_array(b) c3 from t1;
+show create table t2;
+set sql_mode=default;
+drop table t1, t2, t3, log;
+
 --echo # End of 10.11 tests

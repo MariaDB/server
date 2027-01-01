@@ -1,0 +1,113 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-43010 String functions which return NULL if the result is longer
+# than max_allowed_packet, when the master and the slave differ
+#
+set @save_max_allowed_packet=@@global.max_allowed_packet;
+connection slave;
+set @save_slave_max_allowed_packet=@@global.slave_max_allowed_packet;
+set @save_slave_global_max_allowed_packet=@@global.max_allowed_packet;
+# The master has a small max_allowed_packet
+connection master;
+set global max_allowed_packet=1024;
+Warnings:
+Warning	1708	The value of 'max_allowed_packet' should be no less than the value of 'net_buffer_length'
+connect  con1,127.0.0.1,root,,test,$MASTER_MYPORT;
+set sql_mode='';
+create table t1 (a varchar(800) not null, b varchar(10) not null);
+insert into t1 values ('y', 'y');
+create table t2 as
+select concat(a,a) c1, concat(b,b) c2, json_array(b) c3 from t1;
+insert into t2 select concat(a,a), concat(b,b), json_array(b) from t1;
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `c1` text DEFAULT NULL,
+  `c2` varchar(20) NOT NULL,
+  `c3` varchar(26) NOT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+select * from t2;
+c1	c2	c3
+yy	yy	["y"]
+yy	yy	["y"]
+connection slave;
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `c1` text NOT NULL,
+  `c2` varchar(20) NOT NULL,
+  `c3` varchar(26) NOT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+select * from t2;
+c1	c2	c3
+yy	yy	["y"]
+yy	yy	["y"]
+# With row format the definition is logged, so the slave gets the same
+connection con1;
+set session binlog_format=row;
+create table t4 as
+select concat(a,a) c1, concat(b,b) c2, json_array(b) c3 from t1;
+show create table t4;
+Table	Create Table
+t4	CREATE TABLE `t4` (
+  `c1` text DEFAULT NULL,
+  `c2` varchar(20) NOT NULL,
+  `c3` varchar(26) NOT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+connection slave;
+show create table t4;
+Table	Create Table
+t4	CREATE TABLE `t4` (
+  `c1` text DEFAULT NULL,
+  `c2` varchar(20) NOT NULL,
+  `c3` varchar(26) NOT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+connection con1;
+set session binlog_format=statement;
+# The slave has a small max_allowed_packet
+connection slave;
+set global slave_max_allowed_packet=1024;
+set global max_allowed_packet=1024;
+Warnings:
+Warning	1708	The value of 'max_allowed_packet' should be no less than the value of 'net_buffer_length'
+include/stop_slave.inc
+include/start_slave.inc
+connection master;
+disconnect con1;
+set global max_allowed_packet=@save_max_allowed_packet;
+set sql_mode='';
+create table t3 as
+select concat(a,a) c1, concat(b,b) c2, json_array(b) c3 from t1;
+insert into t3 select concat(a,a), concat(b,b), json_array(b) from t1;
+show create table t3;
+Table	Create Table
+t3	CREATE TABLE `t3` (
+  `c1` text NOT NULL,
+  `c2` varchar(20) NOT NULL,
+  `c3` varchar(26) NOT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+select * from t3;
+c1	c2	c3
+yy	yy	["y"]
+yy	yy	["y"]
+connection slave;
+show create table t3;
+Table	Create Table
+t3	CREATE TABLE `t3` (
+  `c1` text DEFAULT NULL,
+  `c2` varchar(20) NOT NULL,
+  `c3` varchar(26) NOT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+select * from t3;
+c1	c2	c3
+yy	yy	["y"]
+yy	yy	["y"]
+set global slave_max_allowed_packet=@save_slave_max_allowed_packet;
+set global max_allowed_packet=@save_slave_global_max_allowed_packet;
+include/stop_slave.inc
+include/start_slave.inc
+connection master;
+set sql_mode=default;
+drop table t1, t2, t3, t4;
+include/rpl_end.inc
