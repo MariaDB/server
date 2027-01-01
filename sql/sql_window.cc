@@ -1254,6 +1254,29 @@ private:
 //////////////////////////////////////////////////////////////////////////////
 
 /*
+  Get the expression that a RANGE-type frame with "n PRECEDING" or
+  "n FOLLOWING" bounds uses as the sort key.
+
+  A frame bound is computed for each row as "sort_key - n" or "sort_key + n".
+  For an unsigned integer sort key this is unsigned arithmetic, and
+  "sort_key - n" fails with ER_DATA_OUT_OF_RANGE when the sort key is smaller
+  than n. Such a bound is just below all values of the sort key, so compute
+  and compare the bounds of an unsigned integer sort key as DECIMAL.
+*/
+
+static Item *get_range_frame_sort_key(THD *thd, Item *sort_key)
+{
+  if (!sort_key->unsigned_flag || sort_key->cmp_type() != INT_RESULT)
+    return sort_key;
+  Item *item= new (thd->mem_root)
+    Item_decimal_typecast(thd, sort_key, sort_key->decimal_precision(), 0);
+  if (!item || item->fix_fields(thd, &item))
+    return sort_key;
+  return item;
+}
+
+
+/*
   Frame_range_n_top handles the top end of RANGE-type frame.
 
   That is, it handles:
@@ -1291,7 +1314,8 @@ public:
     is_preceding(is_preceding_arg)
   {
     DBUG_ASSERT(order_list->elements == 1);
-    Item *src_expr= order_list->first->item[0];
+    Item *src_expr= get_range_frame_sort_key(thd,
+                                             order_list->first->item[0]);
     if (order_list->first->direction == ORDER::ORDER_ASC)
       order_direction= 1;
     else
@@ -1430,7 +1454,8 @@ public:
     is_preceding(is_preceding_arg), added_values(false)
   {
     DBUG_ASSERT(order_list->elements == 1);
-    Item *src_expr= order_list->first->item[0];
+    Item *src_expr= get_range_frame_sort_key(thd,
+                                             order_list->first->item[0]);
 
     if (order_list->first->direction == ORDER::ORDER_ASC)
       order_direction= 1;
