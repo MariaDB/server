@@ -3416,4 +3416,37 @@ t1	CREATE TABLE `t1` (
   `c2` varchar(3) DEFAULT NULL
 ) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
 DROP TABLE t0, t1;
+#
+# MDEV-42703 HAVING references to a GROUP BY column of a merged derived
+# table read the wrong row after temporary-table grouping
+#
+CREATE TABLE t1 (a BIGINT, b BIGINT, c BIGINT);
+INSERT INTO t1 VALUES (1,1,1),(2,2,2),(3,3,3),(4,4,4),(5,5,5);
+SELECT MAX(ta1.a) FROM (SELECT a, b, c FROM t1) AS ta1
+GROUP BY ta1.b
+HAVING (ta1.b = MIN(ta1.b));
+MAX(ta1.a)
+1
+2
+3
+4
+5
+SELECT MAX(ta1.a) FROM (SELECT a, b, c FROM t1) AS ta1
+GROUP BY ta1.b
+HAVING ((ta1.b + MIN(ta1.c)) NOT BETWEEN 2 AND 2);
+MAX(ta1.a)
+2
+3
+4
+5
+CREATE VIEW v1 AS SELECT a, b, c FROM t1;
+SELECT MAX(a) FROM v1 GROUP BY b HAVING (b = MIN(b));
+MAX(a)
+1
+2
+3
+4
+5
+DROP VIEW v1;
+DROP TABLE t1;
 # End of 10.11 tests
