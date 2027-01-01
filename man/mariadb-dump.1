@@ -2488,6 +2488,27 @@ option\&.
 .sp -1
 .IP \(bu 2.3
 .\}
+.\" mariadb-dump: table-charset option
+.\" table-charset option: mariadb-dump
+\fB\-\-table\-charset\fR
+.sp
+Include the default character set and collation in
+\fBCREATE TABLE\fR statements (enabled by default)\&.
+Use \fB\-\-skip\-table\-charset\fR to let tables inherit the destination
+database defaults on restore\&. Column definitions and other table options
+such as \fBENGINE\fR are preserved\&. To use an existing database's defaults,
+dump the tables without \fB\-\-databases\fR and select the destination
+database when restoring\&.
+.RE
+.sp
+.RS 4
+.ie n \{\
+\h'-04'\(bu\h'+03'\c
+.\}
+.el \{\
+.sp -1
+.IP \(bu 2.3
+.\}
 .\" mariadb-dump: tables option
 .\" tables option: mariadb-dump
 \fB\-\-tables\fR

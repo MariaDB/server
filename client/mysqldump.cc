@@ -119,7 +119,7 @@ static my_bool  verbose= 0, opt_no_create_info= 0, opt_no_data= 0, opt_no_data_m
                 opt_copy_s3_tables=0,
                 opt_delayed=0,create_options=1,opt_quoted=0,opt_databases=0,
                 opt_alldbs=0,opt_create_db=0,opt_lock_all_tables=0,
-                opt_set_charset=0, opt_dump_date=1,
+                opt_set_charset=0, opt_table_charset=1, opt_dump_date=1,
                 no_autocommit=0,opt_disable_keys=1,opt_xml=0,
                 opt_delete_master_logs=0, tty_password=0,
                 opt_single_transaction=0, opt_comments= 0, opt_compact= 0,
@@ -612,6 +612,10 @@ static struct my_option my_long_options[] =
    "and .txt files.) NOTE: This only works if mysqldump is run on the same "
    "machine as the mysqld server.",
    &path, &path, 0, GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
+  {"table-charset", 0,
+   "Include table default character sets and collations in CREATE TABLE. "
+   "Use --skip-table-charset to inherit the destination database defaults.",
+   &opt_table_charset, &opt_table_charset, 0, GET_BOOL, NO_ARG, 1, 0, 0, 0, 0, 0},
   {"tables", OPT_TABLES, "Overrides option --databases (-B).",
    0, 0, 0, GET_NO_ARG, NO_ARG, 0, 0, 0, 0, 0, 0},
   {"triggers", 0, "Dump triggers for each dumped table.",
@@ -3110,6 +3114,47 @@ static void get_sequence_structure(const char *seq, const char *db)
   }
   DBUG_VOID_RETURN;
 }
+
+/*
+  SHOW CREATE TABLE emits DEFAULT CHARSET and optional COLLATE immediately
+  after ENGINE and optional AUTO_INCREMENT. Skip quoted identifiers and
+  literals so that lookalikes inside the column list are never rewritten.
+*/
+static void omit_table_charset(char *ddl)
+{
+  for (char *p= ddl; *p; p++)
+  {
+    if (*p == '\'' || *p == '`' || *p == '"')
+    {
+      char quote= *p++;
+      while (*p && *p != quote)
+      {
+        if (quote == '\'' && *p == '\\' && p[1])
+          p++;
+        p++;
+      }
+      if (!*p)
+        return;
+      continue;
+    }
+    if (*p != '\n' || !is_prefix(p, "\n) ENGINE="))
+      continue;
+
+    p+= sizeof("\n) ENGINE=") - 1;
+    p+= strcspn(p, " \n");
+    if (is_prefix(p, " AUTO_INCREMENT="))
+      p+= 1 + strcspn(p + 1, " \n");
+    if (!is_prefix(p, " DEFAULT CHARSET="))
+      return;
+    char *end= p + sizeof(" DEFAULT CHARSET=") - 1;
+    end+= strcspn(end, " \n");
+    if (is_prefix(end, " COLLATE="))
+      end+= 1 + strcspn(end + 1, " \n");
+    memmove(p, end, strlen(end) + 1);
+    return;
+  }
+}
+
 /*
   get_table_structure -- retrieves database structure, prints out corresponding
   CREATE statement and fills out insert_pat if the table is the type we will
@@ -3406,6 +3451,8 @@ static int get_table_structure(const char *table, const char *db, char *table_ty
       row= mysql_fetch_row(result);
 
       is_log_table= general_log_or_slow_log_tables(db, table);
+      if (!opt_table_charset)
+        omit_table_charset(row[1]);
       if (is_log_table)
         row[1]+= 13; /* strlen("CREATE TABLE ")= 13 */
       create_table_str.str= row[1];
