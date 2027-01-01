@@ -56,6 +56,40 @@ public:
     my_hash_delete(&m_hashtable, (uchar *)sp);
   }
 
+
+  bool lookup_missing(const char *name, size_t length, ulong version) const
+  {
+    if (!length || version != m_missing_version)
+      return false;
+    for (const auto &entry : m_missing)
+    {
+      if (entry.length == length && !memcmp(entry.name, name, length))
+        return true;
+    }
+    return false;
+  }
+
+  void remember_missing(const char *name, size_t length, ulong version)
+  {
+    if (version != m_missing_version)
+    {
+      clear_missing();
+      m_missing_version= version;
+    }
+    auto &entry= m_missing[m_next_missing];
+    memcpy(entry.name, name, length);
+    entry.length= length;
+    m_next_missing= (m_next_missing + 1) % array_elements(m_missing);
+  }
+
+  void clear_missing()
+  {
+    for (auto &entry : m_missing)
+      entry.length= 0;
+    m_next_missing= 0;
+    m_missing_version= 0;
+  }
+
   /**
     Remove all elements from a stored routine cache if the current
     number of elements exceeds the argument value.
@@ -75,6 +109,16 @@ private:
 
   /* All routines in this cache */
   HASH m_hashtable;
+
+  // Keep a small bounded cache of absent package specifications.
+  struct Missing_entry
+  {
+    char name[NAME_LEN * 2 + 2];
+    size_t length= 0;
+  };
+  Missing_entry m_missing[2];
+  uint m_next_missing= 0;
+  ulong m_missing_version= 0;
 public:
   void clear();
 }; // class sp_cache
@@ -199,6 +243,33 @@ sp_head *sp_cache_lookup(sp_cache **cp, const Database_qualified_name *name)
 }
 
 
+bool sp_cache_missing(sp_cache **cp, const Database_qualified_name *name,
+                      ulong version)
+{
+  char buf[NAME_LEN * 2 + 2];
+  return *cp && name->m_db.str &&
+         (*cp)->lookup_missing(buf, name->to_identifier_chain2().
+                               make_qname_casedn_part1(buf, sizeof(buf)),
+                               version);
+}
+
+
+void sp_cache_remember_missing(sp_cache **cp,
+                               const Database_qualified_name *name,
+                               ulong version)
+{
+  if (version != sp_cache_version() || !name->m_db.str)
+    return;
+  if (!*cp && !(*cp= new sp_cache()))
+    return;
+  char buf[NAME_LEN * 2 + 2];
+  const size_t length= name->to_identifier_chain2().
+                           make_qname_casedn_part1(buf, sizeof(buf));
+  if (length)
+    (*cp)->remember_missing(buf, length, version);
+}
+
+
 /*
   Invalidate all routines in all caches.
 
@@ -312,6 +383,7 @@ sp_cache::cleanup()
 void sp_cache::clear()
 {
   my_hash_reset(&m_hashtable);
+  clear_missing();
 }
 
 void Sp_caches::sp_caches_clear()

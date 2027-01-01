@@ -1,0 +1,40 @@
+--echo # MDEV-43993 Cache absent package specifications for routine resolution
+# The cache and status counters belong to the executing connection.
+--disable_view_protocol
+CREATE DATABASE path_cache_db;
+USE path_cache_db;
+CREATE FUNCTION f1() RETURNS INT DETERMINISTIC RETURN 7;
+SET PATH 'CURRENT_SCHEMA,sys';
+SELECT path_cache_db.f1();
+FLUSH STATUS;
+SELECT path_cache_db.f1(), path_cache_db.f1(), path_cache_db.f1();
+SHOW SESSION STATUS LIKE 'Handler_read_key';
+SHOW SESSION STATUS LIKE 'Handler_commit';
+
+# Creating a package in another session invalidates the negative result.
+connect (ddl,localhost,root,,path_cache_db);
+SET sql_mode= 'ORACLE';
+DELIMITER $$;
+CREATE PACKAGE path_cache_db AS
+  FUNCTION f1() RETURN INT;
+END;
+$$
+CREATE PACKAGE BODY path_cache_db AS
+  FUNCTION f1() RETURN INT AS
+  BEGIN
+    RETURN 9;
+  END;
+END;
+$$
+DELIMITER ;$$
+connection default;
+SELECT path_cache_db.f1();
+connection ddl;
+DROP PACKAGE path_cache_db;
+connection default;
+SELECT path_cache_db.f1();
+disconnect ddl;
+USE test;
+DROP DATABASE path_cache_db;
+SET SESSION path= DEFAULT;
+--enable_view_protocol

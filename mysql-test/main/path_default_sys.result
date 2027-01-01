@@ -1,0 +1,34 @@
+# MDEV-43993 include sys in the default routine path
+SELECT @@global.path, @@session.path;
+@@global.path	@@session.path
+CURRENT_SCHEMA,`sys`	CURRENT_SCHEMA,`sys`
+SET PATH 'CURRENT_SCHEMA';
+SELECT version_major();
+ERROR 42000: FUNCTION test.version_major does not exist
+SET SESSION path= DEFAULT;
+CREATE VIEW v1 AS SELECT version_major() AS ver;
+SELECT ver = sys.version_major() AS same_version FROM v1;
+same_version
+1
+DROP VIEW v1;
+SELECT version_major() = sys.version_major() AS same_version;
+same_version
+1
+CREATE FUNCTION version_major() RETURNS INT DETERMINISTIC RETURN 123;
+SELECT version_major() AS current_schema_first;
+current_schema_first
+123
+DROP FUNCTION version_major;
+SET GLOBAL path= 'CURRENT_SCHEMA';
+SET GLOBAL path= DEFAULT;
+SET SESSION path= DEFAULT;
+SELECT @@global.path, @@session.path;
+@@global.path	@@session.path
+CURRENT_SCHEMA,`sys`	CURRENT_SCHEMA,`sys`
+SELECT version_major() = sys.version_major() AS same_version;
+same_version
+1
+SELECT non_existent();
+ERROR 42000: FUNCTION test.non_existent does not exist
+EXECUTE IMMEDIATE non_existent();
+ERROR 42000: EXECUTE IMMEDIATE does not support subqueries or stored functions
