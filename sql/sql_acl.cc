@@ -256,14 +256,6 @@ public:
 
   bool eq(const char *user2, const char *host2) { return !cmp(user2, host2); }
 
-  bool wild_eq(const char *user2, const char *host2, const char *ip2)
-  {
-    if (strcmp(user.str, user2))
-      return false;
-
-    return compare_hostname(&host, host2, ip2 ? ip2 : host2);
-  }
-
   enum PASSWD_ERROR_ACTION
   {
     PASSWD_ERROR_CLEAR,
@@ -3397,23 +3389,23 @@ static ACL_USER *find_user_or_anon(const char *host, const char *user, const cha
 
 
 static int check_user_can_set_role(THD *thd, const char *user,
-                                   const char *host, const char *ip,
+                                   const char *host,
                                    const char *rolename, privilege_t *access)
 {
   ACL_ROLE *role;
   ACL_USER_BASE *acl_user_base;
-  ACL_USER *UNINIT_VAR(acl_user);
+  ACL_USER *acl_user;
   bool is_granted= FALSE;
   int result= 0;
 
   /* clear role privileges */
   mysql_mutex_lock(&acl_cache->lock);
 
+  acl_user= find_user_exact(host, user);
+
   if (!strcasecmp(rolename, none.str))
   {
     /* have to clear the privileges */
-    /* get the current user */
-    acl_user= find_user_wild(host, user, ip);
     if (acl_user == NULL)
       result= ER_INVALID_CURRENT_USER;
     else if (access)
@@ -3431,17 +3423,16 @@ static int check_user_can_set_role(THD *thd, const char *user,
     goto end;
   }
 
-  for (uint i=0 ; i < role->parent_grantee.elements ; i++)
+  if (acl_user)
   {
-    acl_user_base= *(dynamic_element(&role->parent_grantee, i, ACL_USER_BASE**));
-    if (acl_user_base->flags & IS_ROLE)
-      continue;
-
-    acl_user= (ACL_USER *)acl_user_base;
-    if (acl_user->wild_eq(user, host, ip))
+    for (uint i=0 ; i < role->parent_grantee.elements ; i++)
     {
-      is_granted= TRUE;
-      break;
+      acl_user_base= *(dynamic_element(&role->parent_grantee, i, ACL_USER_BASE**));
+      if (acl_user_base == acl_user)
+      {
+        is_granted= TRUE;
+        break;
+      }
     }
   }
 
@@ -3456,7 +3447,7 @@ static int check_user_can_set_role(THD *thd, const char *user,
     *access = acl_user->access | role->access;
 
 end:
-  if (acl_public && access)
+  if (!result && acl_public && access)
     *access|= acl_public->access;
 
   mysql_mutex_unlock(&acl_cache->lock);
@@ -3480,9 +3471,8 @@ end:
       role_lex.str= rolename;
       role_lex.length= strlen(rolename);
       mysql_mutex_lock(&acl_cache->lock);
-      ACL_USER *cur_user= find_user_or_anon(thd->security_ctx->priv_host,
-                                            thd->security_ctx->priv_user,
-                                            thd->security_ctx->ip);
+      ACL_USER *cur_user= find_user_exact(thd->security_ctx->priv_host,
+                                          thd->security_ctx->priv_user);
 
       /* If the current user does not have select priv to mysql database,
          see if the current user can discover the role if it was granted to him.
@@ -3492,18 +3482,9 @@ end:
                                                 check_role_is_granted_callback,
                                                 NULL) == -1))
       {
-        /* This happens for SET ROLE case and when `--skip-name-resolve` option
-           is used. In that situation host can be NULL and current user is always
-           target user, so printing `priv_user@priv_host` is not incorrect.
-         */
-        if (!host)
-          my_printf_error(ER_INVALID_ROLE, "User %`s@%`s has not been granted role %`s",
-                          MYF(0), thd->security_ctx->priv_user,
-                          thd->security_ctx->priv_host, rolename);
-        else
-          /* Role is not granted but current user can see the role */
-          my_printf_error(ER_INVALID_ROLE, "User %`s@%`s has not been granted role %`s",
-                          MYF(0), user, host, rolename);
+        /* Role is not granted but current user can see the role */
+        my_printf_error(ER_INVALID_ROLE, "User %`s@%`s has not been granted role %`s",
+                        MYF(0), user, safe_str(host), rolename);
       }
       else
       {
@@ -3527,7 +3508,7 @@ int acl_check_setrole(THD *thd, const char *rolename, privilege_t *access)
   }
 
   return check_user_can_set_role(thd, thd->security_ctx->priv_user,
-           thd->security_ctx->host, thd->security_ctx->ip, rolename, access);
+           thd->security_ctx->priv_host, rolename, access);
 }
 
 
@@ -4333,7 +4314,7 @@ int acl_check_set_default_role(THD *thd, const char *host, const char *user,
     DBUG_RETURN(0);
 #endif
   DBUG_RETURN(check_alter_user(thd, host, user) ||
-              check_user_can_set_role(thd, user, host, NULL, role, NULL));
+              check_user_can_set_role(thd, user, host, role, NULL));
 }
 
 int acl_set_default_role(THD *thd, const char *host, const char *user,
