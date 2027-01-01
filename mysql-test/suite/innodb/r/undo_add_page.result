@@ -1,0 +1,98 @@
+#
+# MDEV-37467 COMMIT must not deadlock with the creation of an undo log
+#
+CREATE TABLE t1(pk INT PRIMARY KEY, k INT, KEY(k),
+b1 BLOB, b2 BLOB, b3 BLOB, b4 BLOB, b5 BLOB, b6 BLOB,
+KEY(b1(3072)), KEY(b2(3072)), KEY(b3(3072)), KEY(b4(3072)), KEY(b5(3072)),
+KEY(b6(625)))
+ENGINE=InnoDB ROW_FORMAT=DYNAMIC CHARSET=latin1 STATS_PERSISTENT=0;
+INSERT INTO t1 VALUES(1, 0, REPEAT('1', 10000), REPEAT('2', 10000),
+REPEAT('3', 10000), REPEAT('4', 10000), REPEAT('5', 10000), REPEAT('6', 10000));
+CREATE TABLE t2(a INT PRIMARY KEY) ENGINE=InnoDB STATS_PERSISTENT=0;
+SET GLOBAL innodb_max_purge_lag_wait=0;
+SET @save_dbug= @@GLOBAL.debug_dbug;
+SET GLOBAL debug_dbug='+d,assign_same_rseg';
+connect  con_commit,localhost,root;
+BEGIN;
+INSERT INTO t2 VALUES(1);
+connect  con_update,localhost,root;
+SET DEBUG_SYNC='trx_undo_assign_add_page SIGNAL parked WAIT_FOR go';
+UPDATE t1 SET k=1;
+connection default;
+SET DEBUG_SYNC='now WAIT_FOR parked';
+SET GLOBAL debug_dbug= @save_dbug;
+connection con_commit;
+COMMIT;
+connection default;
+SET DEBUG_SYNC='now SIGNAL go';
+connection con_commit;
+disconnect con_commit;
+connection con_update;
+disconnect con_update;
+connection default;
+SET DEBUG_SYNC='RESET';
+SELECT k FROM t1;
+k
+1
+SELECT * FROM t2;
+a
+1
+#
+# MDEV-37467 Purge must not deadlock with adding a page to an undo log
+#
+SET GLOBAL innodb_max_purge_lag_wait=0;
+connect  stop_purge,localhost,root;
+START TRANSACTION WITH CONSISTENT SNAPSHOT;
+connection default;
+SET GLOBAL debug_dbug='+d,assign_same_rseg';
+connect  con_update,localhost,root;
+UPDATE t2 SET a=2;
+BEGIN;
+UPDATE t2 SET a=3;
+SET DEBUG_SYNC='trx_undo_add_page SIGNAL parked WAIT_FOR go';
+UPDATE t1 SET k=2;
+connection default;
+SET DEBUG_SYNC='now WAIT_FOR parked';
+SET GLOBAL debug_dbug= @save_dbug;
+connect  con_purge,localhost,root;
+SET GLOBAL innodb_max_purge_lag_wait=0;
+connection default;
+SET DEBUG_SYNC='now SIGNAL go';
+connection con_update;
+COMMIT;
+disconnect con_update;
+disconnect stop_purge;
+connection con_purge;
+disconnect con_purge;
+connection default;
+SET DEBUG_SYNC='RESET';
+SELECT k FROM t1;
+k
+2
+SELECT * FROM t2;
+a
+3
+DROP TABLE t1, t2;
+#
+# MDEV-37467 ALTER IGNORE TABLE must be able to replace an undo log
+# record with one that does not fit on the same page
+#
+CREATE TABLE t1(pk INT PRIMARY KEY, k INT, n INT,
+v1 VARCHAR(3072) AS (REPEAT('1', n)), v2 VARCHAR(3072) AS (REPEAT('2', n)),
+v3 VARCHAR(3072) AS (REPEAT('3', n)), v4 VARCHAR(3072) AS (REPEAT('4', n)),
+v5 VARCHAR(3072) AS (REPEAT('5', n)), v6 VARCHAR(3072) AS (REPEAT('6', n)),
+KEY(v1), KEY(v2), KEY(v3), KEY(v4), KEY(v5), KEY(v6))
+ENGINE=InnoDB CHARSET=latin1 STATS_PERSISTENT=0;
+INSERT INTO t1(pk,k,n)
+VALUES(1,1,1),(2,2,2700),(3,2,2700),(4,4,1),(5,5,2700),(6,5,1);
+ALTER IGNORE TABLE t1 ADD UNIQUE INDEX(k), ALGORITHM=COPY;
+SELECT pk, k, n FROM t1 ORDER BY pk;
+pk	k	n
+1	1	1
+2	2	2700
+4	4	1
+5	5	2700
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;

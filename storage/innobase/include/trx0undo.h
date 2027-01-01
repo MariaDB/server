@@ -134,19 +134,16 @@ void trx_undo_page_init(const buf_block_t &block);
 
 /** Allocate an undo log page.
 @param[in,out]	undo	undo log
-@param[in,out]	mtr	mini-transaction that does not hold any page latch
+@param[in,out]	mtr	mini-transaction, which must not be holding a
+			latch on any undo log page, the rollback segment
+			header page or page allocation metadata, because
+			rseg->latch will be acquired. Until it is committed,
+			the calling thread must not allocate or free pages of
+			the tablespace of undo in another mini-transaction.
 @param[out]	err	error code
 @return	X-latched block if success
 @retval	nullptr	on failure */
 buf_block_t *trx_undo_add_page(trx_undo_t *undo, mtr_t *mtr, dberr_t *err)
-  MY_ATTRIBUTE((nonnull, warn_unused_result));
-
-/** Free the last undo log page. The caller must hold the rseg mutex.
-@param[in,out]	undo	undo log
-@param[in,out]	mtr	mini-transaction that does not hold any undo log page
-			or that has allocated the undo log page
-@return error code */
-dberr_t trx_undo_free_last_page(trx_undo_t *undo, mtr_t *mtr)
   MY_ATTRIBUTE((nonnull, warn_unused_result));
 
 /** Try to truncate the undo logs.
@@ -180,10 +177,12 @@ A new undo log is created or a cached undo log reused.
 @param[in,out]	trx	transaction
 @param[out]	err	error code
 @param[in,out]	mtr	mini-transaction
-@return	the undo log block
+@param[in]	len	length of the undo log record that is going to be
+			written; see trx_undo_assign_low()
+@return	the last page of the undo log
 @retval	NULL	on error */
 buf_block_t*
-trx_undo_assign(trx_t* trx, dberr_t* err, mtr_t* mtr)
+trx_undo_assign(trx_t* trx, dberr_t* err, mtr_t* mtr, size_t len)
 	MY_ATTRIBUTE((nonnull));
 /** Assign an undo log for a transaction.
 A new undo log is created or a cached undo log reused.
@@ -193,12 +192,19 @@ A new undo log is created or a cached undo log reused.
 @param[out]	undo	the undo log
 @param[in,out]	mtr	mini-transaction
 @param[out]	err	error code
-@return	the undo log block
+@param[in]	len	length of the undo log record that is going to be
+			written, excluding the pointers to the next and the
+			previous undo log record; if the undo log is assigned
+			here and the record does not fit on its page, another
+			page is allocated while holding rseg->latch, because
+			mtr is then holding the rollback segment header page
+			and possibly page allocation metadata
+@return	the last page of the undo log
 @retval	nullptr	on error */
 template<bool is_temp>
 buf_block_t*
 trx_undo_assign_low(trx_t *trx, trx_rseg_t *rseg, trx_undo_t **undo,
-                    mtr_t *mtr, dberr_t *err)
+                    mtr_t *mtr, dberr_t *err, size_t len)
 	MY_ATTRIBUTE((nonnull, warn_unused_result));
 
 /** Set the state of the undo log segment at a XA PREPARE or XA ROLLBACK.
@@ -414,6 +420,45 @@ private:
 					/*!< Size of the transaction undo
 					log page header, in bytes */
 /* @} */
+
+/** Determine how large an undo log record may be. An undo log record
+is never split between pages, so a record that does not fit on an empty
+undo log page cannot be written at all.
+@return the maximum size of an undo log record, in bytes */
+inline size_t trx_undo_max_rec_size()
+{
+  /* This must agree with trx_undo_page_fits() on a freshly initialized
+  undo log page, where TRX_UNDO_PAGE_FREE is
+  TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE. */
+  return srv_page_size - (TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE) -
+    (10 + FIL_PAGE_DATA_END);
+}
+
+#ifndef UNIV_INNOCHECKSUM
+/** Determine whether an undo log record fits at an offset of an undo log page.
+@param offset  byte offset from the start of the page
+@param len     length of the undo log record, excluding the pointers to
+               the next and the previous undo log record
+@return whether the record fits on the page */
+inline bool trx_undo_page_fits(uint16_t offset, size_t len)
+{
+  /* The 10 is supposed to be an extra safety margin (and needed for
+  compatibility with older versions) */
+  return offset + 2 + len + 2 + 10 + FIL_PAGE_DATA_END <= srv_page_size;
+}
+
+/** Determine whether an undo log record can be appended to an undo log page.
+@param block  undo log page
+@param len    length of the undo log record, excluding the pointers to
+              the next and the previous undo log record
+@return whether the record fits on the page */
+inline bool trx_undo_page_fits(const buf_block_t &block, size_t len)
+{
+  return trx_undo_page_fits(mach_read_from_2(TRX_UNDO_PAGE_HDR +
+                                             TRX_UNDO_PAGE_FREE +
+                                             block.page.frame), len);
+}
+#endif /* !UNIV_INNOCHECKSUM */
 
 /** An update undo segment with just one page can be reused if it has
 at most this many bytes used; we must leave space at least for one new undo

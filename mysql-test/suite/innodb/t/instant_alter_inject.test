@@ -44,3 +44,45 @@ ROLLBACK;
 
 SHOW CREATE TABLE t2;
 DROP TABLE t2;
+
+--echo #
+--echo # MDEV-37467 InnoDB Instant ALTER TABLE is not crash safe
+--echo #
+call mtr.add_suppression("InnoDB: File '.*test.t3\\.ibd' is corrupted");
+
+CREATE TABLE t3(a INT PRIMARY KEY) ENGINE=InnoDB ROW_FORMAT=DYNAMIC
+STATS_PERSISTENT=1 STATS_AUTO_RECALC=0;
+INSERT INTO t3 VALUES (1);
+let $clust_size= SELECT clustered_index_size FROM mysql.innodb_table_stats
+WHERE database_name='test' AND table_name='t3';
+
+# When the operation fails, the pages that were allocated for the default
+# value must be freed, even if they do not fit in the buffer pool.
+--error ER_RECORD_FILE_FULL
+SET STATEMENT debug_dbug='+d,btr_store_big_rec_extern' FOR
+ALTER TABLE t3 ADD COLUMN b LONGBLOB DEFAULT (REPEAT('b', 12000000)),
+ALGORITHM=INSTANT;
+--disable_result_log
+ANALYZE TABLE t3;
+--enable_result_log
+eval $clust_size;
+
+# If any of the pages cannot be freed, none of them must be freed.
+# The default value is stored in 3 pages.
+let $len= `SELECT 2 * @@innodb_page_size`;
+let $alter= ALTER TABLE t3 ADD COLUMN b LONGBLOB DEFAULT (REPEAT('b', $len)),
+ALGORITHM=INSTANT;
+--replace_result $len LEN
+--error ER_NOT_KEYFILE
+eval SET STATEMENT debug_dbug='+d,btr_store_big_rec_extern,btr_free_metadata_twice' FOR
+$alter;
+--disable_result_log
+ANALYZE TABLE t3;
+--enable_result_log
+eval $clust_size;
+
+--replace_result $len LEN
+eval $alter;
+SELECT a, LENGTH(b) / @@innodb_page_size FROM t3;
+CHECK TABLE t3;
+DROP TABLE t3;
