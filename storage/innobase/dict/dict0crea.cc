@@ -1628,6 +1628,13 @@ dict_create_add_foreign_field_to_dictionary(
 		       table_name, foreign->id, trx));
 }
 
+/** A matching dictionary row was found. */
+static ibool foreign_key_exists(void*, void* found)
+{
+  *static_cast<bool*>(found)= true;
+  return false;
+}
+
 /********************************************************************//**
 Add a foreign key definition to the data dictionary tables.
 @return error code or DB_SUCCESS */
@@ -1641,6 +1648,34 @@ dict_create_add_foreign_to_dictionary(
 	dberr_t		error;
 
 	DBUG_ENTER("dict_create_add_foreign_to_dictionary");
+
+	/* Legacy ids use the schema name instead of the table name.
+	Check the dictionary for the same SQL constraint name on this
+	table, within the transaction that will insert the new id. */
+	if (strchr(foreign->id, '\377')) {
+		char legacy_id[MAX_FULL_NAME_LEN + NAME_LEN + 2];
+		snprintf(legacy_id, sizeof legacy_id, "%.*s/%s",
+			 int(dict_get_db_name_len(name)), name, foreign->sql_id());
+		bool found = false;
+		pars_info_t* check = pars_info_create();
+		pars_info_add_str_literal(check, "legacy_id", legacy_id);
+		pars_info_add_str_literal(check, "for_name", name);
+		pars_info_bind_function(check, "found_fk", foreign_key_exists,
+					&found);
+		error = que_eval_sql(check,
+			"PROCEDURE CHECK_FK () IS\n"
+			"DECLARE FUNCTION found_fk;\n"
+			"DECLARE CURSOR fk IS SELECT ID FROM SYS_FOREIGN\n"
+			" WHERE ID=:legacy_id AND"
+			" TO_BINARY(FOR_NAME)=TO_BINARY(:for_name)"
+			" LOCK IN SHARE MODE;\n"
+			"BEGIN OPEN fk; FETCH fk INTO found_fk();"
+			" CLOSE fk; END;\n", trx);
+		if (error != DB_SUCCESS)
+			DBUG_RETURN(error);
+		if (found)
+			DBUG_RETURN(DB_FOREIGN_DUPLICATE_KEY);
+	}
 
 	pars_info_t*	info = pars_info_create();
 

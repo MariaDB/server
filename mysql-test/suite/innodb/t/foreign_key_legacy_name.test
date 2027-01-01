@@ -14,6 +14,9 @@ SET debug_dbug='-d,innodb_legacy_foreign_id';
 --error ER_DUP_CONSTRAINT_NAME
 ALTER TABLE child ADD CONSTRAINT my_fk FOREIGN KEY (fk) REFERENCES parent(id),
 ALGORITHM=INPLACE;
+--error ER_DUP_CONSTRAINT_NAME
+ALTER TABLE child FORCE, ADD CONSTRAINT my_fk FOREIGN KEY (fk) REFERENCES parent(id),
+ALGORITHM=INPLACE;
 SET foreign_key_checks=1;
 
 --error ER_DUP_CONSTRAINT_NAME

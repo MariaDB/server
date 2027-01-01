@@ -12991,13 +12991,13 @@ create_table_info_t::create_foreign_keys()
 
 	enum_sql_command sqlcom = enum_sql_command(thd_sql_command(m_thd));
 	LEX_CSTRING name= {m_table_name, strlen(m_table_name)};
-	dict_table_t* alter_table = nullptr;
 
 	if (sqlcom == SQLCOM_ALTER_TABLE) {
 		mem_heap_t*   heap = mem_heap_create(10000);
 		LEX_CSTRING t = innodb_convert_name(cs, m_form->s->table_name,
 						  t_name);
 		LEX_CSTRING d = innodb_convert_name(cs, m_form->s->db, db_name);
+		dict_table_t* alter_table;
 		char* n = dict_table_lookup(d, t, &alter_table, heap);
 
 		/* If we are altering a temporary table, the table name after
@@ -13062,25 +13062,6 @@ create_table_info_t::create_foreign_keys()
 		}
 
 		Foreign_key*   fk = static_cast<Foreign_key*>(key);
-		/* Old dictionary ids do not collide with table-qualified ids
-		when the intermediate copy is renamed. Check retained constraints
-		with legacy ids before creating the new constraint. */
-		if (alter_table && fk->constraint_name.length) {
-			for (const dict_foreign_t* existing : alter_table->foreign_set) {
-				if (strchr(existing->id, '\377') ||
-				    strcmp(existing->sql_id(), fk->constraint_name.str))
-					continue;
-				for (const Key& old_key : alter_info->key_list) {
-					if (old_key.type == Key::FOREIGN_KEY && old_key.old &&
-					    !strcmp(static_cast<const Foreign_key&>(old_key)
-						    .constraint_name.str, existing->sql_id())) {
-						my_error(ER_DUP_CONSTRAINT_NAME, MYF(0),
-							 "FOREIGN KEY", fk->constraint_name.str);
-						return DB_ERROR;
-					}
-				}
-			}
-		}
 		Key_part_spec* col;
 		bool	       success;
 

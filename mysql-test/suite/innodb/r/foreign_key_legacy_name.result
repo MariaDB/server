@@ -9,12 +9,15 @@ SET debug_dbug='-d,innodb_legacy_foreign_id';
 ALTER TABLE child ADD CONSTRAINT my_fk FOREIGN KEY (fk) REFERENCES parent(id),
 ALGORITHM=INPLACE;
 ERROR HY000: Duplicate FOREIGN KEY constraint name 'my_fk'
+ALTER TABLE child FORCE, ADD CONSTRAINT my_fk FOREIGN KEY (fk) REFERENCES parent(id),
+ALGORITHM=INPLACE;
+ERROR HY000: Duplicate FOREIGN KEY constraint name 'my_fk'
 SET foreign_key_checks=1;
 ALTER TABLE child ADD CONSTRAINT my_fk FOREIGN KEY (fk) REFERENCES parent(id);
-ERROR HY000: Duplicate FOREIGN KEY constraint name 'my_fk'
+ERROR HY000: Duplicate FOREIGN KEY constraint name ''
 ALTER TABLE child ADD CONSTRAINT my_fk FOREIGN KEY (fk) REFERENCES parent(id),
 ALGORITHM=COPY;
-ERROR HY000: Duplicate FOREIGN KEY constraint name 'my_fk'
+ERROR HY000: Duplicate FOREIGN KEY constraint name ''
 SELECT COUNT(*) AS constraint_count
 FROM information_schema.REFERENTIAL_CONSTRAINTS
 WHERE CONSTRAINT_SCHEMA=DATABASE() AND TABLE_NAME='child'

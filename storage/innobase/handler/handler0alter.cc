@@ -2909,12 +2909,11 @@ innobase_init_foreign(
 				 int(table->name.dblen()), table->name.m_name,
 				 constraint_name););
 
-		/* Compare SQL constraint names because dictionary ids created
-		before MariaDB 12.1 have a different prefix. */
-		for (const dict_foreign_t* existing : table->foreign_set) {
-			if (!strcmp(existing->sql_id(), constraint_name)) {
-				return false;
-			}
+		/* Check if any existing foreign key has the same id,
+		this is needed only if user supplies the constraint name */
+		if (table->foreign_set.find(foreign)
+		    != table->foreign_set.end()) {
+			return(false);
 		}
         }
 
@@ -10061,8 +10060,11 @@ innobase_update_foreign_try(
 			error = DB_ERROR;);
 
 		if (error != DB_SUCCESS) {
-			my_error(ER_FK_FAIL_ADD_SYSTEM, MYF(0),
-				 fk->id);
+			if (error == DB_FOREIGN_DUPLICATE_KEY)
+				my_error(ER_DUP_CONSTRAINT_NAME, MYF(0),
+					 "FOREIGN KEY", fk->sql_id());
+			else
+				my_error(ER_FK_FAIL_ADD_SYSTEM, MYF(0), fk->id);
 			DBUG_RETURN(true);
 		}
 	}
