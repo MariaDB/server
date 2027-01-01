@@ -404,9 +404,12 @@ struct Pipe_Listener : public Listener
       pipe_security.nLength= sizeof(SECURITY_ATTRIBUTES);
       pipe_security.bInheritHandle= FALSE;
     }
+    DWORD pipe_mode= PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT;
+    if (!opt_named_pipe_remote_access)
+      pipe_mode|= PIPE_REJECT_REMOTE_CLIENTS;
     HANDLE pipe_handle= CreateNamedPipe(pipe_name,
       open_mode,
-      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+      pipe_mode,
       PIPE_UNLIMITED_INSTANCES,
       (int)global_system_variables.net_buffer_length,
       (int)global_system_variables.net_buffer_length,

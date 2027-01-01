@@ -1,0 +1,26 @@
+--source include/windows.inc
+
+# Own pipe name: the default one is a path, which cannot be opened over SMB
+--let $restart_parameters= --enable-named-pipe --socket=named_pipe_remote_access_$MASTER_MYPORT
+--let $restart_noprint= 2
+--source include/restart_mysqld.inc
+
+--echo #
+--echo # MDEV-42584 named_pipe_remote_access
+--echo #
+
+SELECT @@named_pipe_remote_access;
+
+--echo # Local clients can connect
+--exec $MYSQL --protocol=PIPE --socket=named_pipe_remote_access_$MASTER_MYPORT -e "SELECT 1"
+--exec $MYSQL --protocol=PIPE --socket=named_pipe_remote_access_$MASTER_MYPORT --host=. -e "SELECT 1"
+
+--echo # Clients that use the computer name or an IP address are rejected, unless remote access is on
+--replace_result $COMPUTERNAME COMPUTERNAME $MASTER_MYPORT MASTER_MYPORT
+--error 0,1
+--exec $MYSQL --protocol=PIPE --socket=named_pipe_remote_access_$MASTER_MYPORT --host=$COMPUTERNAME -e "SELECT 1" 2>&1
+--replace_result $MASTER_MYPORT MASTER_MYPORT
+--error 0,1
+--exec $MYSQL --protocol=PIPE --socket=named_pipe_remote_access_$MASTER_MYPORT --host=127.0.0.1 -e "SELECT 1" 2>&1
+
+--echo # End of 10.11 tests

@@ -1,0 +1,5 @@
+[off]
+--loose-named-pipe-remote-access=0
+
+[on]
+--loose-named-pipe-remote-access=1
