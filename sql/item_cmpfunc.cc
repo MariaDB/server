@@ -6648,6 +6648,11 @@ bool Item_func_like::turboBM_matches(const char* text, int text_len) const
 	return 1;
 
       const int v= plm1 - i;
+      /*
+        shift still holds the previous shift. If it was pattern_len - u,
+        the factor u remembered from it is a prefix of the pattern.
+      */
+      const bool u_is_prefix= (shift == pattern_len - u);
       turboShift = u - v;
       bcShift    = bmBc[(uint) (uchar) text[i + j]] - plm1 + i;
       shift      = MY_MAX(turboShift, bcShift);
@@ -6656,8 +6661,14 @@ bool Item_func_like::turboBM_matches(const char* text, int text_len) const
 	u = MY_MIN(pattern_len - shift, v);
       else
       {
-	if (turboShift < bcShift)
-	  shift = MY_MAX(shift, u + 1);
+        /*
+          The turbo lower bound u + 1 is not valid when u is a prefix of
+          the pattern (the previous shift was pattern_len - u). Requiring
+          the current suffix to be shorter than u (v < u) is an extra,
+          conservative restriction of Thierry Lecroq's corrected Turbo-BM.
+        */
+        if (turboShift < bcShift && v < u && !u_is_prefix)
+          shift= MY_MAX(shift, u + 1);
 	u = 0;
       }
       j+= shift;
@@ -6679,6 +6690,11 @@ bool Item_func_like::turboBM_matches(const char* text, int text_len) const
 	return 1;
 
       const int v= plm1 - i;
+      /*
+        shift still holds the previous shift. If it was pattern_len - u,
+        the factor u remembered from it is a prefix of the pattern.
+      */
+      const bool u_is_prefix= (shift == pattern_len - u);
       turboShift = u - v;
       bcShift    = bmBc[(uint) likeconv(cs, text[i + j])] - plm1 + i;
       shift      = MY_MAX(turboShift, bcShift);
@@ -6687,8 +6703,14 @@ bool Item_func_like::turboBM_matches(const char* text, int text_len) const
 	u = MY_MIN(pattern_len - shift, v);
       else
       {
-	if (turboShift < bcShift)
-	  shift = MY_MAX(shift, u + 1);
+        /*
+          The turbo lower bound u + 1 is not valid when u is a prefix of
+          the pattern (the previous shift was pattern_len - u). Requiring
+          the current suffix to be shorter than u (v < u) is an extra,
+          conservative restriction of Thierry Lecroq's corrected Turbo-BM.
+        */
+        if (turboShift < bcShift && v < u && !u_is_prefix)
+          shift= MY_MAX(shift, u + 1);
 	u = 0;
       }
       j+= shift;

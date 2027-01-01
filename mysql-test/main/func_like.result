@@ -443,3 +443,107 @@ SELECT c1 FROM t1 WHERE c1 LIKE c1;
 c1
 1
 DROP TABLE t1;
+#
+# MDEV-42279 Wrong result: col LIKE '%literal%' misses matches
+# on single-byte charsets
+#
+SET NAMES latin1;
+SELECT 'abcbadccdccacdcc' LIKE '%dccacdcc%';
+'abcbadccdccacdcc' LIKE '%dccacdcc%'
+1
+SELECT 'abcbadccdccacdcc' LIKE '%DCCACDCC%';
+'abcbadccdccacdcc' LIKE '%DCCACDCC%'
+1
+SELECT 'abcbadccdccacdcc' NOT LIKE '%dccacdcc%';
+'abcbadccdccacdcc' NOT LIKE '%dccacdcc%'
+0
+SELECT 'aaaacceeceebecee' LIKE '%ceebecee%';
+'aaaacceeceebecee' LIKE '%ceebecee%'
+1
+SELECT 'bcabaccaccacadccacbaacc' LIKE '%cacadccac%';
+'bcabaccaccacadccacbaacc' LIKE '%cacadccac%'
+1
+SELECT 'abcbadccdccacdcc' COLLATE latin1_bin LIKE '%dccacdcc%';
+'abcbadccdccacdcc' COLLATE latin1_bin LIKE '%dccacdcc%'
+1
+SELECT _binary'abcbadccdccacdcc' LIKE _binary'%dccacdcc%';
+_binary'abcbadccdccacdcc' LIKE _binary'%dccacdcc%'
+1
+SELECT 'abcbadccdccacdcc' COLLATE latin1_bin NOT LIKE '%dccacdcc%';
+'abcbadccdccacdcc' COLLATE latin1_bin NOT LIKE '%dccacdcc%'
+0
+SELECT _binary'abcbadccdccacdcc' NOT LIKE _binary'%dccacdcc%';
+_binary'abcbadccdccacdcc' NOT LIKE _binary'%dccacdcc%'
+0
+SELECT 'CAAAACCACTATGAGATATCATCTCACACCAGTTAGAATGGCAATCATTAAAAAGTCAGGAAACAACAGGTGCTGGAGAGGATGCGGAGAAATAGGAACAC'
+       LIKE '%ACAGGTGCTGGAGAGGATGCGGAGAAATAGGAACA%' AS mysql_bug_59973;
+mysql_bug_59973
+1
+CREATE TABLE t1 (txt VARCHAR(100)) CHARACTER SET latin1;
+INSERT INTO t1 VALUES ('abcbadccdccacdcc'), ('xxdccacdccxx'),
+('abcbadccdccacdccacdcc'), ('dccacdc');
+SELECT txt FROM t1 WHERE txt LIKE '%dccacdcc%' ORDER BY txt;
+txt
+abcbadccdccacdcc
+abcbadccdccacdccacdcc
+xxdccacdccxx
+SELECT txt FROM t1 WHERE txt LIKE '%DCCACDCC%' ORDER BY txt;
+txt
+abcbadccdccacdcc
+abcbadccdccacdccacdcc
+xxdccacdccxx
+SELECT txt FROM t1 WHERE txt COLLATE latin1_bin LIKE '%dccacdcc%' ORDER BY txt;
+txt
+abcbadccdccacdcc
+abcbadccdccacdccacdcc
+xxdccacdccxx
+SELECT txt FROM t1 WHERE txt NOT LIKE '%dccacdcc%' ORDER BY txt;
+txt
+dccacdc
+SELECT txt FROM t1 WHERE txt COLLATE latin1_bin NOT LIKE '%dccacdcc%' ORDER BY txt;
+txt
+dccacdc
+DROP TABLE t1;
+SET @s= CONCAT('abcbadccdc', _latin1 0xE7, 'acdcc');
+SELECT @s LIKE '%dccacdcc%' AS swedish_ci,
+@s LIKE '%DCCACDCC%' AS swedish_ci_upper,
+@s COLLATE latin1_bin LIKE '%dccacdcc%' AS bin;
+swedish_ci	swedish_ci_upper	bin
+1	1	0
+SET @c= _utf8mb3 x'63CCA7';
+SELECT @c COLLATE utf8mb3_unicode_ci = _latin1 x'E7' AS unicode_eq,
+@c COLLATE utf8mb3_unicode_ci LIKE _latin1 x'E7' AS unicode_like,
+@c COLLATE utf8mb3_uca1400_ai_ci = _latin1 x'E7' AS uca1400_eq,
+@c COLLATE utf8mb3_uca1400_ai_ci LIKE _latin1 x'E7' AS uca1400_like;
+unicode_eq	unicode_like	uca1400_eq	uca1400_like
+1	0	1	0
+SET @s= CONCAT('abcbadccdc', @c, 'acdcc') COLLATE utf8mb3_unicode_ci;
+SELECT @s = 'abcbadccdccacdcc' AS eq, @s LIKE '%dccacdcc%' AS `like`;
+eq	like
+1	0
+SELECT 'aaccbcccacbcaaccaccacbcccbbccaccacbccacbb' LIKE '%cacbccac%' AS `like`,
+LOCATE('cacbccac', 'aaccbcccacbcaaccaccacbcccbbccaccacbccacbb') > 0 AS loc,
+'aaccbcccacbcaaccaccacbcccbbccaccacbccacbb' COLLATE latin1_bin LIKE '%cacbccac%' AS like_bin;
+like	loc	like_bin
+1	1	1
+SELECT 'ABBcAABAcAABbAABbAcAABbABaBbABbAcAAbAcAABbAc' LIKE '%ABbAcAABbA%' AS `like`,
+LOCATE('ABbAcAABbA', 'ABBcAABAcAABbAABbAcAABbABaBbABbAcAAbAcAABbAc') > 0 AS loc;
+like	loc
+1	1
+SET @t= _latin1 x'E0C063436563C7C7614365C761C06343C163C761436543E7C745C863E7C04363C043E86363C063C845';
+SET @p= _latin1 x'E741C7C96363C063';
+SELECT @t LIKE _latin1 x'25E741C7C96363C06325' AS `like`, LOCATE(@p, @t) > 0 AS loc;
+like	loc
+1	1
+SET @t= _latin1 x'41414363C8E7C7E7C1C7E86361C0C743E043C7E163C963E7E7C9E8C7C76163E7E16365E7C7E0C7C9E8';
+SET @p= _latin1 x'C7C1C7E8C7C7E0E7';
+SELECT @t LIKE _latin1 x'25C7C1C7E8C7C7E0E725' AS `like`, LOCATE(@p, @t) > 0 AS loc;
+like	loc
+1	1
+SET @t= _latin1 x'E04143C7E9C76343E1C7C8E741E1E7C7E0C74341634543434365E943E7E06343E1E7C8E743C163E9C9';
+SET @p= _latin1 x'63E1E74563C76143';
+SELECT @t LIKE _latin1 x'2563E1E74563C7614325' AS `like`, LOCATE(@p, @t) > 0 AS loc;
+like	loc
+1	1
+SET NAMES DEFAULT;
+# End of 10.11 tests
