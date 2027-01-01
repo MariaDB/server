@@ -217,4 +217,35 @@ DROP TABLE t1;
 
 --remove_files_wildcard $MYSQLD_DATADIR/test t1.*
 
+--echo #
+--echo # MDEV-43832 ALTER TABLE ... IMPORT TABLESPACE aborts the
+--echo #    server on unchecked .cfg/.ibd header values
+--echo #
+call mtr.add_suppression("Index for table .t1. is corrupt");
+
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1);
+FLUSH TABLES t1 FOR EXPORT;
+--let MYSQLD_DATADIR= `SELECT @@datadir`
+
+# Offset of the column count in t1.cfg:
+# version(4), hostname (4+len+NUL), table name "test/t1\0" (4+8),
+# autoinc, page size, flags (16).
+let COL_OFFSET= `SELECT 4 + 4 + LENGTH(@@hostname) + 1 + 4 + 8 + 16`;
+perl;
+open(F, "+<", "$ENV{MYSQLD_DATADIR}/test/t1.cfg") or die; binmode F;
+seek(F, $ENV{COL_OFFSET}, 0); print F pack("N", 0);
+EOF
+
+--copy_file $MYSQLD_DATADIR/test/t1.ibd $MYSQLTEST_VARDIR/tmp/t1.ibd
+--copy_file $MYSQLD_DATADIR/test/t1.cfg $MYSQLTEST_VARDIR/tmp/t1.cfg
+UNLOCK TABLES;
+ALTER TABLE t1 DISCARD TABLESPACE;
+--move_file $MYSQLTEST_VARDIR/tmp/t1.ibd $MYSQLD_DATADIR/test/t1.ibd
+--move_file $MYSQLTEST_VARDIR/tmp/t1.cfg $MYSQLD_DATADIR/test/t1.cfg
+
+--error ER_TABLE_SCHEMA_MISMATCH
+ALTER TABLE t1 IMPORT TABLESPACE;
+DROP TABLE t1;
+
 --echo # End of 10.11 tests

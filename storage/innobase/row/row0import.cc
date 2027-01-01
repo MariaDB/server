@@ -2831,10 +2831,6 @@ row_import_read_columns(
 	dict_col_t*		col;
 	byte			row[sizeof(ib_uint32_t) * 8];
 
-	/* FIXME: What should the upper limit be? */
-	ut_a(cfg->m_n_cols > 0);
-	ut_a(cfg->m_n_cols < 1024);
-
 	cfg->m_cols = UT_NEW_ARRAY_NOKEY(dict_col_t, cfg->m_n_cols);
 
 	/* Trigger OOM */
@@ -2861,8 +2857,8 @@ row_import_read_columns(
 		return(DB_OUT_OF_MEMORY);
 	}
 
-	memset(cfg->m_cols, 0x0, sizeof(cfg->m_cols) * cfg->m_n_cols);
-	memset(cfg->m_col_names, 0x0, sizeof(cfg->m_col_names) * cfg->m_n_cols);
+	memset(cfg->m_cols, 0x0, sizeof(*cfg->m_cols) * cfg->m_n_cols);
+	memset(cfg->m_col_names, 0x0, sizeof(*cfg->m_col_names) * cfg->m_n_cols);
 
 	col = cfg->m_cols;
 
@@ -3123,6 +3119,13 @@ row_import_read_v1(
 
 	cfg->m_zip_size = dict_tf_get_zip_size(cfg->m_flags);
 	cfg->m_n_cols = mach_read_from_4(ptr);
+
+	if (cfg->m_n_cols == 0 || cfg->m_n_cols >= 1024) {
+		ib_errf(thd, IB_LOG_LEVEL_ERROR, ER_TABLE_SCHEMA_MISMATCH,
+			"Invalid number of columns in the .cfg file: "
+			ULINTPF, cfg->m_n_cols);
+		return DB_CORRUPTION;
+	}
 
 	if (!dict_tf_is_valid(cfg->m_flags)) {
 		ib_errf(thd, IB_LOG_LEVEL_ERROR,
