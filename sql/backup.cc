@@ -406,7 +406,11 @@ static bool backup_block_commit(THD *thd)
   /* We can ignore errors from flush_tables () */
   (void) flush_tables(thd, FLUSH_SYS_TABLES);
 
-  if (mysql_bin_log.is_open())
+  /*
+    With --binlog-storage-engine there is no binlog file to sync here, the
+    binlog is stored and recovered by the engine.
+  */
+  if (mysql_bin_log.is_open() && !opt_binlog_engine_hton)
   {
     mysql_mutex_lock(mysql_bin_log.get_log_lock());
     mysql_file_sync(mysql_bin_log.get_log_file()->file, MYF(MY_WME));

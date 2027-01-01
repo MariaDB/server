@@ -1,0 +1,26 @@
+--source include/have_innodb_binlog.inc
+
+--echo #
+--echo # MDEV-44416 Warning "Can't sync file 'UNKNOWN' to disk" upon
+--echo # BACKUP STAGE BLOCK_COMMIT with binlog-in-engine
+--echo #
+
+# mtr starts the server with --debug-no-sync, which hides the failing sync
+--let $restart_parameters= --skip-debug-no-sync
+--source include/restart_mysqld.inc
+
+CREATE TABLE t1 (a INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1);
+
+BACKUP STAGE START;
+BACKUP STAGE FLUSH;
+BACKUP STAGE BLOCK_DDL;
+BACKUP STAGE BLOCK_COMMIT;
+BACKUP STAGE END;
+
+DROP TABLE t1;
+
+--let $restart_parameters=
+--source include/restart_mysqld.inc
+
+--echo # End of 12.3 tests
