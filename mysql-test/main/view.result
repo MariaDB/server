@@ -7063,4 +7063,79 @@ CAll p;
 ERROR HY000: Partition management on a not partitioned table is not possible
 drop procedure p;
 drop view v;
+#
+# MDEV-44378 A view loses the FOR JOIN, FOR ORDER BY or FOR GROUP BY clause
+#            of an index hint, the hint then applies to the whole query
+#
+create table t1 (a int, b int, key k(a), key k2(b)) engine=myisam;
+insert into t1 select seq, seq from seq_1_to_1000;
+# The view must use the same plan as the query it was created from
+explain select b from t1 ignore index for order by (k) where a=1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ref	k	k	5	const	1	
+create view v1 as select b from t1 ignore index for order by (k) where a=1;
+show create view v1;
+View	Create View	character_set_client	collation_connection
+v1	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v1` AS select `t1`.`b` AS `b` from `t1` IGNORE INDEX FOR ORDER BY (`k`) where `t1`.`a` = 1	latin1	latin1_swedish_ci
+explain select * from v1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ref	k	k	5	const	1	
+explain extended select b from t1 ignore index for order by (k) where a=1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	ref	k	k	5	const	1	100.00	
+Warnings:
+Note	1003	select `test`.`t1`.`b` AS `b` from `test`.`t1` IGNORE INDEX FOR ORDER BY (`k`) where `test`.`t1`.`a` = 1
+drop view v1;
+explain select a from t1 ignore index for join (k) order by a limit 1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	index	NULL	k	5	NULL	1	
+create view v1 as select a from t1 ignore index for join (k) order by a limit 1;
+show create view v1;
+View	Create View	character_set_client	collation_connection
+v1	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v1` AS select `t1`.`a` AS `a` from `t1` IGNORE INDEX FOR JOIN (`k`) order by `t1`.`a` limit 1	latin1	latin1_swedish_ci
+explain select * from v1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PRIMARY	<derived2>	ALL	NULL	NULL	NULL	NULL	2	
+2	DERIVED	t1	index	NULL	k	5	NULL	1000	
+drop view v1;
+explain select a, count(*) from t1 ignore index for group by (k) group by a;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	index	NULL	k	5	NULL	1000	Using index; Using temporary; Using filesort
+create view v1 as
+select a, count(*) from t1 ignore index for group by (k) group by a;
+show create view v1;
+View	Create View	character_set_client	collation_connection
+v1	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v1` AS select `t1`.`a` AS `a`,count(0) AS `count(*)` from `t1` IGNORE INDEX FOR GROUP BY (`k`) group by `t1`.`a`	latin1	latin1_swedish_ci
+explain select * from v1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PRIMARY	<derived2>	ALL	NULL	NULL	NULL	NULL	1000	
+2	DERIVED	t1	index	NULL	k	5	NULL	1000	Using index; Using temporary; Using filesort
+drop view v1;
+# Several hints, several indexes and an empty list
+create view v1 as
+select x.a from t1 x use index for join (k, k2) use index for order by ()
+ignore index for group by (k2);
+show create view v1;
+View	Create View	character_set_client	collation_connection
+v1	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v1` AS select `x`.`a` AS `a` from `t1` `x` USE INDEX FOR JOIN (`k`) USE INDEX FOR JOIN (`k2`) USE INDEX FOR ORDER BY () IGNORE INDEX FOR GROUP BY (`k2`)	latin1	latin1_swedish_ci
+drop view v1;
+# A hint without the FOR clause applies everywhere
+create view v1 as select a from t1 force index (k);
+show create view v1;
+View	Create View	character_set_client	collation_connection
+v1	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v1` AS select `t1`.`a` AS `a` from `t1` FORCE INDEX (`k`)	latin1	latin1_swedish_ci
+drop view v1;
+# Unless it was limited to joins by old_mode, the view must remember that
+set old_mode='IGNORE_INDEX_ONLY_FOR_JOIN';
+create view v1 as select a from t1 ignore index (k) order by a limit 1;
+set old_mode=default;
+show create view v1;
+View	Create View	character_set_client	collation_connection
+v1	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v1` AS select `t1`.`a` AS `a` from `t1` IGNORE INDEX FOR JOIN (`k`) order by `t1`.`a` limit 1	latin1	latin1_swedish_ci
+explain select * from v1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PRIMARY	<derived2>	ALL	NULL	NULL	NULL	NULL	2	
+2	DERIVED	t1	index	NULL	k	5	NULL	1000	
+drop view v1;
+drop table t1;
 # End of 10.11 test
