@@ -1,0 +1,51 @@
+include/master-slave.inc
+[connection master]
+connection master;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE = innodb;
+connection slave;
+include/stop_slave.inc
+SET STATEMENT sql_log_bin= 0 FOR ALTER TABLE mysql.gtid_slave_pos ENGINE=InnoDB;
+SET @old_parallel_threads= @@GLOBAL.slave_parallel_threads;
+SET @old_parallel_mode   = @@GLOBAL.slave_parallel_mode;
+SET @@global.slave_parallel_threads= 2;
+SET @@global.slave_parallel_mode   = 'optimistic';
+connection master;
+INSERT INTO t1 VALUES (1);
+INSERT INTO t1 VALUES (2);
+# A local transaction locks out T1
+connect  aux_t1,127.0.0.1,root,,test,$SLAVE_MYPORT,;
+BEGIN;
+INSERT INTO t1 VALUES (1);
+connection slave;
+include/start_slave.inc
+# T2 is prepared and waits for T1 to commit
+# Backup of the slave, with BACKUP STAGE locks
+# Release T1
+connection aux_t1;
+ROLLBACK;
+disconnect aux_t1;
+connection slave;
+# Install the backup on the slave, as on a new one
+include/stop_slave.inc
+include/rpl_stop_server.inc [server_number=2]
+# It has T2 prepared: the server refuses to start
+FOUND 1 /Found 1 prepared transactions!/ in parallel_slave_prepared.log
+# Roll T2 back, then start the server
+include/rpl_start_server.inc [server_number=2]
+# Its GTID state equals the donor's and the one in the backup
+connection slave;
+# donor: 0-1-1, backup: 0-1-1, recipient: 0-1-1
+# Replicating from that state, it gets T1 and T2
+CHANGE MASTER TO MASTER_USER='root', MASTER_HOST='127.0.0.1', MASTER_PORT=###, MASTER_CONNECT_RETRY=1, MASTER_USE_GTID=slave_pos;
+include/start_slave.inc
+connection master;
+connection slave;
+include/diff_tables.inc [master:t1,slave:t1]
+# Clean up.
+include/stop_slave.inc
+SET STATEMENT sql_log_bin= 0 FOR ALTER TABLE mysql.gtid_slave_pos ENGINE=Aria;
+include/start_slave.inc
+connection master;
+DROP TABLE t1;
+connection slave;
+include/rpl_end.inc

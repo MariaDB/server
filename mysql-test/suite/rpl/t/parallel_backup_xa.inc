@@ -62,8 +62,14 @@ XA RECOVER;
     --let $rpl_allow_error=1
   }
   ROLLBACK;
---let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE state = "Waiting for backup lock"
---source include/wait_condition.inc
+# The XA COMMIT or ROLLBACK worker is the waiter, the prior INSERT its waitee.
+# The INSERT leads their group commit and waits for MDL_BACKUP_COMMIT, unless
+# it fails: then the worker fails too, and neither asks for the lock.
+if (!$slave_ooo_error)
+{
+  --let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE state = "Waiting for backup lock"
+  --source include/wait_condition.inc
+}
 --connection backup_slave
   --reap
   BACKUP STAGE END;

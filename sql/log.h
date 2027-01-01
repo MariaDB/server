@@ -422,6 +422,8 @@ private:
 
 class binlog_cache_mngr;
 class binlog_cache_data;
+class MDL_request;
+class MDL_ticket;
 struct rpl_gtid;
 struct wait_for_commit;
 
@@ -585,6 +587,16 @@ class MYSQL_BIN_LOG: public TC_LOG, private MYSQL_LOG
   int queue_for_group_commit(group_commit_entry *entry);
   bool write_transaction_to_binlog_events(group_commit_entry *entry);
   void trx_group_commit_leader(group_commit_entry *leader);
+  void fail_group_commit_entries(group_commit_entry *list,
+                                 group_commit_entry *leader, int err);
+  static MDL_ticket *group_backup_ticket(group_commit_entry *list,
+                                         group_commit_entry *skip);
+  bool trx_group_commit_backup_lock(group_commit_entry *leader,
+                                    MDL_request *group_lock,
+                                    MDL_request **leader_lock);
+  void group_participants_backup_lock(group_commit_entry *queue,
+                                      group_commit_entry **last,
+                                      MDL_request *leader_lock);
   bool is_xidlist_idle_nolock();
 public:
   /*
@@ -1282,6 +1294,7 @@ int binlog_commit(THD *thd, bool all, bool is_ro_1pc= false);
 int binlog_rollback(handlerton *hton, THD *thd, bool all);
 int binlog_commit_by_xid(handlerton *hton, XID *xid);
 int binlog_rollback_by_xid(handlerton *hton, XID *xid);
+bool binlog_commits_first(THD *thd);
 bool write_bin_log_start_alter(THD *thd, bool& partial_alter,
                                uint64 start_alter_id, bool log_if_exists);
 

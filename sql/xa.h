@@ -40,6 +40,8 @@ struct XID_STATE {
   enum xa_states get_state_code() const;
 };
 
+class MDL_request;
+
 void xid_cache_init(void);
 void xid_cache_free(void);
 bool xid_cache_insert(XID *xid);
@@ -49,6 +51,8 @@ void xid_cache_delete(THD *thd, XID_STATE *xid_state);
 bool trans_xa_start(THD *thd);
 bool trans_xa_end(THD *thd);
 bool trans_xa_prepare(THD *thd);
+bool trans_xa_prepare(THD *thd, MDL_request *keep_backup_lock);
+void xa_release_backup_lock(THD *thd);
 bool trans_xa_commit(THD *thd);
 bool trans_xa_rollback(THD *thd);
 bool trans_xa_detach(THD *thd);
