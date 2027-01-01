@@ -1299,8 +1299,15 @@ static void buf_flush_LRU_list_batch(ulint max, flush_counters_t *n,
         continue;
       if (UNIV_UNLIKELY(to_withdraw != 0))
         to_withdraw= buf_flush_LRU_to_withdraw(to_withdraw, *bpage);
-      buf_LRU_free_page(bpage, true);
-      ++n->evicted;
+      {
+        const auto accessed= bpage->is_accessed();
+        if (buf_LRU_free_page(bpage, true))
+        {
+          if (!accessed)
+            ++buf_pool.stat.n_ra_pages_evicted;
+          ++n->evicted;
+        }
+      }
       if (UNIV_LIKELY(scanned & 31))
         continue;
       mysql_mutex_unlock(&buf_pool.mutex);
