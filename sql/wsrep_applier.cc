@@ -116,18 +116,24 @@ static size_t wsrep_print_error(char* dst,
                                 const uint err_code,
                                 const char* err_str)
 {
-  size_t len;
+  if (dst_len == 0)
+    return 0;
+
+  int ret;
   if (include_msg)
   {
-    len= snprintf(dst, dst_len, " %s, Error_code: %d;",
-                  err_str, err_code);
+    ret= snprintf(dst, dst_len, " %s, Error_code: %u;",
+                  err_str ? err_str : "", err_code);
   }
   else
   {
-    len= snprintf(dst, dst_len, " Error_code: %d;",
+    ret= snprintf(dst, dst_len, " Error_code: %u;",
                   err_code);
   }
-  return len;
+  if (ret <= 0)
+    return 0;
+  size_t written= static_cast<size_t>(ret);
+  return written >= dst_len ? dst_len - 1 : written;
 }
 
 /* store error from diagnostic area */
@@ -138,7 +144,11 @@ static void wsrep_store_error_da(const THD* const thd,
   const Diagnostics_area* da= thd->get_stmt_da();
   Diagnostics_area::Sql_condition_iterator it=
     da->sql_conditions();
-  const Sql_condition* cond=it++;
+  const Sql_condition* cond= it++;
+  const uint da_errno= da->is_error() ? da->sql_errno() : 0;
+
+  if (!cond && !da_errno)
+    return;
 
   static size_t const max_len= 2*MAX_SLAVE_ERRMSG; // 2x so that we have enough
 
@@ -146,26 +156,49 @@ static void wsrep_store_error_da(const THD* const thd,
 
   char* slider= dst.data();
   const char* const buf_end= slider + max_len - 1; // -1: leave space for \0
+  bool has_error_cond= false;
 
-  if (cond)
+  /*
+    Reserve enough tail space for the fatal DA error so that a long list of
+    preceding warnings cannot crowd out da_errno when truncating to max_len,
+    while keeping the byte order identical whenever everything fits.
+  */
+  size_t fatal_len= 0;
+  if (da_errno)
   {
-    for (; cond && slider < buf_end; cond= it++)
+    const char* const da_msg= da->message() ? da->message() : "";
+    int flen= include_msg
+      ? snprintf(nullptr, 0, " %s, Error_code: %u;", da_msg, da_errno)
+      : snprintf(nullptr, 0, " Error_code: %u;", da_errno);
+    if (flen > 0)
     {
-      uint const err_code= cond->get_sql_errno();
-      const char* const err_str= cond->get_message_text();
-      slider+= wsrep_print_error(slider, buf_end-slider,
-                                 include_msg, err_code, err_str);
+      size_t ulen= static_cast<size_t>(flen);
+      fatal_len= ulen >= max_len ? max_len - 1 : ulen;
     }
   }
-  else if (da->is_error())
+
+  for (; cond && slider < buf_end; cond= it++)
   {
-    // For example during TOI SQL_condition_iterator
-    // could be nullptr, get error from Diagnostics
-    // area directly.
-    uint const err_code= da->sql_errno();
-    const char* const err_str= da->message();
-    slider+= wsrep_print_error(slider, buf_end-slider,
-                               include_msg, err_code, err_str);
+    uint const err_code= cond->get_sql_errno();
+    const char* const err_str= cond->get_message_text();
+    if (da_errno && cond->get_level() == Sql_condition::WARN_LEVEL_ERROR &&
+        err_code == da_errno)
+      has_error_cond= true;
+    const char* const limit=
+      (!has_error_cond && da_errno) ? (buf_end - fatal_len) : buf_end;
+    if (slider < limit)
+      slider+= wsrep_print_error(slider,
+                                 static_cast<size_t>(limit - slider + 1),
+                                 include_msg, err_code, err_str);
+  }
+
+  if (da_errno && !has_error_cond && slider < buf_end)
+  {
+    // For example during TOI SQL_condition_iterator could be nullptr,
+    // or max_error_count was exhausted by warnings before the fatal error.
+    slider+= wsrep_print_error(slider,
+                               static_cast<size_t>(buf_end - slider + 1),
+                               include_msg, da_errno, da->message());
   }
   if (slider != dst.data())
   {
