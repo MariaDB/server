@@ -728,4 +728,53 @@ flush tables;
 select * from t1 order by vec_distance_euclidean(v, vec_fromtext('[1]')) limit 1;
 ERROR HY000: Index for table 't1' is corrupt; try to repair it
 drop table t1, t2;
+#
+# MDEV-40853 SELECT INTO OUTFILE / LOAD DATA INFILE round-trip corrupts
+# VECTOR column data
+#
+create table t1 (id int, v vector(2) not null);
+insert t1 values (1, vec_fromtext('[1,2]')), (2, x'000a095c0d2c2200');
+select * into outfile 'VARDIR/tmp/mdev40853.txt' from t1;
+create table t2 like t1;
+load data infile 'VARDIR/tmp/mdev40853.txt' into table t2;
+select t1.id, hex(t1.v), hex(t2.v) from t1 left join t2 using (id);
+id	hex(t1.v)	hex(t2.v)
+1	0000803F00000040	0000803F00000040
+2	000A095C0D2C2200	000A095C0D2C2200
+truncate t2;
+load data infile 'VARDIR/tmp/mdev40853.txt' ignore into table t2;
+select t1.id, hex(t1.v), hex(t2.v) from t1 left join t2 using (id);
+id	hex(t1.v)	hex(t2.v)
+1	0000803F00000040	0000803F00000040
+2	000A095C0D2C2200	000A095C0D2C2200
+truncate t2;
+load data infile 'VARDIR/tmp/mdev40853.txt' into table t2 character set latin1;
+select t1.id, hex(t1.v), hex(t2.v) from t1 left join t2 using (id);
+id	hex(t1.v)	hex(t2.v)
+1	0000803F00000040	0000803F00000040
+2	000A095C0D2C2200	000A095C0D2C2200
+create or replace table t2 (id int, v vector(2), w vector(2) not null,
+vector index (w));
+insert t2 select id, v, v from t1 union select 3, null, vec_fromtext('[0,1]');
+select * into outfile 'VARDIR/tmp/mdev40853.txt' fields terminated by ',' enclosed by '"'
+     from t2;
+create table t3 like t2;
+load data infile 'VARDIR/tmp/mdev40853.txt' into table t3 fields terminated by ','
+     enclosed by '"';
+select t2.id, hex(t2.v), hex(t3.v), hex(t3.w) from t2 left join t3 using (id);
+id	hex(t2.v)	hex(t3.v)	hex(t3.w)
+1	0000803F00000040	0000803F00000040	0000803F00000040
+2	000A095C0D2C2200	000A095C0D2C2200	000A095C0D2C2200
+3	NULL	NULL	000000000000803F
+select id from t3 order by vec_distance_euclidean(w, vec_fromtext('[1,2]'))
+limit 1;
+id
+1
+select 4, '[1,2]' into outfile 'VARDIR/tmp/mdev40853.txt';
+load data infile 'VARDIR/tmp/mdev40853.txt' into table t1;
+ERROR 22007: Incorrect vector value: '[1,2]' for column `test`.`t1`.`v` at row 1
+select 5, x'0000c07f0000803f' into outfile 'VARDIR/tmp/mdev40853.txt';
+load data infile 'VARDIR/tmp/mdev40853.txt' into table t1;
+ERROR 22007: Incorrect vector value: '\x00\x00\xC0\x7F\x00\x00\x80?' for column `test`.`t1`.`v` at row 1
+drop table t1, t2, t3;
 # End of 11.8 tests

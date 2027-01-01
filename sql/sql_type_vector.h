@@ -136,6 +136,15 @@ public:
   int  store(double nr) override;
   int  store(longlong nr, bool unsigned_val) override;
   int  store_decimal(const my_decimal *) override;
+  /*
+    SELECT ... INTO OUTFILE writes VECTOR values as raw bytes, so
+    LOAD DATA must read them back as binary, not in the file character set
+  */
+  void load_data_set_value(const char *pos, uint length,
+                           CHARSET_INFO *cs) override
+  {
+    Field_varstring::load_data_set_value(pos, length, &my_charset_bin);
+  }
   enum_conv_type rpl_conv_type_from(const Conv_source &, const Relay_log_info *,
                                     const Conv_param &) const override;
   uint size_of() const  override { return sizeof(*this); }
