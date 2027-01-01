@@ -54,6 +54,11 @@ void sp_cache_end();
 void sp_cache_clear(sp_cache **cp);
 void sp_cache_insert(sp_cache **cp, sp_head *sp);
 sp_head *sp_cache_lookup(sp_cache **cp, const Database_qualified_name *name);
+bool sp_cache_missing(sp_cache **cp, const Database_qualified_name *name,
+                      ulong version);
+void sp_cache_remember_missing(sp_cache **cp,
+                               const Database_qualified_name *name,
+                               ulong version);
 void sp_cache_invalidate();
 void sp_cache_remove(sp_cache **cp, sp_head **sp);
 ulong sp_cache_version();

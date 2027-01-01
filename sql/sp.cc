@@ -600,10 +600,16 @@ Sp_handler::db_find_routine_aux(THD *thd,
   key_copy(key, table->record[0], table->key_info,
            table->key_info->key_length);
 
-  if (table->file->ha_index_read_idx_map(table->record[0], 0, key,
-                                         HA_WHOLE_KEY,
-                                         HA_READ_KEY_EXACT))
+  int error= table->file->ha_index_read_idx_map(table->record[0], 0, key,
+                                               HA_WHOLE_KEY,
+                                               HA_READ_KEY_EXACT);
+  if (error)
+  {
+    if (this == &sp_handler_package_spec &&
+        error != HA_ERR_KEY_NOT_FOUND && error != HA_ERR_END_OF_FILE)
+      DBUG_RETURN(SP_INTERNAL_ERROR);
     DBUG_RETURN(SP_KEY_NOT_FOUND);
+  }
 
   DBUG_RETURN(SP_OK);
 }
@@ -3045,11 +3051,18 @@ int Sp_handler::sp_cache_routine(THD *thd, const Database_qualified_name *name,
       DBUG_RETURN(SP_OK);
   }
 
+  const ulong lookup_version= sp_cache_version();
+  const bool cache_missing= this == &sp_handler_package_spec;
+  if (cache_missing && sp_cache_missing(spc, name, lookup_version))
+    DBUG_RETURN(SP_OK);
+
   switch ((ret= db_find_and_cache_routine(thd, name, sp)))
   {
     case SP_OK:
       break;
     case SP_KEY_NOT_FOUND:
+      if (cache_missing && !thd->is_error() && !thd->killed)
+        sp_cache_remember_missing(spc, name, lookup_version);
       ret= SP_OK;
       break;
     default:

@@ -1,0 +1,45 @@
+# MDEV-43993 Cache absent package specifications for routine resolution
+CREATE DATABASE path_cache_db;
+USE path_cache_db;
+CREATE FUNCTION f1() RETURNS INT DETERMINISTIC RETURN 7;
+SET PATH 'CURRENT_SCHEMA,sys';
+SELECT path_cache_db.f1();
+path_cache_db.f1()
+7
+FLUSH STATUS;
+SELECT path_cache_db.f1(), path_cache_db.f1(), path_cache_db.f1();
+path_cache_db.f1()	path_cache_db.f1()	path_cache_db.f1()
+7	7	7
+SHOW SESSION STATUS LIKE 'Handler_read_key';
+Variable_name	Value
+Handler_read_key	0
+SHOW SESSION STATUS LIKE 'Handler_commit';
+Variable_name	Value
+Handler_commit	0
+connect  ddl,localhost,root,,path_cache_db;
+SET sql_mode= 'ORACLE';
+CREATE PACKAGE path_cache_db AS
+FUNCTION f1() RETURN INT;
+END;
+$$
+CREATE PACKAGE BODY path_cache_db AS
+FUNCTION f1() RETURN INT AS
+BEGIN
+RETURN 9;
+END;
+END;
+$$
+connection default;
+SELECT path_cache_db.f1();
+path_cache_db.f1()
+9
+connection ddl;
+DROP PACKAGE path_cache_db;
+connection default;
+SELECT path_cache_db.f1();
+path_cache_db.f1()
+7
+disconnect ddl;
+USE test;
+DROP DATABASE path_cache_db;
+SET SESSION path= DEFAULT;
