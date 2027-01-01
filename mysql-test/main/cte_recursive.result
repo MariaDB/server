@@ -6239,3 +6239,191 @@ SELECT  1 > ( WITH cte AS ( SELECT 1 FROM x )  SELECT 1 FROM cte ) )
 SELECT 1 FROM x;
 ERROR HY000: Restrictions imposed on recursive definitions are violated for table 'x'
 # End of 10.11 tests
+#
+# MDEV-42481 Assertion `sl->join == 0' failed in reinit_stmt_before_use
+# on the second call of a stored function with a recursive CTE in its
+# RETURN, after the first call failed
+#
+CREATE FUNCTION f1() RETURNS BIGINT
+RETURN (SELECT nosuchf(1) IN (WITH RECURSIVE cte AS
+(SELECT 1 UNION SELECT 1 FROM cte) SELECT 1 FROM cte));
+SELECT f1();
+ERROR 42000: FUNCTION test.nosuchf does not exist
+SELECT f1();
+ERROR 42000: FUNCTION test.nosuchf does not exist
+DROP FUNCTION f1;
+CREATE FUNCTION f1() RETURNS BIGINT
+RETURN (SELECT nosuchcol IN (WITH RECURSIVE cte AS
+(SELECT 1 UNION SELECT 1 FROM cte) SELECT 1 FROM cte));
+SELECT f1();
+ERROR 42S22: Unknown column 'nosuchcol' in 'IN/ALL/ANY'
+SELECT f1();
+ERROR 42S22: Unknown column 'nosuchcol' in 'IN/ALL/ANY'
+DROP FUNCTION f1;
+CREATE FUNCTION f1() RETURNS BIGINT
+RETURN (SELECT nosuchf(1) IN (WITH RECURSIVE cte AS
+(SELECT 1 UNION SELECT 1 FROM cte) SELECT 1 FROM cte, cte AS c2));
+SELECT f1();
+ERROR 42000: FUNCTION test.nosuchf does not exist
+SELECT f1();
+ERROR 42000: FUNCTION test.nosuchf does not exist
+DROP FUNCTION f1;
+CREATE FUNCTION f1() RETURNS BIGINT
+RETURN (SELECT nosuchf(1) IN (WITH RECURSIVE cte AS
+(SELECT 1 UNION SELECT 1 FROM cte)
+SELECT 1 FROM cte WHERE 1 IN (SELECT 1 FROM cte)));
+SELECT f1();
+ERROR 42000: FUNCTION test.nosuchf does not exist
+SELECT f1();
+ERROR 42000: FUNCTION test.nosuchf does not exist
+DROP FUNCTION f1;
+CREATE FUNCTION f1() RETURNS BIGINT
+RETURN (SELECT nosuchf(1) IN (WITH RECURSIVE
+a1 AS (SELECT 1 AS x UNION SELECT x FROM b1),
+b1 AS (SELECT 1 AS x UNION SELECT x FROM a1) SELECT x FROM a1));
+SELECT f1();
+ERROR 42000: FUNCTION test.nosuchf does not exist
+SELECT f1();
+ERROR 42000: FUNCTION test.nosuchf does not exist
+DROP FUNCTION f1;
+CREATE FUNCTION f1() RETURNS BIGINT
+RETURN (SELECT 1 IN (WITH RECURSIVE
+cte1 AS (SELECT 1 AS x UNION SELECT x FROM cte1),
+cte2 AS (SELECT x FROM cte1, (SELECT nosuchcol) d
+UNION SELECT x FROM cte2)
+SELECT x FROM cte2));
+SELECT f1();
+ERROR 42S22: Unknown column 'nosuchcol' in 'SELECT'
+SELECT f1();
+ERROR 42S22: Unknown column 'nosuchcol' in 'SELECT'
+DROP FUNCTION f1;
+SET @a= _latin1'a' COLLATE latin1_swedish_ci;
+SET @b= _latin1'a' COLLATE latin1_swedish_ci;
+CREATE FUNCTION f1() RETURNS BIGINT
+RETURN (SELECT (@a = @b) IN (WITH RECURSIVE cte AS
+(SELECT 1 AS x UNION SELECT x FROM cte) SELECT x FROM cte));
+CREATE FUNCTION f2() RETURNS BIGINT
+RETURN (SELECT (@a = @b) IN (WITH RECURSIVE cte AS
+(SELECT 1 AS x UNION SELECT x FROM cte)
+SELECT x FROM (SELECT x FROM cte) dt));
+SELECT f1();
+f1()
+1
+SELECT f2();
+f2()
+1
+SET @b= _latin1'a' COLLATE latin1_german1_ci;
+SELECT f1();
+ERROR HY000: Illegal mix of collations (latin1_swedish_ci,IMPLICIT) and (latin1_german1_ci,IMPLICIT) for operation '='
+SELECT f1();
+ERROR HY000: Illegal mix of collations (latin1_swedish_ci,IMPLICIT) and (latin1_german1_ci,IMPLICIT) for operation '='
+SELECT f2();
+ERROR HY000: Illegal mix of collations (latin1_swedish_ci,IMPLICIT) and (latin1_german1_ci,IMPLICIT) for operation '='
+SELECT f2();
+ERROR HY000: Illegal mix of collations (latin1_swedish_ci,IMPLICIT) and (latin1_german1_ci,IMPLICIT) for operation '='
+DROP FUNCTION f1;
+DROP FUNCTION f2;
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE v INT;
+SET v= (SELECT nosuchf(1) IN (WITH RECURSIVE cte AS
+(SELECT 1 UNION SELECT 1 FROM cte) SELECT 1 FROM cte));
+END//
+CREATE PROCEDURE p2()
+BEGIN
+IF (SELECT nosuchf(1) IN (WITH RECURSIVE cte AS
+(SELECT 1 UNION SELECT 1 FROM cte) SELECT 1 FROM cte)) THEN
+SELECT 1;
+END IF;
+END//
+CREATE PROCEDURE p3()
+BEGIN
+DECLARE v INT;
+DECLARE i INT DEFAULT 0;
+DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END;
+WHILE i < 3 DO
+SET v= (SELECT nosuchf(1) IN (WITH RECURSIVE cte AS
+(SELECT 1 UNION SELECT 1 FROM cte) SELECT 1 FROM cte));
+SET i= i + 1;
+END WHILE;
+SELECT i, v;
+END//
+CALL p1();
+ERROR 42000: FUNCTION test.nosuchf does not exist
+CALL p1();
+ERROR 42000: FUNCTION test.nosuchf does not exist
+CALL p2();
+ERROR 42000: FUNCTION test.nosuchf does not exist
+CALL p2();
+ERROR 42000: FUNCTION test.nosuchf does not exist
+CALL p3();
+i	v
+3	NULL
+DROP PROCEDURE p1;
+DROP PROCEDURE p2;
+DROP PROCEDURE p3;
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1),(2);
+CREATE PROCEDURE p1()
+DELETE FROM t1 WHERE nosuchf(1) AND a IN (WITH RECURSIVE cte AS
+(SELECT 1 UNION SELECT 1 FROM cte) SELECT 1 FROM cte);
+CREATE PROCEDURE p2()
+UPDATE t1 SET a= a WHERE nosuchf(1) AND a IN (WITH RECURSIVE cte AS
+(SELECT 1 UNION SELECT 1 FROM cte) SELECT 1 FROM cte);
+CALL p1();
+ERROR 42000: FUNCTION test.nosuchf does not exist
+CALL p1();
+ERROR 42000: FUNCTION test.nosuchf does not exist
+CALL p2();
+ERROR 42000: FUNCTION test.nosuchf does not exist
+CALL p2();
+ERROR 42000: FUNCTION test.nosuchf does not exist
+DROP PROCEDURE p1;
+DROP PROCEDURE p2;
+DROP TABLE t1;
+CREATE TABLE t1 (a INT);
+CREATE TABLE t2 (b INT);
+CREATE VIEW v1 AS SELECT a, b FROM t1, t2;
+CREATE PROCEDURE p1()
+INSERT INTO t1 WITH RECURSIVE cte AS
+(SELECT 1 AS x UNION SELECT x FROM cte) SELECT x FROM cte, t2 FORCE INDEX (nosuchidx);
+CREATE PROCEDURE p2()
+REPLACE INTO t1 WITH RECURSIVE cte AS
+(SELECT 1 AS x UNION SELECT x FROM cte) SELECT x FROM cte, t2 FORCE INDEX (nosuchidx);
+CREATE PROCEDURE p3()
+INSERT INTO v1 WITH RECURSIVE cte AS
+(SELECT 1 AS x UNION SELECT x FROM cte) SELECT x, x FROM cte;
+CALL p1();
+ERROR 42000: Key 'nosuchidx' doesn't exist in table 't2'
+CALL p1();
+ERROR 42000: Key 'nosuchidx' doesn't exist in table 't2'
+CALL p2();
+ERROR 42000: Key 'nosuchidx' doesn't exist in table 't2'
+CALL p2();
+ERROR 42000: Key 'nosuchidx' doesn't exist in table 't2'
+CALL p3();
+ERROR HY000: Can not insert into join view 'test.v1' without fields list
+CALL p3();
+ERROR HY000: Can not insert into join view 'test.v1' without fields list
+DROP PROCEDURE p1;
+DROP PROCEDURE p2;
+DROP PROCEDURE p3;
+DROP VIEW v1;
+DROP TABLE t1, t2;
+CREATE PROCEDURE p1()
+WITH RECURSIVE cte AS (SELECT 1 AS x UNION SELECT x FROM cte)
+SELECT 1 FROM cte WHERE nosuchf(1) IN (SELECT 1 FROM cte);
+CREATE PROCEDURE p2()
+WITH RECURSIVE cte AS (SELECT 1 AS x UNION SELECT x FROM cte)
+SELECT * FROM cte, (SELECT nosuchcol) d;
+CALL p1();
+ERROR 42000: FUNCTION test.nosuchf does not exist
+CALL p1();
+ERROR 42000: FUNCTION test.nosuchf does not exist
+CALL p2();
+ERROR 42S22: Unknown column 'nosuchcol' in 'SELECT'
+CALL p2();
+ERROR 42S22: Unknown column 'nosuchcol' in 'SELECT'
+DROP PROCEDURE p1;
+DROP PROCEDURE p2;
+# End of 11.4 tests
