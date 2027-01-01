@@ -1198,7 +1198,15 @@ static int search_layer(MHNSW_Share *ctx, TABLE *graph, const FVector *target,
         if (res & (1 << i))
           continue;
         if (int err= links[i]->load(graph))
+        {
+          /*
+            The shared graph can be newer than the read view of this
+            transaction. A node that was inserted later isn't visible, skip it.
+          */
+          if (err == HA_ERR_KEY_NOT_FOUND && !construction)
+            continue;
           return err;
+        }
         Visited *v= visited.create(links[i]);
         if (v->distance_to_target <= threshold)
           continue;
@@ -1429,10 +1437,13 @@ int mhnsw_read_first(TABLE *table, KEY *keyinfo, Item *dist, ulonglong limit)
 int mhnsw_read_next(TABLE *table)
 {
   auto result= static_cast<Search_context*>(table->hlindex->context);
-  if (result->pos < result->found.num)
+  while (result->pos < result->found.num)
   {
     uchar *ref= result->found.links[result->pos++]->tref();
-    return table->file->ha_rnd_pos(table->record[0], ref);
+    int err= table->file->ha_rnd_pos(table->record[0], ref);
+    /* skip rows that aren't in the read view or were skipped as locked */
+    if (err != HA_ERR_KEY_NOT_FOUND || table->in_use->check_killed())
+      return err;
   }
   if (!result->found.num)
     return my_errno= HA_ERR_END_OF_FILE;
@@ -1452,15 +1463,22 @@ int mhnsw_read_next(TABLE *table)
       err= err ?  err :  err2;
     if (err)
       return err;
+    size_t visible= 0;
     for (size_t i=0; i < result->found.num; i++)
     {
       FVectorNode *node= trx->get_node(result->found.links[i]->gref());
       if (!node)
         return my_errno= HA_ERR_OUT_OF_MEM;
       if ((err= node->load(graph)))
+      {
+        if (err == HA_ERR_KEY_NOT_FOUND)
+          continue;
         return err;
-      result->found.links[i]= node;
+      }
+      result->found.links[visible++]= node;
     }
+    if (!(result->found.num= visible))
+      return my_errno= HA_ERR_END_OF_FILE;
     ctx->release(false, table->s);      // release shared ctx
     result->ctx= trx->dup(false);       // replace it with trx
     result->ctx_version= trx->version;
