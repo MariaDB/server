@@ -349,10 +349,20 @@ typedef struct st_grant_info
   GRANT_INTERNAL_INFO m_internal;
 
   st_grant_info()
-   :privilege(NO_ACL),
+   :grant_table_user(nullptr),
+    grant_table_role(nullptr),
+    grant_public(nullptr),
+    version(0),
+    privilege(NO_ACL),
     want_privilege(NO_ACL),
     orig_want_privilege(NO_ACL)
   { }
+
+  void reset_cache()
+  {
+    version= 0;
+    grant_table_user= grant_table_role= grant_public= nullptr;
+  }
 
   void read(const Security_context *sctx, const char *db,
             const char *table);

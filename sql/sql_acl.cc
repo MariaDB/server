@@ -712,7 +712,21 @@ static HASH acl_check_hosts, column_priv_hash, proc_priv_hash, func_priv_hash;
 static HASH package_spec_priv_hash, package_body_priv_hash;
 static DYNAMIC_ARRAY acl_wild_hosts;
 static Hash_filo<acl_entry> *acl_cache;
-static uint grant_version=0; /* Version of priv tables. incremented by acl_load */
+static uint grant_version= 1; /* Version of priv tables. incremented by acl_load */
+/**
+  Increment grant_version while keeping 0 reserved as the invalidated
+  sentinel in GRANT_INFO::version (set by st_grant_info() and
+  GRANT_INFO::reset_cache()).
+
+  Starting grant_version at 1 and wrapping from UINT_MAX to 1 guarantees
+  that a reset GRANT_INFO (version == 0) never matches a live
+  grant_version in GRANT_INFO::refresh().
+*/
+static inline void bump_grant_version()
+{
+  if (!++grant_version)
+    grant_version= 1;
+}
 static privilege_t get_access(TABLE *form, uint fieldnr, uint *next_field=0);
 static int acl_compare(const void *a, const void *b);
 static int acl_user_compare(const void *a, const void *b);
@@ -2942,7 +2956,7 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
   if (thd->killed)
     DBUG_RETURN(TRUE);
 
-  grant_version++;              // Privileges updated
+  bump_grant_version();              // Privileges updated
   thd->bootstrap= !initialized; // keep FLUSH PRIVILEGES connection special
   initialized=1;
   DBUG_RETURN(FALSE);
@@ -7589,7 +7603,7 @@ int mysql_table_grant(THD *thd, TABLE_LIST *table_list,
   mysql_mutex_lock(&acl_cache->lock);
   MEM_ROOT *old_root= thd->mem_root;
   thd->mem_root= &grant_memroot;
-  grant_version++;
+  bump_grant_version();
 
 #ifdef WITH_WSREP
   /*
@@ -8396,7 +8410,7 @@ bool mysql_grant(THD *thd, const char *db, List <LEX_USER> &list,
   /* go through users in user_list */
   mysql_rwlock_wrlock(&LOCK_grant);
   mysql_mutex_lock(&acl_cache->lock);
-  grant_version++;
+  bump_grant_version();
 
   if (proxied_user)
   {
@@ -8703,7 +8717,7 @@ bool grant_reload(THD *thd)
     DBUG_RETURN(result != 1);
 
   mysql_rwlock_wrlock(&LOCK_grant);
-  grant_version++;
+  bump_grant_version();
   old_column_priv_hash= column_priv_hash;
   old_proc_priv_hash= proc_priv_hash;
   old_func_priv_hash= func_priv_hash;
@@ -8834,6 +8848,7 @@ bool check_grant(THD *thd, privilege_t want_access, TABLE_LIST *tables,
     TABLE_LIST *const t_ref=
       tl->correspondent_table ? tl->correspondent_table : tl;
     sctx= t_ref->security_ctx ? t_ref->security_ctx : thd->security_ctx;
+    t_ref->grant.reset_cache();
     privilege_t orig_want_access(original_want_access);
 
     /*
@@ -9018,15 +9033,28 @@ void GRANT_INFO::read(const Security_context *sctx,
 #ifdef EMBEDDED_LIBRARY
   grant_table_user= grant_table_role= grant_public= NULL;
 #else
-  grant_table_user=
-    table_hash_search(sctx->host, sctx->ip, db, sctx->priv_user,
-                      table, FALSE);         /* purecov: inspected */
-  grant_table_role=
-    sctx->priv_role[0] ? table_hash_search("", NULL, db, sctx->priv_role,
-                                           table, TRUE) : NULL;
-  grant_public=
-    acl_public ? table_hash_search("", NULL, db, public_name.str,
-                                   table, TRUE) : NULL;
+  /*
+    Because grant_version starts at 1 while a fresh GRANT_INFO has
+    version == 0, GRANT_INFO::refresh() can reach read() before
+    grant_load() initializes column_priv_hash (e.g. during --bootstrap
+    or --skip-grant-tables). Guard the hash lookup accordingly.
+  */
+  if (!my_hash_inited(&column_priv_hash))
+  {
+    grant_table_user= grant_table_role= grant_public= NULL;
+  }
+  else
+  {
+    grant_table_user=
+      table_hash_search(sctx->host, sctx->ip, db, sctx->priv_user,
+                        table, FALSE);         /* purecov: inspected */
+    grant_table_role=
+      sctx->priv_role[0] ? table_hash_search("", NULL, db, sctx->priv_role,
+                                             table, TRUE) : NULL;
+    grant_public=
+      acl_public ? table_hash_search("", NULL, db, public_name.str,
+                                     table, TRUE) : NULL;
+  }
 #endif
   version= grant_version;		/* purecov: inspected */
 }
