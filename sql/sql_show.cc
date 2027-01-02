@@ -7354,18 +7354,9 @@ static int get_schema_constraints_record(THD *thd, TABLE_LIST *tables,
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
     /* need any non-SELECT privilege on the table or any of its columns */
     const privilege_t need= TABLE_ACLS & ~SELECT_ACL;
-    if (!(thd->col_access & need))
-    {
-      /* we know that the table or at least some of the columns have
-         necessary privileges, but the caller didn't pass down the GRANT_INFO
-         object, so we have to rediscover everything again :( */
-      if (!(acl_get_all3(thd->security_ctx, db_name->str, 0) & need))
-      {
-        check_grant(thd, need, tables, 1, 1, true);
-        if (!(tables->grant.all_privilege() & need))
-          DBUG_RETURN(0);
-      }
-    }
+    if (!(get_effective_table_or_column_privileges(thd, db_name->str,
+                                                   table_name->str) & need))
+      DBUG_RETURN(0);
 #endif
 
     List<FOREIGN_KEY_INFO> f_key_list;
@@ -8474,18 +8465,9 @@ get_referential_constraints_record(THD *thd, TABLE_LIST *tables,
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
     /* need any non-SELECT privilege on the table or any of its columns */
     const privilege_t need= TABLE_ACLS & ~SELECT_ACL;
-    if (!(thd->col_access & need))
-    {
-      /* we know that the table or at least some of the columns have
-         necessary privileges, but the caller didn't pass down the GRANT_INFO
-         object, so we have to rediscover everything again :( */
-      if (!(acl_get_all3(thd->security_ctx, db_name->str, 0) & need))
-      {
-        check_grant(thd, need, tables, 1, 1, true);
-        if (!(tables->grant.all_privilege() & need))
-          DBUG_RETURN(0);
-      }
-    }
+    if (!(get_effective_table_or_column_privileges(thd, db_name->str,
+                                                   table_name->str) & need))
+      DBUG_RETURN(0);
 #endif
 
     show_table->file->get_foreign_key_list(thd, &f_key_list);
@@ -8504,19 +8486,14 @@ get_referential_constraints_record(THD *thd, TABLE_LIST *tables,
                              f_key_info->referenced_db->length, cs);
       bool show_ref_table= true;
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
-    /* need any non-SELECT privilege on the table or any of its columns */
-    if (!(thd->col_access & need))
-    {
-      TABLE_LIST table_acl_check;
-      bzero((char*) &table_acl_check, sizeof(table_acl_check));
-      table_acl_check.db= *f_key_info->referenced_db;
-      table_acl_check.table_name= *f_key_info->referenced_table;
-      table_acl_check.grant.privilege= thd->col_access;
-      check_grant(thd, SELECT_ACL, &table_acl_check, 0, 1, 1);
-
-      if (!(table_acl_check.grant.all_privilege() & need))
+      /*
+        Need any non-SELECT privilege on the referenced table or any of
+        its columns.
+      */
+      if (!(get_effective_table_or_column_privileges(thd,
+              f_key_info->referenced_db->str,
+              f_key_info->referenced_table->str) & need))
         show_ref_table= false;
-    }
 #endif
       if (show_ref_table)
       {
