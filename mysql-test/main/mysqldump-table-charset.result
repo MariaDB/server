@@ -1,0 +1,67 @@
+# MDEV-41358 Inherit destination defaults while retaining other table options
+CREATE DATABASE dump_target CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE TABLE t1 (
+id INT AUTO_INCREMENT PRIMARY KEY,
+name VARCHAR(20) COMMENT ' DEFAULT CHARSET=latin1',
+same_default VARCHAR(20) COLLATE utf8mb4_general_ci COMMENT 'matches table',
+code VARCHAR(20) COLLATE utf8mb4_bin COMMENT 'case sensitive'
+) ENGINE=MyISAM AUTO_INCREMENT=42 DEFAULT CHARSET=utf8mb4
+COLLATE=utf8mb4_general_ci COMMENT=' DEFAULT CHARSET=latin1 COLLATE=latin1_bin';
+INSERT INTO t1 VALUES (1, 'Alice', _utf8mb4 0x636166C3A9, _utf8mb4 0xF09F9880);
+SELECT TABLE_COLLATION FROM information_schema.TABLES
+WHERE TABLE_SCHEMA='dump_target' AND TABLE_NAME='t1';
+TABLE_COLLATION
+utf8mb4_general_ci
+SELECT ENGINE, AUTO_INCREMENT, TABLE_COLLATION, TABLE_COMMENT
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA='dump_target' AND TABLE_NAME='t1';
+ENGINE	AUTO_INCREMENT	TABLE_COLLATION	TABLE_COMMENT
+MyISAM	42	utf8mb4_unicode_ci	 DEFAULT CHARSET=latin1 COLLATE=latin1_bin
+SELECT COLUMN_NAME, COLLATION_NAME, COLUMN_COMMENT FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA='dump_target' AND TABLE_NAME='t1' AND COLLATION_NAME IS NOT NULL
+ORDER BY ORDINAL_POSITION;
+COLUMN_NAME	COLLATION_NAME	COLUMN_COMMENT
+name	utf8mb4_unicode_ci	 DEFAULT CHARSET=latin1
+same_default	utf8mb4_unicode_ci	matches table
+code	utf8mb4_bin	case sensitive
+SELECT name, HEX(same_default), HEX(code) FROM dump_target.t1;
+name	HEX(same_default)	HEX(code)
+Alice	636166C3A9	F09F9880
+ALTER DATABASE dump_target CHARACTER SET latin1 COLLATE latin1_bin;
+SELECT COLUMN_NAME, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA='dump_target' AND TABLE_NAME='t1' AND COLLATION_NAME IS NOT NULL
+ORDER BY ORDINAL_POSITION;
+COLUMN_NAME	CHARACTER_SET_NAME	COLLATION_NAME
+name	latin1	latin1_bin
+same_default	latin1	latin1_bin
+code	utf8mb4	utf8mb4_bin
+SELECT name, HEX(same_default), HEX(code) FROM dump_target.t1;
+name	HEX(same_default)	HEX(code)
+Alice	636166E9	F09F9880
+# An emoji in a column inheriting latin1 must cause a restore error.
+UPDATE t1 SET name= _utf8mb4 0xF09F9880;
+FOUND 1 /ERROR 1366/ in table_charset.err
+SELECT COUNT(*) FROM dump_target.t1;
+COUNT(*)
+0
+# Compact dumps declare UTF-8 even for a permissive latin1 client.
+DROP TABLE dump_target.t1;
+FOUND 1 /ERROR 1366/ in table_charset.err
+SELECT COUNT(*) FROM dump_target.t1;
+COUNT(*)
+0
+# Split-file output requires a schema-only dump.
+mariadb-dump: --skip-table-charset requires --no-data with --tab or --dir
+mariadb-dump: --skip-table-charset requires --no-data with --tab or --dir
+# Reject lossy exports and unsupported output modes.
+mariadb-dump: --skip-table-charset requires --default-character-set=utf8mb4 when dumping rows
+mariadb-dump: --skip-table-charset cannot be used with --xml
+mariadb-dump: --skip-table-charset requires synchronous inserts without --insert-ignore or --delayed-insert to report conversion errors
+mariadb-dump: --skip-table-charset requires synchronous inserts without --insert-ignore or --delayed-insert to report conversion errors
+mariadb-dump: --skip-table-charset cannot be used with --replace when dumping rows because a new collation can merge unique keys
+# Schema-only dumps do not export row values.
+SELECT COUNT(*) FROM dump_target.t1;
+COUNT(*)
+0
+DROP DATABASE dump_target;
+DROP TABLE t1;

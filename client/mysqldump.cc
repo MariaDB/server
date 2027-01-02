@@ -119,7 +119,7 @@ static my_bool  verbose= 0, opt_no_create_info= 0, opt_no_data= 0, opt_no_data_m
                 opt_copy_s3_tables=0,
                 opt_delayed=0,create_options=1,opt_quoted=0,opt_databases=0,
                 opt_alldbs=0,opt_create_db=0,opt_lock_all_tables=0,
-                opt_set_charset=0, opt_dump_date=1,
+                opt_set_charset=0, opt_table_charset=1, opt_dump_date=1,
                 no_autocommit=0,opt_disable_keys=1,opt_xml=0,
                 opt_delete_master_logs=0, tty_password=0,
                 opt_single_transaction=0, opt_comments= 0, opt_compact= 0,
@@ -612,6 +612,11 @@ static struct my_option my_long_options[] =
    "and .txt files.) NOTE: This only works if mysqldump is run on the same "
    "machine as the mysqld server.",
    &path, &path, 0, GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
+  {"table-charset", 0,
+   "Include table default character sets and collations in CREATE TABLE. "
+   "Use --skip-table-charset to inherit the destination database defaults. "
+   "Requires SQL output and utf8mb4 when dumping rows.",
+   &opt_table_charset, &opt_table_charset, 0, GET_BOOL, NO_ARG, 1, 0, 0, 0, 0, 0},
   {"tables", OPT_TABLES, "Overrides option --databases (-B).",
    0, 0, 0, GET_NO_ARG, NO_ARG, 0, 0, 0, 0, 0, 0},
   {"triggers", 0, "Dump triggers for each dumped table.",
@@ -792,6 +797,44 @@ static const char *fix_for_comment(const char *ident)
 }
 
 
+// Interpreting row bytes in the wrong charset can bypass strict conversion.
+static bool needs_strict_restore()
+{
+  return !opt_table_charset && !opt_no_data;
+}
+
+static void write_dump_charset(FILE *sql_file)
+{
+  fprintf(sql_file,
+          "\n%sSET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT%s;\n"
+          "%sSET @OLD_CHARACTER_SET_RESULTS=@@CHARACTER_SET_RESULTS%s;\n"
+          "%sSET @OLD_COLLATION_CONNECTION=@@COLLATION_CONNECTION%s;\n"
+          "%sSET NAMES %s%s;\n",
+          comment_40101,
+          comment_end,
+          comment_40101,
+          comment_end,
+          comment_40101,
+          comment_end,
+          comment_40101,
+          default_charset,
+          comment_end);
+}
+
+static void write_restore_charset(FILE *sql_file)
+{
+  fprintf(sql_file,
+          "%sSET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT%s;\n"
+          "%sSET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS%s;\n"
+          "%sSET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION%s;\n",
+          comment_40101,
+          comment_end,
+          comment_40101,
+          comment_end,
+          comment_40101,
+          comment_end);
+}
+
 static void write_header(FILE *sql_file, const char *db_name)
 {
   if (opt_xml)
@@ -828,21 +871,8 @@ static void write_header(FILE *sql_file, const char *db_name)
         fprintf(sql_file,
           "\n/*M!100101 SET LOCAL SQL_LOG_OFF=0, LOCAL LOG_SLOW_QUERY=0 */;");
 
-      if (opt_set_charset)
-        fprintf(sql_file,
-                "\n%sSET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT%s;\n"
-                "%sSET @OLD_CHARACTER_SET_RESULTS=@@CHARACTER_SET_RESULTS%s;\n"
-                "%sSET @OLD_COLLATION_CONNECTION=@@COLLATION_CONNECTION%s;\n"
-                "%sSET NAMES %s%s;\n",
-                comment_40101,
-                comment_end,
-                comment_40101,
-                comment_end,
-                comment_40101,
-                comment_end,
-                comment_40101,
-                default_charset,
-                comment_end);
+      if (opt_set_charset || needs_strict_restore())
+        write_dump_charset(sql_file);
 
       if (opt_tz_utc)
       {
@@ -869,13 +899,21 @@ static void write_header(FILE *sql_file, const char *db_name)
                 comment_end);
       }
       fprintf(sql_file,
-              "%sSET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='%s%s%s'%s;\n"
+              "%sSET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='%s%s%s%s'%s;\n"
               "/*M!100616 SET @OLD_NOTE_VERBOSITY=@@NOTE_VERBOSITY, NOTE_VERBOSITY=0 */;\n",
               comment_40101,
-              multi_file_output?"":"NO_AUTO_VALUE_ON_ZERO",
+              multi_file_output ? "" : "NO_AUTO_VALUE_ON_ZERO",
+              needs_strict_restore() ? ",STRICT_ALL_TABLES" : "",
               compatible_mode_normal_str[0]==0?"":",",
               compatible_mode_normal_str,
               comment_end);
+    }
+    else if (needs_strict_restore())
+    {
+      write_dump_charset(sql_file);
+      fputs("SET @OLD_SQL_MODE=@@SQL_MODE, "
+            "SQL_MODE=CONCAT_WS(',',NULLIF(@@SQL_MODE,''),'STRICT_ALL_TABLES');\n",
+            sql_file);
     }
     check_io(sql_file);
   }
@@ -915,17 +953,8 @@ static void write_footer(FILE *sql_file)
                 comment_end);
       }
     }
-    if (opt_set_charset)
-      fprintf(sql_file,
-              "%sSET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT%s;\n"
-              "%sSET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS%s;\n"
-              "%sSET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION%s;\n",
-              comment_40101,
-              comment_end,
-              comment_40101,
-              comment_end,
-              comment_40101,
-              comment_end);
+    if (opt_set_charset || needs_strict_restore())
+      write_restore_charset(sql_file);
     fprintf(sql_file,
             "/*M!100616 SET NOTE_VERBOSITY=@OLD_NOTE_VERBOSITY */;\n");
     fputs("\n", sql_file);
@@ -939,6 +968,12 @@ static void write_footer(FILE *sql_file)
     else
       print_comment(sql_file, 0, "-- Dump completed\n");
 
+    check_io(sql_file);
+  }
+  else if (needs_strict_restore())
+  {
+    fputs("SET SQL_MODE=@OLD_SQL_MODE;\n", sql_file);
+    write_restore_charset(sql_file);
     check_io(sql_file);
   }
 } /* write_footer */
@@ -1345,6 +1380,44 @@ static int get_options(int *argc, char ***argv)
   }
 
   multi_file_output= path != 0 || opt_dir != 0;
+
+  if (!opt_table_charset && opt_xml)
+  {
+    fprintf(stderr, "%s: --skip-table-charset cannot be used with --xml\n",
+            my_progname_short);
+    return EX_USAGE;
+  }
+
+  if (needs_strict_restore() && multi_file_output)
+  {
+    fprintf(stderr, "%s: --skip-table-charset requires --no-data with --tab or --dir\n",
+            my_progname_short);
+    return EX_USAGE;
+  }
+
+  if (needs_strict_restore() && opt_replace_into)
+  {
+    fprintf(stderr, "%s: --skip-table-charset cannot be used with --replace "
+            "when dumping rows because a new collation can merge unique keys\n",
+            my_progname_short);
+    return EX_USAGE;
+  }
+
+  if (needs_strict_restore() && (opt_ignore || opt_delayed))
+  {
+    fprintf(stderr, "%s: --skip-table-charset requires synchronous inserts "
+            "without --insert-ignore or --delayed-insert to report conversion errors\n",
+            my_progname_short);
+    return EX_USAGE;
+  }
+
+  /* Strict mode on restore cannot detect characters lost during export. */
+  if (needs_strict_restore() && my_strcasecmp_latin1(default_charset, "utf8mb4"))
+  {
+    fprintf(stderr, "%s: --skip-table-charset requires "
+            "--default-character-set=utf8mb4 when dumping rows\n", my_progname_short);
+    return EX_USAGE;
+  }
 
   if (multi_file_output)
   {
@@ -3110,6 +3183,55 @@ static void get_sequence_structure(const char *seq, const char *db)
   }
   DBUG_VOID_RETURN;
 }
+
+/*
+  Scan the table options after the closing parenthesis of SHOW CREATE TABLE.
+  Skip quoted identifiers and strings, including comments containing option
+  names. Stop at the next line, where partition definitions can start.
+*/
+static void omit_table_charset(char *ddl)
+{
+  bool in_options= false;
+  for (char *p= ddl; *p; )
+  {
+    if (*p == '\'' || *p == '`' || *p == '"')
+    {
+      char quote= *p++;
+      while (*p && *p != quote)
+      {
+        if (quote == '\'' && *p == '\\' && p[1])
+          p++;
+        p++;
+      }
+      if (!*p)
+        return;
+      p++;
+      continue;
+    }
+    if (*p == '\n')
+    {
+      if (in_options)
+        return;
+      in_options= p[1] == ')';
+    }
+    if (in_options && *p == ' ')
+    {
+      char *value= nullptr;
+      if (is_prefix(p, " DEFAULT CHARSET="))
+        value= p + sizeof(" DEFAULT CHARSET=") - 1;
+      else if (is_prefix(p, " COLLATE="))
+        value= p + sizeof(" COLLATE=") - 1;
+      if (value)
+      {
+        char *end= value + strcspn(value, " \n");
+        memmove(p, end, strlen(end) + 1);
+        continue;
+      }
+    }
+    p++;
+  }
+}
+
 /*
   get_table_structure -- retrieves database structure, prints out corresponding
   CREATE statement and fills out insert_pat if the table is the type we will
@@ -3406,6 +3528,8 @@ static int get_table_structure(const char *table, const char *db, char *table_ty
       row= mysql_fetch_row(result);
 
       is_log_table= general_log_or_slow_log_tables(db, table);
+      if (!opt_table_charset)
+        omit_table_charset(row[1]);
       if (is_log_table)
         row[1]+= 13; /* strlen("CREATE TABLE ")= 13 */
       create_table_str.str= row[1];

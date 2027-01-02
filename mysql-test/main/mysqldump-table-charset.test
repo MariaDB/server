@@ -1,0 +1,92 @@
+--source include/not_embedded.inc
+
+--echo # MDEV-41358 Inherit destination defaults while retaining other table options
+CREATE DATABASE dump_target CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE TABLE t1 (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  name VARCHAR(20) COMMENT ' DEFAULT CHARSET=latin1',
+  same_default VARCHAR(20) COLLATE utf8mb4_general_ci COMMENT 'matches table',
+  code VARCHAR(20) COLLATE utf8mb4_bin COMMENT 'case sensitive'
+) ENGINE=MyISAM AUTO_INCREMENT=42 DEFAULT CHARSET=utf8mb4
+  COLLATE=utf8mb4_general_ci COMMENT=' DEFAULT CHARSET=latin1 COLLATE=latin1_bin';
+INSERT INTO t1 VALUES (1, 'Alice', _utf8mb4 0x636166C3A9, _utf8mb4 0xF09F9880);
+
+--let $dumpfile= $MYSQLTEST_VARDIR/tmp/table_charset.sql
+--exec $MYSQL_DUMP --default-character-set=utf8mb4 test t1 > $dumpfile
+--exec $MYSQL dump_target < $dumpfile
+SELECT TABLE_COLLATION FROM information_schema.TABLES
+WHERE TABLE_SCHEMA='dump_target' AND TABLE_NAME='t1';
+
+--exec $MYSQL_DUMP --default-character-set=utf8mb4 --skip-table-charset test t1 > $dumpfile
+--exec $MYSQL dump_target < $dumpfile
+SELECT ENGINE, AUTO_INCREMENT, TABLE_COLLATION, TABLE_COMMENT
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA='dump_target' AND TABLE_NAME='t1';
+SELECT COLUMN_NAME, COLLATION_NAME, COLUMN_COMMENT FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA='dump_target' AND TABLE_NAME='t1' AND COLLATION_NAME IS NOT NULL
+ORDER BY ORDINAL_POSITION;
+SELECT name, HEX(same_default), HEX(code) FROM dump_target.t1;
+
+ALTER DATABASE dump_target CHARACTER SET latin1 COLLATE latin1_bin;
+--exec $MYSQL dump_target < $dumpfile
+SELECT COLUMN_NAME, CHARACTER_SET_NAME, COLLATION_NAME FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA='dump_target' AND TABLE_NAME='t1' AND COLLATION_NAME IS NOT NULL
+ORDER BY ORDINAL_POSITION;
+SELECT name, HEX(same_default), HEX(code) FROM dump_target.t1;
+
+--echo # An emoji in a column inheriting latin1 must cause a restore error.
+UPDATE t1 SET name= _utf8mb4 0xF09F9880;
+--exec $MYSQL_DUMP --default-character-set=utf8mb4 --skip-set-charset --skip-table-charset test t1 > $dumpfile
+--let SEARCH_FILE= $MYSQLTEST_VARDIR/tmp/table_charset.err
+--error 1
+--exec $MYSQL --default-character-set=latin1 dump_target < $dumpfile 2> $SEARCH_FILE
+--let SEARCH_PATTERN= ERROR 1366
+--source include/search_pattern_in_file.inc
+--remove_file $SEARCH_FILE
+SELECT COUNT(*) FROM dump_target.t1;
+
+--echo # Compact dumps declare UTF-8 even for a permissive latin1 client.
+DROP TABLE dump_target.t1;
+--exec $MYSQL_DUMP --compact --default-character-set=utf8mb4 --skip-table-charset test t1 > $dumpfile
+--let SEARCH_FILE= $MYSQLTEST_VARDIR/tmp/table_charset.err
+--error 1
+--exec $MYSQL --default-character-set=latin1 --init-command="SET sql_mode=''" dump_target < $dumpfile 2> $SEARCH_FILE
+--let SEARCH_PATTERN= ERROR 1366
+--source include/search_pattern_in_file.inc
+--remove_file $SEARCH_FILE
+SELECT COUNT(*) FROM dump_target.t1;
+
+--echo # Split-file output requires a schema-only dump.
+--let $dumpdir= $MYSQLTEST_VARDIR/tmp
+--replace_result mariadb-dump.exe mariadb-dump
+--error 1
+--exec $MYSQL_DUMP --skip-table-charset --tab="$dumpdir" test t1 2>&1
+--replace_result mariadb-dump.exe mariadb-dump
+--error 1
+--exec $MYSQL_DUMP --skip-table-charset --dir="$dumpdir" test t1 2>&1
+
+--echo # Reject lossy exports and unsupported output modes.
+--replace_result mariadb-dump.exe mariadb-dump
+--error 1
+--exec $MYSQL_DUMP --skip-table-charset --default-character-set=latin1 test t1 2>&1
+--replace_result mariadb-dump.exe mariadb-dump
+--error 1
+--exec $MYSQL_DUMP --skip-table-charset --xml test t1 2>&1
+--replace_result mariadb-dump.exe mariadb-dump
+--error 1
+--exec $MYSQL_DUMP --skip-table-charset --insert-ignore test t1 2>&1
+--replace_result mariadb-dump.exe mariadb-dump
+--error 1
+--exec $MYSQL_DUMP --skip-table-charset --delayed-insert test t1 2>&1
+--replace_result mariadb-dump.exe mariadb-dump
+--error 1
+--exec $MYSQL_DUMP --skip-table-charset --replace --default-character-set=utf8mb4 test t1 2>&1
+
+--echo # Schema-only dumps do not export row values.
+--exec $MYSQL_DUMP --no-data --replace --default-character-set=latin1 --skip-table-charset test t1 > $dumpfile
+--exec $MYSQL dump_target < $dumpfile
+SELECT COUNT(*) FROM dump_target.t1;
+
+--remove_file $dumpfile
+DROP DATABASE dump_target;
+DROP TABLE t1;
