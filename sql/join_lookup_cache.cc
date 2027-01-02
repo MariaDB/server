@@ -34,18 +34,119 @@ constexpr uint CHECK_INTERVAL= 200;
 constexpr uint MAX_WARMUP_MISSES= 4096;
 constexpr size_t BLOCK_BYTES= 8192;
 
-// A full record may contain fields the engine did not read. Remember
-// the requested columns so a wider read cannot reuse an older image.
+// Plan and execute with the same record layout. Coalesce adjacent columns
+// so that a narrow projection is usually just one copy. Bound the number of
+// copies even for tables with thousands of alternating read/unread fields.
 class Row_layout
 {
+  struct Span
+  {
+    uint offset, length;
+    const Field_varstring *var;
+
+    // NULL has no defined length prefix. The null map comes first, so
+    // it is also available when decoding the packed image.
+    uint size(const uchar *record, const uchar *src) const
+    {
+      if (!var)
+        return length;
+      if (var->is_null_in_record(record))
+        return 0;
+      return var->length_bytes + var->get_length(src);
+    }
+  };
+  Span spans[8];
+  uint count= 0;
+  bool packed= false;
+  bool variable= false;
   MY_BITMAP columns{};
+
+  bool add(uint offset, uint length, uint record_length,
+           const Field_varstring *var= nullptr)
+  {
+    if (!length)
+      return true;
+    if (offset > record_length || length > record_length - offset)
+      return false;
+    if (!var && count && !spans[count-1].var &&
+        spans[count-1].offset + spans[count-1].length == offset)
+      spans[count-1].length+= length;
+    else if (count == array_elements(spans))
+      return false;
+    else
+      spans[count++]= {offset, length, var};
+    return true;
+  }
 
 public:
   uint bytes= 0;
 
   void plan(TABLE *table)
   {
-    bytes= table->s->reclength;
+    const TABLE_SHARE *s= table->s;
+    bytes= s->reclength;
+    // Prefer a single record copy for narrow rows. The null map also
+    // contains the uneven bits of BIT fields. Old end-of-row maps and
+    // unusual field layouts stay on the full record path.
+    if (bytes < 64 || !s->null_field_first || table->vfield ||
+        (!s->varchar_fields && bitmap_is_set_all(table->read_set)))
+      return;
+    if (!add(0, s->null_bytes, bytes))
+      return;
+    uint length= s->null_bytes;
+    uint end= length;
+    for (Field **p= table->field; *p; ++p)
+    {
+      Field *field= *p;
+      if (!bitmap_is_set(table->read_set, field->field_index))
+        continue;
+      const uint size= field->pack_length_in_rec();
+      const uint offset= field->offset(table->record[0]);
+      const Field_varstring *var= nullptr;
+      if (field->real_type() == MYSQL_TYPE_VARCHAR &&
+          field->type_handler() == &type_handler_varchar)
+        var= static_cast<Field_varstring*>(field);
+      if (offset < end || !add(offset, size, bytes, var))
+        return;
+      end= offset + size;
+      length+= size;
+      if (var)
+      {
+        variable= true;
+        // Statistics affect selection only. Never size a write from an
+        // average, and retain the declared width if statistics are absent.
+        Column_statistics *stats= field->read_stats;
+        if (table->stats_is_read &&
+            table->in_use->variables.use_stat_tables != NEVER && stats &&
+            !stats->is_null(COLUMN_STAT_AVG_LENGTH))
+        {
+          const double avg= ceil(stats->get_avg_length());
+          if (avg >= 0 && avg < field->field_length)
+            length-= field->field_length - (uint) avg;
+        }
+      }
+    }
+    if (length && (variable || length < bytes))
+    {
+      bytes= length;
+      packed= true;
+    }
+  }
+
+  uint image_size(const uchar *record) const
+  {
+    if (!packed || !variable)
+      return bytes;
+    uint total= 0;
+    for (uint i= 0; i < count; ++i)
+    {
+      const Span &span= spans[i];
+      const uint length= span.size(record, record + span.offset);
+      if (unlikely(length > span.length))
+        return UINT_MAX;
+      total+= length;
+    }
+    return total;
   }
 
   // Even a full record copy may contain fields the engine did not read.
@@ -71,7 +172,21 @@ public:
   template<bool replay>
   void copy(uchar *record, uchar *image) const
   {
-    memcpy(replay ? record : image, replay ? image : record, bytes);
+    if (!packed)
+    {
+      memcpy(replay ? record : image, replay ? image : record, bytes);
+      return;
+    }
+    for (uint i= 0; i < count; ++i)
+    {
+      const Span &span= spans[i];
+      uchar *field= record + span.offset;
+      const uchar *src= replay ? image : field;
+      const uint length= span.size(record, src);
+      DBUG_ASSERT(length <= span.length);
+      memcpy(replay ? field : image, src, length);
+      image+= length;
+    }
   }
 };
 
@@ -414,7 +529,10 @@ public:
 
   Row *copy_row(TABLE *table, const Row_layout &layout)
   {
-    Row *row= static_cast<Row*>(allocate(sizeof(Row) + row_bytes));
+    const uint length= layout.image_size(table->record[0]);
+    if (unlikely(length == UINT_MAX))
+      return nullptr;
+    Row *row= static_cast<Row*>(allocate(sizeof(Row) + length));
     if (row)
     {
       row->next= nullptr;
@@ -914,6 +1032,7 @@ public:
   int next(JOIN_TAB *tab)
   {
     TABLE *table= tab->table;
+    DBUG_ASSERT(state == State::DISABLED || layout.covers(table));
     if (replaying())
       return replay(table, HA_ERR_END_OF_FILE);
     int rc= table->file->ha_index_next_same(table->record[0],

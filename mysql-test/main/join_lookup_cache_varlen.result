@@ -1,0 +1,103 @@
+SET join_cache_level=0, optimizer_switch='join_lookup_cache=off';
+CREATE TABLE d(id INT PRIMARY KEY,k INT NOT NULL,KEY(k)) ENGINE=MyISAM;
+INSERT INTO d SELECT seq,seq%32 FROM seq_1_to_1024;
+CREATE TABLE f(k INT PRIMARY KEY,v VARBINARY(4096),tag INT) ENGINE=MyISAM;
+INSERT INTO f SELECT seq-1,CONCAT('x',seq),seq FROM seq_1_to_100;
+ANALYZE TABLE d,f PERSISTENT FOR ALL;
+Table	Op	Msg_type	Msg_text
+test.d	analyze	status	Engine-independent statistics collected
+test.d	analyze	status	Table is already up to date
+test.f	analyze	status	Engine-independent statistics collected
+test.f	analyze	status	OK
+SET max_join_lookup_cache_size=8192;
+SELECT SUM(LENGTH(f.v)+f.tag) FROM d IGNORE INDEX(k) STRAIGHT_JOIN f ON f.k=d.k;
+SUM(LENGTH(f.v)+f.tag)
+19680
+SET optimizer_switch='join_lookup_cache=on';
+FLUSH SESSION STATUS;
+SELECT SUM(LENGTH(f.v)+f.tag) FROM d IGNORE INDEX(k) STRAIGHT_JOIN f ON f.k=d.k;
+SUM(LENGTH(f.v)+f.tag)
+19680
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	992
+Join_lookup_cache_miss	32
+Join_lookup_cache_rows_cached	32
+Join_lookup_cache_rows_replayed	992
+Join_lookup_cache_usage	1
+# A stale short average must not truncate longer values.
+UPDATE f SET v=CONCAT(REPEAT('X',4095),CHAR(k)) WHERE k BETWEEN 2 AND 10;
+SET optimizer_switch='join_lookup_cache=off';
+SELECT SUM(LENGTH(f.v)+f.tag) FROM d IGNORE INDEX(k) STRAIGHT_JOIN f ON f.k=d.k;
+SUM(LENGTH(f.v)+f.tag)
+1198688
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ SUM(LENGTH(f.v)+f.tag)
+FROM d IGNORE INDEX(k) STRAIGHT_JOIN f ON f.k=d.k;
+SUM(LENGTH(f.v)+f.tag)
+1198688
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_full';
+Variable_name	Value
+Join_lookup_cache_full	1
+# Repeated long values of equal length must remain distinguishable.
+SET max_join_lookup_cache_size=16384;
+SELECT d.id,f.k,CRC32(f.v),HEX(RIGHT(f.v,1)),f.tag FROM d IGNORE INDEX(k) STRAIGHT_JOIN f ON f.k=d.k WHERE d.id IN (2,3,34,35) ORDER BY d.id;
+id	k	CRC32(f.v)	HEX(RIGHT(f.v,1))	tag
+2	2	3616614168	02	3
+3	3	2694190990	03	4
+34	2	3616614168	02	3
+35	3	2694190990	03	4
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ d.id,f.k,CRC32(f.v),HEX(RIGHT(f.v,1)),f.tag FROM d IGNORE INDEX(k) STRAIGHT_JOIN f ON f.k=d.k WHERE d.id IN (2,3,34,35) ORDER BY d.id;
+id	k	CRC32(f.v)	HEX(RIGHT(f.v,1))	tag
+2	2	3616614168	02	3
+3	3	2694190990	03	4
+34	2	3616614168	02	3
+35	3	2694190990	03	4
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_hit';
+Variable_name	Value
+Join_lookup_cache_hit	2
+SET max_join_lookup_cache_size=8192;
+DROP TABLE f;
+# Both prefix sizes, NULL, empty, embedded zero, and a trailing field.
+TRUNCATE d;
+INSERT INTO d VALUES(1,1),(2,2),(3,1),(4,2);
+CREATE TABLE f(k INT,v VARCHAR(40),w VARBINARY(4096),tag INT,KEY(k))
+ENGINE=InnoDB CHARACTER SET utf8mb4;
+INSERT INTO f SELECT seq,'base','unused',seq FROM seq_3_to_100;
+INSERT INTO f VALUES(1,NULL,'',1),(1,'',NULL,2),(2,'abc',0x410042,3),
+(2,CONVERT(0xf09f9880 USING utf8mb4),REPEAT('z',300),4);
+SELECT d.id,f.k,HEX(f.v),LENGTH(f.w),HEX(LEFT(f.w,3)),f.tag FROM d STRAIGHT_JOIN f ON f.k=d.k ORDER BY d.id,f.tag;
+id	k	HEX(f.v)	LENGTH(f.w)	HEX(LEFT(f.w,3))	tag
+1	1	NULL	0		1
+1	1		NULL	NULL	2
+2	2	616263	3	410042	3
+2	2	F09F9880	300	7A7A7A	4
+3	1	NULL	0		1
+3	1		NULL	NULL	2
+4	2	616263	3	410042	3
+4	2	F09F9880	300	7A7A7A	4
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ d.id,f.k,HEX(f.v),LENGTH(f.w),HEX(LEFT(f.w,3)),f.tag FROM d STRAIGHT_JOIN f ON f.k=d.k ORDER BY d.id,f.tag;
+id	k	HEX(f.v)	LENGTH(f.w)	HEX(LEFT(f.w,3))	tag
+1	1	NULL	0		1
+1	1		NULL	NULL	2
+2	2	616263	3	410042	3
+2	2	F09F9880	300	7A7A7A	4
+3	1	NULL	0		1
+3	1		NULL	NULL	2
+4	2	616263	3	410042	3
+4	2	F09F9880	300	7A7A7A	4
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	2
+Join_lookup_cache_miss	2
+Join_lookup_cache_rows_cached	4
+Join_lookup_cache_rows_replayed	4
+Join_lookup_cache_usage	1
+DROP TABLE d,f;
+SET max_join_lookup_cache_size=default,join_cache_level=default,optimizer_switch=default;

@@ -1,0 +1,106 @@
+SET join_cache_level=0, optimizer_switch='join_lookup_cache=on';
+CREATE TABLE d(id INT PRIMARY KEY,k INT NOT NULL,KEY(k)) ENGINE=MyISAM;
+INSERT INTO d SELECT seq,seq%32 FROM seq_1_to_4000;
+CREATE TABLE a(k INT PRIMARY KEY,v INT,p1 BINARY(250),p2 BINARY(250),
+p3 BINARY(250),p4 BINARY(250),p5 BINARY(250),p6 BINARY(250),
+p7 BINARY(250),p8 BINARY(250),p9 BINARY(250)) ENGINE=MyISAM;
+INSERT INTO a SELECT seq-1,seq,'a','b','c','d','e','f','g','h','i' FROM seq_1_to_100;
+CREATE TABLE b LIKE a;
+INSERT INTO b SELECT * FROM a;
+ANALYZE TABLE d,a,b PERSISTENT FOR ALL;
+Table	Op	Msg_type	Msg_text
+test.d	analyze	status	Engine-independent statistics collected
+test.d	analyze	status	Table is already up to date
+test.a	analyze	status	Engine-independent statistics collected
+test.a	analyze	status	OK
+test.b	analyze	status	Engine-independent statistics collected
+test.b	analyze	status	OK
+# Both working sets now fit in the same 128 KiB budget.
+SET optimizer_switch='join_lookup_cache=off';
+SELECT SUM(a.v+b.v+d.id) FROM d IGNORE INDEX(k) STRAIGHT_JOIN a ON a.k=d.k STRAIGHT_JOIN b ON b.k=d.k;
+SUM(a.v+b.v+d.id)
+8134000
+SET optimizer_switch='join_lookup_cache=on',optimizer_trace='enabled=on';
+FLUSH SESSION STATUS;
+SELECT SUM(a.v+b.v+d.id) FROM d IGNORE INDEX(k) STRAIGHT_JOIN a ON a.k=d.k STRAIGHT_JOIN b ON b.k=d.k;
+SUM(a.v+b.v+d.id)
+8134000
+SET @j=(SELECT JSON_EXTRACT(trace,'$**.join_lookup_cache') FROM information_schema.optimizer_trace);
+SELECT JSON_VALUE(@j,'$[1].row_bytes')<32 AS narrow_a,
+JSON_VALUE(@j,'$[2].row_bytes')<32 AS narrow_b,
+JSON_VALUE(@j,'$[1].budget_bytes') AS share_a,
+JSON_VALUE(@j,'$[2].budget_bytes') AS share_b;
+narrow_a	narrow_b	share_a	share_b
+1	1	65536	65536
+SET optimizer_trace='enabled=off';
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	7936
+Join_lookup_cache_miss	64
+Join_lookup_cache_rows_cached	64
+Join_lookup_cache_rows_replayed	7936
+Join_lookup_cache_usage	2
+SELECT JSON_EXTRACT(@plan,'$**.r_join_lookup_cache_mem_used') AS block_bytes;
+block_bytes
+[8192, 8192]
+DROP TABLE a,b;
+# Discontiguous columns, high BIT bits in the null map and a later join key.
+CREATE TABLE f(k INT,unused1 BINARY(250),bits BIT(11),unused2 BINARY(250),
+v VARCHAR(64),other INT,KEY(k)) ENGINE=InnoDB;
+INSERT INTO f SELECT seq, '', seq, '', 'x',seq FROM seq_10_to_100;
+INSERT INTO f VALUES(1,'',1537,'','abc',2),(1,'',NULL,'',NULL,3),
+(2,'',1025,'','',1),(2,'',0,'','xyz',3);
+CREATE TABLE g(k INT PRIMARY KEY, tag INT) ENGINE=InnoDB;
+INSERT INTO g SELECT seq,seq*100 FROM seq_1_to_100;
+TRUNCATE d;
+INSERT INTO d VALUES (1,1),(2,2),(3,1),(4,2),(5,7),(6,7);
+SELECT /*+ NO_JOIN_LOOKUP_CACHE(f,g) */ d.id,f.bits+0 AS bits,f.v,g.tag FROM d STRAIGHT_JOIN f ON f.k=d.k STRAIGHT_JOIN g ON g.k=f.other WHERE f.v IS NULL OR LENGTH(f.v)<=d.id ORDER BY d.id,g.tag;
+id	bits	v	tag
+1	NULL	NULL	300
+2	1025		100
+3	1537	abc	200
+3	NULL	NULL	300
+4	1025		100
+4	0	xyz	300
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) NO_JOIN_LOOKUP_CACHE(g) */ d.id,f.bits+0 AS bits,f.v,g.tag FROM d STRAIGHT_JOIN f ON f.k=d.k STRAIGHT_JOIN g ON g.k=f.other WHERE f.v IS NULL OR LENGTH(f.v)<=d.id ORDER BY d.id,g.tag;
+id	bits	v	tag
+1	NULL	NULL	300
+2	1025		100
+3	1537	abc	200
+3	NULL	NULL	300
+4	1025		100
+4	0	xyz	300
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	3
+Join_lookup_cache_miss	3
+Join_lookup_cache_rows_cached	4
+Join_lookup_cache_rows_replayed	4
+Join_lookup_cache_usage	1
+# A different projection on the next execution must not expose stale columns.
+PREPARE stmt FROM 'SELECT /*+ JOIN_LOOKUP_CACHE(f) */ d.id,HEX(LEFT(f.unused2,1)),f.v FROM d STRAIGHT_JOIN f ON f.k=d.k WHERE f.other>=? ORDER BY d.id,f.other';
+SET @p=2;
+EXECUTE stmt USING @p;
+id	HEX(LEFT(f.unused2,1))	v
+1	00	abc
+1	00	NULL
+2	00	xyz
+3	00	abc
+3	00	NULL
+4	00	xyz
+UPDATE f SET unused2='Z' WHERE other=3;
+SET @p=3;
+EXECUTE stmt USING @p;
+id	HEX(LEFT(f.unused2,1))	v
+1	5A	NULL
+2	5A	xyz
+3	5A	NULL
+4	5A	xyz
+DEALLOCATE PREPARE stmt;
+DROP TABLE d,f,g;
+SET join_cache_level=default,optimizer_switch=default;

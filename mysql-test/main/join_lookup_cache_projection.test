@@ -1,0 +1,63 @@
+# Check counters for one execution, also under --ps-protocol.
+--disable_ps2_protocol
+--source include/not_embedded.inc
+--source include/have_sequence.inc
+--source include/have_innodb.inc
+SET join_cache_level=0, optimizer_switch='join_lookup_cache=on';
+CREATE TABLE d(id INT PRIMARY KEY,k INT NOT NULL,KEY(k)) ENGINE=MyISAM;
+INSERT INTO d SELECT seq,seq%32 FROM seq_1_to_4000;
+CREATE TABLE a(k INT PRIMARY KEY,v INT,p1 BINARY(250),p2 BINARY(250),
+ p3 BINARY(250),p4 BINARY(250),p5 BINARY(250),p6 BINARY(250),
+ p7 BINARY(250),p8 BINARY(250),p9 BINARY(250)) ENGINE=MyISAM;
+INSERT INTO a SELECT seq-1,seq,'a','b','c','d','e','f','g','h','i' FROM seq_1_to_100;
+CREATE TABLE b LIKE a;
+INSERT INTO b SELECT * FROM a;
+ANALYZE TABLE d,a,b PERSISTENT FOR ALL;
+--echo # Both working sets now fit in the same 128 KiB budget.
+let $q= SELECT SUM(a.v+b.v+d.id) FROM d IGNORE INDEX(k) STRAIGHT_JOIN a ON a.k=d.k STRAIGHT_JOIN b ON b.k=d.k;
+SET optimizer_switch='join_lookup_cache=off';
+eval $q;
+SET optimizer_switch='join_lookup_cache=on',optimizer_trace='enabled=on';
+FLUSH SESSION STATUS;
+eval $q;
+SET @j=(SELECT JSON_EXTRACT(trace,'$**.join_lookup_cache') FROM information_schema.optimizer_trace);
+SELECT JSON_VALUE(@j,'$[1].row_bytes')<32 AS narrow_a,
+       JSON_VALUE(@j,'$[2].row_bytes')<32 AS narrow_b,
+       JSON_VALUE(@j,'$[1].budget_bytes') AS share_a,
+       JSON_VALUE(@j,'$[2].budget_bytes') AS share_b;
+SET optimizer_trace='enabled=off';
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+--disable_result_log
+let $out=`ANALYZE FORMAT=JSON $q`;
+--enable_result_log
+--disable_query_log
+eval SET @plan='$out';
+--enable_query_log
+SELECT JSON_EXTRACT(@plan,'$**.r_join_lookup_cache_mem_used') AS block_bytes;
+DROP TABLE a,b;
+
+--echo # Discontiguous columns, high BIT bits in the null map and a later join key.
+CREATE TABLE f(k INT,unused1 BINARY(250),bits BIT(11),unused2 BINARY(250),
+ v VARCHAR(64),other INT,KEY(k)) ENGINE=InnoDB;
+INSERT INTO f SELECT seq, '', seq, '', 'x',seq FROM seq_10_to_100;
+INSERT INTO f VALUES(1,'',1537,'','abc',2),(1,'',NULL,'',NULL,3),
+ (2,'',1025,'','',1),(2,'',0,'','xyz',3);
+CREATE TABLE g(k INT PRIMARY KEY, tag INT) ENGINE=InnoDB;
+INSERT INTO g SELECT seq,seq*100 FROM seq_1_to_100;
+TRUNCATE d;
+INSERT INTO d VALUES (1,1),(2,2),(3,1),(4,2),(5,7),(6,7);
+let $rows= d.id,f.bits+0 AS bits,f.v,g.tag FROM d STRAIGHT_JOIN f ON f.k=d.k STRAIGHT_JOIN g ON g.k=f.other WHERE f.v IS NULL OR LENGTH(f.v)<=d.id ORDER BY d.id,g.tag;
+eval SELECT /*+ NO_JOIN_LOOKUP_CACHE(f,g) */ $rows;
+FLUSH SESSION STATUS;
+eval SELECT /*+ JOIN_LOOKUP_CACHE(f) NO_JOIN_LOOKUP_CACHE(g) */ $rows;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+--echo # A different projection on the next execution must not expose stale columns.
+PREPARE stmt FROM 'SELECT /*+ JOIN_LOOKUP_CACHE(f) */ d.id,HEX(LEFT(f.unused2,1)),f.v FROM d STRAIGHT_JOIN f ON f.k=d.k WHERE f.other>=? ORDER BY d.id,f.other';
+SET @p=2;
+EXECUTE stmt USING @p;
+UPDATE f SET unused2='Z' WHERE other=3;
+SET @p=3;
+EXECUTE stmt USING @p;
+DEALLOCATE PREPARE stmt;
+DROP TABLE d,f,g;
+SET join_cache_level=default,optimizer_switch=default;

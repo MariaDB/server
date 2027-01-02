@@ -94,11 +94,11 @@ SET optimizer_trace='enabled=off';
 SET max_join_lookup_cache_size=default;
 # Even a high ratio cannot pay for copying very wide records.
 CREATE TABLE wide (a INT NOT NULL, payload VARBINARY(12000), KEY(a)) ENGINE=MyISAM;
-INSERT INTO wide SELECT seq,'x' FROM seq_1_to_100;
+INSERT INTO wide SELECT seq,REPEAT('x',12000) FROM seq_1_to_100;
 SET optimizer_trace='enabled=on';
 SELECT SUM(LENGTH(wide.payload)) FROM t1 STRAIGHT_JOIN wide ON wide.a=t1.a;
 SUM(LENGTH(wide.payload))
-106
+1272000
 SET @trace=(SELECT trace FROM information_schema.optimizer_trace);
 SET @inner=JSON_EXTRACT(JSON_EXTRACT(@trace,'$**.join_lookup_cache'),'$[1]');
 SELECT JSON_VALUE(@inner,'$.cause') AS wide_rejected,
@@ -112,7 +112,7 @@ DROP TABLE wide;
 CREATE TABLE driver (a INT NOT NULL, KEY(a)) ENGINE=MyISAM;
 INSERT INTO driver SELECT 1+seq%20 FROM seq_1_to_200;
 CREATE TABLE payload (a INT NOT NULL PRIMARY KEY, v VARBINARY(5000)) ENGINE=MyISAM;
-INSERT INTO payload SELECT seq,'x' FROM seq_1_to_100;
+INSERT INTO payload SELECT seq,REPEAT('x',5000) FROM seq_1_to_100;
 ANALYZE TABLE driver;
 Table	Op	Msg_type	Msg_text
 test.driver	analyze	status	Engine-independent statistics collected
@@ -120,7 +120,7 @@ test.driver	analyze	status	Table is already up to date
 SET optimizer_trace='enabled=on';
 SELECT SUM(LENGTH(payload.v)) FROM driver IGNORE INDEX(a) STRAIGHT_JOIN payload ON payload.a=driver.a;
 SUM(LENGTH(payload.v))
-200
+1000000
 SET @trace=(SELECT trace FROM information_schema.optimizer_trace);
 SET @inner=JSON_EXTRACT(JSON_EXTRACT(@trace,'$**.join_lookup_cache'),'$[1]');
 SELECT JSON_VALUE(@inner,'$.cause') AS fragmented,

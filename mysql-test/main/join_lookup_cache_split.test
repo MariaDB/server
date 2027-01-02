@@ -10,7 +10,7 @@ SET optimizer_switch='join_lookup_cache=on';
 CREATE TABLE d (k INT NOT NULL, KEY(k)) ENGINE=MyISAM;
 INSERT INTO d SELECT seq%14 FROM seq_1_to_560;
 CREATE TABLE f (k INT NOT NULL, v VARBINARY(2020), KEY(k)) ENGINE=MyISAM;
-INSERT INTO f SELECT seq%100,seq FROM seq_1_to_400;
+INSERT INTO f SELECT seq%100,LPAD(seq,2020,'0') FROM seq_1_to_400;
 ANALYZE TABLE d,f PERSISTENT FOR ALL;
 
 --echo # The default 16 blocks hold 12 batches. Do not select the cache.
@@ -45,7 +45,7 @@ SET max_join_lookup_cache_size=default;
 CREATE TABLE d (k INT NOT NULL, KEY(k)) ENGINE=MyISAM;
 INSERT INTO d SELECT seq%20 FROM seq_1_to_400;
 CREATE TABLE f (k INT NOT NULL, v VARBINARY(2484), KEY(k)) ENGINE=MyISAM;
-INSERT INTO f SELECT seq%100,seq FROM seq_1_to_200;
+INSERT INTO f SELECT seq%100,LPAD(seq,2484,'0') FROM seq_1_to_200;
 ANALYZE TABLE d,f PERSISTENT FOR ALL;
 SET optimizer_trace='enabled=on';
 FLUSH SESSION STATUS;
