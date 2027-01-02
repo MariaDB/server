@@ -3130,8 +3130,23 @@ int ha_federatedx::info(uint flag)
 error:
   if (iop && *iop)
   {
-    my_printf_error((*iop)->error_code(), "Received error: %d : %s", MYF(0),
+    /*
+      Name the local table in the message: when the error is reported
+      for one of many tables (e.g. by an INFORMATION_SCHEMA query), there
+      is no other way to tell which table has lost its remote counterpart.
+    */
+    my_printf_error((*iop)->error_code(),
+                    "Table '%s.%s': received error: %d : %s", MYF(0),
+                    table->s->db.str, table->s->table_name.str,
                     (*iop)->error_code(), (*iop)->error_str());
+    /*
+      A successful acquire() above has reset error_code to 0. An error has
+      been raised, so it must also be returned: callers that check the
+      result (e.g. INFORMATION_SCHEMA, which downgrades a failed info()
+      to a warning and carries on with the next table) would otherwise
+      not notice it, and the statement would fail with the pending error.
+    */
+    error_code= ER_QUERY_ON_FOREIGN_DATA_SOURCE;
   }
   else if (remote_error_number != -1 /* error already reported */)
   {

@@ -1,0 +1,69 @@
+connect  master,127.0.0.1,root,,test,$MASTER_MYPORT,;
+connect  slave,127.0.0.1,root,,test,$SLAVE_MYPORT,;
+connection master;
+CREATE DATABASE federated;
+connection slave;
+CREATE DATABASE federated;
+#
+# MDEV-39196: SELECT from information schema fails when
+# FederatedX loses underlying table
+#
+connection slave;
+CREATE TABLE federated.t1 (id INT NOT NULL, name VARCHAR(64));
+INSERT INTO federated.t1 VALUES (1, 'foo');
+CREATE TABLE federated.t2 (id INT NOT NULL);
+INSERT INTO federated.t2 VALUES (1), (2);
+connection master;
+CREATE TABLE federated.t1 (id INT NOT NULL, name VARCHAR(64))
+ENGINE=FEDERATED
+CONNECTION='mysql://root@127.0.0.1:SLAVE_PORT/federated/t1';
+CREATE TABLE federated.t2 (id INT NOT NULL)
+ENGINE=FEDERATED
+CONNECTION='mysql://root@127.0.0.1:SLAVE_PORT/federated/t2';
+# Drop one of the remote tables.
+connection slave;
+DROP TABLE federated.t1;
+connection master;
+# The table is not open yet. The query must succeed, report the
+# other table and name the inaccessible table in a warning.
+SELECT TABLE_NAME, TABLE_ROWS, TABLE_COMMENT
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = 'federated' ORDER BY TABLE_NAME;
+TABLE_NAME	TABLE_ROWS	TABLE_COMMENT
+t1	NULL	Table 'federated.t1': received error: 1146 : Remote table does not exist
+t2	2	
+Warnings:
+Warning	1146	Table 'federated.t1': received error: 1146 : Remote table does not exist
+# Same with the table taken from the table cache.
+SELECT TABLE_NAME, TABLE_ROWS, TABLE_COMMENT
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = 'federated' ORDER BY TABLE_NAME;
+TABLE_NAME	TABLE_ROWS	TABLE_COMMENT
+t1	NULL	Table 'federated.t1': received error: 1146 : Remote table does not exist
+t2	2	
+Warnings:
+Warning	1146	Table 'federated.t1': received error: 1146 : Remote table does not exist
+# Same for SHOW TABLE STATUS.
+SHOW TABLE STATUS FROM federated;
+Name	Engine	Version	Row_format	Rows	Avg_row_length	Data_length	Max_data_length	Index_length	Data_free	Auto_increment	Create_time	Update_time	Check_time	Collation	Checksum	Create_options	Comment	Max_index_length	Temporary
+t1	FEDERATED	10	#	NULL	#	#	#	#	#	NULL	#	#	#	latin1_swedish_ci	NULL		Table 'federated.t1': received error: 1146 : Remote table does not exist	0	
+t2	FEDERATED	10	#	2	#	#	#	#	#	NULL	#	#	#	latin1_swedish_ci	NULL			0	N
+Warnings:
+Warning	1146	Table 'federated.t1': received error: 1146 : Remote table does not exist
+# Using the table directly must still fail.
+SELECT * FROM federated.t1;
+ERROR 42S02: Table 'federated.t1': received error: 1146 : Remote table does not exist
+SELECT * FROM federated.t2 ORDER BY id;
+id
+1
+2
+# Cleanup.
+DROP TABLE federated.t1, federated.t2;
+connection slave;
+DROP TABLE federated.t2;
+connection master;
+DROP TABLE IF EXISTS federated.t1;
+DROP DATABASE IF EXISTS federated;
+connection slave;
+DROP TABLE IF EXISTS federated.t1;
+DROP DATABASE IF EXISTS federated;
