@@ -1,0 +1,91 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-10436 non-deterministic vcol does not force rbr
+#
+# A virtual column using DEFAULT(c) is as unsafe as the default of c,
+# which ALTER TABLE can change at any time.
+#
+CREATE TABLE r (a INT, b VARCHAR(36)) ENGINE=InnoDB;
+CREATE TABLE t1 (a INT, c VARCHAR(36) DEFAULT (UUID()),
+v VARCHAR(36) AS (DEFAULT(c)) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO t1 (a, c) VALUES (1,'x'),(2,'y');
+connection master;
+INSERT INTO r SELECT a, v FROM t1;
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+TRUNCATE TABLE r;
+# Constant default
+ALTER TABLE t1 ALTER c SET DEFAULT '5';
+connection master;
+INSERT INTO r SELECT a, v FROM t1;
+# logged as: STATEMENT
+# slave error: 0
+# same data on master and slave: 1
+TRUNCATE TABLE r;
+# Non-deterministic again
+ALTER TABLE t1 ALTER c SET DEFAULT (UUID());
+connection master;
+INSERT INTO r SELECT a, v FROM t1;
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+TRUNCATE TABLE r;
+# The same with ALGORITHM=COPY
+ALTER TABLE t1 ALTER c SET DEFAULT '5', ALGORITHM=COPY;
+connection master;
+INSERT INTO r SELECT a, v FROM t1;
+# logged as: STATEMENT
+# slave error: 0
+# same data on master and slave: 1
+TRUNCATE TABLE r;
+ALTER TABLE t1 ALTER c SET DEFAULT (UUID()), ALGORITHM=COPY;
+connection master;
+INSERT INTO r SELECT a, v FROM t1;
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+TRUNCATE TABLE r;
+# ALTER TABLE between two executions of a prepared statement
+ALTER TABLE t1 ALTER c SET DEFAULT '5';
+PREPARE ps FROM 'INSERT INTO r SELECT a, v FROM t1';
+connection master;
+EXECUTE ps;
+# logged as: STATEMENT
+# slave error: 0
+# same data on master and slave: 1
+TRUNCATE TABLE r;
+ALTER TABLE t1 ALTER c SET DEFAULT (UUID());
+connection master;
+EXECUTE ps;
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+TRUNCATE TABLE r;
+DEALLOCATE PREPARE ps;
+# ALTER TABLE under LOCK TABLES
+ALTER TABLE t1 ALTER c SET DEFAULT '5';
+LOCK TABLES t1 WRITE, r WRITE;
+ALTER TABLE t1 ALTER c SET DEFAULT (UUID());
+connection master;
+INSERT INTO r SELECT a, v FROM t1;
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+UNLOCK TABLES;
+TRUNCATE TABLE r;
+DROP TABLE t1;
+# Temporary table
+CREATE TEMPORARY TABLE t1 (a INT, c VARCHAR(36) DEFAULT '5',
+v VARCHAR(36) AS (DEFAULT(c)) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO t1 (a, c) VALUES (1,'x'),(2,'y');
+ALTER TABLE t1 ALTER c SET DEFAULT (UUID());
+connection master;
+INSERT INTO r SELECT a, v FROM t1;
+# logged as: ROW
+# slave error: 0
+# same data on master and slave: 1
+DROP TEMPORARY TABLE t1;
+DROP TABLE r;
+include/rpl_end.inc

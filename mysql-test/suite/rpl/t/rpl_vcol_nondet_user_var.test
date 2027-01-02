@@ -1,0 +1,28 @@
+--source include/have_innodb.inc
+--source include/have_binlog_format_mixed.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-10436 non-deterministic vcol does not force rbr
+--echo #
+--echo # The value of a user variable used in a virtual column is not sent to
+--echo # the slave, so statements reading the column need row format.
+--echo #
+
+CREATE TABLE r (a INT, b VARCHAR(36)) ENGINE=InnoDB;
+--let $check= SELECT MD5(GROUP_CONCAT(a,"=",IFNULL(b,"NULL") ORDER BY a,b)) FROM r
+CREATE TABLE t1 (a INT, v INT AS (a + @x) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO t1 (a) VALUES (1),(2);
+SET @x= 5;
+FLUSH TABLES t1;
+
+--let $stmt= INSERT INTO r SELECT a, v FROM t1
+--source suite/rpl/include/rpl_vcol_nondet.inc
+TRUNCATE TABLE r;
+
+--echo # Written in the statement itself, the variable is sent to the slave
+--let $stmt= INSERT INTO r VALUES (1, @x)
+--source suite/rpl/include/rpl_vcol_nondet.inc
+
+DROP TABLE t1, r;
+--source include/rpl_end.inc

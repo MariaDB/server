@@ -1,0 +1,99 @@
+--source include/have_innodb.inc
+--source include/have_binlog_format_mixed.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-10436 non-deterministic vcol does not force rbr
+--echo #
+--echo # More tables without a primary key, where the slave has to find the row
+--echo # by its column values. It must also find the right row.
+--echo #
+
+--echo #
+--echo # MyISAM
+--echo #
+CREATE TABLE t1 (a INT, b VARCHAR(36) AS (UUID()) VIRTUAL) ENGINE=MyISAM;
+INSERT INTO t1 (a) VALUES (1),(2),(3);
+--let $check= SELECT GROUP_CONCAT(a ORDER BY a) FROM t1
+--let $stmt= UPDATE t1 SET a=a+10 WHERE a=1
+--source suite/rpl/include/rpl_vcol_nondet.inc
+DROP TABLE t1;
+
+--echo #
+--echo # TEXT virtual column
+--echo #
+CREATE TABLE t1 (a INT, b TEXT AS (UUID()) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO t1 (a) VALUES (1),(2),(3);
+--let $stmt= DELETE FROM t1 WHERE a=2
+--source suite/rpl/include/rpl_vcol_nondet.inc
+DROP TABLE t1;
+
+--echo #
+--echo # Only fixed-length columns
+--echo #
+CREATE TABLE t1 (a INT NOT NULL, b DOUBLE AS (RAND()) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO t1 (a) VALUES (1),(2),(3);
+--let $stmt= DELETE FROM t1 WHERE a=2
+--source suite/rpl/include/rpl_vcol_nondet.inc
+DROP TABLE t1;
+
+--echo #
+--echo # Virtual column that is NULL only on the slave
+--echo #
+CREATE TABLE t1 (a INT, b INT AS (a + @v_no_pk) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO t1 (a) VALUES (1),(2),(3);
+SET @v_no_pk= 5;
+FLUSH TABLES t1;
+--let $stmt= UPDATE t1 SET a=a+10 WHERE a=1
+--source suite/rpl/include/rpl_vcol_nondet.inc
+DROP TABLE t1;
+
+--echo #
+--echo # Nullable unique key, the row to find has NULL in it
+--echo #
+CREATE TABLE t1 (a INT, b VARCHAR(36) AS (UUID()) VIRTUAL, c INT, UNIQUE(a))
+  ENGINE=InnoDB;
+INSERT INTO t1 (a, c) VALUES (1, 1),(NULL, 2),(NULL, 3);
+--let $check= SELECT GROUP_CONCAT(IFNULL(a,'NULL'),':',c ORDER BY c) FROM t1
+--let $stmt= UPDATE t1 SET c=20 WHERE c=2
+--source suite/rpl/include/rpl_vcol_nondet.inc
+DROP TABLE t1;
+
+--echo #
+--echo # A row that has NULL instead of the value must not match
+--echo #
+CREATE TABLE t1 (a INT, b VARCHAR(36) AS (UUID()) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO t1 (a) VALUES (NULL),(5);
+--let $check= SELECT GROUP_CONCAT(IFNULL(a,'NULL')) FROM t1
+--let $stmt= DELETE FROM t1 WHERE a=5
+--source suite/rpl/include/rpl_vcol_nondet.inc
+DROP TABLE t1;
+
+--echo #
+--echo # The right row must be found: same name, different stored id
+--echo #
+CREATE TABLE people (id INT, name VARCHAR(20),
+                     b VARCHAR(36) AS (UUID()) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO people (id, name) VALUES (1,'Ana'),(2,'Ana'),(3,'Bob'),(3,'Bob');
+--let $check= SELECT GROUP_CONCAT(id,':',name ORDER BY id,name) FROM people
+--let $stmt= DELETE FROM people WHERE id=2
+--source suite/rpl/include/rpl_vcol_nondet.inc
+--echo # Two identical rows, exactly one of them changes
+--let $stmt= UPDATE people SET name='Bobby' WHERE id=3 LIMIT 1
+--source suite/rpl/include/rpl_vcol_nondet.inc
+--connection slave
+SELECT id, name FROM people ORDER BY id, name;
+--connection master
+DROP TABLE people;
+
+--echo #
+--echo # Same, the id is a generated UUID() but it is stored
+--echo #
+CREATE TABLE people (id VARCHAR(36) DEFAULT (UUID()), name VARCHAR(20),
+                     b VARCHAR(36) AS (UUID()) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO people (name) VALUES ('Ana'),('Ana'),('Ana');
+--let $stmt= DELETE FROM people ORDER BY id LIMIT 1
+--source suite/rpl/include/rpl_vcol_nondet.inc
+DROP TABLE people;
+
+--source include/rpl_end.inc

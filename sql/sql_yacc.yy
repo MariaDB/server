@@ -11165,6 +11165,9 @@ variable_aux:
               MYSQL_YYABORT;
             LEX *lex= Lex;
             lex->uncacheable(UNCACHEABLE_SIDEEFFECT);
+            /* The value of a variable used in a vcol is not sent to the slave */
+            if (lex->parse_vcol_expr)
+              lex->set_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_SYSTEM_FUNCTION);
           }
         | '@' opt_var_ident_type ident_sysvar_name
           {

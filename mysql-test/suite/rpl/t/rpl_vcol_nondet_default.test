@@ -1,0 +1,70 @@
+--source include/have_innodb.inc
+--source include/have_binlog_format_mixed.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-10436 non-deterministic vcol does not force rbr
+--echo #
+--echo # A virtual column using DEFAULT(c) is as unsafe as the default of c,
+--echo # which ALTER TABLE can change at any time.
+--echo #
+
+CREATE TABLE r (a INT, b VARCHAR(36)) ENGINE=InnoDB;
+--let $check= SELECT MD5(GROUP_CONCAT(a,"=",IFNULL(b,"NULL") ORDER BY a,b)) FROM r
+--let $stmt= INSERT INTO r SELECT a, v FROM t1
+
+CREATE TABLE t1 (a INT, c VARCHAR(36) DEFAULT (UUID()),
+                 v VARCHAR(36) AS (DEFAULT(c)) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO t1 (a, c) VALUES (1,'x'),(2,'y');
+--source suite/rpl/include/rpl_vcol_nondet.inc
+TRUNCATE TABLE r;
+
+--echo # Constant default
+ALTER TABLE t1 ALTER c SET DEFAULT '5';
+--source suite/rpl/include/rpl_vcol_nondet.inc
+TRUNCATE TABLE r;
+
+--echo # Non-deterministic again
+ALTER TABLE t1 ALTER c SET DEFAULT (UUID());
+--source suite/rpl/include/rpl_vcol_nondet.inc
+TRUNCATE TABLE r;
+
+--echo # The same with ALGORITHM=COPY
+ALTER TABLE t1 ALTER c SET DEFAULT '5', ALGORITHM=COPY;
+--source suite/rpl/include/rpl_vcol_nondet.inc
+TRUNCATE TABLE r;
+ALTER TABLE t1 ALTER c SET DEFAULT (UUID()), ALGORITHM=COPY;
+--source suite/rpl/include/rpl_vcol_nondet.inc
+TRUNCATE TABLE r;
+
+--echo # ALTER TABLE between two executions of a prepared statement
+ALTER TABLE t1 ALTER c SET DEFAULT '5';
+PREPARE ps FROM 'INSERT INTO r SELECT a, v FROM t1';
+--let $stmt= EXECUTE ps
+--source suite/rpl/include/rpl_vcol_nondet.inc
+TRUNCATE TABLE r;
+ALTER TABLE t1 ALTER c SET DEFAULT (UUID());
+--source suite/rpl/include/rpl_vcol_nondet.inc
+TRUNCATE TABLE r;
+DEALLOCATE PREPARE ps;
+--let $stmt= INSERT INTO r SELECT a, v FROM t1
+
+--echo # ALTER TABLE under LOCK TABLES
+ALTER TABLE t1 ALTER c SET DEFAULT '5';
+LOCK TABLES t1 WRITE, r WRITE;
+ALTER TABLE t1 ALTER c SET DEFAULT (UUID());
+--source suite/rpl/include/rpl_vcol_nondet.inc
+UNLOCK TABLES;
+TRUNCATE TABLE r;
+DROP TABLE t1;
+
+--echo # Temporary table
+CREATE TEMPORARY TABLE t1 (a INT, c VARCHAR(36) DEFAULT '5',
+                           v VARCHAR(36) AS (DEFAULT(c)) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO t1 (a, c) VALUES (1,'x'),(2,'y');
+ALTER TABLE t1 ALTER c SET DEFAULT (UUID());
+--source suite/rpl/include/rpl_vcol_nondet.inc
+DROP TEMPORARY TABLE t1;
+
+DROP TABLE r;
+--source include/rpl_end.inc

@@ -1,0 +1,91 @@
+--source include/have_innodb.inc
+--source include/have_binlog_format_mixed.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-10436 non-deterministic vcol does not force rbr
+--echo #
+--echo # A stored function reads the virtual column and writes a table. It can
+--echo # be called from something other than INSERT, UPDATE or DELETE.
+--echo #
+
+CREATE TABLE r (a INT, b VARCHAR(36)) ENGINE=InnoDB;
+--let $check= SELECT MD5(GROUP_CONCAT(a,"=",IFNULL(b,"NULL") ORDER BY a,b)) FROM r
+CREATE TABLE t1 (a INT, b VARCHAR(36) AS (UUID()) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO t1 (a) VALUES (1),(2);
+
+--delimiter |
+CREATE FUNCTION f_read() RETURNS INT
+BEGIN
+  INSERT INTO r SELECT a, b FROM t1;
+  RETURN 1;
+END|
+CREATE PROCEDURE p_if()
+BEGIN
+  IF f_read()=1 THEN SET @d= 1; END IF;
+END|
+CREATE PROCEDURE p_while()
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  WHILE i < 1 AND f_read()=1 DO SET i= i+1; END WHILE;
+END|
+CREATE PROCEDURE p_case()
+BEGIN
+  CASE f_read() WHEN 1 THEN SET @d= 1; ELSE SET @d= 2; END CASE;
+END|
+CREATE PROCEDURE p_repeat()
+BEGIN
+  REPEAT SET @d= 1; UNTIL f_read()=1 END REPEAT;
+END|
+CREATE PROCEDURE p_for()
+BEGIN
+  FOR i IN f_read()..1 DO SET @d= 1; END FOR;
+END|
+CREATE PROCEDURE p_declare()
+BEGIN
+  DECLARE x INT DEFAULT f_read();
+  SET @d= x;
+END|
+CREATE PROCEDURE p_cursor()
+BEGIN
+  DECLARE x INT;
+  DECLARE c CURSOR(p INT) FOR SELECT p;
+  OPEN c(f_read());
+  FETCH c INTO x;
+  CLOSE c;
+END|
+--delimiter ;
+--let $i= 1
+while ($i <= 7)
+{
+  --let $proc= `SELECT ELT($i, 'p_if', 'p_while', 'p_case', 'p_repeat', 'p_for', 'p_declare', 'p_cursor')`
+  --let $stmt= CALL $proc()
+  --source suite/rpl/include/rpl_vcol_nondet.inc
+  TRUNCATE TABLE r;
+  --eval DROP PROCEDURE $proc
+  --inc $i
+}
+--let $stmt= SHOW DATABASES WHERE f_read()=1
+--source suite/rpl/include/rpl_vcol_nondet.inc
+TRUNCATE TABLE r;
+
+--echo # A function that uses no such table is still logged as a statement
+--delimiter |
+CREATE FUNCTION f_plain() RETURNS INT
+BEGIN
+  INSERT INTO r VALUES (9, 'x');
+  RETURN 1;
+END|
+CREATE PROCEDURE p_if()
+BEGIN
+  IF f_plain()=1 THEN SET @d= 1; END IF;
+END|
+--delimiter ;
+--let $stmt= CALL p_if()
+--source suite/rpl/include/rpl_vcol_nondet.inc
+TRUNCATE TABLE r;
+DROP PROCEDURE p_if;
+DROP FUNCTION f_plain;
+DROP FUNCTION f_read;
+DROP TABLE t1, r;
+--source include/rpl_end.inc

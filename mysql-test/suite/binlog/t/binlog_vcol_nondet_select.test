@@ -1,0 +1,30 @@
+--source include/have_binlog_format_mixed.inc
+
+--echo #
+--echo # MDEV-10436 non-deterministic vcol does not force rbr
+--echo #
+--echo # A SELECT from a table with a non-deterministic virtual column writes
+--echo # nothing, so it must not switch the session to row format. While a
+--echo # temporary table is open, the session would stay in row format.
+--echo #
+
+CREATE TABLE t1 (a INT, b VARCHAR(36) AS (UUID()) VIRTUAL) ENGINE=MyISAM;
+INSERT INTO t1 (a) VALUES (1);
+CREATE TABLE t2 (a INT) ENGINE=MyISAM;
+INSERT INTO t2 VALUES (1);
+CREATE TEMPORARY TABLE tmp (a INT) ENGINE=MyISAM;
+
+--echo # Before the SELECT: logged as a statement
+RESET MASTER;
+UPDATE t2 SET a = a + 1;
+--source include/show_binlog_events.inc
+
+SELECT a FROM t1;
+
+--echo # After the SELECT: must still be logged as a statement
+RESET MASTER;
+UPDATE t2 SET a = a + 1;
+--source include/show_binlog_events.inc
+
+DROP TEMPORARY TABLE tmp;
+DROP TABLE t1, t2;
