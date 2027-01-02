@@ -2495,10 +2495,27 @@ option\&.
 Include the default character set and collation in
 \fBCREATE TABLE\fR statements (enabled by default)\&.
 Use \fB\-\-skip\-table\-charset\fR to let tables inherit the destination
-database defaults on restore\&. Column definitions and other table options
-such as \fBENGINE\fR are preserved\&. To use an existing database's defaults,
+database defaults on restore\&. This preserves other table options such as
+\fBENGINE\fR and column settings printed by \fBSHOW CREATE TABLE\fR\&.
+MariaDB omits column collations that match the source table default, even
+when specified explicitly\&. Those columns inherit the new default too\&.
+To use an existing database's defaults,
 dump the tables without \fB\-\-databases\fR and select the destination
 database when restoring\&.
+.sp
+Changing the character set can make some values impossible to store\&.
+This option does not support \fB\-\-xml\fR\&. When exporting rows, use
+\fB\-\-default\-character\-set=utf8mb4\fR to avoid losing characters
+during export\&. The dump enables \fBSTRICT_ALL_TABLES\fR so that incompatible
+values cause an error during restore\&. A restore can fail after some rows
+have been loaded\&. SQL dumps that include rows also emit \fBSET NAMES\fR
+to declare the dump's character set, including in compact output and when
+\fB\-\-skip\-set\-charset\fR is specified\&.
+Use \fB\-\-no\-data\fR when combining this option with \fB\-\-tab\fR or
+\fB\-\-dir\fR\&. When dumping rows as SQL, this option is incompatible
+with \fB\-\-insert\-ignore\fR, \fB\-\-delayed\-insert\fR and
+\fB\-\-replace\fR\&. A new collation can make distinct unique key values
+compare equal, causing \fBREPLACE\fR to overwrite rows during restore\&.
 .RE
 .sp
 .RS 4
