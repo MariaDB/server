@@ -60,7 +60,7 @@
 #include "sql_list.h"
 #include "sql_priv.h"
 #include "sql_insert.h"
-#include "sql_update.h"                         // compare_record
+#include "sql_update.h"                         // records_are_comparable
 #include "sql_base.h"                           // close_thread_tables
 #include "sql_cache.h"                          // query_cache_*
 #include "key.h"                                // key_copy
@@ -88,6 +88,10 @@
 #include "wsrep_mysqld.h" /* wsrep_append_table_keys() */
 #include "wsrep_trans_observer.h" /* wsrep_start_transction() */
 #endif /* WITH_WSREP */
+
+const LEX_CSTRING generated_for_hidden_create=
+{ STRING_WITH_LEN(" /* generated to handle hidden create */") };
+
 
 #ifndef EMBEDDED_LIBRARY
 static bool delayed_get_table(THD *thd, MDL_ticket *grl_protection_ticket,
@@ -379,7 +383,6 @@ static int check_update_fields(THD *thd, TABLE_LIST *insert_table_list,
 {
   TABLE *table= insert_table_list->table;
   my_bool UNINIT_VAR(autoinc_mark);
-  enum_sql_command sql_command_save= thd->lex->sql_command;
 
   table->next_number_field_updated= FALSE;
 
@@ -394,18 +397,17 @@ static int check_update_fields(THD *thd, TABLE_LIST *insert_table_list,
                                         field_index);
   }
 
-  thd->lex->sql_command= SQLCOM_UPDATE;
-
   /* Check the fields we are going to modify */
-  if (setup_fields(thd, Ref_ptr_array(),
-                   update_fields, MARK_COLUMNS_WRITE, 0, NULL, 0,
-                   THD_WHERE::UPDATE_CLAUSE))
   {
-    thd->lex->sql_command= sql_command_save;
-    return -1;
-  }
+    SCOPE_VALUE(thd->lex->sql_command, SQLCOM_UPDATE);
+    SCOPE_VALUE(table->grant.want_privilege,
+                UPDATE_ACL & ~table->grant.privilege);
 
-  thd->lex->sql_command= sql_command_save;
+    if (setup_fields(thd, Ref_ptr_array(),
+                     update_fields, MARK_COLUMNS_WRITE, 0, NULL, 0,
+                     THD_WHERE::UPDATE_CLAUSE))
+      return -1;
+  }
 
   if (insert_table_list->is_view() &&
       insert_table_list->is_merged_derived() &&
@@ -725,6 +727,28 @@ int finalize_replace(TABLE *table, enum_duplicates handle_duplicates,
   return table->file->inited ? table->file->ha_rnd_end() : 0;
 }
 
+/**
+  Tell the storage engine that the statement is REPLACE.
+
+  HA_EXTRA_WRITE_CAN_REPLACE lets the engine replace a conflicting row
+  by itself, which would skip the DELETE triggers. So it is not sent if the
+  table has DELETE triggers. HA_EXTRA_WRITE_IS_REPLACE is sent instead: the
+  engine must report duplicate key errors immediately.
+  HA_EXTRA_WRITE_CANNOT_REPLACE ends the state in both cases.
+
+  @param table              table being written to
+  @param handle_duplicates  duplicate handling mode; nothing is sent to the
+                            engine unless it is DUP_REPLACE
+*/
+void set_replace_mode(TABLE *table, enum_duplicates handle_duplicates)
+{
+  if (handle_duplicates == DUP_REPLACE)
+    table->file->extra(!table->triggers ||
+                       !table->triggers->has_delete_triggers()
+                       ? HA_EXTRA_WRITE_CAN_REPLACE
+                       : HA_EXTRA_WRITE_IS_REPLACE);
+}
+
 
 /**
   INSERT statement implementation
@@ -962,9 +986,7 @@ bool mysql_insert(THD *thd, TABLE_LIST *table_list,
 #endif
 
   error=0;
-  if (duplic == DUP_REPLACE &&
-      (!table->triggers || !table->triggers->has_delete_triggers()))
-    table->file->extra(HA_EXTRA_WRITE_CAN_REPLACE);
+  set_replace_mode(table, duplic);
   if (duplic == DUP_UPDATE)
     table->file->extra(HA_EXTRA_INSERT_WITH_UPDATE);
 
@@ -1431,8 +1453,7 @@ values_loop_end:
   table->next_number_field=0;
   thd->count_cuted_fields= CHECK_FIELD_IGNORE;
   table->auto_increment_field_not_null= FALSE;
-  if (duplic == DUP_REPLACE &&
-      (!table->triggers || !table->triggers->has_delete_triggers()))
+  if (duplic == DUP_REPLACE)
     table->file->extra(HA_EXTRA_WRITE_CANNOT_REPLACE);
 
   if (unlikely(error))
@@ -2043,12 +2064,15 @@ ushort Write_record::get_last_unique_key() const
  The caller saves the new row into record[2] and restores it afterwards.
  This function keeps the generated blobs of the new row in
  Field_blob::value while it computes the history row.
+
+ @param inserted  set to true if the history row is written, else to false
 */
 
-int vers_insert_history_row(TABLE *table)
+int vers_insert_history_row(TABLE *table, bool *inserted)
 {
   DBUG_ASSERT(table->versioned(VERS_TIMESTAMP));
   DBUG_ASSERT(table->vers_write);
+  *inserted= false;
   String *blob_storage= NULL;
   int error= 0;
   restore_record(table,record[1]);
@@ -2069,7 +2093,11 @@ int vers_insert_history_row(TABLE *table)
   Field *row_start= table->vers_start_field();
   Field *row_end= table->vers_end_field();
   if (row_start->cmp(row_start->ptr, row_end->ptr) < 0)
+  {
     error= table->file->ha_write_row(table->record[0]);
+    if (!error)
+      *inserted= true;
+  }
 
   if (blob_storage)
     table->restore_blob_values(blob_storage, true);
@@ -2198,15 +2226,9 @@ int Write_record::replace_row(ha_rows *inserted, ha_rows *deleted)
         ++*deleted;
         if (table->versioned() && table->vers_write)
         {
-          if (versioned)
-          {
-            store_record(table, record[2]);
-            error= vers_insert_history_row(table);
-            restore_record(table, record[2]);
-            if (unlikely(error))
-              return on_ha_error(error);
-          }
-          ++*inserted;
+          error= table->vers_count_insert_history_row(inserted);
+          if (unlikely(error))
+            return on_ha_error(error);
         }
       }
       else if (error != HA_ERR_RECORD_IS_THE_SAME)
@@ -2217,6 +2239,12 @@ int Write_record::replace_row(ha_rows *inserted, ha_rows *deleted)
     {
       DBUG_PRINT("info", ("Deleting offending row and trying to write"
                           " new one again"));
+
+      /*
+        Make the DELETE triggers fired below see the DELETING clause
+        set to true
+      */
+      Running_stmt_guard stmt_guard(thd, active_dml_stmt::DELETING_STMT);
 
       auto *trg = table->triggers;
       bool trg_skip_row= false;
@@ -2286,6 +2314,12 @@ int Write_record::insert_on_duplicate_update(ha_rows *inserted,
   DBUG_ASSERT(info->update_fields->elements ==
               info->update_values->elements);
 
+  /*
+    Make the UPDATE triggers fired below see the UPDATING clause
+    set to true
+  */
+  Running_stmt_guard stmt_guard(thd, active_dml_stmt::UPDATING_STMT);
+
   bool trg_skip_row= false;
   if (fill_record_n_invoke_before_triggers(thd, table,
                                            *info->update_fields,
@@ -2298,8 +2332,23 @@ int Write_record::insert_on_duplicate_update(ha_rows *inserted,
   if (trg_skip_row)
     return 0;
 
-  bool different_records= (!records_are_comparable(table) ||
-                           compare_record(table));
+  /*
+    As in UPDATE, the records of a versioned table can be compared only if
+    vers_write is off. vers_check_update() clears it if only columns WITHOUT
+    SYSTEM VERSIONING are updated; if a versioned column is updated, it stays
+    on and can_compare_record is false. can_compare_record is computed before
+    vers_write is set to true below.
+    INSERT needs vers_write in the next bulk iteration (see MDEV-25644), so
+    record_is_changed() and ha_update_row() run with vers_write true. With
+    TRX_ID versioning InnoDB writes a history row for an update of columns
+    WITHOUT SYSTEM VERSIONING only because of it (MDEV-30701).
+    The result of vers_check_update() is used after ha_update_row().
+  */
+  bool has_vers_fields= table->vers_check_update(*info->update_fields);
+  bool can_compare_record= records_are_comparable(table);
+  if (table->versioned())
+    table->vers_write= true;
+  bool different_records= table->record_is_changed(can_compare_record);
   /*
     Default fields must be updated before checking view updateability.
     This branch of INSERT is executed only when a UNIQUE key was violated
@@ -2343,23 +2392,12 @@ int Write_record::insert_on_duplicate_update(ha_rows *inserted,
       ++*updated;
       if (table->versioned())
       {
-        if (table->vers_check_update(*info->update_fields))
+        if (has_vers_fields)
         {
-          if (versioned)
-          {
-            store_record(table, record[2]);
-            error= vers_insert_history_row(table);
-            restore_record(table, record[2]);
-            if (unlikely(error))
-              return on_ha_error(error);
-          }
-          ++*inserted;
+          error= table->vers_count_insert_history_row(inserted);
+          if (unlikely(error))
+            return on_ha_error(error);
         }
-        /*
-          INSERT will need it in the next bulk iteration
-          (see vers_check_update() and MDEV-25644).
-        */
-        table->vers_write= true;
       }
     }
     /*
@@ -4405,6 +4443,18 @@ select_insert::prepare(List<Item> &values, SELECT_LEX_UNIT *u)
   lex->current_select= lex_current_select_save;
   if (res)
     DBUG_RETURN(1);
+#ifdef WITH_WSREP
+  /* Privilege checks are done, start the deferred consistency check TOI */
+  if (thd->wsrep_consistency_check == CONSISTENCY_CHECK_DECLARED &&
+      WSREP(thd) && wsrep_thd_is_local(thd))
+  {
+    thd->wsrep_consistency_check= CONSISTENCY_CHECK_RUNNING;
+    if (wsrep_check_dml_functions(thd) ||
+        wsrep_to_isolation_begin(thd, table_list->db.str,
+                                 table_list->table_name.str, NULL))
+      DBUG_RETURN(1);
+  }
+#endif
   /*
     if it is INSERT into join view then check_insert_fields already found
     real table for insert
@@ -4454,9 +4504,7 @@ select_insert::prepare(List<Item> &values, SELECT_LEX_UNIT *u)
   if (prepare_for_replace(table, info.handle_duplicates, info.ignore))
     DBUG_RETURN(1);
 
-  if (info.handle_duplicates == DUP_REPLACE &&
-      (!table->triggers || !table->triggers->has_delete_triggers()))
-    table->file->extra(HA_EXTRA_WRITE_CAN_REPLACE);
+  set_replace_mode(table, info.handle_duplicates);
   if (info.handle_duplicates == DUP_UPDATE)
     table->file->extra(HA_EXTRA_INSERT_WITH_UPDATE);
   thd->abort_on_warning= !info.ignore && thd->is_strict_mode();
@@ -4617,7 +4665,7 @@ bool select_insert::store_values(List<Item> &values, bool *trg_skip_row)
   DBUG_RETURN(error);
 }
 
-bool select_insert::prepare_eof(bool in_create_table)
+bool select_insert::prepare_eof(bool in_create_table, bool org_table_dropped)
 {
   int error;
   // make sure any ROW format pending event is logged in the same binlog cache
@@ -4712,27 +4760,51 @@ bool select_insert::prepare_eof(bool in_create_table)
                            thd->query(), thd->query_length(),
                            trans_table, FALSE, FALSE, errcode);
     if (res > 0)
+      goto error_with_cleanup;
+
+    if ((binary_logged= res == 0 || !table->s->tmp_table))
     {
-      table->file->ha_release_auto_increment();
-      DBUG_RETURN(true);
+      if (in_create_table)
+        table->s->table_creation_was_logged= 1;
     }
-    binary_logged= res == 0 || !table->s->tmp_table;
-    if (binary_logged)
-      table->s->table_creation_was_logged= 1;
+    else if (changed && thd->is_current_stmt_binlog_format_row())
+    {
+      /*
+        binary_logged is only false for a temporary table. The statement
+        was logged in row format, but row events are not written for
+        temporary tables. In effect, the table creation was not logged
+        and no rows were logged.
+        Mark the table as not logged, so that later statements using it
+        in combination with other tables are logged in row format.
+      */
+      table->mark_as_not_binlogged();
+    }
   }
   else if (changed)
     table->mark_as_not_binlogged();
 
-  table->file->ha_release_auto_increment();
-
-  if (unlikely(error))
+  if (org_table_dropped && !binary_logged && likely(!error))
   {
-    table->file->print_error(error,MYF(0));
-    DBUG_RETURN(true);
+    /*
+      CREATE OR REPLACE dropped a logged temporary table and the new table
+      was not logged. Log the drop of the old table.
+    */
+    if (binlog_drop_replaced_tmp_table(thd, table))
+      goto error_with_cleanup;
   }
 
-  DBUG_RETURN(false);
+  if (likely(!error))
+  {
+    table->file->ha_release_auto_increment();
+    DBUG_RETURN(false);                         // All good
+  }
+
+  table->file->print_error(error, MYF(0));
+error_with_cleanup:
+  table->file->ha_release_auto_increment();
+  DBUG_RETURN(true);                            // Fatal error
 }
+
 
 bool select_insert::send_ok_packet() {
   char  message[160];                           /* status message */
@@ -4775,7 +4847,7 @@ bool select_insert::send_eof()
 {
   bool res;
   DBUG_ENTER("select_insert::send_eof");
-  res= (prepare_eof(0) || (!suppress_my_ok && send_ok_packet()));
+  res= (prepare_eof(0, 0) || (!suppress_my_ok && send_ok_packet()));
   DBUG_RETURN(res);
 }
 
@@ -5286,9 +5358,7 @@ select_create::prepare(List<Item> &_values, SELECT_LEX_UNIT *u)
   thd->cuted_fields=0;
   if (prepare_for_replace(table, info.handle_duplicates, info.ignore))
     DBUG_RETURN(1);
-  if (info.handle_duplicates == DUP_REPLACE &&
-      (!table->triggers || !table->triggers->has_delete_triggers()))
-    table->file->extra(HA_EXTRA_WRITE_CAN_REPLACE);
+  set_replace_mode(table, info.handle_duplicates);
   if (info.handle_duplicates == DUP_UPDATE)
     table->file->extra(HA_EXTRA_INSERT_WITH_UPDATE);
   if (thd->locked_tables_mode <= LTM_LOCK_TABLES &&
@@ -5418,18 +5488,21 @@ bool binlog_create_table(THD *thd, TABLE *table, bool replace)
 /**
    Log DROP TABLE to binary log
 
-   @param thd   Thread handler
-   @param table Log create statement for this table
+   @param thd     Thread handler
+   @param table   Log drop statement for this table
+   @param comment Optional comment to add to the logged statement
+   @param force   Log the drop even if the table creation was not logged
 
    This function is called from ALTER TABLE for a shared table converted
-   to a not shared table.
+   to a not shared table and from binlog_drop_replaced_tmp_table().
 */
 
-bool binlog_drop_table(THD *thd, TABLE *table)
+bool binlog_drop_table(THD *thd, TABLE *table, const LEX_CSTRING &comment,
+                       bool force)
 {
   StringBuffer<2048> query(system_charset_info);
   /* Don't log temporary tables if creation was not logged */
-  if (!table->s->table_creation_was_logged)
+  if (!table->s->table_creation_was_logged && !force)
     return 0;
   if (!thd->binlog_table_should_be_logged(&table->s->db))
     return 0;
@@ -5441,6 +5514,8 @@ bool binlog_drop_table(THD *thd, TABLE *table)
   append_identifier(thd, &query, &table->s->db);
   query.append('.');
   append_identifier(thd, &query, &table->s->table_name);
+  if (comment.str)
+    query.append(comment);
 
   return thd->binlog_query(THD::STMT_QUERY_TYPE,
                            query.ptr(), query.length(),
@@ -5448,6 +5523,25 @@ bool binlog_drop_table(THD *thd, TABLE *table)
                            /* direct */ FALSE,
                            /* suppress_use */ TRUE,
                            0) > 0;
+}
+
+
+/**
+   Log the drop of a logged temporary table that was replaced by
+   CREATE OR REPLACE TEMPORARY TABLE with a table that is not logged
+
+   @param thd     Thread handler
+   @param table   The new table. It has the name of the dropped table.
+
+   The creation of the old table was logged, so the replica has it.
+   The new table is not logged, so the drop of the old table is logged
+   to remove the old table on the replica.
+*/
+
+bool binlog_drop_replaced_tmp_table(THD *thd, TABLE *table)
+{
+  DBUG_ASSERT(table);
+  return binlog_drop_table(thd, table, generated_for_hidden_create, true);
 }
 
 
@@ -5492,7 +5586,7 @@ bool select_create::send_eof()
     ddl_log_complete(&ddl_log_state_rm);
   }
 
-  if (prepare_eof(1))
+  if (prepare_eof(1, create_info->org_tmp_table_dropped))
   {
     abort_result_set();
     DBUG_RETURN(true);

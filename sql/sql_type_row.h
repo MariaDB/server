@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2025, Rakuten Securities
-   Copyright (c) 2025, MariaDB plc
+   Copyright (c) 2025, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or
    modify it under the terms of the GNU General Public License
@@ -103,12 +103,8 @@ public:
   Item_field *get_item(THD *thd,
                        const Item_field *item,
                        const LEX_CSTRING& name) const override;
-  Item_field *get_or_create_item(THD *thd,
-                                 Item_field *item,
-                                 const LEX_CSTRING& name) const override
-  {
-    return get_item(thd, const_cast<const Item_field *>(item), name);
-  }
+  bool set_item(THD *thd, Item_field *item, const LEX_CSTRING &name,
+                Item **value) const override;
 };
 
 

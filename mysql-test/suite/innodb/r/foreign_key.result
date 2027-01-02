@@ -1276,3 +1276,18 @@ ADD UNIQUE INDEX(f3);
 ERROR HY000: Cannot delete rows from table which is parent in a foreign key constraint '1' of table 't1'
 drop table t1, t2;
 # End of 10.11 tests
+#
+# MDEV-41972 INPLACE DROP COLUMN error reports internal foreign-key
+# identifier instead of constraint name
+#
+CREATE TABLE parent (id INT PRIMARY KEY, ref INT UNIQUE) ENGINE=InnoDB;
+CREATE TABLE child (id INT PRIMARY KEY, ref INT,
+CONSTRAINT fk_ref FOREIGN KEY (ref) REFERENCES parent(ref)) ENGINE=InnoDB;
+SET STATEMENT foreign_key_checks=0 FOR
+ALTER TABLE parent DROP COLUMN ref, ALGORITHM=COPY;
+ERROR HY000: Cannot drop column 'ref': needed in a foreign key constraint 'fk_ref' of table `test`.`child`
+SET STATEMENT foreign_key_checks=0 FOR
+ALTER TABLE parent DROP COLUMN ref, ALGORITHM=INPLACE;
+ERROR HY000: Cannot drop column 'ref': needed in a foreign key constraint 'fk_ref' of table `test`.`child`
+DROP TABLE child, parent;
+# End of 12.3 tests

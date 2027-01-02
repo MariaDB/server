@@ -859,9 +859,31 @@ Lex_input_stream::reset(char *buffer, size_t length)
   stmt_prepare_mode= FALSE;
   hint_comment= FALSE;
   multi_statements= TRUE;
+  ignore_kill= false;
+  stopped_on_kill= false;
   in_comment=NO_COMMENT;
   m_underscore_cs= NULL;
   m_cpp_ptr= m_cpp_buf;
+}
+
+
+/**
+  Fail the parse if the lexer stopped on kill, as the parsed text may be cut
+  short. Raise the kill error again if an internal error handler swallowed
+  it, so it can be called again after the handler is popped.
+
+  @retval true   The lexer stopped on kill, the parse must fail
+  @retval false  Otherwise
+*/
+
+bool Lex_input_stream::fail_if_stopped_on_kill() const
+{
+  if (!stopped_on_kill)
+    return false;
+  if (!m_thd->is_error())
+    m_thd->send_kill_message();
+  DBUG_ASSERT(m_thd->is_error() || m_thd->get_internal_handler());
+  return true;
 }
 
 
@@ -2060,9 +2082,30 @@ int Lex_input_stream::lex_one_token(YYSTYPE *yylval, THD *thd)
   const uchar *const state_map= cs->state_map;
   const uchar *const ident_map= cs->ident_map;
 
-  if (thd->killed)
+  /* Kill before or after the '+' token, to cut the text short */
+  DBUG_EXECUTE_IF("lex_kill_before_plus",
+                  {
+                    const char *p= m_ptr;
+                    while (p < m_end_of_query && my_isspace(cs, *p))
+                      p++;
+                    if (p < m_end_of_query && *p == '+')
+                      thd->set_killed(KILL_QUERY);
+                  });
+  DBUG_EXECUTE_IF("lex_kill_after_plus",
+                  if (m_tok_start && *m_tok_start == '+')
+                    thd->set_killed(KILL_QUERY););
+  DBUG_EXECUTE_IF("lex_kill_in_cte_reparse",
+                  if (lex->only_cte_resolution)
+                    thd->set_killed(KILL_QUERY););
+
+  /* End the input after END_OF_INPUT, as MY_LEX_END does */
+  if (stopped_on_kill)
+    return 0;
+
+  /* ABORT_QUERY and KILL_BAD_DATA have no kill error and read on. */
+  if (thd->killed && !ignore_kill && thd->send_kill_message())
   {
-    thd->send_kill_message();
+    stopped_on_kill= true;
     return END_OF_INPUT;
   }
 
@@ -2540,7 +2583,13 @@ int Lex_input_stream::lex_one_token(YYSTYPE *yylval, THD *thd)
 #ifdef WITH_WSREP
             if (WSREP(thd) && version == 99997 && wsrep_thd_is_local(thd))
             {
-              WSREP_DEBUG("consistency check: %s", thd->query());
+              /*
+                The query is still being parsed, so it is not known whether
+                it contains sensitive details that must be masked.
+                It will be logged in mysql_execute_command().
+              */
+              WSREP_DEBUG("consistency check declared, thread: %lld",
+                          (longlong) thd->thread_id);
               thd->wsrep_consistency_check= CONSISTENCY_CHECK_DECLARED;
               yySkipn(5);
               set_echo(TRUE);
@@ -8411,9 +8460,7 @@ sp_head *LEX::make_sp_head(THD *thd, const sp_name *name,
                                       package->m_name, name->m_name);
       else
         sp->init_sp_name(name);
-      if (!(sp->m_qname=
-              sp->to_identifier_chain2().
-                 make_qname_casedn_part1(sp->get_main_mem_root())).str)
+      if (sp->init_qname())
         return NULL;
     }
     sphead= sp;
@@ -8660,6 +8707,8 @@ bool LEX::sp_push_goto_label(THD *thd, const LEX_CSTRING *label_name)
       return true;
     }
     lab->ip= sphead->instructions();
+    // The label belongs to this block, not to the block of the forward GOTO
+    lab->ctx= spcont;
 
     sp_label *beginblocklabel= spcont->find_label(&empty_clex_str);
     sphead->backpatch_goto(thd, lab, beginblocklabel);
@@ -10930,8 +10979,7 @@ sp_package *LEX::create_package_start(THD *thd,
     return NULL;
   pkg->reset_thd_mem_root(thd);
   pkg->init(this);
-  if (!(pkg->m_qname= pkg->to_identifier_chain2().
-                        make_qname_casedn_part1(pkg->get_main_mem_root())).str)
+  if (pkg->init_qname())
     return NULL;
   pkg->set_c_chistics(chistics);
   sphead= pkg;
@@ -12446,11 +12494,31 @@ bool LEX::new_sp_instr_stmt(THD *thd,
                                              spcont, this, qbuff)))
     return true;
 
-  return sphead->add_instr(i);
+  if (sphead->add_instr(i))
+    return true;
+
+  /*
+    The positions of the SP variables were counted from the statement text,
+    which is after the prefix in the text of the instruction, e.g. "CALL ",
+    "SET " or "SET GLOBAL ". A re-parsed instruction counts from the prefix,
+    so it needs no shift.
+  */
+  if (prefix.length)
+    i->rewritable_params_add_query_prefix_offset(prefix.length);
+  return false;
 }
 
 
-bool LEX::sp_proc_stmt_statement_finalize_buf(THD *thd, const LEX_CSTRING &qbuf)
+/**
+  @param call_without_keyword  true if the statement is a procedure call
+                               without the CALL keyword, e.g. in Oracle style:
+                                 proc(1, 2);
+                               The statement text of an SP instruction is
+                               parsed again if the instruction is re-prepared,
+                               and a call needs the CALL keyword then.
+*/
+bool LEX::sp_proc_stmt_statement_finalize_buf(THD *thd, const LEX_CSTRING &qbuf,
+                                              bool call_without_keyword)
 {
   sphead->m_flags|= sp_get_flags_for_command(this);
   /* "USE db" doesn't work in a procedure */
@@ -12466,18 +12534,24 @@ bool LEX::sp_proc_stmt_statement_finalize_buf(THD *thd, const LEX_CSTRING &qbuf)
   */
   DBUG_ASSERT(sql_command != SQLCOM_SET_OPTION || var_list.is_empty());
   if (sql_command != SQLCOM_SET_OPTION)
-    return new_sp_instr_stmt(thd, empty_clex_str, qbuf);
+  {
+    static const LEX_CSTRING call_prefix= {STRING_WITH_LEN("CALL ")};
+    return new_sp_instr_stmt(thd, call_without_keyword ? call_prefix :
+                                                         empty_clex_str, qbuf);
+  }
   return false;
 }
 
 
-bool LEX::sp_proc_stmt_statement_finalize(THD *thd, bool no_lookahead)
+bool LEX::sp_proc_stmt_statement_finalize(THD *thd, bool no_lookahead,
+                                          bool call_without_keyword)
 {
   // Extract the query statement from the tokenizer
   Lex_input_stream *lip= &thd->m_parser_state->m_lip;
   Lex_cstring qbuf(sphead->m_tmp_query, no_lookahead ? lip->get_ptr() :
                                                        lip->get_tok_start());
-  return LEX::sp_proc_stmt_statement_finalize_buf(thd, qbuf);
+  return LEX::sp_proc_stmt_statement_finalize_buf(thd, qbuf,
+                                                  call_without_keyword);
 }
 
 

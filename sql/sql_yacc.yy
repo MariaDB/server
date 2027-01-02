@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2000, 2015, Oracle and/or its affiliates.
-   Copyright (c) 2010, 2023, MariaDB
+   Copyright (c) 2010, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -1932,6 +1932,7 @@ rule:
 %type <NONE> call sp_proc_stmts sp_proc_stmts1 sp_proc_stmt
 %type <NONE> sp_if_then_statements sp_case_then_statements
 %type <NONE> sp_proc_stmt_statement sp_proc_stmt_return
+%type <num> sp_statement
 %type <NONE> sp_proc_stmt_compound_ok
 %type <NONE> sp_proc_stmt_if
 %type <NONE> sp_labeled_control sp_unlabeled_control
@@ -2076,6 +2077,7 @@ rule:
 %else
 %type <NONE> set_assign
 %type <NONE> set_assign_lvalue_function
+%type <num> direct_call_statement
 %type <spvar_mode> sp_opt_inout
 %type <NONE> sp_tail_standalone
 %type <NONE> sp_labelable_stmt
@@ -2127,7 +2129,8 @@ rule: <-- starts at col 1
 query:
           END_OF_INPUT
           {
-            if (!thd->bootstrap &&
+            /* On kill the lexer reported the kill error */
+            if (!thd->bootstrap && !YYLIP->stopped_on_kill &&
               (!(thd->lex->lex_options & OPTION_LEX_FOUND_COMMENT)))
               my_yyabort_error((ER_EMPTY_QUERY, MYF(0)));
 
@@ -4252,7 +4255,8 @@ sp_proc_stmt_statement:
           }
           sp_statement
           {
-            if (Lex->sp_proc_stmt_statement_finalize(thd, yychar == YYEMPTY) ||
+            if (Lex->sp_proc_stmt_statement_finalize(thd, yychar == YYEMPTY,
+                                                     $2) ||
                 Lex->sphead->restore_lex(thd))
               MYSQL_YYABORT;
           }
@@ -12205,6 +12209,7 @@ cast_type:
           }
         | cast_type_numeric  { $$= $1; }
         | cast_type_temporal { $$= $1; }
+        | JSON_SYM { $$.set(&type_handler_long_blob_json); }
         | udt_name opt_binary
           {
             if (Lex->set_cast_type_udt(&$$, $1, $2))
@@ -15640,7 +15645,10 @@ flush_option:
             lex->reset_slave_info.all= false;
           }
         | MASTER_SYM
-          { Lex->type|= REFRESH_MASTER; }
+          {
+            Lex->type|= REFRESH_MASTER;
+            Lex->next_binlog_file_number= 0;
+          }
         | RESOURCES
           { Lex->type|= REFRESH_USER_RESOURCES; }
         | SSL_SYM
@@ -16730,9 +16738,7 @@ user_maybe_role:
               MYSQL_YYABORT;
             $$->user = $1;
 
-            if (unlikely(check_string_char_length(&$$->user, ER_USERNAME,
-                                                  username_char_length,
-                                                  system_charset_info, 0)))
+            if (check_user_name(&$$->user))
               MYSQL_YYABORT;
           }
         | user_name { $$= $1; }
@@ -16752,9 +16758,7 @@ user_name:
             $$->user = $1;
             $$->host=$3;
 
-            if (check_string_char_length(&$$->user, ER_USERNAME,
-                  username_char_length, system_charset_info, 0) ||
-                check_host_name(&$$->host))
+            if (check_user_name(&$$->user) || check_host_name(&$$->host))
               MYSQL_YYABORT;
             if ($$->host.str[0])
               $$->host= thd->make_ident_casedn($$->host);
@@ -17160,6 +17164,7 @@ keyword_func_sp_var_and_label:
         | MAX_ROWS
         | MASTER_SYM
         | MASTER_HEARTBEAT_PERIOD_SYM
+        | MASTER_DEMOTE_TO_SLAVE_SYM
         | MASTER_GTID_POS_SYM
         | MASTER_HOST_SYM
         | MASTER_PORT_SYM
@@ -18568,8 +18573,7 @@ role_name: ident_or_text
                $$->user= none;
              else if (lex_string_eq(&$1, &public_name))
                $$->user= public_name;
-             else if (check_string_char_length(&($$->user= $1), ER_USERNAME,
-                                               username_char_length, cs, 0))
+             else if (check_user_name(&($$->user= $1)))
                MYSQL_YYABORT;
              $$->host= empty_clex_str;
            }
@@ -19484,7 +19488,7 @@ statement:
         ;
 
 sp_statement:
-          statement
+          statement { $$= 0; }
         ;
 
 sp_if_then_statements:
@@ -19975,6 +19979,8 @@ direct_call_statement:
             if (Lex->direct_call(thd, $1, $2) ||
                 Lex->check_cte_dependencies_and_resolve_references())
               MYSQL_YYABORT;
+            // 1 for a procedure call without the CALL keyword, 0 for a method
+            $$= !$1->spvar();
           }
         ;
 
@@ -20001,7 +20007,7 @@ set_assign_lvalue_function:
         ;
 
 sp_statement:
-          statement
+          statement { $$= 0; }
         | direct_call_statement
         ;
 

@@ -1329,7 +1329,10 @@ void srv_master_callback(void*)
   MONITOR_INC(MONITOR_MASTER_THREAD_SLEEP);
   buf_pool.refresh_clock();
   if (!recv_sys.rpo)
+  {
     purge_sys.wake_if_not_active();
+    buf_pool.page_cleaner_wake_if_lwm();
+  }
   ulonglong counter_time= microsecond_interval_timer();
   if (!recv_sys.rpo)
   {

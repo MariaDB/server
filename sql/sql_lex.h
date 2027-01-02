@@ -3026,6 +3026,17 @@ public:
     TRUE if we should allow multi-statements.
   */
   bool multi_statements:1;
+  /**
+    Set by the caller: the lexer reads the whole text even if the thread
+    is killed.
+  */
+  bool ignore_kill:1;
+  /**
+    true if the lexer stopped on kill: the parsed text may be cut short.
+  */
+  bool stopped_on_kill:1;
+
+  bool fail_if_stopped_on_kill() const;
 
   /**
     TRUE if hint comments should be returned as a token.
@@ -4091,8 +4102,10 @@ public:
 
   bool new_sp_instr_stmt(THD *, const LEX_CSTRING &prefix,
                          const LEX_CSTRING &suffix);
-  bool sp_proc_stmt_statement_finalize_buf(THD *, const LEX_CSTRING &qbuf);
-  bool sp_proc_stmt_statement_finalize(THD *, bool no_lookahead);
+  bool sp_proc_stmt_statement_finalize_buf(THD *, const LEX_CSTRING &qbuf,
+                                           bool call_without_keyword);
+  bool sp_proc_stmt_statement_finalize(THD *, bool no_lookahead,
+                                       bool call_without_keyword);
 
   sp_variable *sp_param_init(LEX_CSTRING *name);
   bool sp_param_fill_definition(sp_variable *spvar,

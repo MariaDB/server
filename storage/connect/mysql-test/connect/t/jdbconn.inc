@@ -19,8 +19,8 @@ DROP TABLE t1;
 #SET GLOBAL connect_jvm_path='C:\\Program Files\\Java\\jdk1.8.0_77\\jre\\bin\\client';
 
 # The complete class path send when creating the Java Virtual Machine is, in that order:
-# 1 - The current directory.
-# 2 - The paths of the connect_class_path global variable.
+# 1 - The paths of the connect_class_path global variable.
+# 2 - The wrappers in the share directory.
 # 3 - The paths of the CLASSPATH environment variable.
 # In this test we use an executable jar file that contains all the eisting wrappers.
 #eval SET GLOBAL connect_class_path='$MTR_SUITE_DIR/std_data/JdbcMariaDB.jar';

@@ -808,9 +808,8 @@ public:
 
   void fix_on_recovery() noexcept
   {
-    ut_d(const auto f=) zip.fix.fetch_sub(READ_FIX - UNFIXED - 1);
-    ut_ad(f >= READ_FIX);
-    ut_ad(f < WRITE_FIX);
+    ut_d(const auto f=) zip.fix.fetch_sub(READ_FIX - UNFIXED);
+    ut_ad(f == READ_FIX + 1);
   }
 
   uint32_t fix(uint32_t count= 1) noexcept
@@ -1194,7 +1193,8 @@ public:
   /** The minimum allowed innodb_buffer_pool_size in garbage_collect() */
   size_t size_in_bytes_auto_min;
 #endif
-#if SIZEOF_SIZE_T < 8 || defined _AIX || defined HAVE_valgrind || defined __SANITIZE_THREAD__
+#if SIZEOF_SIZE_T < 8 || defined _AIX || defined HAVE_valgrind || \
+  defined __SANITIZE_THREAD__ || __has_feature(thread_sanitizer)
   /* In constrained environments, innodb_buffer_pool_size_max
    will default to the initial innodb_buffer_pool_size, that is,
    by default, it will not be possible to increase innodb_buffer_pool_size.
@@ -1709,6 +1709,11 @@ public:
   /** Wake up the page cleaner if needed.
   @param for_LRU  whether to wake up for LRU eviction */
   void page_cleaner_wakeup(bool for_LRU= false) noexcept;
+
+  /** Wake up the idle page cleaner if the redo log age exceeds
+  innodb_adaptive_flushing_lwm. Invoked once per second by
+  srv_master_callback(). */
+  void page_cleaner_wake_if_lwm() noexcept;
 
   /** Register whether an explicit wakeup of the page cleaner is needed */
   void page_cleaner_set_idle(bool deep_sleep) noexcept

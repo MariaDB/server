@@ -4720,6 +4720,7 @@ row_merge_build_indexes(
 	ut_ad(!recv_sys.rpo);
 	ut_ad((old_table == new_table) == !col_map);
 	ut_ad(!defaults || col_map);
+	ut_ad(n_indexes);
 
 	stage->begin_phase_read_pk(skip_pk_sort && new_table != old_table
 				   ? n_indexes - 1

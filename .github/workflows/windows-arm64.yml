@@ -26,10 +26,10 @@ jobs:
 
       - uses: actions/checkout@v6
 
-      - name: Install prerequisites
-        run: |
-          # Install bison to compile
-          choco install winflexbison3
+      - uses: ./.github/actions/system-info
+
+      - id: bison
+        uses: ./.github/actions/winflexbison
 
       - name: Build
         run: |
@@ -43,14 +43,18 @@ jobs:
           cmake .. -DWITH_SSL=bundled
           cmake --build . --config RelWithDebinfo --verbose -- -m
 
+      # A successful build proves bison works; save before the slow tests.
+      - uses: ./.github/actions/winflexbison-save
+        with:
+          key: ${{ steps.bison.outputs.key }}
+          fresh: ${{ steps.bison.outputs.fresh }}
+
       - name: Test MTR
         run: |
           $env:PATH = "C:\Strawberry\perl\bin;$env:PATH;C:\Program Files (x86)\Windows Kits\10\Debuggers\arm64"
           $parallel = 2
           # create case-sensitive directory to run tests in
-          $tmp = (Get-Item $env:TEMP).FullName
-          $tmp = $tmp -replace '\\','/'
-          $cidir = "$tmp/ci"
+          $cidir = "$env:RUNNER_TEMP/ci" -replace '\\','/'
           mkdir $cidir
           fsutil file setCaseSensitiveInfo $cidir enable
           perl bld\mysql-test\mysql-test-run.pl --force --parallel=$parallel --suite=main,innodb,parts --vardir=$cidir/var --skip-rpl --mysqld=--lower-case-table-names=0  --mysqld=--loose-innodb-flush-log-at-trx-commit=2 --mysqld=--debug-no-sync --skip-test=innodb-virtual-columns

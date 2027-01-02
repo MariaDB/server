@@ -1,0 +1,88 @@
+#
+# MDEV-42812: ALTER TABLE mysql.gtid_slave_pos hangs a Galera node with
+# wsrep_gtid_mode=1 after a failed two-phase ALTER TABLE from an async
+# primary.
+#
+--source include/have_innodb.inc
+--source include/galera_cluster.inc
+--source include/force_restart.inc
+
+--connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3
+--connect node_1b, 127.0.0.1, root, , test, $NODE_MYPORT_1
+
+--connection node_2
+--disable_query_log
+--eval CHANGE MASTER TO MASTER_HOST='127.0.0.1', MASTER_USER='root', MASTER_SSL_VERIFY_SERVER_CERT=0, MASTER_PORT=$NODE_MYPORT_3, MASTER_USE_GTID=slave_pos
+--enable_query_log
+START SLAVE;
+
+--connection node_3
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,1),(2,1);
+SET SESSION binlog_alter_two_phase=1;
+--error ER_DUP_ENTRY
+ALTER TABLE t1 ADD UNIQUE KEY (b);
+--let $pos= query_get_value(SELECT @@GLOBAL.gtid_binlog_pos AS p, p, 1)
+
+--connection node_2
+--let $wait_condition= SELECT @@GLOBAL.gtid_slave_pos = '$pos'
+--source include/wait_condition.inc
+
+--connection node_1
+--error 0,2002,2006,2013
+SELECT COUNT(*) FROM t1;
+if ($mysql_errno)
+{
+  --die The Galera node that applied the two-phase ALTER TABLE of the async primary is gone
+}
+SET SESSION lock_wait_timeout=1;
+# RSU keeps this probe purely local to node_1: under the default TOI method
+# it would replicate as a second DDL write set and could itself BF-abort
+# node_2's own async-replication SQL thread, which is not what this test
+# is checking.
+SET SESSION wsrep_OSU_method=RSU;
+--send ALTER TABLE mysql.gtid_slave_pos FORCE
+
+--connection node_1b
+SET SESSION wsrep_sync_wait=0;
+# Give the ALTER a short window to reach the server and, on a buggy
+# build, show up stuck behind the stale metadata lock. A non-appearance
+# here just means it ran before this could catch it; it is not asserted
+# on, the real pass/fail check is the wait below.
+--let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE info LIKE 'ALTER TABLE mysql.gtid_slave_pos%'
+--let $wait_timeout= 2
+--source include/wait_condition.inc
+
+--connection node_3
+INSERT INTO t1 VALUES (3,3);
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 3 FROM t1
+--source include/wait_condition.inc
+
+--connection node_1b
+--let $wait_condition= SELECT COUNT(*) = 0 FROM information_schema.processlist WHERE info LIKE 'ALTER TABLE mysql.gtid_slave_pos%'
+--let $wait_timeout= 20
+--source include/wait_condition.inc
+if (!$success)
+{
+  SELECT command, time, state, info FROM information_schema.processlist WHERE info LIKE 'ALTER TABLE mysql.gtid_slave_pos%';
+  SELECT COUNT(*) FROM t1;
+  SHOW STATUS LIKE 'wsrep_local_state_comment';
+  --die node_1 hangs: its ALTER TABLE mysql.gtid_slave_pos waits past lock_wait_timeout, and node_1 applies no more write sets
+}
+
+--connection node_1
+--reap
+
+--connection node_3
+DROP TABLE t1;
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 0 FROM information_schema.tables WHERE table_schema='test' AND table_name='t1'
+--source include/wait_condition.inc
+STOP SLAVE;
+RESET SLAVE ALL;
+
+--echo # End of 10.11 tests
+--source include/galera_end.inc

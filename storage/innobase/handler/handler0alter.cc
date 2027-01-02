@@ -4591,7 +4591,7 @@ bool check_foreign_drop_col(const dict_table_t *user_table,
                         strlen(foreign->foreign_table_name), NULL);
       *buf_end = '\0';
       my_error(ER_FK_COLUMN_CANNOT_DROP_CHILD,
-               MYF(0), col_name, foreign->id, display_name);
+               MYF(0), col_name, foreign->sql_id(), display_name);
       return true;
     }
   }
@@ -6758,9 +6758,17 @@ new_clustered_failed:
 			n_cols++;
 			DBUG_ASSERT(flags2 & DICT_TF2_FTS);
 			DBUG_ASSERT(add_fts_doc_id_idx);
-			flags2 |= DICT_TF2_FTS_ADD_DOC_ID
-				| DICT_TF2_FTS_HAS_DOC_ID
-				| DICT_TF2_FTS;
+			flags2 |= DICT_TF2_FTS_HAS_DOC_ID | DICT_TF2_FTS;
+			/* This flag makes row_merge_build_indexes() assign
+			new FTS_DOC_ID values; it clears the flag when done.
+			If the table is empty (mdl_exclusive_after_prepare),
+			inplace_alter_table() skips that phase. The flag
+			would stay set, and a FULLTEXT index added later
+			without a rebuild would not match the FTS_DOC_ID
+			of the rows. */
+			if (!ha_alter_info->mdl_exclusive_after_prepare) {
+				flags2 |= DICT_TF2_FTS_ADD_DOC_ID;
+			}
 		}
 
 		DBUG_ASSERT(!add_fts_doc_id_idx || (flags2 & DICT_TF2_FTS));
@@ -8821,14 +8829,6 @@ ok_exit:
 		DBUG_RETURN(false);
 	}
 
-	if ((ha_alter_info->handler_flags & ~(INNOBASE_INPLACE_IGNORE
-					      | INNOBASE_ALTER_NOCREATE
-					      | INNOBASE_ALTER_INSTANT))
-	    == ALTER_OPTIONS
-	    && !alter_options_need_rebuild(ha_alter_info, *option_struct)) {
-		goto ok_exit;
-	}
-
 	ha_innobase_inplace_ctx*	ctx
 		= static_cast<ha_innobase_inplace_ctx*>
 		(ha_alter_info->handler_ctx);
@@ -8836,6 +8836,16 @@ ok_exit:
 	DBUG_ASSERT(ctx);
 	DBUG_ASSERT(ctx->trx);
 	DBUG_ASSERT(ctx->prebuilt == m_prebuilt);
+
+	if ((ha_alter_info->handler_flags & ~(INNOBASE_INPLACE_IGNORE
+					      | INNOBASE_ALTER_NOCREATE
+					      | INNOBASE_ALTER_INSTANT))
+	    != ALTER_OPTIONS) {
+	} else if (!alter_options_need_rebuild(ha_alter_info, *option_struct)) {
+		goto ok_exit;
+	} else {
+		ut_ad(ctx->need_rebuild());
+	}
 
 	if (ctx->is_instant()) goto ok_exit;
 
@@ -10050,7 +10060,7 @@ innobase_update_foreign_try(
 
 		if (error != DB_SUCCESS) {
 			my_error(ER_FK_FAIL_ADD_SYSTEM, MYF(0),
-				 fk->id);
+				 fk->sql_id());
 			DBUG_RETURN(true);
 		}
 	}

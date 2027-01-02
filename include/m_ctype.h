@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2013, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2020, MariaDB Corporation.
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -2210,10 +2210,13 @@ public:
 
 class Well_formed_prefix_status: public String_copy_status
 {
+  size_t m_char_length; // Number of characters in the prefix
 public:
   Well_formed_prefix_status(CHARSET_INFO *cs,
                             const char *str, const char *end, size_t nchars)
-  { cs->well_formed_char_length(str, end, nchars, this); }
+   :m_char_length(cs->well_formed_char_length(str, end, nchars, this))
+  { }
+  size_t char_length() const { return m_char_length; }
 };
 
 

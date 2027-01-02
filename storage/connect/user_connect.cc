@@ -154,17 +154,9 @@ bool user_connect::CheckCleanup(bool force)
 
     PlugCleanup(g, true);
 
-    if (worksize != g->Sarea_Size) {
-			FreeSarea(g);
-			g->Saved_Size = g->Sarea_Size;
-
-      // Check whether the work area could be allocated
-      if (AllocSarea(g, worksize)) {
-				AllocSarea(g, g->Saved_Size);
-        SetWorkSize(g->Sarea_Size);       // Was too big
-      } // endif sarea
-
-    } // endif worksize
+    // Check whether the work area could be allocated
+    if (worksize != g->Sarea_Size && ResizeSarea(g, worksize))
+      SetWorkSize(g->Sarea_Size);         // Was too big
 
     PlugSubSet(g->Sarea, g->Sarea_Size);
     g->Xchk = NULL;

@@ -1,0 +1,132 @@
+connection node_2;
+connection node_1;
+connection node_1;
+connection node_1;
+connection node_2;
+connection node_3;
+connection node_1;
+connection node_2;
+connection node_3;
+connection node_1;
+expect_1
+1
+SELECT VARIABLE_VALUE AS expect_3 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+expect_3
+3
+SELECT VARIABLE_VALUE AS expect_Primary FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_status';
+expect_Primary
+Primary
+CALL mtr.add_suppression("Slave SQL: Error 'Unknown table");
+connection node_2;
+expect_1
+1
+SELECT VARIABLE_VALUE AS expect_3 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+expect_3
+3
+SELECT VARIABLE_VALUE AS expect_Primary FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_status';
+expect_Primary
+Primary
+CALL mtr.add_suppression("Slave SQL: Error 'Unknown table");
+connection node_3;
+expect_1
+1
+SELECT VARIABLE_VALUE AS expect_3 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+expect_3
+3
+SELECT VARIABLE_VALUE AS expect_Primary FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_status';
+expect_Primary
+Primary
+CALL mtr.add_suppression("Slave SQL: Error 'Unknown table");
+#
+# MDEV-41925 Part 2: node_3 gives a different result and leaves the
+# cluster.
+#
+connection node_1;
+connection node_2;
+connection node_3;
+#
+# Round 1: CREATE SCHEMA fails on node_1 and node_2 (the schema exists
+# there) and succeeds on node_3 (the schema was dropped there only).
+#
+connection node_3;
+SET SESSION wsrep_on=OFF;
+DROP SCHEMA test;
+SET SESSION wsrep_on=ON;
+connection node_1;
+CREATE SCHEMA test;
+ERROR HY000: Can't create database 'test'; database exists
+connection node_2;
+SET SESSION wsrep_sync_wait=0;
+SET SESSION wsrep_sync_wait=DEFAULT;
+connection node_1;
+SET SESSION wsrep_sync_wait=0;
+SET SESSION wsrep_sync_wait=DEFAULT;
+connection node_3;
+SET SESSION wsrep_sync_wait=0;
+disconnect node_3;
+connect node_3, 127.0.0.1, root, , mysql, $NODE_MYPORT_3;
+SET SESSION wsrep_sync_wait=0;
+Killing server ...
+# restart
+connection node_1;
+#
+# Round 2: DROP TABLE succeeds on node_1 and node_2 (the table exists
+# there) and fails on node_3 (the table was dropped there only).
+#
+connection node_1;
+CREATE TABLE test.t1 (f1 INTEGER) ENGINE=InnoDB;
+connection node_3;
+SET SESSION wsrep_on=OFF;
+DROP TABLE test.t1;
+SET SESSION wsrep_on=ON;
+connection node_1;
+DROP TABLE test.t1;
+connection node_2;
+SET SESSION wsrep_sync_wait=0;
+SET SESSION wsrep_sync_wait=DEFAULT;
+connection node_1;
+SET SESSION wsrep_sync_wait=0;
+SET SESSION wsrep_sync_wait=DEFAULT;
+connection node_3;
+SET SESSION wsrep_sync_wait=0;
+disconnect node_3;
+connect node_3, 127.0.0.1, root, , mysql, $NODE_MYPORT_3;
+SET SESSION wsrep_sync_wait=0;
+Killing server ...
+# restart
+connection node_1;
+#
+# Round 3: ALTER TABLE succeeds on node_1 and node_2 (the column does
+# not exist there) and fails on node_3 (the column was added there
+# only).
+#
+connection node_1;
+CREATE TABLE test.t2 (f1 INTEGER) ENGINE=InnoDB;
+connection node_3;
+SET SESSION wsrep_on=OFF;
+ALTER TABLE test.t2 ADD COLUMN f2 INTEGER;
+SET SESSION wsrep_on=ON;
+connection node_1;
+ALTER TABLE test.t2 ADD COLUMN f2 INTEGER;
+connection node_2;
+SET SESSION wsrep_sync_wait=0;
+SET SESSION wsrep_sync_wait=DEFAULT;
+connection node_1;
+SET SESSION wsrep_sync_wait=0;
+SET SESSION wsrep_sync_wait=DEFAULT;
+connection node_3;
+SET SESSION wsrep_sync_wait=0;
+disconnect node_3;
+connect node_3, 127.0.0.1, root, , mysql, $NODE_MYPORT_3;
+SET SESSION wsrep_sync_wait=0;
+Killing server ...
+# restart
+connection node_1;
+connection node_1;
+DROP TABLE test.t2;
+connection node_3;
+CALL mtr.add_suppression("WSREP: Vote 0 \\(success\\) on (.*) is inconsistent with group\\. Leaving cluster\\.");
+CALL mtr.add_suppression("WSREP: Inconsistency detected: Inconsistent by consensus on ");
+disconnect node_3;
+disconnect node_2;
+disconnect node_1;

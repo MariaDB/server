@@ -307,7 +307,7 @@ String *Item_func_as_geojson::val_str_ascii(String *str)
 
   if (options & 1)
   {
-    if (geom->bbox_as_json(str) || str->append(", ", 2))
+    if (geom->bbox_as_json(str))
       goto error;
   }
 
@@ -1018,7 +1018,7 @@ String *Item_func_spatial_collection::val_str(String *str)
 	n_points= uint4korr(data);
 	data+= 4;
 
-        if (n_points < 2 || len < 4 + n_points * POINT_DATA_SIZE)
+        if (n_points < 2 || len < 4 + (ulonglong) n_points * POINT_DATA_SIZE)
           goto err;
         
 	float8get(x1, data);
@@ -1111,6 +1111,8 @@ Item_func_spatial_rel::get_mm_leaf(RANGE_OPT_PARAM *param,
     tree->max_flag= NO_MAX_RANGE;
     break;
   case SP_DISJOINT_FUNC:
+    if (!mbr_range_is_exact())
+      DBUG_RETURN(0);
     tree->min_flag= GEOM_FLAG | HA_READ_MBR_DISJOINT;// NEAR_MIN;//512;
     tree->max_flag= NO_MAX_RANGE;
     break;
@@ -2584,6 +2586,7 @@ double Item_func_distance::val_real()
       goto mem_error;
     ex= x2 - x1;
     ey= y2 - y1;
+    null_value= 0;
     DBUG_RETURN(sqrt(ex * ex + ey * ey));
   }
 
@@ -2603,6 +2606,7 @@ double Item_func_distance::val_real()
     null_value= 1;
     goto exit;
   }
+  null_value= 0;
 
 
   collector.prepare_operation();
@@ -2616,6 +2620,8 @@ double Item_func_distance::val_real()
     evpos= scan_it.get_event_position();
     ev= scan_it.get_events();
 
+    if (!ev)
+      continue;
     if (ev->simple_event())
     {
       cur_point= ev->pi;
@@ -2703,8 +2709,19 @@ exit:
   scan_it.reset();
   DBUG_RETURN(distance);
 mem_error:
+  collector.reset();
+  func.reset();
+  scan_it.reset();
   null_value= 1;
   DBUG_RETURN(0);
+}
+
+
+static bool is_empty_multipoint(Geometry *g)
+{
+  uint32 n_points;
+  return g->get_class_info()->m_type_id == Geometry::wkb_multipoint &&
+         !g->num_geometries(&n_points) && n_points == 0;
 }
 
 
@@ -2754,6 +2771,12 @@ double Item_func_sphere_distance::val_real()
   {
     // Generate error message in case of unexpected geometry.
     my_error(ER_GIS_UNSUPPORTED_ARGUMENT, MYF(0), func_name());
+    return 0;
+  }
+  /* The distance to an empty MultiPoint is undefined, as in ST_Distance() */
+  if (is_empty_multipoint(g1) || is_empty_multipoint(g2))
+  {
+    null_value= true;
     return 0;
   }
   distance= spherical_distance_points(g1, g2, sphere_radius);
@@ -2853,7 +2876,6 @@ String *Item_func_geohash::val_str_ascii(String *str)
 {
   DBUG_ASSERT(fixed());
   double latitude, longitude;
-  int geohash_length;
   Item* length_field;
   null_value= 1;
 
@@ -2922,13 +2944,13 @@ String *Item_func_geohash::val_str_ascii(String *str)
     return 0;
   }
 
-  geohash_length= static_cast<uint>(length_field->val_int());
-  if (length_field->null_value)
-  {
-    null_value= 1;
+  const Longlong_hybrid_null max_length=
+    length_field->to_longlong_hybrid_null();
+  if (max_length.is_null())
     return 0;
-  }
 
+  // Negative values become 0, too large ones MAX_GEOHASH_LENGTH + 1
+  const uint geohash_length= max_length.to_uint(MAX_GEOHASH_LENGTH + 1);
   if (geohash_length <= MIN_GEOHASH_LENGTH ||
       geohash_length > MAX_GEOHASH_LENGTH)
   {
@@ -3987,7 +4009,6 @@ Create_func_geometry_from_text::create_native(THD *thd,
   {
     Item *param_1= item_list->pop();
     func= new (thd->mem_root) Item_func_geometry_from_text(thd, param_1);
-    thd->lex->uncacheable(UNCACHEABLE_RAND);
     break;
   }
   case 2:
@@ -4037,7 +4058,6 @@ Create_func_geometry_from_wkb::create_native(THD *thd, const LEX_CSTRING *name,
   {
     Item *param_1= item_list->pop();
     func= new (thd->mem_root) Item_func_geometry_from_wkb(thd, param_1);
-    thd->lex->uncacheable(UNCACHEABLE_RAND);
     break;
   }
   case 2:
@@ -4088,7 +4108,6 @@ Create_func_geometry_from_json::create_native(THD *thd,
   {
     Item *json= item_list->pop();
     func= new (thd->mem_root) Item_func_geometry_from_json(thd, json);
-    thd->lex->uncacheable(UNCACHEABLE_RAND);
     break;
   }
   case 2:
@@ -4147,7 +4166,6 @@ Create_func_as_geojson::create_native(THD *thd, const LEX_CSTRING *name,
   {
     Item *geom= item_list->pop();
     func= new (thd->mem_root) Item_func_as_geojson(thd, geom);
-    thd->lex->uncacheable(UNCACHEABLE_RAND);
     break;
   }
   case 2:

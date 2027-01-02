@@ -328,7 +328,7 @@ INSERT INTO t VALUES (0);
 CREATE TABLE t1 (c VARCHAR) ENGINE=InnoDB;
 ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near ') ENGINE=InnoDB' at line 1
 ALTER SEQUENCE IF EXISTS t MINVALUE=1;
-ERROR 42000: This version of MariaDB doesn't yet support 'CACHE without INCREMENT BY 0 in Galera cluster'
+ERROR 42S02: 'test.t' is not a SEQUENCE
 DROP TABLE t;
 
 MDEV-32631:
@@ -341,3 +341,55 @@ SET SESSION WSREP_OSU_METHOD=TOI;
 DROP TABLE t1;
 
 End of 10.5 tests
+
+MDEV-42764: ALTER SEQUENCE checks the values the sequence will have
+
+connection node_1;
+CREATE SEQUENCE s1 INCREMENT BY 0;
+ALTER SEQUENCE s1 RESTART;
+ALTER SEQUENCE s1 RESTART WITH 5;
+ALTER SEQUENCE s1 MAXVALUE=100;
+ALTER SEQUENCE s1 CYCLE;
+ALTER SEQUENCE s1 CACHE=10;
+ALTER SEQUENCE s1 INCREMENT BY 1;
+ERROR 42000: This version of MariaDB doesn't yet support 'CACHE without INCREMENT BY 0 in Galera cluster'
+SET SESSION wsrep_OSU_method=RSU;
+ALTER SEQUENCE s1 RESTART;
+SET SESSION wsrep_OSU_method=TOI;
+SELECT increment, cache_size, maximum_value, cycle_option FROM s1;
+increment	cache_size	maximum_value	cycle_option
+0	10	100	1
+CREATE SEQUENCE s2 INCREMENT BY 1 NOCACHE;
+ALTER SEQUENCE s2 RESTART;
+ALTER SEQUENCE s2 INCREMENT BY 2;
+ALTER SEQUENCE s2 CACHE=10;
+ERROR 42000: This version of MariaDB doesn't yet support 'CACHE without INCREMENT BY 0 in Galera cluster'
+SELECT increment, cache_size FROM s2;
+increment	cache_size
+2	0
+CREATE VIEW v1 AS SELECT 1 AS a;
+CREATE TABLE t1 (a INT) ENGINE=InnoDB;
+ALTER SEQUENCE v1 CACHE=10;
+ERROR 42S02: 'test.v1' is not a SEQUENCE
+ALTER SEQUENCE v1 RESTART;
+ERROR 42S02: 'test.v1' is not a SEQUENCE
+ALTER SEQUENCE t1 CACHE=10;
+ERROR 42S02: 'test.t1' is not a SEQUENCE
+ALTER SEQUENCE s3 CACHE=10;
+ERROR 42S02: Unknown SEQUENCE: 's3'
+ALTER SEQUENCE IF EXISTS s3 CACHE=10;
+Warnings:
+Note	4091	Unknown SEQUENCE: 'test.s3'
+connection node_2;
+SELECT increment, cache_size, maximum_value, cycle_option FROM s1;
+increment	cache_size	maximum_value	cycle_option
+0	10	100	1
+SELECT increment, cache_size FROM s2;
+increment	cache_size
+2	0
+connection node_1;
+DROP SEQUENCE s1, s2;
+DROP VIEW v1;
+DROP TABLE t1;
+
+End of 10.11 tests

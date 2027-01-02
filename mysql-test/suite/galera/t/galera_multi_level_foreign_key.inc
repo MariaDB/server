@@ -46,6 +46,11 @@ COMMIT;
 SET GLOBAL DEBUG_DBUG = '-d,sync.wsrep_apply_toi';
 SET DEBUG_SYNC = "now SIGNAL signal.wsrep_apply_toi";
 
+#
+# Wait until the applier has left the sync point before RESET.
+#
+--source include/galera_debug_sync_wait_resumed.inc
+
 
 #
 # Cleanup

@@ -1,0 +1,24 @@
+#
+# Reusing a cached sequence must not leak a table handle
+#
+create sequence s_psi;
+select nextval(s_psi);
+nextval(s_psi)
+1
+select nextval(s_psi);
+nextval(s_psi)
+2
+select nextval(s_psi);
+nextval(s_psi)
+3
+# One idle handle, not owned by any thread
+select object_type, object_schema, object_name, owner_thread_id, owner_event_id
+from performance_schema.table_handles where object_name = 's_psi';
+object_type	object_schema	object_name	owner_thread_id	owner_event_id
+TABLE	test	s_psi	0	0
+drop sequence s_psi;
+select count(*) from performance_schema.table_handles
+where object_name = 's_psi';
+count(*)
+0
+# End of 10.11 tests

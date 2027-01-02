@@ -1,7 +1,7 @@
 /*****************************************************************************
 
 Copyright (c) 2011, 2021, Oracle and/or its affiliates.
-Copyright (c) 2016, 2023, MariaDB Corporation.
+Copyright (c) 2016, 2027, MariaDB plc.
 
 This program is free software; you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
@@ -2742,8 +2742,10 @@ fts_fetch_doc_from_rec(
 					static_cast<mem_heap_t*>(
 						doc->self_heap->arg));
 		} else {
-			doc->text.f_str = (byte*) rec_get_nth_field(
-				clust_rec, offsets, clust_pos,
+			/* The column may have been added instantly and
+			be missing from the record. */
+			doc->text.f_str = (byte*) rec_get_nth_cfield(
+				clust_rec, clust_index, offsets, clust_pos,
 				&doc->text.f_len);
 		}
 
@@ -4210,7 +4212,7 @@ fts_get_doc_id_from_rec(
 		&index->table->cols[index->table->fts->doc_col], index);
 	ulint len;
 	doc_id_t doc_id = mach_read_from_8(
-		rec_get_nth_field(rec, offsets, f, &len));
+		rec_get_nth_cfield(rec, index, offsets, f, &len));
 	ut_ad(len == 8);
 	return doc_id;
 }
@@ -4714,7 +4716,9 @@ static void fts_init_recover_all_docs(FTSQueryExecutor *executor,
         ulint field_len;
         const byte* field_data= rec_get_nth_field(rec, offsets, col_pos,
                                                   &field_len);
-        if (field_len == UNIV_SQL_NULL)
+        /* Skip an empty field as a NULL, as
+        fts_fetch_doc_from_rec() does */
+        if (field_len == UNIV_SQL_NULL || field_len == 0)
           continue;
         if (!get_doc->index_cache->charset)
         {
@@ -4742,10 +4746,11 @@ static void fts_init_recover_all_docs(FTSQueryExecutor *executor,
           fts_tokenize_document_next(&doc, doc_len, NULL, parser);
 
 	processed_field++;
+        /* Use the length of the text, not that of the BLOB pointer */
         doc_len+=
           (i < (unsigned) get_doc->index_cache->index->n_user_defined_cols - 1)
-          ? field_len + 1
-          : field_len;
+          ? doc.text.f_len + 1
+          : doc.text.f_len;
       }
 
       fts_cache_add_doc(cache, get_doc->index_cache, doc_id, doc.tokens);

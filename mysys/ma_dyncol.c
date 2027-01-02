@@ -1,4 +1,4 @@
-/* Copyright (c) 2011, 2017, MariaDB Corporation.
+/* Copyright (c) 2011, 2026, MariaDB plc.
    Copyright (c) 2011, 2012, Oleksandr Byelkin
 
    Redistribution and use in source and binary forms, with or without
@@ -2030,7 +2030,8 @@ static my_bool read_name(DYN_HEADER *hdr, uchar *entry, LEX_STRING *name)
   size_t nmoffset= uint2korr(entry);
   uchar *next_entry= entry + hdr->entry_size;
 
-  if (nmoffset > hdr->nmpool_size)
+  /* names fill the whole name pool, the first one starts at its beginning */
+  if (nmoffset > hdr->nmpool_size || (entry == hdr->header && nmoffset != 0))
     return 1;
 
   name->str= (char *)hdr->nmpool + nmoffset;
@@ -2562,7 +2563,11 @@ mariadb_dyncol_list_named(DYNAMIC_COLUMN *str, uint *count, LEX_STRING **names)
     {
       LEX_STRING tmp;
       if (read_name(&header, read, &tmp))
+      {
+        my_free(*names);
+        *names= NULL;
         return ER_DYNCOL_FORMAT;
+      }
       (*names)[i].length= tmp.length;
       (*names)[i].str= pool;
       pool+= tmp.length + 1;
@@ -3910,7 +3915,7 @@ enum enum_dyncol_func_result
 mariadb_dyncol_val_str(DYNAMIC_STRING *str, DYNAMIC_COLUMN_VALUE *val,
                        CHARSET_INFO *cs, char quote)
 {
-  char buff[40];
+  char buff[DECIMAL_MAX_STR_LENGTH + 1];
   size_t len;
   switch (val->type) {
     case DYN_COL_INT:

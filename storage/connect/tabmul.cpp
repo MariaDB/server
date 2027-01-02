@@ -7,6 +7,7 @@
 /* ----------                                                          */
 /*  (C) Copyright to PlugDB Software Development          2003 - 2017  */
 /*  Author: Olivier BERTRAND                                           */
+/*  Copyright (c) 2013, 2026, MariaDB plc.                             */
 /*                                                                     */
 /* WHAT THIS PROGRAM DOES:                                             */
 /* -----------------------                                             */
@@ -37,6 +38,7 @@
 /*  Include relevant section of system dependant header files.         */
 /***********************************************************************/
 #include "my_global.h"
+#include "m_string.h"
 #if defined(_WIN32)
 #include <stdlib.h>
 #include <stdio.h>
@@ -72,6 +74,23 @@
 #include "filamtxt.h"
 #include "tabdos.h"      // TDBDOS and DOSCOL class dcls
 #include "tabmul.h"      // TDBMUL and MULCOL classes dcls
+
+#if !defined(_WIN32)
+/***********************************************************************/
+/*  Make the path of a directory entry and stat it. path has room for  */
+/*  _MAX_PATH bytes and for one more '/' on success.                   */
+/***********************************************************************/
+static int FileStat(char *path, const char *dir, const char *name,
+                    struct stat *info)
+  {
+  if (snprintf(path, _MAX_PATH, "%s%s", dir, name) >= _MAX_PATH - 1) {
+    errno = ENAMETOOLONG;
+    return -1;
+    } // endif too long
+
+  return lstat(path, info);
+  } // end of FileStat
+#endif  // !_WIN32
 
 /* ------------------------- Class TDBMUL ---------------------------- */
 
@@ -119,21 +138,42 @@ PTDB TDBMUL::Duplicate(PGLOBAL g)
   } // end of Duplicate
 
 /***********************************************************************/
+/*  Element of the list used to collect file names.                    */
+/***********************************************************************/
+typedef struct _fname {
+  struct _fname *Next;
+  char  *Name;                    // Stored right after this structure
+  } FNAME, *PFNAME;
+
+/***********************************************************************/
+/*  Add a file name to the end of the list, return true on error.      */
+/***********************************************************************/
+static bool AddFileName(PGLOBAL g, PFNAME **last, PCSZ name)
+  {
+  PFNAME fnp = (PFNAME)PlgDBSubAlloc(g, NULL, sizeof(FNAME) + strlen(name) + 1);
+
+  if (!fnp)
+    return true;
+
+  fnp->Next = NULL;
+  fnp->Name = strcpy((char*)(fnp + 1), name);
+  **last = fnp;
+  *last = &fnp->Next;
+  return false;
+  } // end of AddFileName
+
+/***********************************************************************/
 /*  Initializes the table filename list.                               */
 /*  Note: tables created by concatenating the file components without  */
 /*  specifying the LRECL value (that should be restricted to _MAX_PATH)*/
 /*  have a LRECL that is the sum of the lengths of all components.     */
 /*  This is why we use a big filename array to take care of that.      */
 /***********************************************************************/
-
-PRAGMA_DISABLE_CHECK_STACK_FRAME
-
 bool TDBMUL::InitFileNames(PGLOBAL g)
 {
-#define PFNZ  4096
 #define FNSZ  (_MAX_DRIVE+_MAX_DIR+_MAX_FNAME+_MAX_EXT)
 	PTDBDIR dirp;
-	PSZ     pfn[PFNZ];
+  PFNAME  first = NULL, *last = &first;
   PSZ     filename;
   int     rc, n = 0;
 
@@ -175,7 +215,13 @@ bool TDBMUL::InitFileNames(PGLOBAL g)
 				strcpy(filename, dirp->Direc);
 #endif  // !_WIN32
 				strcat(strcat(filename, dirp->Fname), dirp->Ftype);
-				pfn[n++] = PlugDup(g, filename);
+
+				if (AddFileName(g, &last, filename)) {
+					dirp->CloseDB(g);
+					return true;
+				} // endif AddFileName
+
+				n++;
 			} else
 				break;
 
@@ -194,11 +240,16 @@ bool TDBMUL::InitFileNames(PGLOBAL g)
     if (!(stream= global_fopen(g, MSGID_OPEN_MODE_STRERROR, filename, "r")))
       return true;
 
-    while (n < PFNZ) {
+    while (true) {
       if (!fgets(filename, FNSZ, stream)) {
         fclose(stream);
         break;
         } // endif fgets
+
+      if (!*filename) {     // Not a text file
+        fclose(stream);
+        break;
+        } // endif filename
 
       p = filename + strlen(filename) - 1;
 
@@ -218,16 +269,21 @@ bool TDBMUL::InitFileNames(PGLOBAL g)
       *(++p) = '\0';
 
       // Suballocate the file name
-      pfn[n++] = PlugDup(g, filename);
-    } // endfor n
+      if (AddFileName(g, &last, filename)) {
+        fclose(stream);
+        return true;
+        } // endif AddFileName
+
+      n++;
+    } // endwhile
 
   } // endif Mul
 
   if (n) {
-    Filenames = (char**)PlugSubAlloc(g, NULL, n * sizeof(char*));
+    Filenames = (char**)PlugSubAlloc(g, NULL, MulSize(n, sizeof(char*)));
 
-    for (int i = 0; i < n; i++)
-      Filenames[i] = pfn[i];
+    for (int i = 0; i < n; i++, first = first->Next)
+      Filenames[i] = first->Name;
 
   } else {
     Filenames = (char**)PlugSubAlloc(g, NULL, sizeof(char*));
@@ -237,7 +293,6 @@ bool TDBMUL::InitFileNames(PGLOBAL g)
   NumFiles = n;
   return false;
   } // end of InitFileNames
-PRAGMA_REENABLE_CHECK_STACK_FRAME
 
 /***********************************************************************/
 /*  The table column list is the sub-table column list.                */
@@ -301,7 +356,7 @@ int TDBMUL::Cardinality(PGLOBAL g)
       return -1;
       } // endif n
 
-    card += n;
+    card = (int)MY_MIN((longlong)card + n, INT_MAX32);
     } // endfor i
 
   return card;
@@ -337,7 +392,7 @@ int TDBMUL::GetMaxSize(PGLOBAL g)
         return mxsz;
         } // endif mxsz
 
-      MaxSize += mxsz;
+      MaxSize = (int)MY_MIN((longlong)MaxSize + mxsz, INT_MAX32);
       } // endfor i
 
     } // endif MaxSize
@@ -464,7 +519,9 @@ int TDBMUL::ReadDB(PGLOBAL g)
         } // endif iFile
 
     } else if (rc == RC_FX)
-      strcat(strcat(strcat(g->Message, " ("), Tdbp->GetFile(g)), ")");
+      snprintf(g->Message + strlen(g->Message),
+               sizeof(g->Message) - strlen(g->Message), " (%s)",
+               Tdbp->GetFile(g));
 
   } // endif To_Kindex
 
@@ -756,9 +813,7 @@ int TDBDIR::GetMaxSize(PGLOBAL g)
       } // endif dir
 
     while ((Entry = readdir(Dir))) {
-      strcat(strcpy(Fpath, Direc), Entry->d_name);
-
-      if (lstat(Fpath, &Fileinfo) < 0) {
+      if (FileStat(Fpath, Direc, Entry->d_name, &Fileinfo) < 0) {
         snprintf(g->Message, sizeof(g->Message), "%s: %s", Fpath, strerror(errno));
         return -1;
       } else if (S_ISREG(Fileinfo.st_mode))
@@ -854,9 +909,7 @@ int TDBDIR::ReadDB(PGLOBAL g)
   while (rc == RC_NF)
     if ((Entry = readdir(Dir))) {
       // We need the Fileinfo structure to get info about the file
-      strcat(strcpy(Fpath, Direc), Entry->d_name);
-
-      if (lstat(Fpath, &Fileinfo) < 0) {
+      if (FileStat(Fpath, Direc, Entry->d_name, &Fileinfo) < 0) {
         snprintf(g->Message, sizeof(g->Message), "%s: %s", Fpath, strerror(errno));
         rc = RC_FX;
       } else if (S_ISREG(Fileinfo.st_mode))
@@ -1160,15 +1213,14 @@ int TDBSDR::FindInDir(PGLOBAL g)
     } // endif dir
 
   while ((Entry = readdir(dir))) {
-    strcat(strcpy(Fpath, Direc), Entry->d_name);
-
-    if (lstat(Fpath, &Fileinfo) < 0) {
+    if (FileStat(Fpath, Direc, Entry->d_name, &Fileinfo) < 0) {
       snprintf(g->Message, sizeof(g->Message), "%s: %s", Fpath, strerror(errno));
       closedir(dir);
       return -1;
     } else if (S_ISDIR(Fileinfo.st_mode) && *Entry->d_name != '.') {
       // Look in the name sub-directory
-      strcat(strcat(Direc, Entry->d_name), "/");
+      safe_strcat(Direc, sizeof(Direc), Entry->d_name);
+      safe_strcat(Direc, sizeof(Direc), "/");
 
       if ((k= FindInDir(g)) < 0) {
         closedir(dir);
@@ -1292,9 +1344,7 @@ int TDBSDR::ReadDB(PGLOBAL g)
   while (rc == RC_NF)
     if ((Entry = readdir(Sub->D))) {
       // We need the Fileinfo structure to get info about the file
-      strcat(strcpy(Fpath, Direc), Entry->d_name);
-
-      if (lstat(Fpath, &Fileinfo) < 0) {
+      if (FileStat(Fpath, Direc, Entry->d_name, &Fileinfo) < 0) {
         snprintf(g->Message, sizeof(g->Message), "%s: %s", Fpath, strerror(errno));
         rc = RC_FX;
       } else if (S_ISDIR(Fileinfo.st_mode) && strcmp(Entry->d_name, ".")
@@ -1312,7 +1362,8 @@ int TDBSDR::ReadDB(PGLOBAL g)
         Sub = Sub->Next;
         Sub->D = NULL;
         Sub->Len = strlen(Direc);
-        strcat(strcat(Direc, Entry->d_name), "/");
+        safe_strcat(Direc, sizeof(Direc), Entry->d_name);
+        safe_strcat(Direc, sizeof(Direc), "/");
         goto again;
       } else if (S_ISREG(Fileinfo.st_mode))
         // Test whether the file name matches the table name filter

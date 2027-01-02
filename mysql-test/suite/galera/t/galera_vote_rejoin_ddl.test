@@ -4,6 +4,11 @@
 #
 
 --source include/galera_cluster.inc
+# MDEV-43335: a joiner can fail with "IST didn't contain all write sets"
+# when its donor got its own state after a later configuration change.
+# Galera 26.4.30 has the fix (MGL-375).
+--let $galera_version=26.4.30
+source ../wsrep/include/check_galera_version.inc;
 --source include/big_test.inc
 
 --connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3

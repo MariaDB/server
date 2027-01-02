@@ -1,0 +1,32 @@
+connection node_2;
+connection node_1;
+#
+# MDEV-42954 wsrep_running_applier_threads underflow assertion
+# survives MDEV-42776/MDEV-42396
+#
+# check_exit_status() can run more than once for the same applier
+# thread before that thread's OS-level exit actually happens:
+# Galera checks exit_loop only between batches of write sets, not
+# before every single one, so a thread already committed to
+# exiting can still apply one more write set first. Each such
+# extra call used to see wsrep_slave_count_change still negative
+# and decrement wsrep_running_applier_threads again, for what is
+# still only one thread's one eventual exit.
+#
+connection node_1;
+SET GLOBAL wsrep_slave_threads=3;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+SET GLOBAL debug_dbug = '+d,wsrep_applier_recheck_exit_status';
+# Ask for two fewer appliers. Only one write set is applied below,
+# so only one real applier thread ever gets a chance to consume
+# part of this reduction; with the bug, the debug hook makes that
+# single thread consume both shares in one commit.
+SET GLOBAL wsrep_slave_threads=1;
+connection node_2;
+INSERT INTO t1 VALUES (1);
+connection node_1;
+# With the fix: one commit consumes exactly one share, leaving 2.
+DROP TABLE t1;
+SET GLOBAL wsrep_slave_threads=DEFAULT;
+disconnect node_2;
+disconnect node_1;

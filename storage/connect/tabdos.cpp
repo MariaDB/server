@@ -6,6 +6,7 @@
 /* COPYRIGHT:                                                          */
 /* ----------                                                          */
 /*  (C) Copyright to the author Olivier BERTRAND          1998-2020    */
+/*  Copyright (c) 2013, 2026, MariaDB plc.                             */
 /*                                                                     */
 /* WHAT THIS PROGRAM DOES:                                             */
 /* -----------------------                                             */
@@ -204,9 +205,7 @@ bool DOSDEF::GetOptFileName(PGLOBAL g, char *filename)
       return true;
     } // endswitch Ftype
 
-  PlugSetPath(filename, Ofn, GetPath());
-  strcat(PlugRemoveType(filename, filename), ftype);
-  return false;
+  return PlugMakeName(g, filename, Ofn, NULL, ftype, GetPath());
   } // end of GetOptFileName
 
 /***********************************************************************/
@@ -280,24 +279,15 @@ bool DOSDEF::DeleteIndexFile(PGLOBAL g, PIXDEF pxdf)
   /*********************************************************************/
   if (sep) {
     // Indexes are save in separate files
-#if defined(_WIN32)
-    char drive[_MAX_DRIVE];
-#else
-    char *drive = NULL;
-#endif
-    char direc[_MAX_DIR];
-    char fname[_MAX_FNAME];
     bool all = !pxdf;
-    
+
     if (all)
       pxdf = To_Indx;
 
     for (; pxdf; pxdf = pxdf->GetNext()) {
-      _splitpath(Ofn, drive, direc, fname, NULL);
-      safe_strcat(fname, sizeof(fname), "_");
-      safe_strcat(fname, sizeof(fname), pxdf->GetName());
-      _makepath(filename, drive, direc, fname, ftype);
-      PlugSetPath(filename, filename, GetPath());
+      if (PlugMakeName(g, filename, Ofn, pxdf->GetName(), ftype, GetPath()))
+        return true;
+
 #if defined(_WIN32)
       if (!DeleteFile(filename))
         rc |= (GetLastError() != ERROR_FILE_NOT_FOUND);
@@ -313,8 +303,9 @@ bool DOSDEF::DeleteIndexFile(PGLOBAL g, PIXDEF pxdf)
 
   } else {  // !sep
     // Drop all indexes, delete the common file
-    PlugSetPath(filename, Ofn, GetPath());
-    safe_strcat(PlugRemoveType(filename, filename), sizeof(filename), ftype);
+    if (PlugMakeName(g, filename, Ofn, NULL, ftype, GetPath()))
+      return true;
+
 #if defined(_WIN32)
     if (!DeleteFile(filename))
       rc = (GetLastError() != ERROR_FILE_NOT_FOUND);
@@ -674,7 +665,7 @@ int TDBDOS::MakeBlockValues(PGLOBAL g)
   defp->SetOptimized(0);
 
   // Estimate the number of needed blocks
-	if ((block = (int)((MaxSize + (int)nrec - 1) / (int)nrec)) < 2) {
+	if ((block = (MaxSize > 0) ? (MaxSize - 1) / (int)nrec + 1 : 0) < 2) {
 		// This may be wrong to do in some cases
 		defp->RemoveOptValues(g);
 		safe_strcpy(g->Message, sizeof(g->Message), MSG(TABLE_NOT_OPT));
@@ -696,7 +687,7 @@ int TDBDOS::MakeBlockValues(PGLOBAL g)
 //if (memp)
 //  save = *(PPOOLHEADER)memp;
 
-  Txfp->BlkPos = (int*)PlugSubAlloc(g, NULL, (block + 1) * sizeof(int));
+  Txfp->BlkPos = (int*)PlugSubAlloc(g, NULL, MulSize((longlong)block + 1, sizeof(int)));
 
   /*********************************************************************/
   /*  Allocate the blocks for clustered columns.                       */
@@ -714,7 +705,7 @@ int TDBDOS::MakeBlockValues(PGLOBAL g)
         cdp->SetNdv(0);              // Reset Dval number of values
         xdb2 = true;
         savmax = cdp->GetDval();
-        cdp->SetDval(PlugSubAlloc(g, NULL, cdp->GetFreq() * lg));
+        cdp->SetDval(PlugSubAlloc(g, NULL, MulSize(cdp->GetFreq(), lg)));
         savnbm = cdp->GetNbm();
         cdp->SetNbm(0);              // Prevent Bmap allocation
 //      savmin = cdp->GetBmap();
@@ -735,14 +726,14 @@ int TDBDOS::MakeBlockValues(PGLOBAL g)
         cdp->SetXdb2(false);         // Maxbmp may have been reset
         savmin = cdp->GetMin();
         savmax = cdp->GetMax();
-        cdp->SetMin(PlugSubAlloc(g, NULL, block * lg));
-        cdp->SetMax(PlugSubAlloc(g, NULL, block * lg));
+        cdp->SetMin(PlugSubAlloc(g, NULL, MulSize(block, lg)));
+        cdp->SetMax(PlugSubAlloc(g, NULL, MulSize(block, lg)));
 
         // Valgrind complains if there are uninitialised bytes
         // after the null character ending
         if (IsTypeChar(cdp->GetType())) {
-          memset(cdp->GetMin(), 0, block * lg);
-          memset(cdp->GetMax(), 0, block * lg);
+          memset(cdp->GetMin(), 0, MulSize(block, lg));
+          memset(cdp->GetMax(), 0, MulSize(block, lg));
           } // endif Type
 
         if (trace(1))
@@ -862,7 +853,7 @@ int TDBDOS::MakeBlockValues(PGLOBAL g)
 #endif // 0
 
     // New values of Block and Last
-    Txfp->Block = (n + nrec - 1) / nrec;
+    Txfp->Block = (n > 0) ? (n - 1) / nrec + 1 : 0;
     Txfp->Last = (n % nrec) ? (n % nrec) : nrec; 
 
     // This is needed to be able to calculate the last block size
@@ -1104,16 +1095,21 @@ bool TDBDOS::GetBlockValues(PGLOBAL g)
       goto err;
       } // endif size
 
-    if (n[1] != lg || n[2] != nrec) {
+    if (n[1] != lg || n[2] != nrec || n[3] < 0 || n[3] >= INT_MAX32) {
       snprintf(g->Message, sizeof(g->Message), MSG(OPT_NOT_MATCH), filename);
       goto err;
       } // endif
 
     last = n[0];
     block = n[3];
-    blk = block + 1;
 
-    defp->To_Pos = (int*)PlugSubAlloc(g, NULL, blk * lg);
+    if (last < 0 || last > nrec || block < 0) {
+      snprintf(g->Message, sizeof(g->Message), MSG(OPT_NOT_MATCH), filename);
+      goto err;
+      } // endif last
+
+    blk = (size_t)block + 1;
+    defp->To_Pos = (int*)PlugSubAlloc(g, NULL, MulSize(blk, lg));
 
     if (fread(defp->To_Pos, lg, blk, opfile) != blk) {
       snprintf(g->Message, sizeof(g->Message), MSG(OPTBLK_RD_ERR), strerror(errno));
@@ -1148,10 +1144,15 @@ bool TDBDOS::GetBlockValues(PGLOBAL g)
           goto err;
           } // endif fread
 
+        if (n[0] < 0 || n[1] < 0 || (block > 0 && n[1] > INT_MAX32 / block)) {
+          snprintf(g->Message, sizeof(g->Message), MSG(OPT_NOT_MATCH), filename);
+          goto err;
+          } // endif
+
         ndv = n[0]; nbm = n[1]; nbk = nbm * blk;
 
         if (cdp->GetNdv() < (int)ndv || !cdp->GetDval())
-          cdp->SetDval(PlugSubAlloc(g, NULL, ndv * lg));
+          cdp->SetDval(PlugSubAlloc(g, NULL, MulSize(ndv, lg)));
 
         cdp->SetNdv((int)ndv);
 
@@ -1161,7 +1162,7 @@ bool TDBDOS::GetBlockValues(PGLOBAL g)
           } // endif size
 
         if (newblk || cdp->GetNbm() < (int)nbm || !cdp->GetBmap())
-          cdp->SetBmap(PlugSubAlloc(g, NULL, nbk * sizeof(int)));
+          cdp->SetBmap(PlugSubAlloc(g, NULL, MulSize(nbk, sizeof(int))));
 
         cdp->SetNbm((int)nbm);
 
@@ -1179,7 +1180,7 @@ bool TDBDOS::GetBlockValues(PGLOBAL g)
           } // endif
 
         if (newblk || !cdp->GetMin())
-          cdp->SetMin(PlugSubAlloc(g, NULL, blk * lg));
+          cdp->SetMin(PlugSubAlloc(g, NULL, MulSize(blk, lg)));
 
         if (fread(cdp->GetMin(), lg, blk, opfile) != blk) {
           snprintf(g->Message, sizeof(g->Message), MSG(OPT_MIN_RD_ERR), strerror(errno));
@@ -1187,7 +1188,7 @@ bool TDBDOS::GetBlockValues(PGLOBAL g)
           } // endif size
 
         if (newblk || !cdp->GetMax())
-          cdp->SetMax(PlugSubAlloc(g, NULL, blk * lg));
+          cdp->SetMax(PlugSubAlloc(g, NULL, MulSize(blk, lg)));
 
         if (fread(cdp->GetMax(), lg, blk, opfile) != blk) {
           snprintf(g->Message, sizeof(g->Message), MSG(OPT_MAX_RD_ERR), strerror(errno));
@@ -1266,7 +1267,7 @@ bool TDBDOS::GetDistinctColumnValues(PGLOBAL g, int nrec)
 
   // Reset the number of table blocks
 //nrec = ((PDOSDEF)To_Def)->GetElemt(); (or default value)
-  blk = (n + nrec - 1) / nrec;
+  blk = (n > 0) ? (n - 1) / nrec + 1 : 0;
   Txfp->Block = blk;                    // Useful mainly for ZLBFAM ???
 
   // Set Nbm, Bmap for XDB2 columns
@@ -1274,7 +1275,7 @@ bool TDBDOS::GetDistinctColumnValues(PGLOBAL g, int nrec)
     if (colp->Clustered == 2) {
 //    colp->Cdp->SetNdv(colp->Ndv);
       colp->Nbm = (colp->Ndv + MAXBMP - 1) / MAXBMP;
-      colp->Bmap = AllocValBlock(g, NULL, TYPE_INT, colp->Nbm * blk);
+      colp->Bmap = AllocValBlock(g, NULL, TYPE_INT, MulInt(colp->Nbm, blk));
       } // endif Clustered
 
   return false;
@@ -1813,12 +1814,7 @@ int TDBDOS::MakeIndex(PGLOBAL g, PIXDEF pxdf, bool add)
   return rc;
 
 err:
-  if (sxp)
-    sxp->SetNext(NULL);
-  else
-    dfp->SetIndx(NULL);
-
-  return RC_FX;
+  return RC_FX;       // Keep the index list, needed to delete the files
   } // end of MakeIndex
 
 /***********************************************************************/
@@ -2036,7 +2032,7 @@ int TDBDOS::Cardinality(PGLOBAL g)
           else   // An estimate was given for the average record length
             rec += AvgLen;
 
-          Cardinal = (len + rec - 1) / rec;
+          Cardinal = (len > 0) ? (len - 1) / rec + 1 : 0;
 
           if (trace(1))
             htrc("avglen=%d MaxSize%d\n", rec, Cardinal);
@@ -2077,7 +2073,7 @@ int TDBDOS::GetMaxSize(PGLOBAL g)
       /*  dividing the file length by minimum record length.           */
       /*****************************************************************/
       rec = EstimatedLength() + ((PDOSDEF)To_Def)->Ending;
-      MaxSize = (len + rec - 1) / rec;
+      MaxSize = (len > 0) ? (len - 1) / rec + 1 : 0;
 
       if (trace(1))
         htrc("avglen=%d MaxSize%d\n", rec, MaxSize);
@@ -2196,7 +2192,7 @@ bool TDBDOS::OpenDB(PGLOBAL g)
   /*********************************************************************/
 	/*  Lrecl does not include line ending															 */
 	/*********************************************************************/
-	size_t linelen = Lrecl + ((PDOSDEF)To_Def)->Ending + 1;
+	size_t linelen = (size_t)Lrecl + ((PDOSDEF)To_Def)->Ending + 1;
 
   To_Line = (char*)PlugSubAlloc(g, NULL, linelen);
 
@@ -2393,7 +2389,7 @@ DOSCOL::DOSCOL(PGLOBAL g, PCOLDEF cdp, PTDB tp, PCOL cp, int i, PCSZ am)
 
       // Bmap cannot be allocated when optimizing, we must know Nbm first
       if ((Nbm = cdp->GetNbm()))
-        Bmap = AllocValBlock(g, cdp->GetBmap(), TYPE_INT, Nbm * nblk);
+        Bmap = AllocValBlock(g, cdp->GetBmap(), TYPE_INT, MulInt(Nbm, nblk));
 
     } // endif Clustered
 
@@ -2516,7 +2512,8 @@ bool DOSCOL::SetBuffer(PGLOBAL g, PVAL value, bool ok, bool check)
 
   // Allocate the buffer used in WriteColumn for numeric columns
 	if (!Buf && IsTypeNum(Buf_Type))
-		Buf = (char*)PlugSubAlloc(g, NULL, MY_MAX(64, Long + 1));
+		// A decimal printed without its point needs Long + 2
+		Buf = (char*)PlugSubAlloc(g, NULL, MY_MAX(64, AddSize(Long, 2)));
 	else // Text columns do not need additional buffer
 		Buf = (char*)Value->GetTo_Val();
 
@@ -2661,10 +2658,12 @@ void DOSCOL::WriteColumn(PGLOBAL g)
   if (tdbp->Ftype == RECFM_VAR && tdbp->Mode == MODE_UPDATE) {
     len = (signed)strlen(tdbp->To_Line);
 
-    if (tdbp->IsUsingTemp(g))
+    if (tdbp->IsUsingTemp(g)) {
       // Because of eventual missing field(s) the buffer must be reset
-      memset(tdbp->To_Line + len, ' ', tdbp->Lrecl - len);
-    else
+      if (len < tdbp->Lrecl)
+        memset(tdbp->To_Line + len, ' ', tdbp->Lrecl - len);
+
+    } else
       // The size actually available must be recalculated
       field = MY_MIN(len - Deplac, Long);
 

@@ -1,0 +1,224 @@
+#
+# MDEV-41907: Passwords and other sensitive details must not be logged
+#
+# CREATE USER, ALTER USER, GRANT, REVOKE, SET (option), CREATE SERVER and
+# ALTER SERVER statements are masked in the error log by wsrep_thd_query().
+# Some code paths used to log thd->query() directly and leaked the statement
+# text, including passwords.
+#
+# DDL does not fail certification, so the only way a replicated DDL can fail
+# is when it cannot be applied on the replica due to an inconsistency. Create
+# such an inconsistency with wsrep_on=OFF on one node and have the other node
+# replicate the statement. The error is then ignored by the applier
+# (wsrep_ignore_apply_errors), which logs the offending query.
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+--connection node_1
+--let $wsrep_debug_saved1 = `SELECT @@global.wsrep_debug`
+--let $wsrep_ignore_apply_errors_saved1 = `SELECT @@global.wsrep_ignore_apply_errors`
+SET GLOBAL wsrep_debug = SERVER;
+SET GLOBAL wsrep_ignore_apply_errors = 7;
+
+--connection node_2
+--let $wsrep_debug_saved2 = `SELECT @@global.wsrep_debug`
+--let $wsrep_ignore_apply_errors_saved2 = `SELECT @@global.wsrep_ignore_apply_errors`
+SET GLOBAL wsrep_debug = SERVER;
+SET GLOBAL wsrep_ignore_apply_errors = 7;
+
+CREATE TABLE t1 (a INT);
+
+--echo #
+--echo # 1. Statements that succeed on both nodes
+--echo #
+--connection node_1
+CREATE USER u_ok@localhost IDENTIFIED BY 'pw_ok_create_secret';
+GRANT SELECT ON test.t1 TO u_ok@localhost;
+SET PASSWORD FOR u_ok@localhost = PASSWORD('pw_ok_setpw_secret');
+REVOKE SELECT ON test.t1 FROM u_ok@localhost;
+DROP USER u_ok@localhost;
+CREATE SERVER srv_ok FOREIGN DATA WRAPPER mysql
+  OPTIONS (HOST 'localhost', USER 'srv_ok', PASSWORD 'pw_ok_create_server_secret');
+ALTER SERVER srv_ok OPTIONS (PASSWORD 'pw_ok_alter_server_secret');
+DROP SERVER srv_ok;
+
+--echo #
+--echo # 2. CREATE USER fails on node_2 (the user already exists there)
+--echo #
+--connection node_2
+SET SESSION wsrep_on = OFF;
+CREATE USER u_create@localhost;
+SET SESSION wsrep_on = ON;
+
+--connection node_1
+CREATE USER u_create@localhost IDENTIFIED BY 'pw_create_secret';
+
+--echo #
+--echo # 3. GRANT fails on node_2 (the table does not exist there)
+--echo #
+--connection node_1
+SET SESSION wsrep_on = OFF;
+CREATE TABLE t_grant (a INT);
+SET SESSION wsrep_on = ON;
+GRANT SELECT ON test.t_grant TO u_grant@localhost IDENTIFIED BY 'pw_grant_secret';
+
+--echo #
+--echo # 4. REVOKE fails on node_2 (the grant does not exist there)
+--echo #
+--connection node_1
+CREATE USER u_revoke@localhost;
+SET SESSION wsrep_on = OFF;
+GRANT SELECT ON test.t1 TO u_revoke@localhost;
+SET SESSION wsrep_on = ON;
+REVOKE SELECT ON test.t1 FROM u_revoke@localhost;
+
+--echo #
+--echo # 5. SET PASSWORD fails on node_2 (the user does not exist there)
+--echo #
+--connection node_1
+SET SESSION wsrep_on = OFF;
+CREATE USER u_setpw@localhost;
+SET SESSION wsrep_on = ON;
+SET PASSWORD FOR u_setpw@localhost = PASSWORD('pw_setpw_secret');
+
+--echo #
+--echo # 6. ALTER USER fails on node_2 (the user does not exist there)
+--echo #
+--connection node_1
+SET SESSION wsrep_on = OFF;
+CREATE USER u_alter@localhost;
+SET SESSION wsrep_on = ON;
+ALTER USER u_alter@localhost IDENTIFIED BY 'pw_alter_secret';
+
+--echo #
+--echo # 7. CREATE SERVER fails on node_2 (the server already exists there)
+--echo #
+--connection node_2
+SET SESSION wsrep_on = OFF;
+CREATE SERVER srv_create FOREIGN DATA WRAPPER mysql
+  OPTIONS (HOST 'localhost', USER 'srv_create');
+SET SESSION wsrep_on = ON;
+
+--connection node_1
+CREATE SERVER srv_create FOREIGN DATA WRAPPER mysql
+  OPTIONS (HOST 'localhost', USER 'srv_create', PASSWORD 'pw_create_server_secret');
+
+--echo #
+--echo # 8. ALTER SERVER fails on node_2 (the server does not exist there)
+--echo #
+--connection node_1
+SET SESSION wsrep_on = OFF;
+CREATE SERVER srv_alter FOREIGN DATA WRAPPER mysql
+  OPTIONS (HOST 'localhost', USER 'srv_alter');
+SET SESSION wsrep_on = ON;
+ALTER SERVER srv_alter OPTIONS (PASSWORD 'pw_alter_server_secret');
+
+--echo #
+--echo # 9. The consistency check comment is parsed (and the statement logged)
+--echo #    before the statement type is known
+--echo #
+--connection node_1
+CREATE USER u_cc1@localhost IDENTIFIED BY 'pw_cc_before_secret' /*!99997 */;
+/*!99997 */ CREATE USER u_cc2@localhost IDENTIFIED BY 'pw_cc_after_secret';
+DROP USER u_cc1@localhost, u_cc2@localhost;
+
+--echo #
+--echo # Wait until node_2 has applied everything
+--echo #
+--connection node_1
+CREATE TABLE t_sync (a INT);
+--connection node_2
+SET SESSION wsrep_sync_wait = 15;
+SELECT COUNT(*) AS expect_1 FROM information_schema.tables
+  WHERE table_schema = 'test' AND table_name = 't_sync';
+
+--echo #
+--echo # Sanity: the error paths have been exercised
+--echo #
+--let SEARCH_ABORT = NOT FOUND
+--let SEARCH_FILE = $MYSQLTEST_VARDIR/log/mysqld.2.err
+--let SEARCH_PATTERN = Ignoring error .* on query
+--replace_regex /FOUND [0-9]+/FOUND #/
+--source include/search_pattern_in_file.inc
+--let SEARCH_FILE = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let SEARCH_PATTERN = TOI Begin: CREATE USER\n
+--replace_regex /FOUND [0-9]+/FOUND #/
+--source include/search_pattern_in_file.inc
+--let SEARCH_PATTERN = TOI Begin: ALTER USER\n
+--replace_regex /FOUND [0-9]+/FOUND #/
+--source include/search_pattern_in_file.inc
+--let SEARCH_PATTERN = TOI Begin: CREATE SERVER\n
+--replace_regex /FOUND [0-9]+/FOUND #/
+--source include/search_pattern_in_file.inc
+--let SEARCH_PATTERN = TOI Begin: ALTER SERVER\n
+--replace_regex /FOUND [0-9]+/FOUND #/
+--source include/search_pattern_in_file.inc
+--let SEARCH_FILE = $MYSQLTEST_VARDIR/log/mysqld.2.err
+--let SEARCH_PATTERN = Apply TOI Begin: ALTER SERVER\n
+--replace_regex /FOUND [0-9]+/FOUND #/
+--source include/search_pattern_in_file.inc
+--let SEARCH_ABORT =
+
+--echo #
+--echo # The statement text must not be logged
+--echo #
+--let $pattern = pw_ok_create_secret
+--source MDEV-41907.inc
+--let $pattern = pw_ok_setpw_secret
+--source MDEV-41907.inc
+--let $pattern = pw_create_secret
+--source MDEV-41907.inc
+--let $pattern = pw_grant_secret
+--source MDEV-41907.inc
+--let $pattern = pw_setpw_secret
+--source MDEV-41907.inc
+--let $pattern = pw_alter_secret
+--source MDEV-41907.inc
+--let $pattern = REVOKE SELECT ON
+--source MDEV-41907.inc
+--let $pattern = pw_cc_before_secret
+--source MDEV-41907.inc
+--let $pattern = pw_cc_after_secret
+--source MDEV-41907.inc
+--let $pattern = pw_ok_create_server_secret
+--source MDEV-41907.inc
+--let $pattern = pw_ok_alter_server_secret
+--source MDEV-41907.inc
+--let $pattern = pw_create_server_secret
+--source MDEV-41907.inc
+--let $pattern = pw_alter_server_secret
+--source MDEV-41907.inc
+
+--echo #
+--echo # Cleanup
+--echo #
+--connection node_1
+DROP TABLE t1, t_sync;
+DROP USER u_create@localhost;
+SET SESSION wsrep_on = OFF;
+DROP TABLE t_grant;
+DROP USER u_grant@localhost, u_revoke@localhost, u_setpw@localhost, u_alter@localhost;
+DROP SERVER srv_create;
+DROP SERVER srv_alter;
+SET SESSION wsrep_on = ON;
+
+--connection node_2
+SET SESSION wsrep_on = OFF;
+DROP USER IF EXISTS u_grant@localhost, u_revoke@localhost, u_setpw@localhost, u_alter@localhost;
+DROP SERVER srv_create;
+SET SESSION wsrep_on = ON;
+
+--connection node_1
+--eval SET GLOBAL wsrep_debug = $wsrep_debug_saved1
+--eval SET GLOBAL wsrep_ignore_apply_errors = $wsrep_ignore_apply_errors_saved1
+
+--connection node_2
+--eval SET GLOBAL wsrep_debug = $wsrep_debug_saved2
+--eval SET GLOBAL wsrep_ignore_apply_errors = $wsrep_ignore_apply_errors_saved2
+
+CALL mtr.add_suppression("WSREP: Ignoring error ");
+CALL mtr.add_suppression("Error '.*' on query");
+CALL mtr.add_suppression("Operation CREATE USER failed");
+CALL mtr.add_suppression("Operation ALTER USER failed");

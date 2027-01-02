@@ -62,6 +62,7 @@ public:
   wsrep::view get_view(wsrep::client_service&, const wsrep::id& own_id) override;
 
   wsrep::gtid get_position(wsrep::client_service&) override;
+  void wait_for_recovery_completion() override;
   void set_position(wsrep::client_service&, const wsrep::gtid&) override;
 
   void log_state_change(enum wsrep::server_state::state,

@@ -40,6 +40,7 @@ SET SESSION wsrep_sync_wait=0;
 --source include/wait_condition.inc
 
 SET DEBUG_SYNC = 'now SIGNAL signal.wsrep_sst_donor_after_donation_continue';
+--source ../galera/include/galera_debug_sync_wait_resumed.inc
 SET DEBUG_SYNC = 'RESET';
 SET GLOBAL debug_dbug = '';
 
@@ -61,4 +62,4 @@ SET SESSION wsrep_sync_wait=15;
 
 --connection node_1
 CALL mtr.add_suppression("WSREP: sst sent called when not SST donor, state CONNECTED");
-CALL mtr.add_suppression("WSREP: .* returned an error: Not connected to Primary Component");
+CALL mtr.add_suppression("WSREP: .* returned an error: Not synced with a Primary Component");

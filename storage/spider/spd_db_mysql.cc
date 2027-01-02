@@ -1,5 +1,5 @@
 /* Copyright (C) 2012-2018 Kentoku Shiba
-   Copyright (c) 2020, 2022, MariaDB Corporation.
+   Copyright (c) 2020, 2026, MariaDB plc.
 
   This program is free software; you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -398,6 +398,8 @@ int spider_db_mbase_row::store_to_field(
 ) {
   DBUG_ENTER("spider_db_mbase_row::store_to_field");
   DBUG_PRINT("info",("spider this=%p", this));
+  if (is_end())
+    DBUG_RETURN(spider_db_missing_field());
   if (!*row)
   {
     DBUG_PRINT("info", ("spider field is null"));
@@ -477,11 +479,18 @@ void spider_db_mbase_row::next()
   DBUG_VOID_RETURN;
 }
 
+bool spider_db_mbase_row::is_end()
+{
+  DBUG_ENTER("spider_db_mbase_row::is_end");
+  DBUG_PRINT("info",("spider this=%p", this));
+  DBUG_RETURN(row >= row_first + field_count);
+}
+
 bool spider_db_mbase_row::is_null()
 {
   DBUG_ENTER("spider_db_mbase_row::is_null");
   DBUG_PRINT("info",("spider this=%p", this));
-  DBUG_RETURN(!(*row));
+  DBUG_RETURN(is_end() || !*row);
 }
 
 int spider_db_mbase_row::val_int()
@@ -14330,6 +14339,8 @@ int spider_mbase_copy_table::copy_row(
   int error_num;
   DBUG_ENTER("spider_mbase_copy_table::copy_row");
   DBUG_PRINT("info",("spider this=%p", this));
+  if (row->is_end())
+    DBUG_RETURN(spider_db_missing_field());
   if (row->is_null())
   {
     if (sql.reserve(SPIDER_SQL_NULL_LEN + SPIDER_SQL_COMMA_LEN))

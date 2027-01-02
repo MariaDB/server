@@ -1,0 +1,6 @@
+!include include/default_my.cnf
+
+[ENV]
+ODBCSYSINI= @ENV.MTR_SUITE_DIR/std_data/odbc
+# unixODBC doesn't free libltdl data. With libodbc unloaded, lsan.supp can't match it by name
+LSAN_OPTIONS= detect_leaks=0

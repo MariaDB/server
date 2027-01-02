@@ -1,0 +1,23 @@
+--source include/not_embedded.inc
+--source include/have_perfschema.inc
+
+--echo #
+--echo # Reusing a cached sequence must not leak a table handle
+--echo #
+
+create sequence s_psi;
+--disable_ps2_protocol
+select nextval(s_psi);
+select nextval(s_psi);
+select nextval(s_psi);
+--enable_ps2_protocol
+
+--echo # One idle handle, not owned by any thread
+select object_type, object_schema, object_name, owner_thread_id, owner_event_id
+  from performance_schema.table_handles where object_name = 's_psi';
+
+drop sequence s_psi;
+select count(*) from performance_schema.table_handles
+  where object_name = 's_psi';
+
+--echo # End of 10.11 tests

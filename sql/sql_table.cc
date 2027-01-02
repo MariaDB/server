@@ -4795,7 +4795,10 @@ int create_table_impl(THD *thd,
         /*
           We are using CREATE OR REPLACE on an existing temporary table
           Remove the old table so that we can re-create it.
+          Mark if binlogged table was deleted for
+          select_insert::prepare_eof()
         */
+        create_info->org_tmp_table_dropped= table_creation_was_logged;
         if (thd->drop_temporary_table(tmp_table, NULL, true))
           goto err;
       }
@@ -4983,11 +4986,6 @@ int create_table_impl(THD *thd,
   }
   else
   {
-    if (ddl_log_state_create)
-      ddl_log_create_table(ddl_log_state_create, create_info->db_type,
-                           &path, &db, &table_name, frm_only);
-    debug_crash_here("ddl_log_create_before_create_frm");
-
     alter_info->db= orig_db;
     alter_info->table_name= orig_table_name;
     file= mysql_create_frm_image(thd, create_info, alter_info,
@@ -5003,6 +5001,15 @@ int create_table_impl(THD *thd,
         deletefrm(path.str);
       goto err;
     }
+
+    /*
+      Must be after mysql_create_frm_image() which may set
+      create_info->db_type to partition_hton (MDEV-41809).
+    */
+    if (ddl_log_state_create)
+      ddl_log_create_table(ddl_log_state_create, create_info->db_type,
+                           &path, &db, &table_name, frm_only);
+    debug_crash_here("ddl_log_create_before_create_frm");
 
     if (thd->variables.keep_files_on_create)
       create_info->options|= HA_CREATE_KEEP_FILES;
@@ -5403,7 +5410,10 @@ err:
     /*
       Note that mark_created_temp_table was not called and thus
       table->s->table_creation_was_logged is not set!
+      If a logged temporary table was replaced, log the drop of it.
     */
+    if (create_info->org_tmp_table_dropped)
+      result= binlog_drop_replaced_tmp_table(thd, create_info->table);
     DBUG_RETURN(result);
   }
 
@@ -5958,9 +5968,21 @@ bool mysql_create_like_table(THD* thd, TABLE_LIST* table,
   /*
     We have to write the query before we unlock the tables.
   */
-  if (thd->is_current_stmt_binlog_disabled() ||
-      (create_info->tmp_table() && !thd->binlog_create_tmp_table()))
+  if (thd->is_current_stmt_binlog_disabled())
     goto err;
+  if (create_info->tmp_table() && !thd->binlog_create_tmp_table())
+  {
+    /*
+      The new temporary table is not logged. If a logged temporary
+      table was replaced, log the drop of it instead of the statement.
+    */
+    if (local_create_info.org_tmp_table_dropped)
+    {
+      do_logging= FALSE;
+      res= binlog_drop_replaced_tmp_table(thd, local_create_info.table);
+    }
+    goto err;
+  }
 
 #ifdef ENABLE_WHEN_S3_CAN_CREATE_TABLES
   /*
@@ -11222,18 +11244,6 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
   }
 
   /*
-   If foreign key is added then check permission to access parent table.
-
-   In function "check_fk_parent_table_access", create_info->db_type is used
-   to identify whether engine supports FK constraint or not. Since
-   create_info->db_type is set here, check to parent table access is delayed
-   till this point for the alter operation.
-  */
-  if ((alter_info->flags & ALTER_ADD_FOREIGN_KEY) &&
-      check_fk_parent_table_access(thd, create_info, alter_info, *new_db))
-    DBUG_RETURN(true);
-
-  /*
     If this is an ALTER TABLE and no explicit row type specified reuse
     the table's row type.
     Note: this is the same as if the row type was specified explicitly.
@@ -12035,7 +12045,7 @@ alter_copy:
       new_table->s->can_do_row_logging= 1;
       thd->binlog_start_trans_and_stmt();
       thd->variables.option_bits|= OPTION_BIN_COMMIT_OFF;
-      res= (binlog_drop_table(thd, table) ||
+      res= (binlog_drop_table(thd, table, null_clex_str, false) ||
             binlog_create_table(thd, new_table, 1));
       new_table->s->tmp_table= org_tmp_table;
       if (res)

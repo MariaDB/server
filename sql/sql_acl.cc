@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2018, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2026, MariaDB plc.
+   Copyright (c) 2009, 2027, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -3372,6 +3372,42 @@ static ACL_USER_BASE *find_acl_user_base(const LEX_CSTRING &user,
 static bool user_table_has_denies;
 
 
+/**
+  Validate the name columns of a privilege table row
+
+  Names are loaded into memory as NUL-terminated strings and compared
+  byte by byte, so a name with a NUL byte would be truncated and match
+  a different object, and a name with a trailing space would not match
+  the same name that the parser accepts and that CHAR columns store.
+
+  @param table     privilege table, current row in record[0]
+  @param n_fields  number of leading name columns (host, user, db, etc)
+
+  @retval true     the row is invalid, a warning was logged
+  @retval false    the row is ok
+*/
+
+static bool acl_row_is_invalid(TABLE *table, uint n_fields)
+{
+  for (uint i= 0; i < n_fields; i++)
+  {
+    StringBuffer<MAX_FIELD_WIDTH> str;
+    Field *field= table->field[i];
+    field->val_str(&str);
+    if (memchr(str.ptr(), '\0', str.length()) ||
+        field->charset()->lengthsp(str.ptr(), str.length()) != str.length())
+    {
+      ErrConvString err(str.ptr(), str.length(), &my_charset_bin);
+      sql_print_warning("'%s' entry with %s='%s' ignored: invalid name",
+                        table->s->table_name.str, field->field_name.str,
+                        err.ptr());
+      return true;
+    }
+  }
+  return false;
+}
+
+
 /*
   Initialize structures responsible for user/db-level privilege checking
   and load information about grants from open privilege tables.
@@ -3404,6 +3440,8 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
     while (!(read_record_info.read_record()))
     {
       ACL_HOST host;
+      if (acl_row_is_invalid(host_table.table(), 2))
+        continue;
       update_hostname(&host.host, get_field(&acl_memroot, host_table.host()));
       StringBuffer<SAFE_NAME_LEN> dbstr;
       host_table.db()->val_str(&dbstr);
@@ -3461,6 +3499,8 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
   {
     ACL_USER user;
     bool is_role= FALSE;
+    if (acl_row_is_invalid(user_table.table(), 2))
+      continue;
     update_hostname(&user.host, user_table.get_host(&acl_memroot));
     char *username= safe_str(user_table.get_user(&acl_memroot));
     user.user.str= username;
@@ -3555,6 +3595,8 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
   while (!(read_record_info.read_record()))
   {
     ACL_DB db;
+    if (acl_row_is_invalid(db_table.table(), 3))
+      continue;
     db.user=safe_str(get_field(&acl_memroot, db_table.user()));
     const char *hostname= get_field(&acl_memroot, db_table.host());
     if (!hostname && find_acl_role(Lex_cstring_strlen(db.user), true))
@@ -3618,6 +3660,8 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
     while (!(read_record_info.read_record()))
     {
       ACL_PROXY_USER proxy;
+      if (acl_row_is_invalid(proxies_priv_table.table(), 4))
+        continue;
       proxy.init(proxies_priv_table, &acl_memroot);
       if (proxy.check_validity())
         continue;
@@ -3646,6 +3690,8 @@ static bool acl_load(THD *thd, const Grant_tables& tables)
     init_alloc_root(key_memory_acl_mem, &temp_root, ACL_ALLOC_BLOCK_SIZE, 0, MYF(0));
     while (!(read_record_info.read_record()))
     {
+      if (acl_row_is_invalid(roles_mapping_table.table(), 3))
+        continue;
       /*
         acl_find_user_by_name() called later in this code block (through other
         functions) needs a 0-terminated string. So does sql_print_error().
@@ -8012,7 +8058,7 @@ struct NODE_STATE
                             this error code
 */
 static int traverse_role_graph_impl(ACL_USER_BASE *user, void *context,
-       off_t offset,
+       my_ptrdiff_t offset,
        int (*on_node) (ACL_USER_BASE *role, void *context),
        int (*on_edge) (ACL_USER_BASE *current, ACL_ROLE *neighbour, void *context))
 {
@@ -8766,12 +8812,14 @@ static bool has_auth(LEX_USER *user, LEX *lex)
          lex->account_options.specified_limits;
 }
 
-static bool copy_and_check_auth(LEX_USER *to, LEX_USER *from, THD *thd)
+static bool copy_and_check_auth(LEX_USER *to, LEX_USER *from, THD *thd,
+                                bool check_privilege)
 {
   to->auth= from->auth;
 
   // if changing auth for an existing user
-  if (has_auth(to, thd->lex) && find_user_exact(to->host, to->user))
+  if (check_privilege && has_auth(to, thd->lex) &&
+      find_user_exact(to->host, to->user))
   {
     mysql_mutex_unlock(&acl_cache->lock);
     bool res= check_alter_user(thd, to->host, to->user);
@@ -8781,6 +8829,84 @@ static bool copy_and_check_auth(LEX_USER *to, LEX_USER *from, THD *thd)
 
   return false;
 }
+
+
+#ifdef WITH_WSREP
+/*
+  With wsrep, check every grantee's per-user privileges before TOI
+  replicates the statement: the applier runs with a security context for
+  which check_alter_user() and test_if_create_new_users() always succeed,
+  so a statement refused here would otherwise still be applied by the
+  other nodes.
+
+  Returns true (and raises an error) if a grantee must be refused.
+
+  Does nothing, and sets *pre_checked to false, for a REVOKE (it carries no
+  auth clause, so there is nothing to pre-check) and for a thread that is
+  not wsrep_thd_is_local() -- including an applier/replayer, which does not
+  begin TOI at all, and a thread already inside an outer TOI (e.g.
+  CREATE PROCEDURE's own TOI around an implicit GRANT), which cannot begin
+  a second, nested TOI here. In both of those cases the later, per-grantee
+  loop's own check must run, not be suppressed, which is why callers pass
+  check_auth_privilege = !*pre_checked rather than re-deriving it from
+  wsrep_thd_is_local_toi(thd): that predicate alone does not distinguish
+  "this call began TOI, so the decision below is final" from "a TOI begun
+  elsewhere is already running, so this call could not check anything".
+
+  The existence check below reads the in-memory ACL cache, the same one
+  replace_user_table() itself consults; a DROP USER racing this statement,
+  between this check and TOI, needs write access to mysql.* and can still
+  make this node refuse post-TOI, the same narrow race as an ACL change
+  racing the check_alter_user() check above.
+*/
+static bool wsrep_pre_check_grant_users(THD *thd, List<LEX_USER> &user_list,
+                                        bool skip_first, bool revoke_grant,
+                                        bool create_new_users, bool is_deny,
+                                        bool *pre_checked)
+{
+  *pre_checked= false;
+  if (revoke_grant || !WSREP(thd) || !wsrep_thd_is_local(thd))
+    return false;
+  *pre_checked= true;
+
+  List_iterator<LEX_USER> pre_check_iter(user_list);
+  if (skip_first)
+    pre_check_iter++;
+  LEX_USER *pre_tmp_Str;
+  while ((pre_tmp_Str= pre_check_iter++))
+  {
+    LEX_USER *pre_Str= get_current_user(thd, pre_tmp_Str, true);
+    if (!pre_Str)
+      return true;                     // get_current_user() already raised the error
+
+    mysql_mutex_lock(&acl_cache->lock);
+    bool pre_auth_err= copy_and_check_auth(pre_Str, pre_tmp_Str, thd, true);
+    bool pre_exists= pre_auth_err ? false
+      : find_acl_user_base(pre_Str->user, pre_Str->host) != NULL;
+    mysql_mutex_unlock(&acl_cache->lock);
+    if (pre_auth_err)
+      return true;
+    if (!pre_exists)
+    {
+      /* Mirrors the refusal replace_user_table() raises for a new user. */
+      bool no_auto_create= MY_TEST(!is_public(pre_Str) &&
+                                   (thd->variables.sql_mode &
+                                    MODE_NO_AUTO_CREATE_USER));
+      if (!pre_Str->has_auth() && no_auto_create)
+      {
+        my_error(ER_PASSWORD_NO_MATCH, MYF(0));
+        return true;
+      }
+      if (!create_new_users)
+      {
+        my_error(ER_CANT_CREATE_USER_WITH_GRANT, MYF(0), is_deny ? "DENY" : "GRANT");
+        return true;
+      }
+    }
+  }
+  return false;
+}
+#endif /* WITH_WSREP */
 
 
 /*
@@ -8884,6 +9010,25 @@ int mysql_table_grant(THD *thd, TABLE_LIST *table_list,
     }
   }
 
+  if (!revoke_grant)
+    create_new_users= test_if_create_new_users(thd);
+
+#ifdef WITH_WSREP
+  bool wsrep_pre_checked;
+  if (wsrep_pre_check_grant_users(thd, user_list, false/*skip_first*/,
+                                  revoke_grant, create_new_users, is_deny,
+                                  &wsrep_pre_checked))
+    DBUG_RETURN(TRUE);
+
+  /*
+    The other nodes apply the statement with all privileges, so send it to
+    them only after the checks above have passed.
+  */
+  if (WSREP_ON && WSREP(thd) &&
+      wsrep_to_isolation_begin(thd, WSREP_MYSQL_DB, NULL, NULL))
+    DBUG_RETURN(TRUE);
+#endif /* WITH_WSREP */
+
   /*
     Open the mysql.user and mysql.tables_priv tables.
     Don't open column table if we don't need it !
@@ -8913,13 +9058,23 @@ int mysql_table_grant(THD *thd, TABLE_LIST *table_list,
     DBUG_RETURN(result != 1);
   }
 
-  if (!revoke_grant)
-    create_new_users= test_if_create_new_users(thd);
   mysql_rwlock_wrlock(&LOCK_grant);
   mysql_mutex_lock(&acl_cache->lock);
   MEM_ROOT *old_root= thd->mem_root;
   thd->mem_root= &grant_memroot;
   grant_version++;
+
+#ifdef WITH_WSREP
+  /*
+    The per-user privilege was already checked, and is final, before TOI
+    above: an ACL change racing with this statement between that check and
+    here must not refuse the statement on this node only, once the other
+    nodes have committed to applying it.
+  */
+  bool check_auth_privilege= !wsrep_pre_checked;
+#else
+  bool check_auth_privilege= true;
+#endif /* WITH_WSREP */
 
   while ((tmp_Str = str_list++))
   {
@@ -8931,7 +9086,7 @@ int mysql_table_grant(THD *thd, TABLE_LIST *table_list,
       continue;
     }
     /* Create user if needed */
-    error= copy_and_check_auth(Str, Str, thd) ||
+    error= copy_and_check_auth(Str, Str, thd, check_auth_privilege) ||
            replace_user_table(thd, tables.user_table(), Str,
                                NO_ACL, revoke_grant, create_new_users,
                                MY_TEST(!is_public(Str) &&
@@ -9107,14 +9262,43 @@ bool mysql_routine_grant(THD *thd, TABLE_LIST *table_list,
       DBUG_RETURN(TRUE);
   }
 
+  if (!revoke_grant)
+    create_new_users= test_if_create_new_users(thd);
+
+#ifdef WITH_WSREP
+  bool wsrep_pre_checked;
+  if (wsrep_pre_check_grant_users(thd, user_list, false/*skip_first*/,
+                                  revoke_grant, create_new_users, is_deny,
+                                  &wsrep_pre_checked))
+    DBUG_RETURN(TRUE);
+
+  /*
+    The other nodes apply the statement with all privileges, so send it to
+    them only after the checks above have passed.
+  */
+  if (WSREP_ON && WSREP(thd) &&
+      wsrep_to_isolation_begin(thd, WSREP_MYSQL_DB, NULL, NULL))
+    DBUG_RETURN(TRUE);
+#endif /* WITH_WSREP */
+
   Grant_tables tables;
   if ((result= tables.open_and_lock(thd, Table_user | Table_procs_priv, TL_WRITE)))
     DBUG_RETURN(result != 1);
 
   DBUG_ASSERT(!thd->is_current_stmt_binlog_format_row());
 
-  if (!revoke_grant)
-    create_new_users= test_if_create_new_users(thd);
+#ifdef WITH_WSREP
+  /*
+    The per-user privilege was already checked, and is final, before TOI
+    above: an ACL change racing with this statement between that check and
+    here must not refuse the statement on this node only, once the other
+    nodes have committed to applying it.
+  */
+  bool check_auth_privilege= !wsrep_pre_checked;
+#else
+  bool check_auth_privilege= true;
+#endif /* WITH_WSREP */
+
   mysql_rwlock_wrlock(&LOCK_grant);
   mysql_mutex_lock(&acl_cache->lock);
   MEM_ROOT *old_root= thd->mem_root;
@@ -9131,7 +9315,7 @@ bool mysql_routine_grant(THD *thd, TABLE_LIST *table_list,
       continue;
     }
     /* Create user if needed */
-    if (copy_and_check_auth(Str, tmp_Str, thd) ||
+    if (copy_and_check_auth(Str, tmp_Str, thd, check_auth_privilege) ||
         replace_user_table(thd, tables.user_table(), Str,
 			   NO_ACL, revoke_grant, create_new_users,
                            !is_public(Str) && (thd->variables.sql_mode &
@@ -9279,6 +9463,35 @@ static bool can_grant_role(THD *thd, ACL_ROLE *role)
 }
 
 
+/**
+  Find the role and, if @a check_privilege is set, check that
+  the current user may also grant it.
+
+  The caller must hold acl_cache->lock.
+
+  @return the role, or NULL with the error reported by my_error()
+*/
+static ACL_ROLE *find_grantable_role(THD *thd, LEX_CSTRING &rolename,
+                                     bool check_privilege)
+{
+  mysql_mutex_assert_owner(&acl_cache->lock);
+
+  ACL_ROLE *role= find_acl_role(rolename, false);
+  if (!role)
+  {
+    my_error(ER_INVALID_ROLE, MYF(0), rolename.str);
+    return NULL;
+  }
+  if (check_privilege && !can_grant_role(thd, role))
+  {
+    my_error(ER_ACCESS_DENIED_NO_PASSWORD_ERROR, MYF(0),
+             thd->security_ctx->priv_user, thd->security_ctx->priv_host);
+    return NULL;
+  }
+  return role;
+}
+
+
 bool mysql_grant_role(THD *thd, List <LEX_USER> &list, bool revoke)
 {
   DBUG_ENTER("mysql_grant_role");
@@ -9289,6 +9502,8 @@ bool mysql_grant_role(THD *thd, List <LEX_USER> &list, bool revoke)
   DBUG_ASSERT(list.elements >= 2);
   int result;
   bool create_new_user, no_auto_create_user;
+  bool check_privilege; /* no initializer: the TOI goto jumps past it */
+  bool check_auth_privilege; /* assigned once, after the TOI goto's target */
   String wrong_users;
   LEX_USER *user, *granted_role;
   LEX_CSTRING rolename;
@@ -9308,25 +9523,77 @@ bool mysql_grant_role(THD *thd, List <LEX_USER> &list, bool revoke)
   no_auto_create_user= thd->variables.sql_mode & MODE_NO_AUTO_CREATE_USER;
 
   Grant_tables tables;
+
+#ifdef WITH_WSREP
+  /*
+    With wsrep, check the privilege before TOI replicates the statement:
+    the applier runs with a non-user security context, for which
+    can_grant_role() always succeeds, so a statement refused here would
+    otherwise still be applied by the other nodes.
+
+    Appliers and replayers do not begin TOI (see wsrep_to_isolation_begin()),
+    so for them the check below under the locks is enough.
+  */
+  if (WSREP(thd) && wsrep_thd_is_local(thd))
+  {
+    mysql_mutex_lock(&acl_cache->lock);
+    role= find_grantable_role(thd, rolename, true);
+    mysql_mutex_unlock(&acl_cache->lock);
+    if (!role)
+      DBUG_RETURN(TRUE);
+  }
+  /*
+    GRANT <role> TO <user> IDENTIFIED BY '...' can change an existing
+    user's password, or implicitly create a new one, the same way a table,
+    routine or db-level GRANT can; check that before TOI too.
+  */
+  bool wsrep_pre_checked;
+  if (wsrep_pre_check_grant_users(thd, list, true/*skip_first: the role*/,
+                                  revoke, create_new_user, false,
+                                  &wsrep_pre_checked))
+    DBUG_RETURN(TRUE);
+#endif /* WITH_WSREP */
+
+  DEBUG_SYNC(thd, "grant_role_before_toi");
+  WSREP_TO_ISOLATION_BEGIN(WSREP_MYSQL_DB, NULL, NULL);
+
+  /*
+    The role or the privileges may change before the locks below are
+    taken, so the role is looked up and the privilege checked again.
+
+    Under TOI, the privilege check done before replication is final: the
+    appliers on the other nodes skip it, so checking again here could
+    refuse the statement on this node only, if an ACL change was ordered
+    between the check and the start of TOI. The role lookup is repeated
+    in any case, it gives the same result on every node.
+  */
+  check_privilege= true;
+#ifdef WITH_WSREP
+  if (WSREP(thd) && wsrep_thd_is_local_toi(thd))
+    check_privilege= false;
+#endif /* WITH_WSREP */
+
   if ((result= tables.open_and_lock(thd, Table_user | Table_roles_mapping, TL_WRITE)))
     DBUG_RETURN(result != 1);
 
+  /*
+    The per-user privilege was already checked, and is final, before TOI
+    above: an ACL change racing with this statement between that check and
+    here must not refuse the statement on this node only, once the other
+    nodes have committed to applying it.
+  */
+  check_auth_privilege= true;
+#ifdef WITH_WSREP
+  if (wsrep_pre_checked)
+    check_auth_privilege= false;
+#endif /* WITH_WSREP */
+
   mysql_rwlock_wrlock(&LOCK_grant);
   mysql_mutex_lock(&acl_cache->lock);
-  if (!(role= find_acl_role(rolename, false)))
+  if (!(role= find_grantable_role(thd, rolename, check_privilege)))
   {
     mysql_mutex_unlock(&acl_cache->lock);
     mysql_rwlock_unlock(&LOCK_grant);
-    my_error(ER_INVALID_ROLE, MYF(0), rolename.str);
-    DBUG_RETURN(TRUE);
-  }
-
-  if (!can_grant_role(thd, role))
-  {
-    mysql_mutex_unlock(&acl_cache->lock);
-    mysql_rwlock_unlock(&LOCK_grant);
-    my_error(ER_ACCESS_DENIED_NO_PASSWORD_ERROR, MYF(0),
-             thd->security_ctx->priv_user, thd->security_ctx->priv_host);
     DBUG_RETURN(TRUE);
   }
 
@@ -9409,7 +9676,8 @@ bool mysql_grant_role(THD *thd, List <LEX_USER> &list, bool revoke)
       user_combo.user = username;
       user_combo.host = hostname;
 
-      if (copy_and_check_auth(&user_combo, &user_combo, thd) ||
+      if (copy_and_check_auth(&user_combo, &user_combo, thd,
+                              check_auth_privilege) ||
           replace_user_table(thd, tables.user_table(), &user_combo, NO_ACL,
                              false, create_new_user,
                              (!is_public(&user_combo) && no_auto_create_user),
@@ -9526,6 +9794,11 @@ bool mysql_grant_role(THD *thd, List <LEX_USER> &list, bool revoke)
   mysql_rwlock_unlock(&LOCK_grant);
 
   DBUG_RETURN(result);
+
+#ifdef WITH_WSREP
+wsrep_error_label:
+  DBUG_RETURN(TRUE);
+#endif /* WITH_WSREP */
 }
 
 
@@ -9572,6 +9845,25 @@ bool mysql_grant(THD *thd, LEX_CSTRING db, List <LEX_USER> &list,
     proxied_user= str_list++;
   }
 
+  if (!revoke_grant)
+    create_new_users= test_if_create_new_users(thd);
+
+#ifdef WITH_WSREP
+  bool wsrep_pre_checked;
+  if (wsrep_pre_check_grant_users(thd, list, is_proxy/*skip_first*/,
+                                  revoke_grant, create_new_users, is_deny,
+                                  &wsrep_pre_checked))
+    DBUG_RETURN(TRUE);
+
+  /*
+    The other nodes apply the statement with all privileges, so send it to
+    them only after the checks above have passed.
+  */
+  if (WSREP_ON && WSREP(thd) &&
+      wsrep_to_isolation_begin(thd, WSREP_MYSQL_DB, NULL, NULL))
+    DBUG_RETURN(TRUE);
+#endif /* WITH_WSREP */
+
   const uint tables_to_open= Table_user | (is_proxy ? Table_proxies_priv : Table_db);
   Grant_tables tables;
   if ((result= tables.open_and_lock(thd, tables_to_open, TL_WRITE)))
@@ -9579,8 +9871,17 @@ bool mysql_grant(THD *thd, LEX_CSTRING db, List <LEX_USER> &list,
 
   DBUG_ASSERT(!thd->is_current_stmt_binlog_format_row());
 
-  if (!revoke_grant)
-    create_new_users= test_if_create_new_users(thd);
+#ifdef WITH_WSREP
+  /*
+    The per-user privilege was already checked, and is final, before TOI
+    above: an ACL change racing with this statement between that check and
+    here must not refuse the statement on this node only, once the other
+    nodes have committed to applying it.
+  */
+  bool check_auth_privilege= !wsrep_pre_checked;
+#else
+  bool check_auth_privilege= true;
+#endif /* WITH_WSREP */
 
   /* go through users in user_list */
   mysql_rwlock_wrlock(&LOCK_grant);
@@ -9602,7 +9903,7 @@ bool mysql_grant(THD *thd, LEX_CSTRING db, List <LEX_USER> &list,
       continue;
     }
 
-    if (copy_and_check_auth(Str, tmp_Str, thd) ||
+    if (copy_and_check_auth(Str, tmp_Str, thd, check_auth_privilege) ||
         replace_user_table(thd, tables.user_table(), Str,
                            (!db.str ? rights : NO_ACL),
                            revoke_grant, create_new_users,
@@ -9753,6 +10054,8 @@ static bool grant_load(THD *thd,
     do
     {
       GRANT_TABLE *mem_check;
+      if (acl_row_is_invalid(t_table, 4))
+        continue;
       /* TODO(cvicentiu) convert this to use tables_priv and columns_priv. */
       if (!(mem_check= new (&grant_memroot) GRANT_TABLE(t_table, c_table)))
       {
@@ -9798,6 +10101,8 @@ static bool grant_load(THD *thd,
       {
         GRANT_NAME *mem_check;
         HASH *hash;
+        if (acl_row_is_invalid(p_table, 4))
+          continue;
         if (!(mem_check= new (&grant_memroot) GRANT_NAME(p_table, TRUE)))
         {
           /* This could only happen if we are out memory */
@@ -10949,6 +11254,30 @@ access_t get_table_grant(THD *thd, TABLE_LIST *table)
   access_t privilege(table->grant.privilege);
   mysql_rwlock_unlock(&LOCK_grant);
   return privilege;
+}
+
+
+/*
+  Do the global, database and table grants of the current security context
+  cover 'want' on db.table? Column grants do not count, but a column-level
+  DENY does: a privilege that is denied on any column is not covered.
+  Read only, leaves the grant state of the TABLE_LIST alone.
+*/
+
+bool table_level_access_covers(THD *thd, privilege_t want,
+                               const char *db, const char *table)
+{
+  access_t have(NO_ACL);
+  GRANT_INFO grant;
+
+  /* Fills 'have' with the global and database privileges */
+  (void) check_access(thd, want, db, &have, NULL, 0, true);
+
+  mysql_rwlock_rdlock(&LOCK_grant);
+  grant.read(thd->security_ctx, db, table);
+  have= merge_with_parent(grant.aggregate_privs(), have);
+  mysql_rwlock_unlock(&LOCK_grant);
+  return !(want & ~have);
 }
 
 
@@ -14467,18 +14796,13 @@ bool Sql_cmd_grant_proxy::execute(THD *thd)
       check_access_proxy(thd, lex->users_list))
     return true;
 
-  WSREP_TO_ISOLATION_BEGIN(WSREP_MYSQL_DB, NULL, NULL);
-  /* Conditionally writes to binlog */
+  /* Conditionally writes to binlog. Starts the TOI replication itself,
+     after its own privilege checks have passed. */
   if (mysql_grant(thd, null_clex_str/*db*/, lex->users_list, m_grant_option,
                   is_revoke(), true/*proxy*/,m_deny))
     return true;
 
   return !is_revoke() && user_list_reset_mqh(thd, lex->users_list);
-
-#ifdef WITH_WSREP
-wsrep_error_label:
-  return true;
-#endif // WITH_WSREP
 }
 
 
@@ -14546,15 +14870,11 @@ bool Sql_cmd_grant_table::execute_exact_table(THD *thd, TABLE_LIST *table)
        check_grant(thd, m_object_privilege | m_column_privilege_total | GRANT_ACL,
                    lex->query_tables, FALSE, UINT_MAX, FALSE)))
     return true;
-  /* Conditionally writes to binlog */
-  WSREP_TO_ISOLATION_BEGIN(WSREP_MYSQL_DB, NULL, NULL);
+  /* Conditionally writes to binlog. Starts the TOI replication itself,
+     after its own privilege checks have passed. */
   return mysql_table_grant(thd, lex->query_tables, lex->users_list,
                            m_columns, m_object_privilege,
                            is_revoke(), m_deny);
-#ifdef WITH_WSREP
-wsrep_error_label:
-  return true;
-#endif // WITH_WSREP
 }
 
 
@@ -14580,18 +14900,14 @@ bool Sql_cmd_grant_sp::execute(THD *thd)
        check_grant_routine(thd, grants|GRANT_ACL, lex->query_tables, &m_sph, 0)))
     return true;
 
-  /* Conditionally writes to binlog */
-  WSREP_TO_ISOLATION_BEGIN(WSREP_MYSQL_DB, NULL, NULL);
+  /* Conditionally writes to binlog. Starts the TOI replication itself,
+     after its own privilege checks have passed. */
   if (mysql_routine_grant(thd, lex->query_tables, &m_sph,
                           lex->users_list, grants,
                           is_revoke(), true,m_deny))
     return true;
   my_ok(thd);
   return false;
-#ifdef WITH_WSREP
-wsrep_error_label:
-  return true;
-#endif // WITH_WSREP
 }
 
 
@@ -14614,18 +14930,13 @@ bool Sql_cmd_grant_table::execute_table_mask(THD *thd)
     return true;
   }
 
-  WSREP_TO_ISOLATION_BEGIN(WSREP_MYSQL_DB, NULL, NULL);
-  /* Conditionally writes to binlog */
+  /* Conditionally writes to binlog. Starts the TOI replication itself,
+     after its own privilege checks have passed. */
   if (mysql_grant(thd, m_db, lex->users_list, m_object_privilege,
                   is_revoke(), false/*not proxy*/,m_deny))
     return true;
 
   return !is_revoke() && user_list_reset_mqh(thd, lex->users_list);
-
-#ifdef WITH_WSREP
-wsrep_error_label:
-  return true;
-#endif // WITH_WSREP
 }
 
 
@@ -16736,21 +17047,30 @@ static void server_mpvio_info(MYSQL_PLUGIN_VIO *vio,
 #ifdef HAVE_OPENSSL
 /*
   Whether the linked library's X509_NAME_oneline() backslash-escapes a
-  literal '/' or '+' inside an RDN value. True for OpenSSL >= 3.0.0.
-  False for OpenSSL < 3.0 and WolfSSL, which never escapes (reported
-  upstream: wolfSSL/wolfssl#11392).
+  literal '/' or '+' inside an RDN value. True for OpenSSL >= 3.0.0 and
+  WolfSSL (since 5.9.6), false for OpenSSL < 3.0.
 */
-#if !defined(HAVE_WOLFSSL) && OPENSSL_VERSION_NUMBER >= 0x30000000L
+#if defined(HAVE_WOLFSSL) || OPENSSL_VERSION_NUMBER >= 0x30000000L
 #define X509_LIB_ESCAPES_SEPARATORS 1
 #else
 #define X509_LIB_ESCAPES_SEPARATORS 0
 #endif
 
+/* Whether a backslash before c is an escape. WolfSSL also escapes '\\' */
+static inline bool x509_is_escapable(char c)
+{
+#ifdef HAVE_WOLFSSL
+  if (c == '\\')
+    return true;
+#endif
+  return c == '/' || c == '+';
+}
+
 /**
   Compare two X509_NAME_oneline() strings where only one side may carry
-  a backslash-escape before a literal '/' or '+'.
+  backslash-escapes, see x509_is_escapable().
 
-  @param escaped  name that may contain a backslash before '/' or '+'
+  @param escaped  name that may contain backslash-escapes
   @param raw      name that never does
 
   @return same sign convention as strcmp()
@@ -16759,7 +17079,7 @@ static int x509_cmp_escaped_raw(const char *escaped, const char *raw)
 {
   for (;;)
   {
-    if (*escaped == '\\' && (escaped[1] == '/' || escaped[1] == '+'))
+    if (*escaped == '\\' && x509_is_escapable(escaped[1]))
       escaped++;
     if (*escaped != *raw)
       return (unsigned char) *escaped - (unsigned char) *raw;

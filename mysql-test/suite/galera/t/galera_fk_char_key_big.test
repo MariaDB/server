@@ -128,3 +128,5 @@ while ($shape < 10)
 --connection node_2
 SET GLOBAL wsrep_slave_threads = DEFAULT;
 --disconnect node_2a
+
+--source include/galera_end.inc

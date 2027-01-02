@@ -2,6 +2,7 @@
 /*  Name: TABDOS.H    Version 3.3                                      */
 /*                                                                     */
 /*  (C) Copyright to the author Olivier BERTRAND          1999-2015    */
+/*  Copyright (c) 2013, 2026, MariaDB plc.                             */
 /*                                                                     */
 /*  This file contains the DOS classes declares.                       */
 /***********************************************************************/
@@ -116,7 +117,6 @@ class DllExport TDBDOS : public TDBASE {
   friend class TXTFAM;
   friend class DOSFAM;
   friend class VCTCOL;
-  friend RCODE CntDeleteRow(PGLOBAL, PTDB, bool);
  public:
   // Constructors
   TDBDOS(PDOSDEF tdp, PTXF txfp);

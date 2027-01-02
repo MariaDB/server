@@ -1,0 +1,99 @@
+#
+# MDEV-42647 Non-core dictionary tables not loaded with
+# innodb_force_recovery=6
+#
+# restart: --innodb-data-home-dir=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb-log-group-home-dir=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb_undo_directory=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --debug_dbug=+d,defer_sys_virtual
+SELECT NAME FROM INFORMATION_SCHEMA.INNODB_SYS_TABLES
+WHERE SPACE=0 AND NAME='SYS_VIRTUAL';
+NAME
+CREATE TABLE t1(a INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES(1);
+CREATE TABLE parent(a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE child(a INT, FOREIGN KEY(a) REFERENCES parent(a)) ENGINE=InnoDB;
+# restart: --innodb-data-home-dir=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb-log-group-home-dir=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb_undo_directory=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb-read-only
+SELECT * FROM t1;
+ERROR 42000: Unknown storage engine 'InnoDB'
+FOUND 1 /Cannot create system tables in read-only mode/ in mysqld.1.err
+# restart: --innodb-data-home-dir=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb-log-group-home-dir=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb_undo_directory=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb-force-recovery=3
+SELECT NAME FROM INFORMATION_SCHEMA.INNODB_SYS_TABLES
+WHERE SPACE=0 AND NAME IN ('SYS_FOREIGN','SYS_FOREIGN_COLS','SYS_VIRTUAL')
+ORDER BY NAME;
+NAME
+SYS_FOREIGN
+SYS_FOREIGN_COLS
+SHOW CREATE TABLE child;
+Table	Create Table
+child	CREATE TABLE `child` (
+  `a` int(11) DEFAULT NULL,
+  KEY `a` (`a`),
+  CONSTRAINT `1` FOREIGN KEY (`a`) REFERENCES `parent` (`a`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+SELECT * FROM t1;
+a
+1
+# restart: --innodb-data-home-dir=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb-log-group-home-dir=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb_undo_directory=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb-force-recovery=4
+SELECT NAME FROM INFORMATION_SCHEMA.INNODB_SYS_TABLES
+WHERE SPACE=0 AND NAME IN ('SYS_FOREIGN','SYS_FOREIGN_COLS','SYS_VIRTUAL')
+ORDER BY NAME;
+NAME
+SYS_FOREIGN
+SYS_FOREIGN_COLS
+SHOW CREATE TABLE child;
+Table	Create Table
+child	CREATE TABLE `child` (
+  `a` int(11) DEFAULT NULL,
+  KEY `a` (`a`),
+  CONSTRAINT `1` FOREIGN KEY (`a`) REFERENCES `parent` (`a`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+SELECT * FROM t1;
+a
+1
+# restart: --innodb-data-home-dir=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb-log-group-home-dir=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb_undo_directory=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb-force-recovery=5
+SELECT NAME FROM INFORMATION_SCHEMA.INNODB_SYS_TABLES
+WHERE SPACE=0 AND NAME IN ('SYS_FOREIGN','SYS_FOREIGN_COLS','SYS_VIRTUAL')
+ORDER BY NAME;
+NAME
+SYS_FOREIGN
+SYS_FOREIGN_COLS
+SHOW CREATE TABLE child;
+Table	Create Table
+child	CREATE TABLE `child` (
+  `a` int(11) DEFAULT NULL,
+  KEY `a` (`a`),
+  CONSTRAINT `1` FOREIGN KEY (`a`) REFERENCES `parent` (`a`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+SELECT * FROM t1;
+a
+1
+# restart: --innodb-data-home-dir=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb-log-group-home-dir=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb_undo_directory=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb-force-recovery=6
+SELECT NAME FROM INFORMATION_SCHEMA.INNODB_SYS_TABLES
+WHERE SPACE=0 AND NAME IN ('SYS_FOREIGN','SYS_FOREIGN_COLS','SYS_VIRTUAL')
+ORDER BY NAME;
+NAME
+SYS_FOREIGN
+SYS_FOREIGN_COLS
+SHOW CREATE TABLE child;
+Table	Create Table
+child	CREATE TABLE `child` (
+  `a` int(11) DEFAULT NULL,
+  KEY `a` (`a`),
+  CONSTRAINT `1` FOREIGN KEY (`a`) REFERENCES `parent` (`a`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+SELECT * FROM t1;
+a
+1
+# restart: --innodb-data-home-dir=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb-log-group-home-dir=MYSQLTEST_VARDIR/tmp/sys_virtual_missing --innodb_undo_directory=MYSQLTEST_VARDIR/tmp/sys_virtual_missing
+SELECT NAME FROM INFORMATION_SCHEMA.INNODB_SYS_TABLES
+WHERE SPACE=0 AND NAME IN ('SYS_FOREIGN','SYS_FOREIGN_COLS','SYS_VIRTUAL')
+ORDER BY NAME;
+NAME
+SYS_FOREIGN
+SYS_FOREIGN_COLS
+SYS_VIRTUAL
+CREATE TABLE t2(a INT, b INT AS (a) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO t2(a) VALUES(1);
+SELECT * FROM t2;
+a	b
+1	1
+DROP TABLE t2, child, parent, t1;
+# restart

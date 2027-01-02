@@ -35,3 +35,5 @@ CALL mtr.add_suppression("Skipped GCache ring buffer recovery");
 include/assert_grep.inc [not found from cache, falling back to SST]
 connection node_2;
 CALL mtr.add_suppression("Skipped GCache ring buffer recovery");
+disconnect node_2;
+disconnect node_1;

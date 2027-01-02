@@ -1010,7 +1010,7 @@ PSI_file_key key_file_binlog,  key_file_binlog_cache, key_file_binlog_index,
   key_file_loadfile, key_file_log_event_data, key_file_log_event_info,
   key_file_log_ddl,
   key_file_master_info, key_file_misc, key_file_partition_ddl_log,
-  key_file_pid, key_file_relay_log_info, key_file_send_file, key_file_tclog,
+  key_file_pid, key_file_relay_log_info, key_file_tclog,
   key_file_trg, key_file_trn, key_file_init;
 PSI_file_key key_file_query_log, key_file_slow_log;
 PSI_file_key key_file_relaylog, key_file_relaylog_index,
@@ -2407,6 +2407,17 @@ static void set_root(const char *path)
 #endif
 }
 
+#ifdef _WIN32
+/* Windows clamps a plain backlog; SOMAXCONN_HINT honors it from 200 up. */
+#define WIN_MIN_BACKLOG_HINT 200
+static inline int adjust_backlog(int backlog)
+{
+  return backlog >= WIN_MIN_BACKLOG_HINT ? SOMAXCONN_HINT(backlog) : backlog;
+}
+#else
+static inline int adjust_backlog(int backlog) { return backlog; }
+#endif
+
 /**
    Activate usage of a tcp port
 */
@@ -2607,7 +2618,7 @@ static void activate_tcp_port(uint port,
                         "port: %u ?", port);
         unireg_abort(1);
       }
-      if (mysql_socket_listen(ip_sock,(int) back_log) < 0)
+      if (mysql_socket_listen(ip_sock, adjust_backlog((int) back_log)) < 0)
       {
         sql_perror("Can't start server: listen() on TCP/IP port");
         sql_print_error("listen() on TCP/IP failed with error %d",
@@ -9890,7 +9901,6 @@ static PSI_file_info all_server_files[]=
   { &key_file_pid, "pid", 0},
   { &key_file_query_log, "query_log", 0},
   { &key_file_relay_log_info, "relay_log_info", 0},
-  { &key_file_send_file, "send_file", 0},
   { &key_file_slow_log, "slow_log", 0},
   { &key_file_tclog, "tclog", 0},
   { &key_file_trg, "trigger_name", 0},

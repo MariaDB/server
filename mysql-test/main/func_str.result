@@ -5780,6 +5780,104 @@ having insert(m, 1, 0, cast('x' as binary)) <> '' and char_length(m) = 1;
 h	m
 D0B4	д
 drop table t1;
+#
+# MDEV-42464 ASAN stack-buffer-overflow in Item_func_rpad::val_str with a user variable relabelled by an unexecuted assignment
+#
+SET @p= CONCAT(_latin1 0x0061D800, REPEAT(_latin1 'B', 200));
+DO IF(0, @p:=_utf16'x', 0);
+SELECT HEX(RPAD('a', 10, @p)), HEX(LPAD('a', 10, @p));
+HEX(RPAD('a', 10, @p))	HEX(LPAD('a', 10, @p))
+0061006100610061006100610061006100610061	0061006100610061006100610061006100610061
+Warnings:
+Warning	1300	Invalid utf16 character string: '\xD8\x00BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB...'
+Warning	1300	Invalid utf16 character string: '\xD8\x00BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB...'
+SELECT HEX(RPAD(@p, 4, 'c')), HEX(LPAD(@p, 4, 'c'));
+HEX(RPAD(@p, 4, 'c'))	HEX(LPAD(@p, 4, 'c'))
+0061006300630063	0063006300630061
+Warnings:
+Warning	1300	Invalid utf16 character string: '\xD8\x00BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB...'
+Warning	1300	Invalid utf16 character string: '\xD8\x00BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB...'
+SELECT HEX(RPAD(@p, 2, 'c')), HEX(LPAD(@p, 2, 'c'));
+HEX(RPAD(@p, 2, 'c'))	HEX(LPAD(@p, 2, 'c'))
+00610063	00630061
+Warnings:
+Warning	1300	Invalid utf16 character string: '\xD8\x00BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB...'
+Warning	1300	Invalid utf16 character string: '\xD8\x00BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB...'
+SET @p= _latin1 0xD800;
+DO IF(0, @p:=_utf16'x', 0);
+SELECT RPAD('a', 10, @p), LPAD('a', 10, @p);
+RPAD('a', 10, @p)	LPAD('a', 10, @p)
+NULL	NULL
+Warnings:
+Warning	1300	Invalid utf16 character string: '\xD8\x00'
+Warning	1300	Invalid utf16 character string: '\xD8\x00'
+SET @p= _latin1 0x0000006100;
+DO IF(0, @p:=_utf32'x', 0);
+SELECT LENGTH(RPAD('a', 1000, @p)), LENGTH(LPAD('a', 1000, @p));
+LENGTH(RPAD('a', 1000, @p))	LENGTH(LPAD('a', 1000, @p))
+4000	4000
+Warnings:
+Warning	1300	Invalid utf32 character string: '\x00'
+Warning	1300	Invalid utf32 character string: '\x00'
+SELECT HEX(RPAD(@p, 3, 'c')), HEX(LPAD(@p, 3, 'c'));
+HEX(RPAD(@p, 3, 'c'))	HEX(LPAD(@p, 3, 'c'))
+000000610000006300000063	000000630000006300000061
+Warnings:
+Warning	1300	Invalid utf32 character string: '\x00'
+Warning	1300	Invalid utf32 character string: '\x00'
+SET @p= CONCAT(_latin1 0x0061D800, REPEAT(_latin1 'B', 200));
+DO IF(0, @p:=_utf16'x', 0);
+SELECT HEX(RPAD(@p, seq, 'c')), HEX(LPAD('a', seq, @p)) FROM seq_1_to_3;
+HEX(RPAD(@p, seq, 'c'))	HEX(LPAD('a', seq, @p))
+0061	0061
+00610063	00610061
+006100630063	006100610061
+Warnings:
+Warning	1300	Invalid utf16 character string: '\xD8\x00BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB...'
+Warning	1300	Invalid utf16 character string: '\xD8\x00BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB...'
+SELECT HEX(RPAD('a', 3, IF(seq, @p, 'c'))) FROM seq_1_to_3;
+HEX(RPAD('a', 3, IF(seq, @p, 'c')))
+006100610061
+006100610061
+006100610061
+Warnings:
+Warning	1300	Invalid utf16 character string: '\xD8\x00BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB...'
+Warning	1300	Invalid utf16 character string: '\xD8\x00BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB...'
+Warning	1300	Invalid utf16 character string: '\xD8\x00BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB...'
+CREATE VIEW v1 AS SELECT HEX(RPAD(CONVERT('a' USING utf16), 3, 'c')), HEX(LPAD('a', 3, CONVERT('c' USING utf16)));
+SELECT * FROM v1;
+HEX(RPAD(CONVERT('a' USING utf16), 3, 'c'))	HEX(LPAD('a', 3, CONVERT('c' USING utf16)))
+006100630063	006300630061
+DROP VIEW v1;
+PREPARE s FROM "SELECT HEX(RPAD(CONVERT('a' USING utf16), 3, 'c')), HEX(LPAD('a', 3, CONVERT('c' USING utf16)))";
+EXECUTE s;
+HEX(RPAD(CONVERT('a' USING utf16), 3, 'c'))	HEX(LPAD('a', 3, CONVERT('c' USING utf16)))
+006100630063	006300630061
+DEALLOCATE PREPARE s;
+#
+# MDEV-42463 UPPER()/LOWER() on ill-formed utf16 returns bytes the converter never wrote
+#
+SET @l= CONCAT(_latin1 0x0061D800, REPEAT(_latin1 'A', 800));
+SET @u= CONCAT(_latin1 0x0041D800, REPEAT(_latin1 'A', 800));
+DO IF(0, @l:=_utf16'x', 0), IF(0, @u:=_utf16'x', 0);
+SELECT HEX(UPPER(@l)), HEX(LOWER(@u));
+HEX(UPPER(@l))	HEX(LOWER(@u))
+0041	0061
+SET @l= _latin1 0x0000006100, @u= _latin1 0x0000004100;
+DO IF(0, @l:=_utf32'x', 0), IF(0, @u:=_utf32'x', 0);
+SELECT HEX(UPPER(@l)), HEX(LOWER(@u));
+HEX(UPPER(@l))	HEX(LOWER(@u))
+00000041	00000061
+SET @l= _latin1 0x006100, @u= _latin1 0x004100;
+DO IF(0, @l:=_ucs2'x', 0), IF(0, @u:=_ucs2'x', 0);
+SELECT HEX(UPPER(@l)), HEX(LOWER(@u));
+HEX(UPPER(@l))	HEX(LOWER(@u))
+0041	0061
+SET @l= _latin1 0x610000D8, @u= _latin1 0x410000D8;
+DO IF(0, @l:=_utf16le'x', 0), IF(0, @u:=_utf16le'x', 0);
+SELECT HEX(UPPER(@l)), HEX(LOWER(@u));
+HEX(UPPER(@l))	HEX(LOWER(@u))
+4100	6100
 # End of 10.11 tests
 #
 # MDEV-9069 extend AES_ENCRYPT() and AES_DECRYPT() to support IV and the algorithm

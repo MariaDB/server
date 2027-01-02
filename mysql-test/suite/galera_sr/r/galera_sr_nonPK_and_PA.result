@@ -3,7 +3,7 @@ connection node_1;
 connection node_2;
 SET SESSION wsrep_sync_wait = 0;
 SET GLOBAL wsrep_slave_threads = 2;
-flush status;
+FLUSH GLOBAL STATUS;
 connection node_1;
 CREATE TABLE t1 (f1 int, f2 int) ENGINE=InnoDB;
 CREATE TABLE t2 (f1 int primary key, f2 int) ENGINE=InnoDB;
@@ -32,15 +32,34 @@ UPDATE t2 set f2=2 where f1=2;
 connection node_2;
 SET SESSION wsrep_on = 0;
 SET SESSION wsrep_on = 1;
+SET GLOBAL wsrep_provider_options = 'dbug=';
+SET GLOBAL wsrep_provider_options = 'dbug=';
 SET GLOBAL wsrep_provider_options = 'signal=commit_monitor_slave_enter_sync';
-SET GLOBAL wsrep_provider_options = 'dbug=';
 SET GLOBAL wsrep_provider_options = 'signal=apply_monitor_slave_enter_sync';
-SET GLOBAL wsrep_provider_options = 'dbug=';
 connection node_1;
 COMMIT;
+SELECT * FROM t1 ORDER BY f1;
+f1	f2
+1	1
+2	0
+SELECT * FROM t2 ORDER BY f1;
+f1	f2
+1	1
+2	2
+connection node_2;
+SELECT * FROM t1 ORDER BY f1;
+f1	f2
+1	1
+2	0
+SELECT * FROM t2 ORDER BY f1;
+f1	f2
+1	1
+2	2
 connection node_1;
 SET GLOBAL wsrep_slave_threads = DEFAULT;
 DROP TABLE t1;
 DROP TABLE t2;
 connection node_2;
 SET GLOBAL wsrep_slave_threads = DEFAULT;
+disconnect node_2;
+disconnect node_1;

@@ -19,3 +19,5 @@ VARIABLE_VALUE = 2
 1
 connection node_1;
 DROP TABLE t1;
+disconnect node_2;
+disconnect node_1;

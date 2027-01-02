@@ -2,7 +2,7 @@
 #define HANDLER_INCLUDED
 /*
    Copyright (c) 2000, 2019, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2023, MariaDB
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or
    modify it under the terms of the GNU General Public License
@@ -1586,6 +1586,16 @@ struct handlerton : public transaction_participant
   /* Called at startup to update default engine costs */
   void (*update_optimizer_costs)(OPTIMIZER_COSTS *costs);
   void *optimizer_costs;                        /* Costs are stored here */
+
+  /* Block until the storage engine has completed background tasks
+     started at recovery (e.g. rollback of recovered transactions),
+     which could conflict with applying replicated write sets.
+     Only used by WSREP, but must not be under #ifdef WITH_WSREP:
+     WITH_WSREP is not defined for the embedded server, while plugins
+     are shared with the non-embedded build, so a conditionally
+     present member would change the layout of handlerton between them. */
+  void (*wait_until_initialized)(handlerton *hton);
+
   /*
     Notify the storage engine that the definition of the table (and the .frm
     file) has changed. Returns 0 if ok.
@@ -2440,6 +2450,7 @@ struct Table_scope_and_contents_source_pod_st // For trivial members
   enum_stats_auto_recalc stats_auto_recalc;
   bool varchar;                         ///< 1 if table has a VARCHAR
   bool sequence;                        // If SEQUENCE=1 was used
+  bool org_tmp_table_dropped;
   /*
     True if we are using OPTIMIZE TABLE, REPAIR TABLE or ALTER TABLE FORCE
     in which case the 'new' table should have identical storage layout
@@ -5887,6 +5898,7 @@ int ha_savepoint(THD *thd, SAVEPOINT *sv);
 int ha_release_savepoint(THD *thd, SAVEPOINT *sv);
 #ifdef WITH_WSREP
 int ha_abort_transaction(THD *bf_thd, THD *victim_thd, my_bool signal);
+void wsrep_wait_until_innodb_initialized();
 #endif
 
 /* these are called by storage engines */

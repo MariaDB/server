@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2000, 2018, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2024, MariaDB Corporation.
+   Copyright (c) 2009, 2027, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -39,7 +39,6 @@
 #endif
 #include "my_readline.h"
 #include <signal.h>
-#include <violite.h>
 #include <my_sys.h>
 #include <source_revision.h>
 #if defined(HAVE_LOCALE_H)
@@ -59,6 +58,10 @@ static char *server_version= NULL;
 
 #include "sql_string.h"
 #include "client_metadata.h"
+
+#ifdef GWINSZ_IN_SYS_IOCTL
+#include <sys/ioctl.h>
+#endif
 
 extern "C" {
 #if defined(HAVE_CURSES_H) && defined(HAVE_TERM_H)
@@ -238,7 +241,8 @@ static char **defaults_argv;
 enum enum_info_type { INFO_INFO,INFO_ERROR,INFO_RESULT};
 typedef enum enum_info_type INFO_TYPE;
 
-enum ss_comment_type { SSC_NONE= 0, SSC_CONDITIONAL, SSC_HINT };
+enum ss_comment_type { SSC_NONE= 0, SSC_CONDITIONAL, SSC_HINT,
+                       SSC_HINT_IN_CONDITIONAL };
 
 static MYSQL mysql;			/* The connection */
 static my_bool ignore_errors=0,wait_flag=0,quick=0,
@@ -2446,7 +2450,8 @@ static int read_and_execute(bool interactive)
       (We want to allow help, print and clear anywhere at line start
     */
     if ((named_cmds || glob_buffer.is_empty())
-	&& !ml_comment && !in_string && (com= find_command(line)))
+	&& !ml_comment && !in_string && ss_comment < SSC_HINT
+        && (com= find_command(line)))
     {
       if ((*com->func)(&glob_buffer,line) > 0)
 	break;
@@ -2673,7 +2678,8 @@ static bool add_line(String &buffer, char *line, size_t line_length,
       continue;
     }
 #endif
-    if (!*ml_comment && inchar == '\\' && *in_string != '`' &&
+    if (!*ml_comment && *ss_comment < SSC_HINT &&
+        inchar == '\\' && *in_string != '`' &&
         !(*in_string == '"' &&
           (mysql.server_status & SERVER_STATUS_ANSI_QUOTES)) &&
         !(*in_string &&
@@ -2743,7 +2749,7 @@ static bool add_line(String &buffer, char *line, size_t line_length,
 	continue;
       }
     }
-    else if (!*ml_comment && !*in_string && *ss_comment != SSC_HINT &&
+    else if (!*ml_comment && !*in_string && *ss_comment < SSC_HINT &&
              is_prefix(pos, delimiter))
     {
       // Found a statement. Continue parsing after the delimiter
@@ -2787,7 +2793,7 @@ static bool add_line(String &buffer, char *line, size_t line_length,
       }
       buffer.length(0);
     }
-    else if (!*ml_comment && *ss_comment != SSC_HINT &&
+    else if (!*ml_comment && *ss_comment < SSC_HINT &&
              (!*in_string &&
               (inchar == '#' ||
                (inchar == '-' && pos[1] == '-' &&
@@ -2834,7 +2840,7 @@ static bool add_line(String &buffer, char *line, size_t line_length,
     }
     else if (!*in_string && inchar == '/' && pos[1] == '*' &&
              pos[2] != '!' && !(pos[2] == 'M' && pos[3] == '!') &&
-             pos[2] != '+' && *ss_comment != SSC_HINT)
+             pos[2] != '+' && *ss_comment < SSC_HINT)
     {
       if (preserve_comments)
       {
@@ -2850,8 +2856,7 @@ static bool add_line(String &buffer, char *line, size_t line_length,
         out=line;
       }
     }
-    else if (*ml_comment && *ss_comment == SSC_NONE &&
-             inchar == '*' && *(pos + 1) == '/')
+    else if (*ml_comment && inchar == '*' && *(pos + 1) == '/')
     {
       if (preserve_comments)
       {
@@ -2872,24 +2877,27 @@ static bool add_line(String &buffer, char *line, size_t line_length,
     }      
     else
     {						// Add found char to buffer
-      if (!*in_string && inchar == '/' && pos[1] == '*')
+      if (!*ml_comment && *ss_comment < SSC_HINT && !*in_string &&
+          inchar == '/' && pos[1] == '*')
       {
-        if (pos[2] == '!')
+        if (pos[2] == '!' || (pos[2] == 'M' && pos[3] == '!'))
           *ss_comment= SSC_CONDITIONAL;
         else if (pos[2] == '+')
-          *ss_comment= SSC_HINT;
+          *ss_comment= *ss_comment == SSC_CONDITIONAL ?
+                       SSC_HINT_IN_CONDITIONAL : SSC_HINT;
       }
       else if (!*in_string && *ss_comment != SSC_NONE &&
                inchar == '*' && *(pos + 1) == '/')
       {
-        *ss_comment= SSC_NONE;
+        *ss_comment= *ss_comment == SSC_HINT_IN_CONDITIONAL ?
+                     SSC_CONDITIONAL : SSC_NONE;
         *out++= *pos++;                       // copy '*'
         *out++= *pos;                         // copy '/'
         continue;
       }
       if (inchar == *in_string)
 	*in_string= 0;
-      else if (!*ml_comment && !*in_string && *ss_comment != SSC_HINT &&
+      else if (!*ml_comment && !*in_string && *ss_comment < SSC_HINT &&
 	       (inchar == '\'' || inchar == '"' || inchar == '`'))
 	*in_string= (char) inchar;
       if (!*ml_comment || preserve_comments)

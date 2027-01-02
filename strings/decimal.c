@@ -1,5 +1,6 @@
 /* Copyright (c) 2004, 2014, Oracle and/or its affiliates.
    Copyright (c) 2009, 2014, Monty Program Ab.
+   Copyright (c) 2014, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -334,15 +335,13 @@ decimal_digits_t decimal_actual_fraction(const decimal_t *from)
 
 int decimal2string(const decimal_t *from, char *to, int *to_len,
                    decimal_digits_t fixed_precision,
-                   decimal_digits_t fixed_decimals,
-                   char filler)
+                   decimal_digits_t fixed_decimals, char filler)
 {
   /* {intg_len, frac_len} output widths; {intg, frac} places in input */
   int len, frac= from->frac, i, intg_len, frac_len, fill, intg;
   decimal_digits_t intg_tmp;
   /* number digits before decimal point */
-  int fixed_intg= (fixed_precision ?
-                   (fixed_precision - fixed_decimals) : 0);
+  int fixed_intg= fixed_precision ? fixed_precision - fixed_decimals : 0;
   int error=E_DEC_OK;
   char *s=to;
   dec1 *buf, *buf0=from->buf, tmp;
@@ -384,6 +383,7 @@ int decimal2string(const decimal_t *from, char *to, int *to_len,
     if (j > frac)
     {
       intg-= j-frac;
+      intg_len= intg;
       frac= 0;
     }
     else

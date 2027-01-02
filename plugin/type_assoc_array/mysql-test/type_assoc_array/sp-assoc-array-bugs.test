@@ -24,3 +24,140 @@ DELIMITER ;$$
 SHOW WARNINGS;
 
 --echo # End of 12.1 bugs
+
+--echo #
+--echo # Start of 12.3 tests
+--echo #
+
+--echo #
+--echo # MDEV-43045 ASAN heap-use-after-free in Item_field_packable_scalar::pack when an assoc array element assignment's right-hand side deletes the element
+--echo #
+
+DELIMITER $$;
+CREATE PACKAGE pkg AS
+  PROCEDURE scalar;
+  PROCEDURE record;
+  PROCEDURE member;
+END;
+$$
+CREATE PACKAGE BODY pkg AS
+  TYPE rec_t IS RECORD (x TEXT, y TEXT);
+  TYPE arr_t IS TABLE OF TEXT INDEX BY VARCHAR(20);
+  TYPE num_t IS TABLE OF INT INDEX BY INT;
+  TYPE arr_rec_t IS TABLE OF rec_t INDEX BY INT;
+  a arr_t;
+  n num_t;
+  r arr_rec_t;
+  t TEXT;
+
+  FUNCTION del_all RETURN TEXT AS
+  BEGIN
+    a.DELETE;
+    r.DELETE;
+    n.DELETE;
+    RETURN REPEAT('d', 60);
+  END;
+  FUNCTION del_one RETURN TEXT AS
+  BEGIN
+    a.DELETE('k');
+    r.DELETE(1);
+    RETURN REPEAT('o', 60);
+  END;
+  FUNCTION grow RETURN TEXT AS
+  BEGIN
+    a('k'):= REPEAT('Y', 5000);
+    r(1):= rec_t(REPEAT('Y', 5000), 'changed');
+    RETURN REPEAT('g', 60);
+  END;
+  FUNCTION other RETURN TEXT AS
+  BEGIN
+    t:= REPEAT('Z', 5000);
+    r(2):= rec_t('other x', 'other y');
+    r(2).x:= 'other';
+    r.DELETE(2);
+    RETURN REPEAT('r', 60);
+  END;
+  FUNCTION new_key RETURN INT AS
+  BEGIN
+    t:= REPEAT('9', 5000);
+    RETURN 5;
+  END;
+
+  PROCEDURE scalar AS
+  BEGIN
+    a('k'):= REPEAT('x', 50);
+    a('l'):= 'l';
+    a('k'):= del_all();
+    SELECT a.COUNT, a('k');
+    a('l'):= 'l';
+    a('k'):= del_one();
+    SELECT a.COUNT, a('k');
+    a('k'):= grow();
+    SELECT a.COUNT, a('k');
+    a('new'):= del_all();
+    SELECT a.COUNT, a('new');
+    BEGIN
+      n(1):= NVL(n(1), 10) + 1;
+    EXCEPTION
+      WHEN OTHERS THEN SELECT SQLERRM, n.COUNT;
+    END;
+    n(1):= 10;
+    n(1):= n(1) + 1;
+    n(1):= n(1) + LENGTH(del_all());
+    SELECT n.COUNT, n(1);
+    t:= '7';
+    n(t):= new_key();
+    SELECT n(7);
+    a:= arr_t('k' => del_all(), 'm' => 'm');
+    SELECT a.COUNT, a('k'), a('m');
+  END;
+
+  PROCEDURE record AS
+  BEGIN
+    r(1):= rec_t('x', REPEAT('y', 50));
+    r(1):= rec_t('x', del_all());
+    SELECT r.COUNT, r(1).x, r(1).y;
+    r(1):= rec_t('x', grow());
+    SELECT r.COUNT, r(1).x, r(1).y;
+    t:= REPEAT('t', 50);
+    r(1):= rec_t(t, other());
+    SELECT r.COUNT, r(1).x, r(1).y;
+    r(1):= rec_t(NULL, other());
+    SELECT r.COUNT, r(1).x, r(1).y;
+    t:= REPEAT('t', 50);
+    r:= arr_rec_t(1 => rec_t(t, other()), 3 => rec_t('x', 'y'));
+    SELECT r.COUNT, r(1).x, r(1).y, r(3).x, r(3).y;
+  END;
+
+  PROCEDURE member AS
+  BEGIN
+    r(1):= rec_t('x', REPEAT('y', 50));
+    r(1).x:= grow();
+    SELECT r(1).x, r(1).y;
+    r(1).y:= other();
+    SELECT r(1).x, r(1).y;
+    r(1).x:= REPEAT('x', 200);
+    SELECT LENGTH(r(1).x), r(1).y;
+    BEGIN
+      r(1).x:= del_all();
+    EXCEPTION
+      WHEN OTHERS THEN SELECT SQLERRM, r.COUNT;
+    END;
+    r(1):= rec_t('x', 'y');
+    BEGIN
+      r(1).x:= del_one();
+    EXCEPTION
+      WHEN OTHERS THEN SELECT SQLERRM, r.COUNT;
+    END;
+  END;
+END;
+$$
+DELIMITER ;$$
+CALL pkg.scalar;
+CALL pkg.record;
+CALL pkg.member;
+DROP PACKAGE pkg;
+
+--echo #
+--echo # End of 12.3 tests
+--echo #

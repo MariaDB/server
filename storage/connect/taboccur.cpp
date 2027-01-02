@@ -425,7 +425,7 @@ int TDBOCCUR::GetMaxSize(PGLOBAL g)
     if (!(Tdbp = GetSubTable(g, ((POCCURDEF)To_Def)->Tablep, TRUE)))
       return 0;
   
-		MaxSize = Mult * Tdbp->GetMaxSize(g);
+		MaxSize = (int)MY_MIN((longlong)Mult * Tdbp->GetMaxSize(g), INT_MAX32);
 		} // endif MaxSize
 
   return MaxSize;

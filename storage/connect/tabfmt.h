@@ -2,6 +2,7 @@
 /*  Name: TABFMT.H    Version 2.5                                      */
 /*                                                                     */
 /*  (C) Copyright to the author Olivier BERTRAND          2001-2016    */
+/*  Copyright (c) 2013, 2026, MariaDB plc.                             */
 /*                                                                     */
 /*  This file contains the CSV and FMT classes declares.               */
 /***********************************************************************/
@@ -137,7 +138,7 @@ class DllExport TDBFMT : public TDBCSV {
  public:
   // Standard constructor
   TDBFMT(PCSVDEF tdp, PTXF txfp) : TDBCSV(tdp, txfp)
-      {FldFormat = NULL; To_Fld = NULL; FmtTest = NULL; Linenum = 0;}
+      {FldFormat = NULL; FmtTest = NULL; Linenum = 0;}
 
   // Copy constructor
   TDBFMT(PGLOBAL g, PTDBFMT tdbp);
@@ -167,8 +168,7 @@ class DllExport TDBFMT : public TDBCSV {
 
   // Members
   PSZ  *FldFormat;                      // Field read format
-  void *To_Fld;                         // To field test buffer
-  int  *FmtTest;                        // Test on ending by %n or %m
+  int  *FmtTest;                        // Returned by MakeFldFormat()
   int   Linenum;                        // Last read line
   }; // end of class TDBFMT
 

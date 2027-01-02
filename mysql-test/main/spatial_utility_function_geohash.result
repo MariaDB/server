@@ -1677,3 +1677,37 @@ NULL
 SELECT  ST_GeoHash(( POINTFROMTEXT(' POINT( 4 1 ) ') ), NULL);
 ST_GeoHash(( POINTFROMTEXT(' POINT( 4 1 ) ') ), NULL)
 NULL
+#
+# MDEV-42370 ST_GEOHASH() accepts out of range max_length values
+#
+# Low 32 bits of all these values are in the range [1, 100]
+SELECT ST_GEOHASH(0,0,4294967297);
+ERROR HY000: Out of range error: max_length parameter should be an integer in the range [1, 100] in function ST_GeoHash.
+SELECT ST_GEOHASH(0,0,4294967396);
+ERROR HY000: Out of range error: max_length parameter should be an integer in the range [1, 100] in function ST_GeoHash.
+SELECT ST_GEOHASH(0,0,-4294967295);
+ERROR HY000: Out of range error: max_length parameter should be an integer in the range [1, 100] in function ST_GeoHash.
+SELECT ST_GEOHASH(0,0,18446744069414584321);
+ERROR HY000: Out of range error: max_length parameter should be an integer in the range [1, 100] in function ST_GeoHash.
+SELECT ST_GEOHASH(0,0,"4294967297");
+ERROR HY000: Out of range error: max_length parameter should be an integer in the range [1, 100] in function ST_GeoHash.
+SELECT ST_GEOHASH(POINT(0,0),4294967297);
+ERROR HY000: Out of range error: max_length parameter should be an integer in the range [1, 100] in function ST_GeoHash.
+SELECT ST_GEOHASH(POINT(0,0),-4294967295);
+ERROR HY000: Out of range error: max_length parameter should be an integer in the range [1, 100] in function ST_GeoHash.
+SELECT ST_GEOHASH(POINT(0,0),18446744069414584321);
+ERROR HY000: Out of range error: max_length parameter should be an integer in the range [1, 100] in function ST_GeoHash.
+CREATE TABLE t1 (a BIGINT, b BIGINT UNSIGNED);
+INSERT INTO t1 VALUES (NULL,NULL),(1,1),(100,100);
+SELECT ST_GEOHASH(1,1,a) AS c1, ST_GEOHASH(POINT(1,1),b) AS c2 FROM t1;
+c1	c2
+NULL	NULL
+s	s
+s00twy01mtw037ms06g7h0g0g	s00twy01mtw037ms06g7h0g0g
+UPDATE t1 SET a=-4294967295, b=18446744069414584321;
+SELECT ST_GEOHASH(1,1,a) FROM t1;
+ERROR HY000: Out of range error: max_length parameter should be an integer in the range [1, 100] in function ST_GeoHash.
+SELECT ST_GEOHASH(1,1,b) FROM t1;
+ERROR HY000: Out of range error: max_length parameter should be an integer in the range [1, 100] in function ST_GeoHash.
+DROP TABLE t1;
+# End of 12.3 tests

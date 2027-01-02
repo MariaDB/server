@@ -1,0 +1,26 @@
+#
+# Dropping tables must make room for new ones after
+# performance_schema_max_table_instances was reached
+#
+flush global status;
+# The limit was reached
+select variable_value > 0 from information_schema.global_status
+where variable_name = 'PERFORMANCE_SCHEMA_TABLE_INSTANCES_LOST';
+variable_value > 0
+1
+flush global status;
+create table t_new (a int);
+insert into t_new values (1);
+# The new table is instrumented
+select object_type, object_schema, object_name, count_insert
+from performance_schema.table_io_waits_summary_by_table
+where object_schema = 'test' and object_name = 't_new';
+object_type	object_schema	object_name	count_insert
+TABLE	test	t_new	1
+select variable_value from information_schema.global_status
+where variable_name = 'PERFORMANCE_SCHEMA_TABLE_INSTANCES_LOST';
+variable_value
+0
+drop table t_new;
+flush global status;
+# End of 10.11 tests

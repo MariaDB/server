@@ -130,6 +130,8 @@ bool check_access(THD *thd, privilege_t want_access,
                   GRANT_INTERNAL_INFO *grant_internal_info,
                   bool dont_check_global_grants, bool no_errors);
 access_t get_table_grant(THD *thd, TABLE_LIST *table);
+bool table_level_access_covers(THD *thd, privilege_t want,
+                               const char *db, const char *table);
 access_t get_column_grant(THD *thd, GRANT_INFO *grant,
                              const char *db_name, const char *table_name,
                              const Lex_ident_column &field_name);

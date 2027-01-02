@@ -682,6 +682,46 @@ t1	CREATE TABLE `t1` (
 drop table t1;
 # End of 10.5 tests
 #
+# MDEV-39295 Wrong result with C style comment inside executable comment in mariadb client
+#
+1  +  1  +1
+3
+1  +1
+2
+x	y
+1	*/; select "foo" as z; select 2
+x	y
+3	*/ ! echo bar # 
+x	y
+4	! echo baz #
+x
+7
+x
+8
+x
+9
+x	y
+8	2
+x	y
+9	4
+x	y
+1	*/; select "foo" as z; select 2
+x	y
+3	*/ ! echo bar # 
+x	y
+4	! echo baz #
+x
+7
+x
+8
+x
+9
+x	y
+8	2
+x	y
+9	4
+# End of 10.11 tests
+#
 # MDEV-30327 Client crashes in print_last_query_cost
 #
 # End of 11.0 tests
@@ -708,3 +748,107 @@ MYSQL --ssl-verify-server-cert --disable-ssl -e "\s"
 SSL:			Not in use
 
 
+#
+# MDEV-39295 Wrong result with C style comment, 12.3 part
+#
+x
+1
+x
+2
+x
+3
+x
+4
+x
+5
+x
+6
+x
+7
+x
+8
+x	y
+9	2
+x
+10
+x
+11
+x	y
+12	*/ ! echo bar # 
+x	y
+13	*/ ! echo bar # 
+x	y
+14	*/ ! echo bar # 
+x	y
+15	*/ ! echo bar # 
+x	y
+16	*/ ! echo bar # 
+x	y
+17	*/ ! echo bar # 
+x	y	z
+/*+	18	/*+ ; */
+x
+21
+x
+22
+x
+21
+x	y
+23	2
+x
+25
+x
+24
+x
+25
+x
+1
+x
+2
+x
+3
+x
+4
+x
+5
+x
+6
+x
+7
+x
+8
+x	y
+9	2
+x
+10
+x
+11
+x	y
+12	*/ ! echo bar # 
+x	y
+13	*/ ! echo bar # 
+x	y
+14	*/ ! echo bar # 
+x	y
+15	*/ ! echo bar # 
+x	y
+16	*/ ! echo bar # 
+x	y
+17	*/ ! echo bar # 
+x	y	z
+/*+	18	/*+ ; */
+x
+21
+x
+22
+x
+21
+x	y
+23	2
+x
+25
+x
+24
+x
+25
+# End of 12.3 tests

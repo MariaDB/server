@@ -1376,16 +1376,8 @@ Item_sum_sp::fix_fields(THD *thd, Item **ref)
     return TRUE;
   }
 
-  Query_arena *arena, backup;
-  arena= thd->activate_stmt_arena_if_needed(&backup);
-
-  bool ret= init_result_field(thd, max_length, maybe_null(),
-                              &null_value, &name);
-  if (arena)
-    thd->restore_active_arena(arena, &backup);
-
-  if(ret)
-    return true;
+  if (init_result_field(thd, max_length, maybe_null(), &null_value, &name))
+    return TRUE;
 
   for (uint i= 0 ; i < arg_count ; i++)
   {
@@ -1474,6 +1466,7 @@ Item_sum_sp::cleanup()
 {
   Item_sp::cleanup();
   Item_sum::cleanup();
+  max_length= 0;
 }
 
 /**
@@ -4759,7 +4752,7 @@ String *Item_func_collect::val_str(String *str)
 {
   Geometry_buffer buffer;
   int type= Geometry::wkbType::wkb_last;
-  const int initial_type= Geometry::wkbType::wkb_last;
+  bool is_first= true;
   Geometry *geometry;
   String content;
 
@@ -4795,9 +4788,10 @@ String *Item_func_collect::val_str(String *str)
       return NULL;
     }
 
-    if (type == initial_type)
+    if (is_first)
     {
       type= geometry->get_class_info()->m_type_id;
+      is_first= false;
       content.append(temp_geometry->ptr() + SRID_SIZE,
                      temp_geometry->length() - SRID_SIZE);
       continue;

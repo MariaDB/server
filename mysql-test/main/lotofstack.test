@@ -230,6 +230,31 @@ evalp create or replace view v1 as select * from json_table('[{}]', '\$[*]' colu
 select * from v1;
 drop view v1;
 
+--echo #
+--echo # MDEV-42583 recursive CTE infinite recursion
+--echo #
+set session standard_compliant_cte=off;
+--replace_regex /overrun:  [0-9]* bytes used of a [0-9]* byte stack, and [0-9]* bytes needed/overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed/
+--error ER_STACK_OVERRUN_NEED_MORE
+with recursive x as (select 1 union select 1 > (select 1 from x)) select 1 from x;
+create table t1 (a int);
+insert t1 values (1),(2);
+--replace_regex /overrun:  [0-9]* bytes used of a [0-9]* byte stack, and [0-9]* bytes needed/overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed/
+--error ER_STACK_OVERRUN_NEED_MORE
+with recursive x as (select 1 a union select a from t1 where exists (select 1 from x)) select 1 from x;
+drop table t1;
+set session standard_compliant_cte=default;
+
+--echo #
+--echo # MDEV-33843: Server crashes by stack-overflow with UPDATEXML
+--echo #
+--replace_regex /overrun:  [0-9]* bytes used of a [0-9]* byte stack, and [0-9]* bytes needed/overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed/
+--error ER_STACK_OVERRUN_NEED_MORE
+SELECT UPDATEXML(NULL, REPEAT('(', 100000), 1);
+--replace_regex /overrun:  [0-9]* bytes used of a [0-9]* byte stack, and [0-9]* bytes needed/overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed/
+--error ER_STACK_OVERRUN_NEED_MORE
+SELECT UPDATEXML(NULL, REPEAT('-', 100000), 1);
+
 --echo # End of 10.11 tests
 
 --echo #
@@ -260,5 +285,33 @@ SET @rings = (SELECT GROUP_CONCAT(
 SET @g = ST_GeomFromText(CONCAT('POLYGON(', @rings, ')'));
 
 SELECT ST_IsValid(@g);
+
+--echo #
+--echo # MDEV-40826 Server Crash in JSON_SCHEMA_VALID on a Deeply Nested Schema
+--echo #
+
+# Validating "items" takes more stack per nesting level than parsing
+# the schema. The depth, scaled by thread_stack, is past what validation
+# fits in the stack, but short of where parsing the schema overruns it.
+let $stack= `select @@thread_stack`;
+let $depth= $(($stack / 450));
+--replace_regex /overrun:  [0-9]* bytes used of a [0-9]* byte stack, and [0-9]* bytes needed/overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed/
+--error ER_STACK_OVERRUN_NEED_MORE
+evalp SELECT JSON_SCHEMA_VALID('$(repeat('{"items":', $depth)){}$(repeat('}', $depth))', '$(repeat('[', $depth))$(repeat(']', $depth))');
+
+--echo #
+--echo # MDEV-42048 stack overrun on normalizing deeply nested json
+--echo #
+set @inner = concat(repeat('{"a":', 7500), '1', repeat('}', 7500));
+set @json = concat('{"a":', @inner, ',"a":', @inner, '}');
+--replace_regex /overrun:  [0-9]* bytes used of a [0-9]* byte stack, and [0-9]* bytes needed/overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed/
+--error ER_STACK_OVERRUN_NEED_MORE
+select json_normalize(@json);
+
+set @inner = concat(repeat('[1,', 7500), '2', repeat(']', 7500));
+set @json = concat('{"a":', @inner, ',"a":', @inner, '}');
+--replace_regex /overrun:  [0-9]* bytes used of a [0-9]* byte stack, and [0-9]* bytes needed/overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed/
+--error ER_STACK_OVERRUN_NEED_MORE
+select json_normalize(@json);
 
 --echo # End of 12.3 tests

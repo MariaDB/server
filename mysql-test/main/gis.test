@@ -3608,7 +3608,218 @@ SELECT ST_GEOMFROMWKB (0x0105000000010000008204000000010000000000000000000000000
 SELECT ST_GEOMFROMWKB (0x0104000000010000000201000000000000000000000000000000000000000000000000) as multipoint_bad_inner_bo;
 SELECT ST_GEOMFROMWKB (0x0104000000010000008201000000000000000000000000000000000000000000000000) as multipoint_bad_inner_bo;
 
+--echo #
+--echo # MDEV-42667 ST_Distance() returns NULL for all rows after a NULL row
+--echo #
+
+SELECT id, ST_Distance(a, b) FROM (SELECT 1 id, NULL a, POINT(0,0) b UNION ALL SELECT 2, POINT(0,0), POINT(3,4)) t ORDER BY id;
+--echo # Empty geometry sets NULL too, later rows must still get a distance
+SELECT id, ST_Distance(a, b) FROM (SELECT 1 id, ST_GeomFromText('GEOMETRYCOLLECTION EMPTY') a, POINT(0,0) b UNION ALL SELECT 2, POINT(0,0), POINT(3,4) UNION ALL SELECT 3, LINESTRING(POINT(0,0),POINT(2,0)), POINT(1,1)) t ORDER BY id;
+--echo # Non-point shapes after a NULL row and after an empty row
+SELECT id, ST_Distance(a, b) FROM (SELECT 1 id, NULL a, POINT(0,0) b UNION ALL SELECT 2, LINESTRING(POINT(0,0),POINT(2,0)), POINT(1,1) UNION ALL SELECT 3, ST_GeomFromText('GEOMETRYCOLLECTION EMPTY'), POINT(0,0) UNION ALL SELECT 4, POLYGON(LINESTRING(POINT(0,0),POINT(2,0),POINT(2,2),POINT(0,0))), POINT(1,0)) t ORDER BY id;
+CREATE TABLE t1 (id INT, a GEOMETRY, b GEOMETRY);
+INSERT INTO t1 VALUES (1, NULL, POINT(0,0)), (2, POINT(0,0), POINT(3,4)), (3, POINT(1,1), NULL), (4, POINT(0,0), POINT(6,8));
+SELECT id, ST_Distance(a, b) d, ST_Distance(a, b) IS NULL n FROM t1 ORDER BY id;
+DROP TABLE t1;
+
+--echo #
+--echo # MDEV-43910: Server crash (SIGSEGV) in Item_func_distance::val_real on derived table
+--echo #
+SELECT 1 FROM (
+  SELECT ST_GeomFromText('LINESTRING(0 0, 1 1, 2 0)') AS a,
+         ST_GeomFromText('LINESTRING(10 10, 11 11, 12 10)') AS b
+) AS t
+WHERE ST_Distance(a, b) > 0;
+
+--echo #
+--echo # MDEV-42451 ST_Distance_Sphere assertion failure on empty MultiPoint operand
+--echo #
+SET @p= ST_GeomFromText('POINT(0 0)');
+SET @empty= ST_GeomFromWKB(0x010400000000000000);
+SELECT ST_NumGeometries(@empty);
+SELECT ST_Distance_Sphere(@p, @empty);
+SELECT ST_Distance_Sphere(@empty, @p);
+SELECT ST_Distance_Sphere(@empty, @empty);
+SELECT ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(1 1,2 2)'), @empty);
+SELECT ST_Distance_Sphere(@p, @empty, 10);
+# Non-empty MultiPoint still works
+SELECT ST_Distance_Sphere(@p, ST_GeomFromText('MULTIPOINT(0 0,1 1)'));
+
+--echo #
+--echo # MDEV-43912 ST_Distance_Sphere() returns a wrong minimum distance for MultiPoint arguments
+--echo #
+SET @p= ST_GeomFromText('POINT(0 0)');
+--echo # Distances above the Earth radius were capped at 6370986
+SELECT ROUND(ST_Distance_Sphere(@p, ST_GeomFromText('POINT(90 0)')), 6) AS p_p,
+       ROUND(ST_Distance_Sphere(@p, ST_GeomFromText('MULTIPOINT(90 0, 100 0)')), 6) AS p_mp,
+       ROUND(ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(90 0, 100 0)'), @p), 6) AS mp_p,
+       ROUND(ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(0 0, 1 1)'),
+                                ST_GeomFromText('MULTIPOINT(90 0, 100 0)')), 6) AS mp_mp;
+SELECT ROUND(ST_Distance_Sphere(@p, ST_GeomFromText('MULTIPOINT(179 0, 178 0)'), 1e9), 6) AS big_radius;
+--echo # Only the first point was used when the second MultiPoint had one point
+SELECT ROUND(ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(0 0, 50 0)'),
+                                ST_GeomFromText('MULTIPOINT(51 0)')), 6) AS mp_mp1,
+       ROUND(ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(51 0)'),
+                                ST_GeomFromText('MULTIPOINT(0 0, 50 0)')), 6) AS mp1_mp;
+--echo # Short distances are unchanged
+SELECT ROUND(ST_Distance_Sphere(@p, ST_GeomFromText('MULTIPOINT(1 1, 2 2)')), 6) AS short_dist;
+--echo # Every point is checked, whatever the argument order
+--error ER_STD_OUT_OF_RANGE_ERROR
+SELECT ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(0 0, 500 0)'),
+                          ST_GeomFromText('MULTIPOINT(1 0)'));
+
+--echo #
+--echo # MDEV-42574 ST_AsText() returns unbalanced WKT such as `POLYGON)`
+--echo # for geometries with no members
+--echo #
+
+--echo # No members: NAME EMPTY; an empty ring or member: EMPTY in its place
+SELECT ST_AsText(x'00000000010300000000000000') AS pg,
+       ST_AsText(x'00000000010400000000000000') AS mp,
+       ST_AsText(x'00000000010500000000000000') AS mls,
+       ST_AsText(x'00000000010600000000000000') AS mpg;
+SELECT ST_AsText(x'0000000001030000000100000000000000') AS pg_empty_ring,
+       ST_AsText(x'00000000010500000001000000010200000000000000') AS mls_empty_ls,
+       ST_AsText(x'00000000010600000001000000010300000000000000') AS mpg_no_ring,
+       ST_AsText(x'0000000001060000000100000001030000000100000000000000') AS mpg_empty_ring,
+       ST_AsText(x'0000000001050000000200000001020000000100000000000000000000000000000000000000010200000000000000') AS mls_second_empty,
+       ST_AsText(x'000000000103000000020000000400000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F0000000000000000000000000000000000000000') AS pg_second_empty_ring;
+--echo # Empty and non-empty members together
+SELECT ST_AsText(x'0000000001050000000200000001020000000000000001020000000200000000000000000000000000000000000000000000000000F03F000000000000F03F') AS mls_mixed,
+       ST_AsText(x'000000000106000000020000000103000000000000000103000000010000000400000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F00000000000000000000000000000000') AS mpg_mixed,
+       ST_AsText(x'00000000010300000002000000000000000400000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F00000000000000000000000000000000') AS pg_first_empty_ring,
+       ST_AsText(x'00000000010600000001000000010300000002000000000000000400000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F00000000000000000000000000000000') AS mpg_first_empty_ring;
+--echo # An empty member inside a collection
+SELECT ST_AsText(x'0000000001070000000100000001030000000000000000') AS gc_empty_pg;
+--echo # Empty members followed by another member
+SELECT ST_AsText(x'000000000107000000040000000103000000000000000102000000000000000104000000000000000101000000000000000000F03F0000000000000040') AS gc_empties_then_point;
+--echo # A LINESTRING with no points
+SELECT ST_AsText(x'00000000010200000000000000') AS ls;
+--echo # Non-empty values and GEOMETRYCOLLECTION EMPTY are unchanged
+SELECT ST_AsText(ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 0),(0.1 0.1,0.2 0.1,0.2 0.2,0.1 0.1))')) AS pg,
+       ST_AsText(ST_GeomFromText('MULTIPOINT(0 0,1 1)')) AS mp,
+       ST_AsText(ST_GeomFromText('MULTILINESTRING((0 0,1 1),(2 2,3 3))')) AS mls,
+       ST_AsText(ST_GeomFromText('MULTIPOLYGON(((0 0,1 0,1 1,0 0)),((2 2,3 2,3 3,2 2)))')) AS mpg,
+       ST_AsText(ST_GeomFromText('GEOMETRYCOLLECTION EMPTY')) AS gc;
+--echo # A stored value
+CREATE TABLE t1 (id INT, g GEOMETRY);
+INSERT INTO t1 VALUES (1, x'00000000010300000000000000'),
+                      (2, ST_GeomFromText('POINT(1 2)')),
+                      (3, x'00000000010400000000000000');
+SELECT id, ST_AsText(g) FROM t1 ORDER BY id;
+DROP TABLE t1;
+--echo # Wrong type for a typed column: the error prints valid WKT
+CREATE TABLE t1 (p POINT);
+--error ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
+INSERT INTO t1 VALUES (x'00000000010300000000000000');
+--error ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
+INSERT INTO t1 VALUES (x'00000000010200000000000000');
+--error ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
+INSERT INTO t1 VALUES (ST_GeomFromText('POLYGON((0 0,1 0,1 1,0 0))'));
+DROP TABLE t1;
+
+--echo #
+--echo # MDEV-43185 ASAN unknown-crash (wild out-of-bounds read) in
+--echo # Item_func_spatial_collection::val_str on POLYGON() with 0x10000000 point count
+--echo #
+
+CREATE TABLE t1 (b BLOB);
+# A LINESTRING header whose point count 0x10000000 makes n_points * 16
+# wrap to 0 in 32 bits, followed by no point data.
+INSERT INTO t1 VALUES (0x00000000010200000000000010);
+# Boundary case: the maximum point count.
+INSERT INTO t1 VALUES (0x000000000102000000ffffffff);
+# A point count of 0x10000001 makes the size wrap to 20 bytes, so one
+# point of data was enough to pass the old size check.
+INSERT INTO t1 VALUES
+  (CONCAT(0x00000000010200000001000010, REPEAT(0x00, 16)));
+# An ordinary truncated ring: four points declared, only one supplied.
+INSERT INTO t1 VALUES
+  (CONCAT(0x00000000010200000004000000, REPEAT(0x00, 16)));
+INSERT INTO t1 VALUES (ST_GeomFromText('LINESTRING(0 0,1 0,1 1,0 0)'));
+# With --ps-protocol the argument type check rejects the BLOB at prepare
+# time, so the crashing code is only reached in a normal query.
+--disable_ps_protocol
+--disable_cursor_protocol
+SELECT ST_AsText((SELECT POLYGON(t1.b))) AS p FROM t1 GROUP BY t1.b;
+# Validate later rings too, after a complete outer ring has been appended.
+SELECT ST_AsText((SELECT POLYGON(
+  ST_GeomFromText('LINESTRING(0 0,2 0,2 2,0 0)'), t1.b))) AS p
+  FROM t1 GROUP BY t1.b;
+--enable_cursor_protocol
+--enable_ps_protocol
+DROP TABLE t1;
+
 --echo # End of 10.11 tests
+
+--echo #
+--echo # MDEV-38643 ST_GeomFromText marks its SELECT with UNCACHEABLE_RAND
+--echo #
+
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1),(2);
+
+--echo # The derived table must be mergeable
+EXPLAIN SELECT * FROM (SELECT a, ST_GeomFromText('POINT(1 1)') g FROM t1) dt;
+EXPLAIN SELECT * FROM
+  (SELECT a, ST_GeomFromWKB(0x0101000000000000000000F03F000000000000F03F) g
+   FROM t1) dt;
+EXPLAIN SELECT * FROM
+  (SELECT a, ST_GeomFromGeoJSON('{"type":"Point","coordinates":[1,1]}') g
+   FROM t1) dt;
+EXPLAIN SELECT * FROM (SELECT a, ST_AsGeoJSON(POINT(1,1)) g FROM t1) dt;
+
+--echo # The subquery must not be UNCACHEABLE SUBQUERY
+EXPLAIN SELECT (SELECT ST_AsText(ST_GeomFromText('POINT(1 1)')) FROM t1 LIMIT 1)
+FROM t1;
+EXPLAIN SELECT
+  (SELECT ST_AsText(ST_GeomFromWKB(0x0101000000000000000000F03F000000000000F03F))
+   FROM t1 LIMIT 1)
+FROM t1;
+EXPLAIN SELECT
+  (SELECT ST_AsText(ST_GeomFromGeoJSON('{"type":"Point","coordinates":[1,1]}'))
+   FROM t1 LIMIT 1)
+FROM t1;
+EXPLAIN SELECT (SELECT ST_AsGeoJSON(POINT(1,1)) FROM t1 LIMIT 1) FROM t1;
+
+DROP TABLE t1;
+
+--echo #
+--echo # MDEV-36166 support for notation with brackets inside MULTIPOINT
+--echo #
+
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT((0 0))')) AS one_bracketed;
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT((0 0),(1 1))')) AS bracketed;
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT(0 0,1 1)')) AS bare;
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT ( ( 0 0 ) , ( 1 1 ) )')) AS spaced;
+SELECT ST_NUMGEOMETRIES(ST_GEOMFROMTEXT('MULTIPOINT((0 0),(1 1),(2 2))')) AS n;
+
+--echo # The two spellings may not be mixed within one MULTIPOINT.
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT((0 0),1 1)')) AS mixed_open;
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT(0 0,(1 1))')) AS mixed_close;
+
+--echo # An opened bracket must be closed after the point it opened.
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT((0 0,1 1))')) AS unclosed;
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT((0 0),(1 1)')) AS truncated;
+
+--echo # The text may end where the first point would decide the spelling.
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT(')) AS ends_at_decision;
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('MULTIPOINT()')) AS empty_list;
+
+--echo # Brackets around a point are a MULTIPOINT spelling only.
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT('LINESTRING((0 0),(1 1))')) AS linestring;
+
+--echo # Both spellings reach the same reader through the other WKT entries.
+SELECT ST_ASTEXT(ST_MPOINTFROMTEXT('MULTIPOINT((0 0),(1 1))')) AS mpointfromtext;
+SELECT ST_ASTEXT(ST_GEOMFROMTEXT(
+         'GEOMETRYCOLLECTION(MULTIPOINT((1 1),(2 2)))')) AS in_collection;
+
+CREATE TABLE t1 (g GEOMETRY);
+INSERT INTO t1 VALUES(ST_GEOMFROMTEXT('MULTIPOINT((1 1),(2 2))'));
+SELECT ST_ASTEXT(g) FROM t1;
+DROP TABLE t1;
+
+--echo # End of 11.4 tests
 
 --echo #
 --echo # Start of 11.5 tests

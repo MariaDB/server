@@ -1000,6 +1000,12 @@ void wsrep_thr_init()
   DBUG_VOID_RETURN;
 }
 
+/* A cluster address which makes the node to bootstrap a new cluster */
+static bool wsrep_cluster_address_is_bootstrap(const char *address)
+{
+  return !strcmp(address, "gcomm://");
+}
+
 void wsrep_init_startup (bool sst_first)
 {
   if (wsrep_init()) unireg_abort(1);
@@ -1023,9 +1029,20 @@ void wsrep_init_startup (bool sst_first)
   if (!wsrep_cluster_address_exists()) return;
 
   /*
-    Read value of wsrep_new_cluster before wsrep_start_replication(),
-    the value is reset to FALSE inside wsrep_start_replication.
+    If the --wsrep-new-cluster flag is not used, check wsrep_cluster_address:
+    it should match gcomm:// only to be considered as bootstrap node.
+    This logic is used in galera.
+
+    wsrep_new_cluster is a startup-only flag: the code initializing the
+    server state after replication has started (wsrep_init_globals()) reads
+    it, and the startup code resets it after that. Setting it here, and not
+    in wsrep_start_replication(), keeps runtime changes of
+    wsrep_cluster_address from leaving it set.
   */
+  if (!wsrep_new_cluster &&
+      wsrep_cluster_address_is_bootstrap(wsrep_cluster_address))
+    wsrep_new_cluster= true;
+
   if (!wsrep_start_replication(wsrep_cluster_address)) unireg_abort(1);
 
   wsrep_create_rollbacker();
@@ -1224,17 +1241,14 @@ bool wsrep_start_replication(const char *wsrep_cluster_address)
 
   DBUG_ASSERT(wsrep_cluster_address[0]);
 
-  // --wsrep-new-cluster flag is not used, checking wsrep_cluster_address
-  // it should match gcomm:// only to be considered as bootstrap node.
-  // This logic is used in galera.
-  if (!wsrep_new_cluster && 
-      (strlen(wsrep_cluster_address) == 8) &&
-      !strncmp(wsrep_cluster_address, "gcomm://", 8)) 
-  {
-    wsrep_new_cluster= true;
-  }
-
-  bool const bootstrap(TRUE == wsrep_new_cluster);
+  /*
+    Bootstrap if requested at startup (--wsrep-new-cluster) or if the address
+    is gcomm://. This must not modify wsrep_new_cluster: it is a startup-only
+    flag and a later runtime change of wsrep_cluster_address to a real
+    address must not bootstrap a new cluster (MDEV-41902).
+  */
+  bool const bootstrap(wsrep_new_cluster ||
+                       wsrep_cluster_address_is_bootstrap(wsrep_cluster_address));
 
   WSREP_INFO("Start replication");
 
@@ -1479,7 +1493,12 @@ bool wsrep_check_mode_after_open_table (THD *thd,
 	TABLE_LIST *tables)
 {
   enum_sql_command sql_command= thd->lex->sql_command;
-  bool is_dml_stmt= (thd->get_command() != COM_STMT_PREPARE &&
+  /*
+    PREPARE runs nothing: no checks and no TOI. EXECUTE does both and
+    replicates the statement with the parameter values, see
+    Prepared_statement::setup_set_params().
+  */
+  bool is_dml_stmt= (!thd->stmt_arena->is_stmt_prepare() &&
                      (sql_command_flags[sql_command] & CF_WSREP_BASIC_DML));
 
   if (!is_dml_stmt)
@@ -1538,12 +1557,19 @@ bool wsrep_check_mode_after_open_table (THD *thd,
         return false;
       }
 
-      // Roll back current stmt if exists
-      wsrep_before_rollback(thd, true);
-      wsrep_after_rollback(thd, true);
-      wsrep_after_statement(thd);
-
-      WSREP_TO_ISOLATION_BEGIN(NULL, NULL, (tables));
+      /* Sub-statements never reach the lock: TOI at open */
+      if (thd->in_sub_stmt)
+      {
+        wsrep_before_rollback(thd, true);
+        wsrep_after_rollback(thd, true);
+        wsrep_after_statement(thd);
+        WSREP_TO_ISOLATION_BEGIN(NULL, NULL, (tables));
+      }
+      else
+      {
+        thd->wsrep_toi_pending= true;
+        thd->wsrep_toi_tables= tables;
+      }
     }
   } else if (db_type != DB_TYPE_UNKNOWN &&
              db_type != DB_TYPE_PERFORMANCE_SCHEMA)
@@ -1595,6 +1621,188 @@ wsrep_error_label:
   return false;
 }
 
+/*
+  A DML TOI statement relies on a privilege check that only runs after TOI
+  started (column grants, function bodies): warn, or refuse with
+  STRICT_DML_PRIVILEGES. The applier cannot tell what the sender was allowed.
+*/
+static bool wsrep_dml_unchecked(THD *thd, const char *what,
+                                const char *db, const char *table)
+{
+  char buf[FN_REFLEN + NAME_LEN + 64];
+  my_snprintf(buf, sizeof(buf), "%s %s.%s in a Galera cluster", what, db,
+              table);
+  if (wsrep_check_mode(WSREP_MODE_STRICT_DML_PRIVILEGES))
+  {
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0), buf);
+    return true;
+  }
+  push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_NOT_SUPPORTED_YET,
+                      ER_THD(thd, ER_NOT_SUPPORTED_YET), buf);
+  WSREP_DEBUG("DML TOI relies on a check done after TOI: %s", buf);
+  return false;
+}
+
+/* True if the statement can read a column: SELECT is then needed */
+static bool wsrep_reads_columns(const LEX *lex)
+{
+  const SELECT_LEX *sl= lex->first_select_lex();
+  /* WHERE and ORDER BY of INSERT ... SELECT belong to its SELECT */
+  const bool insert_cmd= lex->sql_command == SQLCOM_INSERT_SELECT ||
+                         lex->sql_command == SQLCOM_REPLACE_SELECT;
+  if (!insert_cmd)
+  {
+    if (sl->where && (sl->where->with_field() || sl->where->with_subquery()))
+      return true;
+    for (const ORDER *o= sl->order_list.first; o; o= o->next)
+      if ((*o->item)->with_field() || (*o->item)->with_subquery())
+        return true;
+  }
+  List_iterator_fast<Item> it(const_cast<LEX*>(lex)->value_list);
+  while (const Item *i= it++)
+    if (i->with_field() || i->with_subquery())
+      return true;
+  return false;
+}
+
+/* Table level privileges a table of the DML statement needs */
+static privilege_t wsrep_dml_want(THD *thd, const TABLE_LIST *tl)
+{
+  const LEX *lex= thd->lex;
+  if (tl->lock_type < TL_FIRST_WRITE)
+    return SELECT_ACL;
+  privilege_t want(NO_ACL);
+  switch (lex->sql_command)
+  {
+  case SQLCOM_INSERT:
+  case SQLCOM_INSERT_SELECT:
+  case SQLCOM_REPLACE:
+  case SQLCOM_REPLACE_SELECT:
+  case SQLCOM_LOAD:
+    want= INSERT_ACL;
+    if (lex->duplicates == DUP_UPDATE)
+    {
+      want|= UPDATE_ACL;
+      if (wsrep_reads_columns(lex))
+        want|= SELECT_ACL;
+    }
+    else if (lex->duplicates == DUP_REPLACE)
+      want|= DELETE_ACL;
+    break;
+  case SQLCOM_UPDATE:
+  case SQLCOM_UPDATE_MULTI:
+    want= UPDATE_ACL;
+    if (wsrep_reads_columns(lex))
+      want|= SELECT_ACL;
+    break;
+  case SQLCOM_DELETE:
+    want= DELETE_ACL;
+    if (wsrep_reads_columns(lex))
+      want|= SELECT_ACL;
+    break;
+  case SQLCOM_DELETE_MULTI:
+    want= DELETE_ACL;
+    /* A join condition reads columns too */
+    if (wsrep_reads_columns(lex) ||
+        lex->first_select_lex()->table_list.elements > 1)
+      want|= SELECT_ACL;
+    break;
+  default:
+    break;
+  }
+  return want;
+}
+
+/* Rule: table level privileges must cover the statement, not column grants */
+static bool wsrep_check_dml_tables(THD *thd, TABLE_LIST *tables)
+{
+  const TABLE_LIST *const first_not_own= thd->lex->first_not_own_table();
+  for (TABLE_LIST *tl= tables; tl && tl != first_not_own; tl= tl->next_global)
+  {
+    if (!tl->table || tl->placeholder() || is_temporary_table(tl) ||
+        tl->table->s->table_type == TABLE_TYPE_SEQUENCE)
+      continue;
+    const privilege_t want= wsrep_dml_want(thd, tl);
+    if (want == NO_ACL)
+      continue;
+    Switch_to_definer_security_ctx backup_ctx(thd, tl);
+    if (!table_level_access_covers(thd, want, tl->db.str, tl->table_name.str) &&
+        wsrep_dml_unchecked(thd, "table-level privileges needed on table",
+                            tl->db.str, tl->table_name.str))
+      return true;
+  }
+  return false;
+}
+
+struct Wsrep_dml_sp_ctx
+{
+  THD *thd;
+  const char *routine;
+};
+
+static bool wsrep_check_dml_sp_table(void *arg, const LEX_CSTRING *db,
+                                     const LEX_CSTRING *table, bool write)
+{
+  const Wsrep_dml_sp_ctx *ctx= static_cast<const Wsrep_dml_sp_ctx*>(arg);
+  const privilege_t want= write ? INSERT_ACL | UPDATE_ACL | DELETE_ACL
+                                : SELECT_ACL;
+  /* A write routine needs one of the write privileges */
+  if (write ? (table_level_access_covers(ctx->thd, INSERT_ACL, db->str, table->str) ||
+               table_level_access_covers(ctx->thd, UPDATE_ACL, db->str, table->str) ||
+               table_level_access_covers(ctx->thd, DELETE_ACL, db->str, table->str))
+            : table_level_access_covers(ctx->thd, want, db->str, table->str))
+    return false;
+  char what[NAME_LEN * 3 + 64];
+  my_snprintf(what, sizeof(what),
+              "table-level privileges needed by function %s on table",
+              ctx->routine);
+  return wsrep_dml_unchecked(ctx->thd, what, db->str, table->str);
+}
+
+/* Rule: SQL SECURITY INVOKER functions run with the privileges of the user */
+bool wsrep_check_dml_functions(THD *thd)
+{
+  LEX *lex= thd->lex;
+  uint own= lex->sroutines_list_own_elements;
+  for (Sroutine_hash_entry *rt= lex->sroutines_list.first; rt && own;
+       rt= rt->next, own--)
+  {
+    if (rt->mdl_request.key.mdl_namespace() != MDL_key::FUNCTION)
+      continue;
+    sp_head *sp= nullptr;
+    if (rt->sp_cache_routine(thd, &sp) || !sp ||
+        sp->suid() != SP_IS_NOT_SUID)
+      continue;
+    char name[NAME_LEN * 2 + 4];
+    my_snprintf(name, sizeof(name), "%s.%s", sp->m_db.str, sp->m_name.str);
+    Wsrep_dml_sp_ctx ctx= { thd, name };
+    if (sp->wsrep_for_each_table(wsrep_check_dml_sp_table, &ctx))
+      return true;
+  }
+  return false;
+}
+
+/* Start the TOI of a MyISAM/Aria DML statement: its tables are open, the
+   table checks come first, no table is locked yet */
+bool wsrep_start_pending_toi(THD *thd, TABLE_LIST *tables)
+{
+  /* Only for the statement's own table list, not for internal opens */
+  if (tables != thd->wsrep_toi_tables)
+    return false;
+  thd->wsrep_toi_pending= false;
+  thd->wsrep_toi_tables= NULL;
+  if (wsrep_check_dml_tables(thd, tables) || wsrep_check_dml_functions(thd))
+    return true;
+
+  /* Roll back current stmt if exists */
+  wsrep_before_rollback(thd, true);
+  wsrep_after_rollback(thd, true);
+  wsrep_after_statement(thd);
+
+  return WSREP_ON && WSREP(thd) &&
+         wsrep_to_isolation_begin(thd, NULL, NULL, tables);
+}
+
 bool wsrep_check_mode_before_cmd_execute (THD *thd)
 {
   bool ret= true;
@@ -1639,15 +1847,53 @@ bool wsrep_must_sync_wait (THD* thd, uint mask)
   if (thd->variables.wsrep_on)
   {
     mysql_mutex_lock(&thd->LOCK_thd_data);
+    /*
+      Once this transaction has generated its first write (appended
+      certification keys / written to the binlog cache) or executed a
+      locking read (SELECT ... FOR UPDATE / LOCK IN SHARE MODE, tracked via
+      wsrep_trx_locking_read_done since that takes row locks without
+      appending any certification key), it may already be holding row
+      locks. Waiting on the causal wait at that point risks a self-deadlock:
+      the local applier thread can be blocked trying to take one of those
+      same locks to apply a write-set this wait is waiting for, and nothing
+      resolves that except the wait eventually timing out. So, per the
+      transaction's lifetime, only wait before the first such statement -
+      every statement up to and including it is still safe (nothing of ours
+      is locked yet when the check runs, since it runs before the statement
+      executes), but nothing after it re-waits, matching the original
+      behaviour for the remainder of the transaction.
+    */
     ret= (thd->variables.wsrep_sync_wait & mask) &&
       thd->wsrep_client_thread &&
       WSREP_ON &&
       !(thd->variables.wsrep_dirty_reads &&
         !is_update_query(thd->lex->sql_command)) &&
-      !thd->in_active_multi_stmt_transaction() &&
+      !wsrep_has_changes(thd) &&
+      !thd->wsrep_trx_locking_read_done &&
       thd->wsrep_trx().state() !=
       wsrep::transaction::s_replaying &&
-      thd->wsrep_cs().sync_wait_gtid().is_undefined();
+      /*
+        sync_wait_gtid_ caches "already waited for this top-level command"
+        across its whole lifetime, which for a CALL spans every statement in
+        the stored procedure body: sp_instr_stmt::execute() runs each one
+        via mysql_execute_command() directly, without the dispatch_command()
+        wsrep before/after-command cycle that would normally reset it
+        between statements. That would let a later read in the same CALL
+        skip its own wait just because an earlier one in the same call
+        already succeeded - the exact staleness bug fixed here, reached via
+        a different path. Ignore the cache for a stored procedure's own
+        top-level statements (thd->spcont set, thd->in_sub_stmt clear).
+
+        Deliberately NOT extended to trigger/function bodies
+        (thd->in_sub_stmt == SUB_STMT_TRIGGER/SUB_STMT_FUNCTION): those run
+        nested inside another statement's own execution, which may already
+        be mid-flight with locks of its own, so forcing an extra wait there
+        reintroduces the self-deadlock risk wsrep_has_changes(thd) above
+        exists to avoid - confirmed by a BEFORE INSERT trigger otherwise
+        timing out in galera_var_replicate_aria_on.test.
+      */
+      ((thd->spcont && !thd->in_sub_stmt) ||
+       thd->wsrep_cs().sync_wait_gtid().is_undefined());
     mysql_mutex_unlock(&thd->LOCK_thd_data);
   }
   return ret;
@@ -1661,16 +1907,58 @@ bool wsrep_sync_wait (THD* thd, uint mask)
                 "mask= %u, thd->variables.wsrep_on= %d",
                 thd->variables.wsrep_sync_wait, mask,
                 thd->variables.wsrep_on);
-    /*
-      This allows autocommit SELECTs and a first SELECT after SET AUTOCOMMIT=0
-      TODO: modify to check if thd has locked any rows.
-    */
     if (thd->wsrep_cs().sync_wait(-1))
     {
-      wsrep_override_error(thd, thd->wsrep_cs().current_error(),
-                           thd->wsrep_cs().current_error_status());
+      /*
+        wsrep::transaction::bf_abort() only ever mutates current_error()
+        while holding client_state's mutex, which is thd->LOCK_thd_data
+        (see m_wsrep_mutex(&LOCK_thd_data) in THD's constructor) - a
+        concurrent BF-abort/deadlock can set a genuine, sticky error here
+        at any time. Read it, and decide whether to clear it below, under
+        that same lock so the two never interleave with such a write.
+      */
+      mysql_mutex_lock(&thd->LOCK_thd_data);
+      enum wsrep::client_error ce= thd->wsrep_cs().current_error();
+      enum wsrep::provider::status ce_status=
+        thd->wsrep_cs().current_error_status();
+      /*
+        Unlike a BF-abort/deadlock, a causal-wait timeout (or the provider
+        not supporting it at all) here is a pre-check failure: nothing of
+        this transaction's has executed or been touched by it.
+        wsrep::client_state::after_command_after_result() only clears
+        current_error() once the transaction is no longer active, which is
+        the right policy for a genuinely doomed (BF-aborted) transaction,
+        but would otherwise leave every later statement in this
+        still-perfectly-usable transaction - including ROLLBACK - failing
+        with this same stale error. Clear it immediately, but only if it's
+        still the failure sync_wait() itself can produce: a BF-abort may
+        have raced in and overwritten it with a genuine, sticky error that
+        must not be discarded.
+      */
+      if (ce == wsrep::e_timeout_error || ce == wsrep::e_not_supported_error)
+        thd->wsrep_cs().reset_error();
+      mysql_mutex_unlock(&thd->LOCK_thd_data);
+      wsrep_override_error(thd, ce, ce_status);
       return true;
     }
+  }
+
+  /*
+    The wait (if any) succeeded, or wasn't needed - this statement is about
+    to execute. If it's a locking read, record that for later statements in
+    this transaction; a real write is already covered by wsrep_has_changes().
+    A trailing FOR UPDATE/LOCK IN SHARE MODE on a UNION is attached only to
+    the unit's last SELECT_LEX (see SELECT_LEX_UNIT::set_lock_to_the_last_
+    select()), not the first, so walk to it the same way.
+  */
+  if (mask == WSREP_SYNC_WAIT_BEFORE_READ &&
+      thd->lex->sql_command == SQLCOM_SELECT)
+  {
+    SELECT_LEX *sel= thd->lex->first_select_lex();
+    while (sel->next_select())
+      sel= sel->next_select();
+    if (sel->select_lock != SELECT_LEX::NONE)
+      thd->wsrep_trx_locking_read_done= true;
   }
 
   return false;
@@ -2403,6 +2691,15 @@ int wsrep_to_buf_helper(
   /* WSREP GTID mode, we need to change server_id */
   if (wsrep_gtid_mode && !thd->variables.gtid_seq_no)
     ev.server_id= wsrep_gtid_server.server_id;
+  /* DML TOI carries the sender, so the applier can check its privileges */
+  if (sql_command_flags[thd->lex->sql_command] & CF_WSREP_BASIC_DML)
+  {
+    const Security_context *ctx= thd->security_ctx;
+    ev.wsrep_invoker= true;
+    ev.wsrep_user= { ctx->priv_user, strlen(ctx->priv_user) };
+    ev.wsrep_host= { ctx->priv_host, strlen(ctx->priv_host) };
+    ev.wsrep_role= { ctx->priv_role, strlen(ctx->priv_role) };
+  }
   if (!ret && writer.write(&ev)) ret= 1;
   if (!ret && wsrep_write_cache_buf(&tmp_io_cache, buf, buf_len)) ret= 1;
   close_cached_file(&tmp_io_cache);
@@ -2433,7 +2730,7 @@ static int wsrep_alter_event_query(THD *thd, uchar** buf, size_t* buf_len)
   if (wsrep_alter_query_string(thd, &log_query))
   {
     WSREP_WARN("events alter string failed: schema: %s, query: %s",
-               thd->get_db(), thd->query());
+               thd->get_db(), wsrep_thd_query(thd));
     return 1;
   }
   return wsrep_to_buf_helper(thd, log_query.ptr(), log_query.length(), buf, buf_len);
@@ -2821,7 +3118,7 @@ static int wsrep_create_sp(THD *thd, uchar** buf, size_t* buf_len)
                      saved_mode))
   {
     WSREP_WARN("SP create string failed: schema: %s, query: %s",
-               thd->get_db(), thd->query());
+               thd->get_db(), wsrep_thd_query(thd));
     return 1;
   }
 
@@ -2884,7 +3181,7 @@ static void wsrep_TOI_begin_failed(THD* thd, const wsrep_buf_t* /* const err */)
       WSREP_ERROR("Leaving critical section for failed TOI failed: thd: %lld, "
                   "schema: %s, SQL: %s, rcode: %d wsrep_error: %s",
                   (long long)thd->real_id, thd->db.str,
-                  thd->query(), ret, err.c_str());
+                  wsrep_thd_query(thd), ret, err.c_str());
       goto fail;
     }
   }
@@ -2981,7 +3278,7 @@ static int wsrep_TOI_begin(THD *thd, const char *db, const char *table,
     switch (cs.current_error())
     {
     case wsrep::e_size_exceeded_error:
-      my_error(ER_UNKNOWN_ERROR, MYF(0), "Maximum writeset size exceeded");
+      my_message(ER_UNKNOWN_ERROR, "Maximum writeset size exceeded", MYF(0));
       break;
     case wsrep::e_deadlock_error:
       my_error(ER_LOCK_DEADLOCK, MYF(0));
@@ -3177,7 +3474,7 @@ int wsrep_to_isolation_begin(THD *thd, const char *db_, const char *table_,
   if (thd->wsrep_trx().state() == wsrep::transaction::s_must_abort)
   {
     WSREP_INFO("thread: %lld  schema: %s  query: %s has been aborted due to multi-master conflict",
-               (longlong) thd->thread_id, thd->get_db(), thd->query());
+               (longlong) thd->thread_id, thd->get_db(), wsrep_thd_query(thd));
     mysql_mutex_unlock(&thd->LOCK_thd_data);
     return WSREP_TRX_FAIL;
   }
@@ -3433,7 +3730,7 @@ static void wsrep_log_state(const char *msg, const THD *thd, bool granted)
 /** This function handles MDL-conflict when thread holding MDL-lock
     (granted_thd) is TOI or applying i.e BF.
 
-    If granted_thd is aborting
+    If granted_thd is aborting, or already aborted
       wait for MDL-locks to be released
     else if granted_thd is SR and requestor is DDL
       abort granted_thd
@@ -3460,9 +3757,17 @@ static void wsrep_handle_granted_bf(
     wsrep_log_state("wsrep_handle_granted_bf(): ", granted_thd, true);
   }
 
-  if (wsrep_thd_is_aborting(granted_thd))
+  if (wsrep_thd_is_aborting(granted_thd) ||
+      granted_thd->wsrep_trx().state() == wsrep::transaction::s_aborted)
   {
-    // Granted thread is aborting, we wait it to release MDL-locs
+    /*
+      Granted thread is aborting, or has already reached s_aborted: either
+      way we wait for it to release its MDL-locks. wsrep-lib's
+      transaction::after_rollback() moves a BF-aborted TOI/applier straight
+      to s_aborted without waiting for the victim THD to actually release
+      its locks (its own comment says this cannot be enforced), so
+      s_aborted here does not mean the MDL-lock is already free.
+    */
   }
   else if (wsrep_thd_is_SR(granted_thd) && wsrep_thd_is_toi(request_thd))
   {
@@ -3925,7 +4230,7 @@ ignore_error:
              "Default database: '%s'. Query: '%s', Error_code: %d",
              thd->get_stmt_da()->message(),
              safe_str(thd->db.str),
-             thd->query(),
+             wsrep_thd_query(thd),
              error);
   return 1;
 }
@@ -3980,7 +4285,7 @@ bool wsrep_create_like_table(THD* thd, TABLE_LIST* table,
   {
     /* CREATE TEMPORARY TABLE LIKE must be skipped from replication */
     WSREP_DEBUG("CREATE TEMPORARY TABLE LIKE... skipped replication\n %s",
-                thd->query());
+                wsrep_thd_query(thd));
   }
   else if (!(thd->find_temporary_table(src_table)))
   {
@@ -4178,8 +4483,18 @@ void* start_wsrep_THD(void *arg)
 
   switch (thd_args->thread_type()) {
     case WSREP_APPLIER_THREAD:
-      DBUG_ASSERT(wsrep_running_applier_threads > 0);
-      wsrep_running_applier_threads--;
+      /* check_exit_status() (wsrep_high_priority_service.cc) already
+         decremented wsrep_running_applier_threads for this thread, in
+         the same critical section it decided this thread must exit in,
+         so a wsrep_slave_threads increase in the window between that
+         decision and this thread actually getting here sees the
+         post-exit count. Decrementing it again here would count this
+         thread twice. */
+      if (!thd->wsrep_applier_is_exiting)
+      {
+        DBUG_ASSERT(wsrep_running_applier_threads > 0);
+        wsrep_running_applier_threads--;
+      }
       break;
     case WSREP_ROLLBACKER_THREAD:
       DBUG_ASSERT(wsrep_running_rollbacker_threads > 0);
@@ -4252,6 +4567,23 @@ enum wsrep::streaming_context::fragment_unit wsrep_fragment_unit(ulong unit)
     DBUG_ASSERT(0);
     return wsrep::streaming_context::bytes;
   }
+}
+
+void THD::wsrep_parallel_slave_mark_start_commit()
+{
+  /* Serial slave: no parallel_entry, which mark_start_commit() locks. */
+  if (!rgi_slave || !rgi_slave->parallel_entry)
+    return;
+  /* No-op if mark_start_commit_unless_wsrep() already marked it. */
+  rgi_slave->mark_start_commit();
+#ifdef ENABLED_DEBUG_SYNC
+  DBUG_EXECUTE_IF("sync.wsrep_parallel_slave_after_mark", {
+    const char act[]= "now "
+                      "SIGNAL sync.wsrep_parallel_slave_after_mark_reached "
+                      "WAIT_FOR signal.wsrep_parallel_slave_after_mark";
+    debug_sync_set_action(this, STRING_WITH_LEN(act));
+  };);
+#endif
 }
 
 bool THD::wsrep_parallel_slave_wait_for_prior_commit()
@@ -4340,7 +4672,8 @@ void wsrep_ready_set(bool ready_value)
   the transaction did not generate any rows or keys and is committed
   as empty. Here the wsrep transaction is rolled back and after statement
   step is performed to leave the wsrep transaction in the state as it
-  never existed.
+  never existed. A transaction that must be replayed is left as it is:
+  the after statement hook of the caller replays it.
 
 */
 
@@ -4390,8 +4723,19 @@ void wsrep_commit_empty(THD* thd, bool all)
 #endif /* DBUG_OFF */
     bool have_error= wsrep_current_error(thd);
     int ret= wsrep_before_rollback(thd, all) ||
-      wsrep_after_rollback(thd, all) ||
-      wsrep_after_statement(thd);
+      wsrep_after_rollback(thd, all);
+    /*
+      A transaction that was certified and then BF aborted must be
+      replayed. Do not replay it here: the caller, for example the
+      implicit commit at the end of CREATE TABLE ... SELECT, still holds
+      the transactional metadata locks of the statement. The replay
+      starts from the after statement hook, after these locks are
+      released.
+    */
+    if (!ret &&
+        thd->wsrep_trx().state() == wsrep::transaction::s_must_replay)
+      DBUG_VOID_RETURN;
+    ret= ret || wsrep_after_statement(thd);
     /* The committing transaction was empty but it held some locks and
        got BF aborted. As there were no certified changes in the
        data, we ignore the deadlock error and rely on error reporting

@@ -1,0 +1,73 @@
+#
+# MDEV-42891: Two-phase ALTER TABLE on a Galera node with wsrep_gtid_mode=1
+# reuses a GTID: with gtid_strict_mode=1 the next INSERT fails, the one
+# after hangs, and the other node commits both.
+#
+# binlog_alter_two_phase=ON has no effect when Galera is used. With
+# wsrep_on=ON, SET gives an error. SET wsrep_on=ON and startup set the value
+# to OFF.
+#
+--source include/have_log_bin.inc
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+--connection node_1
+SET GLOBAL gtid_strict_mode= 1;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+--error ER_WRONG_ARGUMENTS
+SET SESSION binlog_alter_two_phase= 1;
+--error ER_WRONG_ARGUMENTS
+SET GLOBAL binlog_alter_two_phase= 1;
+SELECT @@session.binlog_alter_two_phase, @@global.binlog_alter_two_phase;
+ALTER TABLE t1 ADD COLUMN b INT;
+INSERT INTO t1 VALUES (1, 1);
+INSERT INTO t1 VALUES (2, 2);
+SELECT * FROM t1 ORDER BY a;
+
+--connection node_2
+SET SESSION wsrep_sync_wait= 0;
+--let $wait_condition= SELECT COUNT(*) = 2 FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't1'
+--source include/wait_condition.inc
+--let $wait_condition= SELECT COUNT(*) = 2 FROM t1
+--source include/wait_condition.inc
+SELECT * FROM t1 ORDER BY a;
+
+--connection node_1
+DROP TABLE t1;
+SET GLOBAL gtid_strict_mode= 0;
+
+--echo # SET wsrep_on=ON sets binlog_alter_two_phase to OFF
+--connect node_1c, 127.0.0.1, root, , test, $NODE_MYPORT_1
+SET GLOBAL wsrep_on= OFF;
+SET SESSION binlog_alter_two_phase= 1;
+SET GLOBAL binlog_alter_two_phase= 1;
+SELECT @@session.binlog_alter_two_phase, @@global.binlog_alter_two_phase;
+SET GLOBAL wsrep_on= ON;
+SELECT @@session.binlog_alter_two_phase, @@global.binlog_alter_two_phase;
+
+SET GLOBAL wsrep_on= OFF;
+SET SESSION binlog_alter_two_phase= 1;
+--connection node_1
+SET GLOBAL wsrep_on= ON;
+--connection node_1c
+SET SESSION wsrep_on= ON;
+SELECT @@session.binlog_alter_two_phase;
+--disconnect node_1c
+
+--echo # Startup sets binlog_alter_two_phase to OFF
+--connection node_2
+--let $start_mysqld_params= --binlog-alter-two-phase=1
+--source include/restart_mysqld.inc
+--source include/wait_until_connected_again.inc
+CALL mtr.add_suppression("WSREP: binlog_alter_two_phase=ON has no effect when Galera is used");
+SELECT @@global.binlog_alter_two_phase;
+--let SEARCH_FILE= $MYSQLTEST_VARDIR/log/mysqld.2.err
+--let SEARCH_PATTERN= \[ERROR\] WSREP: binlog_alter_two_phase=ON has no effect when Galera is used
+--source include/search_pattern_in_file.inc
+
+--let $start_mysqld_params=
+--source include/restart_mysqld.inc
+--source include/wait_until_connected_again.inc
+
+--echo # End of 10.11 tests
+--source include/galera_end.inc

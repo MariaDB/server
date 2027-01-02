@@ -35,6 +35,9 @@ extern tpool::task_group rollback_all_recovered_group;
 extern tpool::waitable_task rollback_all_recovered_task;
 extern const trx_t*	trx_roll_crash_recv_trx;
 
+/** Block until trx_rollback_all_recovered() has completed. */
+void trx_rollback_wait_for_recovered();
+
 /** Report progress when rolling back a row of a recovered transaction. */
 void trx_roll_report_progress();
 /*******************************************************************//**

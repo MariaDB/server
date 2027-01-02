@@ -16,8 +16,8 @@ MACRO(BUNDLE_LIBFMT)
     SET(source URL "https://github.com/fmtlib/fmt/releases/download/11.0.2/fmt-11.0.2.zip"
                URL_MD5 c622dca45ec3fc95254c48370a9f7a1d)
   ELSE()
-    SET(source URL "https://github.com/fmtlib/fmt/releases/download/12.2.0/fmt-12.2.0.zip"
-               URL_MD5 6083253772ad29e73a4d5920be08918e)
+    SET(source URL "https://github.com/fmtlib/fmt/releases/download/12.2.1/fmt-12.2.1.zip"
+               URL_MD5 29c9ba5856880486e3cf165d3bf521ae)
   ENDIF()
 
   ExternalProject_Add(
@@ -54,6 +54,15 @@ MACRO (CHECK_LIBFMT)
   ELSE()
     FIND_FILE(Libfmt_core_h fmt/core.h) # for build_depends.cmake
   ENDIF()
+  # MariaDB::fmt - header-only fmt, pointing at the bundled or the system copy.
+  # (the sources that use it #define FMT_HEADER_ONLY themselves)
+  ADD_LIBRARY(mariadb_fmt INTERFACE)
+  TARGET_INCLUDE_DIRECTORIES(mariadb_fmt INTERFACE ${LIBFMT_INCLUDE_DIR})
+  IF(TARGET libfmt)
+    # bundled: make sure the headers are downloaded before consumers compile
+    ADD_DEPENDENCIES(mariadb_fmt libfmt)
+  ENDIF()
+  ADD_LIBRARY(MariaDB::fmt ALIAS mariadb_fmt)
 ENDMACRO()
 
 MARK_AS_ADVANCED(LIBFMT_INCLUDE_DIR)

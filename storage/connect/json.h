@@ -2,6 +2,7 @@
 /*  Name: json.h   Version 1.2                                         */
 /*                                                                     */
 /*  (C) Copyright to the author Olivier BERTRAND          2014 - 2020  */
+/*  (C) Copyright MariaDB plc                             2026         */
 /*                                                                     */
 /*  This file contains the JSON classes declares.                      */
 /***********************************************************************/
@@ -291,11 +292,15 @@ public:
 	bool WriteStr(const char* s) override;
 	bool WriteChr(const char c) override;
 	bool Escape(const char* s) override;
+	PSZ  Finalize(void);
 
 	// Member
 	char* Strp;                         // The serialized string
 	size_t N;                            // Position of next char
 	size_t Max;                          // String max size
+
+protected:
+	void Reserve(size_t len);
 }; // end of class JOUTSTR
 
 /***********************************************************************/

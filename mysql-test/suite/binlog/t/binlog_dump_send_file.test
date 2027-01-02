@@ -1,0 +1,61 @@
+#
+#   Verify that a binlog dump sends a Load event, the LOAD DATA event of
+# MySQL 3.23 (type 6), like any other event, and reads nothing from the
+# client in reply. A MySQL 3.23 slave answered a Load event with the
+# name of a file, and the master sent the content of that file back. No
+# server since MySQL 4.0.18 writes a Load event, so a master has no
+# reason to wait for that answer. MDEV-43231 reported that the master
+# still read a file name after a Load event, and sent that file to an
+# account without the FILE privilege.
+#
+#
+# References:
+#
+#   * MDEV-43231: Binlog dump lets a REPLICATION SLAVE account read any
+#     file the server can read
+#
+
+--source include/not_embedded.inc
+--source include/have_log_bin.inc
+# Test is format independent
+--source include/have_binlog_format_row.inc
+
+--echo #
+--echo # Initialize test data
+--echo #
+
+# Install a crafted binlog with a LOAD EVENT as the server's binlog.
+# std_data/binlog_load_event.000001 holds two events: a
+# Format_description event from a 10.11 server with
+# binlog_checksum=NONE, and a Load event for LOAD DATA INFILE 't1.txt'
+# INTO TABLE test.t1.
+reset master;
+--let $datadir= `select @@datadir`
+--let $binlog_file= query_get_value(SHOW MASTER STATUS, File, 1)
+--source include/shutdown_mysqld.inc
+--remove_file $datadir/$binlog_file
+--copy_file $MYSQL_TEST_DIR/std_data/binlog_load_event.000001 $datadir/$binlog_file
+--source include/start_mysqld.inc
+
+--echo #
+--echo # Dump the first binlog with a client that never answers an event.
+--echo # The dump must send the Load event and end, and the client must
+--echo # receive the file unchanged.
+--echo #
+# Lower wait_timeout so a master that waits for a file name after the
+# Load event fails the test quickly instead of hanging it.
+set @old_wait_timeout= @@global.wait_timeout;
+set @@global.wait_timeout= 5;
+--echo # MYSQL_BINLOG --read-from-remote-server --raw --result-file=MYSQLTEST_VARDIR/tmp/ binlog_file
+--exec $MYSQL_BINLOG --read-from-remote-server --raw --user=root --host=127.0.0.1 --port=$MASTER_MYPORT --result-file=$MYSQLTEST_VARDIR/tmp/ $binlog_file
+--diff_files $MYSQL_TEST_DIR/std_data/binlog_load_event.000001 $MYSQLTEST_VARDIR/tmp/$binlog_file
+--echo # ..success
+
+--echo #
+--echo # Cleanup
+--echo #
+--remove_file $MYSQLTEST_VARDIR/tmp/$binlog_file
+set @@global.wait_timeout= @old_wait_timeout;
+reset master;
+
+--echo # End of binlog_dump_send_file.test

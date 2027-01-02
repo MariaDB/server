@@ -1324,3 +1324,20 @@ ADD UNIQUE INDEX(f3);
 drop table t1, t2;
 
 --echo # End of 10.11 tests
+
+--echo #
+--echo # MDEV-41972 INPLACE DROP COLUMN error reports internal foreign-key
+--echo # identifier instead of constraint name
+--echo #
+CREATE TABLE parent (id INT PRIMARY KEY, ref INT UNIQUE) ENGINE=InnoDB;
+CREATE TABLE child (id INT PRIMARY KEY, ref INT,
+  CONSTRAINT fk_ref FOREIGN KEY (ref) REFERENCES parent(ref)) ENGINE=InnoDB;
+--error ER_FK_COLUMN_CANNOT_DROP_CHILD
+SET STATEMENT foreign_key_checks=0 FOR
+ALTER TABLE parent DROP COLUMN ref, ALGORITHM=COPY;
+--error ER_FK_COLUMN_CANNOT_DROP_CHILD
+SET STATEMENT foreign_key_checks=0 FOR
+ALTER TABLE parent DROP COLUMN ref, ALGORITHM=INPLACE;
+DROP TABLE child, parent;
+
+--echo # End of 12.3 tests

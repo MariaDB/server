@@ -81,7 +81,7 @@ protected:
 class Wsrep_applier_service : public Wsrep_high_priority_service
 {
 public:
-  Wsrep_applier_service(THD*);
+  Wsrep_applier_service(THD*, bool is_slave_applier_thread);
   ~Wsrep_applier_service();
   int apply_write_set(const wsrep::ws_meta&, const wsrep::const_buffer&,
                       wsrep::mutable_buffer&) override;
@@ -90,6 +90,14 @@ public:
   void after_apply() override;
   bool is_replaying() const override { return false; }
   bool check_exit_status() const override;
+private:
+  /* True when this object is the service for a real OS-level applier
+     thread, counted in wsrep_running_applier_threads (started via
+     start_wsrep_THD()). False for a streaming-applier bookkeeping
+     object (wsrep_create_streaming_applier()): it tracks one streaming
+     transaction's state across however many real applier threads apply
+     its fragments and was never itself counted there. */
+  bool m_is_slave_applier_thread;
 };
 
 class Wsrep_replayer_service : public Wsrep_high_priority_service

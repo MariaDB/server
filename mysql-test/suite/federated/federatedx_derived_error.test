@@ -1,0 +1,23 @@
+--source have_federatedx.inc
+--source include/have_sequence.inc
+--source include/federated.inc
+
+--echo #
+--echo # MDEV-44590 ASAN heap-buffer-overflow in remote engines when a result set of a remote query has fewer columns than the local table
+--echo #
+--echo # errors of a pushed down derived table
+connection slave;
+create table federated.t1 (a int, b int);
+connection master;
+--replace_result $SLAVE_MYPORT SLAVE_PORT
+eval create table federated.t1 (a int, b int) engine=federated
+  connection='mysql://root@127.0.0.1:$SLAVE_MYPORT/federated/t1';
+connection slave;
+alter table federated.t1 drop b;
+connection master;
+set global federated_pushdown=1;
+--error ER_GET_ERRNO
+select * from (select * from federated.t1 limit 5) dt, seq_1_to_2;
+set global federated_pushdown=default;
+--source include/federated_cleanup.inc
+--echo # End of 10.11 tests

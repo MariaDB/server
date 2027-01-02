@@ -92,7 +92,12 @@ EOF
 source file2.sql;
 EOF
 --exec echo "select 'hello from file2.sql'" > $MYSQLTEST_VARDIR/file2.sql
---exec cd $MYSQLTEST_VARDIR && $MYSQL --script-dir=$MYSQLTEST_VARDIR/dir1/ -e "source file1.sql;" 2>&1
+let $cd= cd;
+if (`select @@version_compile_os like 'Win%'`)
+{
+  let $cd= cd /d;
+}
+--exec $cd $MYSQLTEST_VARDIR && $MYSQL --script-dir=$MYSQLTEST_VARDIR/dir1/ -e "source file1.sql;" 2>&1
 --remove_file $MYSQLTEST_VARDIR/dir1/file1.sql
 --remove_file $MYSQLTEST_VARDIR/file2.sql
 --rmdir $MYSQLTEST_VARDIR/dir1

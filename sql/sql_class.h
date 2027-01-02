@@ -234,7 +234,8 @@ void old_mode_deprecated_warnings(ulonglong v);
   See sys_vars.cc /new_mode_all_names
 */
 
-#define NEW_MODE_MAX                                                0
+#define NEW_MODE_REORDER_EXPENSIVE_CONDS                            (1ULL << 0)
+#define NEW_MODE_MAX                                                1
 
 /* Definitions above that have transitioned from new behaviour to default */
 
@@ -2755,6 +2756,20 @@ struct Suppress_warnings_error_handler : public Internal_error_handler
 };
 
 
+class Suppress_warnings_and_notes_error_handler: public Internal_error_handler
+{
+public:
+  bool handle_condition(THD *,
+                        uint,
+                        const char *,
+                        Sql_condition::enum_warning_level *level,
+                        const char *,
+                        Sql_condition **) override
+  {
+    return *level != Sql_condition::WARN_LEVEL_ERROR;
+  }
+};
+
 
 /**
   Tables that were locked with LOCK TABLES statement.
@@ -3214,7 +3229,10 @@ struct thd_async_state
 
   ~thd_async_state()
   {
-    wait_for_pending_ops();
+    mysql_mutex_lock(&m_mtx);
+    while (m_pending_ops)
+      mysql_cond_wait(&m_cond, &m_mtx);
+    mysql_mutex_unlock(&m_mtx);
     mysql_mutex_destroy(&m_mtx);
     mysql_cond_destroy(&m_cond);
   }
@@ -5410,13 +5428,15 @@ public:
       mysys_var->abort= 0;
     }
   }
-  inline void send_kill_message()
+  /* Return true if the kill has an error and it was raised */
+  inline bool send_kill_message()
   {
     mysql_mutex_lock(&LOCK_thd_kill);
     int err= killed_errno();
     if (err)
       my_message(err, killed_err ? killed_err->msg : ER_THD(this, err), MYF(0));
     mysql_mutex_unlock(&LOCK_thd_kill);
+    return err != 0;
   }
   /* return TRUE if we will abort query if we make a warning now */
   inline bool really_abort_on_warning()
@@ -5704,6 +5724,9 @@ public:
   void parse_error(const char *err_text, const char *yytext)
   {
     Lex_input_stream *lip= &m_parser_state->m_lip;
+    /* The lexer reported the kill. */
+    if (lip->stopped_on_kill)
+      return;
     if (!yytext && !(yytext= lip->get_tok_start()))
         yytext= "";
     /* Push an error into the error stack */
@@ -6247,6 +6270,11 @@ public:
   bool                      wsrep_applier_closing; /* applier marked to close */
   bool                      wsrep_applier_in_rollback; /* applier is rolling
                                                           back a transaction */
+  /* TOI event carried the sender's account: check privileges as that user */
+  bool                      wsrep_invoker_enforced= false;
+  LEX_CSTRING               wsrep_invoker_user= { NULL, 0 };
+  LEX_CSTRING               wsrep_invoker_host= { NULL, 0 };
+  LEX_CSTRING               wsrep_invoker_role= { NULL, 0 };
   bool                      wsrep_client_thread; /* to identify client threads*/
   query_id_t                wsrep_last_query_id;
   XID                       wsrep_xid;
@@ -6271,6 +6299,9 @@ public:
   enum enum_server_command  wsrep_retry_command;
   enum wsrep_consistency_check_mode 
                             wsrep_consistency_check;
+  /* DML TOI waits for lock_tables() of this table list: checks come first */
+  bool                      wsrep_toi_pending;
+  TABLE_LIST               *wsrep_toi_tables;
   std::vector<wsrep::provider::status_variable> wsrep_status_vars;
   int                       wsrep_mysql_replicated;
   const char*               wsrep_TOI_pre_query; /* a query to apply before 
@@ -6281,6 +6312,13 @@ public:
   void                      *wsrep_apply_format;
   uchar*                    wsrep_rbr_buf;
   wsrep_gtid_t              wsrep_sync_wait_gtid;
+  /*
+    True once a locking read (SELECT ... FOR UPDATE / LOCK IN SHARE MODE)
+    has executed in the current transaction. wsrep_has_changes(thd) only
+    reflects writes - a locking read takes row locks without appending any
+    certification key - so this covers the gap. See wsrep_must_sync_wait().
+  */
+  bool                      wsrep_trx_locking_read_done;
   uint64                    wsrep_last_written_gtid_seqno;
   uint64                    wsrep_current_gtid_seqno;
   ulong                     wsrep_affected_rows;
@@ -6343,6 +6381,12 @@ public:
     If node is async slave and have parallel execution, wait for prior commits.
    */
   bool wsrep_parallel_slave_wait_for_prior_commit();
+  /*
+    If node is async slave with parallel execution, mark the event group's
+    commit as started now that the commit order has been entered. No-op if
+    mark_start_commit_unless_wsrep() already marked it.
+   */
+  void wsrep_parallel_slave_mark_start_commit();
 private:
   wsrep_trx_id_t m_wsrep_next_trx_id; /* cast from query_id_t */
   /* wsrep-lib */
@@ -6362,6 +6406,11 @@ public:
      be able to delete applier service object in case of background
      rollback. */
   Wsrep_applier_service* wsrep_applier_service;
+  /* Set by Wsrep_applier_service::check_exit_status() once it has
+     decremented wsrep_running_applier_threads for this applier thread,
+     so that the thread's own exit (wsrep_mysqld.cc) does not decrement
+     it again. */
+  bool wsrep_applier_is_exiting= false;
   /* wait_for_commit struct for binlog group commit */
   wait_for_commit wsrep_wfc;
   bool wsrep_applier_is_in_rollback() const
@@ -6898,7 +6947,7 @@ class select_insert :public select_result_interceptor {
   int send_data(List<Item> &items) override;
   virtual bool store_values(List<Item> &values, bool *trg_skip_row);
   virtual bool can_rollback_data() { return 0; }
-  bool prepare_eof(bool using_create);
+  bool prepare_eof(bool using_create, bool tmp_table_dropped);
   bool send_ok_packet();
   bool send_eof() override;
   void abort_result_set() override;
@@ -7931,7 +7980,13 @@ class multi_update :public select_result_interceptor
   /* Need this to protect against multiple prepare() calls */
   bool prepared;
 
-  // For System Versioning (may need to insert new fields to a table).
+  /*
+    For System Versioning: the number of history rows of a multi-table
+    UPDATE. With TRX_ID versioning the engine writes the history row and
+    does not report it, so every updated row with versioned fields is
+    counted, also a row that the engine has not versioned. It is internal
+    bookkeeping and is not reported: the info has no Inserted count.
+  */
   ha_rows updated_sys_ver;
 
   bool has_vers_fields;

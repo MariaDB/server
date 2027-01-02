@@ -6,6 +6,7 @@
 /* COPYRIGHT:                                                          */
 /* ----------                                                          */
 /*  (C) Copyright to the author Olivier BERTRAND          1999-2017    */
+/*  Copyright (c) 2013, 2026, MariaDB plc.                             */
 /*                                                                     */
 /* WHAT THIS PROGRAM DOES:                                             */
 /* -----------------------                                             */
@@ -35,6 +36,8 @@
 /*  Include relevant MariaDB header file.                              */
 /***********************************************************************/
 #include "my_global.h"
+#include "my_sys.h"
+#include "m_string.h"
 #if defined(_WIN32)
 #include <io.h>
 #include <fcntl.h>
@@ -167,33 +170,25 @@ bool VCTDEF::Erase(char *filename)
 #endif // 0
 
 /***********************************************************************/
-/*  Prepare the column file name pattern for a split table.            */
+/*  Prepare the column file name pattern for a split table, which is   */
+/*  the part of the file name before the column number, \0, and the    */
+/*  extension. The size of fpat must be at least _MAX_PATH + 1.        */
 /*  This function returns the number of columns of the table.          */
 /***********************************************************************/
 int VCTDEF::MakeFnPattern(char *fpat)
   {
-  char    pat[16];
-#if defined(_WIN32)
-  char    drive[_MAX_DRIVE];
-#else
-  char    *drive = NULL;
-#endif
-  char    direc[_MAX_DIR];
-  char    fname[_MAX_FNAME];
-  char    ftype[_MAX_EXT];          // File extention
-  int     n, m, ncol = 0;
+  char    path[_MAX_PATH];
+  char   *ext;
+  int     ncol = 0;
   PCOLDEF cdp;
 
   for (cdp = To_Cols; cdp; cdp = cdp->GetNext())
     ncol++;
 
-  for (n = 1, m = ncol; m /= 10; n++) ;
-
-  snprintf(pat, sizeof(pat), "%%0%dd", n);
-  _splitpath(Fn, drive, direc, fname, ftype);
-  strcat(fname, pat);
-  _makepath(fpat, drive, direc, fname, ftype);
-  PlugSetPath(fpat, fpat, GetPath());
+  PlugSetPath(path, Fn, GetPath());
+  ext = fn_ext2(path);
+  strmake(fpat, path, ext - path);
+  strcpy(fpat + (ext - path) + 1, ext);
   return ncol;
   } // end of MakeFnPattern
 

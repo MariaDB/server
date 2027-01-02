@@ -1,0 +1,27 @@
+#
+# MDEV-44590 ASAN heap-buffer-overflow in remote engines when a result set of a remote query has fewer columns than the local table
+#
+create table t1 (a int not null primary key, b varchar(100), c varchar(100));
+insert t1 values (1,'foo','bar'),(2,'abc','def');
+create table t2 (a int not null primary key, b varchar(100), c varchar(100)) engine=connect table_type=mysql
+connection='mysql://root@127.0.0.1:MASTER_PORT/test/t1';
+select * from t2;
+a	b	c
+1	foo	bar
+2	abc	def
+set debug_dbug='';
+set @old_dbug=@@global.debug_dbug;
+set global debug_dbug='+d,send_one_column';
+select * from t2;
+ERROR HY000: Got error 122 'Column b not in result set' from CONNECT
+select c from t2 where a=1;
+ERROR HY000: Got error 122 'Column c not in result set' from CONNECT
+create table t3 engine=connect table_type=mysql connection='mysql://root@127.0.0.1:MASTER_PORT/test/t1';
+ERROR HY000: Wrong number of columns in SHOW FULL COLUMNS: 1
+set global debug_dbug=@old_dbug;
+select * from t2;
+a	b	c
+1	foo	bar
+2	abc	def
+drop table t2, t1;
+# End of 10.11 tests

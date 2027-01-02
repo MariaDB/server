@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2016, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2026, MariaDB plc.
+   Copyright (c) 2009, 2027, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -3746,6 +3746,7 @@ handler *handler::clone(const char *name, MEM_ROOT *mem_root)
     error= ER_OUT_OF_RESOURCES;
     goto err;
   }
+  new_handler->option_struct= option_struct;
 
   /*
     TODO: Implement a more efficient way to have more than one index open for
@@ -9033,6 +9034,13 @@ int ha_abort_transaction(THD *bf_thd, THD *victim_thd, my_bool signal)
   }
 
   DBUG_RETURN(0);
+}
+
+void wsrep_wait_until_innodb_initialized()
+{
+  handlerton *hton= installed_htons[DB_TYPE_INNODB];
+  if (hton && hton->wait_until_initialized)
+    hton->wait_until_initialized(hton);
 }
 #endif /* WITH_WSREP */
 

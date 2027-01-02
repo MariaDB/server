@@ -20717,14 +20717,20 @@ static void test_proxy_header_tcp(const char *ipaddr, int port)
   for (; i < array_elements(header_data); i++)
   {
     MYSQL *m;
+    unsigned int err;
     m = mysql_client_init(NULL);
     DIE_UNLESS(m);
     mysql_optionsv(m, MARIADB_OPT_PROXY_HEADER, header_data[i], header_lengths[i]);
     if (mysql_real_connect(m, opt_host, "u", "password", NULL, opt_port, opt_unix_socket, 0))
       DIE(0);
-    printf("pass %zu error %i - %s\n", i, mysql_errno(m),
-           mysql_error(m));
-    DIE_IF(mysql_errno(m) != ER_UNKNOWN_ERROR);
+    err= mysql_errno(m);
+    printf("pass %zu error %u - %s\n", i, err, mysql_error(m));
+    /*
+      The client sends the authentication packet right after the header, and
+      the server does not read it when the header is bad, so the close is a
+      TCP reset, which can drop the error before the client reads it.
+    */
+    DIE_IF(err != ER_UNKNOWN_ERROR && err != CR_SERVER_LOST);
     mysql_close(m);
   }
   snprintf(query, sizeof(query), "DROP USER 'u'@'%s'",normalized_addr);
@@ -20905,6 +20911,106 @@ static void test_proxy_header_short()
 }
 
 
+static void recv_all(my_socket s, uchar *buf, size_t len)
+{
+  while (len)
+  {
+    int n= recv(s, (char *) buf, (int) len, 0);
+    if (n <= 0)
+      fprintf(stdout, "recv failed: %d, errno %d\n", n, (int) socket_errno);
+    DIE_UNLESS(n > 0);
+    buf+= n;
+    len-= n;
+  }
+}
+
+
+/* Read one packet from a raw socket, return the payload length */
+static size_t read_packet(my_socket s, uchar *buf, size_t size)
+{
+  size_t len;
+  recv_all(s, buf, NET_HEADER_SIZE);
+  len= uint3korr(buf);
+  DIE_UNLESS(len > 0 && len <= size);
+  recv_all(s, buf, len);
+  return len;
+}
+
+
+/*
+  MDEV-42002 PROXY header is only accepted as the very first data from the
+  client. Raw socket is used, the client library always sends it first.
+  Here it follows the handshake response, as the reply to auth switch request.
+*/
+static void test_proxy_header_after_first_packet()
+{
+  /* Handshake response, asking for a plugin the user does not have */
+  static const char response[]=
+    "\x3b\x00\x00"                      /* payload length, 59 */
+    "\x01"                              /* sequence number */
+    "\x01\x82\x08\x00"                  /* client flags, 0x00088201:
+                                           CLIENT_MYSQL 0x1 |
+                                           CLIENT_PROTOCOL_41 0x200 |
+                                           CLIENT_SECURE_CONNECTION 0x8000 |
+                                           CLIENT_PLUGIN_AUTH 0x80000 */
+    "\x00\x00\x00\x01"                  /* max packet size, 16 MiB */
+    "\x2e"                              /* utf8mb4_bin */
+    "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" /* 23 reserved bytes */
+    "root\0"                            /* user name */
+    "\0"                                /* empty auth data */
+    "mysql_clear_password";             /* plugin name, ends with the NUL */
+  /* First payload byte of the packets read back, and the error code offset */
+  enum { AUTH_SWITCH_MARKER= 0xfe, ERROR_MARKER= 0xff, ERROR_CODE_OFFSET= 1 };
+  /* big enough for the greeting and the error packet */
+  uchar buf[1024];
+  uint errnum;
+  my_socket s;
+#ifndef DBUG_OFF
+  int rc;
+#endif
+
+  myheader("test_proxy_header_after_first_packet");
+
+#ifndef DBUG_OFF
+  /* The server asserts on out of order packets in debug builds */
+  rc= mysql_query(mysql, "SET @save_debug_dbug= @@global.debug_dbug");
+  myquery(rc);
+  rc= mysql_query(mysql,
+                  "SET GLOBAL debug_dbug='+d,net_expect_protocol_errors'");
+  myquery(rc);
+#endif
+
+  compile_time_assert(sizeof(response) == NET_HEADER_SIZE + 0x3b);
+
+  s= connect_tcp();
+  DIE_UNLESS(send(s, response, sizeof(response), 0) == (int) sizeof(response));
+
+  /* Greeting, then the auth switch request */
+  read_packet(s, buf, sizeof(buf));
+  read_packet(s, buf, sizeof(buf));
+  DIE_UNLESS(buf[0] == AUTH_SWITCH_MARKER);
+
+  /*
+    Send only the first 4 bytes of the header, in place of the auth switch
+    reply. The server reads exactly 4 bytes for the packet header, so nothing
+    is left unread and the connection is closed cleanly after the error.
+  */
+  DIE_UNLESS(send(s, "PROX", 4, 0) == 4);
+  read_packet(s, buf, sizeof(buf));
+  closesocket(s);
+
+  DIE_UNLESS(buf[0] == ERROR_MARKER);
+  errnum= uint2korr(buf + ERROR_CODE_OFFSET);
+  printf("error %u\n", errnum);
+  DIE_UNLESS(errnum == ER_NET_PACKETS_OUT_OF_ORDER);
+
+#ifndef DBUG_OFF
+  rc= mysql_query(mysql, "SET GLOBAL debug_dbug= @save_debug_dbug");
+  myquery(rc);
+#endif
+}
+
+
 #define MAX_IPV6_ADDR "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
 
 /*
@@ -20980,10 +21086,17 @@ static void test_proxy_header_limits()
     }
     else
     {
+      /*
+        Bytes after a NUL or past 107 stay unread, see test_proxy_header_tcp().
+      */
+      my_bool unread= len > 107 || memchr(cases[i].header, 0, len) != NULL;
       DIE_UNLESS(!conn);
       /* A rejected header must be the reason of the failure */
-      DIE_UNLESS(mysql_errno(m) == ER_UNKNOWN_ERROR);
-      DIE_UNLESS(!strcmp(mysql_error(m), "Failed to parse proxy header"));
+      if (!(unread && mysql_errno(m) == CR_SERVER_LOST))
+      {
+        DIE_UNLESS(mysql_errno(m) == ER_UNKNOWN_ERROR);
+        DIE_UNLESS(!strcmp(mysql_error(m), "Failed to parse proxy header"));
+      }
     }
     mysql_close(m);
   }
@@ -21099,6 +21212,28 @@ static void test_proxy_header_dbug_remote_connection()
 
 
 /*
+  Make the server skip the DNS lookup of the test addresses, it can be slow
+  or, on Linux without DNS, fail with a temporary error.
+*/
+static void skip_dns(my_bool on)
+{
+#ifndef DBUG_OFF
+  int rc;
+  if (on)
+  {
+    rc= mysql_query(mysql, "SET @save_debug_dbug= @@global.debug_dbug");
+    myquery(rc);
+    rc= mysql_query(mysql,
+                    "SET GLOBAL debug_dbug='+d,getnameinfo_error_noname'");
+  }
+  else
+    rc= mysql_query(mysql, "SET GLOBAL debug_dbug= @save_debug_dbug");
+  myquery(rc);
+#endif
+}
+
+#ifndef DBUG_OFF
+/*
   Open a raw TCP connection and let the handshake fail (server reads EOF) to
   add one max_connect_errors error. With a header it counts against 'client_ip';
   with NULL no header is sent, so against the socket peer (the proxy host).
@@ -21125,6 +21260,7 @@ static void proxy_send_handshake_error(const char *client_ip)
   }
   closesocket(s);
 }
+#endif /* !DBUG_OFF */
 
 /*
   Connect through PROXY protocol, advertising 'client_ip' as the client,
@@ -21324,9 +21460,11 @@ static void test_proxy_header_host_denied()
 
   myheader("test_proxy_header_host_denied");
 
+  skip_dns(TRUE);
   m= proxy_connect_as(client_ip, "root", "", FALSE, &conn_errno);
   DIE_UNLESS(m == NULL);
   DIE_UNLESS(conn_errno == ER_HOST_NOT_PRIVILEGED);
+  skip_dns(FALSE);
 }
 
 /*
@@ -21392,22 +21530,27 @@ static void test_proxy_header_ssl_host_denied()
 
   myheader("test_proxy_header_ssl_host_denied");
 
+  skip_dns(TRUE);
   m= proxy_connect_as(client_ip, "root", "", TRUE, &conn_errno);
   DIE_UNLESS(m == NULL);
   DIE_UNLESS(conn_errno == ER_HOST_NOT_PRIVILEGED);
+  skip_dns(FALSE);
 }
 
 static void test_proxy_header()
 {
   myheader("test_proxy_header");
+  skip_dns(TRUE);
   test_proxy_header_tcp("192.0.2.1",3333);
   test_proxy_header_tcp("2001:db8:85a3::8a2e:370:7334",2222);
   test_proxy_header_tcp("::ffff:192.0.2.1",2222);
+  skip_dns(FALSE);
   test_proxy_header_localhost();
   test_proxy_header_ignore();
   test_proxy_header_limits();
   test_proxy_header_multiple();
   test_proxy_header_short();
+  test_proxy_header_after_first_packet();
   test_proxy_header_dbug_remote_connection();
   test_proxy_header_connect_errors_reset();
   test_proxy_header_proxy_host_connect_errors_reset();
@@ -24131,6 +24274,69 @@ static void test_mdev_41504()
   myquery(rc);
 }
 
+/* COM_STMT_EXECUTE that ends before the parameter types */
+static void test_mdev_42024()
+{
+  MYSQL *con;
+  MYSQL_STMT *stmt;
+  static uchar buff[16382];
+  static char query[16384];
+  uint counts[]= { 1, 8184 };
+  uint i, j;
+  int rc;
+
+  myheader("test_mdev_42024");
+
+  con= mysql_client_init(NULL);
+  DIE_UNLESS(con);
+  if (!mysql_real_connect(con, opt_host, opt_user, opt_password, current_db,
+                          opt_port, opt_unix_socket, 0))
+  {
+    fprintf(stdout, "\n connection failed(%s)", mysql_error(con));
+    exit(1);
+  }
+
+  for (i= 0; i < array_elements(counts); i++)
+  {
+    uint null_bytes= (counts[i] + 7) / 8;
+    char *end= strmov(query, "DO ?");
+
+    for (j= 1; j < counts[i]; j++)
+      end= strmov(end, ",?");
+
+    stmt= mysql_stmt_init(con);
+    check_stmt(stmt);
+    rc= mysql_stmt_prepare(stmt, query, (ulong) (end - query));
+    check_execute(stmt, rc);
+    verify_param_count(stmt, counts[i]);
+
+    /* all parameters are NULL, types are sent, all types are 0 */
+    bzero(buff, sizeof(buff));
+    memset(buff + 9, 0xff, null_bytes);
+    buff[9 + null_bytes]= 1;
+    rc= simple_command(con, COM_PING, buff, sizeof(buff), 0);
+    DIE_UNLESS(rc == 0);
+
+    /* stmt_id, flags, iteration count, and a truncated null bitmap */
+    int4store(buff, stmt->stmt_id);
+    buff[4]= 0;
+    int4store(buff + 5, 1);
+    rc= simple_command(con, COM_STMT_EXECUTE, buff, 9 + null_bytes - 1, 0);
+    DIE_UNLESS(rc != 0);
+    DIE_UNLESS(mysql_errno(con) == ER_MALFORMED_PACKET);
+
+    /* the null bitmap is complete, but nothing after it */
+    rc= simple_command(con, COM_PING, buff, sizeof(buff), 0);
+    DIE_UNLESS(rc == 0);
+    rc= simple_command(con, COM_STMT_EXECUTE, buff, 9 + null_bytes, 0);
+    DIE_UNLESS(rc != 0);
+    DIE_UNLESS(mysql_errno(con) == ER_MALFORMED_PACKET);
+
+    mysql_stmt_close(stmt);
+  }
+  mysql_close(con);
+}
+
 #endif // EMBEDDED_LIBRARY
 
 /*
@@ -24875,6 +25081,7 @@ static struct my_tests_st my_tests[]= {
   { "test_mdev_23864", test_mdev_23864 },
   { "test_mdev_41502", test_mdev_41502 },
   { "test_mdev_41504", test_mdev_41504 },
+  { "test_mdev_42024", test_mdev_42024 },
 #endif
   { "test_mdev_10075", test_mdev_10075},
 #ifndef EMBEDDED_LIBRARY

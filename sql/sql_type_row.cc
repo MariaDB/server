@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2025, Rakuten Securities
-   Copyright (c) 2015, 2025, MariaDB plc
+   Copyright (c) 2015, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or
    modify it under the terms of the GNU General Public License
@@ -476,6 +476,15 @@ Item_field *Type_handler_row::get_item(THD *thd,
 
   return item_row->element_index(field_idx)->field_for_view_update();
 }
+
+
+bool Type_handler_row::set_item(THD *thd, Item_field *item,
+                                const LEX_CSTRING &name, Item **value) const
+{
+  Item_field *elem= get_item(thd, item, name);
+  return !elem || thd->sp_eval_expr(elem->field, value);
+}
+
 
 Named_type_handler<Type_handler_row> type_handler_row_internal("row");
 const Type_handler_composite &type_handler_row=

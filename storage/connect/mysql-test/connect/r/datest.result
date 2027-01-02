@@ -57,3 +57,85 @@ col1
 2015-01-01
 2015-02-01
 DROP TABLE t1;
+#
+# MDEV-43446 ASAN stack-buffer-overflow in ExtractDate/DTVAL::SetValue_char: CONNECT DATE_FORMAT with a month name scans an unbounded token
+#
+create table t1 (a date not null date_format='MMMM' field_length=4000) engine=connect table_type=csv file_name='t1.csv' lrecl=4000;
+select * from t1;
+a
+1970-08-01
+drop table t1;
+create table t1 (a date not null date_format='MMMM/YYYY' field_length=4000) engine=connect table_type=csv file_name='t1.csv' lrecl=4000;
+select * from t1;
+a
+1970-08-01
+drop table t1;
+create table t1 (a date not null date_format='DDDD' field_length=4000) engine=connect table_type=csv file_name='t1.csv' lrecl=4000;
+select * from t1;
+a
+1970-01-01
+drop table t1;
+create table t1 (a date not null date_format='tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt' field_length=4000) engine=connect table_type=csv file_name='t1.csv' lrecl=4000;
+select * from t1;
+a
+1970-01-01
+drop table t1;
+create table t1 (a date not null date_format='%[a-z]' field_length=4000) engine=connect table_type=csv file_name='t1.csv' lrecl=4000;
+select * from t1;
+a
+1970-01-01
+drop table t1;
+# too many elements
+create table t1 (a date not null date_format='YY YY YY YY YY YY YY YY tt YY YY YY YY') engine=connect table_type=csv;
+Warnings:
+Warning	1105	No file name. Table will use t1.csv
+insert into t1 values ('2020-01-02');
+ERROR HY000: Got error 3 'Too many elements in the date format 'YY YY YY YY YY YY YY YY tt YY YY YY YY'' from CONNECT
+drop table t1;
+create table t1 (a date not null date_format='YY YY YY YY YY YY YY YY YY' field_length=40) engine=connect table_type=csv;
+Warnings:
+Warning	1105	No file name. Table will use t1.csv
+insert into t1 values ('2020-01-02');
+ERROR HY000: Got error 174 'Too many elements in the date format 'YY YY YY YY YY YY YY YY YY'' from CONNECT
+drop table t1;
+# valid formats
+create table t1 (
+a datetime not null date_format='DDDD, DD MMMM YYYY hh:mm:ss tt' field_length=60,
+b date not null date_format='D/M/Y',
+c date not null date_format='"100%d" YYYY%MM%DD',
+d date not null date_format="MMM'-'DD'-'YYYY",
+e date not null date_format='DDDDMMMM"of"YYYY' field_length=60
+) engine=connect table_type=csv file_name='t1.csv' sep_char=';';
+insert into t1 values ('2020-10-23 13:14:15', '2020-10-23', '2020-10-23', '2020-10-23', '2020-10-23');
+Friday, 23 October 2020 01:14:15 PM;23/10/20;100%d 2020%10%23;Oct-23-2020;FridayOctoberof2020
+select a, b, c, d from t1;
+a	b	c	d
+2020-10-23 13:14:15	2020-10-23	2020-10-23	2020-10-23
+drop table t1;
+# End of 10.11 tests
+#
+# MDEV-40310 use-of-uninitialized-value in XFILE::Write(_global*, void*, int, int, bool&)
+#
+CREATE TABLE t1 (d DATE KEY,
+dt DATETIME NOT NULL,
+y YEAR NOT NULL,
+KEY(d), KEY(dt), KEY(y)) ENGINE=CONNECT;
+Warnings:
+Warning	1105	No table_type. Will be set to DOS
+Warning	1105	No file name. Table will use t1.dos
+INSERT IGNORE INTO t1 VALUES(1,1,-1);
+Warnings:
+Warning	1265	Data truncated for column 'd' at row 1
+Warning	1265	Data truncated for column 'dt' at row 1
+Warning	1264	Out of range value for column 'y' at row 1
+Warning	1105	Non matching Value types
+INSERT INTO t1
+VALUES ('2026-07-10', '2026-07-10 14:30:45', '2026');
+Warnings:
+Warning	1105	Non matching Value types
+SELECT * FROM t1;
+d	dt	y
+1970-01-01	1970-01-01 00:00:00	0000
+2026-07-10	2026-07-10 14:30:45	2026
+DROP TABLE t1;
+# End of 11.8 tests

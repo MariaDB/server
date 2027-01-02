@@ -566,6 +566,7 @@ sp_head::sp_head(MEM_ROOT *mem_root_arg, sp_package *parent,
      an assert when this is done.
    */
    m_qname(null_clex_str),
+   m_cache_key(null_clex_str),
    m_params(null_clex_str),
    m_body(null_clex_str),
    m_body_utf8(null_clex_str),
@@ -664,6 +665,14 @@ sp_package::~sp_package()
   if (m_current_routine)
     sp_head::destroy(m_current_routine->sphead);
   delete m_rcontext;
+}
+
+
+bool sp_head::init_qname()
+{
+  return !(m_qname= to_identifier_chain2().
+                      make_qname_casedn_part1(&main_mem_root)).str ||
+         !(m_cache_key= sp_cache_make_key(&main_mem_root, this)).str;
 }
 
 
@@ -1032,8 +1041,12 @@ sp_head::create_result_field(uint field_max_length,
     has not been called yet. It's called after create_result_field().
 
     2b. During EXEC:
-    field_max_length is set to the maximum possible octet length of the
-    RETURNS data type.
+    field_max_length is 0, because Item_func_sp::cleanup() and
+    Item_sum_sp::cleanup() reset max_length, so a value left from the
+    previous execution is not passed here.
+    Item_sum_sp::copy_or_same() (ROLLUP) is the exception: it passes
+    the max_length of an already fixed item, set according to the
+    RETURNS data type:
     - N for CHAR(N) CHARACTER SET latin1  (octet length)
     - 3*N for CHAR(N) CHARACTER SET utf8  (octet length)
     - 255 for TINYBLOB                    (octet length, not packed length !!!)
@@ -1141,7 +1154,7 @@ sp_head::execute(THD *thd, bool merge_da_on_success)
   Warning_info sp_wi(da->warning_info_id(), false, true);
 
   /* this 7*STACK_MIN_SIZE is a complex matter with a long history (see it!) */
-  if (check_stack_overrun(thd, 7 * STACK_MIN_SIZE, (uchar*)&old_packet))
+  if (check_stack_overrun(thd, 7 * STACK_MIN_SIZE, &old_packet))
     DBUG_RETURN(TRUE);
 
   opt_trace_disable_if_no_security_context_access(thd);
@@ -2835,7 +2848,7 @@ sp_head::backpatch_goto(THD *thd, sp_label *lab,sp_label *lab_begin_block)
       }
       if (bp->instr_type == CPOP)
       {
-        uint n= bp->instr->m_ctx->diff_cursors(lab_begin_block->ctx, true);
+        uint n= bp->instr->m_ctx->diff_cursors(lab->ctx, false);
         if (n == 0)
         {
           // Remove cpop instr
@@ -2852,7 +2865,7 @@ sp_head::backpatch_goto(THD *thd, sp_label *lab,sp_label *lab_begin_block)
       }
       if (bp->instr_type == HPOP)
       {
-        uint n= bp->instr->m_ctx->diff_handlers(lab_begin_block->ctx, true);
+        uint n= bp->instr->m_ctx->diff_handlers(lab->ctx, false);
         if (n == 0)
         {
           // Remove hpop instr
@@ -3946,6 +3959,26 @@ sp_head::add_used_tables_to_table_list(THD *thd,
 
   DBUG_RETURN(result);
 }
+
+
+#ifdef WITH_WSREP
+bool sp_head::wsrep_for_each_table(wsrep_table_fn fn, void *arg) const
+{
+  for (uint i= 0; i < m_sptabs.records; i++)
+  {
+    const SP_TABLE *stab= (const SP_TABLE*) my_hash_element(
+                            const_cast<HASH*>(&m_sptabs), i);
+    if (stab->temp)
+      continue;
+    LEX_CSTRING db= { stab->qname.str, stab->db_length };
+    LEX_CSTRING table= { stab->qname.str + stab->db_length + 1,
+                         stab->table_name_length };
+    if (fn(arg, &db, &table, stab->lock_type >= TL_FIRST_WRITE))
+      return true;
+  }
+  return false;
+}
+#endif
 
 
 /**

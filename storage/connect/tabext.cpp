@@ -230,6 +230,8 @@ TDBEXT::TDBEXT(EXTDEF *tdp) : TDB(tdp)
 	Count = NULL;
 	//Where = NULL;
 	MulConn = NULL;
+	MulOfs = 0;
+	MulOfs = 0;
 	DBQ = NULL;
 	Qrp = NULL;
 	Fpos = 0;
@@ -267,6 +269,8 @@ TDBEXT::TDBEXT(PTDBEXT tdbp) : TDB(tdbp)
 	Count = tdbp->Count;
 	//Where = tdbp->Where;
 	MulConn = tdbp->MulConn;
+	MulOfs = tdbp->MulOfs;
+	MulOfs = tdbp->MulOfs;
 	DBQ = tdbp->DBQ;
 	Fpos = 0;
 	Curpos = 0;
@@ -285,6 +289,11 @@ TDBEXT::TDBEXT(PTDBEXT tdbp) : TDB(tdbp)
 int TDBEXT::Decode(PCSZ txt, char *buf, size_t n)
 {
 	uint   dummy_errors;
+
+	// The converted name is never longer than the UTF-8 one
+	if (strlen(txt) >= n)
+		throw "Name too long for the remote query";
+
 	uint32 len = copy_and_convert(buf, n, &my_charset_latin1,
 		txt, strlen(txt),
 		&my_charset_utf8mb3_general_ci,

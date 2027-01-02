@@ -1,0 +1,81 @@
+connection node_2;
+connection node_1;
+#
+# MDEV-42764 ALTER SEQUENCE on a Galera node gives "CACHE without
+# INCREMENT BY 0 in Galera cluster" for a sequence that has
+# INCREMENT BY 0
+#
+connection node_2;
+CALL mtr.add_suppression("Slave SQL: Error 'This version of MariaDB doesn't yet support 'CACHE without INCREMENT BY 0 in Galera cluster'' on query");
+connect node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+# The merged values have both INCREMENT BY and CACHE set: refused.
+connection node_1;
+CREATE SEQUENCE s1 INCREMENT BY 0;
+SET DEBUG_SYNC='wsrep_kill_thd_before_enter_toi SIGNAL checked WAIT_FOR go';
+ALTER SEQUENCE s1 CACHE=20;
+connection node_1a;
+SET DEBUG_SYNC='now WAIT_FOR checked';
+connection node_2;
+ALTER SEQUENCE s1 INCREMENT BY 1 NOCACHE;
+connection node_1a;
+SET DEBUG_SYNC='now SIGNAL go';
+connection node_1;
+ERROR 42000: This version of MariaDB doesn't yet support 'CACHE without INCREMENT BY 0 in Galera cluster'
+SELECT increment, cache_size FROM s1;
+increment	cache_size
+1	0
+connection node_2;
+SELECT increment, cache_size FROM s1;
+increment	cache_size
+1	0
+connection node_1;
+SET DEBUG_SYNC='RESET';
+DROP SEQUENCE s1;
+# The merged values are still valid: the statement succeeds.
+CREATE SEQUENCE s1 INCREMENT BY 0;
+SET DEBUG_SYNC='wsrep_kill_thd_before_enter_toi SIGNAL checked WAIT_FOR go';
+ALTER SEQUENCE s1 MAXVALUE=1000;
+connection node_1a;
+SET DEBUG_SYNC='now WAIT_FOR checked';
+connection node_2;
+ALTER SEQUENCE s1 INCREMENT BY 1 NOCACHE;
+connection node_1a;
+SET DEBUG_SYNC='now SIGNAL go';
+connection node_1;
+SELECT increment, cache_size, maximum_value FROM s1;
+increment	cache_size	maximum_value
+1	0	1000
+connection node_2;
+SELECT increment, cache_size, maximum_value FROM s1;
+increment	cache_size	maximum_value
+1	0	1000
+connection node_1;
+SET DEBUG_SYNC='RESET';
+DROP SEQUENCE s1;
+# A replicated statement on the sequence aborts the check before
+# total order isolation. The statement is not replicated.
+CREATE SEQUENCE s1 INCREMENT BY 0;
+SET DEBUG_SYNC='wsrep_check_alter_sequence_opened SIGNAL opened WAIT_FOR go';
+ALTER SEQUENCE s1 RESTART WITH 5;
+connection node_1a;
+SET DEBUG_SYNC='now WAIT_FOR opened';
+connection node_2;
+ALTER SEQUENCE s1 MAXVALUE=1000;
+connection node_1a;
+SET DEBUG_SYNC='now SIGNAL go';
+connection node_1;
+ERROR 70100: Query execution was interrupted
+SELECT maximum_value, next_not_cached_value FROM s1;
+maximum_value	next_not_cached_value
+1000	1
+connection node_2;
+SELECT maximum_value, next_not_cached_value FROM s1;
+maximum_value	next_not_cached_value
+1000	1
+connection node_1;
+SET DEBUG_SYNC='RESET';
+DROP SEQUENCE s1;
+disconnect node_1a;
+# End of 10.11 tests
+disconnect node_2;
+disconnect node_1;

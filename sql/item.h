@@ -2737,6 +2737,8 @@ public:
     return MY_TEST(is_expensive_cache);
   }
   String *check_well_formed_result(String *str, bool send_error= 0);
+  size_t well_formed_char_length(const String *s, size_t *byte_length,
+                                 bool warn) const;
   bool eq_by_collation(Item *item, bool binary_cmp, CHARSET_INFO *cs); 
   bool too_big_for_varchar() const
   { return max_char_length() > CONVERT_IF_BIGGER_TO_BLOB; }
@@ -6252,11 +6254,6 @@ public:
 
   Item_sp(THD *thd, Name_resolution_context *context_arg, sp_name *name_arg);
   Item_sp(THD *thd, Item_sp *item);
-  virtual ~Item_sp()
-  {
-    delete sp_result_field;
-    sp_result_field= NULL;
-  }
   LEX_CSTRING func_name_cstring(THD *thd, bool is_package_function) const;
   void cleanup();
   void free_call_ctx();
@@ -8727,6 +8724,9 @@ extern Cached_item *new_Cached_item(THD *thd, Item *item,
 extern Item_result item_cmp_type(Item_result a,Item_result b);
 extern void resolve_const_item(THD *thd, Item **ref, Item *cmp_item);
 extern int stored_field_cmp_to_item(THD *thd, Field *field, Item *item);
+extern int stored_field_cmp_to_item_no_warnings(THD *thd,
+                                                Field *field,
+                                                Item *item);
 
 extern const String my_null_string;
 

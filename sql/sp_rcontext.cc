@@ -1,4 +1,5 @@
 /* Copyright (c) 2002, 2010, Oracle and/or its affiliates. All rights reserved.
+   Copyright (c) 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -500,7 +501,8 @@ void sp_rcontext::pop_cursors(THD *thd, size_t count)
 
 bool sp_rcontext::push_handler(sp_instr_hpush_jump *entry)
 {
-  return m_handlers.append(entry);
+  Handler_entry e= {entry, m_ccount, (uint) m_handler_call_stack.elements()};
+  return m_handlers.append(e);
 }
 
 
@@ -590,13 +592,17 @@ bool sp_rcontext::handle_sql_condition(THD *thd,
   DBUG_ASSERT(found_condition);
 
   sp_instr_hpush_jump *handler_entry= NULL;
+  uint handler_cursor_count= 0;
+  uint handler_frame_count= 0;
   for (size_t i= 0; i < m_handlers.elements(); ++i)
   {
-    sp_instr_hpush_jump *h= m_handlers.at(i);
+    const Handler_entry &h= m_handlers.at(i);
 
-    if (h->get_handler() == found_handler)
+    if (h.hpush->get_handler() == found_handler)
     {
-      handler_entry= h;
+      handler_entry= h.hpush;
+      handler_cursor_count= h.cursor_count;
+      handler_frame_count= h.frame_count;
       break;
     }
   }
@@ -633,6 +639,20 @@ bool sp_rcontext::handle_sql_condition(THD *thd,
   /* Reset error state. */
   thd->clear_error();
   thd->reset_killed();      // Some errors set thd->killed, (e.g. "bad data").
+
+  if (handler_entry->get_handler()->type == sp_handler::EXIT)
+  {
+    pop_cursors(thd, m_ccount - handler_cursor_count);
+    const sp_pcontext *block= handler_entry->m_ctx->parent_context();
+    while (m_handlers.back()->hpush->m_ctx->parent_context() != block)
+    {
+      m_handlers.pop();
+      DBUG_ASSERT(m_handlers.elements());
+    }
+    DBUG_ASSERT(m_handler_call_stack.elements() >= handler_frame_count);
+    while (m_handler_call_stack.elements() > handler_frame_count)
+      m_handler_call_stack.pop();
+  }
 
   /* Add a frame to handler-call-stack. */
   Sql_condition_info *cond_info=
@@ -672,9 +692,7 @@ int sp_rcontext::set_variable(THD *thd, uint idx, Item **value)
   DBUG_ENTER("sp_rcontext::set_variable");
   DBUG_ASSERT(value);
 
-  auto handler= get_variable(idx)->type_handler()->to_composite();
-  DBUG_RETURN(thd->sp_eval_expr(m_var_table->field[idx], value) ||
-              (handler && handler->finalize_for_set(get_variable(idx))));
+  DBUG_RETURN(thd->sp_eval_expr(m_var_table->field[idx], value));
 }
 
 
@@ -730,29 +748,11 @@ int sp_rcontext::set_variable_composite_by_name(THD *thd, uint var_idx,
   DBUG_ASSERT(get_variable(var_idx)->type() == Item::FIELD_ITEM);
   DBUG_ASSERT(get_variable(var_idx)->cmp_type() == ROW_RESULT);
 
-  DBUG_RETURN(set_variable_composite_by_name(thd, get_variable(var_idx),
-                                             name, value));
-}
-
-
-int sp_rcontext::set_variable_composite_by_name(THD *thd, Item_field *composite,
-                                                const LEX_CSTRING &name,
-                                                Item **value)
-{
-  DBUG_ENTER("sp_rcontext::set_variable_composite_by_name");
-
+  auto composite= get_variable(var_idx);
   auto handler= composite->type_handler()->to_composite();
   DBUG_ASSERT(handler);
 
-  auto elem= handler->get_or_create_item(thd, composite, name);
-  if (!elem)
-    DBUG_RETURN(1);
-
-  elem= handler->prepare_for_set(elem);
-  DBUG_ASSERT(elem);
-
-  DBUG_RETURN(thd->sp_eval_expr(elem->field, value) ||
-              handler->finalize_for_set(elem));
+  DBUG_RETURN(handler->set_item(thd, composite, name, value));
 }
 
 
@@ -772,15 +772,8 @@ sp_rcontext::set_variable_composite_field_by_key(THD *thd,
   auto handler= composite->type_handler()->to_composite();
   DBUG_ASSERT(handler);
 
-  auto elem= handler->get_item(thd, composite, elem_name);
-  if (!elem)
-    DBUG_RETURN(1);
-
-  elem= handler->prepare_for_set(elem);
-  DBUG_ASSERT(elem);
-
-  DBUG_RETURN(set_variable_composite_by_name(thd, elem, field_name, value) ||
-              handler->finalize_for_set(elem));
+  DBUG_RETURN(handler->set_item_field(thd, composite, elem_name, field_name,
+                                      value));
 }
 
 

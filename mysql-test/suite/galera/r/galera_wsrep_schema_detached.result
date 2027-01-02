@@ -1,7 +1,6 @@
 connection node_2;
 connection node_1;
-connection node_1;
-connection node_2;
+# Correct Galera library found
 connection node_1;
 call mtr.add_suppression("WSREP: async IST sender failed to serve");
 call mtr.add_suppression("WSREP: Failed to establish connection: Connection refused");
@@ -68,3 +67,5 @@ EXPECT_1
 SELECT COUNT(*) AS EXPECT_2 FROM mysql.wsrep_cluster_members;
 EXPECT_2
 2
+disconnect node_2;
+disconnect node_1;

@@ -41,6 +41,7 @@ INSERT INTO t1 VALUES (3, 12);
 --source include/save_master_gtid.inc
 --source include/show_binary_logs.inc
 --echo *** Contents of master-bin.index (including directory path):
+--replace_regex |[\\]|/|
 --cat_file $master_datadir/master-bin.index
 SELECT * FROM t1 ORDER BY a;
 

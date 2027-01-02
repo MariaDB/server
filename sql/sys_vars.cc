@@ -1250,8 +1250,9 @@ static bool event_scheduler_update(sys_var *self, THD *thd, enum_var_type type)
 
 static Sys_var_enum Sys_event_scheduler(
        "event_scheduler", "Enable the event scheduler. Possible values are "
-       "ON, OFF, and DISABLED (keep the event scheduler completely "
-       "deactivated, it cannot be activated run-time)",
+       "ON, OFF, DISABLED (keep the event scheduler completely "
+       "deactivated, it cannot be activated run-time), and ORIGINAL "
+       "(reset to the value the server was started with)",
        GLOBAL_VAR(Events::opt_event_scheduler), CMD_LINE(OPT_ARG),
        event_scheduler_names, DEFAULT(Events::EVENTS_OFF),
        NO_MUTEX_GUARD, NOT_IN_BINLOG,
@@ -1810,9 +1811,10 @@ static Sys_var_mybool Sys_lower_case_file_system(
 
 static Sys_var_uint Sys_lower_case_table_names(
        "lower_case_table_names",
-       "If set to 1 table names are stored in lowercase on disk and table "
-       "names will be case-insensitive.  Should be set to 2 if you are using "
-       "a case insensitive file system",
+       "How table and database names are stored and compared. If set to 0, "
+       "names are stored as given and compared case-sensitively. If set to 1, "
+       "names are stored in lowercase and compared case-insensitively. If set "
+       "to 2, names are stored as given and compared in lowercase",
        READ_ONLY GLOBAL_VAR(lower_case_table_names),
        CMD_LINE(OPT_ARG, OPT_LOWER_CASE_TABLE_NAMES),
        VALID_RANGE(0, 2),
@@ -2663,12 +2665,34 @@ static Sys_var_bit Sys_skip_parallel_replication(
        SESSION_ONLY(option_bits), NO_CMD_LINE, OPTION_RPL_SKIP_PARALLEL,
        DEFAULT(FALSE));
 
+static bool check_binlog_alter_two_phase(sys_var *self, THD *thd,
+                                         set_var *var)
+{
+#ifdef WITH_WSREP
+  /*
+    Galera replicates ALTER TABLE as one TOI write set with one GTID, so it
+    can not log START ALTER and COMMIT ALTER (MDEV-42891). The global value
+    is the default for new sessions, which use the global wsrep_on. A
+    session with wsrep_on=OFF is not replicated and can set its own value.
+  */
+  if (var->value && var->save_result.ulonglong_value &&
+      (var->type == OPT_GLOBAL ? WSREP_ON : WSREP(thd)))
+  {
+    my_message(ER_WRONG_ARGUMENTS, "binlog_alter_two_phase=ON can't be set "
+               "if wsrep_on=ON", MYF(0));
+    return true;
+  }
+#endif /* WITH_WSREP */
+  return false;
+}
+
 static Sys_var_mybool Sys_binlog_alter_two_phase(
        "binlog_alter_two_phase",
        "When set, split ALTER at binary logging into 2 statements: "
        "START ALTER and COMMIT/ROLLBACK ALTER",
        SESSION_VAR(binlog_alter_two_phase), CMD_LINE(OPT_ARG),
-       DEFAULT(FALSE));
+       DEFAULT(FALSE), NO_MUTEX_GUARD, NOT_IN_BINLOG,
+       ON_CHECK(check_binlog_alter_two_phase));
 
 static bool
 check_gtid_ignore_duplicates(sys_var *self, THD *thd, set_var *var)
@@ -4221,6 +4245,7 @@ static Sys_var_set Sys_old_behavior(
 */
 static const char *new_mode_all_names[]=
 {
+  "REORDER_EXPENSIVE_CONDS",
   "FIX_DISK_TMPTABLE_COSTS",        // Default from here, See NEW_MODE_MAX
   "FIX_INDEX_STATS_FOR_ALL_NULLS",
   "FIX_INDEX_LOOKUP_COST",
@@ -4231,11 +4256,11 @@ static const char *new_mode_all_names[]=
 
 static int new_mode_hidden_names[] =
 {
-  0,  // FIX_DISK_TMPTABLE_COSTS
-  1,  // FIX_INDEX_STATS_FOR_ALL_NULLS
-  2,  // FIX_INDEX_LOOKUP_COST
-  3,  // TEST_WARNING1
-  4,  // TEST_WARNING2
+  1,  // FIX_DISK_TMPTABLE_COSTS
+  2,  // FIX_INDEX_STATS_FOR_ALL_NULLS
+  3,  // FIX_INDEX_LOOKUP_COST
+  4,  // TEST_WARNING1
+  5,  // TEST_WARNING2
   -1
 };
 
@@ -6688,6 +6713,7 @@ static const char *wsrep_mode_names[]=
   "DISALLOW_LOCAL_GTID",
   "BF_ABORT_MARIABACKUP",
   "APPLIER_SKIP_FK_CHECKS_IN_IST",
+  "STRICT_DML_PRIVILEGES",
   NullS
 };
 static Sys_var_set Sys_wsrep_mode(

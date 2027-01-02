@@ -31,7 +31,16 @@ call mtr.add_suppression("Host '192.0.2.22[234]' is not allowed to connect to th
 # var/log/mysql_client_test.trace
 
 --write_line "$MYSQL_CLIENT_TEST" $MYSQLTEST_VARDIR/log/mysql_client_test.out.log
+--disable_abort_on_error
 --exec $MYSQL_CLIENT_TEST --getopt-ll-test=25600M >> $MYSQLTEST_VARDIR/log/mysql_client_test.out.log 2>&1
+--enable_abort_on_error
+if ($sys_errno)
+{
+  --let $client_test_rc= $sys_errno
+  # Make the output visible in the test failure report
+  --cat_file $MYSQLTEST_VARDIR/log/mysql_client_test.out.log
+  --die mysql_client_test failed with exit code $client_test_rc
+}
 
 # MDEV-40967: test_proxy_header_host_denied() must have caused this to be
 # logged (log_warnings defaults to 2).

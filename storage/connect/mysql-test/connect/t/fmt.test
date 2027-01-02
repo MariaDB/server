@@ -83,3 +83,96 @@ DROP TABLE t1;
 #
 --remove_file $MYSQLD_DATADIR/test/funny.txt
 --remove_file $MYSQLD_DATADIR/test/funny2.txt
+
+--copy_file $MTR_SUITE_DIR/std_data/funny.txt $MYSQLD_DATADIR/test/funny.txt
+
+--echo #
+--echo # MDEV-43350 CONNECT: server crashes reading an FMT table with an unexpected FIELD_FORMAT
+--echo #
+let $fmt= engine=connect table_type=fmt file_name='funny.txt';
+--echo # one %n
+eval create table t1 (a char(60) not null field_format='  %s%n') $fmt;
+--error ER_GET_ERRMSG
+select * from t1;
+drop table t1;
+eval create table t1 (a char(60) not null field_format='%n%s%s') $fmt;
+--error ER_GET_ERRMSG
+select * from t1;
+drop table t1;
+--echo # too many %n
+eval create table t1 (a char(60) not null field_format='%n%s%n%n%n%n%n%n') $fmt;
+--error ER_GET_ERRMSG
+select * from t1;
+drop table t1;
+--echo # %n after a conversion that ends with %
+eval create table t1 (a char(60) not null field_format='%n%s%n%*%%n%*%%n') $fmt;
+--error ER_GET_ERRMSG
+select * from t1;
+drop table t1;
+eval create table t1 (a char(60) not null field_format='%n%s%n%5%%n%5%%n') $fmt;
+--error ER_GET_ERRMSG
+select * from t1;
+drop table t1;
+--echo # %n with a length modifier
+eval create table t1 (a char(60) not null field_format='%n%lln%s%n') $fmt;
+--error ER_GET_ERRMSG
+select * from t1;
+drop table t1;
+--echo # numbered argument
+eval create table t1 (a char(60) not null field_format='%n%3\$s%n') $fmt;
+--error ER_GET_ERRMSG
+select * from t1;
+drop table t1;
+--echo # %m is not the last
+eval create table t1 (a char(60) not null field_format='%n%s%m,') $fmt;
+--error ER_GET_ERRMSG
+select * from t1;
+drop table t1;
+--echo # incomplete conversions
+eval create table t1 (a char(60) not null field_format='%n%d%n%[^,') $fmt;
+--error ER_GET_ERRMSG
+select * from t1;
+drop table t1;
+eval create table t1 (a char(60) not null field_format='%n%d%n %') $fmt;
+--error ER_GET_ERRMSG
+select * from t1;
+drop table t1;
+--echo # correct formats
+eval create table t1 (a char(60) not null field_format='%n%*d%n,%s') $fmt;
+select * from t1;
+drop table t1;
+eval create table t1 (
+  id int not null field_format=' %n%5ld%n %*[,]',
+  name char(16) not null field_format=" '%n%20[^]']%n' , ",
+  depno int not null field_format='#%n%d%n',
+  salary double(12,2) not null field_format=' ; %n%lf%n'
+) $fmt;
+select * from t1;
+drop table t1;
+--remove_file $MYSQLD_DATADIR/test/funny.txt
+--echo # literal % and an optional last field
+--write_file $MYSQLD_DATADIR/test/t1.txt
+5%n,foo
+6%n,
+EOF
+create table t1 (
+  a int not null field_format='%n%d%n%%n',
+  b char(10) not null field_format=',%n%[]of]%m'
+) engine=connect table_type=fmt file_name='t1.txt';
+select * from t1;
+drop table t1;
+--remove_file $MYSQLD_DATADIR/test/t1.txt
+--echo # many conversions in a field, % in a set
+--write_file $MYSQLD_DATADIR/test/t1.txt
+15K a*b%
+7M c%
+EOF
+create table t1 (
+  size char(10) not null field_format='%n%u%[KMG]%n ',
+  name char(10) not null field_format='%n%[^%]%n%%'
+) engine=connect table_type=fmt file_name='t1.txt';
+select * from t1;
+drop table t1;
+--remove_file $MYSQLD_DATADIR/test/t1.txt
+
+--echo # End of 10.11 tests

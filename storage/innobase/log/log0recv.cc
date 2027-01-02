@@ -1,7 +1,7 @@
 /*****************************************************************************
 
 Copyright (c) 1997, 2017, Oracle and/or its affiliates. All Rights Reserved.
-Copyright (c) 2013, 2023, MariaDB Corporation.
+Copyright (c) 2013, 2027, MariaDB plc.
 
 This program is free software; you can redistribute it and/or modify it under
 the terms of the GNU General Public License as published by the Free Software
@@ -28,6 +28,7 @@ Created 9/20/1997 Heikki Tuuri
 
 #include <cstdlib>
 #include <map>
+#include <unordered_set>
 #include <string>
 #include <my_service_manager.h>
 
@@ -627,7 +628,6 @@ struct file_name_t {
 	std::string	name;
 	/** Tablespace object (NULL if not valid or not found) */
 	fil_space_t*	space = nullptr;
-
 	/** Tablespace status. */
 	enum fil_status {
 		/** Normal tablespace */
@@ -639,7 +639,7 @@ struct file_name_t {
 	};
 
 	/** Status of the tablespace */
-	fil_status	status;
+	fil_status	status = NORMAL;
 
 	/** Log sequence number of a FILE_CREATE record, or 0 */
 	lsn_t		create_lsn = 0;
@@ -659,8 +659,7 @@ struct file_name_t {
 	uint32_t	flags = initial_flags;
 
 	/** Constructor */
-	file_name_t(std::string name_, bool deleted)
-		: name(std::move(name_)), status(deleted ? DELETED: NORMAL) {}
+	file_name_t(std::string name_) : name(std::move(name_)) {}
 
   /** Add the freed pages */
   void add_freed_page(uint32_t page_no) { freed_ranges.add_value(page_no); }
@@ -682,6 +681,20 @@ typedef std::map<
 
 static recv_spaces_t	recv_spaces;
 
+/** Order file_name_t objects by name */
+struct file_name_less
+{
+  bool operator()(const file_name_t *a, const file_name_t *b) const noexcept
+  { return a->name < b->name; }
+};
+
+/** The recv_spaces entries of the files that FILE_DELETE records
+refer to, and that the server was killed before deleting.
+A FILE_CREATE or FILE_RENAME with the same file name removes
+the entry. The file_name_t::name of an entry must not be modified
+while the entry is in this set. */
+static std::set<const file_name_t*, file_name_less> orphan_files;
+
 /** A parsed FILE_RENAME record */
 struct recv_rename
 {
@@ -691,6 +704,9 @@ struct recv_rename
   std::string from;
   /** the file name after the rename */
   std::string to;
+  /** the only file of the tablespace, whose name is the file name
+  that the tablespace uses now; nullptr if the tablespace was not found. */
+  fil_node_t *node;
 };
 
 /** The parsed FILE_RENAME records, in the order in which they
@@ -1210,6 +1226,90 @@ ATTRIBUTE_COLD static void fil_delete_apply(uint32_t id, const char *name)
   }
 }
 
+/** Check if the file of a deleted tablespace was left behind
+by a server that was killed after FILE_DELETE had been made durable.
+This must be called while recovery is active, because only then
+can an unflushed first page of a file be recognized as FIL_LOAD_DEFER.
+@param fname     FILE_DELETE name
+@param id        tablespace identifier
+@param deferred  whether the first page of the tablespace was not valid
+                 when FILE_CREATE was parsed
+@return whether the file is to be deleted */
+static bool file_delete_leftover(const file_name_t &fname, uint32_t id,
+                                 bool deferred)
+{
+  if (srv_operation != SRV_OPERATION_NORMAL || srv_force_recovery ||
+      srv_read_only_mode)
+    return false;
+
+  fil_space_t *space;
+  switch (fil_ibd_load(id, fname.name.c_str(), space)) {
+  case FIL_LOAD_OK:
+    /* The first page carries the tablespace identifier. */
+    fil_space_free(id, false);
+    return true;
+  case FIL_LOAD_DEFER:
+    /* Only a FILE_CREATE record proves that the unwritten file was
+    created for this tablespace. */
+    return deferred;
+  default:
+    return false;
+  }
+}
+
+/** Process a FILE_DELETE record. FILE_DELETE records are rare,
+and we want FILE_MODIFY records to be processed as efficiently as possible.
+@param fname     FILE_DELETE name
+@param space_id  the tablespace ID
+@return the file name mapping */
+ATTRIBUTE_COLD ATTRIBUTE_NOINLINE
+static file_name_t &
+file_delete_process(file_name_t &fname, uint32_t space_id)
+{
+  fname.status= file_name_t::DELETED;
+  std::pair<recv_spaces_t::iterator,bool> p=
+    recv_spaces.emplace(space_id, fname);
+  ut_ad(p.first->first == space_id);
+
+  file_name_t &f= p.first->second;
+  ut_ad(!f.space || f.space->id == space_id);
+  if (!p.second)
+    /* This tablespace was previously encountered, possibly with a
+    different name.  Because orphan_files points to the recv_spaces
+    entry f, we must replace the FILE_DELETE name. */
+    f.name= fname.name;
+  auto d= deferred_spaces.find(space_id);
+  /* deferred_spaces must be a proper subset of recv_spaces. */
+  ut_ad(!d || !p.second);
+  if (d)
+    d->deleted= true;
+  if (p.second)
+    fil_delete_apply(space_id, fname.name.c_str());
+  else if (f.status != file_name_t::DELETED)
+  {
+    f.status= file_name_t::DELETED;
+    if (f.space)
+    {
+      fil_delete_apply(f.space);
+      f.space= nullptr;
+    }
+  }
+
+  ut_ad(!f.space);
+  f.create_lsn= 0;
+  if (file_delete_leftover(fname, space_id, d != nullptr))
+    orphan_files.emplace(&f);
+  return f;
+}
+
+/** Delete the orphan_files at the end of recv_sys_t::apply(true). */
+static void recv_delete_orphan_files() noexcept
+{
+  for (const file_name_t *f : orphan_files)
+    os_file_delete_if_exists(innodb_data_file_key, f->name.c_str(), nullptr);
+  orphan_files.clear();
+}
+
 /** Process a file name from a FILE_* record.
 @param[in]	name		file name
 @param[in]	len		length of the file name
@@ -1226,12 +1326,21 @@ fil_name_process(const char *name, ulint len, uint32_t space_id,
 	      || srv_operation == SRV_OPERATION_RESTORE
 	      || srv_operation == SRV_OPERATION_RESTORE_EXPORT);
 
-	/* We will also insert space=NULL into the map, so that
+	file_name_t fname{std::string{name, len}};
+	if (UNIV_LIKELY(ftype == FILE_MODIFY)) {
+	} else if (UNIV_UNLIKELY(ftype == FILE_DELETE)) {
+		return file_delete_process(fname, space_id);
+	} else {
+		/* A FILE_CREATE or FILE_RENAME may make the file name
+		of a FILE_DELETE belong to another tablespace. FILE_MODIFY
+		(also for the source of FILE_RENAME) cannot, because the
+		name must have been occupied by one of those records. */
+		orphan_files.erase(&fname);
+	}
+
+	/* We will also emplace fname.space=nullptr into the map, so that
 	further checks can ensure that a FILE_MODIFY record was
 	scanned before applying any page records for the space_id. */
-
-	const bool deleted{ftype == FILE_DELETE};
-	const file_name_t fname(std::string(name, len), deleted);
 	std::pair<recv_spaces_t::iterator,bool> p = recv_spaces.emplace(
 		space_id, fname);
 	ut_ad(p.first->first == space_id);
@@ -1244,25 +1353,8 @@ fil_name_process(const char *name, ulint len, uint32_t space_id,
 	may only be invoked for entries that exist in recv_spaces. */
 	ut_ad(!d || !p.second);
 
-	if (deleted) {
-		/* Got FILE_DELETE */
-		if (d) {
-			d->deleted = true;
-		}
-		if (p.second) {
-			fil_delete_apply(space_id, f.name.c_str());
-		} else if (f.status != file_name_t::DELETED) {
-			f.status = file_name_t::DELETED;
-			if (f.space != NULL) {
-				fil_delete_apply(f.space);
-				f.space = NULL;
-			}
-		}
-
-		ut_ad(f.space == NULL);
-		f.create_lsn = 0;
-	} else if (d || p.second /* the first FILE_MODIFY or FILE_RENAME */
-		   || f.name != fname.name) {
+	if (d || p.second /* the first FILE_MODIFY or FILE_RENAME */
+	    || f.name != fname.name) {
 		if (f.name.size() == 0) {
 			/* Augment the recv_spaces.emplace_hint() for the
 			FILE_MODIFY record that had been added by
@@ -1424,6 +1516,7 @@ void recv_sys_t::close()
   }
 
   recv_spaces.clear();
+  orphan_files.clear();
   renamed_spaces.clear();
   mlog_init.clear();
   close_files();
@@ -3338,7 +3431,8 @@ log_parse_file(const page_id_t id, bool if_exists,
                                   std::string{reinterpret_cast<const char*>(l),
                                               size_t(fnend - l)},
                                   std::string{reinterpret_cast<const char*>(fn2),
-                                              size_t(fn2end - fn2)}});
+                                              size_t(fn2end - fn2)},
+                                  nullptr});
     }
     else if ((b & 0xf0) == FILE_CREATE)
       fname.create_lsn= recv_sys.start_lsn;
@@ -3370,7 +3464,7 @@ log_page_modify(uint32_t space_id, uint32_t page_no) noexcept
     /* We have not seen all records between the checkpoint and
     FILE_CHECKPOINT. There should be a FILE_DELETE or FILE_MODIFY
     for this tablespace later, to be handled in fil_name_process(). */
-    recv_spaces.emplace_hint(i, space_id, file_name_t("", false));
+    recv_spaces.emplace_hint(i, space_id, file_name_t{""});
   else if (!srv_read_only_mode)
   {
     if (!srv_force_recovery)
@@ -4100,8 +4194,9 @@ static buf_block_t *recv_recover_page(buf_block_t *block, mtr_t &mtr,
 			start_lsn = 0;
 			continue;
 		case log_phys_t::APPLIED_YES:
-		case log_phys_t::APPLIED_CORRUPTED:
 			goto set_start_lsn;
+		case log_phys_t::APPLIED_CORRUPTED:
+			goto set_corrupted;
 		case log_phys_t::APPLIED_TO_FSP_HEADER:
 		case log_phys_t::APPLIED_TO_ENCRYPTION:
 			break;
@@ -4154,8 +4249,10 @@ static buf_block_t *recv_recover_page(buf_block_t *block, mtr_t &mtr,
 		}
 
 set_start_lsn:
-		if ((a == log_phys_t::APPLIED_CORRUPTED
-		     || recv_sys.is_corrupt_log()) && !srv_force_recovery) {
+		ut_ad(a != log_phys_t::APPLIED_CORRUPTED);
+
+		if (recv_sys.is_corrupt_log() && !srv_force_recovery) {
+set_corrupted:
 			mtr.discard_modifications();
 			mtr.commit();
 
@@ -4200,6 +4297,9 @@ set_start_lsn:
 	lsn values of page */
 
 	mtr.discard_modifications();
+	ut_d(const auto f=) block->page.fix();
+	ut_ad(f == buf_page_t::FREED + 1 || f == buf_page_t::UNFIXED + 1 ||
+	      f == buf_page_t::REINIT + 1);
 	mtr.commit();
 
 	return block;
@@ -4288,6 +4388,10 @@ bool recv_recover_page(fil_space_t* space, buf_page_t* bpage)
   }
 
   mysql_mutex_unlock(&recv_sys.mutex);
+  {
+    ut_d(const auto f=) bpage->fix();
+    ut_ad(f == buf_page_t::UNFIXED + 1 || f == buf_page_t::REINIT + 1);
+  }
   mtr.commit();
 func_exit:
   ut_ad(mtr.has_committed());
@@ -4325,8 +4429,15 @@ void IORequest::fake_read_complete(os_offset_t offset) const noexcept
                         mtr, recs, node->space, init_lsn))
   {
     ut_ad(bpage->oldest_modification() || bpage->is_freed());
+    ut_d(const auto f=) bpage->unfix();
+    ut_ad(f == buf_page_t::FREED ||
+          f == buf_page_t::UNFIXED || f == buf_page_t::REINIT);
     bpage->lock.x_unlock(true);
   }
+  else
+    /* The page was evicted. Prevent the completion of recovery,
+    so that a checkpoint will not discard the log. */
+    log_set_corrupt();
   recs.being_processed= -1;
   ut_ad(mtr.has_committed());
 
@@ -4598,12 +4709,18 @@ inline buf_block_t *recv_sys_t::recover_low(const map::iterator &p, mtr_t &mtr,
   ut_ad(mtr.has_committed());
 
   if (space)
-  {
     space->release();
-    if (block)
-      block->page.lock.x_unlock();
-  }
-  return block ? block : reinterpret_cast<buf_block_t*>(-1);
+
+  if (!block)
+    return reinterpret_cast<buf_block_t*>(-1);
+
+  ut_d(const auto f=) block->page.unfix();
+  ut_ad(f == buf_page_t::REINIT);
+
+  if (space)
+    block->page.lock.x_unlock();
+
+  return block;
 }
 
 /** Read a page or recover it based on redo log records.
@@ -4899,6 +5016,15 @@ void recv_sys_t::apply(bool last_batch)
 
   ut_d(after_apply= true);
   clear();
+
+  if (last_batch)
+  {
+#ifdef HAVE_PMEM
+    if (log_sys.is_mmap() && !log_sys.is_opened())
+      mprotect(log_sys.buf, len, PROT_READ | PROT_WRITE);
+#endif
+    recv_delete_orphan_files();
+  }
 }
 
 /** Find the end of the circular log when multi-batch recovery is needed. */
@@ -5499,17 +5625,14 @@ recv_init_crash_recovery_spaces(bool rescan, bool& missing_tablespace)
 
 /** Apply any FILE_RENAME records.
 
-The records are replayed in the order in which they were written,
-which is the order in which the server executed the renames.
-Each of those renames required its target file name to be
-unoccupied at the time, and therefore replaying them in the same
-order can never be blocked by an existing file.
-
-A record is applied only if the tablespace is currently using the
-file name that the record is renaming from. That skips the renames
-that had already been executed before the server was killed,
-and it prevents a record from renaming a file backwards
-after a later record has already moved it. */
+The server executed the renames sequentially, and each rename
+required its target file name to be unoccupied. Hence the file names
+in use after a crash are the state after some prefix of the records.
+We find the latest such prefix by comparing the file names with the
+tablespace names that the records produce, and replay the remaining
+records in log order. That can never be blocked by an existing file,
+and it never replays a rename that was already executed and
+then reverted */
 static dberr_t recv_rename_files()
 {
   mysql_mutex_assert_owner(&recv_sys.mutex);
@@ -5518,73 +5641,107 @@ static dberr_t recv_rename_files()
   dberr_t err= DB_SUCCESS;
 
   mysql_mutex_lock(&fil_system.mutex);
-  for (const recv_rename &r : renamed_spaces)
-  {
-    const uint32_t id= r.id;
-    fil_space_t *space= fil_space_get_by_id(id);
-    if (!space)
-      continue;
-    ut_ad(UT_LIST_GET_LEN(space->chain) == 1);
-    char *old= space->chain.start->name;
-    if (r.from == old)
-    {
-      bool exists;
-      os_file_type_t ftype;
-      const char *new_name= r.to.c_str();
-      const fil_space_t *other= nullptr;
-      if (!space->chain.start->is_open() && space->chain.start->deferred &&
-          (other= fil_system.find(new_name)) &&
-          (other->chain.start->is_open() || !other->chain.start->deferred))
-        other= nullptr;
 
-      if (other)
-      {
-        /* Two tablespaces are associated with the same file name.
-        In normal crash recovery, at most one file rename or creation
-        would normally need to be replayed, so this could only arise
-        if the recovery of both files was deferred (no valid page 0
-        is contained in either file). But when recovering from a
-        backup that was taken with innodb_log_archive=ON, many more
-        FILE_RENAME records may need to be replayed, and the same
-        file name can be freed and reused by different tablespaces
-        more than once, so this situation can legitimately occur
-        even outside that deferred-recovery case. We shall not
-        rename the file, just rename the metadata. */
-        sql_print_information("InnoDB: Renaming tablespace metadata " UINT32PF
-                              " from '%s' to '%s' that is also associated"
-                              " with tablespace " UINT32PF,
-                              id, old, new_name, other->id);
-        space->chain.start->name= mem_strdup(new_name);
-        ut_free(old);
-      }
-      else if (!os_file_status(new_name, &exists, &ftype) || exists)
-      {
-        sql_print_error("InnoDB: Cannot replay rename of tablespace " UINT32PF
-                        " from '%s' to '%s'%s",
-                        id, old, new_name, exists ?
-                        " because the target file exists" : "");
-        err= DB_TABLESPACE_EXISTS;
-      }
-      else
-      {
-        mysql_mutex_unlock(&fil_system.mutex);
-        err= space->rename(new_name, false);
-        if (err != DB_SUCCESS)
-          sql_print_error("InnoDB: Cannot replay rename of tablespace "
-                          UINT32PF " to '%s': %s", id, new_name, ut_strerr(err));
-        mysql_mutex_lock(&fil_system.mutex);
-      }
+  /* The number of tablespaces whose file name differs from the name
+  that the records give it, starting from the state after
+  all records. */
+  size_t n_mismatch_spaces= 0;
+  std::unordered_set<uint32_t> spaces_counted;
+  for (auto r= renamed_spaces.rbegin(); r != renamed_spaces.rend(); ++r)
+    if (fil_space_t *space= fil_space_get_by_id(r->id))
+    {
+      ut_ad(UT_LIST_GET_LEN(space->chain) == 1);
+      r->node= space->chain.start;
+      if (spaces_counted.emplace(r->id).second)
+        n_mismatch_spaces+= r->to != r->node->name;
     }
 
-    if (err != DB_SUCCESS)
+  /* Undo the records from the end, until the state matches the file
+  system. start will be the number of records that were executed. */
+  size_t start= renamed_spaces.size();
+  for (; n_mismatch_spaces; start--)
+  {
+    if (!start)
     {
+      sql_print_error("InnoDB: The tablespace file names do not match"
+                      " any state of the logged FILE_RENAME records");
       recv_sys.set_corrupt_fs();
-      break;
+      mysql_mutex_unlock(&fil_system.mutex);
+      renamed_spaces.clear();
+      return DB_CORRUPTION;
+    }
+    const recv_rename &r= renamed_spaces[start - 1];
+    if (!r.node)
+      continue;
+    /* The later records of the tablespace have been undone, so its
+    name is r.to now, and r.from after this record has been undone. */
+    n_mismatch_spaces+= r.from != r.node->name;
+    n_mismatch_spaces-= r.to != r.node->name;
+  }
+
+  for (size_t i= start; i < renamed_spaces.size() && err == DB_SUCCESS; i++)
+  {
+    const recv_rename &r= renamed_spaces[i];
+    if (!r.node)
+      continue;
+    const uint32_t id= r.id;
+    fil_node_t *node= r.node;
+    fil_space_t *space= node->space;
+    char *old= node->name;
+    ut_ad(r.from == old);
+    bool exists;
+    os_file_type_t ftype;
+    const char *new_name= r.to.c_str();
+    const fil_space_t *other= nullptr;
+    if (!node->is_open() && node->deferred &&
+        (other= fil_system.find(new_name)) &&
+        (other->chain.start->is_open() || !other->chain.start->deferred))
+      other= nullptr;
+
+    if (other)
+    {
+      /* Two tablespaces are associated with the same file name.
+      In normal crash recovery, at most one file rename or creation
+      would normally need to be replayed, so this could only arise
+      if the recovery of both files was deferred (no valid page 0
+      is contained in either file). But when recovering from a
+      backup that was taken with innodb_log_archive=ON, many more
+      FILE_RENAME records may need to be replayed, and the same
+      file name can be freed and reused by different tablespaces
+      more than once, so this situation can legitimately occur
+      even outside that deferred-recovery case. We shall not
+      rename the file, just rename the metadata. */
+      sql_print_information("InnoDB: Renaming tablespace metadata " UINT32PF
+                            " from '%s' to '%s' that is also associated"
+                            " with tablespace " UINT32PF,
+                            id, old, new_name, other->id);
+      node->name= mem_strdup(new_name);
+      ut_free(old);
+    }
+    else if (!os_file_status(new_name, &exists, &ftype) || exists)
+    {
+      sql_print_error("InnoDB: Cannot replay rename of tablespace " UINT32PF
+                      " from '%s' to '%s'%s",
+                      id, old, new_name, exists ?
+                      " because the target file exists" : "");
+      err= DB_TABLESPACE_EXISTS;
+    }
+    else
+    {
+      mysql_mutex_unlock(&fil_system.mutex);
+      err= space->rename(new_name, false);
+      if (err != DB_SUCCESS)
+        sql_print_error("InnoDB: Cannot replay rename of tablespace "
+                        UINT32PF " to '%s': %s", id, new_name, ut_strerr(err));
+      mysql_mutex_lock(&fil_system.mutex);
     }
   }
 
   mysql_mutex_unlock(&fil_system.mutex);
   renamed_spaces.clear();
+
+  if (err != DB_SUCCESS)
+    recv_sys.set_corrupt_fs();
   return err;
 }
 
