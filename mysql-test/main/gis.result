@@ -5853,4 +5853,25 @@ SELECT ST_ASTEXT(g) FROM t1;
 ST_ASTEXT(g)
 MULTIPOINT(1 1,2 2)
 DROP TABLE t1;
+#
+# MDEV-45116 ST_IsSimple() returns 1 for a linestring that goes out and comes back over itself
+#
+SELECT ST_IsSimple(ST_GeomFromText('LINESTRING(0 0,0 2,0 0)')) AS a;
+a
+0
+SELECT ST_IsSimple(ST_GeomFromText('LINESTRING(0 0,0 2,0 1)')) AS b;
+b
+0
+SELECT ST_IsSimple(ST_GeomFromText('LINESTRING(0 0,2 0,0 0)')) AS flat;
+flat
+0
+SELECT ST_IsSimple(ST_GeomFromText('LINESTRING(0 0,2 0,2 2,0 0)')) AS triangle;
+triangle
+1
+SELECT ST_IsRing(ST_GeomFromText('LINESTRING(0 0,0 2,0 0)')) AS ring;
+ring
+0
+SELECT ST_IsSimple(ST_GeomFromText('LINESTRING(0 2,0 0,0 2)')) AS upside_down;
+upside_down
+0
 # End of 11.4 tests
