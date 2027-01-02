@@ -3721,6 +3721,14 @@ null_date:
 }
 
 
+bool Item_func_timestamp_diff::eq(const Item *item,
+                                  const Eq_config &config) const
+{
+  return Item_func::eq(item, config) &&
+         int_type == static_cast<const Item_func_timestamp_diff *>(item)->int_type;
+}
+
+
 void Item_func_timestamp_diff::print(String *str, enum_query_type query_type)
 {
   str->append(func_name_cstring());

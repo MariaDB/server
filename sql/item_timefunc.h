@@ -1697,6 +1697,7 @@ public:
     return name;
   }
   longlong val_int() override;
+  bool eq(const Item *item, const Eq_config &config) const override;
   bool fix_length_and_dec(THD *thd) override
   {
     decimals=0;
