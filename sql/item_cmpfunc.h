@@ -441,6 +441,7 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("<in_optimizer>") };
     return name;
   }
+  using Item::get_cache;
   Item_cache **get_cache() { return &cache; }
   Item *transform(THD *thd, Item_transformer transformer, uchar *arg) override;
   Item *expr_cache_insert_transformer(THD *thd, uchar *unused) override;

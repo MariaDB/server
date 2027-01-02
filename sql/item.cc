@@ -11138,6 +11138,75 @@ Item *Item_cache_decimal::convert_to_basic_const_item(THD *thd)
 } 
 
 
+Item_cache *Item_handled_func::Handler_temporal_string::
+  get_cache(THD *thd, const Item_handled_func *item) const
+{
+  return new (thd->mem_root) Item_cache_temporal_hybrid(thd, item);
+}
+
+
+Item_cache *Item_cache_temporal_hybrid::get_cache(THD *thd) const
+{
+  return new (thd->mem_root) Item_cache_temporal_hybrid(thd, this);
+}
+
+
+bool Item_cache_temporal_hybrid::cache_value()
+{
+  if (!example)
+  {
+    DBUG_ASSERT(value_cached == FALSE);
+    return FALSE;
+  }
+  value_cached= TRUE;
+  THD *thd= current_thd;
+  const bool err= thd->is_error();
+  bool rc= example->get_date_result(thd, &m_value,
+                                    Temporal_hybrid::Options(thd));
+  if (!err && thd->is_error())
+    value_cached= FALSE;
+  null_value_inside= null_value= rc || example->null_value;
+  return TRUE;
+}
+
+
+bool Item_cache_temporal_hybrid::get_date(THD *thd, MYSQL_TIME *ltime,
+                                          date_mode_t fuzzydate)
+{
+  if (!has_value())
+  {
+    bzero((char *) ltime, sizeof(*ltime));
+    return (null_value= true);
+  }
+  *ltime= m_value;
+  return false;
+}
+
+
+String *Item_cache_temporal_hybrid::val_str(String *to)
+{
+  if (!has_value())
+    return NULL;
+  if (!(collation.collation->state & MY_CS_NONASCII))
+  {
+    String *res= Temporal_hybrid(this).to_string(to, decimals);
+    if (res)
+      res->set_charset(collation.collation);
+    return res;
+  }
+  StringBuffer<MAX_DATE_STRING_REP_LENGTH> ascii_buf;
+  String *res= Temporal_hybrid(this).to_string(&ascii_buf, decimals);
+  if (!res)
+    return NULL;
+  uint errors;
+  if ((null_value= to->copy(res->ptr(), res->length(),
+                            &my_charset_latin1, collation.collation,
+                            &errors)))
+    return NULL;
+  return to;
+}
+
+
 bool Item_cache_str::cache_value()
 {
   if (!example)

@@ -1398,7 +1398,7 @@ public:
     // Non-field Items (e.g. hybrid functions) never have ENUM/SET types yet.
     DBUG_ASSERT(0);
   }
-  Item_cache* get_cache(THD *thd) const
+  virtual Item_cache* get_cache(THD *thd) const
   {
     return type_handler()->Item_get_cache(thd, this);
   }
@@ -8130,6 +8130,44 @@ public:
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_cache_str>(thd, this); }
+  Item *deep_copy(THD *thd) const override
+  { return shallow_copy_with_checks(thd); }
+};
+
+
+class Item_cache_temporal_hybrid: public Item_cache
+{
+  MYSQL_TIME m_value;
+public:
+  Item_cache_temporal_hybrid(THD *thd, const Item *item)
+   :Item_cache(thd, item->type_handler())
+  {
+    collation.set(const_cast<DTCollation&>(item->collation));
+    bzero(&m_value, sizeof(m_value));
+  }
+  Item_cache *get_cache(THD *thd) const override;
+  bool cache_value() override;
+  bool get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t fuzzydate) override;
+  double val_real() override
+  {
+    return has_value() ? Temporal_hybrid(this).to_double() : 0.0;
+  }
+  longlong val_int() override
+  {
+    return has_value() ? Temporal_hybrid(this).to_longlong() : 0;
+  }
+  my_decimal *val_decimal(my_decimal *to) override
+  {
+    return has_value() ? Temporal_hybrid(this).to_decimal(to) : NULL;
+  }
+  String *val_str_ascii(String *to) override
+  {
+    return has_value() ? Temporal_hybrid(this).to_string(to, decimals) : NULL;
+  }
+  String *val_str(String *to) override;
+protected:
+  Item *shallow_copy(THD *thd) const override
+  { return get_item_copy<Item_cache_temporal_hybrid>(thd, this); }
   Item *deep_copy(THD *thd) const override
   { return shallow_copy_with_checks(thd); }
 };
