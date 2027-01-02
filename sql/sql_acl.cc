@@ -5089,7 +5089,7 @@ end:
     {
       if (old_row_exists)
       {
-        role->initial_role_access= role->access= rights;
+        role->initial_role_access= rights;
         if (cleanup_tables)
         {
           /*
@@ -6004,6 +6004,8 @@ static int replace_column_table(GRANT_TABLE *g_t,
       {
         grant_column->rights= privileges;	// Update hash
         grant_column->init_rights= privileges;
+        if (!privileges)
+          my_hash_delete(&g_t->hash_columns, (uchar*) grant_column);
       }
     }
     else					// new grant
@@ -6015,11 +6017,21 @@ static int replace_column_table(GRANT_TABLE *g_t,
 	result= -1;				/* purecov: inspected */
 	goto end;				/* purecov: inspected */
       }
-      grant_column= new GRANT_COLUMN(column->column,privileges);
-      if (my_hash_insert(&g_t->hash_columns,(uchar*) grant_column))
+      grant_column= column_hash_search(g_t, column->column.ptr(),
+                                       column->column.length());
+      if (grant_column)
       {
-        result= -1;
-        goto end;
+        grant_column->rights|= privileges;
+        grant_column->init_rights= privileges;
+      }
+      else
+      {
+        grant_column= new GRANT_COLUMN(column->column,privileges);
+        if (my_hash_insert(&g_t->hash_columns,(uchar*) grant_column))
+        {
+          result= -1;
+          goto end;
+        }
       }
     }
   }
@@ -12087,7 +12099,8 @@ bool mysql_revoke_all(THD *thd,  List <LEX_USER> &list)
         host= safe_str(acl_db->host.hostname);
 
 	if (!strcmp(lex_user->user.str, user) &&
-            !strcmp(lex_user->host.str, host))
+            !strcmp(lex_user->host.str, host) &&
+            acl_db->initial_access)
 	{
       /* TODO(cvicentiu) refactor replace_db_table to use
          Db_table instead of TABLE directly. */
@@ -12120,7 +12133,8 @@ bool mysql_revoke_all(THD *thd,  List <LEX_USER> &list)
         host= safe_str(grant_table->host.hostname);
 
         if (!strcmp(lex_user->user.str,user) &&
-            !strcmp(lex_user->host.str, host))
+            !strcmp(lex_user->host.str, host) &&
+            (grant_table->init_privs || grant_table->init_cols))
 	{
 	    List<LEX_COLUMN> columns;
             /* TODO(cvicentiu) refactor replace_db_table to use
