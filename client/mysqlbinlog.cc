@@ -45,6 +45,7 @@
 #include <atomic>
 #include "handler_binlog_reader.h"
 #include "mysqlbinlog-engine.h"
+#include "scope.h"
 #include "log_event.h"
 #include "compat56.h"
 #include "sql_common.h"
@@ -3940,45 +3941,26 @@ end:
 static Exit_status dump_local_log_entries(PRINT_EVENT_INFO *print_event_info,
                                           const char* logname)
 {
-  File fd = -1;
+  File fd;
   IO_CACHE cache,*file= &cache;
   uchar tmp_buff[BIN_LOG_HEADER_SIZE];
   Exit_status retval= OK_CONTINUE;
+  const bool from_stdin= !logname || !strcmp(logname, "-");
+  /*
+    True if the input has to be read from its beginning, without seeking:
+    stdin, a named pipe (FIFO), a pipe made by shell process substitution
+    (/dev/fd/N) or a character device such as a terminal.
+  */
+  bool stream_read= from_stdin;
 
-  if (logname && strcmp(logname, "-") != 0)
+  if (from_stdin)
   {
-    /* read from normal file */
-    if ((fd = my_open(logname, O_RDONLY | O_BINARY, MYF(MY_WME))) < 0)
-      return ERROR_STOP;
-    if (init_io_cache(file, fd, 0, READ_CACHE, start_position_mot, 0,
-		      MYF(MY_WME | MY_NABP)))
-    {
-      my_close(fd, MYF(MY_WME));
-      return ERROR_STOP;
-    }
-    retval= check_header(file, print_event_info, logname);
-    if (retval != OK_CONTINUE)
-    {
-      if (retval == OK_EOF)
-      {
-        /*
-          Empty InnoDB-implemented binlog file. Just skip it (but still
-          continue with any following files user specified).
-        */
-        retval= OK_CONTINUE;
-      }
-      goto end;
-    }
-  }
-  else
-  {
-    /* read from stdin */
     /*
       Windows opens stdin in text mode by default. Certain characters
       such as CTRL-Z are interpreted as events and the read() method
       will stop. CTRL-Z is the EOF marker in Windows. to get past this
       you have to open stdin in binary mode. Setmode() is used to set
-      stdin in binary mode. Errors on setting this mode result in 
+      stdin in binary mode. Errors on setting this mode result in
       halting the function and printing an error message to stderr.
     */
 #if defined (_WIN32)
@@ -3987,33 +3969,49 @@ static Exit_status dump_local_log_entries(PRINT_EVENT_INFO *print_event_info,
       error("Could not set binary mode on stdin.");
       return ERROR_STOP;
     }
-#endif 
-    if (init_io_cache(file, my_fileno(stdin), 0, READ_CACHE, (my_off_t) 0,
-		      0, MYF(MY_WME | MY_NABP | MY_DONT_CHECK_FILESIZE)))
-    {
-      error("Failed to init IO cache.");
+#endif
+    fd= my_fileno(stdin);
+  }
+  else
+  {
+    if ((fd= my_open(logname, O_RDONLY | O_BINARY, MYF(MY_WME))) < 0)
       return ERROR_STOP;
-    }
-    retval= check_header(file, print_event_info, logname);
-    if (retval != OK_CONTINUE)
+    stream_read= my_tell(fd, MYF(0)) == MY_FILEPOS_ERROR;
+  }
+  /* Close the file on return, but never stdin: it was not opened here */
+  auto close_file= make_scope_exit([fd]() { my_close(fd, MYF(MY_WME)); },
+                                   !from_stdin);
+
+  if (init_io_cache(file, fd, 0, READ_CACHE,
+                    stream_read ? 0 : start_position_mot, 0,
+                    MYF(MY_WME | MY_NABP |
+                        (stream_read ? MY_DONT_CHECK_FILESIZE : 0))))
+  {
+    error("Failed to init IO cache.");
+    return ERROR_STOP;
+  }
+  SCOPE_EXIT([file]() { end_io_cache(file); });
+
+  retval= check_header(file, print_event_info, logname);
+  /*
+    OK_EOF is an empty InnoDB-implemented binlog file. Just skip it (but still
+    continue with any following files user specified).
+  */
+  if (retval != OK_CONTINUE)
+    return retval == OK_EOF ? OK_CONTINUE : retval;
+
+  if (stream_read)
+  {
+    /* skip 'start_position' characters from the stream */
+    uchar buff[IO_SIZE];
+    my_off_t length,tmp;
+    for (length= start_position_mot ; length > 0 ; length-=tmp)
     {
-      if (retval == OK_EOF)
-        retval= OK_CONTINUE;
-      goto end;
-    }
-    if (start_position)
-    {
-      /* skip 'start_position' characters from stdin */
-      uchar buff[IO_SIZE];
-      my_off_t length,tmp;
-      for (length= start_position_mot ; length > 0 ; length-=tmp)
+      tmp= MY_MIN(length,sizeof(buff));
+      if (my_b_read(file, buff, (uint) tmp))
       {
-	tmp= MY_MIN(length,sizeof(buff));
-	if (my_b_read(file, buff, (uint) tmp))
-        {
-          error("Failed reading from file.");
-          goto err;
-        }
+        error("Failed reading from file.");
+        return ERROR_STOP;
       }
     }
   }
@@ -4021,18 +4019,24 @@ static Exit_status dump_local_log_entries(PRINT_EVENT_INFO *print_event_info,
   if (!glob_description_event || !glob_description_event->is_valid())
   {
     error("Invalid Format_description log event; could be out of memory.");
-    goto err;
+    return ERROR_STOP;
   }
 
   if (!start_position && my_b_read(file, tmp_buff, BIN_LOG_HEADER_SIZE))
   {
     error("Failed reading from file.");
-    goto err;
+    return ERROR_STOP;
   }
   if (binlog_format == INNODB_BINLOG_FORMAT)
   {
+    /* The reader opens the file by name again and needs to seek in it */
+    if (stream_read && !from_stdin)
+    {
+      error("InnoDB binlog file cannot be dumped from a pipe");
+      return ERROR_STOP;
+    }
     if (open_engine_binlog(engine_binlog_reader, start_position, logname))
-      goto err;
+      return ERROR_STOP;
     /* Initialize the GTID state tracker used to generate GTID_LIST_EVENT while
      converting the engine binlog to legacy binlog */
     if (opt_convert_engine_binlog)
@@ -4046,7 +4050,7 @@ static Exit_status dump_local_log_entries(PRINT_EVENT_INFO *print_event_info,
       {
         error("Failed to read initial GTID state from the header of the "
               "innodb binlog file");
-        goto err;
+        return ERROR_STOP;
       }
     }
   }
@@ -4108,11 +4112,11 @@ static Exit_status dump_local_log_entries(PRINT_EVENT_INFO *print_event_info,
         error("Could not read entry at offset %s: "
               "Error in log format or read error.",
               llstr(old_off,llbuff));
-        goto err;
+        return ERROR_STOP;
       }
       // else read_error == 0 means EOF, that's OK, we break in this case
 
-      goto end;
+      return retval;
     }
 
     /*
@@ -4128,32 +4132,15 @@ static Exit_status dump_local_log_entries(PRINT_EVENT_INFO *print_event_info,
     if (opt_convert_engine_binlog)
     {
       if ((retval= write_event_to_legacy_binlog(ev)) != OK_CONTINUE)
-        goto end;
+        return retval;
     }
     else
     {
       if ((retval= process_event(print_event_info, ev, old_off, logname)) !=
           OK_CONTINUE)
-        goto end;
+        return retval;
     }
   }
-
-  /* NOTREACHED */
-
-err:
-  retval= ERROR_STOP;
-
-end:
-  if (fd >= 0)
-    my_close(fd, MYF(MY_WME));
-  /*
-    Since the end_io_cache() writes to the
-    file errors may happen.
-   */
-  if (end_io_cache(file))
-    retval= ERROR_STOP;
-
-  return retval;
 }
 
 

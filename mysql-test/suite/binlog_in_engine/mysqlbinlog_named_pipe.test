@@ -1,0 +1,22 @@
+#
+# MDEV-42440 mariadb-binlog aborts on assertion seek_offset == 0 in
+# init_io_cache_ext when the input is a named pipe
+#
+--source include/not_windows.inc
+--source include/have_binlog_format_row.inc
+--source include/have_innodb_binlog.inc
+
+--let $datadir= `SELECT @@datadir`
+--let $pipe= $MYSQLTEST_VARDIR/tmp/engine_binlog_pipe
+
+--source include/reset_master.inc
+FLUSH BINARY LOGS;
+--let $binlog_name= binlog-000002.ibb
+--let $binlog_size= 262144
+--source include/wait_for_engine_binlog.inc
+
+--echo # An InnoDB binlog file cannot be read from a pipe
+--exec mkfifo $pipe
+--error 1
+--exec cat $datadir/binlog-000000.ibb > $pipe & $MYSQL_BINLOG --short-form $pipe 2>&1 > /dev/null
+--remove_file $pipe

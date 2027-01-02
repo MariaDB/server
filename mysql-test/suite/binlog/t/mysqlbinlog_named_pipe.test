@@ -1,0 +1,41 @@
+#
+# MDEV-42440 mariadb-binlog aborts on assertion seek_offset == 0 in
+# init_io_cache_ext when the input is a named pipe
+#
+--source include/not_windows.inc
+--source include/have_log_bin.inc
+
+--let $datadir= `SELECT @@datadir`
+--let $pipe= $MYSQLTEST_VARDIR/tmp/binlog_pipe
+--let $from_file= $MYSQLTEST_VARDIR/tmp/from_file.sql
+--let $from_pipe= $MYSQLTEST_VARDIR/tmp/from_pipe.sql
+
+RESET MASTER;
+CREATE TABLE t1 (a INT, b LONGTEXT);
+INSERT INTO t1 VALUES (1, 'one');
+--let $pos= query_get_value(SHOW MASTER STATUS, Position, 1)
+--echo # Make the log larger than the read buffer
+INSERT INTO t1 VALUES (2, REPEAT('x', 300000));
+INSERT INTO t1 VALUES (3, 'three');
+FLUSH BINARY LOGS;
+
+--exec mkfifo $pipe
+
+--echo # The whole log
+--exec $MYSQL_BINLOG $datadir/master-bin.000001 > $from_file
+--exec cat $datadir/master-bin.000001 > $pipe & $MYSQL_BINLOG $pipe > $from_pipe
+--diff_files $from_file $from_pipe
+
+--echo # With --start-position
+--exec $MYSQL_BINLOG --start-position=$pos $datadir/master-bin.000001 > $from_file
+--exec cat $datadir/master-bin.000001 > $pipe & $MYSQL_BINLOG --start-position=$pos $pipe > $from_pipe
+--diff_files $from_file $from_pipe
+
+--echo # Not a binary log
+--error 1
+--exec echo "This is not a binary log" > $pipe & $MYSQL_BINLOG $pipe 2>&1 > $from_pipe
+
+--remove_file $pipe
+--remove_file $from_file
+--remove_file $from_pipe
+DROP TABLE t1;

@@ -1,0 +1,12 @@
+RESET MASTER;
+CREATE TABLE t1 (a INT, b LONGTEXT);
+INSERT INTO t1 VALUES (1, 'one');
+# Make the log larger than the read buffer
+INSERT INTO t1 VALUES (2, REPEAT('x', 300000));
+INSERT INTO t1 VALUES (3, 'three');
+FLUSH BINARY LOGS;
+# The whole log
+# With --start-position
+# Not a binary log
+ERROR: File is not a binary log file.
+DROP TABLE t1;
