@@ -1,0 +1,17 @@
+!include ../../galera/galera_2nodes_as_slave.cnf
+
+[mysqld.1]
+wsrep_gtid_mode=1
+wsrep_gtid_domain_id=1
+
+[mysqld.2]
+wsrep_gtid_mode=1
+wsrep_gtid_domain_id=1
+
+[mysqld.4]
+wsrep-on=OFF
+server-id=4
+
+[ENV]
+NODE_MYPORT_4= @mysqld.4.port
+NODE_MYSOCK_4= @mysqld.4.socket

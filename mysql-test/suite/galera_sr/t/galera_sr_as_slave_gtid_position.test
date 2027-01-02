@@ -1,0 +1,161 @@
+#
+# MDEV-44490 Galera - with streaming replication the nodes give a
+# transaction of an async master different GTIDs, and a slave that moves
+# to another node then applies it again
+#
+# Both cluster nodes have gtid_strict_mode and eight applier threads.
+# Node 1 is a slave of node 3, which is not a Galera node. Node 2 gets
+# two transactions of node 3, and applies the second one before the
+# first one. It commits them in the correct order. After a restart, the
+# slave position of node 2 must be the second transaction, and a slave
+# on node 2 must continue from there.
+#
+# The transactions do not use streaming replication. Galera applies
+# nothing in parallel with the last fragment of a streaming transaction,
+# so this order is not possible there. galera_sr_as_slave_gtid_appliers
+# and galera_sr_as_slave_gtid_restart test the restart with streaming
+# replication.
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_log_bin.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+
+--connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3
+
+--connection node_1
+--let $gtid_pos_engine = InnoDB
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+
+--connection node_2
+SELECT @@GLOBAL.gtid_strict_mode, @@GLOBAL.wsrep_slave_threads;
+
+--connection node_1
+--disable_query_log
+eval CHANGE MASTER TO
+  MASTER_HOST='127.0.0.1',
+  MASTER_USER='root',
+  MASTER_PORT=$NODE_MYPORT_3,
+  MASTER_SSL_VERIFY_SERVER_CERT=0,
+  MASTER_USE_GTID=slave_pos;
+--enable_query_log
+START SLAVE;
+
+--connection node_3
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+
+--connection node_2
+let $wait_condition =
+  SELECT COUNT(*) = 1 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name = 't1';
+--source include/wait_condition.inc
+
+--echo # Stop the first transaction on node 2 before it is applied
+--connection node_2
+SET SESSION wsrep_sync_wait = 0;
+SET GLOBAL debug_dbug = '+d,sync.wsrep_apply_cb';
+
+--connection node_3
+INSERT INTO t1 VALUES (1, 0), (2, 0), (3, 0);
+
+--connection node_2
+SET DEBUG_SYNC = 'now WAIT_FOR sync.wsrep_apply_cb_reached';
+SET GLOBAL debug_dbug = '';
+
+--echo # Apply the second transaction, it waits for the first one to commit
+--connection node_3
+INSERT INTO t1 VALUES (4, 0);
+--let $pos = `SELECT @@GLOBAL.gtid_binlog_pos`
+
+--connection node_2
+SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+--let $wait_condition = SELECT COUNT(*) = 1 FROM t1 WHERE a = 4
+--source include/wait_condition.inc
+SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+SELECT COUNT(*) FROM t1;
+
+--echo # Let the first transaction continue
+SET DEBUG_SYNC = 'now SIGNAL signal.wsrep_apply_cb';
+--let $wait_condition = SELECT COUNT(*) = 4 FROM t1
+--source include/wait_condition.inc
+SET DEBUG_SYNC = 'RESET';
+--let $check_table = t1
+--let $check_rows = 4
+--let $check_async_rows = 4
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+
+--echo # Restart node 2
+--source include/restart_mysqld.inc
+--source include/galera_wait_ready.inc
+--disable_query_log
+--eval SELECT @@GLOBAL.gtid_slave_pos = '$pos' AS position_is_correct
+--enable_query_log
+
+--echo # Move the slave to node 2
+--connection node_1
+STOP SLAVE;
+
+--connection node_2
+--disable_query_log
+eval CHANGE MASTER TO
+  MASTER_HOST='127.0.0.1',
+  MASTER_USER='root',
+  MASTER_PORT=$NODE_MYPORT_3,
+  MASTER_SSL_VERIFY_SERVER_CERT=0,
+  MASTER_USE_GTID=slave_pos;
+--enable_query_log
+START SLAVE;
+
+--connection node_3
+INSERT INTO t1 VALUES (100, 100);
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 1 FROM t1 WHERE a = 100
+--source include/wait_condition.inc
+SELECT * FROM t1;
+--let $check_table = t1
+--let $check_rows = 5
+--let $check_async_rows = 5
+--source ../galera_sr/include/galera_sr_check_rows.inc
+--source ../galera_sr/include/galera_sr_check_gtid.inc
+
+--echo # Cleanup
+--connection node_3
+DROP TABLE t1;
+
+--connection node_1
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name = 't1';
+--source include/wait_condition.inc
+
+--connection node_2
+let $wait_condition =
+  SELECT COUNT(*) = 0 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name = 't1';
+--source include/wait_condition.inc
+STOP SLAVE;
+RESET SLAVE ALL;
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+SET GLOBAL gtid_slave_pos = '';
+
+--connection node_1
+RESET SLAVE ALL;
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+SET GLOBAL gtid_slave_pos = '';
+
+--let $gtid_pos_engine = Aria
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+
+--connection node_3
+RESET MASTER;
+--disconnect node_3
+
+--source include/galera_end.inc

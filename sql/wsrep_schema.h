@@ -137,12 +137,36 @@ class Wsrep_schema
   /**
      Store GTID-event to mysql.gtid_slave_pos table.
 
+     The GTID of a transaction is only remembered here, because the
+     transaction can still roll back. store_trx_gtid() stores it. The
+     GTID of a statement in total order isolation is stored at once,
+     because no commit of the applier follows it.
+
      @param thd  The THD object of the calling thread.
      @param gtid GTID event from binlog.
 
      @return Zero on success, non-zero on failure.
   */
   int store_gtid_event(THD* thd, const Gtid_log_event *gtid);
+
+  /**
+     Store the GTID that store_gtid_event() remembered for the current
+     transaction to mysql.gtid_slave_pos table, as part of the
+     transaction. Must be called right before the commit. After the
+     commit the caller passes hton to
+     rpl_slave_state::update_state_hash().
+
+     The slave position is the GTID with the highest sub id, so the
+     caller must take the sub id in commit order.
+
+     @param thd       The THD object of the calling thread.
+     @param sub_id    Sub id of the row to store.
+     @param[out] hton Storage engine of the table, NULL if no row was
+                      stored.
+
+     @return Zero on success, non-zero on failure.
+  */
+  int store_trx_gtid(THD* thd, uint64 sub_id, void **hton);
 
   /**
      Delete all rows on bootstrap from `wsrep_allowlist` variable

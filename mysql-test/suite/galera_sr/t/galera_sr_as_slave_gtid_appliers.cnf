@@ -1,0 +1,14 @@
+!include ../../galera/galera_2nodes_as_slave.cnf
+
+[mysqld]
+gtid_strict_mode=1
+
+[mysqld.1]
+wsrep_gtid_mode=1
+wsrep_gtid_domain_id=1
+wsrep_slave_threads=8
+
+[mysqld.2]
+wsrep_gtid_mode=1
+wsrep_gtid_domain_id=1
+wsrep_slave_threads=8

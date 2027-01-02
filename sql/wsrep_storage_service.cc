@@ -112,12 +112,28 @@ int Wsrep_storage_service::append_fragment(const wsrep::id& server_id,
   DBUG_ASSERT(m_thd == current_thd);
   DBUG_PRINT("info", ("Wsrep_storage_service::append_fragment(%llu, %p)",
                       m_thd->thread_id, m_thd));
+  /*
+    The GTID event of the transaction goes to the provider when the
+    transaction starts, so data does not have it. Store it in front of
+    the first fragment, as the other nodes do. Otherwise a replay of the
+    transaction, or a node that gets the table in SST, loses the GTID.
+  */
+  wsrep::const_buffer fragment(data);
+  wsrep::mutable_buffer gtid_and_data;
+  if (m_gtid_event.size())
+  {
+    gtid_and_data.push_back(m_gtid_event.data(),
+                            m_gtid_event.data() + m_gtid_event.size());
+    gtid_and_data.push_back(data.data(), data.data() + data.size());
+    fragment= wsrep::const_buffer(gtid_and_data.data(),
+                                  gtid_and_data.size());
+  }
   int ret= wsrep_schema->append_fragment(m_thd,
                                          server_id,
                                          transaction_id,
                                          wsrep::seqno(-1),
                                          flags,
-                                         data);
+                                         fragment);
   DBUG_RETURN(ret);
 }
 

@@ -1,0 +1,122 @@
+connection node_2;
+connection node_1;
+connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3;
+connection node_1;
+# mysql.gtid_slave_pos uses InnoDB
+connection node_2;
+SET @fragment_unit_orig = @@GLOBAL.wsrep_trx_fragment_unit;
+SET @fragment_size_orig = @@GLOBAL.wsrep_trx_fragment_size;
+SET GLOBAL wsrep_trx_fragment_unit = 'rows';
+SET GLOBAL wsrep_trx_fragment_size = 1;
+START SLAVE;
+connection node_3;
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 1), (10, 1);
+SELECT @@GLOBAL.gtid_binlog_pos;
+@@GLOBAL.gtid_binlog_pos
+0-3-2
+connection node_2;
+SET SESSION wsrep_sync_wait = 0;
+# Stop the slave thread between the first and the second row
+connect node_2a, 127.0.0.1, root, , test, $NODE_MYPORT_2;
+BEGIN;
+SELECT * FROM t1 WHERE a = 10 FOR UPDATE;
+a	b
+10	1
+connection node_3;
+BEGIN;
+UPDATE t1 SET b = 2 WHERE a = 1;
+CREATE TEMPORARY TABLE tmp1 (a INT) ENGINE=InnoDB;
+INSERT INTO tmp1 VALUES (1);
+UPDATE t1 SET b = 2 WHERE a = 10;
+COMMIT;
+DROP TEMPORARY TABLE tmp1;
+connection node_1;
+SET SESSION wsrep_sync_wait = 0;
+# Node 2 leaves the cluster, so the transaction rolls back
+connection node_2;
+SET GLOBAL wsrep_cluster_address = '';
+disconnect node_2a;
+connection node_1;
+SELECT @@GLOBAL.gtid_slave_pos;
+@@GLOBAL.gtid_slave_pos
+0-3-2
+SELECT * FROM t1;
+a	b
+1	1
+10	1
+# Node 2 joins again, and its slave gets the transaction again
+connection node_2;
+SET SESSION wsrep_on = OFF;
+STOP SLAVE;
+SET SESSION wsrep_on = ON;
+START SLAVE;
+connection node_1;
+# node_1: t1 has 2 rows
+# node_2: t1 has 2 rows
+# node_3: t1 has 2 rows
+nodes_have_same_gtids
+1
+# node_1: gtid_slave_pos is 0-3-3
+# node_2: gtid_slave_pos is 0-3-3
+# CREATE TABLE ... SELECT with streaming replication
+connection node_2;
+STOP SLAVE SQL_THREAD;
+connection node_3;
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=InnoDB AS SELECT a FROM t1;
+connection node_2;
+include/wait_for_slave_param.inc [Gtid_IO_Pos]
+START SLAVE SQL_THREAD;
+# node_1: t2 has 2 rows
+# node_2: t2 has 2 rows
+# node_3: t2 has 2 rows
+nodes_have_same_gtids
+1
+# node_1: gtid_slave_pos is 0-3-4
+# node_2: gtid_slave_pos is 0-3-4
+# CREATE TABLE ... SELECT without streaming replication, with rows
+# and without rows
+connection node_2;
+STOP SLAVE;
+SET GLOBAL wsrep_trx_fragment_size = 0;
+START SLAVE IO_THREAD;
+connection node_3;
+CREATE TABLE t3 (a INT PRIMARY KEY) ENGINE=InnoDB AS SELECT a FROM t1;
+CREATE TABLE t4 (a INT PRIMARY KEY) ENGINE=InnoDB
+AS SELECT a FROM t1 WHERE a > 10;
+connection node_2;
+include/wait_for_slave_param.inc [Gtid_IO_Pos]
+START SLAVE SQL_THREAD;
+# node_1: t3 has 2 rows
+# node_2: t3 has 2 rows
+# node_3: t3 has 2 rows
+# node_1: t4 has 0 rows
+# node_2: t4 has 0 rows
+nodes_have_same_gtids
+1
+# node_1: gtid_slave_pos is 0-3-6
+# node_2: gtid_slave_pos is 0-3-6
+# Cleanup
+connection node_3;
+DROP TABLE t1, t2, t3, t4;
+connection node_1;
+connection node_2;
+STOP SLAVE;
+RESET SLAVE ALL;
+SET GLOBAL wsrep_trx_fragment_unit = @fragment_unit_orig;
+SET GLOBAL wsrep_trx_fragment_size = @fragment_size_orig;
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+SET GLOBAL gtid_slave_pos = '';
+connection node_1;
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+SET GLOBAL gtid_slave_pos = '';
+# mysql.gtid_slave_pos uses Aria
+connection node_3;
+RESET MASTER;
+disconnect node_3;
+disconnect node_2;
+disconnect node_1;

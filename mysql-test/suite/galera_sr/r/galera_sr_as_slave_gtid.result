@@ -1,0 +1,109 @@
+connection node_2;
+connection node_1;
+connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3;
+connection node_1;
+# mysql.gtid_slave_pos uses InnoDB
+connection node_2;
+SET @fragment_unit_orig = @@GLOBAL.wsrep_trx_fragment_unit;
+SET @fragment_size_orig = @@GLOBAL.wsrep_trx_fragment_size;
+SET GLOBAL wsrep_trx_fragment_unit = 'rows';
+SET GLOBAL wsrep_trx_fragment_size = 1;
+START SLAVE;
+# One statement, and one transaction with many statements
+connection node_3;
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 1), (2, 1), (3, 1);
+BEGIN;
+INSERT INTO t1 VALUES (4, 1);
+UPDATE t1 SET b = 2;
+DELETE FROM t1 WHERE a = 2;
+INSERT INTO t1 VALUES (5, 1);
+COMMIT;
+SELECT @@GLOBAL.gtid_binlog_state;
+@@GLOBAL.gtid_binlog_state
+0-3-3
+connection node_2;
+SELECT @@GLOBAL.gtid_binlog_state;
+@@GLOBAL.gtid_binlog_state
+0-3-3
+connection node_1;
+SELECT @@GLOBAL.gtid_binlog_state;
+@@GLOBAL.gtid_binlog_state
+0-3-3
+SELECT * FROM t1;
+a	b
+1	2
+3	2
+4	2
+5	1
+# node_1: t1 has 4 rows
+# node_2: t1 has 4 rows
+# node_3: t1 has 4 rows
+nodes_have_same_gtids
+1
+# node_1: gtid_slave_pos is 0-3-3
+# node_2: gtid_slave_pos is 0-3-3
+# Transactions of the cluster get the next GTID of the cluster
+INSERT INTO t1 VALUES (11, 1);
+connection node_2;
+SET SESSION wsrep_trx_fragment_size = 1;
+INSERT INTO t1 VALUES (12, 1), (13, 1), (14, 1);
+SELECT @@GLOBAL.gtid_binlog_state;
+@@GLOBAL.gtid_binlog_state
+0-3-3,1-1-N
+connection node_1;
+SELECT @@GLOBAL.gtid_binlog_state;
+@@GLOBAL.gtid_binlog_state
+0-3-3,1-1-N
+# node_1: t1 has 8 rows
+# node_2: t1 has 8 rows
+# node_3: t1 has 4 rows
+nodes_have_same_gtids
+1
+# node_1: gtid_slave_pos is 0-3-3
+# node_2: gtid_slave_pos is 0-3-3
+# The async master is not affected by the transactions of the cluster
+connection node_3;
+INSERT INTO t1 VALUES (6, 1), (7, 1);
+SELECT @@GLOBAL.gtid_binlog_state;
+@@GLOBAL.gtid_binlog_state
+0-3-4
+connection node_2;
+SELECT @@GLOBAL.gtid_binlog_state;
+@@GLOBAL.gtid_binlog_state
+0-3-4,1-1-N
+connection node_1;
+SELECT @@GLOBAL.gtid_binlog_state;
+@@GLOBAL.gtid_binlog_state
+0-3-4,1-1-N
+# node_1: t1 has 10 rows
+# node_2: t1 has 10 rows
+# node_3: t1 has 6 rows
+nodes_have_same_gtids
+1
+# node_1: gtid_slave_pos is 0-3-4
+# node_2: gtid_slave_pos is 0-3-4
+# Cleanup
+connection node_3;
+DROP TABLE t1;
+connection node_1;
+connection node_2;
+STOP SLAVE;
+RESET SLAVE ALL;
+SET GLOBAL gtid_slave_pos = '';
+SET GLOBAL wsrep_trx_fragment_unit = @fragment_unit_orig;
+SET GLOBAL wsrep_trx_fragment_size = @fragment_size_orig;
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+connection node_1;
+SET GLOBAL wsrep_on = OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on = ON;
+SET GLOBAL gtid_slave_pos = '';
+# mysql.gtid_slave_pos uses Aria
+connection node_3;
+RESET MASTER;
+disconnect node_3;
+disconnect node_2;
+disconnect node_1;

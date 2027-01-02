@@ -20,6 +20,7 @@
 #include "wsrep_xid.h"
 #include "wsrep_trans_observer.h"
 #include "wsrep_server_state.h"
+#include "wsrep_storage_service.h"
 
 #include "sql_class.h" /* THD */
 #include "transaction.h"
@@ -339,6 +340,82 @@ int Wsrep_high_priority_service::remove_fragments(const wsrep::ws_meta& ws_meta)
   DBUG_RETURN(ret);
 }
 
+void Wsrep_high_priority_service::remove_fragments_after_rollback()
+{
+  DBUG_ENTER(
+    "Wsrep_high_priority_service::remove_fragments_after_rollback");
+  wsrep::server_service& server_service=
+    Wsrep_server_state::instance().server_service();
+  /* The changes of m_thd rolled back, so use another transaction. */
+  wsrep::storage_service* storage_service=
+    server_service.storage_service(*this);
+  wsrep_reset_threadvars(m_thd);
+  storage_service->store_globals();
+  storage_service->adopt_transaction(m_thd->wsrep_trx());
+  int const remove_err= storage_service->remove_fragments();
+  int const commit_err= storage_service->commit(wsrep::ws_handle(),
+                                                wsrep::ws_meta());
+  if (remove_err || commit_err)
+    WSREP_ERROR("Failed to remove the fragments of a transaction that "
+                "was rolled back in commit order");
+  server_service.release_storage_service(storage_service);
+  wsrep_store_threadvars(m_thd);
+  DBUG_VOID_RETURN;
+}
+
+int Wsrep_high_priority_service::leave_commit_order_after_rollback(
+  const wsrep::ws_meta& ws_meta)
+{
+  DBUG_ENTER(
+    "Wsrep_high_priority_service::leave_commit_order_after_rollback");
+  THD* thd= m_thd;
+  wsrep::client_state& cs(thd->wsrep_cs());
+  DBUG_ASSERT(cs.transaction().state() ==
+              wsrep::transaction::s_committing);
+
+  WSREP_ERROR("Transaction with seqno %lld was rolled back in commit "
+              "order: %s", ws_meta.seqno().get(),
+              thd->is_error() ? thd->get_stmt_da()->message() :
+              "unknown error");
+
+  wsrep::mutable_buffer err;
+  if (thd->is_error())
+    wsrep_store_error(thd, err, false);
+  else
+    err.push_back(std::string("Commit failed"));
+  adopt_apply_error(err);
+  thd->wsrep_xid.null();
+
+  /* The same steps as for a dummy write set. */
+  if (!WSREP_EMULATE_BINLOG(thd))
+  {
+    wsrep_register_for_group_commit(thd);
+    thd->wait_for_prior_commit();
+  }
+  wsrep_set_SE_checkpoint(ws_meta.gtid(), wsrep_gtid_server.gtid());
+  if (!WSREP_EMULATE_BINLOG(thd))
+    wsrep_unregister_from_group_commit(thd);
+
+  int ret= cs.ordered_commit();
+  if (ret)
+  {
+    cs.before_rollback();
+    cs.after_rollback();
+  }
+  else
+  {
+    /* The other nodes have the same error, so this node can stay. */
+    if (cs.transaction().is_streaming())
+      remove_fragments_after_rollback();
+    cs.after_commit();
+    if (is_replaying())
+      ret= 1;
+    else
+      thd->clear_error();
+  }
+  DBUG_RETURN(ret);
+}
+
 int Wsrep_high_priority_service::commit(const wsrep::ws_handle& ws_handle,
                                         const wsrep::ws_meta& ws_meta)
 {
@@ -354,8 +431,55 @@ int Wsrep_high_priority_service::commit(const wsrep::ws_handle& ws_handle,
   if (!thd->transaction->stmt.is_empty())
     ret= trans_commit_stmt(thd);
 
+  rpl_gtid slave_pos_gtid= thd->wsrep_slave_pos_gtid;
+  uint64 sub_id= 0;
+  void *hton= NULL;
+  if (ret == 0 && is_ordered && slave_pos_gtid.seq_no)
+  {
+    /*
+      The sub id must follow the commit order, and the row with it must
+      be written before the prepare. So enter the commit order here.
+    */
+    ret= wsrep_enter_commit_order_early(thd);
+    if (ret == 0)
+    {
+      sub_id= rpl_global_gtid_slave_state->
+        next_sub_id(slave_pos_gtid.domain_id);
+      if (wsrep_schema->store_trx_gtid(thd, sub_id, &hton))
+      {
+        hton= NULL;
+        /*
+          If only the statement rolled back, the changes of the
+          transaction are complete, so commit it without the slave
+          position. Otherwise the storage engine may have rolled back
+          the whole transaction, so the commit must fail.
+        */
+        if (thd->transaction_rollback_request)
+          ret= 1;
+        else
+          thd->clear_error();
+      }
+    }
+    /* trans_commit() is not called, so release the locks here. */
+    if (ret)
+      trans_rollback(thd);
+  }
+
   if (ret == 0)
     ret= trans_commit(thd);
+
+  /*
+    A rollback cannot undo this, so do it only after the commit. hton is
+    NULL if no row was stored.
+  */
+  if (ret == 0 && hton)
+    rpl_global_gtid_slave_state->
+      update_state_hash(sub_id, &slave_pos_gtid, hton, m_rgi);
+  thd->wsrep_slave_pos_gtid.seq_no= 0;
+  if (ret && thd->wsrep_commit_order_entered &&
+      thd->wsrep_trx().state() == wsrep::transaction::s_committing)
+    ret= leave_commit_order_after_rollback(ws_meta);
+  thd->wsrep_commit_order_entered= false;
 
   if (ret == 0)
   {
@@ -366,12 +490,15 @@ int Wsrep_high_priority_service::commit(const wsrep::ws_handle& ws_handle,
 
   thd_proc_info(thd, "wsrep applier committed");
 
+  const enum wsrep::transaction::state trx_state=
+    thd->wsrep_trx().state();
   if (!is_ordered)
   {
     m_thd->wsrep_cs().before_rollback();
     m_thd->wsrep_cs().after_rollback();
   }
-  else if (m_thd->wsrep_trx().state() == wsrep::transaction::s_executing)
+  else if (trx_state == wsrep::transaction::s_executing ||
+           (ret == 0 && trx_state == wsrep::transaction::s_committing))
   {
     /*
       Wsrep commit was ordered but it did not go through commit time
@@ -379,10 +506,15 @@ int Wsrep_high_priority_service::commit(const wsrep::ws_handle& ws_handle,
       commit order and to make cleanup happen in after_applying() call.
 
       This is a workaround for CTAS with empty result set.
+
+      In state s_committing the transaction entered the commit order
+      early to store the slave position, and trans_commit() ran no
+      commit hooks. before_commit() must then not be called again.
     */
     WSREP_DEBUG("Commit not finished for applier %llu", thd->thread_id);
-    ret= ret || m_thd->wsrep_cs().before_commit() ||
-      m_thd->wsrep_cs().ordered_commit() ||
+    if (trx_state == wsrep::transaction::s_executing)
+      ret= ret || m_thd->wsrep_cs().before_commit();
+    ret= ret || m_thd->wsrep_cs().ordered_commit() ||
       m_thd->wsrep_cs().after_commit();
   }
 
@@ -413,6 +545,7 @@ int Wsrep_high_priority_service::rollback(const wsrep::ws_handle& ws_handle,
      assert(ws_meta == wsrep::ws_meta());
      assert(ws_handle == wsrep::ws_handle());
   }
+  m_thd->wsrep_slave_pos_gtid.seq_no= 0;
   int ret= (trans_rollback_stmt(m_thd) || trans_rollback(m_thd));
   DBUG_EXECUTE_IF("simulate_rollback_failure_in_applier", ret= 1;);
   if (ret)

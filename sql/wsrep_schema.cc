@@ -1647,6 +1647,19 @@ int Wsrep_schema::store_gtid_event(THD* thd,
                       thd, in_transaction, in_ddl,
                       thd->in_active_multi_stmt_transaction()));
 
+  /*
+    Do not check the flags of the event here. A transaction that creates
+    or drops a temporary table, and CREATE TABLE ... SELECT, have FL_DDL
+    and not FL_TRANSACTIONAL.
+  */
+  if (!wsrep_thd_is_toi(thd))
+  {
+    thd->wsrep_slave_pos_gtid.domain_id= gtid->domain_id;
+    thd->wsrep_slave_pos_gtid.server_id= gtid->server_id;
+    thd->wsrep_slave_pos_gtid.seq_no= gtid->seq_no;
+    DBUG_RETURN(0);
+  }
+
   Wsrep_schema_impl::wsrep_ignore_table  ignore_table(thd);
   Wsrep_schema_impl::binlog_off binlog_off(thd);
   Wsrep_schema_impl::sql_safe_updates sql_safe_updates(thd);
@@ -1690,6 +1703,30 @@ out:
     (void)trans_rollback(thd);
   }
 
+  DBUG_RETURN(error);
+}
+
+int Wsrep_schema::store_trx_gtid(THD* thd, uint64 sub_id, void **hton)
+{
+  DBUG_ENTER("Wsrep_schema::store_trx_gtid");
+  DBUG_ASSERT(thd->wsrep_slave_pos_gtid.seq_no);
+  DBUG_ASSERT(thd->in_active_multi_stmt_transaction());
+
+  Wsrep_schema_impl::wsrep_ignore_table  ignore_table(thd);
+  Wsrep_schema_impl::binlog_off binlog_off(thd);
+  Wsrep_schema_impl::sql_safe_updates sql_safe_updates(thd);
+
+  const rpl_gtid *gtid= &thd->wsrep_slave_pos_gtid;
+  int const error= rpl_global_gtid_slave_state->
+    record_gtid(thd, gtid, sub_id, true, false, hton);
+  if (error)
+    WSREP_ERROR("Failed to store GTID %u-%u-%llu in the slave "
+                "position: %d, %s. If the transaction commits, a slave "
+                "that starts on this node may apply it again.",
+                gtid->domain_id, gtid->server_id,
+                (ulonglong) gtid->seq_no, error,
+                thd->is_error() ? thd->get_stmt_da()->message() :
+                "unknown error");
   DBUG_RETURN(error);
 }
 

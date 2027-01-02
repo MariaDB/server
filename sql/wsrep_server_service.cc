@@ -64,7 +64,12 @@ wsrep::storage_service* Wsrep_server_service::storage_service(
 {
   Wsrep_client_service& cs=
     static_cast<Wsrep_client_service&>(client_service);
-  return wsrep_create_storage_service(cs.m_thd, "local");
+  Wsrep_storage_service *ss=
+    wsrep_create_storage_service(cs.m_thd, "local");
+  /* Only the first fragment is stored with the GTID event. */
+  if (!cs.m_thd->wsrep_trx().is_streaming())
+    ss->m_gtid_event= cs.m_thd->wsrep_gtid_event;
+  return ss;
 }
 
 wsrep::storage_service* Wsrep_server_service::storage_service(

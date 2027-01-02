@@ -1,0 +1,82 @@
+connection node_2;
+connection node_1;
+connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3;
+connection node_1;
+# mysql.gtid_slave_pos uses InnoDB
+CALL mtr.add_suppression("WSREP: Failed to store GTID 0-3-2 in the slave");
+CALL mtr.add_suppression("WSREP: Transaction with seqno .* was rolled back");
+connect node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_sync_wait = 0;
+connect node_1b, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_on = OFF;
+connection node_2;
+SET SESSION wsrep_sync_wait = 0;
+START SLAVE;
+connection node_3;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+connection node_1;
+SET SESSION wsrep_sync_wait = 0;
+# The first fragment has all rows of t1
+connection node_2;
+STOP SLAVE;
+SET GLOBAL wsrep_trx_fragment_unit = 'rows';
+SET GLOBAL wsrep_trx_fragment_size = 3;
+START SLAVE;
+connection node_1a;
+SET GLOBAL wsrep_provider_options = 'dbug=d,commit_monitor_slave_enter_sync';
+connection node_3;
+INSERT INTO t1 VALUES (1), (2), (3);
+# Let node 1 store the fragment, then stop it at the commit
+connection node_1a;
+SET SESSION wsrep_on = 0;
+SET SESSION wsrep_on = 1;
+SET GLOBAL wsrep_provider_options = 'signal=commit_monitor_slave_enter_sync';
+connection node_1;
+connection node_1a;
+SET SESSION wsrep_on = 0;
+SET SESSION wsrep_on = 1;
+connection node_2;
+# Lock the slave position, then wait for a row of the transaction
+connection node_1b;
+BEGIN;
+SELECT * FROM mysql.gtid_slave_pos FOR UPDATE;
+UPDATE t1 SET a = a + 10 WHERE a = 1;
+connection node_1;
+# Let InnoDB roll back the transaction when it stores the position
+connection node_1a;
+SET @debug_dbug_orig = @@GLOBAL.debug_dbug;
+SET GLOBAL debug_dbug = '+d,innodb_deadlock_victim_self';
+SET GLOBAL wsrep_provider_options = 'dbug=';
+SET GLOBAL wsrep_provider_options = 'signal=commit_monitor_slave_enter_sync';
+connection node_1b;
+ROLLBACK;
+connection node_1a;
+SET GLOBAL debug_dbug = @debug_dbug_orig;
+# Node 1 stays in the cluster and has no fragments. Its slave
+# position and binary log do not have the transaction 0-3-2.
+connection node_1;
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1);
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+0
+SELECT COUNT(*) FROM t2;
+COUNT(*)
+1
+SELECT COUNT(*) FROM mysql.wsrep_streaming_log;
+COUNT(*)
+0
+SELECT @@GLOBAL.gtid_slave_pos;
+@@GLOBAL.gtid_slave_pos
+0-3-1
+SELECT COUNT(*) FROM mysql.gtid_slave_pos WHERE domain_id = 0 AND seq_no = 2;
+COUNT(*)
+0
+SELECT @@GLOBAL.gtid_binlog_state;
+@@GLOBAL.gtid_binlog_state
+0-1-2,0-3-1,1-1-N
+FOUND 1 /was rolled back in commit order: Deadlock found/ in mysqld.1.err
+disconnect node_3;
+disconnect node_1a;
+disconnect node_1b;
+connection node_2;

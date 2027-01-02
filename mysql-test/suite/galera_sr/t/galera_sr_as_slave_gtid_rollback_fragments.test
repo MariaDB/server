@@ -1,0 +1,147 @@
+#
+# MDEV-44490 Galera - with streaming replication the nodes give a
+# transaction of an async master different GTIDs, and a slave that moves
+# to another node then applies it again
+#
+# Node 2 of the cluster is a slave of node 3, which is not a Galera
+# node, and uses streaming replication. Node 1 stores the slave position
+# of a streaming transaction of node 3, and InnoDB rolls the whole
+# transaction back because of a deadlock with a session that has
+# wsrep_on = OFF. Node 2 has shut down, so node 1 is the only node and
+# stays in the cluster. It must then not keep the fragments of the
+# transaction in mysql.wsrep_streaming_log. A restart would otherwise
+# restore a transaction that has ended.
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_log_bin.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/galera_have_debug_sync.inc
+
+--connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3
+
+--connection node_1
+--let $gtid_pos_engine = InnoDB
+--source ../galera_sr/include/galera_sr_gtid_pos_engine.inc
+CALL mtr.add_suppression("WSREP: Failed to store GTID 0-3-2 in the slave");
+CALL mtr.add_suppression("WSREP: Transaction with seqno .* was rolled back");
+--connect node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1
+SET SESSION wsrep_sync_wait = 0;
+--connect node_1b, 127.0.0.1, root, , test, $NODE_MYPORT_1
+SET SESSION wsrep_on = OFF;
+
+--connection node_2
+SET SESSION wsrep_sync_wait = 0;
+--disable_query_log
+eval CHANGE MASTER TO
+  MASTER_HOST='127.0.0.1',
+  MASTER_USER='root',
+  MASTER_PORT=$NODE_MYPORT_3,
+  MASTER_SSL_VERIFY_SERVER_CERT=0,
+  MASTER_USE_GTID=slave_pos;
+--enable_query_log
+START SLAVE;
+
+--connection node_3
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+
+--connection node_1
+SET SESSION wsrep_sync_wait = 0;
+let $wait_condition =
+  SELECT COUNT(*) = 1 FROM information_schema.tables WHERE
+  table_schema = 'test' AND table_name = 't1';
+--source include/wait_condition.inc
+
+--echo # The first fragment has all rows of t1
+--connection node_2
+STOP SLAVE;
+SET GLOBAL wsrep_trx_fragment_unit = 'rows';
+SET GLOBAL wsrep_trx_fragment_size = 3;
+START SLAVE;
+
+--connection node_1a
+--let $galera_sync_point = commit_monitor_slave_enter_sync
+--source include/galera_set_sync_point.inc
+
+--connection node_3
+INSERT INTO t1 VALUES (1), (2), (3);
+
+--echo # Let node 1 store the fragment, then stop it at the commit
+--connection node_1a
+--source include/galera_wait_sync_point.inc
+--source include/galera_signal_sync_point.inc
+
+--connection node_1
+let $wait_condition =
+  SELECT COUNT(*) = 1 FROM mysql.wsrep_streaming_log;
+--source include/wait_condition.inc
+
+--connection node_1a
+--source include/galera_wait_sync_point.inc
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 3 FROM t1
+--source include/wait_condition.inc
+--source include/shutdown_mysqld.inc
+
+--echo # Lock the slave position, then wait for a row of the transaction
+--connection node_1b
+BEGIN;
+--disable_result_log
+SELECT * FROM mysql.gtid_slave_pos FOR UPDATE;
+--enable_result_log
+--send UPDATE t1 SET a = a + 10 WHERE a = 1
+
+--connection node_1
+let $wait_condition =
+  SELECT COUNT(*) = 1 FROM information_schema.innodb_trx WHERE
+  trx_state = 'LOCK WAIT';
+--source include/wait_condition.inc
+
+--echo # Let InnoDB roll back the transaction when it stores the position
+--connection node_1a
+SET @debug_dbug_orig = @@GLOBAL.debug_dbug;
+SET GLOBAL debug_dbug = '+d,innodb_deadlock_victim_self';
+--source include/galera_clear_sync_point.inc
+--source include/galera_signal_sync_point.inc
+
+--connection node_1b
+--reap
+ROLLBACK;
+
+--connection node_1a
+SET GLOBAL debug_dbug = @debug_dbug_orig;
+
+--echo # Node 1 stays in the cluster and has no fragments. Its slave
+--echo # position and binary log do not have the transaction 0-3-2.
+--connection node_1
+let $wait_condition =
+  SELECT COUNT(*) = 2 FROM information_schema.global_status
+  WHERE (variable_name = 'wsrep_cluster_size' AND variable_value = '1')
+  OR (variable_name = 'wsrep_local_state_comment' AND
+      variable_value = 'Synced');
+--source include/wait_condition.inc
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1);
+SELECT COUNT(*) FROM t1;
+SELECT COUNT(*) FROM t2;
+SELECT COUNT(*) FROM mysql.wsrep_streaming_log;
+SELECT @@GLOBAL.gtid_slave_pos;
+SELECT COUNT(*) FROM mysql.gtid_slave_pos WHERE domain_id = 0 AND seq_no = 2;
+--replace_regex /1-1-[0-9]+/1-1-N/
+SELECT @@GLOBAL.gtid_binlog_state;
+--let SEARCH_FILE = $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let SEARCH_PATTERN = was rolled back in commit order: Deadlock found
+--source include/search_pattern_in_file.inc
+
+# The rows of the transaction are now only on node 2, so start all
+# servers with new data directories.
+--disconnect node_3
+--disconnect node_1a
+--disconnect node_1b
+--connection node_2
+--let $restart_noprint = 2
+--source include/start_mysqld.inc
+--source include/force_restart.inc
