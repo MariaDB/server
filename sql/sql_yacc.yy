@@ -18585,14 +18585,9 @@ sp_opt_default:
           _empty       { $$= { nullptr, empty_clex_str}; }
         | DEFAULT remember_cpp_ptr expr remember_end
           {
-            LEX_CSTRING expr_str= empty_clex_str;
-
-            if (Lex->is_metadata_used())
-            {
-              expr_str= make_string(thd, $2, $4);
-              if (expr_str.str == nullptr)
-                MYSQL_YYABORT;
-            }
+            LEX_CSTRING expr_str= make_string(thd, $2, $4);
+            if (expr_str.str == nullptr)
+              MYSQL_YYABORT;
 
             $$= { $3, expr_str };
           }
@@ -19012,27 +19007,17 @@ sp_opt_default:
           _empty       { $$= { nullptr, empty_clex_str}; }
         | DEFAULT remember_cpp_ptr expr remember_end
           {
-            LEX_CSTRING expr_str= empty_clex_str;
-
-            if (Lex->is_metadata_used())
-            {
-              expr_str= make_string(thd, $2, $4);
-              if (expr_str.str == nullptr)
-                MYSQL_YYABORT;
-            }
+            LEX_CSTRING expr_str= make_string(thd, $2, $4);
+            if (expr_str.str == nullptr)
+              MYSQL_YYABORT;
 
             $$= { $3, expr_str };
           }
         | SET_VAR remember_cpp_ptr expr remember_end
           {
-            LEX_CSTRING expr_str= empty_clex_str;
-
-            if (Lex->is_metadata_used())
-            {
-              expr_str= make_string(thd, $2, $4 );
-              if (expr_str.str == nullptr)
-                MYSQL_YYABORT;
-            }
+            LEX_CSTRING expr_str= make_string(thd, $2, $4);
+            if (expr_str.str == nullptr)
+              MYSQL_YYABORT;
 
             $$= { $3, expr_str };
           }

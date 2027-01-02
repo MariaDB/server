@@ -6807,12 +6807,18 @@ bool LEX::sp_variable_declarations_set_default(THD *thd, int nvars,
 
     bool last= i + 1 == (uint) nvars;
     spvar->default_value= dflt_value_item;
+    if (has_default_clause)
+    {
+      spvar->default_value_expr= expr_str;
+      spvar->default_value_ctx= spcont;
+    }
+    LEX_CSTRING instr_expr_str= is_metadata_used() ? expr_str : empty_clex_str;
     /* The last instruction is responsible for freeing LEX. */
     sp_instr_set *is= new (thd->mem_root)
                       sp_instr_set(sphead->instructions(),
                                    spcont, &sp_rcontext_handler_local,
                                    spvar->offset, dflt_value_item,
-                                   this, last, expr_str);
+                                   this, last, instr_expr_str);
     if (unlikely(is == NULL || sphead->add_instr(is)))
       return true;
   }
