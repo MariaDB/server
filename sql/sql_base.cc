@@ -7086,8 +7086,11 @@ find_field_in_tables(THD *thd, Item_ident *item,
         for (SELECT_LEX *sl= current_sel; sl && sl!=last_select;
              sl=sl->outer_select())
         {
-          Item *subs= sl->master_unit()->item;
+          Item_subselect *subs= sl->master_unit()->item;
           if (!subs)
+            continue;
+
+          if (subs->is_reduced() && sl->master_unit()->is_excluded())
             continue;
 
           Item_in_subselect *in_subs= subs->get_IN_subquery();

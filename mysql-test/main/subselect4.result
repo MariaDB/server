@@ -3415,3 +3415,149 @@ t1	CREATE TABLE `t1` (
 ) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
 DROP TABLE t0, t1;
 # End of 10.11 tests
+#
+# MDEV-44219: Wrong result on second EXECUTE of a prepared statement
+# with IN and a correlated scalar subquery
+#
+CREATE TABLE t1 (k INT);
+INSERT INTO t1 VALUES (1), (-1);
+PREPARE stmt FROM "
+  SELECT k FROM t1
+  WHERE k IN (
+    SELECT k FROM (
+      SELECT k FROM (SELECT k FROM t1) a
+      WHERE (SELECT k > 0)
+    ) d
+  )";
+EXECUTE stmt;
+k
+1
+EXECUTE stmt;
+k
+1
+EXECUTE stmt;
+k
+1
+DEALLOCATE PREPARE stmt;
+SET @saved_opt_44219= @@optimizer_switch;
+SET optimizer_switch='derived_merge=off';
+PREPARE stmt FROM "
+  SELECT k FROM t1
+  WHERE k IN (
+    SELECT k FROM (
+      SELECT k FROM (SELECT k FROM t1) a
+      WHERE (SELECT k > 0)
+    ) d
+  )";
+EXECUTE stmt;
+k
+1
+EXECUTE stmt;
+k
+1
+DEALLOCATE PREPARE stmt;
+SET optimizer_switch= @saved_opt_44219;
+SET optimizer_switch='semijoin=off';
+PREPARE stmt FROM "
+  SELECT k FROM t1
+  WHERE k IN (
+    SELECT k FROM (
+      SELECT k FROM (SELECT k FROM t1) a
+      WHERE (SELECT k > 0)
+    ) d
+  )";
+EXECUTE stmt;
+k
+1
+EXECUTE stmt;
+k
+1
+DEALLOCATE PREPARE stmt;
+SET optimizer_switch= @saved_opt_44219;
+PREPARE stmt FROM "SELECT k FROM (SELECT k FROM t1) a WHERE (SELECT k > 0)";
+EXECUTE stmt;
+k
+1
+EXECUTE stmt;
+k
+1
+DEALLOCATE PREPARE stmt;
+CREATE VIEW v1 AS SELECT k FROM t1;
+PREPARE stmt FROM "SELECT k FROM v1 WHERE (SELECT k > 0)";
+EXECUTE stmt;
+k
+1
+EXECUTE stmt;
+k
+1
+DEALLOCATE PREPARE stmt;
+CREATE TABLE t2 (k INT);
+INSERT INTO t2 VALUES (1), (-1);
+PREPARE stmt FROM "
+  SELECT k FROM v1
+  WHERE k IN (SELECT k FROM t2 WHERE (SELECT v1.k > 0))";
+EXECUTE stmt;
+k
+1
+EXECUTE stmt;
+k
+1
+DEALLOCATE PREPARE stmt;
+PREPARE stmt FROM "
+  SELECT k FROM (SELECT k FROM t1 GROUP BY k) d
+  WHERE (SELECT k > 0)";
+EXECUTE stmt;
+k
+1
+EXECUTE stmt;
+k
+1
+DEALLOCATE PREPARE stmt;
+PREPARE stmt FROM "SELECT k FROM v1 WHERE k IN (SELECT k + 0)";
+EXECUTE stmt;
+k
+-1
+1
+EXECUTE stmt;
+k
+-1
+1
+DEALLOCATE PREPARE stmt;
+PREPARE stmt FROM "
+  SELECT k FROM (SELECT k FROM t1 GROUP BY k) d
+  WHERE k IN (SELECT k + 0)";
+EXECUTE stmt;
+k
+-1
+1
+EXECUTE stmt;
+k
+-1
+1
+DEALLOCATE PREPARE stmt;
+PREPARE stmt FROM "SELECT k FROM v1 WHERE (SELECT (SELECT k > 0))";
+EXECUTE stmt;
+k
+1
+EXECUTE stmt;
+k
+1
+DEALLOCATE PREPARE stmt;
+CREATE PROCEDURE p1()
+SELECT k FROM t1
+WHERE k IN (
+SELECT k FROM (
+SELECT k FROM (SELECT k FROM t1) a
+WHERE (SELECT k > 0)
+) d
+);
+CALL p1();
+k
+1
+CALL p1();
+k
+1
+DROP PROCEDURE p1;
+DROP VIEW v1;
+DROP TABLE t1, t2;
+# End of 11.4 tests

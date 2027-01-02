@@ -6044,13 +6044,20 @@ bool st_select_lex::is_merged_child_of(st_select_lex *ancestor)
   for (SELECT_LEX *sl= this; sl && sl!=ancestor;
        sl=sl->outer_select())
   {
-    Item *subs= sl->master_unit()->item;
-    Item_in_subselect *in_subs= (subs ? subs->get_IN_subquery() : NULL);
-    if (in_subs &&
-        ((Item_subselect*)subs)->substype() == Item_subselect::IN_SUBS &&
-        in_subs->test_strategy(SUBS_SEMI_JOIN))
+    Item_subselect *subs= sl->master_unit()->item;
+    if (subs)
     {
-      continue;
+      if (subs->is_reduced() && sl->master_unit()->is_excluded())
+      {
+        continue;
+      }
+      Item_in_subselect *in_subs= subs->get_IN_subquery();
+      if (in_subs &&
+          subs->substype() == Item_subselect::IN_SUBS &&
+          in_subs->test_strategy(SUBS_SEMI_JOIN))
+      {
+        continue;
+      }
     }
 
     if (sl->master_unit()->derived &&
