@@ -1190,5 +1190,55 @@ connection default;
 drop user u@localhost;
 drop database db;
 
+--echo #
+--echo # MDEV-43954: Enforce table-level ACLs for all tables in CACHE/LOAD INDEX
+--echo #
+create database db_mdev43954_ok;
+create database db_mdev43954_sec;
+create table db_mdev43954_ok.t_ok (a int primary key, b int) engine=MyISAM;
+create table db_mdev43954_sec.t_sec (a int primary key) engine=MyISAM;
+insert into db_mdev43954_ok.t_ok values (1, 2);
+insert into db_mdev43954_sec.t_sec values (1);
+
+create user u_mdev43954_1@localhost, u_mdev43954_2@localhost;
+grant select on db_mdev43954_ok.t_ok to u_mdev43954_1@localhost;
+grant select(a) on db_mdev43954_ok.t_ok to u_mdev43954_2@localhost;
+
+# Multi-table cross-DB bypass must be denied on the second table
+connect (con_mdev43954_1, localhost, u_mdev43954_1,,);
+--error ER_TABLEACCESS_DENIED_ERROR
+cache index db_mdev43954_ok.t_ok, db_mdev43954_sec.t_sec in default;
+--error ER_TABLEACCESS_DENIED_ERROR
+load index into cache db_mdev43954_ok.t_ok, db_mdev43954_sec.t_sec;
+
+# Column-only privilege must not allow keycache commands
+connect (con_mdev43954_2, localhost, u_mdev43954_2,,);
+--error ER_TABLEACCESS_DENIED_ERROR
+cache index db_mdev43954_ok.t_ok in default;
+--error ER_TABLEACCESS_DENIED_ERROR
+load index into cache db_mdev43954_ok.t_ok;
+
+# Adding a table-level privilege (INDEX) alongside column SELECT(a) must succeed
+connection default;
+grant index on db_mdev43954_ok.t_ok to u_mdev43954_2@localhost;
+grant select on db_mdev43954_sec.t_sec to u_mdev43954_1@localhost;
+
+connection con_mdev43954_2;
+cache index db_mdev43954_ok.t_ok in default;
+load index into cache db_mdev43954_ok.t_ok;
+disconnect con_mdev43954_2;
+
+connection con_mdev43954_1;
+cache index db_mdev43954_ok.t_ok, db_mdev43954_sec.t_sec in default;
+load index into cache db_mdev43954_ok.t_ok, db_mdev43954_sec.t_sec;
+disconnect con_mdev43954_1;
+
+connection default;
+--disable_warnings
+drop user u_mdev43954_1@localhost, u_mdev43954_2@localhost;
+--enable_warnings
+drop database db_mdev43954_ok;
+drop database db_mdev43954_sec;
+
 --echo # End of 10.11 tests
 --source include/wait_until_count_sessions.inc

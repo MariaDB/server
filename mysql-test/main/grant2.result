@@ -1155,4 +1155,51 @@ disconnect con1;
 connection default;
 drop user u@localhost;
 drop database db;
+#
+# MDEV-43954: Enforce table-level ACLs for all tables in CACHE/LOAD INDEX
+#
+create database db_mdev43954_ok;
+create database db_mdev43954_sec;
+create table db_mdev43954_ok.t_ok (a int primary key, b int) engine=MyISAM;
+create table db_mdev43954_sec.t_sec (a int primary key) engine=MyISAM;
+insert into db_mdev43954_ok.t_ok values (1, 2);
+insert into db_mdev43954_sec.t_sec values (1);
+create user u_mdev43954_1@localhost, u_mdev43954_2@localhost;
+grant select on db_mdev43954_ok.t_ok to u_mdev43954_1@localhost;
+grant select(a) on db_mdev43954_ok.t_ok to u_mdev43954_2@localhost;
+connect  con_mdev43954_1, localhost, u_mdev43954_1,,;
+cache index db_mdev43954_ok.t_ok, db_mdev43954_sec.t_sec in default;
+ERROR 42000: CACHE INDEX command denied to user 'u_mdev43954_1'@'localhost' for table `db_mdev43954_sec`.`t_sec`
+load index into cache db_mdev43954_ok.t_ok, db_mdev43954_sec.t_sec;
+ERROR 42000: LOAD INDEX INTO CACHE command denied to user 'u_mdev43954_1'@'localhost' for table `db_mdev43954_sec`.`t_sec`
+connect  con_mdev43954_2, localhost, u_mdev43954_2,,;
+cache index db_mdev43954_ok.t_ok in default;
+ERROR 42000: CACHE INDEX command denied to user 'u_mdev43954_2'@'localhost' for table `db_mdev43954_ok`.`t_ok`
+load index into cache db_mdev43954_ok.t_ok;
+ERROR 42000: LOAD INDEX INTO CACHE command denied to user 'u_mdev43954_2'@'localhost' for table `db_mdev43954_ok`.`t_ok`
+connection default;
+grant index on db_mdev43954_ok.t_ok to u_mdev43954_2@localhost;
+grant select on db_mdev43954_sec.t_sec to u_mdev43954_1@localhost;
+connection con_mdev43954_2;
+cache index db_mdev43954_ok.t_ok in default;
+Table	Op	Msg_type	Msg_text
+db_mdev43954_ok.t_ok	assign_to_keycache	status	OK
+load index into cache db_mdev43954_ok.t_ok;
+Table	Op	Msg_type	Msg_text
+db_mdev43954_ok.t_ok	preload_keys	status	OK
+disconnect con_mdev43954_2;
+connection con_mdev43954_1;
+cache index db_mdev43954_ok.t_ok, db_mdev43954_sec.t_sec in default;
+Table	Op	Msg_type	Msg_text
+db_mdev43954_ok.t_ok	assign_to_keycache	status	OK
+db_mdev43954_sec.t_sec	assign_to_keycache	status	OK
+load index into cache db_mdev43954_ok.t_ok, db_mdev43954_sec.t_sec;
+Table	Op	Msg_type	Msg_text
+db_mdev43954_ok.t_ok	preload_keys	status	OK
+db_mdev43954_sec.t_sec	preload_keys	status	OK
+disconnect con_mdev43954_1;
+connection default;
+drop user u_mdev43954_1@localhost, u_mdev43954_2@localhost;
+drop database db_mdev43954_ok;
+drop database db_mdev43954_sec;
 # End of 10.11 tests
