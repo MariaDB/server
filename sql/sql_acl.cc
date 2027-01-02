@@ -418,6 +418,11 @@ public:
   {
     update_hostname(&host, safe_strdup_root(mem, host_arg));
   }
+  void update_sort()
+  {
+    sort= get_magic_sort("huhu", host.hostname, user, proxied_host.hostname,
+                         proxied_user);
+  }
 
   bool check_validity()
   {
@@ -3946,6 +3951,18 @@ static void rebuild_check_host(void)
 {
   delete_dynamic(&acl_wild_hosts);
   my_hash_free(&acl_check_hosts);
+  allow_all_hosts= 0;
+  for (size_t i= 0; i < acl_users.elements; i++)
+  {
+    ACL_USER *acl_user= dynamic_element(&acl_users, i, ACL_USER*);
+    if (!acl_user->host.hostname || !acl_user->host.hostname[0] ||
+        (acl_user->host.hostname[0] == wild_many &&
+         !acl_user->host.hostname[1]))
+    {
+      allow_all_hosts= 1;
+      break;
+    }
+  }
   init_check_host();
 }
 
@@ -11193,11 +11210,15 @@ static int handle_grant_struct(enum enum_acl_lists struct_no, bool drop,
           acl_user->user= safe_lexcstrdup_root(&acl_memroot, user_to->user);
           update_hostname(&acl_user->host, strdup_root(&acl_memroot, user_to->host.str));
           acl_user->hostname_length= strlen(acl_user->host.hostname);
+          acl_user->sort= get_magic_sort("hu", acl_user->host.hostname,
+                                         acl_user->user.str);
           break;
 
         case DB_ACL:
           acl_db->user= strdup_root(&acl_memroot, user_to->user.str);
           update_hostname(&acl_db->host, strdup_root(&acl_memroot, user_to->host.str));
+          acl_db->sort= get_magic_sort("hdu", acl_db->host.hostname,
+                                       acl_db->db, acl_db->user);
           break;
 
         case COLUMN_PRIVILEGES_HASH:
@@ -11234,6 +11255,7 @@ static int handle_grant_struct(enum enum_acl_lists struct_no, bool drop,
         case PROXY_USERS_ACL:
           acl_proxy_user->set_user (&acl_memroot, user_to->user.str);
           acl_proxy_user->set_host (&acl_memroot, user_to->host.str);
+          acl_proxy_user->update_sort();
           break;
 
         case ROLES_MAPPINGS_HASH:
@@ -11877,6 +11899,12 @@ bool mysql_rename_user(THD *thd, List <LEX_USER> &list)
 
   /* Rebuild 'acl_dbs' since 'acl_users' has been modified */
   rebuild_acl_dbs();
+
+  /* Re-sort 'acl_proxy_users' since host/user sort keys may have changed */
+  if (acl_proxy_users.elements > 1)
+    my_qsort((uchar*) dynamic_element(&acl_proxy_users, 0, ACL_PROXY_USER*),
+             acl_proxy_users.elements, sizeof(ACL_PROXY_USER),
+             (qsort_cmp) acl_compare);
 
   /* Rebuild 'acl_check_hosts' since 'acl_users' has been modified */
   rebuild_check_host();

@@ -1155,4 +1155,45 @@ disconnect con1;
 connection default;
 drop user u@localhost;
 drop database db;
+#
+# MDEV-43952 Update ACL sort keys and allow_all_hosts on RENAME/DROP USER
+#
+create database db_mdev43952;
+create table db_mdev43952.t1 (a int);
+insert into db_mdev43952.t1 values (1);
+create user 'u_mdev43952'@'localhost' identified by 'pw_wild';
+create user 'u_mdev43952'@'%' identified by 'pw_exact';
+grant select on db_mdev43952.* to 'u_mdev43952'@'%';
+rename user 'u_mdev43952'@'localhost' to 'u_mdev43952'@'local%',
+'u_mdev43952'@'%' to 'u_mdev43952'@'localhost';
+connect  con_mdev43952, localhost, u_mdev43952, pw_exact, db_mdev43952;
+select current_user();
+current_user()
+u_mdev43952@localhost
+select * from t1;
+a
+1
+disconnect con_mdev43952;
+connection default;
+connect(localhost,u_mdev43952,pw_wild,db_mdev43952,MASTER_PORT,MASTER_SOCKET);
+connect  con_mdev43952_w, localhost, u_mdev43952, pw_wild, db_mdev43952;
+ERROR 28000: Access denied for user 'u_mdev43952'@'localhost' (using password: YES)
+drop user 'u_mdev43952'@'local%', 'u_mdev43952'@'localhost';
+create user 'u_mdev43952_t1'@'localhost', 'u_mdev43952_t2'@'localhost';
+create user 'u_mdev43952_p'@'localhost', 'u_mdev43952_p'@'%';
+grant proxy on 'u_mdev43952_t1'@'localhost' to 'u_mdev43952_p'@'localhost';
+grant proxy on 'u_mdev43952_t2'@'localhost' to 'u_mdev43952_p'@'%';
+rename user 'u_mdev43952_p'@'localhost' to 'u_mdev43952_p'@'local%',
+'u_mdev43952_p'@'%' to 'u_mdev43952_p'@'localhost';
+show grants for 'u_mdev43952_p'@'localhost';
+Grants for u_mdev43952_p@localhost
+GRANT USAGE ON *.* TO `u_mdev43952_p`@`localhost`
+GRANT PROXY ON `u_mdev43952_t2`@`localhost` TO `u_mdev43952_p`@`localhost`
+show grants for 'u_mdev43952_p'@'local%';
+Grants for u_mdev43952_p@local%
+GRANT USAGE ON *.* TO `u_mdev43952_p`@`local%`
+GRANT PROXY ON `u_mdev43952_t1`@`localhost` TO `u_mdev43952_p`@`local%`
+drop user 'u_mdev43952_p'@'localhost', 'u_mdev43952_p'@'local%',
+'u_mdev43952_t1'@'localhost', 'u_mdev43952_t2'@'localhost';
+drop database db_mdev43952;
 # End of 10.11 tests

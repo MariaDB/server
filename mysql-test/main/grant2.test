@@ -1190,5 +1190,50 @@ connection default;
 drop user u@localhost;
 drop database db;
 
+--echo #
+--echo # MDEV-43952 Update ACL sort keys and allow_all_hosts on RENAME/DROP USER
+--echo #
+create database db_mdev43952;
+create table db_mdev43952.t1 (a int);
+insert into db_mdev43952.t1 values (1);
+
+create user 'u_mdev43952'@'localhost' identified by 'pw_wild';
+create user 'u_mdev43952'@'%' identified by 'pw_exact';
+grant select on db_mdev43952.* to 'u_mdev43952'@'%';
+
+rename user 'u_mdev43952'@'localhost' to 'u_mdev43952'@'local%',
+            'u_mdev43952'@'%' to 'u_mdev43952'@'localhost';
+
+connect (con_mdev43952, localhost, u_mdev43952, pw_exact, db_mdev43952);
+select current_user();
+select * from t1;
+disconnect con_mdev43952;
+
+connection default;
+--replace_result $MASTER_MYSOCK MASTER_SOCKET $MASTER_MYPORT MASTER_PORT
+--error ER_ACCESS_DENIED_ERROR
+connect (con_mdev43952_w, localhost, u_mdev43952, pw_wild, db_mdev43952);
+
+--disable_warnings
+drop user 'u_mdev43952'@'local%', 'u_mdev43952'@'localhost';
+--enable_warnings
+
+# PROXY user RENAME USER re-sorts acl_proxy_users and DROP USER recalculates
+# allow_all_hosts cleanly.
+create user 'u_mdev43952_t1'@'localhost', 'u_mdev43952_t2'@'localhost';
+create user 'u_mdev43952_p'@'localhost', 'u_mdev43952_p'@'%';
+grant proxy on 'u_mdev43952_t1'@'localhost' to 'u_mdev43952_p'@'localhost';
+grant proxy on 'u_mdev43952_t2'@'localhost' to 'u_mdev43952_p'@'%';
+
+rename user 'u_mdev43952_p'@'localhost' to 'u_mdev43952_p'@'local%',
+            'u_mdev43952_p'@'%' to 'u_mdev43952_p'@'localhost';
+
+show grants for 'u_mdev43952_p'@'localhost';
+show grants for 'u_mdev43952_p'@'local%';
+
+drop user 'u_mdev43952_p'@'localhost', 'u_mdev43952_p'@'local%',
+          'u_mdev43952_t1'@'localhost', 'u_mdev43952_t2'@'localhost';
+drop database db_mdev43952;
+
 --echo # End of 10.11 tests
 --source include/wait_until_count_sessions.inc
