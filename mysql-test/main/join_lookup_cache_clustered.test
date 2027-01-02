@@ -1,0 +1,62 @@
+# Check counters for one execution, also under --ps-protocol.
+--disable_ps2_protocol
+--source include/not_embedded.inc
+--echo # A clustered full scan feeds consecutive keys to native eq_ref.
+--source include/have_sequence.inc
+--source include/have_innodb.inc
+CREATE TABLE inventory (d INT NOT NULL, id INT NOT NULL, qty INT NOT NULL,
+  PRIMARY KEY(d,id)) ENGINE=InnoDB;
+CREATE TABLE scattered (d INT NOT NULL, id INT NOT NULL, qty INT NOT NULL,
+  PRIMARY KEY(id), KEY(d)) ENGINE=InnoDB;
+CREATE TABLE dates (d INT NOT NULL PRIMARY KEY, v INT NOT NULL) ENGINE=InnoDB;
+INSERT INTO dates SELECT seq,seq FROM seq_1_to_250;
+INSERT INTO inventory SELECT 1+((seq-1) DIV 400)*25+seq%25,seq,1 FROM seq_1_to_4000;
+INSERT INTO scattered SELECT * FROM inventory;
+ANALYZE TABLE inventory,scattered,dates PERSISTENT FOR ALL;
+SET join_cache_level=0;
+SET optimizer_switch='join_lookup_cache=on';
+SET optimizer_trace='enabled=on';
+FLUSH SESSION STATUS;
+--replace_column 9 #
+EXPLAIN SELECT SUM(qty+v) FROM inventory STRAIGHT_JOIN dates USING(d);
+SELECT SUM(qty+v) FROM inventory STRAIGHT_JOIN dates USING(d);
+SET @trace=(SELECT trace FROM information_schema.optimizer_trace);
+SELECT JSON_EXTRACT(@trace,'$**.join_lookup_cache') LIKE
+       '%clustered primary key eq_ref probes%' AS clustered;
+SET optimizer_trace='enabled=off';
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+FLUSH SESSION STATUS;
+--replace_column 9 #
+EXPLAIN SELECT SUM(qty+v) FROM scattered IGNORE INDEX(d) STRAIGHT_JOIN dates USING(d);
+SELECT SUM(qty+v) FROM scattered IGNORE INDEX(d) STRAIGHT_JOIN dates USING(d);
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+--echo # Cost veto only: a hint can reproduce the unproductive probes.
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(dates) */ SUM(qty+v)
+FROM inventory STRAIGHT_JOIN dates USING(d);
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+
+--echo # The same clustered driver still benefits a multi-row ref reader.
+CREATE TABLE history (d INT NOT NULL, v INT, KEY(d)) ENGINE=InnoDB;
+INSERT INTO history SELECT * FROM dates;
+INSERT INTO history SELECT * FROM dates;
+ANALYZE TABLE history PERSISTENT FOR ALL;
+FLUSH SESSION STATUS;
+--replace_column 9 #
+EXPLAIN SELECT SUM(qty+v) FROM inventory STRAIGHT_JOIN history USING(d);
+SELECT SUM(qty+v) FROM inventory STRAIGHT_JOIN history USING(d);
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+
+--echo # A non-clustered primary key does not imply ordered records.
+CREATE TABLE heap_order LIKE inventory;
+ALTER TABLE heap_order ENGINE=MyISAM;
+INSERT INTO heap_order SELECT * FROM scattered ORDER BY id;
+ANALYZE TABLE heap_order PERSISTENT FOR ALL;
+FLUSH SESSION STATUS;
+--replace_column 9 #
+EXPLAIN SELECT SUM(qty+v) FROM heap_order STRAIGHT_JOIN dates USING(d);
+SELECT SUM(qty+v) FROM heap_order STRAIGHT_JOIN dates USING(d);
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+DROP TABLE inventory,scattered,dates,history,heap_order;
+SET optimizer_switch=default;
+SET join_cache_level=default;

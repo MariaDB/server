@@ -188,17 +188,7 @@ select * from v1	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -363,17 +353,7 @@ select * from (select * from t1 where t1.a=1)q	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -567,17 +547,7 @@ select * from v2	{
                   }
                 },
                 {
-                  "make_join_readinfo": [
-                    {
-                      "partial_result_cache": {
-                        "table": "t1",
-                        "chosen": false,
-                        "cause": "disabled by optimizer_switch",
-                        "estimated_hit_ratio": 0,
-                        "estimated_saved_cost": 0
-                      }
-                    }
-                  ]
+                  "make_join_readinfo": []
                 },
                 {
                   "test_if_skip_sort_order": []
@@ -665,17 +635,7 @@ select * from v2	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "<derived2>",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -819,17 +779,7 @@ explain select * from v2	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t2",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -984,17 +934,7 @@ explain select * from v1	{
                   }
                 },
                 {
-                  "make_join_readinfo": [
-                    {
-                      "partial_result_cache": {
-                        "table": "t1",
-                        "chosen": false,
-                        "cause": "disabled by optimizer_switch",
-                        "estimated_hit_ratio": 0,
-                        "estimated_saved_cost": 0
-                      }
-                    }
-                  ]
+                  "make_join_readinfo": []
                 },
                 {
                   "test_if_skip_sort_order": []
@@ -1082,17 +1022,7 @@ explain select * from v1	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "<derived2>",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -1417,26 +1347,7 @@ explain select * from t1,t2 where t1.a=t2.b+2 and t2.a= t1.b	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t2",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -1612,17 +1523,7 @@ EXPLAIN SELECT DISTINCT a FROM t1	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           },
           {
             "test_if_skip_sort_order": []
@@ -1842,17 +1743,7 @@ set statement optimizer_scan_setup_cost=0 for EXPLAIN SELECT MIN(d) FROM t1 wher
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           },
           {
             "test_if_skip_sort_order": [
@@ -2094,17 +1985,7 @@ EXPLAIN SELECT id,MIN(a),MAX(a) FROM t1 WHERE a>=20010104e0 GROUP BY id	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           },
           {
             "test_if_skip_sort_order": []
@@ -2318,17 +2199,7 @@ EXPLAIN SELECT * FROM t1 WHERE a = 20010104e0 GROUP BY id	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           },
           {
             "test_if_skip_sort_order": []
@@ -2627,17 +2498,7 @@ explain  select * from t1 where a=1 and b=2 order by c limit 1	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           },
           {
             "test_if_skip_sort_order": [
@@ -2912,17 +2773,7 @@ select t1.a from t1 left join t2 on t1.a=t2.a	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -3132,26 +2983,7 @@ explain select * from t1 left join t2 on t2.a=t1.a	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t2",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -3337,17 +3169,7 @@ explain select t1.a from t1 left join (t2 join t3 on t2.b=t3.b) on t2.a=t1.a and
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -3724,26 +3546,7 @@ explain extended select * from t1 where a in (select p from t2)	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t2",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -4112,17 +3915,7 @@ explain select * from t1 where pk = 2 and a=5 and b=1	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -4257,17 +4050,7 @@ select f1(a) from t1	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -4378,17 +4161,7 @@ select f2(a) from t1	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -4412,7 +4185,7 @@ a
 2
 select length(trace) from INFORMATION_SCHEMA.OPTIMIZER_TRACE;
 length(trace)
-3048
+2728
 set optimizer_trace_max_mem_size=100;
 select * from t1;
 a
@@ -4426,7 +4199,7 @@ select * from t1	{
       "join_preparation": {
         "select_id": 1,
         "steps": [
-        	2948	0
+        	2628	0
 set optimizer_trace_max_mem_size=0;
 select * from t1;
 a
@@ -4434,7 +4207,7 @@ a
 2
 select * from INFORMATION_SCHEMA.OPTIMIZER_TRACE;
 QUERY	TRACE	MISSING_BYTES_BEYOND_MAX_MEM_SIZE	INSUFFICIENT_PRIVILEGES
-select * from t1		3048	0
+select * from t1		2728	0
 drop table t1;
 set optimizer_trace='enabled=off';
 set @@optimizer_trace_max_mem_size= @save_optimizer_trace_max_mem_size;
@@ -4949,26 +4722,7 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t0",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -5106,17 +4860,7 @@ explain select * from (select rand() from t1)q	{
                   }
                 },
                 {
-                  "make_join_readinfo": [
-                    {
-                      "partial_result_cache": {
-                        "table": "t1",
-                        "chosen": false,
-                        "cause": "disabled by optimizer_switch",
-                        "estimated_hit_ratio": 0,
-                        "estimated_saved_cost": 0
-                      }
-                    }
-                  ]
+                  "make_join_readinfo": []
                 }
               ]
             }
@@ -5201,17 +4945,7 @@ explain select * from (select rand() from t1)q	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "<derived2>",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -5796,44 +5530,7 @@ explain select * from t1 where a in (select t_inner_1.a from t1 t_inner_1, t1 t_
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "<subquery2>",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t_inner_1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t_inner_2",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -8234,62 +7931,7 @@ t_outer_2.a in (select t_inner_3.a from t2 t_inner_3, t1 t_inner_4)	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t_outer_1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t_inner_1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t_inner_2",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t_inner_4",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t_outer_2",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t_inner_3",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -10713,80 +10355,7 @@ t_outer_2.a in (select t_inner_3.a from t2 t_inner_3, t1 t_inner_4)	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t_outer_1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "<subquery2>",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t_inner_1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t_inner_2",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t_outer_2",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "<subquery3>",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t_inner_4",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t_inner_3",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -12364,26 +11933,7 @@ UPDATE t, v SET t.b = t.a, t.a = v.c WHERE v.c < t.a	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "<derived2>",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -12472,17 +12022,7 @@ UPDATE t, v SET t.b = t.a, t.a = v.c WHERE v.c < t.a	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "union",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -12750,17 +12290,7 @@ select count(*) from seq_1_to_10000000	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "seq_1_to_10000000",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }
@@ -13748,15 +13278,6 @@ explain select * from t1 where a<10 and b between 10 and 50 and c < 10	{
                 "table": "t1",
                 "index_condition": "t1.a < 10",
                 "row_condition": "t1.b between 10 and 50 and t1.c < 10"
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
               }
             ]
           }
@@ -14222,26 +13743,7 @@ explain format=json select * from three, t1 where t1.a=three.a and t1.b<5000 and
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "three",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }

@@ -755,6 +755,7 @@ typedef struct system_variables
   uint dynamic_variables_size;    /* how many bytes are in use */
 
   ulonglong max_heap_table_size;
+  ulonglong max_join_lookup_cache_size;
   ulonglong tmp_memory_table_size;
   ulonglong tmp_disk_table_size;
   ulonglong log_slow_query_time;
@@ -763,7 +764,6 @@ typedef struct system_variables
   ulonglong optimizer_switch;
   ulonglong optimizer_trace;
   ulonglong optimizer_join_limit_pref_ratio;
-  ulonglong partial_result_cache_max_mem_size;
   sql_mode_t sql_mode; ///< which non-standard SQL behaviour should be enabled
   sql_mode_t old_behavior; ///< which old SQL behaviour should be enabled
   sql_mode_t new_behavior; ///< which new SQL behaviour should be enabled
@@ -791,8 +791,6 @@ typedef struct system_variables
   ulonglong max_tmp_space_usage;
 
   double optimizer_where_cost, optimizer_scan_setup_cost;
-  double partial_result_cache_cost_threshold;
-  double partial_result_cache_min_hit_ratio;
   double log_slow_query_time_double, max_statement_time_double;
   double log_slow_always_query_time_double;
   double sample_percentage;
@@ -899,7 +897,6 @@ typedef struct system_variables
   uint idle_transaction_timeout;
   uint idle_readonly_transaction_timeout;
   uint idle_write_transaction_timeout;
-  uint partial_result_cache_hit_ratio_frequency;
   uint column_compression_threshold;
   uint column_compression_zlib_level;
   uint in_subquery_conversion_threshold;
@@ -1117,6 +1114,13 @@ typedef struct system_status_var
   ulonglong table_open_cache_hits;
   ulonglong table_open_cache_misses;
   ulonglong table_open_cache_overflows;
+  ulonglong join_lookup_cache_bypass;
+  ulonglong join_lookup_cache_full;
+  ulonglong join_lookup_cache_hit;
+  ulonglong join_lookup_cache_miss;
+  ulonglong join_lookup_cache_rows_cached;
+  ulonglong join_lookup_cache_rows_replayed;
+  ulonglong join_lookup_cache_usage;
   ulonglong cpu_time, busy_time, query_time;
   double last_query_cost;
   uint32 threads_running;
@@ -3416,6 +3420,15 @@ public:
   struct  system_status_var status_var; // Per thread statistic vars
   struct  system_status_var org_status_var; // For user statistics
   struct  system_status_var *initial_status_var; /* used by show status */
+
+  // All active query blocks on this thread share one JLC block budget.
+  // A nested statement can change LEX, but must not reset this account.
+  struct Join_lookup_budget
+  {
+    size_t limit= 0;
+    size_t used= 0;
+    uint users= 0;
+  } join_lookup_budget;
   ha_handler_stats handler_stats;       // Handler statistics
   THR_LOCK_INFO lock_info;              // Locking info of this thread
 

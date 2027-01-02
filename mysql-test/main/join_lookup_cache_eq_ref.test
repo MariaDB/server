@@ -1,0 +1,87 @@
+# Check counters for one execution, also under --ps-protocol.
+--disable_ps2_protocol
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+
+--echo # A,A,B,A: consecutive keys stay in the native eq_ref cache.
+CREATE TABLE d (id INT, k INT, lo INT) ENGINE=MyISAM;
+INSERT INTO d VALUES (1,1,0),(2,1,1),(3,2,0),(4,1,2),(5,3,0),
+                     (6,1,0),(7,NULL,2),(8,999,0),(9,999,0),
+                     (10,2,0),(11,999,0),(12,999,0);
+CREATE TABLE u (k INT NOT NULL PRIMARY KEY, val INT) ENGINE=InnoDB;
+INSERT INTO u SELECT seq,seq*100 FROM seq_1_to_100;
+SET join_cache_level=0;
+SET optimizer_switch='join_lookup_cache=off';
+let $q= SELECT STRAIGHT_JOIN d.id,u.val FROM d JOIN u ON u.k=d.k WHERE u.val>=d.lo*70;
+eval $q;
+SET optimizer_switch='join_lookup_cache=on';
+let $q= SELECT /*+ JOIN_LOOKUP_CACHE(u) */ STRAIGHT_JOIN d.id,u.val FROM d JOIN u ON u.k=d.k WHERE u.val>=d.lo*70;
+--replace_column 9 #
+eval EXPLAIN $q;
+FLUSH SESSION STATUS;
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+
+--echo # Repeated executions must not reuse stale rows.
+PREPARE stmt FROM 'SELECT /*+ JOIN_LOOKUP_CACHE(u) */ STRAIGHT_JOIN d.id,u.val FROM d JOIN u ON u.k=d.k';
+EXECUTE stmt;
+UPDATE u SET val=101 WHERE k=1;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+--echo # A,B,A,A,B: a replay updates the native last-key cache as well.
+TRUNCATE d;
+INSERT INTO d VALUES (1,1,0),(2,2,0),(3,1,0),(4,1,0),(5,2,0);
+FLUSH SESSION STATUS;
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+
+--echo # Unique driving keys have no reuse. A composite prefix may repeat.
+CREATE TABLE purchases (customer INT NOT NULL, item INT NOT NULL,
+                        UNIQUE KEY(customer,item)) ENGINE=MyISAM;
+INSERT INTO purchases SELECT 1+seq%5,seq FROM seq_1_to_100;
+ANALYZE TABLE purchases;
+FLUSH SESSION STATUS;
+SELECT COUNT(*) FROM u STRAIGHT_JOIN purchases AS p ON p.customer=u.k;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_miss';
+FLUSH SESSION STATUS;
+SELECT SUM(u.val) FROM purchases AS p IGNORE INDEX FOR JOIN (customer)
+STRAIGHT_JOIN u ON p.customer=u.k;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_hit';
+SET max_join_lookup_cache_size=1;
+FLUSH SESSION STATUS;
+SELECT SUM(u.val) FROM purchases AS p IGNORE INDEX FOR JOIN (customer)
+STRAIGHT_JOIN u ON p.customer=u.k;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_miss';
+SET max_join_lookup_cache_size=default;
+
+--echo # An ordered eq_ref driver already benefits from consecutive reuse.
+FLUSH SESSION STATUS;
+SELECT STRAIGHT_JOIN p.customer,u.val FROM purchases AS p FORCE INDEX(customer)
+JOIN u ON p.customer=u.k ORDER BY p.customer LIMIT 6;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_miss';
+
+FLUSH SESSION STATUS;
+SELECT SUM(u.val) FROM purchases AS p FORCE INDEX(customer)
+STRAIGHT_JOIN u ON p.customer=u.k;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_miss';
+DROP TABLE purchases,u,d;
+--echo # A cyclic dimension can have zero hits in the first two windows.
+CREATE TABLE d(id INT PRIMARY KEY,k INT NOT NULL,KEY(k)) ENGINE=MyISAM;
+INSERT INTO d SELECT seq,seq%512 FROM seq_1_to_4096;
+CREATE TABLE u(k INT PRIMARY KEY,v INT) ENGINE=MyISAM;
+INSERT INTO u SELECT seq-1,seq FROM seq_1_to_1024;
+ANALYZE TABLE d,u PERSISTENT FOR ALL;
+FLUSH SESSION STATUS;
+SELECT SUM(d.id+u.v) FROM d IGNORE INDEX(k) STRAIGHT_JOIN u ON u.k=d.k;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+--echo # Undeclared physical grouping already gets native eq_ref reuse.
+TRUNCATE d;
+INSERT INTO d SELECT seq,(seq-1) DIV 100 FROM seq_1_to_51200;
+ANALYZE TABLE d PERSISTENT FOR ALL;
+FLUSH SESSION STATUS;
+SELECT SUM(d.id+u.v) FROM d IGNORE INDEX(k) STRAIGHT_JOIN u ON u.k=d.k;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+DROP TABLE d,u;
+SET optimizer_switch=default;
+SET join_cache_level=default;

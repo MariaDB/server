@@ -105,8 +105,6 @@ Optimizer_hint_tokenizer::find_keyword(const LEX_CSTRING &str)
     break;
 
   case 8:
-    if ("PRC_JOIN"_Lex_ident_column.streq(str))
-      return TokenID::keyword_PRC_JOIN;
     if ("SEMIJOIN"_Lex_ident_column.streq(str))
       return TokenID::keyword_SEMIJOIN;
     if ("SUBQUERY"_Lex_ident_column.streq(str))
@@ -134,8 +132,6 @@ Optimizer_hint_tokenizer::find_keyword(const LEX_CSTRING &str)
     break;
 
   case 11:
-    if ("NO_PRC_JOIN"_Lex_ident_column.streq(str))
-      return TokenID::keyword_NO_PRC_JOIN;
     if ("NO_SEMIJOIN"_Lex_ident_column.streq(str))
       return TokenID::keyword_NO_SEMIJOIN;
     if ("DUPSWEEDOUT"_Lex_ident_column.streq(str))
@@ -190,11 +186,21 @@ Optimizer_hint_tokenizer::find_keyword(const LEX_CSTRING &str)
       return TokenID::keyword_SPLIT_MATERIALIZED;
     break;
 
+  case 17:
+    if ("JOIN_LOOKUP_CACHE"_Lex_ident_column.streq(str))
+      return TokenID::keyword_JOIN_LOOKUP_CACHE;
+    break;
+
   case 21:
     if ("NO_RANGE_OPTIMIZATION"_Lex_ident_column.streq(str))
       return TokenID::keyword_NO_RANGE_OPTIMIZATION;
     if ("NO_SPLIT_MATERIALIZED"_Lex_ident_column.streq(str))
       return TokenID::keyword_NO_SPLIT_MATERIALIZED;
+    break;
+
+  case 20:
+    if ("NO_JOIN_LOOKUP_CACHE"_Lex_ident_column.streq(str))
+      return TokenID::keyword_NO_JOIN_LOOKUP_CACHE;
     break;
 
   case 26:
@@ -366,12 +372,12 @@ bool Parser::Table_level_hint::resolve(Parse_context *pc) const
     hint_type= SPLIT_MATERIALIZED_HINT_ENUM;
     hint_state= false;
     break;
-  case TokenID::keyword_PRC_JOIN:
-    hint_type= PRC_JOIN_HINT_ENUM;
+  case TokenID::keyword_JOIN_LOOKUP_CACHE:
+    hint_type= JOIN_LOOKUP_CACHE_HINT_ENUM;
     hint_state= true;
     break;
-  case TokenID::keyword_NO_PRC_JOIN:
-    hint_type= PRC_JOIN_HINT_ENUM;
+  case TokenID::keyword_NO_JOIN_LOOKUP_CACHE:
+    hint_type= JOIN_LOOKUP_CACHE_HINT_ENUM;
     hint_state= false;
     break;
   default:

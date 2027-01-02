@@ -1,0 +1,75 @@
+CREATE TABLE d(k INT) ENGINE=MyISAM;
+INSERT INTO d VALUES(1),(2),(1),(2);
+CREATE TABLE f(k INT PRIMARY KEY) ENGINE=MyISAM;
+INSERT INTO f SELECT seq FROM seq_1_to_100;
+SET join_cache_level=0;
+FLUSH GLOBAL STATUS;
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ COUNT(*) FROM d STRAIGHT_JOIN f ON d.k=f.k;
+COUNT(*)
+4
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	1
+connect  second,localhost,root,,test;
+SET join_cache_level=0;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	0
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ COUNT(*) FROM d STRAIGHT_JOIN f ON d.k=f.k;
+COUNT(*)
+4
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	1
+SHOW GLOBAL STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	2
+disconnect second;
+connection default;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	1
+SHOW GLOBAL STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	2
+FLUSH SESSION STATUS;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	0
+SHOW GLOBAL STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	2
+# Execution creates a cache even when the outer filter rejects every row.
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ COUNT(*) FROM d STRAIGHT_JOIN f ON d.k=f.k
+WHERE d.k>100;
+COUNT(*)
+0
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	1
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_miss';
+Variable_name	Value
+Join_lookup_cache_miss	0
+# Each prepared execution starts with an empty cache.
+PREPARE st FROM 'SELECT /*+ JOIN_LOOKUP_CACHE(f) */ COUNT(*) FROM d STRAIGHT_JOIN f ON d.k=f.k';
+FLUSH SESSION STATUS;
+EXECUTE st;
+COUNT(*)
+4
+EXECUTE st;
+COUNT(*)
+4
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	2
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_miss';
+Variable_name	Value
+Join_lookup_cache_miss	4
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_hit';
+Variable_name	Value
+Join_lookup_cache_hit	4
+DEALLOCATE PREPARE st;
+DROP TABLE d,f;
+SET join_cache_level=default;

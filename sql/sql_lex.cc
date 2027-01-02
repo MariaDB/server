@@ -3140,6 +3140,7 @@ void st_select_lex_unit::init_query()
   describe= 0;
   cloned_from= 0;
   columns_are_renamed= 0;
+  lifted_from_exists= false;
 }
 
 void st_select_lex::init_query()
@@ -3483,6 +3484,14 @@ void st_select_lex_node::exclude()
 }
 
 
+bool st_select_lex_unit::has_exists_origin() const
+{
+  return lifted_from_exists ||
+         (item && (item->is_exists_predicate() ||
+                   (item->substype() == Item_subselect::IN_SUBS &&
+                    static_cast<Item_in_subselect*>(item)->exists_transformed)));
+}
+
 /*
   Exclude level of current unit from tree of SELECTs
 
@@ -3514,6 +3523,9 @@ void st_select_lex_unit::exclude_level()
       if (u->fake_select_lex &&
           u->fake_select_lex->context.outer_context == &sl->context)
         u->fake_select_lex->context.outer_context= &sl->outer_select()->context;
+      // A semi-join pullout can remove the last link to an EXISTS unit.
+      if (has_exists_origin())
+        u->lifted_from_exists= true;
       u->master= master;
       last= (SELECT_LEX_UNIT**)&(u->next);
     }

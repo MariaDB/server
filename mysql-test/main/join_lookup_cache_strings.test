@@ -1,0 +1,37 @@
+# Check counters for one execution, also under --ps-protocol.
+--disable_ps2_protocol
+--source include/have_sequence.inc
+SET join_cache_level=0, optimizer_switch='join_lookup_cache=off';
+CREATE TABLE d(id INT, k VARCHAR(32)) ENGINE=MyISAM
+  CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+CREATE TABLE f(k VARCHAR(32), v INT, KEY(k)) ENGINE=MyISAM
+  CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+INSERT INTO d VALUES (1,'abc'),(2,'ABC'),(3,NULL),(4,'abc   '),
+  (5,NULL),(6,'abc'),(7,'ABC'),(8,'missing'),(9,'missing');
+INSERT INTO f SELECT seq,seq FROM seq_1_to_100;
+INSERT INTO f VALUES ('ABC',101),('abc ',102),(NULL,103),(NULL,104);
+let $q= d.id,f.v FROM d STRAIGHT_JOIN f;
+let $end= ORDER BY d.id,f.v;
+eval SELECT $q ON d.k=f.k $end;
+FLUSH SESSION STATUS;
+eval SELECT /*+ JOIN_LOOKUP_CACHE(f) */ $q ON d.k=f.k $end;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+eval SELECT $q ON d.k<=>f.k $end;
+FLUSH SESSION STATUS;
+eval SELECT /*+ JOIN_LOOKUP_CACHE(f) */ $q ON d.k<=>f.k $end;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+--echo # A collation-equivalent group can alternate byte-distinct probes.
+CREATE TABLE x(k VARCHAR(32) NOT NULL, KEY(k)) ENGINE=MyISAM
+  CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+CREATE TABLE y(k VARCHAR(32) PRIMARY KEY, v INT) ENGINE=MyISAM
+  CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+INSERT INTO x SELECT IF(seq%2,'a','A') FROM seq_1_to_1024;
+INSERT INTO y SELECT seq,seq FROM seq_1_to_100;
+INSERT INTO y VALUES('a',101);
+ANALYZE TABLE x,y PERSISTENT FOR ALL;
+SET optimizer_switch='join_lookup_cache=on';
+FLUSH SESSION STATUS;
+SELECT SUM(y.v) FROM x FORCE INDEX(k) STRAIGHT_JOIN y ON x.k=y.k;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+DROP TABLE d,f,x,y;
+SET join_cache_level=default, optimizer_switch=default;

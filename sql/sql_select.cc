@@ -71,7 +71,7 @@
 #include "derived_handler.h"
 #include "opt_hints.h"
 #include "opt_group_by_cardinality.h"
-#include "partial_result_cache.h"
+#include "join_lookup_cache.h"
 
 /*
   A key part number that means we're using a fulltext scan.
@@ -237,7 +237,7 @@ static int join_read_const(JOIN_TAB *tab);
 static int join_read_key(JOIN_TAB *tab);
 static void join_read_key_unlock_row(st_join_table *tab);
 static void join_const_unlock_row(JOIN_TAB *tab);
-int join_read_always_key(JOIN_TAB *tab);
+static int join_read_always_key(JOIN_TAB *tab);
 static int join_read_last_key(JOIN_TAB *tab);
 static int join_no_more_records(READ_RECORD *info);
 static int join_read_next(READ_RECORD *info);
@@ -246,7 +246,7 @@ static int join_init_quick_read_record(JOIN_TAB *tab);
 static quick_select_return test_if_quick_select(JOIN_TAB *tab);
 static int test_if_use_dynamic_range_scan(JOIN_TAB *join_tab);
 static int join_read_first(JOIN_TAB *tab);
-int join_read_next_same(READ_RECORD *info);
+static int join_read_next_same(READ_RECORD *info);
 static int join_read_last(JOIN_TAB *tab);
 static int join_read_prev_same(READ_RECORD *info);
 static int join_read_prev(READ_RECORD *info);
@@ -3581,6 +3581,10 @@ int JOIN::optimize_stage2()
   init_join_cache_and_keyread();
 
   if (init_range_rowid_filters())
+    DBUG_RETURN(1);
+
+  // Only now are the probe order and all join buffer decisions final.
+  if (setup_join_lookup_caches(this))
     DBUG_RETURN(1);
 
   error= 0;
@@ -15791,6 +15795,8 @@ void set_join_cache_denial(JOIN_TAB *join_tab)
 
 void rr_unlock_row(st_join_table *tab)
 {
+  if (tab->join_lookup_cache && jlc_replaying(tab->join_lookup_cache))
+    return;
   READ_RECORD *info= &tab->read_record;
   info->table->file->unlock_row();
 }
@@ -16849,15 +16855,6 @@ make_join_readinfo(JOIN *join, ulonglong options, uint no_jbuf_after)
       abort();
       /* purecov: end */
     }
-
-    /*
-      Decide on the partial result cache after index condition pushdown.
-      A pushed condition can reference columns of earlier tables, and rows
-      cached under one ref key for one row of those tables need not satisfy
-      it for another row with the same key.
-    */
-    if (setup_partial_result_cache(tab, first_tab, jcl))
-      return TRUE;
     tab->cached_pfs_batch_update= tab->pfs_batch_update();
 
     DBUG_EXECUTE("where",
@@ -17046,8 +17043,7 @@ void JOIN_TAB::cleanup()
     cache->free();
     cache= 0;
   }
-  free_partial_result_cache(partial_result_cache);
-  partial_result_cache= NULL;
+  free_join_lookup_cache();
   limit= 0;
   // Free select that was created for filesort outside of create_sort_index
   if (filesort && filesort->select && !filesort->own_select)
@@ -25696,13 +25692,22 @@ int join_read_key2(THD *thd, JOIN_TAB *tab, TABLE *table, TABLE_REF *table_ref)
     */
     if (tab && tab->ref.has_record && tab->ref.use_count == 0)
     {
-      tab->read_record.table->file->unlock_row();
+      if (!tab->join_lookup_cache || !jlc_replaying(tab->join_lookup_cache))
+        tab->read_record.table->file->unlock_row();
       table_ref->has_record= FALSE;
     }
-    error=table->file->ha_index_read_map(table->record[0],
-                                  table_ref->key_buff,
-                                  make_prev_keypart_map(table_ref->key_parts),
-                                  HA_READ_KEY_EXACT);
+    // Preserve the one-row cache above. Only changed keys reach JLC.
+    if (tab && tab->join_lookup_cache)
+    {
+      error= jlc_index_read(tab);
+      table_ref->has_record= false;
+      table_ref->use_count= 0;
+    }
+    else
+      error= table->file->ha_index_read_map(table->record[0],
+                                            table_ref->key_buff,
+                                            make_prev_keypart_map(table_ref->key_parts),
+                                            HA_READ_KEY_EXACT);
     if (unlikely(error) &&
         error != HA_ERR_KEY_NOT_FOUND && error != HA_ERR_END_OF_FILE)
       return report_error(table, error);
@@ -25772,7 +25777,7 @@ join_const_unlock_row(JOIN_TAB *tab)
     1  - Error
 */
 
-int
+static int
 join_read_always_key(JOIN_TAB *tab)
 {
   int error;
@@ -25798,10 +25803,13 @@ join_read_always_key(JOIN_TAB *tab)
     report_error(table,error);
     return -1;
   }
-  if ((error= table->file->ha_index_read_map(table->record[0],
-                                             tab->ref.key_buff,
-                                             make_prev_keypart_map(tab->ref.key_parts),
-                                             HA_READ_KEY_EXACT)))
+  // Only ordinary forward ref reads are eligible here. In particular,
+  // test_if_skip_sort_order can replace readers on the first table.
+  error= tab->join_lookup_cache ? jlc_index_read(tab) :
+    table->file->ha_index_read_map(table->record[0], tab->ref.key_buff,
+                                   make_prev_keypart_map(tab->ref.key_parts),
+                                   HA_READ_KEY_EXACT);
+  if (error)
   {
     if (error != HA_ERR_KEY_NOT_FOUND && error != HA_ERR_END_OF_FILE)
       return report_error(table, error);
@@ -25874,16 +25882,17 @@ join_no_more_records(READ_RECORD *info __attribute__((unused)))
 }
 
 
-int
+static int
 join_read_next_same(READ_RECORD *info)
 {
   int error;
   TABLE *table= info->table;
   JOIN_TAB *tab=table->reginfo.join_tab;
 
-  if (unlikely((error= table->file->ha_index_next_same(table->record[0],
-                                                       tab->ref.key_buff,
-                                                       tab->ref.key_length))))
+  error= tab->join_lookup_cache ? jlc_index_next_same(tab) :
+    table->file->ha_index_next_same(table->record[0], tab->ref.key_buff,
+                                    tab->ref.key_length);
+  if (unlikely(error))
   {
     if (error != HA_ERR_END_OF_FILE)
       return report_error(table, error);
@@ -31845,15 +31854,15 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
       if (cache->save_explain_data(&eta->bka_type))
         return 1;
     }
-    if (partial_result_cache_eligible)
+    if (join_lookup_cache)
     {
-      eta->push_extra(ET_USING_PARTIAL_RESULT_CACHE);
-      eta->partial_result_cache_estimated_hit_ratio=
-        partial_result_cache_estimated_hit_ratio;
-      eta->partial_result_cache_estimated_saved_cost=
-        partial_result_cache_estimated_saved_cost;
-      set_partial_result_cache_stats(partial_result_cache,
-                                     &eta->partial_result_cache_stats);
+      eta->push_extra(ET_USING_JOIN_LOOKUP_CACHE);
+      eta->join_lookup_cache_estimated_hit_ratio=
+        join_lookup_cache_estimated_hit_ratio;
+      eta->join_lookup_cache_estimated_net_savings=
+        join_lookup_cache_estimated_net_savings;
+      set_join_lookup_cache_stats(join_lookup_cache,
+                                  &eta->join_lookup_cache_stats);
     }
   }
 

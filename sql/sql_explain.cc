@@ -1842,12 +1842,12 @@ void Explain_table_access::tag_to_json(Json_writer *writer,
     case ET_USING_JOIN_BUFFER:
       /* Do nothing. Join buffer is handled differently */
       break;
-    case ET_USING_PARTIAL_RESULT_CACHE:
-      writer->add_member("using_partial_result_cache").add_bool(true);
-      writer->add_member("partial_result_cache_estimated_hit_ratio").
-        add_double(partial_result_cache_estimated_hit_ratio);
-      writer->add_member("partial_result_cache_estimated_saved_cost").
-        add_double(partial_result_cache_estimated_saved_cost);
+    case ET_USING_JOIN_LOOKUP_CACHE:
+      writer->add_member("using_join_lookup_cache").add_bool(true);
+      writer->add_member("join_lookup_cache_estimated_hit_ratio").
+        add_double(join_lookup_cache_estimated_hit_ratio);
+      writer->add_member("join_lookup_cache_estimated_net_savings").
+        add_double(join_lookup_cache_estimated_net_savings);
       break;
     case ET_START_TEMPORARY:
     case ET_END_TEMPORARY:
@@ -2296,29 +2296,31 @@ void Explain_table_access::print_explain_json(Explain_query *query,
       writer->add_null();
   }
 
-  bool using_partial_result_cache= false;
+  bool using_join_lookup_cache= false;
   for (int i=0; i < (int)extra_tags.elements(); i++)
   {
     enum explain_extra_tag tag= extra_tags.at(i);
-    if (tag == ET_USING_PARTIAL_RESULT_CACHE)
-      using_partial_result_cache= true;
+    if (tag == ET_USING_JOIN_LOOKUP_CACHE)
+      using_join_lookup_cache= true;
     tag_to_json(writer, tag);
   }
 
-  if (is_analyze && using_partial_result_cache)
+  if (is_analyze && using_join_lookup_cache)
   {
-    writer->add_member("r_partial_result_cache_hits").
-      add_ull(partial_result_cache_stats.hit);
-    writer->add_member("r_partial_result_cache_misses").
-      add_ull(partial_result_cache_stats.miss);
-    writer->add_member("r_partial_result_cache_rows_cached").
-      add_ull(partial_result_cache_stats.rows_cached);
-    writer->add_member("r_partial_result_cache_rows_replayed").
-      add_ull(partial_result_cache_stats.rows_replayed);
-    writer->add_member("r_partial_result_cache_bypass").
-      add_ull(partial_result_cache_stats.bypass);
-    writer->add_member("r_partial_result_cache_mem_used").
-      add_ull(partial_result_cache_stats.mem_used);
+    writer->add_member("r_join_lookup_cache_hits").
+      add_ull(join_lookup_cache_stats.hit);
+    writer->add_member("r_join_lookup_cache_misses").
+      add_ull(join_lookup_cache_stats.miss);
+    writer->add_member("r_join_lookup_cache_rows_cached").
+      add_ull(join_lookup_cache_stats.rows_cached);
+    writer->add_member("r_join_lookup_cache_rows_replayed").
+      add_ull(join_lookup_cache_stats.rows_replayed);
+    writer->add_member("r_join_lookup_cache_bypass").
+      add_ull(join_lookup_cache_stats.bypass);
+    writer->add_member("r_join_lookup_cache_full").
+      add_ull(join_lookup_cache_stats.full);
+    writer->add_member("r_join_lookup_cache_mem_used").
+      add_ull(join_lookup_cache_stats.mem_used);
   }
   
   if (full_scan_on_null_key)
@@ -2460,7 +2462,7 @@ const LEX_CSTRING extra_tag_text[]=
   { STRING_WITH_LEN("FirstMatch") },               // special handling
 
   { STRING_WITH_LEN("Using join buffer") },        // special handling
-  { STRING_WITH_LEN("Using partial result cache") },
+  { STRING_WITH_LEN("Using join lookup cache") },
 
   { STRING_WITH_LEN("Const row not found") },
   { STRING_WITH_LEN("Unique row not found") },

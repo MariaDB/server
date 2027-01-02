@@ -273,15 +273,6 @@ explain select * from t1 where pk1 != 0  and key1 = 1	{
               {
                 "table": "t1",
                 "index_condition": "t1.pk1 <> 0"
-              },
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
               }
             ]
           }

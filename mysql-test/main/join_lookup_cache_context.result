@@ -1,0 +1,27 @@
+SET join_cache_level=0,optimizer_switch='join_lookup_cache=on';
+SET max_join_lookup_cache_size=12345;
+CREATE TABLE d(k INT) ENGINE=MyISAM;
+INSERT INTO d VALUES(1),(2),(1),(2);
+CREATE TABLE u(k INT PRIMARY KEY,v INT) ENGINE=MyISAM;
+INSERT INTO u SELECT seq,seq FROM seq_1_to_100;
+SET optimizer_record_context=ON;
+SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+EXPLAIN SELECT /*+ JOIN_LOOKUP_CACHE(u) */ SUM(v) FROM d STRAIGHT_JOIN u ON u.k=d.k;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	d	ALL	NULL	NULL	NULL	NULL	#	Using where
+1	SIMPLE	u	eq_ref	PRIMARY	PRIMARY	4	test.d.k	#	
+SELECT context INTO DUMPFILE "../../tmp/jlc.sql" FROM information_schema.optimizer_context;
+SET optimizer_record_context=OFF;
+DROP TABLE d,u;
+SET max_join_lookup_cache_size=default, optimizer_switch=default;
+SET optimizer_replay_context='opt_context';
+SELECT @@transaction_isolation,@@max_join_lookup_cache_size,@@optimizer_switch LIKE '%join_lookup_cache=on%' AS enabled;
+@@transaction_isolation	@@max_join_lookup_cache_size	enabled
+READ-UNCOMMITTED	12345	1
+EXPLAIN SELECT /*+ JOIN_LOOKUP_CACHE(u) */ SUM(v) FROM d STRAIGHT_JOIN u ON u.k=d.k;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	d	ALL	NULL	NULL	NULL	NULL	#	Using where
+1	SIMPLE	u	eq_ref	PRIMARY	PRIMARY	4	test.d.k	#	
+SET optimizer_replay_context=NULL;
+DROP TABLE d,u;
+SET transaction_isolation=default,join_cache_level=default,max_join_lookup_cache_size=default,optimizer_switch=default;

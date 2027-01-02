@@ -1,0 +1,44 @@
+# Check counters for one execution, also under --ps-protocol.
+--disable_ps2_protocol
+--source include/have_sequence.inc
+SET join_cache_level=0,optimizer_switch='join_lookup_cache=on,mrr=off';
+CREATE TABLE d(id INT PRIMARY KEY,k INT NOT NULL,c INT NOT NULL,KEY(k),KEY(c,k)) ENGINE=MyISAM;
+INSERT INTO d SELECT seq,seq%32,seq%3 FROM seq_1_to_4096;
+CREATE TABLE u(k INT PRIMARY KEY,v INT NOT NULL) ENGINE=MyISAM;
+INSERT INTO u SELECT seq-1,seq FROM seq_1_to_1000;
+ANALYZE TABLE d,u PERSISTENT FOR ALL;
+--echo # Ordered range and ref already reuse consecutive keys.
+FLUSH SESSION STATUS;
+SELECT SUM(u.v+d.id) FROM d FORCE INDEX(k) STRAIGHT_JOIN u ON d.k=u.k WHERE d.k BETWEEN 1 AND 8;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+FLUSH SESSION STATUS;
+SELECT SUM(u.v+d.id) FROM d FORCE INDEX(c) STRAIGHT_JOIN u ON d.k=u.k WHERE d.c=1;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+--echo # Grouping on ordered input versus grouping and sorting after the join.
+SET optimizer_switch='mrr=on,mrr_cost_based=off';
+FLUSH SESSION STATUS;
+SELECT SUM(u.v+d.id) FROM d FORCE INDEX(k) STRAIGHT_JOIN u ON d.k=u.k WHERE d.k BETWEEN 1 AND 8;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+SET optimizer_switch='mrr=off';
+FLUSH SESSION STATUS;
+SELECT d.k,SUM(u.v) FROM d FORCE INDEX(k) STRAIGHT_JOIN u ON d.k=u.k GROUP BY d.k ORDER BY d.k LIMIT 3;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+FLUSH SESSION STATUS;
+SELECT d.k,SUM(u.v+d.id) FROM d IGNORE INDEX(k,c) STRAIGHT_JOIN u ON d.k=u.k GROUP BY d.k ORDER BY d.k LIMIT 3;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_hit';
+FLUSH SESSION STATUS;
+SELECT d.id,u.v FROM d IGNORE INDEX(k,c) STRAIGHT_JOIN u ON d.k=u.k ORDER BY d.k,u.v+d.id LIMIT 5;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_hit';
+--echo # Constant leading part plus a single driving field.
+CREATE TABLE f(tenant INT,k INT,v INT,PRIMARY KEY(tenant,k)) ENGINE=MyISAM;
+INSERT INTO f SELECT 1,k,v FROM u;
+INSERT INTO f SELECT 2,k,v+1 FROM u;
+ANALYZE TABLE f;
+FLUSH SESSION STATUS;
+SELECT SUM(f.v+d.id) FROM d IGNORE INDEX(k,c) STRAIGHT_JOIN f ON f.tenant=1 AND d.k=f.k;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_hit';
+FLUSH SESSION STATUS;
+SELECT SUM(f.v+d.id) FROM d IGNORE INDEX(k,c) STRAIGHT_JOIN f ON f.tenant=d.c AND d.k=f.k;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+DROP TABLE d,u,f;
+SET optimizer_switch=default, join_cache_level=default;
