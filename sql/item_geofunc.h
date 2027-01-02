@@ -1390,6 +1390,8 @@ public:
   bool fix_length_and_dec(THD *thd) override
   {
     fix_length_and_charset(UINT_MAX32, default_charset());
+    // An invalid argument gives an error and NULL, in any sql_mode
+    set_maybe_null();
     return FALSE;
   }
   LEX_CSTRING func_name_cstring() const override
@@ -1415,6 +1417,12 @@ public:
   Item_func_latlongfromgeohash(THD *thd, Item *a, bool start_on_even_bit_arg)
       : Item_real_func(thd, a),
         decode_longitude(start_on_even_bit_arg) {}
+  bool fix_length_and_dec(THD *thd) override
+  {
+    // An invalid argument gives an error and NULL, even for NOT NULL columns
+    set_maybe_null();
+    return Item_real_func::fix_length_and_dec(thd);
+  }
   double val_real() override;
   static bool is_invalid_geohash_field(const enum_field_types field_type);
   static bool decode_geohash(String *geohash, double *result_latitude,
