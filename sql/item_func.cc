@@ -3279,6 +3279,21 @@ longlong Item_func_locate::val_int()
                                       b->ptr(), b->length(),
                                       &match, 1))
     return 0;
+  if (cmp_collation.collation == &my_charset_bin)
+  {
+    /*
+      match.mb_len is in bytes, but the position is in characters of the
+      searched string. If the match starts inside a character, this character
+      is not counted, and the result is its position.
+    */
+    MY_STRCOPY_STATUS status;
+    const char *from= a->ptr() + start;
+    return (longlong) a->charset()->well_formed_char_length(from,
+                                                            from + match.end,
+                                                            match.end,
+                                                            &status) +
+           start0 + 1;
+  }
   return (longlong) match.mb_len + start0 + 1;
 }
 
