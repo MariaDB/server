@@ -3082,6 +3082,21 @@ SELECT 1 /* doesn't throw error */;
 
 --rmdir $srcdir
 
+--echo # MDEV-42328: Bind integers with --PS_bind
+CREATE TABLE t_ps_bind (n BIGINT);
+--disable_cursor_protocol
+--disable_ps_protocol
+--disable_query_log
+--PS_prepare INSERT INTO t_ps_bind VALUES (?), (?), (?)
+--PS_bind -9 9 4294967296
+--PS_execute
+--PS_close
+--enable_query_log
+--enable_ps_protocol
+--enable_cursor_protocol
+SELECT n FROM t_ps_bind ORDER BY n;
+DROP TABLE t_ps_bind;
+
 --echo # End of 10.11 tests
 
 # Wait till we reached the initial number of concurrent sessions
