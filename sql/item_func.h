@@ -568,6 +568,11 @@ public:
     {
       return return_type_handler(item);
     }
+    virtual Item_cache *
+      get_cache(THD *thd, const Item_handled_func *item) const
+    {
+      return return_type_handler(item)->Item_get_cache(thd, item);
+    }
     virtual bool fix_length_and_dec(Item_handled_func *) const= 0;
   };
 
@@ -634,6 +639,8 @@ public:
     {
       return return_type_handler(item)->type_handler_for_tmp_table(item);
     }
+    Item_cache *
+      get_cache(THD *thd, const Item_handled_func *item) const override;
     double val_real(Item_handled_func *item) const override
     {
       return Temporal_hybrid(item).to_double();
@@ -835,6 +842,10 @@ public:
   const Type_handler *type_handler() const override
   {
     return m_func_handler->return_type_handler(this);
+  }
+  Item_cache *get_cache(THD *thd) const override
+  {
+    return m_func_handler->get_cache(thd, this);
   }
   Field *create_field_for_create_select(MEM_ROOT *root, TABLE *table) override
   {
