@@ -1,0 +1,97 @@
+#
+# MDEV-43216: Unprivileged user can SET SESSION wsrep_OSU_method=RSU
+#
+# An RSU statement is not replicated and it pauses the node, so an
+# unprivileged user must not be able to run one. A transaction of an
+# unprivileged user holding a metadata lock must not pause the node when
+# a privileged user runs an RSU statement on the same table.
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+--connection node_1
+CREATE DATABASE db1;
+CREATE TABLE db1.t (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO db1.t VALUES (1);
+CREATE TABLE test.victim (id INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE USER ul@localhost;
+GRANT ALL ON db1.* TO ul@localhost;
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 1 FROM mysql.db WHERE User = 'ul' AND Db = 'db1'
+--source include/wait_condition.inc
+
+--echo #
+--echo # User ul has all privileges on db1, but neither wsrep_on nor RSU
+--echo # is available to it.
+--echo #
+--connect (ul_a, 127.0.0.1, ul, , db1, $NODE_MYPORT_1)
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+SET SESSION wsrep_on= OFF;
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+SET SESSION wsrep_OSU_method= RSU;
+SELECT @@session.wsrep_OSU_method;
+
+--echo #
+--echo # ul holds a metadata lock on its table with an open transaction.
+--echo #
+--connect (ul_b, 127.0.0.1, ul, , db1, $NODE_MYPORT_1)
+BEGIN;
+SELECT COUNT(*) FROM t;
+
+--echo #
+--echo # A privileged user runs an RSU ALTER on that table. It waits for
+--echo # the lock.
+--echo #
+--connect (root_rsu, 127.0.0.1, root, , db1, $NODE_MYPORT_1)
+SET SESSION wsrep_OSU_method= RSU;
+--send ALTER TABLE t ADD COLUMN c INT
+
+# Observers on node_1 must not use wsrep_sync_wait: a causal wait would
+# itself block on a paused node and hide where the block happens.
+--connection node_1
+SET SESSION wsrep_sync_wait= 0;
+--let $wait_condition= SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE STATE = 'Waiting for table metadata lock' AND INFO LIKE 'ALTER TABLE t ADD COLUMN%'
+--source include/wait_condition.inc
+
+--echo #
+--echo # While it waits node_1 is neither desynced nor paused: it applies
+--echo # what node_2 commits, and commits local writes.
+--echo #
+SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_state_comment';
+--connection node_2
+INSERT INTO test.victim VALUES (100);
+--connection node_1
+--let $wait_condition= SELECT COUNT(*) = 1 FROM test.victim
+--source include/wait_condition.inc
+INSERT INTO test.victim VALUES (200);
+SELECT COUNT(*) FROM test.victim;
+
+--echo #
+--echo # ul can not delay the RSU ALTER beyond its transaction.
+--echo #
+--connection ul_b
+COMMIT;
+--connection root_rsu
+--reap
+
+--connection node_1
+--let $wait_condition= SELECT VARIABLE_VALUE = 'Synced' FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_state_comment'
+--source include/wait_condition.inc
+SELECT COUNT(*) FROM test.victim;
+
+--echo #
+--echo # The RSU ALTER was applied on node_1 only.
+--echo #
+SELECT COUNT(*) = 2 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'db1' AND TABLE_NAME = 't';
+--connection node_2
+SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'db1' AND TABLE_NAME = 't';
+
+--connection node_1
+--disconnect ul_a
+--disconnect ul_b
+--disconnect root_rsu
+DROP USER ul@localhost;
+DROP DATABASE db1;
+DROP TABLE test.victim;

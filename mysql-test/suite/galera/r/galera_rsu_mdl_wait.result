@@ -1,0 +1,93 @@
+connection node_2;
+connection node_1;
+connection node_1;
+call mtr.add_suppression("WSREP: ALTER TABLE isolation failure");
+connection node_1;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE victim (id INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1);
+#
+# A transaction holds a metadata lock on t1.
+#
+connect  holder, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+BEGIN;
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+1
+#
+# An RSU ALTER of t1 has to wait for it.
+#
+connect  rsu, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_OSU_method= RSU;
+ALTER TABLE t1 ADD COLUMN c INT;
+connection node_1;
+SET SESSION wsrep_sync_wait= 0;
+#
+# node_1 has not been desynced or paused.
+#
+SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_state_comment';
+VARIABLE_VALUE
+Synced
+#
+# New statements on t1 queue behind the ALTER.
+#
+connect  late, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_sync_wait= 0;
+SELECT COUNT(*) FROM t1;
+connection node_1;
+#
+# node_1 keeps applying what node_2 commits, and commits local writes
+# to other tables.
+#
+connection node_2;
+INSERT INTO victim VALUES (100);
+connection node_1;
+INSERT INTO victim VALUES (200);
+SELECT COUNT(*) FROM victim;
+COUNT(*)
+2
+#
+# The holder ends its transaction. The ALTER and the queued SELECT
+# complete.
+#
+connection holder;
+COMMIT;
+connection rsu;
+connection late;
+COUNT(*)
+1
+connection node_1;
+SELECT COUNT(*) = 2 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't1';
+COUNT(*) = 2
+1
+#
+# The RSU ALTER was not replicated.
+#
+connection node_2;
+SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't1';
+COUNT(*) = 1
+1
+#
+# With lock_wait_timeout exceeded the ALTER fails, and the node was
+# never paused.
+#
+connection holder;
+BEGIN;
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+1
+connection rsu;
+SET SESSION lock_wait_timeout= 1;
+ALTER TABLE t1 ADD COLUMN d INT;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+connection node_1;
+SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_state_comment';
+VARIABLE_VALUE
+Synced
+connection holder;
+COMMIT;
+connection node_1;
+disconnect holder;
+disconnect rsu;
+disconnect late;
+DROP TABLE t1, victim;

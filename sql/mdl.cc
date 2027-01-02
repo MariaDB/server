@@ -175,6 +175,10 @@ public:
   void destroy();
   MDL_lock *find_or_insert(LF_PINS *pins, const MDL_key *key);
   unsigned long get_lock_owner(LF_PINS *pins, const MDL_key *key);
+#ifdef WITH_WSREP
+  bool wsrep_has_client_tickets(LF_PINS *pins, const MDL_key *key,
+                                const MDL_context *except);
+#endif /* WITH_WSREP */
   void remove(LF_PINS *pins, MDL_lock *lock);
   LF_PINS *get_pins() { return lf_hash_get_pins(&m_locks); }
 private:
@@ -918,6 +922,41 @@ MDL_map::get_lock_owner(LF_PINS *pins, const MDL_key *mdl_key)
   }
   return res;
 }
+
+
+#ifdef WITH_WSREP
+/**
+  Check if a lock identified by the key has a granted or a waiting ticket
+  of a wsrep client thread, which does not belong to the context "except".
+
+  Used to drain client threads from a table before an RSU operation,
+  see wsrep_rsu_gate_drain().
+*/
+
+bool
+MDL_map::wsrep_has_client_tickets(LF_PINS *pins, const MDL_key *mdl_key,
+                                  const MDL_context *except)
+{
+  bool res= false;
+  MDL_lock *lock= (MDL_lock*) lf_hash_search(&m_locks, pins, mdl_key->ptr(),
+                                             mdl_key->length());
+  if (lock)
+  {
+    mysql_prlock_rdlock(&lock->m_rwlock);
+    for (const auto &ticket : lock->m_granted)
+      if (ticket.get_ctx() != except &&
+          wsrep_rsu_gate_client(ticket.get_ctx()->get_thd()))
+        res= true;
+    for (const auto &ticket : lock->m_waiting)
+      if (ticket.get_ctx() != except &&
+          wsrep_rsu_gate_client(ticket.get_ctx()->get_thd()))
+        res= true;
+    mysql_prlock_unlock(&lock->m_rwlock);
+    lf_hash_search_unpin(pins);
+  }
+  return res;
+}
+#endif /* WITH_WSREP */
 
 
 /**
@@ -2013,6 +2052,17 @@ MDL_context::try_acquire_lock(MDL_request *mdl_request)
 {
   MDL_ticket *ticket;
 
+#ifdef WITH_WSREP
+  if (wsrep_rsu_gate_count.load(std::memory_order_relaxed) &&
+      !wsrep_holds_key(&mdl_request->key) &&
+      wsrep_rsu_gate_blocked(get_thd(), &mdl_request->key))
+  {
+    /* Report a conflict, no ticket. */
+    mdl_request->ticket= NULL;
+    return FALSE;
+  }
+#endif /* WITH_WSREP */
+
   if (try_acquire_lock_impl(mdl_request, &ticket))
     return TRUE;
 
@@ -2292,6 +2342,19 @@ MDL_context::acquire_lock(MDL_request *mdl_request, double lock_wait_timeout)
   DBUG_PRINT("enter", ("lock_type: %s  timeout: %f",
                        mdl_lock_name,
                        lock_wait_timeout));
+
+#ifdef WITH_WSREP
+  /*
+    An RSU operation is draining client threads from the table: do not
+    let a new client thread queue for the lock until the operation is over.
+    A context which has a ticket on the table already is not stopped, it
+    would only block the drain.
+  */
+  if (wsrep_rsu_gate_count.load(std::memory_order_relaxed) &&
+      !wsrep_holds_key(&mdl_request->key) &&
+      wsrep_rsu_gate_wait(get_thd(), &mdl_request->key, lock_wait_timeout))
+    DBUG_RETURN(TRUE);
+#endif /* WITH_WSREP */
 
   if (try_acquire_lock_impl(mdl_request, &ticket))
   {
@@ -3083,6 +3146,39 @@ MDL_context::get_lock_owner(MDL_key *key)
   fix_pins();
   return mdl_locks.get_lock_owner(m_pins, key);
 }
+
+#ifdef WITH_WSREP
+/**
+  Check if this context holds or waits for any ticket on the key, regardless
+  of the lock type and duration.
+*/
+
+bool MDL_context::wsrep_holds_key(const MDL_key *key)
+{
+  for (int i= 0; i < MDL_DURATION_END; i++)
+  {
+    Ticket_iterator it(m_tickets[i]);
+    MDL_ticket *ticket;
+    while ((ticket= it++))
+      if (key->is_equal(&ticket->m_lock->key))
+        return true;
+  }
+  return false;
+}
+
+
+/**
+  Check if a context other than this one, which belongs to a wsrep client
+  thread, holds or waits for a lock on the key.
+*/
+
+bool MDL_context::wsrep_has_client_tickets(const MDL_key *key)
+{
+  if (fix_pins())
+    return false;
+  return mdl_locks.wsrep_has_client_tickets(m_pins, key, this);
+}
+#endif /* WITH_WSREP */
 
 
 /**

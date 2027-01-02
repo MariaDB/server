@@ -299,6 +299,8 @@ extern mysql_cond_t  COND_wsrep_slave_threads;
 extern mysql_mutex_t LOCK_wsrep_gtid_wait_upto;
 extern mysql_mutex_t LOCK_wsrep_cluster_config;
 extern mysql_mutex_t LOCK_wsrep_desync;
+extern mysql_mutex_t LOCK_wsrep_rsu_gate;
+extern mysql_cond_t  COND_wsrep_rsu_gate;
 extern mysql_mutex_t LOCK_wsrep_SR_pool;
 extern mysql_mutex_t LOCK_wsrep_SR_store;
 extern mysql_mutex_t LOCK_wsrep_config_state;
@@ -373,6 +375,24 @@ bool wsrep_should_replicate_ddl(THD* thd, const handlerton *hton);
 bool wsrep_should_replicate_ddl_iterate(THD* thd, const TABLE_LIST* table_list);
 
 void wsrep_to_isolation_end(THD *thd);
+
+/*
+  RSU gates. Before an RSU operation pauses the provider it drains local
+  client threads from the target tables: no client thread can queue for a
+  metadata lock on a gated table until the operation is over, and the
+  operation waits for client threads which already use the table to let go
+  of it. Appliers, replayers and TOI threads are never gated.
+*/
+#include <atomic>
+class MDL_key;
+extern std::atomic<uint> wsrep_rsu_gate_count;
+bool wsrep_rsu_gate_client(const THD *thd);
+bool wsrep_rsu_gate_blocked(THD *thd, const MDL_key *key);
+bool wsrep_rsu_gate_wait(THD *thd, const MDL_key *key, double timeout);
+bool wsrep_rsu_gate_begin(THD *thd, const TABLE_LIST *table_list,
+                          const char *db, const char *table);
+bool wsrep_rsu_gate_drain(THD *thd);
+void wsrep_rsu_gate_end(THD *thd);
 
 bool wsrep_append_SR_keys(THD *thd);
 int wsrep_to_buf_helper(

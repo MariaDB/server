@@ -526,6 +526,8 @@ static inline void wsrep_open(THD* thd)
 static inline void wsrep_close(THD* thd)
 {
   DBUG_ENTER("wsrep_close");
+  if (wsrep_rsu_gate_count.load(std::memory_order_relaxed))
+    wsrep_rsu_gate_end(thd);
   if (thd->wsrep_cs().state() != wsrep::client_state::s_none &&
       !thd->internal_transaction())
   {
