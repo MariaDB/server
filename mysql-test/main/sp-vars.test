@@ -2198,3 +2198,220 @@ DELIMITER ;$$
 --echo #
 --echo # End of MDEV-14347 CREATE PROCEDURE returns no error when using an unknown variable
 --echo #
+
+--echo #
+--echo # MDEV-39966: Server crash in make_select() when CALL procedure
+--echo # with DECLARE variable DEFAULT subquery and SET variable = DEFAULT
+--echo #
+
+CREATE TABLE t1 (a INT);
+
+# Original reproducer: empty table, populated table, repeated CALLs
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE v INT DEFAULT (SELECT * FROM t1);
+  SET v = DEFAULT;
+  SELECT v;
+END;
+$$
+DELIMITER ;$$
+
+CALL p1();
+CALL p1();
+INSERT INTO t1 VALUES (42);
+CALL p1();
+CALL p1();
+DROP PROCEDURE p1;
+
+# Table modified between DECLARE and SET v = DEFAULT
+DELETE FROM t1;
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE v INT DEFAULT (SELECT a FROM t1);
+  SELECT v AS v1;
+  INSERT INTO t1 VALUES (77);
+  SET v = DEFAULT;
+  SELECT v AS v2;
+END;
+$$
+DELIMITER ;$$
+CALL p1();
+DROP PROCEDURE p1;
+
+# DDL invalidating SET v = DEFAULT (reparsing)
+DELETE FROM t1;
+INSERT INTO t1 VALUES (5);
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE v INT DEFAULT (SELECT a FROM t1);
+  SET v = 0;
+  SET v = DEFAULT;
+  SELECT v;
+END;
+$$
+DELIMITER ;$$
+CALL p1();
+ALTER TABLE t1 ADD b INT DEFAULT 1;
+CALL p1();
+ALTER TABLE t1 DROP b;
+CALL p1();
+DROP PROCEDURE p1;
+
+# Table-less subquery DEFAULT (SELECT 1)
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE v INT DEFAULT (SELECT 1);
+  SET v = 99;
+  SET v = DEFAULT;
+  SELECT v;
+END;
+$$
+DELIMITER ;$$
+CALL p1();
+CALL p1();
+DROP PROCEDURE p1;
+
+# Stored function in DEFAULT and SET v = DEFAULT inside a stored function
+CREATE FUNCTION f_val() RETURNS INT RETURN (SELECT a FROM t1);
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE v INT DEFAULT f_val();
+  SET v = 0;
+  SET v = DEFAULT;
+  SELECT v;
+END;
+$$
+CREATE FUNCTION f_def() RETURNS INT
+BEGIN
+  DECLARE v INT DEFAULT (SELECT a FROM t1);
+  SET v = 0;
+  SET v = DEFAULT;
+  RETURN v;
+END;
+$$
+DELIMITER ;$$
+CALL p1();
+CALL p1();
+SELECT f_def();
+SELECT f_def();
+DROP PROCEDURE p1;
+DROP FUNCTION f_def;
+DROP FUNCTION f_val;
+
+# Trigger with SET v = DEFAULT (NEW.col and subquery)
+CREATE TABLE t2 (x INT, y INT);
+DELIMITER $$;
+CREATE TRIGGER tr_t2 BEFORE INSERT ON t2 FOR EACH ROW
+BEGIN
+  DECLARE v1 INT DEFAULT NEW.x;
+  DECLARE v2 INT DEFAULT (SELECT a FROM t1);
+  SET v1 = 0, v2 = 0;
+  SET v1 = DEFAULT;
+  SET v2 = DEFAULT;
+  SET NEW.y = v1 + v2;
+END;
+$$
+DELIMITER ;$$
+INSERT INTO t2 (x) VALUES (10), (20);
+SELECT * FROM t2 ORDER BY x;
+DROP TRIGGER tr_t2;
+DROP TABLE t2;
+
+# Variable shadowing across nested blocks resolves in declaration scope
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE a INT DEFAULT 10;
+  DECLARE v INT DEFAULT a + 1;
+  BEGIN
+    DECLARE a INT DEFAULT 99;
+    SET v = 0;
+    SET v = DEFAULT;
+  END;
+  SELECT v;
+END;
+$$
+DELIMITER ;$$
+CALL p1();
+DROP PROCEDURE p1;
+
+# Multiple variables declared with shared DEFAULT clause
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE v1, v2 INT DEFAULT (SELECT a FROM t1);
+  SET v1 = 99;
+  SET v2 = 88;
+  SET v2 = DEFAULT;
+  SELECT v1, v2;
+END;
+$$
+DELIMITER ;$$
+CALL p1();
+DROP PROCEDURE p1;
+
+# ROW variable with DEFAULT subquery
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE r ROW(a INT, b INT) DEFAULT (SELECT a, a + 1 FROM t1);
+  SET r = (0, 0);
+  SET r = DEFAULT;
+  SELECT r.a, r.b;
+END;
+$$
+DELIMITER ;$$
+CALL p1();
+DROP PROCEDURE p1;
+
+# sql_mode=ORACLE with :=, DEFAULT, and PACKAGE BODY variables
+SET @saved_sql_mode= @@sql_mode;
+SET sql_mode= ORACLE;
+DELIMITER $$;
+CREATE PROCEDURE p1() AS
+  v INT := (SELECT a FROM t1);
+  w INT DEFAULT (SELECT a + 10 FROM t1);
+BEGIN
+  v := 0;
+  w := 0;
+  v := DEFAULT;
+  w := DEFAULT;
+  SELECT v, w FROM DUAL;
+END;
+$$
+CREATE PACKAGE pkg AS
+  PROCEDURE p();
+END;
+$$
+CREATE PACKAGE BODY pkg AS
+  a INT := 10;
+  v INT := (SELECT t1.a FROM t1);
+  w INT := a + 1;
+  PROCEDURE p() AS
+    a INT := 99;
+  BEGIN
+    v := 0;
+    w := 0;
+    v := DEFAULT;
+    w := DEFAULT;
+    SELECT v, w FROM DUAL;
+  END;
+END;
+$$
+DELIMITER ;$$
+CALL p1();
+CALL p1();
+CALL pkg.p();
+CALL pkg.p();
+DROP PROCEDURE p1;
+DROP PACKAGE pkg;
+SET sql_mode= @saved_sql_mode;
+
+DROP TABLE t1;
+
+--echo # End of 11.4 tests

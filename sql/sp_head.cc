@@ -3942,14 +3942,88 @@ Item *sp_head::adjust_assignment_source(THD *thd, Item *val, Item *val2)
 */
 
 bool
+sp_head::parse_default_expr(THD *thd, LEX *lex,
+                            const Sp_rcontext_handler *rh, sp_variable *spv,
+                            Item **val_out, LEX_CSTRING *expr_str_out)
+{
+  StringBuffer<64> sql_query;
+  if (sql_query.append(STRING_WITH_LEN("SELECT ")) ||
+      sql_query.append(spv->default_value_expr))
+    return true;
+
+  Parser_state parser_state;
+  if (parser_state.init(thd, sql_query.c_ptr(), sql_query.length()))
+    return true;
+
+  Parser_state *saved_parser_state= thd->m_parser_state;
+  const char *saved_tmp_query= m_tmp_query;
+  sp_pcontext *saved_spcont= lex->spcont;
+  enum_var_type saved_option_type= lex->option_type;
+  st_trg_chistics saved_trg_chistics= lex->trg_chistics;
+  sql_digest_state *saved_digest= thd->m_digest;
+  PSI_statement_locker *saved_locker= thd->m_statement_psi;
+
+  thd->m_parser_state= NULL;
+  m_tmp_query= sql_query.c_ptr();
+  thd->m_digest= NULL;
+  thd->m_statement_psi= NULL;
+
+  DBUG_ASSERT(thd->lex == lex);
+  lex_start(thd);
+  lex->sphead= this;
+  sp_pcontext empty_ctx;
+  if (rh == &sp_rcontext_handler_local)
+    lex->spcont= spv->default_value_ctx ? spv->default_value_ctx : saved_spcont;
+  else
+    lex->spcont= &empty_ctx;
+  lex->trg_chistics= saved_trg_chistics;
+
+  bool parsing_failed= parse_sql(thd, &parser_state, NULL);
+
+  thd->m_parser_state= saved_parser_state;
+  thd->m_digest= saved_digest;
+  thd->m_statement_psi= saved_locker;
+  if (parsing_failed)
+    return true;
+
+  m_tmp_query= saved_tmp_query;
+  lex->spcont= saved_spcont;
+  lex->option_type= saved_option_type;
+
+  DBUG_ASSERT(lex->sql_command == SQLCOM_SELECT);
+  DBUG_ASSERT(lex->current_select->item_list.elements == 1);
+  *val_out= lex->current_select->item_list.head();
+  lex->sql_command= SQLCOM_SET_OPTION;
+  /*
+    sp_create_assignment_instr() expects the main select on the select stack,
+    matching the state left by sp_create_assignment_lex().
+  */
+  if (lex->push_select(lex->first_select_lex()))
+    return true;
+  *expr_str_out= lex->is_metadata_used() ? spv->default_value_expr :
+                                           empty_clex_str;
+  return *val_out == NULL;
+}
+
+
+bool
 sp_head::set_local_variable(THD *thd, sp_pcontext *spcont,
                             const Sp_rcontext_handler *rh,
                             sp_variable *spv, Item *val, LEX *lex,
                             bool responsible_to_free_lex,
                             const LEX_CSTRING &value_query)
 {
-  if (!(val= adjust_assignment_source(thd, val, spv->default_value)))
-    return true;
+  LEX_CSTRING expr_query= value_query;
+  if (!val)
+  {
+    if (spv->default_value_expr.length)
+    {
+      if (parse_default_expr(thd, lex, rh, spv, &val, &expr_query))
+        return true;
+    }
+    else if (!(val= adjust_assignment_source(thd, NULL, spv->default_value)))
+      return true;
+  }
 
   if (val->walk(&Item::unknown_splocal_processor, false, NULL))
     return true;
@@ -3958,7 +4032,7 @@ sp_head::set_local_variable(THD *thd, sp_pcontext *spcont,
                         sp_instr_set(instructions(), spcont, rh,
                                      spv->offset, val, lex,
                                      responsible_to_free_lex,
-                                     value_query);
+                                     expr_query);
 
   return sp_set == NULL || add_instr(sp_set);
 }

@@ -436,6 +436,9 @@ public:
   add_instr_preturn(THD *thd, sp_pcontext *spcont);
 
   Item *adjust_assignment_source(THD *thd, Item *val, Item *val2);
+  bool parse_default_expr(THD *thd, LEX *lex, const Sp_rcontext_handler *rh,
+                          sp_variable *spv, Item **val_out,
+                          LEX_CSTRING *expr_str_out);
   /**
     @param thd                     - the current thd
     @param spcont                  - the current parse context

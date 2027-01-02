@@ -30,6 +30,8 @@
 /// This class represents a stored program variable or a parameter
 /// (also referenced as 'SP-variable').
 
+class sp_pcontext;
+
 class sp_variable : public Sql_alloc
 {
 public:
@@ -56,6 +58,10 @@ public:
   /// Default value of the SP-variable (if any).
   Item *default_value;
 
+  /// SQL text and declaration parse context of the DEFAULT expression (if any).
+  LEX_CSTRING default_value_expr;
+  sp_pcontext *default_value_ctx;
+
   /// Full type information (field meta-data) of the SP-variable.
   Spvar_definition field_def;
 
@@ -69,7 +75,9 @@ public:
     name(*name_arg),
     mode(MODE_IN),
     offset(offset_arg),
-    default_value(NULL)
+    default_value(NULL),
+    default_value_expr({NULL, 0}),
+    default_value_ctx(NULL)
   { }
   /*
     Find a ROW field by its qualified name.
