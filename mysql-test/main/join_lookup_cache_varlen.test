@@ -1,0 +1,49 @@
+--source include/not_embedded.inc
+--source include/have_sequence.inc
+--source include/have_innodb.inc
+--disable_ps2_protocol
+SET join_cache_level=0, optimizer_switch='join_lookup_cache=off';
+CREATE TABLE d(id INT PRIMARY KEY,k INT NOT NULL,KEY(k)) ENGINE=MyISAM;
+INSERT INTO d SELECT seq,seq%32 FROM seq_1_to_1024;
+CREATE TABLE f(k INT PRIMARY KEY,v VARBINARY(4096),tag INT) ENGINE=MyISAM;
+INSERT INTO f SELECT seq-1,CONCAT('x',seq),seq FROM seq_1_to_100;
+ANALYZE TABLE d,f PERSISTENT FOR ALL;
+SET max_join_lookup_cache_size=8192;
+let $q= SELECT SUM(LENGTH(f.v)+f.tag) FROM d IGNORE INDEX(k) STRAIGHT_JOIN f ON f.k=d.k;
+eval $q;
+SET optimizer_switch='join_lookup_cache=on';
+FLUSH SESSION STATUS;
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+--echo # A stale short average must not truncate longer values.
+UPDATE f SET v=CONCAT(REPEAT('X',4095),CHAR(k)) WHERE k BETWEEN 2 AND 10;
+SET optimizer_switch='join_lookup_cache=off';
+eval $q;
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ SUM(LENGTH(f.v)+f.tag)
+FROM d IGNORE INDEX(k) STRAIGHT_JOIN f ON f.k=d.k;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_full';
+--echo # Repeated long values of equal length must remain distinguishable.
+SET max_join_lookup_cache_size=16384;
+let $check= d.id,f.k,CRC32(f.v),HEX(RIGHT(f.v,1)),f.tag FROM d IGNORE INDEX(k) STRAIGHT_JOIN f ON f.k=d.k WHERE d.id IN (2,3,34,35) ORDER BY d.id;
+eval SELECT $check;
+FLUSH SESSION STATUS;
+eval SELECT /*+ JOIN_LOOKUP_CACHE(f) */ $check;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_hit';
+SET max_join_lookup_cache_size=8192;
+DROP TABLE f;
+--echo # Both prefix sizes, NULL, empty, embedded zero, and a trailing field.
+TRUNCATE d;
+INSERT INTO d VALUES(1,1),(2,2),(3,1),(4,2);
+CREATE TABLE f(k INT,v VARCHAR(40),w VARBINARY(4096),tag INT,KEY(k))
+  ENGINE=InnoDB CHARACTER SET utf8mb4;
+INSERT INTO f SELECT seq,'base','unused',seq FROM seq_3_to_100;
+INSERT INTO f VALUES(1,NULL,'',1),(1,'',NULL,2),(2,'abc',0x410042,3),
+ (2,CONVERT(0xf09f9880 USING utf8mb4),REPEAT('z',300),4);
+let $rows= d.id,f.k,HEX(f.v),LENGTH(f.w),HEX(LEFT(f.w,3)),f.tag FROM d STRAIGHT_JOIN f ON f.k=d.k ORDER BY d.id,f.tag;
+eval SELECT $rows;
+FLUSH SESSION STATUS;
+eval SELECT /*+ JOIN_LOOKUP_CACHE(f) */ $rows;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+DROP TABLE d,f;
+SET max_join_lookup_cache_size=default,join_cache_level=default,optimizer_switch=default;

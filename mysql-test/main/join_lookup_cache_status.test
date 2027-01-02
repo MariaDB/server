@@ -1,0 +1,44 @@
+# Check counters for one execution, also under --ps-protocol.
+--disable_ps2_protocol
+--source include/not_embedded.inc
+--source include/have_sequence.inc
+CREATE TABLE d(k INT) ENGINE=MyISAM;
+INSERT INTO d VALUES(1),(2),(1),(2);
+CREATE TABLE f(k INT PRIMARY KEY) ENGINE=MyISAM;
+INSERT INTO f SELECT seq FROM seq_1_to_100;
+let $q= SELECT /*+ JOIN_LOOKUP_CACHE(f) */ COUNT(*) FROM d STRAIGHT_JOIN f ON d.k=f.k;
+SET join_cache_level=0;
+FLUSH GLOBAL STATUS;
+FLUSH SESSION STATUS;
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+connect (second,localhost,root,,test);
+SET join_cache_level=0;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+SHOW GLOBAL STATUS LIKE 'Join_lookup_cache_usage';
+disconnect second;
+connection default;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+SHOW GLOBAL STATUS LIKE 'Join_lookup_cache_usage';
+FLUSH SESSION STATUS;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+SHOW GLOBAL STATUS LIKE 'Join_lookup_cache_usage';
+--echo # Execution creates a cache even when the outer filter rejects every row.
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ COUNT(*) FROM d STRAIGHT_JOIN f ON d.k=f.k
+WHERE d.k>100;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_miss';
+--echo # Each prepared execution starts with an empty cache.
+eval PREPARE st FROM '$q';
+FLUSH SESSION STATUS;
+EXECUTE st;
+EXECUTE st;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_miss';
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_hit';
+DEALLOCATE PREPARE st;
+DROP TABLE d,f;
+SET join_cache_level=default;

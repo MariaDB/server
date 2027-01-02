@@ -1,0 +1,292 @@
+# join lookup cache ref join execution
+CREATE TABLE t1 (a INT NOT NULL, b INT NOT NULL, KEY(a));
+CREATE TABLE t2 (
+a INT NOT NULL,
+c INT NOT NULL,
+v VARCHAR(10),
+d INT,
+KEY(a)
+);
+INSERT INTO t1 VALUES (1,10),(1,11),(2,20),(3,30),(1,12),(3,31);
+INSERT INTO t2 VALUES
+(1,100,'aa',NULL),(1,101,'bb',7),(2,200,'cc',NULL),(4,400,'dd',9);
+SET join_cache_level=0;
+SET optimizer_switch='join_lookup_cache=off';
+SELECT STRAIGHT_JOIN t1.a, t1.b, t2.c, t2.v, t2.d
+FROM t1 JOIN t2 ON t2.a=t1.a
+ORDER BY t1.b, t2.c, t2.v;
+a	b	c	v	d
+1	10	100	aa	NULL
+1	10	101	bb	7
+1	11	100	aa	NULL
+1	11	101	bb	7
+1	12	100	aa	NULL
+1	12	101	bb	7
+2	20	200	cc	NULL
+FLUSH SESSION STATUS;
+SET optimizer_switch='join_lookup_cache=on';
+EXPLAIN SELECT /*+ JOIN_LOOKUP_CACHE(t2) */ STRAIGHT_JOIN t1.a, t1.b, t2.c, t2.v, t2.d
+FROM t1 JOIN t2 ON t2.a=t1.a
+ORDER BY t1.b, t2.c, t2.v;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ALL	a	NULL	NULL	NULL	6	Using temporary; Using filesort
+1	SIMPLE	t2	ref	a	a	4	test.t1.a	1	Using join lookup cache
+EXPLAIN FORMAT=JSON SELECT /*+ JOIN_LOOKUP_CACHE(t2) */ STRAIGHT_JOIN t1.a, t1.b, t2.c, t2.v, t2.d
+FROM t1 JOIN t2 ON t2.a=t1.a
+ORDER BY t1.b, t2.c, t2.v;
+EXPLAIN
+{
+  "query_block": {
+    "select_id": 1,
+    "cost": 0.022096496,
+    "filesort": {
+      "sort_key": "t1.b, t2.c, t2.v",
+      "temporary_table": {
+        "nested_loop": [
+          {
+            "table": {
+              "table_name": "t1",
+              "access_type": "ALL",
+              "possible_keys": ["a"],
+              "loops": 1,
+              "rows": 6,
+              "cost": 0.01097403,
+              "filtered": 100
+            }
+          },
+          {
+            "table": {
+              "table_name": "t2",
+              "access_type": "ref",
+              "possible_keys": ["a"],
+              "key": "a",
+              "key_length": "4",
+              "used_key_parts": ["a"],
+              "ref": ["test.t1.a"],
+              "loops": 6,
+              "rows": 1,
+              "cost": 0.011122466,
+              "filtered": 100,
+              "using_join_lookup_cache": true,
+              "join_lookup_cache_estimated_hit_ratio": 0,
+              "join_lookup_cache_estimated_net_savings": 0
+            }
+          }
+        ]
+      }
+    }
+  }
+}
+SELECT /*+ JOIN_LOOKUP_CACHE(t2) */ STRAIGHT_JOIN t1.a, t1.b, t2.c, t2.v, t2.d
+FROM t1 JOIN t2 ON t2.a=t1.a
+ORDER BY t1.b, t2.c, t2.v;
+a	b	c	v	d
+1	10	100	aa	NULL
+1	10	101	bb	7
+1	11	100	aa	NULL
+1	11	101	bb	7
+1	12	100	aa	NULL
+1	12	101	bb	7
+2	20	200	cc	NULL
+SHOW STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	3
+Join_lookup_cache_miss	3
+Join_lookup_cache_rows_cached	3
+Join_lookup_cache_rows_replayed	4
+Join_lookup_cache_usage	1
+# ANALYZE FORMAT=JSON should expose JLC runtime counters.
+SET @js='$out';
+SET @out=(SELECT JSON_EXTRACT(@js, '$**.r_join_lookup_cache_hits'));
+SELECT CAST(JSON_EXTRACT(@out, '$[0]') AS UNSIGNED) AS jlc_analyze_hits;
+jlc_analyze_hits
+3
+SET @out=(SELECT JSON_EXTRACT(@js, '$**.r_join_lookup_cache_misses'));
+SELECT CAST(JSON_EXTRACT(@out, '$[0]') AS UNSIGNED) AS jlc_analyze_misses;
+jlc_analyze_misses
+3
+SET @out=(SELECT JSON_EXTRACT(@js, '$**.r_join_lookup_cache_rows_cached'));
+SELECT CAST(JSON_EXTRACT(@out, '$[0]') AS UNSIGNED)
+AS jlc_analyze_rows_cached;
+jlc_analyze_rows_cached
+3
+SET @out=(SELECT JSON_EXTRACT(@js, '$**.r_join_lookup_cache_rows_replayed'));
+SELECT CAST(JSON_EXTRACT(@out, '$[0]') AS UNSIGNED)
+AS jlc_analyze_rows_replayed;
+jlc_analyze_rows_replayed
+4
+SET @out=(SELECT JSON_EXTRACT(@js, '$**.r_join_lookup_cache_bypass'));
+SELECT CAST(JSON_EXTRACT(@out, '$[0]') AS UNSIGNED) AS jlc_analyze_bypass;
+jlc_analyze_bypass
+0
+SET @out=(SELECT JSON_EXTRACT(@js, '$**.r_join_lookup_cache_mem_used'));
+SELECT CAST(JSON_EXTRACT(@out, '$[0]') AS UNSIGNED) > 0
+AS jlc_analyze_mem_used;
+jlc_analyze_mem_used
+1
+SELECT COUNT(*) FROM t1 STRAIGHT_JOIN t2 ON t2.a=t1.a;
+COUNT(*)
+7
+# JOIN_LOOKUP_CACHE should allow targeted review of one nested-loop ref table.
+FLUSH SESSION STATUS;
+SET optimizer_switch='join_lookup_cache=off';
+EXPLAIN SELECT /*+ JOIN_LOOKUP_CACHE(t2) */ STRAIGHT_JOIN t1.a, t2.c
+FROM t1 JOIN t2 ON t2.a=t1.a;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	index	a	a	4	NULL	6	Using index
+1	SIMPLE	t2	ref	a	a	4	test.t1.a	1	Using join lookup cache
+SELECT /*+ JOIN_LOOKUP_CACHE(t2) */ COUNT(*)
+FROM t1 STRAIGHT_JOIN t2 ON t2.a=t1.a;
+COUNT(*)
+7
+SHOW STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	3
+Join_lookup_cache_miss	3
+Join_lookup_cache_rows_cached	3
+Join_lookup_cache_rows_replayed	4
+Join_lookup_cache_usage	1
+FLUSH SESSION STATUS;
+SET optimizer_switch='join_lookup_cache=on';
+EXPLAIN SELECT /*+ NO_JOIN_LOOKUP_CACHE(t2) */ STRAIGHT_JOIN t1.a, t2.c
+FROM t1 JOIN t2 ON t2.a=t1.a;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	index	a	a	4	NULL	6	Using index
+1	SIMPLE	t2	ref	a	a	4	test.t1.a	1	
+SELECT /*+ NO_JOIN_LOOKUP_CACHE(t2) */ COUNT(*)
+FROM t1 STRAIGHT_JOIN t2 ON t2.a=t1.a;
+COUNT(*)
+7
+SHOW STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	0
+Join_lookup_cache_miss	0
+Join_lookup_cache_rows_cached	0
+Join_lookup_cache_rows_replayed	0
+Join_lookup_cache_usage	0
+EXPLAIN SELECT STRAIGHT_JOIN t1.a, t1.b, t2.c, t2.v, t2.d
+FROM t1 JOIN t2 ON t2.a=t1.a
+ORDER BY t1.b, t2.c, t2.v;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ALL	a	NULL	NULL	NULL	6	Using temporary; Using filesort
+1	SIMPLE	t2	ref	a	a	4	test.t1.a	1	
+SELECT COUNT(*) FROM t1 STRAIGHT_JOIN t2 ON t2.a=t1.a;
+COUNT(*)
+7
+# JOIN_LOOKUP_CACHE may override the economic decision, but not safety checks.
+EXPLAIN SELECT /*+ JOIN_LOOKUP_CACHE() */ STRAIGHT_JOIN t1.a, t2.c
+FROM t1 JOIN t2 ON t2.a=t1.a;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	index	a	a	4	NULL	6	Using index
+1	SIMPLE	t2	ref	a	a	4	test.t1.a	1	Using join lookup cache
+SELECT /*+ JOIN_LOOKUP_CACHE() */ COUNT(*)
+FROM t1 STRAIGHT_JOIN t2 ON t2.a=t1.a;
+COUNT(*)
+7
+# JLC should reject execution shapes that Phase 1 does not support.
+SET max_join_lookup_cache_size=0;
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(t2) */ COUNT(*) FROM t1 STRAIGHT_JOIN t2 ON t2.a=t1.a;
+COUNT(*)
+7
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_miss';
+Variable_name	Value
+Join_lookup_cache_miss	0
+SET max_join_lookup_cache_size=default;
+CREATE TABLE t_blob (a INT NOT NULL, payload BLOB, KEY(a));
+INSERT INTO t_blob VALUES (1,'a'),(1,'b'),(2,'c');
+SELECT COUNT(*) FROM t1 STRAIGHT_JOIN t_blob ON t_blob.a=t1.a;
+COUNT(*)
+7
+SELECT COUNT(*) FROM t1 LEFT JOIN t2 ON t2.a=t1.a;
+COUNT(*)
+9
+# Repeated missing ref keys should reuse a negative cache entry.
+CREATE TABLE t_neg_outer (a INT NOT NULL, KEY(a));
+CREATE TABLE t_neg_inner (a INT NOT NULL, KEY(a));
+INSERT INTO t_neg_outer VALUES (9),(9),(9);
+INSERT INTO t_neg_inner VALUES (1);
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(t_neg_inner) */ COUNT(*) FROM t_neg_outer STRAIGHT_JOIN t_neg_inner
+ON t_neg_inner.a=t_neg_outer.a;
+COUNT(*)
+0
+SHOW STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	2
+Join_lookup_cache_miss	1
+Join_lookup_cache_rows_cached	0
+Join_lookup_cache_rows_replayed	0
+Join_lookup_cache_usage	1
+# JLC should disable itself if row caching exceeds the memory cap.
+SET max_join_lookup_cache_size=64;
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(t2) */ COUNT(*) FROM t1 STRAIGHT_JOIN t2 ON t2.a=t1.a;
+COUNT(*)
+7
+SHOW STATUS LIKE 'Join_lookup_cache_bypass';
+Variable_name	Value
+Join_lookup_cache_bypass	1
+SET max_join_lookup_cache_size=default;
+# JLC should bypass cache maintenance after a low runtime hit ratio.
+CREATE TABLE t_low_outer (a INT NOT NULL) ENGINE=MyISAM;
+CREATE TABLE t_low_inner (a INT NOT NULL, KEY(a)) ENGINE=MyISAM;
+INSERT INTO t_low_inner SELECT seq FROM seq_1_to_250;
+INSERT INTO t_low_outer SELECT 1 FROM seq_1_to_51;
+INSERT INTO t_low_outer SELECT seq FROM seq_2_to_201;
+# 50 hits at miss 200: exactly 20 percent, keep caching.
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(t_low_inner) */ COUNT(*) FROM t_low_outer STRAIGHT_JOIN t_low_inner ON t_low_inner.a=t_low_outer.a;
+COUNT(*)
+251
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	50
+Join_lookup_cache_miss	201
+Join_lookup_cache_rows_cached	201
+Join_lookup_cache_rows_replayed	50
+Join_lookup_cache_usage	1
+# The same 50 hits no longer meet the minimum at miss 400.
+INSERT INTO t_low_outer SELECT seq FROM seq_202_to_401;
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(t_low_inner) */ COUNT(*) FROM t_low_outer STRAIGHT_JOIN t_low_inner ON t_low_inner.a=t_low_outer.a;
+COUNT(*)
+300
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	1
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	50
+Join_lookup_cache_miss	400
+Join_lookup_cache_rows_cached	250
+Join_lookup_cache_rows_replayed	50
+Join_lookup_cache_usage	1
+DELETE FROM t_low_outer WHERE a>201;
+# 49 hits at miss 200: bypass for the rest of the statement.
+DELETE FROM t_low_outer WHERE a=1 LIMIT 1;
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(t_low_inner) */ COUNT(*) FROM t_low_outer STRAIGHT_JOIN t_low_inner ON t_low_inner.a=t_low_outer.a;
+COUNT(*)
+250
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	1
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	49
+Join_lookup_cache_miss	200
+Join_lookup_cache_rows_cached	199
+Join_lookup_cache_rows_replayed	49
+Join_lookup_cache_usage	1
+SET join_cache_level=default;
+SET optimizer_switch=default;
+DROP TABLE t_low_inner,t_low_outer,t_neg_inner,t_neg_outer,t_blob,t1,t2;

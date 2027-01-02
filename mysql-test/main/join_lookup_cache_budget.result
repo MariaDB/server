@@ -1,0 +1,180 @@
+SET join_cache_level=0, optimizer_switch='join_lookup_cache=on';
+CREATE TABLE d(k INT NOT NULL, KEY(k)) ENGINE=MyISAM;
+INSERT INTO d SELECT seq%32 FROM seq_1_to_40000;
+CREATE TABLE a(k INT PRIMARY KEY,v INT) ENGINE=MyISAM;
+INSERT INTO a SELECT seq-1,seq FROM seq_1_to_100;
+CREATE TABLE b LIKE a;
+INSERT INTO b SELECT * FROM a;
+ANALYZE TABLE d,a,b PERSISTENT FOR ALL;
+Table	Op	Msg_type	Msg_text
+test.d	analyze	status	Engine-independent statistics collected
+test.d	analyze	status	Table is already up to date
+test.a	analyze	status	Engine-independent statistics collected
+test.a	analyze	status	OK
+test.b	analyze	status	Engine-independent statistics collected
+test.b	analyze	status	OK
+# The index depends on NDV, not the budget or number of probes.
+SET max_join_lookup_cache_size=131072;
+SELECT JSON_EXTRACT(@plan,'$**.r_join_lookup_cache_hits') AS hits,
+JSON_EXTRACT(@plan,'$**.r_join_lookup_cache_mem_used') AS bytes;
+hits	bytes
+[39968]	[8192]
+SET max_join_lookup_cache_size=134217728;
+SELECT JSON_EXTRACT(@plan,'$**.r_join_lookup_cache_hits') AS hits,
+JSON_EXTRACT(@plan,'$**.r_join_lookup_cache_mem_used') AS bytes;
+hits	bytes
+[39968]	[8192]
+# Both fit at half the budget. No double counting after EXPLAIN.
+SET max_join_lookup_cache_size=8192;
+FLUSH SESSION STATUS;
+EXPLAIN SELECT SUM(a.v+b.v) FROM d IGNORE INDEX(k) STRAIGHT_JOIN a ON a.k=d.k STRAIGHT_JOIN b ON b.k=d.k;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	d	ALL	NULL	NULL	NULL	NULL	#	
+1	SIMPLE	a	eq_ref	PRIMARY	PRIMARY	4	test.d.k	#	Using join lookup cache
+1	SIMPLE	b	eq_ref	PRIMARY	PRIMARY	4	test.d.k	#	Using join lookup cache
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	0
+SELECT JSON_EXTRACT(@plan,'$**.r_join_lookup_cache_mem_used') AS bytes;
+bytes
+[4096, 4096]
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	79936
+Join_lookup_cache_miss	64
+Join_lookup_cache_rows_cached	64
+Join_lookup_cache_rows_replayed	79936
+Join_lookup_cache_usage	2
+# Neither fits at half: keep one instead of dropping both.
+SET max_join_lookup_cache_size=2048;
+FLUSH SESSION STATUS;
+SELECT SUM(a.v+b.v) FROM d IGNORE INDEX(k) STRAIGHT_JOIN a ON a.k=d.k STRAIGHT_JOIN b ON b.k=d.k;
+SUM(a.v+b.v)
+1320000
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	39968
+Join_lookup_cache_miss	32
+Join_lookup_cache_rows_cached	32
+Join_lookup_cache_rows_replayed	39968
+Join_lookup_cache_usage	1
+# A hint gets priority but never overrides a zero limit.
+SET optimizer_trace='enabled=on';
+SET max_join_lookup_cache_size=2051;
+EXPLAIN SELECT /*+ JOIN_LOOKUP_CACHE(b) */ SUM(a.v+b.v)
+FROM d IGNORE INDEX(k) STRAIGHT_JOIN a ON a.k=d.k STRAIGHT_JOIN b ON b.k=d.k;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	d	ALL	NULL	NULL	NULL	NULL	#	
+1	SIMPLE	a	eq_ref	PRIMARY	PRIMARY	4	test.d.k	#	
+1	SIMPLE	b	eq_ref	PRIMARY	PRIMARY	4	test.d.k	#	Using join lookup cache
+SET @j=(SELECT JSON_EXTRACT(trace,'$**.join_lookup_cache')
+FROM information_schema.optimizer_trace);
+SELECT JSON_VALUE(@j,'$[1].cause') AS rejected,
+JSON_VALUE(@j,'$[1].budget_bytes') AS trial_bytes,
+JSON_VALUE(@j,'$[2].budget_bytes') AS chosen_bytes;
+rejected	trial_bytes	chosen_bytes
+shared budget insufficient	1024	2048
+# Two forced lookups fit physically but not economically.
+EXPLAIN SELECT /*+ JOIN_LOOKUP_CACHE(a,b) */ SUM(a.v+b.v)
+FROM d IGNORE INDEX(k) STRAIGHT_JOIN a ON a.k=d.k STRAIGHT_JOIN b ON b.k=d.k;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	d	ALL	NULL	NULL	NULL	NULL	#	
+1	SIMPLE	a	eq_ref	PRIMARY	PRIMARY	4	test.d.k	#	Using join lookup cache
+1	SIMPLE	b	eq_ref	PRIMARY	PRIMARY	4	test.d.k	#	Using join lookup cache
+SET @j=(SELECT JSON_EXTRACT(trace,'$**.join_lookup_cache')
+FROM information_schema.optimizer_trace);
+SELECT JSON_VALUE(@j,'$[1].budget_bytes') AS share_a,
+JSON_VALUE(@j,'$[2].budget_bytes') AS share_b,
+JSON_VALUE(@j,'$[1].estimated_net_savings')=0 AS reset_a,
+JSON_VALUE(@j,'$[2].estimated_net_savings')=0 AS reset_b;
+share_a	share_b	reset_a	reset_b
+1024	1024	1	1
+SET optimizer_trace='enabled=off';
+SET max_join_lookup_cache_size=0;
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(b) */ SUM(a.v+b.v)
+FROM d IGNORE INDEX(k) STRAIGHT_JOIN a ON a.k=d.k STRAIGHT_JOIN b ON b.k=d.k;
+SUM(a.v+b.v)
+1320000
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	0
+# Two automatic candidates in separate blocks cannot both fit.
+DELETE FROM d;
+INSERT INTO d SELECT seq%32 FROM seq_1_to_512;
+ANALYZE TABLE d PERSISTENT FOR ALL;
+Table	Op	Msg_type	Msg_text
+test.d	analyze	status	Engine-independent statistics collected
+test.d	analyze	status	Table is already up to date
+SET optimizer_switch='subquery_cache=off',max_join_lookup_cache_size=2048;
+FLUSH SESSION STATUS;
+SELECT SUM(a.v+(SELECT SUM(b.v) FROM d s IGNORE INDEX(k) STRAIGHT_JOIN b ON b.k=s.k WHERE b.v<=a.v)) FROM d IGNORE INDEX(k) STRAIGHT_JOIN a ON a.k=d.k;
+SUM(a.v+(SELECT SUM(b.v) FROM d s IGNORE INDEX(k) STRAIGHT_JOIN b ON b.k=s.k WHERE b.v<=a.v))
+1540352
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	1
+SET max_join_lookup_cache_size=8192;
+FLUSH SESSION STATUS;
+SELECT SUM(a.v+(SELECT SUM(b.v) FROM d s IGNORE INDEX(k) STRAIGHT_JOIN b ON b.k=s.k WHERE b.v<=a.v)) FROM d IGNORE INDEX(k) STRAIGHT_JOIN a ON a.k=d.k;
+SUM(a.v+(SELECT SUM(b.v) FROM d s IGNORE INDEX(k) STRAIGHT_JOIN b ON b.k=s.k WHERE b.v<=a.v))
+1540352
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	2
+# A small later block must not displace a larger automatic working set.
+CREATE TABLE small LIKE d;
+INSERT INTO small SELECT seq%8 FROM seq_1_to_512;
+ANALYZE TABLE small PERSISTENT FOR ALL;
+Table	Op	Msg_type	Msg_text
+test.small	analyze	status	Engine-independent statistics collected
+test.small	analyze	status	Table is already up to date
+SET max_join_lookup_cache_size=2048;
+FLUSH SESSION STATUS;
+SELECT SUM(a.v) FROM d IGNORE INDEX(k) STRAIGHT_JOIN a ON a.k=d.k UNION ALL SELECT SUM(b.v) FROM small s IGNORE INDEX(k) STRAIGHT_JOIN b ON b.k=s.k;
+SUM(a.v)
+8448
+2304
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	480
+Join_lookup_cache_miss	32
+Join_lookup_cache_rows_cached	32
+Join_lookup_cache_rows_replayed	480
+Join_lookup_cache_usage	1
+SET optimizer_trace='enabled=on';
+EXPLAIN SELECT SUM(a.v) FROM d IGNORE INDEX(k) STRAIGHT_JOIN a ON a.k=d.k UNION ALL SELECT SUM(b.v) FROM small s IGNORE INDEX(k) STRAIGHT_JOIN b ON b.k=s.k;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PRIMARY	d	ALL	NULL	NULL	NULL	NULL	#	
+1	PRIMARY	a	eq_ref	PRIMARY	PRIMARY	4	test.d.k	#	Using join lookup cache
+2	UNION	s	ALL	NULL	NULL	NULL	NULL	#	
+2	UNION	b	eq_ref	PRIMARY	PRIMARY	4	test.s.k	#	
+SET @j=(SELECT JSON_EXTRACT(trace,'$**.join_lookup_cache')
+FROM information_schema.optimizer_trace);
+SELECT JSON_EXTRACT(@j,'$[*].cause') AS choices;
+choices
+["first non-const table", "chosen by cost", "first non-const table", "shared budget insufficient"]
+SET optimizer_trace='enabled=off';
+SET max_join_lookup_cache_size=4096;
+FLUSH SESSION STATUS;
+SELECT SUM(a.v) FROM d IGNORE INDEX(k) STRAIGHT_JOIN a ON a.k=d.k UNION ALL SELECT SUM(b.v) FROM small s IGNORE INDEX(k) STRAIGHT_JOIN b ON b.k=s.k;
+SUM(a.v)
+8448
+2304
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	984
+Join_lookup_cache_miss	40
+Join_lookup_cache_rows_cached	40
+Join_lookup_cache_rows_replayed	984
+Join_lookup_cache_usage	2
+DROP TABLE d,a,b,small;
+SET max_join_lookup_cache_size=default, join_cache_level=default, optimizer_switch=default;

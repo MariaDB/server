@@ -1,0 +1,249 @@
+# MDEV-40133: DuplicateWeedout needs the handler position.
+CREATE TABLE z (k INT, KEY(k)) ENGINE=MyISAM;
+INSERT INTO z SELECT seq FROM seq_1_to_100;
+CREATE TABLE zn (k INT, b INT, KEY(k)) ENGINE=InnoDB;
+INSERT INTO zn VALUES (1,1),(1,2);
+INSERT INTO zn SELECT seq,seq FROM seq_2_to_100;
+CREATE TABLE r (k INT NOT NULL) ENGINE=MyISAM;
+INSERT INTO r VALUES (1),(1),(1),(1);
+SET join_cache_level=0;
+SET optimizer_switch='join_lookup_cache=off';
+SELECT * FROM z WHERE k IN (SELECT k FROM r);
+k
+1
+SELECT * FROM zn WHERE k IN (SELECT k FROM r) AND b=1;
+k	b
+1	1
+SET optimizer_switch='join_lookup_cache=on';
+EXPLAIN SELECT * FROM z WHERE k IN (SELECT k FROM r);
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PRIMARY	r	ALL	NULL	NULL	NULL	NULL	#	Start temporary
+1	PRIMARY	z	ref	k	k	5	test.r.k	#	Using index; End temporary
+SELECT * FROM z WHERE k IN (SELECT k FROM r);
+k
+1
+EXPLAIN SELECT * FROM zn WHERE k IN (SELECT k FROM r) AND b=1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PRIMARY	r	ALL	NULL	NULL	NULL	NULL	#	Start temporary
+1	PRIMARY	zn	ref	k	k	5	test.r.k	#	Using where; End temporary
+SELECT * FROM zn WHERE k IN (SELECT k FROM r) AND b=1;
+k	b
+1	1
+SELECT /*+ JOIN_LOOKUP_CACHE(z) */ * FROM z WHERE k IN (SELECT k FROM r);
+k
+1
+# Dave's two-row self-join: decide after index condition pushdown.
+CREATE TABLE t3 (k INT, c INT, d INT, KEY (k, c));
+INSERT INTO t3 VALUES (1,1,0), (1,2,0);
+EXPLAIN SELECT * FROM t3 a, t3 b WHERE b.k = a.k AND b.c > a.c;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	a	ALL	k	NULL	NULL	NULL	2	Using where
+1	SIMPLE	b	ref	k	k	5	test.a.k	1	Using index condition
+SELECT * FROM t3 a, t3 b WHERE b.k = a.k AND b.c > a.c;
+k	c	d	k	c	d
+1	1	0	1	2	0
+DROP TABLE t3;
+# ICP uses d.lo, which is not in the lookup tuple.
+CREATE TABLE d (id INT, k INT, lo INT) ENGINE=MyISAM;
+INSERT INTO d VALUES (1,1,0),(2,1,1),(3,2,0),(4,1,2),(5,3,0),
+(6,1,0),(7,NULL,2),(8,999,0),(9,999,0);
+CREATE TABLE f (k INT,b INT,p INT,KEY kb(k,b)) ENGINE=MyISAM;
+INSERT INTO f SELECT seq,1,seq*10 FROM seq_1_to_100;
+INSERT INTO f VALUES (1,2,12),(1,3,13);
+SET optimizer_switch='join_lookup_cache=off';
+SELECT STRAIGHT_JOIN d.id,f.b,f.p FROM d JOIN f FORCE INDEX(kb) ON f.k=d.k WHERE f.b>d.lo;
+id	b	p
+1	1	10
+1	2	12
+1	3	13
+2	2	12
+2	3	13
+3	1	20
+4	3	13
+5	1	30
+6	1	10
+6	2	12
+6	3	13
+SET optimizer_switch='join_lookup_cache=on';
+EXPLAIN SELECT /*+ JOIN_LOOKUP_CACHE(f) */ STRAIGHT_JOIN d.id,f.b,f.p
+FROM d JOIN f FORCE INDEX(kb) ON f.k=d.k WHERE f.b>d.lo;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	d	ALL	NULL	NULL	NULL	NULL	#	Using where
+1	SIMPLE	f	ref	kb	kb	5	test.d.k	#	Using index condition
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ STRAIGHT_JOIN d.id,f.b,f.p
+FROM d JOIN f FORCE INDEX(kb) ON f.k=d.k WHERE f.b>d.lo;
+id	b	p
+1	1	10
+1	2	12
+1	3	13
+2	2	12
+2	3	13
+3	1	20
+4	3	13
+5	1	30
+6	1	10
+6	2	12
+6	3	13
+# EXISTS cuts the first scan short. IDs 4 and 7 need the second row.
+SET optimizer_switch='exists_to_in=off,subquery_cache=off,index_condition_pushdown=off,join_lookup_cache=off';
+SELECT d.id, EXISTS (SELECT 1 FROM r STRAIGHT_JOIN f FORCE INDEX(kb) ON f.k=r.k WHERE f.p=10+d.lo) AS found FROM d;
+id	found
+1	1
+2	0
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	1
+SET optimizer_switch='join_lookup_cache=on';
+EXPLAIN SELECT d.id, EXISTS (SELECT /*+ JOIN_LOOKUP_CACHE(f) */ 1 FROM r STRAIGHT_JOIN f FORCE INDEX(kb) ON f.k=r.k WHERE f.p=10+d.lo) AS found FROM d;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PRIMARY	d	ALL	NULL	NULL	NULL	NULL	#	
+2	DEPENDENT SUBQUERY	r	ALL	NULL	NULL	NULL	NULL	#	
+2	DEPENDENT SUBQUERY	f	ref	kb	kb	5	test.r.k	#	Using where
+FLUSH SESSION STATUS;
+SELECT d.id, EXISTS (SELECT /*+ JOIN_LOOKUP_CACHE(f) */ 1 FROM r STRAIGHT_JOIN f FORCE INDEX(kb) ON f.k=r.k WHERE f.p=10+d.lo) AS found FROM d;
+id	found
+1	1
+2	0
+3	1
+4	1
+5	1
+6	1
+7	1
+8	1
+9	1
+SELECT VARIABLE_VALUE = 0 AS exists_not_cached
+FROM information_schema.SESSION_STATUS WHERE VARIABLE_NAME='JOIN_LOOKUP_CACHE_USAGE';
+exists_not_cached
+1
+# A cap reached while recording a batch must not truncate results.
+SET max_join_lookup_cache_size=96;
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ STRAIGHT_JOIN d.id,f.b,f.p FROM d JOIN f FORCE INDEX(kb) ON f.k=d.k;
+id	b	p
+1	1	10
+1	2	12
+1	3	13
+2	1	10
+2	2	12
+2	3	13
+3	1	20
+4	1	10
+4	2	12
+4	3	13
+5	1	30
+6	1	10
+6	2	12
+6	3	13
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_bypass';
+Variable_name	Value
+Join_lookup_cache_bypass	1
+SELECT VARIABLE_VALUE = 0 AS no_partial_batch_published
+FROM information_schema.SESSION_STATUS WHERE VARIABLE_NAME='JOIN_LOOKUP_CACHE_ROWS_CACHED';
+no_partial_batch_published
+1
+SET max_join_lookup_cache_size=default;
+# Locking reads and DML must not replay even with a hint.
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ COUNT(*) FROM d STRAIGHT_JOIN f
+ON f.k=d.k LOCK IN SHARE MODE;
+COUNT(*)
+14
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ COUNT(*) FROM d STRAIGHT_JOIN f
+ON f.k=d.k FOR UPDATE;
+COUNT(*)
+14
+UPDATE d STRAIGHT_JOIN f ON f.k=d.k SET d.lo=d.lo+1;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_miss';
+Variable_name	Value
+Join_lookup_cache_miss	0
+# MATCH uses the engine position, not just record[0].
+CREATE TABLE ft (k INT PRIMARY KEY, b INT, doc VARCHAR(100),
+KEY(b), FULLTEXT(doc)) ENGINE=MyISAM;
+INSERT INTO ft VALUES (1,1,'database'),(2,2,'network'),(3,3,'storage'),
+(4,4,'compiler'),(5,5,'optimizer');
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(ft) */ STRAIGHT_JOIN d.id,
+MATCH(ft.doc) AGAINST('database') > 0 AS found
+FROM d JOIN ft ON ft.k=d.k;
+id	found
+1	1
+2	1
+3	0
+4	1
+5	0
+6	1
+SELECT /*+ JOIN_LOOKUP_CACHE(ft) */ STRAIGHT_JOIN d.id,
+MATCH(ft.doc) AGAINST('database') > 0 AS found
+FROM d JOIN ft FORCE INDEX(b) ON ft.b=d.k;
+id	found
+1	1
+2	1
+3	0
+4	1
+5	0
+6	1
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_miss';
+Variable_name	Value
+Join_lookup_cache_miss	0
+DROP TABLE ft;
+DROP TABLE d,f,r,z,zn;
+# A static Rowid Filter can coexist with JLC; BKA and BKAH cannot.
+CREATE TABLE d (id INT NOT NULL PRIMARY KEY, k INT NOT NULL, KEY(k)) ENGINE=InnoDB;
+INSERT INTO d SELECT seq,seq % 4 FROM seq_1_to_32;
+CREATE TABLE f (id INT NOT NULL PRIMARY KEY, k INT NOT NULL,
+rating INT NOT NULL, v INT NOT NULL, KEY fk(k), KEY fr(rating)) ENGINE=InnoDB;
+INSERT INTO f SELECT seq,seq % 200,seq % 13,seq*7 FROM seq_1_to_5000;
+ANALYZE TABLE d,f;
+Table	Op	Msg_type	Msg_text
+test.d	analyze	status	Engine-independent statistics collected
+test.d	analyze	status	OK
+test.f	analyze	status	Engine-independent statistics collected
+test.f	analyze	status	OK
+SET optimizer_switch='join_lookup_cache=off,mrr=on,mrr_cost_based=off,join_cache_bka=on,rowid_filter=on,index_condition_pushdown=off';
+SELECT /*+ ROWID_FILTER(f fr) */ STRAIGHT_JOIN COUNT(*) AS n, MD5(GROUP_CONCAT(d.id,':',f.id,':',f.v ORDER BY d.id,f.id)) AS row_digest FROM d IGNORE INDEX(k) JOIN f ON d.k=f.k WHERE f.rating<2;
+n	row_digest
+120	2f546b94a77d99cb62210d05e98bbbda
+SET optimizer_switch='join_lookup_cache=on';
+SET join_cache_level=0;
+FLUSH SESSION STATUS;
+EXPLAIN SELECT /*+ ROWID_FILTER(f fr) JOIN_LOOKUP_CACHE(f) */ STRAIGHT_JOIN COUNT(*) AS n, MD5(GROUP_CONCAT(d.id,':',f.id,':',f.v ORDER BY d.id,f.id)) AS row_digest FROM d IGNORE INDEX(k) JOIN f ON d.k=f.k WHERE f.rating<2;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	d	ALL	NULL	NULL	NULL	NULL	#	
+1	SIMPLE	f	ref|filter	fk,fr	fk|fr	4|4	test.d.k	#	Using where; Using join lookup cache; Using rowid filter
+SELECT /*+ ROWID_FILTER(f fr) JOIN_LOOKUP_CACHE(f) */ STRAIGHT_JOIN COUNT(*) AS n, MD5(GROUP_CONCAT(d.id,':',f.id,':',f.v ORDER BY d.id,f.id)) AS row_digest FROM d IGNORE INDEX(k) JOIN f ON d.k=f.k WHERE f.rating<2;
+n	row_digest
+120	2f546b94a77d99cb62210d05e98bbbda
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_hit';
+Variable_name	Value
+Join_lookup_cache_hit	28
+SET join_cache_level=5;
+FLUSH SESSION STATUS;
+EXPLAIN SELECT /*+ ROWID_FILTER(f fr) JOIN_LOOKUP_CACHE(f) */ STRAIGHT_JOIN COUNT(*) AS n, MD5(GROUP_CONCAT(d.id,':',f.id,':',f.v ORDER BY d.id,f.id)) AS row_digest FROM d IGNORE INDEX(k) JOIN f ON d.k=f.k WHERE f.rating<2;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	d	ALL	NULL	NULL	NULL	NULL	#	
+1	SIMPLE	f	ref|filter	fk,fr	fk|fr	4|4	test.d.k	#	Using where; Using join buffer (flat, BKA join); Rowid-ordered scan; Using rowid filter
+SELECT /*+ ROWID_FILTER(f fr) JOIN_LOOKUP_CACHE(f) */ STRAIGHT_JOIN COUNT(*) AS n, MD5(GROUP_CONCAT(d.id,':',f.id,':',f.v ORDER BY d.id,f.id)) AS row_digest FROM d IGNORE INDEX(k) JOIN f ON d.k=f.k WHERE f.rating<2;
+n	row_digest
+120	2f546b94a77d99cb62210d05e98bbbda
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_hit';
+Variable_name	Value
+Join_lookup_cache_hit	0
+SET join_cache_level=7;
+FLUSH SESSION STATUS;
+EXPLAIN SELECT /*+ ROWID_FILTER(f fr) JOIN_LOOKUP_CACHE(f) */ STRAIGHT_JOIN COUNT(*) AS n, MD5(GROUP_CONCAT(d.id,':',f.id,':',f.v ORDER BY d.id,f.id)) AS row_digest FROM d IGNORE INDEX(k) JOIN f ON d.k=f.k WHERE f.rating<2;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	d	ALL	NULL	NULL	NULL	NULL	#	
+1	SIMPLE	f	ref|filter	fk,fr	fk|fr	4|4	test.d.k	#	Using where; Using join buffer (flat, BKAH join); Rowid-ordered scan; Using rowid filter
+SELECT /*+ ROWID_FILTER(f fr) JOIN_LOOKUP_CACHE(f) */ STRAIGHT_JOIN COUNT(*) AS n, MD5(GROUP_CONCAT(d.id,':',f.id,':',f.v ORDER BY d.id,f.id)) AS row_digest FROM d IGNORE INDEX(k) JOIN f ON d.k=f.k WHERE f.rating<2;
+n	row_digest
+120	2f546b94a77d99cb62210d05e98bbbda
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_hit';
+Variable_name	Value
+Join_lookup_cache_hit	0
+DROP TABLE d,f;
+SET optimizer_switch=default;
+SET join_cache_level=default;

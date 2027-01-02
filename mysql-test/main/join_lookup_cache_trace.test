@@ -1,0 +1,176 @@
+--source include/not_embedded.inc
+--source include/have_sequence.inc
+--echo # The default optimizer trace must not gain JLC entries.
+CREATE TABLE t1 (a INT NOT NULL, b INT NOT NULL, KEY(a));
+CREATE TABLE t2 (
+  a INT NOT NULL,
+  c INT NOT NULL,
+  v VARCHAR(10),
+  d INT,
+  KEY(a)
+);
+
+INSERT INTO t1 VALUES (1,10),(1,11),(2,20),(3,30),(1,12),(3,31);
+INSERT INTO t2 VALUES
+  (1,100,'aa',NULL),(1,101,'bb',7),(2,200,'cc',NULL),(4,400,'dd',9);
+
+INSERT INTO t1 SELECT 1 + seq % 3, seq FROM seq_1_to_100;
+ANALYZE TABLE t1;
+SET join_cache_level=0;
+SET optimizer_switch='join_lookup_cache=off';
+SET optimizer_trace='enabled=on';
+SELECT COUNT(*) FROM t1 STRAIGHT_JOIN t2 ON t2.a=t1.a;
+SELECT JSON_EXTRACT(trace,'$**.join_lookup_cache') IS NULL AS quiet
+FROM information_schema.optimizer_trace;
+SET optimizer_trace='enabled=off';
+SET optimizer_switch='join_lookup_cache=on';
+SET optimizer_trace='enabled=on';
+SELECT COUNT(*) FROM t1 STRAIGHT_JOIN t2 ON t2.a=t1.a;
+SET @trace=(SELECT trace FROM information_schema.optimizer_trace);
+SET @inner=JSON_EXTRACT(JSON_EXTRACT(@trace,'$**.join_lookup_cache'),'$[1]');
+SELECT JSON_VALUE(@inner,'$.chosen') AS jlc_trace_chosen,
+       JSON_VALUE(@inner,'$.cause') AS jlc_trace_cause,
+       JSON_VALUE(@inner,'$.estimated_net_savings') > 0 AS positive_net;
+SET optimizer_trace='enabled=off';
+
+--echo # JOIN_LOOKUP_CACHE should allow targeted review of one nested-loop ref table.
+SET optimizer_switch='join_lookup_cache=off';
+SET optimizer_trace='enabled=on';
+SELECT /*+ JOIN_LOOKUP_CACHE(t2) */ COUNT(*)
+FROM t1 STRAIGHT_JOIN t2 ON t2.a=t1.a;
+SET @trace=(SELECT trace FROM information_schema.optimizer_trace);
+SELECT JSON_EXTRACT(@trace, '$**.join_lookup_cache') LIKE
+       '%"cause": "chosen by JOIN_LOOKUP_CACHE hint"%' AS jlc_trace_hint_forced;
+SET optimizer_trace='enabled=off';
+
+SET optimizer_switch='join_lookup_cache=on';
+SET optimizer_trace='enabled=on';
+SELECT /*+ NO_JOIN_LOOKUP_CACHE(t2) */ COUNT(*)
+FROM t1 STRAIGHT_JOIN t2 ON t2.a=t1.a;
+SET @trace=(SELECT trace FROM information_schema.optimizer_trace);
+SELECT JSON_EXTRACT(@trace, '$**.join_lookup_cache') LIKE
+       '%"cause": "disabled by NO_JOIN_LOOKUP_CACHE hint"%'
+       AS jlc_trace_hint_disabled;
+SET optimizer_trace='enabled=off';
+
+SET max_join_lookup_cache_size=32;
+SET optimizer_trace='enabled=on';
+SELECT COUNT(*) FROM t1 STRAIGHT_JOIN t2 ON t2.a=t1.a;
+SET @trace=(SELECT trace FROM information_schema.optimizer_trace);
+SET @inner=JSON_EXTRACT(JSON_EXTRACT(@trace,'$**.join_lookup_cache'),'$[1]');
+SELECT JSON_VALUE(@inner,'$.chosen') AS jlc_trace_rejected,
+       JSON_VALUE(@inner,'$.cause') AS jlc_trace_reject_cause;
+SET optimizer_trace='enabled=off';
+
+--echo # JOIN_LOOKUP_CACHE may override the capacity estimate, but not safety checks.
+SET max_join_lookup_cache_size=128;
+SET optimizer_trace='enabled=on';
+SELECT /*+ JOIN_LOOKUP_CACHE() */ COUNT(*)
+FROM t1 STRAIGHT_JOIN t2 ON t2.a=t1.a;
+SET @trace=(SELECT trace FROM information_schema.optimizer_trace);
+SELECT JSON_EXTRACT(@trace, '$**.join_lookup_cache') LIKE
+       '%"cause": "chosen by JOIN_LOOKUP_CACHE hint"%'
+       AS jlc_trace_hint_bypasses_cost;
+SET optimizer_trace='enabled=off';
+
+SET max_join_lookup_cache_size=default;
+--echo # Even a high ratio cannot pay for copying very wide records.
+CREATE TABLE wide (a INT NOT NULL, payload VARBINARY(12000), KEY(a)) ENGINE=MyISAM;
+INSERT INTO wide SELECT seq,REPEAT('x',12000) FROM seq_1_to_100;
+SET optimizer_trace='enabled=on';
+SELECT SUM(LENGTH(wide.payload)) FROM t1 STRAIGHT_JOIN wide ON wide.a=t1.a;
+SET @trace=(SELECT trace FROM information_schema.optimizer_trace);
+SET @inner=JSON_EXTRACT(JSON_EXTRACT(@trace,'$**.join_lookup_cache'),'$[1]');
+SELECT JSON_VALUE(@inner,'$.cause') AS wide_rejected,
+       JSON_VALUE(@inner,'$.estimated_hit_ratio') > 0.8 AS high_reuse,
+       JSON_VALUE(@inner,'$.estimated_net_savings') < 0 AS negative_net;
+SET optimizer_trace='enabled=off';
+DROP TABLE wide;
+
+--echo # Twenty 5 KiB records need twenty blocks, not thirteen.
+CREATE TABLE driver (a INT NOT NULL, KEY(a)) ENGINE=MyISAM;
+INSERT INTO driver SELECT 1+seq%20 FROM seq_1_to_200;
+CREATE TABLE payload (a INT NOT NULL PRIMARY KEY, v VARBINARY(5000)) ENGINE=MyISAM;
+INSERT INTO payload SELECT seq,REPEAT('x',5000) FROM seq_1_to_100;
+ANALYZE TABLE driver;
+SET optimizer_trace='enabled=on';
+SELECT SUM(LENGTH(payload.v)) FROM driver IGNORE INDEX(a) STRAIGHT_JOIN payload ON payload.a=driver.a;
+SET @trace=(SELECT trace FROM information_schema.optimizer_trace);
+SET @inner=JSON_EXTRACT(JSON_EXTRACT(@trace,'$**.join_lookup_cache'),'$[1]');
+SELECT JSON_VALUE(@inner,'$.cause') AS fragmented,
+       JSON_VALUE(@inner,'$.capacity') AS slots,
+       JSON_VALUE(@inner,'$.distinct_keys') AS ndv;
+SET optimizer_trace='enabled=off';
+DROP TABLE driver,payload;
+
+--echo # EITS prefix frequencies exclude NULLs. Only <=> probes a NULL key.
+CREATE TABLE nullable_driver (a INT, KEY(a)) ENGINE=MyISAM;
+INSERT INTO nullable_driver SELECT IF(seq<=50,NULL,seq%2) FROM seq_1_to_100;
+CREATE TABLE nullable_inner (a INT, KEY(a)) ENGINE=MyISAM;
+INSERT INTO nullable_inner SELECT seq-1 FROM seq_1_to_100;
+INSERT INTO nullable_inner VALUES (NULL);
+ANALYZE TABLE nullable_driver PERSISTENT FOR ALL;
+SET optimizer_trace='enabled=on';
+SELECT COUNT(*) FROM nullable_driver STRAIGHT_JOIN nullable_inner
+ON nullable_inner.a=nullable_driver.a;
+SET @trace=(SELECT trace FROM information_schema.optimizer_trace);
+SET @inner=JSON_EXTRACT(JSON_EXTRACT(@trace,'$**.join_lookup_cache'),'$[1]');
+SELECT JSON_VALUE(@inner,'$.distinct_keys') AS nonnull_keys;
+SELECT COUNT(*) FROM nullable_driver STRAIGHT_JOIN nullable_inner
+ON nullable_inner.a<=>nullable_driver.a;
+SET @trace=(SELECT trace FROM information_schema.optimizer_trace);
+SET @inner=JSON_EXTRACT(JSON_EXTRACT(@trace,'$**.join_lookup_cache'),'$[1]');
+SELECT JSON_VALUE(@inner,'$.distinct_keys') AS including_null;
+SET optimizer_trace='enabled=off';
+DROP TABLE nullable_driver,nullable_inner;
+
+--echo # The budget and access restrictions are hard vetoes.
+SET max_join_lookup_cache_size=0;
+SET optimizer_trace='enabled=on';
+SELECT COUNT(*) FROM t1 STRAIGHT_JOIN t2 ON t2.a=t1.a;
+SET @trace=(SELECT trace FROM information_schema.optimizer_trace);
+SELECT JSON_EXTRACT(@trace, '$**.join_lookup_cache') LIKE
+       '%"cause": "memory limit is zero"%' AS jlc_trace_memory_limit;
+SET optimizer_trace='enabled=off';
+SET max_join_lookup_cache_size=default;
+
+CREATE TABLE t_blob (a INT NOT NULL, payload BLOB, KEY(a));
+INSERT INTO t_blob VALUES (1,'a'),(1,'b'),(2,'c');
+SET optimizer_trace='enabled=on';
+SELECT COUNT(*) FROM t1 STRAIGHT_JOIN t_blob ON t_blob.a=t1.a;
+SET @trace=(SELECT trace FROM information_schema.optimizer_trace);
+SELECT JSON_EXTRACT(@trace, '$**.join_lookup_cache') LIKE
+       '%"cause": "BLOB row is not supported"%' AS jlc_trace_blob_reject;
+SET optimizer_trace='enabled=off';
+
+SET optimizer_trace='enabled=on';
+SELECT COUNT(*) FROM t1 LEFT JOIN t2 ON t2.a=t1.a;
+SET @trace=(SELECT trace FROM information_schema.optimizer_trace);
+SELECT JSON_EXTRACT(@trace, '$**.join_lookup_cache') LIKE
+       '%"cause": "outer join inner table is not supported"%'
+       AS jlc_trace_outer_join_reject;
+SET optimizer_trace='enabled=off';
+
+DROP TABLE t_blob,t1,t2;
+
+--echo # Embedded exposes no trace. Check the origin after pullout here.
+SET optimizer_switch='exists_to_in=on,semijoin=on,subquery_cache=off';
+CREATE TABLE d(k INT) ENGINE=MyISAM;
+INSERT INTO d VALUES (1),(2),(3),(4);
+CREATE TABLE r(k INT) ENGINE=MyISAM;
+INSERT INTO r VALUES (1),(2),(1),(2);
+CREATE TABLE f(k INT NOT NULL, v INT, KEY(k)) ENGINE=MyISAM;
+INSERT INTO f SELECT seq,seq FROM seq_1_to_100;
+INSERT INTO f VALUES (1,3);
+SET optimizer_trace='enabled=on';
+--replace_column 9 #
+EXPLAIN SELECT d.k FROM d WHERE EXISTS (SELECT 1 FROM r WHERE r.k=d.k AND
+ (SELECT /*+ JOIN_LOOKUP_CACHE(b) */ SUM(b.v) FROM r AS s STRAIGHT_JOIN f AS b
+ ON s.k=b.k WHERE b.v<=r.k)>0) ORDER BY d.k;
+SELECT JSON_CONTAINS(JSON_EXTRACT(TRACE,'$**.to'),'"semijoin"') AS converted,
+       JSON_CONTAINS(JSON_EXTRACT(TRACE,'$**.cause'),'"EXISTS subquery"') AS rejected
+FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace='enabled=off';
+DROP TABLE d,r,f;
+SET optimizer_switch=default;
+SET join_cache_level=default;

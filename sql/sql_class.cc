@@ -2038,6 +2038,13 @@ void add_to_status(STATUS_VAR *to_var, STATUS_VAR *from_var)
   to_var->table_open_cache_hits+= from_var->table_open_cache_hits;
   to_var->table_open_cache_misses+= from_var->table_open_cache_misses;
   to_var->table_open_cache_overflows+= from_var->table_open_cache_overflows;
+  to_var->join_lookup_cache_bypass+= from_var->join_lookup_cache_bypass;
+  to_var->join_lookup_cache_full+= from_var->join_lookup_cache_full;
+  to_var->join_lookup_cache_hit+= from_var->join_lookup_cache_hit;
+  to_var->join_lookup_cache_miss+= from_var->join_lookup_cache_miss;
+  to_var->join_lookup_cache_rows_cached+= from_var->join_lookup_cache_rows_cached;
+  to_var->join_lookup_cache_rows_replayed+= from_var->join_lookup_cache_rows_replayed;
+  to_var->join_lookup_cache_usage+= from_var->join_lookup_cache_usage;
   to_var->query_time+=          from_var->query_time;
 
   /*
@@ -2102,6 +2109,20 @@ void add_diff_to_status(STATUS_VAR *to_var, STATUS_VAR *from_var,
                                     dec_var->table_open_cache_misses;
   to_var->table_open_cache_overflows+= from_var->table_open_cache_overflows -
                                        dec_var->table_open_cache_overflows;
+  to_var->join_lookup_cache_bypass+=
+    from_var->join_lookup_cache_bypass - dec_var->join_lookup_cache_bypass;
+  to_var->join_lookup_cache_full+=
+    from_var->join_lookup_cache_full - dec_var->join_lookup_cache_full;
+  to_var->join_lookup_cache_hit+=
+    from_var->join_lookup_cache_hit - dec_var->join_lookup_cache_hit;
+  to_var->join_lookup_cache_miss+=
+    from_var->join_lookup_cache_miss - dec_var->join_lookup_cache_miss;
+  to_var->join_lookup_cache_rows_cached+=
+    from_var->join_lookup_cache_rows_cached - dec_var->join_lookup_cache_rows_cached;
+  to_var->join_lookup_cache_rows_replayed+=
+    from_var->join_lookup_cache_rows_replayed - dec_var->join_lookup_cache_rows_replayed;
+  to_var->join_lookup_cache_usage+=
+    from_var->join_lookup_cache_usage - dec_var->join_lookup_cache_usage;
   to_var->query_time+=            from_var->query_time - dec_var->query_time;
 
   /*

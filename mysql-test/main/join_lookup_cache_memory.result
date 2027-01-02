@@ -1,0 +1,30 @@
+SET join_cache_level=0,max_join_lookup_cache_size=16777216;
+CREATE TABLE d(k INT) ENGINE=MyISAM;
+INSERT INTO d VALUES(1),(2),(1),(2);
+CREATE TABLE f(k INT,v VARCHAR(1024) CHARACTER SET latin1, KEY(k)) ENGINE=MyISAM;
+INSERT INTO f SELECT seq%2+1,REPEAT('A',1024) FROM seq_1_to_8192;
+INSERT INTO f SELECT seq+2,'B' FROM seq_1_to_1000;
+SET max_session_mem_used=4194304;
+SELECT /*+ NO_JOIN_LOOKUP_CACHE(f) */ SUM(LENGTH(f.v)) FROM d STRAIGHT_JOIN f FORCE INDEX(k) ON f.k=d.k;
+SUM(LENGTH(f.v))
+16777216
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ SUM(LENGTH(f.v)) FROM d STRAIGHT_JOIN f FORCE INDEX(k) ON f.k=d.k;
+ERROR HY000: The MariaDB server is running with the --max-session-mem-used=4194304 option so it cannot execute this statement
+SET max_session_mem_used=default;
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ SUM(LENGTH(f.v)) FROM d STRAIGHT_JOIN f FORCE INDEX(k) ON f.k=d.k;
+SUM(LENGTH(f.v))
+16777216
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_hit';
+Variable_name	Value
+Join_lookup_cache_hit	2
+SET max_join_lookup_cache_size=5242880;
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ SUM(LENGTH(f.v)) FROM d STRAIGHT_JOIN f FORCE INDEX(k) ON f.k=d.k;
+SUM(LENGTH(f.v))
+16777216
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_full';
+Variable_name	Value
+Join_lookup_cache_full	1
+DROP TABLE f,d;
+SET join_cache_level=default,max_join_lookup_cache_size=default;

@@ -268,17 +268,7 @@ explain select * from t1 where a=1 or b=1	{
             }
           },
           {
-            "make_join_readinfo": [
-              {
-                "partial_result_cache": {
-                  "table": "t1",
-                  "chosen": false,
-                  "cause": "disabled by optimizer_switch",
-                  "estimated_hit_ratio": 0,
-                  "estimated_saved_cost": 0
-                }
-              }
-            ]
+            "make_join_readinfo": []
           }
         ]
       }

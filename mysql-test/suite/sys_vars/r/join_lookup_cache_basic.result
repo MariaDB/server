@@ -1,0 +1,28 @@
+# join lookup cache configuration
+SELECT @@optimizer_switch LIKE '%join_lookup_cache=off%';
+@@optimizer_switch LIKE '%join_lookup_cache=off%'
+1
+SET optimizer_switch='join_lookup_cache=on';
+SELECT @@optimizer_switch LIKE '%join_lookup_cache=on%';
+@@optimizer_switch LIKE '%join_lookup_cache=on%'
+1
+SET optimizer_switch='join_lookup_cache=off';
+SELECT @@optimizer_switch LIKE '%join_lookup_cache=off%';
+@@optimizer_switch LIKE '%join_lookup_cache=off%'
+1
+SELECT @@max_join_lookup_cache_size;
+@@max_join_lookup_cache_size
+131072
+SET SESSION max_join_lookup_cache_size=1048576;
+SELECT @@max_join_lookup_cache_size;
+@@max_join_lookup_cache_size
+1048576
+SET SESSION max_join_lookup_cache_size=0;
+SELECT @@max_join_lookup_cache_size;
+@@max_join_lookup_cache_size
+0
+SET SESSION max_join_lookup_cache_size=DEFAULT;
+SELECT @@max_join_lookup_cache_size;
+@@max_join_lookup_cache_size
+131072
+SET optimizer_switch=default;

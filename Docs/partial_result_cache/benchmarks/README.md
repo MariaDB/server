@@ -1,58 +1,22 @@
-# PTRC Benchmark Reproduction Package
+# Join Lookup Cache workload
 
-This directory contains a reproducible local benchmark harness for the
-MariaDB nested-loop join Partial Result Cache prototype.
-
-The harness is intended to produce review artifacts, not official benchmark
-claims. Attach the generated raw output to an MDEV or pull request before
-quoting any speedup.
-
-## Workloads
-
-- `sql/q17.sql`: standard TPC-H Q17 correlated subquery workload.
-- `sql/nlj_case4.sql`: TPCH-derived repeated nested-loop join case that
-  stresses repeated `JT_REF` inner lookups.
-
-Run both workloads with this 2x2 matrix:
-
-| Mode | `subquery_cache` | `partial_result_cache` |
-|---|---|---|
-| `sqoff_ptrcoff` | off | off |
-| `sqoff_ptrcon` | off | on |
-| `sqon_ptrcoff` | on | off |
-| `sqon_ptrcon` | on | on |
-
-## Expected Schema
-
-The SQL files assume the standard TPC-H table names and indexes used by the
-local MariaDB PTRC validation:
-
-- `part(p_partkey, p_brand, p_container)`
-- `lineitem(l_partkey, l_quantity, l_extendedprice, ...)`
-- `partsupp(ps_partkey, ps_suppkey, ...)`
-
-Use a release build and a fixed, documented server configuration. For the NLJ
-case, use `join_cache_level=0` to isolate PTRC from MariaDB join-buffer plans.
-
-## Usage
+Use a Release server with lineitem and partsupp loaded and indexed by part
+key. This derived self-join is not a standard benchmark query. Keep the
+data, statistics and server settings fixed. The harness disables the SQL
+query cache and join buffering for both modes. Only join_lookup_cache
+changes. No positive cache hint is used; verify actual selection in the plan.
 
 ```bash
 Docs/partial_result_cache/benchmarks/run_ptrc_benchmark.sh \
-  --mysql build_release/client/mariadb \
-  --socket /tmp/mariadb-ptrc-release.sock \
-  --database tpch_sf1 \
-  --out /tmp/mariadb-ptrc-bench-$(date +%Y%m%d-%H%M%S)
+  --mysql build_release/client/mariadb --socket /tmp/jlc.sock \
+  --database tpch_sf1 --runs 9 --warmup 1
 ```
 
-The script writes:
-
-- `summary.tsv`: workload, mode, round, seconds, and result hash.
-- `environment.txt`: client/server variables and version.
-- `plans/*.txt`: `EXPLAIN`, `EXPLAIN FORMAT=JSON`, and
-  `ANALYZE FORMAT=JSON` output.
-- `status/*.txt`: `Partial_result_cache%`, `Subquery_cache%`, and
-  `Handler_read%` snapshots before and after measured statements.
-- `results/*.txt`: raw query output used for the SHA-256 hash.
-
-Use at least one warmup and five measured rounds for community-facing
-evidence. Keep result hashes identical across modes before comparing timings.
+The query is in `sql/nlj_case4.sql`. Specify `--user` to override the
+client user. Use a new directory for `--out` or omit it to create a
+temporary directory. Each mode has an EXPLAIN FORMAT=JSON plan
+and a separate ANALYZE FORMAT=JSON run with session counters. Each measured
+round uses a new connection, records a server timestamp before and after
+the statement, and compares its output byte-for-byte with the first run.
+Times include the local client round trip. A result difference stops the
+run. The script does not change global settings or flush global counters.

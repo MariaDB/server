@@ -897,7 +897,8 @@ public:
   st_select_lex_unit()
     : union_result(NULL), table(NULL),  result(NULL), fake_select_lex(NULL),
       last_procedure(NULL),cleaned(false), bag_set_op_optimized(false),
-      have_except_all_or_intersect_all(false), pushdown_unit(NULL)
+      have_except_all_or_intersect_all(false), pushdown_unit(NULL),
+      lifted_from_exists(false)
   {
   }
 
@@ -975,6 +976,9 @@ public:
   bool is_view:1;
   bool describe:1; /* union exec() called for EXPLAIN */
   bool columns_are_renamed:1;
+  // Retain the origin of a subquery lifted out of an EXISTS predicate.
+  bool lifted_from_exists:1;
+  bool has_exists_origin() const;
   inline bool rename_item_list(TABLE_LIST *derived_arg);
   inline bool rename_types_list(List<Lex_ident_sys> *new_names);
 

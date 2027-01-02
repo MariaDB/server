@@ -1,3 +1,2 @@
-SHOW GLOBAL STATUS LIKE 'Partial_result_cache%';
-SHOW GLOBAL STATUS LIKE 'Subquery_cache%';
-SHOW GLOBAL STATUS LIKE 'Handler_read%';
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+SHOW SESSION STATUS LIKE 'Handler_read%';

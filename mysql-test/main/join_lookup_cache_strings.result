@@ -1,0 +1,115 @@
+SET join_cache_level=0, optimizer_switch='join_lookup_cache=off';
+CREATE TABLE d(id INT, k VARCHAR(32)) ENGINE=MyISAM
+CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+CREATE TABLE f(k VARCHAR(32), v INT, KEY(k)) ENGINE=MyISAM
+CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+INSERT INTO d VALUES (1,'abc'),(2,'ABC'),(3,NULL),(4,'abc   '),
+(5,NULL),(6,'abc'),(7,'ABC'),(8,'missing'),(9,'missing');
+INSERT INTO f SELECT seq,seq FROM seq_1_to_100;
+INSERT INTO f VALUES ('ABC',101),('abc ',102),(NULL,103),(NULL,104);
+SELECT d.id,f.v FROM d STRAIGHT_JOIN f ON d.k=f.k ORDER BY d.id,f.v;
+id	v
+1	101
+1	102
+2	101
+2	102
+4	101
+4	102
+6	101
+6	102
+7	101
+7	102
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ d.id,f.v FROM d STRAIGHT_JOIN f ON d.k=f.k ORDER BY d.id,f.v;
+id	v
+1	101
+1	102
+2	101
+2	102
+4	101
+4	102
+6	101
+6	102
+7	101
+7	102
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	3
+Join_lookup_cache_miss	4
+Join_lookup_cache_rows_cached	6
+Join_lookup_cache_rows_replayed	4
+Join_lookup_cache_usage	1
+SELECT d.id,f.v FROM d STRAIGHT_JOIN f ON d.k<=>f.k ORDER BY d.id,f.v;
+id	v
+1	101
+1	102
+2	101
+2	102
+3	103
+3	104
+4	101
+4	102
+5	103
+5	104
+6	101
+6	102
+7	101
+7	102
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ d.id,f.v FROM d STRAIGHT_JOIN f ON d.k<=>f.k ORDER BY d.id,f.v;
+id	v
+1	101
+1	102
+2	101
+2	102
+3	103
+3	104
+4	101
+4	102
+5	103
+5	104
+6	101
+6	102
+7	101
+7	102
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	0
+Join_lookup_cache_miss	0
+Join_lookup_cache_rows_cached	0
+Join_lookup_cache_rows_replayed	0
+Join_lookup_cache_usage	0
+# A collation-equivalent group can alternate byte-distinct probes.
+CREATE TABLE x(k VARCHAR(32) NOT NULL, KEY(k)) ENGINE=MyISAM
+CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+CREATE TABLE y(k VARCHAR(32) PRIMARY KEY, v INT) ENGINE=MyISAM
+CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+INSERT INTO x SELECT IF(seq%2,'a','A') FROM seq_1_to_1024;
+INSERT INTO y SELECT seq,seq FROM seq_1_to_100;
+INSERT INTO y VALUES('a',101);
+ANALYZE TABLE x,y PERSISTENT FOR ALL;
+Table	Op	Msg_type	Msg_text
+test.x	analyze	status	Engine-independent statistics collected
+test.x	analyze	status	Table is already up to date
+test.y	analyze	status	Engine-independent statistics collected
+test.y	analyze	status	OK
+SET optimizer_switch='join_lookup_cache=on';
+FLUSH SESSION STATUS;
+SELECT SUM(y.v) FROM x FORCE INDEX(k) STRAIGHT_JOIN y ON x.k=y.k;
+SUM(y.v)
+103424
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	1022
+Join_lookup_cache_miss	2
+Join_lookup_cache_rows_cached	2
+Join_lookup_cache_rows_replayed	1022
+Join_lookup_cache_usage	1
+DROP TABLE d,f,x,y;
+SET join_cache_level=default, optimizer_switch=default;

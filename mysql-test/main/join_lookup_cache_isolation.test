@@ -1,0 +1,37 @@
+--source include/not_embedded.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--disable_ps2_protocol
+SET join_cache_level=0,optimizer_switch='join_lookup_cache=on';
+CREATE TABLE d(id INT PRIMARY KEY,k INT) ENGINE=InnoDB;
+INSERT INTO d VALUES(1,1),(2,2),(3,1);
+CREATE TABLE u(k INT PRIMARY KEY,v INT) ENGINE=InnoDB;
+INSERT INTO u SELECT seq,seq*10 FROM seq_1_to_100;
+let $q= SELECT /*+ JOIN_LOOKUP_CACHE(u) */ d.id,u.v FROM d STRAIGHT_JOIN u ON u.k=d.k;
+SET transaction_isolation='READ-UNCOMMITTED';
+FLUSH SESSION STATUS;
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+SET transaction_isolation='SERIALIZABLE';
+FLUSH SESSION STATUS;
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+SET transaction_isolation='REPEATABLE-READ';
+SET innodb_lock_wait_timeout=1;
+connect (other,localhost,root,,test);
+BEGIN;
+UPDATE u SET v=11 WHERE k=1;
+connection default;
+FLUSH SESSION STATUS;
+--error ER_LOCK_WAIT_TIMEOUT
+eval $q FOR UPDATE;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+connection other;
+ROLLBACK;
+disconnect other;
+connection default;
+FLUSH SESSION STATUS;
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_hit';
+DROP TABLE d,u;
+SET transaction_isolation=default,innodb_lock_wait_timeout=default,join_cache_level=default,optimizer_switch=default;

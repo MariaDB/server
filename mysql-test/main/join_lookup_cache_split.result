@@ -1,0 +1,107 @@
+# Four rows just fit one block, but a key header displaces a row.
+SET join_cache_level=0;
+SET optimizer_switch='join_lookup_cache=on';
+CREATE TABLE d (k INT NOT NULL, KEY(k)) ENGINE=MyISAM;
+INSERT INTO d SELECT seq%14 FROM seq_1_to_560;
+CREATE TABLE f (k INT NOT NULL, v VARBINARY(2020), KEY(k)) ENGINE=MyISAM;
+INSERT INTO f SELECT seq%100,LPAD(seq,2020,'0') FROM seq_1_to_400;
+ANALYZE TABLE d,f PERSISTENT FOR ALL;
+Table	Op	Msg_type	Msg_text
+test.d	analyze	status	Engine-independent statistics collected
+test.d	analyze	status	Table is already up to date
+test.f	analyze	status	Engine-independent statistics collected
+test.f	analyze	status	Table is already up to date
+# The default 16 blocks hold 12 batches. Do not select the cache.
+SET optimizer_trace='enabled=on';
+FLUSH SESSION STATUS;
+SELECT COUNT(*),SUM(CAST(v AS UNSIGNED))
+FROM d IGNORE INDEX(k) STRAIGHT_JOIN f ON f.k=d.k;
+COUNT(*)	SUM(CAST(v AS UNSIGNED))
+2240	366560
+SET @trace=(SELECT trace FROM information_schema.optimizer_trace);
+SET @inner=JSON_EXTRACT(JSON_EXTRACT(@trace,'$**.join_lookup_cache'),'$[1]');
+SELECT JSON_VALUE(@inner,'$.cause') AS decision,
+JSON_VALUE(@inner,'$.capacity') AS slots,
+JSON_VALUE(@inner,'$.distinct_keys') AS ndv;
+decision	slots	ndv
+working set exceeds capacity	12	14
+SET optimizer_trace='enabled=off';
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	0
+Join_lookup_cache_miss	0
+Join_lookup_cache_rows_cached	0
+Join_lookup_cache_rows_replayed	0
+Join_lookup_cache_usage	0
+# Force the same layout to check the actual overflow boundary.
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ COUNT(*),SUM(CAST(v AS UNSIGNED))
+FROM d IGNORE INDEX(k) STRAIGHT_JOIN f ON f.k=d.k;
+COUNT(*)	SUM(CAST(v AS UNSIGNED))
+2240	366560
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	1
+Join_lookup_cache_hit	468
+Join_lookup_cache_miss	92
+Join_lookup_cache_rows_cached	48
+Join_lookup_cache_rows_replayed	1872
+Join_lookup_cache_usage	1
+# Shared block tails let all 14 batches fit in 18 blocks.
+SET max_join_lookup_cache_size=147456;
+FLUSH SESSION STATUS;
+SELECT COUNT(*),SUM(CAST(v AS UNSIGNED))
+FROM d IGNORE INDEX(k) STRAIGHT_JOIN f ON f.k=d.k;
+COUNT(*)	SUM(CAST(v AS UNSIGNED))
+2240	366560
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	546
+Join_lookup_cache_miss	14
+Join_lookup_cache_rows_cached	56
+Join_lookup_cache_rows_replayed	2184
+Join_lookup_cache_usage	1
+DROP TABLE d,f;
+SET max_join_lookup_cache_size=default;
+# A block fits three rows but not two full batches. Share its tail.
+CREATE TABLE d (k INT NOT NULL, KEY(k)) ENGINE=MyISAM;
+INSERT INTO d SELECT seq%20 FROM seq_1_to_400;
+CREATE TABLE f (k INT NOT NULL, v VARBINARY(2484), KEY(k)) ENGINE=MyISAM;
+INSERT INTO f SELECT seq%100,LPAD(seq,2484,'0') FROM seq_1_to_200;
+ANALYZE TABLE d,f PERSISTENT FOR ALL;
+Table	Op	Msg_type	Msg_text
+test.d	analyze	status	Engine-independent statistics collected
+test.d	analyze	status	Table is already up to date
+test.f	analyze	status	Engine-independent statistics collected
+test.f	analyze	status	Table is already up to date
+SET optimizer_trace='enabled=on';
+FLUSH SESSION STATUS;
+SELECT COUNT(*),SUM(CAST(v AS UNSIGNED))
+FROM d IGNORE INDEX(k) STRAIGHT_JOIN f ON f.k=d.k;
+COUNT(*)	SUM(CAST(v AS UNSIGNED))
+800	51600
+SET @trace=(SELECT trace FROM information_schema.optimizer_trace);
+SET @inner=JSON_EXTRACT(JSON_EXTRACT(@trace,'$**.join_lookup_cache'),'$[1]');
+SELECT JSON_VALUE(@inner,'$.cause') AS decision,
+JSON_VALUE(@inner,'$.capacity') AS slots,
+JSON_VALUE(@inner,'$.distinct_keys') AS ndv;
+decision	slots	ndv
+chosen by cost	24	20
+SET optimizer_trace='enabled=off';
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	380
+Join_lookup_cache_miss	20
+Join_lookup_cache_rows_cached	40
+Join_lookup_cache_rows_replayed	760
+Join_lookup_cache_usage	1
+DROP TABLE d,f;
+SET join_cache_level=default;
+SET optimizer_switch=default;

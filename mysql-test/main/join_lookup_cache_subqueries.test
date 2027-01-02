@@ -1,0 +1,78 @@
+# Check counters for one execution, also under --ps-protocol.
+--disable_ps2_protocol
+--source include/have_sequence.inc
+SET join_cache_level=0, optimizer_switch='join_lookup_cache=on,subquery_cache=off,exists_to_in=off';
+CREATE TABLE d(k INT) ENGINE=MyISAM;
+INSERT INTO d VALUES (1),(2),(3),(4);
+CREATE TABLE r(k INT) ENGINE=MyISAM;
+INSERT INTO r VALUES (1),(2),(1),(2);
+CREATE TABLE f(k INT NOT NULL, v INT, KEY(k)) ENGINE=MyISAM;
+INSERT INTO f SELECT seq,seq FROM seq_1_to_100;
+INSERT INTO f VALUES (1,3);
+let $exists= SELECT d.k FROM d WHERE EXISTS (SELECT /*+ JOIN_LOOKUP_CACHE(f) */ 1 FROM r STRAIGHT_JOIN f ON f.k=r.k WHERE f.v=d.k) ORDER BY d.k;
+let $not_exists= SELECT d.k FROM d WHERE NOT EXISTS (SELECT /*+ JOIN_LOOKUP_CACHE(f) */ 1 FROM r STRAIGHT_JOIN f ON f.k=r.k WHERE f.v=d.k) ORDER BY d.k;
+FLUSH SESSION STATUS;
+eval $exists;
+eval $not_exists;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+SET optimizer_switch='exists_to_in=on,semijoin=off';
+FLUSH SESSION STATUS;
+eval $exists;
+eval $not_exists;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+SET optimizer_switch='semijoin=on';
+FLUSH SESSION STATUS;
+eval $exists;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+--echo # A scalar descendant must stay excluded after a semi-join pullout.
+let $descendant= SELECT d.k FROM d WHERE EXISTS (SELECT 1 FROM r WHERE r.k=d.k AND (SELECT /*+ JOIN_LOOKUP_CACHE(b) */ SUM(b.v) FROM r AS s STRAIGHT_JOIN f AS b ON s.k=b.k WHERE b.v<=r.k)>0) ORDER BY d.k;
+--replace_column 9 #
+eval EXPLAIN $descendant;
+FLUSH SESSION STATUS;
+eval $descendant;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+--echo # Outer lookup remains eligible. A correlated scalar unit shares its budget.
+SET max_join_lookup_cache_size=8192;
+SET optimizer_switch='exists_to_in=off';
+let $nested= SELECT /*+ JOIN_LOOKUP_CACHE(a) */ r.k, a.v, (SELECT /*+ JOIN_LOOKUP_CACHE(b) */ SUM(b.v) FROM r AS s STRAIGHT_JOIN f AS b ON s.k=b.k WHERE b.v<=a.v) AS total FROM r STRAIGHT_JOIN f AS a ON r.k=a.k ORDER BY r.k,a.v;
+FLUSH SESSION STATUS;
+eval $nested;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+--disable_result_log
+let $out=`ANALYZE FORMAT=JSON $nested`;
+--enable_result_log
+--disable_query_log
+eval SET @plan='$out';
+--enable_query_log
+SELECT JSON_EXTRACT(@plan,'$**.r_join_lookup_cache_mem_used') AS block_bytes;
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(a) */ r.k,a.v,EXISTS (SELECT /*+ JOIN_LOOKUP_CACHE(b) */ 1 FROM r AS s STRAIGHT_JOIN f AS b ON s.k=b.k WHERE b.v=a.v) AS found FROM r STRAIGHT_JOIN f AS a ON r.k=a.k ORDER BY r.k,a.v;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+--echo # A non-aligned remainder must not misalign the inner store.
+SET max_join_lookup_cache_size=12001;
+FLUSH SESSION STATUS;
+eval $nested;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+SET max_join_lookup_cache_size=8192;
+--echo # Both UNION arms run under the same active-store ceiling.
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(a) */ SUM(a.v) FROM r STRAIGHT_JOIN f AS a ON r.k=a.k
+UNION ALL
+SELECT /*+ JOIN_LOOKUP_CACHE(b) */ SUM(b.v) FROM r STRAIGHT_JOIN f AS b ON r.k=b.k;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+--echo # A second execution can use all blocks again.
+PREPARE stmt FROM "SELECT /*+ JOIN_LOOKUP_CACHE(a) */ SUM(a.v) FROM r STRAIGHT_JOIN f AS a ON r.k=a.k";
+FLUSH SESSION STATUS;
+EXECUTE stmt;
+EXECUTE stmt;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+DEALLOCATE PREPARE stmt;
+--echo # LIMIT can stop before EOF. A second probe needs the later match.
+FLUSH SESSION STATUS;
+SELECT d.k,(SELECT /*+ JOIN_LOOKUP_CACHE(f) */ f.v
+  FROM r STRAIGHT_JOIN f ON f.k=r.k
+  WHERE f.v=d.k LIMIT 1) AS matched
+FROM d ORDER BY d.k;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+DROP TABLE d,r,f;
+SET optimizer_switch=default, join_cache_level=default, max_join_lookup_cache_size=default;

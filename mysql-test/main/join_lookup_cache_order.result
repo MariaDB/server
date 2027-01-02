@@ -1,0 +1,89 @@
+SET join_cache_level=0,optimizer_switch='join_lookup_cache=on,mrr=off';
+CREATE TABLE d(id INT PRIMARY KEY,k INT NOT NULL,c INT NOT NULL,KEY(k),KEY(c,k)) ENGINE=MyISAM;
+INSERT INTO d SELECT seq,seq%32,seq%3 FROM seq_1_to_4096;
+CREATE TABLE u(k INT PRIMARY KEY,v INT NOT NULL) ENGINE=MyISAM;
+INSERT INTO u SELECT seq-1,seq FROM seq_1_to_1000;
+ANALYZE TABLE d,u PERSISTENT FOR ALL;
+Table	Op	Msg_type	Msg_text
+test.d	analyze	status	Engine-independent statistics collected
+test.d	analyze	status	Table is already up to date
+test.u	analyze	status	Engine-independent statistics collected
+test.u	analyze	status	OK
+# Ordered range and ref already reuse consecutive keys.
+FLUSH SESSION STATUS;
+SELECT SUM(u.v+d.id) FROM d FORCE INDEX(k) STRAIGHT_JOIN u ON d.k=u.k WHERE d.k BETWEEN 1 AND 8;
+SUM(u.v+d.id)
+2091008
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	0
+FLUSH SESSION STATUS;
+SELECT SUM(u.v+d.id) FROM d FORCE INDEX(c) STRAIGHT_JOIN u ON d.k=u.k WHERE d.c=1;
+SUM(u.v+d.id)
+2820780
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	0
+# Grouping on ordered input versus grouping and sorting after the join.
+SET optimizer_switch='mrr=on,mrr_cost_based=off';
+FLUSH SESSION STATUS;
+SELECT SUM(u.v+d.id) FROM d FORCE INDEX(k) STRAIGHT_JOIN u ON d.k=u.k WHERE d.k BETWEEN 1 AND 8;
+SUM(u.v+d.id)
+2091008
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	1
+SET optimizer_switch='mrr=off';
+FLUSH SESSION STATUS;
+SELECT d.k,SUM(u.v) FROM d FORCE INDEX(k) STRAIGHT_JOIN u ON d.k=u.k GROUP BY d.k ORDER BY d.k LIMIT 3;
+k	SUM(u.v)
+0	128
+1	256
+2	384
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	0
+FLUSH SESSION STATUS;
+SELECT d.k,SUM(u.v+d.id) FROM d IGNORE INDEX(k,c) STRAIGHT_JOIN u ON d.k=u.k GROUP BY d.k ORDER BY d.k LIMIT 3;
+k	SUM(u.v+d.id)
+0	264320
+1	260480
+2	260736
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_hit';
+Variable_name	Value
+Join_lookup_cache_hit	4064
+FLUSH SESSION STATUS;
+SELECT d.id,u.v FROM d IGNORE INDEX(k,c) STRAIGHT_JOIN u ON d.k=u.k ORDER BY d.k,u.v+d.id LIMIT 5;
+id	v
+32	1
+64	1
+96	1
+128	1
+160	1
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_hit';
+Variable_name	Value
+Join_lookup_cache_hit	4064
+# Constant leading part plus a single driving field.
+CREATE TABLE f(tenant INT,k INT,v INT,PRIMARY KEY(tenant,k)) ENGINE=MyISAM;
+INSERT INTO f SELECT 1,k,v FROM u;
+INSERT INTO f SELECT 2,k,v+1 FROM u;
+ANALYZE TABLE f;
+Table	Op	Msg_type	Msg_text
+test.f	analyze	status	Engine-independent statistics collected
+test.f	analyze	status	OK
+FLUSH SESSION STATUS;
+SELECT SUM(f.v+d.id) FROM d IGNORE INDEX(k,c) STRAIGHT_JOIN f ON f.tenant=1 AND d.k=f.k;
+SUM(f.v+d.id)
+8458240
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_hit';
+Variable_name	Value
+Join_lookup_cache_hit	4064
+FLUSH SESSION STATUS;
+SELECT SUM(f.v+d.id) FROM d IGNORE INDEX(k,c) STRAIGHT_JOIN f ON f.tenant=d.c AND d.k=f.k;
+SUM(f.v+d.id)
+5640182
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+Variable_name	Value
+Join_lookup_cache_usage	0
+DROP TABLE d,u,f;
+SET optimizer_switch=default, join_cache_level=default;

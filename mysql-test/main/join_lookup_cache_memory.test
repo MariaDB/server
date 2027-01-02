@@ -1,0 +1,24 @@
+--source include/not_embedded.inc
+--source include/have_sequence.inc
+--disable_ps2_protocol
+SET join_cache_level=0,max_join_lookup_cache_size=16777216;
+CREATE TABLE d(k INT) ENGINE=MyISAM;
+INSERT INTO d VALUES(1),(2),(1),(2);
+CREATE TABLE f(k INT,v VARCHAR(1024) CHARACTER SET latin1, KEY(k)) ENGINE=MyISAM;
+INSERT INTO f SELECT seq%2+1,REPEAT('A',1024) FROM seq_1_to_8192;
+INSERT INTO f SELECT seq+2,'B' FROM seq_1_to_1000;
+let $q= SELECT /*+ JOIN_LOOKUP_CACHE(f) */ SUM(LENGTH(f.v)) FROM d STRAIGHT_JOIN f FORCE INDEX(k) ON f.k=d.k;
+SET max_session_mem_used=4194304;
+SELECT /*+ NO_JOIN_LOOKUP_CACHE(f) */ SUM(LENGTH(f.v)) FROM d STRAIGHT_JOIN f FORCE INDEX(k) ON f.k=d.k;
+--error ER_OPTION_PREVENTS_STATEMENT
+eval $q;
+SET max_session_mem_used=default;
+FLUSH SESSION STATUS;
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_hit';
+SET max_join_lookup_cache_size=5242880;
+FLUSH SESSION STATUS;
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_full';
+DROP TABLE f,d;
+SET join_cache_level=default,max_join_lookup_cache_size=default;

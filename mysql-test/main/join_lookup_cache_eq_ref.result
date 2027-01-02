@@ -1,0 +1,200 @@
+# A,A,B,A: consecutive keys stay in the native eq_ref cache.
+CREATE TABLE d (id INT, k INT, lo INT) ENGINE=MyISAM;
+INSERT INTO d VALUES (1,1,0),(2,1,1),(3,2,0),(4,1,2),(5,3,0),
+(6,1,0),(7,NULL,2),(8,999,0),(9,999,0),
+(10,2,0),(11,999,0),(12,999,0);
+CREATE TABLE u (k INT NOT NULL PRIMARY KEY, val INT) ENGINE=InnoDB;
+INSERT INTO u SELECT seq,seq*100 FROM seq_1_to_100;
+SET join_cache_level=0;
+SET optimizer_switch='join_lookup_cache=off';
+SELECT STRAIGHT_JOIN d.id,u.val FROM d JOIN u ON u.k=d.k WHERE u.val>=d.lo*70;
+id	val
+1	100
+2	100
+3	200
+5	300
+6	100
+10	200
+SET optimizer_switch='join_lookup_cache=on';
+EXPLAIN SELECT /*+ JOIN_LOOKUP_CACHE(u) */ STRAIGHT_JOIN d.id,u.val FROM d JOIN u ON u.k=d.k WHERE u.val>=d.lo*70;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	d	ALL	NULL	NULL	NULL	NULL	#	Using where
+1	SIMPLE	u	eq_ref	PRIMARY	PRIMARY	4	test.d.k	#	Using where; Using join lookup cache
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(u) */ STRAIGHT_JOIN d.id,u.val FROM d JOIN u ON u.k=d.k WHERE u.val>=d.lo*70;
+id	val
+1	100
+2	100
+3	200
+5	300
+6	100
+10	200
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	4
+Join_lookup_cache_miss	4
+Join_lookup_cache_rows_cached	3
+Join_lookup_cache_rows_replayed	3
+Join_lookup_cache_usage	1
+# A rejected replay followed by overflow must not unlock another row.
+SET max_join_lookup_cache_size=160;
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(u) */ STRAIGHT_JOIN d.id,u.val FROM d JOIN u ON u.k=d.k WHERE u.val>=d.lo*70;
+id	val
+1	100
+2	100
+3	200
+5	300
+6	100
+10	200
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_bypass';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+SET max_join_lookup_cache_size=default;
+# Repeated executions must not reuse stale rows.
+PREPARE stmt FROM 'SELECT /*+ JOIN_LOOKUP_CACHE(u) */ STRAIGHT_JOIN d.id,u.val FROM d JOIN u ON u.k=d.k';
+EXECUTE stmt;
+id	val
+1	100
+2	100
+3	200
+4	100
+5	300
+6	100
+10	200
+UPDATE u SET val=101 WHERE k=1;
+EXECUTE stmt;
+id	val
+1	101
+2	101
+3	200
+4	101
+5	300
+6	101
+10	200
+DEALLOCATE PREPARE stmt;
+# A,B,A,A,B: a replay updates the native last-key cache as well.
+TRUNCATE d;
+INSERT INTO d VALUES (1,1,0),(2,2,0),(3,1,0),(4,1,0),(5,2,0);
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(u) */ STRAIGHT_JOIN d.id,u.val FROM d JOIN u ON u.k=d.k WHERE u.val>=d.lo*70;
+id	val
+1	101
+2	200
+3	101
+4	101
+5	200
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	2
+Join_lookup_cache_miss	2
+Join_lookup_cache_rows_cached	2
+Join_lookup_cache_rows_replayed	2
+Join_lookup_cache_usage	1
+# Unique driving keys have no reuse. A composite prefix may repeat.
+CREATE TABLE purchases (customer INT NOT NULL, item INT NOT NULL,
+UNIQUE KEY(customer,item)) ENGINE=MyISAM;
+INSERT INTO purchases SELECT 1+seq%5,seq FROM seq_1_to_100;
+ANALYZE TABLE purchases;
+Table	Op	Msg_type	Msg_text
+test.purchases	analyze	status	Engine-independent statistics collected
+test.purchases	analyze	status	OK
+FLUSH SESSION STATUS;
+SELECT COUNT(*) FROM u STRAIGHT_JOIN purchases AS p ON p.customer=u.k;
+COUNT(*)
+100
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_miss';
+Variable_name	Value
+Join_lookup_cache_miss	0
+FLUSH SESSION STATUS;
+SELECT SUM(u.val) FROM purchases AS p IGNORE INDEX FOR JOIN (customer)
+STRAIGHT_JOIN u ON p.customer=u.k;
+SUM(u.val)
+30020
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_hit';
+Variable_name	Value
+Join_lookup_cache_hit	95
+SET max_join_lookup_cache_size=1;
+FLUSH SESSION STATUS;
+SELECT SUM(u.val) FROM purchases AS p IGNORE INDEX FOR JOIN (customer)
+STRAIGHT_JOIN u ON p.customer=u.k;
+SUM(u.val)
+30020
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_miss';
+Variable_name	Value
+Join_lookup_cache_miss	0
+SET max_join_lookup_cache_size=default;
+# An ordered eq_ref driver already benefits from consecutive reuse.
+FLUSH SESSION STATUS;
+SELECT STRAIGHT_JOIN p.customer,u.val FROM purchases AS p FORCE INDEX(customer)
+JOIN u ON p.customer=u.k ORDER BY p.customer LIMIT 6;
+customer	val
+1	101
+1	101
+1	101
+1	101
+1	101
+1	101
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_miss';
+Variable_name	Value
+Join_lookup_cache_miss	0
+FLUSH SESSION STATUS;
+SELECT SUM(u.val) FROM purchases AS p FORCE INDEX(customer)
+STRAIGHT_JOIN u ON p.customer=u.k;
+SUM(u.val)
+30020
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_miss';
+Variable_name	Value
+Join_lookup_cache_miss	0
+DROP TABLE purchases,u,d;
+# A cyclic dimension can have zero hits in the first two windows.
+CREATE TABLE d(id INT PRIMARY KEY,k INT NOT NULL,KEY(k)) ENGINE=MyISAM;
+INSERT INTO d SELECT seq,seq%512 FROM seq_1_to_4096;
+CREATE TABLE u(k INT PRIMARY KEY,v INT) ENGINE=MyISAM;
+INSERT INTO u SELECT seq-1,seq FROM seq_1_to_1024;
+ANALYZE TABLE d,u PERSISTENT FOR ALL;
+Table	Op	Msg_type	Msg_text
+test.d	analyze	status	Engine-independent statistics collected
+test.d	analyze	status	Table is already up to date
+test.u	analyze	status	Engine-independent statistics collected
+test.u	analyze	status	OK
+FLUSH SESSION STATUS;
+SELECT SUM(d.id+u.v) FROM d IGNORE INDEX(k) STRAIGHT_JOIN u ON u.k=d.k;
+SUM(d.id+u.v)
+9441280
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	3584
+Join_lookup_cache_miss	512
+Join_lookup_cache_rows_cached	512
+Join_lookup_cache_rows_replayed	3584
+Join_lookup_cache_usage	1
+# Undeclared physical grouping already gets native eq_ref reuse.
+TRUNCATE d;
+INSERT INTO d SELECT seq,(seq-1) DIV 100 FROM seq_1_to_51200;
+ANALYZE TABLE d PERSISTENT FOR ALL;
+Table	Op	Msg_type	Msg_text
+test.d	analyze	status	Engine-independent statistics collected
+test.d	analyze	status	Table is already up to date
+FLUSH SESSION STATUS;
+SELECT SUM(d.id+u.v) FROM d IGNORE INDEX(k) STRAIGHT_JOIN u ON u.k=d.k;
+SUM(d.id+u.v)
+1323878400
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	1
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	0
+Join_lookup_cache_miss	200
+Join_lookup_cache_rows_cached	199
+Join_lookup_cache_rows_replayed	0
+Join_lookup_cache_usage	1
+DROP TABLE d,u;
+SET optimizer_switch=default;
+SET join_cache_level=default;

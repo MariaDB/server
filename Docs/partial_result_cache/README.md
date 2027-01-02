@@ -1,36 +1,27 @@
-# Partial Result Cache for MariaDB Nested Loop Joins
+# Join Lookup Cache (MDEV-40133)
 
-Partial Result Cache (PRC/PTRC) for MariaDB is an experimental
-statement-local result cache for repeated nested-loop join inner lookups.
+A statement can look up the same inner key many times. For example, an
+item may be purchased repeatedly by a small number of customers. Looking
+up each customer and all of that customer's other purchases can involve
+many repeated reads. The Join Lookup Cache (JLC) memoizes the complete
+inner row sequence for a ref or eq_ref key within the execution.
 
-This MariaDB contribution scope is intentionally narrower than the MySQL 8.0
-PTRC implementation:
+```sql
+SET optimizer_switch='join_lookup_cache=on';
+SET max_join_lookup_cache_size=131072;
+ANALYZE FORMAT=JSON
+SELECT SUM(p.amount)
+FROM buyers b STRAIGHT_JOIN purchases p ON p.customer=b.customer;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+```
 
-- It targets join-only nested-loop `JT_REF` access.
-- It leaves subquery-result caching to MariaDB's existing `subquery_cache`.
-- It does not replace MariaDB's join buffer, BNL, BKA, or BKAH framework.
-- It is disabled by default through `optimizer_switch=partial_result_cache`.
+The switch defaults to off. The default shared storage limit is 128 KiB.
+Zero disables even explicit JOIN_LOOKUP_CACHE hints. The cache is
+independent of subquery_cache and does not change join order or replace
+join buffering. It cannot be shared between statements or sessions.
 
-The feature is useful when a nested-loop join repeatedly probes the same inner
-key. On a miss, MariaDB performs the original ref lookup and stores the full
-inner row batch for that key. On a later hit, the cached rows are replayed into
-the table record buffer and normal `evaluate_join_record()` filtering continues.
-
-Community-facing material in this directory:
-
-- [High Level Design](high-level-design.md)
-- [Low Level Design](low-level-design.md)
-- [Test Report](test-report.md)
-- [Performance Report](performance-report.md)
-- [Community Submission Notes](community-submission.md)
-- [Commit Series](commit-series.md)
-- [Benchmark Reproduction Package](benchmarks/README.md)
-
-Use these documents as follows for a MariaDB community submission:
-
-- `high-level-design.md`: Jira/MDEV design and motivation.
-- `low-level-design.md`: implementation notes for code review.
-- `test-report.md`: validation summary and remaining coverage.
-- `performance-report.md`: local evidence and benchmark protocol.
-- `community-submission.md`: PR body, known questions, and checklist.
-- `benchmarks/`: scripts and SQL for regenerating raw evidence.
+- [Selection and exclusions](high-level-design.md)
+- [Storage, accounting and lifetime](low-level-design.md)
+- [Tests](test-report.md) and [performance](performance-report.md)
+- [Local benchmark](benchmarks/README.md)
+- [Compatibility](community-submission.md) and [branch history](commit-series.md)

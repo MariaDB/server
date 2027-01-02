@@ -471,6 +471,8 @@ static const char *opt_ctx_sys_vars[]=
   "sql_buffer_result",
   "group_concat_max_len",
   "max_heap_table_size",
+  "max_join_lookup_cache_size",
+  "transaction_isolation",
   "standard_compliant_cte",
   "innodb_strict_mode",
   NULL
@@ -555,6 +557,13 @@ static void store_system_variables(THD *thd, String &script)
       pos= get_one_variable(thd, show_var, SHOW_OPT_SESSION, show_var->type,
                             NULL, &charset_info, buf.c_ptr_safe(), &len);
       mysql_mutex_unlock(&LOCK_global_system_variables);
+      // A one-shot SET TRANSACTION can differ from the session default.
+      // Reproduce the isolation used for this statement's access checks.
+      if (!strcmp(show_var->name, "transaction_isolation"))
+      {
+        pos= tx_isolation_names[thd->tx_isolation];
+        len= strlen(pos);
+      }
       if (is_informative_sys_var)
       {
         script.append(STRING_WITH_LEN("## "));

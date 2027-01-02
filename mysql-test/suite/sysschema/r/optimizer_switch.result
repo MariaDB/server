@@ -37,9 +37,9 @@ table_elimination	on
 call sys.optimizer_switch_off();
 option	opt
 index_merge_sort_intersection	off
+join_lookup_cache	off
 mrr	off
 mrr_cost_based	off
 mrr_sort_keys	off
 not_null_range_scan	off
-partial_result_cache	off
 reorder_outer_joins	off
