@@ -2163,6 +2163,19 @@ longlong Item_func_issimple::val_int()
       continue;
 
     next_ev= ev->get_next();
+
+    /*
+      Two lines that start at the same point and go in the same
+      direction lie on top of each other, so the curve is not simple.
+    */
+    if ((next_ev && !next_ev->get_next()) &&
+        (ev->event & (scev_thread | scev_two_threads)) &&
+        (next_ev->event & (scev_thread | scev_two_threads)) &&
+        (ev->cmp_dx_dy(next_ev) == 0))
+    {
+      result= 0;
+      break;
+    }
     if ((ev->event & (scev_thread | scev_single_point)) && !next_ev)
       continue;
 
