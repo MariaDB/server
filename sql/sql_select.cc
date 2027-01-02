@@ -2411,7 +2411,9 @@ JOIN::optimize_inner()
   }
 
   having= optimize_cond(this, having, join_list, TRUE,
-                        &having_value, &having_equal);
+                        &having_value, &having_equal,
+                        select_lex->olap == ROLLUP_TYPE ?
+                        OPT_SKIP_EQUAL_ITEMS : 0);
 
   if (thd->is_error())
   {
@@ -19660,11 +19662,13 @@ optimize_cond(JOIN *join, COND *conds,
 
     Json_writer_array trace_steps(thd, "steps");
     DBUG_EXECUTE("where", print_where(conds, "original", QT_ORDINARY););
-    conds= build_equal_items(join, conds, NULL, join_list, 
-                             ignore_on_conds, cond_equal,
-                             MY_TEST(flags & OPT_LINK_EQUAL_FIELDS));
-    DBUG_EXECUTE("where",print_where(conds,"after equal_items", QT_ORDINARY););
+    if (!(flags & OPT_SKIP_EQUAL_ITEMS))
     {
+      conds= build_equal_items(join, conds, NULL, join_list,
+                               ignore_on_conds, cond_equal,
+                               MY_TEST(flags & OPT_LINK_EQUAL_FIELDS));
+      DBUG_EXECUTE("where",
+                   print_where(conds, "after equal_items", QT_ORDINARY););
       Json_writer_object equal_prop_wrapper(thd);
       equal_prop_wrapper.add("transformation", "equality_propagation")
                         .add("resulting_condition", conds);

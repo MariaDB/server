@@ -2500,6 +2500,7 @@ void eliminate_tables(JOIN *join);
 void push_index_cond(JOIN_TAB *tab, uint keyno);
 
 #define OPT_LINK_EQUAL_FIELDS    1
+#define OPT_SKIP_EQUAL_ITEMS     2
 
 /* EXPLAIN-related utility functions */
 int print_explain_message_line(select_result_sink *result, 
