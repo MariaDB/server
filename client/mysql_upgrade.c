@@ -1485,6 +1485,7 @@ int main(int argc, char **argv)
     opt_password= my_get_tty_password(NullS);
     /* add password to defaults file */
     add_one_option_cnf_file(&ds_args, "password", opt_password);
+    my_free(opt_password);
   }
   /* add user to defaults file */
   add_one_option_cnf_file(&ds_args, "user", opt_user);
