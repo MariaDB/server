@@ -3464,7 +3464,9 @@ public:
     DBUG_ASSERT(inited==RND);
     inited=NONE;
     end_range= NULL;
-    DBUG_RETURN(rnd_end());
+    int err= rnd_end();
+    DBUG_EXECUTE_IF("fail_rnd_end", err= HA_ERR_GENERIC;);
+    DBUG_RETURN(err);
   }
   int ha_rnd_init_with_error(bool scan) __attribute__ ((warn_unused_result));
   int ha_reset();
