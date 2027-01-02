@@ -77,7 +77,7 @@ public:
 
 // The server HASH grows a separate dynamic array outside our storage budget.
 // Keep the index and row batches in the same bounded block allocator instead.
-class Jlc_store
+class Jlc_store : private THD::Join_lookup_budget::Allocation
 {
   struct Block
   {
@@ -107,8 +107,9 @@ private:
   const uint key_length;
   const size_t row_bytes;
   const double records_read;
-  size_t used= 0;
+  const double required_keys;
   THD::Join_lookup_budget *budget;
+  bool exhausted= false;
   Block *mark= nullptr;
   size_t remaining_at_mark= 0;
   size_t used_at_mark= 0;
@@ -121,10 +122,19 @@ private:
     if (!blocks || size > blocks->remaining)
     {
       DBUG_ASSERT(budget && budget->used <= budget->limit);
-      const size_t available= MY_MIN(limit - used,
-                                     budget->limit - budget->used);
+      // A later JOIN (e.g. a scalar subquery) can become active before
+      // the first read. Share new blocks fairly, without revoking blocks
+      // that may still hold a live replay cursor.
+      size_t share= budget->limit / budget->peak_users;
+      share-= share % ALIGN_SIZE(1);
+      const size_t cap= MY_MIN(limit, share);
+      const size_t available= used < cap ?
+        MY_MIN(cap - used, budget->limit - budget->used) : 0;
       if (available < sizeof(Block) || size > available - sizeof(Block))
+      {
+        exhausted= true;
         return nullptr;
+      }
       const size_t length= MY_MIN(available,
                                   MY_MAX(size + sizeof(Block), BLOCK_BYTES));
       DBUG_ASSERT(length == ALIGN_SIZE(length));
@@ -172,19 +182,27 @@ public:
 
   // Costing uses the same layout without acquiring an execution budget.
   Jlc_store(JOIN_TAB *tab, size_t bytes, size_t count, size_t payload,
-            THD::Join_lookup_budget *account= nullptr)
+            THD::Join_lookup_budget *account= nullptr, double keys= 0)
    : limit(bytes - bytes % ALIGN_SIZE(1)),
      bucket_count(count), key_length(tab->ref.key_length), row_bytes(payload),
-     records_read(tab->records_read), budget(account)
+     records_read(tab->records_read), required_keys(keys), budget(account)
   {
     if (!budget)
       return;
-    if (!budget->users++)
+    budget->active.append(this);
+    ++budget->users;
+    budget->peak_users= MY_MAX(budget->peak_users, budget->users);
+    if (budget->users == 1)
     {
       // Objects grow backwards from the end of each block. A nested
       // store may take the entire remainder, so align the shared cap too.
       size_t total= tab->join->thd->variables.max_join_lookup_cache_size;
       budget->limit= total - total % ALIGN_SIZE(1);
+      // Simulate an outer store that grew before the next JOIN was planned.
+      DBUG_EXECUTE_IF("jlc_early_block",
+                      buckets= static_cast<Entry**>(allocate(bucket_bytes()));
+                      if (buckets)
+                        memset(buckets, 0, bucket_bytes()););
     }
   }
 
@@ -199,10 +217,12 @@ public:
     // A bypassed cache no longer competes with other active stores.
     if (!budget)
       return;
+    unlink();
     if (!--budget->users)
     {
-      DBUG_ASSERT(!budget->used);
+      DBUG_ASSERT(!budget->used && budget->active.is_empty());
       budget->limit= 0;
+      budget->peak_users= 0;
     }
     budget= nullptr;
   }
@@ -212,6 +232,25 @@ public:
     return bytes >= sizeof(Block) + ALIGN_SIZE(bucket_bytes()) +
                     ALIGN_SIZE(sizeof(Entry) + key_length);
   }
+
+  // A later query block must not invalidate an earlier automatic choice.
+  // The index size and copy costs are already fixed; only capacity changes.
+  // Hints waive the working-set check, never the physical minimum.
+  static bool fit_share(THD::Join_lookup_budget *account, size_t share)
+  {
+    share-= share % ALIGN_SIZE(1);
+    I_List_iterator<THD::Join_lookup_budget::Allocation> it(account->active);
+    while (auto *allocation= it++)
+    {
+      const auto *store= static_cast<const Jlc_store*>(allocation);
+      if (store->used > share || !store->can_start(share) ||
+          (store->required_keys && store->capacity(share) < store->required_keys))
+        return false;
+    }
+    return true;
+  }
+
+  bool out_of_budget() const { return exhausted; }
 
   // A lookup is recorded serially. Roll back only its private allocations;
   // published batches and the bucket array precede the checkpoint.
@@ -570,7 +609,7 @@ const char *cost_lookup(JOIN_TAB *tab, Lookup_cost *cost)
 {
   Jlc_store layout(tab, cost->bytes, cost->buckets, cost->row_bytes);
   cost->capacity= layout.capacity(cost->bytes);
-  // A partial working set would depend on a favorable key order.
+  // A frozen cache may still hit, but do not assume a favorable key order.
   if (cost->capacity < cost->distinct)
     return "working set exceeds capacity";
   cost->hits= cost->probes - cost->distinct;
@@ -671,6 +710,9 @@ class Join_lookup_cache : public Sql_alloc
   Jlc_store store;
   const Row_layout &layout;
   STATUS_VAR *status;
+  bool frozen= false;
+  bool published= false;
+  ha_rows window_hits= 0;
   uint window_misses= 0;
   const uint warmup_misses;
   size_t index= 0;
@@ -693,6 +735,27 @@ class Join_lookup_cache : public Sql_alloc
     status_var_increment(status->join_lookup_cache_bypass);
   }
 
+  // Never freeze an empty store or retain blocks after a real OOM.
+  void stop_inserting()
+  {
+    if (!published || !store.out_of_budget())
+    {
+      disable();
+      return;
+    }
+    store.discard();
+    pending= nullptr;
+    tail= nullptr;
+    pending_rows= 0;
+    state= State::IDLE;
+    frozen= true;
+    window_misses= 0;
+    stats->mem_used= store.memory();
+    stats->full++;
+    status_var_increment(status->join_lookup_cache_full);
+  }
+
+  // Old hits must not mask a change of working set after freezing.
   void account_miss(JOIN_TAB *tab)
   {
     stats->miss++;
@@ -702,8 +765,8 @@ class Join_lookup_cache : public Sql_alloc
     window_misses= 0;
     // A cyclic stream may have no hits until its first full pass. Give
     // cost-selected caches one estimated working set, not an unbounded
-    // grace period for bad estimates.
-    if (stats->miss <= warmup_misses)
+    // grace period for bad estimates. Frozen caches cannot learn new keys.
+    if (!frozen && stats->miss <= warmup_misses)
     {
       // A physically grouped driver may have no declared ordering.
       // If fewer than 1 in 64 scans even reach this reader, native
@@ -712,7 +775,10 @@ class Join_lookup_cache : public Sql_alloc
           tab->tracker->r_scans / 64 < stats->miss)
         return;
     }
-    if (stats->hit / ((double) stats->hit + stats->miss) < MIN_HIT_RATIO)
+    const ha_rows hits= frozen ? window_hits : stats->hit;
+    const ha_rows misses= frozen ? CHECK_INTERVAL : stats->miss;
+    window_hits= 0;
+    if (hits / ((double) hits + misses) < MIN_HIT_RATIO)
       disable();
   }
 
@@ -721,6 +787,7 @@ class Join_lookup_cache : public Sql_alloc
   void finish()
   {
     store.publish(index, pending);
+    published= true;
     stats->rows_cached+= pending_rows;
     status_var_add(status->join_lookup_cache_rows_cached, pending_rows);
     pending= nullptr;
@@ -734,7 +801,7 @@ class Join_lookup_cache : public Sql_alloc
     DBUG_EXECUTE_IF("jlc_fail_next_row", if (pending_rows) row= nullptr;);
     if (!row)
     {
-      disable();
+      stop_inserting();
       return;
     }
     *tail= row;
@@ -763,7 +830,7 @@ public:
   Join_lookup_cache(JOIN_TAB *tab, const Lookup_cost &cost,
                     const Row_layout &image, bool forced)
    : store(tab, cost.bytes, cost.buckets, cost.row_bytes,
-           &tab->join->thd->join_lookup_budget),
+           &tab->join->thd->join_lookup_budget, forced ? 0 : cost.distinct),
      layout(image), status(&tab->join->thd->status_var),
      warmup_misses(forced ? 0 :
                    (uint) MY_MIN(cost.distinct, (double) MAX_WARMUP_MISSES))
@@ -803,6 +870,8 @@ public:
       {
         stats->hit++;
         status_var_increment(status->join_lookup_cache_hit);
+        if (frozen)
+          window_hits++;
         state= State::REPLAYING;
         cursor= entry->first;
         return replay(table, HA_ERR_KEY_NOT_FOUND);
@@ -820,10 +889,15 @@ public:
       disable();
       return rc;
     }
+    if (frozen)
+      return rc;
+
+    DBUG_EXECUTE_IF("jlc_fail_after_publish",
+                    if (published) { stop_inserting(); return rc; });
     pending= store.start(key);
     if (!pending)
     {
-      disable();
+      stop_inserting();
       return rc;
     }
     stats->mem_used= store.memory();
@@ -847,6 +921,10 @@ public:
                                             tab->ref.key_length);
     DBUG_EXECUTE_IF("jlc_next_error",
                     if (state == State::RECORDING) rc= HA_ERR_LOCK_WAIT_TIMEOUT;);
+    DBUG_EXECUTE_IF("jlc_frozen_next_error",
+                    if (frozen) rc= HA_ERR_LOCK_WAIT_TIMEOUT;);
+    // A frozen cache still delegates misses to the handler. Release its
+    // blocks on error just as we would for an interrupted recording.
     if (rc && rc != HA_ERR_END_OF_FILE && state != State::DISABLED)
       disable();
     else if (state == State::RECORDING)
@@ -917,6 +995,11 @@ struct Candidate : public Sql_alloc
     const char *error= estimate_error ? estimate_error : cost_lookup(tab, trial);
     return forced() ? nullptr : error;
   }
+
+  bool precedes(const Candidate *other) const
+  {
+    return forced() != other->forced() ? forced() : cost.net > other->cost.net;
+  }
 };
 
 void trace_candidate(THD *thd, const Candidate &candidate)
@@ -951,12 +1034,24 @@ bool setup_join_lookup_caches(JOIN *join)
 {
   THD *thd= join->thd;
   const bool enabled= optimizer_flag(thd, OPTIMIZER_SWITCH_JOIN_LOOKUP_CACHE);
+  auto &account= thd->join_lookup_budget;
   const size_t limit= thd->variables.max_join_lookup_cache_size;
   for (uint i= join->const_tables; i < join->exec_join_tab_cnt(); ++i)
     join->join_tab[i].free_join_lookup_cache();
 
+  // Snapshot the denominators before attaching any of this JOIN's stores.
+  const uint active= account.users;
+  const uint peak= account.peak_users;
+  auto share_for= [&](uint stores) -> size_t {
+    const size_t local= limit / stores;
+    if (!active)
+      return local;
+    const size_t share= account.limit / MY_MAX(peak, active + stores);
+    return MY_MIN(local, share);
+  };
+  Candidate *ordered[MAX_TABLES];
   Candidate *by_table[MAX_TABLES];
-  uint count= 0;
+  uint count= 0, eligible= 0;
   const char *block_reason= nullptr;
   for (uint i= join->const_tables; i < join->exec_join_tab_cnt(); ++i)
   {
@@ -982,11 +1077,53 @@ bool setup_join_lookup_caches(JOIN *join)
     c->estimate_error= estimate_reuse(tab, first, &c->cost);
     c->probes= c->cost.probes;
     c->distinct= c->cost.distinct;
-    c->reason= c->evaluate(limit, &c->cost);
-    c->chosen= !c->reason;
+    c->reason= c->evaluate(share_for(1), &c->cost);
+    if (c->reason)
+      continue;
+
+    // Stable priority: explicit requests, then estimated savings.
+    uint pos= eligible++;
+    while (pos && c->precedes(ordered[pos-1]))
+    {
+      ordered[pos]= ordered[pos-1];
+      --pos;
+    }
+    ordered[pos]= c;
   }
   if (!count)
     return false;
+
+  // Keep the best viable set. If two candidates each need more than
+  // half the budget, keep the first rather than losing both.
+  uint selected= 0;
+  for (uint i= 0; i < eligible; ++i)
+  {
+    Candidate *next= ordered[i];
+    const size_t share= share_for(selected + 1);
+    Lookup_cost next_cost;
+    bool fits= !next->evaluate(share, &next_cost);
+    if (fits && active &&
+        !Jlc_store::fit_share(&account, account.limit /
+                              MY_MAX(peak, active + selected + 1)))
+      fits= false;
+    next->cost= next_cost;
+    for (uint j= 0; fits && j < selected; ++j)
+    {
+      Lookup_cost trial;
+      if (ordered[j]->evaluate(share, &trial))
+      {
+        fits= false;
+        break;
+      }
+    }
+    if (fits)
+    {
+      next->chosen= true;
+      ordered[selected++]= next;
+    }
+    else
+      next->reason= "shared budget insufficient";
+  }
 
   Json_writer_object wrapper(thd);
   Json_writer_array array(thd, "join_lookup_caches");
@@ -996,6 +1133,7 @@ bool setup_join_lookup_caches(JOIN *join)
     JOIN_TAB *tab= c->tab;
     if (c->chosen)
     {
+      c->evaluate(share_for(selected), &c->cost);
       tab->join_lookup_cache_estimated_hit_ratio= c->cost.ratio;
       tab->join_lookup_cache_estimated_net_savings= c->cost.net;
       if (c->layout.bind(tab->table, thd->mem_root))

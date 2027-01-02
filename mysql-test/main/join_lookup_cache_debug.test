@@ -1,0 +1,83 @@
+# Check counters for one execution, also under --ps-protocol.
+--disable_ps2_protocol
+--source include/have_debug.inc
+--source include/have_sequence.inc
+
+--echo # Allocation failures must not drop a match or publish a partial batch.
+CREATE TABLE d (k INT) ENGINE=MyISAM;
+INSERT INTO d VALUES (1),(2),(1),(2);
+CREATE TABLE f (k INT, v INT, KEY(k)) ENGINE=MyISAM;
+INSERT INTO f SELECT seq,seq FROM seq_1_to_100;
+INSERT INTO f VALUES (1,10),(2,20);
+SET join_cache_level=0;
+let $q= SELECT /*+ JOIN_LOOKUP_CACHE(f) */ d.k,f.v FROM d STRAIGHT_JOIN f ON f.k=d.k ORDER BY d.k,f.v;
+SET @old_debug=@@debug_dbug;
+--echo # First-read errors must reach the caller for both readers.
+CREATE TABLE u(k INT PRIMARY KEY) ENGINE=MyISAM;
+INSERT INTO u SELECT seq FROM seq_1_to_100;
+SET debug_dbug='+d,jlc_first_error';
+FLUSH SESSION STATUS;
+--error ER_LOCK_WAIT_TIMEOUT
+eval $q;
+--error ER_LOCK_WAIT_TIMEOUT
+SELECT /*+ JOIN_LOOKUP_CACHE(u) */ d.k FROM d STRAIGHT_JOIN u ON u.k=d.k;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+SET debug_dbug=@old_debug;
+SELECT /*+ JOIN_LOOKUP_CACHE(u) */ d.k FROM d STRAIGHT_JOIN u ON u.k=d.k;
+DROP TABLE u;
+--echo # Propagate scan errors without publishing the interrupted key.
+SET debug_dbug='+d,jlc_next_error';
+FLUSH SESSION STATUS;
+--error ER_LOCK_WAIT_TIMEOUT
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+SET debug_dbug=@old_debug;
+SET debug_dbug='+d,jlc_fail_buckets';
+FLUSH SESSION STATUS;
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+SET debug_dbug=@old_debug;
+--echo # A real allocation failure must disable, not freeze, a populated cache.
+SET debug_dbug='+d,jlc_fail_after_publish';
+FLUSH SESSION STATUS;
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+SET debug_dbug=@old_debug;
+SET debug_dbug='+d,jlc_fail_entry';
+FLUSH SESSION STATUS;
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+SET debug_dbug=@old_debug;
+SET debug_dbug='+d,jlc_fail_next_row';
+FLUSH SESSION STATUS;
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+SET debug_dbug=@old_debug;
+FLUSH SESSION STATUS;
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+--echo # Propagate a scan error after a batch has been frozen.
+SET max_join_lookup_cache_size=128;
+INSERT INTO f VALUES(2,21),(2,22),(2,23),(2,24);
+SET debug_dbug='+d,jlc_frozen_next_error';
+FLUSH SESSION STATUS;
+--error ER_LOCK_WAIT_TIMEOUT
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+SET debug_dbug=@old_debug, max_join_lookup_cache_size=default;
+--echo # The first store already holds a block when the second is planned.
+SET debug_dbug='+d,jlc_early_block';
+let $arms= SELECT /*+ JOIN_LOOKUP_CACHE(f) */ SUM(f.v) FROM d STRAIGHT_JOIN f ON f.k=d.k UNION ALL SELECT /*+ JOIN_LOOKUP_CACHE(y) */ SUM(y.v) FROM d x STRAIGHT_JOIN f y ON y.k=x.k;
+--echo # 8 KiB cannot shrink to 6 KiB, even for a forced second reader.
+SET max_join_lookup_cache_size=12288;
+FLUSH SESSION STATUS;
+eval $arms;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+--echo # Both stores fit at 8 KiB apiece.
+SET max_join_lookup_cache_size=16384;
+FLUSH SESSION STATUS;
+eval $arms;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_usage';
+SET debug_dbug=@old_debug, max_join_lookup_cache_size=default;
+DROP TABLE d,f;
+SET join_cache_level=default;

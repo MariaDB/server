@@ -38,6 +38,21 @@ Join_lookup_cache_miss	4
 Join_lookup_cache_rows_cached	3
 Join_lookup_cache_rows_replayed	3
 Join_lookup_cache_usage	1
+# A rejected replay followed by overflow must not unlock another row.
+SET max_join_lookup_cache_size=160;
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(u) */ STRAIGHT_JOIN d.id,u.val FROM d JOIN u ON u.k=d.k WHERE u.val>=d.lo*70;
+id	val
+1	100
+2	100
+3	200
+5	300
+6	100
+10	200
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_bypass';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+SET max_join_lookup_cache_size=default;
 # Repeated executions must not reuse stale rows.
 PREPARE stmt FROM 'SELECT /*+ JOIN_LOOKUP_CACHE(u) */ STRAIGHT_JOIN d.id,u.val FROM d JOIN u ON u.k=d.k';
 EXECUTE stmt;

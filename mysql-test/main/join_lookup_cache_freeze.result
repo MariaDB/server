@@ -1,0 +1,74 @@
+SET join_cache_level=0, max_join_lookup_cache_size=112;
+CREATE TABLE d(id INT PRIMARY KEY,k INT NOT NULL) ENGINE=MyISAM;
+CREATE TABLE f(k INT NOT NULL,v INT NOT NULL,KEY(k)) ENGINE=MyISAM;
+INSERT INTO f SELECT seq,seq FROM seq_1_to_500;
+INSERT INTO f VALUES(2,22),(2,222),(2,2222),(2,22222);
+INSERT INTO d VALUES(1,1),(2,2),(3,1),(4,2),(5,1);
+# A partial second key is discarded; the first still hits.
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ d.id,f.v FROM d STRAIGHT_JOIN f ON f.k=d.k ORDER BY d.id,f.v;
+id	v
+1	1
+2	2
+2	22
+2	222
+2	2222
+2	22222
+3	1
+4	2
+4	22
+4	222
+4	2222
+4	22222
+5	1
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	1
+Join_lookup_cache_hit	2
+Join_lookup_cache_miss	3
+Join_lookup_cache_rows_cached	1
+Join_lookup_cache_rows_replayed	2
+Join_lookup_cache_usage	1
+# A cold window after freezing abandons the store.
+INSERT INTO d SELECT seq+5,seq+2 FROM seq_1_to_250;
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ COUNT(*),SUM(f.v) FROM d STRAIGHT_JOIN f ON f.k=d.k;
+COUNT(*)	SUM(f.v)
+263	81258
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	1
+Join_lookup_cache_full	1
+Join_lookup_cache_hit	2
+Join_lookup_cache_miss	202
+Join_lookup_cache_rows_cached	1
+Join_lookup_cache_rows_replayed	2
+Join_lookup_cache_usage	1
+# A published negative result survives freezing too.
+TRUNCATE d;
+INSERT INTO d VALUES(1,0),(2,2),(3,0),(4,2),(5,0);
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ d.id,f.v FROM d STRAIGHT_JOIN f ON f.k=d.k ORDER BY d.id,f.v;
+id	v
+2	2
+2	22
+2	222
+2	2222
+2	22222
+4	2
+4	22
+4	222
+4	2222
+4	22222
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	1
+Join_lookup_cache_hit	2
+Join_lookup_cache_miss	3
+Join_lookup_cache_rows_cached	0
+Join_lookup_cache_rows_replayed	0
+Join_lookup_cache_usage	1
+DROP TABLE d,f;
+SET join_cache_level=default,max_join_lookup_cache_size=default;

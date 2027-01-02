@@ -25,7 +25,7 @@ class Join_lookup_cache;
 
 class JOIN;
 
-// Choose inner lookups after finalizing access paths and sorts.
+// Choose inner lookups together after finalizing access paths and sorts.
 // A hint can override the cost check but not safety or the shared limit.
 // Returns true if executor setup fails.
 bool setup_join_lookup_caches(JOIN *join);

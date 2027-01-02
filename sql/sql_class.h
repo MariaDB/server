@@ -3425,9 +3425,16 @@ public:
   // A nested statement can change LEX, but must not reset this account.
   struct Join_lookup_budget
   {
+    struct Allocation : public ilink
+    {
+      size_t used= 0;
+    };
+    I_List<Allocation> active;
     size_t limit= 0;
     size_t used= 0;
     uint users= 0;
+    // Do not expand a sibling's quota as earlier UNION arms finish.
+    uint peak_users= 0;
   } join_lookup_budget;
   ha_handler_stats handler_stats;       // Handler statistics
   THR_LOCK_INFO lock_info;              // Locking info of this thread

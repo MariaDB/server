@@ -1,0 +1,35 @@
+--source include/not_embedded.inc
+--source include/have_sequence.inc
+--disable_ps2_protocol
+SET join_cache_level=0,optimizer_switch='join_lookup_cache=off';
+CREATE TABLE d(k INT) ENGINE=MyISAM;
+INSERT INTO d VALUES(1),(2),(1),(2);
+CREATE TABLE f(k INT,v INT,KEY(k)) ENGINE=MyISAM;
+INSERT INTO f SELECT seq,seq FROM seq_1_to_100;
+INSERT INTO f VALUES(1,3);
+let $q= SELECT /*+ JOIN_LOOKUP_CACHE(f) */ SUM(f.v) FROM d STRAIGHT_JOIN f ON f.k=d.k UNION ALL SELECT /*+ JOIN_LOOKUP_CACHE(y) */ SUM(y.v) FROM d AS x STRAIGHT_JOIN f AS y ON y.k=x.k UNION ALL SELECT /*+ JOIN_LOOKUP_CACHE(z) */ SUM(z.v) FROM d AS w STRAIGHT_JOIN f AS z ON z.k=w.k;
+--echo # Three active query blocks get equal shares, rounded down.
+SET max_join_lookup_cache_size=12304;
+FLUSH SESSION STATUS;
+--disable_result_log
+let $out=`ANALYZE FORMAT=JSON $q`;
+--enable_result_log
+--disable_query_log
+eval SET @plan='$out';
+--enable_query_log
+SELECT JSON_EXTRACT(@plan,'$**.r_join_lookup_cache_mem_used') AS bytes;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+--echo # The previous statement must have released all three stores.
+SET max_join_lookup_cache_size=12288;
+FLUSH SESSION STATUS;
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+--disable_result_log
+let $out=`ANALYZE FORMAT=JSON SELECT /*+ JOIN_LOOKUP_CACHE(f) */ SUM(f.v) FROM d STRAIGHT_JOIN f ON f.k=d.k`;
+--enable_result_log
+--disable_query_log
+eval SET @plan='$out';
+--enable_query_log
+SELECT JSON_EXTRACT(@plan,'$**.r_join_lookup_cache_mem_used') AS bytes;
+DROP TABLE f,d;
+SET max_join_lookup_cache_size=default,join_cache_level=default,optimizer_switch=default;

@@ -1,0 +1,56 @@
+# The aligned entry and row together consume more than a quarter of a block.
+SET join_cache_level=0;
+SET optimizer_switch='join_lookup_cache=on';
+CREATE TABLE d (k INT NOT NULL, KEY(k)) ENGINE=MyISAM;
+INSERT INTO d SELECT seq%55 FROM seq_1_to_550;
+ANALYZE TABLE d;
+Table	Op	Msg_type	Msg_text
+test.d	analyze	status	Engine-independent statistics collected
+test.d	analyze	status	Table is already up to date
+CREATE TABLE f (k INT NOT NULL PRIMARY KEY,v VARBINARY(2024)) ENGINE=MyISAM;
+INSERT INTO f SELECT seq-1,'v' FROM seq_1_to_100;
+SET optimizer_trace='enabled=on';
+FLUSH SESSION STATUS;
+SELECT COUNT(*),SUM(LENGTH(f.v)) FROM d IGNORE INDEX(k) STRAIGHT_JOIN f ON f.k=d.k;
+COUNT(*)	SUM(LENGTH(f.v))
+550	550
+SET @trace=(SELECT trace FROM information_schema.optimizer_trace);
+SET @inner=JSON_EXTRACT(JSON_EXTRACT(@trace,'$**.join_lookup_cache'),'$[1]');
+SELECT JSON_VALUE(@inner,'$.cause') AS mixed,
+JSON_VALUE(@inner,'$.capacity') < 55 AS too_small,
+JSON_VALUE(@inner,'$.distinct_keys') AS ndv;
+mixed	too_small	ndv
+working set exceeds capacity	1	55
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+Variable_name	Value
+Join_lookup_cache_bypass	0
+Join_lookup_cache_full	0
+Join_lookup_cache_hit	0
+Join_lookup_cache_miss	0
+Join_lookup_cache_rows_cached	0
+Join_lookup_cache_rows_replayed	0
+Join_lookup_cache_usage	0
+SET optimizer_trace='enabled=off';
+DROP TABLE d,f;
+# A multi-block batch that runs out of space must still return all rows.
+CREATE TABLE d (k INT NOT NULL) ENGINE=MyISAM;
+INSERT INTO d SELECT seq%14 FROM seq_1_to_560;
+CREATE TABLE f (k INT NOT NULL,v VARBINARY(2020),KEY(k)) ENGINE=MyISAM;
+INSERT INTO f SELECT seq%100,seq FROM seq_1_to_400;
+SET max_join_lookup_cache_size=12288;
+SELECT /*+ NO_JOIN_LOOKUP_CACHE(f) */ COUNT(*),SUM(CAST(v AS UNSIGNED))
+FROM d STRAIGHT_JOIN f ON f.k=d.k;
+COUNT(*)	SUM(CAST(v AS UNSIGNED))
+2240	366560
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ COUNT(*),SUM(CAST(v AS UNSIGNED))
+FROM d STRAIGHT_JOIN f ON f.k=d.k;
+COUNT(*)	SUM(CAST(v AS UNSIGNED))
+2240	366560
+SHOW SESSION STATUS LIKE 'Join_lookup_cache_bypass';
+Variable_name	Value
+Join_lookup_cache_bypass	1
+SET max_join_lookup_cache_size=default;
+DROP TABLE d,f;
+SET join_cache_level=default;
+SET optimizer_switch=default;

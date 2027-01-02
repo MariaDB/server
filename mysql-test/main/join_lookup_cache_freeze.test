@@ -1,0 +1,28 @@
+# Check counters for one execution, also under --ps-protocol.
+--disable_ps2_protocol
+--source include/have_sequence.inc
+# Fit the first batch but not both, with either pointer width.
+SET join_cache_level=0, max_join_lookup_cache_size=112;
+CREATE TABLE d(id INT PRIMARY KEY,k INT NOT NULL) ENGINE=MyISAM;
+CREATE TABLE f(k INT NOT NULL,v INT NOT NULL,KEY(k)) ENGINE=MyISAM;
+INSERT INTO f SELECT seq,seq FROM seq_1_to_500;
+INSERT INTO f VALUES(2,22),(2,222),(2,2222),(2,22222);
+INSERT INTO d VALUES(1,1),(2,2),(3,1),(4,2),(5,1);
+let $q= SELECT /*+ JOIN_LOOKUP_CACHE(f) */ d.id,f.v FROM d STRAIGHT_JOIN f ON f.k=d.k ORDER BY d.id,f.v;
+--echo # A partial second key is discarded; the first still hits.
+FLUSH SESSION STATUS;
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+--echo # A cold window after freezing abandons the store.
+INSERT INTO d SELECT seq+5,seq+2 FROM seq_1_to_250;
+FLUSH SESSION STATUS;
+SELECT /*+ JOIN_LOOKUP_CACHE(f) */ COUNT(*),SUM(f.v) FROM d STRAIGHT_JOIN f ON f.k=d.k;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+--echo # A published negative result survives freezing too.
+TRUNCATE d;
+INSERT INTO d VALUES(1,0),(2,2),(3,0),(4,2),(5,0);
+FLUSH SESSION STATUS;
+eval $q;
+SHOW SESSION STATUS LIKE 'Join_lookup_cache%';
+DROP TABLE d,f;
+SET join_cache_level=default,max_join_lookup_cache_size=default;
