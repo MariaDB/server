@@ -232,6 +232,7 @@ public:
   bool is_evaluated() const;
   bool is_uncacheable() const;
   bool is_expensive() override;
+  bool is_reduced() const { return have_to_be_excluded; }
 
   /*
     Used by max/min subquery to initialize value presence registration

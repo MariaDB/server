@@ -2712,3 +2712,129 @@ DROP TABLE t0, t1;
 
 
 --echo # End of 10.11 tests
+
+--echo #
+--echo # MDEV-44219: Wrong result on second EXECUTE of a prepared statement
+--echo # with IN and a correlated scalar subquery
+--echo #
+
+CREATE TABLE t1 (k INT);
+INSERT INTO t1 VALUES (1), (-1);
+
+# Exact structure of MDEV-44219: semijoin IN + nested derived tables + reduced scalar subquery
+PREPARE stmt FROM "
+  SELECT k FROM t1
+  WHERE k IN (
+    SELECT k FROM (
+      SELECT k FROM (SELECT k FROM t1) a
+      WHERE (SELECT k > 0)
+    ) d
+  )";
+EXECUTE stmt;
+EXECUTE stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+# Same with derived_merge=off
+SET @saved_opt_44219= @@optimizer_switch;
+SET optimizer_switch='derived_merge=off';
+PREPARE stmt FROM "
+  SELECT k FROM t1
+  WHERE k IN (
+    SELECT k FROM (
+      SELECT k FROM (SELECT k FROM t1) a
+      WHERE (SELECT k > 0)
+    ) d
+  )";
+EXECUTE stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+SET optimizer_switch= @saved_opt_44219;
+
+# Same with semijoin=off
+SET optimizer_switch='semijoin=off';
+PREPARE stmt FROM "
+  SELECT k FROM t1
+  WHERE k IN (
+    SELECT k FROM (
+      SELECT k FROM (SELECT k FROM t1) a
+      WHERE (SELECT k > 0)
+    ) d
+  )";
+EXECUTE stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+SET optimizer_switch= @saved_opt_44219;
+
+# Single derived table + reduced scalar subquery
+PREPARE stmt FROM "SELECT k FROM (SELECT k FROM t1) a WHERE (SELECT k > 0)";
+EXECUTE stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+# View + reduced scalar subquery (hits find_field_in_tables cached_table path)
+CREATE VIEW v1 AS SELECT k FROM t1;
+PREPARE stmt FROM "SELECT k FROM v1 WHERE (SELECT k > 0)";
+EXECUTE stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+# View + semijoin + 2-levels-up reduced scalar subquery
+CREATE TABLE t2 (k INT);
+INSERT INTO t2 VALUES (1), (-1);
+PREPARE stmt FROM "
+  SELECT k FROM v1
+  WHERE k IN (SELECT k FROM t2 WHERE (SELECT v1.k > 0))";
+EXECUTE stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+# Materialized derived table (GROUP BY) + reduced scalar subquery
+PREPARE stmt FROM "
+  SELECT k FROM (SELECT k FROM t1 GROUP BY k) d
+  WHERE (SELECT k > 0)";
+EXECUTE stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+# View + reduced IN subquery (Item_in_subselect::single_value_transformer)
+PREPARE stmt FROM "SELECT k FROM v1 WHERE k IN (SELECT k + 0)";
+--sorted_result
+EXECUTE stmt;
+--sorted_result
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+# Materialized derived table + reduced IN subquery
+PREPARE stmt FROM "
+  SELECT k FROM (SELECT k FROM t1 GROUP BY k) d
+  WHERE k IN (SELECT k + 0)";
+--sorted_result
+EXECUTE stmt;
+--sorted_result
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+# Nested reduced scalar subqueries with view
+PREPARE stmt FROM "SELECT k FROM v1 WHERE (SELECT (SELECT k > 0))";
+EXECUTE stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+# Stored procedure re-execution
+CREATE PROCEDURE p1()
+  SELECT k FROM t1
+  WHERE k IN (
+    SELECT k FROM (
+      SELECT k FROM (SELECT k FROM t1) a
+      WHERE (SELECT k > 0)
+    ) d
+  );
+CALL p1();
+CALL p1();
+DROP PROCEDURE p1;
+
+DROP VIEW v1;
+DROP TABLE t1, t2;
+
+--echo # End of 11.4 tests

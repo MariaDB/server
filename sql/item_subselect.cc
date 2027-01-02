@@ -1323,7 +1323,7 @@ Item_singlerow_subselect::select_transformer(JOIN *join)
       as far as we moved content to upper level we have to fix dependences & Co
     */
     substitution->fix_after_pullout(select_lex->outer_select(),
-                                    &substitution, TRUE);
+                                    &substitution, FALSE);
   }
   if (arena)
     thd->restore_active_arena(arena, &backup);
